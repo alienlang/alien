@@ -1,0 +1,2737 @@
+;;; tests/ml/rt_aln/cpu/test_cpu_pr1_conv_istft.aln -- PR1 CPU verbs against direct oracles
+;;;
+;;; The suite registers ext/ml/rt_aln/cpu/pr1_conv_istft.aln on a fresh tensor
+;;; table and dispatches every case by its wire spelling. Expected values come
+;;; from small definitions written here, never from the implementation: dense
+;;; loops for the convolutions and attention, literal padded rows, rotations
+;;; from known angles, and a direct-DFT STFT whose iSTFT must return the
+;;; original signal. Each check prints its largest absolute error.
+;;;
+;;; The error cases also pin the runtime contract: overflow in kernel, stride,
+;;; padding, FFT, and derived dimensions an empty batch would mask; finite
+;;; scalars in both spellings; no tensor slot left behind by a refused call;
+;;; and the poison gate through public verb-dispatch, SHUTDOWN exempt. The
+;;; review regressions at the end pin the edges the C kernels define:
+;;; non-finite weights in padding, empty axes and every padding dtype,
+;;; longer RoPE tables, attention at the top of the finite range with no
+;;; keys or a non-positive scale, the absolute iSTFT window-energy check
+;;; beside a 1e308 spectrum, every tensor size check by code and message,
+;;; host-tensor refusals, and CPU_SDPA_FWD left free for cpu_fused.
+
+(import cpu.rt_iface :as rt)
+(import cpu.pr1_conv_istft :as pr1)
+(import ml.math_pure :as mp)
+(import str :as s)
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+
+;; A tensor table and its PR1 registry, passed together through the suite.
+(struct Ctx
+  (st rt/RtState)
+  (reg rt/VerbRegistry))
+
+;; Deterministic small values by seed and flat index, known to both sides.
+(def- vof ((seed i64) (i i64)) -> f64
+  (f64/ (f64- (f64 (fxmod (fx+ (fx+ (fx* i 37) (fx* (fx* i i) 3)) (fx* seed 101)) 31)) 15.0) 9.0))
+
+;; Returns geometry entry i, defaulting an absent tail to zero.
+(def- nth-i ((xs (list i64)) (i i64)) -> i64
+  (cond ((null xs) 0) ((fx<= i 0) (car xs)) (t (nth-i (cdr xs) (fx- i 1)))))
+
+;; Converts integers to wire tokens in order.
+(def- strs-loop ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (strs-loop (cdr xs) (cons (str (car xs)) acc))))
+
+;; Converts integers to wire tokens.
+(def- strs ((xs (list i64))) -> (list str) (strs-loop xs (list)))
+
+;; Builds a list by applying a pure index function.
+(def- list-loop ((n i64) (i i64) (f (fn (i64) f64 !pure)) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (list-loop n (fx+ i 1) f (cons (funcall f i) acc))))
+
+;; Builds n values from a pure index function.
+(def- list-of ((n i64) (f (fn (i64) f64 !pure))) -> (list f64) (list-loop n 0 f (list)))
+
+;; Reads element i of a tensor as f64.
+(def- ld ((dt i64) (p i64) (i i64)) -> f64 !ffi
+  (if (fx= dt (rt/DT-F32)) (ffi-read-f32 p (fx* i 4)) (ffi-read-f64 p (fx* i 8))))
+
+;; Writes element i of a tensor.
+(def- st! ((dt i64) (p i64) (i i64) (v f64)) -> i64 !ffi
+  (progn
+    (if (fx= dt (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) v) (ffi-write-f64 p (fx* i 8) v))
+    0))
+
+;; Absolute value for error reporting.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Fills a fresh tensor from a seed.
+(def- fill-seed! ((dt i64) (p i64) (n i64) (seed i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (st! dt p i (vof seed i)) (fill-seed! dt p n seed (fx+ i 1)))))
+
+;; Fills a fresh tensor from an explicit list.
+(def- fill-list! ((dt i64) (p i64) (vals (list f64)) (i i64)) -> i64 !ffi
+  (if (null vals)
+    0
+    (progn (st! dt p i (car vals)) (fill-list! dt p (cdr vals) (fx+ i 1)))))
+
+;; Unwraps a tensor allocation, raising instead of letting a case run on nothing.
+(def- alloc! ((c Ctx) (dt i64) (shape (list i64))) -> any !ffi
+  (let ((r (rt/rt-tensor-alloc! (ctx-st c) dt shape nil)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "tensor allocation failed: " (format-sexp r))))))
+
+;; Makes a seeded input tensor and returns its handle.
+(def- mk ((c Ctx) (dt i64) (shape (list i64)) (seed i64)) -> i64 !ffi
+  (let ((slot (alloc! c dt shape)))
+    (fill-seed! dt (rt/tensorslot-host-ptr slot) (rt/shape-numel shape) seed 0)
+    (rt/tensorslot-handle slot)))
+
+;; Makes an input tensor from explicit values and returns its handle.
+(def- mk-list ((c Ctx) (dt i64) (shape (list i64)) (vals (list f64))) -> i64 !ffi
+  (let ((slot (alloc! c dt shape)))
+    (fill-list! dt (rt/tensorslot-host-ptr slot) vals 0)
+    (rt/tensorslot-handle slot)))
+
+;; Dispatches one wire call and requires success.
+(def- call! ((c Ctx) (verb str) (args (list str))) -> i64 (!io !ffi !dyn)
+  (let ((r (rt/verb-dispatch (ctx-reg c) (ctx-st c) verb args)))
+    (if (eq (car r) 'ok)
+      (cdr r)
+      (error (cat verb " failed: " (format-sexp (cdr r)))))))
+
+;; Largest absolute error against an expected list, checking the length too.
+(def- max-err ((name str) (dt i64) (p i64) (expected (list f64)) (i i64) (acc f64))
+    -> f64 !ffi
+  (if (null expected)
+    acc
+    (let ((e (fabs (f64- (ld dt p i) (car expected)))))
+      (if (f64= e e)
+        (max-err name dt p (cdr expected) (fx+ i 1) (if (f64> e acc) e acc))
+        (error (cat name ": NaN at index " (str i)))))))
+
+;; Checks shape and values of one output, then reports the exact largest error.
+(def- check! ((c Ctx) (name str) (handle i64) (shape (list i64))
+              (expected (list f64)) (tol f64)) -> i64 (!io !ffi !dyn)
+  (let* ((r (rt/rt-tensor-get (ctx-st c) handle))
+         (slot (if (eq (car r) 'ok) (cdr r) (error (cat name ": output handle vanished"))))
+         (e (max-err name (rt/tensorslot-dtype slot) (rt/tensorslot-host-ptr slot) expected 0 0.0)))
+    (cond ((not (equal (rt/tensorslot-shape slot) shape))
+           (error (cat name ": shape " (format-sexp (rt/tensorslot-shape slot))
+                       " is not " (format-sexp shape))))
+          ((not (fx= (rt/tensorslot-numel slot) (length expected)))
+           (error (cat name ": wrong element count")))
+          ((f64> e tol)
+           (error (cat name ": max error " (str e) " exceeds " (str tol))))
+          (t (progn
+               (print (cat "  [PASS] " name " (n=" (str (length expected))
+                           ", max_err=" (str e) ")"))
+               1)))))
+
+;; Requires one wire call to fail with an exact error code.
+(def- check-err! ((c Ctx) (name str) (verb str) (args (list str)) (code str))
+    -> i64 (!io !ffi !dyn)
+  (let ((r (rt/verb-dispatch (ctx-reg c) (ctx-st c) verb args)))
+    (if (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))
+      (progn (print (cat "  [PASS] " name " -> " code)) 1)
+      (error (cat name ": expected " code ", got " (format-sexp r))))))
+
+;; Requires one wire call to fail with an exact error code and message, so a
+;; size check cannot pass this suite by refusing for the wrong reason.
+(def- check-err-msg! ((c Ctx) (name str) (verb str) (args (list str)) (code str) (msg str))
+    -> i64 (!io !ffi !dyn)
+  (let ((r (rt/verb-dispatch (ctx-reg c) (ctx-st c) verb args)))
+    (if (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)
+             (equal (rt/rterr-msg (cdr r)) msg))
+      (progn (print (cat "  [PASS] " name " -> " code ": " msg)) 1)
+      (error (cat name ": expected " code ": " msg ", got " (format-sexp r))))))
+
+;; The h:<handle> spelling of a tensor reference.
+(def- href ((x i64)) -> str (cat "h:" (str x)))
+
+;; Positive infinity, by its bit pattern.
+(def- pos-inf () -> f64 (bits->f64 9218868437227405312))
+
+;; A quiet NaN, by its bit pattern.
+(def- a-nan () -> f64 (bits->f64 9221120237041090560))
+
+;; Resolved output slot, raising instead of letting a case read nothing.
+(def- out-slot ((c Ctx) (name str) (handle i64)) -> any !ffi
+  (let ((r (rt/rt-tensor-get (ctx-st c) handle)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat name ": output handle vanished")))))
+
+;; Requires one output element to be NaN, which check! cannot express.
+(def- check-nan! ((c Ctx) (name str) (handle i64) (i i64)) -> i64 (!io !ffi)
+  (let* ((slot (out-slot c name handle))
+         (v (ld (rt/tensorslot-dtype slot) (rt/tensorslot-host-ptr slot) i)))
+    (if (f64= v v)
+      (error (cat name ": index " (str i) " is " (str v) ", not NaN"))
+      (progn (print (cat "  [PASS] " name " (index " (str i) " is NaN)")) 1))))
+
+;; Requires one output element to be an infinity, positive or negative.
+(def- check-inf! ((c Ctx) (name str) (handle i64) (i i64) (neg bool)) -> i64 (!io !ffi)
+  (let* ((slot (out-slot c name handle))
+         (v (ld (rt/tensorslot-dtype slot) (rt/tensorslot-host-ptr slot) i)))
+    (if (and (f64= v v) (not (f64= (f64- v v) 0.0)) (if neg (f64< v 0.0) (f64> v 0.0)))
+      (progn (print (cat "  [PASS] " name " (index " (str i) " is Inf)")) 1)
+      (error (cat name ": index " (str i) " is " (str v) ", not Inf")))))
+
+;; Checks one output element on its own, for a tensor whose other elements
+;; are far too large for a single absolute tolerance to mean anything.
+(def- check-elem! ((c Ctx) (name str) (handle i64) (i i64) (want f64) (tol f64))
+    -> i64 (!io !ffi)
+  (let* ((slot (out-slot c name handle))
+         (v (ld (rt/tensorslot-dtype slot) (rt/tensorslot-host-ptr slot) i))
+         (e (fabs (f64- v want))))
+    (if (and (f64= e e) (not (f64> e tol)))
+      (progn (print (cat "  [PASS] " name " (index " (str i) "=" (str v) ")")) 1)
+      (error (cat name ": index " (str i) " is " (str v) ", not " (str want))))))
+
+;; True when a verb name appears in the registry.
+(def- has-verb? ((names (list str)) (verb str)) -> bool
+  (cond ((null names) nil) ((equal (car names) verb) t) (t (has-verb? (cdr names) verb))))
+
+;; Checks that every expected spelling was registered.
+(def- verbs-loop! ((names (list str)) (want (list str))) -> i64 !io
+  (cond ((null want) 0)
+        ((has-verb? names (car want)) (fx+ 1 (verbs-loop! names (cdr want))))
+        (t (error (cat "verb was not registered: " (car want))))))
+
+;; --------------------------------------------------------------------
+;; Convolution oracles
+;; --------------------------------------------------------------------
+
+;; One grouped 1D output value by the definition of cross-correlation.
+(def- conv1-elem ((g (list i64)) (sx i64) (sw i64) (sb i64)
+                  (b i64) (co i64) (o i64) (ci i64) (tap i64) (acc f64)) -> f64
+  (let* ((cin (nth-i g 1)) (lin (nth-i g 2)) (cout (nth-i g 3)) (k (nth-i g 4))
+         (cin-g (fx/ cin (nth-i g 7))))
+    (cond ((fx>= ci cin-g) acc)
+          ((fx>= tap k) (conv1-elem g sx sw sb b co o (fx+ ci 1) 0 acc))
+          (t (let* ((chan (fx+ (fx* (fx/ co (fx/ cout (nth-i g 7))) cin-g) ci))
+                    (pos (fx+ (fx- (fx* o (nth-i g 5)) (nth-i g 6)) (fx* tap (nth-i g 8)))))
+               (conv1-elem g sx sw sb b co o ci (fx+ tap 1)
+                           (if (or (fx< pos 0) (fx>= pos lin))
+                             acc
+                             (f64+ acc (f64* (vof sx (fx+ (fx* (fx+ (fx* b cin) chan) lin) pos))
+                                             (vof sw (fx+ (fx* (fx+ (fx* co cin-g) ci) k)
+                                                          tap)))))))))))
+
+;; Every 1D output value in tensor order.
+(def- conv1-expected ((g (list i64)) (sx i64) (sw i64) (sb i64)
+                      (b i64) (co i64) (o i64) (acc (list f64))) -> (list f64)
+  (cond ((fx>= b (nth-i g 0)) (reverse acc))
+        ((fx>= co (nth-i g 3)) (conv1-expected g sx sw sb (fx+ b 1) 0 0 acc))
+        ((fx>= o (nth-i g 9)) (conv1-expected g sx sw sb b (fx+ co 1) 0 acc))
+        (t (conv1-expected g sx sw sb b co (fx+ o 1)
+                           (cons (conv1-elem g sx sw sb b co o 0 0
+                                             (if (fx= sb 0) 0.0 (vof sb co)))
+                                 acc)))))
+
+;; Grouped dilated 1D convolution, plus the legacy depthwise form without a bias.
+(def- test-conv1d! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((g (list 2 4 9 6 3 2 2 2 2 5))
+         (x (mk c (rt/DT-F32) (list 2 4 9) 11))
+         (w (mk c (rt/DT-F32) (list 6 2 3) 12))
+         (bias (mk c (rt/DT-F32) (list 6) 13))
+         (y (call! c "CPU_CONV1D" (strs (list x w bias 2 4 9 6 3 2 2 2 2))))
+         (a (check! c "CPU_CONV1D grouped+dilated+strided+bias" y (list 2 6 5)
+                    (conv1-expected g 11 12 13 0 0 0 (list)) 2.0e-6))
+         (g2 (list 1 3 7 3 3 1 1 3 1 7))
+         (x2 (mk c (rt/DT-F32) (list 1 3 7) 14))
+         (w2 (mk c (rt/DT-F32) (list 3 1 3) 15))
+         (y2 (call! c "CPU_CONV1D_FWD"
+                    (append (strs (list x2 w2)) (cons "none" (strs (list 1 3 7 3 3 1 1 3))))))
+         (b (check! c "CPU_CONV1D_FWD legacy depthwise, no bias" y2 (list 1 3 7)
+                    (conv1-expected g2 14 15 0 0 0 0 (list)) 2.0e-6)))
+    (fx+ a b)))
+
+;; One grouped 2D output value; patch embedding reuses this definition.
+(def- conv2-elem ((g (list i64)) (sx i64) (sw i64)
+                  (b i64) (co i64) (oh i64) (ow i64)
+                  (ci i64) (kh i64) (kw i64) (acc f64)) -> f64
+  (let* ((cin (nth-i g 1)) (hin (nth-i g 2)) (win (nth-i g 3)) (cout (nth-i g 4))
+         (cin-g (fx/ cin (nth-i g 13))))
+    (cond ((fx>= ci cin-g) acc)
+          ((fx>= kh (nth-i g 5)) (conv2-elem g sx sw b co oh ow (fx+ ci 1) 0 0 acc))
+          ((fx>= kw (nth-i g 6)) (conv2-elem g sx sw b co oh ow ci (fx+ kh 1) 0 acc))
+          (t (let* ((chan (fx+ (fx* (fx/ co (fx/ cout (nth-i g 13))) cin-g) ci))
+                    (ih (fx+ (fx- (fx* oh (nth-i g 7)) (nth-i g 9)) (fx* kh (nth-i g 11))))
+                    (iw (fx+ (fx- (fx* ow (nth-i g 8)) (nth-i g 10)) (fx* kw (nth-i g 12)))))
+               (conv2-elem g sx sw b co oh ow ci kh (fx+ kw 1)
+                           (if (or (fx< ih 0) (fx>= ih hin) (fx< iw 0) (fx>= iw win))
+                             acc
+                             (f64+ acc
+                                   (f64* (vof sx (fx+ (fx* (fx+ (fx* (fx+ (fx* b cin) chan) hin)
+                                                                ih) win) iw))
+                                         (vof sw (fx+ (fx* (fx+ (fx* (fx+ (fx* co cin-g) ci)
+                                                                      (nth-i g 5)) kh)
+                                                                (nth-i g 6)) kw)))))))))))
+
+;; Bias seed value for an oracle channel, or zero for a bias-free call.
+(def- bias-of ((sb i64) (co i64)) -> f64 (if (fx= sb 0) 0.0 (vof sb co)))
+
+;; Every 2D convolution value in channel-major order.
+(def- conv2-expected ((g (list i64)) (sx i64) (sw i64) (sb i64)
+                      (b i64) (co i64) (oh i64) (ow i64) (acc (list f64))) -> (list f64)
+  (cond ((fx>= b (nth-i g 0)) (reverse acc))
+        ((fx>= co (nth-i g 4)) (conv2-expected g sx sw sb (fx+ b 1) 0 0 0 acc))
+        ((fx>= oh (nth-i g 14)) (conv2-expected g sx sw sb b (fx+ co 1) 0 0 acc))
+        ((fx>= ow (nth-i g 15)) (conv2-expected g sx sw sb b co (fx+ oh 1) 0 acc))
+        (t (conv2-expected g sx sw sb b co oh (fx+ ow 1)
+                           (cons (conv2-elem g sx sw b co oh ow 0 0 0 (bias-of sb co)) acc)))))
+
+;; Every patch token in token-major order.
+(def- patch-expected ((g (list i64)) (sx i64) (sw i64) (sb i64)
+                      (b i64) (oh i64) (ow i64) (co i64) (acc (list f64))) -> (list f64)
+  (cond ((fx>= b (nth-i g 0)) (reverse acc))
+        ((fx>= oh (nth-i g 14)) (patch-expected g sx sw sb (fx+ b 1) 0 0 0 acc))
+        ((fx>= ow (nth-i g 15)) (patch-expected g sx sw sb b (fx+ oh 1) 0 0 acc))
+        ((fx>= co (nth-i g 4)) (patch-expected g sx sw sb b oh (fx+ ow 1) 0 acc))
+        (t (patch-expected g sx sw sb b oh ow (fx+ co 1)
+                           (cons (conv2-elem g sx sw b co oh ow 0 0 0 (bias-of sb co)) acc)))))
+
+;; Grouped dilated 2D convolution, a depthwise case, and the legacy dense form.
+(def- test-conv2d! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((g (list 2 4 6 7 6 3 2 2 1 1 2 2 2 2 2 9))
+         (x (mk c (rt/DT-F32) (list 2 4 6 7) 21))
+         (w (mk c (rt/DT-F32) (list 6 2 3 2) 22))
+         (bias (mk c (rt/DT-F32) (list 6) 23))
+         (y (call! c "CPU_CONV2D" (strs (list x w bias 2 4 6 7 6 3 2 2 1 1 2 2 2 2))))
+         (a (check! c "CPU_CONV2D grouped+dilated+strided+padded+bias" y (list 2 6 2 9)
+                    (conv2-expected g 21 22 23 0 0 0 0 (list)) 3.0e-6))
+         (g2 (list 1 3 4 5 3 3 3 1 1 1 1 1 1 3 4 5))
+         (x2 (mk c (rt/DT-F32) (list 1 3 4 5) 24))
+         (w2 (mk c (rt/DT-F32) (list 3 1 3 3) 25))
+         (y2 (call! c "CPU_CONV2D"
+                    (append (strs (list x2 w2))
+                            (cons "0" (strs (list 1 3 4 5 3 3 3 1 1 1 1 1 1 3))))))
+         (b (check! c "CPU_CONV2D depthwise, no bias" y2 (list 1 3 4 5)
+                    (conv2-expected g2 24 25 0 0 0 0 0 (list)) 3.0e-6))
+         (g3 (list 1 2 5 5 4 3 3 2 2 1 0 1 1 1 3 2))
+         (x3 (mk c (rt/DT-F32) (list 1 2 5 5) 26))
+         (w3 (mk c (rt/DT-F32) (list 4 2 3 3) 27))
+         (b3 (mk c (rt/DT-F32) (list 4) 28))
+         (y3 (call! c "CPU_CONV2D_FWD" (strs (list x3 w3 b3 1 2 5 5 4 3 3 2 2 1 0))))
+         (d (check! c "CPU_CONV2D_FWD legacy dense" y3 (list 1 4 3 2)
+                    (conv2-expected g3 26 27 28 0 0 0 0 (list)) 3.0e-6)))
+    (+ a b d)))
+
+;; One transposed value, summed over input positions and taps that land on it.
+(def- conv-t-elem ((g (list i64)) (sx i64) (sw i64)
+                   (b i64) (co i64) (oh i64) (ow i64)
+                   (ci i64) (kh i64) (kw i64) (acc f64)) -> f64
+  (let* ((cin (nth-i g 1)) (hin (nth-i g 2)) (win (nth-i g 3)) (cout (nth-i g 4))
+         (cin-g (fx/ cin (nth-i g 13))) (cout-g (fx/ cout (nth-i g 13))))
+    (cond ((fx>= ci cin-g) acc)
+          ((fx>= kh (nth-i g 5)) (conv-t-elem g sx sw b co oh ow (fx+ ci 1) 0 0 acc))
+          ((fx>= kw (nth-i g 6)) (conv-t-elem g sx sw b co oh ow ci (fx+ kh 1) 0 acc))
+          (t (let* ((group (fx/ co cout-g))
+                    (chan (fx+ (fx* group cin-g) ci))
+                    (nh (fx- (fx+ oh (nth-i g 9)) (fx* kh (nth-i g 11))))
+                    (nw (fx- (fx+ ow (nth-i g 10)) (fx* kw (nth-i g 12))))
+                    (hits (and (fx= (fxmod nh (nth-i g 7)) 0) (fx= (fxmod nw (nth-i g 8)) 0)))
+                    (ih (if hits (fx/ nh (nth-i g 7)) -1))
+                    (iw (if hits (fx/ nw (nth-i g 8)) -1)))
+               (conv-t-elem g sx sw b co oh ow ci kh (fx+ kw 1)
+                            (if (or (fx< ih 0) (fx>= ih hin) (fx< iw 0) (fx>= iw win))
+                              acc
+                              (f64+ acc
+                                    (f64* (vof sx (fx+ (fx* (fx+ (fx* (fx+ (fx* b cin) chan) hin)
+                                                                 ih) win) iw))
+                                          (vof sw (fx+ (fx* (fx+ (fx* (fx+ (fx* chan cout-g)
+                                                                            (fx- co (fx* group cout-g)))
+                                                                      (nth-i g 5)) kh)
+                                                                 (nth-i g 6)) kw)))))))))))
+
+;; Every transposed value in tensor order.
+(def- conv-t-expected ((g (list i64)) (sx i64) (sw i64) (sb i64)
+                       (b i64) (co i64) (oh i64) (ow i64) (acc (list f64))) -> (list f64)
+  (cond ((fx>= b (nth-i g 0)) (reverse acc))
+        ((fx>= co (nth-i g 4)) (conv-t-expected g sx sw sb (fx+ b 1) 0 0 0 acc))
+        ((fx>= oh (nth-i g 14)) (conv-t-expected g sx sw sb b (fx+ co 1) 0 0 acc))
+        ((fx>= ow (nth-i g 15)) (conv-t-expected g sx sw sb b co (fx+ oh 1) 0 acc))
+        (t (conv-t-expected g sx sw sb b co oh (fx+ ow 1)
+                            (cons (conv-t-elem g sx sw b co oh ow 0 0 0 (bias-of sb co))
+                                  acc)))))
+
+;; Grouped transposed convolution with output padding, plus the legacy form.
+(def- test-conv-transpose! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((g (list 2 4 3 4 6 3 2 2 3 1 1 1 2 2 6 12))
+         (x (mk c (rt/DT-F32) (list 2 4 3 4) 31))
+         (w (mk c (rt/DT-F32) (list 4 3 3 2) 32))
+         (bias (mk c (rt/DT-F32) (list 6) 33))
+         (y (call! c "CPU_CONV_TRANSPOSE2D"
+                   (strs (list x w bias 2 4 3 4 6 3 2 1 1 2 3 1 2 1 2 2))))
+         (a (check! c "CPU_CONV_TRANSPOSE2D grouped+output_padding+dilation" y
+                    (list 2 6 6 12) (conv-t-expected g 31 32 33 0 0 0 0 (list)) 3.0e-6))
+         (g2 (list 1 2 4 4 3 3 3 1 1 1 1 1 1 1 4 4))
+         (x2 (mk c (rt/DT-F32) (list 1 2 4 4) 34))
+         (w2 (mk c (rt/DT-F32) (list 2 3 3 3) 35))
+         (y2 (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                    (append (strs (list x2 w2))
+                            (cons "none" (strs (list 1 2 4 4 3 3 3 1 1))))))
+         (b (check! c "CPU_CONV_TRANSPOSE2D_FWD legacy stride 1" y2 (list 1 3 4 4)
+                    (conv-t-expected g2 34 35 0 0 0 0 0 (list)) 3.0e-6)))
+    (fx+ a b)))
+
+;; ViT patch projection in token order, default and padded f64 forms.
+(def- test-patch! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((g (list 2 3 8 9 5 4 3 4 3 0 0 1 1 1 2 3))
+         (x (mk c (rt/DT-F32) (list 2 3 8 9) 41))
+         (w (mk c (rt/DT-F32) (list 5 3 4 3) 42))
+         (bias (mk c (rt/DT-F32) (list 5) 43))
+         (y (call! c "CPU_PATCH_EMBED" (strs (list x w bias 2 3 8 9 5 4 3))))
+         (a (check! c "CPU_PATCH_EMBED ViT tokens (B, patches, Cout)" y (list 2 6 5)
+                    (patch-expected g 41 42 43 0 0 0 0 (list)) 4.0e-6))
+         (g2 (list 1 2 5 6 3 3 3 2 2 1 1 1 1 1 3 3))
+         (x2 (mk c (rt/DT-F64) (list 1 2 5 6) 44))
+         (w2 (mk c (rt/DT-F64) (list 3 2 3 3) 45))
+         (y2 (call! c "CPU_PATCH_EMBED"
+                    (append (strs (list x2 w2))
+                            (cons "none" (strs (list 1 2 5 6 3 3 3 2 2 1 1))))))
+         (b (check! c "CPU_PATCH_EMBED overlapping padded f64" y2 (list 1 9 3)
+                    (patch-expected g2 44 45 0 0 0 0 0 (list)) 1.0e-13)))
+    (fx+ a b)))
+
+;; --------------------------------------------------------------------
+;; Padding against literal expectations
+;; --------------------------------------------------------------------
+
+;; Constant, reflect, and replicate rows and planes, corners included.
+(def- test-pad! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F64) (list 2 4) (list 1.0 2.0 3.0 4.0 10.0 20.0 30.0 40.0)))
+         (a (check! c "CPU_PAD1D constant value"
+                    (call! c "CPU_PAD1D" (append (strs (list x 2 4 2 1)) (list "constant" "-2.5")))
+                    (list 2 7)
+                    (list -2.5 -2.5 1.0 2.0 3.0 4.0 -2.5 -2.5 -2.5 10.0 20.0 30.0 40.0 -2.5)
+                    0.0))
+         (b (check! c "CPU_PAD_1D legacy reflect flag"
+                    (call! c "CPU_PAD_1D" (strs (list x 2 4 2 3 1)))
+                    (list 2 9)
+                    (list 3.0 2.0 1.0 2.0 3.0 4.0 3.0 2.0 1.0
+                          30.0 20.0 10.0 20.0 30.0 40.0 30.0 20.0 10.0)
+                    0.0))
+         (d (check! c "CPU_PAD1D replicate past the length"
+                    (call! c "CPU_PAD1D" (append (strs (list x 2 4 5 0)) (list "replicate")))
+                    (list 2 9)
+                    (list 1.0 1.0 1.0 1.0 1.0 1.0 2.0 3.0 4.0
+                          10.0 10.0 10.0 10.0 10.0 10.0 20.0 30.0 40.0)
+                    0.0))
+         (p (mk-list c (rt/DT-F32) (list 1 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (e (check! c "CPU_PAD2D reflect with corners"
+                    (call! c "CPU_PAD2D" (append (strs (list p 1 2 3 1 1)) (list "reflect")))
+                    (list 1 4 5)
+                    (list 5.0 4.0 5.0 6.0 5.0
+                          2.0 1.0 2.0 3.0 2.0
+                          5.0 4.0 5.0 6.0 5.0
+                          2.0 1.0 2.0 3.0 2.0)
+                    0.0))
+         (f (check! c "CPU_PAD2D four-sided replicate"
+                    (call! c "CPU_PAD2D" (append (strs (list p 1 2 3 1 0 2 1)) (list "replicate")))
+                    (list 1 3 6)
+                    (list 1.0 1.0 1.0 2.0 3.0 3.0
+                          1.0 1.0 1.0 2.0 3.0 3.0
+                          4.0 4.0 4.0 5.0 6.0 6.0)
+                    0.0))
+         (h (check! c "CPU_PAD_2D legacy constant zero"
+                    (call! c "CPU_PAD_2D" (strs (list p 1 2 3 1 1 0)))
+                    (list 1 4 5)
+                    (list 0.0 0.0 0.0 0.0 0.0
+                          0.0 1.0 2.0 3.0 0.0
+                          0.0 4.0 5.0 6.0 0.0
+                          0.0 0.0 0.0 0.0 0.0)
+                    0.0)))
+    (+ a b d e f h)))
+
+;; --------------------------------------------------------------------
+;; Rotary embedding from known angles
+;; --------------------------------------------------------------------
+
+;; Angle of one table entry; a broadcast table does not depend on the outer row.
+(def- rope-angle ((outer i64) (s i64) (j i64)) -> f64
+  (f64* 0.21 (f64 (fx+ (fx* (fx+ s 1) (fx+ j 2)) (fx* outer 3)))))
+
+;; One expected rotary element in either pair layout.
+(def- rope-elem ((outer i64) (seq i64) (half i64) (stride i64) (mode i64)
+                 (seed i64) (flat i64)) -> f64
+  (let* ((row (fx/ flat (fx* 2 half))) (col (fxmod flat (fx* 2 half)))
+         (j (cond ((fx= mode 0) (fxshr col 1)) ((fx< col half) col) (t (fx- col half))))
+         (second (if (fx= mode 0) (fx= (fxand col 1) 1) (fx>= col half)))
+         (base (fx* row (fx* 2 half)))
+         (a (vof seed (fx+ base (if (fx= mode 0) (fx* 2 j) j))))
+         (b (vof seed (fx+ base (if (fx= mode 0) (fx+ (fx* 2 j) 1) (fx+ j half)))))
+         (angle (rope-angle (if (fx= stride 0) 0 (fx/ row seq)) (fxmod row seq) j)))
+    (if second
+      (f64+ (f64* a (mp/sin angle)) (f64* b (mp/cos angle)))
+      (f64- (f64* a (mp/cos angle)) (f64* b (mp/sin angle))))))
+
+;; Builds a cosine or sine table for a broadcast or per-outer layout.
+(def- rope-table ((seq i64) (half i64) (stride i64) (n i64) (sine bool)) -> (list f64)
+  (list-of n (lambda (i)
+               (let* ((outer (if (fx= stride 0) 0 (fx/ i stride)))
+                      (within (if (fx= stride 0) i (fxmod i stride)))
+                      (angle (rope-angle outer (fx/ within half) (fxmod within half))))
+                 (if sine (mp/sin angle) (mp/cos angle))))))
+
+;; Interleaved f32 with a broadcast table, and half-rotated f64 with outer tables.
+(def- test-rope! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk c (rt/DT-F32) (list 2 3 8) 51))
+         (cs (mk-list c (rt/DT-F32) (list 3 4) (rope-table 3 4 0 12 nil)))
+         (sn (mk-list c (rt/DT-F32) (list 3 4) (rope-table 3 4 0 12 t)))
+         (y (call! c "CPU_ROPE_INTERLEAVED" (strs (list x cs sn 2 3 4 0))))
+         (a (check! c "CPU_ROPE_INTERLEAVED f32 broadcast table" y (list 2 3 8)
+                    (list-of 48 (lambda (i) (rope-elem 2 3 4 0 0 51 i))) 3.0e-7))
+         (x2 (mk c (rt/DT-F64) (list 2 2 6) 52))
+         (cs2 (mk-list c (rt/DT-F64) (list 2 2 3) (rope-table 2 3 6 12 nil)))
+         (sn2 (mk-list c (rt/DT-F64) (list 2 2 3) (rope-table 2 3 6 12 t)))
+         (y2 (call! c "CPU_ROPE" (append (strs (list x2 cs2 sn2 2 2 3 6)) (list "half"))))
+         (b (check! c "CPU_ROPE half-rotated f64 per-outer table" y2 (list 2 2 6)
+                    (list-of 24 (lambda (i) (rope-elem 2 2 3 6 1 52 i))) 1.0e-14)))
+    (fx+ a b)))
+
+;; --------------------------------------------------------------------
+;; Attention oracle
+;; --------------------------------------------------------------------
+
+;; Keys a query sees under bottom-right causal alignment.
+(def- attn-nkeys ((g (list i64)) (i i64)) -> i64
+  (if (fx= (nth-i g 7) 0)
+    (nth-i g 4)
+    (let ((n (fx+ (fx+ i 1) (fx- (nth-i g 4) (nth-i g 3)))))
+      (cond ((fx< n 0) 0) ((fx> n (nth-i g 4)) (nth-i g 4)) (t n)))))
+
+;; Dot product of seeded query and key rows.
+(def- attn-dot ((g (list i64)) (sq-seed i64) (sk-seed i64)
+                (qbase i64) (kbase i64) (i i64) (acc f64)) -> f64
+  (if (fx>= i (nth-i g 5))
+    acc
+    (attn-dot g sq-seed sk-seed qbase kbase (fx+ i 1)
+              (f64+ acc (f64* (vof sq-seed (fx+ qbase i)) (vof sk-seed (fx+ kbase i)))))))
+
+;; One biased attention score; bias seed zero means no bias tensor.
+(def- attn-score ((g (list i64)) (seeds (list i64)) (scale f64)
+                  (b i64) (h i64) (i i64) (j i64)) -> f64
+  (let* ((hk (fx/ h (fx/ (nth-i g 1) (nth-i g 2))))
+         (qbase (fx* (fx+ (fx* (fx+ (fx* b (nth-i g 1)) h) (nth-i g 3)) i) (nth-i g 5)))
+         (kbase (fx* (fx+ (fx* (fx+ (fx* b (nth-i g 2)) hk) (nth-i g 4)) j) (nth-i g 5)))
+         (bias (if (fx= (nth-i seeds 3) 0)
+                 0.0
+                 (vof (nth-i seeds 3)
+                      (fx+ (fx* (fx+ (fx* b (nth-i g 3)) i) (nth-i g 4)) j)))))
+    (f64+ (f64* (attn-dot g (nth-i seeds 0) (nth-i seeds 1) qbase kbase 0 0.0) scale) bias)))
+
+;; Largest visible score in a row.
+(def- attn-max ((g (list i64)) (seeds (list i64)) (scale f64)
+                (b i64) (h i64) (i i64) (jn i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j jn)
+    acc
+    (let ((s (attn-score g seeds scale b h i j)))
+      (attn-max g seeds scale b h i jn (fx+ j 1) (if (or (fx= j 0) (f64> s acc)) s acc)))))
+
+;; Softmax denominator of a row.
+(def- attn-sum ((g (list i64)) (seeds (list i64)) (scale f64)
+                (b i64) (h i64) (i i64) (jn i64) (j i64) (m f64) (acc f64)) -> f64
+  (if (fx>= j jn)
+    acc
+    (attn-sum g seeds scale b h i jn (fx+ j 1) m
+              (f64+ acc (mp/exp (f64- (attn-score g seeds scale b h i j) m))))))
+
+;; One output column as a probability-weighted sum of values.
+(def- attn-col ((g (list i64)) (seeds (list i64)) (scale f64)
+                (b i64) (h i64) (i i64) (jn i64) (j i64) (m f64) (col i64) (acc f64)) -> f64
+  (if (fx>= j jn)
+    acc
+    (let* ((hk (fx/ h (fx/ (nth-i g 1) (nth-i g 2))))
+           (p (mp/exp (f64- (attn-score g seeds scale b h i j) m))))
+      (attn-col g seeds scale b h i jn (fx+ j 1) m col
+                (f64+ acc (f64* p (vof (nth-i seeds 2)
+                                       (fx+ (fx* (fx+ (fx* (fx+ (fx* b (nth-i g 2)) hk)
+                                                           (nth-i g 4)) j)
+                                                      (nth-i g 6)) col))))))))
+
+;; Every attention output in tensor order, masked rows as exact zeros.
+(def- attn-expected ((g (list i64)) (seeds (list i64)) (scale f64)
+                     (b i64) (h i64) (i i64) (col i64) (acc (list f64))) -> (list f64)
+  (cond ((fx>= b (nth-i g 0)) (reverse acc))
+        ((fx>= h (nth-i g 1)) (attn-expected g seeds scale (fx+ b 1) 0 0 0 acc))
+        ((fx>= i (nth-i g 3)) (attn-expected g seeds scale b (fx+ h 1) 0 0 acc))
+        ((fx>= col (nth-i g 6)) (attn-expected g seeds scale b h (fx+ i 1) 0 acc))
+        (t (let* ((jn (attn-nkeys g i))
+                  (value (if (fx= jn 0)
+                           0.0
+                           (let ((m (attn-max g seeds scale b h i jn 0 0.0)))
+                             (f64/ (attn-col g seeds scale b h i jn 0 m col 0.0)
+                                   (attn-sum g seeds scale b h i jn 0 m 0.0))))))
+             (attn-expected g seeds scale b h i (fx+ col 1) (cons value acc))))))
+
+;; Causal GQA, biased MQA, the legacy biased wire, and a fully masked bias row.
+(def- test-sdpa! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((g (list 2 4 2 3 5 4 3 1))
+         (q (mk c (rt/DT-F64) (list 2 4 3 4) 61))
+         (k (mk c (rt/DT-F64) (list 2 2 5 4) 62))
+         (v (mk c (rt/DT-F64) (list 2 2 5 3) 63))
+         (y (call! c "CPU_SDPA"
+                   (append (strs (list q k v))
+                           (cons "none" (append (strs (list 2 4 2 3 5 4 3 1)) (list "0.5"))))))
+         (a (check! c "CPU_SDPA causal GQA, Dv differs, f64" y (list 2 4 3 3)
+                    (attn-expected g (list 61 62 63 0) 0.5 0 0 0 0 (list)) 1.0e-13))
+         (g2 (list 2 4 1 3 5 4 4 0))
+         (bias (mk c (rt/DT-F64) (list 2 1 3 5) 64))
+         (v2 (mk c (rt/DT-F64) (list 2 1 5 4) 65))
+         (k2 (mk c (rt/DT-F64) (list 2 1 5 4) 66))
+         (y2 (call! c "CPU_SDPA"
+                    (append (strs (list q k2 v2 bias 2 4 1 3 5 4 4 0)) (list "0.25"))))
+         (b (check! c "CPU_SDPA biased MQA with broadcast bias" y2 (list 2 4 3 4)
+                    (attn-expected g2 (list 61 66 65 64) 0.25 0 0 0 0 (list)) 1.0e-13))
+         (g3 (list 2 1 1 3 4 3 3 1))
+         (q3 (mk c (rt/DT-F32) (list 2 3 3) 67))
+         (k3 (mk c (rt/DT-F32) (list 2 4 3) 68))
+         (v3 (mk c (rt/DT-F32) (list 2 4 3) 69))
+         (b3 (mk c (rt/DT-F32) (list 2 3 4) 70))
+         (y3 (call! c "CPU_SDPA_BIAS_FWD"
+                    (append (strs (list q3 k3 v3 b3 2 3 4 3 1))
+                            (cons "0x3fe0000000000000" (strs (list 12 4 1))))))
+         (d (check! c "CPU_SDPA_BIAS_FWD legacy strides, hex scale, f32" y3 (list 2 1 3 3)
+                    (attn-expected g3 (list 67 68 69 70) 0.5 0 0 0 0 (list)) 5.0e-7))
+         (q4 (mk-list c (rt/DT-F64) (list 1 2 2) (list 0.0 0.0 0.0 0.0)))
+         (k4 (mk-list c (rt/DT-F64) (list 1 2 2) (list 0.0 0.0 0.0 0.0)))
+         (v4 (mk-list c (rt/DT-F64) (list 1 2 2) (list 2.0 4.0 6.0 8.0)))
+         (b4 (mk-list c (rt/DT-F64) (list 1 2 2)
+                      (list (bits->f64 18442240474082181120)
+                            (bits->f64 18442240474082181120) 0.0 0.0)))
+         (y4 (call! c "CPU_SDPA_BIAS_FWD"
+                    (append (strs (list q4 k4 v4 b4 1 2 2 2 0)) (cons "1.0" (strs (list 4 2 1))))))
+         (e (check! c "CPU_SDPA all-minus-infinity row is zero" y4 (list 1 1 2 2)
+                    (list 0.0 0.0 4.0 6.0) 1.0e-15))
+         (y5 (call! c "CPU_SDPA"
+                    (append (strs (list q3 k3 v3 2 3 4 3 1)) (list "0.5"))))
+         (f (check! c "CPU_SDPA plain causal" y5 (list 2 1 3 3)
+                    (attn-expected g3 (list 67 68 69 0) 0.5 0 0 0 0 (list)) 5.0e-7)))
+    (+ a b d e f)))
+
+;; --------------------------------------------------------------------
+;; iSTFT reconstruction from a direct-DFT STFT
+;; --------------------------------------------------------------------
+
+;; Signal being reconstructed: two tones plus a deterministic rough part.
+(def- sig ((i i64)) -> f64
+  (f64+ (f64+ (mp/sin (f64* 0.17 (f64 i))) (f64* 0.4 (mp/cos (f64* 0.043 (f64 i)))))
+        (f64* 0.2 (vof 9 i))))
+
+;; Window entry by kind: periodic Hann, or a positive raised cosine.
+(def- window-val ((kind i64) (win-n i64) (j i64)) -> f64
+  (if (fx= kind 0)
+    (f64- 0.5 (f64* 0.5 (mp/cos (f64* 6.283185307179586 (f64/ (f64 j) (f64 win-n))))))
+    (f64+ 0.75 (f64* 0.25 (mp/cos (f64* 6.283185307179586
+                                        (f64/ (f64- (f64 j) (f64/ (f64 (fx- win-n 1)) 2.0))
+                                              (f64 win-n))))))))
+
+;; Window at a frame position, with a short window centered in n_fft.
+(def- frame-window ((g (list i64)) (i i64)) -> f64
+  (let ((j (fx- i (fxshr (fx- (nth-i g 0) (nth-i g 5)) 1))))
+    (if (or (fx< j 0) (fx>= j (nth-i g 5))) 0.0 (window-val (nth-i g 6) (nth-i g 5) j))))
+
+;; Raw synthesis-span sample; centered calls pad the signal with silence.
+(def- raw-sig ((g (list i64)) (pos i64)) -> f64
+  (let ((i (fx- pos (nth-i g 3))))
+    (if (or (fx< i 0) (fx>= i (nth-i g 4))) 0.0 (sig i))))
+
+;; One direct DFT sum over a windowed frame, real or imaginary by flag.
+(def- dft-sum ((g (list i64)) (frame i64) (bin i64) (imag bool) (i i64) (acc f64)) -> f64
+  (if (fx>= i (nth-i g 0))
+    acc
+    (let* ((angle (f64* -6.283185307179586
+                        (f64/ (f64 (fx* bin i)) (f64 (nth-i g 0)))))
+           (x (f64* (raw-sig g (fx+ (fx* frame (nth-i g 1)) i)) (frame-window g i))))
+      (dft-sum g frame bin imag (fx+ i 1)
+               (f64+ acc (f64* x (if imag (mp/sin angle) (mp/cos angle))))))))
+
+;; Whole half-spectrum, one direct DFT bin at a time.
+(def- spectrum ((g (list i64)) (imag bool)) -> (list f64)
+  (let ((bins (fx+ (fxshr (nth-i g 0) 1) 1)))
+    (list-of (fx* (nth-i g 2) bins)
+             (lambda (i) (dft-sum g (fx/ i bins) (fxmod i bins) imag 0 0.0)))))
+
+;; One STFT then iSTFT round trip, checked against the original samples.
+(def- istft-case! ((c Ctx) (name str) (g (list i64)) (center i64) (out-len i64))
+    -> i64 (!io !ffi !dyn)
+  (let* ((bins (fx+ (fxshr (nth-i g 0) 1) 1))
+         (re (mk-list c (rt/DT-F64) (list (nth-i g 2) bins) (spectrum g nil)))
+         (im (mk-list c (rt/DT-F64) (list (nth-i g 2) bins) (spectrum g t)))
+         (win (mk-list c (rt/DT-F64) (list (nth-i g 5))
+                       (list-of (nth-i g 5) (lambda (j) (window-val (nth-i g 6) (nth-i g 5) j)))))
+         (y (call! c "CPU_ISTFT_F64"
+                   (strs (list re im win (nth-i g 0) (nth-i g 1) center out-len)))))
+    (check! c name y (list (nth-i g 4)) (list-of (nth-i g 4) (lambda (i) (sig i))) 1.0e-12)))
+
+;; Radix-2 Hann, odd-size Bluestein, a short custom window, and no centering.
+(def- test-istft! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((a (istft-case! c "CPU_ISTFT_F64 radix-2 Hann center reconstruction"
+                         (list 64 16 13 32 192 64 0) 1 0))
+         (b (istft-case! c "CPU_ISTFT_F64 Bluestein n_fft=45 reconstruction"
+                         (list 45 9 15 22 126 45 0) 1 126))
+         (d (istft-case! c "CPU_ISTFT_F64 short centered window"
+                         (list 32 8 13 16 96 16 0) 1 0))
+         (e (istft-case! c "CPU_ISTFT_F64 custom window, no centering"
+                         (list 32 8 10 0 104 32 1) 0 0))
+         ;; M1: 8256 samples with n_fft = 64, hop = 16, 517 frames. The
+         ;; block edge at 8192 falls inside the signal, so a synthesis that
+         ;; stopped at one block would end at exactly 8192 samples.
+         (f (istft-case! c "CPU_ISTFT_F64 over 8192 samples across the block edge"
+                         (list 64 16 517 32 8256 64 0) 1 0)))
+    (+ a b d e f)))
+
+;; --------------------------------------------------------------------
+;; Error paths across every family
+;; --------------------------------------------------------------------
+
+;; Parse, dtype, geometry, and spectrum failures, each with its wire code.
+(def- test-errors! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk c (rt/DT-F32) (list 16) 81))
+         (w (mk c (rt/DT-F32) (list 9) 82))
+         (xd (mk c (rt/DT-F64) (list 16) 83))
+         (short (mk c (rt/DT-F32) (list 7) 85))
+         (counts
+           (list
+             (check-err! c "conv1d arity" "CPU_CONV1D_FWD" (strs (list x w 0 1 1 16)) "ERR_PARSE")
+             (check-err! c "conv1d bad integer" "CPU_CONV1D_FWD"
+                         (append (strs (list x w 0 1 1 16 1 1 1 0)) (list "z")) "ERR_PARSE")
+             (check-err! c "conv2d f64 rejected" "CPU_CONV2D_FWD"
+                         (strs (list xd w 0 1 1 4 4 1 3 3 1 1 1 1)) "ERR_DTYPE")
+             (check-err! c "conv1d groups do not divide" "CPU_CONV1D"
+                         (strs (list x w 0 1 4 4 6 1 1 0 4)) "ERR_INVALID_ARG")
+             (check-err! c "conv2d kernel wider than input" "CPU_CONV2D"
+                         (strs (list x w 0 1 1 4 4 1 9 1 1 1 0 0)) "ERR_INVALID_ARG")
+             (check-err! c "transposed output padding too large" "CPU_CONV_TRANSPOSE2D"
+                         (strs (list x w 0 1 1 4 4 1 3 3 1 1 2 2 2 0 1 1 1)) "ERR_INVALID_ARG")
+             (check-err! c "reflect reaches far edge" "CPU_PAD_2D"
+                         (strs (list x 1 4 4 4 0 1)) "ERR_INVALID_ARG")
+             (check-err! c "pad unknown mode" "CPU_PAD1D"
+                         (append (strs (list x 1 16 1 1)) (list "wrap")) "ERR_PARSE")
+             (check-err! c "rope cos table too short" "CPU_ROPE"
+                         (strs (list x short x 1 2 4 0)) "ERR_INVALID_ARG")
+             (check-err! c "rope dtype mismatch" "CPU_ROPE"
+                         (strs (list x xd x 1 2 4 0)) "ERR_DTYPE")
+             (check-err! c "sdpa heads do not divide" "CPU_SDPA"
+                         (append (strs (list xd xd xd))
+                                 (cons "none" (append (strs (list 1 3 2 2 2 2 2 0))
+                                                      (list "0.5"))))
+                         "ERR_INVALID_ARG")
+             (check-err! c "sdpa bad scale" "CPU_SDPA"
+                         (append (strs (list xd xd xd 1 2 2 4 0)) (list "0.5x")) "ERR_PARSE")
+             (check-err! c "sdpa causal flag" "CPU_SDPA"
+                         (append (strs (list xd xd xd 1 2 2 4 2)) (list "0.5")) "ERR_INVALID_ARG")
+             (check-err! c "patch kernel too large" "CPU_PATCH_EMBED"
+                         (strs (list x w 0 1 1 4 4 1 9 9)) "ERR_INVALID_ARG")
+             (check-err! c "conv2d zero groups" "CPU_CONV2D"
+                         (strs (list x w 0 1 1 4 4 1 3 3 1 1 1 1 1 1 0)) "ERR_INVALID_ARG")
+             (check-err! c "unknown tensor handle" "CPU_PAD1D"
+                         (strs (list 9999 1 4 1 1 0)) "ERR_STALE_HANDLE"))))
+    (fx+ (length counts) (test-istft-errors! c))))
+
+;; iSTFT parameter, dtype, spectrum, window, and NOLA failures.
+(def- test-istft-errors! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((re (mk-list c (rt/DT-F64) (list 1 3) (list 1.0 0.5 0.25)))
+         (im (mk-list c (rt/DT-F64) (list 1 3) (list 0.0 0.1 0.0)))
+         (win (mk-list c (rt/DT-F64) (list 4) (list 1.0 1.0 1.0 1.0)))
+         (zero (mk-list c (rt/DT-F64) (list 4) (list 0.0 0.0 0.0 0.0)))
+         (gap (mk-list c (rt/DT-F64) (list 4) (list 1.0 0.0 1.0 1.0)))
+         (nan (mk-list c (rt/DT-F64) (list 1 3)
+                       (list 1.0 (bits->f64 9221120237041090560) 0.0)))
+         (f32 (mk c (rt/DT-F32) (list 4) 84))
+         (counts
+           (list
+             (check-err! c "istft arity" "CPU_ISTFT_F64" (strs (list re im win 4 2 0)) "ERR_PARSE")
+             (check-err! c "istft n_fft below 2" "CPU_ISTFT_F64"
+                         (strs (list re im win 1 1 0 0)) "ERR_INVALID_ARG")
+             (check-err! c "istft zero n_fft" "CPU_ISTFT_F64"
+                         (strs (list re im win 0 1 0 0)) "ERR_INVALID_ARG")
+             (check-err! c "istft hop past n_fft" "CPU_ISTFT_F64"
+                         (strs (list re im win 4 5 0 0)) "ERR_INVALID_ARG")
+             (check-err! c "istft f32 window" "CPU_ISTFT_F64"
+                         (strs (list re im f32 4 2 0 0)) "ERR_DTYPE")
+             (check-err! c "istft NaN spectrum" "CPU_ISTFT_F64"
+                         (strs (list nan im win 4 4 0 0)) "ERR_INVALID_ARG")
+             (check-err! c "istft zero window" "CPU_ISTFT_F64"
+                         (strs (list re im zero 4 4 0 0)) "ERR_INVALID_ARG")
+             (check-err! c "istft NOLA gap" "CPU_ISTFT_F64"
+                         (strs (list re im gap 4 4 0 0)) "ERR_INVALID_ARG")
+             (check-err! c "istft output past span" "CPU_ISTFT_F64"
+                         (strs (list re im win 4 4 1 99)) "ERR_INVALID_ARG"))))
+    (length counts)))
+
+;; Live tensor slots in a session, read from the frozen header's count field
+;; (offset 8, as test_cpu_rt_iface reads it). A refused call must not move it.
+(def- live-slots ((c Ctx)) -> i64 !ffi
+  (ffi-read-i64-fx (rt/rtstate-raw (ctx-st c)) 8))
+
+;; Handle high-water mark (offset 112): unlike the live count, a freed
+;; handle still advances it, so an overflowing iSTFT must leave this alone.
+(def- handle-end ((c Ctx)) -> i64 !ffi
+  (ffi-read-i64-fx (rt/rtstate-raw (ctx-st c)) 112))
+
+;; Next handle (offset 0): an allocate-and-free overflow would leave the
+;; live count and the block end alone but still advance this, so the
+;; overflow check below compares it too.
+(def- next-handle ((c Ctx)) -> i64 !ffi
+  (ffi-read-i64-fx (rt/rtstate-raw (ctx-st c)) 0))
+
+;; Raw f32 bits of one output element, for -0.0 sign checks.
+(def- elem-bits ((c Ctx) (name str) (handle i64) (i i64)) -> i64 !ffi
+  (let* ((slot (out-slot c name handle)))
+    (f64->f32-bits (ld (rt/tensorslot-dtype slot) (rt/tensorslot-host-ptr slot) i))))
+
+;; Requires one output element's raw f32 bits to equal want exactly.
+(def- check-bits! ((c Ctx) (name str) (handle i64) (i i64) (want i64))
+    -> i64 (!io !ffi !dyn)
+  (let ((got (elem-bits c name handle i)))
+    (if (fx= got want)
+      (progn (print (cat "  [PASS] " name " (bits=" (str got) ")")) 1)
+      (error (cat name ": bits " (str got) ", not " (str want))))))
+
+;; Requires every token to refuse as a pad constant, with the exact parse code.
+(def- bad-scalars! ((c Ctx) (x i64) (tokens (list str))) -> i64 (!io !ffi !dyn)
+  (if (null tokens)
+    0
+    (fx+ (check-err! c (cat "pad scalar " (car tokens)) "CPU_PAD1D"
+                     (append (strs (list x 1 16 1 1)) (list "constant" (car tokens)))
+                     "ERR_PARSE")
+         (bad-scalars! c x (cdr tokens)))))
+
+;; Overflow and scalar refusals across every family, then proof that none of
+;; them left a tensor slot behind. The empty-batch cases matter most: a zero
+;; batch makes the tensor products zero, so a derived dimension like a patch
+;; token count or 2*half_d has to be checked on its own or it wraps silently.
+(def- test-hardening! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk c (rt/DT-F32) (list 16) 91))
+         (w (mk c (rt/DT-F32) (list 9) 92))
+         (e32 (mk c (rt/DT-F32) (list 0) 93))
+         (one (mk-list c (rt/DT-F32) (list 1) (list 1.0)))
+         (e64 (mk c (rt/DT-F64) (list 0) 94))
+         (p (mk-list c (rt/DT-F64) (list 2) (list 3.0 4.0)))
+         (re (mk-list c (rt/DT-F64) (list 1 3) (list 1.0 0.5 0.25)))
+         (im (mk-list c (rt/DT-F64) (list 1 3) (list 0.0 0.1 0.0)))
+         (win (mk-list c (rt/DT-F64) (list 4) (list 1.0 1.0 1.0 1.0)))
+         (gap (mk-list c (rt/DT-F64) (list 4) (list 1.0 0.0 1.0 1.0)))
+         (safe "1152921504606846975")
+         (big "4294967296")
+         (before (live-slots c))
+         (counts
+           (list
+             (check-err! c "conv1d dilated kernel overflow" "CPU_CONV1D"
+                         (append (strs (list x w 0 1 1 16 1))
+                                 (cons safe (strs (list 1 0 1 2))))
+                         "ERR_INVALID_ARG")
+             (check-err! c "conv2d padding overflow" "CPU_CONV2D"
+                         (append (strs (list x w 0 1 1 4 4 1 1 1 1 1))
+                                 (cons safe (strs (list 0))))
+                         "ERR_INVALID_ARG")
+             (check-err! c "transposed stride overflow" "CPU_CONV_TRANSPOSE2D"
+                         (append (strs (list x w 0 1 1 4 4 1 1 1 0 0))
+                                 (cons safe (strs (list 1 0 0 1 1 1))))
+                         "ERR_INVALID_ARG")
+             (check-err! c "pad1d span overflow" "CPU_PAD1D"
+                         (append (strs (list x 1 16)) (cons safe (strs (list 0 0))))
+                         "ERR_INVALID_ARG")
+             (check-err! c "pad2d span overflow" "CPU_PAD2D"
+                         (append (strs (list x 1 4 4)) (cons safe (strs (list 0 0))))
+                         "ERR_INVALID_ARG")
+             (check-err! c "patch token count overflow, empty batch" "CPU_PATCH_EMBED"
+                         (append (strs (list e32 one))
+                                 (cons "none"
+                                       (append (strs (list 0 1))
+                                               (cons big (cons big (strs (list 1 1 1)))))))
+                         "ERR_INVALID_ARG")
+             (check-err! c "rope width overflow, empty outer" "CPU_ROPE"
+                         (append (strs (list e32 e32 e32 0 1))
+                                 (list "576460752303423488" "576460752303423488"))
+                         "ERR_INVALID_ARG")
+             (check-err! c "rope table overflow behind a small stride" "CPU_ROPE"
+                         (append (strs (list e32 e32 e32 0))
+                                 (cons big (cons big (strs (list 1)))))
+                         "ERR_INVALID_ARG")
+             (check-err! c "sdpa bias stride overflow, empty batch" "CPU_SDPA"
+                         (append (strs (list e64 e64 e64 e64 0 1 1))
+                                 (cons big (cons big (append (strs (list 1 1 0)) (list "0.5")))))
+                         "ERR_INVALID_ARG")
+             (check-err! c "sdpa legacy bias stride overflow, empty batch" "CPU_SDPA_BIAS_FWD"
+                         (append (strs (list e64 e64 e64 e64 0))
+                                 (cons big (append (strs (list 2 1 0))
+                                                   (list "0.5" "0" big "1"))))
+                         "ERR_INVALID_ARG")
+             (check-err! c "istft centered out_len overflow" "CPU_ISTFT_F64"
+                         (append (strs (list re im win 4 4 1)) (list safe))
+                         "ERR_INVALID_ARG")
+             (check-err! c "istft huge n_fft" "CPU_ISTFT_F64"
+                         (append (strs (list re im win)) (cons safe (strs (list 1 0 0))))
+                         "ERR_INVALID_ARG")
+             (check-err! c "istft NOLA gap leaves no output" "CPU_ISTFT_F64"
+                         (strs (list re im gap 4 4 0 0)) "ERR_INVALID_ARG")
+             (check-err! c "integer past the safe cap" "CPU_PAD1D"
+                         (append (strs (list x 1 16))
+                                 (cons "1152921504606846976" (strs (list 0 0))))
+                         "ERR_PARSE")
+             (check-err! c "decimal scalar overflow to infinity" "CPU_PAD1D"
+                         (append (strs (list x 1 16 1 1)) (list "constant" "1e999"))
+                         "ERR_INVALID_ARG")
+             (check-err! c "sdpa hex NaN scale" "CPU_SDPA"
+                         (append (strs (list e64 e64 e64 1 2 2 4 0))
+                                 (list "0x7ff8000000000000"))
+                         "ERR_PARSE")))
+         (scalars (bad-scalars! c x
+                                (list "nan" "inf" "+inf" "-infinity" "1.0x" "1.0e" "1,5"
+                                      "0x7ff8000000000000" "0x7ff0000000000000"
+                                      "0xfff0000000000000" "0x3ff0000000000000x" "0x3ff0")))
+         (kept (if (fx= (live-slots c) before)
+                 (progn (print "  [PASS] refused calls left no tensor slot behind") 1)
+                 (error (cat "refused calls leaked slots: " (str before) " -> "
+                             (str (live-slots c))))))
+         (a (check! c "CPU_PAD1D decimal underflow stays zero"
+                    (call! c "CPU_PAD1D"
+                           (append (strs (list p 1 2 1 1)) (list "constant" "1e-999")))
+                    (list 1 4) (list 0.0 3.0 4.0 0.0) 0.0))
+         (b (check! c "CPU_PAD1D finite hex bit pattern"
+                    (call! c "CPU_PAD1D"
+                           (append (strs (list p 1 2 1 1))
+                                   (list "constant" "0x4000000000000000")))
+                    (list 1 4) (list 2.0 3.0 4.0 2.0) 0.0)))
+    (+ (length counts) scalars kept a b)))
+
+;; --------------------------------------------------------------------
+;; Round-1 review regressions
+;; --------------------------------------------------------------------
+
+;; A non-finite weight that only touches padding in the checked element.
+;; C computes 0.0 * w there, so the element is NaN; a kernel that skipped
+;; padded taps used to return a clean finite number instead.
+(def- test-conv-padding-nonfinite! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 3) (list 1.0 2.0 3.0)))
+         (wi (mk-list c (rt/DT-F32) (list 1 1 3) (list (pos-inf) 1.0 0.0)))
+         (wn (mk-list c (rt/DT-F32) (list 1 1 3) (list 0.0 1.0 (a-nan))))
+         (a (check-nan! c "conv1d Inf weight in left padding"
+                        (call! c "CPU_CONV1D" (strs (list x wi 0 1 1 3 1 3 1 1 1))) 0))
+         (b (check-nan! c "conv1d NaN weight in right padding"
+                        (call! c "CPU_CONV1D" (strs (list x wn 0 1 1 3 1 3 1 1 1))) 2))
+         (p (mk-list c (rt/DT-F32) (list 1 1 2 2) (list 1.0 2.0 3.0 4.0)))
+         (vi (mk-list c (rt/DT-F32) (list 1 1 2 2) (list (pos-inf) 0.0 0.0 0.0)))
+         (vn (mk-list c (rt/DT-F32) (list 1 1 2 2) (list 0.0 0.0 0.0 (a-nan))))
+         (d (check-nan! c "conv2d Inf weight in corner padding"
+                        (call! c "CPU_CONV2D" (strs (list p vi 0 1 1 2 2 1 2 2 1 1 1 1))) 0))
+         (e (check-nan! c "conv2d NaN weight in corner padding"
+                        (call! c "CPU_CONV2D" (strs (list p vn 0 1 1 2 2 1 2 2 1 1 1 1))) 8))
+         (f (check-nan! c "patch embed Inf weight in padding"
+                        (call! c "CPU_PATCH_EMBED"
+                               (strs (list p vi 0 1 1 2 2 1 2 2 1 1 1 1))) 0)))
+    (+ a b d e f)))
+
+;; Distinct byte for position i of a padding fixture.
+(def- byte-pattern ((i i64)) -> i64 (fxmod (fx+ (fx* i 17) 3) 251))
+
+;; Fills n bytes with the fixture pattern.
+(def- fill-bytes! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 p i (byte-pattern i)) (fill-bytes! p (fx+ i 1) n))))
+
+;; Checks a reflected row byte for byte: elements (1 0 1 2 1) of the fixture.
+(def- check-pad-bytes! ((name str) (p i64) (es i64) (i i64)) -> i64 (!io !ffi)
+  (cond ((fx>= i (fx* 5 es)) (progn (print (cat "  [PASS] " name)) 1))
+        ((not (fx= (ffi-read-u8 p i)
+                   (byte-pattern (fx+ (fx* (nth-i (list 1 0 1 2 1) (fx/ i es)) es)
+                                      (fxmod i es)))))
+         (error (cat name ": byte " (str i) " differs")))
+        (t (check-pad-bytes! name p es (fx+ i 1)))))
+
+;; Reflects a three-element row of one dtype and compares every byte, so a
+;; conversion through f64 (which would round a wide integer and drop a NaN
+;; payload) cannot pass.
+(def- pad-dtype-case! ((c Ctx) (dt i64) (name str)) -> i64 (!io !ffi !dyn)
+  (let* ((es (rt/dtype-size dt)) (slot (alloc! c dt (list 1 3)))
+         (_f (fill-bytes! (rt/tensorslot-host-ptr slot) 0 (fx* 3 es)))
+         (y (call! c "CPU_PAD1D"
+                   (append (strs (list (rt/tensorslot-handle slot) 1 3 1 1)) (list "reflect"))))
+         (out (out-slot c name y)))
+    (if (and (fx= (rt/tensorslot-dtype out) dt) (equal (rt/tensorslot-shape out) (list 1 5)))
+      (check-pad-bytes! name (rt/tensorslot-host-ptr out) es 0)
+      (error (cat name ": wrong dtype or shape")))))
+
+;; Runs the byte-exact padding case over a list of dtypes and names.
+(def- pad-dtype-cases! ((c Ctx) (dts (list i64)) (names (list str))) -> i64 (!io !ffi !dyn)
+  (if (null dts)
+    0
+    (fx+ (pad-dtype-case! c (car dts) (car names)) (pad-dtype-cases! c (cdr dts) (cdr names)))))
+
+;; Requires an exact raw integer, for padding constants in narrow dtypes.
+(def- check-raw! ((name str) (got i64) (want i64)) -> i64 !io
+  (if (fx= got want)
+    (progn (print (cat "  [PASS] " name " (" (str got) ")")) 1)
+    (error (cat name ": got " (str got) ", not " (str want)))))
+
+;; Padding an empty axis and padding every dtype, both of which the C
+;; planner accepts. A constant pad grows an empty axis to its two pads,
+;; while reflect and replicate leave it empty only when asked for no pad.
+(def- test-pad-empty-and-dtypes! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((e (mk c (rt/DT-F64) (list 2 0) 103))
+         (a (check! c "pad1d constant over an empty axis"
+                    (call! c "CPU_PAD1D" (append (strs (list e 2 0 2 1)) (list "constant" "2.5")))
+                    (list 2 3) (list 2.5 2.5 2.5 2.5 2.5 2.5) 0.0))
+         (b (check! c "pad1d reflect leaves an empty axis empty"
+                    (call! c "CPU_PAD_1D" (strs (list e 2 0 0 0 1)))
+                    (list 2 0) (list) 0.0))
+         (p (mk c (rt/DT-F64) (list 1 0 3) 104))
+         (d (check! c "pad2d constant over an empty height"
+                    (call! c "CPU_PAD2D" (append (strs (list p 1 0 3 1 1)) (list "constant" "-1.5")))
+                    (list 1 2 5) (list-of 10 (lambda (i) -1.5)) 0.0))
+         (q (mk c (rt/DT-F64) (list 1 3 0) 105))
+         (f (check! c "pad2d constant over an empty width"
+                    (call! c "CPU_PAD_2D" (strs (list q 1 3 0 1 2 0)))
+                    (list 1 5 4) (list-of 20 (lambda (i) 0.0)) 0.0))
+         (g (check! c "pad2d reflect with one empty axis unpadded"
+                    (call! c "CPU_PAD2D" (append (strs (list p 1 0 3 0 0 1 1)) (list "reflect")))
+                    (list 1 0 5) (list) 0.0))
+         (h (check-err! c "pad1d replicate an empty axis" "CPU_PAD1D"
+                        (append (strs (list e 2 0 1 0)) (list "replicate")) "ERR_INVALID_ARG"))
+         (k (pad-dtype-cases! c
+                              (list (rt/DT-F32) (rt/DT-F64) (rt/DT-I32) (rt/DT-U32) (rt/DT-I64)
+                                    (rt/DT-U64) (rt/DT-BOOL) (rt/DT-F16) (rt/DT-BF16) (rt/DT-U8))
+                              (list "pad f32 byte exact" "pad f64 byte exact"
+                                    "pad i32 byte exact" "pad u32 byte exact"
+                                    "pad i64 byte exact past 2^53" "pad u64 byte exact"
+                                    "pad bool byte exact" "pad f16 byte exact"
+                                    "pad bf16 byte exact" "pad u8 byte exact"))))
+    (+ a b d f g h k (test-pad-constants! c))))
+
+;; The wider constant in narrow dtypes: integers truncate and saturate,
+;; 16-bit floats round once, and a bool keeps only whether it was zero.
+(def- test-pad-constants! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((xi (alloc! c (rt/DT-I32) (list 1 1)))
+         (_a (ffi-write-i32 (rt/tensorslot-host-ptr xi) 0 -9))
+         (yi (call! c "CPU_PAD1D"
+                    (append (strs (list (rt/tensorslot-handle xi) 1 1 1 1))
+                            (list "constant" "7.9"))))
+         (pi (rt/tensorslot-host-ptr (out-slot c "pad i32" yi)))
+         (xu (alloc! c (rt/DT-U8) (list 1 1)))
+         (_b (ffi-write-u8 (rt/tensorslot-host-ptr xu) 0 200))
+         (yu (call! c "CPU_PAD1D"
+                    (append (strs (list (rt/tensorslot-handle xu) 1 1 1 0))
+                            (list "constant" "-3"))))
+         (pu (rt/tensorslot-host-ptr (out-slot c "pad u8" yu)))
+         (xh (alloc! c (rt/DT-F16) (list 1 1)))
+         (yh (call! c "CPU_PAD1D"
+                    (append (strs (list (rt/tensorslot-handle xh) 1 1 1 0))
+                            (list "constant" "1.5"))))
+         (xb (alloc! c (rt/DT-BF16) (list 1 1)))
+         (yb (call! c "CPU_PAD1D"
+                    (append (strs (list (rt/tensorslot-handle xb) 1 1 1 0))
+                            (list "constant" "1.5"))))
+         (xt (alloc! c (rt/DT-BOOL) (list 1 1)))
+         (yt (call! c "CPU_PAD1D"
+                    (append (strs (list (rt/tensorslot-handle xt) 1 1 1 0))
+                            (list "constant" "2")))))
+    (+ (check-raw! "pad i32 constant truncates" (ffi-read-i32 pi 0) 7)
+       (check-raw! "pad i32 keeps its element" (ffi-read-i32 pi 4) -9)
+       (check-raw! "pad u8 constant saturates" (ffi-read-u8 pu 0) 0)
+       (check-raw! "pad u8 keeps its element" (ffi-read-u8 pu 1) 200)
+       (check-raw! "pad f16 constant rounds once"
+                   (ffi-read-u16 (rt/tensorslot-host-ptr (out-slot c "pad f16" yh)) 0) 15872)
+       (check-raw! "pad bf16 constant rounds once"
+                   (ffi-read-u16 (rt/tensorslot-host-ptr (out-slot c "pad bf16" yb)) 0) 16320)
+       (check-raw! "pad bool constant is true"
+                   (ffi-read-u8 (rt/tensorslot-host-ptr (out-slot c "pad bool" yt)) 0) 1)
+       (test-pad2-i32! c))))
+
+;; The 2D form shares the byte copy, checked on an i32 plane with corners.
+(def- test-pad2-i32! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (alloc! c (rt/DT-I32) (list 1 2 2)))
+         (p (rt/tensorslot-host-ptr x))
+         (_a (ffi-write-i32 p 0 1)) (_b (ffi-write-i32 p 4 -2))
+         (_d (ffi-write-i32 p 8 3)) (_e (ffi-write-i32 p 12 -4))
+         (y (call! c "CPU_PAD_2D" (strs (list (rt/tensorslot-handle x) 1 2 2 1 1 0))))
+         (o (rt/tensorslot-host-ptr (out-slot c "pad2d i32" y))))
+    (+ (check-raw! "pad2d i32 corner is zero" (ffi-read-i32 o 0) 0)
+       (check-raw! "pad2d i32 keeps its plane" (ffi-read-i32 o 24) -2)
+       (check-raw! "pad2d i32 keeps its last element" (ffi-read-i32 o 40) -4))))
+
+;; RoPE with tables longer than the sequence needs (a caller reusing a
+;; table built for a longer run, as C allows) and with no sequence at all.
+(def- test-rope-wide! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk c (rt/DT-F32) (list 2 3 8) 51))
+         (cs (mk-list c (rt/DT-F32) (list 17)
+                      (append (rope-table 3 4 0 12 nil) (list 9.0 9.0 9.0 9.0 9.0))))
+         (sn (mk-list c (rt/DT-F32) (list 15)
+                      (append (rope-table 3 4 0 12 t) (list -9.0 -9.0 -9.0))))
+         (a (check! c "rope broadcast table longer than seq"
+                    (call! c "CPU_ROPE_INTERLEAVED" (list (href x) (href cs) (href sn)
+                                                          "2" "3" "4" "0"))
+                    (list 2 3 8) (list-of 48 (lambda (i) (rope-elem 2 3 4 0 0 51 i))) 3.0e-7))
+         (x2 (mk c (rt/DT-F64) (list 2 2 6) 52))
+         (cs2 (mk-list c (rt/DT-F64) (list 17)
+                       (append (rope-table 2 3 6 12 nil) (list 9.0 9.0 9.0 9.0 9.0))))
+         (sn2 (mk-list c (rt/DT-F64) (list 17)
+                       (append (rope-table 2 3 6 12 t) (list 9.0 9.0 9.0 9.0 9.0))))
+         (b (check! c "rope per-outer table longer than seq"
+                    (call! c "CPU_ROPE" (append (strs (list x2 cs2 sn2 2 2 3 6)) (list "half")))
+                    (list 2 2 6) (list-of 24 (lambda (i) (rope-elem 2 2 3 6 1 52 i))) 1.0e-14))
+         (e (mk c (rt/DT-F64) (list 2 0 8) 106))
+         (t1 (mk c (rt/DT-F64) (list 3) 107))
+         (t0 (mk c (rt/DT-F64) (list 0) 108))
+         (d (check! c "rope seq = 0"
+                    (call! c "CPU_ROPE_INTERLEAVED" (strs (list e t1 t0 2 0 4 0)))
+                    (list 2 0 8) (list) 0.0)))
+    (+ a b d)))
+
+;; Attention at the edges of the finite range: probabilities normalize
+;; before the weighted sum, a column the rounding pushed past the range is
+;; repaired around its midpoint, and a zero weight still multiplies.
+(def- test-sdpa-range! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((q (mk-list c (rt/DT-F64) (list 1 1 1) (list 0.0)))
+         (k2 (mk-list c (rt/DT-F64) (list 1 2 1) (list 0.0 0.0)))
+         (v2 (mk-list c (rt/DT-F64) (list 1 2 1) (list 1.0e308 1.0e308)))
+         (a (check! c "sdpa V = [1e308, 1e308] stays finite"
+                    (call! c "CPU_SDPA" (append (list (href q) (href k2) (href v2))
+                                                (append (strs (list 1 1 2 1 0)) (list "1.0"))))
+                    (list 1 1 1 1) (list 1.0e308) 0.0))
+         (k11 (mk-list c (rt/DT-F64) (list 1 11 1) (list-of 11 (lambda (i) 0.0))))
+         (v11 (mk-list c (rt/DT-F64) (list 1 11 1)
+                       (list-of 11 (lambda (i) 1.7976931348623157e308))))
+         (b (check! c "sdpa 11 largest f64 values repaired"
+                    (call! c "CPU_SDPA" (append (strs (list q k11 v11 1 1 11 1 0)) (list "1.0")))
+                    (list 1 1 1 1) (list 1.7976931348623157e308) 0.0))
+         (qf (mk-list c (rt/DT-F32) (list 1 1 1) (list 0.0)))
+         (kf (mk-list c (rt/DT-F32) (list 1 11 1) (list-of 11 (lambda (i) 0.0))))
+         (vf (mk-list c (rt/DT-F32) (list 1 11 1) (list-of 11 (lambda (i) 3.4028234663852886e38))))
+         ;; In f32 the eleven probabilities sum to just under one (the
+         ;; rounded 1/11 is small), so this column never overflows and stays
+         ;; finite two ulp below the largest f32 value; the old test pinned
+         ;; the largest value itself, which an f32 accumulator never reaches
+         ;; for this row. Six largest values do overflow, and then the same
+         ;; repair path that the f64 case above already pinned returns the
+         ;; largest value exactly.
+         (d (check! c "sdpa 11 largest f32 values, f32 accumulation"
+                    (call! c "CPU_SDPA" (append (strs (list qf kf vf 1 1 11 1 0)) (list "1.0")))
+                    (list 1 1 1 1) (list 3.4028230607370965e38) 0.0))
+         (o6 (mk-list c (rt/DT-F32) (list 1 6 1) (list-of 6 (lambda (i) 0.0))))
+         (w6 (mk-list c (rt/DT-F32) (list 1 6 1)
+                      (list-of 6 (lambda (i) 3.4028234663852886e38))))
+         (r6 (check! c "sdpa 6 largest f32 values repaired"
+                     (call! c "CPU_SDPA" (append (strs (list qf o6 w6 1 1 6 1 0)) (list "1.0")))
+                     (list 1 1 1 1) (list 3.4028234663852886e38) 0.0))
+         ;; The second key scores 1000 under the first, so its probability
+         ;; underflows to exactly zero while its values are NaN and Inf.
+         (q1 (mk-list c (rt/DT-F64) (list 1 1 1 1) (list 1.0)))
+         (kk (mk-list c (rt/DT-F64) (list 1 1 2 1) (list 0.0 -1000.0)))
+         (vv (mk-list c (rt/DT-F64) (list 1 1 2 2) (list 2.0 3.0 (a-nan) (pos-inf))))
+         (y (call! c "CPU_SDPA"
+                  (append (strs (list q1 kk vv))
+                          (cons "none" (append (strs (list 1 1 1 1 2 1 2 0)) (list "1.0"))))))
+         (e (check-nan! c "sdpa weight 0 still sees NaN in V" y 0))
+         (f (check-nan! c "sdpa weight 0 still sees Inf in V" y 1)))
+    (+ a b d r6 e f)))
+
+;; The calls C computes rather than refuses: an empty batch with an
+;; enormous key count (no scratch may be allocated for it), no keys at
+;; all, and a scale at or below zero. A shaped bias that merely has the
+;; right element count is the one refusal here. Alien extension: C refuses
+;; an empty batch with an enormous key count at plan time, so the no-scratch
+;; allowance here is wider than C accepts.
+(def- test-sdpa-empty-and-scale! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((e (mk c (rt/DT-F64) (list 0) 109))
+         (a (check! c "sdpa batch = 0 with Sk = 10000000000"
+                    (call! c "CPU_SDPA"
+                           (append (strs (list e e e))
+                                   (cons "none"
+                                         (append (strs (list 0 1 1 2 10000000000 4 3 0))
+                                                 (list "0.5")))))
+                    (list 0 1 2 3) (list) 0.0))
+         (b (check! c "sdpa bias batch = 0 with Sk = 10000000000"
+                    (call! c "CPU_SDPA_BIAS_FWD"
+                           (append (strs (list e e e e 0 2 10000000000 4 0))
+                                   (cons "0.5" (strs (list 0 0 0)))))
+                    (list 0 1 2 4) (list) 0.0))
+         (q (mk-list c (rt/DT-F64) (list 1 1 2 2) (list 1.0 2.0 3.0 4.0)))
+         (d (check! c "sdpa Sk = 0 causal rows are zero"
+                    (call! c "CPU_SDPA"
+                           (append (strs (list q e e))
+                                   (cons "none" (append (strs (list 1 1 1 2 0 2 3 1))
+                                                        (list "0.5")))))
+                    (list 1 1 2 3) (list 0.0 0.0 0.0 0.0 0.0 0.0) 0.0))
+         (f (check! c "sdpa bias Sk = 0 rows are zero"
+                    (call! c "CPU_SDPA_BIAS_FWD"
+                           (append (strs (list q e e e 1 2 0 2 0))
+                                   (cons "0.5" (strs (list 0 0 0)))))
+                    (list 1 1 2 2) (list 0.0 0.0 0.0 0.0) 0.0))
+         (q1 (mk-list c (rt/DT-F64) (list 1 1 1) (list 10.0)))
+         (k1 (mk-list c (rt/DT-F64) (list 1 2 1) (list 100.0 -100.0)))
+         (v1 (mk-list c (rt/DT-F64) (list 1 2 1) (list 2.0 6.0)))
+         (g (check! c "sdpa scale = 0 is uniform"
+                    (call! c "CPU_SDPA" (append (strs (list q1 k1 v1 1 1 2 1 0)) (list "0.0")))
+                    (list 1 1 1 1) (list 4.0) 0.0))
+         (k2 (mk-list c (rt/DT-F64) (list 1 2 1) (list 0.0 1.0)))
+         (v2 (mk-list c (rt/DT-F64) (list 1 2 1) (list 0.0 1.0)))
+         (q2 (mk-list c (rt/DT-F64) (list 1 1 1) (list 1.0)))
+         (h (check! c "sdpa negative scale reverses the scores"
+                    (call! c "CPU_SDPA" (append (strs (list q2 k2 v2 1 1 2 1 0)) (list "-1.0")))
+                    (list 1 1 1 1)
+                    (list (f64/ (mp/exp -1.0) (f64+ 1.0 (mp/exp -1.0)))) 1.0e-15))
+         (bs (mk-list c (rt/DT-F64) (list 1 1 2) (list 0.0 -1000.0)))
+         (i (check! c "sdpa bias scale = 0 keeps the bias"
+                    (call! c "CPU_SDPA_BIAS_FWD"
+                           (append (strs (list q1 k1 v1 bs 1 1 2 1 0))
+                                   (cons "0.0" (strs (list 2 2 1)))))
+                    (list 1 1 1 1) (list 2.0) 0.0))
+         ;; (5, 3) for Sq = 3, Sk = 5 has the right count and the wrong
+         ;; axes; a flat 15-element bias says nothing about axes and runs.
+         (q3 (mk-list c (rt/DT-F64) (list 1 1 3 2) (list-of 6 (lambda (j) 0.0))))
+         (k3 (mk-list c (rt/DT-F64) (list 1 1 5 2) (list-of 10 (lambda (j) 0.0))))
+         (v3 (mk-list c (rt/DT-F64) (list 1 1 5 2)
+                      (list 0.0 0.0 1.0 10.0 2.0 20.0 3.0 30.0 4.0 40.0)))
+         (shaped (mk c (rt/DT-F64) (list 5 3) 110))
+         (flat (mk-list c (rt/DT-F64) (list 15) (list-of 15 (lambda (j) 0.0))))
+         (j (check-err-msg! c "sdpa shaped bias (5, 3) for (3, 5)" "CPU_SDPA"
+                            (append (strs (list q3 k3 v3 shaped 1 1 1 3 5 2 2 0))
+                                    (list "0.5"))
+                            "ERR_INVALID_ARG" "invalid CPU_SDPA geometry"))
+         (l (check! c "sdpa flat 1-D bias still runs"
+                    (call! c "CPU_SDPA"
+                           (append (strs (list q3 k3 v3 flat 1 1 1 3 5 2 2 0)) (list "0.5")))
+                    (list 1 1 3 2) (list 2.0 20.0 2.0 20.0 2.0 20.0) 1.0e-14)))
+    (+ a b d f g h i j l)))
+
+;; iSTFT window energy by C's absolute check, plus a spectrum at the top
+;; of the f64 range. An impulse has every bin equal to its height, so an
+;; unscaled inverse FFT sums n_fft copies of 1e308 and overflows even
+;; though the signal it owes is perfectly representable.
+(def- test-istft-range! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((g (list 32 8 10 0 104 32 0)) (bins 17)
+         (re (mk-list c (rt/DT-F64) (list 10 bins) (spectrum g nil)))
+         (im (mk-list c (rt/DT-F64) (list 10 bins) (spectrum g t)))
+         (win (mk-list c (rt/DT-F64) (list 32)
+                       (list-of 32 (lambda (j) (window-val 0 32 j)))))
+         ;; The CPU_ISTFT spelling with h: references, on a Hann window
+         ;; with center = 0: the first sample has no window energy, and C
+         ;; writes 0.0 there instead of refusing the whole call.
+         (a (check! c "CPU_ISTFT Hann center = 0 round trip"
+                    (call! c "CPU_ISTFT"
+                           (append (list (href re) (href im) (href win))
+                                   (strs (list 32 8 0 0))))
+                    (list 104) (list-of 104 (lambda (i) (if (fx= i 0) 0.0 (sig i)))) 1.0e-11))
+         (dc (mk-list c (rt/DT-F64) (list 1 3) (list 4.0 0.0 0.0)))
+         (zero3 (mk-list c (rt/DT-F64) (list 1 3) (list 0.0 0.0 0.0)))
+         (ends (mk-list c (rt/DT-F64) (list 4) (list 0.0 1.0 1.0 0.0)))
+         (b (check! c "istft zero energy at both ends, center = 0"
+                    (call! c "CPU_ISTFT" (strs (list dc zero3 ends 4 4 0 0)))
+                    (list 4) (list 0.0 1.0 1.0 0.0) 1.0e-15))
+         (tiny (mk-list c (rt/DT-F64) (list 4) (list 1.0e-8 1.0e-8 1.0e-8 1.0e-8)))
+         (d (check-err-msg! c "istft 1e-8 window fails the absolute NOLA check"
+                            "CPU_ISTFT" (strs (list dc zero3 tiny 4 4 0 0))
+                            "ERR_INVALID_ARG" "CPU_ISTFT_F64 NOLA violated"))
+         (gap (mk-list c (rt/DT-F64) (list 4) (list 1.0 0.0 1.0 1.0)))
+         (e (check-err-msg! c "istft interior zero energy still fails" "CPU_ISTFT"
+                            (strs (list dc zero3 gap 4 4 0 0))
+                            "ERR_INVALID_ARG" "CPU_ISTFT_F64 NOLA violated"))
+         (big (mk-list c (rt/DT-F64) (list 1 5) (list-of 5 (lambda (i) 1.0e308))))
+         (z5 (mk-list c (rt/DT-F64) (list 1 5) (list-of 5 (lambda (i) 0.0))))
+         (ones8 (mk-list c (rt/DT-F64) (list 8) (list-of 8 (lambda (i) 1.0))))
+         (f (check! c "istft 1e308 spectrum round trip"
+                    (call! c "CPU_ISTFT" (strs (list big z5 ones8 8 8 0 0)))
+                    (list 8) (list-of 8 (lambda (i) (if (fx= i 0) 1.0e308 0.0))) 1.0e294))
+         (big45 (mk-list c (rt/DT-F64) (list 1 23) (list-of 23 (lambda (i) 1.0e308))))
+         (z23 (mk-list c (rt/DT-F64) (list 1 23) (list-of 23 (lambda (i) 0.0))))
+         (ones45 (mk-list c (rt/DT-F64) (list 45) (list-of 45 (lambda (i) 1.0))))
+         (h (check! c "istft 1e308 Bluestein round trip"
+                    (call! c "CPU_ISTFT_F64" (strs (list big45 z23 ones45 45 45 0 0)))
+                    (list 45) (list-of 45 (lambda (i) (if (fx= i 0) 1.0e308 0.0))) 1.0e296))
+         ;; Two disjoint frames at opposite ends of the range: a single
+         ;; scale for the whole call would erase the second one.
+         (mixed (mk-list c (rt/DT-F64) (list 2 5)
+                         (append (list-of 5 (lambda (i) 1.0e308))
+                                 (list-of 5 (lambda (i) 1.0)))))
+         (z10 (mk-list c (rt/DT-F64) (list 2 5) (list-of 10 (lambda (i) 0.0))))
+         (y (call! c "CPU_ISTFT" (strs (list mixed z10 ones8 8 8 0 0))))
+         (i (check-elem! c "istft huge frame keeps 1e308" y 0 1.0e308 1.0e294))
+         (j (check-elem! c "istft disjoint unit frame survives" y 8 1.0 1.0e-12))
+         (l (check-elem! c "istft disjoint unit frame is an impulse" y 9 0.0 1.0e-12))
+         (small (mk-list c (rt/DT-F64) (list 1 5) (list-of 5 (lambda (k) 1.0e-300))))
+         (m (check! c "istft 1e-300 spectrum round trip"
+                    (call! c "CPU_ISTFT" (strs (list small z5 ones8 8 8 0 0)))
+                    (list 8) (list-of 8 (lambda (k) (if (fx= k 0) 1.0e-300 0.0))) 1.0e-314))
+         ;; Scaling rescues the transform, not a signal that really is
+         ;; past the range: a hundredth-scale window owes 100 * 1e308.
+         (hundredth (mk-list c (rt/DT-F64) (list 8) (list-of 8 (lambda (k) 0.01))))
+         (n (check-err-msg! c "istft true output overflow still fails" "CPU_ISTFT"
+                            (strs (list big z5 hundredth 8 8 0 0))
+                            "ERR_INVALID_ARG" "CPU_ISTFT_F64 output overflow")))
+    (+ a b d e f h i j l m n)))
+
+;; --------------------------------------------------------------------
+;; Round-2 review regressions
+;; --------------------------------------------------------------------
+
+;; Monotonic milliseconds elapsed, for the cost regressions below.
+(def- elapsed-ms ((t0 i64)) -> i64 !io (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Requires a timed call's elapsed milliseconds to prove the loop was
+;; bounded by the live work instead of the padded extent.
+(def- check-fast! ((name str) (t0 i64) (limit i64)) -> i64 (!io !ffi !dyn)
+  (let ((ms (elapsed-ms t0)))
+    (if (fx< ms limit)
+      (progn (print (cat "  [PASS] " name " (" (str ms) " ms < " (str limit) " ms)"))
+             (print (cat "       elapsed_ns=" (str (fx- (sys-time-ns) t0)))) 1)
+      (error (cat name ": took " (str ms) " ms")))))
+
+;; A failing call during one of the error paths below must leave the
+;; session's live-slot count alone, which is the observable half of "not
+;; leaking"; the memcheck gate proves the buffers too.
+(def- check-slots-held! ((c Ctx) (name str) (before i64)) -> i64 (!io !ffi)
+  (if (fx= (live-slots c) before)
+    (progn (print (cat "  [PASS] " name)) 1)
+    (error (cat name ": slots " (str before) " -> " (str (live-slots c))))))
+
+;; Room used by the timed loops is capped by the live work, so these
+;; thresholds leave a wide margin under the old blow-ups without depending
+;; on the machine being fast, while still turning a kernel-squared scan
+;; into a failure.
+(def- ms-timed () -> i64 500)
+
+;; Nanoseconds elapsed since t0, for the two-size scaling checks below.
+(def- elapsed-ns ((t0 i64)) -> i64 (!io) (fx- (sys-time-ns) t0))
+
+;; Runs thunk reps times and returns the fastest single duration in ns.
+;; The minimum sits at the unloaded time even under load (a loaded run
+;; only ever adds time), so a cap checked against the minimum is stable
+;; while still separating live work from a padded scan: the scan's
+;; minimum is large no matter how fast the machine is.
+(def- timed-min! ((thunk any) (reps i64) (best i64) (i i64)) -> i64 (!io !ffi !dyn)
+  (if (fx>= i reps)
+    best
+    (let* ((t0 (sys-time-ns))
+           (handle (thunk))
+           (dur (fx- (sys-time-ns) t0)))
+      (timed-min! thunk reps (if (fx< dur best) dur best) (fx+ i 1)))))
+
+;; True when the process runs under Valgrind, so timing caps that assume
+;; native speed are relaxed (Valgrind is 10-20x slower). Detects
+;; RUNNING_ON_VALGRIND or an LD_PRELOAD that mentions vgpreload.
+(def- valgrind? () -> bool !ffi
+  (or
+    (let ((v (ffi-read-cstr (c-getenv "RUNNING_ON_VALGRIND") 4)))
+      (and (not (null v)) (equal v "1")))
+    (s/contains (or (ffi-read-cstr (c-getenv "LD_PRELOAD") 65536) "") "/vgpreload_")))
+
+;; Two-size scaling gate: a live-work kernel grows at most quadratically
+;; when both sizes grow together, while the padded scan it replaced grew
+;; cubically, so the large minimum must stay under an absolute cap and
+;; under a small multiple of the small minimum. There is no slow-machine
+;; skip except under Valgrind, where the cap is scaled 1000x: a skip that
+;; counted as a pass let the R6 revert pass all checks (its small window
+;; was read after the large call, so the ratio always held, and a 50 us
+;; timer flaked under load). Durations are measured around each call
+;; alone and minimized over repetitions above.
+(def- check-scaling! ((name str) (small-ns i64) (large-ns i64) (cap-ns i64)
+                      (mult i64) (slack-ns i64)) -> i64 (!io !ffi !dyn !exec)
+  (let ((cap-ns (if (valgrind?) (fx* cap-ns 1000) cap-ns))
+        (slack-ns (if (valgrind?) (fx* slack-ns 1000) slack-ns)))
+    (if (and (fx< large-ns cap-ns)
+             (fx< large-ns (fx+ (fx* mult small-ns) slack-ns)))
+      (progn (print (cat "  [PASS] " name " (small=" (str small-ns) "ns, large="
+                        (str large-ns) "ns, cap=" (str cap-ns) "ns"
+                        (if (valgrind?) " [valgrind-relaxed]" ""))) 1)
+      (error (cat name ": scaling small=" (str small-ns) "ns large=" (str large-ns)
+                  "ns cap=" (str cap-ns) "ns")))))
+
+;; The f32 accumulator contract, at the exact values the header promises.
+;; A convolution that cancels in f32 gives 0.0 where f64 would give 1.0, a
+;; dot whose first product overflows f32 gives NaN where f64 would give a
+;; finite difference, and rounding advances one 1e8 at a time.
+(def- test-f32-contract! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 3) (list 1.0e8 1.0 -1.0e8)))
+         (w (mk-list c (rt/DT-F32) (list 1 1 3) (list 1.0 1.0 1.0)))
+         (a (check! c "conv1d [1e8, 1, -1e8] is 0.0 in f32"
+                    (call! c "CPU_CONV1D" (strs (list x w 0 1 1 3 1 3 1 0 1)))
+                    (list 1 1 1) (list 0.0) 0.0))
+         (q (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0e20 1.0e20)))
+         (k (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0e20 1.0e20)))
+         (v (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 2.0 4.0)))
+         (b (check-nan! c "sdpa [1e20, 1e20] dot overflows f32 to NaN"
+                        (call! c "CPU_SDPA"
+                               (append (strs (list q k v 1 1 1 2 0)) (list "1.0")))
+                        0))
+         (p (mk-list c (rt/DT-F32) (list 1 1 2 2) (list 1.0e8 1.0 -1.0e8 1.0)))
+         (t (mk-list c (rt/DT-F32) (list 1 1 2 2) (list 1.0 1.0 1.0 1.0)))
+         (d (check-elem! c "conv2d [1e8, 1, -1e8, 1] is 1.0 in f32"
+                         (call! c "CPU_CONV2D" (strs (list p t 0 1 1 2 2 1 2 2 1 1 1 1)))
+                         4 1.0 0.0))
+         (x2 (mk-list c (rt/DT-F32) (list 1 1 2) (list 1.0e20 -1.0e20)))
+         (w2 (mk-list c (rt/DT-F32) (list 1 1 2) (list 1.0e20 1.0e20)))
+         (e (check-nan! c "conv1d [1e20, -1e20] is NaN in f32"
+                        (call! c "CPU_CONV1D" (strs (list x2 w2 0 1 1 2 1 2 1 0 1)))
+                        0)))
+    (+ a b d e)))
+
+;; Dilation is a property of an axis, not of the call: a 2D and a
+;; transposed convolution with swapped dilations must each answer with the
+;; high dilation on the axis that declared it.
+(def- test-swapped-dilation! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((g (list 1 2 5 5 3 2 2 1 1 1 1 2 1 1 5 6))
+         (x (mk c (rt/DT-F32) (list 1 2 5 5) 121))
+         (w (mk c (rt/DT-F32) (list 3 2 2 2) 122))
+         (bias (mk c (rt/DT-F32) (list 3) 123))
+         (a (check! c "CPU_CONV2D dilated high on height only"
+                    (call! c "CPU_CONV2D"
+                           (strs (list x w bias 1 2 5 5 3 2 2 1 1 1 1 2 1 1)))
+                    (list 1 3 5 6) (conv2-expected g 121 122 123 0 0 0 0 (list))
+                    4.0e-6))
+         (g2 (list 1 1 5 5 3 2 2 1 1 1 1 1 2 1 6 5))
+         (x2 (mk c (rt/DT-F32) (list 1 1 5 5) 124))
+         (w2 (mk c (rt/DT-F32) (list 3 1 2 2) 125))
+         (bias2 (mk c (rt/DT-F32) (list 3) 126))
+         (b (check! c "CPU_CONV2D dilated high on width only"
+                    (call! c "CPU_CONV2D"
+                           (strs (list x2 w2 bias2 1 1 5 5 3 2 2 1 1 1 1 1 2 1)))
+                    (list 1 3 6 5) (conv2-expected g2 124 125 126 0 0 0 0 (list))
+                    4.0e-6))
+         (g3 (list 1 2 4 4 3 3 3 1 1 0 0 2 1 1 8 6))
+         (x3 (mk c (rt/DT-F32) (list 1 2 4 4) 127))
+         (w3 (mk c (rt/DT-F32) (list 2 3 3 3) 128))
+         (bias3 (mk c (rt/DT-F32) (list 3) 129))
+         (d (check! c "CPU_CONV_TRANSPOSE2D dilated high on height only"
+                    (call! c "CPU_CONV_TRANSPOSE2D"
+                           (strs (list x3 w3 bias3 1 2 4 4 3 3 3 0 0 1 1 0 0 2 1 1)))
+                    (list 1 3 8 6) (conv-t-expected g3 127 128 129 0 0 0 0 (list))
+                    4.0e-6)))
+    (+ a b d)))
+
+;; The extreme-valued iSTFT cases. The three-frame spectrum of opposing
+;; 1e308 frames and a unit frame must leave the exact 1/12 at the samples
+;; all three cover, which only an exponent band per sample survives, and a
+;; window with taps at 1e308 or 1e200 must not fail a sample that the
+;; smaller tap still covers.
+(def- test-istft-extreme! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((re (mk-list c (rt/DT-F64) (list 3 3)
+                      (append (list 1.0e308 0.0 0.0) (list 1.0 0.0 0.0)
+                              (list -1.0e308 0.0 0.0))))
+         (im (mk-list c (rt/DT-F64) (list 3 3) (list-of 9 (lambda (i) 0.0))))
+         (ones (mk-list c (rt/DT-F64) (list 4) (list-of 4 (lambda (i) 1.0))))
+         (y (call! c "CPU_ISTFT" (strs (list re im ones 4 1 0 0))))
+         (a (check-elem! c "istft opposing 1e308 frames keep 1/12 at sample 2" y 2
+                         (f64/ 1.0 12.0) 1.0e-15))
+         (b (check-elem! c "istft opposing 1e308 frames keep 1/12 at sample 3" y 3
+                         (f64/ 1.0 12.0) 1.0e-15))
+         (dc (mk-list c (rt/DT-F64) (list 1 3) (list 16.0 0.0 0.0)))
+         (zero (mk-list c (rt/DT-F64) (list 1 3) (list 0.0 0.0 0.0)))
+         ;; A tap 1e308 sitting beside 1: the sample the small tap covers
+         ;; must reconstruct, and no NOLA error may fire. Under the C
+         ;; extended path the per-sample energy exponent keeps both, and
+         ;; a square of the small tap never gets formed.
+         (bigwin (mk-list c (rt/DT-F64) (list 4) (list 1.0e308 1.0 1.0 1.0e308)))
+         (y1 (call! c "CPU_ISTFT" (strs (list dc zero bigwin 4 4 0 0))))
+         (d (check-elem! c "istft 1e308 window keeps 4.0 at sample 1" y1 1 4.0 0.0))
+         (e (check-elem! c "istft 1e308 window keeps 4.0 at sample 2" y1 2 4.0 0.0))
+         ;; The same, with the small tap at the edge and 1e200 beside it:
+         ;; the first sample's only window tap is 1.
+         (win2 (mk-list c (rt/DT-F64) (list 4) (list 1.0 1.0e200 1.0e200 1.0e200)))
+         (y2 (call! c "CPU_ISTFT" (strs (list dc zero win2 4 4 0 0))))
+         (f (check-elem! c "istft 1e200 window keeps 4.0 at sample 0" y2 0 4.0 0.0))
+         ;; One frame spanning more than 448 binary orders across its bins
+         ;; goes through the magnitude bands, and the small bin's ripple
+         ;; must survive them. The 1e-200 bin is invisible at this scale,
+         ;; which is the point: the band transform must keep the 1e200.
+         (re2 (mk-list c (rt/DT-F64) (list 1 3) (list 1.0e200 1.0e-200 0.0)))
+         (y3 (call! c "CPU_ISTFT" (strs (list re2 zero ones 4 4 0 0))))
+         (h (check-elem! c "istft wide frame keeps 2.5e199" y3 2 2.5e199 1.0e185)))
+    (+ a b d e f h)))
+
+;; A bad window is reported before the spectrum is looked at, as in C,
+;; and the out_len limit is the span left after the leading trim, which a
+;; caller may claim exactly and may not claim past.
+(def- test-istft-order-and-limit! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((nanre (mk-list c (rt/DT-F64) (list 1 3)
+                         (list 1.0 (bits->f64 9221120237041090560) 0.0)))
+         (im (mk-list c (rt/DT-F64) (list 1 3) (list 0.0 0.1 0.0)))
+         (nanwin (mk-list c (rt/DT-F64) (list 4)
+                          (list 1.0 (bits->f64 9221120237041090560) 1.0 1.0)))
+         (zerowin (mk-list c (rt/DT-F64) (list 4) (list 0.0 0.0 0.0 0.0)))
+         (ones (mk-list c (rt/DT-F64) (list 4) (list-of 4 (lambda (i) 1.0))))
+         (a (check-err-msg! c "bad window reported before NaN spectrum"
+                            "CPU_ISTFT" (strs (list nanre im nanwin 4 4 0 0))
+                            "ERR_INVALID_ARG" "CPU_ISTFT_F64 non-finite window"))
+         (b (check-err-msg! c "zero window reported before NaN spectrum"
+                            "CPU_ISTFT" (strs (list nanre im zerowin 4 4 0 0))
+                            "ERR_INVALID_ARG" "CPU_ISTFT_F64 zero window energy"))
+         ;; An odd window is centered by flooring, so with n_fft = 4 a
+         ;; 3-tap window touches the first sample only.
+         (dc (mk-list c (rt/DT-F64) (list 1 3) (list 1.0 0.0 0.0)))
+         (im0 (mk-list c (rt/DT-F64) (list 1 3) (list 0.0 0.0 0.0)))
+         (win3 (mk-list c (rt/DT-F64) (list 3) (list 1.0 2.0 3.0)))
+         (y (call! c "CPU_ISTFT" (strs (list dc im0 win3 4 4 0 0))))
+         (d (check! c "istft odd window centered by flooring" y (list 4)
+                    (list 0.25 0.125 (f64/ 1.0 12.0) 0.0) 1.0e-15))
+         ;; out_len may claim the length after the leading trim, and how
+         ;; much more than that the untouched tail demands. The explicit
+         ;; span assertion is the one with nothing after the trim: the
+         ;; untruncated length there is 8, so exactly 8 runs and past it
+         ;; refuses.
+         (re2 (mk-list c (rt/DT-F64) (list 2 3) (append (list 1.0 0.0 0.0) (list 1.0 0.0 0.0))))
+         (im2 (mk-list c (rt/DT-F64) (list 2 3) (list-of 6 (lambda (i) 0.0))))
+         (g (check! c "istft out_len at the full span"
+                    (call! c "CPU_ISTFT" (strs (list re2 im2 ones 4 4 0 8)))
+                    (list 8) (list-of 8 (lambda (i) 0.25)) 1.0e-12))
+         (h (check-err-msg! c "istft out_len past the span"
+                            "CPU_ISTFT" (strs (list re2 im2 ones 4 4 0 9))
+                            "ERR_INVALID_ARG" "invalid CPU_ISTFT_F64 parameters")))
+    (+ a b d g h)))
+
+;; Dispatches each (verb . args) pair and counts how many refuse, so a
+;; failure loop can prove it ran every case.
+(def- count-refusals! ((c Ctx) (pairs (list any))) -> i64 (!io !ffi !dyn)
+  (if (null pairs)
+    0
+    (let ((r (rt/verb-dispatch (ctx-reg c) (ctx-st c)
+                               (car (car pairs)) (cdr (car pairs)))))
+      (if (eq (car r) 'err)
+        (fx+ 1 (count-refusals! c (cdr pairs)))
+        (error (cat "an expected refusal ran: " (car (car pairs))))))))
+
+;; Repeats every scratch-owning failure and checks that the session's live
+;; slots stay where they started, through the padded cases and the extreme
+;; iSTFT failures alike. That catches a slot leak in any of them; the
+;; buffers behind the slots are what the memcheck gate can see.
+(def- test-scratch-leak! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((f32 (rt/DT-F32)) (f64 (rt/DT-F64))
+         (x (mk c f32 (list 16) 131)) (w (mk c f32 (list 9) 132))
+         (re (mk-list c f64 (list 1 3) (list 1.0 0.5 0.25)))
+         (im (mk-list c f64 (list 1 3) (list 0.0 0.1 0.0)))
+         (ones (mk-list c f64 (list 4) (list-of 4 (lambda (i) 1.0))))
+         (gap (mk-list c f64 (list 4) (list 1.0 0.0 1.0 1.0)))
+         (nanre (mk-list c f64 (list 1 3)
+                         (list 1.0 (bits->f64 9221120237041090560) 0.0)))
+         (big (mk-list c f64 (list 1 5) (list-of 5 (lambda (i) 1.0e308))))
+         (z5 (mk-list c f64 (list 1 5) (list-of 5 (lambda (i) 0.0))))
+         (hundredth (mk-list c f64 (list 8) (list-of 8 (lambda (i) 0.01))))
+         (cases (list
+                 (cons "CPU_ISTFT" (strs (list re im gap 4 4 0 0)))
+                 (cons "CPU_ISTFT" (strs (list nanre im ones 4 4 0 0)))
+                 (cons "CPU_ISTFT" (strs (list big z5 hundredth 8 8 0 0)))
+                 (cons "CPU_CONV1D" (strs (list x w 0 1 1 16 1 3 1 0 0)))
+                 (cons "CPU_CONV2D" (strs (list x w 0 1 1 4 4 1 9 1 1 1 1)))))
+         (before (live-slots c))
+         (n (count-refusals! c cases))
+         (after (check-slots-held! c "refused calls left no slot behind" before))
+         (warm (call! c "CPU_PAD1D" (strs (list x 1 16 1 1 0))))
+         (check (check-elem! c "session still computes after refused calls"
+                             warm 0 0.0 0.0)))
+    (+ n after check)))
+
+;; Cost follows the taps that land on input. A 128x128 transposed kernel
+;; over one sample, and a 16384 kernel over one sample, both spend one tap
+;; per output in C and must do so here instead of a kernel-squared scan.
+(def- test-conv-sparse-cost! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((one (mk-list c (rt/DT-F32) (list 1 1 1) (list 3.0)))
+         (wt (mk-list c (rt/DT-F32) (list 1 1 128 128) (list-of 16384 (lambda (i) 1.0))))
+         (t0 (sys-time-ns))
+         (y (call! c "CPU_CONV_TRANSPOSE2D" (strs (list one wt 0 1 1 1 1 1 128 128 0 0))))
+         (a (check-elem! c "transposed 128x128 over 1x1 sums every tap" y 12345 3.0 0.0))
+         (b (check-fast! "transposed 128x128 over 1x1 is fast" t0 (ms-timed)))
+         (x1 (mk-list c (rt/DT-F32) (list 1 1 1) (list 5.0)))
+         (w1 (mk-list c (rt/DT-F32) (list 1 1 16384) (list-of 16384 (lambda (i) 1.0))))
+         (t2 (sys-time-ns))
+         (y2 (call! c "CPU_CONV1D" (strs (list x1 w1 0 1 1 1 1 16384 1 16383 1))))
+         (d (check-elem! c "conv1d K=16384 over 1 sample finds its one tap" y2 0 5.0 0.0))
+         (e (check-fast! "conv1d K=16384 over 1 sample is fast" t2 (ms-timed)))
+         (z (mk-list c (rt/DT-F32) (list 1 1 1) (list 0.0)))
+         (y3 (call! c "CPU_CONV1D" (strs (list z w1 0 1 1 1 1 16384 1 16383 1))))
+         (g (check-elem! c "conv1d K=16384 over a zero sample is zero" y3 0 0.0 0.0)))
+    (+ a b d e g)))
+
+;; H3: grouped Conv1d with K = 2048..8192 and pad = K - 1 must stay
+;; O(1) per output (overlap walk). Two sizes (2048 and 8192) check
+;; cost by scaling; the old full-kernel walk took 332..5315 ms.
+(def- test-h3-grouped1d-cost! ((c Ctx)) -> i64 (!io !ffi !dyn !exec)
+  (let* ((x (mk c (rt/DT-F32) (list 1 4 1) 301))
+         (w (mk c (rt/DT-F32) (list 2 2 2048) 302))
+         (args-small (strs (list x w 0 1 4 1 2 2048 1 2047 2 1)))
+         (ys (call! c "CPU_CONV1D" args-small))
+         (small-ns (timed-min! (lambda () (call! c "CPU_CONV1D" args-small)) 5 1152921504606846975 0))
+         (w2 (mk c (rt/DT-F32) (list 2 2 8192) 303))
+         (args-big (strs (list x w2 0 1 4 1 2 8192 1 8191 2 1)))
+         (y (call! c "CPU_CONV1D" args-big))
+         (large-ns (timed-min! (lambda () (call! c "CPU_CONV1D" args-big)) 5 1152921504606846975 0))
+         (a (if (equal (rt/tensorslot-shape (out-slot c "H3 grouped K=8192" y)) (list 1 2 8192))
+                (progn (print "  [PASS] H3 grouped K=8192 shape (8192)") 1)
+                (error "H3 grouped K=8192: wrong shape")))
+         (b (if (equal (rt/tensorslot-shape (out-slot c "H3 grouped K=2048" ys)) (list 1 2 2048))
+                (progn (print "  [PASS] H3 grouped K=2048 shape (2048)") 1)
+                (error "H3 grouped K=2048: wrong shape")))
+         (fast (check-scaling! "H3 grouped Conv1d stays overlap by scaling"
+                               small-ns large-ns 50000000 8 5000000)))
+    (+ a b fast)))
+
+;; M2: strided transposed output with no landing tap must skip the Cin
+;; loop. Cin = K, Win = 2, 1x1 kernel, stride (1, K) for K = 512, 2048
+;; must scale linearly, not quadratically. K is large here so the elapsed
+;; time sits well above the timer floor on any host.
+(def- test-m2-strided-trans-scaling! ((c Ctx)) -> i64 (!io !ffi !dyn !exec)
+  (let* ((k512-x (mk c (rt/DT-F32) (list 1 512 1 2) 311))
+         (k512-w (mk c (rt/DT-F32) (list 512 1 1 1) 312))
+         (args-small (strs (list k512-x k512-w 0 1 512 1 2 1 1 1 0 0 1 512 0 0 1 1 1)))
+         (small-ns (timed-min! (lambda () (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-small)) 10 1152921504606846975 0))
+         (ys (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-small))
+         (k2048-x (mk c (rt/DT-F32) (list 1 2048 1 2) 313))
+         (k2048-w (mk c (rt/DT-F32) (list 2048 1 1 1) 314))
+         (args-big (strs (list k2048-x k2048-w 0 1 2048 1 2 1 1 1 0 0 1 2048 0 0 1 1 1)))
+         (y (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-big))
+         (large-ns (timed-min! (lambda () (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-big)) 10 1152921504606846975 0))
+         (a (if (equal (rt/tensorslot-shape (out-slot c "M2 K=2048" y)) (list 1 1 1 2049))
+                (progn (print "  [PASS] M2 K=2048 shape (2049)") 1)
+                (error "M2 K=2048: wrong shape")))
+         (b (if (equal (rt/tensorslot-shape (out-slot c "M2 K=512" ys)) (list 1 1 1 513))
+                (progn (print "  [PASS] M2 K=512 shape (513)") 1)
+                (error "M2 K=512: wrong shape")))
+         (fast (check-scaling! "M2 strided transposed skips Cin by scaling"
+                               small-ns large-ns 10000000 8 2000000)))
+    (+ a b fast)))
+
+;; --------------------------------------------------------------------
+;; Round-4 parity regressions, one per C mode on cancelling and
+;; near-overflow values. Every expectation is the f32 the C kernel
+;; produces bit for bit: M1 and the dense depthwise interior fuse
+;; (2123789977), the sparse kernel and the depthwise edge round each
+;; product first, and the transposed sums run in increasing input order.
+;; --------------------------------------------------------------------
+
+;; M1: a dense 1D convolution fuses, so a product that overflows on its
+;; own cancels against the running sum instead of reaching infinity.
+(def- test-conv-m1-dense! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 2 2) (list -3.0e38 2.0e19 0.0 0.0)))
+         (w (mk-list c (rt/DT-F32) (list 1 2 2) (list 1.0 2.0e19 0.0 0.0)))
+         (y (call! c "CPU_CONV1D_FWD" (strs (list x w 0 1 2 2 1 2 1 0 1)))))
+    (check-elem! c "M1 dense fuses to 1e38" y 0 (f32-bits->f64 2123789977) 0.0)))
+
+;; A depthwise call fuses only inside a full 16-wide interior block; the
+;; head, tail, and short interiors round each product first, and fusing
+;; them would hand back the dense number above instead.
+(def- test-conv-dw-interior! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((w (mk-list c (rt/DT-F32) (list 1 1 2) (list 1.0 2.0e19)))
+         ;; Lin=18, K=2: 17 outputs; outputs 0..15 are 16-wide-block
+         ;; interior (fused), output 16 is the scalar tail (separate).
+         (ones
+           (list-of 18
+             (lambda (i)
+               (cond
+                 ((or (fx= i 0) (fx= i 16)) -3.0e38)
+                 ((or (fx= i 1) (fx= i 17)) 2.0e19)
+                 (t 0.0)))))
+         (xt (mk-list c (rt/DT-F32) (list 1 1 18) ones))
+         (y (call! c "CPU_CONV1D"
+                   (strs (list xt w 0 1 1 18 1 2 1 0 1)))))
+    (+ (check-elem! c "DW interior fuses to 1e38" y 0 (f32-bits->f64 2123789977) 0.0)
+       (check-inf! c "DW scalar tail separates to Inf" y 16 nil))))
+
+;; The same rounding in the 1D sparse kernel: two input channels of
+;; opposite infinities give NaN where the dense schedule would give +Inf.
+(def- test-conv-sparse1d! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 2 2) (list 1.0e20 0.0 -1.0e20 0.0)))
+         ;; Channel-major: channel 0 holds +1e20, channel 1 holds -1e20.
+         (w (mk-list c (rt/DT-F32) (list 1 2 64) (list-of 128 (lambda (i) 1.0e20))))
+         (y (call! c "CPU_CONV1D" (strs (list x w 0 1 2 2 1 64 1 63 1)))))
+    (check-nan! c "sparse 1D rounds to NaN" y 0)))
+
+;; H2: a sparse 2D convolution rounds each product first, so opposite
+;; infinities cancel to NaN where a fused sum would report +Inf.
+(def- test-conv-sparse! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0e20 -1.0e20)))
+         (w (mk-list c (rt/DT-F32) (list 1 1 1 64) (list-of 64 (lambda (i) 1.0e20))))
+         (y (call! c "CPU_CONV2D" (strs (list x w 0 1 1 1 2 1 1 64 1 1 0 63))))
+         ;; One output row of 65: Inf, 63 NaN, -Inf.
+         (a (check-inf! c "sparse left edge is +Inf" y 0 nil))
+         (b (check-nan! c "sparse middle is NaN" y 1))
+         (d (check-nan! c "sparse middle is NaN again" y 63))
+         (e (check-inf! c "sparse right edge is -Inf" y 64 t)))
+    (+ a b d e)))
+
+;; Dense 2D fuses in both of its schedules: a channel-tiled GEMM_CO call
+;; and a tiled IM2COL call land on the same 1e38, with the depthwise
+;; interior test above pinning the third schedule.
+(def- test-conv-dense2d! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 2 2) (list -3.0e38 2.0e19 0.0 0.0)))
+         (w (mk-list c (rt/DT-F32) (list 6 1 2 2)
+                      (append (list 1.0 2.0e19 0.0 0.0)
+                              (list-of 20 (lambda (i) 0.0)))))
+         (y (call! c "CPU_CONV2D" (strs (list x w 0 1 1 2 2 6 2 2 1 1 0 0))))
+         (a (check-elem! c "GEMM_CO fuses to 1e38" y 0 (f32-bits->f64 2123789977) 0.0))
+         (x2 (mk-list c (rt/DT-F32) (list 1 1 1 2) (list -3.0e38 2.0e19)))
+         (w2 (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0 2.0e19)))
+         (y2 (call! c "CPU_CONV2D" (strs (list x2 w2 0 1 1 1 2 1 1 2 1 1 0 0)))))
+    (+ (check-elem! c "TILED fuses to 1e38" y2 0 (f32-bits->f64 2123789977) 0.0) a)))
+
+;; H1: the transposed sums walk the input in increasing order. A 1e8, -1e8,
+;; 1 overlap keeps the 1, where walking by kernel tap order absorbs it, and
+;; the 3e38 overlap keeps 3e38 where the tap order overflows to Inf.
+(def- test-conv-transpose-order! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 3 1) (list 1.0e8 -1.0e8 1.0)))
+         (w (mk-list c (rt/DT-F32) (list 1 1 5 1) (list-of 5 (lambda (i) 1.0))))
+         (y (call! c "CPU_CONV_TRANSPOSE2D" (strs (list x w 0 1 1 3 1 1 5 1 0 0)))))
+    (check! c "transposed [1e8, -1e8, 1] in input order" y (list 1 1 7 1)
+            (list (f32-bits->f64 1287568416) 0.0 1.0 1.0 1.0
+                  (f32-bits->f64 3435052064) 1.0) 0.0)))
+
+;; The same walk at the near-overflow edge, pinned index by index because
+;; one output stays infinite in either order.
+(def- test-conv-transpose-3e38! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 4 1) (list 0.0 -3.0e38 3.0e38 3.0e38)))
+         (w (mk-list c (rt/DT-F32) (list 1 1 5 1) (list-of 5 (lambda (i) 1.0))))
+         (y (call! c "CPU_CONV_TRANSPOSE2D" (strs (list x w 0 1 1 4 1 1 5 1 0 0)))))
+    (+ (check-elem! c "transposed 3e38 keeps 0 at 2" y 2 0.0 0.0)
+       (check-elem! c "transposed 3e38 keeps 3e38 at 3" y 3 (f32-bits->f64 2137108966) 0.0)
+       (check-elem! c "transposed 3e38 keeps 3e38 at 4" y 4 (f32-bits->f64 2137108966) 0.0)
+       (check-elem! c "transposed 3e38 keeps 3e38 at 5" y 5 (f32-bits->f64 2137108966) 0.0)
+       (check-inf! c "transposed 3e38 overflows at 6 either way" y 6 nil)
+       (check-elem! c "transposed 3e38 keeps 3e38 at 7" y 7 (f32-bits->f64 2137108966) 0.0))))
+
+;; The 8x1 K=3 transposed shape runs the dense flipped convolution in C,
+;; which fuses its products, so index 2 is +Inf; the scatter would round
+;; each product first and report NaN. This pins that the call takes the
+;; dense flip, in increasing input order again.
+(def- test-conv-transpose-scatter! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 8 1)
+                      (list 1.0e20 -1.0e20 1.0 0.0 0.0 0.0 0.0 0.0)))
+         (w (mk-list c (rt/DT-F32) (list 1 1 3 1) (list-of 3 (lambda (i) 1.0e20))))
+         (y (call! c "CPU_CONV_TRANSPOSE2D" (strs (list x w 0 1 1 8 1 1 3 1 0 0)))))
+    (check-inf! c "dense flipped 8x1 K=3 is +Inf at 2" y 2 nil)))
+
+;; A flipped sparse convolution rounds each product first: the two input
+;; extremes meet as Inf and -Inf, so the middle is NaN, in input order.
+(def- test-conv-transpose-flip! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0e20 -1.0e20)))
+         (w (mk-list c (rt/DT-F32) (list 1 1 8 8) (list-of 64 (lambda (i) 1.0e20))))
+         (y (call! c "CPU_CONV_TRANSPOSE2D" (strs (list x w 0 1 1 1 2 1 8 8 0 0)))))
+    (+ (check-inf! c "flipped sparse corner is +Inf" y 0 nil)
+       (check-nan! c "flipped sparse fold is NaN" y 1)
+       (check-inf! c "flipped sparse far edge is -Inf" y 8 t))))
+
+;; H1: the 1x2, K=2 transposed shape takes the dense flipped convolution
+;; in C (2*sin*ka = 8 is not below sout*k2 = 6), so the fma chain lands
+;; exactly on 1e38 at index 1. The scatter would round the products first.
+(def- test-conv-transpose-h1! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 1 2) (list -3.0e38 2.0e19)))
+         (w (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 2.0e19 1.0)))
+         (y (call! c "CPU_CONV_TRANSPOSE2D_FWD" (strs (list x w 0 1 1 1 2 1 1 2 0 0)))))
+    (check-elem! c "H1 dense flipped reaches 1e38" y 1 (f32-bits->f64 2123789977) 0.0)))
+
+;; H2: the 1x2, K=3 shape holds a non-finite weight and a positive flipped
+;; pad, so C falls back to the scatter for the whole call and index 1 is
+;; +Inf. The dense flipped convolution would fuse and report 1e38.
+(def- test-conv-transpose-h2! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 1 2) (list -3.0e38 2.0e19)))
+         (w (mk-list c (rt/DT-F32) (list 1 1 1 3) (list 2.0e19 1.0 (pos-inf))))
+         (y (call! c "CPU_CONV_TRANSPOSE2D_FWD" (strs (list x w 0 1 1 1 2 1 1 3 0 0)))))
+    (check-inf! c "H2 non-finite plus pad falls back to scatter" y 1 nil)))
+
+;; H1: scanning each group's weights once keeps 4x channels at 4x cost.
+;; B 64, Cin 4, Win 2, Kw 3, pw 1, Cout 64 vs 256: the large call holds
+;; 4x the outputs and 4x the weights, so it must cost about 4x the small
+;; call. Scanning the weights per output channel cost 6.9x instead.
+(def- test-conv-transpose-h1-cost! ((c Ctx)) -> i64 (!io !ffi !dyn !exec)
+  (let* ((x (mk c (rt/DT-F32) (list 64 4 1 2) 421))
+         (w64 (mk c (rt/DT-F32) (list 4 64 1 3) 422))
+         (args-small (strs (list x w64 0 64 4 1 2 64 1 3 0 1)))
+         (ys (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-small))
+         (small-ns (timed-min! (lambda () (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-small)) 10 1152921504606846975 0))
+         (w256 (mk c (rt/DT-F32) (list 4 256 1 3) 423))
+         (args-big (strs (list x w256 0 64 4 1 2 256 1 3 0 1)))
+         (y (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-big))
+         (large-ns (timed-min! (lambda () (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-big)) 10 1152921504606846975 0))
+         (a (if (equal (rt/tensorslot-shape (out-slot c "H1 Cout=64" ys)) (list 64 64 1 2))
+                (progn (print "  [PASS] H1 Cout=64 shape (64 64 1 2)") 1)
+                (error "H1 Cout=64: wrong shape")))
+         (b (if (equal (rt/tensorslot-shape (out-slot c "H1 Cout=256" y)) (list 64 256 1 2))
+                (progn (print "  [PASS] H1 Cout=256 shape (64 256 1 2)") 1)
+                (error "H1 Cout=256: wrong shape")))
+         (fast (check-scaling! "H1 4x channels cost 4x by scaling"
+                               small-ns large-ns 30000000 6 2000000)))
+    (+ a b fast)))
+
+;; A small-shape sweep over the transposed convolution: six shapes across
+;; the scatter, dense, and sparse selections, each checked against the
+;; definition in tensor order. Values stay in [-1, 1] range so every mode
+;; agrees within a few roundings, and the sweep pins shapes, not modes.
+(def- test-conv-transpose-sweep! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((g1 (list 1 1 3 3 1 2 2 1 1 0 0 1 1 1 4 4))
+         (x1 (mk c (rt/DT-F32) (list 1 1 3 3) 51))
+         (w1 (mk c (rt/DT-F32) (list 1 1 2 2) 52))
+         (y1 (call! c "CPU_CONV_TRANSPOSE2D" (strs (list x1 w1 0 1 1 3 3 1 2 2 0 0))))
+         (a (check! c "sweep 3x3 K2 dense" y1 (list 1 1 4 4)
+                    (conv-t-expected g1 51 52 0 0 0 0 0 (list)) 3.0e-6))
+         (g2 (list 1 1 2 4 1 3 2 1 1 1 0 1 1 1 2 5))
+         (x2 (mk c (rt/DT-F32) (list 1 1 2 4) 53))
+         (w2 (mk c (rt/DT-F32) (list 1 1 3 2) 54))
+         (y2 (call! c "CPU_CONV_TRANSPOSE2D" (strs (list x2 w2 0 1 1 2 4 1 3 2 1 0))))
+         (b (check! c "sweep 2x4 K3x2 padded" y2 (list 1 1 2 5)
+                    (conv-t-expected g2 53 54 0 0 0 0 0 (list)) 3.0e-6))
+         (g3 (list 1 1 4 2 1 2 3 1 1 0 1 1 1 1 5 2))
+         (x3 (mk c (rt/DT-F32) (list 1 1 4 2) 55))
+         (w3 (mk c (rt/DT-F32) (list 1 1 2 3) 56))
+         (y3 (call! c "CPU_CONV_TRANSPOSE2D" (strs (list x3 w3 0 1 1 4 2 1 2 3 0 1))))
+         (d (check! c "sweep 4x2 K2x3 padded" y3 (list 1 1 5 2)
+                    (conv-t-expected g3 55 56 0 0 0 0 0 (list)) 3.0e-6))
+         (g4 (list 1 1 1 5 1 1 3 1 1 0 1 1 1 1 1 5))
+         (x4 (mk c (rt/DT-F32) (list 1 1 1 5) 57))
+         (w4 (mk c (rt/DT-F32) (list 1 1 1 3) 58))
+         (y4 (call! c "CPU_CONV_TRANSPOSE2D" (strs (list x4 w4 0 1 1 1 5 1 1 3 0 1))))
+         (e (check! c "sweep 1x5 K3 row" y4 (list 1 1 1 5)
+                    (conv-t-expected g4 57 58 0 0 0 0 0 (list)) 3.0e-6))
+         (g5 (list 1 1 5 1 1 3 1 1 1 2 0 1 1 1 3 1))
+         (x5 (mk c (rt/DT-F32) (list 1 1 5 1) 59))
+         (w5 (mk c (rt/DT-F32) (list 1 1 3 1) 60))
+         (y5 (call! c "CPU_CONV_TRANSPOSE2D" (strs (list x5 w5 0 1 1 5 1 1 3 1 2 0))))
+         (f (check! c "sweep 5x1 K3 col" y5 (list 1 1 3 1)
+                    (conv-t-expected g5 59 60 0 0 0 0 0 (list)) 3.0e-6))
+         (g6 (list 1 1 2 2 1 2 2 1 1 0 0 1 1 1 3 3))
+         (x6 (mk c (rt/DT-F32) (list 1 1 2 2) 61))
+         (w6 (mk c (rt/DT-F32) (list 1 1 2 2) 62))
+         (y6 (call! c "CPU_CONV_TRANSPOSE2D" (strs (list x6 w6 0 1 1 2 2 1 2 2 0 0))))
+         (g (check! c "sweep 2x2 K2 scatter shape" y6 (list 1 1 3 3)
+                    (conv-t-expected g6 61 62 0 0 0 0 0 (list)) 3.0e-6)))
+    (+ a b d e f g)))
+
+;; An empty output returns before any loop, however large its outer size.
+(def- test-pad-empty-huge-outer! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk c (rt/DT-F64) (list 1 0) 141))
+         (t0 (sys-time-ns))
+         (y (call! c "CPU_PAD1D" (strs (list x 100000000000000000 0 0 0 0))))
+         (a (check! c "pad1d outer 1e17 with inner 0 pads to nothing" y
+                    (list 100000000000000000 0) (list) 0.0))
+         (b (check-fast! "pad1d outer 1e17 with inner 0 is fast" t0 1000))
+         (p (mk c (rt/DT-F64) (list 1 0 3) 142))
+         (t1 (sys-time-ns))
+         (y2 (call! c "CPU_PAD2D" (strs (list p 100000000000000000 0 3 0 0 1))))
+         (d (check! c "pad2d outer 1e17 with height 0 pads to nothing" y2
+                    (list 100000000000000000 0 3) (list) 0.0))
+         (e (check-fast! "pad2d outer 1e17 with height 0 is fast" t1 1000)))
+    (+ a b d e)))
+
+;; A seeded flat tensor of exactly n elements, for the size refusals.
+(def- mkn ((c Ctx) (dt i64) (n i64)) -> i64 !ffi (mk c dt (list n) 111))
+
+;; Every tensor size check in the module, refused one element short with
+;; everything else about the call valid, and pinned by code and message.
+;; That covers the ten the review named (bias stride, conv bias and weight,
+;; attention K and V, iSTFT im, RoPE sin, pad2d, and their siblings) plus
+;; the rest of the same families, so no check can quietly disappear.
+(def- test-size-checks! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((f32 (rt/DT-F32)) (f64 (rt/DT-F64))
+         (x6 (mkn c f32 6)) (x16 (mkn c f32 16))
+         (q4 (mkn c f64 4)) (k6 (mkn c f64 6)) (v6 (mkn c f64 6))
+         (counts
+           (list
+             (check-err-msg! c "too-short conv1d x" "CPU_CONV1D"
+                             (strs (list (mkn c f32 5) (mkn c f32 3) 0 1 1 6 1 3 1 0 1))
+                             "ERR_INVALID_ARG" "invalid CPU_CONV1D_FWD geometry")
+             (check-err-msg! c "too-short conv1d weight" "CPU_CONV1D"
+                             (strs (list x6 (mkn c f32 2) 0 1 1 6 1 3 1 0 1))
+                             "ERR_INVALID_ARG" "invalid CPU_CONV1D_FWD geometry")
+             (check-err-msg! c "too-short conv1d bias" "CPU_CONV1D"
+                             (strs (list x6 (mkn c f32 6) (mkn c f32 1) 1 1 6 2 3 1 0 1))
+                             "ERR_INVALID_ARG" "invalid CPU_CONV1D_FWD geometry")
+             (check-err-msg! c "too-short conv2d x" "CPU_CONV2D"
+                             (strs (list (mkn c f32 15) (mkn c f32 9) 0 1 1 4 4 1 3 3 1 1 1 1))
+                             "ERR_INVALID_ARG" "invalid conv2d spatial dimensions")
+             (check-err-msg! c "too-short conv2d weight" "CPU_CONV2D"
+                             (strs (list x16 (mkn c f32 8) 0 1 1 4 4 1 3 3 1 1 1 1))
+                             "ERR_INVALID_ARG" "invalid conv2d spatial dimensions")
+             (check-err-msg! c "too-short conv2d bias" "CPU_CONV2D"
+                             (strs (list x16 (mkn c f32 18) (mkn c f32 1) 1 1 4 4 2 3 3 1 1 1 1))
+                             "ERR_INVALID_ARG" "invalid conv2d spatial dimensions")
+             (check-err-msg! c "too-short transposed weight" "CPU_CONV_TRANSPOSE2D"
+                             (strs (list x16 (mkn c f32 8) 0 1 1 4 4 1 3 3 1 1))
+                             "ERR_INVALID_ARG" "CPU_CONV_TRANSPOSE2D_FWD shape mismatch")
+             (check-err-msg! c "too-short transposed bias" "CPU_CONV_TRANSPOSE2D"
+                             (strs (list x16 (mkn c f32 18) (mkn c f32 1) 1 1 4 4 2 3 3 1 1))
+                             "ERR_INVALID_ARG" "CPU_CONV_TRANSPOSE2D_FWD shape mismatch")
+             (check-err-msg! c "too-short patch weight" "CPU_PATCH_EMBED"
+                             (strs (list x16 (mkn c f32 3) 0 1 1 4 4 1 2 2))
+                             "ERR_INVALID_ARG" "invalid CPU_PATCH_EMBED geometry")
+             (check-err-msg! c "too-short patch bias" "CPU_PATCH_EMBED"
+                             (strs (list x16 (mkn c f32 8) (mkn c f32 1) 1 1 4 4 2 2 2))
+                             "ERR_INVALID_ARG" "invalid CPU_PATCH_EMBED geometry")
+             (check-err-msg! c "too-short pad1d x" "CPU_PAD1D"
+                             (strs (list (mkn c f32 7) 2 4 1 1 0))
+                             "ERR_INVALID_ARG" "invalid CPU_PAD_1D geometry")
+             (check-err-msg! c "too-short pad2d x" "CPU_PAD2D"
+                             (strs (list (mkn c f32 15) 1 4 4 1 1 0))
+                             "ERR_INVALID_ARG" "invalid CPU_PAD_2D geometry")
+             (check-err-msg! c "too-short rope x" "CPU_ROPE"
+                             (strs (list (mkn c f32 15) (mkn c f32 8) (mkn c f32 8) 1 2 4 0))
+                             "ERR_INVALID_ARG" "invalid CPU_ROPE_INTERLEAVED geometry")
+             (check-err-msg! c "too-short rope cos" "CPU_ROPE"
+                             (strs (list x16 (mkn c f32 7) (mkn c f32 8) 1 2 4 0))
+                             "ERR_INVALID_ARG" "invalid CPU_ROPE_INTERLEAVED geometry")
+             (check-err-msg! c "too-short rope sin" "CPU_ROPE"
+                             (strs (list x16 (mkn c f32 8) (mkn c f32 7) 1 2 4 0))
+                             "ERR_INVALID_ARG" "invalid CPU_ROPE_INTERLEAVED geometry")
+             (check-err-msg! c "too-short attention Q" "CPU_SDPA"
+                             (append (strs (list (mkn c f64 3) k6 v6))
+                                     (cons "none" (append (strs (list 1 1 1 2 3 2 2 0))
+                                                          (list "0.5"))))
+                             "ERR_INVALID_ARG" "invalid CPU_SDPA geometry")
+             (check-err-msg! c "too-short attention K" "CPU_SDPA"
+                             (append (strs (list q4 (mkn c f64 5) v6))
+                                     (cons "none" (append (strs (list 1 1 1 2 3 2 2 0))
+                                                          (list "0.5"))))
+                             "ERR_INVALID_ARG" "invalid CPU_SDPA geometry")
+             (check-err-msg! c "too-short attention V" "CPU_SDPA"
+                             (append (strs (list q4 k6 (mkn c f64 5)))
+                                     (cons "none" (append (strs (list 1 1 1 2 3 2 2 0))
+                                                          (list "0.5"))))
+                             "ERR_INVALID_ARG" "invalid CPU_SDPA geometry")
+             (check-err-msg! c "too-short attention bias" "CPU_SDPA"
+                             (append (strs (list q4 k6 v6 (mkn c f64 5) 1 1 1 2 3 2 2 0))
+                                     (list "0.5"))
+                             "ERR_INVALID_ARG" "invalid CPU_SDPA geometry")
+             ;; Strides (6, 3, 1) reach index 5, one past a 5-element bias.
+             (check-err-msg! c "too-short bias for its strides" "CPU_SDPA_BIAS_FWD"
+                             (append (strs (list q4 k6 v6 (mkn c f64 5) 1 2 3 2 0))
+                                     (cons "0.5" (strs (list 6 3 1))))
+                             "ERR_INVALID_ARG" "invalid CPU_SDPA_BIAS_FWD geometry")
+             (check-err-msg! c "too-short istft im" "CPU_ISTFT"
+                             (strs (list (mkn c f64 3) (mkn c f64 2) (mkn c f64 4) 4 4 0 0))
+                             "ERR_INVALID_ARG" "invalid CPU_ISTFT_F64 parameters")
+             (check-err-msg! c "istft spectrum not a whole number of frames" "CPU_ISTFT"
+                             (strs (list (mkn c f64 4) (mkn c f64 4) (mkn c f64 4) 4 4 0 0))
+                             "ERR_INVALID_ARG" "invalid CPU_ISTFT_F64 parameters")
+             (check-err-msg! c "too-short istft window" "CPU_ISTFT"
+                             (strs (list (mkn c f64 3) (mkn c f64 3) (mkn c f64 0) 4 4 0 0))
+                             "ERR_INVALID_ARG" "invalid CPU_ISTFT_F64 parameters"))))
+    (length counts)))
+
+;; Byte offset of a live slot in the frozen slot table (144 bytes per slot,
+;; handle first), found by walking the high-water mark the way live-slots
+;; reads the header. No public route makes a CUDA or null-buffer tensor on
+;; a CPU session, so the fixture below writes those fields directly.
+(def- slot-off-loop ((slots int) (i i64) (hwm i64) (handle i64)) -> i64 !ffi
+  (cond ((fx>= i hwm) (error "slot not found in the tensor table"))
+        ((fx= (ffi-read-i64-fx slots (fx* i 144)) handle) (fx* i 144))
+        (t (slot-off-loop slots (fx+ i 1) hwm handle))))
+
+;; Slot-table base and offset for one handle, as (slots . offset).
+(def- slot-at ((c Ctx) (handle i64)) -> (pair int i64) !ffi
+  (let* ((raw (rt/rtstate-raw (ctx-st c))) (slots (ffi-read-ptr raw 64)))
+    (cons slots (slot-off-loop slots 0 (ffi-read-i64-fx raw 104) handle))))
+
+;; A CUDA tensor and a non-empty tensor with a null host pointer are both
+;; refused at reference resolution, required and optional alike, while an
+;; empty tensor with no buffer still runs. Each fixture restores its slot
+;; before the session is destroyed.
+(def- test-host-tensors! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F64) (list 4) (list 1.0 2.0 3.0 4.0)))
+         (at (slot-at c x)) (slots (car at)) (off (cdr at))
+         (flags (ffi-read-i64-fx slots (fx+ off 56)))
+         (_a (ffi-write-i64 slots (fx+ off 56) (fxor flags 2)))
+         (a (check-err-msg! c "CUDA tensor refused" "CPU_PAD1D"
+                            (strs (list x 1 4 1 1 0))
+                            "ERR_INVALID_ARG" "CPU fused op requires host tensors"))
+         (_b (ffi-write-i64 slots (fx+ off 56) flags))
+         (hp (ffi-read-i64-fx slots (fx+ off 8)))
+         (_d (ffi-write-i64 slots (fx+ off 8) 0))
+         (b (check-err-msg! c "null host pointer refused" "CPU_PAD1D"
+                            (strs (list x 1 4 1 1 0))
+                            "ERR_INVALID_ARG" "tensor has no host buffer"))
+         (_e (ffi-write-i64 slots (fx+ off 8) hp))
+         (cx (mkn c (rt/DT-F32) 6)) (cw (mkn c (rt/DT-F32) 6))
+         (bias (mkn c (rt/DT-F32) 2)) (bat (slot-at c bias))
+         (bslots (car bat)) (boff (cdr bat))
+         (bflags (ffi-read-i64-fx bslots (fx+ boff 56)))
+         (_f (ffi-write-i64 bslots (fx+ boff 56) (fxor bflags 2)))
+         (d (check-err-msg! c "CUDA optional bias refused" "CPU_CONV1D"
+                            (strs (list cx cw bias 1 1 6 2 3 1 0 1))
+                            "ERR_INVALID_ARG" "CPU fused op requires host tensors"))
+         (_g (ffi-write-i64 bslots (fx+ boff 56) bflags))
+         (bhp (ffi-read-i64-fx bslots (fx+ boff 8)))
+         (_h (ffi-write-i64 bslots (fx+ boff 8) 0))
+         (e (check-err-msg! c "null optional bias refused" "CPU_CONV1D"
+                            (strs (list cx cw bias 1 1 6 2 3 1 0 1))
+                            "ERR_INVALID_ARG" "tensor has no host buffer"))
+         (_i (ffi-write-i64 bslots (fx+ boff 8) bhp))
+         (rb (rt/rt-tensor-alloc-borrowed! (ctx-st c) (rt/DT-F64) (list 0) 0))
+         (empty (if (eq (car rb) 'ok)
+                  (rt/tensorslot-handle (cdr rb))
+                  (error "empty borrowed tensor was refused")))
+         (f (check! c "empty tensor with no buffer still pads"
+                    (call! c "CPU_PAD1D"
+                           (append (strs (list empty 1 0 1 1)) (list "constant" "3.0")))
+                    (list 1 2) (list 3.0 3.0) 0.0)))
+    (+ a b d e f)))
+
+;; CPU_SDPA_FWD belongs to cpu_fused, so this module must leave it free.
+;; The registry raises on a duplicate, which makes a successful
+;; co-registration the proof that no name is claimed twice.
+(def- test-verb-ownership! () -> i64 (!io !ffi !dyn)
+  (let* ((reg (pr1/register-pr1-verbs! (rt/verb-registry-new)))
+         (names (rt/verb-names reg))
+         (both (rt/verb-register! reg "CPU_SDPA_FWD" (lambda (s a) (rt/ok-val "fused"))))
+         (all (rt/verb-names both)))
+    (if (and (not (has-verb? names "CPU_SDPA_FWD")) (has-verb? names "CPU_SDPA")
+             (has-verb? names "CPU_SDPA_BIAS_FWD") (has-verb? all "CPU_SDPA_FWD")
+             (fx= (length all) (fx+ (length names) 1)))
+      (progn
+        (print (cat "  [PASS] CPU_SDPA_FWD stays with cpu_fused; both modules "
+                    "co-register (" (str (length all)) " verbs, no duplicates)"))
+        1)
+      (error "PR1 claimed CPU_SDPA_FWD or lost a verb it owns"))))
+
+;; The poison gate through public verb-dispatch, on its own session so the
+;; rest of the suite keeps running: a valid call first, then the same call,
+;; a convolution, a SHUTDOWN lookalike, and an unknown verb all refuse with
+;; the exact code, while exact SHUTDOWN still reaches its handler.
+(def- test-poison! () -> i64 (!io !ffi !dyn)
+  (let* ((c (make-ctx (rt/rt-state-new 1)
+                      (rt/verb-register! (pr1/register-pr1-verbs! (rt/verb-registry-new))
+                                         "SHUTDOWN"
+                                         (lambda (s a) (rt/ok-val "bye")))))
+         (x (mk c (rt/DT-F64) (list 4) 95))
+         (args (strs (list x 1 4 1 1 0)))
+         (before (call! c "CPU_PAD1D" args))
+         (_p (rt/rt-set-poisoned! (ctx-st c)))
+         (counts
+           (list
+             (check-err! c "poisoned CPU_PAD1D" "CPU_PAD1D" args "ERR_SESSION_POISONED")
+             (check-err! c "poisoned CPU_ISTFT_F64" "CPU_ISTFT_F64"
+                         (strs (list x x x 4 2 0 0)) "ERR_SESSION_POISONED")
+             (check-err! c "poisoned SHUTDOWN lookalike" "SHUTDOWNX" (list)
+                         "ERR_SESSION_POISONED")
+             (check-err! c "poisoned unknown verb" "CPU_NOPE" (list)
+                         "ERR_SESSION_POISONED")))
+         (sd (rt/verb-dispatch (ctx-reg c) (ctx-st c) "SHUTDOWN" (list)))
+         (bye (if (and (fx> before 0) (eq (car sd) 'ok) (equal (cdr sd) "bye"))
+                (progn (print "  [PASS] poisoned exact SHUTDOWN still runs") 1)
+                (error (cat "poisoned SHUTDOWN failed: " (format-sexp sd))))))
+    (rt/rt-state-destroy! (ctx-st c))
+    (fx+ (length counts) bye)))
+
+;; -0.0 as an f64 value, for -0.0 sign fixtures.
+(def- neg-zero () -> f64 (f64* (f64- 0.0 1.0) 0.0))
+
+;; H1: with Sk >= 64, D <= 128, Sk <= 4096 the C packed path sums one fused
+;; chain in rising d; below Sk = 64 it keeps the short-row lane tree. The
+;; same rows give uniform scores in the packed order and a dominant score
+;; in the lane order.
+(def- test-h1-attn-sk! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((mkqk (lambda (sk)
+                 (let* ((q (mk-list c (rt/DT-F32) (list 1 1 3) (list 1.0 1.0 1.0)))
+                        (k (mk-list c (rt/DT-F32) (list 1 sk 3)
+                                    (append (list 1.0e9 16.0 -1.0e9)
+                                            (list-of (fx- (fx* sk 3) 3) (lambda (i) 0.0)))))
+                        (v (mk-list c (rt/DT-F32) (list 1 sk 3)
+                                    (append (list 1.0 1.0 1.0)
+                                            (list-of (fx- (fx* sk 3) 3) (lambda (i) 0.0)))))
+                        (bias (mk-list c (rt/DT-F32) (list 1) (list 0.0))))
+                   (list q k v bias))))
+         (a63 (let ((t (mkqk 63)))
+                (check-elem! c "H1 Sk=63 lane order keeps 16"
+                             (call! c "CPU_SDPA_BIAS_FWD"
+                                    (append (strs (list (car t) (car (cdr t)) (car (cdr (cdr t)))
+                                                        (car (cdr (cdr (cdr t))))
+                                                        1 1 63 3 0))
+                                            (cons "1.0" (strs (list 0 0 0)))))
+                             0 0.99999 1.0e-4)))
+         (a64 (let ((t (mkqk 64)))
+                (check-elem! c "H1 Sk=64 packed chain loses 16"
+                             (call! c "CPU_SDPA_BIAS_FWD"
+                                    (append (strs (list (car t) (car (cdr t)) (car (cdr (cdr t))) (car (cdr (cdr (cdr t))))
+                                                        1 1 64 3 0))
+                                            (cons "1.0" (strs (list 0 0 0)))))
+                             0 (f64/ 1.0 64.0) 1.0e-6))))
+    (+ a63 a64)))
+
+;; H2: an N by 1 input with an N/2 by 1 filter and horizontal padding N has
+;; one live column among hundreds; columns with no live tap must not walk
+;; the kernel rows. Small size checks values, and two sizes (128 and 256)
+;; check the cost by scaling: the old scan took 20 ms at 256 and grew
+;; cubically, so it breaks both the absolute cap and the ratio below.
+(def- test-h2-pad-cost! ((c Ctx)) -> i64 (!io !ffi !dyn !exec)
+  (let* ((xs (mk c (rt/DT-F32) (list 1 1 8 1) 201))
+         (ws (mk c (rt/DT-F32) (list 1 1 4 1) 202))
+         (g (list 1 1 8 1 1 4 1 1 1 0 8 1 1 1 5 17))
+         (y (call! c "CPU_CONV2D" (strs (list xs ws 0 1 1 8 1 1 4 1 1 1 0 8))))
+         (a (check! c "H2 small padded column values" y (list 1 1 5 17)
+                    (conv2-expected g 201 202 0 0 0 0 0 (list)) 3.0e-6))
+         (xmid (mk c (rt/DT-F32) (list 1 1 128 1) 205))
+         (wmid (mk c (rt/DT-F32) (list 1 1 64 1) 206))
+         (args-mid (strs (list xmid wmid 0 1 1 128 1 1 64 1 1 1 0 128)))
+         (small-ns (timed-min! (lambda () (call! c "CPU_CONV2D" args-mid)) 5 1152921504606846975 0))
+         (xbig (mk c (rt/DT-F32) (list 1 1 256 1) 203))
+         (wbig (mk c (rt/DT-F32) (list 1 1 128 1) 204))
+         (args-big (strs (list xbig wbig 0 1 1 256 1 1 128 1 1 1 0 256)))
+         (ybig (call! c "CPU_CONV2D" args-big))
+         (large-ns (timed-min! (lambda () (call! c "CPU_CONV2D" args-big)) 5 1152921504606846975 0))
+         (shape-ok (if (equal (rt/tensorslot-shape (out-slot c "H2 N=256" ybig))
+                              (list 1 1 129 513))
+                       (progn (print "  [PASS] H2 N=256 shape (129x513)") 1)
+                       (error "H2 N=256: wrong shape")))
+         (fast (check-scaling! "H2 skips empty columns by scaling"
+                               small-ns large-ns 10000000 8 2000000)))
+    (+ a shape-ok fast)))
+
+;; H3: a 1 by K transposed filter whose flipped pad is K/2 takes the scatter
+;; by the planner rule; the whole filter must not be scanned first. Two
+;; widths (32769 and 131073) check the cost by scaling: the old scan took
+;; 0.11 ms at the large width, so it breaks both the cap and the ratio.
+(def- test-h3-scatter-cost! ((c Ctx)) -> i64 (!io !ffi !dyn !exec)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 2.0)))
+         (ws (mk-list c (rt/DT-F32) (list 1 1 1 32769)
+                      (list-of 32769 (lambda (i) 1.0))))
+         (args-small (strs (list x ws 0 1 1 1 1 1 1 32769 0 16384)))
+         (small-ns (timed-min! (lambda () (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-small)) 20 1152921504606846975 0))
+         (ys (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-small))
+         (w (mk-list c (rt/DT-F32) (list 1 1 1 131073)
+                     (list-of 131073 (lambda (i) 1.0))))
+         (args-big (strs (list x w 0 1 1 1 1 1 1 131073 0 65536)))
+         (y (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-big))
+         (large-ns (timed-min! (lambda () (call! c "CPU_CONV_TRANSPOSE2D_FWD" args-big)) 20 1152921504606846975 0))
+         (a (check-elem! c "H3 K=131073 scatter value" y 0 2.0 0.0))
+         (b (check-elem! c "H3 K=32769 scatter value" ys 0 2.0 0.0))
+         (fast (check-scaling! "H3 skips the weight scan by scaling"
+                               small-ns large-ns 50000 8 20000)))
+    (+ a b fast)))
+
+;; H4: a -0.0 sum keeps its sign, with a -0.0 bias and with no bias at all.
+(def- test-h4-signed-zero! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 1) (list (neg-zero))))
+         (w (mk-list c (rt/DT-F32) (list 1 1 1) (list 1.0)))
+         (bias (mk-list c (rt/DT-F32) (list 1) (list (neg-zero))))
+         (y (call! c "CPU_CONV1D" (strs (list x w bias 1 1 1 1 1 1 0 1))))
+         (a (check-bits! c "H4 depthwise -0.0 plus -0.0" y 0 2147483648))
+         (x2 (mk-list c (rt/DT-F32) (list 1 1 1 1) (list -1.0e-30)))
+         (w2 (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0e-30)))
+         (y2 (call! c "CPU_CONV2D_FWD" (strs (list x2 w2 0 1 1 1 1 1 1 1 1 1 0 0))))
+         (b (check-bits! c "H4 conv2d no bias -1e-30 times 1e-30" y2 0 2147483648)))
+    (+ a b)))
+
+;; H5: both NOLA triggers are refused, with a passing mate on each side.
+(def- test-h5-nola! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((re (mk-list c (rt/DT-F64) (list 1 2) (list 1.0 0.0)))
+         (im (mk-list c (rt/DT-F64) (list 1 2) (list 0.0 0.0)))
+         (win-a (mk-list c (rt/DT-F64) (list 2)
+                         (list 3.16227766016838e-6 1.0070611151692233)))
+         (a (check-err-msg! c "H5 (a) threshold tap refused" "CPU_ISTFT_F64"
+                            (strs (list re im win-a 2 2 0 0))
+                            "ERR_INVALID_ARG" "CPU_ISTFT_F64 NOLA violated"))
+         (win-pass (mk-list c (rt/DT-F64) (list 2) (list 3.2e-6 1.0070611151692233)))
+         (y-pass (call! c "CPU_ISTFT_F64" (strs (list re im win-pass 2 2 0 0))))
+         (b (if (equal (rt/tensorslot-shape (out-slot c "H5 (a) bumped tap passes" y-pass)) (list 2))
+                (progn (print "  [PASS] H5 (a) bumped tap passes (shape (2))") 1)
+                (error "H5 (a) bumped tap passes: wrong shape")))
+         (re2 (mk-list c (rt/DT-F64) (list 2 3) (list 4.0 0.0 0.0 4.0 0.0 0.0)))
+         (im2 (mk-list c (rt/DT-F64) (list 2 3) (list-of 6 (lambda (i) 0.0))))
+         (gapwin (mk-list c (rt/DT-F64) (list 4) (list 0.0 1.0 1.0 1.0)))
+         (d (check-err-msg! c "H5 (b) hop == n_fft zero start refused" "CPU_ISTFT_F64"
+                            (strs (list re2 im2 gapwin 4 4 0 4))
+                            "ERR_INVALID_ARG" "CPU_ISTFT_F64 NOLA violated"))
+         (fullwin (mk-list c (rt/DT-F64) (list 4) (list 1.0 1.0 1.0 1.0)))
+         (f (check! c "H5 (b) full window passes"
+                    (call! c "CPU_ISTFT_F64" (strs (list re2 im2 fullwin 4 4 0 4)))
+                    (list 4) (list-of 4 (lambda (i) 1.0)) 1.0e-12)))
+    (+ a b d f)))
+
+;; M2 (col2im): the 1 by 2, K = 4 scatter shape rounds to Inf while the
+;; 1 by 3, K = 4 dense shape fuses to 1e38. Forcing the dense flip on the
+;; scatter shape would report the fused value instead.
+(def- test-m2-col2im! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x1 (mk-list c (rt/DT-F32) (list 1 1 1 2) (list -3.0e38 2.0e19)))
+         (w1 (mk-list c (rt/DT-F32) (list 1 1 1 4) (list 2.0e19 1.0 1.0 1.0)))
+         (y1 (call! c "CPU_CONV_TRANSPOSE2D_FWD" (strs (list x1 w1 0 1 1 1 2 1 1 4 0 0))))
+         (a (check-inf! c "M2 col2im scatter rounds to Inf" y1 1 nil))
+         (x2 (mk-list c (rt/DT-F32) (list 1 1 1 3) (list -3.0e38 2.0e19 0.0)))
+         (w2 (mk-list c (rt/DT-F32) (list 1 1 1 4) (list 2.0e19 1.0 1.0 1.0)))
+         (y2 (call! c "CPU_CONV_TRANSPOSE2D_FWD" (strs (list x2 w2 0 1 1 1 3 1 1 4 0 0))))
+         (b (check-elem! c "M2 dense flip fuses to 1e38" y2 1 (f32-bits->f64 2123789977) 0.0)))
+    (+ a b)))
+
+;; M2 (depthwise block): 15 outputs are all scalar tail, 16 outputs are a
+;; full interior block. The first output separates to Inf below the block
+;; and fuses to 1e38 inside it.
+(def- test-m2-dw-block! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((w (mk-list c (rt/DT-F32) (list 1 1 2) (list 1.0 2.0e19)))
+         (x15 (mk-list c (rt/DT-F32) (list 1 1 16)
+                       (list -3.0e38 2.0e19 0.0 0.0 0.0 0.0 0.0 0.0
+                             0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (y15 (call! c "CPU_CONV1D" (strs (list x15 w 0 1 1 16 1 2 1 0 1))))
+         (a (check-inf! c "M2 depthwise 15 separates to Inf" y15 0 nil))
+         (x16 (mk-list c (rt/DT-F32) (list 1 1 17)
+                       (append (list -3.0e38 2.0e19) (list-of 15 (lambda (i) 0.0)))))
+         (y16 (call! c "CPU_CONV1D" (strs (list x16 w 0 1 1 17 1 2 1 0 1))))
+         (b (check-elem! c "M2 depthwise 16 fuses to 1e38" y16 0 (f32-bits->f64 2123789977) 0.0)))
+    (+ a b)))
+
+;; M2 (1D sparse): the dense 1 by 2, K = 2 call fuses to Inf while the
+;; sparse padded call rounds to NaN, on the same two-channel values.
+(def- test-m2-sparse1d! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 2 2) (list 1.0e20 0.0 -1.0e20 0.0)))
+         (w (mk-list c (rt/DT-F32) (list 1 2 2) (list 1.0e20 1.0e20 1.0e20 1.0e20)))
+         (y (call! c "CPU_CONV1D" (strs (list x w 0 1 2 2 1 2 1 0 1))))
+         (a (check-inf! c "M2 1D dense fuses to Inf" y 0 nil))
+         (x2 (mk-list c (rt/DT-F32) (list 1 2 2) (list 1.0e20 0.0 -1.0e20 0.0)))
+         (w2 (mk-list c (rt/DT-F32) (list 1 2 64) (list-of 128 (lambda (i) 1.0e20))))
+         (y2 (call! c "CPU_CONV1D" (strs (list x2 w2 0 1 2 2 1 64 1 63 1))))
+         (b (check-nan! c "M2 1D sparse rounds to NaN" y2 0)))
+    (+ a b)))
+
+;; M2 (2D sparse): the dense 1 by 2, K = 2 call fuses to Inf while the
+;; sparse padded call rounds to NaN, on the same values.
+(def- test-m2-sparse2d! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0e20 -1.0e20)))
+         (w (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0e20 1.0e20)))
+         (y (call! c "CPU_CONV2D" (strs (list x w 0 1 1 1 2 1 1 2 1 1 0 0))))
+         (a (check-inf! c "M2 2D dense fuses to Inf" y 0 nil))
+         (x2 (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0e20 -1.0e20)))
+         (w2 (mk-list c (rt/DT-F32) (list 1 1 1 64) (list-of 64 (lambda (i) 1.0e20))))
+         (y2 (call! c "CPU_CONV2D" (strs (list x2 w2 0 1 1 1 2 1 1 64 1 1 0 63))))
+         (b (check-nan! c "M2 2D sparse rounds to NaN" y2 1)))
+    (+ a b)))
+
+;; M2 (RoPE rounding): f32 rounds each product before the sum, so Inf minus
+;; Inf is NaN, while f64 keeps the exact products and returns zero. Both
+;; outputs are pinned: the first by itself could pass with only one output
+;; rounded, and the second catches an unrounded second rotation the same
+;; way, there with Inf plus negative Inf against the exact zero.
+(def- test-m2-rope! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 2) (list 1.0e20 1.0e20)))
+         (cs (mk-list c (rt/DT-F32) (list 1 1) (list 1.0e20)))
+         (sn (mk-list c (rt/DT-F32) (list 1 1) (list 1.0e20)))
+         (y (call! c "CPU_ROPE" (strs (list x cs sn 1 1 1 0))))
+         (a (check-nan! c "M2 RoPE f32 Inf minus Inf" y 0))
+         (a2 (check-inf! c "M2 RoPE f32 second is Inf" y 1 nil))
+         (x2 (mk-list c (rt/DT-F32) (list 1 1 2) (list 1.0e20 -1.0e20)))
+         (y2 (call! c "CPU_ROPE" (strs (list x2 cs sn 1 1 1 0))))
+         (d (check-inf! c "M2 RoPE swapped first is Inf" y2 0 nil))
+         (e (check-nan! c "M2 RoPE second Inf plus negative Inf" y2 1))
+         (x64 (mk-list c (rt/DT-F64) (list 1 1 2) (list 1.0e20 1.0e20)))
+         (cs64 (mk-list c (rt/DT-F64) (list 1 1) (list 1.0e20)))
+         (sn64 (mk-list c (rt/DT-F64) (list 1 1) (list 1.0e20)))
+         (y64 (call! c "CPU_ROPE" (strs (list x64 cs64 sn64 1 1 1 0))))
+         (b (check-elem! c "M2 RoPE f64 exact zero" y64 0 0.0 0.0)))
+    (+ a a2 d e b)))
+
+;; M3: freed and never-live handles are stale, and a stale handle outranks
+;; a bad integer, a bad scale, and a dtype fault on the same call.
+(def- test-m3-stale! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk c (rt/DT-F32) (list 4) 301))
+         (freed (mk c (rt/DT-F32) (list 4) 302))
+         (_f (rt/rt-tensor-free! (ctx-st c) freed))
+         (a (check-err! c "M3 freed handle is stale" "CPU_PAD1D"
+                        (strs (list freed 1 4 1 1 0)) "ERR_STALE_HANDLE"))
+         (b (check-err! c "M3 stale outranks bad integer" "CPU_CONV1D"
+                        (append (strs (list freed x 0 1 1 4 1 1 1 0)) (list "z"))
+                        "ERR_STALE_HANDLE"))
+         (xd (mk c (rt/DT-F64) (list 4) 303))
+         (d (check-err! c "M3 stale outranks bad scale" "CPU_SDPA"
+                        (append (strs (list freed xd xd 1 2 2 4 0)) (list "0.5x"))
+                        "ERR_STALE_HANDLE"))
+         (e (check-err! c "M3 stale outranks dtype" "CPU_PAD1D"
+                        (strs (list freed 1 4 1 1 0)) "ERR_STALE_HANDLE")))
+    (+ a b d e)))
+
+;; M4: an overflowing iSTFT refuses before any output tensor exists, so
+;; the live count, the block end, and the next handle all stay put. The
+;; next-handle comparison is the one that catches an allocate-and-free
+;; overflow, which would restore the live count and leave the end alone.
+(def- test-m4-overflow! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((big (mk-list c (rt/DT-F64) (list 1 5) (list-of 5 (lambda (i) 1.0e308))))
+         (z5 (mk-list c (rt/DT-F64) (list 1 5) (list-of 5 (lambda (i) 0.0))))
+         (hundredth (mk-list c (rt/DT-F64) (list 8) (list-of 8 (lambda (i) 0.01))))
+         (before (live-slots c)) (hend (handle-end c)) (nxt (next-handle c))
+         (n (check-err-msg! c "M4 output overflow" "CPU_ISTFT"
+                            (strs (list big z5 hundredth 8 8 0 0))
+                            "ERR_INVALID_ARG" "CPU_ISTFT_F64 output overflow"))
+         (kept (if (and (fx= (live-slots c) before) (fx= (handle-end c) hend)
+                        (fx= (next-handle c) nxt))
+                 (progn (print "  [PASS] M4 overflow consumed zero handles") 1)
+                 (error (cat "M4 overflow consumed handles: slots " (str before) " -> "
+                             (str (live-slots c)) ", end " (str hend) " -> " (str (handle-end c))
+                             ", next " (str nxt) " -> " (str (next-handle c)))))))
+    (+ n kept)))
+
+;; R7 H1 zero signs: each path starts the way C starts it. Depthwise inside
+;; starts from its first product, depthwise edges, sparse, scatter, and
+;; dense each fuse their first product into +0.0, and depthwise plus sparse
+;; add +0.0 when the call has no bias, so a -0.0 sum flips except where the
+;; first-product rule keeps it. Every case below is one exact zero product
+;; (or an empty edge), so the sign alone tells which rule ran.
+(def- test-r7-zero-sign! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((z (neg-zero))
+         (p0 0) (m0 2147483648)
+         (xd (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 0.0)))
+         (wd (mk-list c (rt/DT-F32) (list 1 1 1 1) (list -1.0)))
+         (a (check-bits! c "R7 dense conv2d 1x1 no bias +0 times -1 is +0"
+                         (call! c "CPU_CONV2D"
+                                (strs (list xd wd 0 1 1 1 1 1 1 1 1 1 0 0))) 0 p0))
+         (bd (mk-list c (rt/DT-F32) (list 1) (list z)))
+         (b (check-bits! c "R7 dense conv2d 1x1 bias -0 is +0"
+                         (call! c "CPU_CONV2D"
+                                (strs (list xd wd bd 1 1 1 1 1 1 1 1 1 0 0))) 0 p0))
+         (x1 (mk-list c (rt/DT-F32) (list 1 2 1) (list z z)))
+         (w1 (mk-list c (rt/DT-F32) (list 1 2 1) (list 1.0 1.0)))
+         (d (check-bits! c "R7 dense conv1d 2ch -0 bias -0 is +0"
+                         (call! c "CPU_CONV1D" (strs (list x1 w1 bd 1 2 1 1 1 1 0 1))) 0 p0))
+         (e (check-bits! c "R7 dense conv1d 2ch -0 no bias is +0"
+                         (call! c "CPU_CONV1D" (strs (list x1 w1 0 1 2 1 1 1 1 0 1))) 0 p0))
+         (xi (mk-list c (rt/DT-F32) (list 1 1 1) (list z)))
+         (wi (mk-list c (rt/DT-F32) (list 1 1 1) (list 1.0)))
+         (f (check-bits! c "R7 depthwise inside -0 no bias is +0"
+                         (call! c "CPU_CONV1D" (strs (list xi wi 0 1 1 1 1 1 1 0 1))) 0 p0))
+         (g (check-bits! c "R7 depthwise inside -0 bias -0 is -0"
+                         (call! c "CPU_CONV1D" (strs (list xi wi bd 1 1 1 1 1 1 0 1))) 0 m0))
+         (xe (mk-list c (rt/DT-F32) (list 1 1 2) (list z z)))
+         (we (mk-list c (rt/DT-F32) (list 1 1 2) (list 1.0 1.0)))
+         (h (check-bits! c "R7 depthwise edge -0 bias -0 is +0"
+                         (call! c "CPU_CONV1D" (strs (list xe we bd 1 1 2 1 2 1 1 1))) 0 p0))
+         (i (check-bits! c "R7 depthwise edge -0 no bias is +0"
+                         (call! c "CPU_CONV1D" (strs (list xe we 0 1 1 2 1 2 1 1 1))) 0 p0))
+         (xp (mk-list c (rt/DT-F32) (list 1 1 1) (list z)))
+         (wp (mk-list c (rt/DT-F32) (list 1 1 1) (list 1.0)))
+         (yp (call! c "CPU_CONV1D" (strs (list xp wp bd 1 1 1 1 1 1 1 1))))
+         (j (check-bits! c "R7 depthwise [1,1] pad 1 bias -0 first is +0" yp 0 p0))
+         (j1 (check-bits! c "R7 depthwise [1,1] pad 1 bias -0 second is -0" yp 1 m0))
+         (xs (mk-list c (rt/DT-F32) (list 1 1 2) (list z z)))
+         (ws (mk-list c (rt/DT-F32) (list 1 1 32) (list-of 32 (lambda (k) 1.0))))
+         (k (check-bits! c "R7 sparse 1D -0 no bias is +0"
+                         (call! c "CPU_CONV1D" (strs (list xs ws 0 1 1 2 1 32 1 15 1))) 0 p0))
+         (l (check-bits! c "R7 sparse 1D -0 bias -0 is +0"
+                         (call! c "CPU_CONV1D" (strs (list xs ws bd 1 1 2 1 32 1 15 1))) 0 p0))
+         (xs2 (mk-list c (rt/DT-F32) (list 1 1 1 1) (list z)))
+         (ws2 (mk-list c (rt/DT-F32) (list 1 1 1 33) (list-of 33 (lambda (k) 1.0))))
+         (m (check-bits! c "R7 sparse 2D -0 no bias is +0"
+                         (call! c "CPU_CONV2D" (strs (list xs2 ws2 0 1 1 1 1 1 1 33 1 1 0 16))) 0 p0))
+         (n (check-bits! c "R7 sparse 2D -0 bias -0 is +0"
+                         (call! c "CPU_CONV2D" (strs (list xs2 ws2 bd 1 1 1 1 1 1 33 1 1 0 16))) 0 p0))
+         (xt (mk-list c (rt/DT-F32) (list 1 1 1 1) (list z)))
+         (wt (mk-list c (rt/DT-F32) (list 1 1 1 3) (list 1.0 1.0 1.0)))
+         (o (check-bits! c "R7 scatter 1x3 ones pad 1 bias -0 is +0"
+                         (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                                (strs (list xt wt bd 1 1 1 1 1 1 3 0 1))) 0 p0))
+         (p (check-bits! c "R7 scatter -0 no bias is +0"
+                         (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                                (strs (list xt wt 0 1 1 1 1 1 1 3 0 1))) 0 p0))
+         (xf (mk-list c (rt/DT-F32) (list 1 1 1 1) (list z)))
+         (wf (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (q (check-bits! c "R7 dense flip -0 no bias is +0"
+                         (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                                (strs (list xf wf 0 1 1 1 1 1 1 1 0 0))) 0 p0))
+         (r (check-bits! c "R7 dense flip -0 bias -0 is +0"
+                         (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                                (strs (list xf wf bd 1 1 1 1 1 1 1 0 0))) 0 p0))
+         (xpa (mk-list c (rt/DT-F32) (list 1 1 1 1) (list z)))
+         (wpa (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (s (check-bits! c "R7 patch embed -0 no bias is +0"
+                         (call! c "CPU_PATCH_EMBED" (strs (list xpa wpa 0 1 1 1 1 1 1 1))) 0 p0)))
+    (+ a b d e f g h i j j1 k l m n o p q r s)))
+
+;; R7 H2/H3 iSTFT pins: the normal pass refuses a zero endpoint only where C
+;; takes the normal pass, and the window-energy order decides the tight
+;; case. The two huge-window calls go to the extended pass and succeed;
+;; the tiny-tap call succeeds only with the prefix, suffix, periodic sum.
+(def- test-r7-istft-pins! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((re4 (mk-list c (rt/DT-F64) (list 2 3) (list 1.0 0.0 0.0 0.0 0.0 0.0)))
+         (im4 (mk-list c (rt/DT-F64) (list 2 3) (list-of 6 (lambda (i) 0.0))))
+         (w1 (mk-list c (rt/DT-F64) (list 4) (list 0.0 1.0e308 1.0 1.0)))
+         (y1 (call! c "CPU_ISTFT_F64" (strs (list re4 im4 w1 4 4 0 2))))
+         (a (check-elem! c "R7 H2 1e308 endpoint is 0" y1 0 0.0 0.0))
+         (a2 (if (equal (rt/tensorslot-shape (out-slot c "R7 H2 1e308 shape" y1)) (list 2))
+                (progn (print "  [PASS] R7 H2 1e308 shape (2)") 1)
+                (error "R7 H2 1e308: wrong shape")))
+         (w2 (mk-list c (rt/DT-F64) (list 4) (list 0.0 1.0e200 1.0e200 1.0e200)))
+         (y2 (call! c "CPU_ISTFT_F64" (strs (list re4 im4 w2 4 4 0 3))))
+         (b (check-elem! c "R7 H2 1e200 endpoint is 0" y2 0 0.0 0.0))
+         (b2 (if (equal (rt/tensorslot-shape (out-slot c "R7 H2 1e200 shape" y2)) (list 3))
+                (progn (print "  [PASS] R7 H2 1e200 shape (3)") 1)
+                (error "R7 H2 1e200: wrong shape")))
+         (re8 (mk-list c (rt/DT-F64) (list 8 5) (list-of 40 (lambda (i) 1.0))))
+         (im8 (mk-list c (rt/DT-F64) (list 8 5) (list-of 40 (lambda (i) 0.0))))
+         (w3 (mk-list c (rt/DT-F64) (list 8)
+                      (list 2.0609199895708693e-6 1.0 2.1762333974585e-6 1.0
+                            1.0082742664441282e-6 1.0 1.0 1.0)))
+         (y3 (call! c "CPU_ISTFT_F64" (strs (list re8 im8 w3 8 2 1 1))))
+         (d (if (equal (rt/tensorslot-shape (out-slot c "R7 H3 tight window" y3)) (list 1))
+                (progn (print "  [PASS] R7 H3 tight window passes (shape (1))") 1)
+                (error "R7 H3 tight window: wrong shape"))))
+    (+ a a2 b b2 d)))
+
+;; R7 M1 sparse boundaries: width 2 and K = 2 put pad 15 on the dense side
+;; and pad 16 on the sparse side of the factor-16 test, in 1D and in 2D
+;; (one padded axis, one unpadded). Dense fuses to Inf; sparse rounds to
+;; NaN. A factor-8 test would call both sparse and fail the dense mate.
+(def- test-r7-sparse-boundary! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 2 2) (list 1.0e20 0.0 -1.0e20 0.0)))
+         (w (mk-list c (rt/DT-F32) (list 1 2 2) (list 1.0e20 1.0e20 1.0e20 1.0e20)))
+         (a (check-inf! c "R7 1D pad 15 dense fuses to Inf"
+                        (call! c "CPU_CONV1D" (strs (list x w 0 1 2 2 1 2 1 15 1))) 15 nil))
+         (b (check-nan! c "R7 1D pad 16 sparse rounds to NaN"
+                        (call! c "CPU_CONV1D" (strs (list x w 0 1 2 2 1 2 1 16 1))) 16))
+         (x2 (mk-list c (rt/DT-F32) (list 1 1 2 2) (list 1.0e20 -1.0e20 0.0 0.0)))
+         (w2 (mk-list c (rt/DT-F32) (list 1 1 2 2) (list 1.0e20 1.0e20 1.0e20 1.0e20)))
+         (d (check-inf! c "R7 2D pad 15 dense fuses to Inf"
+                        (call! c "CPU_CONV2D" (strs (list x2 w2 0 1 1 2 2 1 2 2 1 1 15 0))) 15 nil))
+         (e (check-nan! c "R7 2D pad 16 sparse rounds to NaN"
+                        (call! c "CPU_CONV2D" (strs (list x2 w2 0 1 1 2 2 1 2 2 1 1 16 0))) 16)))
+    (+ a b d e)))
+
+;; R7 M1 padded depthwise boundary: pad 1 makes the first interior output
+;; the one that decides the off by one. Fifteen interior outputs are all
+;; scalar tail and separate to Inf; sixteen make a full block and fuse.
+(def- test-r7-dw-pad-boundary! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((w (mk-list c (rt/DT-F32) (list 1 1 2) (list 1.0 2.0e19)))
+         (x15 (mk-list c (rt/DT-F32) (list 1 1 16)
+                       (append (list -3.0e38 2.0e19) (list-of 14 (lambda (i) 0.0)))))
+         (a (check-inf! c "R7 padded depthwise 15 separates to Inf"
+                        (call! c "CPU_CONV1D" (strs (list x15 w 0 1 1 16 1 2 1 1 1))) 1 nil))
+         (x16 (mk-list c (rt/DT-F32) (list 1 1 17)
+                       (append (list -3.0e38 2.0e19) (list-of 15 (lambda (i) 0.0)))))
+         (b (check-elem! c "R7 padded depthwise 16 fuses to 1e38"
+                         (call! c "CPU_CONV1D" (strs (list x16 w 0 1 1 17 1 2 1 1 1)))
+                         1 (f32-bits->f64 2123789977) 0.0)))
+    (+ a b)))
+
+;; R7 M1 attention boundaries: the packed 6x64 path needs D <= 128 and
+;; Sk <= 4096 as well as Sk >= 64. Just inside each bound the packed chain
+;; loses the 16 and the row is uniform; just outside it keeps the 16 and
+;; the row follows the first key. D is tested at 127, 128, and 129 with
+;; Sk = 64, and Sk at 4095, 4096, and 4097 with D = 3.
+(def- test-r7-attn-boundary! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((qk (lambda (d sk)
+              (let* ((q (mk-list c (rt/DT-F32) (list 1 1 1 d)
+                                  (list-of d (lambda (i) 1.0))))
+                     (k (mk-list c (rt/DT-F32) (list 1 sk d)
+                                  (append (list 1.0e9 16.0 -1.0e9)
+                                          (list-of (fx- (fx* sk d) 3) (lambda (i) 0.0)))))
+                     (v (mk-list c (rt/DT-F32) (list 1 sk d)
+                                  (append (list 1.0 1.0 1.0)
+                                          (list-of (fx- (fx* sk d) 3) (lambda (i) 0.0)))))
+                     (bias (mk-list c (rt/DT-F32) (list 1) (list 0.0))))
+                (list q k v bias))))
+         (ask (lambda (d sk)
+              (let ((t (qk d sk)))
+                (call! c "CPU_SDPA_BIAS_FWD"
+                       (append (strs (list (car t) (car (cdr t))
+                                           (car (cdr (cdr t)))
+                                           (car (cdr (cdr (cdr t))))
+                                           1 1 sk d 0))
+                               (cons "1.0" (strs (list 0 0 0))))))))
+         (a (check-elem! c "R7 D=127 packed is uniform" (ask 127 64) 0 (f64/ 1.0 64.0) 1.0e-6))
+         (b (check-elem! c "R7 D=128 packed is uniform" (ask 128 64) 0 (f64/ 1.0 64.0) 1.0e-6))
+         (d (check-elem! c "R7 D=129 lane keeps 16" (ask 129 64) 0 0.99999 1.0e-4))
+         (f (check-elem! c "R7 Sk=4095 packed is uniform" (ask 3 4095) 0 (f64/ 1.0 4095.0) 1.0e-9))
+         (g (check-elem! c "R7 Sk=4096 packed is uniform" (ask 3 4096) 0 (f64/ 1.0 4096.0) 1.0e-9))
+         (h (check-elem! c "R7 Sk=4097 lane keeps 16" (ask 3 4097) 0 0.9995 1.0e-3)))
+    (+ a b d f g h)))
+
+;; R8 triggers: a padded dense tap folds a -0.0 underflow to +0.0 (H1),
+;; a sparse all-padding row keeps the bias verbatim while a column
+;; empty computes +0.0 + bias (H1 extended), a plain transposed padded
+;; underflow is +0.0 while a strided transposed underflow stays -0.0
+;; (H2), and a periodic interior window at NOLA limit refuses (H3).
+(def- test-r8-triggers! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((p0 0) (m0 2147483648)
+         (x2d (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0e-30)))
+         (w2d (mk-list c (rt/DT-F32) (list 1 1 1 2) (list -1.0e-30 1.0)))
+         (a (check-bits! c "R8 H1 conv2d padded underflow is +0"
+                         (call! c "CPU_CONV2D" (strs (list x2d w2d 0 1 1 1 1 1 1 2 1 1 0 1)))
+                         1 p0))
+         (x1d (mk-list c (rt/DT-F32) (list 1 1 1) (list 1.0e-30)))
+         (w1d (mk-list c (rt/DT-F32) (list 1 1 2) (list -1.0e-30 1.0)))
+         (b (check-bits! c "R8 H1 conv1d padded underflow is +0"
+                         (call! c "CPU_CONV1D" (strs (list x1d w1d 0 1 1 1 1 2 1 1 1)))
+                         1 p0))
+         (xt (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0e-30)))
+         (wt (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0 -1.0e-30)))
+         (d (check-bits! c "R8 H1 transposed padded underflow is +0"
+                         (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                                (strs (list xt wt 0 1 1 1 1 1 1 2 0 0))) 1 p0))
+         (d2 (check-bits! c "R8 H1 transposed strided underflow is -0"
+                         (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                                (strs (list xt wt 0 1 1 1 1 1 1 2 0 0 1 2 0 0 1 1 1))) 1 m0))
+         (xs (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (ws (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (bs (mk-list c (rt/DT-F32) (list 1) (list (neg-zero))))
+         (e (check-bits! c "R8 H2 sparse all-padding bias -0 is -0"
+                         (call! c "CPU_CONV2D" (strs (list xs ws bs 1 1 1 1 1 1 1 1 1 3 3)))
+                         0 m0))
+         (xs1 (mk-list c (rt/DT-F32) (list 1 2 2) (list 1.0 1.0 1.0 1.0)))
+         (ws1 (mk-list c (rt/DT-F32) (list 1 2 2) (list 1.0 1.0 1.0 1.0)))
+         (f (check-bits! c "R8 H2 sparse 1D all-padding bias -0 is +0"
+                         (call! c "CPU_CONV1D" (strs (list xs1 ws1 bs 1 2 2 1 2 1 16 1)))
+                         0 p0))
+         (re (mk-list c (rt/DT-F64) (list 8 5) (list-of 40 (lambda (i) 0.0))))
+         (im (mk-list c (rt/DT-F64) (list 8 5) (list-of 40 (lambda (i) 0.0))))
+         (win (mk-list c (rt/DT-F64) (list 8)
+                       (list 2.0609199895708693e-6 1.0 2.1762333974585e-6 1.0
+                             1.0082742664441282e-6 1.0 1.0e-20 1.0)))
+         (g (check-err-msg! c "R8 H3 periodic interior NOLA refused" "CPU_ISTFT_F64"
+                            (strs (list re im win 8 2 1 3))
+                            "ERR_INVALID_ARG" "CPU_ISTFT_F64 NOLA violated")))
+    (+ a b d d2 e f g)))
+
+;; M1: a small dense patch geometry stays on the dense fused path. With
+;; x=[1e20,-1e20] and w=[1e20,1e20] the fused sum is +Inf. The sparse
+;; rounded-product path would round each product to Inf first, then
+;; Inf + -Inf = NaN. Checking for +Inf fails if this geometry is
+;; forced onto the sparse kernel; a large sparse patch geometry is
+;; checked in test-patch-sparse below.
+(def- test-m1-patch-dense! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0e20 -1.0e20)))
+         (w (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0e20 1.0e20)))
+         (y (call! c "CPU_PATCH_EMBED" (strs (list x w 0 1 1 1 2 1 1 2)))))
+    (check-inf! c "M1 patch dense fuses to +Inf" y 0 nil)))
+
+;; M1: f32 exp cutoff is -104, not -80. A row with score-max = -90 has
+;; exp(-90) = 8.2e-40 in f32 (subnormal but non-zero). Flushing at -80
+;; would make it zero. With K=2, scores 0 and -90, V=[1,1e38], the output
+;; is about 1.08, distinguishable from the flushed 1.0.
+(def- test-m1-attn-exp-cutoff! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((q (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (k (mk-list c (rt/DT-F32) (list 1 2 1) (list 0.0 -90.0)))
+         (v (mk-list c (rt/DT-F32) (list 1 2 1) (list 1.0 1.0e38)))
+         (y (call! c "CPU_SDPA" (append (strs (list q k v 1 1 2 1 0)) (list "1.0"))))
+         (out (check-elem! c "M1 -90 not flushed gives ~1.08" y 0 1.08 0.01)))
+    out))
+
+;; M1: exact reviewer NOLA repro. FFT = 16, hop = 2, 4 frames,
+;; center = 1, out_len = 1, zero spectrum, window all 1.0 except
+;; indices 2, 4, 6, 8 at the tight values below. Must refuse (NOLA,
+;; matching C). Replacing the split sum with one ascending sum or NaN
+;; must fail this check.
+(def- test-m1-nola-reviewer! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((re (mk-list c (rt/DT-F64) (list 4 9) (list-of 36 (lambda (i) 0.0))))
+         (im (mk-list c (rt/DT-F64) (list 4 9) (list-of 36 (lambda (i) 0.0))))
+         (win (mk-list c (rt/DT-F64) (list 16)
+                       (list 1.0 1.0 2.6621571749277475e-6 1.0
+                             7.543689730571759e-7 1.0
+                             7.399086926459044e-7 1.0
+                             1.3402916678903914e-6 1.0 1.0 1.0 1.0 1.0 1.0 1.0)))
+         (rc (check-err-msg! c "M1 reviewer NOLA is refused" "CPU_ISTFT_F64"
+                             (strs (list re im win 16 2 1 1))
+                             "ERR_INVALID_ARG" "CPU_ISTFT_F64 NOLA violated")))
+    rc))
+
+;; M1: the order of the prefix sum matters. This case stays in the prefix
+;; branch: its one sample is covered by taps 0, 2 and 4, all near 1e-6.
+;; Added from the last tap down, the energy ends one rounding step lower
+;; and the NOLA check refuses the call. In the right order the call is
+;; accepted with its exact single sample. The split-periodic branch is
+;; covered by test-split-periodic-accepts! below.
+(def- test-m1-split-order! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((re (mk-list c (rt/DT-F64) (list 8 5) (list-of 40 (lambda (i) 1.0))))
+         (im (mk-list c (rt/DT-F64) (list 8 5) (list-of 40 (lambda (i) 0.0))))
+         (win (mk-list c (rt/DT-F64) (list 8)
+                       (list 2.0609199895708693e-6 1.0 2.1762333974585e-6 1.0
+                             1.0082742664441282e-6 1.0 1.0 1.0)))
+         (y (call! c "CPU_ISTFT_F64" (strs (list re im win 8 2 1 1))))
+         (shape (if (equal (rt/tensorslot-shape (out-slot c "M1 split order shape" y)) (list 1))
+                    (progn (print "  [PASS] M1 split order passes (shape (1))") 1)
+                    (error "M1 split order: wrong shape")))
+         (val (check-elem! c "M1 split order sample" y 0 206091.99895708685 1.0e-6)))
+    (+ shape val)))
+
+;; Split-periodic acceptance reaching the frames < n_fft / hop branch:
+;; FFT 8, hop 1, 4 frames of zero bins, center 0. Planting NaN in the
+;; split-periodic branch must fail this check.
+(def- test-split-periodic-accepts! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((re (mk-list c (rt/DT-F64) (list 4 5) (list-of 20 (lambda (i) 0.0))))
+         (im (mk-list c (rt/DT-F64) (list 4 5) (list-of 20 (lambda (i) 0.0))))
+         (win (mk-list c (rt/DT-F64) (list 8)
+                       (list 1.0 1.0 1.410126456422053e-7 2.4705242928915046e-6
+                             1.623129479536411e-6 1.114484564568653e-6 1.0 1.0))))
+    (check! c "split-periodic window accepted with 11 zeros"
+            (call! c "CPU_ISTFT_F64" (strs (list re im win 8 1 0 0)))
+            (list 11) (list-of 11 (lambda (i) 0.0)) 0.0)))
+
+;; These value checks detect pointer narrowing when the allocator returns a top-byte-tagged address. They do not exercise tagged allocation on ordinary x86-64.
+(def- test-m1-tagged-ptr! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((q (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (k (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (v (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 2.0)))
+         (a (check-elem! c "M1 attn tagged ptr" (call! c "CPU_SDPA" (append (strs (list q k v 1 1 1 1 0)) (list "1.0"))) 0 2.0 1.0e-6))
+         (re (mk-list c (rt/DT-F64) (list 1 2) (list 1.0 0.0)))
+         (im (mk-list c (rt/DT-F64) (list 1 2) (list 0.0 0.0)))
+         (win (mk-list c (rt/DT-F64) (list 2) (list 1.0 1.0)))
+         (istft (call! c "CPU_ISTFT_F64" (strs (list re im win 2 2 0 0))))
+         (b (check! c "M1 istft n_fft = hop = 2 tagged scratch" istft (list 2) (list 0.5 0.5) 1.0e-12))
+         (re4 (mk-list c (rt/DT-F64) (list 1 3) (list 1.0 0.0 0.0)))
+         (im4 (mk-list c (rt/DT-F64) (list 1 3) (list 0.0 0.0 0.0)))
+         (win4 (mk-list c (rt/DT-F64) (list 4) (list 1.0 1.0 1.0 1.0)))
+         (istft4 (call! c "CPU_ISTFT_F64" (strs (list re4 im4 win4 4 4 0 0))))
+         (d (check! c "M1 istft n_fft = hop = 4 tagged scratch" istft4 (list 4) (list 0.25 0.25 0.25 0.25) 1.0e-12))
+         (e (istft-case! c "M1 istft multi-block tagged scratch"
+                         (list 64 16 564 32 9008 64 0) 1 0)))
+    (+ a b d e)))
+
+;; A large sparse patch geometry takes the sparse rounded-product path.
+;; With x=[1e20,-1e20] and all weights 1e20, one live token at index 672
+;; (middle row, middle column) rounds each product to Inf first, so
+;; Inf + -Inf is NaN; the dense fused path would give Inf instead.
+;; A sparse all-padding row keeps a -0.0 bias verbatim at index 0.
+;; Two sizes check the cost stays live-bound instead of kernel-bound:
+;; over a 1x1 sample with pw = Pw - 1, Pw 128 and Pw 512 give 128 and
+;; 512 tokens, so the large call costs about 4x the small one. A dense
+;; walk would cost about 16x, which the ratio below refuses.
+(def- test-patch-sparse! ((c Ctx)) -> i64 (!io !ffi !dyn !exec)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 2 1 1) (list 1.0e20 -1.0e20)))
+         (w (mk-list c (rt/DT-F32) (list 1 2 1 64) (list-of 128 (lambda (i) 1.0e20))))
+         (y (call! c "CPU_PATCH_EMBED" (strs (list x w 0 1 2 1 1 1 1 64 1 1 10 63))))
+         (a (if (equal (rt/tensorslot-shape (out-slot c "sparse patch shape" y)) (list 1 1344 1))
+                (progn (print "  [PASS] sparse patch shape (1 1344 1)") 1)
+                (error "sparse patch: wrong shape")))
+         (nan (check-nan! c "sparse patch rounds to NaN" y 672))
+         (xs (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (ws (mk-list c (rt/DT-F32) (list 1 1 1 64) (list-of 64 (lambda (k) 1.0))))
+         (bs (mk-list c (rt/DT-F32) (list 1) (list (neg-zero))))
+         (bits (check-bits! c "sparse patch empty row bias -0 is -0"
+                            (call! c "CPU_PATCH_EMBED" (strs (list xs ws bs 1 1 1 1 1 1 64 1 1 10 63)))
+                            0 2147483648))
+         (xs2 (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (w128 (mk-list c (rt/DT-F32) (list 1 1 1 128) (list-of 128 (lambda (k) 1.0))))
+         (args-small (strs (list xs2 w128 0 1 1 1 1 1 1 128 1 1 0 127)))
+         (small-ns (timed-min! (lambda () (call! c "CPU_PATCH_EMBED" args-small)) 20 1152921504606846975 0))
+         (w512 (mk-list c (rt/DT-F32) (list 1 1 1 512) (list-of 512 (lambda (k) 1.0))))
+         (args-big (strs (list xs2 w512 0 1 1 1 1 1 1 512 1 1 0 511)))
+         (large-ns (timed-min! (lambda () (call! c "CPU_PATCH_EMBED" args-big)) 20 1152921504606846975 0))
+         (fast (check-scaling! "sparse patch stays live-bound by scaling"
+                               small-ns large-ns 10000000 7 50000)))
+    (+ a nan bits fast)))
+
+;; A grouped transposed call pulls apart per group, never globally. The
+;; call is plain (stride and dilation one, no output padding) with a
+;; positive flipped pad, so the fallback keys on each group's weights.
+;; Group 0 holds a NaN weight: its channel must scatter (NaN where the
+;; NaN tap lands). Group 1 is finite with opposing overflow products:
+;; the fused flip gives +Inf at the middle output, while the scatter
+;; would round to Inf and -Inf and sum to NaN. A finite group staying on
+;; the fused path is both the exactness and the speed side in one check.
+(def- test-grouped-transpose-groups! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk-list c (rt/DT-F32) (list 1 2 1 2)
+                     (list 1.0e20 1.0e20 1.0e20 -1.0e20)))
+         (w (mk-list c (rt/DT-F32) (list 2 1 1 2)
+                     (list (a-nan) 1.0e20 1.0e20 1.0e20)))
+         (y (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                   (strs (list x w 0 1 2 1 2 2 1 2 0 0 1 1 0 0 1 1 2))))
+         (a (check-nan! c "group 0 NaN scatters" y 0))
+         (b (check-inf! c "group 1 finite fuses" y 4 nil)))
+    (+ a b)))
+
+;; C parity matrix: each cell is plain, strided, grouped, depthwise, or
+;; sparse (1D, 2D, transposed, patch), with and without padding and
+;; with and without -0.0 bias, on +-1e-30 and +-Inf/NaN. Bits are
+;; 0x00000000 (+0) or 0x80000000 (-0); Inf and NaN are checked by class.
+;; Expected bits come from the compiled-C oracle for these cells
+;; (dense fused fmaf, sparse separate, depthwise first, scatter from
+;; +0.0, grouped equals G single calls).
+(def- test-c-matrix! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((p0 0) (m0 2147483648)
+         (z (neg-zero))
+         (x1a (mk-list c (rt/DT-F32) (list 1 2 1) (list -1.0e-30 -1.0e-30)))
+         (w1a (mk-list c (rt/DT-F32) (list 1 2 1) (list 1.0e-30 1.0e-30)))
+         (a1 (check-bits! c "C01 dense1d -0 no bias" (call! c "CPU_CONV1D" (strs (list x1a w1a 0 1 2 1 1 1 1 0 1))) 0 m0))
+         (bd (mk-list c (rt/DT-F32) (list 1) (list z)))
+         (a2 (check-bits! c "C02 dense1d -0 bias -0" (call! c "CPU_CONV1D" (strs (list x1a w1a bd 1 2 1 1 1 1 0 1))) 0 m0))
+         (x1b (mk-list c (rt/DT-F32) (list 1 1 1) (list 1.0e-30)))
+         (w1b (mk-list c (rt/DT-F32) (list 1 1 2) (list -1.0e-30 1.0)))
+         (a3 (check-bits! c "C03 dense1d padded +0" (call! c "CPU_CONV1D" (strs (list x1b w1b 0 1 1 1 1 2 1 1 1))) 1 p0))
+         (xs (mk-list c (rt/DT-F32) (list 1 1 2) (list z z)))
+         (ws (mk-list c (rt/DT-F32) (list 1 1 32) (list-of 32 (lambda (k) 1.0))))
+         (a4 (check-bits! c "C04 sparse1d -0 no bias +0" (call! c "CPU_CONV1D" (strs (list xs ws 0 1 1 2 1 32 1 15 1))) 0 p0))
+         (a5 (check-bits! c "C05 sparse1d -0 bias -0 +0" (call! c "CPU_CONV1D" (strs (list xs ws bd 1 1 2 1 32 1 15 1))) 0 p0))
+         (xdw (mk-list c (rt/DT-F32) (list 1 1 1) (list z)))
+         (wdw (mk-list c (rt/DT-F32) (list 1 1 1) (list 1.0)))
+         (a6 (check-bits! c "C06 dw1d interior -0 single +0" (call! c "CPU_CONV1D" (strs (list xdw wdw 0 1 1 1 1 1 1 0 1))) 0 p0))
+         (x2a (mk-list c (rt/DT-F32) (list 1 1 1 1) (list -1.0e-30)))
+         (w2a (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0e-30)))
+         (a7 (check-bits! c "C07 dense2d -0 no bias" (call! c "CPU_CONV2D" (strs (list x2a w2a 0 1 1 1 1 1 1 1 1 1 0 0))) 0 m0))
+         (a8 (check-bits! c "C08 dense2d -0 bias -0" (call! c "CPU_CONV2D" (strs (list x2a w2a bd 1 1 1 1 1 1 1 1 1 0 0))) 0 m0))
+         (x2b (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0e-30)))
+         (w2b (mk-list c (rt/DT-F32) (list 1 1 1 2) (list -1.0e-30 1.0)))
+         (b1 (check-bits! c "C09 dense2d padded +0" (call! c "CPU_CONV2D" (strs (list x2b w2b 0 1 1 1 1 1 1 2 1 1 0 1))) 1 p0))
+         (x1p (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (w1p (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (c1 (check-bits! c "C10 dense2d empty row +0" (call! c "CPU_CONV2D" (strs (list x1p w1p bd 1 1 1 1 1 1 1 1 1 1 1))) 0 p0))
+         (xs2 (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (ws2 (mk-list c (rt/DT-F32) (list 1 1 1 64) (list-of 64 (lambda (k) 1.0))))
+         (bs (mk-list c (rt/DT-F32) (list 1) (list z)))
+         (d1 (check-bits! c "C11 sparse2d empty row bias -0" (call! c "CPU_CONV2D" (strs (list xs2 ws2 bs 1 1 1 1 1 1 64 1 1 10 63))) 0 m0))
+         (ws3 (mk-list c (rt/DT-F32) (list 1 1 64 1) (list-of 64 (lambda (k) 1.0))))
+         (d2 (check-bits! c "C12 sparse2d empty col +0" (call! c "CPU_CONV2D" (strs (list xs2 ws3 bs 1 1 1 1 1 64 1 1 1 63 10))) 0 p0))
+         (xg (mk-list c (rt/DT-F32) (list 1 2 1 1) (list -1.0e-30 -1.0e-30)))
+         (wg (mk-list c (rt/DT-F32) (list 2 1 1 1) (list 1.0e-30 1.0e-30)))
+         (e1 (check-bits! c "C13 grouped dense -0 no bias" (call! c "CPU_CONV2D" (strs (list xg wg 0 1 2 1 1 2 1 1 1 1 0 0 1 1 2))) 0 m0))
+         (bg (mk-list c (rt/DT-F32) (list 2) (list z z)))
+         (e2 (check-bits! c "C14 grouped empty row +0" (call! c "CPU_CONV2D" (strs (list xg wg bg 1 2 1 1 2 1 1 1 1 1 1 1 1 2))) 0 p0))
+         (xg2 (mk-list c (rt/DT-F32) (list 1 2 1 1) (list 1.0e-30 1.0e-30)))
+         (wg2 (mk-list c (rt/DT-F32) (list 2 1 1 2) (list -1.0e-30 1.0 -1.0e-30 1.0)))
+         (e3 (check-bits! c "C15 grouped padded +0" (call! c "CPU_CONV2D" (strs (list xg2 wg2 0 1 2 1 1 2 1 2 1 1 0 1 1 1 2))) 1 p0))
+         (xt (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0e-30)))
+         (wt (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 1.0 -1.0e-30)))
+         (f1 (check-bits! c "C16 t plain +0" (call! c "CPU_CONV_TRANSPOSE2D_FWD" (strs (list xt wt 0 1 1 1 1 1 1 2 0 0))) 1 p0))
+         (f2 (check-bits! c "C17 t strided -0" (call! c "CPU_CONV_TRANSPOSE2D_FWD" (strs (list xt wt 0 1 1 1 1 1 1 2 0 0 1 2 0 0 1 1 1))) 1 m0))
+         (wt2 (mk-list c (rt/DT-F32) (list 1 1 1 2) (list (pos-inf) -1.0e-30)))
+         (f3 (check-bits! c "C18 t strided Inf clean -0" (call! c "CPU_CONV_TRANSPOSE2D_FWD" (strs (list xt wt2 0 1 1 1 1 1 1 2 0 0 1 2 0 0 1 1 1))) 1 m0))
+         (xt2 (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (wt3 (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0)))
+         (f4 (check-bits! c "C19 t empty +0" (call! c "CPU_CONV_TRANSPOSE2D_FWD" (strs (list xt2 wt3 bs 1 1 1 1 1 1 1 0 0 2 1 1 0 1 1 1))) 1 p0))
+         (xp (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0e20)))
+         (wp (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0e20)))
+         (g1 (check-inf! c "C20 patch dense Inf" (call! c "CPU_PATCH_EMBED" (strs (list xp wp 0 1 1 1 1 1 1 1))) 0 nil))
+         (x1i (mk-list c (rt/DT-F32) (list 1 2 2) (list 1.0e20 0.0 -1.0e20 0.0)))
+         (w1i (mk-list c (rt/DT-F32) (list 1 2 64) (list-of 128 (lambda (i) 1.0e20))))
+         (g2 (check-nan! c "C21 sparse NaN" (call! c "CPU_CONV1D" (strs (list x1i w1i 0 1 2 2 1 64 1 63 1))) 0))
+         (x1n (mk-list c (rt/DT-F32) (list 1 1 3) (list 1.0 2.0 3.0)))
+         (w1n (mk-list c (rt/DT-F32) (list 1 1 3) (list (pos-inf) 1.0 0.0)))
+         (g3 (check-nan! c "C22 dense padded NaN" (call! c "CPU_CONV1D" (strs (list x1n w1n 0 1 1 3 1 3 1 1 1))) 0)))
+    (+ a1 a2 a3 a4 a5 a6 a7 a8 b1 c1 d1 d2 e1 e2 e3 f1 f2 f3 f4 g1 g2 g3)))
+
+;; Registers PR1 once, runs every family, and reports the exact check count.
+(def main () -> i64 (!io !ffi !dyn !exec)
+  (let* ((c (make-ctx (rt/rt-state-new 1)
+                      (pr1/register-pr1-verbs! (rt/verb-registry-new))))
+         (names (rt/verb-names (ctx-reg c)))
+         (verbs (verbs-loop! names
+                             (list "CPU_CONV1D" "CPU_CONV1D_FWD" "CPU_CONV2D" "CPU_CONV2D_FWD"
+                                   "CPU_CONV_TRANSPOSE2D" "CPU_CONV_TRANSPOSE2D_FWD"
+                                   "CPU_PAD1D" "CPU_PAD_1D" "CPU_PAD2D" "CPU_PAD_2D"
+                                   "CPU_ROPE" "CPU_ROPE_INTERLEAVED" "CPU_SDPA"
+                                   "CPU_SDPA_BIAS_FWD" "CPU_PATCH_EMBED"
+                                   "CPU_ISTFT_F64" "CPU_ISTFT"))))
+    (print (cat "  [PASS] registered " (str verbs) " PR1 verb spellings"))
+    (let ((total (+ 1 (test-conv1d! c) (test-conv2d! c) (test-conv-transpose! c)
+                    (test-patch! c) (test-pad! c) (test-rope! c) (test-sdpa! c)
+                    (test-istft! c) (test-errors! c) (test-hardening! c)
+                    (test-conv-padding-nonfinite! c) (test-pad-empty-and-dtypes! c)
+                    (test-rope-wide! c) (test-sdpa-range! c)
+                    (test-sdpa-empty-and-scale! c) (test-istft-range! c)
+                    (test-f32-contract! c) (test-swapped-dilation! c)
+                    (test-istft-extreme! c) (test-istft-order-and-limit! c)
+                    (test-scratch-leak! c) (test-conv-sparse-cost! c)
+                    (test-conv-m1-dense! c) (test-conv-dw-interior! c)
+                    (test-conv-sparse1d! c)
+                    (test-conv-sparse! c) (test-conv-dense2d! c)
+                    (test-conv-transpose-order! c) (test-conv-transpose-3e38! c)
+                    (test-conv-transpose-scatter! c) (test-conv-transpose-flip! c)
+                    (test-conv-transpose-h1! c) (test-conv-transpose-h2! c)
+                    (test-conv-transpose-h1-cost! c)
+                    (test-conv-transpose-sweep! c)
+                    (test-pad-empty-huge-outer! c)
+                    (test-size-checks! c) (test-host-tensors! c)
+                    (test-h1-attn-sk! c) (test-h2-pad-cost! c) (test-h3-scatter-cost! c)
+                    (test-h4-signed-zero! c) (test-h5-nola! c)
+                    (test-m2-col2im! c) (test-m2-dw-block! c) (test-m2-sparse1d! c)
+                    (test-m2-sparse2d! c) (test-m2-rope! c) (test-m3-stale! c)
+                    (test-m4-overflow! c) (test-r7-zero-sign! c)
+                    (test-r7-istft-pins! c) (test-r7-sparse-boundary! c)
+                    (test-r7-dw-pad-boundary! c) (test-r7-attn-boundary! c)
+                    (test-r8-triggers! c) (test-m1-patch-dense! c)
+                    (test-m1-attn-exp-cutoff! c) (test-m1-split-order! c)
+                    (test-m1-tagged-ptr! c) (test-m1-nola-reviewer! c)
+                    (test-h3-grouped1d-cost! c) (test-m2-strided-trans-scaling! c)
+                    (test-c-matrix! c) (test-patch-sparse! c)
+                    (test-grouped-transpose-groups! c)
+                    (test-split-periodic-accepts! c)
+                    (test-verb-ownership!) (test-poison!))))
+      (rt/rt-state-destroy! (ctx-st c))
+      (print (cat "PASS test_cpu_pr1_conv_istft: " (str total)
+                  " checks, all 8 PR1 families"))
+      0)))
