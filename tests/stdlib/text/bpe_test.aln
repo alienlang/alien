@@ -919,6 +919,113 @@
     (and (runs m (th/rep-pow2 "A" 6) tails 0 0) (runs m (th/rep-pow2 "Z" 6) tails 0 0)
          (runs m (th/rep-pow2 "a" 6) tails 0 0) (runs m (th/rep-pow2 "z" 6) tails 0 0))))
 
+;; Counts each adjacent pair of one row of IDs, keyed as (left << 20 | right).
+(def- naive-count ((xs (list i64)) (out (map i64 i64))) -> (map i64 i64)
+  (if (or (null xs) (null (cdr xs))) out
+    (let ((key (m/pair-key (car xs) (cadr xs)))) (naive-count (cdr xs) (put out key (fx+ (get-or out key 0) 1))))))
+
+;; Counts the pairs of every row.
+(def- naive-counts ((rows (list (list i64))) (out (map i64 i64))) -> (map i64 i64)
+  (if (null rows) out (naive-counts (cdr rows) (naive-count (car rows) out))))
+
+;; Picks the most frequent pair outside dead, the smallest key on a tie, as (count . key).
+(def- naive-top ((counts (map i64 i64)) (dead (map i64 bool)) (ks (list i64)) (best (pair i64 i64))) -> (pair i64 i64)
+  (if (null ks) best
+    (let* ((k (car ks)) (n (get-or counts k 0)))
+      (naive-top counts dead (cdr ks)
+        (if (and (not (has dead k)) (or (fx> n (car best)) (and (fx= n (car best)) (fx< k (cdr best))))) (cons n k) best)))))
+
+;; Replaces the pair (a, b) by id in one row, left to right without overlap.
+(def- naive-replace ((xs (list i64)) (a i64) (b i64) (id i64) (out (list i64))) -> (list i64)
+  (cond ((null xs) (reverse out))
+        ((and (not (null (cdr xs))) (fx= (car xs) a) (fx= (cadr xs) b)) (naive-replace (cddr xs) a b id (cons id out)))
+        (t (naive-replace (cdr xs) a b id (cons (car xs) out)))))
+
+;; Replaces the pair in every row.
+(def- naive-rows ((rows (list (list i64))) (a i64) (b i64) (id i64) (out (list (list i64)))) -> (list (list i64))
+  (if (null rows) out (naive-rows (cdr rows) a b id (cons (naive-replace (car rows) a b id nil) out))))
+
+;; Textbook training that recounts every pair of every piece before each merge. It shares no list, counter or heap
+;; with the trainer. A pair whose token is too long, over the table budget left or already known is never used.
+(def- naive-train ((rows (list (list i64))) (id i64) (target i64) (cap i64) (left i64) (toks (map i64 str)) (known (map str bool))
+                   (dead (map i64 bool)) (ents (list (pair str i64))) (rules (list (tuple i64 i64 i64))) (p pre/Pattern) (l b/BpeLimits)) -> str
+  (let* ((counts (naive-counts rows (map))) (best (naive-top counts dead (map-keys counts) (cons 0 0))) (key (cdr best))
+         (a (fxshr key 20)) (b (fxand key 1048575)) (s (cat (get-or toks a "") (get-or toks b ""))))
+    (cond
+      ((or (fx= id target) (fx= (car best) 0))
+       (ok (b/bpe-encode-binary (ok (m/build-model ents nil (reverse rules) p 1 l)))))
+      ((or (fx> (len s) cap) (fx> (len s) left) (has known s))
+       (naive-train rows id target cap left toks known (put dead key t) ents rules p l))
+      (t (naive-train (naive-rows rows a b id nil) (fx+ id 1) target cap (fx- left (len s)) (put toks id s) (put known s t) dead
+           (cons (cons s id) ents) (cons (vec a b id) rules) p l)))))
+
+;; Lists the bytes of one piece as IDs.
+(def- byte-row ((s str) (i i64) (j i64) (out (list i64))) -> (list i64)
+  (if (fx= i j) out (byte-row s i (fx- j 1) (cons (byte s (fx- j 1)) out))))
+
+;; Lists the rows of all pieces, repeats included.
+(def- byte-rows ((s str) (xs (list (pair i64 i64))) (out (list (list i64)))) -> (list (list i64))
+  (if (null xs) out (byte-rows s (cdr xs) (cons (byte-row s (car (car xs)) (cdr (car xs)) nil) out))))
+
+;; Names the byte tokens for the reference trainer.
+(def- byte-toks ((i i64) (out (!map i64 str))) -> (map i64 str)
+  (if (fx= i 256) out (byte-toks (fx+ i 1) (put out i (bytes-byte i)))))
+
+;; Marks the byte tokens as known for the reference trainer.
+(def- byte-known ((i i64) (out (!map str bool))) -> (map str bool)
+  (if (fx= i 256) out (byte-known (fx+ i 1) (put out (bytes-byte i) t))))
+
+;; Draws n units of a fixed alphabet by a linear congruential sequence.
+(def- drawn ((units (vec str)) (n i64) (x i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (drawn units (fx- n 1) (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)
+      (strbuf-push-str! out (at units (fxmod (fxshr x 16) (len units)))))))
+
+;; Compares the trainer with the reference on drawn corpora of every split. Runs of one letter overlap, small alphabets
+;; make different pairs spell one token, and the token and table limits stop merges early. Units of eight and more bytes
+;; that share both ends exercise the piece cache.
+(def- naive-train-tests ((k i64) (n i64)) -> bool
+  (if (fx= k n) t
+    (let* ((units (at (vec (vec "a") (vec "a" "b") (vec "a" "a" "b" " ") (vec "ab" "abc" "bc" " " "\n") (vec "a" "b" "c" "d" " " "1" "!" "\n")
+                           (vec " abcdefgXhijklmn" " abcdefgYhijklmn" " abcdefgXYijklmn" " bcdefgh" " bc" "\n")
+                           (vec (bytes-byte 0) (bytes-byte 255) "a" (th/fixture-bytes (list 195 169))))
+                     (fxmod k 7)))
+           (s (drawn units (fxmod (fx* k 37) 90) (fx+ (fx* k 7919) 1) (strbuf-new 512)))
+           (p (at (vec (pre/Gpt2) (pre/Cl100k) (pre/O200k) (pre/Raw)) (fxand (fxshr k 1) 3)))
+           (cap (at (vec 1024 1024 3 5) (fxmod k 4))) (table (at (vec 65536 65536 300 65536 270) (fxmod k 5))) (target (fx+ 256 (fxmod (fx* k 13) 60)))
+           (l (b/make-bpe-limits 65536 65536 4096 1024 1024 cap table 8 65536)))
+      (and (check (equal (ok (b/bpe-encode-binary (ok (b/bpe-train s target p l))))
+                         (naive-train (byte-rows s (pre/pretokenize p s) nil) 256 target cap (fx- table 256) (byte-toks 0 (map)) (byte-known 0 (map))
+                           (map) (byte-ranks 0 nil) nil p l))
+             (cat "trainer matches recounting, corpus " (str k)))
+           (naive-train-tests (fx+ k 1) n)))))
+
+;; A piece of w copies of "x" holds one "ab" at byte at, or none when at = w. Each width sits past the flat solvers.
+(def- lone-pair-tests ((l b/BpeLimits) (w i64) (at i64)) -> bool
+  (cond
+    ((fx> w 131) t)
+    ((fx> at w) (lone-pair-tests l (fx+ w 41) 0))
+    (t (let* ((xs (th/rep "x" w)) (s (if (fx= at w) xs (cat (sub xs 0 at) "ab" (sub xs at w)))) (toks (byte-ranks 0 (list (cons "ab" 256)))) (ids (map-of toks (map)))
+              (want (naive-bpe ids ids "" (symbols s (fx- (len s) 1) nil))) (odd (cat s "\n")))
+         (and (check (and (equal (ok (bm/encode-long-piece (ok (m/build-model toks nil nil (pre/Raw) 0 l)) odd 0 (len s))) want)
+                          (equal (ok (bm/encode-long-piece (ok (m/build-model toks nil (list (vec 97 98 256)) (pre/Raw) 1 l)) (cat "ab" s) 2 (fx+ (len s) 2))) want))
+                (cat "one pair at byte " (str at) " of " (str w)))
+              (check (fails-with (bm/encode-long-piece (ok (m/build-model (cdr (byte-ranks 1 nil)) nil nil (pre/Raw) 1 l)) (cat (sub xs 0 at) (bytes-byte 255) xs) 0 (fx+ w 1))
+                       "bpe: byte is absent from the vocabulary") "missing byte in a piece without pairs")
+              (lone-pair-tests l w (fx+ at 13)))))))
+
+;; Ends of the first piece of a newline and byte b, then of the same text with a letter after it. A newline stands alone
+;; before anything but whitespace, which GPT-2 joins up to the last space and the others up to the last line break.
+(def- newline-tests ((b i64)) -> bool
+  (if (fx= b 128) t
+    (let* ((two (cat "\n" (bytes-byte b))) (three (cat two "x")) (space (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))) (nl (or (fx= b 10) (fx= b 13)))
+           (ends (lambda ((p pre/Pattern) (s str)) -> i64 (pre/next-piece p s 0 (len s)))))
+      (and (check (and (fx= (ends (pre/Gpt2) two) (if space 2 1)) (fx= (ends (pre/Cl100k) two) (if space 2 1)) (fx= (ends (pre/O200k) two) (if nl 2 1))
+                       (fx= (ends (pre/Raw) two) 2)) (cat "newline then byte " (str b)))
+           (check (and (fx= (ends (pre/Gpt2) three) 1) (fx= (ends (pre/Cl100k) three) (if nl 2 1)) (fx= (ends (pre/O200k) three) (if nl 2 1)))
+             (cat "newline, a letter after byte " (str b)))
+           (newline-tests (fx+ b 1))))))
+
 ;; Runs all cases under the same no-capabilities compile and execution path. The oversized-piece tests nearly fill
 ;; the 256 MiB wasm32 heap, so the small fixtures run first.
 (def main () -> str
@@ -931,5 +1038,6 @@
              (files data l) (training l) (explicit-rule-tests l) (rerank-mutant-tests l) (wordpiece) (w3f-wordpiece-par-tests) (review-allowlist) (review-hf) (review-blank) (review-range) (review-nbsp)
              (special-automaton) (review-rule-bounds) (wasm-o1-stack) (decode-edge-tests) (oversized-piece-tests raw)
              (four-byte-cache-tests l) (training-count-tests l) (id-conflict-tests l) (short-rank-boundary l)
-             (split-choice-tests l) (no-special-policy-tests raw) (space-run-tests l) (punct-run-tests l))
+             (split-choice-tests l) (no-special-policy-tests raw) (space-run-tests l) (punct-run-tests l)
+             (naive-train-tests 0 280) (lone-pair-tests l 49 0) (newline-tests 0))
       "ALL_TESTS_PASSED" (error "failed BPE tests"))))

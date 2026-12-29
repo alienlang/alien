@@ -73,11 +73,11 @@
       (let ((key (fxand (i32-vec-ref top (fx+ (fxshl i 2) 2)) 255)))
         (roots top (fx+ i 1) end (i32-vec-set dst key i)))))
 
-  ;; Resolves one byte edge from a state without traversing a failure link.
+  ;; Resolves one byte edge from a state without traversing a failure link. Bytes above the last child need no search.
   (def- edge ((top i32-vec) (root i32-vec) (state i64) (b i64)) -> i64
     (if (fx= state 0) (i32-vec-ref root b)
-      (let ((lane (fxshl state 2)))
-        (child top (i32-vec-ref top lane) (i32-vec-ref top (fx+ lane 1)) b))))
+      (let* ((lane (fxshl state 2)) (lo (i32-vec-ref top lane)) (hi (i32-vec-ref top (fx+ lane 1))))
+        (if (or (fx>= lo hi) (fx< (fxand (i32-vec-ref top (fx- (fxshl hi 2) 2)) 255) b)) 0 (child top lo hi b)))))
 
   ;; Walks only toward shorter proper suffixes and returns the failure destination state (borrows links, O(1) stack).
   (def- fix-link ((top i32-vec) (root i32-vec) (links &i32-vec) (state i64) (b i64)) -> i64

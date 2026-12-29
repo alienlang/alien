@@ -211,10 +211,6 @@
     (m/build-model (ordered-entries b (m/bpemodel-ranks b) (fx- (fxshr (i32-vec-len (m/bpemodel-spans b)) 1) 1))
       xs (model-rules b) (m/bpemodel-pattern b) (m/bpemodel-mode b) (m/bpemodel-limits b)))
 
-  ;; Stable numeric IDs for each pre-tokenization pattern.
-  (def- pattern-code ((p pre/Pattern)) -> i64
-    (match p ((pre/Gpt2) 0) ((pre/Cl100k) 1) ((pre/O200k) 2) ((pre/Raw) 3)))
-
   ;; Only called after checking the binary enum bound.
   (def- wire-pattern ((p i64)) -> pre/Pattern
     (case p (0 (pre/Gpt2)) (1 (pre/Cl100k)) (2 (pre/O200k)) (else (pre/Raw))))
@@ -245,7 +241,7 @@
            (size (size-entries rs (size-entries ss (fx+ 28 (fx* nm 12))))))
       (if (fx> size (m/bpelimits-file (m/bpemodel-limits b))) (res/Err "bpe: binary output exceeds limit")
         (let* (((a !strbuf) (strbuf-push-str! (strbuf-new size) "ALNBPE1\n"))
-               ((h !strbuf) (strbuf-push-u32! a (pattern-code (m/bpemodel-pattern b))))
+               ((h !strbuf) (strbuf-push-u32! a (pre/pattern-code (m/bpemodel-pattern b))))
                ((i !strbuf) (strbuf-push-u32! h (m/bpemodel-mode b)))
                ((j !strbuf) (strbuf-push-u32! i nr)) ((k !strbuf) (strbuf-push-u32! j ns))
                ((header !strbuf) (strbuf-push-u32! k nm))

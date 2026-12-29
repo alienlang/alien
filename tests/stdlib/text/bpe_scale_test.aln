@@ -1,4 +1,4 @@
-;;; Scale guards for BPE memory, shared-prefix specials and bounded WordPiece candidates.
+;;; Scale guards for BPE memory, shared-prefix specials, bounded WordPiece candidates and training.
 (import bpe :as b)
 (import bpe_model :as m)
 (import bpe_pretok :as pre)
@@ -197,8 +197,21 @@
 (def check-whole-piece-setup () -> str (whole-piece-probe nil))
 ;; Eight whole-piece encodes on top of that same setup.
 (def check-whole-piece-alloc () -> str (whole-piece-probe t))
+;; Mixes every byte of a serialized model into one 32-bit word.
+(def- digest ((s str) (i i64) (h i64)) -> i64
+  (if (fx= i (len s)) h (digest s (fx+ i 1) (fxand (fx* (fxxor h (byte s i)) 16777619) 4294967295))))
+
+;; Trains 2,048 tokens on 64,000 distinct words and 50,000 copies of one more. Counting a pair again for every merge
+;; would take over a minute. The digest pins every token, merge and tie of the serialized model.
+(def check-train-scale () -> str (!io)
+  (let* ((text (cat (short-words (strbuf-new 512000) 0 7) (fill-pieces (strbuf-new 250000) "abcc\n" 50000)))
+         (start (sys-time-ns)) (model (ok (b/bpe-train text 2048 (pre/Gpt2) (b/bpe-default-limits)))) (ns (fx- (sys-time-ns) start))
+         (wire (ok (b/bpe-encode-binary model))))
+    (if (and (fx= (digest wire 0 2166136261) 934911805) (fx< ns 2000000000))
+      (cat "TRAIN_SCALE_OK ms=" (str (fx/ ns 1000000)) " ns=" (str ns))
+      (error (cat "training scale/model regression: ns=" (str ns) " digest=" (str (digest wire 0 2166136261)) " bytes=" (str (len wire)))))))
 
 ;; Runs all scale guards under the package runner.
 (def main () -> str (!io)
   (cat (check-whole-piece-memory) "\n" (check-short-word-scale) "\n"
-       (check-special-scale) " " (check-wordpiece-scale) "\nBPE_SCALE_OK\nALL_TESTS_PASSED"))
+       (check-special-scale) " " (check-wordpiece-scale) " " (check-train-scale) "\nBPE_SCALE_OK\nALL_TESTS_PASSED"))
