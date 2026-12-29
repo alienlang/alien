@@ -1682,7 +1682,7 @@ test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIV
 	$(call ML_DOMAIN_RUN_SH,--jobs "$(ML_DOMAIN_JOBS)" --darwin $(if $(DARWIN_HOST),1,0) --can-build-rt "$(ML_CAN_BUILD_ML_RT_LIB)" --cc $(ML_CC_Q) --cc-info "$$_cci" --rt-libdir "$(ML_RT_BUILD)" --make $(ML_DOMAIN_MAKE_SHQ) serve)
 endif
 
-test-ml-fsm: build/alien build/alien-run
+test-ml-fsm: build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/fsm --lib-dir tests/ml/fsm tests/ml/fsm/bench_all_test.aln
 
 test-ml-serve-scale-abba: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
