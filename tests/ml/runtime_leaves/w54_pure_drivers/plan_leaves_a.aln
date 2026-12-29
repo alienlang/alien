@@ -1,0 +1,163 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/plan_leaves_a.aln -- The leaves that parse a plan: create preflight,
+;;; prepared arrays, verb classes, slot lookup and the paged append check.
+
+(module w54_pure_drivers.plan_leaves_a
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.plan_slots)
+  (export test-preflight! test-prep-arrays! test-classify! test-lookup! test-paged! test-paged-bounds!)
+
+  ;; A table of plan pointers with each entry present at random, or nearly always when `full` isn't 0.
+  (def- plans () -> i64 (const RtState.plans.len))
+  (def- plan-table! ((tbl int) (full i64)) -> bool !ffi
+    (each (i 0 (plans)) (ffi-write-u64 tbl (fx* 8 i) (if (or (fx= full 0) (coin)) 8 0))))
+  (def- first-free ((tbl int) (i i64)) -> i64 !ffi
+    (cond ((fx= i (plans)) -3) ((= (ffi-read-u64 tbl (fx* 8 i)) 0) i) (t (first-free tbl (fx+ i 1)))))
+
+  ;; -1 for an empty name, -2 for one with a NUL or CR, else the first free plan id, or -3.
+  (def test-preflight! () -> bool (!ffi !dyn)
+    (each (_it 0 20000)
+      (let ((n (pick 80)) (len (fx* 8 (plans))))
+        (with-bufs ((raw n) (tbl len))
+          (each (i 0 n) (ffi-write-u8 raw i (fx+ 97 (pick 26))))
+          (if (and (fx> n 0) (fx= (pick 3) 0)) (ffi-write-u8 raw (pick n) (if (coin) 0 13)))
+          (if (and (fx> n 0) (fx= (pick 9) 0)) (ffi-write-u8 raw (pick n) (if (coin) 1 141)))
+          (plan-table! tbl (pick 4))
+          (chk (= (call "w10a_a_create_preflight" raw n tbl len)
+                  (cond ((fx= n 0) -1)
+                        ((or (fx>= (ffi-find-byte raw 0 n 0) 0) (fx>= (ffi-find-byte raw 0 n 13) 0)) -2)
+                        (t (first-free tbl 1))))
+               "create_preflight parity"))))
+    (let* ((len (fx* 8 (plans))) (tbl (zalloc len)) (x (alloc 1))
+           (preflight (lambda ((n int) (tn int)) -> int (call "w10a_a_create_preflight" x n tbl tn))))
+      (ffi-write-u8 x 0 120)
+      (chk (= (preflight 1 len) 1) "preflight empty table")
+      (chk (= (preflight 9223372036854775807 len) -1) "preflight huge len")
+      (chk (= (preflight -1 len) -1) "preflight negative len")
+      (chk (= (preflight 1 (fx- len 1)) 0) "preflight short table")
+      (each (b 0 3) (chk (= (preflight 1 (bad-len b)) 0) "preflight bad table len"))
+      (release tbl x)))
+
+  ;; Output registers are copied, flagged and never expire; the longest line is returned.
+  (def test-prep-arrays! () -> bool !ffi
+    (each (_it 0 3000)
+      (let* ((k (fx+ (pick 40) 1)) (no (pick (fx+ k 1))) (shape (pair64 no k)))
+        (with-bufs ((hw (fx* 4 no)) (lines (fx* 8 k)) (out (fx* 4 no)) (is-out k) (last (fx* 4 k)))
+          (let ((want-out (zalloc k)) (longest (lines! lines k 0 1)))
+            (each (i 0 no) (let ((r (pick k))) (ffi-write-i32 hw (fx* 4 i) r) (ffi-write-u8 want-out r 1)))
+            (fill! is-out 1 k)
+            (chk (= (call "w10a_a_create_prep_arrays" hw (fx* no 4) lines (fx* k 8) out (fx* no 4) is-out k last
+                          (fx* k 4) shape) longest)
+                 "create_prep_arrays longest line")
+            (chk (and (same? out hw (fx* 4 no)) (same? is-out want-out k)) "create_prep_arrays parity")
+            (each (i 0 k) (chk (fx= (ffi-read-i32 last (fx* 4 i)) i) "create_prep_arrays last_use"))
+            (chk (= (call "w10a_a_create_prep_arrays" hw (fx* no 4) lines (fx- (fx* k 8) 1) out (fx* no 4) is-out k
+                          last (fx* k 4) shape) -1)
+                 "prep short lines")
+            (chk (= (call "w10a_a_create_prep_arrays" hw (fx* no 4) lines (fx* k 8) out (fx* no 4) is-out k last -1
+                          shape) -1)
+                 "prep negative last_use")
+            (release want-out))))))
+  ;; Random line spans from i on. Returns the longest length.
+  (def- lines! ((p int) (k i64) (i i64) (longest i64)) -> i64 !ffi
+    (if (fx= i k) longest
+      (let* ((off (s32 (rnd))) (n (pick 5000)))
+        (u32s! (+ p (fx* 8 i)) (list off n))
+        (lines! p k (fx+ i 1) (if (fx> n longest) n longest)))))
+
+  (def- verbs () -> (list str)
+    '("ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP" "MUON_GNS_MULTI_STEP" "GRAD_NORM_MULTI" "EMB_BAG_MULTI"
+      "EMB_BAG_BWD_MULTI"
+      "ROWWISE_ADAGRAD_MULTI"))
+  (def- class-of ((tok str) (vs (list str)) (i i64)) -> i64
+    (cond ((null vs) 0) ((equal (car vs) tok) i) (t (class-of tok (cdr vs) (fx+ i 1)))))
+
+  ;; A verb after 0 to 2 other bytes: as it is, with one letter in lower case, one byte short or long, or random
+  ;; letters.
+  (def test-classify! () -> bool !ffi
+    (with-bufs ((line 64))
+      (each (it 0 20000)
+        (fill! line 122 64)
+        (let* ((pre (pick 3)) (verb (nth (pick 7) (verbs))) (len (len verb)) (p (+ line pre))
+               (_v (ffi-write-bytes p len verb))
+               (n (case (pick 5)
+                    (1 (let ((i (pick len))) (ffi-write-u8 p i (fxxor (ffi-read-u8 p i) 32)) len))
+                    (2 (fx- len 1))
+                    (3 (fx+ len 1))
+                    (4 (let ((k (fx+ (pick 30) 1))) (each (i 0 k) (ffi-write-u8 p i (fx+ 65 (pick 26)))) k))
+                    (t len)))
+               (end (fx+ pre n)) (span (pair64 pre n)))
+          (chk (= (call "w10a_a_classify_verb" line end span) (class-of (ffi-read-str p n) (verbs) 1))
+               "classify_verb parity")
+          (chk (= (call "w10a_a_classify_verb" line (fx- end 1) span) -1) "classify short line")
+          (chk (= (call "w10a_a_classify_verb" line (bad-len (fxmod it 3)) span) -1) "classify bad len")
+          (chk (= (call "w10a_a_classify_verb" line 64 (u64->i64 (u64-or (rnd) 9223372036854775808))) -1)
+               "classify hostile span")))))
+
+  ;; The slot is the low byte of a positive id, if there is a plan.
+  (def test-lookup! () -> bool !ffi
+    (let ((len (fx* 8 (plans))))
+      (with-bufs ((tbl len))
+        (each (_it 0 20000)
+          (plan-table! tbl 1)
+          (let* ((id (if (fx= (pick 4) 0) (pick 600) (s32 (rnd)))) (slot (fxand id 255)))
+            (chk (= (call "w10a_a_plan_lookup_slot" tbl len id)
+                    (if (or (fx<= id 0) (fx= slot 0) (= (ffi-read-u64 tbl (fx* 8 slot)) 0)) -1 slot))
+                 "plan_lookup_slot parity")
+            (chk (= (call "w10a_a_plan_lookup_slot" tbl (fx- len 1) id) -1) "lookup short table"))))))
+
+  ;;; Paged append.
+
+  ;; Whether entries 0 to last of the block table are blocks below n.
+  (def- blocks-ok? ((tbl int) (last i64) (n i64)) -> bool !ffi
+    (or (fx< last 0) (let ((b (ffi-read-i32 tbl (fx* 4 last))))
+                          (and (fx>= b 0) (fx< b n) (blocks-ok? tbl (fx- last 1) n)))))
+  (def- u64-max () -> int 18446744073709551615)
+  (def- pages-check ((tbl int) (tn int) (pio int) (pn int) (meta int) (mn int) (undo int) (un int)) -> int !ffi
+    (call "w10a_c_paged_append_check" tbl tn pio pn meta mn undo un))
+  ;; Address near the start of a buffer, or one that wraps with a large offset.
+  (def- page-base ((low i64)) -> int !ffi (if (fx= (pick 8) 0) (- (u64-max) (pick 20000))
+                                              (fx+ low (fx* 8 (pick 1000)))))
+
+  ;; Words 8 and 9 of pio are the page and the number of blocks, 11 to 13 the head bytes, stride and byte offset.
+  (def test-paged! () -> bool !ffi
+    (each (_it 0 20000)
+      (let ((n (fx+ (pick 8) 1)) (pio (zalloc 112)) (undo (zalloc 48)))
+        (with-bufs ((tbl (fx* 4 n)) (meta 40))
+          (each (i 0 n) (let ((b (pick 12))) (ffi-write-i32 tbl (fx* 4 i) (fx- b (bool->bit (fx= (pick 9) 0))))))
+          (let* ((page (let ((p (pick (fx+ n 2)))) (fx- p (bool->bit (fx= (pick 9) 0))))) (blocks (pick 14))
+                 (heads (pick 100))
+                 (stride (pick 1000)) (off (pick 10000)) (in-table (and (fx>= page 0) (fx< page n)))
+                 (slot (if (and in-table (not (fx= (pick 4) 0))) (ffi-read-i32 tbl (fx* 4 page)) (pick 12)))
+                 (k (page-base 4096)) (v (page-base 36864)) (saved (rnd)) (head-bytes (pick 64))
+                 (want (cond ((not in-table) 0)
+                             ((not (fx= (ffi-read-i32 tbl (fx* 4 page)) slot)) -1)
+                             ((not (blocks-ok? tbl page blocks)) -2)
+                             ((or (> off (- (u64-max) k)) (> off (- (u64-max) v))) 0)
+                             (t 1))))
+            (words! (+ pio 64) (list page blocks 0 heads stride off))
+            (words! meta (list k v saved slot head-bytes))
+            (chk (= (pages-check tbl (fx* 4 n) pio 112 meta 40 undo 48) want) "paged_append_check parity")
+            (chk (words= undo (if (fx= want 1) (list (+ k off) (+ v off) saved head-bytes heads stride) '(0 0 0 0 0 0)))
+                 "paged_append_check undo record")))
+        (release pio undo))))
+
+  (def test-paged-bounds! () -> bool !ffi
+    (let* ((tbl (zalloc 4)) (pio (zalloc 112)) (meta (zalloc 40)) (undo (record RtPlanKvUndo))
+           (check (lambda ((k int) (v int) (off int) (want i64) (label str)) -> bool
+                    (words! (+ pio 104) (list off))
+                    (words! meta (list k v 0 0 1))
+                    (chk (= (pages-check tbl 4 pio 112 meta 40 undo 48) want) label))))
+      (ffi-write-i64 pio 72 1)
+      (check 18446744073709551608 8192 16 0 "paged K base wrap")
+      (chk (= (rd undo RtPlanKvUndo.k) 0) "paged wrap writes nothing")
+      (check 4096 18446744073709551608 16 0 "paged V base wrap")
+      (check 4096 8192 -8 0 "paged negative offset wraps")
+      (ffi-write-i64 pio 104 0)
+      (each (b 0 5)
+        (chk (= (pages-check tbl (nth b '(-1 -4 -9223372036854775808 0 3)) pio 112 meta 40 undo 48) 0)
+             "paged bad table len"))
+      (chk (= (pages-check tbl 4 pio 111 meta 40 undo 48) 0) "paged short pio")
+      (chk (= (pages-check tbl 4 pio 112 meta 39 undo 48) 0) "paged short meta")
+      (chk (= (pages-check tbl 4 pio 112 meta 40 undo 47) 0) "paged short undo")
+      (check 4096 8192 0 1 "paged last page")
+      (release tbl pio meta undo))))

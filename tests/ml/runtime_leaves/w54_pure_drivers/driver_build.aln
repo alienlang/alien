@@ -1,0 +1,186 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/driver_build.aln -- Builds a pure Alien driver together with the C runtime.
+;;;
+;;; The functions and state of the runtime are static, so only code in the same C unit can name them. The unit made here
+;;; includes the unmodified source and has one function, w54_entry, which gives a driver the addresses that it asks for
+;;; by name. The names come from the driver's own source, and layouts and signatures from the DWARF of the compiled
+;;; unit.
+
+(module w54_pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (import w54_pure_drivers.dwarf_layout :as dwarf)
+  (export Driver make-driver host-target alien-bin step! build! run!)
+
+  ;; A driver: its name, the directory for everything built, the alien target, a library directory for its modules, its
+  ;; .aln files with the main program first, its Typed Alien-S files, and C lines after the runtime include. native.aln,
+  ;; which the files import, uses no names of its own but the word tag, which follows the state of every driver.
+  (struct Driver (name str) (dir str) (target str) (lib str) (files (list str)) (leaves (list str))
+          (c-lines (list str)))
+  (def- shared-lib () -> str "tests/ml/runtime_leaves")
+
+  ;; What driver sources ask for: C types, functions and enumerators, fields, table entries, and the words of state.
+  (struct Uses (names (map str bool)) (fields (map str bool)) (entries (list str)) (cells list))
+
+  ;; Runs argv and returns its output, or raises with it.
+  (def step! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; alien --target of this host, or nil. The drivers need ELF or Mach-O objects of these three.
+  (def host-target () -> (? str) !exec
+    (let ((host (s/trim (step! "uname" (list "uname" "-sm")))))
+      (cond ((equal host "Linux x86_64") "x86-64-linux") ((equal host "Linux aarch64") "aarch64-linux")
+            ((equal host "Darwin arm64") "aarch64-apple-darwin") (t nil))))
+
+  ;; $ALIEN_BIN, or the compiler of this checkout.
+  (def alien-bin () -> str (!fs-ro !exec)
+    (let ((env (sh/getenv "ALIEN_BIN"))) (if (and (stringp env) (sh/exec-p (str env))) (str env) "build/alien")))
+
+  ;; ---- Names used by the sources ----
+
+  ;; Adds what form x uses. A symbol such as RtState.cu.stream, which the reader turns to lower case, names a struct
+  ;; before its first dot. So do module names, which are skipped.
+  (def- add-uses ((u Uses) x) -> Uses
+    (cond ((symbolp x)
+           (let ((name (struct-of (str x))))
+             (if (equal name "") u (uses-with-fields (use-name u name) (put (uses-fields u) (str x) t)))))
+          ((or (not (pairp x)) (eq (car x) 'import)) u)
+          ((eq (car x) 'module) (add-list u (cddr x)))
+          ((and (member (car x) '(call ref macro)) (stringp (nth 1 x)))
+           (add-list (use-entry (if (eq (car x) 'call) (use-name u (nth 1 x)) u) (nth 1 x)) (cddr x)))
+          ((and (eq (car x) 'enum) (symbolp (nth 1 x))) (use-name u (str (nth 1 x))))
+          ((member (car x) '(var var! inc!)) (add-list (add-vars u (cdr x) (eq (car x) 'var!)) (cdr x)))
+          ((and (eq (car x) 'def-) (eq (nth 1 x) 'cells))
+           (uses-with-cells u (append (uses-cells u) (nth 1 (car (reverse x))))))
+          (t (add-list u x))))
+  (def- add-list ((u Uses) xs) -> Uses (if (pairp xs) (add-list (add-uses u (car xs)) (cdr xs)) u))
+  ;; C int variables that a var or inc! form reads, or that a var! form stores.
+  (def- add-vars ((u Uses) xs (pairs bool)) -> Uses
+    (if (null xs) u
+      (let* ((place (if (pairp (car xs)) (car (car xs)) (car xs))) (more (use-entry u (cat "&" (str place)))))
+        (if pairs (add-vars more (cddr xs) t) more))))
+  (def- use-name ((u Uses) (name str)) -> Uses (uses-with-names u (put (uses-names u) name t)))
+  (def- use-entry ((u Uses) (e str)) -> Uses
+    (if (member e (uses-entries u)) u (uses-with-entries u (cons e (uses-entries u)))))
+  (def- struct-of ((name str)) -> str
+    (let ((dot (string-find name "." 0)))
+      (if (and (fx> dot 0) (fx>= (byte name 0) 97) (fx<= (byte name 0) 122)) (sub name 0 dot) "")))
+
+  (def- uses-of ((files (list str)) (u Uses)) -> Uses !fs-ro
+    (if (null files) u (uses-of (cdr files) (add-list u (parse-lisp (read-file (car files)))))))
+
+  ;; ---- C unit and layout ----
+
+  ;; Text of the unit. The table is a constant initializer, except with C lines, which may need the address of a
+  ;; thread-local object.
+  (def- unit-text ((d Driver) (u Uses) (words i64)) -> str
+    (cat "#include \"ext/ml/alien_ml_rt.c\"\n#undef main\n" (string-join (driver-c-lines d) "\n")
+         "\n#define E(x) (void *)(uintptr_t)(x)\n"
+         "static uint64_t w54_cells[" (str (fx+ words 1)) "];\nvoid *w54_entry(int64_t i);\n"
+         "void *w54_entry(int64_t i) {\n    " (if (null (driver-c-lines d)) "static " "") "void *const entries[] = {"
+         (wrapped (cons "w54_cells" (reverse (uses-entries u))) 100 "") "};\n    return entries[i];\n}\n"))
+  ;; Table entries, broken before column 100; col is the end of the last line.
+  (def- wrapped ((xs (list str)) (col i64) (acc str)) -> str
+    (if (null xs) acc
+      (let* ((e (cat " E(" (car xs) "),")) (end (fx+ col (len e))))
+        (if (fx> end 98) (wrapped (cdr xs) (fx+ 7 (len e)) (cat acc "\n       " e))
+            (wrapped (cdr xs) end (cat acc e))))))
+
+  ;; "(name offset)" of each cell and, last, the number of words.
+  (def- cell-rows (cells (off i64) (acc (list str))) -> (list str)
+    (if (null cells) (cons (str (fx/ off 8)) acc)
+      (cell-rows (cdr cells) (fx+ off (fx* 8 (nth 1 (car cells))))
+                 (cons (cat "(" (str (car (car cells))) " " (str off) ")") acc))))
+
+  ;; Compiles the unit with cc and returns the text of the generated module driver_layout.
+  (def- compile-unit! ((d Driver) (cc str) (flags (list str)) (obj str)) -> str (!fs !fs-ro !exec)
+    (let* ((u (uses-of (driver-files d) (make-uses (map) (map) nil nil)))
+           (cells (cell-rows (append (uses-cells u) '((tag 1))) 0 nil))
+           (src (cat (sub obj 0 (fx- (len obj) 2)) ".c")))
+      (write-file src (unit-text d u (s/parse-uint (car cells))))
+      (step! (cat "compile " src)
+             (append (list cc "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-g"
+                           "-gdwarf-4" "-I." "-Iext/ml"
+                           "-Dmain=alien_ml_rt_main")
+                     (append flags (list "-c" src "-o" obj))))
+      (cat "(module driver_layout\n  (export rows entries cells)\n  (def rows () -> list '(\n"
+           (string-join (s/sort-strings (used-rows u (dwarf/layout (read-file obj) (map-keys (uses-names u))) nil))
+                        "\n")
+           "))\n  (def cells () -> list '(" (string-join (cdr cells) " ")
+           "))\n  (def entries () -> list '(\n\"w54_cells\"\n"
+           (string-join (quoted (reverse (uses-entries u))) "\n") ")))\n")))
+  ;; Layout rows of functions, enumerators, sizes and the fields in use, whose elements may be too. Fields of system
+  ;; types can differ between the headers of two compilers.
+  (def- used-rows ((u Uses) (rows (list str)) (acc (list str))) -> (list str)
+    (if (null rows) acc
+      (let* ((name (string-downcase (sub (car rows) 1 (string-find (car rows) " " 0))))
+             (field (if (s/ends-with name ".item") (sub name 0 (fx- (len name) 5)) name)))
+        (used-rows u (cdr rows)
+                   (if (or (fx< (string-find name "." 0) 0) (s/ends-with name ".size") (has (uses-fields u) name)
+                           (has (uses-fields u) field))
+                     (cons (car rows) acc)
+                     acc)))))
+  (def- quoted ((xs (list str))) -> (list str) (if (null xs) nil (cons (cat "\"" (car xs) "\"") (quoted (cdr xs)))))
+
+  ;; ---- Driver ----
+
+  ;; Compiles the .aln files against the layout, once: another compiler must give the same one.
+  (def- driver-object! ((d Driver) (layout str)) -> str (!fs !fs-ro !exec)
+    (let* ((dir (sh/path-join (driver-dir d) (cat (driver-name d) "_layout")))
+           (file (sh/path-join dir "driver_layout.aln"))
+           (obj (sh/path-join dir "driver.o")))
+      (cond ((not (sh/file-p obj))
+             (sh/mkdir-p dir)
+             (write-file file layout)
+             (step! (cat "compile driver " (driver-name d))
+                    (list (alien-bin) "--target" (driver-target d) "-O2" "--verify-ir" "--lib-dir" "lib" "--lib-dir" dir
+                          "--lib-dir" (driver-lib d) "--lib-dir" (shared-lib) "--file" (car (driver-files d))
+                          "--out-obj" obj)))
+            ((not (equal (read-file file) layout))
+             (error (cat (driver-name d) ": the compilers disagree about the layout"))))
+      obj))
+
+  ;; Compiles the Typed Alien-S files, each a path and then the C functions it may call as name:words, with cc for the
+  ;; marks.
+  (def- leaf-objects! ((d Driver) (cc str) (leaves (list str))) -> (list str) (!fs !fs-ro !exec)
+    (if (null leaves) nil
+      (let* ((ws (s/split-ws (car leaves))) (obj (sh/path-join (driver-dir d) (cat (sh/basename (car ws)) ".o")))
+             (asm (cat obj ".marks.s")))
+        (step! (cat "compile " (car ws))
+               (append (list (alien-bin) "--alien-s" "--target" (driver-target d) "-O2" "--verify-ir"
+                             "--allow-static-mut" "--file" (car ws)
+                             "--out-obj" obj)
+                       (if (cdr ws) (list "--allow-extern-leaf" (string-join (cdr ws) ",")) nil)))
+        (if (null (cdr ws))
+          (cons obj (leaf-objects! d cc (cdr leaves)))
+          (progn
+            (write-file asm (cat (string-join (marks (read-file obj) (cdr ws)) "")
+                                 (if (s/ends-with (driver-target d) "-linux")
+                                     ".section .note.GNU-stack,\"\",%progbits\n" "")))
+            (step! "assemble signature marks" (list cc "-c" asm "-o" (cat asm ".o")))
+            (append (list obj (cat asm ".o")) (leaf-objects! d cc (cdr leaves))))))))
+  ;; Labels for the signature marks that a leaf wants of the C functions it calls, which no C compiler emits.
+  (def- marks ((o str) (imports (list str))) -> (list str)
+    (if (null imports) nil
+      (let* ((name (cat "xa_leafsig_" (car (s/split-str (car imports) ":")) "_")) (i (string-find o name 0))
+             (start (if (and (fx> i 0) (fx= (byte o (fx- i 1)) 95)) (fx- i 1) i))
+             (label (sub o start (fx+ i (fx+ (len name) 16)))))
+        (cons (cat ".globl " label "\n" label ":\n") (marks o (cdr imports))))))
+
+  ;; Builds dir/name-tag: the C unit with cc and cflags, the driver, its leaves, and objs. Returns the program.
+  (def build! ((d Driver) (cc str) (tag str) (cflags (list str)) (objs (list str))) -> str (!fs !fs-ro !exec)
+    (let* ((exe (sh/path-join (driver-dir d) (cat (driver-name d) "-" tag))) (unit (cat exe ".o"))
+           (driver (driver-object! d (compile-unit! d cc cflags unit)))
+           (sanitizer (if (member "-fsanitize=undefined" cflags)
+                          (list "-fsanitize=undefined" "-fsanitize-trap=undefined") nil))
+           (libs (if (s/ends-with (driver-target d) "-linux") (list "-rdynamic" "-pthread" "-ldl" "-lm")
+                     (list "-pthread" "-lm"))))
+      (step! (cat "link " exe)
+             (append (cons cc sanitizer) (append (list "-o" exe unit driver)
+                                                 (append (leaf-objects! d cc (driver-leaves d)) (append objs libs)))))
+      exe))
+
+  ;; Runs argv, which must exit with 0 and print marker as its last line. Returns its output.
+  (def run! ((what str) (argv (list str)) (marker str)) -> str !exec
+    (let* ((out (step! what argv)) (lines (reverse (s/split-lines (s/trim out)))))
+      (if (and lines (equal (car lines) marker)) out (error (cat what ": no " marker " in: " out))))))

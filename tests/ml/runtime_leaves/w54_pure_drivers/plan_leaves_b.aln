@@ -1,0 +1,385 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/plan_leaves_b.aln -- The leaves behind a captured plan: async joins, buffer
+;;; collection, arenas, PLAN_INFO text, bound inputs, warm-up scratch and detach.
+
+(module w54_pure_drivers.plan_leaves_b
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.plan_slots)
+  (export test-async! test-collect! test-arena! test-info! test-prepare-inputs! test-warm-init! test-detach!)
+
+  ;;; Async state. The leaf works on plan a and the model on plan b; the state is in the first 160 bytes.
+
+  (def- idle! ((p int)) -> bool !ffi
+    (wr! p RtCompiledPlan.cg_async_pending 0 RtCompiledPlan.cg_async_stream 0 RtCompiledPlan.cg_async_ev_recorded 0
+           RtCompiledPlan.cg_async_epoch 0))
+
+  ;; What a join must do: 0 nothing, 1 already done, 2 wait for the event, 3 to 5 synchronize a stream, -1 fail.
+  (def- join-action ((p int) (flags i64)) -> i64 !ffi
+    (let* ((flag? (lambda ((bit i64)) -> bool (not (fx= (fxand flags bit) 0)))) (same (flag? 256))
+           (ready (not (or (flag? 32) (flag? 64) (flag? 128) (not (flag? 512))))))
+      (cond ((or (fx= (rd p RtCompiledPlan.cg_async_pending) 0) (flag? 1)) 0)
+            ((or (flag? 2) (not (flag? 4)) (not (flag? 8))) -1)
+            ((and (fx= (rd p RtCompiledPlan.cg_async_ev_recorded) 1) (not (= (rd p RtCompiledPlan.cg_async_ev) 0))
+                  (flag? 16))
+             (if (and ready same) 1 2))
+            (same (if ready 1 3))
+            ((flag? 1024) 4)
+            (t 5))))
+
+  (def test-async! () -> bool !ffi
+    (let ((a (record RtCompiledPlan)) (b (record RtCompiledPlan)))
+      (each (_it 0 6000)
+        (wr! a RtCompiledPlan.cg_async_pending (bool->bit (not (fx= (pick 5) 0)))
+             RtCompiledPlan.cg_async_ev_recorded (pick 2)
+               RtCompiledPlan.cg_async_ev (if (coin) 8 0) RtCompiledPlan.cg_async_stream (rnd)
+               RtCompiledPlan.cg_async_epoch (rnd)
+               RtCompiledPlan.cg_mutates_ext (pick 2) RtCompiledPlan.has_paged_append (pick 2))
+        (copy! b a 160)
+        (let* ((flags (pick 2048)) (want (join-action b flags)))
+          (if (fx= want 1) (idle! b))
+          (chk (= (call "w10a_b_async_join_plan" a (plan-len) flags) want) "async_join_plan action")
+          (chk (same? a b 160) "async_join_plan parity")
+          (chk (= (call "w10a_b_async_join_plan" a (fx- (plan-len) 1) flags) -2) "async_join short plan"))
+        (chk (= (call "w10a_b_async_finish" a (plan-len) 0 0 0) 1) "async_finish clear")
+        (idle! b)
+        (chk (same? a b 160) "async_finish clear parity")
+        (let* ((epoch (rnd)) (stream (rnd))
+               (got (call "w10a_b_async_finish" a (plan-len) 1 (u64->i64 epoch) (u64->i64 stream))))
+          (wr! b RtCompiledPlan.cg_async_epoch epoch RtCompiledPlan.cg_async_stream stream
+               RtCompiledPlan.cg_async_pending 1)
+          (chk (= got (fxor (rd b RtCompiledPlan.cg_mutates_ext) (rd b RtCompiledPlan.has_paged_append)))
+               "async_finish mark")
+          (chk (same? a b 160) "async_finish mark parity"))
+        (chk (= (call "w10a_b_async_finish" a (plan-len) 2 0 0) -1) "async_finish bad mode")
+        (chk (= (call "w10a_b_async_finish" a -1 0 0 0) -1) "async_finish bad length"))
+      (release a b)))
+
+  ;;; Pointers that a plan hands back when it drops its graph.
+
+  (def- random-ptr ((present bool)) -> int !ffi (if present (rnd) 0))
+  (def- some ((p int) (rest (list int))) -> (list int) (if (= p 0) rest (cons p rest)))
+
+  ;; Buffer pointers i to n - 1 in order, then rest. Which 0 is inputs, 1 the outputs that the plan owns, 2 scratch.
+  (def- buffers ((a int) (which i64) (i i64) (n i64) (rest (list int))) -> (list int) !ffi
+    (if (fx>= i n) rest
+      (let* ((buf (case which (0 (addr a RtCompiledPlan.cg_in_bufs i)) (1 (addr a RtCompiledPlan.cg_out_bufs i))
+                              (t (addr a RtCompiledPlan.cg_scratch_bufs i))))
+             (borrowed (and (fx= which 1) (= (rd buf RtPlanCgBuf.alloc_bytes) 0))))
+        (some (if borrowed 0 (rd buf RtPlanCgBuf.dev_ptr)) (buffers a which (fx+ i 1) n rest)))))
+
+  (def- collect-ptrs ((a int) (len int) (out int) (on int) (cursor int) (cn int) (mode i64)) -> int !ffi
+    (call "w10a_b_cg_collect_ptrs" a len out on cursor cn mode))
+  ;; Everything that the leaf returns in batches of at most 16, starting at the zeroed cursor.
+  (def- collect-all ((a int) (out int) (cursor int) (mode i64) (got (list (list int)))) -> (list int) !ffi
+    (let* ((rc (collect-ptrs a (plan-len) out 128 cursor 16 mode)) (n (small (ffi-read-u64 cursor 8)))
+           (all (cons (word-list out n nil) got)))
+      (chk (and (>= rc 0) (fx<= n 16) (fx< (length got) 16)) "cg_collect_ptrs rc")
+      (if (= rc 0) (collect-all a out cursor mode all) (concat-lists (reverse all)))))
+  (def- word-list ((p int) (n i64) (acc (list int))) -> (list int) !ffi
+    (if (fx= n 0) acc (word-list p (fx- n 1) (cons (ffi-read-u64 p (fx* 8 (fx- n 1))) acc))))
+  (def- concat-lists ((xs (list (list int)))) -> (list int)
+    (if (null xs) nil (append (car xs) (concat-lists (cdr xs)))))
+
+  ;; Mode 0 also returns the graph and its event and leaves the async state alone; mode 1 clears that state.
+  (def test-collect! () -> bool !ffi
+    (let ((a (record RtCompiledPlan)))
+      (with-bufs ((out 128) (cursor 16))
+        (each (_it 0 60)
+          (let* ((mode (pick 2)) (ni (pick 60)) (no (pick 60)) (ns (pick 60)))
+            (fill! a 0 (plan-len))
+            (wr! a RtCompiledPlan.cg_exec (random-ptr (coin)) RtCompiledPlan.cg_async_ev (random-ptr (coin))
+                 RtCompiledPlan.cg_n_in ni
+                   RtCompiledPlan.cg_n_out no RtCompiledPlan.cg_n_scratch ns RtCompiledPlan.cg_async_pending 1
+                   RtCompiledPlan.cg_async_epoch 5)
+            (each (i 0 60)
+              (wr! (addr a RtCompiledPlan.cg_in_bufs i) RtPlanCgBuf.dev_ptr (random-ptr (not (fx= (pick 4) 0))))
+              (wr! (addr a RtCompiledPlan.cg_out_bufs i) RtPlanCgBuf.dev_ptr (random-ptr (not (fx= (pick 4) 0)))
+                     RtPlanCgBuf.alloc_bytes (pick 4))
+              (wr! (addr a RtCompiledPlan.cg_scratch_bufs i) RtPlanCgBuf.dev_ptr (random-ptr (not (fx= (pick 4) 0)))))
+            (wr! a RtCompiledPlan.cg_arena_dev (random-ptr (coin)) RtCompiledPlan.cg_arena_bytes 1
+                 RtCompiledPlan.cg_arena_raw_bytes 2
+                   RtCompiledPlan.cg_arena_slots 3)
+            (let* ((scratch (buffers a 2 0 ns (some (rd a RtCompiledPlan.cg_arena_dev) nil)))
+                   (bufs (buffers a 0 0 ni (buffers a 1 0 no scratch))) (event (some (rd a RtCompiledPlan.cg_async_ev) bufs))
+                   (want (if (fx= mode 0) (some (rd a RtCompiledPlan.cg_exec) event) bufs)))
+              (words! cursor '(0 0))
+              (chk (equal (collect-all a out cursor mode nil) want) "cg_collect_ptrs order parity"))
+            (chk (and (= (rd a RtCompiledPlan.cg_arena_dev) 0) (= (rd a RtCompiledPlan.cg_arena_bytes) 0)
+                      (= (rd a RtCompiledPlan.cg_arena_raw_bytes) 0) (fx= (rd a RtCompiledPlan.cg_arena_slots) 0))
+                 "collect clears arena")
+            (chk (and (fx= (rd a RtCompiledPlan.cg_async_pending) (fx- 1 mode))
+                      (= (rd a RtCompiledPlan.cg_async_epoch) (if (fx= mode 0) 5 0)))
+                 "collect async clear")
+            (ffi-write-u64 cursor 0 0)
+            (wr! a RtCompiledPlan.cg_n_in (if (coin) -1 4097))
+            (chk (= (collect-ptrs a (plan-len) out 128 cursor 16 mode) -1) "collect hostile count")
+            (wr! a RtCompiledPlan.cg_n_in 0)
+            (chk (= (collect-ptrs a (plan-len) out 7 cursor 16 mode) -1) "collect short output")
+            (chk (= (collect-ptrs a (plan-len) out 128 cursor 15 mode) -1) "collect short cursor")
+            (chk (= (collect-ptrs a (plan-len) out 128 cursor 16 2) -1) "collect bad mode")
+            (chk (= (collect-ptrs a -1 out 128 cursor 16 mode) -1) "collect bad plan length")
+            (ffi-write-u64 cursor 0 18446744073709551615)
+            (chk (= (collect-ptrs a (plan-len) out 128 cursor 16 mode) -1) "collect hostile cursor"))))
+      (release a)))
+
+  ;;; Arena arrays: sizes nb, counts nu, types dt, eligibility el, output flags io, last uses lu and offsets off.
+
+  (def- pack-in ((nb int) (nbn i64) (lu int) (io int) (n i64) (claim int) (sizes int) (out int)) -> int !ffi
+    (call "w10a_b_cpu_arena_pack_in" nb nbn lu (fx* n 4) io n claim sizes (fx* n 8) out (fx* n 13)))
+  (def- arena-items ((lu int) (nb int) (nu int) (dt int) (el int) (n i64) (claim int) (out int) (on i64)) -> int !ffi
+    (call "w10a_b_cuda_arena_items" lu (fx* n 4) nb (fx* n 8) nu (fx* n 8) dt (fx* n 4) el n claim out on))
+  (def- commit ((a int) (off int) (nb int) (dt int) (sizes int) (types int) (n i64) (meta int) (mn i64)) -> int !ffi
+    (call "w10a_b_cuda_arena_commit" a (plan-len) off (fx* n 8) nb (fx* n 8) dt (fx* n 4) sizes (fx* n 8) types
+          (fx* n 4) meta mn))
+
+  (def test-arena! () -> bool !ffi
+    (let ((a (record RtCompiledPlan)) (b (record RtCompiledPlan)) (no-offset 18446744073709551615))
+      (each (_it 0 300)
+        (let* ((n (pick 64)) (n4 (fx* n 4)) (n8 (fx* n 8)))
+          (with-bufs ((nb n8) (nu n8) (dt n4) (el n) (io n) (lu n4) (off n8) (sizes n8) (types n4) (want-sizes n8)
+                      (want-types n4)
+                      (packed (fx* n 13)) (items (fx* n 64)) (meta 40))
+            (each (i 0 n)
+              (ffi-write-u64 nb (fx* 8 i) (rnd))
+              (ffi-write-u64 nu (fx* 8 i) (rnd))
+              (ffi-write-i32 dt (fx* 4 i) (pick 9))
+              (ffi-write-u8 el i (pick 2))
+              (ffi-write-u8 io i (pick 2))
+              (ffi-write-i32 lu (fx* 4 i) (s32 (rnd)))
+              (ffi-write-u64 off (fx* 8 i) (if (fx= (pick 3) 0) no-offset (u64-shr (rnd) 1))))
+            (chk (= (pack-in nb n8 lu io n n sizes packed) 1) "cpu_pack ok")
+            (chk (and (same? packed nb n8) (same? (+ packed n8) lu n4) (same? (+ packed (fx* n 12)) io n)
+                      (same? sizes nb n8))
+                 "cpu_arena_pack_in parity")
+            (chk (= (arena-items lu nb nu dt el n n items (fx* n 64)) 1) "items ok")
+            (each (i 0 n)
+              (chk (words= (+ items (fx* 32 i))
+                           (list (unsigned (ffi-read-i32 lu (fx* 4 i))) (ffi-read-u64 nb (fx* 8 i))
+                                 (ffi-read-u64 nu (fx* 8 i))
+                                 (fx+ (ffi-read-u8 el i) (fxshl (ffi-read-i32 dt (fx* 4 i)) 8))))
+                   "cuda_arena_items parity"))
+            (each (i 0 n)
+              (let ((kept (= (ffi-read-u64 off (fx* 8 i)) no-offset)))
+                (ffi-write-u64 sizes (fx* 8 i) 7)
+                (ffi-write-i32 types (fx* 4 i) (enum DT_F32))
+                (ffi-write-u64 want-sizes (fx* 8 i) (if kept 7 (ffi-read-u64 nb (fx* 8 i))))
+                (ffi-write-i32 want-types (fx* 4 i) (if kept (enum DT_F32) (ffi-read-i32 dt (fx* 4 i))))))
+            (let* ((dev-ptr (rnd)) (bytes (rnd)) (raw (rnd)) (slots (pick 100)))
+              (words! meta (list n dev-ptr bytes raw slots))
+              (fill! a 0 (plan-len))
+              (fill! b 0 (plan-len))
+              (chk (= (commit a off nb dt sizes types n meta 40) 1) "commit ok")
+              (wr! b RtCompiledPlan.cg_arena_dev dev-ptr RtCompiledPlan.cg_arena_bytes bytes
+                   RtCompiledPlan.cg_arena_raw_bytes raw
+                     RtCompiledPlan.cg_arena_slots slots)
+              (chk (and (same? a b (plan-len)) (same? sizes want-sizes n8) (same? types want-types n4))
+                   "cuda_arena_commit parity"))
+            (chk (= (commit a off nb dt sizes types n meta 39) 0) "commit short meta")
+            (words! meta (list (if (coin) -1 16385)))
+            (chk (= (commit a off nb dt sizes types n meta 40) 0) "commit hostile n")
+            (if (fx> n 0)
+              (progn (chk (= (pack-in nb (fx- n8 1) lu io n n sizes packed) 0) "pack short sizes")
+                     (chk (= (arena-items lu nb nu dt el n n items (fx- (fx* n 32) 1)) 0) "items short output")))
+            (chk (= (pack-in nb n8 lu io n -9223372036854775808 sizes packed) 0) "pack hostile count")
+            (chk (= (arena-items lu nb nu dt el n 9223372036854775807 items (fx* n 32)) 0) "items hostile count"))))
+      (release a b)))
+
+  ;;; PLAN_INFO.
+
+  ;; Text of the reply for a plan, as the C code before the leaves printed it.
+  (def- info-text ((p int)) -> str !ffi
+    (let* ((patch (rd p RtCompiledPlan.cg_patch)) (live (not (= patch 0))))
+      (cat (labelled
+             (list "ops" (rd p RtCompiledPlan.n_ops) "cgraph" (rd p RtCompiledPlan.cgraph_enable)
+                   "replays" (rd p RtCompiledPlan.cg_replays) "captures" (rd p RtCompiledPlan.cg_captures)
+                   "arena_bytes" (rd p RtCompiledPlan.arena_bytes) "arena_runs" (rd p RtCompiledPlan.arena_runs)
+                   "arena_builds" (rd p RtCompiledPlan.arena_builds) "arena_last_host_allocs"
+                   (rd p RtCompiledPlan.arena_last_host_allocs)
+                   "cg_bind" (rd p RtCompiledPlan.cg_bind_enable) "cg_binds" (rd p RtCompiledPlan.cg_binds)
+                   "cg_unbinds" (rd p RtCompiledPlan.cg_unbinds) "cg_in_copies" (rd p RtCompiledPlan.cg_in_copies)
+                   "cg_in_skipped" (rd p RtCompiledPlan.cg_in_skipped) "cg_copy_batches"
+                   (rd p RtCompiledPlan.cg_copy_batches)
+                   "cg_bind_captures" (rd p RtCompiledPlan.cg_bind_captures) "colred"
+                   (rd p RtCompiledPlan.colred_launches)))
+           " "
+           (labelled
+             (list "cg_patch" (rd p RtCompiledPlan.cg_patch_enable) "cg_patch_live" (bool->bit live)
+                   "cg_patch_in" (rd p RtCompiledPlan.cg_patch_n_in) "cg_patch_out" (rd p RtCompiledPlan.cg_patch_n_out)
+                   "cg_patch_opaque" (if live (rd patch RtCgPatch.n_opaque) 0) "cg_patch_hits"
+                   (rd p RtCompiledPlan.cg_patch_hits)
+                   "cg_patch_fallbacks" (rd p RtCompiledPlan.cg_patch_fallbacks) "cg_d2d_bytes_saved"
+                   (rd p RtCompiledPlan.cg_d2d_bytes_saved)
+                   "cg_patch_sets" (if live (rd patch RtCgPatch.node_sets) 0) "cg_patch_released"
+                   (rd p RtCompiledPlan.cg_patch_released)
+                   "cg_arena" (rd p RtCompiledPlan.cg_arena_enable) "cg_arena_bytes"
+                   (rd p RtCompiledPlan.cg_arena_bytes)
+                   "cg_arena_raw_bytes" (rd p RtCompiledPlan.cg_arena_raw_bytes) "cg_arena_slots"
+                   (rd p RtCompiledPlan.cg_arena_slots)
+                   "cg_scratch" (rd p RtCompiledPlan.cg_n_scratch) "cg_arena_fallbacks"
+                   (rd p RtCompiledPlan.cg_arena_fallbacks))))))
+  (def- labelled ((xs list)) -> str
+    (cat (car xs) "=" (str (nth 1 xs)) (if (null (cddr xs)) "" (cat " " (labelled (cddr xs))))))
+
+  ;; A counter near a power of ten or two, or of random width.
+  (def- counter () -> int !ffi
+    (if (coin)
+      (nth (pick 6) '(0 1 9999999999999999999 10000000000000000000 18446744073709551615 18446744073709551614))
+      (let ((v (rnd))) (u64-shr v (pick 64)))))
+  (def- int32 () -> i64 !ffi (s32 (rnd)))
+
+  (def- random-info! ((p int) (patch int)) -> bool !ffi
+    (wr! p RtCompiledPlan.n_ops (int32) RtCompiledPlan.cgraph_enable (pick 2) RtCompiledPlan.cg_replays (counter)
+           RtCompiledPlan.cg_captures (counter) RtCompiledPlan.arena_bytes (counter) RtCompiledPlan.arena_runs (counter)
+           RtCompiledPlan.arena_builds (counter) RtCompiledPlan.arena_last_host_allocs (counter)
+           RtCompiledPlan.cg_bind_enable (pick 2)
+           RtCompiledPlan.cg_binds (counter) RtCompiledPlan.cg_unbinds (counter) RtCompiledPlan.cg_in_copies (counter)
+           RtCompiledPlan.cg_in_skipped (counter) RtCompiledPlan.cg_copy_batches (counter)
+           RtCompiledPlan.cg_bind_captures (counter)
+           RtCompiledPlan.colred_launches (counter) RtCompiledPlan.cg_patch_enable (pick 2) RtCompiledPlan.cg_patch
+           (if (coin) patch 0)
+           RtCompiledPlan.cg_patch_n_in (int32) RtCompiledPlan.cg_patch_n_out (int32))
+    (wr! patch RtCgPatch.n_opaque (int32) RtCgPatch.node_sets (counter))
+    (wr! p RtCompiledPlan.cg_patch_hits (counter) RtCompiledPlan.cg_patch_fallbacks (counter)
+         RtCompiledPlan.cg_d2d_bytes_saved (counter)
+           RtCompiledPlan.cg_patch_released (counter) RtCompiledPlan.cg_arena_enable (pick 2)
+           RtCompiledPlan.cg_arena_bytes (counter)
+           RtCompiledPlan.cg_arena_raw_bytes (counter) RtCompiledPlan.cg_arena_slots (int32)
+           RtCompiledPlan.cg_n_scratch (int32)
+           RtCompiledPlan.cg_arena_fallbacks (counter)))
+
+  ;; The text for every buffer size, cut like snprintf, and refusals of the leaf below it.
+  (def test-info! () -> bool (!ffi !dyn)
+    (let ((p (record RtCompiledPlan)) (patch (record RtCgPatch)))
+      (each (_it 0 6000)
+        (random-info! p patch)
+        (let ((size (if (fx= (pick 4) 0) (fx+ (pick 1199) 1) 1200)) (want (info-text p)))
+          (with-bufs ((got size))
+            (fill! got 120 size)
+            (call "rt_plan_info_payload" p got size)
+            (chk (equal (text-at got) (if (fx< (len want) size) want (sub want 0 (fx- size 1))))
+                 "format_plan_info parity"))))
+      (with-bufs ((got 1200))
+        (wr! p RtCompiledPlan.cg_replays 18446744073709551615 RtCompiledPlan.cg_captures 10000000000000000000)
+        (call "rt_plan_info_payload" p got 1200)
+        (chk (fx>= (string-find (text-at got) " replays=18446744073709551615 captures=10000000000000000000 " 0) 0)
+             "PLAN_INFO large u64 digits")
+        (let ((format (lambda ((len int) (size int)) -> int (call "w10a_b_format_plan_info" p len 0 0 got size))))
+          (chk (= (format (fx- (plan-len) 1) 1200) -1) "info short plan")
+          (each (i 0 3) (chk (= (format (plan-len) (bad-len i)) -1) "info bad buffer length"))
+          (ffi-write-u8 got 0 120)
+          (chk (= (format (plan-len) 1) 0) "info one-byte buffer")
+          (chk (fx= (ffi-read-u8 got 0) 0) "info one-byte terminator")))
+      (release p patch)))
+
+  ;;; Bound inputs, warm-up scratch and detach.
+
+  ;; An input is bound when binding is on, wanted and allowed, and its address has stayed the same long enough.
+  (def test-prepare-inputs! () -> bool !ffi
+    (let ((a (record RtCompiledPlan)) (b (record RtCompiledPlan)) (s (record RtSlot)))
+      (each (_it 0 4000)
+        (let* ((i (pick 64)) (address (lambda () -> int (dev (fx+ 16384 (fx* 256 (pick 3))))))
+               (nbytes (u64-shr (rnd) 20))
+               (numel (u64-shr (rnd) 20)) (dtype (pick 9)) (ptr (if (fx= (pick 6) 0) 0 (address)))
+               (on (bool->bit (not (fx= (pick 5) 0)))) (wanted (bool->bit (not (fx= (pick 4) 0))))
+               (never (bool->bit (fx= (pick 4) 0)))
+               (last (address)) (streak (fx+ 14 (pick 5)))
+               (bound (and (fx= on 1) (fx= wanted 1) (fx= never 0) (not (= ptr 0)) (= ptr last)
+                           (fx>= streak (macro "RT_PLAN_BIND_STREAK"))))
+               (setup! (lambda ((p int)) -> bool
+                         (wr! p RtCompiledPlan.cg_bind_enable on (RtCompiledPlan.cg_bind_want i) wanted
+                                (RtCompiledPlan.cg_bind_never i) never (RtCompiledPlan.cg_last_ptr i) last
+                                (RtCompiledPlan.cg_ptr_streak i) streak (RtCompiledPlan.cg_in_bound i) 0)))
+               (prepare (lambda ((len i64) (i i64) (sn i64)) -> int (call "w10a_b_cg_prepare_in_meta" a len i s sn))))
+          (wr! s RtSlot.nbytes nbytes RtSlot.numel numel RtSlot.dtype dtype RtSlot.dev_ptr ptr)
+          (setup! a)
+          (setup! b)
+          (chk (= (prepare (plan-len) i (const RtSlot.size)) (bool->bit bound)) "cg_prepare_in_meta result")
+          (wr! b (RtCompiledPlan.cg_in_nbytes i) nbytes (RtCompiledPlan.cg_in_numel i) numel
+               (RtCompiledPlan.cg_in_dtype i) dtype
+                 RtCompiledPlan.cg_n_in (fx+ i 1))
+          (if bound (wr! b (RtCompiledPlan.cg_in_bound i) 1 (RtCompiledPlan.cg_in_ptrs i) ptr))
+          (chk (same? a b (plan-len)) "cg_prepare_in_meta parity")
+          (chk (= (prepare (plan-len) 4096 (const RtSlot.size)) -1) "prepare index past the end")
+          (chk (= (prepare (plan-len) -1 (const RtSlot.size)) -1) "prepare negative index")
+          (chk (= (prepare (plan-len) i (fx- (const RtSlot.size) 1)) -1) "prepare short slot")
+          (chk (= (prepare (fx- (plan-len) 1) i (const RtSlot.size)) -1) "prepare short plan")))
+      (release a b s)))
+
+  ;; Marks the sources of views that are outputs or have a marked view, from the last operation back.
+  (def- mark-view-sources! ((ops int) (is-out int) (scratch int) (i i64)) -> bool !ffi
+    (if (fx< i 0) t
+      (let* ((op (+ ops (fx* i (const RtPlanOp.size)))) (r (addr op RtPlanOp.refs 0)))
+        (if (and (fx= (rd op RtPlanOp.kind) (enum POP_VIEW)) (fx= (rd r RtPlanRef.kind) (enum REF_REG))
+                 (or (fx= (ffi-read-u8 is-out i) 1) (fx= (rd scratch RtPlanCaptureScratch.view_out_src i) 1)))
+          (wr! scratch (RtPlanCaptureScratch.view_out_src (rd r RtPlanRef.idx)) 1))
+        (mark-view-sources! ops is-out scratch (fx- i 1)))))
+
+  (def test-warm-init! () -> bool !ffi
+    (let* ((size (const RtPlanCaptureScratch.size)) (op-size (const RtPlanOp.size)) (got (alloc size))
+           (want (alloc size))
+           (ops (zalloc (fx* 40 op-size))))
+      (each (_it 0 400)
+        (let* ((n (fx+ (pick 40) 1)) (use (pick 2)))
+          (with-bufs ((is-out n))
+            (each (i 0 n)
+              (let ((op (+ ops (fx* i op-size))))
+                (wr! op RtPlanOp.kind (if (coin) (enum POP_VIEW) (enum POP_EW_BINARY)))
+                (ref! (addr op RtPlanOp.refs 0) (if (fx= (pick 4) 0) (enum REF_INPUT) (enum REF_REG)) (pick n) 0)
+                (ffi-write-u8 is-out i (bool->bit (fx= (pick 4) 0)))))
+            (fill! got 1 size)
+            (fill! want 1 size)
+            (let ((init (lambda ((on i64) (outs int) (sn i64) (claim i64)) -> int
+                          (call "w10a_b_cg_warm_init" ops on is-out outs got sn claim use))))
+              (chk (= (init (fx* n op-size) n size n) 1) "warm_init ok")
+              (fill! (addr want RtPlanCaptureScratch.warm_reg_h 0) 0 (fx* n 8))
+              (if (fx= use 1)
+                (progn
+                  (fill! (addr want RtPlanCaptureScratch.warm_nbytes 0) 0 (fx* n 8))
+                  (fill! (addr want RtPlanCaptureScratch.warm_numel 0) 0 (fx* n 8))
+                  (fill! (addr want RtPlanCaptureScratch.warm_dtype 0) 0 (fx* n 4))
+                  (fill! (addr want RtPlanCaptureScratch.warm_arena_elig 0) 0 n)
+                  (fill! (addr want RtPlanCaptureScratch.view_out_src 0) 0 n)
+                  (mark-view-sources! ops is-out want (fx- n 1))))
+              (chk (same? got want size) "cg_warm_init parity")
+              (chk (= (init (fx- (fx* n op-size) 1) n size n) 0) "warm_init short ops")
+              (chk (= (init (fx* n op-size) n (fx- size 1) n) 0) "warm_init short scratch")
+              (chk (= (init (fx* n op-size) n size 16385) 0) "warm_init hostile n")
+              (chk (= (init (fx* n op-size) -1 size n) 0) "warm_init bad is_out length")))))
+      (release got want ops)))
+
+  ;; The work block is a header (n, no, frees, overflow), the output registers, n handles and n handles to free.
+  (def test-detach! () -> bool !ffi
+    (let* ((ps (record RtPlanScratch)) (size (const RtPlanScratch.size)) (handles (addr ps RtPlanScratch.run_reg_h 0)))
+      (each (_it 0 400)
+        (let* ((n (fx+ (pick 50) 1)) (no (pick 20)) (n8 (fx* n 8)) (regs-at 32)
+               (handles-at (fxand (fx+ 39 (fx* no 4)) -8))
+               (frees-at (fx+ handles-at n8)) (work-len (fx+ handles-at (fx+ (fx* n 21) 16))) (work (zalloc work-len))
+               (want (zalloc work-len)))
+          (with-bufs ((regs (fx* no 4)))
+            (let ((detach (lambda ((sn i64) (wn i64) (shape int) (mode i64)) -> int
+                            (call "w10a_b_cg_detach_io" regs (fx* no 4) ps sn work wn shape mode)))
+                            (shape (pair64 n no)))
+              (each (i 0 no) (ffi-write-i32 regs (fx* 4 i) (pick n)))
+              (each (i 0 n) (ffi-write-u64 handles (fx* 8 i) (rnd)))
+              (words! want (list n no 0 0))
+              (copy! (+ want regs-at) regs (fx* no 4))
+              (copy! (+ want handles-at) handles n8)
+              (chk (= (detach size work-len shape 0) 1) "detach pack ok")
+              (chk (same? work want work-len) "cg_detach_io pack parity")
+              (let* ((frees (pick (fx+ n 1))) (overflow (pick 3)))
+                (words! work (list n no frees overflow))
+                (each (i 0 n)
+                  (let ((v (rnd))) (ffi-write-u64 work (fx+ handles-at (fx* 8 i)) v)
+                       (ffi-write-u64 work (fx+ frees-at (fx* 8 i)) v)))
+                (chk (= (detach size work-len shape 1) (fx+ (fx* 2 frees) (if (fx= overflow 0) 0 1)))
+                     "detach unpack rc")
+                (chk (and (same? handles (+ work handles-at) n8)
+                          (same? (addr ps RtPlanScratch.run_free_regs 0) (+ work frees-at) (fx* 8 frees)))
+                     "cg_detach_io unpack parity"))
+              (ffi-write-i64 work 16 (if (coin) -1 (fx+ n 1)))
+              (chk (= (detach size work-len shape 1) -1) "detach hostile free count")
+              (chk (= (detach (fx- (const RtPlanScratch.create_hdr) 1) work-len shape 0) -1) "detach short scratch")
+              (chk (= (detach size frees-at shape 0) -1) "detach short work block")
+              (chk (= (detach size work-len -1 0) -1) "detach hostile shape")
+              (chk (= (detach size work-len shape 2) -1) "detach bad mode")))
+          (release work want)))
+      (release ps))))

@@ -1,0 +1,260 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_script.aln -- A scripted CUDA and NCCL driver on a virtual clock,
+;;; for the teardown probes. Work on a stream ends at a time that the test chooses, so the driver knows, apart from the
+;;; bookkeeping under test, what is still running when the runtime releases a buffer, a stream or a communicator.
+;;;
+;;; The probes that are still C in m18_w8d_*_helpers.aln use the same driver, through the exports at the end and the C
+;;; variables in teardown_c_lines.aln.
+
+(module w54_pure_drivers.teardown_script
+  (import w54_pure_drivers.native)
+  (import str :as s)
+  (export stream not-ready success clock clock! elapsed done? running? reset-script! group group! p2p nccl session!
+          end-session! close-tests!
+          request! wire! expect-wire! launch! env! says? group-snapshot
+          on-query on-abort on-destroy on-close on-free on-count-sync on-slow-sync on-sync-ok on-alloc on-upload
+          on-kernel on-reduce on-drop)
+
+  (def- cells () -> list '((allocs 1)))
+
+  (extern-c c-sleep "probe_sleep" ((ts c-ptr) (rest c-ptr)) -> i32)
+  (extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+  (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+  ;; (stream NAME): a stream handle, which is also its index in the C arrays ready, delay, launches and polls.
+  (def- stream-names () -> list '(none session target other shared lane up down last user1 user2 user3))
+  (def- index-of (name xs i)
+    (cond ((null xs) (error (cat "no stream " (str name)))) ((eq (car xs) name) i)
+          (t (index-of name (cdr xs) (+ i 1)))))
+  (defmacro stream (name) (index-of name (stream-names) 0))
+  (def- streams () -> i64 (length (stream-names)))
+
+  (def success () -> i64 0)
+  (def not-ready () -> i64 600)
+
+  ;; Virtual time in ms, which starts at 1000; 0 is the real clock.
+  (def clock () -> int !ffi (ld-i64 (ref "&rpc_ms") 0))
+  (def clock! ((ms int)) -> bool !ffi (st-i64 (ref "&rpc_ms") 0 ms))
+  (def elapsed () -> i64 !ffi (small (- (clock) 1000)))
+
+  ;; Work on stream i ends ready[i] ms after the start: -1 when communicator 1 is aborted, -3 and -4 some time after
+  ;; that, and -2 never.
+  (def done? ((i i64)) -> bool !ffi (and (fx>= (var ready i) 0) (>= (clock) (fx+ 1000 (var ready i)))))
+  (def- aborted? ((comm i64)) -> bool !ffi (not (fx= (fxand (var abort_mask) comm) 0)))
+  (def- stream-index ((s int)) -> i64 !ffi (chk (< s (streams)) "unknown stream") (small s))
+  ;; Whether stream i has work that is running, unless it is the peer's stream OTHER.
+  (def running? ((i i64)) -> bool !ffi
+    (let ((r (var ready i))) (not (or (fx= i (stream other)) (fx= r 0) (and (aborted? 1) (fx= r -1)) (done? i)))))
+  ;; How many streams have a launch that is running.
+  (def- unfinished ((i i64)) -> i64 !ffi
+    (if (fx= i (streams)) 0 (fx+ (if (and (fx> (var launches i) 0) (not (done? i))) 1 0) (unfinished (fx+ i 1)))))
+
+  ;;; Driver functions.
+
+  (def on-query ((s int)) -> i64 (!io !ffi !try)
+    (driver-call
+      (let ((i (stream-index s)))
+        (inc! polls i)
+        (if (or (and (fx= i (stream other)) (aborted? 2)) (and (fx= (var ready i) -1) (aborted? 1)) (done? i))
+          (success)
+          (not-ready)))))
+  (def on-abort ((comm int)) -> i64 (!io !ffi !try)
+    (driver-call (var! abort_mask (fxor (var abort_mask) (small comm))) (inc! g_r6_abort_cnt) 0))
+  (def on-destroy ((_comm int)) -> i64 (!io !ffi !try) (driver-call (inc! g_r6_destroy_cnt) 0))
+  (def on-close ((_comm int)) -> i64 (!io !ffi !try)
+    (driver-call (var! destroyed_early (fx+ (var destroyed_early) (unfinished 0))) (inc! g_r6_destroy_cnt) 0))
+  (def on-free ((_p int)) -> i64 (!io !ffi !try)
+    (driver-call (inc! releases) (each (i 1 (streams)) (if (running? i) (inc! early) 0)) 0))
+  (def on-sync-ok ((_s int)) -> i64 (!io !ffi !try) (driver-call 0))
+  (def on-count-sync ((_s int)) -> i64 (!io !ffi !try) (driver-call (inc! g_r6_sync_cnt) 0))
+  (def on-slow-sync ((_s int)) -> i64 (!io !ffi !try)
+    (driver-call (inc! g_r6_sync_cnt) (with-bufs ((ts 16)) (words! ts '(0 180000000)) (c-sleep ts 0)) 0))
+  ;; Every buffer has an address of its own.
+  (def on-alloc ((out int) (_n int)) -> i64 (!io !ffi !try)
+    (driver-call (if (not (= out 0)) (st-u64 out 0 (dev (fx* 1048576 (bump! allocs))))) 0))
+  (def on-upload ((_d int) (_s int) (_n int) (_stream int)) -> i64 (!io !ffi !try) (driver-call 0))
+  (def on-drop ((s int)) -> i64 (!io !ffi !try)
+    (driver-call
+      (chk (and (= s (stream user1)) (fx= (var launches (stream user1)) 0)) "destroy of an idle user stream")
+      0))
+
+  ;; A launch on stream s runs for delay[s].
+  (def- enqueue! ((s int)) -> bool !ffi
+    (let ((i (stream-index s))) (inc! launches i) (var! (ready i) (var delay i))))
+  (def on-kernel ((_f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (s int) (params int)
+                  (_extra int)) -> i64 (!io !ffi !try)
+    (driver-call
+      (chk (and (fx> gx 0) (fx> gy 0) (fx> gz 0) (fx> bx 0) (fx> by 0) (fx> bz 0) (fx= shared 0) (not (= params 0)))
+           "kernel launch")
+      (enqueue! s)
+      0))
+  (def on-reduce ((source int) (dest int) (n int) (dtype i64) (op i64) (comm int) (s int)) -> i64 (!io !ffi !try)
+    (driver-call
+      (chk (and (not (= source 0)) (not (= dest 0)) (= n 16) (fx= dtype (enum ncclFloat32)) (fx= op (enum ncclSum))
+                (not (= comm 0)))
+           "all-reduce")
+      (enqueue! s)
+      0))
+  (on-call on-barrier ((source int) (dest int) (n int) (dtype i64) (comm int) (s int))
+    (chk (and (= source dest) (= n 1) (fx= dtype (enum ncclInt32)) (= comm 1) (= s (stream session))) "peer barrier")
+    (var! (ready (stream session)) 45)
+    0)
+
+  ;;; Session.
+
+  (def p2p () -> int !ffi (ref "&g_nccl_p2p"))
+  (def nccl () -> int !ffi (ref "&g_nccl"))
+  (def group ((i i64)) -> int !ffi (+ (ref "g_dist_groups") (fx* i (const RtDistGroup.size))))
+
+  ;; Makes group i of 2 or more ranks: communicator i + 1 on a stream of its own.
+  (def group! ((i i64) (owner int) (ranks i64) (timeout i64)) -> bool !ffi
+    (let ((pg (group i)))
+      (fill! pg 0 (const RtDistGroup.size))
+      (wr! pg RtDistGroup.active 1 RtDistGroup.is_nccl 1 RtDistGroup.pg_id i RtDistGroup.world_size ranks
+           RtDistGroup.owner owner
+              RtDistGroup.send_fd -1 RtDistGroup.recv_fd -1 RtDistGroup.timeout_ms timeout RtDistGroup.nccl_comm
+              (fx+ i 1)
+              RtDistGroup.nccl_comm_stream (if (fx= i 0) (stream target) (stream other)))))
+
+  ;; Copy of a group, to compare with later.
+  (def group-snapshot ((pg int)) -> int !ffi (let ((p (alloc (const RtDistGroup.size))))
+                                                  (copy! p pg (const RtDistGroup.size)) p))
+
+  ;; Clears the script and starts the virtual clock.
+  (def reset-script! () -> bool !ffi
+    (each (i 0 (streams)) (var! (ready i) 0 (polls i) 0 (launches i) 0 (delay i) 0))
+    (var! g_r6_abort_cnt 0 g_r6_sync_cnt 0 g_r6_destroy_cnt 0 releases 0 early 0 abort_mask 0 stream_destroys 0
+          destroyed_early 0)
+    (clock! 1000))
+
+  (on-call on-stream-destroy ((s int)) (if (not (= s (stream target))) (inc! early)) (inc! stream_destroys) 0)
+  (on-call on-delayed-abort ((comm int))
+    (each (i 0 (streams))
+      (let ((r (var ready i))) (if (or (fx= r -3) (fx= r -4)) (var! (ready i) (fx+ (elapsed) (if (fx= r -3) 2 5))) t)))
+    (var! abort_mask (fxor (var abort_mask) (small comm)))
+    (inc! g_r6_abort_cnt)
+    0)
+  (on-call on-peer-fence ((source int) (dest int) (n int) (dtype i64) (comm int) (s int))
+    (chk (and (not (= source 0)) (not (= dest 0)) (= n 1) (fx= dtype (enum ncclInt32)) (= comm 1)
+              (= s (stream session))) "peer fence")
+    (if (< (clock) 1075) (inc! early))
+    0)
+
+  ;; Session of `groups` groups of two ranks with a time budget of cap ms. ss may be 0; reply has 1024 bytes. User
+  ;; streams 1 to 3 are USER1 to USER3, and 4 is OTHER. Tensors 1 and 2 have 16 floats at address tag + i * 64K.
+  (def session! ((ss int) (reply int) (groups i64) (cap i64) (tag int)) -> int !ffi
+    (let ((st (record RtState RtState.streams_state ss RtState.shm_resp_capture 1 RtState.shm_base reply
+                      RtState.shm_resp_cap 1023
+                              RtState.is_cuda 1 RtState.cu.loaded 1 RtState.cu.stream (stream session))))
+      (st-u64 (ref "&g_wire_st") 0 st)
+      (st-u64 (ref "&g_rt_reg_owner") 0 st)
+      (on! st RtState.cu.cuStreamSynchronize on-sync-ok RtState.cu.cuMemFree_v2 on-free
+           RtState.cu.cuMemAlloc_v2 on-alloc
+              RtState.cu.cuMemcpyHtoDAsync_v2 on-upload RtState.cu.cuStreamDestroy_v2 on-stream-destroy
+              RtState.cu.cuLaunchKernel on-kernel)
+      (wr! (nccl) RtNcclApi.loaded 1)
+      (on! (nccl) RtNcclApi.ncclCommDestroy on-close RtNcclApi.ncclAllReduce on-reduce
+           RtNcclApi.ncclAllGather on-peer-fence)
+      (wr! (p2p) RtNcclP2pApi.tried 1 RtNcclP2pApi.cu_tried 1 RtNcclP2pApi.p2p_mod 1)
+      (on! (p2p) RtNcclP2pApi.ncclCommAbort on-delayed-abort RtNcclP2pApi.cuStreamQuery on-query)
+      (if (not (= ss 0))
+        (progn
+          (wr! ss RtCudaStreamsState.default_stream (stream session))
+          (wr! st RtState.has_user_streams 1)
+          (each (i 1 5)
+            (wr! ss (RtCudaStreamsState.stream_used i) 1
+                 (RtCudaStreamsState.streams i) (if (fx= i 4) (stream other) (fx+ (stream user1) (fx- i 1)))))))
+      (fill! (group 0) 0 (fx* 2 (const RtDistGroup.size)))
+      (each (i 0 groups) (group! i st 2 cap) (wr! (group i) RtDistGroup.bf16_send_buf 456))
+      (each (i 1 3)
+        (let ((s (addr st RtState.slots i)))
+          (fill! s 0 (const RtSlot.size))
+          (wr! s RtSlot.in_use 1 RtSlot.gen 1 RtSlot.is_cuda 1 RtSlot.dtype (enum DT_F32) RtSlot.numel 16
+               RtSlot.nbytes 64 RtSlot.alloc_bytes 64
+                 RtSlot.dev_ptr (+ tag (fx* 65536 i)))))
+      (var! g_nccl_comm_stream_active groups)
+      (reset-script!)
+      st))
+  (def end-session! ((st int)) -> bool !ffi (call "rt_session_scratch_free" st) (release st))
+
+  ;; Forgets the last session and its driver.
+  (def close-tests! () -> bool !ffi
+    (clock! 0)
+    (st-u64 (ref "&g_wire_st") 0 0)
+    (st-u64 (ref "&g_rt_reg_owner") 0 0)
+    (var! g_nccl_comm_stream_active 0)
+    (wr! (nccl) RtNcclApi.loaded 0 RtNcclApi.ncclAllReduce 0 RtNcclApi.ncclAllGather 0 RtNcclApi.ncclCommDestroy 0)
+    (wr! (p2p) RtNcclP2pApi.p2p_mod 0)
+    (fill! (group 0) 0 (fx* 2 (const RtDistGroup.size))))
+
+  ;; Sets an environment variable, or clears it when value is nil.
+  (def env! ((name str) (value (? str))) -> bool !ffi
+    (chk (fx= (if (null value) (c-unsetenv name) (c-setenv name (str value) 1)) 0) "environment"))
+
+  ;;; Wire requests.
+
+  (def says? ((reply str) (part str)) -> bool (s/contains reply part))
+
+  ;; Handles one request line and returns the reply.
+  (def request! ((st int) (line str)) -> str !ffi
+    (with-bufs ((p 160))
+      (text! p 160 line)
+      (chk (call "handle_line" st -1 p) "request line")
+      (chk (fx= (rd st RtState.shm_resp_overflow) 0) "reply overflow")
+      (text-at (rd st RtState.shm_base))))
+  (def wire! ((st int) (cmd str)) -> str !ffi
+    (with-bufs ((p 160))
+      (text! p 160 (cat "V1 81 " cmd))
+      (wr! st RtState.shm_resp_pos 0)
+      (chk (call "handle_line" st -1 p) "request line")
+      (chk (fx= (rd st RtState.shm_resp_overflow) 0) "reply overflow")
+      (let ((reply (rd st RtState.shm_base)))
+        (st-u8 (+ reply (rd st RtState.shm_resp_pos)) 0 0)
+        (text-at reply))))
+  (def expect-wire! ((st int) (cmd str) (route str)) -> bool !ffi
+    (let ((reply (wire! st cmd)))
+      (chk (and (says? reply "OK 81") (says? reply route)) (cat cmd ": expected " route ", got " reply))))
+
+  ;; Selects user stream sid and launches a reduction of group pg that runs ms there, by the given route.
+  (def launch! ((st int) (sid i64) (pg i64) (ms i64) (verb str) (route str)) -> bool !ffi
+    (expect-wire! st (cat "STREAM_SET " (str sid)) "")
+    (let* ((i (stream-index (rd st RtState.cu.stream))) (before (var launches i)))
+      (var! (delay i) ms)
+      (expect-wire! st (cat verb " " (str pg) " " (str (call "rt_make_handle" 1 1)) " "
+                            (str (call "rt_make_handle" 2 1)) " sum") route)
+      (chk (fx= (var launches i) (fx+ before 1)) (cat verb ": one launch"))))
+
+  ;;; The same driver for the C probes.
+
+  (def- session-for-c ((ss int) (reply int) (groups i64) (cap i64)) -> int !ffi (session! ss reply groups cap 0))
+  (def- wire-for-c ((st int) (cmd str)) -> int !ffi (wire! st cmd) (rd st RtState.shm_base))
+  (def- expect-for-c ((st int) (cmd str) (route str)) -> int !ffi (expect-wire! st cmd route) 0)
+  (def- launch-for-c ((st int) (sid i64) (pg i64) (ms i64) (verb str) (route str)) -> int !ffi
+    (launch! st sid pg ms verb route) 0)
+  (def- enqueue-for-c ((s int)) -> int !ffi (enqueue! s) 0)
+  (export-c "rpc_session" session-for-c ((ss c-ptr) (reply c-ptr) (groups i32) (cap i32)) -> c-ptr)
+  (export-c "wire" wire-for-c ((st c-ptr) (cmd c-str)) -> c-ptr)
+  (export-c "expect_wire" expect-for-c ((st c-ptr) (cmd c-str) (route c-str)) -> i32)
+  (export-c "launch_rpc" launch-for-c ((st c-ptr) (sid i32) (pg i32) (ms i32) (verb c-str) (route c-str)) -> i32)
+  (export-c "enqueue" enqueue-for-c ((s c-ptr)) -> i32)
+  (export-c "rpc_query" on-query ((s c-ptr)) -> i32)
+  (export-c "rpc_abort" on-abort ((comm c-ptr)) -> i32)
+  (export-c "rpc_close" on-close ((comm c-ptr)) -> i32)
+  (export-c "rpc_drop" on-drop ((s c-ptr)) -> i32)
+  (export-c "rpc_count_sync" on-count-sync ((s c-ptr)) -> i32)
+  (export-c "rpc_barrier" on-barrier ((source c-ptr) (dest c-ptr) (n u64) (dtype i32) (comm c-ptr) (s c-ptr)) -> i32)
+  (export-c "rpc_kernel" on-kernel ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32)
+                                    (s c-ptr) (params c-ptr)
+                                    (extra c-ptr)) -> i32)
+  (export-c "stub_nccl_destroy_cnt" on-destroy ((comm c-ptr)) -> i32)
+  (export-c "stub_r6_alloc_ok" on-alloc ((out c-ptr) (n u64)) -> i32)
+  (export-c "stub_r6_htod_ok" on-upload ((d u64) (s c-ptr) (n u64) (stream c-ptr)) -> i32)
+
+  ;; What probe_clock.als calls while a C probe has set the matching function pointer.
+  (def- tick () -> i64 !ffi (call-c-fn (c-fn () -> void) (ld-u64 (ref "&rpc_tick") 0)) 0)
+  (def- told-calloc ((p int) (n int) (size int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64 u64) -> void) (ld-u64 (ref "&probe_on_calloc") 0) p n size)
+    0)
+  (def- told-free ((p int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> void) (ld-u64 (ref "&probe_on_free") 0) p) 0)
+  (export-c "probe_tell_tick" tick () -> i64)
+  (export-c "probe_tell_calloc" told-calloc ((p c-ptr) (n u64) (size u64)) -> i64)
+  (export-c "probe_tell_free" told-free ((p c-ptr)) -> i64))

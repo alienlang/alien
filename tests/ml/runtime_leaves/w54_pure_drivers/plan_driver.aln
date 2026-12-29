@@ -1,0 +1,47 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/plan_driver.aln -- Host program of m18_w10a_abi_harness.aln: every w10a_*
+;;; leaf against a model of the C code before it, over the runtime's own structs, and with hostile lengths and counts.
+
+(import w54_pure_drivers.native)
+(import w54_pure_drivers.plan_leaves_a :as a)
+(import w54_pure_drivers.plan_leaves_b :as b)
+(import w54_pure_drivers.plan_leaves_c :as c)
+(import w54_pure_drivers.plan_replay :as r)
+
+(extern-c c-seed "w54_seed" ((v u64)) -> i64)
+(extern-c c-state "w54_state" () -> u64)
+
+;; Program entry. Every check runs with ordinary device addresses, as in C, and again with tagged ones. The last state
+;; of the generator is that of the C harness that this program replaces, so every case has been drawn, in the same
+;; order.
+(def xa-cli-main () -> i64 (!io !ffi !dyn)
+  (each (tagged 0 2)
+    (g! tag (if (fx= tagged 0) 0 (heap-tag)))
+    (c-seed 11400714819323198485)
+    (let ((st (record RtState)) (rs (record RtState)))
+      (a/test-preflight!)
+      (a/test-prep-arrays!)
+      (a/test-classify!)
+      (a/test-lookup!)
+      (b/test-async!)
+      (b/test-collect!)
+      (r/test-teardown!)
+      (b/test-arena!)
+      (r/test-mixed-alias! st rs)
+      (r/test-kernel-launch! st rs)
+      (r/test-alias-batches! st)
+      (r/test-detach-overflow! st)
+      (b/test-info!)
+      (b/test-prepare-inputs!)
+      (b/test-warm-init!)
+      (b/test-detach!)
+      (a/test-paged!)
+      (a/test-paged-bounds!)
+      (c/test-warm-step! st rs)
+      (c/test-warm-finish!)
+      (c/test-post-capture!)
+      (c/test-eager! st rs)
+      (c/test-rollback!)
+      (release rs st))
+    (chk (= (c-state) 13511267007821515262) "same number of draws as in C"))
+  (print "W10A_ABI_PARITY_OK")
+  0)

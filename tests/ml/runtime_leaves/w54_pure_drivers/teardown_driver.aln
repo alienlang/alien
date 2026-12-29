@@ -1,0 +1,46 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_driver.aln -- Host program of m18_w8d_teardown_probes_test.aln.
+;;; Its arguments are how many ms a loaded host may stall the wall-clock probes, and "ordinary" or "tagged" device
+;;; addresses. The test_* functions are the C probes in m18_w8d_*_helpers.aln, and the order is that of the tests they
+;;; came with.
+
+(import w54_pure_drivers.native)
+(import w54_pure_drivers.teardown_script :only (stream))
+(import w54_pure_drivers.teardown_isolation :only (test-isolation!))
+(import w54_pure_drivers.teardown_switched :only (test-switched! test-lifetimes!))
+(import w54_pure_drivers.teardown_channels :only (test-channels!))
+(import w54_pure_drivers.teardown_deadlines :only (test-bounded-waits! test-one-deadline! test-no-destroy!))
+(import str :as s)
+
+;; Addresses of the C variables that probe_clock.als reads, which expects them first in the state.
+(def- cells () -> list '((probe-vars 4)))
+
+;; The word tag for the kind of device addresses, which must be one of the two.
+(def- address-tag ((kind any)) -> int !ffi
+  (cond ((equal kind "ordinary") 0) ((equal kind "tagged") (heap-tag))
+        (t (die! "the second argument must be ordinary or tagged") 0)))
+
+;; Program entry.
+(def xa-cli-main () -> i64 (!io !ffi !dyn)
+  (words! (cell probe-vars) (list (ref "&rpc_ms") (ref "&rpc_tick") (ref "&probe_on_calloc") (ref "&probe_on_free")))
+  (g! stall (s/parse-uint (nth 1 (sys-argv))) tag (address-tag (nth 2 (sys-argv))))
+  (chk (fx= (macro "USER3") (stream user3)) "stream numbers of the C probes")
+  (test-isolation!)
+  (test-switched!)
+  (test-lifetimes!)
+  (call "test_eager_owners")
+  (call "test_quarantine_rpc")
+  (call "test_captured_replay")
+  (call "test_captured_generations")
+  (call "test_replay_errors")
+  (call "test_p2p_nccl_capture_split")
+  (call "test_unrelated_work")
+  (test-channels!)
+  (test-bounded-waits!)
+  (test-one-deadline!)
+  (test-no-destroy!)
+  (call "test_h4_m1_teardown_rpc")
+  (call "test_shared_tail_events")
+  (call "test_ev_gap_regressions")
+  (call "test_ev_slice_regressions")
+  (print "W8D_TEARDOWN_PROBES_OK")
+  0)

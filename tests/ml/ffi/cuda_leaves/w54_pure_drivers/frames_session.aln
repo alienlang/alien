@@ -1,0 +1,200 @@
+;;; tests/ml/ffi/cuda_leaves/w54_pure_drivers/frames_session.aln -- A session on a recording CUDA driver, and requests
+;;; as the daemon would parse them. The driver hashes every call: module loads, launches with grid, block, shared memory
+;;; and parameter bytes, memsets and copies. Call number `fail` of a request fails.
+
+(module w54_pure_drivers.frames_session
+  (import w54_pure_drivers.native)
+  (import str :as s)
+  (export rnd32 say! mix! fresh! token token! add-token! build! slot-at dispatch! warm-up! drop-state! family
+          kernels-run?
+          forget-captures! capture-into-first!)
+
+  (extern-c c-rnd32 "w54_rnd32" ((n i64)) -> i64)
+  (extern-c c-hash "w54_hash" ((h u64) (text c-str) (n i64)) -> u64)
+
+  ;; Session, tokens and their pointers, and their numbers with that of tensors; hash of the trace and of errno and FP
+  ;; flags; driver calls of the request; and modes: quiet hashes nothing, echo prints the trace, null 1 loads a null
+  ;; module and null 2 gives null kernels, and plain marks an unmodified request. A kernel is its name, its number of
+  ;; parameters, whether a plain request launched it, and the parameter sizes.
+  (def- cells () -> list
+    '((st 1) (tok 1) (toks 1) (nt 1) (ns 1) (hash 1) (flag-hash 1) (calls 1) (fail 1) (quiet 1) (echo 1) (null 1)
+      (plain 1) (ptx 1) (nfn 1) (fns 1664)))
+
+  ;; Next random 32-bit word modulo n.
+  (def rnd32 ((n i64)) -> i64 !ffi (c-rnd32 n))
+
+  ;; Adds text to the trace, or a number to the hash of errno and flags.
+  (def say! ((text str)) -> bool (!io !ffi)
+    (if (= (g quiet) 1) t
+      (progn (g! hash (c-hash (g hash) text (len text))) (if (= (g echo) 1) (write-stdout text)) t)))
+  (def mix! ((v i64)) -> bool !ffi (g! flag-hash (u64* (u64-xor (g flag-hash) v) 1099511628211)))
+
+  ;;; Driver.
+
+  ;; Counts a call and returns its result.
+  (def- step! () -> i64 !ffi (if (= (bump! calls) (g fail)) 700 0))
+
+  ;; Kernel i is a block of 13 words, and its handle a device address that nobody may read.
+  (def- kernel-at ((i i64)) -> int !ffi (cell fns (fx* 13 i)))
+  (def- kernel-name ((k int)) -> str !ffi (text-at k))
+  (def- kernel-handle ((i i64)) -> int !ffi (dev (fx* 256 (fx+ i 1))))
+  (def- kernel-of ((h int)) -> int !ffi
+    (let ((i (- (u64-shr (- h (dev 0)) 8) 1)))
+      (chk (and (>= i 0) (< i (g nfn)) (= h (kernel-handle (small i)))) "launch of an unknown kernel")
+      (kernel-at (small i))))
+
+  (on-call on-load ((out int) (image int) (_n i64) (_options int) (_values int))
+    (g! ptx image)
+    (say! " load")
+    (st-u64 out 0 (if (= (g null) 1) 0 119))
+    (step!))
+  (on-call on-unload ((m int)) (say! (cat " unload(" (pointer-text m) ")")) 0)
+
+  ;; Parameter sizes come from the kernel's own declaration in the loaded PTX.
+  (def- kernel-index ((name str) (i i64)) -> i64 !ffi
+    (cond ((= i (g nfn)) (declare-kernel! name i) i) ((equal (kernel-name (kernel-at i)) name) i)
+          (t (kernel-index name (fx+ i 1)))))
+  (def- declare-kernel! ((name str) (i i64)) -> bool !ffi
+    (chk (fx< i 128) "too many kernels")
+    (let* ((ptx (text-at (g ptx))) (entry (string-find ptx (cat ".entry " name "(") 0))
+           (_e (chk (fx>= entry 0) (cat "no kernel " name)))
+           (list-end (string-find ptx ")" entry)) (k (kernel-at i)))
+      (chk (fx> list-end 0) "unterminated parameters")
+      (text! k 64 name)
+      (st-u64 k 64 (sizes! k 0 (cdr (s/split-str (sub ptx entry list-end) ".param "))))
+      (g! nfn (fx+ i 1))))
+  (def- sizes! ((k int) (i i64) (params (list str))) -> i64 !ffi
+    (if (null params) i
+      (progn (chk (fx< i 24) "too many parameters")
+             (st-u8 k (fx+ 80 i) (if (equal (sub (car params) 2 5) "64 ") 8 4))
+             (sizes! k (fx+ i 1) (cdr params)))))
+  (on-call on-get-function ((out int) (_m int) (name int))
+    (st-u64 out 0 (if (= (g null) 2) 0 (kernel-handle (kernel-index (text-at name) 0))))
+    (step!))
+
+  ;; Parameters i to n - 1, each read through the pointer in the array with the size that the kernel declares.
+  (def- params-text ((k int) (params int) (i i64) (n i64)) -> str !ffi
+    (if (fx= i n) ""
+      (let ((p (ld-u64 params (fx* 8 i))))
+        (cat " " (hex (untag (if (fx= (ld-u8 k (fx+ 80 i)) 8) (ld-u64 p 0) (ld-u32 p 0))))
+             (params-text k params (fx+ i 1) n)))))
+  ;; A device address as in a run without a tag.
+  (def- untag ((v int)) -> int !ffi (if (and (> (g tag) 0) (>= v (g tag))) (- v (g tag)) v))
+  (on-call on-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (stream int)
+                      (params int) (extra int))
+    (chk (= extra 0) "launch with extra options")
+    (let ((k (kernel-of f)))
+      (if (= (g plain) 1) (st-u64 k 72 1))
+      (say! (cat " " (kernel-name k) "(" (str gx) "," (str gy) "," (str gz) "/" (str bx) "," (str by) "," (str bz)
+                 " sm=" (str shared) " s="
+                 (pointer-text stream) (params-text k params 0 (small (ld-u64 k 64))) ")")))
+    (step!))
+  (on-call on-set ((d int) (v i64) (n int) (stream int))
+    (say! (cat " m32(" (hex (untag d)) "," (str v) "," (str n) "," (pointer-text stream) ")"))
+    (step!))
+  (on-call on-copy ((d int) (source int) (n int) (stream int))
+    (say! (cat " dd(" (hex (untag d)) "," (hex (untag source)) "," (str n) "," (pointer-text stream) ")"))
+    (step!))
+  (on-call on-attribute ((out int) (which i64) (_dev i64))
+    (say! (cat " attr(" (str which) ")"))
+    (st-i32 out 0 8)
+    (step!))
+
+  ;; Whether all n kernels were declared and launched by a plain request; names those that were not.
+  (def kernels-run? ((n i64)) -> bool (!io !ffi)
+    (each (i 0 (count nfn)) (if (= (ld-u64 (kernel-at i) 72) 0)
+                                (print (cat "kernel " (kernel-name (kernel-at i)) ": never launched")) t))
+    (and (= (g nfn) n) (all-run? 0 n)))
+  (def- all-run? ((i i64) (n i64)) -> bool !ffi
+    (or (fx= i n) (and (= (ld-u64 (kernel-at i) 72) 1) (all-run? (fx+ i 1) n))))
+
+  ;;; Session.
+
+  (def- first-graph () -> int !ffi (addr (g st) RtState.cgraphs 1))
+
+  ;; Clears the driver state and the first graph, and installs the driver on stream 0x30.
+  (def fresh! () -> bool !ffi
+    (let ((st (g st)))
+      (fill! (addr st RtState.cu) 0 (const CudaApi.size))
+      (fill! (first-graph) 0 (const RtCudaGraph.size))
+      (wr! st RtState.is_cuda 1 RtState.cu.loaded 1 RtState.poisoned 0 RtState.cuda_launches 0 RtState.cu.stream 48)
+      (text! (addr st RtState.sm_arch) 6 "sm_80")
+      (on! st RtState.cu.cuModuleLoadDataEx on-load RtState.cu.cuModuleUnload on-unload
+           RtState.cu.cuModuleGetFunction on-get-function
+              RtState.cu.cuLaunchKernel on-launch RtState.cu.cuMemsetD32Async on-set RtState.cu.cuMemcpyDtoDAsync_v2
+              on-copy
+              RtState.cu.cuDeviceGetAttribute on-attribute)))
+
+  ;; A capture into graph 1, and the release of the tensors that it holds.
+  (def capture-into-first! () -> bool !ffi
+    (wr! (g st) RtState.cu.is_capturing 1 RtState.cu.capturing_gid 1)
+    (wr! (first-graph) RtCudaGraph.in_use 1))
+  (def forget-captures! () -> bool !ffi
+    (release (rd (first-graph) RtCudaGraph.flash_handles))
+    (wr! (first-graph) RtCudaGraph.flash_handles 0))
+
+  ;; Token i, a store, and one more token. A token has 40 bytes.
+  (def token ((i i64)) -> int !ffi (+ (g tok) (fx* 40 i)))
+  (def token! ((i i64) (text str)) -> bool !ffi (text! (token i) 40 text))
+  (def add-token! ((text str)) -> bool !ffi (token! (count nt) text) (bump! nt) t)
+  (def slot-at ((i i64)) -> int !ffi (addr (g st) RtState.slots i))
+
+  ;; Parses a base request into the tokens and slots.
+  (def build! ((text str)) -> bool !ffi
+    (g! nt 0 ns 0)
+    (add-token! "V1")
+    (add-token! "1")
+    (add-words! (s/split-ws text)))
+  (def- add-words! ((words (list str))) -> bool !ffi
+    (or (null words)
+        (let ((w (car words)))
+          (cond ((s/starts-with w "$") (add-tensor! w))
+                ((s/starts-with w "=") (add-token! (str (call "rt_make_handle" (s/parse-uint (sub w 1 (len w))) 1))))
+                (t (add-token! w)))
+          (add-words! (cdr words)))))
+
+  ;; Tensor "$TYPE COUNT[:BYTES][+ELEMENTS]" in the next slot, in an address range of its own.
+  (def- add-tensor! ((w str)) -> bool !ffi
+    (let* ((i (bump! ns)) (plus (string-find w "+" 0)) (body (if (fx< plus 0) w (sub w 0 plus)))
+           (parts (s/split-str (sub body 2 (len body)) ":"))
+           (n (s/parse-uint (car parts))) (shift (if (cdr parts) (s/parse-uint (nth 1 parts)) 0)) (slot (slot-at i))
+           (dtype (case (byte w 1) (102 (enum DT_F32)) (98 (enum DT_BF16)) (105 (enum DT_I32)) (119 (enum DT_U32))
+                        (108 (enum DT_I64)) (t (enum DT_U8))))
+           (bytes (u64* n (call "rt_dtype_size" dtype))))
+      (fill! slot 0 (const RtSlot.size))
+      (wr! slot RtSlot.in_use 1 RtSlot.is_cuda 1 RtSlot.gen 1 RtSlot.numel n RtSlot.dtype dtype RtSlot.nbytes bytes
+           RtSlot.alloc_bytes bytes
+                RtSlot.dev_ptr (+ (g tag) (+ (fx* 18014398509481984 i) shift)))
+      (add-token! (cat (str (call "rt_make_handle" i 1)) (if (fx< plus 0) "" (sub w plus (len w)))))))
+
+  ;; First letter of a verb family: A for ANN, H for HSTUP, Q for RQ and L for RL.
+  (def family ((verb str)) -> i64 (if (fx= (byte verb 0) 82) (byte verb 1) (byte verb 0)))
+
+  ;; Offers the tokens to the four dispatchers in the daemon's order: 1 done, -1 failed, 0 unknown.
+  (def dispatch! ((pay int) (pay-n i64) (code int) (text int) (text-n i64)) -> i64 !ffi
+    (let* ((st (g st)) (verb (token 2)) (toks (g toks)) (nt (count nt))
+           (r1 (call "rt_cuda_ann_try_dispatch" st verb toks nt pay pay-n code text text-n))
+           (r2 (if (fx= r1 0) (call "rt_cuda_hstup_try_dispatch" st verb toks nt pay pay-n code text text-n) r1))
+           (r3 (if (fx= r2 0) (call "rt_cuda_rq_try_dispatch" st verb toks nt pay pay-n code text text-n) r2)))
+      (if (fx= r3 0) (call "rt_cuda_rl_try_dispatch" st verb toks nt code text text-n) r3)))
+
+  ;; Loads the module of a verb family, outside the trace.
+  (def warm-up! ((f i64)) -> bool !ffi
+    (g! quiet 1 fail 0)
+    (build! (case f (65 "ANN_PREPARE") (72 "HSTUP_PREPARE") (81 "RQ_PREPARE") (t "RL_WARMUP")))
+    (with-bufs ((pay 64) (code 64) (text 256)) (chk (fx= (dispatch! pay 64 code text 256) 1) "module load"))
+    (g! quiet 0))
+
+  ;; Frees the module state in a healthy session (how 0), a capture (1), a stuck capture (2), a poisoned session (3) or
+  ;; without a driver (4), and traces how many handles stay behind.
+  (def drop-state! ((how i64)) -> bool (!io !ffi)
+    (let* ((st (g st)) (flag (lambda ((k i64)) -> i64 (if (fx= how k) 1 0))) (stuck (ref "&g_cublas_stuck_total"))
+           (held (ld-u64 stuck 0)))
+      (wr! st RtState.is_cuda 1 RtState.cu.loaded (fx- 1 (flag 4)) RtState.cu.is_mock 0 RtState.cu.is_capturing (flag 1)
+              RtState.cu.capture_stuck (flag 2) RtState.poisoned (flag 3))
+      (if (not (= (rd st RtState.cu.rq_teardown) 0)) (call-field st RtState.cu.rq_teardown st))
+      (if (not (= (rd st RtState.cu.rl_teardown) 0)) (call-field st RtState.cu.rl_teardown st))
+      (chk (and (= (rd st RtState.cu.rq_state) 0) (= (rd st RtState.cu.rl_ctx) 0) (= (rd st RtState.cu.rq_teardown) 0)
+                (= (rd st RtState.cu.rl_teardown) 0))
+           "teardown leaves state")
+      (say! (cat " held=" (str (- (ld-u64 stuck 0) held)) "\n")))))

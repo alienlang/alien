@@ -1,0 +1,250 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_deadlines.aln -- Wall-clock bounds of the teardown functions
+;;; themselves: clamped waits, one deadline for all phases, and no blocking ncclCommDestroy after any fault.
+
+(module w54_pure_drivers.teardown_deadlines
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (export test-bounded-waits! test-one-deadline! test-no-destroy!)
+
+  ;; stall is how many ms a loaded host may hold the process up, ctrl the peer-to-peer control words, and ready-at and
+  ;; last-ready-at are the times at which streams get idle. The stream copying never is, and armed makes all others busy
+  ;; too.
+  (def- cells () -> list '((stall 1) (ctrl 1) (ready-at 1) (last-ready-at 1) (copying 1) (armed 1)))
+
+  (def- session-stream () -> i64 20480)
+  (def- last-stream () -> i64 24576)
+  (def- comm-stream () -> i64 28672)
+  (def- copy-stream () -> i64 32768)
+  (def- now () -> int !ffi (call "dist_now_ms"))
+  (def- unless-busy ((idle bool)) -> i64 !ffi (if idle (success) (not-ready)))
+
+  (on-call on-until-abort ((_s int)) (unless-busy (fx= (ld-u32 (g ctrl) 0) 0)))
+  (on-call on-stuck ((_s int)) (not-ready))
+  (on-call on-ready-at ((_s int)) (unless-busy (>= (now) (g ready-at))))
+  (on-call on-last-ready ((s int)) (unless-busy (and (= s (last-stream)) (>= (now) (g last-ready-at)))))
+  (on-call on-comm-until-abort ((s int))
+    (unless-busy (or (not (= s (comm-stream))) (fx= (rd (group 0) RtDistGroup.aborted) 1))))
+  (on-call on-comm-stuck ((s int)) (unless-busy (and (not (= s (comm-stream))) (>= (now) (g ready-at)))))
+  (on-call on-armed ((s int)) (unless-busy (and (= (g armed) 0) (not (= s (g copying))))))
+  (on-call on-counted-abort ((_comm int)) (inc! g_r6_abort_cnt) 0)
+  (on-call on-gather ((_source int) (_dest int) (_n int) (_dtype i64) (_comm int) (_s int)) (g! armed 1) 0)
+  (on-call on-reset ((_p int) (_v i64) (_n int) (_s int)) (g! armed 1) 0)
+  (on-call on-plain-free ((_p int)) 0)
+
+  (def- open! () -> int !ffi
+    (record RtState RtState.is_cuda 1 RtState.cu.loaded 1 RtState.cu.stream (session-stream)))
+
+  ;; Runs a teardown function and returns its wall-clock ms.
+  (def- free-arena! ((st int) (barrier bool) (cap i64) (code str)) -> i64 !ffi
+    (let ((ec (zalloc 64)) (text (zalloc 256)) (start (now)))
+      (chk (not (call "rt_p2p_ar_free_group" st (group 0) barrier cap ec text 256)) "arena of a stuck group was freed")
+      (let ((ms (small (- (now) start))))
+        (chk (or (equal code "") (equal (text-at ec) code)) (cat "error code " (text-at ec)))
+        (release ec text)
+        ms)))
+  (def- tear-down! ((st int)) -> i64 !ffi
+    (let ((start (now))) (call "rt_p2p_ar_teardown" st (group 0)) (small (- (now) start))))
+  (def- within! ((ms i64) (low i64) (high i64) (what str)) -> bool !ffi
+    (chk (and (fx>= ms low) (<= ms (+ high (g stall))))
+         (cat what " took " (str ms) " ms, not " (str low) " to " (str high))))
+  (def- poisoned! ((st int)) -> bool !ffi
+    (chk (fx= (rd st RtState.poisoned) 1) "stuck stream poisons")
+    (wr! st RtState.poisoned 0))
+  ;; Arms the arena of group 0 with a timeout, and with work on the last stream if that isn't 0.
+  (def- arm! ((timeout i64) (last i64)) -> bool !ffi
+    (wr! (group 0) RtDistGroup.p2p_ar_ready 1 RtDistGroup.timeout_ms timeout
+         RtDistGroup.p2p_has_last_stream (if (fx= last 0) 0 1)
+         RtDistGroup.p2p_last_stream last))
+  (def- communicator! ((s i64)) -> bool !ffi
+    (wr! (group 0) RtDistGroup.is_nccl 1 RtDistGroup.aborted 0 RtDistGroup.nccl_comm 1 RtDistGroup.nccl_comm_stream s))
+
+  ;; ALIEN_ML_NCCL_TIMEOUT_MS=60000 must not stretch a clamped wait, two phases share one budget, and 5 s is the most.
+  (def test-bounded-waits! () -> bool !ffi
+    (let ((st (open!)) (ctrl (zalloc 16)) (pg (group 0)) (timeout "ALIEN_ML_NCCL_TIMEOUT_MS"))
+      (g! ctrl ctrl)
+      (wr! (p2p) RtNcclP2pApi.tried 1 RtNcclP2pApi.cu_tried 1 (RtNcclP2pApi.ctrl_host 0) ctrl)
+      (on! (p2p) RtNcclP2pApi.ncclCommAbort on-counted-abort RtNcclP2pApi.cuStreamQuery on-until-abort)
+      (fill! pg 0 (const RtDistGroup.size))
+      (wr! pg RtDistGroup.active 1 RtDistGroup.owner (ld-u64 (ref "&g_rt_reg_owner") 0))
+      (env! timeout "60000")
+      (st-u32 ctrl 0 1)
+      (arm! 60000 0)
+      (within! (free-arena! st nil 60 "ERR_DIST_TIMEOUT") 0 1499 "free until the abort")
+      (chk (fx= (ld-u32 ctrl 0) 0) "abort clears the control word")
+      (on! (p2p) RtNcclP2pApi.cuStreamQuery on-stuck)
+      (wr! st RtState.poisoned 0)
+      (arm! 60000 (last-stream))
+      (within! (tear-down! st) 4800 5600 "teardown of two stuck streams")
+      (chk (fx= (ld-u32 ctrl 0) 0) "teardown leaves the control word clear")
+      (poisoned! st)
+      (env! timeout nil)
+      (arm! 80 0)
+      (within! (tear-down! st) 0 399 "teardown with 80 ms")
+      (poisoned! st)
+      (arm! 5000 0)
+      (within! (free-arena! st nil 60 "") 0 399 "free with 60 ms")
+      (poisoned! st)
+      (check-comm-drain! st)
+      (on! (p2p) RtNcclP2pApi.cuStreamQuery on-stuck)
+      (arm! 5000 0)
+      (within! (free-arena! st nil 1 "") 0 49 "free with 1 ms")
+      (poisoned! st)
+      (on! (p2p) RtNcclP2pApi.cuStreamQuery on-last-ready)
+      (arm! 5000 (last-stream))
+      (g! last-ready-at (+ (now) 45))
+      (within! (free-arena! st nil 100 "") 0 150 "free of two streams with 100 ms")
+      (poisoned! st)
+      (arm! 100 (last-stream))
+      (g! last-ready-at (+ (now) 95))
+      (within! (tear-down! st) 0 150 "teardown of two streams with 100 ms")
+      (poisoned! st)
+      (check-comm-phase! st)
+      (on! (p2p) RtNcclP2pApi.cuStreamQuery on-stuck)
+      (arm! 10000 0)
+      (wr! pg RtDistGroup.nccl_comm_stream 0)
+      (within! (free-arena! st nil 0 "") 4800 5600 "free without a cap")
+      (poisoned! st)
+      (wr! (p2p) (RtNcclP2pApi.ctrl_host 0) 0 RtNcclP2pApi.cuStreamQuery 0)
+      (fill! pg 0 (const RtDistGroup.size))
+      (release ctrl st)))
+
+  ;; A communicator that gets idle at 90 of 100 ms is neither aborted nor poisoned.
+  (def- check-comm-drain! ((st int)) -> bool !ffi
+    (let ((ec (zalloc 64)) (text (zalloc 256)))
+      (wr! (group 0) RtDistGroup.aborted 0 RtDistGroup.nccl_comm 1 RtDistGroup.nccl_comm_stream (session-stream))
+      (on! (p2p) RtNcclP2pApi.cuStreamQuery on-ready-at)
+      (g! ready-at (+ (now) 90))
+      (chk (call "rt_nccl_comm_drain_bounded" st (group 0) (+ 100 (g stall)) t ec text 256) "drain in time")
+      (chk (and (fx= (rd (group 0) RtDistGroup.aborted) 0) (fx= (rd st RtState.poisoned) 0))
+           "drain in time leaves the group alone")
+      (release ec text)))
+
+  ;; 60 ms cover a stalled communicator stream too, whether it ends with the abort or never.
+  (def- check-comm-phase! ((st int)) -> bool !ffi
+    (on! st RtState.cu.cuStreamSynchronize on-sync-ok)
+    (on! (p2p) RtNcclP2pApi.cuStreamQuery on-comm-until-abort)
+    (arm! 5000 0)
+    (communicator! (comm-stream))
+    (within! (free-arena! st nil 60 "") 0 120 "free until the communicator is aborted")
+    (chk (fx= (rd (group 0) RtDistGroup.aborted) 1) "communicator is aborted")
+    (on! (p2p) RtNcclP2pApi.cuStreamQuery on-comm-stuck)
+    (wr! st RtState.poisoned 0)
+    (wr! (group 0) RtDistGroup.p2p_ar_ready 1 RtDistGroup.aborted 0 RtDistGroup.nccl_comm 1)
+    (g! ready-at (+ (now) 20))
+    (within! (free-arena! st nil 60 "") 0 120 "free with a stuck communicator")
+    (chk (fx= (rd (group 0) RtDistGroup.aborted) 1) "stuck communicator is aborted")
+    (poisoned! st))
+
+  ;; Session on a driver that would block in a synchronization for 180 ms, and an NCCL whose all-gather and generation
+  ;; reset arm the stall.
+  (def- open-blocking! () -> int !ffi
+    (let ((st (open!)))
+      (on! st RtState.cu.cuStreamSynchronize on-slow-sync RtState.cu.cuMemAlloc_v2 on-alloc
+           RtState.cu.cuMemFree_v2 on-plain-free
+              RtState.cu.cuMemcpyHtoDAsync_v2 on-upload)
+      (wr! (nccl) RtNcclApi.loaded 1)
+      (on! (nccl) RtNcclApi.ncclAllGather on-gather RtNcclApi.ncclCommDestroy on-destroy RtNcclApi.ncclCommAbort nil)
+      (wr! (p2p) RtNcclP2pApi.tried 1 RtNcclP2pApi.cu_tried 1)
+      (on! (p2p) RtNcclP2pApi.ncclCommAbort on-counted-abort)
+      (st-u64 (ref "&g_rt_reg_owner") 0 st)
+      st))
+  (def- open-group! ((st int) (ranks i64) (comm i64) (s i64) (timeout i64)) -> bool !ffi
+    (fill! (group 0) 0 (const RtDistGroup.size))
+    (wr! (group 0) RtDistGroup.active 1 RtDistGroup.p2p_ar_ready 1 RtDistGroup.is_nccl 1 RtDistGroup.world_size ranks
+         RtDistGroup.nccl_comm comm
+         RtDistGroup.nccl_comm_stream s RtDistGroup.timeout_ms timeout RtDistGroup.owner st)
+    (wr! st RtState.poisoned 0)
+    (var! g_r6_sync_cnt 0 g_r6_destroy_cnt 0 g_r6_abort_cnt 0)
+    (g! armed 0 copying 0))
+  (def- no-deadline! () -> bool !ffi (chk (= (ld-i64 (ref "&g_rt_teardown_deadline_ms") 0) 0) "deadline left"))
+  (def- aborted-only! () -> bool !ffi
+    (chk (and (fx= (var g_r6_sync_cnt) 0) (fx= (var g_r6_destroy_cnt) 0) (fx= (var g_r6_abort_cnt) 1))
+         "one abort, no blocking call"))
+
+  ;; The peer barrier and an abort of the communicator stream share the deadline of the whole teardown.
+  (def test-one-deadline! () -> bool !ffi
+    (let ((st (open-blocking!)) (ec (zalloc 64)) (text (zalloc 256)))
+      (env! "ALIEN_ML_NCCL_TIMEOUT_MS" "60000")
+      (on! (p2p) RtNcclP2pApi.cuStreamQuery on-armed)
+      (open-group! st 2 1 0 5000)
+      (within! (free-arena! st t 60 "") 0 1000 "peer barrier with 60 ms")
+      (chk (and (fx= (rd (group 0) RtDistGroup.aborted) 1) (fx= (rd st RtState.poisoned) 1))
+           "stalled barrier aborts and poisons")
+      (aborted-only!)
+      (no-deadline!)
+      (env! "ALIEN_ML_NCCL_TIMEOUT_MS" nil)
+      (on! (p2p) RtNcclP2pApi.cuStreamQuery on-comm-until-abort)
+      (open-group! st 0 2 (comm-stream) 60)
+      (let ((start (now)))
+        (chk (not (call "rt_dist_destroy" st 0 ec text 256)) "destroy reports the abort")
+        (within! (small (- (now) start)) 0 1000 "destroy with 60 ms"))
+      (chk (not (equal (text-at ec) "")) "error code of the abort")
+      (aborted-only!)
+      (chk (not (call "rt_dist_group_live" 0)) "destroyed group is dead")
+      (chk (fx= (rd (group 0) RtDistGroup.active) 0) "destroyed group is inactive")
+      (no-deadline!)
+      (st-u64 (ref "&g_rt_reg_owner") 0 0)
+      (on! (nccl) RtNcclApi.ncclCommDestroy nil)
+      (on! (p2p) RtNcclP2pApi.cuStreamQuery nil)
+      (fill! (group 0) 0 (const RtDistGroup.size))
+      (release ec text st)))
+
+  ;; Faults: a stalled copy stream that the arena uses, a stalled generation reset, a stalled drain, no query function,
+  ;; and a stalled peer barrier.
+  (def- fault! ((fault i64) (st int) (ss int)) -> bool !ffi
+    (let ((copying (fx= fault 0)))
+      (on! (p2p) RtNcclP2pApi.cuStreamQuery on-armed)
+      (if (fx= fault 3) (on! (p2p) RtNcclP2pApi.cuStreamQuery nil) t)
+      (on! st RtState.cu.cuMemsetD32Async on-reset)
+      (if (fx= fault 1) t (on! st RtState.cu.cuMemsetD32Async nil))
+      (wr! (p2p) (RtNcclP2pApi.dev_gen 0) (if (fx= fault 1) (dev 36864) 0))
+      (wr! ss RtCudaStreamsState.h2d_stream (if copying (copy-stream) 0))
+      (wr! st RtState.streams_state (if copying ss 0))
+      (wr! (group 0) RtDistGroup.p2p_has_last_stream (if copying 1 0)
+           RtDistGroup.p2p_last_stream (if copying (copy-stream) 0))
+      (g! armed (if (fx= fault 2) 1 0) copying (if copying (copy-stream) 0))))
+
+  ;; Tears down through one of the three entry points: rt_dist_destroy, rt_dist_cleanup_all and rt_dist_cleanup_owner.
+  (def- enter! ((way i64) (st int)) -> bool !ffi
+    (let ((ec (zalloc 64)) (text (zalloc 256)))
+      (case way
+        (0 (chk (not (call "rt_dist_destroy" st 0 ec text 256)) "destroy after a fault")
+           (chk (equal (text-at ec) "ERR_SESSION_POISONED") (cat "destroy reports " (text-at ec))))
+        (1 (call "rt_dist_cleanup_all" st) t)
+        (t (call "rt_dist_cleanup_owner" st) t))
+      (release ec text)))
+
+  ;; Abort functions: that of the peer-to-peer table (0), that of the core table (1), or none (2), when the communicator
+  ;; is quarantined. In all 45 combinations with the entry points and faults nothing calls ncclCommDestroy.
+  (def test-no-destroy! () -> bool (!ffi !dyn)
+    (let ((st (open-blocking!)) (ss (record RtCudaStreamsState)) (stuck (ref "&g_cublas_stuck_total")))
+      (env! "ALIEN_ML_NCCL_TIMEOUT_MS" nil)
+      (each (mode 0 3)
+        (on! (p2p) RtNcclP2pApi.ncclCommAbort on-counted-abort)
+        (on! (nccl) RtNcclApi.ncclCommAbort on-counted-abort)
+        (if (fx= mode 0) t (on! (p2p) RtNcclP2pApi.ncclCommAbort nil))
+        (if (fx= mode 1) t (on! (nccl) RtNcclApi.ncclCommAbort nil))
+        (each (way 0 3)
+          (each (fault 0 5)
+            (let ((before (ld-u64 stuck 0))
+                  (label (cat " with abort " (str mode) ", entry " (str way) ", fault " (str fault))))
+              (open-group! st (if (fx= fault 4) 2 1) (fx+ 256 (fx+ (fx* 32 mode) (fx+ (fx* 8 way) fault))) 0 50)
+              (fault! fault st ss)
+              (let ((start (now)))
+                (enter! way st)
+                (within! (small (- (now) start)) 0 1000 (cat "teardown" label)))
+              (chk (and (fx= (var g_r6_destroy_cnt) 0) (fx= (var g_r6_sync_cnt) 0)) (cat "blocking call" label))
+              (chk (fx= (rd st RtState.poisoned) 1) (cat "no poison" label))
+              (chk (and (not (call "rt_dist_group_live" 0)) (fx= (rd (group 0) RtDistGroup.active) 0)
+                        (= (rd (group 0) RtDistGroup.nccl_comm) 0))
+                   (cat "group left" label))
+              (no-deadline!)
+              (chk (and (fx= (var g_r6_abort_cnt) (if (fx= mode 2) 0 1))
+                        (= (ld-u64 stuck 0) (+ before (if (fx= mode 2) 1 0))))
+                   (cat "abort or quarantine" label))))))
+      (st-u64 (ref "&g_rt_reg_owner") 0 0)
+      (wr! (p2p) (RtNcclP2pApi.dev_gen 0) 0)
+      (on! (nccl) RtNcclApi.ncclCommAbort nil RtNcclApi.ncclCommDestroy nil)
+      (on! (p2p) RtNcclP2pApi.ncclCommAbort nil RtNcclP2pApi.cuStreamQuery nil)
+      (fill! (group 0) 0 (const RtDistGroup.size))
+      (release ss st))))

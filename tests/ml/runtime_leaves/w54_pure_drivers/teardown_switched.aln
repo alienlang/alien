@@ -1,0 +1,295 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_switched.aln -- Teardowns after launches through the public
+;;; dispatcher, which selects the stream and the route: a group must wait for its work on every stream that it used,
+;;; whatever stream the session has now, and no longer than that.
+
+(module w54_pure_drivers.teardown_switched
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (export test-switched! test-lifetimes!)
+
+  (def- cells () -> list '((resets 1)))
+  (def- in? ((k sym) (ks (list sym))) -> bool (not (null (member k ks))))
+  (def- bit ((b bool)) -> i64 (if b 1 0))
+  (def- all-reduce () -> str "DIST_P2P_ALLREDUCE")
+
+  (on-call on-gen-reset ((p int) (v i64) (n int) (s int))
+    (chk (and (= p (dev 999)) (fx= v 0) (= n 1) (= s (stream session))) "generation reset")
+    (bump! resets)
+    (var! (ready (stream session)) (fx+ (elapsed) 2))
+    0)
+  (on-call on-wait ((s int) (e int) (flags i64))
+           (chk (and (= s (stream session)) (not (= e 0)) (fx= flags 0)) "wait for the peer's event") 0)
+  (on-call on-busy-peer ((s int))
+    (if (and (= s (stream session)) (< (clock) 1075)) (progn (inc! polls (stream session)) (not-ready)) (on-query s)))
+  (on-call on-idle-sync ((s int))
+    (chk (= s (stream user1)) "synchronize the user stream")
+    (var! (ready (stream user1)) 0 (launches (stream user1)) 0)
+    0)
+  (on-call on-reuse ((out int) (_flags i64)) (st-u64 out 0 (stream last)) 0)
+
+  ;; Cases and the virtual ms that each teardown takes.
+  (def- switched-cases () -> (list (pair sym i64))
+    '((pool-destroy . 30) (pool-free . 30) (pool-other . 0) (switch . 22) (multi . 42) (cap-verb . 23)
+      (default-switch . 24)
+      (shared-user . 75) (shared-fallback . 75) (stuck-user . 60) (dma-bare . 47) (dma-pool . 47) (dma-null . 47)
+      (grace . 52)
+      (grace-peer . 52) (grace-comm . 55) (grace-default . 57) (tcp . 0) (aborted . 40) (idle-peer . 0) (idle-copy . 0)
+      (sync . 0)
+      (multi-shared . 75) (reuse . 0) (dma-arena . 47) (shared-comm . 75)))
+
+  ;;; What happens before the teardown.
+
+  ;; A device memory pool that is over its cap and can't be trimmed while a stream is busy.
+  (def- fill-pool! ((k sym) (st int)) -> bool !ffi
+    (wr! st RtState.cu_pool_cap_bytes 1048576 RtState.cu_pool_bytes 2097152 RtState.cu_pool_len 1)
+    (wr! (addr st RtState.cu_pool 0) CudaPoolEntry.dev_ptr (dev 789) CudaPoolEntry.alloc_bytes 2097152)
+    (if (eq k 'pool-other) (var! (ready (stream other)) 122) (var! (ready (stream target)) -1))
+    (env! "ALIEN_ML_NCCL_TIMEOUT_MS" "6000"))
+
+  ;; An asynchronous copy on the session stream, also when that is the null stream, that the group consumes.
+  (def- start-copy! ((k sym) (st int)) -> bool !ffi
+    (let ((pg (group 0)))
+      (if (eq k 'dma-arena) (wr! pg RtDistGroup.world_size 1 RtDistGroup.p2p_ar_ready 1) t)
+      (if (eq k 'dma-null) (wr! st RtState.cu.stream 0) t)
+      (let ((s (rd st RtState.cu.stream)))
+        (wr! st RtState.cu.async_dma_pending 1 RtState.cu.async_dma_stream s)
+        (var! (ready (small s)) 47))
+      (if (eq k 'dma-arena) t (progn (call "rt_nccl_track_fallback" st pg) t))))
+
+  ;; A launch on user stream 1 that is synchronized, or whose stream is freed and its handle number reused.
+  (def- idle-user! ((k sym) (st int) (ss int)) -> bool !ffi
+    (launch! st 1 0 10 (all-reduce) "nccl")
+    (on! st RtState.cu.cuStreamSynchronize on-idle-sync)
+    (if (eq k 'sync)
+      (expect-wire! st "STREAM_SYNC 1" "")
+      (progn
+        (on! st RtState.cu.cuStreamDestroy_v2 on-drop RtState.cu.cuStreamCreate on-reuse)
+        (expect-wire! st "STREAM_FREE 1" "")
+        (expect-wire! st "STREAM_CREATE 0" " 1")
+        (chk (= (rd ss RtCudaStreamsState.streams 1) (stream last)) "new user stream")
+        (on! st RtState.cu.cuStreamDestroy_v2 on-stream-close)))
+    (expect-wire! st "STREAM_SET 0" ""))
+  (on-call on-stream-close ((s int)) (if (not (= s (stream target))) (inc! early)) (inc! stream_destroys) 0)
+
+  ;; Launches on user streams, by one group or two, before the session goes back to another stream.
+  (def- launches! ((k sym) (ms i64) (st int) (ss int)) -> bool !ffi
+    (let ((reduce! (lambda ((sid i64) (pg i64) (ms i64)) -> bool (launch! st sid pg ms (all-reduce) "nccl"))))
+      (case k
+        (shared-comm
+          (wr! ss RtCudaStreamsState.has_comm_stream 1 RtCudaStreamsState.comm_stream (stream shared))
+          (reduce! -1 0 10)
+          (reduce! -1 1 75))
+        ((shared-user shared-fallback multi-shared)
+          (launch! st 1 0 10 (all-reduce) (if (eq k 'shared-user) "p2p" "nccl"))
+          (reduce! 1 1 75)
+          (if (eq k 'multi-shared) (progn (reduce! 2 1 63) (reduce! 2 0 70) (reduce! 3 0 30)) t))
+        ((multi stuck-user) (reduce! 1 0 (if (eq k 'multi) 42 -2)) (reduce! 2 0 28) (reduce! 3 0 15))
+        (t (launch! st (if (eq k 'default-switch) 0 1) 0 ms (if (eq k 'cap-verb) "NCCL_ALLREDUCE_CAPTURE" (all-reduce))
+                    "nccl"))))
+    (expect-wire! st (if (eq k 'default-switch) "STREAM_SET 2" "STREAM_SET 0") ""))
+
+  (def- before! ((k sym) (ms i64) (st int) (ss int)) -> bool !ffi
+    (let ((pg (group 0)))
+      (case k
+        ((pool-destroy pool-free pool-other) (fill-pool! k st))
+        ((dma-bare dma-pool dma-null dma-arena) (start-copy! k st))
+        (grace-comm
+          (wr! ss RtCudaStreamsState.has_comm_stream 1 RtCudaStreamsState.comm_stream (stream shared))
+          (var! (ready (stream shared)) -4)
+          (call "rt_track_stream" st pg (stream shared))
+          t)
+        (tcp ;; A group without NCCL, next to unrelated work on the shared stream and a copy.
+          (wr! ss RtCudaStreamsState.has_comm_stream 1 RtCudaStreamsState.comm_stream (stream shared))
+          (wr! pg RtDistGroup.is_nccl 0 RtDistGroup.nccl_comm 0 RtDistGroup.nccl_comm_stream 0
+               RtDistGroup.bf16_send_buf 0)
+          (wr! st RtState.cu.async_dma_pending 1 RtState.cu.async_dma_stream (stream up))
+          (var! (ready (stream shared)) 200 g_nccl_comm_stream_active 1 (ready (stream up)) 200))
+        (grace-default
+          (wr! pg RtDistGroup.world_size 1)
+          (var! (ready (stream session)) -4)
+          (wr! (p2p) (RtNcclP2pApi.dev_gen 0) (dev 999))
+          (on! st RtState.cu.cuMemsetD32Async on-gen-reset))
+        ((grace grace-peer) (launch! st 0 0 -3 (all-reduce) "p2p"))
+        (aborted (wr! pg RtDistGroup.aborted 1 RtDistGroup.nccl_comm 0) (var! (ready (stream target)) 40))
+        (idle-peer
+          (wr! (group 1) (RtDistGroup.nccl_ev_done 0) 111 (RtDistGroup.nccl_ev_done_recorded 0) 1)
+          (on! st RtState.cu.cuStreamWaitEvent on-wait)
+          (expect-wire! st "DIST_COMM_WAIT 1 0" "")
+          (on! (p2p) RtNcclP2pApi.cuStreamQuery on-busy-peer))
+        (idle-copy (wr! ss RtCudaStreamsState.h2d_stream (stream other)) (var! (ready (stream other)) 75))
+        ((sync reuse) (idle-user! k st ss))
+        (t (launches! k ms st ss)))))
+
+  ;;; Checks.
+
+  ;; Runs a case and checks the wait, who was aborted, that every stream with a launch was queried, and the release
+  ;; order.
+  (def- check-switched! ((k sym) (ms i64)) -> bool (!ffi !dyn)
+    (let* ((reply (alloc 1024)) (ss (record RtCudaStreamsState)) (pool (in? k '(pool-destroy pool-free pool-other)))
+           (shared (in? k '(shared-user shared-fallback multi-shared shared-comm)))
+           (grace (in? k '(grace grace-peer grace-comm grace-default)))
+           (destroy (not (or (eq k 'pool-free) (in? k '(grace grace-peer grace-default)))))
+           (timeout (or grace (in? k '(pool-destroy pool-free))))
+           (poison (eq k 'stuck-user)) (busy (in? k '(idle-peer idle-copy)))
+           (groups (if (or shared (in? k '(pool-other grace-peer tcp idle-peer))) 2 1))
+           (st (session! (if (in? k '(dma-bare dma-null dma-arena)) 0 ss) reply groups
+                         (if (or shared grace (eq k 'multi)) 100 60) (dev 0))) (pg (group 0))
+           (label (lambda ((what str)) -> str (cat "switched " (str k) ": " what " after " (str (elapsed))
+                                                   " ms, reply " (text-at reply)))))
+      (g! resets 0)
+      (wr! ss (RtCudaStreamsState.stream_used 4) 0) ;; OTHER is a peer stream here, not a user stream.
+      (if (or (not destroy) (eq k 'shared-user))
+        (wr! pg RtDistGroup.p2p_ar_ready 1 RtDistGroup.p2p_max_bytes 4096 RtDistGroup.p2p_cta_stride 4096
+             RtDistGroup.p2p_self_ptr (dev 123))
+        t)
+      (before! k ms st ss)
+      (chk (= (clock) 1000) (label "time passed before the teardown"))
+      (let ((peer (group-snapshot (group 1))))
+        (on! st RtState.cu.cuStreamSynchronize on-count-sync)
+        (wire! st (if destroy "DIST_DESTROY 0" "DIST_P2P_AR_FREE 0"))
+        (env! "ALIEN_ML_NCCL_TIMEOUT_MS" nil)
+        (wr! (p2p) (RtNcclP2pApi.dev_gen 0) 0)
+        (chk (says? (text-at reply) (cond (poison "ERR_SESSION_POISONED") (timeout "ERR_DIST_TIMEOUT") (t "OK 81")))
+             (label "reply"))
+        (chk (fx= (elapsed) ms) (label "wait"))
+        (chk (and (fx= (var early) 0) (fx= (var destroyed_early) 0)) (label "early release"))
+        (chk (fx= (var polls (stream other)) (bit (eq k 'idle-copy))) (label "polls of the peer stream"))
+        (chk (fx= (var g_r6_sync_cnt) 0) (label "blocking synchronization"))
+        (chk (same? peer (group 1) (const RtDistGroup.size)) (label "peer changed"))
+        (chk (= (ld-i64 (ref "&g_rt_teardown_deadline_ms") 0) 0) (label "deadline left"))
+        (chk (fx= (rd pg RtDistGroup.active) (bit (not destroy))) (label "group state"))
+        (chk (fx= (rd st RtState.poisoned) (bit poison)) (label "poison"))
+        (let ((aborts (bit (or timeout poison busy))))
+          (chk (and (fx= (var abort_mask) aborts) (fx= (var g_r6_abort_cnt) aborts)) (label "aborts"))
+          (chk (fx= (var g_r6_destroy_cnt) (bit (and destroy (fx= aborts 0) (not (in? k '(tcp aborted))))))
+               (label "communicators destroyed")))
+        (chk (fx= (var stream_destroys) (bit (and destroy (not poison) (not (eq k 'tcp))))) (label "streams destroyed"))
+        (chk (= (g resets) (bit (eq k 'grace-default))) (label "generation resets"))
+        (chk (fx= (var releases)
+                  (cond ((eq k 'grace-default) 1) ((or poison (not destroy) (eq k 'tcp)) 0) ((eq k 'shared-user) 3)
+                        (t 1)))
+             (label "buffers released"))
+        (check-queries! k st label)
+        (if pool (check-pool! st reply label) t)
+        (release peer))
+      (end-session! st)
+      (release ss reply)))
+
+  (def- check-queries! ((k sym) (st int) (label (fn (str) str))) -> bool (!ffi !dyn)
+    (let ((pending (rd st RtState.cu.async_dma_pending)) (dma (rd st RtState.cu.async_dma_stream)))
+      (if (eq k 'tcp)
+        (chk (and (fx= (var polls (stream shared)) 0) (fx= (var polls (stream up)) 0) (fx= pending 1)
+                  (= dma (stream up))) (funcall label "unrelated work"))
+        (chk (and (fx= pending 0) (= dma 0)) (funcall label "copy still pending")))
+      (if (in? k '(sync reuse))
+        (chk (and (fx= (var polls (stream user1)) (bit (eq k 'sync)))
+                  (fx= (var polls (stream last)) (bit (eq k 'reuse)))) (funcall label "polls of an idle stream"))
+        t)
+      (if (eq k 'idle-peer) (chk (fx= (var polls (stream session)) 1) (funcall label "polls of the session stream")) t)
+      (if (eq k 'stuck-user)
+        (chk (fx> (var polls (stream user1)) 0) (funcall label "stuck stream not polled"))
+        (each (i 0 (fx+ (stream user3) 1))
+          (chk (or (fx= (var launches i) 0) (fx> (var polls i) 0))
+               (funcall label (cat "stream " (str i) " not polled")))))))
+
+  ;; The teardown leaves the pool alone, without a back-off, so the next request trims it.
+  (def- check-pool! ((st int) (reply int) (label (fn (str) str))) -> bool (!ffi !dyn)
+    (chk (and (fx= (rd st RtState.cu_pool_len) 1) (= (rd st RtState.cu_pool_bytes) 2097152)
+              (fx= (rd st RtState.cu_pool_cap_backoff) 0))
+         (funcall label "pool trimmed"))
+    (var! (ready (stream other)) 0)
+    (on! st RtState.cu.cuStreamSynchronize on-sync-ok)
+    (expect-wire! st "PING" "PONG")
+    (chk (and (fx= (rd st RtState.cu_pool_len) 0) (= (rd st RtState.cu_pool_bytes) 0))
+         (funcall label "pool not trimmed later")))
+
+  (def test-switched! () -> bool (!ffi !dyn)
+    (each (i 0 (length (switched-cases))) (let ((c (nth i (switched-cases)))) (check-switched! (car c) (cdr c))))
+    (close-tests!))
+
+  ;;; Lifetimes: private work of a peer, owners from another session, launches that fail after they were queued, and
+  ;;; streams that the group used but can't be asked about.
+
+  (on-call on-failed-launch ((source int) (dest int) (n int) (dtype i64) (op i64) (comm int) (s int))
+    (on-reduce source dest n dtype op comm s)
+    1)
+
+  ;; peer-user, peer-async and peer-channel are work of the peer only; foreign, foreign-channel and foreign-sync belong
+  ;; to another session.
+  (def- lifetime-cases () -> (list sym)
+    '(peer-user peer-async peer-channel foreign foreign-channel foreign-sync partial bad-slot no-fallback-query nested))
+  (def- hostred-channel () -> int !ffi (+ (ref "g_hr") (const RtHrChan.size)))
+
+  (def- lifetime-work! ((k sym) (st int) (ss int)) -> bool !ffi
+    (let ((pg (group 0)) (peer (group 1)))
+      (case k
+        (peer-user (launch! st 4 1 200 (all-reduce) "nccl"))
+        (peer-async (wr! peer RtDistGroup.nccl_last_done_slot_plus1 1) (var! (ready (stream other)) 200))
+        (peer-channel
+          (fill! (hostred-channel) 0 (const RtHrChan.size))
+          (wr! (hostred-channel) RtHrChan.st st RtHrChan.dn (stream other) RtHrChan.state (enum RT_HR_READY))
+          (var! (ready (stream other)) 200))
+        (foreign (wr! pg RtDistGroup.owner ss))
+        (foreign-channel (wr! (ref "g_dma") RtDmaChan.st ss))
+        (foreign-sync
+          (wr! peer RtDistGroup.owner ss RtDistGroup.fallback_streams 2 RtDistGroup.nccl_last_done_slot_plus1 1)
+          (expect-wire! st "STREAM_SYNC 1" "")
+          (chk (fx= (rd peer RtDistGroup.fallback_streams) 2) "sync leaves the foreign group alone"))
+        (partial
+          (expect-wire! st "STREAM_SET 1" "")
+          (on! (nccl) RtNcclApi.ncclAllReduce on-failed-launch)
+          (var! (delay (stream user1)) 42)
+          (let ((reply (wire! st (cat (all-reduce) " 0 " (str (call "rt_make_handle" 1 1)) " "
+                                      (str (call "rt_make_handle" 2 1)) " sum"))))
+            (chk (says? reply "ERR_DIST_NCCL") "failed launch")
+            (chk (and (fx= (rd pg RtDistGroup.aborted) 1) (fx> (var launches (stream user1)) 0))
+                 "failed launch was queued")))
+        (t (launch! st 1 0 90 (all-reduce) "nccl")))
+      (expect-wire! st "STREAM_SET 0" "")
+      (case k
+        (bad-slot (wr! ss (RtCudaStreamsState.stream_used 1) 0))
+        (no-fallback-query (wr! pg RtDistGroup.nccl_comm_stream 0) (on! (p2p) RtNcclP2pApi.cuStreamQuery nil))
+        (t t))))
+
+  ;; nested runs under an outer deadline of 11 ms, which stays.
+  (def- check-lifetime! ((k sym)) -> bool !ffi
+    (let* ((reply (alloc 1024)) (ss (record RtCudaStreamsState)) (st (session! ss reply 2 60 (dev 0))) (pg (group 0))
+           (outer (if (eq k 'nested) 1011 0))
+           (refused (in? k '(foreign foreign-channel))) (poisoned (in? k '(bad-slot no-fallback-query nested)))
+           (synced (eq k 'foreign-sync))
+           (label (lambda ((what str)) -> str (cat "lifetime " (str k) ": " what))))
+      (wr! ss (RtCudaStreamsState.stream_used 4) (bit (eq k 'peer-user)))
+      (lifetime-work! k st ss)
+      (st-i64 (ref "&g_rt_teardown_deadline_ms") 0 outer)
+      (let ((peer (group-snapshot (group 1))))
+        (on! st RtState.cu.cuStreamSynchronize on-count-sync)
+        (wire! st "DIST_DESTROY 0")
+        (chk (says? (text-at reply) (cond (refused "ERR_INVALID_ARG") (poisoned "ERR_SESSION_POISONED") (t "OK 81")))
+             (label (cat "reply " (text-at reply))))
+        (chk (same? peer (group 1) (const RtDistGroup.size)) (label "peer changed"))
+        (release peer))
+      (chk (= (ld-i64 (ref "&g_rt_teardown_deadline_ms") 0) outer) (label "outer deadline"))
+      (chk (and (fx= (rd pg RtDistGroup.active) (bit refused)) (fx= (rd st RtState.poisoned) (bit poisoned)))
+           (label "group or session state"))
+      (chk (and (fx= (var early) 0) (fx= (var destroyed_early) 0) (fx= (var g_r6_sync_cnt) 0))
+           (label "early release or blocking synchronization"))
+      (let ((aborts (bit (not (or refused synced)))))
+        (chk (and (fx= (var abort_mask) aborts) (fx= (var g_r6_abort_cnt) aborts)) (label "aborts")))
+      (chk (and (fx= (var g_r6_destroy_cnt) (bit synced)) (fx= (var releases) (bit (not (or refused poisoned)))))
+           (label "releases"))
+      (chk (fx= (elapsed) (cond ((eq k 'partial) 42) ((eq k 'nested) 11) (t 0))) (label "wait"))
+      (chk (fx= (var polls (stream other)) (bit (in? k '(peer-user peer-async peer-channel))))
+           (label "polls of the peer stream"))
+      (chk (or (not refused) (fx= (var polls (stream target)) 0)) (label "polls of a refused teardown"))
+      (chk (or (not (eq k 'partial)) (and (fx> (var polls (stream user1)) 0)
+                                          (fx= (rd pg RtDistGroup.fallback_streams) 0)))
+                                          (label "queued work is awaited"))
+      (st-i64 (ref "&g_rt_teardown_deadline_ms") 0 0)
+      (wr! (ref "g_dma") RtDmaChan.st 0)
+      (fill! (hostred-channel) 0 (const RtHrChan.size))
+      (end-session! st)
+      (release ss reply)))
+
+  (def test-lifetimes! () -> bool !ffi
+    (each (i 0 (length (lifetime-cases))) (check-lifetime! (nth i (lifetime-cases))))
+    (close-tests!)))

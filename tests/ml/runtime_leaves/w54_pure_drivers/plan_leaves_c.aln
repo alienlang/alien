@@ -1,0 +1,251 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/plan_leaves_c.aln -- The leaves that free and expire the results of a plan:
+;;; warm-up steps, eager runs, view clones and rollback. Models look handles up in a second session with the same slots.
+
+(module w54_pure_drivers.plan_leaves_c
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.plan_slots)
+  (export test-warm-step! test-warm-finish! test-post-capture! test-eager! test-rollback!)
+
+  (def- op-size () -> i64 (const RtPlanOp.size))
+  (def- op ((ops int) (i i64)) -> int (+ ops (fx* i (op-size))))
+  (def- i32-at ((p int) (i i64)) -> i64 !ffi (ffi-read-i32 p (fx* 4 i)))
+  (def- u64-at ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* 8 i)))
+
+  ;; Expiry lists: heads and links of n registers, each -1 or an earlier register.
+  (def- link! ((p int) (j i64)) -> bool !ffi (ffi-write-i32 p (fx* 4 j) (if (and (coin) (fx> j 0)) (pick j) -1)) t)
+
+  ;; Whether the result of a warm operation may move to the arena.
+  (def- arena-op? ((op int)) -> bool !ffi
+    (let ((kind (rd op RtPlanOp.kind)))
+      (if (fx= kind (enum POP_ALLOC))
+        (not (= (rd op RtPlanOp.dims 1) 2))
+        (not (null (member kind (list (enum POP_FILL) (enum POP_EW_UNARY) (enum POP_EW_BINARY) (enum POP_EW_TERNARY)
+                                      (enum POP_CAST)
+                                      (enum POP_COPY_STRIDED) (enum POP_GEMM) (enum POP_BMM) (enum POP_BMM_EX)
+                                      (enum POP_REDUCE_AXIS)
+                                      (enum POP_GEMM_EPI) (enum POP_LT_GEMM))))))))
+
+  ;; Model of one warm step on the scratch want: stores result h of operation i and its arena data, then returns the
+  ;; arena handles that expire here, in list order.
+  (def- warm-step ((rs int) (ops int) (want int) (is-out int) (heads int) (links int) (n i64) (i i64) (h int)
+                   (allocs i64)) -> (list int) !ffi
+    (wr! want (RtPlanCaptureScratch.warm_reg_h i) h)
+    (if (= h 0) nil
+      (let* ((s (call "rt_lookup_handle" rs h))
+             (eligible (and (fx= (ffi-read-u8 is-out i) 0) (fx= (rd want RtPlanCaptureScratch.view_out_src i) 0)
+                            (arena-op? (op ops i))
+                            (fx= allocs 1) (not (= s 0)) (fx= (rd s RtSlot.is_cuda) 1) (fx= (rd s RtSlot.is_external) 0)
+                            (not (= (rd s RtSlot.dev_ptr) 0)) (> (rd s RtSlot.nbytes) 0))))
+        (wr! want (RtPlanCaptureScratch.warm_arena_elig i) (bool->bit eligible))
+        (if eligible
+          (wr! want (RtPlanCaptureScratch.warm_nbytes i) (rd s RtSlot.nbytes)
+               (RtPlanCaptureScratch.warm_numel i) (rd s RtSlot.numel)
+                    (RtPlanCaptureScratch.warm_dtype i) (rd s RtSlot.dtype)))
+        (expired want links (i32-at heads i) n))))
+  (def- expired ((want int) (links int) (j i64) (left i64)) -> (list int) !ffi
+    (if (or (fx< j 0) (fx= left 0)) nil
+      (let* ((h (rd want RtPlanCaptureScratch.warm_reg_h j))
+             (free (and (not (= h 0)) (fx= (rd want RtPlanCaptureScratch.warm_arena_elig j) 1))))
+        (if free (wr! want (RtPlanCaptureScratch.warm_reg_h j) 0))
+        (let ((rest (expired want links (i32-at links j) (fx- left 1)))) (if free (cons h rest) rest)))))
+
+  (def- same-scratch? ((a int) (b int) (n i64)) -> bool !ffi
+    (and (same? (addr a RtPlanCaptureScratch.warm_reg_h 0) (addr b RtPlanCaptureScratch.warm_reg_h 0) (fx* n 8))
+         (same? (addr a RtPlanCaptureScratch.warm_arena_elig 0) (addr b RtPlanCaptureScratch.warm_arena_elig 0) n)
+         (same? (addr a RtPlanCaptureScratch.warm_nbytes 0) (addr b RtPlanCaptureScratch.warm_nbytes 0) (fx* n 8))
+         (same? (addr a RtPlanCaptureScratch.warm_numel 0) (addr b RtPlanCaptureScratch.warm_numel 0) (fx* n 8))
+         (same? (addr a RtPlanCaptureScratch.warm_dtype 0) (addr b RtPlanCaptureScratch.warm_dtype 0) (fx* n 4))))
+
+  (def test-warm-step! ((st int) (rs int)) -> bool !ffi
+    (let* ((size (const RtPlanCaptureScratch.size)) (got (zalloc size)) (want (zalloc size))
+           (ops (zalloc (fx* 16 (op-size)))))
+      (each (_it 0 6000)
+        (let* ((n (fx+ (pick 16) 1)) (i (pick n)) (n4 (fx* n 4)))
+          (with-bufs ((hs 136) (is-out n) (heads n4) (links n4) (meta 40))
+            (let ((epoch (slots! st hs 17)) (frees (zalloc 128)))
+              (slots-copy! rs st)
+              (each (j 0 n)
+                (wr! (op ops j) RtPlanOp.kind (if (coin) (enum POP_ALLOC) (fx+ 1 (pick 60))) (RtPlanOp.dims 1) (pick 3))
+                (ffi-write-u8 is-out j (bool->bit (fx= (pick 5) 0)))
+                (link! heads j)
+                (link! links j)
+                (let* ((view (bool->bit (fx= (pick 5) 0))) (h (if (coin) (rnd) 0)) (eligible (pick 2))
+                       (setup! (lambda ((p int)) -> bool
+                                 (wr! p (RtPlanCaptureScratch.view_out_src j) view (RtPlanCaptureScratch.warm_reg_h j) h
+                                        (RtPlanCaptureScratch.warm_arena_elig j) eligible
+                                        (RtPlanCaptureScratch.warm_nbytes j) 0
+                                        (RtPlanCaptureScratch.warm_numel j) 0 (RtPlanCaptureScratch.warm_dtype j) 0))))
+                  (setup! got)
+                  (setup! want)))
+              (let* ((h (if (fx= (pick 8) 0) 0 (u64-at hs 16))) (allocs (if (fx= (pick 4) 0) (pick 3) 1))
+                     (ops-len (fx* n (op-size)))
+                     (step (lambda ((on i64) (sn i64) (fn i64) (mn i64)) -> int
+                             (call "w10a_c_cg_warm_step" ops on is-out n (slot st 0) sn heads n4 links n4 got size
+                                   frees fn meta mn))))
+                (words! meta (list i n h allocs epoch))
+                (let ((freed (warm-step rs ops want is-out heads links n i h allocs)))
+                  (chk (= (step ops-len (slots-len) 128 40) (length freed)) "cg_warm_step free count")
+                  (chk (words= frees freed) "cg_warm_step free list parity"))
+                (chk (same-scratch? got want n) "cg_warm_step scratch parity")
+                (slots-same! st rs "cg_warm_step epoch stamps")
+                (chk (= (step ops-len (fx- (slots-len) 1) 128 40) -1) "warm_step short slots")
+                (chk (= (step (fx- ops-len 1) (slots-len) 128 40) -1) "warm_step short ops")
+                (chk (= (step ops-len (slots-len) (fx- (fx* n 8) 1) 40) -1) "warm_step short free list")
+                (chk (= (step ops-len (slots-len) 128 39) -1) "warm_step short meta")
+                (words! meta (list (if (coin) -1 n)))
+                (chk (= (step ops-len (slots-len) 128 40) -1) "warm_step hostile i"))
+              (release frees)))))
+      (release got want ops)))
+
+  ;; The nonzero words of p in order, and a run of n words, each of them zero or an odd random word.
+  (def- present ((p int) (i i64) (n i64)) -> (list int) !ffi
+    (if (fx= i n) nil (let ((v (u64-at p i)) (rest (present p (fx+ i 1) n))) (if (= v 0) rest (cons v rest)))))
+  (def- maybe-odd! ((p int) (i i64)) -> bool !ffi (ffi-write-u64 p (fx* 8 i) (if (coin) (u64-or (rnd) 1) 0)) t)
+  (def- all-zero? ((p int) (n i64)) -> bool !ffi (null (present p 0 n)))
+
+  ;; Tells whether an arena pays off and hands back every handle that is still held. in is (n, on, wanted, blocked).
+  (def test-warm-finish! () -> bool !ffi
+    (let* ((size (const RtPlanCaptureScratch.size)) (cs (zalloc size))
+           (handles (addr cs RtPlanCaptureScratch.warm_reg_h 0)))
+      (each (_it 0 600)
+        (let* ((n (pick 64)) (on (pick 2)) (wanted (pick 2)) (blocked (pick 2)))
+          (with-bufs ((in 32) (out 16) (frees 512))
+            (words! in (list n on wanted blocked))
+            (words! out '(-1 -1))
+            (each (i 0 n)
+              (wr! cs (RtPlanCaptureScratch.warm_arena_elig i) (bool->bit (fx= (pick 5) 0)))
+              (maybe-odd! handles i))
+            (let ((held (present handles 0 n))
+                  (eligible (fx>= (ffi-find-byte (addr cs RtPlanCaptureScratch.warm_arena_elig 0) 0 n 1) 0))
+                  (finish (lambda ((sn i64) (inn i64) (on i64) (fn i64)) -> int
+                            (call "w10a_c_cg_warm_finish" cs sn in inn out on frees fn))))
+              (chk (= (finish size 32 16 (fx* n 8)) 1) "warm_finish ok")
+              (chk (words= out (list (bool->bit (and (fx= on 1) eligible (fx= wanted 1) (fx= blocked 0)))
+                                     (length held)))
+                   "cg_warm_finish parity")
+              (chk (words= frees held) "cg_warm_finish free list")
+              (chk (all-zero? handles n) "warm_finish clears")
+              (chk (= (finish (fx- size 1) 32 16 (fx* n 8)) 0) "warm_finish short scratch")
+              (chk (= (finish size 31 16 (fx* n 8)) 0) "warm_finish short input")
+              (chk (= (finish size 32 15 (fx* n 8)) 0) "warm_finish short output")
+              (if (fx> n 0) (chk (= (finish size 32 16 (fx- (fx* n 8) 1)) 0) "warm_finish short free list"))
+              (words! in (list (if (coin) -1 16385)))
+              (chk (= (finish size 32 16 512) 0) "warm_finish hostile n")))))
+      (release cs)))
+
+  (def test-post-capture! () -> bool !ffi
+    (let ((a (record RtCompiledPlan)) (b (record RtCompiledPlan)))
+      (each (_it 0 4000)
+        (let* ((n (pick 64)) (add (pick 2)) (binds (rnd)) (captures (rnd)) (bound (addr a RtCompiledPlan.cg_in_bound 0))
+               (setup! (lambda ((p int)) -> bool
+                         (wr! p RtCompiledPlan.cg_n_in n RtCompiledPlan.cg_binds binds
+                              RtCompiledPlan.cg_bind_captures captures
+                                RtCompiledPlan.cg_bind_pending 1))))
+          (setup! a)
+          (setup! b)
+          (each (i 0 64) (ffi-write-u8 bound i (bool->bit (fx= (pick 40) 0))))
+          (copy! (addr b RtCompiledPlan.cg_in_bound 0) bound 64)
+          (chk (= (call "w10a_c_cg_post_capture_bind" a (plan-len) add) 1) "post_capture_bind ok")
+          (wr! b RtCompiledPlan.cg_binds (u64+ binds (if (fx>= (ffi-find-byte bound 0 n 1) 0) 1 0))
+                 RtCompiledPlan.cg_bind_captures (u64+ captures add) RtCompiledPlan.cg_bind_pending 0)
+          (chk (same? a b (plan-len)) "cg_post_capture_bind parity")
+          (wr! a RtCompiledPlan.cg_n_in (if (coin) -1 4097))
+          (chk (= (call "w10a_c_cg_post_capture_bind" a (plan-len) add) 0) "post_capture hostile count")
+          (chk (= (call "w10a_c_cg_post_capture_bind" a (fx- (plan-len) 1) add) 0) "post_capture short plan")))
+      (release a b)))
+
+  ;;; Eager runs.
+
+  ;; Output registers whose view shares an external tensor and so needs a clone.
+  (def- clones ((rs int) (ops int) (outs int) (hs int) (i i64) (no i64)) -> (list i64) !ffi
+    (if (fx= i no) nil
+      (let* ((r (i32-at outs i)) (h (u64-at hs r)) (s (if (= h 0) 0 (call "rt_lookup_handle" rs h)))
+             (clone (and (not (= s 0)) (fx= (rd s RtSlot.is_external) 1)
+                         (fx= (rd (op ops r) RtPlanOp.kind) (enum POP_VIEW))))
+             (rest (clones rs ops outs hs (fx+ i 1) no)))
+        (if clone (cons r rest) rest))))
+  (def- i32s= ((p int) (vs (list i64))) -> bool !ffi
+    (or (null vs) (and (fx= (ffi-read-i32 p 0) (car vs)) (i32s= (+ p 4) (cdr vs)))))
+
+  ;; Handles in regs that expire after register i or later, which are cleared.
+  (def- expire-from ((regs int) (heads int) (links int) (i i64) (n i64)) -> (list int) !ffi
+    (if (fx= i n) nil (let ((here (expire-list regs links (i32-at heads i))))
+                           (append here (expire-from regs heads links (fx+ i 1) n)))))
+  (def- expire-list ((regs int) (links int) (j i64)) -> (list int) !ffi
+    (if (fx< j 0) nil
+      (let ((h (u64-at regs j)))
+        (ffi-write-u64 regs (fx* 8 j) 0)
+        (let ((rest (expire-list regs links (i32-at links j)))) (if (= h 0) rest (cons h rest))))))
+
+  (def test-eager! ((st int) (rs int)) -> bool !ffi
+    (let ((ops (zalloc (fx* 32 (op-size)))) (ps (record RtPlanScratch)))
+      (each (_it 0 4000)
+        (let* ((n (fx+ (pick 32) 1)) (no (pick (fx+ n 1))) (n4 (fx* n 4)))
+          (with-bufs ((hs 256) (outs (fx* 4 no)) (heads n4) (links n4) (cloned (fx* 4 no)) (regs (fx* 8 n)))
+            (let ((epoch (slots! st hs 32)))
+              (slots-copy! rs st)
+              (each (i 0 n)
+                (wr! (op ops i) RtPlanOp.kind (if (coin) (enum POP_VIEW) (enum POP_EW_BINARY)))
+                (link! heads i)
+                (link! links i))
+              (each (i 0 no) (ffi-write-i32 outs (fx* 4 i) (fxmod (fx+ (pick 7) i) n)))
+              (check-clones! st rs ops outs hs cloned n no epoch)
+              (check-expiry! ps heads links outs regs n no)))))
+      (release ops ps)))
+
+  (def- check-clones! ((st int) (rs int) (ops int) (outs int) (hs int) (cloned int) (n i64) (no i64) (epoch int)) ->
+        bool !ffi
+    (let ((want (clones rs ops outs hs 0 no))
+          (views (lambda ((hn i64) (sn i64) (shape int) (ep int)) -> int
+                   (call "w10a_c_eager_view_clones" ops (fx* n (op-size)) outs (fx* no 4) hs hn (slot st 0) sn cloned
+                         (fx* no 4) shape ep))))
+      (chk (= (views (fx* n 8) (slots-len) (pair64 n no) epoch) (length want)) "eager_view_clones count")
+      (chk (i32s= cloned want) "eager_view_clones parity")
+      (slots-same! st rs "eager_view_clones epoch stamps")
+      (chk (= (views (fx* n 8) (fx- (slots-len) 1) (pair64 n no) 1) -1) "view_clones short slots")
+      (chk (= (views (fx- (fx* n 8) 1) (slots-len) (pair64 n no) 1) -1) "view_clones short handles")
+      (chk (= (views (fx* n 8) (slots-len) -9223372036854775808 1) -1) "view_clones hostile shape")))
+
+  ;; regs is the model of the registers in ps.
+  (def- check-expiry! ((ps int) (heads int) (links int) (outs int) (regs int) (n i64) (no i64)) -> bool !ffi
+    (let* ((cuda (pick 2)) (n4 (fx* n 4)) (size (const RtPlanScratch.size)) (held (addr ps RtPlanScratch.run_reg_h 0))
+           (expire (lambda ((hn i64) (on i64) (sn i64) (shape int) (mode i64)) -> int
+                     (call "w10a_c_eager_cuda_expire" heads hn links n4 outs on ps sn shape mode))))
+      (each (i 0 n) (ffi-write-u64 regs (fx* 8 i) (if (fx= (pick 3) 0) 0 (rnd))))
+      (copy! held regs (fx* 8 n))
+      (let ((frees (if (fx= cuda 1) (expire-from regs heads links 0 n) nil)))
+        (chk (= (expire n4 (fx* no 4) size (pair64 n no) cuda) (length frees)) "eager_cuda_expire count")
+        (chk (words= (addr ps RtPlanScratch.run_free_regs 0) frees) "eager_cuda_expire free list")
+        (chk (same? held regs (fx* 8 n)) "eager_cuda_expire registers"))
+      (each (i 0 no)
+        (chk (= (rd ps RtPlanScratch.run_out_hs i) (u64-at regs (i32-at outs i))) "eager_cuda_expire outputs"))
+      (if (fx> no 0)
+        (progn
+          (each (i 0 n) (ffi-write-u64 regs (fx* 8 i) 77))
+          (copy! held regs (fx* 8 n))
+          (ffi-write-i32 outs (fx* 4 (fx- no 1)) (if (coin) n -1))
+          (chk (= (expire n4 (fx* no 4) size (pair64 n no) 1) -1) "eager_cuda_expire bad output")
+          (chk (same? held regs (fx* 8 n)) "eager_cuda_expire rejects before mutating")))
+      (chk (= (expire (fx- n4 1) 0 size (pair64 n 0) 1) -1) "expire short heads")
+      (chk (= (expire n4 0 (fx- (const RtPlanScratch.create_hdr) 1) (pair64 n 0) 1) -1) "expire short scratch")
+      (chk (= (expire n4 0 size 9223372036854775807 1) -1) "expire hostile shape")))
+
+  ;; Bit 0 of the action retries eagerly, bit 1 drops the plan.
+  (def test-rollback! () -> bool !ffi
+    (let* ((ps (record RtPlanScratch)) (size (const RtPlanScratch.size)) (held (addr ps RtPlanScratch.run_reg_h 0)))
+      (each (_it 0 2000)
+        (let* ((n (pick 64)) (flags (pick 32)) (flag? (lambda ((bit i64)) -> bool (not (fx= (fxand flags bit) 0)))))
+          (each (i 0 n) (maybe-odd! held i))
+          (let ((want (present held 0 n)) (retry (and (flag? 1) (not (or (flag? 2) (flag? 4) (flag? 8) (flag? 16)))))
+                (drop (or (flag? 2) (flag? 4))))
+            (chk (= (call "w10a_c_rollback_collect" ps size n flags)
+                    (fx+ (fx* 16 (length want)) (fx+ (bool->bit retry) (if drop 2 0))))
+                 "rollback_collect result")
+            (chk (words= (addr ps RtPlanScratch.run_free_regs 0) want) "rollback_collect parity")
+            (chk (all-zero? held n) "rollback clears"))))
+      (chk (= (call "w10a_c_rollback_collect" ps size -1 1) -1) "rollback negative count")
+      (chk (= (call "w10a_c_rollback_collect" ps size 16385 1) -1) "rollback hostile count")
+      (chk (= (call "w10a_c_rollback_collect" ps (fx- (const RtPlanScratch.create_hdr) 1) 0 1) -1)
+           "rollback short scratch")
+      (chk (= (call "w10a_c_rollback_collect" ps -1 0 1) -1) "rollback negative length")
+      (release ps))))

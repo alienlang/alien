@@ -1,0 +1,180 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_isolation.aln -- DIST_DESTROY and DIST_P2P_AR_FREE on the wire
+;;; while one of two groups has work: a teardown waits for its own streams and those its buffers share, within its own
+;;; budget (60 ms for a destroy, 100 ms to free the arena), and leaves the peer group alone.
+
+(module w54_pure_drivers.teardown_isolation
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (export test-isolation!)
+
+  ;; Cases that free the arena, then those that destroy the group. shared-tail and the next two work on a stream of the
+  ;; arena that a peer also uses.
+  (def- free-cases () -> (list sym) '(independent shared-tail last-other abort-free alias event-overlap))
+  (def- destroy-cases () -> (list sym)
+    '(abort-destroy override copy-stuck copy-ok copy-after-abort never-idle capture no-query dma-stuck dma-ok
+                    shared-stuck shared-handle
+      capture-query already-aborted barrier-ok barrier-skipped))
+  (def- in? ((k sym) (ks (list sym))) -> bool (not (null (member k ks))))
+
+  (on-call on-capturing ((_s int) (status int)) (st-i32 status 0 1) 0)
+  (on-call on-destroy-stream ((s int)) (if (not (= s (stream target))) (inc! early)) (inc! stream_destroys) 0)
+  (on-call on-readback ((dest int) (_source int) (n int)) (fill! dest 0 (small n)) 0)
+  ;; The generation reset comes right after the barrier, at 45 ms, and takes 7 ms.
+  (on-call on-barrier-reset ((p int) (v i64) (n int) (s int))
+    (chk (and (= p (dev 999)) (fx= v 0) (= n 1) (= s (stream session)) (= (clock) 1045))
+         "generation reset after the barrier")
+    (var! (ready (stream session)) 52)
+    0)
+
+  (def- open! ((k sym) (ss int) (reply int)) -> int !ffi
+    (let ((st (record RtState RtState.streams_state ss RtState.shm_resp_capture 1 RtState.shm_base reply
+                      RtState.shm_resp_cap 1023
+                              RtState.is_cuda 1 RtState.cu.loaded 1 RtState.cu.stream (stream session)
+                              RtState.cu.capture_stuck (if (eq k 'capture) 1 0))))
+      (st-u64 (ref "&g_wire_st") 0 st)
+      (st-u64 (ref "&g_rt_reg_owner") 0 st)
+      (on! st RtState.cu.cuStreamSynchronize on-slow-sync RtState.cu.cuMemFree_v2 on-free
+           RtState.cu.cuStreamDestroy_v2 on-destroy-stream)
+      (if (eq k 'capture-query) (on! st RtState.cu.cuStreamIsCapturing on-capturing) t)
+      (wr! (nccl) RtNcclApi.loaded 1)
+      (on! (nccl) RtNcclApi.ncclCommDestroy on-destroy)
+      (wr! (p2p) RtNcclP2pApi.tried 1 RtNcclP2pApi.cu_tried 1)
+      (on! (p2p) RtNcclP2pApi.ncclCommAbort on-abort RtNcclP2pApi.cuStreamQuery on-query)
+      (if (eq k 'no-query) (on! (p2p) RtNcclP2pApi.cuStreamQuery nil) t)
+      (wr! ss RtCudaStreamsState.has_comm_stream 1 RtCudaStreamsState.comm_stream (stream shared))
+      (lane! ss 0 (stream lane))
+      st))
+  (def- lane! ((ss int) (i i64) (s i64)) -> bool !ffi (st-u64 (addr ss RtCudaStreamsState.lanes i) 0 s))
+  (def- track! ((st int) (g i64) (s i64)) -> bool !ffi (call "rt_track_stream" st (group g) s) t)
+
+  ;; Work that is running when the request comes, and which bookkeeping knows about it.
+  (def- work! ((k sym) (st int) (ss int)) -> bool !ffi
+    (let ((pg (group 0)))
+      (case k
+        (independent (var! (ready (stream other)) 75))
+        (event-overlap
+          (chk (call "rt_nccl_slot_track_stream" (group 1) 0 (stream lane) t 0 0 0) "track the peer's event")
+          (var! (ready (stream lane)) 75))
+        (shared-stuck
+          (wr! pg RtDistGroup.nccl_comm_stream 0 RtDistGroup.bf16_send_buf 0)
+          (var! (ready (stream shared)) -2 g_nccl_comm_stream_active 1))
+        (shared-handle (wr! pg RtDistGroup.nccl_comm_stream (stream other)) (var! (ready (stream other)) 50))
+        (already-aborted (wr! pg RtDistGroup.aborted 1 RtDistGroup.nccl_comm 0))
+        (dma-stuck (wr! pg RtDistGroup.bf16_send_buf 0) (dma! st (stream last)) (var! (ready (stream last)) 180))
+        (dma-ok (dma! st (stream last)) (var! (ready (stream last)) 48) (track! st 0 (stream last)))
+        ((barrier-ok barrier-skipped)
+          (wr! pg RtDistGroup.world_size 2)
+          (on! (nccl) RtNcclApi.ncclAllGather on-barrier)
+          (on! st RtState.cu.cuMemcpyDtoH_v2 on-readback RtState.cu.cuMemAlloc_v2 on-alloc
+               RtState.cu.cuMemcpyHtoDAsync_v2 on-upload)
+          (if (eq k 'barrier-ok)
+            (progn ;; 35 ms leave 25 for the barrier (10) and the generation reset (7).
+              (track! st 0 (stream shared))
+              (track! st 1 (stream shared))
+              (var! (ready (stream shared)) 35)
+              (wr! (p2p) (RtNcclP2pApi.dev_gen 0) (dev 999))
+              (on! st RtState.cu.cuMemsetD32Async on-barrier-reset))
+            t))
+        (shared-tail (track! st 0 (stream shared)) (lane! ss 1 (stream shared)) (var! (ready (stream shared)) 75))
+        (last-other
+          (wr! pg RtDistGroup.p2p_has_last_stream 1 RtDistGroup.p2p_last_stream (stream other))
+          (var! (ready (stream other)) 75))
+        (alias (lane! ss 0 (stream other)) (var! (ready (stream other)) 75))
+        ((copy-stuck copy-ok copy-after-abort)
+          (wr! ss RtCudaStreamsState.h2d_stream (stream up) RtCudaStreamsState.d2h_stream (stream down))
+          (dma! st (stream down))
+          (var! (ready (stream up)) 40 (ready (stream down)) (if (eq k 'copy-ok) 55 180))
+          (if (eq k 'copy-ok) (var! (ready (stream lane)) 15) t)
+          (track! st 0 (stream up))
+          (track! st 0 (stream down)))
+        (t t))
+      (if (in? k '(abort-free abort-destroy override barrier-skipped copy-after-abort))
+          (var! (ready (stream target)) -1) t)
+      (if (eq k 'never-idle) (var! (ready (stream target)) -2) t)
+      (if (in? k '(override never-idle)) (env! "ALIEN_ML_NCCL_TIMEOUT_MS" "6000") t)))
+  (def- dma! ((st int) (s i64)) -> bool !ffi (wr! st RtState.cu.async_dma_stream s RtState.cu.async_dma_pending 1))
+
+  ;; Virtual ms that the teardown takes, or nil if only the budget bounds it. An abort comes after half of the budget.
+  (def- expected-ms ((k sym) (cap i64)) -> (? i64)
+    (cond ((in? k '(independent dma-stuck shared-stuck)) 0) ((eq k 'dma-ok) 48) ((eq k 'barrier-ok) 52)
+          ((eq k 'copy-ok) 55)
+          ((in? k '(copy-stuck copy-after-abort)) cap) ((in? k '(shared-tail last-other alias event-overlap)) 75)
+          ((eq k 'shared-handle) 50)
+          ((in? k '(abort-free abort-destroy override barrier-skipped)) (fx/ cap 2)) (t nil)))
+
+  (def- bit ((b bool)) -> i64 (if b 1 0))
+
+  ;; Runs one case and checks the reply, the budget, who was aborted, destroyed and closed, and what was released and
+  ;; when.
+  (def- check-case! ((k sym) (destroy bool)) -> bool (!ffi !dyn)
+    (reset-script!)
+    (clock! 0)
+    (let* ((reply (zalloc 1024)) (ss (record RtCudaStreamsState)) (st (open! k ss reply)) (pg (group 0))
+           (cap (if destroy 60 100))
+           (arena (or (not destroy) (in? k '(abort-destroy copy-after-abort barrier-ok barrier-skipped))))
+           (poison (in? k '(copy-stuck never-idle copy-after-abort no-query)))
+           (unrelated (in? k '(dma-stuck shared-stuck)))
+           (timeout (in? k '(abort-free abort-destroy override barrier-skipped)))
+           (capture (in? k '(capture capture-query)))
+           (groups (if (in? k '(abort-destroy override)) 1 2)) (closed (and destroy (not capture)))
+           (aborts (or timeout poison unrelated))
+           (closes (ref "g_dist_close_gen")) (generation (ld-u64 closes 0))
+           (label (lambda ((what str)) -> str (cat "isolation " (str k) ": " what " after " (str (elapsed))
+                                                   " ms, reply " (text-at reply)))))
+      (fill! (group 1) 0 (const RtDistGroup.size))
+      (group! 0 st 1 cap)
+      (if (fx= groups 2) (group! 1 st 1 5000) t)
+      (var! g_nccl_comm_stream_active groups)
+      (wr! pg RtDistGroup.p2p_ar_ready (bit arena) RtDistGroup.p2p_self_ptr (if arena (dev 123) 0)
+           RtDistGroup.bf16_send_buf (dev 456))
+      (work! k st ss)
+      (let ((peer (group-snapshot (group 1))))
+        (clock! 1000)
+        (request! st (cat "V1 73 " (if destroy "DIST_DESTROY" "DIST_P2P_AR_FREE") " 0"))
+        (env! "ALIEN_ML_NCCL_TIMEOUT_MS" nil)
+        (chk (says? (text-at reply) (cond (poison "ERR_SESSION_POISONED") (timeout "ERR_DIST_TIMEOUT")
+                                          (capture "ERR_CAPTURE") (t "OK 73"))) (label "reply"))
+        (chk (= (ld-i64 (ref "&g_rt_teardown_deadline_ms") 0) 0) (label "deadline left"))
+        (chk (same? peer (group 1) (const RtDistGroup.size)) (label "peer changed"))
+        (chk (and (fx<= (elapsed) cap) (fx= (var g_r6_sync_cnt) 0)) (label "over budget"))
+        (chk (fx= (var early) 0) (label "early release"))
+        (chk (fx= (rd pg RtDistGroup.active) (bit (not closed))) (label "group state"))
+        (chk (= (ld-u64 closes 0) (+ generation (bit closed))) (label "close generation"))
+        (chk (fx= (rd st RtState.poisoned) (bit poison)) (label "poison"))
+        (chk (and (fx= (var abort_mask) (bit aborts)) (fx= (var g_r6_abort_cnt) (bit aborts))) (label "aborts"))
+        (chk (fx= (var g_r6_destroy_cnt) (bit (and closed (not aborts) (not (eq k 'already-aborted)))))
+             (label "communicators destroyed"))
+        (chk (fx= (rd pg RtDistGroup.p2p_ar_ready) 0) (label "arena left"))
+        (chk (fx= (var stream_destroys) (bit (and closed (not poison) (not (in? k '(shared-handle shared-stuck))))))
+             (label "streams destroyed"))
+        (chk (fx= (var releases)
+                  (if (or poison unrelated) 0 (fx- (fx+ (bit arena) (fx+ (bit closed) (bit (eq k 'barrier-ok))))
+                                                   (bit (eq k 'barrier-skipped)))))
+             (label "buffers released"))
+        (chk (fx= (var g_nccl_comm_stream_active) (fx- groups (bit closed))) (label "active streams"))
+        (chk (or (null (expected-ms k cap)) (fx= (elapsed) (or (expected-ms k cap) 0))) (label "wait"))
+        (check-polls! k st label)
+        (release peer))
+      (wr! (p2p) (RtNcclP2pApi.dev_gen 0) 0)
+      (clock! 0)
+      (end-session! st)
+      (release ss reply)))
+
+  ;; Streams that were or were not queried, and the state of an asynchronous copy.
+  (def- check-polls! ((k sym) (st int) (label (fn (str) str))) -> bool (!ffi !dyn)
+    (let ((pending (rd st RtState.cu.async_dma_pending)) (dma (rd st RtState.cu.async_dma_stream)))
+      (chk (or (not (eq k 'independent)) (fx= (var polls (stream other)) 0)) (funcall label "peer stream polled"))
+      (chk (or (not (in? k '(dma-ok copy-ok))) (and (fx= pending 0) (= dma 0))) (funcall label "copy still pending"))
+      (chk (or (not (in? k '(dma-stuck copy-stuck copy-after-abort))) (fx= pending 1)) (funcall label "copy forgotten"))
+      (chk (or (not (eq k 'dma-stuck)) (fx= (var polls (stream last)) 1)) (funcall label "polls of the copy"))
+      (chk (or (not (eq k 'shared-stuck)) (fx= (var polls (stream shared)) 1))
+           (funcall label "polls of the shared stream"))
+      (chk (or (not (eq k 'copy-ok)) (fx> (var polls (stream lane)) 0)) (funcall label "lane not polled"))
+      (chk (or (not (in? k '(capture capture-query)))
+               (and (fx= (var polls (stream target)) 0) (fx= (var polls (stream shared)) 0)))
+           (funcall label "polls during a capture"))))
+
+  (def test-isolation! () -> bool (!ffi !dyn)
+    (each (i 0 (length (free-cases))) (check-case! (nth i (free-cases)) nil))
+    (each (i 0 (length (destroy-cases))) (check-case! (nth i (destroy-cases)) t))
+    (close-tests!)))
