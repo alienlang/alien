@@ -963,25 +963,27 @@
   (and (equal (str (xa-air-inst-op ins)) "v.broadcast") (xa-s3-v256-air-ty-p (xa-air-v-param-type (car (xa-air-inst-dsts ins))))
        (let ((tag (xa-air-v-op-tag (nth 1 (xa-air-inst-args ins))))) (or (eq tag 'imm-i) (eq tag 'imm-f)))))
 
-;; Take the constant splats out of instruction list `is`; returns `(rest consts aliases)`, where `consts` maps a splat's
-;; operands to its instruction and `aliases` maps a repeated splat to the first one.
-(def- xa-y-take (is keep cs al)
-  (if (null is) (list (reverse keep) cs al)
+;; Take the constant splats out of instruction list `is`; returns `(rest consts aliases order)`, where `consts` maps a
+;; splat's operands to its instruction, `aliases` maps a repeated splat to the first one, and `order` lists the first
+;; splats, last one first. Emit from `order`: a walk of `consts` follows the per-process hash seed.
+(def- xa-y-take (is keep cs al ord)
+  (if (null is) (list (reverse keep) cs al ord)
     (let ((ins (car is)))
-      (if (not (xa-y-const-p ins)) (xa-y-take (cdr is) (cons ins keep) cs al)
+      (if (not (xa-y-const-p ins)) (xa-y-take (cdr is) (cons ins keep) cs al ord)
         (let* ((k (format-sexp (xa-air-inst-args ins))) (old (get cs k)))
-          (if (null old) (xa-y-take (cdr is) keep (put cs k ins) al)
+          (if (null old) (xa-y-take (cdr is) keep (put cs k ins) al (cons ins ord))
             (xa-y-take (cdr is) keep cs
-              (put al (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) (xa-air-v-dst-name (car (xa-air-inst-dsts old)))))))))))
+              (put al (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) (xa-air-v-dst-name (car (xa-air-inst-dsts old)))) ord)))))))
 
 ;; `blk` with instruction list `is`.
 (def- xa-y-blk-with (blk is)
   (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-list-to-vec is) (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
-;; Strip the loop blocks `ls`; returns `(blocks consts aliases)`.
-(def- xa-y-strip (bs ls cs al)
-  (if (null ls) (list bs cs al)
-    (let* ((blk (vec-ref bs (car ls))) (r (xa-y-take (xa-be-x64-vec-to-list (xa-air-blk-insts blk)) nil cs al)))
-      (xa-y-strip (if (and (eq (nth 1 r) cs) (eq (nth 2 r) al)) bs (put bs (car ls) (xa-y-blk-with blk (nth 0 r)))) (cdr ls) (nth 1 r) (nth 2 r)))))
+;; Strip the loop blocks `ls`; returns `(blocks aliases order)` with the values of `xa-y-take`.
+(def- xa-y-strip (bs ls cs al ord)
+  (if (null ls) (list bs al ord)
+    (let* ((blk (vec-ref bs (car ls))) (r (xa-y-take (xa-be-x64-vec-to-list (xa-air-blk-insts blk)) nil cs al ord)))
+      (xa-y-strip (if (and (eq (nth 1 r) cs) (eq (nth 2 r) al)) bs (put bs (car ls) (xa-y-blk-with blk (nth 0 r)))) (cdr ls)
+        (nth 1 r) (nth 2 r) (nth 3 r)))))
 
 ;; Rename variables by `al` in operand list `as` (block references through the frame stack `stk`).
 (def- xa-y-ren (as al acc stk)
@@ -1030,17 +1032,18 @@
             ((let ((x (xa-air-v-inst-at is i))) (or (xa-y-callee x) (equal (str (xa-air-inst-op x)) "v.zeroupper"))) t)
             (t (xa-y-clobber-p bs ls (fx+ i 1)))))))
 
-;; Blocks after moving the constant splats of one loop to its entry edge, or nil when no loop with a single entry has any.
-;; `un` = the unproven block set: a header in it holds no 256-bit code. A loop that clobbers upper halves keeps its splats.
+;; Blocks after moving the constant splats of one loop to its entry edge in program order, or nil when no loop with a
+;; single entry has any. `un` = the unproven block set: a header in it holds no 256-bit code. A loop that clobbers upper
+;; halves keeps its splats.
 (def- xa-y-hoist-blks (bs h pm un)
   (if (fx>= h (vec-len bs)) nil
     (let* ((ps (get pm h)) (ls (xa-y-latches ps h nil))
            (lp (if (or (null ls) (fx= h 0) (xa-sb-get-val h un)) nil (xa-y-loop-set ls pm (put (map) h t))))
            (outs (if (null lp) nil (xa-y-part ps lp nil nil)))
-           (r (if (and (pairp outs) (null (cdr outs)) (not (xa-y-clobber-p bs (map-keys lp) 0))) (xa-y-strip bs (map-keys lp) (map) (map)) nil)))
-      (if (or (null r) (fx= (map-len (nth 1 r)) 0)) (xa-y-hoist-blks bs (fx+ h 1) pm un)
-        (let ((b1 (if (fx= (map-len (nth 2 r)) 0) (nth 0 r) (xa-y-ren-blks (nth 0 r) 0 (nth 2 r)))))
-          (xa-y-place b1 (car outs) h (map-fold (lambda (acc _k v) (cons v acc)) nil (nth 1 r))))))))
+           (r (if (and (pairp outs) (null (cdr outs)) (not (xa-y-clobber-p bs (map-keys lp) 0))) (xa-y-strip bs (map-keys lp) (map) (map) nil) nil)))
+      (if (or (null r) (null (nth 2 r))) (xa-y-hoist-blks bs (fx+ h 1) pm un)
+        (let ((b1 (if (fx= (map-len (nth 1 r)) 0) (nth 0 r) (xa-y-ren-blks (nth 0 r) 0 (nth 1 r)))))
+          (xa-y-place b1 (car outs) h (reverse (nth 2 r))))))))
 
 ;; Move constant splats out of every loop of `fn`, innermost to outermost, at most `n` steps.
 (def- xa-y-hoist (fn n)
