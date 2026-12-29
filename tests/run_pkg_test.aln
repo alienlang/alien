@@ -94,7 +94,7 @@
 ;;;   bmp_checked Lean-verified Windows/OS2 BMP + RLE4/RLE8 anti-CVE codec conformance across
 ;;;         -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   sql   sql relational engine suite (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64),
-;;;         a zero-caps -O2 compile check of sql, and the compound/aggregate DoS guard
+;;;         a zero-caps compile check of sql, and the compound/aggregate DoS guard
 ;;;         (tests/stdlib/data/sql_dos_time.aln: 500-term UNION and UNION ALL/UNION, UNION ALL/EXCEPT alternations each
 ;;;         < 2.5 s, 16k aggregate calls rejected < 1 s).
 ;;;   toml  toml pure TOML v1.0.0 parser and canonical serializer suite (--strict-types --caps none), zero-caps
@@ -3463,14 +3463,22 @@
             (run-marker-check repo-dir "pdf_r68 500k shown strings, VmHWM growth <= 24 MiB, aarch64 -O2 (qemu-aarch64)"
               (list qemu bin "--gc-size" "4194304" "--call" "mem-chunks-rss") nil "PDF_R68_RSS_OK chunks")))))))
 
-;; Compiles each listed lib module with --caps none --strict-types -O2.
+;; Modules that run-pdf-compiles still builds at -O2, because the -O2 suites of their section reach none of their
+;; functions (crypto_slhdsa*) or almost none (the pdf facade).
+(def- o2-build-mods () -> (list str)
+  (list "pdf" "crypto_slhdsa_hash" "crypto_slhdsa_internal" "crypto_slhdsa"))
+
+;; Checks every export of each listed lib module with --caps none --strict-types --check-only, which also compiles it at
+;; -O1. The section's suites build what they reach at -O2; only o2-build-mods get their own -O2 --bin build here.
 (def run-pdf-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs-ro)
   (if (null mods) tally
-    (run-pdf-compiles repo-dir alien tmp-dir (cdr mods)
-      (run-marker-check repo-dir (cat (car mods) " compiles with --caps none --strict-types -O2")
-        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path (car mods)) "--bin"
-              (sh/path-join tmp-dir (cat (car mods) "_core")))
-        nil nil tally))))
+    (let* ((name (car mods))
+           (o2 (member name (o2-build-mods)))
+           (mode (if o2 (list "-O2" "--bin" (sh/path-join tmp-dir (cat name "_core"))) (list "--check-only"))))
+      (run-pdf-compiles repo-dir alien tmp-dir (cdr mods)
+        (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types " (if o2 "-O2" "--check-only"))
+          (append (list alien "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" (lib-mod-path name)) mode)
+          nil nil tally)))))
 
 ;; The fuzzers of tests/stdlib/formats/pdf_hostile_test.aln at -O2 and -O2 GC64K on one shared binary:
 ;; 4,000 mutated files and 1,000 random writer programs.
