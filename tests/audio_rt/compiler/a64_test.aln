@@ -19,10 +19,11 @@
 (import audio_rt.a64_buf :as buf)
 (import audio_rt.a64_regalloc :as ra)
 (import audio_rt.a64_audit :as au)
+(import audio_rt.a64_dec :as dec)
 (import audio_rt.manifest :as man)
 (import audio_rt_test_helpers :only (first-fail u32-at))
 (import audio_rt_lower_helpers :only (must-lower))
-(import compiler.check_helpers :only (bool-cases fields= must-ok))
+(import compiler.check_helpers :only (bool-cases check-cases fields= must-ok))
 
 ;; Count exported text symbols in `syms`.
 (def- count-exp ((syms (list oe/ObjSym)) (acc i64)) -> i64
@@ -105,14 +106,14 @@
     (and (res/err-p (ea/emit-a64-elf pu)) (res/err-p (ea/emit-a64-macho pu (om/PLAT-MACOS)))
          (elf-ok p-fit) (res/err-p (ea/emit-a64-elf p-big)))))
 
-;; Build `n`-deep right-nested fused scalar `XSelect(XFCmp(...))` chain (regression for Sol HIGH select-depth).
+;; Build an n-deep right-nested fused scalar select chain to exercise evaluation depth.
 (def- mk-deep-select ((n i64)) -> ir/Expr
   (if (fx<= n 0)
     (ir/XF32 0)
     (ir/XSelect (ir/TF32) (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) (ir/XF32 0)) (ir/XF32 1065353216)
                 (mk-deep-select (fx- n 1)))))
 
-;; Build `n`-deep `IAdd(..., IConst 1)` chain (regression for Sol MEDIUM O(N) constant-peeling).
+;; Build an n-deep IAdd chain to exercise constant peeling.
 (def- mk-deep-iadd ((n i64)) -> ir/IExpr
   (if (fx<= n 0) (ir/IVar "i") (ir/IAdd (mk-deep-iadd (fx- n 1)) (ir/IConst 1))))
 
@@ -314,7 +315,7 @@
          (p-m4 (prog0 "adsp_m4_key" 16 (list (st-reg "buf" (ir/EF32) 16 "n0")) (fstep "n0" 0 m4-body)))
          (m4-ok (and (not (equal k-ab k-ba)) (null (map-get pr-m k-i)) (equal (map-get pr-m k-i0) 11)
                      (elf-audit-ok p-m4)))
-         ;; Twenty nested SIfs must lower in O(1) stack on Wasm32 without tail calls.
+         ;; Twenty nested SIfs must emit an AArch64 ELF object with a clean audit.
          (deep-sif-ok (elf-audit-ok
                         (prog1 "adsp_deep_sif" 16 nil
                           (fstep "n0" 1 (append (cons (ir/SLet "acc" (ir/TF32) (ir/XIn 0))
@@ -365,13 +366,37 @@
     (and (bool-cases matches ("k" dot4x4-body) ("k" dot4x4-self-body) ("j" xc8-body))
          (check-prog-emit pg))))
 
-;; Wrap statement list `ss` in `n` nested `SIf` frames (tests O(1)-stack `emit-stmts-loop` continuation stack).
+;; Wrap ss in n nested SIf frames to exercise the emitter's continuation stack.
 (def- wrap-sif-n ((n i64) (ss (list ir/Stmt))) -> (list ir/Stmt)
   (if (fx<= n 0) ss
     (wrap-sif-n (fx- n 1)
                 (list (ir/SIf (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XInt (ir/TI32) 1) (ir/XInt (ir/TI32) 1)) ss nil)))))
 
+;; Pin forbidden register and condition boundaries using literal ARM instruction words.
+;; Each rejected word has a neighboring legal control with independently specified decoded fields.
+(def- test-decoder-boundaries () -> i64
+  (if (and
+        (check-cases equal dec/decode-a64-word
+          (3596550720 (dec/AIUnknown 3596550720 "ret forbids x18/x31"))
+          (1409286158 (dec/AIUnknown 1409286158 "b.al/b.nv forbidden"))
+          (1388314627 (dec/AIUnknown 1388314627 "32-bit movz/movk/movn hw > 1"))
+          (184713248 (dec/AIUnknown 184713248 "add/sub reg shift out of range"))
+          (444788768 (dec/AIUnknown 444788768 "csel NV forbidden"))
+          (446687200 (dec/AIUnknown 446687200 "cset AL/NV forbidden"))
+          (505806898 (dec/AIUnknown 505806898 "fp-to-gpr forbids x18")))
+        (check-cases equal dec/decode-a64-word
+          (3596551104 (dec/AIRet 30))
+          (1409286157 (dec/AIBCond 13 0))
+          (1386217475 (dec/AIMovImm 0 0 3 0 1))
+          (184712224 (dec/AIAddSubReg 0 0 0 0 1 2 31))
+          (444784672 (dec/AICsel 0 0 1 2 14))
+          (446683104 (dec/AICset 0 0 12))
+          (505806880 (dec/AIFpToGpr 0 0 1))))
+    0 (error "mutation pin: AArch64 decoder boundaries")))
+
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-emit-certified) (t-reject-unfused) (t-regalloc-regressions)
-                    (t-a64-soundness) (t-minos-config) (t-r1-review-regressions)) 1))
+  (progn
+    (test-decoder-boundaries)
+    (first-fail (list (t-emit-certified) (t-reject-unfused) (t-regalloc-regressions)
+                    (t-a64-soundness) (t-minos-config) (t-r1-review-regressions)) 1)))

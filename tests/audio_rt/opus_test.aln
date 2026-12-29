@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/opus_test.aln -- Pure (`--caps none --strict-types`) RFC 6716 Opus & RFC 7845 Ogg Opus
 ;;; unit, conformance, state-transition mutant, and 12-kernel 4-backend ADSP IR audit test suite
-;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 3 and 8). Returns 0 on pass, else 1-based failing group.
-;;; Implementation lives by topic under tests/audio_rt/opus_test_mods/; this file keeps the original entry point.
+;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 3 and 8). Returns 0 on pass; literal pin failures raise errors.
+;;; The 7 topic groups in tests/audio_rt/opus_test_mods/ retain their original 1-based failure results.
 
 (import opus_test_mods.group1_toc :only (test-group-1-toc))
 (import opus_test_mods.group2_rc :only (test-group-2-rc))
@@ -10,10 +10,39 @@
 (import opus_test_mods.group5_dsp :only (test-group-5-dsp))
 (import opus_test_mods.group6_overlap_b :only (test-group-6-adversarial))
 (import opus_test_mods.group7_align :only (test-group-7-ogg-align))
+(import audio_rt.opus_toc :as toc)
+(import compiler.check_helpers :only (check-cases))
 
-;; Run all 7 pure Opus test groups; returns `0` on full pass or 1-based failing group index.
+;; Pin RFC 6716 mode, bandwidth, duration, sample rate, and end band without parser/serializer round trips.
+;; Literal bytes cover both ends of each bandwidth range, plus stereo and framing-code fields.
+(def- test-toc-literal-pins () -> i64
+  (if (check-cases equal toc/opus-toc-parse
+        (0 (toc/make-opustoc 0 (toc/ModeSilk) (toc/BwNb) nil 0 20 480 8000 0))
+        (24 (toc/make-opustoc 3 (toc/ModeSilk) (toc/BwNb) nil 0 120 2880 8000 0))
+        (32 (toc/make-opustoc 4 (toc/ModeSilk) (toc/BwMb) nil 0 20 480 12000 0))
+        (56 (toc/make-opustoc 7 (toc/ModeSilk) (toc/BwMb) nil 0 120 2880 12000 0))
+        (64 (toc/make-opustoc 8 (toc/ModeSilk) (toc/BwWb) nil 0 20 480 16000 0))
+        (88 (toc/make-opustoc 11 (toc/ModeSilk) (toc/BwWb) nil 0 120 2880 16000 0))
+        (96 (toc/make-opustoc 12 (toc/ModeHybrid) (toc/BwSwb) nil 0 20 480 16000 19))
+        (104 (toc/make-opustoc 13 (toc/ModeHybrid) (toc/BwSwb) nil 0 40 960 16000 19))
+        (112 (toc/make-opustoc 14 (toc/ModeHybrid) (toc/BwFb) nil 0 20 480 16000 21))
+        (120 (toc/make-opustoc 15 (toc/ModeHybrid) (toc/BwFb) nil 0 40 960 16000 21))
+        (128 (toc/make-opustoc 16 (toc/ModeCelt) (toc/BwNb) nil 0 5 120 0 13))
+        (152 (toc/make-opustoc 19 (toc/ModeCelt) (toc/BwNb) nil 0 40 960 0 13))
+        (160 (toc/make-opustoc 20 (toc/ModeCelt) (toc/BwWb) nil 0 5 120 0 17))
+        (184 (toc/make-opustoc 23 (toc/ModeCelt) (toc/BwWb) nil 0 40 960 0 17))
+        (192 (toc/make-opustoc 24 (toc/ModeCelt) (toc/BwSwb) nil 0 5 120 0 19))
+        (216 (toc/make-opustoc 27 (toc/ModeCelt) (toc/BwSwb) nil 0 40 960 0 19))
+        (224 (toc/make-opustoc 28 (toc/ModeCelt) (toc/BwFb) nil 0 5 120 0 21))
+        (248 (toc/make-opustoc 31 (toc/ModeCelt) (toc/BwFb) nil 0 40 960 0 21))
+        (255 (toc/make-opustoc 31 (toc/ModeCelt) (toc/BwFb) t 3 40 960 0 21)))
+    0 (error "mutation pin: Opus TOC literal fields")))
+
+;; Check literal TOC pins, then run the 7 pure groups in their original order.
 (def main () -> i64
-  (cond
+  (progn
+    (test-toc-literal-pins)
+    (cond
     ((not (test-group-1-toc)) 1)
     ((not (test-group-2-rc)) 2)
     ((not (test-group-3-codec)) 3)
@@ -21,4 +50,4 @@
     ((not (test-group-5-dsp)) 5)
     ((not (test-group-6-adversarial)) 6)
     ((not (test-group-7-ogg-align)) 7)
-    (t 0)))
+    (t 0))))
