@@ -4,9 +4,11 @@
   (import touch.proto_ids :as p)
   (import touch.ui :as ui)
   (import touch.layout :as lay)
+  (import touch.layout_v2 :as lv)
   (import result :as res)
   (import wave1a_mods.common)
-  (export test-imob-math nth-lnode test-flexbox-and-scrollview test-default-style-align-self-auto)
+  (export test-imob-math nth-lnode test-flexbox-and-scrollview test-default-style-align-self-auto
+          test-flex-v2-rounds)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. I_MOB checked arithmetic boundary tests
@@ -69,6 +71,11 @@
         (assert-err-i64 (ui/mob-muldiv-floor 1152921504606846975 3 2) ov "muldiv max-fx*3/2 overflow")
         (assert-ok-i64 (ui/mob-muldiv-floor 100 3 7) 42 "muldiv 100*3/7")
         (assert-err-i64 (ui/mob-muldiv-floor 10 2 0) dz "muldiv d=0")
+        ;; A product past 2^60 with d at most 2^30, just above it, and at the quotient ceiling.
+        (assert-ok-i64 (ui/mob-muldiv-floor 1073741824999 1073741823 1073741824) 1073741823998 "muldiv narrow d=2^30")
+        (assert-ok-i64 (ui/mob-muldiv-floor 1073741824999 1073741824 1073741825) 1073741823999 "muldiv wide d=2^30+1")
+        (assert-ok-i64 (ui/mob-muldiv-floor 768614336404564650 3 2) 1152921504606846975 "muldiv narrow ceiling")
+        (assert-err-i64 (ui/mob-muldiv-floor 768614336404564651 3 2) ov "muldiv narrow ceiling + 1")
         0)))
 
   ;; ---------------------------------------------------------------------------
@@ -204,4 +211,64 @@
                     (c0w (lay/frame-w-q4 (lay/layoutnode-frame c0))))
                (assert-eq c0w 300
                           "align-self=255 child inherits STRETCH from VSTACK parent"))))
-          0)))))
+          0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. touch.layout_v2 freeze rounds, repeated remainder passes and Fenwick builds, pinned by golden hashes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Park-Miller generator step.
+  (def- fr-next ((s i64)) -> i64
+    (mod (+ (* s 48271) 12345) 2147483647))
+
+  ;; Mix v into hash h.
+  (def- fr-mix ((h i64) (v i64)) -> i64
+    (mod (+ (* h 16777619) (mod v 2147483647)) 2147483647))
+
+  ;; Items whose bases and ranges are a few units of u, so rounds, cancelling violations and leftovers are common.
+  (def- fr-items ((n i64) (s i64) (u i64) (acc (list lv/FlexWrapItem))) -> (list lv/FlexWrapItem)
+    (if (<= n 0)
+      acc
+      (let* ((a (fr-next s)) (b (fr-next a)) (c (fr-next b)))
+        (fr-items (- n 1) c u
+                  (cons (lv/make-flexwrapitem (* u (mod a 9)) (* u (mod b 6)) (* u (mod c 14)) (mod (/ c 14) 4)
+                                              (mod (/ a 9) 4) (mod (/ b 6) 4))
+                        acc)))))
+
+  ;; Hash of the rects rs.
+  (def- fr-rects ((rs (list lv/FlexWrapRect)) (h i64)) -> i64
+    (if (null rs)
+      h
+      (let ((r (car rs)))
+        (fr-rects (cdr rs)
+                  (fr-mix (fr-mix (fr-mix h (lv/flexwraprect-x r)) (lv/flexwraprect-y r))
+                          (+ (* 7 (lv/flexwraprect-w r)) (lv/flexwraprect-h r)))))))
+
+  ;; Hash of k layouts in all wrap, justify and align modes; every fourth has lengths of hundreds of millions.
+  (def- fr-flex ((k i64) (s i64) (h i64)) -> i64
+    (if (<= k 0)
+      h
+      (let* ((a (fr-next s)) (b (fr-next a)) (c (fr-next b))
+             (u (if (= (mod k 4) 0) 60000001 1))
+             (cfg (lv/make-flexwrapcfg (* u (mod a 90)) (* u (mod b 90)) (mod c 3) 1 (= (mod c 2) 0) (mod k 3) (mod k 6)
+                                       (mod (/ k 6) 6)))
+             (r (lv/flex-wrap-layout cfg (fr-items (+ 1 (mod (/ c 6) 12)) c u nil))))
+        (fr-flex (- k 1) c
+                 (fr-rects (lv/flexwrapresult-rects r)
+                           (fr-mix h (+ (* 3 (lv/flexwrapresult-content-w r)) (lv/flexwrapresult-content-h r))))))))
+
+  ;; Hash of every slot of v from i on.
+  (def- fr-slots ((v i64-vec) (i i64) (h i64)) -> i64
+    (if (>= i (i64-vec-len v)) h (fr-slots v (+ i 1) (fr-mix h (i64-vec-ref v i)))))
+
+  ;; Hash of the Fenwick vectors of the lists of 0..n heights.
+  (def- fr-fenwick ((n i64) (hs (list i64)) (h i64)) -> i64
+    (let ((h1 (fr-slots (lv/varlist-bit (lv/varlist-build hs)) 0 h)))
+      (if (<= n 0) h1 (fr-fenwick (- n 1) (cons (+ 16 (* 37 n)) hs) h1))))
+
+  ;; Compare both hashes with the values of the per-item list solver that preceded the packed one.
+  (def test-flex-v2-rounds () -> i64
+    (progn
+      (assert-eq (fr-flex 2000 424242 1) 151537576 "layout_v2 flex rounds golden hash")
+      (assert-eq (fr-fenwick 70 nil 1) 1822811755 "layout_v2 Fenwick build golden hash")
+      0)))

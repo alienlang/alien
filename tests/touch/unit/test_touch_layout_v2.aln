@@ -140,7 +140,10 @@
     (need (and (= (lv/layoutrect-x (nth 0 m2)) 0)
                (= (lv/layoutrect-x (nth 1 m2)) 120)
                (= (lv/layoutrect-x (nth 2 m2)) 360))
-          "RTL double-mirror involution")))
+          "RTL double-mirror involution")
+    (need (null (lv/layout-mirror-rtl 500 nil)) "RTL mirror of no rects")
+    (need (equal (lv/layout-mirror-rtl 500 (list (lv/make-layoutrect 120 7 200 40))) (list (lv/make-layoutrect 180 7 200 40)))
+          "RTL mirror of one rect")))
 
 ;; Generate n deterministic pseudo-random FlexWrapItems from LCG seed.
 (def- mk-rand-items ((n i64) (seed i64) (acc (list lv/FlexWrapItem))) -> (pair (list lv/FlexWrapItem) i64)

@@ -55,16 +55,6 @@
       ((fx< (len tag) -1) (ui-err code tag))
       (t (res/Err code))))
 
-  ;; Compute exact power 2^s for 0 <= s <= 59 using tail recursion.
-  (def- pow2-loop ((s i64) (acc i64)) -> i64
-    (if (fx<= s 0)
-      acc
-      (pow2-loop (fx- s 1) (fx* acc 2))))
-
-  ;; Return exact 2^s for non-negative shift s.
-  (def- pow2 ((s i64)) -> i64
-    (pow2-loop s 1))
-
   ;; Checked I_MOB addition returning Ok sum or Err AM-ERR-OVERFLOW.
   (def mob+ ((a i64) (b i64)) -> (res/Result i64 i64)
     (if (or (not (p/am-i-mob-in-range a)) (not (p/am-i-mob-in-range b)))
@@ -135,21 +125,19 @@
        (let ((q (trunc-quot a b)))
          (res/Ok (fx- a (fx* q b)))))))
 
-  ;; Checked I_MOB left shift requiring s in [0, 58] and representable result.
+  ;; Checked I_MOB left shift requiring s in [0, 58] and representable result: a fits iff its bits from 58 - s up are
+  ;; all copies of its sign.
   (def mob-shl ((a i64) (s i64)) -> (res/Result i64 i64)
     (cond
       ((not (p/am-i-mob-in-range a))
        (ui-err (p/AM-ERR-OVERFLOW) ""))
       ((or (fx< s 0) (fx> s 58))
        (ui-err (p/AM-ERR-SHIFT) ""))
-      ((fx= s 0)
-       (res/Ok a))
       (t
-       (let* ((lo (fx- 0 (pow2 (fx- 58 s))))
-              (hi (fx- (pow2 (fx- 58 s)) 1)))
-         (if (or (fx< a lo) (fx> a hi))
-           (ui-err (p/AM-ERR-OVERFLOW) "")
-           (res/Ok (fx* a (pow2 s))))))))
+       (let ((top (fxshr a (fx- 58 s))))
+         (if (or (fx= top 0) (fx= top -1))
+           (res/Ok (fxshl a s))
+           (ui-err (p/AM-ERR-OVERFLOW) ""))))))
 
   ;; Checked I_MOB arithmetic right shift (exact floor division by 2^s for s in [0, 58]).
   (def mob-shr-arith ((a i64) (s i64)) -> (res/Result i64 i64)
@@ -158,14 +146,7 @@
        (ui-err (p/AM-ERR-OVERFLOW) ""))
       ((or (fx< s 0) (fx> s 58))
        (ui-err (p/AM-ERR-SHIFT) ""))
-      ((fx= s 0)
-       (res/Ok a))
-      (t
-       (let ((p2 (pow2 s)))
-         (if (fx>= a 0)
-           (res/Ok (fx/ a p2))
-           (let ((q (fx+ (fx/ (fx- 0 (fx+ a 1)) p2) 1)))
-             (res/Ok (fx- 0 q))))))))
+      (t (res/Ok (fxshr a s)))))
 
   ;; Checked I_MOB logical right shift on explicit 59-bit two's-complement width.
   (def mob-shr-log ((a i64) (s i64)) -> (res/Result i64 i64)
@@ -177,9 +158,7 @@
       ((fx= s 0)
        (res/Ok a))
       (t
-       (let* ((u59 (if (fx>= a 0) a (fx+ a 576460752303423488)))
-              (p2 (pow2 s)))
-         (res/Ok (fx/ u59 p2))))))
+       (res/Ok (fxshr (if (fx>= a 0) a (fx+ a 576460752303423488)) s)))))
 
   ;; Exact overflow-free Russian-peasant floor((a * cur + rem) / d) + q for all 0 <= cur, rem < d <= 2^60-1.
   ;; Returns -1 if the exact quotient exceeds the 61-bit signed fixnum ceiling (2^60 - 1).
@@ -200,6 +179,11 @@
               -1
               (mob-muldiv-loop a2 cur1 d rem1 (if bump2 (fx+ q1 a2) q1))))))))
 
+  ;; floor(a * cur / d) + q for 0 <= cur < d <= 2^30 and a, q >= 0: splitting a by d keeps both products below 2^60. A
+  ;; total past the fixnum ceiling is below 2^61, so it wraps to a negative value.
+  (def- mob-muldiv-narrow ((a i64) (cur i64) (d i64) (q i64)) -> i64
+    (fx+ q (fx+ (fx* (fx/ a d) cur) (fx/ (fx* (fxmod a d) cur) d))))
+
   ;; Exact floor((a * b) / d) for non-negative a, b and positive d with zero BigInt and checked fixnum overflow.
   (def mob-muldiv-floor ((a i64) (b i64) (d i64)) -> (res/Result i64 i64)
     (cond
@@ -211,7 +195,9 @@
        (let ((qb (fx/ b d)))
          (if (and (fx> qb 0) (fx> a (fx/ 1152921504606846975 qb)))
            (ui-err (p/AM-ERR-OVERFLOW) "")
-           (let ((q (mob-muldiv-loop a (fxmod b d) d 0 (fx* a qb))))
+           (let ((q (if (fx<= d 1073741824)
+                      (mob-muldiv-narrow a (fxmod b d) d (fx* a qb))
+                      (mob-muldiv-loop a (fxmod b d) d 0 (fx* a qb)))))
              (if (fx< q 0)
                (ui-err (p/AM-ERR-OVERFLOW) "")
                (res/Ok q))))))))

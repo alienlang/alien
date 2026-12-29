@@ -23,6 +23,7 @@
     (test-codecs)
     (test-app-state-machine)
     (test-default-style-align-self-auto)
+    (test-flex-v2-rounds)
     (test-r15-codec)
     (test-r15-runtime)
     (test-r15-same-batch-async)
