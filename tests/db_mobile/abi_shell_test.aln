@@ -329,19 +329,26 @@
     "  (let* ((r (sl/ffi-table-get-for-exec tb h)) (slot (cdr r)))\n"
     "    (if (null slot) (car r) (sl/ffislot-payload slot))))\n"
     "(def xa-cli-main () -> i64 !io\n"
-    "  (let* ((top (pr/ADMQ-MAX-BYTES))\n"
-    "         (o1 (sl/ffi-table-open (sl/ffi-table-empty 4) 100))\n"
+    "  (let* ((lo (pr/ADMP-MIN-BYTES)) (top (pr/ADMQ-MAX-BYTES))\n"
+    "         (o1 (sl/ffi-table-open (sl/ffi-table-empty 3) 100))\n"
     "         (o2 (sl/ffi-table-open (car o1) 200)) (c1 (sl/ffi-table-close (car o2) 1))\n"
     "         (o3 (sl/ffi-table-open (car c1) 300)) (tb (car o3)))\n"
+    "    (print (cat \"smallest-request \" (str (sl/ffi-check-exec-len lo nil)) \" \"\n"
+    "                (str (sl/ffi-check-exec-len (fx- lo 1) nil))))\n"
     "    (print (cat \"largest-request \" (str (sl/ffi-check-exec-len top nil)) \" \"\n"
     "                (str (sl/ffi-check-exec-len (fx+ top 1) nil))))\n"
     ;; Close handle 1, reopen: a new token, handle 2 untouched, and the stale token stays refused.
     "    (print (cat \"stale-handle \" (str (cdr c1)) \" \" (str (cdr o3)) \" \"\n"
     "                (str (payload tb 3)) \" \" (str (payload tb 2)) \" \" (str (payload tb 1))))\n"
+    ;; Fill the last slot and try to open one handle beyond capacity.
+    "    (let* ((o4 (sl/ffi-table-open tb 400)) (o5 (sl/ffi-table-open (car o4) 500)))\n"
+    "      (print (cat \"handle-capacity \" (str (cdr o4)) \" \" (str (cdr o5)))))\n"
     "    0))\n"))
 
-;; Expected output: the 16 MiB request limit, then close, new handle, payloads, stale handle.
-(def- slot-lines () -> (list str) (list "largest-request 16777216 -2" "stale-handle 0 3 300 200 -1"))
+;; Expect both request length boundaries, the stale-handle check, and the slot-capacity boundary.
+(def- slot-lines () -> (list str)
+  (list "smallest-request 21 -2" "largest-request 16777216 -2"
+        "stale-handle 0 3 300 200 -1" "handle-capacity 4 -9"))
 
 ;; Compare the driver's lines with the expected ones and report the first that differs.
 (def- check-lines ((tier str) (got (list str)) (want (list str))) -> i64 !io
@@ -350,8 +357,8 @@
     ((and (not (null got)) (not (null want)) (equal (car got) (car want)))
      (check-lines tier (cdr got) (cdr want)))
     (t (print-err (cat "[FAIL] abi_shell_test handle table " tier ": want \""
-                       (if (null want) "" (car want)) "\", got \""
-                       (if (null got) "" (car got)) "\"")) 1)))
+                       (if (null want) "<end of output>" (car want)) "\", got \""
+                       (if (null got) "<end of output>" (car got)) "\"")) 1)))
 
 ;; Minimal Node loader for a wasm32-wasi program.
 (def- wasi-loader-src () -> str
@@ -368,12 +375,16 @@
          (b (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--strict-types"
                                        "--lib-dir" (sh/path-join root "lib")
                                        "--file" (sh/path-join wd "slot.aln"))
-                                 (append flags (list out))) ""))
-         (r (if (fx= (at b 0) 0) (sh/exec-cmd (append pre (list out)) "") b)))
-    (if (fx= (at r 0) 0)
-      (check-lines tier (s/split-lines (s/trim (at r 1))) (slot-lines))
-      (progn (print-err (cat "[FAIL] abi_shell_test handle table " tier ": " (at r 1) (at r 2)))
-             1))))
+                                 (append flags (list out))) "")))
+    (if (not (fx= (at b 0) 0))
+      (progn (print-err (cat "[FAIL] abi_shell_test handle table " tier " build: " (at b 1) (at b 2)))
+             1)
+      (let ((r (sh/exec-timeout 60 nil (append pre (list out)) "")))
+        (if (fx= (at r 0) 0)
+          (check-lines tier (s/split-lines (at r 1)) (slot-lines))
+          (progn
+            (print-err (cat "[FAIL] abi_shell_test handle table " tier " run: " (at r 1) (at r 2)))
+            1))))))
 
 ;; Run the handle table pairs in every native tier, then under Node, stopping at the first failure.
 (def- run-slot-tiers ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
