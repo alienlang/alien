@@ -865,6 +865,43 @@
        (plan-refusals! file (cuda-plan-refusal-rows) 0) (token-refusals! file (cuda-token-refusal-rows) 0)
        (bind-fault-checks! file 500) (bind-fault-checks! file 900))))
 
+;; Create indexes until n more slots are taken, then keep the last reply.
+(def- fill-registry ((m Mock) (reg rt/Registry) (n i64)) -> rt/Reply
+  (let ((r (rt/ann-dispatch m reg 1 nil "ANN_CREATE" '("flat" "l2" "2"))))
+    (if (fx= n 1) r (fill-registry m (rt/reply-registry r) (fx- n 1)))))
+
+;; Router and snapshot limits, each with the last accepted value and the exact refusal one step past it.
+(def- cpu-limit-checks ((m Mock) (reg rt/Registry)) -> i64
+  (let* ((tiny (floats '(1.0 1.0 3.0 4.0 1.0 1.0) 0 (f32-vec-make 6 0.0))) (ids (ints '(9 3 5) 0 (i64-vec-make 3 0)))
+         (blob (cdr (f/ann-save-bytes (fixture-index '("flat" "l2" "2") tiny nil 3 ids))))
+         (graph (cdr (f/ann-save-bytes (fixture-index '("hnsw" "l2" "2" "hnsw_m=2" "efc=8") tiny nil 3 ids))))
+         (load (lambda ((b str)) (rt/ann-dispatch (make-mock nil nil "/limit.ann" b nil) reg 1 nil "ANN_LOAD" '("/limit.ann"))))
+         (ld (load blob)) (h (value "limit-load" ld))
+         (save (lambda ((n i64)) (let ((path (cat "/" (s/repeat "a" (fx- n 1)))))
+           (rt/reply-result (rt/ann-dispatch (make-mock nil nil path blob nil) (rt/reply-registry ld) 1 nil "ANN_SAVE" (list h path))))))
+         (wide (load (malformed-snapshot graph "" 80 8 65536)))
+         (info (rt/ann-dispatch m (rt/reply-registry wide) 1 nil "ANN_INFO" (list (str (cdr (rt/reply-result wide))))))
+         (full (fill-registry m reg 63)) (pq (cdr (c/ann-create-cfg '("ivf_pq" "l2" "2" "nlist=2" "m=2")))))
+    (+ (check "limit top-k of 65536 rows" (and (equal (c/ann-search-shape 1 65536 t 65537 2) (c/ann-ok 2))
+         (equal (c/ann-search-shape 1 65537 t 65537 2) (c/ann-err "ERR_INVALID_ARG" "ANN_SEARCH needs 1 <= k <= min(ntotal, 65536)"))))
+       (check "limit PQ training of 256 rows" (and (equal (c/ann-train-gate pq 0 256) (c/ann-ok t))
+         (equal (c/ann-train-gate pq 0 255) (c/ann-err "ERR_INVALID_ARG" "IVF-PQ training needs n >= 256"))))
+       (check "limit save path of 4031 bytes" (and (equal (save 4031) (c/ann-ok "592"))
+         (equal (save 4032) (c/ann-err "ERR_INVALID_ARG" "ANN_SAVE path too long"))))
+       (check "limit index table of 63 slots" (and (equal (rt/reply-result full) (c/ann-ok "4095"))
+         (equal (rt/reply-result (fill-registry m (rt/reply-registry full) 1)) (c/ann-err "ERR_LIMIT" "ANN index table full"))))
+       (check "limit snapshot efc of 65536" (and (fx> (string-find (str (cdr (rt/reply-result info))) " efc=65536 " 0) 0)
+         (equal (rt/reply-result (load (malformed-snapshot graph "" 80 8 65537))) (c/ann-err "ERR_IO" "bad HNSW header")))))))
+
+;; Sizing verbs answer without a driver call, so both sides of each planner cut show in the reply.
+(def- sizing ((verb str) (args (list str))) -> (pair sym any) !fs
+  (gpu/gpureply-result (gpu/ann-gpu-dispatch (cuda-mock "" "" "" 0) (gpu/ann-gpu-state t 23) verb args)))
+(def- plan-limit-checks () -> i64 !fs
+  (+ (check "limit wide top-k split at 65536 rows" (and (equal (sizing "ANN_TOPK_PLAN" '("16" "65536" "8")) (c/ann-ok "16 2048"))
+       (equal (sizing "ANN_TOPK_PLAN" '("16" "65535" "8")) (c/ann-ok "7 896"))))
+     (check "limit grouped IVF scan at 32 queries" (and (equal (sizing "ANN_IVF_PLAN" '("32" "8" "2" "8")) (c/ann-ok "1 1 512"))
+       (equal (sizing "ANN_IVF_PLAN" '("31" "8" "2" "8")) (c/ann-ok "0 2 992"))))))
+
 ;; Test both ANN routers and return one count derived from assertions that all executed.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((m (make-mock nil nil "" "" nil)) (reg (rt/ann-registry 0))
@@ -879,5 +916,6 @@
                (sh/with-temp-dir "alien-ann-tape" gpu-checks!)
                (check "unsupported-cpu-ann-on-cuda"
                  (equal (rt/reply-result (rt/ann-dispatch m reg 1 t "ANN_INFO" nil))
-                   (c/ann-err "ERR_UNSUPPORTED" "ANN verbs require the cpu backend"))))))
+                   (c/ann-err "ERR_UNSUPPORTED" "ANN verbs require the cpu backend")))
+               (cpu-limit-checks m reg) (plan-limit-checks))))
     (progn (print (cat "PASS ANN: " (str n) " checks")) 0)))

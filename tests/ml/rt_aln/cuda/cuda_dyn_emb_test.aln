@@ -559,12 +559,36 @@
              (equal (reverse (mock-seen (d/reply-driver cu-fr))) '(stream-sync stream-sync))
              (null (d/find-table (d/reply-session cu-fr) ch)))))))
 
+;; Storage, wire and span limits: the last accepted value with its result, then the exact refusal one step past it.
+(def- test-limits () -> bool !io
+  (let* ((plan (lambda ((rows int) (dim int) (dt int)) (tde/table-plan rows dim dt 'lru 0.0)))
+         (invalid (cons "ERR_INVALID_ARG" "invalid DYN_EMB_CREATE args"))
+         (over (cons "ERR_RANGE" "DYN_EMB_CREATE total table + metadata bytes exceed RT_MAX_SLOT_BYTES"))
+         (one (insert (direct-table 1 'lru) 7 1)) (big (tde/table-rehash one 1073741824)) (tab (cdr big))
+         (s0 (fresh t)) (span (d/bind-device s0 (owner) 0 17179869184 (compute)))
+         (view (d/find-tensor (car span) (cdr span)))
+         (verb (lambda ((n int)) (d/reply-value (rt/request! s0 (owner) (clean)
+                 (cat "V1 4 DYN_EMB_" (s/repeat "X" (- n 8))))))))
+    (and
+      (check "row count stops at 536870912" (and (equal (plan 536870912 1 8) (cons over (cons 1073741824 0)))
+        (equal (plan 536870913 1 8) (cons invalid nil))))
+      (check "row width stops at 65536" (and (equal (plan 1 65536 0) (cons nil (cons 16 262372))) (equal (plan 1 65537 0) (cons invalid nil))))
+      (check "weights of exactly 64 GiB reach the metadata check" (and (equal (car (plan 1048576 16384 0)) over)
+        (equal (plan 1048577 16384 0) (cons (cons "ERR_RANGE" "DYN_EMB_CREATE table bytes overflow") nil))))
+      (check "rehash stops at 2^30 buckets" (and (null (car big)) (= (tde/table-buckets tab) 1073741824)
+        (= (tde/table-byte-size tab) 12884901988) (= (tde/table-find tab 7) 0)
+        (equal (car (tde/table-rehash one 2147483648)) (cons "ERR_RANGE" "invalid DYN_EMB_REHASH capacity"))))
+      (check "verb name stops at 64 bytes" (and (equal (verb 64) "ERR 4 0 ERR_PARSE unknown DYN_EMB verb\n")
+        (equal (verb 65) "ERR 4 0 ERR_PARSE malformed or overlong verb\n")))
+      (check "device span stops at 64 GiB" (and (not (null view)) (= (d/tensor-count (tensor! view)) 17179869184)
+        (= (cdr (d/bind-device s0 (owner) 0 17179869185 (compute))) 0))))))
+
 ;; Run the same entry in alien-run and in each native optimization mode.
 (def xa-cli-main () -> int !io
   (if (and (test-hash) (test-rank) (test-wire) (test-philox) (test-forward) (test-training) (test-bf16)
            (test-adagrad-lanes) (test-backward-wire) (test-ownership) (test-span)
            (fatal-cases '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911))
            (nonfatal-case 704) (nonfatal-case 713) (nonfatal-case 900) (nonfatal-case 999)
-           (test-capture) (test-lifecycle) (test-rollback) (test-export-rollback) (test-device-forward) (test-epoch) (test-r3-regressions))
+           (test-capture) (test-lifecycle) (test-rollback) (test-export-rollback) (test-device-forward) (test-epoch) (test-r3-regressions) (test-limits))
     (progn (print "[PASS] cuda_dyn_emb strict mock and numerical suite") 0) 1))
 (def main () -> int !io (xa-cli-main))

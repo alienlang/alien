@@ -925,6 +925,58 @@
        ;; C parses integers without strtol, so there leading whitespace stays an error.
        (same "integer-leading-whitespace" (wire/parse-i64 " 7") nil))))
 
+;; Slot h of the standard layout with n elements, whose extent the footprint check also bounds.
+(def- resize-slot! ((m Mock) (h int) (n int)) -> any !actors
+  (let* ((ss (ask m (list 'get 'slots))) (v (get ss h)))
+    (put-slots! m (put ss h (s/make-view h (s/view-dtype v) (addr (- h 32768)) n)))))
+;; Column, vocabulary and table limits, each with the launch at the last value and the reply one step past it.
+(def- launch-limit-cases ((m Mock)) -> int !actors
+  (resize-slot! m 32770 65544)
+  (resize-slot! m 32769 1048576)
+  (resize-slot! m 32778 4194304)
+  (let* ((ln (lambda ((cols str)) (list "32770" "32769" "32771" "0" "32778" "0" "32779" "1" cols "0.000125" "1")))
+         (rms (lambda ((cols str)) (list "rms" "32770" "32769" "32771" "32777" "0" "32778" "32772" "0" "1" cols "0.000125" "0")))
+         (xent (lambda ((v str)) (list "32770" "32775" "32770" "32778" "32779" "1" v "0.375")))
+         (rope (lambda ((p str)) (list "32769" "32778" p "1" "10000")))
+         (hist (lambda ((cap str)) (list "32777" "32778" "0.25" "0.5" cap)))
+         (reduce "L alien_pt_xent_reduce 1 1 1 256 1 1 0 0000b00000000080 0000c00000000080 01000000"))
+    (+ (run-case m "limit/ln-cols-8192" "PT_LN_BWD" (ln "8192") "OK" 0 (launch-rows
+         '("L alien_pt_ln_bwd 1 1 1 256 1 1 32768 0000300000000080 0000200000000080 0000400000000080 0000000000000000 0000b00000000080 0000000000000000 0000c00000000080 01000000 00200000 6f120339 07000000")))
+       (run-case m "limit/ln-cols-8193" "PT_LN_BWD" (ln "8193") "ERR_PARSE" 0 nil)
+       (run-case m "limit/rms-vector-cols-768" "PT_NORM_BWD" (rms "768") "OK" 0 (launch-rows
+         '("L alien_pt_rms_bwd_vec4_k24 1 1 1 256 1 1 27648 0000300000000080 0000200000000080 0000400000000080 0000a00000000080 0000000000000000 0000b00000000080 0000500000000080 0000000000000090 01000000 00030000 6f120339 1b000000")))
+       (run-case m "limit/rms-scalar-cols-772" "PT_NORM_BWD" (rms "772") "OK" 0 (launch-rows
+         '("L alien_pt_norm_bwd_k32 1 1 1 256 1 1 6176 0000300000000080 0000200000000080 0000400000000080 0000a00000000080 0000000000000000 0000b00000000080 0000500000000080 0000000000000090 01000000 04030000 6f120339 1b000000")))
+       (run-case m "limit/xent-shared-65536" "PT_XENT" (xent "65536") "OK" 0 (launch-rows (list
+         "L alien_pt_xent_smem 1 1 1 512 1 1 131072 0000300000000080 0000800000000080 0000300000000080 0000b00000000080 01000000 00000100 0000c03e 0f000000" reduce)))
+       (run-case m "limit/xent-global-65544" "PT_XENT" (xent "65544") "OK" 0 (launch-rows (list
+         "L alien_pt_xent 1 1 1 512 1 1 0 0000300000000080 0000800000000080 0000300000000080 0000b00000000080 01000000 08000100 0000c03e 0f000000" reduce)))
+       (run-case m "limit/rope-positions-1048576" "PT_ROPE_TABLE" (rope "1048576") "OK" 0 (launch-rows
+         '("L alien_pt_rope_table 1024 1 1 256 1 1 0 0000200000000080 0000b00000000080 00001000 01000000 00401c46")))
+       (run-case m "limit/rope-positions-1048577" "PT_ROPE_TABLE" (rope "1048577") "ERR_PARSE" 0 nil)
+       (run-case m "limit/history-capacity-1048576" "PT_EMB_HIST_PUSH" (hist "1048576") "OK" 0 (launch-rows
+         '("L alien_pt_emb_hist_push 1 1 1 32 1 1 0 0000a00000000080 0000b00000000080 0000603f 00001000")))
+       (run-case m "limit/history-capacity-1048577" "PT_EMB_HIST_PUSH" (hist "1048577") "ERR_PARSE" 0 nil))))
+;; The eager history window is half open, and a wait id keeps the whole nonnegative C int range.
+(def- window-limit-cases ((m Mock)) -> int !actors
+  (put! m 'mock nil)
+  (put! m 'pt-history (map))
+  (put! m 'groups (map 0 (p/make-ptlane (d/make-ptgroup 301) t nil)))
+  (let* ((ts '("32777" "32778" "0.25" "0.5" "8")) (ar (lambda ((w str)) (list "0" "32770" "1" "sum" "1" w)))
+         (reads (lambda ((base int)) (list (gpu (d/SyncStream (stream)) 0 nil) (gpu (d/ReadDevice (addr 9) 4) 0 (d/float32 8.0))
+                                       (gpu (d/ReadDevice (addr 10) 4) 0 (d/le32 base))))))
+    (+ (run-case m "limit/history-window-last" "PT_EMB_HIST_PUSH" ts "OK" 0 (append (reads 1) (launch-rows
+         '("L alien_pt_emb_hist_push 1 1 1 32 1 1 0 0000a00000000080 0000b00000000080 0000603f 08000000"))))
+       (run-case m "limit/history-window-past" "PT_EMB_HIST_PUSH" ts "ERR_INVALID_ARG" 0 (reads 0))
+       (run-case m "limit/wait-id-2147483647" "PT_AR_RANGE" (ar "2147483647") "OK" 0
+         (list (transport (d/Allreduce (d/make-ptgroup 301) (addr 2) 1 8 'sum 2147483647 0 nil (stream)))))
+       (run-case m "limit/wait-id-2147483648" "PT_AR_RANGE" (ar "2147483648") "ERR_PARSE" 0 nil))))
+(def- limit-cases ((w World)) -> int (!actors !try)
+  (let* ((m (make-mock (spawn serve (list w)))) (warm (run-case m "limit/prepare" "PT_PREPARE" nil "OK" 0 (warm-rows 0)))
+         (n (+ warm (launch-limit-cases m) (window-limit-cases m) (ask m (list 'count)))))
+    (ask m (list 'stop))
+    n))
+
 (def- main-checks () -> int (!actors !try)
   (let* ((w (new-world)) (m (make-mock (spawn serve (list w))))
          (n (+ (same "dispatcher/C-arity-table" (p/pretrain-verbs) (g/oracle-verbs))
@@ -937,7 +989,7 @@
                (lt-tune-cases m) (sync-cases m) (blocking-cases m)))
          (c (ask m (list 'count))))
     (ask m (list 'stop))
-    (+ n c (fatal-cases w (poisoned-set)))))
+    (+ n c (fatal-cases w (poisoned-set)) (limit-cases w))))
 (def xa-cli-main () -> i64 (!io !actors !try)
   (print (cat "[PASS] CUDA pretrain: " (str (main-checks)) " checks"))
   0)
