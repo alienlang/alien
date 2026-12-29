@@ -463,34 +463,31 @@
       ((and (equal family "vlm") (or (fx= status -3) (fx= status -7))) "ERR_INTERNAL")
       (t "ERR_INVALID_ARG")))
 
-  ;; Allocation family for a symbol the zero-allocation replay gate audits. Host
-  ;; families run 0..6 as the interposer numbered them, and CUPTI families come
-  ;; back offset by ten, so one integer names either side without colliding.
+  ;; Allocator names by family. Host families run 0..6 as the interposer numbered them, and those of the CUPTI table k_tab
+  ;; in ext/ml/diffusion/ad_cupti_gate.cpp come back offset by ten, so one integer names either side without colliding.
+  (def- alloc-families () -> (list (pair i64 (list str)))
+    (list (cons 0 (list "malloc")) (cons 1 (list "calloc")) (cons 2 (list "realloc")) (cons 3 (list "posix_memalign")) (cons 4 (list "aligned_alloc")) (cons 5 (list "mmap")) (cons 6 (list "sbrk"))
+      (cons 10 (list "cudaMalloc" "cudaMallocPitch" "cudaMalloc3D" "cudaMallocArray" "cudaMalloc3DArray" "cudaMallocMipmappedArray"
+          "cudaMallocManaged"))
+      (cons 11 (list "cudaFree" "cudaFreeArray" "cudaFreeMipmappedArray")) (cons 12 (list "cudaHostAlloc" "cudaMallocHost")) (cons 13 (list "cudaFreeHost"))
+      (cons 14 (list "cudaMallocAsync" "cudaMallocFromPoolAsync")) (cons 15 (list "cudaFreeAsync"))
+      (cons 16 (list "cuMemAlloc" "cuMemAllocPitch" "cuMemAllocManaged" "cuMemAllocHost" "cuMemHostAlloc" "cuArrayCreate"
+          "cuArray3DCreate" "cuMipmappedArrayCreate"))
+      (cons 17 (list "cuMemFree" "cuMemFreeHost" "cuArrayDestroy" "cuMipmappedArrayDestroy"))
+      (cons 18 (list "cuMemAllocAsync" "cuMemAllocFromPoolAsync" "cuMemFreeAsync"))
+      (cons 19 (list "cuMemCreate" "cuMemMap" "cuMemAddressReserve" "cuMemRelease" "cuMemUnmap" "cuMemAddressFree"))))
+  ;; Family of an exact name, or -1.
+  (def- alloc-family-of ((name str) (xs (list (pair i64 (list str))))) -> i64
+    (cond ((null xs) -1) ((member name (cdr (car xs))) (car (car xs))) (t (alloc-family-of name (cdr xs)))))
+  ;; True for one or more digits from i on.
+  (def- digits-from? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57) (or (fx= (fx+ i 1) n) (digits-from? s (fx+ i 1) n))))
+  ;; Family of a symbol that the zero-allocation replay gate audits, or -1. A CUDA name may carry its ABI version, as in cuMemAlloc_v2.
   (def media-alloc-family ((sym str)) -> i64
-    (cond
-      ((equal sym "malloc") 0)
-      ((equal sym "calloc") 1)
-      ((equal sym "realloc") 2)
-      ((equal sym "posix_memalign") 3)
-      ((equal sym "aligned_alloc") 4)
-      ((equal sym "mmap") 5)
-      ((equal sym "sbrk") 6)
-      ((or (equal sym "cudaHostAlloc") (equal sym "cudaMallocHost")) 12)
-      ((s/contains sym "MallocAsync") 14)
-      ((s/starts-with sym "cudaMalloc") 10)
-      ((s/starts-with sym "cudaFree")
-       (cond
-         ((s/contains sym "Async") 15)
-         ((s/contains sym "Host") 13)
-         (t 11)))
-      ((or (s/starts-with sym "cuMemAlloc") (s/starts-with sym "cuArrayCreate")
-           (s/starts-with sym "cuMipmapped")) (if (s/contains sym "Async") 18 16))
-      ((or (s/starts-with sym "cuMemFree") (s/starts-with sym "cuArrayDestroy"))
-       (if (s/contains sym "Async") 18 17))
-      ((or (s/starts-with sym "cuMemCreate") (s/starts-with sym "cuMemMap")
-           (s/starts-with sym "cuMemUnmap") (s/starts-with sym "cuMemRelease")
-           (s/starts-with sym "cuMemAddress")) 19)
-      (t -1)))
+    (let* ((n (len sym)) (v (bytes-find-byte sym 0 95))
+           (versioned (and (s/starts-with sym "cu") (fx> v 0) (fx< (fx+ v 1) n) (fx= (byte sym (fx+ v 1)) 118)
+                           (digits-from? sym (fx+ v 2) n))))
+      (alloc-family-of (if versioned (sub sym 0 v) sym) (alloc-families))))
 
   ;; Size rounded up to the arena's 256 bytes. It may exceed 64 bits, which the caller checks.
   (def media-align256 ((n int)) -> int (* (/ (+ n 255) 256) 256))

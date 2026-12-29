@@ -977,6 +977,8 @@
 ;; copied labels and offsets in device memory, then a drained destroy.
 (def- test-cuda () -> i64
   (let* ((st1 (pumped (started (frames-source (frames 0 4)) (cuda-mock) (cfg-with 2 0))))
+         (huge (m/dw-stream-acquire st1 18446744073709551616))
+         (top (m/dw-stream-acquire st1 18446744073709551615))
          (x1 (c/dwstream-driver st1))
          (a (take st1 777000))
          (slab (car a))
@@ -986,7 +988,12 @@
          (d (take (pumped (give (cdr b) (car b))) 777000))
          (st3 (c/dwresult-stream (m/dw-stream-destroy (pumped (give (cdr d) (car d)))))))
     (total
-      (list (same "CUDA backend" (list (w/dwcfg-backend (c/dwstream-cfg st1)) (w/dwslab-backend slab)
+      (list (same "huge CUDA stream" (c/dwresult-status huge) -1)
+            (same "a refused stream waits for nothing and leaves the first slab for the next call"
+                  (let ((s (c/dwresult-stream huge))) (list (count-of (c/dwstream-driver s) "stream-wait") (w/dwslab-sequence (car (take s 777000)))))
+                  (list 0 (w/dwslab-sequence slab)))
+            (same "largest CUDA stream" (list (c/dwresult-status top) (count-of (c/dwstream-driver (c/dwresult-stream top)) "stream-wait")) (list 0 1))
+            (same "CUDA backend" (list (w/dwcfg-backend (c/dwstream-cfg st1)) (w/dwslab-backend slab)
                                        (c/dwstream-published st1))
                   (list 2 2 2))
             (same "submit calls" (list (count-of x1 "h2d") (count-of x1 "h2d-async") (count-of x1 "launch")
@@ -1933,7 +1940,7 @@
                         (test-mock-drain-strictness) (test-h1-builders) (test-producer-phases)
                         (test-partial-paused) (test-scaling) (test-destroy-stages)
                         (test-string-limits) (test-paused-stream) (test-failed-store) (test-round6) (test-round7) (test-round8) (test-round9)))))
-    (if (fx= n 7991) nil (error "FAILED: required check count (codec parity must run)"))
+    (if (fx= n 7994) nil (error "FAILED: required check count (codec parity must run)"))
     (print (cat "SUBMODS_DW_STREAM PASS " (str n)))
     0))
 
