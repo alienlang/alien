@@ -1,0 +1,141 @@
+#!/usr/bin/env alien-run
+;;; C++ unwinding must restore exact export-entry span/sync depths, including a live outer export.
+;;; Check both count-only depths and real recorded spans, including the live outer context after reentry.
+
+(import sh :as sh)
+
+;; Fail closed on compile, link, or execution errors and preserve the host's exact depth diagnostics.
+(def- must ((args (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-timeout 90 nil args "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat (str args) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Check real wire records as well as the counters, so dropping a scope without ending its span cannot pass.
+(def- source () -> str
+  (cat "(extern-c hthrow \"host_throw\" () -> i64)\n"
+       "(extern-c hmid \"host_mid\" () -> i64)\n"
+       "(def run-throw () -> i64 (!trace !ffi) (with-span \"throw\" nil (hthrow)))\n"
+       "(def run-outer () -> i64 (!trace !ffi)\n"
+       "  (with-span \"outer\" nil\n"
+       "    (let* ((before (otel-ctx-get)) (rc (hmid)))\n"
+       "      (if (equal before (otel-ctx-get)) rc 2))))\n"
+       "(def run-normal () -> i64 !trace (with-span \"normal\" nil 7))\n"
+       "(def run-caught () -> i64 (!trace !try)\n"
+       "  (let ((r (xa-try (lambda () (with-span \"caught\" nil (error \"caught\"))))))\n"
+       "    (if (eq (at r 0) 'err) 8 -1)))\n"
+       "(def setup () -> i64 (!trace !io !ffi)\n"
+       "  (let* ((c (otel-claim-drain-cap)) (cap (cdr c)) (a (otel-provider-activate cap 1024 4194304)))\n"
+       "    (if (and (car c) (car a) (car (otel-set-sampler-cfg cap 1 0)))\n"
+       "      (ffi-handle-new (cons cap (cdr a))) -1)))\n"
+       "(def run-sync ((h i64)) -> i64 (!trace !io !ffi)\n"
+       "  (let ((r (otel-with-sync-op (tok (car (ffi-handle-get h))) (cons t (run-throw)))))\n"
+       "    (if (car r) (cdr r) -1)))\n"
+       "(def status ((raw str)) -> i64 (fxand (fxshr (bytes-u32-at raw 4) 19) 3))\n"
+       "(def records ((h i64) (n i64) (st i64)) -> i64 (!trace !io !ffi)\n"
+       "  (let* ((r (otel-ring-drain (car (ffi-handle-get h)) 16)) (v (cdr r)))\n"
+       "    (cond ((not (car r)) -1) ((not (equal (otel-ctx-get) \"\")) -2)\n"
+       "          ((not (fx= (len v) n)) (len v))\n"
+       "          ((not (fx= (status (at v 0)) st)) -3)\n"
+       "          ((and (fx= n 2) (not (fx= (status (at v 1)) 0))) -4)\n"
+       "          (t n))))\n"
+       "(def finish ((h i64)) -> i64 (!trace !io !ffi)\n"
+       "  (let* ((v (ffi-handle-get h)) (cap (car v)) (b (otel-provider-begin-shutdown cap))\n"
+       "         (f (otel-provider-finish-shutdown cap t (cdr v))))\n"
+       "    (ffi-handle-free h) (if (and (car b) (fx= (cdr b) 0) (car f)) 0 -1)))\n"
+       "(export-c \"run_throw\" run-throw () -> i64)\n"
+       "(export-c \"run_outer\" run-outer () -> i64)\n"
+       "(export-c \"run_normal\" run-normal () -> i64)\n"
+       "(export-c \"run_caught\" run-caught () -> i64)\n"
+       "(export-c \"run_sync\" run-sync ((h i64)) -> i64)\n"
+       "(export-c \"setup\" setup () -> i64)\n"
+       "(export-c \"records\" records ((h i64) (n i64) (st i64)) -> i64)\n"
+       "(export-c \"finish\" finish ((h i64)) -> i64)\n"))
+
+;; Thin C++ ABI boundary: catch the native exception and inspect TC depths before another export can hide a leak.
+(def- host-source () -> str
+  (cat "#include <cstdint>\n"
+       "#include <cstdio>\n"
+       "extern \"C\" int64_t run_throw(), run_outer(), run_normal(), run_caught(), setup();\n"
+       "extern \"C\" int64_t run_sync(int64_t), records(int64_t,int64_t,int64_t), finish(int64_t);\n"
+       "extern \"C\" uint64_t *rt_lib_attach_tc_slow();\n"
+       "static uint64_t *tc; static bool live;\n"
+       "static uint64_t &depth() { return tc[77352 / 8]; }\n"
+       "static uint64_t &sync() { return tc[77368 / 8]; }\n"
+       "extern \"C\" int64_t host_throw() {\n"
+       "  if (!live) { depth() += OTEL; sync() += OTEL; }\n"
+       "  throw 42;\n"
+       "}\n"
+       "static int probe(int64_t h = 0) {\n"
+       "  auto d = depth(), s = sync(), b = tc[73904 / 8];\n"
+       "  try { if (h) run_sync(h); else run_throw(); } catch (int n) {\n"
+       "    std::printf(\"depth %lu/%lu -> %lu/%lu\\n\", d, s, depth(), sync());\n"
+       "    return n != 42 || d != depth() || s != sync() || b != tc[73904 / 8];\n"
+       "  }\n"
+       "  return 1;\n"
+       "}\n"
+       "extern \"C\" int64_t host_mid() { return probe(); }\n"
+       "static int phase(const char *name, int64_t h, bool ok, int n, int st) {\n"
+       "  auto d = depth(), s = sync(); auto ended = records(h, n, st);\n"
+       "  std::printf(\"%s: return=%d depth=%lu/%lu ended=%ld/%d\\n\", name, ok, d, s, ended, n);\n"
+       "  return !ok || d || s || ended != n;\n"
+       "}\n"
+       "int main(int argc, char **) {\n"
+       "  tc = rt_lib_attach_tc_slow();\n"
+       "  live = argc == 3;\n"
+       "  if (!live) {\n"
+       "    depth() = argc == 2 ? 3 : 0; sync() = argc == 2 ? 2 : 0;\n"
+       "    return probe() | run_outer();\n"
+       "  }\n"
+       "  auto h = setup(); if (h <= 0) return 2;\n"
+       "  int rc = phase(\"normal\", h, run_normal() == 7, 1, 0);\n"
+       "  rc |= phase(\"caught\", h, run_caught() == 8, 1, 2);\n"
+       "  rc |= phase(\"nested-ffi\", h, run_outer() == 0, 2, 2);\n"
+       "  rc |= phase(\"ffi-sync\", h, probe(h) == 0, 1, 2);\n"
+       "  auto done = finish(h); std::printf(\"provider shutdown=%ld\\n\", done);\n"
+       "  return rc || done != 0;\n"
+       "}\n"))
+
+;; Build a shared-runtime export and run zero and nonzero entry depths through both outermost and nested calls.
+(def- case-run ((alien str) (wd str) (tgt str) (cc str) (runner (list str)) (opt str) (otel bool)) -> i64 (!io !fs !exec)
+  (let* ((src (cat wd "/module.aln")) (obj (cat wd "/module.o")) (rt (cat wd "/rt.o")) (exe (cat wd "/host")) (cpp (cat wd "/host.cpp"))
+         (flags (if otel '("--otel") nil))
+         (_w (write-file src (source))) (_h (write-file cpp (host-source)))
+         (_m (must (append (list alien "--target" tgt "--lib" opt "--lib-shared-rt" "--file" src "--out-obj" obj) flags)))
+         (_r (must (append (list alien "--target" tgt "--lib" opt "--emit-lib-rt" "--rt-from" obj "--out-obj" rt) flags)))
+         (_c (must (list cc "-O2" "-pthread" (if otel "-DOTEL=1" "-DOTEL=0")
+                         cpp obj rt "-o" exe)))
+         (r0 (sh/exec-timeout 30 nil (append runner (list exe)) ""))
+         (r1 (sh/exec-timeout 30 nil (append runner (list exe "seed")) ""))
+         (r2 (if otel (sh/exec-timeout 30 nil (append runner (list exe "live" "spans")) "") '(0 "" "")))
+         (out (cat "zero rc=" (str (at r0 0)) "\n" (at r0 1) (at r0 2)
+                   "seed rc=" (str (at r1 0)) "\n" (at r1 1) (at r1 2)
+                   "live rc=" (str (at r2 0)) "\n" (at r2 1) (at r2 2))))
+    (if (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0))
+      (progn (print (cat "[PASS] " tgt " " opt " otel=" (str otel) "\n" out)) 0)
+      (error out))))
+
+;; Preserve all architecture/mode results when a regression fails, rather than hiding later cases.
+(def- case-check ((alien str) (wd str) (tgt str) (cc str) (runner (list str)) (opt str) (otel bool)) -> i64 (!io !fs !exec !try)
+  (let ((r (xa-try (lambda () (case-run alien wd tgt cc runner opt otel)))))
+    (if (eq (at r 0) 'ok) 0
+      (progn (print (cat "[FAIL] " tgt " " opt " otel=" (str otel) "\n" (str (at r 1)))) 1))))
+
+;; Exercise inline, outlined, and size helpers, including non-OTel controls.
+(def- matrix ((alien str) (wd str) (tgt str) (cc str) (runner (list str)) (opts (list str))) -> i64 (!io !fs !exec !try)
+  (if (null opts) 0
+    (fx+ (fx+ (case-check alien wd tgt cc runner (car opts) t)
+              (case-check alien wd tgt cc runner (car opts) nil))
+         (matrix alien wd tgt cc runner (cdr opts)))))
+
+;; A missing cross C++ toolchain is an explicit skip, never a claimed AArch64 pass.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien (or (sh/getenv "ALIEN_TEST_COMPILER") "build/alien"))
+         (cc (or (sh/which "c++") (sh/which "g++") (error "C++ compiler not found")))
+         (a64 (or (sh/which "aarch64-linux-gnu-g++") "")) (qemu (or (sh/which "qemu-aarch64") "")))
+    (sh/with-temp-dir "lib-otel-throw"
+      (lambda (wd)
+        (let* ((x (matrix alien wd "x86-64-linux" cc nil '("-O0" "-O1" "-O2" "-Os")))
+               (a (if (and (fx> (len a64) 0) (fx> (len qemu) 0))
+                    (matrix alien wd "aarch64-linux" a64 (list qemu) '("-O0" "-O1" "-O2" "-Os"))
+                    (progn (print "[SKIP] AArch64 throw unwind: aarch64-linux-gnu-g++ or qemu-aarch64 not found") 0))))
+          (fx+ x a))))))
