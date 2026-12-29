@@ -1,4 +1,4 @@
-;;; Differential driver for the AAudio core leaves. Each reference below states what the C shell
+;;; Differential driver for the AAudio core leaves. Each reference below states what the old C shell
 ;;; did before the migration, and state cases compare whole struct images, so a leaf that touches
 ;;; a neighboring field can't pass. The suite pins every offset used here to adsp_aaudio.h.
 ;;;

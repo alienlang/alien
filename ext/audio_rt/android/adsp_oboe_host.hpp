@@ -41,7 +41,7 @@ class OboeComparatorCallback
   int32_t dispatch(void *d, int32_t n) { return dispatch_with_input(nullptr, d, n); }
 
   int32_t dispatch_with_input(const float *in_inter_opt, void *audio_data, int32_t num_frames) {
-    if (alien_ctx_) return adsp_aa_data_callback_ex(alien_ctx_, in_inter_opt, audio_data, num_frames);
+    if (alien_ctx_) { ADSP_RT_SCOPE_ENTER(); const auto rc = adsp_aa_data_callback_ex(alien_ctx_, in_inter_opt, audio_data, num_frames); ADSP_RT_SCOPE_LEAVE(); return rc; }
     ADSP_RT_SCOPE_ENTER();
     const auto plan = cpp_gate_ ? cpp_run(audio_data, num_frames) : ADSP_AA_STOP;
     ADSP_RT_SCOPE_LEAVE();

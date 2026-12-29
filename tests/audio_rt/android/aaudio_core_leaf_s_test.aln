@@ -1,17 +1,19 @@
 #!/usr/bin/env alien-run
-;;; AAudio core leaves: strict verification and ELF audit on x86-64 Linux, AArch64 Linux
-;;; and Android arm64, differential parity against the old C expressions and assignments,
-;;; the real C shell linked and driven end to end, and leaf plus C adapter mutation kills.
+;;; The AAudio core, which has no C file: strict verification and ELF audit on x86-64 Linux,
+;;; AArch64 Linux and Android arm64, a compile-time header contract for Linux, Android and Darwin,
+;;; differential parity against the old C expressions and assignments, the real core linked and
+;;; driven end to end, and policy plus public-core mutation kills.
 ;;; Implementation lives by topic under tests/audio_rt/android/aaudio_core_leaf_*.aln; this file keeps the original entry point.
 (import sh :as sh)
 (import apple.core_leaf_suite)
 (import apple.core_leaf_suite :as cs)
 (import audio_rt_host_helpers :only (aa-core-leaf-flags find-tool))
-(import android.aaudio_core_leaf_pins :only (header-pins leaf-records))
+(import android.aaudio_core_leaf_pins :only (header-pins))
 (import android.aaudio_core_leaf_mutations :only (leaf-mutations adapter-mutations stray-mutations))
-(import bridges.core_header_pins :only (check-leaf-layouts))
+(import str :as s)
+(import android.aaudio_core_leaf_contract :only (check-contract))
 
-;; The leaves the C shell may name, and no others.
+;; The hidden policy leaves, and no others.
 (def- expected-syms () -> (list str)
   (list "adsp_s_aa_ctx_setup" "adsp_s_aa_ctx_buf_samples" "adsp_s_aa_ctx_buf_swap" "adsp_s_aa_cb_admit"
         "adsp_s_aa_cb_chunk" "adsp_s_aa_cb_chunk_end" "adsp_s_aa_cb_dispatch" "adsp_s_aa_stop_begin" "adsp_s_aa_wait_next"
@@ -21,12 +23,23 @@
         "adsp_s_aa_mgr_live" "adsp_s_aa_poll_result" "adsp_s_aa_can_free_slab" "adsp_s_aa_teardown_requested"
         "adsp_s_aa_teardown_latch" "adsp_s_aa_teardown_finish"))
 
-;; The shared shim leaves it calls, which are its only undefined symbols.
-(def- shim-imports () -> (list str)
-  (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_aa_ctx_init" "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_cb_gate"
+;; Everything the core imports: libc allocation, the native gate and the shared shim leaves. The
+;; callback reaches only the shim leaves and the telemetry recorder among them.
+(def- core-imports () -> (list str)
+  (list "calloc" "free" "adsp_gate_close_and_wait" "adsp_monotonic_ns" "adsp_producer_gate_init"
+        "adsp_producer_pause_and_wait" "adsp_producer_resume" "adsp_shim_stats_init"
+        "adsp_shim_stats_record_frames" "adsp_slab_alloc" "adsp_slab_free" "adsp_validate_kernel_vtable"
+        "adsp_s_sh_core_cfg_ok" "adsp_s_sh_aa_ctx_init" "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_cb_gate"
         "adsp_s_sh_core_val_prep" "adsp_s_sh_aa_chunk_prep" "adsp_s_sh_interleave" "adsp_s_sh_zero_u32"
         "adsp_s_sh_aa_stop_step" "adsp_s_sh_aa_wait_rem" "adsp_s_sh_slab_reusable" "adsp_s_sh_aa_stream_info_ok"
-        "adsp_s_sh_aa_default_info"))
+        "adsp_s_sh_aa_default_info" "adsp_s_sh_aa_mgr_init"))
+
+;; The public API of adsp_aaudio.h that the core owns.
+(def- public-syms () -> (list str)
+  (list "adsp_aa_ctx_create" "adsp_aa_ctx_destroy" "adsp_aa_ctx_teardown_requested" "adsp_aa_error_callback"
+        "adsp_aa_validate_cb" "adsp_aa_zero_u32" "adsp_aa_data_callback" "adsp_aa_data_callback_ex"
+        "adsp_aa_manager_init" "adsp_aa_manager_start_or_restart" "adsp_aa_manager_poll_teardown"
+        "adsp_aa_manager_stop" "adsp_aa_manager_destroy"))
 
 ;; The public functions the adapter driver calls, each through a register guard.
 (def- adapter-calls () -> (list str)
@@ -35,43 +48,91 @@
         "adsp_aa_manager_start_or_restart" "adsp_aa_manager_poll_teardown" "adsp_aa_manager_stop"
         "adsp_aa_manager_destroy"))
 
-;; Compile the Android C shell with the NDK when it's installed. The leaf object
-;; itself is already verified and audited, so this only adds the C boundary.
-(def- check-ndk ((c cs/Core)) -> bool (!exec !io)
-  (if-some (cc (find-tool "aarch64-linux-android29-clang"))
-    (and (run-ok (append (cons cc (core-flags c)) (list "-Werror" "-c" (core-src c ".c") "-o" (core-obj c "core_android"))))
-         (progn (print "[OK] AAudio core C shell: Android NDK API-29 compile") t))
-    (skip "AAudio core C shell: aarch64-linux-android29-clang not found")))
+;; Exact signatures for the standalone strict verifier, which won't take them from the dump it's
+;; checking. Slices take two words each. x86-64 passes six words in registers and the rest on the
+;; stack, including open_stream's seventh argument; AArch64 passes eight in registers. Kernel,
+;; platform, selector and replay callbacks return an integer that isn't a pointer (r=3), while the
+;; test hook returns nothing (r=2).
+(def- aa-verify-flags ((target str)) -> (list str)
+  (let ((x64 (equal target "x86-64-linux")))
+    (list "--extern-c-scalar"
+          (s/join-nonempty
+            (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_aa_chunk_prep" "adsp_s_sh_aa_ctx_init"
+                  "adsp_s_sh_aa_stream_info_ok" "adsp_s_sh_aa_default_info" "adsp_s_sh_aa_cb_gate"
+                  "adsp_s_sh_core_val_prep" "adsp_s_sh_aa_mgr_init" "calloc" "free"
+                  "adsp_validate_kernel_vtable" "adsp_slab_alloc" "adsp_slab_free" "adsp_monotonic_ns"
+                  "adsp_gate_close_and_wait" "adsp_producer_gate_init" "adsp_producer_pause_and_wait"
+                  "adsp_producer_resume" "adsp_shim_stats_init" "adsp_shim_stats_record_frames") ",")
+          "--extern-c-fp-args"
+          (s/join-nonempty
+            (list "adsp_s_sh_core_cfg_ok=0:0:5:i"
+                  (if x64 "adsp_s_sh_aa_chunk_prep=0:2:6:i" "adsp_s_sh_aa_chunk_prep=0:0:8:i")
+                  (if x64 "adsp_s_sh_aa_ctx_init=0:4:6:i" "adsp_s_sh_aa_ctx_init=0:2:8:i")
+                  "adsp_s_sh_aa_stream_info_ok=0:0:4:i" "adsp_s_sh_aa_default_info=0:0:4:i"
+                  "adsp_s_sh_aa_cb_gate=0:0:6:i"
+                  (if x64 "adsp_s_sh_core_val_prep=0:2:6:i" "adsp_s_sh_core_val_prep=0:0:8:i")
+                  (if x64 "adsp_s_sh_aa_mgr_init=0:2:6:i" "adsp_s_sh_aa_mgr_init=0:0:8:i")
+                  "calloc=0:0:2:i" "free=0:0:1:n" "adsp_validate_kernel_vtable=0:0:2:i"
+                  "adsp_slab_alloc=0:0:3:i" "adsp_slab_free=0:0:3:n" "adsp_monotonic_ns=0:0:0:i"
+                  "adsp_gate_close_and_wait=0:0:2:i" "adsp_producer_gate_init=0:0:1:n"
+                  "adsp_producer_pause_and_wait=0:0:2:i" "adsp_producer_resume=0:0:1:n"
+                  "adsp_shim_stats_init=0:0:1:n" "adsp_shim_stats_record_frames=0:0:2:n"
+                  "@ctx-create=0:3:0" "@run-hook=0:2:0" "@run-direct=0:3:0" "@callback-body=0:3:0"
+                  "@stop-wait-close=0:3:0" "@abort-rc=0:3:0" "@ensure-slab=0:3:0"
+                  (if x64 "@open-negotiate=0:3:1" "@open-negotiate=0:3:0")
+                  "@call-selector=0:3:0" "@call-replay=0:3:0" "@start-alloc=0:3:0") ","))))
 
-;; Compile the leaf for one target, writing the generated header the C shell includes.
+;; Compile the leaf for one target, writing the generated header the contract check reads.
 (def- build-leaf ((c cs/Core) (target str) (api (list str))) -> bool (!exec !io)
-  (compile-checked (core-root c) target (core-src c (core-leaf-file c)) (core-obj c target) (append (core-leaf-flags c) api)
-                   (list "--emit-struct-defs" "--emit-header" (core-path c "adsp_aaudio_core_leaf_s.h"))))
+  (compile-checked-verify (core-root c) target (core-src c (core-leaf-file c)) (core-obj c target)
+                            (append (core-leaf-flags c) api) (aa-verify-flags target)
+                   (list "--emit-header" (core-path c "adsp_aaudio_core_leaf_s.h"))))
 
 ;; Verify and audit all three ELF targets, even when the host can't run them.
 (def- verify-objects ((c cs/Core)) -> bool (!exec !io !fs-ro)
   (let ((audit (lambda ((target str) (machine i64)) -> bool
-                 (audit-elf-imports "AAudio core" target machine (core-obj c target) (expected-syms) (shim-imports)))))
+                 (audit-elf-public "AAudio core" target machine (core-obj c target) (expected-syms) (public-syms) (core-imports)))))
     (and (build-leaf c "x86-64-linux" nil) (build-leaf c "aarch64-linux" nil)
          (build-leaf c "aarch64-linux-android" (list "--android-api" "29"))
          (compile-checked (core-root c) "x86-64-linux" (sh/path-join (core-root c) "ext/audio_rt/native/adsp_shim_leaf_s.aln")
                           (core-obj c "shim-header") (list "--allow-fp-simd")
                           (list "--emit-header" (core-path c "adsp_shim_leaf_s.h")))
          (progn (print "[OK] AAudio core objects: x86-64 Linux, AArch64 Linux and Android arm64 strict verification") t)
-         (audit "x86-64-linux" 62) (audit "aarch64-linux" 183) (audit "aarch64-linux-android" 183) (check-ndk c))))
+         (audit "x86-64-linux" 62) (audit "aarch64-linux" 183) (audit "aarch64-linux-android" 183))))
+
+;; Link the core into a shared library with the gate and its leaves. The public API is exported and
+;; no policy leaf is, so a plugin gets no jump slot for one.
+(def- audit-core-dso ((c cs/Core) (leaf str)) -> bool (!exec !io)
+  (let ((so (core-path c "libaaudio_core.so")) (nm (find-tool "nm")))
+    (cond
+      ((not (s/contains (core-target c) "-linux")) (skip "AAudio core DSO: host isn't Linux"))
+      ((null nm) (skip "AAudio core DSO: nm not found"))
+      (t (and (run-ok (list (core-cc c) "-shared" "-fPIC" "-Wl,-z,defs" leaf (core-obj c "shim") (core-obj c "native")
+                            (core-obj c "native_core") (core-obj c "gate") "-pthread" "-lm" "-o" so))
+              (let* ((r (sh/exec-cmd (list nm "-D" "--defined-only" so) ""))
+                     (names (s/split-ws (at r 1)))
+                     (has? (lambda ((sym str)) -> bool (not (null (member sym names))))))
+                (cond ((not (= (at r 0) 0)) (progn (print-err (cat "[FAIL] AAudio core DSO nm:\n" (at r 2))) nil))
+                      ((not (and (all? has? (public-syms)) (not (any? has? (expected-syms)))))
+                       (progn (print-err (cat "[FAIL] AAudio core DSO exports:\n" (at r 1))) nil))
+                      (t (progn (print "[OK] AAudio core DSO: public API exported, 0 policy leaves") t)))))))))
+
+;; Whether a predicate holds for every name, or for one of them.
+(def- all? ((f (fn (str) bool)) (xs (list str))) -> bool (or (null xs) (and (f (car xs)) (all? f (cdr xs)))))
+(def- any? ((f (fn (str) bool)) (xs (list str))) -> bool (and (not (null xs)) (or (f (car xs)) (any? f (cdr xs)))))
 
 ;; Run parity, the linked adapter, both register guard sets and every mutant on a supported host.
 (def- host-tests ((c cs/Core)) -> bool (!exec !io !fs !fs-ro)
   (let ((target (core-target c)) (leaf (core-obj c (core-target c))) (shell (core-obj c "core")))
     (and (or (not (equal target "aarch64-apple-darwin")) (build-leaf c target nil))
-         (build-core c) (check-leaf-layouts shell target (leaf-records))
+         (build-core c) (check-contract c)
          (run-harness c "parity" shell leaf nil) (run-harness c "adapter" shell leaf nil)
-         (guards-trap? c leaf) (audit-dso c leaf) (kill-leaf c (leaf-mutations))
-         (kill-shell c "adapter" (append (adapter-mutations) (stray-mutations))
-                     (lambda ((obj str) (row (list str))) -> bool (run-harness c "adapter" obj leaf row))))))
+         (guards-trap? c leaf) (audit-core-dso c leaf) (kill-leaf c (leaf-mutations))
+         (kill-leaf-by c (append (adapter-mutations) (stray-mutations))
+                       (lambda ((obj str) (row (list str))) -> bool (run-harness c "adapter" shell obj row))))))
 
 ;; Audit all three objects, then run the host tests.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
-  (run-suite "AAudio" "android" "aaudio" (expected-syms) (adapter-calls) (header-pins)
-             "[OK] aaudio core leaf parity: 13427 cases" "[FAIL] aaudio core leaf parity: " "_leaf_s.als" (aa-core-leaf-flags)
+  (run-suite-leaf "AAudio" "android" "aaudio" (expected-syms) (adapter-calls) (header-pins)
+             "[OK] aaudio core leaf parity: 13427 cases" "[FAIL] aaudio core leaf parity: " "_leaf_s.als" (aa-core-leaf-flags) aa-verify-flags
              verify-objects host-tests))

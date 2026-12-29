@@ -60,13 +60,16 @@
     (if (null names) nil (cons (cat "--globalize-symbol=adsp_" (car names)) (globalize-flags (cdr names)))))
 
   ;; Build modes of the suite with their flags. The timed ones bound the commit latency, and the interposer mode also links
-  ;; and preloads `so` and runs the rack in the interposer's callback scope.
+  ;; and preloads `so` and runs the rack and the AAudio core in the interposer's callback scope.
   (type Modes (list (pair str (list str))))
   (def timed-modes ((tmp str) (so str)) -> Modes
     (list (cons "ubsan_trap" (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
           (cons "rt_interpose" (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so (cat "-Wl,-rpath," tmp)
                                      (sh/path-join tmp "rack_scope_s.o") "-Wl,--wrap=adsp_swap_rack_process"
-                                     "-Wl,--defsym=__wrap_adsp_swap_rack_process=adsp_test_rack_process_in_scope"))))
+                                     "-Wl,--defsym=__wrap_adsp_swap_rack_process=adsp_test_rack_process_in_scope"
+                                     "-Wl,--wrap=adsp_aa_data_callback" "-Wl,--wrap=adsp_aa_data_callback_ex"
+                                     "-Wl,--defsym=__wrap_adsp_aa_data_callback=adsp_test_aa_callback_in_scope"
+                                     "-Wl,--defsym=__wrap_adsp_aa_data_callback_ex=adsp_test_aa_callback_ex_in_scope"))))
 
   ;; Compiler flags of the two sanitizers that need a runtime library.
   (def- sanitizer-flags ((tag str)) -> (list str)
@@ -103,7 +106,7 @@
                                  (obj "nsb_bridge.o") (obj (cat "audio_bridge_atomic" tsan)) (obj (cat "adsp_coreaudio_duplex_leaf_s" tsan))
                                  (src "native/adsp_gate.c") (src "native/adsp_fifo.c")
                                  (src "apple/adsp_coreaudio_core.c") (src "apple/adsp_coreaudio_duplex.c")
-                                 (src "android/adsp_aaudio_core.c") (src "android/adsp_aaudio_duplex.c")
+                                 (src "android/adsp_aaudio_duplex.c")
                                  (inlines-obj tmp tag) ksrc "-pthread" "-lm"))
                    (append (list "env" "-u" "ADSP_SHIM_UNTIMED" (if sanitized "ADSP_SHIM_SANITIZED=1" "ADSP_SHIM_SANITIZED=0"))
                            (if (equal tag "rt_interpose") (list (cat "LD_PRELOAD=" so)) nil)))

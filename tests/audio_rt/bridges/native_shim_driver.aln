@@ -5,7 +5,7 @@
 
 (import native_shim_mods.shim_common :only (chk))
 (import native_shim_mods.shim_core_a :only (test-1-startup-and-parity test-2-validity-bus))
-(import native_shim_mods.shim_core_b :only (test-3-chunking-and-ts test-4-gate-concurrency))
+(import native_shim_mods.shim_core_b :only (test-3-chunking-and-ts test-3b-aa-no-stats test-4-gate-concurrency))
 (import native_shim_mods.shim_duplex_tests :only (test-10-duplex-hardening test-11-duplex-pins))
 (import native_shim_mods.shim_mgr_a :only (test-5-ca-manager test-6-aa-manager test-7-restart-stress))
 (import native_shim_mods.shim_mgr_b :only (test-8-hardening test-9-aa-inv-state-race))
@@ -15,11 +15,11 @@
 
 
 ;; Check positive infinity (0x7f800000) and the largest finite f32 (0x7f7fffff)
-;; before executing all 16 native shim certification suites.
+;; before executing every native shim certification suites.
 (def main () -> i64 (!io !ffi)
   (let ((tot (+ (chk (not (finite-f32-bits? 2139095040)) "f32 infinity is not finite")
                 (chk (finite-f32-bits? 2139095039) "largest f32 is finite")
-                (test-1-startup-and-parity) (test-2-validity-bus) (test-3-chunking-and-ts) (test-4-gate-concurrency)
+                (test-1-startup-and-parity) (test-2-validity-bus) (test-3-chunking-and-ts) (test-3b-aa-no-stats) (test-4-gate-concurrency)
                 (test-5-ca-manager) (test-6-aa-manager) (test-7-restart-stress) (test-8-hardening)
                 (test-9-aa-inv-state-race) (test-10-duplex-hardening) (test-11-duplex-pins) (test-12-swap-functional)
                 (test-13-swap-audit) (test-14-swap-neg) (test-15-swap-bench) (test-16-swap-tsan-stress))))

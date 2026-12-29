@@ -61,7 +61,8 @@
         (list
           (leaf "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s" (list fp))
           (leaf "ext/audio_rt/android/adsp_aaudio_core_leaf_s.als" "adsp_aaudio_core_leaf_s" (aa-core-leaf-flags))
-          (leaf "ext/audio_rt/android/adsp_aaudio_core_leaf_s.als" "adsp_aaudio_core_leaf_s_tsan" (cons "--tsan-atomics" (aa-core-leaf-flags)))
+          (leaf "ext/audio_rt/android/adsp_aaudio_core_leaf_s.als" "adsp_aaudio_core_leaf_s_tsan"
+                (cons "--tsan-atomics" (aa-core-leaf-flags)))
           (leaf "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s" nil)
           (leaf "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s" nil)
           (alien-job root tmp target "ext/audio_rt/linux/adsp_rt_interpose_s.als" "adsp_rt_interpose_s.o" (interposer-flags))

@@ -2,14 +2,14 @@
 ;;; CoreAudio and AAudio core leaf suites share (not a suite itself).
 
 (module apple.core_leaf_suite
-  (export run-ok skip compile-checked audit-elf audit-elf-imports audit-dso build-core link-harness run-harness guards-trap?
-          kill-leaf kill-leaf-by kill-shell run-suite Core core-root core-dir core-target core-cc core-path core-obj core-src core-flags
-          core-leaf-file core-leaf-flags)
+  (export run-ok skip compile-checked compile-checked-verify audit-elf audit-elf-imports audit-elf-public audit-dso build-core link-harness run-harness guards-trap?
+          kill-leaf kill-leaf-by kill-shell run-suite run-suite-leaf Core core-root core-dir core-target core-cc core-path core-obj core-src core-flags
+          core-leaf-file core-leaf-flags core-verify-flags)
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool repo-root))
   (import bridges.leaf_suite_helpers :only (cmd-ok host-target alien-s-cmd verify-obj-cmd plant-once all-p count-p bad))
-  (import bridges.core_header_pins :only (check-pins readelf-c))
+  (import bridges.core_header_pins :only (check-pins readelf-c compile-header-probe))
   (import bridges.core_driver_boundary
     :only (build-gate-inlines build-guards check-guard-faults compile-driver compile-context-slot))
 
@@ -18,7 +18,8 @@
   ;; flags that source needs. Leaves with flags of their own call the shared shim leaves.
   (struct Core (root str) (dir str) (target str) (cc str) (name str) (folder str) (stem str)
           (leaves (list str)) (calls (list str)) (pins (list (list str))) (parity-ok str) (parity-bad str)
-          (leaf-file str) (leaf-flags (list str)))
+          (leaf-file str) (leaf-flags (list str)) (shell bool)
+          (verify-flags (fn (str) (list str) !pure)))
 
   ;; Run one tool and print both diagnostics on failure.
   (def run-ok ((cmd (list str))) -> bool (!exec !io) (cmd-ok (cat "[FAIL] " (car cmd) "\n") cmd))
@@ -35,10 +36,17 @@
   ;; Emit a hidden object with --verify-ir, then verify its machine code again under strict rules. Both steps
   ;; get the target flags in `both`.
   (def compile-checked ((root str) (target str) (src str) (obj str) (both (list str)) (tail (list str))) -> bool (!exec !io)
+    (compile-checked-verify root target src obj both nil tail))
+
+  ;; The same compile and independent verification, with the C and callback signatures the standalone
+  ;; verifier can't take from the dump itself. The compiler derives its own copy for --verify-ir, so a
+  ;; signature that changes on only one side stops the suite.
+  (def compile-checked-verify ((root str) (target str) (src str) (obj str) (both (list str))
+                               (verify (list str)) (tail (list str))) -> bool (!exec !io)
     (let ((mir (cat obj ".mir")))
       (and (run-ok (alien-s-cmd root (append (list "--hidden" "-O2" "--verify-ir") both) target src obj
                                 (append (list "--emit-mir" mir) tail)))
-           (run-ok (verify-obj-cmd root both target mir obj nil)))))
+           (run-ok (verify-obj-cmd root (append both verify) target mir obj nil)))))
 
   ;; Names of the symbols nm leaves undefined, without the signature companions that every import brings along.
   (def- imports ((lines (list str)) (acc (list str))) -> (list str)
@@ -93,8 +101,39 @@
   ;; Symbol rows without imports and signature companions.
   (def- own-rows ((lines (list str))) -> (list str)
     (cond ((null lines) nil)
-          ((or (s/contains (car lines) " UND ") (s/contains (car lines) " xa_leafsig_adsp_s_")) (own-rows (cdr lines)))
+          ((or (s/contains (car lines) " UND ") (s/contains (car lines) " xa_leafsig_")) (own-rows (cdr lines)))
           (t (cons (car lines) (own-rows (cdr lines))))))
+
+  ;; The same ELF audit for a core with no C shell: its policy leaves stay hidden, its public API is
+  ;; the only default-visibility global, and its imports are exactly the names the suite lists.
+  (def audit-elf-public ((name str) (label str) (machine i64) (obj str) (leaves (list str)) (public (list str)) (externs (list str)))
+      -> bool (!exec !io !fs-ro)
+    (let ((bs (read-file obj)) (nm (find-tool "nm")) (re (or (find-tool "readelf") (find-tool "llvm-readelf")))
+          (tag (cat name " ELF " label)))
+      (and (or (and (>= (len bs) 64) (= (byte bs 0) 127) (equal (sub bs 1 4) "ELF") (= (byte bs 4) 2)
+                    (= (byte bs 16) 1) (= (byte bs 17) 0) (= (byte bs 18) machine) (= (byte bs 19) 0))
+               (bad (cat "[FAIL] " tag ": wrong header")))
+           (if-some (p nm)
+             (or (imports-only? p obj externs) (bad (cat "[FAIL] " tag ": undefined symbols")))
+             (skip (cat tag " imports: nm not found")))
+           (if-some (p re)
+             (let* ((r (readelf-c p (list "-sW" obj))) (rows (own-rows (s/split-lines (at r 1)))))
+               (or (and (= (at r 0) 0) (public-leaves? rows leaves public))
+                   (bad (cat "[FAIL] " tag ": " (at r 1) (at r 2)))))
+             (skip (cat tag " exports: readelf not found")))
+           (progn (if (and nm re)
+                    (print (cat "[OK] " tag ": " (str (len leaves)) " GLOBAL HIDDEN, " (str (len public))
+                                " GLOBAL DEFAULT, " (str (len externs)) " UND"))) t))))
+
+  ;; True when the wanted leaves and public functions are the only globals, each with its own visibility.
+  (def- public-leaves? ((lines (list str)) (leaves (list str)) (public (list str))) -> bool
+    (let ((row? (lambda ((sym str) (vis str)) -> bool
+                  (= (count-p (lambda ((l str)) -> bool
+                                (and (s/contains l (cat "GLOBAL " vis)) (s/contains l "FUNC")
+                                     (s/ends-with (s/trim l) (cat " " sym)))) lines) 1))))
+      (and (= (count-p (lambda ((l str)) -> bool (s/contains l " GLOBAL ")) lines) (+ (len leaves) (len public)))
+           (all-p (lambda ((sym str)) -> bool (row? sym "HIDDEN")) leaves)
+           (all-p (lambda ((sym str)) -> bool (row? sym "DEFAULT")) public))))
 
   ;; Link the host leaves, and the shim leaves they call, into a shared library, which must hold no dynamic export and no jump slot.
   (def audit-dso ((c Core) (leaf str)) -> bool (!exec !io)
@@ -135,14 +174,23 @@
            (build-guards cc target (core-calls c) (core-obj c "adapter-guard"))
            (compile-context-slot root target (core-obj c "slot"))
            (build-gate-inlines cc (cat "-I" (sh/path-join root "ext/audio_rt")) (core-obj c "gate-inlines"))
-           (run-ok (append (cons cc flags) (list "-g" "-fno-eliminate-unused-debug-types" "-c" shell "-o" obj)))
-           (check-pins cc shell obj flags target (core-pins c))
+           (if (core-shell c)
+             (and (run-ok (append (cons cc flags) (list "-g" "-fno-eliminate-unused-debug-types" "-c" shell "-o" obj)))
+                  (check-pins cc shell obj flags target (core-pins c)))
+             ;; A core with no C shell still needs the public header's debug info for every pin. The
+             ;; probe defines only a reference table, so it links beside the leaf without changing it.
+             (let ((header (sh/path-join root (cat "ext/audio_rt/" (core-folder c) "/adsp_" (core-stem c) ".h"))))
+               (and (compile-header-probe cc header obj flags
+                      (append (core-calls c) (list "adsp_shim_stats_record_frames" "adsp_gate_publish_ready" "adsp_gate_open")))
+                    (check-pins cc header obj flags target (core-pins c)))))
            (run-ok (append (cons cc flags) (list "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                                  "-o" (core-obj c "gate")))))))
 
   ;; Everything the parity driver or the adapter links except its register guards.
   (def- harness-objects ((c Core) (kind str) (shell str) (leaf str)) -> (list str)
-    (if (equal kind "parity") (list (core-obj c "driver") leaf (core-obj c "shim"))
+    (if (equal kind "parity")
+      (append (list (core-obj c "driver") leaf (core-obj c "shim"))
+              (if (core-shell c) nil (list (core-obj c "native") (core-obj c "native_core") (core-obj c "gate"))))
       (list (core-obj c "adapter") (core-obj c "gate-inlines") (core-obj c "slot") (core-obj c "gate") shell
             (core-obj c "native") (core-obj c "native_core") (core-obj c "shim") leaf)))
 
@@ -189,10 +237,11 @@
 
   ;; Compile each leaf fault under the same strict verification and hand the object to `dies?`.
   (def kill-leaf-by ((c Core) (rows (list (list str))) (dies? (fn (str (list str)) bool (!exec !io)))) -> bool (!exec !io !fs !fs-ro)
-    (let ((file (core-path c "mutant.aln")) (obj (core-obj c "mutant")))
+    (let ((file (core-path c "mutant.aln")) (obj (core-obj c "mutant")) (verify (funcall (core-verify-flags c) (core-target c))))
       (kill-rows (cat (core-name c) " core leaf") (read-file (core-src c (core-leaf-file c))) file rows
         (lambda ((row (list str))) -> bool
-          (and (compile-checked (core-root c) (core-target c) file obj (core-leaf-flags c) nil)
+          (and (compile-checked-verify (core-root c) (core-target c) file obj (core-leaf-flags c)
+                                      verify nil)
                (dies? obj row))))))
 
   ;; Compile each C fault and hand the object to `dies?`, which runs the linked adapter where sequencing faults live.
@@ -205,13 +254,25 @@
 
   ;; Audit every target in a private directory, then run the host tests where the host and a C compiler allow. Runs
   ;; from the checkout root or through the audio suite's isolated job directory.
-  (def run-suite ((name str) (folder str) (stem str) (leaves (list str)) (calls (list str)) (pins (list (list str)))
+  (def- run-suite-mode ((shell bool) (verify-flags (fn (str) (list str) !pure)) (name str) (folder str) (stem str) (leaves (list str)) (calls (list str)) (pins (list (list str)))
                   (parity-ok str) (parity-bad str) (leaf-file str) (leaf-flags (list str)) (audits (fn (Core) bool (!exec !io !fs-ro)))
                   (tests (fn (Core) bool (!exec !io !fs !fs-ro)))) -> i64 (!io !exec !fs !fs-ro !try)
     (sh/with-temp-dir (cat stem "-core-leaf")
       (lambda ((dir str)) -> i64
         (let* ((target (host-target t)) (cc (or (find-tool "cc") ""))
                (c (make-core (repo-root) dir target cc name folder stem leaves calls pins parity-ok parity-bad
-                         leaf-file leaf-flags))
+                         leaf-file leaf-flags shell verify-flags))
                (why (cond ((equal target "") "unsupported host target") ((equal cc "") "cc not found") (t ""))))
-          (if (and (audits c) (if (equal why "") (tests c) (skip (cat name " core parity, adapter and mutants: " why)))) 0 1))))))
+          (if (and (audits c) (if (equal why "") (tests c) (skip (cat name " core parity, adapter and mutants: " why)))) 0 1)))))
+  ;; A core whose C shell still owns the public API, or one whose leaf owns it outright.
+  (def run-suite ((name str) (folder str) (stem str) (leaves (list str)) (calls (list str)) (pins (list (list str)))
+                  (parity-ok str) (parity-bad str) (leaf-file str) (leaf-flags (list str)) (audits (fn (Core) bool (!exec !io !fs-ro)))
+                  (tests (fn (Core) bool (!exec !io !fs !fs-ro)))) -> i64 (!io !exec !fs !fs-ro !try)
+    (run-suite-mode t (lambda ((_target str)) -> (list str) nil) name folder stem leaves calls pins parity-ok parity-bad leaf-file leaf-flags audits tests))
+  (def run-suite-leaf ((name str) (folder str) (stem str) (leaves (list str)) (calls (list str)) (pins (list (list str)))
+                       (parity-ok str) (parity-bad str) (leaf-file str) (leaf-flags (list str))
+                       (verify-flags (fn (str) (list str) !pure))
+                       (audits (fn (Core) bool (!exec !io !fs-ro))) (tests (fn (Core) bool (!exec !io !fs !fs-ro))))
+      -> i64 (!io !exec !fs !fs-ro !try)
+    (run-suite-mode nil verify-flags name folder stem leaves calls pins parity-ok parity-bad leaf-file leaf-flags audits tests))
+)

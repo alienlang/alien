@@ -302,18 +302,14 @@ build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir \
   --file ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln \
   --out-obj <out>/adsp_auv3_objc_leaf_s.o \
   --emit-header <out>/adsp_auv3_objc_leaf_s.h
-# The AAudio core also needs its own policy leaves, which call the shared shim leaves above. Android spells the
-# target out in full, because the API level is part of the object contract:
-aa_externs=adsp_s_sh_core_cfg_ok:5:gpr:0,adsp_s_sh_aa_ctx_init:10:gpr:0,adsp_s_sh_aa_validate_cb:3:gpr:0
-aa_externs=$aa_externs,adsp_s_sh_aa_cb_gate:6:gpr:0,adsp_s_sh_core_val_prep:8:gpr:0,adsp_s_sh_aa_chunk_prep:8:gpr:0
-aa_externs=$aa_externs,adsp_s_sh_interleave:4:gpr:0,adsp_s_sh_zero_u32:3:gpr:0,adsp_s_sh_aa_stop_step:3:gpr:0
-aa_externs=$aa_externs,adsp_s_sh_aa_wait_rem:4:gpr:0,adsp_s_sh_slab_reusable:5:gpr:0
-aa_externs=$aa_externs,adsp_s_sh_aa_stream_info_ok:4:gpr:0,adsp_s_sh_aa_default_info:4:gpr:0
+# The AAudio core is this one leaf object, which calls the shared shim leaves above. Android spells the
+# target out in full, because the API level is part of the object contract. It has no C file.
+aa_externs=adsp_s_sh_aa_validate_cb:3:gpr:0,adsp_s_sh_interleave:4:gpr:0,adsp_s_sh_zero_u32:3:gpr:0
+aa_externs=$aa_externs,adsp_s_sh_aa_stop_step:3:gpr:0,adsp_s_sh_aa_wait_rem:4:gpr:0,adsp_s_sh_slab_reusable:5:gpr:0
 build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-linux-android --android-api 29 \
-  --allow-extern-leaf "$aa_externs" --file ext/audio_rt/android/adsp_aaudio_core_leaf_s.als \
+  --allow-extern-c --allow-fp-simd --allow-extern-leaf "$aa_externs" \
+  --file ext/audio_rt/android/adsp_aaudio_core_leaf_s.als \
   --out-obj <out>/adsp_aaudio_core_leaf_s.o --emit-header <out>/adsp_aaudio_core_leaf_s.h
-aarch64-linux-android29-clang -std=c11 -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> \
-  -c ext/audio_rt/android/adsp_aaudio_core.c -o <out>/adsp_aaudio_core.o
 build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
   --file ext/audio_rt/clap/adsp_clap_leaf_s.aln \
   --out-obj <out>/adsp_clap_leaf_s.o --emit-header <out>/adsp_clap_leaf_s.h
@@ -540,12 +536,20 @@ timings are development measurements of a test tool.
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation. [`adsp_aaudio_duplex_leaf_s.als`](../ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als) owns admission, the callback-private capture FIFO, and bus assembly. C keeps the SDK and kernel calls, gate entry and exit, and the far-end and send FIFOs, whose other end is on another thread.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and
-  link the object into the same executable or shared library as the adapter. The AAudio core has the same
-  shape: callback steps and plain lifecycle state live in `adsp_aaudio_core_leaf_s.als`, while the C shell
-  keeps kernel and platform dispatch, gate entry and exit, the teardown word, allocation and hooks, because
-  Typed Alien-S has no indirect C calls. The object exports 23 hidden leaves, imports 13 of the shared shim
-  leaves and has no data and no dynamic exports. A rendered callback spends one direct call to admit the
-  block, plus two for each kernel call.
+  link the object into the same executable or shared library as the adapter. The AAudio core now lives
+  entirely in [`adsp_aaudio_core_leaf_s.als`](../ext/audio_rt/android/adsp_aaudio_core_leaf_s.als). Its hidden
+  policy leaves still decide admission, chunking, negotiation and lifecycle steps, while the public half
+  enters and leaves the gate, dispatches kernels and platform operations, runs hooks, and owns allocation,
+  selector and replay handling, bounded stop waits, polling and destruction. The object exports 13 public
+  functions and 27 hidden policy leaves.
+
+  Channel tables live on the callback stack, so the real-time path allocates nothing and assumes no room
+  past the public context. A start allocates one small control-thread block for its active and selected
+  kernel tables, stream information and adopted vtable words, because the verifier couldn't follow spilled
+  selector and replay callbacks beside large stack records. The leaf doesn't enter the optional RT
+  interposer scope itself, since Typed Alien-S can't make that call conditional in the way the old
+  preprocessor did. A host running under the interposer enters the scope first; the test build wraps both
+  callback entry points at link time, and the Oboe Alien path enters it explicitly.
 - **Plugin Formats, Win64 COFF & Cross-Pillar Bridges (`x64_obj_coff*.aln`, [`x64_audit_coff.aln`](../lib/audio_rt/x64_mods/x64_audit_coff.aln), `ext/audio_rt/{clap,apple,windows}`, [`os_media_bridge.aln`](../lib/audio_rt/os_media_bridge.aln), [`lib/browser/web_legacy_mods/web_audio_dsp.aln`](../lib/browser/web_legacy_mods/web_audio_dsp.aln))**:
   - Direct zero-clang Win64 ABI & COFF `.obj` emitter with `.pdata`/`.xdata` unwind generation, independent COFF decoder, software unwind walker, and fail-closed auditor (`audit-x64-coff`, CLI `--target coff`).
   - Real-time plugin and Windows shims: CLAP v1.2 adapter (`ext/audio_rt/clap/adsp_clap_adapter.{h,c}`,
