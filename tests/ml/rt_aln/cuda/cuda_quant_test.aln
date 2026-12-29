@@ -2344,6 +2344,7 @@
                        (c/f32->bf16-bits 2139095039) (c/f32->bf16-bits 2139095040) (c/f32->bf16-bits 4286578688) (c/f32->bf16-bits 2139095041))
           '(16256 16256 16257 16258 32640 32640 65408 32704))
     (same "FP8 codes" (list (q/fp8-encode 1.0) (q/fp8-encode -448.0) (q/fp8-encode 1.0e6) (q/fp8-encode 0.0) (q/fp8-decode 126) (q/fp8-decode 1)) '(56 254 126 0 448.0 0.001953125))
+    (same "prod-ok edge" (list (c/prod-ok? 4294967295 4294967297) (c/prod-ok? 18446744073709551615 1) (c/prod-ok? 4294967296 4294967296)) '(t t nil))
     (each-code! 0)))
 ;; Every finite FP8 code decodes and encodes to itself.
 (def- each-code! ((i any)) -> any
