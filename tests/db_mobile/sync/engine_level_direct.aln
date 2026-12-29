@@ -1,0 +1,230 @@
+;;; tests/db_mobile/sync/engine_level_direct.aln -- Group 5: code that opens the files of a device itself, the replay
+;;; that must be complete before it may write, and the kinds of state that it must know.
+(module engine_level_direct
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.engine :as en)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.sim :as sm)
+  (import sync_fixtures :as f)
+  (import engine_level_device :only (Dev dev-fs dev-cs dev-n reply-cs FREE with-cs after salt log-name file ok eng man
+                                     ckpt open row put-row join core-dev local-dev synced indexed local-indexed zeros))
+  (import engine_level_sessions :only (ready eput refused-p rot-code stage-code ecode sizes scan-end scan direct
+                                       refused-on new-col keys migrate-empty))
+  (export remade writable claim direct-cases)
+
+  ;; Replay the first n frames of the logs of d (all when n is large).
+  (def- replay ((d Dev) (e en/Engine) (fs (list rc/ReplayedFrame)) (n i64)) -> en/Engine
+    (if (or (null fs) (fx<= n 0)) e
+      (let* ((f (rc/replayedframe-frame (car fs))))
+        (replay d (f/must "frame" (en/eng-apply-replay-frame-checked e (lg/frame-opcode f) (lg/frame-lsn f)
+                                  (lg/adml-frame-payload (file d (rc/replayedframe-log-name (car fs))) f) t)) (cdr fs) (fx- n 1)))))
+  ;; Manifest m with other structures, segments and logs.
+  (def remade ((m sg/Manifest) (structs (list sg/StructEntry)) (segs (list sg/SegEntry)) (logs (list sg/LogEntry))) -> sg/Manifest
+    (sg/make-manifest-feat (sg/manifest-generation m) (sg/manifest-dur-mode m) (sg/manifest-dur-class m) (sg/manifest-heap-budget m)
+      (sg/manifest-schema-fp m) (sg/manifest-schema-version m) (sg/manifest-cut-lsn m) (sg/manifest-durable-frontier m)
+      (sg/manifest-active-log-seq m) structs segs logs (sg/manifest-feat-flags m)))
+
+  ;; Make the read-only engine e of device d writable with the open-end manifest of a complete scan. `size` is the size of
+  ;; the new log and `late` moves its first LSN.
+  (def- promote ((d Dev) (e en/Engine) (size i64) (late i64)) -> (res/Result en/Engine en/EngErr)
+    (let* ((n (dev-n d)) (m0 (man (dev-fs d)))
+           (m (rc/openendplan-manifest (f/must "plan" (rc/build-open-end-manifest 0 m0 (scan d) n (fx+ n 1) (salt (fx+ n 1))))))
+           (ls (sg/manifest-logs m)) (a (f/last ls))
+           (a1 (sg/make-logentry (sg/logentry-seq a) (sg/logentry-name a) (sg/logentry-salt a) (fx+ (sg/logentry-first-lsn a) late)
+                                 0))
+           (m1 (remade m (sg/manifest-structs m) (sg/manifest-segs m) (append (f/take (fx- (len ls) 1) ls) (list a1)))))
+      (en/eng-promote-writable-open e m1 (put (sizes d (sg/manifest-logs m0) (map)) (fx+ n 1) size) 1 n nil)))
+  ;; Codes of both checkpoints and of a rotation, and of a write to a row of table tid, as one number of two-digit groups.
+  (def- refusals ((e en/Engine) (tid i64)) -> i64
+    (fx+ (fx* 1000000 (ecode (en/eng-ckpt-start e 90 (FREE))))
+         (fx+ (fx* 10000 (rot-code e 90 90))
+              (fx+ (fx* 100 (ecode (en/eng-rotate-start e 90 "ROTSALT1")))
+                   (stage-code e (list (cd/OpPut tid (row (en/engine-pub-snap e) tid 1 "lost"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Group 5: code that opens the files itself
+  ;; ---------------------------------------------------------------------------
+
+  ;; Engine of a complete scan of d, opened directly, with its first n frames replayed.
+  (def- opened ((d Dev) (how i64) (n i64)) -> en/Engine
+    (let ((s (scan d))) (replay d (f/must "direct open" (direct d how s)) (rc/replayresult-frames s) n)))
+
+  ;; Each way to a writable engine over the files of d: opened writable, or opened read-only and promoted (both openers); and
+  ;; whether code-of gives n for all three.
+  (def writable ((d Dev) (how i64)) -> en/Engine
+    (let ((e (opened d how 1000))) (if (fx= how 0) (f/must "finish" (en/eng-finish-open-phase e))
+                                       (f/must "promote" (promote d e 36 0)))))
+  (def- each-way ((name str) (d Dev) (n i64) (code-of (fn (en/Engine) i64))) -> bool
+    (and (f/want (cat name ", writable") n (code-of (writable d 0))) (f/want (cat name ", promoted") n (code-of (writable d 1)))
+         (f/want (cat name ", promoted by the second opener") n (code-of (writable d 2)))))
+  ;; The state in the manifest is known on each of them: `want` holds the refusals for a write to table tid.
+  (def- direct-knows ((name str) (d Dev) (tid i64) (want i64)) -> bool
+    (each-way (cat "direct open knows the manifest: " name) d want (lambda ((e en/Engine)) -> i64 (refusals e tid))))
+
+  ;; An engine whose replay stopped after n frames of d refuses everything that would lose the rest: finishing the open,
+  ;; both checkpoints, a rotation (`codes`), a migration and the promotion, also with an end of the new log that fits.
+  (def- unreplayed ((name str) (d Dev) (n i64) (codes i64)) -> bool
+    (let* ((e (opened d 0 n)) (r (opened d 1 n)) (late (fx- (en/engine-published-lsn r) (rc/replayresult-final-lsn (scan d))))
+           (is (lambda ((what str) (want i64) (got i64)) -> bool (f/want (cat "incomplete replay, " name ": " what) want got))))
+      (and (is "finish" 6 (ecode (en/eng-finish-open-phase e))) (is "checkpoints and rotation" codes (fx/ (refusals e 5) 100))
+           (is "migration" 6 (ecode (en/eng-migrate-add-nullable-col e 5 (new-col "c4") 4 (val/col-limit-bytes 64) (FREE))))
+           (is "promotion" 6 (ecode (promote d r 36 0))) (is "promotion that fits" 6 (ecode (promote d r 36 late))))))
+
+  ;; Log 4 starts at LSN 1 and the later ones at LSN 9. Scan up to LSN end that read these logs up to these ends.
+  (def- fact-log ((sq i64)) -> sg/LogEntry (sg/make-logentry sq (log-name sq) (salt sq) (if (fx= sq 4) 1 9) 0))
+  (def- fact-scan ((end i64) (torn bool) (ends (list (pair i64 i64)))) -> rc/ReplayResult
+    (rc/make-replayresult nil end
+      (f/map-list (lambda ((x (pair i64 i64))) -> rc/ClosedLog (rc/make-closedlog (fact-log (car x)) (cdr x))) ends) torn))
+
+  ;; What recover.aln reads from a manifest that lists segs and logs, for combinations that no checkpoint writes.
+  (def- fact-cases () -> bool
+    (let* ((seg (lambda ((k i64) (nm str)) -> sg/SegEntry (sg/make-segentry k nm 200 7 5 1 1)))
+           (two (list (fact-log 4) (fact-log 5)))
+           (mk (lambda ((segs (list sg/SegEntry)) (logs (list sg/LogEntry)) (fr i64) (aseq i64)) -> sg/Manifest
+                 (sg/make-manifest 3 2 1 9999 (f/copies 48 32) 1 fr fr aseq nil segs logs)))
+           ;; The register segment of a session with sync that found no sync state, at LSN 2 and checkpoint 3.
+           (empty-b (f/must "segment" (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-REGISTERS) (f/copies 48 32) 1 0 0 2 32 3)
+                                                      (cat "ADRG" (bytes-byte 1) (zeros 27)))))
+           (no-regs (sg/make-segentry (sg/SEG-KIND-REGISTERS) "seg-3-2.adms" (len empty-b)
+                                      (bytes-crc32c empty-b 0 (fx- (len empty-b) 4)) 2 0 0))
+           (rows (seg 2 "seg-3-0.adms")) (regs (seg 3 "seg-3-2.adms")) (regs4 (seg 3 "seg-4-2.adms")) (index (vv/KEPT-INDEX))
+           (sync (vv/KEPT-SYNC))
+           (kept (lambda ((name str) (want i64) (segs (list sg/SegEntry))) -> bool
+                   (f/want (cat "kept state: " name) want (rc/manifest-kept (mk (cons (seg 1 "genesis.adms") segs) two 2 5)))))
+           ;; End of logs 4 and 5 with a durable end, the sizes of both logs, and their scan.
+           (end2 (lambda ((name str) (want i64) (fr i64) (s4 i64) (s5 i64) (r rc/ReplayResult)) -> bool
+                   (f/want (cat "end of two logs: " name) want
+                           (rc/manifest-replay-end (mk nil two fr 5) r (put (put (map) 4 s4) 5 s5)))))
+           ;; Logs 4, 5 and 6, where 5 and 6 start at LSN 9: scanned ends (-1 = not read) and the sizes of 5 and 6.
+           (end3 (lambda ((name str) (want i64) (e4 i64) (e5 i64) (e6 i64) (s6 i64)) -> bool
+                   (f/want (cat "end of three logs: " name) want
+                           (rc/manifest-replay-end (mk nil (append two (list (fact-log 6))) 2 6)
+                                                   (fact-scan 8 nil
+                                                              (cons (cons 4 e4)
+                                                                    (cons (cons 6 e6) (if (fx< e5 0) nil (list (cons 5 e5))))))
+                                                   (put (put (put (map) 4 100) 5 100) 6 s6)))))
+           (four (fact-scan 8 nil (list (cons 4 8)))) (both (fact-scan 8 nil (list (cons 4 8) (cons 5 12))))
+           (bare (fact-scan 8 nil (list (cons 4 8) (cons 5 8))))
+           (none (list (cons 4 0) (cons 5 0))))
+      (and (kept "rows" 0 (list rows)) (kept "search only" index (list (seg 4 "seg-3-3.adms")))
+           (kept "rows and vectors" index (list rows (seg 6 "seg-3-3.adms")))
+           (kept "rows and registers" sync (list rows regs)) (kept "two register segments" sync (list regs regs4))
+           (kept "two row segments" 0 (list rows (seg 2 "seg-4-0.adms")))
+           (kept "empty registers" 0 (list no-regs)) (kept "empty registers first" sync (list no-regs regs4))
+           (kept "empty registers last" sync (list regs4 no-regs))
+           (kept "registers and index" 3 (list regs (seg 5 "seg-3-4.adms")))
+           (end2 "4 read, 5 bare" 8 2 100 36 four) (end2 "later durable end" 20 20 100 36 four) (end2 "both read" 12 2 100 36 both)
+           (f/want "end of two logs: no sizes, both read" 12 (rc/manifest-replay-end (mk nil two 2 5) both (map)))
+           (f/want "end of two logs: no sizes, 5 not read" -1 (rc/manifest-replay-end (mk nil two 2 5) four (map)))
+           (end2 "nothing but a torn tail" 8 2 100 36 (fact-scan 0 t none))
+           (end2 "torn tail behind frames" 15 2 100 36 (fact-scan 15 t none))
+           (end2 "nothing in a log with bytes" -1 2 100 36 (fact-scan 0 nil none))
+           (end2 "nothing in bare logs" 8 2 36 36 (fact-scan 0 nil none))
+           (end2 "5 has bytes and is not read" -1 2 100 37 four)
+           (end2 "the same after a torn tail" -1 2 100 37 (fact-scan 0 t (list (cons 4 0))))
+           ;; A file shorter than a header is not a bare header either, even an empty one.
+           (end2 "5 is bare" 8 2 100 36 bare) (end2 "5 is short" -1 2 100 35 bare) (end2 "5 has one byte" -1 2 100 1 bare)
+           (end2 "5 is empty" -1 2 100 0 bare)
+           ;; Log 6 starts where log 5 starts, so 5 is empty. That says nothing about 4, about 6 itself, about a log
+           ;; the scan did not read, or about an end before the start.
+           (end3 "5 is empty" 8 8 8 8 36) (end3 "nothing in 4" -1 0 8 8 36) (end3 "6 has bytes" -1 8 8 8 100)
+           (end3 "5 not read" -1 8 -1 8 36)
+           (end3 "5 ends before its start" -1 8 7 8 36)
+           (f/chk "active log" (and (null (rc/active-log two 4)) (null (rc/active-log nil 5))
+                                    (not (null (rc/active-log two 5))))))))
+
+  ;; Logs must be scanned and replayed to the end before a session may write or drop a file.
+  (def- replay-cases () -> bool
+    (let* ((d (put-row (put-row (open (local-dev)) 5 1 "a") 5 2 "b")) (c (put-row (ckpt d) 5 3 "c")) (r (opened d 1 1000))
+           (rot (f/must "rotate" (sm/sim-db-rotate (ready c) (fx+ (dev-n c) 1) "ROTSALT3" nil)))
+           (q (after c (sm/simdb-fs (f/must "write" (eput rot 5 4 "d"))) 2)) (mq (man (dev-fs q)))
+           (short (f/must "short scan" (direct q 0 (short-scan q t))))
+           (scanned (lambda ((name str) (want i64) (x Dev) (s (? rc/ReplayResult))) -> bool
+                      (f/want name want (ecode (direct x 0 s)))))
+           (end (lambda ((name str) (want i64) (x Dev) (fs (list rc/ReplayedFrame))) -> bool
+                  (let* ((m (man (dev-fs x))) (logs (sg/manifest-logs m)))
+                    (f/want name want (rc/manifest-replay-end m (rc/make-replayresult fs 0 (claim logs) t) (sizes x logs (map)))))))
+           (promoted (lambda ((name str) (want i64) (size i64) (late i64)) -> bool
+                       (f/want name want (ecode (promote d r size late))))))
+      (and (unreplayed "none of the log" d 0 60606) (unreplayed "one frame missing" d 1 60606)
+           (unreplayed "after a checkpoint" c 0 60606)
+           (unreplayed "sync frames replayed, one missing" (put-row (put-row (join (open (core-dev))) 1 1 "a") 1 2 "b") 2 151506)
+           (direct-knows "complete replay of local rows" d 5 0) (direct-knows "complete replay after a checkpoint" c 5 0)
+           ;; A writable open needs a scan of every log that holds more than its header.
+           (scanned "no scan" 1 d nil) (scanned "scan that ends early" 1 d (scan-end 0))
+           (scanned "scan of no log" 1 d (rc/make-replayresult nil 9 nil nil))
+           (scanned "scan of no log of a new database" 0 (core-dev) (rc/make-replayresult nil 0 nil nil))
+           (f/chk "the case has a checkpoint and a later durable end in its manifest"
+                  (and (fx> (sg/manifest-cut-lsn mq) 0) (fx> (sg/manifest-durable-frontier mq) (sg/manifest-cut-lsn mq))))
+           (f/want "a scan that finds less than the manifest promises does not lower the bar" 6
+                   (ecode (en/eng-finish-open-phase short)))
+           (f/want "also with the checkpoint loaded" 6 (ecode (en/eng-ckpt-start short 90 (FREE))))
+           ;; The frames of a scan raise the bar, whatever else it reports.
+           (end "checkpoint, no frames" 2 c nil) (end "checkpoint and frames" 3 c (rc/replayresult-frames (scan c)))
+           (end "no checkpoint, no frames" 0 d nil) (end "no checkpoint, frames" 2 d (rc/replayresult-frames (scan d)))
+           (scanned "a scan that finds nothing in a log with frames, and no torn tail, is no scan" 1 q (short-scan q nil))
+           (scanned "the same after a checkpoint" 1 c (short-scan c nil))
+           ;; Promotion needs a new log that holds nothing and starts at the next LSN.
+           (promoted "new log with a byte" 6 37 0) (promoted "new log that starts late" 6 36 1)
+           (promoted "new log that starts early" 6 36 -1)
+           (promoted "new log" 0 36 0)
+           (f/want "read-only handles may stop early" 0 (ecode (en/eng-finish-open-phase (f/must "read-only" (direct d 1 nil))))))))
+  ;; A scan of the logs of d that claims to have found nothing, or nothing but a torn tail.
+  (def- short-scan ((d Dev) (torn bool)) -> rc/ReplayResult
+    (rc/make-replayresult nil 0 (claim (sg/manifest-logs (man (dev-fs d)))) torn))
+  (def claim ((xs (list sg/LogEntry))) -> (list rc/ClosedLog)
+    (f/map-list (lambda ((x sg/LogEntry)) -> rc/ClosedLog (rc/make-closedlog x 0)) xs))
+
+  ;; Row segments of format 2, and only those, stay marked in the manifest of an engine-level rotation, also a second one
+  ;; and one after a promotion, so that every session can open the database again.
+  (def- format-cases () -> bool
+    (let* ((d (put-row (open (local-dev)) 5 1 "a"))
+           (v (ckpt (with-cs d (reply-cs (ok (dev-cs d) (pr/OP-MAINTAIN) (vec (pr/MvInt 30) (pr/MvInt 2) (pr/MvInt (FREE))))))))
+           (n (dev-n v))
+           (r1 (f/must "rotate" (sm/sim-db-rotate (ready v) (fx+ n 1) "ROTSALT1" nil)))
+           (r2 (f/must "rotate" (sm/sim-db-rotate r1 (fx+ n 2) "ROTSALT2" nil)))
+           (d2 (after v (sm/simdb-fs r2) 3)) (w (f/must "write" (eput (ready d2) 5 2 "b")))
+           (o (open (after d2 (sm/simdb-fs w) 1)))
+           (flag (lambda ((e en/Engine)) -> i64
+                   (sg/manifest-feat-flags (f/must "manifest" (sg/admn-decode (en/rotatestartresult-manifest-bytes
+                                                                              (f/must "rotate"
+                                                                                      (en/eng-rotate-start e 90 "ROTSALT1")))))))))
+      (and (f/chk "format 2 before and after two rotations"
+                  (and (fx= (sg/manifest-feat-flags (man (dev-fs v))) 1) (fx= (sg/manifest-feat-flags (man (sm/simdb-fs r2))) 1)))
+           (each-way "format 2 is marked" v 1 flag) (each-way "format 1 gets no mark" (ckpt d) 0 flag)
+           (f/chk "format 2 database opens again with all rows" (fx= (f/must "count" (en/eng-table-row-count (eng o) 5)) 2)))))
+
+  ;; A checkpoint by a session with sync lists a register segment even when there is no sync state. The first filling by an
+  ;; engine-level session stays allowed then, and its rows sync. A group without rows is sync state.
+  (def- empty-cases () -> bool
+    (let* ((c0 (ckpt (open (core-dev)))) (n (dev-n c0)) (ms (sg/manifest-segs (man (dev-fs c0))))
+           (a (f/must "first filling" (eput (ready c0) 1 1 "first")))
+           (b (f/must "checkpoint" (sm/sim-db-checkpoint a (fx+ n 1) nil nil)))
+           (o1 (join-late (after c0 (sm/simdb-fs a) 1))) (o2 (join-late (after c0 (sm/simdb-fs b) 2)))
+           (lo (ckpt (put-row (open (core-dev)) 5 1 "local")))
+           (g (ckpt (join (open (core-dev))))) (gs (sg/manifest-segs (man (dev-fs g))))
+           (mg (ckpt (open (migrate-empty c0 1)))))
+      (and (f/chk "the case has a register segment" (and (fx= (len ms) 3) (fx= (len gs) 3)
+                  (fx= (sg/segentry-length (car (reverse ms))) 116) (fx= (sg/segentry-length (car (reverse gs))) 116)))
+           (f/chk "first filling keeps its rows" (and (fx= o1 1) (fx= o2 1)))
+           (f/chk "first filling after local rows and after a migration"
+                  (and (res/ok-p (eput (ready lo) 1 1 "x")) (res/ok-p (eput (ready mg) 1 1 "x"))
+                       (res/ok-p (sm/sim-db-checkpoint (ready mg) (fx+ (dev-n mg) 1) nil nil))))
+           (refused-on "checkpointed group without rows" g nil)
+           (f/chk "checkpointed group without rows: synced write" (refused-p (eput (ready g) 1 1 "x"))))))
+  ;; Number of rows of table 1 that have a version after the next open with sync.
+  (def- join-late ((d Dev)) -> i64 (keys (open d) 1))
+
+  ;; Every kind of state on every way to a writable engine, then the other groups of direct callers.
+  (def direct-cases () -> bool
+    (and (direct-knows "registers" (ckpt (synced 1)) 1 15150015) (direct-knows "sync frames" (synced 1) 1 15150015)
+         (direct-knows "registers, local write" (ckpt (synced 1)) 5 15150000)
+         (direct-knows "registers and index" (ckpt (indexed)) 1 15151515)
+         (direct-knows "index of local rows" (ckpt (local-indexed)) 1 15151500)
+         (fact-cases) (replay-cases) (format-cases) (empty-cases))))

@@ -1,0 +1,245 @@
+;;; tests/db_mobile/sync/sync_power_world.aln -- Both devices with the message on its way and every version ever seen,
+;;; the steps of a history, and the power cuts at every point of it.
+(module sync_power_world
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.store :as st)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync :as sy)
+  (import admq_device_fixtures :as fx)
+  (import sync_power_device :only (Dev dev-fs dev-ahead bad-dev bad-code DevR NO-POWER with-fs call rep commit
+                                   flush-tail ckpt open new-dev val-text vals-text row-vals row-text put-item))
+  (export write-args solo-world World make-world world-x world-y world-wire world-why with-devs look roots stop-code
+          WorldR placed write start deliver finish equal-roots power-off again Sum make-sum sum-cuts sum-why world
+          run-seeds)
+
+  ;; Single-row write argument builder and solo world shorthand.
+  (def write-args ((tid i64) (pk i64) (txt str) (n i64)) -> (vec pr/Mv)
+    (vec (fx/mv-list (pr/MvList (put-item tid pk txt n))) (pr/MvInt (fx/FREE)) (pr/MvInt 200000)))
+  (def solo-world ((d Dev) (tid i64)) -> World (make-world d d nil 0 "" 0 tid 1 (map) (map) ""))
+
+  ;; The world: both devices, the message on its way, and what was ever seen
+  ;; `role` and `wire` are the message on its way: a request to the other side (0) or an answer to it (1), "" for none;
+  ;; `to-x` its receiver. `now` is the true time and also numbers the writes. `tid` and `pk` name the row that x wrote last.
+  ;; `vers` maps every register version seen anywhere to its value, `rows` holds every row that a write made, and `why`
+  ;; names the first broken rule ("" for none).
+  (struct World (x Dev) (y Dev) (to-x bool) (role i64) (wire str) (now i64) (tid i64) (pk i64)
+          (vers (map str str)) (rows (map str bool)) (why str))
+  ;; World with other devices.
+  (def with-devs ((w World) (x Dev) (y Dev)) -> World
+    (make-world x y (world-to-x w) (world-role w) (world-wire w) (world-now w) (world-tid w) (world-pk w) (world-vers w)
+                (world-rows w) (world-why w)))
+  ;; World with another message on its way.
+  (def- with-msg ((w World) (to-x bool) (role i64) (wire str)) -> World
+    (make-world (world-x w) (world-y w) to-x role wire (world-now w) (world-tid w) (world-pk w) (world-vers w)
+                (world-rows w) (world-why w)))
+  ;; World with a broken rule, unless one is noted already.
+  (def- broken ((w World) (why str)) -> World
+    (if (not (equal (world-why w) "")) w
+      (make-world (world-x w) (world-y w) (world-to-x w) (world-role w) (world-wire w) (world-now w) (world-tid w)
+                  (world-pk w) (world-vers w) (world-rows w) why)))
+  ;; World with the seen versions vers.
+  (def- with-vers ((w World) (vers (map str str))) -> World
+    (make-world (world-x w) (world-y w) (world-to-x w) (world-role w) (world-wire w) (world-now w) (world-tid w)
+                (world-pk w) vers (world-rows w) (world-why w)))
+
+  ;; Note one register version of row `key`; the same version with another value breaks the first rule.
+  (def- see ((w World) (key str) (v rg/RegVer) (value str)) -> World
+    (let* ((k (cat key "@" (cd/u60-to-dec (rg/regver-hlc v)) "." (cd/u60-to-dec (rg/regver-replica v))))
+           (old (get-or (world-vers w) k nil)))
+      (cond
+        ((null old) (with-vers w (put (world-vers w) k value)))
+        ((equal old value) w)
+        (t (broken w (cat "version " k " is " old " and " value))))))
+  ;; Note the columns of a cell row.
+  (def- see-cells ((w World) (key str) (ks (list i64)) (m (map i64 rg/CellReg))) -> World
+    (if (null ks) w
+      (let ((c (get m (car ks))))
+        (see-cells (see w (cat key "/" (cd/u60-to-dec (car ks))) (rg/cellreg-ver c)
+                        (match (rg/cellreg-val c) ((rg/CellValErased) "erased") ((rg/CellValVal v) (val-text v))))
+                   key (cdr ks) m))))
+  ;; Note the rows of the table with cells.
+  (def- see-cell-rows ((w World) (ks (list i64)) (m (map i64 rg/CellRow))) -> World
+    (if (null ks) w
+      (let* ((r (get m (car ks))) (key (cat "1/" (cd/u60-to-dec (car ks)))) (l (rg/cellrow-live r)))
+        (see-cell-rows (see-cells (see w key (rg/livereg-ver l) (match (rg/livereg-state l) ((rg/LiveDeleted) "dead") (_ "live")))
+                                  key (map-keys (rg/cellrow-cols r)) (rg/cellrow-cols r))
+                       (cdr ks) m))))
+  ;; Note the rows of the table with whole rows.
+  (def- see-whole-rows ((w World) (ks (list i64)) (m (map i64 rg/RowGranRow))) -> World
+    (if (null ks) w
+      (let ((r (get m (car ks))))
+        (see-whole-rows (see w (cat "2/" (cd/u60-to-dec (car ks))) (rg/rowgranrow-ver r)
+                             (match (rg/rowgranrow-val r) ((rg/RowRegDeleted) "dead") ((rg/RowRegAlive vs) (vals-text vs 0 "live"))))
+                        (cdr ks) m))))
+  ;; Every visible row must be one that a write made.
+  (def- known-rows ((w World) (d Dev) (tid i64) (pk i64)) -> World
+    (cond
+      ((fx> tid 2) w)
+      ((fx> pk 3) (known-rows w d (fx+ tid 1) 1))
+      (t (let ((s (row-text tid (row-vals d tid pk))))
+           (known-rows (if (or (equal s "") (has (world-rows w) s)) w (broken w (cat "nobody wrote " s))) d tid (fx+ pk 1))))))
+  ;; Note all registers and rows that device d shows.
+  (def- look-at ((w World) (d Dev)) -> World
+    (let* ((ts (sy/syncreplica-tables (rep d))) (c (sy/synctable-cell-rows (get ts 1))) (r (sy/synctable-row-rows (get ts 2))))
+      (known-rows (see-whole-rows (see-cell-rows w (map-keys c) c) (map-keys r) r) d 1 1)))
+  ;; Note what both devices show.
+  (def look ((w World)) -> World (look-at (look-at w (world-x w)) (world-y w)))
+  ;; Digests of all synced tables.
+  (def roots ((d Dev) (tids (list i64)) (acc str)) -> str (fx/roots-digest (rep d) tids acc nil))
+  ;; Steps of a history
+  ;; A step returns the world also when it fails.
+  (struct Stop (w World) (code i64))
+  (type WorldR (res/Result World Stop))
+
+  ;; World after an operation of device x (`at-x`) or y.
+  (def placed ((w World) (at-x bool) (r DevR)) -> WorldR
+    (match r
+      ((res/Ok d) (res/Ok (if at-x (with-devs w d (world-y w)) (with-devs w (world-x w) d))))
+      ((res/Err b) (res/Err (make-stop (if at-x (with-devs w (bad-dev b) (world-y w)) (with-devs w (world-x w) (bad-dev b))) (bad-code b))))))
+  ;; Device x or y.
+  (def- dev-of ((w World) (at-x bool)) -> Dev (if at-x (world-x w) (world-y w)))
+  ;; Wall clock of a device.
+  (def- clock ((w World) (d Dev)) -> i64 (fx+ (fx+ 100000 (fx* 10 (world-now w))) (dev-ahead d)))
+
+  ;; Pseudo-random number below m for draw i of the seed.
+  (def- rnd ((seed i64) (i i64) (m i64)) -> i64
+    (let* ((a (fxmod (fx+ (fx* (fx+ seed 1) 48271) (fx* (fx+ i 1) 7919)) 2147483647))
+           (b (fxmod (fx* a 16807) 2147483647)) (c (fxmod (fx* (fxxor b (fxshr b 13)) 48271) 2147483647)))
+      (fxmod (fxshr c 5) m)))
+
+  ;; Write row (tid, pk): a new row (kind 0 and 1), only its title (2) or its deletion (3). The row counts as written from
+  ;; the start, because a cut can lose the answer and keep the row.
+  (def write ((w0 World) (at-x bool) (tid i64) (pk i64) (kind i64)) -> WorldR
+    (let* ((n (fx+ (world-now w0) 1)) (d (dev-of w0 at-x)) (old (row-vals d tid pk)) (k (if (null old) 0 kind))
+           (name (cat "w" (cd/u60-to-dec n))) (title (pr/MvStr name))
+           (new (if (fx= k 3) "" (row-text tid (vec (dbt/DbInt pk) (dbt/DbText name)
+                                                    (if (and (fx= k 2) (not (null old))) (vec-ref old 2) (dbt/DbInt n))))))
+           (w (make-world (world-x w0) (world-y w0) (world-to-x w0) (world-role w0) (world-wire w0) n
+                          (if at-x tid (world-tid w0)) (if at-x pk (world-pk w0)) (world-vers w0)
+                          (if (equal new "") (world-rows w0) (put (world-rows w0) new t)) (world-why w0)))
+           (item (cond
+                   ((fx= k 2) (vec (pr/MvInt 3) (pr/MvInt tid) (pr/MvInt pk) (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) title))))))
+                   ((fx= k 3) (vec (pr/MvInt 4) (pr/MvInt tid) (pr/MvInt pk)))
+                   (t (put-item tid pk name n))))
+           (r (call d (pr/OP-WRITE) (vec (pr/MvList (vec (pr/MvList item))) (pr/MvInt (fx/FREE)) (pr/MvInt (clock w d))))))
+      (if (not (fx= (fx/reply-code r) 0)) (res/Err (make-stop w (fx/reply-code r)))
+        (fx/try-ok w1 (placed w at-x (commit d r (fx/r-int r 0) (fx/r-str r 1) (fx/r-bool r 2)))
+          (res/Ok (look (if (equal (row-text tid (row-vals (dev-of w1 at-x) tid pk)) new) w1 (broken w1 "a write shows another row"))))))))
+  ;; Commit what a sync operation staged and send its message, if any, to the other device.
+  (def- send ((w World) (at-x bool) (d Dev) (r fx/Reply) (role i64) (wire str)) -> WorldR
+    (fx/try-ok w1 (placed w at-x (commit d r (fx/r-int r 3) (fx/r-str r 4) (fx/r-bool r 5))) (res/Ok (look (with-msg w1 (not at-x) role wire)))))
+  ;; Start or resume a pass at device x or y.
+  (def start ((w0 World) (at-x bool)) -> WorldR
+    (let* ((w (with-msg w0 nil 0 "")) (d (dev-of w at-x))
+           (r (call d (pr/OP-SYNC-PASS) (fx/pass-args "peer" (fx+ 1 (world-now w)) 1000))))
+      (if (fx= (fx/reply-code r) 0) (send w at-x d r 0 (fx/r-str r 1)) (res/Err (make-stop w (fx/reply-code r))))))
+  ;; Hand the message on its way to its receiver, whose own message then replaces it.
+  (def deliver ((w0 World)) -> WorldR
+    (if (equal (world-wire w0) "") (res/Ok w0)
+      (let* ((at-x (world-to-x w0)) (role (world-role w0)) (w (with-msg w0 nil 0 "")) (d (dev-of w at-x))
+             (r (call d (pr/OP-SYNC-STEP) (fx/step-args role "peer" (world-wire w0) (clock w d) 2))))
+        (if (fx= (fx/reply-code r) 0) (send w at-x d r (fx- 1 role) (fx/r-str r (if (fx= role 0) 0 1)))
+          (res/Err (make-stop w (fx/reply-code r)))))))
+
+  ;; Run step i of a history.
+  (def- run-step ((w World) (seed i64) (i i64)) -> WorldR
+    (let* ((k (rnd seed (fx* i 7) 16)) (at-x (fx= (rnd seed (fx+ (fx* i 7) 1) 2) 0))
+           (tid (fx+ 1 (rnd seed (fx+ (fx* i 7) 2) 2))) (pk (fx+ 1 (rnd seed (fx+ (fx* i 7) 3) 3))) (kind (rnd seed (fx+ (fx* i 7) 4) 4)))
+      (cond
+        ((fx< k 3) (write w t tid pk kind))
+        ((fx< k 5) (write w nil tid pk kind))
+        ((fx< k 7) (start w at-x))
+        ((fx< k 13) (deliver w))
+        ((fx= k 13) (placed w at-x (ckpt (dev-of w at-x))))
+        ((fx= k 14) (placed w at-x (flush-tail (dev-of w at-x))))
+        (t (placed w at-x (fx/try-ok d (flush-tail (dev-of w at-x)) (open d)))))))
+
+  ;; The power cut and what follows
+  ;; Deliver messages until the pass ends.
+  (def finish ((w World) (fuel i64)) -> WorldR
+    (cond
+      ((equal (world-wire w) "") (res/Ok w))
+      ((fx<= fuel 0) (res/Ok (broken w "a pass without end")))
+      (t (fx/try-ok w1 (deliver w) (finish w1 (fx- fuel 1))))))
+  ;; Both replicas must be equal after a pass.
+  (def equal-roots ((w World)) -> World
+    (if (equal (roots (world-x w) (list 1 2) "") (roots (world-y w) (list 1 2) "")) w (broken w "replicas differ")))
+  ;; Cut the power of x: what it did not flush is gone, or all there when only the process died (`kept`).
+  (def power-off ((w World) (kept bool)) -> World
+    (let ((x (world-x w))) (with-devs w (with-fs x (st/sim-crash (dev-fs x) (not kept)) 0) (world-y w))))
+  ;; Reopen x. The power goes off again at storage operation k of that (0: it stays on), and then the next open succeeds.
+  (def- reopen ((w World) (k i64)) -> WorldR
+    (let ((x (world-x w)))
+      (match (placed w t (open (with-fs x (dev-fs x) k)))
+        ((res/Ok w1) (res/Ok (with-devs w1 (with-fs (world-x w1) (dev-fs (world-x w1)) 0) (world-y w1))))
+        ((res/Err b) (if (fx= (stop-code b) (NO-POWER)) (reopen (power-off (stop-w b) nil) 0) (res/Err b))))))
+  ;; Reopen x and let it write the row again that it wrote last.
+  (def again ((w World) (kind i64) (k i64)) -> WorldR
+    (fx/try-ok w1 (reopen w k) (write (look w1) t (world-tid w1) (world-pk w1) kind)))
+  ;; Deliver n messages of a pass.
+  (def- some-steps ((w World) (n i64)) -> WorldR
+    (if (or (fx<= n 0) (equal (world-wire w) "")) (res/Ok w) (fx/try-ok w1 (deliver w) (some-steps w1 (fx- n 1)))))
+  ;; A second cut in the middle of a pass, after n messages.
+  (def- cut-in-pass ((w World) (n i64)) -> WorldR
+    (fx/try-ok* ((w1 (start w (fx= (fxand n 1) 0))) (w2 (some-steps w1 n)))
+      (let ((w3 (power-off w2 nil)))
+        (fx/try-ok w4 (if (world-to-x w3) (res/Ok w3) (deliver w3)) (again (with-msg w4 nil 0 "") 0 0)))))
+
+  ;; What follows a cut: y may still get the last message of x, x reopens and writes, and both sync. Every fourth time the
+  ;; power goes off once more in between. Returns the first broken rule, or "".
+  (def- after-cut ((w0 World) (delivered bool) (h i64)) -> str
+    (let* ((w (if (and delivered (not (world-to-x w0))) w0 (with-msg w0 nil 0 "")))
+           (r (fx/try-ok* ((w1 (deliver w))
+                           (w2 (again (with-msg w1 nil 0 "") (fxand h 3) (if (fx= (fxmod h 7) 0) 0 (fxmod (fx/ h 7) 8))))
+                           (w3 (if (fx= (fxmod h 4) 0) (cut-in-pass w2 (fxmod (fx/ h 4) 6)) (res/Ok w2)))
+                           (w4 (start w3 (fx= (fxmod h 3) 0)))
+                           (w5 (finish w4 200)))
+                (res/Ok (equal-roots (look w5))))))
+      (match r ((res/Ok w9) (world-why w9)) ((res/Err s) (fx/status-msg (stop-code s))))))
+  ;; Totals of a run: histories and cuts, and the first broken rule ("" for none).
+  (struct Sum (hist i64) (cuts i64) (why str))
+  ;; Count one cut and note why it failed.
+  (def- count-cut ((s Sum) (at str) (why str)) -> Sum
+    (make-sum (sum-hist s) (fx+ (sum-cuts s) 1) (if (or (equal why "") (not (equal (sum-why s) ""))) (sum-why s) (cat at ": " why))))
+
+  ;; Cut the power at storage operation k, k + 1, ... of step i of a history, until the step ends before the cut.
+  (def- cuts-within ((w World) (seed i64) (i i64) (k i64) (s Sum)) -> Sum
+    (let ((x (world-x w)))
+      ;; A step that ends before operation k leaves the counter behind, but its world is not used.
+      (match (run-step (with-devs w (with-fs x (dev-fs x) k) (world-y w)) seed i)
+        ((res/Ok _) s)
+        ((res/Err b)
+         (if (not (fx= (stop-code b) (NO-POWER))) (count-cut s "step" (fx/status-msg (stop-code b)))
+           (let ((h (rnd seed (fx+ 1000 (fx+ (fx* 64 i) k)) 1000)))
+             (cuts-within w seed i (fx+ k 1)
+                          (count-cut s (cat "seed " (fx/dec seed) " step " (fx/dec i) " op " (fx/dec k))
+                                     (after-cut (power-off (stop-w b) (fx= (fxmod h 5) 0)) (fx= (fxmod h 2) 0) h)))))))))
+
+  ;; Run a history from step i on, cutting the power of x at every point of it.
+  (def- run-from ((w World) (seed i64) (i i64) (steps i64) (s Sum)) -> Sum
+    (cond
+      ((not (equal (sum-why s) "")) s)
+      ((not (equal (world-why w) "")) (count-cut s (cat "seed " (fx/dec seed) " step " (fx/dec i) " no cut") (world-why w)))
+      ((fx>= i steps) (make-sum (fx+ (sum-hist s) 1) (sum-cuts s) ""))
+      (t
+       (let ((s1 (cuts-within w seed i 1 s)))
+         (match (run-step w seed i)
+           ((res/Err b) (count-cut s1 (cat "seed " (fx/dec seed) " step " (fx/dec i)) (fx/status-msg (stop-code b))))
+           ((res/Ok w1)
+            (let ((h (rnd seed (fx+ 9000 i) 1000)) (at (cat "seed " (fx/dec seed) " after step " (fx/dec i))))
+              (run-from w1 seed (fx+ i 1) steps
+                        (count-cut (count-cut s1 at (after-cut (power-off w1 nil) t h)) (cat at " undelivered") (after-cut (power-off w1 nil) nil (fx+ h 1)))))))))))
+
+  ;; The start of a history: two replicas with one row each, x with normal durability when `soft`. The clock of y runs
+  ;; ahead in two of three histories.
+  (def world ((seed i64) (soft bool)) -> World
+    (let* ((ahead (at (vec 0 600000 5000) (rnd seed 500 3)))
+           (w (make-world (new-dev 11 soft 0) (new-dev 12 (fx= (rnd seed 501 2) 0) ahead) nil 0 "" 0 1 1 (map) (map) "")))
+      (match (fx/try-ok w1 (write w nil 1 1 0) (write w1 t 2 2 0)) ((res/Ok w2) w2) ((res/Err _) (error "first writes")))))
+  ;; Run the histories seed, seed + 1, ... below `end`.
+  (def run-seeds ((seed i64) (end i64) (soft bool) (steps i64) (s Sum)) -> Sum
+    (if (or (fx>= seed end) (not (equal (sum-why s) ""))) s
+      (run-seeds (fx+ seed 1) end soft steps (run-from (world seed soft) seed 0 steps s)))))

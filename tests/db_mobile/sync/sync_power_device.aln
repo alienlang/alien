@@ -1,0 +1,232 @@
+;;; tests/db_mobile/sync/sync_power_device.aln -- A device of the power tests: storage operations that a cut can end,
+;;; the host operations on them, and the checks that a refused operation changes nothing.
+(module sync_power_device
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.store :as st)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sim :as sm)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_core :as core)
+  (import admq_device_fixtures :as fx)
+  (export Dev make-dev dev-fs dev-cs dev-seq dev-ck dev-soft dev-tail dev-ahead bad-dev bad-code DevR NO-POWER with-fs
+          with-cs file put-raw-dev call eng rep commit flush-tail ckpt open load-only load-files inspected inspected-as
+          publish-open new-dev must val-text vals-text row-vals row-text put-item writer session-id next-id end-args
+          refuses ended now-args open-read)
+
+  ;; A device: files on the simulated store, plus the core state of its open database
+  ;; `n` numbers the log salts of the device, `seq` and `ck` are the next log sequence and checkpoint id, `soft` is normal
+  ;; durability, `tail` the last frame that is not flushed yet (0 for none), `ahead` how far its wall clock runs ahead, and
+  ;; `left` the storage operations until the power goes off (0: it stays on).
+  (struct Dev (fs st/SimFs) (cs core/CoreState) (n i64) (seq i64) (ck i64) (soft bool) (tail i64) (ahead i64) (left i64))
+  ;; A device operation returns the device also when it fails: with a status code, or NO-POWER when the power went off.
+  (struct Bad (dev Dev) (code i64))
+  (type DevR (res/Result Dev Bad))
+
+  ;; Continue with the reply when the operation succeeded, else fail with its status code.
+  (defmacro step-ok (r d expr body)
+    `(let ((,r ,expr)) (if (fx= (fx/reply-code ,r) 0) ,body (res/Err (make-bad (with-cs ,d (fx/reply-cs ,r)) (fx/reply-code ,r))))))
+
+  ;; Code of an operation that a power cut ended.
+  (def NO-POWER () -> i64 -1)
+
+  ;; Device with other files, of which `left` more operations work.
+  (def with-fs ((d Dev) (fs st/SimFs) (left i64)) -> Dev
+    (make-dev fs (dev-cs d) (dev-n d) (dev-seq d) (dev-ck d) (dev-soft d) (dev-tail d) (dev-ahead d) left))
+  ;; Device with another core state.
+  (def with-cs ((d Dev) (cs core/CoreState)) -> Dev
+    (make-dev (dev-fs d) cs (dev-n d) (dev-seq d) (dev-ck d) (dev-soft d) (dev-tail d) (dev-ahead d) (dev-left d)))
+  ;; Device with other next numbers, and the next salt.
+  (def- numbered ((d Dev) (seq i64) (ck i64)) -> Dev
+    (make-dev (dev-fs d) (dev-cs d) (fx+ (dev-n d) 1) seq ck (dev-soft d) (dev-tail d) (dev-ahead d) (dev-left d)))
+  ;; Device whose frames up to l are appended, but not flushed.
+  (def- with-tail ((d Dev) (l i64)) -> Dev
+    (make-dev (dev-fs d) (dev-cs d) (dev-n d) (dev-seq d) (dev-ck d) (dev-soft d) l (dev-ahead d) (dev-left d)))
+
+  ;; File bytes as the running process sees them ("" when absent), and raw put returning an updated device.
+  (def file ((d Dev) (nm str)) -> str (fx/sim-file (dev-fs d) nm))
+  (def put-raw-dev ((d Dev) (nm str) (bs str)) -> Dev (with-fs d (fx/put-raw (dev-fs d) nm bs t) 0))
+  ;; One storage operation that leaves fs, or the end when the power goes off before it.
+  (def- stored ((d Dev) (fs st/SimFs)) -> DevR
+    (let ((k (dev-left d))) (if (fx= k 1) (res/Err (make-bad (with-fs d (dev-fs d) 0) (NO-POWER))) (res/Ok (with-fs d fs (if (fx= k 0) 0 (fx- k 1)))))))
+  ;; Write one file without flushing it, flush one file, or both.
+  (def- put-only ((d Dev) (nm str) (bs str)) -> DevR (stored d (fx/put-raw (dev-fs d) nm bs nil)))
+  (def- flush ((d Dev) (nm str)) -> DevR (stored d (fx/put-raw (dev-fs d) nm (file d nm) t)))
+  (def- put-flush ((d Dev) (nm str) (bs str)) -> DevR (fx/try-ok d1 (put-only d nm bs) (flush d1 nm)))
+  ;; Delete the obsolete files in xs. Nothing flushes that, so a power cut brings them back.
+  (def- drop-files ((d Dev) (xs (list str))) -> DevR
+    (if (null xs) (res/Ok d) (fx/try-ok d1 (stored d (st/sim-del-raw (dev-fs d) (fx/DB) (fx/ED) (car xs) nil)) (drop-files d1 (cdr xs)))))
+
+  ;; ADMQ call and device handle accessors forwarded to shared fixtures.
+  (def call ((d Dev) (op i64) (args (vec pr/Mv))) -> fx/Reply (fx/call (dev-cs d) op args))
+  (def eng ((d Dev)) -> en/Engine (fx/eng (dev-cs d)))
+  (def rep ((d Dev)) -> sy/SyncReplica (fx/rep (dev-cs d)))
+
+  ;; Host operations: commit, checkpoint, open
+  ;; Append a staged frame and report it: as persisted and flushed, or with normal durability only as persisted unless the
+  ;; reply asks for the flush (`first`). It keeps the state d has when nothing was staged.
+  (def commit ((d0 Dev) (r fx/Reply) (lsn i64) (frame str) (first bool)) -> DevR
+    (let ((d (with-cs d0 (fx/reply-cs r))))
+      (if (fx<= lsn 0) (res/Ok d)
+        (let ((nm (fx/log-name (en/engine-active-log-seq (eng d)))) (lv (vec (pr/MvInt lsn))))
+          (fx/try-ok d1 (put-only d nm (cat (file d nm) frame))
+            (if (and (dev-soft d) (not first))
+              (step-ok p d1 (call d1 (pr/OP-PERSISTED) lv) (res/Ok (with-tail (with-cs d1 (fx/reply-cs p)) lsn)))
+              (fx/try-ok d2 (flush d1 nm)
+                (step-ok p d2 (call d2 (pr/OP-PERSISTED) lv)
+                  (let ((d3 (with-cs d2 (fx/reply-cs p))))
+                    (step-ok f d3 (call d3 (pr/OP-FLUSHED) lv) (res/Ok (with-tail (with-cs d3 (fx/reply-cs f)) 0))))))))))))
+  ;; Flush and report the frames that are only persisted.
+  (def flush-tail ((d Dev)) -> DevR
+    (if (fx= (dev-tail d) 0) (res/Ok d)
+      (fx/try-ok d1 (flush d (fx/log-name (en/engine-active-log-seq (eng d))))
+        (step-ok f d1 (call d1 (pr/OP-FLUSHED) (vec (pr/MvInt (dev-tail d)))) (res/Ok (with-tail (with-cs d1 (fx/reply-cs f)) 0))))))
+
+  ;; Write a checkpoint with its register segment, publish it and delete what it replaces.
+  (def ckpt ((d0 Dev)) -> DevR
+    (fx/try-ok d (flush-tail d0)
+      (step-ok c d (call d (pr/OP-MAINTAIN) (fx/ckpt-args (dev-ck d)))
+        (fx/try-ok* ((d1 (put-flush (with-cs (numbered d (dev-seq d) (fx+ (dev-ck d) 1)) (fx/reply-cs c)) (fx/r-str c 0) (fx/r-str c 1)))
+                     (d2 (if (equal (fx/r-str c 5) "") (res/Ok d1) (put-flush d1 (fx/r-str c 5) (fx/r-str c 6)))))
+          (step-ok w d2 (call d2 (pr/OP-WRITTEN) (vec))
+            (fx/try-ok d3 (put-flush (with-cs d2 (fx/reply-cs w)) (fx/manifest-name (fx/r-int c 2)) (fx/r-str c 4))
+              (step-ok p d3 (call d3 (pr/OP-MANIFEST-PUBLISHED) (fx/pub-args (fx/r-int c 3)))
+                (drop-files (with-cs d3 (fx/reply-cs p)) (fx/r-strs p 0)))))))))
+
+  ;; Load one file of kind 0 (segment) or 1 (log); "" ends the loading.
+  (def- load ((d Dev) (kind i64) (nm str)) -> DevR
+    (step-ok r d (if (equal nm "") (fx/load-end-call (dev-cs d))
+                  (call d (pr/OP-LOAD) (vec (pr/MvInt kind) (pr/MvStr nm) (pr/MvBytes (file d nm)) (pr/MvBool nil))))
+      (res/Ok (with-cs d (fx/reply-cs r)))))
+  ;; Load a list of segments or logs (in chunks of `size` bytes when positive, or whole), optionally ending the load.
+  (def- (load-list a) ((d Dev) (kind i64) (name (fn (a) str)) (xs (list a)) (size i64) (end? bool)) -> DevR
+    (if (null xs) (if end? (load d 1 "") (res/Ok d))
+      (let ((nm (funcall name (car xs))))
+        (fx/try-ok d1 (if (fx> size 0) (load-pieces d nm size) (load d kind nm))
+          (load-list d1 kind name (cdr xs) size end?)))))
+
+  ;; Open the database for writing, as a host does.
+  (def open ((d Dev)) -> DevR (fx/try-ok d1 (load-only d) (open-end d1)))
+  ;; Select, inspect and load the database.
+  (def load-only ((d Dev)) -> DevR (fx/try-ok d1 (inspected d t) (load-files d1)))
+  ;; Load everything that the selected manifest lists.
+  (def load-files ((d Dev)) -> DevR
+    (let ((m (core/corestate-sel-manifest (dev-cs d))))
+      (if (null m) (error "no manifest")
+        (fx/try-ok d1 (load-list d 0 sg/segentry-name (sg/manifest-segs m) 0 nil)
+          (load-list d1 1 sg/logentry-name (sg/manifest-logs m) 0 t)))))
+  ;; Select and inspect the database, for writing or only for reading (with optional open-verify mode).
+  (def inspected ((d Dev) (writable bool)) -> DevR (inspected-as d writable 0))
+  (def inspected-as ((d0 Dev) (writable bool) (verify i64)) -> DevR
+    (let ((d (with-tail (with-cs d0 (fx/new-core-state)) 0)))
+      (step-ok i d (fx/open-select-inspect (dev-fs d) writable verify)
+        (res/Ok (numbered (with-cs d (fx/reply-cs i)) (fx+ (fx/r-int i 0) 1) (fx+ (fx/r-int i 1) 1))))))
+  ;; End an open for writing. First flush what it builds on: the log if it has frames that the manifest does not call durable,
+  ;; else the selected slot.
+  (def- open-end ((d0 Dev)) -> DevR
+    (let* ((cs (dev-cs d0)) (m (core/corestate-sel-manifest cs)))
+      (if (null m) (error "no manifest")
+        (fx/try-ok d (flush d0 (if (fx> (en/engine-published-lsn (eng d0)) (sg/manifest-durable-frontier m)) (fx/log-name (sg/manifest-active-log-seq m))
+                                 (fx/manifest-name (core/corestate-sel-slot cs))))
+          (publish-open d (call d (pr/OP-OPEN-END) (fx/open-end-args (dev-seq d) (dev-n d))))))))
+  ;; Publish the new log and manifest that reply r of an open gives, and run the checkpoint that it asks for.
+  (def publish-open ((d Dev) (r fx/Reply)) -> DevR
+    (step-ok e d r
+      (fx/try-ok* ((d1 (put-flush (with-cs (numbered d (fx+ (dev-seq d) 1) (dev-ck d)) (fx/reply-cs e)) (fx/r-str e 4) (fx/r-str e 5)))
+                   (d2 (put-flush d1 (fx/manifest-name (fx/r-int e 2)) (fx/r-str e 3))))
+        (step-ok p d2 (call d2 (pr/OP-MANIFEST-PUBLISHED) (fx/pub-args (en/engine-manifest-gen (eng d2))))
+          (fx/try-ok d3 (drop-files (with-cs d2 (fx/reply-cs p)) (fx/r-strs p 0)) (if (fx/r-bool e 7) (ckpt d3) (res/Ok d3)))))))
+
+  ;; Table 1 merges cells, table 2 whole rows: id, title (required text) and score (nullable integer).
+  (def- table ((tid i64)) -> val/MobileTable
+    (val/make-mobiletable
+      (dbt/make-tableschema tid (cat "t" (cd/u60-to-dec tid)) 1 "id"
+        (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "title" 'str nil "") (dbt/make-coldef "score" 'i64 t ""))
+        nil (if (fx= tid 1) 'cell 'row))
+      (vec 1 2 3) (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-none))
+      (if (fx= tid 1) (val/SyncCell) (val/SyncRow)) nil 0))
+
+  ;; An open database with replica id rid that has joined the group.
+  (def new-dev ((rid i64) (soft bool) (ahead i64)) -> Dev
+    (match (fx/sim-create-db (list (table 1) (table 2)) (if soft (sg/DUR-MODE-NORMAL) (sg/DUR-MODE-FULL)) rid)
+      ((res/Err _) (error "create"))
+      ((res/Ok db)
+       (let* ((c (make-dev (sm/simdb-fs db) (fx/new-core-state) 2 2 1 soft 0 ahead 0))
+              (d (must (open c))) (g (call d (pr/OP-SYNC-JOIN) (fx/join-args 5))))
+         (must (commit d g (fx/r-int g 1) (fx/r-str g 2) t))))))
+  ;; The device of an operation that cannot fail.
+  (def must ((r DevR)) -> Dev
+    (match r ((res/Ok d) d) ((res/Err b) (error (if (fx< (bad-code b) 0) "status cut" (fx/status-msg (bad-code b)))))))
+
+  ;; Text of a value.
+  (def val-text ((v dbt/DbVal)) -> str
+    (match v ((dbt/DbNull) "null") ((dbt/DbInt n) (fx/dec n)) ((dbt/DbText s) (cat "'" s)) (_ (error "value"))))
+  ;; Text of the non-key values of a row.
+  (def vals-text ((vs (vec dbt/DbVal)) (i i64) (acc str)) -> str
+    (if (fx>= i (vec-len vs)) acc (vals-text vs (fx+ i 1) (cat acc "," (val-text (vec-ref vs i))))))
+
+  ;; Values of the visible row, nil when there is none.
+  (def row-vals ((d Dev) (tid i64) (pk i64)) -> (? (vec dbt/DbVal))
+    (let ((ts (get (en/dbsnap-tables (en/engine-pub-snap (eng d))) tid)))
+      (match (en/tablesnap-rows-checked ts)
+        ((res/Err _) (error "rows"))
+        ((res/Ok m) (if (has m pk) (dbt/dbrow-vals (get m pk)) nil)))))
+  ;; Text of a row of table tid, "" for none.
+  (def row-text ((tid i64) (vs (? (vec dbt/DbVal)))) -> str (if (null vs) "" (cat (cd/u60-to-dec tid) (vals-text vs 0 ""))))
+
+  ;; Write item that puts a whole row.
+  (def put-item ((tid i64) (pk i64) (name str) (n i64)) -> (vec pr/Mv)
+    (vec (pr/MvInt 2) (pr/MvInt tid) (pr/MvList (vec (pr/MvInt pk) (pr/MvList (vec (pr/MvInt pk) (pr/MvStr name) (pr/MvInt n)))))))
+
+  ;; Id that device d gives to the versions of its writes.
+  (def writer ((d Dev)) -> i64 (sy/syncreplica-replica-id (rep d)))
+  ;; An empty register store with replica id rid.
+  (def- fresh ((rid i64)) -> sy/SyncReplica
+    (match (sy/sync-replica-new rid (list (table 1) (table 2)) nil nil 1000) ((res/Ok x) x) ((res/Err _) (error "replica"))))
+  ;; Id of the session of replica rid whose first log is number n with salt s.
+  (def session-id ((rid i64) (n i64) (s str)) -> i64 (sy/syncreplica-replica-id (sy/sync-start-session (fresh rid) n s)))
+
+  ;; Id of the session that opening the files of d for writing starts.
+  (def next-id ((d Dev)) -> i64 (let ((l (must (load-only d)))) (session-id 11 (dev-seq l) (fx/salt (dev-n l)))))
+  ;; End an open: with a defer flag (`t`) the new log waits for the first change.
+  (def end-args ((d Dev) (third pr/Mv)) -> (vec pr/Mv) (vec (pr/MvInt (dev-seq d)) (pr/MvBytes (fx/salt (dev-n d))) third))
+
+  ;; True when two states have the same rows and the same published and staged register stores, writer id included.
+  (def- same-stores ((a core/CoreState) (b core/CoreState)) -> bool
+    (and (eq (core/corestate-eng a) (core/corestate-eng b)) (eq (core/corestate-sync-rep a) (core/corestate-sync-rep b)) (eq (ss/corestate-staged-sync-rep a) (ss/corestate-staged-sync-rep b))
+         (fx= (core/corestate-phase a) (core/corestate-phase b))))
+  ;; True when operation op with each of the bodies is refused on d with code (0: any) and leaves its stores alone.
+  (def refuses ((d Dev) (op i64) (code i64) (xs (list (vec pr/Mv)))) -> bool
+    (or (null xs)
+        (let* ((r (call d op (car xs))) (c (fx/reply-code r)))
+          (and (not (fx= c 0)) (or (fx= code 0) (fx= c code)) (same-stores (dev-cs d) (fx/reply-cs r)) (refuses d op code (cdr xs))))))
+  ;; Device d after an OP-OPEN-END that succeeds.
+  (def ended ((d Dev) (args (vec pr/Mv))) -> Dev
+    (let ((r (call d (pr/OP-OPEN-END) args))) (if (fx= (fx/reply-code r) 0) (with-cs d (fx/reply-cs r)) (error "open-end"))))
+  ;; Arguments that end an open now.
+  (def now-args ((d Dev)) -> (vec pr/Mv) (fx/open-end-args (dev-seq d) (dev-n d)))
+
+  ;; Load log nm in pieces of `size` bytes, 0 for whole.
+  (def- load-pieces ((d Dev) (nm str) (size i64)) -> DevR
+    (let ((b (file d nm)))
+      (if (or (fx= size 0) (fx= (len b) 0)) (load d 1 nm)
+        (step-ok r d (fx/load-chunks-cs (dev-cs d) nm b 0 size) (res/Ok (with-cs d (fx/reply-cs r)))))))
+  ;; Load all files for reading, with the logs in pieces of `size` bytes, or before the segments for -1.
+  (def- load-read ((d Dev) (m sg/Manifest) (size i64)) -> DevR
+    (if (fx< size 0)
+      (fx/try-ok* ((a (load-list d 1 sg/logentry-name (sg/manifest-logs m) 0 nil))
+                   (b (load-list a 0 sg/segentry-name (sg/manifest-segs m) 0 nil)))
+        (load b 1 ""))
+      (fx/try-ok a (load-list d 0 sg/segentry-name (sg/manifest-segs m) 0 nil)
+        (load-list a 1 sg/logentry-name (sg/manifest-logs m) size t))))
+  ;; Open for reading: for a rescue (verify 3) or as usual (0 to 2), with the logs loaded as `size` says.
+  (def open-read ((d Dev) (verify i64) (size i64)) -> DevR
+    (fx/try-ok i (inspected-as d nil verify)
+      (let ((m (core/corestate-sel-manifest (dev-cs i))))
+        (if (null m) (error "no manifest")
+          (fx/try-ok l (load-read i m size) (step-ok e l (call l (pr/OP-OPEN-END) (now-args l)) (res/Ok (with-cs l (fx/reply-cs e))))))))))
