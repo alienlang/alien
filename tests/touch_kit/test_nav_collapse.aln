@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
-;;; tests/touch_kit/test_nav_collapse.aln -- Overflow-free collapsing scroll (I_MOB_MIN & 2^40),
-;;; unified PresentStack z-order/exhaustion/convergence, and deep-link precedence & overflow checks.
+;;; tests/touch_kit/test_nav_collapse.aln -- Overflow-free collapsing scroll (I_MOB_MIN & 2^40, one-unit steps),
+;;; screen ids, unified PresentStack z-order/exhaustion/convergence, and deep-link precedence & overflow checks.
 
 (import result :as res)
 (import touch.proto_ids :as p)
@@ -377,5 +377,6 @@
                      (fx+ (fx+ (test-collapse-kernel) (test-collapse-edges rows))
                           (fx+ (test-screen-id-range) (fx+ (test-present-stack) (test-deep-link)))))))
     (if (fx= fails 0)
-      (progn (print "[PASS] test_nav_collapse (I_MOB_MIN + 2^40 + PresentStack + deep-link)") 0)
+      (progn (print "[PASS] test_nav_collapse (I_MOB_MIN + 2^40 + one-unit steps + screen ids + PresentStack + deep-link)")
+             0)
       (progn (print-err (cat "[FAIL] test_nav_collapse: " (str fails) " failures")) 1))))

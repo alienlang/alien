@@ -35,12 +35,12 @@
     t
     (progn (print (cat "[FAIL] " name)) nil)))
 
-;; n letters.
+;; n letters. The string doubles up to n, so a power of two makes nothing longer than n.
 (def- letters ((n i64) (s str)) -> str (if (>= (len s) n) (sub s 0 n) (letters n (cat s s))))
 
 ;; The size limits of strings and encoded rows (4 MiB each) and the largest u60, at the limit and one past it.
 (def- test-type-limits () -> bool !io
-  (let* ((lim 4194304) (over (letters (+ lim 1) "abcdefgh")) (full (sub over 0 lim))
+  (let* ((lim 4194304) (full (letters lim "abcdefgh")) (over (cat full "a"))
          (row (lambda ((n i64)) -> (res/Result str dbt/DbErr)
                 (dbt/enc-dbrow 1 (dbt/make-dbrow 1 (vec (dbt/DbBytes (sub over 0 n)))))))
          (head (match (row 0) ((res/Ok bs) (len bs)) (_ 0)))

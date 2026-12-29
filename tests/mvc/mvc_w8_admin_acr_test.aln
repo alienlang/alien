@@ -618,6 +618,8 @@
          (r (put-form h (login-as h 10) (cat "/admin/doc/" (str pk)) (im 40 pk 1) (list (cons "u-title" "after") (cons "u-body" "b"))
                       (list (cons "X-Test-Guard" "halt")))))
     (st-is "a change whose guard halts" r 403)
+    ;; Other refusals are 403 too: the text shows that the guard answered.
+    (chk "the guard answers a halted change" (equal (http/httpreply-body r) "guard"))
     (chk "a halted change leaves the row and the log" (and (equal (doc-title (doc-of repo pk)) "before") (fx= before (audit-count repo))))))
 
 ;; Caller-keyed tables are listed and shown read-only; edit form, PUT and DELETE answer 405 with a fixed body.
@@ -816,7 +818,7 @@
     (test-caller-keyed h repo)
     (test-stepup-first h repo)
     (test-no-step-sid-pin h repo)
-      (test-guard-halt-write h repo)
+    (test-guard-halt-write h repo)
     (test-pages h repo)
     (test-audit h repo)
     (test-noninterference h repo)
