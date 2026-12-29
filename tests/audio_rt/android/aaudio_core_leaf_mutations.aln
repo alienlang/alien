@@ -1,0 +1,70 @@
+;;; tests/audio_rt/android/aaudio_core_leaf_mutations.aln -- split from aaudio_core_leaf_s_test.aln.
+
+(module android.aaudio_core_leaf_mutations
+  (export leaf-mutations adapter-mutations stray-mutations)
+  (import bridges.core_driver_boundary :only (stray-writes))
+
+  ;; Unique replacements in the live leaf source, one fault per row.
+  (def leaf-mutations () -> (list (list str))
+    (list (list "output-only kernel loses its zero buffer" "(if (> ci 0) ci 1)" "ci")
+          (list "empty callback loses its gap" "(if (!= took_gap 0) 6 4)" "(if (!= took_gap 0) 4 4)")
+          (list "oversized counted as a bad buffer" "(if (= ve 1) (offsetof shim_stats callbacks_oversized)"
+                "(if (= ve 9) (offsetof shim_stats callbacks_oversized)")
+          (list "clean callback counted as a bad buffer" "(if (= ve 0) (return 0))" "")
+          (list "output scratch sized for one channel" "(* h_max (field-get aa_ctx output_chans ctx 0))" "h_max")
+          (list "scratch swap leaks the old buffer" "(return old)" "(return addr)")
+          (list "manager layout swaps two slab words" "(slab_bytes u32) (slab_align u32)" "(slab_align u32) (slab_bytes u32)")
+          (list "context layout loses its padding" "(scratch (array c-ptr 4)) (last_frame0_gap u32)"
+                "(last_frame0_gap u32) (scratch (array c-ptr 4))")
+          (list "direct routing inverted" "(= co speaker)" "(!= co speaker)")
+          (list "capture only needs two-byte alignment" "(= (bit-and in_addr 3) 0)" "(= (bit-and in_addr 1) 0)")
+          (list "chunk ignores the kernel limit" "(if (> rem max_frames) max_frames rem)" "(if (> rem max_frames) rem rem)")
+          (list "direct input offset in halfwords" "(* (* off ci) 4)" "(* (* off ci) 2)")
+          (list "chunk error silences frames, not samples" "(* (- frames off) speaker)" "(- frames off)")
+          (list "wait error becomes a close error" "((!= rc 0) -13)" "((!= rc 0) -14)")
+          (list "retirement forgets the context" "(field-put! aa_manager retired_ctx mgr 0 (field-get aa_manager active_ctx mgr 0))"
+                "(field-put! aa_manager retired_ctx mgr 0 0)")
+          (list "abort never resumes the producer"
+                "(if (and (= (field-get aa_manager failed mgr 0) 0) (!= (field-get aa_manager slab mgr 0) 0)) 3 1)"
+                "(if (and (= (field-get aa_manager failed mgr 0) 0) (!= (field-get aa_manager slab mgr 0) 0)) 1 1)")
+          (list "slab replacement frees the preserved slab first" "(if (= preserve_old 0) 2 3)" "(if (= preserve_old 0) 2 2)")
+          (list "restart counted backwards" "(if (!= had_active 0)" "(if (= had_active 0)")
+          (list "close-only platform runs the wait path" "(offsetof aa_manager ops)) 0)) 2 1)" "(offsetof aa_manager ops)) 0)) 2 2)")
+          (list "stray word after a four-word output" "(if (ptr-null? out) (return 0))"
+                "(if (ptr-null? out) (return 0)) (if (= (len st) 0) (ptr-put-u32! out 4 1))" "guard after edge output at ")
+          (list "stray word after the full output" "(if (ptr-null? out) (return 0))"
+                "(if (ptr-null? out) (return 0)) (if (> (len st) 0) (ptr-put-u32! out 4096 1))" "guard after output at ")))
+
+  ;; Unique replacements in the live C shell, checked through the real adapter.
+  (def adapter-mutations () -> (list (list str))
+    (list (list "unready callback goes uncounted" "(void)adsp_s_aa_cb_unready(AA_ST);" "(void)0;")
+          (list "empty callback marks the wrong gap case" "if (plan & 2) adsp_gate_mark_gap" "if (plan & 1) adsp_gate_mark_gap")
+          (list "invalid callback keeps the stream" "return aa_cb_exit(ctx, plan & 1);" "return aa_cb_exit(ctx, 0);")
+          (list "rejected callback always continues" "return (plan & 1) ? aa_stop_with_teardown(ctx) : ADSP_AA_CONTINUE;"
+                "return ADSP_AA_CONTINUE;")
+          (list "admit hook dropped" "aa_hook(ctx, ADSP_AA_HOOK_AFTER_ADMIT);" "(void)0;")
+          (list "chunk error credits every frame" "(void)adsp_s_aa_cb_rendered(AA_ST, off);"
+                "(void)adsp_s_aa_cb_rendered(AA_ST, frames);")
+          (list "stop wait path never runs" "if (begin == 2) {" "if (begin == 1) {")
+          (list "wait loop breaks on the first answer" "if (wr) break;" "if (!wr) break;")
+          (list "unstarted stream isn't closed"
+                "if (plan == 1) crc = mgr->ops.close_stream(mgr->ops.user, stream);"
+                "if (plan == 0) crc = mgr->ops.close_stream(mgr->ops.user, stream);")
+          (list "open failure unwinds as a started stream" "return aa_abort_rc(mgr, stream, nctx, 1, -6);"
+                "return aa_abort_rc(mgr, stream, nctx, 0, -6);")
+          (list "started stream never opens its gate" "(void)adsp_gate_open(&nctx->gate);" "(void)0;")
+          (list "destruction skips the live stream"
+                "if (adsp_s_aa_mgr_live(AA_SL(mgr))) (void)adsp_aa_manager_stop(mgr);" "(void)0;")
+          (list "destruction keeps the slab" "if (adsp_s_aa_can_free_slab(AA_SL(mgr))) aa_slab_release(mgr);" "(void)0;")))
+
+  ;; A stray byte on each side of every object the driver hands to the C shell. The row after the platform
+  ;; table is the write that used to land in the close-only table next to it.
+  (def stray-mutations () -> (list (list str))
+    (append (stray-writes "struct adsp_aa_ctx *ctx = (struct adsp_aa_ctx *)calloc("
+              (list (vec "kernel a" "vt" 144) (vec "slab" "slab" 8192)))
+      (append (stray-writes "if (ctx->stats) adsp_shim_stats_record_frames(ctx->stats, frames);"
+                (list (vec "stats" "ctx->stats" 96) (vec "output" "audio_data" 512) (vec "input" "in_inter_opt" 512)))
+              (stray-writes "adsp_producer_gate_init(&mgr->prod_gate);"
+                (list (vec "platform table" "ops" 64) (vec "manager" "mgr" 288))))))
+
+)

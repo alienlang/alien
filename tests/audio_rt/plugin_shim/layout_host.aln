@@ -1,0 +1,91 @@
+;;; tests/audio_rt/plugin_shim/layout_host.aln -- split from layout.aln.
+
+(module plugin_shim.layout_host
+  (export kernel-records auv3-records wasapi-records)
+
+  (import audio_rt_test_helpers :only (fld record))
+
+  (type c-field (tuple str i64 str))
+  (type c-record (pair str (pair i64 (list c-field))))
+
+  ;; The kernel vtable, its event, and the plugin descriptions.
+  (def kernel-records () -> (list c-record)
+    (list
+      (record "adsp_kernel_vtable" 144
+        (list (fld "abi_version" 0 "unsigned int (*)(void)") (fld "layout_hash" 8 "unsigned long (*)(void)")
+              (fld "slab_bytes" 16 "unsigned int (*)(void)") (fld "slab_align" 24 "unsigned int (*)(void)")
+              (fld "max_frames" 32 "unsigned int (*)(void)") (fld "channels_in" 40 "unsigned int (*)(void)")
+              (fld "channels_out" 48 "unsigned int (*)(void)") (fld "latency_frames" 56 "unsigned int (*)(void)")
+              (fld "ring_capacity" 64 "unsigned int (*)(void)") (fld "init" 72 "int (*)(void *, unsigned int)")
+              (fld "param_set" 80 "int (*)(void *, unsigned int, double)")
+              (fld "table_set" 88 "int (*)(void *, unsigned int, const float *, unsigned int)")
+              (fld "bank_set" 96 "int (*)(void *, unsigned int, const double *, unsigned int)")
+              (fld "prefault" 104 "int (*)(const void *)")
+              (fld "position" 112 "int (*)(const void *, unsigned int *)")
+              (fld "ring_push_n" 120 "int (*)(void *, const struct adsp_event *, unsigned int)")
+              (fld "process" 128 "int (*)(void *, const float *const *, float *const *, unsigned int)")
+              (fld "process_interleaved" 136 "int (*)(void *, const float *, float *, unsigned int)")))
+      (record "adsp_event" 24
+        (list (fld "kind" 0 "unsigned short") (fld "flags" 2 "unsigned short") (fld "target" 4 "unsigned int")
+              (fld "when" 8 "unsigned int") (fld "group" 12 "unsigned int") (fld "value" 16 "double")))
+      (record "adsp_param_desc" 40
+        (list (fld "id" 0 "unsigned int") (fld "name" 8 "const char *") (fld "min_val" 16 "double")
+              (fld "max_val" 24 "double") (fld "default_val" 32 "double")))
+      (record "adsp_note_map" 28
+        (list (fld "voice_count" 0 "unsigned int") (fld "base_param_id" 4 "unsigned int")
+              (fld "param_stride" 8 "unsigned int") (fld "gate_off" 12 "unsigned int")
+              (fld "freq_off" 16 "unsigned int") (fld "vel_off" 20 "unsigned int")
+              (fld "pitch_unit" 24 "unsigned int")))
+      (record "adsp_plugin_desc" 56
+        (list (fld "abi_version" 0 "unsigned int") (fld "id" 8 "const char *") (fld "name" 16 "const char *")
+              (fld "param_count" 24 "unsigned int") (fld "params" 32 "const struct adsp_param_desc *")
+              (fld "note_map" 40 "const struct adsp_note_map *") (fld "state_version" 48 "unsigned int")))))
+
+  ;; AUv3 buffers and events, and the adapter state the driver looks into.
+  (def auv3-records () -> (list c-record)
+    (list
+      (record "adsp_au_buffer" 16
+        (list (fld "num_channels" 0 "unsigned int") (fld "data_byte_size" 4 "unsigned int")
+              (fld "data" 8 "void *")))
+      (record "adsp_au_buffer_list" 16
+        (list (fld "num_buffers" 0 "unsigned int") (fld "buffers" 8 "struct adsp_au_buffer *")))
+      (record "adsp_au_render_event" 40
+        (list (fld "next" 0 "const struct adsp_au_render_event *") (fld "event_sample_time" 8 "long")
+              (fld "event_type" 16 "unsigned char") (fld "cable" 17 "unsigned char")
+              (fld "length" 18 "unsigned short") (fld "param_address" 24 "unsigned long")
+              (fld "param_value" 32 "float") (fld "midi_data" 36 "unsigned char[3]")
+              (fld "reserved" 39 "unsigned char")))
+      (record "adsp_gate" 12
+        (list (fld "word" 0 "unsigned int") (fld "ready" 4 "unsigned int") (fld "ever_opened" 8 "unsigned int")))
+      (record "adsp_auv3_active_ctx" 83344
+        (list (fld "gate" 0 "struct adsp_gate") (fld "voices.active_voice_mask" 584 "unsigned long")
+              (fld "voices.pending_note_off_mask" 592 "unsigned long")))
+      (record "adsp_auv3_adapter" 696
+        (list (fld "vt" 0 "struct adsp_kernel_vtable") (fld "desc" 144 "const struct adsp_plugin_desc *")
+              (fld "active_ctx" 160 "struct adsp_auv3_active_ctx *")))))
+
+  ;; The COM mocks' vtables, and the shim state the driver looks into.
+  (def wasapi-records () -> (list c-record)
+    (list
+      (record "adsp_wasapi_audio_client_vtbl" 40
+        (list (fld "get_buffer_size" 0 "int (*)(struct adsp_wasapi_audio_client *, unsigned int *)")
+              (fld "get_current_padding" 8 "int (*)(struct adsp_wasapi_audio_client *, unsigned int *)")
+              (fld "start" 16 "int (*)(struct adsp_wasapi_audio_client *)")
+              (fld "stop" 24 "int (*)(struct adsp_wasapi_audio_client *)")
+              (fld "reset" 32 "int (*)(struct adsp_wasapi_audio_client *)")))
+      (record "adsp_wasapi_render_client_vtbl" 16
+        (list (fld "get_buffer" 0 "int (*)(struct adsp_wasapi_render_client *, unsigned int, unsigned char **)")
+              (fld "release_buffer" 8 "int (*)(struct adsp_wasapi_render_client *, unsigned int, unsigned int)")))
+      (record "adsp_wasapi_capture_client_vtbl" 24
+        (list (fld "get_next_packet_size" 0 "int (*)(struct adsp_wasapi_capture_client *, unsigned int *)")
+              (fld "get_buffer" 8 "int (*)(struct adsp_wasapi_capture_client *, unsigned char **, unsigned int *, unsigned int *, unsigned long *, unsigned long *)")
+              (fld "release_buffer" 16 "int (*)(struct adsp_wasapi_capture_client *, unsigned int)")))
+      (record "adsp_wasapi_active_ctx" 640
+        (list (fld "channels_in" 44 "unsigned int") (fld "in_chunk_buf" 520 "float *")
+              (fld "last_discontinuity_frames" 544 "unsigned int") (fld "last_clean_frames" 548 "unsigned int")))
+      (record "adsp_wasapi_shim" 304
+        (list (fld "stats.ts_discontinuities" 248 "unsigned long")
+              (fld "stats.gap_frames_marked" 256 "unsigned long")
+              (fld "stats.frames_rendered" 264 "unsigned long")
+              (fld "active_ctx" 288 "struct adsp_wasapi_active_ctx *")))))
+)

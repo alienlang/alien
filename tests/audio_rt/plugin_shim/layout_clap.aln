@@ -1,0 +1,96 @@
+;;; tests/audio_rt/plugin_shim/layout_clap.aln -- split from layout.aln.
+
+(module plugin_shim.layout_clap
+  (export clap-plugin-records clap-event-records)
+
+  (import audio_rt_test_helpers :only (fld record))
+
+  (type c-field (tuple str i64 str))
+  (type c-record (pair str (pair i64 (list c-field))))
+
+  ;; The plugin entry, its factory, the host, and the plugin with its process block.
+  (def clap-plugin-records () -> (list c-record)
+    (list
+      (record "clap_version" 12
+        (list (fld "major" 0 "unsigned int") (fld "minor" 4 "unsigned int") (fld "revision" 8 "unsigned int")))
+      (record "clap_plugin_entry" 40
+        (list (fld "clap_version" 0 "struct clap_version") (fld "init" 16 "_Bool (*)(const char *)")
+              (fld "deinit" 24 "void (*)(void)") (fld "get_factory" 32 "const void *(*)(const char *)")))
+      (record "clap_plugin_factory" 24
+        (list (fld "get_plugin_count" 0 "unsigned int (*)(const struct clap_plugin_factory *)")
+              (fld "get_plugin_descriptor" 8 "const struct clap_plugin_descriptor *(*)(const struct clap_plugin_factory *, unsigned int)")
+              (fld "create_plugin" 16 "const struct clap_plugin *(*)(const struct clap_plugin_factory *, const struct clap_host *, const char *)")))
+      (record "clap_host" 88
+        (list (fld "clap_version" 0 "struct clap_version") (fld "host_data" 16 "void *")
+              (fld "name" 24 "const char *") (fld "vendor" 32 "const char *") (fld "url" 40 "const char *")
+              (fld "version" 48 "const char *")
+              (fld "get_extension" 56 "const void *(*)(const struct clap_host *, const char *)")
+              (fld "request_restart" 64 "void (*)(const struct clap_host *)")
+              (fld "request_process" 72 "void (*)(const struct clap_host *)")
+              (fld "request_callback" 80 "void (*)(const struct clap_host *)")))
+      (record "clap_plugin_descriptor" 88
+        (list (fld "clap_version" 0 "struct clap_version") (fld "id" 16 "const char *")
+              (fld "name" 24 "const char *") (fld "vendor" 32 "const char *") (fld "url" 40 "const char *")
+              (fld "manual_url" 48 "const char *") (fld "support_url" 56 "const char *")
+              (fld "version" 64 "const char *") (fld "description" 72 "const char *")
+              (fld "features" 80 "const char *const *")))
+      (record "clap_plugin" 96
+        (list (fld "desc" 0 "const struct clap_plugin_descriptor *") (fld "plugin_data" 8 "void *")
+              (fld "init" 16 "_Bool (*)(const struct clap_plugin *)")
+              (fld "destroy" 24 "void (*)(const struct clap_plugin *)")
+              (fld "activate" 32 "_Bool (*)(const struct clap_plugin *, double, unsigned int, unsigned int)")
+              (fld "deactivate" 40 "void (*)(const struct clap_plugin *)")
+              (fld "start_processing" 48 "_Bool (*)(const struct clap_plugin *)")
+              (fld "stop_processing" 56 "void (*)(const struct clap_plugin *)")
+              (fld "reset" 64 "void (*)(const struct clap_plugin *)")
+              (fld "process" 72 "enum clap_process_status (*)(const struct clap_plugin *, const struct clap_process *)")
+              (fld "get_extension" 80 "const void *(*)(const struct clap_plugin *, const char *)")
+              (fld "on_main_thread" 88 "void (*)(const struct clap_plugin *)")))
+      (record "clap_process" 64
+        (list (fld "steady_time" 0 "long") (fld "frames_count" 8 "unsigned int")
+              (fld "transport" 16 "const void *") (fld "audio_inputs" 24 "const struct clap_audio_buffer *")
+              (fld "audio_outputs" 32 "struct clap_audio_buffer *") (fld "audio_inputs_count" 40 "unsigned int")
+              (fld "audio_outputs_count" 44 "unsigned int")
+              (fld "in_events" 48 "const struct clap_input_events *")
+              (fld "out_events" 56 "const struct clap_output_events *")))
+      (record "clap_audio_buffer" 32
+        (list (fld "data32" 0 "float **") (fld "data64" 8 "double **") (fld "channel_count" 16 "unsigned int")
+              (fld "latency" 20 "unsigned int") (fld "constant_mask" 24 "unsigned long")))))
+
+  ;; Events, the event list, state streams, and the parameter and state extensions.
+  (def clap-event-records () -> (list c-record)
+    (list
+      (record "clap_event_header" 16
+        (list (fld "size" 0 "unsigned int") (fld "time" 4 "unsigned int") (fld "space_id" 8 "unsigned short")
+              (fld "type" 10 "unsigned short") (fld "flags" 12 "unsigned int")))
+      (record "clap_event_note" 40
+        (list (fld "header" 0 "struct clap_event_header") (fld "note_id" 16 "int") (fld "port_index" 20 "short")
+              (fld "channel" 22 "short") (fld "key" 24 "short") (fld "velocity" 32 "double")))
+      (record "clap_event_param_value" 56
+        (list (fld "header" 0 "struct clap_event_header") (fld "param_id" 16 "unsigned int")
+              (fld "cookie" 24 "void *") (fld "note_id" 32 "int") (fld "port_index" 36 "short")
+              (fld "channel" 38 "short") (fld "key" 40 "short") (fld "value" 48 "double")))
+      (record "clap_input_events" 24
+        (list (fld "ctx" 0 "void *") (fld "size" 8 "unsigned int (*)(const struct clap_input_events *)")
+              (fld "get" 16 "const struct clap_event_header *(*)(const struct clap_input_events *, unsigned int)")))
+      (record "clap_istream" 16
+        (list (fld "ctx" 0 "void *")
+              (fld "read" 8 "long (*)(const struct clap_istream *, void *, unsigned long)")))
+      (record "clap_ostream" 16
+        (list (fld "ctx" 0 "void *")
+              (fld "write" 8 "long (*)(const struct clap_ostream *, const void *, unsigned long)")))
+      (record "clap_plugin_params" 48
+        (list (fld "count" 0 "unsigned int (*)(const struct clap_plugin *)")
+              (fld "get_info" 8 "_Bool (*)(const struct clap_plugin *, unsigned int, struct clap_param_info *)")
+              (fld "get_value" 16 "_Bool (*)(const struct clap_plugin *, unsigned int, double *)")
+              (fld "value_to_text" 24 "_Bool (*)(const struct clap_plugin *, unsigned int, double, char *, unsigned int)")
+              (fld "text_to_value" 32 "_Bool (*)(const struct clap_plugin *, unsigned int, const char *, double *)")
+              (fld "flush" 40 "void (*)(const struct clap_plugin *, const struct clap_input_events *, const struct clap_output_events *)")))
+      (record "clap_param_info" 1320
+        (list (fld "id" 0 "unsigned int") (fld "flags" 4 "unsigned int") (fld "cookie" 8 "void *")
+              (fld "name" 16 "char[256]") (fld "module" 272 "char[1024]") (fld "min_value" 1296 "double")
+              (fld "max_value" 1304 "double") (fld "default_value" 1312 "double")))
+      (record "clap_plugin_state" 16
+        (list (fld "save" 0 "_Bool (*)(const struct clap_plugin *, const struct clap_ostream *)")
+              (fld "load" 8 "_Bool (*)(const struct clap_plugin *, const struct clap_istream *)")))))
+)
