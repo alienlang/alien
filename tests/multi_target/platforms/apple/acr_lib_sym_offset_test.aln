@@ -1,0 +1,340 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/apple/acr_lib_sym_offset_test.aln -- AArch64 Apple unwind-row symbol-order audit
+;;; Regression test for the macho_deadstrip A.6 red: AArch64 `--acr --lib` Mach-O objects gained `__eh_frame` rows, an
+;;; export personality and one mark label per export trampoline. The symbol fitter first promoted every `N_ALT_ENTRY`
+;;; label at an atom start into a second primary at the same `__text` offset (duplicate primaries broke the
+;;; `macho_deadstrip_test` single-primary invariant that `ld64 -dead_strip` audits under `MH_SUBSECTIONS_VIA_SYMBOLS`).
+;;; Keeping those labels as `N_ALT_ENTRY` aliases fixed the duplicates but left local labels before the global primary
+;;; at export starts (`l_xa_25`, `l_xa_eh_26`, then `_probe`): Mach-O `nlist` lists locals before globals, so `ld64.lld`
+;;; files a preceding alt at the end of the previous atom, takes it for a function without an unwind row, and emits a
+;;; second unwind entry with encoding `0x00000000` at the export address (`libunwind` takes the last entry and C++
+;;; exceptions crash). The fitter now drops every local `__text` symbol sharing an offset with a global primary
+;;; (redirecting its relocations to that primary) so each export start carries exactly one primary and no local label
+;;; precedes it. Exactly-one-primary-per-atom is the `macho_deadstrip_test` audit invariant, stricter than what Apple
+;;; `ld64` itself accepts (clang emits `ltmp0` + `_f`, a local plus a global primary, both at offset 0).
+;;; This test compiles a multi-export fixture (probe plus a callback nest, reachable and dead helpers, non-exported
+;;; locals) for `aarch64-apple-darwin`, `aarch64-apple-ios` and `aarch64-apple-ios-sim`, in `--acr --lib` and
+;;; `--lib-shared-rt` modes, and audits each object directly: no duplicate primaries, zero local sect-1 `__text`
+;;; symbols sharing an offset with any global primary or any non-export function atom start (two passes: every
+;;; symbol is collected first, so nlist local-before-global order cannot hide a collision), every expected export
+;;; present as a primary, an offset-0 `__text` primary, and a non-empty `__eh_frame`. When `ld64.lld` and
+;;; `llvm-objdump` are available it also links each module to separate plain and `-dead_strip` dylibs and asserts
+;;; each dylib's unwind entries right after its own link (exactly one entry per export, none with encoding
+;;; `0x00000000`); missing tools count as an explicit SKIP per case, and every shell path is quoted so a space
+;;; in `TMPDIR` cannot break a case.
+;;; The whole suite runs inside `sh/with-temp-dir`, so the scratch dir is removed even when an object file is missing.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (record-tag3 count-substr sh-quote))
+
+;; Read a little-endian unsigned 16-bit integer from byte string bs at offset off.
+(def- aso-u16 ((bs str) (off i64)) -> i64
+  (fxor (fxand (byte bs off) 255)
+        (fxshl (fxand (byte bs (fx+ off 1)) 255) 8)))
+
+;; Read a little-endian unsigned 32-bit integer from byte string bs at offset off.
+(def- aso-u32 ((bs str) (off i64)) -> i64
+  (fxor (fxand (byte bs off) 255)
+    (fxor (fxshl (fxand (byte bs (fx+ off 1)) 255) 8)
+      (fxor (fxshl (fxand (byte bs (fx+ off 2)) 255) 16)
+            (fxshl (fxand (byte bs (fx+ off 3)) 255) 24)))))
+
+;; Read a little-endian 64-bit integer (non-negative offset/address) from byte string bs at offset off.
+(def- aso-u64 ((bs str) (off i64)) -> i64
+  (fxor (aso-u32 bs off) (fxshl (aso-u32 bs (fx+ off 4)) 32)))
+
+;; True when the 16-byte section name at file offset p is "__eh_frame" (10 chars plus NUL).
+(def- aso-is-eh-frame ((bs str) (p i64)) -> bool
+  (and (fx= (fxand (byte bs p) 255) 95)
+       (fx= (fxand (byte bs (fx+ p 1)) 255) 95)
+       (fx= (fxand (byte bs (fx+ p 2)) 255) 101)
+       (fx= (fxand (byte bs (fx+ p 3)) 255) 104)
+       (fx= (fxand (byte bs (fx+ p 4)) 255) 95)
+       (fx= (fxand (byte bs (fx+ p 5)) 255) 102)
+       (fx= (fxand (byte bs (fx+ p 6)) 255) 114)
+       (fx= (fxand (byte bs (fx+ p 7)) 255) 97)
+       (fx= (fxand (byte bs (fx+ p 8)) 255) 109)
+       (fx= (fxand (byte bs (fx+ p 9)) 255) 101)
+       (fx= (fxand (byte bs (fx+ p 10)) 255) 0)))
+
+;; Walk n section_64 records from file offset p; return (eh-frame-found? ascending-section-addrs).
+(def- aso-sects ((bs str) (p i64) (n i64) (bases any) (eh bool)) -> any
+  (if (fx<= n 0)
+    (list eh (reverse bases))
+    (aso-sects bs (fx+ p 80) (fx- n 1)
+      (cons (aso-u64 bs (fx+ p 32)) bases)
+      (or eh (and (aso-is-eh-frame bs p) (fx> (aso-u64 bs (fx+ p 40)) 0))))))
+
+;; True when the NUL-terminated name in strtab st at offset so equals want (strend bounds the table).
+(def- aso-name-eq ((st str) (so i64) (strend i64) (want str) (k i64)) -> bool
+  (cond
+    ((fx>= k (len want))
+     (or (fx>= (fx+ so k) strend) (fx= (fxand (byte st (fx+ so k)) 255) 0)))
+    ((fx>= (fx+ so k) strend) nil)
+    ((not (fx= (fxand (byte st (fx+ so k)) 255) (char-code-at want k))) nil)
+    (t (aso-name-eq st so strend want (fx+ k 1)))))
+
+;; Pass 1 of the symbol audit: walk nlist ONCE collecting ALL symbols (locals AND globals) so the pass-2
+;; local/global check is order-independent (Mach-O nlist lists locals before globals, which hid collisions
+;; from the old single-pass check). seen tracks non-N_ALT_ENTRY (sect,off) keys (256 * off + sect, so section
+;; numbers never collide) for the duplicate-primary check; gprim the sect-1 __text offsets carrying a global
+;; primary; prim1 every sect-1 non-N_ALT_ENTRY __text offset (each export AND non-export function atom start);
+;; locals the (off is-alt) pair of every local sect-1 __text symbol. Returns
+;; (err-or-nil seen gprim prim1 has-zero exp-found locals).
+(def- aso-collect ((bs str) (sym-off i64) (idx i64) (nsyms i64) (bases any) (nsects i64)
+                   (strtab str) (strend i64) (seen any) (gprim any) (prim1 any) (has-zero bool)
+                   (exp-found any) (locals any)) -> any
+  (if (fx>= idx nsyms)
+    (list nil seen gprim prim1 has-zero exp-found locals)
+    (let* ((ent (fx+ sym-off (fx* idx 16)))
+           (strx (aso-u32 bs ent))
+           (ntype (fxand (byte bs (fx+ ent 4)) 255))
+           (nsec (fxand (byte bs (fx+ ent 5)) 255))
+           (ndesc (aso-u16 bs (fx+ ent 6)))
+           (nval (aso-u64 bs (fx+ ent 8)))
+           (is-alt (not (fx= (fxand ndesc 512) 0)))
+           (is-text (and (fx>= nsec 1) (fx<= nsec nsects) (fx= (fxand ntype 14) 14)))
+           (is-ext (not (fx= (fxand ntype 1) 0))))
+      (if (not is-text)
+        (aso-collect bs sym-off (fx+ idx 1) nsyms bases nsects strtab strend
+          seen gprim prim1 has-zero exp-found locals)
+        (let* ((base (nth (fx- nsec 1) bases))
+               (off (fx- nval base))
+               (pk (fx+ (fx* off 256) nsec)))
+          (cond
+            ((and (not is-alt) (has seen pk))
+             (list (cat "duplicate non-N_ALT_ENTRY symbol in sect " (str nsec) " at off " (str off))
+                   seen gprim prim1 has-zero exp-found locals))
+            (t
+             (aso-collect bs sym-off (fx+ idx 1) nsyms bases nsects strtab strend
+               (if is-alt seen (put seen pk t))
+               (if (and is-ext (not is-alt) (fx= nsec 1)) (put gprim off t) gprim)
+               (if (and (not is-alt) (fx= nsec 1)) (put prim1 off t) prim1)
+               (or has-zero (and (not is-alt) (fx= nsec 1) (fx= off 0)))
+               (if (and is-ext (not is-alt) (fx= nsec 1) (fx< strx strend)
+                        (or (aso-name-eq strtab strx strend "_probe" 0)
+                            (aso-name-eq strtab strx strend "_nest" 0)
+                            (aso-name-eq strtab strx strend "_al_live" 0)
+                            (aso-name-eq strtab strx strend "_al_dead" 0)))
+                 (put exp-found
+                   (cond
+                     ((aso-name-eq strtab strx strend "_probe" 0) "_probe")
+                     ((aso-name-eq strtab strx strend "_nest" 0) "_nest")
+                     ((aso-name-eq strtab strx strend "_al_live" 0) "_al_live")
+                     (t "_al_dead"))
+                   t)
+                 exp-found)
+               (if (and (not is-ext) (fx= nsec 1))
+                 (cons (list off (if is-alt 1 0)) locals)
+                 locals)))))))))
+
+;; Pass 2 of the symbol audit: after ALL symbols are collected, verify ZERO local sect-1 __text symbols share
+;; an offset with ANY global primary or with ANY non-export function atom start. Non-alt locals cannot fire
+;; here: any primary/primary collision is already a pass-1 duplicate error, so only N_ALT_ENTRY labels are
+;; checked against prim1 (a kept alias at an atom start would precede its primary in nlist order). Returns
+;; (ok? err-msg).
+(def- aso-check-locals ((locals any) (gprim any) (prim1 any)) -> any
+  (if (null locals)
+    (list t "")
+    (let* ((e (car locals)) (off (nth 0 e)) (alt (nth 1 e)))
+      (cond
+        ((has gprim off)
+         (list nil (cat "local __text symbol shares offset with global primary at off " (str off))))
+        ((and (fx= alt 1) (has prim1 off))
+         (list nil (cat "local __text symbol shares offset with non-export function atom start at off " (str off))))
+        (t (aso-check-locals (cdr locals) gprim prim1))))))
+
+;; Check symbols; return (ok? err-msg). Two passes: collect every symbol first (aso-collect), then run the
+;; order-independent local/global check (aso-check-locals), then the offset-0 and export-primary checks.
+(def- aso-syms ((bs str) (sym-off i64) (idx i64) (nsyms i64) (bases any) (nsects i64)
+                 (strtab str) (strend i64) (seen any) (gprim any) (has-zero bool)
+                 (exp-found any)) -> any
+  (let ((c (aso-collect bs sym-off idx nsyms bases nsects strtab strend seen gprim (map)
+               has-zero exp-found nil)))
+    (if (not (null (nth 0 c)))
+      (list nil (nth 0 c))
+      (let ((lc (aso-check-locals (nth 6 c) (nth 2 c) (nth 3 c))))
+        (cond
+          ((not (nth 0 lc)) lc)
+          ((not (nth 4 c)) (list nil "missing offset-0 primary symbol in __text"))
+          ((not (has (nth 5 c) "_probe")) (list nil "export _probe missing as primary"))
+          ((not (has (nth 5 c) "_nest")) (list nil "export _nest missing as primary"))
+          ((not (has (nth 5 c) "_al_live")) (list nil "export _al_live missing as primary (non-zero atom start without primary)"))
+          ((not (has (nth 5 c) "_al_dead")) (list nil "export _al_dead missing as primary"))
+          (t (list t "")))))))
+
+;; Audit one Mach-O object file; return (ok? err-msg).
+(def- aso-audit ((bs str)) -> any
+  (if (fx< (len bs) 480)
+    (list nil "file shorter than 480B")
+    (let* ((magic (aso-u32 bs 0))
+           (cpu (aso-u32 bs 4))
+           (ftype (aso-u32 bs 12))
+           (flags (aso-u32 bs 24))
+           (nsects (aso-u32 bs 96))
+           (seg-sz (aso-u32 bs 36))
+           (symtab-off (fx+ (fx+ 32 seg-sz) 24))
+           (symtab-cmd (aso-u32 bs symtab-off))
+           (sym-off (aso-u32 bs (fx+ symtab-off 8)))
+           (nsyms (aso-u32 bs (fx+ symtab-off 12)))
+           (str-off (aso-u32 bs (fx+ symtab-off 16)))
+           (str-sz (aso-u32 bs (fx+ symtab-off 20)))
+           (ok-str (and (fx>= str-off 0) (fx> str-sz 0) (fx<= (fx+ str-off str-sz) (len bs))))
+           (strtab (if ok-str (substring bs str-off (fx+ str-off str-sz)) "")))
+      (cond
+        ((not (fx= magic 4277009103)) (list nil "bad MH_MAGIC_64"))
+        ((not (fx= cpu 16777228)) (list nil "bad CPU_TYPE_ARM64"))
+        ((not (fx= ftype 1)) (list nil "bad MH_OBJECT"))
+        ((not (fx= flags 8192)) (list nil (cat "flags != 0x2000 (got " (str flags) ")")))
+        ((not (fx= symtab-cmd 2)) (list nil "expected LC_SYMTAB (2)"))
+        ((or (fx< nsects 1) (fx> nsects 16)) (list nil "bad section count"))
+        ((not ok-str) (list nil "bad strtab"))
+        (t (let ((sw (aso-sects bs 104 nsects nil nil)))
+             (if (not (nth 0 sw))
+               (list nil "no non-empty __eh_frame section (unwind rows missing)")
+               (aso-syms bs sym-off 0 nsyms (nth 1 sw) nsects strtab (len strtab)
+                 (map) (map) nil (map)))))))))
+
+;; Source fixture: probe plus a callback nest, reachable and dead exports, and non-exported local functions.
+(def- aso-fixture () -> str
+  (cat
+    "(extern-c host-call \"host_call\" ((x i64)) -> i64)\n"
+    "(def probe ((x i64)) -> i64 !ffi (host-call x))\n"
+    "(def nest ((x i64)) -> i64 !ffi (host-call (fx+ x 1)))\n"
+    "(export-c \"probe\" probe ((x i64)) -> i64)\n"
+    "(export-c \"nest\" nest ((x i64)) -> i64)\n"
+    "(def helper_live ((x i64)) -> i64 (if (> x 0) (+ x 1) (- x 1)))\n"
+    "(def helper_dead ((x i64)) -> i64 (* (+ x 7) 13))\n"
+    "(def al_live ((x i64)) -> i64 (helper_live x))\n"
+    "(def al_dead ((x i64)) -> i64 (helper_dead x))\n"
+    "(export-c \"al_live\" al_live ((x i64)) -> i64)\n"
+    "(export-c \"al_dead\" al_dead ((x i64)) -> i64)\n"))
+
+;; Platform name for ld64.lld -platform_version from an Apple target triple.
+(def- aso-plat ((target str)) -> str
+  (cond
+    ((fx>= (string-find target "darwin" 0) 0) "macos")
+    ((fx>= (string-find target "sim" 0) 0) "ios-simulator")
+    (t "ios")))
+
+;; Verify one export address has exactly one unwind entry and no zero encoding; return "" or failure text.
+(def- aso-check-one-export ((objdump str) (dylib str) (exp str)) -> str (!exec)
+  (let* ((rs (sys-exec (list "/bin/sh" "-c"
+                 (cat (sh-quote objdump) " --macho --syms " (sh-quote dylib) " | grep -F ' " exp "' | head -n 1 | cut -c1-16")) ""))
+         (line (if (fx= (nth 0 rs) 0) (s/trim (nth 1 rs)) "")))
+    (if (fx< (len line) 8)
+      (cat "cannot resolve address of " exp)
+      (let* ((addr8 (substring line (fx- (len line) 8) (len line)))
+             (needle (cat "function offset=0x" addr8 ","))
+             (ru (sys-exec (list objdump "--macho" "--unwind-info" dylib) "")))
+        (if (not (fx= (nth 0 ru) 0))
+          "llvm-objdump --unwind-info failed"
+          (let* ((out (nth 1 ru))
+                 (n (count-substr out needle)))
+            (cond
+              ((not (fx= n 1))
+               (cat "export " exp " has " (str n) " unwind entries, want exactly 1"))
+              (t
+               (let ((rm (sys-exec (list "/bin/sh" "-c"
+                            (cat (sh-quote objdump) " --macho --unwind-info " (sh-quote dylib) " | grep -F '" needle "'")) "")))
+                 (if (and (fx= (nth 0 rm) 0)
+                          (fx>= (string-find (nth 1 rm) "0x00000000" 0) 0))
+                   (cat "export " exp " has zero-encoding unwind entry")
+                   ""))))))))))
+
+;; Verify all exports; return "" or the first failure text.
+(def- aso-check-exports ((objdump str) (dylib str) (exports (list str))) -> str (!exec)
+  (if (null exports)
+    ""
+    (let ((e (aso-check-one-export objdump dylib (car exports))))
+      (if (equal e "") (aso-check-exports objdump dylib (cdr exports)) e))))
+
+;; Live link check for one module: link the plain dylib, read and assert its unwind entries, THEN link the
+;; -dead_strip dylib to a SEPARATE file and assert its entries. The two links must never share one output:
+;; asserting only after the second link would read back just the stripped dylib and let a broken plain link
+;; (or a broken strip link masked by a good plain one) pass silently.
+(def- aso-live-check ((ld str) (objdump str) (target str) (dir str) (tag str) (objs (list str))) -> str (!fs !io !exec)
+  (let* ((plain (cat dir "/plain-" tag ".dylib"))
+         (strip (cat dir "/strip-" tag ".dylib"))
+         (base (list ld "-arch" "arm64" "-platform_version" (aso-plat target) "16.0" "16.0"
+                 "-dylib" "-undefined" "dynamic_lookup" "-o"))
+         (exports (list "_probe" "_nest" "_al_live" "_al_dead"))
+         (r1 (sys-exec (append base (cons plain objs)) "")))
+    (cond
+      ((not (fx= (nth 0 r1) 0)) (cat tag " ld64.lld plain link failed: " (nth 2 r1)))
+      (t (let ((e1 (aso-check-exports objdump plain exports)))
+           (if (not (equal e1 ""))
+             (cat tag " plain " e1)
+             (let ((r2 (sys-exec (append base (cons strip (cons "-dead_strip" objs))) "")))
+               (cond
+                 ((not (fx= (nth 0 r2) 0)) (cat tag " ld64.lld -dead_strip link failed: " (nth 2 r2)))
+                 (t (let ((e2 (aso-check-exports objdump strip exports)))
+                      (if (equal e2 "") "" (cat tag " strip " e2))))))))))))
+
+;; Compile and audit one target/mode; return "" (pass), a "SKIP:..." line (live tools missing), or failure
+;; text (live link appended when tools exist).
+(def- aso-case ((target str) (mode str) (tag str) (dir str) (src str) (ld any) (objdump any)) -> str (!fs !io !exec)
+  (let* ((obj (cat dir "/" tag ".o"))
+         (args (if (equal mode "acr")
+                 (list "./build/alien" "--target" target "--acr" "--lib" "--out-obj" obj "--file" src "-O2")
+                 (list "./build/alien" "--target" target "--lib" "--lib-shared-rt" "--out-obj" obj "--file" src "-O2")))
+         (rc (sys-exec args "")))
+    (cond
+      ((not (fx= (nth 0 rc) 0)) (cat tag " compile failed: " (nth 2 rc)))
+      (t
+       (let ((ar (aso-audit (read-file obj))))
+         (cond
+           ((not (nth 0 ar)) (cat tag " " (nth 1 ar)))
+           ((or (null ld) (null objdump))
+            (cat "SKIP:live link skipped (missing"
+                 (if (null ld) " ld64.lld" "")
+                 (if (and (null ld) (null objdump)) " +" "")
+                 (if (null objdump) " llvm-objdump" "") ")"))
+           ((equal mode "shared")
+            (let* ((rt (cat dir "/" tag "-rt.o"))
+                   (rr (sys-exec (list "./build/alien" "--lib" "--emit-lib-rt" "-O2" "--rt-from" obj
+                                   "--target" target "--out-obj" rt) "")))
+              (if (not (fx= (nth 0 rr) 0))
+                (cat tag " runtime build failed: " (nth 2 rr))
+                (aso-live-check ld objdump target dir tag (list obj rt)))))
+           (t (aso-live-check ld objdump target dir tag (list obj)))))))))
+
+;; Run each (target mode tag) case and record PASS/FAIL/SKIP. A missing ld64.lld/llvm-objdump counts as an
+;; explicit SKIP per case, never a silent PASS.
+(def- aso-run-cases ((cases any) (st any) (dir str) (src str) (ld any) (objdump any)) -> any (!fs !io !exec)
+  (if (null cases)
+    st
+    (let* ((c (car cases))
+           (err (aso-case (nth 0 c) (nth 1 c) (nth 2 c) dir src ld objdump)))
+      (aso-run-cases (cdr cases)
+        (record-tag3 st (cond ((equal err "") "PASS") ((s/starts-with err "SKIP:") "SKIP") (t "FAIL"))
+          (cond ((equal err "") (cat (nth 2 c) ": nlist order and unwind rows hold"))
+                ((s/starts-with err "SKIP:") (cat (nth 2 c) ": " (sub err 5 (len err))))
+                (t err)))
+        dir src ld objdump))))
+
+;; Entry point: audit all Apple targets and both library modes inside a temp dir that always cleans up.
+(def xa-cli-main () (!fs !io !exec !try)
+  (sh/with-temp-dir "acr_lib_sym_offset"
+    (lambda ((dir str))
+      (progn
+        (print "=== AArch64 Apple unwind-row symbol-order audit ===")
+        (let* ((src (cat dir "/lib_fix.aln"))
+               (_ (write-file src (aso-fixture)))
+               (ld (sh/which "ld64.lld"))
+               (objdump (sh/which "llvm-objdump"))
+               (_ (if (or (null ld) (null objdump))
+                    (print "[SKIP] live ld64.lld links: tools not found (the .o nlist audits cover their input)")
+                    (print (cat "[LIVE] ld64.lld: " ld " objdump: " objdump))))
+               (st0 (list 0 0 0))
+               (cases (list (list "aarch64-apple-darwin" "acr" "darwin-acr")
+                            (list "aarch64-apple-darwin" "shared" "darwin-shared")
+                            (list "aarch64-apple-ios" "acr" "ios-acr")
+                            (list "aarch64-apple-ios" "shared" "ios-shared")
+                            (list "aarch64-apple-ios-sim" "acr" "sim-acr")
+                            (list "aarch64-apple-ios-sim" "shared" "sim-shared")))
+               (st1 (aso-run-cases cases st0 dir src ld objdump))
+               (p (nth 0 st1)) (f (nth 1 st1)) (k (nth 2 st1)))
+          (print (cat "=== acr_lib_sym_offset_test: PASS=" (str p) " FAIL=" (str f) " SKIP=" (str k) " ==="))
+          (if (fx> f 0) (error "acr_lib_sym_offset_test failed") 0))))))

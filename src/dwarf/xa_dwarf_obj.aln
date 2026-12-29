@@ -1928,15 +1928,67 @@
                 (cat (substring rb p (fx+ p 4)) (bytes-u32 (fx+ (fx- w (fxand w 16777215)) (get rn (fxand w 16777215))))))
           acc)))))
 
-;; Loop of `xa-dwo-m-eh-syms`: `ends` maps a row start to its end, `pm` marks atom starts, `refs` referenced indices.
-(def- xa-dwo-m-eh-syms-loop (syms i starts ends pm refs j rn acc)
-  (if (null syms) (vec (reverse acc) rn (fx- i j))
+;; Offset -> old index of the first global primary `__text` symbol (`N_SECT` with `N_EXT`, non-`N_ALT_ENTRY`, sect 1).
+;; Emitted locals come before globals in `nlist`, so a local label at one of these offsets would precede the global
+;; primary at the same address in the symbol table.
+(def- xa-dwo-m-gprim-map (syms i m)
+  (if (null syms) m
+    (let* ((s (car syms)) (v (nth 4 s)))
+      (xa-dwo-m-gprim-map (cdr syms) (fx+ i 1)
+        (if (and (fx= (nth 2 s) 1) (fx= (fxand (nth 1 s) 1) 1) (fx= (fxand (nth 1 s) 14) 14)
+                 (fx= (fxand (nth 3 s) 512) 0) (not (has m v)))
+          (put m v i) m)))))
+
+;; Offset -> old index of the first primary `__text` symbol (any, non-`N_ALT_ENTRY`, sect 1).
+(def- xa-dwo-m-prim-idx-map (syms i m)
+  (if (null syms) m
+    (let* ((s (car syms)) (v (nth 4 s)))
+      (xa-dwo-m-prim-idx-map (cdr syms) (fx+ i 1)
+        (if (and (fx= (nth 2 s) 1) (fx= (fxand (nth 1 s) 14) 14)
+                 (fx= (fxand (nth 3 s) 512) 0) (not (has m v)))
+          (put m v i) m)))))
+
+;; Resolve the redirect map (dropped old index -> kept target old index) through the kept index map `rn`.
+(def- xa-dwo-m-redir-resolve (keys redir rn)
+  (if (null keys) rn
+    (let ((k (car keys)))
+      (xa-dwo-m-redir-resolve (cdr keys) redir (put rn k (get rn (get redir k)))))))
+
+;; Loop of `xa-dwo-m-eh-syms`: `ends` maps a row start to its end, `pm` marks atom starts, `refs` referenced indices,
+;; `gprim` maps offsets with a global primary to its old index, `prim-idx` maps offsets with any primary to its first
+;; old index, `promoted` maps atom starts that gained a primary by promotion to the promoted old index, and `redir`
+;; maps dropped old indices to the target old index whose relocations they inherit.
+(def- xa-dwo-m-eh-syms-loop (syms i starts ends pm refs j rn acc redir gprim prim-idx promoted)
+  (if (null syms)
+    (vec (reverse acc) (xa-dwo-m-redir-resolve (map-keys redir) redir rn) (fx- i j))
     (let* ((s (car syms)) (v (nth 4 s)) (alt-p (and (fx= (nth 1 s) 14) (fx= (nth 2 s) 1) (fx= (fxand (nth 3 s) 512) 512)))
+           (loc-p (and (fx= (nth 1 s) 14) (fx= (nth 2 s) 1)))
+           (prim-p (and (fx= (nth 2 s) 1) (fx= (fxand (nth 1 s) 14) 14) (fx= (fxand (nth 3 s) 512) 0)))
            (lo (if alt-p (xa-macho-i64v-floor starts v) -1)))
-      (if (and (fx>= lo 0) (fx< lo v) (fx< v (get ends lo)) (not (has pm v)) (not (has refs i)))
-        (xa-dwo-m-eh-syms-loop (cdr syms) (fx+ i 1) starts ends pm refs j rn acc)
-        (xa-dwo-m-eh-syms-loop (cdr syms) (fx+ i 1) starts ends pm refs (fx+ j 1) (put rn i j)
-          (cons (if (and alt-p (has pm v)) (list (nth 0 s) 14 1 (fxand (nth 3 s) 65023) v) s) acc))))))
+      (cond
+        ((and loc-p (has gprim v))
+         (xa-dwo-m-eh-syms-loop (cdr syms) (fx+ i 1) starts ends pm refs j rn acc
+           (put redir i (get gprim v)) gprim prim-idx promoted))
+        ((and alt-p (fx>= lo 0) (fx< lo v) (fx< v (get ends lo)) (not (has pm v)) (not (has refs i)))
+         (xa-dwo-m-eh-syms-loop (cdr syms) (fx+ i 1) starts ends pm refs j rn acc redir gprim prim-idx promoted))
+        ((and alt-p (has pm v))
+         (cond
+           ((has prim-idx v)
+            (xa-dwo-m-eh-syms-loop (cdr syms) (fx+ i 1) starts ends pm refs j rn acc
+              (put redir i (get prim-idx v)) gprim prim-idx promoted))
+           ((has promoted v)
+            (xa-dwo-m-eh-syms-loop (cdr syms) (fx+ i 1) starts ends pm refs j rn acc
+              (put redir i (get promoted v)) gprim prim-idx promoted))
+           (t
+            (xa-dwo-m-eh-syms-loop (cdr syms) (fx+ i 1) starts ends pm refs (fx+ j 1) (put rn i j)
+              (cons (list (nth 0 s) 14 1 (fxand (nth 3 s) 65023) v) acc)
+              redir gprim prim-idx (put promoted v i)))))
+        ((and prim-p loc-p (has prim-idx v) (not (fx= (get prim-idx v) i)))
+         (xa-dwo-m-eh-syms-loop (cdr syms) (fx+ i 1) starts ends pm refs j rn acc
+           (put redir i (get prim-idx v)) gprim prim-idx promoted))
+        (t
+         (xa-dwo-m-eh-syms-loop (cdr syms) (fx+ i 1) starts ends pm refs (fx+ j 1) (put rn i j)
+           (cons s acc) redir gprim prim-idx promoted))))))
 
 ;; Map each atom start in `matoms` (from index `i`) to t.
 (def- xa-dwo-m-atom-map (matoms i m)
@@ -1948,10 +2000,23 @@
 
 ;; Fit symbols `(name type sect desc value)` to the unwind rows `cf` of `__eh_frame`: `#(syms index-map drop-count)`. A linker
 ;; takes every `__text` symbol for a function, and one without a row marks the code after it as impossible to unwind. So drop
-;; each unreferenced local label inside a row, and make a local label at an atom start a plain alias of that atom.
+;; each unreferenced local label strictly inside a row. Mach-O `nlist` lists locals before globals, so a local `N_ALT_ENTRY`
+;; label at the same offset as a global primary would precede it: `ld64.lld` files that preceding alt at the end of the
+;; previous atom, takes it for a function without an unwind row, and emits a second unwind entry with encoding
+;; `0x00000000` at the export address. Hence at any offset carrying a global primary, drop every local `__text` symbol
+;; at that offset (redirecting its relocations to the global primary) so the primary stands alone, and more generally
+;; drop every `N_ALT_ENTRY` label sharing an offset with any primary so no label precedes a primary at the same address.
+;; A relocation redirected from a dropped local label to an exported symbol at the same offset would become a
+;; stub/GOT/bind entry under `-flat_namespace` or `-interposable`; none of the compiler's relocations redirect to
+;; an export (runtime redirects target private symbols only).
+;; Exactly one primary per atom is the `macho_deadstrip_test` single-primary invariant that `ld64 -dead_strip` audits
+;; (`MH_SUBSECTIONS_VIA_SYMBOLS`); it is stricter than what Apple `ld64` itself accepts (clang emits `ltmp0` + `_f`,
+;; a local plus a global primary, both at offset 0). An `N_ALT_ENTRY` label at an atom start with no primary at all is
+;; still promoted to a primary so every atom start keeps its single primary.
 (def- xa-dwo-m-eh-syms (syms cf matoms refs)
   (xa-dwo-m-eh-syms-loop syms 0 (i64-vec-from-list (xa-dwo-m-row-starts cf nil)) (xa-dwo-m-row-ends cf (map))
-    (xa-dwo-m-atom-map matoms 0 (map)) refs 0 (map) nil))
+    (xa-dwo-m-atom-map matoms 0 (map)) refs 0 (map) nil (map) (xa-dwo-m-gprim-map syms 0 (map))
+    (xa-dwo-m-prim-idx-map syms 0 (map)) (map)))
 
 ;; Ascending starts of the rows `cf`.
 (def- xa-dwo-m-row-starts (cf acc)
