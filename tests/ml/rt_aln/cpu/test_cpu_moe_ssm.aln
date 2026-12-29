@@ -511,6 +511,9 @@
     (check "bad k" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list xs "2" "softmax" "0")) "ERR_SHAPE" "top-k"))
     (check "bad mode" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list xs "1" "other" "0")) "ERR_INVALID_ARG" "gate"))
     (check "nonfinite gate" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list (str nan) "1" "softmax" "0")) "ERR_INVALID_ARG" "finite"))
+    ;; The largest finite double is still finite, so it passes the gate check.
+    (let ((big (ft st (rt/DT-F64) (list 1 1) (list 1.7976931348623157e308))))
+      (check "max-finite gate" (eq (car (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list (str big) "1" "softmax" "0"))) 'ok)))
     (check "Mamba state shape" (rejects (rt/verb-dispatch reg st "SSM_MAMBA2_STEP" (list xs xs xs xs xs xs xs)) "ERR_SHAPE" "Mamba2"))
     (check "Delta state shape" (rejects (rt/verb-dispatch reg st "SSM_DELTANET_STEP" (list xs xs xs xs xs xs)) "ERR_SHAPE" "DeltaNet"))
     (check "registration is exact" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE_EXTRA" nil) "ERR_UNKNOWN_VERB" "MOE_TOPK_GATE_EXTRA"))))

@@ -264,6 +264,11 @@
     (let ((big-alpha (slot st dt (list 2 2))))
       (run reg st "LORA_FWD" (append p (list (h big-alpha) "1E2")))
       (lanes big-alpha 0 (list -178.125 462.5 -53.125 25.0) 1.0e-9 "uppercase exponent means alpha 100"))
+    ;; The largest finite double is a finite alpha and must be accepted; use a fresh output
+    ;; so the huge scale does not pollute the shared fixture.
+    (let* ((y2 (slot st dt (list 2 2)))
+           (rr (rt/verb-dispatch reg st "LORA_FWD" (append p (list (h y2) "1.7976931348623157e308")))))
+      (check (eq (car rr) 'ok) (cat "max-finite alpha (" (if (eq (car rr) 'ok) "ok" (rt/rterr-code (cdr rr))) ")")))
     (expect-error (rt/verb-dispatch reg st "LORA_FWD" (append p (list "999999" "3"))) "ERR_NOT_FOUND" "missing handle")
     (expect-error (rt/verb-dispatch reg st "LORA_FWD" (append p (list (h other) "3"))) "ERR_DTYPE" "mixed dtype")
     (expect-error (rt/verb-dispatch reg st "LORA_FWD" (append p (list (h flat) "3"))) "ERR_SHAPE" "logical shape")
