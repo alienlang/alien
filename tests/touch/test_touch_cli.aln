@@ -193,18 +193,36 @@
        0)
       (t 1))))
 
+;; The requested suite and its scratch folder, empty for a private one. An unknown flag is never taken for a folder.
+(def- request ((args (list str))) -> (pair str str)
+  (let* ((push (and (not (null args)) (equal (car args) "--push-only"))) (rest (if push (cdr args) args))
+         (dir (if (null rest) "" (car rest))))
+    (if (or (> (len rest) 1) (and (> (len dir) 0) (= (at dir 0) 45))) (cons "usage" "")
+      (cons (if push "push" "all") dir))))
+
+;; Each documented form selects its suite; the rest is refused before anything runs.
+(def- request-check () -> i64 !io
+  (let ((ok (and (equal (request nil) (cons "all" "")) (equal (request '("out")) (cons "all" "out"))
+                 (equal (request '("--push-only")) (cons "push" "")) (equal (request '("--push-only" "out")) (cons "push" "out"))
+                 (equal (request '("--push")) (cons "usage" "")) (equal (request '("out" "--push-only")) (cons "usage" ""))
+                 (equal (request '("--push-only" "a" "b")) (cons "usage" "")))))
+    (if ok 0 (progn (print-err "[FAIL] CLI integration: command line forms") 1))))
+
+;; Run one suite in the caller's folder, or in a private one that goes away afterwards.
+(def- run-suite ((push bool) (out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !fs-rw !exec !try)
+  (cond ((equal out "") (sh/with-temp-dir "touch-cli-test" (lambda ((dir str)) -> i64 (run-suite push dir timeout cc))))
+        ((not push) (run-all out timeout cc))
+        ((null cc) (print "[SKIP] native dev push: cc not found") 77)
+        (t (run-push-only out cc timeout))))
+
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv)))
+  (let* ((req (request (cdr (sys-argv))))
          (timeout (sh/sys-which "timeout"))
          (cc (sh/sys-which "cc")))
     (cond
-      ((> (len args) 2) (progn (print-err "usage: test_touch_cli.aln [--push-only] [SCRATCH_DIR]") 2))
+      ((equal (car req) "usage") (progn (print-err "usage: test_touch_cli.aln [--push-only] [SCRATCH_DIR]") 2))
+      ((not (= (request-check) 0)) 1)
       ((or (null timeout) (not (sh/exec-p "./build/alien")))
        (progn (print "[SKIP] CLI integration: timeout or build/alien not found") 77))
-      ((and (= (len args) 2) (equal (car args) "--push-only"))
-       (if (null cc) (progn (print "[SKIP] native dev push: cc not found") 77)
-         (run-push-only (at args 1) cc timeout)))
-      ((= (len args) 2) (progn (print-err "usage: test_touch_cli.aln [--push-only] [SCRATCH_DIR]") 2))
-      ((= (len args) 1) (run-all (car args) timeout cc))
-      (t (sh/with-temp-dir "touch-cli-test" (lambda ((dir str)) (run-all dir timeout cc)))))))
+      (t (run-suite (equal (car req) "push") (cdr req) timeout cc)))))
