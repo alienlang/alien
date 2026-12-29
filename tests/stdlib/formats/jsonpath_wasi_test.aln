@@ -479,6 +479,33 @@
     (and (equal (capped q d 1000000 100000 40) (cat "[" in "," in "]$[0]"))
          (equal (capped q d 1000000 100000 39) "d") (equal (capped q d 1000000 100000 32) "d"))))
 
+;; Deep array additions and removals must preserve the trimmed index, values, suffix and operation order.
+(def- test-diff-array-tails () -> bool
+  (let* ((a (jp/JInt 10)) (b (jp/JInt 11)) (c (jp/JInt 12)) (tail (jp/JInt 9))
+         (xs (jp/JArr (vec-make 9 a)))
+         (small (jp/JArr (vec-push (vec-make 9 a) tail)))
+         (large (jp/JArr (vec-push (vec-push (vec-push (vec-push (vec-make 9 a) a) b) c) tail)))
+         (p (cat (rep "/w" 19) "/a~1~0/"))
+         (x (shell 19 t (jp/JObj (map "a/~" (jp/JObj (map "" small))))))
+         (y (shell 19 t (jp/JObj (map "a/~" (jp/JObj (map "" large)))))))
+    (and (equal (jpt/json-diff-ops x y)
+                (r/Ok (list (jp/PAdd (cat p "/9") a) (jp/PAdd (cat p "/10") b) (jp/PAdd (cat p "/11") c))))
+         (equal (jpt/json-diff-ops y x)
+                (r/Ok (list (jp/PRemove (cat p "/11")) (jp/PRemove (cat p "/10")) (jp/PRemove (cat p "/9")))))
+         ;; Empty array tails still produce no operations.
+         (equal (jpt/json-diff-ops (shell 19 t xs) (shell 19 t xs)) (r/Ok nil)))))
+
+;; A 4,353-byte parent pointer has 4,097 long bytes. 257 edits exactly fill its room; 258 replace the whole array.
+(def- test-diff-array-room () -> bool
+  (let* ((unit (rep "q" 64)) (key (rep unit 68)) (p (cat "/" key))
+         (empty (jp/JArr (vec))) (v (jp/JInt 1))
+         (fits (jp/JArr (vec-make 257 v))) (over (jp/JArr (vec-make 258 v)))
+         (d0 (jp/JObj (map key empty))) (d1 (jp/JObj (map key fits))) (d2 (jp/JObj (map key over))))
+    (and (diff-n? d0 d1 257)
+         (diff-n? d1 d0 257)
+         (equal (jpt/json-diff-ops d0 d2) (r/Ok (list (jp/PReplace p over))))
+         (equal (jpt/json-diff-ops d2 d0) (r/Ok (list (jp/PReplace p empty)))))))
+
 ;; Runs all JSONPath Wasm32 & fast-path regression checks, returning ALL_TESTS_PASSED on success.
 (def main () -> str
   (cond
@@ -490,4 +517,6 @@
     ((not (test-long-queries)) "FAIL: long selector lists and segment chains")
     ((not (test-name-cost)) "FAIL: cost of member names at the step limit")
     ((not (test-filtered-descent-depth)) "FAIL: depth of a descent in a nested filter")
+    ((not (test-diff-array-tails)) "FAIL: deep diff array tail paths, values or order")
+    ((not (test-diff-array-room)) "FAIL: deep diff array tail pointer budget")
     (t (let ((s (test-profiles))) (if (equal s "") "ALL_TESTS_PASSED" (cat "FAIL: query profile " s))))))

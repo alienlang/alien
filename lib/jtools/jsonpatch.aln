@@ -1320,13 +1320,31 @@
   (def- removes-pfx-fwd ((p i64) (j i64) (hi i64) (pfx-sl str) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
     (if (fx> j hi) acc (removes-pfx-fwd p (fx+ j 1) hi pfx-sl (cons (jp/PRemove (cat pfx-sl (idx-str (fx+ p j)))) acc))))
 
-  ;; Adds xb[p+j] at p+j for j in [j, mb) inside deep sdiff-loop.
+  ;; Adds xb[p+j] at p+j for j in [j, mb) inside deep sdiff-loop, sharing the formatted parent for a run.
   (def- adds ((base-pfx str) (xb (vec jp/JVal)) (p i64) (j i64) (mb i64) (toks (list str)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
-    (if (fx>= j mb) acc (adds base-pfx xb p (fx+ j 1) mb toks (cons (jp/PAdd (full-ptr base-pfx (cons (idx-str (fx+ p j)) toks)) (at xb (fx+ p j))) acc))))
+    (cond
+      ((fx>= j mb) acc)
+      ((fx= (fx+ j 1) mb)
+       (let ((i (fx+ p j)))
+         (cons (jp/PAdd (full-ptr base-pfx (cons (idx-str i) toks)) (at xb i)) acc)))
+      (t (adds-run (cat (full-ptr base-pfx toks) "/") xb (fx+ p j) (fx+ p mb) acc))))
 
-  ;; Removes positions p+j for j from j down to m inside deep sdiff-loop.
+  ;; Prepends adds in increasing index order to the newest-first diff accumulator.
+  (def- adds-run ((pfx-sl str) (xb (vec jp/JVal)) (i i64) (end i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (if (fx>= i end) acc
+      (adds-run pfx-sl xb (fx+ i 1) end (cons (jp/PAdd (cat pfx-sl (idx-str i)) (at xb i)) acc))))
+
+  ;; Removes positions p+j down to p+m inside deep sdiff-loop, sharing the formatted parent for a run.
   (def- removes ((base-pfx str) (p i64) (j i64) (m i64) (toks (list str)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
-    (if (fx< j m) acc (removes base-pfx p (fx- j 1) m toks (cons (jp/PRemove (full-ptr base-pfx (cons (idx-str (fx+ p j)) toks))) acc))))
+    (cond
+      ((fx< j m) acc)
+      ((fx= j m) (cons (jp/PRemove (full-ptr base-pfx (cons (idx-str (fx+ p j)) toks))) acc))
+      (t (removes-run (cat (full-ptr base-pfx toks) "/") (fx+ p j) (fx+ p m) acc))))
+
+  ;; Prepends removes in decreasing index order to the newest-first diff accumulator.
+  (def- removes-run ((pfx-sl str) (i i64) (end i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (if (fx< i end) acc
+      (removes-run pfx-sl (fx- i 1) end (cons (jp/PRemove (cat pfx-sl (idx-str i))) acc))))
 
   ;; Escaped length of a reference token ("~" and "/" take two bytes).
   (def- esc-len ((tok str)) -> i64
