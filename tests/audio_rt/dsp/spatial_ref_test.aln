@@ -61,6 +61,17 @@
 (def- t-hops () -> bool
   (let ((m (nsp/pitch-shift-program 48000 1 t)) (s (nsp/pitch-shift-program 48000 2 nil)) (ups (list 0 0 1 1 1 1 1 1 0 0 1 0 0 0 0)))
     (and (click-ok m) (hops m (start m 48000) 1 0 ups 0 0 5) (hops s (start s 48000) 2 1 ups 0 0 7) (hops s (start s 48000) 2 0 (list 1 1 1 1 1) 1024 0 8))))
+;; A step from 1.0 to r parks the dry mix at 1024 then steps it down to 768: r sits above the 1e-6 unity threshold.
+(def- hops-near-one ((p sc/Program) (ratio f64) (s i64)) -> bool
+  (let* ((a (noise-list 256 0.5 s nil)) (b (noise-list 256 0.5 (cdr a) nil))
+         (stU (sc/schedout-state (run-block p (cdr (sc/sched-param-set p (start p 48000) 0 1.0)) (list (car a)) 256)))
+         (st1 (sc/schedout-state (run-block p (cdr (sc/sched-param-set p stU 0 ratio)) (list (car b)) 256)))
+         (dry (region st1 "in_0")) (wet (region st1 "ola_out_0")))
+    (and (f64= (f64-vec-ref (region stU "pv_ctrl") 1) (f64 1024))
+         (mix-ok (region st1 "out_0") dry wet 1024 nil 0)
+         (f64= (f64-vec-ref (region st1 "pv_ctrl") 1) (f64 768)))))
+(def- t-hops-near () -> bool
+  (let ((m (nsp/pitch-shift-program 48000 1 t))) (and (hops-near-one m 1.0001 11) (hops-near-one m 1.000002 13))))
 ;; ---- 3. Spectral core ----
 (def- core-program ((ratio f64)) -> sc/Program
   (let* ((f32 (ir/TF32)) (k (ir/IVar "i"))
@@ -232,12 +243,53 @@
        (match (hs/synth-hrir 0.0 90.000001 1.0 48000 128)
          ((res/Err m) (equal m "audio_rt.hrtf_synth: elevation must lie in [-45, +90] deg")) (_ nil))
        (match (hs/synth-hrir 0.0 0.0 0.249999 48000 128)
-         ((res/Err m) (equal m "audio_rt.hrtf_synth: distance must be >= 0.25 m")) (_ nil))))
+         ((res/Err m) (equal m "audio_rt.hrtf_synth: distance must be >= 0.25 m")) (_ nil))
+       (match (hs/synth-hrir (f64/ 0.0 0.0) 0.0 1.0 48000 128)
+         ((res/Err m) (equal m "audio_rt.hrtf_synth: non-finite spatial coordinate")) (_ nil))
+       (match (hs/synth-hrir 0.0 0.0 (f64/ 1.0 0.0) 48000 128)
+         ((res/Err m) (equal m "audio_rt.hrtf_synth: non-finite spatial coordinate")) (_ nil))
+       (match (hs/synth-hrir 0.0 0.0 1.0 8000 128)
+         ((res/Err m) (equal m "audio_rt.hrtf_synth: sample rate must be 44100 or 48000 Hz")) (_ nil))
+       (match (hs/synth-hrir 0.0 0.0 1.0 48000 63)
+         ((res/Err m) (equal m "audio_rt.hrtf_synth: n-taps must lie in 64..4096")) (_ nil))
+       (match (hs/synth-hrir 0.0 0.0 1.0 48000 4097)
+         ((res/Err m) (equal m "audio_rt.hrtf_synth: n-taps must lie in 64..4096")) (_ nil))))
+;; A zero impulse of n taps with tap i set to v, for ceiling probes.
+(def- tap-vec ((n i64) (i i64) (v f64)) -> f64-vec
+  (f64-vec-set (f64v (rep-f n 0.0 nil)) i v))
+;; Mismatched stereo lengths, tap/L1 ceilings with inclusive boundaries, just-above ceilings per ear, and empty atlas are refused.
+(def- t-prepare () -> bool
+  (let ((flat128 (f64v (rep-f 128 0.05 nil)))
+        (half64 (f64v (append (rep-f 64 1.0 nil) (rep-f 64 0.0 nil))))
+        (full128 (f64v (rep-f 128 1.0 nil)))
+        (over64 (f64v (append (rep-f 64 1.0 nil) (cons 0.1 (rep-f 63 0.0 nil)))))
+        (tap16 (tap-vec 128 0 16.0))
+        (tap-over (tap-vec 128 0 16.01)))
+    (and (match (hs/pack-hrtf-atlas-pairs (list (cons flat128 (f64v (rep-f 64 0.05 nil)))) 48000 48000 1)
+           ((res/Err m) (equal m "audio_rt.hrtf_synth: HRIR tap count must match and lie in 1..4096")) (_ nil))
+         (match (hs/pack-hrtf-atlas-pairs (list (cons tap16 tap16)) 48000 48000 1)
+           ((res/Ok _) t) (_ nil))
+         (match (hs/pack-hrtf-atlas-pairs (list (cons (tap-vec 128 0 17.0) (tap-vec 128 0 17.0))) 48000 48000 1)
+           ((res/Err m) (equal m "audio_rt.hrtf_synth: kernel-rate HRIR exceeds max |h[m]| <= 16.0")) (_ nil))
+         (match (hs/pack-hrtf-atlas-pairs (list (cons tap-over tap16)) 48000 48000 1)
+           ((res/Err m) (equal m "audio_rt.hrtf_synth: kernel-rate HRIR exceeds max |h[m]| <= 16.0")) (_ nil))
+         (match (hs/pack-hrtf-atlas-pairs (list (cons tap16 tap-over)) 48000 48000 1)
+           ((res/Err m) (equal m "audio_rt.hrtf_synth: kernel-rate HRIR exceeds max |h[m]| <= 16.0")) (_ nil))
+         (match (hs/pack-hrtf-atlas-pairs (list (cons half64 half64)) 48000 48000 1)
+           ((res/Ok _) t) (_ nil))
+         (match (hs/pack-hrtf-atlas-pairs (list (cons full128 full128)) 48000 48000 1)
+           ((res/Err m) (equal m "audio_rt.hrtf_synth: kernel-rate HRIR exceeds L1(h) <= 64.0")) (_ nil))
+         (match (hs/pack-hrtf-atlas-pairs (list (cons over64 half64)) 48000 48000 1)
+           ((res/Err m) (equal m "audio_rt.hrtf_synth: kernel-rate HRIR exceeds L1(h) <= 64.0")) (_ nil))
+         (match (hs/pack-hrtf-atlas-pairs (list (cons half64 over64)) 48000 48000 1)
+           ((res/Err m) (equal m "audio_rt.hrtf_synth: kernel-rate HRIR exceeds L1(h) <= 64.0")) (_ nil))
+         (match (hs/pack-hrtf-atlas-pairs nil 48000 48000 1)
+           ((res/Err m) (equal m "audio_rt.hrtf_synth: atlas requires >= 1 direction")) (_ nil)))))
 ;; Both supported rates must preserve physical delay, inverse-distance level and elevation cues.
 (def- t-synthesis () -> bool
   (and (synth-bounds) (zenith 44100) (zenith 48000) (lateral 44100) (lateral 48000)
        (elevation-mag 44100) (elevation-mag 48000)))
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (and (hrtf 1 t) (hrtf 2 nil) (hrtf 4 t)) (t-hops) (t-core) (and (bands 48000 0) (bands 44100 0) (t-tone))
-                   (t-synthesis)) 1))
+  (first-fail (list (and (hrtf 1 t) (hrtf 2 nil) (hrtf 4 t)) (and (t-hops) (t-hops-near)) (t-core) (and (bands 48000 0) (bands 44100 0) (t-tone))
+                   (t-synthesis) (t-prepare)) 1))

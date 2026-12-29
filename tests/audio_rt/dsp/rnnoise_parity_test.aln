@@ -6,6 +6,7 @@
 (import audio_rt.nodes_rnnoise :as rnn)
 (import audio_rt.nodes_rnn_vad_weights :as rvw)
 (import audio_rt.emit_x64 :as ex)
+(import audio_rt.f32_exact :as fe)
 (import dsp.driver_helpers :as dh)
 (import audio_rt.eval :as ev)
 ;; Staged upstream tree, or nil when absent.
@@ -122,6 +123,45 @@
 (def check-reference () -> i64
   (if (and (word-reference (list 0 1 84 85 2147483646 2147483647 2147483648 2147483649 4294967294 4294967295))
            (digit-reference 0) (stream-reference)) 0 1))
+;; Entry [0][0] of the 22x22 DCT table is cos(0) * sqrt(0.5), rounded to f32 with bits 0x3f3504f3.
+(def- dct00-ok () -> bool
+  (let ((vals (rvw/dct22-table-vals)))
+    (and (fx= (len vals) 484)
+         (match (nth 0 vals) ((ev/VF x) (fx= (fe/f32-bits x) 1060439283)) (_ nil)))))
+;; Quarter-wave table for n = 88 holds 23 entries with exact 0.0 at k = 22 = n/4.
+(def- qcos-ok () -> bool
+  (let ((vals (rvw/qcos-table-vals 88)))
+    (and (fx= (len vals) 23)
+         (match (nth 22 vals) ((ev/VF x) (f64= x 0.0)) (_ nil)))))
+;; Trimmed resampler kernels hold 32 floats at 48 kHz and 96 pre-blended floats at 16/32 kHz.
+(def- sinc-len-ok () -> bool
+  (and (fx= (len (rvw/sinc-kernel-vals 48000)) 32)
+       (fx= (len (rvw/sinc-kernel-vals 16000)) 96)
+       (fx= (len (rvw/sinc-kernel-vals 32000)) 96)))
+;; Pre-scaled kOutputDenseBias[0] is exactly -50 / 256.
+(def- bias-ok () -> bool (f64= (rvw/output-dense-bias-f64) -0.1953125))
+;; Pure weight-table spot checks that run without upstream sources or toolchains.
+(def check-tables () -> i64 (if (and (dct00-ok) (qcos-ok) (sinc-len-ok) (bias-ok)) 0 1))
+;; Other sample rates are refused with the exact contract message.
+(def- sinc-sr-err? () -> bool !try
+  (let ((r (xa-try (lambda () (rvw/sinc-kernel-vals 8000)))))
+    (and (eq (at r 0) 'err) (equal (at r 1) "audio_rt.nodes_rnn_vad_weights: sinc-kernel-vals sr must be 16000, 32000, or 48000"))))
+;; A negative index is refused with the exact contract message.
+(def- b85-neg-err? () -> bool !try
+  (let ((r (xa-try (lambda () (rvw/b85-words "*****" -1 nil)))))
+    (and (eq (at r 0) 'err) (equal (at r 1) "b85-words: index out of bounds"))))
+;; Decoder edge cases: the u32 ceiling, bytes outside the alphabet, and the resampler rate guard.
+(def check-edges () -> i64 !try
+  (if (and (b85-err? (encode-word 4294967296 5 "") 5)
+           (b85-err? (encode-word 4332651875 5 "") 5)
+           (b85-err? (encode-word 4383652500 5 "") 5)
+           (b85-err? (cat "*****" (bytes-byte 9) "*****") 11)
+           (b85-err? (cat "****" (bytes-byte 127)) 5)
+           (b85-err? (cat "****" (bytes-byte 255)) 5)
+           (b85-err? ")))))" 5)
+           (b85-err? "!!!!!" 5)
+           (b85-neg-err?)
+           (sinc-sr-err?)) 0 1))
 ;; Entry point: returns 0 on pass (or `[SKIP]` if upstream `RNNOISE_SRC_DIR` or `clang`/`clang++` is absent).
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (cond
@@ -129,6 +169,10 @@
      (progn (print-err "[FAIL] rnnoise_parity_test: independent DSP reference") 1))
     ((not (check-b85-words))
      (progn (print-err "[FAIL] rnnoise_parity_test: b85-words validation failed") 1))
+    ((not (fx= (check-edges) 0))
+     (progn (print-err "[FAIL] rnnoise_parity_test: decoder edge cases") 1))
+    ((not (fx= (check-tables) 0))
+     (progn (print-err "[FAIL] rnnoise_parity_test: weight-table reference") 1))
     (t
      (let ((rsrc (find-rnnoise-src))
            (cc (sh/which "clang"))

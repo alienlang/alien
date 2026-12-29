@@ -150,12 +150,86 @@
           (t (run-webrtc-parity cc web dir
                (dh/emit-rate-kernels (lambda ((sr i64)) -> sc/Program (nvad/w7-vad-program sr 0 t))
                  (list 8000 16000 32000 48000) (dh/under dir "v8.c v16.c v32.c v48.c") "emit-c11 vad: "))))))
-;; Reject default modes below 0 or above 3; both boundary programs are violation-free.
+;; Exact C (int16_t) sign-extended wrap of an integer.
+(def- my-s16-wrap ((x i64)) -> i64 (let ((u (fxand x 65535))) (if (fx>= u 32768) (fx- u 65536) u)))
+;; (131072 + (std >> 1)) / std wrapped to int16, matching WebRtcVad_GaussianProbability.
+(def- my-inv-std ((st i64)) -> i64 (my-s16-wrap (fx/ (fx+ 131072 (fxshr st 1)) st)))
+;; ((inv_std >> 2) squared >> 2) wrapped to int16.
+(def- my-inv-std2 ((st i64)) -> i64 (let ((s8 (fxshr (my-inv-std st) 2))) (my-s16-wrap (fxshr (fx* s8 s8) 2))))
+;; Exact 32-bit reciprocal floor(2^32 / d) + 1 for d >= 2, else 0.
+(def- my-recip32 ((d i64)) -> i64
+  (if (fx<= d 1) 0
+    (let* ((q0 (fx/ 1073741824 d)) (r0 (fx- 1073741824 (fx* q0 d))))
+      (fx+ (fx+ (fx* 4 q0) (fx/ (fx* 4 r0) d)) 1))))
+;; Reciprocal for s16_wrap(st * 10).
+(def- my-sden-recip ((st i64)) -> i64 (my-recip32 (my-s16-wrap (fx* st 10))))
+;; Slab integers (generic int) as i64 through an exact f64 round trip (all values fit in 2^32).
+(def- slab-i64 ((x int)) -> i64 (f64->int (f64 x)))
+;; Every cell of the `dst` image equals (f src[k]) with `src` read from the same slab; both hold 12 cells.
+(def- formula-cells ((sv (vec ev/Val)) (dv (vec ev/Val)) (f (fn (i64) i64)) (k i64)) -> bool
+  (or (fx= k 12)
+      (and (match (at sv k) ((ev/VI s) (match (at dv k) ((ev/VI d) (fx= (slab-i64 d) (f (slab-i64 s)))) (_ nil))) (_ nil))
+           (formula-cells sv dv f (fx+ k 1)))))
+(def- formula-image ((sl ev/Slab) (src str) (dst str) (f (fn (i64) i64))) -> bool
+  (let ((sv (ev/slab-get sl src)) (dv (ev/slab-get sl dst)))
+    (and sv dv (fx= (len sv) 12) (fx= (len dv) 12) (formula-cells sv dv f 0))))
+;; Cached Gaussian tables recomputed from the slab's own std images through the documented formulas.
+(def- vad-formula-reference ((rates (list i64)) (fused bool)) -> bool
+  (if (null rates) t
+    (let* ((sr (car rates)) (p (nvad/w7-vad-program sr 0 fused))
+           (init (sc/sched-init p (sc/sched-empty p) sr)) (sl (sc/schedstate-slab (cdr init))))
+      (and (fx= (car init) 0)
+           (formula-image sl "vad_ns" "vad_nis" my-inv-std)
+           (formula-image sl "vad_ns" "vad_nis2" my-inv-std2)
+           (formula-image sl "vad_ns" "vad_nrec" my-recip32)
+           (formula-image sl "vad_ss" "vad_sis" my-inv-std)
+           (formula-image sl "vad_ss" "vad_sis2" my-inv-std2)
+           (formula-image sl "vad_ss" "vad_srec" my-sden-recip)
+           (vad-formula-reference (cdr rates) fused)))))
+;; Cells 1..5 of the image equal their predecessor (uniform initial minimum).
+(def- uniform-head ((got (vec ev/Val)) (i i64)) -> bool
+  (or (fx>= i 6)
+      (and (match (at got i) ((ev/VI x) (match (at got (fx- i 1)) ((ev/VI y) (= x y)) (_ nil))) (_ nil))
+           (uniform-head got (fx+ i 1)))))
+;; Every cell of the whole image equals its predecessor.
+(def- uniform-cells ((got (vec ev/Val)) (i i64)) -> bool
+  (or (fx>= i (len got))
+      (and (match (at got i) ((ev/VI x) (match (at got (fx- i 1)) ((ev/VI y) (= x y)) (_ nil))) (_ nil))
+           (uniform-cells got (fx+ i 1)))))
+;; First six vad_mv cells are uniform with two zero SIMD-padding cells; vad_low is uniform over 96 cells.
+(def- vad-uniform-one ((sl ev/Slab)) -> bool
+  (let ((mv (ev/slab-get sl "vad_mv")) (lo (ev/slab-get sl "vad_low")))
+    (and mv lo (fx= (len mv) 8) (fx= (len lo) 96)
+         (match (at mv 6) ((ev/VI z6) (= z6 0)) (_ nil))
+         (match (at mv 7) ((ev/VI z7) (= z7 0)) (_ nil))
+         (uniform-head mv 1) (uniform-cells lo 1))))
+(def- vad-uniform-reference ((rates (list i64)) (fused bool)) -> bool
+  (if (null rates) t
+    (let* ((sr (car rates)) (p (nvad/w7-vad-program sr 0 fused))
+           (init (sc/sched-init p (sc/sched-empty p) sr)) (sl (sc/schedstate-slab (cdr init))))
+      (and (fx= (car init) 0) (vad-uniform-one sl) (vad-uniform-reference (cdr rates) fused)))))
+;; Building for an unsupported rate fails.
+(def- vadsr-err? ((sr i64)) -> bool !try
+  (eq (at (xa-try (lambda () (nvad/w7-vad-program sr 0 t))) 0) 'err))
+;; The mode-def refusal carries the exact contract message.
+(def- vadmode-msg? ((mode i64) (want str)) -> bool !try
+  (let ((r (xa-try (lambda () (nvad/w7-vad-program 8000 mode t)))))
+    (and (eq (at r 0) 'err) (equal (at r 1) want))))
+;; The sample-rate refusal carries the exact contract message.
+(def- vadsr-msg? ((sr i64) (want str)) -> bool !try
+  (let ((r (xa-try (lambda () (nvad/w7-vad-program sr 0 t)))))
+    (and (eq (at r 0) 'err) (equal (at r 1) want))))
+;; Reject default modes below 0 or above 3 and rates outside the supported four, with exact messages; both boundary programs are violation-free.
 (def- check-vad-mode-bounds () -> i64 !try
   (if (and (eq (at (xa-try (lambda () (nvad/w7-vad-program 8000 -1 t))) 0) 'err)
            (eq (at (xa-try (lambda () (nvad/w7-vad-program 8000 4 t))) 0) 'err)
            (null (sc/program-violations (nvad/w7-vad-program 8000 0 t)))
-           (null (sc/program-violations (nvad/w7-vad-program 48000 3 t)))) 0 1))
+           (null (sc/program-violations (nvad/w7-vad-program 48000 3 t)))
+           (vadsr-err? 44100)
+           (vadsr-err? 11025)
+           (vadmode-msg? -1 "audio_rt.nodes_vad: mode-def must be 0, 1, 2, or 3")
+           (vadmode-msg? 4 "audio_rt.nodes_vad: mode-def must be 0, 1, 2, or 3")
+           (vadsr-msg? 44100 "audio_rt.nodes_vad: sr must be 8000, 16000, 32000, or 48000")) 0 1))
 ;; Compare initialized integer cells with fixed values, including the element type.
 (def- image-ints ((got (vec ev/Val)) (want (list i64)) (i i64)) -> bool
   (if (null want) (fx= i (len got))
@@ -187,7 +261,11 @@
 ;; This pure entry also runs without host compilers or staged upstream source trees.
 (def check-reference () -> i64
   (if (and (vad-init-reference (list 8000 16000 32000 48000) nil)
-           (vad-init-reference (list 8000 16000 32000 48000) t)) 0 1))
+           (vad-init-reference (list 8000 16000 32000 48000) t)
+           (vad-formula-reference (list 8000 16000 32000 48000) nil)
+           (vad-formula-reference (list 8000 16000 32000 48000) t)
+           (vad-uniform-reference (list 8000 16000 32000 48000) nil)
+           (vad-uniform-reference (list 8000 16000 32000 48000) t)) 0 1))
 ;; Run the mode guard, compiled decision fixtures and upstream comparison.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (cond
