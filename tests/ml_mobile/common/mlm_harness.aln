@@ -115,6 +115,8 @@
                         (if (fx= min-checks max-checks) "" (cat "-" (str max-checks)))))
                   ((not (fx= skip-lines skips))
                    (cat "worker printed " (str skip-lines) " [SKIP] lines but reported " (str skips) " skips"))
+                  ;; The [FAIL] scan below is anywhere in the line by intent (s/contains), not line-start only.
+                  ;; A worker prefix before the marker (midline-fail in test_wasm.aln) must still fail on zero counters.
                   ((and (fx= fails 0) (or (s/contains out "[FAIL]") (s/contains err "[FAIL]")))
                    "worker reported [FAIL] with zero failures")
                   ((and label (fx= fails 0)
