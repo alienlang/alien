@@ -11,22 +11,66 @@
     0
     (progn (print-err (cat "[FAIL] " msg)) 1)))
 
+;; Build an n-byte string of the byte a by linear append, for id length limits.
+(def- ax ((n i64) (acc str)) -> str
+  (if (= n 0) acc (ax (- n 1) (cat acc "a"))))
+
+;; Collapse a bridge result to its error code, or -999 on success.
+(def- code-of ((r br/BridgeResult)) -> i64
+  (match r
+    ((br/BridgeOk _) -999)
+    ((br/BridgeErr c _) c)))
+
+;; Collapse a bridge result to its 120 Hz budget microseconds, or -1 on error.
+(def- budget-of ((r br/BridgeResult)) -> i64
+  (match r
+    ((br/BridgeOk sp) (br/bridgespec-budget-us sp))
+    ((br/BridgeErr _ _) -1)))
+
+;; Collapse a bridge result to its flat JSON config, or the error message on error.
+(def- json-of ((r br/BridgeResult)) -> str
+  (match r
+    ((br/BridgeOk sp) (br/bridgespec-config-json sp))
+    ((br/BridgeErr _ m) m)))
+
+;; Verify exact flat JSON payloads, budgets, allowlists and latency limits for the ML bridge.
 (def- test-ml () -> i64 !io
   (let* ((ok-r (br/bridge-ml-spec (br/make-mlbridgecfg "recsys_q4_v1" "metal" 4500)))
          (bad-be (br/bridge-ml-spec (br/make-mlbridgecfg "recsys_q4_v1" "cuda" 4500)))
          (bad-id (br/bridge-ml-spec (br/make-mlbridgecfg "../escape" "neon" 4500)))
-         (bad-bud (br/bridge-ml-spec (br/make-mlbridgecfg "recsys_q4_v1" "auto" 0))))
+         (bad-bud (br/bridge-ml-spec (br/make-mlbridgecfg "recsys_q4_v1" "auto" 0)))
+         (edge-lo (br/bridge-ml-spec (br/make-mlbridgecfg "m" "auto" 1)))
+         (edge-hi (br/bridge-ml-spec (br/make-mlbridgecfg "m" "wasm-simd" 5000000)))
+         (over-hi (br/bridge-ml-spec (br/make-mlbridgecfg "m" "auto" 5000001)))
+         (neg-bud (br/bridge-ml-spec (br/make-mlbridgecfg "m" "auto" -1)))
+         (empty-id (br/bridge-ml-spec (br/make-mlbridgecfg "" "auto" 100)))
+         (upper-be (br/bridge-ml-spec (br/make-mlbridgecfg "m" "Metal" 100))))
     (+ (match ok-r
          ((br/BridgeOk sp)
           (+ (expect (equal (br/bridgespec-kind sp) (br/BRIDGE-KIND-ML)) "ml kind")
              (expect (br/bridge-fits-120hz? sp) "ml fits 120hz")
              (expect (br/bridge-config-clean? sp) "ml config clean")
+             (expect (= (br/bridgespec-budget-us sp) 4500) "ml budget exactly 4500 us")
+             (expect (equal (br/bridgespec-target-id sp) "recsys_q4_v1") "ml target id")
+             (expect (equal (json-of ok-r) "{\"model\":\"recsys_q4_v1\",\"backend\":\"metal\",\"budget_us\":\"4500\"}") "ml exact json")
              (expect (s/contains (br/bridgespec-config-json sp) "\"backend\":\"metal\"") "ml json backend")))
          ((br/BridgeErr _ m) (expect nil (cat "ml unexpected err: " m))))
        (match bad-be ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-BAD-PARAM)) "ml reject bad backend")) (_ (expect nil "ml bad-be")))
        (match bad-id ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-BAD-CHARS)) "ml reject path traversal")) (_ (expect nil "ml bad-id")))
-       (match bad-bud ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-BAD-PARAM)) "ml reject 0 budget")) (_ (expect nil "ml bad-bud"))))))
+       (match bad-bud ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-BAD-PARAM)) "ml reject 0 budget")) (_ (expect nil "ml bad-bud")))
+       (expect (= (code-of edge-lo) -999) "ml budget 1 us accepted")
+       (expect (= (budget-of edge-lo) 1) "ml budget 1 us value")
+       (expect (= (code-of edge-hi) -999) "ml budget 5000000 us accepted")
+       (expect (= (budget-of edge-hi) 5000000) "ml budget 5000000 us value")
+       (expect (= (code-of over-hi) (br/BRIDGE-ERR-BAD-PARAM)) "ml reject 5000001 us")
+       (expect (= (code-of neg-bud) (br/BRIDGE-ERR-BAD-PARAM)) "ml reject negative budget")
+       (expect (= (code-of empty-id) (br/BRIDGE-ERR-EMPTY-ID)) "ml reject empty model id")
+       (expect (= (code-of upper-be) (br/BRIDGE-ERR-BAD-PARAM)) "ml reject Metal case variant")
+       (+ (expect (= (code-of (br/bridge-ml-spec (br/make-mlbridgecfg "m" "neon" 100))) -999) "ml accept neon")
+          (expect (= (code-of (br/bridge-ml-spec (br/make-mlbridgecfg "m" "wasm-simd" 100))) -999) "ml accept wasm-simd")
+          (expect (= (code-of (br/bridge-ml-spec (br/make-mlbridgecfg "m" "" 100))) (br/BRIDGE-ERR-BAD-PARAM)) "ml reject empty backend")))))
 
+;; Verify exact audio budgets for every sample rate and block pair.
 (def- test-audio () -> i64 !io
   (let* ((ok-r (br/bridge-audio-spec (br/make-audiobridgecfg "ui_haptics.v1" 48000 128)))
          (bad-sr (br/bridge-audio-spec (br/make-audiobridgecfg "ui_haptics.v1" 22050 128)))
@@ -36,11 +80,24 @@
           (+ (expect (equal (br/bridgespec-kind sp) (br/BRIDGE-KIND-AUDIO)) "audio kind")
              (expect (= (br/bridgespec-budget-us sp) 2666) "audio 128@48k = 2666 us")
              (expect (br/bridge-fits-120hz? sp) "audio fits 120hz")
-             (expect (br/bridge-config-clean? sp) "audio config clean")))
+             (expect (br/bridge-config-clean? sp) "audio config clean")
+             (expect (equal (json-of ok-r) "{\"graph\":\"ui_haptics.v1\",\"rate_hz\":\"48000\",\"frames\":\"128\"}") "audio exact json")))
          ((br/BridgeErr _ m) (expect nil (cat "audio unexpected err: " m))))
        (match bad-sr ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-BAD-PARAM)) "audio reject 22050")) (_ (expect nil "audio bad-sr")))
-       (match bad-blk ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-BAD-PARAM)) "audio reject 96")) (_ (expect nil "audio bad-blk"))))))
+       (match bad-blk ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-BAD-PARAM)) "audio reject 96")) (_ (expect nil "audio bad-blk")))
+       (+ (expect (= (budget-of (br/bridge-audio-spec (br/make-audiobridgecfg "g" 44100 64))) 1451) "audio 64@44100 = 1451 us")
+          (expect (= (budget-of (br/bridge-audio-spec (br/make-audiobridgecfg "g" 44100 128))) 2902) "audio 128@44100 = 2902 us")
+          (expect (= (budget-of (br/bridge-audio-spec (br/make-audiobridgecfg "g" 44100 256))) 5804) "audio 256@44100 = 5804 us")
+          (expect (= (budget-of (br/bridge-audio-spec (br/make-audiobridgecfg "g" 44100 512))) 11609) "audio 512@44100 = 11609 us")
+          (expect (= (budget-of (br/bridge-audio-spec (br/make-audiobridgecfg "g" 48000 64))) 1333) "audio 64@48000 = 1333 us")
+          (expect (= (budget-of (br/bridge-audio-spec (br/make-audiobridgecfg "g" 48000 256))) 5333) "audio 256@48000 = 5333 us")
+          (expect (= (budget-of (br/bridge-audio-spec (br/make-audiobridgecfg "g" 48000 512))) 10666) "audio 512@48000 = 10666 us")
+          (expect (match (br/bridge-audio-spec (br/make-audiobridgecfg "g" 44100 512)) ((br/BridgeOk sp) (not (br/bridge-fits-120hz? sp))) ((br/BridgeErr _ _) nil)) "audio 512@44100 exceeds 120 Hz")
+          (expect (= (code-of (br/bridge-audio-spec (br/make-audiobridgecfg "" 48000 128))) (br/BRIDGE-ERR-EMPTY-ID)) "audio reject empty graph id")
+          (expect (= (code-of (br/bridge-audio-spec (br/make-audiobridgecfg "g" 44101 128))) (br/BRIDGE-ERR-BAD-PARAM)) "audio reject 44101")
+          (expect (= (code-of (br/bridge-audio-spec (br/make-audiobridgecfg "g" 48000 129))) (br/BRIDGE-ERR-BAD-PARAM)) "audio reject 129 frames")))))
 
+;; Verify exact media budget, JSON, codec allowlist and id validation.
 (def- test-media () -> i64 !io
   (let* ((ok-r (br/bridge-media-spec (br/make-mediabridgecfg "cam_preview_0" "webp" "vivid_hdr")))
          (bad-cd (br/bridge-media-spec (br/make-mediabridgecfg "cam_preview_0" "gif" "vivid_hdr")))
@@ -48,28 +105,65 @@
     (+ (match ok-r
          ((br/BridgeOk sp)
           (+ (expect (equal (br/bridgespec-kind sp) (br/BRIDGE-KIND-MEDIA)) "media kind")
+             (expect (= (br/bridgespec-budget-us sp) 4000) "media budget exactly 4000 us")
              (expect (br/bridge-fits-120hz? sp) "media fits 120hz")
-             (expect (br/bridge-config-clean? sp) "media config clean")))
+             (expect (br/bridge-config-clean? sp) "media config clean")
+             (expect (equal (json-of ok-r) "{\"surface\":\"cam_preview_0\",\"codec\":\"webp\",\"filter\":\"vivid_hdr\"}") "media exact json")))
          ((br/BridgeErr _ m) (expect nil (cat "media unexpected err: " m))))
        (match bad-cd ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-BAD-PARAM)) "media reject gif")) (_ (expect nil "media bad-cd")))
-       (match bad-fc ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-EMPTY-ID)) "media reject empty filter")) (_ (expect nil "media bad-fc"))))))
+       (match bad-fc ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-EMPTY-ID)) "media reject empty filter")) (_ (expect nil "media bad-fc")))
+       (+ (expect (= (code-of (br/bridge-media-spec (br/make-mediabridgecfg "s" "png" "f"))) -999) "media accept png")
+          (expect (= (code-of (br/bridge-media-spec (br/make-mediabridgecfg "s" "rgba" "f"))) -999) "media accept rgba")
+          (expect (= (code-of (br/bridge-media-spec (br/make-mediabridgecfg "s" "nv12" "f"))) -999) "media accept nv12")
+          (expect (= (code-of (br/bridge-media-spec (br/make-mediabridgecfg "s" "PNG" "f"))) (br/BRIDGE-ERR-BAD-PARAM)) "media reject PNG case")
+          (expect (= (code-of (br/bridge-media-spec (br/make-mediabridgecfg "s" "" "f"))) (br/BRIDGE-ERR-BAD-PARAM)) "media reject empty codec")
+          (expect (= (code-of (br/bridge-media-spec (br/make-mediabridgecfg "" "webp" "f"))) (br/BRIDGE-ERR-EMPTY-ID)) "media reject empty surface")
+          (expect (= (code-of (br/bridge-media-spec (br/make-mediabridgecfg "a..b" "webp" "f"))) (br/BRIDGE-ERR-BAD-CHARS)) "media reject dot dot surface")))))
 
+;; Verify exact db budget, JSON, query mode allowlist and id validation.
 (def- test-db () -> i64 !io
   (let* ((ok-r (br/bridge-db-spec (br/make-dbbridgecfg "alienpic_local" "hnsw" "similar_photos")))
          (bad-qm (br/bridge-db-spec (br/make-dbbridgecfg "alienpic_local" "sql" "similar_photos"))))
     (+ (match ok-r
          ((br/BridgeOk sp)
           (+ (expect (equal (br/bridgespec-kind sp) (br/BRIDGE-KIND-DB)) "db kind")
+             (expect (= (br/bridgespec-budget-us sp) 2000) "db budget exactly 2000 us")
              (expect (br/bridge-fits-120hz? sp) "db fits 120hz")
              (expect (br/bridge-config-clean? sp) "db config clean")
+             (expect (equal (json-of ok-r) "{\"store\":\"alienpic_local\",\"mode\":\"hnsw\",\"tag\":\"similar_photos\"}") "db exact json")
              (expect (= (len (br/bridge-supported-kinds)) 4) "4 supported bridge kinds")
+             (expect (equal (br/bridge-supported-kinds) (list (br/BRIDGE-KIND-ML) (br/BRIDGE-KIND-AUDIO) (br/BRIDGE-KIND-MEDIA) (br/BRIDGE-KIND-DB))) "supported kinds order")
              (expect (br/bridge-kind-known? (br/BRIDGE-KIND-DB)) "db kind known")
              (expect (not (br/bridge-kind-known? "unknown")) "unknown kind rejected")))
          ((br/BridgeErr _ m) (expect nil (cat "db unexpected err: " m))))
-       (match bad-qm ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-BAD-PARAM)) "db reject sql mode (AQL/BM25/HNSW/CRDT only)")) (_ (expect nil "db bad-qm"))))))
+       (match bad-qm ((br/BridgeErr c _) (expect (= c (br/BRIDGE-ERR-BAD-PARAM)) "db reject sql mode (AQL/BM25/HNSW/CRDT only)")) (_ (expect nil "db bad-qm")))
+       (+ (expect (= (code-of (br/bridge-db-spec (br/make-dbbridgecfg "s" "aql" "t"))) -999) "db accept aql")
+          (expect (= (code-of (br/bridge-db-spec (br/make-dbbridgecfg "s" "bm25" "t"))) -999) "db accept bm25")
+          (expect (= (code-of (br/bridge-db-spec (br/make-dbbridgecfg "s" "crdt-sync" "t"))) -999) "db accept crdt-sync")
+          (expect (= (code-of (br/bridge-db-spec (br/make-dbbridgecfg "s" "AQL" "t"))) (br/BRIDGE-ERR-BAD-PARAM)) "db reject AQL case")
+          (expect (= (code-of (br/bridge-db-spec (br/make-dbbridgecfg "s" "" "t"))) (br/BRIDGE-ERR-BAD-PARAM)) "db reject empty mode")
+          (expect (= (code-of (br/bridge-db-spec (br/make-dbbridgecfg "" "aql" "t"))) (br/BRIDGE-ERR-EMPTY-ID)) "db reject empty store")
+          (expect (= (code-of (br/bridge-db-spec (br/make-dbbridgecfg "s" "aql" ""))) (br/BRIDGE-ERR-EMPTY-ID)) "db reject empty tag")
+          (expect (= (code-of (br/bridge-db-spec (br/make-dbbridgecfg "s" "aql" "a b"))) (br/BRIDGE-ERR-BAD-CHARS)) "db reject tag with space")))))
+
+;; Verify identifier grammar boundaries: 1..64 bytes, allowed chars and dot dot rejection.
+(def- test-ids () -> i64 !io
+  (+ (expect (= (br/bridge-valid-id? (ax 1 "")) (br/BRIDGE-OK)) "id 1 byte ok")
+     (expect (= (br/bridge-valid-id? (ax 64 "")) (br/BRIDGE-OK)) "id 64 bytes ok")
+     (expect (= (br/bridge-valid-id? (ax 65 "")) (br/BRIDGE-ERR-TOO-LONG)) "id 65 bytes too long")
+     (expect (= (br/bridge-valid-id? "") (br/BRIDGE-ERR-EMPTY-ID)) "id empty rejected")
+     (expect (= (br/bridge-valid-id? "a..b") (br/BRIDGE-ERR-BAD-CHARS)) "id dot dot rejected")
+     (expect (= (br/bridge-valid-id? "..") (br/BRIDGE-ERR-BAD-CHARS)) "id bare dot dot rejected")
+     (expect (= (br/bridge-valid-id? "a.b-c:d_e") (br/BRIDGE-OK)) "id allowed punctuation ok")
+     (expect (= (br/bridge-valid-id? "a b") (br/BRIDGE-ERR-BAD-CHARS)) "id space rejected")
+     (expect (= (br/bridge-valid-id? "a/b") (br/BRIDGE-ERR-BAD-CHARS)) "id slash rejected")
+     (expect (= (br/bridge-valid-id? "a\"b") (br/BRIDGE-ERR-BAD-CHARS)) "id quote rejected")
+     (expect (and (br/bridge-kind-known? (br/BRIDGE-KIND-ML)) (br/bridge-kind-known? (br/BRIDGE-KIND-AUDIO)) (br/bridge-kind-known? (br/BRIDGE-KIND-MEDIA)) (br/bridge-kind-known? (br/BRIDGE-KIND-DB))) "all 4 kinds known")
+     (expect (not (br/bridge-kind-known? "")) "empty kind rejected")
+     (expect (not (br/bridge-kind-known? "touch.bridge.ml.v1 ")) "trailing space kind rejected")))
 
 (def xa-cli-main () -> i64 !io
-  (let ((fails (+ (test-ml) (+ (test-audio) (+ (test-media) (test-db))))))
+  (let ((fails (+ (test-ml) (+ (test-audio) (+ (test-media) (+ (test-db) (test-ids)))))))
     (if (= fails 0)
       (progn (print "[PASS] touch.bridges: all 4 mobile pillar bridge contracts verified (0 bloat, fail-closed)") 0)
       (progn (print-err (cat "[FAIL] touch.bridges: " (str fails) " failure(s)")) 1))))
