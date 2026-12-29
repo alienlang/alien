@@ -107,7 +107,7 @@
          (pretty-j (cat "[\n" (s/repeat "  12,\n" 503) "  12\n]\n"))
          (dense-j (cat "[\n" (s/repeat (cat "  \"" (s/repeat "a" 44) "\",\n") 503) "  \"z\"\n]\n"))
          (esc-rel (cat "bench/ml/esc" (s/hex-to-bytes "1b") "[31m.json"))
-         (_w (list (wr-rel td "bench/ml/pretty.json" pretty-j) (wr-rel td "bench/perf_guard/budgets.json" pretty-j)
+         (_w (list (wr-rel td "bench/ml/pretty.json" pretty-j) (wr-rel td "bench/perf_guard/budgets.json" (cat "{\"x\": " pretty-j "}\n"))
                    (wr-rel td "bench/ml/dense.json" dense-j) (wr-rel td "bench/ml/nul.json" (cat pretty-j (s/hex-to-bytes "00")))
                    (wr-rel td esc-rel pretty-j) (wr-rel td "tests/huge_test.aln" (s/repeat ";; ok\n" 2505))
                    (wr-rel td "tests/ok_test.aln" (s/repeat ";; ok\n" 2500))

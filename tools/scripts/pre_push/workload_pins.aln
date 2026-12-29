@@ -1,0 +1,107 @@
+;;; tools/scripts/pre_push/workload_pins.aln -- Frozen Perf-Guard workloads: refuses a change that leaves such a file and its pin apart.
+;;;
+;;; bench/perf_guard/budgets.json pins the SHA-256 of each frozen workload. When a file does not have its pin, check_perf_guard fails
+;;; on main. So a commit, a push and a pull request are refused here when they would leave it like that.
+;;; - A pull request is judged by its merge into the base. When Git can not make that merge, a warning says so and the pull request's
+;;;   own tree is checked. The conflict itself is reported by the directory density check.
+;;; - A pair of file and pin that HEAD, the merged commit, the trusted ref or the fork point has too is not the fault of this change.
+;;;   When the trusted ref already holds the pushed commit, all that came after the base counts.
+;;; - A budgets.json that can not be read stops every change, also when main has it already.
+;;; - Not checked: a name in the frozen list of catalog.aln that has no pin, and a checkout that differs from the blob, as with
+;;;   eol=crlf or a symlink.
+(module pre_push.workload_pins
+  (import crypto :as crypto)
+  (import sh :as sh)
+  (import sjson :as js)
+  (import str :as s)
+  (export pin-check-gate)
+
+  (def- budgets () -> str "bench/perf_guard/budgets.json")
+  (def- git ((args (list str)) (input str)) -> (vec any) !exec (sh/exec-cmd (append (list "git" "-c" "core.hooksPath=/dev/null") args) input))
+
+  ;; First line that Git prints for `args`, or "" when it fails.
+  (def- git-word ((args (list str))) -> str !exec
+    (let* ((r (git args "")) (ls (s/split-lines (at r 1)))) (if (and (fx= (at r 0) 0) (pairp ls)) (s/trim (car ls)) "")))
+
+  ;; Pins in budgets.json at `rev` (index: ""), without any when that file is absent, or nil when it cannot be read.
+  (def- pins-at ((rev str)) -> any !exec
+    (let ((ls (git (if (equal rev "") (list "ls-files" "--cached" "--" (budgets)) (list "ls-tree" "--name-only" rev "--" (budgets))) "")))
+      (cond
+        ((not (fx= (at ls 0) 0)) nil)
+        ((equal (at ls 1) "") (make-map))
+        (t
+         (let* ((r (git (list "cat-file" "blob" (cat rev ":" (budgets))) "")) (d (if (fx= (at r 0) 0) (js/decode (at r 1)) (cons 'err ""))))
+           (cond
+             ((not (and (eq (car d) 'ok) (mapp (cdr d)))) nil)
+             ((not (has (cdr d) "workloads")) (make-map))
+             (t (let ((w (get (cdr d) "workloads"))) (if (mapp w) w nil)))))))))
+
+  ;; Names of the pinned files, sorted. One whose pin is no text, such as null, is among them.
+  (def- names-of ((pins any)) -> (list str) (s/sort-strings (map-fold (lambda ((a (list str)) (k str) (v any)) -> (list str) (cons k a)) nil pins)))
+
+  ;; `REV:NAME` for each name, before acc in reverse order.
+  (def- specs ((rev str) (ks (list str)) (acc (list str))) -> (list str) (if (null ks) (reverse acc) (specs rev (cdr ks) (cons (cat rev ":" (car ks)) acc))))
+
+  ;; `ID PIN` of each pinned file at `rev`, with an empty ID for a file that is not there and an empty PIN for one that is no text, or nil when Git or budgets.json fails.
+  (def- pin-pairs ((rev str)) -> any !exec
+    (let ((pins (pins-at rev)))
+      (if (null pins) nil
+        (let* ((ks (names-of pins)) (r (if (null ks) (vec 0 "") (git (list "cat-file" "--batch-check") (cat (string-join (specs rev ks nil) "\n") "\n")))))
+          (if (fx= (at r 0) 0) (join-pairs ks (s/split-lines (at r 1)) pins (make-map)) nil)))))
+
+  ;; Joins the pins with the lines of `git cat-file --batch-check`, which has one line for each name in the same order.
+  (def- join-pairs ((ks (list str)) (ls (list str)) (pins any) (m any)) -> any
+    (if (null ks) m
+      (let ((ln (if (null ls) " missing" (car ls))))
+        (join-pairs (cdr ks) (if (null ls) nil (cdr ls)) pins
+          (put m (car ks) (cat (if (s/ends-with ln " missing") "" (sub ln 0 (s/index-of ln " "))) " " (let ((v (get pins (car ks)))) (if (stringp v) v ""))))))))
+
+  ;; Pairs of each rev, without the empty ones, which Git would read as the index.
+  (def- all-pairs ((revs (list str))) -> (list any) !exec
+    (cond ((null revs) nil) ((equal (car revs) "") (all-pairs (cdr revs))) (t (cons (pin-pairs (car revs)) (all-pairs (cdr revs))))))
+
+  ;; Pin of the file k in `pairs`, or "".
+  (def- pin-of ((pairs any) (k str)) -> str (let ((x (if (mapp pairs) (get-or pairs k "") ""))) (sub x (fx+ (s/index-of x " ") 1) (len x))))
+
+  ;; True when one of `refs` has the pair x for the file k.
+  (def- same-in-p ((k str) (x str) (refs (list any))) -> bool
+    (and (pairp refs) (or (and (mapp (car refs)) (equal (get-or (car refs) k "") x)) (same-in-p k x (cdr refs)))))
+
+  ;; Trailers that a commit with these parents needs when it sets the pin of k to `got`, each once.
+  (def- trailers ((k str) (got str) (parents (list any)) (acc (list str))) -> (list str)
+    (if (null parents) (reverse acc)
+      (let* ((from (pin-of (car parents) k)) (x (cat "Perf-Workload-Update: " k " " from "->" got " <reason>")))
+        (trailers k got (cdr parents) (if (or (equal from "") (equal from got) (member x acc)) acc (cons x acc))))))
+
+  ;; Error about the file k, which is gone while its pin is still there.
+  (def- gone-err ((k str)) -> str
+    (cat k " is a frozen Perf-Guard workload that " (budgets) " still pins, but it is gone. Restore it. To retire it, land two pushes, each a commit with "
+         "ALIEN_ALLOW_BUDGET_RAISE=1. In the first, drop its entries in tools/scripts/perf_guard/catalog.aln, set the pin of that file again, and delete the budgets "
+         "of the metrics that go: this gate names the trailer for each. In the second, delete the file and its pin with this trailer: Perf-Budget-Delete: workloads." k
+         " <reason>"))
+
+  ;; Error about the file k, which has the SHA-256 `got` and another pin. `how` says which commit may set it, `ups` holds its trailers.
+  (def- apart-err ((k str) (got str) (how str) (ups (list str))) -> str
+    (cat k " is a frozen Perf-Guard workload and does not have the SHA-256 that " (budgets) " pins. Restore the file" how " under `workloads` to " got
+         ". Commit with ALIEN_ALLOW_BUDGET_RAISE=1"
+         (cond ((null ups) "") ((null (cdr ups)) (cat " and this trailer: " (car ups))) (t (cat " and a trailer for each parent: " (string-join ups " and "))))))
+
+  ;; Errors of the files `ks` whose pair in `now` is in none of `refs`. `parents` has the pairs of each parent of the commit that `how` asks for.
+  (def- pin-errs ((ks (list str)) (now any) (refs (list any)) (parents (list any)) (how str) (errs (list str))) -> (list str) !exec
+    (if (null ks) errs
+      (let* ((k (car ks)) (x (get now k)) (id (sub x 0 (s/index-of x " "))) (skip (same-in-p k x refs))
+             (r (if (or skip (equal id "")) (vec 1 "") (git (list "cat-file" "blob" id) ""))) (got (if (fx= (at r 0) 0) (crypto/sha256-hex (at r 1)) "")))
+        (pin-errs (cdr ks) now refs parents how
+          (cond (skip errs) ((equal got "") (cons (gone-err k) errs)) ((equal got (pin-of now k)) errs) (t (cons (apart-err k got how (trailers k got parents nil)) errs)))))))
+
+  ;; Checks the index (`head` is ""), the commit `head`, or for a pull request its merge into `base`. Adds what is wrong to `errs`.
+  (def pin-check-gate ((base str) (head str) (trusted str) (pr bool) (errs (list str))) -> (list str) (!io !exec)
+    (let* ((staged (equal head "")) (behind (and pr (not (fx= (at (git (list "merge-base" "--is-ancestor" base head) "") 0) 0)))) (fork (if (or staged pr) "" (git-word (list "merge-base" trusted head))))
+           (merged (if pr (git-word (list "merge-tree" "--write-tree" "--no-messages" base head)) ""))
+           (_w (if (and pr (equal merged "")) (print "[WARN] workload pins: Git could not merge this pull request into its base, so its own tree is checked") nil))
+           (now (pin-pairs (if (equal merged "") head merged)))
+           (refs (cond (pr (list base)) (staged (list "HEAD" "MERGE_HEAD" trusted)) ((equal fork head) (list base)) (t (list trusted fork))))
+           (parents (cond (behind (list head base)) (staged (list "HEAD" "MERGE_HEAD")) (t (list head))))
+           (how (cond (staged ", or stage its new pin too: set it") (behind ", or merge the base branch and in the merge commit set its pin") (t ", or in a new commit on top set its pin"))))
+      (if (null now) (cons (cat (budgets) ": cannot read the workload pins (fail-closed)") errs)
+        (pin-errs (names-of now) now (all-pairs refs) (all-pairs parents) how errs)))))
