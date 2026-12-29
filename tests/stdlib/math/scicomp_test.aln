@@ -13,6 +13,7 @@
 (import num.sparse_spmm :as spmm)
 (import num.ode :as ode)
 (import num.interp :as ip)
+(import num.interp_spline :as scale)
 (import ml.math_pure :as m)
 
 ;; Fails the suite with msg when cond-v is nil.
@@ -456,6 +457,52 @@
     (close (ip/spline-eval (ok (ip/cubic-spline (f64-vec-from-list (list 0.0 1.0 3.0)) (f64-vec-from-list (list 1.0 2.0 10.0)) 'not-a-knot) "n3")
                            2.0) 5.0 1.0e-13 "three knots give the parabola")
     (assert-true (fx= (len (ip/spline-eval-vec nak (f64-vec-make 0 0.0))) 0) "empty batch")))
+
+;; Checks exact binary64 scaling, including signed zero and subnormal rounding.
+(def- test-spline-scaling () -> bool
+  (let* ((v (f64-vec-from-list (list -0.0 1.5 -2.5)))
+         (scaled (scale/interp-scaled v 1))
+         (wide (scale/interp-scaled v 1074))
+         (signed-zero-bits 9223372036854775808))
+    (assert-true
+      (and (u64= (f64->bits (scale/interp-rescale 1.0 -1000)) 103582791429521408)
+           (u64= (f64->bits (scale/interp-rescale 1.0 1000)) 9110782046170513408)
+           (u64= (f64->bits (scale/interp-rescale 1.0 1001)) 9115285645797883904)
+           (u64= (f64->bits (scale/interp-rescale 1.0 -1001)) 99079191802150912)
+           (u64= (f64->bits (scale/interp-rescale (bits->f64 1) 2000)) 8777515673745096704)
+           (u64= (f64->bits (scale/interp-rescale -1.0 -1075)) signed-zero-bits)
+           (u64= (f64->bits (scale/interp-rescale -0.0 2101)) signed-zero-bits)
+           (u64= (f64->bits (scale/interp-rescale -0.0 0)) signed-zero-bits)
+           (u64= (f64->bits (f64-vec-ref scaled 0)) signed-zero-bits)
+           (f64= (f64-vec-ref scaled 1) 0.75)
+           (f64= (f64-vec-ref scaled 2) -1.25)
+           (u64= (f64->bits (f64-vec-ref wide 1)) 2)
+           (u64= (f64->bits (f64-vec-ref wide 2)) 9223372036854775810)
+           (f64= (f64-vec-ref v 1) 1.5)
+           (fx= (f64-vec-len (scale/interp-scaled v 1153)) 0)
+           (fx= (f64-vec-len (scale/interp-scaled v 9223372036854775808)) 0)
+           (fx= (f64-vec-len (scale/interp-scaled (f64-vec-make 0 0.0) 1)) 0))
+      "spline exponent encoding preserves split rounding, signs and range")))
+
+;; A linear spline in a wide coordinate frame retains the physical-domain check before rounding.
+(def- test-spline-batch-frame () -> bool
+  (let* ((w 1.2676506002282294e+30)
+         (x (f64-vec-from-list (list 0.0 w (f64* 2.0 w) (f64* 3.0 w) (f64* 4.0 w))))
+         (y (f64-vec-from-list (list 0.0 2.0 4.0 6.0 8.0)))
+         (q (f64-vec-from-list (list (bits->f64 9223372036854775809) (f64* 0.5 w) (f64* 4.0 w))))
+         (c (ok (ip/cubic-spline x y 'natural) "wide cubic"))
+         (a (ok (ip/akima x y) "wide akima"))
+         (cv (ip/spline-eval-vec c q))
+         (av (ip/spline-eval-vec a q))
+         (outside (f64-vec-ref av 0))
+         (der (ip/spline-deriv-vec c q 1)))
+    (assert-true (not (fx= (scale/interp-axis-exp x) 0)) "fixture must frame the axis")
+    (assert-true (and (f64= (f64-vec-ref cv 1) 1.0)
+                      (f64= (f64-vec-ref cv 2) 8.0)
+                      (not (f64= outside outside))
+                      (f64= (f64-vec-ref av 1) 1.0)
+                      (f64= (f64-vec-ref der 1) (f64/ 2.0 w)))
+      "wide spline batches preserve output scaling and physical bounds")))
 
 ;; Antiderivative of cubic-p.
 (def- antider ((x f64)) -> f64
@@ -1371,6 +1418,8 @@
     (test-verlet)
     (test-ode-hostile)
     (test-splines)
+    (test-spline-scaling)
+    (test-spline-batch-frame)
     (test-grids)
     (test-quad)
     (test-interp-hostile)
