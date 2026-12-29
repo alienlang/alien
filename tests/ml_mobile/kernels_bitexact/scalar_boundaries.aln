@@ -1,0 +1,119 @@
+;;; Hosted probes of the shipping scalar and text leaves, not the header-only helpers.
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c quant-a8-32 "ampk_quant_a8_32_scalar" ((x c-ptr) (k u64) (out c-ptr)) -> u64)
+(extern-c dot-q4-l2 "ampk_dot_q4_0_l2_a8_32_scalar"
+  ((w c-ptr) (s c-ptr) (a c-ptr) (m u64) (n u64) (out c-ptr)) -> u64)
+(extern-c dot-q4k-mt "ampk_dot_q4_k_mt_a8_256_scalar"
+  ((h c-ptr) (hs u64) (q c-ptr) (qs u64) (a c-ptr) (m u64) (n u64) (out c-ptr)) -> u64)
+(extern-c dot-q6k-mt "ampk_dot_q6_k_mt_a8_256_scalar"
+  ((h c-ptr) (hs u64) (q c-ptr) (qs u64) (a c-ptr) (m u64) (n u64) (out c-ptr)) -> u64)
+(extern-c dot-f16 "ampk_tx_dot_f16" ((w c-ptr) (xs c-ptr) (n i64) (tmp c-ptr)) -> f32)
+
+;; Compare exact words and keep the fixture name in the failure diagnostic.
+(def- check-word ((label str) (got i64) (want i64)) -> i64 !io
+  (if (fx= got want) 0
+    (progn (print-err (cat "[FAIL] scalar boundary: " label ": got " (str got) ", want " (str want))) 1)))
+
+;; Check the packed payload and the word immediately after it.
+(def- check-words ((label str) (p int) (want (list i64)) (off i64)) -> i64 (!io !ffi)
+  (if (null want) 0
+    (let ((got (ffi-read-u32 p off)))
+      (if (fx= got (car want)) (check-words label p (cdr want) (fx+ off 4))
+        (check-word (cat label " at output byte " (str off)) got (car want))))))
+
+;; Only input lane 0 is nonzero: q[0] and the signed sum must both be 127.
+(def- check-quant ((p int) (label str) (peak i64) (scale i64)) -> i64 (!io !ffi)
+  (let ((out (ffi-ptr-add p 128)))
+    (ffi-memset p 0 128)
+    (ffi-memset out 165 40)
+    (ffi-write-i32 p 0 peak)
+    (fx+ (check-word (cat label " status") (quant-a8-32 p 32 out) 0)
+         (check-words label out (list (fx+ (fxshl 127 16) scale) 127 0 0 0 0 0 0 0 2779096485) 0))))
+
+;; The peak is 127 times the midpoint. Its adjacent binary32 words divide to either side of the tie.
+(def- check-midpoint ((p int) (label str) (peak i64) (scale i64)) -> i64 (!io !ffi)
+  (+ (check-quant p (cat label " predecessor") (fx- peak 1) scale)
+       (check-quant p (cat label " tie") peak scale)
+       (check-quant p (cat label " successor") (fx+ peak 1) (fx+ scale 1))))
+
+;; The second A8_256 block of a token has scale 1.0 and only its first quant and sum nonzero.
+(def- put-second-activation ((token int) (q i64)) -> i64 !ffi
+  (let ((block (ffi-ptr-add token 276)))
+    (ffi-write-f32 block 0 1.0)
+    (ffi-write-u16 block 4 (fxand q 65535))
+    (ffi-write-u8 block 20 (fxand q 255))
+    0))
+
+;; The second superblock alone contributes: d=1, sc[0]=1 and q[0]=3. Two tokens give 3 and -6.
+;; Either stride can include a zero-filled gap; neither may be inferred from the packed layout.
+(def- check-k-stride ((p int) (label str) (q6 bool) (hs i64) (qs i64)) -> i64 (!io !ffi)
+  (let* ((q (ffi-ptr-add p 64)) (a (ffi-ptr-add p 512)) (b (ffi-ptr-add a (fx* 2 276)))
+         (ap (ffi-ptr-add p 1616)) (out (ffi-ptr-add p 1632)))
+    (ffi-memset p 0 1632)
+    (ffi-memset out 165 12)
+    (if q6
+      (progn
+        (ffi-write-u16 p (fx+ hs 16) 15360)
+        (ffi-write-u8 p hs 1)
+        ;; Q6_K stores q[0] + 32 as low nibble 3 and high pair 2.
+        (ffi-write-u8 q (fx+ qs 128) 2))
+      (progn (ffi-write-u16 p hs 15360) (ffi-write-u8 p (fx+ hs 4) 1)))
+    (ffi-write-u8 q qs 3)
+    (ffi-write-ptr ap 0 a)
+    (ffi-write-ptr ap 8 b)
+    (put-second-activation a 1)
+    (put-second-activation b -2)
+    (let ((rc (if q6 (dot-q6k-mt p hs q qs ap 2 2 out) (dot-q4k-mt p hs q qs ap 2 2 out))))
+      (fx+ (check-word (cat label " status") rc 0)
+           (check-words label out (list 1077936128 3233808384 2779096485) 0)))))
+
+;; Check every output is +0, then check the first word beyond the result.
+(def- check-zero-words ((label str) (out int) (n i64) (i i64)) -> i64 (!io !ffi)
+  (let* ((got (ffi-read-u32 out (fx* i 4))) (want (if (fx= i n) 2779096485 0)))
+    (cond
+      ((not (fx= got want)) (check-word (cat label " at output word " (str i)) got want))
+      ((fx= i n) 0)
+      (t (check-zero-words label out n (fx+ i 1))))))
+
+;; A nonempty token batch with no input blocks still writes one +0 per token and row.
+(def- check-empty-mt ((p int) (qk bool)) -> i64 (!io !ffi)
+  (let* ((out (ffi-ptr-add p 32)) (n (if qk 2 16)) (label (if qk "Q6_K MT zero blocks" "Q4_0 L2 zero blocks")))
+    (ffi-memset p 0 32)
+    (ffi-memset out 165 (fx* (fx+ n 1) 4))
+    (let ((rc (if qk (dot-q6k-mt p 18 p 192 p 2 0 out) (dot-q4-l2 p p p 2 0 out))))
+      (fx+ (check-word (cat label " status") rc 0) (check-zero-words label out n 0)))))
+
+;; A quiet NaN times 1 must still be NaN, even in a vector before an all-finite vector.
+;; The FP ABI can quiet a NaN and the reduction need not preserve its payload, so check the class only.
+(def- check-f16-nan ((p int) (label str) (n i64) (lane i64)) -> i64 (!io !ffi)
+  (let ((x (ffi-ptr-add p 32)) (ap (ffi-ptr-add p 96)) (tmp (ffi-ptr-add p 112)))
+    (ffi-memset p 0 96)
+    (ffi-write-u16 p (fx* lane 2) 32257)
+    (ffi-write-f32 x (fx* lane 4) 1.0)
+    (ffi-write-ptr ap 0 x)
+    (let* ((bits (f64->f32-bits (dot-f16 p ap n tmp))) (mag (fxand bits 2147483647)))
+      (if (fx> mag 2139095040) 0
+        (progn (print-err (cat "[FAIL] scalar boundary: " label ": expected NaN, got f32 bits " (str bits))) 1)))))
+
+;; All groups reuse one small, aligned slab; each fixture initializes its own inputs and output guards.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((p (c-calloc 1 1644)))
+    (if (= p 0)
+      (progn (print-err "[FAIL] scalar boundaries: scratch allocation") 1)
+      (let ((fails (+ ;; Midpoints 127 * (1 + 2^-11) and 127 * (1022.5 * 2^-24).
+                       (check-midpoint p "A8_32 normal even-lower scale" 1123950528 15360)
+                       (check-midpoint p "A8_32 subnormal even-lower scale" 1006477504 1022)
+                       (check-k-stride p "Q4_K MT padded header stride" nil 32 128)
+                       (check-k-stride p "Q4_K MT padded payload stride" nil 16 160)
+                       (check-k-stride p "Q6_K MT padded header stride" t 32 192)
+                       (check-k-stride p "Q6_K MT padded payload stride" t 18 224)
+                       (check-empty-mt p nil)
+                       (check-empty-mt p t)
+                       (check-f16-nan p "f16 first-vector NaN fallback" 16 7)
+                       (check-f16-nan p "f16 scalar tail NaN" 9 8))))
+        (c-free p)
+        (if (fx= fails 0)
+          (progn (print "[PASS] scalar boundaries: quantizer ties, packed dot strides, and f16 dots") 0)
+          1)))))
