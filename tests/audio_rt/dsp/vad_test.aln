@@ -238,13 +238,93 @@
     (and (f64= (f64-vec-ref (region a "vad_mv") 0) 1600.0)
          (f64= (f64-vec-ref (region b "vad_mv") 0) 100.0)
          (f64= (f64-vec-ref (region c "vad_mv") 0) 102.0))))
+;; The final PCM pair enters a zero-history filterbank.
+(def- last-pair ((p sc/Program) (st sc/SchedState)) -> sc/SchedOut
+  (mono p st (append (rep-f 78 0.0 nil) (list 0.5 -0.5)) 80))
+
+;; PCM 8192 at 76 and 77 gives all-pass branches 2621/696, and the feedback alone gives 2418/3977 next.
+;; The high pair becomes branches 616/-133, so bands 5 and 4 get 749 and 483 rather than mirror images.
+;; The low pair leaves 518 at band 3, then -136, -11 and 4 toward band 0. Applying the WebRTC Q4
+;; log-energy law to those six single samples, with their band offsets, gives six different features.
+(def- t-vad-band-energy () -> bool
+  (let* ((p (nvad/w7-vad-program 8000 0 t))
+         (o (mono p (start p 8000) (append (rep-f 76 0.0 nil) (list 0.25 0.25 0.0 0.0)) 80))
+         (s (sc/schedout-state o)))
+    (and (fx= (sc/schedout-status o) (sc/ADSP-OK))
+         ;; Later splits reuse only the heads of these regions, so the signed tails still pin the first split.
+         (f64= (f64-vec-ref (region s "vad_hp120") 38) 1925.0)
+         (f64= (f64-vec-ref (region s "vad_hp120") 39) -1559.0)
+         (f64= (f64-vec-ref (region s "vad_lp120") 38) 3317.0)
+         (f64= (f64-vec-ref (region s "vad_lp120") 39) 6395.0)
+         (pcm-matches (region s "vad_feat")
+           (list 560 699 952 1043 1031 1093 0 0) 0))))
+
+;; Compare an entire band's ordered minima or ages.
+(def- band-matches ((v f64-vec) (want (list i64)) (i i64)) -> bool
+  (or (null want)
+      (and (f64= (f64-vec-ref v i) (f64 (car want))) (band-matches v (cdr want) (fx+ i 1)))))
+
+;; Seed band 5 and advance an energetic frame so its feature of 1052 reaches FindMinimum.
+(def- minimum-case ((p sc/Program) (st sc/SchedState) (mins (list i64)) (ages (list i64))
+                    (want-mins (list i64)) (want-ages (list i64))) -> bool
+  (let* ((base (fx* 5 16))
+         (seed (poke-ints (poke-ints st "vad_low" base mins) "vad_idx" base ages))
+         (o (last-pair p seed))
+         (next (sc/schedout-state o)))
+    (and (fx= (sc/schedout-status o) (sc/ADSP-OK))
+         (band-matches (region next "vad_low") want-mins base)
+         (band-matches (region next "vad_idx") want-ages base))))
+
+;; An upper-half insertion follows equal features and moves the old penultimate value into the final slot.
+;; With age 100 in slot 12, its successor moves up and keeps its age on this frame.
+(def- t-vad-minimum-upper () -> bool
+  (let* ((p (nvad/w7-vad-program 8000 0 t))
+         (st (start p 8000))
+         (mins (list 100 200 300 400 500 600 700 800 900 1020 1052 1100 1200 1300 1400 1500))
+         (ages (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))
+    (and (minimum-case p st mins ages
+           (list 100 200 300 400 500 600 700 800 900 1020 1052 1052 1100 1200 1300 1400)
+           (list 2 3 4 5 6 7 8 9 10 11 12 1 13 14 15 16))
+         (minimum-case p st mins (list 1 2 3 4 5 6 7 8 9 10 11 12 100 14 15 16)
+           (list 100 200 300 400 500 600 700 800 900 1020 1052 1052 1100 1300 1400 1500)
+           (list 2 3 4 5 6 7 8 9 10 11 12 1 13 14 16 17)))))
+
+;; A tie at each earlier search probe (slots 7, 11 and 9) still places the new feature after the equal entry.
+;; The upper and tail cases cover the final probe and the guard, so every comparison meets its equality.
+(def- t-vad-minimum-probe-ties () -> bool
+  (let* ((p (nvad/w7-vad-program 8000 0 t))
+         (st (start p 8000))
+         (ages (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))
+    (and (minimum-case p st (list 100 200 300 400 500 600 700 1052 1100 1200 1300 1400 1500 1600 1700 1800) ages
+           (list 100 200 300 400 500 600 700 1052 1052 1100 1200 1300 1400 1500 1600 1700)
+           (list 2 3 4 5 6 7 8 9 1 10 11 12 13 14 15 16))
+         (minimum-case p st (list 100 200 300 400 500 600 700 800 900 950 1000 1052 1100 1200 1300 1400) ages
+           (list 100 200 300 400 500 600 700 800 900 950 1000 1052 1052 1100 1200 1300)
+           (list 2 3 4 5 6 7 8 9 10 11 12 13 1 14 15 16))
+         (minimum-case p st (list 100 200 300 400 500 600 700 800 900 1052 1070 1100 1200 1300 1400 1500) ages
+           (list 100 200 300 400 500 600 700 800 900 1052 1052 1070 1100 1200 1300 1400)
+           (list 2 3 4 5 6 7 8 9 10 11 1 12 13 14 15 16)))))
+
+;; A tie at the maximum cannot insert, unless the final slot expires and opens up a place.
+(def- t-vad-minimum-tail () -> bool
+  (let* ((p (nvad/w7-vad-program 8000 0 t))
+         (st (start p 8000))
+         (mins (list 100 200 300 400 500 600 700 800 900 920 940 960 980 1000 1020 1052))
+         (ages (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))
+    (and (minimum-case p st mins ages mins (list 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17))
+         (minimum-case p st mins (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 100) mins
+           (list 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 1)))))
 
 ;; Main entry point.
 (def main () -> i64
   (cond
+    ((not (t-vad-band-energy)) (error "[FAIL] VAD six-band log energy"))
     ((not (t-vad-filter-routing)) (error "[FAIL] VAD filterbank phase and routing"))
     ((not (t-vad-minimum-tracker)) (error "[FAIL] VAD minimum tracker aging and insertion"))
     ((not (t-vad-minimum-startup)) (error "[FAIL] VAD minimum tracker startup"))
+    ((not (t-vad-minimum-upper)) (error "[FAIL] VAD upper minimum insertion and eviction"))
+    ((not (t-vad-minimum-probe-ties)) (error "[FAIL] VAD minimum search probe ties"))
+    ((not (t-vad-minimum-tail)) (error "[FAIL] VAD minimum final slot"))
     ((not (t-vad-downsampling)) (error "[FAIL] VAD Q13 downsampling and state"))
     ((not (t-vad-hangover-transition)) (error "[FAIL] VAD voiced hangover transition"))
     ((not (t-vad-reset-cache)) (error "[FAIL] VAD reset Gaussian reciprocals"))

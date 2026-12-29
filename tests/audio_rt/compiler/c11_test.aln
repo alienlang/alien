@@ -198,8 +198,9 @@
               (list (ir/make-step "n" (ir/SKFrame) 1 1
                       (list (ir/SLet "p" (ir/TI32) (ir/XIdx (ir/IConst 5)))
                             (ir/SLet "a" (ir/TF32) (ir/XFBin (ir/FSub) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216)))
-                            (ir/SLet "v" (ir/TI32) (ir/XLoad (ir/TI32) "q15" (ir/IConst 0)))
+                            (ir/SLet "v" (ir/TI32) (ir/XLoad (ir/TI32) "q15" (ir/IConst 3)))
                             (ir/SStore (ir/TI32) "q15s" (ir/IConst 1) (ir/XInt (ir/TI32) 7))
+                            (ir/SLet "scratch_q15" (ir/TI32) (ir/XLoad (ir/TI32) "q15s" (ir/IConst 1)))
                             (ir/SStore (ir/TF32) "st" (ir/IMask 2 (ir/IVar "p")) (ir/XVar "a"))
                             (ir/SOut 0 (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "a") (ir/XVar "a"))))))))
          (p (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
@@ -209,14 +210,48 @@
   (must-ok (c11/emit-c11 (rich-program)) (lambda ((src str)) -> bool
     ;; Exact mask expression and i16 load/store stride (note: local names reflect current emitter spelling).
     (and (has-all src
-      (list "adsp_rd_i16(slab,"
-            ") * 2u));"
+      (list "((int32_t)adsp_rd_i16(slab, "
+            "+ (size_t)(uint32_t)(((int32_t)3)) * 2u));"
+            "ADSP_FN int16_t adsp_rd_i16(const uint8_t *p, size_t o) { int16_t v; __builtin_memcpy(&v, p + o, 2u); return v; }"
+            "+ (size_t)(uint32_t)(((int32_t)1)) * 2u)); (void)v_scratch_95_q15;"
             "adsp_wr_i16(slab,"
             " * 2u, (int16_t)(((int32_t)7)));"
             "((int32_t)((uint32_t)(v_p) & 3u))"
             " - (adsp_u32_to_f32"
             ") + (v_a)"))
          (has-none src (list "| 3u" "((int32_t)((uint32_t)(v_p) & 7u))"))))))
+
+;; A dirty constant-index state slot must live in the segment context across frame calls.
+;; A separate proven finite output shares the same segment with a potentially NaN output.
+(def- t-state-and-outputs () -> bool
+  (let* ((f32 (ir/TF32))
+         (st (ir/make-step "n" (ir/SKFrame) 1 2
+               (list (ir/SLet "sum" f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "mem" (ir/IConst 1)) (ir/XIn 0)))
+                     (ir/SStore f32 "mem" (ir/IConst 1) (ir/XGuard f32 (ir/XVar "sum") (ir/XF32 0)))
+                     (ir/SOut 0 (ir/XVar "sum"))
+                     (ir/SOut 1 (ir/XF32 1065353216)))))
+         (k (ir/make-kernel "adsp_state_pin" 16 1 2 (list 48000) 4 4 4 nil 16384
+               (list (ir/make-region "mem" (ir/EF32) 2 16 (ir/KState) "n")) (list st)))
+         (p (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)))
+                             (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+    (must-ok (c11/emit-c11 p)
+      (lambda ((src str)) -> bool
+        (has-all src
+          (list "float v__37_ks_95_0 = adsp_rd_f32(slab, "
+                "v__37_ks_95_0 = adsp_guard32(v_sum, adsp_u32_to_f32(0u));"
+                "* 4u, v__37_ks_95_0);"
+                "_adsp_i_hoist_0(slab, &_h_0);"
+                "_adsp_i_flush_0(slab, &_h_0);"
+                "fr) * 4u, adsp_canon32(s0_o0));"
+                "fr) * 4u, s0_o1);"))))))
+
+;; Pin the public event ABI, including widths, declaration order, and the guard shared with the body.
+(def- t-header-event () -> bool
+  (must-ok (c11/emit-c11-header (gk/gain-mix-program "adsp_event_pin" t))
+    (lambda ((hdr str)) -> bool
+      (has hdr (cat "#ifndef ADSP_EVENT_DEFINED\n#define ADSP_EVENT_DEFINED\n"
+                    "struct adsp_event {\n  uint16_t kind; uint16_t flags; uint32_t target;\n"
+                    "  uint32_t when; uint32_t group; double value;\n};\n#endif\n")))))
 
 ;; Emit a two-input expression and require the exact output assignment, not a runtime helper declaration.
 (def- output-assignment-p ((e ir/Expr) (want str)) -> bool
@@ -227,7 +262,7 @@
     (must-ok (c11/emit-c11 p)
       (lambda ((src str)) -> bool (has src (cat "*out_p0 = " want ";\n"))))))
 
-;; Pin noncommutative scalar operators and distinct integer helper selection on live inputs.
+;; Pin scalar floating-point and integer operator selection on live inputs.
 (def- test-expression-spelling () -> i64
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
          (a (ir/XIn 0)) (b (ir/XIn 1))
@@ -238,6 +273,16 @@
           ((ir/XFBin (ir/FDiv) f32 a b) "((in_p0) / (in_p1))")
           ((ir/XFUn (ir/FNeg) f32 a) "adsp_fneg32(in_p0)")
           ((ir/XFUn (ir/FAbs) f32 a) "adsp_fabs32(in_p0)")
+          ((ir/XFBin (ir/FPmin) f32 a b) "adsp_pmin32(in_p0, in_p1)")
+          ((ir/XFBin (ir/FPmax) f32 a b) "adsp_pmax32(in_p0, in_p1)")
+          ((ir/XFUn (ir/FSqrt) f32 a) "adsp_fsqrt32(in_p0)")
+          ((ir/XGuard f32 a b) "adsp_guard32(in_p0, in_p1)")
+          ((ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 a b) a b)
+           "((((uint8_t)((in_p0) == (in_p1)))) ? (in_p0) : (in_p1))")
+          ((as-float (ir/XIBin (ir/IShrU) i32 ia ib))
+           "((float)(adsp_shru32(adsp_f32_to_i32(in_p0), adsp_f32_to_i32(in_p1))))")
+          ((as-float (ir/XIBin (ir/IShrS) i32 ia ib))
+           "((float)(adsp_shrs32(adsp_f32_to_i32(in_p0), adsp_f32_to_i32(in_p1))))")
           ((as-float (ir/XIBin (ir/IDivS) i32 ia ib))
            "((float)(adsp_div32(adsp_f32_to_i32(in_p0), adsp_f32_to_i32(in_p1))))")
           ((as-float (ir/XIBin (ir/IRemS) i32 ia ib))
@@ -249,4 +294,4 @@
 (def main () -> i64
   (progn
     (test-expression-spelling)
-    (first-fail (list (t-emit-basic) (t-gain-semantics) (t-prototypes) (t-details) (t-rich-emit)) 1)))
+    (first-fail (list (t-emit-basic) (t-gain-semantics) (t-prototypes) (t-details) (t-rich-emit) (t-state-and-outputs) (t-header-event)) 1)))

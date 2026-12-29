@@ -2,14 +2,16 @@
 ;;; The check groups live in tests/audio_rt/ns_test_mods/; this driver keeps their original order and failure text.
 (import audio_rt_test_helpers :only (first-fail))
 (import ns_test_mods.ns_program_checks :only (t-ns-backends t-ns-functional t-ns-extreme-finite t-ns-leading-silence t-ns-bands-overflow-guard t-ns-tiny-underflow t-ns-dc-nyquist-overflow-recovery))
-(import ns_test_mods.ns_leaf_checks :only (t-ns-levels t-ns-upper-boundary t-ns-qmf-endpoint t-ns-pow2-floor t-ns-window t-ns-noise-model pow2-cases t-ns-overall-scale))
+(import ns_test_mods.ns_leaf_checks :only (t-ns-levels t-ns-upper-boundary t-ns-qmf-endpoint t-ns-pow2-floor t-ns-window t-ns-noise-model pow2-cases t-ns-overall-scale t-ns-reset))
 
 ;; Main entry point.
 (def main () -> i64
   (let ((exponents (list -121.0 -119.75 -2.5 -0.125 0.0 0.125 0.5 0.875 9.25 119.5 121.0)))
     (cond
+      ((not (and (t-ns-reset nil) (t-ns-reset t))) (error "[FAIL] noise suppressor reset images"))
       ((not (t-ns-window)) (error "[FAIL] noise suppressor window wings"))
-      ((not (and (t-ns-noise-model nil) (t-ns-noise-model t))) (error "[FAIL] noise model scalar recurrence"))
+      ((not (t-ns-noise-model nil)) (error "[FAIL] noise model scalar recurrence (unfused)"))
+      ((not (t-ns-noise-model t)) (error "[FAIL] noise model scalar recurrence (fused)"))
       ((not (and (pow2-cases nil exponents) (pow2-cases t exponents))) (error "[FAIL] noise suppressor power-of-two approximation"))
       ((not (t-ns-overall-scale)) (error "[FAIL] noise suppressor overall scale"))
       (t (first-fail (list (t-ns-backends) (t-ns-functional) (t-ns-extreme-finite)

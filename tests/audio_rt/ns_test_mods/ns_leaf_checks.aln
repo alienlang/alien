@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/ns_test_mods/ns_leaf_checks.aln -- emitted-leaf noise-suppressor checks for ns_test.aln.
 
 (module ns_test_mods.ns_leaf_checks
-  (export t-ns-levels t-ns-upper-boundary t-ns-qmf-endpoint t-ns-pow2-floor t-ns-window t-ns-noise-model pow2-cases t-ns-overall-scale)
+  (export t-ns-levels t-ns-upper-boundary t-ns-qmf-endpoint t-ns-pow2-floor t-ns-window t-ns-noise-model pow2-cases t-ns-overall-scale t-ns-reset)
   (import result :as res)
   (import ml.math_pure :as mp)
   (import audio_rt.ir :as ir)
@@ -97,52 +97,82 @@
     (nth (fxmod i 8) (list 0.0 0.5 0.2 0.75 0.0 0.0 0.75 0.5)))
 
   ;; Noise and signal move in opposite directions across some bins.
+  ;; Distinct periods expose a crossed bin, repeated SIMD lane or stale estimate.
   (def- prev-noise ((i i64)) -> f64 (f64 (fx+ 4 (fxmod i 3))))
+  (def- curr-noise ((i i64)) -> f64 (f64 (fx+ 7 (fxmod i 11))))
+  ;; Bin zero exercises the last-bit difference between fused and split conservative updates.
+  (def- conservative-noise ((i i64)) -> f64
+    (if (fx= i 0) 0.0625 (f64 (fx+ 3 (fxmod i 13)))))
+  (def- prev-signal ((i i64)) -> f64 (f64 (fx+ 6 (fxmod i 17))))
+  (def- gain ((i i64)) -> f64 (f64/ (f64 (fx+ 1 (fxmod i 7))) 8.0))
 
-  ;; Include spectral bins both below and above the noise estimate.
-  (def- signal ((i i64)) -> f64 (if (fx= (fxmod i 3) 0) 2.0 12.0))
+  ;; Include spectral bins below, above and exactly at the current noise estimate.
+  ;; In every probability lane, this signal also reaches bins above the previous noise estimate.
+  (def- signal ((i i64)) -> f64
+    (f64+ (curr-noise i) (f64 (fx- (fxmod i 5) 2))))
+
+  ;; A quarter-step signal from 0.5 to 2.0 sits below the previous noise estimate (4 to 6) in every lane.
+  ;; There the smaller gamma, not 0.99, wins the minimum, so the gamma carry and the exact 0.2 probability show.
+  (def- low-signal ((i i64)) -> f64 (f64+ 0.5 (f64/ (f64 (fxmod i 7)) 4.0)))
 
   ;; Fill a 132-lane f32 region from the scalar fixture.
   (def- model-fixture ((rn str) (f (fn (i64) f64 !pure))) -> sc/ConstInit
     (sc/make-constinit rn
       (map-list (lambda ((x f64)) -> ev/Val (ev/VF (fe/f32-round x))) (sample-list 0 132 f))))
 
-  ;; Scalar post-filter: choose the smaller of two one-pole updates across a gamma transition.
-  (def- post-noise-ok ((sl ev/Slab) (i i64) (old-gamma f64)) -> bool
-    (or (fx= i 132)
-        (let* ((p (prob i)) (sg (signal i)) (n (prev-noise i)) (g (if (f64> p 0.2) 0.99 0.9))
-               (delta (f64* (f64- 1.0 p) (f64- sg n)))
-               (a (f64+ n (f64* (f64- 1.0 old-gamma) delta)))
-               (b (f64+ n (f64* (f64- 1.0 g) delta)))
-               (conservative (if (f64< p 0.2) (f64+ 3.0 (f64* 0.05 (f64- sg 3.0))) 3.0)))
-          (and (near-abs (leaf-float sl "ns_noise" i) (if (f64< a b) a b) 3.0e-6)
-               (near-abs (leaf-float sl "ns_cnoise" i) conservative 3.0e-6)
-               (post-noise-ok sl (fx+ i 1) g)))))
+  ;; Binary64 represents products of binary32 values exactly. Round the product first only for the unfused profile.
+  ;; That alone doesn't make the sum exact, but no pair in these fixtures spans over 45 mantissa bits, well inside 53.
+  (def- rounded-madd ((fused bool) (a f64) (b f64) (c f64)) -> f64
+    (let ((ab (f64* a b)))
+      (fe/f32-round (f64+ (if fused ab (fe/f32-round ab)) c))))
 
-  ;; Scalar decision-directed SNR: current energy uses current noise, history uses previous noise.
-  (def- snr-ok ((sl ev/Slab) (i i64)) -> bool
+  ;; Scalar post-filter using the previous bin's gamma and the current bin's candidate.
+  (def- post-noise-ok ((sl ev/Slab) (i i64) (fused bool) (sig (fn (i64) f64 !pure)) (old-gamma f64)) -> bool
     (or (fx= i 132)
-        (let* ((sg (signal i))
-               (post (if (f64> sg 7.0) (f64- (f64/ sg 7.0001) 1.0) 0.0))
-               (history (f64/ 1.5 (f64+ (prev-noise i) 0.0001)))
-               (prior (f64+ (f64* 0.98 history) (f64* 0.02 post))))
-          (and (near-abs (leaf-float sl "ns_post_snr" i) post 1.0e-6)
-               (near-abs (leaf-float sl "ns_prior_snr" i) prior 1.0e-6)
-               (snr-ok sl (fx+ i 1))))))
+        (let* ((p (fe/f32-round (prob i))) (sg (funcall sig i)) (n (prev-noise i))
+               (threshold (fe/f32-round 0.2))
+               (g (fe/f32-round (if (f64> p threshold) 0.99 0.9)))
+               (mix (rounded-madd fused (fe/f32-round (f64- 1.0 p)) sg (fe/f32-round (f64* p n))))
+               (a (rounded-madd fused old-gamma n (fe/f32-round (f64* (f64- 1.0 old-gamma) mix))))
+               (b (rounded-madd fused g n (fe/f32-round (f64* (f64- 1.0 g) mix))))
+               (cn (conservative-noise i))
+               (conservative (if (f64< p threshold) (rounded-madd fused (fe/f32-round 0.05) (f64- sg cn) cn) cn)))
+          (and (f64= (leaf-float sl "ns_noise" i) (if (f64< a b) a b))
+               (f64= (leaf-float sl "ns_cnoise" i) conservative)
+               (post-noise-ok sl (fx+ i 1) fused sig g)))))
 
-  ;; Evaluate the SIMD leaves against scalar equations for every bin and both arithmetic paths.
-  (def t-ns-noise-model ((fused bool)) -> bool
+  ;; Scalar decision-directed SNR. Check the rounded sum so either profile's rounding errors are observable.
+  (def- snr-ok ((sl ev/Slab) (i i64) (fused bool) (sig (fn (i64) f64 !pure))) -> bool
+    (or (fx= i 132)
+        (let* ((sg (funcall sig i)) (n (curr-noise i)) (eps (fe/f32-round 0.0001))
+               (post (if (f64> sg n)
+                         (f64- (fe/f32-round (f64/ sg (fe/f32-round (f64+ n eps)))) 1.0)
+                         0.0))
+               (ratio (fe/f32-round (f64/ (prev-signal i) (fe/f32-round (f64+ (prev-noise i) eps)))))
+               (history (fe/f32-round (f64* ratio (gain i))))
+               (prior (rounded-madd fused (fe/f32-round 0.98) history
+                        (fe/f32-round (f64* (fe/f32-round 0.02) post)))))
+          (and (f64= (leaf-float sl "ns_post_snr" i) post)
+               (f64= (leaf-float sl "ns_prior_snr" i) prior)
+               (snr-ok sl (fx+ i 1) fused sig)))))
+
+  ;; Evaluate the SIMD leaves against scalar equations for every bin under one signal.
+  (def- noise-model-case ((fused bool) (sig (fn (i64) f64 !pure))) -> bool
     (let* ((rs (map-list (lambda ((rn str)) -> ir/Region (ir/make-region rn (ir/EF32) 132 16 (ir/KState) "probe"))
                  (list "ns_sprob" "ns_sig" "ns_pnoise_prev" "ns_cnoise" "ns_noise" "ns_wfilt" "ns_prev_asig"
                        "ns_post_snr" "ns_prior_snr")))
-           (cs (list (model-fixture "ns_sprob" prob) (model-fixture "ns_sig" signal)
+           (cs (list (model-fixture "ns_sprob" prob) (model-fixture "ns_sig" sig)
                      (model-fixture "ns_pnoise_prev" prev-noise)
-                     (model-fixture "ns_cnoise" (lambda ((_ i64)) -> f64 3.0))
-                     (model-fixture "ns_noise" (lambda ((_ i64)) -> f64 7.0))
-                     (model-fixture "ns_wfilt" (lambda ((_ i64)) -> f64 0.25))
-                     (model-fixture "ns_prev_asig" (lambda ((_ i64)) -> f64 6.0))))
+                     (model-fixture "ns_cnoise" conservative-noise)
+                     (model-fixture "ns_noise" curr-noise)
+                     (model-fixture "ns_wfilt" gain)
+                     (model-fixture "ns_prev_asig" prev-signal)))
            (sl (leaf rs (append (nsm/emit-compute-snr fused) (nsm/emit-noise-post-update fused)) cs)))
-      (and (snr-ok sl 0) (post-noise-ok sl 0 0.9))))
+      (and (snr-ok sl 0 fused sig) (post-noise-ok sl 0 fused sig (fe/f32-round 0.9)))))
+
+  ;; Both signals matter, because either one alone leaves one side of the previous noise estimate untested.
+  (def t-ns-noise-model ((fused bool)) -> bool
+    (and (noise-model-case fused signal) (noise-model-case fused low-signal)))
 
   ;; Use libm-independent f64 exponentiation as the reference for the emitted f32 polynomial.
   (def pow2-cases ((fused bool) (ps (list f64))) -> bool
@@ -175,4 +205,68 @@
          (scale-case 201 0 0.75 1.0)
          (scale-case 201 1 0.25 (f64+ 0.25 (f64* 0.75 (f64- 1.0 (f64* 0.3 0.125)))))
          (scale-case 201 1 0.75 (f64+ 0.75 (f64* 0.25 (f64+ 1.0 (f64* 1.3 0.25)))))
-         (scale-case 201 1 0.875 (f64+ 0.75 (f64/ 0.25 0.875))))))
+         (scale-case 201 1 0.875 (f64+ 0.75 (f64/ 0.25 0.875)))))
+
+  ;; Match a uniform reset image across both the real frequency bins and their SIMD padding.
+  (def- float-reset-p ((sl ev/Slab) (rn str) (count i64) (want f64)) -> bool
+    (if-some (v (ev/slab-get sl rn))
+      (and (fx= (len v) count) (float-reset-cells-p v 0 want))
+      nil))
+
+  ;; Require every slot to have the expected f32 representation.
+  (def- float-reset-cells-p ((v (vec ev/Val)) (i i64) (want f64)) -> bool
+    (or (fx= i (len v))
+        (and (match (at v i) ((ev/VF x) (f64= x want)) (_ nil))
+             (float-reset-cells-p v (fx+ i 1) want))))
+
+  ;; Match a short reset image exactly, padding included, so its length can't drift unnoticed.
+  (def- float-image-p ((sl ev/Slab) (rn str) (want (list f64))) -> bool
+    (if-some (v (ev/slab-get sl rn))
+      (and (fx= (len v) (len want)) (float-image-cells-p v 0 want))
+      nil))
+
+  ;; Require each slot to hold the expected float.
+  (def- float-image-cells-p ((v (vec ev/Val)) (i i64) (want (list f64))) -> bool
+    (or (null want)
+        (and (match (at v i) ((ev/VF x) (f64= x (car want))) (_ nil))
+             (float-image-cells-p v (fx+ i 1) (cdr want)))))
+
+  ;; The reset slab must carry a region of exactly this length.
+  (def- region-length-p ((sl ev/Slab) (rn str) (count i64)) -> bool
+    (if-some (v (ev/slab-get sl rn)) (fx= (len v) count) nil))
+
+  ;; Read a signed control counter from the reset slab.
+  (def- counter ((sl ev/Slab) (rn str) (i i64)) -> int
+    (if-some (v (ev/slab-get sl rn)) (match (at v i) ((ev/VI n) n) (_ -2)) -2))
+
+  ;; WebRTC staggers three quantile estimators over two seconds. The histogram refreshes every five seconds.
+  ;; The half-spectrum includes DC and Nyquist and is padded to four lanes.
+  (def t-ns-reset ((fused bool)) -> bool
+    (let* ((p (nns/w8-ns-program 16000 2 fused))
+           (init (sc/sched-init p (sc/sched-empty p) 16000))
+           (sl (sc/schedstate-slab (cdr init)))
+           (blocks-per-second (fx/ 16000 160))
+           (startup (fx* 2 blocks-per-second))
+           (bins (fx* 4 (fx/ (fx+ (fx/ 256 2) 4) 4)))
+           (levels (fx* 3 bins)))
+      (and (fx= (car init) (sc/ADSP-OK))
+           (region-length-p sl "ns_q_cnt" 4)
+           (= (counter sl "ns_q_cnt" 0) (fx/ startup 3))
+           (= (counter sl "ns_q_cnt" 1) (fx/ (fx* startup 2) 3))
+           (= (counter sl "ns_q_cnt" 2) startup)
+           (= (counter sl "ns_q_cnt" 3) 1)
+           (region-length-p sl "ns_meta" 4)
+           (= (counter sl "ns_meta" 0) -1)
+           (= (counter sl "ns_meta" 1) (fx* 5 blocks-per-second))
+           (= (counter sl "ns_meta" 2) 0)
+           (= (counter sl "ns_meta" 3) 0)
+           ;; The signal model starts neutral, with nothing accumulated. The prior model
+           ;; keeps only its likelihood-ratio weight until a histogram refresh earns the rest.
+           (float-image-p sl "ns_sm" (list 0.5 0.5 0.5 0.0 0.0 0.5 0.0 0.0))
+           (float-image-p sl "ns_pm" (list 0.5 0.5 0.5 1.0 0.0 0.0 0.0 0.0))
+           (float-reset-p sl "ns_q_dens" levels (fe/f32-round (f64/ 3.0 10.0)))
+           (float-reset-p sl "ns_q_lq" levels 8.0)
+           (float-reset-p sl "ns_avg_lrt" bins (f64/ 1.0 2.0))
+           (float-reset-p sl "ns_prev_asig" bins 1.0)
+           (float-reset-p sl "ns_wfilt" bins 1.0)
+           (float-reset-p sl "ns_noise" bins 0.0)))))
