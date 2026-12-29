@@ -1646,14 +1646,13 @@
         (cond ((fx= (len ty) 0) x) ((null-p z) (SqlNull))
               (t (bind (ok res) (replace-eval (to-text x) ty (to-text z) (sql-max-length))
                    (if ok (SqlText res) (fail "string length limit exceeded"))))))))
-  ;; quote(x): SQL literal of a value.
+  ;; quote(x): SQL literal of a value (single-pass escape via the shared chunked replacer).
   (def- quote-fn ((x SqlValue)) -> SqlValue
     (match x
       ((SqlNull) (SqlText "NULL"))
       ((SqlText s)
-       (if (fx> (fx+ (fx+ (len s) (count-occ s "'" 0 0)) 2) (sql-max-length))
-         (fail "string length limit exceeded")
-         (SqlText (cat "'" (string-join (split-on s "'" 0 nil) "''") "'"))))
+       (bind (ok res) (replace-eval s "'" "''" (fx- (sql-max-length) 2))
+         (if ok (SqlText (cat "'" res "'")) (fail "string length limit exceeded"))))
       ((SqlReal r) (let ((t15 (real-text r))) (SqlText (if (or (nan-p r) (f64= (f64 (fix-num-text t15)) r)) t15 (real-text-e20 r)))))
       ((SqlBool b) (sql-int (if b 1 0)))
       (_ x)))
