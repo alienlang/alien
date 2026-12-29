@@ -728,6 +728,86 @@
       (cons nil (cat "required compiler module missing from manifest: " bname))
       (cons t entry))))
 
+;; Forms of each compiler module in `mods` as a list of `(rel . forms)`, every module parsed alone. Appended they are the forms
+;; of the joined source. nil when that is not certain: a module that does not parse alone, and one after the first that
+;; starts with `#!`, which the reader skips only at the very start of a text.
+(def xat-mod-forms (mods mmap acc)
+  (if (null mods) (reverse acc)
+    (let* ((mr (xat-mod-lookup mmap (xat-basename (cat (car mods) ".aln")))) (txt (if (car mr) (cdr (cdr mr)) ""))
+           (r (if (or (not (car mr)) (and acc (fx>= (len txt) 2) (string-eq-at txt 0 "#!"))) nil (xa-std-parse-lisp-try txt))))
+      (if (or (null r) (not (eq (at r 0) 'ok))) nil
+        (xat-mod-forms (cdr mods) mmap (cons (cons (car (cdr mr)) (at r 1)) acc))))))
+
+;; All forms of `mfs`, a list in reverse order as from `xat-mod-forms`, in front of `acc`.
+(def xat-join-forms (mfs acc)
+  (if (null mfs) acc (xat-join-forms (cdr mfs) (append (cdr (car mfs)) acc))))
+
+;; Wave-T18 Stage-0 source guard: scans every compiler module in `mods` for banned record/type patterns, optional binding
+;; forms, `pack-dyn`, or borrow types. `mfs` has the parsed modules (see `xat-mod-forms`); without it each text in `mmap` is
+;; parsed. nil when nothing is found, or without `mk-p`: a scratch tree without a Makefile is not checked.
+(def xat-phase0-t18-guard (mk-p mods mmap mfs)
+  (cond ((null mk-p) nil) (mfs (xat-t18-forms-loop mfs)) (t (xat-t18-mods-loop mods mmap))))
+
+;; Scans each parsed compiler module in turn.
+(def- xat-t18-forms-loop (mfs)
+  (if (null mfs) nil
+    (let ((hit (xat-t18-scan (cdr (car mfs)) 0))) (if (null hit) (xat-t18-forms-loop (cdr mfs)) (cat "src/" (car (car mfs)) ": " hit)))))
+
+;; Parses and scans each compiler module in turn from validated `mmap`.
+(def- xat-t18-mods-loop (mods mmap)
+  (if (null mods) nil
+    (let ((mr (xat-mod-lookup mmap (xat-basename (cat (car mods) ".aln")))))
+      (if (not (car mr)) (cdr mr)
+        (or (xat-t18-forms-loop (list (cons (car (cdr mr)) (xa-std-parse-lisp (cdr (cdr mr)))))) (xat-t18-mods-loop (cdr mods) mmap))))))
+
+;; What is wrong when `txt` is module number `pos` of three, or nil. The guard must answer `msg` with the name of that module,
+;; or nil, for the parsed modules and for the texts, and nothing without a Makefile. The modules must have the forms of the
+;; joined text, or none when `txt` starts with `#!` behind another module.
+(def- xat-t18-place-miss (txt msg pos)
+  (let* ((mods (list "a" "b" "c")) (at-pos (lambda (i) (if (fx= i pos) txt "(def f () 1)\n;; end")))
+         (a (funcall at-pos 0)) (b (funcall at-pos 1)) (c (funcall at-pos 2))
+         (mmap (map "a.aln" (cons "a.aln" a) "b.aln" (cons "b.aln" b) "c.aln" (cons "c.aln" c)))
+         (mfs (xat-mod-forms mods mmap nil)) (want (if (null msg) nil (cat "src/" (nth pos mods) ".aln: " msg))))
+    (if (and (if (and (fx> pos 0) (xat-startswith txt "#!")) (null mfs)
+               (equal (xat-join-forms (reverse mfs) nil) (xa-std-parse-lisp (cat a "\n" b "\n" c))))
+             (equal (xat-phase0-t18-guard t mods mmap mfs) want) (equal (xat-phase0-t18-guard t mods mmap nil) want)
+             (null (xat-phase0-t18-guard nil mods mmap mfs)))
+      nil (cat "wrong verdict '" (str (xat-phase0-t18-guard t mods mmap mfs)) "' for module " (str pos) ": " txt))))
+
+;; First thing wrong with `cases`, pairs of a text and the end of the message or nil, each at all three places, or nil.
+(def- xat-t18-cases-miss (cases)
+  (if (null cases) nil
+    (let ((x (car (car cases))) (m (cdr (car cases))))
+      (or (xat-t18-place-miss x m 0) (xat-t18-place-miss x m 1) (xat-t18-place-miss x m 2) (xat-t18-cases-miss (cdr cases))))))
+
+;; A case for each banned name in `names`.
+(def- xat-t18-name-cases (names acc)
+  (if (null names) acc
+    (xat-t18-name-cases (cdr names)
+      (cons (cons (cat "(def g (w i p) (" (car names) " x))") (cat "Wave-T18 form " (car names) " is not allowed in a Stage-0 compiler module")) acc))))
+
+;; Self-check of the module forms and the Wave-T18 guard. The names stand here once more, so that none can leave the list.
+(def xat-mod-forms-selfcheck ()
+  (let ((bad "Wave-T18 form if-some is not allowed in a Stage-0 compiler module")
+        (pat "a record or type pattern is not allowed in a Stage-0 compiler module")
+        (lost (map "a.aln" (cons "a.aln" "(def f () 1)") "c.aln" (cons "c.aln" "(def f () 1)"))))
+    (or (xat-t18-cases-miss
+          (list (cons "(def g () 2) . x '(a . b)\n" nil)
+                (cons "(def g () (|IF-some| x))" bad)
+                (cons "(def g (x) (|Match| x ((a (record b)) 1)))" pat)
+                (cons "(def g (x) (match x ((: b i64) 1)))" pat)
+                (cons "(def g (x) (match x ('(record b) '(if-some))))" nil)
+                (cons "(def g (x) (list (__xa_vec_lit if-some (match x ((record b) 1))) x))" nil)
+                (cons "(def g (x) (match x ((__xa_vec_lit (record b)) 1)))" nil)
+                (cons "#! '\n(if-some ((x 1)) x 0)" bad)
+                (cons "#! (if-some ignored)\n(def g () 2)" nil)))
+        (xat-t18-cases-miss
+          (xat-t18-name-cases (list "if-some" "when-some" "if-match" "when-match" "pack-dyn" "&vec" "&map" "&record" "&strbuf"
+                                    "&i64-vec" "&f64-vec" "&f32-vec" "&i32-vec" "&u8-vec") nil))
+        (if (equal (xat-phase0-t18-guard t (list "a" "b" "c") lost (xat-mod-forms (list "a" "b" "c") lost nil))
+                   "required compiler module missing from manifest: b.aln") nil "a missing module is not named")
+        (if (xat-mod-forms (list "a") (map "a.aln" (cons "a.aln" "(def f ()")) nil) "a module that ends too early has forms" nil))))
+
 ;; Names the compiler source may call that tools/bootstrap/stage0_vm.c MUST provide: the cold Stage-0 VM evaluates
 ;; the compiler source, so a name missing from the VM only fails ~minutes into `make bootstrap`.
 ;; build/alien-runner (stage0-map-vs-vm) checks every name in this list is a key of the VM primitives table.
