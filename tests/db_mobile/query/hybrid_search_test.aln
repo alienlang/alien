@@ -116,9 +116,17 @@
          (not (h/hybrid-current-p (query) old))
          (null (h/hybrid-merge (query) old nil (list row) 1)))))
 
+;; The public fields keep their own values when epoch and cursor differ.
+(def- ticket-fields () -> bool
+  (let ((q (h/make-hybridquery 7 "fir" "notes" 3)) (row (h/make-hybridhit "note:1" 5 t)))
+    (and (fx= (h/hybridquery-epoch q) 7) (equal (h/hybridquery-text q) "fir")
+         (equal (h/hybridquery-scope q) "notes") (fx= (h/hybridquery-cursor q) 3)
+         (equal (h/hybridhit-key row) "note:1") (fx= (h/hybridhit-value row) 5)
+         (h/hybridhit-pending row))))
+
 ;; Pure suite entry used by the native and wasm32 directory runners.
 (def main () -> i64
   (cond ((not (tickets)) 1) ((not (precedence)) 2) ((not (shadow)) 3)
         ((not (typed-rows)) 4) ((not (stress)) 5) ((not (truthy)) 6)
         ((not (protected)) 7) ((not (overflow)) 8) ((not (case-ticket)) 9)
-        ((not (cat-ticket)) 10) ((not (low-cursor)) 11) (t 0)))
+        ((not (cat-ticket)) 10) ((not (low-cursor)) 11) ((not (ticket-fields)) 12) (t 0)))

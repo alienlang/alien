@@ -8,10 +8,13 @@
   (import db_mobile.codec :as cd)
   (import db_mobile.engine :as en)
   (import db_mobile.sql_migrate :as sm)
-  (import step.sql_migrate_fixtures :only (expect col local-table put-row commit-ops mk-seeded-engine
-                                           as-int need-ok create query-rows-p sql-error-p sql-count-p sql-counts-p
-                                           sql-errors-p error-code-p))
-  (import step.sql_migrate_plans :only (one-step add-column))
+  (import step.sql_migrate_fixtures :only (expect col local-table put-row commit-ops mk-test-tables
+                                           mk-seeded-engine as-int need-ok create query-rows-p
+                                           sql-error-p sql-count-p sql-counts-p sql-errors-p
+                                           error-code-p))
+  (import step.sql_migrate_plans :only (one-step add-column apply-legacy apply-resumable
+                                        reopen-for-migration migrate-one-at-a-time
+                                        complete-progress-p))
   (export g3-sql-hardening g5-sql-dos-and-finite g6-sql-repeated-order-key g7-group-key-distinctness
           g8-where-op-masks g9-mutation-gaps)
 
@@ -184,6 +187,64 @@
               (cons ">" (list 3))
               (cons ">=" (list 2 3))))))
 
+  ;; Parser limits sit at their exact edges, and a second ORDER BY is trailing input.
+  (def- parser-gaps-p ((snap en/DbSnap)) -> bool
+    (let* ((base "SELECT id FROM users")
+           (full (cat base (repeat-sql-tok " " "" (fx- 65536 (len base)) t (strbuf-new 65536))))
+           (group (lambda ((n i64)) -> str
+                    (cat "SELECT id, COUNT(*) FROM users GROUP BY "
+                         (repeat-sql-tok "id" "," n t (strbuf-new 1024)))))
+           (huge (cat (repeat-sql-tok "9" "" 400 t (strbuf-new 512)) ".0"))
+           (ids (list (vec (dbt/DbInt 1)) (vec (dbt/DbInt 2)) (vec (dbt/DbInt 3)))))
+      (and
+        ;; One ORDER BY sorts the rows, while a second clause is a parse error (1).
+        (query-rows-p snap "SELECT id FROM users ORDER BY id" rows (equal rows ids))
+        (sql-error-p snap "SELECT id FROM users ORDER BY id ORDER BY id" 1000 1)
+        ;; A lone minus isn't a number; adding its zero makes a valid literal.
+        (query-rows-p snap "SELECT id FROM users WHERE id >= -0" rows (equal rows ids))
+        (sql-error-p snap "SELECT id FROM users WHERE id >= -" 1000 5)
+        ;; The query byte cap admits exactly 65536 bytes and refuses one more space.
+        (query-rows-p snap full rows (equal rows ids))
+        (sql-error-p snap (cat full " ") 1000 4)
+        ;; GROUP BY admits 256 column names, and the 257th exhausts its budget.
+        (query-rows-p snap (group 256) rows
+          (equal rows (list (vec (dbt/DbInt 1) (dbt/DbInt 1))
+                            (vec (dbt/DbInt 2) (dbt/DbInt 1))
+                            (vec (dbt/DbInt 3) (dbt/DbInt 1)))))
+        (sql-error-p snap (group 257) 1000 4)
+        ;; Only the four named aggregates run; AVG doesn't fall through to MAX.
+        (query-rows-p snap "SELECT MAX(id) FROM users" rows
+          (equal rows (list (vec (dbt/DbInt 3)))))
+        (sql-error-p snap "SELECT AVG(id) FROM users" 1000 5)
+        ;; A decimal literal that overflows to infinity is refused, unlike 1.0.
+        (query-rows-p snap "SELECT id FROM users WHERE id < 1.0" rows (equal rows ids))
+        (sql-error-p snap (cat "SELECT id FROM users WHERE id < " huge) 1000 5))))
+  ;; Applying a plan must validate it, and a skipped column must match its stored shape.
+  (def- plan-gaps-p () -> bool
+    (let* ((note (lambda ((nullable bool) (check str)) -> sm/MigrateOp
+                   (sm/MigAddNullableCol 1 (dbt/make-coldef "note" 'i64 nullable check) 4
+                                         (val/col-limit-none))))
+           (stored (note t "")) (age (add-column 1 "age" 5))
+           (eng (reopen-for-migration (mk-test-tables)))
+           (v2 (car (migrate-one-at-a-time eng (list stored) nil)))
+           (partial (lambda ((op sm/MigrateOp)) -> (list sm/MigrationStep)
+                      (one-step 3 "partial" op age))))
+      (and
+        ;; An unnamed step can't slip past apply just because its operation would work.
+        (expect (res/Ok r) (apply-legacy eng (one-step 2 "note" stored))
+          (complete-progress-p r 2 1 1))
+        (error-code-p 1 (apply-legacy eng (one-step 2 "" stored)) sm/mig-err-code)
+        ;; A step needs an operation, while the same step with one validates.
+        (expect (res/Ok t) (sm/migrate-validate-plan (one-step 1 "note" stored)) t)
+        (error-code-p 1 (sm/migrate-validate-plan (list (sm/make-migrationstep 1 "note" nil)))
+                      sm/mig-err-code)
+        ;; Resuming repeats the stored column exactly. Changing only its check text, or
+        ;; only making it required, means the plan on disk wasn't the plan being resumed.
+        (expect (res/Ok (sm/MigPlanComplete r)) (apply-resumable v2 (partial stored))
+          (complete-progress-p r 3 1 1))
+        (error-code-p 1 (apply-resumable v2 (partial (note t "id > 0"))) sm/mig-err-code)
+        (error-code-p 1 (apply-resumable v2 (partial (note nil ""))) sm/mig-err-code))))
+
   ;; Single-site faults that survived every group above. Each pair puts a valid control beside the damaged or
   ;; boundary case and asserts the exact row set or error code.
   (def g9-mutation-gaps () -> bool
@@ -192,7 +253,7 @@
            (null-first (list (vec (dbt/DbNull)) (vec (dbt/DbInt 5))))
            (preds-256 (cat (repeat-sql-tok "id >= 1" " AND " 255 t (strbuf-new 8192)) " AND id = 2"))
            (preds-257 (cat (repeat-sql-tok "id >= 1" " AND " 256 t (strbuf-new 8192)) " AND id = 2")))
-      (and
+      (and (parser-gaps-p snap) (plan-gaps-p)
         ;; LIMIT 0 returns no row while LIMIT 1 returns the first row in scan order.
         (query-rows-p snap "SELECT id FROM users ORDER BY id ASC LIMIT 1" rows
           (equal rows (list (vec (dbt/DbInt 1)))))

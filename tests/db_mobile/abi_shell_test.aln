@@ -324,6 +324,20 @@
 (def- slot-driver-src () -> str
   (cat
     "(import db_mobile.ffi_slot :as sl)\n(import db_mobile.proto :as pr)\n"
+    ;; Try n opens and report how many took a slot, then the last result code.
+    "(def- fill ((tb (sl/FfiSlotTable i64)) (n i64) (ok i64) (last i64)) -> (list i64)\n"
+    "  (if (fx= n 0) (list ok last)\n"
+    "    (let* ((r (sl/ffi-table-open tb ok)) (code (cdr r)))\n"
+    "      (fill (car r) (fx- n 1) (if (fx> code 0) (fx+ ok 1) ok) code))))\n"
+    ;; Print the counts for capacities at and beyond each clamp.
+    "(def- clamps () -> str\n"
+    "  (let ((xs (append (fill (sl/ffi-table-empty 1) 2 0 0)\n"
+    "                    (append (fill (sl/ffi-table-empty 0) 2 0 0)\n"
+    "                            (append (fill (sl/ffi-table-empty 64) 65 0 0)\n"
+    "                                    (fill (sl/ffi-table-empty 65) 65 0 0))))))\n"
+    "    (show xs \"handle-clamps\")))\n"
+    "(def- show ((xs (list i64)) (acc str)) -> str\n"
+    "  (if (null xs) acc (show (cdr xs) (cat acc \" \" (str (car xs))))))\n"
     ;; Payload of an idle handle, or its exec error.
     "(def- payload ((tb (sl/FfiSlotTable i64)) (h i64)) -> i64\n"
     "  (let* ((r (sl/ffi-table-get-for-exec tb h)) (slot (cdr r)))\n"
@@ -336,6 +350,7 @@
     "         (o1 (sl/ffi-table-open (sl/ffi-table-empty 3) 100))\n"
     "         (o2 (sl/ffi-table-open (car o1) 200)) (c1 (sl/ffi-table-close (car o2) 1))\n"
     "         (o3 (sl/ffi-table-open (car c1) 300)) (tb (car o3)))\n"
+    "    (print (clamps))\n"
     "    (print (cat \"smallest-request \" (str (sl/ffi-check-exec-len lo nil)) \" \"\n"
     "                (str (sl/ffi-check-exec-len (fx- lo 1) nil))))\n"
     "    (print (cat \"largest-request \" (str (sl/ffi-check-exec-len top nil)) \" \"\n"
@@ -389,7 +404,8 @@
              1)
       (let ((r (sh/exec-timeout 60 nil (append pre (list out)) "")))
         (if (fx= (at r 0) 0)
-          (check-lines tier (s/split-lines (at r 1)) (slot-lines))
+          (check-lines tier (s/split-lines (at r 1))
+                       (cons "handle-clamps 1 -9 1 -9 64 -9 64 -9" (slot-lines)))
           (progn
             (print-err (cat "[FAIL] abi_shell_test handle table " tier " run: " (at r 1) (at r 2)))
             1))))))
