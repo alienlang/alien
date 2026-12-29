@@ -1,8 +1,9 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/hosts/win64_coff_loader.aln
 ;;; Pure-Alien Win64 PE/COFF x86-64 object loader, relocator, and ms_abi test helpers.
-;;; Links with win64_msabi_bridge.c (only the irreducible __attribute__((ms_abi)) boundary).
+;;; Calls go through win64_adapter.aln. Links with win64_imports.als, the emulated Win32 functions.
 
 (module win64_coff_loader
+  (import win64_adapter :only (w64-enter w64-double w64-import w64-own-import))
   (export
     w64-get-last-err w64-set-last-err w64-get-tls-calls w64-ptr->u64 w64-u64->ptr
     w64-call0-i32 w64-call0 w64-call1 w64-call2 w64-call3 w64-call4
@@ -16,19 +17,6 @@
   (extern-c c-get-tls-calls "w64_get_tls_calls" () -> i64)
   (extern-c c-mmap-rwx "w64_mmap_rwx" ((sz u64)) -> c-ptr)
   (extern-c c-mprotect "w64_mprotect" ((p c-ptr) (sz u64) (prot i32)) -> i32)
-  (extern-c c-lookup-imp "w64_lookup_import" ((nm c-ptr)) -> c-ptr)
-  (extern-c c-check-invalid-handles "w64_check_invalid_handles" () -> i32)
-  (extern-c c-call0-i32 "w64_call0_i32" ((fn u64)) -> i32)
-  (extern-c c-call4 "w64_call4" ((fn u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64)) -> u64)
-  (extern-c c-call12 "w64_call12"
-    ((fn u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64)
-     (a6 u64) (a7 u64) (a8 u64) (a9 u64) (a10 u64) (a11 u64)) -> u64)
-  (extern-c c-call-d2 "w64_call_d2" ((fn u64) (a0 u64) (a1 u64)) -> f64)
-  (extern-c c-call-dd "w64_call_dd" ((fn u64) (d0 f64)) -> f64)
-  (extern-c c-call-mix "w64_call_mix" ((fn u64) (d0 f64) (a1 u64) (d2 f64) (a3 u64)) -> u64)
-  (extern-c c-call-dp "w64_call_dp" ((fn u64) (d0 f64) (p1 u64)) -> u64)
-  (extern-c c-call-m10 "w64_call_m10"
-    ((fn u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64) (a6 u64) (a7 u64) (d8 f64) (d9 f64)) -> u64)
 
   ;; Wrapper accessors for Win32 LastError and TlsGetValue count.
   (def w64-get-last-err () -> i64 !ffi (c-get-last-err))
@@ -55,35 +43,39 @@
       (ffi-write-i32 p (fx+ off 4) his)
       0))
 
-  ;; Convenience ms_abi call wrappers for 0..12 integer/pointer arguments and FP variants.
-  (def w64-call0-i32 ((fn int)) -> int !ffi (c-call0-i32 fn))
-  (def w64-call0 ((fn int)) -> int !ffi (c-call4 fn 0 0 0 0))
-  (def w64-call1 ((fn int) (a0 int)) -> int !ffi (c-call4 fn a0 0 0 0))
-  (def w64-call2 ((fn int) (a0 int) (a1 int)) -> int !ffi (c-call4 fn a0 a1 0 0))
-  (def w64-call3 ((fn int) (a0 int) (a1 int) (a2 int)) -> int !ffi (c-call4 fn a0 a1 a2 0))
-  (def w64-call4 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int)) -> int !ffi (c-call4 fn a0 a1 a2 a3))
+  ;; Convenience ms_abi call wrappers for 0..12 integer/pointer arguments and FP variants, which pass doubles as their bits.
+  (def w64-call0-i32 ((fn int)) -> int !ffi
+    (call-c-fn (c-fn (u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64) -> i32) (w64-enter) fn 0 0 0 0 0 0 0 0 0 0 0 0))
+  (def w64-call0 ((fn int)) -> int !ffi (w64-call4 fn 0 0 0 0))
+  (def w64-call1 ((fn int) (a0 int)) -> int !ffi (w64-call4 fn a0 0 0 0))
+  (def w64-call2 ((fn int) (a0 int) (a1 int)) -> int !ffi (w64-call4 fn a0 a1 0 0))
+  (def w64-call3 ((fn int) (a0 int) (a1 int) (a2 int)) -> int !ffi (w64-call4 fn a0 a1 a2 0))
+  (def w64-call4 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int)) -> int !ffi (w64-call12 fn a0 a1 a2 a3 0 0 0 0 0 0 0 0))
   (def w64-call5 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int)) -> int !ffi
-    (c-call12 fn a0 a1 a2 a3 a4 0 0 0 0 0 0 0))
+    (w64-call12 fn a0 a1 a2 a3 a4 0 0 0 0 0 0 0))
   (def w64-call6 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)) -> int !ffi
-    (c-call12 fn a0 a1 a2 a3 a4 a5 0 0 0 0 0 0))
+    (w64-call12 fn a0 a1 a2 a3 a4 a5 0 0 0 0 0 0))
   (def w64-call7 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int)) -> int !ffi
-    (c-call12 fn a0 a1 a2 a3 a4 a5 a6 0 0 0 0 0))
+    (w64-call12 fn a0 a1 a2 a3 a4 a5 a6 0 0 0 0 0))
   (def w64-call8 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int) (a7 int)) -> int !ffi
-    (c-call12 fn a0 a1 a2 a3 a4 a5 a6 a7 0 0 0 0))
+    (w64-call12 fn a0 a1 a2 a3 a4 a5 a6 a7 0 0 0 0))
   (def w64-call9 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int) (a7 int) (a8 int)) -> int !ffi
-    (c-call12 fn a0 a1 a2 a3 a4 a5 a6 a7 a8 0 0 0))
+    (w64-call12 fn a0 a1 a2 a3 a4 a5 a6 a7 a8 0 0 0))
   (def w64-call10 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int) (a7 int) (a8 int) (a9 int)) -> int !ffi
-    (c-call12 fn a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 0 0))
+    (w64-call12 fn a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 0 0))
   (def w64-call12 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)
                    (a6 int) (a7 int) (a8 int) (a9 int) (a10 int) (a11 int)) -> int !ffi
-    (c-call12 fn a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11))
-  (def w64-call-d1 ((fn int) (a0 int)) -> f64 !ffi (c-call-d2 fn a0 0))
-  (def w64-call-d2 ((fn int) (a0 int) (a1 int)) -> f64 !ffi (c-call-d2 fn a0 a1))
-  (def w64-call-dd ((fn int) (d0 f64)) -> f64 !ffi (c-call-dd fn d0))
-  (def w64-call-mix ((fn int) (d0 f64) (a1 int) (d2 f64) (a3 int)) -> int !ffi (c-call-mix fn d0 a1 d2 a3))
-  (def w64-call-dp ((fn int) (d0 f64) (p1 int)) -> int !ffi (c-call-dp fn d0 p1))
+    (call-c-fn (c-fn (u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64) -> u64)
+      (w64-enter) fn a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11))
+  (def w64-call-d1 ((fn int) (a0 int)) -> f64 !ffi (w64-call-d2 fn a0 0))
+  (def w64-call-d2 ((fn int) (a0 int) (a1 int)) -> f64 !ffi
+    (call-c-fn (c-fn (u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64) -> f64) (w64-enter) fn a0 a1 0 0 0 0 0 0 0 0 0 0))
+  (def w64-call-dd ((fn int) (d0 f64)) -> f64 !ffi (w64-call-d2 (w64-double fn 0) (f64->bits d0) 0))
+  (def w64-call-mix ((fn int) (d0 f64) (a1 int) (d2 f64) (a3 int)) -> int !ffi
+    (w64-call4 (w64-double (w64-double fn 0) 2) (f64->bits d0) a1 (f64->bits d2) a3))
+  (def w64-call-dp ((fn int) (d0 f64) (p1 int)) -> int !ffi (w64-call2 (w64-double fn 0) (f64->bits d0) p1))
   (def w64-call-m10 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int) (a7 int) (d8 f64) (d9 f64)) -> int !ffi
-    (c-call-m10 fn a0 a1 a2 a3 a4 a5 a6 a7 d8 d9))
+    (w64-call10 fn a0 a1 a2 a3 a4 a5 a6 a7 (f64->bits d8) (f64->bits d9)))
 
   ;; Assert ok or abort with a diagnostic message.
   (def w64-chk ((ok bool) (msg str)) -> bool !io
@@ -219,7 +211,7 @@
   ;; Look up an external Win32/extra import by name; fails closed if unresolved.
   (def- lookup-ext ((nm str)) -> int !ffi
     (let* ((p (w64-alloc-str nm))
-           (fn (c-lookup-imp p))
+           (fn (w64-import p))
            (_f (ffi-free-buf p (fx+ (len nm) 1))))
       (if (= fn 0)
         (error (cat "WIN64_FAIL: unresolved Win64 import: " nm))
@@ -316,9 +308,15 @@
             (apply-sec-relocs b relptr start nrel sb sec-sz nsym saddr)
             (apply-all-relocs b sec-off (fx+ i 1) nsec nsym bases szs saddr))))))
 
+  ;; True when the emulated ReOpenFile and FindFirstFileW fail with a 64-bit INVALID_HANDLE_VALUE. They return a HANDLE, so
+  ;; one with only its lower half set would look valid to the library. Imports that a host added are not asked.
+  (def- invalid-handles-ok? () -> bool !ffi
+    (and (= (w64-call4 (w64-own-import "ReOpenFile") 0 0 0 0) 18446744073709551615)
+         (= (w64-call2 (w64-own-import "FindFirstFileW") 0 0) 18446744073709551615)))
+
   ;; Load and relocate an x86-64 Win64 PE/COFF .obj file from path into RWX memory; returns an image tuple.
   (def coff-load ((path str)) -> any (!fs-ro !ffi)
-    (let* ((_chk (if (fx= (c-check-invalid-handles) 1) 0 (error "WIN64_FAIL: ReOpenFile/FindFirstFileW must return 64-bit INVALID_HANDLE_VALUE")))
+    (let* ((_chk (if (invalid-handles-ok?) 0 (error "WIN64_FAIL: ReOpenFile/FindFirstFileW must return 64-bit INVALID_HANDLE_VALUE")))
            (b (read-file path))
            (fsz (len b))
            (mach (u16-le b 0))
@@ -346,6 +344,7 @@
                    (_z1 (ffi-write-i64 th-cnt 0 0))
                    (th-off (map-secs-loop b sec-off 0 nsec base 0 bases szs chs))
                    (th-ptr (+ base th-off))
+                   (_i3 (ffi-memset th-ptr 204 th-sz))   ; int3, to stop a wrong jump into this region
                    (img (list b sec-off nsec symptr nsym th-ptr th-cnt bases szs chs str-off str-sz th-sz)))
               (resolve-syms-loop img b symptr nsym str-off str-sz nsec bases szs saddr 0)
               (apply-all-relocs b sec-off 0 nsec nsym bases szs saddr)

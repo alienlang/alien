@@ -1,118 +1,317 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/hosts/host_w4b_win64_emu.aln
-;;; Pure-Alien live Win64 COFF ms_abi driver for Wave 4B-1 Tests #13a, #13b, and #13g (arms 1 & 3).
-;;; Uses win64_coff_loader.aln + win64_msabi_bridge.c + minimal w4b_w64_cb.c (callbacks/r15 witness/pthread).
+;;; Live Win64 host on Linux for Wave 4B Tests #13a, #13b and #13g (arms 1 and 3) over a COFF build of w4b_lib.aln.
+;;; Usage: host <obj> <0|1>: the leftovers (w4b_host_util set-fill) under which the library initializes and shuts down.
+;;; Or: host <hex bytes>: call that machine code as a Win64 function with the entry of an import and the numbers 2 to 12, the
+;;; third as a double's bits, and exit with 0 if the adapter found nothing wrong. leaf_cabi_w4b.aln tests the adapter with it.
+;;; A `--lib --lib-tc=r15 --lib-prefix h_` object, so it runs on foreign pthreads. Links with win64_imports.als and
+;;; w4b_host_state.als.
 
 (import win64_coff_loader :as w)
-(import w4b_host_util :only (scan-call-e8))
+(import win64_adapter :as a)
+(import w4b_host_util :as u)
 
-(extern-c c-reg-cbs "w4b_w64_register_cbs" () -> void)
-(extern-c c-bind "w4b_w64_bind"
-  ((detach u64) (lasterr u64) (lrd u64) (slrd u64) (lwr u64) (nla u64)
-   (trap u64) (probe u64) (nest u64) (icstr u64) (lmix u64)
-   (xfn1 u64) (tcc u64) (tck u64)) -> void)
-(extern-c c-cur-tc "w4b_w64_cur_tc" () -> u64)
-(extern-c c-witness-addr "w4b_w64_witness_addr" () -> u64)
-(extern-c c-cbs-ready "w4b_w64_cbs_ready" () -> i32)
-(extern-c c-run-cf "w4b_w64_run_cf" () -> i32)
-(extern-c c-run-mt "w4b_w64_run_mt" () -> i32)
-(extern-c c-stat "w4b_w64_stat" ((which i32)) -> i64)
+(extern-c c-code-page "w64_mmap_rwx" ((n u64)) -> c-ptr)
+(extern-c c-extra "w64_register_extra" ((name c-ptr) (fn c-ptr)) -> void)
 
-;; Patch the single `call xfn_1` inside xa_lf_slow_w4b_leaf_read to jump through w4b_w64_slow_witness_stub.
-(def- install-witness ((img any) (fn-slow int) (xfn1 int)) -> i64 (!io !ffi)
-  (let* ((thunk (w/coff-make-thunk img (c-witness-addr)))
-         (res (scan-call-e8 fn-slow xfn1 0 0 0))
-         (hits (car res))
-         (hit (cdr res))
-         (_h (w/w64-chk (and (fx= hits 1) (not (= hit 0))) "witness call site unique"))
-         (nrel (- thunk (+ hit 5)))
-         (_r (w/w64-chk (and (>= nrel -2147483648) (<= nrel 2147483647)) "witness rel32 range")))
-    (ffi-write-i32 hit 1 nrel)
+;; Library entry points in words 16 and up of the host state, by position in this list. The last one is a local symbol.
+(def- lib-names () -> (list str)
+  (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown" "alien_last_error" "w4b_leaf_read" "w4b_leaf_write"
+        "w4b_nonleaf_alloc" "w4b_trap_err" "w4b_probe_entry" "w4b_nest_with_cleanup" "w4b_nest_try" "w4b_inner_cstr"
+        "w4b_reg_cbs" "w4b_leaf_mix" "xa_lf_slow_w4b_leaf_read"))
+(def- bind-lib ((img any) (names (list str)) (i i64)) -> i64 !ffi
+  (if (null names)
+    0
+    (progn (u/st-set i (if (null (cdr names)) (w/coff-find-any img (car names)) (w/coff-find img (car names))))
+           (bind-lib img (cdr names) (fx+ i 1)))))
+
+;; Call entry point k, or the function at fn. The other two argument registers hold the fill.
+(def- call-u64 ((fn int) (x int) (y int)) -> int !ffi (w/w64-call4 fn x y (u/unused) (u/unused)))
+(def- signed ((v int)) -> int (if (>= v 9223372036854775808) (- v 18446744073709551616) v))
+(def- call-fn ((fn int) (x int)) -> int !ffi (signed (call-u64 fn x (u/unused))))
+(def- call ((k i64) (x int)) -> int !ffi (call-fn (u/st-get (fx+ 16 k)) x))
+;; True when lifecycle function k returns the int 0.
+(def- ok? ((k i64)) -> bool !ffi (= (u64-and (call k (u/unused)) 4294967295) 0))
+(def- err? () -> bool !ffi (not (= (call 3 (u/unused)) 0)))
+(def- leaf-read () -> int !ffi (call 4 (u/st-get (u/w-buf))))
+(def- leaf-write ((p int) (v int)) -> int !ffi (signed (call-u64 (u/st-get 21) p v)))
+(def- nonleaf-alloc ((x int)) -> int !ffi (call 6 x))
+;; True when the trap export works without a trap and then traps.
+(def- trapped? () -> bool !ffi (and (= (call 7 0) 10) (= (call 7 1) -99) (err?)))
+;; Call nest export k. Its callback must see the LastError set here.
+(def- nest ((k i64) (mode i64)) -> int !ffi (progn (w/w64-set-last-err 4343) (call k mode)))
+(def- probe-entry ((x int)) -> int !ffi (call 8 x))
+(def- slow-read () -> int !ffi (call 14 (u/st-get (u/w-buf))))
+
+;; TC words: 208 and 70040 are depth state, 320 the sandbox mode, 70064 the c-str cleanup head, 70072 runtime ownership.
+(def- tc-sb ((tc int)) -> int !ffi (ffi-read-i64 tc 320))
+(def- tc-head ((tc int)) -> int !ffi (ffi-read-u64 tc 70064))
+;; True when this thread has a context with nothing in progress.
+(def- clean-tc? () -> bool (!io !ffi)
+  (let ((tc (u/cur-tc)))
+    (and (not (= tc 0)) (= (ffi-read-i64 tc 70040) 0) (= (ffi-read-i64 tc 208) 0) (= (tc-head tc) 0))))
+
+;; Detach this thread, which must leave it without a context.
+(def- detach? () -> bool (!io !ffi) (and (ok? 1) (= (u/cur-tc) 0)))
+
+;; ---- The witness ----
+
+;; The witness counts its calls at +0 of this block and those with TC[320] other than 3 at +8, and keeps the last value at
+;; +16. Word w-calls of the host state holds the block's address.
+(def- witness ((o i64)) -> int !ffi (ffi-atomic-load-acq-i64 (u/st-get (u/w-calls)) o))
+
+;; Make the single `call xfn_1` in the forced-slow leaf entry go through machine code that records TC[320] and jumps on to
+;; xfn_1 with every register and flag intact.
+(def- install-witness ((img any)) -> i64 (!io !ffi)
+  (let* ((v (ffi-alloc-buf 24)) (code (c-code-page 4096)) (xfn1 (w/coff-find-any img "xfn_1"))
+         (hits (u/scan-call-e8 (u/st-get 30) xfn1 0 0 0)) (hit (cdr hits))
+         (rel (- (w/coff-make-thunk img code) (+ hit 5))))
+    (u/chk (not (= code 0)) "no memory for the witness")
+    (u/chk (fx= (car hits) 1) "witness call site not unique")
+    (u/chk (and (>= rel -2147483648) (<= rel 2147483647)) "witness thunk out of rel32 range")
+    (ffi-memset v 0 24)
+    (u/st-set (u/w-calls) v)
+    (a/x64-code! code
+      (list "9C 50 51 48 B9" v          ; pushfq; push rax, rcx; mov rcx, v
+            "49 8B 87 40 01 00 00"      ; mov rax, [r15+320]
+            "48 89 41 10 F0 48 FF 01"   ; mov [rcx+16], rax; lock inc qword [rcx]
+            "48 83 F8 03 74 05"         ; cmp rax, 3; je +5
+            "F0 48 FF 41 08"            ; lock inc qword [rcx+8]
+            "59 58 9D"                  ; pop rcx, rax; popfq
+            "FF 25 00 00 00 00" xfn1))  ; jmp [rip]
+    (ffi-write-i32 hit 1 rel)
     0))
 
-;; Run 100 fast-path calls each preserving distinct Win32 LastError and clean TC state.
-(def- check-100-fast ((fn-nla int) (i i64)) -> i64 (!io !ffi)
+;; ---- Callbacks of the library ----
+
+;; Keep both callback pointers.
+(def reg-cb ((ok int) (bad int)) -> i64 !ffi
+  (u/st-set (u/w-cb-ok) ok)
+  (u/st-set (u/w-cb-bad) bad)
+  1)
+
+;; Inside an active export body the live TC[320] must be 3 and the depth at least 1.
+(def probe-sb ((tag int)) -> int (!io !ffi)
+  (let* ((tc (u/cur-tc))
+         (bad (cond ((= tc 0) 1) ((not (= (tc-sb tc) 3)) 2) ((< (ffi-read-i64 tc 70040) 1) 3) (t 0))))
+    (u/st-add (u/w-probes) 1)
+    (if (fx= bad 0) (+ tag 3) (progn (u/st-set (u/w-probe-bad) bad) (fx- 0 bad)))))
+
+;; The library's actors do not run here.
+(def actor-cb ((_id int)) -> int -30)
+
+;; Fast leaf against forced-slow leaf: equal values, and only the slow call reaches the witness. While other threads run
+;; (phase 1) the shared counter only has to grow. Returns 0, -14 (values) or -28 (counts).
+(def- leaf-pair () -> i64 !ffi
+  (let* ((w0 (witness 0)) (fast (leaf-read)) (w1 (witness 0)) (slow (slow-read)) (w2 (witness 0)))
+    (cond
+      ((not (and (= fast 73) (= slow 73))) -14)
+      ((not (if (= (u/st-get (u/w-phase)) 0) (and (= w1 w0) (= w2 (+ w0 1))) (> w2 w1))) -28)
+      (t 0))))
+
+;; True when s still holds one of the two outer c-str arguments.
+(def- outer-str? ((s int)) -> bool !ffi
+  (let ((v (ffi-read-cstr s 64))) (or (equal v "outer-live-cleanup-buf") (equal v "outer-try-cleanup-buf"))))
+;; True when every copy of "nested-inner" from i on has length 12 for the library.
+(def- inner-cstr? ((i i64)) -> bool !ffi
+  (or (fx= i 32) (and (= (call 11 (ffi-ptr-add (u/st-get (u/w-str1)) (fx* i 97))) 12) (inner-cstr? (fx+ i 1)))))
+
+;; Nested calls inside a callback while the outer c-str buffer is live and TC[320] == mode. Returns 0 or the failed step.
+(def- nested-steps ((tc int) (s int) (mode int) (head int)) -> i64 (!io !ffi)
+  (w/w64-set-last-err 4242)
+  (let* ((probe (probe-entry 40)) (e1 (w/w64-get-last-err)) (sb1 (tc-sb tc)) (pair-rc (leaf-pair)) (e2 (w/w64-get-last-err)))
+    (cond
+      ((not (fx= e1 4242)) -22)
+      ((not (and (= probe 44) (= sb1 mode))) -13)
+      ((not (fx= pair-rc 0)) pair-rc)
+      ((not (= (witness 8) 0)) -25)
+      ((not (= (tc-sb tc) mode)) -26)
+      ((not (fx= e2 4242)) -27)
+      ((not (inner-cstr? 0)) -15)
+      ((not (= (tc-head tc) head)) -16)
+      ((not (trapped?)) -17)
+      ((not (and (= (tc-sb tc) mode) (= (tc-head tc) head))) -18)
+      ((not (= (call-fn (u/st-get (u/w-cb-ok)) 5) 105)) -19)
+      ((err?) -20)
+      ((not (and (= (call-fn (u/st-get (u/w-cb-bad)) 0) 5) (= (call-fn (u/st-get (u/w-cb-bad)) 1) 0) (err?))) -23)
+      ((not (and (= (call-fn (u/st-get (u/w-cb-ok)) 6) 106) (not (err?)))) -24)
+      ((not (outer-str? s)) -21)
+      (t 0))))
+
+;; Callback of the nest exports: run nested-steps under the given outer sandbox mode, then return strlen(s).
+(def nest-cb ((s int) (mode int)) -> int (!io !ffi)
+  (let ((tc (u/cur-tc)))
+    (cond
+      ((not (fx= (w/w64-get-last-err) 4343)) -9)
+      ((or (= tc 0) (= s 0)) -10)
+      ((not (outer-str? s)) -11)
+      ((= (tc-head tc) 0) -12)
+      (t (let* ((sb (tc-sb tc)) (_m (ffi-write-i64 tc 320 mode)) (rc (nested-steps tc s mode (tc-head tc))))
+           (if (fx= rc 0) (progn (ffi-write-i64 tc 320 sb) (len (ffi-read-cstr s 64))) rc))))))
+
+;; Give the library's import nm the Win64 entry of callback cb.
+(def- import! ((nm str) (cb int)) -> i64 !ffi (c-extra (w/w64-alloc-str nm) (a/coff-sysv-entry cb)) 0)
+(def- import-callbacks! () -> i64 !ffi
+  (import! "w4b_reg_cb" (ffi-callback reg-cb ((ok c-ptr) (bad c-ptr)) -> i64))
+  (import! "w4b_probe_sb" (ffi-callback probe-sb ((tag i64)) -> i64))
+  (import! "w4b_actor_cb" (ffi-callback actor-cb ((id i64)) -> i64))
+  (import! "w4b_nest_cb" (ffi-callback nest-cb ((s c-ptr) (mode i64)) -> i64)))
+
+;; ---- Checks on one thread ----
+
+;; Section 3.2 arm 1, on a fresh thread: a fast leaf call attaches no TC and never asks for one; the forced-slow call
+;; attaches one and agrees. Both keep LastError. Returns 0 or the failed step.
+(def- cf-steps ((tc-count int)) -> i64 (!io !ffi)
+  (let ((n0 (ffi-read-i64 tc-count 0)) (gets (w/w64-get-tls-calls)) (w0 (witness 0)) (e 2882400001))
+    (if (not (= (u/cur-tc) 0))
+      1
+      (let* ((_e (w/w64-set-last-err e)) (fast (leaf-read)))
+        (if (not (and (= fast 73) (= (ffi-read-i64 tc-count 0) n0) (= (w/w64-get-tls-calls) gets) (= (u/cur-tc) 0)
+                      (= (witness 0) w0) (= (w/w64-get-last-err) e)))
+          2
+          (let* ((slow (slow-read)) (tc (u/cur-tc)))
+            (cond
+              ((not (and (= slow fast) (not (= tc 0)) (= (tc-sb tc) 3))) 3)
+              ((not (= (w/w64-get-last-err) e)) 6)
+              ((not (and (= (witness 0) (+ w0 1)) (= (witness 16) 3) (= (witness 8) 0))) 7)
+              ((not (u/limit-ok?)) 8)
+              ((not (= (probe-entry 10) 14)) 4)
+              ((not (detach?)) 5)
+              (t 0))))))))
+
+;; 100 allocations in a row keep LastError and leave a clean TC.
+(def- check-100-fast ((i i64)) -> i64 (!io !ffi)
   (if (fx>= i 100)
     0
     (let ((e (fx+ 536870912 (fx* i 17))))
       (w/w64-set-last-err e)
-      (w/w64-chk-eq (w/w64-call1 fn-nla i) 2 "fast100 nla")
-      (w/w64-chk-eq (w/w64-get-last-err) e "fast100 lasterr")
-      (let ((tc (c-cur-tc)))
-        (w/w64-chk (not (= tc 0)) "fast100 tc")
-        (w/w64-chk-eq (ffi-read-i64 tc 70040) 0 "fast100 70040")
-        (w/w64-chk-eq (ffi-read-i64 tc 208) 0 "fast100 208")
-        (w/w64-chk-eq (ffi-read-i64 tc 70064) 0 "fast100 70064"))
-      (check-100-fast fn-nla (fx+ i 1)))))
+      (u/chk (= (nonleaf-alloc i) 2) "fast100 nla")
+      (u/chk (fx= (w/w64-get-last-err) e) "fast100 lasterr")
+      (u/chk (clean-tc?) "fast100 tc")
+      (check-100-fast (fx+ i 1)))))
 
-;; Run nested callbacks across outer sandbox modes 0, 1, 2, 3.
-(def- check-nest-modes ((fn-nc int) (fn-nt int) (ms (list i64))) -> i64 (!io !ffi)
-  (if (null ms)
-    0
-    (let ((m (car ms)))
-      (w/w64-chk-eq (w/w64-call1 fn-nc m) 23 "nest_cleanup")
-      (w/w64-chk-eq (w/w64-call1 fn-nt m) 21 "nest_try")
-      (check-nest-modes fn-nc fn-nt (cdr ms)))))
-
-;; Entry point: register callbacks, load COFF obj, install witness, run all #13a/#13b/#13g checks.
-(def main () -> i64 (!io !fs-ro !ffi)
-  (let* ((argv (sys-argv))
-         (_a (w/w64-chk (fx= (len argv) 2) "usage: host_w4b_win64_emu <obj>"))
-         (_rc (c-reg-cbs))
-         (img (w/coff-load (nth 1 argv)))
-         (fn-init (w/coff-find img "alien_lib_init"))
-         (fn-detach (w/coff-find img "alien_lib_thread_detach"))
-         (fn-shut (w/coff-find img "alien_lib_shutdown"))
-         (fn-err (w/coff-find img "alien_last_error"))
-         (fn-lrd (w/coff-find img "w4b_leaf_read"))
-         (fn-slrd (w/coff-find-any img "xa_lf_slow_w4b_leaf_read"))
-         (fn-lwr (w/coff-find img "w4b_leaf_write"))
-         (fn-nla (w/coff-find img "w4b_nonleaf_alloc"))
-         (fn-trap (w/coff-find img "w4b_trap_err"))
-         (fn-probe (w/coff-find img "w4b_probe_entry"))
-         (fn-nc (w/coff-find img "w4b_nest_with_cleanup"))
-         (fn-nt (w/coff-find img "w4b_nest_try"))
-         (fn-icstr (w/coff-find img "w4b_inner_cstr"))
-         (fn-reg (w/coff-find img "w4b_reg_cbs"))
-         (fn-lmix (w/coff-find img "w4b_leaf_mix"))
-         (xfn1 (w/coff-find-any img "xfn_1"))
-         (p-err-act (w/coff-find-any img "rt_lib_err_active"))
-         (p-tc-cnt (w/coff-find-any img "rt_lib_tc_count"))
-         (p-tc-key (w/coff-find-any img "rt_lib_tc_key")))
-    (c-bind fn-detach fn-err fn-lrd fn-slrd fn-lwr fn-nla fn-trap fn-probe fn-nc fn-icstr fn-lmix xfn1 p-tc-cnt p-tc-key)
-    (install-witness img fn-slrd xfn1)
-    (w/w64-set-last-err 324478056)
-    (w/w64-chk-eq (w/w64-call1 fn-nla 1) 2 "lazy init nla")
-    (w/w64-chk-eq (w/w64-get-last-err) 324478056 "lazy init lasterr")
-    (w/w64-chk-eq (w/w64-call0-i32 fn-init) 0 "init")
-    (w/w64-chk-eq (w/w64-call0 fn-reg) 1 "reg_cbs")
-    (w/w64-chk (fx= (c-cbs-ready) 1) "cbs ready")
-    (check-100-fast fn-nla 0)
-    (w/w64-chk (fx= (c-run-cf) 0) "cf_unattached_w64")
-    (let ((tc (c-cur-tc))
-          (dummy (ffi-alloc-buf 16)))
-      (ffi-memset dummy 0 16)
-      (w/w64-chk (not (= tc 0)) "poison tc")
-      (w/w64-chk-eq (ffi-read-i64 tc 70040) 0 "poison 70040")
-      (w/w64-chk-eq (ffi-read-i64 tc 70072) 0 "poison 70072")
-      (w/w64-chk-eq (ffi-read-i64 tc 70064) 0 "poison 70064")
-      (w/w64-wr-u64-le tc 70064 dummy)
-      (w/w64-chk-eq (w/w64-call1 fn-nla 5) 2 "poison nla")
-      (w/w64-chk-eq (w/w64-rd-u64-le tc 70064) dummy "poison preserved")
-      (ffi-write-i64 tc 70064 0)
-      (ffi-free-buf dummy 16))
-    (check-nest-modes fn-nc fn-nt '(0 1 2 3))
-    (w/w64-chk-eq (w/w64-call1 fn-trap 1) (w/w64-s64->u64 -99) "trap_err")
-    (w/w64-chk (not (= (w/w64-call0 fn-err) 0)) "trap_err msg")
-    (w/w64-chk-eq (w/w64-call1 fn-nla 3) 2 "post-trap nla")
-    (w/w64-chk-eq (w/w64-call0 fn-err) 0 "post-trap clear")
-    (w/w64-chk (fx= (c-run-mt) 0) "worker_w64 8-thread stress")
-    (w/w64-chk (fx= (c-stat 0) 0) "probe_fail == 0")
-    (w/w64-chk (fx>= (c-stat 1) 12) "probe_calls >= 12")
-    (w/w64-chk (fx= (c-stat 2) 0) "slow_witness_bad == 0")
-    (w/w64-chk (fx>= (c-stat 3) 9) "slow_witness_calls >= 9")
-    (w/w64-chk-eq (w/w64-call0-i32 fn-detach) 0 "detach")
-    (w/w64-chk-eq (ffi-read-i64 p-err-act 0) 0 "err_active == 0")
-    (w/w64-chk-eq (w/w64-call0-i32 fn-shut) 0 "shutdown")
-    (print (cat "W4B_WIN64_EMU_OK tls_gets=" (str (w/w64-get-tls-calls))
-                " probes=" (str (c-stat 1)) " slow_witness=" (str (c-stat 3))))
+;; Depth-0 admission guard: with a nonzero TC[70064] the fast path must decline and leave the word alone.
+(def- check-head-guard () -> i64 (!io !ffi)
+  (let ((tc (u/cur-tc)) (node (ffi-alloc-buf 16)))
+    (ffi-memset node 0 16)
+    (u/chk (and (clean-tc?) (= (ffi-read-i64 tc 70072) 0)) "poison tc")
+    (ffi-write-u64 tc 70064 node)
+    (u/chk (= (nonleaf-alloc 5) 2) "poison nla")
+    (u/chk (= (tc-head tc) node) "poison preserved")
+    (ffi-write-u64 tc 70064 0)
+    (ffi-free-buf node 16)
     0))
+
+;; Nested callbacks under outer sandbox modes 0 to 3, with a live cleanup buffer and a live catch frame.
+(def- check-modes ((mode i64)) -> i64 (!io !ffi)
+  (if (fx> mode 3)
+    0
+    (progn (u/chk (= (nest 9 mode) 23) (cat "nest_cleanup mode " (str mode)))
+           (u/chk (= (nest 10 mode) 21) (cat "nest_try mode " (str mode)))
+           (check-modes (fx+ mode 1)))))
+
+;; Every single-threaded group, under one kind of leftover register and stack contents.
+(def- groups ((fill i64)) -> i64 (!io !ffi)
+  (u/set-fill fill)
+  (check-100-fast 0)
+  (u/run-threads 1 (ffi-callback cf-thread ((a c-ptr)) -> c-ptr) "unattached")
+  (check-head-guard)
+  (check-modes 0)
+  (u/chk (trapped?) "trap_err")
+  (u/chk (= (nonleaf-alloc 3) 2) "post-trap nla")
+  (u/chk (not (err?)) "post-trap clear")
+  0)
+
+;; ---- Eight threads ----
+
+;; One worker iteration: leaves, an allocation, LastError, periodic NULL-store traps and nested callbacks, a clean TC.
+(def- iter ((tid i64) (i i64) (out int)) -> i64 (!io !ffi)
+  (let* ((n (fx+ (fx* tid 1000) i)) (x (+ n 4611686018427387904)) (v (fx+ (fx* tid 100) i)) (e (fx+ 65536 n)))
+    (u/set-fill (fx+ tid (fxshr i 4)))
+    (w/w64-set-last-err e)
+    (cond
+      ((not (= (call-u64 (u/st-get 29) x 9) (u/mix-ref x 9))) 10)
+      ((not (= (nonleaf-alloc i) 2)) 13)
+      ((not (fx= (w/w64-get-last-err) e)) 30)
+      ((not (= (leaf-read) 73)) 11)
+      ((not (and (= (leaf-write out v) 1) (fx= (ffi-read-i32 out 0) v))) 12)
+      ((and (fx= (fxand i 7) 0) (not (and (= (leaf-write 0 1) -5) (err?)))) 14)
+      ((and (fx= (fxand i 7) 0) (not (and (= (leaf-write out 7) 1) (not (err?))))) 15)
+      ((and (fx= (fxand i 15) 1) (not (= (nest 9 (if (fx= (fxand i 16) 0) 3 1)) 23))) 16)
+      ((not (clean-tc?)) 31)
+      (t 0))))
+(def- iters ((tid i64) (i i64) (out int)) -> i64 (!io !ffi)
+  (if (fx>= i 300)
+    0
+    (let ((rc (iter tid i out))) (if (fx= rc 0) (iters tid (fx+ i 1) out) rc))))
+
+;; Even threads leave an error outstanding across the barrier, and odd threads must not see it. A worker that has failed
+;; still waits, so that the others finish.
+(def- worker-steps ((a int) (tid i64)) -> i64 (!io !ffi)
+  (let* ((out (ffi-alloc-buf 8)) (even (fx= (fxand tid 1) 0)) (rc0 (iters tid 0 out))
+         (rc (if (and (fx= rc0 0) even (not (trapped?))) 17 rc0)))
+    (ffi-free-buf out 8)
+    (u/barrier-wait a)
+    (cond
+      ((not (fx= rc 0)) rc)
+      ((not (and (eq (err?) even) (= (nonleaf-alloc 1) 2) (not (err?)))) (if even 18 20))
+      ((not (u/limit-ok?)) 24)
+      ((not (detach?)) 22)
+      (t 0))))
+
+;; Thread entries: store the result in the argument block. Word w-mode of the host state holds the address of rt_lib_tc_count.
+(def cf-thread ((a int)) -> int (!io !ffi) (ffi-write-i64 a 16 (cf-steps (u/st-get (u/w-mode)))) 0)
+(def worker ((a int)) -> int (!io !ffi) (ffi-write-i64 a 16 (worker-steps a (ffi-read-i64 a 0))) 0)
+
+;; ---- Entry point ----
+
+;; Run every check on the library in the COFF object at path.
+(def- run-lib ((path str) (fill i64)) -> i64 (!io !fs-ro !ffi)
+  (let* ((_c (import-callbacks!)) (img (w/coff-load path)) (buf (ffi-alloc-buf 16)) (e 324478056)
+         (err-active (w/coff-find-any img "rt_lib_err_active")))
+    (bind-lib img (lib-names) 16)
+    (u/bind-win64 (a/w64-fill-word) (w/coff-find-any img "rt_lib_tc_key"))
+    (u/st-set (u/w-mode) (w/coff-find-any img "rt_lib_tc_count"))
+    (ffi-memset buf 85 16)
+    (ffi-write-u8 buf 0 73)
+    (u/st-set (u/w-buf) buf)
+    (u/st-set (u/w-str1) (u/cstr-block "nested-inner"))
+    (install-witness img)
+    (u/set-fill fill)
+    (w/w64-set-last-err e)
+    (u/chk (= (nonleaf-alloc 1) 2) "lazy init nla")
+    (u/chk (fx= (w/w64-get-last-err) e) "lazy init lasterr")
+    (u/chk (ok? 0) "init")
+    (u/chk (= (call 12 (u/unused)) 1) "reg_cbs")
+    (u/chk (and (not (= (u/st-get (u/w-cb-ok)) 0)) (not (= (u/st-get (u/w-cb-bad)) 0))) "cbs ready")
+    (groups fill)
+    (groups (fx- 1 fill))
+    (u/st-set (u/w-phase) 1)
+    (u/run-threads 8 (ffi-callback worker ((a c-ptr)) -> c-ptr) "13a")
+    (u/set-fill fill)
+    ;; Each group enters the probe and the forced-slow leaf 9 times and each worker 19 times. While any thread has an error
+    ;; outstanding, plain leaf reads take the slow path too.
+    (u/chk (= (u/st-get (u/w-probe-bad)) 0) "probe saw a wrong TC")
+    (u/chk (= (u/st-get (u/w-probes)) 170) (cat "probe calls: " (str (u/st-get (u/w-probes)))))
+    (u/chk (= (witness 8) 0) "witness saw a wrong TC[320]")
+    (u/chk (>= (witness 0) 170) (cat "witness calls: " (str (witness 0))))
+    (u/chk (detach?) "detach")
+    (u/chk (fx= (ffi-read-i64 err-active 0) 0) "err_active")
+    (u/chk (ok? 2) "shutdown")
+    (print (cat "W4B_WIN64_EMU_OK tls_gets=" (str (w/w64-get-tls-calls)) " probes=" (str (u/st-get (u/w-probes)))
+                " slow_witness=" (str (witness 0))))
+    0))
+
+;; Call the machine code h as a Win64 function of the entry of an import and the numbers 2 to 12, the third as a double's bits.
+(def- run-code ((h str)) -> i64 (!io !ffi)
+  (let ((p (c-code-page 4096)))
+    (a/x64-hex! p h 0)
+    (w/w64-call12 (a/w64-double p 2) (a/w64-import (w/w64-alloc-str "SwitchToThread")) 2 3 4 5 6 7 8 9 10 11 12)
+    0))
+
+(def host-main ((argc i64) (argv int)) -> i64 (!io !fs-ro !ffi !try)
+  (u/chk (or (fx= argc 2) (fx= argc 3)) "usage: host_w4b_win64_emu <obj> <0|1> or <hex bytes>")
+  (let* ((arg (or (ffi-read-cstr (ffi-read-ptr argv 8) 4096) ""))
+         (r (xa-try (lambda () (if (fx= argc 3) (run-lib arg (u/arg-fill argc argv)) (run-code arg))))))
+    (u/chk (eq (at r 0) 'ok) (str (at r 1)))
+    0))
+(export-c "w4b_host_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

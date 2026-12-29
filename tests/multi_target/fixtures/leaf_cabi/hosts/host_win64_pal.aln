@@ -16,9 +16,9 @@
 
 (import str :as s)
 (import win64_coff_loader :as w)
+(import win64_adapter :only (w64-import))
 
 (extern-c c-extra "w64_register_extra" ((name c-ptr) (fn c-ptr)) -> void)
-(extern-c c-import "w64_lookup_import" ((name c-ptr)) -> c-ptr)
 (extern-c c-rwx "w64_mmap_rwx" ((sz u64)) -> c-ptr)
 (extern-c c-protect "w64_mprotect" ((p c-ptr) (sz u64) (prot i32)) -> i32)
 (extern-c c-errno "__errno_location" () -> c-ptr)
@@ -2357,8 +2357,8 @@
     (ffi-memset tc 0 131072)
     (ffi-write-ptr c 24 (new-wide (nth 2 av)))
     (ffi-write-ptr c 32 (new-wide cwd))
-    (ffi-write-ptr c 40 (c-import (w/w64-alloc-str "VirtualAlloc")))
-    (ffi-write-ptr c 48 (c-import (w/w64-alloc-str "VirtualFree")))
+    (ffi-write-ptr c 40 (w64-import (w/w64-alloc-str "VirtualAlloc")))
+    (ffi-write-ptr c 48 (w64-import (w/w64-alloc-str "VirtualFree")))
     (ffi-write-i64 c 64 (if (equal extra "alloc") 3 0))
     (ffi-write-i64 c 80 (cond ((equal extra "check") 1) ((equal extra "utf8") 2) (t 0)))
     (ffi-write-ptr c 88 (new-wide (cat "exe" cwd)))

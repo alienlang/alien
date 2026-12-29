@@ -11,6 +11,7 @@
 (import str :as s)
 (import pe :as pe)
 (import result :as res)
+(import cabi_host_build :as hb)
 (import runner_fixtures :only (count-substr-from has-substr-p))
 (import mt_test_helpers :only (exec-argv exec-files exec-sh first-exe mingw-import-libs sh-single-quote wine-exec wine-server wine-verdict with-private-wine hex-nib rd-u16 rd-u32 seh-epi-pops-p seh-starts-rec-p
                                seh-strip-comment seh-wr-rbp-p seh-wr-rsp-p tally3-check
@@ -1390,8 +1391,7 @@
                               "--caps" "io,fs-ro,ffi,try" "--out-obj" hobj
                               "--file" (cat fix "/hosts/host_win64_pal.aln"))))
              (b2 (if (fx= (nth 0 b1) 0)
-                   (exec-argv (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj
-                                (cat fix "/win64_msabi_bridge.c") "-lm" "-pthread")) b1))
+                   (let ((r (hb/w64-link "./build/alien" gcc exe (list hobj)))) (list (at r 0) (at r 1) (at r 2))) b1))
              (d (cat dir "/pal"))
              (mk (exec-sh (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d) " && "
                             "printf hello >file.txt && printf old >old.txt && "
