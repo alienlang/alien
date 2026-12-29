@@ -313,8 +313,17 @@
            (let ((b0 (byte s start)))
              (and (lower-alpha? b0) (app-id-loop s (fx+ start 1) end 1 0 b0))))))
   (def pkg-valid-app-id? ((s str)) -> bool (valid-app-id-range? s 0 (len s)))
+  (def- ascii-lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+  ;; Reserve built-in "app.*" and "sys" / "sys.*" namespaces (case-insensitive) against third-party install.
   (def pkg-reserved-app-id? ((app-id str)) -> bool
-    (and (fx>= (len app-id) 4) (string-eq-at app-id 0 "app.")))
+    (let ((n (len app-id)))
+      (or (and (fx>= n 4) (string-eq-at app-id 0 "app."))
+          (and (fx>= n 3)
+               (fx= (ascii-lower-byte (byte app-id 0)) 115)
+               (fx= (ascii-lower-byte (byte app-id 1)) 121)
+               (fx= (ascii-lower-byte (byte app-id 2)) 115)
+               (or (fx= n 3) (fx= (byte app-id 3) 46))))))
   ;; Tight scalar signer-id scan (avoids 4-byte alpha SWAR miss stalls on digit/dash/dot-heavy IDs).
   (def- signer-id-loop ((s str) (i i64) (end i64) (prev i64)) -> bool
     (if (fx>= i end) t

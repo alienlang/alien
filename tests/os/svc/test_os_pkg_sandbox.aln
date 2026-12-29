@@ -338,13 +338,96 @@
                   "canonical registry hash order-independent across prefix key-ids")))
     6))
 
+;; Verify one reserved app-id is flagged and refused by pkg-install even with a valid signature.
+(def- assert-sys-install-rejected ((reg pkg/PkgRegistry) (seed str) (app-id str)) -> bool
+  (let* ((pay (cat "payload-" app-id))
+         (m (pkg/make-pkgmanifest app-id 1 (pkg/PKG-ABI-REV) 0 4096
+                                  (pkg/pkg-payload-sha256-hex pay) "pub-sys"))
+         (sig (res/ok-val (pkg/pkg-sign-manifest-ed25519 seed m)))
+         (ir (pkg/pkg-install reg (pkg/pkg-manifest-encode m) pay sig)))
+    (and (need (pkg/pkg-reserved-app-id? app-id) (cat app-id " must be reserved"))
+         (need (= (pkg/pkg-manifest-validate m) (pkg/PKG-OK)) (cat app-id " manifest syntax valid"))
+         (need (= (pkg/pkgopresult-code ir) (pkg/PKG-ERR-RESERVED-ID))
+               (cat app-id " refused by pkg-install even when validly signed"))
+         (need (null (pkg/pkg-lookup-installed (pkg/pkgopresult-registry ir) app-id))
+               (cat app-id " not inserted into registry")))))
+
+;; Verify all listed reserved IDs are rejected fail-closed by pkg-install.
+(def- assert-sys-ids-rejected ((reg pkg/PkgRegistry) (seed str) (ids (list str))) -> i64
+  (if (null ids)
+    0
+    (progn
+      (assert-sys-install-rejected reg seed (car ids))
+      (fx+ 1 (assert-sys-ids-rejected reg seed (cdr ids))))))
+
+;; Verify reserved sys/sys.* IDs are refused even with valid signatures while third-party IDs install.
+(def- test-reserved-sys-app-ids () -> i64
+  (let* ((seed "55555555555555555555555555555555")
+         (pub (res/ok-val (c/ed25519-public-key seed)))
+         (kr (pkg/pkg-keyring-add (pkg/pkg-registry-init) "pub-sys" pub "Sys Test Publisher"))
+         (_ (need (= (pkg/pkgopresult-code kr) (pkg/PKG-OK)) "add pub-sys key ok"))
+         (reg (pkg/pkgopresult-registry kr))
+         ;; Exact/case-insensitive predicate edge checks
+         (_ (need (and (pkg/pkg-reserved-app-id? "sys")
+                       (pkg/pkg-reserved-app-id? "SYS")
+                       (pkg/pkg-reserved-app-id? "SYS.kernel")
+                       (not (pkg/pkg-reserved-app-id? "system.app"))
+                       (not (pkg/pkg-reserved-app-id? "com.sys.demo"))
+                       (not (pkg/pkg-reserved-app-id? "apple.notes"))
+                       (not (pkg/pkg-reserved-app-id? "com.example.demo"))
+                       (not (pkg/pkg-reserved-app-id? "org.alien.app")))
+                  "pkg-reserved-app-id? matches exact sys, sys.*, app.* only"))
+         ;; All core sys.* identities refused fail-closed even with valid Ed25519 signature
+         (sys-ids (list "sys.kernel" "sys.shell" "sys.init" "sys.lock"
+                        "sys.consent" "sys.keyboard" "sys.notifications"))
+         (_ (need (= (assert-sys-ids-rejected reg seed sys-ids) 7)
+                  "all 7 sys.* IDs rejected by pkg-install"))
+         ;; Hybrid install path also refuses validly signed sys.kernel
+         (sd-st "66666666666666666666666666666666")
+         (tk-st (mk-hybrid-key sd-st (pkg/PKG-ROLE-STORE)))
+         (tk-pub (mk-hybrid-key seed (pkg/PKG-ROLE-PUBLISHER)))
+         (lin32 "0123456789abcdef0123456789abcdef")
+         (r-hy (pkg/pkgopresult-registry
+                 (pkg/pkg-registry-set-trust-policy reg (list tk-st) 1 1 lin32)))
+         (pin (res/ok-val (pkg/pkg-pub-set-digest 1 (list tk-pub))))
+         (pay-k "sys-kernel-payload")
+         (mk (pkg/make-pkgmanifest "sys.kernel" 1 1 0 4096 (pkg/pkg-payload-sha256-hex pay-k) "pub-sys"))
+         (s-st (sign-block-1 sd-st tk-st (pkg/pkg-manifest-stmt-hybrid (pkg/PKG-KIND-APP-STORE) mk pin 1 1 lin32)))
+         (s-pb (sign-block-1 seed tk-pub (pkg/pkg-manifest-stmt-hybrid (pkg/PKG-KIND-APP-PUB) mk pin 1 1 lin32)))
+         (_ (need (= (pkg/pkg-verify-manifest-hybrid r-hy (list tk-pub) 1 mk s-st s-pb)
+                     (pkg/PKG-ERR-RESERVED-ID))
+                  "pkg-verify-manifest-hybrid rejects reserved sys.kernel"))
+         (_ (need (= (pkg/pkgopresult-code
+                       (pkg/pkg-install-hybrid r-hy (list tk-pub) 1 (pkg/pkg-manifest-encode mk) pay-k s-st s-pb))
+                     (pkg/PKG-ERR-RESERVED-ID))
+                  "pkg-install-hybrid rejects validly signed sys.kernel"))
+         ;; Ordinary third-party app IDs continue to install cleanly
+         (pay-d "demo-payload")
+         (md (pkg/make-pkgmanifest "com.example.demo" 1 1 0 4096 (pkg/pkg-payload-sha256-hex pay-d) "pub-sys"))
+         (id (pkg/pkg-install reg (pkg/pkg-manifest-encode md) pay-d
+                              (res/ok-val (pkg/pkg-sign-manifest-ed25519 seed md))))
+         (_ (need (and (= (pkg/pkgopresult-code id) (pkg/PKG-OK))
+                       (= (pkg/pkg-app-reg-state (pkg/pkgopresult-registry id) "com.example.demo")
+                          (pkg/PKG-REG-INSTALLED)))
+                  "com.example.demo installs cleanly"))
+         (pay-o "org-app-payload")
+         (mo (pkg/make-pkgmanifest "org.alien.app" 1 1 0 4096 (pkg/pkg-payload-sha256-hex pay-o) "pub-sys"))
+         (io (pkg/pkg-install (pkg/pkgopresult-registry id) (pkg/pkg-manifest-encode mo) pay-o
+                              (res/ok-val (pkg/pkg-sign-manifest-ed25519 seed mo))))
+         (_ (need (and (= (pkg/pkgopresult-code io) (pkg/PKG-OK))
+                       (= (pkg/pkg-app-reg-state (pkg/pkgopresult-registry io) "org.alien.app")
+                          (pkg/PKG-REG-INSTALLED)))
+                  "org.alien.app installs cleanly")))
+    12))
+
 ;; Execute all os.pkg_sandbox headless test suites and print ALL_TESTS_PASSED.
 (def main () -> i64 !io
   (let* ((a (test-manifest-and-validation))
          (b (test-install-grants-handles-and-policy))
          (c (test-hybrid-install-rotation-and-cosigner-revocation))
-         (d (test-manifest-edges-and-precedence)))
+         (d (test-manifest-edges-and-precedence))
+         (e (test-reserved-sys-app-ids)))
     (progn
-      (print (cat "test_os_pkg_sandbox: " (str (+ a (+ b (+ c d)))) " checks passed"))
+      (print (cat "test_os_pkg_sandbox: " (str (+ a (+ b (+ c (+ d e))))) " checks passed"))
       (print "ALL_TESTS_PASSED")
       0)))
