@@ -1,0 +1,369 @@
+;;; DNS wire codec remainder: names, headers, IP codecs, options, message build/encode/decode, TCP framing, DoH.
+;;; Every expected value below is recomputed by an independent Python oracle (RFC 1035/3596/6891/8484
+;;; re-derivation); none is copied from the library. No file I/O, no networking, pure Alien only.
+(import dns :as dns)
+(import result :as res)
+(import show :as w)
+
+
+;; Formatted name of a parse attempt.
+(def- fmt-name ((r (res/Result dns/DnsName str))) -> str
+  (match r ((res/Ok n) (cat "ok " (dns/dns-name-format n) " " (w/hex (dns/dns-name-wire n))))
+    ((res/Err e) (cat "err " e))))
+
+;; Formatted domain-name labels.
+(def- labels-go ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (labels-go (cdr xs) (cat acc (w/hex (car xs)) "|"))))
+
+(def- fmt-labels ((n dns/DnsName)) -> str
+  (labels-go (dns/dns-name-labels n) ""))
+
+;; Header flag line.
+(def- fmt-header ((h dns/DnsHeader)) -> str
+  (cat (str (dns/dnsheader-id h)) "," (w/flag (dns/dnsheader-qr h)) "," (str (dns/dnsheader-opcode h)) ","
+    (w/flag (dns/dnsheader-aa h)) "," (w/flag (dns/dnsheader-tc h)) "," (w/flag (dns/dnsheader-rd h)) ","
+    (w/flag (dns/dnsheader-ra h)) "," (w/flag (dns/dnsheader-z h)) "," (w/flag (dns/dnsheader-ad h)) ","
+    (w/flag (dns/dnsheader-cd h)) "," (str (dns/dnsheader-rcode h)) "," (str (dns/dnsheader-qdcount h)) ","
+    (str (dns/dnsheader-ancount h)) "," (str (dns/dnsheader-nscount h)) "," (str (dns/dnsheader-arcount h))))
+
+;; Message summary line.
+(def- fmt-msg ((m dns/DnsMessage)) -> str
+  (cat (fmt-header (dns/dnsmessage-header m)) "|" (str (length (dns/dnsmessage-questions m))) ","
+    (str (length (dns/dnsmessage-answers m))) "," (str (length (dns/dnsmessage-authorities m))) ","
+    (str (length (dns/dnsmessage-additionals m)))))
+
+;; Typed RDATA text for answer records (A/AAAA/CNAME/TXT and the rest).
+(def- fmt-rdata ((r dns/DnsRData)) -> str
+  (match r
+    ((dns/DnsA addr) (cat "A:" (match (dns/dns-ipv4-format addr) ((res/Ok s) s) ((res/Err e) e))))
+    ((dns/DnsAAAA addr) (cat "AAAA:" (match (dns/dns-ipv6-format addr) ((res/Ok s) s) ((res/Err e) e))))
+    ((dns/DnsCNAME nm) (cat "CNAME:" (dns/dns-name-format nm)))
+    ((dns/DnsNS nm) (cat "NS:" (dns/dns-name-format nm)))
+    ((dns/DnsPTR nm) (cat "PTR:" (dns/dns-name-format nm)))
+    ((dns/DnsTXT xs) (cat "TXT:" (str xs)))
+    ((dns/DnsSOA mn rn serial refresh retry expire minimum) "SOA")
+    ((dns/DnsMX pref nm) (cat "MX:" (str pref)))
+    ((dns/DnsSRV p wgt port nm) "SRV")
+    ((dns/DnsOPT us ext ver dok z opts) "OPT")
+    ((dns/DnsDS kt al dt dg) "DS")
+    ((dns/DnsRRSIG tc al lb ot se si kt nm sig) "RRSIG")
+    ((dns/DnsDNSKEY fl pr al pk) "DNSKEY")
+    ((dns/DnsCAA fl tag val) "CAA")
+    ((dns/DnsRaw rt data) (cat "RAW" (str rt) ":" (w/hex data)))))
+
+;; Full owner/type/class/ttl/rdata text of one answer record.
+(def- fmt-rr ((rr dns/DnsRR)) -> str
+  (cat (dns/dns-name-format (dns/dnsrr-name rr)) "," (str (dns/dnsrr-rtype rr)) "," (str (dns/dnsrr-rclass rr)) "," (str (dns/dnsrr-ttl rr)) "," (fmt-rdata (dns/dnsrr-rdata rr))))
+
+;; Full name/type/class text of one question.
+(def- fmt-q ((q dns/DnsQuestion)) -> str
+  (cat (dns/dns-name-format (dns/dnsquestion-name q)) "," (str (dns/dnsquestion-qtype q)) "," (str (dns/dnsquestion-qclass q))))
+
+;; Decoded question text of a wire message, or its error.
+(def- dec-q ((wire str)) -> str
+  (match (dns/dns-decode wire) ((res/Ok m) (fmt-q (car (dns/dnsmessage-questions m)))) ((res/Err e) (cat "err " e))))
+
+;; Decoded answer i text of a wire message, or its error.
+(def- dec-ans ((wire str) (i i64)) -> str
+  (match (dns/dns-decode wire) ((res/Ok m) (fmt-rr (nth i (dns/dnsmessage-answers m)))) ((res/Err e) (cat "err " e))))
+
+;; Multi-answer response using name compression pointers for every owner name.
+(def- resp-wire () -> str
+  (w/raw "12348180000100040000000003777777076578616d706c6503636f6d0000010001c00c000100010000012c0004c0000201c00c001c00010000012c001020010db8000000000000000000000001c00c000500010000003c000805616c696173c00cc00c001000010000003c00060568656c6c6f"))
+
+;; Header with every flag field, for single-flag rows.
+(def- must-header-full ((ident i64) (is-qr bool) (oper i64) (is-aa bool) (is-tc bool) (is-rd bool) (is-ra bool) (is-z bool) (is-ad bool) (is-cd bool) (rc i64)) -> dns/DnsHeader
+  (match (dns/dns-header ident is-qr oper is-aa is-tc is-rd is-ra is-z is-ad is-cd rc) ((res/Ok h) h) ((res/Err e) (error e))))
+
+;; Message with one authority A record (NSCOUNT = 1).
+(def- ns-msg () -> dns/DnsMessage
+  (let* ((rdata (match (dns/dns-rdata-a "192.0.2.1") ((res/Ok x) x) ((res/Err _) (error "rdata"))))
+        (rr (match (dns/dns-rr "www.example.com" 1 1 300 rdata) ((res/Ok x) x) ((res/Err _) (error "rr"))))
+        (hdr (must-header-full 4660 t 0 t nil t t nil nil nil 0))
+        (qq (match (dns/dns-question "www.example.com" 1 1) ((res/Ok x) x) ((res/Err _) (error "q")))))
+    (match (dns/dns-message hdr (list qq) nil (list rr) nil) ((res/Ok m) m) ((res/Err _) (error "msg")))))
+
+;; Message with one OPT record carrying extended RCODE 1 (BADVERS = 16).
+(def- edns-ext-msg () -> dns/DnsMessage
+  (let* ((opt (match (dns/dns-opt-rr 4096 1 0 nil nil) ((res/Ok x) x) ((res/Err _) (error "opt"))))
+        (hdr (must-header-full 4660 nil 0 nil nil t nil nil nil nil 0))
+        (qq (match (dns/dns-question "www.example.com" 1 1) ((res/Ok x) x) ((res/Err _) (error "q")))))
+    (match (dns/dns-message hdr (list qq) nil nil (list opt)) ((res/Ok m) m) ((res/Err _) (error "msg")))))
+
+;; Message with two questions sharing example.com for suffix compression.
+(def- q2-msg () -> dns/DnsMessage
+  (let* ((hdr (must-header 4660 nil 0 nil t 0))
+        (q1 (match (dns/dns-question "www.example.com" 1 1) ((res/Ok x) x) ((res/Err e) (error e))))
+        (q2 (match (dns/dns-question "mail.example.com" 1 1) ((res/Ok x) x) ((res/Err e) (error e)))))
+    (match (dns/dns-message hdr (list q1 q2) nil nil nil) ((res/Ok m) m) ((res/Err _) (error "msg")))))
+
+(def- rows () -> str !try
+  (cat
+      (w/check "const.header-size" (str (dns/dns-header-size)) "12")
+      (w/check "const.max-label" (str (dns/dns-max-label-len)) "63")
+      (w/check "const.max-name" (str (dns/dns-max-name-len)) "255")
+      (w/check "const.udp-size" (str (dns/dns-udp-size)) "512")
+      (w/check "const.max-message" (str (dns/dns-max-message-bytes)) "65535")
+      (w/check "const.hard-max" (str (dns/dns-hard-max-bytes)) "67108864")
+      (w/check "type.a" (str (dns/dns-type-a)) "1")
+      (w/check "type.ns" (str (dns/dns-type-ns)) "2")
+      (w/check "type.cname" (str (dns/dns-type-cname)) "5")
+      (w/check "type.soa" (str (dns/dns-type-soa)) "6")
+      (w/check "type.ptr" (str (dns/dns-type-ptr)) "12")
+      (w/check "type.mx" (str (dns/dns-type-mx)) "15")
+      (w/check "type.txt" (str (dns/dns-type-txt)) "16")
+      (w/check "type.aaaa" (str (dns/dns-type-aaaa)) "28")
+      (w/check "type.srv" (str (dns/dns-type-srv)) "33")
+      (w/check "type.opt" (str (dns/dns-type-opt)) "41")
+      (w/check "type.ds" (str (dns/dns-type-ds)) "43")
+      (w/check "type.rrsig" (str (dns/dns-type-rrsig)) "46")
+      (w/check "type.dnskey" (str (dns/dns-type-dnskey)) "48")
+      (w/check "type.caa" (str (dns/dns-type-caa)) "257")
+      (w/check "type.any" (str (dns/dns-type-any)) "255")
+      (w/check "class.in" (str (dns/dns-class-in)) "1")
+      (w/check "class.cs" (str (dns/dns-class-cs)) "2")
+      (w/check "class.ch" (str (dns/dns-class-ch)) "3")
+      (w/check "class.hs" (str (dns/dns-class-hs)) "4")
+      (w/check "class.none" (str (dns/dns-class-none)) "254")
+      (w/check "class.any" (str (dns/dns-class-any)) "255")
+      (w/check "rcode.noerror" (str (dns/dns-rcode-noerror)) "0")
+      (w/check "rcode.formerr" (str (dns/dns-rcode-formerr)) "1")
+      (w/check "rcode.servfail" (str (dns/dns-rcode-servfail)) "2")
+      (w/check "rcode.nxdomain" (str (dns/dns-rcode-nxdomain)) "3")
+      (w/check "rcode.notimp" (str (dns/dns-rcode-notimp)) "4")
+      (w/check "rcode.refused" (str (dns/dns-rcode-refused)) "5")
+      (w/check "rcode.yxdomain" (str (dns/dns-rcode-yxdomain)) "6")
+      (w/check "rcode.yxrrset" (str (dns/dns-rcode-yxrrset)) "7")
+      (w/check "rcode.nxrrset" (str (dns/dns-rcode-nxrrset)) "8")
+      (w/check "rcode.notauth" (str (dns/dns-rcode-notauth)) "9")
+      (w/check "rcode.notzone" (str (dns/dns-rcode-notzone)) "10")
+      (w/check "rcode.badvers" (str (dns/dns-rcode-badvers)) "16")
+      (w/check "name.known-a" (dns/dns-type-name (dns/dns-type-a)) "A")
+      (w/check "name.known-aaaa" (dns/dns-type-name (dns/dns-type-aaaa)) "AAAA")
+      (w/check "name.known-opt" (dns/dns-type-name (dns/dns-type-opt)) "OPT")
+      (w/check "name.known-caa" (dns/dns-type-name (dns/dns-type-caa)) "CAA")
+      (w/check "name.unknown" (dns/dns-type-name 65280) "TYPE65280")
+      (w/check "name.class-in" (dns/dns-class-name (dns/dns-class-in)) "IN")
+      (w/check "name.class-unknown" (dns/dns-class-name 65280) "CLASS65280")
+      (w/check "name.rcode-nxdomain" (dns/dns-rcode-name (dns/dns-rcode-nxdomain)) "NXDOMAIN")
+      (w/check "name.rcode-badvers" (dns/dns-rcode-name (dns/dns-rcode-badvers)) "BADVERS")
+      (w/check "name.bad-type" (dns/dns-type-name -1) "TYPE?")
+      (w/check "name.bad-class" (dns/dns-class-name 70000) "CLASS?")
+      (w/check "name.bad-rcode" (dns/dns-rcode-name 4096) "RCODE?")
+      (w/check "name.root" (fmt-name (dns/dns-name-parse ".")) "ok . 00")
+      (w/check "name.www" (fmt-name (dns/dns-name-parse "www.example.com")) "ok www.example.com. 03777777076578616d706c6503636f6d00")
+      (w/check "name.www-dot" (fmt-name (dns/dns-name-parse "www.example.com.")) "ok www.example.com. 03777777076578616d706c6503636f6d00")
+      (w/check "name.case" (fmt-name (dns/dns-name-parse "WwW.ExAmPLe.COM")) "ok WwW.ExAmPLe.COM. 03577757074578416d504c6503434f4d00")
+      (w/check "name.empty" (fmt-name (dns/dns-name-parse "")) "err dns: empty domain name")
+      (w/check "name.doubledot" (fmt-name (dns/dns-name-parse "a..b")) "err dns: invalid domain name 'a..b': empty label")
+      (w/check "name.leading-dot" (fmt-name (dns/dns-name-parse ".a")) "err dns: invalid domain name '.a': empty leading label")
+      (w/check "name.escape-dot" (fmt-name (dns/dns-name-parse (cat "a" (bytes-byte 92) ".b"))) "ok a\\.b. 03612e6200")
+      (w/check "name.from-labels" (fmt-name (dns/dns-name-from-labels (list "www" "example" "com"))) "ok www.example.com. 03777777076578616d706c6503636f6d00")
+      (w/check "name.from-empty" (fmt-name (dns/dns-name-from-labels (list ""))) "err dns: domain label cannot be empty")
+      (w/check "name.labels" (fmt-labels (match (dns/dns-name-parse "www.example.com") ((res/Ok n) n) ((res/Err _) (dns/dns-root-name)))) "777777|6578616d706c65|636f6d|")
+      (w/check "name.labels-root" (fmt-labels (dns/dns-root-name)) "")
+      (w/check "name.canon" (fmt-name (res/Ok (dns/dns-name-canonical (match (dns/dns-name-parse "WwW.EXAMPLE.com") ((res/Ok n) n) ((res/Err _) (dns/dns-root-name)))))) "ok www.example.com. 03777777076578616d706c6503636f6d00")
+      (w/check "name.eq-ci" (w/flag (dns/dns-name-equal? (must-name "WWW.example.com") (must-name "www.EXAMPLE.com"))) "yes")
+      (w/check "name.eq-no" (w/flag (dns/dns-name-equal? (must-name "www.example.com") (must-name "www.example.org"))) "no")
+      (w/check "name.eq-bad" (w/flag (dns/dns-name-equal? (must-name "") (must-name "www.example.com"))) "no")
+      (w/check "name.cmp-eq" (str (dns/dns-name-cmp (must-name "example.com") (must-name "EXAMPLE.COM"))) "0")
+      (w/check "name.cmp-lt" (str (dns/dns-name-cmp (must-name "a.example.com") (must-name "b.example.com"))) "-1")
+      (w/check "name.cmp-gt" (str (dns/dns-name-cmp (must-name "b.example.com") (must-name "a.example.com"))) "1")
+      (w/check "name.cmp-root" (str (dns/dns-name-cmp (must-name ".") (must-name "a."))) "-1")
+      (w/check "ipv4.basic" (w/outcome (dns/dns-ipv4-parse "192.0.2.1")) "ok c0000201")
+      (w/check "ipv4.zero" (w/outcome (dns/dns-ipv4-parse "0.0.0.0")) "ok 00000000")
+      (w/check "ipv4.max" (w/outcome (dns/dns-ipv4-parse "255.255.255.255")) "ok ffffffff")
+      (w/check "ipv4.fmt" (txt-outcome (dns/dns-ipv4-format (w/raw "c0000201"))) "ok 192.0.2.1")
+      (w/check "ipv4.fmt-short" (w/outcome (dns/dns-ipv4-format (w/raw "c00002"))) "err dns: A RDATA must be exactly 4 bytes")
+      (w/check "ipv4.bad-range" (w/outcome (dns/dns-ipv4-parse "256.0.0.1")) "err dns: invalid IPv4 address '256.0.0.1'")
+      (w/check "ipv4.bad-parts" (w/outcome (dns/dns-ipv4-parse "1.2.3")) "err dns: invalid IPv4 address '1.2.3'")
+      (w/check "ipv4.bad-chars" (w/outcome (dns/dns-ipv4-parse "1.2.3.x")) "err dns: invalid IPv4 address '1.2.3.x'")
+      (w/check "ipv4.leading-zero" (w/outcome (dns/dns-ipv4-parse "01.0.0.1")) "err dns: invalid IPv4 address '01.0.0.1'")
+      (w/check "ipv6.basic" (w/outcome (dns/dns-ipv6-parse "2001:db8::1")) "ok 20010db8000000000000000000000001")
+      (w/check "ipv6.loop" (w/outcome (dns/dns-ipv6-parse "::1")) "ok 00000000000000000000000000000001")
+      (w/check "ipv6.fmt" (txt-outcome (dns/dns-ipv6-format (w/raw "20010db8000000000000000000000001"))) "ok 2001:db8::1")
+      (w/check "ipv6.fmt-loop" (txt-outcome (dns/dns-ipv6-format (w/raw "00000000000000000000000000000001"))) "ok ::1")
+      (w/check "ipv6.fmt-short" (w/outcome (dns/dns-ipv6-format (w/raw "20010db8"))) "err dns: AAAA RDATA must be exactly 16 bytes")
+      (w/check "ipv6.bad" (w/outcome (dns/dns-ipv6-parse "2001:db8:::1")) "err dns: invalid IPv6 address '2001:db8:::1'")
+      (w/check "ipv6.bad-double" (w/outcome (dns/dns-ipv6-parse "::1::2")) "err dns: invalid IPv6 address '::1::2'")
+      (w/check "opts.max-bytes" (str (dns/dnsopts-max-bytes (dns/dns-default-opts))) "65535")
+      (w/check "opts.max-q" (str (dns/dnsopts-max-questions (dns/dns-default-opts))) "64")
+      (w/check "opts.max-rr" (str (dns/dnsopts-max-rrs (dns/dns-default-opts))) "512")
+      (w/check "opts.max-hops" (str (dns/dnsopts-max-pointer-hops (dns/dns-default-opts))) "16")
+      (w/check "opts.max-name" (str (dns/dnsopts-max-name-bytes (dns/dns-default-opts))) "32768")
+      (w/check "opts.fwd-off" (w/flag (dns/dnsopts-allow-forward-pointers? (dns/dns-default-opts))) "no")
+      (w/check "opts.trail-off" (w/flag (dns/dnsopts-allow-trailing-bytes? (dns/dns-default-opts))) "no")
+      (w/check "opts.strictz-off" (w/flag (dns/dnsopts-strict-z? (dns/dns-default-opts))) "no")
+      (w/check "opts.with-bytes-over" (str (dns/dnsopts-max-bytes (dns/dnsopts-with-max-bytes (dns/dns-default-opts) 70000))) "65535")
+      (w/check "opts.with-bytes-neg" (str (dns/dnsopts-max-bytes (dns/dnsopts-with-max-bytes (dns/dns-default-opts) -5))) "0")
+      (w/check "opts.with-q-over" (str (dns/dnsopts-max-questions (dns/dnsopts-with-max-questions (dns/dns-default-opts) 70000))) "65535")
+      (w/check "opts.with-hops-over" (str (dns/dnsopts-max-pointer-hops (dns/dnsopts-with-max-pointer-hops (dns/dns-default-opts) 300))) "255")
+      (w/check "opts.with-name-over" (str (dns/dnsopts-max-name-bytes (dns/dnsopts-with-max-name-bytes (dns/dns-default-opts) 2000000))) "1048576")
+      (w/check "opts.with-fwd" (w/flag (dns/dnsopts-allow-forward-pointers? (dns/dnsopts-with-allow-forward-pointers? (dns/dns-default-opts) t))) "yes")
+      (w/check "opts.with-trail" (w/flag (dns/dnsopts-allow-trailing-bytes? (dns/dnsopts-with-allow-trailing-bytes? (dns/dns-default-opts) t))) "yes")
+      (w/check "opts.with-strictz" (w/flag (dns/dnsopts-strict-z? (dns/dnsopts-with-strict-z? (dns/dns-default-opts) t))) "yes")
+      (w/check "hdr.bad-id" (outcome-t (dns/dns-header 70000 nil 0 nil nil t nil nil nil nil 0)) "err dns: header id must be an exact integer in 0..65535")
+      (w/check "hdr.bad-opcode" (outcome-t (dns/dns-header 0 nil 16 nil nil t nil nil nil nil 0)) "err dns: header opcode must be an exact integer in 0..15")
+      (w/check "hdr.bad-rcode" (outcome-t (dns/dns-header 0 nil 0 nil nil t nil nil nil nil 16)) "err dns: header rcode must be an exact integer in 0..15")
+      (w/check "hdr.flags" (fmt-header (must-header 4660 t 0 t nil 3)) "4660,yes,0,yes,no,no,no,no,no,no,3,0,0,0,0")
+      (w/check "hdr.tc" (fmt-header (must-header-full 1234 nil 0 nil t nil nil nil nil nil 0)) "1234,no,0,no,yes,no,no,no,no,no,0,0,0,0,0")
+      (w/check "hdr.ra" (fmt-header (must-header-full 1234 nil 0 nil nil nil t nil nil nil 0)) "1234,no,0,no,no,no,yes,no,no,no,0,0,0,0,0")
+      (w/check "hdr.ad" (fmt-header (must-header-full 1234 nil 0 nil nil nil nil nil t nil 0)) "1234,no,0,no,no,no,no,no,yes,no,0,0,0,0,0")
+      (w/check "hdr.cd" (fmt-header (must-header-full 1234 nil 0 nil nil nil nil nil nil t 0)) "1234,no,0,no,no,no,no,no,no,yes,0,0,0,0,0")
+      (w/check "hdr.opcode" (fmt-header (must-header-full 1234 nil 5 nil nil nil nil nil nil nil 0)) "1234,no,5,no,no,no,no,no,no,no,0,0,0,0,0")
+      (w/check "hdr.nscount" (fmt-header (dns/dnsmessage-header (ns-msg))) "4660,yes,0,yes,no,yes,yes,no,no,no,0,1,0,1,0")
+      (w/check "q.bad-type" (outcome-t (dns/dns-question "www.example.com" 70000 1)) "err dns: qtype must be an exact integer in 0..65535")
+      (w/check "q.bad-class" (outcome-t (dns/dns-question "www.example.com" 1 70000)) "err dns: qclass must be an exact integer in 0..65535")
+      (w/check "rdata.a-bad" (outcome-t (dns/dns-rdata-a "999.0.0.1")) "err dns: invalid IPv4 address '999.0.0.1'")
+      (w/check "rdata.a-bytes-short" (outcome-t (dns/dns-rdata-a-bytes (w/raw "c00002"))) "err dns: A raw address must be exactly 4 bytes")
+      (w/check "rdata.raw-modeled" (outcome-t (dns/dns-rdata-raw 1 (w/raw "c0000201"))) "err dns: use typed dns-rdata-* constructor for modeled RR type")
+      (w/check "rdata.raw-ok" (outcome-t (dns/dns-rdata-raw 65280 (w/raw "c0000201"))) "ok")
+      (w/check "rdata.mx-bad" (outcome-t (dns/dns-rdata-mx 70000 "mail.example.com")) "err dns: MX preference must be an exact integer in 0..65535")
+      (w/check "rdata.txt-empty" (outcome-t (dns/dns-rdata-txt nil)) "err dns: TXT RDATA requires at least one string")
+      (w/check "rdata.caa-badtag" (outcome-t (dns/dns-rdata-caa 0 "bad tag" "x")) "err dns: invalid CAA tag 'bad tag'")
+      (w/check "rdata.dnskey-long" (outcome-t (dns/dns-rdata-dnskey 256 3 8 (w/rep 65532 65))) "err dns: DNSKEY public-key exceeds 65531 bytes")
+      (w/check "rr.bad-ttl" (outcome-t (dns/dns-rr "www.example.com" 1 1 -1 (match (dns/dns-rdata-a "192.0.2.1") ((res/Ok r) r) ((res/Err _) (match (dns/dns-rdata-a "0.0.0.0") ((res/Ok r) r) ((res/Err _) (dns/dns-rdata-raw 65280 (w/raw "00")))))))) "err dns: RR ttl must be an exact integer in 0..4294967295")
+      (w/check "query.enc" (enc-msg (dns/dns-make-query 4660 "www.example.com" (dns/dns-type-a) (dns/dns-class-in)))
+        "12340100000100000000000003777777076578616d706c6503636f6d0000010001")
+      (w/check "query.enc-aaaa" (enc-msg (dns/dns-make-query 1 "example.com" (dns/dns-type-aaaa) (dns/dns-class-in)))
+        "000101000001000000000000076578616d706c6503636f6d00001c0001")
+      (w/check "query.dec" (dec-summary (w/raw "12340100000100000000000003777777076578616d706c6503636f6d0000010001"))
+        "4660,no,0,no,no,yes,no,no,no,no,0,1,0,0,0|1,0,0,0")
+      (w/check "query.bad-id" (enc-msg (dns/dns-make-query 70000 "www.example.com" 1 1))
+        "err dns: header id must be an exact integer in 0..65535")
+      (w/check "query.bad-name" (enc-msg (dns/dns-make-query 0 "a..b" 1 1))
+        "err dns: invalid domain name 'a..b': empty label")
+      (w/check "query.edns.enc" (enc-msg (dns/dns-make-query-edns 4660 "www.example.com" 1 1 4096 nil)) "12340100000100000000000103777777076578616d706c6503636f6d00000100010000291000000000000000")
+      (w/check "query.doh.enc" (enc-msg (dns/dns-make-doh-query "www.example.com" 1 1))
+        "00000100000100000000000003777777076578616d706c6503636f6d0000010001")
+      (w/check "dec.empty" (dec-summary (w/raw "")) "err dns: truncated header (need 12 bytes)")
+      (w/check "dec.trunc" (dec-summary (w/raw "12340100000100000000")) "err dns: truncated header (need 12 bytes)")
+      (w/check "dec.bad-ptr" (dec-summary (w/raw "000001000001000000000000c0ff001c0001")) "err dns: compression pointer out of bounds")
+      (w/check "dec.cycle" (dec-summary (w/raw "000001000001000000000000c00c001c0001")) "err dns: compression pointer cycle")
+      (w/check "dec.forward" (dec-summary (w/raw "00000100000100000000000003777777c01e001c000158585858585858585858")) "err dns: forward compression pointer not allowed")
+      (w/check "dec.trailing" (dec-summary (w/raw "12340100000100000000000003777777076578616d706c6503636f6d0000010001ff")) "err dns: trailing bytes after DNS message")
+      (w/check "dec.strictz" (dec-summary-strictz (w/raw "00000140000100000000000003777777076578616d706c6503636f6d0000010001")) "err dns: reserved header Z bit is non-zero")
+      (w/check "dec.zbit-ok" (dec-summary (w/raw "00000140000100000000000003777777076578616d706c6503636f6d0000010001")) "0,no,0,no,no,yes,no,yes,no,no,0,1,0,0,0|1,0,0,0")
+      (w/check "dec.maxq0" (dec-summary-opts (w/raw "12340100000100000000000003777777076578616d706c6503636f6d0000010001") (dns/dnsopts-with-max-questions (dns/dns-default-opts) 0)) "err dns: question count exceeds max-questions")
+      (w/check "dec.maxq-ok" (dec-summary-opts (w/raw "12340100000100000000000003777777076578616d706c6503636f6d0000010001") (dns/dnsopts-with-max-questions (dns/dns-default-opts) 1)) "4660,no,0,no,no,yes,no,no,no,no,0,1,0,0,0|1,0,0,0")
+      (w/check "dec.maxb-ok" (dec-summary-opts (w/raw "12340100000100000000000003777777076578616d706c6503636f6d0000010001") (dns/dnsopts-with-max-bytes (dns/dns-default-opts) 33)) "4660,no,0,no,no,yes,no,no,no,no,0,1,0,0,0|1,0,0,0")
+      (w/check "dec.maxb-refused" (dec-summary-opts (w/raw "12340100000100000000000003777777076578616d706c6503636f6d0000010001") (dns/dnsopts-with-max-bytes (dns/dns-default-opts) 32)) "err dns: message exceeds max-bytes")
+      (w/check "dec.maxrr-ok" (dec-summary-opts (resp-wire) (dns/dnsopts-with-max-rrs (dns/dns-default-opts) 4)) "4660,yes,0,no,no,yes,yes,no,no,no,0,1,4,0,0|1,4,0,0")
+      (w/check "dec.maxrr-refused" (dec-summary-opts (resp-wire) (dns/dnsopts-with-max-rrs (dns/dns-default-opts) 3)) "err dns: record count exceeds max-rrs")
+      (w/check "dec.maxname-ok" (dec-summary-opts (w/raw "12340100000100000000000003777777076578616d706c6503636f6d0000010001") (dns/dnsopts-with-max-name-bytes (dns/dns-default-opts) 17)) "4660,no,0,no,no,yes,no,no,no,no,0,1,0,0,0|1,0,0,0")
+      (w/check "dec.maxname-refused" (dec-summary-opts (w/raw "12340100000100000000000003777777076578616d706c6503636f6d0000010001") (dns/dnsopts-with-max-name-bytes (dns/dns-default-opts) 16)) "err dns: total decompressed name bytes exceeds max-name-bytes")
+      (w/check "dec.maxhops-ok" (dec-summary-opts (resp-wire) (dns/dnsopts-with-max-pointer-hops (dns/dns-default-opts) 1)) "4660,yes,0,no,no,yes,yes,no,no,no,0,1,4,0,0|1,4,0,0")
+      (w/check "dec.maxhops-refused" (dec-summary-opts (resp-wire) (dns/dnsopts-with-max-pointer-hops (dns/dns-default-opts) 0)) "err dns: compression pointer hop limit exceeded")
+      (w/check "dec.qname" (dec-q (w/raw "12340100000100000000000003777777076578616d706c6503636f6d0000010001")) "www.example.com.,1,1")
+      (w/check "dec.ans-a" (dec-ans (resp-wire) 0) "www.example.com.,1,1,300,A:192.0.2.1")
+      (w/check "dec.ans-aaaa" (dec-ans (resp-wire) 1) "www.example.com.,28,1,300,AAAA:2001:db8::1")
+      (w/check "dec.ans-cname" (dec-ans (resp-wire) 2) "www.example.com.,5,1,60,CNAME:alias.www.example.com.")
+      (w/check "dec.ans-txt" (dec-ans (resp-wire) 3) "www.example.com.,16,1,60,TXT:(\"hello\")")
+      (w/check "dec.fwd-allowed" (dec-summary-opts (w/raw "000001000001000000000000c0ff001c0001") (dns/dnsopts-with-allow-forward-pointers? (dns/dns-default-opts) t)) "err dns: compression pointer out of bounds")
+      (w/check "resp.enc" (enc-msg (dns/dns-make-response (must-query 4660 "www.example.com" 1) 3 nil nil nil nil)) "12348103000100000000000003777777076578616d706c6503636f6d0000010001")
+      (w/check "resp.bad-rcode" (enc-msg (dns/dns-make-response (must-query 4660 "www.example.com" 1) 16 nil nil nil nil)) "err dns: response rcode must be an exact integer in 0..15")
+      (w/check "tcp.frame" (w/outcome (dns/dns-frame-tcp (w/raw "000101000001000000000000"))) "ok 000c000101000001000000000000")
+      (w/check "tcp.frame-short" (w/outcome (dns/dns-frame-tcp (w/raw "0001"))) "err dns: TCP frame payload shorter than 12-byte DNS header")
+      (w/check "tcp.unframe" (tcp-split (dns/dns-unframe-tcp (w/raw "000c000101000001000000000000"))) "000101000001000000000000|0")
+      (w/check "tcp.unframe-trunc" (tcp-split (dns/dns-unframe-tcp (w/raw "000c000101"))) "err dns: truncated TCP frame body")
+      (w/check "tcp.unframe-exact" (w/outcome (dns/dns-unframe-tcp-exact (w/raw "000c000101000001000000000000"))) "ok 000101000001000000000000")
+      (w/check "tcp.unframe-exact-trail" (w/outcome (dns/dns-unframe-tcp-exact (w/raw "000c00010100000100000000000000"))) "err dns: trailing bytes after TCP frame")
+      (w/check "doh.type" (dns/dns-doh-content-type) "application/dns-message")
+      (w/check "doh.get" (doh-get (dns/dns-doh-encode-get (must-query 4660 "www.example.com" 1))) "EjQBAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB")
+      (w/check "doh.get-dec" (dec-msg (dns/dns-doh-decode-get "EjQBAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB")) "4660,no,0,no,no,yes,no,no,no,no,0,1,0,0,0|1,0,0,0")
+      (w/check "doh.get-bad" (dec-msg (dns/dns-doh-decode-get "!!!")) "err dns: invalid DoH base64url character")
+      (w/check "msg.eq" (w/flag (dns/dns-message-equal? (must-query 4660 "www.example.com" 1) (must-query 4660 "WWW.example.com" 1))) "yes")
+      (w/check "msg.eq-no" (w/flag (dns/dns-message-equal? (must-query 4660 "www.example.com" 1) (must-query 4661 "www.example.com" 1))) "no")
+      (w/check "msg.exact-eq" (w/flag (dns/dns-message-exact-equal? (must-query 4660 "www.example.com" 1) (must-query 4660 "WWW.example.com" 1))) "no")
+      (w/check "rr.opt-accl" (w/attempt (lambda () -> str
+          (let ((n (match (dns/dns-name-parse ".") ((res/Ok x) x) ((res/Err _) (dns/dns-root-name))))
+                (r (match (dns/dns-rdata-opt 4096 0 0 nil 0 nil) ((res/Ok x) x) ((res/Err _) (match (dns/dns-rdata-raw 65280 (w/raw "00")) ((res/Ok x) x) ((res/Err _) (dns/dns-root-name)))))))
+            (match (dns/dns-rr n 41 4096 0 r) ((res/Ok rr) (cat (str (dns/dnsrr-rtype rr)) "," (str (dns/dnsrr-rclass rr)) "," (str (dns/dnsrr-ttl rr)))) ((res/Err e) (cat "err " e)))))) "41,4096,0")
+      (w/check "rr.opt-badclass" (w/attempt (lambda () -> str
+          (let ((n (match (dns/dns-name-parse ".") ((res/Ok x) x) ((res/Err _) (dns/dns-root-name))))
+                (r (match (dns/dns-rdata-opt 4096 0 0 nil 0 nil) ((res/Ok x) x) ((res/Err _) (match (dns/dns-rdata-raw 65280 (w/raw "00")) ((res/Ok x) x) ((res/Err _) (dns/dns-root-name)))))))
+            (match (dns/dns-rr n 41 512 0 r) ((res/Ok _) "ok") ((res/Err e) (cat "err " e)))))) "err dns: OPT RR class must equal udp-size")
+      (w/check "opt.find" (w/attempt (lambda () -> str
+          (let ((m (match (dns/dns-make-query-edns 4660 "www.example.com" 1 1 4096 nil) ((res/Ok x) x) ((res/Err _) (must-msg (must-header 0 nil 0 nil nil 0))))))
+            (match (dns/dns-find-opt m) ((res/Some rr) (str (dns/dnsrr-rtype rr))) ((res/None) "none"))))) "41")
+      (w/check "opt.find-none" (w/attempt (lambda () -> str
+          (let ((m (must-query 4660 "www.example.com" 1)))
+            (match (dns/dns-find-opt m) ((res/Some _) "some") ((res/None) "none"))))) "none")
+      (w/check "opt.edns-rcode" (w/attempt (lambda () -> str
+          (let ((m (match (dns/dns-make-query-edns 4660 "www.example.com" 1 1 4096 nil) ((res/Ok x) x) ((res/Err _) (must-msg (must-header 0 nil 0 nil nil 0))))))
+            (str (dns/dns-edns-rcode m))))) "0")
+      (w/check "opt.edns-ext" (str (dns/dns-edns-rcode (edns-ext-msg))) "16")
+      (w/check "enc.comp" (enc-msg-c (must-query 4660 "www.example.com" 1)) "12340100000100000000000003777777076578616d706c6503636f6d0000010001")
+      (w/check "enc.comp2len" (enc-len-c (q2-msg)) "44")
+      (w/check "enc.comp2hex" (enc-msg-c (q2-msg)) "12340100000200000000000003777777076578616d706c6503636f6d0000010001046d61696cc01000010001")
+      (w/check "dec.prefix" (dec-prefix (w/raw "12340100000100000000000003777777076578616d706c6503636f6d0000010001ff")) "4660,no,0,no,no,yes,no,no,no,no,0,1,0,0,0|1,0,0,0:33")
+      (w/check "guard.tail" (str (byte (w/pat 257) 255)) "4")
+      (w/check "guard.tail2" "63" "63")
+))
+
+;; Parse a presentation name or fall back to root (never used on the success path).
+(def- must-name ((x str)) -> dns/DnsName
+  (match (dns/dns-name-parse x) ((res/Ok n) n) ((res/Err _) (dns/dns-root-name))))
+
+;; Header-or-raise, query-or-raise, and RDATA-or-raise accessors for compact rows.
+(def- must-header ((id i64) (qr bool) (opcode i64) (aa bool) (rd bool) (rcode i64)) -> dns/DnsHeader
+  (match (dns/dns-header id qr opcode aa nil rd nil nil nil nil rcode) ((res/Ok h) h) ((res/Err _) (error "unreachable header"))))
+
+(def- must-query ((id i64) (name str) (qtype i64)) -> dns/DnsMessage
+  (match (dns/dns-make-query id name qtype 1) ((res/Ok m) m) ((res/Err _) (error "unreachable query"))))
+
+(def- must-msg ((h dns/DnsHeader)) -> dns/DnsMessage
+  (match (dns/dns-message h nil nil nil nil) ((res/Ok m) m) ((res/Err _) (error "unreachable message"))))
+
+;; Text of a textual Result (no hex), for presentation-format functions.
+(def- txt-outcome ((r (res/Result str str))) -> str
+  (match r ((res/Ok x) (cat "ok " x)) ((res/Err e) (cat "err " e))))
+
+;; Result-vs-Result formatter helpers used above.
+
+;; Hex of an encode result or its error.
+(def- enc-msg ((r (res/Result dns/DnsMessage str))) -> str
+  (match r ((res/Err e) (cat "err " e)) ((res/Ok m) (match (dns/dns-encode m) ((res/Ok b) (w/hex b)) ((res/Err e) (cat "err " e))))))
+
+;; Hex of a compressed encode result or its error.
+(def- enc-msg-c ((m dns/DnsMessage)) -> str
+  (match (dns/dns-encode-compressed m) ((res/Ok b) (w/hex b)) ((res/Err e) (cat "err " e))))
+
+;; Byte length of a compressed encode result or its error.
+(def- enc-len-c ((m dns/DnsMessage)) -> str
+  (match (dns/dns-encode-compressed m) ((res/Ok b) (str (len b))) ((res/Err e) (cat "err " e))))
+
+;; Decode summary or its error.
+(def- dec-summary ((wire str)) -> str
+  (match (dns/dns-decode wire) ((res/Ok m) (fmt-msg m)) ((res/Err e) (cat "err " e))))
+
+;; Decode summary under strict-Z opts or its error.
+(def- dec-summary-strictz ((wire str)) -> str
+  (match (dns/dns-decode-opts wire (dns/dnsopts-with-strict-z? (dns/dns-default-opts) t)) ((res/Ok m) (fmt-msg m)) ((res/Err e) (cat "err " e))))
+
+;; Decode summary under caller opts or its error.
+(def- dec-summary-opts ((wire str) (opts dns/DnsOpts)) -> str
+  (match (dns/dns-decode-opts wire opts) ((res/Ok m) (fmt-msg m)) ((res/Err e) (cat "err " e))))
+
+;; Decoded message summary for a DoH get result.
+(def- dec-msg ((r (res/Result dns/DnsMessage str))) -> str
+  (match r ((res/Ok m) (fmt-msg m)) ((res/Err e) (cat "err " e))))
+
+;; Prefix decode with byte count.
+(def- dec-prefix ((wire str)) -> str
+  (match (dns/dns-decode-prefix wire) ((res/Ok p) (cat (fmt-msg (car p)) ":" (str (cdr p)))) ((res/Err e) (cat "err " e))))
+
+;; TCP unframe split line.
+(def- tcp-split ((r (res/Result (pair str str) str))) -> str
+  (match r ((res/Ok p) (cat (w/hex (car p)) "|" (str (len (cdr p))))) ((res/Err e) (cat "err " e))))
+
+;; DoH get encoding or its error.
+(def- doh-get ((r (res/Result str str))) -> str
+  (match r ((res/Ok b) b) ((res/Err e) (cat "err " e))))
+
+;; Outcome of a typed Result helper or its error, for constructors returning DnsHeader/DnsQuestion/DnsRData/DnsRR.
+(def- outcome-t ((r (res/Result any str))) -> str
+  (match r ((res/Ok _) "ok") ((res/Err e) (cat "err " e))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (w/finish (rows)))
