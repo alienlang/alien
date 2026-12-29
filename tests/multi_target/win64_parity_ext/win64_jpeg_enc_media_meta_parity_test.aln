@@ -1,0 +1,418 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 vs Linux parity suite for two pure-Alien modules: the Baseline JPEG
+;;; encoder and the unified ICC/EXIF/XMP metadata extractor and injector.
+;;; Each fixture prints the value the library gave under its own label, so a
+;;; fault on either target fails its named check. Expected values come from
+;;; Python (CRC-32 IEEE, FNV-1a 32, JPEG segment structure), which shares no
+;;; code with these modules and is not needed to run this suite. Every label
+;;; must appear exactly once: the suite enforces the exact line count, the
+;;; exact label set, byte-identical transcripts for Linux -O1 against Linux
+;;; -O2 and Windows -O1 and -O2, and the independent row values. No live
+;;; networking and no file I/O inside the fixtures.
+;;; A script mutated the two covered modules; remaining open rules are listed
+;;; by function under Not covered (including jpeg-encode-opts-par, ext-inflate,
+;;; png-ext-itxt).
+;;; Covered: jpeg-enc-default-opts, jpeg-enc-opts, all five with-* updaters,
+;;; jpeg-enc-build-dqt at 63 and 64 entries at q1, q50 and q100,
+;;; jpeg-enc-validate-dht short bits, Kraft over and at-limit, length mismatch,
+;;; duplicate, illegal AC sizes 0 and 11 and DC 12 with valid sizes 1, 10 and
+;;; DC 11 plus mixed-length tables; jpeg-encode,
+;;; jpeg-encode-fast, jpeg-encode-opts for gray, auto, y420 and y444 shapes
+;;; with unequal widths and heights, jpeg-encode-portable, jpeg-encode-optimal,
+;;; jpeg-encode-raw, jpeg-encode-fast-raw, jpeg-encode-u8 and jpeg-encode-u8-opts,
+;;; jpeg-encode-opts-par at 1, 2, 4 and 256 threads, jpeg-encode-batch-par,
+;;; quality 0, 25, 101, restart interval 1 below block count with over 8 RST
+;;; markers, unknown subsampling, raw length mismatch, threads 0 and 257, and
+;;; max-output-bytes exact and one-under with a 65x63 gray image.
+;;; Covered: meta-default-limits, make-metalimits printed at minima and maxima
+;;; plus every limit field through extract at last-accepted and first-refused
+;;; values on both sides, media-extract-meta for JPEG, PNG and
+;;; WebP empty containers, JPEG inject and extract round trips with verbatim,
+;;; normalize-to-1 in both byte orders, and strip-exif, JPEG ICC truncated,
+;;; bad sequence, duplicate, mismatched count, incomplete, out-of-order join
+;;; and EXIF first-wins, invalid 0xFF00 marker, truncated segment, PNG
+;;; round trip with a 133-byte RGB ICC, trailing bytes after IEND, truncated
+;;; IHDR, one-wrong-byte signature beyond byte 4 and signature-only, WebP ICCP,
+;;; EXIF and XMP extraction, missing image
+;;; chunk on inject, invalid RIFF size 11 versus 12, unsupported and short
+;;; inputs, NUL, overlong 2, 3 and 4 bytes, surrogate, over-max, truncated,
+;;; bare-continuation, bad-lead F5 with three continuations and truncated 4-byte
+;;; XMP UTF-8 plus C0 as the second, third and fourth continuation bytes behind
+;;; a valid lead, plus accepted boundary edges C2 80, F4 8F BF BF, E0 A0 80,
+;;; F0 90 80 80 and ED 9F BF, and valid 2-byte, 3-byte and 4-byte XMP with
+;;; one-wrong-byte and lead and third-byte edge mutants, JPEG segment exact at
+;;; EOF, one over EOF, length 1 and length 2, exact and one-over ICC cap, input
+;;; exact versus under, work exact at 2n versus under and at n, ICC sequence
+;;; above count.
+;;; Not covered:
+;;; media-extract-meta: EXIF/XMP inject caps, per-kind extract caps, working-memory cap, first-XMP-wins, inject limits/output caps;
+;;; media-inject-meta: EXIF/XMP inject caps, per-kind extract caps, working-memory cap, first-XMP-wins, inject limits/input/work caps;
+;;; jpeg-enc-opts-par: restart range 0..65535, output range, gray subsampling with RGB;
+;;; jpeg-enc-validate-dht: Kraft weights of long codes, empty table;
+;;; media_meta_build: APP1 size, ICC split at 65519, order of sequence & count, ICC color match & 128 bytes;
+;;; media_meta_orient: orientation policy, TIFF magic;
+;;; jpeg-enc-core: batch estimate guards, aligned restart-band splits, Annex K.2 depth cap 63, Adjust_BITS donor search, huff merge tie order, bit-position prefix sums, Huffman set order for gray versus color beyond the valid-table rows;
+;;; png walkers: iCCP, eXIf and iTXt detail, zlib inflate budgets, CRC variants, duplicate and color mismatches, cICP and sRGB stripping beyond the signature and IHDR rows;
+;;; jpeg inject walk: extension-strip segments, tail stitching beyond the round trip;
+;;; webp inject: VP8 and ANIM image sizing, promotion, chunk counts beyond the missing image refusal;
+;;; err-r, re-err and ok-get: empty messages and Ok values the fixtures never pass; compiler-generated struct predicates with no source line to mutate,
+;;; untested public exports jpeg-encode-fast-u8, jpeg-encode-par, jpeg-encode-fast-par, jpeg-encode-batch-opts-par and jpeg-encode-fast-batch-par; parallel and wave-bounded batch internals that need images with more than 64 MCUs or working sets over 33 MiB, including R5 parallel encoders beyond the 64x64 gray parallel encoder row.
+;;; This Not covered list names known gaps and may not be exhaustive.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_jpeg_enc_media_meta_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, shares the compilers, checks
+;;; objects, programs and their DLLs, and stops Wine. Leave WINEPREFIX
+;;; unset, so that the suite gets a prefix of its own.
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite and lines each prints before `complete`.
+(def- programs () -> (list (pair str i64))
+  (list (cons "jpeg_enc_fix" 62) (cons "media_meta_fix" 103)))
+
+;; Names of the programs.
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; Lines that program `name` must print before `complete`, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; Expected labels of one program, sorted for the once-only check.
+(def- labels-of ((name str)) -> (list str)
+  (cond
+    ((equal name "jpeg_enc_fix") (s/sort-strings (list "jpeg.batch.2" "jpeg.cap.exact" "jpeg.cap.one-under" "jpeg.dqt.full-q1" "jpeg.dqt.full-q100" "jpeg.dqt.full-q50" "jpeg.dqt.short-63" "jpeg.fast.small-max" "jpeg.gray.13x7.gray" "jpeg.gray.16x8.q100" "jpeg.gray.8x8.optimal" "jpeg.gray.8x8.q1" "jpeg.gray.8x8.q25" "jpeg.gray.8x8.q75" "jpeg.gray.8x8.q75.fast" "jpeg.huff.duplicate" "jpeg.huff.full-kraft" "jpeg.huff.illegal-ac" "jpeg.huff.illegal-ac-size11" "jpeg.huff.illegal-dc" "jpeg.huff.kraft-over" "jpeg.huff.length-mismatch" "jpeg.huff.short-bits" "jpeg.huff.valid-ac" "jpeg.huff.valid-ac-size1" "jpeg.huff.valid-ac-size10" "jpeg.huff.valid-dc" "jpeg.huff.valid-dc-11" "jpeg.huff.valid-mixed" "jpeg.opt.small-max" "jpeg.opts.defaults" "jpeg.opts.explicit" "jpeg.opts.with-max" "jpeg.opts.with-optimize" "jpeg.opts.with-quality" "jpeg.opts.with-restart" "jpeg.opts.with-restart-zero" "jpeg.opts.with-subsampling" "jpeg.par.64x64" "jpeg.par.8x8.t2" "jpeg.par.t1" "jpeg.par.t256" "jpeg.quality.over" "jpeg.quality.zero" "jpeg.raw.16x8.fast" "jpeg.raw.8x8.q75" "jpeg.raw.length" "jpeg.raw.quality.zero" "jpeg.rgb.16x16.q50.fast" "jpeg.rgb.17x9.q85" "jpeg.rgb.24x16.w16-8" "jpeg.rgb.32x16.y420" "jpeg.rgb.32x16.y444" "jpeg.rgb.32x24.dri1-y444" "jpeg.rgb.32x24.dri4" "jpeg.rgb.8x8.portable" "jpeg.rgb.8x8.q75" "jpeg.subsampling.unknown" "jpeg.threads.over" "jpeg.threads.zero" "jpeg.u8.8x8.q75" "jpeg.u8opts.13x7")))
+    ((equal name "media_meta_fix") (s/sort-strings (list "meta.cap.icc-exact" "meta.cap.icc-over" "meta.cap.input" "meta.cap.input-exact" "meta.cap.input-under" "meta.cap.work" "meta.cap.work-1n" "meta.cap.work-exact" "meta.cap.work-under" "meta.format.short" "meta.format.unsupported" "meta.jpeg.empty" "meta.jpeg.exif-first" "meta.jpeg.ff00" "meta.jpeg.icc-badseq" "meta.jpeg.icc-dup" "meta.jpeg.icc-incomplete" "meta.jpeg.icc-mismatch" "meta.jpeg.icc-ooo" "meta.jpeg.icc-seq-above" "meta.jpeg.icc-trunc" "meta.jpeg.inject" "meta.jpeg.normalize" "meta.jpeg.normalize-be" "meta.jpeg.roundtrip" "meta.jpeg.seg-exact" "meta.jpeg.seg-len1" "meta.jpeg.seg-len2" "meta.jpeg.seg-over" "meta.jpeg.strip" "meta.jpeg.truncseg" "meta.limits.default" "meta.limits.exif-max-ok" "meta.limits.exif-min-ok" "meta.limits.exif-neg" "meta.limits.exif-over" "meta.limits.icc-max-ok" "meta.limits.icc-min-ok" "meta.limits.icc-neg" "meta.limits.icc-over" "meta.limits.in-max-ok" "meta.limits.in-min" "meta.limits.in-over" "meta.limits.in-zero" "meta.limits.max-exif" "meta.limits.max-icc" "meta.limits.max-in" "meta.limits.max-mem" "meta.limits.max-out" "meta.limits.max-xmp" "meta.limits.mem-max-ok" "meta.limits.mem-min-ok" "meta.limits.mem-neg2" "meta.limits.mem-over" "meta.limits.min" "meta.limits.out-max-ok" "meta.limits.out-min-ok" "meta.limits.out-over" "meta.limits.out-zero" "meta.limits.work-neg" "meta.limits.work-zero" "meta.limits.xmp-max-ok" "meta.limits.xmp-min-ok" "meta.limits.xmp-neg" "meta.limits.xmp-over" "meta.png.bad-ihdr" "meta.png.bad-sig" "meta.png.empty" "meta.png.roundtrip" "meta.png.sig-only" "meta.png.trailing" "meta.webp.bad-size" "meta.webp.empty" "meta.webp.exif" "meta.webp.iccp" "meta.webp.missing-image" "meta.webp.riff11" "meta.webp.riff12" "meta.webp.xmp" "meta.xmp.bad-lead" "meta.xmp.bad2" "meta.xmp.bad3a" "meta.xmp.bad3b" "meta.xmp.bad4" "meta.xmp.bare-cont" "meta.xmp.c0-2" "meta.xmp.c0-3" "meta.xmp.c0-4" "meta.xmp.e0-low" "meta.xmp.f0-low" "meta.xmp.lead193" "meta.xmp.nul" "meta.xmp.over-max" "meta.xmp.overlong" "meta.xmp.overlong3" "meta.xmp.overlong4" "meta.xmp.surrogate" "meta.xmp.trunc4" "meta.xmp.truncated" "meta.xmp.utf8-2byte" "meta.xmp.utf8-3byte" "meta.xmp.utf8-4byte" "meta.xmp.utf8-edges")))
+    (t nil)))
+
+;; Label of one transcript line, the word before its first `=`.
+(def- first-word ((line str)) -> str
+  (let ((eq (string-find line "=" 0)))
+    (if (fx< eq 0) line (sub line 0 eq))))
+
+;; Labels of every check line of out, without the closing `complete` line.
+(def- actual-labels ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (first-word (car lines)) (actual-labels (cdr lines)))))
+
+;; First k elements of xs, in order.
+(def- take-lines ((xs (list str)) (k i64)) -> (list str)
+  (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-lines (cdr xs) (fx- k 1)))))
+
+;; True when out has exactly the expected labels, each once, and no other line. It prints both sets otherwise.
+(def- labels-once? ((out str) (name str)) -> bool !io
+  (let* ((ls (s/split-str out "\n")) (n (len ls)) (body (actual-labels (take-lines ls (fx- n 2)))) (got (s/sort-strings body)) (want (labels-of name)))
+    (if (equal got want) t
+      (progn (print (cat "    want labels " (str want) " but got " (str got))) nil))))
+
+;; True when out ends with `complete` and has exactly want lines before it. It prints a wrong number.
+(def- known-lines? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then `complete`, got " (str n) " lines or another end")) nil))))
+
+
+;; Independent expected values per row, pinned by Python (CRC, FNV, JPEG structure).
+(def- expected-of ((name str) (label str)) -> str
+  (cond
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.batch.2")) "value:len=328 crc=3686914322 fnv=1364232086 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9;len=193 crc=2135901997 fnv=3731023785 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b080008000801011100ffc40014000100000000000000000000000000000007ffc4001b10000203010101000000000000000000000102030411220012ffda0008010100003f003f8ecd8b8f23da9ca89983c88300251395f95c50150e28ce412060f7ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.cap.exact")) "value:len=1957 crc=40200250 fnv=934124373 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b08003f004101011100ffc4001a000100030101010000000000000000000005040607020308ffc4003f1000020201030204030405090900000000010203110405122100310613415122617114153281339192a1d1071654639596b1c1f017235253555682d3d4ffda0008010100003f00cd31b4e836ec6011d537940db4fe1040ddc8b147bfbfcba630f131e955d155848fb64344b5b1aa3ef44fd3dfbf4be2e0623232bf92d6e55693bf0281ae39367f335d349a5472b02ec94540daa05b9f5a238e0573ebdbd874b478716e5148d1b00fb538327b5fce8726bd3a67170f1da5895a3f2c480fc4edc1e3d4f603b0af4be944d3a218e8c0c6aac17f0555771639e383fc7aef53ccc9d3b2b4c8f034d1991cd32264491a96f290baa3371f0a81bc31e6fe1fc35b9e3f4fe767827febba17f6947fc7ac5b174f04c71aa3b28165a303e3e2c0a15f5f9df4b6369eac367d9de4b2c788cdb59e093c7b806bb73f3e9bc0c333ccc552550ee595550803800124fd2ff57b574ce2e3a3078c42be7b2a8bdb4783649028f1dfb7f81e92c7c12f2173662365f8615dc7d7bff88be98c258b261824c52cd015f3526898ec78c83b4823820eebe0f6f5beab69ab45acf85a39587dec8f1cf0e7e9da72c2ed2c35f1150321f6b2831fe09189f36b6db294cafc53afe9e72b4ed3e0d2344c1c069927cb3079322aca1c3def89087448a5f2eda265b693890aeee9efbdbc51ff000e99fded9fff00b7a9f8387285a6c463f0a8525c5b9ae4771fe89e39e94c3c772230d8ed2c849296548537cd03f3ed5eddfb74c6261491a92b1b03c1fc4051da2b6d559e4fd6fe7d25140b884078d8d9442a91f99459828245f6e793d85313405f5c6a1e27d1f0fc3cfa9b6a2f1615981b271e132792ed4158aaa30a20a1566054864237061ba8991e21d3f3db1f1f40ca8f52d2f4fc4986469f9b1c8d8e1290ae4491fd9cd857247971d050136f9681c0a643ace049e22f12e7c4f1c1067c59d27da1fcf0f309e27098c403b453b2b1256832121c802eb5062b4d8d2f918cdbf6952450007b93ebc8eddabd38ea7fdd18dfd77edc7fc7adcb4fd3898e32d0ab2b20dbf191c004102aeeff00ccfcfa4b07076bcaa200aa6523925b69be6f8e4fe7d8fe5d7ae266c33e24993892c643ab4aaa15e432c4853cc68d05190329550ea083bd58060406cdb54f1ce9a31309b2ceb4d8afaae48ced3e652b2a20909107e8d51d7950f134842aca569be068ebbaf78b22d734459f4a75c6cdc0d49862412471964c765904661afd0ec454560b6032c4e195c926a99032b54cd6c9ca4ff7d2035b68705368500000001400a38a028501d4f5d3d957cc911b6fc03e192c07040e011774bfbcf6e7a5a0d2e4dcea80223ee7bbe287a8e3820d01cf3c761d29f73e7ff41c6fd7d6c789006091aab99563592fc96dabb81a50d746b6f20591c58162c9d0b5dd3b5cd271b2c3e96f87a9ca20cf4cacb66293c90a918f1875db2d8650ca0a8bddc12587556f137f2993e97858f8b53e43e679f064049bc97c7f8a451e4b34492060cca37b26d1e56d1b983b0ce73b564d63c25a5e8ad36730c59cbed9f31a54348ab42331285505484018ed06407f1024bc6c096693911c6fb188f2d09a208aaa3df927e9fb9b874b29911bacfb99dec15040161b926c1ae0fadd0e97c7c1750b5e5aec736a16ae88f63cd77f9fef0cc78990803942154b3480a9a1757449af4f9d5df4c7f37ffac3fbfae3c73e21c6d08e7a42fa74d164ca659239a49564599123409910ab2b189e28dc0e3cb6dd1580bf1be719fe3acdf10c4f1eafa5e9d9b20a66924391197651b412125517c93b400033bd01bdac3c6c092ca2bbc7cec3e65103d40aa3563d0f1c7cba463d39a49a5deee5828e52af9aec2e8fbfe77d350e9cd12c1b9a443b1958145a06fb50e3d01ec7e77d2b8da6888c7cc8aae7681f08038e09e057f91e9c874d5689e291e490975a08b4188239ba1edd81ae9c4d1c0c769b70f896d999876a1ea07627d47b9ea5fdca7fa4e57ec9fe3d7cf81b233649b2b2bcb965ca884734d2229724153678bdedb412d7b8db593b9ad2c5d3fed6de74c8dba463bcc28238eb7124055002817e807038ae3a9d1e94ad23a86416c1770761bed6ac11c7faabf4e9ac6d1eca131c9e61556bda48ee6c0fd914057a7a134dae9de6e4a3177f31d0d4658a953c7bfbfcba67074dde89b1dde107bef607d7b7b0e2bd2afe9d2a9a5b3468a15a43b802a4ed08c7b51fcffc39edd3030eb1e4f33cc900ba05a80aae45f73f5f4f4f78ff007c63ff00ccd77fb133ff00f5f5826269f1baa46d1012380fb5e9acd0aaaa02ecf562c4d3c37c202925d859415bc1602cff00e37dbf874ae168ebf69748e0888dcbc56d65b00fc441e7f2f7e97834f5c9986d8a325638c83b412371e783c13dff0057d3a4e2d2e2f37f0011793e71e2c3f2393c8f73c7d7d79eac71694b8b17e8c6d502fb1dc689b3f2f975e195910c3ab60e90f92b8997aa452fd95e3b2e1900e47c05490371b6205aaf0d7c67d9fe3ccdd15603367b64c52e7c4893b0117da600a9931c9be38c34655258525431b0653f073bbaab7fb55d2bfed8d57fbd399d7fffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.cap.one-under")) "error:jpeg: encoded output exceeds max-output-bytes")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.dqt.full-q1")) "value:len=64 vals=255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.dqt.full-q100")) "value:len=64 vals=1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.dqt.full-q50")) "value:len=64 vals=16,11,12,14,12,10,16,14,13,14,18,17,16,19,24,40,26,24,22,22,24,49,35,37,29,40,58,51,61,60,57,51,56,55,64,72,92,78,64,68,87,69,55,56,80,109,81,87,95,98,103,104,103,62,77,113,121,112,100,120,92,101,103,99")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.dqt.short-63")) "value:len=64 vals=1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.fast.small-max")) "value:len=360 crc=1737469428 fnv=4160733384 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b080008000801011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00f3f8ee6e2f1e47ba9ca89983c883001289f2aed5c280a870a31f28240c0affd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.gray.13x7.gray")) "value:len=400 crc=2619350269 fnv=2632487750 hex=ffd8ffe000104a46494600010100000100010000ffdb0043000403030303020403030304040405060a06060505060c0809070a0e0c0f0e0e0c0d0d0f1116130f1015110d0d131a131517181919190f121b1d1b181d16181918ffc0000b080007000d01011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00f0059b50f176a4d3ead70351b8d4eea5d4a68e660a16e67d9f6a92355508a5f68ce028fdd21eca2af5a7812c6f74f4fb4c704d223b9123a852e8cc581ced62472719c118e95fffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.gray.16x8.q100")) "value:len=284 crc=2191552659 fnv=810323198 hex=ffd8ffe000104a46494600010100000100010000ffdb00430001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101ffc0000b080008001001011100ffc400150001010000000000000000000000000000070affc4001b10000203010101000000000000000000000506030407010214ffda0008010100003f009e6e2ecbbeb7b8e987a3511eedb41fb445a281f6669681d42762b4a66ec511cc9a6b23f3e6890447341bd14ba236b336b733d2fa8992d2883239466cabe6518ee7e557e9981be28023b4663d0acc13c3de290e95819c3a7d71934e5fd102e46f1419660ed6f3707d31c4a48fd1a92f09a55ad998ff00ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.gray.8x8.optimal")) "value:len=193 crc=2135901997 fnv=3731023785 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b080008000801011100ffc40014000100000000000000000000000000000007ffc4001b10000203010101000000000000000000000102030411220012ffda0008010100003f003f8ecd8b8f23da9ca89983c88300251395f95c50150e28ce412060f7ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.gray.8x8.q1")) "value:len=159 crc=2905252600 fnv=2059023069 hex=ffd8ffe000104a46494600010100000100010000ffdb004300ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc0000b080008000801011100ffc40014000100000000000000000000000000000002ffc40014100100000000000000000000000000000000ffda0008010100003f002fffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.gray.8x8.q75")) "value:len=193 crc=2135901997 fnv=3731023785 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b080008000801011100ffc40014000100000000000000000000000000000007ffc4001b10000203010101000000000000000000000102030411220012ffda0008010100003f003f8ecd8b8f23da9ca89983c88300251395f95c50150e28ce412060f7ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.gray.8x8.q75.fast")) "value:len=360 crc=1737469428 fnv=4160733384 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b080008000801011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00f3f8ee6e2f1e47ba9ca89983c883001289f2aed5c280a870a31f28240c0affd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.duplicate")) "error:jpeg: illegal or duplicate Huffman symbol")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.full-kraft")) "error:jpeg: Huffman table failed Kraft postcondition")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.illegal-ac")) "error:jpeg: illegal or duplicate Huffman symbol")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.illegal-dc")) "error:jpeg: illegal or duplicate Huffman symbol")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.kraft-over")) "error:jpeg: Huffman table failed Kraft postcondition")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.length-mismatch")) "error:jpeg: Huffman HUFFVAL length does not match BITS sum")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.short-bits")) "error:jpeg: Huffman BITS array too short")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.valid-ac")) "value:bits=0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 hv=0 codes=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 lens=1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.valid-dc")) "value:bits=0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 hv=0 codes=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 lens=1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.opt.small-max")) "value:len=193 crc=2135901997 fnv=3731023785 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b080008000801011100ffc40014000100000000000000000000000000000007ffc4001b10000203010101000000000000000000000102030411220012ffda0008010100003f003f8ecd8b8f23da9ca89983c88300251395f95c50150e28ce412060f7ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.opts.defaults")) "value:q=75 sub=auto opt=t dri=0 max=67108864")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.opts.explicit")) "value:q=80 sub=y444 opt=nil dri=3 max=4096")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.opts.with-max")) "value:q=75 sub=auto opt=t dri=0 max=1024")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.opts.with-optimize")) "value:q=75 sub=auto opt=nil dri=0 max=67108864")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.opts.with-quality")) "value:q=88 sub=auto opt=t dri=0 max=67108864")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.opts.with-restart")) "value:q=75 sub=auto opt=t dri=7 max=67108864")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.opts.with-restart-zero")) "value:q=75 sub=auto opt=t dri=0 max=100000")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.opts.with-subsampling")) "value:q=75 sub=gray opt=t dri=0 max=67108864")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.par.8x8.t2")) "value:len=328 crc=3686914322 fnv=1364232086 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.par.t1")) "value:len=328 crc=3686914322 fnv=1364232086 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.par.t256")) "value:len=328 crc=3686914322 fnv=1364232086 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.quality.over")) "error:jpeg: quality out of range (1..100)")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.quality.zero")) "error:jpeg: quality out of range (1..100)")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.raw.16x8.fast")) "value:len=379 crc=3351197710 fnv=3686436887 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b080008001001011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00f3cf24eab7335dc82259ee9f2e1dd980ce0e016259b963f31249f5c9cd5fb1d3ed9e1574da920cec047ca3242e39e4f15fffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.raw.8x8.q75")) "value:len=328 crc=3686914322 fnv=1364232086 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.raw.length")) "error:jpeg: image buffer length does not match dimensions")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.raw.quality.zero")) "error:jpeg: quality out of range (1..100)")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.rgb.16x16.q50.fast")) "value:len=676 crc=1498867292 fnv=3745812001 hex=ffd8ffe000104a46494600010100000100010000ffdb004300100b0c0e0c0a100e0d0e1211101318281a181616183123251d283a333d3c3933383740485c4e404457453738506d51575f626768673e4d71797064785c656763ffdb0043011112121815182f1a1a2f634238426363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363ffc00011080010001003012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00c1588ca5a495d5a47c97663924939e7f9d5c82d90827033c80055cb7b6e146d392a0f4e957a08014caa9ce49ce2b751eacc5ccffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.rgb.17x9.q85")) "value:len=428 crc=1604710899 fnv=2759119628 hex=ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1effdb0043010505050706070e08080e1e1411141e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1effc00011080009001103012200021101031101ffc4001800000203000000000000000000000000000006040507ffc4002a100002000501040b0000000000000000000102000304051121416172b206121315223334425391d2ffc4001501010100000000000000000000000000000503ffc40022110001020309000000000000000000000001000311c1d10212141541516191a1ffda000c03010002110311003f00c6acf6aa7ab954a6acc89dd8ca555eba96c1662595768f13b13bcb69a901a6c762a0642f32553e0390651c2e09638c0193eed9a0dfa626593d2dbf81398438f46bcb95c3379e146d9b22277a1329a21f7ae120888eb5543dcf6cf8e8fe87ee086b8213cbda57c3f23daaffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.rgb.24x16.w16-8")) "value:len=437 crc=1011341163 fnv=1584277609 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080010001803012200021101031101ffc40017000101010100000000000000000000000005000607ffc4002510000201030304020300000000000000000102110003040521711222313251814161f0ffc4001501010100000000000000000000000000000304ffc4001d11000203000203000000000000000000000102000311043151b1f1ffda000c03010002110311003f00e7f87a7ae435a179edf5803a8881ebb40e37a6b0b4b4654560860b75c91f27e7ee9bd334f0d8c9165880a27b49f1f9f1c7f0a7b074eb6a8c2e76b33984e92677f3b55caba74c91ed304c3d231999e52dfb402b1ddb4401ccf1fbaab69630459550881999a092a771b030639faaa8df954d6e50e923c2b37a07e406b33b9fffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.rgb.32x16.y420")) "value:len=955 crc=4153582234 fnv=2002897241 hex=ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414ffc00011080010002003012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f95b40f0cb6a767a69d62e9a6fb3d8242925c49bc470edfddc4bc92aab9e10630091dcd7a5f863e1e5a98613259c4551e463186049dac5402a49c8076f03390bdc727bcf08783e3d3ec2d5ada39239d615224803ba48401938da4360e09cf6e48e86bd43c11e07896046366cd2452bfcd1c4c54649c1e171ec380720e73cd7d3d0c12e5f7559edb596a9eba7f5e47cd55c5429c5a8bb2f95baf6d1ff005bd8e0fc2be04b585a7ff448ed21491801215ecaa47273cf2c30a31f9e2bd47c37f0facee3519c05b59e4f2230279892a11b7065e1401d41e09ea3ad769e19d034b892e65f2c346b3bec62ac09428aa08008190d18e31d4718e82e6abe2bd0b41d3a749aeed2ce1fb441657225b88ed842ccbbb6bbb98d4613f7d824bed1c292403f339e71565d9124947dad492ba5177bd9c55afaff00327afd96df430a146be2ea7b2a3afa2bdafd1ebfd3b1ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.rgb.32x16.y444")) "value:len=913 crc=2828784589 fnv=2335766399 hex=ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414ffc00011080010002003011100021101031101ffc400160001010100000000000000000000000000070408ffc4002710000201030303040301000000000000000102030411210506120031410713142322246191ffc4001a010002020300000000000000000000000004050106020308ffc4002811000201030303040203000000000000000111020321310412410005510622617123b1134252ffda000c03010002110311003f00cada06d96d4e8f4d3ac5534df1e8121492a24e623878fd712e49555be105ac091e4f4c6968f4fb49852119b24a099bb93b068324bc01c208cc74fa41334e908ee9391888864e49411246645925036f77497b63d3ca530c264a388aa3c8c630c093c58a805493700f1c0bdc2f919274296ca5327381c15fab82dd95aef135ab89188964aff205b201be78fd02cf4a1b576252c2d3fea47490a48c0090af8552326f9cb0b28b7fb6e994f491abb4549304fd046fca0cdae4b01f4a27a8850928c8160590f9c86030326c81b1c0e9476dfa7d4751a8ce02d2cf27b11813cc49508dc832e1401dc1c13dc77e8a14630441da5a432c5c1fbf279e535d69a9a98c40a1305341046c17f6c87cf938e08d6d0d9f1e9f414ad4d1c91ceb0a912401dd24200b9b7121ac6c4dfc648ec7a069d29c240188dbe166f879c5863c74c67aa27718cb703225a000282259c277f23e7a50d91b1e258118d1b34914aff94713151726c70b6fe0c03706f7cf4d0d28d4918550402982c161377c9cfd598e00d46aa5106a16a6b3802c5057b025a51448e1149db3a06971254cbed868d677e0c5581285154100102e1a318b7718b76157d67a83b5d2a5b68eb688954036fbe998de5b0cef386e8c64f7290244648128758d4a847b640dc3401b3b8053170fe067866cd5775e85a0e9d3a4d5749470fc8828aa44b511d308599797177731a8b27dd624bf11852480798fb97aa7bbfa8b414f4da5898caa1a952aec12129803622829d390fc6096946150fe3fe5ab6bed9d9b595aa8a74a94a4366e0a2676720c6d8c8bddec322a3bb26398ff00ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.rgb.32x24.dri4")) "value:len=672 crc=3904111812 fnv=2517290722 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080018002003012200021101031101ffdd00040004ffc4001800010101010100000000000000000000000500040603ffc400291000020103020406030100000000000000010203000411122105313241131422617181245191a1ffc400190100010500000000000000000000000000040002030506ffc4002511000102060103050000000000000000000102030004051121613112b1c1135171d1f0ffda000c03010002110311003f00e0ad6d7c6325c4af992603c4677dc9eac13be790e67b0e74d58f0c866752ef0f512707391dbe46e36f8a5ac387a88635489974a0720213b7b1efccfd53f63c3d628406272589d254ed86ce7f87fda2c34109b9c40ab7baa07b3e150932110c386d95815fa23ee9eb2e191f88e11a1c10aa3243763fbed8a42de28618dde7f4c4a496d5e954000c92491cb06b419a086611ab4525e48e56288c80105575124f5722bbe09f5038a1a6ea0d4a038ea23c6ec47ef6bda34214e711e1636456186454d2b80588000381f391cab5a186d6ca59244603196661b6e7727d86f927b6e70326aaaa9eb75079b77d04605c0de411e71bcc2956c3aa4851e4f9b41975c53cbc52b45ad6e23865b92922b400c7ab42ecf901f3a7492ad9208c286ae612e8f9288c7c5a591307f1265911a165e87511e01c94055370a580c1dcd555369b24da9373c83afaed1b8a7c8348694b1c8f8debb5a3ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.rgb.8x8.portable")) "value:len=328 crc=3686914322 fnv=1364232086 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.rgb.8x8.q75")) "value:len=328 crc=3686914322 fnv=1364232086 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.subsampling.unknown")) "error:jpeg: unknown subsampling mode")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.threads.over")) "error:jpeg: threads out of range (1..256)")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.threads.zero")) "error:jpeg: threads out of range (1..256)")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.u8.8x8.q75")) "value:len=328 crc=3686914322 fnv=1364232086 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.u8opts.13x7")) "value:len=367 crc=1191783844 fnv=1820426465 hex=ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1effdb0043010505050706070e08080e1e1411141e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1effc00011080007000d03012200021101031101ffc400160001010100000000000000000000000000000607ffc4002110000201040202030000000000000000000102030004122105110613314151ffc40014010100000000000000000000000000000005ffc4001c1100010403010000000000000000000000010002112103044161ffda000c03010002110311003f00c678ae0d6e52de075f74b14630f791261902e42f6340b3393b1b627e4d5af01e30b2dac8b6d6b0131c8c8e3056037f5975fa694a41b85b03db28cd8a688eafffd9")
+    ((and (equal name "media_meta_fix") (equal label "meta.cap.icc-exact")) "value:len=351 crc=2938594658 fnv=1207256694 hex=ffd8ffe000104a46494600010100000100010000ffe200154943435f50524f46494c450001013132333435ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "media_meta_fix") (equal label "meta.cap.icc-over")) "error:meta: ICC exceeds max-icc-bytes")
+    ((and (equal name "media_meta_fix") (equal label "meta.cap.input")) "error:meta: input exceeds max-input-bytes")
+    ((and (equal name "media_meta_fix") (equal label "meta.cap.work")) "error:meta: work budget exceeded")
+    ((and (equal name "media_meta_fix") (equal label "meta.format.short")) "error:meta: unsupported image format")
+    ((and (equal name "media_meta_fix") (equal label "meta.format.unsupported")) "error:meta: unsupported image format")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.empty")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.exif-first")) "value:icc=absent exif=len=5 crc=1696935143 fnv=4041963937 hex=4649525354 xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.ff00")) "error:meta: invalid JPEG 0xFF00 marker in header")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.icc-badseq")) "error:meta: invalid JPEG ICC sequence or count")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.icc-dup")) "error:meta: duplicate JPEG ICC segment")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.icc-incomplete")) "error:meta: incomplete JPEG ICC_PROFILE segments")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.icc-mismatch")) "error:meta: mismatched JPEG ICC segment count")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.icc-ooo")) "value:icc=len=6 crc=444490334 fnv=4102229356 hex=414141424242 exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.icc-trunc")) "error:meta: truncated JPEG ICC_PROFILE segment")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.inject")) "value:len=461 crc=884546398 fnv=2428786024 hex=ffd8ffe000104a46494600010100000100010000ffe1002245786966000049492a0008000000010012010300010000000600000000000000ffe1003f687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f003c783a786d706d6574613e6d6574612d746573743c2f783a786d706d6574613effe2001e4943435f50524f46494c450001014943437061796c6f616431323321ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.normalize")) "value:icc=absent exif=len=26 crc=3142385007 fnv=137924594 hex=49492a0008000000010012010300010000000100000000000000 xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.normalize-be")) "value:icc=absent exif=len=26 crc=352424120 fnv=1230703016 hex=4d4d002a00000008000101120003000000010001000000000000 xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.roundtrip")) "value:icc=len=14 crc=1731460862 fnv=3334473979 hex=4943437061796c6f616431323321 exif=len=26 crc=2978608246 fnv=542944597 hex=49492a0008000000010012010300010000000600000000000000 xmp=len=32 crc=4039700198 fnv=443011064 hex=3c783a786d706d6574613e6d6574612d746573743c2f783a786d706d6574613e")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.strip")) "value:icc=len=14 crc=1731460862 fnv=3334473979 hex=4943437061796c6f616431323321 exif=absent xmp=len=32 crc=4039700198 fnv=443011064 hex=3c783a786d706d6574613e6d6574612d746573743c2f783a786d706d6574613e")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.truncseg")) "error:meta: truncated JPEG segment")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.default")) "value:icc=4194304 exif=1048576 xmp=1048576 in=67108864 out=67108864 work-mem=67108864 work=2147483648")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.exif-over")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.icc-over")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.in-over")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.max-exif")) "value:icc=0 exif=16777216 xmp=0 in=1 out=1 work-mem=0 work=0")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.max-icc")) "value:icc=16777216 exif=0 xmp=0 in=1 out=1 work-mem=0 work=0")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.max-in")) "value:icc=0 exif=0 xmp=0 in=67108864 out=1 work-mem=0 work=0")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.max-mem")) "value:icc=0 exif=0 xmp=0 in=1 out=1 work-mem=268435456 work=0")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.max-out")) "value:icc=0 exif=0 xmp=0 in=1 out=67108864 work-mem=0 work=0")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.max-xmp")) "value:icc=0 exif=0 xmp=16777216 in=1 out=1 work-mem=0 work=0")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.mem-over")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.min")) "value:icc=0 exif=0 xmp=0 in=1 out=1 work-mem=0 work=0")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.out-over")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.work-neg")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.xmp-over")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.png.bad-ihdr")) "error:meta: truncated PNG chunk payload")
+    ((and (equal name "media_meta_fix") (equal label "meta.png.empty")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.png.roundtrip")) "value:icc=len=133 crc=3945560140 fnv=2670590989 hex=1760a9f23b84cd165fa8f13a83cc155e52474220cb145da6ef3881ca135ca5ee3780c9125ba4ed367fc8115aa3ec357ec71059a2eb347dc60f58a1ea337cc50e57a0e9327bc40d569fe8317ac30c559ee73079c20b549de62f78c10a539ce52e77c009529be42d76bf08519ae32c75be075099e22b74bd064f98e12a73bc054e97e02972bb exif=len=26 crc=2978608246 fnv=542944597 hex=49492a0008000000010012010300010000000600000000000000 xmp=len=32 crc=4039700198 fnv=443011064 hex=3c783a786d706d6574613e6d6574612d746573743c2f783a786d706d6574613e")
+    ((and (equal name "media_meta_fix") (equal label "meta.png.trailing")) "error:meta: trailing bytes after PNG IEND")
+    ((and (equal name "media_meta_fix") (equal label "meta.webp.bad-size")) "error:meta: invalid WebP RIFF size")
+    ((and (equal name "media_meta_fix") (equal label "meta.webp.empty")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.webp.exif")) "value:icc=absent exif=len=26 crc=2978608246 fnv=542944597 hex=49492a0008000000010012010300010000000600000000000000 xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.webp.iccp")) "value:icc=len=6 crc=2020513165 fnv=1779559398 hex=494343313233 exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.webp.missing-image")) "error:meta: WebP missing image chunk")
+    ((and (equal name "media_meta_fix") (equal label "meta.webp.xmp")) "value:icc=absent exif=absent xmp=len=9 crc=1980449752 fnv=2274548265 hex=3c783e68693c2f783e")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.bad-lead")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.bare-cont")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.nul")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.over-max")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.overlong")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.surrogate")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.trunc4")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.truncated")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.utf8-2byte")) "value:len=366 crc=2909514300 fnv=2990107702 hex=ffd8ffe000104a46494600010100000100010000ffe10024687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f00636166c3a9ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.utf8-3byte")) "value:len=364 crc=74522576 fnv=1248601754 hex=ffd8ffe000104a46494600010100000100010000ffe10022687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f00e282acffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.utf8-4byte")) "value:len=365 crc=4261849719 fnv=882177346 hex=ffd8ffe000104a46494600010100000100010000ffe10023687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f00f09f9880ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.gray.8x8.q25")) "value:len=178 crc=3104928128 fnv=500758358 hex=ffd8ffe000104a46494600010100000100010000ffdb0043002016181c1814201c1a1c24222026305034302c2c3062464a3a5074667a787266706e8090b89c8088ae8a6e70a0daa2aebec4ced0ce7c9ae2f2e0c8f0b8cacec6ffc0000b080008000801011100ffc40014000100000000000000000000000000000005ffc4001c1000020105010000000000000000000000010221001112317191ffda0008010100003f003c333925dad9491c1e40d57fffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.illegal-ac-size11")) "error:jpeg: illegal or duplicate Huffman symbol")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.valid-ac-size1")) "value:bits=0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 hv=1 codes=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 lens=0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.valid-ac-size10")) "value:bits=0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 hv=10 codes=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 lens=0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.valid-dc-11")) "value:bits=0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 hv=11 codes=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 lens=0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.huff.valid-mixed")) "value:bits=0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0 hv=0,1 codes=0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 lens=1,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.par.64x64")) "value:len=2166 crc=4294778049 fnv=1132032625 hex=ffd8ffe000104a46494600010100000100010000ffdb0043000604040504040605050506060607090e0909080809120d0d0a0e1512161615121414171a211c17181f1914141d271d1f2223252525161c292c28242b21242524ffc0000b080040004001011100ffc4001b00010101000301010000000000000000000605070304080102ffc40031100002010303030303030305010000000001020304051112132100063122415114326107237115819117244262b1e1ffda0008010100003f00c9e8564a8b6d35be5a992a9142edd23499850ab4857f6d881c6ec9f9f5bf8cb66c505a54a428d2531656320762b9c03a4316e463ed6f7ff07ab56fb488849288549460546a5c30d032a73ea3ceae39c73f1d5da2a082139cd2b23a068cc5809905b85041e7569fe405ce3a49414d4827865094b1b226658c0cb96e57e3232093e78f7f3d22a4b541575714b1471040e0491050060e78209c10093cfbb780478bf436881a15665830a5575f0b8191e437c11e7247c0e3239a3bdd9562a81353cf153c352946f34d03c71c934b2ed2aa023531dc74fdd55287732ae74b05f385b2d8b00d9ac31b15c2eb452006c670dc64f81c7838f7207486d76f58d518caed1032e968d3504f57fd47248e7391f77e706bd053260cd51189d6370817672993e0818048f4e71c7bfce3a5969b553a55091d646330542a4305249750082bf040c63c7233e0dda2b744b53884cd14522b69122e002de0e31ec5587c8c0e7dbaad571416d9965a8d74f474e86aeaab242163a7541e1c9c373a8b6a5042846c95c8d59f7ea377847dadd837e8ef97186e353553a51cd6b86759278e3a9831b2ae9026c951b8e8f2a3975887397c267d77fd4afa5eefa4a9bc47729aaa43526a614aa82db2d353eaa71aa49296642f58d0d23078a578f1218d56301555af5b2de29a388cd4dbeac15750196e49e4ff0038f039e723c0e94dbe880cacb4f244e927df28421f2dc960a7f18fc9d3e7ab76ba041b94cb134b106cfa469dd73860b919e4003041ff00e57482df6cad0973a9a2a3134894d4eb3d422ee4ec5b0832705db9f48e4e93c60e0cdef6ee5b102629afb4346b4773a7a3bb4753719a8e6823990326d490e1c1276d8785d2b2862b872b9afea377ef6eddfb8ebec95fde355434377a37a3ab6a3b6ee0a25405e9c89769259a2995c37a59d42b4ca0b2ccb2c623bbfbaed5dc53d7351a76fba471adb29a5ad82669da9e9ccc23961411ecc0b2c6c2331a8c0902c8123c6b4115145595953572d4a564f59512bcb24d3ccac6591892cd82724e751e73f3cf83ea8b558f6847138fd99146d40c021c7b7b13f38fe7cf27a4164b6cc15b762495c34a806ae00d5eac91c01c81edc2ff006ebe5d6f14bdb16aaea8aca52f4947b13b26a4811848da0289a6748b3e9e575e7e46a619cfbbcff54adb70b2d3f715ae1adb454534373a19cdca86749455a88c0a390d39578e471a9d5b7342e8c9469114c59d77077658fba3b0292d972eecaeafac92f46b2a8d1da82c4c36a50d2c51965422496551cb424fde62590c8d210b9515929ea6b22b199ab3fa847242f1d750fd3adbd37164ff006dfbf2b6ac214e4e74360ead4cc3f34f6799628bea576620cba54cbf6692174f1f9278183e8f723a43496caa5a2712c044650cc4a16f6f2a783ce73e7c6067e07a7678a0edf82dd03b9916bdd692311c5ab492ace18aebcb0f27d01b4f2e708aec0cddfbc6cf1c9051774ddeb2cf6c961a259cd3d76d2455d309df665c2a55c1a94ac8247db52b1e1b400cb2635dc9faad4bdc76ea7a07fea36ea4aea96a8b9c165b820dba591c48e8c891ed4a4c73ca321a26d474cc8ed12bbe746d36ca85a536f8eba9e58d07d4c951a6552f9c6a565d04024b831b03a55412eda8e9ecd35055d4bc4a42469970fb9190b1e0ae7924f92739c6579e78e92d2d9244869845534bc4ad878a3c95cab73f71e7ce71e383edcdaa6eddaaa8a7a731e914eaf86ca3315527193ce09192085fe3db8451594ccafa41851938768f401e42fbfb63c8fc02a793d74bbc26edbb3f7f0a7bed1f6fc52d0fd7bd1dd692b6a6530546f3cd024ab4f51bb1159a463249b792cec888a89b9d67fdf3df1fea44f1d7d640a970c0dead123b3a618fecc404bb661e72a446ac3c31721de48eb4504b968b5a95893ea215894a0914690da8c8c5f500acd9006a660aaa304d9b3590a48bb6f36e4b1a6a65ce382da41e38fb401c719e90dbac51c5324a6659123d64091557d400d5c1f9241c60807a4145682b046299e41ea3a576d4ff00c09c93ec065739cff27802f4761d91861328c098c66350da485c0c91ecc4fb923fcf48e9ed52cc1a769986b051a38d147073a7db564e9539c671e318ebccf5b2cfddd7eacbe54348ed719054332951a7239d5b31a23498c64e850c4924124f5dea5b12a1c54c5329c96cb4b877e48196079e4f8cf9f72395bd43639a6965531ee2a319142bb8d6ac3ed1c83c1fc6413fe6d50d904534b4fa212bb61492ece4024924fb03c7fef1cf4868ec0d34cfb5233008d9924958b315c6904f193c127f18c8e0f4869ac14e6b2081a693e9d0fad5e465f2ad8c1e028e4fe0f1c9ce02582c0ef32bc6403958c624f50390be48cb123041e383e4755929ed745246649c8a9982ec411a33c8c032216c6492abbb1ea24154e093804f5e5db4d969e1863678e2d3b415a427774b739279c0f2413edcf231d5db5d9e861751253c4d2962356174904b679ce00e7db1c73efca2b7da29564c14858c6432aa682c090327d2338f48c9f4f39f24e3a416fb1d02bc6eff004c8aea24c08c9dee1811907f27f3c8fef7add4143245142e621185393baac0312a7c0009e09181cf247039eaf486dd4149f54e8f24308dd95618cc9270a5802143139cf031ab2381ec39af75b6db7dbaaa195c534f14a29d2a1e8a69d04e535a29500348ac480029019d8460eb207403bcff00546fddbd7fa1a3b649041417465845eee145f4f6fa756799e3786a504aaef2c6607d6c1a3429a993d52247ffd9")
+    ((and (equal name "jpeg_enc_fix") (equal label "jpeg.rgb.32x24.dri1-y444")) "value:len=964 crc=678145911 fnv=2133020161 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080018002003011100021101031101ffdd00040001ffc400160001010100000000000000000000000000060405ffc4002710000202010304020105000000000000000102031104051221001331412271612351c1d1e1ffc40017010101010100000000000000000000000004050603ffc4002f11010001020404040407010000000000000111022100031231044151f005223261138191a114334271b1d1e1f1ffda000c03010002110311003f0006904ba830972a532c92b771f73ef0a4db13e7cee663f6c7f3d74a3272e8fcba4a4e51368e57df91cec5dc72af3eaf30db532c412f58dbf6b58db1ffd0378da444a8bb9621576a40342cfa3eaabf9e97974d94c1daff004a77dfbe3fffd19f034c8a3f9308a325c02c40f14a071eab93d38d31d704f882697bff00b18fffd2dac3d3227276c7156db076d0526fc5fefc754b4b453a8262f1d7eb6faa7cb13750b7ee31ffd3974ec01db50015408392ad40503d3a8a0d93fdc05a94f77bef963fffd4d1c1d24c51976829431b147c7279f22f8eaa6aa496a602f3cbebd3bd8c4d6bd762eff7f7c7ffd551145162492c8c112351bd9c80814017fd5dd748e338efc325102c2c3503ce20dd948b75206f138cbaaab179600f78ee31ffd665249db4c8edb442551db2a06e2b21029796f24b0a04add8a3cd8ce711e31c6665597aa90259d30cdbd5a8d4c7aaf482134ccca1f86c8a7568a8637e65af2edd07aedb72c7ffd74d8b86063c74823354cce40db5f9fbaf5feaf89e2b2b2969d5a54635797aed22373dec955c8992cb53077f2efafb7fffd0651f6e19228da4449e676ed46080ce392d5ec900faf1e7ea178a78a66d6d6e5572452825e92aa4d92962a65bb540282be91e5f0f53435524d26ede0bc13cb97495fbff00ffd1dcd4752ccd1e2ece61c6413b11fa92c949b849643a2a9200110f88b17c9161bac6e4f0f4716eaf3312b72ef96f0ac2de6566249f494b80f0fc9e219ca1b7b53cb4ee54bbf9b763a584c7ffd29f2754ca9a4c8cc96454d45e40aeb0dbaa469b55563237000b33b93740c618104026670dc065d05397413407f32b3b5c00e4c30f436b93c065e569cb697e191bef356ed459b114edb548da63ffd9")
+    ((and (equal name "media_meta_fix") (equal label "meta.cap.input-exact")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.cap.input-under")) "error:meta: input exceeds max-input-bytes")
+    ((and (equal name "media_meta_fix") (equal label "meta.cap.work-1n")) "error:meta: work budget exceeded")
+    ((and (equal name "media_meta_fix") (equal label "meta.cap.work-exact")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.cap.work-under")) "error:meta: work budget exceeded")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.icc-seq-above")) "error:meta: invalid JPEG ICC sequence or count")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.exif-max-ok")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.exif-min-ok")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.exif-neg")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.icc-max-ok")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.icc-min-ok")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.icc-neg")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.in-max-ok")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.in-min")) "error:meta: input exceeds max-input-bytes")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.in-zero")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.mem-max-ok")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.mem-min-ok")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.mem-neg2")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.out-max-ok")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.out-min-ok")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.out-zero")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.work-zero")) "error:meta: work budget exceeded")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.xmp-max-ok")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.xmp-min-ok")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.limits.xmp-neg")) "error:meta: invalid MetaLimits")
+    ((and (equal name "media_meta_fix") (equal label "meta.png.bad-sig")) "error:meta: unsupported image format")
+    ((and (equal name "media_meta_fix") (equal label "meta.png.sig-only")) "error:meta: missing PNG IHDR or IEND")
+    ((and (equal name "media_meta_fix") (equal label "meta.webp.riff11")) "error:meta: invalid WebP RIFF size")
+    ((and (equal name "media_meta_fix") (equal label "meta.webp.riff12")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.bad2")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.bad3a")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.bad3b")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.bad4")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.e0-low")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.f0-low")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.lead193")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.overlong3")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.overlong4")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.seg-exact")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.seg-over")) "error:meta: truncated JPEG segment")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.seg-len1")) "error:meta: truncated JPEG segment")
+    ((and (equal name "media_meta_fix") (equal label "meta.jpeg.seg-len2")) "value:icc=absent exif=absent xmp=absent")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.c0-2")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.c0-3")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.c0-4")) "error:meta: invalid XMP UTF-8")
+    ((and (equal name "media_meta_fix") (equal label "meta.xmp.utf8-edges")) "value:len=377 crc=619687490 fnv=771134107 hex=ffd8ffe000104a46494600010100000100010000ffe1002f687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f00c280f48fbfbfe0a080f0908080ed9fbfffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    (t "")))
+
+;; Search lines of `ls` for the prefix.
+(def- row-value-walk ((ls (list str)) (prefix str)) -> str
+  (if (null ls) ""
+    (let ((line (car ls)))
+      (if (s/starts-with line prefix) (sub line (len prefix) (len line))
+        (row-value-walk (cdr ls) prefix)))))
+
+;; Value of row `label` in `out`, the text after its first `=`, or "" when absent.
+(def- row-value ((out str) (label str)) -> str
+  (let* ((ls (s/split-str out "\n")) (prefix (cat label "=")))
+    (row-value-walk ls prefix)))
+
+;; True when every expected row of `name` matches its printed value, with the exact count and label set.
+(def- row-ok? ((out str) (name str)) -> bool !io
+  (and (known-lines? out (lines-of (programs) name)) (labels-once? out name) (row-ok-labels out name (labels-of name))))
+
+;; Check rows from `labels` one by one.
+(def- row-ok-labels ((out str) (name str) (labels (list str))) -> bool !io
+  (if (null labels) t
+    (let* ((label (car labels)) (got (row-value out label)) (want (expected-of name label)))
+      (if (equal got want) (row-ok-labels out name (cdr labels))
+        (progn (print (cat "    wrong " label ": got " (str got) " but expected " (str want))) nil)))))
+
+;; First value of a transcript with one digit changed.
+(def- changed-value ((out str)) -> str
+  (let ((eq (string-find out "=" 0)))
+    (if (fx< eq 0) out (cat (sub out 0 (fx+ eq 1)) "X" (sub out (fx+ eq 2) (len out))))))
+
+;; Transcript without its first row.
+(def- dropped-row ((out str)) -> str
+  (let ((eol (string-find out "\n" 0)))
+    (if (fx< eol 0) out (sub out (fx+ eol 1) (len out)))))
+
+;; Transcript with one extra row before `complete`.
+(def- extra-row ((out str)) -> str
+  (let ((end "\ncomplete\n") (n (len out)))
+    (if (and (fx>= n 9) (equal (sub out (fx- n 9) n) end))
+      (cat (sub out 0 (fx- n 9)) "\nextra=1" end)
+      (cat out "extra=1\n"))))
+
+;; Negative self-tests on the real row checker: the reference itself must pass, and a changed value,
+;; a dropped row, and an extra row must each be refused. A crash or empty output never passes.
+(def- self-tests ((st (list i64)) (name str) (out str)) -> (list i64) !io
+  (let* ((s0 (tally3-check st (cat name " reference itself is valid") (row-ok? out name)))
+         (s1 (tally3-check s0 (cat name " refuses a changed row value") (not (row-ok? (changed-value out) name))))
+         (s2 (tally3-check s1 (cat name " refuses a dropped row") (not (row-ok? (dropped-row out) name))))
+         (s3 (tally3-check s2 (cat name " refuses an extra row") (not (row-ok? (extra-row out) name)))))
+    s3))
+
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 120 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; Tampering controls on one output: changed copies and one byte more must be refused.
+(def- check-changed ((st (list i64)) (b h/Build) (out str)) -> (list i64) !io
+  (tally3-check st (cat (h/label b) " is refused when its output is changed")
+    (and (h/tampering-refused? out) (not (h/same? out (cat out "x"))))))
+
+;; Keep the complete outputs of the Linux -O1 programs, whose checks have all passed, by title. Only a
+;; fully passing output becomes the reference; a crash, empty, or failing output is never stored.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (out (clean-output b (car rs)))
+           (ok (row-ok? out (h/title b)))
+           (s1 (tally3-check st (cat (h/label b) " gives the known answers and all of its lines") ok))
+           (st2 (self-tests (check-changed s1 b out) (h/title b) out)))
+      (references st2 (cdr bs) (cdr rs) (if ok (put refs (h/title b) out) refs)))))
+
+;; Every other build must print the bytes of its reference. A missing reference fails; no fallback value is compared.
+(def- compare-one ((st (list i64)) (b h/Build) (out str) (refs (map str str))) -> (list i64) !io
+  (let ((key (h/title b)))
+    (if (has refs key)
+      (let* ((want (get refs key)) (s1 (tally3-check st (cat (h/label b) " prints the same bytes") (h/same? want out)))
+             (s2 (tally3-check s1 (cat (h/label b) " checks every label once") (row-ok? out key))))
+        (check-changed s2 b out))
+      (tally3-check st (cat (h/label b) " has its Linux -O1 reference") nil))))
+
+;; Print the bytes of each build against its reference.
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st (comparisons (compare-one st (car bs) (clean-output (car bs) (car rs)) refs) (cdr bs) (cdr rs) refs)))
+
+;; Link, verify the exact DLL allowlist, and run the Windows programs under Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (comparisons linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compile all 8 builds through the shared ALIEN_MT_JOBS compiler pool.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (names-of (programs))) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins))) (fix "tests/multi_target/fixtures/win64_jpeg_enc_media_meta_parity")
+         (built (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (native (comparisons (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Fail closed on --no-skip and refuse a caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_jpeg_enc_media_meta_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_jpeg_enc_media_meta_parity: unset WINEPREFIX for private Wine cleanup") 1)))
