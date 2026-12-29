@@ -221,6 +221,7 @@
     "win64_touch_am_core_leaf_parity_test.aln"
     "win64_media_core_leaf_s_parity_test.aln"
     "win64_subresource_glyph_atlas_parity_test.aln"
+    "win64_aes_ct_hpke_parity_test.aln"
 ))
 
 ;; First name that `xs` has twice, or nil. Such a suite would run twice.

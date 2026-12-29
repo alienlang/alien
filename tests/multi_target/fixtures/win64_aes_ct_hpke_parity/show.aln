@@ -1,0 +1,53 @@
+;;; Checked transcript lines and byte helpers for the bitsliced AES and HPKE parity fixtures.
+;;; A program can print a case only through `check`, which prints the value the library computed, never a constant.
+;;; A wrong case does not stop the program: `finish` prints every line and then fails, so each fault shows under its name.
+
+(module show
+  (import result :as res)
+  (import str :as s)
+  (export check raw hex sum pat words outcome attempt tried finish)
+
+  ;; One case: the computed text beside its name when it equals the independent answer, else a line that starts with WRONG.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name "=" got "\n") (cat "WRONG " name ": got " got ", want " want "\n")))
+
+  ;; Bytes of a hex literal. A malformed literal is an error of the fixture.
+  (def raw ((text str)) -> str
+    (let ((b (s/hex-to-bytes text)))
+      (if (and (stringp b) (fx= (fx* (len b) 2) (len text))) b (error "invalid fixture hex"))))
+
+  ;; Lowercase hex of bytes, or `empty`, which is how several functions refuse their input.
+  (def hex ((b str)) -> str (if (equal b "") "empty" (s/bytes-to-hex b)))
+
+  ;; Length and SHA-256 of bytes too long to print.
+  (def sum ((b str)) -> str (cat (str (len b)) ":" (hex (sha256 b))))
+
+  ;; Append the bytes i to n of the pattern i mod 251.
+  (def- pat-from ((b !strbuf) (i i64) (n i64)) -> str
+    (if (fx>= i n) (strbuf-to-str b) (pat-from (strbuf-push-byte! b (fxmod i 251)) (fx+ i 1) n)))
+
+  ;; n bytes of the pattern i mod 251.
+  (def pat ((n i64)) -> str (pat-from (strbuf-new n) 0 n))
+
+  ;; Text of the words i and later.
+  (def- words-from ((v i64-vec) (i i64)) -> str
+    (if (fx>= i (len v)) "" (cat (if (fx= i 0) "" " ") (str (i64-vec-ref v i)) (words-from v (fx+ i 1)))))
+
+  ;; Number of words, then the words.
+  (def words ((v i64-vec)) -> str (cat (str (len v)) "[" (words-from v 0) "]"))
+
+  ;; Bytes or the exact error text of a result.
+  (def outcome ((r (res/Result str str))) -> str (match r ((res/Ok b) (cat "ok " (hex b))) ((res/Err e) (cat "err " e))))
+
+  ;; Text that f returns, or the text of the error that it raises.
+  (def attempt ((f (fn () str))) -> str !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (cat "raised " (s/rstrip-nl (str (at r 1)))))))
+
+  ;; Hex of the bytes that f returns, or the text of the error that it raises.
+  (def tried ((f (fn () str))) -> str !try (attempt (lambda () -> str (cat "ok " (hex (funcall f))))))
+
+  ;; Print every case and a last line that shows that nothing is missing. The exit code is 1 when a case is wrong.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases)
+      (if (fx>= (string-find (cat "\n" cases) "\nWRONG " 0) 0) (progn (print-err "a case is wrong") 1)
+        (progn (write-stdout "complete\n") 0)))))
