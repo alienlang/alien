@@ -1462,6 +1462,93 @@
         (lane-sync -107 t refuse-only) (async -107 nil refuse-only) (async -107 t abort-this-group)
         (trusted-submit -107 nil refuse-only) (teardown -107 t refuse-only) (teardown -600 nil keep)
         (teardown -600 t abort-this-group) (teardown -601 t abort-this-group))))))
+;; Rank zero's session after its group is told that it has w ranks.
+(def- resized ((w int)) -> map
+  (let ((st (rank-state (fixture 2) 0))) (fx/put-group st 0 (put (fx/group st 0) 'world w))))
+;; An accepted endpoint reaches the adapter once, with its operands unchanged.
+(def- reached ((tag str) (st map) (op sym) (args vec) (tally int)) -> int
+  (let* ((x (fx/fx-call! (make-Mock t) st op args)) (trace (get (get (fx/step-state x) 'cookie) 'trace)))
+    (check tally tag (and (= (fx/step-rc x) 0) (= (step-ops x op) 1) (equal (car (reverse trace)) (vec op args))))))
+;; World 256 reaches NCCL and sizes its staging area; world 257 has no effect at all.
+(def- world-limits ((tally int)) -> int
+  (let* ((st (rank-state (fixture 2) 0)) (m (make-Mock t)) (q (request 1 0 8 0 1 0)) (wide (resized 257))
+         (ar (vec (src 0) (dst 0) 8 0 0 (comm) (stream 0 0) 256 0)) (x (fx/prepare! m (resized 256) 0))
+         (tally (reached "limits/collective/world-256" st 'nccl-allreduce ar tally))
+         (tally (bounds-refused "limits/collective/world-257" m st 'nccl-allreduce (vec-set ar 7 257) tally))
+         (tally (check tally "limits/group/world-256-staging" (and (= (fx/step-rc x) 0)
+                   (= (get (fx/group (fx/step-state x) 0) 'dbytes) 164480)))))
+    (refused tally "limits/group/world-257" (fx/submit! m wide 0 q) wide -100)))
+;; Staging holds one block of 640 bytes to send and one per rank, for at least eight ranks.
+(def- staging-bytes ((w int) (bytes int) (tally int)) -> int
+  (let ((x (fx/prepare! (make-Mock t) (resized w) 0)))
+    (check tally (cat "limits/staging/world-" (str w)) (and (= (fx/step-rc x) 0)
+      (= (get (fx/group (fx/step-state x) 0) 'dbytes) bytes)))))
+;; A valid request without a trust budget returns -110, an invalid one returns -100, and neither calls the adapter.
+(def- admission ((tag str) (seq int) (n int) (rc int) (tally int)) -> int
+  (let ((st (rank-state (fixture 2) 0)) (q (fx/make-Request 1 seq n 9 0 1000000 2000000 1 101)))
+    (refused tally tag (fx/trusted-submit! (make-Mock t) st 0 q nil) st rc)))
+;; Rank one dispatches a zero-padded sequence of 21 digits against a waiting peer. The round completes and returns the
+;; output handle.
+(def- padded-sequence ((token str) (value int) (tally int)) -> int
+  (let* ((x (inputs (warmed 2 1 0 8 0) 1 0 8 0 2 0 (vec))) (world (at x 0)) (m (make-Mock t))
+         (tag (cat "limits/token/" (str (len token)) "-digits"))
+         (p (fx/submit! m (rank-state world 0) 0 (at (at x 1) 0))) (world (save world 0 p))
+         (y (fx/dispatch! m (rank-state world 1) 0 "ALLREDUCE"
+              (list token "8" "0" "0" (str (src 1)) (str (dst 1)) "2" "102")))
+         (tally (check tally tag (and (= (fx/step-rc y) 0) (= (fx/step-value y) value))))
+         (world (save world 1 y)) (z (fx/complete! m (rank-state world 0) (fx/step-value p)))
+         (tally (check tally (cat tag "/peer") (= (fx/step-rc z) 0))) (world (save world 0 z)))
+    (result-ranks world 1 0 8 0 0 tally tag)))
+;; Two ranks that agreed on 256 bytes reduce n words. The payload rides the exchange only when it fits.
+(def- inline-fit ((n int) (rides bool) (cap int) (tally int)) -> int
+  (let* ((x (inputs (warmed 2 1 0 64 0) 1 0 n 0 2 0 (vec))) (world (round (at x 0) (at x 1)))
+         (tag (cat "limits/inline/words-" (str n))) (tally (rank-codes world 0 nil 0 tally tag))
+         (tally (check tally tag (and (equal (at (fx/step-value (at (at world 3) 1)) 0) rides)
+                   (= (get (fx/group (rank-state world 1) 0) 'cap) cap)))))
+    (if rides (result-ranks world 1 0 n 0 0 tally tag) (unchanged-ranks world (* 4 n) 0 tally tag))))
+;; One launch block stages 256 words.
+(def- stage-blocks ((n int) (blocks int) (tally int)) -> int
+  (let* ((cfg (put (tcfg) 'inline 1280)) (world (set-config (set-config (fixture 2) 0 cfg) 1 cfg))
+         (x (inputs (prepare-world world 0) 1 0 n 0 1 0 (vec))) (st (rank-state (round (at x 0) (at x 1)) 0))
+         (st (put st 'cookie (put (get st 'cookie) 'trace nil))) (p (fx/submit! (make-Mock t) st 0 (at (at x 1) 0)))
+         (launches (filter-launches (get (get (fx/step-state p) 'cookie) 'trace) nil)))
+    (check tally (cat "limits/stage-blocks/words-" (str n)) (and (= (fx/step-rc p) 0) (fx/pending-inline (fx/step-value p))
+      (= (at (car launches) 1) blocks)))))
+;; Arguments of every kernel launch, oldest first.
+(def- filter-launches ((trace list) (acc list)) -> list
+  (cond ((null trace) (reverse acc))
+    ((eq (at (car trace) 0) 'launch) (filter-launches (cdr trace) (cons (at (car trace) 1) acc)))
+    (t (filter-launches (cdr trace) acc))))
+;; The verdict of w ranks that all sent the same record.
+(def- agreed ((w int) (cfg map)) -> vec
+  (let ((pf (a/record 0 1 1 8 0 0)))
+    (a/verify (agreed-headers pf cfg w 0 nil) (hdr-config pf 0 0 0 (tg) cfg) w 0 t)))
+;; Headers of ranks r to w - 1.
+(def- agreed-headers ((pf str) (cfg map) (w int) (r int) (acc list)) -> str
+  (if (= r w) (bytes-concat (reverse acc))
+    (agreed-headers pf cfg w (+ r 1) (cons (hdr-config pf r 0 0 (tg) cfg) acc))))
+;; Trust budget that one rank gets for its own request of n bytes.
+(def- granted-trust ((n int)) -> int (get (at (agreed 1 (put (tcfg) 'trust n)) 2) 'trust))
+;; Trust budget that a session reads from the environment.
+(def- env-trust ((text str)) -> int
+  (let* ((f (fixture 2)) (c (put (at f 1) 'env (map "ALIEN_ML_DIST_TRUSTED_BYTES" text)))
+         (st (put (bind-state (at (at f 0) 0) c 0) 'cfg nil)) (x (fx/prepare! (make-Mock t) st 0)))
+    (if (= (fx/step-rc x) 0) (get (get (fx/step-state x) 'cfg) 'trust) (- 0 1))))
+;; Both ends of the world, request, token, payload and negotiation limits.
+(def- limit-cases ((tally int)) -> int
+  (let* ((v (agreed 256 (tcfg)))
+         (tally (check tally "limits/verify/world-256" (and (= (at v 0) 0) (= (len (at v 3)) 256)
+                   (= (get (at v 2) 'inline) 512))))
+         (tally (check tally "limits/verify/world-257" (equal (agreed 257 (tcfg)) (vec 1 -1 nil (vec) nil))))
+         (tally (check tally "limits/trust/1-gib" (= (granted-trust 1073741824) 1073741824)))
+         (tally (check tally "limits/trust/environment-1-gib" (= (env-trust "1073741824") 1073741824)))
+         (tally (check tally "limits/trust/environment-over-1-gib" (= (env-trust "1073741825") 1073741824))))
+    (->> tally (world-limits) (staging-bytes 8 5760) (staging-bytes 9 6400)
+      (admission "limits/count/max" 1 9223372036854775807 -110) (admission "limits/count/over" 1 9223372036854775808 -100)
+      (admission "limits/sequence/max" 9223372036854775807 8 -110) (admission "limits/sequence/over" 9223372036854775808 8 -100)
+      (admission "limits/sequence/min" -9223372036854775808 8 -110) (admission "limits/sequence/under" -9223372036854775809 8 -100)
+      (padded-sequence "000000000000000000002" 102)
+      (inline-fit 64 t 256) (inline-fit 65 nil 512) (stage-blocks 256 1) (stage-blocks 257 2))))
 ;; The suite count is printed identically in alien-run and every native ELF optimization mode.
 (def xa-cli-main () -> i64 !io
   (let* ((tally (review-cases (round-four (compute-waits-on-lane 0)))) (tally (refused tally "poison precedes closed"
@@ -1482,7 +1569,8 @@
          (tally (teardown-case tally)) (tally (injection-case tally)) (tally (strict-negative-case tally))
          (tally (extended-cases tally)) (tally (pre-driver-cases tally)) (tally (closed-cases tally))
          (tally (teardown-pending-cases tally)) (tally (uneven-case tally)) (tally (lane-reset-case tally))
-         (tally (upper-limit-case tally)) (tally (odd-cases tally)) (tally (float-special-cases tally)))
+         (tally (upper-limit-case tally)) (tally (odd-cases tally)) (tally (float-special-cases tally))
+         (tally (limit-cases tally)))
     (if (< tally 150) (error "ASSERTION_FAILED: minimum-runtime-check-count") nil)
     (print (cat "DIST_FAST_EXCHANGE_PASS checks=" (str tally)))
     0))
