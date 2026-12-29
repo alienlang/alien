@@ -2,6 +2,37 @@
 (module web_sdk_recovery_queue
   (export queue-open-probe-js)
 
+  ;; Run for-await loops over a fake Worker or port: a failure ends streams as trapped, close and dispose as closed,
+  ;; and a dead Worker is sent nothing more.
+  (def- stream-end-js () -> str
+    (cat
+      "{ let last; const tick = () => new Promise((r) => setTimeout(r)), mk = (bus) => {\n"
+      "  const w = { sent: [], terminate() {}, postMessage({ id, cmd }) { w.sent.push(cmd);\n"
+      "    const result = { dbId: 'd', subscriptionId: 7n };\n"
+      "    queueMicrotask(() => w.onmessage({ data: { id, ok: true, result } })); } };\n"
+      "  if (bus) w.addEventListener = (type, f) => { w['on' + type] = f; }; return w; };\n"
+      "const env = { isSecureContext: true, FileSystemSyncAccessHandle: 1, WebAssembly,\n"
+      "  Worker: function () { return (last = mk(true)); },\n"
+      "  navigator: { storage: { getDirectory() {} }, locks: { request() {} } } };\n"
+      "const loop = async (db, stop) => { const out = []; try { for await (const e of db.subscribe({})) {\n"
+      "  out.push(e.type, e.reason); if (stop) break; } } catch (e) { out.push('threw', e.code); }\n"
+      "  return out.join(':'); };\n"
+      "const own = { dedicatedWorker: true }, fail = (type) => (db, w) => w['on' + type]({ type });\n"
+      "for (const [name, o, act, why] of [\n"
+      "  ['messageerror', own, fail('messageerror'), 'trapped'], ['error', own, fail('error'), 'trapped'],\n"
+      "  ['shared error', {}, fail('error'), 'trapped'], ['port error', { port: mk() }, fail('error'), 'trapped'],\n"
+      "  ['port messageerror', { port: mk() }, fail('messageerror'), 'trapped'],\n"
+      "  ['error, then close', own, async (db, w) => { w.onerror({}); await err(db.close()); }, 'trapped'],\n"
+      "  ['close', own, (db) => db.close(), 'closed'],\n"
+      "  ['close, then error', own, async (db, w) => { await db.close(); w.onerror({}); }, 'closed'],\n"
+      "  ['shared dispose', {}, () => AlienDBMobile.disposeSharedWorker(), 'closed']]) {\n"
+      "  const db = await AlienDBMobile.open({ env, ...o }), w = o.port ?? last, runs = [loop(db, true), loop(db)];\n"
+      "  await tick(); runs.push(loop(db, true)); await act(db, w);\n"
+      "  const n = w.sent.length, got = await Promise.all(runs); got.push(await loop(db, true)); await tick();\n"
+      "  const want = Array(4).fill('closed:' + why).join();\n"
+      "  chk(got.join() === want && w.sent.length === n && !w.sent.includes('unsubscribe'),\n"
+      "    `${name} ends open, opening and later streams as ${why} (${got}; ${w.sent})`); } }\n"))
+
   ;; Drive subscribe() on a stub transport (deep backlog, polluted prototype) and lifecycle ops over bad log sizes.
   (def queue-open-probe-js () -> str
     (cat
@@ -25,6 +56,12 @@
       "} finally { for (const k of Object.keys(hostile)) delete Object.prototype[k]; }\n"
       "chk(got.join() === 'a,b,closed,gone,true,true,true,true' && calls.slice(-2).join() ===\n"
       "  'unsubscribe:7,close:undefined', `subscribe ignores Object.prototype pollution (${got}; ${calls})`);\n"
+      "it = db.subscribe({})[Symbol.asyncIterator](); await new Promise((r) => setTimeout(r));\n"
+      "obs.end('closed'); tp.call = async () => { throw new Error('terminated'); };\n"
+      "const told = (await it.next()).value.type;\n"
+      "const quiet = await it.return().then((r) => r.done, (e) => e.message);\n"
+      "chk(told === 'closed' && quiet === true,\n"
+      "  `a loop may stop at the closed event (${told}, ${quiet})`);\n"
       "const absent = { kind: 'absent' }, state = (log1Stat) => C.inspectEditionWasm('00000000000000ab', 'db', 1, 1,\n"
       "  { destRv: absent, creRv: absent, stbRv: absent, slot0Rv: absent, slot1Rv: absent, log1Stat,\n"
       "    filesLv: { kind: 'ok', files: [] } }).stateId;\n"
@@ -66,4 +103,5 @@
       "  try { for (const o of [{ env }, { env, port: mk() }]) {\n"
       "    const a = await AlienDBMobile.open(o), b = o.port ? a : await AlienDBMobile.open(o); await a.close();\n"
       "    await b.flush(); chk(stops === 0, `${key} pollution: close() keeps a borrowed worker or port`); } }\n"
-      "  finally { delete Object.prototype[key]; AlienDBMobile.disposeSharedWorker(); } }}\n")))
+      "  finally { delete Object.prototype[key]; AlienDBMobile.disposeSharedWorker(); } }}\n"
+      (stream-end-js))))

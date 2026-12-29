@@ -35,6 +35,15 @@ func nativeBuffers() async throws {
   need(pass.outEnvelope == output && pass.kind == 6 && pass.clockSkew && sent.0 == Data(\"pq\".utf8) && sent.1 == [3, 4], \"syncPassSealed: \\(pass), \\(sent)\")
   await checkStatus(\"syncPassSealed\") { _ = try await db.syncPassSealed(peerId: \"pq\", passId: 3, budgetRoundTrips: 4) }
   await needError(.badArg, \"role 2\") { _ = try await db.syncStepSealed(role: 2, peerId: \"p\", inSealedEnvelope: input) }
+  // A C string ends at NUL, so the core would take another peer for this one.
+  let last = coreRequest()
+  for peer in rows(\"cut peer\", [\"pq\\0r\", \"\\0\", \"pq\\0\"]) {
+    await needError(.badArg, \"syncPassSealed for a peer with NUL\") {
+      _ = try await db.syncPassSealed(peerId: peer, passId: 5) }
+    await needError(.badArg, \"syncStepSealed for a peer with NUL\") {
+      _ = try await db.syncStepSealed(role: 1, peerId: peer, inSealedEnvelope: input) }
+  }
+  need(coreRequest() == last, \"a peer with NUL reached the core: \\(coreRequest())\")
   // The size of a request is checked before the key, and the key before the core sees either.
   let short = SealConfig(dbId: Data([1]), dekAtRest: bytes(50)), noGroup = SealConfig(dbId: bytes(1), dekAtRest: bytes(50), dekSync: bytes(100))
   for (seal, request, want) in rows(\"bad key\", [(short, Data(), .requestTooLarge(0)), (short, input, .wrongKey), (noGroup, input, .wrongKey),

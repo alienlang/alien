@@ -45,7 +45,7 @@ class AsyncEventQueue {
     return {
       next: () => (s._buf.h < s._buf.a.length ? Promise.resolve({ value: takeHead(s._buf), done: false })
         : s._ended ? Promise.resolve({ value: undefined, done: true }) : new Promise((r) => s._wait.a.push(r))),
-      async return() { s.end(); if (s._onCancel) await s._onCancel(); return { value: undefined, done: true }; },
+      async return() { if (!s._ended) { s.end(); await s._onCancel(); } return { value: undefined, done: true }; },
     };
   }
 }
@@ -69,19 +69,18 @@ class WorkerTransport {
       this._bindPort(this._port);
     }
   }
-  get terminated() { return this._terminated; }
-  _fail(err) {
+  _fail(err, reason = 'trapped') {
     if (this._terminated) return;
-    this._terminated = true;
+    this._terminated = reason;
     if (sharedWorkerState?.transport === this) sharedWorkerState = null;
     if (this._worker) {
       try { if (typeof this._worker.terminate === 'function') this._worker.terminate(); } catch {}
       this._worker = this._port = null;
     }
     for (const p of this._pending.values()) p.reject(err); this._pending.clear();
-    for (const s of this._streams.values()) { try { s.end('closed'); } catch {} } this._streams.clear();
+    for (const s of this._streams.values()) { try { s.end(reason); } catch {} } this._streams.clear();
   }
-  terminate() { this._fail(dbErr('handle-poisoned', 'transport terminated')); }
+  terminate() { this._fail(dbErr('handle-poisoned', 'transport terminated'), 'closed'); }
   async ensureCapabilities() {
     if (!this._capabilitiesChecked) { await this.call('checkCapabilities', {}); this._capabilitiesChecked = true; }
   }
@@ -145,7 +144,7 @@ function getTransport(options = {}) {
   const share = !o.dedicatedWorker && (!sharedWorkerState || sharedWorkerState.workerUrlKey === key);
   if (share && sharedWorkerState) return sharedWorkerState.transport;
   const transport = new WorkerTransport({ workerUrl: wUrl, WorkerCtor: env.Worker, transient: !share });
-  if (share && !transport.terminated) sharedWorkerState = { transport, workerUrlKey: key };
+  if (share && !transport._terminated) sharedWorkerState = { transport, workerUrlKey: key };
   return transport;
 }
 const OPT_CLS = Object.assign(Object.create(null), {
@@ -224,7 +223,7 @@ export class AlienDBMobile {
         if (cancelled) this._c('unsubscribe', { subId: r.subscriptionId }).catch(() => {});
         else subId = r.subscriptionId;
       },
-      () => q.end({ type: 'closed', reason: 'closed' }),
+      () => obs.end(this._transport._terminated || 'closed'),
     );
     return q;
   }

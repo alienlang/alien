@@ -420,6 +420,15 @@ suspend fun wireContract(fixtures: java.io.File) {
       suspend { AdmrCodec.decodeResponse(packet.copyOf().also { it[4] = 2 }); Unit }),
     Triple(\"ADMR bad magic\", \"magic rejection\", suspend { AdmrCodec.decodeResponse(packet.copyOf().also { it[0] = 0 }); Unit }),
     Triple(\"ADMQ requires finite f64 values\", \"NaN\", suspend { AdmqValue.encodeBody(AdmqValue.DoubleVal(Double.NaN)); Unit }))
+  // UTF-8 has no form for half a surrogate pair. A \"?\" would silently change what the app stores.
+  val pair = \"a\\uD83C\\uDF0D\"
+  val whole = listOf(0x61, 0xf0, 0x9f, 0x8c, 0x8d).map { it.toByte() }
+  need(AdmqValue.encodeBody(AdmqValue.StringVal(pair)).drop(5) == whole, \"a whole surrogate pair\")
+  for (cut in rows(\"cut text\", pair.take(2), \"a\" + pair.drop(2), \"\\uDF0D\\uD83C\")) {
+    val e = fails { AdmqValue.encodeRequest(AlienDBOp.QUERY, AdmqValue.StringVal(cut)) }
+    val told = e?.message == \"ADMQ invalid UTF-16\"
+    need(told && e?.status == AlienDBStatus.BAD_ARG, \"half a surrogate pair: $e\")
+  }
   for ((message, what, run) in refused) needMessage(message, what, run)
   need(AdmqValue.encodeBody(AdmqValue.DoubleVal(-0.0)).drop(1).all { it == 0.toByte() }, \"canonical negative zero\")
   needMessage(\"ADMQ nesting exceeds depth 8\", \"request nesting cap\") { AdmqValue.encodeBody(depth) }; wireBounds()
