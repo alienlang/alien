@@ -7,6 +7,7 @@
 (import testkit :as tk)
 (import acr_net :as net)
 (import db.types :as dbt)
+(import db.store :as dbs)
 (import db.acr_raft_tcp :as rtcp)
 
 ;; Handle for one spawned child Raft node OS process (proc-spawn handle + OS pid string).
@@ -379,6 +380,80 @@
       (progn (print "[PASS] step0: framing CRC32C tamper rejection, 4 MiB cap & strict RPC codec OK") t)
       (progn (print "[FAIL] step0: framing/codec check failed") nil))))
 
+;; First payload length from n to hi whose frame is not its big-endian length, the payload and the CRC32C of the table-driven
+;; dbt/crc32c-with-table, or does not decode to the payload again; 0 if there is none.
+(def- bad-frame ((tbl i64-vec) (text str) (n i64) (hi i64)) -> i64
+  (if (fx> n hi) 0
+    (let* ((pay (sub text 0 n)) (crc (dbt/crc32c-with-table tbl text 0 n))
+           (want (cat (bytes-byte 0) (bytes-byte (fxshr n 16)) (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand n 255)) pay (bytes-u32 crc))))
+      (if (and (match (rtcp/raft-tcp-encode-frame pay) ((res/Ok fr) (equal fr want)) (_ nil))
+               (match (rtcp/raft-tcp-decode-frame want) ((res/Ok p) (equal p pay)) (_ nil)))
+        (bad-frame tbl text (fx+ n 1) hi)
+        n))))
+
+;; First byte from i of frame fr that may change by one bit without the error of its place, or -1 if there is none.
+(def- bad-flip ((fr str) (i i64)) -> i64
+  (if (fx>= i (len fr)) -1
+    (let* ((bad (cat (sub fr 0 i) (bytes-byte (fxxor (at fr i) 1)) (sub fr (fx+ i 1) (len fr))))
+           (want (cond ((fx< i 1) "rpc frame length out of bounds") ((fx< i 4) "rpc frame length mismatch") (t "rpc frame crc32c mismatch"))))
+      (if (match (rtcp/raft-tcp-decode-frame bad) ((res/Err e) (equal e want)) (_ nil)) (bad-flip fr (fx+ i 1)) i))))
+
+;; Encode and decode the frame of pay k times, returning the bytes that came back.
+(def- round-trips ((pay str) (k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc
+    (round-trips pay (fx- k 1)
+      (match (rtcp/raft-tcp-encode-frame pay)
+        ((res/Ok fr) (match (rtcp/raft-tcp-decode-frame fr) ((res/Ok p) (fx+ acc (len p))) (_ acc)))
+        (_ acc)))))
+
+;; Fill the lookup table of dbt/crc32c k times.
+(def- fill-tables ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (fill-tables (fx- k 1) (fx+ acc (i64-vec-ref (dbt/crc32c-make-table) (fxand k 1023))))))
+
+;; Least time in ns of f in three runs.
+(def- least-ns ((f (fn () i64)) (runs i64) (best i64)) -> i64 !io
+  (if (fx<= runs 0) best
+    (let* ((t0 (net/acr-monotonic-ns)) (_ (funcall f)) (d (fx- (net/acr-monotonic-ns) t0)))
+      (least-ns f (fx- runs 1) (if (or (fx< best 0) (fx< d best)) d best)))))
+
+;; True when the checksum of a table with two rows is the count and the table-driven CRC32C of their encodings in key order.
+(def- snap-crc-ok? ((tbl i64-vec)) -> bool
+  (let* ((row (lambda ((pk i64)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText "name") (dbt/DbInt -5)))))
+         (enc (lambda ((pk i64)) -> str (match (dbt/enc-dbrow 1 (funcall row pk)) ((res/Ok bs) bs) (_ ""))))
+         (bg (dbs/db-begin-si (dbs/db-empty-engine "raftnode00000000" 100) 1000 500)) (want (cat (funcall enc 3) (funcall enc 8)))
+         (put1 (lambda ((tx (res/Result dbs/DbTxn dbt/DbErr)) (pk i64)) -> (res/Result dbs/DbTxn dbt/DbErr)
+                 (match tx ((res/Ok x) (dbs/db-txn-put x 1 (funcall row pk))) ((res/Err e) (res/Err e))))))
+    (match (funcall put1 (funcall put1 (dbs/db-txn-create-table (cdr bg) (rtcp/raft-tcp-default-schema)) 8) 3)
+      ((res/Ok x)
+       (match (dbs/db-commit-si (car bg) x 1100)
+         ((res/Ok pr) (equal (rtcp/raft-tcp-snap-checksum (dbs/dbengine-snap (car pr)) 1)
+                             (cons 2 (dbt/crc32c-with-table tbl want 0 (len want)))))
+         (_ nil)))
+      (_ nil))))
+
+;; Frames of 1 to 600 bytes and of 70,000 bytes against the table-driven CRC32C, each damaged byte of one frame, checksums of
+;; snapshot rows, and the cost of a short frame: one round trip has two CRC32C, and must take less than half as long as one
+;; fill of the lookup table, so that no frame pays for a table again. It takes about a fiftieth.
+(def- test-frame-crc () -> bool !io
+  (let* ((tbl (dbt/crc32c-make-table)) (text (bytes-concat (iota-strs 14000 nil)))
+         (bad (bad-frame tbl text 1 600)) (big (bad-frame tbl text 70000 70000))
+         (flip (match (rtcp/raft-tcp-encode-frame (sub text 0 40)) ((res/Ok fr) (bad-flip fr 0)) (_ 0)))
+         (rows (list "row_a" "" "row_b")) (joined (cat (bytes-u32 5) "row_a" (bytes-u32 0) (bytes-u32 5) "row_b"))
+         (rows-ok (and (fx= (rtcp/raft-tcp-snap-rows-crc rows) (dbt/crc32c-with-table tbl joined 0 (len joined)))
+                       (fx= (rtcp/raft-tcp-snap-rows-crc nil) 0) (snap-crc-ok? tbl)))
+         (pay (sub text 0 16))
+         (frames (least-ns (lambda () -> i64 (round-trips pay 1000 0)) 3 -1)) (tables (least-ns (lambda () -> i64 (fill-tables 1000 0)) 3 -1)))
+    (cond
+      ((not (and (fx= bad 0) (fx= big 0) (fx= flip -1) rows-ok (fx= (round-trips pay 10 0) 160)))
+       (progn (print (cat "[FAIL] step0b: frame of " (str (if (fx= bad 0) big bad)) " bytes, damaged byte " (str flip) ", rows " (if rows-ok "OK" "bad"))) nil))
+      ((fx> (fx* 2 frames) tables)
+       (progn (print (cat "[FAIL] step0b: 1,000 short frames take " (str frames) " ns, over half of the " (str tables) " ns of 1,000 table fills")) nil))
+      (t (progn (print "[PASS] step0b: frames match the table-driven CRC32C, name their damage and need no table") t)))))
+
+;; n texts of 5 digits each.
+(def- iota-strs ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (iota-strs (fx- n 1) (cons (str (fx+ 9999 n)) acc))))
+
 ;; Send a SnapReq with a corrupted content CRC32C to a live follower and verify rejection + untouched DiskDb.
 (def- verify-corrupt-snap-rejected ((ports (vec i64)) (foll i64) (ldr i64) (tm i64) (ref-crc i64)) -> bool !io
   (let* ((bad-rows (list "corrupt_snap_row"))
@@ -489,7 +564,7 @@
 
 ;; Orchestrate the full 8-step 3-process TCP Raft cluster test, guaranteeing cleanup.
 (def- run-cluster-test () -> i64 (!io !fs-ro !exec !try !actors)
-  (if (not (test-framing-and-codec))
+  (if (not (and (test-framing-and-codec) (test-frame-crc)))
     1
     (let* ((exe (sys-readlink "/proc/self/exe"))
            (t0 (net/acr-monotonic-ns))
