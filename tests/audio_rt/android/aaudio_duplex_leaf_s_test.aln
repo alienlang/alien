@@ -74,6 +74,20 @@
     (list "setup-skips-send-fifo" "(if (= (call-leaf fifo-ok send (bit-and (shr dims 24) 255) 0) 0) (return 0))" "")
     (list "setup-ignores-watermarks" "(bit-and dims 255) lo_hi) 0)" "(bit-and dims 255) 0) 0)")
     (list "setup-swaps-rate" "(call-leaf pack-u32 max_frames rate)" "(call-leaf pack-u32 rate max_frames)")
+    (list "truncated-swap-address" "(field-at-put! duplex_ctx scratch ctx 0 i addr)"
+          "(field-at-put! duplex_ctx scratch ctx 0 i (bit-and addr 4294967295))")
+    (list "unchecked-start-index" "(if (or (> used cap) (<= take 0) (>= start cap)) (return 0))"
+          "(if (or (> used cap) (<= take 0)) (return 0))")
+    (list "negative-ctx-stops" "(= (field-get duplex_manager active_ctx mgr 0) 0)"
+          "(<= (field-get duplex_manager active_ctx mgr 0) 0)")
+    (list "failed-twice-retries" "(!= (field-get duplex_manager failed_fatal mgr 0) 0)"
+          "(= (field-get duplex_manager failed_fatal mgr 0) 1)")
+    (list "wide-took-empty-gap" "(if (!= took_gap 0) (call-leaf mark-gate-gap ctx))"
+          "(if (= took_gap 1) (call-leaf mark-gate-gap ctx))")
+    (list "wide-took-entry-gap" "(if (!= took_gap 0) (call-leaf mark-next-gap ctx))"
+          "(if (= took_gap 1) (call-leaf mark-next-gap ctx))")
+    (list "wide-drain-pushes" "(if (!= drain 0)" "(if (= drain 1)")
+    (list "long-ops-refused" "(< (len in_ops) (sizeof input_ops))" "(!= (len in_ops) (sizeof input_ops))")
     (list "moved-field" "(dropped_frames u64) (discarded_resync_frames u64)" "(discarded_resync_frames u64) (dropped_frames u64)")))
 
 ;; The live check that every channel count fits its byte.

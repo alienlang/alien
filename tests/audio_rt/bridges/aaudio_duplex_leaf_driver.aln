@@ -1,7 +1,8 @@
 ;;; Host-only differential oracle for the Android duplex leaves. Fixtures use the ABI
 ;;; offsets pinned by the production C bridge. Sample comparisons are bit-for-bit.
 
-(import driver_common :only (memory-api lcg32 fields-match? write-fields! aa-duplex-counters-api with-scratch))
+(import driver_common :only (memory-api lcg32 fields-match? write-fields! aa-duplex-counters-api with-scratch
+                                  seeded-u64! seeded-u64-match?))
 
 (memory-api alloc free)
 (extern-c clear "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
@@ -415,6 +416,94 @@
         ((progn (clear mem 0 (mem-size)) (not (check-stop mem seed))) "stop")
         (t "")))
 
+;; A nonzero took flag puts the empty block's gap back however large the flag is.
+(def- direct-took-empty ((mem int) (stats int)) -> bool !ffi
+  (clear (ffi-ptr-add mem 608) 165 144)
+  (write-fields! ffi-write-i32 mem (0 1) (16 16) (28 2) (360 9))
+  (seeded-u64! stats 0 12 5000 7)
+  (and (fx= (admit mem 400 stats 96 (ffi-ptr-add mem 608) 0 0 2) 4)
+       (fx= (ffi-read-u32 mem 0) 5)
+       (fx= (ffi-read-u32 mem 12) 0)
+       (fx= (ffi-read-u32 mem 360) 9)
+       (silent-to? (ffi-ptr-add mem 608) 0 0)
+       (seeded-u64-match? stats 0 12 5000 7 nil)))
+
+;; A nonzero took flag moves the entry gap to the next fresh frame however large the flag is.
+(def- direct-took-entry ((mem int) (stats int)) -> bool !ffi
+  (clear (ffi-ptr-add mem 608) 165 144)
+  (write-fields! ffi-write-i32 mem (0 1) (16 16) (28 2) (360 0))
+  (seeded-u64! stats 0 12 5000 7)
+  (and (fx= (admit mem 400 stats 96 (ffi-ptr-add mem 608) 0 5 2) 0)
+       (fx= (ffi-read-u32 mem 0) 1)
+       (fx= (ffi-read-u32 mem 12) 0)
+       (fx= (ffi-read-u32 mem 360) 1)
+       (silent-to? (ffi-ptr-add mem 608) 0 0)
+       (seeded-u64-match? stats 0 12 5000 7 nil)))
+
+;; A drain wider than 1 still only counts its frames without pushing them.
+(def- direct-drain-two ((mem int) (acct int)) -> bool !ffi
+  (let ((f (make-fifo mem 16 2 100 5)) (ilv (ffi-ptr-add mem 608)))
+    (write-block ilv 2 200 16 0)
+    (ffi-write-ptr mem 272 ilv)
+    (ffi-write-i32 mem 360 7)
+    (ffi-write-u64 acct 56 9000)
+    (and (fx= (read-result mem 400 f 384 acct 112 10 12 2) 10)
+         (fx= (ffi-read-u32 mem 360) 7)
+         (fx= (ffi-read-u32 mem 12) 0)
+         (indices? f 105 100)
+         (= (ffi-read-u64 acct 56) 9010))))
+
+;; A nonzero context address proceeds with a stop however negative it is.
+(def- direct-stop-neg ((mgr int)) -> bool !ffi
+  (ffi-write-i64 mgr 24 0) (ffi-write-i64 mgr 280 -1) (ffi-write-i64 mgr 296 0) (ffi-write-i64 mgr 304 0)
+  (ffi-write-i32 mgr 328 0)
+  (and (fx= (stop-ready mgr 336) 1)
+       (fx= (ffi-read-u32 mgr 328) 0)
+       (= (ffi-read-i64 mgr 280) -1) (= (ffi-read-u64 mgr 296) 0) (= (ffi-read-u64 mgr 304) 0)))
+
+;; Any nonzero failure latches the pair stopped, not only the value 1.
+(def- direct-failed-two ((mgr int)) -> bool !ffi
+  (ffi-write-i64 mgr 24 0) (ffi-write-i64 mgr 280 5) (ffi-write-i64 mgr 296 0) (ffi-write-i64 mgr 304 0)
+  (ffi-write-i32 mgr 328 2)
+  (and (fx= (stop-ready mgr 336) -3)
+       (fx= (ffi-read-u32 mgr 328) 2)))
+
+;; An operations table longer than the struct still initializes.
+(def- direct-olen ((ops int) (ptrs int)) -> bool !ffi
+  (write-words ops (list 0 1 0 0) 0)
+  (write-words ptrs (list 1 0 2 3 4 0 0) 0)
+  (fx= (args-ok ops 33 ptrs) 1))
+
+;; Swapped buffer addresses keep their high word on the round trip.
+(def- direct-bufswap-hi ((ctx int)) -> bool !ffi
+  (and (check-swaps ctx 4294967296 0 0) (check-swaps ctx 0 4294967296 0)))
+
+;; A start index past the ring is damage: a resync moves nothing and counts nothing.
+(def- direct-fifo-start ((mem int) (acct int)) -> bool !ffi
+  (let ((f (make-fifo mem 16 2 20 4)))
+    (ffi-write-i32 f 16 -1)
+    (ffi-write-i32 mem 0 12345)
+    (ffi-write-i32 mem 360 0)
+    (ffi-write-u64 acct 56 9000)
+    (resync mem 400 f 384 acct 112)
+    (and (fx= (ffi-read-u32 mem 360) 1)
+         (fx= (ffi-read-u32 mem 0) 12345)
+         (indices? f 24 20)
+         (= (ffi-read-u64 acct 56) 9000))))
+
+;; Focused limit probes the fuzz distributions never emit: high words set with small low words,
+;; flags wider than 1, and lengths past the exact struct size. Returns the failing probe.
+(def- check-direct ((mem int)) -> str !ffi
+  (cond ((not (progn (clear mem 0 (mem-size)) (direct-took-empty mem (ffi-ptr-add mem 512)))) "admit-took-empty")
+        ((not (progn (clear mem 0 (mem-size)) (direct-took-entry mem (ffi-ptr-add mem 512)))) "admit-took-entry")
+        ((not (progn (clear mem 0 (mem-size)) (direct-drain-two mem (ffi-ptr-add mem 400)))) "read-drain-two")
+        ((not (progn (clear mem 0 (mem-size)) (direct-stop-neg mem))) "stop-negative-ctx")
+        ((not (progn (clear mem 0 (mem-size)) (direct-failed-two mem))) "stop-failed-two")
+        ((not (progn (clear mem 0 (mem-size)) (direct-olen mem (ffi-ptr-add mem 32)))) "args-length")
+        ((not (progn (clear mem 0 (mem-size)) (direct-bufswap-hi mem))) "buffers-high")
+        ((not (progn (clear mem 0 (mem-size)) (direct-fifo-start mem (ffi-ptr-add mem 400)))) "fifo-start")
+        (t "")))
+
 ;; Run each group in order, reporting the first mismatch with a stable marker.
 (def- cases ((mem int) (i i64) (seed i64)) -> i64 (!io !ffi)
   (if (fx= i 4096) 0
@@ -448,10 +537,12 @@
           ((fx>= s 0) (print (cat "MISMATCH race stats word " (str s) " is " (str (ffi-read-u64 stats (fx* s 8))))) 1)
           (t (print "2 threads x 2000000 updates kept") 0))))
 
-;; Run the count table, the single-thread parity cases, then the race.
+;; Run the count table, the direct limit probes, the single-thread parity cases, then the race.
 (def- run-all ((mem int)) -> i64 (!io !ffi)
-  (let ((bad (check-dim-bounds (list 255 256 257 16777217 2147483648 4294967294 4294967295))))
+  (let ((bad (check-dim-bounds (list 255 256 257 16777217 2147483648 4294967294 4294967295)))
+        (direct (check-direct mem)))
     (cond ((not (equal bad "")) (print (cat "MISMATCH dimensions " bad)) 1)
+          ((not (equal direct "")) (print (cat "MISMATCH direct " direct)) 1)
           ((not (fx= (cases mem 0 1371561980) 0)) 1)
           (t (print "4096 cases matched") (check-race mem)))))
 
