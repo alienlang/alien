@@ -1,15 +1,17 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_w2b_qdecode_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, bit-exact IEEE-754 parity, adversarial edge-case,
-;;; nm -u / portable .so/.dylib symbol-leak, negative #error, and Clang UBSan
+;;; nm -u / portable .so/.dylib symbol-leak, negative #error, UBSan and Memcheck
 ;;; host-integration suite for Wave 2B freestanding Typed Alien-S leaves (including the BF16 decode LM probe merge,
 ;;; chunk schedule, QKV split, projection table and fast-dims leaves):
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_qdecode_leaves.aln (qd_as_*)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_qdecode_loop_leaves.aln (qdl_as_*)
 
-(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
+(import valgrind_support :as vgs)
+(import ml.cabi_harness :as ch)
+(import w20_pure_drivers.c_object :as co)
 (import ml_ffi_test_helpers :only (collect-nm-syms find-leaked-sym find-tool))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
@@ -359,121 +361,97 @@
       "  (print \"[OK] Direct C-ABI BF16 decode plan leaves (schedule, QKV split bounds, fast dims, proj table)\") t)")
     "\n"))
 
-;; C11 Clang UBSan + bit-exact reference parity harness (RT_QD_STANDALONE + FP traps + all ISA tiers).
-(def- ubsan-harness-src () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#define RT_QD_STANDALONE 1"
-      "#include \"ext/ml/rt_qdecode.h\""
-      "#include <assert.h>"
-      "#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))"
-      "#include <fenv.h>"
-      "#define HAS_FENV_TRAP 1"
-      "#else"
-      "#define HAS_FENV_TRAP 0"
-      "#endif"
-      "static float ref_f16_to_f32(uint16_t h) {"
-      "  uint32_t s = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu, b;"
-      "  if (e == 0) { if (m == 0) b = s; else { float v = (float)m * (1.0f / 16777216.0f); memcpy(&b, &v, 4); b |= s; } }"
-      "  else if (e == 31) b = s | 0x7F800000u | (m << 13);"
-      "  else b = s | ((e + 112u) << 23) | (m << 13);"
-      "  float o; memcpy(&o, &b, 4); return o;"
-      "}"
-      "static uint16_t ref_f32_to_f16(float f) {"
-      "  uint32_t x; memcpy(&x, &f, 4);"
-      "  uint32_t s = (x >> 16) & 0x8000u, ax = x & 0x7FFFFFFFu;"
-      "  if (ax >= 0x7F800000u) return (uint16_t)(s | (ax > 0x7F800000u ? 0x7E00u : 0x7C00u));"
-      "  if (ax >= 0x477FF000u) return (uint16_t)(s | 0x7C00u);"
-      "  if (ax < 0x38800000u) { float v; memcpy(&v, &ax, 4); return (uint16_t)(s | (uint32_t)nearbyintf(v * 16777216.0f)); }"
-      "  uint32_t m = ax & 0x7FFFFFu, e = (ax >> 23) - 112u, h = (e << 10) | (m >> 13), r = m & 0x1FFFu;"
-      "  if (r > 0x1000u || (r == 0x1000u && (h & 1u))) h += 1u;"
-      "  return (uint16_t)(s | h);"
-      "}"
-      "int main(void) {"
-      "  for (uint32_t h = 0; h < 65536u; ++h) {"
-      "    float a = rt_qd_f16_to_f32((uint16_t)h), b = ref_f16_to_f32((uint16_t)h);"
-      "    uint32_t ua, ub; memcpy(&ua, &a, 4); memcpy(&ub, &b, 4); assert(ua == ub);"
-      "  }"
-      "  uint32_t rng = 0x12345678u;"
-      "  for (int i = 0; i < 20000; ++i) {"
-      "    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;"
-      "    float f; memcpy(&f, &rng, 4); assert(rt_qd_f32_to_f16(f) == ref_f32_to_f16(f));"
-      "  }"
-      "  const int64_t n = 32, nb = 3, k = 96;"
-      "  float w[32 * 96], a[96], y_sc[32], y_hi[32];"
-      "  for (int i = 0; i < n * k; ++i) w[i] = (float)(((i * 73 + 17) % 199) - 99) * 0.03125f;"
-      "  for (int i = 0; i < k; ++i) a[i] = (float)(((i * 41 + 5) % 127) - 63) * 0.07f;"
-      "  for (int fi = 1; fi <= 2; ++fi) {"
-      "    RtQdFmt fm = (RtQdFmt)fi; int64_t bs = rt_qd_raw_block_bytes(fm);"
-      "    uint8_t raw[32 * 3 * 34], pw[2 * 3 * 512], pws_w[2 * 3 * 512]; uint16_t ps[2 * 3 * 16], pws_s[2 * 3 * 16]; float dq[96];"
-      "    for (int64_t r = 0; r < n; ++r) assert(rt_qd_quantize_row_ref(fm, w + r * k, nb, raw + r * nb * bs));"
-      "    rt_qd_pack_w_range(fm, raw, n, nb, 4, pw, 0, 2); assert(rt_qd_pack_s_range(fm, raw, n, nb, 4, ps, 0, 2));"
-      "    assert(rt_qd_pack_ws_range(fm, raw, n, nb, 4, pws_w, pws_s, 0, 2));"
-      "    assert(memcmp(pw, pws_w, (size_t)(2 * nb * rt_qd_panel_block_bytes(fm))) == 0 && memcmp(ps, pws_s, (size_t)(2 * nb * 32)) == 0);"
-      "    rt_qd_dequant_row(fm, pw, ps, nb, 7, dq);"
-      "    int8_t qa[96], qa2[96]; float da[3], da2[3]; int32_t corr[3], corr2[3];"
-      "    assert(rt_qd_quant_row(a, nb, rt_qd_weight_bias(fm), qa, da, corr, RT_QD_TIER_SCALAR));"
-      "    rt_qd_tile(RT_QD_TIER_SCALAR, fm, qa, k, da, corr, pw, ps, nb, 0, 1, y_sc);"
-      "    RtQdTier hi = RT_QD_HAVE_VNNI512 ? RT_QD_TIER_VNNI512 : (RT_QD_HAVE_AVX2 ? RT_QD_TIER_AVX2 : RT_QD_TIER_SCALAR);"
-      "    RtQdQuantTask qtask = { a, 1, k, nb, rt_qd_weight_bias(fm), hi, qa2, da2, corr2, 0 };"
-      "    atomic_init(&qtask.bad, false); rt_qd_quant_worker(&qtask, 0, 1); assert(!atomic_load(&qtask.bad));"
-      "    assert(memcmp(qa, qa2, sizeof(qa)) == 0 && memcmp(da, da2, sizeof(da)) == 0 && memcmp(corr, corr2, sizeof(corr)) == 0);"
-      "    RtQdGemmTask gtask = { fm, hi, qa2, da2, corr2, pw, ps, y_hi, 1, n, k, nb, 1, 1, 1, 0 };"
-      "    atomic_init(&gtask.next, 0); rt_qd_gemm_worker(&gtask, 0, 1);"
-      "    assert(memcmp(y_sc, y_hi, sizeof(y_sc)) == 0);"
-      "  }"
-      "#if HAS_FENV_TRAP"
-      "  feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);"
-      "  float snan_blk[32]; memset(snan_blk, 0, sizeof(snan_blk));"
-      "  uint32_t snan_u = 0x7FA00001u; memcpy(&snan_blk[7], &snan_u, 4);"
-      "  int8_t qtmp[32]; float dtmp[1]; int32_t ctmp[1]; uint8_t rtmp[34];"
-      "  assert(!rt_qd_quant_row(snan_blk, 1, 128, qtmp, dtmp, ctmp, RT_QD_TIER_SCALAR));"
-      "  assert(!rt_qd_quantize_row_ref(RT_QD_Q8_0, snan_blk, 1, rtmp));"
-      "  assert(qd_as_rne((int64_t)snan_u) == INT32_MAX);"
-      "  fedisableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);"
-      "#endif"
-      "  printf(\"W2B_UBSAN_PARITY_OK\\n\"); return 0;"
-      "}")
-    "\n"))
+;; ---- Production code of rt_qdecode.h ----
 
-;; Runs Clang UBSan parity harness + negative #error checks for rt_qdecode.h and rt_qdecode_loop.h.
-(def- run-ubsan-and-neg! ((tmp str) (qd-o str) (qdl-o str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((clang (sh/which "clang"))
-        (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
-    (if (null clang)
-      (print "[SKIP] Clang UBSan parity check: clang not found")
-      (let* ((csrc (sh/path-join tmp "w2b_ubsan.c"))
-             (exe (sh/path-join tmp "w2b_ubsan"))
-             (_w (write-file csrc (ubsan-harness-src)))
-             (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O1" "-g")
-                                      (append (ch/clang-native-flags (list (str clang)))
-                                              (list "-ffp-contract=off" "-fno-fast-math"
-                                                    "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                                    "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-I." "-Iext/ml"
-                                                    csrc qd-o qdl-o "-o" exe "-pthread" "-ldl" "-lm"))) "")))
-        (chk! (cat "clang UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0))
-        (let ((rr (sh/exec-cmd (list exe) "")))
-          (chk! (cat "clang UBSan run failed: " (at rr 1) (at rr 2))
-                (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2B_UBSAN_PARITY_OK")))
-          (print "[OK] Clang UBSan bit-exact fp16/f32/Q8_0/Q4_0/scalar==SIMD parity"))))
-    (chk! "C compiler required for negative #error checks" (stringp cc))
-    (let* ((ns1 (sh/path-join tmp "neg_qd.c"))
-           (no1 (sh/path-join tmp "neg_qd.o"))
-           (_w1 (write-file ns1 "#define RT_QD_STANDALONE 1\n#include \"ext/ml/rt_qdecode.h\"\nint x(void){return 0;}\n"))
-           (r1 (sh/exec-cmd (list (str cc) "-std=c11" "-I." "-c" ns1 "-o" no1) ""))
-           (ns2 (sh/path-join tmp "neg_qdl.c"))
-           (no2 (sh/path-join tmp "neg_qdl.o"))
-           (_w2 (write-file ns2 "#include \"ext/ml/rt_qdecode_loop.h\"\nint x(void){return 0;}\n"))
-           (r2 (sh/exec-cmd (list (str cc) "-std=c11" "-I." "-c" ns2 "-o" no2) "")))
-      (chk! "rt_qdecode.h must fail-closed (#error) without -DALIEN_ML_HAVE_QDECODE_LEAVES"
-            (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "ALIEN_ML_HAVE_QDECODE_LEAVES")))
-      (chk! "rt_qdecode_loop.h must fail-closed (#error) without -DALIEN_ML_HAVE_QDECODE_LEAVES"
-            (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "ALIEN_ML_HAVE_QDECODE_LEAVES")))
-      (print "[OK] Fail-closed #error verified for rt_qdecode.h and rt_qdecode_loop.h without leaf flag"))
-    t))
+;; Runs a command that must succeed and returns its output.
+(def- run! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (chk! (cat what " (rc=" (str (at r 0)) "): " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
 
-;; Main entrypoint: builds & audits both leaves, runs direct Pure-Alien C-ABI driver and Clang UBSan parity test.
+;; A "hdr_NAME=rt_qd_NAME" alias for each static function of the header that the parity driver calls.
+(def- driver-aliases ((names (list str))) -> (list str)
+  (if (null names) nil (cons (cat "hdr_" (car names) "=rt_qd_" (car names)) (driver-aliases (cdr names)))))
+;; Flags that keep the code and the C calling convention of static functions, also of those that nothing in the header calls: the
+;; inline ones and these.
+(def- keep-static-flags ((cc str)) -> (list str) !exec
+  (append (co/static-flags cc "-O1")
+          (append (list "-fno-inline" "-Dinline=__attribute__((used)) inline")
+                  (co/keep-flags (list "rt_qd_quantize_row_ref" "rt_qd_pack_w_range" "rt_qd_pack_s_range" "rt_qd_pack_ws_range"
+                                       "rt_qd_dequant_row" "rt_qd_quant_worker" "rt_qd_gemm_worker")))))
+
+;; Compiles the header with trapping UBSan and the machine flags arch, links it to the driver and returns the command that runs
+;; it: the program, an image with the header's debug information, where the driver looks up the task records, and its macros.
+(def- build-parity! ((tmp str) (cc str) (name str) (arch (list str)) (objs (list str))) -> (list str) (!fs !exec)
+  (let* ((hdr "ext/ml/rt_qdecode.h") (exe (sh/path-join tmp name)) (macros (cat exe ".macros")) (readers "tests/ml/w31_pure_drivers")
+         (defs (append arch (list "-std=c11" "-DRT_QD_STANDALONE=1" "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-include" "fenv.h")))
+         (obj (co/c-object! tmp name cc
+                (append defs
+                        (append (keep-static-flags cc)
+                                (append (list "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-ffp-contract=off" "-fno-fast-math"
+                                              "-Wall" "-Wextra" "-Werror")
+                                        (ch/ubsan-trap-flags))))
+                hdr
+                (driver-aliases (list "f16_to_f32" "f32_to_f16" "raw_block_bytes" "panel_block_bytes" "weight_bias" "quantize_row_ref"
+                                      "pack_w_range" "pack_s_range" "pack_ws_range" "dequant_row" "quant_row" "tile" "quant_worker"
+                                      "gemm_worker"))))
+         (image (if (co/darwin-p) obj exe)))
+    (write-file macros (run! "macros of rt_qdecode.h" (append (cons cc defs) (list "-E" "-dM" "-x" "c" hdr))))
+    (run! (cat "link " name) (append (list cc obj) (append objs (list "-o" exe "-pthread" "-ldl" "-lm"))))
+    (chk! "the driver declares 14 functions of the header"
+          (equal (s/trim (run! "prototypes of rt_qdecode.h"
+                               (list (find-tool "alien-run") "--lib-dir" "lib" "--lib-dir" readers (cat readers "/c_prototypes.aln")
+                                     image (parity-driver) "RtQdGemmTask" "hdr_" "rt_qd_")))
+                 "14"))
+    (list exe image macros)))
+(def- parity-driver () -> str "tests/ml/ffi/host_leaves/qdecode_parity_driver.aln")
+
+;; Runs the driver, which must end with all its checks. Only Linux has the three with floating-point traps.
+(def- run-parity! ((what str) (argv (list str))) -> bool (!io !exec)
+  (let ((out (s/trim (run! (cat what " parity run") argv))))
+    (chk! (cat what " parity run made too few checks: " out)
+          (and (s/contains out "QDECODE_PARITY_OK tier=") (s/ends-with out (if (co/darwin-p) " checks=85622" " checks=85625"))))
+    (print (cat "[OK] " what " bit-exact fp16/f32/Q8_0/Q4_0/scalar==SIMD parity: " out))))
+
+;; Runs the driver for each of the compilers with the machine's own instructions and under Memcheck.
+(def- each-compiler! ((tmp str) (ccs (list str)) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (or (null ccs)
+      (let* ((cc (car ccs)) (name (sh/basename cc)) (native (ch/clang-native-flags (list cc))))
+        (run-parity! (cat name " UBSan") (build-parity! tmp cc (cat "parity_" name) native objs))
+        (memcheck-parity! tmp cc name native objs)
+        (each-compiler! tmp (cdr ccs) objs))))
+
+;; Runs the driver under Memcheck, which knows AVX2 but not AVX-512.
+(def- memcheck-parity! ((tmp str) (cc str) (name str) (native (list str)) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")) (macros (run! "native macros" (append (cons cc native) (list "-E" "-dM" "-x" "c" "/dev/null")))))
+    (if (null vg) (print "[SKIP] Memcheck parity check: valgrind not found")
+      (run-parity! (cat name " Memcheck")
+        (vgs/valgrind-argv (str vg) tmp
+          (append (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" "--show-leak-kinds=all")
+                  (build-parity! tmp cc (cat "parity_memcheck_" name) (if (s/contains macros "#define __AVX2__ 1") (list "-mavx2") nil)
+                                 objs)))))))
+
+;; Compiles the driver and runs it on the header as built by GCC and Clang, or by cc when the host has neither.
+(def- check-header-parity! ((tmp str) (cc str) (leaves (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((native (list (find-tool "alien") "--target" (ch/host-target) "-O2" "--verify-ir")) (kit "tests/ml/runtime_leaves")
+         (drv (sh/path-join tmp "parity_driver.o")) (state (sh/path-join tmp "driver_state.o"))
+         (found (append (some-path "gcc") (some-path "clang"))) (ccs (if (null found) (list cc) found)) (objs (cons drv (cons state leaves))))
+    (run! "compile the parity driver"
+          (append native (list "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers" "--lib-dir" kit
+                               "--file" (parity-driver) "--out-obj" drv)))
+    (run! "compile the driver state"
+          (append native (list "--allow-static-mut" "--file" (cat kit "/w18_pure_drivers/driver_state.als") "--out-obj" state)))
+    (each-compiler! tmp ccs objs)))
+;; Path of a program as a list, which is empty when the host lacks it.
+(def- some-path ((name str)) -> (list str) !exec (let ((p (sh/which name))) (if (null p) nil (list (str p)))))
+
+;; Requires a header that needs the leaves to refuse compilation without the flag that announces them.
+(def- refuses-without-leaves! ((cc str) (hdr str) (defs (list str))) -> bool !exec
+  (let ((r (sh/exec-cmd (append (cons cc defs) (list "-std=c11" "-I." "-fsyntax-only" "-x" "c" hdr)) "")))
+    (chk! (cat hdr " must fail-closed (#error) without -DALIEN_ML_HAVE_QDECODE_LEAVES")
+          (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_QDECODE_LEAVES")))))
+
+;; Main entrypoint: builds & audits both leaves, runs direct Pure-Alien C-ABI driver and the parity driver under UBSan and Memcheck.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "m18_w2b_fs_"))
          (_chk (chk! "mktemp-dir failed" (stringp tmp)))
@@ -494,7 +472,7 @@
                               (al (find-tool "alien"))
                               (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
                               (_cc (chk! "C compiler required for link" (stringp cc)))
-                              (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
+                              (cr (sh/exec-cmd (list al "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
                               (_c1 (chk! (cat "compile direct C-ABI driver: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
                               (lr (sh/exec-cmd (list (str cc) drv-o qd-o qdl-o "-o" drv-exe "-lm" "-lpthread") "")))
                          (chk! (cat "link direct C-ABI driver: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0))
@@ -502,7 +480,10 @@
                            (print (s/rstrip-nl (at rr 1)))
                            (chk! (cat "direct C-ABI driver failed: " (at rr 2))
                                  (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2B_DIRECT_CABI_OK"))))
-                         (run-ubsan-and-neg! tmp qd-o qdl-o)
+                         (check-header-parity! tmp (str cc) (list qd-o qdl-o))
+                         (refuses-without-leaves! (str cc) "ext/ml/rt_qdecode.h" (list "-DRT_QD_STANDALONE=1"))
+                         (refuses-without-leaves! (str cc) "ext/ml/rt_qdecode_loop.h" nil)
+                         (print "[OK] Fail-closed #error verified for rt_qdecode.h and rt_qdecode_loop.h without leaf flag")
                          (print "M18_W2B_QDECODE_FS_OK")
                          0)))))
     (sh/rm-rf tmp)

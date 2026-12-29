@@ -1,0 +1,120 @@
+;;; tests/ml/recsys_perf/embedding_tables/pure_drivers/tbe_fast_cache_driver.aln -- Lifecycle checks of the runtime's cache of
+;;; fast TBE functions, g_rt_tbe_fast, with more CUDA sessions than it has slots.
+;;;
+;;; m13_cr5_tbe_fast_cache_test.aln links this driver with an object of ext/ml/alien_ml_rt.c and chooses the CUDA library through
+;;; the environment, where ALIEN_ML_TBE_FAST=2 makes a missing entry an error instead of a slower path.
+;;;
+;;; Arguments: an image with the runtime's debug information, and its macros as `cc -E -dM` lists them.
+
+(import c_macros :as m)
+(import dwarf_reader :as d)
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+
+;; Static functions of the runtime, which the test publishes under these names.
+(extern-c rt-cuda-init "tfc_cuda_init" ((st c-ptr) (need-cuda bool) (device i32) (msg c-ptr) (msg-n u64)) -> bool)
+(extern-c rt-load-module "tfc_cuda_ensure_plan_recsys_mod" ((st c-ptr) (code c-ptr) (msg c-ptr) (msg-n u64)) -> bool)
+(extern-c rt-cuda-shutdown "tfc_cuda_shutdown" ((st c-ptr)) -> void)
+(extern-c rt-tbe-fast-lookup "tfc_tbe_fast_lookup" ((st c-ptr) (out c-ptr)) -> bool)
+(extern-c rt-tbe-fast-select "tfc_tbe_fast_select"
+  ((st c-ptr) (eligible bool) (half bool) (sr bool) (out c-ptr) (code c-ptr) (msg c-ptr) (msg-n u64)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+;; Debug information of the runtime, its macros and the address of the cache.
+(struct Runtime (types d/Dwarf) (macros (map str str)) (cache int))
+
+(def- size-of ((r Runtime) (ty str)) -> i64 (or (d/size-of (runtime-types r) ty) (error (cat "the runtime has no type " ty))))
+(def- offset ((r Runtime) (ty str) (path str)) -> i64
+  (car (or (d/scalar-of (runtime-types r) ty path) (error (cat "the runtime has no member " ty "." path)))))
+(def- const ((r Runtime) (name str)) -> int
+  (or (m/macro-int (runtime-macros r) (lambda ((n str)) -> (? int) (d/const-of (runtime-types r) n)) name)
+      (error (cat "the runtime has no constant " name))))
+
+;; Buffers of 64 and 256 bytes for an error code and a message. They hold no NUL until someone writes one.
+(def- new-reply () -> (pair int int) !ffi (cons (k/dirty 64 165) (k/dirty 256 218)))
+;; The n bytes at p up to the first NUL.
+(def- text-at ((p int) (i i64) (n i64)) -> str !ffi
+  (if (or (fx= i n) (fx= (ffi-read-u8 p i) 0)) (ffi-read-str p i) (text-at p (fx+ i 1) n)))
+;; Requires that a call succeeded, and shows what it replied otherwise.
+(def- succeeded! ((what str) (ok bool) (x (pair int int))) -> bool !ffi
+  (k/chk! (if ok what (cat what ": " (text-at (car x) 0 64) " " (text-at (cdr x) 0 256))) ok))
+
+;; A zeroed RtState with the handle seed of session i.
+(def- new-session ((r Runtime) (i i64)) -> int !ffi
+  (let ((st (k/zbuf (size-of r "RtState"))))
+    (ffi-write-i32 st (offset r "RtState" "dir_fd") -1)
+    (ffi-write-i32 st (offset r "RtState" "lock_fd") -1)
+    (ffi-write-u64 st (offset r "RtState" "handle_seed") (u64-and (+ 19088743 (* i 65537)) (const r "RT_HANDLE_GEN_MASK")))
+    st))
+
+;; Opens CUDA for a session and loads the module with the TBE kernels.
+(def- cuda-up! ((r Runtime) (st int)) -> bool !ffi
+  (k/scope
+    (let* ((x (new-reply)) (up (rt-cuda-init st t 0 (cdr x) 256)))
+      (succeeded! "rt_cuda_init" (and up (fx= (ffi-read-u8 st (offset r "RtState" "cu.loaded")) 1)) x)
+      (succeeded! "plan_recsys module" (rt-load-module st (car x) (cdr x) 256) x))))
+
+;; Selects the fast kernels for a session. Success must also have filled in all 12 of them.
+(def- select-fast! ((r Runtime) (what str) (st int)) -> bool !ffi
+  (k/scope
+    (let* ((x (new-reply)) (out (k/zbuf (size-of r "RtTbeFastFns")))
+           (got (rt-tbe-fast-select st t nil nil out (car x) (cdr x) 256)))
+      (succeeded! (cat what ": select returned " (str got)) (fx= got 1) x)
+      (k/each (fn '("fwd4" "fwd8" "owner" "keys" "hist" "scan" "scatter" "heads" "upd4" "upd8" "long4" "long8"))
+        (k/chk! (cat what ": no function " (str fn)) (not (= (ffi-read-u64 out (offset r "RtTbeFastFns" (str fn))) 0)))))))
+
+;; Requires that the cache has no entry for a session, and that the lookup leaves its output alone.
+(def- not-cached! ((r Runtime) (what str) (st int)) -> bool !ffi
+  (k/scope
+    (let* ((n (size-of r "RtTbeFastFns")) (out (k/dirty n 165)))
+      (k/chk! what (not (rt-tbe-fast-lookup st out)))
+      (k/chk! (cat what ", output untouched") (k/filled? out 165 0 n)))))
+
+;; Address of cache slot i.
+(def- slot ((r Runtime) (i i64)) -> int (+ (runtime-cache r) (fx* i (size-of r "RtTbeFastEnt"))))
+;; Slots from i on that are bound to session st.
+(def- slots-of ((r Runtime) (st int) (i i64)) -> (list int) !ffi
+  (cond ((= i (const r "RT_TBE_FAST_ENTS")) nil)
+        ((= (ffi-read-u64 (slot r i) (offset r "RtTbeFastEnt" "st")) st) (cons (slot r i) (slots-of r st (fx+ i 1))))
+        (t (slots-of r st (fx+ i 1)))))
+
+;; A session whose context changed never reuses its entry. The cache compares contexts as plain numbers, so the other one here is
+;; any address, and all its 64 bits must arrive in the entry.
+(def- check-other-context! ((r Runtime) (st int) (other int)) -> bool !ffi
+  (let* ((at (offset r "RtState" "cu.ctx")) (own (ffi-read-u64 st at)))
+    (ffi-write-u64 st at other)
+    (not-cached! r "C2: entry matched a different CUcontext" st)
+    (select-fast! r "C2: no rebind under the new context" st)
+    (k/chk! "C2: entry holds the new context"
+            (equal (k/listing (lambda ((i i64)) -> any (ffi-read-u64 (nth i (slots-of r st 0)) (offset r "RtTbeFastEnt" "ctx")))
+                              (len (slots-of r st 0)))
+                   (list other)))
+    (ffi-write-u64 st at own)
+    (not-cached! r "C2: entry of the other context matched after restore" st)
+    (select-fast! r "C2: no rebind after restore" st)))
+
+;; Shuts a session down, which must drop its entries.
+(def- shut-down! ((r Runtime) (what str) (st int)) -> bool !ffi
+  (rt-cuda-shutdown st)
+  (k/chk! (cat what " after rt_cuda_shutdown") (null (slots-of r st 0))))
+
+(def- check-cache! ((r Runtime)) -> bool !ffi
+  (k/scope
+    (let ((sessions (k/listing (lambda ((i i64)) -> any (let ((st (new-session r i))) (cuda-up! r st) st)) 18)))
+      (k/chk! "more sessions than cache slots" (> (len sessions) (const r "RT_TBE_FAST_ENTS")))
+      (k/times (round 0 2) (k/each (st sessions) (select-fast! r (cat "C1 round " (str round) ": session lost fast TBE") st)))
+      (k/each (other (list (k/buf 8) 12970366926827094016)) (check-other-context! r (nth 17 sessions) other))
+      (k/each (st sessions) (shut-down! r "C3: session kept entries" st))
+      (k/chk! "C3: every slot is free" (= (len (slots-of r 0 0)) (const r "RT_TBE_FAST_ENTS")))
+      (k/each (st sessions)
+        (cuda-up! r st)
+        (select-fast! r "C3: session not rebound after re-init" st))
+      (k/each (st sessions) (shut-down! r "C3: session bound after the final shutdown" st)))))
+
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (cache (c-dlsym (c-dlopen 0 2) "tfc_cache")))
+    (k/chk! "the program exports the cache" (not (= cache 0)))
+    (check-cache! (make-runtime (d/dwarf-new (d/load-image (nth 1 av))) (m/read-macros (s/split-lines (read-file (nth 2 av))) (map)) cache))
+    (print (cat "TBE_FAST_CACHE_OK checks=" (str (k/checks))))
+    0))
