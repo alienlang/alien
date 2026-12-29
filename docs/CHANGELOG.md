@@ -118,10 +118,6 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The AlienDB guide warns that an older handle of a `db.storage` database must
   [never be used again](db.md#known-problem-older-handles-arent-refused-dbstorage): it can remove acknowledged commits
   without an error.
-- The AlienDW guide warns that a durable HTAP table can miss updates and deletes in its files, that later answers can hide
-  it, and that a table of AlienMVC can't always be started again in the same directory. It says how to get a complete table.
-- It also warns that a durable HTAP table can hold wrong rows, without an error, when its key column isn't an integer that
-  equals the row's own key.
 - **Typed Alien-S objects with `v256` constants are reproducible:** A loop with two or more constant splats, such as
   `v256-set1-i32`, could compile to a different object each time, because the compiler moved them in front of the loop in
   the order of a map walk. They now keep their order in the source. The generated code was correct in every order.
