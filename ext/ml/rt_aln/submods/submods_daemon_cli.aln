@@ -67,14 +67,13 @@
     DaemonRuntime dr-init-state dr-open-backend dr-create-session dr-shutdown-backend dr-flags
     dr-hybrid-note dr-pool-reclaim dr-bulk-guard dr-dispatch dr-shm-binary dr-error-cleanup
     dr-client-departed dr-cleanup-globals dr-release-session
-    daemon-max-line-bytes daemon-max-blob-read-bytes daemon-max-tensor-blob-bytes
-    daemon-max-blobs daemon-max-verb-bytes daemon-listen-backlog daemon-socket-mode
+    daemon-max-line-bytes
+    daemon-max-verb-bytes daemon-listen-backlog daemon-socket-mode
     daemon-session-dir-mode daemon-shm-default-cap daemon-exact-policy daemon-standalone-policy
     daemon-exact-transport daemon-parse-cli daemon-parse-standalone-cli daemon-help-text
-    daemon-version-text daemon-parse-bounded-u64 daemon-session-base daemon-sock-path-ok
+    daemon-version-text daemon-parse-bounded-u64 daemon-sock-path-ok
     daemon-ready-line daemon-backend-failure daemon-empty-session daemon-empty-endpoint
-    daemon-ok-reply daemon-err-reply daemon-verb-ok daemon-handle-shape-ok daemon-blob-read-ok
-    daemon-tensor-blob-ok daemon-blob-table-ok daemon-parse-header daemon-clean-wire
+    daemon-ok-reply daemon-err-reply daemon-verb-ok daemon-parse-header daemon-clean-wire
     daemon-fmt-ok daemon-fmt-err daemon-capture-note daemon-frame-new daemon-frame-feed
     daemon-shm-text daemon-fd-present daemon-int)
 
@@ -82,12 +81,6 @@
   (def daemon-int ((n i64)) -> int n)
   ;; The C receive buffer cap includes the LF, so a complete line has at most one fewer byte.
   (def daemon-max-line-bytes () -> int 16777216)
-  ;; Regular session blobs are refused above the C read cap before allocation.
-  (def daemon-max-blob-read-bytes () -> int 268435456)
-  ;; Tensor blobs use the wider C cap and still need full-width arithmetic.
-  (def daemon-max-tensor-blob-bytes () -> int 4294967296)
-  ;; The session blob table has this many slots in the C runtime.
-  (def daemon-max-blobs () -> int 2048)
   ;; A verb token longer than this can't buy dispatcher work by growing without bound.
   (def daemon-max-verb-bytes () -> i64 64)
   ;; listen uses this backlog after bind and chmod succeed.
@@ -411,13 +404,6 @@
              ((res/Err e) (res/Err e))
              ((res/Ok spec) (res/Ok (make-daemonstandalone 'serve c spec)))))))))
 
-  ;; A roomy /dev/shm wins; otherwise only an absolute TMPDIR replaces /tmp.
-  (def daemon-session-base ((dev-shm-available int) (tmpdir (? str))) -> str
-    (cond
-      ((>= dev-shm-available 67108864) "/dev/shm")
-      ((and (stringp tmpdir) (fx> (len tmpdir) 0) (fx= (byte tmpdir 0) 47))
-       tmpdir)
-      (t "/tmp")))
   ;; sockaddr_un needs a terminating NUL, so equality with its capacity is already too long.
   (def daemon-sock-path-ok ((policy DaemonPolicy) (path str)) -> bool
     (and (fx> (len path) 0) (fx< (len path) (daemonpolicy-sun-path-cap policy))))
@@ -450,19 +436,6 @@
   (def daemon-verb-ok ((s str)) -> bool
     (and (fx> (len s) 0) (fx<= (len s) (daemon-max-verb-bytes))
          (not (fx= (byte s (fx- (len s) 1)) 95)) (verb-loop s 0)))
-  ;; Handle zero, slot zero, generation zero, and generations beyond the mask aren't live handles.
-  (def daemon-handle-shape-ok ((h int)) -> bool
-    (and (> h 0) (not (= (mod h 32768) 0)) (> (/ h 32768) 0)
-         (<= (/ h 32768) 35184372088831)))
-  ;; Blob reads require a nonnegative regular-file size within the exact read cap.
-  (def daemon-blob-read-ok ((n int)) -> bool (and (>= n 0) (<= n (daemon-max-blob-read-bytes))))
-  ;; Tensor blob sizes keep the wider cap without narrowing to a fixnum.
-  (def daemon-tensor-blob-ok ((n int)) -> bool (and (>= n 0) (<= n (daemon-max-tensor-blob-bytes))))
-  ;; A new blob needs both a free table slot and a nonzero, non-wrapping id.
-  (def daemon-blob-table-ok ((active int) (next-id int)) -> bool
-    (and (>= active 0) (< active (daemon-max-blobs)) (> next-id 0)
-         (<= next-id 18446744073709551615)))
-
   ;; Header tokens split only on space and tab, exactly as the C header leaf does.
   (def- skip-ws ((s str) (i i64)) -> i64
     (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-ws s (fx+ i 1)) i))
