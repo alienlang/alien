@@ -18,7 +18,8 @@
   ;; The checks of the reference that need no build, in the order they run.
   (def reference-checks () -> (list str)
     (list "reference A8_32 edge blocks" "reference dot products, by hand" "reference K-quant dot products, GGML golden"
-          "reference layout round trips" "reference signed-zero rules" "reference accumulators start at +0"))
+          "reference layout round trips" "reference signed-zero rules" "reference accumulators start at +0"
+          "reference NaN-dot pinned words"))
 
   ;; A passed check, up to the part of its line that may vary.
   (def- pass ((name str)) -> str (cat "[PASS] " name))
@@ -44,6 +45,10 @@
   ;; The signaling NaN records on one harness.
   (def- nan-words ((tag str)) -> str
     (pass (cat tag " keeps signaling NaN words: 4 right records accepted, 3 quieted ones rejected")))
+
+  ;; The dot-NaN records (reversed-operand words refused) on the wasm32 SIMD128 harness.
+  (def- nan-dot-words ((tag str)) -> str
+    (pass (cat tag " keeps dot NaN words: 3 right records accepted, 3 reversed ones rejected")))
 
   ;; One skip in the place of want when why names a missing tool.
   (def- or-skip ((label str) (why str) (want (list str))) -> (list str)
@@ -96,14 +101,18 @@
                                  (list (pass "NEON/DotProd leaf boundaries"))))))))
 
   ;; One wasm32 tier at one level under each engine. A missing engine is a skip of the main build, SIMD128 at -O2, which
-  ;; also takes the replays, the malformed files and the signaling NaN records.
+  ;; also takes the replays, the malformed files and the signaling and dot NaN records.
   (def- wasm ((x Suite) (n str) (tier str) (opt str) (dir str) (skipped bool)) -> (list str) (!io !fs !fs-ro !exec)
     (let* ((label (cat "bit-exact kernels wasm32 " tier " clang" opt)) (engines (Suite-engines x))
            (main (and (equal tier "wasm_simd128") (equal opt "-O2"))))
       (or-skip label (if skipped (kh/wasm-skip dir) "")
                (append (if main (missing-engines) (if (null engines) (list (cat "[SKIP] " label ": neither node nor bun found")) nil))
                        (engine-runs x n tier opt engines dir skipped)
-                       (if (and main (pairp engines)) (append (replays engines) (negatives "wasm32 simd128 harness")) nil)))))
+                       (if (and main (pairp engines))
+                         (append (replays engines)
+                                 (append (negatives "wasm32 simd128 harness")
+                                         (list (nan-dot-words "wasm32 simd128 harness"))))
+                         nil)))))
 
   ;; One skip per engine that is missing.
   (def- missing-engines () -> (list str) (!fs-ro !exec)
@@ -141,8 +150,8 @@
         ((equal kind "layouts") (layouts dir))
         ((equal kind "reference")
          (append (passes (reference-checks))
-                 (list (pass "kernel record coverage DL18: 6 shaped records, independent 2.0 cancellation and four negative controls")
-                       (pass "kernel record coverage DL14: 6 shaped records, independent 2.0 cancellation and four negative controls")
+                 (list (pass "kernel record coverage DL18: 7 shaped records, independent 2.0 cancellation and four negative controls")
+                       (pass "kernel record coverage DL14: 7 shaped records, independent 2.0 cancellation and four negative controls")
                        (pass "kernel record coverage DL28: 10 shaped records, independent 2.0 cancellation and four negative controls")
                        (pass "kernel record coverage DL24: 10 shaped records, independent 2.0 cancellation and four negative controls")
                        (pass "ref_numerics & ref_layout hostile guards: ") (pass "kernels_pack self-test: "))))

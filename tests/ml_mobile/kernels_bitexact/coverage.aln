@@ -22,21 +22,26 @@
           (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
                (hex-p x n (fx+ i 1)))))))
 
+  ;; A payload field is "-" exactly for an empty (nb=0) record, else canonical hex of n chars.
+  (def- field-p ((x str) (n i64)) -> bool
+    (if (fx= n 0) (equal x "-") (hex-p x n 0)))
+
   ;; Check the activation buffers followed by every expected result, including all rows of a token tail.
   (def- payload-p ((fs (list str)) (m i64) (nb i64) (outputs i64) (cancel bool)) -> bool
     (cond
-      ((fx> m 0) (and (pairp fs) (hex-p (car fs) (fx* nb 72) 0)
+      ((fx> m 0) (and (pairp fs) (field-p (car fs) (fx* nb 72))
                      (payload-p (cdr fs) (fx- m 1) nb outputs cancel)))
       ((fx> outputs 0) (and (pairp fs) (hex-p (car fs) 8 0) (or (not cancel) (equal (car fs) "40000000"))
                            (payload-p (cdr fs) 0 nb (fx- outputs 1) cancel)))
       (t (null fs))))
 
-  ;; Fixed dimensions cover odd/even block counts, complete tiles and 1..9 token tails, then cancellation.
+  ;; Fixed dimensions cover odd/even block counts, complete tiles and 1..9 token tails, then the empty
+  ;; call, then cancellation.
   (def- dimensions ((l2 bool)) -> (list (pair i64 i64))
     (if l2
       (list (cons 1 2) (cons 2 3) (cons 3 4) (cons 4 1) (cons 5 2) (cons 6 3)
             (cons 7 4) (cons 8 1) (cons 9 2) (cons 5 4))
-      (list (cons 1 1) (cons 1 2) (cons 1 3) (cons 1 4) (cons 1 5) (cons 1 4))))
+      (list (cons 1 1) (cons 1 2) (cons 1 3) (cons 1 4) (cons 1 5) (cons 1 0) (cons 1 4))))
 
   ;; Drop the bounded header fields before checking activation and output words.
   (def- drop-fields ((n i64) (fs (list str))) -> (list str)
@@ -49,8 +54,8 @@
            (outs (fx* rows m)))
       (and (fx= (len fs) (fx+ head (fx+ 2 (fx+ m outs)))) (equal (car fs) tag)
            (equal (nth 1 fs) (str (if l2 m nb))) (or (not l2) (equal (nth 2 fs) (str nb)))
-           (hex-p (nth head fs) (fx* 2 (fx* rows (fx* nb (if q4 16 32)))) 0)
-           (hex-p (nth (fx+ head 1) fs) (fx* 4 (fx* rows nb)) 0)
+           (field-p (nth head fs) (fx* 2 (fx* rows (fx* nb (if q4 16 32)))))
+           (field-p (nth (fx+ head 1) fs) (fx* 4 (fx* rows nb)))
            (payload-p (drop-fields (fx+ head 2) fs) m nb outs cancel))))
 
   ;; A missing, reordered, duplicated, malformed or non-cancelling record yields its family's named error.

@@ -6,6 +6,7 @@
   (import san_probe :as sp)
   (import str :as s)
   (import kernels_pack :as kp)
+  (import kernels_bitexact.quant_vectors :as qv)
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
   (export HarnessInputs run-native run-native-negatives run-hostile-native run-sanitized run-ubsan-trap run-ubsan-mutant run-archive-vectors
@@ -217,6 +218,34 @@
                                          "[FAIL] MIN record 3: got 7f802000 want 7fc02000\n")))
         (progn (print (cat "[PASS] " tag " keeps signaling NaN words: 4 right records accepted, 3 quieted ones rejected")) 0)
         (progn (print-err (cat "[FAIL] " tag " signaling NaN words: right rc=" (str (at r 0)) " " (at r 1) (at r 2)
+                               " wrong rc=" (str (at w 0)) " " (at w 1) (at w 2))) 1))))
+
+  ;; Write the dot-NaN right/wrong files: R1/R2 (DQ8) and R3 (DL18) with pinned Node-measured wants
+  ;; (right) vs the reversed-operand words (wrong). A build must accept every record of the first
+  ;; file and refuse every record of the second.
+  (def- write-nan-dot-records ((dir str)) -> i64 (!io !fs)
+    (fx+ (kp/pack-kernel-lines (qv/nan-dot-lines) (cat dir "/nan-dot-right.bin"))
+         (kp/pack-kernel-lines (qv/nan-dot-wrong-lines) (cat dir "/nan-dot-wrong.bin"))))
+
+  ;; Write both files of write-nan-dot-records into dir and run them through one harness (argv prefix,
+  ;; then the file, then tail); 0 on success.
+  (def- run-nan-dot-records ((prefix (list str)) (tail (list str)) (tag str) (dir str)) -> i64 (!io !fs !exec)
+    (if (fx= (write-nan-dot-records dir) 0) (check-nan-dot-records prefix tail tag dir) 1))
+
+  ;; Run the files of write-nan-dot-records through one harness: the right file passes cleanly and the
+  ;; wrong file fails each record with the exact reversed-word diagnostic. Mirrors check-nan-records.
+  (def- check-nan-dot-records ((prefix (list str)) (tail (list str)) (tag str) (dir str)) -> i64 (!io !exec)
+    (let* ((right (append prefix (cons (cat dir "/nan-dot-right.bin") tail)))
+           (wrong (append prefix (cons (cat dir "/nan-dot-wrong.bin") tail)))
+           (r (if (tc/wasm-harness-argv-p right) (tc/wasm-exec right) (sh/exec-cmd right "")))
+           (w (if (tc/wasm-harness-argv-p wrong) (tc/wasm-exec wrong) (sh/exec-cmd wrong ""))))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] 3 kernel records bit-exact") (equal (at r 2) "")
+               (fx= (at w 0) 1)
+               (s/contains (at w 2) (cat "[FAIL] DQ8 record 1: got 7fc00000 want ffc02000\n"
+                                         "[FAIL] DQ8 record 2: got 7fc00000 want ffc02000\n"
+                                         "[FAIL] DL18 record 3: got 7fc00000 want ffc02000\n")))
+        (progn (print (cat "[PASS] " tag " keeps dot NaN words: 3 right records accepted, 3 reversed ones rejected")) 0)
+        (progn (print-err (cat "[FAIL] " tag " dot NaN words: right rc=" (str (at r 0)) " " (at r 1) (at r 2)
                                " wrong rc=" (str (at w 0)) " " (at w 1) (at w 2))) 1))))
 
   ;; Compile one AArch64 unit with its own architecture flag into obj: the result #(rc out err).
@@ -512,14 +541,15 @@
                        (progn (print-err (cat "[FAIL] wasm32 " tier " build clang" opt ": " (at c 2))) 1))))
              (+ missing r (if (and main (fx= (tc/fails-of r) 0)) (run-wasm-extras inputs engs wasm aw dir (car vec-path)) 0)))))))
 
-  ;; The 15 replays under each engine, and the malformed and NaN records under the first one.
+  ;; The 15 replays under each engine, and the malformed, NaN and dot-NaN records under the first one.
   (def- run-wasm-extras ((inputs HarnessInputs) (engs (list str)) (wasm str) (aw str) (dir str) (vec-file str))
     -> i64 (!io !fs !fs-ro !exec)
     (if (null engs) 0
       (let ((pre (list (car engs) (HarnessInputs-wasm-driver inputs) "--dual" wasm aw)) (post (list "wasm_simd128")))
         (+ (run-wasm-kh-replays inputs engs wasm aw vec-file)
-           (run-khv1-negatives pre post "wasm32 simd128 harness" (kp/emit-bad-khv1 dir))
-           (run-nan-records pre post "wasm32 simd128 harness" dir)))))
+           (+ (run-khv1-negatives pre post "wasm32 simd128 harness" (kp/emit-bad-khv1 dir))
+              (run-nan-records pre post "wasm32 simd128 harness" dir)
+              (run-nan-dot-records pre post "wasm32 simd128 harness" dir))))))
 
   ;; Run one wasm32 harness under each engine (for relaxed modules, skips engines that reject relaxed SIMD cleanly).
   (def- run-engines ((inputs HarnessInputs) (tier str) (label str) (c (vec any)) (engines (list str)) (aw str) (wasm str)

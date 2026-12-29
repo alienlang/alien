@@ -6,7 +6,9 @@
 #include "ampk_numerics.h"
 
 /* Function types of the tier table. Native-width results match Alien-S usize and Wasm call_indirect signatures.
- * For quantization entry points, input and output buffers must not overlap. */
+ * For quantization entry points, input and output buffers must not overlap. For dot entry points, out must not
+ * overlap the inputs or the activation pointer array; a kernel may use out as scratch before return, so out is
+ * not safe for unsynchronized concurrent observation. */
 typedef size_t ampk_quant_a8_32_fn(const float *x, size_t k, uint8_t *out);
 typedef float ampk_dot_qa8_fn(const uint8_t *w, const uint8_t *a, size_t nb);
 typedef void ampk_dot_q8_0_4r_fn(const uint8_t *w, size_t rs, const uint8_t *a, size_t nb, float out[4]);
