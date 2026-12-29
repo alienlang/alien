@@ -132,68 +132,66 @@
 
 ;; ---- Requests of am_ios_s_run ----
 
-;; Argument i of the request in frame f, whole and as C's uint32_t and int32_t.
-(def- arg ((f (ptr i64 mut)) (i i64)) -> i64 (return (ptr-load-i64 f (+ i 1))))
-(def- arg-u32 ((f (ptr i64 mut)) (i i64)) -> i64 (return (bit-and (ptr-load-i64 f (+ i 1)) 4294967295)))
-(def- arg-i32 ((f (ptr i64 mut)) (i i64)) -> i64 (return (sar (shl (ptr-load-i64 f (+ i 1)) 32) 32)))
-
 ;; bind_event, or bind_tap from a host without it.
 (def- view-bind ((h c-ptr) (c i64) (f (ptr i64 mut))) -> i64
-  (let ((o (ptr Ops mut) (call-leaf ops-of h)) (id i64 (call-leaf arg-u32 f 0)) (hd i64 (call-leaf arg-u32 f 2)) (ep i64 (call-leaf arg-u32 f 3)))
+  (let ((o (ptr Ops mut) (call-leaf ops-of h)) (id i64 (bit-and (ptr-load-i64 f 1) 4294967295))
+        (hd i64 (bit-and (ptr-load-i64 f 3) 4294967295)) (ep i64 (bit-and (ptr-load-i64 f 4) 4294967295)))
     (if (ptr-null? (field-get Ops bind_event o)) (return (call-fn-ptr (field-get Ops bind_tap o) c id hd ep)))
-    (return (call-fn-ptr (field-get Ops bind_event o) c id (call-leaf arg f 1) hd ep (call-leaf arg f 4) (call-leaf arg-u32 f 5)
-              (call-leaf arg-u32 f 6)))))
+    (return (call-fn-ptr (field-get Ops bind_event o) c id (ptr-load-i64 f 2) hd ep (ptr-load-i64 f 5)
+              (bit-and (ptr-load-i64 f 6) 4294967295) (bit-and (ptr-load-i64 f 7) 4294967295)))))
 ;; Measure one text. The size replaces the first two arguments.
 (def- view-measure ((h c-ptr) (c i64) (f (ptr i64 mut))) -> i64
   (let ((o (ptr Ops mut) (call-leaf ops-of h)) (size (ptr i32 mut) (ptr-field Host size (call-leaf host h))))
     (ptr-put-i32! size 0 0) (ptr-put-i32! size 1 0)
-    (let ((rc i64 (call-fn-ptr (field-get Ops measure_text o) c (call-leaf arg f 0) (call-leaf arg f 1) (call-leaf arg-i32 f 2)
-                    (call-leaf arg-i32 f 3) (call-leaf arg f 4) (call-leaf arg f 5) (call-leaf arg f 6) (ptr-addr size)
-                    (+ (ptr-addr size) 4))))
+    (let ((rc i64 (call-fn-ptr (field-get Ops measure_text o) c (ptr-load-i64 f 1) (ptr-load-i64 f 2)
+                    (sar (shl (ptr-load-i64 f 3) 32) 32) (sar (shl (ptr-load-i64 f 4) 32) 32)
+                    (ptr-load-i64 f 5) (ptr-load-i64 f 6) (ptr-load-i64 f 7) (ptr-addr size) (+ (ptr-addr size) 4))))
       (ptr-put-i64! f 1 (ptr-load-i32 size 0)) (ptr-put-i64! f 2 (ptr-load-i32 size 1))
       (return rc))))
 ;; Requests 1..17: the AM_BP_* view callbacks, reset_all (16) and measure_text (17). 8- and 16-bit arguments truncate in the call.
 (def- view-call ((h c-ptr) (f (ptr i64 mut)) (k i64)) -> i64
-  (let ((o (ptr Ops mut) (call-leaf ops-of h)) (c i64 (call-leaf addr (field-get Host ctx (call-leaf host h))))
-        (a i64 (call-leaf arg-u32 f 0)) (b i64 (call-leaf arg-u32 f 1)) (d i64 (call-leaf arg-u32 f 2)))
+  ;; Constant frame slots keep the checked reads in this leaf, rather than calling a checked reader for every argument.
+  (let ((o (ptr Ops mut) (call-leaf ops-of h)) (c i64 (field-get Host ctx (call-leaf host h)))
+        (a i64 (bit-and (ptr-load-i64 f 1) 4294967295)) (b i64 (bit-and (ptr-load-i64 f 2) 4294967295))
+        (d i64 (bit-and (ptr-load-i64 f 3) 4294967295)))
     (return
       (cond
         ((= k 12)
-         (call-fn-ptr (field-get Ops set_frame o) c a (call-leaf arg-i32 f 1) (call-leaf arg-i32 f 2) (call-leaf arg-i32 f 3)
-           (call-leaf arg-i32 f 4)))
+         (call-fn-ptr (field-get Ops set_frame o) c a (sar (shl b 32) 32) (sar (shl d 32) 32)
+           (sar (shl (ptr-load-i64 f 4) 32) 32) (sar (shl (ptr-load-i64 f 5) 32) 32)))
         ((= k 1) (call-fn-ptr (field-get Ops create_view o) c a b))
         ((= k 7) (call-fn-ptr (field-get Ops insert_child o) c a b d))
-        ((= k 8) (call-fn-ptr (field-get Ops set_prop_i32 o) c a b (call-leaf arg-i32 f 2)))
-        ((= k 9) (call-fn-ptr (field-get Ops set_prop_str o) c a b (call-leaf arg f 2) (call-leaf arg f 3)))
+        ((= k 8) (call-fn-ptr (field-get Ops set_prop_i32 o) c a b (sar (shl d 32) 32)))
+        ((= k 9) (call-fn-ptr (field-get Ops set_prop_str o) c a b (ptr-load-i64 f 3) (ptr-load-i64 f 4)))
         ((= k 11) (call-leaf view-bind h c f))
         ((= k 17) (call-leaf view-measure h c f))
         ((= k 2) (call-fn-ptr (field-get Ops set_root o) c a))
-        ((= k 3) (call-fn-ptr (field-get Ops present_stack o) c (call-leaf arg f 0) b d))
+        ((= k 3) (call-fn-ptr (field-get Ops present_stack o) c (ptr-load-i64 f 1) b d))
         ((= k 4) (call-fn-ptr (field-get Ops remove_child o) c a b))
         ((= k 5) (call-fn-ptr (field-get Ops destroy_view o) c a))
         ((= k 6) (call-fn-ptr (field-get Ops move_child o) c a b d))
         ((= k 10) (call-fn-ptr (field-get Ops unset_prop o) c a b))
-        ((= k 13) (call-fn-ptr (field-get Ops list_window o) c a (call-leaf arg f 1)))
+        ((= k 13) (call-fn-ptr (field-get Ops list_window o) c a (ptr-load-i64 f 2)))
         ((= k 14)
-         (call-fn-ptr (field-get Ops scroll_to o) c a (call-leaf arg f 1) d (call-leaf arg f 3) (if (= (call-leaf arg f 4) 0) 0 1)))
+         (call-fn-ptr (field-get Ops scroll_to o) c a (ptr-load-i64 f 2) d (ptr-load-i64 f 4) (if (= (ptr-load-i64 f 5) 0) 0 1)))
         (t (call-fn-ptr (field-get Ops reset_all o) c))))))
 
 ;; Decode ops a[0]..a[3] of the patch a[4] into the array a[5]. a[1] is the position, which each decode advances. Decode only
 ;; a little ahead of the tree ops, so a rejected patch costs no more than that: the first op of a batch may have any size,
 ;; and the others must end within 2048 bytes of its start.
 (def- decode-batch ((profile i64) (f (ptr i64 mut))) -> i64
-  (let* ((i i64 (call-leaf arg f 0)) (n i64 (call-leaf arg f 3)) (end i64 (call-leaf arg f 2)) (near i64 (+ (call-leaf arg f 1) 2048))
+  (let* ((i i64 (ptr-load-i64 f 1)) (n i64 (ptr-load-i64 f 4)) (end i64 (ptr-load-i64 f 3)) (near i64 (+ (ptr-load-i64 f 2) 2048))
          (rc i64 0))
     (if (> near end) (set! near end))
     (while (< i n)
-      (set! rc (bp-next profile (call-leaf arg f 4) end (+ (ptr-addr f) 16) (+ (call-leaf arg f 5) (* i 136))))
+      (set! rc (bp-next profile (ptr-load-i64 f 5) end (+ (ptr-addr f) 16) (+ (ptr-load-i64 f 6) (* i 136))))
       (if (!= rc 0) (break))
       (set! i (+ i 1)) (set! end near))
     (ptr-put-i64! f 1 i)
     (return rc)))
 ;; Parse a patch header. It returns flags, view epoch, sequence, op count, and the committed epoch and sequence of the app.
 (def- read-header ((h c-ptr) (f (ptr i64 mut))) -> i64
-  (let ((b i64 (call-leaf arg f 0)) (n i64 (call-leaf arg f 1)) (at i64 (+ (ptr-addr f) 8)))
+  (let ((b i64 (ptr-load-i64 f 1)) (n i64 (ptr-load-i64 f 2)) (at i64 (+ (ptr-addr f) 8)))
     (ptr-put-i64! f 1 0) (ptr-put-i64! f 2 0) (ptr-put-i64! f 3 0) (ptr-put-i64! f 4 0)
     (let ((rc i64 (bp-header b n at (+ at 8) (+ at 16) (+ at 24))))
       (ptr-put-i64! f 5 (app-view (call-leaf app-of h))) (ptr-put-i64! f 6 (app-frame (call-leaf app-of h)))
@@ -208,7 +206,7 @@
     (return (call-leaf set-word h 90 (if (= (call-fn-ptr (field-get Host record p) (field-get Host tape p) b n) 0) 1 0)))))
 ;; Serve request k of frame f.
 (def- answer ((h c-ptr) (f (ptr i64 mut)) (k i64)) -> i64
-  (let ((app i64 (call-leaf addr (call-leaf app-of h))) (a i64 (call-leaf arg f 0)) (b i64 (call-leaf arg f 1))
+  (let ((app i64 (call-leaf app-of h)) (a i64 (ptr-load-i64 f 1)) (b i64 (ptr-load-i64 f 2))
         (pe i64 (ptr-load-i64 f 28)) (me i64 (ptr-load-i64 f 29)))
     (return
       (cond
@@ -217,8 +215,8 @@
         ((= k 20) (call-leaf read-header h f))
         ((= k 21) (call-leaf decode-batch (field-get Host profile (call-leaf host h)) f))
         ((= k 22) (app-commit app a))
-        ((= k 23) (app-abort app a (call-leaf as-i32 b)))
-        ((= k 24) (app-measures app a b (call-leaf arg f 2) pe me))
+        ((= k 23) (app-abort app a (sar (shl b 32) 32)))
+        ((= k 24) (app-measures app a b (ptr-load-i64 f 3) pe me))
         ((= k 25) (app-step app a b pe me))
         (t (call-leaf record h a b))))))
 
