@@ -1,0 +1,371 @@
+;;; RFC 8866 SDP conformance, exact metadata, streaming, CRLF emission,
+;;; slice/foreign-i64 boundaries, constant-stack stress and allocation probes.
+(import sdp_checked :as s)
+
+;; Named exact integer assertion.
+(def- eqn ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat "FAIL " name " got=" (str got) " want=" (str want)))))
+;; Named boolean assertion.
+(def- yes ((name str) (ok bool)) -> i64 (if ok 0 (error (cat "FAIL " name))))
+;; Copy a string into a preallocated vector.
+(def- fill ((x str) (i i64) (b !u8-vec) (p i64)) -> !u8-vec
+  (if (fx= i (len x)) b (fill x (fx+ i 1) (u8-vec-set b (fx+ p i) (byte x i)) p)))
+;; Exact input bytes.
+(def- bytes ((x str)) -> u8-vec (fill x 0 (u8-vec-make (len x) 0) 0))
+;; Mandatory session fields plus a session-level connection.
+(def- base () -> str "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n")
+;; Check all vector bytes against a canary.
+(def- canary ((b &u8-vec) (p i64) (e i64) (want i64)) -> i64
+  (if (fx= p e) 0 (progn (eqn "canary" (u8-vec-ref b p) want) (canary b (fx+ p 1) e want))))
+;; Check an emitted string byte-for-byte.
+(def- same ((b &u8-vec) (p i64) (x str) (i i64)) -> i64
+  (if (fx= i (len x)) 0
+    (progn (eqn "emitted byte" (u8-vec-ref b (fx+ p i)) (byte x i)) (same b p x (fx+ i 1)))))
+;; Validate a string with exact expected status and deterministic error reset.
+(def- check ((x str) (f i64) (want i64)) -> i64
+  (let* ((b (bytes x)) ((m !i64-vec) (s/sdp-validate-into b 0 (len x) f 999999 99999 99999 (i64-vec-make 12 77))))
+    (progn (eqn x (s/sdp-meta-rc m) want)
+      (yes "predicate agrees" (equal (s/sdp-valid? b 0 (len x) f 999999 99999 99999) (fx= want 0)))
+      (eqn "metadata tail" (i64-vec-ref m 10) 77)
+      (eqn "metadata tail 2" (i64-vec-ref m 11) 77)
+      (if (fx= want 0) (eqn "success end" (s/sdp-meta-offset m) (len x))
+        (progn (eqn "error lines" (s/sdp-meta-line-count m) 0)
+          (eqn "error media" (s/sdp-meta-media-count m) 0))))))
+;; Mandatory fields, strict ordering, repeatable groups and opaque extensions.
+(def- grammar () -> i64
+  (progn
+    (check (base) 0 0)
+    (check "v=0\r\no=user 0001 999999999999999999999999999 IN IP6 ::1\r\ns= \r\nt=0 0\r\n" 0 0)
+    (check "v=0\no=- 1 2 IN IP4 x\ns=-\nt=0 0\n" 1 0)
+    (check "v=0\no=- 1 2 IN IP4 x\ns=-\nt=0 0\n" 0 -3)
+    (check "" 0 -5)
+    (check "v=1\r\n" 0 -6)
+    (check "v=00\r\n" 0 -6)
+    (check "v=0\r\ns=x\r\n" 0 -5)
+    (check "v=0\r\no=- 1 2 IN IP4 x\r\ns=\r\n" 0 -6)
+    (check "v=0\r\no=- x 2 IN IP4 x\r\ns=x\r\nt=0 0\r\n" 0 -6)
+    (check "v=0\r\no=- 1 -2 IN IP4 x\r\ns=x\r\nt=0 0\r\n" 0 -6)
+    (check "v=0\r\no=- 1 2 IN IP4 x extra\r\ns=x\r\nt=0 0\r\n" 0 -6)
+    (check "v=0\r\no=- 1 2 IN  IP4 x\r\ns=x\r\nt=0 0\r\n" 0 -6)
+    (check "v=0\r\no=- 1 2 X Y addr\r\ns=x\r\ni=info\r\nu=https://example.org\r\ne=a@b\r\ne=c@d\r\np=123\r\nc=X Y addr\r\nb=AS:0003\r\nb=CT:5\r\nt=1234567890 0\r\nr=7d 1h 0 25h\r\nz=1234567890 -1h 1234567891 0\r\nt=0 0\r\nr=1h 1 0\r\nz=1234567890 0\r\nk=clear:secret\r\na=sendrecv\r\na=x:y\r\nm=audio 65535/2 UDP/TLS/RTP/SAVPF 0 111\r\ni=media\r\nc=X Y a\r\nc=X Y b\r\nb=AS:5\r\nk=prompt\r\na=rtpmap:111 opus/48000/2\r\n" 0 0)
+    (check (cat (base) "t=0 x\r\n") 0 -6)
+    (check (cat (base) "t=1 0\r\n") 0 -6)
+    (check (cat (base) "t=0000000000 0\r\n") 0 -6)
+    (check (cat (base) "r=0 1 0\r\n") 0 -6)
+    (check (cat (base) "r=01h 1 0\r\n") 0 -6)
+    (check (cat (base) "r=1h 2h\r\n") 0 -6)
+    (check (cat (base) "r=1h 1 0\r\nz=123 -1h 456\r\n") 0 -6)
+    (check (cat (base) "a=\r\n") 0 -6)
+    (check (cat (base) "a=x:\r\n") 0 -6)
+    (check (cat (base) "a=x/y:z\r\n") 0 -6)
+    (check (cat (base) "a=x\r\ni=late\r\n") 0 -5)
+    (check (cat (base) "c=IN IP4 x\r\n") 0 -5)
+    (check (cat (base) "x=unknown\r\n") 0 -5)
+    (check (cat (base) "m=audio 0 RTP/AVP 0\r\n") 0 0)
+    (check (cat (base) "m=audio 65536 RTP/AVP 0\r\n") 0 -6)
+    (check (cat (base) "m=audio -1 RTP/AVP 0\r\n") 0 -6)
+    (check (cat (base) "m=audio 9/0 RTP/AVP 0\r\n") 0 -6)
+    (check (cat (base) "m=audio 9/ RTP/AVP 0\r\n") 0 -6)
+    (check (cat (base) "m=audio 9 RTP//AVP 0\r\n") 0 -6)
+    (check (cat (base) "m=audio 9 RTP/AVP\r\n") 0 -6)
+    (check (cat (base) "m=audio 9 RTP/AVP 0 \r\n") 0 -6)
+    (check (cat (base) "m=audio 9 RTP/AVP 0\r\na=x\r\nb=AS:1\r\n") 0 -5)
+    (check "v=0\r\no=- 1 2 IN IP4 x\r\ns=x\r\nt=0 0\r\nm=audio 9 RTP/AVP 0\r\n" 0 -7)
+    (check "v=0\r\no=- 1 2 IN IP4 x\r\ns=x\r\nt=0 0\r\nm=audio 9 RTP/AVP 0\r\nc=IN IP4 x\r\n" 0 0)
+    (check "v=0\r\no=- 1 2 IN IP4 x\r\ns=x\r\nt=0 0\r\nm=audio 9 RTP/AVP 0\r\nm=video 9 RTP/AVP 1\r\nc=IN IP4 x\r\n" 0 -7)))
+;; Pin both the exact refusal status and the absolute offending line offset.
+(def- check-at ((x str) (want i64) (off i64)) -> i64
+  (let* ((b (bytes x))
+         ((m !i64-vec) (s/sdp-validate-into b 0 (len x) 0 (len x) 99 999 (s/sdp-meta-new))))
+    (progn (check x 0 want) (eqn "exact error offset" (s/sdp-meta-offset m) off))))
+;; Each RFC 8866 time-description owns its optional repeat-description and zone.
+(def- zone-order () -> i64
+  (let* ((h (sub (base) 0 (fx- (len (base)) 7))) (p (len h))
+         (tm "t=0 0\r\n") (rp "r=1h 1 0\r\n") (z "z=1234567890 0\r\n"))
+    (progn
+      (check (cat h tm rp z tm) 0 0)
+      (check (cat h tm rp z tm rp z) 0 0)
+      (check-at (cat h tm z) -5 (fx+ p (len tm)))
+      (check-at (cat h tm rp tm z) -5 (fx+ p (fx+ (fx* 2 (len tm)) (len rp))))
+      (check-at (cat h z z) -5 p)
+      (check-at (cat h z rp) -5 p)
+      (check-at (cat h tm rp z z) -5 (fx+ p (fx+ (len tm) (fx+ (len rp) (len z)))))
+      (check-at (cat h tm rp z rp) -5 (fx+ p (fx+ (len tm) (fx+ (len rp) (len z)))))
+      (check (cat h tm rp rp z tm rp z) 0 0)
+      (check (cat h tm rp "z=0 0\r\n") 0 0))))
+;; Narrow syntax regressions: empty address, timestamp width, media singletons,
+;; and repeated attributes retain exact value/order errors and valid controls.
+(def- syntax-edges () -> i64
+  (let ((media (cat (base) "m=audio 9/01 RTP/AVP 0\r\n")))
+    (progn (check media 0 0)
+      (check-at (cat media "c=IN IP4 \r\n") -6 (len media))
+      (check-at (cat (base) "t=123456789 0\r\n") -6 (len (base)))
+      (check (cat (base) "t=1234567890 0\r\n") 0 0)
+      (check-at (cat media "k=prompt\r\nk=prompt\r\n") -5 (fx+ (len media) 10))
+      (check (cat media "k=prompt\r\na=x\r\na=y\r\n") 0 0))))
+;; A short emitted line admits a value at max-len and refuses cap+1 atomically.
+;; Full-message admission also pins -2's -1 offset and both inclusive boundaries.
+(def- length-and-lf-edges () -> i64
+  (let* ((v (bytes "xy")) (x "v=0\r\no=- 1 2 IN IP4 x\r\ns=-\r\nt=0 0\r\n")
+         (n (len x)) (b (bytes x))
+         ((at !i64-vec) (s/sdp-validate-into b 0 n 0 n 99 999 (s/sdp-meta-new)))
+         ((over !i64-vec) (s/sdp-validate-into b 0 n 0 (fx- n 1) 99 999 (s/sdp-meta-new)))
+         ((dst !u8-vec) (s/sdp-emit-line-into v 0 2 97 1 0 6 (u8-vec-make 6 170)))
+         (lf (bytes "v=0\no=- 1 2 IN IP4 x\ns=-\nt=0 0\n"))
+         ((seen !i64-vec) (s/sdp-validate-into lf 0 (u8-vec-len lf) (s/FLAG-ALLOW-LF)
+                          999 99 999 (s/sdp-meta-new)))
+         ((li !i64-vec) (s/sdp-next-line-into lf 0 (u8-vec-len lf) (s/FLAG-ALLOW-LF)
+                        999 0 (s/sdp-line-new)))
+         (short (bytes "a=x\r\n")) (long (bytes "a=xy\r\n"))
+         ((la !i64-vec) (s/sdp-next-line-into short 0 5 0 3 0 (s/sdp-line-new)))
+         ((lo !i64-vec) (s/sdp-next-line-into long 0 6 0 3 0 (s/sdp-line-new))))
+    (progn
+      (eqn "short message at cap" (s/sdp-meta-rc at) 0)
+      (eqn "short message cap+1" (s/sdp-meta-rc over) -2)
+      (eqn "message cap offset" (s/sdp-meta-offset over) -1)
+      (eqn "short value at cap" (s/sdp-emit-line-check v 0 1 97 1 0 5) 5)
+      (eqn "short value cap+1" (s/sdp-emit-line-check v 0 2 97 1 0 6) -2)
+      (canary dst 0 6 170)
+      (eqn "short line at line-length cap" (s/sdp-line-slot la 0) 0)
+      (eqn "short line cap+1" (s/sdp-line-slot lo 0) -4)
+      (eqn "short line refusal cursor" (s/sdp-line-slot lo 5) 0)
+      (eqn "bare LF status" (s/sdp-meta-rc seen) 0)
+      (eqn "bare LF seen flag" (s/sdp-meta-flags-seen seen) (s/FLAG-ALLOW-LF))
+      (eqn "bare LF line status" (s/sdp-line-slot li 0) 0)
+      (eqn "bare LF line seen flag" (s/sdp-line-slot li 6) (s/FLAG-ALLOW-LF)))))
+;; Bounds, inclusive caps, lowercase framing, and immediately-behind-end bytes.
+(def- boundaries () -> i64
+  (let* ((x (base)) (n (len x)) (b (fill "a=ok\r\n" 0 (fill x 0 (u8-vec-make (fx+ n 6) 0) 0) n))
+         ((m !i64-vec) (s/sdp-validate-into b 0 n 0 n 5 99 (s/sdp-meta-new)))
+         ((cut !i64-vec) (s/sdp-validate-into b 0 (fx- n 1) 0 n 99 99 (s/sdp-meta-new)))
+         ((cap !i64-vec) (s/sdp-validate-into b 0 n 0 (fx- n 1) 99 99 (s/sdp-meta-new)))
+         ((lc !i64-vec) (s/sdp-validate-into b 0 n 0 n 4 99 (s/sdp-meta-new)))
+         ((ll !i64-vec) (s/sdp-validate-into b 0 n 0 n 99 2 (s/sdp-meta-new)))
+         ((short !i64-vec) (s/sdp-validate-into b 0 n 0 n 99 99 (i64-vec-make 3 77))))
+    (progn
+      (eqn "slice accepted" (s/sdp-meta-rc m) 0)
+      (eqn "line count" (s/sdp-meta-line-count m) 5)
+      (eqn "media count" (s/sdp-meta-media-count m) 0)
+      (eqn "attr count" (s/sdp-meta-attr-count m) 0)
+      (eqn "session connection" (s/sdp-meta-session-connection m) 1)
+      (eqn "time count" (s/sdp-meta-time-count m) 1)
+      (eqn "bytes" (s/sdp-meta-byte-count m) n)
+      (eqn "seen" (s/sdp-meta-flags-seen m) 0)
+      (eqn "CR continuation behind end" (s/sdp-meta-rc cut) -3)
+      (eqn "message cap" (s/sdp-meta-rc cap) -2)
+      (eqn "line cap" (s/sdp-meta-rc lc) -8)
+      (eqn "line length cap" (s/sdp-meta-rc ll) -4)
+      (eqn "short clear" (i64-vec-ref short 2) -1)
+      (yes "negative start" (not (s/sdp-valid? b -1 n 0 n 99 99)))
+      (yes "end overflow" (not (s/sdp-valid? b 0 1152921504606846975 0 n 99 99)))
+      (yes "negative end" (not (s/sdp-valid? b 0 -1152921504606846976 0 n 99 99)))
+      (yes "bad flags" (not (s/sdp-valid? b 0 n 1152921504606846975 n 99 99)))
+      (check (cat (base) "A=x\r\n") 0 -3)
+      (check (cat (base) "aa=x\r\n") 0 -3)
+      (check (cat (base) "a=x\r") 1 -3)
+      (check (cat (base) "a=x\ny\r\n") 1 -3))))
+;; Verify every raw accessor rejects corrupt full-width slots and indices.
+(def- raw-slots ((m &i64-vec)) -> i64
+  (let ((v -1))
+    (progn
+      (eqn "raw status" (s/sdp-meta-rc m) -1)
+      (eqn "raw offset" (s/sdp-meta-offset m) -1)
+      (eqn "raw lines" (s/sdp-meta-line-count m) -1)
+      (eqn "raw media" (s/sdp-meta-media-count m) -1)
+      (eqn "raw attrs" (s/sdp-meta-attr-count m) -1)
+      (eqn "raw connection" (s/sdp-meta-session-connection m) -1)
+      (eqn "raw flags" (s/sdp-meta-flags-seen m) -1)
+      (eqn "raw times" (s/sdp-meta-time-count m) -1)
+      (eqn "raw bytes" (s/sdp-meta-byte-count m) -1)
+      (eqn "raw line slot" (s/sdp-line-slot m 2) -1)
+      (eqn "raw line status" (s/sdp-line-slot m 0) -1)
+      (eqn "raw media status" (s/sdp-media-slot m 0) -1)
+      (eqn "raw media slot" (s/sdp-media-slot m 11) -1)
+      (eqn "every raw iterator slot" (raw-items m 0 0) -20)
+      (eqn "raw line index" (s/sdp-line-slot m v) -1)
+      (eqn "raw media index" (s/sdp-media-slot m v) -1))))
+;; Walk line items in linear time with reusable storage.
+(def- lines ((b &u8-vec) (p i64) (e i64) (sec i64) (n i64) (m !i64-vec)) -> i64
+  (let (((it !i64-vec) (s/sdp-next-line-into b p e 0 99999 sec m)))
+    (if (fx= (s/sdp-line-slot it 0) 1) n
+      (let ((next (s/sdp-line-slot it 5)) (idx (s/sdp-line-slot it 4)))
+        (progn (eqn "line item rc" (s/sdp-line-slot it 0) 0)
+          (yes "line progresses" (fx> next p))
+          (lines b next e idx (fx+ n 1) it))))))
+;; Check slot four at every session and media line, not only at media headers.
+(def- section-walk ((b &u8-vec) (p i64) (e i64) (sec i64) (n i64) (m !i64-vec)) -> i64
+  (let (((it !i64-vec) (s/sdp-next-line-into b p e 0 999 sec m)))
+    (if (fx= n 11)
+      (progn (eqn "section exhaustion" (s/sdp-line-slot it 0) 1)
+        (eqn "exhausted section" (s/sdp-line-slot it 4) 2) n)
+      (let ((want (cond ((fx< n 6) 0) ((fx< n 9) 1) (t 2))))
+        (progn (eqn "section line status" (s/sdp-line-slot it 0) 0)
+          (eqn "exact section slot" (s/sdp-line-slot it 4) want)
+          (section-walk b (s/sdp-line-slot it 5) e (s/sdp-line-slot it 4) (fx+ n 1) it))))))
+;; Session attributes and two multi-line media blocks exercise every section slot.
+(def- section-edges () -> i64
+  (let* ((x (cat (base) "a=session\r\nm=audio 9 RTP/AVP 0\r\ni=first\r\na=x\r\nm=video 9 RTP/AVP 1\r\na=y\r\n"))
+         (b (bytes x)))
+    (progn (check x 0 0)
+      (eqn "exact section walk" (section-walk b 0 (len x) 0 0 (s/sdp-line-new)) 11))))
+;; Walk media items without prefix rescans and verify numeric metadata.
+(def- medias ((b &u8-vec) (p i64) (e i64) (sec i64) (m !i64-vec)) -> i64
+  (let (((it !i64-vec) (s/sdp-next-media-into b p e 0 99999 sec m)))
+    (if (fx= (s/sdp-media-slot it 0) 1) sec
+      (let ((next (s/sdp-media-slot it 11)) (idx (s/sdp-media-slot it 12)))
+        (progn (eqn "media item rc" (s/sdp-media-slot it 0) 0)
+          (eqn "media port" (s/sdp-media-slot it 3) 9)
+          (eqn "media port count" (s/sdp-media-slot it 4) 1)
+          (eqn "media index" idx (fx+ sec 1))
+          (yes "media progresses" (fx> next p))
+          (medias b next e idx it))))))
+;; Build repeated lines in a single vector, not quadratic string concatenation.
+(def- repeat-lines ((x str) (n i64) (b !u8-vec) (p i64)) -> !u8-vec
+  (if (fx= n 0) b (repeat-lines x (fx- n 1) (fill x 0 b p) (fx+ p (len x)))))
+;; 5000 attributes and 5000 media sections exercise every parser loop on Wasm.
+(def- stress () -> i64
+  (let* ((x (base)) (ml "m=audio 9 RTP/AVP 0\r\n")
+         (ae (fx+ (len x) 25000)) (me (fx+ (len x) (fx* 5000 (len ml))))
+         (a (repeat-lines "a=x\r\n" 5000 (fill x 0 (u8-vec-make ae 0) 0) (len x)))
+         (b (repeat-lines ml 5000 (fill x 0 (u8-vec-make me 0) 0) (len x)))
+         ((am !i64-vec) (s/sdp-validate-into a 0 ae 0 ae 5005 99999 (s/sdp-meta-new)))
+         ((mm !i64-vec) (s/sdp-validate-into b 0 me 0 me 5005 99999 (s/sdp-meta-new))))
+    (progn (eqn "attribute stress rc" (s/sdp-meta-rc am) 0)
+      (eqn "attribute stress count" (s/sdp-meta-attr-count am) 5000)
+      (eqn "media stress rc" (s/sdp-meta-rc mm) 0)
+      (eqn "media stress count" (s/sdp-meta-media-count mm) 5000)
+      (eqn "line stress walk" (lines a 0 ae 0 0 (s/sdp-line-new)) 5005)
+      (eqn "media stress walk" (medias b 0 me 0 (s/sdp-media-new)) 5000))))
+;; Canonical CRLF output and error atomicity, including nonzero wp/dlen.
+(def- emission () -> i64
+  (let* ((b (bytes "xxhello\r\n")) (r (s/sdp-emit-line-check b 2 7 97 5 3 20))
+         ((d !u8-vec) (s/sdp-emit-line-into b 2 7 97 5 3 20 (u8-vec-make 20 170)))
+         ((bad !u8-vec) (s/sdp-emit-line-into b 2 9 97 9 3 20 (u8-vec-make 20 170)))
+         ((room !u8-vec) (s/sdp-emit-line-into b 2 7 97 9 3 11 (u8-vec-make 20 170)))
+         ((physical !u8-vec) (s/sdp-emit-line-into b 2 7 97 9 3 30 (u8-vec-make 20 170))))
+    (progn (eqn "emit next" r 12) (same d 3 "a=hello\r\n" 0)
+      (canary d 0 3 170) (canary d 12 20 170)
+      (canary bad 0 20 170) (canary room 0 20 170) (canary physical 0 20 170)
+      (eqn "emit invalid type" (s/sdp-emit-line-check b 2 7 65 9 0 20) -1)
+      (eqn "emit negative wp" (s/sdp-emit-line-check b 2 7 97 9 -1 20) -1)
+      (eqn "emit huge dlen" (s/sdp-emit-line-check b 2 7 97 9 0 -1) -1)
+      (eqn "emit cap" (s/sdp-emit-line-check b 2 7 97 0 0 20) -2)
+      (eqn "emit end slice" (s/sdp-emit-line-check b 2 7 97 5 0 9) 9)
+      (eqn "emit empty" (s/sdp-emit-line-check b 2 2 97 0 0 4) 4))))
+;; Early refusal is independent of a 1 MiB source's contents.
+(def- early-loop ((b &u8-vec) (n i64) (m !i64-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx= n 0) (progn (canary d 0 8 170) acc)
+    (let* (((next !i64-vec) (s/sdp-validate-into b 0 1048576 0 0 999999 999999 m))
+           (a (s/sdp-meta-rc next))
+           (c (s/sdp-emit-line-check b 0 1048576 97 1048576 0 0))
+           ((out !u8-vec) (s/sdp-emit-line-into b 0 1048576 97 1048576 0 0 d)))
+      (early-loop b (fx- n 1) next out (fx+ acc (fx+ a c))))))
+;; Timed externally; 10000 refusals include both spaces and valid ASCII bytes.
+(def early-refusals () -> i64
+  (fx+ (early-loop (u8-vec-make 1048576 32) 5000 (s/sdp-meta-new) (u8-vec-make 8 170) 0)
+       (early-loop (u8-vec-make 1048576 97) 5000 (s/sdp-meta-new) (u8-vec-make 8 170) 0)))
+;; Repeated full validation for accepted scaling inputs.
+(def- scale-loop ((b &u8-vec) (e i64) (n i64) (m !i64-vec) (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (let* (((next !i64-vec) (s/sdp-validate-into b 0 e 0 e 999999 999999 m))
+           (v (if (fx= (s/sdp-meta-rc next) 0) (s/sdp-meta-byte-count next) -999999)))
+      (scale-loop b e (fx- n 1) next (fx+ acc v)))))
+;; Exact accepted 64 KiB/256 KiB messages with one large attribute value.
+(def scaling-probe ((sz i64) (n i64)) -> i64
+  (let* ((x (cat (base) "a=x:"))
+         (b (u8-vec-set (u8-vec-set (fill x 0 (u8-vec-make sz 97) 0) (fx- sz 2) 13) (fx- sz 1) 10)))
+    (scale-loop b sz n (s/sdp-meta-new) 0)))
+;; Read every raw iterator slot, including status, without boxing foreign values.
+(def- raw-items ((m &i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx= i 13) acc
+    (raw-items m (fx+ i 1)
+      (fx+ acc (fx+ (s/sdp-media-slot m i) (if (fx< i 7) (s/sdp-line-slot m i) 0))))))
+;; Sum every raw metadata accessor. Values must stay unboxed on all native modes.
+(def- raw-sum ((m &i64-vec)) -> i64
+  (fx+ (fx+ (fx+ (s/sdp-meta-rc m) (s/sdp-meta-offset m))
+               (fx+ (s/sdp-meta-line-count m) (s/sdp-meta-media-count m)))
+    (fx+ (fx+ (s/sdp-meta-attr-count m) (s/sdp-meta-session-connection m))
+      (fx+ (fx+ (s/sdp-meta-flags-seen m) (s/sdp-meta-time-count m))
+        (fx+ (s/sdp-meta-byte-count m) (raw-items m 0 0))))))
+;; Nonconstant checksum over actual parser/iterator/emitter calls and corrupt slots.
+(def- probe-loop ((b &u8-vec) (v &u8-vec) (raw &i64-vec) (n i64) (plant i64)
+                  (m !i64-vec) (li !i64-vec) (mi !i64-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (let* (((nm !i64-vec) (s/sdp-validate-into b 0 (u8-vec-len b) 0 9999 9999 9999 m))
+           ((nl !i64-vec) (s/sdp-next-line-into b 0 (u8-vec-len b) 0 9999 0 li))
+           ((ni !i64-vec) (s/sdp-next-media-into b 0 (u8-vec-len b) 0 9999 0 mi))
+           (r (s/sdp-emit-line-check v 0 1 97 1 0 16))
+           ((nd !u8-vec) (s/sdp-emit-line-into v 0 1 97 1 0 16 d))
+           (p (if (fx= plant 1) (i64-vec-ref (i64-vec-make 13 n) 0) n))
+           (z (fx+ (raw-sum raw) (fx+ (s/sdp-meta-line-count nm)
+                (fx+ (s/sdp-line-slot nl 1) (fx+ (s/sdp-media-slot ni 3) (fx+ r (u8-vec-ref nd 0)))))))
+           (ok (if (s/sdp-valid? b 0 (u8-vec-len b) 0 9999 9999 9999) 1 0)))
+      (probe-loop b v raw (fx- n 1) plant nm nl ni nd
+        (fxand (fx+ (fx* acc 31) (fx+ z (fx+ ok (fxand p 1)))) 1073741823)))))
+;; k selects INT64_MAX, INT64_MIN or 2^60; plant=1 allocates as a positive control.
+(def gc-probe ((k i64) (n i64) (plant i64)) -> i64
+  (fxand (probe-loop (bytes (cat (base) "m=audio 9 RTP/AVP 0\r\n")) (bytes "x")
+    (case k (0 (i64-vec-make 13 9223372036854775807))
+      (1 (i64-vec-make 13 -9223372036854775808))
+      (else (i64-vec-make 13 1152921504606846976))) n plant (s/sdp-meta-new) (s/sdp-line-new) (s/sdp-media-new)
+    (u8-vec-make 16 170) 0) 7))
+;; General i64 argument entry point used by the external bignum refusal gate.
+(def argument-probe ((v i64)) -> i64
+  (let ((b (bytes (base)))) (if (s/sdp-valid? b v (u8-vec-len b) 0 99999 99999 99999) 1 0)))
+;; Deterministic runner probes with exact stdout.
+(def checked-probes () -> str
+  (progn (eqn "early" (early-refusals) -110000)
+    (eqn "scaling small" (scaling-probe 65536 1) 65536)
+    (eqn "scaling large" (scaling-probe 262144 1) 262144)
+    "SDP_CHECKED_PROBES_OK"))
+;; Independent literal RFC token ranges for the exhaustive byte-position test.
+(def- token-ref? ((c i64)) -> bool
+  (or (fx= c 33) (and (fx>= c 35) (fx<= c 39)) (and (fx>= c 42) (fx<= c 43))
+      (and (fx>= c 45) (fx<= c 46)) (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 94) (fx<= c 126))))
+;; Sweep all 256 bytes as an attribute field and emitter value, checking canaries.
+(def- byte-sweep ((c i64)) -> i64
+  (if (fx= c 256) 0
+    (let* ((x (cat (base) "a=x\r\n")) (e (len x))
+           (b (u8-vec-set (fill x 0 (u8-vec-make e 0) 0) (fx- e 3) c))
+           (v (u8-vec-make 1 c))
+           ((m !i64-vec) (s/sdp-validate-into b 0 e 0 e 999 999 (s/sdp-meta-new)))
+           (bad (or (fx= c 0) (fx= c 10) (fx= c 13)))
+           (r (s/sdp-emit-line-check v 0 1 97 1 1 7))
+           ((d !u8-vec) (s/sdp-emit-line-into v 0 1 97 1 1 7 (u8-vec-make 7 170))))
+      (progn
+        (eqn "attribute byte" (s/sdp-meta-rc m) (cond (bad -3) ((token-ref? c) 0) (t -6)))
+        (eqn "emitter byte" r (if bad -3 6))
+        (if bad (canary d 0 7 170)
+          (progn (eqn "emit left" (u8-vec-ref d 0) 170)
+            (eqn "emit right" (u8-vec-ref d 6) 170)
+            (eqn "emit payload" (u8-vec-ref d 3) c)))
+        (byte-sweep (fx+ c 1))))))
+;; Deep emitter loops and iterator framing stop at the logical end even when the
+;; physical buffer contains the exact missing continuation byte.
+(def- iterator-and-emitter-bounds () -> i64
+  (let* ((b (bytes "a=x\r\nm=audio 9 RTP/AVP 0\r\n"))
+         ((li !i64-vec) (s/sdp-next-line-into b 0 4 0 99 0 (s/sdp-line-new)))
+         ((mi !i64-vec) (s/sdp-next-media-into b 5 (fx- (u8-vec-len b) 1) 0 99 0 (s/sdp-media-new)))
+         (v (u8-vec-make 50000 120))
+         (r (s/sdp-emit-line-check v 0 50000 97 50000 1 50006))
+         ((d !u8-vec) (s/sdp-emit-line-into v 0 50000 97 50000 1 50006 (u8-vec-make 50006 170))))
+    (progn (eqn "iterator CR behind end" (s/sdp-line-slot li 0) -3)
+      (eqn "iterator error cursor" (s/sdp-line-slot li 5) 0)
+      (eqn "media CR behind end" (s/sdp-media-slot mi 0) -3)
+      (eqn "media seek error cursor" (s/sdp-media-slot mi 11) 5)
+      (eqn "deep emit next" r 50005)
+      (canary d 3 50003 120)
+      (eqn "deep left" (u8-vec-ref d 0) 170)
+      (eqn "deep right" (u8-vec-ref d 50005) 170)
+      (eqn "deep CR" (u8-vec-ref d 50003) 13)
+      (eqn "deep LF" (u8-vec-ref d 50004) 10))))
+;; Full pure suite in every optimization mode and supported target.
+(def main () -> str
+  (progn (grammar) (zone-order) (syntax-edges) (length-and-lf-edges)
+    (boundaries) (emission) (section-edges)
+    (raw-slots (i64-vec-make 13 9223372036854775807))
+    (raw-slots (i64-vec-make 13 -9223372036854775808))
+    (raw-slots (i64-vec-make 13 1152921504606846976)) (stress)
+    (byte-sweep 0) (iterator-and-emitter-bounds)
+    "SDP_CHECKED_OK ALL_TESTS_PASSED"))
