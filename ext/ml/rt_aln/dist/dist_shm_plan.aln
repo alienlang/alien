@@ -1,0 +1,1035 @@
+;;; ext/ml/rt_aln/dist/dist_shm_plan.aln -- pure planners and strict argument
+;;; parsing for the Pure-Alien distributed SHM/DMA, one-shot and graph runtime.
+;;; Native maps, lists and strings carry every plan; no flat byte-slice records,
+;;; no C-ABI shims and no effects live here.
+
+(module dist_shm_plan
+  (export dsh-parse-i64 dsh-parse-u64 dsh-parse-bound dsh-parse-env-u64
+          dsh-i32 dsh-dtype-size dsh-nccl-dtype dsh-redop dsh-offset dsh-lanes
+          dsh-validate-ag-rs dsh-reduce-plan dsh-ag-chunk dsh-rs-step
+          dsh-cp-direction dsh-cp-prepare-plan dsh-cp-ops dsh-rs-work
+          dsh-cp-work dsh-shm-name-ok dsh-recs-ok dsh-cap-phase1-ok
+          dsh-cap-route dsh-cap-rmsnorm-ok dsh-cap-chunk dsh-zc-nctas
+          dsh-row-blocks dsh-tmo-ns dsh-os-mask dsh-os-cfg-bytes
+          dsh-os-req-mask dsh-os-req-two dsh-os-geom dsh-os-cands
+          dsh-os-eligible dsh-os-twoshot dsh-os-blocks dsh-ts-blocks
+          dsh-os-tmo-ns dsh-os-why dsh-graph-req dsh-mark-stride
+          dsh-timeout-ms dsh-pending-refuses dsh-shm-clamp-cap
+          dsh-shm-upload dsh-shm-bulk dsh-shm-text dsh-le dsh-bytes-le
+          dsh-fnv dsh-boot-id dsh-pool-range dsh-ar-slice-range
+          dsh-setup-ranges dsh-align dsh-mm-probe dsh-flag dsh-extent
+          dsh-local-split-ok dsh-split-status dsh-addr-ok dsh-gen-next)
+
+  ;; One ASCII digit value, or -1. Strict parsers share it so signs cannot drift.
+  (def- digit ((s str) (i i64)) -> i64
+    (let ((d (- (byte s i) 48))) (if (and (>= d 0) (<= d 9)) d -1)))
+
+  ;; Fold decimal digits from i, returning nil on the first non-digit or empty
+  ;; run. The value saturates above 2^64, so a long token stays linear time.
+  (def- digits ((s str) (i i64) (acc any) (any? bool)) -> (list any)
+    (if (>= i (len s))
+      (list any? acc)
+      (let ((d (digit s i)))
+        (if (< d 0)
+          (list nil 0)
+          (digits s (+ i 1) (if (> acc 18446744073709551615) acc (+ (* acc 10) d)) t)))))
+
+  ;; Strict signed decimal in [lo, hi]: optional minus, never plus, whole token.
+  (def dsh-parse-i64 ((s str) (lo any) (hi any)) -> any
+    (if (= (len s) 0)
+      nil
+      (let* ((neg (= (byte s 0) 45))
+             (r (digits s (if neg 1 0) 0 nil))
+             (v (if neg (- 0 (nth 1 r)) (nth 1 r))))
+        (if (and (car r) (>= v lo) (<= v hi)) v nil))))
+
+  ;; The i32 argument class most wire verbs use, kept in one place.
+  (def dsh-i32 ((s str)) -> any (dsh-parse-i64 s -2147483648 2147483647))
+
+  ;; Strict unsigned decimal through 2^64-1; handles and byte counts use it.
+  (def dsh-parse-u64 ((s str)) -> any
+    (let* ((r (digits s 0 0 nil)) (v (nth 1 r)))
+      (if (and (car r) (<= v 18446744073709551615)) v nil)))
+
+  ;; ASCII whitespace as in strtoll: space plus tab through carriage return.
+  (def- ws? ((c i64)) -> bool (or (= c 32) (and (>= c 9) (<= c 13))))
+  ;; Index of the first non-whitespace byte, or len when all whitespace.
+  (def- ws-skip ((s str) (i i64)) -> i64
+    (if (and (< i (len s)) (ws? (byte s i))) (ws-skip s (+ i 1)) i))
+  ;; Bounded signed decimal with at most one sign, plus or minus, as the
+  ;; one-shot value parser did. Leading ASCII whitespace is skipped as in
+  ;; strtoll, so wire tokens with a leading space still parse cleanly.
+  (def dsh-parse-bound ((s str) (lo any) (hi any)) -> any
+    (let ((t (sub s (ws-skip s 0) (len s))))
+      (cond ((or (< (len t) 2) (not (= (byte t 0) 43))) (dsh-parse-i64 t lo hi))
+            ((< (digit t 1) 0) nil)
+            (t (dsh-parse-i64 (sub t 1 (len t)) lo hi)))))
+
+  ;; Unsigned env override in [lo, hi], or nil when unset, empty or malformed.
+  (def dsh-parse-env-u64 ((s any) (lo any) (hi any)) -> any
+    (if (or (null s) (equal s ""))
+      nil
+      (let ((v (dsh-parse-u64 s)))
+        (if (and (not (null v)) (>= v lo) (<= v hi)) v nil))))
+
+  ;; A driver flag or handle is present only when it is not nil and not zero.
+  ;; Zero is true in Alien, so a bare condition would accept a missing handle.
+  (def dsh-flag ((v any)) -> bool
+    (cond ((null v) nil) ((fixnump v) (not (= v 0))) (t t)))
+
+  ;; Byte extent of n elements, or nil when it leaves the signed 64-bit range.
+  ;; The product is exact here, so a wrapped size can never look small.
+  (def dsh-extent ((n any) (width any)) -> any
+    (let ((b (* n width)))
+      (if (or (< n 0) (<= width 0) (> b 9223372036854775807)) nil b)))
+
+  ;; Device address range check in exact unsigned 64-bit arithmetic. A valid
+  ;; range has a nonzero start within 2^64-1 and a count that stays within
+  ;; 2^64. The top bit is part of the unsigned address space, so values at
+  ;; or above 2^63 are valid starts and only the sum decides overflow.
+  (def dsh-addr-ok ((addr any) (nbytes any)) -> bool
+    (and (integerp addr) (integerp nbytes) (> addr 0)
+         (<= addr 18446744073709551615) (>= nbytes 0)
+         (<= (+ addr nbytes) 18446744073709551616)))
+
+  ;; Next generation value, or nil when it leaves 1..2^63-1. A stored
+  ;; generation in that range never wraps into zero or a negative value.
+  (def dsh-gen-next ((gen any)) -> any
+    (let ((n (+ gen 1)))
+      (if (and (integerp gen) (>= gen 0) (>= n 1)
+               (<= n 9223372036854775807)) n nil)))
+
+  ;; One-rank all-to-all splits: one count per side, never negative, equal to
+  ;; each other and to both tensors, because the copy moves the whole input.
+  (def dsh-local-split-ok ((send any) (recv any) (in-n i64) (out-n i64)) -> bool
+    (and (pairp send) (pairp recv) (null (cdr send)) (null (cdr recv))
+         (fixnump (car send)) (fixnump (car recv)) (>= (car send) 0)
+         (= (car send) (car recv)) (= (car send) in-n) (= (car recv) out-n)))
+
+  ;; All-to-all split verdict for an NCCL group, in the original order: 0 valid,
+  ;; -20 wrong world or list length, -22 negative count, -23 total overflow,
+  ;; -24 totals that don't match the tensors, -25 different counts to itself.
+  (def dsh-split-status ((w i64) (arg-w i64) (rank i64) (send any) (recv any)
+                         (in-n i64) (out-n i64)) -> i64
+    (if (or (not (= w arg-w)) (< rank 0) (>= rank w)
+            (not (= (len send) w)) (not (= (len recv) w)))
+      -20
+      (let ((tot (split-totals send recv 0 0)))
+        (cond ((fixnump tot) tot)
+              ((or (not (= (car tot) in-n)) (not (= (cdr tot) out-n))) -24)
+              ((not (= (nth rank send) (nth rank recv))) -25)
+              (t 0)))))
+
+  ;; Exact send and receive totals as a pair, or the first bad count's verdict.
+  (def- split-totals ((send any) (recv any) (a any) (b any)) -> any
+    (cond ((null send) (cons a b))
+          ((or (not (integerp (car send))) (not (integerp (car recv)))
+               (< (car send) 0) (< (car recv) 0)) -22)
+          ((or (> (+ a (car send)) 9223372036854775807)
+               (> (+ b (car recv)) 9223372036854775807)) -23)
+          (t (split-totals (cdr send) (cdr recv) (+ a (car send))
+                           (+ b (car recv))))))
+
+  ;; Exact Phase-1 dtype widths: F32/F64/I32/U32/I64/U64/BOOL/F16/BF16/U8.
+  (def dsh-dtype-size ((dt i64)) -> i64
+    (cond ((or (= dt 0) (= dt 2) (= dt 3)) 4)
+          ((or (= dt 1) (= dt 4) (= dt 5)) 8)
+          ((or (= dt 7) (= dt 8)) 2)
+          ((or (= dt 6) (= dt 9)) 1)
+          (t 0)))
+
+  ;; Dtypes that NCCL can move: every one with a width except BOOL (6).
+  (def dsh-nccl-dtype ((dt i64)) -> bool
+    (and (not (= dt 6)) (> (dsh-dtype-size dt) 0)))
+
+  ;; Reduction name to code: sum 0, mean/avg 1, max 2 only when allowed.
+  ;; The DMA path adds one to this code, so 0 there means an invalid op.
+  (def dsh-redop ((s any) (allow-max bool)) -> i64
+    (cond ((equal s "sum") 0)
+          ((equal s "mean") 1)
+          ((and allow-max (equal s "max")) 2)
+          (t -1)))
+
+  ;; Round n up to a multiple of g, with g <= 1 as the identity. Negative
+  ;; counts are rejected as zero, so a bad plan never looks like a span.
+  (def dsh-align ((n i64) (g i64)) -> i64
+    (cond ((< n 0) 0) ((<= g 1) n) (t (* (/ (+ n (- g 1)) g) g))))
+
+  ;; All shared-memory byte geometry in one switch. Kinds 0..5 cover eager
+  ;; AG/RS/AR, 6..8 context-parallel KV/dKV, and 9..12 capture-safe DMA.
+  ;; A negative argument is rejected, so a bad span never yields an offset.
+  (def dsh-offset ((kind i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+    (cond
+      ((or (< kind 0) (< a 0) (< b 0) (< c 0) (< d 0)) -1)
+      ((= kind 0) (+ 8192 (* (+ (* a 4) b) 4194304)))
+      ((= kind 1) (+ 8192 (* a 16777216)))
+      ((= kind 2) (+ 8192 (* a 16777216) (* (+ (* (+ (* b a) c) 8) d) 1048576)))
+      ((= kind 3) (+ 8192 (* a 16777216) (* (* a a) 8388608) (* (+ (* b 8) c) 1048576)))
+      ((= kind 4) (+ 8192 (* a 16777216) (* (* a a) 8388608) (* a 8388608) (* b 1048576)))
+      ((= kind 5) (+ 8192 (* a 16777216) (* (* a a) 8388608) (* (+ a 1) 8388608)))
+      ((= kind 6) (* (+ (* b 2) c) a))
+      ((= kind 7) (+ (* (* a 2) b) (* (+ (* (fxand d 65535) 2) (fxshr d 16)) c)))
+      ((= kind 8) (+ (* (* a 2) b) (* (* a 2) c) (* d c)))
+      ((= kind 9) (+ 40960 (* (+ (* a 4) b) 2097152)))
+      ((= kind 10) (+ 40960 (* a 8388608)))
+      ((= kind 11) (+ 40960 (* a 8388608) (* (+ (* b 2) c) 1048576)))
+      ((= kind 12) (+ 40960 (* a 8388608) (* a 2097152)))
+      (t -1)))
+
+  ;; Rank q for lane i: AG lists self first, then peers in ascending order.
+  (def- lane-rank ((mode i64) (w i64) (r i64) (i i64)) -> i64
+    (cond ((= mode 2) r)
+          ((not (= mode 0)) i)
+          ((= i 0) r)
+          ((<= i r) (- i 1))
+          (t i)))
+
+  ;; Build lanes 0..n-1 as maps, hoisting every rank-dependent address.
+  (def- lanes-loop ((mode i64) (w i64) (r i64) (bytes i64) (i i64) (n i64)
+                    (acc (list any))) -> (list any)
+    (if (>= i n)
+      (reverse acc)
+      (let ((q (lane-rank mode w r i)))
+        (lanes-loop mode w r bytes (+ i 1) n
+          (cons (map 'rank q
+                     'shm (if (= mode 0) (dsh-offset 0 q 0 0 0)
+                            (dsh-offset 2 w q r 0))
+                     'tensor (if (= mode 2) 0 (* q bytes))
+                     'ctl (* q 8))
+                acc)))))
+
+  ;; Lanes for AG (0), RS (1) or AR (2), or nil when DMA can't take the shape.
+  ;; Worlds outside 2..8, empty and unaligned transfers fall back cleanly.
+  (def dsh-lanes ((mode i64) (w i64) (r i64) (bytes i64)) -> any
+    (if (or (< w 2) (> w 8) (< r 0) (>= r w) (<= bytes 0)
+            (not (= (mod bytes 16) 0)) (< mode 0) (> mode 2))
+      nil
+      (map 'lanes (lanes-loop mode w r bytes 0 (if (= mode 2) 1 w) nil)
+           'result (if (= mode 2) (dsh-offset 4 w 0 0 0)
+                     (dsh-offset 3 w r 0 0)))))
+
+  ;; Shape verdict for AG and RS: 0 valid, -1 wrong counts, -2 aliased RS.
+  (def dsh-validate-ag-rs ((kind i64) (w i64) (in-n i64) (out-n i64)
+                           (alias bool)) -> i64
+    (cond ((or (<= w 0) (< in-n 0) (< out-n 0)) -1)
+          ((= kind 0) (if (= out-n (* in-n w)) 0 -1))
+          ((or (not (= (fxmod in-n w) 0)) (not (= out-n (/ in-n w)))) -1)
+          (alias -2)
+          (t 0)))
+
+  ;; Adaptive all-reduce chunk: small messages pipeline finer than large ones.
+  (def- ar-chunk ((bytes i64)) -> i64
+    (cond ((<= bytes 524288) 131072) ((<= bytes 4194304) 262144)
+          ((<= bytes 16777216) 524288) (t 1048576)))
+
+  ;; Full RS/AR plan, or (err rc) with the caller's exact message classes:
+  ;; -1 counts, -2 slice bounds or aliasing, -3 overflow. Worlds 9..256 keep
+  ;; their byte offset and full-slice flag with use-dma off for the fallback.
+  (def dsh-reduce-plan ((q any)) -> any
+    (let* ((w (get q 'w)) (ar (get q 'ar)) (ni (get q 'in-numel))
+           (no (get q 'out-numel)) (slice (get q 'slice))
+           (esz (if (get q 'bf16) 2 4))
+           (off (if (and ar slice) (get q 'off) 0))
+           (n (cond ((not ar) no) (slice (get q 'n)) (t ni)))
+           (rc0 (cond
+                 ((or (< w 1) (> w 256) (< (get q 'rank) 0)
+                      (>= (get q 'rank) w) (< ni 0) (< no 0)) -3)
+                 ((not ar) (dsh-validate-ag-rs 1 w ni no (get q 'alias)))
+                 ((not slice) (if (= ni no) 0 -1))
+                 ((or (< off 0) (< n 0) (> off ni) (> n (- ni off))
+                      (> off no) (> n (- no off))) -2)
+                 (t 0)))
+           (rc (if (and (= rc0 0) (> (* (+ off n) esz) 1152921504606846975))
+                 -3 rc0)))
+      (if (not (= rc 0))
+        (cons 'err rc)
+        (let* ((bytes (* n esz))
+               (chsz (if ar (ar-chunk bytes) 1048576))
+               (r (get q 'rank)))
+          (cons 'ok
+              (map 'nch (if (= bytes 0) 0 (/ (+ bytes (- chsz 1)) chsz))
+                   'bytes bytes 'byte-off (* off esz) 'numel n 'chunk chsz
+                   'use-dma (and (>= w 2) (<= w 8)
+                                 (>= bytes (if ar 262144 1))
+                                 (= (mod bytes 16) 0))
+                   'full-slice (and ar (= off 0) (= n ni) (= ni no))
+                   'tmo-ms (if (> (get q 'timeout-ms) 0)
+                             (get q 'timeout-ms) 60000)
+                   'dev-go-up (if (< r 8) (+ 320 (* r 8)) 0)
+                   'dev-up (if (< r 8) (+ 128 (* r 8)) 0)
+                   'dev-go-dn (if (< r 8) (+ 384 (* r 8)) 0)
+                   'dev-dn (if (< r 8) (+ 256 (* r 8)) 0)))))))
+
+  ;; AG chunk k of a pipelined transfer, or nil past the end of the plan.
+  ;; A generation that would pass 2^63-1 is rejected instead of wrapping.
+  (def dsh-ag-chunk ((g0 i64) (k i64) (bytes i64) (r i64) (w i64)) -> any
+    (if (or (< w 2) (> w 8) (< r 0) (>= r w) (<= bytes 0) (< k 0) (< g0 0)
+            (> g0 (- 9223372036854775807 k 1)))
+      nil
+      (let* ((nch (/ (+ bytes 4194303) 4194304)) (g (+ g0 k 1))
+             (off (* k 4194304)))
+        (if (>= k nch)
+          nil
+          (map 'g g 'slot (mod (- g 1) 4) 'off off
+               'clen (if (< (- bytes off) 4194304) (- bytes off) 4194304)
+               'prev (if (> g 4) (- g 4) 0) 'has-prev (> g 4) 'nch nch)))))
+
+  ;; One RS/AR enqueue step: generation, ring slot and chunk bounds. A
+  ;; generation past 2^63-1 is rejected instead of wrapping negative.
+  (def dsh-rs-step ((g0 i64) (k i64) (bytes i64) (chsz i64)) -> any
+    (let ((off (* k chsz)))
+      (if (or (< g0 1) (< k 0) (<= bytes 0) (<= chsz 0) (>= off bytes)
+              (> g0 (- 9223372036854775807 k)))
+        nil
+        (map 'g (+ g0 k) 'slot (mod (- (+ g0 k) 1) 8) 'off off
+             'clen (if (< (- bytes off) chsz) (- bytes off) chsz)))))
+
+  ;; Context-parallel slot and count gate, checked before any CUDA session
+  ;; work. Bits: 1 valid, 2 dKV, 4 upload.
+  (def dsh-cp-direction ((op i64) (slot i64) (n i64)) -> i64
+    (cond
+      ((or (< n 1) (> n 4)) 0)
+      ((or (= op 0) (= op 1))
+       (cond
+         ((or (< slot 0) (> slot 1)) 0)
+         ((= op 0) 5)
+         (t 1)))
+      ((and (not (= n 2)) (not (= n 4))) 0)
+      ((= op 3) 7)
+      ((= op 4) 3)
+      (t 0)))
+
+  ;; CP segment plan: 4 KiB aligned strides with a 64 GiB ceiling, or nil.
+  (def dsh-cp-prepare-plan ((w i64) (kv any) (dkv any)) -> any
+    (if (or (< w 2) (> w 8) (< kv 0) (< dkv 0)
+            (> kv 17179869184) (> dkv 17179869184))
+      nil
+      (let* ((ks (let ((v (* (/ (+ kv 4095) 4096) 4096))) (if (< v 4096) 4096 v)))
+             (ds (let ((v (* (/ (+ dkv 4095) 4096) 4096))) (if (< v 4096) 4096 v)))
+             (tot (+ (* (* w 2) ks) (* (* w 3) ds))))
+        (if (> tot 68719476736)
+          nil
+          (map 'kv-stride ks 'dkv-stride ds 'bytes tot)))))
+
+  ;; Driver program for one CP transfer, or (err -1) for a bad request and
+  ;; (err -(16+i)) for bad tensor i. Generations arrive in the request map.
+  (def dsh-cp-ops ((q any) (tens (list any))) -> any
+    (let* ((op (get q 'op))
+           (r (get q 'rank))
+           (w (get q 'w))
+           (kv (get q 'kv-stride))
+           (dkv (get q 'dkv-stride))
+           (a0 (get q 'a0))
+           (a1 (get q 'a1))
+           (n (get q 'n))
+           (dev (get q 'dev))
+           (gen (get q 'gen))
+           (bad
+             (or (< op 0)
+               (> op 4)
+               (< r 0)
+               (< w 2)
+               (> w 8)
+               (>= r w)
+               (< kv 0)
+               (> kv 17179869184)
+               (< dkv 0)
+               (> dkv 17179869184)
+               (and (<= op 2) (or (< a0 0) (> a0 1)))
+               (< gen 0)
+               (= gen 9223372036854775807)
+               (and (= gen 0) (not (or (= op 0) (= op 3))))
+               (and (not (= op 2)) (or (< n 1) (> n 4)))
+               (and (= op 1) (or (< a1 0) (>= a1 w)))
+               (and (= op 3) (or (< a0 0) (>= a0 w) (= a0 r) (< a1 1) (>= a1 w)
+                                 (and (< r a0) (not (= n 4))))))))
+      (cond
+        (bad (cons 'err -1))
+        ((= op 2)
+         (cons 'ok (list (map 'op 'write64 'stream 1
+                              'dev (+ dev 576 (* (+ (* a0 8) r) 8)) 'n gen))))
+        (t (cp-ops-body q tens)))))
+
+  ;; Waits, copies and the publishing store of a CP transfer, in order.
+  (def- cp-ops-body ((q any) (tens (list any))) -> any
+    (let* ((op (get q 'op)) (r (get q 'rank)) (w (get q 'w))
+           (kv (get q 'kv-stride)) (dkv (get q 'dkv-stride))
+           (a0 (get q 'a0)) (a1 (get q 'a1)) (dev (get q 'dev))
+           (gen (get q 'gen)) (put? (or (= op 0) (= op 3)))
+           (sl (mod (+ gen 1) 2))
+           (base (+ (get q 'map)
+                    (cond ((= op 0) (dsh-offset 6 kv r a0 0))
+                          ((= op 1) (dsh-offset 6 kv a1 a0 0))
+                          ((= op 3) (dsh-offset 7 w kv dkv (+ a0 (* sl 65536))))
+                          (t (dsh-offset 8 w kv dkv r)))))
+           (waits (cond
+                    ((and (= op 0) (> gen 0))
+                     (list (map 'op 'wait64 'stream 0 'dev (+ dev 576 (* a0 64))
+                                'mask (fxxor (- (fxshl 1 w) 1) (fxshl 1 r))
+                                'n gen)))
+                    ((= op 1)
+                     (list (map 'op 'wait64 'stream 1
+                                'dev (+ dev 448 (* (+ (* a0 8) a1) 8))
+                                'mask 1 'n gen)))
+                    ((and (= op 3) (> gen 1))
+                     (list (map 'op 'wait64 'stream 0
+                                'dev (+ dev 832 (* (+ (* sl 8) a0) 8))
+                                'mask 1 'n (- gen 1))))
+                    ((= op 4)
+                     (list (map 'op 'wait64 'stream 1 'dev (+ dev 960 (* r 8))
+                                'mask 1 'n gen)))
+                    (t nil)))
+           (copies (cp-copies q tens base 0 0 nil)))
+      (if (eq (car copies) 'err)
+        copies
+        (cons 'ok
+          (append waits
+            (append (cdr copies)
+              (cond ((= op 0)
+                     (list (map 'op 'write64 'stream 0
+                                'dev (+ dev 448 (* (+ (* a0 8) r) 8))
+                                'n (+ gen 1))))
+                    ((= op 3)
+                     (list (map 'op 'write64 'stream 0
+                                'dev (+ dev 704 (* (+ (* sl 8) a0) 8))
+                                'n (+ gen 1))))
+                    ((= op 4)
+                     (list (map 'op 'write64 'stream 1
+                                'dev (+ dev 1024 (* r 8)) 'n gen)))
+                    (t nil))))))))
+
+  ;; Validate each tensor against the remaining stride while laying copies
+  ;; back to back. dKV tensors must be F32, and every tensor must be CUDA.
+  (def- cp-copies ((q any) (tens (list any)) (base any) (off i64) (j i64)
+                   (acc (list any))) -> any
+    (if (null tens)
+      (cons 'ok (reverse acc))
+      (let* ((t (car tens)) (op (get q 'op))
+             (stride (if (>= op 3) (get q 'dkv-stride) (get q 'kv-stride)))
+             (nb (if (null t) 0 (get t 'nbytes))))
+        (if (or (null t) (not (get t 'is-cuda))
+                (and (>= op 3) (not (= (get t 'dtype) 0)))
+                (< nb 0) (> nb (- stride off)))
+          (cons 'err (- -16 j))
+          (cp-copies q (cdr tens) base (+ off nb) (+ j 1)
+            (cons (map 'op (if (or (= op 0) (= op 3)) 'memcpy-dtoh 'memcpy-htod)
+                       'stream (if (or (= op 0) (= op 3)) 0 1)
+                       'dev (get t 'dev-ptr) 'host (+ base off) 'n nb)
+                  acc))))))
+
+  ;; Aligned 1/W slice [b0, b1) of an all-reduce chunk for this rank.
+  ;; A negative span is rejected as the empty range.
+  (def dsh-ar-slice-range ((length i64) (r i64) (w i64)) -> any
+    (if (or (< length 0) (< r 0) (>= r w) (< w 1))
+      (map 'b0 0 'b1 0)
+      (let* ((u (if (>= length (* w 64)) 64 16)) (units (/ length u)))
+        (map 'b0 (* (/ (* units r) w) u)
+             'b1 (if (= (+ r 1) w) length (* (/ (* units (+ r 1)) w) u))))))
+
+  ;; Sources and result base of a worker chunk. AR reads diagonal uploads,
+  ;; while RS reads the owner's row, so the span differs by mode.
+  (def- worker-span ((mode i64) (r i64) (w i64) (slot i64) (bytes i64)
+                     (bf16 bool)) -> any
+    (let* ((rg (if (= mode 0) (map 'b0 0 'b1 bytes)
+                 (dsh-ar-slice-range bytes r w)))
+           (lo (get rg 'b0)))
+      (map 'count (/ (- (get rg 'b1) lo) (if bf16 2 4))
+           'srcs (srcs-loop mode r w slot lo 0 nil)
+           'result (+ lo (if (= mode 0) (dsh-offset 3 w r slot 0)
+                           (dsh-offset 4 w slot 0 0))))))
+
+  ;; One source offset per rank, in rank order for a deterministic reduce.
+  (def- srcs-loop ((mode i64) (r i64) (w i64) (slot i64) (lo i64) (i i64)
+                   (acc (list any))) -> (list any)
+    (if (>= i w)
+      (reverse acc)
+      (srcs-loop mode r w slot lo (+ i 1)
+        (cons (+ lo (dsh-offset 2 w (if (= mode 0) r i) i slot)) acc))))
+
+  ;; Background RS/AR worker program for chunk k, with the slot history the
+  ;; caller must commit. A shared output needs every downloader before reuse.
+  (def dsh-rs-work ((job any) (k any) (r i64) (w i64) (last (list any))
+                    (ar-slots (list any))) -> any
+    (let* ((ch (get job 'chunk-bytes)) (total (get job 'bytes))
+           (mode (get job 'ar-mode)) (g (+ (get job 'g0) k))
+           (off (* k ch)))
+      (cond
+        ((or (< w 2) (> w 8) (< r 0) (>= r w) (< mode 0) (> mode 2) (<= ch 0) (> ch 1048576)
+             (< k 0) (< (get job 'g0) 1) (< (get job 'nch) 0) (< total 0)
+             (> (+ (get job 'g0) k 8) 9223372036854775807) (> total 9223372036854775807))
+         (cons 'err -1))
+        ((>= k (get job 'nch)) (cons 'ok nil))
+        ((>= off total) (cons 'err -1))
+        (t (let* ((n (if (< (- total off) ch) (- total off) ch))
+                  (slot (mod (- g 1) 8)) (all (- (fxshl 1 w) 1))
+                  (prev (nth slot last))
+                  (span (worker-span mode r w slot n (get job 'bf16))))
+             (cons 'ok
+               (map 'slot slot 'g g 'ar (not (= mode 0))
+                    'ops (append
+                           (list (map 'op 'wait 'dev 128 'mask all 'n g))
+                           (if (null prev) nil
+                             (list (map 'op 'wait 'dev 256 'n prev
+                                        'mask (if (or (not (= mode 0))
+                                                      (nth slot ar-slots))
+                                                all (fxshl 1 r)))))
+                           (if (> (get span 'count) 0)
+                             (list (map 'op 'reduce 'srcs (get span 'srcs)
+                                        'host (get span 'result)
+                                        'n (get span 'count)))
+                             nil)
+                           (if (= mode 0)
+                             (list (map 'op 'store 'dev (+ 384 (* r 8)) 'n g))
+                             nil)
+                           (list (map 'op 'store 'dev (+ 192 (* r 8)) 'n g)
+                                 (map 'op 'wait 'dev 192 'mask all 'n g))
+                           (if (not (= mode 0))
+                             (list (map 'op 'store 'dev (+ 384 (* r 8)) 'n g))
+                             nil)
+                           (list (map 'op 'store 'dev (+ 320 (* r 8))
+                                      'n (+ g 8)))))))))))
+
+  ;; Background dKV worker program for step k+1. The first step waits for the
+  ;; previous download, and the last one publishes the accumulated result.
+  (def dsh-cp-work ((job any) (k any) (r i64) (w i64) (kv any) (dkv any))
+    -> any
+    (let* ((steps (get job 'n-steps)) (u (get job 'unit-elems))
+           (gen (get job 'gen)) (s (+ k 1)) (first (- w r))
+           (base (get job 'base-step-seq)))
+      (cond
+        ((or (< w 2) (> w 8) (< r 0) (>= r w) (< k 0) (< steps 1) (>= steps w) (< gen 1)
+             (<= u 0) (< kv 0) (> kv 17179869184) (< dkv 0) (> dkv 17179869184)
+             (> u (/ dkv 16)) (not (integerp base)) (< base 0) (> base 9223372036854775799))
+         (cons 'err -1))
+        ((>= k steps) (cons 'ok nil))
+        (t (let* ((want (+ base s))
+                  (sl (mod want 2))
+                  (ctl (+ 704 (* (+ (* sl 8) r) 8)))
+                  (acc (dsh-offset 8 w kv dkv r)) (half (* u 8))
+                  (src (dsh-offset 7 w kv dkv (+ r (* sl 65536)))))
+             (cons 'ok
+               (append
+                 (if (and (= k 0) (> gen 1))
+                   (list (map 'op 'wait 'dev (+ 1024 (* r 8)) 'mask 1
+                              'n (- gen 1)))
+                   nil)
+                 (list (map 'op 'wait 'dev ctl 'mask 1 'n want)
+                       (map 'op 'acc 'dev acc 'host src 'n (* u 2)
+                            'overwrite (= k 0)))
+                 (if (>= s first)
+                   (list (map 'op 'acc 'dev (+ acc half) 'host (+ src half)
+                              'n (* u 2) 'overwrite (= s first)))
+                   nil)
+                 (list (map 'op 'store 'dev (+ ctl 128) 'n want))
+                 (if (= s steps)
+                   (append
+                     (if (and (> r 0) (< steps first))
+                       (list (map 'op 'clear 'dev (+ acc half) 'n half)) nil)
+                     (list (map 'op 'store 'dev (+ 960 (* r 8)) 'n gen)))
+                   nil))))))))
+
+  ;; Peer-advertised POSIX name: exact prefix, safe tail, bounded length.
+  (def dsh-shm-name-ok ((name str) (prefix str)) -> bool
+    (and (> (len prefix) 0) (> (len name) (len prefix)) (< (len name) 64)
+         (= (byte name 0) 47) (string-eq-at name 0 prefix)
+         (name-tail-ok name 1)))
+
+  ;; Every byte after the slash is alphanumeric, dash or underscore.
+  (def- name-tail-ok ((s str) (i i64)) -> bool
+    (if (>= i (len s))
+      t
+      (let ((c (byte s i)))
+        (and (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90))
+                 (and (>= c 48) (<= c 57)) (= c 45) (= c 95))
+             (name-tail-ok s (+ i 1))))))
+
+  ;; Unanimous setup vote: magic, rank, phase and ok must agree on all ranks.
+  (def dsh-recs-ok ((recs (list any)) (w i64) (magic i64) (phase i64)) -> bool
+    (and (= (len recs) w) (recs-loop recs magic phase 0)))
+
+  ;; Check gathered records against their expected rank and phase.
+  (def- recs-loop ((recs (list any)) (magic i64) (phase i64) (j i64)) -> bool
+    (if (null recs)
+      t
+      (let ((r (car recs)))
+        (and (= (get r 'magic) magic) (= (get r 'rank) j)
+             (= (get r 'phase) phase) (dsh-flag (get r 'ok))
+             (recs-loop (cdr recs) magic phase (+ j 1))))))
+
+  ;; Fail-closed capture-DMA phase one: one boot, identical tuning, and
+  ;; pairwise distinct GPU UUIDs and PCI addresses across the group.
+  (def dsh-cap-phase1-ok ((recs (list any)) (w i64)) -> bool
+    (and (dsh-recs-ok recs w 859917636 1)
+         (not (and (= (get (car recs) 'boot-lo) 0)
+                   (= (get (car recs) 'boot-hi) 0)))
+         (phase1-loop recs (car recs))
+         (distinct-loop recs)))
+
+  ;; Every rank is eligible and agrees with rank 0 on host and tuning.
+  (def- phase1-loop ((recs (list any)) (r0 any)) -> bool
+    (if (null recs)
+      t
+      (let ((r (car recs)))
+        (and (= (get r 'eligible) 1)
+             (= (get r 'boot-lo) (get r0 'boot-lo))
+             (= (get r 'boot-hi) (get r0 'boot-hi))
+             (= (get r 'chunk-kb) (get r0 'chunk-kb))
+             (= (get r 'zc-ctas) (get r0 'zc-ctas))
+             (= (get r 'min-bytes) (get r0 'min-bytes))
+             (= (get r 'force) (get r0 'force))
+             (not (= (get r 'pci-bdf) 0))
+             (not (and (= (get r 'uuid-lo) 0) (= (get r 'uuid-hi) 0)))
+             (phase1-loop (cdr recs) r0)))))
+
+  ;; No two ranks may share a GPU or a PCI address.
+  (def- distinct-loop ((recs (list any))) -> bool
+    (if (null recs)
+      t
+      (and (distinct-from (car recs) (cdr recs))
+           (distinct-loop (cdr recs)))))
+
+  ;; One record against the ranks that follow it.
+  (def- distinct-from ((r any) (rest (list any))) -> bool
+    (if (null rest)
+      t
+      (let ((q (car rest)))
+        (and (not (and (= (get r 'uuid-lo) (get q 'uuid-lo))
+                       (= (get r 'uuid-hi) (get q 'uuid-hi))))
+             (not (= (get r 'pci-bdf) (get q 'pci-bdf)))
+             (distinct-from r (cdr rest))))))
+
+  ;; Capture-DMA route as a pass plan, or nil for the NCCL fallback. Kinds:
+  ;; 1 all-reduce, 2 all-gather, 3 reduce-scatter; large AR runs RS then AG.
+  (def dsh-cap-route ((q any) (rank i64)) -> any
+    (let* ((w (get q 'w))
+           (kind (get q 'kind))
+           (dt (get q 'dtype))
+           (in-b (get q 'in-bytes))
+           (out-b (get q 'out-bytes))
+           (tot (if (= kind 2) out-b in-b))
+           (min-b
+             (cond
+               ((get q 'has-min) (get q 'min-bytes))
+               ((= kind 1) 524289)
+               (t 65536)))
+           (route
+             (cond
+               ((or (< w 2) (> w 8) (< in-b 0) (< out-b 0)
+                    (and (not (= dt 0)) (not (= dt 8)))
+                    (and (or (= kind 1) (= kind 3))
+                         (or (< (get q 'op) 0) (> (get q 'op) 2)))
+                    (not (= (mod (get q 'ptr-or) 16) 0)) (< tot min-b)) 0)
+               ((= kind 2)
+                (cond
+                  ((not (= (mod in-b 16) 0)) 0)
+                  ((<= in-b 524288) 1)
+                  (t 2)))
+               ((= kind 3)
+                (cond
+                  ((not (= (mod out-b 16) 0)) 0)
+                  ((and (<= out-b 786432)
+                        (<= (* (- w 1) out-b) 786432))
+                   3)
+                  (t 4)))
+               ((= kind 1) (ar-route w in-b))
+               (t 0))))
+      (if (or (= route 0) (< rank 0) (>= rank w))
+        nil
+        (let* ((b (cond ((or (= route 3) (= route 4)) out-b)
+                        ((> route 6) (/ in-b w))
+                        (t in-b))))
+          (map 'zero-copy (= (fxand route 1) 1)
+               'mode (cond ((<= route 2) 0) ((= route 6) 2) (t 1))
+               'bytes b 'mid (if (> route 6) (* b rank) 0)
+               'scatter (or (= route 3) (= route 4) (> route 6))
+               'passes (if (> route 6) 2 1) 'route route)))))
+
+  ;; All-reduce crossover: zero-copy while shards fit, otherwise RS plus AG.
+  (def- ar-route ((w i64) (in-b i64)) -> i64
+    (cond
+      ((not (= (mod in-b 16) 0)) 0)
+      ((or (<= in-b 524288) (and (not (= w 2)) (<= in-b 1048576)))
+       (if (and (>= w 3) (or (not (= (fxmod in-b w) 0))
+                             (not (= (mod (/ in-b w) 16) 0)))) 0 5))
+      ((= w 2) 6)
+      ((or (not (= (fxmod in-b w) 0)) (not (= (mod (/ in-b w) 16) 0))) 0)
+      (t (let ((sh (/ in-b w)))
+           (if (and (<= sh 786432) (<= (* (- w 1) sh) 786432)) 7 8)))))
+
+  ;; Fused all-reduce plus RMSNorm stays bf16, aligned and within one slot.
+  (def dsh-cap-rmsnorm-ok ((q any)) -> bool
+    (and (>= (get q 'w) 2) (<= (get q 'w) 8)
+         (= (get q 'dtype) 8) (= (get q 'weight-dtype) 8)
+         (= (get q 'out-dtype) 8)
+         (or (< (get q 'res-dtype) 0) (= (get q 'res-dtype) 8))
+         (> (get q 'rows) 0) (>= (get q 'cols) 8)
+         (= (mod (get q 'cols) 8) 0)
+         (> (get q 'in-bytes) 0) (<= (get q 'in-bytes) 1048576)
+         (= (mod (get q 'ptr-or) 16) 0)))
+
+  ;; Capture chunk size, aligned and clamped to the negotiated maximum.
+  ;; A negative transfer is rejected as the smallest chunk.
+  (def dsh-cap-chunk ((cfg i64) (xfer i64) (max-ch i64)) -> i64
+    (if (< xfer 0) 16
+    (let* ((raw (cond ((> cfg 0) cfg)
+                      ((<= xfer 1048576) (/ (+ xfer 1) 2))
+                      ((< xfer 8388608) 2097152)
+                      ((<= xfer 33554432) 1048576)
+                      (t 2097152)))
+           (al (if (> raw 65536) (* (/ (+ raw 65535) 65536) 65536)
+                 (* (/ (+ raw 15) 16) 16)))
+           (lo (if (and (< al 65536) (>= xfer 65536)) 65536 al)))
+      (cond ((> lo max-ch) max-ch) ((= lo 0) 16) (t lo)))))
+
+  ;; Rank-invariant zero-copy CTA count, clamped to the agreed ceiling.
+  (def dsh-zc-nctas ((cfg i64) (xfer i64)) -> i64
+    (let* ((n (cond ((<= xfer 16384) 2) ((<= xfer 65536) 4)
+                    ((<= xfer 262144) 8) (t 16)))
+           (c (if (> n cfg) cfg n)))
+      (if (< c 1) 1 c)))
+
+  ;; One block per RMSNorm row, between one and 108. A negative count is
+  ;; rejected as one block, so it never looks like a huge launch.
+  (def dsh-row-blocks ((rows i64)) -> i64
+    (cond ((< rows 0) 1) ((> rows 108) 108) ((= rows 0) 1) (t rows)))
+
+  ;; Watchdog nanoseconds: 60 seconds by default, capped at 30 days.
+  (def dsh-tmo-ns ((ms i64)) -> i64
+    (if (<= ms 0) 60000000000
+      (* (if (> ms 2592000000) 2592000000 ms) 1000000)))
+
+  ;; Transport selector: empty and auto mean all three, unknown means none.
+  (def dsh-os-mask ((s any)) -> i64
+    (cond ((or (null s) (equal s "") (equal s "auto")) 7)
+          ((equal s "host") 1)
+          ((equal s "p2p") 2)
+          ((equal s "multimem") 4)
+          (t 0)))
+
+  ;; Multicast probe: Blackwell with enough SMs and a shareable-handle type.
+  ;; Losing multicast also restores the smaller default threshold.
+  (def dsh-mm-probe ((q any)) -> any
+    (let* ((avail (and (not (get q 'disabled)) (get q 'syms)
+                       (>= (get q 'maj) 10) (get q 'multicast)
+                       (get q 'vmm) (>= (get q 'sms) 64)
+                       (or (get q 'posix) (get q 'fabric))))
+           (mask (if avail (get q 'env-mask)
+                   (fxand (get q 'env-mask) -5))))
+      (map 'avail avail 'posix (and avail (get q 'posix))
+           'fabric (and avail (get q 'fabric)) 'env-mask mask
+           'env-bytes (if (and avail (not (get q 'explicit))
+                               (not (= (fxand mask 4) 0)))
+                        524288 (get q 'env-bytes)))))
+
+  ;; Configured one-shot threshold. An explicit override wins, and dropping
+  ;; multimem from an override also drops the multimem-sized default.
+  (def dsh-os-cfg-bytes ((q any)) -> i64
+    (if (or (not (get q 'enabled)) (not (get q 'is-nccl))
+            (< (get q 'w) 2) (> (get q 'w) 8))
+      0
+      (let ((b (get q 'env-bytes)) (rb (get q 'req-bytes))
+            (rm (get q 'req-mask)))
+        (cond ((and (get q 'override) (>= rb 0))
+               (if (> rb 1048576) 1048576 rb))
+              ((and (not (get q 'explicit)) (get q 'override) (>= rm 0)
+                    (= (fxand rm 4) 0) (> b 65536)) 65536)
+              (t b)))))
+
+  ;; Offered transport mask, intersected with what this device supports.
+  (def dsh-os-req-mask ((enabled bool) (env-mask i64) (ovr bool) (rm i64))
+    -> i64
+    (cond ((not enabled) 0)
+          ((and ovr (>= rm 0)) (fxand rm env-mask))
+          (t env-mask)))
+
+  ;; Two-shot crossover: host transport only, with per-world defaults.
+  (def dsh-os-req-two ((q any)) -> i64
+    (cond
+      ((or (= (get q 'req-bytes) 0) (= (fxand (get q 'req-mask) 1) 0)
+           (not (get q 'ts-loaded)) (< (get q 'w) 3)) 0)
+      ((and (get q 'override) (>= (get q 'ts-req-bytes) 0))
+       (if (> (get q 'ts-req-bytes) 1048577) 1048577 (get q 'ts-req-bytes)))
+      ((get q 'env-set) (get q 'ts-env-bytes))
+      ((>= (get q 'w) 8) 4096)
+      ((>= (get q 'w) 6) 16384)
+      ((>= (get q 'w) 3) 32768)
+      (t 0)))
+
+  ;; One-shot channel geometry. Non-multimem fallback keeps the agreed 64 KiB
+  ;; cutoff, so peers can never disagree about slot sizes mid-setup.
+  (def dsh-os-geom ((w i64) (bytes i64) (tr i64) (mask i64)) -> any
+    (if (or (< w 2) (> w 8) (<= bytes 0) (> bytes 1048576)
+            (and (not (= tr 1)) (not (= tr 2)) (not (= tr 4)))
+            (= (fxand tr mask) 0))
+      nil
+      (let* ((b (if (and (not (= tr 4)) (not (= (fxand mask 4) 0))
+                         (> bytes 65536)) 65536 bytes))
+             (slot (* (/ (+ b 255) 256) 256))
+             (data (* (* (if (= tr 4) 1 w) slot) 2))
+             (reg (+ data (if (= tr 4) 1024 16384))))
+        (if (not (= tr 1))
+          (map 'bytes b 'slot slot 'foff data 'cslot 0 'roff 0 'f2off 0
+               'nonce-off 0 'region reg 'shm-bytes 0
+               'mc-bytes (if (= tr 4) reg 0))
+          (let* ((cs (* (/ (+ (/ slot w) 271) 256) 256))
+                 (f2 (+ reg (* (* w 2) cs))) (nonce (+ f2 8192)))
+            (map 'bytes b 'slot slot 'foff data 'cslot cs 'roff reg
+                 'f2off f2 'nonce-off nonce 'region nonce
+                 'shm-bytes (* (/ (+ nonce 4159) 4096) 4096) 'mc-bytes 0))))))
+
+  ;; Setup candidates in preference order: multimem, then host and peer
+  ;; atomics in whichever order this device prefers.
+  (def dsh-os-cands ((mask i64) (prefer-p2p bool)) -> (list any)
+    (append (if (not (= (fxand mask 4) 0)) (list 4) nil)
+            (if prefer-p2p
+              (append (if (not (= (fxand mask 2) 0)) (list 2) nil)
+                      (if (not (= (fxand mask 1) 0)) (list 1) nil))
+              (append (if (not (= (fxand mask 1) 0)) (list 1) nil)
+                      (if (not (= (fxand mask 2) 0)) (list 2) nil)))))
+
+  ;; A captured all-reduce takes the channel only when dtype, op, size and
+  ;; alignment all fit. C compares sizes unsigned, so a negative one never
+  ;; fits. Multimem F32 max is a real hardware exclusion. Each address is
+  ;; checked on its own: XOR would let equal misaligned offsets cancel.
+  (def dsh-os-eligible ((c any) (bytes any) (dt i64) (op i64) (ip any)
+                        (op-ptr any)) -> bool
+    (and (not (null c)) (> bytes 0) (<= bytes (get c 'bytes))
+         (or (= dt 0) (= dt 8)) (or (= op 0) (= op 2))
+         (not (and (= (get c 'transport) 4) (= dt 0) (= op 2)))
+         (dsh-addr-ok ip bytes) (dsh-addr-ok op-ptr bytes)
+         (= (mod ip 16) 0) (= (mod op-ptr 16) 0)))
+
+  ;; Two-shot needs host slots wide enough for every owner's whole vectors.
+  ;; C caps both the message and the slot at 1 GiB unsigned, so larger wins
+  ;; never fit even when the slot geometry would otherwise pass.
+  (def dsh-os-twoshot ((c any) (bytes any) (ts-loaded bool)) -> bool
+    (and (not (null c)) (= (get c 'transport) 1)
+         (>= (get c 'w) 3) (<= (get c 'w) 8) (> (get c 'cslot) 0)
+         (<= (get c 'cslot) 1073741824)
+         ts-loaded (> bytes 0) (<= bytes 1073741824)
+         (not (= (get c 'two) 0)) (>= bytes (get c 'two))
+         (<= bytes (get c 'bytes)) (= (mod bytes 16) 0)
+         (<= (/ bytes 16) (* (get c 'w) (/ (get c 'cslot) 16)))))
+
+  ;; One-shot block count by transport and message size.
+  ;; C shifts bytes unsigned, so a negative size is huge and hits the cap.
+  (def dsh-os-blocks ((tr i64) (bytes any)) -> i64
+    (cond ((= bytes 0) 1)
+          ((= tr 4) (cond ((< bytes 0) 32) ((<= bytes 16384) 1) ((<= bytes 65536) 4)
+                          ((<= bytes 262144) 16) (t 32)))
+          ((< bytes 0) (if (= tr 2) 32 16))
+          (t (let* ((nb (/ bytes 4096))
+                    (cap (if (= tr 2) (if (>= bytes 65536) 32 8) 16))
+                    (lo (if (< nb 1) 1 nb)))
+               (if (> lo cap) cap lo)))))
+
+  ;; Two-shot block count under the DIST_TS_CAP ceiling.
+  ;; C shifts bytes unsigned, so a negative size is huge and hits the cap.
+  (def dsh-ts-blocks ((bytes any) (ts-cap i64)) -> i64
+    (let* ((cap (if (not (= ts-cap 0)) ts-cap 32))
+           (nb (if (< bytes 0) 1073741824 (/ bytes 16384)))
+           (lo (if (< nb 1) 1 nb)))
+      (if (> lo cap) cap lo)))
+
+  ;; Device spin deadline: group timeout plus a second of slack.
+  (def dsh-os-tmo-ns ((tmo-ms any) (launch-wait-ms any)) -> i64
+    (let* ((a (if (> tmo-ms 0) tmo-ms launch-wait-ms))
+           (b (if (> a 0) a 60000))
+           (c (if (> b 2592000000) 2592000000 b)))
+      (* (+ c 1000) 1000000)))
+
+  ;; Why a channel isn't ready yet, for one-shot pg info.
+  (def dsh-os-why ((graph-ok i64) (os-bytes i64) (tmask i64)) -> str
+    (cond ((not (= graph-ok 1)) "graph_off")
+          ((= os-bytes 0) "off_or_hosts_differ")
+          ((= tmask 0) "transport_mismatch")
+          (t "pending")))
+
+  ;; Advertised graph opt-in needs NCCL and driver replay marks.
+  (def dsh-graph-req ((is-nccl bool) (has-marks bool) (req i64) (env bool))
+    -> i64
+    (if (and is-nccl has-marks (or (> req 0) (and (= req 0) env))) 1 0))
+
+  ;; Effective mark stride. Sparse marks need a launch wait to close spans,
+  ;; and an explicit marks env keeps every mark regardless.
+  (def dsh-mark-stride ((pg i64) (lw i64) (os-marks bool) (stored i64)
+                        (gen-match bool) (env any)) -> i64
+    (cond ((or (< pg 0) (>= pg 16) (<= lw 0) os-marks) 1)
+          ((and (> stored 0) gen-match) stored)
+          (t (let ((v (dsh-parse-env-u64 env 1 65536)))
+               (if (null v) 1 v)))))
+
+  ;; Per-collective timeout, with the env override winning when present. The
+  ;; override can be any signed 64-bit value, so the result isn't a fixnum type.
+  (def dsh-timeout-ms ((pg-tmo i64) (env any)) -> any
+    (let ((v (dsh-parse-env-u64 env 0 9223372036854775807)))
+      (if (null v) (if (> pg-tmo 0) pg-tmo 5000) v)))
+
+  ;; Pending aborted captures refuse collective work, but status and control
+  ;; verbs stay available so callers can join the rejection.
+  (def dsh-pending-refuses ((verb str)) -> bool
+    (cond
+      ((and (>= (len verb) 5) (string-eq-at verb 0 "NCCL_"))
+       (not (equal verb "NCCL_COMM_SYNC")))
+      ((or (equal verb "LLAMA3_INIT") (equal verb "LLAMA3_RUN")) t)
+      ((and (>= (len verb) 5) (string-eq-at verb 0 "DIST_"))
+       (not (member verb (list "DIST_INIT" "DIST_FAULT" "DIST_PG_INFO"
+                               "DIST_DESTROY" "DIST_GRAPH_MARKS"
+                               "DIST_GRAPH_DRAIN" "DIST_GRAPH_ENABLE"))))
+      (t nil)))
+
+  ;; Membership for the short verb allowlist above.
+  (def- member ((x str) (xs (list str))) -> bool
+    (and (not (null xs)) (or (equal x (car xs)) (member x (cdr xs)))))
+
+  ;; Ring capacity in [64 KiB, 32 MiB], 64-byte aligned, 4 MiB by default.
+  ;; The request is any u64, so it may not fit an i64 before the clamp.
+  (def dsh-shm-clamp-cap ((req any)) -> i64
+    (let* ((a (if (= req 0) 4194304 req))
+           (b (cond ((< a 65536) 65536) ((> a 33554432) 33554432) (t a)))
+           (c (* (/ (+ b 63) 64) 64)))
+      (if (> c 33554432) 33554432 c)))
+
+  ;; Little-endian unsigned field of n bytes at off, from a private snapshot.
+  (def dsh-le ((s str) (off i64) (n i64)) -> any
+    (le-loop s (+ off n) off 0))
+
+  ;; Fold bytes high to low so no shifting beyond the value is needed.
+  (def- le-loop ((s str) (i i64) (off i64) (acc any)) -> any
+    (if (<= i off) acc
+      (le-loop s (- i 1) off (+ (* acc 256) (byte s (- i 1))))))
+
+  ;; n little-endian bytes of v as a raw string, for binary frame headers.
+  (def dsh-bytes-le ((v any) (n i64)) -> str
+    (strbuf-to-str (le-bytes v n (strbuf-new 16))))
+
+  ;; Append bytes low to high; the builder keeps NUL and high bytes exact, and
+  ;; mod accepts values above the fixnum range. A negative count is rejected
+  ;; as no bytes, so it can never loop forever below zero.
+  (def- le-bytes ((v any) (n i64) (sb !strbuf)) -> !strbuf
+    (if (<= n 0) sb
+      (let (((sb1 !strbuf) (strbuf-push-byte! sb (mod v 256))))
+        (le-bytes (/ v 256) (- n 1) sb1))))
+
+  ;; Binary upload header verdict: (ok map) or (err -1..-4) in C's classes. The
+  ;; byte size is exact here. C computes it in 64 bits, so an element count or a
+  ;; size that leaves its range is an overflow (-3) and not a mismatch (-4).
+  (def dsh-shm-upload ((head str) (req-len i64)) -> any
+    (cond
+      ((or (< (len head) 12) (< req-len 12)) (cons 'err -1))
+      ((> (byte head 1) 9) (cons 'err -2))
+      (t (let* ((dt (byte head 1)) (num (dsh-le head 4 8))
+                (exp (* num (dsh-dtype-size dt))))
+           (cond ((or (> num 9223372036854775807)
+                      (> exp 18446744073709551615)) (cons 'err -3))
+                 ((not (= (- req-len 12) exp)) (cons 'err -4))
+                 (t (cons 'ok (map 'dtype dt 'numel num 'bytes exp))))))))
+
+  ;; Bulk-into header verdict, including the chained-request-only form.
+  (def dsh-shm-bulk ((head str) (req-len i64)) -> any
+    (if (or (< (len head) 12) (< req-len 12))
+      (cons 'err -1)
+      (let* ((flags (byte head 1)) (flen (dsh-le head 4 4))
+             (rem (- (- req-len 12) flen)))
+        (cond
+          ((or (not (= (fxand flags -2) 0)) (not (= (byte head 2) 0))
+               (not (= (byte head 3) 0)) (not (= (dsh-le head 8 4) 0))
+               (> flen (- req-len 12))) (cons 'err -1))
+          ((and (= flen 0) (<= rem 0)) (cons 'err -2))
+          (t (cons 'ok (map 'flen flen 'chain (> rem 0)
+                            'append-out (= (fxand flags 1) 1)
+                            'only-chain (= flen 0))))))))
+
+  ;; Text line validation after one trailing LF: NUL beats CR beats LF.
+  (def dsh-shm-text ((line str)) -> any
+    (let* ((n (if (and (> (len line) 0)
+                       (= (byte line (- (len line) 1)) 10))
+                (- (len line) 1) (len line)))
+           (bad (text-scan line 0 n 0)))
+      (if (= bad 0) (cons 'ok (sub line 0 n)) (cons 'err bad))))
+
+  ;; Scan once, remembering the strongest framing error seen so far.
+  (def- text-scan ((s str) (i i64) (n i64) (bad i64)) -> i64
+    (if (>= i n)
+      bad
+      (let ((b (byte s i)))
+        (text-scan s (+ i 1) n
+          (cond ((= b 0) -1)
+                ((and (= b 13) (not (= bad -1))) -2)
+                ((and (= b 10) (= bad 0)) -3)
+                (t bad))))))
+
+  ;; FNV-1a over a string, matching host identity and schedule hashing.
+  (def dsh-fnv ((s str) (seed any)) -> any
+    (fnv-loop s 0 seed))
+
+  ;; One FNV step per byte, kept in 64 bits.
+  (def- fnv-loop ((s str) (i i64) (h any)) -> any
+    (if (>= i (len s))
+      h
+      (fnv-loop s (+ i 1)
+        (mod (* (+ (- h (mod h 256)) (fxxor (mod h 256) (byte s i))) 1099511628211) 18446744073709551616))))
+
+  ;; Parse a boot id into the two words that C gossips, or nil when it has
+  ;; fewer than 32 hex digits. C stores the digit pairs as 16 bytes and loads
+  ;; each half little-endian. An all-zero id fails closed.
+  (def dsh-boot-id ((s str)) -> any
+    (let ((bs (boot-bytes s 0 0 0 "")))
+      (if (null bs) nil
+        (let ((lo (dsh-le bs 0 8)) (hi (dsh-le bs 8 8)))
+          (if (and (= lo 0) (= hi 0)) nil (map 'lo lo 'hi hi))))))
+
+  ;; First 16 bytes of hex text in reading order, or nil. Separators are
+  ;; skipped, and text after the 32nd digit is ignored, as in C.
+  (def- boot-bytes ((s str) (i i64) (n i64) (high i64) (acc str)) -> any
+    (cond
+      ((= n 32) acc)
+      ((>= i (len s)) nil)
+      ((boot-gap (byte s i)) (boot-bytes s (+ i 1) n high acc))
+      (t (let ((v (hex-digit (byte s i))))
+           (cond ((< v 0) nil)
+                 ((= (fxand n 1) 0) (boot-bytes s (+ i 1) (+ n 1) v acc))
+                 (t (boot-bytes s (+ i 1) (+ n 1) 0
+                      (cat acc (dsh-bytes-le (+ (* high 16) v) 1)))))))))
+
+  ;; Dash, line feed, carriage return or space.
+  (def- boot-gap ((c i64)) -> bool
+    (or (= c 45) (= c 10) (= c 13) (= c 32)))
+
+  ;; Value of one hex digit in either case, or -1.
+  (def- hex-digit ((c i64)) -> i64
+    (cond ((and (>= c 48) (<= c 57)) (- c 48))
+          ((and (>= c 97) (<= c 102)) (- c 87))
+          ((and (>= c 65) (<= c 70)) (- c 55))
+          (t -1)))
+
+  ;; 64-element aligned worker partition [lo, hi) of a reduction. A
+  ;; negative span or part is rejected as the empty range.
+  (def dsh-pool-range ((tot i64) (part i64) (parts i64)) -> any
+    (if (or (< tot 0) (< part 0) (<= parts 0) (>= part parts))
+      (map 'lo 0 'hi 0)
+      (let* ((lo (if (= part 0) 0 (* (/ (+ (/ (* tot part) parts) 63) 64) 64)))
+             (hi (if (= (+ part 1) parts) tot
+                     (* (/ (+ (/ (* tot (+ part 1)) parts) 63) 64) 64))))
+        (map 'lo (if (> lo tot) tot lo) 'hi (if (> hi tot) tot hi)))))
+
+  ;; NUMA first-touch ranges for eager DMA setup; the last rank takes the
+  ;; page remainder so ranges always tile the shared result exactly.
+  (def dsh-setup-ranges ((w i64) (r i64)) -> any
+    (if (or (< w 2) (> w 8) (< r 0) (>= r w))
+      nil
+      (let* ((share (* (/ (/ 1048576 w) 4096) 4096)) (lo (* r share))
+             (size (if (= (+ r 1) w) (- 1048576 lo) share)))
+        (append
+          (list (map 'off (dsh-offset 0 r 0 0 0) 'len 16777216)
+                (map 'off (dsh-offset 2 w r 0 0) 'len (* w 8388608))
+                (map 'off (dsh-offset 3 w r 0 0) 'len 8388608))
+          (ranges-loop w lo size 0 nil)))))
+
+  ;; This rank's share of each of the eight result slots.
+  (def- ranges-loop ((w i64) (lo i64) (size i64) (i i64) (acc (list any)))
+    -> (list any)
+    (if (>= i 8)
+      (reverse acc)
+      (ranges-loop w lo size (+ i 1)
+        (cons (map 'off (+ lo (dsh-offset 4 w i 0 0)) 'len size) acc)))))

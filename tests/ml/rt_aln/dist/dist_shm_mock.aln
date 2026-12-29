@@ -1,0 +1,1360 @@
+;;; Mock CUDA/NCCL/SHM machine for the dist_shm_oneshot suite.
+;;; Machine actors, memory, streams, driver and state function.
+;;; Strict mock CUDA/NCCL/SHM tests for the distributed SHM/DMA, one-shot,
+;;; graph, ring and all-to-all runtime.
+;;;
+;;; One actor owns a mock machine that several ranks can share. It keeps real
+;;; bytes in host and device memory, runs each stream in FIFO order, blocks on
+;;; semaphores, and executes the collective kernels. It refuses unknown
+;;; operations, zero or dead handles, double frees and reads of memory that
+;;; nobody wrote. Every refusal is recorded, and every test requires that the
+;;; record is empty, so a tolerated error reply can't hide a violation.
+;;;
+;;; In a single-rank test the machine is in auto mode: peers agree with every
+;;; vote and their signals are already set. In a multi-rank test each rank runs
+;;; in its own actor, and all waits are real.
+
+(module dist_shm_mock
+  (import dist_shm_oneshot :as d)
+  (import dist_shm_plan :as p)
+  (import dist_shm_dma :as dma)
+  (import sh :as sh)
+  (export check merge merge-loop num ok bad is-ok payload code fails has2 msg-has status region-at region-of drop-region note refuse new-region new-obj obj-live zeros mem-get extent-at mem-put trim canon peek trim-under poke word word! u32-at elem fold-elem reduce-loop reduce some-nil pattern pattern-loop submit pump pump-pass exec bits-ready lines-ready run-kernel signal-dn take peek-all publish box-key boxes collect cut-all arg-values kernel-arity launch launch-pair launch-zc control-ok launch-os launch-ts launch-mm rank-get rank-put sess-put stream-live all-live faultable one-handle zero-reply needs-comm arm hit failing driver serve-op serve-memory swap-region swap-loop zero-views zero-loop store-words serve-free free-region quarantine free-objs del-all serve-shm epoch-row note-release done-poke offs create-name map-name unlink release-map serve-stream eid-ok copy record await fired settle catch-up drain idle serve-oneshot mm-create gather-recs rank-order peer-recs odd-peer peer-name serve-graph group-put serve-misc worker-op serve-tensor new-ring end-ring slot addr-of serve find-fn step machine edit look live-regions live-objs live-names live-workers ask see set! sess! group! chan! answer answer-loop state-of add-tensors state-of)
+
+
+
+  ;; ---- Assertions --------------------------------------------------------
+
+  ;; Record an assertion label without hiding later checks.
+  (def- check ((label str) (good any) (failures (list str))) -> (list str)
+    (if good failures (cons label failures)))
+
+  ;; Small map merge for mock records.
+  (def- merge ((a any) (b any)) -> any (merge-loop a b (map-keys b)))
+
+  ;; Fold map keys.
+  (def- merge-loop ((a any) (b any) (ks (list any))) -> any
+    (if (null ks) a
+      (merge-loop (put a (car ks) (get b (car ks))) b (cdr ks))))
+
+  ;; Integer field with zero for a missing one, compared explicitly everywhere.
+  (def- num ((m any) (k any)) -> any
+    (let ((v (if (null m) nil (get m k)))) (if (null v) 0 v)))
+
+  ;; Mock success and failure in the module's result shape.
+  (def- ok ((v any)) -> any (cons 'ok v))
+  (def- bad ((msg str)) -> any (cons 'err (d/make-rterr "ERR_CUDA" msg)))
+
+  ;; Result predicates for readable assertions.
+  (def- is-ok ((r any)) -> bool (and (not (null r)) (eq (car r) 'ok)))
+  (def- payload ((r any) (want any)) -> bool
+    (and (is-ok r) (equal (cdr r) want)))
+  (def- code ((r any) (want str)) -> bool
+    (and (not (null r)) (eq (car r) 'err)
+         (equal (d/rterr-code (cdr r)) want)))
+  (def- fails ((r any) (want str) (msg str)) -> bool
+    (and (code r want) (equal (d/rterr-msg (cdr r)) msg)))
+  (def- has2 ((s str) (want str)) -> bool (>= (string-find s want 0) 0))
+  (def- msg-has ((r any) (want str)) -> bool
+    (and (not (null r)) (eq (car r) 'err)
+         (has2 (d/rterr-msg (cdr r)) want)))
+  (def- status ((r any) (want i64) (msg str)) -> bool
+    (and (not (null r)) (eq (car r) 'err) (= (get (cdr r) 'status) want)
+         (equal (get (cdr r) 'msg) msg)))
+
+  ;; ---- Machine: memory ---------------------------------------------------
+
+  ;; Region that contains [addr, addr + n), or nil. A region is one allocation
+  ;; or one more view of it; canon is the address of the shared bytes.
+  (def- region-at ((rs (list any)) (addr any) (n any)) -> any
+    (cond ((null rs) nil)
+          ((and (>= addr (get (car rs) 'base))
+                (<= (+ addr n) (+ (get (car rs) 'base) (get (car rs) 'size))))
+           (car rs))
+          (t (region-at (cdr rs) addr n))))
+
+  ;; Region that starts at base, or nil.
+  (def- region-of ((w any) (base any)) -> any
+    (let ((r (if (fixnump base) (region-at (get w 'regions) base 0) nil)))
+      (if (and (not (null r)) (= (get r 'base) base)) r nil)))
+
+  ;; Regions without the one at base and without the device view of it.
+  (def- drop-region ((rs (list any)) (base any) (acc (list any))) -> (list any)
+    (cond ((null rs) (reverse acc))
+          ((or (= (get (car rs) 'base) base) (= (num (car rs) 'parent) base))
+           (drop-region (cdr rs) base acc))
+          (t (drop-region (cdr rs) base (cons (car rs) acc)))))
+
+  ;; Record a violation in the machine.
+  (def- note ((w any) (msg str)) -> any
+    (put w 'errs (cons msg (get w 'errs))))
+
+  ;; Refuse an operation: an error reply and a recorded violation.
+  (def- refuse ((w any) (msg str)) -> any (cons (bad msg) (note w msg)))
+
+  ;; Reserve address space for n bytes on a 2 MiB boundary.
+  (def- new-region ((w any) (r i64) (kind sym) (n any) (more any)) -> any
+    (let* ((base (get w 'next))
+           (reg (merge (map 'base base 'size n 'canon base 'kind kind 'rank r)
+                       more)))
+      (cons (ok base)
+            (put (put w 'next (+ base (* 2097152 (+ 1 (/ (+ n 2097151) 2097152)))))
+                 'regions (cons reg (get w 'regions))))))
+
+  ;; A handle that isn't memory: stream, event or descriptor. Descriptors count
+  ;; up from zero, so a module that takes descriptor 0 for a missing one leaks it.
+  (def- new-obj ((w any) (r i64) (kind sym)) -> any
+    (let* ((fd (eq kind 'fd)) (id (if fd (num w 'next-fd) (get w 'next))))
+      (cons (ok id)
+            (put (if fd (put w 'next-fd (+ id 1)) (put w 'next (+ id 2097152)))
+                 'objs (put (get w 'objs) id (map 'kind kind 'rank r))))))
+
+  ;; Is id a live object of this kind that rank r owns?
+  (def- obj-live ((w any) (r i64) (kind sym) (id any)) -> bool
+    (let ((o (if (integerp id) (get (get w 'objs) id) nil)))
+      (and (not (null o)) (eq (get o 'kind) kind) (= (get o 'rank) r))))
+
+  ;; Zero bytes, built by doubling.
+  (def- zeros ((n i64)) -> str
+    (cond ((<= n 0) "")
+          ((< n 16) (sub (p/dsh-bytes-le 0 16) 0 n))
+          (t (let ((h (zeros (/ n 2)))) (cat h h (zeros (mod n 2)))))))
+
+  ;; Bytes [a, a + n) of the extent list, or nil when some were never written.
+  (def- mem-get ((mem (list any)) (a any) (n any)) -> any
+    (if (= n 0) ""
+      (let ((x (extent-at mem a)))
+        (if (null x) nil
+          (let* ((off (- a (car x))) (have (- (len (cdr x)) off))
+                 (take (if (< have n) have n))
+                 (rest (mem-get mem (+ a take) (- n take))))
+            (cond ((null rest) nil)
+                  ((= take n) (sub (cdr x) off (+ off take)))
+                  (t (cat (sub (cdr x) off (+ off take)) rest))))))))
+
+  ;; Extent that holds address a.
+  (def- extent-at ((mem (list any)) (a any)) -> any
+    (cond ((null mem) nil)
+          ((and (>= a (car (car mem)))
+                (< a (+ (car (car mem)) (len (cdr (car mem)))))) (car mem))
+          (t (extent-at (cdr mem) a))))
+
+  ;; Write bytes, trimming the extents they replace.
+  (def- mem-put ((mem (list any)) (a any) (s str)) -> (list any)
+    (cons (cons a s) (trim mem a (+ a (len s)) nil)))
+
+  ;; Cut [lo, hi) out of every extent.
+  (def- trim ((mem (list any)) (lo any) (hi any) (acc (list any))) -> (list any)
+    (if (null mem) acc
+      (let* ((x (car mem)) (a (car x)) (s (cdr x)) (e (+ a (len s))))
+        (if (or (<= e lo) (>= a hi)) (trim (cdr mem) lo hi (cons x acc))
+          (let* ((left (if (< a lo) (list (cons a (sub s 0 (- lo a)))) nil))
+                 (right (if (> e hi)
+                          (list (cons hi (sub s (- hi a) (len s)))) nil)))
+            (trim (cdr mem) lo hi (append left (append right acc))))))))
+
+  ;; Shared address of [addr, addr + n), or nil outside every live region.
+  (def- canon ((w any) (addr any) (n any)) -> any
+    (let ((r (region-at (get w 'regions) addr n)))
+      (if (null r) nil (+ (get r 'canon) (- addr (get r 'base))))))
+
+  ;; Read n bytes. Zeroed regions fill the gaps; other gaps are a violation.
+  (def- peek ((w any) (addr any) (n any)) -> any
+    (let* ((r (region-at (get w 'regions) addr n)) (a (canon w addr n))
+           (s (if (null a) nil (mem-get (get w 'mem) a n))))
+      (cond ((not (null s)) s)
+            ((or (null a) (null (get r 'zero))) nil)
+            (t (mem-get (trim-under (get w 'mem) a (zeros n)) a n)))))
+
+  ;; Written bytes on top of a zero background.
+  (def- trim-under ((mem (list any)) (a any) (s str)) -> (list any)
+    (append mem (list (cons a s))))
+
+  ;; Write bytes, or record an access outside every live region.
+  (def- poke ((w any) (addr any) (s any) (what str)) -> any
+    (let ((a (if (null s) nil (canon w addr (len s)))))
+      (cond ((null s) (note w (cat what ": read of unwritten or dead memory")))
+            ((null a) (note w (cat what ": write outside live memory")))
+            ((= (len s) 0) w)
+            (t (put w 'mem (mem-put (get w 'mem) a s))))))
+
+  ;; One control word. Words start at zero in shared or zeroed memory only.
+  (def- word ((w any) (addr any)) -> any
+    (let* ((r (region-at (get w 'regions) addr 4)) (a (canon w addr 4))
+           (v (if (null a) nil (get (get w 'words) a))))
+      (cond ((not (null v)) v)
+            ((null a) nil)
+            ((not (null (get r 'nonce))) (get r 'nonce))
+            ((or (get r 'zero) (eq (get r 'space) 'shm)) 0)
+            (t nil))))
+
+  ;; Store one control word.
+  (def- word! ((w any) (addr any) (v any) (what str)) -> any
+    (let ((a (canon w addr 4)))
+      (if (null a) (note w (cat what ": store outside live memory"))
+        (put w 'words (put (get w 'words) a v)))))
+
+  ;; ---- Machine: reductions -----------------------------------------------
+
+  ;; Little-endian word of four or two bytes.
+  (def- u32-at ((s str) (i i64)) -> i64
+    (fxor (byte s i)
+          (fxor (fxshl (byte s (+ i 1)) 8)
+                (fxor (fxshl (byte s (+ i 2)) 16) (fxshl (byte s (+ i 3)) 24)))))
+  (def- elem ((s str) (i i64) (bf16 bool)) -> f64
+    (f32-bits->f64
+      (if bf16
+        (fxshl (fxor (byte s (* i 2)) (fxshl (byte s (+ (* i 2) 1)) 8)) 16)
+        (u32-at s (* i 4)))))
+
+  ;; Accumulate element i of every later rank, in rank order.
+  (def- fold-elem ((ss (list any)) (i i64) (bf16 bool) (op i64) (acc f64)) -> f64
+    (if (null ss) acc
+      (let ((v (elem (car ss) i bf16)))
+        (fold-elem (cdr ss) i bf16 op
+          (if (= op 2) (if (> v acc) v acc) (+ acc v))))))
+
+  ;; Reduce n elements of all sources: sum, scaled mean or maximum.
+  (def- reduce-loop ((ss (list any)) (i i64) (n i64) (bf16 bool) (op i64)
+                     (scale f64) (sb !strbuf)) -> !strbuf
+    (if (>= i n)
+      sb
+      (let* ((v (* (fold-elem (cdr ss) i bf16 op (elem (car ss) i bf16)) scale))
+             ((s1 !strbuf)
+              (if bf16
+                (let ((b (f64->f32-bits v)))
+                  (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr b 16) 255))
+                                     (fxshr b 24)))
+                (strbuf-push-f32! sb v))))
+        (reduce-loop ss (+ i 1) n bf16 op scale s1))))
+
+  ;; Reduced bytes of equally long sources, or nil when one is missing.
+  (def- reduce ((ss (list any)) (bf16 bool) (op i64) (scale f64)) -> any
+    (if (some-nil ss) nil
+      (strbuf-to-str
+        (reduce-loop ss 0 (/ (len (car ss)) (if bf16 2 4)) bf16 op scale
+                     (strbuf-new (+ (len (car ss)) 16))))))
+  (def- some-nil ((xs (list any))) -> bool
+    (and (not (null xs)) (or (null (car xs)) (some-nil (cdr xs)))))
+
+  ;; Test data: float32 or bfloat16 values k*(i mod 5) + k, exact when averaged
+  ;; over two or four ranks with even k.
+  (def- pattern ((n i64) (k i64) (bf16 bool)) -> str
+    (strbuf-to-str (pattern-loop 0 n k bf16 (strbuf-new 64))))
+  (def- pattern-loop ((i i64) (n i64) (k i64) (bf16 bool) (sb !strbuf)) -> !strbuf
+    (if (>= i n)
+      sb
+      (let* ((v (f64 (+ k (* k (mod i 5)))))
+             ((s1 !strbuf)
+              (if bf16
+                (let ((b (f64->f32-bits v)))
+                  (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr b 16) 255))
+                                     (fxshr b 24)))
+                (strbuf-push-f32! sb v))))
+        (pattern-loop (+ i 1) n k bf16 s1))))
+
+  ;; ---- Machine: streams and kernels --------------------------------------
+
+  ;; Queue one item on a stream, then run whatever became ready.
+  (def- submit ((w any) (stream any) (item any)) -> any
+    (pump (put w 'q (put (get w 'q) stream
+                         (append (get (get w 'q) stream) (list item))))))
+
+  ;; Run ready stream heads until nothing moves.
+  (def- pump ((w any)) -> any
+    (let ((r (pump-pass w (map-keys (get w 'q)) nil)))
+      (if (car r) (pump (cdr r)) (cdr r))))
+
+  ;; One pass over all streams. The head flag tells whether anything ran.
+  (def- pump-pass ((w any) (ks (list any)) (moved bool)) -> any
+    (if (null ks) (cons moved w)
+      (let ((q (get (get w 'q) (car ks))))
+        (if (null q) (pump-pass w (cdr ks) moved)
+          (let ((w1 (exec w (car q))))
+            (if (null w1) (pump-pass w (cdr ks) moved)
+              (pump-pass (put w1 'q (put (get w1 'q) (car ks) (cdr q))) ks t)))))))
+
+  ;; Run one item, or nil while it has to wait.
+  (def- exec ((w any) (it any)) -> any
+    (let ((op (get it 'op)))
+      (cond
+        ((eq op 'wait)
+         (if (or (get w 'auto) (bits-ready w (get it 'addr) (get it 'mask)
+                                           (get it 'n) 0)) w nil))
+        ((eq op 'write) (word! w (get it 'addr) (get it 'n) "write64"))
+        ((eq op 'copy)
+         (poke w (get it 'dst) (peek w (get it 'src) (get it 'n)) (get it 'what)))
+        ((eq op 'record)
+         (put w 'fired (put (get w 'fired) (get it 'ev) (get it 'ver))))
+        ((eq op 'await)
+         (if (>= (num (get w 'fired) (get it 'ev)) (get it 'ver)) w nil))
+        ((eq op 'kernel) (run-kernel w (get it 'name) (get it 'args)))
+        ((eq op 'flagged) (if (= (num (map 'v (word w (get it 'addr))) 'v) 0) nil w))
+        ((eq op 'publish) (publish w it (get it 'targets)))
+        ((eq op 'collect) (collect w it))
+        (t (note w "unknown stream item")))))
+
+  ;; Did every counter that the mask selects reach n?
+  (def- bits-ready ((w any) (addr any) (mask i64) (n any) (q i64)) -> bool
+    (or (> q 7)
+        (and (or (= (fxand mask (fxshl 1 q)) 0)
+                 (let ((v (word w (+ addr (* 8 q))))) (and (not (null v)) (>= v n))))
+             (bits-ready w addr mask n (+ q 1)))))
+
+  ;; Are the counters of all ranks except skip at n? Lines are 64 bytes apart.
+  (def- lines-ready ((w any) (addr any) (world i64) (skip i64) (n any) (q i64)) -> bool
+    (or (get w 'auto) (>= q world)
+        (and (or (= q skip) (>= (word w (+ addr (* 64 q))) n))
+             (lines-ready w addr world skip n (+ q 1)))))
+
+  ;; Chunk kernels of the capture DMA module, with their sequence words.
+  (def- run-kernel ((w any) (name str) (a (list any))) -> any
+    (cond
+      ((equal name "alien_dma_wait_slot_free")
+       (let* ((sq (+ (nth 1 a) (* 8 (nth 2 a)))) (cur (word w sq)))
+         (cond ((null cur) (note w "sequence word was never zeroed"))
+               ((or (= cur 0)
+                    (lines-ready w (+ (nth 0 a) (+ 2048 (* 512 (nth 2 a))))
+                                 (nth 4 a) (nth 3 a) cur 0))
+                (word! w sq (+ cur 1) name))
+               (t nil))))
+      ((equal name "alien_dma_wait_all_up")
+       (let* ((sq (+ (nth 1 a) (* 8 (+ 4 (nth 2 a))))) (nxt (+ (word w sq) 1)))
+         (if (lines-ready w (+ (nth 0 a) (* 512 (nth 2 a))) (nth 3 a) (nth 4 a) nxt 0)
+           (word! w sq nxt name) nil)))
+      ((equal name "alien_dma_signal_up")
+       (word! w (+ (nth 0 a) (* 64 (+ (* 8 (nth 2 a)) (nth 3 a))))
+              (word w (+ (nth 1 a) (* 8 (nth 2 a)))) name))
+      ((equal name "alien_dma_signal_dn") (signal-dn w (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      ((equal name "alien_dma_copy_v4")
+       (poke w (nth 1 a) (peek w (nth 0 a) (* 16 (nth 2 a))) name))
+      ((or (equal name "alien_dma_red_bf16_v8") (equal name "alien_dma_red_f32_v4"))
+       (let ((n (* 16 (nth 9 a))))
+         (poke (signal-dn w (nth 13 a) (nth 14 a) (nth 15 a) (nth 16 a)) (nth 8 a)
+               (reduce (peek-all w (take a (nth 10 a)) n)
+                       (equal name "alien_dma_red_bf16_v8") (nth 11 a) (nth 12 a))
+               name)))
+      (t (note w (cat "kernel has no mock: " name)))))
+
+  ;; Publish the down signal of one slot.
+  (def- signal-dn ((w any) (ctl any) (seq any) (slot i64) (rank i64)) -> any
+    (word! w (+ ctl (+ 2048 (* 64 (+ (* 8 slot) rank))))
+           (word w (+ seq (* 8 (+ 4 slot)))) "signal_dn"))
+
+  ;; First n elements, and the bytes at each address.
+  (def- take ((xs (list any)) (n i64)) -> (list any)
+    (if (or (<= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (- n 1)))))
+  (def- peek-all ((w any) (as (list any)) (n i64)) -> (list any)
+    (if (null as) nil (cons (peek w (car as) n) (peek-all w (cdr as) n))))
+
+  ;; Leave this rank's input for a one-kernel collective in every target box.
+  (def- publish ((w any) (it any) (targets (list any))) -> any
+    (if (null targets) w
+      (let ((c (canon w (car targets) 1)) (s (peek w (get it 'src) (get it 'n))))
+        (if (or (null c) (null s)) (note w "one-kernel collective: dead address")
+          (publish (put w 'boxes (put (get w 'boxes)
+                                      (box-key c (get it 'gen) (get it 'rank)) s))
+                   it (cdr targets))))))
+  (def- box-key ((c any) (gen i64) (rank i64)) -> str
+    (cat (str c) ":" (str gen) ":" (str rank)))
+
+  ;; Boxes of all ranks in order. A missing peer means wait; in auto mode it
+  ;; stands for a peer that sent the same bytes as this rank.
+  (def- boxes ((w any) (it any) (c any) (q i64)) -> (list any)
+    (if (>= q (get it 'world)) nil
+      (let ((b (get (get w 'boxes) (box-key c (get it 'gen) q))))
+        (cons (if (and (null b) (get w 'auto))
+                (get (get w 'boxes) (box-key c (get it 'gen) (get it 'rank))) b)
+              (boxes w it c (+ q 1))))))
+
+  ;; Finish a one-kernel collective when every box is there.
+  (def- collect ((w any) (it any)) -> any
+    (let* ((c (canon w (get it 'home) 1)) (bs (if (null c) nil (boxes w it c 0)))
+           (kind (get it 'kind)) (n (get it 'n)))
+      (cond
+        ((null c) (note w "one-kernel collective: dead home"))
+        ((some-nil bs) nil)
+        ((eq kind 'barrier) w)
+        ((eq kind 'gather) (poke w (get it 'dst) (string-join bs "") "all-gather kernel"))
+        ((eq kind 'scatter)
+         (let ((sh (/ n (get it 'world))))
+           (poke w (get it 'dst)
+                 (reduce (cut-all bs (* sh (get it 'rank)) sh) (get it 'bf16)
+                         (get it 'red) (get it 'scale)) "reduce-scatter kernel")))
+        (t (poke w (get it 'dst)
+                 (reduce bs (get it 'bf16) (get it 'red) (get it 'scale))
+                 "all-reduce kernel")))))
+  (def- cut-all ((bs (list any)) (off i64) (n i64)) -> (list any)
+    (if (null bs) nil (cons (sub (car bs) off (+ off n)) (cut-all (cdr bs) off n))))
+
+  ;; Values of typed launch arguments, or nil when one has the wrong type.
+  (def- arg-values ((xs (list any)) (acc (list any))) -> any
+    (cond ((null xs) (reverse acc))
+          ((if (eq (car (car xs)) 'f32) (f64p (nth 1 (car xs)))
+             (and (eq (car (car xs)) 'u64) (integerp (nth 1 (car xs)))
+                  (>= (nth 1 (car xs)) 0)))
+           (arg-values (cdr xs) (cons (nth 1 (car xs)) acc)))
+          (t nil)))
+
+  ;; Parameter count of each kernel, from its emitter.
+  (def- kernel-arity ((name str)) -> i64
+    (get-or (map "alien_dma_wait_slot_free" 6 "alien_dma_signal_up" 4
+                 "alien_dma_wait_all_up" 6 "alien_dma_signal_dn" 4
+                 "alien_dma_red_bf16_v8" 17 "alien_dma_red_f32_v4" 17
+                 "alien_dma_copy_v4" 4 "alien_dma_zc_ag_v4" 10
+                 "alien_dma_zc_red_bf16_v8" 13 "alien_dma_zc_red_f32_v4" 13
+                 "alien_dma_zc_ar_rmsnorm_bf16" 13 "alien_os_f32" 22
+                 "alien_os_bf16" 22 "alien_ts_f32" 15 "alien_ts_bf16" 15
+                 "alien_mm_f32" 12 "alien_mm_bf16" 12 "alien_mm_barrier" 7)
+            name -1))
+
+  ;; Launch by name after checking the function, stream and arguments.
+  (def- launch ((w any) (r i64) (req any)) -> any
+    (let* ((name (get (get w 'fns) (get req 'fn))) (vs (arg-values (get req 'args) nil)))
+      (cond
+        ((null name) (refuse w "launch of a zero or unknown function"))
+        ((or (< (get req 'blocks) 1) (< (get req 'threads) 1))
+         (refuse w (cat name ": empty grid")))
+        ((or (null vs) (not (= (len vs) (kernel-arity name))))
+         (refuse w (cat name ": wrong arguments")))
+        ((not (stream-live w r (get req 'stream))) (refuse w (cat name ": dead stream")))
+        ((string-eq-at name 0 "alien_os_") (launch-os w r req name vs))
+        ((string-eq-at name 0 "alien_ts_") (launch-ts w r req name vs))
+        ((string-eq-at name 0 "alien_mm_") (launch-mm w r req name vs))
+        ((string-eq-at name 0 "alien_dma_zc_") (launch-zc w r req name vs))
+        (t (cons (ok t) (submit w (get req 'stream)
+                                (map 'op 'kernel 'name name 'args vs)))))))
+
+  ;; Queue the publish and collect halves of a one-kernel collective.
+  (def- launch-pair ((w any) (r i64) (stream any) (home any) (targets (list any))
+                     (it any)) -> any
+    (let* ((key (cat (str (canon w home 1)) "/" (str r)))
+           (gen (+ 1 (num (get w 'gens) key)))
+           (it1 (merge it (map 'gen gen 'home home 'targets targets)))
+           (w1 (put w 'gens (put (get w 'gens) key gen))))
+      (if (null (canon w home 1)) (refuse w "one-kernel collective: dead home")
+        (cons (ok t) (submit (submit w1 stream (put it1 'op 'publish)) stream
+                             (put it1 'op 'collect))))))
+
+  ;; Zero-copy all-gather, reduction and fused RMSNorm.
+  (def- launch-zc ((w any) (r i64) (req any) (name str) (a (list any))) -> any
+    (let ((stream (get req 'stream)) (sh (nth 5 a)))
+      (cond
+        ((equal name "alien_dma_zc_ag_v4")
+         (launch-pair w r stream (nth 3 a) (list (nth 3 a))
+           (map 'src (nth 0 a) 'dst (nth 1 a) 'n sh 'rank (nth 7 a)
+                'world (nth 8 a) 'kind 'gather)))
+        ((equal name "alien_dma_zc_ar_rmsnorm_bf16")
+         (let ((n (* 2 (* (nth 7 a) (nth 8 a)))))
+           (if (or (null (peek w (nth 0 a) n)) (null (canon w (nth 3 a) n))
+                   (null (peek w (nth 2 a) (* 2 (nth 8 a))))
+                   (and (not (= (nth 1 a) 0)) (null (canon w (nth 1 a) n))))
+             (refuse w "fused RMSNorm: dead tensor") (cons (ok t) w))))
+        (t (launch-pair w r stream (nth 3 a) (list (nth 3 a))
+             (map 'src (nth 0 a) 'dst (nth 1 a)
+                  'n (if (= (nth 11 a) 1) (* sh (nth 8 a)) sh) 'rank (nth 7 a)
+                  'world (nth 8 a) 'kind (if (= (nth 11 a) 1) 'scatter 'all)
+                  'bf16 (equal name "alien_dma_zc_red_bf16_v8") 'red (nth 9 a)
+                  'scale (nth 10 a)))))))
+
+  ;; Every one-shot kernel needs epoch 1 in its control block and a clear page.
+  (def- control-ok ((w any) (ctl any) (hctl any)) -> bool
+    (and (= (num (map 'v (word w ctl)) 'v) 1) (payload (ok (word w hctl)) 0)))
+
+  ;; One-shot all-reduce over host memory or peer atomics.
+  (def- launch-os ((w any) (r i64) (req any) (name str) (a (list any))) -> any
+    (let ((bf16 (equal name "alien_os_bf16")) (nw (nth 19 a)))
+      (if (not (control-ok w (nth 11 a) (nth 12 a)))
+        (refuse w (cat name ": control words are not set up"))
+        (launch-pair w r (get req 'stream) (nth 2 a)
+          (cons (nth 2 a) (take (cdr (cdr (cdr a))) nw))
+          (map 'src (if (= (nth 13 a) 0) (nth 2 a) (nth 0 a)) 'dst (nth 1 a)
+               'n (* (nth 13 a) (if bf16 2 4)) 'rank (nth 17 a) 'world (nth 18 a)
+               'kind (if (= (nth 13 a) 0) 'barrier 'all) 'bf16 bf16
+               'red (nth 20 a) 'scale 1.0)))))
+
+  ;; Two-shot all-reduce over the host segment.
+  (def- launch-ts ((w any) (r i64) (req any) (name str) (a (list any))) -> any
+    (if (not (control-ok w (nth 3 a) (nth 4 a)))
+      (refuse w (cat name ": control words are not set up"))
+      (launch-pair w r (get req 'stream) (nth 2 a) (list (nth 2 a))
+        (map 'src (nth 0 a) 'dst (nth 1 a) 'n (* 16 (nth 5 a)) 'rank (nth 12 a)
+             'world (nth 13 a) 'kind 'all 'bf16 (equal name "alien_ts_bf16")
+             'red (nth 14 a) 'scale 1.0))))
+
+  ;; Multicast all-reduce and barrier. Both views must be mapped.
+  (def- launch-mm ((w any) (r i64) (req any) (name str) (a (list any))) -> any
+    (let* ((bar (equal name "alien_mm_barrier")) (k (if bar 0 2))
+           (uc (nth k a)) (mc (nth (+ k 1) a)) (bf16 (equal name "alien_mm_bf16")))
+      (cond
+        ((not (control-ok w (nth (+ k 2) a) (nth (+ k 3) a)))
+         (refuse w (cat name ": control words are not set up")))
+        ((null (canon w uc 1)) (refuse w "multicast: unicast view is not mapped"))
+        (t (launch-pair w r (get req 'stream) mc (list mc)
+             (map 'src (if bar uc (nth 0 a)) 'dst (if bar 0 (nth 1 a))
+                  'n (if bar 0 (* (nth 6 a) (if bf16 2 4))) 'rank r
+                  'world (if bar (nth 6 a) (nth 10 a))
+                  'kind (if bar 'barrier 'all) 'bf16 bf16
+                  'red (if bar 0 (nth 11 a)) 'scale 1.0))))))
+
+  ;; ---- Machine: driver ---------------------------------------------------
+
+  ;; Per-rank fields: session, groups, tensors, env and the module's substate.
+  (def- rank-get ((w any) (r i64) (k sym)) -> any (get (get (get w 'ranks) r) k))
+  (def- rank-put ((w any) (r i64) (k sym) (v any)) -> any
+    (put w 'ranks (put (get w 'ranks) r (put (get (get w 'ranks) r) k v))))
+  (def- sess-put ((w any) (r i64) (m any)) -> any
+    (rank-put w r 'session (merge (rank-get w r 'session) m)))
+
+  ;; The compute stream belongs to the session; the others are module objects.
+  (def- stream-live ((w any) (r i64) (s any)) -> bool
+    (or (obj-live w r 'stream s) (obj-live w r 'session-stream s)))
+  (def- all-live ((w any) (r i64) (kind sym) (xs (list any))) -> bool
+    (or (null xs)
+        (and (if (eq kind 'stream) (stream-live w r (car xs))
+               (obj-live w r kind (car xs)))
+             (all-live w r kind (cdr xs)))))
+
+  ;; Operations that create, map or verify something. A fault sweep fails each
+  ;; of their calls once. Release operations can't fail in a useful way.
+  (def- faultable ((op sym)) -> bool
+    (not (null (member op
+      '(cu-mem-alloc cu-host-alloc host-calloc cu-stream-create cu-event-create
+        cu-host-register cu-host-dev-ptr shm-rank0-create shm-map-numa
+        shm-map-open worker-start allgather-rec cu-memset-d8 cu-memset-d32
+        cu-sync cu-ipc-get cu-ipc-open os-mm-create os-mm-import os-mm-serve
+        cu-mem-create cu-multicast-bind cu-va-map host-clear cu-upload64
+        dg-create-events shm-store64 shm-load64 cap-p2p-scan cap-device-probe
+        random-u64 rt-tensor-alloc shm-ring-create shm-ring-header
+        cu-event-record-flags cu-capture-deps nccl-allreduce nccl-allgather
+        cu-update-capture-deps ptx-get-fn! numa-node)))))
+
+  ;; Creation calls whose reply is one handle. A zero sweep makes one of them
+  ;; report success without a handle, as a driver can.
+  (def- one-handle ((op sym)) -> bool
+    (not (null (member op
+      '(cu-mem-alloc cu-host-alloc host-calloc cu-stream-create cu-event-create
+        cu-host-dev-ptr shm-map-numa shm-map-open cu-ipc-open os-mm-create
+        os-mm-import cu-mem-create cu-va-map dg-create-events)))))
+  (def- zero-reply ((op sym) (req any)) -> any
+    (case op
+      ((os-mm-create) (ok (map 'mc-h 0 'mc-bytes 2097152 'mc-htype 8 'sock-name "" 'fabric "")))
+      ((dg-create-events) (ok (if (= (get req 'n) 1) (list 0) (list 0 0))))
+      (else (ok 0))))
+
+  ;; Operations that use the group's communicator.
+  (def- needs-comm ((op sym)) -> bool
+    (not (null (member op
+      '(allgather-rec nccl-allreduce nccl-allgather nccl-reducescatter
+        nccl-broadcast streams-nccl-async streams-lane-launch fsdp-ag-async
+        fsdp-rs-async dist-preflight nccl-comm-abort nccl-comm-alltoall
+        nccl-comm-alltoallv nccl-comm-wait nccl-comm-sync)))))
+
+  ;; One call of any kind counts for the full sweep, which fails call number
+  ;; fault-at whatever it does. fault-op then names it.
+  (def- arm ((w0 any) (op sym)) -> any
+    (let* ((n (+ 1 (num w0 'calls))) (w (put w0 'calls n)))
+      (if (= n (num w 'fault-at)) (put w 'fault-op op) w)))
+  (def- hit ((w any)) -> bool (and (> (num w 'fault-at) 0) (= (num w 'calls) (num w 'fault-at))))
+
+  ;; Is this one of the operations that a test makes fail, always or once?
+  (def- failing ((w any) (op sym)) -> bool
+    (let ((f (get w 'fail)))
+      (or (hit w) (eq (get w 'fail-once) op) (if (pairp f) (not (null (member op f))) (eq f op)))))
+
+  ;; One driver call: log, inject a fault, check shared arguments, then serve.
+  (def- driver ((before any) (r i64) (op sym) (req any)) -> any
+    (let* ((w0 (arm before op)) (n (if (faultable op) (+ 1 (num w0 'acquired)) (num w0 'acquired)))
+           (w (put (put w0 'log (cons op (get w0 'log))) 'acquired n))
+           (g (get (rank-get w r 'groups) (num req 'pg)))
+           (z (if (one-handle op) (+ 1 (num w 'handles)) (num w 'handles))))
+      (cond
+        ((or (failing w op) (and (faultable op) (= n (num w 'fail-nth))))
+         (cons (if (or (hit w) (null (get w 'fail-code))) (bad "injected")
+                 (cons 'err (d/make-rterr (get w 'fail-code) "injected")))
+               (put (put (if (get w 'lose-comm) (group-put w r (get req 'pg) (map 'nccl-comm 0)) w)
+                         'failed (+ 1 (num w 'failed)))
+                    'fail-once (if (eq (get w 'fail-once) op) nil (get w 'fail-once)))))
+        ((and (one-handle op) (= z (num w 'zero-nth)))
+         (cons (zero-reply op req)
+               (put (put w 'handles z) 'failed (+ 1 (num w 'failed)))))
+        ((and (not (null (get req 'stream))) (not (stream-live w r (get req 'stream))))
+         (refuse w (cat (str op) ": zero or dead stream")))
+        ((and (not (null (get req 'event))) (not (obj-live w r 'event (get req 'event))))
+         (refuse w (cat (str op) ": zero or dead event")))
+        ((and (needs-comm op) (= (num g 'nccl-comm) 0))
+         (refuse w (cat (str op) ": group has no communicator")))
+        (t (serve-op (put w 'handles z) r op req)))))
+
+  ;; Find the family that knows the operation.
+  (def- serve-op ((w any) (r i64) (op sym) (req any)) -> any
+    (let* ((a (serve-memory w r op req))
+           (b (if (null a) (serve-free w r op req) a))
+           (c (if (null b) (serve-shm w r op req) b))
+           (e (if (null c) (serve-stream w r op req) c))
+           (f (if (null e) (serve-oneshot w r op req) e))
+           (h (if (null f) (serve-graph w r op req) f)))
+      (if (null h) (serve-misc w r op req) h)))
+
+  ;; Allocation, registration and direct copies.
+  (def- serve-memory ((w any) (r i64) (op sym) (req any)) -> any
+    (case op
+      ((cu-mem-alloc) (new-region w r 'device (get req 'bytes) (map 'space 'device)))
+      ((cu-host-alloc) (new-region w r 'pinned (get req 'bytes) (map 'space 'host)))
+      ((host-calloc) (new-region w r 'heap (get req 'bytes) (map 'space 'host 'zero t)))
+      ((cu-stream-create) (new-obj w r 'stream))
+      ((cu-event-create) (new-obj w r 'event))
+      ((cu-host-register)
+       (let ((g (region-of w (num req 'map))))
+         (if (or (null g) (not (eq (get g 'space) 'shm)) (get g 'reg)
+                 (not (= (get req 'bytes) (get g 'size))))
+           (refuse w "register: not an unregistered mapping of that size")
+           (cons (ok t) (swap-region w (put g 'reg t))))))
+      ((cu-host-dev-ptr)
+       (let ((g (region-of w (num req 'map))))
+         (if (or (null g) (and (eq (get g 'space) 'shm) (null (get g 'reg))))
+           (refuse w "device pointer of unregistered host memory")
+           (new-region w r 'view (get g 'size)
+             (map 'canon (get g 'canon) 'parent (get g 'base)
+                  'space (get g 'space) 'zero (get g 'zero))))))
+      ((cu-memset-d8 cu-memset-d32)
+       (let ((g (region-at (get w 'regions) (num req 'dev) (get req 'n))))
+         (if (null g) (refuse w "memset of dead memory")
+           (cons (ok t) (swap-region w (put g 'zero t))))))
+      ((host-clear)
+       (let ((g (region-of w (num req 'ptr))))
+         (if (null g) (refuse w "clear of dead memory")
+           (cons (ok t) (zero-views (swap-region w (put g 'zero t)) (get g 'canon))))))
+      ((cu-upload64)
+       (if (null (canon w (num req 'dev) 64)) (refuse w "upload to dead memory")
+         (cons (ok t) (store-words w (get req 'dev) (get req 'words)))))
+      ((cu-sync) (cons (ok t) (pump w)))
+      (else nil)))
+
+  ;; Replace a region by its new state.
+  (def- swap-region ((w any) (g any)) -> any
+    (put w 'regions (swap-loop (get w 'regions) g)))
+  (def- swap-loop ((rs (list any)) (g any)) -> (list any)
+    (cond ((null rs) nil)
+          ((= (get (car rs) 'base) (get g 'base)) (cons g (cdr rs)))
+          (t (cons (car rs) (swap-loop (cdr rs) g)))))
+
+  ;; Views of cleared host memory are clear too.
+  (def- zero-views ((w any) (c any)) -> any
+    (put w 'regions (zero-loop (get w 'regions) c)))
+  (def- zero-loop ((rs (list any)) (c any)) -> (list any)
+    (if (null rs) nil
+      (cons (if (= (get (car rs) 'canon) c) (put (car rs) 'zero t) (car rs))
+            (zero-loop (cdr rs) c))))
+  (def- store-words ((w any) (addr any) (xs (list any))) -> any
+    (if (null xs) w
+      (store-words (word! w addr (car xs) "upload") (+ addr 8) (cdr xs))))
+
+  ;; Release calls. A handle that isn't live is a double or stray free.
+  (def- serve-free ((w any) (r i64) (op sym) (req any)) -> any
+    (case op
+      ((cu-mem-free) (free-region w r 'device (get req 'ptr)))
+      ((host-free) (free-region w r 'heap (get req 'ptr)))
+      ((host-buf-free)
+       (cond ((get req 'cuda-ok) (free-region w r 'pinned (get req 'ptr)))
+             ((get req 'cap-blocked) (quarantine w r (get req 'ptr)))
+             (t (refuse w "pinned buffer dropped without a drain"))))
+      ((cu-streams-destroy) (free-objs w r 'stream (get req 'streams)))
+      ((cu-events-destroy dg-destroy-events) (free-objs w r 'event (get req 'events)))
+      ((fds-close) (free-objs w r 'fd (get req 'fds)))
+      ((cu-ipc-close) (free-region w r 'ipc (get req 'ptr)))
+      ((cu-va-unmap) (free-region w r 'va (get req 'va)))
+      ((cu-multicast-unbind)
+       (let ((g (region-of w (num req 'h))))
+         (if (or (null g) (null (get g 'bound))) (refuse w "unbind of unbound multicast")
+           (cons (ok t) (swap-region w (put g 'bound nil))))))
+      ((cu-mem-release)
+       (let ((g (region-of w (num req 'h))))
+         (if (or (null g) (get g 'bound)) (refuse w "release of a bound or dead handle")
+           (free-region w r (get g 'kind) (get req 'h)))))
+      (else nil)))
+
+  ;; Free one region of the right kind and owner. Freeing memory that a stream
+  ;; still uses would be found by the reads of that stream.
+  (def- free-region ((w any) (r i64) (kind sym) (base any)) -> any
+    (let ((g (if (fixnump base) (region-of w base) nil)))
+      (if (or (null g) (not (eq (get g 'kind) kind)) (not (= (get g 'rank) r)))
+        (refuse w (cat "free of a zero or dead " (str kind)))
+        (cons (ok t) (put w 'regions (drop-region (get w 'regions) base nil))))))
+
+  ;; Memory that a busy GPU may still use: kept on purpose, so not a leak.
+  (def- quarantine ((w any) (r i64) (base any)) -> any
+    (let ((g (region-of w base)))
+      (if (null g) (refuse w "quarantine of dead memory")
+        (cons (ok t) (swap-region w (put g 'kept t))))))
+  (def- free-objs ((w any) (r i64) (kind sym) (ids (list any))) -> any
+    (cond ((null ids) (refuse w (cat "empty release of " (str kind))))
+          ((not (all-live w r kind ids)) (refuse w (cat "free of a dead " (str kind))))
+          (t (cons (ok t) (put w 'objs (del-all (get w 'objs) ids))))))
+  (def- del-all ((m any) (ks (list any))) -> any
+    (if (null ks) m (del-all (del m (car ks)) (cdr ks))))
+
+  ;; POSIX segments, their control words and the worker's host operations.
+  (def- serve-shm ((w any) (r i64) (op sym) (req any)) -> any
+    (let* ((m (num req 'map)) (g (region-of w m)) (off (num req 'off)))
+      (case op
+        ((shm-rank0-create) (create-name w r req))
+        ((shm-map-numa shm-map-open) (map-name w r op req))
+        ((shm-unlink) (unlink w r (get req 'name)))
+        ((shm-release) (release-map w r req g))
+        ((shm-store64 shm-store32 shm-cas32 shm-load64 shm-load32 shm-wait64 shm-clear)
+         (cond
+           ((or (null g) (not (= (get g 'rank) r)) (eq (get g 'space) 'device))
+            (refuse w (cat (str op) ": zero or dead mapping")))
+           ((or (eq op 'shm-store64) (eq op 'shm-store32))
+            (let ((w1 (note-release (word! w (+ m off) (get req 'n) "store") r (get req 'n))))
+              ;; A kernel that sees the abort word reports a host abort.
+              (cons (ok t) (pump (if (and (get w 'kernel-exits) (eq op 'shm-store32) (= off 0))
+                                   (word! w1 (+ m 4) 1 "abort") w1)))))
+           ((eq op 'shm-cas32)
+            (cons (ok t) (if (= (word w (+ m off)) (get req 'want))
+                           (word! w (+ m off) (get req 'n) "cas") w)))
+           ((eq op 'shm-clear)
+            (cons (ok t) (poke w (+ m off) (zeros (get req 'n)) "clear")))
+           ((eq op 'shm-wait64)
+            (cond ((or (get w 'auto) (bits-ready w (+ m off) (get req 'mask) (get req 'n) 0))
+                   (cons (ok t) w))
+                  ((get w 'timeouts) (cons (bad "peer never arrived") w))
+                  (t (cons 'wait w))))
+           ((and (not (null (get w 'epochs))) (or (= off 64) (= off 72)))
+            (cons (ok (nth (if (= off 64) 1 2) (epoch-row w (get w 'epochs)))) w))
+           (t (let ((v (word w (+ m off))))
+                (if (null v) (refuse w "load of an unset word") (cons (ok v) w))))))
+        ((pool-reduce)
+         (let* ((mem (get req 'mem)) (n (* (get req 'n) (if (get req 'bf16) 2 4))))
+           (done-poke w (+ mem (get req 'dst))
+             (reduce (peek-all w (offs mem (get req 'srcs)) n) (get req 'bf16) 0
+                     (f32-round (get req 'scale))) "pool reduce")))
+        ((pool-acc-f32)
+         (let* ((mem (get req 'mem)) (n (* 4 (get req 'n))) (dst (+ mem (get req 'dst)))
+                (s (peek w (+ mem (get req 'src)) n)))
+           (done-poke w dst (if (get req 'overwrite) s
+                              (reduce (list (peek w dst n) s) nil 0 1.0)) "accumulate")))
+        (else nil))))
+  ;; Row (ms entered done) of the channel epochs at this time.
+  (def- epoch-row ((w any) (rows (list any))) -> any
+    (if (or (null (cdr rows)) (< (get w 'now) (* 1000000 (car (nth 1 rows))))) (car rows)
+      (epoch-row w (cdr rows))))
+
+  ;; Lane faults of rank r when its worker first releases parked GPU
+  ;; waits, which it does with a value that no wait can exceed.
+  (def- note-release ((w any) (r i64) (n any)) -> any
+    (if (or (not (= n 9223372036854775807)) (not (null (get w 'released)))) w
+      (let ((c (get (get (rank-get w r 'sub) 'dma) 0)))
+        (put w 'released (list (get c 'rs-fault) (get c 'cp-fault))))))
+  (def- done-poke ((w any) (addr any) (s any) (what str)) -> any
+    (cons (ok t) (pump (poke w addr s what))))
+  (def- offs ((base any) (xs (list any))) -> (list any)
+    (if (null xs) nil (cons (+ base (car xs)) (offs base (cdr xs)))))
+
+  ;; Rank 0's segment: bytes live until the last mapping goes, names until unlink.
+  (def- create-name ((w any) (r i64) (req any)) -> any
+    (let* ((name (cat (get req 'prefix) "r" (str r) "-" (str (get w 'next))))
+           (x (new-region w r 'shm (get req 'bytes) (map 'space 'shm)))
+           (c (cdr (car x))) (w1 (cdr x))
+           (w2 (put w1 'names (put (get w1 'names) name
+                                   (map 'canon c 'size (get req 'bytes)
+                                        'linked t 'rank r)))))
+      (if (get req 'map)
+        (cons (ok (map 'name name 'linked t 'map c)) w2)
+        (cons (ok (map 'name name 'linked t))
+              (put w2 'regions (drop-region (get w2 'regions) c nil))))))
+
+  ;; Map a linked name. In auto mode an unknown name is a peer's segment.
+  (def- map-name ((w any) (r i64) (op sym) (req any)) -> any
+    (let* ((name (get req 'name)) (n (get (get w 'names) name)))
+      (cond
+        ((and (null n) (get w 'auto))
+         (new-region w r 'shm (get req 'bytes)
+           (map 'space 'shm 'zero t 'name name
+                'nonce (cond ((not (eq op 'shm-map-open)) nil)
+                             ((null (get w 'seg-nonce)) 77) (t (get w 'seg-nonce))))))
+        ((or (null n) (null (get n 'linked)) (not (= (get n 'size) (get req 'bytes))))
+         (refuse w (cat "map of a missing or resized segment " name)))
+        (t (new-region w r 'shm (get req 'bytes)
+             (map 'space 'shm 'canon (get n 'canon) 'name name
+                  'zero (if (get w 'auto) t nil)))))))
+  (def- unlink ((w any) (r i64) (name any)) -> any
+    (let ((n (get (get w 'names) name)))
+      (if (or (null n) (null (get n 'linked)) (not (= (get n 'rank) r)))
+        (refuse w "unlink of a missing name")
+        (cons (ok t) (put w 'names (put (get w 'names) name (put n 'linked nil)))))))
+
+  ;; Unmap needs a drained GPU once the mapping is registered.
+  (def- release-map ((w any) (r i64) (req any) (g any)) -> any
+    (cond
+      ((or (null g) (not (eq (get g 'kind) 'shm)) (not (= (get g 'rank) r))
+           (not (= (get req 'bytes) (get g 'size))))
+       (refuse w "release of a zero, dead or resized mapping"))
+      ((not (eq (null (get g 'reg)) (null (get req 'reg))))
+       (refuse w "release with the wrong registration state"))
+      (t (let* ((busy (and (get g 'reg) (not (get req 'cuda-ok))))
+                (w1 (if busy (swap-region w (put g 'kept t))
+                      (put w 'regions (drop-region (get w 'regions) (get g 'base) nil)))))
+           (if (get req 'linked) (unlink w1 r (get req 'name)) (cons (ok t) w1))))))
+
+  ;; Work queued on streams, event fences and drains.
+  (def- serve-stream ((w any) (r i64) (op sym) (req any)) -> any
+    (let ((s (get req 'stream))
+          (n (num req 'n))
+          (dev (num req 'dev))
+          (host (num req 'host)))
+      (case op
+        ((cu-wait64 cu-write64)
+         (if (null (canon w dev 8)) (refuse w (cat (str op) ": dead address"))
+           (cons (ok t)
+                 (submit w s (map 'op (if (eq op 'cu-wait64) 'wait 'write)
+                                  'addr dev 'n n 'mask (num req 'mask))))))
+        ((cu-memcpy-dtoh) (copy w s host dev n "D2H"))
+        ((cu-memcpy-htod) (copy w s dev host n "H2D"))
+        ((cu-memcpy-dtod) (copy w s (num req 'dst) (num req 'src) n "D2D"))
+        ((cu-event-record cu-event-record-flags) (record w s (get req 'event)))
+        ((cu-stream-wait-event) (await w s (get req 'event)))
+        ((streams-record-event)
+         (cond ((= (get req 'eid) 0) (cons (ok t) w))
+               ((eid-ok (get req 'eid)) (record w s (cat (str r) "/" (str (get req 'eid)))))
+               (t (refuse w "record of a bad event id"))))
+        ((streams-wait-event)
+         (if (and (not (= (get req 'eid) 0)) (eid-ok (get req 'eid)))
+           (await w s (cat (str r) "/" (str (get req 'eid))))
+           (refuse w "wait for a bad event id")))
+        ((streams-check-events)
+         (cons (cond ((not (eid-ok (get req 'wait)))
+                      (cons 'err (d/make-rterr "ERR_INVALID_ARG"
+                                   (cat "invalid wait event id: " (str (get req 'wait))))))
+                     ((not (eid-ok (get req 'done)))
+                      (cons 'err (d/make-rterr "ERR_INVALID_ARG"
+                                   (cat "invalid done event id: " (str (get req 'done))))))
+                     (t (ok t))) w))
+        ((cu-launch-kernel)
+         (if (or (get req 'contract) (get w 'no-launch))
+           (launch (put w 'launches (+ 1 (num w 'launches))) r req)
+           (refuse w "kernel launch went past launch-ptx!")))
+        ((drain-cu) (drain w r req))
+        ((cap-teardown-wait) (settle w r req))
+        ((cu-stream-query)
+          (cons
+            (ok
+              (cond
+                ((null (get w 'busy-until)) (get w 'query))
+                ((>= (get w 'now) (* 1000000 (get w 'busy-until))) 0)
+                (t 600)))
+            w))
+        ((cu-event-query)
+         (cons (ok (if (>= (get w 'now) (* 1000000 (num (get w 'event-ms) (get req 'event)))) 0 600))
+               (put w 'event-queries (+ 1 (num w 'event-queries)))))
+        ((track-stream track-done track-commit p2p-note-stream) (cons (ok t) w))
+        ((track-prepare) (cons (ok 5) w))
+        (else nil))))
+  (def- eid-ok ((e any)) -> bool (and (>= e 0) (<= e 16)))
+  (def- copy ((w any) (s any) (dst any) (src any) (n any) (what str)) -> any
+    (if (or (null (canon w dst n)) (null (canon w src n)))
+      (refuse w (cat what ": zero, dead or short address"))
+      (cons (ok t) (submit w s (map 'op 'copy 'dst dst 'src src 'n n 'what what)))))
+
+  ;; A wait fences the last record that was made before it, as in CUDA.
+  (def- record ((w any) (s any) (ev any)) -> any
+    (let ((v (+ 1 (num (get w 'recorded) ev))))
+      (cons (ok t) (submit (put w 'recorded (put (get w 'recorded) ev v)) s
+                           (map 'op 'record 'ev ev 'ver v)))))
+  (def- await ((w any) (s any) (ev any)) -> any
+    (cons (ok t) (submit w s (map 'op 'await 'ev ev
+                                  'ver (num (get w 'recorded) ev)))))
+
+  ;; Did the last record of this event run? Nil is no event.
+  (def- fired ((w any) (ev any)) -> bool
+    (or (null ev) (>= (num (get w 'fired) ev) (num (get w 'recorded) ev))))
+
+  ;; Grace window of a capture close: the done event, or one interval for peers.
+  ;; In auto mode peers catch up at once, and an open event never fires.
+  (def- settle ((w0 any) (r i64) (req any)) -> any
+    (let ((w (pump w0))
+          (ev (get req 'event)))
+      (cond
+        ((get w 'late) (cons (ok nil) w))
+        ((not (null ev))
+         (cond
+           ((fired w ev) (cons (ok t) w))
+           ((get w 'auto) (cons (ok nil) w))
+           (t (cons 'wait w))))
+        ((get w 'auto)
+         (let ((c (get (get (rank-get w r 'sub) 'cap) (num req 'pg))))
+           (cons (ok t) (catch-up w (get c 'map) (get c 'rank) 0 -1))))
+        (t (cons (ok t) w)))))
+
+  ;; Set the down signals of peer q to those of this rank: zero-copy, then slots.
+  (def- catch-up ((w any) (m any) (r i64) (q i64) (i i64)) -> any
+    (cond ((> q 7) w)
+          ((> i 3) (catch-up w m r (+ q 1) -1))
+          (t (let ((base (if (< i 0) 20544 (+ 2048 (* 512 i)))))
+               (catch-up (word! w (+ m (+ base (* 64 q))) (word w (+ m (+ base (* 64 r)))) "peer")
+                         m r q (+ i 1))))))
+
+  ;; A drain waits for real peers. An injected drain failure poisons the owner.
+  (def- drain ((w0 any) (r i64) (req any)) -> any
+    (let ((w (pump w0)) (ss (get req 'streams)))
+      (cond
+        ((not (all-live w r 'stream ss)) (refuse w "drain of a zero or dead stream"))
+        ((get w 'drain-fail)
+         (cons (bad "drain timed out") (sess-put w r (map 'poisoned t))))
+        ((or (not (idle w ss)) (not (fired w (get req 'event))))
+         (if (get w 'auto) (refuse w "stream is stuck in auto mode") (cons 'wait w)))
+        (t (cons (ok t) w)))))
+  (def- idle ((w any) (ss (list any))) -> bool
+    (or (null ss) (and (null (get (get w 'q) (car ss))) (idle w (cdr ss)))))
+
+  ;; Setup votes, IPC, multicast and the other one-shot primitives.
+  (def- serve-oneshot ((w any) (r i64) (op sym) (req any)) -> any
+    (case op
+      ((allgather-rec) (gather-recs w r req))
+      ((dma-symbols) (cons (ok t) w))
+      ((p2p-prefer-query) (cons (ok nil) w))
+      ((os-quiet) (cons (ok (get w 'quiet)) w))
+      ((os-symbols)
+       (cons (ok (map 'core t 'host t 'p2p t 'mm t 'maj 10 'multicast t 'vmm t
+                      'sms 128 'posix (get w 'posix) 'fabric t
+                      'boot-id "01234567-89ab-cdef-0123-456789abcdef"
+                      'hostname "node")) w))
+      ((cu-ipc-get)
+       (let ((c (canon w (num req 'ptr) 1)))
+         (if (null c) (refuse w "IPC export of dead memory")
+           (cons (ok (cat "ipc:" (str c)))
+                 (put w 'ipcs (put (get w 'ipcs) (cat "ipc:" (str c))
+                                   (region-of w (get req 'ptr))))))))
+      ((cu-ipc-open)
+       (let ((g (get (get w 'ipcs) (get req 'ipc))))
+         (cond ((not (null g))
+                (new-region w r 'ipc (get g 'size) (map 'canon (get g 'canon) 'space 'device)))
+               ((get w 'auto) (new-region w r 'ipc 4194304 (map 'space 'device)))
+               (t (refuse w "IPC open of an unknown handle")))))
+      ((os-mm-create) (mm-create w r req))
+      ((os-mm-serve)
+       (if (all-live w r 'fd (list (get req 'sock-fd) (get req 'exp-fd)))
+         (cons (ok t) w) (refuse w "multicast serve without descriptors")))
+      ((os-mm-import)
+       (let* ((r0 (car (get req 'recs)))
+              (g (get (get w 'ipcs) (if (= (get req 'htype) 1) (get r0 'shm-name)
+                                      (get r0 'ipc)))))
+         (cond ((not (null g))
+                (new-region w r 'mc (get g 'size) (map 'canon (get g 'canon))))
+               ((get w 'auto) (new-region w r 'mc 2097152 (map)))
+               (t (refuse w "multicast import of an unknown handle")))))
+      ((cu-mem-create) (new-region w r 'phys (get req 'bytes) (map)))
+      ((cu-multicast-bind)
+       (let ((g (region-of w (num req 'h))) (ph (region-of w (num req 'phys))))
+         (if (or (null g) (null ph) (not (eq (get g 'kind) 'mc))
+                 (not (eq (get ph 'kind) 'phys)) (get g 'bound))
+           (refuse w "multicast bind of a zero or dead handle")
+           (cons (ok t) (swap-region w (put g 'bound t))))))
+      ((cu-va-map)
+       (let ((g (region-of w (num req 'h))))
+         (if (null g) (refuse w "map of a zero or dead handle")
+           (new-region w r 'va (get req 'bytes)
+             (map 'canon (get g 'canon) 'space 'device)))))
+      ((os-release-host-only) (cons (ok t) (put w 'abandoned (+ 1 (num w 'abandoned)))))
+      (else nil)))
+
+  ;; Rank 0's multicast object with either descriptors or a fabric handle.
+  (def- mm-create ((w any) (r i64) (req any)) -> any
+    (let* ((size (* 2097152 (/ (+ (get req 'bytes) 2097151) 2097152)))
+           (x (new-region w r 'mc size (map))) (h (cdr (car x)))
+           (name (cat "mm-" (str h)))
+           (w1 (put (cdr x) 'ipcs (put (get (cdr x) 'ipcs) name (region-of (cdr x) h)))))
+      (if (get req 'posix)
+        (let* ((a (new-obj w1 r 'fd)) (b (new-obj (cdr a) r 'fd)))
+          (cons (ok (map 'mc-h h 'mc-bytes size 'mc-htype 1 'sock-name name
+                         'sock-fd (cdr (car a)) 'exp-fd (cdr (car b)) 'fabric ""))
+                (cdr b)))
+        (cons (ok (map 'mc-h h 'mc-bytes size 'mc-htype 8 'sock-name "" 'fabric name))
+              w1))))
+
+  ;; One setup vote. Real ranks post their record and wait for the others.
+  (def- gather-recs ((w any) (r i64) (req any)) -> any
+    (let* ((world (get req 'w)) (scratch (region-of w (num req 'scratch)))
+           (nth-call (num (get w 'votes) r)) (key (cat "v" (str nth-call)))
+           (posts (put (let ((x (get (get w 'gather) key))) (if (null x) (map) x))
+                       r (get req 'rec)))
+           (w1 (put (put w 'said (get req 'rec)) 'gather (put (get w 'gather) key posts)))
+           (w2 (put w1 'votes (put (get w1 'votes) r (+ 1 nth-call)))))
+      (cond
+        ((or (null scratch) (< (get scratch 'size) (* 256 (+ world 1)))
+             (null (region-of w (num req 'stage))))
+         (refuse w "vote without exchange buffers"))
+        ((get w 'auto)
+         (cons (ok (peer-recs w r (get req 'rec) world
+                              (= (num w 'veto) (+ 1 nth-call)) 0)) w2))
+        ((= (len (map-keys posts)) world) (cons (ok (rank-order posts world 0)) w2))
+        (t (cons 'wait w1)))))
+  (def- rank-order ((m any) (world i64) (j i64)) -> (list any)
+    (if (>= j world) nil (cons (get m j) (rank-order m world (+ j 1)))))
+
+  ;; Records of peers that agree with this rank, or that all veto the vote.
+  (def- peer-recs ((w any) (r i64) (me any) (world i64) (veto bool) (j i64)) -> (list any)
+    (if (>= j world)
+      nil
+      (cons
+        (if (= j r)
+          me
+          (odd-peer w j (merge me
+            (map 'rank
+              j
+              'ok
+              (cond
+                (veto nil)
+                ((null (get me 'ok)) nil)
+                (t t))
+              'pid
+              (+ 100 j)
+              'uuid-lo
+              (+ 1000 j)
+              'pci-bdf
+              (+ 50 j)
+              'ipc
+              (cat "peer" (str j))
+              'shm-name
+              (if (= j 0) (peer-name (get me 'magic)) "")
+              'nonce
+              (if (= (num me 'transport) 4)
+                (+ 2097152 (* 72057594037927936 (if (get w 'posix) 1 8)))
+                77)))))
+        (peer-recs w r me world veto (+ j 1)))))
+  ;; One peer can advertise other fields: (rank fields).
+  (def- odd-peer ((w any) (j i64) (x any)) -> any
+    (let ((p (get w 'odd-peer)))
+      (if (or (null p) (not (= (car p) j))) x (merge x (nth 1 p)))))
+  (def- peer-name ((magic any)) -> str
+    (cond ((= magic 826363204) "/alien-dma-peer") ((= magic 843140420) "/alien-cp-peer")
+          ((= magic 859917636) "/alien-dmacap-peer") (t "/alien-os-peer")))
+
+  ;; Graph capture, replay and verification primitives.
+  (def- serve-graph ((w any) (r i64) (op sym) (req any)) -> any
+    (case op
+      ((dg-symbols) (cons (ok (map 'marks t 'capture-info t 'update-deps t)) w))
+      ((dg-create-events)
+       (let ((a (new-obj w r 'event)))
+         (if (= (get req 'n) 1) (cons (ok (list (cdr (car a)))) (cdr a))
+           (let ((b (new-obj (cdr a) r 'event)))
+             (cons (ok (list (cdr (car a)) (cdr (car b)))) (cdr b))))))
+      ((cu-capture-deps) (cons (ok (if (get w 'branch) (list 9) (list 1 2))) w))
+      ((cu-update-capture-deps)
+       (if (null (get req 'deps)) (refuse w "empty capture dependencies")
+         (cons (ok t) (put w 'branch (not (get w 'branch))))))
+      ((nccl-allreduce nccl-allgather nccl-reducescatter nccl-broadcast)
+       (let ((n (* (get req 'numel) (p/dsh-dtype-size (get req 'dtype)))))
+         (if (or (null (canon w (get req 'in) n)) (null (canon w (get req 'out) n)))
+           (refuse w (cat (str op) ": dead buffer")) (cons (ok t) w))))
+      ((capture-group)
+       (if (and (get (rank-get w r 'session) 'capturing) (> (get req 'dma-gen) 0))
+         (cons (ok t) w) (refuse w "capture group outside a capture")))
+      ((cgraph-groups)
+       (cons (ok (let ((v (get w 'graph-groups)))
+                   (if (null v) (map 'mask 0 'gens (map) 'p2p 0) v))) w))
+      ((dist-preflight)
+       (cons (cond ((= (num w 'preflight-at) (+ 1 (len (get w 'flights)))) (bad "peer failed"))
+                   ((null (get w 'preflight)) (ok t)) (t (get w 'preflight)))
+             (put w 'flights (cons req (get w 'flights)))))
+      ((graph-seq-next) (cons (ok t) (group-put w r (get req 'pg)
+                          (map 'graph-seq (+ 1 (num (get (rank-get w r 'groups) (get req 'pg)) 'graph-seq))))))
+      ((set-graph-req) (cons (ok t) (group-put w r (get req 'pg) (map 'graph-req (get req 'req)))))
+      ((dist-group-within)
+       (cons (ok (or (= (get req 'pg) (get req 'outer)) (get w 'within))) w))
+      ((dg-wait-capabilities) (cons (ok (null (get w 'no-query))) w))
+      ((dg-abort-mask dg-abort-async dg-drain-stream
+        cu-graph-launch optim-cgraph-check cgraph-profile-finish note-cuda-sync
+        fx-clear-timing sleep-ns) (cons (ok t) w))
+      ((dg-os-drain) (cons (ok 40) w))
+      ((dg-drain-wait) (cons (ok (get w 'drain)) (put w 'drain-ms (get req 'wait-ms))))
+      ((nccl-async-error)
+       (let ((from (get (get w 'async-ms) (get req 'pg))))
+         (cons (ok (and (not (null from)) (>= (get w 'now) (* 1000000 (nth 0 from)))
+                        (< (get w 'now) (* 1000000 (nth 1 from))))) w)))
+      ((nccl-launch-wait-ms) (cons (ok 1000) w))
+      ((fault-take) (cons (ok (eq (get w 'faults) (get req 'name))) w))
+      (else nil)))
+  (def- group-put ((w any) (r i64) (pg i64) (m any)) -> any
+    (let ((gs (rank-get w r 'groups)))
+      (rank-put w r 'groups
+        (put gs pg (merge (if (has gs pg) (get gs pg) (map)) m)))))
+
+  ;; Groups, workers, tensors, the ring and host services.
+  (def- serve-misc ((w any) (r i64) (op sym) (req any)) -> any
+    (let ((s (rank-get w r 'session))
+          (wk (cat (str (get req 'kind)) (str (num req 'pg)) "/" (str r))))
+      (case op
+        ((dist-abort-group) (cons (ok t) (group-put w r (get req 'pg) (map 'aborted t))))
+        ((nccl-abort-comm nccl-comm-abort)
+         (cons (ok t) (group-put w r (get req 'pg) (map 'aborted t 'nccl-comm 0))))
+        ((worker-start)
+         (if (null (get (get w 'workers) wk))
+           (cons (ok t) (put w 'workers (put (get w 'workers) wk (map 'n 0 'rank r))))
+           (refuse w "worker started twice")))
+        ((worker-stop queue-commit queue-pop queue-done queue-drain queue-wait-slot)
+         (worker-op w op wk req))
+        ((numa-node) (cons (ok 0) w))
+        ((pid) (cons (ok (+ 100 r)) w))
+        ((random-u64) (cons (ok 18446744073709551000) w))
+        ((now-ns) (cons (ok (get w 'now)) (put w 'now (+ (get w 'now) 1000000000))))
+        ((cap-device-probe)
+         (cons (ok (map 'ptx t 'syms t 'uuid t 'sm 9 'uuid-lo (+ 1000 r) 'uuid-hi 7
+                        'pci-bdf (+ 50 r)
+                        'boot-id "01234567-89ab-cdef-0123-456789abcdef")) w))
+        ((cap-p2p-scan) (cons (ok (map 'want-shm t 'mask 0)) w))
+        ((p2p-ar-rmsnorm) (cons (ok nil) w))
+        ((streams-ensure ffi-join-async ht-dense-invalidate wpack-invalidate
+          bulk-stage-guard bulk-prefetch-arm cu-aux-force-join nccl-comm-wait
+          nccl-comm-sync nccl-comm-abort-drain) (cons (ok t) w))
+        ((fsdp-ag-async fsdp-rs-async streams-nccl-async nccl-comm-alltoall
+          nccl-comm-alltoallv)
+         (if (or (null (get (rank-get w r 'tensors) (get req 'in)))
+                 (null (get (rank-get w r 'tensors) (get req 'out))))
+           (refuse w (cat (str op) ": dead tensor")) (cons (ok t) w)))
+        ((streams-lane-launch)
+         (if (or (null (canon w (get req 'in) 1)) (null (canon w (get req 'out) 1)))
+           (refuse w "lane launch: dead buffer") (cons (ok t) w)))
+        ((cuda-capture-state) (cons (ok (get w 'capture-state)) w))
+        ((cuda-upload-capturable) (cons (ok (<= (get req 'bytes) 1024)) w))
+        ((cgraph-abort-capture)
+         (cons (ok (get s 'capturing)) (sess-put w r (map 'capturing nil 'capturing-gid 0))))
+        ((set-ts-cap) (cons (ok t) (sess-put w r (map 'ts-cap (get req 'cap)))))
+        (else (serve-tensor w r op req)))))
+
+  ;; Reducer queues. Real drains wait until the jobs are done.
+  (def- worker-op ((w any) (op sym) (wk str) (req any)) -> any
+    (let* ((x (get (get w 'workers) wk)) (n (num x 'n))
+           (set (lambda ((k any)) -> any
+                  (cons (ok t) (put w 'workers (put (get w 'workers) wk (put x 'n k)))))))
+      (cond
+        ((null x) (refuse w (cat (str op) ": worker is not running")))
+        ((eq op 'worker-stop) (cons (ok t) (put w 'workers (del (get w 'workers) wk))))
+        ((eq op 'queue-commit) (set (+ n 1)))
+        ((eq op 'queue-done) (if (<= n 0) (refuse w "job done twice") (set (- n 1))))
+        ((eq op 'queue-drain) (if (or (= n 0) (get w 'auto)) (set 0) (cons 'wait w)))
+        ((eq op 'queue-wait-slot)
+         (cons (ok t) w))
+        (t (cons (ok t) w)))))
+
+  ;; Tensor storage, transfers and the RPC ring.
+  (def- serve-tensor ((w any) (r i64) (op sym) (req any)) -> any
+    (let ((ts (rank-get w r 'tensors)))
+      (case op
+        ((rt-tensor-alloc)
+         (let* ((n (get req 'numel)) (dt (get req 'dtype)) (h (+ 500 (num w 'made)))
+                (gpu (null (get w 'host-tensors)))
+                (x (new-region w r 'tensor (* n (p/dsh-dtype-size dt)) (map 'space (if gpu 'device 'host))))
+                (s (slot h dt n (cdr (car x)) gpu)))
+           (cons (ok (map 'tensor s 'handle h))
+                 (put (rank-put (cdr x) r 'tensors (put ts h s)) 'made (+ 1 (num w 'made))))))
+        ((rt-tensor-free)
+         (let ((s (get ts (get req 'handle))))
+           (if (null s) (refuse w "free of a dead tensor")
+             (free-region (rank-put w r 'tensors (del ts (get req 'handle))) r 'tensor (addr-of s)))))
+        ((tensor-flags)
+         (cons (ok (let ((f (get (get w 'tflags) (get req 'handle)))) (if (null f) (map) f))) w))
+        ((tensor-read-bytes)
+         (let* ((s (get req 'tensor)) (b (peek w (addr-of s) (d/tensorslot-nbytes s))))
+           (if (null b) (refuse w "download of unwritten bytes") (cons (ok b) w))))
+        ((cuda-upload-bytes) (done-poke w (num req 'dev) (get req 'bytes) "upload"))
+        ((host-copy) (done-poke w (num req 'dst) (get req 'bytes) "host upload"))
+        ((host-memcpy)
+         (done-poke w (num req 'dst) (peek w (num req 'src) (get req 'n)) "host copy"))
+        ((shm-ring-create)
+         (new-ring w (new-region w r 'ring (get req 'bytes) (map 'space 'shm)) r))
+        ((shm-ring-header)
+         (if (null (region-of w (num req 'base))) (refuse w "header of a dead ring")
+           (cons (ok t) w)))
+        ((shm-ring-abandon) (end-ring w r req))
+        ((shm-ring-mark-closed)
+         (if (null (region-of w (num (get req 'ring) 'base))) (refuse w "mark of a dead ring")
+           (cons (ok t) (put w 'ring-closed t))))
+        ((shm-ring-close)
+         (end-ring (put w 'ring-closed t) r (get req 'ring)))
+        ((shm-ring-wait)
+         (let ((qs (get w 'requests)))
+           (if (or (null qs) (get w 'ring-closed)) (cons (ok nil) w)
+             (cons (ok (map 'req (car qs) 'seq (+ 1 (num w 'served))))
+                   (put w 'requests (cdr qs))))))
+        ((shm-ring-publish)
+         (cons (ok t) (put (put w 'served (get req 'seq)) 'replies
+                           (append (get w 'replies) (list (get req 'resp))))))
+        ((bulk-shm-into) (cons (ok "OK 1\n") (put w 'frame (get req 'frame))))
+        ((bulk-shm-append-output)
+         (let ((s (get ts 7)))
+           (cons (ok (cat (get req 'resp) (peek w (addr-of s) (d/tensorslot-nbytes s)))) w)))
+        (else (refuse w (cat "unknown operation " (str op)))))))
+  (def- new-ring ((w any) (x any) (r i64)) -> any
+    (let ((f (new-obj (cdr x) r 'fd)))
+      (cons (ok (map 'base (cdr (car x)) 'fd (cdr (car f)))) (cdr f))))
+  (def- end-ring ((w any) (r i64) (ring any)) -> any
+    (let ((x (free-objs w r 'fd (list (get ring 'fd)))))
+      (free-region (cdr x) r 'ring (num ring 'base))))
+
+  ;; ---- Cell and state function -------------------------------------------
+
+  ;; One tensor slot with consistent sizes.
+  (def- slot ((h i64) (dt i64) (n i64) (ptr any) (cuda bool)) -> any
+    (d/make-tensorslot h dt n (* n (p/dsh-dtype-size dt)) (list n) cuda
+                       (if cuda 0 ptr) (if cuda ptr 0) nil))
+  (def- addr-of ((s any)) -> any
+    (if (d/tensorslot-is-cuda s) (d/tensorslot-dev-ptr s) (d/tensorslot-host-ptr s)))
+
+  ;; Answer one contract operation from the machine.
+  (def- serve ((w any) (r i64) (op sym) (a (list any))) -> any
+    (case op
+      ((rt-session) (cons (rank-get w r 'session) w))
+      ((rt-group-get) (cons (get (rank-get w r 'groups) (car a)) w))
+      ((rt-tensor-get)
+       (cons (get (rank-get w r 'tensors) (car a))
+             (put w 'touched (cons (car a) (get w 'touched)))))
+      ((rt-tensor-live) (cons (get (rank-get w r 'tensors) (car a)) w))
+      ((rt-env) (cons (get (get w 'env) (car a)) w))
+      ((rt-driver!) (driver w r (car a) (nth 1 a)))
+      ((rt-substate-get) (cons (rank-get w r 'sub) w))
+      ((rt-substate-put!) (cons t (rank-put w r 'sub (car a))))
+      ((rt-poison!) (cons t (sess-put w r (map 'poisoned t))))
+      ((ptx-get-fn!) (find-fn w r a))
+      ((launch-ptx!)
+       (if (get w 'no-launch) (cons nil w)
+         (driver w r 'cu-launch-kernel
+                 (map 'fn (car a) 'blocks (nth 1 a) 'threads (nth 4 a)
+                      'stream (nth 8 a) 'args (nth 9 a) 'contract t))))
+      (else (cons nil (note w (cat "unknown contract operation " (str op)))))))
+
+  ;; Function handle of a kernel, unless this load is the injected failure.
+  (def- find-fn ((before any) (r i64) (a (list any))) -> any
+    (let* ((w0 (arm before 'ptx-get-fn!)) (n (+ 1 (num w0 'acquired))) (w (put w0 'acquired n)) (name (nth 1 a)))
+      (cond
+        ((or (hit w) (= n (num w 'fail-nth)) (equal (get w 'no-kernel) name))
+         (cons 0 (put w 'failed (+ 1 (num w 'failed)))))
+        ((and (< (kernel-arity name) 0) (not (equal name "alien_dma_rmsnorm_bf16")))
+         (cons 0 (note w (cat "load of an unknown kernel " name))))
+        (t (let ((id (get w 'next)))
+             (cons id (put (put w 'next (+ id 2097152))
+                           'fns (put (get w 'fns) id name))))))))
+
+  ;; One step. An operation that the mock can't even evaluate, such as arithmetic
+  ;; on a missing field, is a violation too and must not stop the machine.
+  (def- step ((w any) (r i64) (op sym) (a (list any))) -> any !try
+    (let ((x (xa-try (lambda () -> any (serve w r op a)))))
+      (if (eq (at x 0) 'ok) (at x 1)
+        (refuse w (cat "bad request " (str op) " "
+                       (if (eq op 'rt-driver!) (str (car a)) "") ": " (str (at x 1)))))))
+
+  ;; The actor owns the machine; each message is one atomic step.
+  (def- machine ((w any)) (!actors !try)
+    (recv-match
+      ((list 'do from r op a)
+       (let ((x (step w r op a))) (send from (list 'reply (car x))) (machine (cdr x))))
+      ((list 'edit from f a)
+       (let* ((x (xa-try (lambda () -> any (edit w f a))))
+              (w1 (if (eq (at x 0) 'ok) (at x 1) (note w (cat "bad edit " (str f))))))
+         (send from (list 'reply t)) (machine w1)))
+      ((list 'read from k) (send from (list 'reply (look w k))) (machine w))
+      ('stop t)))
+
+  ;; Named edits, so no closure has to travel between actors.
+  (def- edit ((w any) (f sym) (a (list any))) -> any
+    (case f
+      ((put) (put w (car a) (nth 1 a)))
+      ((session) (sess-put w (car a) (nth 1 a)))
+      ((group) (group-put w (car a) (nth 1 a) (nth 2 a)))
+      ((channel)
+       (let* ((r (car a)) (sub (rank-get w r 'sub)) (k (nth 1 a)) (id (nth 2 a))
+              (tab (get sub k)))
+         (rank-put w r 'sub (put sub k (put tab id (merge (get tab id) (nth 3 a)))))))
+      ((bytes) (poke w (car a) (nth 1 a) "test data"))
+      ((word) (word! w (car a) (nth 1 a) "test data"))
+      ((park) (submit w (car a) (map 'op 'flagged 'addr (nth 1 a))))
+      ((host-pair) (add-tensors w 0 (list (list (car a) 0 64 1) (list (nth 1 a) 0 64 2)) nil))
+      ((tensor) (rank-put w 0 'tensors (put (rank-get w 0 'tensors) (car a) (nth 1 a))))
+      ((global)
+       (let ((sub (rank-get w (car a) 'sub)))
+         (rank-put w (car a) 'sub
+           (put sub (nth 1 a) (merge (get sub (nth 1 a)) (nth 2 a))))))
+      (else w)))
+
+  ;; Views for assertions.
+  (def- look ((w any) (k any)) -> any
+    (if (symbolp k) (get w k)
+      (case (car k)
+        ((bytes) (let ((s (get (rank-get w (nth 1 k) 'tensors) (nth 2 k))))
+                   (peek w (addr-of s) (d/tensorslot-nbytes s))))
+        ((live) (append (live-regions (get w 'regions) (nth 1 k))
+                        (append (live-objs (get w 'objs) (map-keys (get w 'objs)) (nth 1 k))
+                                (append (live-names (get w 'names) (map-keys (get w 'names)) (nth 1 k))
+                                        (live-workers (get w 'workers) (map-keys (get w 'workers)) (nth 1 k))))))
+        ((rank) (rank-get w (nth 1 k) (nth 2 k)))
+        ((word) (word w (nth 1 k)))
+        ((logged) (not (null (member (nth 1 k) (get w 'log)))))
+        (else nil))))
+
+  ;; Everything rank r still holds, tensors and device views aside.
+  (def- live-regions ((rs (list any)) (r i64)) -> (list any)
+    (cond ((null rs) nil)
+          ((or (not (= (get (car rs) 'rank) r)) (get (car rs) 'kept)
+               (not (null (member (get (car rs) 'kind) '(tensor view)))))
+           (live-regions (cdr rs) r))
+          (t (cons (get (car rs) 'base) (live-regions (cdr rs) r)))))
+  (def- live-objs ((m any) (ks (list any)) (r i64)) -> (list any)
+    (cond ((null ks) nil)
+          ((and (= (get (get m (car ks)) 'rank) r)
+                (not (eq (get (get m (car ks)) 'kind) 'session-stream)))
+           (cons (car ks) (live-objs m (cdr ks) r)))
+          (t (live-objs m (cdr ks) r))))
+  (def- live-names ((m any) (ks (list any)) (r i64)) -> (list any)
+    (cond ((null ks) nil)
+          ((and (get (get m (car ks)) 'linked) (= (get (get m (car ks)) 'rank) r))
+           (cons (car ks) (live-names m (cdr ks) r)))
+          (t (live-names m (cdr ks) r))))
+  (def- live-workers ((m any) (ks (list any)) (r i64)) -> (list any)
+    (cond ((null ks) nil)
+          ((= (get (get m (car ks)) 'rank) r)
+           (cons (car ks) (live-workers m (cdr ks) r)))
+          (t (live-workers m (cdr ks) r))))
+
+  ;; Ask the machine and wait for its answer.
+  (def- ask ((c any) (m any)) -> any !actors
+    (progn (send c m)
+           (recv-match ((list 'reply v) v)
+                       ((:after 60000) (error "the mock machine stopped")))))
+  (def- see ((c any) (k any)) -> any !actors (ask c (list 'read (self) k)))
+  (def- set! ((c any) (k sym) (v any)) -> any !actors
+    (ask c (list 'edit (self) 'put (list k v))))
+  (def- sess! ((c any) (m any)) -> any !actors
+    (ask c (list 'edit (self) 'session (list 0 m))))
+  (def- group! ((c any) (pg i64) (m any)) -> any !actors
+    (ask c (list 'edit (self) 'group (list 0 pg m))))
+  (def- chan! ((c any) (k sym) (id i64) (m any)) -> any !actors
+    (ask c (list 'edit (self) 'channel (list 0 k id m))))
+
+  ;; The state function of rank r. A reply of wait means that a peer hasn't
+  ;; arrived yet, so the call is repeated, and a missing peer ends the test.
+  (def- answer ((c any) (r i64) (op sym) (a (list any))) -> any !actors
+    (answer-loop c r op a 0))
+  (def- answer-loop ((c any) (r i64) (op sym) (a (list any)) (k i64)) -> any !actors
+    (let ((v (ask c (list 'do (self) r op a))))
+      (cond ((not (eq v 'wait)) v)
+            ((> k 20000)
+             (set! c 'errs (cons (cat "deadlock in " (str (car a))) (see c 'errs)))
+             (bad "deadlock"))
+            (t (recv-match ((:after 1) (answer-loop c r op a (+ k 1))))))))
+
+  ;; The state argument, written in place because a stored closure with effects
+  ;; would not compile next to the PTX emitters.
+  (defmacro state-of (c r)
+    `(lambda ((op sym) (a (list any))) -> any (answer ,c ,r op a)))
+
+
+  (def- add-tensors ((w any) (r i64) (xs (list any)) (cuda bool)) -> any
+    (if (null xs) w
+      (let* ((x (car xs)) (h (car x)) (dt (nth 1 x)) (n (nth 2 x)) (k (nth 3 x))
+             (y (new-region w r 'tensor (* n (p/dsh-dtype-size dt))
+                            (map 'space (if cuda 'device 'host))))
+             (s (slot h dt n (cdr (car y)) cuda))
+             (w1 (rank-put (cdr y) r 'tensors (put (rank-get w r 'tensors) h s)))
+             (w2 (poke w1 (addr-of s) (pattern n (* k (+ r 1)) (= dt 8)) "fixture")))
+        (add-tensors w2 r (cdr xs) cuda)))))

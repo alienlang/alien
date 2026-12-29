@@ -1,0 +1,885 @@
+;;; ext/ml/rt_aln/dist/dist_shm_dma.aln -- dma channels of the Pure-Alien
+;;; distributed SHM/DMA, one-shot and graph runtime.
+;;; Shared helpers live in dist_shm_core; this module adds its own channels.
+
+(module dist_shm_dma
+  (import dist_shm_plan :as p)
+  (import dist_shm_core :as c)
+  (export ag-chunks! ag-finish! ag-ops ag-peer-ops ag-submit! coll-prologue cp-chan cp-dkv-start! cp-driver-ops cp-failed! cp-free! cp-prepare! cp-prepare-chan! cp-ranges cp-run! cp-setup! cp-setup-finish! cp-tensors cp-xfer! cp-xfer-body! dist-shm-cp-worker-step! dist-shm-rs-worker-step! dma-ag! dma-faulted dma-free! dma-reduce! dma-setup! dma-setup-body! dma-setup-finish! dma-setup-votes! dma-stream-keys dma-sync-chan! dma-teardown! ensure-chan! event! failed-chan fallback! phase1! prologue-tensors queue-open queue-slot! reduce-plan! reduce-route! release-waits! rs-chunk! rs-enqueue! rs-ops rs-submit! rs-uploads set-nth stop-worker! touch! uncommit! unpark! waits without worker-chunks! worker-lost! worker-ops worker-release! worker-step!)
+
+  (def (phase1! !e) ((st (fn (sym (list any)) any !e)) (g any) (prefix str) (magic i64)
+                      (bytes i64) (prealloc i64) (aux0 i64) (aux1 i64)
+                      (cp bool)) -> any !e
+    (let* ((pg (get g 'pg-id)) (c (c/rec st 'dma pg)) (first (= (get g 'rank) 0))
+           (created (if first
+                      (c/drv st 'shm-rank0-create
+                           (map 'prefix prefix 'pg pg 'gen (c/num c 'gen)
+                                'bytes bytes 'prealloc prealloc))
+                      (c/ok (map 'name "" 'linked nil))))
+           (q (if (c/ok? created) (cdr created) (map 'name "" 'linked nil)))
+           (rec0 (map 'magic magic 'rank (get g 'rank) 'phase 1
+                      'ok (c/ok? created) 'aux0 aux0 'aux1 aux1
+                      'shm-name (if first (get q 'name) ""))))
+      (c/rec-put! st 'dma pg
+        (put (put c (if cp 'cp-shm-name 'shm-name) (get q 'name))
+             (if cp 'cp-linked 'linked) (get q 'linked)))
+      (let ((v (c/vote! st g c rec0 1 (c/ok? created) "SHM DMA setup" cp)))
+        (if (c/ok? v) (c/ok (put (cdr v) 'rec rec0)) v))))
+  (def (dma-setup! !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let* ((pg (get g 'pg-id)) (w (get g 'w))
+           (mc (c/env st "CUDA_DEVICE_MAX_CONNECTIONS"))
+           (single (and (not (null mc)) (not (equal mc ""))
+                        (let ((v (p/dsh-parse-bound mc -2147483648 2147483647)))
+                          (and (not (null v)) (<= v 1)))))
+           (skip (and (not (c/env= st "ALIEN_ML_SHM_DMA_FORCE" "1"))
+                      (c/prefer-p2p st)))
+           (syms (p/dsh-flag (c/opt st 'dma-symbols (map) nil))))
+      (if (or single skip (not syms) (< w 2) (> w 8))
+        (c/ok (c/rec-put! st 'dma pg
+              (c/merge (let ((old (c/rec st 'dma pg))) (if (null old) (map) old))
+                     (failed-chan st g))))
+        (dma-setup-body! st g))))
+  (def (failed-chan !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (map 'state 'failed 'gen (c/num g 'close-gen) 'owner (c/sf st 'id 0)
+         'w (get g 'w) 'rank (get g 'rank)))
+  (def (dma-setup-body! !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let* ((pg (get g 'pg-id)) (w (get g 'w)) (old (c/rec st 'dma pg)))
+      (if (and (not (null old))
+               (or (p/dsh-flag (get old 'map)) (not (eq (get old 'state) 'none)))
+               (not (c/ok? (dma-free! st pg))))
+        (c/err "ERR_SESSION_POISONED" "DMA drain failed")
+        (progn
+          (c/rec-put! st 'dma pg
+            (map 'state 'failed 'gen (c/num g 'close-gen)
+                 'owner (c/sf st 'id 0) 'w w 'rank (get g 'rank)
+                 'node (c/opt st 'numa-node (map) -1)
+                 'bytes (p/dsh-offset 5 w 0 0 0) 'cp-state 'none
+                 'ag-gseq 0 'rs-gseq 0 'rs-q nil 'cp-q nil
+                 'rs-last (list nil nil nil nil nil nil nil nil)
+                 'rs-ar (list nil nil nil nil nil nil nil nil)
+                 'cp-kv-gen (list 0 0) 'cp-dkv-seq 0 'cp-dkv-job-gen 0))
+          (if (c/ok? (c/acquire-all! st 'dma pg
+                     (list (list 'scratch 'cu-mem-alloc (map 'bytes (* 256 (+ w 1))))
+                           (list 'stage 'cu-host-alloc
+                                 (map 'bytes (* 512 (+ w 1)) 'flags 0)))))
+            (dma-setup-votes! st g)
+            (let ((e (c/setup-oom! st g "SHM DMA setup")))
+              (dma-teardown! st g) e))))))
+  (def (dma-setup-votes! !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let* ((pg (get g 'pg-id)) (c (c/rec st 'dma pg))
+           (p1 (phase1! st g "/alien-dma-" 826363204 (get c 'bytes) 8192
+                        0 0 nil)))
+      (if (not (c/ok? p1))
+        (progn (dma-teardown! st g) p1)
+        (let* ((v1 (cdr p1))
+               (mapped (if (get v1 'all)
+                         (c/map-peer! st 'dma pg 'map
+                                    (get (car (get v1 'recs)) 'shm-name)
+                                    "/alien-dma-" (get c 'bytes)
+                                    (get c 'node)
+                                    (p/dsh-setup-ranges (get g 'w)
+                                                        (get g 'rank))
+                                    (= (get g 'rank) 0) 8192)
+                         (c/err "ERR_INVALID_ARG" "setup vote failed")))
+               (p2 (c/vote! st g c (get v1 'rec) 2 (c/ok? mapped)
+                          "SHM DMA setup" nil)))
+          (if (c/ok? p2)
+            (dma-setup-finish! st g (get v1 'rec) (get (cdr p2) 'all))
+            (progn (dma-teardown! st g) p2))))))
+  (def (dma-setup-finish! !e) ((st (fn (sym (list any)) any !e)) (g any) (rec0 any) (all bool))
+    -> any !e
+    (let* ((pg (get g 'pg-id)) (c (c/rec st 'dma pg))
+           (good (and all
+                      (c/ok? (c/acquire-all! st 'dma pg
+                             (append
+                               (list (list 'reg 'cu-host-register
+                                           (map 'map (get c 'map)
+                                                'bytes (get c 'bytes) 'flags 3))
+                                     (list 'dev 'cu-host-dev-ptr
+                                           (map 'map (get c 'map))))
+                               (append
+                                 (c/same-steps (dma-stream-keys)
+                                             'cu-stream-create 1)
+                                 (list (list 'rs-started 'worker-start
+                                             (map 'kind 'rs 'pg pg 'cap 512
+                                                  'helpers 3
+                                                  'node (get c 'node))))))))
+                      (c/ok? (c/drv st 'shm-store64
+                                (map 'map (get c 'map)
+                                     'off (+ 320 (* (get g 'rank) 8)) 'n 8)))))
+           (p3 (c/vote! st g c rec0 3 good "SHM DMA setup" nil)))
+      (if (not (c/ok? p3))
+        (progn (dma-teardown! st g) p3)
+        (progn
+          (c/unlink-name! st 'dma pg 'shm-name 'linked)
+          (if (get (cdr p3) 'all)
+            (c/ok (c/rec-put! st 'dma pg (put (c/rec st 'dma pg) 'state 'ready)))
+            (progn (dma-teardown! st g) (c/ok (c/rec st 'dma pg))))))))
+  (def (dma-teardown! !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (dma-free! st (get g 'pg-id))
+    (c/rec-put! st 'dma (get g 'pg-id) (failed-chan st g)))
+  (def (ensure-chan! !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let* ((pg (get g 'pg-id)) (c (c/rec st 'dma pg)))
+      (cond
+        ((and (not (null c))
+              (or (eq (get c 'state) 'ready) (eq (get c 'state) 'failed))
+              (= (c/num c 'gen) (c/num g 'close-gen)))
+         (if (and (not (= (c/num c 'owner) 0))
+                  (not (= (c/num c 'owner) (c/sf st 'id 0))))
+           (c/err "ERR_INVALID_ARG"
+                (cat "SHM DMA: pg_id " (str pg)
+                     " belongs to another session"))
+           (c/ok (if (eq (get c 'state) 'ready) c nil))))
+        (t (let ((r (dma-setup! st g)))
+             (if (c/ok? r)
+               (c/ok (let ((n (c/rec st 'dma pg)))
+                     (if (and (not (null n)) (eq (get n 'state) 'ready))
+                       n nil)))
+               r))))))
+  (def (dma-sync-chan! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> bool !e
+    (let ((c (c/rec st 'dma pg)))
+      (if (or (null c) (not (eq (get c 'state) 'ready)))
+        t
+        (and (c/ok? (c/drv st 'queue-drain (map 'kind 'rs 'pg pg)))
+             (or (not (get c 'cp-started))
+                 (c/ok? (c/drv st 'queue-drain (map 'kind 'cp 'pg pg))))
+             (or (not (c/sf st 'is-cuda nil))
+                 (c/ok? (c/drv st 'drain-cu
+                           (map 'streams (c/live-of c (dma-stream-keys))))))
+             (not (dma-faulted (c/rec st 'dma pg)))))))
+  (def dma-stream-keys () -> (list any)
+    '(s-ag-up s-ag-dn s-rs-up s-rs-dn s-cp-up s-cp-dn))
+  (def dma-faulted ((c any)) -> bool
+    (or (get c 'rs-fault) (get c 'ag-fault) (get c 'cp-fault)))
+  (def (release-waits! !e) ((st (fn (sym (list any)) any !e)) (c any) (all bool)) -> bool !e
+    (if (or (not (p/dsh-flag (get c 'map))) (< (c/num c 'rank) 0) (>= (c/num c 'rank) 8))
+      t
+      (let ((r (c/num c 'rank)))
+        (unpark! st (get c 'map)
+          (append (list (+ 960 (* r 8)) (+ 832 (* r 8))
+                        (+ 896 (* r 8)))
+                  (if all (list (* r 8) (+ 64 (* r 8))
+                                (+ 320 (* r 8)) (+ 384 (* r 8)))
+                    nil))
+          t))))
+  (def (unpark! !e) ((st (fn (sym (list any)) any !e)) (m any) (offs (list any)) (good bool)) -> bool !e
+    (if (null offs) good
+      (let ((r (c/ok? (c/drv st 'shm-store64
+                         (map 'map m 'off (car offs)
+                              'n 9223372036854775807)))))
+        (unpark! st m (cdr offs) (and good r)))))
+  (def (stop-worker! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (kind sym) (started any)) -> bool !e
+    (or (not started) (c/ok? (c/drv st 'worker-stop (map 'kind kind 'pg pg)))))
+  (def (cp-free! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (release bool)) -> any !e
+    (let ((c (c/rec st 'dma pg)))
+      (if (null c)
+        (c/ok t)
+        (let* ((idle (stop-worker! st pg 'cp (get c 'cp-started)))
+               (free (if release (release-waits! st c nil) t))
+               (d (c/quiesce! st (and idle free) (c/live-of c '(s-cp-up s-cp-dn)) nil)))
+          (c/release-map! st (get c 'cp-map) (c/num c 'cp-bytes)
+                        (get c 'cp-reg) (get c 'cp-linked)
+                        (get c 'cp-shm-name) d)
+          (c/rec-set! st 'dma pg
+            (map 'cp-reg nil 'cp-linked nil 'cp-map nil
+                 'cp-state 'none 'cp-bytes 0 'cp-kv-stride 0
+                 'cp-dkv-stride 0 'cp-started nil 'cp-q nil))
+          (if (or d (not (c/sf st 'is-cuda nil))) (c/ok t)
+            (c/err "ERR_DIST_TIMEOUT" "CP channel did not drain"))))))
+  (def (dma-free! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (let ((c (c/rec st 'dma pg)))
+      (if (null c)
+        (c/ok t)
+        (let* ((cp-idle (stop-worker! st pg 'cp (get c 'cp-started)))
+               (rs-idle (stop-worker! st pg 'rs (get c 'rs-started)))
+               (faulted (dma-faulted (c/rec st 'dma pg)))
+               (ss (c/live-of c (dma-stream-keys)))
+               (free (release-waits! st c t))
+               (d (c/quiesce! st (and cp-idle rs-idle free) ss nil)))
+          (if d
+            (progn (c/destroy! st 'cu-streams-destroy 'streams ss)
+                   (c/free-mem! st (get c 'scratch)))
+            nil)
+          (c/release-map! st (get c 'cp-map) (c/num c 'cp-bytes)
+                        (get c 'cp-reg) (get c 'cp-linked)
+                        (get c 'cp-shm-name) d)
+          (c/release-map! st (get c 'map) (c/num c 'bytes) (get c 'reg)
+                        (get c 'linked) (get c 'shm-name) d)
+          (if (p/dsh-flag (get c 'stage))
+            (c/free! st 'host-buf-free
+                   (map 'ptr (get c 'stage) 'cuda-ok d 'cap-blocked (not d)))
+            nil)
+          (c/rec-put! st 'dma pg (map 'state 'none))
+          (if (and d (not faulted)) (c/ok t)
+            (c/err "ERR_DIST_TIMEOUT" "DMA channel faulted"))))))
+  (def (coll-prologue !e) ((st (fn (sym (list any)) any !e)) (pg i64) (in-h any) (out-h any)
+                            (wait i64) (done i64) (verb str)) -> any !e
+    (let ((s (c/cuda-session st)))
+      (if (not (c/ok? s))
+        s
+        (let ((ss (c/drv st 'streams-ensure (map))))
+          (if (not (c/ok? ss))
+            ss
+            (let ((g (c/group st pg)))
+              (if (not (c/ok? g)) g
+                (let ((own (c/owner-ok st (cdr g) verb)))
+                  (if (not (c/ok? own)) own
+                    (prologue-tensors st (cdr g) in-h out-h wait done
+                                      verb))))))))))
+  (def (prologue-tensors !e) ((st (fn (sym (list any)) any !e)) (g any) (in-h any) (out-h any)
+                               (wait i64) (done i64) (verb str)) -> any !e
+    (let ((a (st 'rt-tensor-get (list in-h)))
+          (b (st 'rt-tensor-get (list out-h))))
+      (cond
+        ((or (null a) (null b) (not (c/tensorslot-is-cuda a))
+             (not (c/tensorslot-is-cuda b)))
+         (c/err "ERR_STALE_HANDLE" (cat verb ": stale or non-CUDA handle")))
+        ((or (not (c/slot-addr-ok a)) (not (c/slot-addr-ok b)))
+         (c/err "ERR_INVALID_ARG" (cat verb ": invalid device address")))
+        ((not (= (c/tensorslot-dtype a) (c/tensorslot-dtype b)))
+         (c/err "ERR_DTYPE" "FSDP async: input and output dtype must match"))
+        ((and (not (= (c/tensorslot-dtype a) 0))
+              (not (= (c/tensorslot-dtype a) 8)))
+         (c/err "ERR_DTYPE" "FSDP async: only bf16 and f32 dtypes supported"))
+        ((or (not (get g 'is-nccl)) (= (c/num g 'nccl-comm) 0)
+             (not (c/sf st 'nccl-loaded nil)))
+         (c/err "ERR_INVALID_ARG"
+              (cat verb ": requires active NCCL process group")))
+        (t (let ((ev (c/drv st 'streams-check-events
+                          (map 'wait wait 'done done))))
+             (if (c/ok? ev) (c/ok (map 'g g 'in a 'out b)) ev))))))
+  (def (event! !e) ((st (fn (sym (list any)) any !e)) (kind sym) (stream any) (eid i64)) -> any !e
+    (if (and (= eid 0) (eq kind 'streams-wait-event))
+      (c/ok t)
+      (c/drv st kind (map 'stream stream 'eid eid))))
+  (def (dma-ag! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (in-h any) (out-h any) (wait i64)
+                      (done i64)) -> any !e
+    (let ((r (coll-prologue st pg in-h out-h wait done "SHM_DMA_AG_ASYNC")))
+      (if (not (c/ok? r))
+        r
+        (let* ((q (cdr r)) (g (get q 'g)) (a (get q 'in)) (b (get q 'out)))
+          (if (not (= (p/dsh-validate-ag-rs 0 (get g 'w)
+                                           (c/tensorslot-numel a)
+                                           (c/tensorslot-numel b) nil) 0))
+            (c/err "ERR_INVALID_ARG"
+                 "SHM_DMA_AG_ASYNC: out.numel must equal in.numel * W")
+            (let ((lanes (p/dsh-lanes 0 (get g 'w) (get g 'rank)
+                                      (c/tensorslot-nbytes a))))
+              (if (null lanes)
+                (fallback! st 'fsdp-ag-async pg in-h out-h wait done)
+                (let ((c (ensure-chan! st g)))
+                  (cond ((not (c/ok? c)) c)
+                        ((null (cdr c))
+                         (fallback! st 'fsdp-ag-async pg in-h out-h
+                                    wait done))
+                        (t (ag-submit! st q lanes wait done)))))))))))
+  (def (fallback! !e) ((st (fn (sym (list any)) any !e)) (op sym) (pg i64) (in-h any) (out-h any)
+                        (wait i64) (done i64)) -> any !e
+    (let ((r (c/drv st op (map 'pg pg 'in in-h 'out out-h 'wait wait
+                             'done done))))
+      (if (c/ok? r) (c/ok "") r)))
+  (def (ag-submit! !e) ((st (fn (sym (list any)) any !e)) (q any) (lanes any) (wait i64) (done i64))
+    -> any !e
+    (let* ((g (get q 'g)) (pg (get g 'pg-id)) (c (c/rec st 'dma pg))
+           (f (c/check-fault st g (get c 'ag-fault) "SHM_DMA_AG_ASYNC")))
+      (if (not (c/ok? f))
+        f
+        (let ((w1 (event! st 'streams-wait-event (c/num c 's-ag-up) wait)))
+          (if (not (c/ok? w1)) w1
+            (let ((w2 (event! st 'streams-wait-event (c/num c 's-ag-dn) wait)))
+              (if (not (c/ok? w2)) w2 (ag-chunks! st q lanes done 0))))))))
+  (def (ag-chunks! !e) ((st (fn (sym (list any)) any !e)) (q any) (lanes any) (done i64) (k i64)) -> any !e
+    (let* ((g (get q 'g)) (pg (get g 'pg-id)) (c (c/rec st 'dma pg))
+           (a (get q 'in)) (b (get q 'out)) (vs (get lanes 'lanes))
+           (local (if (= k 0)
+                    (c/drv st 'cu-memcpy-dtod
+                         (map 'dst (+ (c/tensorslot-dev-ptr b)
+                                      (get (car vs) 'tensor))
+                              'src (c/tensorslot-dev-ptr a)
+                              'n (c/tensorslot-nbytes a)
+                              'stream (c/num c 's-ag-dn)))
+                    (c/ok nil))))
+      (if (not (c/ok? local))
+        (c/fault-err! st 'dma pg 'ag-fault "SHM_DMA_AG_ASYNC"
+                    "local D2D copy")
+        (let ((ck (p/dsh-ag-chunk (c/num c 'ag-gseq) k (c/tensorslot-nbytes a)
+                                  (get g 'rank) (get g 'w))))
+          (if (null ck)
+            (c/fault-err! st 'dma pg 'ag-fault "SHM_DMA_AG_ASYNC" "chunk plan")
+            (let ((r (c/seq! st (ag-ops c q vs ck))))
+              (cond ((not (c/ok? r))
+                     (c/fault-err! st 'dma pg 'ag-fault "SHM_DMA_AG_ASYNC"
+                                 (get (cdr r) 'what)))
+                    ((< (+ k 1) (get ck 'nch))
+                     (ag-chunks! st q lanes done (+ k 1)))
+                    (t (ag-finish! st q vs ck done)))))))))
+  (def ag-ops ((c any) (q any) (vs (list any)) (ck any)) -> (list any)
+    (let* ((a (get q 'in)) (b (get q 'out)) (dev (c/num c 'dev))
+           (slot (+ (c/num c 'map) (* (get ck 'slot) 4194304)))
+           (up dev) (dn (+ dev 64)) (v0 (car vs)))
+      (append
+        (if (get ck 'has-prev)
+          (waits 'cu-wait64 (c/num c 's-ag-up) dn (cdr vs) (get ck 'prev)
+                 "wait64(ag_dn)")
+          nil)
+        (list (map 'op 'cu-memcpy-dtoh 'what "D2H upload"
+                   'host (+ slot (get v0 'shm))
+                   'dev (+ (c/tensorslot-dev-ptr a) (get ck 'off))
+                   'n (get ck 'clen) 'stream (c/num c 's-ag-up))
+              (map 'op 'cu-write64 'what "D2H upload"
+                   'dev (+ up (get v0 'ctl)) 'n (get ck 'g)
+                   'stream (c/num c 's-ag-up)))
+        (ag-peer-ops c b (cdr vs) ck slot up)
+        (list (map 'op 'cu-write64 'what "write64(ag_dn)"
+                   'dev (+ dn (get v0 'ctl)) 'n (get ck 'g)
+                   'stream (c/num c 's-ag-dn))))))
+  (def waits ((op sym) (stream any) (base any) (vs (list any)) (n i64)
+               (what str)) -> (list any)
+    (if (null vs) nil
+      (cons (map 'op op 'what what 'stream stream
+                 'dev (+ base (get (car vs) 'ctl)) 'n n 'mask 1)
+            (waits op stream base (cdr vs) n what))))
+  (def ag-peer-ops ((c any) (b any) (vs (list any)) (ck any) (slot any)
+                     (up any)) -> (list any)
+    (if (null vs)
+      nil
+      (append
+        (list (map 'op 'cu-wait64 'what "H2D download"
+                   'stream (c/num c 's-ag-dn)
+                   'dev (+ up (get (car vs) 'ctl)) 'n (get ck 'g) 'mask 1)
+              (map 'op 'cu-memcpy-htod 'what "H2D download"
+                   'dev (+ (c/tensorslot-dev-ptr b) (get (car vs) 'tensor)
+                           (get ck 'off))
+                   'host (+ slot (get (car vs) 'shm)) 'n (get ck 'clen)
+                   'stream (c/num c 's-ag-dn)))
+        (ag-peer-ops c b (cdr vs) ck slot up))))
+  (def (ag-finish! !e) ((st (fn (sym (list any)) any !e)) (q any) (vs (list any)) (ck any) (done i64))
+    -> any !e
+    (let* ((pg (get (get q 'g) 'pg-id)) (c (c/rec st 'dma pg))
+           (r (c/drv st 'cu-wait64
+                   (map 'stream (c/num c 's-ag-dn)
+                        'dev (+ (c/num c 'dev) (get (car vs) 'ctl))
+                        'n (get ck 'g) 'mask 1))))
+      (if (not (c/ok? r))
+        (c/fault-err! st 'dma pg 'ag-fault "SHM_DMA_AG_ASYNC"
+                    "wait64(self ag_up)")
+        (progn (c/rec-set! st 'dma pg (map 'ag-gseq (get ck 'g)))
+               (let ((e (event! st 'streams-record-event
+                                (c/num c 's-ag-dn) done)))
+                 (if (c/ok? e) (c/ok "") e))))))
+  (def (queue-slot! !e) ((st (fn (sym (list any)) any !e)) (g any) (kind sym) (cap i64) (verb str))
+    -> any !e
+    (let* ((pg (get g 'pg-id))
+           (r (if (queue-open (c/rec st 'dma pg) kind cap) (c/ok t)
+                (c/drv st 'queue-wait-slot (map 'kind kind 'pg pg 'cap cap))))
+           (now (c/rec st 'dma pg)))
+      (if (and (c/ok? r) (queue-open now kind cap))
+        (c/ok now)
+        (progn (c/must! st 'dist-abort-group (map 'pg pg))
+               (c/err "ERR_DIST_TIMEOUT"
+                    (cat verb
+                         ": channel faulted while waiting for worker queue"))))))
+  (def queue-open ((c any) (kind sym) (cap i64)) -> bool
+    (let ((rs (eq kind 'rs)))
+      (and (not (get c (if rs 'rs-fault 'cp-fault)))
+           (p/dsh-flag (get c (if rs 'rs-started 'cp-started)))
+           (< (len (get c (if rs 'rs-q 'cp-q))) cap))))
+  (def (uncommit! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (kind sym) (job any) (old any)
+                        (verb str)) -> any !e
+    (let* ((rs (eq kind 'rs)) (qk (if rs 'rs-q 'cp-q)) (q (get (c/rec st 'dma pg) qk))
+           (rest (without q (if rs 'g0 'gen) (get job (if rs 'g0 'gen)))))
+      (if (= (len rest) (len q))
+        (c/fault-err! st 'dma pg (if rs 'rs-fault 'cp-fault) verb "worker queue commit")
+        (progn (c/rec-set! st 'dma pg (put old qk rest))
+               (c/err "ERR_CUDA" (cat verb ": worker queue commit failed"))))))
+  (def without ((q (list any)) (k sym) (v any)) -> (list any)
+    (cond ((null q) nil)
+          ((= (c/num (car q) k) v) (cdr q))
+          (t (cons (car q) (without (cdr q) k v)))))
+  (def (dma-reduce! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (in-h any) (out-h any) (op any)
+                          (slice bool) (off any) (n any) (wait i64) (done i64))
+    -> any !e
+    (let* ((ar (not (null op)))
+           (verb (if ar "SHM_DMA_AR_ASYNC" "SHM_DMA_RS_ASYNC")))
+      (if (and ar (c/sf st 'is-cuda nil) (c/sf st 'capturing nil))
+        (c/err "ERR_CAPTURE"
+             (cat verb " cannot run during CUDA Graph capture"))
+        (let ((r (coll-prologue st pg in-h out-h wait done verb)))
+          (if (not (c/ok? r)) r
+            (reduce-plan! st (cdr r) op slice off n wait done in-h out-h
+                          verb))))))
+  (def (reduce-plan! !e) ((st (fn (sym (list any)) any !e)) (q any) (op any) (slice bool) (off any)
+                           (n any) (wait i64) (done i64) (in-h any) (out-h any)
+                           (verb str)) -> any !e
+    (let* ((g (get q 'g)) (a (get q 'in)) (b (get q 'out))
+           (ar (not (null op)))
+           (mode (if ar (+ 1 (p/dsh-redop op nil)) 0)))
+      (if (and ar (= mode 0))
+        (c/err "ERR_INVALID_ARG" (cat verb ": op must be sum or mean"))
+        (let ((pl (p/dsh-reduce-plan
+                    (map 'w (get g 'w) 'rank (get g 'rank)
+                         'bf16 (= (c/tensorslot-dtype a) 8) 'ar ar
+                         'slice slice 'in-numel (c/tensorslot-numel a)
+                         'out-numel (c/tensorslot-numel b) 'off off 'n n
+                         'alias (= in-h out-h)
+                         'timeout-ms (c/num g 'timeout-ms)))))
+          (if (not (c/ok? pl))
+            (c/err "ERR_INVALID_ARG"
+                 (cat verb ": "
+                      (cond ((= (cdr pl) -1)
+                             (if ar "in/out numel mismatch"
+                               "in.numel must be divisible by W, out.numel == in.numel/W"))
+                            ((= (cdr pl) -2)
+                             (if ar "slice range out of bounds"
+                               "input and output must not alias"))
+                            (t "slice range overflow"))))
+            (reduce-route! st q (cdr pl) mode op wait done in-h out-h
+                           verb))))))
+  (def (reduce-route! !e) ((st (fn (sym (list any)) any !e)) (q any) (pl any) (mode i64) (op any)
+                            (wait i64) (done i64) (in-h any) (out-h any)
+                            (verb str)) -> any !e
+    (let* ((g (get q 'g)) (pg (get g 'pg-id))
+           (c (if (get pl 'use-dma) (ensure-chan! st g) (c/ok nil))))
+      (cond
+        ((not (c/ok? c)) c)
+        ((not (null (cdr c))) (rs-submit! st q pl mode wait done verb 0))
+        ((null op) (fallback! st 'fsdp-rs-async pg in-h out-h wait done))
+        ((get pl 'full-slice)
+         (let ((r (c/drv st 'streams-nccl-async
+                       (map 'kind 1 'pg pg 'in in-h 'out out-h 'op op
+                            'root 0 'wait wait 'done done))))
+           (if (c/ok? r) (c/ok "") r)))
+        (t (let ((r (c/drv st 'streams-lane-launch
+                         (map 'pg pg 'kind 1
+                              'in (+ (c/tensorslot-dev-ptr (get q 'in))
+                                     (get pl 'byte-off))
+                              'out (+ (c/tensorslot-dev-ptr (get q 'out))
+                                      (get pl 'byte-off))
+                              'numel (get pl 'numel)
+                              'dtype (c/tensorslot-dtype (get q 'in))
+                              'redop (if (= mode 2) 'avg 'sum) 'root 0
+                              'wait wait 'done done 'track t))))
+             (if (c/ok? r) (c/ok "") r))))))
+  (def (rs-submit! !e) ((st (fn (sym (list any)) any !e)) (q any) (pl any) (mode i64) (wait i64)
+                         (done i64) (verb str) (k i64)) -> any !e
+    (let* ((g (get q 'g)) (pg (get g 'pg-id)) (c (c/rec st 'dma pg)))
+      (if (> k 0)
+        (rs-chunk! st q pl mode done verb k (get q 'lanes) (get q 'g0))
+        (let ((f (c/check-fault st g
+                              (or (get c 'rs-fault) (not (get c 'rs-started)))
+                              verb)))
+          (if (not (c/ok? f))
+            f
+            (let ((lanes (p/dsh-lanes (if (= mode 0) 1 2) (get c 'w)
+                                      (get c 'rank) (get pl 'bytes))))
+              (if (null lanes)
+                (c/fault-err! st 'dma pg 'rs-fault verb "lane plan")
+                (let ((w1 (event! st 'streams-wait-event
+                                  (c/num c 's-rs-up) wait)))
+                  (if (not (c/ok? w1)) w1
+                    (rs-enqueue! st q pl mode done verb lanes))))))))))
+  (def (rs-enqueue! !e) ((st (fn (sym (list any)) any !e)) (q any) (pl any) (mode i64) (done i64)
+                          (verb str) (lanes any)) -> any !e
+    (let* ((g (get q 'g)) (pg (get g 'pg-id))
+           (slot (queue-slot! st g 'rs 512 verb)))
+      (if (not (c/ok? slot))
+        slot
+        (let* ((c (c/rec st 'dma pg)) (g0 (p/dsh-gen-next (c/num c 'rs-gseq)))
+               (job (map 'g0 g0 'nch (get pl 'nch) 'bytes (get pl 'bytes)
+                         'chunk-bytes (get pl 'chunk) 'ar-mode mode
+                         'bf16 (= (c/tensorslot-dtype (get q 'in)) 8)
+                         'timeout-ms (get pl 'tmo-ms))))
+          (if (or (null g0) (> (c/num c 'rs-gseq) (- 9223372036854775807 (get pl 'nch))))
+            (c/fault-err! st 'dma pg 'rs-fault verb "generation overflow")
+          (progn (c/rec-put! st 'dma pg
+            (c/merge c (map 'rs-gseq (+ (c/num c 'rs-gseq) (get pl 'nch))
+                          'rs-q (append (get c 'rs-q) (list job)))))
+          (if (c/ok? (c/drv st 'queue-commit (map 'kind 'rs 'pg pg 'job job)))
+            (rs-chunk! st q pl mode done verb 0 lanes g0)
+            (uncommit! st pg 'rs job (map 'rs-gseq (c/num c 'rs-gseq)) verb))))))))
+  (def (rs-chunk! !e) ((st (fn (sym (list any)) any !e)) (q any) (pl any) (mode i64) (done i64)
+                        (verb str) (k i64) (lanes any) (g0 i64)) -> any !e
+    (let* ((pg (get (get q 'g) 'pg-id)) (c (c/rec st 'dma pg)))
+      (if (>= k (get pl 'nch))
+        (let ((e (event! st 'streams-record-event (c/num c 's-rs-dn) done)))
+          (if (c/ok? e) (c/ok "") e))
+        (let ((stp (p/dsh-rs-step g0 k (get pl 'bytes) (get pl 'chunk))))
+          (if (null stp)
+            (c/fault-err! st 'dma pg 'rs-fault verb "wait64(rs_go_up)")
+            (let ((r (c/seq! st (rs-ops c q pl mode lanes stp))))
+              (if (c/ok? r)
+                (rs-chunk! st q pl mode done verb (+ k 1) lanes g0)
+                (c/fault-err! st 'dma pg 'rs-fault verb
+                            (get (cdr r) 'what)))))))))
+  (def rs-ops ((c any) (q any) (pl any) (mode i64) (lanes any) (stp any))
+    -> (list any)
+    (let* ((dev (c/num c 'dev)) (off (+ (get pl 'byte-off) (get stp 'off)))
+           (slot (+ (c/num c 'map) (* (get stp 'slot) 1048576))))
+      (append
+        (list (map 'op 'cu-wait64 'what "wait64(rs_go_up)"
+                   'stream (c/num c 's-rs-up)
+                   'dev (+ dev (get pl 'dev-go-up)) 'n (get stp 'g)
+                   'mask 1))
+        (rs-uploads c q (get lanes 'lanes) stp slot off mode)
+        (list (map 'op 'cu-write64 'what "H2D download"
+                   'stream (c/num c 's-rs-up) 'dev (+ dev (get pl 'dev-up))
+                   'n (get stp 'g))
+              (map 'op 'cu-wait64 'what "H2D download"
+                   'stream (c/num c 's-rs-dn)
+                   'dev (+ dev (get pl 'dev-go-dn)) 'n (get stp 'g)
+                   'mask 1)
+              (map 'op 'cu-memcpy-htod 'what "H2D download"
+                   'dev (+ (c/tensorslot-dev-ptr (get q 'out)) off)
+                   'host (+ slot (get lanes 'result)) 'n (get stp 'clen)
+                   'stream (c/num c 's-rs-dn))
+              (map 'op 'cu-write64 'what "H2D download"
+                   'stream (c/num c 's-rs-dn) 'dev (+ dev (get pl 'dev-dn))
+                   'n (get stp 'g))))))
+  (def rs-uploads ((c any) (q any) (vs (list any)) (stp any) (slot any)
+                    (off i64) (mode i64)) -> (list any)
+    (if (null vs) nil
+      (cons (map 'op 'cu-memcpy-dtoh
+                 'what (if (= mode 0) "D2H" "D2H upload")
+                 'host (+ slot (get (car vs) 'shm))
+                 'dev (+ (c/tensorslot-dev-ptr (get q 'in))
+                         (get (car vs) 'tensor) off)
+                 'n (get stp 'clen) 'stream (c/num c 's-rs-up))
+            (rs-uploads c q (cdr vs) stp slot off mode))))
+  (def (cp-prepare! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (kv any) (dkv any)) -> any !e
+    (let ((s (c/cuda-session st)))
+      (if (not (c/ok? s))
+        s
+        (let ((g (c/group st pg)))
+          (cond
+            ((or (not (c/ok? g)) (not (get (cdr g) 'is-nccl))
+                 (= (c/num (cdr g) 'nccl-comm) 0)
+                 (not (c/sf st 'nccl-loaded nil)))
+             (c/err "ERR_INVALID_ARG"
+                  "SHM_CP_PREPARE requires active NCCL process group"))
+            (t (let ((own (c/owner-ok st (cdr g) "SHM_CP_PREPARE")))
+                 (cond ((not (c/ok? own)) own)
+                       ((or (< (get (cdr g) 'w) 2) (> (get (cdr g) 'w) 8))
+                        (c/ok "0"))
+                       (t (cp-prepare-chan! st (cdr g) kv dkv))))))))))
+  (def (cp-prepare-chan! !e) ((st (fn (sym (list any)) any !e)) (g any) (kv any) (dkv any)) -> any !e
+    (let ((c (ensure-chan! st g)))
+      (cond
+        ((not (c/ok? c)) c)
+        ((null (cdr c)) (c/ok "0"))
+        (t (let* ((pg (get g 'pg-id)) (chan (c/rec st 'dma pg))
+                  (pl (p/dsh-cp-prepare-plan (get chan 'w) kv dkv)))
+             (cond
+               ((null pl)
+                (c/err "ERR_INVALID_ARG"
+                     "SHM_CP_PREPARE: total SHM size overflow"))
+               ((get chan 'cp-fault)
+                (c/err "ERR_DIST_TIMEOUT"
+                     "SHM_CP_PREPARE: channel faulted on prior collective"))
+               ((and (eq (get chan 'cp-state) 'ready)
+                     (>= (c/num chan 'cp-kv-stride) (get pl 'kv-stride))
+                     (>= (c/num chan 'cp-dkv-stride) (get pl 'dkv-stride)))
+                (c/ok "1"))
+               ((not (dma-sync-chan! st pg))
+                (c/err "ERR_DIST_TIMEOUT"
+                     "SHM_CP_PREPARE: channel sync failed before re-prepare"))
+               ((not (c/ok? (cp-free! st pg nil)))
+                (c/err "ERR_SESSION_POISONED"
+                     "SHM_CP_PREPARE: cp channel teardown poisoned session"))
+               (t (cp-setup! st g pl))))))))
+  (def cp-ranges ((g any) (pl any)) -> (list any)
+    (let ((w (get g 'w)) (r (get g 'rank))
+          (kv (get pl 'kv-stride)) (dkv (get pl 'dkv-stride)))
+      (list (map 'off (p/dsh-offset 6 kv r 0 0) 'len (* 2 kv))
+            (map 'off (p/dsh-offset 7 w kv dkv r) 'len (* 2 dkv))
+            (map 'off (p/dsh-offset 8 w kv dkv r) 'len dkv))))
+  (def (cp-setup! !e) ((st (fn (sym (list any)) any !e)) (g any) (pl any)) -> any !e
+    (let* ((pg (get g 'pg-id))
+           (c (c/rec-put! st 'dma pg
+                (c/merge (c/rec st 'dma pg)
+                  (map 'cp-kv-stride (get pl 'kv-stride)
+                       'cp-dkv-stride (get pl 'dkv-stride)
+                       'cp-bytes (get pl 'bytes)))))
+           (p1 (phase1! st g "/alien-cp-" 843140420 (get pl 'bytes) 0
+                        (get pl 'kv-stride) (get pl 'dkv-stride) t)))
+      (if (not (c/ok? p1))
+        (progn (cp-failed! st pg) p1)
+        (let* ((v1 (cdr p1))
+               (mapped (if (get v1 'all)
+                         (c/map-peer! st 'dma pg 'cp-map
+                                    (get (car (get v1 'recs)) 'shm-name)
+                                    "/alien-cp-" (get pl 'bytes)
+                                    (get c 'node) (cp-ranges g pl) nil 0)
+                         (c/err "ERR_INVALID_ARG" "setup vote failed")))
+               (p2 (c/vote! st g c (get v1 'rec) 2 (c/ok? mapped)
+                          "SHM DMA setup" nil)))
+          (if (c/ok? p2)
+            (cp-setup-finish! st g (get v1 'rec) (get (cdr p2) 'all))
+            (progn (cp-failed! st pg) p2))))))
+  (def (cp-setup-finish! !e) ((st (fn (sym (list any)) any !e)) (g any) (rec0 any) (all bool)) -> any !e
+    (let* ((pg (get g 'pg-id)) (c (c/rec st 'dma pg))
+           (good (and all
+                      (c/ok? (c/acquire-all! st 'dma pg
+                             (list (list 'cp-reg 'cu-host-register
+                                         (map 'map (get c 'cp-map)
+                                              'bytes (get c 'cp-bytes)
+                                              'flags 1))
+                                   (list 'cp-started 'worker-start
+                                         (map 'kind 'cp 'pg pg 'cap 32
+                                              'helpers 3
+                                              'node (get c 'node))))))))
+           (p3 (c/vote! st g c rec0 3 good "SHM DMA setup" nil)))
+      (if (not (c/ok? p3))
+        (progn (cp-failed! st pg) p3)
+        (progn
+          (c/unlink-name! st 'dma pg 'cp-shm-name 'cp-linked)
+          (if (get (cdr p3) 'all)
+            (progn (c/rec-put! st 'dma pg
+                     (put (c/rec st 'dma pg) 'cp-state 'ready))
+                   (c/ok "1"))
+            (progn (cp-failed! st pg) (c/ok "0")))))))
+  (def (cp-failed! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (cp-free! st pg nil)
+    (c/rec-put! st 'dma pg (put (c/rec st 'dma pg) 'cp-state 'failed)))
+  (def (cp-chan !e) ((st (fn (sym (list any)) any !e)) (pg i64) (verb str)) -> any !e
+    (let ((s (c/cuda-session st)))
+      (if (not (c/ok? s))
+        s
+        (let ((g (c/group st pg)))
+          (if (not (c/ok? g)) g
+            (let ((own (c/owner-ok st (cdr g) verb)) (c (c/rec st 'dma pg)))
+              (cond
+                ((not (c/ok? own)) own)
+                ((or (null c) (not (eq (get c 'state) 'ready))
+                     (not (eq (get c 'cp-state) 'ready))
+                     (not (= (c/num c 'gen) (c/num (cdr g) 'close-gen)))
+                     (not (= (c/num c 'owner) (c/sf st 'id 0))))
+                 (c/err "ERR_INVALID_ARG" (cat verb ": channel not prepared")))
+                (t (let ((f (c/check-fault st (cdr g) (get c 'cp-fault)
+                                         verb)))
+                     (if (c/ok? f) (c/ok (map 'g (cdr g) 'c c)) f))))))))))
+  (def (cp-tensors !e) ((st (fn (sym (list any)) any !e)) (hs (list any))) -> (list any) !e
+    (if (null hs) nil
+      (let ((t (st 'rt-tensor-live (list (car hs)))))
+        (cons (if (null t) nil
+                (map 'dev-ptr (c/tensorslot-dev-ptr t)
+                     'nbytes (c/tensorslot-nbytes t)
+                     'is-cuda (c/tensorslot-is-cuda t)
+                     'dtype (c/tensorslot-dtype t)))
+              (cp-tensors st (cdr hs))))))
+  (def (cp-xfer! !e) ((st (fn (sym (list any)) any !e)) (op i64) (pg i64) (a0 i64) (a1 i64)
+                       (wait i64) (done i64) (n i64) (hs (list any)) (verb str))
+    -> any !e
+    (if (and (not (= op 2)) (= (p/dsh-cp-direction op a0 n) 0))
+      (c/err "ERR_INVALID_ARG" (cat verb ": bad slot or tensor count"))
+      (let ((ss (if (= op 2) (c/ok nil) (c/drv st 'streams-ensure (map)))))
+        (if (not (c/ok? ss)) ss
+          (let ((r (cp-chan st pg verb)))
+            (if (not (c/ok? r)) r
+              (cp-xfer-body! st op pg a0 a1 wait done
+                             (if (= op 2) 0 n) hs verb (cdr r))))))))
+  (def (touch! !e) ((st (fn (sym (list any)) any !e)) (hs (list any)) (n i64)) -> any !e
+    (if (or (<= n 0) (null hs)) nil
+      (progn (st 'rt-tensor-get (list (car hs))) (touch! st (cdr hs) (- n 1)))))
+  (def (cp-xfer-body! !e) ((st (fn (sym (list any)) any !e)) (op i64) (pg i64) (a0 i64) (a1 i64)
+                            (wait i64) (done i64) (n i64) (hs (list any))
+                            (verb str) (q any)) -> any !e
+    (let* ((c (get q 'c))
+           (gen (cond ((<= op 2) (if (or (= a0 0) (= a0 1))
+                                   (nth a0 (get c 'cp-kv-gen)) 0))
+                      ((= op 3) (c/num c 'cp-dkv-seq))
+                      (t (c/num c 'cp-dkv-job-gen))))
+           (plan (p/dsh-cp-ops
+                   (map 'op op 'rank (get c 'rank) 'w (get c 'w)
+                        'kv-stride (get c 'cp-kv-stride)
+                        'dkv-stride (get c 'cp-dkv-stride) 'a0 a0 'a1 a1
+                        'n n 'dev (c/num c 'dev) 'map (c/num c 'cp-map)
+                        'gen gen)
+                   (cp-tensors st hs))))
+      (if (and (not (c/ok? plan)) (= (cdr plan) -1))
+        (c/err "ERR_INVALID_ARG"
+             (cat verb ": invalid src/dst/step or missing prerequisite"))
+        (let ((ev (if (= op 2) (c/ok nil)
+                    (c/drv st 'streams-check-events
+                         (map 'wait wait 'done done))))
+              (bad (if (c/ok? plan) n (- -16 (cdr plan)))))
+          (cond
+            ((not (c/ok? ev)) ev)
+            (t (touch! st hs bad)
+               (if (c/ok? plan)
+                 (cp-run! st op pg a0 wait done verb (cdr plan))
+                 (c/err (if (null (st 'rt-tensor-get (list (nth bad hs))))
+                        "ERR_STALE_HANDLE" "ERR_INVALID_ARG")
+                      (cat verb ": bad tensor slot " (str bad))))))))))
+  (def (cp-run! !e) ((st (fn (sym (list any)) any !e)) (op i64) (pg i64) (a0 i64) (wait i64)
+                      (done i64) (verb str) (ops (list any))) -> any !e
+    (let* ((c (c/rec st 'dma pg))
+           (stream (if (or (= op 0) (= op 3)) (c/num c 's-cp-up)
+                     (c/num c 's-cp-dn)))
+           (w1 (if (= op 2) (c/ok nil)
+                 (event! st 'streams-wait-event stream wait))))
+      (if (not (c/ok? w1))
+        w1
+        (let ((r (c/seq! st (cp-driver-ops c ops))))
+          (if (not (c/ok? r))
+            (c/fault-err! st 'dma pg 'cp-fault verb (get (cdr r) 'what))
+            (progn
+              (cond ((and (= op 0)
+                         (not (null (p/dsh-gen-next
+                                     (nth a0 (get c 'cp-kv-gen))))))
+                     (c/rec-set! st 'dma pg
+                       (map 'cp-kv-gen
+                            (list (+ (nth 0 (get c 'cp-kv-gen))
+                                     (if (= a0 0) 1 0))
+                                  (+ (nth 1 (get c 'cp-kv-gen))
+                                     (if (= a0 1) 1 0))))))
+                    ((and (= op 3)
+                         (not (null (p/dsh-gen-next (c/num c 'cp-dkv-seq)))))
+                     (c/rec-set! st 'dma pg
+                       (map 'cp-dkv-seq (p/dsh-gen-next (c/num c 'cp-dkv-seq)))))
+                    (t nil))
+              (if (= op 2) (c/ok "")
+                (let ((e (event! st 'streams-record-event stream done)))
+                  (if (c/ok? e) (c/ok "") e)))))))))
+  (def cp-driver-ops ((c any) (ops (list any))) -> (list any)
+    (if (null ops) nil
+      (let ((o (car ops)))
+        (cons (c/merge o
+                (map 'op (cond ((eq (get o 'op) 'wait64) 'cu-wait64)
+                               ((eq (get o 'op) 'write64) 'cu-write64)
+                               ((eq (get o 'op) 'memcpy-dtoh)
+                                'cu-memcpy-dtoh)
+                               (t 'cu-memcpy-htod))
+                     'what (cond ((eq (get o 'op) 'wait64) "wait64")
+                                 ((eq (get o 'op) 'write64) "write64")
+                                 ((eq (get o 'op) 'memcpy-dtoh)
+                                  "D2H upload")
+                                 (t "H2D download"))
+                     'stream (if (= (c/num o 'stream) 0) (c/num c 's-cp-up)
+                               (c/num c 's-cp-dn))))
+              (cp-driver-ops c (cdr ops))))))
+  (def (cp-dkv-start! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (steps i64) (unit any)) -> any !e
+    (let ((r (cp-chan st pg "SHM_CP_DKV_START")))
+      (if (not (c/ok? r))
+        r
+        (let* ((g (get (cdr r) 'g)) (c (get (cdr r) 'c))
+               (tmo (if (> (c/num g 'timeout-ms) 0) (c/num g 'timeout-ms)
+                      60000)))
+          (if (or (not (get c 'cp-started)) (< steps 1)
+                  (>= steps (get c 'w)) (<= unit 0)
+                  (> (* unit 16) (c/num c 'cp-dkv-stride))
+                  (>= (c/num c 'cp-dkv-job-gen) 9223372036854775807))
+            (c/err "ERR_INVALID_ARG"
+                 "SHM_CP_DKV_START: invalid channel or shape")
+            (let ((slot (queue-slot! st g 'cp 32 "SHM_CP_DKV_START")))
+              (if (not (c/ok? slot)) slot
+                (let* ((job (map 'gen (+ (c/num c 'cp-dkv-job-gen) 1)
+                                 'n-steps steps 'unit-elems unit
+                                 'base-step-seq (c/num c 'cp-dkv-seq)
+                                 'timeout-ms tmo))
+                       (now (c/rec st 'dma pg)))
+                  (c/rec-put! st 'dma pg
+                    (c/merge now (map 'cp-dkv-job-gen (get job 'gen)
+                                    'cp-q (append (get now 'cp-q)
+                                                  (list job)))))
+                  (if (c/ok? (c/drv st 'queue-commit
+                                (map 'kind 'cp 'pg pg 'job job)))
+                    (c/ok "")
+                    (uncommit! st pg 'cp job
+                      (map 'cp-dkv-job-gen (c/num c 'cp-dkv-job-gen))
+                      "SHM_CP_DKV_START"))))))))))
+  (def (dist-shm-rs-worker-step! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (worker-step! st pg 'rs))
+  (def (dist-shm-cp-worker-step! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (worker-step! st pg 'cp))
+  (def (worker-step! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (kind sym)) -> any !e
+    (let* ((c (c/rec st 'dma pg))
+           (qk (if (eq kind 'rs) 'rs-q 'cp-q)) (q (and c (get c qk))))
+      (if (or (null c) (null q))
+        (c/ok nil)
+        (let ((job (car q)) (fault (if (eq kind 'rs) 'rs-fault 'cp-fault)))
+          (c/rec-put! st 'dma pg (put c qk (cdr q)))
+          (let* ((popped (c/drv st 'queue-pop (map 'kind kind 'pg pg)))
+                 (now (if (c/ok? popped) (c/drv st 'now-ns (map)) popped))
+                 (r (if (c/ok? now)
+                      (worker-chunks! st pg kind job
+                        (+ (cdr now) (* (c/num job 'timeout-ms) 1000000)) 0)
+                      (worker-lost! st pg fault (cdr now)))))
+            (if (not r) (worker-release! st pg kind) nil)
+            (let ((done (c/drv st 'queue-done (map 'kind kind 'pg pg))))
+              (c/ok (if (c/ok? done) r (worker-lost! st pg fault (cdr done))))))))))
+  (def (worker-lost! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (fault sym) (e any)) -> bool !e
+    (if (c/stopped? e) nil
+      (progn (c/rec-set! st 'dma pg (put (map) fault t)) nil)))
+  (def (worker-chunks! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (kind sym) (job any)
+                             (deadline any) (k i64)) -> bool !e
+    (let* ((c (c/rec st 'dma pg))
+           (fault (if (eq kind 'rs) 'rs-fault 'cp-fault)))
+      (if (get c fault)
+        nil
+        (let ((plan (if (eq kind 'rs)
+                      (p/dsh-rs-work job k (get c 'rank) (get c 'w)
+                                     (get c 'rs-last) (get c 'rs-ar))
+                      (p/dsh-cp-work job k (get c 'rank) (get c 'w)
+                                     (c/num c 'cp-kv-stride)
+                                     (c/num c 'cp-dkv-stride)))))
+          (cond
+            ((not (c/ok? plan))
+             (c/rec-set! st 'dma pg (put (map) fault t)) nil)
+            ((null (cdr plan)) t)
+            (t (let* ((body (cdr plan))
+                      (ops (if (eq kind 'rs) (get body 'ops) body))
+                      (r (c/seq! st (worker-ops st pg kind job deadline
+                                              ops))))
+                 (cond ((not (c/ok? r))
+                        (worker-lost! st pg fault (get (cdr r) 'err)))
+                       ((eq kind 'rs)
+                        (c/rec-set! st 'dma pg
+                          (map 'rs-last (set-nth (get c 'rs-last)
+                                                 (get body 'slot)
+                                                 (get body 'g))
+                               'rs-ar (set-nth (get c 'rs-ar)
+                                               (get body 'slot)
+                                               (get body 'ar))))
+                        (worker-chunks! st pg kind job deadline (+ k 1)))
+                       (t (worker-chunks! st pg kind job deadline
+                                          (+ k 1)))))))))))
+  (def set-nth ((xs (list any)) (i i64) (v any)) -> (list any)
+    (cond ((null xs) nil)
+          ((= i 0) (cons v (cdr xs)))
+          (t (cons (car xs) (set-nth (cdr xs) (- i 1) v)))))
+  (def (worker-ops !e) ((st (fn (sym (list any)) any !e)) (pg i64) (kind sym) (job any) (deadline any)
+                         (ops (list any))) -> (list any) !e
+    (if (null ops) nil
+      (let* ((c (c/rec st 'dma pg)) (o (car ops)) (op (get o 'op))
+             (ctl (c/num c 'map)) (mem (if (eq kind 'rs) ctl (c/num c 'cp-map)))
+             (who (map 'kind kind 'pg pg 'helpers 3 'mem mem)))
+        (cons (cond
+                ((eq op 'wait)
+                 (map 'op 'shm-wait64 'map ctl 'off (get o 'dev)
+                      'mask (get o 'mask) 'n (get o 'n) 'deadline deadline))
+                ((eq op 'store)
+                 (map 'op 'shm-store64 'map ctl 'off (get o 'dev)
+                      'n (get o 'n)))
+                ((eq op 'reduce)
+                 (c/merge who
+                   (map 'op 'pool-reduce 'srcs (get o 'srcs)
+                        'dst (get o 'host) 'n (get o 'n) 'bf16 (get job 'bf16)
+                        'scale (c/red-scale (if (= (c/num job 'ar-mode) 1) 0 1)
+                                          (get c 'w)))))
+                ((eq op 'acc)
+                 (c/merge who
+                   (map 'op 'pool-acc-f32 'dst (get o 'dev) 'src (get o 'host)
+                        'n (get o 'n) 'overwrite (get o 'overwrite))))
+                (t (map 'op 'shm-clear 'map mem 'off (get o 'dev)
+                        'n (get o 'n))))
+              (worker-ops st pg kind job deadline (cdr ops))))))
+  (def (worker-release! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (kind sym)) -> any !e
+    (let ((c (c/rec st 'dma pg)))
+      (if (unpark! st (c/num c 'map)
+            (if (eq kind 'rs)
+              (list (+ 320 (* (get c 'rank) 8))
+                    (+ 384 (* (get c 'rank) 8)))
+              (list (+ 960 (* (get c 'rank) 8))))
+            t)
+        nil (c/poison! st))))
+)

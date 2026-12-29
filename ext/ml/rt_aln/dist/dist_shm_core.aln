@@ -1,0 +1,494 @@
+;;; ext/ml/rt_aln/dist/dist_shm_core.aln -- shared state helpers for the
+;;; Pure-Alien distributed SHM/DMA, one-shot and graph runtime.
+;;; Every channel helper used by DMA, capture, one-shot and graph code
+;;; lives here, so those modules share one injected state boundary with
+;;; no cycles. Native maps, lists and strings carry every record.
+
+(module dist_shm_core
+  (import dist_shm_plan :as p)
+  (export RtErr make-rterr rterr-code rterr-msg TensorSlot make-tensorslot tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr tensorslot-pinned acquire! acquire-all! cap-clear-loop check-fault cp-aux-ok cuda-session destroy! dg-resolve! dist-graph-has dist-graph-req dist-shm-failed-calls drain-wait! drv empty-graph env env= err failed-map fault-err! fault-take fd-of fds-of free! free-mem! graph group group-live klaunch launch! launch-wait leak! live-of map-peer! merge merge-loop must! note! num ok ok? opt os-chan os-errname os-error os-marks-env os-params os-progress os-raise-abort! os-submit! os-tmo owner-ok pad pargs poison! prefer-p2p ptx-fns! put-sub! quiesce! rec rec-put! rec-set! red-scale release-map! same-steps seq! sess setup-oom! sf shm64 side! slot-addr-ok sstate stopped? sub-put! take-leaks! unlink-name! vote! yes?)
+
+  (struct RtErr (code str) (msg str))
+
+  (struct TensorSlot
+    (handle i64) (dtype i64) (numel i64) (nbytes i64) (shape (list i64))
+    (is-cuda bool) (host-ptr any) (dev-ptr any) (pinned bool))
+
+  (def ok ((v any)) -> any (cons 'ok v))
+
+  (def err ((code str) (msg str)) -> any (cons 'err (make-rterr code msg)))
+
+  (def ok? ((r any)) -> bool (and (not (null r)) (eq (car r) 'ok)))
+
+  (def slot-addr-ok ((x any)) -> bool
+    (p/dsh-addr-ok (if (tensorslot-is-cuda x)
+                       (tensorslot-dev-ptr x) (tensorslot-host-ptr x))
+                   (tensorslot-nbytes x)))
+
+  (def (sess !e) ((st (fn (sym (list any)) any !e))) -> any !e (st 'rt-session nil))
+
+  (def (sf !e) ((st (fn (sym (list any)) any !e)) (k sym) (d any)) -> any !e
+    (let ((v (get (sess st) k))) (if (null v) d v)))
+
+  (def (drv !e) ((st (fn (sym (list any)) any !e)) (op sym) (req any)) -> any !e
+    (let* ((r0 (st 'rt-driver! (list op req)))
+           (r (if (null r0) (err "ERR_INTERNAL" "runtime driver is not wired") r0)))
+      (if (or (ok? r) (stopped? (cdr r))) nil (note! st op))
+      r))
+
+  (def (note! !e) ((st (fn (sym (list any)) any !e)) (op sym)) -> any !e
+    (let ((m (failed-map st)))
+      (sub-put! st 'failed (put m op (+ (num m op) 1)))))
+
+  (def (failed-map !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (let ((m (get (sstate st) 'failed))) (if (null m) (map) m)))
+
+  (def (dist-shm-failed-calls !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (failed-map st))
+
+  (def stopped? ((e any)) -> bool (equal (rterr-code e) "ERR_STOPPED"))
+
+  (def (side! !e) ((st (fn (sym (list any)) any !e)) (op sym) (req any)) -> bool !e
+    (ok? (drv st op req)))
+
+  (def (must! !e) ((st (fn (sym (list any)) any !e)) (op sym) (req any)) -> bool !e
+    (or (ok? (drv st op req)) (progn (poison! st) nil)))
+
+  (def (opt !e) ((st (fn (sym (list any)) any !e)) (op sym) (req any) (d any)) -> any !e
+    (let ((r (drv st op req))) (if (ok? r) (cdr r) d)))
+
+  (def (free! !e) ((st (fn (sym (list any)) any !e)) (op sym) (req any)) -> bool !e
+    (or (ok? (drv st op req)) (progn (leak! st op) nil)))
+
+  (def (leak! !e) ((st (fn (sym (list any)) any !e)) (op sym)) -> any !e
+    (sub-put! st 'leaks (cons op (get (sstate st) 'leaks))))
+
+  (def (take-leaks! !e) ((st (fn (sym (list any)) any !e))) -> (list any) !e
+    (let ((xs (get (sstate st) 'leaks)))
+      (if (null xs) nil (progn (sub-put! st 'leaks nil) xs))))
+
+  (def (seq! !e) ((st (fn (sym (list any)) any !e)) (ops (list any))) -> any !e
+    (if (null ops)
+      (ok nil)
+      (let ((r (if (eq (get (car ops) 'op) 'cu-launch-kernel)
+                 (launch! st (car ops))
+                 (drv st (get (car ops) 'op) (car ops)))))
+        (if (ok? r) (seq! st (cdr ops))
+          (cons 'err (map 'what (get (car ops) 'what) 'err (cdr r)
+                          'op (get (car ops) 'op)))))))
+
+  (def (sstate !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (let ((s (st 'rt-substate-get nil)))
+      (if (null s)
+        (map 'dma (map) 'cap (map) 'os (map) 'parked nil 'graphs (map)
+             'marks (map) 'req (map) 'ts-req (map) 'pending nil
+             'os-global (map 'tried nil 'enabled nil 'env-mask 7
+                             'env-bytes 65536 'ts-env-bytes 0 'mod-tried nil
+                             'n-setups 0 'n-captured 0 'n-errors 0
+                             'last-reason "none")
+             'dg (map 'tried nil 'env nil 'n-captured 0 'n-replays 0
+                      'n-replay-colls 0 'replay-ns 0)
+             'cap-gen 0 'ring nil 'os-gcolls (map))
+        s)))
+
+  (def (put-sub! !e) ((st (fn (sym (list any)) any !e)) (s any)) -> any !e (st 'rt-substate-put! (list s)) s)
+
+  (def (sub-put! !e) ((st (fn (sym (list any)) any !e)) (k sym) (v any)) -> any !e
+    (put-sub! st (put (sstate st) k v)))
+
+  (def (rec !e) ((st (fn (sym (list any)) any !e)) (kind sym) (id i64)) -> any !e
+    (get (get (sstate st) kind) id))
+
+  (def (rec-put! !e) ((st (fn (sym (list any)) any !e)) (kind sym) (id i64) (v any)) -> any !e
+    (sub-put! st kind (put (get (sstate st) kind) id v)) v)
+
+  (def (rec-set! !e) ((st (fn (sym (list any)) any !e)) (kind sym) (id i64) (fields any)) -> any !e
+    (rec-put! st kind id (merge (rec st kind id) fields)))
+
+  (def (group !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (let ((g (if (and (>= pg 0) (< pg 16)) (st 'rt-group-get (list pg)) nil)))
+      (cond ((or (null g) (not (get g 'active))
+                 (and (not (= (num g 'owner) 0))
+                      (not (= (num g 'owner) (sf st 'id 0)))))
+             (err "ERR_INVALID_ARG"
+                  (cat "invalid or inactive pg_id " (str pg))))
+            ((get g 'aborted)
+             (err "ERR_DIST_GROUP_ABORTED"
+                  (cat "process group " (str pg) " is aborted")))
+            (t (ok g)))))
+
+  (def num ((m any) (k any)) -> any
+    (let ((v (and (not (null m)) (get m k)))) (if (null v) 0 v)))
+
+  (def fd-of ((m any) (k any)) -> any
+    (let ((v (and (not (null m)) (get m k))))
+      (if (or (null v) (< v 0)) -1 v)))
+
+  (def fds-of ((c any) (keys (list any))) -> (list any)
+    (cond ((null keys) nil)
+          ((< (fd-of c (car keys)) 0) (fds-of c (cdr keys)))
+          (t (cons (fd-of c (car keys)) (fds-of c (cdr keys))))))
+
+  (def yes? ((r any)) -> bool (and (ok? r) (p/dsh-flag (cdr r))))
+
+  (def (acquire! !e) ((st (fn (sym (list any)) any !e)) (kind sym) (id i64) (key sym) (op sym) (req any)) -> any !e
+    (let ((r (drv st op req)))
+      (cond ((not (ok? r)) r)
+            ((not (p/dsh-flag (cdr r)))
+             (err "ERR_CUDA" (cat (str op) " returned no handle")))
+            (t (rec-put! st kind id (put (rec st kind id) key (cdr r))) r))))
+
+  (def (acquire-all! !e) ((st (fn (sym (list any)) any !e)) (kind sym) (id i64) (steps (list any))) -> any !e
+    (if (null steps)
+      (ok t)
+      (let* ((s (car steps))
+             (r (acquire! st kind id (car s) (nth 1 s) (nth 2 s))))
+        (if (ok? r) (acquire-all! st kind id (cdr steps)) r))))
+
+  (def same-steps ((keys (list any)) (op sym) (flags i64)) -> (list any)
+    (if (null keys) nil
+      (cons (list (car keys) op (map 'flags flags))
+            (same-steps (cdr keys) op flags))))
+
+  (def live-of ((c any) (keys (list any))) -> (list any)
+    (cond ((null keys) nil)
+          ((= (num c (car keys)) 0) (live-of c (cdr keys)))
+          (t (cons (num c (car keys)) (live-of c (cdr keys))))))
+
+  (def (destroy! !e) ((st (fn (sym (list any)) any !e)) (op sym) (key sym) (hs (list any))) -> bool !e
+    (or (null hs) (free! st op (put (map) key hs))))
+
+  (def (free-mem! !e) ((st (fn (sym (list any)) any !e)) (ptr any)) -> bool !e
+    (or (not (p/dsh-flag ptr)) (free! st 'cu-mem-free (map 'ptr ptr))))
+
+  (def (release-map! !e) ((st (fn (sym (list any)) any !e)) (m any) (bytes any) (reg any) (linked any) (name any) (cuda-ok bool)) -> bool !e
+    (cond ((p/dsh-flag m)
+           (free! st 'shm-release
+                  (map 'map m 'bytes bytes 'reg (p/dsh-flag reg)
+                       'linked (p/dsh-flag linked) 'name name 'cuda-ok cuda-ok)))
+          ((p/dsh-flag linked) (free! st 'shm-unlink (map 'name name)))
+          (t t)))
+
+  (def (unlink-name! !e) ((st (fn (sym (list any)) any !e)) (kind sym) (id i64) (name-key sym) (linked-key sym)) -> any !e
+    (let ((c (rec st kind id)))
+      (if (and (not (null c)) (p/dsh-flag (get c linked-key))
+               (free! st 'shm-unlink (map 'name (get c name-key))))
+        (rec-set! st kind id (put (map) linked-key nil))
+        nil)))
+
+  (def (quiesce! !e) ((st (fn (sym (list any)) any !e)) (ready bool) (ss (list any)) (event any)) -> bool !e
+    (cond ((not ready) (poison! st) (leak! st 'drain-cu) nil)
+          ((ok? (drv st 'drain-cu (map 'streams ss 'event event))) t)
+          (t (leak! st 'drain-cu) nil)))
+
+  (def (group-live !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (let ((g (if (and (>= pg 0) (< pg 16)) (st 'rt-group-get (list pg)) nil)))
+      (if (and (not (null g)) (get g 'active)
+               (or (= (num g 'owner) 0) (= (num g 'owner) (sf st 'id 0))))
+        g nil)))
+
+  (def (owner-ok !e) ((st (fn (sym (list any)) any !e)) (g any) (verb str)) -> any !e
+    (if (and (not (= (num g 'owner) 0))
+             (not (= (num g 'owner) (sf st 'id 0))))
+      (err "ERR_INVALID_ARG"
+           (cat verb ": pg_id " (str (get g 'pg-id))
+                " belongs to another session"))
+      (ok g)))
+
+  (def (cuda-session !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (let ((s (sess st)))
+      (cond ((or (not (get s 'is-cuda)) (not (get s 'loaded)))
+             (err "ERR_NO_CUDA" "FSDP async collective requires a CUDA session"))
+            ((get s 'poisoned) (err "ERR_SESSION_POISONED" "session is poisoned"))
+            ((get s 'capturing)
+             (err "ERR_CAPTURE"
+                  "FSDP async collectives cannot run during CUDA Graph capture"))
+            ((< (num s 'sm) 80)
+             (err "ERR_INVALID_ARG"
+                  (cat "FSDP async collectives require sm_80+ (got "
+                       (let ((v (get s 'sm-arch))) (if (null v) "" v)) ")")))
+            (t (ok s)))))
+
+  (def (poison! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (st 'rt-poison! nil))
+
+  (def (env !e) ((st (fn (sym (list any)) any !e)) (name str)) -> any !e (st 'rt-env (list name)))
+
+  (def (env= !e) ((st (fn (sym (list any)) any !e)) (name str) (want str)) -> bool !e
+    (equal (env st name) want))
+
+  (def (fault-err! !e) ((st (fn (sym (list any)) any !e)) (kind sym) (pg i64) (lane sym) (verb str)
+                         (what str)) -> any !e
+    (let ((c (rec st kind pg)))
+      (if (not (null c)) (rec-put! st kind pg (put c lane t)) nil)
+      (err "ERR_CUDA" (cat verb ": " what " failed"))))
+
+  (def (check-fault !e) ((st (fn (sym (list any)) any !e)) (g any) (faulted bool) (verb str)) -> any !e
+    (if (not faulted)
+      (ok nil)
+      (progn (if (not (null g))
+               (must! st 'dist-abort-group (map 'pg (get g 'pg-id))) nil)
+             (err "ERR_DIST_TIMEOUT"
+                  (cat verb ": channel faulted on prior collective")))))
+
+  (def merge ((m any) (keys any)) -> any
+    (merge-loop m keys (map-keys keys)))
+
+  (def merge-loop ((m any) (src any) (ks (list any))) -> any
+    (if (null ks) m
+      (merge-loop (put m (car ks) (get src (car ks))) src (cdr ks))))
+
+  (def (vote! !e) ((st (fn (sym (list any)) any !e)) (g any) (setup any) (rec0 any) (phase i64)
+                    (good bool) (what str) (cp bool)) -> any !e
+    (let* ((r0 (put (put rec0 'phase phase) 'ok good))
+           (r (drv st 'allgather-rec
+                   (map 'pg (get g 'pg-id) 'w (get g 'w) 'rec r0
+                        'scratch (get setup 'scratch) 'stage (get setup 'stage)
+                        'what what 'bytes 256))))
+      (if (not (ok? r))
+        r
+        (ok (map 'recs (cdr r)
+                 'all (and (p/dsh-recs-ok (cdr r) (get g 'w)
+                                          (get r0 'magic) phase)
+                           (or (not cp) (not (= phase 1))
+                               (cp-aux-ok (cdr r) r0))))))))
+
+  (def cp-aux-ok ((recs (list any)) (r0 any)) -> bool
+    (or (null recs)
+        (and (= (num (car recs) 'aux0) (num r0 'aux0))
+             (= (num (car recs) 'aux1) (num r0 'aux1))
+             (cp-aux-ok (cdr recs) r0))))
+
+  (def (map-peer! !e) ((st (fn (sym (list any)) any !e)) (kind sym) (id i64) (key sym) (name str) (prefix str) (bytes i64)
+                        (node i64) (ranges any) (zero-ctl bool) (ctl i64)) -> any !e
+    (if (not (p/dsh-shm-name-ok name prefix))
+      (err "ERR_INVALID_ARG" "invalid shared-memory name")
+      (acquire! st kind id key 'shm-map-numa
+        (map 'name name 'bytes bytes 'node node 'ranges ranges
+             'zero-ctl zero-ctl 'ctl-bytes ctl))))
+
+  (def (setup-oom! !e) ((st (fn (sym (list any)) any !e)) (g any) (tag str)) -> any !e
+    (must! st 'nccl-abort-comm (map 'pg (get g 'pg-id)))
+    (must! st 'dist-abort-group (map 'pg (get g 'pg-id)))
+    (err "ERR_OOM" (cat tag " staging alloc failed")))
+
+  (def (prefer-p2p !e) ((st (fn (sym (list any)) any !e))) -> bool !e
+    (let* ((s (sess st)) (g (get (sstate st) 'os-global)))
+      (cond ((or (not (get s 'is-cuda)) (not (get s 'loaded))
+                 (get s 'mock)) nil)
+            ((and (not (= (num g 'p2p-pref) 0))
+                  (= (num g 'p2p-dev) (num s 'dev))) (= (num g 'p2p-pref) 2))
+            ;; A failed query means no preference, as in C.
+            (t (let ((yes (p/dsh-flag (opt st 'p2p-prefer-query
+                                           (map 'dev (num s 'dev)) nil))))
+                 (sub-put! st 'os-global
+                   (put (put g 'p2p-pref (if yes 2 1)) 'p2p-dev (num s 'dev)))
+                 yes)))))
+
+  (def red-scale ((op i64) (w i64)) -> f64
+    (if (= op 1) (/ 1.0 (f64 w)) 1.0))
+
+  (def (ptx-fns! !e) ((st (fn (sym (list any)) any !e)) (key sym) (names (list any)) (acc (list any)))
+    -> any !e
+    (if (null names)
+      (reverse acc)
+      (let ((h (st 'ptx-get-fn! (list key (car names)))))
+        (if (p/dsh-flag h) (ptx-fns! st key (cdr names) (cons h acc))
+          (progn (note! st 'ptx-get-fn!) nil)))))
+
+  (def klaunch ((fn any) (blocks i64) (threads i64) (stream any)
+                 (args (list any))) -> any
+    (map 'op 'cu-launch-kernel 'what "kernel launch" 'fn fn
+         'blocks blocks 'threads threads 'stream stream 'args (pargs args)))
+
+  (def (launch! !e) ((st (fn (sym (list any)) any !e)) (k any)) -> any !e
+    (let ((r (st 'launch-ptx! (list (get k 'fn) (get k 'blocks) 1 1
+                                    (get k 'threads) 1 1 0 (get k 'stream)
+                                    (get k 'args)))))
+      (cond ((null r) (drv st 'cu-launch-kernel k))
+            ((ok? r) r)
+            (t (note! st 'launch-ptx!) r))))
+
+  (def pargs ((xs (list any))) -> (list any)
+    (if (null xs) nil
+      (cons (list (if (f64p (car xs)) 'f32 'u64) (car xs)) (pargs (cdr xs)))))
+
+  (def (shm64 !e) ((st (fn (sym (list any)) any !e)) (c any) (off i64)) -> any !e
+    (opt st 'shm-load64 (map 'map (get c 'map) 'off off) nil))
+
+  (def (cap-clear-loop !e) ((st (fn (sym (list any)) any !e)) (i i64)) -> any !e
+    (if (>= i 16) nil
+      (let ((c (rec st 'cap i)))
+        (if (and (not (null c)) (get c 'cap-has-prev)
+                 (or (= (num c 'owner) 0) (= (num c 'owner) (sf st 'id 0))))
+          (rec-set! st 'cap i (map 'cap-has-prev nil)) nil)
+        (cap-clear-loop st (+ i 1)))))
+
+  (def empty-graph () -> any
+    (map 'pg -1 'gen 0 'declared nil 'n 0 'hash 0 'events nil 'colls nil
+         'first-pg -1 'used 0 'used-gen (map) 'try-pg -1 'try-gen 0
+         'tail nil 'tail-ok nil 'one-sided nil 'fin-barrier nil
+         'fin-commit nil 'sparse-tail nil 'sparse-any nil
+         'has-marks nil 'sparse-tail-pg 0 'sparse-tail-mask 0
+         'sparse-lw 0 'tail-mark 0))
+
+  (def (graph !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (let ((g (rec st 'graphs gid))) (if (null g) (empty-graph) g)))
+
+  (def (dist-graph-has !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> bool !e
+    (and (> gid 0) (< gid 258)
+         (let ((g (graph st gid)))
+           (and (>= (num g 'pg) 0) (> (num g 'n) 0)))))
+
+  (def (dg-resolve! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (let ((g (get (sstate st) 'dg)) (s (sess st)))
+      (if (or (get g 'tried) (not (get s 'is-cuda)) (not (get s 'loaded)))
+        g
+        ;; Without its symbols graph capture is refused with an error.
+        (let* ((q (if (and (get s 'dl) (not (get s 'mock)))
+                    (opt st 'dg-symbols (map) (map)) (map)))
+               (anchors (and (get q 'capture-info)
+                             (get q 'update-deps)))
+               (out (merge g (map 'tried t
+                                  'env (env= st "ALIEN_ML_DIST_GRAPH" "1")
+                                  'marks (get q 'marks)
+                                  'anchors anchors))))
+          (sub-put! st 'dg out) out))))
+
+  (def (dist-graph-req !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> i64 !e
+    (let* ((g (group-live st pg)) (d (dg-resolve! st)))
+      (p/dsh-graph-req (and g (get g 'is-nccl)) (get d 'marks)
+                       (num g 'graph-req) (get d 'env))))
+
+  (def (os-chan !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let ((c (and g (rec st 'os (get g 'pg-id)))))
+      (if (and c (eq (get c 'state) 'ready)
+               (= (num c 'gen) (num g 'close-gen))) c nil)))
+
+  (def (os-error !e) ((st (fn (sym (list any)) any !e)) (g any)) -> i64 !e
+    (let* ((c (os-chan st g)) (m (num c 'hctl)))
+      (if (= m 0) 0 (opt st 'shm-load32 (map 'map m 'off 4) 3))))
+
+  (def (os-progress !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let* ((c (os-chan st g)) (m (num c 'hctl)))
+      (if (= m 0) nil
+        (map 'entered (shm64 st (map 'map m) 64)
+             'done (shm64 st (map 'map m) 72)))))
+
+  (def (os-tmo !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let* ((ms (p/dsh-timeout-ms (num g 'timeout-ms)
+                                 (env st "ALIEN_ML_NCCL_TIMEOUT_MS")))
+           (lw (launch-wait st)))
+      (p/dsh-os-tmo-ns ms (if (> ms 0) 0 lw))))
+
+  (def (os-marks-env !e) ((st (fn (sym (list any)) any !e))) -> bool !e
+    (let ((g (get (sstate st) 'os-global)))
+      (if (not (null (get g 'marks-env)))
+        (get g 'marks-env)
+        (let ((v (env= st "ALIEN_ML_DIST_ONESHOT_MARKS" "1")))
+          (sub-put! st 'os-global (put g 'marks-env v)) v))))
+
+  (def os-errname ((e i64)) -> str
+    (nth (if (and (>= e 0) (<= e 3)) e 0)
+         (list "error" "host abort" "device deadline" "channel poisoned")))
+
+  (def (fault-take !e) ((st (fn (sym (list any)) any !e)) (name sym) (rank i64)) -> bool !e
+    (p/dsh-flag (opt st 'fault-take (map 'name name 'rank rank) nil)))
+
+  (def (launch-wait !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (opt st 'nccl-launch-wait-ms (map) 60000))
+
+  (def pad ((xs (list any)) (n i64)) -> (list any)
+    (if (>= (len xs) n) xs (pad (append xs (list 0)) n)))
+
+  (def os-params ((c any) (src any) (dst any) (n i64) (dt i64) (op i64)
+                   (two bool) (tmo any)) -> any
+    (let* ((w (get c 'w)) (r (get c 'rank)) (tr (num c 'transport))
+           (b (if two n (* n (if (= dt 8) 2 4)))))
+      (cond
+        ((or (not (eq (get c 'state) 'ready)) (< n 0) (> n 1048576)
+             (and (not (= dt 0)) (not (= dt 8)))
+             (and (not (= op 0)) (not (= op 2)))
+             (= (num c 'ctl) 0) (= (num c 'hctl-dev) 0)
+             (< w 2) (> w 8) (>= r w) (= (num c 'bytes) 0)
+             (> b (num c 'bytes))
+             (and (not (= n 0))
+                  (or (not (p/dsh-addr-ok src b)) (not (p/dsh-addr-ok dst b))
+                      (not (= (mod src 16) 0)) (not (= (mod dst 16) 0))))
+             (and two (not (= tr 1)))) nil)
+        ((= tr 4) (mm-params c src dst n dt op tmo b))
+        (two (ts-params c src dst n op tmo b))
+        (t (os-host-params c src dst n op tmo b)))))
+
+  (def mm-params ((c any) (src any) (dst any) (n i64) (dt i64) (op i64)
+                   (tmo any) (b i64)) -> any
+    (if (or (= (num c 'uc-va) 0) (= (num c 'mc-va) 0)
+            (< (num c 'mc-bytes) (+ (num c 'foff) 1024))
+            (and (= dt 0) (= op 2)))
+      nil
+      (map 'bytes b 'threads (if (= n 0) 1 1024)
+           'args (if (= n 0)
+                   (list (num c 'uc-va) (num c 'mc-va) (num c 'ctl)
+                         (num c 'hctl-dev) (num c 'foff) tmo (get c 'w))
+                   (list src dst (num c 'uc-va) (num c 'mc-va)
+                         (num c 'ctl) (num c 'hctl-dev) n (num c 'slot)
+                         (num c 'foff) tmo (get c 'w) op)))))
+
+  (def ts-params ((c any) (src any) (dst any) (n i64) (op i64) (tmo any)
+                   (b i64)) -> any
+    (if (or (< (get c 'w) 3) (= b 0) (not (= (mod b 16) 0))
+            (> b (* (get c 'w) (num c 'cslot))))
+      nil
+      (map 'bytes b 'threads 256
+           'args (list src dst (num c 'shm-dev) (num c 'ctl)
+                       (num c 'hctl-dev) (/ b 16) (num c 'slot)
+                       (num c 'cslot) (num c 'foff) (num c 'roff)
+                       (num c 'f2off) tmo (get c 'rank) (get c 'w) op))))
+
+  (def os-host-params ((c any) (src any) (dst any) (n i64) (op i64)
+                        (tmo any) (b i64)) -> any
+    (let* ((tr (num c 'transport))
+           (base (if (= tr 1) (num c 'shm-dev) (num c 'preg)))
+           (writes (if (= tr 1) (list base) (get c 'peers)))
+           (nw (if (= tr 1) 1 (- (get c 'w) 1))))
+      (if (or (= base 0) (and (not (= tr 1)) (not (= tr 2)))
+              (not (= (len writes) nw)))
+        nil
+        (map 'bytes b 'threads 256
+             'args (append (list src dst base)
+                           (pad writes 8)
+                           (list (num c 'ctl) (num c 'hctl-dev) n
+                                 (num c 'slot) (num c 'foff) tmo
+                                 (get c 'rank) (get c 'w) nw op 1))))))
+
+  (def (os-raise-abort! !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let* ((c (os-chan st g)) (m (num c 'hctl)))
+      (if (= m 0) nil
+        (side! st 'shm-store32 (map 'map m 'off 0 'n 1)))))
+
+  (def (os-submit! !e) ((st (fn (sym (list any)) any !e)) (g any) (c any) (src any) (dst any) (n i64)
+                         (dt i64) (op i64) (stream any) (two bool)) -> any !e
+    (let* ((q (os-params c src dst n dt op two (os-tmo st g)))
+           (gl (get (sstate st) 'os-global))
+           (count (if (null q) 0 (len (get q 'args))))
+           (fn (cond ((= count 7) (nth 2 (get gl 'mm-fns)))
+                     ((= count 12)
+                      (nth (if (= dt 8) 1 0) (get gl 'mm-fns)))
+                     ((= count 15)
+                      (nth (if (= dt 8) 1 0) (get gl 'ts-fns)))
+                     ((= count 22)
+                      (nth (if (= dt 8) 1 0) (get gl 'os-fns)))
+                     (t nil))))
+      (if (or (null q) (null fn)) (ok nil)
+        (let ((r (launch! st
+                   (klaunch fn
+                     (if two (p/dsh-ts-blocks (get q 'bytes)
+                                              (sf st 'ts-cap 0))
+                       (p/dsh-os-blocks (num c 'transport) (get q 'bytes)))
+                     (get q 'threads) stream (get q 'args)))))
+          (if (ok? r) (ok t) r)))))
+
+  (def (drain-wait! !e) ((st (fn (sym (list any)) any !e)) (ms i64)) -> any !e
+    (let ((r (drv st 'dg-drain-wait (map 'wait-ms ms))))
+      (if (ok? r) (cdr r) (progn (poison! st) -1))))
+)

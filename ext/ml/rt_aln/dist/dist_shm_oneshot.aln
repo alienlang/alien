@@ -1,0 +1,900 @@
+;;; ext/ml/rt_aln/dist/dist_shm_oneshot.aln -- Pure-Alien distributed
+;;; SHM/DMA, NVLS one-shot/two-shot, distributed CUDA graphs, the shared
+;;; memory RPC ring and the in-process all-to-all bindings.
+;;;
+;;; This module replaces the host logic of rt_dist_shm_dma.h,
+;;; rt_dist_oneshot.h, rt_dist_graph.h, rt_shm.h and rt_ffi_dist.h. It
+;;; follows the frozen Phase-1 contract: handlers take a runtime state and a
+;;; list of string arguments, and every result is (cons 'ok value) or
+;;; (cons 'err (make-rterr code message)). Kernel PTX still comes only from
+;;; the emit_dist_*.aln GIR emitters.
+;;;
+;;; Wire-verb ownership is split to avoid duplication: this module owns only
+;;; DIST_TS_CAP, DIST_TWOSHOT, DIST_ONESHOT, SHM_INIT and SHM_DETACH. The
+;;; SHM DMA/CP verbs belong to dist_shm_dma, the DIST_GRAPH verbs to
+;;; dist_graph/dg_wire and SHM_ENTER to the ring verbs. The engine behind
+;;; every verb stays in this module as typed functions
+;;; (dist_shm_dma, dist_shm_cap, dist_shm_os, dist_shm_graph and the
+;;; dist-graph-*/dist-shm-* entries below).
+;;;
+;;; The state st is one function, called as (st op args), which keeps every
+;;; driver, NCCL and operating-system call at one injected boundary. It is an
+;;; argument with its own effect, never a stored value: a stored function
+;;; with effects makes the compiler reject the closure calls of the PTX
+;;; emitters, so the two could not share a program. An operation the runtime
+;;; does not provide answers nil. The operations are:
+;;;   rt-session        () -> session map (CUDA, capture, streams, device)
+;;;   rt-group-get      (pg) -> process-group map or nil
+;;;   rt-tensor-get     (handle) -> TensorSlot or nil
+;;;   rt-tensor-live    (handle) -> TensorSlot or nil, without touching epochs
+;;;   rt-env            (name) -> string or nil
+;;;   rt-driver!        (op request-map) -> (ok value) or (err RtErr). Ops are
+;;;                     primitive cu*, nccl*, shm/fd/socket, stream, worker,
+;;;                     fallback-collective and preflight calls, never verbs.
+;;;   rt-substate-get   () -> this subsystem's map or nil
+;;;   rt-substate-put!  (map) -> stored
+;;;   rt-poison!        () -> poison the session
+;;;   ptx-get-fn!       (module-key name) -> function handle or 0. The runtime
+;;;                     maps the key to its emit_*.aln emitter. It caches and
+;;;                     unloads the PTX modules, so no channel owns one.
+;;;   launch-ptx!       (fn gx gy gz bx by bz smem stream arg-specs) -> result
+;;;
+;;; Handles are integers, and zero or a missing field means none. Zero is true
+;;; in Alien, so this module compares handles with 0 or uses dsh-flag, and it
+;;; never passes a zero handle to the driver. Session and group flags are t or
+;;; nil. An operation that creates something either returns its live handle or
+;;; fails and leaves nothing behind. This module records each handle in its
+;;; channel at once, so a failure at any later step can release all of them.
+;;; File descriptors are the exception: zero is a valid descriptor, so -1 or a
+;;; missing field means none.
+;;;
+;;; Two driver contracts carry a distinction that C kept in shared flags. A
+;;; worker operation that ends because its worker is stopping fails with the
+;;; code ERR_STOPPED; any other failure faults the lane. shm-ring-mark-closed
+;;; sets the closed bits and wakes the client, and the mapping stays valid;
+;;; shm-ring-close does the same, then unmaps, closes and unlinks the ring.
+;;;
+;;; Closing a capture channel takes three steps, because a kernel can wait for
+;;; the abort flag. cap-teardown-wait first waits for the done event, or for
+;;; one short interval when the event is nil. It answers nil once the teardown
+;;; deadline has passed or the group is aborted, and it never drains a stream.
+;;; This module then writes the abort flag, and only after that calls drain-cu.
+;;;
+;;; Every failed driver call ends in one of these ways, and drv counts all of
+;;; them for dist-shm-failed-calls:
+;;;   returned  the caller gets the error (plain drv, seq!, acquire!)
+;;;   must!     later work relies on the call, so the session is poisoned
+;;;   free!     a release failed; the next group close or cleanup reports it
+;;;   opt       a query has a safe default, which the call site names
+;;;   side!     a hint or a counter that no result depends on
+;;; A failure during setup votes no, so all ranks take the fallback together.
+;;;
+;;; Native maps and lists carry channels, graphs, jobs and records at -O2.
+;;; Nothing here packs flat byte-slice structs or calls a C-ABI shim.
+
+(module dist_shm_oneshot
+  (import dist_shm_plan :as p)
+  (import dist_shm_core :as c)
+  (import dist_shm_dma :as dma)
+  (import dist_shm_cap :as cap)
+  (import dist_shm_os :as os)
+  (import dist_shm_graph :as g)
+  (export dist-shm-verb-names dist-shm-verb-owner dist-shm-register-tags! dist-shm-oneshot-verb-names
+          dist-shm-oneshot-try-dispatch dist-graph-set-marks! dist-graph-drain! dist-graph-set-enable! dist-shm-ring-enter! dist-shm-dma-sync! make-rterr rterr-code rterr-msg make-tensorslot tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr tensorslot-pinned dist-shm-sync-all! dist-shm-group-closing! dist-shm-cleanup-all! dist-shm-failed-calls dist-shm-cap-graph-clear! dist-shm-rs-worker-step! dist-shm-cp-worker-step! dist-shm-cap-coll! dist-shm-cap-ar-rmsnorm! dist-shm-cap-ensure! dist-shm-cap-ready dist-shm-cap-check-poison dist-shm-cap-graph-validate dist-shm-cap-graph-wait-ev! dist-shm-cap-graph-post-launch! dist-shm-rmsnorm-ready dist-oneshot-after-exchange! dist-oneshot-engine-default! dist-oneshot-pg-info dist-oneshot-req dist-oneshot-launch! dist-graph-decl-ok dist-graph-declare! dist-graph-capture! dist-graph-capture-ptr! dist-graph-pre-end! dist-graph-end-verify! dist-graph-run! dist-graph-wait! dist-graph-release! dist-graph-reset! dist-graph-pending-refuses dist-graph-join-pending! dist-graph-abort-stuck! dist-graph-run-refused dist-graph-note-abort! dist-graph-note-decl-fail! dist-graph-note-begin-fail! dist-graph-clear-pending! dist-graph-has dist-graph-req shm-ring-init! shm-ring-cleanup! shm-ring-serve-step! shm-ring-serve-loop! ffi-nccl-alltoall! ffi-nccl-alltoallv! ffi-nccl-comm-wait! ffi-nccl-comm-sync!)
+
+  ;; Struct types live in dist_shm_core; these constructors and accessors
+  ;; keep the public entry compatible.
+  (def make-rterr ((code str) (msg str)) -> c/RtErr (c/make-rterr code msg))
+  (def rterr-code ((x c/RtErr)) -> str (c/rterr-code x))
+  (def rterr-msg ((x c/RtErr)) -> str (c/rterr-msg x))
+  (def make-tensorslot ((handle i64) (dtype i64) (numel i64) (nbytes i64) (shape (list i64)) (is-cuda bool) (host-ptr any) (dev-ptr any) (pinned bool)) -> c/TensorSlot
+    (c/make-tensorslot handle dtype numel nbytes shape is-cuda host-ptr dev-ptr pinned))
+  (def tensorslot-handle ((x c/TensorSlot)) -> i64 (c/tensorslot-handle x))
+  (def tensorslot-dtype ((x c/TensorSlot)) -> i64 (c/tensorslot-dtype x))
+  (def tensorslot-numel ((x c/TensorSlot)) -> i64 (c/tensorslot-numel x))
+  (def tensorslot-nbytes ((x c/TensorSlot)) -> i64 (c/tensorslot-nbytes x))
+  (def tensorslot-shape ((x c/TensorSlot)) -> (list i64) (c/tensorslot-shape x))
+  (def tensorslot-is-cuda ((x c/TensorSlot)) -> bool (c/tensorslot-is-cuda x))
+  (def tensorslot-host-ptr ((x c/TensorSlot)) -> any (c/tensorslot-host-ptr x))
+  (def tensorslot-dev-ptr ((x c/TensorSlot)) -> any (c/tensorslot-dev-ptr x))
+  (def tensorslot-pinned ((x c/TensorSlot)) -> bool (c/tensorslot-pinned x))
+  (def (dist-shm-failed-calls !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (c/dist-shm-failed-calls st))
+  (def (dist-shm-cap-graph-clear! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (cap/dist-shm-cap-graph-clear! st))
+  (def (dist-shm-rs-worker-step! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (dma/dist-shm-rs-worker-step! st pg))
+  (def (dist-shm-cp-worker-step! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (dma/dist-shm-cp-worker-step! st pg))
+  (def (dist-shm-cap-coll! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (kind i64) (in-t any)
+                                (out-t any) (op i64) (stream any)) -> any !e
+    (cap/dist-shm-cap-coll! st pg kind in-t out-t op stream))
+  (def (dist-shm-cap-ar-rmsnorm! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (a any) (res any)
+                                      (weight any) (b any) (rows i64)
+                                      (cols i64) (eps any) (stream any))
+    -> any !e
+    (cap/dist-shm-cap-ar-rmsnorm! st pg a res weight b rows cols eps stream))
+  (def (dist-shm-cap-ensure! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (cap/dist-shm-cap-ensure! st pg))
+  (def (dist-shm-cap-ready !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> bool !e
+    (cap/dist-shm-cap-ready st pg))
+  (def (dist-shm-cap-check-poison !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (cap/dist-shm-cap-check-poison st pg))
+  (def (dist-shm-cap-graph-validate !e) ((st (fn (sym (list any)) any !e)) (slot i64)) -> any !e
+    (cap/dist-shm-cap-graph-validate st slot))
+  (def (dist-shm-cap-graph-wait-ev! !e) ((st (fn (sym (list any)) any !e)) (slot i64) (stream any))
+    -> any !e
+    (cap/dist-shm-cap-graph-wait-ev! st slot stream))
+  (def (dist-shm-cap-graph-post-launch! !e) ((st (fn (sym (list any)) any !e)) (slot i64) (stream any))
+    -> any !e
+    (cap/dist-shm-cap-graph-post-launch! st slot stream))
+  (def (dist-shm-rmsnorm-ready !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> bool !e
+    (cap/dist-shm-rmsnorm-ready st pg))
+  (def (dist-oneshot-after-exchange! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (op i64)) -> any !e
+    (os/dist-oneshot-after-exchange! st pg op))
+  (def (dist-oneshot-engine-default! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (bytes i64))
+    -> any !e
+    (os/dist-oneshot-engine-default! st pg bytes))
+  (def (dist-oneshot-pg-info !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> str !e
+    (os/dist-oneshot-pg-info st pg))
+  (def (dist-oneshot-req !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (os/dist-oneshot-req st pg))
+  (def (dist-oneshot-launch! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (src any) (dst any)
+                                  (n i64) (dt i64) (op i64) (stream any)
+                                  (two bool)) -> any !e
+    (os/dist-oneshot-launch! st pg src dst n dt op stream two))
+  (def (dist-graph-decl-ok !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (g/dist-graph-decl-ok st pg))
+  (def (dist-graph-declare! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (pg i64)) -> any !e
+    (g/dist-graph-declare! st gid pg))
+  (def (dist-graph-capture! !e) ((st (fn (sym (list any)) any !e)) (op i64) (pg i64) (seq i64)
+                                 (name any) (root i64) (in-h any) (into any))
+    -> any !e
+    (g/dist-graph-capture! st op pg seq name root in-h into))
+  (def (dist-graph-capture-ptr! !e) ((st (fn (sym (list any)) any !e)) (op i64) (pg i64) (seq i64)
+                                     (red i64) (src any) (dst any) (n i64)
+                                     (dt i64)) -> any !e
+    (g/dist-graph-capture-ptr! st op pg seq red src dst n dt))
+  (def (dist-graph-pre-end! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (g/dist-graph-pre-end! st gid))
+  (def (dist-graph-end-verify! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (local any)) -> any !e
+    (g/dist-graph-end-verify! st gid local))
+  (def (dist-graph-run! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (repeat i64) (profile bool)
+                             (local any)) -> any !e
+    (g/dist-graph-run! st gid repeat profile local))
+  (def (dist-graph-wait! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (rep i64)) -> any !e
+    (g/dist-graph-wait! st gid rep))
+  (def (dist-graph-release! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (g/dist-graph-release! st gid))
+  (def (dist-graph-reset! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (g/dist-graph-reset! st gid))
+  (def (dist-graph-pending-refuses !e) ((st (fn (sym (list any)) any !e)) (verb str)) -> bool !e
+    (g/dist-graph-pending-refuses st verb))
+  (def (dist-graph-join-pending! !e) ((st (fn (sym (list any)) any !e)) (msg str)) -> any !e
+    (g/dist-graph-join-pending! st msg))
+  (def (dist-graph-abort-stuck! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (g/dist-graph-abort-stuck! st gid))
+  (def (dist-graph-run-refused !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (g/dist-graph-run-refused st gid))
+  (def (dist-graph-note-abort! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (g/dist-graph-note-abort! st gid))
+  (def (dist-graph-note-decl-fail! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (g/dist-graph-note-decl-fail! st))
+  (def (dist-graph-note-begin-fail! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (g/dist-graph-note-begin-fail! st pg))
+  (def (dist-graph-clear-pending! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (g/dist-graph-clear-pending! st))
+  (def (dist-graph-has !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> bool !e
+    (c/dist-graph-has st gid))
+  (def (dist-graph-req !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> i64 !e
+    (c/dist-graph-req st pg))
+  (def (dist-shm-sync-all! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (c/ok (sync-all-loop st 0 t)))
+  (def- (sync-all-loop !e) ((st (fn (sym (list any)) any !e)) (i i64) (good bool)) -> bool !e
+    (if (>= i 16) good
+      (let* ((c (c/rec st 'dma i))
+             (a (or (null c) (not (eq (get c 'state) 'ready))
+                    (and (not (= (c/num c 'owner) 0))
+                         (not (= (c/num c 'owner) (c/sf st 'id 0))))
+                    (dma/dma-sync-chan! st i)))
+             (b (cap/cap-sync! st i)))
+        (sync-all-loop st (+ i 1) (and good a b)))))
+  (def (dist-shm-group-closing! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (if (or (< pg 0) (>= pg 16))
+      (c/ok t)
+      (let ((a (dma/dma-free! st pg)) (b (cap/cap-free! st pg)))
+        (os/os-close! st pg)
+        (os/os-reap! st)
+        (c/ok (and (null (c/take-leaks! st)) (c/ok? a) b)))))
+  (def (dist-shm-cleanup-all! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (cleanup-loop st 0)
+    (os/os-cleanup! st)
+    (let ((xs (reverse (c/take-leaks! st))))
+      (if (null xs) (c/ok nil)
+        (c/err "ERR_CUDA" (cat "distributed cleanup left resources behind: "
+                             (str (car xs)))))))
+  (def- (cleanup-loop !e) ((st (fn (sym (list any)) any !e)) (i i64)) -> any !e
+    (if (>= i 16) nil
+      (progn (let ((c (c/rec st 'dma i)))
+               (if (and (not (null c))
+                        (or (not (eq (get c 'state) 'none))
+                            (p/dsh-flag (get c 'map))
+                            (p/dsh-flag (get c 'cp-map))))
+                 (dma/dma-free! st i) nil))
+             (cap/cap-free! st i)
+             (cleanup-loop st (+ i 1)))))
+  (def (shm-ring-init! !e) ((st (fn (sym (list any)) any !e)) (cap-req any)) -> any !e
+    (let ((s (c/sess st)))
+      (cond
+        ((get (c/sstate st) 'ring) (c/err "ERR_IO" "SHM ring already initialized"))
+        ((or (< (c/fd-of s 'dir-fd) 0) (null (get s 'session-dir))
+             (equal (get s 'session-dir) ""))
+         (c/err "ERR_IO" "session directory not initialized"))
+        (t (let* ((cap (p/dsh-shm-clamp-cap cap-req)) (total (+ 64 (* 2 cap)))
+                  (r (c/drv st 'shm-ring-create
+                          (map 'dir-fd (c/num s 'dir-fd) 'name "rpc.shm"
+                               'bytes total 'mode 384 'excl t 'nofollow t
+                               'lock t))))
+             (if (c/ok? r) (ring-init-body! st s cap total r)
+               (c/err "ERR_IO" (rterr-msg (cdr r)))))))))
+  (def- (ring-init-body! !e) ((st (fn (sym (list any)) any !e)) (s any) (cap i64) (total i64) (r any)) -> any !e
+    (let ((path (cat (get s 'session-dir) "/rpc.shm")))
+      (if (> (len path) 4095)
+        (progn (c/free! st 'shm-ring-abandon (cdr r))
+               (c/err "ERR_IO" "rpc.shm path exceeds PATH_MAX"))
+        (let ((h (c/drv st 'shm-ring-header
+                      (map 'base (get (cdr r) 'base)
+                           'magic 3552575203698295128 'version 2 'flags 2
+                           'req-off 64 'req-cap cap 'resp-off (+ 64 cap)
+                           'resp-cap cap))))
+          (if (not (c/ok? h))
+            (progn (c/free! st 'shm-ring-abandon (cdr r))
+                   (c/err "ERR_IO" "SHM header initialization failed"))
+            (progn (c/sub-put! st 'ring
+                     (c/merge (cdr r)
+                       (map 'path path 'size total 'req-off 64 'req-cap cap
+                            'resp-off (+ 64 cap) 'resp-cap cap 'last-seq 0
+                            'active nil 'detach nil)))
+                   (c/ok (cat "SHM " path " " (str total)))))))))
+  (def (shm-ring-cleanup! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (let ((r (get (c/sstate st) 'ring)))
+      (if (null r) (c/ok nil)
+        (progn (c/sub-put! st 'ring nil)
+               (let ((x (c/drv st 'shm-ring-close (ring-closed r))))
+                 (if (c/ok? x) (c/ok nil) (c/err "ERR_IO" (rterr-msg (cdr x)))))))))
+  (def- ring-closed ((r any)) -> any
+    (map 'ring r 'flag-closed 1 'seq-closed 2147483648 'wake-all t))
+  (def- ring-text ((msg str) (cap i64)) -> str
+    (if (> (len msg) cap) (sub msg 0 cap) msg))
+  (def- (ring-note! !e) ((st (fn (sym (list any)) any !e)) (resp str) (cap i64) (text bool)) -> str !e
+    (let* ((r (c/drv st 'cgraph-abort-capture (map)))
+           (aborted (c/yes? r)))
+      (if (c/ok? r) nil (c/poison! st))
+      (c/must! st 'cu-aux-force-join (map))
+      (if (not aborted) resp
+        (let* ((body (if (and text (> (len resp) 0)
+                              (= (byte resp (- (len resp) 1)) 10))
+                       (sub resp 0 (- (len resp) 1)) resp))
+               (out (cat body " (CUDA Graph capture aborted)"
+                         (if text "\n" ""))))
+          (if (> (len out) cap) resp out)))))
+  (def- (ring-upload! !e) ((st (fn (sym (list any)) any !e)) (req str) (cap i64)) -> str !e
+    (c/must! st 'ht-dense-invalidate (map))
+    (c/must! st 'bulk-stage-guard (map 'verb "SHM_BIN_UPLOAD"))
+    (if (c/sf st 'poisoned nil)
+      (ring-text "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n" cap)
+      (let ((q (p/dsh-shm-upload (sub req 0 (if (< (len req) 12)
+                                              (len req) 12)) (len req))))
+        (cond
+          ((not (c/ok? q))
+           (ring-text (nth (- -1 (cdr q))
+                        (list "ERR 0 0 ERR_PARSE binary upload header truncated\n"
+                              "ERR 0 0 ERR_INVALID_ARG unknown dtype code\n"
+                              "ERR 0 0 ERR_INVALID_ARG binary upload numel overflow\n"
+                              "ERR 0 0 ERR_INVALID_ARG binary upload byte size mismatch\n"))
+                      cap))
+          ((and (c/sf st 'is-cuda nil) (c/sf st 'capturing nil)
+                (not (p/dsh-flag (c/opt st 'cuda-upload-capturable
+                                      (map 'bytes (get (cdr q) 'bytes)) nil))))
+           (ring-text "ERR 0 0 ERR_CAPTURE upload too large to capture in a CUDA Graph (upload before CGRAPH_BEGIN)\n" cap))
+          (t (ring-upload-body! st req cap (cdr q)))))))
+  (def- (ring-upload-body! !e) ((st (fn (sym (list any)) any !e)) (req str) (cap i64) (q any)) -> str !e
+    (let ((a (c/drv st 'rt-tensor-alloc
+                  (map 'dtype (get q 'dtype) 'numel (get q 'numel)))))
+      (if (not (c/ok? a))
+        (ring-text (cat "ERR 0 0 "
+                        (if (c/sf st 'poisoned nil) "ERR_SESSION_POISONED" "ERR_OOM")
+                        " " (let ((m (rterr-msg (cdr a))))
+                              (if (equal m "") "allocation failed" m)) "\n") cap)
+        (let* ((t (get (cdr a) 'tensor)) (h (get (cdr a) 'handle))
+               (r (if (= (get q 'bytes) 0) (c/ok t)
+                    (if (tensorslot-is-cuda t)
+                      (c/drv st 'cuda-upload-bytes
+                           (map 'dev (tensorslot-dev-ptr t)
+                                'bytes (sub req 12 (len req))))
+                      (c/drv st 'host-copy
+                           (map 'dst (tensorslot-host-ptr t)
+                                'bytes (sub req 12 (len req))))))))
+          (if (c/ok? r) (ring-text (cat "OK " (str h) "\n") cap)
+            (progn (c/free! st 'rt-tensor-free (map 'handle h))
+                   (ring-text (if (c/sf st 'poisoned nil)
+                                "ERR 0 0 ERR_SESSION_POISONED cuMemcpyHtoD_v2 failed\n"
+                                "ERR 0 0 ERR_CUDA cuMemcpyHtoD_v2 failed\n")
+                              cap)))))))
+  (def- (ring-download! !e) ((st (fn (sym (list any)) any !e)) (req str) (cap i64)) -> str !e
+    (c/must! st 'bulk-stage-guard (map 'verb "SHM_BIN_DOWNLOAD"))
+    (let ((msg (cond ((c/sf st 'poisoned nil)
+                      "ERR_SESSION_POISONED session is poisoned")
+                     ((c/sf st 'capturing nil)
+                      "ERR_CAPTURE download is not allowed during CUDA Graph capture")
+                     ((not (= (len req) 12))
+                      "ERR_PARSE binary download expects 12-byte request")
+                     (t nil))))
+      (if msg (ring-bin-err msg cap) (ring-download-body! st req cap))))
+  (def- (ring-download-body! !e) ((st (fn (sym (list any)) any !e)) (req str) (cap i64)) -> str !e
+    (let* ((h (p/dsh-le req 4 8)) (tt (st 'rt-tensor-get (list h))))
+      (cond
+        ((null tt) (ring-bin-err "ERR_STALE_HANDLE stale handle" cap))
+        ((and (tensorslot-is-cuda tt) (not (c/must! st 'cu-sync (map))))
+         (ring-bin-err "ERR_SESSION_POISONED cuStreamSynchronize before download failed" cap))
+        ((or (< cap 12) (> (tensorslot-nbytes tt) (- cap 12)))
+         (ring-bin-err "ERR_TOO_LARGE tensor exceeds SHM response buffer capacity" cap))
+        (t (let ((r (if (= (tensorslot-nbytes tt) 0) (c/ok "")
+                      (c/drv st 'tensor-read-bytes (map 'tensor tt 'handle h)))))
+             (cond
+               ((and (c/ok? r) (= (len (cdr r)) (tensorslot-nbytes tt)))
+                (cat (p/dsh-bytes-le 0 4)
+                     (p/dsh-bytes-le (tensorslot-nbytes tt) 8) (cdr r)))
+               ((tensorslot-is-cuda tt)
+                (ring-bin-err "ERR_CUDA cuMemcpyDtoH_v2 failed" cap))
+               (t (ring-bin-err "ERR_IO binary download mmap I/O error (SIGBUS: backing file truncated)" cap))))))))
+  (def- ring-bin-err ((msg str) (cap i64)) -> str
+    (if (= cap 0) ""
+      (cat (p/dsh-bytes-le 255 1)
+           (sub msg 0 (if (> (len msg) (- cap 1)) (- cap 1) (len msg))))))
+  (def (shm-ring-serve-step! !e) ((st (fn (sym (list any)) any !e)) (req str) (line-fn (fn (str) any !e))) -> any !e
+    (let* ((ring (get (c/sstate st) 'ring)) (cap (c/num ring 'resp-cap)))
+      (cond
+        ((null ring) (c/err "ERR_IO" "SHM ring not initialized"))
+        ((> (len req) (c/num ring 'req-cap))
+         (c/ok (map 'resp (ring-note! st (ring-text
+                          "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\n" cap)
+                          cap t) 'continue t)))
+        ((and (> (len req) 0) (= (byte req 0) 1))
+         (let ((r (ring-upload! st req cap)))
+           (c/ok (map 'resp (if (string-eq-at r 0 "ERR ")
+                            (ring-note! st r cap t) r) 'continue t))))
+        ((and (> (len req) 0) (= (byte req 0) 2))
+         (let ((r (ring-download! st req cap)))
+           (c/ok (map 'resp (if (and (> (len r) 0) (= (byte r 0) 255))
+                            (ring-note! st r cap nil) r) 'continue t))))
+        ((and (> (len req) 0) (= (byte req 0) 3))
+         (ring-bulk! st req line-fn cap))
+        (t (ring-line! st req line-fn cap nil)))))
+  (def- err-frame ((e any)) -> str
+    (let ((msg (rterr-msg e)))
+      (if (string-eq-at msg 0 "ERR ") msg
+        (cat "ERR 0 0 " (rterr-code e) " " msg "\n"))))
+  (def- (ring-bulk! !e) ((st (fn (sym (list any)) any !e)) (req str) (line-fn (fn (str) any !e)) (cap i64)) -> any !e
+    (let ((q (p/dsh-shm-bulk (sub req 0 (if (< (len req) 12)
+                                          (len req) 12)) (len req))))
+      (if (not (c/ok? q))
+        (progn (c/must! st 'bulk-stage-guard (map 'verb "SHM_BIN_BULK_INTO"))
+               (c/ok (map 'resp (ring-note! st (ring-text
+                                (if (= (cdr q) -2)
+                                  "ERR 0 0 ERR_PARSE empty binary bulk frame\n"
+                                  "ERR 0 0 ERR_PARSE invalid binary bulk header\n")
+                                cap) cap t) 'continue t)))
+        (let* ((b (cdr q))
+               (r (if (get b 'only-chain)
+                    (if (c/must! st 'bulk-stage-guard
+                               (map 'verb "SHM_BIN_BULK_INTO")) (c/ok "")
+                      (c/err "ERR_SESSION_POISONED"
+                        (ring-text "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n" cap)))
+                    (c/drv st 'bulk-shm-into
+                         (map 'frame (sub req 12 (+ 12 (get b 'flen)))
+                              'cap cap)))))
+          (cond ((not (c/ok? r))
+                 (c/ok (map 'resp (ring-note! st (ring-text (err-frame (cdr r)) cap)
+                                            cap t)
+                          'continue t)))
+                ((not (get b 'chain)) (c/ok (map 'resp (cdr r) 'continue t)))
+                (t (ring-line! st (sub req (+ 12 (get b 'flen)) (len req))
+                               line-fn cap (get b 'append-out))))))))
+  (def- (ring-line! !e) ((st (fn (sym (list any)) any !e)) (req str) (line-fn (fn (str) any !e)) (cap i64)
+                         (append-out bool)) -> any !e
+    (c/side! st 'bulk-prefetch-arm (map 'on append-out))
+    (let ((q (p/dsh-shm-text req)))
+      (if (not (c/ok? q))
+        (progn (c/side! st 'bulk-prefetch-arm (map 'on nil))
+               (c/ok (map 'resp (ring-note! st (ring-text
+                                (cond ((= (cdr q) -1)
+                                       "ERR 0 0 ERR_PARSE NUL byte not allowed\n")
+                                      ((= (cdr q) -2)
+                                       "ERR 0 0 ERR_PARSE CR not allowed\n")
+                                      (t "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
+                                cap) cap t) 'continue t)))
+        (let ((r (line-fn (cdr q))))
+          (c/side! st 'bulk-prefetch-arm (map 'on nil))
+          (cond
+            ((get r 'overflow)
+             (c/ok (map 'resp (ring-note! st (ring-text
+                              "ERR 0 0 ERR_INTERNAL response exceeds shm_resp_cap\n"
+                              cap) cap t) 'continue (get r 'continue))))
+            ((and append-out (get r 'continue))
+             (c/ok (map 'resp (c/opt st 'bulk-shm-append-output
+                                 (map 'resp (get r 'resp) 'cap cap)
+                                 (get r 'resp))
+                      'continue t 'detach (get r 'detach))))
+            (t (c/ok r)))))))
+  (def (shm-ring-serve-loop! !e) ((st (fn (sym (list any)) any !e)) (cli-fd i64) (line-fn (fn (str) any !e))) -> any !e
+    (let ((ring (get (c/sstate st) 'ring)))
+      (if (null ring) (c/err "ERR_IO" "SHM ring not initialized")
+        (progn (c/sub-put! st 'ring (c/merge ring (map 'active t 'detach nil)))
+               (ring-loop! st cli-fd line-fn)))))
+  (def- (ring-loop! !e) ((st (fn (sym (list any)) any !e)) (cli-fd i64) (line-fn (fn (str) any !e))) -> any !e
+    (let* ((ring (get (c/sstate st) 'ring))
+           (w (c/drv st 'shm-ring-wait
+                   (map 'ring ring 'cli-fd cli-fd 'spin-iters 8000
+                        'spin-ns 4000000 'slice-ms 50))))
+      (cond
+        ((not (c/ok? w)) (ring-lost! st "wait" (cdr w)))
+        ((not (c/yes? w)) (ring-done! st nil))
+        (t
+         (let* ((q (cdr w))
+                (r (shm-ring-serve-step! st (get q 'req) line-fn))
+                (body (if (c/ok? r) (cdr r) (map 'resp "" 'continue nil))))
+           (c/sub-put! st 'ring (put (get (c/sstate st) 'ring) 'last-seq (get q 'seq)))
+           (let ((sent (c/drv st 'shm-ring-publish
+                            (map 'ring (get (c/sstate st) 'ring) 'seq (get q 'seq)
+                                 'resp (get body 'resp) 'seq-mask 2147483647))))
+             (cond ((not (c/ok? sent)) (ring-lost! st "response" (cdr sent)))
+                   ((not (c/ok? r)) (ring-lost! st "request" (cdr r)))
+                   ((not (get body 'continue)) (ring-stop! st))
+                   ((or (get body 'detach) (get (get (c/sstate st) 'ring) 'detach))
+                    (ring-done! st t))
+                   (t (ring-loop! st cli-fd line-fn)))))))))
+  (def- (ring-stop! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (let ((r (c/drv st 'shm-ring-mark-closed (ring-closed (get (c/sstate st) 'ring)))))
+      (if (c/ok? r) (ring-done! st nil)
+        (progn (shm-ring-cleanup! st)
+               (c/err "ERR_IO" (cat "SHM ring close failed: " (rterr-msg (cdr r))))))))
+  (def- (ring-lost! !e) ((st (fn (sym (list any)) any !e)) (what str) (e any)) -> any !e
+    (ring-stop! st)
+    (c/err "ERR_IO" (cat "SHM ring " what " failed: " (rterr-msg e))))
+  (def- (ring-done! !e) ((st (fn (sym (list any)) any !e)) (keep bool)) -> any !e
+    (let ((r (get (c/sstate st) 'ring)))
+      (if (null r) nil (c/sub-put! st 'ring (put r 'active nil)))
+      (c/ok keep)))
+  (def- (ffi-status !e) ((st (fn (sym (list any)) any !e)) (code str)) -> i64 !e
+    (cond ((or (c/sf st 'poisoned nil) (equal code "ERR_SESSION_POISONED")) -10)
+          ((or (equal code "ERR_INVALID_ARG") (equal code "ERR_SHAPE")) -1)
+          ((equal code "ERR_OOM") -6)
+          ((equal code "ERR_STALE_HANDLE") -7)
+          ((or (equal code "ERR_DTYPE") (equal code "ERR_BAD_DTYPE")) -8)
+          ((or (equal code "ERR_UNSUPPORTED") (equal code "ERR_CAPTURE")
+               (equal code "ERR_NO_CUDA")) -9)
+          ((or (equal code "ERR_CUDA") (equal code "ERR_DIST_NCCL")) -11)
+          (t -5)))
+  (def- ffi-err ((status i64) (msg str)) -> any
+    (cons 'err (map 'status status 'msg msg)))
+  (def- (ffi-fail !e) ((st (fn (sym (list any)) any !e)) (r any) (default str)) -> any !e
+    (let ((code (rterr-code (cdr r))))
+      (ffi-err (ffi-status st code)
+               (cat (if (equal code "") default code) " " (rterr-msg (cdr r))))))
+  (def- (ffi-capture !e) ((st (fn (sym (list any)) any !e)) (op str)) -> any !e
+    (let* ((r (c/drv st 'cuda-capture-state (map)))
+           (q (if (c/ok? r) (cdr r) -1)))
+      (cond ((> q 0)
+             (ffi-err -9 (cat "ERR_CAPTURE " op
+                              " is not allowed during CUDA Graph capture")))
+            ((< q 0) (c/poison! st)
+             (ffi-err -10 (cat "ERR_SESSION_POISONED CUDA stream fault before " op)))
+            (t (c/ok 0)))))
+  (def- (tensor-flags !e) ((st (fn (sym (list any)) any !e)) (h any)) -> any !e
+    (c/opt st 'tensor-flags (map 'handle h) (map 'unknown t)))
+  (def- (ffi-slots !e) ((st (fn (sym (list any)) any !e)) (in-h any) (out-h any) (same bool)) -> any !e
+    (let ((a (st 'rt-tensor-get (list in-h)))
+          (b (st 'rt-tensor-get (list out-h))))
+      (if (or (null a) (null b))
+        (ffi-err -7 "ERR_STALE_HANDLE stale tensor handle in alltoall")
+        (let ((fa (tensor-flags st in-h)) (fb (tensor-flags st out-h)))
+          (cond
+            ((or (get fa 'unknown) (get fb 'unknown))
+             (ffi-err -5 "ERR_INTERNAL alltoall tensor flags are unknown"))
+            ((or (foreign-backing fa) (foreign-backing fb)
+                 (p/dsh-flag (get fb 'readonly)))
+             (ffi-err -1 "ERR_INVALID_ARG alltoall rejects mmap, kv_pool, or Metal tensors"))
+            ((or (not (eq (tensorslot-is-cuda a) (c/sf st 'is-cuda nil)))
+                 (not (eq (tensorslot-is-cuda b) (c/sf st 'is-cuda nil))))
+             (ffi-err -1 "ERR_INVALID_ARG alltoall backend mismatch"))
+            ((not (= (tensorslot-dtype a) (tensorslot-dtype b)))
+             (ffi-err -8 "ERR_DTYPE alltoall input/output dtype mismatch"))
+            (t (ffi-slots-body a b fa fb in-h out-h same)))))))
+  (def- foreign-backing ((f any)) -> bool
+    (or (p/dsh-flag (get f 'mmap)) (p/dsh-flag (get f 'kv-pool))
+        (p/dsh-flag (get f 'metal))))
+  (def- slot-addr ((x any)) -> any
+    (if (tensorslot-is-cuda x) (tensorslot-dev-ptr x) (tensorslot-host-ptr x)))
+  (def- backing-fault ((x any) (f any)) -> any
+    (let* ((eb (p/dsh-dtype-size (tensorslot-dtype x))) (n (tensorslot-numel x))
+           (nb (tensorslot-nbytes x)) (cap (get f 'alloc-bytes)))
+      (cond
+        ((or (= eb 0) (< n 0) (not (= nb (* n eb))) (not (c/slot-addr-ok x))
+             (and (not (p/dsh-flag (get f 'external))) (not (null cap))
+                  (> nb cap))) "has malformed tensor backing")
+        ((or (= nb 0) (and (not (= (slot-addr x) 0))
+                           (= (mod (slot-addr x) eb) 0))) nil)
+        ((tensorslot-is-cuda x) "misaligned or null CUDA buffer")
+        (t "misaligned or null host buffer"))))
+  (def- ffi-slots-body ((a any) (b any) (fa any) (fb any) (in-h any)
+                        (out-h any) (same bool)) -> any
+    (let ((ba (backing-fault a fa)) (bb (backing-fault b fb)))
+      (cond
+        ((not (null ba)) (ffi-err -1 (cat "ERR_INVALID_ARG alltoall in " ba)))
+        ((not (null bb)) (ffi-err -1 (cat "ERR_INVALID_ARG alltoall out " bb)))
+        ((and same (not (= (tensorslot-numel a) (tensorslot-numel b))))
+         (ffi-err -1 (cat "ERR_SHAPE alltoall input/output numel mismatch ("
+                          (str (tensorslot-numel a)) " vs "
+                          (str (tensorslot-numel b)) ")")))
+        ((and (= in-h out-h)
+              (or (> (tensorslot-numel a) 0) (> (tensorslot-numel b) 0)))
+         (ffi-err -1 "ERR_INVALID_ARG alltoall requires distinct in_h and out_h"))
+        ((overlap a b)
+         (ffi-err -1 (if (tensorslot-is-cuda a)
+                       "ERR_INVALID_ARG alltoall overlapping CUDA byte ranges"
+                       "ERR_INVALID_ARG alltoall overlapping host buffers")))
+        (t (c/ok (map 'in a 'out b))))))
+  (def- overlap ((a any) (b any)) -> bool
+    (let ((ap (slot-addr a)) (bp (slot-addr b)))
+      (and (> (tensorslot-nbytes a) 0) (> (tensorslot-nbytes b) 0)
+           (< ap (+ bp (tensorslot-nbytes b)))
+           (< bp (+ ap (tensorslot-nbytes a))))))
+  (def- (ffi-local-copy! !e) ((st (fn (sym (list any)) any !e)) (a any) (b any) (out-h any)) -> any !e
+    (cond
+      ((= (tensorslot-nbytes a) 0) (c/ok 0))
+      ((c/sf st 'is-cuda nil)
+       (let ((r (c/drv st 'cu-memcpy-dtod
+                     (map 'dst (tensorslot-dev-ptr b)
+                          'src (tensorslot-dev-ptr a)
+                          'n (tensorslot-nbytes a)
+                          'stream (c/sf st 'stream 0)))))
+         (cond
+           ((c/ok? r) (if (c/must! st 'ht-dense-invalidate (map)) (c/ok 0) (ffi-stale)))
+           ((equal (rterr-code (cdr r)) "ERR_NO_CUDA")
+            (ffi-err -9 "ERR_NO_CUDA local CUDA alltoall requires cuMemcpyDtoDAsync_v2"))
+           (t (ffi-err (if (c/sf st 'poisoned nil) -10 -11)
+                       (cat "ERR_CUDA local alltoall D2D copy failed ("
+                            (rterr-msg (cdr r)) ")"))))))
+      (t (let ((r (c/drv st 'host-memcpy (map 'dst (tensorslot-host-ptr b)
+                                            'src (tensorslot-host-ptr a)
+                                            'n (tensorslot-nbytes a)))))
+           (if (not (c/ok? r)) (ffi-fail st r "ERR_INTERNAL")
+             (let* ((fl (tensor-flags st out-h))
+                    (a1 (c/must! st 'ht-dense-invalidate (map)))
+                    ;; Unknown flags drop every pack, as for external memory.
+                    (b1 (c/must! st 'wpack-invalidate
+                          (map 'handle out-h 'ptr (tensorslot-host-ptr b)
+                               'external (or (p/dsh-flag (get fl 'unknown))
+                                             (p/dsh-flag (get fl 'external)))))))
+               (if (and a1 b1) (c/ok 0) (ffi-stale))))))))
+  (def- ffi-stale () -> any
+    (ffi-err -10 "ERR_SESSION_POISONED alltoall cache invalidation failed"))
+  (def- (ffi-a2a! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (in-h any) (out-h any) (is-v bool)
+                       (w i64) (send any) (recv any) (ev i64) (flags i64)) -> any !e
+    (let ((op (if is-v "alltoallv" "alltoall")))
+      (cond
+        ((not (= (fxand flags -4) 0))
+         (ffi-err -1 (cat "ERR_INVALID_ARG unknown " op " flags 0x"
+                          (hex (fxand flags 4294967295)))))
+        ((or (< ev 0) (>= ev 8))
+         (ffi-err -1 (cat "ERR_INVALID_ARG ev_slot " (str ev)
+                          " out of range [0, 8)")))
+        ((and is-v (or (<= w 0) (> w 256) (not (= (len send) w))
+                       (not (= (len recv) w))))
+         (ffi-err -1 (cat "ERR_INVALID_ARG invalid world_size=" (str w)
+                          " or NULL split arrays")))
+        (t (ffi-enter! st op pg in-h out-h is-v w send recv ev flags)))))
+  (def- hex ((n i64)) -> str
+    (if (< n 16) (sub "0123456789abcdef" n (+ n 1))
+      (cat (hex (/ n 16)) (hex (fxmod n 16)))))
+  (def- (ffi-enter! !e) ((st (fn (sym (list any)) any !e)) (op str) (pg i64) (in-h any) (out-h any)
+                         (is-v bool) (w i64) (send any) (recv any) (ev i64)
+                         (flags i64)) -> any !e
+    (if (c/sf st 'poisoned nil)
+      (ffi-err -10 "ERR_SESSION_POISONED session is poisoned")
+      (let ((c (ffi-capture st op)))
+        (cond
+          ((not (c/ok? c)) c)
+          ((and (c/sf st 'is-cuda nil)
+                (not (c/ok? (c/drv st 'ffi-join-async (map)))))
+           (ffi-err -10 (cat "ERR_SESSION_POISONED async plan join failed before " op)))
+          (t (let ((q (ffi-slots st in-h out-h (not is-v))))
+               (if (c/ok? q)
+                 (ffi-route! st op pg in-h out-h is-v w send recv ev flags (cdr q))
+                 q)))))))
+  (def- (ffi-route! !e) ((st (fn (sym (list any)) any !e)) (op str) (pg i64) (in-h any) (out-h any)
+                         (is-v bool) (w i64) (send any) (recv any) (ev i64)
+                         (flags i64) (q any)) -> any !e
+    (let ((a (get q 'in)) (b (get q 'out))
+          (wire (not (= (fxand flags 2) 0))))
+      (cond
+        ((= pg -1)
+         (cond
+           ((and is-v (not (= w 1)))
+            (ffi-err -1 (cat "ERR_INVALID_ARG RT_FFI_PG_LOCAL requires world_size == 1 (got "
+                             (str w) ")")))
+           ((and is-v (not (local-splits-ok send recv a b)))
+            (ffi-err -1 (cat "ERR_SHAPE local alltoallv split mismatch (send="
+                             (str (car send)) " recv=" (str (car recv))
+                             " in=" (str (tensorslot-numel a))
+                             " out=" (str (tensorslot-numel b)) ")")))
+           (wire (ffi-err -9 "ERR_UNSUPPORTED WIRE_BF16 requires an active CUDA NCCL process group"))
+           (t (ffi-local-copy! st a b out-h))))
+        (t (let ((g (c/group st pg)))
+             (if (c/ok? g)
+               (ffi-group! st op (cdr g) in-h out-h is-v w send recv ev flags q)
+               (ffi-fail st g "ERR_INVALID_ARG")))))))
+  (def- local-splits-ok ((send any) (recv any) (a any) (b any)) -> bool
+    (p/dsh-local-split-ok send recv (tensorslot-numel a) (tensorslot-numel b)))
+  (def- (ffi-group! !e) ((st (fn (sym (list any)) any !e)) (op str) (g any) (in-h any) (out-h any)
+                         (is-v bool) (w i64) (send any) (recv any) (ev i64)
+                         (flags i64) (q any)) -> any !e
+    (let ((a (get q 'in)) (b (get q 'out))
+          (wire (not (= (fxand flags 2) 0))))
+      (cond
+        ((get g 'is-nccl)
+         (let ((bad (if (and is-v (c/sf st 'is-cuda nil))
+                      (p/dsh-split-status (get g 'w) w (get g 'rank) send recv
+                                          (tensorslot-numel a)
+                                          (tensorslot-numel b))
+                      0)))
+           (if (= bad 0)
+             (ffi-nccl! st g in-h out-h is-v w send recv ev flags)
+             (ffi-err -1 (split-text bad)))))
+        (wire (ffi-err -9 "ERR_UNSUPPORTED WIRE_BF16 requires a CUDA NCCL process group"))
+        (is-v
+         (cond ((not (= (get g 'w) w))
+                (ffi-err -1 (cat "ERR_INVALID_ARG world_size=" (str w)
+                                 " != pg world=" (str (get g 'w)))))
+               ((= (get g 'w) 1)
+                (if (local-splits-ok send recv a b) (ffi-local-copy! st a b out-h)
+                  (ffi-err -1 "ERR_SHAPE single-rank alltoallv split mismatch")))
+               (t (ffi-unsupported op))))
+        ((or (<= (get g 'w) 0)
+             (not (= (fxmod (tensorslot-numel a) (get g 'w)) 0)))
+         (ffi-err -1 (cat "ERR_SHAPE numel " (str (tensorslot-numel a))
+                          " not divisible by world " (str (get g 'w)))))
+        ((= (get g 'w) 1) (ffi-local-copy! st a b out-h))
+        (t (ffi-unsupported op)))))
+  (def- split-text ((rc i64)) -> str
+    (if (= rc -20)
+      "ERR_INVALID_ARG DIST_ALLTOALLV_ASYNC invalid world_size or NULL splits"
+      (cat (if (= rc -24) "ERR_SHAPE" "ERR_INVALID_ARG")
+           " DIST_ALLTOALLV_ASYNC validation failed (" (str rc) ")")))
+  (def- (ffi-nccl! !e) ((st (fn (sym (list any)) any !e)) (g any) (in-h any) (out-h any) (is-v bool)
+                        (w i64) (send any) (recv any) (ev i64) (flags i64)) -> any !e
+    (let ((pg (get g 'pg-id)))
+      (if (not (c/sf st 'is-cuda nil))
+        (ffi-err -9 "ERR_UNSUPPORTED NCCL process group requires CUDA session")
+        (let ((r (c/drv st (if is-v 'nccl-comm-alltoallv 'nccl-comm-alltoall)
+                      (map 'pg pg 'in in-h 'out out-h 'w w 'send send
+                           'recv recv 'wire-bf16 (not (= (fxand flags 2) 0))
+                           'ev ev))))
+          (if (not (c/ok? r)) (ffi-fail st r "ERR_DIST_NCCL")
+            (let* ((fresh (c/must! st 'ht-dense-invalidate (map)))
+                   (w1 (if (= (fxand flags 1) 0)
+                         (c/drv st 'nccl-comm-wait (map 'pg pg 'ev ev)) (c/ok t))))
+              (cond
+                ((not (c/ok? w1))
+                 (c/must! st 'nccl-comm-abort-drain (map 'pg pg))
+                 (ffi-fail st w1 "ERR_CUDA"))
+                (fresh (c/ok 0))
+                (t (ffi-stale)))))))))
+  (def- ffi-unsupported ((op str)) -> any
+    (ffi-err -9 (cat "ERR_UNSUPPORTED multi-rank " op
+                     " FFI requires a CUDA NCCL process group")))
+  (def (ffi-nccl-alltoall! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (in-h any) (out-h any)
+                                (ev i64) (flags i64)) -> any !e
+    (ffi-a2a! st pg in-h out-h nil 0 nil nil ev flags))
+  (def (ffi-nccl-alltoallv! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (in-h any) (out-h any)
+                                 (w i64) (send any) (recv any) (ev i64)
+                                 (flags i64)) -> any !e
+    (ffi-a2a! st pg in-h out-h t w send recv ev flags))
+  (def- (ffi-comm! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (wait bool) (ev i64)) -> any !e
+    (cond
+      ((and wait (or (< ev 0) (>= ev 8)))
+       (ffi-err -1 (cat "ERR_INVALID_ARG ev_slot " (str ev)
+                        " out of range [0, 8)")))
+      ((c/sf st 'poisoned nil)
+       (ffi-err -10 "ERR_SESSION_POISONED session is poisoned"))
+      (t (let ((c (ffi-capture st (if wait "nccl_comm_wait" "nccl_comm_sync"))))
+           (cond ((not (c/ok? c)) c)
+                 ((= pg -1) (c/ok 0))
+                 (t (ffi-comm-body! st pg wait ev)))))))
+  (def- (ffi-comm-body! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (wait bool) (ev i64)) -> any !e
+    (let ((g (c/group st pg)))
+      (cond
+        ((not (c/ok? g)) (ffi-fail st g "ERR_INVALID_ARG"))
+        ((not (get (cdr g) 'is-nccl)) (c/ok 0))
+        ((not (c/sf st 'is-cuda nil))
+         (ffi-err -9 "ERR_UNSUPPORTED NCCL process group requires CUDA session"))
+        (t (let ((r (c/drv st (if wait 'nccl-comm-wait 'nccl-comm-sync)
+                         (map 'pg pg 'ev ev))))
+             (if (c/ok? r) (c/ok 0) (ffi-fail st r "ERR_CUDA")))))))
+  (def (ffi-nccl-comm-wait! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (ev i64)) -> any !e
+    (ffi-comm! st pg t ev))
+  (def (ffi-nccl-comm-sync! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (ffi-comm! st pg nil 0))
+  ;; The five wire verbs this module owns. The SHM DMA/CP verbs belong to
+  ;; dist_shm_dma, the DIST_GRAPH verbs to dist_graph/dg_wire and
+  ;; SHM_ENTER to the ring verbs; answering a verb we do not own would
+  ;; duplicate it, so any other verb answers nil here.
+  (def dist-shm-verb-names () -> (list str)
+    '("DIST_TS_CAP" "DIST_TWOSHOT" "DIST_ONESHOT" "SHM_INIT" "SHM_DETACH"))
+  (def dist-shm-oneshot-verb-names () -> (list str) (dist-shm-verb-names))
+  (def dist-shm-verb-owner ((verb str)) -> (? sym)
+    (if (member verb (dist-shm-verb-names)) 'shm nil))
+  (def dist-shm-register-tags! ((reg (map str any))) -> (map str any)
+    (add-tags reg (dist-shm-verb-names)))
+  (def- add-tags ((reg (map str any)) (names (list str))) -> (map str any)
+    (cond
+      ((null names) reg)
+      ((has reg (car names))
+       (error (cat "verb registered twice: " (car names))))
+      (t (add-tags (put reg (car names) 'shm) (cdr names)))))
+  (def- member ((x str) (xs (list str))) -> bool
+    (and (not (null xs)) (or (equal x (car xs)) (member x (cdr xs)))))
+  (def- arg ((args (list str)) (i i64)) -> any
+    (if (< i (len args)) (nth i args) nil))
+  (def (dist-shm-oneshot-try-dispatch !e) ((st (fn (sym (list any)) any !e)) (verb str)
+                                           (args (list str))) -> any !e
+    (cond
+      ((null (dist-shm-verb-owner verb)) nil)
+      ((and (c/sf st 'inproc nil) (string-eq-at verb 0 "SHM_"))
+       (c/err "ERR_UNSUPPORTED" "SHM transport verbs are not available in-process"))
+      ((c/sf st 'poisoned nil)
+       (c/err "ERR_SESSION_POISONED" "session is poisoned"))
+      (t (wire-reply (run-verb! st verb args) (c/sf st 'poisoned nil)))))
+  (def- (run-verb! !e) ((st (fn (sym (list any)) any !e)) (verb str) (args (list str))) -> any !e
+    (cond
+      ((or (equal verb "DIST_TS_CAP") (equal verb "DIST_TWOSHOT")
+           (equal verb "DIST_ONESHOT")) (os-verb! st verb args))
+      ((equal verb "SHM_INIT") (shm-init-verb! st args))
+      ((equal verb "SHM_DETACH") (shm-detach-verb! st args))
+      (t nil)))
+  (def- wire-reply ((r any) (poisoned bool)) -> any
+    (cond
+      ((and poisoned (c/ok? r))
+       (c/err "ERR_SESSION_POISONED"
+            "CUDA stream synchronization failed; session poisoned"))
+      (poisoned (c/err "ERR_SESSION_POISONED" (rterr-msg (cdr r))))
+      ((and (not (c/ok? r)) (equal (rterr-code (cdr r)) ""))
+       (c/err "ERR_INTERNAL" (rterr-msg (cdr r))))
+      (t r)))
+  (def- (shm-init-verb! !e) ((st (fn (sym (list any)) any !e)) (args (list str))) -> any !e
+    (let* ((ring (get (c/sstate st) 'ring))
+           (v (cond ((= (len args) 0) 4194304)
+                    ((= (len args) 1) (p/dsh-parse-u64 (car args)))
+                    (t nil))))
+      (cond ((and (not (null ring)) (get ring 'active))
+             (c/err "ERR_INVALID_ARG"
+                  "SHM_INIT cannot be called while SHM is active"))
+            ((null v) (c/err "ERR_PARSE" "SHM_INIT expects optional cap_bytes"))
+            (t (shm-ring-init! st v)))))
+  (def- (shm-detach-verb! !e) ((st (fn (sym (list any)) any !e)) (args (list str))) -> any !e
+    (cond ((not (= (len args) 0)) (c/err "ERR_PARSE" "SHM_DETACH takes no args"))
+          ((not (and (get (c/sstate st) 'ring) (get (get (c/sstate st) 'ring) 'active)))
+           (c/err "ERR_INVALID_ARG" "SHM_DETACH requires active SHM session"))
+          (t (c/sub-put! st 'ring (put (get (c/sstate st) 'ring) 'detach t))
+             (c/ok "SHM_DETACHED"))))
+  (def- (os-verb! !e) ((st (fn (sym (list any)) any !e)) (verb str) (args (list str))) -> any !e
+    (cond
+      ((equal verb "DIST_TS_CAP")
+       (let ((v (and (= (len args) 1) (p/dsh-parse-bound (car args) 0 32))))
+         (if (null v) (c/err "ERR_PARSE" "DIST_TS_CAP expects cap in 0..32")
+           (let ((r (c/drv st 'set-ts-cap (map 'cap v))))
+             (if (c/ok? r) (c/ok (str v)) r)))))
+      ((equal verb "DIST_TWOSHOT") (os-set! st verb args t))
+      ((equal verb "DIST_ONESHOT") (os-set! st verb args nil))
+      (t nil)))
+  (def- (os-set! !e) ((st (fn (sym (list any)) any !e)) (verb str) (args (list str)) (two bool)) -> any !e
+    (let* ((want (if two "DIST_TWOSHOT expects pg bytes|-1"
+                   "DIST_ONESHOT expects pg bytes|-1 [auto|host|p2p|multimem]"))
+           (pg (and (arg args 0) (p/dsh-i32 (arg args 0))))
+           (v (and (arg args 1)
+                   (p/dsh-parse-bound (arg args 1) -1
+                                      (if two 1048577 9223372036854775807))))
+           (mask (if (= (len args) 3) (p/dsh-os-mask (arg args 2)) 7)))
+      (if (or (null pg)
+            (null v)
+            (and two (not (= (len args) 2)))
+            (and (not two) (not (= (len args) 2)) (not (= (len args) 3)))
+            (and (not two) (= (len args) 3) (= mask 0)))
+        (c/err "ERR_PARSE" want)
+        (let ((g (c/group-live st pg)))
+          (if (null g)
+            (c/err "ERR_INVALID_ARG" (cat "invalid or inactive pg_id " (str pg)))
+            (progn
+              (if two
+                (progn (os/os-resolve! st)
+                       (c/sub-put! st 'ts-req
+                         (put (get (c/sstate st) 'ts-req) pg
+                              (map 'bytes v 'gen (+ (c/num g 'close-gen) 1)))))
+                (c/sub-put! st 'req
+                  (put (get (c/sstate st) 'req) pg
+                       (map 'bytes v 'mask (if (= (len args) 3) mask -1)
+                            'gen (+ (c/num g 'close-gen) 1)))))
+              (let ((info (os/dist-oneshot-pg-info st pg)))
+                (c/ok (if (and (> (len info) 0) (= (byte info 0) 32))
+                      (sub info 1 (len info)) info)))))))))
+
+  ;; Typed engine entries for verbs owned by sibling modules. The verbs
+  ;; SHM_DMA_AG_RS_AR_ASYNC, SHM_DMA_SYNC and the SHM_CP verbs belong to
+  ;; dist_shm_dma, DIST_GRAPH_DRAIN/MARKS/ENABLE to dist_graph/dg_wire
+  ;; and SHM_ENTER to the ring verbs, so this module no longer dispatches
+  ;; them. These typed entries keep the engine testable without wire
+  ;; ownership; the owning module dispatches the same engine via its own
+  ;; verbs when linked.
+
+  ;; Mark stride of one group for dense and sparse replays.
+  (def (dist-graph-set-marks! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (stride i64)) -> any !e
+    (if (null (c/group-live st pg))
+      (c/err "ERR_INVALID_ARG" (cat "invalid or inactive pg_id " (str pg)))
+      (progn (c/sub-put! st 'marks
+               (put (get (c/sstate st) 'marks) pg
+                    (map 'stride stride
+                         'gen (c/num (c/group-live st pg) 'close-gen))))
+        (c/ok (cat "mark_stride=" (str (g/dg-mark-stride st pg)))))))
+
+  ;; Wait for an aborted replay drain to finish, as on DIST_GRAPH_DRAIN.
+  (def (dist-graph-drain! !e) ((st (fn (sym (list any)) any !e)) (ms i64)) -> any !e
+    (let ((r (c/drv st 'dg-drain-wait (map 'wait-ms ms))))
+      (if (not (c/ok? r))
+        (progn (c/poison! st)
+               (c/err "ERR_SESSION_POISONED"
+                      "an aborted CUDA Graph replay did not drain within its bound: session poisoned"))
+        (let ((dw (cdr r)))
+          (if (or (< dw 0) (c/sf st 'poisoned nil))
+            (c/err "ERR_SESSION_POISONED"
+                   "an aborted CUDA Graph replay did not drain within its bound: session poisoned")
+            (c/ok (cat "draining=" (if (> dw 0) "0" "1"))))))))
+
+  ;; Store the graph opt-in request of one group and report the result.
+  (def (dist-graph-set-enable! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (v i64)) -> any !e
+    (if (null (c/group-live st pg))
+      (c/err "ERR_INVALID_ARG" (cat "invalid or inactive pg_id " (str pg)))
+      (let ((want (if (= v 0) -1 1)) (r (c/drv st 'set-graph-req (map 'pg pg 'req (if (= v 0) -1 1)))))
+        (if (c/ok? r)
+          (let* ((g (c/group-live st pg)) (d (c/dg-resolve! st))
+                 (req (p/dsh-graph-req (get g 'is-nccl) (get d 'marks) want
+                                       (get d 'env))))
+            (c/ok (cat "graph_req=" (str req) " graph_ok="
+                       (str (if (<= (get g 'w) 1) req (c/num g 'fx-graph-ok))))))
+          r))))
+
+  ;; Enter the SHM ring session, as on SHM_ENTER.
+  (def (dist-shm-ring-enter! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (cond ((or (null (get (c/sstate st) 'ring))
+               (get (get (c/sstate st) 'ring) 'active))
+           (c/err "ERR_INVALID_ARG" "SHM ring not initialized or already active"))
+          (t (c/ok "SHM_READY"))))
+
+  ;; Sync one eager DMA channel, as on SHM_DMA_SYNC.
+  (def (dist-shm-dma-sync! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (let ((c (c/rec st 'dma pg)) (g (st 'rt-group-get (list pg))))
+      (cond
+        ((or (and (not (null c)) (not (= (c/num c 'owner) 0))
+                  (not (= (c/num c 'owner) (c/sf st 'id 0))))
+             (and (not (null g)) (get g 'active) (not (= (c/num g 'owner) 0))
+                  (not (= (c/num g 'owner) (c/sf st 'id 0)))))
+         (c/err "ERR_INVALID_ARG"
+              (cat "SHM_DMA_SYNC: pg_id " (str pg)
+                   " belongs to another session")))
+        ((not (dma/dma-sync-chan! st pg))
+         (if (c/sf st 'poisoned nil)
+           (c/err "ERR_SESSION_POISONED"
+                "SHM_DMA_SYNC detected peer fault or CUDA stream error")
+           (c/err "ERR_DIST_TIMEOUT"
+                "SHM_DMA_SYNC detected peer fault or CUDA stream error")))
+        (t (c/ok ""))))))
