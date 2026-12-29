@@ -36,6 +36,8 @@
         (cons "bench-ao" (list "bench/ml_mobile/ampk_adapter_only.aln"))
         (cons "bench-aln" (list "bench/ml_mobile/ampk_bench_driver.aln"))
         (cons "bench-sampler" (list "tests/ml_mobile/bench_sampler_test.aln"))
+        (cons "sample-leaf" (list "ext/ml_mobile/ampk_sample_s.als"))
+        (cons "whisper-leaf" (list "ext/ml_mobile/ampk_whisper_s.als"))
         (cons "apple-m" (list "ext/ml_mobile/ampk_apple.m"))
         (cons "apple-gate" (list "bench/ml_mobile/apple_footprint_gate.als"))
         (cons "apple-host" (list "examples/ml_mobile/ios/ampk_timing_host.aln"))
@@ -934,20 +936,38 @@
                        " hwm=" (str (at v 5)))) nil)
       (t (print (cat "[PASS] mobile timing adapter live OS probes " (s/trim (at r 1)))) t))))
 
+;; Run the compiled-leaf adversarial checks linked into the fixture binary.
+;; The caller already proves a clang exists (check-timing-adapter's null
+;; guard plus the successful link with that clang), so no re-check here.
+(def- check-bench-leaf-adv ((bin str)) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list bin "--leaf-adv") "")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] leaf adversarial"))
+      (progn (print (cat "[PASS] mobile leaf adversarial " (s/trim (at r 1)))) t)
+      (progn (print-err (cat "[FAIL] mobile leaf adversarial: " (at r 1) (at r 2))) nil))))
+
 ;; The native fixture emits pins from the production modules. Run the header probe
 ;; before any driver build, then exercise the sampler and live OS checks on Linux.
 (def- check-bench-os ((dir str) (cl str) (is-mac bool)) -> bool (!io !fs-ro !exec)
   (let* ((obj (cat dir "/bench_sampler_test.o"))
          (bin (cat dir "/bench_sampler_test"))
+         (sample-o (cat dir "/sample_adv_leaf.o"))
+         (whisper-o (cat dir "/whisper_adv_leaf.o"))
          (b (build-bench-obj (input-of "bench-sampler") "ffi,io" (bench-plat-dir is-mac)
                              (list "--lib" "--lib-dir" "bench/ml_mobile") obj))
-         (l (if (fx= (at b 0) 0)
+         (bs (if (fx= (at b 0) 0)
+               (build-leaf (tc/host-alien-target) (input-of "sample-leaf") sample-o (list "--allow-fp-simd"))
+               b))
+         (bw (if (fx= (at bs 0) 0)
+               (build-leaf (tc/host-alien-target) (input-of "whisper-leaf") whisper-o (list "--allow-fp-simd"))
+               bs))
+         (l (if (fx= (at bw 0) 0)
               (sh/exec-cmd (list cl "-O2" (main-link-flag is-mac "bench_sampler_main")
-                                 obj "-pthread" "-lm" "-o" bin) "")
-              b)))
+                                 obj sample-o whisper-o "-pthread" "-lm" "-o" bin) "")
+              bw)))
     (cond
       ((not (fx= (at l 0) 0)) (print-err (cat "[FAIL] mobile timing adapter OS fixture: " (at l 2))) nil)
       ((not (check-bench-uapi-pins cl bin is-mac)) nil)
+      ((not (check-bench-leaf-adv bin)) nil)
       (is-mac t)
       (t (let ((r (run-driver 60 "timing adapter sampler" (list bin) "")))
            (if (fx= (at r 0) 0)
@@ -1101,7 +1121,7 @@
 ;; --lib and names its export as main, because the sampler callback needs a thread context; macOS has
 ;; no sampler and keeps the standalone main.
 (def- check-timing-adapter ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")) (is-mac (host-darwin-p))
+  (let ((cl (tc/find-clang)) (gc (sh/sys-which "gcc")) (is-mac (host-darwin-p))
         (host-tests (check-apple-host-adversarial dir model-path)))
     (cond
       ((fx> (car host-tests) 0) (cons 1 (cdr host-tests)))

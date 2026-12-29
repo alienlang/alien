@@ -11,6 +11,10 @@
 (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
 (extern-c c-pagesize "getpagesize" () -> i32)
 (extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-sample-e10 "ampk_sample_e10_core"
+  ((x c-ptr) (xn u64) (m c-ptr) (mn u64) (h c-ptr) (hn u64) (s c-ptr) (sn u64) (p c-ptr) (pn u64) (pos i64)) -> i64)
+(extern-c c-wstep "ampk_whisper_grammar_step"
+  ((wm c-ptr) (st u64) (tok u64) (idx u64) (hdr c-ptr) (nots c-ptr)) -> u64)
 
 ;; The header probe compares each C expression to the production Alien value.
 (def- bench-pin ((expr str) (value i64)) -> str
@@ -136,6 +140,151 @@
         (c-free buf)
         rc))))
 
+;; Write the 48-byte ampk_sampling params: temp, top_k, top_p, min_p, rp, seed.
+(def- sample-params ((p int) (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64) (s-lo i64) (s-hi i64)) -> i64 !ffi
+  (ffi-write-f64 p 0 temp)
+  (ffi-write-i32 p 8 top-k)
+  (ffi-write-i32 p 12 0)
+  (ffi-write-f64 p 16 top-p)
+  (ffi-write-f64 p 24 min-p)
+  (ffi-write-f64 p 32 rp)
+  (ffi-write-i32 p 40 s-lo)
+  (ffi-write-i32 p 44 s-hi)
+  0)
+
+;; Write f64 list as f32 logits from index j on.
+(def- write-logits ((lg int) (j i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-f32 lg (fx* j 4) (car xs)) (write-logits lg (fx+ j 1) (cdr xs)))))
+
+;; Write i64 list as bytes from index j on.
+(def- write-bytes ((p int) (j i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-u8 p j (car xs)) (write-bytes p (fx+ j 1) (cdr xs)))))
+
+;; Write i64 list as i32 words from index j on.
+(def- write-i32s ((p int) (j i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-i32 p (fx* j 4) (car xs)) (write-i32s p (fx+ j 1) (cdr xs)))))
+
+;; Scratch bytes for vocab v: 12*v + ceil(v/8).
+(def- sample-scratch-n ((v i64)) -> i64 (fx+ (fx* 12 v) (fxshr (fx+ v 7) 3)))
+
+;; Run one compiled-leaf sampler case with exact-size buffers; a null mask or history passes a null slice.
+;; Tokens are pinned against lib/ml_mobile/ref_sample.aln. Poison fills scratch with 0xA5 first.
+(def- sample-check ((name str) (logits (list f64)) (mask (list i64)) (hist (list i64))
+                    (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64)
+                    (s-lo i64) (s-hi i64) (pos i64) (want i64) (poison bool)) -> bool (!io !ffi)
+  (let* ((v (len logits))
+         (sc-n (sample-scratch-n v))
+         (lg (c-calloc 1 (fx* v 4)))
+         (mk (if (null mask) 0 (c-calloc 1 (len mask))))
+         (hs (if (null hist) 0 (c-calloc 1 (fx* (len hist) 4))))
+         (sc (c-calloc 1 sc-n))
+         (pm (c-calloc 1 48)))
+    (if (or (= lg 0) (= sc 0) (= pm 0) (and (not (null mask)) (= mk 0)) (and (not (null hist)) (= hs 0)))
+      (progn (print-err (cat "[FAIL] leaf adversarial " (cat name ": allocation failed"))) nil)
+      (progn
+        (write-logits lg 0 logits)
+        (if (null mask) 0 (write-bytes mk 0 mask))
+        (if (null hist) 0 (write-i32s hs 0 hist))
+        (if poison (ffi-memset sc 165 sc-n) 0)
+        (sample-params pm temp top-k top-p min-p rp s-lo s-hi)
+        (let ((got (c-sample-e10 lg v (if (null mask) (ffi-null-ptr) mk) (if (null mask) 0 (len mask))
+                                 (if (null hist) (ffi-null-ptr) hs) (if (null hist) 0 (fx* (len hist) 4))
+                                 sc sc-n pm 48 pos)))
+          (c-free pm)
+          (c-free sc)
+          (if (= hs 0) 0 (c-free hs))
+          (if (= mk 0) 0 (c-free mk))
+          (c-free lg)
+          (if (fx= got want) t
+            (progn (print-err (cat "[FAIL] leaf adversarial " (cat name (cat ": got " (cat (str got) (cat " want " (str want))))))) nil)))))))
+
+;; Sixteen equal logits shared by the top-k heap tie checks.
+(def- ones16 () -> (list f64)
+  (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0))
+
+;; Ten compiled-leaf sampler checks: top-1 routing, masked heap ties, min-p 1, masked-NaN heap,
+;; short mask, and token-0 history penalty over 0xA5-poisoned scratch.
+(def- run-sample-adv () -> bool (!io !ffi)
+  (and
+    (sample-check "s-greedy-tie" (list 1.0 5.5 2.0 5.5 0.5 -1.0 3.0 5.5) nil nil 0.8 1 1.0 0.0 1.0 0 0 0 1 nil)
+    (sample-check "s2-heap-tie-a" (ones16) (list 255 255) nil 1.0 5 1.0 0.0 1.0 12345 67890 7 0 nil)
+    (sample-check "s2-heap-tie-b" (ones16) (list 255 255) nil 1.0 5 1.0 0.0 1.0 1 0 0 4 nil)
+    (sample-check "s2-heap-tie-c" (ones16) (list 255 255) nil 1.0 5 1.0 0.0 1.0 42 99 4294967303 1 nil)
+    (sample-check "s3p-minp-one-a" (list 2.0 2.1 2.2 2.3 2.4 2.5 2.6 2.7) nil nil 1.0 0 1.0 1.0 1.0 7 0 3 7 nil)
+    (sample-check "s3p-minp-one-b" (list 2.0 2.1 2.2 2.3 2.4 2.5 2.6 2.7) nil nil 1.0 0 1.0 1.0 1.0 1 0 0 7 nil)
+    (sample-check "s3p-minp-one-c" (list 2.0 2.1 2.2 2.3 2.4 2.5 2.6 2.7) nil nil 1.0 0 1.0 1.0 1.0 42 99 4294967303 7 nil)
+    (sample-check "s4-maskheap" (list 0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0 4.5 5.0 5.5 6.0 6.5 7.0 (f64/ 0.0 0.0))
+                  (list 255 127) nil 1.0 5 1.0 0.0 1.0 7 3 1 12 nil)
+    (sample-check "s5-short-mask" (ones16) (list 165) nil 1.0 0 1.0 0.0 1.0 0 0 0 -1 nil)
+    (sample-check "s14-hist0-rp" (list 6.0 0.5 0.5 0.5 0.5 0.5 0.5 0.5 5.0 0.5 0.5 0.5 0.5 0.5 0.5 0.5)
+                  nil (list 0) 0.8 0 1.0 0.0 2.0 7 3 1 8 t)))
+
+;; Write one u32 word of the Whisper META record.
+(def- wm-word ((wm int) (i i64) (v i64)) -> i64 !ffi (ffi-write-i32 wm (fx* i 4) v) 0)
+
+;; Minimal English-only META record (valid, vocab 64, eot 40, sot 41, prev 46, nots 47, blank 32, ts 48..64).
+(def- write-wm ((wm int)) -> i64 !ffi
+  (ffi-memset wm 0 1096)
+  (wm-word wm 0 1)
+  (wm-word wm 1 64)
+  (wm-word wm 3 40)
+  (wm-word wm 4 41)
+  (wm-word wm 5 46)
+  (wm-word wm 6 47)
+  (wm-word wm 7 32)
+  (wm-word wm 8 48)
+  0)
+
+;; One grammar-step check with -1 sentinel outputs; 4294967295 is the reject status.
+(def- wstep-check ((name str) (wm int) (st i64) (tok i64) (idx i64) (want-st i64) (want-hdr i64) (want-nots i64)) -> bool (!io !ffi)
+  (let ((hdr (c-calloc 1 4)) (nots (c-calloc 1 4)))
+    (if (or (= hdr 0) (= nots 0))
+      (progn (print-err (cat "[FAIL] leaf adversarial " (cat name ": allocation failed"))) nil)
+      (progn
+        (ffi-write-i32 hdr 0 -1)
+        (ffi-write-i32 nots 0 -1)
+        (let ((got (c-wstep wm st tok idx hdr nots))
+              (gh (ffi-read-i32 hdr 0))
+              (gn (ffi-read-i32 nots 0)))
+          (c-free hdr)
+          (c-free nots)
+          (if (and (fx= got want-st) (fx= gh want-hdr) (fx= gn want-nots)) t
+            (progn (print-err (cat "[FAIL] leaf adversarial " (cat name (cat ": got st=" (cat (str got) (cat " hdr=" (cat (str gh) (cat " nots=" (str gn))))))))) nil)))))))
+
+;; Null outputs, null record, and an invalid record are all safe and exact.
+(def- wstep-null-ok ((wm int)) -> bool (!io !ffi)
+  (let ((z (ffi-null-ptr)))
+    (if (not (and (fx= (c-wstep wm 0 41 0 z z) 4) (fx= (c-wstep z 0 41 0 z z) 4294967295)))
+      (progn (print-err "[FAIL] leaf adversarial wgs-null: bad status") nil)
+      (progn
+        (wm-word wm 0 0)
+        (let ((r (c-wstep wm 0 41 0 z z)))
+          (wm-word wm 0 1)
+          (if (fx= r 4294967295) t
+            (progn (print-err "[FAIL] leaf adversarial wgs-null: invalid META stepped") nil)))))))
+
+;; Five grammar-step checks: header outputs, no-timestamps outputs, quiet paths, and null guards.
+(def- run-whisper-adv () -> bool (!io !ffi)
+  (let ((wm (c-calloc 1 1096)))
+    (if (= wm 0)
+      (progn (print-err "[FAIL] leaf adversarial whisper: allocation failed") nil)
+      (progn
+        (write-wm wm)
+        (let ((ok (and
+                    (wstep-check "wgs-sot-hdr" wm 0 41 0 4 1 -1)
+                    (wstep-check "wgs-nots-hdr" wm 4 47 1 5 2 1)
+                    (wstep-check "wgs-text-quiet" wm 5 5 2 5 -1 -1)
+                    (wstep-check "wgs-bad-quiet" wm 0 5 0 4294967295 -1 -1)
+                    (wstep-null-ok wm))))
+          (c-free wm)
+          ok)))))
+
+;; Ten sampler plus five whisper-step checks on the compiled leaves.
+(def- run-leaf-adv () -> i64 (!io !ffi)
+  (if (and (run-sample-adv) (run-whisper-adv))
+    (progn (print "[PASS] leaf adversarial: 10 sampler + 5 whisper-step checks on compiled leaves") 0)
+    1))
+
 ;; The driver suite also invokes the fixture to emit header pins.
 (def bench-sampler-entry ((argc i64) (argv int)) -> i64 (!io !ffi)
   (let ((mode (if (fx= argc 2) (ffi-read-cstr (ffi-read-ptr argv 8) 32) "")))
@@ -143,6 +292,7 @@
       ((equal mode "--pins-darwin") (emit-uapi-pins t))
       ((equal mode "--pins-linux") (emit-uapi-pins nil))
       ((equal mode "--uapi") (run-live-test t))
+      ((equal mode "--leaf-adv") (run-leaf-adv))
       ((fx= argc 1) (run-live-test nil))
       (t 2))))
 
