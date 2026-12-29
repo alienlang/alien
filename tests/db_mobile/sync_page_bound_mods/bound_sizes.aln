@@ -1,0 +1,106 @@
+;;; Charged sizes against real encoder frames, chunk limits and duplex-room largest rows.
+
+(module sync_page_bound_mods.bound_sizes
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.log :as lg)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_codec :as syc)
+  (import sync_fixtures :as f)
+  (import sync_page_bound_mods.bound_basics :only (cases text ver reg live-cell dead-cell live-gran one-reg table replica ask ROOMY with-rows charged tagged frame-bytes each-bounded all-types exact-cells hidden-cells gran-rows page-bounded status halves))
+  (export charge-bounds chunk-sizes widest-row joined-row-limit)
+
+  ;; Every value kind, then pages of 1, 2 and 3 ADMC chunks split by rows and by bytes.
+  (def charge-bounds () -> bool
+    (let* ((mc (table 1 t (all-types) 40000)) (mg (table 1 nil (all-types) 40000)) (big (text 39000)))
+      (and (cases each-bounded 4
+             ("visible cell row" mc (exact-cells) 0) ("partly hidden cell row" mc (hidden-cells) 40)
+             ("row" mg (gran-rows) 0) ("deleted row" mg (list (f/gran-dead 6 (ver 100))) 2))
+           (cases page-bounded 3
+             ("mixed cell page" mc (exact-cells)) ("mixed row page" mg (gran-rows))
+             ("10,000 rows" mg (f/tabulate 1 10000 (lambda ((pk i64)) -> sy/SyncRow (live-gran pk (vec (dbt/DbInt pk))))))
+             ("10,000 cell rows" mc (f/tabulate 1 10000 (lambda ((pk i64)) -> sy/SyncRow (live-cell pk (one-reg 2 100 (dbt/DbInt pk))))))
+             ("large cell rows" mc (f/tabulate 1 45 (lambda ((pk i64)) -> sy/SyncRow (live-cell pk (one-reg 5 100 (dbt/DbText big))))))))))
+
+  ;; Exact size function against the real frame that stores `rows`, tagged by table, in an empty replica; no row is visible.
+  ;; Compute the size estimate before encoding so `full` is dead during frame-bytes.
+  (def- exact-frame ((name str) (tbls (list val/MobileTable)) (one (list sy/SyncRow)) (two (list sy/SyncRow))) -> bool
+    (let* ((rep (replica 1 tbls))
+           (got (sy/sync-merge-frame-bytes rep (sy/syncreplica-tables (with-rows (with-rows rep 1 one) 2 two)))))
+      (f/want (cat name ": real frame") (frame-bytes "" (append (tagged 1 one) (tagged 2 two))) got)))
+
+  ;; Hidden cell row (deleted, one later text write) of 58 + n estimated bytes; unseen-s shares a prebuilt string.
+  (def- unseen-s ((pk i64) (s str)) -> sy/SyncRow (dead-cell pk (one-reg 2 200 (dbt/DbText s))))
+  (def- unseen ((pk i64) (n i64)) -> sy/SyncRow (unseen-s pk (text n)))
+
+  ;; The exact size follows the encoder's chunks: at their row and byte limits and one beyond, over two tables, and with
+  ;; more chunks than any page that a builder makes.
+  (def chunk-sizes () -> bool
+    (let* ((tbls (list (table 1 t (list 'str) 1000000) (table 2 t (list 'str) 1000000))) (s900 (text 900000))
+           (tiny (lambda ((lo i64) (hi i64)) -> (list sy/SyncRow)
+                   (f/tabulate lo hi (lambda ((pk i64)) -> sy/SyncRow (dead-cell pk (map))))))
+           ;; Three rows of 2,097,152 estimated bytes together, plus `extra`.
+           (bytes (lambda ((extra i64)) -> (list sy/SyncRow)
+                    (list (unseen-s 1 s900) (unseen-s 2 s900) (unseen 3 (fx+ 296978 extra))))))
+      (cases exact-frame 4
+        ("4,000 rows" tbls (tiny 1 4000) nil) ("4,001 rows" tbls (tiny 1 4001) nil)
+        ("full chunk" tbls (bytes 0) nil) ("one byte over" tbls (bytes 1) nil)
+        ("a chunk over two tables" tbls (tiny 1 10) (tiny 1 10))
+        ("a chunk that ends in the second table" tbls (tiny 1 3000) (tiny 1 1500))
+        ("many chunks in two tables" tbls
+         (append (list (unseen-s 1 s900) (unseen-s 2 s900)) (tiny 3 9000))
+         (append (tiny 1 9000) (list (unseen-s 9001 s900)))))))
+
+  ;; n symbols ty.
+  (def- types ((n i64) (ty sym)) -> (list sym) (if (fx<= n 0) nil (cons ty (types (fx- n 1) ty))))
+
+  ;; Cell registers 2..n+1 holding v.
+  (def- same-regs ((i i64) (n i64) (v dbt/DbVal) (m (map i64 rg/CellReg))) -> (map i64 rg/CellReg)
+    (if (fx> i n) m (same-regs (fx+ i 1) n v (put m (fx+ i 1) (reg 100 v)))))
+
+  ;; The largest cell row of the widest table: its request beside any allowed frame still fits one step response.
+  (def widest-row () -> bool
+    (let* ((n (fx- (val/MAX-COLS) 1))
+           ;; 47 bytes of row and key, then 21 bytes and the text for each column.
+           (mb (fx- (fx/ (fx- (val/MAX-ROW-BYTES) 47) n) 21))
+           (mt (table 1 t (types n 'str) mb))
+           (r (live-cell 1 (same-regs 1 n (dbt/DbText (text mb)) (map))))
+           (hdr (sy/make-syncmsghdr 1 9 (text 32) 1 1))
+           (wire (f/must "ADMC" (syc/admc-encode-req (sy/make-syncreq hdr
+                                                                      (list (sy/ReqPush 1 (list r)) (sy/ReqRowsFor 1 (list 1)))))))
+           (body (pr/MvList (vec (pr/MvInt 1) (pr/MvBytes wire) (pr/MvBool t) (pr/MvInt 1) (pr/MvBytes "") (pr/MvBool t)))))
+      (cases f/chk 2
+        ("the step room follows the response limit" (fx= (sy/SYNC-STEP-ROOM) (fx- (pr/ADMR-MAX-BYTES) 262144)))
+        ("widest table is valid" (res/ok-p (val/validate-table mt)))
+        ("one more byte per column is not" (not (res/ok-p (val/validate-table (table 1 t (types n 'str) (fx+ mb 1))))))
+        ("its frame fits beside a message with rows" (fx<= (charged mt r) (sy/SYNC-DUPLEX-ROOM)))
+        ("its request fits beside the largest such frame" (fx<= (fx+ (fx+ (pr/mv-encoded-size body) 20)
+           (fx+ (sy/SYNC-DUPLEX-ROOM) (fx- (lg/ADML-MAX-FRAME-BYTES) (sy/SYNC-FRAME-ROOM)))) (pr/ADMR-MAX-BYTES))))))
+
+  ;; Registers of m for even (part 0) or odd (part 1) columns.
+  (def- half-regs ((ks (list i64)) (m (map i64 rg/CellReg)) (part i64) (acc (map i64 rg/CellReg))) -> (map i64 rg/CellReg)
+    (if (null ks)
+      acc
+      (half-regs (cdr ks) m part (if (fx= (fxmod (car ks) 2) part) (put acc (car ks) (get m (car ks))) acc))))
+
+  ;; Each side holds every other column of a row at its largest: the join is the largest row that the schema allows, never
+  ;; more, because each column keeps one value within its own limit. It is stored in one step, whichever side starts.
+  (def joined-row-limit () -> bool
+    (let* ((n 20) (mb (fx- (fx/ (fx- (val/MAX-ROW-BYTES) 47) n) 21)) (mt (table 1 t (types n 'str) mb)) (tbls (list mt))
+           (all (same-regs 1 n (dbt/DbText (text mb)) (map))) (ks (map-keys all))
+           (even (live-cell 1 (half-regs ks all 0 (map)))) (odd (live-cell 1 (half-regs ks all 1 (map))))
+           (worst (f/must "worst" (val/table-worst-row-bytes mt)))
+           (into (lambda ((mine sy/SyncRow) (theirs sy/SyncRow)) -> bool
+                   (let* ((r (ask (with-rows (replica 2 tbls) 1 (list mine))
+                                  (list (sy/ReqPush 1 (list theirs)) (sy/ReqRowsFor 1 (list 1))) (ROOMY)))
+                          (got (get (sy/synctable-cell-rows (get (sy/syncreplica-tables (sy/respondresult-replica r)) 1)) 1))
+                          (row (rg/cell-row-read mt 0 got)))
+                     (cases :check
+                       ("join status" 0 (status r)) ("both halves are stored" n (map-len (rg/cellrow-cols got)))
+                       ("the joined row is within the row limit"
+                        (and (not (null row)) (fx<= (val/row-encoded-size mt row) worst) (fx<= worst (val/MAX-ROW-BYTES)))))))))
+      (and (into even odd) (into odd even))))
+)

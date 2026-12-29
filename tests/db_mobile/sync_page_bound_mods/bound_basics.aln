@@ -1,0 +1,191 @@
+;;; Shared table, row and replica constructors plus frame-size helpers for page-bound checks.
+
+(module sync_page_bound_mods.bound_basics
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.log :as lg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_persist :as sp)
+  (import sync_fixtures :as f)
+  (export cases text ver reg live-cell dead-cell live-gran one-reg table replica header ask ROOMY resp-of plain-answer with-rows charged charged-all tagged frame-bytes each-bounded all-types exact-cells hidden-cells gran-rows page-bounded body-table body-row body-rows ordered-keys status part-items map-rows find-row key-index half halves pairs)
+
+  ;; Tables, rows and replicas.
+
+  ;; Flat single-pass table validation: proper list of exact length n.
+  (def- row-ok? (r n) (cond ((fx= n 0) (null r)) ((pairp r) (row-ok? (cdr r) (fx- n 1))) (t nil)))
+
+  ;; Single-pass flat conjunction; :check takes rows of length 2 (f/chk) or 3 (f/want).
+  ;; Other heads take a positive arity followed by rows of that exact length.
+  (defmacro cases (head &rest body)
+    (let* ((check? (equal head ':check))
+           (arity (if check? 0 (if (pairp body) (car body) nil)))
+           (rows (if check? body (if (pairp body) (cdr body) nil))))
+      (cond ((not (symbolp head)) (error "cases: symbol head required"))
+            ((and (not check?) (not (and (fixnump arity) (fx> arity 0))))
+             (error "cases: positive arity required"))
+            ((null rows) (error "cases: empty table"))
+            (t (let ((go (lambda (loop rs acc)
+                           (if (null rs) (cons 'and (reverse acc))
+                             (let* ((r (car rs))
+                                    (op (if check?
+                                          (cond ((row-ok? r 2) 'f/chk)
+                                                ((row-ok? r 3) 'f/want)
+                                                (t nil))
+                                          (if (row-ok? r arity) head nil))))
+                               (if (null op) (error "cases: row shape mismatch")
+                                 (loop loop (cdr rs) (cons (cons op r) acc))))))))
+                 (go go rows nil))))))
+
+  ;; Text of n letters, version and cell register at wall clock ms, and rows of version 100.
+  (def text ((n i64)) -> str (f/copies 120 n))
+  (def ver ((ms i64)) -> rg/RegVer (f/version ms 3))
+  (def reg ((ms i64) (v dbt/DbVal)) -> rg/CellReg (f/val-reg (ver ms) v))
+  (def live-cell ((pk i64) (m (map i64 rg/CellReg))) -> sy/SyncRow (f/cell-row pk (ver 100) (rg/LiveAlive) m))
+  (def dead-cell ((pk i64) (m (map i64 rg/CellReg))) -> sy/SyncRow (f/cell-row pk (ver 100) (rg/LiveDeleted) m))
+  (def live-gran ((pk i64) (vs (vec dbt/DbVal))) -> sy/SyncRow (f/gran-row pk (ver 100) vs))
+  (def one-reg ((col i64) (ms i64) (v dbt/DbVal)) -> (map i64 rg/CellReg) (put (map) col (reg ms v)))
+
+  ;; Table tid by cell or by row, confirmed empty replica rid of group 9, and header that rep accepts.
+  (def table ((tid i64) (cell? bool) (tys (list sym)) (mb i64)) -> val/MobileTable
+    (f/table tid (if cell? (val/SyncCell) (val/SyncRow)) tys mb))
+  (def replica ((rid i64) (tbls (list val/MobileTable))) -> sy/SyncReplica (f/replica rid 9 tbls nil))
+  (def header ((rep sy/SyncReplica)) -> sy/SyncMsgHdr (sy/make-syncmsghdr 1 9 (sy/syncreplica-schema-fp rep) 1 1))
+
+  ;; Answer of b, which stores its merges in a log and within a heap of `budget` bytes, to a request with these items.
+  (def ask ((b sy/SyncReplica) (its (list sy/SyncReqItem)) (budget i64)) -> sy/RespondResult
+    (sy/sync-respond-budget b (sy/make-syncreq (header b) its) 5000 10000 budget))
+  (def ROOMY () -> i64 1000000000)
+
+  ;; Answer that has to be there, and answer of b to the request of a step without a log.
+  (def resp-of ((r sy/RespondResult)) -> sy/SyncResp
+    (let ((resp (sy/respondresult-resp r))) (if (null resp) (error "FAIL: no answer") resp)))
+  (def plain-answer ((b sy/SyncReplica) (req sy/SyncReq)) -> sy/SyncResp (resp-of (sy/sync-respond b req 5000 10000)))
+
+  ;; rep after merging rows into table tid.
+  (def with-rows ((rep sy/SyncReplica) (tid i64) (rows (list sy/SyncRow))) -> sy/SyncReplica
+    (sy/syncmergeresult-replica (f/must "merge" (sy/sync-replica-merge-rows rep tid rows 1000))))
+
+  ;; Charged against encoded sizes.
+
+  ;; Bytes charged for r.
+  (def charged ((mt val/MobileTable) (r sy/SyncRow)) -> i64 (sy/sync-row-frame-bytes mt r (sy/sync-row-est-bytes r)))
+
+  ;; Bytes charged for all rows.
+  (def charged-all ((mt val/MobileTable) (rs (list sy/SyncRow)) (acc i64)) -> i64
+    (if (null rs) acc (charged-all mt (cdr rs) (fx+ acc (charged mt (car rs))))))
+
+  ;; Write operations that a receiver without the rows logs for them, in order (a delete is charged although it needs none).
+  (def- visible-ops ((mt val/MobileTable) (tid i64) (rs (list sy/SyncRow))) -> (list cd/WriteOp)
+    (f/map-list (lambda ((r sy/SyncRow)) -> cd/WriteOp
+                  (let ((row (match r ((sy/SyncRowCell cr) (rg/cell-row-read mt 0 cr))
+                               ((sy/SyncRowGran rr) (rg/row-gran-read-pk mt 0 rr)))))
+                    (if (null row) (cd/OpDel tid (sy/sync-row-pk r)) (cd/OpPut tid row))))
+                rs))
+
+  ;; Pair every row with tid, and bytes of the real log frame that stores such pairs beside the write operations admw.
+  (def tagged ((tid i64) (rs (list sy/SyncRow))) -> (list (pair i64 sy/SyncRow))
+    (f/map-list (lambda ((r sy/SyncRow)) -> (pair i64 sy/SyncRow) (cons tid r)) rs))
+  (def frame-bytes ((admw str) (rows (list (pair i64 sy/SyncRow)))) -> i64
+    (len (f/must "ADML" (lg/adml-frame-encode "12345678" (lg/ADML-OP-SYNC-MERGE) 1
+                                              (f/must "ADSM" (sp/adsm-encode 5 admw rows (text 32)))))))
+
+  ;; Bytes of the real log frame that stores rows of table tid.
+  (def- frame-len ((mt val/MobileTable) (tid i64) (rs (list sy/SyncRow))) -> i64
+    (frame-bytes (f/must "ADMW" (cd/admw-encode (visible-ops mt tid rs))) (tagged tid rs)))
+
+  ;; Headers of a one-chunk frame: ADML 24, ADSM 24, ADMW 12, ADMC 70, push item 7.
+  (def- FIXED () -> i64 137)
+
+  ;; Check each row alone: never charged below its encoded size, and at most `slack` bytes above it.
+  (def each-bounded ((name str) (mt val/MobileTable) (rs (list sy/SyncRow)) (slack i64)) -> bool
+    (if (null rs)
+      t
+      (let ((over (fx- (charged mt (car rs)) (fx- (frame-len mt 1 (list (car rs))) (FIXED)))))
+        (and (f/chk (cat name ": charge minus size is " (str over)) (and (fx>= over 0) (fx<= over slack)))
+             (each-bounded name mt (cdr rs) slack)))))
+
+  ;; All column types that both granularities cover below.
+  (def all-types () -> (list sym) (list 'i64 'f64 'bool 'str 'bytes))
+
+  ;; Live cell rows whose registers are all present and visible: charged exactly.
+  (def exact-cells () -> (list sy/SyncRow)
+    (let ((m (put (put (put (put (put (map) 2 (reg 100 (dbt/DbInt -7))) 3 (reg 100 (dbt/DbReal 2.5))) 4 (reg 200 (dbt/DbBool t)))
+                       5 (reg 100 (dbt/DbText "caf\xc3\xa9"))) 6 (reg 100 (dbt/DbBytes (cat (bytes-byte 0) (bytes-byte 255)))))))
+      (list (live-cell 1 m)
+            (live-cell -1152921504606846976 (put (put m 2 (reg 300 (dbt/DbInt 1152921504606846975))) 5 (reg 100 (dbt/DbText ""))))
+            (live-cell 1152921504606846975 (put m 6 (reg 150 (dbt/DbBytes (text 300)))))
+            (live-cell 4 (put (put m 3 (reg 100 (dbt/DbNull))) 4 (reg 100 (dbt/DbNull))))
+            (live-cell 5 (one-reg 5 100 (dbt/DbText "only one register")))
+            (live-cell 6 (map)))))
+
+  ;; Cell rows with registers that the visible row hides, and deleted rows: never charged too little.
+  (def hidden-cells () -> (list sy/SyncRow)
+    (let ((gone (rg/make-cellreg (ver 100) (rg/CellValErased))) (old (rg/make-cellreg (ver 50) (rg/CellValErased))))
+      (list (live-cell 7 (put (one-reg 5 50 (dbt/DbText "older than the row")) 2 old))
+            (dead-cell 8 (put (put (put (map) 2 gone) 3 gone) 5 gone))
+            (dead-cell 9 (map))
+            (dead-cell 10 (one-reg 5 200 (dbt/DbText "newer than the delete"))))))
+
+  ;; Row-granularity rows of every kind, with full, trimmed and empty tuples.
+  (def gran-rows () -> (list sy/SyncRow)
+    (list (live-gran 1 (vec (dbt/DbInt 3) (dbt/DbReal -1.0) (dbt/DbBool nil) (dbt/DbText "caf\xc3\xa9") (dbt/DbBytes (text 90))))
+          (live-gran 2 (vec (dbt/DbNull) (dbt/DbNull) (dbt/DbBool t) (dbt/DbText "")))
+          (live-gran 3 (vec (dbt/DbInt 1)))
+          (live-gran 4 (vec))
+          (live-gran 5 (vec (dbt/DbNull) (dbt/DbNull) (dbt/DbNull) (dbt/DbNull) (dbt/DbNull)))))
+
+  ;; Check that the header allowance covers the real frame of a page, and that the charge is not more than it.
+  (def page-bounded ((name str) (mt val/MobileTable) (rs (list sy/SyncRow))) -> bool
+    (let ((extra (fx- (frame-len mt 1 rs) (charged-all mt rs 0)))
+          (allowed (fx- (lg/ADML-MAX-FRAME-BYTES) (sy/SYNC-FRAME-ROOM))))
+      (f/chk (cat name ": headers take " (str extra)) (and (fx>= extra (FIXED)) (fx<= extra allowed)))))
+
+  ;; Pages that fill a limit to the byte.
+
+  ;; Row-granularity table with one text column.
+  (def body-table () -> val/MobileTable (table 1 nil (list 'str) 900000))
+
+  ;; Text row pk, charged 62 + 2 n bytes, and rows lo..hi sharing one text buffer.
+  (def- body-row-s ((pk i64) (s str)) -> sy/SyncRow (live-gran pk (vec (dbt/DbText s))))
+  (def body-row ((pk i64) (n i64)) -> sy/SyncRow (body-row-s pk (text n)))
+  (def body-rows ((lo i64) (hi i64) (n i64)) -> (list sy/SyncRow)
+    (let ((s (text n))) (f/tabulate lo hi (lambda ((pk i64)) -> sy/SyncRow (body-row-s pk s)))))
+
+  ;; Mixed-key order of the keys that rep holds in table 1.
+  (def ordered-keys ((rep sy/SyncReplica)) -> (list i64)
+    (f/map-list (lambda ((e ft/LeafEntry)) -> i64 (ft/leafentry-pk e))
+                (cdr (f/must "keys" (ft/fpt-keys (sy/synctable-fp-tree (get (sy/syncreplica-tables rep) 1)) (ft/prefix-root))))))
+
+  ;; Status code of a response, or -1.
+  (def status ((r sy/RespondResult)) -> i64
+    (let ((resp (sy/respondresult-resp r))) (if (null resp) -1 (sy/sync-resp-status-code (sy/syncresp-status resp)))))
+
+  ;; Items of a response.
+  (def part-items ((r sy/RespondResult)) -> (list sy/SyncRespItem) (sy/syncresp-items (resp-of r)))
+
+  ;; Rows of rs in the key order of pks.
+  (def map-rows ((pks (list i64)) (rs (list sy/SyncRow))) -> (list sy/SyncRow)
+    (f/map-list (lambda ((pk i64)) -> sy/SyncRow (let ((row (find-row pk rs))) (if (null row) (error "FAIL: no row") row))) pks))
+
+  ;; Row of rs with key pk, or nil.
+  (def find-row ((pk i64) (rs (list sy/SyncRow))) -> (? sy/SyncRow)
+    (cond ((null rs) nil) ((fx= pk (sy/sync-row-pk (car rs))) (car rs)) (t (find-row pk (cdr rs)))))
+
+  ;; Position of k in ks.
+  (def key-index ((k i64) (ks (list i64)) (i i64)) -> i64
+    (cond ((null ks) (error "FAIL: no key")) ((fx= k (car ks)) i) (t (key-index k (cdr ks) (fx+ i 1)))))
+
+  ;; Pushes that grow in the join.
+
+  ;; Cell row holding text in column col only, and rows 1..12 sharing one 90,000-byte string.
+  (def- half-s ((pk i64) (col i64) (s str)) -> sy/SyncRow (live-cell pk (one-reg col 200 (dbt/DbText s))))
+  (def half ((pk i64) (col i64) (n i64)) -> sy/SyncRow (half-s pk col (text n)))
+  (def halves ((col i64)) -> (list sy/SyncRow)
+    (let ((s (text 90000))) (f/tabulate 1 12 (lambda ((pk i64)) -> sy/SyncRow (half-s pk col s)))))
+
+  ;; Tables of two texts, whose rows 1..12 replica 2 holds in one column while the same rows in the other column arrive.
+  (def pairs () -> (list val/MobileTable) (list (table 1 t (list 'str 'str) 200000)))
+)

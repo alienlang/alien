@@ -1,0 +1,156 @@
+;;; Exact query shapes, message caps, answer correlation and prefix cursors.
+
+(module sync_page_bound_mods.bound_query
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (import sync_page_bound_mods.bound_basics :only (cases ver table replica header ask ROOMY with-rows body-table body-row status part-items))
+  (import sync_page_bound_mods.bound_pages :only (pushed answered refused failed))
+  (export query-shapes message-caps answer-row-cap answer-state cursor-before-prefix)
+
+  ;; True iff r refuses b's request as a protocol error and publishes no items, change, or clock note.
+  (def- page-refused-p ((b sy/SyncReplica) (r sy/RespondResult)) -> bool
+    (and (fx= (status r) 6) (null (part-items r)) (not (sy/respondresult-changed r))
+         (not (sy/respondresult-clock-skew-diag r)) (equal (sy/respondresult-replica r) b)))
+
+  ;; A responder accepts the last children depth, a full key slice, one pushed row, and an aligned
+  ;; rows prefix. Each damaged twin goes one step past that shape and changes nothing.
+  (def query-shapes () -> bool
+    (let* ((empty (replica 2 (list (body-table)))) (row (body-row 1 3))
+           (b (with-rows empty 1 (list row))) (zero (rg/make-mixedkey 0 0))
+           (p15 (ft/make-prefix 15 zero)) (p16 (ft/make-prefix 16 zero))
+           (keys (lambda ((n i64)) -> (list i64)
+                   (f/tabulate 0 (fx- n 1)
+                     (lambda ((i i64)) -> i64 (rg/unmix-pk (rg/make-mixedkey 0 i))))))
+           (k64 (keys 64))
+           (go (lambda ((r sy/SyncReplica) (its (list sy/SyncReqItem))) -> sy/RespondResult
+                 (ask r its (ROOMY)))))
+      (cases :check
+        ("depth 15 has two exact children"
+         (equal (part-items (go empty (list (sy/ReqChildren 1 p15))))
+                (list (sy/AnsChildren 1 p15
+                        (list (ft/fpsummary-empty) (ft/fpsummary-empty))))))
+        ("depth 16 children are refused"
+         (page-refused-p empty (go empty (list (sy/ReqChildren 1 p16)))))
+        ("64 rows-for keys keep their exact absent answers"
+         (equal (part-items (go empty (list (sy/ReqRowsFor 1 k64))))
+                (list (sy/AnsRowsFor 1
+                        (f/map-list (lambda ((pk i64)) -> sy/SyncRowOrAbsent
+                                      (sy/SyncGotAbsent pk)) k64) nil))))
+        ("65 rows-for keys are refused"
+         (page-refused-p empty (go empty (list (sy/ReqRowsFor 1 (keys 65))))))
+        ("one pushed row is acknowledged"
+         (equal (part-items (go empty (list (sy/ReqPush 1 (list row)))))
+                (list (sy/AnsPushOk 1 1))))
+        ("a lone empty push is refused"
+         (page-refused-p empty (go empty (list (sy/ReqPush 1 nil)))))
+        ("the aligned root gives its exact page"
+         (equal (part-items (go b (list (sy/ReqRows 1 (ft/prefix-root) nil zero))))
+                (list (sy/AnsRows 1 (ft/prefix-root) (list row) nil))))
+        ("an unaligned rows prefix is refused"
+         (page-refused-p b (go b (list (sy/ReqRows 1 (ft/make-prefix 1 (rg/make-mixedkey 1 1))
+                                                 nil zero))))))))
+
+  ;; Pushed row bytes and query items stop at their stated caps, not one past them. The valid
+  ;; controls fill 2.5 MiB and 4,096 items exactly, so neither cap can hide behind a smaller page.
+  (def message-caps () -> bool
+    (let* ((b (replica 2 (list (table 1 nil (list 'str) 1000000))))
+           (unit (sy/sync-row-est-bytes (body-row 1 0)))
+           (payload (fx- (sy/SYNC-MAX-ROW-BYTES) (fx* 3 unit))) (share (fx/ payload 3))
+           (rows (lambda ((extra i64)) -> (list sy/SyncRow)
+                   (list (body-row 1 share) (body-row 2 share)
+                         (body-row 3 (fx+ (fx- payload (fx* 2 share)) extra)))))
+           (plain (lambda ((its (list sy/SyncReqItem))) -> sy/RespondResult
+                    (sy/sync-respond b (sy/make-syncreq (header b) its) 5000 10000)))
+           (roots (lambda ((n i64)) -> (list sy/SyncReqItem)
+                    (f/tabulate 1 n (lambda ((_i i64)) -> sy/SyncReqItem (sy/ReqRoots)))))
+           (full (ask b (roots 4096) (ROOMY))))
+      (cases :check
+        ("a push of exactly 2.5 MiB is acknowledged"
+         (equal (part-items (plain (list (sy/ReqPush 1 (rows 0)))))
+                (list (sy/AnsPushOk 1 3))))
+        ("one more pushed byte is refused"
+         (page-refused-p b (plain (list (sy/ReqPush 1 (rows 1))))))
+        ("4,096 query items are all answered" 4096 (len (part-items full)))
+        ("the last of 4,096 answers is still the roots"
+         (equal (f/last (part-items full))
+                (sy/AnsRoots (list (cons 1 (ft/fpsummary-empty))))))
+        ("4,097 query items are refused"
+         (page-refused-p b (ask b (roots 4097) (ROOMY)))))))
+
+  ;; Rows in the single rows answer of r, with 100,000 added when it says more remain, or -1.
+  (def- rows-and-more ((r sy/RespondResult)) -> i64
+    (match (part-items r)
+      ((list (sy/AnsRows 1 _ rs more)) (fx+ (len rs) (if more 100000 0)))
+      (_ -1)))
+
+  ;; A caller can't raise the answer row cap by asking for 10,001 rows: both requests return the
+  ;; same 10,000-row page of a 10,001-row table, with more remaining.
+  (def answer-row-cap () -> bool
+    (let* ((dead (f/tabulate 1 10001
+                   (lambda ((pk i64)) -> sy/SyncRow (f/gran-dead pk (ver 100)))))
+           (b (with-rows (replica 2 (list (body-table))) 1 dead))
+           (its (list (sy/ReqRows 1 (ft/prefix-root) nil (rg/make-mixedkey 0 0))))
+           (go (lambda ((n i64)) -> sy/RespondResult
+                 (sy/sync-respond b (sy/make-syncreq (header b) its) 5000 n))))
+      (cases f/want 3
+        ("10,000 requested rows, more remain" 110000 (rows-and-more (go 10000)))
+        ("10,001 requested rows stop at the same cap" 110000 (rows-and-more (go 10001))))))
+
+  ;; Busy means send the outstanding request again only when it carries no items, and an answer
+  ;; to another request number can't finish a pass. The right request number then finishes it.
+  (def answer-state () -> bool
+    (let* ((a (replica 1 (list (body-table))))
+           (st0 (f/must "start" (sy/sync-pass-start a "b" 1 10)))
+           (roots (list (sy/AnsRoots (list (cons 1 (ft/fpsummary-empty))))))
+           (reply (lambda ((st sy/PassStep) (seq i64) (code sy/SyncRespStatus)
+                            (its (list sy/SyncRespItem))) -> sy/PassStep
+                    (match st
+                      ((sy/PassSendReq p req _ _)
+                       (let ((h (sy/syncreq-hdr req)))
+                         (sy/sync-pass-on-resp a p "b"
+                           (sy/make-syncresp
+                             (sy/make-syncmsghdr 1 9 (sy/syncmsghdr-schema-fp h) 1 seq)
+                             code its) 5000)))
+                      (_ (error "FAIL: the pass sent no request")))))
+           (busy (reply st0 1 (sy/RespBusy) nil))
+           (busy-items (reply st0 1 (sy/RespBusy) roots))
+           (wrong (reply st0 2 (sy/RespOk) roots)))
+      (cases :check
+        ("empty busy resends the exact first request"
+         (match busy
+           ((sy/PassSendReq _ req rep nil)
+            (and (equal rep a) (equal (sy/syncreq-items req) (list (sy/ReqRoots)))
+                 (fx= (sy/syncmsghdr-req-seq (sy/syncreq-hdr req)) 1)))
+           (_ nil)))
+        ("busy with items fails as a protocol error" 8 (failed busy-items))
+        ("busy with items changes nothing"
+         (match busy-items ((sy/PassFailed _ _ rep) (equal rep a)) (_ nil)))
+        ("a valid answer under the next request number is ignored"
+         (match wrong
+           ((sy/PassSendReq _ req rep nil)
+            (and (equal rep a) (equal (sy/syncreq-items req) (list (sy/ReqRoots)))
+                 (fx= (sy/syncmsghdr-req-seq (sy/syncreq-hdr req)) 1)))
+           (_ nil)))
+        ("the right request number then finishes the pass"
+         (match (reply wrong 1 (sy/RespOk) roots)
+           ((sy/PassDone p rep nil) (and (equal rep a) (fx= (sy/syncpass-round-trips p) 1)))
+           (_ nil))))))
+
+  ;; A cursor before a prefix pages that prefix, even when a row sits between the two. Without the
+  ;; cursor clamp in the tree, that earlier row would end the walk before the prefix starts.
+  (def cursor-before-prefix () -> bool
+    (let* ((q (f/must "child" (ft/prefix-child (ft/prefix-root) 1)))
+           (at (lambda ((hi i64) (lo i64)) -> sy/SyncRow
+                 (body-row (rg/unmix-pk (rg/make-mixedkey hi lo)) 3)))
+           (inside (list (at 134217728 0) (at 134217728 10)))
+           (b (with-rows (replica 2 (list (body-table))) 1 (cons (at 0 10) inside)))
+           (page (lambda ((active bool)) -> sy/RespondResult
+                   (ask b (list (sy/ReqRows 1 q active (rg/make-mixedkey 0 0))) (ROOMY))))
+           (want (list (sy/AnsRows 1 q inside nil))))
+      (cases f/chk 2
+        ("no cursor gives the prefix page" (equal (part-items (page nil)) want))
+        ("a cursor before the prefix gives the same page"
+         (equal (part-items (page t)) want)))))
+)

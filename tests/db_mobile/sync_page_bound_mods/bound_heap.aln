@@ -1,0 +1,90 @@
+;;; Heap-prefix retries, cursor validation and absent-marker borders.
+
+(module sync_page_bound_mods.bound_heap
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (import sync_page_bound_mods.bound_basics :only (cases replica ask ROOMY with-rows body-table body-row body-rows ordered-keys status part-items map-rows))
+  (import sync_page_bound_mods.bound_growing :only (got-rows))
+  (import sync_page_bound_mods.bound_pages :only (refused to-push))
+  (export responder-heap-prefix requester-heap-prefix inactive-cursor absent-byte-border)
+
+  ;; The first merge fits the frame but exceeds the heap ceiling. A smaller leading prefix fits both.
+  (def responder-heap-prefix () -> bool
+    (let* ((b (replica 2 (list (body-table))))
+           (rows (body-rows 1 4 100000)) (full (with-rows b 1 rows)) (ks (ordered-keys full)) (sorted (map-rows ks rows))
+           (cap (sy/sync-replica-est-bytes (with-rows b 1 (f/take 1 sorted))))
+           (r (ask b (list (sy/ReqPush 1 sorted) (sy/ReqRowsFor 1 ks)) cap)))
+      (cases f/chk 2
+        ("the full push exceeds the replica budget" (fx> (sy/sync-replica-est-bytes full) cap))
+        ("responder retries with a prefix that fits the heap" (and (fx= (status r) 0) (sy/respondresult-changed r)
+           (equal (ordered-keys (sy/respondresult-replica r)) (f/take 1 ks))))
+        ("responder answers only for that prefix" (match (f/last (part-items r))
+           ((sy/AnsRowsFor 1 (cons (sy/SyncGotRow row) nil) t) (fx= (sy/sync-row-pk row) (car ks))) (_ nil))))))
+
+  ;; A partial receive leaves the next request to share its response with the already merged row. Three outgoing rows
+  ;; would fit the wire limit alongside that frame, but only two fit the row budget that reserves room for headers.
+  (def requester-heap-prefix () -> bool
+    (let* ((tbls (list (body-table))) (a0 (replica 1 tbls)) (b0 (replica 2 tbls))
+           (ks (ordered-keys (with-rows a0 1 (body-rows 1 5 0))))
+           (incoming (list (body-row (car ks) 900000) (body-row (car (cdr ks)) 900000)))
+           (outgoing (f/map-list (lambda ((k i64)) -> sy/SyncRow (body-row k 790000)) (f/drop 2 ks)))
+           (a (with-rows a0 1 outgoing)) (b (with-rows b0 1 incoming))
+           (first (to-push (sy/sync-mgr-empty) a b "b")))
+      (match (cdr first)
+        ((sy/PassSendReq _ req _ _)
+         (let* ((ans (sy/make-syncresp (sy/syncreq-hdr req) (sy/RespOk)
+                       (list (sy/AnsPushOk 1 3) (sy/AnsRowsFor 1 (got-rows (f/take 2 ks) incoming) t))))
+                (next (cdr (sy/sync-mgr-on-resp-room (car first) a "b" ans 5000 1900000))))
+           (match next
+             ((sy/PassSendReq _ more merged _)
+              (cases f/chk 2
+                ("bounded receive merges only the first incoming row" (equal (ordered-keys merged) (cons (car ks) (f/drop 2 ks))))
+                ("follow-up push leaves room for the partial receive frame"
+                 (match (car (sy/syncreq-items more)) ((sy/ReqPush 1 rs) (fx= (len rs) 2)) (_ nil)))
+                ("follow-up query starts at the unmerged key" (match (f/last (sy/syncreq-items more))
+                   ((sy/ReqRowsFor 1 ask) (and (not (null ask)) (fx= (car ask) (car (cdr ks))))) (_ nil)))))
+             (_ (error "FAIL: no request after bounded receive")))))
+        (_ (error "FAIL: no initial push")))))
+
+  ;; A rows cursor is validated only when active, with an exact successful payload beside the refusal.
+  (def inactive-cursor () -> bool
+    (let* ((row (body-row 1 3)) (b (with-rows (replica 2 (list (body-table))) 1 (list row)))
+           (q (ft/prefix-root)) (bad (rg/make-mixedkey -1 0))
+           (go (lambda ((active bool)) -> sy/RespondResult
+                 (ask b (list (sy/ReqRows 1 q active bad)) (ROOMY))))
+           (good (go nil)) (refused (go t)))
+      (cases :check
+        ("inactive cursor status" 0 (status good))
+        ("inactive cursor exact page"
+         (equal (part-items good) (list (sy/AnsRows 1 q (list row) nil))))
+        ("active invalid cursor status" 6 (status refused))
+        ("active invalid cursor exact refusal"
+         (and (null (part-items refused)) (not (sy/respondresult-changed refused))
+              (equal (sy/respondresult-replica refused) b))))))
+
+  ;; Three present rows leave exactly room bytes; the next query asks for one absent marker.
+  (def- absent-page ((room i64)) -> sy/RespondResult
+    (let* ((empty (body-row 1 0)) (unit (sy/sync-row-est-bytes empty))
+           (payload (fx- (fx- (sy/SYNC-MAX-ROW-BYTES) room) (fx* 3 unit))) (share (fx/ payload 3))
+           (rows (list (body-row 1 share) (body-row 2 share)
+                       (body-row 3 (fx- payload (fx* 2 share)))))
+           (b (with-rows (replica 2 (list (body-table))) 1 rows)))
+      (ask b (list (sy/ReqRowsFor 1 (ordered-keys b)) (sy/ReqRowsFor 1 (list 99999))) (ROOMY))))
+
+  ;; An absent marker costs 16 budget bytes: exactly 16 succeeds, 15 produces the precise retry tag.
+  (def absent-byte-border () -> bool
+    (let ((full (absent-page 16)) (short (absent-page 15)))
+      (cases :check
+        ("absent marker exact-fit status" 0 (status full))
+        ("absent marker exact-fit output"
+         (match (part-items full)
+           ((list (sy/AnsRowsFor 1 its nil) (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent 99999)) nil))
+            (fx= (len its) 3)) (_ nil)))
+        ("absent marker one-byte-short status" 0 (status short))
+        ("absent marker one-byte-short output"
+         (match (part-items short)
+           ((list (sy/AnsRowsFor 1 its nil) (sy/AnsRetry 5 1 q))
+            (and (fx= (len its) 3) (equal q (ft/prefix-root)))) (_ nil))))))
+)
