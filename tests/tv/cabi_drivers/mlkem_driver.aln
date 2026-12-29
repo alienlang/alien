@@ -1,0 +1,10 @@
+;;; tests/tv/cabi_drivers/mlkem_driver.aln -- Calls the certified Barrett reduction of lib/crypto_mlkem_ntt.aln (FIPS 203,
+;;; q = 3329) through the C ABI. Prints MLKEM_REAL_OK, or exits with the number of the first check that failed.
+
+(import cabi_drivers.reduction :only (run-reduction))
+(extern-c barrett-mix "guard_real_mlkem_barrett_mix" ((x i64)) -> i64)
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (run-reduction (lambda ((x i64)) -> i64 (barrett-mix x))
+                 (vec 0 1664 1665 3329 10000 32767) (vec 0 1664 -1664 0 13 -523) "MLKEM_REAL_OK"))

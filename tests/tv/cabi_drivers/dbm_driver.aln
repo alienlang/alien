@@ -1,0 +1,21 @@
+;;; tests/tv/cabi_drivers/dbm_driver.aln -- Calls the certified block count of lib/db_mobile/segment.aln through the C ABI at the
+;;; edges of its 64 KiB blocks. Prints DBM_REAL_OK, or exits with the number of the first check that failed.
+
+(import cabi_drivers.kit :only (abi-version lib-init lib-detach lib-shutdown fail all-from passed))
+(extern-c blocks "guard_real_adms_v2_blocks" ((plen i64)) -> i64)
+
+;; Vector i: a payload length and its block count.
+(def- check-vector ((i i64)) -> i64 (!io !ffi)
+  (let ((n (at (vec -5 0 1 65535 65536 65537 131072 131073 1048576 1048577) i))
+        (want (at (vec 0 0 1 1 1 2 2 3 16 17) i)))
+    (if (= (blocks n) want) 0 (fail (fx+ 2 i) (cat "blocks of " (str n))))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (if (not (and (= (abi-version) 1) (= (lib-init) 0)))
+    (fail 1 "abi version or init")
+    (let ((status (all-from 0 10 check-vector)))
+      (cond
+        ((not (fx= status 0)) status)
+        ((not (and (= (lib-detach) 0) (= (lib-shutdown) 0))) (fail 12 "thread detach or shutdown"))
+        (t (passed "DBM_REAL_OK"))))))

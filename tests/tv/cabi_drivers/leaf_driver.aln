@@ -1,0 +1,41 @@
+;;; tests/tv/cabi_drivers/leaf_driver.aln -- Calls all 5 exports and the lifecycle of oss_pure_leaf_lib.aln through the C ABI.
+;;; Prints LEAF_CABI_OK, or exits with the number of the first check that failed.
+
+(import cabi_drivers.kit :only (abi-version lib-init lib-detach lib-shutdown fail all-from passed))
+(extern-c zigzag-encode "guard_oss_zigzag_encode" ((n i64)) -> i64)
+(extern-c zigzag-decode "guard_oss_zigzag_decode" ((z i64)) -> i64)
+(extern-c popmix "guard_oss_bitset_popmix" ((a i64) (b i64)) -> i64)
+(extern-c clz-ctz "guard_oss_bitset_clz_ctz" ((w i64)) -> i64)
+(extern-c classify-tier "guard_oss_classify_tier" ((v i64)) -> i64)
+
+;; Round trip of vector i, with its zigzag code.
+(def- check-zigzag ((i i64)) -> i64 (!io !ffi)
+  (let* ((n (at (vec 0 -1 1 -2 2 -42 42 -100000 100000) i))
+         (z (at (vec 0 1 2 3 4 83 84 199999 200000) i))
+         (e (zigzag-encode n)))
+    (if (and (= e z) (= (zigzag-decode e) n)) 0 (fail (fx+ 10 i) (cat "zigzag of " (str n) " gave " (str e))))))
+
+;; Bit metrics and tiers.
+(def- check-bits () -> i64 (!io !ffi)
+  (cond
+    ((not (= (popmix 21845 13107) 52944)) (fail 20 "popmix 21845 13107"))
+    ((not (= (popmix 986895 61680) 87295)) (fail 21 "popmix 986895 61680"))
+    ((not (= (clz-ctz 0) 4210688)) (fail 22 "clz-ctz 0"))
+    ((not (= (clz-ctz 16) 3867649)) (fail 23 "clz-ctz 16"))
+    ((not (= (clz-ctz 65792) 3082242)) (fail 24 "clz-ctz 65792"))
+    ((not (and (= (classify-tier -50) -1) (= (classify-tier 0) 0) (= (classify-tier 7) 1) (= (classify-tier 100) 2)
+               (= (classify-tier 2000) 3) (= (classify-tier 10000) 4) (= (classify-tier 100000) 5)))
+     (fail 25 "classify-tier"))
+    (t 0)))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (cond
+    ((not (= (abi-version) 1)) (fail 1 "abi version"))
+    ((not (= (lib-init) 0)) (fail 2 "init"))
+    (t (let* ((zigzag (all-from 0 9 check-zigzag)) (status (if (fx= zigzag 0) (check-bits) zigzag)))
+         (cond
+           ((not (fx= status 0)) status)
+           ((not (= (lib-detach) 0)) (fail 26 "thread detach"))
+           ((not (= (lib-shutdown) 0)) (fail 27 "shutdown"))
+           (t (passed "LEAF_CABI_OK")))))))

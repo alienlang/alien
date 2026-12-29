@@ -8,12 +8,13 @@
 ;;; Checks non-executable `.o` mode, exact SHA-256 byte parity vs unverified `--lib --out-obj`, complete
 ;;; certificate bundle, default `alien-tv --check-obj-cert` Lean 4.36.0 proof replay + `--integrity-only`,
 ;;; independent `run_verify.aln --audit-lean-file` + Lean `-DwarningAsError=true` (`0 sorry`, standard axioms),
-;;; live host `cc` C-ABI link-and-run against concrete test vectors (with graceful `[PASSED-WITH-SKIPS]` if
-;;; `cc` is absent), and 2 single-byte adversarial tamper checks (x86-64 + AArch64).
+;;; live C-ABI calls from the Alien drivers in cabi_drivers/ against concrete test vectors (`[PASSED-WITH-SKIPS]` without a C
+;;; compiler to link them), and 2 single-byte adversarial tamper checks (x86-64 + AArch64).
 
 (import sh :as sh)
 (import str :as s)
 (import crypto :as cr)
+(import tv_cabi_link :only (host-cc check-driver))
 
 ;; Resolve repository root from current working directory.
 (def- detect-root () -> str (!fs-ro !exec !try)
@@ -43,14 +44,6 @@
               ((not (null (find-on-path "lean"))) (find-on-path "lean"))
               (t (sh/find-lean)))))
     (if (not (null l)) l (error "Lean 4.36.0 is required for tv_real_lib_cert_test (fail-closed)"))))
-
-;; Optional C compiler discovery for live x86-64 C-ABI link-and-run checks.
-(def- find-optional-cc () -> str (!fs-ro !exec !try)
-  (let ((c1 (find-on-path "cc")))
-    (if (not (null c1))
-      c1
-      (let ((c2 (find-on-path "gcc")))
-        (if (not (null c2)) c2 "")))))
 
 ;; Execute `argv` and raise a descriptive error on non-zero exit status.
 (def- must-exec ((label str) (argv (list str))) -> str (!io !exec !try)
@@ -201,109 +194,6 @@
     "  (fx+ (fxshl (mldsa/reduce32 x) 8) (i64-popcnt x)))\n"
     "(export-c \"real_mldsa_reduce32_mix\" real-mldsa-reduce32-mix ((x i64)) -> i64)\n"))
 
-;; C caller verifying `lib/webp_mods/webp_riff_geom.aln` exports against concrete RFC 9649 chunk vectors.
-(def- c-harness-webp () -> str
-  (cat
-    "#include <stdio.h>\n#include <stdint.h>\n"
-    "extern uint32_t alien_abi_version(void);\n"
-    "extern int32_t alien_lib_init(void);\n"
-    "extern int32_t alien_lib_thread_detach(void);\n"
-    "extern int32_t alien_lib_shutdown(void);\n"
-    "extern int64_t real_riff_next(int64_t pos, int64_t payload);\n"
-    "extern int64_t real_riff_next_pop(int64_t pos, int64_t payload);\n"
-    "int main(void) {\n"
-    "  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
-    "  if (real_riff_next(12, 0) != 20) return 2;\n"
-    "  if (real_riff_next(12, 1) != 22) return 3;\n"
-    "  if (real_riff_next(12, 10) != 30) return 4;\n"
-    "  if (real_riff_next(100, 15) != 124) return 5;\n"
-    "  if (real_riff_next(4096, 65535) != 69640) return 6;\n"
-    "  if (real_riff_next_pop(12, 0) != 20) return 7;\n"
-    "  if (real_riff_next_pop(12, 1) != 23) return 8;\n"
-    "  if (real_riff_next_pop(100, 15) != 128) return 9;\n"
-    "  if (real_riff_next_pop(4096, 65535) != 69656) return 10;\n"
-    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 11;\n"
-    "  printf(\"WEBP_REAL_OK\\n\"); return 0;\n}\n"))
-
-;; C caller verifying `lib/db_mobile/segment.aln` ADMS v2 64 KiB block-count boundary vectors.
-(def- c-harness-dbm () -> str
-  (cat
-    "#include <stdio.h>\n#include <stdint.h>\n"
-    "extern uint32_t alien_abi_version(void);\n"
-    "extern int32_t alien_lib_init(void);\n"
-    "extern int32_t alien_lib_thread_detach(void);\n"
-    "extern int32_t alien_lib_shutdown(void);\n"
-    "extern int64_t real_adms_v2_blocks(int64_t plen);\n"
-    "int main(void) {\n"
-    "  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
-    "  if (real_adms_v2_blocks(-5) != 0) return 2;\n"
-    "  if (real_adms_v2_blocks(0) != 0) return 3;\n"
-    "  if (real_adms_v2_blocks(1) != 1) return 4;\n"
-    "  if (real_adms_v2_blocks(65535) != 1) return 5;\n"
-    "  if (real_adms_v2_blocks(65536) != 1) return 6;\n"
-    "  if (real_adms_v2_blocks(65537) != 2) return 7;\n"
-    "  if (real_adms_v2_blocks(131072) != 2) return 8;\n"
-    "  if (real_adms_v2_blocks(131073) != 3) return 9;\n"
-    "  if (real_adms_v2_blocks(1048576) != 16) return 10;\n"
-    "  if (real_adms_v2_blocks(1048577) != 17) return 11;\n"
-    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 12;\n"
-    "  printf(\"DBM_REAL_OK\\n\"); return 0;\n}\n"))
-
-;; C caller verifying `lib/crypto_mlkem_ntt.aln` FIPS 203 q=3329 Barrett reduction vectors.
-(def- c-harness-mlkem () -> str
-  (cat
-    "#include <stdio.h>\n#include <stdint.h>\n"
-    "extern uint32_t alien_abi_version(void);\n"
-    "extern int32_t alien_lib_init(void);\n"
-    "extern int32_t alien_lib_thread_detach(void);\n"
-    "extern int32_t alien_lib_shutdown(void);\n"
-    "extern int64_t real_mlkem_barrett_mix(int64_t x);\n"
-    "static int64_t want(int64_t r, uint64_t x) { return r * INT64_C(256) + __builtin_popcountll(x); }\n"
-    "int main(void) {\n"
-    "  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
-    "  if (real_mlkem_barrett_mix(0) != want(0, 0)) return 2;\n"
-    "  if (real_mlkem_barrett_mix(1664) != want(1664, 1664)) return 3;\n"
-    "  if (real_mlkem_barrett_mix(1665) != want(-1664, 1665)) return 4;\n"
-    "  if (real_mlkem_barrett_mix(3329) != want(0, 3329)) return 5;\n"
-    "  if (real_mlkem_barrett_mix(10000) != want(13, 10000)) return 6;\n"
-    "  if (real_mlkem_barrett_mix(32767) != want(-523, 32767)) return 7;\n"
-    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 8;\n"
-    "  printf(\"MLKEM_REAL_OK\\n\"); return 0;\n}\n"))
-
-;; C caller verifying `lib/crypto_mldsa_ntt.aln` FIPS 204 q=8380417 reduce32 vectors.
-(def- c-harness-mldsa () -> str
-  (cat
-    "#include <stdio.h>\n#include <stdint.h>\n"
-    "extern uint32_t alien_abi_version(void);\n"
-    "extern int32_t alien_lib_init(void);\n"
-    "extern int32_t alien_lib_thread_detach(void);\n"
-    "extern int32_t alien_lib_shutdown(void);\n"
-    "extern int64_t real_mldsa_reduce32_mix(int64_t x);\n"
-    "static int64_t want(int64_t r, uint64_t x) { return r * INT64_C(256) + __builtin_popcountll(x); }\n"
-    "int main(void) {\n"
-    "  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
-    "  if (real_mldsa_reduce32_mix(0) != want(0, 0)) return 2;\n"
-    "  if (real_mldsa_reduce32_mix(4194303) != want(4194303, 4194303)) return 3;\n"
-    "  if (real_mldsa_reduce32_mix(4194304) != want(-4186113, 4194304)) return 4;\n"
-    "  if (real_mldsa_reduce32_mix(8380417) != want(0, 8380417)) return 5;\n"
-    "  if (real_mldsa_reduce32_mix(16760834) != want(0, 16760834)) return 6;\n"
-    "  if (real_mldsa_reduce32_mix(20000000) != want(3239166, 20000000)) return 7;\n"
-    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 8;\n"
-    "  printf(\"MLDSA_REAL_OK\\n\"); return 0;\n}\n"))
-
-;; Compile and run a temporary C caller against certified object `obj-p`, verifying `want-out`.
-(def- maybe-link-and-run-c ((cc str) (td str) (name str) (c-src str) (obj-p str) (want-out str)) -> i64 (!io !fs !exec !try)
-  (if (equal cc "")
-    (progn (print (cat "  [SKIP] " name ": live C-ABI link-and-run skipped (no host cc/gcc)")) 0)
-    (let* ((c-path (sh/path-join td (cat name "_harness.c")))
-           (exe-path (sh/path-join td (cat name "_runner")))
-           (_wc (write-file c-path c-src))
-           (_cc (must-exec (cat name " cc link") (list cc "-O2" c-path obj-p "-lpthread" "-o" exe-path)))
-           (out (s/trim (must-exec (cat name " C-ABI run") (list exe-path)))))
-      (if (equal out want-out)
-        0
-        (error (cat name ": C-ABI runner output mismatch: got=" out " want=" want-out))))))
-
 ;; Certify wrapper `src-p` importing real `lib/` modules, check byte parity vs unverified `--lib --out-obj`,
 ;; replay Lean 4.36.0 via `alien-tv --check-obj-cert`, and audit `TvCert.lean`.
 (def- certify-real-lib-obj ((root str) (td str) (lean str) (name str) (src-p str)
@@ -370,7 +260,7 @@
          0)))))
 
 ;; Execute all 10 real-library certifications + 6 live C-ABI runs + 2 adversarial tamper checks inside `td`.
-(def- run-all-cases ((root str) (td str) (lean str) (cc str)) -> i64 (!io !fs !exec !try)
+(def- run-all-cases ((root str) (td str) (lean str) (cc (list str))) -> i64 (!io !fs !exec !try)
   (let* ((w-webp (sh/path-join td "wrap_webp_riff.aln"))
          (w-dbm (sh/path-join td "wrap_dbm_seg.aln"))
          (w-mlkem (sh/path-join td "wrap_mlkem.aln"))
@@ -381,35 +271,35 @@
          (_w4 (write-file w-mldsa (wrap-mldsa-src)))
          ;; 1-3: Real lib/webp_mods/webp_riff_geom.aln (x86-64 -O2, x86-64 -O1, AArch64 -O2)
          (p1 (certify-real-lib-obj root td lean "webp_riff_x64_o2" w-webp (list "-O2") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" t))
-         (_c1 (maybe-link-and-run-c cc td "webp_riff_x64_o2" (c-harness-webp) (car p1) "WEBP_REAL_OK"))
+         (_c1 (check-driver root td cc "webp_riff_x64_o2" "webp" "" (car p1) "WEBP_REAL_OK"))
          (p2 (certify-real-lib-obj root td lean "webp_riff_x64_o1" w-webp (list "-O1") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
-         (_c2 (maybe-link-and-run-c cc td "webp_riff_x64_o1" (c-harness-webp) (car p2) "WEBP_REAL_OK"))
+         (_c2 (check-driver root td cc "webp_riff_x64_o1" "webp" "" (car p2) "WEBP_REAL_OK"))
          (_p3 (certify-real-lib-obj root td lean "webp_riff_a64_o2" w-webp
                 (list "-O2" "--target" "aarch64-linux") "A64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
          ;; 4-6: Real lib/db_mobile/segment.aln (x86-64 -O2, x86-64 -O1, AArch64 -O2)
          (p4 (certify-real-lib-obj root td lean "dbm_seg_x64_o2" w-dbm (list "-O2") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" t))
-         (_c4 (maybe-link-and-run-c cc td "dbm_seg_x64_o2" (c-harness-dbm) (car p4) "DBM_REAL_OK"))
+         (_c4 (check-driver root td cc "dbm_seg_x64_o2" "dbm" "" (car p4) "DBM_REAL_OK"))
          (p5 (certify-real-lib-obj root td lean "dbm_seg_x64_o1" w-dbm (list "-O1") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
-         (_c5 (maybe-link-and-run-c cc td "dbm_seg_x64_o1" (c-harness-dbm) (car p5) "DBM_REAL_OK"))
+         (_c5 (check-driver root td cc "dbm_seg_x64_o1" "dbm" "" (car p5) "DBM_REAL_OK"))
          (_p6 (certify-real-lib-obj root td lean "dbm_seg_a64_o2" w-dbm
                 (list "-O2" "--target" "aarch64-linux") "A64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
          ;; 7-8: Real lib/crypto_mlkem_ntt.aln (x86-64 -O2, AArch64 -O2)
          (p7 (certify-real-lib-obj root td lean "mlkem_ntt_x64_o2" w-mlkem (list "-O2") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
-         (_c7 (maybe-link-and-run-c cc td "mlkem_ntt_x64_o2" (c-harness-mlkem) (car p7) "MLKEM_REAL_OK"))
+         (_c7 (check-driver root td cc "mlkem_ntt_x64_o2" "mlkem" "" (car p7) "MLKEM_REAL_OK"))
          (p8 (certify-real-lib-obj root td lean "mlkem_ntt_a64_o2" w-mlkem
                (list "-O2" "--target" "aarch64-linux") "A64_ELF64_OBJ_BIN_AND_LEAN_TCB" t))
          ;; 9-10: Real lib/crypto_mldsa_ntt.aln (x86-64 -O2, AArch64 -O2)
          (p9 (certify-real-lib-obj root td lean "mldsa_ntt_x64_o2" w-mldsa (list "-O2") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
-         (_c9 (maybe-link-and-run-c cc td "mldsa_ntt_x64_o2" (c-harness-mldsa) (car p9) "MLDSA_REAL_OK"))
+         (_c9 (check-driver root td cc "mldsa_ntt_x64_o2" "mldsa" "" (car p9) "MLDSA_REAL_OK"))
          (_p10 (certify-real-lib-obj root td lean "mldsa_ntt_a64_o2" w-mldsa
                  (list "-O2" "--target" "aarch64-linux") "A64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
          ;; Adversarial 1-byte tamper checks on certified x86-64 and AArch64 real-library .o artifacts
          (_t1 (assert-single-byte-tamper-rejected root td "tamper_dbm_x64_o2" (car p4) (cdr p4) 512))
          (_t2 (assert-single-byte-tamper-rejected root td "tamper_mlkem_a64_o2" (car p8) (cdr p8) 512))
-         (st-tag (if (equal cc "") "[PASSED-WITH-SKIPS]" "[PASS]"))
-         (c-msg (if (equal cc "")
-                  "6/6 x86-64 live cc C-ABI runs skipped (no host cc/gcc)"
-                  "6/6 x86-64 live cc C-ABI runs passed")))
+         (st-tag (if (null cc) "[PASSED-WITH-SKIPS]" "[PASS]"))
+         (c-msg (if (null cc)
+                  "6/6 x86-64 live C-ABI runs skipped (no C compiler to link them)"
+                  "6/6 x86-64 live C-ABI runs passed")))
     (print (cat st-tag " tv_real_lib_cert_test: 10/10 real lib/ --lib --out-obj certifications (x86-64 + AArch64) + "
                 c-msg " + 2/2 adversarial tamper checks passed!"))
     0))
@@ -418,7 +308,7 @@
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((root (detect-root))
          (lean (must-find-lean))
-         (cc (find-optional-cc))
+         (cc (host-cc))
          (rt (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_tv_real_lib_cert_XXXXXX") ""))
          (td (s/trim (at rt 1))))
     (if (or (not (fx= (at rt 0) 0)) (equal td ""))

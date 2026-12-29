@@ -1,0 +1,31 @@
+;;; tests/tv/cabi_drivers/kit.aln -- Lifecycle calls and failure exits shared by the native C-ABI drivers of tests/tv/.
+;;;
+;;; tv_cabi_link.aln links each driver with one certified `--lib` object and with the register guards of
+;;; lib/ml/cabi_callee_guard.aln. guard_NAME calls NAME of the library, with its `--lib-prefix` if it has one, and stops the
+;;; program if a callee-saved register or the stack pointer did not survive. A symbol that the object lacks fails the link.
+
+(module cabi_drivers.kit
+  (export abi-version lib-init lib-detach lib-shutdown fail all-from passed)
+  (extern-c c-abi-version "guard_alien_abi_version" () -> u32)
+  (extern-c c-lib-init "guard_alien_lib_init" () -> i32)
+  (extern-c c-lib-detach "guard_alien_lib_thread_detach" () -> i32)
+  (extern-c c-lib-shutdown "guard_alien_lib_shutdown" () -> i32)
+
+  ;; The four lifecycle entry points of the linked library.
+  (def abi-version () -> i64 !ffi (c-abi-version))
+  (def lib-init () -> i64 !ffi (c-lib-init))
+  (def lib-detach () -> i64 !ffi (c-lib-detach))
+  (def lib-shutdown () -> i64 !ffi (c-lib-shutdown))
+
+  ;; Names the check that failed on stderr. Returns its exit status.
+  (def fail ((status i64) (what str)) -> i64 !io
+    (progn (print-err (cat "check " (str status) " failed: " what)) status))
+
+  ;; Runs (check i) for i, i + 1, ... n - 1 up to the first nonzero status. Returns that status, or 0.
+  (def all-from ((i i64) (n i64) (check (fn (i64) i64 (!io !ffi)))) -> i64 (!io !ffi)
+    (if (fx>= i n) 0
+      (let ((status (check i))) (if (fx= status 0) (all-from (fx+ i 1) n check) status))))
+
+  ;; Prints the token that the suite expects from a run whose checks all held. Returns the exit status 0.
+  (def passed ((token str)) -> i64 !io (progn (print token) 0))
+)

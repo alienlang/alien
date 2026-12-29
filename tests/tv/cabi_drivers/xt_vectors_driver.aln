@@ -1,0 +1,52 @@
+;;; tests/tv/cabi_drivers/xt_vectors_driver.aln -- Calls all 7 exports of oss_cross_target_lib.aln through the C ABI on 102
+;;; edge-case vectors and prints one `export:vector=result` line for each. tv_cross_target_lib_test.aln compares the text with
+;;; that of the Wasm32 builds. Exits with the number of the first check that failed.
+
+(import cabi_drivers.kit :only (abi-version lib-init lib-detach lib-shutdown fail all-from))
+(extern-c zigzag-encode "guard_oss_xt_zigzag_encode" ((n i64)) -> i64)
+(extern-c zigzag-decode "guard_oss_xt_zigzag_decode" ((z i64)) -> i64)
+(extern-c bitops-pack "guard_oss_xt_bitops_pack" ((a i64) (b i64)) -> i64)
+(extern-c mix-hash "guard_oss_xt_mix_hash" ((seed i64) (key i64)) -> i64)
+(extern-c crc-mix "guard_oss_xt_crc_mix" ((crc i64) (data i64)) -> i64)
+(extern-c tier-clamped "guard_oss_xt_tier_clamped" ((v i64)) -> i64)
+(extern-c weighted-arith "guard_oss_xt_weighted_arith" ((a i64) (b i64)) -> i64)
+
+;; Inputs of the one-argument exports. The first 16 fit in 60 bits, so zigzag must restore them.
+(def- u1 () -> (vec i64)
+  (vec 0 1 -1 2 -2 7 -7 16 -16 255 -256 65535 -65536 384307168202282325 -576460752303423488 576460752303423487
+       -1152921504606846976 1152921504606846975))
+
+;; First and second inputs of the two-argument exports.
+(def- pa () -> (vec i64)
+  (vec 0 0 1 -1 -1 21845 986895 -42 1152921504606846975 -1152921504606846976 384307168202282325 -576460752303423488))
+(def- pb () -> (vec i64)
+  (vec 0 1 0 -1 0 13107 61680 99991 -1152921504606846976 1152921504606846975 768614336404564650 576460752303423487))
+
+;; Prints the result r of export tag on vector i.
+(def- show ((tag str) (i i64) (r i64)) -> i64 !io (progn (print (cat tag ":" (str i) "=" (str r))) 0))
+
+;; One-argument exports on vector i.
+(def- run-unary ((i i64)) -> i64 (!io !ffi)
+  (let* ((x (at (u1) i)) (e (zigzag-encode x)) (d (zigzag-decode x)) (tier (tier-clamped x)))
+    (if (and (fx< i 16) (not (= (zigzag-decode e) x)))
+      (fail 2 (cat "zigzag round trip of " (str x)))
+      (progn (show "ze" i e) (show "zd" i d) (show "tc" i tier) 0))))
+
+;; Two-argument exports on vector i.
+(def- run-binary ((i i64)) -> i64 (!io !ffi)
+  (let ((a (at (pa) i)) (b (at (pb) i)))
+    (show "bp" i (bitops-pack a b))
+    (show "mh" i (mix-hash a b))
+    (show "cm" i (crc-mix a b))
+    (show "wa" i (weighted-arith a b))
+    0))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (if (not (and (= (abi-version) 1) (= (lib-init) 0)))
+    (fail 1 "abi version or init")
+    (let* ((unary (all-from 0 18 run-unary)) (status (if (fx= unary 0) (all-from 0 12 run-binary) unary)))
+      (cond
+        ((not (fx= status 0)) status)
+        ((not (and (= (lib-detach) 0) (= (lib-shutdown) 0))) (fail 3 "thread detach or shutdown"))
+        (t 0)))))

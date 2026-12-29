@@ -1,0 +1,24 @@
+;;; tests/tv/cabi_drivers/reduction.aln -- The part that the ML-KEM and ML-DSA drivers share: both wrappers under test return
+;;; the residue times 256 plus the number of set bits of the input.
+
+(module cabi_drivers.reduction
+  (export run-reduction)
+  (import cabi_drivers.kit :only (abi-version lib-init lib-detach lib-shutdown fail all-from passed))
+
+  ;; Set bits of x >= 0, counted without the i64-popcnt instruction that the certified wrapper uses.
+  (def- set-bits ((x i64)) -> i64 (if (= x 0) 0 (+ (mod x 2) (set-bits (/ x 2)))))
+
+  ;; Checks reduce on inputs xs against residues rs, 6 vectors with exit statuses 2 to 7. Prints token after a clean run.
+  (def run-reduction ((reduce (fn (i64) i64 !ffi)) (xs (vec i64)) (rs (vec i64)) (token str)) -> i64 (!io !ffi)
+    (if (not (and (= (abi-version) 1) (= (lib-init) 0)))
+      (fail 1 "abi version or init")
+      (let ((status (all-from 0 6
+                      (lambda ((i i64)) -> i64
+                        (let ((x (at xs i)))
+                          (if (= (reduce x) (+ (* (at rs i) 256) (set-bits x))) 0
+                            (fail (fx+ 2 i) (cat "reduction of " (str x)))))))))
+        (cond
+          ((not (fx= status 0)) status)
+          ((not (and (= (lib-detach) 0) (= (lib-shutdown) 0))) (fail 8 "thread detach or shutdown"))
+          (t (passed token))))))
+)

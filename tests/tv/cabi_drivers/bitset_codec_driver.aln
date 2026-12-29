@@ -1,0 +1,28 @@
+;;; tests/tv/cabi_drivers/bitset_codec_driver.aln -- Calls all 6 exports and the lifecycle of oss_bitset_codec_lib.aln through
+;;; the C ABI. Prints BC_CABI_OK, or exits with the number of the first check that failed.
+
+(import cabi_drivers.kit :only (abi-version lib-init lib-detach lib-shutdown fail passed))
+(extern-c zigzag-enc "guard_oss_codec_zigzag_enc" ((n i64)) -> i64)
+(extern-c zigzag-dec "guard_oss_codec_zigzag_dec" ((z i64)) -> i64)
+(extern-c tier "guard_oss_codec_tier" ((v i64)) -> i64)
+(extern-c popsum "guard_oss_bitset_popsum" ((n i64)) -> i64)
+(extern-c slice-copy-xor "guard_oss_bitset_slice_copy_xor" ((n i64)) -> i64)
+(extern-c vec-checksum "guard_oss_i32_vec_checksum" ((n i64)) -> i64)
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (cond
+    ((not (= (abi-version) 1)) (fail 1 "abi version"))
+    ((not (= (lib-init) 0)) (fail 2 "init"))
+    ((not (and (= (zigzag-enc 0) 0) (= (zigzag-enc -1) 1) (= (zigzag-enc -77) 153) (= (zigzag-dec 153) -77)
+               (= (zigzag-enc 77) 154) (= (zigzag-dec 154) 77)))
+     (fail 3 "zigzag"))
+    ((not (and (= (tier -200) -2) (= (tier -5) -1) (= (tier 0) 0) (= (tier 15) 1) (= (tier 500) 2) (= (tier 2000) 3)))
+     (fail 4 "tier"))
+    ((not (and (= (popsum 0) 0) (= (popsum 16) 309) (= (popsum 64) 1250))) (fail 5 "popsum"))
+    ((not (and (= (slice-copy-xor 8) 5535146739) (= (slice-copy-xor 32) 21922335156))) (fail 6 "slice copy and xor"))
+    ((not (and (= (vec-checksum 0) 0) (= (vec-checksum 10) 14191746394398587) (= (vec-checksum 25) 821342166775626941)))
+     (fail 7 "i32 vector checksum"))
+    ((not (= (lib-detach) 0)) (fail 8 "thread detach"))
+    ((not (= (lib-shutdown) 0)) (fail 9 "shutdown"))
+    (t (passed "BC_CABI_OK"))))
