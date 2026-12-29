@@ -483,29 +483,12 @@
 ;; Validate one bodyless trait method spec and return its (vec name params ret contracts nil) record.
 (def xan-t9c-parse-method (spec tvlc tname mts)
   (let ((ctx (cat "trait method in trait " (str tname))))
-    (cond
-      ((not (and (pairp spec) (xan-proper-list-p spec) (fx>= (xan-proper-list-len spec) 4)))
-       (xan-err-cat "Malformed " ctx))
-      ((not (and (xan-name-sym-p (car spec))
-                 (not (xan-sym-bang-p (car spec))) (not (xan-has-slash-p (str (car spec))))))
-       (xan-err-cat "Invalid method name in " ctx))
-      ((xan-t9c-reserved-name-p (car spec))
-       (xan-err-cat "A trait method may not redefine a builtin or special name: " (str (car spec))))
-      ((not (xan-proper-list-p (nth 1 spec)))
-       (xan-err-cat "Malformed parameter list in " (cat ctx (cat ": " (str (car spec))))))
-      ((null (nth 1 spec))
-       (xan-err-cat "A trait method needs a receiver parameter in " (cat ctx (cat ": " (str (car spec))))))
-      ((not (xan-arrow-sym-p (nth 2 spec)))
-       (xan-err-cat "Missing -> return type in " (cat ctx (cat ": " (str (car spec))))))
-      ((not (xan-t9c-mtype-ok-p (nth 3 spec) tvlc mts))
-       (xan-err-cat "Unmodelled trait method return type in " (cat ctx (cat ": " (str (car spec))))))
-      (t
-       (let ((mctx (cat ctx (cat ": " (str (car spec))))))
-         (xan-let-ok ((pv (xan-t9c-parse-mparams (nth 1 spec) tvlc (map) nil mctx mts))
-                      (cs (xan-t9c-parse-contracts (cdr (cdr (cdr (cdr spec)))) nil mctx)))
-           (if (not (equal (xan-t9c-lc (nth 1 (car pv))) tvlc))
-             (xan-err-cat "A trait method must take the trait type as its first parameter in " mctx)
-             (cons t (vec (car spec) pv (nth 3 spec) cs nil)))))))))
+    (xan-let-ok ((mr (xan-t9c-parse-method-sig spec tvlc mts ctx)))
+      (let ((mctx (cat ctx (cat ": " (str (at mr 0))))))
+        ;; Report invalid contracts before an invalid receiver, as in the original bodyless parser.
+        (xan-let-ok ((cs (xan-t9c-parse-contracts (cdr (cdr (cdr (cdr spec)))) nil mctx))
+                     (_rc (xan-t9c-check-method-receiver (at mr 1) tvlc mctx)))
+          (cons t (vec (at mr 0) (at mr 1) (at mr 2) cs nil)))))))
 
 ;; Validate one Wave-T11 default trait method `(def m ((x a) ...) -> R contract... body...)`. Its signature is
 ;; checked exactly as a bodyless spec; the body is kept so every impl that omits the method inherits it and
@@ -514,18 +497,18 @@
   (let ((ctx (cat "default method in trait " (str tname))))
     (if (not (and (xan-proper-list-p d) (fx>= (xan-proper-list-len d) 5)))
       (xan-err-cat "Malformed " ctx)
-      (xan-let-ok ((mr (xan-t9c-parse-method-sig (cdr d) tvlc tname mts ctx))
-                   (sp (xan-t9c-split-impl-tail (cdr (cdr (cdr (cdr (cdr d))))) nil
-                         (cat ctx (cat ": " (str (cadr d)))))))
-        (cons t (vec (at mr 0) (at mr 1) (at mr 2) (car sp) (cdr sp)))))))
+      (xan-let-ok ((mr (xan-t9c-parse-method-sig (cdr d) tvlc mts ctx)))
+        (let ((mctx (cat ctx (cat ": " (str (at mr 0))))))
+          (xan-let-ok ((_rc (xan-t9c-check-method-receiver (at mr 1) tvlc mctx))
+                       (sp (xan-t9c-split-impl-tail (cdr (cdr (cdr (cdr (cdr d))))) nil mctx)))
+            (cons t (vec (at mr 0) (at mr 1) (at mr 2) (car sp) (cdr sp)))))))))
 
-;; Shared signature check of a trait method, over the `(name params -> ret ...)` tail both the bodyless and
-;; the default spellings share. It returns the record without contracts or body, which each caller fills in.
-(def xan-t9c-parse-method-sig (spec tvlc tname mts ctx)
+;; Shared signature check over `(name params -> ret ...)` without contracts or a body.
+(def xan-t9c-parse-method-sig (spec tvlc mts ctx)
   (cond
     ((not (and (pairp spec) (xan-proper-list-p spec) (fx>= (xan-proper-list-len spec) 4)))
      (xan-err-cat "Malformed " ctx))
-    ((not (and (symbolp (car spec)) (not (null (car spec))) (not (eq (car spec) t))
+    ((not (and (xan-name-sym-p (car spec))
                (not (xan-sym-bang-p (car spec))) (not (xan-has-slash-p (str (car spec))))))
      (xan-err-cat "Invalid method name in " ctx))
     ((xan-t9c-reserved-name-p (car spec))
@@ -541,9 +524,13 @@
     (t
      (let ((mctx (cat ctx (cat ": " (str (car spec))))))
        (xan-let-ok ((pv (xan-t9c-parse-mparams (nth 1 spec) tvlc (map) nil mctx mts)))
-         (if (not (equal (xan-t9c-lc (nth 1 (car pv))) tvlc))
-           (xan-err-cat "A trait method must take the trait type as its first parameter in " mctx)
-           (cons t (vec (car spec) pv (nth 3 spec)))))))))
+         (cons t (vec (car spec) pv (nth 3 spec))))))))
+
+;; Each spelling checks the receiver at its original point relative to parsing the tail.
+(def- xan-t9c-check-method-receiver (pv tvlc mctx)
+  (if (not (equal (xan-t9c-lc (nth 1 (car pv))) tvlc))
+    (xan-err-cat "A trait method must take the trait type as its first parameter in " mctx)
+    (cons t nil)))
 
 ;; Dispatch one trait member to the bodyless or the default-method parser.
 (def xan-t9c-parse-trait-item (spec tvlc tname mts)
