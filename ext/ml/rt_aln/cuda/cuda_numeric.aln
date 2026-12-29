@@ -3,8 +3,8 @@
   (import cuda_runtime :as rt)
   (import ml.num :as num)
   (import ml.math_pure :as mp)
-  (export f32 finite? f32-wire load-value store-value sigmoid fp8-decode fp8-encode
-          half-decode half-encode bf16-encode round-i8 nf4-value swish-row swish-backward
+  (export f32 finite? f32-wire load-value store-value fp8-decode fp8-encode half-encode
+          bf16-encode round-i8 nf4-value swish-row swish-backward
           row-scale)
 
   ;; Narrow each native float operation at exactly the CPU reference assignment boundary.
@@ -19,7 +19,7 @@
   (def f32-wire ((x f64)) -> str (rt/wire-int (f64->f32-bits x) 4))
 
   ;; Widen binary16 exactly, including signed zero, infinity and NaN.
-  (def half-decode ((h int)) -> f64
+  (def- half-decode ((h int)) -> f64
     (let* ((neg (>= h 32768)) (mag (mod h 32768)) (e (/ mag 1024)) (m (mod mag 1024))
            (v (cond ((= e 0) (f64* (f64 m) 5.960464477539063e-8))
                     ((= e 31) (if (= m 0) (num/f64-inf) (num/f64-nan)))
@@ -83,7 +83,9 @@
              (if (not (f64< a (if e5 57344.0 448.0))) (if e5 123 126)
                (fp8-nearest a e5 0 0 a)))))))
 
-  ;; Decode CPU slots using the exact runtime dtype codes.
+  ;; Decode CPU slots using the exact runtime dtype codes: 0 f32, 1 f64, 2 i32, 3 u32,
+  ;; 4 i64, 5 u64, 6 bool (any nonzero byte is 1.0), 7 f16, 8 bf16, and 9 the signed int8 bytes the quant callers store.
+  ;; Integer loads are the C (double) casts, so wide values round to nearest even.
   (def load-value ((b rt/Buffer) (i int)) -> f64
     (let* ((dt (rt/buffer-dtype b)) (off (* i (rt/dtype-bytes dt)))
            (u (rt/read-int (rt/buffer-data b) off (rt/dtype-bytes dt))))
@@ -91,6 +93,11 @@
             ((= dt 7) (half-decode u))
             ((= dt 8) (let ((bits (* u 65536))) (if (fixnump bits) (f32-bits->f64 bits) 0.0)))
             ((= dt 9) (f64 (if (>= u 128) (- u 256) u)))
+            ((= dt 1) (bits->f64 u))
+            ((= dt 2) (f64 (if (>= u 2147483648) (- u 4294967296) u)))
+            ((= dt 3) (f64 u))
+            ((= dt 4) (f64 (if (>= u 9223372036854775808) (- u 18446744073709551616) u)))
+            ((= dt 5) (f64 u))
             (t (if (fixnump u) (f32-bits->f64 u) 0.0)))))
 
   ;; Output rounding is direct f64 RN for halfs, not f32 RN followed by half RN.
@@ -102,7 +109,23 @@
       ((= dt 7) (rt/wire-int (half-encode v) 2))
       ((= dt 8) (rt/wire-int (bf16-encode v) 2))
       ((= dt 9) (rt/wire-int (round-i8 v) 1))
+      ((= dt 1) (rt/wire-int (f64->bits v) 8))
+      ((= dt 2) (rt/wire-int (trunc-int v -2147483648.0 2147483647.0 -2147483648 2147483647) 4))
+      ((= dt 3) (rt/wire-int (trunc-int v 0.0 4294967295.0 0 4294967295) 4))
+      ((= dt 4) (rt/wire-int (trunc-int v -9223372036854775808.0 9223372036854775808.0 -9223372036854775808 9223372036854775807) 8))
+      ((= dt 5) (rt/wire-int (trunc-int v 0.0 18446744073709551616.0 0 18446744073709551615) 8))
       (t (f32-wire v))))
+
+  ;; The C integer stores map NaN to zero, clamp at the bounds below, and otherwise truncate
+  ;; toward zero. Values at or above 2^63 split off that power first, because the host
+  ;; f64-to-int conversion only covers the signed 64-bit range; the split is exact.
+  (def- trunc-int ((v f64) (lo f64) (hi f64) (at-lo int) (at-hi int)) -> int
+    (cond ((num/f64-nan-p v) 0)
+          ((not (f64> v lo)) at-lo)
+          ((not (f64< v hi)) at-hi)
+          ((not (f64< v 9223372036854775808.0))
+           (+ 9223372036854775808 (int (f64- v 9223372036854775808.0))))
+          (t (int v))))
 
   ;; Deterministic signed int8 RN-even, clamped to [-127,127], NaN maps to zero.
   (def round-i8 ((x f64)) -> int
@@ -118,7 +141,7 @@
       0.44070982933044434 0.5626170039176941 0.7229568362236023 1.0))))
 
   ;; Stable libm-style sigmoid with the reference's explicit -88 cutoff.
-  (def sigmoid ((x f64)) -> f64
+  (def- sigmoid ((x f64)) -> f64
     (f32 (cond ((num/f64-nan-p x) x) ((f64< x -88.0) 0.0)
                ((not (f64< x 0.0)) (f64/ 1.0 (f64+ 1.0 (mp/exp (f64* -1.0 x)))))
                (t (let ((e (mp/exp x))) (f64/ e (f64+ 1.0 e)))))))

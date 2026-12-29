@@ -393,7 +393,7 @@
        (check! "int8 tie even" (and (= (num/round-i8 63.5) 64) (= (num/round-i8 -62.5) -62)))
        (check! "int8 NaN0" (= (num/round-i8 (ieee/f64-nan)) 0))
        (check! "dynamic row scale floor" (near? (num/row-scale 0.0 nil) 1e-12 1e-18))
-       (fp8-tests 0))))
+       (fp8-tests 0) (codec-tests))))
 
 ;; Exhaustively round-trip every finite signed FP8 encoding in both formats.
 (def fp8-tests ((i int)) -> int !io
@@ -401,6 +401,80 @@
     (+ (if (= (mod i 128) 127) 0 (check! "E4M3 roundtrip" (= (num/fp8-encode (num/fp8-decode i nil) nil) i)))
        (if (>= (mod i 128) 124) 0 (check! "E5M2 roundtrip" (= (num/fp8-encode (num/fp8-decode i t) t) i)))
        (fp8-tests (+ i 1)))))
+
+;; One dtype at indices 0, 1 and 2: the stores must produce the exact expected
+;; little-endian bytes at index times the element width, leave the trailing sentinel
+;; alone, and load back to the expected f64 bits. A 4-byte f32 store or load for any
+;; wider code shifts every later element, so the offsets fail before the values do.
+(def codec-case ((dt int) (w i64) (vs (list f64)) (raws (list int)) (ds (list int))) -> int !io
+  (let* ((data (cat (num/store-value (nth 0 vs) dt) (num/store-value (nth 1 vs) dt)
+                    (num/store-value (nth 2 vs) dt) (rt/wire-int 165 1)))
+         (b (rt/make-buffer 1 1 4096 3 (fx* 3 w) dt 1 0 -1 data)))
+    (+ (check! (cat "dtype " (str dt) " writes exact bytes at index times width")
+         (and (= (rt/dtype-bytes dt) w) (fx= (len data) (fx+ (fx* 3 w) 1))
+              (bytes-match? data 0 w (nth 0 raws)) (bytes-match? data w w (nth 1 raws))
+              (bytes-match? data (fx* 2 w) w (nth 2 raws)) (fx= (byte data (fx* 3 w)) 165)))
+       (check! (cat "dtype " (str dt) " loads exact values at every index")
+         (and (= (f64->bits (num/load-value b 0)) (nth 0 ds))
+              (= (f64->bits (num/load-value b 1)) (nth 1 ds))
+              (= (f64->bits (num/load-value b 2)) (nth 2 ds)))))))
+
+;; A single store holds exactly the expected raw little-endian integer.
+(def store-raw? ((v f64) (dt int) (w i64) (raw int)) -> bool
+  (let ((s (num/store-value v dt))) (and (fx= (len s) w) (bytes-match? s 0 w raw))))
+
+;; Decode one raw element that no store of an f64 could have produced.
+(def load-raw ((dt int) (w int) (raw int)) -> f64
+  (num/load-value (rt/make-buffer 1 1 4096 1 w dt 1 0 -1 (rt/wire-int raw w)) 0))
+
+;; Dtype codes 0..5 and 7..9 against the C scalar codec (rt_set_f64 and rt_get_f64, with
+;; code 9 carrying the signed int8 bytes the quant callers store). Expected raws and
+;; decoded bits were computed from the C types, not from this module. Bool and unknown
+;; codes are handled separately, so they stay out of this table.
+(def codec-tests () -> int !io
+  (+ (codec-case 0 4 '(1.1 -2.5 1e30) '(1066192077 3223322624 1900671690)
+       '(4607632778870128640 13836183955189006336 5055640609746845696))
+     (codec-case 1 8 '(1.1 -1234567.8910111213 1e300)
+       '(4607632778762754458 13921425277291417098 9094988921128908188)
+       '(4607632778762754458 13921425277291417098 9094988921128908188))
+     (codec-case 2 4 '(-123456789.9 2000000000.9 -2147483648.0) '(4171510507 2000000000 2147483648)
+       '(13951429491201933312 4746175415993761792 13970166044103278592))
+     (codec-case 3 4 '(3735928559.0 4294967295.0 16777217.9) '(3735928559 4294967295 16777217)
+       '(4750125217670496256 4751297606873776128 4715268810125344768))
+     (codec-case 4 8 '(-9223372036854775808.0 4611686018427387904.0 -1234567890123456789.0)
+       '(9223372036854775808 4611686018427387904 17212176183586094848)
+       '(14114281232179134464 4886405595696988160 14101089364490447233))
+     (codec-case 5 8 '(18446744073709549568.0 9223372036854775808.0 1234567890123456789.0)
+       '(18446744073709549568 9223372036854775808 1234567890123456768)
+       '(4895412794951729151 4890909195324358656 4877717327635671425))
+     (codec-case 7 2 '(1.1 -2.5 65504.0) '(15462 49408 31743)
+       '(4607631019544150016 13836183955189006336 4679235614791434240))
+     (codec-case 8 2 '(1.1 -2.5 1e30) '(16269 49184 29002)
+       '(4607639815637172224 13836183955189006336 5055642425444270080))
+     (codec-case 9 1 '(-127.0 127.0 63.5) '(129 127 64)
+       '(13862009284302209024 4638637247447433216 4634204016564240384))
+     (check! "f64 keeps negative zero, infinity and a NaN payload bit for bit"
+       (and (store-raw? -0.0 1 8 9223372036854775808)
+            (store-raw? (ieee/f64-inf) 1 8 9218868437227405312)
+            (store-raw? (bits->f64 9221120237041090561) 1 8 9221120237041090561)
+            (= (f64->bits (load-raw 1 8 9221120237041090561)) 9221120237041090561)))
+     (check! "i32 stores clamp like C and map NaN to zero"
+       (and (store-raw? (ieee/f64-nan) 2 4 0) (store-raw? 1e30 2 4 2147483647)
+            (store-raw? -1e30 2 4 2147483648) (store-raw? -1.9 2 4 4294967295)))
+     (check! "u32 stores clamp like C and map NaN to zero"
+       (and (store-raw? (ieee/f64-nan) 3 4 0) (store-raw? -5.0 3 4 0) (store-raw? 1e30 3 4 4294967295)))
+     (check! "i64 stores clamp like C and map NaN to zero"
+       (and (store-raw? (ieee/f64-nan) 4 8 0)
+            (store-raw? (ieee/f64-inf) 4 8 9223372036854775807)
+            (store-raw? (ieee/f64-ninf) 4 8 9223372036854775808)))
+     (check! "u64 stores clamp like C and map NaN to zero"
+       (and (store-raw? (ieee/f64-nan) 5 8 0) (store-raw? -1.0 5 8 0)
+            (store-raw? 18446744073709551616.0 5 8 18446744073709551615)
+            (store-raw? (ieee/f64-inf) 5 8 18446744073709551615)))
+     (check! "wide integer loads round to nearest even like a C double cast"
+       (and (= (f64->bits (load-raw 4 8 9223372036854775807)) 4890909195324358656)
+            (= (f64->bits (load-raw 5 8 18446744073709551615)) 4895412794951729152)
+            (= (f64->bits (load-raw 5 8 9007199254740993)) 4845873199050653696)))))
 
 ;; Build CPU reference input bytes directly, independently of dequantization implementation.
 (def float-bytes ((xs (list f64))) -> str
