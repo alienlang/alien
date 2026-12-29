@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Typed Alien-S objects with `v256` constants are reproducible:** A loop with two or more constant splats, such as
+  `v256-set1-i32`, could compile to a different object each time, because the compiler moved them in front of the loop in
+  the order of a map walk. They now keep their order in the source. The generated code was correct in every order.
 - **AlienDB guide:** The [known problems](db.md#known-problems-acknowledged-writes-can-be-lost) of the `ALNR` cluster now
   name the `async` tier: a power failure of one server and the outage of another can lose a write that a majority has
   acknowledged.

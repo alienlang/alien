@@ -1,0 +1,105 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
+;;; tests/compiler/simd/v256_const_hoist_determinism_test.aln -- One source must give one object.
+;;; Compiles Typed Alien-S leaves whose loops hold many `v256-set1-i32` constants 12 times at each of -O1, -O2 and -Os
+;;; with --verify-ir, and requires byte-identical `.o` files. The compiler moves such constants in front of their loop. It
+;;; once emitted them in the order of a map walk, which follows a hash seed that is random in each process, so the same
+;;; source gave several different objects. The leaves cover one block, constants repeated and first seen in different
+;;; blocks of a loop, and a nested loop. The suite also requires the hoisted constants to be in the object, so it can't
+;;; pass because a leaf no longer has any.
+;;; Usage: [ALIEN=...] ./tests/compiler/simd/v256_const_hoist_determinism_test.aln [work-dir]
+
+(import sh :as sh)
+(import compiler_test_check :only (ck))
+(import compiler_test_io :only (env-or))
+(import compiler_test_util :only (all-found join-path))
+
+;; Compiles per optimization level. Two walks of three constants already give different orders five times in six.
+(def- runs () -> i64 12)
+
+;; The leaves under test. The constants are the bytes of "AAAA" to "GGGG", and zero.
+(def- leaf-src () -> str
+  "(def many_consts ((p (ptr u32 mut)) (n i64)) -> i64 (attrs avx2-fma)
+  (let ((j i64 0))
+    (while (<= j (- n 8))
+      (let* ((a i32x8 (v256-loadu-i256 p j))
+             (b i32x8 (v256-xor-i256 (v256-add-i32 a (v256-set1-i32 1094795585)) (v256-set1-i32 1111638594)))
+             (c i32x8 (v256-xor-i256 (v256-add-i32 b (v256-set1-i32 1128481603)) (v256-set1-i32 1145324612)))
+             (d i32x8 (v256-xor-i256 (v256-add-i32 c (v256-set1-i32 1162167621)) (v256-set1-i32 1179010630)))
+             (e i32x8 (v256-sub-i32 (v256-set1-i32 0) (v256-cmpgt-i32 d (v256-set1-i32 1195853639)))))
+        (v256-storeu-i256 p j e)
+        (set! j (+ j 8))))
+    (return j)))
+(def branch_consts ((p (ptr u32 mut)) (n i64)) -> i64 (attrs avx2-fma)
+  (let ((j i64 0) (hits i64 0))
+    (while (<= j (- n 8))
+      (let* ((a i32x8 (v256-loadu-i256 p j))
+             (m i64 (v256-movemask-i8 (v256-cmpgt-i32 a (v256-set1-i32 1094795585)))))
+        (if (= m 0)
+          (v256-storeu-i256 p j (v256-add-i32 (v256-xor-i256 a (v256-set1-i32 1111638594)) (v256-set1-i32 1128481603)))
+          (progn
+            (v256-storeu-i256 p j (v256-sub-i32 (v256-xor-i256 a (v256-set1-i32 1128481603)) (v256-set1-i32 1145324612)))
+            (set! hits (+ hits 1))))
+        (set! j (+ j 8))))
+    (return hits)))
+(def nested_consts ((p (ptr u32 mut)) (n i64) (rounds i64)) -> i64 (attrs avx2-fma)
+  (let ((r i64 0) (j i64 0))
+    (while (< r rounds)
+      (set! j 0)
+      (while (<= j (- n 8))
+        (v256-storeu-i256 p j
+          (v256-xor-i256 (v256-add-i32 (v256-mullo-i32 (v256-loadu-i256 p j) (v256-set1-i32 1094795585)) (v256-set1-i32 1111638594))
+                         (v256-set1-i32 1128481603)))
+        (set! j (+ j 8)))
+      (if (>= n 8)
+        (v256-storeu-i256 p 0 (v256-xor-i256 (v256-add-i32 (v256-loadu-i256 p 0) (v256-set1-i32 1145324612)) (v256-set1-i32 1162167621))))
+      (set! r (+ r 1)))
+    (return r)))
+")
+
+;; The constants of `many_consts` as they stand in the object code: each is one letter four times.
+(def- const-bytes () -> (list str) (list "AAAA" "BBBB" "CCCC" "DDDD" "EEEE" "FFFF" "GGGG"))
+
+;; Bytes of the object that one compile of `src` for `target` at `opt` writes, or "" when it fails.
+(def- compile-once ((alien str) (target str) (opt str) (src str) (obj str)) -> str (!fs !exec)
+  (let ((r (sh/exec-cmd (list alien opt "--allow-fp-simd" "--verify-ir" "--target" target "--file" src "--out-obj" obj) "")))
+    (if (fx= (at r 0) 0) (read-file obj) "")))
+
+;; Number of compiles `i`.. that fail or differ from `want`.
+(def- count-diffs ((alien str) (target str) (opt str) (src str) (obj str) (want str) (i i64) (bad i64)) -> i64 (!fs !exec)
+  (if (fx>= i (runs))
+    bad
+    (count-diffs alien target opt src obj want (fx+ i 1)
+      (if (equal (compile-once alien target opt src obj) want) bad (fx+ bad 1)))))
+
+;; Checks one target and level: the first object holds the constants, and every later one equals it.
+(def- check-level ((alien str) (work str) (src str) (target str) (opt str)) -> i64 (!io !fs !exec)
+  (let* ((obj (join-path work "o.o"))
+         (first (compile-once alien target opt src obj))
+         (lbl (cat target " " opt))
+         (f1 (ck (all-found first (const-bytes)) (cat lbl ": compiles, and the constants are in the object") ""))
+         (bad (count-diffs alien target opt src obj first 1 0)))
+    (fx+ f1 (ck (fx= bad 0) (cat lbl ": " (str (runs)) " compiles give one object")
+                (cat (str bad) " of " (str (fx- (runs) 1)) " repeats differ from the first")))))
+
+;; Checks every level for `target`.
+(def- check-target ((alien str) (work str) (src str) (target str) (opts (list str)) (fails i64)) -> i64 (!io !fs !exec)
+  (if (null opts)
+    fails
+    (check-target alien work src target (cdr opts) (fx+ fails (check-level alien work src target (car opts))))))
+
+;; Runs the suite inside `work`; 0 when every check passes.
+(def- run-suite ((work str)) -> i64 (!io !fs !exec)
+  (let* ((_m (sh/mkdir-p work))
+         (alien (env-or "ALIEN" "build/alien"))
+         (src (join-path work "leaves.als"))
+         (_w (write-file src (leaf-src)))
+         (opts (list "-O1" "-O2" "-Os"))
+         (fails (check-target alien work src "x86-64-linux" opts (check-target alien work src "x86-64-none" opts 0))))
+    (print (if (fx= fails 0) "v256_const_hoist_determinism_test: PASS"
+             (cat "v256_const_hoist_determinism_test: FAIL (" (str fails) " check(s))")))
+    (if (fx= fails 0) 0 1)))
+
+;; Uses the given work directory, or a temporary one.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (pairp args) (run-suite (car args)) (sh/with-temp-dir "v256det" run-suite))))
