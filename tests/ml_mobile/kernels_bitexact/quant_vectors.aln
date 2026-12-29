@@ -54,14 +54,14 @@
   (def rep-f ((n i64) (v f64) (acc (list f64))) -> (list f64)
     (if (fx<= n 0) acc (rep-f (fx- n 1) v (cons v acc))))
 
-  ;; Every non-NaN binary16 pattern with its exact binary32 bits.
+  ;; Every binary16 pattern, including the exact sign and payload of signaling and quiet NaNs. Build NaN words as
+  ;; integers because the f64 reference conversion quiets them.
   (def- h2f-lines ((h i64) (acc (list str))) -> (list str)
-    (cond
-      ((fx> h 65535) acc)
-      ((and (fx= (fxand h 31744) 31744) (not (fx= (fxand h 1023) 0))) (h2f-lines (fx+ h 1) acc))
-      (t (h2f-lines (fx+ h 1)
-                    (cons (cat "H2F " (cat (hexn h 4) (cat " " (hexn (rn/f32-bits (rn/f16-bits-to-f32 h)) 8))))
-                          acc)))))
+    (if (fx> h 65535) acc
+      (let ((u (if (fx> (fxand h 32767) 31744)
+                   (fxor (fxshl (fxand h 32768) 16) (fxor 2139095040 (fxshl (fxand h 1023) 13)))
+                   (rn/f32-bits (rn/f16-bits-to-f32 h)))))
+        (h2f-lines (fx+ h 1) (cons (cat "H2F " (hexn h 4) " " (hexn u 8)) acc)))))
 
   ;; One binary32-to-binary16 record for the pattern u.
   (def- f2h-line ((u i64)) -> str

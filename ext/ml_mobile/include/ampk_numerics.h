@@ -8,6 +8,13 @@
 #endif
 #define AMPK_MEMCPY(d, s, n) __builtin_memcpy((d), (s), (n))
 #define AMPK_MEMSET(d, v, n) __builtin_memset((d), (v), (n))
+#if defined(__GNUC__) || defined(__clang__)
+#define AMPK_INTERNAL __attribute__((visibility("hidden")))
+#define AMPK_FINLINE static inline __attribute__((always_inline))
+#else
+#define AMPK_INTERNAL
+#define AMPK_FINLINE static inline
+#endif
 #if defined(__clang__)
 #if !defined(__wasm__)
 #pragma float_control(precise, on)

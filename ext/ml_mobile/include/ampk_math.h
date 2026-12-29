@@ -6,19 +6,9 @@
 #include <stdint.h>
 #include "ampk_numerics.h"
 
-#if defined(__GNUC__) || defined(__clang__)
-#define AMPK_INTERNAL __attribute__((visibility("hidden")))
-#else
-#define AMPK_INTERNAL
-#endif
 /* One Typed Alien-S slice parameter: a read-only or mutable (pointer, byte length) pair. */
 #define AMPK_RO const void *, int64_t
 #define AMPK_RW void *, int64_t
-#if defined(__GNUC__) || defined(__clang__)
-#define AMPK_FINLINE static inline __attribute__((always_inline))
-#else
-#define AMPK_FINLINE static inline
-#endif
 #ifndef AMPK_COLD_OP
 #if defined(__clang__)
 #define AMPK_COLD_OP __attribute__((noinline, minsize))
@@ -64,8 +54,6 @@ AMPK_FINLINE int ampk_v4u_any(ampk_v4u m) { return (m[0] | m[1] | m[2] | m[3]) !
 #endif
 #undef AMPK_DEF_V4_OPS
 
-static inline uint64_t ampk_f64_bits(double d) { uint64_t u; AMPK_MEMCPY(&u, &d, 8); return u; }
-static inline int ampk_f64_is_finite(double d) { return (ampk_f64_bits(d) & 0x7FF0000000000000ull) != 0x7FF0000000000000ull; }
 static inline float ampk_reduce8_f32(const float p[8]) {
     return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
 }

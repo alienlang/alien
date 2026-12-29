@@ -54,7 +54,7 @@ ampk_dot_qk_4r_fn ampk_dot_q4_k_4r_a8_256_dotprod, ampk_dot_q6_k_4r_a8_256_dotpr
 #if defined(__wasm__)
 static __attribute__((noinline, unused)) void ampk_zero_f32(float *out, size_t n) { for (size_t i = 0u; i < n; i++) out[i] = 0.0f; }
 #else
-static inline __attribute__((always_inline)) void ampk_zero_f32(float *out, size_t n) { for (size_t i = 0u; i < n; i++) out[i] = 0.0f; }
+AMPK_FINLINE void ampk_zero_f32(float *out, size_t n) { for (size_t i = 0u; i < n; i++) out[i] = 0.0f; }
 #endif
 static inline uint64_t ampk_q4k_unpack1_u64(int is_mn, const uint8_t *sc12) {
     uint32_t u = ampk_load_u32(sc12 + (is_mn ? 4u : 0u)), u2 = ampk_load_u32(sc12 + 8u);
