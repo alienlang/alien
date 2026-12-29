@@ -1,0 +1,289 @@
+;;; Pure pipeline controls and refusals for profile, manifest and maintenance boundaries.
+;;; Each refusal shares its fixture and exact success oracle with the neighboring control.
+
+(import result :as res)
+(import db_mobile.proto :as pr)
+(import db_mobile.segment :as sg)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.engine :as en)
+(import db_mobile.verified_view :as vv)
+(import db_mobile.vector :as vc)
+(import db_mobile.step_state :as ss)
+(import db_mobile.step_core :as core)
+(import db_mobile.step_local :as loc)
+(import db_mobile.step_full :as full)
+
+;; Keep requests together until they enter the real protocol encoder.
+(struct Request (op i64) (body pr/Mv))
+
+;; Build intentionally valid or invalid typed request bodies.
+(def- request ((op i64) (body pr/Mv)) -> Request (make-Request op body))
+
+;; Use exact integer list bodies for maintenance and identity replies.
+(def- one-int ((n i64)) -> pr/Mv (pr/MvList (vec (pr/MvInt n))))
+
+;; Maintenance shares the ordinary request codec with every other operation.
+(def- maintain ((xs (list i64))) -> Request (request (pr/OP-MAINTAIN) (sc/i64-list-to-mv xs)))
+
+;; Start a checkpoint with enough storage for the empty database.
+(def- checkpoint ((id i64)) -> Request (maintain (list 1 id 67108864)))
+
+;; Create the smallest valid local table, with one non-null integer primary key.
+(def- fast-notes ((salt str)) -> Request
+  (let* ((col (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvBool nil)
+                             (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+         (table (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "notes") (pr/MvInt 1) (pr/MvStr "id")
+                               (pr/MvInt 0) (pr/MvInt 0) (pr/MvList (vec col))))))
+    (request (pr/OP-CREATE) (pr/MvList (vec (pr/MvList (vec table)) (pr/MvInt 1) (pr/MvInt 2)
+                                         (pr/MvInt 2) (pr/MvInt 16777216) (pr/MvInt 1048576)
+                                         (pr/MvInt 1) (pr/MvBytes salt) (pr/MvInt 1))))))
+
+;; Select exactly one encoded manifest through the lifecycle protocol.
+(def- select-manifest ((a str) (b str)) -> Request
+  (request (pr/OP-OPEN-SELECT) (pr/MvList (vec (pr/MvBytes a) (pr/MvBytes b)))))
+
+;; The legacy open body has a writable adapter but an optional writable requirement.
+(def- begin-open ((sv i64) (w bool) (cls i64) (free i64) (hid i64)) -> Request
+  (request (pr/OP-OPEN-BEGIN) (pr/MvList (vec (pr/MvInt sv) (pr/MvBool w) (pr/MvBool t)
+                                           (pr/MvInt cls) (pr/MvInt free) (pr/MvInt 1048576) (pr/MvInt hid)))))
+
+;; Fail immediately with a label that mutation runs can identify.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; Check status before inspecting the response's cells.
+(def- ok ((msg pr/Msg)) -> bool (fx= (pr/msg-code msg) (sc/STATUS-OK)))
+
+;; Assert the exact status, including refusal codes.
+(def- check-status ((label str) (msg pr/Msg) (code i64)) -> bool (chk label (fx= (pr/msg-code msg) code)))
+
+;; Fixture creation must succeed before any derived control runs.
+(def- check-ok ((label str) (msg pr/Msg)) -> bool (chk label (ok msg)))
+
+;; Encode requests without swallowing fixture or protocol failures.
+(def- encode ((r Request)) -> str
+  (match (pr/admq-encode (Request-op r) (Request-body r)) ((res/Ok b) b) (_ (error "request fixture"))))
+
+;; Decode each real response with the protocol's bounded heap allowance.
+(def- decoded ((raw str)) -> pr/Msg
+  (match (pr/admr-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) (_ (error "response fixture"))))
+
+;; Run the core pipeline through ADMQ bytes and return its state and decoded reply.
+(def- c-call ((st core/CoreState) (r Request)) -> (pair core/CoreState pr/Msg)
+  (let ((out (core/core-step-raw st (encode r))))
+    (cons (ss/stepout-state out) (decoded (ss/stepout-resp out)))))
+
+;; Run the same request through the separate local pipeline.
+(def- l-call ((st loc/LocalState) (r Request)) -> (pair loc/LocalState pr/Msg)
+  (let ((out (loc/local-step-raw st (encode r))))
+    (cons (ss/stepout-state out) (decoded (ss/stepout-resp out)))))
+
+;; Full requests pass through the vector and search dispatchers as real protocol bytes.
+(def- f-call ((st full/FullState) (r Request)) -> (pair full/FullState pr/Msg)
+  (let ((out (full/full-step-raw st (encode r))))
+    (cons (full/fullstepout-state out) (decoded (full/fullstepout-resp out)))))
+
+;; All profiles use the same standard decode budget.
+(def- core-state () -> core/CoreState (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+
+;; Local has no replica or manager allocation.
+(def- local-state () -> loc/LocalState (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+
+;; Full enables vector operations without requiring a native host adapter.
+(def- full-state () -> full/FullState (full/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+
+;; Compare complete response bodies so a successful status cannot hide a broken control.
+(def- reply ((name str) (msg pr/Msg) (body pr/Mv)) -> bool
+  (chk name (and (ok msg) (equal (pr/msg-body msg) body))))
+
+;; Run the control and refusal from the same state, with neither changing the other's fixture.
+(defmacro paired (name call state good body bad code)
+  `(and (reply (cat ,name " control") (cdr (,call ,state ,good)) ,body)
+        (check-status (cat ,name " refusal") (cdr (,call ,state ,bad)) ,code)))
+
+;; Produce tiny deterministic byte fixtures without any effects.
+(def- zeros ((n i64)) -> str
+  (strbuf-to-str (sg/push-zeros! (strbuf-new n) n)))
+
+;; Construct a valid manifest without depending on a checkpoint's incidental fields.
+(def- manifest ((structs (list sg/StructEntry)) (segs (list sg/SegEntry))) -> sg/Manifest
+  (sg/make-manifest 1 0 0 16777216 (zeros 32) 1 0 0 1 structs (cons (sg/make-segentry 1 "genesis.adms" 84 0 0 0 0) segs) (list (sg/make-logentry 1 "log-1.adml" "pipe0001" 1 0))))
+
+;; Encode a valid manifest and fail loudly if a fixture violates the format.
+(def- encoded ((m sg/Manifest)) -> str
+  (match (sg/admn-encode m) ((res/Ok b) b) (_ (error "manifest fixture"))))
+
+;; A local structure with a distinct id and known table.
+(def- structure ((id i64) (kind i64)) -> sg/StructEntry
+  (sg/make-structentry id 1 kind t))
+
+;; Fill precisely the 64-entry admission boundary in linear time.
+(def- structures ((n i64) (out (list sg/StructEntry))) -> (list sg/StructEntry)
+  (if (fx= n 0) out (structures (fx- n 1) (cons (structure n 1) out))))
+
+;; Build the capacity fixture through the production registration entrypoint.
+(def- registered ((xs (list sg/StructEntry)) (st core/CoreState)) -> core/CoreState
+  (if (null xs) st
+    (match (ss/core-state-register-struct st (car xs))
+      ((res/Ok next) (registered (cdr xs) next)) (_ (error "register fixture")))))
+
+;; Verify predicate refusals beside exact supported-profile controls.
+(def- test-profile () -> bool
+  (and (chk "unknown struct control" (ss/core-profile-allows-struct-p 0 1))
+       (chk "unknown struct refusal" (not (ss/core-profile-allows-struct-p 3 0)))
+       (chk "unknown seg control" (ss/core-profile-allows-seg-p 0 1))
+       (chk "unknown seg refusal" (not (ss/core-profile-allows-seg-p 3 0)))
+       (chk "search struct control" (ss/core-profile-allows-struct-p 2 2))
+       (chk "search struct refusal" (not (ss/core-profile-allows-struct-p 1 2)))
+       (chk "vector struct control" (ss/core-profile-allows-struct-p 3 3))
+       (chk "vector struct refusal" (not (ss/core-profile-allows-struct-p 2 3)))
+       (chk "register seg control" (ss/core-profile-allows-seg-p 1 3))
+       (chk "register seg refusal" (not (ss/core-profile-allows-seg-p 0 3)))
+       (chk "search seg control" (ss/core-profile-allows-seg-p 2 4))
+       (chk "search seg refusal" (not (ss/core-profile-allows-seg-p 1 4)))
+       (chk "vector seg control" (ss/core-profile-allows-seg-p 3 6))
+       (chk "vector seg refusal" (not (ss/core-profile-allows-seg-p 2 6)))
+       (chk "checkpoint maintenance control" (ss/core-op-allowed-during-ckpt-p (pr/OP-MAINTAIN) (one-int 3)))
+       (chk "checkpoint maintenance refusal" (not (ss/core-op-allowed-during-ckpt-p (pr/OP-MAINTAIN) (one-int 2))))
+       (chk "checkpoint deletion control" (ss/core-op-allowed-during-ckpt-p (pr/OP-MAINTAIN) (one-int 5)))
+       (chk "checkpoint close refusal" (not (ss/core-op-allowed-during-ckpt-p (pr/OP-MAINTAIN) (one-int 6))))))
+
+;; Exercise collision, full-capacity upsert, and both manifest-patch error boundaries.
+(def- test-manifest () -> bool
+  (let* ((st (registered (structures 64 nil) (core-state)))
+         (se (structure 1 1)) (mb (encoded (manifest nil nil)))
+         (patch (ss/patch-manifest-structs mb (list se))))
+    (and (chk "struct collision control"
+           (match (ss/core-state-register-struct st se)
+             ((res/Ok s) (and (fx= (len (ss/corestate-active-structs s)) 64)
+                             (equal (car (ss/corestate-active-structs s)) se))) (_ nil)))
+         (chk "struct collision refusal"
+           (equal (ss/core-state-register-struct st (structure 1 2)) (res/Err (sc/STATUS-BAD-REQUEST))))
+         (chk "struct capacity control"
+           (match (ss/core-state-register-struct (ss/core-state-drop-struct st 1 64) (structure 65 1))
+             ((res/Ok s) (fx= (len (ss/corestate-active-structs s)) 64)) (_ nil)))
+         (chk "struct capacity refusal"
+           (equal (ss/core-state-register-struct st (structure 65 1)) (res/Err (sc/STATUS-BAD-REQUEST))))
+         (chk "patch decode control"
+           (match patch ((res/Ok b) (equal (sg/admn-decode b) (res/Ok (manifest (list se) nil)))) (_ nil)))
+         (chk "patch decode refusal"
+           (equal (ss/patch-manifest-structs "bad" (list se)) (res/Err (sc/STATUS-BAD-REQUEST))))
+         (chk "patch encode control"
+           (match patch ((res/Ok b) (equal (sg/admn-decode b) (res/Ok (manifest (list se) nil)))) (_ nil)))
+         (chk "patch encode refusal"
+           (equal (ss/patch-manifest-structs mb (list (structure 0 1))) (res/Err (sc/STATUS-BAD-REQUEST)))))))
+
+;; Pair open-begin refusals with the exact legacy reply and state transition.
+(def- test-open () -> bool
+  (let* ((mb (encoded (manifest nil nil)))
+         (selected (c-call (core-state) (select-manifest mb "")))
+         (st (car selected)) (good (begin-open 1 nil 0 67108864 1))
+         (body (pr/MvList (vec (pr/MvBool t) (pr/MvBool nil) (pr/MvBool nil) (pr/MvList (vec (pr/MvStr "genesis.adms") (pr/MvStr "log-1.adml"))))))
+         (gxs (or (sc/mv-as-list (Request-body good)) (error "begin fixture"))))
+    (and (check-ok "select control" (cdr selected))
+         (chk "begin phase control"
+           (fx= (ss/corestate-phase (car (c-call st good))) (ss/PHASE-OPEN-INSPECTING)))
+         (reply "begin unselected control" (cdr (c-call st good)) body)
+         (check-status "begin unselected refusal" (cdr (c-call (core-state) good)) (sc/STATUS-NOT-OPEN))
+         (paired "begin shape" c-call st good body
+           (request (pr/OP-OPEN-BEGIN) (pr/MvNull)) (sc/STATUS-BAD-REQUEST))
+         (paired "begin scalar" c-call st good body
+           (request (pr/OP-OPEN-BEGIN) (pr/MvList (vec-set gxs 6 (pr/MvInt 0)))) (sc/STATUS-BAD-REQUEST))
+         (paired "begin schema" c-call st good body
+           (begin-open 0 nil 0 67108864 1) (sc/STATUS-BAD-REQUEST))
+         (paired "begin rescue" c-call st good body
+           (request (pr/OP-OPEN-BEGIN)
+             (pr/MvList (vec-push (vec-push (vec-set gxs 1 (pr/MvBool t)) (pr/MvInt 3)) (pr/MvInt 1))))
+           (sc/STATUS-BAD-REQUEST)))))
+
+;; Calculate the exact rotation reply from the engine's independent result contract.
+(def- rotation-body ((eng en/Engine)) -> pr/Mv
+  (match (en/eng-rotate-start eng 2 "pipe0002" nil)
+    ((res/Ok r) (pr/MvList (vec (pr/MvStr (en/rotatestartresult-log-name r))
+                                (pr/MvBytes (en/rotatestartresult-log-header r))
+                                (pr/MvInt (en/rotatestartresult-target-slot r))
+                                (pr/MvInt (en/rotatestartresult-manifest-gen r))
+                                (pr/MvBytes (en/rotatestartresult-manifest-bytes r)))))
+    (_ (error "rotation fixture"))))
+
+;; The empty checkpoint reply has seven cells and no register sidecar.
+(def- checkpoint-body ((eng en/Engine)) -> pr/Mv
+  (match (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot eng 1 67108864 0 0 "" nil nil))
+    ((res/Ok r) (pr/MvList (vec (pr/MvStr (en/ckptstartresult-seg-name r))
+                                (pr/MvBytes (en/ckptstartresult-seg-bytes r))
+                                (pr/MvInt (en/ckptstartresult-target-slot r))
+                                (pr/MvInt (en/ckptstartresult-manifest-gen r))
+                                (pr/MvBytes (en/ckptstartresult-manifest-bytes r))
+                                (pr/MvStr "") (pr/MvBytes ""))))
+    (_ (error "checkpoint fixture"))))
+
+;; Check maintenance dispatches and malformed arguments through both real profile pipelines.
+(defmacro maintenance (call state)
+  `(let* ((created# (,call ,state (fast-notes "pipe0001"))) (st# (car created#))
+          (eng# (or (ss/corestate-eng st#) (error "maintenance engine")))
+          (true# (pr/MvList (vec (pr/MvBool t))))
+          (del# (request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 5) (pr/MvInt 0) (pr/MvBool nil))))))
+     (and (check-ok "maintenance create control" (cdr created#))
+          (paired "maintain shape" ,call st# del# true# (request (pr/OP-MAINTAIN) (pr/MvNull)) (sc/STATUS-BAD-REQUEST))
+          (paired "maintain unknown" ,call st# del# true# (maintain (list 99)) (sc/STATUS-BAD-REQUEST))
+          (paired "abandoned scalar" ,call st# (maintain (list 4 0)) true#
+            (request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 4) (pr/MvNull)))) (sc/STATUS-BAD-REQUEST))
+          (paired "deleted scalar" ,call st# del# true#
+            (request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 5) (pr/MvNull) (pr/MvBool nil)))) (sc/STATUS-BAD-REQUEST))
+          (paired "rotate scalar" ,call st#
+            (request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "pipe0002"))))
+            (rotation-body eng#)
+            (request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvStr "pipe0002")))) (sc/STATUS-BAD-REQUEST))
+          (paired "format scalar" ,call st# (maintain (list 30 1 67108864)) (one-int 1)
+            (request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 30) (pr/MvNull) (pr/MvInt 67108864)))) (sc/STATUS-BAD-REQUEST))
+          (paired "checkpoint scalar" ,call st# (checkpoint 1) (checkpoint-body eng#)
+            (request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 1) (pr/MvNull) (pr/MvInt 67108864)))) (sc/STATUS-BAD-REQUEST))
+          (paired "new id bytes" ,call st#
+            (request (pr/OP-NEW-ID) (pr/MvList (vec (pr/MvBytes (zeros 8))))) (one-int 1)
+            (request (pr/OP-NEW-ID) (pr/MvList (vec (pr/MvBytes (zeros 7))))) (sc/STATUS-BAD-REQUEST)))))
+
+;; Encode empty and one-vector sidecars without any database or host effects.
+(def- vector-snapshot ((one bool)) -> str
+  (match (vc/vec-sidecar-new (vc/MetricL2) 4 4194304)
+    ((res/Ok empty)
+     (if one
+       (match (vc/vec-put empty 1 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 1 1))
+         ((res/Ok vs) (vc/vec-seg-encode vs)) (_ (error "vector fixture")))
+       (vc/vec-seg-encode empty)))
+    (_ (error "sidecar fixture"))))
+
+;; Reopen the snapshot with an explicit peak heap budget.
+(def- reopen ((mb i64) (raw str)) -> Request
+  (request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 1) (pr/MvInt mb) (pr/MvBytes raw)))))
+
+;; An existing sidecar and its replacement must fit together, including the exact equality edge.
+(def- test-vector-budget () -> bool
+  (let* ((created (f-call (full-state) (fast-notes "pipe0004"))) (raw (vector-snapshot t))
+         (opened (f-call (car created) (reopen 4194304 raw))) (st (car opened))
+         (vs (or (get (full/fullstate-vectors st) 1) (error "opened sidecar")))
+         (peak (fx* 2 (vc/vec-sidecar-est-bytes vs))) (body (sc/i64-list-to-mv (list 1 1))))
+    (and (reply "vector budget fixture" (cdr opened) body)
+         (paired "vector peak budget" f-call st (reopen peak raw) body (reopen (fx- peak 1) raw)
+           (sc/status-from-vec (vc/vec-err-code (vc/VecCapacityExceeded)))))))
+
+;; Validate vector registration and entrypoint readiness against an exact two-cell reply.
+(def- test-full () -> bool
+  (let* ((created (f-call (full-state) (fast-notes "pipe0003"))) (st (car created))
+         (good (maintain (list 20 1 0 4 4194304 1)))
+         (body (sc/i64-list-to-mv (list 1 4))))
+    (and (check-ok "full create control" (cdr created))
+         (paired "vector register scalar" f-call st good body
+           (request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 20) (pr/MvInt 1) (pr/MvNull)
+                                                      (pr/MvInt 4) (pr/MvInt 4194304)))) (sc/STATUS-BAD-REQUEST))
+         (paired "vector metric" f-call st good body (maintain (list 20 1 99 4 4194304)) (sc/STATUS-BAD-REQUEST))
+         (paired "vector action shape" f-call st good body (maintain (list 20 1)) (sc/STATUS-BAD-REQUEST))
+         (paired "vector reopen scalar" f-call st (reopen 4194304 (vector-snapshot nil))
+           (sc/i64-list-to-mv (list 0 0))
+           (request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 1) (pr/MvInt 4194304) (pr/MvNull))))
+           (sc/STATUS-BAD-REQUEST))
+         (reply "vector unready control" (cdr (f-call st good)) body)
+         (check-status "vector unready refusal" (cdr (f-call (full-state) good)) (sc/STATUS-NOT-OPEN)))))
+
+;; Run every control/refusal group as a compiled, capability-free test.
+(def main () -> i64
+  (if (and (test-profile) (test-manifest) (test-open)
+           (maintenance c-call (core-state)) (maintenance l-call (local-state)) (test-full) (test-vector-budget)) 0 1))
