@@ -1,0 +1,65 @@
+;;; Row output and FFI buffer helpers for the media FFI profiles parity fixtures.
+;;; Every computed value is printed under a stable label. A mismatch is named on the
+;;; error output and still counted, so the transcript shows every verdict at once.
+(module w218_show
+  (import str :as s)
+  (export Row row finish wbytes wlim zero-n dirty-n guarded-n guard-hex sum-dec meta-hex bytes-hex)
+
+  (struct Row (label str) (got str) (want str))
+
+  ;; A labelled observed value with its Python-derived expected value.
+  (def row ((label str) (got str) (want str)) -> Row (make-row label got want))
+
+  ;; Print every row; returns the number of wrong ones.
+  (def- show ((rows (list Row)) (wrong i64)) -> i64 (!io !exec)
+    (if (null rows) wrong
+      (let* ((r (car rows)) (ok (equal (row-got r) (row-want r))))
+        (write-stdout (cat (row-label r) " = " (row-got r) "\n"))
+        (if ok nil (print-err (cat "wrong " (row-label r) ": got " (row-got r) ", expected " (row-want r))))
+        (show (cdr rows) (if ok wrong (fx+ wrong 1))))))
+
+  ;; Exit code 0 only when all n rows are present and right, ending with `complete`.
+  (def finish ((n i64) (rows (list Row))) -> i64 (!io !exec)
+    (let ((wrong (show rows 0)))
+      (write-stdout (cat "rows " (str (len rows)) "\n"))
+      (if (and (fx= wrong 0) (fx= (len rows) n)) (progn (write-stdout "complete\n") 0) 1)))
+
+  ;; Copy of the bytes named by hex into a fresh writable block.
+  (def wbytes ((hex str)) -> int !ffi
+    (let* ((b (or (s/hex-to-bytes hex) (error (cat "fixture hex is damaged: " hex))))
+           (p (ffi-alloc-buf (if (fx= (len b) 0) 1 (len b)))))
+      (ffi-write-bytes p (len b) b) p))
+
+  ;; The 56-byte wire limits with generous defaults. (mw,mh,mpx,mb,mfr,minb,moutb,auto)
+  (def wlim ((mw i64) (mh i64) (mpx i64) (mb i64) (mfr i64) (minb i64) (moutb i64) (auto i64)) -> int !ffi
+    (let ((p (ffi-alloc-buf 56)))
+      (ffi-write-i64 p 0 mw) (ffi-write-i64 p 8 mh) (ffi-write-i64 p 16 mpx)
+      (ffi-write-i64 p 24 mb) (ffi-write-i64 p 32 mfr) (ffi-write-i64 p 40 minb)
+      (ffi-write-i64 p 48 (fx+ auto (fxshl moutb 32))) p))
+
+  ;; A zeroed block of n bytes for contexts, meta records and buffers.
+  (def zero-n ((n i64)) -> int !ffi (let ((p (ffi-alloc-buf n))) (ffi-memset p 0 n) p))
+
+  ;; A block of n bytes pre-filled with 0x5a so a missing write is visible.
+  (def dirty-n ((n i64)) -> int !ffi (let ((p (ffi-alloc-buf n))) (ffi-memset p 90 n) p))
+
+  ;; A guarded block: n bytes for the caller plus 16 guard bytes, all 0x5a.
+  ;; The guards must survive every call unchanged.
+  (def guarded-n ((n i64)) -> int !ffi (let ((p (ffi-alloc-buf (fx+ n 16)))) (ffi-memset p 90 (fx+ n 16)) p))
+
+  ;; Lowercase hex of the 16 guard bytes after a guarded cap of n bytes.
+  (def guard-hex ((ptr int) (n i64)) -> str !ffi (bytes-hex (ffi-ptr-add ptr n) 16))
+
+  ;; Sum of the n bytes at ptr as a decimal digest of the actual bytes.
+  (def- sum-loop ((ptr int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i n) acc (sum-loop ptr (fx+ i 1) n (fx+ acc (byte (ffi-read-str ptr n) i)))))
+
+  (def sum-dec ((ptr int) (n i64)) -> str !ffi (str (sum-loop ptr 0 n 0)))
+
+  ;; The six u32 words of a 24-byte meta record.
+  (def meta-hex ((meta int)) -> str !ffi
+    (cat (str (ffi-read-u32 meta 0)) "," (str (ffi-read-u32 meta 4)) "," (str (ffi-read-u32 meta 8)) ","
+         (str (ffi-read-u32 meta 12)) "," (str (ffi-read-u32 meta 16)) "," (str (ffi-read-u32 meta 20))))
+
+  ;; Lowercase hex of the n bytes at ptr.
+  (def bytes-hex ((ptr int) (n i64)) -> str !ffi (s/bytes-to-hex (ffi-read-str ptr n))))

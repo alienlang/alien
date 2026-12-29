@@ -1,0 +1,92 @@
+(import w218_show :as w)
+
+(def- lim ((auto i64)) -> int !ffi (w/wlim 4096 4096 16777216 67108864 64 67108864 67108864 auto))
+
+(def- limf ((mw i64) (mh i64) (mpx i64) (mb i64) (mfr i64) (minb i64) (moutb i64) (auto i64)) -> int !ffi
+  (w/wlim mw mh mpx mb mfr minb moutb auto))
+
+(def- xrow ((p int) (n i64) (cap i64)) -> str !ffi
+  (let ((e (w/zero-n 256)))
+    (cat "rc=" (str (amm-native-exif-orient p n e cap)) " e=" (or (if (fx= cap 0) "" (or (ffi-read-cstr e cap) "?")) "?"))))
+
+(def- dcall ((p int) (n i64) (limp int) (own int) (meta int)) -> str !ffi
+  (let* ((e (w/zero-n 256)) (rc (amm-native-decode p n limp own meta e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 m=" (w/meta-hex meta) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+      (cat "rc=" (str rc) " e=" (or (ffi-read-cstr e 256) "?")))))
+
+(def- drow ((hex str) (n i64) (limp int)) -> str !ffi
+  (dcall (w/wbytes hex) n limp (w/zero-n 16) (w/zero-n 24)))
+
+(def- exdc ((op i64) (img int) (n i64) (limp int)) -> str !ffi
+  (let* ((args (w/zero-n 16)) (own (w/zero-n 16)) (wire (w/zero-n 24)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n)
+    (let ((rc (execute op args 0 limp own wire e 256)))
+      (if (fx= rc 1)
+        (cat "rc=1 m=" (w/meta-hex wire) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+        (cat "rc=" (str rc) " e=" (or (ffi-read-cstr e 256) "?"))))))
+
+;; Guarded exif with a 0x5a err buffer: exact cap 24 fits the 23 byte message,
+;; cap 23 truncates one byte. The 16 guard bytes after cap must stay 0x5a.
+(def- xguard ((p int) (n i64) (cap i64)) -> str !ffi
+  (let* ((e (w/guarded-n cap)) (rc (amm-native-exif-orient p n e cap)))
+    (cat "rc=" (str rc) " e=" (or (ffi-read-cstr e cap) "?") " g=" (w/guard-hex e cap))))
+
+;; Guarded exif with cap 1: the callee must write nothing (err-cap 1 refuses the
+;; write) so the single 0x5a byte must survive. The hex proves it without a cstr.
+(def- xcap1 ((p int) (n i64)) -> str !ffi
+  (let* ((e (w/guarded-n 1)) (rc (amm-native-exif-orient p n e 1)))
+    (cat "rc=" (str rc) " b=" (w/bytes-hex e 1) " g=" (w/guard-hex e 1))))
+
+;; Guarded decode: meta and err start 0x5a with guards. Success must write meta
+;; and leave err plus both guards untouched; refusal must leave meta untouched.
+(def- dguard ((hex str) (n i64) (limp int)) -> str !ffi
+  (let* ((meta (w/guarded-n 24)) (e (w/guarded-n 256)) (own (w/zero-n 16))
+         (rc (amm-native-decode (w/wbytes hex) n limp own meta e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 m=" (w/meta-hex meta) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8))
+           " mg=" (w/guard-hex meta 24) " eg=" (w/guard-hex e 256) " eh=" (w/bytes-hex e 8))
+      (cat "rc=" (str rc) " m=" (w/bytes-hex meta 24) " e=" (or (ffi-read-cstr e 256) "?")
+           " mg=" (w/guard-hex meta 24) " eg=" (w/guard-hex e 256)))))
+
+(def xa-cli-main () -> i64 (!io !exec !ffi)
+  (w/finish 38 (list
+    (w/row "profile" (str (amm-profile-level)) "0")
+    (w/row "x-null" (cat "rc=" (str (amm-native-exif-orient 0 20 (w/zero-n 256) 256))) "rc=-1")
+    (w/row "x-len0" (xrow (w/wbytes "") 0 256) "rc=-1 e=amm: invalid input span")
+    (w/row "x-len-maxref" (xrow (w/wbytes "00") 268435457 256) "rc=-1 e=amm: invalid input span")
+    (w/row "x-len-64mi-ref" (xrow (w/wbytes "00") 67108865 256) "rc=-3 e=amm: input exceeds 64 MiB exif_orientation limit")
+    (w/row "x-len1" (xrow (w/wbytes "00") 1 256) "rc=-2 e=amm: unsupported image format")
+    (w/row "x-len-64mi-ok" (xrow (ffi-alloc-buf 67108864) 67108864 256) "rc=-2 e=amm: unsupported image format")
+    (w/row "x-garbage" (xrow (w/wbytes "00112233445566778899aabbccddeeff00112233") 20 256) "rc=-2 e=amm: unsupported image format")
+    (w/row "x-jpg6" (xrow (w/wbytes "ffd8ffe1002245786966000049492a0008000000010012010300010000000600000000000000ffd9") 40 256) "rc=6 e=")
+    (w/row "x-jpg8" (xrow (w/wbytes "ffd8ffe1002245786966000049492a0008000000010012010300010000000800000000000000ffd9") 40 256) "rc=8 e=")
+    (w/row "x-png8" (xrow (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000001a6558496649492a0008000000010012010300010000000800000000000000a2c2031b0000000d4944415478da636064626601000019000b380454b40000000049454e44ae426082") 108 256) "rc=8 e=")
+    (w/row "x-gif" (xrow (w/wbytes "474946383961") 6 256) "rc=1 e=")
+    (w/row "x-bmp" (xrow (w/wbytes "424d") 2 256) "rc=1 e=")
+    (w/row "x-cap0" (xrow (w/wbytes "") 0 0) "rc=-1 e=")
+    (w/row "d-tiny" (drow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 (lim 0)) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "d-png22" (drow "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73000000124944415478da63f8cfc0c000c20cff8100001fee05fbf1abba770000000049454e44ae426082" 75 (lim 0)) "rc=1 m=2,2,3,2,1,12 px=ff000000ff000000ffffffff")
+    (w/row "d-null-in" (dcall 0 4 (lim 0) (w/zero-n 16) (w/zero-n 24)) "rc=-1 e=amm: invalid native decode argument")
+    (w/row "d-null-lim" (dcall (w/wbytes "00") 1 0 (w/zero-n 16) (w/zero-n 24)) "rc=-1 e=amm: invalid native decode argument")
+    (w/row "d-null-ctx" (dcall (w/wbytes "00") 1 (lim 0) 0 (w/zero-n 24)) "rc=-1 e=amm: invalid native decode argument")
+    (w/row "d-null-meta" (dcall (w/wbytes "00") 1 (lim 0) (w/zero-n 16) 0) "rc=-1 e=amm: invalid native decode argument")
+    (w/row "d-len0" (drow "" 0 (lim 0)) "rc=-1 e=amm: invalid native decode argument")
+    (w/row "d-badlim-zeromw" (drow "00" 1 (limf 0 4096 16777216 67108864 64 67108864 67108864 0)) "rc=-1 e=amm: limits fields must be >= 1")
+    (w/row "d-badlim-flag" (drow "00" 1 (limf 4096 4096 16777216 67108864 64 67108864 67108864 2)) "rc=-1 e=amm: limits reserved flag bits must be zero")
+    (w/row "d-badlim-zero-moutb" (drow "00" 1 (limf 4096 4096 16777216 67108864 64 67108864 0 0)) "rc=-1 e=amm: limits fields must be >= 1")
+    (w/row "d-effref" (drow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 (limf 4096 4096 16777216 67108864 64 69 67108864 0)) "rc=-3 e=amm: max_input_bytes too small (need 70 bytes, have 69)")
+    (w/row "d-effok" (drow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 (limf 4096 4096 16777216 67108864 64 70 67108864 0)) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "d-oom" (dcall (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082") 70 (lim 0) (let ((o (w/zero-n 16))) (ffi-write-i64 o 0 1) o) (w/zero-n 24)) "rc=-5 e=amm: host output allocation failed")
+    (w/row "d-garbage" (drow "00112233445566778899aabbccddeeff00112233" 20 (lim 0)) "rc=-2 e=media: unsupported image format")
+    (w/row "d-exif6-a0" (drow "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 (lim 0)) "rc=1 m=4,2,4,3,6,32 px=0a141e28323c46505a646e78828c96a0aab4bec8d2dce6f0fa050f19232d3741")
+    (w/row "d-exif6-a1" (drow "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 (lim 1)) "rc=1 m=2,4,4,3,262,32 px=aab4bec80a141e28d2dce6f0323c4650fa050f195a646e78232d3741828c96a0")
+    (w/row "ex-tag1" (exdc 1 (w/wbytes "ffd8ffe1002245786966000049492a0008000000010012010300010000000600000000000000ffd9") 40 (lim 0)) "rc=6 e=")
+    (w/row "ex-tag2" (exdc 2 (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082") 70 (lim 0)) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "ex-tag3" (exdc 3 (w/wbytes "00") 1 (lim 0)) "rc=-1 e=")
+    (w/row "x-err-exact" (xguard (w/wbytes "") 0 24) "rc=-1 e=amm: invalid input span g=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "x-err-trunc" (xguard (w/wbytes "") 0 23) "rc=-1 e=amm: invalid input spa g=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "d-guard-ok" (dguard "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 (lim 0)) "rc=1 m=1,1,4,3,1,4 px=ff0000ff mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eh=5a5a5a5a5a5a5a5a")
+    (w/row "d-guard-ref" (dguard "00112233445566778899aabbccddeeff00112233" 20 (lim 0)) "rc=-2 m=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a e=media: unsupported image format mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "x-cap1" (xcap1 (w/wbytes "") 0) "rc=-1 b=5a g=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    )))

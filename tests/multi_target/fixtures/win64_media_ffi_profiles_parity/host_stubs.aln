@@ -1,0 +1,21 @@
+;;; Pure-Alien replacements for the C host allocators of the native media FFI profiles.
+;;; The suite injects these defs in place of the extern-c lines of the lib files, so the
+;;; same fixture text works for --bin (Linux) and --out-obj (Win64) builds. They implement
+;;; the AmmAllocCtx and AmmMetaAllocCtx protocols of ext/media_mobile/core/amm_core.c.
+
+;; Pure-Alien amm_host_alloc: AmmAllocCtx {buf u64 @0, len u64 @8}; 0 on NULL ctx,
+;; nbytes outside 0..256MiB, filled slot, or OOM. Empty output still gets a block.
+(def- host-alloc ((ctx int) (nbytes i64)) -> int !ffi
+  (if (or (ffi-ptr-null? ctx) (fx< nbytes 0) (fx> nbytes 268435456) (not (ffi-ptr-null? (ffi-read-ptr ctx 0)))) 0
+      (let ((p (ffi-alloc-buf (if (fx= nbytes 0) 1 nbytes))))
+        (if (ffi-ptr-null? p) 0
+            (progn (ffi-write-ptr ctx 0 p) (ffi-write-i64 ctx 8 nbytes) p)))))
+
+;; Pure-Alien amm_host_alloc_meta: AmmMetaAllocCtx {buf0..buf2 @0,8,16, len0..len2 @24,32,40};
+;; 0 on NULL ctx, slot outside 0..2, nbytes outside 1..256MiB, filled slot, or OOM.
+(def- host-alloc-meta ((ctx int) (slot i64) (nbytes i64)) -> int !ffi
+  (if (or (ffi-ptr-null? ctx) (fx< slot 0) (fx> slot 2) (fx< nbytes 1) (fx> nbytes 268435456)
+          (not (ffi-ptr-null? (ffi-read-ptr ctx (fx* 8 slot))))) 0
+      (let ((p (ffi-alloc-buf nbytes)))
+        (if (ffi-ptr-null? p) 0
+            (progn (ffi-write-ptr ctx (fx* 8 slot) p) (ffi-write-i64 ctx (fx+ 24 (fx* 8 slot)) nbytes) p)))))

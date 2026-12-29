@@ -1,0 +1,504 @@
+(import str :as s)
+(import w218_show :as w)
+
+(def- lim ((auto i64)) -> int !ffi (w/wlim 4096 4096 16777216 67108864 64 67108864 67108864 auto))
+
+(def- limf ((mw i64) (mh i64) (mpx i64) (mb i64) (mfr i64) (minb i64) (moutb i64) (auto i64)) -> int !ffi
+  (w/wlim mw mh mpx mb mfr minb moutb auto))
+
+(def- zbig ((n i64)) -> int !ffi (let ((p (ffi-alloc-buf n))) (ffi-memset p 0 n) p))
+
+(def- err-str ((e int)) -> str !ffi (or (ffi-read-cstr e 256) "?"))
+
+(def- xrow ((p int) (n i64)) -> str !ffi
+  (let ((e (w/zero-n 256)))
+    (cat "rc=" (str (amm-native-exif-orient p n e 256)) " e=" (err-str e))))
+
+(def- dimg ((hex str) (n i64) (limp int)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/zero-n 24)) (e (w/zero-n 256))
+         (rc (amm-native-decode (w/wbytes hex) n limp own meta e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 m=" (w/meta-hex meta) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+(def- erow ((pix int) (plen i64) (wd i64) (ht i64) (pf i64) (df i64) (q i64) (limp int)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/zero-n 24)) (e (w/zero-n 256))
+         (rc (amm-native-encode pix plen wd ht pf df q limp own meta e 256)))
+    (if (fx= rc 1)
+      (let* ((out (ffi-read-ptr own 0)) (bl (ffi-read-i64 own 8)))
+        (cat "rc=1 m=" (w/meta-hex meta) " bl=" (str bl) " head=" (w/bytes-hex out 8)))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+(def- eraw ((pix int) (plen i64) (wd i64) (ht i64) (pf i64) (df i64) (q i64) (limp int) (own int) (meta int)) -> str !ffi
+  (let* ((e (w/zero-n 256)) (rc (amm-native-encode pix plen wd ht pf df q limp own meta e 256)))
+    (if (fx= rc 1)
+      (let* ((out (ffi-read-ptr own 0)) (bl (ffi-read-i64 own 8)))
+        (cat "rc=1 m=" (w/meta-hex meta) " bl=" (str bl) " head=" (w/bytes-hex out 8)))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+(def- edec ((enc-out int) (bl i64)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/zero-n 24)) (e (w/zero-n 256))
+         (rc (amm-native-decode enc-out bl (lim 0) own meta e 256)))
+    (if (fx= rc 1)
+      (cat "rt=1 m=" (w/meta-hex meta) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+      (cat "rt=" (str rc) " e=" (err-str e)))))
+
+(def- encout ((pix int) (plen i64) (wd i64) (ht i64) (pf i64) (df i64) (q i64)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/zero-n 24)) (e (w/zero-n 256))
+         (rc (amm-native-encode pix plen wd ht pf df q (lim 0) own meta e 256)))
+    (if (fx= rc 1) (edec (ffi-read-ptr own 0) (ffi-read-i64 own 8))
+      (cat "rt=" (str rc) " e=" (err-str e)))))
+
+(def- crow ((nv int) (nlen i64) (sw i64) (sh i64) (ys i64) (uvs i64) (dw i64) (dh i64) (pid i64) (seed i64) (ocap i64)) -> str !ffi
+  (let* ((out (w/zero-n (if (fx= ocap 0) 1 ocap))) (e (w/zero-n 256))
+         (rc (amm-native-camera-grade nv nlen sw sh ys uvs dw dh pid seed out ocap e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 px=" (w/bytes-hex out (fxshl (fx* dw dh) 2)))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+(def- crow-head ((nv int) (nlen i64) (sw i64) (sh i64) (ys i64) (uvs i64) (dw i64) (dh i64) (pid i64) (seed i64) (ocap i64)) -> str !ffi
+  (let* ((out (w/zero-n (if (fx= ocap 0) 1 ocap))) (e (w/zero-n 256))
+         (rc (amm-native-camera-grade nv nlen sw sh ys uvs dw dh pid seed out ocap e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 pxlen=" (str (fxshl (fx* dw dh) 2)) " phead=" (w/bytes-hex out 4))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+;; Deterministic varying NV21 pattern for the 8-band camera row: generated in
+;; Alien (not hardcoded). Mixing i>>7, i>>11 and 17*(i>>15) makes a shift of
+;; one whole band (32768 bytes, for both the 64 Y rows and the 32 UV rows)
+;; change every byte by exactly 33, so no band repeats another.
+(def- fill-pat ((p int) (i i64) (n i64)) -> int !ffi
+  (if (fx>= i n) p
+    (progn (ffi-write-u8 p i (fxand (fx+ (fx+ (fx+ (fx+ (fx* i 37) (fxshr i 7)) (fxshr i 11)) (fx* (fxshr i 15) 17)) 13) 255)) (fill-pat p (fx+ i 1) n))))
+
+(def- nv-big () -> int !ffi
+  (fill-pat (ffi-alloc-buf 523776) 0 523776))
+
+;; Rolling FNV-1a over EVERY output byte mixed with its index (position-dependent):
+;; swapping two bytes or breaking any band changes the digest.
+(def- fnv-loop ((p int) (i i64) (n i64) (h i64)) -> i64 !ffi
+  (if (fx>= i n) h
+    (fnv-loop p (fx+ i 1) n (fxand (fx* (fxxor h (fxxor (ffi-read-u8 p i) (fxand i 255))) 16777619) 4294967295))))
+
+(def- fnv-dec ((p int) (n i64)) -> str !ffi
+  (str (fnv-loop p 0 n 2166136261)))
+
+;; Camera grade printing the full-output position-dependent checksum (M1): pxlen,
+;; FNV over every byte plus index, and the first 4 bytes for continuity.
+(def- crow-fnv ((nv int) (nlen i64) (sw i64) (sh i64) (ys i64) (uvs i64) (dw i64) (dh i64) (pid i64) (seed i64) (ocap i64)) -> str !ffi
+  (let* ((out (w/zero-n ocap)) (e (w/zero-n 256))
+         (rc (amm-native-camera-grade nv nlen sw sh ys uvs dw dh pid seed out ocap e 256)))
+    (if (fx= rc 1)
+      (let ((n (fxshl (fx* dw dh) 2)))
+        (cat "rc=1 pxlen=" (str n) " fnv=" (fnv-dec out n) " phead=" (w/bytes-hex out 4)))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+(def- prow ((p int) (n i64)) -> str !ffi
+  (let* ((pr (w/zero-n 32)) (e (w/zero-n 256)) (rc (amm-native-probe p n pr e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 h=" (w/bytes-hex pr 32))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+(def- rrow ((hex str) (n i64) (rx i64) (ry i64) (rw i64) (rh i64)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/zero-n 24)) (e (w/zero-n 256))
+         (rc (amm-native-decode-region (w/wbytes hex) n rx ry rw rh (lim 0) own meta e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 m=" (w/meta-hex meta) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+(def- pre-fills ((ctx int) (slot i64)) -> int !ffi
+  (if (fx= slot 0) (ffi-write-i64 ctx 0 1) nil)
+  (if (fx= slot 1) (ffi-write-i64 ctx 8 1) nil)
+  (if (fx= slot 2) (ffi-write-i64 ctx 16 1) nil)
+  ctx)
+
+(def- slot-hex ((ctx int) (ptr-off i64) (len-off i64)) -> str !ffi
+  (let ((n (ffi-read-i64 ctx len-off)))
+    (if (fx= n 0) "" (s/bytes-to-hex (ffi-read-str (ffi-read-ptr ctx ptr-off) n)))))
+
+(def- mrow ((hex str) (n i64) (ctx int)) -> str !ffi
+  (let* ((lens (w/zero-n 16)) (e (w/zero-n 256)) (rc (amm-native-extract-meta (w/wbytes hex) n ctx lens e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 lens=" (str (ffi-read-u32 lens 0)) "," (str (ffi-read-u32 lens 4)) "," (str (ffi-read-u32 lens 8)) "," (str (ffi-read-u32 lens 12))
+           " out=" (slot-hex ctx 0 24) (slot-hex ctx 8 32) (slot-hex ctx 16 40))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+(def- trow ((hex str) (n i64) (pw i64) (mh i64)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/zero-n 24)) (e (w/zero-n 256))
+         (rc (amm-native-decode-thumbnail (w/wbytes hex) n pw mh (lim 0) own meta e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 m=" (w/meta-hex meta) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+(def- ex2 ((img int) (n i64)) -> str !ffi
+  (let* ((args (w/zero-n 16)) (own (w/zero-n 16)) (wire (w/zero-n 24)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n)
+    (let ((rc (execute 2 args 0 (lim 0) own wire e 256)))
+      (if (fx= rc 1)
+        (cat "rc=1 m=" (w/meta-hex wire) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+        (cat "rc=" (str rc) " e=" (err-str e))))))
+
+(def- ex3 ((img int) (n i64) (wd i64) (ht i64) (pf i64) (df i64) (q i64)) -> str !ffi
+  (let* ((args (w/zero-n 96)) (own (w/zero-n 16)) (wire (w/zero-n 24)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n) (ffi-write-i64 args 16 wd) (ffi-write-i64 args 24 ht)
+    (ffi-write-i64 args 32 pf) (ffi-write-i64 args 40 df) (ffi-write-i64 args 48 q)
+    (let ((rc (execute 3 args 0 (lim 0) own wire e 256)))
+      (if (fx= rc 1)
+        (cat "rc=1 m=" (w/meta-hex wire) " bl=" (str (ffi-read-i64 own 8)) " head=" (w/bytes-hex (ffi-read-ptr own 0) 8))
+        (cat "rc=" (str rc) " e=" (err-str e))))))
+
+(def- ex4 ((img int) (n i64)) -> str !ffi
+  (let* ((args (w/zero-n 96)) (out (w/zero-n 16)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n)
+    (ffi-write-i64 args 16 1) (ffi-write-i64 args 24 1) (ffi-write-i64 args 32 1) (ffi-write-i64 args 40 2)
+    (ffi-write-i64 args 48 1) (ffi-write-i64 args 56 1) (ffi-write-i64 args 64 0) (ffi-write-i64 args 72 0)
+    (ffi-write-ptr args 80 out)
+    (let ((rc (execute 4 args 16 (lim 0) (w/zero-n 16) (w/zero-n 24) e 256)))
+      (if (fx= rc 1)
+        (cat "rc=1 px=" (w/bytes-hex out 4))
+        (cat "rc=" (str rc) " e=" (err-str e))))))
+
+(def- ex6 ((img int) (n i64)) -> str !ffi
+  (let* ((args (w/zero-n 16)) (wire (w/zero-n 32)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n)
+    (let ((rc (execute 6 args 0 (lim 0) (w/zero-n 16) wire e 256)))
+      (if (fx= rc 1)
+        (cat "rc=1 h=" (w/bytes-hex wire 32))
+        (cat "rc=" (str rc) " e=" (err-str e))))))
+
+(def- ex7 ((img int) (n i64)) -> str !ffi
+  (let* ((args (w/zero-n 96)) (own (w/zero-n 16)) (wire (w/zero-n 24)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n)
+    (ffi-write-i64 args 32 1) (ffi-write-i64 args 40 1) (ffi-write-i64 args 56 0) (ffi-write-i64 args 64 0)
+    (let ((rc (execute 7 args 0 (lim 0) own wire e 256)))
+      (if (fx= rc 1)
+        (cat "rc=1 m=" (w/meta-hex wire) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+        (cat "rc=" (str rc) " e=" (err-str e))))))
+
+(def- ex8 ((img int) (n i64)) -> str !ffi
+  (let* ((args (w/zero-n 16)) (own (w/zero-n 48)) (wire (w/zero-n 16)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n)
+    (let ((rc (execute 8 args 0 (lim 0) own wire e 256)))
+      (if (fx= rc 1)
+        (cat "rc=1 lens=" (str (ffi-read-u32 wire 0)) "," (str (ffi-read-u32 wire 4)) "," (str (ffi-read-u32 wire 8)) "," (str (ffi-read-u32 wire 12)))
+        (cat "rc=" (str rc) " e=" (err-str e))))))
+
+(def- ex9 ((img int) (n i64)) -> str !ffi
+  (let* ((args (w/zero-n 96)) (own (w/zero-n 16)) (wire (w/zero-n 24)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n) (ffi-write-i64 args 32 1) (ffi-write-i64 args 40 1)
+    (let ((rc (execute 9 args 0 (lim 0) own wire e 256)))
+      (if (fx= rc 1)
+        (cat "rc=1 m=" (w/meta-hex wire) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+        (cat "rc=" (str rc) " e=" (err-str e))))))
+
+;; Guarded encode err with a small guarded err buffer: exact cap fits the message,
+;; cap minus one truncates. Guards after cap must stay 0x5a.
+(def- eerr ((pix int) (plen i64) (wd i64) (ht i64) (pf i64) (df i64) (q i64) (limp int) (cap i64)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/zero-n 24)) (e (w/guarded-n cap))
+         (rc (amm-native-encode pix plen wd ht pf df q limp own meta e cap)))
+    (cat "rc=" (str rc) " e=" (or (ffi-read-cstr e cap) "?") " g=" (w/guard-hex e cap))))
+
+;; Guarded encode success: meta and err start 0x5a with guards. The row prints the
+;; meta words, the encoded length, the first 8 bytes, a byte sum digest of the
+;; full output, and both guards so an overrun or a stale byte is visible.
+(def- eguard ((pix int) (plen i64) (wd i64) (ht i64) (pf i64) (df i64) (q i64) (limp int)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/guarded-n 24)) (e (w/guarded-n 256))
+         (rc (amm-native-encode pix plen wd ht pf df q limp own meta e 256)))
+    (if (fx= rc 1)
+      (let* ((out (ffi-read-ptr own 0)) (bl (ffi-read-i64 own 8)))
+        (cat "rc=1 m=" (w/meta-hex meta) " bl=" (str bl) " head=" (w/bytes-hex out 8) " sum=" (w/sum-dec out bl)
+             " mg=" (w/guard-hex meta 24) " eg=" (w/guard-hex e 256) " eh=" (w/bytes-hex e 8)))
+      (cat "rc=" (str rc) " m=" (w/bytes-hex meta 24) " e=" (err-str e)
+           " mg=" (w/guard-hex meta 24) " eg=" (w/guard-hex e 256)))))
+
+;; Guarded camera grade: out of ocap bytes plus err, all 0x5a with guards.
+;; Success prints the pixels and guards; refusal prints the untouched sums.
+(def- cguard ((nv int) (nlen i64) (sw i64) (sh i64) (ys i64) (uvs i64) (dw i64) (dh i64) (pid i64) (seed i64) (ocap i64)) -> str !ffi
+  (let* ((out (w/guarded-n ocap)) (e (w/guarded-n 256))
+         (rc (amm-native-camera-grade nv nlen sw sh ys uvs dw dh pid seed out ocap e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 px=" (w/bytes-hex out (fxshl (fx* dw dh) 2)) " og=" (w/guard-hex out ocap) " eg=" (w/guard-hex e 256))
+      (cat "rc=" (str rc) " e=" (err-str e) " outsum=" (w/sum-dec out ocap)
+           " og=" (w/guard-hex out ocap) " eg=" (w/guard-hex e 256)))))
+
+;; Guarded probe: 32 byte probe and err start 0x5a with guards.
+(def- pguard ((p int) (n i64)) -> str !ffi
+  (let* ((pr (w/guarded-n 32)) (e (w/guarded-n 256)) (rc (amm-native-probe p n pr e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 h=" (w/bytes-hex pr 32) " pg=" (w/guard-hex pr 32) " eg=" (w/guard-hex e 256))
+      (cat "rc=" (str rc) " e=" (err-str e) " prsum=" (w/sum-dec pr 32)
+           " pg=" (w/guard-hex pr 32) " eg=" (w/guard-hex e 256)))))
+
+;; Guarded decode region: meta and err start 0x5a with guards.
+(def- rguard ((hex str) (n i64) (rx i64) (ry i64) (rw i64) (rh i64)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/guarded-n 24)) (e (w/guarded-n 256))
+         (rc (amm-native-decode-region (w/wbytes hex) n rx ry rw rh (lim 0) own meta e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 m=" (w/meta-hex meta) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8))
+           " mg=" (w/guard-hex meta 24) " eg=" (w/guard-hex e 256))
+      (cat "rc=" (str rc) " m=" (w/bytes-hex meta 24) " e=" (err-str e)
+           " mg=" (w/guard-hex meta 24) " eg=" (w/guard-hex e 256)))))
+
+;; Guarded extract meta: 16 byte lens and err start 0x5a with guards.
+(def- mguard ((hex str) (n i64) (ctx int)) -> str !ffi
+  (let* ((lens (w/guarded-n 16)) (e (w/guarded-n 256)) (rc (amm-native-extract-meta (w/wbytes hex) n ctx lens e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 lens=" (str (ffi-read-u32 lens 0)) "," (str (ffi-read-u32 lens 4)) "," (str (ffi-read-u32 lens 8)) "," (str (ffi-read-u32 lens 12))
+           " lg=" (w/guard-hex lens 16) " eg=" (w/guard-hex e 256))
+      (cat "rc=" (str rc) " e=" (err-str e) " lenssum=" (w/sum-dec lens 16)
+           " lg=" (w/guard-hex lens 16) " eg=" (w/guard-hex e 256)))))
+
+;; Guarded decode thumbnail: meta and err start 0x5a with guards.
+(def- tguard ((hex str) (n i64) (pw i64) (mh i64)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/guarded-n 24)) (e (w/guarded-n 256))
+         (rc (amm-native-decode-thumbnail (w/wbytes hex) n pw mh (lim 0) own meta e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 m=" (w/meta-hex meta) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8))
+           " mg=" (w/guard-hex meta 24) " eg=" (w/guard-hex e 256))
+      (cat "rc=" (str rc) " m=" (w/bytes-hex meta 24) " e=" (err-str e)
+           " mg=" (w/guard-hex meta 24) " eg=" (w/guard-hex e 256)))))
+;; Full-bitstream encode check (M3): prints meta, length, byte sum and the full
+;; encoded hex so every byte is pinned, not just the first 8 bytes.
+(def- erow-full ((pix int) (plen i64) (wd i64) (ht i64) (pf i64) (df i64) (q i64) (limp int)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/zero-n 24)) (e (w/zero-n 256))
+         (rc (amm-native-encode pix plen wd ht pf df q limp own meta e 256)))
+    (if (fx= rc 1)
+      (let* ((out (ffi-read-ptr own 0)) (bl (ffi-read-i64 own 8)))
+        (cat "rc=1 m=" (w/meta-hex meta) " bl=" (str bl) " sum=" (w/sum-dec out bl) " hex=" (w/bytes-hex out bl)))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+;; Thumbnail with an explicit auto-orient flag (M2): the wire auto bit selects
+;; whether EXIF orientation is applied before the downscale.
+(def- trow-auto ((hex str) (n i64) (pw i64) (mh i64) (auto i64)) -> str !ffi
+  (let* ((own (w/zero-n 16)) (meta (w/zero-n 24)) (e (w/zero-n 256))
+         (rc (amm-native-decode-thumbnail (w/wbytes hex) n pw mh (lim auto) own meta e 256)))
+    (if (fx= rc 1)
+      (cat "rc=1 m=" (w/meta-hex meta) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+;; True null output pointer for M5: passes NULL out_ptr directly, distinct from
+;; the ocap 0 case which only exercises the capacity check.
+(def- crow-null ((nv int) (nlen i64) (sw i64) (sh i64) (ys i64) (uvs i64) (dw i64) (dh i64) (pid i64) (seed i64) (ocap i64)) -> str !ffi
+  (let* ((e (w/zero-n 256))
+         (rc (amm-native-camera-grade nv nlen sw sh ys uvs dw dh pid seed 0 ocap e 256)))
+    (cat "rc=" (str rc) " e=" (err-str e))))
+
+;; Execute tag 1 through the dispatcher for M5: EXIF orientation via execute,
+;; with rc 1..8 success and an empty error string on success.
+(def- ex1 ((img int) (n i64)) -> str !ffi
+  (let* ((args (w/zero-n 16)) (own (w/zero-n 16)) (wire (w/zero-n 24)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n)
+    (let ((rc (execute 1 args 0 (lim 0) own wire e 256)))
+      (cat "rc=" (str rc) " e=" (err-str e)))))
+
+;; Execute camera grade with distinct scalars for M5: every wire slot carries
+;; a different non-default value so swapped slots change the transcript.
+(def- ex4p ((img int) (n i64) (sw i64) (sh i64) (ys i64) (uvs i64) (dw i64) (dh i64) (pid i64) (seed i64)) -> str !ffi
+  (let* ((args (w/zero-n 96)) (cap (fxshl (fx* dw dh) 2)) (out (w/zero-n cap)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n)
+    (ffi-write-i64 args 16 sw) (ffi-write-i64 args 24 sh) (ffi-write-i64 args 32 ys) (ffi-write-i64 args 40 uvs)
+    (ffi-write-i64 args 48 dw) (ffi-write-i64 args 56 dh) (ffi-write-i64 args 64 pid) (ffi-write-i64 args 72 seed)
+    (ffi-write-ptr args 80 out)
+    (let ((rc (execute 4 args cap (lim 0) (w/zero-n 16) (w/zero-n 24) e 256)))
+      (if (fx= rc 1)
+        (cat "rc=1 px=" (w/bytes-hex out cap) " sum=" (w/sum-dec out cap))
+        (cat "rc=" (str rc) " e=" (err-str e))))))
+
+;; Execute region with a distinct ROI for M5: rx, ry, rw, rh are pairwise
+;; different and none is the default 0/1 origin-size pair.
+(def- ex7p ((img int) (n i64) (rx i64) (ry i64) (rw i64) (rh i64)) -> str !ffi
+  (let* ((args (w/zero-n 96)) (own (w/zero-n 16)) (wire (w/zero-n 24)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n)
+    (ffi-write-i64 args 32 rw) (ffi-write-i64 args 40 rh) (ffi-write-i64 args 56 rx) (ffi-write-i64 args 64 ry)
+    (let ((rc (execute 7 args 0 (lim 0) own wire e 256)))
+      (if (fx= rc 1)
+        (cat "rc=1 m=" (w/meta-hex wire) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+        (cat "rc=" (str rc) " e=" (err-str e))))))
+
+;; Execute thumbnail with distinct packing for M5: pw, mh and the hi word are
+;; pairwise different so swapped packing changes the thumbnail.
+(def- ex9p ((img int) (n i64) (pw i64) (mh i64) (hi i64)) -> str !ffi
+  (let* ((args (w/zero-n 96)) (own (w/zero-n 16)) (wire (w/zero-n 24)) (e (w/zero-n 256)))
+    (ffi-write-ptr args 0 img) (ffi-write-i64 args 8 n) (ffi-write-i64 args 32 pw) (ffi-write-i64 args 40 mh)
+    (ffi-write-i64 args 48 hi)
+    (let ((rc (execute 9 args 0 (lim 0) own wire e 256)))
+      (if (fx= rc 1)
+        (cat "rc=1 m=" (w/meta-hex wire) " px=" (w/bytes-hex (ffi-read-ptr own 0) (ffi-read-i64 own 8)))
+        (cat "rc=" (str rc) " e=" (err-str e))))))
+
+
+(def xa-cli-main () -> i64 (!io !exec !ffi)
+  (w/finish 172 (list
+    (w/row "profile" (str (amm-profile-level)) "1")
+    (w/row "x-len0" (xrow (w/wbytes "") 0) "rc=-1 e=amm: invalid input span")
+    (w/row "x-jpg6" (xrow (w/wbytes "ffd8ffe1002245786966000049492a0008000000010012010300010000000600000000000000ffd9") 40) "rc=6 e=")
+    (w/row "x-len-64mi-ref" (xrow (w/wbytes "00") 67108865) "rc=-3 e=amm: input exceeds 64 MiB exif_orientation limit")
+    (w/row "x-len-64mi-ok" (xrow (ffi-alloc-buf 67108864) 67108864) "rc=-2 e=amm: unsupported image format")
+    (w/row "d-tiny" (dimg "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 (lim 0)) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "e-null-pix" (erow 0 1 1 1 1 1 75 (lim 0)) "rc=-1 e=amm: invalid native encode argument")
+    (w/row "e-null-lim" (erow (w/wbytes "80") 1 1 1 1 1 75 0) "rc=-1 e=amm: invalid native encode argument")
+    (w/row "e-null-ctx" (eraw (w/wbytes "80") 1 1 1 1 1 75 (lim 0) 0 (w/zero-n 24)) "rc=-1 e=amm: invalid native encode argument")
+    (w/row "e-null-meta" (eraw (w/wbytes "80") 1 1 1 1 1 75 (lim 0) (w/zero-n 16) 0) "rc=-1 e=amm: invalid native encode argument")
+    (w/row "e-len0" (erow (w/wbytes "") 0 1 1 1 1 75 (lim 0)) "rc=-1 e=amm: invalid native encode argument")
+    (w/row "e-df0" (erow (w/wbytes "80") 1 1 1 1 0 75 (lim 0)) "rc=-2 e=amm: unsupported destination format")
+    (w/row "e-df9" (erow (w/wbytes "80") 1 1 1 1 9 75 (lim 0)) "rc=-2 e=amm: unsupported destination format")
+    (w/row "e-pf9" (erow (w/wbytes "80") 1 1 1 9 1 75 (lim 0)) "rc=-1 e=amm: invalid encode scalar argument")
+    (w/row "e-q101" (erow (w/wbytes "80") 1 1 1 1 1 101 (lim 0)) "rc=-1 e=amm: invalid encode scalar argument")
+    (w/row "e-w0" (erow (w/wbytes "80") 1 0 1 1 1 75 (lim 0)) "rc=-1 e=amm: invalid encode scalar argument")
+    (w/row "e-h0" (erow (w/wbytes "80") 1 1 0 1 1 75 (lim 0)) "rc=-1 e=amm: invalid encode scalar argument")
+    (w/row "e-bigdim" (erow (w/wbytes "80") 1 268435457 1 1 1 75 (lim 0)) "rc=-1 e=amm: pixel buffer length mismatch")
+    (w/row "e-plen-mid" (erow (w/wbytes "80") 1 1 1 2 1 75 (lim 0)) "rc=-1 e=amm: pixel buffer length mismatch")
+    (w/row "e-rgba-vp8" (erow (w/wbytes "ff0000ff") 4 1 1 3 3 75 (lim 0)) "rc=-1 e=amm: RGBA8 not supported by JPEG or WebP-VP8")
+    (w/row "e-rgba-jpeg" (erow (w/wbytes "ff0000ff") 4 1 1 3 4 75 (lim 0)) "rc=-1 e=amm: RGBA8 not supported by JPEG or WebP-VP8")
+    (w/row "e-lim-w" (erow (zbig 4097) 4097 4097 1 1 1 75 (lim 0)) "rc=-3 e=amm: image exceeds encode limits")
+    (w/row "e-lim-h" (erow (zbig 4097) 4097 1 4097 1 1 75 (lim 0)) "rc=-3 e=amm: image exceeds encode limits")
+    (w/row "e-lim-px" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 1 75 (limf 4096 4096 3 67108864 64 67108864 67108864 0)) "rc=-3 e=amm: image exceeds encode limits")
+    (w/row "e-lim-b" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 1 75 (limf 4096 4096 16777216 11 64 67108864 67108864 0)) "rc=-3 e=amm: image exceeds encode limits")
+    (w/row "e-moutb" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 1 75 (limf 4096 4096 16777216 67108864 64 67108864 5 0)) "rc=-3 e=amm: max_output_bytes too small (need 79 bytes, have 5)")
+    (w/row "e-oom" (eraw (w/wbytes "80") 1 1 1 1 1 75 (lim 0) (let ((o (w/zero-n 16))) (ffi-write-i64 o 0 1) o) (w/zero-n 24)) "rc=-5 e=amm: host output allocation failed")
+    (w/row "e-ok-gray" (erow (w/wbytes "80") 1 1 1 1 1 75 (lim 0)) "rc=1 m=1,1,1,1,1,67 bl=67 head=89504e470d0a1a0a")
+    (w/row "e-ok-rgb" (erow (w/wbytes "ff0000") 3 1 1 2 1 75 (lim 0)) "rc=1 m=1,1,3,2,1,69 bl=69 head=89504e470d0a1a0a")
+    (w/row "e-ok-22" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 1 75 (lim 0)) "rc=1 m=2,2,3,2,1,79 bl=79 head=89504e470d0a1a0a")
+    (w/row "e-ok-jpeg-gray" (erow (w/wbytes "80") 1 1 1 1 4 75 (lim 0)) "rc=1 m=1,1,1,1,4,159 bl=159 head=ffd8ffe000104a46")
+    (w/row "e-ok-jpeg-q0" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 4 0 (lim 0)) "rc=1 m=2,2,3,2,4,290 bl=290 head=ffd8ffe000104a46")
+    (w/row "e-ok-jpeg22" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 4 75 (lim 0)) "rc=1 m=2,2,3,2,4,334 bl=334 head=ffd8ffe000104a46")
+    (w/row "e-ok-vp8l" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 2 75 (lim 0)) "rc=1 m=2,2,3,2,2,50 bl=50 head=524946462a000000")
+    (w/row "e-ok-vp8" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 3 75 (lim 0)) "rc=1 m=2,2,3,2,3,96 bl=96 head=5249464658000000")
+    (w/row "e-ok-rgba" (erow (w/wbytes "ff0000ff") 4 1 1 3 1 75 (lim 0)) "rc=1 m=1,1,4,3,1,70 bl=70 head=89504e470d0a1a0a")
+    (w/row "rt-png22" (encout (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 1 75) "rt=1 m=2,2,3,2,1,12 px=ff000000ff000000ffffffff")
+    (w/row "rt-vp8l" (encout (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 2 75) "rt=1 m=2,2,4,3,1,16 px=ff0000ff00ff00ff0000ffffffffffff")
+    (w/row "c-null-nv" (crow 0 3 1 1 1 2 1 1 0 0 16) "rc=-1 e=amm: invalid camera grade span")
+    (w/row "c-null-out" (let ((o (w/zero-n 16))) (crow (w/wbytes "648080") 3 1 1 1 2 1 1 0 0 0)) "rc=-1 e=amm: invalid camera grade span")
+    (w/row "c-len0" (crow (w/wbytes "648080") 0 1 1 1 2 1 1 0 0 16) "rc=-1 e=amm: invalid camera grade span")
+    (w/row "c-ocap0" (crow (w/wbytes "648080") 3 1 1 1 2 1 1 0 0 0) "rc=-1 e=amm: invalid camera grade span")
+    (w/row "c-sw0" (crow (w/wbytes "648080") 3 0 1 1 2 1 1 0 0 16) "rc=-1 e=amm: invalid camera grade scalar argument")
+    (w/row "c-shbig" (crow (w/wbytes "648080") 3 1 4097 1 2 1 1 0 0 16) "rc=-1 e=amm: invalid camera grade scalar argument")
+    (w/row "c-dw0" (crow (w/wbytes "648080") 3 1 1 1 2 0 1 0 0 16) "rc=-1 e=amm: invalid camera grade scalar argument")
+    (w/row "c-dhbig" (crow (w/wbytes "648080") 3 1 1 1 2 1 4097 0 0 16) "rc=-1 e=amm: invalid camera grade scalar argument")
+    (w/row "c-pid6" (crow (w/wbytes "648080") 3 1 1 1 2 1 1 6 0 16) "rc=-1 e=amm: invalid camera grade scalar argument")
+    (w/row "c-seedbig" (crow (w/wbytes "648080") 3 1 1 1 2 1 1 0 2147483648 16) "rc=-1 e=amm: invalid camera grade scalar argument")
+    (w/row "c-stride-y" (crow (w/wbytes "648080") 3 2 1 1 2 1 1 0 0 16) "rc=-1 e=amm: invalid NV21 stride")
+    (w/row "c-stride-uv" (crow (w/wbytes "648080") 3 1 1 1 1 1 1 0 0 16) "rc=-1 e=amm: invalid NV21 stride")
+    (w/row "c-outcap" (crow (w/wbytes "648080") 3 1 1 1 2 1 1 0 0 3) "rc=-3 e=amm: out_cap too small (need 4 bytes, have 3)")
+    (w/row "c-nvlen" (crow (w/wbytes "648080") 4 1 1 1 2 1 1 0 0 16) "rc=-1 e=amm: NV21 buffer length does not match required plane span")
+    (w/row "c-nvbig" (crow (w/wbytes "648080") 1 1 4096 66000 2 1 1 0 0 16) "rc=-1 e=amm: NV21 buffer length does not match required plane span")
+    (w/row "c-1x1" (crow (w/wbytes "648080") 3 1 1 1 2 1 1 0 0 16) "rc=1 px=626262ff")
+    (w/row "c-2x2" (crow (w/wbytes "646566678080") 6 2 2 2 4 2 2 0 1 16) "rc=1 px=626262ff636363ff646464ff656565ff")
+    (w/row "c-p1" (crow (w/wbytes "648080") 3 1 1 1 2 1 1 1 1337 16) "rc=1 px=686053ff")
+    (w/row "c-p2" (crow (w/wbytes "648080") 3 1 1 1 2 1 1 2 0 16) "rc=1 px=5e5e5eff")
+    (w/row "c-p3" (crow (w/wbytes "648080") 3 1 1 1 2 1 1 3 0 16) "rc=1 px=656565ff")
+    (w/row "c-p5" (crow (w/wbytes "648080") 3 1 1 1 2 1 1 5 0 16) "rc=1 px=686157ff")
+    (w/row "c-p1down" (crow (w/wbytes "646566678080") 6 2 2 2 4 1 1 1 0 16) "rc=1 px=48423aff")
+    (w/row "c-p5down" (crow (w/wbytes "646566678080") 6 2 2 2 4 1 1 5 0 16) "rc=1 px=44403aff")
+    (w/row "c-512" (crow-fnv (nv-big) 523776 512 512 512 1024 512 512 1 1337 1048576) "rc=1 pxlen=1048576 fnv=2856678720 phead=004500ff")
+    (w/row "p-tiny" (prow (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082") 70) "rc=1 h=0100000001000000010000000400000008000000000000000000000001000000")
+    (w/row "p-gray" (prow (w/wbytes "89504e470d0a1a0a0000000d49484452000000030000000108000000003e8b4b680000000c4944415478da63105432060000ae00672be372f30000000049454e44ae426082") 69) "rc=1 h=0100000003000000010000000100000008000000000000000000000001000000")
+    (w/row "p-bmp" (prow (w/wbytes "424d460000000000000036000000280000000200000002000000010018000000000010000000130b0000130b00000000000000000000ff0000ffffff00000000ff00ff000000") 70) "rc=1 h=0600000002000000020000000300000008000000000000000000000001000000")
+    (w/row "p-gif" (prow (w/wbytes "47494638396102000200700000") 13) "rc=1 h=0500000002000000020000000400000008000000000000000000000001000000")
+    (w/row "p-garbage" (prow (w/wbytes "00112233445566778899aabbccddeeff00112233") 20) "rc=-4 e=tile: unrecognized image format")
+    (w/row "p-null" (prow 0 10) "rc=-1 e=amm: invalid native probe argument")
+    (w/row "p-64ref" (prow (w/wbytes "00") 67108865) "rc=-3 e=amm: input exceeds 64 MiB probe limit")
+    (w/row "r-full" (rrow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 0 0 1 1) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "r-tl" (rrow "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73000000124944415478da63f8cfc0c000c20cff8100001fee05fbf1abba770000000049454e44ae426082" 75 0 0 1 1) "rc=1 m=1,1,3,2,1,3 px=ff0000")
+    (w/row "r-oob" (rrow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 1 0 1 1) "rc=-1 e=tile: ROI out of bounds")
+    (w/row "r-badx" (rrow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 40000 0 1 1) "rc=-1 e=amm: invalid native decode_region argument")
+    (w/row "r-bady" (rrow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 0 40000 1 1) "rc=-1 e=amm: invalid native decode_region argument")
+    (w/row "r-badrw0" (rrow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 0 0 0 1) "rc=-1 e=amm: invalid native decode_region argument")
+    (w/row "r-badrhbig" (rrow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 0 0 1 40000) "rc=-1 e=amm: invalid native decode_region argument")
+    (w/row "m-tiny" (mrow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 (w/zero-n 48)) "rc=1 lens=0,0,0,0 out=")
+    (w/row "m-exif" (mrow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000001a6558496649492a0008000000010012010300010000000100000000000000bd8d18300000000d4944415478da63f8cfc0f01f00050001ff56c72f0d0000000049454e44ae426082" 108 (w/zero-n 48)) "rc=1 lens=0,26,0,26 out=49492a0008000000010012010300010000000100000000000000")
+    (w/row "m-all" (mrow "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a7300000011694343506963630000789cf37476560400029800f1acda9d4c0000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002f69545874584d4c3a636f6d2e61646f62652e786d7000000000003c783a786d706d6574613e2e2e3c2f783a786d706d6574613edfd76b29000000124944415478da63f8cfc0c000c20cff8100001fee05fbf1abba770000000049454e44ae426082" 201 (w/zero-n 48)) "rc=1 lens=4,26,25,55 out=4943432149492a00080000000100120103000100000006000000000000003c783a786d706d6574613e2e2e3c2f783a786d706d6574613e")
+    (w/row "m-oom0" (mrow "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a7300000011694343506963630000789cf37476560400029800f1acda9d4c0000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002f69545874584d4c3a636f6d2e61646f62652e786d7000000000003c783a786d706d6574613e2e2e3c2f783a786d706d6574613edfd76b29000000124944415478da63f8cfc0c000c20cff8100001fee05fbf1abba770000000049454e44ae426082" 201 (pre-fills (w/zero-n 48) 0)) "rc=-5 e=amm: host metadata allocation failed")
+    (w/row "m-oom1" (mrow "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a7300000011694343506963630000789cf37476560400029800f1acda9d4c0000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002f69545874584d4c3a636f6d2e61646f62652e786d7000000000003c783a786d706d6574613e2e2e3c2f783a786d706d6574613edfd76b29000000124944415478da63f8cfc0c000c20cff8100001fee05fbf1abba770000000049454e44ae426082" 201 (pre-fills (w/zero-n 48) 1)) "rc=-5 e=amm: host metadata allocation failed")
+    (w/row "m-oom2" (mrow "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a7300000011694343506963630000789cf37476560400029800f1acda9d4c0000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002f69545874584d4c3a636f6d2e61646f62652e786d7000000000003c783a786d706d6574613e2e2e3c2f783a786d706d6574613edfd76b29000000124944415478da63f8cfc0c000c20cff8100001fee05fbf1abba770000000049454e44ae426082" 201 (pre-fills (w/zero-n 48) 2)) "rc=-5 e=amm: host metadata allocation failed")
+    (w/row "t-tiny" (trow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 1 1) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "t-mw0" (trow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 65536 1) "rc=-1 e=amm: invalid native decode_thumbnail argument")
+    (w/row "t-65535" (trow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 65535 1) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "t-pwbig" (trow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 131072 1) "rc=-1 e=amm: invalid native decode_thumbnail argument")
+    (w/row "t-f" (trow "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 4 4) "rc=1 m=4,2,4,3,6,32 px=0a141e28323c46505a646e78828c96a0aab4bec8d2dce6f0fa050f19232d3741")
+    (w/row "t-t" (trow "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 65540 4) "rc=1 m=4,2,4,3,6,32 px=0a141e28323c46505a646e78828c96a0aab4bec8d2dce6f0fa050f19232d3741")
+    (w/row "ex-1" (ex1 (w/wbytes "ffd8ffe1002245786966000049492a0008000000010012010300010000000600000000000000ffd9") 40) "rc=6 e=")
+    (w/row "ex-2" (ex2 (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082") 70) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "ex-3" (ex3 (w/wbytes "80") 1 1 1 1 1 75) "rc=1 m=1,1,1,1,1,67 bl=67 head=89504e470d0a1a0a")
+    (w/row "ex-4" (ex4 (w/wbytes "648080") 3) "rc=1 px=626262ff")
+    (w/row "ex-5" (cat "rc=" (str (execute 5 (w/zero-n 16) 0 (lim 0) (w/zero-n 16) (w/zero-n 24) (w/zero-n 256) 256))) "rc=-1")
+    (w/row "ex-6" (ex6 (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082") 70) "rc=1 h=0100000001000000010000000400000008000000000000000000000001000000")
+    (w/row "ex-7" (ex7 (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082") 70) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "ex-8" (ex8 (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082") 70) "rc=1 lens=0,0,0,0")
+    (w/row "ex-9" (ex9 (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082") 70) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "ex-99" (cat "rc=" (str (execute 99 (w/zero-n 16) 0 (lim 0) (w/zero-n 16) (w/zero-n 24) (w/zero-n 256) 256))) "rc=-1")
+    (w/row "e-err-exact" (eerr (w/wbytes "80") 1 1 1 1 0 75 (lim 0) 36) "rc=-2 e=amm: unsupported destination format g=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "e-err-trunc" (eerr (w/wbytes "80") 1 1 1 1 0 75 (lim 0) 35) "rc=-2 e=amm: unsupported destination forma g=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "e-moutb-exact" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 1 75 (limf 4096 4096 16777216 67108864 64 67108864 79 0)) "rc=1 m=2,2,3,2,1,79 bl=79 head=89504e470d0a1a0a")
+    (w/row "e-moutb-minus1" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 1 75 (limf 4096 4096 16777216 67108864 64 67108864 78 0)) "rc=-3 e=amm: max_output_bytes too small (need 79 bytes, have 78)")
+    (w/row "c-exact" (crow (w/wbytes "648080") 3 1 1 1 2 1 1 0 0 4) "rc=1 px=626262ff")
+    (w/row "p-64mi-ok" (prow (ffi-alloc-buf 67108864) 67108864) "rc=-4 e=tile: unrecognized image format")
+    (w/row "e-df5" (erow (w/wbytes "80") 1 1 1 1 5 75 (lim 0)) "rc=-2 e=amm: unsupported destination format")
+    (w/row "e-pf0" (erow (w/wbytes "80") 1 1 1 0 1 75 (lim 0)) "rc=-1 e=amm: invalid encode scalar argument")
+    (w/row "e-q100" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 4 100 (lim 0)) "rc=1 m=2,2,3,2,4,381 bl=381 head=ffd8ffe000104a46")
+    (w/row "c-seedmax" (crow (w/wbytes "648080") 3 1 1 1 2 1 1 0 2147483647 16) "rc=1 px=626262ff")
+    (w/row "t-mhmax-ok" (trow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 1 65535) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "t-mhmax-ref" (trow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 1 65536) "rc=-1 e=amm: invalid native decode_thumbnail argument")
+    (w/row "e-guard-ok" (eguard (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 1 75 (lim 0)) "rc=1 m=2,2,3,2,1,79 bl=79 head=89504e470d0a1a0a sum=5232 mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eh=5a5a5a5a5a5a5a5a")
+    (w/row "e-guard-ref" (eguard (w/wbytes "80") 1 1 1 1 0 75 (lim 0)) "rc=-2 m=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a e=amm: unsupported destination format mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "c-guard-ok" (cguard (w/wbytes "648080") 3 1 1 1 2 1 1 0 0 4) "rc=1 px=626262ff og=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "c-guard-ref" (cguard (w/wbytes "648080") 3 1 1 1 2 1 1 0 0 3) "rc=-3 e=amm: out_cap too small (need 4 bytes, have 3) outsum=270 og=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "p-guard-ok" (pguard (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082") 70) "rc=1 h=0100000001000000010000000400000008000000000000000000000001000000 pg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "p-guard-ref" (pguard (w/wbytes "00112233445566778899aabbccddeeff00112233") 20) "rc=-4 e=tile: unrecognized image format prsum=2880 pg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "r-guard-ok" (rguard "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 0 0 1 1) "rc=1 m=1,1,4,3,1,4 px=ff0000ff mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "m-guard-ok" (mguard "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a7300000011694343506963630000789cf37476560400029800f1acda9d4c0000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002f69545874584d4c3a636f6d2e61646f62652e786d7000000000003c783a786d706d6574613e2e2e3c2f783a786d706d6574613edfd76b29000000124944415478da63f8cfc0c000c20cff8100001fee05fbf1abba770000000049454e44ae426082" 201 (w/zero-n 48)) "rc=1 lens=4,26,25,55 lg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "t-guard-ok" (tguard "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 1 1) "rc=1 m=1,1,4,3,1,4 px=ff0000ff mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "r-guard-ref" (rguard "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 1 0 1 1) "rc=-1 m=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a e=tile: ROI out of bounds mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "m-guard-ref" (mguard "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a7300000011694343506963630000789cf37476560400029800f1acda9d4c0000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002f69545874584d4c3a636f6d2e61646f62652e786d7000000000003c783a786d706d6574613e2e2e3c2f783a786d706d6574613edfd76b29000000124944415478da63f8cfc0c000c20cff8100001fee05fbf1abba770000000049454e44ae426082" 201 (pre-fills (w/zero-n 48) 0)) "rc=-5 e=amm: host metadata allocation failed lenssum=1440 lg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "t-guard-ref" (tguard "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 65536 1) "rc=-1 m=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a e=amm: invalid native decode_thumbnail argument mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a eg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "e-pf4" (erow (w/wbytes "80") 1 1 1 4 1 75 (lim 0)) "rc=-1 e=amm: invalid encode scalar argument")
+    (w/row "e-qneg" (erow (w/wbytes "80") 1 1 1 1 1 -1 (lim 0)) "rc=-1 e=amm: invalid encode scalar argument")
+    (w/row "e-lim-px-exact" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 1 75 (limf 4096 4096 4 67108864 64 67108864 67108864 0)) "rc=1 m=2,2,3,2,1,79 bl=79 head=89504e470d0a1a0a")
+    (w/row "e-lim-b-exact" (erow (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 1 75 (limf 4096 4096 16777216 12 64 67108864 67108864 0)) "rc=1 m=2,2,3,2,1,79 bl=79 head=89504e470d0a1a0a")
+    (w/row "c-stride-y-minus1" (crow (w/wbytes "648080") 3 1 1 0 2 1 1 0 0 16) "rc=-1 e=amm: invalid NV21 stride")
+    (w/row "c-stride-uv-minus1" (crow (w/wbytes "648080") 3 1 1 1 1 1 1 0 0 16) "rc=-1 e=amm: invalid NV21 stride")
+    (w/row "c-nvlen-minus1" (crow (w/wbytes "648080") 2 1 1 1 2 1 1 0 0 16) "rc=-1 e=amm: NV21 buffer length does not match required plane span")
+    (w/row "r-xmax-ok" (rrow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 32768 0 1 1) "rc=-1 e=tile: ROI out of bounds")
+    (w/row "r-xmax-ref" (rrow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 32769 0 1 1) "rc=-1 e=amm: invalid native decode_region argument")
+    (w/row "t-pwmax-ok" (trow "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082" 70 131071 1) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "e-lim-w-exact" (erow (zbig 4096) 4096 4096 1 1 1 75 (lim 0)) "rc=1 m=4096,1,1,1,1,83 bl=83 head=89504e470d0a1a0a")
+    (w/row "e-lim-h-exact" (erow (zbig 4096) 4096 1 4096 1 1 75 (lim 0)) "rc=1 m=1,4096,1,1,1,88 bl=88 head=89504e470d0a1a0a")
+    (w/row "c-nonsquare" (crow (w/wbytes "646566678080") 6 2 2 2 4 2 1 0 0 8) "rc=1 px=636363ff646464ff")
+    (w/row "c-nonsquare2" (crow (w/wbytes "646566678080") 6 2 2 2 4 1 2 0 0 8) "rc=1 px=636363ff656565ff")
+    (w/row "ex-0" (cat "rc=" (str (execute 0 (let ((a (w/zero-n 16))) (ffi-write-ptr a 0 (w/wbytes "ffd8ffe1002245786966000049492a0008000000010012010300010000000600000000000000ffd9")) (ffi-write-i64 a 8 40) a) 0 (lim 0) (w/zero-n 16) (w/zero-n 24) (w/zero-n 256) 256))) "rc=-1")
+    (w/row "r-mid" (rrow "89504e470d0a1a0a0000000d4948445200000008000000080806000000c40fbe8b000000d549444154789c05c1370102300000c1d0573a2b9d95ce4a67a5b3d259e9c88884488884488884488884e74e0804711f20ef82d46d88be0933d711f62aca5dc61001e2247c82824bd2b0290626cd426738a82c0f994304c993f4058aae48d396189a324b5de1a8aa3c650d11a24eca3728b9262ddb6264daac748793eaf2923d44983e693fa0ec86b4ed88b119b3d613ce6aca5bce1011e664fc828a5bd2b12b2666cd466fb8a82d1fb94344d993f507aaee48d79e989a335b7de1aaae7ce50d11e34ece3fa8b9273dfb6266deecf4879bfaf2933ffec4b28f41997404110000000049454e44ae426082" 270 2 3 4 2) "rc=1 m=4,2,4,3,1,32 px=23df32ff33cf33ff43bf34ff53af35ff24df42ff34cf43ff44bf44ff54af45ff")
+    (w/row "r-mid2" (rrow "89504e470d0a1a0a0000000d4948445200000008000000080806000000c40fbe8b000000d549444154789c05c1370102300000c1d0573a2b9d95ce4a67a5b3d259e9c88884488884488884488884e74e0804711f20ef82d46d88be0933d711f62aca5dc61001e2247c82824bd2b0290626cd426738a82c0f994304c993f4058aae48d396189a324b5de1a8aa3c650d11a24eca3728b9262ddb6264daac748793eaf2923d44983e693fa0ec86b4ed88b119b3d613ce6aca5bce1011e664fc828a5bd2b12b2666cd466fb8a82d1fb94344d993f507aaee48d79e989a335b7de1aaae7ce50d11e34ece3fa8b9273dfb6266deecf4879bfaf2933ffec4b28f41997404110000000049454e44ae426082" 270 3 2 2 4) "rc=1 m=2,4,4,3,1,32 px=32cf23ff42bf24ff33cf33ff43bf34ff34cf43ff44bf44ff35cf53ff45bf54ff")
+    (w/row "t-down" (trow-auto "89504e470d0a1a0a0000000d4948445200000008000000080806000000c40fbe8b000000d549444154789c05c1370102300000c1d0573a2b9d95ce4a67a5b3d259e9c88884488884488884488884e74e0804711f20ef82d46d88be0933d711f62aca5dc61001e2247c82824bd2b0290626cd426738a82c0f994304c993f4058aae48d396189a324b5de1a8aa3c650d11a24eca3728b9262ddb6264daac748793eaf2923d44983e693fa0ec86b4ed88b119b3d613ce6aca5bce1011e664fc828a5bd2b12b2666cd466fb8a82d1fb94344d993f507aaee48d79e989a335b7de1aaae7ce50d11e34ece3fa8b9273dfb6266deecf4879bfaf2933ffec4b28f41997404110000000049454e44ae426082" 270 2 2 0) "rc=1 m=2,2,4,3,1,16 px=1ae71aff5aa71eff1ee75aff5ea75eff")
+    (w/row "t-down-o6" (trow-auto "89504e470d0a1a0a0000000d4948445200000008000000080806000000c40fbe8b0000001a6558496649492a0008000000010012010300010000000600000000000000b7481129000000d549444154789c05c1370102300000c1d0573a2b9d95ce4a67a5b3d259e9c88884488884488884488884e74e0804711f20ef82d46d88be0933d711f62aca5dc61001e2247c82824bd2b0290626cd426738a82c0f994304c993f4058aae48d396189a324b5de1a8aa3c650d11a24eca3728b9262ddb6264daac748793eaf2923d44983e693fa0ec86b4ed88b119b3d613ce6aca5bce1011e664fc828a5bd2b12b2666cd466fb8a82d1fb94344d993f507aaee48d79e989a335b7de1aaae7ce50d11e34ece3fa8b9273dfb6266deecf4879bfaf2933ffec4b28f41997404110000000049454e44ae426082" 308 2 2 1) "rc=1 m=2,2,4,3,262,16 px=1ee75aff1ae71aff5ea75eff5aa71eff")
+    (w/row "t-down42" (trow-auto "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 2 1 0) "rc=1 m=2,1,4,3,6,8 px=6e78828c7e49535d")
+    (w/row "t-down42-o6" (trow-auto "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 2 1 1) "rc=1 m=1,1,4,3,262,4 px=96606a74")
+    (w/row "e-jpeg-full" (erow-full (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 4 75 (lim 0)) "rc=1 m=2,2,3,2,4,334 bl=334 sum=16573 hex=ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080002000203012200021101031101ffc4001500010100000000000000000000000000000007ffc4001c1000020203010100000000000000000000010200030405061121ffc40014010100000000000000000000000000000006ffc4001b110001040300000000000000000000000000010233710304b1ffda000c03010002110311003f00ac71fabd7ddc4e86db70715ec7d763b33b52a4b135afa49f3e988887b34aeb50aec4cfb5e9ffd9")
+    (w/row "e-vp8-full" (erow-full (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 3 75 (lim 0)) "rc=1 m=2,2,3,2,3,96 bl=96 sum=10387 hex=524946465800000057454250565038204b0000007001009d012a02000200038040258c0002e745ac00feebc7c963364f85fc833e61fb133e5d862e83f7d3bacfc7ff85c15937d67cd5ced7af8fff01fffae47ede3baced333c1fe4e48a480000")
+    (w/row "e-vp8l-full" (erow-full (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 2 75 (lim 0)) "rc=1 m=2,2,3,2,2,50 bl=50 sum=4217 hex=524946462a000000574542505650384c1e0000002f014000001f201048f1fb43271048de1fbaf99fff88e6029cc021a2ff21")
+    (w/row "rt-jpeg" (encout (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 4 75) "rt=1 m=2,2,3,2,1,12 px=423e3fa7a3a4353132f9f5f6")
+    (w/row "rt-vp8" (encout (w/wbytes "ff000000ff000000ffffffff") 12 2 2 2 3 75) "rt=1 m=2,2,4,3,1,16 px=374263ff909abbff141f40fff6ffffff")
+    (w/row "c-distinct" (crow (w/wbytes "6465666780a0") 6 2 2 2 4 2 2 2 13 16) "rc=1 px=474747ff474747ff484848ff494949ff")
+    (w/row "c-stride" (crow (w/wbytes "6465ff7f6768aabb80a0") 10 2 2 4 4 2 2 0 0 16) "rc=1 px=6255a2ff6356a3ff6559a5ff665aa6ff")
+    (w/row "c-tall" (crow (w/wbytes "6162636465666768696a6b6c6d6e6f7080a090b0eeffddcc81a191b1") 28 4 4 4 8 2 2 0 0 16) "rc=1 px=6155a1ff7d44c4ff6c5dadff884ccfff")
+    (w/row "c-tallstride" (crow (w/wbytes "61626364f0f1f2f365666768e0e1e2e3696a6b6cd0d1d2d36d6e6f70c0c1c2c380a090b0eeffddcc81a191b1") 44 4 4 8 8 3 2 0 5 24) "rc=1 px=6154a1ff6f4db2ff7d44c4ff6c5dacff7a55beff884ccfff")
+    (w/row "c-p4" (crow (w/wbytes "6162636465666768696a6b6c6d6e6f7080a090b0eeffddcc81a191b1") 28 4 4 4 8 4 4 4 9 64) "rc=1 px=25213fff564b8fff6e3baeff311a4dff594e93ff6458a4ff7f46c5ff7440b3ff5f5199ff6a5babff8549ccff7943b9ff2c2645ff64579eff7d46bdff371f54ff")
+    (w/row "c-ns42" (crow (w/wbytes "616263646566676880a090b0") 12 4 2 4 4 2 1 4 3 8) "rc=1 px=443c71ff572f89ff")
+    (w/row "c-nulltrue" (crow-null (w/wbytes "6465666780a0") 6 2 2 2 4 2 2 0 0 16) "rc=-1 e=amm: invalid camera grade span")
+    (w/row "ex-3d" (ex3 (w/wbytes "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c") 45 5 3 2 4 87) "rc=1 m=5,3,3,2,4,296 bl=296 head=ffd8ffe000104a46")
+    (w/row "ex-4d" (ex4p (w/wbytes "000102030405060708090a0b0c0d0e0f") 16 4 2 6 8 5 3 1 9) "rc=1 px=005000ff006e00ff007a00ff006b00ff004d00ff004f00ff027202ff038003ff027102ff015201ff004d00ff047604ff058705ff047804ff015601ff sum=5417")
+    (w/row "ex-7d" (ex7p (w/wbytes "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082") 138 1 0 3 2) "rc=1 m=3,2,4,3,1,24 px=323c46505a646e78828c96a0d2dce6f0fa050f19232d3741")
+    (w/row "ex-9d" (ex9p (w/wbytes "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082") 138 2 1 0) "rc=1 m=2,1,4,3,6,8 px=6e78828c7e49535d")
+    (w/row "d-mw-exact" (dimg "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 (limf 4 4096 16777216 67108864 64 67108864 67108864 0)) "rc=1 m=4,2,4,3,6,32 px=0a141e28323c46505a646e78828c96a0aab4bec8d2dce6f0fa050f19232d3741")
+    (w/row "d-mw-ref" (dimg "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 (limf 3 4096 16777216 67108864 64 67108864 67108864 0)) "rc=-3 e=png: image: width exceeds limit")
+    (w/row "d-mh-exact" (dimg "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 (limf 4096 2 16777216 67108864 64 67108864 67108864 0)) "rc=1 m=4,2,4,3,6,32 px=0a141e28323c46505a646e78828c96a0aab4bec8d2dce6f0fa050f19232d3741")
+    (w/row "d-mh-ref" (dimg "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 (limf 4096 1 16777216 67108864 64 67108864 67108864 0)) "rc=-3 e=png: image: height exceeds limit")
+    (w/row "d-mpx-exact" (dimg "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 (limf 4096 4096 8 67108864 64 67108864 67108864 0)) "rc=1 m=4,2,4,3,6,32 px=0a141e28323c46505a646e78828c96a0aab4bec8d2dce6f0fa050f19232d3741")
+    (w/row "d-mpx-ref" (dimg "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 (limf 4096 4096 7 67108864 64 67108864 67108864 0)) "rc=-3 e=png: image: pixel count exceeds limit")
+    (w/row "d-mb-exact" (dimg "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 (limf 4096 4096 16777216 32 64 67108864 67108864 0)) "rc=1 m=4,2,4,3,6,32 px=0a141e28323c46505a646e78828c96a0aab4bec8d2dce6f0fa050f19232d3741")
+    (w/row "d-mb-ref" (dimg "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002b4944415478da63e01291d330b2710b884ac9ab68ea99b68061d5967d272edd79f6e1172bbfa4b2aeb92300d34e0da804b35e6c0000000049454e44ae426082" 138 (limf 4096 4096 16777216 31 64 67108864 67108864 0)) "rc=-3 e=png: image: decoded byte size exceeds limit")
+    (w/row "d-mfr-pass" (dimg "47494638396101000100800000ff00000000002c00000000010001000002024401002c00000000010001000002024401003b" 50 (limf 4096 4096 16777216 67108864 2 67108864 67108864 0)) "rc=1 m=1,1,4,3,1,4 px=ff0000ff")
+    (w/row "d-mfr-ref" (dimg "47494638396101000100800000ff00000000002c00000000010001000002024401002c00000000010001000002024401003b" 50 (limf 4096 4096 16777216 67108864 1 67108864 67108864 0)) "rc=-3 e=gif: frame limit exceeded")
+    (w/row "p-16inter" (prow (w/wbytes "89504e470d0a1a0a0000000d4948445200000003000000021006000001bae38acf0000001a6558496649492a0008000000010012010300010000000600000000000000b74811290000002249444154789c63103209ab98b5e7ff7f2153286d06a11980129550894aa804980600729a1a7a890259ad0000000049454e44ae426082") 129) "rc=1 h=0100000003000000020000000400000010000000010000000000000006000000")
+    (w/row "p-prog" (prow (w/wbytes "ffd8ffe1002245786966000049492a0008000000010012010300010000000600000000000000ffc20011080003000503011100021100031100ffda001103010002000300003f00ffd9") 73) "rc=1 h=0400000005000000030000000300000008000000000000000100000006000000")
+    (w/row "p-rgb16" (prow (w/wbytes "89504e470d0a1a0a0000000d4948445200000002000000021002000000ad4446300000001a6558496649492a0008000000010012010300010000000800000000000000a2c2031b0000001949444154789c6310543276094d135406910c408e2b98032401441b0599ffd72f500000000049454e44ae426082") 120) "rc=1 h=0100000002000000020000000300000010000000000000000000000008000000")
+    )))
