@@ -584,6 +584,48 @@
     (wait-for "a job or its runner goes on without alien-run" dir 300 (lambda (pids) (null pids)))
     t))
 
+;; The status of the section a, and what a and b say while they run, without the times. Their Place has a home that is top when outer. alien-run is a
+;; process here whose errors go through a pipe to the file `said`, or straight to it when plain. a waits until `said` tells that b
+;; has ended, for up to 10 s, so it only passes when that line comes at once and not at the end of the run. The process ends by
+;; itself after a minute: a watcher that still finds a section would kill this test when it is gone.
+(def- said ((dir str) (name str) (outer bool) (plain bool)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((top (sh/path-join dir (cat "said " name))) (home (if outer top (sh/path-join top "worker"))) (_1 (sh/mkdir-p home)) (file (sh/path-join top "said"))
+         (pid (s/trim (at (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "cd \"$1\"; : >said; if [ -n \"$2\" ]; then exec 3>>said; else mkfifo pipe; cat pipe >>said 2>/dev/null </dev/null & exec 3>pipe; fi\n"
+                     "sleep 60 </dev/null >/dev/null 2>&3 & echo $!") "sh" top (if plain "1" "")) "") 1)))
+         (place (vec (car (session/origin "")) (cat pid ":" (stat-field pid 20)) home top))
+         (wait "n=100; until grep -q ' b ended after [0-9]* s$' \"$1\"; do [ $n -gt 0 ] || exit 1; n=$((n-1)); sleep 0.1; done")
+         (rs (session/run-jobs place 2 (list "a" "b") nil
+               (list (vec "a" (list "/bin/sh" "-c" (if (and outer (not plain)) wait "sleep 1") "sh" file) nil "." 60) (vec "b" (list "true") nil "." 60))))
+         (out (s/trim (at (sh/exec-cmd (list "/bin/sh" "-c" "sed -E 's/ [0-9:]{8} / /; s/ [0-9]+ s$/ N s/' \"$1\" | grep -v ' a ended' | sort" "sh" file) "") 1))))
+    (cons (cat "a: " (str (at (nth 0 rs) 1))) (if (equal out "") nil (s/split-lines out)))))
+;; What is left of a section whose alien-run has its errors in a full pipe without a reader: the status of the section, that of
+;; opening the pipe to write, which ends with 0 when somebody of the run still has it open to read, and how many processes still
+;; try to write a line. The brackets keep grep from finding itself.
+(def- left-pipe ((dir str)) -> str (!io !fs !fs-ro !exec !actors !try)
+  (let* ((home (sh/path-join dir "left")) (_1 (sh/mkdir-p home))
+         (pid (s/trim (at (sh/exec-cmd (list (or (sh/find-timeout) "timeout") "20" "/bin/sh" "-c"
+                (cat "cd \"$1\"; mkfifo pipe; exec 4<>pipe 3>pipe\n"
+                     "for n in 4096 1; do while printf \"%${n}s\" x | dd of=pipe bs=$n oflag=nonblock conv=notrunc 2>/dev/null; do :; done; done\n"
+                     "sleep 60 </dev/null >/dev/null 2>&3 3>&- 4<&- & echo $!") "sh" home) "") 1)))
+         (rs (session/run-jobs (vec (car (session/origin "")) (cat pid ":" (stat-field pid 20)) home home) 1 (list "a") nil
+               (list (vec "a" (list "sleep" "1") nil "." 60))))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" (cat "sleep 1; timeout 2 /bin/sh -c ': >\"$1\"' sh \"$1/pipe\"; echo $?\n"
+                  "grep -lzx \"of=/proc/$2/fd/[2]\" /proc/[0-9]*/cmdline 2>/dev/null | wc -l") "sh" home pid) "")))
+    (string-join (cons (str (at (car rs) 1)) (s/split-ws (at r 1))) " ")))
+(def- said-checks ((dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  ;; A shell looks for the programs, as the watcher does. Without one of them there are no lines.
+  (if (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "dd if=/dev/null of=/dev/null oflag=nonblock conv=notrunc && date -u +%H && getconf CLK_TCK") "") 0) 0)
+    (said-cases dir)
+    (print "[SKIP] lines when a section starts and has ended: no dd with oflag=nonblock, date or getconf in PATH")))
+(def- said-cases ((dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (check "a section says at once that it starts and has ended" (said dir "pipe" t nil)
+    (list "a: 0" "[INFO] a starts" "[INFO] b ended after N s" "[INFO] b starts"))
+  (check "a suite inside of a worker says nothing" (said dir "worker" nil nil) (list "a: 0"))
+  (check "nobody writes into a plain file" (said dir "file" t t) (list "a: 0"))
+  (check "nobody keeps a full pipe open that has lost its reader, or waits to write there" (left-pipe dir) "0 124 0")
+  (print "[PASS] a section says when it starts and when it has ended"))
+
 ;; Run the program runner for one suite in the stub repository of dir, with ALIEN_SCRIPT_PATH for run_ml_tests.aln, below a shell
 ;; script that has the first of parent as its name and the others on its command line.
 (def- run-below ((dir str) (runner str) (parent (list str))) -> (tuple i64 str str) (!fs !exec)
@@ -640,6 +682,7 @@
             (unstarted-check dir "watch")
             (unstarted-check dir "readers")
             (print "[PASS] jobs come back in time, and have failed when their output stays open, which ends nobody")
+            (said-checks dir)
             (width-checks dir runner)
             (print "[PASS] every check, no command twice, and as many at a time as --jobs says")
             (tail-checks dir runner)

@@ -65,12 +65,24 @@
   ;; to $7.r. On a busy machine all of this may take much longer, so the time only starts when the session has ended. The runner
   ;; is killed when alien-run is gone, because it would go on and start more. When the runner is gone, home goes too. Each watcher
   ;; removes it at its own end, because other sessions may still write to it until theirs.
+  ;; `say` tells that a section starts or has ended, so that a job that is cancelled shows where it was. The run prints only at its
+  ;; end, and alien-run passes that on only at its own, so the line goes straight to the errors of alien-run, or of the run without
+  ;; it. The watcher only starts a process for it and never looks at that again: whatever fails there costs the line and nothing
+  ;; else. Suites inside of a worker, whose home is not top, get no line, and neither does a plain file, where the run would write
+  ;; over it, or a socket, which cannot be opened this way. `dd` opens the pipe when the text is ready, and gives up at once when it
+  ;; is full or nobody reads it. Lines can change places, and the seconds are cut to whole ones.
   (def- watch-script () -> str
     (cat (process-functions)
          "all_live() { lives \"$job\" && lives \"$run\" && { [ -z \"$caller\" ] || lives \"$caller\"; }; }\n"
-         "trap '' HUP INT TERM PIPE; job=$1 run=$2 caller=$3 home=$4 top=$5 dir=$6 id=${1%:*}\n"
-         "look $$; echo \"$$:$born\" >\"$7.w\"; setsid /bin/sh -c \"$8\" readers \"$7\" & born=; look $!; readers=$!:$born\n"
+         "trap '' HUP INT TERM PIPE; job=$1 run=$2 caller=$3 home=$4 top=$5 dir=$6 log=$7 id=${1%:*}\n"
+         "say() { ( [ \"$home\" = \"$top\" ] || exit; who=${caller:-$run}; out=/proc/${who%:*}/fd/2; [ ! -f \"$out\" ] || exit\n"
+         "  text=\"$(date -u +%H:%M:%S) ${log##*/} $1\"; read -r now rest </proc/uptime\n"
+         "  [ \"$1\" = starts ] || text=\"$text after $((${now%.*} - since / $(getconf CLK_TCK))) s\"\n"
+         "  lives \"$who\" && printf '[INFO] %s\\n' \"$text\" | dd of=\"$out\" oflag=nonblock conv=notrunc ) </dev/null >/dev/null 2>&1 & }\n"
+         "look $$; since=$born; echo \"$$:$born\" >\"$7.w\"; setsid /bin/sh -c \"$8\" readers \"$7\" & born=; look $!; readers=$!:$born\n"
+         "say starts\n"
          "while all_live || { sleep 0.05; all_live; }; do sleep 0.2; done\n"
+         "say ended\n"
          "[ -z \"$caller\" ] || lives \"$caller\" || ! lives \"$run\" || kill -s KILL \"${run%:*}\"\n"
          "n=0 none=0 sig=TERM\n"
          "while [ $none -lt 2 ] && [ $n -lt 100 ]; do\n"
