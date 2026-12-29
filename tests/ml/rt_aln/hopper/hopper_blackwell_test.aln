@@ -679,7 +679,12 @@
                (run-verb cell "SCALE8_ADD_INPLACE" (list "11" "12")))
     (check-err "plus rejected" "ERR_PARSE"
                "SCALE8_ADD_INPLACE: invalid argument count or format"
-               (run-verb cell "SCALE8_ADD_INPLACE" (list "11" "12" "+4")))))
+               (run-verb cell "SCALE8_ADD_INPLACE" (list "11" "12" "+4")))
+    (check-eq "31 char handle" (cons 'ok "")
+              (run-verb cell "SCALE8_ADD_INPLACE" (list "0000000000000000000000000000011" "12" "4096")))
+    (check-err "32 char rejected" "ERR_PARSE"
+               "SCALE8_ADD_INPLACE: invalid argument count or format"
+               (run-verb cell "SCALE8_ADD_INPLACE" (list "00000000000000000000000000000011" "12" "4096")))))
 
 ;; Grouped P2P carries a four-way 1F1B exchange on the communication lane.
 (def- test-p2p () -> any (!actors !dyn)
