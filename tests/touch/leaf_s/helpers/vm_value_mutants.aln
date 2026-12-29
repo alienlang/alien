@@ -34,11 +34,11 @@
       (vec "utf8 cut character" "17" "(if (= more 0) 1 0)" "1")
       (vec "utf8 third byte" "1" "              (set! lo 128)\n" "")
       (vec "work never negative" "10" "(if (< left 0) 0 left))\n    (return (if (< left 0) (call-leaf fail c -5) 0))" "left)\n    (return (if (< left 0) (call-leaf fail c -5) 0))")
-      (vec "first error of a turn" "17" "(if (= (field-get AmExecCtx trap c) 0) (field-put! AmExecCtx trap c code))" "(field-put! AmExecCtx trap c code)")
+      (vec "first error of a turn" "17" "(if (= (call-leaf peek32 (+ c (offsetof AmExecCtx trap))) 0) (call-leaf poke32 (+ c (offsetof AmExecCtx trap)) code))" "(call-leaf poke32 (+ c (offsetof AmExecCtx trap)) code)")
       (vec "last unit of fuel" "17" "(if (<= fuel 0) (return (call-leaf fail c -5)))" "(if (< fuel 0) (return (call-leaf fail c -5)))")
       (vec "deepest level" "17" "(if (>= depth 256) (return (call-leaf fail c -6)))" "(if (> depth 256) (return (call-leaf fail c -6)))")
-      (vec "leaving level 0" "17" "(if (!= depth 0) (field-put! AmExecCtx depth c (- depth 1)))" "(field-put! AmExecCtx depth c (bit-and (- depth 1) 4294967295))")
-      (vec "negative fuel charge" "17" "(- (field-get AmExecCtx fuel c) (if (< units 0) 0 units))" "(- (field-get AmExecCtx fuel c) units)")
+      (vec "leaving level 0" "17" "(if (!= depth 0) (call-leaf poke32 (+ c (offsetof AmExecCtx depth)) (- depth 1)))" "(call-leaf poke32 (+ c (offsetof AmExecCtx depth)) (bit-and (- depth 1) 4294967295))")
+      (vec "negative fuel charge" "17" "(- (call-leaf peek (+ c (offsetof AmExecCtx fuel))) (if (< units 0) 0 units))" "(- (call-leaf peek (+ c (offsetof AmExecCtx fuel))) units)")
       (vec "all fuel charged" "17" "(return (if (<= left 0) (call-leaf fail c -5) 0))" "(return (if (< left 0) (call-leaf fail c -5) 0))")
       (vec "zero padding" "15" "(if (!= (bit-and size 7) 0) (ptr-put-u64! o (- (shr need 3) 1) 0))" "")
       (vec "null string" "17" "(if (and (!= size 0) (= utf8 0)) (return (call-leaf reject c err -1)))" "(if (and (!= size 0) (= utf8 0)) (return (call-leaf reject c err -24)))")
@@ -63,10 +63,10 @@
       (vec "work of a comparison" "15" "((> m n) 0)" "((> m n) n)")
       (vec "part past the end" "15" "(u>= i (- (shr n 3) skip))" "(u> i (- (shr n 3) skip))")
       (vec "vector without values" "17" "(if (= (call-leaf charge c (+ 1 count)) 0) -1 -5)" "-1")
-      (vec "work of a vector" "15" "(- (- (field-get AmExecCtx work c) total) 1)" "(- (field-get AmExecCtx work c) total)")
+      (vec "work of a vector" "15" "(- (- (call-leaf peek (+ c (offsetof AmExecCtx work))) total) 1)" "(- (call-leaf peek (+ c (offsetof AmExecCtx work))) total)")
       (vec "vector room" "17" "(u<= end (ptr-load-u64 a 1)))\n              (let-mv ((o (ptr u64 mut)) (e" "(u<= (- end 8) (ptr-load-u64 a 1)))\n              (let-mv ((o (ptr u64 mut)) (e")
       (vec "pair room" "17" "(u<= (+ used 24) (ptr-load-u64 a 1))" "(u<= (+ used 16) (ptr-load-u64 a 1))")
-      (vec "pair work" "15" "1)))\n    (if (and (= (sizeof AmWord) 8) (>= left 0))\n      (let-mv ((a (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views (field" "1)))\n    (if (and (= (sizeof AmWord) 8) (>= left -1))\n      (let-mv ((a (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views (field")
+      (vec "pair work" "15" "1)))\n    (if (and (= (sizeof AmWord) 8) (>= left 0))\n      (let-mv ((a (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views (call-leaf address" "1)))\n    (if (and (= (sizeof AmWord) 8) (>= left -1))\n      (let-mv ((a (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views (call-leaf address")
       (vec "vector slice" "17" "(+ (+ (ptr-addr o) 8) (shl start 3))" "(+ (ptr-addr o) 8)")
       (vec "struct fields" "17" "(> count 65535)" "(> count 65536)")
       (vec "struct type" "15" "(bit-or (bit-and type 4294967295) (shl count 32))" "(bit-or (bit-and type 65535) (shl count 32))")
@@ -162,21 +162,21 @@
            "(u<= end (ptr-load-u64 a 1)))\n              (let-mv ((o (ptr u64 mut)) (e")
       (vec "end of a pair that wraps around" "19" "(u< used (+ used 24)) " "")
       (vec "padding of an object in line" "15" "(ptr-put-u64! z 0 0)" "")
-      (vec "work of an object in line" "15" "(- (field-get AmExecCtx work c) units))\n              (ptr-put"
-           "(- (field-get AmExecCtx work c) 1))\n              (ptr-put")
-      (vec "last unit of work of an object" "15" "(>= (field-get AmExecCtx work c) units)"
-           "(>= (field-get AmExecCtx work c) (- units 1))")
-      (vec "last unit of work of a vector" "15" "(> (field-get AmExecCtx work c) total)"
-           "(>= (field-get AmExecCtx work c) total)")
+      (vec "work of an object in line" "15" "(- (call-leaf peek (+ c (offsetof AmExecCtx work))) units))\n              (ptr-put"
+           "(- (call-leaf peek (+ c (offsetof AmExecCtx work))) 1))\n              (ptr-put")
+      (vec "last unit of work of an object" "15" "(>= (call-leaf peek (+ c (offsetof AmExecCtx work))) units)"
+           "(>= (call-leaf peek (+ c (offsetof AmExecCtx work))) (- units 1))")
+      (vec "last unit of work of a vector" "15" "(> (call-leaf peek (+ c (offsetof AmExecCtx work))) total)"
+           "(>= (call-leaf peek (+ c (offsetof AmExecCtx work))) total)")
       (vec "padding of a string in line" "15" "(ptr-put-u64! last 0 0)" "")
-      (vec "work of a string in line" "17" "(- (field-get AmExecCtx work c) need-work)" "(- (field-get AmExecCtx work c) 1)")
-      (vec "last unit of work of a string" "15" "(>= (field-get AmExecCtx work c) need-work)"
-           "(>= (field-get AmExecCtx work c) (- need-work 1))")
+      (vec "work of a string in line" "17" "(- (call-leaf peek (+ c (offsetof AmExecCtx work))) need-work)" "(- (call-leaf peek (+ c (offsetof AmExecCtx work))) 1)")
+      (vec "last unit of work of a string" "15" "(>= (call-leaf peek (+ c (offsetof AmExecCtx work))) need-work)"
+           "(>= (call-leaf peek (+ c (offsetof AmExecCtx work))) (- need-work 1))")
       (vec "room of a string in line" "17" "(u<= end (ptr-load-u64 a 1)))\n              (let ((at"
            "(u<= (- end 8) (ptr-load-u64 a 1)))\n              (let ((at")
       (vec "high bit of a short string" "17" "(if (> b 127) (progn (set! ascii 0) (break)))" "")
-      (vec "last unit of work of a string comparison" "15" "(>= (field-get AmExecCtx work c) cost)"
-           "(>= (field-get AmExecCtx work c) (- cost 1))")
+      (vec "last unit of work of a string comparison" "15" "(>= (call-leaf peek (+ c (offsetof AmExecCtx work))) cost)"
+           "(>= (call-leaf peek (+ c (offsetof AmExecCtx work))) (- cost 1))")
       (vec "end of the first text" "15" "(bit-and (+ n 7) -8)" "(bit-and n -8)")
       (vec "digits before a minus" "15" "(while (> size sign)" "(while (> size 0)")
       (vec "known literal in line" "17" "(+ (ptr-load-u64 q (/ (offsetof AmCodeSlot strs) 8)) (shl i 3))"
@@ -185,16 +185,16 @@
       (vec "literal index in line" "19" "                 (< i (ptr-load-u32 cfg"
            "                 (<= i (ptr-load-u32 cfg")
       (vec "equal integers" "17" "(return (call-leaf done err (if (= a b) 1 0)))" "(return (call-leaf done err 1))")
-      (vec "work of equal integers" "17" "      (field-put! AmExecCtx work c (- (field-get AmExecCtx work c) 1))\n      (return (call-leaf done err (if"
+      (vec "work of equal integers" "17" "      (call-leaf poke (+ c (offsetof AmExecCtx work)) (- (call-leaf peek (+ c (offsetof AmExecCtx work))) 1))\n      (return (call-leaf done err (if"
            "      (return (call-leaf done err (if")
-      (vec "last unit of work of an equality" "17" "(> (field-get AmExecCtx work c) 0))"
-           "(>= (field-get AmExecCtx work c) 0))")
+      (vec "last unit of work of an equality" "17" "(> (call-leaf peek (+ c (offsetof AmExecCtx work))) 0))"
+           "(>= (call-leaf peek (+ c (offsetof AmExecCtx work))) 0))")
       (vec "tags of integers" "15" "(= (bit-and (bit-or a b) 6) 0)" "(= (bit-and (bit-or a b) 4) 0)")
       (vec "tag of a number to print" "15" "(= id 41) (= (bit-and x 7) 0)" "(= id 41)")
       (vec "range of a number to print" "15" "(= (bit-and x 7) 0) (= (sar (shl x 2) 2) x))\n        (return (call"
            "(= (bit-and x 7) 0))\n        (return (call")
-      (vec "work of a node in line" "10" "(- (- (field-get AmExecCtx work c) (+ (+ np nb) nk)) 1)"
-           "(- (field-get AmExecCtx work c) (+ (+ np nb) nk))")
+      (vec "work of a node in line" "10" "(- (- (call-leaf peek (+ c (offsetof AmExecCtx work))) (+ (+ np nb) nk)) 1)"
+           "(- (call-leaf peek (+ c (offsetof AmExecCtx work))) (+ (+ np nb) nk))")
       (vec "child count" "14" "(shl nk 32)" "0")
       (vec "node without extras" "10" "(ptr-put-u64! o 7 0)" "")
       (vec "room of a node" "14" "(if (<= (+ size (shl nb 3)) room) (set! at free))"
