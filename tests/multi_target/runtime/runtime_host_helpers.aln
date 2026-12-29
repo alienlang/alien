@@ -1,0 +1,63 @@
+;;; tests/multi_target/runtime/runtime_host_helpers.aln -- Shared strict-mode and C/C++ compiler
+;;; handling for the runtime suites that link a Pure Alien host driver beside a library object.
+;;;
+;;; The module lives beside its callers on purpose. alien-run searches the script directory before
+;;; --lib-dir roots, so a suite resolves this module both under a bare `--lib-dir lib` invocation
+;;; and under the `--lib-dir lib --lib-dir tests/multi_target` form that `make test-mt` and the
+;;; test runner use. The two suites whose shebangs name no tests/multi_target root therefore keep
+;;; working exactly as they did before the helpers were shared.
+
+(module runtime_host_helpers
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (export strict? checked-cc checked-cxx cc-id clang? cc-line)
+
+  ;; True unless the value of a switch in the environment is empty, 0 or false.
+  (def- switch-on? ((v (? str))) -> bool
+    (and (stringp v) (fx> (len v) 0) (not (equal v "0")) (not (equal v "false"))))
+
+  ;; True when a missing tool must fail the suite instead of skipping a check: explicit --no-skip,
+  ;; ALIEN_NO_SKIP, or ALIEN_STRICT_TESTS. Plain CI=true/CI=1 prints [SKIP] without failing.
+  (def strict? () -> bool (!io !exec)
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (switch-on? (sh/getenv "ALIEN_NO_SKIP"))
+        (switch-on? (sh/getenv "ALIEN_STRICT_TESTS"))))
+
+  ;; Resolve argv through the shared harness, then prove it can run --version. An invalid explicit
+  ;; override raises in the harness, and a resolvable but non-functional compiler raises here, so
+  ;; an empty result means only one thing: no override was set and no compiler is on PATH. Callers
+  ;; may skip on that empty result, and they must never skip on anything else.
+  (def- checked ((argv (list str)) (key str)) -> (list str) (!fs-ro !exec !try)
+    (if (fx= (len argv) 0)
+      argv
+      (let ((r (sh/exec-cmd (append argv (list "--version")) "")))
+        (if (fx= (at r 0) 0)
+          argv
+          (error (cat "invalid " key ": " (car argv) " cannot run --version"))))))
+
+  ;; Checked C compiler argv from CC, else cc, gcc or clang on PATH, or empty when there is none.
+  (def checked-cc () -> (list str) (!fs-ro !exec !try) (checked (ch/cc-command) "CC"))
+
+  ;; Checked C++ compiler argv from CXX, else c++, g++ or clang++ on PATH, or empty when none.
+  (def checked-cxx () -> (list str) (!fs-ro !exec !try)
+    (checked (ch/compiler-command "CXX" (list "c++" "g++" "clang++")) "CXX"))
+
+  ;; True when the resolved compiler reports a Clang version string (never a path substring).
+  (def clang? ((cc (list str))) -> bool !exec
+    (let ((r (sh/exec-cmd (append cc (list "--version")) "")))
+      (and (fx= (at r 0) 0)
+           (let ((o (cat (at r 1) (at r 2))))
+             (or (s/contains o "clang") (s/contains o "Clang"))))))
+
+  ;; First line of `cc --version` for the audit log, or "" when it cannot run.
+  (def cc-id ((cc (list str))) -> str !exec
+    (let ((r (sh/exec-cmd (append cc (list "--version")) "")))
+      (if (fx= (at r 0) 0)
+        (let* ((out (s/trim (at r 1))) (nl (string-find out "\n" 0)))
+          (if (fx< nl 0) out (sub out 0 nl)))
+        "")))
+
+  ;; Audit line naming the exact compiler a suite linked its host with.
+  (def cc-line ((cc (list str))) -> str !exec
+    (cat "[CC] " (cc-id cc) (if (clang? cc) " (clang)" " (gcc-compatible)"))))

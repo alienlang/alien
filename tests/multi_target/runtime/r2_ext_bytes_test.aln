@@ -5,6 +5,9 @@
 ;;; ffi-ext-bytes-wrap rejection, and native C/C++ dual-header + C-ABI host lifecycle.
 
 (import runner_fixtures :only (trim-trailing-crlf))
+(import sh :as sh)
+(import str :as s)
+(import runtime_host_helpers :as rh)
 
 ;; Run command and return stdout, or raise a descriptive error on non-zero exit.
 (def- r2-exec-ok ((label str) (argv (list str))) -> str !exec
@@ -265,141 +268,6 @@
     "    (+ (ext-bytes-len eb) x)))\n"
     "(export-c \"r2_sec_heap_len\" r2-sec-heap-len ((x i64)) -> i64 :on-error -1)\n"))
 
-;; C++17 dual-header compile-check source verifying case-distinct db_ and DB_ prefixes compile cleanly.
-(def- r2-dual-cpp-src () -> str
-  (cat
-    "#include \"r2_db.h\"\n"
-    "#include \"r2_DB.h\"\n"
-    "static_assert(sizeof(ExtBytesRegistry) == 128, \"ExtBytesRegistry must be 128 bytes\");\n"
-    "extern \"C\" int r2_cpp_dual_bind(ExtBytesRegistry *reg) {\n"
-    "  int r1 = db_alien_ext_bytes_bind_registry(reg);\n"
-    "  int r2 = DB_alien_ext_bytes_bind_registry(reg);\n"
-    "  return (r1 == 0 && r2 == 0) ? 0 : -1;\n"
-    "}\n"))
-
-;; C99 host harness testing registry_init, bind_registry, disable_host_reg, va_cap(0) grandfathering,
-;; linear res_id, overlap, align, pin/unpin, ffi_depth!=0 revoke, detach busy, pthread-exit VA refund,
-;; and sticky TC+73728 prescan after live_cnt==0.
-(def- r2-c-harness-src () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <stdio.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <stdint.h>\n"
-    "#include <string.h>\n"
-    "#include <sys/mman.h>\n"
-    "#include <unistd.h>\n"
-    "#include <pthread.h>\n"
-    "#include \"r2_db.h\"\n"
-    "#include \"r2_DB.h\"\n"
-    "extern int r2_cpp_dual_bind(ExtBytesRegistry *reg);\n"
-    "int32_t c_try_revoke_during_call(int64_t tok) { return db_alien_ext_bytes_revoke(tok); }\n"
-    "static void die(const char *m) { fprintf(stderr, \"FAIL: %s\\n\", m); exit(1); }\n"
-    "struct thr_arg { void *buf; size_t pg; int rc_overlap; int rc_wrong; };\n"
-    "static void *worker_overlap(void *p) {\n"
-    "  struct thr_arg *a = (struct thr_arg *)p;\n"
-    "  int64_t t = db_alien_ext_bytes_register((char*)a->buf + 16, 16, 99, EXT_BYTES_UNMAP_NONE, 0);\n"
-    "  a->rc_overlap = (t == EXT_BYTES_ERR_OVERLAP) ? 0 : 1;\n"
-    "  db_alien_lib_thread_detach();\n"
-    "  return NULL;\n"
-    "}\n"
-    "static void *worker_exit_refund(void *p) {\n"
-    "  size_t pg = *(size_t *)p;\n"
-    "  uint64_t rid = 0;\n"
-    "  if (db_alien_ext_bytes_va_reserve(pg, &rid) != 0) die(\"thr va_reserve\");\n"
-    "  void *m = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
-    "  if (m == MAP_FAILED) die(\"thr mmap\");\n"
-    "  if (db_alien_ext_bytes_register(m, pg, 7, EXT_BYTES_UNMAP_MUNMAP, rid) <= 0) die(\"thr register\");\n"
-    "  return NULL;\n"
-    "}\n"
-    "static void *worker_no_tc_fail(void *p) {\n"
-    "  (void)p;\n"
-    "  if (db_alien_ext_bytes_pin(999999) != EXT_BYTES_ERR_INVALID_SLOT) die(\"unattached pin\");\n"
-    "  if (db_alien_ext_bytes_unpin(999999) != EXT_BYTES_ERR_INVALID_SLOT) die(\"unattached unpin\");\n"
-    "  if (db_alien_ext_bytes_revoke(999999) != EXT_BYTES_ERR_INVALID_SLOT) die(\"unattached revoke\");\n"
-    "  if (db_alien_ext_bytes_force_revoke_thread(0) != 0) die(\"unattached force_revoke\");\n"
-    "  return NULL;\n"
-    "}\n"
-    "typedef int32_t (*init_u64_fn)(ExtBytesRegistry *, size_t, uint64_t);\n"
-    "typedef int64_t (*reg_u64_fn)(const void *, size_t, uint64_t, uint64_t, uint64_t);\n"
-    "typedef int32_t (*frev_u64_fn)(uint64_t, uint64_t);\n"
-    "int main(void) {\n"
-    "  size_t pg = (size_t)getpagesize();\n"
-    "  ExtBytesRegistry reg, snap;\n"
-    "  memset(&reg, 0, sizeof(reg));\n"
-    "  if (db_alien_ext_bytes_bind_registry(&reg) != EXT_BYTES_ERR_INVAL) die(\"bind zeroed\");\n"
-    "  if (db_alien_ext_bytes_registry_init(&reg, 64, 1) != EXT_BYTES_ERR_INVAL) die(\"init bad size\");\n"
-    "  if (db_alien_ext_bytes_registry_init(&reg, sizeof(reg), 2) != EXT_BYTES_ERR_INVAL) die(\"init bad ver\");\n"
-    "  init_u64_fn dirty_init = (init_u64_fn)(void *)db_alien_ext_bytes_registry_init;\n"
-    "  if (dirty_init(&reg, sizeof(reg), (1ULL << 32) | 1ULL) != 0) die(\"dirty-u32 init ok\");\n"
-    "  if (reg.magic != ALIEN_EXT_BYTES_REGISTRY_MAGIC) die(\"magic macro mismatch\");\n"
-    "  reg.va_cap = 123456789ULL;\n"
-    "  memcpy(&snap, &reg, sizeof(reg));\n"
-    "  if (db_alien_ext_bytes_registry_init(&reg, sizeof(reg), 1) != EXT_BYTES_ERR_BUSY) die(\"re-init busy\");\n"
-    "  if (memcmp(&reg, &snap, sizeof(reg)) != 0) die(\"re-init mutated bytes\");\n"
-    "  reg.va_cap = 536870912ULL;\n"
-    "  if (r2_cpp_dual_bind(&reg) != 0) die(\"cpp dual bind\");\n"
-    "  if (db_alien_lib_init() != 0 || DB_alien_lib_init() != 0) die(\"lib_init\");\n"
-    "  pthread_t th0;\n"
-    "  pthread_create(&th0, NULL, worker_no_tc_fail, NULL);\n"
-    "  pthread_join(th0, NULL);\n"
-    "  if (r2_sec_heap_len(3) != 15) die(\"sec heap len\");\n"
-    "  void *m1 = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
-    "  if (m1 == MAP_FAILED) die(\"mmap m1\");\n"
-    "  memcpy(m1, \"ABCD1234\", 8);\n"
-    "  mprotect(m1, pg, PROT_READ);\n"
-    "  uint64_t r1 = 0, r2 = 0;\n"
-    "  if (db_alien_ext_bytes_va_reserve(8, &r1) != 0) die(\"va_reserve 1\");\n"
-    "  if (db_alien_ext_bytes_set_va_cap(0) != 0) die(\"set_va_cap 0\");\n"
-    "  if (db_alien_ext_bytes_va_reserve(8, &r2) != EXT_BYTES_ERR_VA_CAP) die(\"va_cap 0 reject\");\n"
-    "  if (db_alien_ext_bytes_register((char*)m1 + 1, 8, 1, EXT_BYTES_UNMAP_MUNMAP, r1) != EXT_BYTES_ERR_ALIGN) die(\"align\");\n"
-    "  reg_u64_fn dirty_reg = (reg_u64_fn)(void *)db_alien_ext_bytes_register;\n"
-    "  int64_t tok = dirty_reg(m1, 8, 1, (1ULL << 32) | 1ULL, r1);\n"
-    "  if (tok <= 0) die(\"dirty-u32 grandfathered register\");\n"
-    "  if (db_alien_ext_bytes_va_release(r1) != EXT_BYTES_ERR_INVAL) die(\"double consume r1\");\n"
-    "  if (db_alien_ext_bytes_set_va_cap(536870912ULL) != 0) die(\"restore cap\");\n"
-    "  if (db_alien_ext_bytes_register((char*)m1 + 8, 8, 1, EXT_BYTES_UNMAP_NONE, 0) != EXT_BYTES_ERR_OVERLAP) die(\"same-tc overlap\");\n"
-    "  if (reg.f_len != 1) die(\"shared reg f_len\");\n"
-    "  if (DB_alien_ext_bytes_disable_host_reg() != 0) die(\"DB disable after bind before use\");\n"
-    "  if (DB_alien_ext_bytes_va_reserve(pg, &r2) != EXT_BYTES_ERR_INVAL) die(\"DB disabled va_reserve\");\n"
-    "  if (DB_alien_ext_bytes_register((char*)m1 + 8, 8, 1, EXT_BYTES_UNMAP_NONE, 0) != EXT_BYTES_ERR_INVAL) die(\"DB disabled register\");\n"
-    "  pthread_t th1;\n"
-    "  struct thr_arg ta = { m1, pg, 1, 0 };\n"
-    "  pthread_create(&th1, NULL, worker_overlap, &ta);\n"
-    "  pthread_join(th1, NULL);\n"
-    "  if (ta.rc_overlap != 0) die(\"2-tc overlap\");\n"
-    "  if (r2_wrap_and_read(tok, 0) != (65 + 0x44434241)) die(\"wrap_and_read\");\n"
-    "  if (r2_wrap_gc(tok) != 1) die(\"wrap_gc movable root\");\n"
-    "  if (r2_wrap_and_intern(tok) != 65) die(\"wrap_and_intern\");\n"
-    "  if (r2_revoke_in_frame(tok) != 1) die(\"revoke_in_frame\");\n"
-    "  int64_t h = r2_store_eb(tok);\n"
-    "  if (h <= 0) die(\"store_eb\");\n"
-    "  if (r2_read_stored(h) != 65) die(\"read_stored live\");\n"
-    "  if (db_alien_ext_bytes_revoke(tok) != EXT_BYTES_ERR_PINNED) die(\"revoke pinned\");\n"
-    "  if (db_alien_lib_thread_detach() != -1) die(\"detach busy\");\n"
-    "  if (db_alien_ext_bytes_unpin(tok) != 0) die(\"unpin\");\n"
-    "  if (db_alien_ext_bytes_unpin(tok) != EXT_BYTES_ERR_RANGE) die(\"unpin underflow\");\n"
-    "  if (db_alien_ext_bytes_revoke(tok) != 0) die(\"revoke ok\");\n"
-    "  if (r2_read_stored(h) != -999) die(\"read_stored revoked\");\n"
-    "  if (r2_eq_type_order(h) != 1) die(\"eq type check before liveness\");\n"
-    "  if (r2_prescan_checks(h) != 77) die(\"sticky prescan after live_cnt==0\");\n"
-    "  r2_free_h(h);\n"
-    "  frev_u64_fn dirty_frev = (frev_u64_fn)(void *)db_alien_ext_bytes_force_revoke_tag;\n"
-    "  if (dirty_frev(999, (1ULL << 32) | 1ULL) != 0) die(\"dirty-u32 force_revoke_tag\");\n"
-    "  if (db_alien_ext_bytes_set_va_cap(pg) != 0) die(\"set_va_cap pg\");\n"
-    "  for (int i = 0; i < 4; i++) {\n"
-    "    pthread_t th2;\n"
-    "    pthread_create(&th2, NULL, worker_exit_refund, &pg);\n"
-    "    pthread_join(th2, NULL);\n"
-    "  }\n"
-    "  uint64_t r3 = 0;\n"
-    "  if (db_alien_ext_bytes_va_reserve(pg, &r3) != 0) die(\"va_reserve after pthread refund\");\n"
-    "  if (db_alien_ext_bytes_va_quarantine_raw(r3, 0x100000ULL, 0x100000ULL + pg) != 0) die(\"quarantine_raw\");\n"
-    "  if (db_alien_ext_bytes_va_release(r3) != EXT_BYTES_ERR_INVAL) die(\"double consume q\");\n"
-    "  printf(\"HOST_OK\\n\");\n"
-    "  return 0;\n"
-    "}\n"))
-
 ;; Run pure heap-backed tests on x86-64 (-O1, -O2, GC64K, alien-ir-verify), AArch64, and Wasm32.
 (def- r2-run-pure-multi-target ((work str)) -> bool (!fs !exec !io)
   (let* ((psrc (cat work "/r2_pure.aln"))
@@ -425,7 +293,9 @@
     ;; 2. AArch64 via qemu-aarch64
     (let ((qemu (r2-find-bin "qemu-aarch64")))
       (if (= (len qemu) 0)
-        (print "[SKIP] aarch64 pure ext-bytes: qemu-aarch64 not found")
+        (if (rh/strict?)
+          (error "r2_ext_bytes_test: qemu-aarch64 required under --no-skip / ALIEN_NO_SKIP=1")
+          (print "[SKIP] aarch64 pure ext-bytes: qemu-aarch64 not found"))
         (let ((ba (cat work "/r2_pure_a64")))
           (r2-exec-ok "a64-build" (list "./build/alien" "--file" psrc "--out-elf" ba "--target" "aarch64-linux" "--caps" "none" "--strict-types" "-O2"))
           (if (not (equal (trim-trailing-crlf (r2-exec-ok "a64-run" (list qemu ba "--call" "main"))) "42")) (error "a64 != 42"))
@@ -503,46 +373,236 @@
     t))
 
 ;; Build dual-prefixed native --lib objects (db_ and DB_) and run the C99 + C++17 host lifecycle suite.
-(def- r2-run-host-cabi-suite ((work str)) -> bool (!fs !exec !io)
-  (let ((gcc (r2-find-bin "gcc"))
-        (gxx (r2-find-bin "g++")))
-    (if (or (= (len gcc) 0) (= (len gxx) 0))
-      (progn (print "[SKIP] native C/C++ host ext-bytes lifecycle suite: gcc/g++ not found") t)
+;; Layout guard: the Pure Alien host reads magic @0, va_cap @40, and f_len @96 as raw words. Fail loudly when
+;; r2_db.h no longer declares them in that order with the pinned magic value, instead of reading blindly.
+(def- r2-check-eb-layout ((hdr str)) -> bool (!io !fs)
+  (let ((ht (read-file hdr)))
+    (let ((i-magic (string-find ht "uint64_t magic;" 0))
+          (i-va (string-find ht "uint64_t va_cap;" 0))
+          (i-flen (string-find ht "uint64_t f_len;" 0))
+          (i-magv (string-find ht "0x5232455854425954" 0)))
+      (if (or (fx< i-magic 0) (fx< i-va 0) (fx< i-flen 0) (fx< i-magv 0)
+              (not (fx< i-magic i-va)) (not (fx< i-va i-flen)))
+        (error (cat "r2_ext_bytes_test: " hdr " layout changed; update hosts/r2_ext_bytes_host.aln offsets"))
+        t))))
+
+;; Exact function-pointer type pins for every lifecycle and ext-bytes prototype one library prefix exports.
+;; Every expected type lives here rather than coming from the generated header, so a dropped declaration
+;; or a return/parameter signedness or width drift (e.g. int64_t -> uint64_t on register) fails C99/C++17 -Werror.
+(def- r2-proto-prefix ((p str)) -> str
+  (cat "  { uint32_t (*f0)(void) = &" p "alien_abi_version;\n"
+       "    int32_t (*f1)(void) = &" p "alien_lib_init;\n"
+       "    int32_t (*f2)(void) = &" p "alien_lib_thread_detach;\n"
+       "    int64_t (*f3)(void) = &" p "alien_lib_thread_trim;\n"
+       "    int32_t (*f4)(void) = &" p "alien_lib_shutdown;\n"
+       "    const char *(*f5)(void) = &" p "alien_last_error;\n"
+       "    int32_t (*f6)(ExtBytesRegistry *, size_t, uint32_t) = &" p "alien_ext_bytes_registry_init;\n"
+       "    int32_t (*f7)(ExtBytesRegistry *) = &" p "alien_ext_bytes_bind_registry;\n"
+       "    int32_t (*f8)(void) = &" p "alien_ext_bytes_disable_host_reg;\n"
+       "    int32_t (*f9)(uint64_t) = &" p "alien_ext_bytes_set_va_cap;\n"
+       "    int32_t (*f10)(uint64_t, uint64_t *) = &" p "alien_ext_bytes_va_reserve;\n"
+       "    int32_t (*f11)(uint64_t) = &" p "alien_ext_bytes_va_release;\n"
+       "    int32_t (*f12)(uint64_t, uint64_t, uint64_t) = &" p "alien_ext_bytes_va_quarantine_raw;\n"
+       "    int64_t (*f13)(const void *, size_t, uint64_t, uint32_t, uint64_t) = &" p "alien_ext_bytes_register;\n"
+       "    int32_t (*f14)(int64_t) = &" p "alien_ext_bytes_pin;\n"
+       "    int32_t (*f15)(int64_t) = &" p "alien_ext_bytes_unpin;\n"
+       "    int32_t (*f16)(int64_t) = &" p "alien_ext_bytes_revoke;\n"
+       "    int32_t (*f17)(uint64_t, uint32_t) = &" p "alien_ext_bytes_force_revoke_tag;\n"
+       "    int32_t (*f18)(uint32_t) = &" p "alien_ext_bytes_force_revoke_thread;\n"
+       "    (void)f0; (void)f1; (void)f2; (void)f3; (void)f4; (void)f5;\n"
+       "    (void)f6; (void)f7; (void)f8; (void)f9; (void)f10; (void)f11;\n"
+       "    (void)f12; (void)f13; (void)f14; (void)f15; (void)f16; (void)f17; (void)f18; }\n"))
+
+;; A compile-only ABI verifier for both generated headers (C99 and C++17). Pins exact function pointer
+;; types for every lifecycle and user export, exact signedness and width of every macro constant,
+;; exact struct size, alignment, offsets, and member types for every ExtBytesRegistry field against
+;; expected values independent of the generator.
+(def- r2-header-check ((decl str) (name str)) -> str
+  (cat "#define R2_PIN(id, cond) typedef char r2_pin_##id[(cond) ? 1 : -1]\n"
+       "#define R2_ERR_PIN(id, expr, val) R2_PIN(id##_v, (expr) == (val)); R2_PIN(id##_s, (expr) < 0)\n"
+       "struct r2_align_probe { char c; ExtBytesRegistry r; };\n"
+       "R2_PIN(reg_sz, sizeof(ExtBytesRegistry) == 128);\n"
+       "R2_PIN(reg_align, offsetof(struct r2_align_probe, r) == 8);\n"
+       "R2_PIN(off_magic, offsetof(ExtBytesRegistry, magic) == 0);\n"
+       "R2_PIN(off_abi, offsetof(ExtBytesRegistry, abi_version) == 8);\n"
+       "R2_PIN(off_rsz, offsetof(ExtBytesRegistry, reg_size) == 12);\n"
+       "R2_PIN(off_lock, offsetof(ExtBytesRegistry, va_lock) == 16);\n"
+       "R2_PIN(off_own, offsetof(ExtBytesRegistry, next_owner_id) == 24);\n"
+       "R2_PIN(off_gen, offsetof(ExtBytesRegistry, next_gen) == 32);\n"
+       "R2_PIN(off_cap, offsetof(ExtBytesRegistry, va_cap) == 40);\n"
+       "R2_PIN(off_res, offsetof(ExtBytesRegistry, va_reserved) == 48);\n"
+       "R2_PIN(off_rptr, offsetof(ExtBytesRegistry, r_ptr) == 56);\n"
+       "R2_PIN(off_rlen, offsetof(ExtBytesRegistry, r_len) == 64);\n"
+       "R2_PIN(off_rcap, offsetof(ExtBytesRegistry, r_cap) == 72);\n"
+       "R2_PIN(off_nrid, offsetof(ExtBytesRegistry, next_res_id) == 80);\n"
+       "R2_PIN(off_fptr, offsetof(ExtBytesRegistry, f_ptr) == 88);\n"
+       "R2_PIN(off_flen, offsetof(ExtBytesRegistry, f_len) == 96);\n"
+       "R2_PIN(off_fcap, offsetof(ExtBytesRegistry, f_cap) == 104);\n"
+       "R2_PIN(off_r0, offsetof(ExtBytesRegistry, reserved0) == 112);\n"
+       "R2_PIN(off_r1, offsetof(ExtBytesRegistry, reserved1) == 120);\n"
+       "R2_PIN(c_rmag, EXT_BYTES_REGISTRY_MAGIC == 0x5232455854425954ULL);\n"
+       "R2_PIN(c_mag, ALIEN_EXT_BYTES_REGISTRY_MAGIC == 0x5232455854425954ULL);\n"
+       "R2_PIN(c_abi, EXT_BYTES_REGISTRY_ABI_V1 == 1U);\n"
+       "R2_PIN(c_un0, EXT_BYTES_UNMAP_NONE == 0U && EXT_BYTES_UNMAP_MUNMAP == 1U);\n"
+       "R2_PIN(c_rv0, EXT_BYTES_REVOKE_RETRYABLE == 0U && EXT_BYTES_REVOKE_QUARANTINE == 1U);\n"
+       "R2_PIN(c_ok, (EXT_BYTES_OK) == 0 && ((EXT_BYTES_OK) - 1) < 0);\n"
+       "R2_ERR_PIN(c_e1, EXT_BYTES_ERR_INVAL, -1);\n"
+       "R2_ERR_PIN(c_e2, EXT_BYTES_ERR_BUSY, -2);\n"
+       "R2_ERR_PIN(c_e3, EXT_BYTES_ERR_NOMEM, -3);\n"
+       "R2_ERR_PIN(c_e4, EXT_BYTES_ERR_VA_CAP, -4);\n"
+       "R2_ERR_PIN(c_e5, EXT_BYTES_ERR_RANGE, -5);\n"
+       "R2_ERR_PIN(c_e6, EXT_BYTES_ERR_ALIGN, -6);\n"
+       "R2_ERR_PIN(c_e7, EXT_BYTES_ERR_OVERLAP, -7);\n"
+       "R2_ERR_PIN(c_e8, EXT_BYTES_ERR_OWNER_EXHAUSTED, -8);\n"
+       "R2_ERR_PIN(c_e9, EXT_BYTES_ERR_GEN_EXHAUSTED, -9);\n"
+       "R2_ERR_PIN(c_e10, EXT_BYTES_ERR_ACTIVE_FRAME, -10);\n"
+       "R2_ERR_PIN(c_e11, EXT_BYTES_ERR_PINNED, -11);\n"
+       "R2_ERR_PIN(c_e12, EXT_BYTES_ERR_INVALID_SLOT, -12);\n"
+       "R2_ERR_PIN(c_e13, EXT_BYTES_ERR_UNMAP_FAILED, -13);\n"
+       "R2_ERR_PIN(c_e14, EXT_BYTES_ERR_TABLE_FULL, -14);\n"
+       "#undef R2_ERR_PIN\n"
+       "#undef R2_PIN\n"
+       decl " int " name "(ExtBytesRegistry *reg, uint64_t *id) {\n"
+       "  if (!reg || !id) return 0;\n"
+       "  { uint64_t *m0 = &reg->magic; uint32_t *m1 = &reg->abi_version; uint32_t *m2 = &reg->reg_size;\n"
+       "    uint64_t *m3 = &reg->va_lock; uint64_t *m4 = &reg->next_owner_id; uint64_t *m5 = &reg->next_gen;\n"
+       "    uint64_t *m6 = &reg->va_cap; uint64_t *m7 = &reg->va_reserved; uint64_t *m8 = &reg->r_ptr;\n"
+       "    uint64_t *m9 = &reg->r_len; uint64_t *m10 = &reg->r_cap; uint64_t *m11 = &reg->next_res_id;\n"
+       "    uint64_t *m12 = &reg->f_ptr; uint64_t *m13 = &reg->f_len; uint64_t *m14 = &reg->f_cap;\n"
+       "    uint64_t *m15 = &reg->reserved0; uint64_t *m16 = &reg->reserved1;\n"
+       "    (void)m0; (void)m1; (void)m2; (void)m3; (void)m4; (void)m5; (void)m6; (void)m7; (void)m8;\n"
+       "    (void)m9; (void)m10; (void)m11; (void)m12; (void)m13; (void)m14; (void)m15; (void)m16; }\n"
+       (r2-proto-prefix "db_")
+       (r2-proto-prefix "DB_")
+       "  { int64_t (*u0)(int64_t, int64_t) = &r2_wrap_and_read;\n"
+       "    int64_t (*u1)(int64_t) = &r2_wrap_crc;\n"
+       "    int64_t (*u2)(int64_t) = &r2_wrap_and_intern;\n"
+       "    int64_t (*u3)(int64_t) = &r2_revoke_in_frame;\n"
+       "    int64_t (*u4)(int64_t) = &r2_wrap_gc;\n"
+       "    int64_t (*u5)(int64_t) = &r2_eq_type_order;\n"
+       "    int64_t (*u6)(int64_t) = &r2_store_eb;\n"
+       "    int64_t (*u7)(int64_t) = &r2_read_stored;\n"
+       "    int64_t (*u8)(int64_t) = &r2_prescan_checks;\n"
+       "    int64_t (*u9)(int64_t) = &r2_free_h;\n"
+       "    int64_t (*u10)(int64_t) = &r2_sec_heap_len;\n"
+       "    (void)u0; (void)u1; (void)u2; (void)u3; (void)u4; (void)u5;\n"
+       "    (void)u6; (void)u7; (void)u8; (void)u9; (void)u10; }\n"
+       "  return (int)(reg->magic + reg->va_cap + reg->f_len + *id);\n"
+       "}\n"))
+
+;; The C caller includes both generated headers, selectable via R2_DB_FIRST so each header is checked
+;; first (unmasked by the shared ExtBytesRegistry include guard) in both C99 and C++17.
+(def- r2-smoke-c-src () -> str
+  (cat
+    "#if defined(R2_DB_FIRST) && R2_DB_FIRST\n"
+    "#include \"r2_DB.h\"\n"
+    "#include \"r2_db.h\"\n"
+    "#else\n"
+    "#include \"r2_db.h\"\n"
+    "#include \"r2_DB.h\"\n"
+    "#endif\n"
+    (r2-header-check "" "r2_header_check")
+    "int32_t c_try_revoke_during_call(int64_t tok) {\n"
+    "return db_alien_ext_bytes_revoke(tok);\n"
+    "}\n"
+    "int main(void) {\n"
+    "if (db_alien_lib_init() != 0) return 1;\n"
+    "if (DB_alien_lib_init() != 0) return 1;\n"
+    "if (db_alien_lib_thread_detach() != 0) return 1;\n"
+    "if (DB_alien_lib_thread_detach() != 0) return 1;\n"
+    "if (db_alien_lib_shutdown() != 0) return 1;\n"
+    "if (DB_alien_lib_shutdown() != 0) return 1;\n"
+    "return 0;\n"
+    "}\n"))
+
+;; The C++ caller gets the same header check through the extern "C" guards, selectable via R2_DB_FIRST
+;; so both headers are verified first under C++17 as well as C99.
+(def- r2-smoke-cpp-src () -> str
+  (cat
+    "#if defined(R2_DB_FIRST) && R2_DB_FIRST\n"
+    "#include \"r2_DB.h\"\n"
+    "#include \"r2_db.h\"\n"
+    "#else\n"
+    "#include \"r2_db.h\"\n"
+    "#include \"r2_DB.h\"\n"
+    "#endif\n"
+    "static_assert(sizeof(ExtBytesRegistry) == 128, \"ExtBytesRegistry must be 128 bytes\");\n"
+    ;; A different symbol from the C caller's, since both objects end up in one link at a time.
+    (r2-header-check "extern \"C\"" "r2_cpp_header_check")
+    "extern \"C\" int r2_cpp_dual_bind(ExtBytesRegistry *reg) {\n"
+    "return (db_alien_ext_bytes_bind_registry(reg) == 0 && DB_alien_ext_bytes_bind_registry(reg) == 0) ? 0 : -1;\n"
+    "}\n"))
+
+;; Build dual-prefixed native --lib objects (db_ and DB_) and run the Pure Alien host lifecycle suite: the host
+;; driver (hosts/r2_ext_bytes_host.aln, --lib --lib-prefix h_ --verify-ir, linked with -Wl,--defsym=main=h_main
+;; beside both objects and the lh_call_n register probe) performs every assertion of the retired C99/C++17
+;; harness through the callee-saved canary guard. The C and C++ smokes keep the vanilla link contract.
+(def- r2-run-host-cabi-suite ((work str)) -> bool (!fs !exec !io !try !fs-ro)
+  (let ((cc (rh/checked-cc)) (cxx (rh/checked-cxx)))
+    (if (or (fx= (len cc) 0) (fx= (len cxx) 0))
+      (if (rh/strict?)
+        (error "r2_ext_bytes_test: C/C++ compiler required under --no-skip / ALIEN_NO_SKIP=1")
+        (progn (print "[SKIP] native host ext-bytes lifecycle suite: C/C++ compiler not found") t))
       (let* ((l1 (cat work "/r2_host_lib.aln"))
              (l2 (cat work "/r2_sec_lib.aln"))
              (o1 (cat work "/r2_db.o"))
              (o2 (cat work "/r2_DB.o"))
              (h1 (cat work "/r2_db.h"))
              (h2 (cat work "/r2_DB.h"))
+             (host-o (cat work "/r2_host.o"))
+             (probe-o (cat work "/r2_probe.o"))
              (cpp (cat work "/r2_dual.cpp"))
              (ocpp (cat work "/r2_dual.o"))
-             (csrc (cat work "/r2_harness.c"))
-             (bin (cat work "/r2_harness")))
+             (csrc (cat work "/r2_smoke.c"))
+             (sobj (cat work "/r2_smoke.o"))
+             (bin (cat work "/r2_harness"))
+             (smoke-bin (cat work "/r2_smoke")))
+        (print (rh/cc-line cc))
         (write-file l1 (r2-host-lib-src))
         (write-file l2 (r2-sec-lib-src))
-        (write-file cpp (r2-dual-cpp-src))
-        (write-file csrc (r2-c-harness-src))
+        (write-file cpp (r2-smoke-cpp-src))
+        (write-file csrc (r2-smoke-c-src))
         (r2-exec-ok "lib-db-build"
-          (list "./build/alien" "--file" l1 "--out-obj" o1 "--target" "x86-64-linux" "--lib" "--lib-prefix" "db_" "--emit-header" h1 "-O2"))
+          (list "./build/alien" "--file" l1 "--out-obj" o1 "--target" "x86-64-linux" "--lib"
+                "--lib-prefix" "db_" "--emit-header" h1 "-O2" "--verify-ir"))
         (r2-exec-ok "lib-DB-build"
-          (list "./build/alien" "--file" l2 "--out-obj" o2 "--target" "x86-64-linux" "--lib" "--lib-prefix" "DB_" "--emit-header" h2 "-O2"))
+          (list "./build/alien" "--file" l2 "--out-obj" o2 "--target" "x86-64-linux" "--lib"
+                "--lib-prefix" "DB_" "--emit-header" h2 "-O2" "--verify-ir"))
+        (r2-check-eb-layout h1)
+        (r2-check-eb-layout h2)
+        (r2-exec-ok "host-build"
+          (list "./build/alien" "--file" "tests/multi_target/runtime/hosts/r2_ext_bytes_host.aln"
+                "--out-obj" host-o "--target" "x86-64-linux" "--lib" "--lib-prefix" "h_"
+                "--strict-types" "-O2" "--verify-ir"))
+        (r2-exec-ok "probe-build"
+          (append cc (list "-g" "-c" "tests/multi_target/fixtures/leaf_cabi/cs_x64.S" "-o" probe-o)))
         (r2-exec-ok "cpp-dual-compile"
-          (list gxx "-std=c++17" "-Wall" "-Wextra" "-Werror" "-I" work "-c" cpp "-o" ocpp))
-        (r2-exec-ok "c-harness-link"
-          (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" work csrc ocpp o1 o2 "-lpthread" "-lm" "-o" bin))
-        (let ((out (trim-trailing-crlf (r2-exec-ok "c-harness-run" (list bin)))))
+          (append cxx (list "-std=c++17" "-Wall" "-Wextra" "-Werror" "-DR2_DB_FIRST=0" "-I" work "-c" cpp "-o" ocpp)))
+        (r2-exec-ok "cpp-dual-compile-upper"
+          (append cxx (list "-std=c++17" "-Wall" "-Wextra" "-Werror" "-DR2_DB_FIRST=1" "-I" work "-c" cpp "-o" (cat work "/r2_dual_upper.o"))))
+        (r2-exec-ok "host-link"
+          (append cc (list host-o probe-o ocpp o1 o2 "-Wl,--defsym=main=h_main"
+                            "-rdynamic" "-ldl" "-lpthread" "-lm" "-o" bin)))
+        (let ((out (trim-trailing-crlf (r2-exec-ok "host-run" (list bin)))))
           (if (not (equal out "HOST_OK"))
-            (error (cat "c-harness unexpected output: " out))))
+            (error (cat "host unexpected output: " out))))
+        (r2-exec-ok "smoke-compile"
+          (append cc (list "-std=c99" "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror" "-O2" "-DR2_DB_FIRST=0" "-I" work "-c" csrc "-o" sobj)))
+        (r2-exec-ok "smoke-compile-upper"
+          (append cc (list "-std=c99" "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror" "-O2" "-DR2_DB_FIRST=1" "-I" work "-c" csrc "-o" (cat work "/r2_smoke_upper.o"))))
+        (r2-exec-ok "smoke-link"
+          (append cc (list sobj o1 o2 "-lpthread" "-lm" "-o" smoke-bin)))
+        (r2-exec-ok "smoke-run" (list smoke-bin))
         (let ((envbin (r2-find-bin "env")))
           (if (> (len envbin) 0)
             (progn
-              (if (not (equal (trim-trailing-crlf (r2-exec-ok "c-harness-no-avx2" (list envbin "ALIEN_NO_AVX2=1" bin))) "HOST_OK"))
-                (error "c-harness failed under ALIEN_NO_AVX2=1"))
-              (if (not (equal (trim-trailing-crlf (r2-exec-ok "c-harness-no-fma3" (list envbin "ALIEN_FORCE_NO_FMA3=1" bin))) "HOST_OK"))
-                (error "c-harness failed under ALIEN_FORCE_NO_FMA3=1"))
-              (if (not (equal (trim-trailing-crlf (r2-exec-ok "c-harness-no-sse42" (list envbin "ALIEN_NO_SSE42=1" bin))) "HOST_OK"))
-                (error "c-harness failed under ALIEN_NO_SSE42=1")))))
-        (print "[PASS] native x86-64 C/C++ dual-prefix host ext-bytes lifecycle + env overrides + sticky prescan suite")
+              (if (not (equal (trim-trailing-crlf (r2-exec-ok "host-no-avx2" (list envbin "ALIEN_NO_AVX2=1" bin))) "HOST_OK"))
+                (error "host failed under ALIEN_NO_AVX2=1"))
+              (if (not (equal (trim-trailing-crlf (r2-exec-ok "host-no-fma3" (list envbin "ALIEN_FORCE_NO_FMA3=1" bin))) "HOST_OK"))
+                (error "host failed under ALIEN_FORCE_NO_FMA3=1"))
+              (if (not (equal (trim-trailing-crlf (r2-exec-ok "host-no-sse42" (list envbin "ALIEN_NO_SSE42=1" bin))) "HOST_OK"))
+                (error "host failed under ALIEN_NO_SSE42=1")))))
+        (print "[PASS] native x86-64 Pure Alien dual-prefix host ext-bytes lifecycle + env overrides + sticky prescan suite")
         t))))
 
 ;; Return true when filesystem path `p` exists (regular file, symlink, or any inode).
@@ -603,15 +663,13 @@
     (print "[PASS] freestanding header, modulemap keyword fallback, and atomic header/modulemap failure regressions")
     t))
 
-;; Entry point for the R2 ext-bytes multi-target verification suite.
-(def xa-cli-main () -> i64 (!fs !exec !io !try)
-  (let* ((work (trim-trailing-crlf (r2-exec-ok "mktemp-work" (list "mktemp" "-d" "/tmp/r2_ext_bytes.XXXXXX"))))
-         (res (xa-try (lambda ()
-                        (r2-run-pure-multi-target work)
-                        (r2-run-host-cabi-suite work)
-                        (r2-run-header-modulemap-regressions work)
-                        0))))
-    (sys-exec (list "rm" "-rf" work) "")
-    (if (eq (at res 0) 'ok)
-      (progn (print "PASS r2_ext_bytes_test") 0)
-      (error (str (at res 1))))))
+;; Entry point for the R2 ext-bytes multi-target verification suite. The scratch directory is owned by
+;; sh/with-temp-dir (try/finally removal, verified empty afterwards), so no step can leak /tmp directories.
+(def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
+  (sh/with-temp-dir "r2_ext_bytes"
+    (lambda ((work str))
+      (r2-run-pure-multi-target work)
+      (r2-run-host-cabi-suite work)
+      (r2-run-header-modulemap-regressions work)
+      (print "PASS r2_ext_bytes_test")
+      0)))

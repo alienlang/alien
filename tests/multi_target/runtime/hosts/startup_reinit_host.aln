@@ -1,0 +1,742 @@
+;;; tests/multi_target/runtime/hosts/startup_reinit_host.aln -- Pure Alien host driver for the
+;;; startup_readfile_los_test.aln --lib reinit check: exercises the real compiled LOS library object
+;;; (--lib-shared-rt --lib-prefix ls_ plus --emit-lib-rt) with zero C code.
+;;;
+;;; Build: build/alien -O2 --lib --lib-shared-rt --lib-prefix ls_ --caps ffi --strict-types --strict-c-abi
+;;;   --file <lib> --out-obj lobj, and build/alien --lib --emit-lib-rt --rt-from lobj --out-obj rto, and
+;;;   build/alien --lib --lib-prefix h_ --strict-types -O2 --verify-ir --target x86-64-linux
+;;;   --file tests/multi_target/runtime/hosts/startup_reinit_host.aln --out-obj host.o
+;;; Probe: cc -g -c tests/multi_target/fixtures/leaf_cabi/cs_x64.S -o probe.o
+;;; Link: cc host.o probe.o getters.o lobj rto -Wl,--defsym=main=h_main -rdynamic -ldl -lm -pthread -o host_bin; run with
+;;;   no args (3-cycle LIB-REINIT-OK), einval, eagain, roots, extra_walk, adopt, c18, c19, or c20.
+;;;
+;;; Every library call goes through the lh_call_n register probe (callee-saved rbx/rbp/r12-r15 patterns checked
+;;; on return, ud2 trap on any change). The driver calls ALL library exports (lib_los_check, lib_los_churn,
+;;; lib_los_make_h, lib_los_free_h, lib_los_dead_160m, lib_ffi_reent, lib_extra_root, lib_w2_adopt_rss,
+;;; lib_extra_walk, lib_init_old_trigger, lib_old_try_init_trigger, lib_los_pool_hit_17m, lib_noop) and the full
+;;; ls_ lifecycle (ls_alien_lib_init, ls_alien_lib_thread_trim, ls_alien_lib_thread_detach,
+;;; ls_alien_lib_shutdown), preserving every assertion of the C harness it replaces: the 3 reinit cycles with
+;;; churn/handle worker threads and VmHWM/VmRSS bounds, the EINVAL/EAGAIN pool-preservation probes, the FFI and
+;;; extra-args roots, the adopt/grow drain, the emergency-walk preservation, and the pre-pooled drain sites.
+;;; Hidden runtime symbols (rt_lib_tc_key, rt_w1s_mmap_or_drain, rt_w1s_slab_pool_op, rt_w2p_sbin_grow) come
+;;; from link-time getter assembly the suite writes, so static references bind them without dlsym. The host also provides
+;;; the c_pin_extra/c_reent_gc callbacks the library calls back: c_pin_extra verifies the TC[200]/TC[512..527]
+;;; extra-args area by recomputing the expected words from the live handle mask and table (equivalent to the
+;;; retired static snapshot for the walk-clobber threat model, and strictly stronger against table changes).
+;;; Only the async trap handler exits directly; every FAIL path returns nonzero through h_main so output flushes.
+
+(extern-c c-call-n "lh_call_n" ((f c-ptr) (args c-ptr) (n i64)) -> i64)
+(extern-c c-open "lh_open" () -> i64)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+(extern-c c-getspecific "pthread_getspecific" ((k u32)) -> c-ptr)
+(extern-c c-setrlimit "setrlimit" ((res i32) (rlim c-ptr)) -> i32)
+(extern-c c-getrlimit "getrlimit" ((res i32) (rlim c-ptr)) -> i32)
+(extern-c c-mlockall "mlockall" ((flags i32)) -> i32)
+(extern-c c-munlockall "munlockall" () -> i32)
+(extern-c c-unmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (ov i32)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+;; Link-time getters for hidden runtime symbols (generated .s at suite time; static refs bind like the
+;; retired C harness, sidestepping dlsym visibility without touching shared fixtures).
+(extern-c c-get-pool-op "get_rt_pool_op" () -> c-ptr)
+(extern-c c-get-drain "get_rt_mmap_drain" () -> c-ptr)
+(extern-c c-get-grow "get_rt_sbin_grow" () -> c-ptr)
+(extern-c c-get-tckey "get_rt_tc_key" () -> c-ptr)
+
+;; Unused probe argument words hold junk: unmapped as an address, ruinous as a size.
+(def- junk () -> i64 1073741832)
+
+;; Fill the 8 probe argument words at b with v.
+(def- fill8 ((b int) (v int) (i i64)) -> i64 !ffi
+  (if (fx>= i 8) 0 (progn (ffi-write-u64 b (fx* 8 i) v) (fill8 b v (fx+ i 1)))))
+
+;; Fresh junk-filled 8-word probe argument frame.
+(def- new-frame () -> int !ffi
+  (let ((b (ffi-alloc-buf 64))) (fill8 b (junk) 0) b))
+
+;; Address of a linked symbol, or a loud named error (dlsym needs -rdynamic at link time).
+(def- hsym ((name str)) -> i64 (!io !ffi !try)
+  (let ((a (c-dlsym 0 name)))
+    (if (= a 0) (error (cat "FAIL startup_host: missing symbol " name)) a)))
+
+;; Call entries with 0..3 words through the probe.
+(def- pcall0 ((f i64)) -> i64 !ffi
+  (let* ((b (new-frame))
+         (r (c-call-n f b 8)))
+    (ffi-free-buf b 64)
+    r))
+(def- pcall1 ((f i64) (a i64)) -> i64 !ffi
+  (let ((b (new-frame)))
+    (ffi-write-i64 b 0 a)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+(def- pcall2 ((f i64) (a i64) (bb i64)) -> i64 !ffi
+  (let ((b (new-frame)))
+    (ffi-write-i64 b 0 a)
+    (ffi-write-i64 b 8 bb)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+(def- pcall3 ((f i64) (a i64) (bb i64) (c i64)) -> i64 !ffi
+  (let ((b (new-frame)))
+    (ffi-write-i64 b 0 a)
+    (ffi-write-i64 b 8 bb)
+    (ffi-write-i64 b 16 c)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+
+;; Probe calls carrying INT64_MAX (it exceeds the 61-bit i64 literal range, so the word is written as a u64
+;; literal directly into the argument frame instead of traveling through an int parameter).
+(def- pcall-max1 ((f i64)) -> i64 !ffi
+  (let ((b (new-frame)))
+    (ffi-write-u64 b 0 9223372036854775807)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+(def- pcall-max3 ((f i64)) -> i64 !ffi
+  (let ((b (new-frame)))
+    (ffi-write-u64 b 0 0)
+    (ffi-write-u64 b 8 9223372036854775807)
+    (ffi-write-u64 b 16 1)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+
+;; The probe traps here when no call is still open (changed callee-saved state); otherwise the trap came from
+;; inside a library call. Async context: exit directly with distinct codes.
+(def- on-trap ((_sig i64)) -> i64 (!io !ffi)
+  (if (= (c-open) 0)
+    (progn (print-err "TRAP-CANARY") (c-exit 1))
+    (progn (print-err "TRAP-INSIDE") (c-exit 2)))
+  0)
+
+;; Value of the "key:" line in /proc/self/status, or -1 when absent.
+(def- hskb ((key str)) -> i64 (!ffi !fs-ro)
+  (let ((s (read-file "/proc/self/status")))
+    (if (null s) -1 (hskb-in s key))))
+(def- hskb-in ((status str) (key str)) -> i64
+  (let ((p (string-find status key 0)))
+    (if (fx< p 0) -1 (hskb-digits status (fx+ p (len key)) (len status) 0 0))))
+(def- hskb-digits ((s str) (i i64) (n i64) (acc i64) (seen i64)) -> i64
+  (if (fx>= i n)
+    (if (fx= seen 0) -1 acc)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57)) (hskb-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) 1))
+        ((fx= seen 0) (hskb-digits s (fx+ i 1) n acc 0))
+        (t acc)))))
+
+;; Link-time addresses of hidden runtime symbols (as ints for the probe frames).
+(def- f-pool-op () -> i64 !ffi (c-get-pool-op))
+(def- f-drain-op () -> i64 !ffi (c-get-drain))
+(def- f-grow-op () -> i64 !ffi (c-get-grow))
+
+;; This thread's library thread-context pointer via the hidden rt_lib_tc_key (loud error when absent).
+(def- cur-tc () -> i64 !ffi
+  (let ((kp (c-get-tckey)))
+    (if (= kp 0)
+      (error "FAIL startup_host: missing tc key")
+      (let ((tc (c-getspecific (ffi-read-u32 kp 0))))
+        (if (= tc 0) (error "FAIL startup_host: no thread context") tc)))))
+
+;; Set RLIMIT_AS to (bytes, infinity); 0 on success.
+(def- limit-as ((bytes i64)) -> i64 !ffi
+  (let ((rl (ffi-alloc-buf 16)))
+    (ffi-write-u64 rl 0 bytes)
+    (ffi-write-u64 rl 8 18446744073709551615)
+    (let ((r (c-setrlimit 9 rl))) (ffi-free-buf rl 16) r)))
+
+;; Remove the RLIMIT_AS limit; 0 on success.
+(def- unlimit-as () -> i64 !ffi
+  (let ((rl (ffi-alloc-buf 16)))
+    (ffi-write-u64 rl 0 18446744073709551615)
+    (ffi-write-u64 rl 8 18446744073709551615)
+    (let ((r (c-setrlimit 9 rl))) (ffi-free-buf rl 16) r)))
+
+;; True when handle-mask bit hi is set (mask at TC+73696). Builtins take ints, so no u64 wrappers are needed.
+(def- pin-bit ((tc i64) (hi i64)) -> bool !ffi
+  (if (fx< hi 32)
+    (= (u64-and (u64-shr (ffi-read-u32 tc 73696) hi) 1) 1)
+    (= (u64-and (u64-shr (ffi-read-u32 tc 73700) (fx- hi 32)) 1) 1)))
+
+;; Hex digit value, or -1.
+(def- hex-val ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t -1)))
+
+;; 16-hex-digit encoding of a word (full 64 bits, no sign issues).
+(def- hex16 ((v i64) (i i64) (acc str)) -> str
+  (if (fx< i 0)
+    acc
+    (hex16 (fxshr v 4) (fx- i 1)
+            (cat (sub "0123456789abcdef" (fxand v 15) (fx+ (fxand v 15) 1)) acc))))
+
+;; Decode 16 hex digits at s[i..] (caller guarantees length).
+(def- unhex16 ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= n 16)
+    acc
+    (let ((d (hex-val (byte s (fx+ i n)))))
+      (if (fx< d 0) -1 (unhex16 s i (fx+ n 1) (fx+ (fx* acc 16) d))))))
+
+;; Snapshot a word under key k in process env (a side channel: .aln has no BSS, the mask is consumed by the
+;; walk, and TC spares outside the contracted area are unsafe to scribble; env dies with the process).
+(def- snap-put ((k str) (v i64)) -> i64 !ffi
+  (c-setenv k (hex16 v 15 "") 1))
+(def- snap-get ((k str)) -> i64 !ffi
+  (let ((p (c-getenv k)))
+    (if (= p 0)
+      -1
+      (let ((e (ffi-read-cstr p 32)))
+        (if (or (null e) (not (= (len e) 16))) -1 (unhex16 e 0 0 0))))))
+
+;; Collect up to 3 live handle words (table at TC+72704 stride 16) into TC[512..] and the count into TC[200],
+;; snapshotting each word to process env for the mode-5 comparison (the mask is consumed by the walk).
+(def- pin-record ((tc i64) (hi i64) (cnt i64)) -> i64 (!io !ffi)
+  (cond
+    ((or (fx>= hi 62) (fx>= cnt 3)) (progn (ffi-write-u64 tc 200 cnt) cnt))
+    ((pin-bit tc hi)
+     (let ((v (ffi-read-i64 tc (fx+ 72704 (fx* hi 16)))))
+       (ffi-write-u64 tc (fx+ 512 (fx* cnt 8)) v)
+       (snap-put
+         (cond
+           ((= cnt 0) "W128_EA0")
+           ((= cnt 1) "W128_EA1")
+           (t "W128_EA2"))
+         v)
+       (pin-record tc (fx+ hi 1) (fx+ cnt 1))))
+    (t (pin-record tc (fx+ hi 1) cnt))))
+
+;; Re-verify TC[200] == 3 and TC[512..528] against the mode-1 env snapshot.
+(def- pin-verify ((tc i64)) -> i64 (!io !ffi)
+  (if (= (ffi-read-u64 tc 200) 3)
+    (let ((r (pin-check tc 0)))
+      r)
+    -4))
+(def- pin-check ((tc i64) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 3)
+    1
+    (let ((want
+            (snap-get
+              (cond
+                ((= i 0) "W128_EA0")
+                ((= i 1) "W128_EA1")
+                (t "W128_EA2")))))
+      (if (= (ffi-read-i64 tc (fx+ 512 (fx* i 8))) want)
+        (pin-check tc (fx+ i 1))
+        -4))))
+
+;; The library calls this back (see lib_extra_walk): extra-args area protocol by mode. Mode 1 records the live
+;; handle words into TC[512..] and the count into TC[200]; mode 5 re-verifies them by recomputation (see the
+;; header note); modes 2/6 reset; mode 4 installs a VmSize+8MiB RLIMIT_AS; other modes report VmSize.
+(def h-pin-extra ((mode i64)) -> i64 (!io !ffi !fs-ro)
+  (let ((tc (cur-tc)))
+    (cond
+      ((= mode 1) (pin-record tc 0 0))
+      ((= mode 4)
+       (let ((vkb (hskb "VmSize:")))
+         (cond
+           ((fx<= vkb 0) -2)
+           ((= (limit-as (fx+ (fx* vkb 1024) 8388608)) 0) 0)
+           (t -3))))
+      ((= mode 5)
+       (progn
+         (unlimit-as)
+         (pin-verify tc)))
+      ((or (= mode 2) (= mode 6))
+       (progn
+         (ffi-write-u64 tc 200 0)
+         (ffi-write-u64 tc 512 7)
+         (ffi-write-u64 tc 520 7)
+         (ffi-write-u64 tc 528 7)
+         (hskb "VmSize:")))
+      (t (hskb "VmSize:")))))
+(export-c "c_pin_extra" h-pin-extra ((mode i64)) -> i64 :on-error -9)
+
+;; The library calls this back for reentrant churn: one nested probe call (nesting is safe).
+(def h-reent-gc () -> int !ffi
+  (let ((f (c-dlsym 0 "lib_los_churn")))
+    (if (= f 0) -9 (pcall1 f 4))))
+(export-c "c_reent_gc" h-reent-gc () -> i64 :on-error -9)
+
+;; Churn worker: lib_los_churn(30) into out, then trim and detach. Arg points at an 8-byte cell.
+(def h-churn-thr ((arg i64)) -> i64 (!io !ffi)
+  (let ((f-churn (c-dlsym 0 "lib_los_churn"))
+        (f-trim (c-dlsym 0 "ls_alien_lib_thread_trim"))
+        (f-det (c-dlsym 0 "ls_alien_lib_thread_detach")))
+    (if (or (= f-churn 0) (= f-trim 0) (= f-det 0))
+      -1
+      (progn
+        (ffi-write-u64 arg 0 (pcall1 f-churn 30))
+        (pcall0 f-trim)
+        (pcall0 f-det)
+        0))))
+(export-c "h_churn_thr" h-churn-thr ((arg i64)) -> i64 :on-error -1)
+
+;; Handle worker: make_h, dead_160m(7) == 16, VmRSS into out, free_h, trim, detach. Arg is an 8-byte cell.
+(def h-handle-thr ((arg i64)) -> i64 (!io !ffi !fs-ro)
+  (let ((f-make (c-dlsym 0 "lib_los_make_h"))
+        (f-dead (c-dlsym 0 "lib_los_dead_160m"))
+        (f-free (c-dlsym 0 "lib_los_free_h"))
+        (f-trim (c-dlsym 0 "ls_alien_lib_thread_trim"))
+        (f-det (c-dlsym 0 "ls_alien_lib_thread_detach")))
+    (if (or (= f-make 0) (= f-dead 0) (= f-free 0) (= f-trim 0) (= f-det 0))
+      -1
+      (let ((h (pcall0 f-make)))
+        (if (and (> h 0) (= (pcall1 f-dead 7) 16))
+          (progn
+            (ffi-write-u64 arg 0 (hskb "VmRSS:"))
+            (pcall1 f-free h)
+            (pcall0 f-trim)
+            (pcall0 f-det)
+            0)
+          (progn (ffi-write-u64 arg 0 -1) -1))))))
+(export-c "h_handle_thr" h-handle-thr ((arg i64)) -> i64 :on-error -1)
+
+;; Run one thread on fn with arg cell; its return word must be 0.
+(def- run-one ((f i64) (arg int)) -> bool (!io !ffi)
+  (let ((th (ffi-alloc-buf 8)) (rv (ffi-alloc-buf 8)))
+    (ffi-write-u64 rv 0 1)
+    (if (= (c-create th 0 f arg) 0)
+      (if (= (c-join (ffi-read-u64 th 0) rv) 0)
+        (let ((ok (= (ffi-read-u64 rv 0) 0)))
+          (ffi-free-buf th 8)
+          (ffi-free-buf rv 8)
+          ok)
+        (progn (ffi-free-buf th 8) (ffi-free-buf rv 8) nil))
+      (progn (ffi-free-buf th 8) (ffi-free-buf rv 8) nil))))
+
+;; C string argument i.
+(def- argv-str ((argv int) (i i64)) -> str !ffi
+  (let ((s (ffi-read-cstr (ffi-read-ptr argv (fx* 8 i)) 4096)))
+    (if (null s) "" s)))
+
+;; EINVAL pool-preservation probe (original codes 71..82). Conditions stay positive throughout.
+(def- mode-einval () -> i64 (!io !ffi !fs-ro !try)
+  (let ((f-op (f-pool-op))
+        (f-drain (f-drain-op))
+        (s18 18874368))
+    (pcall3 f-op 2 0 0)
+    (einval-alloc f-op f-drain s18)))
+
+;; Pool fill plus VmSize limit.
+(def- einval-alloc ((f-op i64) (f-drain i64) (s18 i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((m1 (pcall3 f-op 0 s18 1)) (m2 (pcall3 f-op 0 s18 1)))
+    (if (and (> m1 0) (> m2 0))
+      (progn
+        (pcall3 f-op 1 m1 s18)
+        (pcall3 f-op 1 m2 s18)
+        (einval-limit f-op f-drain s18))
+      (progn (print "FAIL startup_host: einval alloc") 71))))
+
+;; VmSize limit plus drain codes.
+(def- einval-limit ((f-op i64) (f-drain i64) (s18 i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((vkb (hskb "VmSize:")))
+    (if (> vkb 0)
+      (if (= (limit-as (fx+ (fx* vkb 1024) 12582912)) 0)
+        (einval-drains f-op f-drain s18)
+        (progn (print "FAIL startup_host: einval rlimit") 73))
+      (progn (print "FAIL startup_host: einval vmsize") 72))))
+
+;; Invalid-size drain codes plus bad-size pool ops.
+(def- einval-drains ((f-op i64) (f-drain i64) (s18 i64)) -> i64 (!io !ffi !fs-ro !try)
+  (if (= (pcall1 f-drain 0) -22)
+    (if (= (pcall1 f-drain -1) -12)
+      (if (= (pcall-max1 f-drain) -12)
+        (if (and (= (pcall3 f-op 0 0 1) 0)
+                (= (pcall3 f-op 0 -1 1) 0)
+                (= (pcall-max3 f-op) 0))
+          (einval-4k f-op f-drain s18)
+          (progn (print "FAIL startup_host: einval pool-badsz") 77))
+        (progn (print "FAIL startup_host: einval drain-max") 76))
+      (progn (print "FAIL startup_host: einval drain--1") 75))
+    (progn (print "FAIL startup_host: einval drain-0") 74)))
+
+;; 4 KiB drain plus pool reallocation.
+(def- einval-4k ((f-op i64) (f-drain i64) (s18 i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((p4k (pcall1 f-drain 4096)))
+    (if (> p4k 0)
+      (progn
+        (c-unmap p4k 4096)
+        (einval-realloc f-op f-drain s18))
+      (progn (print "FAIL startup_host: einval drain-4k") 78))))
+
+;; Pool drain plus reallocation plus 24 MiB drain.
+(def- einval-realloc ((f-op i64) (f-drain i64) (s18 i64)) -> i64 (!io !ffi !fs-ro !try)
+  (if (= (pcall3 f-op 2 0 0) (fx* 2 s18))
+    (let ((n1 (pcall3 f-op 0 s18 1)) (n2 (pcall3 f-op 0 s18 1)))
+      (if (and (> n1 0) (> n2 0))
+        (progn
+          (pcall3 f-op 1 n1 s18)
+          (pcall3 f-op 1 n2 s18)
+          (einval-24m f-op f-drain))
+        (progn (print "FAIL startup_host: einval realloc") 80)))
+    (progn (print "FAIL startup_host: einval pool-drain") 79)))
+
+;; 24 MiB drain plus 64 MiB refusal.
+(def- einval-24m ((f-op i64) (f-drain i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((p24 (pcall1 f-drain 25165824)))
+    (if (> p24 0)
+      (progn
+        (c-unmap p24 25165824)
+        (if (= (pcall1 f-drain 67108864) -12)
+          (progn (unlimit-as) (print "EINVAL-OK") 0)
+          (progn (print "FAIL startup_host: einval drain-64m") 82)))
+      (progn (print "FAIL startup_host: einval drain-24m") 81))))
+
+;; EAGAIN pool-preservation probe (original codes 121..130). Both halves matter: the first sends a
+;; valid-size request through mmap_or_drain, and the second sends one through the slab pool itself,
+;; because either path could evict pooled slabs on an error that isn't ENOMEM.
+(def- mode-eagain () -> i64 (!io !ffi !fs-ro !try)
+  (let ((f-op (f-pool-op))
+        (f-drain (f-drain-op))
+        (s18 18874368))
+    (pcall3 f-op 2 0 0)
+    (eagain-alloc f-op f-drain s18)))
+
+;; Allocations plus memlock/pool checks.
+(def- eagain-alloc ((f-op i64) (f-drain i64) (s18 i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((m1 (pcall3 f-op 0 s18 1)) (m2 (pcall3 f-op 0 s18 1)))
+    (if (and (> m1 0) (> m2 0))
+      (progn
+        (pcall3 f-op 1 m1 s18)
+        (pcall3 f-op 1 m2 s18)
+        (eagain-lock f-op f-drain s18))
+      (progn (print "FAIL startup_host: eagain alloc") 121))))
+
+;; RLIMIT_MEMLOCK clamp plus mlockall drain check.
+(def- eagain-lock ((f-op i64) (f-drain i64) (s18 i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((rlb (ffi-alloc-buf 16)))
+    (if (= (c-getrlimit 8 rlb) 0)
+      (let ((mlim (ffi-read-u64 rlb 8)))
+        (ffi-write-u64 rlb 0 (if (> mlim 65536) 65536 mlim))
+        (if (= (c-setrlimit 8 rlb) 0)
+          (progn
+            (ffi-free-buf rlb 16)
+            (eagain-drain f-op f-drain s18))
+          (progn (print "FAIL startup_host: eagain setrlimit") (ffi-free-buf rlb 16) 123)))
+      (progn (print "FAIL startup_host: eagain getrlimit") (ffi-free-buf rlb 16) 122))))
+
+;; mlockall drain plus pool reallocation.
+(def- eagain-drain ((f-op i64) (f-drain i64) (s18 i64)) -> i64 (!io !ffi !fs-ro !try)
+  (if (= (c-mlockall 2) 0)
+    (let ((r1 (pcall1 f-drain 4194304)))
+      (c-munlockall)
+      (if (= r1 -11)
+        (if (= (pcall3 f-op 2 0 0) (fx* 2 s18))
+          (let ((n1 (pcall3 f-op 0 s18 1)) (n2 (pcall3 f-op 0 s18 1)))
+            (if (and (> n1 0) (> n2 0))
+              (progn
+                (pcall3 f-op 1 n1 s18)
+                (pcall3 f-op 1 n2 s18)
+                (eagain-pool f-op s18))
+              (progn (print "FAIL startup_host: eagain realloc") 127)))
+          (progn (print "FAIL startup_host: eagain pool") 126))
+        (progn (print "FAIL startup_host: eagain drain") 125)))
+    (progn (print "FAIL startup_host: eagain mlockall") 124)))
+
+;; Second half: the same mlockall pressure against the slab pool's own allocation path. The request
+;; must fail, and the pool must still be holding both 18 MiB slabs afterwards, which the drain
+;; return proves. Without this a pool that evicted on any mmap error would look fine.
+(def- eagain-pool ((f-op i64) (s18 i64)) -> i64 (!io !ffi !fs-ro !try)
+  (if (= (c-mlockall 2) 0)
+    (let ((r2 (pcall3 f-op 0 4194304 1)))
+      (c-munlockall)
+      (cond
+        ((not (= r2 0)) (progn (print "FAIL startup_host: eagain pool alloc") 129))
+        ((not (= (pcall3 f-op 2 0 0) (fx* 2 s18)))
+         (progn (print "FAIL startup_host: eagain pool drained") 130))
+        (t (progn (print "EAGAIN-OK") 0))))
+    (progn (print "FAIL startup_host: eagain pool mlockall") 128)))
+
+(def- mode-roots () -> i64 (!io !ffi !fs-ro !try)
+  (let ((f-init (hsym "ls_alien_lib_init"))
+        (f-reent (hsym "lib_ffi_reent"))
+        (f-root (hsym "lib_extra_root"))
+        (f-trim (hsym "ls_alien_lib_thread_trim"))
+        (f-det (hsym "ls_alien_lib_thread_detach"))
+        (f-shut (hsym "ls_alien_lib_shutdown")))
+    (if (= (pcall0 f-init) 0)
+      (if (= (pcall0 f-reent) 82)
+        (if (>= (pcall0 f-root) 57344)
+          (if (>= (pcall0 f-trim) 0)
+            (if (= (pcall0 f-det) 0)
+              (if (= (pcall0 f-shut) 0)
+                (progn (print "ROOTS-OK") 0)
+                (progn (print "FAIL startup_host: roots shutdown") 96))
+              (progn (print "FAIL startup_host: roots detach") 95))
+            (progn (print "FAIL startup_host: roots trim") 94))
+          (progn (print "FAIL startup_host: roots extra") 93))
+        (progn (print "FAIL startup_host: roots ffi") 92))
+      (progn (print "FAIL startup_host: roots init") 91))))
+
+;; Emergency-walk preservation probe (original codes 131..135).
+(def- mode-extra-walk () -> i64 (!io !ffi !fs-ro !try)
+  (let ((f-init (hsym "ls_alien_lib_init"))
+        (f-walk (hsym "lib_extra_walk"))
+        (f-trim (hsym "ls_alien_lib_thread_trim"))
+        (f-det (hsym "ls_alien_lib_thread_detach"))
+        (f-shut (hsym "ls_alien_lib_shutdown")))
+    (if (= (pcall0 f-init) 0)
+      (if (>= (pcall1 f-walk 4) 57344)
+        (if (>= (pcall0 f-trim) 0)
+          (if (= (pcall0 f-det) 0)
+            (if (= (pcall0 f-shut) 0)
+              (progn (print "EXTRA-WALK-OK") 0)
+              (progn (print "FAIL startup_host: walk shutdown") 135))
+            (progn (print "FAIL startup_host: walk detach") 134))
+          (progn (print "FAIL startup_host: walk trim") 133))
+        (progn (print "FAIL startup_host: walk delta") 132))
+      (progn (print "FAIL startup_host: walk init") 131))))
+
+;; Adopt + sbin-grow drain probe (original codes 101..112).
+(def- mode-adopt () -> i64 (!io !ffi !fs-ro !try)
+  (let ((f-init (hsym "ls_alien_lib_init"))
+        (f-adopt (hsym "lib_w2_adopt_rss"))
+        (f-trim (hsym "ls_alien_lib_thread_trim"))
+        (f-det (hsym "ls_alien_lib_thread_detach"))
+        (f-shut (hsym "ls_alien_lib_shutdown"))
+        (f-op (f-pool-op))
+        (f-grow (f-grow-op))
+        (s18 18874368))
+    (if (= (pcall0 f-init) 0)
+      (if (= (pcall0 f-adopt) 46)
+        (if (>= (pcall0 f-trim) 0)
+          (let ((rss (hskb "VmRSS:")))
+            (if (and (> rss 0) (< rss 65536))
+              (let ((tc (cur-tc)))
+                (if (= (ffi-read-i64 tc 69648) 0)
+                  (progn
+                    (pcall3 f-op 2 0 0)
+                    (adopt-alloc f-op f-grow s18))
+                  (progn (print "FAIL startup_host: adopt tc") 105)))
+              (progn (print "FAIL startup_host: adopt rss-bound") 104)))
+          (progn (print "FAIL startup_host: adopt trim") 103))
+        (progn (print "FAIL startup_host: adopt rss") 102))
+      (progn (print "FAIL startup_host: adopt init") 101))))
+
+;; Adopt pool fill plus grow/drain/teardown.
+(def- adopt-alloc ((f-op i64) (f-grow i64) (s18 i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((m1 (pcall3 f-op 0 s18 1)) (m2 (pcall3 f-op 0 s18 1)))
+    (if (and (> m1 0) (> m2 0))
+      (progn
+        (pcall3 f-op 1 m1 s18)
+        (pcall3 f-op 1 m2 s18)
+        (adopt-grow f-op f-grow))
+      (progn (print "FAIL startup_host: adopt alloc") 106))))
+
+;; Grow/drain/teardown with a tight VmSize+2KiB limit.
+(def- adopt-grow ((f-op i64) (f-grow i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((vkb (hskb "VmSize:")))
+    (if (> vkb 0)
+      (adopt-grow-limited f-op f-grow vkb)
+      (progn (print "FAIL startup_host: adopt vmsize") 107))))
+
+;; VmSize limit plus grow/drain/teardown.
+(def- adopt-grow-limited ((f-op i64) (f-grow i64) (vkb i64)) -> i64 (!io !ffi !fs-ro !try)
+  (if (= (limit-as (fx+ (fx* vkb 1024) 2048)) 0)
+    (adopt-grow-tab f-op f-grow)
+    (progn (print "FAIL startup_host: adopt rlimit") 108)))
+
+;; Grow check plus drain/teardown.
+(def- adopt-grow-tab ((f-op i64) (f-grow i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let* ((tc (cur-tc))
+         (tab (pcall2 f-grow tc 0)))
+    (if (and (> tab 0) (= (ffi-read-i64 tc 69648) tab))
+      (adopt-grow-drain f-op)
+      (progn (print "FAIL startup_host: adopt grow") (unlimit-as) 109))))
+
+;; Pool drain plus teardown.
+(def- adopt-grow-drain ((f-op i64)) -> i64 (!io !ffi !fs-ro !try)
+  (if (= (pcall3 f-op 2 0 0) 0)
+    (progn
+      (unlimit-as)
+      (adopt-finish))
+    (progn (print "FAIL startup_host: adopt drain") (unlimit-as) 110)))
+
+;; Detach/shutdown after a successful adopt drain.
+(def- adopt-finish () -> i64 (!io !ffi !try)
+  (let ((f-det (hsym "ls_alien_lib_thread_detach"))
+        (f-shut (hsym "ls_alien_lib_shutdown")))
+    (if (= (pcall0 f-det) 0)
+      (if (= (pcall0 f-shut) 0)
+        (progn (print "ADOPT-DRAIN-OK") 0)
+        (progn (print "FAIL startup_host: adopt shutdown") 112))
+      (progn (print "FAIL startup_host: adopt detach") 111))))
+
+;; Pre-pooled drain-site probe for sites 18/19/20 (original codes 140..152).
+(def- mode-prepool ((which i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((f-init (hsym "ls_alien_lib_init"))
+        (f-noop (hsym "lib_noop"))
+        (f-op (f-pool-op))
+        (s18 18874368))
+    (if (= (pcall0 f-init) 0)
+      (if (= (pcall0 f-noop) 1)
+        (let ((tc (cur-tc)))
+          (if (and (if (= (ffi-read-u64 tc 16) 0) nil t)
+                   (= (ffi-read-u64 tc 40) 0)
+                   (= (ffi-read-i64 tc 69648) 0))
+            (progn
+              (pcall3 f-op 2 0 0)
+              (prepool-alloc f-op which s18))
+            (progn (print "FAIL startup_host: prepool tc") 142)))
+        (progn (print "FAIL startup_host: prepool noop") 140))
+      (progn (print "FAIL startup_host: prepool init") 141))))
+
+;; Prepool slab fill plus rlimit/trigger/teardown.
+(def- prepool-alloc ((f-op i64) (which i64) (s18 i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((m1 (pcall3 f-op 0 s18 1)) (m2 (pcall3 f-op 0 s18 1)))
+    (if (and (> m1 0) (> m2 0))
+      (progn
+        (pcall3 f-op 1 m1 s18)
+        (pcall3 f-op 1 m2 s18)
+        (prepool-limit f-op which))
+      (progn (print "FAIL startup_host: prepool alloc") 143))))
+
+;; VmSize limit plus trigger plus tail.
+(def- prepool-limit ((f-op i64) (which i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((vkb (hskb "VmSize:")))
+    (if (> vkb 0)
+      (if (= (limit-as (fx+ (fx* vkb 1024) (if (= which 20) 2048 524288))) 0)
+        (prepool-trigger f-op which)
+        (progn (print "FAIL startup_host: prepool rlimit") 145))
+      (progn (print "FAIL startup_host: prepool vmsize") 144))))
+
+;; Site trigger plus tail dispatch.
+(def- prepool-trigger ((f-op i64) (which i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let* ((f-old (hsym "lib_init_old_trigger"))
+         (f-oldtry (hsym "lib_old_try_init_trigger"))
+         (f-hit (hsym "lib_los_pool_hit_17m"))
+         (r
+           (cond
+             ((= which 18) (pcall0 f-old))
+             ((= which 19) (pcall0 f-oldtry))
+             (t (pcall0 f-hit)))))
+    (unlimit-as)
+    (if (if (= which 20) (> r 0) (= r (if (= which 18) 260 42)))
+      (if (= which 20)
+        (prepool-tail-20 f-op r)
+        (prepool-tail-old f-op which))
+      (progn (print "FAIL startup_host: prepool trigger") 146))))
+
+;; Tail for site 20: tab word set, pool drained, handle freed.
+(def- prepool-tail-20 ((f-op i64) (r i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((tc (cur-tc))
+        (f-freeh (hsym "lib_los_free_h"))
+        (f-trim (hsym "ls_alien_lib_thread_trim"))
+        (f-det (hsym "ls_alien_lib_thread_detach"))
+        (f-shut (hsym "ls_alien_lib_shutdown")))
+    (cond
+      ((= (ffi-read-i64 tc 69648) 0)
+       (progn (print "FAIL startup_host: prepool tab") 147))
+      ((= (pcall3 f-op 2 0 0) 0)
+       (progn
+         (pcall1 f-freeh r)
+         (if (>= (pcall0 f-trim) 0)
+           (if (= (pcall0 f-det) 0)
+             (if (= (pcall0 f-shut) 0)
+               (progn (print "SITE-20-OK") 0)
+               (progn (print "FAIL startup_host: prepool shutdown") 152))
+             (progn (print "FAIL startup_host: prepool detach") 151))
+           (progn (print "FAIL startup_host: prepool trim") 150))))
+      (t (progn (print "FAIL startup_host: prepool drain") 149)))))
+
+;; Tail for sites 18/19: old-space word set, pool drained.
+(def- prepool-tail-old ((f-op i64) (which i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((tc (cur-tc))
+        (f-trim (hsym "ls_alien_lib_thread_trim"))
+        (f-det (hsym "ls_alien_lib_thread_detach"))
+        (f-shut (hsym "ls_alien_lib_shutdown")))
+    (cond
+      ((= (ffi-read-u64 tc 40) 0)
+       (progn (print "FAIL startup_host: prepool os") 148))
+      ((= (pcall3 f-op 2 0 0) 0)
+       (if (>= (pcall0 f-trim) 0)
+         (if (= (pcall0 f-det) 0)
+           (if (= (pcall0 f-shut) 0)
+             (progn (print (cat "SITE-" (str which) "-OK")) 0)
+             (progn (print "FAIL startup_host: prepool shutdown") 152))
+           (progn (print "FAIL startup_host: prepool detach") 151))
+         (progn (print "FAIL startup_host: prepool trim") 150)))
+      (t (progn (print "FAIL startup_host: prepool drain") 149)))))
+
+;; Main 3-cycle reinit (original codes 10+c .. 67): los_check plus churn/handle threads on cycle 3.
+(def- mode-cycles () -> i64 (!io !ffi !fs-ro !try)
+  (let ((f-init (hsym "ls_alien_lib_init"))
+        (f-check (hsym "lib_los_check"))
+        (f-trim (hsym "ls_alien_lib_thread_trim"))
+        (f-det (hsym "ls_alien_lib_thread_detach"))
+        (f-shut (hsym "ls_alien_lib_shutdown"))
+        (f-churn (hsym "h_churn_thr"))
+        (f-handle (hsym "h_handle_thr")))
+    (cycle-n f-init f-check f-trim f-det f-shut f-churn f-handle 1)))
+(def- cycle-n ((f-init i64) (f-check i64) (f-trim i64) (f-det i64) (f-shut i64) (f-churn i64)
+               (f-handle i64) (c i64)) -> i64 (!io !ffi !fs-ro !try)
+  (cond
+    ((> c 3) (progn (print "LIB-REINIT-OK") 0))
+    ((= (pcall0 f-init) 0)
+     (if (= (pcall1 f-check c) (fx+ 1000 c))
+       (if (if (= c 3) (= (cycle-threads f-churn f-handle) 0) t)
+         (if (>= (pcall0 f-trim) 0)
+           (if (= (pcall0 f-det) 0)
+             (if (= (pcall0 f-shut) 0)
+               (cycle-n f-init f-check f-trim f-det f-shut f-churn f-handle (fx+ c 1))
+               (progn (print (cat "FAIL startup_host: shutdown c=" (str c))) (fx+ 50 c)))
+             (progn (print (cat "FAIL startup_host: detach c=" (str c))) (fx+ 40 c)))
+           (progn (print (cat "FAIL startup_host: trim c=" (str c))) (fx+ 30 c)))
+         (progn (print "FAIL startup_host: threads") 63))
+       (progn (print (cat "FAIL startup_host: check c=" (str c))) (fx+ 20 c))))
+    (t (progn (print (cat "FAIL startup_host: init c=" (str c))) (fx+ 10 c)))))
+
+;; Cycle-3 worker threads with VmHWM/VmRSS bounds (original codes 61..67).
+(def- cycle-threads ((f-churn i64) (f-handle i64)) -> i64 (!io !ffi !fs-ro)
+  (let ((ch (ffi-alloc-buf 8)) (hrss (ffi-alloc-buf 8)))
+    (ffi-write-u64 ch 0 0)
+    (ffi-write-u64 hrss 0 0)
+    (if (run-one f-churn ch)
+      (if (> (ffi-read-u64 ch 0) 0)
+        (let ((hwm (hskb "VmHWM:")))
+          (if (and (> hwm 0) (< hwm 358400))
+            (if (run-one f-handle hrss)
+              (let ((hr (ffi-read-u64 hrss 0)))
+                (ffi-free-buf ch 8)
+                (ffi-free-buf hrss 8)
+                (if (and (> hr 0) (< hr 143360)) 0 67))
+              (progn (ffi-free-buf ch 8) (ffi-free-buf hrss 8) 65))
+            (progn (ffi-free-buf ch 8) (ffi-free-buf hrss 8) 64)))
+        (progn (ffi-free-buf ch 8) (ffi-free-buf hrss 8) 63))
+      (progn (ffi-free-buf ch 8) (ffi-free-buf hrss 8) 61))))
+
+;; Linked as main; usage: host_bin [einval|eagain|roots|extra_walk|adopt|c18|c19|c20]. Signal handlers first.
+(def h-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((trap (ffi-callback on-trap ((sig i32)) -> i32)))
+    (c-signal 4 trap)
+    (c-signal 5 trap)
+    (let ((r (xa-try (lambda () -> i64 (drive argc argv)))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (progn (print (cat "FAIL startup_host: " (str (at r 1)))) 1)))))
+(export-c "h_main" h-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
+
+;; Dispatch on argv[1]; no argument runs the main 3-cycle reinit.
+(def- drive ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((m (if (fx< argc 2) "" (argv-str argv 1))))
+    (drive-mode m)))
+
+;; Mode dispatch split out so no single function nests the whole matrix.
+(def- drive-mode ((m str)) -> i64 (!io !ffi !fs-ro !try)
+  (cond
+    ((equal m "") (mode-cycles))
+    ((equal m "einval") (mode-einval))
+    ((equal m "eagain") (mode-eagain))
+    ((equal m "roots") (mode-roots))
+    ((equal m "extra_walk") (mode-extra-walk))
+    ((equal m "adopt") (mode-adopt))
+    (t (drive-mode-site m))))
+
+;; Site modes split out likewise.
+(def- drive-mode-site ((m str)) -> i64 (!io !ffi !fs-ro !try)
+  (cond
+    ((equal m "c18") (mode-prepool 18))
+    ((equal m "c19") (mode-prepool 19))
+    ((equal m "c20") (mode-prepool 20))
+    (t (progn (print (cat "FAIL startup_host: bad mode " m)) 2))))

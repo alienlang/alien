@@ -4,7 +4,48 @@
 
 (import sh :as sh)
 (import str :as s)
-(import mt_test_helpers :only (find-qemu-a64 no-skip-env-p parse-kv-int skip-or-fail))
+(import runtime_host_helpers :as rh)
+(import mt_test_helpers :only (find-qemu-a64 parse-kv-int skip-or-fail))
+
+;; Link-time getters for hidden runtime symbols (assembled at suite time; static refs bind like the retired C
+;; harness, sidestepping dlsym visibility without touching shared fixtures).
+(def- w128-getters-s () -> str
+  (cat ".text\n"
+       ".globl get_rt_pool_op\n.type get_rt_pool_op,@function\nget_rt_pool_op:\n"
+       "leaq rt_w1s_slab_pool_op(%rip), %rax\nret\n"
+       ".globl get_rt_mmap_drain\n.type get_rt_mmap_drain,@function\nget_rt_mmap_drain:\n"
+       "leaq rt_w1s_mmap_or_drain(%rip), %rax\nret\n"
+       ".globl get_rt_sbin_grow\n.type get_rt_sbin_grow,@function\nget_rt_sbin_grow:\n"
+       "leaq rt_w2p_sbin_grow(%rip), %rax\nret\n"
+       ".globl get_rt_tc_key\n.type get_rt_tc_key,@function\nget_rt_tc_key:\n"
+       "leaq rt_lib_tc_key(%rip), %rax\nret\n"
+       ".section .note.GNU-stack,\"\",%progbits\n"))
+
+;; 12-line C interop smoke (1 statement per line, 0 assertions in C): proves the real --lib object still links
+;; and runs one call against a plain C translation unit. Every check lives in this suite (rc == 0 and the
+;; LIB-REINIT-OK marker); the reinit assertions live in the Pure Alien host driver instead.
+(def- w128-smoke-c () -> str
+  (cat "#include <stdint.h>\n"
+       "extern int64_t ls_alien_lib_init(void);\n"
+       "extern int64_t lib_noop(void);\n"
+       "extern int64_t ls_alien_lib_thread_detach(void);\n"
+       "extern int64_t ls_alien_lib_shutdown(void);\n"
+       "int64_t c_pin_extra(int64_t);\n"
+       "int64_t c_reent_gc(void);\n"
+       "int64_t c_pin_extra(int64_t mode) {\n"
+       "(void)mode;\n"
+       "return 0;\n"
+       "}\n"
+       "int64_t c_reent_gc(void) {\n"
+       "return 0;\n"
+       "}\n"
+       "int main(void) {\n"
+       "if (ls_alien_lib_init() != 0) return 1;\n"
+       "if (lib_noop() != 1) return 1;\n"
+       "if (ls_alien_lib_thread_detach() != 0) return 1;\n"
+       "if (ls_alien_lib_shutdown() != 0) return 1;\n"
+       "return 0;\n"
+       "}\n"))
 
 ;; Record one [PASS]/[FAIL] check and return the updated failure count.
 (def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
@@ -969,291 +1010,6 @@
        "(export-c \"lib_noop\" lib-noop () -> i64)\n"))
 
 ;; C host probes for EINVAL pool-preservation, worker LOS adopt/trim RSS, and rt_w2p_sbin_grow ENOMEM drain.
-(def- src-lib-host-c-probes () -> str
-  (cat "static int probe_einval_no_evict(void) {\n"
-       "  const int64_t s18 = 18874368;\n"
-       "  (void)rt_w1s_slab_pool_op(2, 0, 0);\n"
-       "  int64_t m1 = rt_w1s_slab_pool_op(0, s18, 1), m2 = rt_w1s_slab_pool_op(0, s18, 1);\n"
-       "  if (m1 <= 0 || m2 <= 0) return 71;\n"
-       "  (void)rt_w1s_slab_pool_op(1, m1, s18); (void)rt_w1s_slab_pool_op(1, m2, s18);\n"
-       "  long vkb = read_status_kb(\"VmSize:\");\n"
-       "  if (vkb <= 0) return 72;\n"
-       "  struct rlimit rl = { (rlim_t)vkb * 1024u + (12u << 20), RLIM_INFINITY };\n"
-       "  if (setrlimit(RLIMIT_AS, &rl) != 0) return 73;\n"
-       "  if (rt_w1s_mmap_or_drain(0) != -22) return 74;\n"
-       "  if (rt_w1s_mmap_or_drain(-1) != -12) return 75;\n"
-       "  if (rt_w1s_mmap_or_drain(INT64_MAX) != -12) return 76;\n"
-       "  if (rt_w1s_slab_pool_op(0, 0, 1) != 0 || rt_w1s_slab_pool_op(0, -1, 1) != 0 || rt_w1s_slab_pool_op(0, INT64_MAX, 1) != 0) return 77;\n"
-       "  int64_t p4k = rt_w1s_mmap_or_drain(4096);\n"
-       "  if (p4k <= 0) return 78;\n"
-       "  munmap((void *)p4k, 4096);\n"
-       "  if (rt_w1s_slab_pool_op(2, 0, 0) != 2 * s18) return 79;\n"
-       "  m1 = rt_w1s_slab_pool_op(0, s18, 1); m2 = rt_w1s_slab_pool_op(0, s18, 1);\n"
-       "  if (m1 <= 0 || m2 <= 0) return 80;\n"
-       "  (void)rt_w1s_slab_pool_op(1, m1, s18); (void)rt_w1s_slab_pool_op(1, m2, s18);\n"
-       "  int64_t p24 = rt_w1s_mmap_or_drain(25165824);\n"
-       "  if (p24 <= 0) return 81;\n"
-       "  munmap((void *)p24, 25165824);\n"
-       "  if (rt_w1s_mmap_or_drain(67108864) != -12) return 82;\n"
-       "  puts(\"EINVAL-OK\"); return 0;\n"
-       "}\n"
-       "static int probe_adopt_and_grow_drain(void) {\n"
-       "  if (ls_alien_lib_init() != 0) return 101;\n"
-       "  if (lib_w2_adopt_rss() != 46) return 102;\n"
-       "  if (ls_alien_lib_thread_trim() < 0) return 103;\n"
-       "  long rss = read_status_kb(\"VmRSS:\");\n"
-       "  if (rss <= 0 || rss >= 65536) { fprintf(stderr, \"adopt VmRSS=%ld KiB\\n\", rss); return 104; }\n"
-       "  char *tc = (char *)pthread_getspecific((pthread_key_t)rt_lib_tc_key);\n"
-       "  if (!tc || *(int64_t *)(tc + 69648) != 0) return 105;\n"
-       "  const int64_t s18 = 18874368;\n"
-       "  (void)rt_w1s_slab_pool_op(2, 0, 0);\n"
-       "  int64_t m1 = rt_w1s_slab_pool_op(0, s18, 1), m2 = rt_w1s_slab_pool_op(0, s18, 1);\n"
-       "  if (m1 <= 0 || m2 <= 0) return 106;\n"
-       "  (void)rt_w1s_slab_pool_op(1, m1, s18); (void)rt_w1s_slab_pool_op(1, m2, s18);\n"
-       "  long vkb = read_status_kb(\"VmSize:\");\n"
-       "  if (vkb <= 0) return 107;\n"
-       "  struct rlimit rl = { (rlim_t)vkb * 1024u + 2048u, RLIM_INFINITY };\n"
-       "  if (setrlimit(RLIMIT_AS, &rl) != 0) return 108;\n"
-       "  int64_t tab = rt_w2p_sbin_grow((int64_t)tc, 0);\n"
-       "  if (tab <= 0 || *(int64_t *)(tc + 69648) != tab) return 109;\n"
-       "  if (rt_w1s_slab_pool_op(2, 0, 0) != 0) return 110;\n"
-       "  struct rlimit unlim = { RLIM_INFINITY, RLIM_INFINITY };\n"
-       "  (void)setrlimit(RLIMIT_AS, &unlim);\n"
-       "  if (ls_alien_lib_thread_detach() != 0) return 111;\n"
-       "  if (ls_alien_lib_shutdown() != 0) return 112;\n"
-       "  puts(\"ADOPT-DRAIN-OK\"); return 0;\n"
-       "}\n"))
-
-;; Additional C host probes for EAGAIN ENOMEM-only guards, x64 TC[200]/TC[512..527] emergency-walk & Path-C
-;; preservation, and pre-pooled tab==0 drain sites (init-old, old_try_init, los_reg).
-(def- src-lib-host-c-probes-extra () -> str
-  (cat "static int probe_eagain_no_evict(void) {\n"
-       "  const int64_t s18 = 18874368;\n"
-       "  (void)rt_w1s_slab_pool_op(2, 0, 0);\n"
-       "  int64_t m1 = rt_w1s_slab_pool_op(0, s18, 1), m2 = rt_w1s_slab_pool_op(0, s18, 1);\n"
-       "  if (m1 <= 0 || m2 <= 0) return 121;\n"
-       "  (void)rt_w1s_slab_pool_op(1, m1, s18); (void)rt_w1s_slab_pool_op(1, m2, s18);\n"
-       "  struct rlimit mrl;\n"
-       "  if (getrlimit(RLIMIT_MEMLOCK, &mrl) != 0) return 122;\n"
-       "  mrl.rlim_cur = (mrl.rlim_max < 65536u) ? mrl.rlim_max : 65536u;\n"
-       "  if (setrlimit(RLIMIT_MEMLOCK, &mrl) != 0) return 123;\n"
-       "  if (mlockall(MCL_FUTURE) != 0) return 124;\n"
-       "  int64_t r1 = rt_w1s_mmap_or_drain(4194304);\n"
-       "  (void)munlockall();\n"
-       "  if (r1 != -11) return 125;\n"
-       "  if (rt_w1s_slab_pool_op(2, 0, 0) != 2 * s18) return 126;\n"
-       "  m1 = rt_w1s_slab_pool_op(0, s18, 1); m2 = rt_w1s_slab_pool_op(0, s18, 1);\n"
-       "  if (m1 <= 0 || m2 <= 0) return 127;\n"
-       "  (void)rt_w1s_slab_pool_op(1, m1, s18); (void)rt_w1s_slab_pool_op(1, m2, s18);\n"
-       "  if (mlockall(MCL_FUTURE) != 0) return 128;\n"
-       "  int64_t r2 = rt_w1s_slab_pool_op(0, 4194304, 1);\n"
-       "  (void)munlockall();\n"
-       "  if (r2 != 0) return 129;\n"
-       "  if (rt_w1s_slab_pool_op(2, 0, 0) != 2 * s18) return 130;\n"
-       "  puts(\"EAGAIN-OK\"); return 0;\n"
-       "}\n"
-       "static int probe_extra_walk_preserve(void) {\n"
-       "  if (ls_alien_lib_init() != 0) return 131;\n"
-       "  int64_t dk = lib_extra_walk(4);\n"
-       "  if (dk < 57344) { fprintf(stderr, \"extra_walk_delta=%lld KiB\\n\", (long long)dk); return 132; }\n"
-       "  if (ls_alien_lib_thread_trim() < 0) return 133;\n"
-       "  if (ls_alien_lib_thread_detach() != 0) return 134;\n"
-       "  if (ls_alien_lib_shutdown() != 0) return 135;\n"
-       "  puts(\"EXTRA-WALK-OK\"); return 0;\n"
-       "}\n"
-       "static int probe_prepool_site(int which) {\n"
-       "  if (ls_alien_lib_init() != 0) return 141;\n"
-       "  if (lib_noop() != 1) return 140;\n"
-       "  char *tc = (char *)pthread_getspecific((pthread_key_t)rt_lib_tc_key);\n"
-       "  if (!tc || *(int64_t *)(tc + 16) == 0 || *(int64_t *)(tc + 40) != 0 || *(int64_t *)(tc + 69648) != 0) {\n"
-       "    fprintf(stderr, \"tc=%p ns=%llx os=%llx tab=%llx\\n\", (void *)tc,\n"
-       "            tc ? (unsigned long long)*(int64_t *)(tc + 16) : 0ULL,\n"
-       "            tc ? (unsigned long long)*(int64_t *)(tc + 40) : 0ULL,\n"
-       "            tc ? (unsigned long long)*(int64_t *)(tc + 69648) : 0ULL);\n"
-       "    return 142;\n"
-       "  }\n"
-       "  const int64_t s18 = 18874368;\n"
-       "  (void)rt_w1s_slab_pool_op(2, 0, 0);\n"
-       "  int64_t m1 = rt_w1s_slab_pool_op(0, s18, 1), m2 = rt_w1s_slab_pool_op(0, s18, 1);\n"
-       "  if (m1 <= 0 || m2 <= 0) return 143;\n"
-       "  (void)rt_w1s_slab_pool_op(1, m1, s18); (void)rt_w1s_slab_pool_op(1, m2, s18);\n"
-       "  long vkb = read_status_kb(\"VmSize:\");\n"
-       "  if (vkb <= 0) return 144;\n"
-       "  rlim_t slack = (which == 20) ? 2048u : (512u << 10);\n"
-       "  struct rlimit rl = { (rlim_t)vkb * 1024u + slack, RLIM_INFINITY };\n"
-       "  if (setrlimit(RLIMIT_AS, &rl) != 0) return 145;\n"
-       "  int64_t r = (which == 18) ? lib_init_old_trigger()\n"
-       "            : (which == 19) ? lib_old_try_init_trigger()\n"
-       "            : lib_los_pool_hit_17m();\n"
-       "  struct rlimit unlim = { RLIM_INFINITY, RLIM_INFINITY };\n"
-       "  (void)setrlimit(RLIMIT_AS, &unlim);\n"
-       "  int64_t want = (which == 18) ? 260 : (which == 19) ? 42 : 0;\n"
-       "  if (which == 20 ? (r <= 0) : (r != want)) { fprintf(stderr, \"site=%d r=%lld\\n\", which, (long long)r); return 146; }\n"
-       "  if (which == 20) {\n"
-       "    if (*(int64_t *)(tc + 69648) == 0) return 147;\n"
-       "    if (rt_w1s_slab_pool_op(2, 0, 0) != 0) return 149;\n"
-       "    (void)lib_los_free_h(r);\n"
-       "  } else {\n"
-       "    if (*(int64_t *)(tc + 40) == 0) return 148;\n"
-       "    if (rt_w1s_slab_pool_op(2, 0, 0) != 0) return 149;\n"
-       "  }\n"
-       "  if (ls_alien_lib_thread_trim() < 0) return 150;\n"
-       "  if (ls_alien_lib_thread_detach() != 0) return 151;\n"
-       "  if (ls_alien_lib_shutdown() != 0) return 152;\n"
-       "  printf(\"SITE-%d-OK\\n\", which); return 0;\n"
-       "}\n"))
-
-;; C host testing 3 reinit cycles, 64 MiB handle + 160 MiB dead LOS exit trim, EINVAL/adopt probes, FFI/extra-args roots, and churn.
-(def- src-lib-host-c () -> str
-  (cat "#include <limits.h>\n"
-       "#include <pthread.h>\n"
-       "#include <stdint.h>\n"
-       "#include <stdio.h>\n"
-       "#include <stdlib.h>\n"
-       "#include <string.h>\n"
-       "#include <sys/mman.h>\n"
-       "#include <sys/resource.h>\n"
-       "extern int64_t ls_alien_lib_init(void);\n"
-       "extern int64_t ls_alien_lib_thread_trim(void);\n"
-       "extern int64_t ls_alien_lib_thread_detach(void);\n"
-       "extern int64_t ls_alien_lib_shutdown(void);\n"
-       "extern int64_t lib_los_check(int32_t k);\n"
-       "extern int64_t lib_los_churn(int32_t n);\n"
-       "extern int64_t lib_los_make_h(void);\n"
-       "extern int64_t lib_los_free_h(int64_t h);\n"
-       "extern int64_t lib_los_dead_160m(int32_t k);\n"
-       "extern int64_t lib_ffi_reent(void);\n"
-       "extern int64_t lib_extra_root(void);\n"
-       "extern int64_t lib_w2_adopt_rss(void);\n"
-       "extern int64_t lib_extra_walk(int32_t d);\n"
-       "extern int64_t lib_init_old_trigger(void);\n"
-       "extern int64_t lib_old_try_init_trigger(void);\n"
-       "extern int64_t lib_los_pool_hit_17m(void);\n"
-       "extern int64_t lib_noop(void);\n"
-       "extern uint64_t rt_lib_tc_key;\n"
-       "extern int64_t rt_w1s_mmap_or_drain(int64_t sz);\n"
-       "extern int64_t rt_w1s_slab_pool_op(int64_t op, int64_t a, int64_t b);\n"
-       "extern int64_t rt_w2p_sbin_grow(int64_t tc, int64_t tab);\n"
-       "static long read_status_kb(const char *key) {\n"
-       "  FILE *f = fopen(\"/proc/self/status\", \"r\");\n"
-       "  if (!f) return -1;\n"
-       "  char line[256]; long kb = -1; size_t kl = strlen(key);\n"
-       "  while (fgets(line, sizeof(line), f)) {\n"
-       "    if (strncmp(line, key, kl) == 0) { kb = strtol(line + kl, NULL, 10); break; }\n"
-       "  }\n"
-       "  fclose(f);\n"
-       "  return kb;\n"
-       "}\n"
-       "int64_t c_reent_gc(void) { return lib_los_churn(4); }\n"
-       "static int64_t saved_ea[3] = { 0, 0, 0 };\n"
-       "int64_t c_pin_extra(int64_t mode) {\n"
-       "  char *tc = (char *)pthread_getspecific((pthread_key_t)rt_lib_tc_key);\n"
-       "  if (!tc) return -1;\n"
-       "  if (mode == 1) {\n"
-       "    uint64_t hm = *(uint64_t *)(tc + 73696);\n"
-       "    int cnt = 0;\n"
-       "    for (int hi = 0; hi < 62 && cnt < 3; hi++) {\n"
-       "      if ((hm >> hi) & 1u) {\n"
-       "        int64_t v = *(int64_t *)(tc + 72704 + hi * 16);\n"
-       "        saved_ea[cnt] = v;\n"
-       "        *(int64_t *)(tc + 512 + cnt++ * 8) = v;\n"
-       "      }\n"
-       "    }\n"
-       "    *(int64_t *)(tc + 200) = cnt;\n"
-       "    return cnt;\n"
-       "  }\n"
-       "  if (mode == 4) {\n"
-       "    long vkb = read_status_kb(\"VmSize:\");\n"
-       "    if (vkb <= 0) return -2;\n"
-       "    struct rlimit rl = { (rlim_t)vkb * 1024u + (8u << 20), RLIM_INFINITY };\n"
-       "    return setrlimit(RLIMIT_AS, &rl) == 0 ? 0 : -3;\n"
-       "  }\n"
-       "  if (mode == 5) {\n"
-       "    struct rlimit unlim = { RLIM_INFINITY, RLIM_INFINITY };\n"
-       "    (void)setrlimit(RLIMIT_AS, &unlim);\n"
-       "    int64_t ec = *(int64_t *)(tc + 200);\n"
-       "    int64_t e0 = *(int64_t *)(tc + 512), e1 = *(int64_t *)(tc + 520), e2 = *(int64_t *)(tc + 528);\n"
-       "    if (ec != 3 || e0 != saved_ea[0] || e1 != saved_ea[1] || e2 != saved_ea[2]) {\n"
-       "      fprintf(stderr, \"extra clobber ec=%lld e0=%llx/%llx e1=%llx/%llx e2=%llx/%llx\\n\",\n"
-       "              (long long)ec, (unsigned long long)e0, (unsigned long long)saved_ea[0],\n"
-       "              (unsigned long long)e1, (unsigned long long)saved_ea[1],\n"
-       "              (unsigned long long)e2, (unsigned long long)saved_ea[2]);\n"
-       "      return -4;\n"
-       "    }\n"
-       "    return 1;\n"
-       "  }\n"
-       "  long vsz = read_status_kb(\"VmSize:\");\n"
-       "  if (mode == 2 || mode == 6) {\n"
-       "    *(int64_t *)(tc + 200) = 0;\n"
-       "    *(int64_t *)(tc + 512) = 7; *(int64_t *)(tc + 520) = 7; *(int64_t *)(tc + 528) = 7;\n"
-       "  }\n"
-       "  return (int64_t)vsz;\n"
-       "}\n"
-       "static int probe_ffi_and_extra_roots(void) {\n"
-       "  if (ls_alien_lib_init() != 0) return 91;\n"
-       "  int64_t r1 = lib_ffi_reent();\n"
-       "  if (r1 != 82) { fprintf(stderr, \"ffi_reent=%lld\\n\", (long long)r1); return 92; }\n"
-       "  int64_t dk = lib_extra_root();\n"
-       "  if (dk < 57344) { fprintf(stderr, \"extra_delta=%lld KiB\\n\", (long long)dk); return 93; }\n"
-       "  if (ls_alien_lib_thread_trim() < 0) return 94;\n"
-       "  if (ls_alien_lib_thread_detach() != 0) return 95;\n"
-       "  if (ls_alien_lib_shutdown() != 0) return 96;\n"
-       "  puts(\"ROOTS-OK\"); return 0;\n"
-       "}\n"
-       "static void *churn_thr(void *arg) {\n"
-       "  int64_t *out = (int64_t *)arg;\n"
-       "  *out = lib_los_churn(30);\n"
-       "  (void)ls_alien_lib_thread_trim();\n"
-       "  (void)ls_alien_lib_thread_detach();\n"
-       "  return NULL;\n"
-       "}\n"
-       "static void *handle_thr(void *arg) {\n"
-       "  long *out = (long *)arg;\n"
-       "  int64_t h = lib_los_make_h();\n"
-       "  if (h <= 0 || lib_los_dead_160m(7) != 16) { *out = -1; return NULL; }\n"
-       "  *out = read_status_kb(\"VmRSS:\");\n"
-       "  (void)lib_los_free_h(h);\n"
-       "  (void)ls_alien_lib_thread_trim();\n"
-       "  (void)ls_alien_lib_thread_detach();\n"
-       "  return NULL;\n"
-       "}\n"
-       (src-lib-host-c-probes)
-       (src-lib-host-c-probes-extra)
-       "int main(int argc, char **argv) {\n"
-       "  if (argc > 1 && strcmp(argv[1], \"einval\") == 0) return probe_einval_no_evict();\n"
-       "  if (argc > 1 && strcmp(argv[1], \"eagain\") == 0) return probe_eagain_no_evict();\n"
-       "  if (argc > 1 && strcmp(argv[1], \"roots\") == 0) return probe_ffi_and_extra_roots();\n"
-       "  if (argc > 1 && strcmp(argv[1], \"extra_walk\") == 0) return probe_extra_walk_preserve();\n"
-       "  if (argc > 1 && strcmp(argv[1], \"adopt\") == 0) return probe_adopt_and_grow_drain();\n"
-       "  if (argc > 1 && strcmp(argv[1], \"c18\") == 0) return probe_prepool_site(18);\n"
-       "  if (argc > 1 && strcmp(argv[1], \"c19\") == 0) return probe_prepool_site(19);\n"
-       "  if (argc > 1 && strcmp(argv[1], \"c20\") == 0) return probe_prepool_site(20);\n"
-       "  for (int32_t c = 1; c <= 3; c++) {\n"
-       "    if (ls_alien_lib_init() != 0) return 10 + (int)c;\n"
-       "    int64_t r = lib_los_check(c);\n"
-       "    if (r != 1000 + (int64_t)c) return 20 + (int)c;\n"
-       "    if (c == 3) {\n"
-       "      pthread_t th; int64_t ch = 0; long hrss = 0;\n"
-       "      if (pthread_create(&th, NULL, churn_thr, &ch) != 0) return 61;\n"
-       "      if (pthread_join(th, NULL) != 0) return 62;\n"
-       "      if (ch <= 0) return 63;\n"
-       "      long hwm = read_status_kb(\"VmHWM:\");\n"
-       "      if (hwm <= 0 || hwm >= 358400) { fprintf(stderr, \"VmHWM=%ld KiB\\n\", hwm); return 64; }\n"
-       "      if (pthread_create(&th, NULL, handle_thr, &hrss) != 0) return 65;\n"
-       "      if (pthread_join(th, NULL) != 0) return 66;\n"
-       "      if (hrss <= 0 || hrss >= 143360) { fprintf(stderr, \"handle VmRSS=%ld KiB\\n\", hrss); return 67; }\n"
-       "    }\n"
-       "    if (ls_alien_lib_thread_trim() < 0) return 30 + (int)c;\n"
-       "    if (ls_alien_lib_thread_detach() != 0) return 40 + (int)c;\n"
-       "    if (ls_alien_lib_shutdown() != 0) return 50 + (int)c;\n"
-       "  }\n"
-       "  puts(\"LIB-REINIT-OK\");\n"
-       "  return 0;\n"
-       "}\n"))
-
-;; Minimal pure-JS WASI preview1 runner for Node execution of wasm32-wasi modules.
-;; Re-fetches `inst.exports.memory.buffer` on every call so `memory.grow` (8 MiB -> 44+ MiB in pure_los)
-;; cannot hit Node v22 `node:wasi` uvwasi stale-buffer SIGSEGV (`rc=139`).
 (def- node-wasi-js () -> str
   (cat "const fs = require('node:fs');\n"
        "let inst;\n"
@@ -1364,14 +1120,22 @@
 
 ;; Execute all startup, read-file, large LOS buffer, 1-CPU pool, and --lib reinit multi-target checks.
 (def xa-cli-main () -> i64 (!fs !io !exec !try)
-  (let* ((no-skip (no-skip-env-p))
+  (let* ((no-skip (rh/strict?))
          (qemu (find-qemu-a64))
          (node (find-node))
          (ts0 (sh/which "taskset"))
          (ts (if (stringp ts0) ts0 ""))
-         (cc (sh/which "cc"))
-         (dir (sh/mktemp-dir "alien_mt_startup_rf_")))
+         (cc (rh/checked-cc)))
     (print "=== startup_readfile_los_test (-O1 == -O2 == GC64K == AArch64 == Wasm32 + --lib) ===")
+    (if (not (fx= (len cc) 0))
+      (print (rh/cc-line cc)))
+    (sh/with-temp-dir "alien_mt_startup_rf_"
+      (lambda ((dir str)) -> i64
+        (startup-body dir no-skip qemu node ts cc)))))
+
+;; Main body with an owned scratch directory (try/finally removal, 0 leaked /tmp dirs on any failure).
+(def- startup-body ((dir str) (no-skip bool) (qemu str) (node str) (ts str) (cc (list str))) -> i64 (!fs !io !exec !try)
+  (progn
     (write-file (cat dir "/run_wasi.js") (node-wasi-js))
     (write-file (cat dir "/min.aln") (src-min-startup))
     (write-file (cat dir "/los.aln") (src-pure-los))
@@ -1402,40 +1166,70 @@
            (f10 (if (fx> (len qemu) 0)
                   (run-io-one (cat qemu " " ioa) fifo "io_edges run aarch64 (0B, 3M, 17M, procfs, FIFO, xa-try)" f9)
                   (skip-or-fail "io_edges run aarch64" "qemu-aarch64 not found" no-skip f9)))
-           (f11 (if (stringp cc)
-                  (let* ((lsrc (cat dir "/lib_los.aln"))
-                         (lobj (cat dir "/lib_los.o"))
-                         (rto (cat dir "/lib_los_rt.o"))
-                         (chost (cat dir "/host.c"))
-                         (lbin (cat dir "/host_bin"))
-                         (_w1 (write-file lsrc (src-lib-reinit)))
-                         (_w2 (write-file chost (src-lib-host-c)))
-                         (cl (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--lib-shared-rt" "--lib-prefix" "ls_"
-                                                "--caps" "ffi" "--strict-types" "--strict-c-abi" "--out-obj" lobj "--file" lsrc) ""))
-                         (fa (chk (fx= (at cl 0) 0) "lib_reinit compile --lib-shared-rt -O2" (at cl 2) f10))
-                         (cr (sh/exec-cmd (list "./build/alien" "--lib" "--emit-lib-rt" "--rt-from" lobj "--out-obj" rto) ""))
-                         (fa2 (chk (fx= (at cr 0) 0) "lib_reinit --emit-lib-rt" (at cr 2) fa))
-                         (lk (sh/exec-cmd (list cc "-O2" chost lobj rto "-pthread" "-lm" "-o" lbin) ""))
-                         (fb (chk (fx= (at lk 0) 0) "lib_reinit link C host" (at lk 2) fa2))
-                         (rl (sh/exec-cmd (list lbin) ""))
-                         (fe (chk (and (fx= (at rl 0) 0) (equal (s/trim (at rl 1)) "LIB-REINIT-OK"))
-                                  "lib_reinit 3-cycle init/LOS/trim/detach/shutdown" (cat (at rl 1) (at rl 2)) fb))
-                         (re (sh/exec-cmd (list lbin "einval") ""))
-                         (fe2 (chk (and (fx= (at re 0) 0) (equal (s/trim (at re 1)) "EINVAL-OK"))
-                                   "los_pool_drain EINVAL / invalid-size mmap does not evict pooled slabs"
-                                   (cat "rc=" (str (at re 0)) " " (at re 1) (at re 2)) fe))
-                         (rr (sh/exec-cmd (list lbin "roots") ""))
-                         (fe3 (chk (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "ROOTS-OK"))
-                                   "los_roots FFI saved-FP segment chain & TC extra-args retain 32M LOS across major GC"
-                                   (cat "rc=" (str (at rr 0)) " " (at rr 1) (at rr 2)) fe2))
-                         (ra (sh/exec-cmd (list lbin "adopt") ""))
-                         (fe4 (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) "ADOPT-DRAIN-OK"))
-                                   "los_w2_adopt --lib pmap-vec LOS trim RSS & rt_w2p_sbin_grow ENOMEM slab-pool drain"
-                                   (cat "rc=" (str (at ra 0)) " " (at ra 1) (at ra 2)) fe3)))
-                    (run-lib-c-extra-probes lbin fe4))
-                  (skip-or-fail "lib_reinit C host" "cc not found" no-skip f10)))
+           (f11
+             (cond
+               ((not (fx= (len cc) 0))
+                (let* ((lsrc (cat dir "/lib_los.aln"))
+                       (lobj (cat dir "/lib_los.o"))
+                       (rto (cat dir "/lib_los_rt.o"))
+                       (gsrc (cat dir "/getters.s"))
+                       (gobj (cat dir "/getters.o"))
+                       (host-o (cat dir "/reinit_host.o"))
+                       (probe-o (cat dir "/reinit_probe.o"))
+                       (chost (cat dir "/smoke.c"))
+                       (lbin (cat dir "/host_bin"))
+                       (smoke-bin (cat dir "/smoke_bin"))
+                       (_w1 (write-file lsrc (src-lib-reinit)))
+                       (_w2 (write-file chost (w128-smoke-c)))
+                       (_w3 (write-file gsrc (w128-getters-s)))
+                       (_ccid (print (rh/cc-line cc)))
+                       (cl (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--lib-shared-rt" "--lib-prefix" "ls_"
+                                              "--caps" "ffi" "--strict-types" "--strict-c-abi" "--out-obj" lobj "--file" lsrc) ""))
+                       (fa (chk (fx= (at cl 0) 0) "lib_reinit compile --lib-shared-rt -O2" (at cl 2) f10))
+                       (cr (sh/exec-cmd (list "./build/alien" "--lib" "--emit-lib-rt" "--rt-from" lobj "--out-obj" rto) ""))
+                       (fa2 (chk (fx= (at cr 0) 0) "lib_reinit --emit-lib-rt" (at cr 2) fa))
+                       (ch (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--lib-prefix" "h_"
+                                              "--strict-types" "--verify-ir" "--target" "x86-64-linux"
+                                              "--file" "tests/multi_target/runtime/hosts/startup_reinit_host.aln"
+                                              "--out-obj" host-o) ""))
+                       (fa3 (chk (fx= (at ch 0) 0) "lib_reinit compile Pure Alien host" (at ch 2) fa2))
+                       (cg (sh/exec-cmd (append cc (list "-g" "-c" gsrc "-o" gobj)) ""))
+                       (fa4 (chk (fx= (at cg 0) 0) "lib_reinit assemble getters" (at cg 2) fa3))
+                       (cp (sh/exec-cmd (append cc (list "-g" "-c"
+                                                           "tests/multi_target/fixtures/leaf_cabi/cs_x64.S"
+                                                           "-o" probe-o)) ""))
+                       (fa5 (chk (fx= (at cp 0) 0) "lib_reinit assemble probe" (at cp 2) fa4))
+                       (lk (sh/exec-cmd (append cc (list "-O2" host-o probe-o gobj lobj rto
+                                                           "-Wl,--defsym=main=h_main" "-rdynamic" "-ldl"
+                                                           "-pthread" "-lm" "-o" lbin)) ""))
+                       (fb (chk (fx= (at lk 0) 0) "lib_reinit link Pure Alien host" (at lk 2) fa5))
+                       (ls (sh/exec-cmd (append cc (list "-O2" "-Wall" "-Wextra" "-Werror" chost lobj rto
+                                                           "-pthread" "-lm" "-o" smoke-bin)) ""))
+                       (fa6 (chk (fx= (at ls 0) 0) "lib_reinit link C smoke" (at ls 2) fb))
+                       (rs (sh/exec-cmd (list smoke-bin) ""))
+                       (fa7 (chk (and (fx= (at rs 0) 0)) "lib_reinit run C smoke"
+                                 (cat (at rs 1) (at rs 2)) fa6))
+                       (rl (sh/exec-cmd (list lbin) ""))
+                       (fe (chk (and (fx= (at rl 0) 0) (equal (s/trim (at rl 1)) "LIB-REINIT-OK"))
+                                "lib_reinit 3-cycle init/LOS/trim/detach/shutdown" (cat (at rl 1) (at rl 2)) fa7))
+                       (re (sh/exec-cmd (list lbin "einval") ""))
+                       (fe2 (chk (and (fx= (at re 0) 0) (equal (s/trim (at re 1)) "EINVAL-OK"))
+                                 "los_pool_drain EINVAL / invalid-size mmap does not evict pooled slabs"
+                                 (cat "rc=" (str (at re 0)) " " (at re 1) (at re 2)) fe))
+                       (rr (sh/exec-cmd (list lbin "roots") ""))
+                       (fe3 (chk (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "ROOTS-OK"))
+                                 "los_roots FFI saved-FP segment chain & TC extra-args retain 32M LOS across major GC"
+                                 (cat "rc=" (str (at rr 0)) " " (at rr 1) (at rr 2)) fe2))
+                       (ra (sh/exec-cmd (list lbin "adopt") ""))
+                       (fe4 (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) "ADOPT-DRAIN-OK"))
+                                 "los_w2_adopt --lib pmap-vec LOS trim RSS & rt_w2p_sbin_grow ENOMEM slab-pool drain"
+                                 (cat "rc=" (str (at ra 0)) " " (at ra 1) (at ra 2)) fe3)))
+                  (run-lib-c-extra-probes lbin fe4)))
+               (no-skip
+                (error "startup_readfile_los_test: lib_reinit host needs cc under --no-skip / ALIEN_NO_SKIP=1"))
+               (t
+                (skip-or-fail "lib_reinit Pure Alien host" "cc not found" no-skip f10))))
            (f12 (run-los-wrfast dir qemu no-skip f11)))
-      (sh/rm-rf dir)
       (if (fx= f12 0)
         (progn (print "PASS: startup_readfile_los_test (0 failures)") 0)
         (progn (print (cat "FAIL: startup_readfile_los_test (" (str f12) " failures)")) 1)))))

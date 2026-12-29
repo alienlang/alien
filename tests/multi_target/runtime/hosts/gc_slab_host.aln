@@ -1,0 +1,152 @@
+;;; tests/multi_target/runtime/hosts/gc_slab_host.aln -- Pure Alien host driver for the
+;;; gc_los_nonmoving_test.aln --lib slab-teardown check: exercises the real compiled slab library shared object
+;;; (both gs: and --lib-tc=r15 flavors, via dlopen) with zero C code.
+;;;
+;;; Build (each flavor): build/alien --lib [-O2] [--lib-tc=r15] --file <lib> --out-obj <lib.o>, then
+;;;   cc -shared -fPIC <lib.o> -lpthread -lm -o <lib.so>; and build/alien --lib --lib-prefix h_ --strict-types
+;;;   -O2 --verify-ir --target x86-64-linux --file tests/multi_target/runtime/hosts/gc_slab_host.aln
+;;;   --out-obj host.o
+;;; Probe: cc -g -c tests/multi_target/fixtures/leaf_cabi/cs_x64.S -o probe.o
+;;; Link: cc host.o probe.o -Wl,--defsym=main=h_main -rdynamic -ldl -lpthread -lm -o host_slab;
+;;;   run host_slab <lib.so> (once per flavor).
+;;;
+;;; Every library call goes through the lh_call_n register probe (callee-saved rbx/rbp/r12-r15 patterns checked
+;;; on return, ud2 trap on any change). The driver calls ALL library exports (make_dead_fut, run_pmap,
+;;; slab_work) and the full lifecycle (alien_lib_init, alien_lib_thread_detach, alien_lib_shutdown) across 3
+;;; dlopen/dlsym/dlclose cycles, counting /proc/self/maps lines to prove zero VMA leaks (growth <= base+8),
+;;; preserving every assertion of the C harness it replaces. The worker thread starts at the h_slab_worker
+;;; export (a raw (i64)->i64 routine) with the slab_work address from the main thread, runs one combined step,
+;;; then the main thread naps so the runtime quiesces, exactly like the original C worker. Symbol handles stay
+;;; c-ptr end to end (converting one to int traps); only the async trap handler exits directly, and every FAIL
+;;; path returns the original C harness exit code through h_main so all output flushes.
+
+(extern-c c-call-n "lh_call_n" ((f c-ptr) (args c-ptr) (n i64)) -> i64)
+(extern-c c-open "lh_open" () -> i64)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+
+;; Unused probe argument words hold junk: unmapped as an address, ruinous as a size.
+(def- junk () -> i64 1073741832)
+
+;; Fill the 8 probe argument words at b with v.
+(def- fill8 ((b int) (v int) (i i64)) -> i64 !ffi
+  (if (fx>= i 8) 0 (progn (ffi-write-u64 b (fx* 8 i) v) (fill8 b v (fx+ i 1)))))
+
+;; Fresh junk-filled 8-word probe argument frame.
+(def- new-frame () -> int !ffi
+  (let ((b (ffi-alloc-buf 64))) (fill8 b (junk) 0) b))
+
+;; Address of name in the dlopened handle h, or 0 when missing.
+(def- xsym ((h c-ptr) (name str)) -> c-ptr !ffi (c-dlsym h name))
+
+;; Call a 0-argument entry through the register probe.
+(def- pcall0 ((f c-ptr)) -> int !ffi
+  (let* ((b (new-frame))
+         (r (c-call-n f b 8)))
+    (ffi-free-buf b 64)
+    r))
+
+;; Worker start routine (fresh pthread, no runtime state): arg carries the slab_work address resolved by the
+;; main thread after dlopen. One combined slab step through the probe; 0 on success.
+(def h-slab-worker ((arg int)) -> i64 !ffi
+  (let ((b (new-frame)))
+    (fill8 b (junk) 0)
+    (let ((r (c-call-n arg b 8)))
+      (ffi-free-buf b 64)
+      (if (= r 0) 0 1))))
+(export-c "h_slab_worker" h-slab-worker ((arg c-ptr)) -> i64 :on-error 1)
+
+;; The probe traps here when no call is still open (changed callee-saved state); otherwise the trap came from
+;; inside a library call. Async context: exit directly with distinct codes.
+(def- on-trap ((_sig i64)) -> i64 !ffi
+  (if (= (c-open) 0) (c-exit 1) (c-exit 2))
+  0)
+
+;; Lines in /proc/self/maps (VMA count), or 0 when unreadable.
+(def- count-maps () -> i64 (!ffi !fs-ro)
+  (let ((s (read-file "/proc/self/maps")))
+    (if (null s) 0 (count-nl s 0 0))))
+(def- count-nl ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) (fx+ acc 1) (count-nl s (fx+ i 1) (if (= (byte s i) 10) (fx+ acc 1) acc))))
+
+;; C string argument i (argv words are pointers, kept c-ptr end to end).
+(def- argv-str ((argv int) (i i64)) -> str !ffi
+  (let ((s (ffi-read-cstr (ffi-read-ptr argv (fx* 8 i)) 4096)))
+    (if (null s) "" s)))
+
+;; Run one worker thread on h_slab_worker with libfn as its argument; its return word must be 0.
+(def- run-worker ((worker c-ptr) (libfn c-ptr)) -> bool (!io !ffi)
+  (let ((th (ffi-alloc-buf 8))
+        (rv (ffi-alloc-buf 8)))
+    (ffi-write-u64 rv 0 1)
+    (cond
+      ((not (= (c-create th 0 worker libfn) 0))
+       (progn (ffi-free-buf th 8) (ffi-free-buf rv 8) nil))
+      ((not (= (c-join (ffi-read-u64 th 0) rv) 0))
+       (progn (ffi-free-buf th 8) (ffi-free-buf rv 8) nil))
+      (t
+       (let ((ok (= (ffi-read-u64 rv 0) 0)))
+         (ffi-free-buf th 8)
+         (ffi-free-buf rv 8)
+         ok)))))
+
+;; One dlopen cycle over lib at path with worker entry: (0 . maps) on success (maps is cycle 0's count for
+;; later bounds), (code . 0) with the original C harness code on failure. Base is cycle 0's maps count.
+(def- one-cycle ((path str) (worker c-ptr) (r i64) (base i64)) -> (pair i64 i64) (!io !ffi !fs-ro !try)
+  (let ((h (c-dlopen path 2)))
+    (if (= h 0)
+      (progn (print "FAIL gc_slab_host: dlopen") (cons 10 0))
+      (let ((f-init (xsym h "alien_lib_init"))
+            (f-shut (xsym h "alien_lib_shutdown"))
+            (f-det (xsym h "alien_lib_thread_detach"))
+            (f-mdf (xsym h "make_dead_fut"))
+            (f-rpm (xsym h "run_pmap"))
+            (f-sl (xsym h "slab_work")))
+        (cond
+          ((or (= f-init 0) (= f-shut 0) (= f-det 0) (= f-mdf 0) (= f-rpm 0) (= f-sl 0))
+           (progn (print "FAIL gc_slab_host: dlsym") (c-dlclose h) (cons 11 0)))
+          ((or (not (= (pcall0 f-init) 0)) (not (= (pcall0 f-rpm) 10)))
+           (progn (print "FAIL gc_slab_host: init/run") (c-dlclose h) (cons 12 0)))
+          ((or (not (run-worker worker f-sl)) (not (= (pcall0 f-mdf) 1)))
+           (progn (print "FAIL gc_slab_host: worker/main") (c-dlclose h) (cons 13 0)))
+          (t
+           (progn
+             (c-usleep 25000)
+             (pcall0 f-det)
+             (if (or (not (= (pcall0 f-shut) 0)) (not (= (c-dlclose h) 0)))
+               (progn (print "FAIL gc_slab_host: shutdown/dlclose") (cons 14 0))
+               (let ((m (count-maps)))
+                 (cond
+                   ((= r 0) (cons 0 m))
+                   ((fx> m (fx+ base 8))
+                    (progn (print "FAIL gc_slab_host: VMA growth") (cons 15 0)))
+                   (t (cons 0 base))))))))))))
+
+;; Cycles 0..2; prints LIB_SLAB_OK unless one fails (original C harness exit codes surface as-is).
+(def- cycles ((path str) (worker c-ptr) (r i64) (base i64)) -> i64 (!io !ffi !fs-ro !try)
+  (if (fx>= r 3)
+    (progn (print "LIB_SLAB_OK") 0)
+    (let ((nb (one-cycle path worker r base)))
+      (if (not (= (car nb) 0)) (car nb) (cycles path worker (fx+ r 1) (cdr nb))))))
+
+;; Linked as main; usage: host_slab <lib.so>. Signal handlers go up first so a probe trap exits with non-zero status.
+(def h-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((trap (ffi-callback on-trap ((sig i32)) -> i32)))
+    (c-signal 4 trap)
+    (c-signal 5 trap)
+    (if (fx< argc 2)
+      (progn (print "FAIL gc_slab_host: usage host_slab <lib.so>") 2)
+      (let ((worker (c-dlsym 0 "h_slab_worker")))
+        (if (= worker 0)
+          (progn (print "FAIL gc_slab_host: missing symbol h_slab_worker") 11)
+          (let ((r (xa-try (lambda () -> i64 (cycles (argv-str argv 1) worker 0 0)))))
+            (if (eq (at r 0) 'ok)
+              (at r 1)
+              (progn (print (cat "FAIL gc_slab_host: " (str (at r 1)))) 1))))))))
+(export-c "h_main" h-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

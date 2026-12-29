@@ -8,6 +8,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import runtime_host_helpers :as rh)
 (import mt_test_helpers :only (disasm-fn-slice hex-nib run-log-out-err tally-check))
 
 ;; Print a skipped optional-tool or host-FS check without incrementing pass or fail counts.
@@ -4450,146 +4451,6 @@
     "(export-c \"fstatat_swar_nul_code\" fstatat-swar-nul-code ((dfd i64) (which i64)) -> i64)\n"))
 
 ;; Minimal C host driver (part 1) installing a targeted SECCOMP_RET_TRAP filter for SYS_fstat on sentinel fd 777777.
-(def- fstat-carry-host-c-part1 () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <limits.h>\n"
-    "#include <linux/audit.h>\n"
-    "#include <linux/filter.h>\n"
-    "#include <linux/seccomp.h>\n"
-    "#include <signal.h>\n"
-    "#include <stddef.h>\n"
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <string.h>\n"
-    "#include <sys/prctl.h>\n"
-    "#include <sys/stat.h>\n"
-    "#include <sys/syscall.h>\n"
-    "#include <ucontext.h>\n"
-    "_Static_assert(offsetof(struct stat, st_dev) == 0, \"st_dev\");\n"
-    "_Static_assert(offsetof(struct stat, st_ino) == 8, \"st_ino\");\n"
-    "_Static_assert(offsetof(struct stat, st_mode) == 24, \"st_mode\");\n"
-    "_Static_assert(offsetof(struct stat, st_uid) == 28, \"st_uid\");\n"
-    "_Static_assert(offsetof(struct stat, st_size) == 48, \"st_size\");\n"
-    "_Static_assert(offsetof(struct stat, st_mtim.tv_sec) == 88, \"st_mtim.tv_sec\");\n"
-    "_Static_assert(offsetof(struct stat, st_mtim.tv_nsec) == 96, \"st_mtim.tv_nsec\");\n"
-    "int32_t alien_lib_init(void);\n"
-    "int32_t alien_lib_thread_detach(void);\n"
-    "int32_t alien_lib_shutdown(void);\n"
-    "const char *alien_last_error(void);\n"
-    "int64_t fstat_check_case(int64_t fd, const char *want);\n"
-    "int64_t fstatat_check_case(int64_t dfd, int64_t fl, const char *want);\n"
-    "int64_t fstat_arena_stress(int64_t fd, const char *want, int64_t n, int64_t acc);\n"
-    "int64_t fstatat_arena_stress(int64_t dfd, const char *want, int64_t n, int64_t acc);\n"
-    "int64_t fstat_err_code(int64_t fd);\n"
-    "int64_t fstatat_err_code(int64_t dfd, int64_t fl);\n"
-    "int64_t fstatat_swar_nul_code(int64_t dfd, int64_t which);\n"
-    "static volatile int64_t g_sec = 0, g_nsec = 0, g_rc = 0, g_last_fl = -1;\n"
-    "static volatile int g_eintr = 0, g_hits = 0;\n"
-    "static void on_sigsys(int sig, siginfo_t *info, void *uctx) {\n"
-    "  (void)sig;\n"
-    "  ucontext_t *uc = (ucontext_t *)uctx;\n"
-    "  g_hits++;\n"
-    "  if (g_eintr > 0) { g_eintr--; uc->uc_mcontext.gregs[REG_RAX] = -4; return; }\n"
-    "  if (g_rc != 0) { uc->uc_mcontext.gregs[REG_RAX] = g_rc; return; }\n"
-    "  uint8_t *sb;\n"
-    "  if (info->si_syscall == SYS_newfstatat) {\n"
-    "    sb = (uint8_t *)(uintptr_t)uc->uc_mcontext.gregs[REG_RDX];\n"
-    "    g_last_fl = uc->uc_mcontext.gregs[REG_R10];\n"
-    "  } else {\n"
-    "    sb = (uint8_t *)(uintptr_t)uc->uc_mcontext.gregs[REG_RSI];\n"
-    "  }\n"
-    "  memset(sb, 0, 144);\n"
-    "  uint64_t dev = 42, ino = 99999;\n"
-    "  uint32_t mode = 33188, uid = 1000;\n"
-    "  int64_t sz = 1234567890123LL, sec = g_sec, nsec = g_nsec;\n"
-    "  memcpy(sb + 0, &dev, 8); memcpy(sb + 8, &ino, 8);\n"
-    "  memcpy(sb + 24, &mode, 4); memcpy(sb + 28, &uid, 4);\n"
-    "  memcpy(sb + 48, &sz, 8); memcpy(sb + 88, &sec, 8); memcpy(sb + 96, &nsec, 8);\n"
-    "  uc->uc_mcontext.gregs[REG_RAX] = 0;\n"
-    "}\n"))
-
-;; Minimal C host driver (part 2) exercising all 22 extreme (sec, nsec) pairs, EINTR retry, -EIO, bounds, and arena.
-(def- fstat-carry-host-c-part2 () -> str
-  (cat
-    "typedef struct { int64_t sec; int64_t nsec; const char *want; } Case;\n"
-    "static const Case kCases[] = {\n"
-    "  {0, 0, \"0\"}, {-1, 999999999, \"-1\"}, {-1, 500000000, \"-500000000\"},\n"
-    "  {0, -1, \"-1\"}, {-1, -1, \"-1000000001\"},\n"
-    "  {9223372036LL, 854775807LL, \"9223372036854775807\"},\n"
-    "  {9223372036LL, 854775808LL, \"9223372036854775808\"},\n"
-    "  {-9223372037LL, 145224192LL, \"-9223372036854775808\"},\n"
-    "  {-9223372037LL, 145224191LL, \"-9223372036854775809\"},\n"
-    "  {18446744073LL, 709551615LL, \"18446744073709551615\"},\n"
-    "  {18446744073LL, 709551616LL, \"18446744073709551616\"},\n"
-    "  {18446744073LL, 709551617LL, \"18446744073709551617\"},\n"
-    "  {-18446744074LL, 290448383LL, \"-18446744073709551617\"},\n"
-    "  {-18446744074LL, 290448384LL, \"-18446744073709551616\"},\n"
-    "  {-18446744074LL, 290448385LL, \"-18446744073709551615\"},\n"
-    "  {-20211507185753197LL, 511LL, \"-20211507185753196999999489\"},\n"
-    "  {-20211507185753197LL, 512LL, \"-20211507185753196999999488\"},\n"
-    "  {-20211507185753197LL, 513LL, \"-20211507185753196999999487\"},\n"
-    "  {INT64_MAX, 0, \"9223372036854775807000000000\"},\n"
-    "  {INT64_MAX, 999999999LL, \"9223372036854775807999999999\"},\n"
-    "  {INT64_MIN, 0, \"-9223372036854775808000000000\"},\n"
-    "  {INT64_MIN, 999999999LL, \"-9223372036854775807000000001\"},\n"
-    "};\n"
-    "int main(void) {\n"
-    "  if (alien_lib_init() != 0) return 1;\n"
-    "  struct sigaction sa; memset(&sa, 0, sizeof(sa));\n"
-    "  sa.sa_sigaction = on_sigsys; sa.sa_flags = SA_SIGINFO;\n"
-    "  if (sigaction(SIGSYS, &sa, NULL) != 0) return 2;\n"
-    "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 3;\n"
-    "  struct sock_filter f[] = {\n"
-    "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),\n"
-    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 8),\n"
-    "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),\n"
-    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fstat, 1, 0),\n"
-    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_newfstatat, 0, 5),\n"
-    "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]) + 4),\n"
-    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),\n"
-    "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),\n"
-    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 777777, 0, 1),\n"
-    "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),\n"
-    "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
-    "  };\n"
-    "  struct sock_fprog prog = { (unsigned short)(sizeof(f) / sizeof(f[0])), f };\n"
-    "  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return 4;\n"
-    "  for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); i++) {\n"
-    "    g_sec = kCases[i].sec; g_nsec = kCases[i].nsec; g_rc = 0; g_eintr = 0; g_hits = 0;\n"
-    "    if (fstat_check_case(777777, kCases[i].want) != 1 || alien_last_error() != NULL || g_hits != 1) {\n"
-    "      fprintf(stderr, \"FAIL fstat case %zu\\n\", i); return 10 + (int)i;\n"
-    "    }\n"
-    "    g_hits = 0; g_last_fl = -1;\n"
-    "    int64_t fl = (int64_t)(i & 1);\n"
-    "    if (fstatat_check_case(777777, fl, kCases[i].want) != 1 || g_hits != 1 || g_last_fl != (fl ? 256 : 0)) {\n"
-    "      fprintf(stderr, \"FAIL fstatat case %zu\\n\", i); return 50 + (int)i;\n"
-    "    }\n"
-    "  }\n"
-    "  g_sec = -20211507185753197LL; g_nsec = 512LL; g_rc = 0; g_eintr = 2; g_hits = 0;\n"
-    "  if (fstat_check_case(777777, \"-20211507185753196999999488\") != 1 || g_hits != 3) return 40;\n"
-    "  g_eintr = 2; g_hits = 0; g_last_fl = -1;\n"
-    "  if (fstatat_check_case(777777, 1, \"-20211507185753196999999488\") != 1 || g_hits != 3 || g_last_fl != 256) return 45;\n"
-    "  g_rc = -5; g_eintr = 0; g_hits = 0;\n"
-    "  if (fstat_err_code(777777) != -5 || g_hits != 1) return 41;\n"
-    "  g_hits = 0;\n"
-    "  if (fstatat_err_code(777777, 0) != -5 || g_hits != 1) return 46;\n"
-    "  g_hits = 0;\n"
-    "  if (fstat_err_code(-1) != -9 || fstat_err_code(2147483648LL) != -9 || g_hits != 0) return 42;\n"
-    "  if (fstatat_err_code(-1, 0) != -9 || fstatat_err_code(2147483648LL, 0) != -9 || fstatat_err_code(777777, 2) != -22 || fstatat_err_code(777777, -1) != -22 || g_hits != 0) return 47;\n"
-    "  for (int64_t w = 0; w < 4; w++) {\n"
-    "    if (fstatat_swar_nul_code(777777, w) != -22 || g_hits != 0) return 49;\n"
-    "  }\n"
-    "  g_rc = 0; g_eintr = 0; g_hits = 0;\n"
-    "  if (fstat_arena_stress(777777, \"-20211507185753196999999488\", 200, 0) != 200 || g_hits != 200) return 43;\n"
-    "  g_hits = 0;\n"
-    "  if (fstatat_arena_stress(777777, \"-20211507185753196999999488\", 200, 0) != 200 || g_hits != 200) return 48;\n"
-    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 44;\n"
-    "  printf(\"RT_FSTAT_CARRY_LIVE_OK\\n\");\n"
-    "  return 0;\n"
-    "}\n"))
-
-;; Minimal --lib source calling ONLY fd-fstatat with ZERO other BigInt ops/literals (pins rt_w1n_fmt_big retention).
 (def- fstatat-min-big-lib-src () -> str
   (cat
     "(def- min-fstatat-mtime-len ((p str)) -> i64 (!fs-ro)\n"
@@ -4612,30 +4473,6 @@
     "(main)\n"))
 
 ;; Minimal C host driver verifying exact non-trapping decimal formatting of mtime_ns in --lib mode.
-(def- fstatat-min-big-host-c () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <string.h>\n"
-    "int32_t alien_lib_init(void);\n"
-    "int32_t alien_lib_thread_detach(void);\n"
-    "int32_t alien_lib_shutdown(void);\n"
-    "const char *alien_last_error(void);\n"
-    "int64_t min_fstatat_mtime_len(const char *p);\n"
-    "int64_t min_fstatat_mtime_eq(const char *p, const char *want);\n"
-    "int main(int argc, char **argv) {\n"
-    "  if (argc != 3) return 1;\n"
-    "  if (alien_lib_init() != 0) return 2;\n"
-    "  int64_t n = min_fstatat_mtime_len(argv[1]);\n"
-    "  if (alien_last_error() != NULL || n != (int64_t)strlen(argv[2])) return 3;\n"
-    "  int64_t eq = min_fstatat_mtime_eq(argv[1], argv[2]);\n"
-    "  if (alien_last_error() != NULL || eq != 1) return 4;\n"
-    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 5;\n"
-    "  printf(\"MIN_BIG_LIB_OK\\n\");\n"
-    "  return 0;\n"
-    "}\n"))
-
-;; Compute exact decimal mtime_ns string for an existing file via host `stat -c "%Y %y"`.
 (def- host-file-mtime-ns ((path str)) -> str (!io !exec)
   (let* ((r (run-log-out-err "stat mtime_ns" (list "stat" "-c" "%Y %y" path)))
          (out (s/trim (nth 1 r)))
@@ -4647,7 +4484,110 @@
 
 ;; Verify minimal fd-fstatat programs with ZERO other BigInt ops/literals format mtime_ns without trapping
 ;; across x86-64 --lib, x86-64 standalone (-O2/-Os), and AArch64 standalone (qemu-aarch64).
-(def- check-min-big-fstatat ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+;; Wave 128 C interop smokes (<=25 lines combined, 1 statement per line, 0 assertions).
+(def- w128-min-big-smoke-c () -> str
+  (cat "#include <stdint.h>\n"
+       "extern int alien_lib_init(void);\n"
+       "extern int64_t min_fstatat_mtime_eq(const char *p, const char *want);\n"
+       "extern int alien_lib_thread_detach(void);\n"
+       "extern int alien_lib_shutdown(void);\n"
+       "int main(int argc, char **argv) {\n"
+       "if (alien_lib_init() != 0) return 1;\n"
+       "if (argc < 3) return 1;\n"
+       "if (min_fstatat_mtime_eq(argv[1], argv[2]) != 1) return 1;\n"
+       "if (alien_lib_thread_detach() != 0) return 1;\n"
+       "if (alien_lib_shutdown() != 0) return 1;\n"
+       "return 0;\n"
+       "}\n"))
+(def- w128-carry-smoke-c () -> str
+  (cat "#include <stdint.h>\n"
+       "extern int alien_lib_init(void);\n"
+       "extern int64_t fstat_err_code(int64_t fd);\n"
+       "extern int alien_lib_thread_detach(void);\n"
+       "extern int alien_lib_shutdown(void);\n"
+       "int main(void) {\n"
+       "if (alien_lib_init() != 0) return 1;\n"
+       "if (fstat_err_code(-1) != -9) return 1;\n"
+       "if (alien_lib_thread_detach() != 0) return 1;\n"
+       "if (alien_lib_shutdown() != 0) return 1;\n"
+       "return 0;\n"
+       "}\n"))
+
+(def- w128-carry-asm-src () -> str
+  (cat
+       ".text\n"
+       ".globl carry_state\n"
+       ".bss\n"
+       ".p2align 3\n"
+       "carry_state:\n"
+       ".zero 64\n"
+       ".text\n"
+       ".globl carry_sigsys\n"
+       ".type carry_sigsys,@function\n"
+       "carry_sigsys:\n"
+       ".cfi_startproc\n"
+       "# rdi = sig (ignored), rsi = info, rdx = uctx. The kernel restores all\n"
+       "# registers except what we set through ucontext, so scratch is free.\n"
+       "# hits++ (state+48).\n"
+       "movq carry_state+48(%rip), %rax\n"
+       "incq %rax\n"
+       "movq %rax, carry_state+48(%rip)\n"
+       "# eintr = state+40; if > 0: dec, store, RAX = -4, return.\n"
+       "movq carry_state+40(%rip), %rax\n"
+       "testq %rax, %rax\n"
+       "jle 1f\n"
+       "decq %rax\n"
+       "movq %rax, carry_state+40(%rip)\n"
+       "movq $-4, 144(%rdx)\n"
+       "ret\n"
+       "1:\n"
+       "# rc = state+32; if != 0: RAX = rc, return.\n"
+       "movq carry_state+32(%rip), %rax\n"
+       "testq %rax, %rax\n"
+       "jne 2f\n"
+       "# syscall nr = *(u32*)(rsi+24); if == 262 (newfstatat): sb = *(rdx+136),\n"
+       "# last_fl = *(rdx+56) -> state+56; else sb = *(rdx+112).\n"
+       "cmpl $262, 24(%rsi)\n"
+       "jne 3f\n"
+       "movq 136(%rdx), %r10\n"
+       "movq 56(%rdx), %rax\n"
+       "movq %rax, carry_state+56(%rip)\n"
+       "jmp 4f\n"
+       "3:\n"
+       "movq 112(%rdx), %r10\n"
+       "4:\n"
+       "# memset(sb, 0, 144) with rep stosb (no call: async-signal-safe).\n"
+       "movq %r10, %rdi\n"
+       "xorl %eax, %eax\n"
+       "movl $144, %ecx\n"
+       "rep stosb\n"
+       "# Fill the stat fields (dev, ino, mode, uid, size, sec, nsec).\n"
+       "movabsq $42, %rax\n"
+       "movq %rax, (%r10)\n"
+       "movabsq $99999, %rax\n"
+       "movq %rax, 8(%r10)\n"
+       "movl $33188, 24(%r10)\n"
+       "movl $1000, 28(%r10)\n"
+       "movabsq $1234567890123, %rax\n"
+       "movq %rax, 48(%r10)\n"
+       "movl carry_state+8(%rip), %eax\n"
+       "movl %eax, 88(%r10)\n"
+       "movl carry_state(%rip), %eax\n"
+       "movl %eax, 92(%r10)\n"
+       "movl carry_state+24(%rip), %eax\n"
+       "movl %eax, 96(%r10)\n"
+       "movl carry_state+16(%rip), %eax\n"
+       "movl %eax, 100(%r10)\n"
+       "movq $0, 144(%rdx)\n"
+       "ret\n"
+       "2:\n"
+       "movq %rax, 144(%rdx)\n"
+       "ret\n"
+       ".cfi_endproc\n"
+       ".section .note.GNU-stack,\"\",%progbits\n"
+       "\n"))
+
+(def- check-min-big-fstatat ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (let* ((pf (cat td "/min_big_probe.dat"))
          (_wf (write-file pf "big-fmt-probe"))
          (_th (sys-exec (list "touch" "-d" "@1700000000.123456789" pf) ""))
@@ -4672,43 +4612,88 @@
                (tally-check s1 "minimal fd-fstatat zero-BigInt-literal standalone AArch64 mtime_ns fmt"
                  (and (fx> (len want) 0) (fx= (nth 0 ca) 0)
                       (pfd-run-has "run min-big a64" (list qemu eba "--" pf) want-out)))))
-         (cc (or (sh/which "cc") (sh/which "clang") (sh/which "gcc"))))
-    (if (null cc)
-      (pfd-skip s2 "minimal fd-fstatat zero-BigInt-literal --lib mtime_ns fmt" "C compiler not found")
+         (cc (rh/checked-cc)))
+    (if (fx= (len cc) 0)
+      (if (rh/strict?)
+        (error "posix min-big --lib: cc required under --no-skip / ALIEN_NO_SKIP=1")
+        (pfd-skip s2 "minimal fd-fstatat zero-BigInt-literal --lib mtime_ns fmt" "C compiler not found"))
       (let* ((lsrc (cat td "/pfd_min_big_lib.aln"))
              (lobj (cat td "/pfd_min_big_lib.o"))
-             (csrc (cat td "/pfd_min_big_host.c"))
-             (lbin (cat td "/pfd_min_big_host"))
+             (hsrc "tests/multi_target/runtime/hosts/posix_min_big_host.aln")
+             (hobj (cat td "/pfd_min_big_host.o"))
+             (probes "tests/multi_target/fixtures/leaf_cabi/cs_x64.S")
+             (probeo (cat td "/pfd_min_big_probe.o"))
+             (csrc (cat td "/pfd_min_big_smoke.c"))
+             (sbin (cat td "/pfd_min_big_smoke"))
+             (hbin (cat td "/pfd_min_big_phost"))
              (_wl (write-file lsrc (fstatat-min-big-lib-src)))
-             (_wc (write-file csrc (fstatat-min-big-host-c)))
+             (_wc (write-file csrc (w128-min-big-smoke-c)))
+             (_ih (print (cat "  " (rh/cc-line cc) " min-big Pure Alien host")))
              (r1 (run-log-out-err "compile min-big --lib"
                    (list alien "--target" "x86-64-linux" "--lib" "-O2" "--verify-ir" "--file" lsrc "--out-obj" lobj)))
-             (r2 (if (fx= (nth 0 r1) 0)
-                   (run-log-out-err "link min-big host" (list cc "-O2" "-Wall" "-Wextra" "-o" lbin csrc lobj "-lm" "-pthread"))
+             (rh (if (fx= (nth 0 r1) 0)
+                   (run-log-out-err "compile min-big Pure Alien host"
+                     (list alien "--target" "x86-64-linux" "--lib" "--lib-prefix" "h_" "-O2" "--verify-ir" "--file" hsrc "--out-obj" hobj))
                    r1))
-             (ok-lib (and (fx> (len want) 0) (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0)
-                          (pfd-run-has "run min-big host" (list lbin pf want) "MIN_BIG_LIB_OK"))))
+             (rp (if (fx= (nth 0 rh) 0)
+                   (run-log-out-err "assemble canary probe" (append cc (list "-g" "-c" probes "-o" probeo)))
+                   rh))
+             (r2 (if (fx= (nth 0 rp) 0)
+                   (run-log-out-err "link min-big smoke" (append cc (list "-O2" "-Wall" "-Wextra" "-o" sbin csrc lobj "-lm" "-pthread")))
+                   rp))
+             (r3 (if (fx= (nth 0 r2) 0)
+                   (run-log-out-err "link min-big Pure Alien host"
+                     (append cc (list hobj probeo lobj "-Wl,--defsym=main=h_main" "-o" hbin "-rdynamic" "-ldl" "-lm" "-pthread")))
+                   r2))
+             (ok-lib (and (fx> (len want) 0) (fx= (nth 0 r3) 0)
+                          (pfd-run-has "run min-big C smoke" (list sbin pf want) "")
+                          (pfd-run-has "run min-big host" (list hbin pf want) "MIN_BIG_LIB_OK"))))
         (tally-check s2 "minimal fd-fstatat zero-BigInt-literal --lib mtime_ns fmt (rt_w1n_fmt_big retained)" ok-lib)))))
 
 ;; Compile and run the seccomp-backed harness exercising the ACTUAL emitted rt_b_fd_fstat 128-bit carry code.
-(def- check-rt-fstat-carry-live ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (let ((cc (or (sh/which "cc") (sh/which "clang") (sh/which "gcc"))))
-    (if (null cc)
-      (pfd-skip st "actual emitted rt_b_fd_fstat 128-bit carry (seccomp live)" "C compiler not found")
+(def- check-rt-fstat-carry-live ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let ((cc (rh/checked-cc)))
+    (if (fx= (len cc) 0)
+      (if (rh/strict?)
+        (error "posix fstat-carry --lib: cc required under --no-skip / ALIEN_NO_SKIP=1")
+        (pfd-skip st "actual emitted rt_b_fd_fstat 128-bit carry (seccomp live)" "C compiler not found"))
       (let* ((lsrc (cat td "/pfd_fstat_carry.aln"))
              (lobj (cat td "/pfd_fstat_carry.o"))
-             (csrc (cat td "/pfd_fstat_carry_host.c"))
-             (bin (cat td "/pfd_fstat_carry_host"))
+             (hsrc "tests/multi_target/runtime/hosts/posix_carry_host.aln")
+             (hobj (cat td "/pfd_fstat_carry_host.o"))
+             (asrc (cat td "/pfd_fstat_carry_asm.s"))
+             (aobj (cat td "/pfd_fstat_carry_asm.o"))
+             (probes "tests/multi_target/fixtures/leaf_cabi/cs_x64.S")
+             (probeo (cat td "/pfd_fstat_carry_probe.o"))
+             (csrc (cat td "/pfd_fstat_carry_smoke.c"))
+             (sbin (cat td "/pfd_fstat_carry_smoke"))
+             (hbin (cat td "/pfd_fstat_carry_phost"))
              (_wl (write-file lsrc (fstat-carry-lib-src)))
-             (_wc (write-file csrc (cat (fstat-carry-host-c-part1) (fstat-carry-host-c-part2))))
+             (_wa (write-file asrc (w128-carry-asm-src)))
+             (_wc (write-file csrc (w128-carry-smoke-c)))
+             (_ih (print (cat "  " (rh/cc-line cc) " fstat-carry Pure Alien host")))
              (r1 (run-log-out-err "compile fstat-carry --lib"
                    (list alien "--target" "x86-64-linux" "--lib" "-O2" "--verify-ir" "--file" lsrc "--out-obj" lobj)))
-             (r2 (if (fx= (nth 0 r1) 0)
-                   (run-log-out-err "link fstat-carry host"
-                     (list cc "-O2" "-Wall" "-Wextra" "-o" bin csrc lobj "-lm" "-pthread"))
+             (rh (if (fx= (nth 0 r1) 0)
+                   (run-log-out-err "compile fstat-carry Pure Alien host"
+                     (list alien "--target" "x86-64-linux" "--lib" "--lib-prefix" "h_" "-O2" "--verify-ir" "--file" hsrc "--out-obj" hobj))
                    r1))
-             (ok (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0)
-                      (pfd-run-has "run fstat-carry host" (list bin) "RT_FSTAT_CARRY_LIVE_OK"))))
+             (ra (if (fx= (nth 0 rh) 0)
+                   (run-log-out-err "assemble carry state/handler" (append cc (list "-c" asrc "-o" aobj)))
+                   rh))
+             (rp (if (fx= (nth 0 ra) 0)
+                   (run-log-out-err "assemble canary probe" (append cc (list "-g" "-c" probes "-o" probeo)))
+                   ra))
+             (r2 (if (fx= (nth 0 rp) 0)
+                   (run-log-out-err "link fstat-carry smoke" (append cc (list "-O2" "-Wall" "-Wextra" "-o" sbin csrc lobj "-lm" "-pthread")))
+                   rp))
+             (r3 (if (fx= (nth 0 r2) 0)
+                   (run-log-out-err "link fstat-carry Pure Alien host"
+                     (append cc (list hobj probeo aobj lobj "-Wl,--defsym=main=h_main" "-o" hbin "-rdynamic" "-ldl" "-lm" "-pthread")))
+                   r2))
+             (ok (and (fx= (nth 0 r3) 0)
+                      (pfd-run-has "run fstat-carry C smoke" (list sbin) "")
+                      (pfd-run-has "run fstat-carry host" (list hbin) "RT_FSTAT_CARRY_LIVE_OK"))))
         (tally-check st "actual emitted rt_b_fd_fstat/rt_b_fd_fstatat 128-bit carry (22 extreme sec/nsec + EINTR + EIO + arena)" ok)))))
 
 ;; Check that compiling `src` for `wasm32-wasi` fails closed with `want`.

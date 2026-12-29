@@ -1,0 +1,305 @@
+;;; tests/multi_target/runtime/hosts/rt_buf_host.aln -- Pure Alien host driver for the
+;;; rt_buf_simd_fastpath_test.aln --lib guard-page + overlap check: exercises the real compiled buffer library
+;;; object (both --lib-tc=gs and --lib-tc=r15 flavors) with zero C code.
+;;;
+;;; Build (each flavor): build/alien --lib -O2 --lib-tc=<gs|r15> --target x86-64-linux --file <lib> --out-obj
+;;;   <lib.o>, and build/alien --lib --lib-prefix h_ --strict-types -O2 --verify-ir --target x86-64-linux
+;;;   --file tests/multi_target/runtime/hosts/rt_buf_host.aln --out-obj host.o
+;;; Probe: cc -g -c tests/multi_target/fixtures/leaf_cabi/cs_x64.S -o probe.o
+;;; Link (each flavor): cc host.o probe.o <lib.o> -Wl,--defsym=main=h_main -rdynamic -ldl -lm -pthread -o exe
+;;;
+;;; Every library call goes through the lh_call_n register probe (callee-saved rbx/rbp/r12-r15 patterns checked
+;;; on return, ud2 trap on any change). The driver calls ALL library exports (rf_memset, rf_memcpy, rf_find,
+;;; rf_read_str_crc, rf_read_bytes_crc, rf_cbytes_crc, rf_cbytes_eq, rf_read_str_out, rf_i32_sum, rf_mb_copy_self,
+;;; rf_mb_copy_bytes) bracketed by the full lifecycle (alien_lib_init, alien_lib_thread_detach,
+;;; alien_lib_shutdown), preserving every assertion of the C harness it replaces: mmap/mprotect guard pages,
+;;; byte parity over 30 lengths, find/find-from-half/guard-before-start, triple CRC agreement, c-bytes equality,
+;;; str-out roundtrip, i32 sums on 4-aligned lengths, both overlap directions over 13 gaps x 11 counts, and the
+;;; 17/4096 disjoint copy. Pointer-carrying (c-ptr) and fat (c-bytes, c-mut-bytes) arguments travel as raw words
+;;; (base, len), exactly like the retired C caller. Only the async trap handler exits directly; every FAIL path
+;;; returns nonzero through h_main so all output flushes.
+
+(extern-c c-call-n "lh_call_n" ((f c-ptr) (args c-ptr) (n i64)) -> i64)
+(extern-c c-open "lh_open" () -> i64)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-map "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-unmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-protect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-pagesize "getpagesize" () -> i64)
+
+;; Unused probe argument words hold junk: unmapped as an address, ruinous as a size.
+(def- junk () -> i64 1073741832)
+
+;; Fill the 8 probe argument words at b with v.
+(def- fill8 ((b int) (v int) (i i64)) -> i64 !ffi
+  (if (fx>= i 8) 0 (progn (ffi-write-u64 b (fx* 8 i) v) (fill8 b v (fx+ i 1)))))
+
+;; Address of a linked symbol, or a loud named error (dlsym needs -rdynamic at link time).
+(def- sym ((name str)) -> int (!io !ffi !try)
+  (let ((a (c-dlsym 0 name)))
+    (if (= a 0) (error (cat "FAIL rt_buf_host: missing symbol " name)) a)))
+
+;; Call entries with 0..5 words through the probe.
+(def- pcall ((f int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (n i64)) -> int !ffi
+  (let ((b (ffi-alloc-buf 64)))
+    (fill8 b (junk) 0)
+    (if (fx> n 0) (ffi-write-u64 b 0 a0) 0)
+    (if (fx> n 1) (ffi-write-u64 b 8 a1) 0)
+    (if (fx> n 2) (ffi-write-u64 b 16 a2) 0)
+    (if (fx> n 3) (ffi-write-u64 b 24 a3) 0)
+    (if (fx> n 4) (ffi-write-u64 b 32 a4) 0)
+    (if (fx> n 5) (ffi-write-u64 b 40 a5) 0)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+(def- pcall0 ((f int)) -> int !ffi (pcall f 0 0 0 0 0 0 0))
+(def- pcall1 ((f int) (a0 int)) -> int !ffi (pcall f a0 0 0 0 0 0 1))
+(def- pcall2 ((f int) (a0 int) (a1 int)) -> int !ffi (pcall f a0 a1 0 0 0 0 2))
+(def- pcall3 ((f int) (a0 int) (a1 int) (a2 int)) -> int !ffi (pcall f a0 a1 a2 0 0 0 3))
+(def- pcall4 ((f int) (a0 int) (a1 int) (a2 int) (a3 int)) -> int !ffi (pcall f a0 a1 a2 a3 0 0 4))
+(def- pcall5 ((f int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int)) -> int !ffi
+  (pcall f a0 a1 a2 a3 a4 0 5))
+
+;; The probe traps here when no call is still open (changed callee-saved state); otherwise the trap came from
+;; inside a library call. Async context: exit directly with distinct codes.
+(def- on-trap ((_sig i64)) -> i64 !ffi
+  (if (= (c-open) 0) (c-exit 1) (c-exit 2))
+  0)
+
+;; Fill n bytes at p with byte v; compare n bytes (0 when equal); copy n bytes.
+(def- fill-b ((p int) (v i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 p i v) (fill-b p v n (fx+ i 1)))))
+(def- cmp-b ((p int) (q int) (n i64) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) 0)
+    ((= (ffi-read-u8 p i) (ffi-read-u8 q i)) (cmp-b p q n (fx+ i 1)))
+    (t 1)))
+(def- pattern-b ((p int) (mult i64) (seed i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-u8 p i (fxand (fx+ (fx* i mult) seed) 255)) (pattern-b p mult seed n (fx+ i 1)))))
+(def- alpha-b ((p int) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-u8 p i (fx+ 97 (fxmod i 26))) (alpha-b p n (fx+ i 1)))))
+
+;; Guarded region: 3 pages with the outer two PROT_NONE; returns the middle page base (freed via base-2*pg).
+(def- guarded ((pg i64)) -> int !ffi
+  (let ((m (c-map 0 (u64 (fx* 3 pg)) 3 34 -1 0)))
+    (cond
+      ((= (u64 m) 18446744073709551615) 0)
+      ((or (not (= (c-protect m (u64 pg) 0) 0))
+           (not (= (c-protect (u64+ (u64 m) (u64 (fx* 2 pg))) (u64 pg) 0) 0)))
+       0)
+      (t (u64+ (u64 m) (u64 pg))))))
+
+;; All 30 lengths; g1/g2 are guarded middles with page size pg.
+(def- lens-loop ((fns int) (g1 int) (g2 int) (pg i64) (ks (list i64))) -> i64 (!io !ffi)
+  (if (null ks)
+    0
+    (let ((n (car ks)))
+      (cond
+        ((fx> n pg) (lens-loop fns g1 g2 pg (cdr ks)))
+        ((not (= (one-len fns g1 g2 pg n) 0)) 1)
+        (t (lens-loop fns g1 g2 pg (cdr ks)))))))
+
+;; One length n: memset/memcpy/find/find-half/guard-before/crc/eq/out/i32sum. The memset result is
+;; checked in place first, and then the source gets the changing 'a'+(i%26) pattern the base harness
+;; used, with the destination preset to a sentinel no pattern byte equals. A constant source left
+;; over from the previous copy can't tell a short copy from a correct one, so both copies below
+;; start from a destination that would still be showing the sentinel wherever they stopped early.
+(def- one-len ((fns int) (g1 int) (g2 int) (pg i64) (n i64)) -> i64 (!io !ffi)
+  (let ((f-set (ffi-read-u64 fns 0))
+        (f-cpy (ffi-read-u64 fns 8))
+        (f-find (ffi-read-u64 fns 16))
+        (f-scrc (ffi-read-u64 fns 24))
+        (f-bcrc (ffi-read-u64 fns 32))
+        (f-ccrc (ffi-read-u64 fns 40))
+        (f-ceq (ffi-read-u64 fns 48))
+        (f-out (ffi-read-u64 fns 56))
+        (f-sum (ffi-read-u64 fns 64))
+        (s (u64+ (u64 g1) (u64 (fx- pg n))))
+        (d (u64+ (u64 g2) (u64 (fx- pg n)))))
+    (cond
+      ((or (not (= (pcall3 f-set s 65 n) n)) (not (= (cmp-region s 65 n) 0))) 10)
+      ((not (= (copy-case f-cpy s d n) 0)) 11)
+      ((not (= (pcall4 f-find s 0 n 90) -1)) 13)
+      ((and (fx> n 0) (not (= (find-tail f-find s g1 pg n) 0))) 14)
+      ((and (fx> n 0) (fx<= n 256) (not (= (find-lo f-find g1 pg n) 0))) 16)
+      ((not (= (crc-trip f-scrc f-bcrc f-ccrc s n) 0)) 18)
+      ((not (= (pcall4 f-ceq s n s n) 1)) 19)
+      ((not (= (out-case f-out s d n) 0)) 21)
+      ((and (fx>= n 4) (= (fxmod n 4) 0) (not (= (i32-case f-sum s n) 0))) 20)
+      (t 0))))
+
+;; Pattern the source, sentinel-fill the destination, copy, and demand an exact match.
+(def- copy-case ((f-cpy int) (s int) (d int) (n i64)) -> i64 !ffi
+  (progn
+    (alpha-b s n 0)
+    (fill-b d 165 n 0)
+    (if (or (not (= (pcall3 f-cpy d s n) n)) (not (= (cmp-b d s n 0) 0))) 1 0)))
+
+;; Read the source back out into a sentinel-filled destination and demand an exact match.
+(def- out-case ((f-out int) (s int) (d int) (n i64)) -> i64 !ffi
+  (progn
+    (fill-b d 165 n 0)
+    (if (or (not (= (pcall3 f-out s n d) n))
+            (and (fx> n 0) (not (= (cmp-b d s n 0) 0))))
+      1
+      0)))
+
+;; d[0..n) must all equal byte v.
+(def- cmp-region ((d int) (v i64) (n i64)) -> i64 !ffi (cmp-region-from d v n 0))
+(def- cmp-region-from ((d int) (v i64) (n i64) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) 0)
+    ((= (ffi-read-u8 d i) v) (cmp-region-from d v n (fx+ i 1)))
+    (t 1)))
+
+;; Find must miss 0x5A in the pattern, then find it once the last byte becomes 0x5A, from 0 and from
+;; half. The original pattern byte goes back afterwards, because the CRC and copy-out checks that
+;; follow still expect the whole pattern.
+(def- find-tail ((f-find int) (s int) (g1 int) (pg i64) (n i64)) -> i64 !ffi
+  (if (not (= (pcall4 f-find s 0 n 90) -1))
+    1
+    (progn
+      (ffi-write-u8 s (fx- n 1) 90)
+      (let ((ok (and (= (pcall4 f-find s 0 n 90) (fx- n 1))
+                     (= (pcall4 f-find s (fxshr n 1) n 90) (fx- n 1)))))
+        (ffi-write-u8 s (fx- n 1) (fx+ 97 (fxmod (fx- n 1) 26)))
+        (if ok 0 1)))))
+
+;; Find over [16,16+n) from base g1-16 with the guard page immediately before (n <= 256).
+(def- find-lo ((f-find int) (g1 int) (pg i64) (n i64)) -> i64 !ffi
+  (let ((lo (u64+ (u64 g1) (u64 -16))))
+    (fill-b g1 66 n 0)
+    (if (not (= (pcall4 f-find lo 16 (fx+ 16 n) 90) -1))
+      1
+      (progn
+        (ffi-write-u8 g1 (fx- n 1) 90)
+        (if (not (= (pcall4 f-find lo 16 (fx+ 16 n) 90) (fx+ 16 (fx- n 1)))) 1 0)))))
+
+;; Triple CRC agreement: str, bytes, and c-bytes paths must agree.
+(def- crc-trip ((f-scrc int) (f-bcrc int) (f-ccrc int) (s int) (n i64)) -> i64 !ffi
+  (let ((c1 (pcall2 f-scrc s n)) (c2 (pcall2 f-bcrc s n)) (c3 (pcall2 f-ccrc s n)))
+    (if (and (= c1 c2) (= c1 c3)) 0 1)))
+
+;; i32 sum over n/4 words of i*31-500; compares against the direct sum.
+(def- i32-case ((f-sum int) (s int) (n i64)) -> i64 !ffi
+  (let ((m (fxshr n 2)))
+    (i32-fill s m 0 0)
+    (if (= (pcall2 f-sum s m) (i32-want m 0 0)) 0 1)))
+(def- i32-fill ((s int) (m i64) (i i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i m)
+    acc
+    (progn (ffi-write-i32 s (fx* 4 i) (fx- (fx* i 31) 500)) (i32-fill s m (fx+ i 1) acc))))
+(def- i32-want ((m i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i m) acc (i32-want m (fx+ i 1) (fx+ acc (fx- (fx* i 31) 500)))))
+
+;; Overlap matrix: both directions over 13 gaps x 11 counts against a host memmove model.
+(def- overlap-loop ((f-self int) (mb int) (rf int) (gs (list i64)) (cs (list i64)) (gi i64)) -> i64 !ffi
+  (cond
+    ((null gs) 0)
+    ((not (= (overlap-cnts f-self mb rf (car gs) cs 0 gi) 0)) 1)
+    (t (overlap-loop f-self mb rf (cdr gs) cs (fx+ gi 1)))))
+(def- overlap-cnts ((f-self int) (mb int) (rf int) (gap i64) (cs (list i64)) (ci i64) (gi i64)) -> i64 !ffi
+  (if (null cs)
+    0
+    (let ((cnt (car cs)))
+      (if (or (not (= (overlap-one f-self mb rf gap cnt 0 gi ci) 0))
+              (not (= (overlap-one f-self mb rf gap cnt 1 gi ci) 0)))
+        1
+        (overlap-cnts f-self mb rf gap (cdr cs) (fx+ ci 1) gi)))))
+(def- overlap-one ((f-self int) (mb int) (rf int) (gap i64) (cnt i64) (dir i64) (gi i64) (ci i64)) -> i64 !ffi
+  (progn
+    (pattern-b mb (if (= dir 0) 29 31) (fx+ (fx* gi (if (= dir 0) 7 11)) ci) 4608 0)
+    (pattern-b rf (if (= dir 0) 29 31) (fx+ (fx* gi (if (= dir 0) 7 11)) ci) 4608 0)
+    (if (= dir 0)
+      ;; memmove(ref, ref+gap, cnt); copy_self(mb, 4608, 0, gap, cnt)
+      (progn
+        (copy-fwd rf (u64+ (u64 rf) (u64 gap)) cnt 0)
+        (if (not (= (pcall5 f-self mb 4608 0 gap cnt) 4608)) 30 (cmp-b mb rf 4608 0)))
+      (progn
+        (copy-bwd (u64+ (u64 rf) (u64 gap)) rf (fx- cnt 1))
+        (if (not (= (pcall5 f-self mb 4608 gap 0 cnt) 4608)) 31 (cmp-b mb rf 4608 0))))))
+(def- copy-fwd ((d int) (s int) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 d i (ffi-read-u8 s i)) (copy-fwd d s n (fx+ i 1)))))
+(def- copy-bwd ((d int) (s int) (i i64)) -> i64 !ffi
+  (if (fx< i 0) 0 (progn (ffi-write-u8 d i (ffi-read-u8 s i)) (copy-bwd d s (fx- i 1)))))
+
+;; Disjoint 17/4096 copy against the reference pattern.
+(def- src-pattern ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 4096)
+    0
+    (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 53) 9) 255)) (src-pattern p (fx+ i 1)))))
+
+(def- disjoint-case ((f-bytes int) (mb int) (rf int)) -> i64 !ffi
+  (let ((src (ffi-alloc-buf 4096)))
+    (fill-b mb 204 4608 0)
+    (fill-b rf 204 4608 0)
+    (src-pattern src 0)
+    (copy-fwd (u64+ (u64 rf) (u64 17)) src 4096 0)
+    (if (not (= (pcall5 f-bytes mb 4608 17 src 4096) 4096))
+      (progn (ffi-free-buf src 4096) 32)
+      (let ((r (cmp-b mb rf 4608 0))) (ffi-free-buf src 4096) r))))
+
+;; Full check sequence; fns is a 10-word table of export addresses (order the writes below set).
+(def- drive () -> i64 (!io !ffi !try)
+  (let ((f-init (sym "alien_lib_init"))
+        (f-detach (sym "alien_lib_thread_detach"))
+        (f-shut (sym "alien_lib_shutdown"))
+        (fns (ffi-alloc-buf 80)))
+    (ffi-write-u64 fns 0 (sym "rf_memset"))
+    (ffi-write-u64 fns 8 (sym "rf_memcpy"))
+    (ffi-write-u64 fns 16 (sym "rf_find"))
+    (ffi-write-u64 fns 24 (sym "rf_read_str_crc"))
+    (ffi-write-u64 fns 32 (sym "rf_read_bytes_crc"))
+    (ffi-write-u64 fns 40 (sym "rf_cbytes_crc"))
+    (ffi-write-u64 fns 48 (sym "rf_cbytes_eq"))
+    (ffi-write-u64 fns 56 (sym "rf_read_str_out"))
+    (ffi-write-u64 fns 64 (sym "rf_i32_sum"))
+    (ffi-write-u64 fns 72 (sym "rf_mb_copy_self"))
+    (if (not (= (pcall0 f-init) 0))
+      (progn (print "FAIL rt_buf_host: init") (ffi-free-buf fns 80) 2)
+      (let ((pg (c-pagesize)))
+        (if (not (> pg 0))
+          (progn (print "FAIL rt_buf_host: pagesize") (ffi-free-buf fns 80) 3)
+          (let ((g1 (guarded pg)) (g2 (guarded pg)))
+            (if (or (= g1 0) (= g2 0))
+              (progn (print "FAIL rt_buf_host: guard pages") (ffi-free-buf fns 80) 3)
+              (let ((lr (lens-loop fns g1 g2 pg
+                           (list 0 1 2 3 4 7 8 15 16 17 31 32 33 63 64 65 96 127 128 129 144 145
+                                 159 160 256 512 2047 2048 2049 4096))))
+                (c-unmap (u64+ (u64 g1) (u64 (fx- 0 pg))) (u64 (fx* 3 pg)))
+                (c-unmap (u64+ (u64 g2) (u64 (fx- 0 pg))) (u64 (fx* 3 pg)))
+                (if (not (= lr 0))
+                  (progn (print (cat "FAIL rt_buf_host: lens rc=" (str lr))) (ffi-free-buf fns 80) 10)
+                  (let ((mb (ffi-alloc-buf 4608)) (rf (ffi-alloc-buf 4608)))
+                    (if (not (= (overlap-loop (ffi-read-u64 fns 72) mb rf
+                                              (list 1 2 7 8 15 16 31 32 63 64 127 128 256)
+                                              (list 1 7 16 33 64 65 128 192 256 512 4096)
+                                              0)
+                                    0))
+                      (progn (print "FAIL rt_buf_host: overlap")
+                             (ffi-free-buf mb 4608) (ffi-free-buf rf 4608) (ffi-free-buf fns 80) 30)
+                      (let ((f-bytes (sym "rf_mb_copy_bytes")))
+                        (if (not (= (disjoint-case f-bytes mb rf) 0))
+                          (progn (print "FAIL rt_buf_host: disjoint")
+                                 (ffi-free-buf mb 4608) (ffi-free-buf rf 4608) (ffi-free-buf fns 80) 32)
+                          (progn
+                            (ffi-free-buf mb 4608)
+                            (ffi-free-buf rf 4608)
+                            (if (or (not (= (pcall0 f-detach) 0)) (not (= (pcall0 f-shut) 0)))
+                              (progn (print "FAIL rt_buf_host: teardown") (ffi-free-buf fns 80) 4)
+                              (progn (print "OK_C_HOST") (ffi-free-buf fns 80) 0))))))))))))))))
+
+;; Linked as main; signal handlers go up first so a probe trap exits with non-zero status instead of dumping core.
+(def h-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((trap (ffi-callback on-trap ((sig i32)) -> i32)))
+    (c-signal 4 trap)
+    (c-signal 5 trap)
+    (let ((r (xa-try (lambda () -> i64 (drive)))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (progn (print (cat "FAIL rt_buf_host: " (str (at r 1)))) 1)))))
+(export-c "h_main" h-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

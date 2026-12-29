@@ -1,0 +1,120 @@
+;;; tests/multi_target/runtime/hosts/posix_min_big_host.aln -- Pure Alien host driver for the
+;;; posix_fd_dir_test.aln minimal mtime_ns --lib check: exercises the real compiled min-big library object with
+;;; zero C code.
+;;;
+;;; Build: build/alien --target x86-64-linux --lib -O2 --verify-ir --file <lib> --out-obj lobj, and build/alien
+;;;   --lib --lib-prefix h_ --strict-types -O2 --verify-ir --target x86-64-linux
+;;;   --file tests/multi_target/runtime/hosts/posix_min_big_host.aln --out-obj host.o
+;;; Probe: cc -g -c tests/multi_target/fixtures/leaf_cabi/cs_x64.S -o probe.o
+;;; Link: cc host.o probe.o lobj -Wl,--defsym=main=h_main -rdynamic -ldl -lm -pthread -o min_big_host;
+;;;   run min_big_host <path> <want-decimal>.
+;;;
+;;; Every library call goes through the lh_call_n register probe (callee-saved rbx/rbp/r12-r15 patterns checked
+;;; on return, ud2 trap on any change). The driver calls ALL library exports (min_fstatat_mtime_len,
+;;; min_fstatat_mtime_eq) bracketed by the full lifecycle (alien_lib_init, alien_lib_thread_detach,
+;;; alien_lib_shutdown), preserving every assertion of the C harness it replaces: no sticky error, exact
+;;; decimal length, and equality. Only the async trap handler exits directly; every FAIL path returns the
+;;; original C harness exit code through h_main so all output flushes.
+
+(extern-c c-call-n "lh_call_n" ((f c-ptr) (args c-ptr) (n i64)) -> i64)
+(extern-c c-open "lh_open" () -> i64)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-last-err "alien_last_error" () -> c-ptr)
+
+;; Unused probe argument words hold junk: unmapped as an address, ruinous as a size.
+(def- junk () -> i64 1073741832)
+
+;; Fill the 8 probe argument words at b with v.
+(def- fill8 ((b int) (v int) (i i64)) -> i64 !ffi
+  (if (fx>= i 8) 0 (progn (ffi-write-u64 b (fx* 8 i) v) (fill8 b v (fx+ i 1)))))
+
+;; Fresh junk-filled 8-word probe argument frame.
+(def- new-frame () -> int !ffi
+  (let ((b (ffi-alloc-buf 64))) (fill8 b (junk) 0) b))
+
+;; Address of a linked symbol, or a loud named error (dlsym needs -rdynamic at link time).
+(def- sym ((name str)) -> int (!io !ffi !try)
+  (let ((a (c-dlsym 0 name)))
+    (if (= a 0) (error (cat "FAIL min_big_host: missing symbol " name)) a)))
+
+;; NUL-terminated C copy of s (freed by the caller).
+(def- cstr ((s str)) -> int !ffi
+  (let ((b (ffi-alloc-buf (fx+ (len s) 1))))
+    (ffi-write-bytes b (len s) s)
+    (ffi-write-u8 b (len s) 0)
+    b))
+
+;; The probe traps here when no call is still open (changed callee-saved state); otherwise the trap came from
+;; inside a library call. Async context: exit directly with distinct codes.
+(def- on-trap ((_sig i64)) -> i64 !ffi
+  (if (= (c-open) 0) (c-exit 1) (c-exit 2))
+  0)
+
+;; True when no sticky error remains.
+(def- last-err-clear? () -> bool !ffi (= (c-last-err) 0))
+
+;; C string argument i.
+(def- argv-str ((argv int) (i i64)) -> str !ffi
+  (let ((s (ffi-read-cstr (ffi-read-ptr argv (fx* 8 i)) 4096)))
+    (if (null s) "" s)))
+
+;; Full check sequence returning the original C harness exit code.
+(def- drive ((argc i64) (argv int)) -> i64 (!io !ffi !try)
+  (if (not (= argc 3))
+    (progn (print "FAIL min_big_host: usage min_big_host <path> <want>") 1)
+    (let ((f-init (sym "alien_lib_init"))
+          (f-len (sym "min_fstatat_mtime_len"))
+          (f-eq (sym "min_fstatat_mtime_eq"))
+          (f-det (sym "alien_lib_thread_detach"))
+          (f-shut (sym "alien_lib_shutdown"))
+          (path (argv-str argv 1))
+          (want (argv-str argv 2)))
+      (if (not (= (pcall0 f-init) 0))
+        (progn (print "FAIL min_big_host: init") 2)
+        (let* ((cp (cstr path))
+               (cw (cstr want))
+               (n (pcall1 f-len cp)))
+          (if (or (not (last-err-clear?)) (not (= n (len want))))
+            (progn
+              (print "FAIL min_big_host: len")
+              (ffi-free-buf cp (fx+ (len path) 1))
+              (ffi-free-buf cw (fx+ (len want) 1))
+              3)
+            (let ((e (pcall2 f-eq cp cw)))
+              (ffi-free-buf cp (fx+ (len path) 1))
+              (ffi-free-buf cw (fx+ (len want) 1))
+              (cond
+                ((or (not (last-err-clear?)) (not (= e 1)))
+                 (progn (print "FAIL min_big_host: eq") 4))
+                ((or (not (= (pcall0 f-det) 0)) (not (= (pcall0 f-shut) 0)))
+                 (progn (print "FAIL min_big_host: teardown") 5))
+                (t (progn (print "MIN_BIG_LIB_OK") 0))))))))))
+
+;; Call entries with 0/1/2 words through the probe.
+(def- pcall0 ((f int)) -> int !ffi
+  (let* ((b (new-frame))
+         (r (c-call-n f b 8)))
+    (ffi-free-buf b 64)
+    r))
+(def- pcall1 ((f int) (a int)) -> int !ffi
+  (let ((b (new-frame)))
+    (ffi-write-u64 b 0 a)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+(def- pcall2 ((f int) (a int) (bb int)) -> int !ffi
+  (let ((b (new-frame)))
+    (ffi-write-u64 b 0 a)
+    (ffi-write-u64 b 8 bb)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+
+;; Linked as main; signal handlers go up first so a probe trap exits with non-zero status instead of dumping core.
+(def h-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((trap (ffi-callback on-trap ((sig i32)) -> i32)))
+    (c-signal 4 trap)
+    (c-signal 5 trap)
+    (let ((r (xa-try (lambda () -> i64 (drive argc argv)))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (progn (print (cat "FAIL min_big_host: " (str (at r 1)))) 1)))))
+(export-c "h_main" h-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

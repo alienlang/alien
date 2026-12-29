@@ -12,16 +12,25 @@
 
 (import sh :as sh)
 (import str :as s)
+(import runtime_host_helpers :as rh)
 (import mt_test_helpers :only (first-line))
 
-;; True when ALIEN_NO_SKIP, ALIEN_STRICT_TESTS, or CI demands fail-closed errors instead of skips.
-(def- strict-no-skip-p () -> bool !exec
-  (let ((ns (sh/getenv "ALIEN_NO_SKIP"))
-        (st (sh/getenv "ALIEN_STRICT_TESTS"))
-        (ci (sh/getenv "CI")))
-    (or (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
-        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
-        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+;; 13-line C interop smoke (1 statement per line, 0 assertions in C): proves the real --lib object still links
+;; and runs one lifecycle against a plain C translation unit. Every check lives in this suite (rc == 0 and the
+;; LIB_R15_OK marker); the multi-cycle assertions live in the Pure Alien host driver instead.
+(def- w128-smoke-c () -> str
+  (cat "#include <stdint.h>\n"
+       "extern int alien_lib_init(void);\n"
+       "extern int64_t par_cold_sum(int64_t base);\n"
+       "extern int alien_lib_thread_detach(void);\n"
+       "extern int alien_lib_shutdown(void);\n"
+       "int main(void) {\n"
+       "if (alien_lib_init() != 0) return 1;\n"
+       "if (par_cold_sum(5) != 112) return 1;\n"
+       "if (alien_lib_thread_detach() != 0) return 1;\n"
+       "if (alien_lib_shutdown() != 0) return 1;\n"
+       "return 0;\n"
+       "}\n"))
 
 ;; Executes argv and raises with stdout/stderr on non-zero exit.
 (def- run-ok ((argv (list str)) (label str)) -> str !exec
@@ -179,8 +188,8 @@
 (def- check-cold-boot-syscalls ((td str) (bin str)) -> i64 (!io !fs-ro !exec !try)
   (let ((st (sh/which "strace")))
     (if (null st)
-      (if (strict-no-skip-p)
-        (error "par_pool_cold_boot_test: strace missing under ALIEN_NO_SKIP=1")
+      (if (rh/strict?)
+        (error "par_pool_cold_boot_test: strace missing under --no-skip / ALIEN_NO_SKIP=1")
         (progn (print "[SKIP] par_pool_cold_boot strace check: strace not found") 0))
       (let* ((limm (sh/path-join td "imm.strace"))
              (lgrp (sh/path-join td "graph.strace"))
@@ -276,19 +285,23 @@
 
 ;; Part (c): compiles --lib-tc=r15 and --lib-shared-rt --lib-tc=r15 parallel modules and runs
 ;; 3 full init -> pmap-vec/par-let -> detach -> shutdown lifecycle cycles via minimal C-ABI host.
-(def- check-lib-r15-shared-rt ((alien str) (td str)) -> i64 (!io !fs-ro !fs !exec)
-  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
-    (if (null cc)
-      (if (strict-no-skip-p)
-        (error "par_pool_cold_boot_test: cc missing under ALIEN_NO_SKIP=1")
+(def- check-lib-r15-shared-rt ((alien str) (td str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((cc (rh/checked-cc)))
+    (if (fx= (len cc) 0)
+      (if (rh/strict?)
+        (error "par_pool_cold_boot_test: cc missing under --no-skip / ALIEN_NO_SKIP=1")
         (progn (print "[SKIP] par_pool_cold_boot --lib-tc=r15 check: cc not found") 0))
       (let* ((lsrc (sh/path-join td "lib_par.aln"))
-             (csrc (sh/path-join td "host.c"))
+             (csrc (sh/path-join td "smoke.c"))
              (o1 (sh/path-join td "lib_r15.o"))
              (om (sh/path-join td "lib_sr_m.o"))
              (ort (sh/path-join td "lib_sr_rt.o"))
+             (host-o (sh/path-join td "par_host.o"))
+             (probe-o (sh/path-join td "par_probe.o"))
              (e1 (sh/path-join td "host_r15"))
-             (e2 (sh/path-join td "host_sr")))
+             (e2 (sh/path-join td "host_sr"))
+             (smoke-bin (sh/path-join td "par_smoke")))
+        (print (rh/cc-line cc))
         (write-file lsrc
           (cat "(def- mk-g ((x i64)) -> (pair f64-vec f32-vec)\n"
                "  (cons (f64-vec-make 1250 (f64 x)) (f32-vec-make 20000 (f64 x))))\n"
@@ -299,35 +312,28 @@
                "         (ps (par-let ((a 10) (b 20) (c 30) (d 40)) (+ a b c d))))\n"
                "    (fx+ ps (f64->int (f32-vec-ref (cdr (vec-ref gs 7)) 19999)))))\n"
                "(export-c \"par_cold_sum\" par-cold-sum ((base i64)) -> i64)\n"))
-        (write-file csrc
-          (cat "#include <stdint.h>\n#include <stdio.h>\n"
-               "extern int32_t alien_lib_init(void);\n"
-               "extern int32_t alien_lib_thread_detach(void);\n"
-               "extern int32_t alien_lib_shutdown(void);\n"
-               "extern int64_t par_cold_sum(int64_t);\n"
-               "int main(int argc, char **argv) {\n"
-               "  int cycles = (argc > 1 && argv[1][0] == '3') ? 3 : 1;\n"
-               "  for (int i = 0; i < cycles; i++) {\n"
-               "    int32_t rc = alien_lib_init();\n"
-               "    if (rc != 0) { fprintf(stderr, \"init[%d]=%d\\n\", i, rc); return 10 + i; }\n"
-               "    for (int j = 0; j < 3; j++) {\n"
-               "      int64_t r = par_cold_sum(5 + i + j);\n"
-               "      if (r != 112 + i + j) { fprintf(stderr, \"sum[%d,%d]=%lld\\n\", i, j, (long long)r); return 20 + i; }\n"
-               "    }\n"
-               "    if (alien_lib_thread_detach() != 0) return 30 + i;\n"
-               "    if (alien_lib_shutdown() != 0) return 40 + i;\n"
-               "  }\n"
-               "  puts(\"LIB_R15_OK\");\n"
-               "  return 0;\n"
-               "}\n"))
-        (run-ok (list alien "-O2" "--lib" "--lib-tc=r15" "--file" lsrc "--out-obj" o1)
+        (write-file csrc (w128-smoke-c))
+        (run-ok (list alien "-O2" "--lib" "--lib-tc=r15" "--verify-ir" "--file" lsrc "--out-obj" o1)
                 "compile --lib --lib-tc=r15")
         (run-ok (list alien "-O2" "--lib" "--lib-shared-rt" "--lib-tc=r15" "--file" lsrc "--out-obj" om)
                 "compile --lib-shared-rt --lib-tc=r15")
         (run-ok (list alien "-O2" "--lib" "--emit-lib-rt" "--lib-tc=r15" "--rt-from" om "--out-obj" ort)
                 "compile --emit-lib-rt --lib-tc=r15")
-        (run-ok (list cc "-O2" csrc o1 "-o" e1 "-lpthread" "-lm") "link host_r15")
-        (run-ok (list cc "-O2" csrc om ort "-o" e2 "-lpthread" "-lm") "link host_sr")
+        (run-ok (list alien "-O2" "--lib" "--lib-prefix" "h_" "--strict-types" "--verify-ir"
+                        "--target" "x86-64-linux"
+                        "--file" "tests/multi_target/runtime/hosts/par_pool_host.aln"
+                        "--out-obj" host-o)
+                "compile Pure Alien host")
+        (run-ok (append cc (list "-g" "-c" "tests/multi_target/fixtures/leaf_cabi/cs_x64.S"
+                                 "-o" probe-o))
+                "compile register probe")
+        (run-ok (append cc (list "-O2" host-o probe-o o1 "-Wl,--defsym=main=h_main"
+                                 "-rdynamic" "-ldl" "-o" e1 "-lpthread" "-lm")) "link host_r15")
+        (run-ok (append cc (list "-O2" host-o probe-o om ort "-Wl,--defsym=main=h_main"
+                                 "-rdynamic" "-ldl" "-o" e2 "-lpthread" "-lm")) "link host_sr")
+        (run-ok (append cc (list "-O2" "-Wall" "-Wextra" "-Werror" csrc o1 "-o" smoke-bin
+                                 "-lpthread" "-lm")) "link C smoke")
+        (run-ok (list smoke-bin) "run C smoke")
         (let ((r1 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4" e1 "1")
                                       "run host_r15")))
               (r2 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4" e2 "3")
@@ -369,8 +375,8 @@
             (print (cat "PASS x86-64 heavy growth/GC/unwind/stack-guard (default==GC64K): " hx))
             (check-lib-r15-shared-rt alien td)
             (if (null qemu)
-              (if (strict-no-skip-p)
-                (error "par_pool_cold_boot_test: qemu-aarch64 missing under ALIEN_NO_SKIP=1")
+              (if (rh/strict?)
+                (error "par_pool_cold_boot_test: qemu-aarch64 missing under --no-skip / ALIEN_NO_SKIP=1")
                 (print "[SKIP] par_pool_cold_boot aarch64: qemu-aarch64 not found"))
               (let ((ai (first-line (run-ok
                                       (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4"
