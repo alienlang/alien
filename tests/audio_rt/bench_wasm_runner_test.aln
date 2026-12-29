@@ -11,7 +11,7 @@
 
 (import bench_wasm_runner_mods.bench_bridge :only (bad-arms check-bridge check-timing refuse-arms watch-source))
 (import bench_wasm_runner_mods.bench_builds :only (check-builds))
-(import bench_wasm_runner_mods.bench_common :only (Ctx make-ctx work))
+(import bench_wasm_runner_mods.bench_common :only (Ctx chk decimal-value has-text make-ctx pass quoted swap swap-all work))
 (import bench_wasm_runner_mods.bench_faults_check :only (bad-lines check-faults check-usage))
 (import bench_wasm_runner_mods.bench_fixtures :only (compile-comparators make-home spec-text wasm32-simd128-clang-p write-fixtures))
 (import bench_wasm_runner_mods.bench_largest :only (check-largest))
@@ -23,10 +23,29 @@
 ;; ---- Suite ----
 
 ;; Run everything in dir.
+;; Pins bench_common pure helpers from spec/hand-math. Scope: decimal parsing (max 9 digits),
+;; substring search (position 0 counts), shell quoting and first-only replacement only.
+;; Does not cover bench kernels, statistics or reports (covered by existing probes).
+(def- check-pure-helpers () -> bool !io
+  (and (chk (= (decimal-value "123" 0 0) 123) "decimal 123")
+       (chk (= (decimal-value "0" 0 0) 0) "decimal 0")
+       (chk (= (decimal-value "007" 0 0) 7) "decimal 007")
+       (chk (= (decimal-value "" 0 0) -1) "decimal empty")
+       (chk (= (decimal-value "1234567890" 0 0) -1) "decimal 10 digits")
+       (chk (= (decimal-value "12a" 0 0) -1) "decimal non-digit")
+       (chk (has-text "hello" "h") "has-text pos0")
+       (chk (not (has-text "hello" "z")) "has-text absent")
+       (chk (equal (quoted "a'b") "'a'\\''b'") "quoted escape")
+       (chk (equal (swap "aaa" "a" "b") "baa") "swap first only")
+       (chk (equal (swap-all "hello world" "o" "0" 0) "hell0 w0rld") "swap-all")
+       (pass "pure helpers pinned (decimal, search, quoting)")))
+
+;; Run everything in dir.
 (def- suite ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (write-file (work ctx "watch.cjs") (watch-source nil))
   (write-file (work ctx "feedback.cjs") (watch-source t))
-  (and (check-builds ctx)
+  (and (check-pure-helpers)
+       (check-builds ctx)
        (check-bridge ctx)
        (check-timing ctx)
        (refuse-arms ctx (bad-arms))

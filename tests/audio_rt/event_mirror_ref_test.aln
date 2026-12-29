@@ -4,8 +4,9 @@
 ;;; 1. classifyEventUnit on every stretch of a list, with times of both kinds: no unit reaches past the end of its stretch or over the group limit.
 ;;; 2. The copy of new events into the queue of the next program during a swap: every unit once and in order, nothing while the queue is too
 ;;;    full, bad records skipped one at a time, and a fresh start when the first queue has moved on by more than its size.
-;;; Also checks permit and rail guards, exact parameter mirroring, and rack output shape and delay.
-;;; Prints [SKIP] without node. Prints 0 on pass.
+;;; Also checks permit and rail guards, exact parameter mirroring, rack output shape and delay,
+;;; swap fade table (64-frame raised cosine endpoints and hand middle ranges), capture GEN_MIN/MAX,
+;;; batch ordering, snapshots and bank priming. Prints [SKIP] without node. Prints 0 on pass.
 
 (import sh :as sh)
 (import str :as s)
@@ -96,6 +97,35 @@
     "for (const when of [0, 0x7fffffff, 0x80000000, 0xffffffff]) need(size([{ ...single, when }]) === 1, 'absolute time ' + when);\n"
     "for (const when of [-1, 1.5, 0x100000000]) need(size([{ ...single, when }]) === -1, 'bad absolute time ' + when);\n"))
 
+;; Swap fade table is a 64-frame raised cosine with exact endpoints (spec design 8.5).
+;; Scope: length, exact endpoints, monotonicity and hand-derived middle ranges only.
+(def- fade-boundary-program () -> str
+  (cat
+    "const tbl = proc.buildSwapFadeTable();\n"
+    "need(tbl.length === 64 && proc.ADSP_SWAP_FADE_FRAMES === 64, 'fade length 64');\n"
+    "need(tbl[0] === 0 && tbl[63] === 1, 'fade exact endpoints');\n"
+    "need(tbl[1] > 0.0006 && tbl[1] < 0.0007, 'fade t1 hand range');\n"
+    "need(tbl[31] > 0.48 && tbl[31] < 0.49 && tbl[32] > 0.51 && tbl[32] < 0.52, 'fade middle hand ranges');\n"
+    "for (let t = 1; t < 64; t++) need(tbl[t] > tbl[t-1], 'fade monotonic ' + t);\n"))
+
+;; Batch validation, snapshots and bank index priming (spec section 5.5 grammar).
+;; Scope: relative ordering, snapshot field mapping and priming only.
+(def- batch-boundary-program () -> str
+  (cat
+    "const ok1 = { kind: 1, flags: 0, target: 0, when: 5, group: 0, value: 1 };\n"
+    "need(ring.validateEventBatch(man, [ok1], false) === 0, 'single batch ok');\n"
+    "const r5 = { ...ok1, when: 0, offset: 5 }, r3 = { ...ok1, when: 0, offset: 3 };\n"
+    "need(ring.validateEventBatch(man, [r5, r3], true) === -4, 'decreasing relative offsets malformed');\n"
+    "need(ring.validateEventBatch(man, [r3, r5], true) === 0, 'increasing relative offsets ok');\n"
+    "need(ring.validateEventBatch(man, [r5, r5], true) === 0, 'equal relative offsets ok');\n"
+    "const se = ring.snapshotEvents([{ kind: 1, flags: 0, target: 2, when: 7, offset: 9, group: 0, value: 2.5 }], false)[0];\n"
+    "need(se.when === 7 && se.offset === 0, 'snapshot absolute maps when');\n"
+    "const sr = ring.snapshotEvents([{ kind: 1, flags: 0, target: 2, when: 7, offset: 9, group: 0, value: 2.5 }], true)[0];\n"
+    "need(sr.when === 0 && sr.offset === 9, 'snapshot relative maps offset');\n"
+    "const fb = ring.freezeBanks([{ id: 0, name: 'b', size: 2, unit_size: 1, partial: false }]);\n"
+    "need(ring.primeBankIndex(fb) === true, 'frozen banks primed');\n"
+    "need(ring.primeBankIndex([{ id: 0 }]) === false, 'plain array not primed');\n"))
+
 ;; Check the live process entry point with a synthetic kernel and actual worklet views.
 (def- rack-boundary-program () -> str
   (cat
@@ -130,6 +160,15 @@
     "      need(left[i] === want && right[i] === -want, `delay ${delay} frame ${tick}: ${left[i]},${right[i]}`);\n"
     "    }\n"
     "  }\n"
+    "}\n"
+    "// Capture GEN_MIN/MAX are exact 32-bit boundaries: 8388608 to 16777216, integer, all frames equal.\n"
+    "// Scope: four boundary values only.\n"
+    "for (const [gen, bad] of [[8388608, false], [8388607, true], [16777215, false], [16777216, true]]) {\n"
+    "  const p = rack(1, true); p._pendingGap = true; p._lastValidGen = -1;\n"
+    "  const a = new Float32Array(3).fill(0.1), g = new Float32Array(3).fill(gen);\n"
+    "  const left = block(3), right = block(3);\n"
+    "  need(p.process([[a, g]], [[left, right]], {}) === true, 'gen process ' + gen);\n"
+    "  need(p._pendingGap === bad && (bad || p._lastValidGen === gen), 'gen ' + gen + ' gap');\n"
     "}\n"))
 
 ;; Exercise the destination-only effects of mirroring, including cache updates and bank revalidation.
@@ -190,6 +229,8 @@
     "// 1. Units on every stretch of random lists.\n"
     "const man = { param_count: 4, group_cap: 4, banks: [] };\n"
     (event-boundary-program)
+    (fade-boundary-program)
+    (batch-boundary-program)
     "let sizes = 0;\n"
     "for (let k = 0; k < 4000; k++) {\n"
     "  const evs = [...some(6, 5), ...some(6, 5)];\n"
