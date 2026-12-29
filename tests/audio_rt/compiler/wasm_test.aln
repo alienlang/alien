@@ -15,6 +15,8 @@
 (import audio_rt.wasm_layout :as wl)
 (import audio_rt.wasm_dec :as wd)
 (import audio_rt.emit_wasm :as ew)
+(import audio_rt.emit_wasm_expr :as ex)
+(import audio_rt.emit_wasm_rt :as wrt)
 (import audio_rt_test_helpers :only (has any-has))
 (import audio_rt_lower_helpers :only (must-lower))
 (import compiler.check_helpers :only (bool-cases fields= must-ok has-all bytes-of))
@@ -267,6 +269,17 @@
     (bytes-are (code-str (we/sb-ltee! (we/sb-lset! (we/sb-lget! (we/sb-simd-lane! (we/sb-simd! (strbuf-new 64) 228) 31 3) 127) 128) 5))
                (list 253 228 1 253 31 3 32 127 33 128 1 34 5))))
 
+;; Direct template goldens pin signed clamp comparisons and byte-wise zero tails that layout audits do not specify.
+(def- template-edges-ok () -> bool
+  (and (bytes-are (code-str (ex/emit-clamp-i32! (strbuf-new 64) 2 -7 9))
+                  (list 34 2 65 121 32 2 65 121 78 27 34 2 65 9 32 2 65 9 76 27))
+       (bytes-are (code-str (ex/emit-clamp-i32! (strbuf-new 64) 0 -2147483648 2147483647))
+                  (list 34 0 65 128 128 128 128 120 32 0 65 128 128 128 128 120 78 27
+                        34 0 65 255 255 255 255 7 32 0 65 255 255 255 255 7 76 27))
+       (bytes-are (code-str (wrt/emit-zero-range! (strbuf-new 32) 17 0 0)) nil)
+       (bytes-are (code-str (wrt/emit-zero-range! (strbuf-new 32) 17 2 0))
+                  (list 65 0 65 0 58 0 17 65 0 65 0 58 0 18))))
+
 ;; A module with one function of type `[] -> []` holding `locals` and `body`, and no other content.
 (def- one-func ((locals (list i64)) (body str)) -> str
   (we/encode-module (list (we/make-wasmtype nil nil)) (list (we/make-wasmfunc 0 locals body)) 1 nil nil nil))
@@ -366,7 +379,7 @@
          (wml-bad-cbase (wml-with w 17 16 aux sby tot pgs))
          (wml-bad-aux (wml-with w cb 64 cb sby tot pgs))
          (wml-neg-slab (wml-with w cb cby aux -16 tot pgs))
-         (ok (and (opcodes-ok) (emitters-ok) (insn-edges-ok) (sections-ok)
+         (ok (and (opcodes-ok) (emitters-ok) (template-edges-ok) (insn-edges-ok) (sections-ok)
                   ;; Canonical LEB128 checks, including UINT32_MAX and the -1 guard.
                   (bool-cases (lambda ((v i64) (bs (list i64))) -> bool (bytes-are (we/u32-leb v) bs))
                     (0 (list 0)) (127 (list 127)) (128 (list 128 1)) (624485 (list 229 142 38))

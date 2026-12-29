@@ -2,70 +2,87 @@
   (import sh :as sh)
   (import str :as s)
   (import audio_rt.cert :as cert)
-  (import runner_mods.gate_common :only (verify-copy-as gate-fail replace-once rejected-file-for lean-exit1-p unhex))
+  (import runner_mods.gate_common :only (verify-copy-as gate-fail replace-once rejected-file-for lean-exit1-p unhex verify-step-timeout verify-outer-timeout timeout-rc-p))
   (export gate-helpers-lean extract-voice-alloc gate-helpers-fresh)
 
   ;; Verify bench/verify/audio_rt/AdspHelpers.lean on a private snapshot with negative tests (injected sorry,
-  ;; dropped axiom report, and broken proof).
-  (def gate-helpers-lean ((root str) (lean-bin str) (helpers-opt (? str))) -> bool (!io !fs !exec !try)
-    (let ((tdir (sh/mktemp-dir "audio_rt_helpers_gate"))
-          (helpers (if (null helpers-opt) "" helpers-opt)))
-      (cond
-        ((null helpers-opt) (gate-fail "cannot read bench/verify/audio_rt/AdspHelpers.lean"))
-        ((null tdir) (gate-fail "cannot create a temporary directory for AdspHelpers"))
-        (t
-         (let* ((n (len (cert/cert-theorem-names helpers)))
-                (ok-line (cat "[OK] AdspHelpers.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
-                (r0 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" helpers))
-                (sorry-copy (replace-once helpers "  cases xs <;> rfl\n" "  sorry\n"))
-                (drop-copy (replace-once helpers "#print axioms AdspHelpers.voice_alloc_unique\n" ""))
-                (broken-copy (replace-once helpers "  cases xs <;> rfl\n" "  rfl\n"))
-                (r1 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" sorry-copy))
-                (r2 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" drop-copy))
-                (r3 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" broken-copy))
-                (_ (sh/rm-rf tdir)))
-           (cond
-             ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line)))
-              (gate-fail (cat "run_verify rejected AdspHelpers.lean:\n" (at r0 1))))
-             ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
-              (gate-fail "negative test setup: a mutation target is missing from AdspHelpers.lean"))
-             ((not (rejected-file-for r1 "AdspHelpers.lean" "forbidden token(s) [sorry]"))
-              (gate-fail "AdspHelpers.lean: an injected sorry was not rejected as such"))
-             ((not (rejected-file-for r2 "AdspHelpers.lean" "without a '#print axioms' command: AdspHelpers.voice_alloc_unique"))
-              (gate-fail "AdspHelpers.lean: a dropped axiom report was not rejected as such"))
-             ((not (and (rejected-file-for r3 "AdspHelpers.lean" "lean exited") (lean-exit1-p (at r3 1) 0)
-                        (not (s/contains (at r3 1) "timed out"))))
-              (gate-fail "AdspHelpers.lean: a broken proof was not rejected by a Lean error"))
-             (t (progn (print (cat "[OK] verify-audio-rt: AdspHelpers.lean " (str n)
-                                   " theorems verified on a private snapshot (voice_alloc_unique + voice_alloc_bounded); "
-                                   "negative controls rejected"))
-                       t))))))))
+  ;; dropped axiom report, and broken proof). An unwritable TMPDIR fails as [FAIL], never a LispError.
+  (def gate-helpers-lean ((root str) (lean-bin str) (helpers-opt (? str))) -> bool (!io !fs !fs-ro !exec !try)
+    (if (null helpers-opt)
+      (gate-fail "cannot read bench/verify/audio_rt/AdspHelpers.lean")
+      (let ((tr (xa-try (lambda () -> bool
+                          (sh/with-temp-dir "audio_rt_helpers_gate"
+                            (lambda ((tdir str)) -> bool
+                              (let* ((helpers helpers-opt)
+                                     (n (len (cert/cert-theorem-names helpers)))
+                                    (ok-line (cat "[OK] AdspHelpers.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+                                    (r0 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" helpers))
+                                    (sorry-copy (replace-once helpers "  cases xs <;> rfl\n" "  sorry\n"))
+                                    (drop-copy (replace-once helpers "#print axioms AdspHelpers.voice_alloc_unique\n" ""))
+                                    (broken-copy (replace-once helpers "  cases xs <;> rfl\n" "  rfl\n"))
+                                    (r1 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" sorry-copy))
+                                    (r2 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" drop-copy))
+                                    (r3 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" broken-copy)))
+                               (cond
+                                 ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line)))
+                                  (gate-fail (cat "run_verify rejected AdspHelpers.lean:\n" (at r0 1))))
+                                 ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
+                                  (gate-fail "negative test setup: a mutation target is missing from AdspHelpers.lean"))
+                                 ((not (rejected-file-for r1 "AdspHelpers.lean" "forbidden token(s) [sorry]"))
+                                  (gate-fail "AdspHelpers.lean: an injected sorry was not rejected as such"))
+                                 ((not (rejected-file-for r2 "AdspHelpers.lean" "without a '#print axioms' command: AdspHelpers.voice_alloc_unique"))
+                                  (gate-fail "AdspHelpers.lean: a dropped axiom report was not rejected as such"))
+                                 ((not (and (rejected-file-for r3 "AdspHelpers.lean" "lean exited") (lean-exit1-p (at r3 1) 0)
+                                            (not (s/contains (at r3 1) "timed out"))))
+                                  (gate-fail "AdspHelpers.lean: a broken proof was not rejected by a Lean error"))
+                                 (t (progn (print (cat "[OK] verify-audio-rt: AdspHelpers.lean " (str n)
+                                                       " theorems verified on a private snapshot (voice_alloc_unique + voice_alloc_bounded); "
+                                                       "negative controls rejected"))
+                                           t))))))))))
+        (if (eq (at tr 0) 'ok)
+          (at tr 1)
+          (gate-fail (cat "cannot create a temporary directory for AdspHelpers (" (str (at tr 1)) "): TMPDIR must be writable"))))))
 
   ;; Extract lib/audio_rt/voice_alloc.aln via alien --expand-macros + alien-lean --roots; returns text or nil.
+  ;; Each tool runs under sh/exec-timeout (`timeout -k 2`, no --foreground) with TMPDIR contained in the temp
+  ;; dir and outer = four VERIFY_STEP_TIMEOUT steps plus headroom. Neither tool nests another timeout, so the
+  ;; outer signal reaps the whole tool tree in one group; a timeout (124 TERM, 137 KILL) prints a clear
+  ;; diagnostic (nil still fails clean upstream), and an unwritable TMPDIR returns nil (a clean [FAIL] upstream)
+  ;; instead of a LispError. A signal to the runner leaves timeout/children running until their limits and
+  ;; leaves the temp dir behind (not only on outer timeout).
   (def extract-voice-alloc ((root str)) -> (? str) (!io !fs !fs-ro !exec !try)
-    (let ((tdir (sh/mktemp-dir "audio_rt_va_ext")))
-      (if (null tdir)
-        nil
-        (let* ((exp-p (sh/path-join tdir "voice_alloc.expanded.aln"))
-               (lean-p (sh/path-join tdir "voice_alloc.lean"))
-               (roots (cat "audio_rt.voice_alloc/va-word32,audio_rt.voice_alloc/va-age-next,"
-                           "audio_rt.voice_alloc/va-age-elapsed,audio_rt.voice_alloc/va-find-note,"
-                           "audio_rt.voice_alloc/va-find-free,audio_rt.voice_alloc/va-find-oldest,"
-                           "audio_rt.voice_alloc/va-pick-voice,audio_rt.voice_alloc/va-assign-at,"
-                           "audio_rt.voice_alloc/va-set-age,audio_rt.voice_alloc/va-alloc-steps"))
-               (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros"
-                                      "--file" (sh/path-join root "lib/audio_rt/voice_alloc.aln")
-                                      "--lib-dir" (sh/path-join root "lib") "--out" exp-p)
-                                ""))
-               (r2 (if (fx= (at r1 0) 0)
-                     (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" exp-p
-                                        "--roots" roots "--module" "AdspHelpers" "--typed" "--import-prelude"
-                                        "--out" lean-p)
-                                  "")
-                     (vec 1 "" "")))
-               (txt (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (sh/file-p lean-p)) (read-file lean-p) nil))
-               (_ (sh/rm-rf tdir)))
-          txt))))
+    (let* ((step (verify-step-timeout))
+           (outer (verify-outer-timeout))
+           (tr (xa-try (lambda () -> (? str)
+                         (sh/with-temp-dir "audio_rt_va_ext"
+                           (lambda ((tdir str)) -> (? str)
+                             (let* ((exp-p (sh/path-join tdir "voice_alloc.expanded.aln"))
+                                    (lean-p (sh/path-join tdir "voice_alloc.lean"))
+                                    (roots (cat "audio_rt.voice_alloc/va-word32,audio_rt.voice_alloc/va-age-next,"
+                                                "audio_rt.voice_alloc/va-age-elapsed,audio_rt.voice_alloc/va-find-note,"
+                                                "audio_rt.voice_alloc/va-find-free,audio_rt.voice_alloc/va-find-oldest,"
+                                                "audio_rt.voice_alloc/va-pick-voice,audio_rt.voice_alloc/va-assign-at,"
+                                                "audio_rt.voice_alloc/va-set-age,audio_rt.voice_alloc/va-alloc-steps"))
+                                    (r1 (sh/exec-timeout outer (list (cons "TMPDIR" tdir)) (list (sh/path-join root "build/alien") "--expand-macros"
+                                                              "--file" (sh/path-join root "lib/audio_rt/voice_alloc.aln")
+                                                              "--lib-dir" (sh/path-join root "lib") "--out" exp-p)
+                                                        ""))
+                                    (r2 (if (fx= (at r1 0) 0)
+                                          (sh/exec-timeout outer (list (cons "TMPDIR" tdir)) (list (sh/path-join root "build/alien-lean") "--file" exp-p
+                                             "--roots" roots "--module" "AdspHelpers" "--typed" "--import-prelude"
+                                             "--out" lean-p)
+                                       "")
+                                          (vec 1 "" "")))
+                                    (txt (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (sh/file-p lean-p)) (read-file lean-p) nil))
+                                    (diag (if (or (timeout-rc-p (at r1 0)) (timeout-rc-p (at r2 0)))
+                                              (progn (print-err (cat "[FAIL] voice_alloc extraction timed out (timeout exit "
+                                                                  (str (if (timeout-rc-p (at r1 0)) (at r1 0) (at r2 0)))
+                                                                  " after " (str outer) "s, VERIFY_STEP_TIMEOUT=" (str step) "s):\n"
+                                                                  (cat (at r1 1) (at r1 2) (at r2 1) (at r2 2))))
+                                                     t)
+                                              t)))
+                               txt)))))))
+      (if (eq (at tr 0) 'ok) (at tr 1) nil)))
 
   ;; True when a mutated helpers copy is rejected by source/extraction checks or the frozen helpers contract.
   (def- helpers-rejected-p ((htext str) (extracted str) (hcontract str)) -> bool
