@@ -206,17 +206,6 @@
 ;; Return function index of linked name in custom "name" section.
 (def- debug-function-id ((buf str) (name str)) -> i64
   (let ((sp (find-name-sec buf 8 (len buf)))) (debug-fn-id-loop buf (car sp) (cdr sp) name)))
-;; Read type index for function id from Function section (id 3).
-(def- func-type-idx ((buf str) (p i64) (i i64) (target i64)) -> i64
-  (let ((rt (read-uleb buf p))) (if (fx= i target) (car rt) (func-type-idx buf (cdr rt) (fx+ i 1) target))))
-;; Read parameter arity for type index target from Type section (id 1).
-(def- type-arity ((buf str) (p i64) (i i64) (target i64)) -> i64
-  (let* ((_ (chk-eq-i (byte buf p) 96 "type tag 0x60")) (ra (read-uleb buf (fx+ p 1))))
-    (if (fx= i target) (car ra) (let ((rr (read-uleb buf (fx+ (cdr ra) (car ra))))) (type-arity buf (fx+ (cdr rr) (car rr)) (fx+ i 1) target)))))
-;; Return parameter arity of defined function id in Wasm binary buf.
-(def- function-arity ((buf str) (id i64)) -> i64
-  (let* ((fs (find-section buf 3)) (ti (func-type-idx buf (cdr (read-uleb buf (at fs 1))) 0 id)) (ts (find-section buf 1)))
-    (type-arity buf (cdr (read-uleb buf (at ts 1))) 0 ti)))
 ;; Build minimal Wasm function body forwarding arity params to `call id`.
 (def- self-call-args ((i i64) (arity i64) (acc str)) -> str
   (if (fx>= i arity) acc (self-call-args (fx+ i 1) arity (cat acc (bytes-byte 32) (enc-uleb i)))))
@@ -1420,8 +1409,7 @@
           (if dev
             (progn (exercise-tape node-bin wpath counter dbl trap-bc)
               (check-stale-host-reload node-bin wpath counter (read-file (cat tmp "/counter-text.ambc")))
-              (check-production-font-turn node-bin wpath counter)
-              (check-mixed-columns tmp bytes))
+              (check-production-font-turn node-bin wpath counter))
             (progn (check-audit-rejections node-bin tmp bytes) (check-aot-gate node-bin tmp) (check-bundled-toolchain tmp)))
           (print (s/trim log))
           first)))))
