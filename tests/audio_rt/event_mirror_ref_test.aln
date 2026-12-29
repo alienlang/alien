@@ -4,6 +4,7 @@
 ;;; 1. classifyEventUnit on every stretch of a list, with times of both kinds: no unit reaches past the end of its stretch or over the group limit.
 ;;; 2. The copy of new events into the queue of the next program during a swap: every unit once and in order, nothing while the queue is too
 ;;;    full, bad records skipped one at a time, and a fresh start when the first queue has moved on by more than its size.
+;;; Also checks permit and rail guards, exact parameter mirroring, and rack output shape and delay.
 ;;; Prints [SKIP] without node. Prints 0 on pass.
 
 (import sh :as sh)
@@ -49,6 +50,114 @@
          (bridge/os-media-snapshot-valid-p limit ident (fx- top 20) 20)
          (not (bridge/os-media-snapshot-valid-p limit ident (fx- top 19) 20)))))
 
+;; Construct a rail state so each hardware mismatch is independent of the permit and sample identity.
+(def- rail ((sensor i64) (state i64) (power i64) (producer i64) (quarantine bool) (gap bool)) -> osm/SensorHwState
+  (osm/make-sensorhwstate sensor state power 0 0 0 quarantine nil 0 gap 0 (osm/LED-HARDWIRED) t producer t 0))
+
+;; The bridge must validate the live rail as well as the published permit and its read window.
+(def- test-live-permit () -> bool
+  (let* ((mic (osm/SENSOR-MIC)) (on (osm/SENSOR-ON))
+         (ident (osm/make-sampleidentity 11 17 0 13 14 15 0 0 100 19))
+         (permit (osm/make-capturepermit 11 mic 13 14 15 17 120 1 t 1 1 2))
+         (disabled (osm/make-capturepermit 11 mic 13 14 15 17 120 1 nil 1 1 2))
+         (good (rail mic on 15 19 nil nil))
+         (reject (lambda ((hw osm/SensorHwState)) -> bool
+                   (not (bridge/os-media-permit-check permit 2 2 0 ident hw 100 20)))))
+    (and (bridge/os-media-permit-check permit 2 2 64 ident good 100 20)
+         (not (bridge/os-media-permit-check permit 2 2 65 ident good 100 20))
+         (not (bridge/os-media-permit-check permit 2 4 0 ident good 100 20))
+         (not (bridge/os-media-permit-check permit 2 2 0 ident good 101 20))
+         (not (bridge/os-media-permit-check disabled 2 2 0 ident good 100 20))
+         (reject (rail (osm/SENSOR-CAMERA) on 15 19 nil nil))
+         (reject (rail mic (osm/SENSOR-OFF) 15 19 nil nil))
+         (reject (rail mic on 16 19 nil nil))
+         (reject (rail mic on 15 20 nil nil))
+         (reject (rail mic on 15 19 t nil))
+         (reject (rail mic on 15 19 nil t)))))
+
+;; Exercise malformed fields that cannot occur in the randomized integer record generator.
+(def- event-boundary-program () -> str
+  (cat
+    "const single = { kind: 1, flags: 0, target: 0, when: 5, offset: 5, group: 0, value: -0 };\n"
+    "const head = { ...single, kind: 2, flags: 1, group: 2 }, member = { ...single, flags: 2 };\n"
+    "const size = (records, relative = false) => ring.classifyEventUnit(man, records, 0, relative);\n"
+    "for (const relative of [false, true]) {\n"
+    "  need(size([head, member], relative) === 2, 'valid two-record group');\n"
+    "  for (const target of [-1, 0.5, 2 ** 32]) {\n"
+    "    need(size([{ ...single, target }], relative) === -1, 'single target ' + target);\n"
+    "    need(size([{ ...head, target }, member], relative) === -1, 'group head target ' + target);\n"
+    "    need(size([head, { ...member, target }], relative) === -1, 'group member target ' + target);\n"
+    "  }\n"
+    "  need(size([{ ...head, group: 1.5 }, member], relative) === -1, 'fractional group size');\n"
+    "  need(size([{ ...single, value: '1' }], relative) === -1, 'string single value');\n"
+    "  need(size([head, { ...member, value: null }], relative) === -1, 'null member value');\n"
+    "  for (const value of [NaN, -Infinity, Infinity]) need(size([{ ...single, value }], relative) === 1, 'numeric IEEE-754 value');\n"
+    "}\n"
+    "for (const when of [0, 0x7fffffff, 0x80000000, 0xffffffff]) need(size([{ ...single, when }]) === 1, 'absolute time ' + when);\n"
+    "for (const when of [-1, 1.5, 0x100000000]) need(size([{ ...single, when }]) === -1, 'bad absolute time ' + when);\n"))
+
+;; Check the live process entry point with a synthetic kernel and actual worklet views.
+(def- rack-boundary-program () -> str
+  (cat
+    "const maxFrames = 7, rackLatency = 512;\n"
+    "const block = (n) => new Float32Array(n).fill(-99);\n"
+    "const rack = (delay, hasCapture = false) => {\n"
+    "  const p = processor(), mem = new ArrayBuffer(128);\n"
+    "  const bus = { outBusWidths: [2], outBusBases: [0], hasCapture,\n"
+    "                inBusWidths: hasCapture ? [1] : [], inBusBases: [0], inBusIsCap: [1], valFlatIdx: 1 };\n"
+    "  let tick = 0;\n"
+    "  Object.assign(p, { _ready: true, _rackMode: true, _grantOut: true, _bus: bus, _maxFrames: maxFrames,\n"
+    "    _viewFrames: -1, _memBuf: mem, _ioInAddrs: hasCapture ? [64, 96] : [], _ioOutAddrs: [0, 32], _delayA: delay,\n"
+    "    _compA: [new Float32Array(rackLatency), new Float32Array(rackLatency)], _scratchA: [block(maxFrames), block(maxFrames)],\n"
+    "    _ex: { process(n) { for (let i = 0; i < n; i++) { p._ioOutViews[0][i] = ++tick; p._ioOutViews[1][i] = -tick; } return 0; } } });\n"
+    "  return p;\n"
+    "};\n"
+    "const invalidOutputs = [[], [[block(3)]], [[block(3), block(3), block(3)]], [[block(3), null]],\n"
+    "                        [[block(3), block(4)]], [[block(0), block(0)]], [[block(8), block(8)]]];\n"
+    "for (const outputs of invalidOutputs) {\n"
+    "  const p = rack(1, true); p._pendingGap = false;\n"
+    "  need(p.process([], outputs, {}) === true && p.shapeErrors === 1 && p.kernelCalls === 0 && p._pendingGap, 'reject capture output shape');\n"
+    "  need(outputs.flat().filter(Boolean).every((ch) => ch.every((x) => x === 0)), 'silence rejected output shape');\n"
+    "}\n"
+    "// A rolling ramp gives the exact expected sample at every output, including startup and two ring wraps.\n"
+    "for (const delay of [0, 1, 3, rackLatency]) {\n"
+    "  const p = rack(delay); let tick = 0;\n"
+    "  for (let q = 0; q < 310; q++) {\n"
+    "    const n = [1, maxFrames, 5][q % 3], left = block(n), right = block(n);\n"
+    "    need(p.process([], [[left, right]], {}) === true && p.kernelCalls === q + 1, 'process delay ' + delay);\n"
+    "    for (let i = 0; i < n; i++) {\n"
+    "      const want = Math.max(0, ++tick - delay);\n"
+    "      need(left[i] === want && right[i] === -want, `delay ${delay} frame ${tick}: ${left[i]},${right[i]}`);\n"
+    "    }\n"
+    "  }\n"
+    "}\n"))
+
+;; Exercise the destination-only effects of mirroring, including cache updates and bank revalidation.
+(def- mirror-boundary-program () -> str
+  (cat
+    "const { p, A, B } = mirrorPair(4, 0);\n"
+    "const ev = { kind: 1, flags: 0, target: 0, when: posA + 2, group: 0, value: -0 };\n"
+    "const startB = B.hdrI32[32];\n"
+    "put(A, [ev]); B.hdrI32[64] = startB + 1;\n"
+    "p._mirrorSharedEventsToSlotB();\n"
+    "need(B.hdrI32[32] === startB && !B.paramHas.some(Boolean), 'invalid destination occupancy preserves queue and cache');\n"
+    "B.hdrI32[64] = startB; p._mirrorSharedEventsToSlotB();\n"
+    "need(B.hdrI32[32] === startB + 1 && B.paramHas.join() === '0,0,1,0' && Object.is(B.paramVals[2], -0), 'retry updates mapped parameter cache');\n"
+    "const valueOff = B.ringBase + (startB & B.ringMask) * 24 + 16;\n"
+    "need(Object.is(B.mbDv.getFloat64(valueOff, true), -0), 'mirror preserves signed zero bits');\n"
+    "const bank = { id: 0, size: 2, unit_size: 1, partial: false };\n"
+    "p._manifest = { ...man, banks: [bank] }; p._bankMapAtoB = Int32Array.of(0);\n"
+    "const bankUnit = [{ ...ev, kind: 3, flags: 1, group: 3 },\n"
+    "                  { ...ev, kind: 4, flags: 2, value: 6 }, { ...ev, kind: 4, flags: 2, target: 1, value: 7 }];\n"
+    "B.manifest.banks = [bank]; B.manifest.group_cap = 2;\n"
+    "put(A, bankUnit); p._mirrorSharedEventsToSlotB();\n"
+    "need(B.hdrI32[32] === startB + 1, 'drop bank unit invalid in destination');\n"
+    "B.manifest.group_cap = 4; put(A, bankUnit); p._mirrorSharedEventsToSlotB();\n"
+    "need(B.hdrI32[32] === startB + 4, 'copy one compatible bank unit');\n"
+    "take(B);\n"
+    "need(take(B) === [3, 1, 0, posB + 2, 3, 0].join() && take(B) === [4, 2, 0, posB + 2, 0, 6].join() &&\n"
+    "     take(B) === [4, 2, 1, posB + 2, 0, 7].join(), 'mirror bank coefficients in order');\n"))
+
 ;; The program for node. Its argument is the directory of the modules.
 (def- program () -> str
   (cat
@@ -80,6 +189,7 @@
     "\n"
     "// 1. Units on every stretch of random lists.\n"
     "const man = { param_count: 4, group_cap: 4, banks: [] };\n"
+    (event-boundary-program)
     "let sizes = 0;\n"
     "for (let k = 0; k < 4000; k++) {\n"
     "  const evs = [...some(6, 5), ...some(6, 5)];\n"
@@ -98,18 +208,25 @@
     "\n"
     "// 2. The copy from one queue into another. The copy is checked record by record against lists. Parameter 1 has no place in the second queue.\n"
     "class Base { constructor() { this.port = { onmessage: null, postMessage() {} }; } }\n"
+    "const Processor = proc.createAdspProcessorClass(Base, () => 48000, () => 0);\n"
+    "const processor = () => new Processor({});\n"
     "const map = [2, -1, 0, 1], posA = 1000, posB = 70, cap = 16, capB = 8;\n"
     "const queue = (n, start) => { const buf = new SharedArrayBuffer(4096), hdr = new Int32Array(buf); hdr[32] = start; hdr[64] = start;\n"
     "  return { variant: 'shared', hdrI32: hdr, mbDv: new DataView(buf), cursors: null, prodIdx: 32, consIdx: 64, ringBase: 512, ringCap: n, ringMask: n - 1 }; };\n"
     "const put = (q, evs) => { for (const e of evs) { ring.writeEventRecord(q.mbDv, q.ringBase + (q.hdrI32[32] & q.ringMask) * 24, e.kind, e.flags, e.target, e.when, e.group, e.value); q.hdrI32[32]++; } };\n"
     "const take = (q) => { const o = q.ringBase + (q.hdrI32[64]++ & q.ringMask) * 24, d = q.mbDv;\n"
     "  return [d.getUint16(o, true), d.getUint16(o + 2, true), d.getInt32(o + 4, true), d.getInt32(o + 8, true), d.getInt32(o + 12, true), d.getFloat64(o + 16, true)].join(); };\n"
-    "const run = (gbB, start) => {\n"
+    "const mirrorPair = (gbB, start) => {\n"
     "  const A = queue(cap, start), B = Object.assign(queue(capB, 0x7ffffffa), { manifest: { param_count: 4, group_cap: gbB, banks: [] }, ex: { position: () => posB }, paramVals: new Float64Array(4), paramHas: new Uint8Array(4) });\n"
-    "  const p = new (proc.createAdspProcessorClass(Base, () => 48000, () => 0))({}), pool = () => Array.from({ length: cap }, () => ({ kind: 0, flags: 0, target: 0, when: 0, stamp: 0, tag: 0, group: 0, value: 0 }));\n"
+    "  const p = processor(), pool = () => Array.from({ length: cap }, () => ({ kind: 0, flags: 0, target: 0, when: 0, stamp: 0, tag: 0, group: 0, value: 0 }));\n"
     "  Object.assign(p, { _variant: 'shared', _manifest: man, _cursors: null, _hdrI32: A.hdrI32, _mbDv: A.mbDv, _prodIdx: 32, _consIdx: 64, _ringBase: 512, _ringCap: cap, _ringMask: cap - 1, _ex: { position: () => posA },\n"
     "    _slotB: B, _paramMapAtoB: Int32Array.from(map), _bankMapAtoB: new Int32Array(0), _mirrorPoolA: pool(), _mirrorPoolB: pool(), _mirrorMem: new Int32Array(cap) });\n"
     "  p._rtI32[1] = start;\n"
+    "  return { p, A, B };\n"
+    "};\n"
+    (mirror-boundary-program)
+    "const run = (gbB, start) => {\n"
+    "  const { p, A, B } = mirrorPair(gbB, start);\n"
     "  let wait = [], due = [], seen = [0, 0, 0, 0]; // wait: written to A and not copied. due: copied and not yet taken from B. seen: copied, held back, skipped, overtaken.\n"
     "  for (let k = 0; k < 6000; k++) {\n"
     "    if (below(150) === 0) { A.hdrI32[64] = A.hdrI32[32] = A.hdrI32[32] + cap + 1 + below(40); wait = []; seen[3]++; } // The copy fell more than a queue behind.\n"
@@ -134,15 +251,25 @@
     "  need(p.kernelErrors === 0 && seen.every((n) => n > 20), `events seen: ${seen}`);\n"
     "};\n"
     "run(4, 0); run(3, 0x7ffffff0);\n"
+    (rack-boundary-program)
     "console.log('OK');\n"))
 
-;; Entry point: 0 on pass.
+;; Require the child to print the agreed success or assertion result.
+(def- run-web ((node str)) -> i64 (!io !fs-ro !exec)
+  (let* ((web (sh/path-join (repo-root) "ext/audio_rt/web"))
+         (r (sh/exec-cmd (list node "--input-type=module" "-" web) (program)))
+         (out (at r 1)))
+    (cond ((and (fx= (at r 0) 0) (equal (s/trim out) "OK")) 0)
+          ((and (fx= (at r 0) 1) (s/starts-with out "FAIL "))
+           (progn (print-err (cat "[FAIL] event_mirror_ref_test: " out)) 1))
+          (t (progn (print-err (cat "[INVALID] event_mirror_ref_test: " out (at r 2))) 2)))))
+
+;; Entry point: 0 on pass, 1 for an assertion, 2 when the child could not run the tests.
 (def main () -> i64 (!io !fs-ro !exec)
-  (if (not (test-permit-snapshot))
-    (progn (print-err "[FAIL] event_mirror_ref_test: permit publication identity, seqlock or block expiry") 1)
-    (if-some (node (find-tool "node"))
-    (let* ((web (sh/path-join (repo-root) "ext/audio_rt/web"))
-           (r (sh/exec-cmd (list node "--input-type=module" "-" web) (program))))
-      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "OK")) 0
-        (progn (print-err (cat "[FAIL] event_mirror_ref_test: " (at r 1) (at r 2))) 1)))
-      (progn (print "[SKIP] event_mirror_ref_test: node not found") 0))))
+  (cond ((not (test-permit-snapshot))
+         (progn (print-err "[FAIL] event_mirror_ref_test: permit publication identity, seqlock or block expiry") 1))
+        ((not (test-live-permit))
+         (progn (print-err "[FAIL] event_mirror_ref_test: permit read window, identity or live rail") 1))
+        (t (if-some (node (find-tool "node"))
+             (run-web node)
+             (progn (print "[SKIP] event_mirror_ref_test: node not found") 0)))))
