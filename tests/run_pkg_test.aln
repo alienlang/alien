@@ -80,7 +80,9 @@
 ;;;   webauth webauth zero-caps strict JWT, OTP, and URI suites, also AArch64 -O2 under qemu-aarch64.
 ;;;   wasm  wasm zero-caps strict compile check, its suite (--strict-types --caps none; also aarch64-linux -O2 under
 ;;;         qemu-aarch64), the live wasm32 end-to-end test (tests/stdlib/codec/wasm_e2e_test.aln, -O1/-O2 drivers), the
-;;;         table and nesting scale guard (tests/stdlib/codec/wasm_scale_test.aln, --caps io, -O1/-O2), the round-50 local-run
+;;;         table and nesting scale guard (tests/stdlib/codec/wasm_scale_test.aln, --caps io, -O1/-O2), the wasm_exec
+;;;         unaligned fast-path guards (tests/stdlib/codec/wasm_exec/wasm_exec_perf_test.aln, --caps io, -O1/-O2 and
+;;;         compact Wasm32), the round-50 local-run
 ;;;         regressions (tests/stdlib/codec/wasm_r50_regress_test.aln, --caps io, -O1/-O2) and the pathological-module heap bound
 ;;;         (tests/stdlib/codec/wasm_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2),
 ;;;         and the optimizer wasm_diet (tests/stdlib/codec/wasm_diet_test.aln: written cases and random modules run before and after)
@@ -7173,6 +7175,10 @@
       (ra run-modes "wasm_scale table and nesting limits" "tests/stdlib/codec/wasm_scale_test.aln" ("--strict-types" "--caps" "io") "SCALE_OK" (o1 o2))
       (ra run-modes "wasm_r50 local runs and 10,000 x 50,000 locals in < 1 s" "tests/stdlib/codec/wasm_r50_regress_test.aln"
         ("--strict-types" "--caps" "io") "R50_LOCALS_OK" (o1 o2))
+      (ra run-modes "wasm_exec unaligned fast paths" "tests/stdlib/codec/wasm_exec/wasm_exec_perf_test.aln"
+        ("--strict-types" "--caps" "io") "ALL_TESTS_PASSED" (o1 o2))
+      (rat run-wasm32-compact-marker "wasm_exec" "tests/stdlib/codec/wasm_exec/wasm_exec_perf_test.aln"
+        ("--strict-types" "--caps" "io") "ALL_TESTS_PASSED")
       (rat run-peak-live-cases "wasm_mem" "tests/stdlib/codec/wasm_mem_test.aln" strict ("case-cexpr" "case-elems" "case-body" "case-blocks" "case-brs")
         "WASM_MEM_OK" (mem 100663296 12884901888 0) (o1 o2))))
     (sec "wasm_checked" '((r run-marker-check "wasm_checked --caps none --strict-types"
