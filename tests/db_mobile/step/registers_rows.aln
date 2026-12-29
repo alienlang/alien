@@ -1,13 +1,13 @@
 ;;; Row-granularity joins and validation, digest vectors, and radix key mixing.
 (module step.registers_rows
-  (export g-row-gran-and-mix)
+  (export g-row-gran-and-mix alive-row rowgran-eq-p)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
   (import db_mobile.registers :as rg)
   (import step.registers_fixtures :only (all-of err= alive-cells ok-i64 is-pos-zero-val-p mk-tbl4))
 
   ;; An alive row-granularity row over a non-key tuple.
-  (def- alive-row ((pk i64) (ver rg/RegVer) (vals (vec dbt/DbVal))) -> rg/RowGranRow
+  (def alive-row ((pk i64) (ver rg/RegVer) (vals (vec dbt/DbVal))) -> rg/RowGranRow
     (rg/make-rowgranrow pk ver (rg/RowRegAlive vals)))
 
   ;; Build a SyncRow MobileTable with NON-FIRST primary key (pk-idx = 1): (name:str<=32 not null, id:i64, note:str<=32?).
@@ -20,7 +20,7 @@
       (val/make-mobiletable sc cids lims (val/SyncRow) nil 0)))
 
   ;; Structural equality on RowGranRow (verifies pk, version, alive/deleted tag, and digest).
-  (def- rowgran-eq-p ((a rg/RowGranRow) (b rg/RowGranRow)) -> bool
+  (def rowgran-eq-p ((a rg/RowGranRow) (b rg/RowGranRow)) -> bool
     (and (fx= (rg/rowgranrow-pk a) (rg/rowgranrow-pk b))
          (fx= (rg/regver-cmp (rg/rowgranrow-ver a) (rg/rowgranrow-ver b)) 0)
          (eq (match (rg/rowgranrow-val a) ((rg/RowRegDeleted) t) ((rg/RowRegAlive _) nil))

@@ -4,6 +4,7 @@
 (import step.registers_clocks :only (g-hlc g-live-join-and-digest g-write-replica-limit g-pack-counter-limit))
 (import step.registers_cells :only (g-cell-join-val g-join-one-sided-zero g-highest-hlc g-sparse-wide-rows g-bounds-and-errors g-bool-cell-tie g-byte-cell-tie g-cell-read-pk-limit))
 (import step.registers_rows :only (g-row-gran-and-mix))
+(import step.registers_canonical :only (g-canonical-bytes g-canonical-order g-exact-limits))
 
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
@@ -12,4 +13,5 @@
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-hlc g-cell-join-val g-join-one-sided-zero g-highest-hlc g-row-gran-and-mix
-                    g-live-join-and-digest g-sparse-wide-rows g-bounds-and-errors g-write-replica-limit g-bool-cell-tie g-byte-cell-tie g-pack-counter-limit g-cell-read-pk-limit) 1))
+                    g-live-join-and-digest g-sparse-wide-rows g-bounds-and-errors g-write-replica-limit g-bool-cell-tie g-byte-cell-tie g-pack-counter-limit g-cell-read-pk-limit
+                    g-canonical-bytes g-canonical-order g-exact-limits) 1))
