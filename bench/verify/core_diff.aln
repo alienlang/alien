@@ -309,9 +309,9 @@
   (def- host-faults ()
     (let* ((push "(xa-lean-push-regmem op (nth 1 ins) (nth 2 ins) (nth 3 ins) acc)")
            (scan "(let ((v (xa-umac-parse-mg-id-loop s 5 n 0))) (if (> v best) ")
-           (install (cat "(let*((bpf_buf ptr(alloca 512))(n_insns i64(call\\\"rt_build_seccomp_bpf\\\"bpf_buf(\n"
-                         "  arch-id)))(prog ptr(alloca 16)))(store i16 prog 0(trunc i16 n_insns))(store i64 prog 8("
-                         "ptr->i64 bpf_buf))(\n  $x12(sys seccomp 1 0(ptr->i64 prog))(sys-void exit_group 123)))"))
+           (install (cat "(let*((bpf_buf ptr(alloca 512))(n_insns i64(call\\\"rt_build_seccomp_bpf\\\"bpf_buf("
+                         "arch-id)))(prog ptr(alloca 16)))(store i16 prog 0(trunc i16 n_insns))(store i64 prog 8("
+                         "ptr->i64 bpf_buf))($x12(sys seccomp 1 0(ptr->i64 prog))(sys-void exit_group 123)))"))
            (done "(+ rep_len 4))(sys-void exit_group 0)(ret)))))))))")
            (step "(fx+ step 1)(+ mid 1)(cons(fx+(car tot)1)(cdr cr))")
            (bad "(fx+ step 1)mid(cons(fx+(car tot)1)(cdr cr))"))

@@ -454,7 +454,7 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
     ([`tools/eval/xa_eval_types.aln`](../tools/eval/xa_eval_types.aln)). Closed-world `def-` functions drop
     guards that every call site provably satisfies.
 - **`--no-typecheck` (`cflags` slot 6) & `--strict-types` (`cflags` slot 8)**:
-  - [`xa-cflags-with-tc`](../src/xa_comp_mod.aln#L95) manages `cflags` slot 6 (`no-tc`) and slot 8 (`strict-tc`) while preserving slots `0..5` and slot 7 (`pend`). Setting both slot 6 and slot 8 raises `CLI error: --strict-types cannot be combined with --no-typecheck`. `--strict-types` is also whitelisted in portable AIR [`rt_cli_is_bool_flag`](../src/xa_air_rt_w1_sys.aln#L450) ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)).
+  - [`xa-cflags-with-tc`](../src/xa_comp_mod.aln#L95) manages `cflags` slot 6 (`no-tc`) and slot 8 (`strict-tc`) while preserving slots `0..5` and slot 7 (`pend`). Setting both slot 6 and slot 8 raises `CLI error: --strict-types cannot be combined with --no-typecheck`. `--strict-types` is also whitelisted in portable AIR [`rt_cli_is_bool_flag`](../src/xa_air_rt_w1_sys.aln#L221) ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)).
   - `--no-typecheck` ([`xa-cmod-no-typecheck-p`](../src/xa_comp_mod.aln#L242)) skips offline type-inference
     rounds ([`xa-typ-infer-round`](../src/comp/types/xa_comp_types.aln#L973)), `XIF1` type merges, static
     typechecking ([`xa-typ-chk-defuns`](../src/comp/types/xa_comp_types_chk.aln#L1442), the `xa-gtyp-*` checker,
@@ -816,17 +816,17 @@ Alien has no mutable variables and no mutable globals. Because user values are s
 
 - Lowered user code emits **zero heap write barriers**; the few runtime routines that store into possibly-old objects use the `l.store.wb` barrier (`rt_rem_slot`).
 - Post-initialization constant globals live in **immortal read-only memory** (`0` static const roots scanned during GC).
-  - When deep-copying into the perm heap (AOT `--gc-size 65536` fallback or JIT constant freezing), [`rt_w1s_freeze_val_nolock`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1787) walks graphs iteratively with an explicit worklist in O(1) native stack.
+  - When deep-copying into the perm heap (AOT `--gc-size 65536` fallback or JIT constant freezing), [`rt_w1s_freeze_val_nolock`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1614) walks graphs iteratively with an explicit worklist in O(1) native stack.
 - A top-level `--jit-aln` unit builds its quote and bigint constants in the main heap at init;
   if the process is already multicore (parallel compile),
-  [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L715) freezes them into the perm heap before
+  [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L436) freezes them into the perm heap before
   top-level forms run, and otherwise the first `rt_w2p_enter_multicore` freezes them followed by one forced
   major GC (with `xa-try`'s `sandbox == 3` temporarily cleared across freeze and GC) so no actor, pool
   worker, or future can hold a constant that a main-thread GC moves.
 
 ### Init Prefix and Static Quote Images
 
-Everything a program allocates before its first user code runs is its **init prefix**: `xa_init_program` interns every symbol literal and builds quoted constants, then the zero-copy freeze retires that prefix ([`rt_w1s_promote_init_prefix`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1999)).
+Everything a program allocates before its first user code runs is its **init prefix**: `xa_init_program` interns every symbol literal and builds quoted constants, then the zero-copy freeze retires that prefix ([`rt_w1s_promote_init_prefix`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1810)).
 It stays resident in every process, setting the startup time and memory floor of `alien-compiler`, the compile daemon, and JIT hosts.
 
 - **Static quote DAG images (x86-64 ELF64, Win64 COFF, Linux AArch64 ELF64, and Apple Silicon Mach-O 64)**:
@@ -867,9 +867,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 - **Main thread**: demand-paged **`32 MiB`** nursery (backed by an adaptive old generation via Cheney
   copying collection; `--gc-size` overrides it). Once the init prefix retires, the program allocates in a
   **soft `1 MiB` young space** at its base
-  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L2003)) that each minor collection reuses
+  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1673)) that each minor collection reuses
   while survivors stay few, so a program with a small live set keeps a small resident set.
-  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L2016) grows it after a costly
+  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1686) grows it after a costly
   collection: `4*surv + 6*stk >= cur` (heap survival `>= 1/4` of `cur`, or main stack bytes / 8 `>= 1/6`)
   doubles `cur`, jumping to the whole nursery only after proven sustained multi-collection survival (either
   no temporary lift with `cur >= 2 MiB`, `surv >= cur/4`, prior old live `prev_gl >= 512 KiB`, and either
@@ -884,11 +884,11 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   so repeated medium-buffer loops avoid GC churn without overshooting to `nursery-size`). Programs whose
   startup prefaults the nursery (compiler-sized static quote images of 64Ki+ cells, a large init program,
   or 4+ MiB of constants) prefault growth in a background helper
-  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L2098)); on Linux x86-64/AArch64, bulk
-  virgin-page write population in [`rt_w1s_thp_hint`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L438)
+  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1734)); on Linux x86-64/AArch64, bulk
+  virgin-page write population in [`rt_w1s_thp_hint`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L314)
   inward-aligns to page granularity (4 KiB x86-64, 16 KiB AArch64) and honors `ALIEN_NO_PREFAULT=1` in O(1)
   via `rt_slab_pool+128` in static binaries (`--lib` objects do not read `ALIEN_NO_PREFAULT`). A compile run
-  (`--out-elf` or `--out-elf-hex`, [`rt_w1s_compile_run_p`](../src/xa_air_rt_w1_sys.aln#L643)) starts with
+  (`--out-elf` or `--out-elf-hex`, [`rt_w1s_compile_run_p`](../src/xa_air_rt_w1_sys.aln#L290)) starts with
   the whole nursery, since it allocates tens of MiB anyway, and a Tier-1 sandbox lifts the soft limit on
   entry.
 - **Fork-join pool workers**: **`16 MiB`** `MAP_NORESERVE` nursery (capped by `--gc-size`) starting at a
@@ -906,7 +906,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   (`64 KiB..128 MiB`, strictly guarded by `m[16] == 0` so `SHARED_BIN` subtag-144 slabs are never pooled)
   are metadata-scrubbed and returned to a thread-safe bounded process reuse pool
   ([`rt_slab_pool`](../src/be/a64/xa_be_a64_prog_a.aln#L178) /
-  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1435): normal cap of 2400 slabs /
+  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1152): normal cap of 2400 slabs /
   `<= 72 MiB` single-threaded (and `--lib`/Apple), mixed cap `<= 128 MiB` when holding at most one oversized
   slab in `(36 MiB, 128 MiB]` with normal slabs always `<= 72 MiB`, or 2400 slabs / `<= 193 MiB` static
   multicore when `rt_pool_nworkers > 0`, whatever their sizes. The list holds at most 64 distinct size groups
@@ -920,7 +920,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   static Path C major GC after a `>= 32 MiB` LOS drop when pooled bytes exceed the active pool cap
   (`72 MiB` single-threaded, `193 MiB` when pool workers are active, with `> 1` slab pooled; the pure-LOS
   major sweep does not perform that drain), or Linux/Apple `ENOMEM` for valid sizes).
-  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1495) allocates non-moving slabs
+  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1190) allocates non-moving slabs
   directly both for `pmap-vec` workers (`64 KiB..16 MiB` from `rt_slab_pool` or direct `mmap` on pool miss
   without batched `MADV_POPULATE_WRITE` so parallel workers fault under per-VMA locks without `mmap_lock`
   serialization or sparse RSS blowup, enabling zero-copy exclusive hold transfer via `rt_w2p_sbin_take` in
@@ -979,7 +979,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   [`rt_nur_rsv_base`](../src/be/a64/xa_be_a64_prog_a.aln#L178)/[`rt_nur_rsv_end`](../src/be/a64/xa_be_a64_prog_a.aln#L178);
   skipped under sandbox workers or when `RLIMIT_AS`/`RLIMIT_DATA` is below 16x the 4x reservation).
   When the nursery runs out while a `with-arena` frame is open (outside the sandbox),
-  [`rt_alloc_slow`](../src/air/rt/xa_air_rt_core.aln#L468) raises the young-space end (TC `nursery-end`,
+  [`rt_alloc_slow`](../src/air/rt/xa_air_rt_core.aln#L377) raises the young-space end (TC `nursery-end`,
   mirrored in the pinned heap-limit register) by one nursery size instead of collecting, so scopes whose
   temporaries stay live (e.g. parse-then-walk) are never copied and keep their allocation-order locality.
   Young-range checks use TC `nursery-end`; the outermost scope's normal exit and every non-sandbox GC drop
@@ -1025,9 +1025,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 
 ### Lock-Free SWAR Symbol Table
 
-- Symbol interning ([`rt_intern_buf`](../src/air/rt/xa_air_rt_core_str.aln#L334)) uses a **lock-free read-only hash table** (`65,536` native / `16,384` Wasm32 buckets) with **8-byte SWAR ASCII-lowercase** comparison and keyed `wymix` hashing ([`rt_hash_seed`](../src/be/a64/xa_be_a64_prog_a.aln#L178)).
+- Symbol interning ([`rt_intern_buf`](../src/air/rt/xa_air_rt_core_str.aln#L96)) uses a **lock-free read-only hash table** (`65,536` native / `16,384` Wasm32 buckets) with **8-byte SWAR ASCII-lowercase** comparison and keyed `wymix` hashing ([`rt_hash_seed`](../src/be/a64/xa_be_a64_prog_a.aln#L178)).
   - Inserts run under `rt_sym_lock` and publish with release stores, so lock-free lookups on AArch64 see fully initialized symbols ([AIR §8](air.md#8-memory-model-and-atomics)).
-- Symbols interned into the young heap mark their bucket in a **young-symbol bitmap** after the table ([`rt_w2p_sym_young`](../src/air/rt/xa_air_rt_w2_par.aln#L1153)), so minor GC sweeps only marked buckets ([`rt_w2p_sym_sweep_table`](../src/air/rt/xa_air_rt_w2_par.aln#L1168)); major GC walks the whole table.
+- Symbols interned into the young heap mark their bucket in a **young-symbol bitmap** after the table ([`rt_w2p_sym_young`](../src/air/rt/xa_air_rt_w2_par.aln#L925)), so minor GC sweeps only marked buckets ([`rt_w2p_sym_sweep_table`](../src/air/rt/xa_air_rt_w2_par.aln#L931)); major GC walks the whole table.
 - Remote actor wire decoding enforces an **8 MiB remote-symbol quota** so untrusted or malformed peers cannot exhaust symbol table memory.
 
 ### Nestable `xa-try` Runtime Internals
@@ -1037,7 +1037,7 @@ Outside sandboxes, [`xa-try`](api-reference.md#higher-order-call-parsing-formatt
 - **Per-frame TC save/restore**: Each [`rt_b_xa_try`](../src/be/a64/xa_be_a64_prog_a.aln#L373) frame stack-saves and restores the enclosing unwind and runtime slots on both normal return and error catch:
   - Trap and unwind slots: `TC+320` (active trap/sandbox mode), `TC+344..392` (host `fp`/`sp`, unwind target [`rt_try_catch`](../src/be/a64/xa_be_a64_prog_a.aln#L417), and callee-saved register slots), `TC+208`/`TC+224` (`catch-return` barrier chain), `TC+496` (capability mask), and `TC+504` (stack red-zone limit).
   - Sandbox and JIT slots: `TC+63400` (sandbox [`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map) sorter pointer) and `TC+63408` (per-try JIT arena chain stop pointer).
-  - Arena and GC slots: `TC+65496` (arena stack top, unwound on error via [`rt_arena_unwind_to`](../src/air/rt/xa_air_rt_core.aln#L385)) and `TC+65528` / `TC+69656..69696` (evacuation budget & parallel-job tracking).
+  - Arena and GC slots: `TC+65496` (arena stack top, unwound on error via [`rt_arena_unwind_to`](../src/air/rt/xa_air_rt_core.aln#L325)) and `TC+65528` / `TC+69656..69696` (evacuation budget & parallel-job tracking).
 - **GC-safe callee-saved root reload**: Because allocations or Cheney collections may run inside the `xa-try` thunk before an error unwinds, the catch path reloads GC-updated callee-saved roots from the rooted `rt_b_xa_try` stack frame rather than relying on stale pre-call register copies.
 - **Actor selective-receive stash preservation (`TC+65480`)**: When an error inside `xa-try` unwinds and unmaps dying JIT arenas up to the saved `TC+63408` stop marker, any live actor selective-receive stash rooted in `TC+65480` is evacuated out of the expiring arena before unmapping so outer [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes) state is never lost or left dangling.
 - **Sandbox boundary**: Entering `xa-try` when `TC+320` indicates an active sandbox (neither `0` nor `3`) immediately fails closed with `"xa-try is not available inside a sandbox"`.
@@ -1054,7 +1054,7 @@ Pure-by-default semantics unlock **zero-copy borrowed fork-join parallelism**:
 - Caller scratch-heap swap + [`with-arena`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) frame isolation keep worker allocations isolated while returning results cleanly to the caller.
 - Traps in parallel workers are reconciled with **deterministic lowest-index trap capture**.
 - **Per-context task output arenas**: each pool worker owns an open chunk in its thread context. The L0
-  stealing caller uses one in its scratch block. [`rt_w2p_poa_alloc`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L177)
+  stealing caller uses one in its scratch block. [`rt_w2p_poa_alloc`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L69)
   rounds each request including headers to 64 bytes. When it needs a new chunk, it requests 64 KiB, 256 KiB,
   1 MiB or 4 MiB from the transfer block cache for aligned requests up to 16 KiB, 64 KiB, 349504 bytes or
   1398080 bytes, respectively. An empty arena can start with a seeded 1 MiB chunk for a flat result up to
@@ -1350,7 +1350,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
     `smmla`), `gap-wasm-relaxed-u4s8-dot` (Wasm32 `i32x4.relaxed_dot_i8x16_i7x16_add_s`, currently lowered
     via portable `v.sdot`), and `gap-runtime-dispatch-q8` (AArch64 runtime `AT_HWCAP` multi-versioning).
 - **Wasm32 `i32-vec` arena-spill FBIP copy-on-write memory growth (resolved)**:
-  [`rt_w1d_vec_writable`](../src/air/rt/xa_air_rt_w1_data.aln#L496) and its Wasm32 inline fast path
+  [`rt_w1d_vec_writable`](../src/air/rt/xa_air_rt_w1_data.aln#L494) and its Wasm32 inline fast path
   ([`xa-be-wasm-emit-call-inline`](../src/be/wasm/xa_be_wasm_cfg.aln#L1831)) now accept mutable thread-local
   old-space scalar packed vectors (`[old-start, old-bump)`) even when `arena-depth != 0` on single-threaded
   Wasm32 (every caller is a certified affine scalar-leaf mutation with zero GC pointers, while
