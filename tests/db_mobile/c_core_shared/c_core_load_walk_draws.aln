@@ -1,0 +1,81 @@
+;;; tests/db_mobile/c_core_shared/c_core_load_walk_draws.aln -- Topic checks for the adm_s_load_walk differential driver.
+
+(module c_core_shared.c_core_load_walk_draws
+  (import c_core_shared.walk_block :only (slot uslot sfx put put4 put-all copy-slots zero-slots rnd look draw-span claim))
+  (import c_core_shared.c_core_load_walk_kit :only (pick tab-slot))
+  (export draw apply-entry gen-plan)
+
+  ;; Small 4 KiB read outcome: BUSY, IO, malformed, CORRUPT above max raw, CAPACITY_EXCEEDED with the size above
+  ;; 4 KiB, or OK with a full or short buffer.
+  (def draw-small ((m int) (e i64) (r i64) (w i64) (f int) (mr int)) -> i64 !ffi
+    (let ((x (fxmod r 10)))
+      (cond
+        ((fx< x 3) (put4 m e (at (vec -20 -16 9) x) 3 0 0))
+        ((> f mr) (put4 m e -6 3 0 0))
+        ((> f 4096) (put4 m e -11 3 f 0))
+        (t (put4 m e 0 3 f (if (and (fx= x 3) (> f 0)) (mod w f) f))))))
+
+  ;; Bytes framed for one chunk of want bytes: file chunks (src 1) re-frame a short read 1 time in 5.
+  (def- chunk-sent ((want i64) (src i64) (r i64) (w i64)) -> i64
+    (if (and (fx= src 1) (fx= (fxmod r 5) 0))
+      (let* ((half (fx/ want 2)) (n (fx+ half (fx+ 1 (fxmod w (fx- want half)))))) (if (fx< n want) n want))
+      want))
+
+  ;; Sealed open (op 4), full read (op 5), or unseal (op 6) outcome after a random status.
+  (def- draw-heap ((m int) (e i64) (op i64) (r i64) (w i64) (f int)) -> i64 !ffi
+    (let ((st (pick r)) (r2 (rnd m)))
+      (cond
+        ((not (fx= st 0)) (put4 m e st 0 0 0))
+        ((fx= op 4) (put4 m e (if (fx= (fxmod r2 13) 0) -6 0) 2 0 (fxmod w 3145728)))
+        ((fx= op 5) (put4 m e 0 2 0 (if (and (fx= (fxmod r2 7) 0) (> f 0)) (mod w f) f)))
+        (t (put4 m e 0 2 0 (if (fx= (fxmod r2 3) 0) (fxmod w 3145728) (mod w (+ (slot m 36) 4097))))))))
+
+  ;; Draw the outcome of the walker's current request rq into the next table entry of its op; returns the entry slot
+  ;; or -1 when op is out of range or its table is full.
+  (def- draw ((m int) (op i64)) -> i64 !ffi
+    (let ((c (claim m op 7 26 (if (fx= op 3) 192 4))))
+      (if (fx< c 0)
+        -1
+        (let* ((e (tab-slot op c)) (f (uslot m 25)) (r (rnd m)) (w (rnd m)))
+          (case op
+            (0 (let ((st (pick r))) (if (fx= st 0) (put4 m e 0 1 f 0) (put4 m e st 0 0 0))))
+            (1 (put4 m e (look (vec 1 1 -21 3) (fxmod r 8) 0) 0 0 0))
+            (2 (draw-small m e r w f (slot m 24)))
+            (3 (if (fx= (fxmod r 23) 0)
+                 (put4 m e -16 0 0 0)
+                 (put4 m e 0 4 0 (chunk-sent (sfx m 16) (sfx m 17) (rnd m) w))))
+            (else (draw-heap m e op r w f)))))))
+
+  ;; Apply table entry e to the walker loop {fsz, got, sent} as the caller's executor does, hand the loop to the walker (ws[5], ws[6],
+  ;; and for a chunk ws[12]) and return the entry's status.
+  (def apply-entry ((m int) (e i64) (op i64)) -> int !ffi
+    (let ((mask (sfx m (fx+ e 1))))
+      (if (fx= (fxand mask 1) 0) 0 (put m 35 (slot m (fx+ e 2))))
+      (if (fx= (fxand mask 2) 0) 0 (put m 36 (slot m (fx+ e 3))))
+      (if (fx= (fxand mask 4) 0) 0 (put m 37 (slot m (fx+ e 3))))
+      (if (fx= op 3) (put m 12 (slot m 37)) 0)
+      (copy-slots m 5 35 2)
+      (slot m e)))
+
+  ;; Draw one file size biased toward the 84-byte mmap floor, 4 KiB stack, 1 MiB chunk, max raw, and >= 2^63 edges.
+  (def- pick-f ((m int) (mr i64)) -> int !ffi
+    (let ((x (fxmod (rnd m) 15)))
+      (if (fx= x 8)
+        (+ 9223372036854775808 (+ (* (rnd m) 2147483648) (rnd m)))
+        (draw-span m x (vec (vec 0 0) (vec 1 83) (vec 84 4000) (vec 4095 3) (vec 4097 1048576) (vec 1048575 3) (vec 1048577 3145728)
+                            (vec mr 2) (vec 0 0) (vec 1 4096) (vec 0 (fx+ mr 1)))))))
+
+  ;; Draw one plan into the plan slots and the walker inputs ws[0..5), resetting the loop, fill counts, and traces.
+  (def gen-plan ((m int)) -> i64 !ffi
+    (let* ((mr (at (vec 16777216 28311552 67371192 67108948 67113060 3145728 5000) (fxmod (rnd m) 7)))
+           (f (pick-f m mr))
+           (fk (fxmod (rnd m) 2)) (sl (fxmod (rnd m) 2))
+           (mm (if (fx< (fxmod (rnd m) 5) 2) 1 0)) (sk (if (fx= (fxmod (rnd m) 4) 0) 0 (fx+ 1 (fxmod (rnd m) 6))))
+           (xs (fxmod (rnd m) 6))
+           (xl (if (fx= xs 2) f (draw-span m xs (vec (vec 0 0) (vec 0 0) (vec 0 0) (vec 0 84) (vec (fx+ mr 1) 100) (vec 84 (fx- mr 83)))))))
+      (zero-slots m 0 39)
+      (put-all m 19 (vec fk sl mm sk 0 mr 0)) (put m 23 xl) (put m 25 f)
+      (put m 1 (fxor fk (fxor (fx* 2 sl) (fx* 4 mm))))
+      (put m 2 xl) (put m 3 mr) (put m 4 sk)))
+
+)

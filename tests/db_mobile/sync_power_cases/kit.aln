@@ -1,0 +1,12 @@
+;;; Topic checks for the sync power suite.
+
+(module sync_power_cases.kit
+  (import result :as res)
+  (import admq_device_fixtures :as fx)
+  (import sync_power_world :only (World WorldR stop-code))
+  (export done)
+
+  ;; World after a step that cannot fail.
+  (def done ((r WorldR)) -> World (match r ((res/Ok w) w) ((res/Err s) (error (fx/status-msg (stop-code s))))))
+
+)

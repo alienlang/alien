@@ -1,0 +1,96 @@
+;;; tests/db_mobile/c_core_shared/c_core_load_walk_oracle.aln -- Topic checks for the adm_s_load_walk differential driver.
+
+(module c_core_shared.c_core_load_walk_oracle
+  (import c_core_shared.walk_block :only (slot uslot sfx put put4 bump zero-slots))
+  (import c_core_shared.c_core_load_walk_kit :only (tab-slot))
+  (export ref-run)
+
+  ;; Oracle request {op, a, b, c, d}: record it (first 400), then replay the op's next drawn outcome into the oracle's
+  ;; {fsz, got, sent} under its mask and return its status, or -98 once the walker never drew that many requests of op.
+  (def- ref-env ((m int) (op i64) (a int) (b int) (c int) (d int)) -> int !ffi
+    (let ((n (bump m 33))
+          (k (bump m (fx+ 4912 op))))
+      (if (fx< n 400) (put m (fx+ (put4 m (fx+ 2912 (fx* n 5)) op a b c) 4) d) 0)
+      (if (fx>= k (sfx m (fx+ 26 op)))
+        -98
+        (let* ((e (tab-slot op k))
+               (mask (sfx m (fx+ e 1))))
+          (if (fx= (fxand mask 1) 0) 0 (put m 4919 (slot m (fx+ e 2))))
+          (if (fx= (fxand mask 2) 0) 0 (put m 4920 (slot m (fx+ e 3))))
+          (if (fx= (fxand mask 4) 0) 0 (put m 4921 (slot m (fx+ e 3))))
+          (slot m e)))))
+
+  ;; The plan result of a failed status: a positive one is malformed (BAD_ARG).
+  (def- ref-st ((st int)) -> int
+    (if (< st 0) st -1))
+
+  ;; Legacy chunk loop from offset off over tot bytes of src (1 file, 2 buffer), at most 1 MiB each; 2 once all were sent.
+  (def- ref-stream ((m int) (src i64) (tot int) (off int)) -> int !ffi
+    (if (>= off tot)
+      2
+      (let ((want (if (> (- tot off) 1048576) 1048576 (- tot off))))
+        (put m 4921 0)
+        (let ((st (ref-env m 3 off want src tot))
+              (sent (uslot m 4921)))
+          (if (= st 0) (ref-stream m src tot (+ off (if (> sent want) want sent))) (ref-st st))))))
+
+  ;; Legacy size request: 1 once the size is known and within max raw.
+  (def- ref-size ((m int)) -> int !ffi
+    (let ((st (ref-env m 0 0 0 0 0)))
+      (cond
+        ((not (= st 0)) (ref-st st))
+        ((> (uslot m 4919) (uslot m 24)) -6)
+        (t 1))))
+
+  ;; Legacy mmap attach of an in-bounds file: 2 when mapped, 1 or 0 to read it with or without a known size, or the error.
+  (def- ref-attach ((m int)) -> int !ffi
+    (if (= (slot m 21) 0)
+      0
+      (let* ((xl (uslot m 23))
+             (have (if (= xl 0) (ref-size m) 0))
+             (ml (if (= xl 0) (uslot m 4919) xl)))
+        (if (or (< have 0) (< ml 84) (> ml (uslot m 24)))
+          have
+          (let ((st (ref-env m 1 ml 0 0 0)))
+            (cond ((= st 1) 2) ((= st 0) have) (t (ref-st st))))))))
+
+  ;; Legacy 4 KiB read of an unsealed file of unknown size: 3 when it holds the file, 1 when only the size came back
+  ;; (CAPACITY_EXCEEDED), 0 to ask for the size (BUSY), or the error.
+  (def- ref-small ((m int)) -> int !ffi
+    (let ((st (ref-env m 2 0 0 0 0)))
+      (cond ((= st 0) 3) ((= st -11) 1) ((= st -20) 0) (t (ref-st st)))))
+
+  ;; Legacy buffer fill: the sealed segment open, or the whole read, which a sealed log then unseals; 0 or the error.
+  (def- ref-fill ((m int) (sealed bool)) -> int !ffi
+    (if (and sealed (= (slot m 19) 0))
+      (if (= (slot m 22) 0)
+        -6
+        (let ((st (ref-env m 4 0 0 0 0))) (if (= st 0) 0 (ref-st st))))
+      (let* ((s5 (ref-env m 5 (if (and (not sealed) (<= (uslot m 4919) 4096)) 1 2) 0 0 0))
+             (st (if (and (= s5 0) sealed) (ref-env m 6 0 0 0 0) s5)))
+        (if (= st 0) 0 (ref-st st)))))
+
+  ;; Legacy read of a file that was not mapped; have tells whether its size is known.
+  (def- ref-read ((m int) (have int)) -> int !ffi
+    (let* ((sealed (not (= (slot m 20) 0)))
+           (h (if (or sealed (= have 1)) have (ref-small m)))
+           (z (if (= h 0) (ref-size m) h)))
+      (cond
+        ((< z 0) z)
+        ((and (not sealed) (= z 1) (> (uslot m 4919) 1048576)) (ref-stream m 1 (uslot m 4919) 0))
+        (t (let ((st (if (= z 3) 0 (ref-fill m sealed)))
+                 (got (uslot m 4920)))
+             (cond
+               ((not (= st 0)) st)
+               ((> got 1048576) (ref-stream m 2 got 0))
+               (t (put m 34 got) 0)))))))
+
+  ;; Independent oracle: replay the walker's drawn outcome table through the retired adm_core.c load plan; leaves {requests,
+  ;; inline bytes} in slots 33..34 and its request trace at 2912, and returns the plan result.
+  (def ref-run ((m int)) -> int !ffi
+    (zero-slots m 33 35)
+    (zero-slots m 4912 4922)
+    (let ((r (ref-attach m)))
+      (if (or (< r 0) (= r 2)) r (ref-read m r))))
+
+)

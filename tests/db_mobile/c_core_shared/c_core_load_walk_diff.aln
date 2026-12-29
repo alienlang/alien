@@ -1,0 +1,38 @@
+;;; tests/db_mobile/c_core_shared/c_core_load_walk_diff.aln -- Topic checks for the adm_s_load_walk differential driver.
+
+(module c_core_shared.c_core_load_walk_diff
+  (import c_core_shared.walk_block :only (Walk make-walk slot uslot sfx drive same-trace tally-run fmt))
+  (import c_core_shared.c_core_load_walk_draws :only (draw apply-entry gen-plan))
+  (import c_core_shared.c_core_load_walk_oracle :only (ref-run))
+  (export lw step diff-one)
+
+  (extern-c c-walk "adm_s_load_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+
+  ;; Slots: ws[0..14) at 0, rq[0..5) at 14, plan {fk, sl, mm, sk, xl, mr, f} at 19, per-op table fill counts at 26, oracle out
+  ;; {n, got} at 33, walker loop {fsz, got, sent, n} at 35, stats at 40, outcome table at 48 (op 3 owns entries 0..192, ops 0..2 and
+  ;; 4..6 own 4 each; entry {st, mask, fsz, val}), walker trace at 912, oracle trace at 2912 (400 requests of 5 slots each), oracle
+  ;; table cursors at 4912 (7 ops), and the oracle's own {fsz, got, sent} at 4919.
+  (def lw () -> Walk (make-walk "load walk" 14 5 3 38 912 2912 400))
+
+  ;; The walker under test.
+  (def step ((ws int) (rc int) (rq int)) -> int !ffi (c-walk ws rc rq))
+
+  ;; Stats slot of the request at slot b: file chunk, buffer chunk, mmap attach, or other.
+  (def- req-kind ((m int) (b i64)) -> i64 !ffi
+    (case (sfx m b) (3 (if (= (slot m (fx+ b 3)) 2) 44 43)) (1 45) (else 46)))
+
+  ;; Run one randomized plan through the walker and the oracle; prints a diagnostic and returns 1 on mismatch.
+  (def diff-one ((m int) (it i64)) -> i64 (!io !ffi)
+    (gen-plan m)
+    (let* ((kb (drive (lw) step m 0 draw apply-entry)) (rb (if (= (slot m 0) -1) kb -97))
+           (gb (if (= kb 0) (slot m 36) 0))
+           (ra (ref-run m))
+           (na (sfx m 33)) (ga (slot m 34)))
+      (if (and (= ra rb) (= ga gb) (same-trace (lw) m na))
+        (progn (tally-run (lw) m (cond ((= ra 0) 40) ((= ra 2) 41) (t 42)) na req-kind) 0)
+        (progn
+          (print (fmt "[FAIL] core_s load walk it=% fk=% sl=% mm=% sk=% f=% xl=% mr=% ref=%/%/% walk=%/%/%"
+                      (list it (slot m 19) (slot m 20) (slot m 21) (slot m 22) (uslot m 25) (uslot m 23) (slot m 24) ra ga na rb gb (slot m 38))))
+          1))))
+
+)
