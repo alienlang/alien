@@ -4,6 +4,7 @@
 ;;; The checks live by topic under tests/media/tile_suite/ (plus tile/png_cases); this file only runs them in order.
 
 (import tile.png_cases :as tp)
+(import tile.png_mods.palette_tiles :only (test-palette-tiles))
 (import tile_suite.roi :only (test-geom test-png-roi-parity test-jpeg-roi-parity))
 (import tile_suite.work :only (test-48mp-and-scratch-caps test-adversarial-work test-jpeg-marker-work-edge
         test-jpeg-marker-work test-validate-tail))
@@ -32,6 +33,7 @@
   (tp/test-png-container)
   (test-container-parity-webp-bmp)
   (tp/test-png-streaming)
+  (test-palette-tiles)
   (test-jpeg-budget-step-clamp)
   (test-jpeg-budget-step-huff)
   "MEDIA_TILE_OK")
