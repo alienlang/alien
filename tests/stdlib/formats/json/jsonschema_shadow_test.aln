@@ -7,6 +7,7 @@
 
 (import jtools.jsonpath :as jp)
 (import jsonschema :as js)
+(import jsonschema_compile :as sc)
 (import jsonschema_format :as fmt)
 (import result :as res)
 
@@ -44,6 +45,79 @@
             (and (equal (js/js-error-text a) "/a~1~0: string is shorter than 2 characters (/$defs/limit/minLength)")
                  (equal (js/js-error-text b) "/z: expected boolean, got number (/properties/z/type)")))
            (_ nil)) "canonical property order and escaped error paths")))
+
+;; Pins the exact compile error, including first-error precedence.
+(def- check-compile-error ((schema jp/JVal) (opts js/JsOpts) (want str)) -> i64
+  (chk (match (js/js-compile-opts schema opts) ((res/Err e) (equal e want)) (_ nil)) want))
+
+;; References retain the resolved value, its location and its resource base, without changing the pending order.
+(def- check-ref-queue () -> i64
+  (let* ((opts (js/jsopts-with-base-uri (js/default-js-opts) "https://example.org/root"))
+         (s (compile-fmt (cat "{\"$ref\":\"#/$defs/x~1y/allOf/0\",\"$defs\":{\"x/y\":{"
+                             "\"$id\":\"https://example.org/inner\",\"allOf\":[{\"$ref\":\"#leaf\"}],"
+                             "\"$defs\":{\"x\":{\"$anchor\":\"leaf\",\"type\":\"integer\"}}}}}")))
+         (_ (chk (eq (js/js-valid? s (jp/JInt 7)) t) "pointer under nested resource then anchor"))
+         (_ (chk (match (js/js-validate s (jp/JStr "x"))
+                   ((res/Err (cons e nil)) (equal (js/schemaerror-schema-path e) "/$defs/x~1y/$defs/x/type"))
+                   (_ nil)) "reference target retains the exact location"))
+         (local (compile-fmt (cat "{\"$ref\":\"https://example.org/inner#/hidden\",\"$defs\":{\"r\":{"
+                                 "\"$id\":\"https://example.org/inner\",\"hidden\":{\"$ref\":\"#leaf\"},"
+                                 "\"$defs\":{\"x\":{\"$anchor\":\"leaf\",\"const\":7}}}}}")))
+         (_ (chk (js/js-valid? local (jp/JInt 7)) "unindexed target inherits resource base"))
+         (b (compile-fmt "{\"allOf\":[{\"$ref\":\"#/$defs/f\"},{\"$ref\":\"#/$defs/f\"}],\"$defs\":{\"f\":false}}"))
+         (_ (chk (and (fx= (js/js-schema-size b) 4) (not (js/js-valid? b (jp/JInt 0)))) "duplicate pointer to false"))
+         (_ (chk (match (js/js-validate (compile-fmt "{\"$ref\":\"#/$defs/f\",\"$defs\":{\"f\":false}}") (jp/JNull))
+                   ((res/Err (cons e nil)) (and (equal (js/schemaerror-schema-path e) "/$defs/f")
+                                               (equal (js/schemaerror-keyword e) "$ref")))
+                   (_ nil)) "queued false schema reports its reference keyword"))
+         (inline (compile-fmt "{\"properties\":{\"a\":{\"$ref\":\"#/properties/z\"},\"z\":{\"const\":2}}}"))
+         (_ (chk (and (fx= (js/js-schema-size inline) 3) (js/js-valid? inline (pj "{'a':2,'z':2}"))
+                     (not (js/js-valid? inline (pj "{'a':3,'z':2}")))) "pending pointer already compiled inline"))
+         (_ (check-compile-error (pj "{'$ref':'#/$defs/gone'}") (js/jsopts-with-max-nodes opts 1)
+                                 "jsonschema: /$ref: jsonschema: reference target /$defs/gone does not exist"))
+         (_ (check-compile-error (pj "{'$ref':'#/$defs/x','$defs':{'x':null}}") opts
+                                 "jsonschema: /$defs/x: a schema must be an object or a boolean"))
+         (_ (check-compile-error (pj "{'allOf':[{'$ref':'#/$defs/a'},{'$ref':'#/$defs/b'}],'$defs':{'a':{'type':0},'b':{'pattern':0}}}") opts
+                                 "jsonschema: /$defs/b/pattern: must be a string"))
+         (_ (check-compile-error (pj "{'$ref':'#/$defs/a','$defs':{'a':{'type':0},'b':{'$dynamicAnchor':'b','pattern':0}}}")
+                                 (js/jsopts-with-max-nodes opts 2)
+                                 "jsonschema: /$defs/a/type: must be a type name or an array of type names")))
+    (check-compile-error (pj "{'$defs':{'hidden':{'$dynamicAnchor':'x','type':0}}}") opts
+                         "jsonschema: /$defs/hidden/type: must be a type name or an array of type names")))
+
+;; Creates nested unused definitions directly so the JSON reader's own depth cap is not involved.
+(def- nest-defs ((n i64) (leaf jp/JVal)) -> jp/JVal
+  (if (fx= n 0) leaf (nest-defs (fx- n 1) (jp/JObj (map "$defs" (jp/JObj (map "x" leaf)))))))
+
+;; Every JSON value kind, including non-schemas, must hit the indexing limit in unused $defs.
+(def- check-depth-leaves ((xs (list jp/JVal)) (depth i64)) -> i64
+  (cond
+    ((fx> depth 516) 0)
+    ((null xs) (check-depth-leaves (list (jp/JObj (map)) (jp/JBool t) (jp/JBool nil) (jp/JNull) (jp/JArr (vec))
+                                        (jp/JStr "") (jp/JInt 0) (jp/JFloat 0.5) (jp/JBig "9007199254740993")) (fx+ depth 1)))
+    (t
+     (let* ((opts (js/default-js-opts)) (v (nest-defs depth (car xs)))
+            (_ (if (fx> depth 512)
+                 (check-compile-error v opts "jsonschema: schema nesting exceeds 512 levels")
+                 (chk (match (js/js-compile-opts v opts) ((res/Ok s) (fx= (js/js-schema-size s) 1)) (_ nil))
+                      "unused definition at legal depth"))))
+       (check-depth-leaves (cdr xs) depth)))))
+
+;; Creates an inline items chain so the root must drain children even without references.
+(def- nest-items ((n i64) (leaf jp/JVal)) -> jp/JVal
+  (if (fx= n 0) leaf (nest-items (fx- n 1) (jp/JObj (map "items" leaf)))))
+
+;; Pins the root depth, complete inline node table and indexed base on the no-reference path.
+(def- check-root-freeze () -> i64
+  (let* ((v (nest-items 512 (jp/JBool nil)))
+         (opts (js/default-js-opts))
+         (_ (chk (match (js/js-compile-opts v opts) ((res/Ok c) (fx= (js/js-schema-size c) 513)) (_ nil))
+                  "inline schema reaches depth 512"))
+         (_ (check-compile-error (nest-items 1 v) opts "jsonschema: schema nesting exceeds 512 levels")))
+    (chk (match (sc/compile-schema (pj "{'$id':'https://example.org/new','items':false}") 2020 nil 2 "urn:alien:jsonschema" nil)
+           ((res/Ok c) (and (equal (sc/cschema-root-base c) "https://example.org/new")
+                           (fx= (sc/node-kind (at (sc/cschema-nodes c) 1)) 0)))
+           (_ nil)) "frozen root retains its indexed base and child table")))
 
 ;; Checks the first malformed bound and both validation errors in keyword order.
 (def- check-bound-order ((malformed str) (compile-error str) (src str) (inst str) (first str) (second str)) -> i64
@@ -293,6 +367,9 @@
                                  "{\"minLength\":10,\"maxLength\":5}" "\"abcdefg\""
                                  "(root): string is shorter than 10 characters (/minLength)"
                                  "(root): string is longer than 5 characters (/maxLength)"))
+         (_ (check-ref-queue))
+         (_ (check-depth-leaves nil 507))
+         (_ (check-root-freeze))
          (_ (check-slot-matrix))
          (_ (check-format "date" (vec "'2024-02-29'" "'2000-02-29'") (vec "'2023-02-29'" "'1900-02-29'" "'2024-2-29'" "''" "0")))
          (_ (check-format "ipv4" (vec "'10.0.0.255'") (vec "'10.0.0.256'" "'01.0.0.1'" "'1.2.3'")))

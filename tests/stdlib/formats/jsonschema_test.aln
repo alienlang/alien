@@ -8,11 +8,13 @@
 ;;; unevaluatedProperties/unevaluatedItems, error records and compile errors), RFC 6901/6902/7396 (pointer escapes,
 ;;; all six operations, atomic rollback, self-descendant moves, merge patches and 500 randomized diff round trips)
 ;;; and JMESPath (identifiers through functions and error kinds). A SHA-256 digest of every result is pinned, so
-;;; every mode and AArch64 must agree exactly.
+;;; every mode and AArch64 must agree exactly. Compiler regressions separately pin parent answers for reference
+;;; queues, dynamic anchor tables and scope, dialects, ordered error text, and exact node and depth limits.
 
 (import jtools.jsonpath :as jp)
 (import jtools.jsonpatch :as jpt)
 (import jsonschema :as js)
+(import jsonschema_compile :as comp)
 (import query.jmespath :as jm)
 (import result :as res)
 (import formats_test_helpers :as th)
@@ -820,6 +822,154 @@
       (jq d "a $" "!syntax"))))
 
 ;; ---------------------------------------------------------------------------
+;; Compiler queue, drain and freeze regressions
+;; ---------------------------------------------------------------------------
+
+;; Raises immediately for a compiler regression without changing the existing compliance transcript.
+(def- compiler-check ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "jsonschema_test compiler FAIL: " msg))))
+
+;; Pins the complete compile error, including first-error precedence.
+(def- check-compile-error ((v jp/JVal) (opts js/JsOpts) (want str)) -> i64
+  (match (js/js-compile-opts v opts)
+    ((res/Err e) (compiler-check (equal e want) (cat e " (want " want ")")))
+    ((res/Ok _) (error (cat "jsonschema_test compiler FAIL: expected " want)))))
+
+;; Builds an items chain directly, bypassing the JSON reader's independent nesting limit.
+(def- compiler-items ((n i64) (v jp/JVal)) -> jp/JVal
+  (if (fx= n 0) v (compiler-items (fx- n 1) (jp/JObj (map "items" v)))))
+
+;; Renders ordered errors including keywords, so verdict-only parity cannot hide a changed error path or order.
+(def- compiler-errors ((es (list js/SchemaError))) -> str
+  (if (null es) ""
+    (cat (js/schemaerror-keyword (car es)) "@" (js/js-error-text (car es)) "|" (compiler-errors (cdr es)))))
+
+;; Pins both public validation entry points and the exact ordered error text for each instance.
+(def- check-compiler-values ((s js/JsSchema) (xs (list (pair jp/JVal str)))) -> i64
+  (if (null xs) 0
+    (let* ((v (car (car xs))) (want (cdr (car xs)))
+           (got (cat (if (js/js-valid? s v) "valid:" "invalid:")
+                     (match (js/js-validate s v) ((res/Ok _) "OK") ((res/Err es) (compiler-errors es)))))
+           (_ (compiler-check (equal got want) (cat "validation: " got " (want " want ")"))))
+      (check-compiler-values s (cdr xs)))))
+
+;; Pins the parent compiler's dialect, table size and observable validation answers on a successful input.
+(def- check-compiler-answer ((v jp/JVal) (opts js/JsOpts) (draft i64) (nodes i64)
+                             (xs (list (pair jp/JVal str)))) -> i64
+  (match (js/js-compile-opts v opts)
+    ((res/Err e) (error (cat "jsonschema_test compiler FAIL: should succeed: " e)))
+    ((res/Ok s)
+     (let ((_ (compiler-check (and (fx= (js/js-schema-draft s) draft) (fx= (js/js-schema-size s) nodes))
+                   (cat "draft/size: " (str (js/js-schema-draft s)) "/" (str (js/js-schema-size s))))))
+       (check-compiler-values s xs)))))
+
+;; Repeated targets retain LIFO precedence, drain past compiled duplicates, and use the last queued resource base.
+(def- check-compiler-queue () -> i64
+  (let* ((o (js/default-js-opts))
+         (_ (check-compile-error
+              (pj "{'allOf':[{'$ref':'#/$defs/a'},{'$ref':'#/$defs/b'},{'$ref':'#/$defs/a'}],'$defs':{'a':{'type':0},'b':{'pattern':0}}}") o
+              "jsonschema: /$defs/a/type: must be a type name or an array of type names"))
+         (_ (check-compiler-answer
+              (pj "{'allOf':[{'$ref':'#/$defs/a'},{'$ref':'#/$defs/b'},{'$ref':'#/$defs/b'},{'$ref':'#/$defs/c'},{'$ref':'#/$defs/c'}],'$defs':{'a':{'type':'integer'},'b':true,'c':true}}") o 2020 9
+              (list (cons (jp/JInt 1) "valid:OK")
+                    (cons (jp/JStr "x") "invalid:type@(root): expected integer, got string (/$defs/a/type)|"))))
+         (_ (check-compiler-answer
+              (pj "{'allOf':[{'$ref':'#/$defs/r/h'},{'$ref':'https://e.org/in#/h'}],'$defs':{'r':{'$id':'https://e.org/in','h':{'$ref':'#leaf'},'$defs':{'x':{'$anchor':'leaf','type':'integer'}}}}}") o 2020 5
+              (list (cons (jp/JInt 1) "valid:OK")
+                    (cons (jp/JStr "x") (cat "invalid:type@(root): expected integer, got string (/$defs/r/$defs/x/type)|"
+                                             "type@(root): expected integer, got string (/$defs/r/$defs/x/type)|")))))
+         (extra (js/jsopts-with-resources o
+                  (list (cons "https://e.org/x" (pj "{'junk':{'$ref':'#k'},'$defs':{'a':{'$anchor':'k','type':'integer'}}}")))))
+         (_ (check-compiler-answer (pj "{'$ref':'https://e.org/x#/junk'}") extra 2020 3
+              (list (cons (jp/JInt 1) "valid:OK")
+                    (cons (jp/JStr "x") "invalid:type@(root): expected integer, got string (https://e.org/x#/$defs/a/type)|"))))
+         (_ (check-compile-error (pj "{'$ref':'https://e.org/x#/v'}")
+              (js/jsopts-with-resources o (list (cons "https://e.org/x" (pj "{'v':null}"))))
+              "jsonschema: https://e.org/x#/v: a schema must be an object or a boolean"))
+         (_ (check-compile-error (pj "{'$ref':'other.json#/x'}") o
+              "jsonschema: /$ref: unresolvable reference other.json#/x")))
+    (check-compile-error (pj "{'$ref':'https://example.org/other#/$defs/gone'}")
+      (js/jsopts-with-resources o (list (cons "https://example.org/other" (pj "{'$defs':{}}"))))
+      "jsonschema: /$ref: jsonschema: reference target https://example.org/other#/$defs/gone does not exist")))
+
+;; Reference targets start at depth zero; pointer and dynamic allocation enforce the exact node cap.
+(def- check-compiler-limits () -> i64
+  (let* ((o (js/default-js-opts)) (lim1 (js/jsopts-with-max-nodes o 1)) (lim2 (js/jsopts-with-max-nodes o 2))
+         (ptr (pj "{'$ref':'#/$defs/x','$defs':{'x':true}}"))
+         (dyn (pj "{'$defs':{'h':{'$dynamicAnchor':'x'}}}"))
+         (values (list (cons (jp/JInt 1) "valid:OK") (cons (jp/JStr "x") "valid:OK")))
+         (_ (check-compile-error ptr lim1 "jsonschema: /$ref: jsonschema: schema exceeds max-nodes (1)"))
+         (_ (check-compiler-answer ptr lim2 2020 2 values))
+         (_ (check-compile-error dyn lim1 "jsonschema: schema exceeds max-nodes (1)"))
+         (_ (check-compiler-answer dyn lim2 2020 2 values))
+         (_ (check-compiler-answer (jp/JObj (map "$ref" (jp/JStr "#/junk") "junk" (compiler-items 512 (jp/JBool t))))
+                                    o 2020 514 nil)))
+    (check-compile-error (jp/JObj (map "$ref" (jp/JStr "#/junk") "junk" (compiler-items 513 (jp/JBool t)))) o
+      "jsonschema: schema nesting exceeds 512 levels")))
+
+;; Exported compiler tables expose even unused dynamic anchors: pin every entry and the drained target node.
+(def- check-dynamic-table ((src str) (name str) (loc str) (has-dyn bool)) -> i64
+  (match (comp/compile-schema (pj src) 0 nil 100000 "urn:alien:jsonschema" nil)
+    ((res/Err e) (error (cat "jsonschema_test compiler FAIL: dynamic table: " e)))
+    ((res/Ok c)
+     (let* ((ns (comp/cschema-nodes c))
+            (_ (compiler-check (and (fx= (len ns) 2) (fx= (comp/cschema-root c) 0)
+                         (fx= (comp/cschema-draft c) 2020) (equal (comp/cschema-has-dyn c) has-dyn)
+                         (equal (comp/cschema-root-base c) "urn:alien:jsonschema")
+                         (equal (comp/cschema-dyn c) (map (cat "urn:alien:jsonschema#" name) 1)))
+                    "complete dynamic anchor map and metadata"))
+            (nd (at ns 1)))
+       (compiler-check (and (fx= (comp/node-kind nd) 2) (equal (comp/node-loc nd) loc) (equal (comp/node-via nd) "$ref")
+                 (equal (comp/node-base nd) "urn:alien:jsonschema")
+                 (equal (comp/node-any nd) (vec (comp/KType 4)))) "second drain fills the dynamic target table")))))
+
+;; Dynamic-only compilation freezes the second drain, propagates its errors and preserves anchor order and scope.
+(def- check-compiler-dynamic () -> i64
+  (let* ((o (js/default-js-opts))
+         (_ (check-compiler-answer (pj "{'$defs':{'h':{'$dynamicAnchor':'x','type':'integer'}}}") o 2020 2
+              (list (cons (jp/JInt 1) "valid:OK") (cons (jp/JStr "x") "valid:OK"))))
+         (_ (check-dynamic-table "{'$defs':{'n':{'$dynamicAnchor':'x','type':'integer'}}}" "x" "/$defs/n" nil))
+         (_ (check-compile-error (pj "{'$defs':{'a':{'$dynamicAnchor':'a','type':0},'b':{'$dynamicAnchor':'b'}}}") o
+              "jsonschema: /$defs/a/type: must be a type name or an array of type names"))
+         (_ (check-compile-error (pj "{'$defs':{'a':{'$dynamicAnchor':'a','type':0},'b':{'$dynamicAnchor':'b','pattern':0}}}") o
+              "jsonschema: /$defs/b/pattern: must be a string"))
+         (_ (check-compiler-answer
+              (pj "{'$ref':'https://e.org/m','$defs':{'m':{'$id':'https://e.org/m','$dynamicAnchor':'n','required':['k'],'$ref':'t'},'t':{'$id':'https://e.org/t','$dynamicAnchor':'n','properties':{'c':{'$dynamicRef':'#n'}}}}}") o 2020 4
+              (list (cons (pj "{'k':1,'c':{}}") "invalid:required@/c: missing required property \"k\" (/$defs/m/required)|"))))
+         (_ (check-compiler-answer
+              (pj "{'$id':'https://e.org/r','$dynamicAnchor':'x','$ref':'in','type':'array','$defs':{'i':{'$id':'in','items':{'$dynamicRef':'#x'},'$defs':{'y':{'$anchor':'x','type':'string'}}}}}") o 2020 4
+              (list (cons (pj "['a']") "valid:OK")
+                    (cons (pj "[[]]") "invalid:type@/0: expected string, got array (/$defs/i/$defs/y/type)|"))))
+         (src "{'$defs':{'n':{'$dynamicAnchor':'node','type':'integer'}},'$dynamicRef':'#node'}")
+         (_ (check-compiler-answer (pj src) o 2020 2
+              (list (cons (jp/JInt 1) "valid:OK")
+                    (cons (jp/JStr "x") "invalid:type@(root): expected integer, got string (/$defs/n/type)|")))))
+    (check-dynamic-table src "node" "/$defs/n" t)))
+
+;; Both freeze paths retain explicit and detected dialects; a false root reports its own keyword and empty path.
+(def- check-compiler-dialects () -> i64
+  (let* ((o (js/default-js-opts)) (o7 (js/jsopts-with-draft o 7))
+         (scalar (list (cons (jp/JInt 1) "valid:OK")
+                       (cons (jp/JStr "x") "invalid:type@(root): expected integer, got string (/type)|")))
+         (any (list (cons (jp/JInt 1) "valid:OK") (cons (jp/JStr "x") "valid:OK")))
+         (_ (check-compiler-answer (pj "{'type':'integer'}") o 2020 1 scalar))
+         (_ (check-compiler-answer (pj "{'type':'integer'}") o7 7 1 scalar))
+         (_ (check-compiler-answer (pj "{'$schema':'http://json-schema.org/draft-07/schema#','type':'integer'}") o 7 1 scalar))
+         (_ (check-compiler-answer (pj "{'$ref':'#/definitions/a','definitions':{'a':true}}") o7 7 2 any))
+         (_ (check-compiler-answer
+              (pj "{'$schema':'http://json-schema.org/draft-07/schema#','$ref':'#/definitions/a','definitions':{'a':true}}") o 7 2 any)))
+    (check-compiler-answer (jp/JBool nil) o 2020 1
+      (list (cons (jp/JInt 7) "invalid:false@(root): the false schema rejects every value ()|")))))
+
+;; Runs directed compiler queue, limit, dynamic table/scope and dialect regressions independently of the transcript.
+(def compiler-regressions () -> str
+  (check-compiler-queue)
+  (check-compiler-limits)
+  (check-compiler-dynamic)
+  (check-compiler-dialects)
+  "ALL_TESTS_PASSED")
+
+;; ---------------------------------------------------------------------------
 ;; Entry point and parity digest
 ;; ---------------------------------------------------------------------------
 
@@ -832,7 +982,8 @@
 
 ;; Runs the suite: ALL_TESTS_PASSED with the check count and digest, or raises listing the failures.
 (def main () -> str
-  (let* ((tl (->> (make-tally 0 nil nil)
+  (let* ((_ (compiler-regressions))
+         (tl (->> (make-tally 0 nil nil)
                (t-types) (t-const-enum) (t-numbers) (t-strings) (t-formats) (t-arrays) (t-objects) (t-logic) (t-refs)
                (t-uneval) (t-errors) (t-pointer) (t-patch) (t-merge) (t-random 20241206 500)
                (t-jm-basic) (t-jm-proj) (t-jm-fns) (t-jm-syntax) (t-jm-compat)))
