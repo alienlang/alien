@@ -333,6 +333,16 @@
     (need (equal (cal/timer-add gone "No ID" 1) gone) "exhausted timer add leaves state unchanged")
     5))
 
+;; A candidate conflicts only on dates when it actually occurs.
+(def- test-candidate-conflict () -> i64
+  (let* ((st (cal/engine-init 0 0))
+         (st (cal/event-add st "Daily" 2026 4 1 60 120 (cal/RECUR-DAILY) 0 nil 0 0 0 0))
+         (with-candidate (cal/event-add st "Until Friday" 2026 4 1 90 150 (cal/RECUR-DAILY) 0 t 2026 4 3 0))
+         (ev (at (cal/clockcalengine-events with-candidate) 1)))
+    (need (cal/cal-event-has-conflict? st ev 2026 4 3) "candidate conflicts on its inclusive end day")
+    (need (not (cal/cal-event-has-conflict? st ev 2026 4 4)) "expired candidate cannot conflict")
+    2))
+
 ;; Add n overlapping recurring and one-off events around March 2026.
 (def- add-mixed-events ((st cal/ClockCalEngine) (i i64) (n i64)) -> cal/ClockCalEngine
   (if (fx>= i n) st
@@ -411,7 +421,8 @@
          (cx (test-month-sweeps-and-ticks))
          (cb (test-alarm-civil-boundary))
          (ci (test-id-exhaustion))
-         (tot (+ c1 c2 c3 c4 c5 cx cb ci)))
+         (cc (test-candidate-conflict))
+         (tot (+ c1 c2 c3 c4 c5 cx cb ci cc)))
     (progn
       (print (cat "OS_CALENDAR_TESTS_PASSED checks=" (str tot)))
       (print "ALL_TESTS_PASSED")
