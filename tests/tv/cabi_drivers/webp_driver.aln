@@ -1,0 +1,23 @@
+;;; tests/tv/cabi_drivers/webp_driver.aln -- Calls the certified RIFF chunk walk of lib/webp_mods/webp_riff_geom.aln through the C
+;;; ABI. A chunk has an 8-byte header and its payload is padded to an even length (RFC 9649). Prints WEBP_REAL_OK, or exits
+;;; with the number of the first check that failed.
+
+(import cabi_drivers.kit :only (abi-version lib-init lib-detach lib-shutdown fail passed))
+(extern-c riff-next "guard_real_riff_next" ((pos i64) (payload i64)) -> i64)
+(extern-c riff-next-pop "guard_real_riff_next_pop" ((pos i64) (payload i64)) -> i64)
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (cond
+    ((not (and (= (abi-version) 1) (= (lib-init) 0))) (fail 1 "abi version or init"))
+    ((not (= (riff-next 12 0) 20)) (fail 2 "next 12 0"))
+    ((not (= (riff-next 12 1) 22)) (fail 3 "next 12 1"))
+    ((not (= (riff-next 12 10) 30)) (fail 4 "next 12 10"))
+    ((not (= (riff-next 100 15) 124)) (fail 5 "next 100 15"))
+    ((not (= (riff-next 4096 65535) 69640)) (fail 6 "next 4096 65535"))
+    ((not (= (riff-next-pop 12 0) 20)) (fail 7 "next and popcount 12 0"))
+    ((not (= (riff-next-pop 12 1) 23)) (fail 8 "next and popcount 12 1"))
+    ((not (= (riff-next-pop 100 15) 128)) (fail 9 "next and popcount 100 15"))
+    ((not (= (riff-next-pop 4096 65535) 69656)) (fail 10 "next and popcount 4096 65535"))
+    ((not (and (= (lib-detach) 0) (= (lib-shutdown) 0))) (fail 11 "thread detach or shutdown"))
+    (t (passed "WEBP_REAL_OK"))))

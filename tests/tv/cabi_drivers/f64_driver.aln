@@ -1,0 +1,55 @@
+;;; tests/tv/cabi_drivers/f64_driver.aln -- Calls the 4 f64 exports of oss_f64_select_lib.aln through the C ABI on 56 argument
+;;; sets and compares results bit for bit, with -0.0, two NaN payloads, infinity and a subnormal among the values. Prints
+;;; F64_CABI_OK, or exits with the number of the first check that failed.
+
+(import cabi_drivers.kit :only (abi-version lib-init lib-shutdown fail all-from passed))
+(extern-c pick "guard_oss_f64_pick" ((n i64) (a f64) (b f64)) -> f64)
+(extern-c id "guard_oss_f64_id" ((x f64)) -> f64)
+(extern-c pick3 "guard_oss_f64_pick3" ((k i64) (a f64) (b f64) (c f64)) -> f64)
+(extern-c swap "guard_oss_f64_swap" ((a f64) (n i64) (b f64)) -> f64)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; Value of the hex digits of s from position i on, below those in acc.
+(def- hex-from ((s str) (i i64) (acc int)) -> int
+  (if (fx>= i (len s)) acc (hex-from s (fx+ i 1) (+ (* acc 16) (string-find "0123456789abcdef" (sub s i (fx+ i 1)) 0)))))
+
+;; Bit pattern of value i, and the integer selectors.
+(def- pattern ((i i64)) -> int
+  (hex-from (at (vec "0" "8000000000000000" "3ff0000000000000" "bfe0000000000000" "7ff8000000001337" "fff80000deadbeef"
+                     "7ff0000000000000" "1") i) 0 0))
+(def- selectors () -> (vec i64) (vec -3 -1 0 1 7 8 9000))
+
+;; Bits of a double and back, through the 8-byte cell.
+(def- bits ((cell int) (x f64)) -> int !ffi (progn (ffi-write-f64 cell 0 x) (ffi-read-u64 cell 0)))
+(def- from-bits ((cell int) (u int)) -> f64 !ffi (progn (ffi-write-u64 cell 0 u) (ffi-read-f64 cell 0)))
+
+;; All exports on argument set s: value s / 7 and the next two, with selector s mod 7.
+(def- check-set ((cell int) (s i64)) -> i64 (!io !ffi)
+  (let* ((i (/ s 7)) (n (at (selectors) (mod s 7)))
+         (ua (pattern i)) (ub (pattern (mod (fx+ i 1) 8))) (uc (pattern (mod (fx+ i 2) 8)))
+         (a (from-bits cell ua)) (b (from-bits cell ub)) (c (from-bits cell uc))
+         (set (cat "value " (str i) ", selector " (str n))))
+    (cond
+      ((not (= (bits cell (pick n a b)) (if (< n 0) ua ub))) (fail 10 set))
+      ((not (= (bits cell (id a)) ua)) (fail 11 set))
+      ((not (= (bits cell (pick3 n a b c)) (cond ((< n 0) ua) ((= n 0) ub) (t uc)))) (fail 12 set))
+      ((not (= (bits cell (swap a n b)) (if (> n 7) ub ua))) (fail 13 set))
+      (t 0))))
+
+;; Every check. An export called after shutdown must return 0.0.
+(def- run-checks ((cell int)) -> i64 (!io !ffi)
+  (if (not (and (= (abi-version) 1) (= (lib-init) 0)))
+    (fail 1 "abi version or init")
+    (let ((status (all-from 0 56 (lambda ((s i64)) -> i64 (check-set cell s)))))
+      (cond
+        ((not (fx= status 0)) status)
+        ((not (= (lib-shutdown) 0)) (fail 2 "shutdown"))
+        ((not (= (bits cell (id (from-bits cell (pattern 2)))) 0)) (fail 14 "call after shutdown"))
+        (t (passed "F64_CABI_OK"))))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let ((cell (c-malloc 8)))
+    (if (= cell 0) (fail 3 "out of memory")
+      (let ((status (run-checks cell))) (c-free cell) status))))

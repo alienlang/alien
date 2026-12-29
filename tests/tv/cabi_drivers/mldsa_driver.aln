@@ -1,0 +1,10 @@
+;;; tests/tv/cabi_drivers/mldsa_driver.aln -- Calls the certified reduce32 of lib/crypto_mldsa_ntt.aln (FIPS 204, q = 8380417)
+;;; through the C ABI. Prints MLDSA_REAL_OK, or exits with the number of the first check that failed.
+
+(import cabi_drivers.reduction :only (run-reduction))
+(extern-c reduce32-mix "guard_real_mldsa_reduce32_mix" ((x i64)) -> i64)
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (run-reduction (lambda ((x i64)) -> i64 (reduce32-mix x))
+                 (vec 0 4194303 4194304 8380417 16760834 20000000) (vec 0 4194303 -4186113 0 0 3239166) "MLDSA_REAL_OK"))

@@ -1,0 +1,244 @@
+;;; tests/tv/tv_x86_silicon.aln -- Runs the 44 boundary vectors of tv_x86_model_test.aln on the physical x86-64 CPU.
+;;;
+;;; No assembler and no C: the module writes a static ELF64 program whose code is the instruction bytes in the tables below.
+;;; For each vector the program loads the registers and memory that the Lean model starts from, runs the bytes, and saves the
+;;; result register and RFLAGS. It then writes all of them to stdout, and the checks run here. A second program divides
+;;; INT64_MIN by -1 and must be killed by SIGFPE. A third exits with 136, the status that a shell shows for that signal, and
+;;; must not be taken for it.
+;;;
+;;; model-code-ok compares the bytes with those that X64Encode gives for the instructions of the Lean vectors, so both sides run
+;;; the same code. They differ in one point: the model decodes tzcnt as bsf on a CPU without BMI1 (v17, v18 and the
+;;; first bt control), and those entries run a real bsf, which is the same instruction without its f3 prefix.
+
+(module tv_x86_silicon
+  (import sh :as sh)
+  (import str :as s)
+  (export model-code-ok run-silicon)
+
+  ;; A vector: CPU feature it needs or "", initial state such as "rax=ff m0=2a" in hex (rax, rdx, rsi and rdi are 0 unless
+  ;; given, m0 and m8 are the words at mem-base), code bytes, result register, its value, and the flags to compare with their
+  ;; values (CF 1, ZF 2, SF 4, OF 8). A mask of 0 means that the vector says nothing about flags.
+  (struct Probe (name str) (feature str) (state str) (code str) (out str) (value str) (mask i64) (flags i64))
+
+  ;; Vectors v01 to v20.
+  (def- vectors-a () -> (list Probe)
+    (list
+      (make-Probe "v01_add64_wrap" "" "rax=ffffffffffffffff rdi=1" "4801f8" "rax" "0" 15 3)
+      (make-Probe "v02_sub64_borrow" "" "rdi=1" "4829f8" "rax" "ffffffffffffffff" 15 5)
+      (make-Probe "v03_add32_zext" "" "rax=ffffffffffffffff rdi=1" "01f8" "rax" "0" 15 3)
+      (make-Probe "v04_xor32_self" "" "rax=deadbeefcafebabe" "31c0" "rax" "0" 15 2)
+      (make-Probe "v05_and32_zext" "" "rax=ffffffff000000ff" "83e00f" "rax" "f" 15 0)
+      (make-Probe "v06_shl64_1" "" "rax=4000000000000001" "48d1e0" "rax" "8000000000000002" 15 12)
+      (make-Probe "v07_sar64_3" "" "rax=fffffffffffffff8" "48c1f803" "rax" "ffffffffffffffff" 7 4)
+      (make-Probe "v08_shr64_3" "" "rax=fffffffffffffff8" "48c1e803" "rax" "1fffffffffffffff" 7 0)
+      (make-Probe "v09_ror64_4" "" "rax=f" "48c1c804" "rax" "f000000000000000" 1 1)
+      (make-Probe "v10_popcnt64" "popcnt" "rdi=f0f0f0f00f0f0f0f" "f3480fb8c7" "rax" "20" 15 0)
+      (make-Probe "v11_bsf_nz" "" "rdi=40" "480fbcc7" "rax" "6" 2 0)
+      (make-Probe "v12_bsr_nz" "" "rdi=40" "480fbdc7" "rax" "6" 2 0)
+      (make-Probe "v13_bsf_zero_setz" "" "" "480fbcc70f94c00fb6c0" "rax" "1" 2 2)
+      (make-Probe "v14_tzcnt_bmi1_0" "bmi1" "" "f3480fbcc7" "rax" "40" 3 1)
+      (make-Probe "v15_tzcnt_bmi1_1" "bmi1" "rdi=1" "f3480fbcc7" "rax" "0" 3 2)
+      (make-Probe "v16_tzcnt_bmi1_2" "bmi1" "rdi=2" "f3480fbcc7" "rax" "1" 3 0)
+      (make-Probe "v17_tzcnt_nobmi_2" "" "rdi=2" "480fbcc7" "rax" "1" 2 0)
+      (make-Probe "v18_tzcnt_w2_zero0" "" "rsi=40" "480fbcc74885ff480f44c6" "rax" "40" 15 2)
+      (make-Probe "v19_tzcnt_w2_zero1" "bmi1" "rsi=40" "f3480fbcc74885ff480f44c6" "rax" "40" 15 2)
+      (make-Probe "v20_imul64" "" "rax=7 rdi=fffffffffffffffa" "480fafc7" "rax" "ffffffffffffffd6" 9 0)))
+
+  ;; Vectors v21 to v44.
+  (def- vectors-b () -> (list Probe)
+    (list
+      (make-Probe "v21_shlx64" "bmi2" "rdi=5 rsi=3" "c4e2c9f7c7" "rax" "28" 0 0)
+      (make-Probe "v22_shrx64" "bmi2" "rdi=28 rsi=3" "c4e2cbf7c7" "rax" "5" 0 0)
+      (make-Probe "v23_sarx64" "bmi2" "rdi=ffffffffffffffd8 rsi=3" "c4e2caf7c7" "rax" "fffffffffffffffb" 0 0)
+      (make-Probe "v24_bswap64" "" "rax=102030405060708" "480fc8" "rax" "807060504030201" 0 0)
+      (make-Probe "v25_bswap32" "" "rax=ffffffff11223344" "0fc8" "rax" "44332211" 0 0)
+      (make-Probe "v26_neg64" "" "rax=2a" "48f7d8" "rax" "ffffffffffffffd6" 15 5)
+      (make-Probe "v27_not64" "" "" "48f7d0" "rax" "ffffffffffffffff" 0 0)
+      (make-Probe "v28_bt_cf1" "" "rdi=10" "480fbae7040f92c00fb6c0" "rax" "1" 1 1)
+      (make-Probe "v29_bt_cf0" "" "rdi=10" "480fbae7030f92c00fb6c0" "rax" "0" 1 0)
+      (make-Probe "v30_idiv_neg" "" "rax=ffffffffffffff9c rdi=7" "489948f7ff" "rax" "fffffffffffffff2" 0 0)
+      (make-Probe "v31_div64" "" "rax=64 rdi=7" "48f7f7" "rdx" "2" 0 0)
+      (make-Probe "v32_cmovl" "" "rax=1 rdi=2 rsi=63" "4839f8480f4cc6" "rax" "63" 0 0)
+      (make-Probe "v33_cmovg" "" "rax=5 rdi=2 rsi=4d" "4839f8480f4fc6" "rax" "4d" 0 0)
+      (make-Probe "v34_cmovae" "" "rax=5 rdi=5 rsi=37" "4839f8480f43c6" "rax" "37" 0 0)
+      (make-Probe "v35_cmovbe" "" "rax=5 rdi=5 rsi=21" "4839f8480f46c6" "rax" "21" 0 0)
+      (make-Probe "v36_cmovne" "" "rax=1 rdi=2 rsi=58" "4839f8480f45c6" "rax" "58" 0 0)
+      (make-Probe "v37_cmovns" "" "rax=5 rsi=2c" "4885c0480f49c6" "rax" "2c" 0 0)
+      (make-Probe "v38_cmovs" "" "rax=8000000000000000 rsi=42" "4885c0480f48c6" "rax" "42" 0 0)
+      (make-Probe "v39_movsx8" "" "rdi=ff" "480fbec7" "rax" "ffffffffffffffff" 0 0)
+      (make-Probe "v40_adc64" "" "rax=ffffffffffffffff rdi=1 rdx=a" "4801f84811c2" "rdx" "b" 15 0)
+      (make-Probe "v41_cmprm64_gt" "" "rax=2a rdi=500000 m0=a m8=2a" "483b07" "rax" "2a" 15 0)
+      (make-Probe "v42_cmprm64_lt" "" "rax=a rdi=500000 m0=2a" "483b07" "rax" "a" 15 5)
+      (make-Probe "v43_cmprm64_eq" "" "rax=2a rdi=500000 m0=2a" "483b07" "rax" "2a" 15 2)
+      (make-Probe "v44_cmprm64_disp8" "" "rax=2a rdi=500000 m0=a m8=2a" "483b4708" "rax" "2a" 15 2)))
+
+  ;; bt keeps ZF, so ZF still tells bsf(1), which clears it, from tzcnt(1), which sets it.
+  (def- controls () -> (list Probe)
+    (list
+      (make-Probe "ctl_bsf_bt" "" "rdi=1" "480fbcc7480fbae700" "rax" "0" 3 1)
+      (make-Probe "ctl_tzcnt_bt" "bmi1" "rdi=1" "f3480fbcc7480fbae700" "rax" "0" 3 3)))
+
+  ;; Hex digits h of a 64-bit number, padded to 16.
+  (def- pad16 ((h str)) -> str (cat (sub "0000000000000000" 0 (fx- 16 (len h))) h))
+
+  ;; The low n bytes of a number with hex digits h, least significant first, in hex.
+  (def- le-hex ((h str) (n i64)) -> str (last-pairs (pad16 h) 16 n))
+  (def- last-pairs ((p str) (end i64) (n i64)) -> str
+    (if (fx= n 0) "" (cat (sub p (fx- end 2) end) (last-pairs p (fx- end 2) (fx- n 1)))))
+
+  ;; Hex digits of n >= 0.
+  (def- to-hex ((n i64)) -> str
+    (let ((d (sub "0123456789abcdef" (fxand n 15) (fx+ (fxand n 15) 1)))) (if (fx< n 16) d (cat (to-hex (fxshr n 4)) d))))
+
+  ;; Number n in w bytes, least significant first, in hex.
+  (def- le ((n i64) (w i64)) -> str (le-hex (to-hex n) w))
+
+  ;; The programs keep code at 0x400000 and writable zeroed memory at 0x500000. Records start 256 bytes above mem-base.
+  (def- code-base () -> i64 4194304)
+  (def- mem-base () -> i64 5242880)
+  (def- record-base () -> i64 (fx+ (mem-base) 256))
+
+  ;; A static ELF64 program that runs the machine code written in hex: a header, one segment for the file and one for memory.
+  (def- elf-image ((code str)) -> str
+    (let* ((head 176) (size (fx+ head (fx/ (len code) 2)))
+           (segment (lambda ((flags i64) (addr i64) (filesz i64) (memsz i64)) -> str
+             (cat (le 1 4) (le flags 4) (le 0 8) (le addr 8) (le addr 8) (le filesz 8) (le memsz 8) (le 4096 8))))
+           (bytes (s/hex-to-bytes
+             (cat "7f454c460201010000000000000000000200" (le 62 2) (le 1 4) (le (fx+ (code-base) head) 8) (le 64 8) (le 0 8)
+                  (le 0 4) (le 64 2) (le 56 2) (le 2 2) (le 64 2) (le 0 2) (le 0 2)
+                  (segment 5 (code-base) size size) (segment 6 (mem-base) 0 8192) code))))
+      (if (null bytes) (error "tv_x86_silicon: a code table holds a digit that is not hex") bytes)))
+
+  ;; Writes and runs a program. Returns #(status stdout stderr). Death by signal n is status -n, which no exit gives, so this
+  ;; asks sys-exec itself: sh/exec-cmd would turn -8 into 136.
+  (def- run-image ((dir str) (name str) (code str)) -> any (!io !fs !exec !try)
+    (let* ((path (sh/path-join dir name))
+           (_w (sh/write-atomic path (elf-image code) 448))
+           (r (sys-exec (list path) "")))
+      (vec (car r) (cadr r) (nth 2 r))))
+
+  ;; Code that stores a register, given as the bytes before the address, into the word at addr.
+  (def- store ((op str) (addr i64)) -> str (cat op "25" (le addr 4)))
+
+  ;; Code that writes n bytes of records to stdout and exits with status 0.
+  (def- write-and-exit ((n i64)) -> str
+    (cat "b801000000bf01000000be" (le (record-base) 4) "ba" (le n 4) "0f05" "b83c00000031ff0f05"))
+
+  ;; Value of a register or memory word among the words of a state string, 0 if absent.
+  (def- state-of ((words (list str)) (key str)) -> str
+    (cond
+      ((null words) "0")
+      ((s/starts-with (car words) (cat key "=")) (sub (car words) (fx+ (len key) 1) (len (car words))))
+      (t (state-of (cdr words) key))))
+
+  ;; Code for one vector: memory through rcx, then registers, the vector's bytes, and rflags and the result into record i.
+  (def- vector-code ((v Probe) (i i64)) -> str
+    (let* ((st (s/split-ws (Probe-state v))) (rec (fx+ (record-base) (fx* i 16)))
+           (word (lambda ((op str) (key str)) -> str (cat op (le-hex (state-of st key) 8)))))
+      (cat (word "48b9" "m0") (store "48890c" (mem-base)) (word "48b9" "m8") (store "48890c" (fx+ (mem-base) 8))
+           (word "48b8" "rax") (word "48ba" "rdx") (word "48be" "rsi") (word "48bf" "rdi")
+           (Probe-code v)
+           "9c415b"
+           (store (if (equal (Probe-out v) "rdx") "488914" "488904") rec)
+           (store "4c891c" (fx+ rec 8)))))
+  (def- vectors-code ((vs (list Probe)) (i i64)) -> str
+    (if (null vs) (write-and-exit (fx* i 16)) (cat (vector-code (car vs) i) (vectors-code (cdr vs) (fx+ i 1)))))
+
+  ;; The 32-bit word of program output b at offset o.
+  (def- u32-at ((b str) (o i64)) -> i64
+    (fxor (byte b o) (fxor (fxshl (byte b (fx+ o 1)) 8) (fxor (fxshl (byte b (fx+ o 2)) 16) (fxshl (byte b (fx+ o 3)) 24)))))
+
+  ;; Names of the optional features that this CPU has: cpuid leaf 1 ECX bit 23, and leaf 7 EBX bits 3 and 8.
+  (def- cpu-features ((dir str)) -> (list str) (!io !fs !exec !try)
+    (let* ((r (run-image dir "silicon_cpuid"
+                (cat "31c00fa2" (store "8904" (record-base))
+                     "b80100000031c90fa2" (store "890c" (fx+ (record-base) 4))
+                     "b80700000031c90fa2" (store "891c" (fx+ (record-base) 8)) (write-and-exit 12))))
+           (b (at r 1)))
+      (if (not (and (fx= (at r 0) 0) (fx= (len b) 12)))
+        (error (cat "tv_x86_silicon: the cpuid program failed (rc=" (str (at r 0)) ", " (str (len b)) " bytes)"))
+        (let* ((bit? (lambda ((off i64) (n i64)) -> bool (fx= (fxand (fxshr (u32-at b off) n) 1) 1))) (leaf7 (fx>= (u32-at b 0) 7)))
+          (append (if (bit? 4 23) (list "popcnt") nil)
+                  (append (if (and leaf7 (bit? 8 3)) (list "bmi1") nil) (if (and leaf7 (bit? 8 8)) (list "bmi2") nil)))))))
+
+  ;; First of names that is among the words of /proc/cpuinfo but not in found, or "". The kernel reads cpuid by itself, so a
+  ;; feature that cpu-features misreads is an error here and not a skipped vector.
+  (def- missed-feature ((names (list str)) (words (list str)) (found (list str))) -> str
+    (cond
+      ((null names) "")
+      ((and (member? (car names) words) (not (member? (car names) found))) (car names))
+      (t (missed-feature (cdr names) words found))))
+
+  ;; CF, ZF, SF and OF of an RFLAGS value as bits 1, 2, 4 and 8.
+  (def- flag-bits ((fl i64)) -> i64
+    (fxor (fxand fl 1) (fxor (fxand (fxshr fl 5) 2) (fxor (fxand (fxshr fl 5) 4) (fxand (fxshr fl 8) 8)))))
+
+  ;; Compares record i of the program output with its vector. Returns "" or what differs.
+  (def- vector-diff ((v Probe) (b str) (i i64)) -> str
+    (let* ((o (fx* i 16)) (got (s/bytes-to-hex (sub b o (fx+ o 8)))) (want (le-hex (Probe-value v) 8))
+           (fl (fxand (flag-bits (u32-at b (fx+ o 8))) (Probe-mask v))))
+      (cond
+        ((not (equal got want)) (cat (Probe-name v) ": " (Probe-out v) " holds bytes " got ", want " want))
+        ((not (fx= fl (Probe-flags v)))
+         (cat (Probe-name v) ": flags " (str fl) ", want " (str (Probe-flags v)) " under mask " (str (Probe-mask v))))
+        (t ""))))
+  (def- first-diff ((vs (list Probe)) (b str) (i i64)) -> str
+    (if (null vs) ""
+      (let ((d (vector-diff (car vs) b i))) (if (equal d "") (first-diff (cdr vs) b (fx+ i 1)) d))))
+
+  ;; Number of vectors that compare flags.
+  (def- count-flags ((vs (list Probe))) -> i64
+    (if (null vs) 0 (fx+ (if (fx> (Probe-mask (car vs)) 0) 1 0) (count-flags (cdr vs)))))
+
+  ;; Status of a program that divides INT64_MIN by -1: -8, because SIGFPE is signal 8.
+  (def- divide-status ((dir str)) -> i64 (!io !fs !exec !try)
+    (at (run-image dir "silicon_sigfpe"
+          (cat "48b8" (le-hex "8000000000000000" 8) "48bf" (le-hex "ffffffffffffffff" 8) "489948f7ff" (write-and-exit 0))) 0))
+
+  ;; Status of a program that exits with 136 and raises no signal.
+  (def- exit-136-status ((dir str)) -> i64 (!io !fs !exec !try)
+    (at (run-image dir "silicon_exit136" "b83c000000bf880000000f05") 0))
+
+  ;; Vectors of vs that the features allow.
+  (def- runnable ((vs (list Probe)) (features (list str))) -> (list Probe)
+    (cond
+      ((null vs) nil)
+      ((member? (Probe-feature (car vs)) (cons "" features)) (cons (car vs) (runnable (cdr vs) features)))
+      (t (runnable (cdr vs) features))))
+  (def- member? ((x str) (xs (list str))) -> bool (and (not (null xs)) (or (equal x (car xs)) (member? x (cdr xs)))))
+
+  ;; Runs every vector that this CPU supports, both controls, the divide fault and the plain exit, in programs written into dir.
+  ;; Returns the summary line HOST_X86_SILICON_OK, or a line that starts with FAIL and names the first difference.
+  (def run-silicon ((dir str)) -> str (!io !fs !exec !try)
+    (let* ((features (cpu-features dir))
+           (missed (missed-feature (list "popcnt" "bmi1" "bmi2") (s/split-ws (read-file "/proc/cpuinfo")) features))
+           (vs (runnable (append (vectors-a) (vectors-b)) features))
+           (ctl (runnable (controls) features)) (all (append vs ctl)) (n (length all))
+           (r (run-image dir "silicon_vectors" (vectors-code all 0))) (b (at r 1)))
+      (cond
+        ((not (equal missed "")) (cat "FAIL the cpuid program does not see " missed ", which /proc/cpuinfo lists"))
+        ((not (and (fx= (at r 0) 0) (fx= (len b) (fx* n 16))))
+         (cat "FAIL vector program: status " (str (at r 0)) ", " (str (len b)) " bytes of " (str (fx* n 16))))
+        (t
+         (let ((d (first-diff all b 0)) (fault (divide-status dir)) (exit (exit-136-status dir)))
+           (cond
+             ((not (equal d "")) (cat "FAIL " d))
+             ((not (fx= fault -8)) (cat "FAIL INT64_MIN / -1: status " (str fault) ", want -8 (killed by SIGFPE)"))
+             ((not (fx= exit 136)) (cat "FAIL exit(136): status " (str exit) ", want 136, apart from a signal"))
+             (t (cat "HOST_X86_SILICON_OK checked=" (str (length vs)) " skipped=" (str (fx- 44 (length vs)))
+                     " eflags=" (str (count-flags all)) " bsf_tzcnt_bt_ctrl=" (str (fx- (length ctl) 1)) " sigfpe=1"))))))))
+
+  ;; Line that the Lean program prints for a vector. The model encodes a tzcnt where v17, v18 and ctl_bsf_bt run a bsf.
+  (def- model-line ((v Probe)) -> str
+    (let* ((nm (Probe-name v)) (bsf? (member? nm (list "v17_tzcnt_nobmi_2" "v18_tzcnt_w2_zero0" "ctl_bsf_bt")))
+           (code (s/hex-to-bytes (cat (if bsf? "f3" "") (Probe-code v)))))
+      (cat "CODE " nm " [" (string-join (decimal-bytes code 0) ", ") "]")))
+  (def- decimal-bytes ((b str) (i i64)) -> (list str)
+    (if (fx>= i (len b)) nil (cons (str (byte b i)) (decimal-bytes b (fx+ i 1)))))
+  (def- model-lines ((vs (list Probe))) -> (list str) (if (null vs) nil (cons (model-line (car vs)) (model-lines (cdr vs)))))
+  (def- code-lines ((ls (list str))) -> (list str)
+    (cond ((null ls) nil) ((s/starts-with (car ls) "CODE ") (cons (car ls) (code-lines (cdr ls)))) (t (code-lines (cdr ls)))))
+
+  ;; True when the Lean output holds, in order, exactly the code bytes of all 44 vectors and both controls.
+  (def model-code-ok ((lean-out str)) -> bool
+    (equal (code-lines (s/split-lines lean-out)) (model-lines (append (vectors-a) (append (vectors-b) (controls)))))))

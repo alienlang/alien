@@ -5,7 +5,8 @@
 ;;;    - Boxed `f64` selection (`tests/tv/oss_f64_select_lib.aln`: x86-64 -O2 + AArch64 -O2)
 ;;;    - Wide-arity `7..10` stack-arg C-ABI (`tests/tv/oss_wide_abi_lib.aln`: x86-64 -O2/-O1 + AArch64 -O2/-O1)
 ;;;    Each verified for byte parity vs `--verify-ir`, cert bundle with `ExportAbiSig` commitments, Lean 4.36.0 replay,
-;;;    and 5/5 live x86-64 `cc` C-ABI link-and-run checks (incl. IEEE-754 `-0.0` / NaN bit patterns and 7..10 stack args).
+;;;    and 5/5 live x86-64 C-ABI runs of the Alien drivers in cabi_drivers/ (incl. IEEE-754 `-0.0` / NaN bit patterns,
+;;;    7..10 args with stack slots, and 32-bit args under undefined upper register halves).
 ;;; 2. 41 live x86-64 matched `.o` + GAS binder exploits (`E18a..E18e`, `E18g..E18z`, `E18aa..E18ap`),
 ;;;    24 live AArch64 matched `.o` word + `code-ir` binder exploits (`E19a..E19w`, incl. `E19i1`/`E19i2`)
 ;;;    + 43 direct `tv_elf_obj_a64_abi`/`tv_elf_obj_arch` regression kills (`E19x1..E19x39`, 67 AArch64 kills total),
@@ -15,6 +16,7 @@
 (import sh :as sh)
 (import str :as s)
 (import crypto :as cr)
+(import tv_cabi_link :only (host-cc check-driver))
 
 ;; Resolve repository root from CWD.
 (def- detect-root () -> str (!fs-ro !exec !try)
@@ -44,11 +46,6 @@
               ((not (null (find-on-path "lean"))) (find-on-path "lean"))
               (t (sh/find-lean)))))
     (if (not (null l)) l (error "Lean 4.36.0 is required for tv_lib_obj_f64_gt6_test (fail-closed)"))))
-
-;; Optional C compiler for live C-ABI link-and-run checks (`""` when absent).
-(def- find-optional-cc () -> str (!fs-ro !exec !try)
-  (let ((c1 (find-on-path "cc")))
-    (if (not (null c1)) c1 (let ((c2 (find-on-path "gcc"))) (if (not (null c2)) c2 "")))))
 
 ;; Execute `argv`, raising a descriptive error on non-zero exit.
 (def- must-exec ((label str) (argv (list str))) -> str (!io !exec !try)
@@ -104,79 +101,6 @@
       ((fx< (s/index-of out want) 0) (error (cat name ": missing fail-closed reason '" want "': " out)))
       ((sh/file-p obj) (error (cat name ": rejected certification leaked an artifact")))
       (t (progn (print (cat "  [FAIL-CLOSED] " name ": exit 1, 0 artifacts (" want ")")) 0)))))
-
-;; C caller for `oss_mixed_abi_lib.aln` with in-harness reference arithmetic.
-(def- mixed-c-src () -> str
-  (cat "#include <stdio.h>\n#include <stdint.h>\n"
-       "extern uint32_t alien_abi_version(void);\nextern int32_t alien_lib_init(void);\nextern int32_t alien_lib_shutdown(void);\n"
-       "extern uint32_t oss_mx_sum16(uint32_t a, uint32_t b);\n"
-       "extern int64_t oss_mx_delta(int32_t d, int64_t base, uint32_t bias);\n"
-       "extern int64_t oss_mx_mix6(int32_t a, uint32_t b, int64_t c, int32_t d, uint32_t e, int64_t f);\n"
-       "extern int64_t oss_mx_clamp(int32_t v, uint32_t lo);\n"
-       "int main(void) {\n  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
-       "  uint32_t us[] = {0u, 1u, 77u, 65535u, 65536u, 4000000000u, 4294967295u};\n"
-       "  int32_t is[] = {0, 1, -1, 123, -98765, 2147483647, -2147483647 - 1};\n"
-       "  int64_t ls[] = {0, 5, -9, 1000000007LL, -1152921504606846976LL, 1152921504606846975LL, 42};\n"
-       "  for (int i = 0; i < 7; i++) for (int j = 0; j < 7; j++) {\n"
-       "    if (oss_mx_sum16(us[i], us[j]) != (uint32_t)(((uint64_t)us[i] + us[j]) & 65535u)) return 10;\n"
-       "    int64_t d = (int64_t)is[i] * 3 - ((int64_t)(ls[j] / 4) + (int64_t)us[j]);\n"
-       "    if (oss_mx_delta(is[i], ls[j] / 4, us[j]) != d) return 11;\n"
-       "    int64_t m = ((int64_t)is[i] - (int64_t)us[j]) + ((ls[i] / 8) * 2 + ((int64_t)is[j] - ((int64_t)us[i] + ls[j] / 8)));\n"
-       "    if (oss_mx_mix6(is[i], us[j], ls[i] / 8, is[j], us[i], ls[j] / 8) != m) return 12;\n"
-       "    int64_t lo = (int64_t)us[j], v = (int64_t)is[i];\n"
-       "    int64_t c = v < lo ? lo : (v > lo + 4095 ? lo + 4095 : v);\n"
-       "    if (oss_mx_clamp(is[i], us[j]) != c) return 13;\n  }\n"
-       "  if (alien_lib_shutdown() != 0) return 2;\n  printf(\"MIXED_CABI_OK\\n\");\n  return 0;\n}\n"))
-
-;; C caller for `oss_f64_select_lib.aln` (exact IEEE-754 64-bit bit-pattern preservation incl. -0.0 and NaN payloads!).
-(def- f64-c-src () -> str
-  (cat "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n"
-       "extern uint32_t alien_abi_version(void);\nextern int32_t alien_lib_init(void);\nextern int32_t alien_lib_shutdown(void);\n"
-       "extern double oss_f64_pick(int64_t n, double a, double b);\nextern double oss_f64_id(double x);\n"
-       "extern double oss_f64_pick3(int64_t k, double a, double b, double c);\n"
-       "extern double oss_f64_swap(double a, int64_t n, double b);\n"
-       "static uint64_t d2u(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }\n"
-       "static double u2d(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }\n"
-       "int main(void) {\n  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
-       "  uint64_t ubits[] = {0ULL, 0x8000000000000000ULL, 0x3ff0000000000000ULL, 0xbfe0000000000000ULL,\n"
-       "                      0x7ff8000000001337ULL, 0xfff80000deadbeefULL, 0x7ff0000000000000ULL, 0x0000000000000001ULL};\n"
-       "  int64_t ns[] = {-3, -1, 0, 1, 7, 8, 9000};\n"
-       "  for (int i = 0; i < 8; i++) for (int k = 0; k < 7; k++) {\n"
-       "    double a = u2d(ubits[i]), b = u2d(ubits[(i + 1) % 8]), c = u2d(ubits[(i + 2) % 8]);\n"
-       "    if (d2u(oss_f64_pick(ns[k], a, b)) != d2u(ns[k] < 0 ? a : b)) return 10;\n"
-       "    if (d2u(oss_f64_id(a)) != d2u(a)) return 11;\n"
-       "    if (d2u(oss_f64_pick3(ns[k], a, b, c)) != d2u(ns[k] < 0 ? a : (ns[k] == 0 ? b : c))) return 12;\n"
-       "    if (d2u(oss_f64_swap(a, ns[k], b)) != d2u(ns[k] > 7 ? b : a)) return 13;\n  }\n"
-       "  if (alien_lib_shutdown() != 0) return 2;\n"
-       "  if (d2u(oss_f64_id(u2d(0x3ff0000000000000ULL))) != 0ULL) return 14;\n"
-       "  printf(\"F64_CABI_OK\\n\");\n  return 0;\n}\n"))
-
-;; C caller for `oss_wide_abi_lib.aln` (7, 8, and 10 SysV args; 1..4 on the stack).
-(def- wide-c-src () -> str
-  (cat "#include <stdio.h>\n#include <stdint.h>\n"
-       "extern uint32_t alien_abi_version(void);\nextern int32_t alien_lib_init(void);\nextern int32_t alien_lib_shutdown(void);\n"
-       "typedef int64_t I;\nextern I oss_wide7(I a, I b, I c, I d, I e, I f, I g);\n"
-       "extern I oss_wide8(I a, I b, I c, I d, I e, I f, I g, I h);\n"
-       "extern I oss_wide10(I a, I b, I c, I d, I e, I f, I g, I h, I i, I j);\n"
-       "int main(void) {\n  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
-       "  I v[] = {1, -2, 3, 40000, -500000, 6, -7777777, 8, 99, -1000000000LL};\n"
-       "  for (int r = 0; r < 10; r++) {\n    I a[10];\n    for (int k = 0; k < 10; k++) a[k] = v[(k + r) % 10] * (k + 1);\n"
-       "    if (oss_wide7(a[0],a[1],a[2],a[3],a[4],a[5],a[6]) != a[0]+a[1]+a[2]+a[3]+a[4]+a[5]+a[6]*3) return 10;\n"
-       "    if (oss_wide8(a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7]) != (a[0]-a[1])+(a[2]-a[3])+(a[4]-a[5])+(a[6]*5-a[7])) return 11;\n"
-       "    if (oss_wide10(a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9]) !=\n"
-       "        (a[0]+a[1]+a[2]+a[3]+a[4]+a[5]+a[6]*3) - (a[7]*5 + (a[8]-a[9]))) return 12;\n  }\n"
-       "  if (alien_lib_shutdown() != 0) return 2;\n  printf(\"WIDE_CABI_OK\\n\");\n  return 0;\n}\n"))
-
-;; Compile and run a C caller against `obj`, checking the printed token (skips without a host `cc`).
-(def- run-c ((cc str) (td str) (name str) (src str) (obj str) (want str)) -> i64 (!io !fs !exec !try)
-  (if (equal cc "")
-    (progn (print (cat "  [SKIP] " name ": live C-ABI link-and-run skipped (no host cc/gcc)")) 1)
-    (let* ((cp (sh/path-join td (cat name "_h.c"))) (ep (sh/path-join td (cat name "_run")))
-           (_w (write-file cp src))
-           (_c (must-exec (cat name " cc link") (list cc "-O2" cp obj "-lpthread" "-o" ep)))
-           (out (s/trim (must-exec (cat name " C-ABI run") (list ep)))))
-      (if (equal out want) (progn (print (cat "  [PASS] " name ": live cc C-ABI link-and-run " want)) 0)
-        (error (cat name ": C-ABI output mismatch: " out))))))
 
 ;; Dump an `-O2` x86-64 snapshot bundle (`out.o` + TV snapshots) for the binder exploit driver.
 (def- dump-snap ((root str) (dir str) (src-rel str) (a64-p bool)) -> str (!io !fs !exec !try)
@@ -263,20 +187,20 @@
     (print (s/trim (at r2 1)))
     (if (fx= (at r2 0) 0) 0 (error (cat "AArch64 binder exploit driver failed:\n" (at r2 2))))))
 
-;; Execute every case inside temp dir `td`; returns the number of skipped live `cc` checks.
-(def- run-all-cases ((root str) (td str) (lean str) (cc str)) -> i64 (!io !fs !exec !try)
+;; Execute every case inside temp dir `td`; returns the number of skipped live C-ABI runs.
+(def- run-all-cases ((root str) (td str) (lean str) (cc (list str))) -> i64 (!io !fs !exec !try)
   (let* ((mx2 (certify-obj root td lean "mixed_x64_o2" "tests/tv/oss_mixed_abi_lib.aln" "-O2" nil))
          (_mt (verify-esig-cert-tampers root td mx2 (sh/path-join td "cert_mixed_x64_o2")))
          (_mi (verify-foreign-import-refused root td mx2 (sh/path-join td "cert_mixed_x64_o2")))
-         (k1 (run-c cc td "mixed_x64_o2" (mixed-c-src) mx2 "MIXED_CABI_OK"))
+         (k1 (check-driver root td cc "mixed_x64_o2" "mixed" "" mx2 "MIXED_CABI_OK"))
          (mx1 (certify-obj root td lean "mixed_x64_o1" "tests/tv/oss_mixed_abi_lib.aln" "-O1" nil))
-         (k2 (run-c cc td "mixed_x64_o1" (mixed-c-src) mx1 "MIXED_CABI_OK"))
+         (k2 (check-driver root td cc "mixed_x64_o1" "mixed" "" mx1 "MIXED_CABI_OK"))
          (f64-2 (certify-obj root td lean "f64_select_x64_o2" "tests/tv/oss_f64_select_lib.aln" "-O2" nil))
-         (k3 (run-c cc td "f64_select_x64_o2" (f64-c-src) f64-2 "F64_CABI_OK"))
+         (k3 (check-driver root td cc "f64_select_x64_o2" "f64" "" f64-2 "F64_CABI_OK"))
          (w2 (certify-obj root td lean "wide_abi_x64_o2" "tests/tv/oss_wide_abi_lib.aln" "-O2" nil))
-         (k4 (run-c cc td "wide_abi_x64_o2" (wide-c-src) w2 "WIDE_CABI_OK"))
+         (k4 (check-driver root td cc "wide_abi_x64_o2" "wide" "" w2 "WIDE_CABI_OK"))
          (w1 (certify-obj root td lean "wide_abi_x64_o1" "tests/tv/oss_wide_abi_lib.aln" "-O1" nil))
-         (k5 (run-c cc td "wide_abi_x64_o1" (wide-c-src) w1 "WIDE_CABI_OK"))
+         (k5 (check-driver root td cc "wide_abi_x64_o1" "wide" "" w1 "WIDE_CABI_OK"))
          (_am2 (certify-obj root td lean "mixed_a64_o2" "tests/tv/oss_mixed_abi_lib.aln" "-O2" t))
          (_am1 (certify-obj root td lean "mixed_a64_o1" "tests/tv/oss_mixed_abi_lib.aln" "-O1" t))
          (_af2 (certify-obj root td lean "f64_select_a64_o2" "tests/tv/oss_f64_select_lib.aln" "-O2" t))
@@ -302,7 +226,7 @@
 
 ;; CLI entrypoint creating a unique temp dir and cleaning up unconditionally.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((root (detect-root)) (lean (must-find-lean)) (cc (find-optional-cc))
+  (let* ((root (detect-root)) (lean (must-find-lean)) (cc (host-cc))
          (rt (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_tv_f64_gt6_XXXXXX") "")) (td (s/trim (at rt 1))))
     (if (or (not (fx= (at rt 0) 0)) (equal td ""))
       (progn (print-err "ERROR: failed to create temp directory") 1)
@@ -314,5 +238,5 @@
                (print (cat (if (fx> (at res 1) 0) "[PASSED-WITH-SKIPS]" "[PASS]")
                            " tv_lib_obj_f64_gt6_test: 10/10 cross-target certifications (5 x86-64 + 5 AArch64: mixed -O2/-O1, f64-select -O2, wide 7..10-arg -O2/-O1) + Lean 4.36.0 replay, "
                            "41/41 live x86-64 E18 kills, 67/67 AArch64 E19 kills (24 live .o + 43 direct TCB), 3/3 exportSigs cert tamper kills (M24c..M24e), 1/1 foreign import kill (M24g), 3/3 fail-closed rejections, "
-                           (str (fx- 5 (at res 1))) "/5 live cc C-ABI runs"))
+                           (str (fx- 5 (at res 1))) "/5 live C-ABI runs"))
                0)))))))

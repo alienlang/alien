@@ -1,0 +1,81 @@
+;;; tests/tv/tv_cabi_link.aln -- Compiles the native C-ABI drivers of cabi_drivers/, links them with a certified `--lib` object
+;;; and runs them. The C compiler only assembles the register guards and drives the link: no suite here compiles C.
+;;;
+;;; Driver and library come from the same Alien compiler, so these runs alone could miss a mistake that it makes in the same way
+;;; on both sides of a call. The register guards of lib/ml/cabi_callee_guard.aln do not come from it. Every call of a driver goes
+;;; through one, and it kills the run if a callee-saved register or the stack pointer does not survive the call. The guards do
+;;; not check which register carries which argument: on the library's side the certificate does (ExportAbiSig).
+
+(module tv_cabi_link
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :only (cc-command host-target))
+  (import ml.cabi_callee_guard :only (plain-guards build-guards guard-trapped? check-guard-faults))
+  (import tv_test_helpers :only (must-exec))
+  (export host-cc driver-output check-driver)
+
+  ;; Words of the host C compiler command: CC, else cc, gcc or clang. nil without one. A CC that is set but does not name a
+  ;; working command is an error.
+  (def host-cc () -> (list str) (!fs-ro !exec !try) (cc-command))
+
+  ;; Guards of lifecycle functions: a driver calls guard_alien_lib_init, and the guard calls the function with its prefix pfx.
+  (def- lifecycle-guards ((pfx str) (names (list str))) -> (list (pair str str))
+    (if (null names) nil
+      (cons (cons (cat "alien_" (car names)) (cat pfx "alien_" (car names))) (lifecycle-guards pfx (cdr names)))))
+
+  ;; Library functions among the extern-c declarations of a driver, given as the source text after each "(extern-c ". A driver
+  ;; that declares one without its guard is an error. malloc and free are not part of a library under test. Only exports
+  ;; declared by the driver are guarded and called (a newly added library export is not guarded until a driver calls it), and
+  ;; lib_thread_detach is guarded in extra rather than planted register-loss runs because only threaded drivers call it.
+  (def- guarded-names ((driver str) (decls (list str))) -> (list str)
+    (if (null decls) nil
+      (let ((symbol (nth 1 (s/split-str (car decls) "\""))) (rest (guarded-names driver (cdr decls))))
+        (cond
+          ((s/starts-with symbol "guard_") (add-name (sub symbol 6 (len symbol)) rest))
+          ((or (equal symbol "malloc") (equal symbol "free")) rest)
+          (t (error (cat driver " driver calls " symbol " without its register guard")))))))
+
+  ;; names with x in front, or names if they hold it already: mixed_driver.aln declares each export twice.
+  (def- add-name ((x str) (names (list str))) -> (list str) (if (has? x names) names (cons x names)))
+  (def- has? ((x str) (names (list str))) -> bool (and (not (null names)) (or (equal x (car names)) (has? x (cdr names)))))
+
+  ;; Compile cabi_drivers/<driver>_driver.aln with its machine code verified, link it with its guards and obj, and run it. Then
+  ;; lose each callee-saved register once: every such run must die in a guard. Returns the output of the first run, or nil
+  ;; without a C compiler. Any other failure is an error, and so is a driver that does not compile when there is no C compiler.
+  (def driver-output ((root str) (td str) (cc (list str)) (name str) (driver str) (pfx str) (obj str)) -> (? str) (!io !fs !exec !try)
+    (let* ((drv (sh/path-join td (cat name "_driver.o"))) (target (host-target))
+           (src (sh/path-join root (cat "tests/tv/cabi_drivers/" driver "_driver.aln")))
+           (exports (plain-guards (guarded-names driver (cdr (s/split-str (read-file src) "(extern-c ")))))
+           (_d (must-exec (cat name " " driver " driver")
+                 (list (sh/path-join root "build/alien") "-O2" "--verify-ir" "--strict-types" "--caps" "ffi,io"
+                       "--target" target "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/tv")
+                       "--file" src "--out-obj" drv))))
+      (if (null cc) nil
+        (link-and-run td cc target name (append (lifecycle-guards pfx (list "abi_version" "lib_init" "lib_shutdown")) exports)
+                      (lifecycle-guards pfx (list "lib_thread_detach")) (list "-O2" drv obj "-lpthread")))))
+
+  ;; The part of driver-output that needs a C compiler. Every driver calls the functions in reached, but not all of them call
+  ;; those in extra, so check-guard-faults leaves the guards of extra intact.
+  (def- link-and-run ((td str) (cc (list str)) (target str) (name str) (reached (list (pair str str))) (extra (list (pair str str)))
+                      (objects (list str))) -> str (!io !fs !exec !try)
+    (let* ((file (lambda ((end str)) -> str (sh/path-join td (cat name end))))
+           (guards (file "_guards.o")) (more (file "_more_guards.o")) (exe (file "_runner")) (link (cons more objects)))
+      (if (and (build-guards cc target reached guards) (build-guards cc target extra more)) nil
+        (error (cat name ": register guards do not assemble")))
+      (must-exec (cat name " link") (append cc (cons guards (append link (list "-o" exe)))))
+      (let* ((r (sys-exec (list exe) "")) (status (car r)))
+        (cond
+          ((guard-trapped? target status)
+           (error (cat name ": a callee-saved register or the stack pointer did not survive a call of the library")))
+          ((not (fx= status 0)) (error (cat name " C-ABI run failed (status " (str status) "): " (nth 2 r) (cadr r))))
+          (t (let ((missed (check-guard-faults cc target reached link nil td)))
+               (if (equal missed "") (cadr r) (error (cat name ": " missed)))))))))
+
+  ;; Run a driver that prints the single token want after its checks. Returns 0 after a run and 1 after a skip.
+  (def check-driver ((root str) (td str) (cc (list str)) (name str) (driver str) (pfx str) (obj str) (want str)) -> i64 (!io !fs !exec !try)
+    (let ((out (driver-output root td cc name driver pfx obj)))
+      (cond
+        ((null out) (print (cat "  [SKIP] " name ": live C-ABI run: no C compiler (cc, gcc or clang) to link it")) 1)
+        ((equal (s/trim out) want) (print (cat "  [PASS] " name ": live C-ABI run " want ", callee-saved registers kept")) 0)
+        (t (error (cat name ": C-ABI driver output mismatch: got=" (s/trim out) " want=" want))))))
+)

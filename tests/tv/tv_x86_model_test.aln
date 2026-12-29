@@ -17,13 +17,15 @@
 ;;;      Route A/B/C launcher fidelity, `ALIEN_GC_STATS=1`, FBIP vector mutation, and stderr provenance.
 ;;;   4. Concrete x86-64 silicon execution parity across ALL 44 boundary vectors (`v01..v44`, including
 ;;;      `cmpRM64` non-equal, equality, and nonzero-displacement vectors) plus `INT64_MIN / -1`
-;;;      (`SIGFPE` / `.hwFault .divError`) comparing Lean `stepX64` against live physical x86-64 CPU.
+;;;      (`SIGFPE` / `.hwFault .divError`) comparing Lean `stepX64` against live physical x86-64 CPU. tv_x86_silicon.aln
+;;;      writes the machine code of the native side itself and checks that `X64Encode` gives the same bytes.
 ;;;
 ;;; Clean-room architecture inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
 (import str :as s)
 (import sh :as sh)
+(import tv_x86_silicon :only (model-code-ok run-silicon))
 
 ;; Ordered H1 Lean 4.36.0 module-name and exact repo-relative path pairs under bench/verify/tv/x86/.
 (def- h1-lean-files () -> (list (pair str str))
@@ -568,6 +570,7 @@
 (def- leg4-lean-silicon-src () -> str
   (cat
     "import X64Sem\n"
+    "import X64Encode\n"
     "open Alien.Tv.X64\n"
     "def writeU64At (base v : BitVec 64) (m : BitVec 64 -> Option (Prod UInt8 MemPerm)) : BitVec 64 -> Option (Prod UInt8 MemPerm) :=\n"
     "  let bs := encodeU64LE v\n"
@@ -586,23 +589,25 @@
     "  (match eZf with | none => true | some b => fl.zf == some b) &&\n"
     "  (match eSf with | none => true | some b => fl.sf == some b) &&\n"
     "  (match eOf with | none => true | some b => fl.of == some b)\n"
+    "def codeOf (seq : List (Prod X64Inst Nat)) : List UInt8 := (seq.map (fun p => encodeInstRaw p.1)).flatten\n"
+    "def lenOk (seq : List (Prod X64Inst Nat)) : Bool := seq.all (fun p => (encodeInstRaw p.1).length == p.2)\n"
     "def runChk (hw : CpuFeatures) (regs : List (Prod Reg64 (BitVec 64))) (seq : List (Prod X64Inst Nat))\n"
-    "    (outR : Reg64) (exp : BitVec 64) (eCf eZf eSf eOf : Option Bool := none) : Bool :=\n"
-    "  match runSt hw regs seq with\n"
-    "  | some st' => (st'.regs outR).isDefined && (st'.regs outR).val == exp && chkFl st'.flags eCf eZf eSf eOf\n"
-    "  | none => false\n"
+    "    (outR : Reg64) (exp : BitVec 64) (eCf eZf eSf eOf : Option Bool := none) : Prod Bool (List UInt8) :=\n"
+    "  (match runSt hw regs seq with\n"
+    "  | some st' => lenOk seq && (st'.regs outR).isDefined && (st'.regs outR).val == exp && chkFl st'.flags eCf eZf eSf eOf\n"
+    "  | none => false, codeOf seq)\n"
     "def runChkMem (hw : CpuFeatures) (regs : List (Prod Reg64 (BitVec 64))) (m : BitVec 64 -> Option (Prod UInt8 MemPerm))\n"
-    "    (seq : List (Prod X64Inst Nat)) (outR : Reg64) (exp : BitVec 64) (eCf eZf eSf eOf : Option Bool := none) : Bool :=\n"
-    "  match stepSeq hw (mkStMem regs m) seq with\n"
-    "  | .ok st' => (st'.regs outR).isDefined && (st'.regs outR).val == exp && chkFl st'.flags eCf eZf eSf eOf\n"
-    "  | _ => false\n"
+    "    (seq : List (Prod X64Inst Nat)) (outR : Reg64) (exp : BitVec 64) (eCf eZf eSf eOf : Option Bool := none) : Prod Bool (List UInt8) :=\n"
+    "  (match stepSeq hw (mkStMem regs m) seq with\n"
+    "  | .ok st' => lenOk seq && (st'.regs outR).isDefined && (st'.regs outR).val == exp && chkFl st'.flags eCf eZf eSf eOf\n"
+    "  | _ => false, codeOf seq)\n"
     "def main : IO Unit := do\n"
     "  let hw0 : CpuFeatures := { hasPopcnt := true, hasBmi1 := false, hasBmi2 := true }\n"
     "  let hw1 : CpuFeatures := { hasPopcnt := true, hasBmi1 := true,  hasBmi2 := true }\n"
     "  let bva : BitVec 64 := 0x500000#64\n"
     "  let mPair : BitVec 64 -> Option (Prod UInt8 MemPerm) := writeU64At (bva + 8#64) 42#64 (writeU64At bva 10#64 (fun _ => none))\n"
     "  let m42   : BitVec 64 -> Option (Prod UInt8 MemPerm) := writeU64At bva 42#64 (fun _ => none)\n"
-    "  let vecs : List (Prod String Bool) :=\n"
+    "  let vecs : List (Prod String (Prod Bool (List UInt8))) :=\n"
     "    [ (\"v01_add64_wrap\",    runChk hw1 [(Reg64.rax, 0xFFFFFFFFFFFFFFFF#64), (Reg64.rdi, 1#64)] [(.aluRR64 .add Reg64.rax Reg64.rdi, 3)] Reg64.rax 0#64 (some true) (some true) (some false) (some false))\n"
     "    , (\"v02_sub64_borrow\",  runChk hw1 [(Reg64.rax, 0#64), (Reg64.rdi, 1#64)] [(.aluRR64 .sub Reg64.rax Reg64.rdi, 3)] Reg64.rax 0xFFFFFFFFFFFFFFFF#64 (some true) (some false) (some true) (some false))\n"
     "    , (\"v03_add32_zext\",    runChk hw1 [(Reg64.rax, 0xFFFFFFFFFFFFFFFF#64), (Reg64.rdi, 1#64)] [(.aluRR32 .add Reg64.rax Reg64.rdi, 2)] Reg64.rax 0#64 (some true) (some true) (some false) (some false))\n"
@@ -647,113 +652,22 @@
     "    , (\"v42_cmprm64_lt\",    runChkMem hw1 [(Reg64.rax, 10#64), (Reg64.rdi, bva)] m42 [(.cmpRM64 Reg64.rax { base := Reg64.rdi, disp := 0#32 }, 3)] Reg64.rax 10#64 (some true) (some false) (some true) (some false))\n"
     "    , (\"v43_cmprm64_eq\",    runChkMem hw1 [(Reg64.rax, 42#64), (Reg64.rdi, bva)] m42 [(.cmpRM64 Reg64.rax { base := Reg64.rdi, disp := 0#32 }, 3)] Reg64.rax 42#64 (some false) (some true) (some false) (some false))\n"
     "    , (\"v44_cmprm64_disp8\", runChkMem hw1 [(Reg64.rax, 42#64), (Reg64.rdi, bva)] mPair [(.cmpRM64 Reg64.rax { base := Reg64.rdi, disp := 8#32 }, 4)] Reg64.rax 42#64 (some false) (some true) (some false) (some false)) ]\n"
-    "  for (nm, ok) in vecs do\n"
+    "  for (nm, ok, code) in vecs do\n"
     "    if !ok then throw (IO.userError s!\"vector/flag mismatch {nm}\")\n"
-    "  if !runChk hw0 [(Reg64.rdi, 1#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5), (.btRI64 Reg64.rdi 0#8, 5)] Reg64.rax 0#64 (some true) (some false) none none then\n"
+    "    IO.println s!\"CODE {nm} {code}\"\n"
+    "  let ctlBsf := runChk hw0 [(Reg64.rdi, 1#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5), (.btRI64 Reg64.rdi 0#8, 5)] Reg64.rax 0#64 (some true) (some false) none none\n"
+    "  if !ctlBsf.1 then\n"
     "    throw (IO.userError \"bsf(1);bt control failed in Lean\")\n"
-    "  if !runChk hw1 [(Reg64.rdi, 1#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5), (.btRI64 Reg64.rdi 0#8, 5)] Reg64.rax 0#64 (some true) (some true) none none then\n"
+    "  let ctlTz := runChk hw1 [(Reg64.rdi, 1#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5), (.btRI64 Reg64.rdi 0#8, 5)] Reg64.rax 0#64 (some true) (some true) none none\n"
+    "  if !ctlTz.1 then\n"
     "    throw (IO.userError \"tzcnt(1);bt control failed in Lean\")\n"
+    "  IO.println s!\"CODE ctl_bsf_bt {ctlBsf.2}\"\n"
+    "  IO.println s!\"CODE ctl_tzcnt_bt {ctlTz.2}\"\n"
     "  let divTrap := stepSeq hw1 (mkSt [(Reg64.rax, 0x8000000000000000#64), (Reg64.rdi, 0xFFFFFFFFFFFFFFFF#64)]) [(.cqo, 2), (.unary64 .idiv Reg64.rdi, 3)]\n"
     "  match divTrap with\n"
     "  | .hwFault .divError => pure ()\n"
     "  | _ => throw (IO.userError \"expected .hwFault .divError on INT64_MIN/-1\")\n"
     "  IO.println s!\"SILICON_VECTORS_OK={vecs.length}\"\n"))
-
-;; C source verifying ALL 40 boundary vectors (`v01..v40`), EFLAGS (`CF/ZF/SF/OF` via `pushfq; pop`),
-;; real legacy `bsf` fallback on `v17`/`v18`, `bsf(1); bt` vs `tzcnt(1); bt` control, and `INT64_MIN / -1` SIGFPE.
-(def- leg4-c-silicon-src-part1 () -> str
-  (cat
-    "#include <stdint.h>\n#include <stdio.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
-    "#define FL_BITS(fl) ((((fl)&1ULL)?1:0)|((((fl)>>6)&1ULL)?2:0)|((((fl)>>7)&1ULL)?4:0)|((((fl)>>11)&1ULL)?8:0))\n"
-    "#define CHK_FL(fl,mask,want,code) do{ if((FL_BITS(fl)&(mask))!=(want)) return (code); (*eflags_ok)++; }while(0)\n"
-    "static int check_part1(int *checked, int *skipped, int *eflags_ok) {\n"
-    "  uint64_t r, a, b, s, fl;\n"
-    "  r=0xFFFFFFFFFFFFFFFFULL; __asm__(\"add %2,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"((uint64_t)1):\"cc\"); if(r!=0) return 1; CHK_FL(fl,15,3,101); (*checked)++;\n"
-    "  r=0; __asm__(\"sub %2,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"((uint64_t)1):\"cc\"); if(r!=0xFFFFFFFFFFFFFFFFULL) return 2; CHK_FL(fl,15,5,102); (*checked)++;\n"
-    "  r=0xFFFFFFFFFFFFFFFFULL; __asm__(\"addl %k2,%k0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"((uint64_t)1):\"cc\"); if(r!=0) return 3; CHK_FL(fl,15,3,103); (*checked)++;\n"
-    "  r=0xDEADBEEFCAFEBABEULL; __asm__(\"xorl %k0,%k0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0) return 4; CHK_FL(fl,15,2,104); (*checked)++;\n"
-    "  r=0xFFFFFFFF000000FFULL; __asm__(\"andl $0x0f,%k0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0x0f) return 5; CHK_FL(fl,15,0,105); (*checked)++;\n"
-    "  r=0x4000000000000001ULL; __asm__(\"shl $1,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0x8000000000000002ULL) return 6; CHK_FL(fl,15,12,106); (*checked)++;\n"
-    "  r=0xFFFFFFFFFFFFFFF8ULL; __asm__(\"sar $3,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0xFFFFFFFFFFFFFFFFULL) return 7; CHK_FL(fl,7,4,107); (*checked)++;\n"
-    "  r=0xFFFFFFFFFFFFFFF8ULL; __asm__(\"shr $3,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0x1FFFFFFFFFFFFFFFULL) return 8; CHK_FL(fl,7,0,108); (*checked)++;\n"
-    "  r=0x000000000000000FULL; __asm__(\"ror $4,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0xF000000000000000ULL) return 9; CHK_FL(fl,1,1,109); (*checked)++;\n"
-    "  if (__builtin_cpu_supports(\"popcnt\")) {\n"
-    "    a=0xF0F0F0F00F0F0F0FULL; __asm__(\"popcnt %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=32) return 10; CHK_FL(fl,15,0,110); (*checked)++;\n"
-    "  } else { (*skipped)++; }\n"
-    "  a=0x40; __asm__(\"bsf %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=6) return 11; CHK_FL(fl,2,0,111); (*checked)++;\n"
-    "  a=0x40; __asm__(\"bsr %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=6) return 12; CHK_FL(fl,2,0,112); (*checked)++;\n"
-    "  a=0; __asm__(\"bsf %2,%0; pushfq; pop %1; setz %%al; movzbl %%al,%%eax\":\"=a\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=1) return 13; CHK_FL(fl,2,2,113); (*checked)++;\n"
-    "  if (__builtin_cpu_supports(\"bmi\")) {\n"
-    "    a=0; __asm__(\"tzcnt %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=64) return 14; CHK_FL(fl,3,1,114); (*checked)++;\n"
-    "    a=1; __asm__(\"tzcnt %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=0) return 15; CHK_FL(fl,3,2,115); (*checked)++;\n"
-    "    a=2; __asm__(\"tzcnt %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=1) return 16; CHK_FL(fl,3,0,116); (*checked)++;\n"
-    "    a=0; s=64; __asm__(\"tzcnt %2,%0; test %2,%2; cmove %3,%0; pushfq; pop %1\":\"=&r\"(r),\"=r\"(fl):\"r\"(a),\"r\"(s):\"cc\"); if(r!=64) return 19; CHK_FL(fl,15,2,119); (*checked)++;\n"
-    "  } else { (*skipped)+=4; }\n"
-    "  /* v17 & v18: REAL legacy bsf fallback (NOT tzcnt) for non-BMI1 profile */\n"
-    "  a=2; __asm__(\"bsf %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=1) return 17; CHK_FL(fl,2,0,117); (*checked)++;\n"
-    "  a=0; s=64; __asm__(\"bsf %2,%0; test %2,%2; cmove %3,%0; pushfq; pop %1\":\"=&r\"(r),\"=r\"(fl):\"r\"(a),\"r\"(s):\"cc\"); if(r!=64) return 18; CHK_FL(fl,15,2,118); (*checked)++;\n"
-    "  /* Control: bsf(1); bt $0 preserves ZF=0 whereas tzcnt(1); bt $0 preserves ZF=1 */\n"
-    "  uint64_t fl_bsf=0, fl_tz=0;\n"
-    "  a=1; __asm__(\"bsf %2,%0; bt $0,%2; pushfq; pop %1\":\"=&r\"(r),\"=r\"(fl_bsf):\"r\"(a):\"cc\"); if(r!=0) return 190; CHK_FL(fl_bsf,3,1,191);\n"
-    "  if (__builtin_cpu_supports(\"bmi\")) {\n"
-    "    a=1; __asm__(\"tzcnt %2,%0; bt $0,%2; pushfq; pop %1\":\"=&r\"(r),\"=r\"(fl_tz):\"r\"(a):\"cc\"); if(r!=0) return 192; CHK_FL(fl_tz,3,3,193);\n"
-    "    if (((fl_bsf>>6)&1ULL) == ((fl_tz>>6)&1ULL)) return 194;\n"
-    "  }\n"
-    "  r=7; b=0xFFFFFFFFFFFFFFFAULL; __asm__(\"imul %2,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"(b):\"cc\"); if(r!=0xFFFFFFFFFFFFFFD6ULL) return 20; CHK_FL(fl,9,0,120); (*checked)++;\n"
-    "  return 0;\n}\n"))
-
-(def- leg4-c-silicon-src-part2 () -> str
-  (cat
-    "static int check_part2(int *checked, int *skipped, int *eflags_ok) {\n"
-    "  uint64_t r, a, b, s, fl;\n"
-    "  if (__builtin_cpu_supports(\"bmi2\")) {\n"
-    "    a=5; b=3; __asm__(\"shlx %2,%1,%0\":\"=r\"(r):\"r\"(a),\"r\"(b)); if(r!=40) return 21; (*checked)++;\n"
-    "    a=40; b=3; __asm__(\"shrx %2,%1,%0\":\"=r\"(r):\"r\"(a),\"r\"(b)); if(r!=5) return 22; (*checked)++;\n"
-    "    a=0xFFFFFFFFFFFFFFD8ULL; b=3; __asm__(\"sarx %2,%1,%0\":\"=r\"(r):\"r\"(a),\"r\"(b)); if(r!=0xFFFFFFFFFFFFFFFBULL) return 23; (*checked)++;\n"
-    "  } else { (*skipped)+=3; }\n"
-    "  r=0x0102030405060708ULL; __asm__(\"bswap %0\":\"+r\"(r)); if(r!=0x0807060504030201ULL) return 24; (*checked)++;\n"
-    "  r=0xFFFFFFFF11223344ULL; __asm__(\"bswapl %k0\":\"+r\"(r)); if(r!=0x0000000044332211ULL) return 25; (*checked)++;\n"
-    "  r=42; __asm__(\"neg %0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0xFFFFFFFFFFFFFFD6ULL) return 26; CHK_FL(fl,15,5,126); (*checked)++;\n"
-    "  r=0; __asm__(\"not %0\":\"+r\"(r)); if(r!=0xFFFFFFFFFFFFFFFFULL) return 27; (*checked)++;\n"
-    "  a=0x10; __asm__(\"bt $4,%2; pushfq; pop %1; setb %%al; movzbl %%al,%%eax\":\"=a\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=1) return 28; CHK_FL(fl,1,1,128); (*checked)++;\n"
-    "  a=0x10; __asm__(\"bt $3,%2; pushfq; pop %1; setb %%al; movzbl %%al,%%eax\":\"=a\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=0) return 29; CHK_FL(fl,1,0,129); (*checked)++;\n"
-    "  int64_t q=-100, d=7; __asm__(\"cqo; idiv %1\":\"+a\"(q):\"r\"(d):\"rdx\",\"cc\"); if(q!=-14) return 30; (*checked)++;\n"
-    "  uint64_t uq=100, ur=0, ud=7; __asm__(\"div %2\":\"+a\"(uq),\"+d\"(ur):\"r\"(ud):\"cc\"); if(ur!=2) return 31; (*checked)++;\n"
-    "  r=1; a=2; s=99; __asm__(\"cmp %1,%0; cmovl %2,%0\":\"+r\"(r):\"r\"(a),\"r\"(s):\"cc\"); if(r!=99) return 32; (*checked)++;\n"
-    "  r=5; a=2; s=77; __asm__(\"cmp %1,%0; cmovg %2,%0\":\"+r\"(r):\"r\"(a),\"r\"(s):\"cc\"); if(r!=77) return 33; (*checked)++;\n"
-    "  r=5; a=5; s=55; __asm__(\"cmp %1,%0; cmovae %2,%0\":\"+r\"(r):\"r\"(a),\"r\"(s):\"cc\"); if(r!=55) return 34; (*checked)++;\n"
-    "  r=5; a=5; s=33; __asm__(\"cmp %1,%0; cmovbe %2,%0\":\"+r\"(r):\"r\"(a),\"r\"(s):\"cc\"); if(r!=33) return 35; (*checked)++;\n"
-    "  r=1; a=2; s=88; __asm__(\"cmp %1,%0; cmovne %2,%0\":\"+r\"(r):\"r\"(a),\"r\"(s):\"cc\"); if(r!=88) return 36; (*checked)++;\n"
-    "  r=5; s=44; __asm__(\"test %0,%0; cmovns %1,%0\":\"+r\"(r):\"r\"(s):\"cc\"); if(r!=44) return 37; (*checked)++;\n"
-    "  r=0x8000000000000000ULL; s=66; __asm__(\"test %0,%0; cmovs %1,%0\":\"+r\"(r):\"r\"(s):\"cc\"); if(r!=66) return 38; (*checked)++;\n"
-    "  a=0xFF; __asm__(\"movsbq %b1,%0\":\"=r\"(r):\"q\"(a)); if(r!=0xFFFFFFFFFFFFFFFFULL) return 39; (*checked)++;\n"
-    "  a=0xFFFFFFFFFFFFFFFFULL; b=1; uint64_t c=10; __asm__(\"add %1,%0; adc %0,%2; pushfq; pop %3\":\"+r\"(a),\"+r\"(b),\"+r\"(c),\"=r\"(fl)::\"cc\"); if(c!=11) return 40; CHK_FL(fl,15,0,140); (*checked)++;\n"
-    "  volatile uint64_t mpair[2] = { 10ULL, 42ULL }; volatile uint64_t m42 = 42ULL;\n"
-    "  r=42; __asm__ volatile(\"cmp (%2),%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"(mpair):\"cc\",\"memory\"); if(r!=42) return 43; CHK_FL(fl,15,0,141); (*checked)++;\n"
-    "  r=10; __asm__ volatile(\"cmp (%2),%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"(&m42):\"cc\",\"memory\"); if(r!=10) return 44; CHK_FL(fl,15,5,142); (*checked)++;\n"
-    "  r=42; __asm__ volatile(\"cmp (%2),%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"(&m42):\"cc\",\"memory\"); if(r!=42) return 45; CHK_FL(fl,15,2,143); (*checked)++;\n"
-    "  r=42; __asm__ volatile(\"cmp 8(%2),%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"(mpair):\"cc\",\"memory\"); if(r!=42) return 46; CHK_FL(fl,15,2,144); (*checked)++;\n"
-    "  return 0;\n}\n"
-    "int main(void) {\n"
-    "  int checked=0, skipped=0, eflags_ok=0, rc=0;\n"
-    "  if ((rc=check_part1(&checked,&skipped,&eflags_ok))!=0) return rc;\n"
-    "  if ((rc=check_part2(&checked,&skipped,&eflags_ok))!=0) return rc;\n"
-    "  pid_t pid = fork();\n"
-    "  if (pid == 0) {\n"
-    "    volatile int64_t mn = (int64_t)0x8000000000000000ULL, dv = -1;\n"
-    "    __asm__ volatile(\"cqo; idiv %1\" : \"+a\"(mn) : \"r\"(dv) : \"rdx\", \"cc\");\n"
-    "    _exit(0);\n"
-    "  }\n"
-    "  int st = 0; waitpid(pid, &st, 0);\n"
-    "  if (!WIFSIGNALED(st) || WTERMSIG(st) != 8) return 41;\n"
-    "  int has_popcnt = __builtin_cpu_supports(\"popcnt\") ? 1 : 0;\n"
-    "  int has_bmi    = __builtin_cpu_supports(\"bmi\")    ? 1 : 0;\n"
-    "  int has_bmi2   = __builtin_cpu_supports(\"bmi2\")   ? 1 : 0;\n"
-    "  int exp_skip = (has_popcnt ? 0 : 1) + (has_bmi ? 0 : 4) + (has_bmi2 ? 0 : 3);\n"
-    "  int exp_efl  = 30 - (has_popcnt ? 0 : 1) - (has_bmi ? 0 : 5);\n"
-    "  if (checked + skipped != 44 || skipped != exp_skip || eflags_ok != exp_efl) return 42;\n"
-    "  printf(\"HOST_X86_SILICON_OK checked=%d skipped=%d eflags=%d bsf_tzcnt_bt_ctrl=%d sigfpe=1\\n\", checked, skipped, eflags_ok, has_bmi);\n"
-    "  return 0;\n}\n"))
 
 ;; Extract unsigned integer after `key=` token in a space-delimited summary line (`-1` if missing).
 (def- parse-kv-uint ((txt str) (key str)) -> i64
@@ -772,46 +686,36 @@
     (cond
       ((or (not (fx= (at lres 0) 0)) (not (s/contains (at lres 1) "SILICON_VECTORS_OK=44")))
        (progn (print-err (cat "[FAIL] leg4 Lean 44 silicon vectors: " (at lres 1) (at lres 2))) 0))
+      ((not (model-code-ok (at lres 1)))
+       (progn (print-err (cat "[FAIL] leg4 X64Encode bytes differ from the native vector code: " (at lres 1))) 0))
       ((not is-x64)
        (progn
          (print "[PASS] leg4: 44/44 Lean stepX64 boundary vectors + EFLAGS + bsf/tzcnt control + INT64_MIN/-1 #DE trap")
          (print "[SKIP] leg4: native x86-64 silicon execution requires Linux x86_64 host")
          2))
       (t
-       (let ((cc (find-opt-tool "cc")))
-         (if (equal cc "")
+       (let* ((out (run-silicon tmp))
+              (chk (parse-kv-uint out "checked="))
+              (skp (parse-kv-uint out "skipped="))
+              (efl (parse-kv-uint out "eflags="))
+              (full-ok (or (not (fx= skp 0))
+                           (and (fx= chk 44) (fx= efl 30) (s/contains out "bsf_tzcnt_bt_ctrl=1")))))
+         (if (and (s/contains out "HOST_X86_SILICON_OK ")
+                  (s/contains out "sigfpe=1")
+                  (fx>= chk 36)
+                  (fx>= skp 0)
+                  (fx<= skp 8)
+                  (fx= (fx+ chk skp) 44)
+                  (fx>= efl 24)
+                  full-ok)
            (progn
-             (print "[PASS] leg4: 44/44 Lean stepX64 boundary vectors + EFLAGS + bsf/tzcnt control + INT64_MIN/-1 #DE trap")
-             (print "[SKIP] leg4: host C compiler (cc) not installed for native silicon leg")
-             2)
-           (let* ((cf (sh/path-join tmp "host_silicon.c"))
-                  (bf (sh/path-join tmp "host_silicon"))
-                  (_ (sh/write-atomic cf (cat (leg4-c-silicon-src-part1) (leg4-c-silicon-src-part2)) 420))
-                  (cres (sh/exec-cmd (list cc "-O2" cf "-o" bf) ""))
-                  (rres (if (fx= (at cres 0) 0) (sh/exec-cmd (list bf) "") (vec 1 "" "cc failed")))
-                  (out (s/trim (at rres 1)))
-                  (chk (parse-kv-uint out "checked="))
-                  (skp (parse-kv-uint out "skipped="))
-                  (efl (parse-kv-uint out "eflags="))
-                  (full-ok (or (not (fx= skp 0))
-                               (and (fx= chk 44) (fx= efl 30) (s/contains out "bsf_tzcnt_bt_ctrl=1")))))
-             (if (and (fx= (at rres 0) 0)
-                      (s/contains out "HOST_X86_SILICON_OK ")
-                      (s/contains out "sigfpe=1")
-                      (fx>= chk 36)
-                      (fx>= skp 0)
-                      (fx<= skp 8)
-                      (fx= (fx+ chk skp) 44)
-                      (fx>= efl 24)
-                      full-ok)
+             (print (cat "[PASS] leg4: 44/44 Lean stepX64 + X64Encode byte parity + " (str chk) "/44 physical x86-64 CPU (" out ")"))
+             (if (fx> skp 0)
                (progn
-                 (print (cat "[PASS] leg4: 44/44 Lean stepX64 + " (str chk) "/44 physical x86-64 CPU (" out ")"))
-                 (if (fx> skp 0)
-                   (progn
-                     (print (cat "[SKIP] leg4: host x86_64 CPU lacks optional ISA extension(s) (checked=" (str chk) "/44 skipped=" (str skp) "/44; all 44 Lean vectors verified)"))
-                     2)
-                   1))
-               (progn (print-err (cat "[FAIL] leg4 host silicon runner: " out (at rres 2))) 0)))))))))
+                 (print (cat "[SKIP] leg4: host x86_64 CPU lacks optional ISA extension(s) (checked=" (str chk) "/44 skipped=" (str skp) "/44; all 44 Lean vectors verified)"))
+                 2)
+               1))
+           (progn (print-err (cat "[FAIL] leg4 host silicon runner: " out)) 0)))))))
 
 ;; Lean 4.36.0 dynamic MIR lifter + real RW-partition Stage-3A checker helpers (pure ASCII).
 (def- leg3c-lean-helpers-src () -> str
