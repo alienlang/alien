@@ -1,0 +1,543 @@
+;;; tests/db/distributed/raft_tcp_disk_test.aln -- Real Raft node processes on a disk that fails, or whose files are damaged
+;;; Run with:
+;;;   build/alien --acr -O2 --lib-dir lib --file tests/db/distributed/raft_tcp_disk_test.aln --run main
+;;; raft_tcp_disk_helpers says how the faults are made. One case, for syncs, needs strace, and says [SKIP] without it.
+;;; Most cases drive one node with crafted peer requests, or play its two peers, so they don't depend on timing.
+;;; To run single cases: build with --out-elf <file>, then <file> --call main -- <case> <case>.
+
+(import result :as res)
+(import acr_net :as net)
+(import db.storage :as stor)
+(import db.types :as dbt)
+(import db.acr_raft_tcp :as rtcp)
+(import raft_tcp_disk_helpers :only (Node node-handle node-pid Ctx ctx-ports chk sh1 must-sh nap node-dir slurp said
+                                     start-under start-limited start must-start kill9 call status seen row-bytes
+                                     put-rec recs ask ae ae-after fd-size-of doubled zeros end-of stopped-p refuses-p
+                                     ends-under-p limit replace-by replace-tmp put-back term-of rows-p read-row
+                                     long-wal frame meta-bytes leader-of put-once put-any puts all-rows others three
+                                     seen3 lin-read dec peer peers end-peers leads replace-damaged run-case child-p
+                                     finish))
+
+;; Ask for a vote as candidate 2 in term tm whose log ends with entry lidx of term 100: `yes`, `no` or `silent`.
+(def- ask-vote ((p i64) (tm i64) (lidx i64)) -> sym !io
+  (match (call p (rtcp/RVReq tm 2 lidx 100)) ((rtcp/RVResp _ g _) (if g 'yes 'no)) (_ 'silent)))
+
+;; A write of entries 4 and 5 is cut short after extra bytes. The retry and entry 6 are acknowledged, not yet applied. At the
+;; next start all of them are still there, so the node doesn't vote for a candidate that lacks them.
+(def- short-append ((c Ctx) (name str) (extra i64)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((p (at (ctx-ports c) 0)) (log (cat (node-dir c 0) "/raft_log.bin")) (n (must-start c 0))
+         (a (ae p 1000 0 3 (recs 1 3 "x"))) (size (fd-size-of log))
+         (_l (limit n (str (fx+ size extra))))
+         (r (call p (rtcp/AEReq 2000 1 3 100 3 0 (recs 4 5 "x")))) (b (match r ((rtcp/AEResp _ ok m _ _) (if (and (not ok) (fx= m 5)) 'no 'other)) (_ 'silent))) (cut (fd-size-of log))
+         (c1 (chk (cat name ": the entries are refused by the number of the last one, and nothing of them stays in the log, " (str size) " -> " (str cut) " bytes")
+                  (and (eq a 'yes) (eq b 'no) (fx= size cut))))
+         (_u (limit n "unlimited")) (d (ae p 3000 3 3 (recs 4 5 "x"))) (e (ae p 4000 5 3 (recs 6 6 "x")))
+         (c2 (chk (cat name ": they are acknowledged once the disk has room") (and (eq d 'yes) (eq e 'yes))))
+         (_k (kill9 n)) (n2 (start c 0)) (v (if (null n2) 'silent (ask-vote p 5000 3)))
+         (c3 (chk (cat name ": after a restart the node starts and doesn't vote for a log without them (vote: " (str v) ")") (eq v 'no)))
+         (f (ae p 6000 6 6 nil)) (c4 (chk (cat name ": it has every acknowledged row, " (seen p)) (and (eq f 'yes) (rows-p p 6)))) (_k2 (kill9 n2)))
+    (and c1 c2 c3 c4)))
+
+;; Node 0 with entries 1..3, of which 2 are committed.
+(def- node-of-three ((c Ctx)) -> Node (!io !exec !fs-ro)
+  (let* ((n (must-start c 0)) (a (ae (at (ctx-ports c) 0) 1000 0 2 (recs 1 3 "x")))) (if (eq a 'yes) n (error "setup failed"))))
+
+;; After its files are put back, the node of node-of-three starts with all it had.
+(def- whole-again ((c Ctx) (name str)) -> bool (!io !exec !fs-ro !try)
+  (let* ((n (start c 0)) (p (at (ctx-ports c) 0)) (r (if (null n) 'silent (ae p 900000 3 3 nil)))
+         (ok (chk (cat name ": the next start has every acknowledged entry, " (seen p)) (and (eq r 'yes) (rows-p p 3)))) (_ (kill9 n)))
+    ok))
+
+;; raft_log.bin takes writes, but its fdatasync fails: the node stops without an answer. Then the same with a file that
+;; refuses the write and can't be cut back.
+(def- case-log-sync ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((p (at (ctx-ports c) 0)) (log (cat (node-dir c 0) "/raft_log.bin")) (n (node-of-three c))
+         (_r (replace-by log "/dev/null")) (a (ae p 2000 3 3 (recs 4 4 "x")))
+         (c1 (chk "failed fdatasync of the log: no answer, and the process ends with a message"
+                  (and (eq a 'silent) (stopped-p c 0 n "fdatasync of raft_log.bin failed"))))
+         (_k (kill9 (if c1 nil n))) (_b (put-back log)) (c2 (whole-again c "failed fdatasync of the log"))
+         (n2 (must-start c 0)) (_r2 (replace-by log "/dev/full")) (d (ae p 990000 3 3 (recs 4 4 "x")))
+         (c3 (chk "failed write that can't be cut back: no answer, and the process ends with a message"
+                  (and (eq d 'silent) (stopped-p c 0 n2 "raft_log.bin can't be cut back")))) (_k2 (kill9 (if c3 nil n2))) (_b2 (put-back log))
+         ;; This file of /proc refuses the entry, takes the cut, and can't be synced.
+         (n3 (must-start c 0)) (_r3 (replace-by log "/proc/self/oom_score_adj")) (e (ae p 995000 3 3 (recs 4 4 "x")))
+         (c4 (chk "failed write whose cut can't be synced: no answer, and the process ends with a message"
+                  (and (eq e 'silent) (stopped-p c 0 n3 "raft_log.bin can't be cut back")))) (_k3 (kill9 (if c4 nil n3))))
+    (and c1 c2 c3 c4)))
+
+;; The metadata: its fdatasync fails, or its rename. A vote is never granted, and the node stops.
+(def- meta-fault ((c Ctx) (name str) (file str) (target str) (why str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((p (at (ctx-ports c) 0)) (path (cat (node-dir c 0) "/" file)) (n (node-of-three c))
+         (_r (if (fx>= (string-find file ".tmp" 0) 0) (replace-tmp n path target) (replace-by path target))) (v (ask-vote p 2000 3))
+         (c1 (chk (cat name ": no vote, and the process ends with a message") (and (eq v 'silent) (stopped-p c 0 n why))))
+         (_k (kill9 (if c1 nil n))) (_b (put-back path)) (c2 (whole-again c name)))
+    (and c1 c2)))
+
+;; A conflict at entry 3 has to replace the log, and the rename fails.
+(def- case-log-rename ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((p (at (ctx-ports c) 0)) (log (cat (node-dir c 0) "/raft_log.bin")) (n (node-of-three c)) (_r (replace-by log ""))
+         (a (ae p 2000 2 2 (list (put-rec 2000 3 "new"))))
+         (c1 (chk "failed rename of a new log: no answer, and the process ends with a message"
+                  (and (eq a 'silent) (stopped-p c 0 n "rename to raft_log.bin failed"))))
+         (_k (kill9 (if c1 nil n))) (_b (put-back log)) (c2 (whole-again c "failed rename of a new log")))
+    (and c1 c2)))
+
+;; The applied index can't be written, because the temporary file can't be created: the node stops instead of writing the
+;; same rows again and again.
+(def- case-applied-index ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((p (at (ctx-ports c) 0)) (tmp (cat (node-dir c 0) "/raft_meta.bin.tmp")) (n (node-of-three c)) (_r (replace-tmp n tmp ""))
+         (v (ask-vote p 500000 3)) (c0 (chk "metadata that can't be created: no vote, the node goes on" (and (eq v 'no) (not (null (status p))))))
+         (_a (ae p (term-of p) 3 3 nil))
+         (c1 (chk "metadata that can't be created while a row is applied: the process ends with a message"
+                  (stopped-p c 0 n "raft_meta.bin can't be written while rows are applied")))
+         (_k (kill9 (if c1 nil n))) (_b (put-back tmp)) (c2 (whole-again c "metadata that can't be created")))
+    (and c0 c1 c2)))
+
+;; The WAL of the rows takes only a part of a row that is applied: the node stops, and the next start has everything.
+(def- case-row-wal ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((_w (long-wal c 1 1 (doubled "abcd" 14))) (p (at (ctx-ports c) 0)) (wal (cat (node-dir c 0) "/wal.1.adbw")) (n (must-start c 0))
+         (a (ae p 1000 0 0 (recs 1 3 "x"))) (size (fd-size-of wal)) (_l (limit n (str (fx+ size 10)))) (b (ae p 2000 3 3 nil))
+         (c1 (chk "short write of the row WAL: no answer, the WAL is cut back, and the process ends with a message"
+                  (and (eq a 'yes) (eq b 'silent) (stopped-p c 0 n "the row WAL failed") (fx= (fd-size-of wal) size))))
+         (_k (if c1 t (let ((_u (limit n "unlimited"))) (progn (ae p 3000 3 3 nil) (kill9 n))))))
+    (and c1 (whole-again c "short write of the row WAL"))))
+
+;; One short write on every node, then 15 acknowledged rows, then all nodes are killed: every node starts again and no
+;; acknowledged row is missing.
+(def- case-all-short ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((t3 (three c)) (ns (car t3)) (l (cdr t3))
+         (cap (lambda ((i i64)) -> str (limit (at ns i) (str (fx+ 10 (fd-size-of (cat (node-dir c i) "/raft_log.bin")))))))
+         (_l (progn (cap 0) (cap 1) (cap 2))) (r (put-once c l 6)) (_w (nap 300))
+         (_u (progn (limit (at ns 0) "unlimited") (limit (at ns 1) "unlimited") (limit (at ns 2) "unlimited")))
+         (k (puts c l 6 20)) (c1 (chk (cat "short writes on all nodes: refused, then 15 rows are acknowledged (" (str k) ")")
+                                      (and (not (fx= (car r) 0)) (fx= k 15))))
+         (_k (progn (kill9 (at ns 0)) (kill9 (at ns 1)) (kill9 (at ns 2)))) (a (start c 0)) (b (start c 1)) (d (start c 2))
+         (c2 (chk "short writes on all nodes: every node starts again" (and (not (null a)) (not (null b)) (not (null d)))))
+         (_p (and c2 (put-any c 0 6 100))) (c3 (chk (cat "short writes on all nodes: no acknowledged row is missing (" (seen3 c) ")") (all-rows c (list 0 1 2) 20 200)))
+         (_e (progn (kill9 a) (kill9 b) (kill9 d))))
+    (and c1 c2 c3)))
+
+;; The lost row, with real nodes. Node s is down. Node f has one short write, then takes the entry, so the leader and f
+;; have it and the client gets its answer. Both are killed before f applies it, and the leader never comes back.
+(def- case-lost-row ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((t3 (three c)) (ns (car t3)) (l (cdr t3)) (f (car (others l))) (s (car (cdr (others l)))) (_k (kill9 (at ns s)))
+         (_l (limit (at ns f) (str (fx+ 10 (fd-size-of (cat (node-dir c f) "/raft_log.bin"))))))
+         (h (proc-spawn (list "/bin/sh" "-c" "sleep 0.4; exec prlimit --pid \"$1\" --fsize=unlimited:" "sh" (node-pid (at ns f)))))
+         (r (put-once c l 6)) (_9 (sys-exec (list "/bin/kill" "-9" (node-pid (at ns l)) (node-pid (at ns f))) ""))
+         (_w (progn (proc-wait h) (proc-wait (node-handle (at ns l))) (proc-wait (node-handle (at ns f)))))
+         (c1 (if (fx= (car r) 0) t (error "setup failed: row 6 is not acknowledged in time")))
+         (nf (start c f)) (n2 (start c s)) (l2 (leader-of c (others l) 200))
+         (g (lin-read c (others l) 6))
+         (c2 (chk (cat "lost row: the other two nodes elect a leader (" (str l2) ") that has it (status " (str g) ", want 0)")
+                  (and (not (null nf)) (fx= g 0)))) (_e (progn (kill9 nf) (kill9 n2))))
+    (and c1 c2)))
+
+;; The leader's fdatasync fails: it ends, the client gets no answer, the other two go on, and it comes back with all rows.
+(def- case-leader-sync ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((t3 (three c)) (ns (car t3)) (l (cdr t3)) (log (cat (node-dir c l) "/raft_log.bin")) (_r (replace-by log "/dev/null"))
+         (r (put-once c l 6)) (c1 (chk "leader with a failed fdatasync: no answer, and the process ends with a message"
+                                       (and (fx= (car r) -1) (stopped-p c l (at ns l) "fdatasync of raft_log.bin failed"))))
+         (k (puts c (car (others l)) 6 10)) (c2 (chk (cat "leader with a failed fdatasync: the other two nodes go on, " (str k) " rows acknowledged") (fx= k 5)))
+         (_k (if c1 t (kill9 (at ns l)))) (_b (put-back log)) (n (start c l))
+         (c3 (chk (cat "leader with a failed fdatasync: it starts again and catches up (" (seen3 c) ")") (and (not (null n)) (all-rows c (list 0 1 2) 10 200))))
+         (_e (progn (kill9 n) (kill9 (at ns (car (others l)))) (kill9 (at ns (car (cdr (others l))))))))
+    (and c1 c2 c3)))
+
+;; A leader without room for one more entry makes room for another node.
+(def- case-full-leader ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((t3 (three c)) (ns (car t3)) (l (cdr t3)) (_l (limit (at ns l) (str (fd-size-of (cat (node-dir c l) "/raft_log.bin")))))
+         (r (put-once c l 6)) (_s (if (fx= (car r) (rtcp/RAFT-ST-NOT-LEADER)) (error "setup failed: another node leads already") t)) (t0 (net/acr-monotonic-ns)) (k (puts c l 6 15)) (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)) (l2 (leader-of c (others l) 100))
+         (c1 (chk (cat "leader on a full disk: an error, then another node leads and 10 rows are acknowledged (" (str k) " in " (str ms) " ms)")
+                  (and (fx= (car r) (rtcp/RAFT-ST-ERR)) (fx= k 10) (fx>= l2 0) (fx< ms 10000))))
+         (_u (limit (at ns l) "unlimited")) (c2 (chk "leader on a full disk: with room again it catches up" (all-rows c (list 0 1 2) 15 200)))
+         (_e (progn (kill9 (at ns 0)) (kill9 (at ns 1)) (kill9 (at ns 2)))))
+    (and c1 c2)))
+
+;; The best log is on the full disk: node 0 has three entries that no other node has, the shortest election timeout, and no
+;; room for a fourth. It wins, can't lead, and mustn't win for ever.
+(def- case-best-log-full ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (tx (doubled "abcd" 10)) (a (ae (at (ctx-ports c) 0) 1000 0 0 (recs 1 3 tx))) (_k (kill9 n))
+         (n0 (start-limited c 0 (str (fd-size-of (cat (node-dir c 0) "/raft_log.bin"))))) (n1 (must-start c 1)) (n2 (must-start c 2))
+         (t0 (net/acr-monotonic-ns)) (k (puts c 1 11 15)) (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+         (c1 (chk (cat "best log on a full disk: the other two nodes elect a leader, " (str k) " of 5 rows acknowledged in " (str ms) " ms")
+                  (and (eq a 'yes) (not (null n0)) (fx= k 5) (fx< ms 15000)))) (_e (progn (kill9 n0) (kill9 n1) (kill9 n2))))
+    c1))
+
+;; Change the log of the stopped node with f and start it: it has to refuse, for the reason why, and leave every file.
+(def- refused ((c Ctx) (name str) (why str) (f (fn (str) str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((log (cat (node-dir c 0) "/raft_log.bin")) (old (slurp log)) (_ (write-file log (f old)))
+         (sums (cat "cd \"$1\" && cksum raft_log.bin raft_meta.bin")) (s1 (must-sh sums (node-dir c 0)))
+         (r (refuses-p c 0 why)) (same (equal (must-sh sums (node-dir c 0)) s1)) (_b (write-file log old)))
+    (chk (cat name ": the node refuses to start and changes nothing") (and r same))))
+
+;; Change the log of the stopped node with f and start it: it has to start with exactly want entries.
+(def- starts ((c Ctx) (name str) (want i64) (f (fn (str) str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((log (cat (node-dir c 0) "/raft_log.bin")) (p (at (ctx-ports c) 0)) (old (slurp log)) (_ (write-file log (f old))) (n (start c 0))
+         (a (if (null n) 'silent (ae-high p want))) (b (if (null n) 'silent (ae-high p (fx+ want 1)))) (_k (kill9 n)) (_b (write-file log old)))
+    (chk (cat name ": the node starts with " (str want) " entries") (and (eq a 'yes) (eq b 'no)))))
+
+;; A heartbeat behind entry prev in a term above the node's own.
+(def- ae-high ((p i64) (prev i64)) -> sym !io (ae p (fx+ (term-of p) 1000) prev 0 nil))
+
+;; s with the byte at i changed.
+(def- flipped ((s str) (i i64)) -> str (cat (sub s 0 i) (bytes-byte (fxxor (at s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; Every kind of damaged log. The node has entries 1..4 of f bytes each, 2 of them applied.
+(def- case-damaged ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (a (ae (at (ctx-ports c) 0) 1000 0 2 (recs 1 4 "some text"))) (_k (kill9 n))
+         (f (len (frame (put-rec 100 1 "some text")))) (end (fx* 4 f)) (e5 (frame (put-rec 100 5 "some text")))
+         (c0 (chk "damaged log: set up" (and (eq a 'yes) (fx= (fd-size-of (cat (node-dir c 0) "/raft_log.bin")) end))))
+         (bad "raft_log.bin is damaged at byte ") (at4 (cat bad (str end))) (at3 (cat bad (str (fx* 3 f))))
+         (c1 (refused c "byte changed in entry 3" (cat bad (str (fx* 2 f)) ", behind entry 2: good entries stand behind") (lambda ((s str)) -> str (flipped s (fx+ (fx* 2 f) 50)))))
+         (c2 (refused c "byte changed in the last entry" (cat at3 ", behind entry 3: the last entry has a wrong length or checksum") (lambda ((s str)) -> str (flipped s (fx- end 2)))))
+         (c3 (refused c "length changed in the last entry" (cat at3 ", behind entry 3: the last entry has a wrong length") (lambda ((s str)) -> str (flipped s (fx+ (fx* 3 f) 1)))))
+         (c4 (refused c "short frame with a good entry behind it" (cat at4 ", behind entry 4: good entries stand behind")
+               (lambda ((s str)) -> str (cat s (sub (frame (put-rec 100 5 (doubled "x" 9))) 0 10) e5))))
+         (c5 (refused c "other entry with a number that is there already" (cat at4 ", behind entry 4: entry 4 stands behind entry 4")
+               (lambda ((s str)) -> str (cat s (frame (put-rec 100 4 "other text"))))))
+         (c6 (refused c "entry behind a gap" (cat at4 ", behind entry 4: entry 6") (lambda ((s str)) -> str (cat s (frame (put-rec 100 6 "x"))))))
+         (c7 (starts c "torn last append" 4 (lambda ((s str)) -> str (cat s (sub e5 0 (fx- (len e5) 3))))))
+         (c8 (starts c "torn after 2 bytes" 4 (lambda ((s str)) -> str (cat s (sub e5 0 2)))))
+         (c9 (starts c "last append that ends in zeros" 4 (lambda ((s str)) -> str (cat s (sub e5 0 40) (zeros (fx+ 100 (fx- (len e5) 40)))))))
+         (c10 (starts c "zeros behind the last entry" 4 (lambda ((s str)) -> str (cat s (zeros 4096)))))
+         (c11 (starts c "last two entries there twice, as a retry left them" 5
+                (lambda ((s str)) -> str (cat s (sub s (fx* 2 f) end) e5)))))
+    (and c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11)))
+
+;; The frame e5 behind entry 4 with only its first k bytes and zeros after them, for each k of ks and up to the checksum:
+;; the node drops it, whatever k is. With a part of the checksum it refuses.
+(def- torn-at ((c Ctx) (name str) (e5 str) (ks (list i64))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((n (len e5)) (bad (torn-bad c e5 (cons (fx- n 4) ks) nil)) (crc (and (refused-quiet c (cat (sub e5 0 (fx- n 3)) (zeros 100))) (refused-quiet c (cat (sub e5 0 (fx- n 1)) (zeros 100))))))
+    (chk (cat name " of which only the first bytes are there, and zeros behind them: it is dropped, however many bytes" (if (null bad) "" (cat ", but not with " (str (car bad)))) ", and refused with a part of its checksum")
+         (and (null bad) crc))))
+
+;; The numbers of bytes in ks for which the node doesn't start with 4 entries.
+(def- torn-bad ((c Ctx) (e5 str) (ks (list i64)) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (null ks) acc
+    (let ((k (car ks)) (p (at (ctx-ports c) 0)))
+      (torn-bad c e5 (cdr ks)
+        (if (with-log c (lambda ((s str)) -> str (cat s (sub e5 0 k) (zeros 100)))
+              (lambda () -> bool (let* ((n (start c 0)) (a (if (null n) 'silent (ae-high p 4))) (b (if (null n) 'silent (ae-high p 5))) (_ (kill9 n))) (and (eq a 'yes) (eq b 'no)))))
+          acc (cons k acc))))))
+
+;; True when the node refuses to start with tail behind its log.
+(def- refused-quiet ((c Ctx) (tail str)) -> bool (!io !fs !fs-ro !exec !try)
+  (with-log c (lambda ((s str)) -> str (cat s tail)) (lambda () -> bool (refuses-p c 0 "raft_log.bin is damaged"))))
+
+;; Run f while the log of the stopped node is changed by g.
+(def- with-log ((c Ctx) (g (fn (str) str)) (f (fn () bool (!io !fs !fs-ro !exec !try)))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((log (cat (node-dir c 0) "/raft_log.bin")) (old (slurp log)) (_ (write-file log (g old))) (r (f)) (_b (write-file log old))) r))
+
+;; Ends of a log that look nearly like a torn append, and one that is one. The node has entries 1..4 of f bytes each.
+(def- case-tails ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (a (ae (at (ctx-ports c) 0) 1000 0 2 (recs 1 4 "some text"))) (_k (kill9 n))
+         (f (len (frame (put-rec 100 1 "some text")))) (end (fx* 4 f)) (e4 (frame (put-rec 100 4 "some text"))) (e5 (frame (put-rec 100 5 "some text")))
+         (wrong ": the last entry has a wrong length or checksum") (at4 (cat "raft_log.bin is damaged at byte " (str end) ", behind entry 4" wrong))
+         (c0 (chk "ends of a log: set up" (and (eq a 'yes) (not (fx= (at e4 (fx- f 1)) 0)) (not (fx= (at e4 (fx- f 3)) 0)))))
+         (c1 (refused c "last two bytes of the last checksum are zero" (cat "raft_log.bin is damaged at byte " (str (fx* 3 f)) ", behind entry 3" wrong)
+               (lambda ((s str)) -> str (cat (sub s 0 (fx- end 2)) (zeros 2)))))
+         (c2 (refused c "six bytes that no append leaves" at4 (lambda ((s str)) -> str (cat s "abcdef"))))
+         (long (frame (put-rec 100 5 (doubled "some text" 6))))
+         (c3 (torn-at c "a short append" e5 (list 4 5 20 36 37 38 40 41 42))) (c4 (torn-at c "a longer append" long (list 3 4 10 39 41 300)))
+         (c5 (refused c "a wrong second length with a row behind it" at4 (lambda ((s str)) -> str (cat s (sub e5 0 37) (zeros 4) (sub e5 41 50) (zeros 200))))))
+    (and c0 c1 c2 c3 c4 c5)))
+
+;; What a refusal and a start need beyond the kinds of damage above: only entry 1 of 4 is applied.
+(def- case-doubtful ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (a (ae p 1000 0 1 (recs 1 4 "some text"))) (_k (kill9 n)) (f (len (frame (put-rec 100 1 "some text"))))
+         (c0 (chk "doubtful log: set up" (and (eq a 'yes) (fx= (fd-size-of (cat (node-dir c 0) "/raft_log.bin")) (fx* 4 f)))))
+         (c1 (refused c "128 zeros in front of the last entry" (cat "raft_log.bin is damaged at byte " (str (fx* 3 f)) ", behind entry 3: good entries stand behind")
+               (lambda ((s str)) -> str (cat (sub s 0 (fx* 3 f)) (zeros 128) (sub s (fx* 3 f) (len s))))))
+         (c2 (refused c "entry 3 again with the same content in another term" (cat "raft_log.bin is damaged at byte " (str (fx* 3 f)) ", behind entry 3: entry 3 stands behind entry 3")
+               (lambda ((s str)) -> str (cat (sub s 0 (fx* 3 f)) (frame (put-rec 200 3 "some text")))))))
+    (and c0 c1 c2)))
+
+;; A vote is still there after two starts, each of which writes the metadata again.
+(def- case-vote-kept ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (node-of-three c)) (p (at (ctx-ports c) 0))
+         (v (match (call p (rtcp/RVReq 10000 1 3 100)) ((rtcp/RVResp _ g _) (if g 'yes 'no)) (_ 'silent))) (_k (kill9 n)) (n2 (must-start c 0)) (_k2 (kill9 n2)) (n3 (must-start c 0))
+         (w (ask-vote p 10000 3)) (c1 (chk "vote: after two starts a second candidate of the same term is refused" (and (eq v 'yes) (eq w 'no)))) (_k3 (kill9 n3)))
+    c1))
+
+;; The row WAL has lost its end, although the entries in it were applied: change it with cmd ($1 is the file) and start.
+;; Entries: rows 1 to 4, row 2 again with other text, row 1 deleted, row 5. All are applied.
+(def- wal-end-lost ((c Ctx) (name str) (cmd str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (wal (cat (node-dir c 0) "/wal.1.adbw"))
+         (es (append (recs 1 4 "x") (list (rtcp/make-raftlogrec 100 5 (rtcp/RAFT-OP-PUT) 1 2 (row-bytes 2 "new")) (rtcp/make-raftlogrec 100 6 (rtcp/RAFT-OP-DEL) 1 1 "")
+                                          (rtcp/make-raftlogrec 100 7 (rtcp/RAFT-OP-PUT) 1 5 (row-bytes 5 "x")))))
+         (a (ae p 1000 0 7 es)) (_k (kill9 n)) (_c (must-sh cmd wal))
+         (right (lambda () -> bool (and (rows-p p 4) (fx= (car (read-row p 1)) (rtcp/RAFT-ST-NOT-FOUND)) (equal (cdr (read-row p 2)) "new")
+                                        (fx= (car (read-row p 3)) 0) (fx= (car (read-row p 4)) 0) (fx= (car (read-row p 5)) 0))))
+         (n2 (start c 0)) (c1 (chk (cat name ": the start brings every applied row back, " (seen p)) (and (eq a 'yes) (not (null n2)) (right)))) (_k2 (kill9 n2))
+         (size (fd-size-of (cat (node-dir c 0) "/raft_log.bin"))) (n3 (start c 0)) (c2 (chk (cat name ": and they stay") (and (not (null n3)) (right) (fx> size 0)))) (_k3 (kill9 n3)))
+    (and c1 c2)))
+
+;; The row WAL cut at many places behind its table: the start brings all rows back. Cut in front of that, it refuses
+;; and changes no file. The WAL is also cut while a start is bringing rows back, which is one more such cut.
+(def- case-wal-any ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (d (node-dir c 0)) (table (fd-size-of (cat d "/wal.1.adbw")))
+         (a (ae p 1000 0 5 (append (recs 1 3 "x") (list (rtcp/make-raftlogrec 100 4 (rtcp/RAFT-OP-PUT) 1 2 (row-bytes 2 "new")) (rtcp/make-raftlogrec 100 5 (rtcp/RAFT-OP-DEL) 1 1 ""))))) (_k (kill9 n))
+         (size (fd-size-of (cat d "/wal.1.adbw"))) (_c (must-sh "cp -a \"$1\" \"$1.whole\"" d)) (bad (cut-bad c d table size nil))
+         (c1 (chk (cat "row WAL cut at " (str table) " to " (str size) " bytes: every start has all rows" (if (null bad) "" (cat ", but not at " (str (car bad))))) (and (eq a 'yes) (fx> size (fx+ table 300)) (null bad))))
+         (_r (must-sh "rm -rf \"$1\"; cp -a \"$1.whole\" \"$1\"; truncate -s 60 \"$1/wal.1.adbw\"" d)) (c2 (chk "row WAL cut in front of the first row: the node refuses to start and changes no file" (refuses-clean-p c "the rows are missing, but entry 5 was applied already"))))
+    (and c1 c2)))
+
+;; The sizes n..hi of the row WAL in a copy of the whole directory with which a start doesn't have all rows of case-wal-any.
+(def- cut-bad ((c Ctx) (d str) (n i64) (hi i64) (acc (list i64))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (fx> n hi) acc
+    (let* ((_r (must-sh (cat "rm -rf \"$1\"; cp -a \"$1.whole\" \"$1\"; truncate -s " (str n) " \"$1/wal.1.adbw\"") d)) (x (start c 0)) (p (at (ctx-ports c) 0))
+           (ok (and (not (null x)) (rows-p p 2) (equal (cdr (read-row p 2)) "new") (equal (cdr (read-row p 3)) "x"))) (_ (kill9 x)))
+      (cut-bad c d (fx+ n 29) hi (if ok acc (cons n acc))))))
+
+;; True when the stopped node 0 refuses to start for the reason why and leaves every file of its directory as it was.
+(def- refuses-clean-p ((c Ctx) (why str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((sums "cd \"$1\" && find . -type f | sort | xargs cksum") (d (node-dir c 0)) (a (must-sh sums d)) (r (refuses-p c 0 why))) (and r (equal (must-sh sums d) a))))
+
+;; An entry that was recorded as applied, whose row is missing, and whose bytes are no row: nothing can bring it back.
+(def- case-junk-entry ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (a (ae p 1000 0 2 (append (recs 1 2 "x") (list (rtcp/make-raftlogrec 100 3 (rtcp/RAFT-OP-PUT) 1 3 "no row"))))) (_k (kill9 n))
+         (_w (write-file (cat (node-dir c 0) "/raft_meta.bin") (meta-bytes 1000 3))) (_t (must-sh "truncate -s -10 \"$1/wal.1.adbw\"" (node-dir c 0))))
+    (chk "an applied row is lost and its entry is no row: the node refuses to start and changes no file" (and (eq a 'yes) (refuses-clean-p c "row 3 is lost, and entry 3 of the log can't bring it back")))))
+
+;; The listener raises, here because there are too many actors: the process ends, instead of one that hears nothing.
+(def- case-listener ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (start-under c 0 "env ALIEN_ACR_MAX_LIVE=12")) (_x (if (null n) nil (connects (at (ctx-ports c) 0) 30))) (ok (and (not (null n)) (stopped-p c 0 n "the listener failed"))) (_k (kill9 (if ok nil n))))
+    (chk "a listener that raises: the process ends with a message" ok)))
+
+;; A delete with bytes in it, as no client of ours sends: the row is gone after it, also when the start has to compare.
+(def- case-odd-delete ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (a (ae p 1000 0 3 (append (recs 1 2 "x") (list (rtcp/make-raftlogrec 100 3 (rtcp/RAFT-OP-DEL) 1 1 "deleted"))))) (_k (kill9 n)) (w (fd-size-of (cat (node-dir c 0) "/wal.1.adbw")))
+         (_t (must-sh "truncate -s -60 \"$1/wal.1.adbw\"" (node-dir c 0))) (n2 (must-start c 0)) (c1 (chk "a delete with bytes in it is done again when the row WAL has lost it" (and (eq a 'yes) (fx> w 0) (rows-p p 1) (fx= (car (read-row p 1)) (rtcp/RAFT-ST-NOT-FOUND))))) (_k2 (kill9 n2)))
+    c1))
+
+;; Open n connections to port p and leave them open.
+(def- connects ((p i64) (n i64)) -> bool !io (if (fx= n 0) t (progn (net/acr-tcp-connect-opt "127.0.0.1" p 500) (connects p (fx- n 1)))))
+
+;; A crash after rows were written and before the applied index was: the start puts the rows back to that index, and they
+;; come again with the commit. Entry 3 deletes row 1, entry 4 changes row 2, entry 5 is a new row.
+(def- case-rows-ahead ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (d (node-dir c 0))
+         (es (append (recs 1 2 "x") (list (rtcp/make-raftlogrec 100 3 (rtcp/RAFT-OP-DEL) 1 1 "") (rtcp/make-raftlogrec 100 4 (rtcp/RAFT-OP-PUT) 1 2 (row-bytes 2 "new")) (put-rec 100 5 "x"))))
+         (a (ae p 1000 0 2 es)) (_k (kill9 n)) (_c (must-sh "cp \"$1/raft_meta.bin\" \"$1/meta.kept\"" d)) (n2 (must-start c 0)) (b (ae p 2000 5 5 nil)) (_k2 (kill9 n2))
+         (_r (must-sh "mv \"$1/meta.kept\" \"$1/raft_meta.bin\"" d)) (n3 (must-start c 0))
+         (c1 (chk (cat "rows ahead of the applied index: the start puts them back, " (seen p)) (and (eq a 'yes) (eq b 'yes) (rows-p p 2) (fx= (car (read-row p 1)) 0) (equal (cdr (read-row p 2)) "x"))))
+         (e (ae p 3000 5 5 nil)) (c2 (chk (cat "rows ahead of the applied index: they come again, " (seen p)) (and (eq e 'yes) (rows-p p 2) (fx= (car (read-row p 1)) 2) (equal (cdr (read-row p 2)) "new") (fx= (car (read-row p 5)) 0))))
+         (_k3 (kill9 n3)))
+    (and c1 c2)))
+
+;; Files that are missing. The log has entries 1..3, 2 of them applied.
+(def- case-missing ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (node-of-three c)) (_k (kill9 n)) (d (node-dir c 0)) (_c (must-sh "cp -a \"$1\" \"$1.copy\"" d))
+         (fresh (lambda ((cmd str)) -> str (must-sh (cat "rm -rf \"$1\"; cp -a \"$1.copy\" \"$1\"; cd \"$1\" && " cmd) d)))
+         (_1 (fresh "rm raft_meta.bin")) (c1 (chk "metadata missing: the node refuses to start and changes no file" (refuses-clean-p c "raft_meta.bin is missing or too old")))
+         (_1b (fresh "rm raft_meta.bin && printf Q | dd of=raft_log.bin bs=1 seek=20 conv=notrunc 2>/dev/null"))
+         (c1b (chk "metadata missing and log damaged: the refusal names both" (and (refuses-clean-p c "raft_log.bin is damaged at byte 0") (fx>= (string-find (said c 0) "raft_meta.bin is missing as well" 0) 0))))
+         (_2 (fresh "rm raft_log.bin")) (c2 (chk "log missing: the node refuses to start and changes no file" (refuses-clean-p c "raft_log.bin ends with entry 0, but entry 2 was applied")))
+         (_3 (fresh "rm MANIFEST wal.* ckpt.*")) (c3a (chk "rows missing: the node refuses to start and changes no file" (refuses-clean-p c "the rows are missing, but entry 2 was applied")))
+         (_3b (fresh "rm MANIFEST")) (c3 (chk "only MANIFEST missing: the node refuses to start and changes no file" (and c3a (refuses-clean-p c "the rows are missing, but entry 2 was applied"))))
+         (_4 (fresh "touch -d @1000 raft_log.bin raft_meta.bin wal.1.adbw")) (n4 (start c 0))
+         (old (must-sh "cd \"$1\" && for f in raft_log.bin raft_meta.bin wal.1.adbw; do stat -c %Y $f; done | grep -c '^1000$' || true" d))
+         (c4 (chk "every start writes the log, the metadata and the row WAL again" (and (not (null n4)) (equal old "0")))) (_k4 (kill9 n4))
+         (c5 (whole-again c "after that")))
+    (and c1 c1b c2 c3 c4 c5)))
+
+;; A start writes every byte of the three files again: it has written as many bytes as they have, and little more.
+(def- case-writes-all ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((_s (long-wal c 3 1 (doubled "abc" 20))) (n (must-start c 0)) (a (ae (at (ctx-ports c) 0) 1000 0 1 (recs 1 2 (doubled "abc" 18)))) (_k (kill9 n))
+         (want (dec (must-sh "cd \"$1\" && cat raft_log.bin raft_meta.bin wal.1.adbw | wc -c" (node-dir c 0)))) (n2 (must-start c 0))
+         (got (dec (must-sh "sed -n 's/^wchar: //p' \"/proc/$1/io\"" (node-pid n2)))) (_k2 (kill9 n2)))
+    (chk (cat "a start writes every byte of its files again (" (str got) " written, " (str want) " in the files)") (and (eq a 'yes) (fx> want 10000000) (fx>= got want) (fx< got (fx+ want 1000))))))
+
+;; A crash between the creation of the row database and of its table, then the first start.
+(def- case-first-start ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((_d (match (stor/disk-db-create (node-dir c 0) "raftnode00000000" (stor/DurableTier2Sync) 100000 0) ((res/Ok d) (stor/disk-db-close d)) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (n (must-start c 0)) (p (at (ctx-ports c) 0))
+         (c1 (chk "first start: the log and the metadata are there before the first request"
+                  (and (fx= (fd-size-of (cat (node-dir c 0) "/raft_log.bin")) 0) (fx= (fd-size-of (cat (node-dir c 0) "/raft_meta.bin")) 48))))
+         (a (ae p 1000 0 2 (recs 1 2 "x"))) (c2 (chk (cat "first start after a crash in the middle of it: rows are applied, " (seen p)) (and (eq a 'yes) (rows-p p 2)))) (_ (kill9 n)))
+    (and c1 c2)))
+
+;; What docs/db.md says for one damaged node.
+(def- case-copy-leader ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((t3 (three c)) (ns (car t3)) (l (cdr t3)) (f (car (others l))) (_k (kill9 (at ns f)))
+         (log (cat (node-dir c f) "/raft_log.bin")) (_w (write-file log (flipped (slurp log) 20))) (r (refuses-p c f "raft_log.bin is damaged"))
+         (w (puts c l 6 8)) (x (replace-damaged c ns f 8)) (l2 (at x 0)) (k (puts c l2 9 10)) (s (fx- 3 (fx+ f l2)))
+         (c1 (chk (cat "damaged node replaced by a copy of the leader: all rows on all nodes (" (seen3 c) ")")
+                  (and r (fx= w 3) (not (null (at x 1))) (not (null (at x 2))) (fx= k 2) (all-rows c (list 0 1 2) 10 200))))
+         (_e (progn (kill9 (at x 1)) (kill9 (at x 2)) (kill9 (at ns s)))))
+    c1))
+
+;; Send node 0 a snapshot up to entry 3 of term stm with rows 98 and 99: `yes`, `no` or `silent`.
+(def- snap-3 ((p i64) (tm i64) (stm i64)) -> sym !io
+  (let ((rows (list (row-bytes 98 "snap") (row-bytes 99 "snap"))))
+    (ask p (rtcp/SnapReq tm 1 3 stm 0 (rtcp/raft-tcp-snap-rows-crc rows) rows))))
+
+;; Has the node an entry idx of term tm? In a term above its own.
+(def- has-entry ((p i64) (idx i64) (tm i64)) -> sym !io (ae-after p (fx+ (term-of p) 5000) idx tm))
+
+;; True when node 0 has the rows of snap-3 and nothing else, and its log goes on behind entry 3 as keep says.
+(def- snap-right ((p i64) (stm i64) (keep bool)) -> bool !io
+  (and (rows-p p 2) (fx= (car (read-row p 98)) 0) (fx= (car (read-row p 99)) 0) (eq (has-entry p 3 stm) 'yes) (eq (has-entry p 5 100) (if keep 'yes 'no))))
+
+;; A snapshot up to entry 3 for a node with entries 1..5 of term 100, 2 of them applied. Entries 4 and 5 stay only when the
+;; snapshot has the same entry 3. That also holds when the log can't be replaced, so that the next start has to do it.
+(def- snap-case ((c Ctx) (name str) (stm i64) (broken bool)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (a (ae p 1000 0 2 (recs 1 5 "old"))) (keep (fx= stm 100)) (tmp (cat (node-dir c 0) "/raft_log.bin.tmp"))
+         (_r (if broken (replace-by tmp "") "")) (b (snap-3 p 3000 stm))
+         (c1 (chk (cat name (if broken ": the log can't be replaced, so the process ends with a message" ": it is taken, and the entries behind it are right"))
+                  (and (eq a 'yes) (if broken (and (eq b 'silent) (stopped-p c 0 n "raft_log.bin can't be replaced after a snapshot")) (and (eq b 'yes) (snap-right p stm keep))))))
+         (_k (kill9 (if (and broken c1) nil n))) (_b (if broken (put-back tmp) "")) (n2 (must-start c 0)) (c2 (chk (cat name ": after a start the rows and the entries are right, " (seen p)) (snap-right p stm keep)))
+         (d (ae-list p 3 stm 5 (list (rtcp/make-raftlogrec 4000 4 (rtcp/RAFT-OP-PUT) 1 98 (row-bytes 98 "new")) (rtcp/make-raftlogrec 4000 5 (rtcp/RAFT-OP-PUT) 1 4 (row-bytes 4 "new"))))) (_k2 (kill9 n2))
+         (_c (must-sh "truncate -s 36 \"$1/wal.2.adbw\"" (node-dir c 0))) (n3 (must-start c 0))
+         (c3 (chk (cat name ": rows written behind it come back when the row WAL has lost them, " (seen p))
+                  (and (eq d 'yes) (rows-p p 3) (equal (cdr (read-row p 98)) "new") (equal (cdr (read-row p 99)) "snap") (equal (cdr (read-row p 4)) "new")))) (_k3 (kill9 n3)))
+    (and c1 c2 c3)))
+
+;; AppendEntries behind entry prev of term ptm, in a term above the node's own.
+(def- ae-list ((p i64) (prev i64) (ptm i64) (commit i64) (es (list rtcp/RaftLogRec))) -> sym !io
+  (ask p (rtcp/AEReq (fx+ (term-of p) 5000) 1 prev ptm commit 0 es)))
+
+;; A snapshot is being installed, and file can't be written: the node stops, and the next start has installed it as a whole.
+;; Rows of the log and of the snapshot never mix. The request has the term of the node when the metadata can't be written,
+;; since the node saves a new term first; and then it can't raise its own.
+(def- snap-fault ((c Ctx) (name str) (file str) (why str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (a (ae p 3000 0 2 (recs 1 5 "old"))) (path (cat (node-dir c 0) "/" file)) (_r (if (fx>= (string-find file ".tmp" 0) 0) (replace-tmp n path "") (replace-by path "")))
+         (b (snap-3 p (if (fx>= (string-find file ".tmp" 0) 0) (term-of p) 90000) 100)) (c1 (chk (cat name ": no answer, and the process ends with a message") (and (eq a 'yes) (eq b 'silent) (stopped-p c 0 n why))))
+         (_k (kill9 (if c1 nil n))) (c0 (or (not (equal file "wal.2.adbw")) (chk (cat name ": a start that can't finish it either never serves") (ends-under-p c 0 "" (cat "raft node stopped: " why))))) (_b (put-back path)) (n2 (must-start c 0)) (c2 (chk (cat name ": the next start has the rows of the snapshot and nothing else, " (seen p)) (and (snap-right p 100 t) (fx< (string-find (said c 0) "are written again" 0) 0)))) (_k2 (kill9 n2))
+         (n3 (must-start c 0)) (d (snap-3 p 900000 100)) (c3 (chk (cat name ": and so has the one after it") (and (eq d 'yes) (snap-right p 100 t) (null (sys-stat (cat (node-dir c 0) "/raft_snap.bin")))))) (_k3 (kill9 n3)))
+    (and c0 c1 c2 c3)))
+
+;; The bytes of raft_snap.bin with a snapshot up to entry sidx of term stm, from a leader of term tm.
+(def- snap-bytes-of ((tm i64) (sidx i64) (stm i64) (crc i64) (rows (list str))) -> str
+  (match (rtcp/raft-tcp-encode-frame (rtcp/raft-tcp-encode-rpc (rtcp/SnapReq tm 1 sidx stm 0 crc rows))) ((res/Ok x) x) ((res/Err x) (error x))))
+
+;; A start checks a snapshot on the disk like one that comes as a message, and its metadata too, before it changes a file.
+(def- case-snap-checks ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (d (node-dir c 0)) (f (cat d "/raft_snap.bin")) (m (cat d "/raft_meta.bin")) (a (ae p 3000 0 2 (recs 1 2 "x"))) (_k (kill9 n))
+         (rows (list (row-bytes 98 "snap") (row-bytes 99 "snap"))) (crc (rtcp/raft-tcp-snap-rows-crc rows)) (junk (list (row-bytes 98 "snap") "no row")) (top 1152921504606846974) (no "raft_snap.bin holds a snapshot that no leader sends")
+         (try (lambda ((name str) (s str) (why str)) -> bool (let ((_w (write-file f s))) (chk (cat "snapshot on the disk, " name ": the node refuses to start and changes no file") (refuses-clean-p c why)))))
+         (c1 (try "wrong checksum of the rows" (snap-bytes-of 1000 3 100 (fxxor crc 1) rows) no)) (c2 (try "a row that is none" (snap-bytes-of 1000 3 100 (rtcp/raft-tcp-snap-rows-crc junk) junk) no))
+         (c3 (try "entry number at the upper limit" (snap-bytes-of 1000 top 100 crc rows) no)) (c4 (try "entry number 0" (snap-bytes-of 1000 0 100 crc rows) no)) (c5 (try "term 0" (snap-bytes-of 1000 3 0 crc rows) no))
+         (c6b (try "its leader's term at the upper limit" (snap-bytes-of top 3 100 crc rows) no)) (c6 (try "a term above its leader's" (snap-bytes-of 1000 3 1001 crc rows) no)) (good (snap-bytes-of 5000 3 100 crc rows)) (old "raft_meta.bin is missing or older than raft_snap.bin")
+         (_m (progn (must-sh "cp \"$1\" \"$1.whole\"" m) (write-file m (meta-bytes 4999 2)))) (c7 (try "metadata of an older term" good old))
+         (_l (progn (must-sh "rm \"$1\"" m) (write-file (cat d "/raft_log.bin") ""))) (c8 (try "no metadata and an empty log" good old))
+         (_g (progn (write-file m (meta-bytes 5000 0)) (write-file f good))) (n2 (must-start c 0)) (c9 (chk (cat "snapshot on the disk that is right: it is installed, " (seen p)) (and (eq a 'yes) (rows-p p 2) (equal (cdr (read-row p 98)) "snap") (null (sys-stat f))))) (_k2 (kill9 n2)))
+    (and c1 c2 c3 c4 c5 c6 c6b c7 c8 c9)))
+
+;; What candidate cand hears in term tm: `yes`, `no`, or `late` when the node isn't in that term any more.
+(def- vote-in ((p i64) (tm i64) (cand i64)) -> sym !io
+  (match (call p (rtcp/RVReq tm cand 1000 100)) ((rtcp/RVResp now g _) (cond ((not (fx= now tm)) 'late) (g 'yes) (t 'no))) (_ 'late)))
+
+;; Vote for 1, take a snapshot up to entry sidx in the same term, and ask for 2 before and after a kill. An idle node raises
+;; its term by itself, so this is tried again when it was late.
+(def- vote-and-snap ((c Ctx) (tm i64) (sidx i64) (tries i64)) -> sym (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (rows (list (row-bytes 98 "snap"))) (v (vote-in p tm 1)) (b (ask p (rtcp/SnapReq tm 1 sidx 100 0 (rtcp/raft-tcp-snap-rows-crc rows) rows))) (w (vote-in p tm 2)) (_k (kill9 n))
+         (n2 (must-start c 0)) (x (vote-in p tm 2)) (_k2 (kill9 n2)))
+    (cond ((or (eq w 'yes) (eq x 'yes)) 'twice)
+          ((and (eq v 'yes) (eq b 'yes) (eq w 'no) (eq x 'no)) 'once)
+          ((fx= tries 0) 'late)
+          (t (vote-and-snap c (fx+ tm 10000) (fx+ sidx 1) (fx- tries 1))))))
+
+;; A node that has voted keeps its vote when it installs a snapshot.
+(def- case-snap-vote ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let ((r (vote-and-snap c 10000 3 8))) (chk (cat "vote before a snapshot: a second candidate of the same term is refused, also after a start (" (str r) ")") (eq r 'once))))
+
+;; A snapshot whose rows can't be taken is refused before it is stored, and the entries that come after it stay. A snapshot
+;; that is on the disk and isn't newer than the last applied entry is never installed, whatever the metadata says about
+;; snapshots.
+(def- case-snap-refused ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (f (cat (node-dir c 0) "/raft_snap.bin")) (a (ae p 3000 0 2 (recs 1 2 "x"))) (bad (list "no row"))
+         (b (ask p (rtcp/SnapReq 90000 1 3 100 0 (rtcp/raft-tcp-snap-rows-crc bad) bad))) (e (null (sys-stat f))) (d (ae-list p 2 100 5 (list (put-rec 95000 3 "x") (put-rec 95000 4 "x") (put-rec 95000 5 "x")))) (_k (kill9 n)) (n2 (must-start c 0))
+         (c1 (chk (cat "snapshot with rows that can't be taken: refused, never stored, and later entries stay, " (seen p)) (and (eq a 'yes) (eq b 'no) e (eq d 'yes) (rows-p p 5)))) (_k2 (kill9 n2))
+         (rows (list (row-bytes 98 "snap")))
+         (old (lambda ((i i64) (what str)) -> bool
+                (let* ((_w (write-file f (snap-bytes-of 90000 i 100 (rtcp/raft-tcp-snap-rows-crc rows) rows))) (n3 (must-start c 0))
+                       (ok (chk (cat "snapshot on the disk that is " what " the last applied entry: the node starts with its own rows, " (seen p)) (and (rows-p p 5) (fx= (car (read-row p 98)) 2) (null (sys-stat f))))) (_k3 (kill9 n3)))
+                  ok)))
+         (c2 (old 4 "older than")) (c3 (old 5 "as old as")))
+    (and c1 c2 c3)))
+
+;; The node is killed as soon as it has said yes to a snapshot: all of it is on its disk.
+(def- case-snap-kill ((c Ctx)) -> bool (!io !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (a (ae p 3000 0 2 (recs 1 5 "old"))) (b (snap-3 p 90000 2000)) (_k (kill9 n)) (n2 (must-start c 0))
+         (c1 (chk (cat "snapshot, and a kill right after the answer: the next start has all of it, " (seen p)) (and (eq a 'yes) (eq b 'yes) (snap-right p 2000 nil)))) (_k2 (kill9 n2)))
+    c1))
+
+;; A snapshot that can't be stored is refused, and the node goes on with its own rows. One that was being installed and is
+;; damaged now stops the start. One that is older than what the node has is done, and doesn't take newer rows back.
+(def- case-snap-file ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (d (node-dir c 0)) (f (cat d "/raft_snap.bin")) (a (ae p 3000 0 2 (recs 1 5 "old"))) (_r (replace-by (cat f ".tmp") "")) (b (snap-3 p 90000 100))
+         (c1 (chk (cat "snapshot that can't be stored: it is refused, and the node has its own rows, " (seen p)) (and (eq a 'yes) (eq b 'no) (rows-p p 2) (fx= (car (read-row p 1)) 0)))) (_b (put-back (cat f ".tmp")))
+         (_r2 (replace-by (cat d "/wal.2.adbw") "")) (b2 (snap-3 p 190000 100)) (e (stopped-p c 0 n "the rows of a snapshot can't be checkpointed")) (_b2 (put-back (cat d "/wal.2.adbw"))) (_s (must-sh "cp \"$1\" \"$1.whole\"" f))
+         (_w (write-file f (flipped (slurp f) 60))) (c2 (chk "snapshot that was being installed and is damaged: the node refuses to start and changes no file" (and (eq b2 'silent) e (refuses-clean-p c "raft_snap.bin, a snapshot that was being installed, can't be read"))))
+         (_m (must-sh "cp \"$1.whole\" \"$1\"" f)) (n2 (must-start c 0)) (c3 (chk "snapshot that was being installed: with the whole file it is installed" (snap-right p 100 t)))
+         (g (ae-list p 3 100 5 (list (rtcp/make-raftlogrec 100000 4 (rtcp/RAFT-OP-PUT) 1 99 (row-bytes 99 "newer")) (rtcp/make-raftlogrec 100000 5 (rtcp/RAFT-OP-DEL) 1 98 "")))) (_k (kill9 n2)) (_m2 (must-sh "mv \"$1.whole\" \"$1\"" f)) (n3 (must-start c 0))
+         (c4 (chk (cat "snapshot file that was left behind: newer rows stay, " (seen p)) (and (eq g 'yes) (rows-p p 1) (equal (cdr (read-row p 99)) "newer")))) (_k3 (kill9 n3)))
+    (and c1 c2 c3 c4)))
+
+;; A node that wins and can't write its log waits before it campaigns again, although both peers would elect it at once.
+(def- case-stand-back ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (a (ae (at (ctx-ports c) 0) 1000 0 0 (recs 1 3 "x"))) (_k (kill9 n)) (ps (peers c t)) (n0 (start-limited c 0 (str (fd-size-of (cat (node-dir c 0) "/raft_log.bin")))))
+         (t1 (recv-timeout 10000)) (_2 (recv-timeout 10000)) (t3 (next-after (cdr t1) 10000)) (gap (fx- t3 (cdr t1)))
+         (c1 (chk (cat "leader that can't write: it campaigns again after " (str gap) " ms, and not before 2 s") (and (eq a 'yes) (not (null n0)) (fx>= gap 1900) (fx< gap 5000)))) (_k0 (kill9 n0)) (_e (end-peers ps)))
+    c1))
+
+;; The time of the next vote request that is more than 100 ms behind t0; the two peers get each request at about the same time.
+(def- next-after ((t0 i64) (ms i64)) -> i64 !actors
+  (let ((m (recv-timeout ms))) (cond ((null m) (error "no second campaign")) ((fx> (cdr m) (fx+ t0 100)) (cdr m)) (t (next-after t0 ms)))))
+
+;; True when strace works here.
+(def- strace-p () -> bool !exec (fx= (car (sh1 "command -v strace >/dev/null && strace -f -qq -o /dev/null -e inject=flock:error=ENOSYS true" "")) 0))
+
+;; strace that fails call number k of sc on file (below the directory of the node) with EIO.
+(def- failing ((sc str) (file str) (k i64)) -> str (cat "strace -f -qq -o /dev/null -P \"$D" file "\" -e trace=" sc " -e inject=" sc ":error=EIO:when=" (str k)))
+
+;; True when the last two calls in trace file $1 are a cut and a sync of it.
+(def- cut-then-sync-p ((path str)) -> bool !exec (equal (must-sh "grep -o 'ftruncate\\|fdatasync' \"$1\" | tail -2 | tr '\\n' ' '" path) "ftruncate fdatasync "))
+
+;; Each sync of a start fails once: the node never gets to READY, and the next start has everything. The row WAL has lost
+;; its last row, so the start also writes that one. Then two cuts are seen to be synced.
+(def- case-syncs ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (d (node-dir c 0)) (log (cat d "/raft_log.bin")) (wal (cat d "/wal.1.adbw")) (a (ae p 1000 0 3 (recs 1 3 "x"))) (_k (kill9 n))
+         (_c (must-sh "truncate -s -95 \"$1\"" wal))
+         (c1 (chk "sync of the directory after a new log fails: no start" (ends-under-p c 0 (failing "fsync" "" 1) "directory sync after a new raft_log.bin failed")))
+         (c2 (chk "sync of the directory after new metadata fails: no start" (ends-under-p c 0 (failing "fsync" "" 2) "directory sync after a new raft_meta.bin failed")))
+         (c3 (chk "sync of the row WAL at the start fails: no start" (ends-under-p c 0 (failing "fdatasync" "/wal.1.adbw" 1) "refuses to start: the row WAL can't be written")))
+         (c4 (chk "sync of a row that is brought back fails: no start" (ends-under-p c 0 (failing "fdatasync" "/wal.1.adbw" 2) "raft node stopped: the row WAL failed"))) (c5 (and (eq a 'yes) (whole-again c "a sync that fails at the start")))
+         (tr (lambda ((f str)) -> str (cat "strace -f -qq -o \"$D/trace\" -P \"$D/" f "\" -e trace=ftruncate,fdatasync"))) (n2 (start-under c 0 (tr "raft_log.bin"))) (_l (if (null n2) "" (limit n2 (str (fx+ (fd-size-of log) 10)))))
+         (e (ae p 950000 3 3 (recs 4 4 "x"))) (c6 (chk "a log that is cut back is synced" (and (eq e 'no) (cut-then-sync-p (cat d "/trace"))))) (_k2 (kill9 n2))
+         (n3 (start-under c 0 (tr "wal.1.adbw"))) (f (ae p 960000 3 3 (recs 4 4 (doubled "abcd" 10)))) (_l3 (if (null n3) "" (limit n3 (str (fx+ (fd-size-of wal) 10))))) (g (ae p 970000 4 4 nil))
+         (c7 (chk "a row WAL that is cut back is synced" (and (eq f 'yes) (eq g 'silent) (not (null n3)) (fx> (end-of n3 160) 0) (cut-then-sync-p (cat d "/trace"))))))
+    (and c1 c2 c3 c4 c5 c6 c7)))
+
+;; Every case, in order.
+(def- cases ((base str)) -> (list bool) (!io !fs !fs-ro !exec !try !actors)
+  (let ((sh (lambda ((name str) (extra i64)) -> bool (run-case base (cat "short-" (str extra)) (lambda ((c Ctx)) -> bool (short-append c name extra))))))
+    (list (sh "short write" 10) (sh "short write of two entries" 90)
+                   (run-case base "log-sync" case-log-sync)
+                   (run-case base "meta-sync" (lambda ((c Ctx)) -> bool (meta-fault c "failed fdatasync of the metadata" "raft_meta.bin.tmp" "/dev/null" "fdatasync of raft_meta.bin.tmp failed")))
+                   (run-case base "meta-rename" (lambda ((c Ctx)) -> bool (meta-fault c "failed rename of the metadata" "raft_meta.bin" "" "rename to raft_meta.bin failed")))
+                   (run-case base "log-rename" case-log-rename) (run-case base "applied-index" case-applied-index) (run-case base "row-wal" case-row-wal)
+                   (run-case base "all-short" case-all-short) (run-case base "lost-row" case-lost-row) (run-case base "leader-sync" case-leader-sync)
+                   (run-case base "full-leader" case-full-leader) (run-case base "best-log-full" case-best-log-full)
+                   (run-case base "damaged" case-damaged) (run-case base "tails" case-tails) (run-case base "writes-all" case-writes-all) (run-case base "missing" case-missing) (run-case base "first-start" case-first-start)
+                   (run-case base "copy-leader" case-copy-leader)
+                   (run-case base "doubtful" case-doubtful) (run-case base "vote-kept" case-vote-kept) (run-case base "rows-ahead" case-rows-ahead)
+                   (run-case base "wal-cut" (lambda ((c Ctx)) -> bool (wal-end-lost c "row WAL without its last 10 bytes" "truncate -s -10 \"$1\"")))
+                   (run-case base "wal-zero" (lambda ((c Ctx)) -> bool (wal-end-lost c "row WAL with 60 zeros at the end" "n=$(stat -c %s \"$1\"); truncate -s -60 \"$1\"; truncate -s $n \"$1\"")))
+                   (run-case base "wal-short" (lambda ((c Ctx)) -> bool (wal-end-lost c "row WAL that ends after three rows" "truncate -s -350 \"$1\"")))
+                   (run-case base "snap" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of another history" 2000 nil)))
+                   (run-case base "snap-same" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of the same history" 100 nil)))
+                   (run-case base "snap-crash" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of another history, cut short" 2000 t)))
+                   (run-case base "snap-same-crash" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of the same history, cut short" 100 t)))
+                   (run-case base "snap-ckpt" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot whose rows get no checkpoint" "wal.2.adbw" "the rows of a snapshot can't be checkpointed")))
+                   (run-case base "snap-fenced" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot with a checkpoint of unknown outcome" "MANIFEST" "the checkpoint of a snapshot failed")))
+                   (run-case base "snap-meta" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot without its metadata" "raft_meta.bin.tmp" "raft_meta.bin can't be written after a snapshot")))
+                   (run-case base "snap-refused" case-snap-refused) (run-case base "snap-checks" case-snap-checks) (run-case base "snap-vote" case-snap-vote) (run-case base "snap-kill" case-snap-kill) (run-case base "snap-file" case-snap-file) (run-case base "listener" case-listener) (run-case base "wal-any" case-wal-any) (run-case base "junk-entry" case-junk-entry) (run-case base "odd-delete" case-odd-delete) (run-case base "stand-back" case-stand-back)
+                   (if (strace-p) (run-case base "syncs" case-syncs) (progn (print "[SKIP] raft_tcp_disk_test, syncs that fail or are missing: strace not found or cannot trace") t)))))
+
+;; Entry point: a child node with --node-id, else the cases.
+(def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (if (child-p)
+    (rtcp/raft-tcp-node-main (cli-args))
+    (let ((base (must-sh "mktemp -d -t raft-disk.XXXXXXXX" ""))) (finish base (cases base) "ALL RAFT DISK CASES PASSED" "raft_tcp_disk_test: a case failed"))))

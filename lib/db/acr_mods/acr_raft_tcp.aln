@@ -7,7 +7,7 @@
 (module db.acr_raft_tcp
   (export
     RAFT-TCP-MAX-FRAME RAFT-OP-NOOP RAFT-OP-PUT RAFT-OP-DEL
-    RAFT-ST-OK RAFT-ST-NOT-LEADER RAFT-ST-NOT-FOUND RAFT-ST-ERR
+    RAFT-ST-OK RAFT-ST-NOT-LEADER RAFT-ST-NOT-FOUND RAFT-ST-ERR RAFT-ST-FULL RAFT-LOG-LIMIT RAFT-ROW-LIMIT
     RaftLogRec make-raftlogrec raftlogrec-term raftlogrec-index raftlogrec-op-kind
     raftlogrec-tid raftlogrec-pk raftlogrec-row-bytes
     RaftTcpNodeStatus make-rafttcpnodestatus
@@ -29,6 +29,7 @@
   (import db.types :as dbt)
   (import db.store :as st)
   (import db.storage :as stor)
+  (import db.wal :as wal)
 
   ;; Maximum bounded TCP RPC payload size (4 MiB).
   (def RAFT-TCP-MAX-FRAME () -> i64 4194304)
@@ -46,8 +47,28 @@
   (def RAFT-ST-NOT-FOUND () -> i64 2)
   ;; Client RPC reply status: internal or protocol error.
   (def RAFT-ST-ERR () -> i64 3)
+  ;; Client RPC reply status: no room. Either the log is full, so nothing more can be written, not even a delete, or there
+  ;; are RAFT-ROW-LIMIT rows, so only a new row is refused. Reads go on. The payload says which of the two.
+  (def RAFT-ST-FULL () -> i64 4)
+  ;; Bytes that raft_log.bin and the row WAL of the leader may reach through client writes (224 MiB). Nothing makes them
+  ;; shorter, and the WAL refuses more than 256 MiB. The 32 MiB between are for what the leader can't count: the empty
+  ;; entry of every new leader (45 bytes), and rows that another node has in its WAL twice after a crash.
+  (def RAFT-LOG-LIMIT () -> i64 234881024)
+  ;; Rows that a cluster may have. The leader refuses a new one before it enters the log. The nodes open their rows without
+  ;; a limit, because an entry that is in the log has to be applied: one that can't be stops everything behind it.
+  (def RAFT-ROW-LIMIT () -> i64 100000)
   ;; Exclusive upper bound on Raft terms and log indices so index + 1 / term + 1 never wraps 61-bit fixnums.
   (def- RAFT-MAX-IDX () -> i64 1152921504606846974)
+  ;; Bytes of an encoded log entry without its row, and of its raft_log.bin frame without the payload.
+  (def- LOG-REC-BYTES () -> i64 37)
+  (def- LOG-FRAME-BYTES () -> i64 8)
+  ;; Bytes that the row WAL adds at most to the encoded row of one entry.
+  (def- WAL-ENTRY-BYTES () -> i64 57)
+  ;; Bytes of raft_log.bin that a start reads at once; several times the longest frame.
+  (def- LOG-WINDOW-BYTES () -> i64 33554432)
+  ;; Idle ticks (50 ms each) that a node which can't write its log adds before it campaigns again, so that a healthy
+  ;; node is elected first even when this one has the best log and the shortest election timeout.
+  (def- STAND-BACK-TICKS () -> i64 40)
 
   ;; Single replicated Raft log entry carrying WAL-encoded TxnOp payload bytes.
   (struct RaftLogRec (term i64) (index i64) (op-kind i64) (tid i64) (pk i64) (row-bytes str))
@@ -88,6 +109,7 @@
     (CoreTick)
     (CoreRpc (rpc RaftTcpRpc) (reply-to (pid RaftTcpRpc)))
     (CorePeerReply (from-id i64) (rpc (? RaftTcpRpc)))
+    (CoreFail (why str))
     (CoreStop))
 
   ;; Complete actor-private state of one TCP Raft node including its DiskDb handle.
@@ -111,6 +133,10 @@
     (next-idx (map i64 i64))
     (match-idx (map i64 i64))
     (in-flight (map i64 bool))
+    (log-len i64)
+    (wal-todo i64)
+    (row-n i64)
+    (keys-todo (map i64 i64))
     (idle-ticks i64)
     (round i64)
     (round-acks (map i64 i64))
@@ -135,11 +161,14 @@
         ((res/Ok bs) (enc-rows-for-crc (cdr rows) (cons bs acc)))
         ((res/Err _) (enc-rows-for-crc (cdr rows) acc)))))
 
+  ;; CRC32C of the concatenation of bs, continued from crc. All rows together can be longer than one string.
+  (def- crc-of-all ((bs (list str)) (crc i64)) -> i64
+    (if (null bs) crc (crc-of-all (cdr bs) (crc32c-str crc (car bs) 0 (len (car bs))))))
+
   ;; Compute (row-count . crc32c) over all rows in table tid in ascending PK order.
   (def raft-tcp-snap-checksum ((snap st/DbSnap) (tid i64)) -> (pair i64 i64)
-    (let* ((rows (st/db-pk-range snap tid (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1)) (cnt (st/db-snap-count snap tid))
-           (joined (bytes-concat (enc-rows-for-crc rows nil))))
-      (cons cnt (dbt/crc32c joined))))
+    (let* ((rows (st/db-pk-range snap tid (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1)) (cnt (st/db-snap-count snap tid)))
+      (cons cnt (crc-of-all (enc-rows-for-crc rows nil) 0))))
 
   ;; Encode an unsigned 32-bit integer in big-endian byte order.
   (def- enc-be-u32 ((n i64)) -> str
@@ -464,25 +493,41 @@
 
   ;; == 4. Durable Raft Metadata (raft_meta.bin) & Log (raft_log.bin) Persistence ==
 
-  ;; Write data to path via fd-open + fd-pwrite + fd-fdatasync + fd-close.
-  (def- write-file-fdatasync ((path str) (data str)) -> bool !fs
-    (let ((fd (fd-open path 22 420)))
+  ;; Write the pieces cs to fd one after the other from offset off; t only when every byte is written.
+  (def- write-pieces ((fd i64) (cs (list str)) (off i64)) -> bool !fs
+    (cond
+      ((null cs) t)
+      ((fx= (fd-pwrite fd (car cs) off) (len (car cs))) (write-pieces fd (cdr cs) (fx+ off (len (car cs)))))
+      (t nil)))
+
+  ;; End this node. Raised by the actor that owns the state, which is the main one, so the process ends here with this
+  ;; message and a nonzero status, before any reply. Used when nothing says any more what is on disk (a failed fdatasync,
+  ;; rename or directory sync), or when a failed write can't be undone.
+  (def- (node-stop a) ((dir str) (why str)) -> a
+    (error (cat "raft node stopped: " why " (" dir "). It acknowledged nothing after that. Its next start decides from its files.")))
+
+  ;; Replace <dir>/<name> by the pieces cs through a temporary file, a rename and a directory sync. nil when the temporary
+  ;; file can't be created or written: then nothing has changed. Every later failure stops the node.
+  (def- replace-file ((dir str) (name str) (cs (list str))) -> bool (!fs !try)
+    (let* ((dst (cat dir "/" name)) (tmp (cat dst ".tmp")) (fd (fd-open tmp 22 420)))
       (if (fx< fd 0)
         nil
-        (let* ((wrc (fd-pwrite fd data 0)) (src (if (fx= wrc (len data)) (fd-fdatasync fd) -1)) (_ (fd-close fd)))
-          (fx>= src 0)))))
+        (let* ((ok (write-pieces fd cs 0)) (src (if ok (fd-fdatasync fd) 0)) (_ (fd-close fd)))
+          (cond
+            ((not ok) nil)
+            ((fx< src 0) (node-stop dir (cat "fdatasync of " name ".tmp failed")))
+            (t
+             (let ((rn (xa-try (lambda () (sys-rename tmp dst)))))
+               (cond
+                 ((not (and (vecp rn) (eq (vec-ref rn 0) 'ok) (vec-ref rn 1))) (node-stop dir (cat "rename to " name " failed")))
+                 ((fx< (fd-fsync-dir dir) 0) (node-stop dir (cat "directory sync after a new " name " failed")))
+                 (t t)))))))))
 
-  ;; Atomically persist (term, voted-for, snap-idx, snap-term, applied-idx) to <dir>/raft_meta.bin. Returns t only once
-  ;; the rename (whose OS failures sys-rename reports as nil, not a raise) and the directory fsync both succeeded.
+  ;; Atomically persist (term, voted-for, snap-idx, snap-term, applied-idx) to <dir>/raft_meta.bin; see replace-file.
   (def- save-raft-meta ((dir str) (tm i64) (vf i64) (sidx i64) (stm i64) (aidx i64)) -> bool (!fs !try)
-    (let* ((body (bytes-concat (list "RMET" (enc-i61-raw tm) (enc-i61-raw vf)
-                                     (enc-i61-raw sidx) (enc-i61-raw stm) (enc-i61-raw aidx))))
-           (bs (cat body (dbt/enc-u32 (dbt/crc32c body)))) (tmp (cat dir "/raft_meta.bin.tmp"))
-           (dst (cat dir "/raft_meta.bin")))
-      (if (not (write-file-fdatasync tmp bs))
-        nil
-        (let ((rn (xa-try (lambda () (sys-rename tmp dst)))))
-          (if (and (vecp rn) (eq (vec-ref rn 0) 'ok) (vec-ref rn 1)) (fx>= (fd-fsync-dir dir) 0) nil)))))
+    (let ((body (bytes-concat (list "RMET" (enc-i61-raw tm) (enc-i61-raw vf)
+                                    (enc-i61-raw sidx) (enc-i61-raw stm) (enc-i61-raw aidx)))))
+      (replace-file dir "raft_meta.bin" (list (cat body (dbt/enc-u32 (dbt/crc32c body)))))))
 
   ;; Load <dir>/raft_meta.bin returning #(term voted-for snap-idx snap-term applied-idx); initializes defaults only when
   ;; the file is absent and fails closed on truncated, unreadable or CRC-corrupt metadata.
@@ -502,33 +547,52 @@
                   ((res/Ok vs) (res/Ok vs)))
                 (res/Err "raft_meta.bin corrupt or truncated"))))))))
 
-  ;; Append framed RaftLogRec entries to <dir>/raft_log.bin with fdatasync (flags 37 = WRONLY|CREAT|APPEND).
-  (def- append-log-file ((dir str) (es (list RaftLogRec))) -> bool !fs
+  ;; Cut the file fd back to n bytes and sync that; negative when either fails.
+  (def- cut-back ((fd i64) (n i64)) -> i64 !fs (let ((rc (fd-ftruncate fd n))) (if (fx< rc 0) rc (fd-fdatasync fd))))
+
+  ;; Append framed entries to <dir>/raft_log.bin, whose good length is good, with one fdatasync (flags 33 = WRONLY|APPEND).
+  ;; Returns the new good length, or -1 when the entries aren't in the file: a write that failed or was short is cut back,
+  ;; since the next append would stand behind the broken frame and be lost at the next start. The cut is synced too, or a
+  ;; power cut could bring the refused entries back.
+  (def- append-log-file ((dir str) (good i64) (es (list RaftLogRec))) -> i64 !fs
     (if (null es)
-      t
-      (let* ((buf (encode-log-frames es nil)) (fd (fd-open (cat dir "/raft_log.bin") 37 420)))
+      good
+      (let* ((buf (encode-log-frames es nil)) (fd (fd-open (cat dir "/raft_log.bin") 33 420)))
         (if (fx< fd 0)
-          nil
-          (let* ((wrc (fd-write-append fd buf)) (src (if (fx= wrc (len buf)) (fd-fdatasync fd) -1)) (_ (fd-close fd)))
-            (fx>= src 0))))))
+          -1
+          (let* ((whole (fx= (fd-write-append fd buf) (len buf)))
+                 (rc (if whole (fd-fdatasync fd) (cut-back fd good))) (_ (fd-close fd)))
+            (cond
+              ((and whole (fx< rc 0)) (node-stop dir "fdatasync of raft_log.bin failed"))
+              ((fx< rc 0) (node-stop dir "raft_log.bin can't be cut back after a failed write"))
+              (whole (fx+ good (len buf)))
+              (t -1)))))))
 
-  ;; Encode a list of RaftLogRec entries as concatenated length+CRC32C frames.
+  ;; Encode one RaftLogRec as its raft_log.bin frame: length, payload, CRC32C.
+  (def- encode-log-frame ((r RaftLogRec)) -> str
+    (let ((pay (enc-log-rec r))) (bytes-concat (list (enc-be-u32 (len pay)) pay (dbt/enc-u32 (dbt/crc32c pay))))))
+
+  ;; Encode a list of RaftLogRec entries as concatenated frames.
   (def- encode-log-frames ((es (list RaftLogRec)) (acc (list str))) -> str
-    (if (null es)
-      (bytes-concat (reverse acc))
-      (let* ((pay (enc-log-rec (car es)))
-             (fr (bytes-concat (list (enc-be-u32 (len pay)) pay (dbt/enc-u32 (dbt/crc32c pay))))))
-        (encode-log-frames (cdr es) (cons fr acc)))))
+    (if (null es) (bytes-concat (reverse acc)) (encode-log-frames (cdr es) (cons (encode-log-frame (car es)) acc))))
 
-  ;; Rewrite <dir>/raft_log.bin atomically from retained map entries [from..to]; t only after a successful rename and
-  ;; directory fsync (a failed rename is a nil sys-rename result).
-  (def- rewrite-log-file ((dir str) (lg (map i64 RaftLogRec)) (from i64) (to i64)) -> bool (!fs !try)
-    (let* ((es (collect-log-range lg from to nil)) (buf (encode-log-frames es nil))
-           (tmp (cat dir "/raft_log.bin.tmp")) (dst (cat dir "/raft_log.bin")))
-      (if (not (write-file-fdatasync tmp buf))
-        nil
-        (let ((rn (xa-try (lambda () (sys-rename tmp dst)))))
-          (if (and (vecp rn) (eq (vec-ref rn 0) 'ok) (vec-ref rn 1)) (fx>= (fd-fsync-dir dir) 0) nil)))))
+  ;; Encode entries as pieces of about 1 MiB (cur holds the n bytes of the open one, newest first): a whole log can be
+  ;; longer than the 64 MiB that fit into one string.
+  (def- encode-log-pieces ((es (list RaftLogRec)) (cur (list str)) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((or (null es) (fx>= n 1048576))
+       (let ((acc1 (cons (bytes-concat (reverse cur)) acc)))
+         (if (null es) (reverse acc1) (encode-log-pieces es nil 0 acc1))))
+      (t (let ((fr (encode-log-frame (car es)))) (encode-log-pieces (cdr es) (cons fr cur) (fx+ n (len fr)) acc)))))
+
+  ;; Total length of the strings cs.
+  (def- pieces-len ((cs (list str)) (n i64)) -> i64 (if (null cs) n (pieces-len (cdr cs) (fx+ n (len (car cs))))))
+
+  ;; Replace <dir>/raft_log.bin by the retained entries [from..to] (see replace-file). Returns its new length, or -1 when
+  ;; the old file is unchanged.
+  (def- rewrite-log-file ((dir str) (lg (map i64 RaftLogRec)) (from i64) (to i64)) -> i64 (!fs !try)
+    (let ((cs (encode-log-pieces (collect-log-range lg from to nil) nil 0 nil)))
+      (if (replace-file dir "raft_log.bin" cs) (pieces-len cs 0) -1)))
 
   ;; Collect retained RaftLogRec entries in [from..to] in ascending index order (wrap-safe and sparse-map safe).
   (def- collect-log-range ((lg (map i64 RaftLogRec)) (from i64) (to i64)
@@ -549,67 +613,184 @@
        (collect-log-keys lg (cdr ks) from to (cons (get lg (car ks)) acc)))
       (t (collect-log-keys lg (cdr ks) from to acc))))
 
-  ;; Replay valid contiguous CRC32C-checked log frames from raft_log.bin buffer s starting at off.
+  ;; The good frame at offset off of s[0..n) as (entry . end offset), or nil. The two lengths in it have to agree, which is
+  ;; cheap to check first, so a search may try every offset.
+  (def- log-frame-at ((s str) (off i64) (n i64)) -> (? (pair RaftLogRec i64))
+    (if (fx< (fx- n off) (fx+ (LOG-REC-BYTES) (LOG-FRAME-BYTES)))
+      nil
+      (let* ((plen (dec-be-u32 s off)) (end (fx+ off (fx+ plen (LOG-FRAME-BYTES)))))
+        (if (or (fx< plen (LOG-REC-BYTES)) (fx> end n)
+                (not (fx= (bytes-u32-at s (fx+ off (LOG-REC-BYTES))) (fx- plen (LOG-REC-BYTES)))))
+          nil
+          (let ((pay (sub s (fx+ off 4) (fx- end 4))))
+            (if (not (fx= (bytes-u32-at s (fx- end 4)) (dbt/crc32c pay)))
+              nil
+              (match (dec-log-rec pay 0)
+                ((res/Ok pr) (if (fx= (cdr pr) plen) (cons (car pr) end) nil))
+                ((res/Err _) nil))))))))
+
+  ;; Read the frames of s from off on up to the first that isn't a good next entry, returning #(log last-idx last-term off).
+  ;; An entry that is there a second time with the same content is skipped: versions before the cut-back in
+  ;; append-log-file left one when the first write was reported as failed. Entries that the snapshot (sidx) covers are
+  ;; skipped; the last of them stays in the log for snap-suffix.
   (def- replay-log-frames ((s str) (off i64) (n i64) (sidx i64) (lg (map i64 RaftLogRec))
                            (lidx i64) (ltm i64)) -> (tuple (map i64 RaftLogRec) i64 i64 i64)
-    (if (fx> (fx+ off 8) n)
-      (vec lg lidx ltm off)
-      (let ((plen (dec-be-u32 s off)))
-        (if (or (fx<= plen 0) (fx> (fx+ off (fx+ 8 plen)) n))
-          (vec lg lidx ltm off)
-          (let ((pay (sub s (fx+ off 4) (fx+ off (fx+ 4 plen)))) (crc (bytes-u32-at s (fx+ off (fx+ 4 plen)))))
-            (if (not (fx= crc (dbt/crc32c pay)))
-              (vec lg lidx ltm off)
-              (match (dec-log-rec pay 0)
-                ((res/Err _) (vec lg lidx ltm off))
-                ((res/Ok pr)
-                 (if (not (fx= (cdr pr) plen))
-                   (vec lg lidx ltm off)
-                   (let* ((rec (car pr)) (ridx (raftlogrec-index rec)) (rtm (raftlogrec-term rec))
-                          (nxt (fx+ off (fx+ 8 plen))))
-                     (cond
-                       ((fx<= ridx sidx) (replay-log-frames s nxt n sidx lg lidx ltm))
-                       ((fx= ridx (fx+ lidx 1)) (replay-log-frames s nxt n sidx (put lg ridx rec) ridx rtm))
-                       (t (vec lg lidx ltm off)))))))))))))
+    (let ((fr (log-frame-at s off n)))
+      (if (null fr)
+        (vec lg lidx ltm off)
+        (let* ((rec (car fr)) (ridx (raftlogrec-index rec)))
+          (cond
+            ((fx<= ridx sidx) (replay-log-frames s (cdr fr) n sidx (if (fx= ridx sidx) (put lg ridx rec) lg) lidx ltm))
+            ((and (fx<= ridx lidx) (equal (enc-log-rec rec) (enc-log-rec (get lg ridx))))
+             (replay-log-frames s (cdr fr) n sidx lg lidx ltm))
+            ((fx= ridx (fx+ lidx 1))
+             (replay-log-frames s (cdr fr) n sidx (put lg ridx rec) ridx (raftlogrec-term rec)))
+            (t (vec lg lidx ltm off)))))))
 
-  ;; Load <dir>/raft_log.bin returning #(log-map last-idx last-term); atomically truncates any torn tail before serving.
+  ;; True when a good frame starts anywhere in s[off..n).
+  (def- frame-behind-p ((s str) (off i64) (n i64)) -> bool
+    (cond ((fx>= off n) nil) ((null (log-frame-at s off n)) (frame-behind-p s (fx+ off 1) n)) (t t)))
+
+  ;; True when s[i..n) holds only zeros.
+  (def- all-zero-p ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((fx= (at s i) 0) (all-zero-p s (fx+ i 1) n)) (t nil)))
+
+  ;; Why the rest of the log s[off..n) behind entry lidx may not be dropped, or "" when it may: then it is a last append
+  ;; that never finished, so it was never acknowledged. Such a frame runs past the end of the file, or the file ends in
+  ;; zeros that reach over its whole checksum, and no good entry stands behind it. The second length counts only when a
+  ;; byte behind it was written.
+  (def- log-tail-fault ((s str) (off i64) (n i64) (lidx i64)) -> str
+    (let* ((rem (fx- n off)) (plen (if (fx< rem 4) -1 (dec-be-u32 s off))) (end (fx+ off (fx+ plen (LOG-FRAME-BYTES))))
+           (sane (and (fx>= plen (LOG-REC-BYTES)) (fx<= plen (fx+ (RAFT-TCP-MAX-FRAME) (LOG-REC-BYTES)))
+                      (or (all-zero-p s (fx+ off (fx+ 4 (LOG-REC-BYTES))) n)
+                          (fx= (bytes-u32-at s (fx+ off (LOG-REC-BYTES))) (fx- plen (LOG-REC-BYTES))))))
+           (fr (log-frame-at s off n)))
+      (cond
+        ((not (null fr)) (cat "entry " (str (raftlogrec-index (car fr))) " stands behind entry " (str lidx)))
+        ((frame-behind-p s (fx+ off 1) n) "good entries stand behind a broken one")
+        ((or (fx< rem 4) (and sane (fx> end n)) (all-zero-p s (if sane (fx- end 4) off) n)) "")
+        (t "the last entry has a wrong length or checksum. A power cut can leave that, and so can damage to an entry that this node has acknowledged; nobody can tell which"))))
+
+  ;; Read the log in fd from offset base on, one window at a time, behind entry lidx. Only a torn last append is left out.
+  (def- read-log-windows ((fd i64) (base i64) (size i64) (sidx i64) (lg (map i64 RaftLogRec)) (lidx i64) (ltm i64))
+      -> (res/Result (tuple (map i64 RaftLogRec) i64 i64) str) !fs
+    (let* ((want (min-i64 (fx- size base) (LOG-WINDOW-BYTES))) (s (fd-pread fd want base)))
+      (if (not (fx= (len s) want))
+        (res/Err "raft_log.bin can't be read")
+        (let* ((r (replay-log-frames s 0 want sidx lg lidx ltm)) (off (vec-ref r 3)) (last (fx= (fx+ base want) size)))
+          (if (and (not last) (fx> off 0))
+            (read-log-windows fd (fx+ base off) size sidx (vec-ref r 0) (vec-ref r 1) (vec-ref r 2))
+            (let ((why (if last (log-tail-fault s off want (vec-ref r 1)) "far more than one entry stands behind a broken one")))
+              (if (fx= (len why) 0)
+                (res/Ok (vec (vec-ref r 0) (vec-ref r 1) (vec-ref r 2)))
+                (res/Err (cat "raft_log.bin is damaged at byte " (str (fx+ base off)) ", behind entry " (str (vec-ref r 1)) ": " why)))))))))
+
+  ;; What a crash between the metadata of a snapshot (entry sidx of term stm) and the new log leaves: v is the old log. When
+  ;; its entry sidx has another term, everything behind that belongs to a history which was never committed, so it goes, as
+  ;; in handle-snap-req.
+  (def- snap-suffix ((v (tuple (map i64 RaftLogRec) i64 i64)) (sidx i64) (stm i64)) -> (tuple (map i64 RaftLogRec) i64 i64)
+    (let ((e (get (vec-ref v 0) sidx)))
+      (cond
+        ((null e) v)
+        ((fx= (raftlogrec-term e) stm) (vec (del (vec-ref v 0) sidx) (vec-ref v 1) (vec-ref v 2)))
+        (t (vec (map) sidx stm)))))
+
+  ;; Read <dir>/raft_log.bin as #(log last-idx last-term) without changing it; a missing file is an empty log.
   (def- load-raft-log ((dir str) (sidx i64) (stm i64))
-      -> (res/Result (tuple (map i64 RaftLogRec) i64 i64) str) (!fs !fs-ro !try)
-    (let* ((p (cat dir "/raft_log.bin")) (st (xa-try (lambda () (sys-stat p)))))
-      (if (and (vecp st) (eq (vec-ref st 0) 'ok) (null (vec-ref st 1)))
-        (res/Ok (vec (map) sidx stm))
-        (let ((rd (xa-try (lambda () (read-file p)))))
-          (if (not (and (vecp rd) (eq (vec-ref rd 0) 'ok)))
-            (res/Err "raft_log.bin read failed")
-            (let* ((s (vec-ref rd 1)) (r (replay-log-frames s 0 (len s) sidx (map) sidx stm)) (lg (vec-ref r 0))
-                   (lidx (vec-ref r 1)) (ltm (vec-ref r 2)) (voff (vec-ref r 3)))
-              (if (fx< voff (len s))
-                (if (if (fx< sidx lidx)
-                      (rewrite-log-file dir lg (fx+ sidx 1) lidx)
-                      (rewrite-log-file dir (map) 1 0))
-                  (res/Ok (vec lg lidx ltm))
-                  (res/Err "raft_log.bin torn-tail truncate failed"))
-                (res/Ok (vec lg lidx ltm)))))))))
+      -> (res/Result (tuple (map i64 RaftLogRec) i64 i64) str) (!fs !try)
+    (let ((fd (fd-open (cat dir "/raft_log.bin") 0 0)))
+      (cond
+        ((fx= fd -2) (res/Ok (vec (map) sidx stm)))
+        ((fx< fd 0) (res/Err "raft_log.bin can't be read"))
+        (t
+         (let* ((r (res/from-try (xa-try (lambda () (read-log-windows fd 0 (fd-size fd) sidx (map) sidx stm))))) (_ (fd-close fd)))
+           (match r
+             ((res/Err _) (res/Err "raft_log.bin can't be read"))
+             ((res/Ok lrec) (match lrec ((res/Err why) (res/Err why)) ((res/Ok v) (res/Ok (snap-suffix v sidx stm)))))))))))
 
-  ;; Open existing Tier 2 DiskDb or create a fresh one with the default items table.
-  (def- open-or-create-diskdb ((dir str) (node-id i64)) -> (res/Result stor/DiskDb str) (!fs !fs-ro !try)
-    (let ((st-r (xa-try (lambda () (sys-stat (cat dir "/MANIFEST"))))))
-      (if (and (vecp st-r) (eq (vec-ref st-r 0) 'ok) (not (null (vec-ref st-r 1))))
-        (match (stor/disk-db-open-mode dir 100000 0 (stor/DurableTier2Sync))
-          ((res/Ok ddb) (res/Ok ddb))
-          ((res/Err e) (res/Err (dbt/db-err-msg e))))
-        (let ((uuid (cat "raftnode0000000" (str (fxmod node-id 10)))))
-          (match (stor/disk-db-create dir uuid (stor/DurableTier2Sync) 100000 0)
-            ((res/Err e) (res/Err (dbt/db-err-msg e)))
-            ((res/Ok ddb0)
-             (let ((sc (raft-tcp-default-schema)))
-               (match (stor/disk-db-exec-txn ddb0
-                        (lambda (tx)
-                          (match (st/db-txn-create-table tx sc)
-                            ((res/Err e) (res/Err e))
-                            ((res/Ok tx2) (res/Ok (cons tx2 t))))))
-                 ((res/Ok pr) (res/Ok (car pr)))
-                 ((res/Err e) (res/Err (dbt/db-err-msg e)))))))))))
+  ;; Why the metadata #(term vote snap-idx snap-term applied) and a log that ends with entry lidx of term ltm can't belong
+  ;; together, or "". An entry is only written after its term is saved.
+  (def- start-fault ((meta (vec i64)) (lidx i64) (ltm i64)) -> str
+    (let ((tm (at meta 0)) (sidx (at meta 2)) (aidx (at meta 4)))
+      (cond
+        ((or (fx< tm 0) (fx< sidx 0) (fx< aidx sidx)) "raft_meta.bin holds impossible numbers")
+        ((fx< lidx aidx) (cat "raft_log.bin ends with entry " (str lidx) ", but entry " (str aidx) " was applied already"))
+        ((fx< tm ltm)
+         (cat "raft_meta.bin is missing or too old (term " (str tm) ", the log has term " (str ltm) "), so this node has forgotten its vote"))
+        (t ""))))
+
+  ;; Copy fd[off..end) onto itself in pieces of 4 MiB; t only when every byte is read and written.
+  (def- write-again ((fd i64) (off i64) (end i64)) -> bool !fs
+    (if (fx>= off end)
+      t
+      (let* ((want (if (fx< (fx- end off) 4194304) (fx- end off) 4194304)) (b (fd-pread fd want off)))
+        (if (and (fx= (len b) want) (fx= (fd-pwrite fd b off) want)) (write-again fd (fx+ off want) end) nil))))
+
+  ;; Write the log, the metadata and the row WAL again and sync them, returning the length of the log. After a failed
+  ;; fdatasync the kernel can go on showing bytes that aren't on disk, and a later fdatasync doesn't write them, so what a
+  ;; start has read counts only once it is written again. The first two are replaced by a rename. The WAL is overwritten
+  ;; in place with the bytes it has, so a crash in between leaves the same file.
+  (def- renew-files ((dir str) (ddb stor/DiskDb) (meta (vec i64)) (lg (map i64 RaftLogRec)) (lidx i64))
+      -> (res/Result i64 str) (!fs !try)
+    (let ((n (rewrite-log-file dir lg (fx+ (at meta 2) 1) lidx)))
+      (cond
+        ((fx< n 0) (res/Err "raft_log.bin can't be written"))
+        ((not (save-raft-meta dir (at meta 0) (at meta 1) (at meta 2) (at meta 3) (at meta 4)))
+         (res/Err "raft_meta.bin can't be written"))
+        (t
+         (let ((fd (fd-open (cat dir "/wal." (str (stor/diskdb-epoch ddb)) ".adbw") 2 0)))
+           (if (fx< fd 0)
+             (res/Err "the row WAL can't be opened")
+             (let* ((ok (and (write-again fd 0 (stor/diskdb-wal-bytes ddb)) (fx>= (fd-fdatasync fd) 0))) (_ (fd-close fd)))
+               (if ok (res/Ok n) (res/Err "the row WAL can't be written")))))))))
+
+  ;; Commit one transaction to the row database. A fenced handle means that its WAL has a write of unknown outcome, so
+  ;; the node stops; other errors have written nothing. It first cuts the WAL back if it can: the entry isn't recorded as
+  ;; applied, and a torn tail costs the next start a checkpoint of all rows.
+  (def- exec-or-stop ((ddb stor/DiskDb) (body (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
+      -> (res/Result stor/DiskDb str) (!fs !try)
+    (match (stor/disk-db-exec-txn-checked ddb body)
+      ((stor/DiskTxnOk ddb1 _) (res/Ok ddb1))
+      ((stor/DiskTxnErr ddb1 e)
+       (if (stor/diskdb-fenced-p ddb1)
+         (let ((_ (cut-back (stor/diskdb-wal-fd ddb) (stor/diskdb-wal-bytes ddb))))
+           (node-stop (stor/diskdb-dir ddb1) (cat "the row WAL failed: " (dbt/db-err-msg e))))
+         (res/Err (dbt/db-err-msg e))))))
+
+  ;; Read the rows of a node without changing a file: nil when there is no row database yet. Once an entry (aidx) was
+  ;; applied, a missing database or table means lost rows.
+  (def- read-rows ((dir str) (aidx i64)) -> (res/Result (? st/DbSnap) str) (!fs !fs-ro !try)
+    (let ((gone (cat "the rows are missing, but entry " (str aidx) " was applied already")))
+      (match (res/from-try (xa-try (lambda () (sys-stat (cat dir "/MANIFEST")))))
+        ((res/Err e) (res/Err (cat "MANIFEST can't be read: " e)))
+        ((res/Ok st)
+         (if (null st)
+           (if (fx> aidx 0) (res/Err gone) (res/Ok nil))
+           (match (wal/wal-db-recover dir)
+             ((res/Err e) (res/Err (dbt/db-err-msg e)))
+             ((res/Ok snap)
+              (match (st/db-table-by-id snap 1) ((res/Ok _) (res/Ok snap)) ((res/Err _) (if (fx> aidx 0) (res/Err gone) (res/Ok snap)))))))))))
+
+  ;; Create the items table when it is missing, which a crash in the middle of the first start leaves.
+  (def- ensure-items-table ((ddb stor/DiskDb)) -> (res/Result stor/DiskDb str) (!fs !try)
+    (match (st/db-table-by-id (stor/diskdb-snap ddb) 1)
+      ((res/Ok _) (res/Ok ddb))
+      ((res/Err _)
+       (let ((sc (raft-tcp-default-schema)))
+         (exec-or-stop ddb
+           (lambda (tx)
+             (match (st/db-txn-create-table tx sc)
+               ((res/Err e) (res/Err e))
+               ((res/Ok tx2) (res/Ok (cons tx2 t))))))))))
+
+  ;; Open the Tier 2 DiskDb of a node, or create it (with its directory) when new, and the default items table, for any
+  ;; number of rows (see RAFT-ROW-LIMIT).
+  (def- open-or-create-diskdb ((dir str) (node-id i64) (new bool)) -> (res/Result stor/DiskDb str) (!fs !fs-ro !try)
+    (match (if new
+             (stor/disk-db-create dir (cat "raftnode0000000" (str (fxmod node-id 10))) (stor/DurableTier2Sync) 0 0)
+             (stor/disk-db-open-mode dir 0 0 (stor/DurableTier2Sync)))
+      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+      ((res/Ok ddb) (ensure-items-table ddb))))
 
   ;; == 5. Raft State Machine & DiskDb Application Helpers ==
 
@@ -643,6 +824,65 @@
            (tm-m (fxmod (fxand (nodestate-term ns) 1152921504606846975) slots)))
       (fx+ 5 (fx* 2 (fxmod (fx+ id-m (fx* 3 tm-m)) slots)))))
 
+  ;; Bytes that entries [i..hi] of lg can add to the row WAL, on top of n.
+  (def- entries-wal-bytes ((lg (map i64 RaftLogRec)) (i i64) (hi i64) (n i64)) -> i64
+    (cond
+      ((fx> i hi) n)
+      ((not (has lg i)) (entries-wal-bytes lg (fx+ i 1) hi n))
+      (t (entries-wal-bytes lg (fx+ i 1) hi (fx+ n (fx+ (WAL-ENTRY-BYTES) (len (raftlogrec-row-bytes (get lg i)))))))))
+
+  ;; True when row pk is there once every entry of the leader's log is applied: keys-todo has the number of the last entry
+  ;; that isn't applied yet for each key, negative when that entry deletes the row.
+  (def- row-to-be-p ((ns NodeState) (pk i64)) -> bool
+    (let ((i (get-or (nodestate-keys-todo ns) pk 0)))
+      (if (fx= i 0) (match (st/db-snap-get (stor/diskdb-snap (nodestate-ddb ns)) 1 pk) ((res/Ok _) t) ((res/Err _) nil)) (fx> i 0))))
+
+  ;; Count entry e, which has entered the leader's log, in row-n (rows once everything is applied) and keys-todo.
+  (def- count-entry ((ns NodeState) (e RaftLogRec)) -> NodeState
+    (let* ((op (raftlogrec-op-kind e)) (pk (raftlogrec-pk e)) (idx (raftlogrec-index e)) (put-p (fx= op (RAFT-OP-PUT))))
+      (if (or (fx= op (RAFT-OP-NOOP)) (not (fx= (raftlogrec-tid e) 1)))
+        ns
+        (let* ((was (row-to-be-p ns pk)) (d (cond ((and put-p (not was)) 1) ((and was (not put-p)) -1) (t 0))))
+          (nodestate-with-keys-todo (nodestate-with-row-n ns (fx+ (nodestate-row-n ns) d))
+                                    (put (nodestate-keys-todo ns) pk (if put-p idx (fx- 0 idx))))))))
+
+  ;; Count entries [i..hi] of the log.
+  (def- count-entries ((ns NodeState) (i i64) (hi i64)) -> NodeState
+    (if (fx> i hi) ns (count-entries (if (has (nodestate-log ns) i) (count-entry ns (get (nodestate-log ns) i)) ns) (fx+ i 1) hi)))
+
+  ;; Start to count as a new leader, with the entries that it has inherited and not applied yet.
+  (def- count-from-rows ((ns NodeState)) -> NodeState
+    (count-entries (nodestate-with-keys-todo (nodestate-with-row-n ns (st/db-snap-count (stor/diskdb-snap (nodestate-ddb ns)) 1)) (map))
+                   (fx+ (nodestate-applied-idx ns) 1) (nodestate-last-idx ns)))
+
+  ;; Forget the keys in ks whose last entry [i..hi] of lg is applied now; row-n stays the same.
+  (def- keys-applied ((ks (map i64 i64)) (lg (map i64 RaftLogRec)) (i i64) (hi i64)) -> (map i64 i64)
+    (cond
+      ((or (fx> i hi) (fx= (len ks) 0)) ks)
+      ((not (has lg i)) (keys-applied ks lg (fx+ i 1) hi))
+      (t
+       (let* ((pk (raftlogrec-pk (get lg i))) (k (get-or ks pk 0)))
+         (keys-applied (if (or (fx= k i) (fx= k (fx- 0 i))) (del ks pk) ks) lg (fx+ i 1) hi)))))
+
+  ;; Handle ddb with room for n more bytes in its WAL. A node whose WAL is longer than the leader's, or that comes from a
+  ;; version without RAFT-LOG-LIMIT, can reach the end of it; a checkpoint starts a new one. When that can't be written, on a
+  ;; full disk for example, the committed entry can't be applied, so the node stops.
+  (def- wal-room ((ddb stor/DiskDb) (n i64)) -> stor/DiskDb (!fs !try)
+    (if (fx<= (fx+ (stor/diskdb-wal-bytes ddb) n) (wal/WAL-HARD-CEILING))
+      ddb
+      (match (stor/disk-db-checkpoint ddb)
+        ((res/Ok d) (if (stor/diskdb-fenced-p d) (node-stop (stor/diskdb-dir ddb) "the checkpoint of a full row WAL failed") d))
+        ((res/Err e) (node-stop (stor/diskdb-dir ddb) (cat "the row WAL is full and can't be replaced: " (dbt/db-err-msg e)))))))
+
+  ;; Bytes of row rb as the row WAL writes it. That can be more than came: a number sent as 1e100 is written as 1.0e+100.
+  (def- wal-row-bytes ((rb str)) -> i64
+    (match (dbt/dec-dbrow rb)
+      ((res/Ok p) (match (dbt/enc-dbrow 1 (cdr p)) ((res/Ok s) (len s)) ((res/Err _) (len rb))))
+      ((res/Err _) (len rb))))
+
+  ;; Bytes that entry e adds to the row WAL at most.
+  (def- entry-bytes ((e RaftLogRec)) -> i64 (fx+ (WAL-ENTRY-BYTES) (wal-row-bytes (raftlogrec-row-bytes e))))
+
   ;; Apply one committed RaftLogRec to Tier 2 DiskDb (idempotent on replay; fails closed on decode/storage errors).
   (def- apply-rec-to-diskdb ((ddb stor/DiskDb) (rec RaftLogRec)) -> (res/Result stor/DiskDb str) (!fs !try)
     (let ((opk (raftlogrec-op-kind rec)) (tid (raftlogrec-tid rec)) (pk (raftlogrec-pk rec)))
@@ -652,24 +892,20 @@
            ((res/Err e) (res/Err (dbt/db-err-msg e)))
            ((res/Ok pr)
             (let ((row (cdr pr)))
-              (match (stor/disk-db-exec-txn ddb
-                       (lambda (tx)
-                         (match (st/db-txn-put tx tid row)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok tx2) (res/Ok (cons tx2 t))))))
-                ((res/Ok res-pr) (res/Ok (car res-pr)))
-                ((res/Err e) (res/Err (dbt/db-err-msg e))))))))
+              (exec-or-stop ddb
+                (lambda (tx)
+                  (match (st/db-txn-put tx tid row)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok tx2) (res/Ok (cons tx2 t))))))))))
         ((fx= opk (RAFT-OP-DEL))
          (match (st/db-snap-get (stor/diskdb-snap ddb) tid pk)
            ((res/Err _) (res/Ok ddb))
            ((res/Ok _)
-            (match (stor/disk-db-exec-txn ddb
-                     (lambda (tx)
-                       (match (st/db-txn-del tx tid pk)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok tx2) (res/Ok (cons tx2 t))))))
-              ((res/Ok res-pr) (res/Ok (car res-pr)))
-              ((res/Err e) (res/Err (dbt/db-err-msg e)))))))
+            (exec-or-stop ddb
+              (lambda (tx)
+                (match (st/db-txn-del tx tid pk)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok tx2) (res/Ok (cons tx2 t)))))))))
         (t (res/Ok ddb)))))
 
   ;; Apply retained log entries [i..hi] to DiskDb in index order, returning #(ddb-latest last-applied-idx had-err)
@@ -680,9 +916,68 @@
       ((fx> i hi) (vec ddb last-ok nil))
       ((not (has lg i)) (apply-range-to-diskdb ddb lg (fx+ i 1) hi i))
       (t
-       (match (apply-rec-to-diskdb ddb (get lg i))
-         ((res/Err _) (vec ddb last-ok t))
-         ((res/Ok ddb1) (apply-range-to-diskdb ddb1 lg (fx+ i 1) hi i))))))
+       (let ((ddb0 (wal-room ddb (entry-bytes (get lg i)))))
+         (match (apply-rec-to-diskdb ddb0 (get lg i))
+           ((res/Err _) (vec ddb0 last-ok t))
+           ((res/Ok ddb1) (apply-range-to-diskdb ddb1 lg (fx+ i 1) hi i)))))))
+
+  ;; Put the last write of each row by entries [i..hi] of lg into m, by primary key. With gone, a row that they touch counts
+  ;; as deleted. Rows are only ever applied to table 1.
+  (def- last-writes ((lg (map i64 RaftLogRec)) (i i64) (hi i64) (gone bool) (m (map i64 RaftLogRec))) -> (map i64 RaftLogRec)
+    (if (fx> i hi)
+      m
+      (let ((e (get lg i)))
+        (last-writes lg (fx+ i 1) hi gone
+          (cond
+            ((or (null e) (fx= (raftlogrec-op-kind e) (RAFT-OP-NOOP)) (not (fx= (raftlogrec-tid e) 1))) m)
+            (gone (put m (raftlogrec-pk e) (make-raftlogrec (raftlogrec-term e) i (RAFT-OP-DEL) 1 (raftlogrec-pk e) "")))
+            (t (put m (raftlogrec-pk e) e)))))))
+
+  ;; True when snap has the row of entry e as e left it. The bytes in the log are nearly always the canonical ones.
+  (def- row-as-logged-p ((snap st/DbSnap) (e RaftLogRec)) -> bool
+    (let ((put-p (fx= (raftlogrec-op-kind e) (RAFT-OP-PUT))) (rb (raftlogrec-row-bytes e)))
+      (match (st/db-snap-get snap 1 (raftlogrec-pk e))
+        ((res/Err _) (not put-p))
+        ((res/Ok row)
+         (and put-p
+              (match (dbt/enc-dbrow 1 row)
+                ((res/Err _) nil)
+                ((res/Ok bs)
+                 (or (equal bs rb)
+                     (match (dbt/dec-dbrow rb)
+                       ((res/Err _) nil)
+                       ((res/Ok pr) (match (dbt/enc-dbrow 1 (cdr pr)) ((res/Ok b2) (equal bs b2)) ((res/Err _) nil))))))))))))
+
+  ;; Entries of m, by the keys ks, whose rows snap doesn't have as they left them.
+  (def- lost-writes ((snap st/DbSnap) (m (map i64 RaftLogRec)) (ks (list i64)) (acc (list RaftLogRec))) -> (list RaftLogRec)
+    (if (null ks)
+      acc
+      (let ((e (get m (car ks)))) (lost-writes snap m (cdr ks) (if (row-as-logged-p snap e) acc (cons e acc))))))
+
+  ;; The entries that have to be written again to make the rows of snap what the log says they were after entry aidx, the
+  ;; last one recorded as applied. Storage opens a WAL whose end is lost or torn without a word about the commits in it, and
+  ;; nothing else would apply those entries again. Rows of later entries go too, since a crash can come between a row and
+  ;; its record; they are applied again once they are committed. Behind a snapshot (sidx) those stay, as the log can't tell
+  ;; whether the snapshot had them; its own rows are in a checkpoint.
+  (def- rows-to-restore ((snap st/DbSnap) (lg (map i64 RaftLogRec)) (sidx i64) (aidx i64) (lidx i64)) -> (list RaftLogRec)
+    (let* ((later (if (fx= sidx 0) (last-writes lg (fx+ aidx 1) lidx t (map)) (map))) (m (last-writes lg (fx+ sidx 1) aidx nil later)))
+      (lost-writes snap m (map-keys m) nil)))
+
+  ;; Why the entries es can't bring rows back, or "".
+  (def- restore-fault ((snap st/DbSnap) (es (list RaftLogRec))) -> str
+    (cond
+      ((null es) "")
+      ((client-write-valid-p snap (raftlogrec-op-kind (car es)) 1 (raftlogrec-pk (car es)) (raftlogrec-row-bytes (car es))) (restore-fault snap (cdr es)))
+      (t (cat "row " (str (raftlogrec-pk (car es))) " is lost, and entry " (str (raftlogrec-index (car es))) " of the log can't bring it back"))))
+
+  ;; Write the entries es to the rows again, one commit each. A crash in between leaves rows that still differ from the log,
+  ;; so the next start goes on with them.
+  (def- restore-rows ((ddb stor/DiskDb) (es (list RaftLogRec))) -> (res/Result stor/DiskDb str) (!fs !try)
+    (if (null es)
+      (res/Ok ddb)
+      (match (apply-rec-to-diskdb (wal-room ddb (entry-bytes (car es))) (car es))
+        ((res/Err msg) (res/Err (cat "row " (str (raftlogrec-pk (car es))) " is lost and can't be written again: " msg)))
+        ((res/Ok ddb1) (restore-rows ddb1 (cdr es))))))
 
   ;; Reply RAFT-ST-ERR to every pending client write in [i..hi] when state-machine application fails.
   (def- fail-apply-writes ((pw (map i64 PendWrite)) (i i64) (hi i64) (hint i64)) -> (map i64 PendWrite) !actors
@@ -708,20 +1003,23 @@
 
   ;; Apply committed entries (applied-idx .. commit-idx] to DiskDb, persist raft_meta.bin once per batch (not per
   ;; entry), then notify writers; a partial apply error keeps the committed prefix's DiskDb handle and fails only
-  ;; the unapplied tail without advancing applied-idx past the last committed entry.
+  ;; the unapplied tail without advancing applied-idx past the last committed entry. The node stops when it can't record
+  ;; the applied index, instead of writing the same rows again with every heartbeat.
   (def- apply-committed-loop ((ns NodeState)) -> NodeState (!fs !try !actors)
     (let ((aidx (nodestate-applied-idx ns)) (cidx (nodestate-commit-idx ns)))
       (if (fx>= aidx cidx)
         ns
         (let* ((res (apply-range-to-diskdb (nodestate-ddb ns) (nodestate-log ns) (fx+ aidx 1) cidx aidx))
                (ddb1 (vec-ref res 0)) (last-ok (vec-ref res 1)) (had-err (vec-ref res 2))
-               (ns1 (nodestate-with-ddb ns ddb1))
+               (done (entries-wal-bytes (nodestate-log ns) (fx+ aidx 1) last-ok 0))
+               (ns1 (nodestate-with-keys-todo (nodestate-with-wal-todo (nodestate-with-ddb ns ddb1) (fx- (nodestate-wal-todo ns) done))
+                                              (keys-applied (nodestate-keys-todo ns) (nodestate-log ns) (fx+ aidx 1) last-ok)))
                (ns2
                  (cond
                    ((fx<= last-ok aidx) ns1)
                    ((not (save-raft-meta (nodestate-dir ns1) (nodestate-term ns1) (nodestate-voted-for ns1)
                                          (nodestate-snap-idx ns1) (nodestate-snap-term ns1) last-ok))
-                    ns1)
+                    (node-stop (nodestate-dir ns1) "raft_meta.bin can't be written while rows are applied"))
                    (t
                     (let ((pw1 (notify-applied-writes ns1 (nodestate-pend-w ns1) (fx+ aidx 1) last-ok)))
                       (nodestate-with-applied-idx (nodestate-with-pend-w ns1 pw1) last-ok))))))
@@ -764,6 +1062,11 @@
             (nodestate-with-leader-id (nodestate-with-votes ns0 (map)) (if durable leader-hint -1)) 'follower)
           (if (and bump durable) -1 (nodestate-voted-for ns0)))
         (if durable new-term (nodestate-term ns0)))))
+
+  ;; Give up leadership or a won election because an entry couldn't be written to the log, and wait longer than the other
+  ;; nodes before the next try.
+  (def- stand-back ((ns NodeState)) -> NodeState (!fs !try !actors)
+    (nodestate-with-idle-ticks (step-down ns (nodestate-term ns) -1) (fx- 0 (STAND-BACK-TICKS))))
 
   ;; == 6. Outbound Async Peer RPC Sender & Broadcast Helpers ==
 
@@ -831,9 +1134,11 @@
     (if (fx>= (nodestate-last-idx ns) (RAFT-MAX-IDX))
       (step-down ns (nodestate-term ns) -1)
       (let* ((n (vec-len (nodestate-ports ns))) (nidx (fx+ (nodestate-last-idx ns) 1)) (tm (nodestate-term ns))
-             (noop (make-raftlogrec tm nidx (RAFT-OP-NOOP) 0 0 "")))
-        (if (not (append-log-file (nodestate-dir ns) (list noop)))
-          (step-down ns tm -1)
+             (noop (make-raftlogrec tm nidx (RAFT-OP-NOOP) 0 0 ""))
+             (nlen (append-log-file (nodestate-dir ns) (nodestate-log-len ns) (list noop)))
+             (todo (entries-wal-bytes (nodestate-log ns) (fx+ (nodestate-applied-idx ns) 1) (nodestate-last-idx ns) (WAL-ENTRY-BYTES))))
+        (if (fx< nlen 0)
+          (stand-back ns)
           (let* ((pr (init-leader-maps 0 n nidx (map) (map)))
                  (ns1 (nodestate-with-role
                         (nodestate-with-leader-id
@@ -842,7 +1147,7 @@
                               (nodestate-with-last-term
                                 (nodestate-with-next-idx
                                   (nodestate-with-match-idx
-                                    (nodestate-with-in-flight (nodestate-with-idle-ticks ns 0) (map))
+                                    (nodestate-with-in-flight (nodestate-with-idle-ticks (nodestate-with-wal-todo (nodestate-with-log-len (count-from-rows ns) nlen) todo) 0) (map))
                                     (put (cdr pr) (nodestate-id ns) nidx))
                                   (car pr))
                                 tm) nidx)
@@ -922,6 +1227,8 @@
 
   ;; Handle an inbound AppendEntries RPC and return (updated-state . AEResp). Per Raft Figure 2, success
   ;; reports and commits only through the last entry this RPC verified (prev-idx + entry count), never a stale tail.
+  ;; When the entries match but can't be written, the refusal names the last of them, past every index that a refusal for
+  ;; a log that doesn't match can name: the leader then tries again with its next heartbeat instead of going further back.
   (def- handle-ae-req ((ns NodeState) (tm i64) (lid i64) (pidx i64) (ptm i64)
                        (lc i64) (rnd i64) (es (list RaftLogRec)))
       -> (pair NodeState RaftTcpRpc) (!fs !try !actors)
@@ -939,17 +1246,17 @@
           (let* ((m (merge-ae-entries ns2 es (nodestate-log ns2) (nodestate-last-idx ns2)
                                       (nodestate-last-term ns2) nil nil))
                  (lg2 (vec-ref m 0)) (lidx2 (vec-ref m 1)) (ltm2 (vec-ref m 2)) (trunc (vec-ref m 3))
-                 (added (vec-ref m 4))
-                 (ok (if trunc
-                       (rewrite-log-file (nodestate-dir ns2) lg2 (fx+ (nodestate-snap-idx ns2) 1) lidx2)
-                       (append-log-file (nodestate-dir ns2) added))))
-            (if (not ok)
-              (cons ns2 (AEResp (nodestate-term ns2) nil (nodestate-last-idx ns2) (nodestate-id ns2) rnd))
-              (let* ((last-new (fx+ pidx (length es))) (cidx (nodestate-commit-idx ns2))
+                 (added (vec-ref m 4)) (last-new (fx+ pidx (length es)))
+                 (nlen (if trunc
+                         (rewrite-log-file (nodestate-dir ns2) lg2 (fx+ (nodestate-snap-idx ns2) 1) lidx2)
+                         (append-log-file (nodestate-dir ns2) (nodestate-log-len ns2) added))))
+            (if (fx< nlen 0)
+              (cons ns2 (AEResp (nodestate-term ns2) nil last-new (nodestate-id ns2) rnd))
+              (let* ((cidx (nodestate-commit-idx ns2))
                      (new-c (if (fx> lc cidx) (max-i64 cidx (min-i64 lc last-new)) cidx))
                      (ns3 (nodestate-with-commit-idx
                             (nodestate-with-last-term
-                              (nodestate-with-last-idx (nodestate-with-log ns2 lg2) lidx2) ltm2) new-c))
+                              (nodestate-with-last-idx (nodestate-with-log (nodestate-with-log-len ns2 nlen) lg2) lidx2) ltm2) new-c))
                      (ns4 (apply-committed-loop ns3)))
                 (cons ns4 (AEResp (nodestate-term ns4) t last-new (nodestate-id ns4) rnd)))))))))
 
@@ -972,63 +1279,112 @@
            ((res/Err e) (res/Err e))
            ((res/Ok tx2) (put-all-rows-tx tx2 (cdr rbs))))))))
 
-  ;; Handle an inbound InstallSnapshot RPC: verify CRC32C, reject stale snapshots (sidx <= commit/applied/snap),
-  ;; fail closed on DiskDb/log/meta persistence errors, and retain trailing log entries only when term-at(sidx) == stm
-  ;; per Raft Figure 13 Steps 6-7.
+  ;; Keep a snapshot in <dir>/raft_snap.bin while it is installed. nil when it can't be written; then nothing has changed.
+  (def- save-snap ((dir str) (tm i64) (lid i64) (sidx i64) (stm i64) (rows (list str))) -> bool (!fs !try)
+    (match (raft-tcp-encode-frame (raft-tcp-encode-rpc (SnapReq tm lid sidx stm 0 (raft-tcp-snap-rows-crc rows) rows)))
+      ((res/Err _) nil)
+      ((res/Ok frame) (replace-file dir "raft_snap.bin" (list frame)))))
+
+  ;; True when a snapshot up to entry sidx of term stm can come from a leader of term tm.
+  (def- snap-head-ok-p ((tm i64) (sidx i64) (stm i64)) -> bool
+    (and (fx> tm 0) (fx< tm (RAFT-MAX-IDX)) (fx> sidx 0) (fx< sidx (RAFT-MAX-IDX)) (fx> stm 0) (fx<= stm tm)))
+
+  ;; True when the rows of a snapshot have the checksum crc and a row database takes them; tried on an empty one in memory.
+  (def- snap-rows-ok-p ((crc i64) (rows (list str))) -> bool
+    (and (fx= crc (raft-tcp-snap-rows-crc rows))
+         (match (st/db-exec-txn (st/db-empty-engine "raftsnapcheck000" 0)
+                  (lambda (tx)
+                    (match (st/db-txn-create-table tx (raft-tcp-default-schema))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tx1) (match (put-all-rows-tx tx1 rows) ((res/Err e) (res/Err e)) ((res/Ok tx2) (res/Ok (cons tx2 t))))))))
+           ((res/Ok _) t)
+           ((res/Err _) nil))))
+
+  ;; The snapshot in <dir>/raft_snap.bin that a node of term tm has begun to install, or nil. It passes the checks of a
+  ;; message. One that isn't newer than the last applied entry aidx is done: installing it would take back later entries.
+  ;; Any other fault is an error, since rows of the snapshot may be in the row database already. A node saves the term of a
+  ;; snapshot before the snapshot, so a lower tm means that the metadata is lost or old.
+  (def- load-snap ((dir str) (tm i64) (aidx i64)) -> (res/Result (? RaftTcpRpc) str) (!fs-ro !try)
+    (let ((p (cat dir "/raft_snap.bin")) (bad "raft_snap.bin, a snapshot that was being installed, can't be read"))
+      (match (res/from-try (xa-try (lambda () -> (? str) (if (null (sys-stat p)) nil (read-file p)))))
+        ((res/Err _) (res/Err bad))
+        ((res/Ok s)
+         (if (null s)
+           (res/Ok nil)
+           (match (raft-tcp-decode-frame s)
+             ((res/Err _) (res/Err bad))
+             ((res/Ok pay)
+              (match (raft-tcp-decode-rpc pay)
+                ((res/Ok q)
+                 (match q
+                   ((SnapReq qtm _ sidx stm _ crc rows)
+                    (cond
+                      ((not (and (snap-head-ok-p qtm sidx stm) (snap-rows-ok-p crc rows))) (res/Err "raft_snap.bin holds a snapshot that no leader sends"))
+                      ((fx< tm qtm) (res/Err "raft_meta.bin is missing or older than raft_snap.bin, so this node has forgotten its vote"))
+                      (t (res/Ok (if (fx> sidx aidx) q nil)))))
+                   (_ (res/Err bad))))
+                ((res/Err _) (res/Err bad))))))))))
+
+  ;; Remove raft_snap.bin. When that fails or is lost, load-snap sees by its index that it is done.
+  (def- forget-snap ((dir str)) -> bool (!fs !try) (let ((_ (xa-try (lambda () (sys-unlink (cat dir "/raft_snap.bin")))))) t))
+
+  ;; The transaction that replaces the rows of snap by those of a snapshot.
+  (def- snap-body ((snap st/DbSnap) (rows (list str))) -> (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))
+    (let ((old (st/db-pk-range snap 1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1)))
+      (lambda (tx)
+        (match (del-all-rows-tx tx old)
+          ((res/Err e) (res/Err e))
+          ((res/Ok tx2)
+           (match (put-all-rows-tx tx2 rows)
+             ((res/Err e) (res/Err e))
+             ((res/Ok tx3) (res/Ok (cons tx3 t)))))))))
+
+  ;; Bytes that the transaction of snap-body adds to the row WAL at most, for n old rows; b counts.
+  (def- snap-bytes ((rows (list str)) (n i64) (b i64)) -> i64
+    (if (null rows) (fx+ b (fx* (fx+ n 2) (WAL-ENTRY-BYTES))) (snap-bytes (cdr rows) n (fx+ b (fx+ (WAL-ENTRY-BYTES) (wal-row-bytes (car rows)))))))
+
+  ;; Install a snapshot of rows up to entry sidx of term stm, which save-snap has stored: rows, their checkpoint, metadata,
+  ;; log. Every failure stops the node, and its next start does all of this again, since rows of the snapshot and of the log
+  ;; must not mix. The checkpoint is there because a start can bring back only rows that are in the log. Log entries behind
+  ;; the snapshot stay only when the node has the same entry sidx (Raft Figure 13, steps 6 and 7).
+  (def- install-snap ((ns NodeState) (sidx i64) (stm i64) (rows (list str))) -> NodeState (!fs !try)
+    (let* ((dir (nodestate-dir ns)) (ddb (wal-room (nodestate-ddb ns) (snap-bytes rows (st/db-snap-count (stor/diskdb-snap (nodestate-ddb ns)) 1) 0))))
+      (match (exec-or-stop ddb (snap-body (stor/diskdb-snap ddb) rows))
+        ((res/Err e) (node-stop dir (cat "a snapshot that was being installed can't be taken: " e)))
+        ((res/Ok ddb0)
+         (let* ((ddb1 (match (stor/disk-db-checkpoint ddb0)
+                        ((res/Err e) (node-stop dir (cat "the rows of a snapshot can't be checkpointed: " (dbt/db-err-msg e))))
+                        ((res/Ok d) (if (stor/diskdb-fenced-p d) (node-stop dir "the checkpoint of a snapshot failed") d))))
+                (keep (and (fx> (nodestate-last-idx ns) sidx) (fx>= (term-at ns sidx) 0) (fx= (term-at ns sidx) stm)))
+                (lidx (if keep (nodestate-last-idx ns) sidx)) (ltm (if keep (nodestate-last-term ns) stm))
+                (lg (if keep (collect-log-map (nodestate-log ns) (fx+ sidx 1) lidx (map)) (map)))
+                (meta-ok (save-raft-meta dir (nodestate-term ns) (nodestate-voted-for ns) sidx stm sidx))
+                (nlen (if meta-ok (rewrite-log-file dir lg (fx+ sidx 1) lidx) -1)))
+           (cond
+             ((not meta-ok) (node-stop dir "raft_meta.bin can't be written after a snapshot"))
+             ((fx< nlen 0) (node-stop dir "raft_log.bin can't be replaced after a snapshot"))
+             (t
+              (let ((_ (forget-snap dir))
+                    (ns1 (nodestate-with-commit-idx (nodestate-with-applied-idx (nodestate-with-snap-idx (nodestate-with-snap-term ns stm) sidx) sidx) sidx)))
+                (nodestate-with-ddb
+                  (nodestate-with-log (nodestate-with-log-len (nodestate-with-last-idx (nodestate-with-last-term ns1 ltm) lidx) nlen) lg)
+                  ddb1)))))))))
+
+  ;; Handle an inbound InstallSnapshot RPC: verify CRC32C, reject stale snapshots (sidx <= commit/applied/snap), and install
+  ;; it (see install-snap). It is refused when its rows can't be taken, or when it can't be stored; it is on the disk only
+  ;; from the moment on when the node installs it or stops.
   (def- handle-snap-req ((ns NodeState) (tm i64) (lid i64) (sidx i64) (stm i64)
                          (rnd i64) (crc i64) (rows (list str))) -> (pair NodeState RaftTcpRpc) (!fs !try !actors)
-    (if (or (fx<= tm 0) (fx>= tm (RAFT-MAX-IDX)) (fx< tm (nodestate-term ns))
-            (fx<= sidx 0) (fx>= sidx (RAFT-MAX-IDX)) (fx<= stm 0) (fx> stm tm))
+    (if (or (fx< tm (nodestate-term ns)) (not (snap-head-ok-p tm sidx stm)))
       (cons ns (SnapResp (nodestate-term ns) nil (nodestate-snap-idx ns) (nodestate-id ns) rnd))
       (let* ((ns1 (nodestate-with-idle-ticks (step-down ns tm lid) 0))
-             (floor-idx (max-i64 (nodestate-snap-idx ns1)
-                          (max-i64 (nodestate-commit-idx ns1) (nodestate-applied-idx ns1)))))
+             (no (SnapResp (nodestate-term ns1) nil (nodestate-snap-idx ns1) (nodestate-id ns1) rnd))
+             (floor-idx (max-i64 (nodestate-snap-idx ns1) (max-i64 (nodestate-commit-idx ns1) (nodestate-applied-idx ns1)))))
         (cond
-          ((or (not (fx= (nodestate-term ns1) tm))
-               (not (fx= crc (raft-tcp-snap-rows-crc rows))))
-           (cons ns1 (SnapResp (nodestate-term ns1) nil (nodestate-snap-idx ns1) (nodestate-id ns1) rnd)))
+          ((or (not (fx= (nodestate-term ns1) tm)) (not (snap-rows-ok-p crc rows))) (cons ns1 no))
           ((fx<= sidx floor-idx) (cons ns1 (SnapResp (nodestate-term ns1) t floor-idx (nodestate-id ns1) rnd)))
-          (t
-           (let ((old-rows (st/db-pk-range (stor/diskdb-snap (nodestate-ddb ns1))
-                                           1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1)))
-             (match (stor/disk-db-exec-txn (nodestate-ddb ns1)
-                      (lambda (tx)
-                        (match (del-all-rows-tx tx old-rows)
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok tx2)
-                           (match (put-all-rows-tx tx2 rows)
-                             ((res/Err e) (res/Err e))
-                             ((res/Ok tx3) (res/Ok (cons tx3 t))))))))
-               ((res/Err _)
-                (cons ns1 (SnapResp (nodestate-term ns1) nil (nodestate-snap-idx ns1) (nodestate-id ns1) rnd)))
-               ((res/Ok pr)
-                (let* ((ddb1 (match (stor/disk-db-checkpoint (car pr))
-                               ((res/Ok d2) d2)
-                               ((res/Err _) (car pr))))
-                       (keep-suffix (and (fx> (nodestate-last-idx ns1) sidx)
-                                         (fx>= (term-at ns1 sidx) 0)
-                                         (fx= (term-at ns1 sidx) stm)))
-                       (new-lidx (if keep-suffix (nodestate-last-idx ns1) sidx))
-                       (new-ltm (if keep-suffix (nodestate-last-term ns1) stm))
-                       (lg2 (if keep-suffix (collect-log-map (nodestate-log ns1) (fx+ sidx 1) new-lidx (map)) (map)))
-                       (log-ok (if keep-suffix
-                                 (rewrite-log-file (nodestate-dir ns1) lg2 (fx+ sidx 1) new-lidx)
-                                 (rewrite-log-file (nodestate-dir ns1) lg2 1 0)))
-                       (meta-ok (and log-ok
-                                     (save-raft-meta (nodestate-dir ns1) (nodestate-term ns1)
-                                                     (nodestate-voted-for ns1) sidx stm sidx))))
-                  (if (not meta-ok)
-                    (cons (nodestate-with-ddb ns1 ddb1)
-                          (SnapResp (nodestate-term ns1) nil (nodestate-snap-idx ns1) (nodestate-id ns1) rnd))
-                    (let ((ns2 (nodestate-with-ddb
-                                 (nodestate-with-log
-                                   (nodestate-with-snap-idx
-                                     (nodestate-with-snap-term
-                                       (nodestate-with-last-idx
-                                         (nodestate-with-last-term
-                                           (nodestate-with-commit-idx (nodestate-with-applied-idx ns1 sidx) sidx)
-                                           new-ltm) new-lidx) stm) sidx) lg2) ddb1)))
-                      (cons ns2 (SnapResp (nodestate-term ns2) t sidx (nodestate-id ns2) rnd)))))))))))))
+          ((not (save-snap (nodestate-dir ns1) tm lid sidx stm rows)) (cons ns1 no))
+          (t (let ((ns2 (install-snap ns1 sidx stm rows))) (cons ns2 (SnapResp (nodestate-term ns2) t sidx (nodestate-id ns2) rnd))))))))
 
   ;; Copy log entries in [from..to] into a fresh map (wrap-safe at 2^60 - 1).
   (def- collect-log-map ((lg (map i64 RaftLogRec)) (from i64) (to i64)
@@ -1128,8 +1484,10 @@
              (ok (leader-handle-ack ns0 from-id midx rnd n core-pid))
              (t
               (let* ((cur-nx (get-or (nodestate-next-idx ns0) from-id 1))
+                     ;; At or past the first index sent: the follower's log matches, but it couldn't write the entries.
+                     (full (fx>= midx cur-nx))
                      (hint (cond ((fx< midx 0) 1) ((fx>= midx (RAFT-MAX-IDX)) (RAFT-MAX-IDX)) (t (fx+ midx 1))))
-                     (nx1 (max-i64 1 (min-i64 (fx- cur-nx 1) hint)))
+                     (nx1 (if full cur-nx (max-i64 1 (min-i64 (fx- cur-nx 1) hint))))
                      (ns1 (nodestate-with-next-idx ns0 (put (nodestate-next-idx ns0) from-id nx1))))
                 (if (fx< nx1 cur-nx) (send-append-to-peer ns1 core-pid from-id) ns1)))))
           ((SnapResp tm ok sidx _ rnd)
@@ -1154,7 +1512,14 @@
               (match (st/db-snap-put snap tid (cdr pr)) ((res/Ok _) t) ((res/Err _) nil)))))
       (match (st/db-table-by-id snap tid) ((res/Ok _) t) ((res/Err _) nil))))
 
-  ;; Append a client Put/Del to the leader log and broadcast AppendEntries to peers.
+  ;; True when an entry with a row of n bytes doesn't fit any more, into the log, or into the row WAL behind all entries
+  ;; that are in the log and not applied yet. Such an entry would be committed and could never be applied.
+  (def- log-full-p ((ns NodeState) (n i64)) -> bool
+    (or (fx> (fx+ (nodestate-log-len ns) (fx+ n (fx+ (LOG-REC-BYTES) (LOG-FRAME-BYTES)))) (RAFT-LOG-LIMIT))
+        (fx> (fx+ (stor/diskdb-wal-bytes (nodestate-ddb ns)) (fx+ (nodestate-wal-todo ns) (fx+ n (WAL-ENTRY-BYTES)))) (RAFT-LOG-LIMIT))))
+
+  ;; Append a client Put/Del to the leader log and broadcast AppendEntries to peers. A leader that can't write its log
+  ;; answers ERR and makes room for a node that can.
   (def- handle-client-write ((ns NodeState) (opk i64) (tid i64) (pk i64) (rb str)
                              (reply-to (pid RaftTcpRpc)) (core-pid (pid CoreMsg)))
       -> NodeState (!io !fs !try !actors)
@@ -1163,18 +1528,25 @@
        (let ((_ (send reply-to (ClientResp (RAFT-ST-NOT-LEADER) (nodestate-leader-id ns) "")))) ns))
       ((fx>= (nodestate-last-idx ns) (RAFT-MAX-IDX))
        (let ((_ (send reply-to (ClientResp (RAFT-ST-ERR) (nodestate-leader-id ns) "")))) ns))
+      ((log-full-p ns (len rb))
+       (let ((_ (send reply-to (ClientResp (RAFT-ST-FULL) (nodestate-leader-id ns) "the log is full: this cluster can only be read")))) ns))
       ((not (client-write-valid-p (stor/diskdb-snap (nodestate-ddb ns)) opk tid pk rb))
        (let ((_ (send reply-to (ClientResp (RAFT-ST-ERR) (nodestate-leader-id ns) "")))) ns))
+      ((and (fx= opk (RAFT-OP-PUT)) (fx>= (nodestate-row-n ns) (RAFT-ROW-LIMIT)) (not (row-to-be-p ns pk)))
+       (let ((_ (send reply-to (ClientResp (RAFT-ST-FULL) (nodestate-leader-id ns) "there is no room for a new row: delete one first")))) ns))
       (t
        (let* ((n (vec-len (nodestate-ports ns))) (nidx (fx+ (nodestate-last-idx ns) 1)) (tm (nodestate-term ns))
-              (rec (make-raftlogrec tm nidx opk tid pk rb)))
-         (if (not (append-log-file (nodestate-dir ns) (list rec)))
-           (let ((_ (send reply-to (ClientResp (RAFT-ST-ERR) (nodestate-leader-id ns) "")))) ns)
+              (rec (make-raftlogrec tm nidx opk tid pk rb))
+              (nlen (append-log-file (nodestate-dir ns) (nodestate-log-len ns) (list rec))))
+         (if (fx< nlen 0)
+           (let ((_ (send reply-to (ClientResp (RAFT-ST-ERR) -1 "")))) (stand-back ns))
            (let ((ns1 (nodestate-with-log
                         (nodestate-with-last-idx
                           (nodestate-with-last-term
                             (nodestate-with-match-idx
-                              (nodestate-with-pend-w ns (put (nodestate-pend-w ns) nidx (make-pendwrite tm reply-to)))
+                              (nodestate-with-pend-w (nodestate-with-wal-todo (nodestate-with-log-len (count-entry ns rec) nlen)
+                                                                              (fx+ (nodestate-wal-todo ns) (fx+ (len rb) (WAL-ENTRY-BYTES))))
+                                                     (put (nodestate-pend-w ns) nidx (make-pendwrite tm reply-to)))
                               (put (nodestate-match-idx ns) (nodestate-id ns) nidx))
                             tm) nidx)
                         (put (nodestate-log ns) nidx rec))))
@@ -1236,13 +1608,15 @@
                                    -1) 'candidate) me) ntm)))
                   (broadcast-votes ns1 core-pid 0 n)))))))))
 
-  ;; Main TCO actor loop owning Raft state and Tier 2 DiskDb handle.
+  ;; Main TCO actor loop owning Raft state and Tier 2 DiskDb handle. It runs in the main actor, so an error in it ends the
+  ;; process instead of leaving one that answers nothing.
   (def- core-actor-loop ((ns NodeState)) -> bool (!io !fs !try !actors)
     (let ((me (self)))
       (recv-match
         (CoreTick (core-actor-loop (handle-tick ns me)))
         ((CoreRpc rpc reply-to) (core-actor-loop (handle-core-rpc ns rpc reply-to me)))
         ((CorePeerReply fid resp) (core-actor-loop (handle-peer-reply ns fid resp me)))
+        ((CoreFail why) (node-stop (nodestate-dir ns) why))
         (CoreStop (let ((_ (stor/disk-db-close (nodestate-ddb ns)))) t)))))
 
   ;; Periodic 50ms ticker actor driving elections and leader heartbeats.
@@ -1269,6 +1643,13 @@
       (if (null cfd)
         (accept-loop lfd core-pid)
         (let ((_ (spawn conn-handler-loop (list cfd core-pid)))) (accept-loop lfd core-pid)))))
+
+  ;; Actor that runs the accept loop on lfd, or the ticker when lfd is negative. The node is no use without either of them,
+  ;; so when one raises, the core actor hears of it and stops the node.
+  (def- helper-actor ((lfd i64) (core-pid (pid CoreMsg))) -> bool (!io !try !actors)
+    (match (res/from-try (xa-try (lambda () (if (fx< lfd 0) (ticker-actor-loop core-pid) (accept-loop lfd core-pid)))))
+      ((res/Ok ok) ok)
+      ((res/Err e) (let ((_ (send core-pid (CoreFail (cat (if (fx< lfd 0) "the ticker" "the listener") " failed: " e))))) nil))))
 
   ;; == 10. Client TCP RPC Helpers ==
 
@@ -1360,43 +1741,82 @@
           ((and (equal a "--dir") (not (null tl))) (parse-cli-loop (cdr tl) nid pstr (car tl)))
           (t (parse-cli-loop tl nid pstr dir))))))
 
-  ;; Boot one persistent TCP Raft node process, bind 127.0.0.1:<port>, print READY <pid>, and serve.
-  (def raft-tcp-run-node ((node-id i64) (ports (vec i64)) (base-dir str)) -> i64 (!io !fs !fs-ro !try !actors)
-    (let* ((_ (xa-try (lambda () (sys-mkdir base-dir)))) (ndir (cat base-dir "/node_" (str node-id)))
-           (_2 (xa-try (lambda () (sys-mkdir ndir)))))
-      (match (open-or-create-diskdb ndir node-id)
-        ((res/Err msg) (progn (print-err (cat "node " (str node-id) " diskdb err: " msg)) 1))
-        ((res/Ok ddb)
-         (match (load-raft-meta ndir)
-           ((res/Err msg) (progn (print-err (cat "node " (str node-id) " meta err: " msg)) 3))
-           ((res/Ok meta)
-            (let ((tm (vec-ref meta 0)) (vf (vec-ref meta 1)) (sidx (vec-ref meta 2)) (stm (vec-ref meta 3))
-                  (aidx (vec-ref meta 4)))
-              (match (load-raft-log ndir sidx stm)
-                ((res/Err msg) (progn (print-err (cat "node " (str node-id) " log err: " msg)) 4))
-                ((res/Ok lrec)
-                 (if (or (fx< tm 0) (fx< sidx 0) (fx< aidx sidx) (fx< (vec-ref lrec 1) aidx))
-                   (progn (print-err (cat "node " (str node-id) " log err: raft_meta.bin/raft_log.bin index mismatch")) 4)
-                   (let ((ns0 (make-nodestate node-id ports ndir ddb tm vf 'follower -1
-                                              (vec-ref lrec 0) (vec-ref lrec 1) (vec-ref lrec 2)
-                                              sidx stm aidx aidx (map) (map) (map) (map) 0 0 (map) (map) nil))
-                         (lres (net/acr-tcp-listen-opt (vec-ref ports node-id))))
-                     (if (null lres)
-                       (progn (print-err (cat "node " (str node-id) " tcp listen failed")) 2)
-                       (let* ((lfd (car lres)) (core-pid (spawn core-actor-loop (list ns0)))
-                              (_tkr (spawn ticker-actor-loop (list core-pid)))
-                              (pid-s (let ((r (xa-try (lambda () (sys-readlink "/proc/self")))))
-                                       (if (and (vecp r) (eq (vec-ref r 0) 'ok) (stringp (vec-ref r 1)))
-                                         (vec-ref r 1)
-                                         "0"))))
-                         (print (cat "READY " pid-s))
-                         (accept-loop lfd core-pid)
-                         0)))))))))))))
+  ;; Say on standard error why node node-id doesn't start, and return the exit status rc.
+  (def- refuse-start ((node-id i64) (rc i64) (why str)) -> i64 !io
+    (progn
+      (print-err (cat "raft node " (str node-id) " refuses to start: " why ". Don't start an empty node under this id: "
+                      "it would have forgotten its vote and the entries it has acknowledged. "
+                      "docs/db.md, \"A Raft node that refuses to start\", says what is safe."))
+      rc))
 
-  ;; CLI entrypoint parsing --node-id N --ports p0,p1,p2 --dir <dir> and running the node server.
+  ;; Listen on this node's port, start its helper actors, print READY <pid> and serve in this actor until told to stop.
+  (def- serve-node ((ns NodeState)) -> i64 (!io !fs !fs-ro !try !actors)
+    (let ((lres (net/acr-tcp-listen-opt (vec-ref (nodestate-ports ns) (nodestate-id ns)))))
+      (if (null lres)
+        (progn (print-err (cat "node " (str (nodestate-id ns)) " tcp listen failed")) 2)
+        (let* ((me (self)) (_acc (spawn helper-actor (list (car lres) me))) (_tkr (spawn helper-actor (list -1 me)))
+               (r (xa-try (lambda () (sys-readlink "/proc/self")))))
+          (print (cat "READY " (if (and (vecp r) (eq (vec-ref r 0) 'ok) (stringp (vec-ref r 1))) (vec-ref r 1) "0")))
+          (core-actor-loop ns)
+          0))))
+
+  ;; Open and renew the files of node node-id, once start-node has found nothing wrong with them, write the rows of the
+  ;; entries es again, and serve. new: there is no row database yet. sn: a snapshot that isn't fully installed; it is now, as
+  ;; a whole.
+  (def- run-files ((node-id i64) (ports (vec i64)) (ndir str) (meta (vec i64)) (lrec (tuple (map i64 RaftLogRec) i64 i64)) (new bool) (es (list RaftLogRec)) (sn (? RaftTcpRpc)))
+      -> i64 (!io !fs !fs-ro !try !actors)
+    (match (open-or-create-diskdb ndir node-id new)
+      ((res/Err msg) (refuse-start node-id 1 msg))
+      ((res/Ok ddb)
+       (match (renew-files ndir ddb meta (vec-ref lrec 0) (vec-ref lrec 1))
+         ((res/Err msg) (refuse-start node-id 5 msg))
+         ((res/Ok n)
+          (match (restore-rows ddb es)
+            ((res/Err msg) (refuse-start node-id 1 msg))
+            ((res/Ok ddb1)
+             (let ((ns (make-nodestate node-id ports ndir ddb1 (at meta 0) (at meta 1) 'follower -1 (vec-ref lrec 0) (vec-ref lrec 1) (vec-ref lrec 2)
+                                       (at meta 2) (at meta 3) (at meta 4) (at meta 4) (map) (map) (map) (map) n 0 0 (map) 0 0
+                                       (map) (map) nil)))
+               (serve-node (match sn ((SnapReq _ _ sidx stm _ _ rows) (install-snap ns sidx stm rows)) (_ (let ((_f (forget-snap ndir))) ns))))))))))))
+
+  ;; Run one persistent TCP Raft node on 127.0.0.1:<port> in the main actor. The metadata, the log and the rows are read
+  ;; and compared before anything is written, so a node that refuses to start because of what they say leaves them as they
+  ;; were. Returns a nonzero status when it can't start: 1 rows, 2 port, 3 metadata, 4 log, 5 the files can't be written.
+  (def raft-tcp-run-node ((node-id i64) (ports (vec i64)) (base-dir str)) -> i64 (!io !fs !fs-ro !try !actors)
+    (let ((ndir (cat base-dir "/node_" (str node-id))))
+      (match (load-raft-meta ndir)
+        ((res/Err msg) (refuse-start node-id 3 msg))
+        ((res/Ok meta)
+         (match (load-raft-log ndir (at meta 2) (at meta 3))
+           ((res/Err msg) (refuse-start node-id 4
+             (cat msg (if (fx= (at meta 0) 0) ". raft_meta.bin is missing as well, so nobody knows which entry was the last one applied to its rows"
+                        (cat ". Entry " (str (at meta 4)) " was the last one applied to its rows")))))
+           ((res/Ok lrec)
+            (let* ((lidx (vec-ref lrec 1)) (aidx (at meta 4)) (why (start-fault meta lidx (vec-ref lrec 2))))
+              (if (fx> (len why) 0)
+                (refuse-start node-id 4 why)
+                (match (read-rows ndir aidx)
+                  ((res/Err msg) (refuse-start node-id 1 msg))
+                  ((res/Ok snap)
+                   (match (load-snap ndir (at meta 0) aidx)
+                     ((res/Err msg) (refuse-start node-id 1 msg))
+                     ((res/Ok sn)
+                      (let* ((es (if (or (null snap) (not (null sn))) nil (rows-to-restore snap (vec-ref lrec 0) (at meta 2) aidx lidx)))
+                             (bad (if (null snap) "" (restore-fault snap es))))
+                        (cond
+                          ((fx> (len bad) 0) (refuse-start node-id 1 bad))
+                          (t
+                           (if (null es) nil
+                             (print-err (cat "raft node " (str node-id) ": " (str (len es)) " rows differ from the log up to entry " (str aidx) " and are written again")))
+                           (if (null sn) nil (print-err (cat "raft node " (str node-id) ": a snapshot that was being installed is installed now")))
+                           (run-files node-id ports ndir meta lrec (null snap) es sn))))))))))))))))
+
+  ;; CLI entrypoint parsing --node-id N --ports p0,p1,p2 --dir <dir> and running the node server. A node that can't start
+  ;; raises, so that a supervisor sees a nonzero exit status.
   (def raft-tcp-node-main ((args (list str))) -> i64 (!io !fs !fs-ro !try !actors)
     (let* ((cfg (parse-cli-loop args -1 "" "")) (nid (vec-ref cfg 0)) (pstr (vec-ref cfg 1)) (dir (vec-ref cfg 2))
            (ports (parse-ports-loop pstr 0 (len pstr) 0 nil)))
       (if (or (fx< nid 0) (fx>= nid (vec-len ports)) (fx= (len dir) 0))
         (progn (print-err "usage: --node-id N --ports p0,p1,p2 --dir <dir>") 1)
-        (raft-tcp-run-node nid ports dir)))))
+        (let ((rc (raft-tcp-run-node nid ports dir)))
+          (if (fx= rc 0) 0 (error (cat "raft node " (str nid) " didn't start (status " (str rc) ")"))))))))
