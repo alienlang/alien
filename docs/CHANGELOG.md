@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Lossy WebP stream functions decode every frame:** The four `vp8-decode-rgba-stream` functions of `webp_vp8_decode`
+  failed with an empty error text when their SIMD core declined a frame. That happened for small pictures such as 16x16,
+  with little memory in `max-bytes`, and for every picture under `ALIEN_NO_HW_MEDIA=1`. They now take the slower path over
+  whole YUV planes, as `webp-decode` already did, and every failure names its reason. That path also accepts up to
+  67,108,864 pixels instead of 33,554,432, so 48 MP photos work without SIMD.
 - Explicit module exports expose `def-` and `defun-local` at XAO and interface boundaries without changing whole-program roots or binary bytes. Provider signature edits invalidate cached callers, old scanner caches rescan, and exported constrained generics retain their templates.
 - Typed Alien-S freestanding leaves gain over-aligned stack buffers, slot addresses, borrowed pointers and pointer tables, C functions
   and callbacks (`--allow-extern-c`) on x86-64, AArch64 and Wasm32, all covered by `--verify-ir`

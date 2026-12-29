@@ -1,0 +1,130 @@
+;;; VP8 to RGBA stream functions on frames that the SIMD streaming core declines, against the plane decoder.
+
+(module webp_vp8_suite.decode_mods.stream
+  (export test-vp8-stream-fallback)
+  (import result :as res)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8_enc :as ve)
+  (import webp_vp8_yuv :as vy)
+  (import webp_vp8.build :only (check mk-vp8-frame sum-fails))
+  (import webp_vp8.golden_mods.alph_blend :only (mk-vp8-skip-frame))
+
+  ;; What every stream function returns: RGBA and (width . height), or the error text.
+  (type Decoded (res/Result (pair u8-vec (pair i64 i64)) str))
+
+  ;; Fills v with a byte pattern that has no short period, so that no two rows, channels or alpha values can be mixed up unnoticed.
+  (def- fill-noise ((v !u8-vec) (i i64) (n i64) (mul i64)) -> u8-vec
+    (if (fx>= i n) v
+      (fill-noise (u8-vec-set v i (fxand (fxshr (fx* (fx+ i 1) mul) 7) 255)) (fx+ i 1) n mul)))
+
+  ;; VP8 payload of a w x h picture with detail in luma and chroma, without its RIFF header.
+  (def- picture ((w i64) (h i64)) -> str
+    (let ((n (fx* (fx* w h) 3)))
+      (match (ve/webp-encode-vp8-u8 (fill-noise (u8-vec-make n 0) 0 n 2654435) w h 3 60)
+        ((res/Err e) (error e))
+        ((res/Ok file) (sub file 20 (fx+ 20 (bytes-u32-at file 16)))))))
+
+  ;; The six calls that cover the four stream functions in both upsampling modes, on frame at offset 3 of a longer string.
+  ;; Each row is (label fancy? alpha? result).
+  (def- stream-calls ((frame str) (mw i64) (mh i64) (mp i64) (mb i64) (al u8-vec)) -> (list (pair (pair str (pair bool bool)) Decoded))
+    (let ((s (cat "VP8" frame "tail")) (e (fx+ 3 (len frame))))
+      (list (cons (cons "stream" (cons t nil)) (vd/vp8-decode-rgba-stream s 3 e mw mh mp mb))
+            (cons (cons "stream-opts fancy" (cons t nil)) (vd/vp8-decode-rgba-stream-opts s 3 e mw mh mp mb t))
+            (cons (cons "stream-opts nearest" (cons nil nil)) (vd/vp8-decode-rgba-stream-opts s 3 e mw mh mp mb nil))
+            (cons (cons "stream-alpha" (cons t t)) (vd/vp8-decode-rgba-stream-alpha s 3 e mw mh mp mb t al))
+            (cons (cons "stream-alpha-tbl fancy" (cons t t))
+                  (vd/vp8-decode-rgba-stream-alpha-tbl s 3 e mw mh mp mb t al (vd/vp8-make-tables)))
+            (cons (cons "stream-alpha-tbl nearest" (cons nil t))
+                  (vd/vp8-decode-rgba-stream-alpha-tbl s 3 e mw mh mp mb nil al (vd/vp8-make-tables))))))
+
+  ;; RGBA of the decoded planes pl, by the converter that the calls must agree with.
+  (def- planes-rgba ((pl vd/Vp8Yuv) (al u8-vec) (fancy bool)) -> u8-vec
+    (let ((w (vd/vp8yuv-width pl)) (h (vd/vp8yuv-height pl)) (ys (vd/vp8yuv-y-stride pl)) (us (vd/vp8yuv-uv-stride pl)))
+      (if fancy
+        (vy/vp8-yuv-to-rgba (vd/vp8yuv-y pl) (vd/vp8yuv-u pl) (vd/vp8yuv-v pl) al w h ys us)
+        (vy/vp8-yuv-to-rgba-nearest (vd/vp8yuv-y pl) (vd/vp8yuv-u pl) (vd/vp8yuv-v pl) al w h ys us))))
+
+  ;; Counts the calls whose size or pixels differ from the planes pl.
+  (def- check-pixels ((calls (list (pair (pair str (pair bool bool)) Decoded))) (pl vd/Vp8Yuv) (al u8-vec) (name str) (fails i64)) -> i64 (!io)
+    (if (null calls) fails
+      (let* ((c (car calls)) (mode (cdr (car c))) (w (vd/vp8yuv-width pl)) (h (vd/vp8yuv-height pl))
+             (want (planes-rgba pl (if (cdr mode) al (u8-vec-make 0 0)) (car mode))) (n (fxshl (fx* w h) 2)))
+        (check-pixels (cdr calls) pl al name
+          (fx+ fails
+            (check (match (cdr c)
+                     ((res/Err _) nil)
+                     ((res/Ok r) (and (fx= (car (cdr r)) w) (fx= (cdr (cdr r)) h) (fx= (u8-vec-len want) n)
+                                      (fx= (u8-vec-len (car r)) n) (u8-vec-eq-range (car r) 0 want 0 n))))
+                   (cat name " " (car (car c)) ": " (match (cdr c) ((res/Err e) (cat "error \"" e "\"")) ((res/Ok _) "wrong pixels")))))))))
+
+  ;; All calls on frame must give the pixels of the plane decoder within mb bytes.
+  (def- check-frame ((frame str) (mb i64) (name str)) -> i64 (!io)
+    (match (vd/vp8-decode-yuv-limits frame 0 (len frame) 16383 16383 8388608 33554432)
+      ((res/Err e) (check nil (cat name " planes: " e)))
+      ((res/Ok pl)
+       (let* ((n (fx* (vd/vp8yuv-width pl) (vd/vp8yuv-height pl))) (al (fill-noise (u8-vec-make n 0) 0 n 48271)))
+         (check-pixels (stream-calls frame 16383 16383 8388608 mb al) pl al name 0)))))
+
+  ;; Counts the calls that don't fail with exactly the text want.
+  (def- check-errors ((calls (list (pair (pair str (pair bool bool)) Decoded))) (want str) (name str) (fails i64)) -> i64 (!io)
+    (if (null calls) fails
+      (check-errors (cdr calls) want name
+        (fx+ fails (check (match (cdr (car calls)) ((res/Err e) (equal e want)) ((res/Ok _) nil))
+                          (cat name " " (car (car (car calls))) ": "
+                               (match (cdr (car calls)) ((res/Err e) (cat "error \"" e "\"")) ((res/Ok _) "no error"))))))))
+
+  ;; Smallest max-bytes with which the streaming core takes a w x h frame. One byte less leaves it to the planes on every host.
+  (def- stream-bytes ((w i64) (h i64)) -> i64
+    (fx+ (fx+ (fxshl (fx* w h) 2) (fx* 1352 (fxshr (fx+ w 15) 4))) 2624))
+
+  ;; Frames that the streaming core declines on every host: too small, a token partition that starts with byte 255, or too few
+  ;; bytes for its buffers. The last picture then runs through it where the host has the SIMD kernel.
+  (def- check-declined () -> i64 (!io)
+    (let* ((zeros (bytes-from-tvec (u8-vec-make 256 0) 0 256)) (ones (bytes-from-tvec (u8-vec-make 65536 255) 0 65536))
+           (pic (picture 83 50)))
+      (sum-fails
+        (list (check-frame (picture 1 1) 33554432 "1x1") (check-frame (picture 17 1) 33554432 "17x1")
+              (check-frame (picture 16 16) 33554432 "16x16")
+              (check-frame (mk-vp8-frame 64 48 zeros ones) 33554432 "64x48 partition of 255s")
+              (check-frame pic (fx- (stream-bytes 83 50) 1) "83x50 over planes")
+              (check-frame pic (stream-bytes 83 50) "83x50 streamed"))
+        0)))
+
+  ;; Every rejection names its reason.
+  (def- check-rejections () -> i64 (!io)
+    (let* ((pic (picture 83 50)) (n (fx* 83 50)) (al (u8-vec-make n 9)) (rgba (fxshl n 2)) (tight (fx- (stream-bytes 83 50) 1))
+           (p0-len (fxshr (fxor (byte pic 0) (fxor (fxshl (byte pic 1) 8) (fxshl (byte pic 2) 16))) 5))
+           (dims "webp: VP8 dimensions exceed limits")
+           ;; One pixel row more than a u8-vec of RGBA holds. The zeros after the token bytes let the streaming core take the frame.
+           (over (cat (mk-vp8-skip-frame 8192 8193) (bytes-from-tvec (u8-vec-make 256 0) 0 256))) (huge 1099511627776))
+      (sum-fails
+        (list
+          (check-errors (stream-calls (sub pic 0 9) 83 50 n 33554432 al) "webp: truncated VP8 frame header" "9 bytes" 0)
+          (check-errors (stream-calls (cat (sub pic 0 3) "abc" (sub pic 6 (len pic))) 83 50 n 33554432 al)
+                        "webp: invalid VP8 sync code" "bad sync" 0)
+          (check-errors (stream-calls pic 82 50 n 33554432 al) dims "max-w 82" 0)
+          (check-errors (stream-calls pic 83 49 n 33554432 al) dims "max-h 49" 0)
+          (check-errors (stream-calls pic 83 50 (fx- n 1) 33554432 al) dims "one pixel over" 0)
+          (check-errors (stream-calls pic 83 50 n (fx- rgba 1) al) dims "one byte short of the RGBA" 0)
+          (check-errors (stream-calls (mk-vp8-skip-frame 16383 1) 16383 1 16383 65532 (u8-vec-make 16383 9))
+                        "webp: VP8 working bytes exceed limits" "16383x1 planes" 0)
+          (check-errors (stream-calls (sub pic 0 (fx+ 10 p0-len)) 83 50 n 33554432 al)
+                        "webp: truncated VP8 token partition" "no token bytes" 0)
+          (check-errors (stream-calls (sub pic 0 (fx+ 40 p0-len)) 83 50 n tight al)
+                        "webp: truncated VP8 token partition" "30 token bytes over planes" 0)
+          ;; Must be rejected before anything of that size is allocated, whatever the limits.
+          (check-errors (stream-calls over 16383 16383 huge huge (u8-vec-make 0 0)) dims "8192x8193" 0))
+        0)))
+
+  ;; The planes also give pictures of more than 32 Mi pixels, up to the 64 Mi whose RGBA fits a u8-vec.
+  (def- check-large () -> i64 (!io)
+    (let* ((w 8176) (h 4112) (n (fxshl (fx* w h) 2)) (frame (mk-vp8-skip-frame w h)))
+      (check (match (vd/vp8-decode-rgba-stream frame 0 (len frame) w h (fx* w h) n)
+               ((res/Err e) (progn (print e) nil))
+               ((res/Ok r) (and (fx= (car (cdr r)) w) (fx= (cdr (cdr r)) h) (fx= (u8-vec-len (car r)) n)
+                                (fx> (u8-vec-ref (car r) (fx- n 4)) 0) (fx= (u8-vec-ref (car r) (fx- n 1)) 255))))
+             "8176x4112 over planes")))
+
+  ;; Group 23: the stream functions decode what their SIMD core declines, and name the reason when they can't.
+  (def test-vp8-stream-fallback () -> i64 (!io)
+    (fx+ (check-declined) (fx+ (check-rejections) (check-large)))))

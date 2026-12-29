@@ -1696,7 +1696,7 @@
                             (cons "mg" "media_geom") (cons "wrg" "webp_riff_geom")
                             (cons "wlg" "webp_lossless_geom") (cons "h" "webp_huffman")
                             (cons "p" "webp_pixels") (cons "tr" "webp_transform")
-                            (cons "vd" "webp_vp8_decode") (cons "vy" "webp_vp8_yuv")))))
+                            (cons "vd" "webp_vp8_decode")))))
       (append (if (and (car wb-mod) wb-imps (mod-no-local-shadows? wb-defs)) nil (list "webp:module-hygiene"))
               (append (check-webp-riff-links wb-defs) (check-webp-anmf-links wb-defs)))))
 
