@@ -1,0 +1,1190 @@
+;;; tests/stdlib/checked/graphql_checked_test.aln -- Pure zero-GC GraphQL Checked Codec
+;;; Strict UTF-8/BOM, Lexer Primitives, DoS-Bounded Structural Validator,
+;;; Canonical String-Literal Escaper/Emitter, and lib/query/graphql.aln Parity Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import query.graphql :as gql)
+(import graphql_checked :as gc)
+
+;; Copy binary string bytes into a fresh !u8-vec preserving NULs and high bytes.
+(def- str-to-u8-loop ((s str) (i i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx< i 0) dst (str-to-u8-loop s (fx- i 1) (u8-vec-set dst i (byte s i)))))
+
+;; Convert string s into u8-vec.
+(def- str-to-u8 ((s str)) -> u8-vec
+  (str-to-u8-loop s (fx- (len s) 1) (u8-vec-make (len s) 0)))
+
+;; Convert a list of byte ints into a fresh !u8-vec.
+(def- bytes-to-u8-loop ((xs (list i64)) (i i64) (dst !u8-vec)) -> !u8-vec
+  (if (null xs) dst (bytes-to-u8-loop (cdr xs) (fx+ i 1) (u8-vec-set dst i (car xs)))))
+
+;; Build u8-vec from an explicit byte list.
+(def- bytes-to-u8 ((xs (list i64))) -> u8-vec
+  (bytes-to-u8-loop xs 0 (u8-vec-make (len xs) 0)))
+
+;; Convert u8-vec[pos..end) into a binary string for query.graphql parity calls.
+(def- u8-to-str-loop ((buf &u8-vec) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= i end)
+    (strbuf-to-str sb)
+    (u8-to-str-loop buf (fx+ i 1) end (strbuf-push-byte! sb (u8-vec-ref buf i)))))
+
+;; Slice u8-vec[pos..end) as a string.
+(def- u8-to-str ((buf &u8-vec) (pos i64) (end i64)) -> str
+  (u8-to-str-loop buf pos end (strbuf-new (fx- end pos))))
+
+;; Check whether buf[pos..pos+len(s)) equals ASCII/binary string s.
+(def- u8-eq-str-loop ((buf &u8-vec) (pos i64) (s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref buf (fx+ pos i)) (byte s i))) nil)
+    (t (u8-eq-str-loop buf pos s (fx+ i 1) n))))
+
+;; True iff buf[pos..pos+len(s)) matches s verbatim.
+(def- u8-eq-str? ((buf &u8-vec) (pos i64) (s str)) -> bool
+  (let ((n (len s)))
+    (and (fx>= pos 0) (fx<= (fx+ pos n) (u8-vec-len buf)) (u8-eq-str-loop buf pos s 0 n))))
+
+;; True iff every slot [i..n) of i64-vec equals val.
+(def- i64-all-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (i64-all-eq? v (fx+ i 1) n val))))
+
+;; True iff every byte in buf[i..end) equals b.
+(def- u8-span-eq? ((buf &u8-vec) (i i64) (end i64) (b i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref buf i) b)) nil)
+    (t (u8-span-eq? buf (fx+ i 1) end b))))
+
+;; True iff buf[bp..bp+n) matches want[wp..wp+n) byte-for-byte.
+(def- u8-span-eq-vec? ((buf &u8-vec) (bp i64) (want &u8-vec) (wp i64) (n i64)) -> bool
+  (cond
+    ((fx<= n 0) t)
+    ((not (fx= (u8-vec-ref buf bp) (u8-vec-ref want wp))) nil)
+    (t (u8-span-eq-vec? buf (fx+ bp 1) want (fx+ wp 1) (fx- n 1)))))
+
+;; Repeat string s exactly k times.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Validate string s with generous default limits.
+(def- val-str ((s str)) -> i64
+  (let ((b (str-to-u8 s)))
+    (gc/gql-validate-doc b 0 (u8-vec-len b) 64 10000 1000 1000 256 4096)))
+
+;; Validate byte vector b with generous default limits.
+(def- val-bytes ((b u8-vec)) -> i64
+  (gc/gql-validate-doc b 0 (u8-vec-len b) 64 10000 1000 1000 256 4096))
+
+;; True when query.graphql parses s cleanly.
+(def- ref-ok? ((s str)) -> bool
+  (match (gql/gql-parse s) ((res/Ok _) t) ((res/Err _) nil)))
+
+;; 1. Strict UTF-8 validation and BOM handling.
+(def- test-utf8-and-bom () -> bool
+  (let ((bom (bytes-to-u8 (list 239 187 191 123 32 97 32 125)))
+        (bom-only (bytes-to-u8 (list 239 187 191)))
+        (bom-trunc (bytes-to-u8 (list 239 187)))
+        (valid-utf8 (bytes-to-u8 (list 9 10 13 32 126
+                                       194 128 223 191
+                                       224 160 128 237 159 191 238 128 128 239 191 191
+                                       240 144 128 128 244 143 191 191)))
+        (nul (bytes-to-u8 (list 97 0 98)))
+        (ctrl-vt (bytes-to-u8 (list 11)))
+        (ctrl-ff (bytes-to-u8 (list 12)))
+        (ctrl-us (bytes-to-u8 (list 31)))
+        (ctrl-del (bytes-to-u8 (list 127)))
+        (ovl2-a (bytes-to-u8 (list 192 128)))
+        (ovl2-b (bytes-to-u8 (list 193 191)))
+        (ovl3-a (bytes-to-u8 (list 224 128 128)))
+        (ovl3-b (bytes-to-u8 (list 224 159 191)))
+        (ovl4-a (bytes-to-u8 (list 240 128 128 128)))
+        (ovl4-b (bytes-to-u8 (list 240 143 191 191)))
+        (sur-lo (bytes-to-u8 (list 237 160 128)))
+        (sur-mid (bytes-to-u8 (list 237 173 191)))
+        (sur-hi (bytes-to-u8 (list 237 191 191)))
+        (hi-max (bytes-to-u8 (list 244 144 128 128)))
+        (bad-f5 (bytes-to-u8 (list 245 128 128 128)))
+        (bad-fe (bytes-to-u8 (list 254)))
+        (bad-ff (bytes-to-u8 (list 255)))
+        (lone-c (bytes-to-u8 (list 128)))
+        (trunc2 (bytes-to-u8 (list 194)))
+        (trunc3 (bytes-to-u8 (list 226 130)))
+        (trunc4 (bytes-to-u8 (list 240 159 152))))
+    (and
+      (gc/gql-utf8-valid? valid-utf8 0 (u8-vec-len valid-utf8))
+      (gc/gql-utf8-valid? valid-utf8 0 0)
+      (fx= (gc/gql-utf8-step valid-utf8 5 (u8-vec-len valid-utf8)) 2)
+      (fx= (gc/gql-utf8-step valid-utf8 9 (u8-vec-len valid-utf8)) 3)
+      (fx= (gc/gql-utf8-step valid-utf8 21 (u8-vec-len valid-utf8)) 4)
+      (not (gc/gql-utf8-valid? valid-utf8 -1 1))
+      (not (gc/gql-utf8-valid? valid-utf8 5 3))
+      (not (gc/gql-utf8-valid? valid-utf8 0 999))
+      (not (gc/gql-utf8-valid? nul 0 3))
+      (not (gc/gql-utf8-valid? ctrl-vt 0 1))
+      (not (gc/gql-utf8-valid? ctrl-ff 0 1))
+      (not (gc/gql-utf8-valid? ctrl-us 0 1))
+      (not (gc/gql-utf8-valid? ctrl-del 0 1))
+      (not (gc/gql-utf8-valid? ovl2-a 0 2))
+      (not (gc/gql-utf8-valid? ovl2-b 0 2))
+      (not (gc/gql-utf8-valid? ovl3-a 0 3))
+      (not (gc/gql-utf8-valid? ovl3-b 0 3))
+      (not (gc/gql-utf8-valid? ovl4-a 0 4))
+      (not (gc/gql-utf8-valid? ovl4-b 0 4))
+      (not (gc/gql-utf8-valid? sur-lo 0 3))
+      (not (gc/gql-utf8-valid? sur-mid 0 3))
+      (not (gc/gql-utf8-valid? sur-hi 0 3))
+      (not (gc/gql-utf8-valid? hi-max 0 4))
+      (not (gc/gql-utf8-valid? bad-f5 0 4))
+      (not (gc/gql-utf8-valid? bad-fe 0 1))
+      (not (gc/gql-utf8-valid? bad-ff 0 1))
+      (not (gc/gql-utf8-valid? lone-c 0 1))
+      (not (gc/gql-utf8-valid? trunc2 0 1))
+      (not (gc/gql-utf8-valid? trunc3 0 2))
+      (not (gc/gql-utf8-valid? trunc4 0 3))
+      ;; All forbidden ASCII controls 0..8, 11, 12, 14..31, 127 fail gql-utf8-step
+      (test-all-controls 0)
+      ;; BOM helpers
+      (gc/gql-has-bom? bom 0 (u8-vec-len bom))
+      (gc/gql-has-bom? bom-only 0 3)
+      (not (gc/gql-has-bom? bom-trunc 0 2))
+      (not (gc/gql-has-bom? valid-utf8 0 5))
+      (fx= (gc/gql-skip-bom bom 0 (u8-vec-len bom)) 3)
+      (fx= (gc/gql-skip-bom valid-utf8 0 (u8-vec-len valid-utf8)) 0)
+      (fx= (gc/gql-skip-bom bom -1 3) -1))))
+
+;; Verify every ASCII control outside TAB(9)/LF(10)/CR(13) is rejected by gql-utf8-step.
+(def- test-all-controls ((b i64)) -> bool
+  (if (fx>= b 128)
+    t
+    (let* ((buf (bytes-to-u8 (list b)))
+           (want (if (or (fx= b 9) (fx= b 10) (fx= b 13) (and (fx>= b 32) (fx<= b 126))) 1 0))
+           (got (gc/gql-utf8-step buf 0 1)))
+      (and (fx= got want) (test-all-controls (fx+ b 1))))))
+
+;; 2. Character classes, comments, ignored, names, and punctuators.
+(def- test-lex-basics () -> bool
+  (let ((c-ok (str-to-u8 "# hello world\n{ a }"))
+        (c-cr (str-to-u8 "# cr\rnext"))
+        (c-eof (str-to-u8 "# eof"))
+        (c-bad (bytes-to-u8 (list 35 32 237 160 128 10)))
+        (c-nul (bytes-to-u8 (list 35 32 0 10)))
+        (ign (bytes-to-u8 (list 239 187 191 32 9 44 13 10 35 99 10 44 123)))
+        (nm (str-to-u8 "_foo_Bar123 "))
+        (nm-dig (str-to-u8 "9abc"))
+        (p-all (str-to-u8 "!$&():=@[]{|}..."))
+        (p-dot1 (str-to-u8 "."))
+        (p-dot2 (str-to-u8 "..")))
+    (and
+      (gc/gql-name-start? 65) (gc/gql-name-start? 90) (gc/gql-name-start? 97)
+      (gc/gql-name-start? 122) (gc/gql-name-start? 95) (not (gc/gql-name-start? 48))
+      (gc/gql-name-char? 48) (gc/gql-name-char? 57) (gc/gql-name-char? 95)
+      (gc/gql-digit? 48) (gc/gql-digit? 57) (not (gc/gql-digit? 47)) (not (gc/gql-digit? 58))
+      (gc/gql-punct-byte? 33) (gc/gql-punct-byte? 36) (gc/gql-punct-byte? 64)
+      (gc/gql-punct-byte? 124) (not (gc/gql-punct-byte? 46)) (not (gc/gql-punct-byte? 44))
+      (gc/gql-ws-byte? 9) (gc/gql-ws-byte? 10) (gc/gql-ws-byte? 13)
+      (gc/gql-ws-byte? 32) (gc/gql-ws-byte? 44) (not (gc/gql-ws-byte? 35))
+      ;; Comment lexing
+      (fx= (gc/gql-lex-comment c-ok 0 (u8-vec-len c-ok)) 13)
+      (fx= (gc/gql-lex-comment c-cr 0 (u8-vec-len c-cr)) 4)
+      (fx= (gc/gql-lex-comment c-eof 0 (u8-vec-len c-eof)) 5)
+      (fx= (gc/gql-lex-comment c-bad 0 (u8-vec-len c-bad)) -2)
+      (fx= (gc/gql-lex-comment c-nul 0 (u8-vec-len c-nul)) -2)
+      (fx= (gc/gql-lex-comment nm 0 4) -4)
+      (fx= (gc/gql-lex-comment c-ok -1 5) -1)
+      ;; Ignored skipping
+      (fx= (gc/gql-skip-ignored ign 0 (u8-vec-len ign) t) 12)
+      (fx= (gc/gql-skip-ignored ign 0 (u8-vec-len ign) nil) 0)
+      (fx= (gc/gql-skip-ignored c-bad 0 (u8-vec-len c-bad) t) -2)
+      ;; Name lexing
+      (fx= (gc/gql-lex-name nm 0 (u8-vec-len nm) 11) 11)
+      (fx= (gc/gql-lex-name nm 0 (u8-vec-len nm) 10) -12)
+      (fx= (gc/gql-lex-name nm 0 (u8-vec-len nm) 0) -1)
+      (fx= (gc/gql-lex-name nm-dig 0 4 10) -4)
+      (fx= (gc/gql-lex-name nm 11 (u8-vec-len nm) 10) -4)
+      ;; Punctuators
+      (fx= (gc/gql-lex-punct p-all 0 16) 1)
+      (fx= (gc/gql-lex-punct p-all 1 16) 2)
+      (fx= (gc/gql-lex-punct p-all 12 16) 13)
+      (fx= (gc/gql-lex-punct p-all 13 16) 16)
+      (fx= (gc/gql-lex-punct p-dot1 0 1) -4)
+      (fx= (gc/gql-lex-punct p-dot2 0 2) -4)
+      (fx= (gc/gql-lex-punct nm 0 4) -4))))
+
+;; 3. Number lexer boundaries and rejections.
+(def- lex-num-str ((s str)) -> i64
+  (let ((b (str-to-u8 s)))
+    (gc/gql-lex-number b 0 (u8-vec-len b))))
+
+;; Verify valid and rejected IntValue/FloatValue cases, exponent signs/suffixes, and 309-digit midpoint.
+(def- test-numbers () -> bool
+  (let* ((mid-prefix "17976931348623158079372897140530341507993413271003782693617377898044496829276475094664901797758720709633028641669288791094655554785194040263065748867150582068190890200070838367627385484581771153176447573027006985557136695962284291481986083493647529271907416844436551070434271155969950809304288017790417449779")
+         (mid-dot-ok (cat "1." (sub mid-prefix 1 (len mid-prefix)) "1e308"))
+         (mid-dot-inf (cat "1." (sub mid-prefix 1 (len mid-prefix)) "2e308"))
+         (mid-int-ok (cat mid-prefix "1e0"))
+         (mid-int-inf (cat mid-prefix "2e0"))
+         (mid-noexp-ok (cat mid-prefix "1.0"))
+         (mid-noexp-inf (cat mid-prefix "2.0"))
+         (one-309z-em1 (cat "1" (rep "0" 309) "e-1"))
+         (two-309z-em1 (cat "2" (rep "0" 309) "e-1"))
+         (mid-em1-ok (cat mid-prefix "10e-1"))
+         (mid-em1-inf (cat mid-prefix "20e-1"))
+         (big-noexp-inf (cat (rep "9" 310) ".0")))
+    (and
+      ;; Valid ints and floats (including fractional uppercase 'E' and e307 boundary)
+      (fx= (lex-num-str "0") 1)
+      (fx= (lex-num-str "-0") 2)
+      (fx= (lex-num-str "42") 2)
+      (fx= (lex-num-str "-42") 3)
+      (fx= (lex-num-str "0.5") 3)
+      (fx= (lex-num-str "-0.5") 4)
+      (fx= (lex-num-str "0.5E1") 5)
+      (fx= (lex-num-str "0.5E+1") 6)
+      (fx= (lex-num-str "0.5E-1") 6)
+      (fx= (lex-num-str "1.23e4") 6)
+      (fx= (lex-num-str "1e+2") 4)
+      (fx= (lex-num-str "1e-2") 4)
+      (fx= (lex-num-str "1E+0") 4)
+      (fx= (lex-num-str "1E-0") 4)
+      (fx= (lex-num-str "1e+5") 4)
+      (fx= (lex-num-str "1E-5") 4)
+      (fx= (lex-num-str "9.9e307") 7)
+      (fx= (lex-num-str "-9.9e307") 8)
+      ;; Negative large exponents underflow to finite 0.0; positive large exponents fail (-5)
+      (fx= (lex-num-str "1e-400") 6)
+      (fx= (lex-num-str "-1e-400") 7)
+      (fx= (lex-num-str "1.5e-400") 8)
+      (fx= (lex-num-str "1E-999999999999") 15)
+      (fx= (lex-num-str "0e400") 5)
+      (fx= (lex-num-str "0.001e310") 9)
+      (fx= (lex-num-str "0.00000000001e319") 17)
+      (fx= (lex-num-str "0.0017976931348623157e311") 25)
+      (fx= (lex-num-str "1.7976931348623157e308") 22)
+      (fx= (lex-num-str "1.7976931348623158e308") 22)
+      (fx= (lex-num-str "123456789012345678901234567890") 30)
+      (fx= (lex-num-str "123 ") 3)
+      ;; Exact 309-digit midpoint - 1 and 310-digit e-1 boundary (313 bytes)
+      (fx= (lex-num-str mid-dot-ok) (len mid-dot-ok))
+      (fx= (lex-num-str mid-int-ok) (len mid-int-ok))
+      (fx= (lex-num-str mid-noexp-ok) (len mid-noexp-ok))
+      (fx= (lex-num-str one-309z-em1) 313)
+      (fx= (lex-num-str mid-em1-ok) 313)
+      ;; Invalid numbers and bad exponent suffixes (both positive and negative exponents)
+      (fx= (lex-num-str "01") -5)
+      (fx= (lex-num-str "-01") -5)
+      (fx= (lex-num-str "00") -5)
+      (fx= (lex-num-str "1.") -5)
+      (fx= (lex-num-str ".5") -5)
+      (fx= (lex-num-str "1e") -5)
+      (fx= (lex-num-str "1e+") -5)
+      (fx= (lex-num-str "1e-") -5)
+      (fx= (lex-num-str "1E+") -5)
+      (fx= (lex-num-str "1E-") -5)
+      (fx= (lex-num-str "123a") -5)
+      (fx= (lex-num-str "1e5a") -5)
+      (fx= (lex-num-str "1e5_") -5)
+      (fx= (lex-num-str "1e5.") -5)
+      (fx= (lex-num-str "1e-5a") -5)
+      (fx= (lex-num-str "1e-5_") -5)
+      (fx= (lex-num-str "1e-5.") -5)
+      (fx= (lex-num-str "1E-5a") -5)
+      (fx= (lex-num-str "1E-5.") -5)
+      (fx= (lex-num-str "1.2e5a") -5)
+      (fx= (lex-num-str "1.2e5.") -5)
+      (fx= (lex-num-str "1.2e-5a") -5)
+      (fx= (lex-num-str "1.2e-5.") -5)
+      (fx= (lex-num-str "0x1F") -5)
+      (fx= (lex-num-str "1.5.6") -5)
+      (fx= (lex-num-str "-") -5)
+      (fx= (lex-num-str "1_0") -5)
+      (fx= (lex-num-str "0.5E400") -5)
+      (fx= (lex-num-str "9.9e308") -5)
+      (fx= (lex-num-str "0.001e312") -5)
+      (fx= (lex-num-str "0.0017976931348623159e311") -5)
+      (fx= (lex-num-str "1.7976931348623158999e308") -5)
+      (fx= (lex-num-str "-1.7976931348623158999e308") -5)
+      (fx= (lex-num-str "1.7976931348623159e308") -5)
+      ;; Exact 309-digit midpoint and >309-digit floats (all round to Infinity -> -5)
+      (fx= (lex-num-str mid-dot-inf) -5)
+      (fx= (lex-num-str mid-int-inf) -5)
+      (fx= (lex-num-str mid-noexp-inf) -5)
+      (fx= (lex-num-str two-309z-em1) -5)
+      (fx= (lex-num-str mid-em1-inf) -5)
+      (fx= (lex-num-str big-noexp-inf) -5)
+      (fx= (lex-num-str "1e400") -5)
+      (fx= (lex-num-str "1e+400") -5)
+      (fx= (lex-num-str "-1e400") -5)
+      (fx= (lex-num-str "-1e+400") -5)
+      (fx= (lex-num-str "9e999999999999") -5))))
+
+;; 4. Single-line and block string lexer boundaries and rejections.
+(def- lex-str-cap ((s str) (cap i64)) -> i64
+  (let ((b (str-to-u8 s)))
+    (gc/gql-lex-string b 0 (u8-vec-len b) cap)))
+
+;; Lex block string s from offset 0 with max-string-len = cap.
+(def- lex-blk-cap ((s str) (cap i64)) -> i64
+  (let ((b (str-to-u8 s)))
+    (gc/gql-lex-block-string b 0 (u8-vec-len b) cap)))
+
+;; Verify single-line and block string escapes, surrogates, triple-quote checks, and length caps.
+(def- test-strings () -> bool
+  (let ((raw-lf (bytes-to-u8 (list 34 97 10 98 34)))
+        (raw-cr (bytes-to-u8 (list 34 97 13 98 34)))
+        (raw-tab (bytes-to-u8 (list 34 97 9 98 34)))
+        (raw-nul (bytes-to-u8 (list 34 97 0 98 34)))
+        (raw-bad (bytes-to-u8 (list 34 237 160 128 34)))
+        (blk-utf8 (bytes-to-u8 (list 34 34 34 240 159 152 128 10 92 34 34 34 34 34 34)))
+        (blk-bad (bytes-to-u8 (list 34 34 34 0 34 34 34)))
+        (blk-sur (bytes-to-u8 (list 34 34 34 237 160 128 34 34 34))))
+    (and
+      ;; Valid single-line strings (including empty "" followed by non-quote bytes)
+      (fx= (lex-str-cap "\"\"" 0) 2)
+      (fx= (lex-str-cap "\"\" " 0) 2)
+      (fx= (lex-str-cap "\"\"}" 64) 2)
+      (fx= (lex-str-cap "\"hello\"" 5) 7)
+      (fx= (lex-str-cap "\"hello\"" 4) -13)
+      (fx= (lex-str-cap "\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\"" 64) 27)
+      (fx= (lex-str-cap "\"\\u0041\"" 64) 8)
+      (fx= (lex-str-cap "\"\\u0061\\u00ff\"" 64) 14)
+      (fx= (lex-str-cap "\"\\u0000\"" 64) 8)
+      (fx= (lex-str-cap "\"\\uD7FF\\uE000\"" 64) 14)
+      (fx= (lex-str-cap "\"\\u{0}\\u{1f600}\\u{10ffff}\"" 64) 26)
+      (fx= (gc/gql-lex-string raw-tab 0 5 10) 5)
+      ;; Rejected single-line strings
+      (fx= (lex-str-cap "\"\"\"x\"\"\"" 64) -4)
+      (fx= (lex-str-cap "\"unterminated" 64) -6)
+      (fx= (lex-str-cap "\"\\\"" 64) -6)
+      (fx= (gc/gql-lex-string raw-lf 0 5 64) -6)
+      (fx= (gc/gql-lex-string raw-cr 0 5 64) -6)
+      (fx= (gc/gql-lex-string raw-nul 0 5 64) -2)
+      (fx= (gc/gql-lex-string raw-bad 0 5 64) -2)
+      (fx= (lex-str-cap "\"\\x\"" 64) -6)
+      (fx= (lex-str-cap "\"\\'\"" 64) -6)
+      (fx= (lex-str-cap "\"\\u123\"" 64) -6)
+      (fx= (lex-str-cap "\"\\u00GG\"" 64) -6)
+      ;; Surrogates in \uXXXX and \u{...} strictly rejected (upper & lower hex)
+      (fx= (lex-str-cap "\"\\uD800\"" 64) -6)
+      (fx= (lex-str-cap "\"\\ud800\"" 64) -6)
+      (fx= (lex-str-cap "\"\\uDBFF\"" 64) -6)
+      (fx= (lex-str-cap "\"\\uDC00\"" 64) -6)
+      (fx= (lex-str-cap "\"\\uDFFF\"" 64) -6)
+      (fx= (lex-str-cap "\"\\uD83D\\uDE00\"" 64) -6)
+      (fx= (lex-str-cap "\"\\u{D800}\"" 64) -6)
+      (fx= (lex-str-cap "\"\\u{d800}\"" 64) -6)
+      (fx= (lex-str-cap "\"\\u{10ffff}\"" 64) 12)
+      (fx= (lex-str-cap "\"\\u{10ffff0}\"" 64) -6)
+      (fx= (lex-str-cap "\"\\u{110000}\"" 64) -6)
+      (fx= (lex-str-cap "\"\\u{}\"" 64) -6)
+      (fx= (lex-str-cap "\"\\u{00000000110000}\"" 64) -6)
+      ;; Overflow-clamped huge hex in \u{...} (must not wrap i64 into 0..10FFFF)
+      (fx= (lex-str-cap "\"\\u{1000000000000041}\"" 64) -6)
+      (fx= (lex-str-cap "\"\\u{10000000000000041}\"" 64) -6)
+      (fx= (lex-str-cap "\"\\u{10000000000000000}\"" 64) -6)
+      (fx= (lex-str-cap "\"\\u0041\\x\"" 3) -13)
+      (fx= (lex-str-cap "\"\\u{41\"" 64) -6)
+      (fx= (lex-str-cap "\"abc\"" -1) -1)
+      ;; Block strings (including 3rd-quote checks and \""" cap boundary before EOF/close)
+      (fx= (lex-blk-cap "\"\"\"\"\"\"" 0) 6)
+      (fx= (lex-blk-cap "\"\"\"hello\n\"world\" \"\"\"" 64) 20)
+      (fx= (lex-blk-cap "\"\"\"hello\n\"world\"\"\"\"" 64) 18)
+      (fx= (lex-blk-cap "\"\"\"a\"\"b\"\"\"" 64) 10)
+      (fx= (lex-blk-cap "\"\"\"a\\\"\"\"b\"\"\"" 6) 12)
+      (fx= (lex-blk-cap "\"\"\"a\\\"\"\"b\"\"\"" 5) -13)
+      (fx= (lex-blk-cap "\"\"\"\\\"\"\"\"\"\"" 4) 10)
+      (fx= (lex-blk-cap "\"\"\"\\\"\"\"\"\"\"" 3) -13)
+      (fx= (lex-blk-cap "\"\"\"\\\"\"\"" 3) -13)
+      (fx= (lex-blk-cap "\"\"\"\\\"\"\"" 4) -6)
+      (fx= (gc/gql-lex-block-string blk-utf8 0 (u8-vec-len blk-utf8) 64) 15)
+      (fx= (gc/gql-lex-block-string blk-bad 0 (u8-vec-len blk-bad) 64) -2)
+      (fx= (gc/gql-lex-block-string blk-sur 0 (u8-vec-len blk-sur) 64) -2)
+      (fx= (lex-blk-cap "\"\"\"abc" 64) -6)
+      (fx= (lex-blk-cap "\"\"\"\"\"a" 64) -6)
+      (fx= (lex-blk-cap "\"\"\"\"a\"" 64) -6)
+      (fx= (lex-blk-cap "\"\"\"a\"\"" 64) -6)
+      (fx= (lex-blk-cap "\"\"\"\"" 64) -6)
+      (fx= (lex-blk-cap "\"\"\"\"\"" 64) -6)
+      (fx= (lex-blk-cap "\"\"\"\\\"\"\"" 64) -6)
+      (fx= (lex-blk-cap "\"\"a\"\"\"" 64) -4)
+      (fx= (lex-blk-cap "\"hi\"" 64) -4))))
+
+;; 5. Structural validator, DoS limits, metadata & zero-alloc reuse.
+(def- check-short-meta-loop ((n i64) (buf u8-vec)) -> bool
+  (if (fx>= n 16)
+    t
+    (let* (((m0 !i64-vec) (gc/gql-validate-doc-into buf 0 (u8-vec-len buf) t
+                                                   8 100 10 10 64 64
+                                                   (i64-vec-make n 777)))
+           (cleared-n (if (fx< n 8) n 8))
+           (ok (and (fx= (i64-vec-len m0) n)
+                    (fx= (gc/gql-meta-rc m0) -1)
+                    (i64-all-eq? m0 0 cleared-n -1))))
+      (and ok (check-short-meta-loop (fx+ n 1) buf)))))
+
+;; Validate string s with max-aliases = cap and generous token/depth/string limits.
+(def- val-alias-cap ((s str) (cap i64)) -> i64
+  (let ((b (str-to-u8 s)))
+    (gc/gql-validate-doc b 0 (u8-vec-len b) 16 100000 10 cap 64 64)))
+
+;; Regression checks for 2000-alias bypass shapes, description SDL, number errors,
+;; block-string metadata accumulation, and non-zero starting pos.
+(def- test-alias-and-meta-regressions () -> bool
+  (let* ((bomb (cat "{ " (rep "a: b " 2000) "}"))
+         (mid-prefix "17976931348623158079372897140530341507993413271003782693617377898044496829276475094664901797758720709633028641669288791094655554785194040263065748867150582068190890200070838367627385484581771153176447573027006985557136695962284291481986083493647529271907416844436551070434271155969950809304288017790417449779")
+         (desc-sdl "\"d\" type T { a: Int }")
+         (bdesc-sdl "\"\"\"d\"\"\" type T { a: Int }")
+         (enum-kw-sdl "enum scalar type T { a: Int }")
+         (nested-sdl "type T { { a: b } }")
+         (sliced (str-to-u8 "xx{ a }yy"))
+         (sliced-bom (bytes-to-u8 (list 120 120 239 187 191 123 32 97 32 125 121)))
+         (ws-bom (bytes-to-u8 (list 32 239 187 191 123 32 97 32 125)))
+         (mid-bom (bytes-to-u8 (list 123 239 187 191 97 32 125)))
+         (blk-only (str-to-u8 "{ a(x: \"\"\"hello\"\"\") }"))
+         (blk-then-short (str-to-u8 "{ a(x: \"\"\"hello_blk\"\"\", y: \"hi\") }"))
+         (str-then-short (str-to-u8 "{ a(x: \"abcdef\", y: \"z\") }"))
+         ((m-slice !i64-vec) (gc/gql-validate-doc-into sliced 2 7 t 8 100 10 10 64 64
+                                                       (gc/gql-meta-new 8)))
+         (slice-ok (and (fx= (i64-vec-ref m-slice 0) 5)
+                        (fx= (i64-vec-ref m-slice 1) 3)
+                        (fx= (i64-vec-ref m-slice 7) 0)))
+         ((m-sbom !i64-vec) (gc/gql-validate-doc-into sliced-bom 2 10 t 8 100 10 10 64 64 m-slice))
+         (sbom-ok (and (fx= (i64-vec-ref m-sbom 0) 8)
+                       (fx= (i64-vec-ref m-sbom 7) 1)))
+         ((m-wbom !i64-vec) (gc/gql-validate-doc-into ws-bom 0 (u8-vec-len ws-bom) t 8 100 10 10 64 64 m-sbom))
+         (wbom-ok (and (fx= (i64-vec-ref m-wbom 0) (u8-vec-len ws-bom))
+                       (fx= (i64-vec-ref m-wbom 7) 0)))
+         ((m-mbom !i64-vec) (gc/gql-validate-doc-into mid-bom 0 (u8-vec-len mid-bom) t 8 100 10 10 64 64 m-wbom))
+         (mbom-ok (and (fx= (i64-vec-ref m-mbom 0) (u8-vec-len mid-bom))
+                       (fx= (i64-vec-ref m-mbom 7) 0)))
+         ((m-blk1 !i64-vec) (gc/gql-validate-doc-into blk-only 0 (u8-vec-len blk-only) t 8 100 10 10 64 64 m-mbom))
+         (blk1-ok (fx= (i64-vec-ref m-blk1 6) 5))
+         ((m-blk2 !i64-vec) (gc/gql-validate-doc-into blk-then-short 0 (u8-vec-len blk-then-short) t 8 100 10 10 64 64 m-blk1))
+         (blk2-ok (fx= (i64-vec-ref m-blk2 6) 9))
+         ((m-str2 !i64-vec) (gc/gql-validate-doc-into str-then-short 0 (u8-vec-len str-then-short) t 8 100 10 10 64 64 m-blk2))
+         (str2-ok (fx= (i64-vec-ref m-str2 6) 6)))
+    (and
+      slice-ok sbom-ok wbom-ok mbom-ok blk1-ok blk2-ok str2-ok
+      ;; Non-zero starting pos returns (end - pos), not end
+      (fx= (gc/gql-validate-doc sliced 2 7 8 100 10 10 64 64) 5)
+      (fx= (gc/gql-validate-doc sliced-bom 2 10 8 100 10 10 64 64) 8)
+      ;; Type keyword as name after query, mutation, subscription, fragment, scalar, union, directive (cap 5 -> -11)
+      (fx= (val-alias-cap (cat "query type " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "mutation input " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "subscription enum " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "fragment type on T " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "fragment F on type " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "scalar type " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "union type = A " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "directive type " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "directive @type on type " bomb) 5) -11)
+      ;; Type keyword after '=' in union definition (cap 5 -> -11)
+      (fx= (val-alias-cap (cat "union U = type " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "union U = enum " bomb) 5) -11)
+      ;; SDL type followed by mutation, subscription, scalar, union, directive, extend (braced and braceless; cap 5 -> -11)
+      (fx= (val-alias-cap (cat "type T { a: Int } mutation M " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "type T { a: Int } mutation type " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "type T mutation M " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "type T { a: Int } subscription S " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "type T { a: Int } subscription type " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "type T subscription S " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "type T { a: Int } scalar X " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "type T { a: Int } scalar X query Q " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "type T scalar X " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "type T union U = A " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "type T directive @d on FIELD " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "type T extend " bomb) 5) -11)
+      (fx= (val-alias-cap (cat "schema query " bomb) 5) -11)
+      ;; Description strings before/within SDL definitions with max-aliases = 0 must succeed
+      (fx= (val-alias-cap desc-sdl 0) (len desc-sdl))
+      (fx= (val-alias-cap bdesc-sdl 0) (len bdesc-sdl))
+      (fx= (val-alias-cap "type T \"d\" { a: Int }" 0) 21)
+      (fx= (val-alias-cap enum-kw-sdl 0) (len enum-kw-sdl))
+      (fx= (val-alias-cap nested-sdl 0) (len nested-sdl))
+      ;; Document-level number & braced-escape checks returning exact error codes
+      (fx= (val-str "{a(x: 1e-400)}") 14)
+      (fx= (val-str "{a(x: 1e+400)}") -5)
+      (fx= (val-str "{a(x: 0.001e310)}") 17)
+      (fx= (val-str "{a(x: 0.5E1)}") 13)
+      (fx= (val-str "{a(x: 9.9e307)}") 15)
+      (fx= (val-str "{a(x: 9.9e308)}") -5)
+      (fx= (val-str "{a(x: 1e5a)}") -5)
+      (fx= (val-str "{a(x: 1e5.)}") -5)
+      (fx= (val-str "{a(x: 1e-5a)}") -5)
+      (fx= (val-str "{a(x: 1e-5.)}") -5)
+      (fx= (val-str (cat "{a(x: 1" (rep "0" 309) "e-1)}")) 321)
+      (fx= (val-str (cat "{a(x: 2" (rep "0" 309) "e-1)}")) -5)
+      (fx= (val-str (cat "{a(x: " mid-prefix "1e0)}")) 319)
+      (fx= (val-str (cat "{a(x: " mid-prefix "2e0)}")) -5)
+      (fx= (val-str (cat "{a(x: " (rep "9" 310) ".0)}")) -5)
+      (fx= (val-str "{a(x: \"\\u{10000000000000041}\")}") -6)
+      (fx= (val-str "{a(x: \"\\u{10000000000000000}\")}") -6))))
+
+;; Append `a<i><mid>` for i in [k..n) into sb in one self-tail-recursive loop.
+(def- gen-aliases-mid-sb ((k i64) (n i64) (mid str) (sb !strbuf)) -> str
+  (if (fx>= k n)
+    (strbuf-to-str sb)
+    (gen-aliases-mid-sb (fx+ k 1) n mid
+      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "a") (str k)) mid))))
+
+;; Append `a<i>: b ` for i in [k..n) into sb in one self-tail-recursive loop.
+(def- gen-aliases-sb ((k i64) (n i64) (sb !strbuf)) -> str
+  (gen-aliases-mid-sb k n ": b " sb))
+
+;; Append `query Q<i>($v: Int!) { a<i>: b } ` for i in [k..n) into sb.
+(def- gen-bang-queries-sb ((k i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= k n)
+    (strbuf-to-str sb)
+    (let ((ks (str k)))
+      (gen-bang-queries-sb (fx+ k 1) n
+        (strbuf-push-str!
+          (strbuf-push-str!
+            (strbuf-push-str! (strbuf-push-str! sb "query Q") ks)
+            "($v: Int!) { a")
+          (cat ks ": b } "))))))
+
+;; Prepend a 3-byte UTF-8 BOM to ASCII query string s as a fresh u8-vec.
+(def- str-with-bom-u8-loop ((s str) (i i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx< i 0)
+    dst
+    (str-with-bom-u8-loop s (fx- i 1) (u8-vec-set dst (fx+ i 3) (byte s i)))))
+
+;; Build a UTF-8 BOM-prefixed byte buffer from string s.
+(def- str-with-bom-u8 ((s str)) -> u8-vec
+  (let* ((n (len s))
+         ((d0 !u8-vec) (u8-vec-make (fx+ n 3) 0))
+         ((d1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set d0 0 239) 1 187) 2 191)))
+    (str-with-bom-u8-loop s (fx- n 1) d1)))
+
+;; Check all 8 metadata slots of buf against exact expected counts.
+(def- check-meta8 ((buf &u8-vec) (toks i64) (mdepth i64) (dirs i64) (aliases i64)
+                   (mname i64) (mstr i64) (bom i64)) -> bool
+  (let* ((n (u8-vec-len buf))
+         ((m !i64-vec) (gc/gql-validate-doc-into buf 0 n t 16 1000 100 100 128 256
+                                                 (gc/gql-meta-new 16))))
+    (and (fx= (i64-vec-ref m 0) n)
+         (fx= (i64-vec-ref m 1) toks)
+         (fx= (i64-vec-ref m 2) mdepth)
+         (fx= (i64-vec-ref m 3) dirs)
+         (fx= (i64-vec-ref m 4) aliases)
+         (fx= (i64-vec-ref m 5) mname)
+         (fx= (i64-vec-ref m 6) mstr)
+         (fx= (i64-vec-ref m 7) bom))))
+
+;; Verify depth, directive, alias, longest-name, longest-string, and BOM slots survive s.
+(def- check-preserved-bom ((s str) (mdepth i64) (dirs i64) (aliases i64)
+                           (mname i64) (mstr i64)) -> bool
+  (let* ((buf (str-with-bom-u8 s))
+         (n (u8-vec-len buf))
+         ((m !i64-vec) (gc/gql-validate-doc-into buf 0 n t 16 1000 100 100 128 256
+                                                 (gc/gql-meta-new 16))))
+    (and (fx= (i64-vec-ref m 0) n)
+         (fx= (i64-vec-ref m 2) mdepth)
+         (fx= (i64-vec-ref m 3) dirs)
+         (fx= (i64-vec-ref m 4) aliases)
+         (fx= (i64-vec-ref m 5) mname)
+         (fx= (i64-vec-ref m 6) mstr)
+         (fx= (i64-vec-ref m 7) 1))))
+
+;; Verify punctuator/spread alias accumulation, non-top-level SDL keyword isolation,
+;; repeatable directive SDL transitions, and metadata slot preservation across punctuators.
+(def- test-punct-alias-and-meta-preservation () -> bool
+  (let* ((a2000 (gen-aliases-sb 0 2000 (strbuf-new 20480)))
+         (spread-bomb (cat "{ " (gen-aliases-mid-sb 0 2000 ": b ...F " (strbuf-new 32768))
+                           "} fragment F on T { x }"))
+         (var-bomb (cat "{ " (gen-aliases-mid-sb 0 2000 ": b(x: $v) " (strbuf-new 36864)) "}"))
+         (qvar-bomb (cat "query Q($v: Int) { "
+                         (gen-aliases-mid-sb 0 2000 ": b(x: $v) " (strbuf-new 36864)) "}"))
+         (bang-one (cat "query Q($v: Int!) { " a2000 "}"))
+         (bang-interleaved (gen-bang-queries-sb 0 2000 (strbuf-new 69632)))
+         (bang-sdl-interleaved (rep "{ a: b } type T { x: Int! } " 2000))
+         (eq-union-bomb (rep "{ a: b c: d } union U = A " 1000))
+         (eq-var-bomb (rep "query Q($v: Int = 1) { a: b } " 2000))
+         (amp-impl-bomb (rep "{ a: b c: d } type T implements A & B { x: Int } " 1000))
+         (pipe-union-bomb (rep "{ a: b c: d } union U = A | B " 1000))
+         (pfx "{ a1: long_field_ident(s: \"long_string\", arr: [1]) @d1 @d2 a2: b } "))
+    (and
+      ;; Spread `...`, variable `$`, and non-null `!` must preserve running alias count
+      (fx= (val-alias-cap spread-bomb 5) -11)
+      (fx= (val-alias-cap spread-bomb 1999) -11)
+      (fx= (val-alias-cap spread-bomb 2000) (len spread-bomb))
+      (fx= (val-alias-cap var-bomb 5) -11)
+      (fx= (val-alias-cap qvar-bomb 5) -11)
+      (fx= (val-alias-cap qvar-bomb 1999) -11)
+      (fx= (val-alias-cap qvar-bomb 2000) (len qvar-bomb))
+      (fx= (val-alias-cap bang-one 5) -11)
+      (fx= (val-alias-cap bang-interleaved 5) -11)
+      (fx= (val-alias-cap bang-interleaved 1999) -11)
+      (fx= (val-alias-cap bang-interleaved 2000) (len bang-interleaved))
+      (fx= (val-alias-cap bang-sdl-interleaved 5) -11)
+      ;; `=`, `&`, and `|` must preserve running alias count across definitions
+      (fx= (val-alias-cap eq-union-bomb 5) -11)
+      (fx= (val-alias-cap eq-union-bomb 1999) -11)
+      (fx= (val-alias-cap eq-union-bomb 2000) (len eq-union-bomb))
+      (fx= (val-alias-cap eq-var-bomb 5) -11)
+      (fx= (val-alias-cap amp-impl-bomb 5) -11)
+      (fx= (val-alias-cap amp-impl-bomb 1999) -11)
+      (fx= (val-alias-cap amp-impl-bomb 2000) (len amp-impl-bomb))
+      (fx= (val-alias-cap pipe-union-bomb 5) -11)
+      (fx= (val-alias-cap pipe-union-bomb 1999) -11)
+      (fx= (val-alias-cap pipe-union-bomb 2000) (len pipe-union-bomb))
+      ;; SDL keywords inside variable defs or directive args (depth > 0) must not flip sdl-mode
+      (fx= (val-alias-cap (cat "query Q($type: Int) { " a2000 "}") 5) -11)
+      (fx= (val-alias-cap (cat "query Q @d(input: 1) { " a2000 "}") 5) -11)
+      (fx= (val-alias-cap (cat "query Q($schema: Int) @d(enum: [interface]) { " a2000 "}") 5) -11)
+      ;; Non-keyword top-level identifiers (`repeatable`, location names) must not set expect-name
+      (fx= (val-alias-cap "directive @d repeatable on FIELD schema { query: Q }" 0) 52)
+      (fx= (val-alias-cap "directive @d repeatable on FIELD type T { a: Int }" 0) 50)
+      ;; Exact depth and zero-string initial metadata checks (`{ on @null }`, `{a}`, `0`)
+      (fx= (val-str "{ on @null }") 12)
+      (check-meta8 (str-to-u8 "{ on @null }") 5 1 1 0 4 0 0)
+      (check-meta8 (str-to-u8 "{ a: very_long_name(s: \"hello_str\") @d }") 12 2 1 1 14 9 0)
+      (check-meta8 (str-to-u8 "{a}") 3 1 0 0 1 0 0)
+      (check-meta8 (str-to-u8 "0") 1 0 0 0 0 0 0)
+      ;; Directive count, longest name, longest string, depth, aliases, and BOM survive `=`, `&`, `|`, `...F`, `$`, `!`
+      (check-preserved-bom (cat pfx "union U = A") 3 2 2 16 11)
+      (check-preserved-bom (cat pfx "type T implements A & B { x: I }") 3 2 2 16 11)
+      (check-preserved-bom (cat pfx "extend interface T implements A & B") 3 2 2 16 11)
+      (check-preserved-bom (cat pfx "union U = A | B") 3 2 2 16 11)
+      (check-preserved-bom (cat "fragment F on T { x } "
+                                "{ a1: long_field_ident(s: \"long_string\", arr: [1]) @d1 @d2 a2: b ...F }")
+                           3 2 2 16 11)
+      (check-preserved-bom "{ a1: long_field_ident(s: \"long_string\", arr: [1]) @d1 @d2 a2: b(x: $v) }"
+                           3 2 2 16 11)
+      (check-preserved-bom (cat pfx "query Q($v: I!) { x }") 3 2 2 16 11))))
+
+;; Verify keyword-named aliases, 2000-alias nested selection bombs, cap-0 valid constructs,
+;; number token counts, sibling max-depth retention, and block-string cap boundaries.
+(def- test-nested-alias-and-token-depth () -> bool
+  (let* ((a2000 (gen-aliases-sb 0 2000 (strbuf-new 20480)))
+         (num-doc (str-to-u8 "{ a(x: 42, y: -3.5e1) }"))
+         (num-only (str-to-u8 "42"))
+         (num-cap (str-to-u8 "{ a(x: 42) }"))
+         (nums3 (str-to-u8 "1 2 3"))
+         (sib-depth (str-to-u8 "{ f(x: [1]) { a: b } }"))
+         ((m-num !i64-vec) (gc/gql-validate-doc-into num-doc 0 (u8-vec-len num-doc) t
+                                                     8 100 10 10 64 64 (gc/gql-meta-new 8)))
+         (num-meta-ok (and (fx= (i64-vec-ref m-num 0) 23)
+                           (fx= (i64-vec-ref m-num 1) 11)
+                           (fx= (i64-vec-ref m-num 2) 2)
+                           (fx= (i64-vec-ref m-num 4) 0)))
+         ((m-n1 !i64-vec) (gc/gql-validate-doc-into num-only 0 2 t 8 100 10 10 64 64 m-num))
+         (n1-ok (and (fx= (i64-vec-ref m-n1 0) 2) (fx= (i64-vec-ref m-n1 1) 1)))
+         ((m-sib !i64-vec) (gc/gql-validate-doc-into sib-depth 0 (u8-vec-len sib-depth) t
+                                                     8 100 10 10 64 64 m-n1))
+         (sib-ok (and (fx= (i64-vec-ref m-sib 0) 22)
+                      (fx= (i64-vec-ref m-sib 1) 15)
+                      (fx= (i64-vec-ref m-sib 2) 3)
+                      (fx= (i64-vec-ref m-sib 4) 1))))
+    (and
+      num-meta-ok n1-ok sib-ok
+      ;; Numbers counted toward max-tokens
+      (fx= (gc/gql-validate-doc num-cap 0 12 8 8 10 10 64 64) 12)
+      (fx= (gc/gql-validate-doc num-cap 0 12 8 7 10 10 64 64) -9)
+      (fx= (gc/gql-validate-doc nums3 0 5 8 3 10 10 64 64) 5)
+      (fx= (gc/gql-validate-doc nums3 0 5 8 2 10 10 64 64) -9)
+      ;; Exact max depth of `{ f(x: [1]) { a: b } }` is 3 (passes at 3, fails -8 at 2)
+      (fx= (gc/gql-validate-doc sib-depth 0 22 3 100 10 10 64 64) 22)
+      (fx= (gc/gql-validate-doc sib-depth 0 22 2 100 10 10 64 64) -8)
+      ;; Keyword-named aliases inside selection sets with max-aliases = 0 -> -11
+      (fx= (val-alias-cap "query type { type: f }" 0) -11)
+      (fx= (val-alias-cap "query type { type: f }" 1) 22)
+      (fx= (val-alias-cap "{ type: f }" 0) -11)
+      (fx= (val-alias-cap "{ query: f }" 0) -11)
+      (fx= (val-alias-cap "{ schema: f }" 0) -11)
+      (fx= (val-alias-cap "{ extend: f }" 0) -11)
+      (fx= (val-alias-cap "{ implements: f }" 0) -11)
+      (fx= (val-alias-cap "{ on: f }" 0) -11)
+      ;; 2,000 aliases inside nested selections with max-aliases = 5 -> -11
+      (fx= (val-alias-cap (cat "{ c { " a2000 "} }") 5) -11)
+      (fx= (val-alias-cap (cat "{ c(x: 1) { " a2000 "} }") 5) -11)
+      (fx= (val-alias-cap (cat "{ c(x: [1]) { " a2000 "} }") 5) -11)
+      (fx= (val-alias-cap (cat "{ c(x: {k: 1}) { " a2000 "} }") 5) -11)
+      (fx= (val-alias-cap (cat "{ ... { " a2000 "} }") 5) -11)
+      (fx= (val-alias-cap (cat "{ ... on T { " a2000 "} }") 5) -11)
+      (fx= (val-alias-cap (cat "directive @d repeatable on FIELD { " a2000 "}") 5) -11)
+      ;; Valid cap-0 constructs (`extend type`, variable default input object, top-level dir input object)
+      (fx= (val-alias-cap "extend type T { a: Int }" 0) 24)
+      (fx= (val-alias-cap "extend schema { query: Q }" 0) 26)
+      (fx= (val-alias-cap "extend interface I { a: Int }" 0) 29)
+      (fx= (val-alias-cap "extend enum E { A }" 0) 19)
+      (fx= (val-alias-cap "extend input In { a: Int }" 0) 26)
+      (fx= (val-alias-cap "query Q($a: I = {k: 1}) { a }" 0) 29)
+      (fx= (val-alias-cap "query Q @d(a: {k: 1}) { a }" 0) 27)
+      ;; Document-level empty string and block-string \""" cap boundaries
+      (fx= (val-str "{ a(x: \"\") }") 12)
+      (fx= (gc/gql-validate-doc (str-to-u8 "{ a(x: \"\"\"\\\"\"\"\"\"\") }") 0 20 8 100 10 10 64 4) 20)
+      (fx= (gc/gql-validate-doc (str-to-u8 "{ a(x: \"\"\"\\\"\"\"\"\"\") }") 0 20 8 100 10 10 64 3) -13)
+      (fx= (gc/gql-validate-doc (str-to-u8 "{ a(x: \"\"\"\\\"\"\") }") 0 17 8 100 10 10 64 3) -13))))
+
+;; Core validator checks: reusable meta buffer, bounds, empty docs, BOM, brackets, depth, tokens, directives.
+(def- test-validator-core-limits () -> bool
+  (let* ((max-fx 1152921504606846975)
+         (simple (str-to-u8 "{ a }"))
+         (bom-q (bytes-to-u8 (list 239 187 191 123 32 97 32 125)))
+         (bom-mid (bytes-to-u8 (list 123 239 187 191 97 32 125)))
+         (bom-only (bytes-to-u8 (list 239 187 191)))
+         (d8 (str-to-u8 (cat (rep "{ " 8) "a" (rep " }" 8))))
+         (d9 (str-to-u8 (cat (rep "{ " 9) "a" (rep " }" 9))))
+         (d128 (str-to-u8 (cat (rep "{ " 128) "a" (rep " }" 128))))
+         (d129 (str-to-u8 (cat (rep "{ " 129) "a" (rep " }" 129))))
+         (dir5 (str-to-u8 (cat "{ a " (rep "@d " 5) "}")))
+         (dir6 (str-to-u8 (cat "{ a " (rep "@d " 6) "}")))
+         (sdl-dir-brace (str-to-u8 "directive @d on FIELD { a1: x a2: y }"))
+         (spread (str-to-u8 "{ ... F }"))
+         (rich (bytes-to-u8 (list 239 187 191 123 32 97 58 32 102 111 111 32 64 100 32 123 32 34 104 105 34 32 125 32 125)))
+         ((m-rich !i64-vec) (gc/gql-validate-doc-into rich 0 (u8-vec-len rich) t
+                                                     8 100 10 10 64 64
+                                                     (gc/gql-meta-new 8)))
+         (rich-ok (and (fx= (gc/gql-meta-len 8) 16)
+                       (fx= (gc/gql-meta-len 0) 0)
+                       (fx= (gc/gql-meta-len 4097) 0)
+                       (fx= (i64-vec-ref m-rich 0) (u8-vec-len rich))
+                       (fx= (i64-vec-ref m-rich 1) 10)
+                       (fx= (i64-vec-ref m-rich 2) 2)
+                       (fx= (i64-vec-ref m-rich 3) 1)
+                       (fx= (i64-vec-ref m-rich 4) 1)
+                       (fx= (i64-vec-ref m-rich 5) 3)
+                       (fx= (i64-vec-ref m-rich 6) 2)
+                       (fx= (i64-vec-ref m-rich 7) 1)))
+         ((m-re1 !i64-vec) (gc/gql-validate-doc-into simple 0 5 t 8 100 10 10 64 64 m-rich))
+         (re1-ok (and (fx= (gc/gql-meta-rc m-re1) 5) (fx= (i64-vec-ref m-re1 7) 0)))
+         ((m-re2 !i64-vec) (gc/gql-validate-doc-into (str-to-u8 "{ a )") 0 5 t 8 100 10 10 64 64 m-re1))
+         (re2-ok (and (fx= (gc/gql-meta-rc m-re2) -7) (i64-all-eq? m-re2 1 8 -1)))
+         ((m-re3 !i64-vec) (gc/gql-validate-doc-into simple 0 5 t 8 100 10 10 64 64 m-re2))
+         (re3-ok (and (fx= (gc/gql-meta-rc m-re3) 5) (fx= (i64-vec-ref m-re3 1) 3))))
+    (and
+      rich-ok re1-ok re2-ok re3-ok
+      (check-short-meta-loop 0 simple)
+      ;; Bad args/bounds/caps + overflow-free bounds with max fixnum
+      (fx= (gc/gql-validate-doc simple -1 5 8 100 10 10 64 64) -1)
+      (fx= (gc/gql-validate-doc simple 4 2 8 100 10 10 64 64) -1)
+      (fx= (gc/gql-validate-doc simple 0 99 8 100 10 10 64 64) -1)
+      (fx= (gc/gql-validate-doc simple 0 max-fx 8 100 10 10 64 64) -1)
+      (fx= (gc/gql-validate-doc simple max-fx max-fx 8 100 10 10 64 64) -1)
+      (fx= (gc/gql-validate-doc simple 0 5 8 max-fx max-fx max-fx max-fx max-fx) 5)
+      (fx= (gc/gql-validate-doc simple 0 5 0 100 10 10 64 64) -1)
+      (fx= (gc/gql-validate-doc simple 0 5 4097 100 10 10 64 64) -1)
+      (fx= (gc/gql-validate-doc simple 0 5 8 0 10 10 64 64) -1)
+      (fx= (gc/gql-validate-doc simple 0 5 8 100 -1 10 64 64) -1)
+      (fx= (gc/gql-validate-doc simple 0 5 8 100 10 -1 64 64) -1)
+      (fx= (gc/gql-validate-doc simple 0 5 8 100 10 10 0 64) -1)
+      (fx= (gc/gql-validate-doc simple 0 5 8 100 10 10 64 -1) -1)
+      (fx= (gc/gql-meta-rc (gc/gql-validate-doc-into simple 0 5 t 8 100 10 10 64 64
+                                                     (i64-vec-make 15 0))) -1)
+      ;; Empty documents
+      (fx= (val-str "") -3)
+      (fx= (val-str "   \t\r\n,  ") -3)
+      (fx= (val-str "# just a comment\n") -3)
+      (fx= (val-bytes bom-only) -3)
+      ;; BOM policy (leading and mid-stream when skip-bom = t; rejected when nil)
+      (fx= (val-bytes bom-q) (u8-vec-len bom-q))
+      (fx= (val-bytes bom-mid) (u8-vec-len bom-mid))
+      (fx= (gc/gql-meta-rc (gc/gql-validate-doc-into bom-q 0 (u8-vec-len bom-q) nil
+                                                     8 100 10 10 64 64 (gc/gql-meta-new 8))) -4)
+      (fx= (gc/gql-meta-rc (gc/gql-validate-doc-into bom-mid 0 (u8-vec-len bom-mid) nil
+                                                     8 100 10 10 64 64 (gc/gql-meta-new 8))) -4)
+      ;; Mismatched / unclosed brackets, invalid tokens, and bad UTF-8 bytes
+      (fx= (val-str "{ a )") -7)
+      (fx= (val-str "{ a ]") -7)
+      (fx= (val-str "( a }") -7)
+      (fx= (val-str "[ a )") -7)
+      (fx= (val-str "{ a") -7)
+      (fx= (val-str "}") -7)
+      (fx= (val-str ")") -7)
+      (fx= (val-str "]") -7)
+      (fx= (val-str "{ ( [ } ] )") -7)
+      (fx= (val-str "{ . }") -4)
+      (fx= (val-str "{ .. }") -4)
+      (fx= (val-str "{ ? }") -4)
+      (fx= (val-str "{ ; }") -4)
+      (fx= (val-bytes (bytes-to-u8 (list 123 32 0 32 125))) -2)
+      (fx= (val-bytes (bytes-to-u8 (list 123 32 127 32 125))) -2)
+      (fx= (val-bytes (bytes-to-u8 (list 123 32 237 160 128 32 125))) -2)
+      ;; Depth bombs, token floods, and directive caps
+      (gc/gql-valid-doc? d8 0 (u8-vec-len d8) 8 1000 10 10 64 64)
+      (fx= (gc/gql-validate-doc d9 0 (u8-vec-len d9) 8 1000 10 10 64 64) -8)
+      (gc/gql-valid-doc? d128 0 (u8-vec-len d128) 128 1000 10 10 64 64)
+      (fx= (gc/gql-validate-doc d129 0 (u8-vec-len d129) 128 1000 10 10 64 64) -8)
+      (gc/gql-valid-doc? spread 0 (u8-vec-len spread) 8 4 10 10 64 64)
+      (fx= (gc/gql-validate-doc spread 0 (u8-vec-len spread) 8 3 10 10 64 64) -9)
+      (gc/gql-valid-doc? dir5 0 (u8-vec-len dir5) 8 100 5 10 64 64)
+      (fx= (gc/gql-validate-doc dir6 0 (u8-vec-len dir6) 8 100 5 10 64 64) -10)
+      (fx= (gc/gql-validate-doc dir5 0 (u8-vec-len dir5) 8 100 0 10 64 64) -10)
+      (fx= (gc/gql-validate-doc sdl-dir-brace 0 (u8-vec-len sdl-dir-brace) 8 100 0 10 64 64) -10))))
+
+;; Verify SDL vs executable alias tracking, name/string length caps, and error messages.
+(def- test-validator-limits () -> bool
+  (let* ((alias5 (str-to-u8 (cat "{ " (rep "a: b " 5) "}")))
+         (alias6 (str-to-u8 (cat "{ " (rep "a: b " 6) "}")))
+         (args-not-alias (str-to-u8 "{ x: f(a: 1, b: { c: 2, d: [{ e: 3 }] }) }"))
+         (sdl-doc (str-to-u8 "schema { query: Q } type User { id: ID! name: String! } interface N { id: ID } enum R { A B } input In { k: Int }"))
+         (sdl-then-q (str-to-u8 "scalar Date query { a: b c: d }"))
+         (sdl-scalar-brace (str-to-u8 "scalar X { a1: x a2: y }"))
+         (sdl-scalar-dir-brace (str-to-u8 "scalar X @query(a: 1) { a1: x a2: y }"))
+         (sdl-scalar-bomb (str-to-u8 (cat "scalar X { " (rep "a: x " 2000) "}")))
+         (sdl-union-brace (str-to-u8 "union U = A | B { a1: x a2: y }"))
+         (sdl-union-one (str-to-u8 "union U = A { a1: x a2: y }"))
+         (sdl-dir-brace (str-to-u8 "directive @d on FIELD { a1: x a2: y }"))
+         (sdl-dir-pipe (str-to-u8 "directive @d on FIELD | QUERY { a1: x a2: y }"))
+         (sdl-ext-scalar (str-to-u8 "extend scalar X { a1: x a2: y }"))
+         (sdl-ext-union (str-to-u8 "extend union U = A { a1: x a2: y }"))
+         (sdl-dir-query (str-to-u8 "type T @query { a: Int }"))
+         (sdl-dir-mut (str-to-u8 "type T @mutation { a: Int }"))
+         (sdl-dir-sub (str-to-u8 "type T @subscription { a: Int }"))
+         (sdl-dir-frag (str-to-u8 "type T @fragment { a: Int }"))
+         (sdl-impl-q (str-to-u8 "type T implements query { a: Int }"))
+         (sdl-impl-amp (str-to-u8 "type T implements A & fragment { a: Int }"))
+         (sdl-impl-lead (str-to-u8 "type T implements & query & mutation { a: Int }"))
+         (sdl-dir-arg-obj (str-to-u8 "type T @d(arg: { k: 1 }) { a: Int }"))
+         (sdl-union-kw-type (str-to-u8 "union U = query | mutation type T { a: Int }"))
+         (sdl-dir-kw-type (str-to-u8 "directive @d on | query type T { a: Int }"))
+         (sdl-reset-exec (str-to-u8 "type T { a: Int } { b: c d: e }"))
+         (exec-mut (str-to-u8 "mutation M { a: b c: d }"))
+         (exec-sub (str-to-u8 "subscription S { a: b c: d }"))
+         (frag-on-type (str-to-u8 "fragment F on type { a: b c: d }"))
+         (type-named-query (str-to-u8 "type query { id: ID name: String }")))
+    (and
+      (test-validator-core-limits)
+      ;; Alias bomb and SDL vs executable state tracking
+      (gc/gql-valid-doc? alias5 0 (u8-vec-len alias5) 8 100 10 5 64 64)
+      (fx= (gc/gql-validate-doc alias6 0 (u8-vec-len alias6) 8 100 10 5 64 64) -11)
+      (fx= (gc/gql-validate-doc args-not-alias 0 (u8-vec-len args-not-alias) 8 100 10 1 64 64)
+           (u8-vec-len args-not-alias))
+      (fx= (gc/gql-validate-doc args-not-alias 0 (u8-vec-len args-not-alias) 8 100 10 0 64 64) -11)
+      (fx= (gc/gql-validate-doc sdl-doc 0 (u8-vec-len sdl-doc) 8 100 10 0 64 64)
+           (u8-vec-len sdl-doc))
+      (fx= (gc/gql-validate-doc sdl-then-q 0 (u8-vec-len sdl-then-q) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc sdl-scalar-brace 0 (u8-vec-len sdl-scalar-brace) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc sdl-scalar-dir-brace 0 (u8-vec-len sdl-scalar-dir-brace) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc sdl-scalar-bomb 0 (u8-vec-len sdl-scalar-bomb) 8 10000 10 5 64 64) -11)
+      (fx= (gc/gql-validate-doc sdl-union-brace 0 (u8-vec-len sdl-union-brace) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc sdl-union-one 0 (u8-vec-len sdl-union-one) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc sdl-dir-brace 0 (u8-vec-len sdl-dir-brace) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc sdl-dir-pipe 0 (u8-vec-len sdl-dir-pipe) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc sdl-ext-scalar 0 (u8-vec-len sdl-ext-scalar) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc sdl-ext-union 0 (u8-vec-len sdl-ext-union) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc sdl-dir-query 0 (u8-vec-len sdl-dir-query) 8 100 10 0 64 64)
+           (u8-vec-len sdl-dir-query))
+      (fx= (gc/gql-validate-doc sdl-dir-mut 0 (u8-vec-len sdl-dir-mut) 8 100 10 0 64 64)
+           (u8-vec-len sdl-dir-mut))
+      (fx= (gc/gql-validate-doc sdl-dir-sub 0 (u8-vec-len sdl-dir-sub) 8 100 10 0 64 64)
+           (u8-vec-len sdl-dir-sub))
+      (fx= (gc/gql-validate-doc sdl-dir-frag 0 (u8-vec-len sdl-dir-frag) 8 100 10 0 64 64)
+           (u8-vec-len sdl-dir-frag))
+      (fx= (gc/gql-validate-doc sdl-impl-q 0 (u8-vec-len sdl-impl-q) 8 100 10 0 64 64)
+           (u8-vec-len sdl-impl-q))
+      (fx= (gc/gql-validate-doc sdl-impl-amp 0 (u8-vec-len sdl-impl-amp) 8 100 10 0 64 64)
+           (u8-vec-len sdl-impl-amp))
+      (fx= (gc/gql-validate-doc sdl-impl-lead 0 (u8-vec-len sdl-impl-lead) 8 100 10 0 64 64)
+           (u8-vec-len sdl-impl-lead))
+      (fx= (gc/gql-validate-doc sdl-dir-arg-obj 0 (u8-vec-len sdl-dir-arg-obj) 8 100 10 0 64 64)
+           (u8-vec-len sdl-dir-arg-obj))
+      (fx= (gc/gql-validate-doc sdl-union-kw-type 0 (u8-vec-len sdl-union-kw-type) 8 100 10 0 64 64)
+           (u8-vec-len sdl-union-kw-type))
+      (fx= (gc/gql-validate-doc sdl-dir-kw-type 0 (u8-vec-len sdl-dir-kw-type) 8 100 10 0 64 64)
+           (u8-vec-len sdl-dir-kw-type))
+      (fx= (gc/gql-validate-doc sdl-reset-exec 0 (u8-vec-len sdl-reset-exec) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc exec-mut 0 (u8-vec-len exec-mut) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc exec-sub 0 (u8-vec-len exec-sub) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc frag-on-type 0 (u8-vec-len frag-on-type) 8 100 10 1 64 64) -11)
+      (fx= (gc/gql-validate-doc type-named-query 0 (u8-vec-len type-named-query) 8 100 10 0 64 64)
+           (u8-vec-len type-named-query))
+      ;; Name and string length caps
+      (fx= (gc/gql-validate-doc (str-to-u8 "{ abcde }") 0 9 8 100 10 10 5 64) 9)
+      (fx= (gc/gql-validate-doc (str-to-u8 "{ abcdef }") 0 10 8 100 10 10 5 64) -12)
+      (fx= (gc/gql-validate-doc (str-to-u8 "{ f(a: \"12345\") }") 0 17 8 100 10 10 64 5) 17)
+      (fx= (gc/gql-validate-doc (str-to-u8 "{ f(a: \"123456\") }") 0 18 8 100 10 10 64 5) -13)
+      ;; Diagnostic messages, regressions, and nested-alias / token-depth checks
+      (test-alias-and-meta-regressions)
+      (test-nested-alias-and-token-depth)
+      (test-punct-alias-and-meta-preservation)
+      (test-err-msgs -14))))
+
+;; Check that every error code from rc..1 produces a non-empty `graphql: ...` diagnostic.
+(def- test-err-msgs ((rc i64)) -> bool
+  (if (fx> rc 1)
+    t
+    (let ((m (gc/gql-err-msg rc)))
+      (and (string-eq-at m 0 "graphql: ") (fx> (len m) 12) (test-err-msgs (fx+ rc 1))))))
+
+;; 6. Canonical string-literal wire-size & checked emitter.
+(def- test-string-emitter () -> bool
+  (let* ((empty (str-to-u8 ""))
+         (plain (str-to-u8 "hello"))
+         (esc (bytes-to-u8 (list 8 9 10 12 13 34 92 0 1 31 127)))
+         (want-esc "\\b\\t\\n\\f\\r\\\"\\\\\\u0000\\u0001\\u001F\\u007F")
+         (utf8 (bytes-to-u8 (list 65 195 169 226 130 172 240 159 152 128)))
+         (want-utf8-wire (bytes-to-u8 (list 34 65 195 169 226 130 172 240 159 152 128 34)))
+         (bad-sur (bytes-to-u8 (list 65 237 160 128 66)))
+         (bad-ovl (bytes-to-u8 (list 192 175)))
+         (wsz-esc (gc/gql-string-wire-size esc 0 (u8-vec-len esc)))
+         (wsz-utf8 (gc/gql-string-wire-size utf8 0 (u8-vec-len utf8)))
+         ((dst-empty !u8-vec) (gc/gql-emit-string-checked (u8-vec-make 6 170) 2 empty 0 0))
+         ((dst-plain !u8-vec) (gc/gql-emit-string-checked (u8-vec-make 11 170) 2 plain 0 5))
+         ((dst-esc !u8-vec) (gc/gql-emit-string-checked (u8-vec-make (fx+ wsz-esc 4) 170) 2 esc 0 (u8-vec-len esc)))
+         ((dst-utf8 !u8-vec) (gc/gql-emit-string-checked (u8-vec-make (fx+ wsz-utf8 2) 170) 1 utf8 0 (u8-vec-len utf8)))
+         ((dst-sub !u8-vec) (gc/gql-emit-string-checked (u8-vec-make 7 170) 1 plain 1 3))
+         ((dst-short !u8-vec) (gc/gql-emit-string-checked (u8-vec-make 6 170) 0 plain 0 5))
+         ((dst-bad !u8-vec) (gc/gql-emit-string-checked (u8-vec-make 16 170) 0 bad-sur 0 5))
+         (esc-lit (u8-to-str dst-esc 2 (fx+ 2 wsz-esc)))
+         (utf8-lit (u8-to-str dst-utf8 1 (fx+ 1 wsz-utf8))))
+    (and
+      (fx= (gc/gql-string-wire-size empty 0 0) 2)
+      (fx= (gc/gql-string-wire-size plain 0 5) 7)
+      (fx= wsz-esc (fx+ 2 (len want-esc)))
+      (fx= wsz-utf8 12)
+      (fx= (gc/gql-string-wire-size plain -1 2) -1)
+      (fx= (gc/gql-string-wire-size plain 3 4) -1)
+      (fx= (gc/gql-string-wire-size plain 0 1152921504606846975) -1)
+      (fx= (gc/gql-string-wire-size bad-sur 0 5) -2)
+      (fx= (gc/gql-string-wire-size bad-ovl 0 2) -2)
+      (fx= (gc/gql-emit-string-check 6 0 plain 0 5) -14)
+      (fx= (gc/gql-emit-string-check 7 0 plain 0 5) 7)
+      (fx= (gc/gql-emit-string-check -1 0 plain 0 5) -1)
+      (fx= (gc/gql-emit-string-check 16 0 bad-sur 0 5) -2)
+      ;; Verify emitted bytes and untouched sentinel bytes
+      (u8-eq-str? dst-empty 2 "\"\"")
+      (u8-span-eq? dst-empty 0 2 170) (u8-span-eq? dst-empty 4 6 170)
+      (u8-eq-str? dst-plain 2 "\"hello\"")
+      (u8-span-eq? dst-plain 0 2 170) (u8-span-eq? dst-plain 9 11 170)
+      (equal esc-lit (cat "\"" want-esc "\""))
+      (u8-span-eq? dst-esc 0 2 170) (u8-span-eq? dst-esc (fx+ 2 wsz-esc) (fx+ 4 wsz-esc) 170)
+      ;; Compare EVERY emitted byte of multi-byte UTF-8 (2-, 3-, and 4-byte scalars)
+      (u8-span-eq-vec? dst-utf8 1 want-utf8-wire 0 (u8-vec-len want-utf8-wire))
+      (u8-span-eq? dst-utf8 0 1 170) (u8-span-eq? dst-utf8 (fx+ 1 wsz-utf8) (fx+ 2 wsz-utf8) 170)
+      (fx= (gc/gql-lex-string dst-esc 2 (fx+ 2 wsz-esc) 100) (fx+ 2 wsz-esc))
+      (fx= (gc/gql-lex-string dst-utf8 1 (fx+ 1 wsz-utf8) 100) (fx+ 1 wsz-utf8))
+      (u8-eq-str? dst-sub 1 "\"ell\"")
+      (u8-span-eq? dst-sub 0 1 170) (u8-span-eq? dst-sub 6 7 170)
+      ;; Failure leaves dst completely untouched
+      (u8-span-eq? dst-short 0 6 170)
+      (u8-span-eq? dst-bad 0 16 170)
+      ;; Round-trip through query.graphql reference parser
+      (ref-ok? (cat "{ f(s: " esc-lit ") }"))
+      (ref-ok? (cat "{ f(s: " utf8-lit ") }")))))
+
+;; 7. Parity suite and deterministic >=200-document differential generator against gql-parse-opts.
+(def- all-parity-ok ((xs (list str))) -> bool
+  (or (null xs)
+      (let ((q (car xs)))
+        (and (ref-ok? q) (fx> (val-str q) 0) (all-parity-ok (cdr xs))))))
+
+;; True iff every invalid query in xs is rejected by both query.graphql and graphql_checked.
+(def- all-parity-err ((xs (list str))) -> bool
+  (or (null xs)
+      (let ((q (car xs)))
+        (and (not (ref-ok? q)) (fx< (val-str q) 0) (all-parity-err (cdr xs))))))
+
+;; True when query.graphql gql-parse-opts accepts src under options o.
+(def- ref-ok-opts? ((src str) (o gql/GqlOpts)) -> bool
+  (match (gql/gql-parse-opts src o) ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Return one of 16 GraphQL keywords usable as field aliases and operation names.
+(def- gen-kw-name ((k i64)) -> str
+  (case (fxmod k 16)
+    (0 "type") (1 "query") (2 "mutation") (3 "subscription")
+    (4 "fragment") (5 "schema") (6 "scalar") (7 "interface")
+    (8 "union") (9 "enum") (10 "input") (11 "directive")
+    (12 "extend") (13 "implements") (14 "on") (else "repeatable")))
+
+;; Deterministic SDL preamble covering definitions, extensions, descriptions, and repeatable directives.
+(def- gen-sdl-part ((i i64)) -> str
+  (case (fxmod i 12)
+    (0 "")
+    (1 "type T0 implements Node & Entity { id: ID! count(lim: Int = 5): [Int!]! } ")
+    (2 "extend type T0 { extra: String } ")
+    (3 "\"type doc\" interface Node { id: ID! } ")
+    (4 "\"\"\"blk\ndoc\"\"\" input In0 { k: Int = 1 nested: [String] } ")
+    (5 "scalar CustomDate @spec(url: \"https://x.test\") ")
+    (6 "union U0 = T0 | T1 ")
+    (7 "enum Role0 { ADMIN USER } ")
+    (8 "directive @d0(tag: String = \"v\") repeatable on FIELD | INLINE_FRAGMENT ")
+    (9 "schema { query: QueryRoot mutation: MutRoot } ")
+    (10 "extend input In0 { flag: Boolean = true } extend enum Role0 { GUEST } ")
+    (else "extend schema @tag(k: {a: 1}) { subscription: SubRoot } ")))
+
+;; Deterministic standalone SDL document for pure-SDL seeds (covers depth 0..3 and 0 aliases).
+(def- gen-pure-sdl-doc ((i i64)) -> str
+  (case (fxmod (fx/ i 8) 6)
+    (0 "scalar RawScalar")
+    (1 "union SearchU = UserA | UserB")
+    (2 "directive @audit repeatable on FIELD | QUERY")
+    (3 "extend type T { a: Int }")
+    (4 "type Obj implements A & B @d(cfg: {x: [1, 2]}) { f(p: In = {k: 3}): [String!]! }")
+    (else "\"\"\"schema\n\\\"\"\"doc\"\"\" input FilterIn { q: String = \"\" lim: Float = 0.5E1 }")))
+
+;; Build `rem` leaf fields with distinct aliases (mixing keyword-named and numbered aliases).
+(def- gen-leaf-aliases ((seed i64) (k i64) (rem i64) (acc str)) -> str
+  (if (fx<= rem 0)
+    acc
+    (let* ((al (if (fx= (fxand k 1) 0)
+                 (cat (gen-kw-name (fx+ seed k)) "_" (str k))
+                 (gen-kw-name (fx+ (fx* seed 3) k))))
+           (item (cat al ": f" (str k) (if (fx= k 0) "(n: 0, s: \"\")" "")))
+           (next (if (fx= (len acc) 0) item (cat acc " " item))))
+      (gen-leaf-aliases seed (fx+ k 1) (fx- rem 1) next))))
+
+;; Wrap selection body `inner` across `steps` nested selections, args, and inline fragments.
+(def- gen-nested-sel ((seed i64) (step i64) (steps i64) (inner str)) -> str
+  (if (fx>= step steps)
+    inner
+    (let ((wrapped
+            (case (fxmod (fx+ seed step) 4)
+              (0 (cat "c" (str step) " { " inner " }"))
+              (1 (cat "c" (str step) "(x: " (str step) ", o: {k: [" (str step) "]}) { " inner " }"))
+              (2 (cat "... { " inner " }"))
+              (else (cat "... on Type" (str step) " @inc(if: true) { " inner " }")))))
+      (gen-nested-sel seed (fx+ step 1) steps wrapped))))
+
+;; Deterministic GraphQL document generator producing 240 diverse valid documents.
+(def- gen-valid-doc ((i i64)) -> str
+  (if (fx= (fxmod i 8) 7)
+    (gen-pure-sdl-doc i)
+    (let* ((acnt (fxmod i 5))
+           (leaves (if (fx= acnt 0)
+                     "leaf0 leaf1(a: 1, b: {k: [2]})"
+                     (gen-leaf-aliases i 0 acnt "")))
+           (body (gen-nested-sel i 0 (fxmod (fx/ i 3) 5) leaves))
+           (op (case (fxmod i 7)
+                 (0 (cat "{ " body " }"))
+                 (1 (cat "query " (gen-kw-name i) " { " body " }"))
+                 (2 (cat "mutation " (gen-kw-name (fx+ i 3)) "($v: In = {k: 1, arr: [2, 3]}) { " body " }"))
+                 (3 (cat "subscription " (gen-kw-name (fx+ i 5)) "($n: [Int!]! = [0, -1]) @top(cfg: {m: 0.5E1}) { " body " }"))
+                 (4 (cat "query Q0($s: String = \"\", $f: Float = 9.9e307) { " body " }"))
+                 (5 (cat "query Q1($b: String = \"\"\"hi\n\\\"\"\"ok\"\"\") { " body " }"))
+                 (else (cat "mutation M1 @d1 @d2(x: [{a: 1e-5}]) { " body " }"))))
+           (frag (if (fx= (fxmod i 5) 0)
+                   (cat " fragment Frag" (str i) " on User { "
+                        (if (fx= (fxmod i 2) 0) "id" (cat (gen-kw-name i) ": id")) " }")
+                   ""))
+           (tail-sdl (if (fx= (fxmod i 6) 0) " extend type TailT { z: Int }" "")))
+      (cat (gen-sdl-part i) op frag tail-sdl))))
+
+;; Verify exact validity, token count, bracket/selection depth, and alias count parity on seed `i..total-1`.
+(def- diff-parity-loop ((i i64) (total i64) (base gql/GqlOpts) (meta !i64-vec)) -> bool
+  (if (fx>= i total)
+    t
+    (let* ((doc (gen-valid-doc i))
+           (b (str-to-u8 doc))
+           (n (u8-vec-len b))
+           ((m1 !i64-vec) (gc/gql-validate-doc-into b 0 n t 128 200000 1000 10000 256 4096 meta))
+           (rc (i64-vec-ref m1 0))
+           (toks (i64-vec-ref m1 1))
+           (mdepth (i64-vec-ref m1 2))
+           (aliases (i64-vec-ref m1 4))
+           (ok (and (fx= rc n)
+                    (ref-ok-opts? doc base)
+                    ;; Exact token threshold parity
+                    (ref-ok-opts? doc (gql/gqlopts-with-max-tokens base toks))
+                    (not (ref-ok-opts? doc (gql/gqlopts-with-max-tokens base (fx- toks 1))))
+                    (fx= (gc/gql-validate-doc b 0 n 128 toks 1000 10000 256 4096) n)
+                    (or (fx<= toks 1)
+                        (fx= (gc/gql-validate-doc b 0 n 128 (fx- toks 1) 1000 10000 256 4096) -9))
+                    ;; Exact bracket/selection depth threshold parity
+                    (ref-ok-opts? doc (gql/gqlopts-with-max-depth base mdepth))
+                    (or (fx<= mdepth 0)
+                        (not (ref-ok-opts? doc (gql/gqlopts-with-max-depth base (fx- mdepth 1)))))
+                    (or (fx<= mdepth 0)
+                        (fx= (gc/gql-validate-doc b 0 n mdepth 200000 1000 10000 256 4096) n))
+                    (or (fx<= mdepth 1)
+                        (fx= (gc/gql-validate-doc b 0 n (fx- mdepth 1) 200000 1000 10000 256 4096) -8))
+                    ;; Exact alias count threshold parity
+                    (ref-ok-opts? doc (gql/gqlopts-with-max-aliases base aliases))
+                    (or (fx<= aliases 0)
+                        (not (ref-ok-opts? doc (gql/gqlopts-with-max-aliases base (fx- aliases 1)))))
+                    (fx= (gc/gql-validate-doc b 0 n 128 200000 1000 aliases 256 4096) n)
+                    (or (fx<= aliases 0)
+                        (fx= (gc/gql-validate-doc b 0 n 128 200000 1000 (fx- aliases 1) 256 4096) -11)))))
+      (and ok (diff-parity-loop (fx+ i 1) total base m1)))))
+
+;; Run curated parity vectors plus 240 generated differential documents against gql-parse-opts.
+(def- test-parity () -> bool
+  (let ((valid-qs (list
+                    "{ user(id: 4) { name } }"
+                    "query GetUser($id: ID! = \"abc\", $n: Int = 10) @cached { u: user(id: $id) { ...Frag ... on Admin @include(if: true) { role } } }"
+                    "mutation Create($in: Input!) { create(input: { name: \"a\\nb\", scores: [0, -1, 0.5E1, 9.9e307, 2.5e-3, 1e-400, 0.001e310], ok: true, empty: null, blank: \"\" }) { id } }"
+                    (cat "{ a(x: 1" (rep "0" 309) "e-1) }")
+                    "\"Description\" type Described { a: Int }"
+                    "subscription Watch { events(filter: \"\"\"line1\n  line2\n  \\\"\"\"\"\"\") { ts } }"
+                    "fragment Frag on User { id, name # inline comment\n }"
+                    "schema { query: Query mutation: Mutation }"
+                    "scalar DateTime @specifiedBy(url: \"https://example.com\")"
+                    "type User implements Node & Entity { id: ID! name: String! }"
+                    "union SearchResult = User | Post"
+                    "enum Role { ADMIN USER GUEST }"
+                    "input Filter { q: String limit: Int = 20 }"
+                    "directive @auth(role: Role = ADMIN) repeatable on FIELD | OBJECT"
+                    "directive @d repeatable on FIELD schema { query: Q }"
+                    "extend type User { email: String }"
+                    "query Q($a: I = {k: 1}) { a }"
+                    "query type { type: f }"
+                    "{ on @null }"
+                    "{a}"))
+        (invalid-qs (list
+                      ""
+                      "   ,  # comment\n"
+                      "{a(x: 01)}"
+                      "{a(x: 00)}"
+                      "{a(x: -01)}"
+                      "{a(x: 1.)}"
+                      "{a(x: .5)}"
+                      "{a(x: 1e)}"
+                      "{a(x: 1e+)}"
+                      "{a(x: 1e-)}"
+                      "{a(x: 1e5a)}"
+                      "{a(x: 1e5.)}"
+                      "{a(x: 1e-5a)}"
+                      "{a(x: 1e-5.)}"
+                      "{a(x: 123a)}"
+                      "{a(x: 0x1F)}"
+                      "{a(x: 1.5.6)}"
+                      "{a(x: -)}"
+                      "{a(x: 1e400)}"
+                      "{a(x: -1e400)}"
+                      "{a(x: 9.9e308)}"
+                      (cat "{a(x: 2" (rep "0" 309) "e-1)}")
+                      "{a(x: 1.7976931348623159e308)}"
+                      "{a(x: 9e999999999999)}"
+                      "{a(x: 1_0)}"
+                      "{a(x: \"\\u{D800}\")}"
+                      "{a(x: \"\\u{110000}\")}"
+                      "{a(x: \"\\u{}\")}"
+                      "{a(x: \"\\u{00000000110000}\")}"
+                      "{a(x: \"\\x\")}"
+                      "{a(x: \"unterminated)}"
+                      "{a(x: \"\"\"unterminated)}"
+                      "{a(x: \"\"\"\"\"a)}"
+                      "{ a )"
+                      "{ a"
+                      "{ .. }"
+                      "{ . }"))
+        ;; Intentional strictness difference: paired surrogate in \uXXXX
+        (paired-sur "{a(x: \"\\uD83D\\uDE00\")}")
+        (base-opts (gql/gql-opts 67108864 200000 128 200000 100000 200 100000)))
+    (and
+      (all-parity-ok valid-qs)
+      (all-parity-err invalid-qs)
+      (ref-ok? paired-sur)
+      (fx= (val-str paired-sur) -6)
+      (diff-parity-loop 0 240 base-opts (gc/gql-meta-new 128)))))
+
+;; Test suite entrypoint.
+(def main () -> str
+  (cond
+    ((not (test-utf8-and-bom)) (error "graphql_checked_test: test-utf8-and-bom failed"))
+    ((not (test-lex-basics)) (error "graphql_checked_test: test-lex-basics failed"))
+    ((not (test-numbers)) (error "graphql_checked_test: test-numbers failed"))
+    ((not (test-strings)) (error "graphql_checked_test: test-strings failed"))
+    ((not (test-validator-limits)) (error "graphql_checked_test: test-validator-limits failed"))
+    ((not (test-string-emitter)) (error "graphql_checked_test: test-string-emitter failed"))
+    ((not (test-parity)) (error "graphql_checked_test: test-parity failed"))
+    (t "GRAPHQL_CHECKED_OK ALL_TESTS_PASSED")))
