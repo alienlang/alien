@@ -59,9 +59,16 @@
               (support/batch wd (list (list (or (objs/find-objcopy) "objcopy") "--redefine-sym" "errno_cell=__errno_location" raw
                                             (sh/path-join wd "wb_hooks.o")))))))))
 
+  ;; Read libc's declaration before redirecting pread so a fortified inline cannot bypass the hook.
+  (def- write-trap-header ((wd str)) -> any !fs
+    (write-file (sh/path-join wd "wb_trap.h")
+      (cat (plf/q-trap-hooks) "#include <unistd.h>\n"
+           "extern ssize_t wb_pread(int fd, void *buf, size_t n, off_t off);\n"
+           "#undef pread\n#define pread wb_pread\n")))
+
   ;; What the slim program needs beside the adapter's unit, unless the full program built it already; nil on success.
   (def build-slim-deps ((root str) (wd str) (tgt str)) -> (? str) (!io !fs !fs-ro !exec !actors !try)
-    (write-file (sh/path-join wd "wb_trap.h") (plf/q-trap-hooks))
+    (write-trap-header wd)
     (or (if (sh/file-p (sh/path-join wd "hc.o")) nil (build-wb-deps root wd tgt)) (build-mains root wd tgt)))
 
   ;; Linker flags that satisfy the signature companion of every C function that wd/wb_hooks.o imports. Only Alien-S objects have them.
@@ -98,7 +105,7 @@
       (append (list "-D_GNU_SOURCE" "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT" "-Dstatic=static __attribute__((used))"
                     "-Dfail_stat=(*(int *)wb_hook(2))" "-Dnegative_size=(*(int *)wb_hook(10))")
         (append (support/each (lambda ((f str)) -> str (cat "-D" f "=wb_" f))
-                              (list "close" "pread" "fstat" "fstatat" "fstatvfs" "fdatasync" "fsync"))
+                              (list "close" "fstat" "fstatat" "fstatvfs" "fdatasync" "fsync"))
           (append (support/each (lambda ((d str)) -> str (cat "-I" d)) dirs)
                   (list "-include" (sh/path-join wd "wb_trap.h") "-include" "adm_store_posix.c" "-include" (sh/path-join wd (cat main ".h"))
                         "-c" src "-o" obj))))))
@@ -163,7 +170,7 @@
 
   ;; Builds the unit of every build bs and makes its names global; nil on success.
   (def- build-units ((root str) (wd str) (bs (list Build))) -> (? str) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((src (sh/path-join wd "pleaf_wb.c")) (_w (write-file src (fixture-source nil))) (_t (write-file (sh/path-join wd "wb_trap.h") (plf/q-trap-hooks)))
+    (let* ((src (sh/path-join wd "pleaf_wb.c")) (_w (write-file src (fixture-source nil))) (_t (write-trap-header wd))
            (dirs (list (sh/path-join root "ext/db_mobile/core"))) (oc (or (objs/find-objcopy) "objcopy")))
       (or (support/first-bad
             (support/batch wd (support/each (lambda ((b Build)) -> (list str)
