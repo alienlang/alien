@@ -637,7 +637,7 @@
               (if b-ok "1 round x 1000 iterations, rc=0" (cat "rc=" (str (at rb 0)) " " (s/trim (at rb 2))))))))
 
 ;; Test the production policy leaves in the VMM object that kvm_build.aln linked.
-(def- check-policy ((work str)) -> sym (!fs-ro !exec !io)
+(def- check-policy ((work str)) -> sym (!fs-ro !exec !io !try)
   (check-policy-unit work "1" "kvm_vmm.o" "kvm_vmm.h"
     '("k1_classify(int64_t port, int64_t dir, int64_t size, int64_t count)"
       "k1_reason(uint8_t *out_base, int64_t out_len, int64_t pos, int64_t cls)"
@@ -646,7 +646,7 @@
       "k1_page_down(int64_t a)" "k1_page_up(int64_t a)")))
 
 ;; Run the host-only checks that need gcc, returning their statuses.
-(def- gcc-checks ((work str)) -> (list sym) (!fs-ro !exec !io)
+(def- gcc-checks ((work str)) -> (list sym) (!fs-ro !exec !io !try)
   (let ((gcc (sh/which "gcc")))
     (if (null gcc)
       (list (skip "K1 host policy unit tests and aos.S link test" "gcc not found"))
@@ -662,7 +662,7 @@
               (cat "rc=" (str (at r 0)) " out=" out " err=" (s/trim (at r 2)))))))
 
 ;; Execute the full K1 hardening and functional suite inside work, returning #(all-statuses kvm-statuses).
-(def- run-suite ((work str) (require-kvm bool)) -> (vec any) (!fs-ro !fs !exec !io)
+(def- run-suite ((work str) (require-kvm bool)) -> (vec any) (!fs-ro !fs !exec !io !try)
   (let* ((bld (run-k1-build work))
          (ctx (vec (cat work "/kvm_os_bench") (cat work "/aos.elf") (cat work "/offsets.txt") (first-cpu))))
     (if (not (at bld 0))

@@ -1,0 +1,264 @@
+;;; k4_guest_driver.aln -- Pure-Alien differential driver for k4_user_main (400,000 messages).
+;;; Replaces the embedded C model in tests/os/run_os_density_test.aln guest-unit-c with the same
+;;; deterministic xorshift stream and the same whole-page compare. Links against kvm_guest_user.o VIA
+;;; CALLEE-SAVED GUARD (guard_k4_user_main from lib/ml/cabi_callee_guard.aln checking rbx, rbp,
+;;; r12..r15 + rsp); prints exactly "K4-GUEST-UNIT PASS" and returns 0 on success. State/stack words
+;;; are read and written as i64 so the model uses fx logic with explicit unsigned guards for the two
+;;; RPC bounds.
+
+(extern-c k4-user-main "guard_k4_user_main" ((s c-ptr) (sl u64) (k c-ptr) (kl u64)) -> i64)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+;; A bounded int as a fixnum.
+(def- small ((x int)) -> i64
+  (if (fixnump x) x 0))
+
+;; Little-endian u16 via two u8 accesses (no ffi u16 in this toolchain).
+(def- read-u16 ((p int) (off i64)) -> i64 !ffi
+  (fx+ (ffi-read-u8 p off) (fx* (ffi-read-u8 p (fx+ off 1)) 256)))
+
+;; Little-endian u16 store via two u8 accesses.
+(def- write-u16! ((p int) (off i64) (v i64)) -> bool !ffi
+  (progn (ffi-write-u8 p off (fxand v 255)) (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255)) t))
+
+;; Next xorshift64 word from the state at g.
+(def- next! ((g int)) -> int !ffi
+  (let* ((a (ffi-read-u64 g 0)) (b (u64-xor a (u64-shl a 13))) (c (u64-xor b (u64-shr b 7)))
+         (e (u64-xor c (u64-shl c 17))))
+    (ffi-write-u64 g 0 e)
+    e))
+
+;; One random value below n.
+(def- rnd! ((g int) (n i64)) -> i64 !ffi
+  (small (mod (u64-shr (next! g) 20) n)))
+
+;; Eight rounds of x=(33*x+17) mod 2^20.
+(def- work8-loop ((v i64) (i i64)) -> i64
+  (if (fx>= i 8) v (work8-loop (fxand (fx+ (fx* v 33) 17) 1048575) (fx+ i 1))))
+
+;; Write op/src/dst/value and mark handled.
+(def- reply! ((s int) (op i64) (src i64) (dst i64) (value i64)) -> bool !ffi
+  (ffi-write-i64 s 48 op)
+  (ffi-write-i64 s 56 src)
+  (ffi-write-i64 s 64 dst)
+  (ffi-write-i64 s 96 value)
+  (ffi-write-i64 s 40 1)
+  t)
+
+;; Router: forward when cap 17/18 is live, else deny with value -1.
+(def- route! ((s int) (value i64)) -> bool !ffi
+  (let* ((cap (ffi-read-i64 s 80))
+         (a (if (fx= cap 18) 1160 1128))
+         (flags (read-u16 s (fx+ a 34)))
+         (object (ffi-read-i64 s (fx+ a 8)))
+         (cap-epoch (ffi-read-i64 s (fx+ a 16)))
+         (rights (ffi-read-u32 s (fx+ a 24)))
+         (auth-epoch (ffi-read-i64 s 1128))
+         (live (and (or (fx= cap 17) (fx= cap 18)) (not (fx= flags 0)) (fx= object 1)
+                    (fx= cap-epoch auth-epoch) (fx= (fxand rights 1) 1))))
+    (if live (reply! s 6 2 3 value) (reply! s 8 2 1 -1))))
+
+;; Unsigned v <= 1048575 (v==~0 must fail).
+(def- ule-20 ((v i64)) -> bool
+  (and (fx>= v 0) (fx<= v 1048575)))
+
+;; Unsigned v < 1099511627776 (v==~0 must fail).
+(def- ult-40 ((v i64)) -> bool
+  (and (fx>= v 0) (fx< v 1099511627776)))
+
+;; RPC pipeline stage; returns handled.
+(def- rpc! ((s int) (id i64) (op i64) (src i64) (seq i64)) -> bool !ffi
+  (let* ((value (ffi-read-i64 s 96)) (cap (ffi-read-i64 s 80)))
+    (cond
+      ((and (fx= id 1) (fx= op 5) (fx= src 0) (fx= value seq))
+       (reply! s 5 1 2 value))
+      ((and (fx= id 2) (fx= op 5) (fx= src 1) (fx= value seq))
+       (route! s value))
+      ((and (fx= id 3) (fx= op 6) (fx= src 2) (fx= cap 17) (fx= value seq))
+       (reply! s 7 3 4 (work8-loop value 0)))
+      ((and (fx= id 4) (fx= op 7) (fx= src 3) (fx= cap 17) (ule-20 value))
+       (let* ((slot (fx+ 104 (fx* (fxand (ffi-read-i64 s 88) 255) 4)))
+              (previous (ffi-read-u32 s slot)))
+         (ffi-write-i32 s slot value)
+         (reply! s 8 4 1 (fx+ value (fxshl previous 20)))))
+      ((and (fx= id 1) (fx= op 8)
+            (or (and (fx= src 4) (fx= cap 17) (ult-40 value))
+                (and (fx= src 2) (not (fx= cap 17)) (fx= value -1))))
+       (ffi-write-i64 s 40 1)
+       t)
+      (t nil))))
+
+;; Independent model; returns the probe code the guest must return.
+(def- model! ((s int) (k int)) -> i64 !ffi
+  (if (not (= (ffi-read-u64 k 4032) (ffi-read-u64 s 16)))
+    0
+    (progn
+      (ffi-write-u64 k 4032 (u64+ (ffi-read-u64 s 16) 1))
+      (ffi-write-i64 s 24 (ffi-read-i64 s 0))
+      (ffi-write-i64 s 32 (ffi-read-i64 s 8))
+      (ffi-write-u64 s 16 (u64+ (ffi-read-u64 s 16) 1))
+      (if (not (fx= (ffi-read-i64 s 64) (ffi-read-i64 s 0)))
+        0
+        (let* ((id (ffi-read-i64 s 0)) (op (ffi-read-i64 s 48)) (src (ffi-read-i64 s 56)) (seq (ffi-read-i64 s 72)))
+          (cond
+            ((and (or (fx= op 1) (fx= op 2)) (fx= src 0))
+             (reply! s op id 0 (fxxor (ffi-read-i64 s 96) (fxor (fxshl id 16) (ffi-read-i64 s 8))))
+             0)
+            ((and (not (fx= seq 0)) (fx>= seq 0) (fx<= seq 50000) (fx= (ffi-read-i64 s 88) (fxand (fx- seq 1) 255)))
+             (rpc! s id op src seq)
+             0)
+            ((not (fx= src 0)) 0)
+            ((fx= op 3)
+             (ffi-write-i64 s 3072 id)
+             (ffi-write-i64 k 64 id)
+             3)
+            ((fx= op 10)
+             (ffi-write-i64 s 40 1)
+             10)
+            ((or (fx= op 4) (and (fx>= op 9) (fx<= op 12)))
+             op)
+            (t 0)))))))
+
+;; True when the 8192-byte pages are byte-equal (memcmp tolerates any u64 word).
+(def- pages-eq? ((a int) (b int)) -> bool !ffi
+  (fx= (c-memcmp a b 8192) 0))
+
+;; Packed (op,src,dst) triple 0..8: op*36+src*6+dst.
+(def- triple-idx! ((g int)) -> i64 !ffi
+  (let ((n (rnd! g 9)))
+    (cond
+      ((fx<= n 1) 37)
+      ((fx= n 2) 74)
+      ((fx= n 3) 181)
+      ((fx= n 4) 188)
+      ((fx= n 5) 231)
+      ((fx= n 6) 274)
+      ((fx= n 7) 313)
+      (t 301))))
+
+;; Write one auth slot at off. Draw order matches the original C model exactly:
+;; object rnd(5) [+rnd(3) when 0], epoch rnd(2), rights rnd(4), flags rnd(5).
+;; flags = 0 in 1 of 5 cases so revoked slots occur across the 400,000 cases.
+(def- write-slot! ((s int) (off i64) (g int)) -> bool !ffi
+  (progn
+    (ffi-write-i64 s off (if (not (fx= (rnd! g 5) 0)) 1 (rnd! g 3)))
+    (ffi-write-i64 s (fx+ off 8) (fx+ 1 (rnd! g 2)))
+    (ffi-write-i32 s (fx+ off 16) (rnd! g 4))
+    (ffi-write-i32 s (fx+ off 20) 1)
+    (write-u16! s (fx+ off 24) 1)
+    (write-u16! s (fx+ off 26) (if (fx= (rnd! g 5) 0) 0 1))
+    t))
+
+;; Write one randomized message case into the state page at s.
+(def- setup! ((s int) (g int)) -> bool !ffi
+  (let* ((trip (triple-idx! g)) (op0 (fx/ trip 36)) (rem (fxmod trip 36)) (src0 (fx/ rem 6)) (dst0 (fxmod rem 6))
+         (seq (if (not (fx= (rnd! g 8) 0)) (fx+ 1 (rnd! g 50002)) 0))
+         (r16 (rnd! g 16))
+         (id (if (not (fx= r16 0)) dst0 (rnd! g 6)))
+         (epoch (fx+ 1 (rnd! g 2)))
+         (turns (ffi-read-u64 s 16))
+         (bump (if (fx= (rnd! g 50) 0) 1 0))
+         (capv (fx+ 16 (rnd! g 3)))
+         (keyv (fxand (fx- seq 1) 255))
+         (store-val
+           (if (fx>= op0 7)
+             (let ((c (rnd! g 3)))
+               (cond
+                 ((not (fx= c 0)) (rnd! g 2097152))
+                 ((not (fx= (rnd! g 2) 0)) -1)
+                 (t (fx- 1099511627776 (rnd! g 2)))))
+             seq))
+         (redraw (and (fx= seq 0) (not (fx= (rnd! g 2) 0))))
+         (op (if redraw (fx+ 1 (rnd! g 13)) op0))
+         (src (if redraw 0 src0)))
+    (progn
+      (ffi-write-i64 s 0 id)
+      (ffi-write-i64 s 8 epoch)
+      (ffi-write-i64 s 40 0)
+      (ffi-write-i64 s 24 0)
+      (ffi-write-i64 s 32 0)
+      (ffi-write-u64 s 16 turns)
+      (ffi-write-u64 s 8128 (u64+ turns bump))
+      (ffi-write-i64 s 48 op)
+      (ffi-write-i64 s 56 src)
+      (ffi-write-i64 s 64 dst0)
+      (ffi-write-i64 s 72 seq)
+      (ffi-write-i64 s 80 capv)
+      (ffi-write-i64 s 88 keyv)
+      (ffi-write-i64 s 96 store-val)
+      (if (fx= (rnd! g 6) 0)
+        (ffi-write-i64 s (fx+ 48 (fx* (rnd! g 7) 8)) (rnd! g 20))
+        nil)
+      ;; Drawn after the damaged-field draws to match the C model order exactly:
+      ;; rnd(6) [+rnd(7) +rnd(20)], auth-epoch rnd(2), then each slot draw sequence.
+      (ffi-write-i64 s 1128 (fx+ 1 (rnd! g 2)))
+      (write-slot! s 1136 g)
+      (write-slot! s 1168 g)
+      t)))
+
+;; Copy 8192 bytes from a to b.
+(def- copy-page! ((a int) (b int) (i i64)) -> bool !ffi
+  (if (fx>= i 1024) t
+    (progn (ffi-write-u64 b (fx* i 8) (ffi-read-u64 a (fx* i 8))) (copy-page! a b (fx+ i 1)))))
+
+;; Randomize the whole page every 1000th case, as in the C main.
+(def- refresh! ((a int) (g int) (i i64)) -> bool !ffi
+  (if (fx= (fxmod i 1000) 0)
+    (refresh-loop! a g 0)
+    t))
+
+;; Loop for refresh! over 1024 words.
+(def- refresh-loop! ((a int) (g int) (k i64)) -> bool !ffi
+  (if (fx>= k 1024) t
+    (progn
+      (ffi-write-u64 a (fx* k 8) (if (not (fx= (rnd! g 3) 0)) 0 (ffi-read-u64 g 0)))
+      (refresh-loop! a g (fx+ k 1)))))
+
+;; Probe gate: hits for 1,2,5..8 must stay zero (handled ops return 0); 0,3,4,9..12 must hit.
+(def- hits-ok? ((hits int) (i i64)) -> bool !ffi
+  (if (fx>= i 13)
+    t
+    (let* ((h (ffi-read-i64 hits (fx* i 8)))
+           (hand (or (fx= i 1) (fx= i 2) (and (fx>= i 5) (fx<= i 8)))))
+      (cond
+        ((fx= h 0) (if hand (hits-ok? hits (fx+ i 1)) nil))
+        (hand nil)
+        (t (hits-ok? hits (fx+ i 1)))))))
+
+;; Tail loop over 400,000 cases; 0 on success.
+(def- main-loop ((a int) (b int) (g int) (hits int) (handled int) (k int) (kb int) (i i64)) -> i64 (!ffi !io)
+  (if (fx>= i 400000)
+    (if (hits-ok? hits 0)
+      (if (fx>= (ffi-read-i64 handled 0) 100000)
+        (progn (print "K4-GUEST-UNIT PASS") 0)
+        (progn (print "only handled\n") 1))
+      (progn (print "probe\n") 1))
+    (progn
+      (refresh! a g i)
+      (setup! a g)
+      (copy-page! a b 0)
+      (let* ((want (model! b kb))
+             (got (k4-user-main a 4096 k 4096)))
+        (if (or (not (fx= got want)) (not (pages-eq? a b)))
+          (progn (print (cat "case " (str i) ": got " (str got) " want " (str want) "\n")) 1)
+          (progn
+            (ffi-write-i64 hits (fx* got 8) (fx+ (ffi-read-i64 hits (fx* got 8)) 1))
+            (if (fx= (ffi-read-i64 a 40) 1)
+              (ffi-write-i64 handled 0 (fx+ (ffi-read-i64 handled 0) 1))
+              nil)
+            (main-loop a b g hits handled k kb (fx+ i 1))))))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let* ((a (ffi-alloc-buf 8192)) (b (ffi-alloc-buf 8192)) (g (ffi-alloc-buf 8))
+         (hits (ffi-alloc-buf 104)) (handled (ffi-alloc-buf 8)) (k (ffi-ptr-add a 4096)) (kb (ffi-ptr-add b 4096)))
+    (ffi-write-u64 g 0 88172645463325252)
+    (ffi-memset hits 0 104)
+    (ffi-write-i64 handled 0 0)
+    (let ((rc (main-loop a b g hits handled k kb 0)))
+      (ffi-free-buf a 8192)
+      (ffi-free-buf b 8192)
+      (ffi-free-buf g 8)
+      (ffi-free-buf hits 104)
+      (ffi-free-buf handled 8)
+      rc)))
