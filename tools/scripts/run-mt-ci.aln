@@ -215,6 +215,7 @@
     "win64_db_mobile_adm_core_leaf_s_parity_test.aln"
     "win64_dw_wasm_web_aml_sexp_parity_test.aln"
     "win64_cache_core_tpm_wire_parity_test.aln"
+    "win64_touch_am_ios_leaf_s_parity_test.aln"
     "win64_mvc_touch_kit_parity_test.aln"
     "win64_gpu_verify_mobile_jni_leaf_parity_test.aln"
     "win64_gestures_paint_fx_parity_test.aln"
