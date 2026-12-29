@@ -141,6 +141,21 @@
            (if (fx< end 0) nil
              (split-loop src end n (cons (make-topform start end (sub src start end) (cdr scanned)) acc))))))))
 
+  ;; Fast SWAR splitter skipping FNV-1a-64 for internal paths that compare source chunks directly.
+  (def- split-loop-fast ((src str) (i i64) (n i64) (acc (list TopForm))) -> (list TopForm)
+    (let ((start (skip-trivia src i n)))
+      (cond
+        ((fx= start n) (rev-topforms acc nil))
+        ((not (string-eq-at src start "(")) nil)
+        (t
+         (let ((end (scan-form-end src start n 0 0 0)))
+           (if (fx< end 0) nil
+             (split-loop-fast src end n (cons (make-topform start end (sub src start end) "") acc))))))))
+
+  ;; Private list-reverse for TopForm slices (avoids importer-shadowable reverse builtin).
+  (def- rev-topforms ((xs (list TopForm)) (acc (list TopForm))) -> (list TopForm)
+    (if (null xs) acc (rev-topforms (cdr xs) (cons (car xs) acc))))
+
   ;; Offset just past a line-0 `#!` shebang, else 0. parse-lisp skips that line of a whole program,
   ;; so only a single source or the first module of a join can carry one.
   (def- shebang-end ((src str)) -> i64
@@ -157,8 +172,8 @@
   ;; Cache source identity separately from the function chunk indexed by fn-idx (`hdr` caches `(def[-] name params -> ret-ty`).
   (struct CachedForm (form TopForm) (fn-idx i64) (fn-name str) (hdr str))
 
-  ;; One module of a multi-file session: its SHA-256 and its slice of the form cache.
-  (struct CachedMod (name str) (sha str) (first i64) (count i64))
+  ;; One module of a multi-file session: its SHA-256, cached source ref for pointer-eq skip, and form cache slice.
+  (struct CachedMod (name str) (sha str) (src str) (first i64) (count i64))
 
   ;; Snapshot of the cold declarations, immutable pool prefixes and flat compiled function cache.
   ;; `forms` and `fns` are flat vectors for O(1) indexed scan/assembly; `chunks` holds exact 8-form source spans
@@ -271,9 +286,9 @@
                                 (INC-MODE-SCHEMA) (INC-MODE-FULL))))
                    (IncOk sess ambc "" (make-incstats mode (vec-len fns)))))))))))))
 
-  ;; Cold-compile one source file with a fresh single-file form cache.
+  ;; Cold-compile one source file with a fresh single-file form cache (SWAR split, no unused FNV-1a-64).
   (def- cold-one ((src str) (schema str)) -> IncResult
-    (compile-cold src (inc-split-forms src) (pvec-empty) schema))
+    (compile-cold src (split-loop-fast src (shebang-end src) (len src) nil) (pvec-empty) schema))
 
   ;; Initialize an edit session and return its full image (no delta).
   (def inc-init ((src str)) -> IncResult
@@ -317,11 +332,11 @@
     (if (null mods) (make-modplan (if (null bad) (reverse acc) nil) out bad)
       (let* ((src (cdr (car mods)))
              (from (mod-start src (pvec-len out)))
-             (forms (split-loop src from (len src) nil))
+             (forms (split-loop-fast src from (len src) nil))
              (n (len forms))
              (split (or (fx> n 0) (fx= (skip-trivia src from (len src)) (len src)))))
         (plan-mods (cdr mods) (fx+ pos n) (push-forms forms acc)
-          (pvec-push out (make-cachedmod (car (car mods)) (sha256 src) pos n))
+          (pvec-push out (make-cachedmod (car (car mods)) (sha256 src) src pos n))
           (if (or split (not (null bad))) bad (car mods))))))
 
   ;; A module that does not end on a top-level form boundary, with its own reader diagnostic.
@@ -559,7 +574,7 @@
           ((res/None) (cold-one new-src schema))
           ((res/Some edit) (publish sess edit (ColdOne new-src) schema (pvec-empty)))))))
 
-  ;; Stage modules in order. A module whose SHA-256 is unchanged is skipped
+  ;; Stage modules in order. A module with the same source pointer or SHA-256 is skipped
   ;; without splitting; a changed one is diffed form by form against its cache slice.
   (def- stage-mods ((sess IncSession) (forms (vec CachedForm)) (mods (list (pair str str)))
                     (cached (pvec CachedMod)) (i i64)
@@ -568,17 +583,19 @@
       (let* ((name (car (car mods)))
              (src (cdr (car mods)))
              (old (pvec-ref cached i))
-             (sha (sha256 src))
              (first (cachedmod-first old))
              (count (cachedmod-count old)))
         (cond
           ((not (equal name (cachedmod-name old))) (res/None))
-          ((equal sha (cachedmod-sha old)) (stage-mods sess forms (cdr mods) cached (fx+ i 1) edit (pvec-push acc old)))
+          ((eq src (cachedmod-src old)) (stage-mods sess forms (cdr mods) cached (fx+ i 1) edit (pvec-push acc old)))
           (t
-           (match (stage-edits sess forms (incsession-chunks sess) 0 src (mod-start src i) (len src) first (fx+ first count) edit)
-             ((res/None) (res/None))
-             ((res/Some e)
-              (stage-mods sess forms (cdr mods) cached (fx+ i 1) e (pvec-push acc (make-cachedmod name sha first count))))))))))
+           (let ((sha (sha256 src)) (old-sha (cachedmod-sha old)))
+             (if (and (fx= (len old-sha) 32) (string-eq-at sha 0 old-sha))
+               (stage-mods sess forms (cdr mods) cached (fx+ i 1) edit (pvec-push acc old))
+               (match (stage-edits sess forms (incsession-chunks sess) 0 src (mod-start src i) (len src) first (fx+ first count) edit)
+                 ((res/None) (res/None))
+                 ((res/Some e)
+                  (stage-mods sess forms (cdr mods) cached (fx+ i 1) e (pvec-push acc (make-cachedmod name sha src first count))))))))))))
 
   ;; Edit a module session. Renamed, added, removed or reordered modules, and any
   ;; edit the per-def path cannot prove safe, rebuild cold (SCHEMA when State changed).
