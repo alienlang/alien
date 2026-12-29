@@ -1,0 +1,82 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_js.aln -- compile-time JS script builder and shared fake DOM snippet
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_js
+  (export js-block js-fake-dom)
+
+  ;; Compile-time JS script builder; folds adjacent string fragments into one literal via !strbuf in O(N).
+  ;; Fail-closed on empty body, unknown tags, bad arity, or non-string literal operands.
+  (defmacro js-block (&rest items)
+    (let* ((chk-s (lambda (x msg) (if (stringp x) x (error msg))))
+           (bin-ops '((eq . "assert.equal(") (neq . "assert.notEqual(") (deq . "assert.deepEqual(")
+                      (ndeq . "assert.notDeepEqual(") (match . "assert.match(") (throws . "assert.throws(() => ")))
+           (emit2 (lambda (fn a b acc) (cons ");\n" (cons b (cons ", " (cons a (cons fn acc)))))))
+           (emit-pairs (lambda (loop fn rs acc)
+                         (if (null rs) acc
+                           (let ((r (car rs)))
+                             (if (and (pairp r) (fx= (len r) 2))
+                               (loop loop fn (cdr rs)
+                                 (emit2 fn (chk-s (car r) "js-block: str") (chk-s (car (cdr r)) "js-block: str") acc))
+                               (error "js-block: table row expects (a b)"))))))
+           (emit-each (lambda (loop fn es acc)
+                        (if (null es) acc (loop loop fn (cdr es) (funcall fn (chk-s (car es) "js-block: str") acc)))))
+           (emit-all (lambda (loop xs acc)
+                       (if (null xs) (reverse acc)
+                         (let ((it (car xs)))
+                           (cond
+                             ((stringp it) (loop loop (cdr xs) (cons "\n" (cons it acc))))
+                             ((not (pairp it)) (error "js-block: item must be string or tagged list"))
+                             (t
+                              (let* ((tag (car it)) (a (cdr it)) (n (len a)) (bop (assoc tag bin-ops)))
+                                (cond
+                                  ((and bop (fx= n 2))
+                                   (loop loop (cdr xs)
+                                     (emit2 (cdr bop) (chk-s (car a) "js-block: str") (chk-s (car (cdr a)) "js-block: str") acc)))
+                                  ((and (eq tag 'ok) (or (fx= n 1) (fx= n 2)))
+                                   (let ((e (chk-s (car a) "js-block: ok str")))
+                                     (loop loop (cdr xs)
+                                       (if (fx= n 1) (cons ");\n" (cons e (cons "assert.ok(" acc)))
+                                         (emit2 "assert.ok(" e (chk-s (car (cdr a)) "js-block: ok msg") acc)))))
+                                  ((and (eq tag 'eqs) (fx>= n 1)) (loop loop (cdr xs) (emit-pairs emit-pairs "assert.equal(" a acc)))
+                                  ((and (eq tag 'deqs) (fx>= n 1)) (loop loop (cdr xs) (emit-pairs emit-pairs "assert.deepEqual(" a acc)))
+                                  ((and (or (eq tag 'for-deq) (eq tag 'for-throws)) (fx= n 4))
+                                   (let ((v (chk-s (car a) "js-block: var")) (arr (chk-s (car (cdr a)) "js-block: arr"))
+                                         (ex (chk-s (car (cdr (cdr a))) "js-block: expr"))
+                                         (w (chk-s (car (cdr (cdr (cdr a)))) "js-block: want"))
+                                         (mid (if (eq tag 'for-deq) ") assert.deepEqual(" ") assert.throws(() => ")))
+                                     (loop loop (cdr xs)
+                                       (cons ");\n" (cons w (cons ", " (cons ex (cons mid (cons arr (cons " of " (cons v (cons "for (const " acc))))))))))))
+                                  ((and (or (eq tag 'push-unr) (eq tag 'push-den)) (fx>= n 1))
+                                   (let ((want (if (eq tag 'push-unr) "unranked);\n" "[403, false, 'ERR_CAP_DENIED', []]);\n")))
+                                     (loop loop (cdr xs)
+                                       (emit-each emit-each
+                                         (lambda (e ac)
+                                           (cons want (cons "), " (cons e (cons "assert.deepEqual(await push(good, " ac)))))
+                                         a acc))))
+                                  ((and (eq tag 'raw) (fx= n 1)) (loop loop (cdr xs) (cons (list '__raw (car a)) acc)))
+                                  (t (error "js-block: unknown tag or bad arity"))))))))))
+           (join-sb (lambda (loop xs sb)
+                      (if (null xs) (strbuf-to-str sb) (loop loop (cdr xs) (strbuf-push-str! sb (car xs))))))
+           (flush (lambda (srun acc)
+                    (cond ((null srun) acc) ((null (cdr srun)) (cons (car srun) acc))
+                          (t (cons (join-sb join-sb (reverse srun) (strbuf-new 256)) acc)))))
+           (coalesce (lambda (loop xs srun acc)
+                       (cond
+                         ((null xs) (reverse (flush srun acc)))
+                         ((stringp (car xs)) (loop loop (cdr xs) (cons (car xs) srun) acc))
+                         (t (loop loop (cdr xs) nil (cons (car (cdr (car xs))) (flush srun acc))))))))
+      (if (null items) (error "js-block: empty body")
+        (let ((parts (coalesce coalesce (emit-all emit-all items nil) nil nil)))
+          (cond ((null parts) "") ((null (cdr parts)) (car parts)) (t (cons 'cat parts)))))))
+
+  ;; Shared fake DOM proxy snippet used by both W12C and W12J real playground_app wiring checks.
+  (def js-fake-dom () -> str
+    (js-block
+      "const els = new Map(), st = [];"
+      "const lazy = /^[a-z]+[A-Z]|^(append|prepend|remove|focus|blur|click|select)/;"
+      "const el = () => new Proxy({ children: [], style: {}, dataset: {},"
+      "  classList: { toggle() {}, add() {}, remove() {}, contains: () => false } },"
+      "  { get: (o, k) => (k in o ? o[k] : (o[k] = typeof k === 'string' && lazy.test(k) ? () => el() : '')) });"
+      "const $ = (id) => (els.has(id) ? els.get(id) : (els.set(id, el()), els.get(id)));"
+      "const doc = { getElementById: $, querySelectorAll: () => [], addEventListener() {}, createElement: el };"))
+)

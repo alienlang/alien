@@ -1,0 +1,87 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_step_helpers.aln -- compact O(N) scenario step builder helpers
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_step_helpers
+  (export consume-tok exec-like flat-steps hl-classes-steps jor2 like-btns-expr llm-cache-gen mk-engine
+          mk-like-tok ml-init-lin ml-train r req-aql req-eng set-be walk-like-wal wh-call wh-payload
+          wh-reply wjson wjson-ext)
+
+  (import web_bridge :as b)
+  (import alienpic_pg_ops_a_mods.pga_step_macros :only (jarr jobj ropt rp))
+
+  ;;; ============================================================================
+  ;;; Section 1: Compact O(N) Step Builder Helpers
+  ;;; ============================================================================
+
+  ;; Short reference, fallback, and step-flattening helpers (all O(N), zero quadratic loops).
+  (def r ((name str)) -> any (b/r name))
+  (def jor2 ((a any) (fb any)) -> any (b/jor (list a fb)))
+  (def- rev-push-all ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) acc (rev-push-all (cdr xs) (cons (car xs) acc))))
+  (def- flat-steps-loop ((blocks (list (list any))) (acc (list any))) -> (list any)
+    (if (null blocks) (reverse acc) (flat-steps-loop (cdr blocks) (rev-push-all (car blocks) acc))))
+  (def flat-steps ((blocks (list (list any)))) -> (list any) (flat-steps-loop blocks nil))
+
+  ;; Create and initialize a PlaygroundEngine instance with optional extra config pairs.
+  (def mk-engine ((var str) (extra (list any))) -> (list any)
+    (let ((base (list (cons "compilerWasmBytes" (r "compBytes"))
+                      (cons "backendWasmBytes" (r "backBytes")) (cons "storage" (r "sharedStore")))))
+      (list (b/s-call var (list "pe" "createPlaygroundEngine") (list (b/jmap (append base extra))))
+            (b/s-call0 (list var "init") (list (r "backendSrc"))))))
+
+  ;; Engine HTTP request, setBackendSrc, and AQL query step builders.
+  (def req-eng ((as str) (eng str) (method str) (path any) (extra (list any))) -> any
+    (b/s-call as (list eng "request") (list (b/jmap (append (list (cons "method" method) (cons "path" path)) extra)))))
+  (def set-be ((as str) (eng str) (src any)) -> any (b/s-call as (list eng "setBackendSrc") (list src)))
+  (def req-aql ((as str) (eng str) (aql-expr any)) -> (list any)
+    (list (req-eng "_ar" eng "POST" "/api/aql" (list (cons "body" (b/jstr (jobj "aql" aql-expr)))))
+          (b/s-let as (jobj "status" (rp "_ar" "status") "body" (b/jparse (rp "_ar" "body"))))))
+
+  ;; DOM Like-button filter, walk+WAL snapshot, concurrent start+all, and syntax-highlighter class extractor.
+  (def like-btns-expr ((walk-var str)) -> any
+    (b/jfilter (r walk-var) "e" (b/jand (list (b/jeq (rp "e" "tagName") "BUTTON") (b/jsw (rp "e" "textContent") "Like ")))))
+  (def walk-like-wal ((wv str) (lbv str) (lv str) (wsv str) (walv str) (extra (list any))) -> (list any)
+    (flat-steps (list
+      (list (b/s-mk wv "walk" (jobj "root" (r "mount"))))
+      extra
+      (list (b/s-let lbv (like-btns-expr wv))
+            (b/s-let lv (b/jpi (b/jrep1 (jor2 (ropt lbv 0 "textContent") "0") "Like " "")))
+            (b/s-call wsv (list "engine" "getStorageStats") nil)
+            (b/s-let walv (rp wsv "walBytes"))))))
+  (def hl-classes-steps ((out-var str) (src-key str)) -> (list any)
+    (list (b/s-call0 (list "ped" "highlightInto") (list (r "doc") (r "codeEl") (rp "cCore" src-key) "aln"))
+          (b/s-let out-var
+            (b/juniq (b/jfilter (b/jmap-arr (rp "codeEl" "children" 0 "children") "x"
+                                  (b/jinvoke (r "x") "getAttribute" (jarr "class"))) "c" (b/sbool (r "c")))))))
+
+  ;; Warehouse and Wasm JSON caller helpers.
+  (def wh-payload ((acc any) (eng any) (extra (list any))) -> any
+    (b/utf8 (b/jstr (b/jmap (append (list (cons "users_dim_b64" (r "uB64"))
+                                          (cons "account_events_b64" acc) (cons "engagement_events_b64" eng)) extra)))))
+  (def wh-call ((as str) (caller any) (fn str) (acc-var str) (eng-var str) (extra (list any))) -> any
+    (b/s-call as caller (list fn (wh-payload (r acc-var) (r eng-var) extra))))
+  (def wh-reply ((typ str) (gen any) (ok any) (extra (list any))) -> any
+    (let ((base (list (cons "id" (rp "msg" "id")) (cons "type" typ) (cons "workerGen" gen)
+                      (cons "resetEpoch" (r "_we")) (cons "catalogRev" (r "_wr")) (cons "ok" ok))))
+      (b/s-if (rp "_w" "onmessage")
+        (list (b/s-call0 (list "_w" "onmessage") (list (jobj "data" (b/jmap (append base (append extra (list (cons "ms" 1))))))))))))
+  (def wjson ((as str) (caller any) (fn str) (obj any)) -> any (b/s-call as caller (list fn (b/utf8 (b/jstr obj)))))
+  (def wjson-ext ((as str) (caller any) (fn str) (obj any) (ext any)) -> any (b/s-call as caller (list fn (b/utf8 (b/jstr obj)) ext)))
+  (def ml-train ((as str) (pack any) (batch any) (lr any) (opt any) (extra (list any))) -> any
+    (wjson as "mlCall" "ml_train_step"
+      (b/jmap (append (list (cons "pack_b64" pack) (cons "batch" batch) (cons "lr" lr) (cons "optimizer" opt)) extra))))
+  (def ml-init-lin ((as str) (priors any)) -> any
+    (wjson as "mlCall" "ml_init_pack" (jobj "model_src" "(ml-model (:arch \"linear\") (:hidden-dims ()))" "world_priors_json" priors)))
+  (def consume-tok ((as str) (post-id i64) (gen-id i64)) -> any
+    (b/s-call as (list "engine" "consumeConfirmToken")
+      (list (rp "tok" "nonce") (jobj "action" "like_post" "normalizedArgs" (jobj "post_id" post-id) "llmGenId" gen-id))))
+  (def mk-like-tok ((as str) (gen-id i64)) -> any
+    (b/s-call as (list "engine" "createPendingConfirmToken")
+      (list (jobj "action" "like_post" "normalizedArgs" (jobj "post_id" 24) "llmGenId" gen-id))))
+  (def exec-like ((as str) (tok-var str) (gen-id i64)) -> any
+    (b/s-call as (list "engine" "executeConfirmedLike") (list (rp tok-var "nonce") (jobj "postId" 24 "llmGenId" gen-id))))
+  (def llm-cache-gen ((as str) (pack-var str) (prompt str)) -> any
+    (wjson-ext as (list "llmCache" "callJson") "llm_generate"
+      (jobj "pack_b64" (r pack-var) "prompt" prompt "max_new_tokens" 32 "temperature" 0.0 "seed" 7 "json_grammar" (b/jt))
+      (jobj "initCap" 131072)))
+)

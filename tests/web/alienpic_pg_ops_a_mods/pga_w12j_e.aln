@@ -1,0 +1,99 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_w12j_e.aln -- Node.js W12J part E (UTF-8 budget and root caps)
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_w12j_e
+  (export w12j-js-e)
+
+  (import alienpic_pg_ops_a_mods.pga_js :only (js-block))
+
+  ;; Node.js W12J part E: exact UTF-8 wire budget, own-only Wasm caller options, twin validate-only & standalone root caps.
+  (def w12j-js-e () -> str
+    (js-block
+      ;; (n) & (p) exact UTF-8 wire JSON budget before JSON.stringify + replaced params.op
+      "let wireCalls = 0, wireBytes = 0;"
+      "JSON.stringify = (...a) => { wireCalls++; wireBytes = Buffer.byteLength(js(...a)); return '{}'; };"
+      "try {"
+      (for-throws "s" "['\\u0001'.repeat(3 << 19), '\\u20ac'.repeat(3 << 20)]" "br.pgCoreCall('live_comments', { s })" "/exceed 8 MiB/")
+      (throws "br.pgCoreCall('o'.repeat(8 << 20))" "/exceed 8 MiB/")
+      (eq "wireCalls" "0")
+      "  const mix = 'a\\u00e9\\u20ac\\u{1F600}\"\\\\\\n\\t\\u0001\\u000b\\u007f\\u2028';"
+      "  const wire = (x) => Buffer.byteLength(js({ s: x, op: 'live_comments' }));"
+      "  const fill = (n) => mix + 'x'.repeat(n - wire(mix));"
+      (eqs
+        ("wire(fill(8 << 20))" "8 << 20")
+        ("br.pgCoreCall('live_comments', { s: fill(8 << 20) }).ok" "false"))
+      (throws "br.pgCoreCall('live_comments', { s: fill((8 << 20) + 1) })" "/exceed 8 MiB/")
+      (deq "[wireCalls, wireBytes]" "[1, 8 << 20]")
+      "  const old = (x) => ({ s: x, op: 'old' }), boomOp = defGet({}, 'op', () => { throw new Error('boom'); });"
+      (eq "br.pgCoreCall('live_comments', old(fill(8 << 20))).ok" "false")
+      (deq "[wireCalls, wireBytes]" "[2, 8 << 20]")
+      (throws "br.pgCoreCall('live_comments', old(fill((8 << 20) + 1)))" "/exceed 8 MiB/")
+      (eq "br.pgCoreCall('live_comments', boomOp).ok" "false")
+      (deq "[wireCalls, wireBytes]" "[3, Buffer.byteLength(js({ op: 'live_comments' }))]")
+      "} finally { JSON.stringify = js; }"
+      ;; (q) shrinking array mid-copy leaves counted nulls
+      "const shrink = () => {"
+      "  const a = [0, 1, 2];"
+      "  return Object.defineProperty(a, 0, { enumerable: true, configurable: true, get() { a.length = 1; return 0; } });"
+      "};"
+      (throws "br.rpcCopy(shrink(), 12)" "/exceed 8 MiB/")
+      (eq "js(br.rpcCopy(shrink(), 13))" "'[0,null,null]'")
+      ;; (r) own-only Wasm caller options + exact rpcCopy wire cap on surrogates/holes/specials
+      "const cc = await br.loadWasm('playground_core', 'opt'), u1 = new Uint8Array([1]), b64u = (r) => Buffer.from(r.bytes).toString();"
+      (throws "cc.callBytes('pg_b64u_encode', u1, Object.defineProperty({}, 'initCap', { value: 0 }))" "/invalid initCap=0/")
+      "const trap = defGet({ initCap: 64 }, 'boom', () => { throw new Error('boom'); });"
+      (eq "b64u(cc.callBytes('pg_b64u_encode', u1, trap))" "'AQ'")
+      "const lone = { '\\ud800': 1, '\\udc00': [, undefined, () => 1, Symbol('s'), NaN, -0, 1e21, {}, []],"
+      "  q: '\\ud83d\"\\t', u: undefined, f: () => 1, y: Symbol('y'), 'k\\u0002\\\\': { toJSON: 5 } };"
+      "const arrX = Object.assign([1, 'x'], { big: 'x'.repeat(9 << 20) });"
+      "for (const v of [lone, arrX, [arrX, { a: arrX }], ['\\u2028\\u{10FFFF}\\x7f'], { e: {}, z: [] }]) {"
+      "  const n = Buffer.byteLength(js(br.rpcCopy(v)));"
+      (eq "js(br.rpcCopy(v, n))" "js(br.rpcCopy(v))")
+      (throws "br.rpcCopy(v, n - 1)" "/exceed 8 MiB/")
+      "}"
+      (eqs
+        ("rj({ arrX })" "'{\"arrX\":[1,\"x\"]}'")
+        ("rj(lone)" "'{\"\\ufffd\":[null,null,null,null,null,0,1e+21,{},[]],\"q\":\"\\ufffd\\\\\"\\\\t\",\"k\\\\u0002\\\\\\\\\":{\"toJSON\":5}}'"))
+      ;; (s) & (o) final-wire cap for overwritten twins + inherited Object.prototype options ignored
+      "const s9 = 'a'.repeat(9 << 20), a9 = new Array(9 << 19).fill(0);"
+      "await capSent(() => { for (const big of [s9, a9]) br.pgCoreCall('app_tab_meta', { '\\ud800': big, '\\ud801': 1 }); });"
+      "const twinWire = '{\"\\ufffd\":1,\"op\":\"app_tab_meta\"}';"
+      (deqs
+        ("sent.filter((w) => w.includes('app_tab_meta'))" "[twinWire, twinWire]")
+        ("[rj(ownTj({ a: 1 }, a9)), rj(ownTj({}, s9)), rj(Object.assign([1], { toJSON: a9 }))]" "['{\"a\":1}', '{}', '[1]']"))
+      (for-throws "bad" "[{ '\\ud800': 1n, '\\ud801': 1 }, { toJSON() { return 1; } }]" "br.rpcCopy(bad)" "unsafe")
+      (throws "br.rpcCopy({ '\\ud800': a9, '\\ud801': 1, k: a9 })" "/exceed 8 MiB/")
+      "const mib = new Uint8Array(1 << 20).fill(7), mibU = Buffer.from(mib).toString('base64url');"
+      "Object.assign(Object.prototype, { hasErrSentinel: true, treatZeroAsError: true, initCap: 0 });"
+      "try {"
+      (eqs ("b64u(cc.callBytes('pg_b64u_encode', u1))" "'AQ'") ("br.pgB64uEncode(new Uint8Array(0))" "''"))
+      (deq "br.pgB64uDecode(mibU, 2 << 20)" "mib")
+      "} finally { delete Object.prototype.hasErrSentinel; delete Object.prototype.treatZeroAsError; delete Object.prototype.initCap; }"
+      ;; (t) & (u) overwritten twin validate-only past 9 MiB sibling, O(V+E) DAG/sparse, standalone root caps
+      "const tBoom = defGet({}, 'g', () => { throw new Error('boom'); }), tCyc = {}, tUp = { k: 1 }, tTj = { toJSON() { return 1; } };"
+      "tCyc.self = tCyc;"
+      "for (const [bad, re] of [[tBoom, /boom/], [1n, unsafe], [tCyc, unsafe], [tUp, unsafe], [new DataView(new ArrayBuffer(1)), unsafe], [tTj, unsafe]]) {"
+      "  tUp['\\ud800'] = { big: s9, bad };"
+      "  tUp['\\ud801'] = 1;"
+      (throws "br.rpcCopy(tUp)" "re")
+      (throws "br.rpcCopy({ '\\ud800': [s9, [bad]], '\\ud801': 1 })" "re")
+      "}"
+      "const tTwin = (x) => rj({ '\\ud800': x, '\\ud801': 1 }), tOne = '{\"\\ufffd\":1}';"
+      (eqs
+        ("tTwin({ big: s9, a: [1, 'x', { n: null }] })" "tOne")
+        ("tTwin(Object.assign([s9], { x: 1n }))" "tOne"))
+      "let tDag = { v: 1 }, tBad = { v: 1n };"
+      "for (let i = 0; i < 40; i++) [tDag, tBad] = [{ l: tDag, r: tDag }, [tBad, tBad]];"
+      "const tSp = [], tSpBad = [], t0 = performance.now();"
+      "tSp[2 ** 32 - 2] = 1;"
+      "tSpBad[2 ** 32 - 2] = 1n;"
+      (deq "[tTwin(tDag), tTwin(tSp)]" "[tOne, tOne]")
+      (for-throws "bad" "[tBad, tSpBad]" "tTwin(bad)" "unsafe")
+      (for-throws "big" "[tSp, { a: tDag }]" "br.rpcCopy(big)" "/exceed 8 MiB/")
+      (ok "performance.now() - t0 < 250" "String(performance.now() - t0)")
+      "for (const [v, n] of [[{}, 2], [[], 2], ['hello', 7], [12345, 5], [true, 4], [false, 5], [null, 4]]) {"
+      (throws "br.rpcCopy(v, n - 1)" "/exceed 8 MiB/")
+      (eq "js(br.rpcCopy(v, n))" "js(v)")
+      "}"
+      (throws "br.rpcCopy('hello', 3)" "/exceed 8 MiB/")))
+)

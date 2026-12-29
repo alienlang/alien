@@ -1,0 +1,198 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_core.aln -- core and red-team scenario steps (Op 0)
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_core
+  (export op-core-redteam)
+
+  (import web_bridge :as b)
+  (import alienpic_pg_ops_a_mods.pga_step_helpers :only (flat-steps hl-classes-steps jor2 like-btns-expr mk-engine r req-aql req-eng set-be walk-like-wal))
+  (import alienpic_pg_ops_a_mods.pga_step_macros :only (jcat jobj outs-spec ropt rp))
+  (import alienpic_pg_ops_a_mods.pga_step_table :only (step-table))
+
+  ;; Op 0 part A: VM hydration, hotReload, backend hot-edit, multipart upload, SSR, AQL, recursion/overflow, WAL compact.
+  (def- op-core-part-a () -> (list any)
+    (let ((like-path (jcat "/api/posts/" (r "targetId") "/like")))
+      (flat-steps (list
+        (list
+          (b/s-wasm-inst "vmInst" (r "vmBytes") (b/jmap nil))
+          (b/s-new "meas" (list "atw" "TextMeasurer")
+            (list (jobj "ctx" (jobj "font" "" "measureText"
+                                (b/jfn (list "s") nil (jobj "width" (b/jmul (b/jlen (b/sstr (r "s"))) 7.5))))
+                        "segmenter" (rp "fenv" "fakeSeg"))))
+          (b/s-call "host" (list "pa" "createLiveAlienPicHost")
+            (list (jobj "vmInstance" (r "vmInst") "mount" (r "mount") "engine" (r "engine") "assetBase" "./assets/"
+                        "win" (r "win") "doc" (r "doc") "measurer" (r "meas")
+                        "raf" (b/jfn (list "fn") (list (b/s-call "_rt" "setTimeout" (list (r "fn") 0))) (r "_rt")))))
+          (b/s-call "startRc" (list "host" "start") (list (b/u8 (r "initAmbc"))))
+          (b/s-sleep 60))
+        (walk-like-wal "_wl1" "likeBtns" "firstLikeBefore" "_ws0" "walBeforeClick"
+          (list (b/s-let "initLiveCnt" (b/jlen (b/jfilter (r "_wl1") "e" (b/jinc (rp "e" "textContent") "AlienPic Live"))))))
+        (list
+          (b/s-call0 (list "likeBtns" 0 "dispatchEvent") (list (jobj "type" "click" "isTrusted" (b/jt))))
+          (b/s-sleep 80))
+        (walk-like-wal "_wl2" "likeBtnsA" "firstLikeAfter" "_ws1" "walAfterClick" nil)
+        (list
+          (b/s-call "presets" (list "ped" "buildPresets") (list (r "uiSrc") (r "backendSrc")))
+          (b/s-call "c0" (list "engine" "compileUi") (list (r "uiSrc")))
+          (b/s-call "c1" (list "engine" "compileUi") (list (rp "presets" "cyberpunk" "ui")))
+          (b/s-call "hrRc" (list "dc" "hotReload") (list (r "host") (rp "c1" "ambc")))
+          (b/s-sleep 30)
+          (b/s-mk "_wl3" "walk" (jobj "root" (r "mount")))
+          (b/s-let "neonCnt" (b/jlen (b/jfilter (r "_wl3") "e" (b/jinc (rp "e" "textContent") "NEON::ALIENPIC"))))
+          (b/s-let "likeBtnsAfterHr" (b/jlen (like-btns-expr "_wl3")))
+          (b/s-call "cBad" (list "engine" "compileUi") (list (rp "cCore" "badUiSrc")))
+          (b/s-let "vmStateAfterBad" (rp "host" "state"))
+          (b/s-call "cNew" (list "engine" "compileUi")
+            (list (b/jrepAll (b/jrep1 (r "uiSrc") "(ts str))" "(toast str))") "State-ts" "State-toast")))
+          (set-be "chkSuper" "engine" (rp "presets" "superlikes" "backend"))
+          (b/s-call0 (list "host" "pushFeedToVm") nil)
+          (b/s-sleep 30)
+          (req-eng "_tfR" "engine" "GET" "/api/feed" nil)
+          (b/s-let "topFeed" (b/jparse (rp "_tfR" "body")))
+          (b/s-let "targetId" (rp "topFeed" "posts" 0 "id"))
+          (b/s-let "likesBefore" (rp "topFeed" "posts" 0 "likes"))
+          (req-eng "likeResp" "engine" "POST" like-path nil)
+          (set-be "chkAuth" "engine" (rp "presets" "auth_route" "backend"))
+          (req-eng "rej" "engine" "POST" like-path (list (cons "useAuth" (b/jf))))
+          (req-eng "okAuth" "engine" "POST" like-path (list (cons "useAuth" (b/jt))))
+          (req-eng "lb" "engine" "GET" "/api/leaderboard" nil)
+          (b/s-call "chkBad" (list "engine" "checkBackend") (list (rp "cCore" "dupRouteSrc")))
+          (b/s-call "mp" (list "pa" "buildMultipartBody")
+            (list (jobj "world" "Titan" "caption" (rp "cCore" "xssCaption") "photoBytes" (b/u8 (rp "cCore" "jpegBytes")))))
+          (req-eng "up" "engine" "POST" "/api/posts"
+            (list (cons "contentType" (rp "mp" "contentType")) (cons "bodyBytes" (rp "mp" "bodyBytes"))))
+          (b/s-let "upBody" (b/jparse (rp "up" "body")))
+          (b/s-let "newPostId" (rp "upBody" "id"))
+          (b/s-call "_su" (list "engine" "getMediaUrl") (list (jcat "u_" (r "newPostId"))))
+          (b/s-let "storedUrl" (jor2 (r "_su") ""))
+          (b/s-let "decodedHex"
+            (b/jcond (b/jinc (r "storedUrl") ",") (b/hexof (b/b64 (rp (b/jsplit (r "storedUrl") ",") 1))) ""))
+          (req-eng "ssr" "engine" "GET" (jcat "/p/" (r "newPostId")) nil))
+        (step-table aql "engine"
+          ("showT" "(tables)") ("rawSql" (rp "cCore" "rawSql"))
+          ("ins" (rp "presets" "aql_boost" "aql")) ("upd" (rp "cCore" "updAql")))
+        (mk-engine "engine2" nil)
+        (step-table aql "engine2"
+          ("selReload" (rp "cCore" "selAql")) ("grpRes" (rp "cCore" "grpAql"))
+          ("rendRes" (rp "cCore" "rendAql")) ("ddlRes" (rp "cCore" "ddlAql")) ("wideRes" (rp "cCore" "wideAndAql")))
+        (list
+          (set-be "recChk" "engine2" (rp "cCore" "deepRecSrc"))
+          (req-eng "recResp" "engine2" "GET" "/api/deep-rec" nil)
+          (set-be "tailChk" "engine2" (rp "cCore" "tailRecSrc"))
+          (req-eng "tailResp" "engine2" "GET" "/api/tail-rec" nil)
+          (set-be "deepChk" "engine2" (rp "cCore" "deepNestedSrc")))
+        (step-table gets "engine2"
+          ("deepLetResp" "/api/deep-let") ("deepCondResp" "/api/deep-cond")
+          ("mulOvfResp" "/api/mul-ovf") ("negOvfResp" "/api/neg-ovf"))
+        (list (b/s-call0 (list "engine2" "setBackendSrc") (list (rp "presets" "auth_route" "backend"))))
+        (req-aql "delRes" "engine2" (rp "cCore" "delAql"))
+        (list
+          ;; comment until the WAL is compacted, then reopen a copy holding only the image parts, as bundles once did
+          (b/s-let "cw" (jobj "walBytes" 0)) (b/s-let "cwN" 0)
+          (b/s-while (b/jand (list (b/jne (rp "cw" "walBytes") 36) (b/jlt (r "cwN") 200)))
+            (list (req-eng "cw" "engine2" "POST" (jcat "/api/posts/" (r "newPostId") "/comments")
+                    (list (cons "silent" (b/jt)) (cons "body" (b/jstr (jobj "body" (b/rep "w" 490))))))
+                  (b/s-inc "cwN" 1)))
+          (b/s-call "bundleNow" (list "sharedStore" "get") (list "db_bundle"))
+          (b/s-let "compactedWalLen" (b/jlen (b/b64 (rp "bundleNow" "wal_b64"))))
+          (b/s-call "oldStore" (list "pe" "createKvStorage") (list (b/jt)))
+          (b/s-call0 (list "oldStore" "set")
+            (list "db_bundle" (jobj "manifest_b64" (rp "bundleNow" "manifest_b64")
+                                    "ckpt_b64" (rp "bundleNow" "ckpt_b64") "wal_b64" (rp "bundleNow" "wal_b64")))))
+        (mk-engine "engine3" (list (cons "storage" (r "oldStore"))))
+        (list
+          (req-eng "_pcR" "engine3" "GET" (jcat "/api/posts/" (r "newPostId")) nil)
+          (b/s-let "postCheck" (b/jparse (rp "_pcR" "body")))
+          (b/s-call0 (list "engine3" "close") nil))))))
+
+  ;; Op 0 part B: Red-team checks + syntax highlighter + emit combined core_redteam outputs.
+  (def- op-core-part-b () -> (list any)
+    (let ((big-post (jcat "/api/posts/" (r "bigId")))
+          (big-like (jobj "method" "POST" "path" (jcat "/api/posts/" (r "bigId") "/like"))))
+      (flat-steps (list
+        (list
+          (b/s-mk "bigJpeg" "big_jpeg" (jobj "len" 798720))
+          (b/s-call "bigMp" (list "pa" "buildMultipartBody")
+            (list (jobj "world" "Europa" "caption" "Large photo test" "photoBytes" (r "bigJpeg"))))
+          (req-eng "bigUp" "engine2" "POST" "/api/posts"
+            (list (cons "contentType" (rp "bigMp" "contentType")) (cons "bodyBytes" (rp "bigMp" "bodyBytes"))))
+          (b/s-let "bigId" (rp (b/jparse (rp "bigUp" "body")) "id"))
+          (b/s-call "_bsu" (list "engine2" "getMediaUrl") (list (jcat "u_" (r "bigId"))))
+          (b/s-let "bigStoredLen" (b/jlen (b/b64 (rp (b/jsplit (r "_bsu") ",") 1))))
+          (req-eng "_pbR" "engine2" "GET" big-post nil)
+          (b/s-let "pBefore" (rp (b/jparse (rp "_pbR" "body")) "post" "likes"))
+          (b/s-start "_c0" (list "engine2" "request") (list big-like))
+          (b/s-start "_c1" (list "engine2" "request") (list big-like))
+          (b/s-start "_c2" (list "engine2" "request") (list big-like))
+          (b/s-start "_c3" (list "engine2" "request") (list big-like))
+          (b/s-all "conc" (list (r "_c0") (r "_c1") (r "_c2") (r "_c3")))
+          (req-eng "_paR" "engine2" "GET" big-post nil)
+          (b/s-let "pAfter" (rp (b/jparse (rp "_paR" "body")) "post" "likes"))
+          (b/s-let "strictBe"
+            (jcat (b/jrep1 (r "backendSrc") "(config :require-auth nil)" "(config :require-auth t)")
+                  "\n(route \"POST\" \"/api/custom-write\" (json-obj \"user\" (current-user)))\n"))
+          (set-be "strictChk" "engine2" (r "strictBe"))
+          (req-eng "dmlU" "engine2" "POST" "/api/aql"
+            (list (cons "body" "{\"aql\":\"(delete posts :where (= id 1))\"}") (cons "useAuth" (b/jf))))
+          (req-eng "custU" "engine2" "POST" "/api/custom-write" (list (cons "useAuth" (b/jf))))
+          (req-eng "authC" "engine2" "POST" "/api/custom-write" (list (cons "useAuth" (b/jt))))
+          (b/s-let "negAqlStatuses" (b/jvec))
+          (b/s-each "_nq" (rp "cCore" "negAqls")
+            (list (req-eng "_nr" "engine2" "POST" "/api/aql" (list (cons "body" (b/jstr (jobj "aql" (r "_nq"))))))
+                  (b/s-push "negAqlStatuses" (rp "_nr" "status")))))
+        (step-table aql "engine2"
+          ("likePrefix" (rp "cCore" "likePrefixAql")) ("likeNoMatch" (rp "cCore" "likeNoMatchAql")))
+        (list (set-be "advChk" "engine2" (rp "cCore" "advBeSrc")))
+        (step-table gets "engine2" ("boomR" "/api/boom") ("eqR" "/api/eq"))
+        (list
+          (req-eng "obmR" "engine2" "POST" "/api/posts/99999/bookmark" nil)
+          (req-eng "ocmR" "engine2" "POST" "/api/posts/99999/comments" (list (cons "body" "{\"body\":\"hi\"}")))
+          (set-be "rlChk" "engine2" "(config :rate-limit-cap 1)")
+          (req-eng "rlR" "engine2" "GET" "/api/feed" nil)
+          (b/s-call "packed" (list "pa" "packFeedItemEvent") (list (rp "cCore" "packInput")))
+          (b/s-call "codeEl" (list "doc" "createElement") (list "code")))
+        (hl-classes-steps "alnClasses" "hlAln")
+        (hl-classes-steps "aqlClasses" "hlAql")
+        (list
+          (b/s-call0 (list "host" "destroy") nil)
+          (b/s-call0 (list "engine2" "close") nil)
+          (outs-spec
+            (id "startRc" "initLiveCnt" "firstLikeBefore" "firstLikeAfter" "walBeforeClick" "walAfterClick"
+                "hrRc" "neonCnt" "likeBtnsAfterHr" "vmStateAfterBad" "chkSuper" "likesBefore" "newPostId"
+                "decodedHex" "showT" "rawSql" "ins" "upd" "selReload" "grpRes" "rendRes" "ddlRes" "wideRes"
+                "delRes" "compactedWalLen" "bigStoredLen" "pBefore" "pAfter" "negAqlStatuses"
+                "packed" "alnClasses" "aqlClasses")
+            (ok ("c0Ok" "c0") ("c1Ok" "c1") ("cBadOk" "cBad") ("cNewOk" "cNew") ("chkAuthOk" "chkAuth")
+                ("chkBadOk" "chkBad") ("recChkOk" "recChk") ("tailChkOk" "tailChk") ("deepChkOk" "deepChk")
+                ("strictChkOk" "strictChk") ("advChkOk" "advChk") ("rlChkOk" "rlChk"))
+            (st ("compactStatus" "cw") ("likeStatus" "likeResp") ("rejStatus" "rej") ("okAuthStatus" "okAuth") ("lbStatus" "lb")
+                ("upStatus" "up") ("ssrStatus" "ssr") ("recStatus" "recResp") ("tailStatus" "tailResp")
+                ("deepLetStatus" "deepLetResp") ("deepCondStatus" "deepCondResp")
+                ("mulOvfStatus" "mulOvfResp") ("negOvfStatus" "negOvfResp") ("bigUpStatus" "bigUp")
+                ("dmlUnauth" "dmlU") ("customUnauth" "custU") ("authedCustomStatus" "authC")
+                ("boomStatus" "boomR") ("orphanBm" "obmR") ("orphanCm" "ocmR") ("rlStatus" "rlR"))
+            (p "cyberUi" "presets" "cyberpunk" "ui")
+            (p "c0Hash" "c0" "schemaHash") (p "c1Hash" "c1" "schemaHash") (p "c1Ms" "c1" "ms")
+            (p "cNewHash" "cNew" "schemaHash")
+            (p "topCap0" "topFeed" "posts" 0 "caption")
+            (p "topLikes0" "topFeed" "posts" 0 "likes") (p "topLikes1" "topFeed" "posts" 1 "likes")
+            (p "ssrBody" "ssr" "body") (p "recBody" "recResp" "body") (p "tailBody" "tailResp" "body")
+            (p "deepLetBody" "deepLetResp" "body") (p "deepCondBody" "deepCondResp" "body")
+            (p "mulOvfBody" "mulOvfResp" "body") (p "negOvfBody" "negOvfResp" "body")
+            (or-s "cBadErr" "cBad" "error") (or-s "cNewErr" "cNew" "error")
+            (kv "likeCount" (b/jlen (r "likeBtns")))
+            (kv "likeBodyLikes" (rp (b/jparse (rp "likeResp" "body")) "likes"))
+            (kv "lbMode" (rp (b/jparse (rp "lb" "body")) "mode"))
+            (kv "storedUrlPfx" (b/jslice (r "storedUrl") 0 23))
+            (kv "hasBundle" (b/sbool (b/jand (list (ropt "bundleNow" "manifest_b64") (ropt "bundleNow" "ckpt_b64")))))
+            (kv "postCheckId" (jor2 (ropt "postCheck" "post" "id") -1))
+            (kv "bigExpectedLen" (b/jlen (r "bigJpeg")))
+            (kv "concStatuses" (b/jmap-arr (r "conc") "r" (rp "r" "status")))
+            (kv "authedCustomUser" (rp (b/jparse (rp "authC" "body")) "user"))
+            (kv "likePrefixRows" (jor2 (ropt "likePrefix" "body" "rows") (b/jvec)))
+            (kv "likeNoMatchLen" (b/jlen (jor2 (ropt "likeNoMatch" "body" "rows") (b/jvec))))
+            (kv "eqRes" (b/jparse (rp "eqR" "body")))))))))
+
+  ;; Combined Op 0: core_redteam.
+  (def op-core-redteam () -> (list any) (append (op-core-part-a) (op-core-part-b)))
+)

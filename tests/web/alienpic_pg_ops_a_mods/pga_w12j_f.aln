@@ -1,0 +1,109 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_w12j_f.aln -- Node.js W12J part F (validate-only, crypto, twin deletion)
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_w12j_f
+  (export w12j-js-f)
+
+  (import alienpic_pg_ops_a_mods.pga_js :only (js-block))
+
+  ;; Node.js W12J part F: own-index validate-only, op-only cap, post-rank resume, validateCommit replies, Node 18 crypto, CString, twin deletion.
+  (def w12j-js-f () -> str
+    (js-block
+      ;; (v) own-index validate-only + slot deletion never falls through to prototype getters
+      (throws "tTwin(Object.defineProperty([s9], 1, { value: 1n, enumerable: false }))" "unsafe")
+      (throws "br.rpcCopy({ k: Object.defineProperty([0], 1, { value: 1n }) })" "unsafe")
+      "let vHits = 0;"
+      "const vTrap = { configurable: true, get() { vHits++; return 1n; } };"
+      "Object.defineProperty(Array.prototype, 1, vTrap);"
+      "Object.defineProperty(Object.prototype, 'z', vTrap);"
+      "try {"
+      "  const vArr = (a = [0, 0]) => defGet(a, 0, () => (delete a[1], 0));"
+      "  const vObj = (o = { y: 0, z: 1 }) => defGet(o, 'y', () => (delete o.z, 1));"
+      (deq "[tTwin([s9, vArr()]), tTwin({ big: s9, o: vObj() })]" "[tOne, tOne]")
+      (eq "rj({ a: vArr(), o: vObj() })" "'{\"a\":[0,null],\"o\":{\"y\":1}}'")
+      "} finally { delete Array.prototype[1]; delete Object.prototype.z; }"
+      (eq "vHits" "0")
+      ;; (w) op-only wire budget
+      "const wOp = 'x'.repeat((8 << 20) - 9);"
+      "await capSent(() => { assert.ok(br.pgCoreCall(wOp).error.startsWith('Unknown pg_core_call op')); });"
+      (deq "sent.map((w) => Buffer.byteLength(w))" "[8 << 20]")
+      (throws "br.pgCoreCall(wOp + 'x')" "/exceed 8 MiB/")
+      ;; (x) & (y)-(y8) post-rank resume over 8 MiB, own-ok validate replies, near-cap denials, throwing getters
+      "const { h: xh, run: xPush, wires: xWires } = await mkFeedHost(true);"
+      "const xEmpty = js({ posts: [], total: 0, tx_id: 3 }), xUnr = await xPush(xEmpty, null);"
+      (deq "[...xUnr.slice(0, 3), xUnr[4]]" "[200, true, xEmpty, 1]")
+      "const xRes = '\"res\":{\"posts\":[],\"scores\"', xRankW = () => Buffer.byteLength(xWires.find((w) => w.includes(xRes)));"
+      "for (const validateCommit of [undefined, vc]) {"
+      "  const xPad = (n) => ({ posts: [], scores: { pad: 'x'.repeat(n) }, validateCommit });"
+      "  await xPush(xEmpty, xPad(0));"
+      (deq "await xPush(xEmpty, xPad(8388607 - xRankW()))" "xUnr")
+      (eq "xRankW()" "8388607")
+      "}"
+      "const xVal = (validateCommit) => ({ posts: mlp, scores: sc, validateCommit });"
+      (deq "await xPush(good, xVal(() => ({ denied: true, error: 'E'.repeat(9 << 20) })))" "[403, false, 'E'.repeat(1024), [], 0]")
+      "const xOk = await xPush(good, xVal(() => ({ ok: true, blob: s9 })));"
+      (ok "xOk[0] === 200 && js(xOk[3]).includes('ML Ranked') && xOk[4] === 1" "js(xOk).slice(0, 300)")
+      "const yUnr = await xPush(good, null);"
+      "for (const reply of [() => Object.create({ ok: true }), () => ({ ok: true, then() {} }),"
+      "  () => Object.assign(() => 0, { ok: true }), () => Object.assign(Promise.reject(new Error('late')), { ok: true })])"
+      (deq "await xPush(good, xVal(reply))" "yUnr")
+      "await new Promise((r) => setImmediate(r));"
+      "const yBody = (n) => js({ posts: [], total: 0, tx_id: 3, pad: 'x'.repeat(n) });"
+      "const yDen = { denied: true, error: 'E'.repeat(1024) };"
+      "await xPush(yBody(0), yDen);"
+      "const yWire = Buffer.byteLength(xWires.find((w) => w.includes('\"res\":{\"denied\"')));"
+      "const yErr = Buffer.byteLength(',\"error\":' + js(yDen.error));"
+      (deqs
+        ("await xPush(yBody((8 << 20) - yWire + 1), yDen)" "[403, false, 'ERR_CAP_DENIED', [], 0]")
+        ("await xPush(yBody((8 << 20) - yWire + 1 + yErr), yDen)" "[403, false, 'ERR_CAP_DENIED', [], 0]"))
+      "const yVal = { posts: [], validateCommit: () => yDen };"
+      "await xPush(yBody(0), yVal);"
+      "const yFit = (8 << 20) - Buffer.byteLength(xWires.find((w) => w.includes('\"hasVal\":true')));"
+      (deq "await xPush(yBody(yFit), yVal)" "[403, false, yDen.error, [], 0]")
+      "for (const validateCommit of [() => ({ ok: false }), undefined])"
+      (deq "await xPush(good, { posts: mlp, validateCommit })" "yUnr")
+      (ok "js((await xPush(good, { posts: mlp, validateCommit: vc }))[3]).includes('ML Ranked')")
+      (deq "await xPush(good, xVal(() => ({ ok: true, denied: true, error: 'no' })))" "[403, false, 'no', [], 0]")
+      "let yCalls = 0;"
+      "const yBig = { posts: [], validateCommit: () => (yCalls++, yDen) };"
+      (deq "await xPush(yBody(0), yBig, 'x'.repeat(8388096))" "[403, false, yDen.error, [], 0]")
+      (eq "yCalls" "1")
+      (ok "xWires.some((w) => w.includes('\"rankMode\":\"1\"'))")
+      "let yOks = 0;"
+      "const yBoom = () => { throw new Error('getter'); }, yOk = () => (yOks++, yBoom());"
+      "for (const [reply, why] of ["
+      "  [() => defGet({ denied: true, ok: true }, 'error', yBoom), 'ERR_CAP_DENIED'],"
+      "  [() => defGet({ denied: true, error: 'no' }, 'ok', yOk), 'no'],"
+      "  [() => defGet(defGet({ denied: true }, 'ok', yOk), 'error', yBoom), 'ERR_CAP_DENIED'],"
+      "  [() => defGet({ denied: true }, 'then', yBoom), 'ERR_CAP_DENIED'],"
+      "  [() => defGet({ ok: true }, 'denied', yBoom), 'ERR_CAP_DENIED'],"
+      "  [() => Object.assign(Object.create({ get denied() { return true; } }), { ok: true }), 'ERR_CAP_DENIED']])"
+      (deq "await xPush(good, xVal(reply))" "[403, false, why, [], 0]")
+      (eq "yOks" "0")
+      (deq "await xPush(good, xVal(() => defGet({}, 'ok', yBoom)))" "yUnr")
+      "let yTj = 0;"
+      "const yCount = () => defGet({}, 'toJSON', () => ++yTj);"
+      (deq "[rj(yCount()), yTj]" "['{\"toJSON\":1}', 1]")
+      "br.rpcCopy({ '\\ud800': yCount(), '\\ud801': 1 });"
+      (eq "yTj" "2")
+      "xh.destroy();"
+      ;; (y3), (y4), (z) Node 18 crypto fallback, readWasmCString bounds, twin deletion
+      "const yCrypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto');"
+      "delete globalThis.crypto;"
+      "try {"
+      "  const lh18 = await import(pathToFileURL(d + '/playground_live_host.mjs').href + '?node18');"
+      "  const yType = () => lh18.buildMultipartBody({ world: 'Europa', caption: 'c' }).contentType;"
+      "  const [ya, yb] = [yType(), yType()];"
+      (ok "ya.startsWith('multipart/form-data; boundary=') && ya !== yb" "ya + ' ' + yb")
+      "} finally { if (yCrypto) Object.defineProperty(globalThis, 'crypto', yCrypto); else delete globalThis.crypto; }"
+      "const yRt = await imp('playground_wasm_rt.mjs'), yMem = { buffer: new Uint8Array(64).fill(65).buffer };"
+      (deq "[[16, -20], [16, 0], [-1, 4], [60, 4]].map((a) => yRt.readWasmCString(yMem, ...a))" "['', '', '', 'AAAA']")
+      "const zTwin = (x) => { const o = { '\\ud800': x, get g() { delete o['\\ud801']; return 0; }, '\\ud801': 2 }; return o; };"
+      "const zWant = '{\"\\ufffd\":\"keep\",\"g\":0}', zLen = Buffer.byteLength(zWant);"
+      (eq "js(br.rpcCopy(zTwin('keep'), zLen))" "zWant")
+      (throws "br.rpcCopy(zTwin('keep'), zLen - 1)" "/exceed 8 MiB/")
+      (for-throws "big" "[s9, [s9], { s9 }]" "br.rpcCopy(zTwin(big))" "/exceed 8 MiB/")
+      "const z3 = { '\\ud800': 1, '\\ud801': { a: 'mid' }, get g() { delete z3['\\ud802']; return 0; }, '\\ud802': 3 };"
+      (eq "rj(z3)" "'{\"\\ufffd\":{\"a\":\"mid\"},\"g\":0}'")
+      "console.log('W12J_PURE_FLOWS_OK');"))
+)

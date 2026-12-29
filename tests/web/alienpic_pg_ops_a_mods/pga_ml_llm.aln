@@ -1,0 +1,188 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_ml_llm.aln -- ML and LLM scenario steps (Op 2)
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_ml_llm
+  (export op-ml-llm)
+
+  (import web_bridge :as b)
+  (import alienpic_pg_ops_a_mods.pga_step_helpers :only (exec-like flat-steps jor2 mk-like-tok ml-init-lin ml-train r req-eng set-be wjson wjson-ext))
+  (import alienpic_pg_ops_a_mods.pga_step_macros :only (jarr jobj outs-spec ropt rp))
+  (import alienpic_pg_ops_a_mods.pga_step_table :only (step-table))
+
+  ;; Op 2 part A: ML validation, sealed eval, configs, Box-Muller, Gate B, multi-step AdamW, negative ML, parity.
+  (def- op-ml-part-a () -> (list any)
+    (let ((bad-row (jarr 1e39 0.5 0.5 0.5 0.5 0.5 0.5 0.5 1 0 0))
+          (rec (r "recB64"))
+          (tr-slice (lambda (s e) (b/jslice (rp "mlSp" "train") s e))))
+      (flat-steps (list
+        (list
+          (b/s-call "vRec" "mlCall" (list "ml_validate_pack" (rp "packBytes" "recsys_pretrained")))
+          (b/s-xor "badAlnm" (rp "packBytes" "recsys_pretrained") -1 255)
+          (b/s-call "bAlnm" "mlCall" (list "ml_validate_pack" (r "badAlnm")))
+          (b/s-call "sVal" "whCall" (list "wh_validate_import" (r "sealedBytes")))
+          (b/s-call "sB64" (list "pp" "bytesToBase64") (list (r "sealedBytes")))
+          (wjson "sSp" "whCall" "wh_extract_ml_split"
+            (jobj "engagement_events_b64" (r "sB64") "table_name" "sealed_engagement_test" "max_train" 1000 "max_val" 1000))
+          (b/s-call "sRows" (list "sSp" "train" "concat") (list (rp "sSp" "val")))
+          (wjson "sEval" "mlCall" "ml_eval_split" (jobj "pack_b64" rec "rows" (r "sRows")))
+          (wjson "mlSp" "whCall" "wh_extract_ml_split" (jobj "engagement_events_b64" (r "e1500B64") "max_train" 200 "max_val" 120))
+          (wjson-ext "mlSp480" "whCall" "wh_extract_ml_split"
+            (jobj "engagement_events_b64" (r "e1500B64") "max_train" 480 "max_val" 160) 524288)
+          (b/s-let "cfgChecks" (b/jvec))
+          (b/s-call "_cc0" "mlCall" (list "ml_check_config" (b/utf8 (r "modelDefaultSrc"))))
+          (b/s-push "cfgChecks" (r "_cc0"))
+          (b/s-each "_mc" (rp "cMl" "mlCfgs")
+            (list (b/s-call "_cc" "mlCall" (list "ml_check_config" (b/utf8 (r "_mc")))) (b/s-push "cfgChecks" (r "_cc"))))
+          (wjson "badEv" "mlCall" "ml_eval_split" (jobj "pack_b64" rec "rows" (jarr bad-row (rp "mlSp" "val" 0))))
+          (ml-train "badTr" rec (jarr bad-row) 0.035 "adamw" nil)
+          (wjson "badSc1" "mlCall" "ml_score_online" (jobj "pack_b64" rec "mode" "engagement" "posts" (jarr 123)))
+          (wjson "badSc2" "mlCall" "ml_score_online" (jobj "pack_b64" rec "mode" "engagement" "posts" (jarr (b/jn))))
+          (wjson "initBox" "mlCall" "ml_init_pack" (jobj "model_src" "(ml-model (:arch \"mlp\") (:hidden-dims (32 32)))" "seed" 99))
+          (b/s-mk "bmSt" "f32_pack_stats" (jobj "b64" (rp "initBox" "pack_b64")))
+          (wjson "initLin" "mlCall" "ml_init_pack"
+            (jobj "model_src" (b/jrep1 (b/jrep1 (r "modelDefaultSrc") ":arch \"dcnv2\"" ":arch \"linear\"")
+                                       "(:hidden-dims (12 6))" "(:hidden-dims ())")
+                  "world_priors_json" (b/jstr (rp "mlSp" "world_priors")) "seed" 7))
+          (ml-train "trStep" (rp "initLin" "pack_b64") (tr-slice 0 48) 0.05 "adamw" nil)
+          (b/s-let "gBatch" (tr-slice 0 24))
+          (b/s-let "gateB" (b/jvec))
+          (b/s-each "_gc" (rp "cMl" "gateBCases")
+            (list
+              (wjson "_ir" "mlCall" "ml_init_pack" (jobj "model_src" (rp "_gc" 1) "seed" 42))
+              (ml-train "_sr" (rp "_ir" "pack_b64") (r "gBatch") 0.04 (rp "_gc" 2) nil)
+              (b/s-push "gateB" (jobj
+                "tag" (rp "_gc" 0) "opt" (rp "_gc" 2) "wTol" (rp "_gc" 3)
+                "initOk" (rp "_ir" "ok") "stepOk" (rp "_sr" "ok") "pack_b64" (rp "_ir" "pack_b64")
+                "req" (jobj "batch" (r "gBatch") "lr" 0.04 "optimizer" (rp "_gc" 2)) "step" (r "_sr")))))
+          (wjson "initM" "mlCall" "ml_init_pack"
+            (jobj "model_src" "(ml-model (:arch \"dcnv2\") (:cross-layers 1) (:hidden-dims (12 6)))" "seed" 77))
+          (b/s-let "b0" (tr-slice 0 16)) (b/s-let "b1" (tr-slice 16 32)) (b/s-let "b2" (tr-slice 32 48))
+          (ml-train "s1" (rp "initM" "pack_b64") (r "b0") 0.035 "adamw" nil)
+          (ml-train "s2" (rp "s1" "pack_b64") (r "b1") 0.035 "adamw" (list (cons "opt_state_b64" (rp "s1" "opt_state_b64"))))
+          (ml-train "s3" (rp "s2" "pack_b64") (r "b2") 0.035 "adamw" (list (cons "opt_state_b64" (rp "s2" "opt_state_b64"))))
+          (b/s-mk "bigPriors" "big_priors" (jobj "n" 2000))
+          (ml-init-lin "nm1" "{") (ml-init-lin "nm2" 17)
+          (ml-train "nm3" rec (jarr (jarr 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 2 0 0)) 0.035 "adamw" nil)
+          (ml-train "nm4" rec (tr-slice 0 4) 0.035 "adamw" (list (cons "opt_state_b64" 12345)))
+          (ml-train "nm5" rec (jarr (jarr 1e38 1e38 1e38 1e38 1e38 1e38 1e38 1e38 1 1 1)) 0.035 "adamw" nil)
+          (ml-init-lin "nm6" (b/jstr (r "bigPriors")))
+          (ml-train "nm7" rec (tr-slice 0 2) 0.035 "sgd" (list (cons "step" -1)))
+          (ml-train "nm8" rec (tr-slice 0 2) 0.035 "sgd" (list (cons "step" 1000000000)))
+          (wjson "nm9" "mlCall" "ml_eval_split"
+            (jobj "pack_b64" rec "rows" (jarr (jarr 1e40 0.5 0.5 0.5 0.5 0.5 0.5 0.5 1 0 0)))))
+        (step-table ml-val "cMl"
+          ("nm10" "badInDimB64") ("nm11" "badMaskB64") ("nm12" "goodMetaRewriteB64"))
+        (list
+          (wjson "scLive" "mlCall" "ml_score_online"
+            (jobj "pack_b64" rec "explorer_world" (rp "cMl" "parity" "explorer_world")
+                  "now_unix" (rp "cMl" "parity" "now_unix") "mode" "engagement" "posts" (rp "cMl" "parity" "posts")))
+          (set-be "prefChk" "engine"
+            (b/jrep1 (r "backendSrc") "(config :caption-prefix \"\")" "(config :caption-prefix \"[PREFIX_12345] \")"))
+          (b/s-call "candsRes" (list "engine" "getFeedCandidates") (list (b/jmap nil))))))))
+
+  ;; Op 2 part B: LLM Gate A, OOD prompts, confirm tokens, ALNM fuzz, LLM stateless cache + emit.
+  (def- op-ml-part-b () -> (list any)
+    (let ((like24 (jobj "tool" "like_post" "post_id" 24))
+          (eu-prompt "U: show europa photos\nA: "))
+      (flat-steps (list
+        (list
+          (b/s-call "vLlm" "llmCall" (list "llm_validate_pack" (rp "packBytes" "alienpic_agent_llm_q8")))
+          (b/s-xor "badLlm" (rp "packBytes" "alienpic_agent_llm_q8") -1 255)
+          (b/s-call "bLlm" "llmCall" (list "llm_validate_pack" (r "badLlm")))
+          (wjson-ext "gateAEval" "llmCall" "llm_eval_logits"
+            (jobj "pack_b64" (r "llmB64") "token_ids" (rp "cMl" "gateATids")) 262144)
+          (b/s-let "oodRes" (b/jvec))
+          (b/s-each "_op" (rp "cMl" "oodPrompts")
+            (list (wjson "_gr" "llmCall" "llm_generate"
+                    (jobj "pack_b64" (r "llmB64") "prompt" (r "_op") "max_new_tokens" 32
+                          "temperature" 0.0 "json_grammar" (b/jf)))
+                  (b/s-push "oodRes" (jobj "status" (jor2 (rp "_gr" "status") "") "text" (jor2 (rp "_gr" "text") "")))))
+          (b/s-call "vTrunc" (list "pe" "validateAgentToolCall") (list like24 (jobj "status" "truncated")))
+          (b/s-call "vDrop" (list "pe" "validateAgentToolCall") (list (jobj "tool" "drop_all_tables") (jobj "status" "complete")))
+          (b/s-call "vLike" (list "pe" "validateAgentToolCall") (list like24 (jobj "status" "complete")))
+          (b/s-call "tok" (list "engine" "createPendingConfirmToken")
+            (list (jobj "action" (rp "vLike" "action") "normalizedArgs" (rp "vLike" "normalizedArgs") "llmGenId" 5))))
+        (step-table toks nil ("tokTamp" 99 5) ("tokGen" 24 6) ("tokOk" 24 5) ("tokRep" 24 5))
+        (list
+          (mk-like-tok "tok2" 7)
+          (exec-like "execOk" "tok2" 7)
+          (mk-like-tok "tok3" 8)
+          (b/s-call "bdl" (list "sharedStore" "get") (list "db_bundle"))
+          (b/s-call "tab2" (list "pe" "createPlaygroundEngine")
+            (list (jobj "compilerWasmBytes" (r "compBytes") "backendWasmBytes" (r "backBytes") "storage" (r "sharedStore"))))
+          (b/s-call0 (list "tab2" "init") (list (r "backendSrc"))) ; another tab moves the database before the confirmation
+          (req-eng "_t2" "tab2" "POST" "/api/posts/23/like" nil) (b/s-call0 (list "tab2" "close") nil)
+          (exec-like "execStale" "tok3" 8)
+          (b/s-call0 (list "sharedStore" "set") (list "db_bundle" (r "bdl")))
+          (b/s-let "alnmFuzzOk" (b/jvec))
+          (b/s-each "_f" (rp "cMl" "alnmFuzz")
+            (list
+              (b/s-let "_base" (b/jcond (rp "_f" "isLlm") (rp "packBytes" "alienpic_agent_llm_q8") (rp "packBytes" "recsys_pretrained")))
+              (b/s-let "_k" (rp "_f" "kind"))
+              (b/s-if (b/jeq (r "_k") 0)
+                (list (b/s-call "_ml" (list "Math" "min") (list 64 (b/jlen (r "_base"))))
+                      (b/s-let "_m" (b/jslice (r "_base") 0 (b/jmod (rp "_f" "p1") (r "_ml"))))))
+              (b/s-if (b/jeq (r "_k") 1)
+                (list (b/s-let "_m" (b/jslice (r "_base") 0 (b/jundef)))
+                      (b/s-let "_ix" (b/jmod (rp "_f" "p1") (b/jlen (r "_m"))))
+                      (b/s-xor "_m" (r "_m") 0 0)
+                      (b/s-set "_m" (r "_ix") (b/jmod (b/jadd (rp "_m" (r "_ix")) (rp "_f" "p2")) 256))))
+              (b/s-if (b/jeq (r "_k") 2) (list (b/s-let "_m" (b/u8 (rp "_f" "junk")))))
+              (b/s-if (b/jeq (r "_k") 3) (list (b/s-let "_m" (b/jslice (r "_base") 0 (b/jundef))) (b/s-set "_m" 0 88)))
+              (b/s-if (b/jge (r "_k") 4)
+                (list (b/s-let "_m" (b/u8 (b/jadd (b/jlen (r "_base")) 13))) (b/s-call0 (list "_m" "set") (list (r "_base") 0))))
+              (b/s-if2 (rp "_f" "isLlm")
+                (list (b/s-call "_vr" "llmCall" (list "llm_validate_pack" (r "_m"))))
+                (list (b/s-call "_vr" "mlCall" (list "ml_validate_pack" (r "_m")))))
+              (b/s-push "alnmFuzzOk" (rp "_vr" "ok"))))
+          (b/s-call "mlPost" "mlCall" (list "ml_validate_pack" (rp "packBytes" "recsys_pretrained")))
+          (b/s-call "llmPost" "llmCall" (list "llm_validate_pack" (rp "packBytes" "alienpic_agent_llm_q8")))
+          (b/s-wasm-mod "llmMod" (r "llmWasmBin"))
+          (b/s-call "llmCache" (list "pwrt" "createStatelessWasmCaller")
+            (list (jobj "module" (r "llmMod") "maxLinearBytes" 67108864
+                        "largePayloadThreshold" 50331648 "label" "llm_cache_test"))))
+        (step-table llm-gen nil
+          ("lg1" "llmB64" eu-prompt) ("lgB" "llmB64" "U: rank by virality\nA: ") ("lg2" "llmB64" eu-prompt))
+        (list
+          (b/s-xor "badLlm2" (rp "packBytes" "alienpic_agent_llm_q8") -1 1)
+          (b/s-call "badLlm2B64" (list "pp" "bytesToBase64") (list (r "badLlm2"))))
+        (step-table llm-gen nil ("lgBad" "badLlm2B64" eu-prompt) ("lgStill" "llmB64" eu-prompt))
+        (list
+          (outs-spec
+            (id "cfgChecks" "gateB" "scLive" "gateAEval" "oodRes" "alnmFuzzOk")
+            (ok ("validRec" "vRec") ("badAlnmOk" "bAlnm") ("sealedValOk" "sVal") ("sealedSplitOk" "sSp")
+                ("mlSplitOk" "mlSp") ("mlSplit480Ok" "mlSp480") ("badEvalOk" "badEv") ("badTrainOk" "badTr")
+                ("badScore1" "badSc1") ("badScore2" "badSc2") ("initBoxOk" "initBox") ("initLinOk" "initLin")
+                ("trStepOk" "trStep") ("prefChk" "prefChk") ("candsOk" "candsRes") ("validLlm" "vLlm")
+                ("badLlmOk" "bLlm") ("vTruncOk" "vTrunc") ("vDropOk" "vDrop") ("vLikeOk" "vLike")
+                ("tokTamp" "tokTamp") ("tokGen" "tokGen") ("tokOk" "tokOk") ("tokRep" "tokRep")
+                ("execOk" "execOk") ("execStaleOk" "execStale") ("mlPostFuzz" "mlPost") ("llmPostFuzz" "llmPost")
+                ("lg1Ok" "lg1") ("lgBOk" "lgB") ("lgBadOk" "lgBad"))
+            (p "mlTotal" "mlSp" "total_rows")
+            (p "negOdd" "bmSt" "negOdd") (p "posOdd" "bmSt" "posOdd")
+            (p "meanAll" "bmSt" "meanAll") (p "stdAll" "bmSt" "stdAll")
+            (p "trEngLoss" "trStep" "eng_loss") (p "vLikeKind" "vLike" "kind")
+            (p "lg1Text" "lg1" "text") (p "lgBText" "lgB" "text")
+            (p "lg2Text" "lg2" "text") (p "lgStillText" "lgStill" "text")
+            (kv "sealedEval" (r "sEval"))
+            (kv "mlTrainLen" (b/jlen (rp "mlSp" "train")))
+            (kv "mlValLen" (b/jlen (rp "mlSp" "val")))
+            (kv "mlSplit480TrainLen" (b/jlen (rp "mlSp480" "train")))
+            (kv "multi" (jobj "initOk" (rp "initM" "ok") "pack_b64" (rp "initM" "pack_b64")
+                              "req" (jobj "batches" (jarr (r "b0") (r "b1") (r "b2")) "lr" 0.035 "optimizer" "adamw")
+                              "steps" (jarr (r "s1") (r "s2") (r "s3"))))
+            (kv "negMl" (jobj
+              "badPriors1" (rp "nm1" "ok") "badPriors2" (rp "nm2" "ok") "nonBin" (rp "nm3" "ok")
+              "badOptSt" (rp "nm4" "ok") "logitOvf" (rp "nm5" "ok") "bigPriorsOk" (rp "nm6" "ok")
+              "negSgd" (rp "nm7" "ok") "bigSgd" (rp "nm8" "ok") "oobFeat" (rp "nm9" "ok")
+              "badInDimOk" (rp "nm10" "ok") "badMaskOk" (rp "nm11" "ok") "goodMetaRewriteOk" (rp "nm12" "ok")))
+            (kv "candsLen" (b/jlen (jor2 (rp "candsRes" "posts") (b/jvec))))
+            (kv "candsNow" (jor2 (rp "candsRes" "now_unix") 0))
+            (kv "candsSample"
+              (b/jmap-arr (b/jslice (jor2 (rp "candsRes" "posts") (b/jvec)) 0 5) "p"
+                (jobj "pop" (rp "p" "author_pop") "clen" (rp "p" "caption_len") "capLen" (b/jlen (rp "p" "caption")))))
+            (kv "execStatus" (jor2 (ropt "execOk" "response" "status") -1))))))))
+
+  ;; Combined Op 2: ml_llm.
+  (def op-ml-llm () -> (list any) (append (op-ml-part-a) (op-ml-part-b)))
+)

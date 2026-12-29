@@ -1,0 +1,192 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_warehouse.aln -- warehouse scenario steps and mocks (Op 1)
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_warehouse
+  (export op-warehouse)
+
+  (import web_bridge :as b)
+  (import alienpic_pg_ops_a_mods.pga_step_helpers :only (jor2 r wh-call wh-payload wh-reply wjson))
+  (import alienpic_pg_ops_a_mods.pga_step_macros :only (jarr jobj outs-spec ropt rp))
+
+  ;; Build the mock warehouse deltaStore object used by op-warehouse watchdog tests.
+  (def- wh-mock-store-expr () -> any
+    (let ((dl-check (lambda (msg)
+                      (list (b/s-let "_dl" (b/jcond (b/jeq (b/jtypeof (r "dl")) "number") (r "dl") (b/jinf 1)))
+                            (b/s-if (b/jge (b/jnow) (r "_dl")) (list (b/s-throw msg "")))))))
+      (jobj
+        "read" (b/jafn nil (list (b/s-call "_sc" "structuredClone" (list (rp "whDelta" "state")))) (r "_sc"))
+        "appendAtomic"
+        (b/jafn (list "table" "row" "expEp" "maxRows" "dl")
+          (append (dl-check "WH_DEADLINE: append aborted")
+            (list (b/s-if2 (b/jne (b/jbitor (rp "whDelta" "state" "resetEpoch") 0) (b/jbitor (r "expEp") 0))
+                    (list (b/s-call "_sc" "structuredClone" (list (rp "whDelta" "state")))
+                          (b/s-let "_ar" (jobj "committed" (b/jf) "state" (r "_sc"))))
+                    (list
+                      (b/s-let "_nid" (b/jadd (jor2 (rp "whDelta" "state" "nextEventId") 900000) 1))
+                      (b/s-let "_ky" (b/jcond (b/jeq (r "table") "account_events") "accountDeltas" "engagementDeltas"))
+                      (b/s-set (list "whDelta" "state") "stateRev" (b/jadd (b/jbitor (rp "whDelta" "state" "stateRev") 0) 1))
+                      (b/s-set (list "whDelta" "state") "nextEventId" (r "_nid"))
+                      (b/s-let "_arr" (b/jslice (jor2 (rp "whDelta" "state" (r "_ky")) (b/jvec)) 0 (b/jundef)))
+                      (b/s-push "_arr"
+                        (b/jspread (list (r "row")
+                                         (jobj "event_id" (r "_nid") "_epoch" (b/jbitor (rp "whDelta" "state" "resetEpoch") 0)))))
+                      (b/s-let "_mr" (b/jcond (b/jeq (b/jtypeof (r "maxRows")) "number") (r "maxRows") 1000))
+                      (b/s-set (list "whDelta" "state") (r "_ky") (b/jslice (r "_arr") (b/jsub 0 (r "_mr")) (b/jundef)))
+                      (b/s-call "_sc" "structuredClone" (list (rp "whDelta" "state")))
+                      (b/s-let "_ar" (jobj "committed" (b/jt) "state" (r "_sc")))))))
+          (r "_ar"))
+        "bumpEpochReset"
+        (b/jafn (list "dl")
+          (append (dl-check "WH_DEADLINE: reset aborted")
+            (list
+              (b/s-set "whDelta" "state"
+                (jobj "resetEpoch" (b/jadd (rp "whDelta" "state" "resetEpoch") 1)
+                      "stateRev" (b/jadd (b/jbitor (rp "whDelta" "state" "stateRev") 0) 1)
+                      "nextEventId" (jor2 (rp "whDelta" "state" "nextEventId") 900000)
+                      "accountDeltas" (b/jvec) "engagementDeltas" (b/jvec)))
+              (b/s-call "_sc" "structuredClone" (list (rp "whDelta" "state")))))
+          (r "_sc")))))
+
+  ;; Build the mock warehouse createWorker callback used by op-warehouse watchdog tests.
+  (def- wh-mock-worker-fn () -> any
+    (let ((gen (r "gen"))
+          (on-tp (lambda (tp body) (b/s-if (b/jeq (r "_tp") tp) body))))
+      (b/jfn (list "gen")
+        (list
+          (b/s-inc "whSpawns" 1)
+          (b/s-let "_wc" (b/jmap nil)) (b/s-let "_we" 1) (b/s-let "_wr" 0) (b/s-let "_dead" (b/jf))
+          (b/s-let "_w" (jobj "onmessage" (b/jn) "onerror" (b/jn)
+                              "terminate" (b/jfn nil (list (b/s-mut "_dead" (b/jt))) (b/jundef))))
+          (b/s-set "_w" "postMessage"
+            (b/jfn (list "msg")
+              (list (b/s-if (b/jnot (r "_dead"))
+                (list (b/s-call0 "setTimeout"
+                  (list (b/jfn nil
+                    (list (b/s-if (b/jnot (r "_dead"))
+                      (list
+                        (b/s-let "_tp" (rp "msg" "type"))
+                        (on-tp "INIT" (list (b/s-mut "_we" (rp "msg" "resetEpoch")) (b/s-mut "_wr" (rp "msg" "catalogRev"))
+                                            (wh-reply "INIT" gen (b/jt) nil)))
+                        (on-tp "LOAD_CATALOG"
+                          (list (b/s-if2 (r "failNextReset") (list (b/s-mut "failNextReset" (b/jf)))
+                            (list (b/s-call "_s" "whCall" (list "wh_summary_fast" (b/utf8 (b/jstr (rp "msg" "catalog")))))
+                                  (b/s-if (rp "_s" "ok")
+                                    (list (b/s-mut "_wc" (rp "msg" "catalog")) (b/s-mut "_we" (rp "msg" "resetEpoch"))
+                                          (b/s-mut "_wr" (rp "msg" "catalogRev"))))
+                                  (wh-reply "LOAD_CATALOG" gen (rp "_s" "ok")
+                                    (list (cons "data" (r "_s")) (cons "error" (rp "_s" "error"))))))))
+                        (on-tp "SUMMARY_FAST"
+                          (list (b/s-call "_s" "whCall" (list "wh_summary_fast" (b/utf8 (b/jstr (r "_wc")))))
+                                (wh-reply "SUMMARY_FAST" gen (rp "_s" "ok") (list (cons "data" (r "_s"))))))
+                        (on-tp "ENCODE_DELTA"
+                          (list (wjson "_r" "whCall" "wh_encode_delta" (jobj "table" (rp "msg" "table") "rows" (rp "msg" "rows")))
+                                (wh-reply "ENCODE_DELTA" gen (rp "_r" "ok") (list (cons "data" (r "_r"))))))
+                        (on-tp "QUERY_AQL"
+                          (list (b/s-if2 (r "hangFirst") (list (b/s-mut "hangFirst" (b/jf)))
+                            (list (b/s-if (r "injectStale")
+                                    (list (b/s-mut "injectStale" (b/jf))
+                                          (wh-reply "QUERY_AQL" (b/jsub gen 1) (b/jt)
+                                            (list (cons "data" (jobj "ok" (b/jt) "cols" (jarr "poison")
+                                                                     "rows" (jarr (jarr "stale"))))))))
+                                  (b/s-call "_r" "whCall"
+                                    (list "wh_query_aql" (b/utf8 (b/jstr (b/jspread (list (r "_wc") (jobj "aql" (rp "msg" "aql"))))))))
+                                  (wh-reply "QUERY_AQL" gen (rp "_r" "ok") (list (cons "data" (r "_r")))))))))))
+                    (b/jundef)) 5)))))
+              (b/jundef))))
+        (r "_w"))))
+
+  ;; Op 1: Warehouse 50K scan, presets, queries, delta/watchdog respawn, fuzz, stateless cache.
+  (def op-warehouse () -> (list any)
+    (let ((wh-cache (list "whCache" "callJson")))
+      (list
+        (wh-call "sum50k" "whCall" "wh_summary_fast" "a10kB64" "e40kB64" nil)
+        (b/s-mut "lastFunnel" (jor2 (rp "sum50k" "funnel") (b/jvec)))
+        (b/s-let "presetResults" (b/jvec))
+        (b/s-each "_pr" (b/jentries (rp "ped" "WAREHOUSE_PRESETS"))
+          (list
+            (b/s-let "_k" (rp "_pr" 0)) (b/s-let "_aql" (rp "_pr" 1))
+            (wh-call "_r2k" "whCall" "wh_query_aql" "a500B64" "e1500B64" (list (cons "aql" (r "_aql"))))
+            (wh-call "_r50" "whCall" "wh_query_aql" "a10kB64" "e40kB64" (list (cons "aql" (r "_aql"))))
+            (b/s-push "presetResults" (jobj
+              "key" (r "_k") "aql" (r "_aql") "ok2k" (rp "_r2k" "ok")
+              "rows2k" (jor2 (rp "_r2k" "rows") (b/jvec)) "rsql2k" (jor2 (rp "_r2k" "rendered_sql") "")
+              "ok50k" (rp "_r50" "ok") "rows50kLen" (b/jlen (jor2 (rp "_r50" "rows") (b/jvec)))
+              "rsql50kLen" (b/jlen (jor2 (rp "_r50" "rendered_sql") ""))))))
+        (b/s-let "qResults" (b/jvec))
+        (b/s-each "_q" (rp "cWh" "queries")
+          (list
+            (b/s-call "_qr" "whCall"
+              (list "wh_query_aql"
+                (wh-payload (b/jcond (rp "_q" "full") (r "a10kB64") (r "a500B64"))
+                            (b/jcond (rp "_q" "full") (r "e40kB64") (r "e1500B64"))
+                            (list (cons "aql" (rp "_q" "aql"))))))
+            (b/s-push "qResults" (jobj
+              "ok" (rp "_qr" "ok") "cols" (jor2 (rp "_qr" "cols") (b/jvec))
+              "rowsLen" (b/jlen (jor2 (rp "_qr" "rows") (b/jvec))) "row0" (jor2 (ropt "_qr" "rows" 0) (b/jn))
+              "rsql" (jor2 (rp "_qr" "rendered_sql") "") "err" (jor2 (rp "_qr" "error") "")))))
+        (b/s-xor "badDw" (rp "packBytes" "users_dim_200") -1 255)
+        (b/s-call "badDwR" "whCall" (list "wh_validate_import" (r "badDw")))
+        (b/s-let "whSpawns" 0) (b/s-let "hangFirst" (b/jt))
+        (b/s-let "injectStale" (b/jf)) (b/s-let "failNextReset" (b/jf))
+        (b/s-let "whDelta" (jobj "state" (jobj "resetEpoch" 1 "stateRev" 0 "nextEventId" 900000
+                                               "accountDeltas" (b/jvec) "engagementDeltas" (b/jvec))))
+        (b/s-let "mockStore" (wh-mock-store-expr))
+        (b/s-call "whClient" (list "pwh" "createWarehouseClient")
+          (list (jobj "deltaStore" (r "mockStore") "attemptTimeoutMs" 120 "totalDeadlineMs" 1500
+                      "maxRecoverySpawns" 2 "createWorker" (wh-mock-worker-fn))))
+        (b/s-call0 (list "whClient" "init")
+          (list (jobj "usersBytes" (rp "packBytes" "users_dim_200")
+                      "accountBytes" (rp "packBytes" "account_events_500")
+                      "engagementBytes" (rp "packBytes" "engagement_events_1500"))))
+        (b/s-call0 (list "whClient" "appendDeltaEvent") (list "engagement_events" (rp "cWh" "deltaRow")))
+        (b/s-call "_gs1" (list "whClient" "getState") nil)
+        (b/s-let "deltaCount1" (rp "_gs1" "deltaCount"))
+        (b/s-call "qRespawn" (list "whClient" "queryAql") (list "(query :from engagement_events :select ((as (count *) n)))"))
+        (b/s-let "spawnsAfterRespawn" (r "whSpawns"))
+        (b/s-mut "injectStale" (b/jt))
+        (b/s-call "qClean" (list "whClient" "queryAql") (list "(query :from users_dim :select ((as (count *) n)))"))
+        (b/s-mut "failNextReset" (b/jt))
+        (b/s-call0 (list "whClient" "resetDeltas") nil)
+        (b/s-call "resetState" (list "whClient" "getState") nil)
+        (b/s-call "qAfterReset" (list "whClient" "queryAql") (list "(query :from engagement_events :select ((as (count *) n)))"))
+        (b/s-call0 (list "mockStore" "appendAtomic") (list "account_events" (rp "cWh" "siblingRow") (rp "resetState" "resetEpoch")))
+        (b/s-call "qSibling" (list "whClient" "queryAql") (list "(query :from account_events :select ((as (count *) n)))"))
+        (b/s-try "lateReset" (list "mockStore" "bumpEpochReset") (list (b/jsub (b/jnow) 10)))
+        (b/s-let "epochAfterLate" (rp "whDelta" "state" "resetEpoch"))
+        (b/s-let "alwaysHangSpawns" 0)
+        (b/s-call "whFail" (list "pwh" "createWarehouseClient")
+          (list (jobj "deltaStore" (r "mockStore") "attemptTimeoutMs" 40 "totalDeadlineMs" 1000 "maxRecoverySpawns" 2
+                      "createWorker" (b/jfn nil (list (b/s-inc "alwaysHangSpawns" 1))
+                        (jobj "onmessage" (b/jn) "onerror" (b/jn)
+                              "terminate" (b/jfn nil nil (b/jundef)) "postMessage" (b/jfn nil nil (b/jundef)))))))
+        (b/s-try "failRes" (list "whFail" "queryAql") (list "(tables)"))
+        (b/s-call0 (list "whClient" "close") nil) (b/s-call0 (list "whFail" "close") nil)
+        (b/s-let "fuzzBools" (b/jvec))
+        (b/s-each "_fa" (rp "cWh" "fuzzAqls")
+          (list (wh-call "_fr" "whCall" "wh_query_aql" "a500B64" "e1500B64" (list (cons "aql" (r "_fa"))))
+                (b/s-push "fuzzBools"
+                  (b/jcond (b/jand (list (r "_fr") (b/jeq (b/jtypeof (rp "_fr" "ok")) "boolean")))
+                    (b/jcond (rp "_fr" "ok") 1 0) -1))))
+        (wh-call "whPostFuzz" "whCall" "wh_query_aql" "a500B64" "e1500B64"
+          (list (cons "aql" "(query :from users_dim :select ((as (count *) n)))")))
+        (b/s-wasm-mod "whMod" (r "whWasmBin"))
+        (b/s-call "whCache" (list "pwrt" "createStatelessWasmCaller")
+          (list (jobj "module" (r "whMod") "maxLinearBytes" 67108864
+                      "largePayloadThreshold" 50331648 "label" "wh_cache_test")))
+        (b/s-let "cAql"
+          (cat "(query :from engagement_events :group (creator_world user_world) :having (> cnt 10) "
+               ":select ((as (count *) cnt) (as (sum engaged) eng)) :order ((desc cnt)) :limit 10)"))
+        (wh-call "whHit1" wh-cache "wh_query_aql" "a500B64" "e1500B64" (list (cons "aql" (r "cAql"))))
+        (wh-call "whHit2" wh-cache "wh_query_aql" "a500B64" "e1500B64" (list (cons "aql" (r "cAql"))))
+        (b/s-xor "badEng" (rp "packBytes" "engagement_events_1500") -1 1)
+        (b/s-call "badEngB64" (list "pp" "bytesToBase64") (list (r "badEng")))
+        (wh-call "whBad" wh-cache "wh_query_aql" "a500B64" "badEngB64" (list (cons "aql" "(tables)")))
+        (wh-call "whStillOk" wh-cache "wh_query_aql" "a500B64" "e1500B64" (list (cons "aql" "(tables)")))
+        (outs-spec
+          (id "sum50k" "presetResults" "qResults" "deltaCount1" "qRespawn" "qClean" "resetState"
+              "qAfterReset" "qSibling" "lateReset" "epochAfterLate" "failRes" "alwaysHangSpawns"
+              "fuzzBools" "whPostFuzz")
+          (ok ("badDwOk" "badDwR") ("whHit1Ok" "whHit1") ("whBadOk" "whBad") ("whStillOk" "whStillOk"))
+          (kv "whSpawnCount" (r "spawnsAfterRespawn"))
+          (or-v "whHit1Rows" "whHit1" "rows") (or-v "whHit2Rows" "whHit2" "rows")))))
+)

@@ -1,0 +1,145 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_w12c.aln -- Node.js W12C regression script
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_w12c
+  (export w12c-regress-script)
+
+  (import alienpic_pg_ops_a_mods.pga_js :only (js-block js-fake-dom))
+
+  ;; Node.js W12C part A: slot index pairs, rank commit re-check, comments parsing, agent_ro, apply_tab, effect 4.
+  (def- w12c-js-a () -> str
+    (js-block
+      "import assert from 'node:assert/strict';"
+      "import { pathToFileURL } from 'node:url';"
+      "const d = process.argv[1], imp = (f) => import(pathToFileURL(d + '/' + f).href);"
+      "const br = await imp('playground_core_bridge.mjs');"
+      "const run = (name, args, steps, live) => br.pgRunScript('app_script', name, args, steps, live);"
+      ;; (a) os_slot_index
+      "const caps = [{ id: 'c1', owner: 'init', obj: 'o_db' }, null, { id: 'c2', owner: 'shell', obj: 'o_vfs' },"
+      "  { id: 'c3', owner: 'init', obj: 'o_db' }, { id: 'x1', owner: 'init:o', obj: 'db' }, { id: 'x2', obj: 'o_db' },"
+      "  { id: 'x3', owner: 'init', obj: 'o:db' }, { id: 'x4', owner: '', obj: 'o_db' }];"
+      "const ix = new Map(br.pgCoreCall('os_slot_index', { caps }).idx);"
+      (deqs
+        ("ix.get('init:o_db').map((c) => c.id)" "['c1', 'c3']")
+        ("[...ix.keys()].sort()" "['init:o_db', 'shell:o_vfs']")
+        ("br.pgCoreCall('os_slot_index', {}).idx" "[]"))
+      ;; (b) app_rank_commit
+      "const rc = (gate, fresh) => br.pgCoreCall('app_rank_commit', { gate, fresh });"
+      "const denied = (error) => ({ ok: false, error, denied: true });"
+      (deqs
+        ("rc({ ok: true }, true)" "{ ok: true }")
+        ("rc({ ok: 1 }, true)" "denied('ERR_CAP_DENIED')")
+        ("rc(undefined, true)" "denied('ERR_CAP_DENIED')")
+        ("rc({ ok: false, error: 'ERR_REVOKED' }, false)" "denied('ERR_REVOKED')")
+        ("rc({ ok: true }, false)" "{ ok: false, error: 'stale scoring checkpoint', denied: false }"))
+      ;; (c) live_comments
+      "const cm = (body) => br.pgCoreCall('live_comments', { body });"
+      "const two = [{ author: '@a', body: 'hi' }, { author: '@b', body: 'yo' }];"
+      (eqs
+        ("cm(JSON.stringify({ comments: [] })).kids[0].text" "'No comments yet. Write one below!'")
+        ("cm(JSON.stringify({ comments: two })).kids.length" "2"))
+      "const malformed = { ok: false, error: 'Malformed comments reply', kids: [] };"
+      (for-deq "bad" "['nope', '[1]']" "cm(bad)" "malformed")
+      ;; (d) agent_ro query_db_preset
+      "const deniedQ = 'AlienOS / AlienDB denied alienai query: ';"
+      "for (const [entry, want] of [[{ status: 200, body: JSON.stringify({ ok: true, affected: 3 }) },"
+      "  'Executed read-only tool (dom:alienai): S (3 row(s))'],"
+      "  [{ status: 500, body: '' }, deniedQ + 'HTTP 500'], [{ status: 200, body: 'bad' }, deniedQ + 'bad']]) {"
+      "  const log = [];"
+      "  await run('agent_ro', { action: 'query_db_preset', args: { preset: 'summary' }, summary: 'S' }, {"
+      "    insp: () => {}, db: async () => entry, gate: () => ({ ok: true }), msg: (t) => log.push(t),"
+      "    table: (id, p) => log.push(`${id}:${p.ok}`) }, () => ({ whReady: true }));"
+      (deq "log" "[`pg-sql-out:${!want.includes('denied')}`, want]")
+      "}"
+      ;; (e) apply_tab aql
+      "const live = () => ({ whReady: true, mlReady: true, rank: 'off' });"
+      "const aq = (body, sseEvent) => ({ status: 200, body, ms: 2, txId: 7, sseEvent });"
+      "const aqOk = aq(JSON.stringify({ ok: true, affected: 2 }), 'cdc');"
+      "for (const [entry, tbl, want] of ["
+      "  [aqOk, null, ['push', 'ok', 'AlienDB AlienQL OK (2 row(s), tx=#7)', '2.0 ms']],"
+      "  [aq('oops', ''), null, ['err', 'AlienQL error: oops', '2.0 ms']],"
+      "  [aqOk, { err: 'boom' }, ['err', 'AlienQL render failed: boom', undefined]]]) {"
+      "  const log = [];"
+      "  await run('apply_tab', { tab: 'aql', framed: false }, {"
+      "    status: (k, m, x) => (k === 'busy' ? 0 : log.push(k, m, x)), vfs: () => null, insp: () => {},"
+      "    table: () => tbl, push: () => log.push('push'), aql: async () => entry, save: () => {} }, live);"
+      (deq "log" "want")
+      "}"
+      ;; (f) VM effect 4
+      "const e4 = (body) => ({ status: 200, body, txId: 8 });"
+      "for (const [entry, want] of [[e4(JSON.stringify({ ok: true, tx_id: 9 })), [0, 'like ok (tx=#9)']],"
+      "  [e4(JSON.stringify({ ok: true })), [0, 'like ok (tx=#8)']], [e4('x'), [-1, 'like failed: x']],"
+      "  [e4('x'.repeat(5000)), [-1, 'like failed: ' + 'x'.repeat(107)]], [{ status: 404, body: '' }, [-404, 'HTTP 404']]]) {"
+      "  const log = [];"
+      "  await run('effect4', { text: 'POST /api/posts/3/like' }, { complete: (c, m) => log.push([c, m]),"
+      "    req: async () => entry, feed: async () => ({ applied: true }) });"
+      (deq "log" "[want]")
+      "}"
+      ;; (g) apply_tab wh
+      "const whOk = { res: { ok: true, rows: [1, 2], ms: 3 } };"
+      "for (const [out, tbl, want] of [[whOk, null, ['table', 2, 'ok', 'AlienDW AlienQL OK (2 rows)', '3.0 ms']],"
+      "  [{ res: { ok: false, error: 'E1', ms: 3 } }, null, ['table', 0, 'err', 'Warehouse AlienQL error: E1', '3.0 ms']],"
+      "  [{ err: 'boom' }, null, ['err', 'Warehouse query failed: boom', undefined]],"
+      "  [whOk, { err: 'render boom' }, ['table', 2, 'err', 'Warehouse query failed: render boom', undefined]]]) {"
+      "  const log = [];"
+      "  await run('apply_tab', { tab: 'wh', framed: false }, {"
+      "    status: (k, m, x) => (k === 'busy' ? 0 : log.push(k, m, x)), vfs: () => null, insp: () => {},"
+      "    wh: async () => out, save: () => {},"
+      "    table: (id, q) => (log.push(id === 'pg-wh-out' ? 'table' : id, (q.rows || []).length), tbl) }, live);"
+      (deq "log" "want")
+      "}"
+      ;; (h) apply_tab canonical VFS write path
+      "for (const framed of [false, true]) {"
+      "  const paths = [], a0 = aq(JSON.stringify({ ok: true, affected: 0 }), '');"
+      "  await run('apply_tab', { tab: 'aql', framed }, { status: () => {}, insp: () => {}, table: () => {},"
+      "    save: () => {}, vfs: (p) => (paths.push(p), { ok: true }), aql: async () => a0 }, () => ({ whReady: true }));"
+      (deq "paths" "[framed ? '' : '/apps/alienpic/aql/console.aql']")
+      "}"))
+
+  ;; Node.js W12C part B: real host wiring (wh render throw settles, failed slot index keeps the working one).
+  (def- w12c-js-b () -> str
+    (js-block
+      ;; (i) real playground_app apply_tab wh
+      "const fs = await import('node:fs'), os = await import('node:os'), path = await import('node:path');"
+      "const app = await imp('playground_app.mjs');"
+      (raw (js-fake-dom))
+      "const ctx = { doc, win: {}, $, framed: false, presets: {}, files: {}, tabRev: { wh: 0 },"
+      "  applyChain: Promise.resolve(), whReady: true,"
+      "  ui: { setStatus: (k, m) => st.push([k, m]), syncBtns() {}, renderTableInto: () => { throw new Error('render boom'); } },"
+      "  whClient: { queryAql: async () => ({ ok: true, rows: [1], ms: 1 }) }, osHost: { vfsWrite: () => ({ ok: true }) } };"
+      "await app.createEditorAndTabs(ctx).applyActiveTab('(query :from users_dim)', 'wh');"
+      (deq "st.at(-1)" "['err', 'Warehouse query failed: render boom']")
+      ;; (j) AlienOS snapshot refresh failure isolation
+      "const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'w12c-idx-'));"
+      "try {"
+      "  const brU = pathToFileURL(d + '/playground_core_bridge.mjs').href;"
+      "  fs.writeFileSync(tmp + '/stub.mjs', `import { pgCoreCall as real } from '${brU}'; export * from '${brU}';\n"
+      "export const ctl = { mode: '' };\n"
+      "export function pgCoreCall(op, p, c) {\n"
+      "  if (op !== 'os_slot_index' || !ctl.mode) return real(op, p, c);\n"
+      "  if (ctl.mode === 'throw') throw new Error('idx boom');\n"
+      "  return ctl.mode === 'err' ? { ok: false, error: 'ERR_IDX' } : { ok: true, idx: {} };\n"
+      "}`);"
+      "  fs.writeFileSync(tmp + '/osh.mjs', fs.readFileSync(d + '/playground_os_host.mjs', 'utf8')"
+      "    .replace('./playground_wasm_rt.mjs', pathToFileURL(d + '/playground_wasm_rt.mjs').href)"
+      "    .replace('./playground_core_bridge.mjs', './stub.mjs'));"
+      "  const stub = await import(pathToFileURL(tmp + '/stub.mjs').href);"
+      "  const osh = await import(pathToFileURL(tmp + '/osh.mjs').href);"
+      "  const h = await osh.createAlienOsHost({ osWasmBytes: fs.readFileSync(d + '/alien_os.wasm') });"
+      "  const slot = () => h.findSlot('workbench', 'o_db', osh.OS_W), s0 = slot();"
+      "  const snap0 = h.refreshSnapshot({ notify: false });"
+      (ok "s0")
+      "  for (const [mode, err] of [['err', 'ERR_IDX'], ['throw', 'idx boom'], ['bad', 'ERR_SLOT_INDEX']]) {"
+      "    stub.ctl.mode = mode;"
+      "    assert.throws(() => h.refreshSnapshot({ strict: true, notify: false }), { message: `ERR_SNAPSHOT_INCOMPLETE: ${err}` });"
+      (eqs ("h.refreshSnapshot({ notify: false })" "snap0") ("slot()" "s0"))
+      "  }"
+      "  stub.ctl.mode = '';"
+      (neq "h.refreshSnapshot({ notify: false })" "snap0")
+      (eq "slot()" "s0")
+      "} finally { fs.rmSync(tmp, { recursive: true, force: true }); }"
+      "console.log('W12C_PURE_FLOWS_OK');"))
+
+  ;; Node.js W12C regressions: Pure-Alien slot index, rank commit re-check, and raw engine reply parsing flows.
+  (def w12c-regress-script () -> str (cat (w12c-js-a) (w12c-js-b)))
+)
