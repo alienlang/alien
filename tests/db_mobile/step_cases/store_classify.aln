@@ -1,0 +1,196 @@
+;;; Groups 3, 4 and 9: the edition classifier, the destruction gate, the quarantine registry and the handle cache.
+
+(module step_cases.store_classify
+  (import result :as res)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.store :as st)
+  (import step_cases.store_kit :only (steps chk all= err= perr= fails rep-b set-b ed1 mk-slot created stable
+      destroying fill-quar))
+  (export g-classify-gate g-quar-hcache g-mutation-gaps)
+
+  ;; Classify the edition from each row (code destroying created stable slot0 slot1 log1-stat listing).
+  (defmacro classify-cases (rows)
+    `(and (fx= (st/ed-state-code (st/classify-edition "0123456789abcdef" "db1" ,@(cdr (car rows)))) ,(car (car rows)))
+          ,(if (null (cdr rows)) t `(classify-cases ,(cdr rows)))))
+
+  ;; Compare a successful destroy gate's resolved durability mode and class.
+  (def- gate= ((r (res/Result st/GateSpec st/StoreErr)) (mode i64) (cls i64)) -> bool
+    (steps ((g r)) (and (fx= (st/gatespec-mode g) mode) (fx= (st/gatespec-cls g) cls))))
+
+  ;; Group 3: edition classifier priority order (all 6 states + evidence of use) and destruction gate resolution.
+  (def g-classify-gate () -> bool
+    (let* ((mk (st/ReadOk (created "db1" "0123456789abcdef" 2 2))) (mk-none (st/ReadOk (created "db1" "0123456789abcdef" 0 0)))
+           (mt (st/ReadOk (stable "db1" "0123456789abcdef" 2 2))) (mt-diff (st/ReadOk (stable "db1" "0123456789abcdef" 1 1)))
+           (md (st/ReadOk (destroying "db1" "0123456789abcdef" 1 1)))
+           (g2 (mk-slot 2 2 2 1048576))
+           (s0-g1 (st/ReadOk (mk-slot 1 2 2 1048576))) (s0-g2 (st/ReadOk g2))
+           (s1-g1 (st/ReadOk (mk-slot 1 1 1 1048576))) (s0-none (st/ReadOk (mk-slot 1 0 0 1048576)))
+           (a (st/ReadAbsent)) (u (st/ReadUnreadable))
+           (st36 (st/StatSize 36)) (st99 (st/StatSize 99)) (st-a (st/StatAbsent)) (st-u (st/StatUnreadable))
+           (fl0 (st/ListOk (list "genesis.adms" "log-1.adml" "manifest.0"))) (fl-u (st/ListUnreadable))
+           (fl-ex (st/ListOk (list "genesis.adms" "log-1.adml" "log-2.adml" "manifest.0"))))
+      (and (chk "valid .destroying overrides unreadable metadata/slots/listing (EdDestroying = 1)"
+                (classify-cases ((1 md u u u u st-u fl-u))))
+           (chk "unreadable non-destroying record/slot/stat/listing -> EdUnreadableMeta (2)"
+                (classify-cases ((2 u a a a a st36 fl0) (2 a u a a a st36 fl0) (2 a a a u a st36 fl0)
+                                 (2 a a a a a st-u fl0) (2 a a a a a st36 fl-u))))
+           (chk "stable (3) vs mismatching .created/.stable -> corrupt (5)"
+                (classify-cases ((3 a mk mt s0-g1 a st36 fl0) (5 a mk mt-diff s0-g1 a st36 fl0))))
+           (chk "unstable (4) without evidence vs corrupt (5) with each evidence-of-use signal"
+                (classify-cases ((4 a mk a s0-g1 a st36 fl0) (5 a mk a s0-g2 a st36 fl0) (5 a mk a s0-g1 s1-g1 st36 fl0)
+                                 (5 a mk a s0-g1 a st99 fl0) (5 a mk a s0-g1 a st36 fl-ex))))
+           (chk "garbage (6) without valid records/evidence vs corrupt (5) with slot0 gen 2"
+                (classify-cases ((6 a a a s0-g1 a st36 fl0) (5 a a a s0-g2 a st36 fl0))))
+           (chk "a valid row segment alone is evidence of use (EdCorrupt = 5)"
+                (classify-cases ((5 a a a a a st-a (st/ListOk (list "seg-1-0.adms"))))))
+           (chk "a valid .stable alone is corrupt (5), not garbage"
+                (classify-cases ((5 a a mt a a st-a (st/ListOk nil)))))
+           (chk "matching records beat evidence of use, but unreadable metadata beats matching records"
+                (classify-cases ((3 a mk mt s0-g2 s1-g1 st99 fl-ex) (2 a mk mt a u st99 fl-ex))))
+           (chk "invalid slot CRC and noncanonical or out-of-range log names are not evidence"
+                (let ((bad-files (st/ListOk (list "log-01.adml" "log-1:2.adml" "log-1152921504606846976.adml"
+                                                  "seg-1-00.adms"))))
+                  (classify-cases ((4 a mk a (st/ReadOk (set-b g2 100 1)) a st36 bad-files)
+                                   (5 a a a a a st36 (st/ListOk (list "log-1152921504606846975.adml")))))))
+           (chk "destroy-gate-class: valid/unreadable .destroying, S9 fallback, strengthening, unreadable slot"
+                (and (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 1 2 md u u u u) 1 1)
+                     (err= (st/destroy-gate-class "0123456789abcdef" "db1" 2 2 u a a a a) 7)
+                     (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 1 2 a mk-none a a a) 0 0)
+                     (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 1 2 a mk a a a) 2 1)
+                     (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 2 2 a mk-none a s0-none s1-g1) 1 1)
+                     (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 1 2 a mk a u a) 2 2)
+                     (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 1 2 a a a u a) 2 2))))))
+
+  ;; Open n distinct dirty files through HandleCache so n-16 early flushes happen (100% tail-recursive).
+  (def- fill-hcache ((hc st/HandleCache) (i i64) (n i64)) -> st/HandleCache
+    (if (fx>= i n)
+      hc
+      (let ((nm (cat "f" (rep-b 98 (fx+ i 1) (strbuf-new (fx+ i 1))))))
+        (match (st/hcache-open hc nm nil)
+          ((res/Err _) hc)
+          ((res/Ok pr) (fill-hcache (st/hcache-mark-dirty (car pr) nm) (fx+ i 1) n))))))
+
+  ;; Open each name in order as a clean handle (100% tail-recursive).
+  (def- open-files ((hc st/HandleCache) (names (list str))) -> st/HandleCache
+    (if (null names)
+      hc
+      (match (st/hcache-open hc (car names) nil)
+        ((res/Err _) hc)
+        ((res/Ok pr) (open-files (car pr) (cdr names))))))
+
+  ;; Verify the LRU tail order by repeated dirty eviction: each step marks the expected tail dirty and opens a fresh
+  ;; handle, requiring an early flush of the tail. (100% tail-recursive)
+  (def- evict-walk-p ((hc st/HandleCache) (tails (list str)) (k i64)) -> bool
+    (or (null tails)
+        (let* ((hc1 (st/hcache-mark-dirty hc (car tails)))
+               (fresh (cat "w" (rep-b 99 (fx+ k 1) (strbuf-new (fx+ k 1)))))
+               (e0 (st/hcache-early-count hc1)))
+          (match (st/hcache-open hc1 fresh nil)
+            ((res/Err _) nil)
+            ((res/Ok pr)
+             (and (cdr pr)
+                  (fx= (st/hcache-early-count (car pr)) (fx+ e0 1))
+                  (fx= (st/hcache-open-count (car pr)) 16)
+                  (evict-walk-p (car pr) (cdr tails) (fx+ k 1))))))))
+
+  ;; Group 4: 64-entry quarantine registry overflow latch + 16-handle LRU (strict cap) / 448-entry early-flush cache.
+  (def g-quar-hcache () -> bool
+    (let* ((q64 (fill-quar (st/quar-empty) 0 64))
+           (q65 (st/quar-mark q64 "overflow-key"))
+           (hc16 (fill-hcache (st/hcache-empty (sg/DUR-MODE-FULL)) 0 16))
+           (hc-none (fill-hcache (st/hcache-empty (sg/DUR-MODE-NONE)) 0 16))
+           (hc-big (fill-hcache (st/hcache-empty (sg/DUR-MODE-FULL)) 0 470))
+           (hc-lru16 (open-files (st/hcache-empty (sg/DUR-MODE-FULL))
+                                 (list "f00" "f01" "f02" "f03" "f04" "f05" "f06" "f07"
+                                       "f08" "f09" "f10" "f11" "f12" "f13" "f14" "f15")))
+           (hit-front (st/hcache-open hc-lru16 "f14" nil))
+           (hc-small (open-files (st/hcache-empty (sg/DUR-MODE-FULL)) (list "alfa" "bravo" "charlie" "delta")))
+           (del-ghost (st/hcache-delete-file hc-small "ghost")))
+      (and (chk "64-entry quarantine registry holds 64 without latching; 65th latches fail-closed"
+                (and (fx= (st/quar-count q64) 64) (not (st/quar-latched-p q64))
+                     (st/quar-has-p q64 "ka") (not (st/quar-has-p q64 "unseen"))
+                     (fx= (st/quar-count q65) 64) (st/quar-latched-p q65)
+                     (st/quar-has-p q65 "unseen")))
+           ;; Marking an unopened file dirty MUST NOT let hcache-open exceed 16 handles! "fb" was just early-flushed and
+           ;; evicted; marking unopened "fb" dirty MUST keep early-count == 1!
+           (chk "hcache-mark-dirty on unopened file cannot exceed 16-handle cap and preserves early-set"
+                (steps ((:let hc-un (st/hcache-mark-dirty hc16 "uncached"))
+                        ((res/Ok (cons hc flushed)) (st/hcache-open hc-un "uncached" nil)))
+                  (and (fx= (st/hcache-open-count hc) 16) flushed
+                       (fx= (st/hcache-early-count (st/hcache-mark-dirty hc "fb")) 1))))
+           (chk "16-handle LRU dirty eviction early-flushes, records in table, and skips redundant explicit flush"
+                (steps (((res/Ok (cons hc1 flushed)) (st/hcache-open hc16 "x" nil))
+                        (:check (and flushed (fx= (st/hcache-open-count hc1) 16) (fx= (st/hcache-early-count hc1) 1)))
+                        ((res/Ok (cons hc2 flushed2)) (st/hcache-explicit-flush hc1 "fb" t)))
+                  (and (not flushed2) (fx= (st/hcache-early-count hc2) 0)
+                       (perr= (st/hcache-explicit-flush hc2 "fb" t) 7))))
+           ;; Index-3 and the tail stay cached when touched; the next overflow evicts the new tail ("fbb").
+           (chk "touching the tail and index 3 keeps them cached; eviction takes the new tail"
+                (steps (((res/Ok (cons hc1 fl1)) (st/hcache-open hc16 "fb" nil))
+                        ((res/Ok (cons hc2 fl2)) (st/hcache-open hc1 "fbbbbbbbbbbbbbb" nil))
+                        ((res/Ok (cons hc3 fl3)) (st/hcache-open hc2 "x" nil))
+                        (:check (and (not fl1) (not fl2) fl3 (fx= (st/hcache-open-count hc3) 16)))
+                        ((res/Ok (cons hc4 fl4)) (st/hcache-explicit-flush hc3 "fbb" t))
+                        ((res/Ok (cons hc5 fl5)) (st/hcache-open hc4 "fb" nil))
+                        ((res/Ok (cons hc6 fl6)) (st/hcache-open hc5 "fbbbbbbbbbbbbbb" nil)))
+                  (and (not fl4) (not fl5) (not fl6) (fx= (st/hcache-open-count hc6) 16))))
+           ;; The last element leaving cleanly flushes nothing; reinserting it evicts a dirty new tail.
+           (chk "clean last element is evicted silently; its reinsert evicts a dirty one"
+                (steps (((res/Ok (cons hc0 flb)) (st/hcache-explicit-flush hc16 "fb" nil))
+                        ((res/Ok (cons hc1 fl1)) (st/hcache-open hc0 "x" nil))
+                        (:check (and flb (not fl1) (fx= (st/hcache-early-count hc1) 0)))
+                        ((res/Ok (cons hc2 fl2)) (st/hcache-open hc1 "fb" nil)))
+                  (and fl2 (fx= (st/hcache-open-count hc2) 16))))
+           (chk "failed early flush immediately poisons handle cache so every later call fails closed"
+                (steps ((hc (fails (st/hcache-open hc16 "x" t) 7)))
+                  (and (st/hcache-poisoned-p hc) (perr= (st/hcache-open hc "y" nil) 7)
+                       (perr= (st/hcache-explicit-flush hc "x" nil) 7))))
+           (chk "none mode evicts dirty handle with zero early flushes; early table caps at 448; delete retires"
+                (steps (((res/Ok (cons hc flushed)) (st/hcache-open hc-none "x" t)))
+                  (and (not flushed) (fx= (st/hcache-early-count hc) 0) (fx= (st/hcache-open-count hc-big) 16)
+                       (fx= (st/hcache-early-count hc-big) 448)
+                       (fx= 447 (st/hcache-early-count
+                                  (st/hcache-delete-file hc-big "fbbbbbbbbbbbbbbbbbbbbbbbbbbb"))))))
+           (chk "hit near front restores the exact LRU order (count, did-flush, tail eviction walk)"
+                (steps (((res/Ok (cons hc flushed)) hit-front))
+                  (and (not flushed) (fx= (st/hcache-open-count hc) 16) (fx= (st/hcache-early-count hc) 0)
+                       (evict-walk-p hc (list "f00" "f01" "f02" "f03" "f04" "f05" "f06" "f07" "f08"
+                                              "f09" "f10" "f11" "f12" "f13" "f15" "f14") 0))))
+           (chk "delete-file on a file that is not open keeps the exact open handle count and cache"
+                (and (fx= (st/hcache-open-count del-ghost) 4) (fx= (st/hcache-early-count del-ghost) 0)
+                     (steps (((res/Ok (cons hc flushed)) (st/hcache-open del-ghost "bravo" nil)))
+                       (and (not flushed) (fx= (st/hcache-open-count hc) 4)))
+                     (fx= (st/hcache-open-count (st/hcache-delete-file del-ghost "charlie")) 3))))))
+
+  ;; One name per byte of s[i..), in order.
+  (def- names-of ((s str) (i i64)) -> (list str)
+    (if (fx>= i (len s)) nil (cons (sub s i (fx+ i 1)) (names-of s (fx+ i 1)))))
+
+  ;; Group 9: single-site faults of store.aln that no other group sees: LRU order around a removed
+  ;; entry, the owner name of a record, an unreadable .stable, and an early flush kept after a deletion.
+  (def g-mutation-gaps () -> bool
+    (let* ((ed (ed1)) (full (sg/DUR-MODE-FULL)) (a (st/ReadAbsent)) (st36 (st/StatSize 36))
+           (lru (open-files (st/hcache-empty full) (names-of "abcdefghijklmnop" 0)))
+           (cre (created "db1" ed 2 2)) (mk (st/ReadOk cre)) (mt (st/ReadOk (stable "db1" ed 2 2)))
+           (md (destroying "db1" ed 2 2)) (s0 (st/ReadOk (mk-slot 1 2 2 1048576)))
+           (fls (st/ListOk (list "genesis.adms" "log-1.adml" "manifest.0"))))
+      (and (chk "a hit at index 0, 3 or 12 moves that file to the front and keeps the others in order"
+                (all= (lambda ((row (pair str str))) -> bool
+                        (steps (((res/Ok (cons hc flushed)) (st/hcache-open lru (car row) nil)))
+                          (and (not flushed) (evict-walk-p hc (names-of (cdr row) 0) 0)))) t
+                  (list (cons "p" "abcdefghijklmnop") (cons "m" "abcdefghijklnopm")
+                        (cons "d" "abcefghijklmnopd"))))
+           (chk "a record of another database with a name of the same length is refused"
+                (and (err= (st/admk-decode cre ed "db1") 0) (err= (st/admk-decode cre ed "db2") 2)
+                     (err= (st/admd-decode md ed "db1") 0) (err= (st/admd-decode md ed "db2") 2)))
+           (chk "an unreadable .stable is unreadable metadata (2), not an unstable edition (4)"
+                (classify-cases ((3 a mk mt s0 a st36 fls) (4 a mk a s0 a st36 fls)
+                                 (2 a mk (st/ReadUnreadable) s0 a st36 fls))))
+           ;; Opening "x" evicts the dirty "a" with an early flush, so its next flush does nothing.
+           (chk "deleting a file forgets its early flush, so a new file of that name is flushed"
+                (steps ((:let dirty (st/hcache-mark-dirty lru "a"))
+                        ((res/Ok (cons hc early)) (st/hcache-open dirty "x" nil))
+                        ((res/Ok (cons _ kept)) (st/hcache-explicit-flush hc "a" t))
+                        (:let gone (st/hcache-delete-file hc "a"))
+                        ((res/Ok (cons _ again)) (st/hcache-explicit-flush gone "a" nil)))
+                  (and early (not kept) again (perr= (st/hcache-explicit-flush gone "a" t) 7))))))))

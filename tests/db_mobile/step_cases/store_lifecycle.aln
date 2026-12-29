@@ -1,0 +1,56 @@
+;;; Group 5: create, open and destroy in the storage simulator, with flush and probe counts.
+
+(module step_cases.store_lifecycle
+  (import db_mobile.store :as st)
+  (import step_cases.store_kit :only (steps chk all= perr= fails patch ed1 ed2 mk-slot mk-gen created stable
+      fill-quar native-fs create open-rw open-any open-ro destroy seed pend))
+  (export g-sim-core)
+
+  ;; Group 5: name-level lifecycle, edition-scoped flushes, real admn-select, heap-budget check, none zero-flush/probe,
+  ;; multi-edition invariants, and lost-writeback hazard.
+  (def g-sim-core () -> bool
+    (let* ((fs0 (native-fs 2 "boot-1")) (gen (mk-gen)))
+      (and (chk "full create -> edition-scoped flush isolates other DBs -> real admn-select & heap-budget checked"
+                (steps
+                  ((f1 (create fs0 "notes" (ed1) 2 2))
+                   ;; Seed pending-only dirty file in another DB; opening `notes` writable MUST NOT flush `other`!
+                   (:let f-iso (st/sim-put-raw f1 "other" (ed2) "dirty" "unflushed" nil))
+                   (rw (open-rw f-iso "notes"))
+                   (:check (equal (st/sim-get-durable (st/simopenres-fs rw) "other" (ed2) "dirty") ""))
+                   (:check (fx> (st/sim-probes (st/simopenres-fs rw)) (st/sim-probes f-iso)))
+                   (:let f-cr (st/sim-crash f1 t))
+                   (ro (open-ro f-cr "notes"))
+                   (:check (and (not (st/simopenres-writable ro))
+                                (fx= (st/sim-flushes (st/simopenres-fs ro)) (st/sim-flushes f-cr))
+                                (fx> (st/sim-probes (st/simopenres-fs ro)) (st/sim-probes f-cr))))
+                   ;; Name-level single-edition: creating ed2 under same name returns StoreExists (4)!
+                   (:check (perr= (create f-cr "notes" (ed2) 2 2) 4))
+                   ;; Two live editions under one name fail open with StoreCorrupt (6)!
+                   (:let f-dup (seed (seed f-cr "notes" (ed2) ".created" (created "notes" (ed2) 2 2)) "notes" (ed2) ".stable" (stable "notes" (ed2) 2 2)))
+                   (:check (perr= (open-any f-dup "notes") 6))
+                   ;; Stable + unreadable sibling creation returns 7 (order-independent)!
+                   (:let f-su (st/sim-set-unreadable f-dup "notes" (ed2) ".destroying" t))
+                   (:check (perr= (create f-su "notes" "1111111111111111" 2 2) 7))
+                   ;; Garbage sibling cleaned after successful open AND after destroy!
+                   (:let f-wgarb (seed f-cr "notes" (ed2) "genesis.adms" gen))
+                   (wg (open-rw f-wgarb "notes"))
+                   (:check (equal (pend (st/simopenres-fs wg) "notes" (ed2) "genesis.adms") ""))
+                   (f-dwg (destroy f-wgarb "notes"))
+                   (:check (equal (pend f-dwg "notes" (ed2) "genesis.adms") ""))
+                   (:check (fx= (st/sim-probes f-dwg) (fx+ (st/sim-probes f-wgarb) 1))))
+                  ;; Heap-budget mismatch & body-corrupt manifest slot (admn-select!) both fail StoreCorrupt (6):
+                  (all= (lambda ((slot str)) -> bool (perr= (open-any (seed f-cr "notes" (ed1) "manifest.0" slot) "notes") 6)) t
+                    (list (mk-slot 1 2 2 2097152) (patch (mk-slot 1 2 2 1048576) 18 1)))))
+           (chk "none DB: 0 flushes, 0 probes across create/open/destroy; latched data-quar does NOT block none"
+                (steps ((f1 (create fs0 "notes" (ed1) 0 0))
+                        (:let q-lat (st/quar-mark (fill-quar (st/quar-empty) 0 64) "boom"))
+                        (o (open-rw (st/sim-set-data-quar f1 q-lat) "notes"))
+                        (:check (st/simopenres-writable o))
+                        (f2 (destroy (st/simopenres-fs o) "notes")))
+                  (and (fx= (st/sim-flushes f2) 0) (fx= (st/sim-probes f2) 0))))
+           (chk "open on garbage cleans it & returns StoreNotFound (3); post-.created write fault -> persist-failed (7)"
+                (steps ((f (fails (open-any (seed fs0 "notes" (ed1) "genesis.adms" gen) "notes") 3)))
+                  (and (equal (pend f "notes" (ed1) "genesis.adms") "")
+                       ;; 1st write fault (before .created) -> StoreQuotaFull (10); 5th write (.stable) -> 7!
+                       (perr= (create (st/sim-set-fail-write fs0 1) "notes" (ed1) 2 2) 10)
+                       (perr= (create (st/sim-set-fail-write fs0 5) "notes" (ed1) 2 2) 7))))))))

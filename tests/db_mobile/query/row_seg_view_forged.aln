@@ -1,0 +1,101 @@
+;;; Groups 21 to 23: segments with a valid CRC but a wrong directory, duplicate keys or raw words out of bounds.
+
+(module query.row_seg_view_forged
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+  (import query.row_seg_view_checks :only (check-steps ok= bad-record-p ok-str u32s patch))
+  (import query.row_seg_view_fixtures :only (col table mk-tbl2 mk-row2 adsc-of v2-of rows-hdr))
+  (export g-unknown-directory-table g-lazy-duplicate-keys g-raw-bounds)
+
+  ;; Group 21: reject a CRC-valid directory entry for table 1 when the schema contains only table 2.
+  (def g-unknown-directory-table () -> bool
+    (check-steps
+      ((:let ((tables (list (mk-tbl2 64)))))
+       ((res/Ok adsc) (cd/adsc-encode 1 tables))
+       ((res/Ok fp) (val/schema-fingerprint tables))
+       ((res/Ok v2) (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 (list (mk-row2 4 "a"))))))
+       (:let ((forged (patch v2 (bytes-u32-at v2 12) (bytes-u32 1)))))
+       ((res/Ok seg) (sg/adms-encode-v2 (rows-hdr fp 1 (len forged)) forged)))
+      (bad-record-p (rsv/row-seg-open-adms seg))))
+
+  ;; Group 22: lazy open accepts the CRC-valid segment. Every full scan must reject its duplicate key.
+  (def g-lazy-duplicate-keys () -> bool
+    (check-steps
+      ((:let ((tables (list (mk-tbl2 64)))
+              (rows (list (mk-row2 4 "a") (mk-row2 5 "b") (mk-row2 6 "c")))))
+       ((res/Ok adsc) (cd/adsc-encode 1 tables))
+       ((res/Ok fp) (val/schema-fingerprint tables))
+       ((res/Ok v2) (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 rows))))
+       (:let ((dir-off (bytes-u32-at v2 12))
+              (pk-off (bytes-u32-at v2 (fx+ dir-off 12)))
+              (offs-off (bytes-u32-at v2 (fx+ dir-off 16)))
+              (last-row (bytes-u32-at v2 (fx+ offs-off 8)))
+              (key5 (u32s (list 5 0)))
+              ;; Skip the u16 column count and the integer tag to patch the row's key column.
+              (forged (patch (patch v2 (fx+ pk-off 16) key5) (fx+ last-row 3) key5))))
+       ((res/Ok seg) (sg/adms-encode-v2 (rows-hdr fp 1 (len forged)) forged))
+       (:let ((crc (bytes-u32-at seg (fx- (len seg) 4)))
+              (opened (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg) "seg-0-0.adms" crc nil
+                                                      (vv/vv-cache-new 1)))))
+       ((res/Ok pr) (vv/vblkresult-val opened))
+       (:let ((view (cdr pr))
+              (vc (vv/vblkresult-vcache opened))
+              (delta (put (map) 7 (mk-row2 7 "delta")))))
+       (:check (rsv/rowsegview-is-lazy-p view))
+       (:check (bad-record-p (vv/vblkresult-val (rsv/row-seg-range-vcache view 2 4 7 10 vc))))
+       (:check (bad-record-p (vv/vblkresult-val
+                               (rsv/row-seg-range-metered-vcache view 2 delta (map) 4 7 10 10 1024 vc))))
+       (:check (bad-record-p (vv/vblkresult-val (rsv/row-seg-materialize-overlay-vcache view 2 delta (map) vc)))))
+      (bad-record-p (vv/vblkresult-val
+                      (rsv/row-seg-encode-adms-merged-vcache
+                        adsc (list (rsv/make-rowsegsrc 2 view delta (map))) fp 1 2 2 1 vc)))))
+
+  ;; Put the word hi:lo at offset off (12 is n, 21 is x) of a row (id i64, n i64 with limit lim, x f64). The point read and both
+  ;; merges, with and without a delta row, must all keep it when valid, or all report a bad payload. Some words are no i61.
+  (def- bound-p ((lim val/ColLimit) (off i64) (hi i64) (lo i64) (valid bool)) -> bool
+    (check-steps
+      ((:let ((none (val/col-limit-none))
+              (adsc (adsc-of (table 3 "bounds" (list (col "n" 'i64 nil) (col "x" 'f64 nil)) (vec 1 2 3) (vec none lim none))))
+              (row1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbReal 0.0))))
+              (row2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 0) (dbt/DbReal 0.0))))
+              (v2 (v2-of adsc 3 (list row1))) (word (u32s (list lo hi)))))
+       ((res/Ok vw0) (rsv/row-seg-open-view v2))
+       (:let ((td (rsv/row-seg-find-table vw0 3))
+              (o0 (if (null td) 0 (rsv/rowsegtabledir-data-start td)))
+              (o1 (if (null td) 0 (rsv/rowsegtabledir-data-end td)))
+              (raw (patch v2 (fx+ o0 off) word))))
+       ((res/Ok vw) (rsv/row-seg-open-view raw))
+       (:let ((got (rsv/row-seg-encode-get-at-span vw 3 1 o0 o1 (vv/vv-cache-new 1)))
+              (same (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 3 vw (map) (map)))))
+              (more (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 3 vw (put (map) 2 row2) (map))))))))
+      (if (not valid)
+        (and (bad-record-p got) (bad-record-p same) (bad-record-p more))
+        ;; The reply has 25 bytes before the columns, where the stored row has 2. Reopen the streaming merge too.
+        (check-steps
+          ((:check (equal (sub (ok-str got) (fx+ off 23) (fx+ off 31)) word))
+           (:check (ok= same raw))
+           ((res/Ok mbytes) more)
+           ((res/Ok mvw) (rsv/row-seg-open-view mbytes))
+           (:let ((mtd (rsv/row-seg-find-table mvw 3))
+                  (mo0 (if (null mtd) 0 (rsv/rowsegtabledir-data-start mtd)))))
+           (:check (equal (sub mbytes (fx+ mo0 off) (fx+ mo0 (fx+ off 8))) word)))
+          (ok= (rsv/row-seg-get mvw 3 2) row2)))))
+
+  ;; Group 23: both raw-row encoders accept the ends of the i61 range and of the column range, refuse one step beyond, and refuse -0.0.
+  (def g-raw-bounds () -> bool
+    (let ((none (val/col-limit-none)) (lim (val/col-limit-int-range -5 9)) (ones 4294967295))
+      (and (bound-p none 12 4026531840 0 t)       ; -2^60
+           (bound-p none 12 4026531839 ones nil)  ; -2^60 - 1
+           (bound-p none 12 268435455 ones t)     ; 2^60 - 1
+           (bound-p none 12 268435456 0 nil)      ; 2^60
+           (bound-p lim 12 ones 4294967291 t)     ; the minimum, -5
+           (bound-p lim 12 ones 4294967290 nil)   ; -6
+           (bound-p lim 12 0 9 t)                 ; the maximum, 9
+           (bound-p lim 12 0 10 nil)              ; 10
+           (bound-p none 21 0 0 t)                ; 0.0
+           (bound-p none 21 2147483648 0 nil)))))  ; -0.0

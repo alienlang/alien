@@ -1,0 +1,103 @@
+;;; Tables, rows, encoded segments and engine steps that the row segment view groups share.
+
+(module query.row_seg_view_fixtures
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.row_seg_view :as rsv)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.engine :as en)
+  (import db_mobile.query :as qr)
+  (import query.row_seg_view_checks :only (check-steps ok-str))
+  (export col table mk-tbl1 mk-tbl2 mk-row1 mk-row2 adsc-of v2-of rows-hdr rows-adms create load-segment commit-ops
+          query2 fill lifecycle)
+
+  ;; A column without a CHECK clause.
+  (def col ((name str) (ty sym) (nullable bool)) -> dbt/ColDef (dbt/make-coldef name ty nullable ""))
+
+  ;; A local table keyed by its first column.
+  (def table ((id i64) (name str) (cols (list dbt/ColDef)) (ids (vec i64)) (lims (vec val/ColLimit))) -> val/MobileTable
+    (val/make-mobiletable (dbt/make-tableschema id name 1 "id" (cons (col "id" 'i64 nil) cols) nil 'local)
+                          ids lims (val/SyncLocal) nil 0))
+
+  ;; Table 1 (id:i64, score:f64, flag:bool, name:str nullable, blob:bytes nullable).
+  (def mk-tbl1 () -> val/MobileTable
+    (let ((u (val/col-limit-none)) (b (val/col-limit-bytes 256)))
+      (table 1 "items" (list (col "score" 'f64 nil) (col "flag" 'bool nil) (col "name" 'str t) (col "blob" 'bytes t))
+             (vec 1 2 3 4 5) (vec u u u b b))))
+
+  ;; Table 2 (id:i64, tag:str of at most width bytes).
+  (def mk-tbl2 ((width i64)) -> val/MobileTable
+    (table 2 "tags" (list (col "tag" 'str nil)) (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes width))))
+
+  ;; A sample row for table 1.
+  (def mk-row1 ((pk i64) (sc f64) (fl bool) (nm (? str)) (bl (? str))) -> dbt/DbRow
+    (dbt/make-dbrow pk
+      (vec (dbt/DbInt pk) (dbt/DbReal sc) (dbt/DbBool fl)
+           (if (null nm) (dbt/DbNull) (dbt/DbText nm)) (if (null bl) (dbt/DbNull) (dbt/DbBytes bl)))))
+
+  ;; A sample row for table 2.
+  (def mk-row2 ((pk i64) (tag str)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText tag))))
+
+  ;; ADSC schema bytes of one table.
+  (def adsc-of ((mt val/MobileTable)) -> str (ok-str (cd/adsc-encode 1 (list mt))))
+
+  ;; ADRS v2 payload of one table's rows, or "" when the encoder refused.
+  (def v2-of ((adsc str) (tid i64) (rows (list dbt/DbRow))) -> str
+    (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows tid rows)))))
+
+  ;; Row segment header of an n-byte payload cut at LSN cut.
+  (def rows-hdr ((fp str) (cut i64) (n i64)) -> sg/SegHeader (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 cut n 1))
+
+  ;; Seal a payload in an ADMS v1 row segment cut at LSN 1.
+  (def rows-adms ((fp str) (pay str)) -> str (ok-str (sg/adms-encode (rows-hdr fp 1 (len pay)) pay)))
+
+  ;; Create an engine with a heap budget.
+  (def create ((mt val/MobileTable) (heap i64)) -> (res/Result en/CreateResult en/EngErr)
+    (en/eng-create (list mt) 1 2 2 heap 524288 1 "SALT0001"))
+
+  ;; Open the files of eng for recovery, its log scan ending at LSN end, and load the supplied row segment.
+  (def load-segment ((gen-bytes str) (eng en/Engine) (end i64) (segment str)) -> (res/Result en/Engine en/EngErr)
+    (let* ((s (en/engine-pub-snap eng)) (logs (en/engine-listed-logs eng)) (seq (en/engine-active-log-seq eng))
+           (m (sg/make-manifest 1 (en/engine-dur-mode eng) (en/engine-dur-class eng) 8388608 (en/dbsnap-schema-fp s)
+                                (en/dbsnap-schema-version s) 0 0 seq nil (en/engine-listed-segs eng) logs)))
+      (match (en/eng-open-for-recovery m (rc/make-replayresult nil end (list (rc/make-closedlog (car logs) end)) nil)
+                                       gen-bytes 0 (en/engine-log-sizes eng) 0 0 seq nil)
+        ((res/Ok ro) (en/eng-load-row-segment ro segment))
+        ((res/Err e) (res/Err e)))))
+
+  ;; Commit one write batch in full durability mode on eng.
+  (def commit-ops ((eng en/Engine) (ops (list cd/WriteOp))) -> (res/Result en/Engine en/EngErr)
+    (match (en/eng-stage-write eng ops 268435456)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sr)
+       (let ((lsn (en/stageresult-lsn sr)))
+         (match (en/eng-on-append-ok (en/stageresult-engine sr) lsn)
+           ((res/Err e) (res/Err e))
+           ((res/Ok e1) (en/eng-on-flush-ok e1 lsn)))))))
+
+  ;; Query table 2 at LSN 1.
+  (def query2 ((snap en/DbSnap) (acc qr/AccessPath) (pred qr/QPred) (sorts (list qr/SortKey)) (cols (list i64))
+                (page qr/PageSpec) (bud qr/QryBudget)) -> (res/Result qr/QryResult qr/QryErr)
+    (qr/qry-exec snap (qr/make-snapid 1 1) 2 acc pred sorts cols page bud))
+
+  ;; Commit rows lo + 1..n of table 2 with the given text from the top down, batch writes at a time after those in acc.
+  (def fill ((e en/Engine) (n i64) (lo i64) (text str) (batch i64) (acc (list cd/WriteOp)))
+      -> (res/Result en/Engine en/EngErr)
+    (cond ((fx= n lo) (commit-ops e acc))
+          ((fx< (len acc) batch) (fill e (fx- n 1) lo text batch (cons (cd/OpPut 2 (mk-row2 n text)) acc)))
+          (t (match (commit-ops e acc) ((res/Ok e1) (fill e1 n lo text batch nil)) ((res/Err err) (res/Err err))))))
+
+  ;; Return the same rows as three engines: in memory, after a published checkpoint, and reopened from its segment.
+  ;; Any failure returns no engine, which every caller rejects.
+  (def lifecycle ((cr en/CreateResult) (filled (res/Result en/Engine en/EngErr))) -> (list en/Engine)
+    (check-steps
+      (((res/Ok live) filled)
+       ((res/Ok ck) (en/eng-ckpt-start live 1 268435456))
+       ((res/Ok written) (en/eng-ckpt-seg-written (en/ckptstartresult-engine ck)))
+       ((res/Ok mp) (en/eng-on-manifest-published written (en/ckptstartresult-manifest-gen ck)))
+       ((res/Ok loaded) (load-segment (en/createresult-genesis-bytes cr) live 1 (en/ckptstartresult-seg-bytes ck)))
+       ((res/Ok ready) (en/eng-finish-open-phase loaded)))
+      (list live (en/manifestpubresult-engine mp) ready))))

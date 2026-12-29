@@ -1,0 +1,96 @@
+;;; Groups 10 to 15: queries over wide segment rows and over tiny rows of tables with wide bounds.
+
+(module query.row_seg_view_widths
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.query :as qr)
+  (import query.row_seg_view_checks :only (expect check-steps all-of over-p gen rep-str))
+  (import query.row_seg_view_fixtures :only (col table mk-tbl2 mk-row2 v2-of rows-adms create load-segment commit-ops
+      query2 lifecycle))
+  (export wide-segment-ok tiny-reopen-ok)
+
+  ;; A PK-only projection pays full decode width for the prefix and lookahead, or every filtered candidate.
+  (def- wide-pages-ok ((snap en/DbSnap) (width i64)) -> bool
+    (let* ((max-pk (dbt/DB-I61-MAX)) (acc (qr/AccPkRange 1 max-pk)) (probe (qr/AccPk 1)) (pk (list 0)) (twice (list 1 1))
+           (all (qr/QPredTrue)) (one (qr/PageAll 1)) (bud (qr/qry-default-budget)) (row (fx+ 272 width))
+           (heap (fx+ 128 (fx* 2 row))) (projected (fx+ heap 16)) (repeat-h (fx+ (fx+ 140 row) (fx* 2 width))))
+      (and (check-steps
+             (((res/Ok r) (query2 snap acc all nil nil one bud))
+              (:check (and (fx= (qr/qryresult-heap-charged r) heap) (qr/qryresult-has-more r)))
+              ((dbt/DbText s) (vec-ref (dbt/dbrow-vals (car (qr/qryresult-rows r))) 1)))
+             (fx= (len s) width))
+           (expect (res/Ok r) (query2 snap acc all nil pk one (qr/make-qrybudget 1000000 projected 64))
+             (and (fx= (qr/qryresult-heap-charged r) projected) (fx= (qr/qryresult-next-pk r) 1)
+                  (fx= (vec-len (dbt/dbrow-vals (car (qr/qryresult-rows r)))) 1)))
+           (over-p (query2 snap acc all nil pk one (qr/make-qrybudget 1000000 (fx- projected 1) 64)))
+           ;; A point probe also meters the span. Repeating the text column costs a second encoded row of both cells.
+           (over-p (query2 snap probe all nil pk one (qr/make-qrybudget 10000 (fx+ 143 row) 1)))
+           (expect (res/Ok r) (query2 snap probe all nil twice one (qr/make-qrybudget 10000 repeat-h 1))
+             (fx= (qr/qryresult-heap-charged r) repeat-h))
+           (over-p (query2 snap probe all nil twice one (qr/make-qrybudget 10000 (fx- repeat-h 1) 1)))
+           (match (query2 snap acc (qr/QPredGt 0 (dbt/DbInt 63)) nil pk one bud)
+             ((res/Err (qr/QryWorkLimit)) (fx> width 65535))
+             ((res/Ok r) (and (fx= (qr/qryresult-next-pk r) max-pk) (fx< width 65536))) (_ nil))
+           ;; after + 1 would wrap and require two probes instead of just the final key.
+           (expect (res/Ok r) (query2 snap acc all nil pk (qr/PagePkCursor t max-pk 1)
+                                      (qr/make-qrybudget 1000000 (fx+ 144 row) 64))
+             (and (null (qr/qryresult-rows r)) (not (qr/qryresult-has-more r)))))))
+
+  ;; Open ADRS v2 directly to exercise lazy reads without crossing the write log's frame limit. The last row has the
+  ;; signed database maximum as its key.
+  (def wide-segment-ok ((width i64)) -> bool
+    (check-steps
+      (((res/Ok cr) (create (mk-tbl2 width) 33554432))
+       (:let ((e (en/createresult-engine cr)) (s (en/engine-pub-snap e)) (text (rep-str "x" width ""))
+              (last (list (mk-row2 (dbt/DB-I61-MAX) text)))
+              (rs (gen 1 (if (fx= width 4900) 2999 63) (lambda (k) (mk-row2 k text)) last))
+              (pay (v2-of (en/dbsnap-schema-bytes s) 2 rs))))
+       ((res/Ok loaded) (load-segment (en/createresult-genesis-bytes cr) e 1 (rows-adms (en/dbsnap-schema-fp s) pay)))
+       (:let ((snap (en/engine-pub-snap loaded)))))
+      (if (fx= width 4900)
+        ;; Only the last row qualifies, but all 3,000 payloads would have to be decoded.
+        (over-p (query2 snap (qr/AccScan) (qr/QPredGt 0 (dbt/DbInt 2999)) nil (list 0) (qr/PageAll 1)
+                        (qr/qry-default-budget)))
+        (wide-pages-ok snap width))))
+
+  ;; Three local schemas: a 64 KiB title, notes with unbounded bodies, and four unbounded text fields.
+  (def- tiny-table ((n i64)) -> val/MobileTable
+    (let ((u (val/col-limit-none)) (title (col "title" 'str nil)) (body (col "body" 'str nil))
+          (a (col "a" 'str nil)) (b (col "b" 'str nil)))
+      (cond ((fx= n 2) (table 2 "notes" (list title) (vec 1 2) (vec u (val/col-limit-bytes 65536))))
+            ((fx= n 3) (table 2 "notes" (list title body) (vec 1 2 3) (vec u (val/col-limit-bytes 65536) u)))
+            (t (table 2 "notes" (list title body a b) (vec 1 2 3 4 5) (vec u u u u u))))))
+
+  ;; Use the normal write path so both the resident delta and checkpoint have identical tiny rows.
+  (def- tiny-put ((n i64) (pk i64)) -> cd/WriteOp
+    (let ((id (dbt/DbInt pk)) (x (dbt/DbText "x")))
+      (cd/OpPut 2 (dbt/make-dbrow pk (cond ((fx= n 2) (vec id x)) ((fx= n 3) (vec id x x)) (t (vec id x x x x)))))))
+
+  ;; Check page contents and continuation under the default budget, not just status 0.
+  (def- tiny-page ((snap en/DbSnap) (acc qr/AccessPath) (cols (list i64)) (lim i64) (more bool)) -> bool
+    (expect (res/Ok r) (query2 snap acc (qr/QPredTrue) nil cols (qr/PageAll lim) (qr/qry-default-budget))
+      (let ((rows (qr/qryresult-rows r)))
+        (and (fx= (len rows) lim) (fx= (qr/qryresult-next-pk r) lim) (equal (qr/qryresult-has-more r) more)
+             (equal (dbt/dbrow-vals (car rows))
+                    (if (cdr cols) (vec (dbt/DbInt 1) (dbt/DbText "x")) (vec (dbt/DbInt 1))))))))
+
+  ;; Four unbounded columns still cost only the 35 stored bytes of the row.
+  (def- tiny-queries ((snap en/DbSnap) (n i64)) -> bool
+    (let ((range (qr/AccPkRange 1 200)) (id (list 0)))
+      (cond ((fx= n 2) (tiny-page snap range id 100 t))
+            ((fx= n 3) (tiny-page snap range (list 0 1) 20 t))
+            (t (and (tiny-page snap (qr/AccPk 1) id 1 nil) (tiny-page snap (qr/AccPkRange 1 1) id 1 nil)
+                    (tiny-page snap (qr/AccScan) id 50 nil)
+                    (expect (res/Ok r) (query2 snap (qr/AccPk 1) (qr/QPredTrue) nil nil (qr/PageAll 1)
+                                               (qr/make-qrybudget 10000 419 1))
+                      (fx= (len (qr/qryresult-rows r)) 1)))))))
+
+  ;; Checkpoint the committed rows, recover the segment into a fresh engine, then repeat the same queries.
+  (def tiny-reopen-ok ((n i64)) -> bool
+    (expect (res/Ok cr) (create (tiny-table n) 8388608)
+      (let* ((ops (gen 1 (if (fx= n 2) 200 50) (lambda (pk) (tiny-put n pk)) nil))
+             (es (lifecycle cr (commit-ops (en/createresult-engine cr) ops))))
+        (and (fx= (len es) 3) (all-of es (lambda (e) (tiny-queries (en/engine-pub-snap e) n))))))))

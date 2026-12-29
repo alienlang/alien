@@ -1,0 +1,150 @@
+;;; Group 6, first and last part: faults of opens and checkpoints, and the exact free space around them.
+;;; Groups 7, 8 and 10: the free space that a create needs, and the credit after a crash.
+
+(module step_cases.sim_space
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.store :as st)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sim :as sm)
+  (import step_cases.sim_kit :only (steps chk err= fails poisoned-p fresh create-full new put-with put-txt rotate
+      ckpt reopen-with reopen reopen-any crash lost seed drop absent-p space= db-space= txt= degraded-p replay-code
+      reject-reopen-p destroying))
+  (export check-open-and-checkpoint-faults check-reopen-space-accounting g-create-space-boundary
+      g-create-negative-free g-crash-credit-overflow)
+
+  ;; Seed obsolete segment files seg-i-0.adms .. seg-n-0.adms into SimFs (100% tail-recursive).
+  (def- seed-obs-files ((fs st/SimFs) (nm str) (ed str) (i i64) (n i64)) -> st/SimFs
+    (if (fx> i n) fs (seed-obs-files (seed fs nm ed (cat "seg-" (cd/u60-to-dec i) "-0.adms") "x") nm ed (fx+ i 1) n)))
+
+  ;; Exercise read-only recovery, stabilization and checkpoint faults.
+  (def check-open-and-checkpoint-faults () -> bool
+    (and (chk "EdUnstable Phase-A failures write NOTHING; used+free stays exact across create/commit/power-loss"
+              (steps
+                ((d0 (new (fresh "boot-6") "dbu" "0000000000000050" 8388608))
+                 (:let u0 (sm/sim-ed-used-bytes (sm/simdb-fs d0) "dbu" "0000000000000050"))
+                 (:let fs-un (drop (lost d0) "dbu" "0000000000000050" ".stable"))
+                 ;; Exact used+free conservation at create (incl. .created & .stable!):
+                 (:check (db-space= d0 "dbu" "0000000000000050"))
+                 ;; Create with free = u0 - 1 MUST fail StoreQuotaFull (110) writing NOTHING:
+                 (:check (err= (create-full (fresh "boot-6") "dbu2" "0000000000000051" (fx- u0 1)) 110))
+                 ;; EdUnstable + bad gc-headroom fails 301 with ZERO flushes & NO .stable written!
+                 (:check (reject-reopen-p fs-un "dbu" "0000000000000050" ".stable" 8388608 99999999 t 301))
+                 ;; EdUnstable + free=0 (even require-writable=nil) fails 310 with ZERO flushes & NO .stable!
+                 (:check (reject-reopen-p fs-un "dbu" "0000000000000050" ".stable" 0 0 nil 310))
+                 ;; Unflushed commit + power-loss crash credits discarded bytes back -> used+free == init-free!
+                 (du (put-with d0 1 "temp" t nil -1))
+                 (:check (db-space= du "dbu" "0000000000000050"))
+                 (dr (crash du t 2 "SALT0002")))
+                (db-space= dr "dbu" "0000000000000050")))
+         (chk "step-2 RO fallback, ckpt fail-write zero-leak, finish-ckpt-obsolete poison, has-more, & RO guard"
+              (steps
+                ((d0 (new (fresh "boot-6") "dbx" "0000000000000052" 8388608))
+                 (d1 (put-txt d0 1 "ok"))
+                 (:let fc (lost d1))
+                 ;; Step-2 fail-write=1 with require-writable=nil falls back to RO preserving Step-1
+                 ;; stabilization confirmation (durable-frontier==1, retained-snap-bytes==0)!
+                 (dro2 (reopen-any (st/sim-set-fail-write fc 1) "dbx" 2 "SALT0002"))
+                 (:let e2 (sm/simdb-engine dro2))
+                 (:check (and (degraded-p dro2) (fx= (en/engine-durable-frontier e2) 1) (txt= dro2 1 "ok")
+                              (fx= (ad/heapledger-retained-snap-bytes (en/engine-heap-ledger e2)) 0)))
+                 ;; ckpt segment write failure settles BOTH abandoned-in-flight AND known-obsolete-bytes to 0!
+                 (sfw (fails (ckpt (sm/sim-db-with-fs d1 (st/sim-set-fail-write (sm/simdb-fs d1) 1)) 1) 110))
+                 (:let ea (sm/simfail-engine sfw))
+                 (:check (and (not (null ea)) (not (en/engine-poisoned ea))
+                              (fx= (ad/storageledger-abandoned-in-flight (en/engine-storage-ledger ea)) 0)
+                              (fx= (ad/storageledger-known-obsolete-bytes (en/engine-storage-ledger ea)) 0)))
+                 ;; Flush-failure `.write-failed` debited accurately: used + free == init-free (0 drift)!
+                 ((res/Err sff) (put-txt (sm/sim-db-with-fs d1 (st/sim-set-fail-flush (sm/simdb-fs d1) 1)) 2 "ff"))
+                 (:check (space= (sm/simfail-fs sff) "dbx" "0000000000000052" (sm/simfail-free-bytes sff)))
+                 ;; finish-ckpt-obsolete flush failure poisons handle (fail-flush=3: seg, manifest, obs-del)!
+                 (drot (rotate d1 2 "SALT0002"))
+                 (sfo (fails (ckpt (sm/sim-db-with-fs drot (st/sim-set-fail-flush (sm/simdb-fs drot) 3)) 1) 107))
+                 (:check (poisoned-p sfo))
+                 ;; Seed 260 obsolete files -> inspect-dir sets has-more-obsolete=t -> preserved across ckpt!
+                 (dm (reopen (seed-obs-files fc "dbx" "0000000000000052" 10 269) "dbx" 2 "SALT0002"))
+                 (:check (ad/storageledger-has-more-obsolete (en/engine-storage-ledger (sm/simdb-engine dm))))
+                 (dm2 (ckpt dm 270))
+                 (:check (ad/storageledger-has-more-obsolete (en/engine-storage-ledger (sm/simdb-engine dm2))))
+                 ;; eng-apply-replay-frame-checked rejects confirm-durable=nil on writable recovery engine!
+                 (dw (reopen fc "dbx" 2 "SALT0002")))
+                (fx= (replay-code (sm/simdb-engine dw) (en/engine-next-lsn (sm/simdb-engine dw)) nil) 1)))))
+
+  ;; Exercise sibling edition cleanup and disk space accounting.
+  (def check-reopen-space-accounting () -> bool
+    (chk "r5: Step-1 garbage/unstable free-bytes credit AND sim-db-create sibling garbage/destroying credit"
+         (steps
+           ((d0 (new (fresh "boot-6") "dbsg" "0000000000000070" 8388608))
+            (:let free0 (sm/simdb-free-bytes d0))
+            ;; 1. Stable edition + 8 B garbage sibling: writable reopen removes sibling & credits exact 8 B!
+            (dg (reopen-with (seed (lost d0) "dbsg" "0000000000000071" "junk" "12345678") "dbsg" (fx- free0 8) 2 "SALT0002" 0 nil t))
+            (:check (and (fx= (len (st/sim-editions-for-name (sm/simdb-fs dg) "dbsg")) 1) (db-space= dg "dbsg" "0000000000000070")))
+            ;; 2. EdUnstable writable reopen writes .stable & debits exact .stable bytes (used+free invariant)!
+            (d0u (new (fresh "boot-6") "dbsu" "0000000000000072" 8388608)))
+           (steps
+             ((:let u-full (sm/sim-ed-used-bytes (sm/simdb-fs d0u) "dbsu" "0000000000000072"))
+              (:let fs-un (drop (lost d0u) "dbsu" "0000000000000072" ".stable"))
+              (:let u-un (sm/sim-ed-used-bytes fs-un "dbsu" "0000000000000072"))
+              (du (reopen-with fs-un "dbsu" (fx+ (sm/simdb-free-bytes d0u) (fx- u-full u-un)) 2 "SALT0002" 0 nil t))
+              (:check (db-space= du "dbsu" "0000000000000072"))
+              ;; 3. sim-db-create with two garbage sibling editions (11 B): credits freed bytes on Ok & Err!
+              (:let fg2 (seed (seed (fresh "boot-6") "dbcg" "0000000000000073" "g1" "12345") "dbcg" "0000000000000074" "g2" "678901"))
+              (dc (create-full fg2 "dbcg" "0000000000000075" (fx- 8388608 11)))
+              (:check (db-space= dc "dbcg" "0000000000000075"))
+              ((res/Err sf) (create-full (st/sim-set-fail-write fg2 1) "dbcg" "0000000000000075" (fx- 8388608 11)))
+              (:check (space= (sm/simfail-fs sf) "dbcg" "0000000000000075" (sm/simfail-free-bytes sf)))
+              ;; 4. sim-db-create completing sibling EdDestroying credits marker bytes cleanly!
+              (:let mark (destroying "dbcd" "0000000000000076"))
+              (dd (create-full (seed (fresh "boot-6") "dbcd" "0000000000000076" ".destroying" mark) "dbcd" "0000000000000077" (fx- 8388608 (len mark))))
+              (:check (db-space= dd "dbcd" "0000000000000077"))
+              ;; 5. sim-db-crash-and-reopen with unflushed sibling garbage edition credits discarded bytes cleanly:
+              ;;    the power loss discards the pending-only 16-byte sibling file.
+              (d0c (new (fresh "boot-6") "dbcr" "0000000000000078" 8388608)))
+           (steps
+             ((:let fs-p (st/sim-put-raw (sm/simdb-fs d0c) "dbcr" "0000000000000079" "tmp" "0123456789abcdef" nil))
+              (dp (crash (sm/sim-db-with-free (sm/sim-db-with-fs d0c fs-p) (fx- (sm/simdb-free-bytes d0c) 16)) t 2 "SALT0002"))
+              (:check (db-space= dp "dbcr" "0000000000000078"))
+              ;; 6. Missing genesis.adms fails cleanly with RecMissingFile (205) on both writable & RO reopen.
+              (d0g (new (fresh "boot-6") "dbgn" "0000000000000080" 8388608))
+              (:let fs-ng (drop (lost d0g) "dbgn" "0000000000000080" "genesis.adms")))
+           (and (err= (reopen fs-ng "dbgn" 2 "SALT0002") 205) (err= (reopen-with fs-ng "dbgn" 8388608 2 "SALT0002" 0 t nil) 205)))))))
+
+  ;; Group 7: exactly enough creation space succeeds; one byte less refuses without changing the store.
+  (def g-create-space-boundary () -> bool
+    (steps ((:let fs (fresh "space"))
+            (d0 (new fs "space" "0000000000000091" 8388608))
+            (:let needed (sm/sim-ed-used-bytes (sm/simdb-fs d0) "space" "0000000000000091"))
+            (exact (new fs "space" "0000000000000091" needed))
+            (:check (and (fx= (sm/simdb-free-bytes exact) 0)
+                         (equal (sm/simdb-fs exact) (sm/simdb-fs d0))))
+            (sf (fails (new fs "space" "0000000000000091" (fx- needed 1)) 110)))
+      (and (equal (sm/simfail-fs sf) fs) (null (sm/simfail-engine sf))
+           (fx= (sm/simfail-free-bytes sf) (fx- needed 1)))))
+
+  ;; Group 8: a negative creation counter is a simulator argument error, not a storage-quota error.
+  (def g-create-negative-free () -> bool
+    (steps ((:let fs (fresh "negative"))
+            (good (new fs "negative" "0000000000000092" 8388608))
+            (:check (db-space= good "negative" "0000000000000092"))
+            (sf (fails (new fs "negative" "0000000000000092" -1) 1)))
+      (and (equal (sm/simfail-fs sf) fs) (null (sm/simfail-engine sf))
+           (fx= (sm/simfail-free-bytes sf) -1))))
+
+  ;; Group 10: credit reaches u60 max exactly; overflow preserves the prior counter instead of zeroing it.
+  (def g-crash-credit-overflow () -> bool
+    (steps ((d0 (new (fresh "credit") "credit" "0000000000000094" 8388608))
+            (:let fs (st/sim-put-raw (sm/simdb-fs d0) "credit" "0000000000000094"
+                                    "tmp" "abcd" nil))
+            (:let pending (sm/sim-db-with-fs d0 fs))
+            (:let cap (dbt/DB-U60-MAX))
+            (good (sm/sim-db-crash-and-reopen (sm/sim-db-with-free pending (fx- cap 4))
+                                             t 2 "SALT0002" 0 t nil))
+            (:check (and (fx= (sm/simdb-free-bytes good) cap)
+                         (absent-p (sm/simdb-fs good) "credit" "0000000000000094" "tmp")))
+            (overflow (sm/sim-db-crash-and-reopen (sm/sim-db-with-free pending (fx- cap 1))
+                                                 t 2 "SALT0002" 0 t nil)))
+      (and (fx= (sm/simdb-free-bytes overflow) (fx- cap 1))
+           (equal (sm/simdb-fs overflow) (sm/simdb-fs good))
+           (en/engine-read-only (sm/simdb-engine overflow))))))

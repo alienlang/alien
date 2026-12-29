@@ -1,0 +1,67 @@
+;;; Group 7: a crash after every step of a create and of a destroy, and the checks before a destroy.
+
+(module step_cases.store_crash_matrix
+  (import result :as res)
+  (import db_mobile.store :as st)
+  (import step_cases.store_kit :only (steps chk all= perr= fails ed1 ed2 mk-slot created stable destroying native-fs
+      create open-rw open-ro destroy seed pend dur))
+  (export g-crash-matrix)
+
+  ;; Sweep destruction step-boundary crashes [step .. max-step], verifying post-recovery power loss leaves durable
+  ;; storage completely empty (RO open returns StoreNotFound 3 and durable `.created` is absent).
+  (def- sweep-destroy-crashes ((fs-live st/SimFs) (step i64) (max-step i64)) -> bool
+    (or (fx> step max-step)
+        (steps (((res/Err (cons f _)) (destroy (st/sim-set-crash-after fs-live step) "mat"))
+                (fd (destroy (st/sim-crash f t) "mat"))
+                (:let f-after (st/sim-crash fd t))
+                (:check (and (perr= (open-ro f-after "mat") 3) (equal (dur f-after "mat" (ed1) ".created") ""))))
+          (sweep-destroy-crashes fs-live (fx+ step 1) max-step))))
+
+  ;; Run a step-boundary crash sweep for steps [step .. max-step] of `sim-create-edition`, verifying power loss leaves
+  ;; either clean garbage (open -> NotFound, fresh create -> Ok) or valid unstable edition (open RW stabilizes -> Ok).
+  (def- sweep-create-crashes ((fs0 st/SimFs) (mode i64) (step i64) (max-step i64)) -> bool
+    (or (fx> step max-step)
+        (steps (((res/Err (cons f _)) (create (st/sim-set-crash-after fs0 step) "mat" (ed1) mode 2))
+                (:check (match (open-rw (st/sim-crash f t) "mat")
+                          ((res/Ok o) (and (st/simopenres-writable o)
+                                           (fx> (len (dur (st/simopenres-fs o) "mat" (ed1) ".stable")) 40)))
+                          ((res/Err pr) (and (fx= (st/store-err-code (cdr pr)) 3)
+                                             (perr= (create (car pr) "mat" (ed2) mode 2) 0))))))
+          (sweep-create-crashes fs0 mode (fx+ step 1) max-step))))
+
+  ;; Group 7: exhaustive step-boundary crash matrices for creation (steps 1..8, full & normal), second crash during
+  ;; stabilization/destruction, and multi-edition preflight ordering (class mismatch before intent quarantine).
+  (def g-crash-matrix () -> bool
+    (let* ((fs0 (native-fs 2 "boot-1"))
+           ;; Multi-edition preflight: ed1 is destroying cls=1 with active intent-quar, ed2 is stable cls=2;
+           ;; under adapter cls=1, destroy MUST check class mismatch FIRST (return 8, NOT 7) and mutate nothing!
+           (fd1 (seed (seed (native-fs 1 "boot-1") "mat" (ed1) ".destroying" (destroying "mat" (ed1) 2 1))
+                      "mat" (ed1) ".intent-failed-boot-1" ""))
+           (fm0 (seed (seed (seed fd1 "mat" (ed2) ".created" (created "mat" (ed2) 2 2)) "mat" (ed2) ".stable" (stable "mat" (ed2) 2 2))
+                      "mat" (ed2) "manifest.0" (mk-slot 1 2 2 1048576))))
+      (and (chk "full create step-boundary crash matrix (steps 1..8) recovers cleanly via open or fresh create"
+                (sweep-create-crashes fs0 2 1 8))
+           (chk "normal create step-boundary crash matrix (steps 1..8) recovers cleanly"
+                (sweep-create-crashes fs0 1 1 8))
+           (chk "second crash during stabilization (write & flush) and full destroy crash sweep (steps 1..10)"
+                (steps (((res/Err (cons f _)) (create (st/sim-set-crash-after fs0 7) "mat" (ed1) 2 2))
+                        (:let fc1 (st/sim-crash f t))
+                        ;; Step 2 crashes before .stable write; step 3 crashes before .stable flush!
+                        ((res/Err (cons f2 _)) (open-rw (st/sim-set-crash-after fc1 2) "mat"))
+                        (:check (perr= (open-rw (st/sim-set-crash-after fc1 3) "mat") 7))
+                        (o (open-rw (st/sim-crash f2 t) "mat")))
+                  ;; Sweep ALL destruction step boundaries (write, flush, 5 file unlinks, dir flush,
+                  ;; .destroying unlink, final flush = steps 1..10)!
+                  (sweep-destroy-crashes (st/simopenres-fs o) 1 10)))
+           (chk "multi-edition destroy checks class mismatch (8) BEFORE unreadable .destroying & intent quar (7)"
+                (all= (lambda ((fm st/SimFs)) -> bool
+                        (steps ((f (fails (destroy fm "mat") 8))) (equal (pend f "mat" (ed2) ".destroying") ""))) t
+                  (list fm0 (st/sim-set-unreadable fm0 "mat" (ed1) ".destroying" t))))
+           ;; Seed a stray file `.a` sorting lexicographically before `.created` to pin explicit `.created`-first
+           ;; ordering independent of directory listing order.
+           ;; Steps: 1=write .destroying, 2=flush .destroying, 3=unlink .created, 4=crash before next unlink!
+           (chk "destroy unlinks .created first while .destroying stands (section 5 ordering)"
+                (steps ((f-live (create fs0 "mat" (ed1) 2 2))
+                        (f (fails (destroy (st/sim-set-crash-after (seed f-live "mat" (ed1) ".a" "x") 4) "mat") 7)))
+                  (and (equal (pend f "mat" (ed1) ".created") "") (equal (pend f "mat" (ed1) ".a") "x")
+                       (fx> (len (pend f "mat" (ed1) ".destroying")) 30))))))))

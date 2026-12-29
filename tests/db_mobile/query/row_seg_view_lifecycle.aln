@@ -1,0 +1,125 @@
+;;; Groups 16 to 20: equal charges in memory, after a checkpoint and after a reopen, and the overlay counts.
+
+(module query.row_seg_view_lifecycle
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.row_seg_view :as rsv)
+  (import db_mobile.engine :as en)
+  (import db_mobile.query :as qr)
+  (import query.row_seg_view_checks :only (expect check-steps all-of over-p gen rep-str))
+  (import query.row_seg_view_fixtures :only (mk-tbl2 mk-row2 create commit-ops query2 fill lifecycle))
+  (import query.row_seg_view_costs :only (exact-p cost-p stored-width-ok))
+  (export lifecycle-ok wide-first-ok sparse-ok)
+
+  ;; Sum the encoded payload of rmap's rows.
+  (def- payload-sum ((ks (list i64)) (rmap (map i64 dbt/DbRow)) (acc i64)) -> i64
+    (if (null ks) acc (payload-sum (cdr ks) rmap (fx+ acc (rsv/row-vals-enc-size (get rmap (car ks)))))))
+
+  ;; The O(1) overlay row count, payload and live bytes of table 2 match a full enumeration.
+  (def- ledger-ok ((e en/Engine)) -> bool
+    (let* ((ts (get (en/dbsnap-tables (en/engine-pub-snap e)) 2)) (rows (en/tablesnap-all-delta-rows ts)))
+      (and (fx= (en/tablesnap-delta-count ts) (map-len rows))
+           (fx= (en/tablesnap-delta-payload ts) (payload-sum (map-keys rows) rows 0))
+           (expect (res/Ok all) (en/tablesnap-rows-checked ts) (fx= (map-len all) (en/tablesnap-row-count ts))))))
+
+  ;; Commit each batch in turn and check the ledger before the first and after every one.
+  (def- ledger-steps ((e en/Engine) (steps (list (list cd/WriteOp)))) -> bool
+    (and (ledger-ok e)
+         (or (null steps) (expect (res/Ok e1) (commit-ops e (car steps)) (ledger-steps e1 (cdr steps))))))
+
+  ;; Puts of table 2 keys lo..hi.
+  (def- put-range ((lo i64) (hi i64)) -> (list cd/WriteOp)
+    (gen lo hi (lambda (k) (cd/OpPut 2 (mk-row2 k "overlay"))) nil))
+
+  ;; Deletes of table 2 keys lo..hi.
+  (def- del-range ((lo i64) (hi i64)) -> (list cd/WriteOp) (gen lo hi (lambda (k) (cd/OpDel 2 k)) nil))
+
+  ;; Update and delete segment rows, insert dense and sparse overlay rows, delete both, then restore deleted keys.
+  (def- overlay-ledger-ok ((e en/Engine)) -> bool
+    (ledger-steps e (list (put-range 1 70) (del-range 60 130) (put-range 1000 1100)
+                          (list (cd/OpPut 2 (mk-row2 -9 "neg")) (cd/OpPut 2 (mk-row2 5000 "far")) (cd/OpDel 2 5000)
+                                (cd/OpPut 2 (mk-row2 -9 "again")) (cd/OpDel 2 9999))
+                          (del-range 1000 1063) (put-range 60 130) (del-range -9 1100))))
+
+  ;; Reopened rows 1..200 hold 10 B. Grow row 7 to 20 B, delete 8 and insert 201 and 202 in the overlay.
+  (def- overlay-width-ok ((reopened en/Engine)) -> bool
+    (expect (res/Ok e)
+      (commit-ops reopened (list (cd/OpPut 2 (mk-row2 7 "twenty-byte-payload!")) (cd/OpDel 2 8)
+                                 (cd/OpPut 2 (mk-row2 201 "0123456789")) (cd/OpPut 2 (mk-row2 202 "0123456789"))))
+      (and (ledger-ok e)
+           (all-of
+             (list (cons (qr/AccPk 7) (vec (fx+ 384 36) 1 7)) (cons (qr/AccPk 8) (vec 384 0 0))
+                   ;; Three overlay keys, then 52 rows. The upper key excludes 202 after the segment is exhausted.
+                   (cons (qr/AccPkRange 150 201) (vec (fx+ 416 (fx* 52 (fx+ 256 26))) 52 201))
+                   (cons (qr/AccPkRange 201 201) (vec (fx+ 416 (fx+ 256 26)) 1 201))
+                   (cons (qr/AccPkRange 6 9) (vec (fx+ 416 (fx+ (fx* 4 256) (fx+ 36 (fx* 2 26)))) 3 9))
+                   ;; A scan reserves all 200 physical rows and its three overlay rows, then 201 live rows.
+                   (cons (qr/AccScan)
+                         (vec (fx+ (fx+ 128 (fx* 201 (fx+ 96 256))) (fx+ (fx* 200 26) (fx+ 36 (fx* 2 26)))) 201 202)))
+             (lambda (row)
+               (let ((want (cdr row)))
+                 (and (fx= (vec-len want) 3)
+                      (exact-p (en/engine-pub-snap e) (car row) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                               (at want 0) (at want 1) (at want 2)))))))))
+
+  ;; Declare bound bytes, store width bytes and compare the charges in memory, or also after a checkpoint and reopen.
+  ;; Only the reopened engine has a segment to overlay.
+  (def lifecycle-ok ((bound i64) (n i64) (width i64) (batch i64) (reopen bool)) -> bool
+    (expect (res/Ok cr) (create (mk-tbl2 bound) 134217728)
+      (let ((filled (fill (en/createresult-engine cr) n 0 (rep-str "x" width "") batch nil)))
+        (if (not reopen)
+          (expect (res/Ok live) filled (stored-width-ok (en/engine-pub-snap live) n width))
+          (let ((es (lifecycle cr filled)))
+            (and (fx= (len es) 3) (all-of es (lambda (e) (stored-width-ok (en/engine-pub-snap e) n width)))
+                 (or (not (fx= width 10)) (and (overlay-width-ok (nth 2 es)) (overlay-ledger-ok (nth 2 es))))))))))
+
+  ;; Two 900 kB rows and 9,998 ten-byte rows. Under the default budget, a one-row page visits only the first two.
+  (def- wide-first-p ((snap en/DbSnap)) -> bool
+    (let ((range (qr/AccPkRange 1 10000)) (one (qr/PageAll 1)))
+      (and (cost-p snap range one 1800672 34 (list 1) t)
+           (expect (res/Ok r) (query2 snap range (qr/QPredTrue) nil nil one (qr/qry-default-budget))
+             (fx= (qr/qryresult-heap-charged r) 1800672)))))
+
+  ;; With all 10,000 segment rows deleted, a scan still pays 16 work for each hidden row and each tombstone.
+  (def- dead-scan-ok ((reopened en/Engine)) -> bool
+    (expect (res/Ok e) (commit-ops reopened (del-range 1 10000))
+      (let ((snap (en/engine-pub-snap e)) (scan (qr/AccScan)) (all (qr/QPredTrue)) (page (qr/PageAll 0)))
+        (and (ledger-ok e)
+             (over-p (query2 snap scan all nil nil page (qr/make-qrybudget 1 134217728 1)))
+             (over-p (qr/qry-exec-agg snap (qr/make-snapid 1 1) 2 scan all (list (qr/AggCountStar))
+                                      (qr/make-qrybudget 319999 134217728 1)))
+             ;; 128 + 10,000 * 256 + 2 * 900,016 + 9,998 * 26 bytes of decoded segment rows.
+             (cost-p snap scan page 4620108 320000 nil nil)
+             ;; Bad bounds are reported even when the budget could not pay for the table.
+             (expect (res/Err (qr/QryBadArg)) (query2 snap (qr/AccPkRange 2 1) all nil nil page (qr/make-qrybudget 1 1 1))
+               t)))))
+
+  ;; Run both 10,000-row checks on one lifecycle.
+  (def wide-first-ok () -> bool
+    (check-steps
+      (((res/Ok cr) (create (mk-tbl2 1000000) 134217728))
+       (:let ((text (rep-str "x" 900000 ""))))
+       ((res/Ok e) (commit-ops (en/createresult-engine cr)
+                               (list (cd/OpPut 2 (mk-row2 1 text)) (cd/OpPut 2 (mk-row2 2 text)))))
+       (:let ((es (lifecycle cr (fill e 10000 2 "0123456789" 1000 nil))))))
+      (and (fx= (len es) 3) (all-of es (lambda (e) (wide-first-p (en/engine-pub-snap e)))) (dead-scan-ok (nth 2 es)))))
+
+  ;; Keys 1 and 201..400 leave a gap. In memory, a page pays 16 work for every absent key beyond its reserved rows.
+  ;; A segment index skips the gap. An unpaged range reserves its whole span, so all states charge it alike.
+  (def- sparse-p ((snap en/DbSnap) (live bool)) -> bool
+    (let ((one (qr/PageAll 1)) (gap (qr/AccPkRange 1 200)))
+      (and (cost-p snap gap one 666 (if live 3202 34) (list 1) nil)
+           (cost-p snap (qr/AccPkRange 2 200) one 640 (if live 3186 34) nil nil)
+           (cost-p snap (qr/AccPkRange 150 300) one 692 (if live 850 34) (list 201) t)
+           (cost-p snap gap (qr/PageAll 0) 51354 3400 (list 1) nil))))
+
+  ;; Build the sparse table and check every state, of which only the reopened one reads a segment.
+  (def sparse-ok () -> bool
+    (check-steps
+      (((res/Ok cr) (create (mk-tbl2 64) 8388608))
+       (:let ((es (lifecycle cr (fill (en/createresult-engine cr) 400 200 "0123456789" 1000
+                                      (list (cd/OpPut 2 (mk-row2 1 "0123456789"))))))))
+       (:check (fx= (len es) 3)))
+      (and (all-of (list (car es) (nth 1 es)) (lambda (e) (sparse-p (en/engine-pub-snap e) t)))
+           (sparse-p (en/engine-pub-snap (nth 2 es)) nil)))))

@@ -1,0 +1,111 @@
+;;; Groups 6 to 9: fused checkpoints, many delta chunks, segments without tables and text boundaries.
+
+(module query.row_seg_view_encode
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.log :as lg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+  (import query.row_seg_view_checks :only (expect check-steps all-of ok= ok-str gen rep-str u32s))
+  (import query.row_seg_view_fixtures :only (mk-tbl1 mk-tbl2 mk-row1 mk-row2 adsc-of v2-of rows-hdr rows-adms))
+  (export g-m5-fused-ckpt-and-wal-parity g-multi-chunk-ckpt-stack g-zero-table-adrs-v2 g-v2-text-boundaries)
+
+  ;; Encode a fused ADMS+ADRS checkpoint of table 1.
+  (def- ckpt ((adsc str) (fp str) (src rsv/CkptTableSrc) (cut i64) (id i64) (fmt i64) (vc vv/VerifiedCache))
+      -> (res/Result str cd/CodecErr)
+    (vv/vblkresult-val (rsv/row-seg-encode-adms-ckpt-vcache adsc (list src) fp 1 cut id fmt vc)))
+
+  ;; A CRC-valid ADRS v2 payload whose one row holds 600 KiB of text and of bytes: each fits, but their sum exceeds
+  ;; MAX-ROW-BYTES.
+  (def- forge-wide-row ((adsc str)) -> str
+    (let* ((big (rep-str "a" 600000 ""))
+           (row (strbuf-to-str
+                  (cd/push-row-vals! (strbuf-new 1200064)
+                    (vec (dbt/DbInt 1) (dbt/DbReal 1.0) (dbt/DbBool t) (dbt/DbText big) (dbt/DbBytes big)))))
+           (dir-off (fx+ 24 (len adsc))) (pk-off (fx+ dir-off 24)) (dstart (fx+ pk-off 16)) (dend (fx+ dstart (len row))))
+      (cat "ADRS" (u32s (list 2 1 dir-off pk-off (len adsc))) adsc
+           (u32s (list 1 0 1 pk-off (fx+ pk-off 8) dend 1 0 dstart dend)) row)))
+
+  ;; Group 6: Wave M5 fused ADMS+ADRS checkpoint (delta-chunks, negative-PK sparse fallback, UTF-8 unchanged base,
+  ;; forged-row rejection) AND fused adml-write-frame-encode bit-exact parity with lg/adml-frame-encode(admw-encode).
+  (def g-m5-fused-ckpt-and-wal-parity () -> bool
+    (check-steps
+      ((:let ((adsc (adsc-of (mk-tbl1))) (fp (ok-str (val/schema-fingerprint (list (mk-tbl1))))) (vc (vv/vv-cache-new 1))
+              (r-neg (mk-row1 -7 1.5 t (cat "caf" (bytes-byte 195) (bytes-byte 169) "-" (bytes-byte 230) (bytes-byte 151)
+                                            (bytes-byte 165) (bytes-byte 230) (bytes-byte 156) (bytes-byte 172)
+                                            (bytes-byte 232) (bytes-byte 170) (bytes-byte 158)) nil))
+              (r1 (mk-row1 1 2.0 nil "hello" nil)) (r2 (mk-row1 2 3.0 t "world" nil))
+              (ops (list (cd/OpPut 1 r-neg) (cd/OpPut 1 r1) (cd/OpPut 1 r2)))
+              (frame (ok-str (lg/adml-frame-encode "SALT0001" (lg/ADML-OP-WRITE) 42 (ok-str (cd/admw-encode ops)))))
+              (delta (put (put (put (map) -7 r-neg) 1 r1) 2 r2))))
+       (:check (fx> (len frame) 24))
+       (:check (ok= (cd/adml-write-frame-encode "SALT0001" 42 ops (lg/ADML-MAX-FRAME-BYTES)) frame))
+       ((res/Ok seg1) (ckpt adsc fp (rsv/make-ckpttablesrc 1 nil delta (map) (map)) 1 1 2 vc))
+       ((res/Ok pr1) (rsv/row-seg-open-adms seg1))
+       ;; Re-checkpoint unchanged base (triggers enc-unchanged-base-vc + UTF-8 non-ASCII fallback!).
+       ((res/Ok seg2) (ckpt adsc fp (rsv/make-ckpttablesrc 1 (cdr pr1) (map) (map) (map)) 2 2 1 vc))
+       ((res/Ok pr2) (rsv/row-seg-open-adms seg2))
+       (:check (ok= (rsv/row-seg-range (cdr pr2) 1 -10 10 10) (list r-neg r1 r2)))
+       ;; Both the unchanged-base path and the merge with one delta row reject a base row over MAX-ROW-BYTES.
+       ((res/Ok big) (rsv/row-seg-open-adms (rows-adms fp (forge-wide-row adsc))))
+       (:check (all-of (list (map) (put (map) 2 r2))
+                 (lambda (d) (res/err-p (ckpt adsc fp (rsv/make-ckpttablesrc 1 (cdr big) d (map) (map)) 2 2 1 vc)))))
+       ;; Delta-chunks fast path MUST reject invalid DbVal (NaN) and misaligned slot PK!
+       (:let ((nan-row (mk-row1 1 (f64/ 0.0 0.0) nil "x" nil))
+              (chunks (put (map) 0 (vec-set (vec-make 64 nil) 1 nan-row)))
+              (src (list (rsv/make-rowsegsrc 1 nil (put (map) 1 r1) (map))))))
+       (:check (res/err-p (ckpt adsc fp (rsv/make-ckpttablesrc 1 nil (put (map) 1 nan-row) chunks (map)) 1 1 2 vc))))
+      ;; A short fingerprint, an unknown format and schema version 0 are refused.
+      (all-of (list (cons "shortfp" (cons 1 2)) (cons fp (cons 1 99)) (cons fp (cons 0 2)))
+        (lambda (h) (res/err-p (vv/vblkresult-val
+                                 (rsv/row-seg-encode-adms-merged-vcache adsc src (car h) (car (cdr h)) 1 1 (cdr (cdr h))
+                                                                        vc)))))))
+
+  ;; n 64-slot delta chunks (one row per chunk at PK 64*i) for the Wasm32 --wasm-no-tail-call stack-safety regression.
+  (def- mk-chunks ((i i64) (n i64) (m (map i64 (vec (? dbt/DbRow))))) -> (map i64 (vec (? dbt/DbRow)))
+    (if (fx>= i n) m
+      (mk-chunks (fx+ i 1) n (put m i (vec-set (vec-make 64 nil) 0 (mk-row1 (fxshl i 6) 1.0 t "a" nil))))))
+
+  ;; Group 7: 4,500-chunk delta checkpoint encode runs in O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def g-multi-chunk-ckpt-stack () -> bool
+    (expect (res/Ok raw)
+      (ckpt (adsc-of (mk-tbl1)) (ok-str (val/schema-fingerprint (list (mk-tbl1))))
+            (rsv/make-ckpttablesrc 1 nil (map) (mk-chunks 0 4500 (map)) (map)) 1 1 1 (vv/vv-cache-new 1))
+      (fx> (len raw) 0)))
+
+  ;; An ADRS v2 payload with an embedded 0-table ADSC, declared nt, and optional trailing/dir bytes.
+  (def- zero-table-v2 ((nt i64) (extra str)) -> str
+    (let* ((adsc (ok-str (cd/adsc-encode 1 nil))) (dir-off (fx+ 24 (len adsc))))
+      (cat "ADRS" (u32s (list 2 nt dir-off (fx+ dir-off (fx* nt 24)) (len adsc))) adsc extra)))
+
+  ;; Group 8: 0-table ADRS v2 open succeeds cleanly (zero car-nil trap) and rejects nt>0 or trailing bytes fail-closed.
+  (def g-zero-table-adrs-v2 () -> bool
+    (check-steps
+      ((:let ((fp (ok-str (val/schema-fingerprint nil))) (pay (zero-table-v2 0 ""))
+              (seg-v2 (ok-str (sg/adms-encode-v2 (rows-hdr fp 1 (len pay)) pay)))))
+       ((res/Ok eager) (rsv/row-seg-open-adms-ext (ext-bytes-from-str (rows-adms fp pay)) nil))
+       ((res/Ok lazy) (vv/vblkresult-val
+                        (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg-v2) "seg-0-0.adms"
+                          (bytes-u32-at seg-v2 (fx- (len seg-v2) 4)) nil (vv/vv-cache-new 1))))
+       (:check (all-of (list eager lazy) (lambda (pr) (fx= (vec-len (rsv/rowsegview-tables (cdr pr))) 0)))))
+      (all-of (list (zero-table-v2 0 "X") (zero-table-v2 1 "012345678901234567890123"))
+        (lambda (bad) (res/err-p (rsv/row-seg-open-adms-ext (ext-bytes-from-str (rows-adms fp bad)) nil))))))
+
+  ;; Group 9: empty, word-boundary ASCII and multibyte text survive the v2 row validator; invalid UTF-8 fails.
+  (def g-v2-text-boundaries () -> bool
+    (check-steps
+      ;; Key k holds k-1 ASCII bytes, then (on even k) a two-byte UTF-8 character.
+      ((:let ((adsc (adsc-of (mk-tbl2 64))) (utf8 (cat (bytes-byte 195) (bytes-byte 169)))
+              (tag (lambda ((k i64)) -> str (cat (rep-str "a" (fx- k 1) "") (if (fx= (fxand k 1) 0) utf8 ""))))
+              (rs (gen 1 18 (lambda (k) (mk-row2 k (tag k))) nil))))
+       (:check (res/err-p
+                 (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 (list (mk-row2 1 (cat "abcdefgh" (bytes-byte 255)))))))))
+       ((res/Ok vw) (rsv/row-seg-open-view (v2-of adsc 2 rs)))
+       (:check (ok= (rsv/row-seg-range vw 2 1 18 18) rs))
+       ((res/Ok got) (rsv/row-seg-materialize-table vw 2)))
+      (and (fx= (map-len got) 18)
+           (all-of rs (lambda (r) (and (ok= (rsv/row-seg-get vw 2 (dbt/dbrow-pk r)) r)
+                                       (equal (get got (dbt/dbrow-pk r)) r))))))))

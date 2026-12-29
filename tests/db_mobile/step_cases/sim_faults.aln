@@ -1,0 +1,55 @@
+;;; Group 4: failed writes and flushes, crashes during recovery, and refusals that write nothing.
+
+(module step_cases.sim_faults
+  (import db_mobile.store :as st)
+  (import db_mobile.sim :as sm)
+  (import step_cases.sim_kit :only (steps chk err= fails poisoned-p fresh new put-txt reopen-with reopen reopen-any
+      lost drop exists-p absent-p txt= degraded-p reject-reopen-p))
+  (export g-faults-recovery-crashes-and-guards)
+
+  ;; Crash recovery at each step in the inclusive interval: it fails with 107, and a second recovery after power loss
+  ;; from the exact intermediate SimFs recovers row pk=1 cleanly.
+  (def- check-reopen-crash-steps ((fs st/SimFs) (nm str) (step i64) (last i64)) -> bool
+    (or (fx> step last)
+        (steps ((sf (fails (reopen (st/sim-set-crash-after fs step) nm 2 "SALT0002") 107))
+                (drec (reopen (st/sim-crash (sm/simfail-fs sf) t) nm 3 "SALT0003"))
+                (:check (txt= drec 1 "persist")))
+          (check-reopen-crash-steps fs nm (fx+ step 1) last))))
+
+  ;; Group 4: Real fault injection (fail-write, fail-flush + .write-failed quarantine + degraded RO), second crash
+  ;; during recovery (steps 1..5), load-before-mutation zero-write check, low-storage reserve, & EdUnstable open.
+  (def g-faults-recovery-crashes-and-guards () -> bool
+    (steps
+      ((d0 (new (fresh "boot-4") "dbf" "0000000000000030" 8388608))
+       (d1 (put-txt d0 1 "persist"))
+       (:let fs-ok (sm/simdb-fs d1))
+       (:let fc (lost d1)))
+      (and (chk "fail-write & fail-flush poison handle, write .write-failed, block writable, & degrade to RO"
+                (steps
+                  (;; fail-write=1 on commit fails with StoreQuotaFull (110) and poisons handle:
+                   (sfw (fails (put-txt (sm/sim-db-with-fs d1 (st/sim-set-fail-write fs-ok 1)) 2 "no") 110))
+                   (:check (poisoned-p sfw))
+                   ;; fail-flush=1 on commit fails with StorePersistFailed (107), poisons handle, persists
+                   ;; .write-failed -> writable reopen fails (108), non-require-writable degrades to RO!
+                   (sf (fails (put-txt (sm/sim-db-with-fs d1 (st/sim-set-fail-flush fs-ok 1)) 2 "lost") 107))
+                   (:let fsq (st/sim-crash (sm/simfail-fs sf) t))
+                   (:check (and (poisoned-p sf) (exists-p fsq "dbf" "0000000000000030" ".write-failed") (err= (reopen fsq "dbf" 2 "SALT0002") 108)))
+                   (ddeg (reopen-any fsq "dbf" 2 "SALT0002")))
+                  (and (degraded-p ddeg) (txt= ddeg 1 "persist"))))
+           (chk "second crash during recovery at steps 1..5 recovers cleanly on subsequent reopen"
+                (check-reopen-crash-steps fc "dbf" 1 5))
+           (chk "load-before-mutation writes nothing on bad gc-headroom or 0 free-bytes; low-space degrades RO"
+                (steps
+                  (;; gc-headroom > heap-budget fails EngBadArg (301) with ZERO writes/flushes:
+                   (:check (reject-reopen-p fc "dbf" "0000000000000030" "log-2.adml" 8388608 99999999 t 301))
+                   ;; free-bytes=0 with require-writable=t fails EngAdmitStorageFull (310) writing NOTHING:
+                   (:check (reject-reopen-p fc "dbf" "0000000000000030" "log-2.adml" 0 0 t 310))
+                   ;; free-bytes=0 with require-writable=nil falls back cleanly to non-mutating RO handle:
+                   (dlo (reopen-with fc "dbf" 0 2 "SALT0002" 0 nil nil))
+                   (:check (and (degraded-p dlo) (fx= (st/sim-flushes (sm/simdb-fs dlo)) (st/sim-flushes fc))
+                                (absent-p (sm/simdb-fs dlo) "dbf" "0000000000000030" "log-2.adml") (txt= dlo 1 "persist")))
+                   ;; EdUnstable (freshly created DB missing .stable): RO fails (108), writable stabilizes!
+                   (:let fs-un (drop (lost d0) "dbf" "0000000000000030" ".stable"))
+                   (:check (err= (reopen-with fs-un "dbf" 8388608 2 "SALT0002" 0 t nil) 108))
+                   (dst (reopen fs-un "dbf" 2 "SALT0002")))
+                  (exists-p (sm/simdb-fs dst) "dbf" "0000000000000030" ".stable")))))))

@@ -1,0 +1,179 @@
+;;; Step macro, database calls and row, file and space checks that the simulator groups share.
+
+(module step_cases.sim_kit
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db.types :as dbt)
+  (import db_mobile.log :as lg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.store :as st)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sim :as sm)
+  (export DbRes steps chk err= fails poisoned-p fresh create create-full new salt-for put-op commit put-with put-txt
+      rotate ckpt reopen-with reopen reopen-any crash lost seed drop exists-p absent-p all-absent-p none-durable-p
+      space= db-space= row-vals txt= no-row-p degraded-p replay-code next-seq cycle cycle-12-logs reject-reopen-p
+      destroying)
+
+  ;; Result of every simulated database call. A failure carries the state that it left.
+  (type DbRes (res/Result sm/SimDb sm/SimFail))
+
+  ;; Run (binder result), (:let name value) and (:check test) rows in order, then body. A binder is a name for the Ok
+  ;; value or a whole Result pattern. The first mismatch or failed check gives nil. A malformed row stops the build.
+  (defmacro steps (rows body)
+    (let* ((row (car rows)) (head (car row)) (n (len row)) (tag (and (symbolp head) (equal (sub (str head) 0 1) ":")))
+           (tail (if (null (cdr rows)) body `(steps ,(cdr rows) ,body))))
+      (cond ((and (equal head ':let) (fx= n 3)) `(let ((,(nth 1 row) ,(nth 2 row))) ,tail))
+            ((and (equal head ':check) (fx= n 2)) `(and ,(nth 1 row) ,tail))
+            ((or tag (not (fx= n 2))) (error (cat "steps: malformed row " (str head))))
+            (t `(match ,(nth 1 row) (,(if (pairp head) head `(res/Ok ,head)) ,tail) (_ nil))))))
+
+  ;; Fail-closed assertion helper.
+  (def chk ((_name str) (ok bool)) -> bool ok)
+
+  ;; True iff r failed with exactly this SimErr code (0 means it succeeded).
+  (def err= ((r DbRes) (code i64)) -> bool
+    (fx= code (match r ((res/Ok _) 0) ((res/Err sf) (sm/sim-err-code (sm/simfail-err sf))))))
+
+  ;; The state left by a call that must fail with exactly this code, as the Ok value that a steps row binds.
+  (def fails ((r DbRes) (code i64)) -> (res/Result sm/SimFail i64)
+    (match r ((res/Err sf) (if (err= r code) (res/Ok sf) (res/Err (sm/sim-err-code (sm/simfail-err sf)))))
+             ((res/Ok _) (res/Err 0))))
+
+  ;; True iff the failure left a poisoned engine.
+  (def poisoned-p ((sf sm/SimFail)) -> bool
+    (let ((ep (sm/simfail-engine sf))) (and (not (null ep)) (en/engine-poisoned ep))))
+
+  ;; Empty device with the strongest native durability, for one boot id.
+  (def fresh ((boot str)) -> st/SimFs (st/sim-fs-new 2 2 nil t boot))
+
+  ;; Build standard 2-column synced table (id i64 PK, name str <= 64).
+  (def- mk-tbl () -> val/MobileTable
+    (val/make-mobiletable
+      (dbt/make-tableschema 1 "items" 1 "id"
+        (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "name" 'str nil "")) nil 'cell)
+      (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes 64)) (val/SyncCell) nil 0))
+
+  ;; Create an edition with the suite's standard heap budget, replica and initial log.
+  (def create ((fs st/SimFs) (nm str) (ed str) (mode i64) (cls i64) (free i64)) -> DbRes
+    (sm/sim-db-create fs nm ed (list (mk-tbl)) 1 mode cls 4194304 0 7 "SALT0001" free))
+
+  ;; Create a full-durability edition.
+  (def create-full ((fs st/SimFs) (nm str) (ed str) (free i64)) -> DbRes (create fs nm ed 2 2 free))
+
+  ;; Create a full-durability edition on an empty device.
+  (def new ((fs st/SimFs) (nm str) (ed str) (free i64)) -> DbRes (create-full fs nm ed free))
+
+  ;; Deterministic 8-byte log salt for seq.
+  (def salt-for ((seq i64)) -> str (sub (cd/u60-to-dec (fx+ 10000000 seq)) 0 8))
+
+  ;; Write of one text row.
+  (def put-op ((pk i64) (txt str)) -> cd/WriteOp
+    (cd/OpPut 1 (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText txt)))))
+
+  ;; Commit writes completely.
+  (def commit ((d sm/SimDb) (ops (list cd/WriteOp))) -> DbRes (sm/sim-db-commit d ops t t -1))
+
+  ;; Commit one text row with chosen append, flush and torn length.
+  (def put-with ((d sm/SimDb) (pk i64) (txt str) (append bool) (flush bool) (torn i64)) -> DbRes
+    (sm/sim-db-commit d (list (put-op pk txt)) append flush torn))
+
+  ;; Commit one text row completely.
+  (def put-txt ((d sm/SimDb) (pk i64) (txt str)) -> DbRes (commit d (list (put-op pk txt))))
+
+  ;; Rotate to log seq.
+  (def rotate ((d sm/SimDb) (seq i64) (salt str)) -> DbRes (sm/sim-db-rotate d seq salt nil))
+
+  ;; Take a complete checkpoint.
+  (def ckpt ((d sm/SimDb) (cid i64)) -> DbRes (sm/sim-db-checkpoint d cid nil nil))
+
+  ;; Reopen onto log seq with every option.
+  (def reopen-with ((fs st/SimFs) (nm str) (free i64) (seq i64) (salt str) (headroom i64) (ro bool) (rw bool)) -> DbRes
+    (sm/sim-db-reopen fs nm free seq salt headroom ro rw))
+
+  ;; Reopen for writing onto log seq, or fail.
+  (def reopen ((fs st/SimFs) (nm str) (seq i64) (salt str)) -> DbRes
+    (reopen-with fs nm 8388608 seq salt 0 nil t))
+
+  ;; Reopen onto log seq, for writing if possible.
+  (def reopen-any ((fs st/SimFs) (nm str) (seq i64) (salt str)) -> DbRes
+    (reopen-with fs nm 8388608 seq salt 0 nil nil))
+
+  ;; Crash with or without power loss, then reopen for writing onto log seq.
+  (def crash ((d sm/SimDb) (power bool) (seq i64) (salt str)) -> DbRes
+    (sm/sim-db-crash-and-reopen d power seq salt 0 nil t))
+
+  ;; The file system after a power loss.
+  (def lost ((d sm/SimDb)) -> st/SimFs (st/sim-crash (sm/simdb-fs d) t))
+
+  ;; Put a file into both layers of an edition.
+  (def seed ((fs st/SimFs) (nm str) (ed str) (file str) (b str)) -> st/SimFs (st/sim-put-raw fs nm ed file b t))
+
+  ;; Remove a file of an edition from both layers.
+  (def drop ((fs st/SimFs) (nm str) (ed str) (file str)) -> st/SimFs (st/sim-del-raw fs nm ed file t))
+
+  ;; True iff the edition has the file in the pending layer (even if 0 bytes).
+  (def exists-p ((fs st/SimFs) (nm str) (ed str) (file str)) -> bool
+    (match (st/sim-read fs nm ed file) ((st/ReadOk _) t) (_ nil)))
+
+  ;; True iff the file is absent (not merely unreadable) in the pending layer of the edition.
+  (def absent-p ((fs st/SimFs) (nm str) (ed str) (file str)) -> bool
+    (match (st/sim-read fs nm ed file) ((st/ReadAbsent) t) (_ nil)))
+
+  ;; True iff the edition lacks every named file in the pending layer.
+  (def all-absent-p ((fs st/SimFs) (nm str) (ed str) (files (list str))) -> bool
+    (or (null files) (and (absent-p fs nm ed (car files)) (all-absent-p fs nm ed (cdr files)))))
+
+  ;; True iff none of the named files of the edition has reached the durable layer.
+  (def none-durable-p ((fs st/SimFs) (nm str) (ed str) (files (list str))) -> bool
+    (or (null files) (and (equal (st/sim-get-durable fs nm ed (car files)) "") (none-durable-p fs nm ed (cdr files)))))
+
+  ;; True iff the bytes of edition ed and the free space add up to the 8 MiB that the device started with.
+  (def space= ((fs st/SimFs) (nm str) (ed str) (free i64)) -> bool (fx= (fx+ (sm/sim-ed-used-bytes fs nm ed) free) 8388608))
+
+  ;; space= for an open database.
+  (def db-space= ((d sm/SimDb) (nm str) (ed str)) -> bool (space= (sm/simdb-fs d) nm ed (sm/simdb-free-bytes d)))
+
+  ;; Column values of row pk in table 1, or nil when the row is absent or unreadable.
+  (def row-vals ((d sm/SimDb) (pk i64)) -> (? (vec dbt/DbVal))
+    (match (en/eng-get-row (sm/simdb-engine d) 1 pk)
+      ((res/Ok r) (if (null r) nil (dbt/dbrow-vals r)))
+      ((res/Err _) nil)))
+
+  ;; True iff row pk has the text want in column 1.
+  (def txt= ((d sm/SimDb) (pk i64) (want str)) -> bool
+    (let ((vs (row-vals d pk)))
+      (and (not (null vs)) (match (vec-ref vs 1) ((dbt/DbText s) (equal s want)) (_ nil)))))
+
+  ;; True iff row pk is readable and absent.
+  (def no-row-p ((d sm/SimDb) (pk i64)) -> bool
+    (match (en/eng-get-row (sm/simdb-engine d) 1 pk) ((res/Ok r) (null r)) ((res/Err _) nil)))
+
+  ;; True iff the reopen fell back to a degraded read-only handle.
+  (def degraded-p ((d sm/SimDb)) -> bool (and (sm/simdb-degraded-ro d) (en/engine-read-only (sm/simdb-engine d))))
+
+  ;; Error code of replaying one write frame with an empty payload (0 when it is accepted).
+  (def replay-code ((e en/Engine) (lsn i64) (confirm bool)) -> i64
+    (match (en/eng-apply-replay-frame-checked e (lg/ADML-OP-WRITE) lsn "" confirm)
+      ((res/Ok _) 0) ((res/Err er) (en/eng-err-code er))))
+
+  ;; The log seq after the last one that the engine knows.
+  (def next-seq ((d sm/SimDb)) -> i64 (fx+ (en/engine-last-log-seq (sm/simdb-engine d)) 1))
+
+  ;; Crash, reopen for writing onto the next log, and leave the open phase.
+  (def cycle ((d sm/SimDb) (power bool)) -> DbRes
+    (let-result ((d1 (crash d power (next-seq d) (salt-for (next-seq d))))) (sm/sim-db-finish-open d1)))
+
+  ;; Helper: run n cycles of (commit pk=i -> crash -> reopen -> finish-open) without manual checkpoints (tail-rec).
+  (def cycle-12-logs ((d sm/SimDb) (i i64) (n i64)) -> DbRes
+    (if (fx> i n)
+      (res/Ok d)
+      (let-result ((d1 (put-txt d i (cd/u60-to-dec i))) (d2 (cycle d1 t))) (cycle-12-logs d2 (fx+ i 1) n))))
+
+  ;; Reopen must fail with the exact code, with no added flushes or target file.
+  (def reject-reopen-p ((fs st/SimFs) (nm str) (ed str) (file str) (free i64) (headroom i64) (rw bool) (code i64)) -> bool
+    (steps ((sf (fails (reopen-with fs nm free 2 "SALT0002" headroom nil rw) code)))
+      (and (fx= (st/sim-flushes (sm/simfail-fs sf)) (st/sim-flushes fs)) (absent-p (sm/simfail-fs sf) nm ed file))))
+
+  ;; Marker of an unfinished destruction of edition ed.
+  (def destroying ((nm str) (ed str)) -> str (res/result-unwrap-or (st/admd-encode (st/make-destroyrec 2 2 ed nm)) "")))

@@ -1,0 +1,150 @@
+;;; Groups 1, 2 and 8: error codes, name checks and the record codecs with their exact bytes.
+
+(module step_cases.store_records
+  (import db_mobile.segment :as sg)
+  (import db_mobile.store :as st)
+  (import step_cases.store_kit :only (steps chk all= err= rep-b rep-s set-b reseal patch ok-str ed1 ed2))
+  (export g-errors-validators g-records g-record-boundaries)
+
+  ;; Group 1: all 10 StoreErr codes/messages and edition/name/boot/engine-file validators.
+  (def g-errors-validators () -> bool
+    (let ((ok120 (rep-s "+a" 120 (strbuf-new 240)))
+          (bad121 (rep-s "+a" 121 (strbuf-new 242)))
+          (ok128 (rep-b 97 128 (strbuf-new 128)))
+          (bad129 (rep-b 97 129 (strbuf-new 129))))
+      (and (chk "all 10 StoreErr codes and non-empty constant messages"
+                (and (all= (lambda ((row (pair st/StoreErr i64))) -> bool (fx= (st/store-err-code (car row)) (cdr row))) t
+                       (list (cons (st/StoreBadArg) 1) (cons (st/StoreBadRecord) 2) (cons (st/StoreNotFound) 3)
+                             (cons (st/StoreExists) 4) (cons (st/StoreBusy) 5) (cons (st/StoreCorrupt) 6)
+                             (cons (st/StorePersistFailed) 7) (cons (st/StoreDurabilityUnavailable) 8)
+                             (cons (st/StoreDurabilityDegraded) 9) (cons (st/StoreQuotaFull) 10)))
+                     (fx> (len (st/store-err-msg (st/StorePersistFailed))) 5)))
+           (chk "edition-id and edition-dir validation"
+                (and (st/edition-id-valid-p "0123456789abcdef")
+                     (all= st/edition-id-valid-p nil (list "0123456789abcdeF" "0123456789abcde" "0123456789abcdef0"))
+                     (st/edition-dir-valid-p "ed-0123456789abcdef")
+                     (all= st/edition-dir-valid-p nil (list "ex-0123456789abcdef" "ed-0123456789abcde"))))
+           (chk "enc-name-valid-p boundaries (+lower, <=120 decoded / <=240 encoded)"
+                (and (all= st/enc-name-valid-p t (list "app_+db_1-2" ok120))
+                     (all= st/enc-name-valid-p nil
+                       (list "" "App" "a+" "+1" "+A" bad121 (rep-b 97 121 (strbuf-new 121))))))
+           (chk "boot-id-valid-p and engine-file-name-p"
+                (and (all= st/boot-id-valid-p t (list "boot-1.2_3:A" ok128))
+                     (all= st/boot-id-valid-p nil
+                       (list "" bad129 "a/b" "a b" "unknown" "." ".." "UNKNOWN" "Unknown"))
+                     (err= (st/intent-failed-filename t "unknown") 1) (err= (st/intent-failed-filename t "..") 1)
+                     (all= st/engine-file-name-p t
+                       (list "manifest.0" "manifest.1" "genesis.adms" "log-1.adml" "seg-1-0.adms"))
+                     (all= st/engine-file-name-p nil (list ".created" ".stable" ".destroying" "other.txt")))))))
+
+  ;; Zero the eight little-endian heap-budget bytes of a creation record, starting at off.
+  (def- zero-heap-budget ((b str) (off i64)) -> str
+    (if (fx>= off 20) b (zero-heap-budget (set-b b off 0) (fx+ off 1))))
+
+  ;; True iff dec accepts b, but rejects it with any single byte changed, cut to any shorter prefix, or extended.
+  (def- only-exact-p ((dec (fn (str) bool)) (b str)) -> bool
+    (and (dec b) (not (dec (cat b "x"))) (all-tampers-rejected-p dec b 0)))
+
+  ;; True iff dec rejects b with any single byte changed at or after i, and every shorter prefix of b.
+  (def- all-tampers-rejected-p ((dec (fn (str) bool)) (b str) (i i64)) -> bool
+    (or (fx>= i (len b))
+        (and (not (dec (set-b b i (fxxor (char-code-at b i) 32)))) (not (dec (sub b 0 i)))
+             (all-tampers-rejected-p dec b (fx+ i 1)))))
+
+  ;; Group 2: ADMK / ADMT / ADMD / ADMF binary codecs (incl. name checks & boot-known=0/bl>0), bare .intent-failed-.
+  (def g-records () -> bool
+    (let* ((ed (ed1)) (nm "my_+db")
+           (cre (st/make-creationrec (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 4194304 ed nm))
+           (b-mk (ok-str (st/admk-encode cre)))
+           (b-mt (ok-str (st/admt-encode cre)))
+           (b-md (ok-str (st/admd-encode (st/make-destroyrec (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) ed nm))))
+           (b-mf-k (ok-str (st/admf-encode (st/make-writefailedrec t "boot-1" ed nm))))
+           (b-mf-u (ok-str (st/admf-encode (st/make-writefailedrec nil "" ed nm))))
+           ;; Whether each decoder accepts (0) or refuses (2) a buffer for the right owner.
+           (admk2 (lambda ((b str)) -> bool (err= (st/admk-decode b ed nm) 2)))
+           (admt2 (lambda ((b str)) -> bool (err= (st/admt-decode b ed nm) 2)))
+           (admd2 (lambda ((b str)) -> bool (err= (st/admd-decode b ed nm) 2)))
+           (admf2 (lambda ((b str)) -> bool (err= (st/admf-decode b ed nm) 2)))
+           (k? (lambda ((b str)) -> bool (not (null (st/dec-creation-rec nil b ed nm))))))
+      (and (chk "ADMK/ADMT round-trip, cross-magic, padding/CRC/ed/name tamper checks"
+                (and (err= (st/admk-decode b-mk ed nm) 0) (err= (st/admt-decode b-mt ed nm) 0)
+                     (all= admk2 t (list b-mt (set-b b-mk 8 1) (patch b-mk 10 1) (patch b-mk 4 2) (sub b-mk 0 20)))
+                     (err= (st/admk-decode b-mk (ed2) nm) 2) (err= (st/admk-decode b-mk ed "other") 2)
+                     (err= (st/admk-encode (st/make-creationrec 2 0 100 ed nm)) 1)
+                     (err= (st/admk-encode (st/make-creationrec 2 2 0 ed nm)) 1)))
+           ;; The third ADMF buffer has boot-known=0 but keeps its non-zero boot-len.
+           (chk "ADMD and ADMF round-trips, wrong-name/wrong-ed, boot-known=0 with bl>0 rejections"
+                (and (err= (st/admd-decode b-md ed nm) 0) (admd2 (patch b-md 10 1))
+                     (err= (st/admd-decode b-md (ed2) nm) 2) (err= (st/admd-decode b-md ed "other") 2)
+                     (err= (st/admf-decode b-mf-k ed nm) 0) (err= (st/admf-decode b-mf-u ed nm) 0)
+                     (err= (st/admf-decode b-mf-k (ed2) nm) 2) (err= (st/admf-decode b-mf-k ed "other") 2)
+                     (all= admf2 t (list (patch b-mf-k 9 1) (patch b-mf-k 8 2) (patch b-mf-k 8 0)))
+                     (err= (st/admf-encode (st/make-writefailedrec t "" ed nm)) 1)
+                     (err= (st/admf-encode (st/make-writefailedrec nil "x" ed nm)) 1)))
+           (chk "nil-returning codec cores accept originals and reject every byte change, truncation, and extra byte"
+                (let ((f? (lambda ((b str)) -> bool (not (null (st/dec-failed-rec b ed nm))))))
+                  (and (only-exact-p k? b-mk) (only-exact-p f? b-mf-k) (only-exact-p f? b-mf-u)
+                       (only-exact-p (lambda ((b str)) -> bool (not (null (st/dec-destroy-rec b ed nm)))) b-md)
+                       (null (st/enc-creation-rec nil (st/make-creationrec 2 2 0 ed nm)))
+                       (null (st/enc-destroy-rec (st/make-destroyrec 9 9 ed nm)))
+                       (null (st/enc-failed-rec (st/make-writefailedrec t "" ed nm)))
+                       (null (st/intent-failed-name t "..")))))
+           ;; Resealed records have a valid CRC, so only the field checks can refuse them.
+           (chk "resealed ADMK/ADMT zero heap budget and ADMK/ADMT/ADMD invalid durability are rejected"
+                (and (err= (st/admk-decode (reseal b-mk) ed nm) 0)
+                     (admk2 (reseal (zero-heap-budget b-mk 12))) (admt2 (reseal (zero-heap-budget b-mt 12)))
+                     (err= (st/admt-encode (st/make-creationrec 2 2 0 ed nm)) 1)
+                     (all= k? nil (list (patch b-mk 8 0) (patch b-mk 8 9) (patch b-mk 9 0) (patch b-mk 9 9)))
+                     (null (st/dec-creation-rec t (patch b-mt 9 9) ed nm)) (null (st/dec-creation-rec t b-mk ed nm))
+                     (all= admd2 t (list (patch b-md 8 0) (patch b-md 9 9)))
+                     (err= (st/admd-encode (st/make-destroyrec 0 (sg/DUR-CLASS-TERM) ed nm)) 1)))
+           (chk "nonzero padding is rejected even with a repaired CRC"
+                (and (admk2 (patch b-mk 11 1)) (admt2 (patch b-mt 11 1)) (admd2 (patch b-md 11 1))
+                     (admf2 (patch b-mf-k 10 1))))
+           (chk "intent-failed-filename and intent-failed-active-p (incl. bare .intent-failed- fail-closed)"
+                (and (equal (ok-str (st/intent-failed-filename t "boot-1")) ".intent-failed-boot-1")
+                     (equal (ok-str (st/intent-failed-filename nil "")) ".intent-failed-unknown")
+                     (err= (st/intent-failed-filename t "bad/id") 1)
+                     (all= (lambda ((f str)) -> bool (st/intent-failed-active-p f t "boot-1")) t
+                       (list ".intent-failed-" ".intent-failed-boot-1" ".intent-failed-unknown"))
+                     (st/intent-failed-active-p ".intent-failed-boot-1" nil "")
+                     (not (st/intent-failed-active-p ".intent-failed-boot-1" t "boot-2"))
+                     (not (st/intent-failed-active-p ".write-failed" t "boot-1"))))
+           (chk "write-failed-quarantined-p rules across absent/unreadable/invalid/unknown/same-boot/other-boot"
+                (and (not (st/write-failed-quarantined-p (st/ReadAbsent) ed nm t "boot-1"))
+                     (all= (lambda ((rv st/ReadVal)) -> bool (st/write-failed-quarantined-p rv ed nm t "boot-1")) t
+                       (list (st/ReadUnreadable) (st/ReadOk "junk") (st/ReadOk b-mf-u) (st/ReadOk b-mf-k)))
+                     (st/write-failed-quarantined-p (st/ReadOk b-mf-k) ed nm nil "")
+                     (not (st/write-failed-quarantined-p (st/ReadOk b-mf-k) ed nm t "boot-2")))))))
+
+  ;; Group 8: pin the wire bytes at the largest legal owner/boot/heap values. Matching prefixes are not owners.
+  (def g-record-boundaries () -> bool
+    (let* ((ed (ed1)) (nm (rep-s "+a" 120 (strbuf-new 240)))
+           (bid (rep-s "B:._-0123456789A" 8 (strbuf-new 128))) (hb 1152921504606846975)
+           (cre (st/make-creationrec 2 1 hb ed nm))
+           (mk (ok-str (st/admk-encode cre))) (mt (ok-str (st/admt-encode cre)))
+           (md (ok-str (st/admd-encode (st/make-destroyrec 2 1 ed nm))))
+           (mf (ok-str (st/admf-encode (st/make-writefailedrec t bid ed nm))))
+           (mu (ok-str (st/admf-encode (st/make-writefailedrec nil "" ed nm))))
+           (ver-mode (bytes-u64 1108101562369))
+           (nl (cat (bytes-byte 240) (bytes-byte 0)))
+           (cre-body (cat ver-mode (bytes-u64 hb) nl ed nm)))
+      (steps
+        ((:check (equal mk (cat "ADMK" cre-body (bytes-u32 3682307548))))
+         (:check (equal mt (cat "ADMT" cre-body (bytes-u32 3898550435))))
+         (:check (equal md (cat "ADMD" ver-mode nl ed nm (bytes-u32 3877651941))))
+         (:check (equal mf (cat "ADMF" (bytes-u64 4294967297) nl (bytes-byte 128) (bytes-byte 0) ed nm bid
+                                (bytes-u32 695686210))))
+         (:check (equal mu (cat "ADMF" (bytes-u64 1) nl (bytes-byte 0) (bytes-byte 0) ed nm (bytes-u32 3964796888))))
+         (r (st/admt-decode mt ed nm))
+         (:check (and (fx= (st/creationrec-heap-budget r) hb) (fx= (st/creationrec-mode r) 2)
+                      (fx= (st/creationrec-cls r) 1) (equal (st/creationrec-ed-id r) ed)
+                      (equal (st/creationrec-enc-name r) nm)))
+         (f (st/admf-decode mf ed nm))
+         (:check (and (st/writefailedrec-boot-known f) (equal (st/writefailedrec-boot-id f) bid)
+                      (equal (st/writefailedrec-ed-id f) ed) (equal (st/writefailedrec-enc-name f) nm))))
+        (and (err= (st/admk-decode mk (sub ed 0 15) nm) 2) (err= (st/admd-decode md ed (sub nm 0 238)) 2)
+             (err= (st/admf-decode mf ed (cat nm "B")) 2)
+             (err= (st/admk-decode (patch mk 22 71) (cat "G" (sub ed 1 16)) nm) 2)
+             (err= (st/admf-decode (patch mf 271 43) ed (cat (sub nm 0 239) "+")) 2)
+             (err= (st/admf-decode (patch mf 11 1) ed nm) 2))))))
