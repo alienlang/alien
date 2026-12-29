@@ -2519,7 +2519,7 @@
                                    want-abi " certObjBT certObjLen certObjSpec :="))
                (goal-ok (nb/check-cert-goal-pinned cert-txt)))
           (cond
-            ((not goal-ok) (cons nil "TvCert.lean failed theorem-goal audit"))
+            ((not goal-ok) (cons nil (nb/cert-goal-reject-msg "TvCert.lean failed theorem-goal audit" cert-txt)))
             ((not (car sp-r)) (cons nil (cdr sp-r)))
             ((not (fx= (count-anchored-line lns want-sha-ln 0) 1))
              (cons nil "TvCert.lean top-level certArtifactSha256 missing/duplicate or disagrees with object file"))

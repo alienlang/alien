@@ -43,9 +43,12 @@ build/alien --verify-compile -O2 --caps none --strict-types \
 ### Re-verify an emitted certificate bundle offline
 
 ```bash
-# Re-check the emitted Lean 4.36.0 certificate directly via the proof gate
-./bench/verify/run_verify.aln --lean "$(command -v lean)" \
-  --verify-acr-file build/my_lib.cert/TvCert.lean
+# Re-check the emitted Lean 4.36.0 certificate directly via the proof gate.
+# Inside the repository the gate accepts resource limits only in registered
+# files, so check a copy outside it.
+d=$(mktemp -d) && cp build/my_lib.cert/TvCert.lean "$d/"
+PATH="$PWD/build:$PATH" ./bench/verify/run_verify.aln \
+  --lean "$(command -v lean)" --verify-acr-file "$d/TvCert.lean"
 ```
 
 ---
@@ -231,8 +234,8 @@ Rather than trying to formally verify the entire optimizing compiler (`src/**/*.
     no-`ret`/incoming-NZCV-`csel`/`ldar-x`/`d8` rejection, callee-saved restore & catch-helper swaps, wild
     Phase-1 `ldr-x`, physical-label cycle rejection, budget-exceeded & 64-bit bitmask/flag guards, and
     duplicate-label rejection), `3/3`
-    standalone `exportSigs` certificate tamper kills (`M24c..M24e`), `3/3` fail-closed rejections (x86-64 &
-    AArch64 float arithmetic + x86-64 `-O1` boxed `f64`), and `5/5` live x86-64 `cc` C-ABI runs (including
+    standalone `exportSigs` certificate tamper kills (`M24c..M24e`), a refused `import Std` (`M24g`),
+    `3/3` fail-closed rejections (x86-64 & AArch64 float arithmetic + x86-64 `-O1` boxed `f64`), and `5/5` live x86-64 `cc` C-ABI runs (including
     IEEE-754 `-0.0`, NaN payload bit-pattern preservation, and 7..10 stack args).
   - [`tests/tv/tv_cross_target_lib_test.aln`](../tests/tv/tv_cross_target_lib_test.aln): Cross-target 3-architecture `--lib --out-obj` parity over [`tests/tv/oss_cross_target_lib.aln`](../tests/tv/oss_cross_target_lib.aln) and [`tests/tv/oss_pure_leaf_lib.aln`](../tests/tv/oss_pure_leaf_lib.aln) (`15/15` full-scope + `3/3` partial-scope `4/5`-export Wasm32 `-O2` certifications excluding `oss_classify_tier`, `1,008` live Node-vs-`cc` bit-exact runtime parity checks across `168` vectors, positive control + `11/11` Wasm32 binary tamper kills).
 

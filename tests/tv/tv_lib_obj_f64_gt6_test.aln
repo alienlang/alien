@@ -9,7 +9,7 @@
 ;;; 2. 41 live x86-64 matched `.o` + GAS binder exploits (`E18a..E18e`, `E18g..E18z`, `E18aa..E18ap`),
 ;;;    24 live AArch64 matched `.o` word + `code-ir` binder exploits (`E19a..E19w`, incl. `E19i1`/`E19i2`)
 ;;;    + 43 direct `tv_elf_obj_a64_abi`/`tv_elf_obj_arch` regression kills (`E19x1..E19x39`, 67 AArch64 kills total),
-;;;    3 standalone `exportSigs` certificate tamper kills (`M24c..M24e`), and
+;;;    3 standalone `exportSigs` certificate tamper kills (`M24c..M24e`), 1 foreign `import Std` kill (`M24g`), and
 ;;;    3 end-to-end fail-closed rejections (x86-64 & AArch64 float arithmetic + x86-64 `-O1` boxed `f64`).
 
 (import sh :as sh)
@@ -230,6 +230,19 @@
              (print "  [KILL] M24e_suffix_pipeline_export_sigs (--integrity-only rc=1, default --check-obj-cert rc=1)")
              0))))))
 
+;; A valid certificate that also imports a module outside the Translation Validation list must be refused by the audit
+;; that runs before Lean (M24g). Lean itself accepts it, since `Std` ships with the toolchain.
+(def- verify-foreign-import-refused ((root str) (td str) (obj str) (cert-dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((d (sh/path-join td "m24g_import"))
+         (_c (must-exec "cp cert M24g" (list "cp" "-r" cert-dir d)))
+         (cert-p (sh/path-join d "TvCert.lean"))
+         (_w (write-file cert-p (cat "import Std\n" (read-file cert-p))))
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien-tv") "--check-obj-cert" obj d) ""))
+         (out (cat (at r 1) (at r 2))))
+    (if (and (fx= (at r 0) 1) (fx>= (s/index-of out "forbidden import 'Std'") 0))
+      (progn (print "  [KILL] M24g_import_std (default --check-obj-cert rc=1, forbidden import 'Std')") 0)
+      (error (cat "M24g_import_std was not refused by the import list: rc=" (str (at r 0)) " out=" out)))))
+
 ;; Run the live x86-64 (`E18`) and AArch64 (`E19`) binder exploit drivers beside private copies of the TCB modules.
 (def- run-exploits ((root str) (td str) (sf str) (sw str) (sm str) (sp str)
                     (af str) (afo str) (am str) (amo str) (aw str) (awo str)) -> i64 (!io !fs !exec !try)
@@ -254,6 +267,7 @@
 (def- run-all-cases ((root str) (td str) (lean str) (cc str)) -> i64 (!io !fs !exec !try)
   (let* ((mx2 (certify-obj root td lean "mixed_x64_o2" "tests/tv/oss_mixed_abi_lib.aln" "-O2" nil))
          (_mt (verify-esig-cert-tampers root td mx2 (sh/path-join td "cert_mixed_x64_o2")))
+         (_mi (verify-foreign-import-refused root td mx2 (sh/path-join td "cert_mixed_x64_o2")))
          (k1 (run-c cc td "mixed_x64_o2" (mixed-c-src) mx2 "MIXED_CABI_OK"))
          (mx1 (certify-obj root td lean "mixed_x64_o1" "tests/tv/oss_mixed_abi_lib.aln" "-O1" nil))
          (k2 (run-c cc td "mixed_x64_o1" (mixed-c-src) mx1 "MIXED_CABI_OK"))
@@ -299,6 +313,6 @@
           (t (progn
                (print (cat (if (fx> (at res 1) 0) "[PASSED-WITH-SKIPS]" "[PASS]")
                            " tv_lib_obj_f64_gt6_test: 10/10 cross-target certifications (5 x86-64 + 5 AArch64: mixed -O2/-O1, f64-select -O2, wide 7..10-arg -O2/-O1) + Lean 4.36.0 replay, "
-                           "41/41 live x86-64 E18 kills, 67/67 AArch64 E19 kills (24 live .o + 43 direct TCB), 3/3 exportSigs cert tamper kills (M24c..M24e), 3/3 fail-closed rejections, "
+                           "41/41 live x86-64 E18 kills, 67/67 AArch64 E19 kills (24 live .o + 43 direct TCB), 3/3 exportSigs cert tamper kills (M24c..M24e), 1/1 foreign import kill (M24g), 3/3 fail-closed rejections, "
                            (str (fx- 5 (at res 1))) "/5 live cc C-ABI runs"))
                0)))))))
