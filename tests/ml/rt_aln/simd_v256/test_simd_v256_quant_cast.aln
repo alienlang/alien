@@ -1389,7 +1389,7 @@
 ;; Run mutations in child processes with bounded time; compiler failure is not a kill.
 (def- mutations! ((alien str) (cc (list str)) (dir str) (expected i64) (opt str)) -> i64 (!exec !fs
   !fs-ro !io !try !dyn)
-  (let* ((source (read-file "ext/ml/rt_aln/cpu/simd/simd_v256_quant_cast.als"))
+  (let* ((source (read-file "ext/ml/rt_aln/cpu/simd/v256/simd_v256_quant_cast.als"))
          (exe (or (sh/getenv "ALIEN_V256_QUANT_CAST_TEST_BIN") ""))
          (loop (lambda (self fs i)
                  (if (null fs) i
@@ -1458,7 +1458,7 @@
 
 ;; Both optimization levels and dispatch modes, with optional explicit extra gates.
 (def- suite! ((alien str) (cc (list str)) (dir str) (expected i64)) -> i64 (!exec !ffi !io !fs !fs-ro !try !actors !dyn)
-  (let* ((source "ext/ml/rt_aln/cpu/simd/simd_v256_quant_cast.als")
+  (let* ((source "ext/ml/rt_aln/cpu/simd/v256/simd_v256_quant_cast.als")
          (test-source (cat dir "/instrumented.als"))
          (loop (lambda (self opts)
                  (if (null opts) 0

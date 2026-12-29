@@ -1,5 +1,5 @@
 ;;; Linux tests for the portable v128 ML kernels. From the root on x86-64:
-;;;   build/alien --file tests/ml/rt_aln/simd/test_simd_v128_ml.aln --lib-dir lib
+;;;   build/alien --file tests/ml/rt_aln/simd_v128/test_simd_v128_ml.aln --lib-dir lib
 ;;;     --lib-dir ext/ml/rt_aln --link-lib m -Os --link-exe /tmp/test-v128-ml
 ;;;   /tmp/test-v128-ml
 ;;; ALIEN_NO_SIMD=1 runs the scalar arm alone (mutations still exercise SIMD).
@@ -49,7 +49,7 @@
   `(each! 0 ,(cadr range) (lambda ((,(car range) i64)) -> i64 (progn ,@body 0))))
 
 ;; Resolve the source under test relative to the checkout root.
-(def- kernel () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_ml.als")
+(def- kernel () -> str "ext/ml/rt_aln/cpu/simd/v128/simd_v128_ml.als")
 
 ;; Fail closed on missing symbols, including in a mutant.
 (def- symbol! ((h i64) (s str)) -> i64 !ffi

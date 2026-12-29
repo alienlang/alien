@@ -491,7 +491,7 @@
     (free ix) (free v) (free db) (free q) 0))
 
 ;; The source is relative to the repository, as required by the ML runner.
-(def- source () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_topk.als")
+(def- source () -> str "ext/ml/rt_aln/cpu/simd/v128/simd_v128_topk.als")
 
 ;; Resolve the Linux ABI and its FE_OVERFLOW constant without guessing the CPU.
 (def- host () -> (pair str i64) !exec

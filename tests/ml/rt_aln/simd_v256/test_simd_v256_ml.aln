@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/simd/test_simd_v256_ml.aln -- Accuracy, safety and speed of cpu/simd/simd_v256_ml.als
+;;; tests/ml/rt_aln/simd_v256/test_simd_v256_ml.aln -- Accuracy, safety and speed of cpu/simd/v256/simd_v256_ml.als
 ;;;
 ;;; Compiles the Typed Alien-S kernels at -O1 and -O2 with --verify-ir and links each object into two shared
 ;;; libraries. One is probed with the original environment and the other with ALIEN_NO_AVX2=1. Every arm is
@@ -60,7 +60,7 @@
   (if ok 0 (error (cat "test_simd_v256_ml: " what))))
 
 ;; Path of the kernel source from the repository root.
-(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v256_ml.als")
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/v256/simd_v256_ml.als")
 
 ;; Runs a build step under a 60-second timeout and stops with its output if it fails.
 (def- step! ((label str) (argv (list str))) -> i64 (!exec !fs-ro)

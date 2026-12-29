@@ -889,7 +889,7 @@
 (def- matrix! ((dir str) (targets (list str)) (opts (list str))) -> i64 (!io !exec)
   (cond ((null targets) 0)
         ((null opts) (matrix! dir (cdr targets) '("-O1" "-O2" "-Os")))
-        (t (build! "ext/ml/rt_aln/cpu/simd/simd_v128_lora.als" (cat dir "/" (car targets) (car opts)) (car targets) (car opts))
+        (t (build! "ext/ml/rt_aln/cpu/simd/v128/simd_v128_lora.als" (cat dir "/" (car targets) (car opts)) (car targets) (car opts))
            (print (cat "[PASS] kernel " (car targets) " " (car opts) " strict IR, nm -u empty"))
            (matrix! dir targets (cdr opts)))))
 
@@ -999,13 +999,13 @@
 
 ;; Run exact source builds plus fresh test DSOs for each optimization profile.
 (def- parent! ((dir str)) -> i64 (!io !exec !fs !fs-ro)
-  (let* ((src "ext/ml/rt_aln/cpu/simd/simd_v128_lora.als") (ship (read-file src))
+  (let* ((src "ext/ml/rt_aln/cpu/simd/v128/simd_v128_lora.als") (ship (read-file src))
          (on (cat ship (eps-bridges))) (off (mutate on "def v128_lora_has_simd" "(return 1)" "(return 0)"))
          (on-src (cat dir "/on.als")) (off-src (cat dir "/off.als")) (exe (cat dir "/lora-test"))
          (forced (equal (sh/getenv "ALIEN_NO_SIMD") "1")))
     (write-file on-src on) (write-file off-src off)
     (command! (list (sh/getenv-or "ALIEN" "build/alien") "--lib-dir" "lib" "--file"
-                    "tests/ml/rt_aln/simd/test_simd_v128_lora.aln" "-Os" "--link-exe" exe "--link-lib" "dl" "--link-lib" "m"))
+                    "tests/ml/rt_aln/simd_v128/test_simd_v128_lora.aln" "-Os" "--link-exe" exe "--link-lib" "dl" "--link-lib" "m"))
     (matrix! dir '("x86-64-linux" "x86-64-none" "aarch64-linux" "aarch64-none") '("-O1" "-O2" "-Os"))
     (print "[PASS] 12/12 unmodified kernel builds, strict IR and nm -u empty")
     (profiles! exe dir on-src off-src forced '("-O1" "-O2" "-Os"))

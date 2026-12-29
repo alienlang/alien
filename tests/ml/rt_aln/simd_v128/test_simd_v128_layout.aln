@@ -599,7 +599,7 @@
         (move! api pg t 1 reps fp op d))))))
 
 ;; Project-relative source path; never patch or replace the production file during tests.
-(def- kernel-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_layout.als")
+(def- kernel-path () -> str "ext/ml/rt_aln/cpu/simd/v128/simd_v128_layout.als")
 
 ;; Exercise both tokens in the requested order, then run positive controls and mutations.
 (def- suite! ((alien str) (target str) (pg i64) (fp i64) (overflow i64) (dir str)) -> i64 (!io !exec !fs !fs-ro !ffi !try)

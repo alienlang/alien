@@ -66,7 +66,7 @@
     (if (fx> (len (at r 1)) 0) (print (at r 1)) 0)
     (must! (= (at r 0) 0) (cat (format-sexp args) "\n" (at r 1) (at r 2)))))
 ;; Source path stays relative to the repository, not to a particular machine.
-(def- source () -> str "ext/ml/rt_aln/cpu/simd/simd_v256_topk.als")
+(def- source () -> str "ext/ml/rt_aln/cpu/simd/v256/simd_v256_topk.als")
 ;; Resolve an exported function, failing closed rather than calling address zero.
 (def- entry ((h i64) (name str)) -> i64 !ffi
   (let ((p (dlsym h name))) (must! (not (= p 0)) (cat "missing " name)) p))

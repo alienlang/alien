@@ -1,6 +1,6 @@
 ;;; Pure-Alien accuracy, safety, live traps, dispatch and numerical faults for simd_v128_pool.als.
 ;;; Run from the repository root:
-;;;   build/alien --file tests/ml/rt_aln/simd/test_simd_v128_pool.aln --lib-dir lib -Os \
+;;;   build/alien --file tests/ml/rt_aln/simd_v128/test_simd_v128_pool.aln --lib-dir lib -Os \
 ;;;     --link-exe /tmp/test-v128-pool --link-lib dl --link-lib m
 ;;; ALIEN_NO_SIMD=1 selects the stateless scalar sibling. ALIEN_V128_POOL_BENCH=1 enables
 ;;; unpinned median scalar/v128 timing, with all outputs cleared and verified for every sample.
@@ -861,8 +861,8 @@
     (drop! src n) (drop! ws 4000) (drop! mean 3) (drop! inv 3)))
 
 ;; Paths are rooted at the invocation directory, with all generated objects confined to scratch.
-(def- kernel-source () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_pool.als")
-(def- host-source () -> str "tests/ml/rt_aln/simd/test_simd_v128_pool.aln")
+(def- kernel-source () -> str "ext/ml/rt_aln/cpu/simd/v128/simd_v128_pool.als")
+(def- host-source () -> str "tests/ml/rt_aln/simd_v128/test_simd_v128_pool.aln")
 ;; Selected numeric sweep and native trap subprocess for each optimization tier.
 (def- selected! ((stem str) (wide i64) (opt str) (exe str)) -> i64 (!exec !ffi !dyn !io)
   (let ((a (open! (cat stem ".so") wide))) (accuracy! a) (close! a))

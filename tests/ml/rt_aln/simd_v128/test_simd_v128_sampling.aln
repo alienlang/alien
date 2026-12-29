@@ -1,5 +1,5 @@
 ;;; Build from the repo root with:
-;;;   build/alien -Os --lib-dir lib --file tests/ml/rt_aln/simd/test_simd_v128_sampling.aln \
+;;;   build/alien -Os --lib-dir lib --file tests/ml/rt_aln/simd_v128/test_simd_v128_sampling.aln \
 ;;;     --link-lib m --link-lib dl --link-exe /tmp/test-v128-sampling
 ;;; The test uses libc/libm via FFI and links only Alien-S objects. ALIEN_NO_SIMD=1
 ;;; makes a scalar build the primary arm. ALIEN_V128_SAMPLING_BENCH=1 adds timing.
@@ -40,7 +40,7 @@
 (def- must! ((ok bool) (msg str)) -> i64 (if ok 0 (error (cat "v128 sampling: " msg))))
 
 ;; Locate the shipped file rather than carrying a separate implementation in tests.
-(def- source-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_sampling.als")
+(def- source-path () -> str "ext/ml/rt_aln/cpu/simd/v128/simd_v128_sampling.als")
 
 ;; Every build and exec in the suite is bounded.
 (def- step! ((argv (list str))) -> str (!exec !fs-ro)
