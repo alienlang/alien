@@ -1,0 +1,208 @@
+(import flatbuffers_checked :as f)
+(import parity_buffers :as b)
+(import str :as s)
+
+;; Set four bytes at p without forming an unchecked end position.
+(def- set4 ((buf !u8-vec) (p i64) (a i64) (c i64) (d i64) (e i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf p a) (fx+ p 1) c) (fx+ p 2) d) (fx+ p 3) e))
+
+;; Table with one field slot: vtable [vs=6, os=12, off0=8] at 0, displacement 12 at 12.
+(def- table-buf () -> !u8-vec
+  (set4 (set4 (set4 (u8-vec-make 24 0) 0 6 0 12 0) 4 8 0 0 0) 12 12 0 0 0))
+
+;; Isolated misaligned table: valid even vtable at 0, complete 12-byte table at p.
+(def- misalign-buf ((p i64)) -> !u8-vec
+  (set4 (set4 (set4 (u8-vec-make 28 0) 0 6 0 12 0) 4 8 0 0 0) p
+    (fxmod p 256) (fxmod (fx/ p 256) 256) 0 0))
+
+;; Root uoffset 16 with an optional four-byte file identifier at 4.
+;; Table at 16 points back to its vtable [vs=6, os=12, off0=8] at 8.
+(def- root-buf ((id3 i64) (id2 i64) (id1 i64) (id0 i64)) -> !u8-vec
+  (set4 (set4 (set4 (set4 (set4 (u8-vec-make 28 0) 0 16 0 0 0) 4 id3 id2 id1 id0)
+    8 6 0 12 0) 12 8 0 0 0) 16 8 0 0 0))
+
+;; Reference word holding an unsigned forward offset u at 0.
+(def- ref-buf ((u i64)) -> !u8-vec
+  (let (((buf !u8-vec) (u8-vec-make 12 0)))
+    (set4 buf 0 (fxmod u 256) (fxmod (fx/ u 256) 256) 0 0)))
+
+;; Vector header with count at 0 over a twelve-byte payload room.
+(def- vec-buf ((count i64)) -> !u8-vec
+  (let (((buf !u8-vec) (u8-vec-make 16 7)))
+    (set4 buf 0 (fxmod count 256) (fxmod (fx/ count 256) 256) 0 0)))
+
+;; String header with count at 0, payload 104 105 and a selectable terminator.
+(def- str-buf ((count i64) (term i64) (b4 i64) (b5 i64)) -> !u8-vec
+  (let (((buf !u8-vec) (u8-vec-make 12 0)))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (set4 buf 0
+      (fxmod count 256) (fxmod (fx/ count 256) 256) 0 0) 4 b4) 5 b5) 6 term) 7 9)))
+
+;; Exact-fit spans are accepted and one byte short is refused.
+(def- span-rows () -> any !io
+  (progn
+    (print (cat "span-exact=" (b/flag (f/fb-span? 8 0 8))))
+    (print (cat "span-short=" (b/flag (f/fb-span? 8 0 9))))
+    (print (cat "span-end=" (b/flag (f/fb-span? 8 8 0))))
+    (print (cat "span-past-end=" (b/flag (f/fb-span? 8 9 0))))
+    (print (cat "span-neg-n=" (b/flag (f/fb-span? -1 0 0))))
+    (print (cat "span-neg-p=" (b/flag (f/fb-span? 8 -1 1))))
+    (print (cat "span-neg-size=" (b/flag (f/fb-span? 8 2 -1))))))
+
+;; Observe scalar reads, bounds sentinels and short scratch handling.
+(def- read-rows () -> any !io
+  (let ((buf (set4 (u8-vec-make 8 0) 0 52 18 255 255)))
+    (progn
+      (print (cat "u16=" (str (f/fb-read-u16-checked buf 0))))
+      (print (cat "u16-short=" (str (f/fb-read-u16-checked buf 7))))
+      (print (cat "i16=" (str (f/fb-read-i16-checked buf 2))))
+      (print (cat "i16-short=" (str (f/fb-read-i16-checked buf 7))))
+      (print (cat "u32=" (str (f/fb-read-u32-checked buf 0))))
+      (print (cat "u32-short=" (str (f/fb-read-u32-checked buf 5))))
+      (print (cat "i32=" (str (f/fb-read-i32-checked buf 0))))
+      (print (cat "i32-neg=" (str (f/fb-read-i32-checked (set4 (u8-vec-make 8 0) 0 0 0 0 128) 0)))))
+    (let ((w (set4 (set4 (u8-vec-make 8 0) 0 1 2 3 4) 4 5 6 7 8)))
+      (progn
+        (print (cat "u64=" (b/meta-image (f/fb-read-u64-checked w 0 (i64-vec-make 3 77)))))
+        (print (cat "u64-short=" (b/meta-image (f/fb-read-u64-checked w 1 (i64-vec-make 3 77)))))
+        (print (cat "u64-tiny=" (b/meta-image (f/fb-read-u64-checked w 0 (i64-vec-make 2 77)))))))))
+
+;; Compare write preflights at the exact capacity edge.
+(def- write-check-rows () -> any !io
+  (progn
+    (print (cat "w16-exact=" (str (f/fb-write-check 8 6 2 52 0))))
+    (print (cat "w16-short=" (str (f/fb-write-check 8 7 2 52 0))))
+    (print (cat "w16-hi=" (str (f/fb-write-check 8 0 2 65536 0))))
+    (print (cat "w16-width=" (str (f/fb-write-check 8 0 3 52 0))))
+    (print (cat "w32-exact=" (str (f/fb-write-check 8 4 4 1 0))))
+    (print (cat "w32-short=" (str (f/fb-write-check 8 5 4 1 0))))
+    (print (cat "w64-exact=" (str (f/fb-write-check 8 0 8 1 2))))
+    (print (cat "w64-short=" (str (f/fb-write-check 8 1 8 1 2))))))
+
+;; Show stored bytes and prove short stores keep every destination byte.
+(def- write-rows () -> any !io
+  (progn
+    (print (cat "store-u16=" (b/byte-image (f/fb-write-u16-checked (u8-vec-make 8 181) 6 4660))))
+    (print (cat "store-u16-short=" (b/byte-image (f/fb-write-u16-checked (u8-vec-make 8 181) 7 4660))))
+    (print (cat "store-i16-neg=" (b/byte-image (f/fb-write-i16-checked (u8-vec-make 8 181) 0 -2))))
+    (print (cat "store-i16-wide=" (b/byte-image (f/fb-write-i16-checked (u8-vec-make 8 181) 0 32768))))
+    (print (cat "store-u32=" (b/byte-image (f/fb-write-u32-checked (u8-vec-make 8 181) 4 287454020))))
+    (print (cat "store-u32-short=" (b/byte-image (f/fb-write-u32-checked (u8-vec-make 8 181) 5 287454020))))
+    (print (cat "store-i32-min=" (b/byte-image (f/fb-write-i32-checked (u8-vec-make 8 181) 0 -2147483648))))
+    (print (cat "store-u64=" (b/byte-image (f/fb-write-u64-checked (u8-vec-make 12 181) 4 1 2))))
+    (print (cat "store-u64-short=" (b/byte-image (f/fb-write-u64-checked (u8-vec-make 11 181) 4 1 2))))))
+
+;; Distinguish aligned, misaligned, short and corrupt table headers.
+(def- table-rows () -> any !io
+  (progn
+    (print (cat "table=" (str (f/fb-table-checked (table-buf) 12))))
+    (print (cat "table-misaligned1=" (str (f/fb-table-checked (misalign-buf 13) 13))))
+    (print (cat "table-misaligned2=" (str (f/fb-table-checked (misalign-buf 14) 14))))
+    (print (cat "table-short=" (str (f/fb-table-checked (table-buf) 22))))
+    (print (cat "table-corrupt=" (str (f/fb-table-checked (set4 (table-buf) 0 2 0 12 0) 12))))
+    (print (cat "table-neg-off=" (str (f/fb-table-checked (set4 (table-buf) 12 248 255 255 255) 12))))))
+
+;; Compare absent identifiers, matches, mismatches and short roots.
+(def- root-rows () -> any !io
+  (progn
+    (print (cat "root-noid=" (str (f/fb-root-checked (root-buf 0 0 0 0) -1))))
+    (print (cat "root-match=" (str (f/fb-root-checked (root-buf 78 0 0 0) 78))))
+    (print (cat "root-mismatch=" (str (f/fb-root-checked (root-buf 78 0 0 0) 79))))
+    (print (cat "root-short=" (str (f/fb-root-checked (u8-vec-make 7 0) -1))))
+    (print (cat "root-zero=" (str (f/fb-root-checked (u8-vec-make 16 0) -1))))))
+
+;; Observe absent, present, wide, misaligned and out-of-range lookups.
+(def- field-rows () -> any !io
+  (let ((buf (table-buf)))
+    (progn
+      (print (cat "field-absent=" (str (f/fb-field-checked buf 12 1 4 4))))
+      (print (cat "field-present=" (str (f/fb-field-checked buf 12 0 4 4))))
+      (print (cat "field-badalign=" (str (f/fb-field-checked buf 12 0 4 8))))
+      (print (cat "field-wide=" (str (f/fb-field-checked buf 12 0 9 4))))
+      (print (cat "field-negslot=" (str (f/fb-field-checked buf 12 -1 4 4))))
+      (print (cat "field-badtable=" (str (f/fb-field-checked buf 13 0 4 4)))))))
+
+;; Follow forward offsets while refusing short, backward and unaligned words.
+(def- ref-rows () -> any !io
+  (progn
+    (print (cat "ref=" (str (f/fb-ref-checked (ref-buf 4) 0))))
+    (print (cat "ref-short-off=" (str (f/fb-ref-checked (ref-buf 2) 0))))
+    (print (cat "ref-self=" (str (f/fb-ref-checked (ref-buf 0) 0))))
+    (print (cat "ref-misaligned=" (str (f/fb-ref-checked (ref-buf 4) 1))))
+    (print (cat "ref-short-buf=" (str (f/fb-ref-checked (u8-vec-make 3 0) 0))))))
+
+;; Compare counts against the element cap and the remaining room.
+(def- vector-rows () -> any !io
+  (progn
+    (print (cat "vec=" (str (f/fb-vector-at-checked (vec-buf 3) 0 4 4 10))))
+    (print (cat "vec-over-room=" (str (f/fb-vector-at-checked (vec-buf 4) 0 4 4 10))))
+    (print (cat "vec-over-max=" (str (f/fb-vector-at-checked (vec-buf 3) 0 4 4 2))))
+    (print (cat "vec-zero=" (str (f/fb-vector-at-checked (vec-buf 0) 0 4 4 10))))
+    (print (cat "vec-follow=" (str (f/fb-vector-checked
+      (set4 (set4 (u8-vec-make 20 7) 0 8 0 0 0) 8 2 0 0 0) 0 4 4 10))))))
+
+;; Require the trailing zero and strict UTF-8 in string bodies.
+(def- string-rows () -> any !io
+  (progn
+    (print (cat "str=" (str (f/fb-string-at-checked (str-buf 2 0 104 105) 0 10))))
+    (print (cat "str-nonul=" (str (f/fb-string-at-checked (str-buf 2 7 104 105) 0 10))))
+    (print (cat "str-badutf8=" (str (f/fb-string-at-checked (str-buf 2 0 255 105) 0 10))))
+    (print (cat "str-over-max=" (str (f/fb-string-at-checked (str-buf 2 0 104 105) 0 1))))
+    (print (cat "str-follow=" (str (f/fb-string-checked
+      (set4 (set4 (set4 (u8-vec-make 20 0) 0 12 0 0 0) 12 2 0 0 0) 16 104 105 0 0) 0 10))))))
+
+;; Hold inputs fixed while the strict UTF-8 scanner crosses each class edge.
+(def- utf8-rows () -> any !io
+  (let ((ascii (str-buf 2 0 104 105)))
+    (progn
+      (print (cat "utf8-ascii=" (b/flag (f/fb-utf8-valid? ascii 4 6))))
+      (print (cat "utf8-2byte=" (b/flag (f/fb-utf8-valid? (str-buf 2 0 195 169) 4 6))))
+      (print (cat "utf8-3byte=" (b/flag (f/fb-utf8-valid? (str-buf 3 172 226 130) 4 7))))
+      (print (cat "utf8-overlong=" (b/flag (f/fb-utf8-valid? (str-buf 2 0 192 175) 4 6))))
+      (print (cat "utf8-surrogate=" (b/flag (f/fb-utf8-valid? (str-buf 3 160 237 160) 4 7))))
+      (print (cat "utf8-truncated=" (b/flag (f/fb-utf8-valid? (str-buf 1 0 226 130) 4 6))))
+      (print (cat "utf8-too-big=" (b/flag (f/fb-utf8-valid? (set4 (u8-vec-make 8 0) 4 244 144 128 128) 4 8))))
+      (print (cat "utf8-nul=" (b/flag (f/fb-utf8-valid? (str-buf 2 0 0 105) 4 6)))))))
+
+;; Preflight the header emitter at each capacity edge.
+(def- emit-head-rows () -> any !io
+  (progn
+    (print (cat "emit-head=" (str (f/fb-emit-header-check 12 8 -1)) ":"
+             (b/byte-image (f/fb-emit-header-checked (u8-vec-make 12 181) 8 -1))))
+    (print (cat "emit-head-short=" (str (f/fb-emit-header-check 11 8 -1)) ":"
+             (b/byte-image (f/fb-emit-header-checked (u8-vec-make 11 181) 8 -1))))
+    (print (cat "emit-head-id=" (str (f/fb-emit-header-check 12 8 78)) ":"
+             (b/byte-image (f/fb-emit-header-checked (u8-vec-make 12 181) 8 78))))))
+
+;; Preflight vtable, table, reference, vector and string checks.
+(def- emit-rest-rows () -> any !io
+  (progn
+    (print (cat "emit-vtable=" (str (f/fb-emit-vtable-check 12 0 8 (u8-vec-make 4 0)))))
+    (print (cat "emit-vtable-odd=" (str (f/fb-emit-vtable-check 12 1 8 (u8-vec-make 4 0)))))
+    (print (cat "emit-table=" (str (f/fb-emit-table-check (table-buf) 12 0))))
+    (print (cat "emit-table-same=" (str (f/fb-emit-table-check (table-buf) 0 0))))
+    (print (cat "emit-ref=" (str (f/fb-emit-ref-check 12 0 8)) ":"
+             (b/byte-image (f/fb-emit-ref-checked (u8-vec-make 12 181) 0 8))))
+    (print (cat "emit-ref-back=" (str (f/fb-emit-ref-check 12 8 0))))
+    (print (cat "emit-ref-short=" (str (f/fb-emit-ref-check 11 0 8))))
+    (print (cat "emit-vec=" (str (f/fb-emit-vector-check 16 0 2 1 1 (b/bytes "hi")))))
+    (print (cat "emit-vec-mismatch=" (str (f/fb-emit-vector-check 16 0 2 1 1 (b/bytes "hi!")))))
+    (print (cat "emit-vec-room=" (str (f/fb-emit-vector-check 8 0 8 4 4 (b/bytes "0123456789abcdef0123456789abcdef")))))
+    (print (cat "emit-str=" (str (f/fb-emit-string-check 16 0 (b/bytes "hi")))))
+    (print (cat "emit-str-room=" (str (f/fb-emit-string-check 8 0 (b/bytes "hi!!")))))))
+
+;; Bound the walker scratch by depth on both edges of the supported range.
+(def- stack-rows () -> any !io
+  (progn
+    (print (cat "stack-0=" (str (f/fb-stack-size 0))))
+    (print (cat "stack-1=" (str (f/fb-stack-size 1))))
+    (print (cat "stack-2=" (str (f/fb-stack-size 2))))
+    (print (cat "stack-128=" (str (f/fb-stack-size 128))))
+    (print (cat "stack-129=" (str (f/fb-stack-size 129))))))
+
+;; Emit an explicit marker after the last result.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (span-rows) (read-rows) (write-check-rows) (write-rows) (table-rows) (root-rows)
+    (field-rows) (ref-rows) (vector-rows) (string-rows) (utf8-rows) (emit-head-rows)
+    (emit-rest-rows) (stack-rows)
+    (print "complete") 0))
