@@ -3,7 +3,7 @@
 ;;; Extracted from web_engine.aln (Wave R0). 100% pure (--caps none --strict-types), zero !dyn.
 
 (module browser.web_style
-  (export ipq igq xf-join Sty make-sty sty-s sty-has-box sty-vars sty-href sty-click sty-anc sty-anc-cls sty-anc-tag sty-depth sty-fg sty-fs sty-lh sty-disp sty-align sty-flags sty-list-ty sty-op sty-sh-s fs-rfs RuleEntry RuleBuckets empty-rulebuckets AUTO c-bg c-text c-link c-muted c-code c-bdr opaque imin imax pos0 clampi vi sg sg0 sg1 svar sp sp4 sflag ig ig0 ig1 ip ip2 ip4 iflag sgi shi spi smeta smeta-set smeta-del smeta-opt eff-bw eff-bc slot-of line-h inherit root-style gs gs-or hs ps ds gi hi pi iv-ref iv-set! ws? trim-l trim-r trim count-ws-toks word-end nbsp-fix has-sub? len-px len-px-vp-vh skip-tag? ignored-tag? tg-in3? img-svg-cvs? media-tag? widget-tag? tab-i text-of-cap text-of text-len-cap join-css find-child rev-append-ln has-elem-child? isqrt cp-next utf8-len sum-i take-i drop-i drop-s apply-decls style-index-m StyleMemo empty-stylememo stylememo-off stylememo-merge bucketize-rules bucketize-rules-doc resolve-elem-style-mvc select-scan g0 g1 has-simple-rules?)
+  (export ipq igq xf-join Sty make-sty sty-s sty-has-box sty-vars sty-href sty-click sty-anc sty-anc-cls sty-anc-tag sty-depth sty-fg sty-fs sty-lh sty-disp sty-align sty-flags sty-list-ty sty-op sty-sh-s fs-rfs RuleEntry RuleBuckets empty-rulebuckets AUTO c-bg c-text c-link c-muted c-code c-bdr opaque imin imax pos0 clampi vi sg sg0 sg1 svar sp sp4 sflag ig ig0 ig1 ip ip2 ip4 iflag sgi shi spi smeta smeta-set smeta-del smeta-opt eff-bw eff-bc slot-of line-h inherit root-style gs gs-or hs ps ds gi hi pi iv-ref iv-set! ws? trim-l trim-r trim count-ws-toks word-end nbsp-fix has-sub? len-px len-px-vp-vh skip-tag? ignored-tag? tg-in3? img-svg-cvs? media-tag? widget-tag? tab-i text-of-cap text-of text-len-cap join-css find-child rev-append-ln has-elem-child? isqrt cp-next utf8-len sum-i take-i drop-i drop-s apply-decls style-index-m StyleMemo empty-stylememo stylememo-off stylememo-merge bucketize-rules bucketize-rules-doc resolve-elem-style-mvc select-scan g0 g1)
   (import html5 :as h5)
   (import html5_tags :as h5t)
   (import common_util :as _cu)
@@ -1210,8 +1210,6 @@
                      (cms (if (null ce) nil (lim/lim-ka ce))) (cw (if (null ce) 0 (lim/lim-kd ce)))
                      (ms (cond ((fx>= (fx+ w3 cw) mw) nil) ((null cms) a3) ((null a3) cms) (t (lim/lim-app cms a3)))))
                 (if (or (null ms) (null (lim/lim-tl ms))) ms (css/css-sort-rules (lim/lim-rv ms) (len ms))))))))))
-  ;; True when no complex position-dependent selectors are premached (identical-sibling style reuse safe).
-  (def- has-simple-rules? ((bk RuleBuckets)) -> bool (fx= (len (rulebuckets-cm bk)) 0))
   ;; True when node list contains at least one non-text element child.
   (def- has-elem-child? ((ns (list lh/LegacyNode))) -> bool (cond ((null ns) nil) ((not (lim/lim-se? "#text" (lh/legacynode-tag (lim/lim-hd ns)))) t) (t (has-elem-child? (lim/lim-tl ns)))))
   ;; Visually-hidden (`sr-only`) detection & inherited `visibility: hidden` (preserves real ancestor opacity in `"rop"`).
