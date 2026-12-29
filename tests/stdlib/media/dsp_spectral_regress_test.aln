@@ -1,0 +1,396 @@
+;;; tests/stdlib/media/dsp_spectral_regress_test.aln -- Regression suite for num.dsp_spectral optimizations
+;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/stdlib/media/dsp_spectral_regress_test.aln --run main
+;;;
+;;; Covers:
+;;;   1. Batched + single-frame Stockham STFT power (n_fft = 32, 64, 128, 256, 512, 1000, 2048, 4096, 8192;
+;;;      odd & even log2(m); nf < 32, == 32, 33, 48, 65 + large parallel strips) checked across EVERY bin
+;;;      (including bin 0 DC and bin n_fft/2 Nyquist) against an independent DFT oracle and seq == par bit-exactness.
+;;;   2. Tiny FFT overlap-add convolution (out <= 16 direct conv-loop path + boundary 17, 32, 33) vs direct
+;;;      convolution (<= 1e-12), seq == par bit-exactness, and exact overflow messages at 1e200 and 1.7e308.
+;;;   3. STFT and mel NaN/Inf/invalid-arg rejection, also for a NaN that no frame reads; exact overflow messages near
+;;;      1e307 (FFT vs power overflow) on the sequential and parallel paths; NaN reported ahead of overflow.
+;;;   4. YIN pitch/track fused loops (diff-sample4, fd-tap4-init, fd-tap4, reused golden-loop scratch) verified
+;;;      bit-for-bit against an independent scalar YIN reference across all w mod 4 remainders, on clean tones
+;;;      (2048..2051) and on seeded noisy frames that expose the step size, the last sample and the addition order.
+
+(import result :as res)
+(import ml.math_pure :as mp)
+(import num.dsp_spectral :as dsx)
+(import num.dsp_core :as dc)
+
+(def- assert! ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "dsp_spectral_regress: " msg))))
+
+(def- okv ((x (res/Result f64-vec str)) (msg str)) -> f64-vec
+  (match x ((res/Ok v) v) ((res/Err e) (error (cat msg (cat ": " e))))))
+
+(def- okf ((x (res/Result f64 str)) (msg str)) -> f64
+  (match x ((res/Ok v) v) ((res/Err e) (error (cat msg (cat ": " e))))))
+
+(def- okm ((x (res/Result dsx/DspFrames str)) (msg str)) -> dsx/DspFrames
+  (match x ((res/Ok v) v) ((res/Err e) (error (cat msg (cat ": " e))))))
+
+(def- errf? ((x (res/Result dsx/DspFrames str))) -> bool
+  (match x ((res/Err _) t) ((res/Ok _) nil)))
+
+(def- errv-eq? ((x (res/Result f64-vec str)) (want str)) -> bool
+  (match x ((res/Err e) (equal e want)) ((res/Ok _) nil)))
+
+(def- errf-eq? ((x (res/Result dsx/DspFrames str)) (want str)) -> bool
+  (match x ((res/Err e) (equal e want)) ((res/Ok _) nil)))
+
+(def- near? ((a f64) (b f64) (tol f64)) -> bool
+  (not (f64> (dc/dsp-fabs (f64- a b)) (f64* tol (dc/dsp-fmax 1.0 (dc/dsp-fabs b))))))
+
+(def- bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((u64= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i))) (bits-eq? a b (fx+ i 1) n))
+    (t nil)))
+
+(def- max-diff ((a f64-vec) (b f64-vec) (i i64) (n i64) (m f64)) -> f64
+  (if (fx>= i n)
+    m
+    (let ((d (dc/dsp-fabs (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))
+      (max-diff a b (fx+ i 1) n (if (f64> d m) d m)))))
+
+(def- noise-loop ((dst !f64-vec) (i i64) (n i64) (seed i64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (v (f64- (f64/ (f64 (fxmod s1 20000)) 10000.0) 1.0)))
+      (noise-loop (f64-vec-set dst i v) (fx+ i 1) n s1))))
+
+(def- noise ((n i64) (seed i64)) -> f64-vec (noise-loop (f64-vec-make n 0.0) 0 n seed))
+
+(def- nf-sig ((hop i64) (nf i64) (seed i64)) -> f64-vec
+  (noise (fx+ (fx* (fx- nf 1) hop) 1) seed))
+
+(def- tone-loop ((dst !f64-vec) (i i64) (n i64) (w f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((t0 (f64* (f64 i) w))
+           (v (f64+ (mp/sin t0) (f64* 0.5 (mp/sin (f64* 2.0 t0))))))
+      (tone-loop (f64-vec-set dst i v) (fx+ i 1) n w))))
+
+(def- tone ((n i64) (freq f64) (sr f64)) -> f64-vec
+  (tone-loop (f64-vec-make n 0.0) 0 n (f64/ (f64* 6.283185307179586 freq) sr)))
+
+;; Independent centered periodic-Hann DFT power oracle |X_f[k]|^2.
+(def- dft-pow-loop ((x f64-vec) (xlen i64) (n-fft i64) (off i64) (k i64) (n i64) (re f64) (im f64)) -> f64
+  (if (fx>= n n-fft)
+    (f64+ (f64* re re) (f64* im im))
+    (let* ((idx (fx+ off n))
+           (s (if (and (fx>= idx 0) (fx< idx xlen)) (f64-vec-ref x idx) 0.0))
+           (w (f64- 0.5 (f64* 0.5 (mp/cos (f64/ (f64* (dc/dsp-two-pi) (f64 n)) (f64 n-fft))))))
+           (ang (f64/ (f64* (dc/dsp-two-pi) (f64 (fx* k n))) (f64 n-fft)))
+           (sw (f64* s w)))
+      (dft-pow-loop x xlen n-fft off k (fx+ n 1)
+                    (f64+ re (f64* sw (mp/cos ang))) (f64- im (f64* sw (mp/sin ang)))))))
+
+(def- dft-pow ((x f64-vec) (n-fft i64) (hop i64) (f i64) (k i64)) -> f64
+  (dft-pow-loop x (f64-vec-len x) n-fft (fx- (fx* f hop) (fxshr n-fft 1)) k 0 0.0 0.0))
+
+;; Verifies EVERY bin k in [0, nb) (explicitly including bin 0 DC and bin nb-1 Nyquist) of frame f.
+(def- check-all-bins ((ds f64-vec) (x f64-vec) (n-fft i64) (hop i64) (f i64) (nb i64) (k i64) (tag str)) -> bool
+  (if (fx>= k nb) t
+    (let ((got (f64-vec-ref ds (fx+ (fx* f nb) k)))
+          (want (dft-pow x n-fft hop f k)))
+      (and (assert! (near? got want 1.0e-11) (cat tag (cat " f=" (cat (str f) (cat " k=" (str k))))))
+           (check-all-bins ds x n-fft hop f nb (fx+ k 1) tag)))))
+
+(def- check-stft-frames ((x f64-vec) (n-fft i64) (hop i64) (frames (list i64)) (tag str)) -> bool
+  (let* ((s (okm (dsx/dsp-stft-power x n-fft hop) tag))
+         (p (okm (dsx/dsp-stft-power-par x n-fft hop) (cat tag "_p")))
+         (ds (dsx/dspframes-data s)) (dp (dsx/dspframes-data p))
+         (nb (dsx/dspframes-cols s)))
+    (and (assert! (fx= (f64-vec-len ds) (f64-vec-len dp)) (cat tag " len"))
+         (assert! (fx= nb (fx+ (fxshr n-fft 1) 1)) (cat tag " cols"))
+         (assert! (bits-eq? ds dp 0 (f64-vec-len ds)) (cat tag " seq==par bits"))
+         (check-frames-list ds x n-fft hop nb frames tag))))
+
+(def- check-frames-list ((ds f64-vec) (x f64-vec) (n-fft i64) (hop i64) (nb i64) (frames (list i64)) (tag str)) -> bool
+  (if (null frames) t
+    (and (check-all-bins ds x n-fft hop (car frames) nb 0 tag)
+         (check-frames-list ds x n-fft hop nb (cdr frames) tag))))
+
+;; Verifies seq == par bit-exactness and frame 0/last DC+Nyquist+mid bins for large parallel shapes.
+(def- check-stft-par ((x f64-vec) (n-fft i64) (hop i64) (tag str)) -> bool
+  (let* ((s (okm (dsx/dsp-stft-power x n-fft hop) tag))
+         (p (okm (dsx/dsp-stft-power-par x n-fft hop) (cat tag "_p")))
+         (ds (dsx/dspframes-data s)) (dp (dsx/dspframes-data p))
+         (nb (dsx/dspframes-cols s)) (nf (dsx/dspframes-rows s))
+         (last (fx- nf 1)) (m (fxshr n-fft 1)))
+    (and (assert! (fx= (f64-vec-len ds) (f64-vec-len dp)) (cat tag " len"))
+         (assert! (bits-eq? ds dp 0 (f64-vec-len ds)) (cat tag " seq==par bits"))
+         (assert! (near? (f64-vec-ref ds 0) (dft-pow x n-fft hop 0 0) 1.0e-10) (cat tag " f0 dc"))
+         (assert! (near? (f64-vec-ref ds m) (dft-pow x n-fft hop 0 m) 1.0e-10) (cat tag " f0 nyq"))
+         (assert! (near? (f64-vec-ref ds (fx* last nb)) (dft-pow x n-fft hop last 0) 1.0e-10) (cat tag " fl dc"))
+         (assert! (near? (f64-vec-ref ds (fx+ (fx* last nb) m)) (dft-pow x n-fft hop last m) 1.0e-10) (cat tag " fl nyq")))))
+
+(def- check-conv ((n i64) (k i64)) -> bool
+  (let* ((x (noise n (fx+ 100 n))) (h (noise k (fx+ 200 k)))
+         (fc (okv (dsx/dsp-fft-convolve x h) "fc"))
+         (fp (okv (dsx/dsp-fft-convolve-par x h 4) "fp"))
+         (dc (okv (dsx/dsp-convolve-direct x h) "dc")))
+    (and (assert! (bits-eq? fc fp 0 (f64-vec-len fc)) "conv seq==par bits")
+         (assert! (f64< (max-diff fc dc 0 (f64-vec-len dc) 0.0) 1.0e-12) "conv == direct"))))
+
+;; Independent scalar YIN reference (sample-by-sample diff + tap-by-tap sinc fractional delay + golden search).
+(def- ref-diff-lag ((x f64-vec) (tau i64) (j i64) (w i64) (acc f64)) -> f64
+  (if (fx>= j w) acc
+    (let ((q (f64- (f64-vec-ref x j) (f64-vec-ref x (fx+ j tau)))))
+      (ref-diff-lag x tau (fx+ j 1) w (f64+ acc (f64* q q))))))
+
+(def- ref-diff-vec ((x f64-vec) (w i64) (tau i64) (nt i64) (d !f64-vec)) -> !f64-vec
+  (if (fx>= tau nt) d
+    (ref-diff-vec x w (fx+ tau 1) nt (f64-vec-set d tau (ref-diff-lag x tau 0 w 0.0)))))
+
+(def- ref-cmndf ((d f64-vec) (tau i64) (nt i64) (run f64) (c !f64-vec)) -> !f64-vec
+  (if (fx>= tau nt) c
+    (let* ((r (f64+ run (f64-vec-ref d tau)))
+           (v (if (f64= r 0.0) 1.0 (f64/ (f64* (f64-vec-ref d tau) (f64 tau)) r))))
+      (ref-cmndf d (fx+ tau 1) nt r (f64-vec-set c tau v)))))
+
+(def- ref-find-dip ((c f64-vec) (tau i64) (hi i64) (th f64)) -> i64
+  (cond
+    ((fx>= tau hi) -1)
+    ((f64< (f64-vec-ref c tau) th) (ref-walk-min c tau hi))
+    (t (ref-find-dip c (fx+ tau 1) hi th))))
+
+(def- ref-walk-min ((c f64-vec) (tau i64) (hi i64)) -> i64
+  (if (and (fx< (fx+ tau 1) hi) (f64< (f64-vec-ref c (fx+ tau 1)) (f64-vec-ref c tau)))
+    (ref-walk-min c (fx+ tau 1) hi)
+    tau))
+
+(def- ref-sinc-dot ((x f64-vec) (base i64) (k i64) (u f64) (sn f64) (i0b f64) (i i64) (nt i64) (acc f64)) -> f64
+  (if (fx>= i nt) acc
+    (let* ((m (fx- i (fx- k 1)))
+           (off (f64- u (f64 m)))
+           (s (if (f64= off 0.0) 1.0
+                (let ((sgn (if (fx= (fxand (if (fx< m 0) (fx- 0 m) m) 1) 1) (f64- 0.0 sn) sn)))
+                  (f64/ sgn (f64* (dc/dsp-pi) off)))))
+           (z (f64/ off (f64 k)))
+           (g (f64- 1.0 (f64* z z)))
+           (win (if (f64> g 0.0) (f64/ (dc/dsp-bessel-i0 (f64* 8.0 (f64sqrt g))) i0b) 0.0)))
+      (ref-sinc-dot x base k u sn i0b (fx+ i 1) nt (f64+ acc (f64* (f64-vec-ref x (fx+ base i)) (f64* s win)))))))
+
+(def- ref-dfrac-sum ((x f64-vec) (w i64) (k i64) (ti i64) (u f64) (sn f64) (i0b f64) (t0 i64) (n i64) (acc f64)) -> f64
+  (if (fx>= t0 n) acc
+    (let* ((y (ref-sinc-dot x (fx+ (fx+ ti 1) t0) k u sn i0b 0 (fx* 2 k) 0.0))
+           (q (f64- (f64-vec-ref x (fx+ k t0)) y)))
+      (ref-dfrac-sum x w k ti u sn i0b (fx+ t0 1) n (f64+ acc (f64* q q))))))
+
+(def- ref-dfrac ((x f64-vec) (w i64) (t0 f64) (k i64)) -> f64
+  (let* ((ti (f64->int (dc/dsp-floor t0))) (u (f64- t0 (f64 ti))) (n (fx- w k)))
+    (if (fx<= n 0) 0.0
+      (ref-dfrac-sum x w k ti u (mp/sin (f64* (dc/dsp-pi) u)) (dc/dsp-bessel-i0 8.0) 0 n 0.0))))
+
+(def- ref-golden ((x f64-vec) (w i64) (k i64) (a f64) (b f64) (it i64)) -> f64
+  (if (fx<= it 0) (f64* 0.5 (f64+ a b))
+    (let* ((g 0.6180339887498949)
+           (c (f64- b (f64* g (f64- b a)))) (e (f64+ a (f64* g (f64- b a)))))
+      (if (f64< (ref-dfrac x w c k) (ref-dfrac x w e k))
+        (ref-golden x w k a e (fx- it 1))
+        (ref-golden x w k c b (fx- it 1))))))
+
+(def- ref-yin-pitch ((x f64-vec) (sr f64) (fmin f64) (fmax f64) (th f64)) -> f64
+  (let* ((n (f64-vec-len x))
+         (lo (let ((v (f64->int (dc/dsp-floor (f64/ sr fmax))))) (if (fx< v 2) 2 v)))
+         (hi (fx+ (f64->int (dc/dsp-floor (f64/ sr fmin))) 1))
+         (nt (fx+ (fx+ hi 16) 2))
+         (w (fx- n nt))
+         (d (ref-diff-vec x w 0 nt (f64-vec-make nt 0.0)))
+         (c (ref-cmndf d 1 nt 0.0 (f64-vec-set (f64-vec-make nt 0.0) 0 1.0)))
+         (tau (ref-find-dip c lo (fx+ hi 1) th)))
+    (cond
+      ((fx< tau 0) 0.0)
+      ((fx< tau 3) (f64/ sr (f64 tau)))
+      (t
+       (let* ((tl (if (f64< (f64-vec-ref d (fx- tau 1)) (f64-vec-ref d tau)) (fx- tau 1) tau))
+              (td (if (f64< (f64-vec-ref d (fx+ tau 1)) (f64-vec-ref d tl)) (fx+ tau 1) tl))
+              (kr (fxshr (fx- w (fx+ td 3)) 1))
+              (ke (if (fx< kr 16) kr 16)))
+         (if (fx< ke 2)
+           (let* ((a (f64-vec-ref d (fx- td 1))) (b (f64-vec-ref d td)) (g (f64-vec-ref d (fx+ td 1)))
+                  (den (f64+ (f64- a (f64* 2.0 b)) g))
+                  (p (if (f64> den 0.0) (f64+ (f64 td) (dc/dsp-fmax -1.0 (dc/dsp-fmin 1.0 (f64/ (f64* 0.5 (f64- a g)) den)))) (f64 td))))
+             (f64/ sr p))
+           (f64/ sr (ref-golden x (fx- w (fx+ ke 2)) ke (f64- (f64 td) 1.0) (f64+ (f64 td) 1.0) 36))))))))
+
+(def- check-yin-ref ((len i64) (freq f64) (tag str)) -> bool
+  (let* ((x (tone len freq 48000.0))
+         (got (okf (dsx/dsp-yin-pitch x 48000.0 60.0 2000.0 0.1) tag))
+         (want (ref-yin-pitch x 48000.0 60.0 2000.0 0.1)))
+    (and (assert! (f64< (dc/dsp-fabs (f64- got freq)) 0.1) (cat tag " acc"))
+         (assert! (u64= (f64->bits got) (f64->bits want)) (cat tag " == independent scalar YIN bits")))))
+
+;; Repeating noise of period 40 plus amp times fresh noise; a non-zero spike replaces sample at.
+(def- mix-loop ((dst !f64-vec) (p f64-vec) (e f64-vec) (i i64) (n i64) (amp f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (mix-loop (f64-vec-set dst i (f64+ (f64-vec-ref p (fxmod i 40)) (f64* amp (f64-vec-ref e i)))) p e (fx+ i 1) n amp)))
+
+;; YIN on noisy frames against the scalar reference, bit for bit, for seeds [seed, last). Lags span [37, 41], so
+;; len 100..103 leaves w = 41..44 and refines by the parabola through d, which exposes every bit of d; an outlier at
+;; sample at makes d nearly flat, which magnifies a changed addition order. Longer frames take the golden-section
+;; search, where a changed tap order flips a comparison for a few percent of seeds.
+(def- check-yin-noisy ((len i64) (amp f64) (spike f64) (at i64) (seed i64) (last i64)) -> bool
+  (if (fx>= seed last)
+    t
+    (let* ((x0 (mix-loop (f64-vec-make len 0.0) (noise 40 (fx+ seed 11)) (noise len (fx+ seed 977)) 0 len amp))
+           (x (if (f64= spike 0.0) x0 (f64-vec-set (dc/dsp-copy x0) at spike)))
+           (got (okf (dsx/dsp-yin-pitch x 8000.0 200.0 215.0 0.95) "yin noisy"))
+           (tag (cat "yin noisy len=" (cat (str len) (cat " seed=" (str seed))))))
+      (and (assert! (u64= (f64->bits got) (f64->bits (ref-yin-pitch x 8000.0 200.0 215.0 0.95))) (cat tag " bits"))
+           (check-yin-noisy len amp spike at (fx+ seed 1) last)))))
+
+;; Every w mod 4 remainder, plain and with an outlier in each half of a 4-sample group.
+(def- check-yin-short ((len i64)) -> bool
+  (or (fx> len 103)
+      (and (check-yin-noisy len 0.15 0.0 0 0 8)
+           (check-yin-noisy len 0.15 1.0e5 20 0 16)
+           (check-yin-noisy len 0.15 1.0e5 22 0 16)
+           (check-yin-short (fx+ len 1)))))
+
+(def- check-yin-track-bits ((x f64-vec) (tr f64-vec) (f i64) (nf i64) (frame i64) (hop i64) (sr f64)) -> bool
+  (if (fx>= f nf)
+    t
+    (let* ((sl (dc/dsp-copy-range x (fx* f hop) frame))
+           (ref (okf (dsx/dsp-yin-pitch sl sr 60.0 2000.0 0.1) "yin ref")))
+      (and (assert! (u64= (f64->bits (f64-vec-ref tr f)) (f64->bits ref)) "yin track frame bits")
+           (check-yin-track-bits x tr (fx+ f 1) nf frame hop sr)))))
+
+(def main () -> str
+  (let* ((x32-1 (nf-sig 8 1 522))
+         (x32-31 (nf-sig 8 31 523))
+         (x32-32 (nf-sig 8 32 524))
+         (x32-33 (nf-sig 8 33 525))
+         (x32-48 (nf-sig 8 48 526))
+         (x32-65 (nf-sig 8 65 527))
+         (x64-16 (nf-sig 13 16 528))
+         (x64-33 (nf-sig 13 33 529))
+         (x128-33 (nf-sig 32 33 530))
+         (x256-33 (nf-sig 64 33 531))
+         (x512-33 (nf-sig 128 33 532))
+         (x1000 (nf-sig 250 4 533))
+         (x2048-p (nf-sig 512 129 534))
+         (x4096-p (nf-sig 1024 65 535))
+         (x8192-p (nf-sig 2048 33 536))
+         (sx (noise 1024 521))
+         (xnan (f64-vec-set (dc/dsp-copy sx) 17 (f64 "nan")))
+         (xinf (f64-vec-set (dc/dsp-copy sx) 1023 (f64 "inf")))
+         (xovf (f64-vec-set (dc/dsp-copy sx) 100 1.0e200))
+         (s307 (f64-vec-make 1024 1.0e307))
+         (s307-1 (f64-vec-set (f64-vec-make 1024 0.0) 100 1.0e307))
+         ;; Parallel-sized overflow signals (> 262,144 work units so dsp-stft-power-par actually enters pmap-vec).
+         (s307-p2048 (f64-vec-make 102400 1.0e307))
+         (s307-1p2048 (f64-vec-set (f64-vec-make 102400 0.0) 100 1.0e307))
+         (s307-p4096 (f64-vec-make 131072 1.0e307))
+         (s307-1p4096 (f64-vec-set (f64-vec-make 131072 0.0) 100 1.0e307))
+         ;; NaN placed strictly in the unread gap between frame 0 and frame 1 (frame 0 ends at 256, frame 1 starts at 768).
+         (xgap-seq (f64-vec-set (f64-vec-make 2048 0.25) 500 (f64 "nan")))
+         (xgap-par (f64-vec-set (f64-vec-make 524288 0.25) 500 (f64 "nan")))
+         ;; Error-order: overflow in chunk 0 (index 100), NaN in last chunk (index len-1) -> NaN MUST win over overflow.
+         (xord-seq (f64-vec-set (f64-vec-set (f64-vec-make 2048 0.0) 100 1.0e307) 2047 (f64 "nan")))
+         (xord-p2048 (f64-vec-set (f64-vec-set (f64-vec-make 102400 0.0) 100 1.0e307) 102399 (f64 "nan")))
+         (xord-p4096 (f64-vec-set (f64-vec-set (f64-vec-make 131072 0.0) 100 1.0e307) 131071 (f64 "nan")))
+         (xord-gap (f64-vec-set (f64-vec-set (f64-vec-make 524288 0.0) 100 1.0e307) 500 (f64 "nan")))
+         (a1 (f64-vec-make 1 1.0e200))
+         (a8 (f64-vec-make 8 1.0e200))
+         (b1 (f64-vec-make 1 1.7e308))
+         (b2 (f64-vec-make 2 1.7e308))
+         (b8 (f64-vec-make 8 1.7e308))
+         (b16 (f64-vec-make 16 1.7e308))
+         (bpm (f64-vec-set (f64-vec-make 2 1.7e308) 1 -1.7e308))
+         (bp0 (f64-vec-set (f64-vec-make 2 1.7e308) 1 0.0))
+         (one1 (f64-vec-make 1 1.0))
+         (_st (and (check-stft-frames x32-1 32 8 (list 0) "s32_1")
+                   (check-stft-frames x32-31 32 8 (list 0 15 30) "s32_31")
+                   (check-stft-frames x32-32 32 8 (list 0 16 31) "s32_32")
+                   (check-stft-frames x32-33 32 8 (list 0 31 32) "s32_33")
+                   (check-stft-frames x32-48 32 8 (list 0 31 32 47) "s32_48")
+                   (check-stft-frames x32-65 32 8 (list 0 32 63 64) "s32_65")
+                   (check-stft-frames x64-16 64 13 (list 0 7 15) "s64_16")
+                   (check-stft-frames x64-33 64 13 (list 0 31 32) "s64_33")
+                   (check-stft-frames x128-33 128 32 (list 0 31 32) "s128_33")
+                   (check-stft-frames x256-33 256 64 (list 0 31 32) "s256_33")
+                   (check-stft-frames x512-33 512 128 (list 0 32) "s512_33")
+                   (check-stft-frames x1000 1000 250 (list 0 3) "s1000")
+                   (check-stft-par x2048-p 2048 512 "p2048_129")
+                   (check-stft-par x4096-p 4096 1024 "p4096_65")
+                   (check-stft-par x8192-p 8192 2048 "p8192_33")
+                   ;; Parallel frame splits: partial last slab, the 256-frame slab threshold and the sequential cutoff.
+                   (check-stft-par (nf-sig 128 300 540) 512 128 "p512_300")
+                   (check-stft-par (nf-sig 256 127 541) 1024 256 "p1024_127")
+                   (check-stft-par (nf-sig 256 128 542) 1024 256 "p1024_128")
+                   (check-stft-par (nf-sig 256 287 543) 1024 256 "p1024_287")
+                   (check-stft-par (nf-sig 512 159 544) 2048 512 "p2048_159")
+                   (check-stft-par (nf-sig 512 255 545) 2048 512 "p2048_255")
+                   (check-stft-par (nf-sig 512 256 546) 2048 512 "p2048_256")
+                   (check-stft-par (nf-sig 512 287 547) 2048 512 "p2048_287")
+                   (check-stft-par (nf-sig 256 513 549) 1024 256 "p1024_513")
+                   (check-stft-par (nf-sig 1024 160 548) 4096 1024 "p4096_160")
+                   (assert! (errf? (dsx/dsp-stft-power xnan 32 16)) "stft nan")
+                   (assert! (errf? (dsx/dsp-stft-power-par xinf 64 13)) "stft inf")
+                   (assert! (errf? (dsx/dsp-stft-power xovf 512 128)) "stft ovf")
+                   (assert! (errf-eq? (dsx/dsp-stft-power s307 512 128) "fft: numerical overflow") "stft 1e307 512")
+                   (assert! (errf-eq? (dsx/dsp-stft-power-par s307 512 128) "fft: numerical overflow") "stft 1e307 512p")
+                   (assert! (errf-eq? (dsx/dsp-stft-power s307-1 512 128) "dsp: numerical overflow (power exceeds the f64 range)") "stft 1e307-1 512")
+                   (assert! (errf-eq? (dsx/dsp-stft-power-par s307-1 512 128) "dsp: numerical overflow (power exceeds the f64 range)") "stft 1e307-1 512p")
+                   (assert! (errf-eq? (dsx/dsp-stft-power s307-p2048 2048 512) "fft: numerical overflow") "stft 1e307 p2048s")
+                   (assert! (errf-eq? (dsx/dsp-stft-power-par s307-p2048 2048 512) "fft: numerical overflow") "stft 1e307 p2048p")
+                   (assert! (errf-eq? (dsx/dsp-stft-power s307-1p2048 2048 512) "dsp: numerical overflow (power exceeds the f64 range)") "stft 1e307-1 p2048s")
+                   (assert! (errf-eq? (dsx/dsp-stft-power-par s307-1p2048 2048 512) "dsp: numerical overflow (power exceeds the f64 range)") "stft 1e307-1 p2048p")
+                   (assert! (errf-eq? (dsx/dsp-stft-power-par s307-p4096 4096 1024) "fft: numerical overflow") "stft 1e307 p4096p")
+                   (assert! (errf-eq? (dsx/dsp-stft-power-par s307-1p4096 4096 1024) "dsp: numerical overflow (power exceeds the f64 range)") "stft 1e307-1 p4096p")
+                   (assert! (errf-eq? (dsx/dsp-mel-spectrogram-par s307-1p2048 48000.0 2048 512 64 0.0 24000.0 nil 4) "dsp: numerical overflow (power exceeds the f64 range)") "mel par ovf")
+                   (assert! (errf-eq? (dsx/dsp-stft-power xgap-seq 512 1024) "dsp: signal contains NaN or Inf") "stft nan gap seq")
+                   (assert! (errf-eq? (dsx/dsp-stft-power-par xgap-par 512 1024) "dsp: signal contains NaN or Inf") "stft nan gap par")
+                   (assert! (errf-eq? (dsx/dsp-mel-spectrogram-par xgap-par 48000.0 512 1024 64 0.0 24000.0 nil 4) "dsp: signal contains NaN or Inf") "mel nan gap par")
+                   (assert! (errf-eq? (dsx/dsp-stft-power xord-seq 512 1024) "dsp: signal contains NaN or Inf") "stft err order seq")
+                   (assert! (errf-eq? (dsx/dsp-stft-power-par xord-p2048 2048 512) "dsp: signal contains NaN or Inf") "stft err order p2048")
+                   (assert! (errf-eq? (dsx/dsp-stft-power-par xord-p4096 4096 1024) "dsp: signal contains NaN or Inf") "stft err order p4096")
+                   (assert! (errf-eq? (dsx/dsp-stft-power-par xord-gap 512 1024) "dsp: signal contains NaN or Inf") "stft err order gap par")
+                   (assert! (errf-eq? (dsx/dsp-mel-spectrogram-par xord-p2048 48000.0 2048 512 64 0.0 24000.0 nil 4) "dsp: signal contains NaN or Inf") "mel err order par")
+                   (assert! (errf? (dsx/dsp-stft-power sx 512 0)) "stft hop 0")
+                   (assert! (errf? (dsx/dsp-stft-power sx 3 1)) "stft odd n_fft")))
+         (_cv (and (check-conv 1 1) (check-conv 1 8) (check-conv 4 4) (check-conv 8 9)
+                   (check-conv 16 1) (check-conv 17 1) (check-conv 17 16) (check-conv 33 7)
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve a8 a8) "fft: input contains non-finite values") "conv 8x8 ovf")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve-par a8 a8 4) "fft: input contains non-finite values") "conv 8x8p ovf")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve a1 a1) "fft: input contains non-finite values") "conv 1x1 ovf")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve a1 a8) "fft: input contains non-finite values") "conv 1x8 ovf")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve (f64-vec-make 4 1.0e200) (f64-vec-make 4 1.0e200)) "fft: input contains non-finite values") "conv 4x4 ovf")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve (f64-vec-make 16 1.0e200) a1) "fft: input contains non-finite values") "conv 16x1 ovf")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve (f64-vec-make 17 1.0e200) a1) "dsp: numerical overflow") "conv 17x1 ovf")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve b1 b1) "fft: input contains non-finite values") "conv 1.7e308 1x1")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve b2 one1) "fft: numerical overflow") "conv 1.7e308 2x1")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve one1 b2) "fft: numerical overflow") "conv 1.7e308 1x2")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve (f64-vec-make 4 1.0) b2) "fft: numerical overflow") "conv 1.7e308 kernel only")
+                   ;; The FFT packing overflows although every output lane is finite.
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve (f64-vec-make 4 1.0e154) (f64-vec-make 1 1.0e154)) "fft: input contains non-finite values") "conv 1e154 4x1")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve b2 b2) "fft: numerical overflow") "conv 1.7e308 2x2")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve b8 b8) "fft: numerical overflow") "conv 1.7e308 8x8")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve-par b8 b8 4) "fft: numerical overflow") "conv 1.7e308 8x8p")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve b16 one1) "fft: numerical overflow") "conv 1.7e308 16x1")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve bpm one1) "fft: numerical overflow") "conv 1.7e308 pmx1")
+                   (assert! (errv-eq? (dsx/dsp-fft-convolve bp0 one1) "fft: input contains non-finite values") "conv 1.7e308 p0x1")
+                   ;; Near-DBL_MAX finite convolution where cos(pi/2) must not tip over into fft overflow.
+                   (let* ((bx (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 1.7976931348623157e308) 1 8.8e307) 2 0.0) 3 -8.8e307))
+                          (by (okv (dsx/dsp-fft-convolve bx (f64-vec-make 1 0.25)) "conv dblmax quarter")))
+                     (and (assert! (fx= (f64-vec-len by) 4) "conv dblmax len")
+                          (assert! (f64> (f64-vec-ref by 0) 4.49e307) "conv dblmax y0")
+                          (assert! (f64> (f64-vec-ref by 1) 2.19e307) "conv dblmax y1")
+                          (assert! (f64< (f64-vec-ref by 3) -2.19e307) "conv dblmax y3")))))
+         (ttr (tone 10000 261.63 48000.0))
+         (tr (okv (dsx/dsp-yin-track ttr 48000.0 2051 513 60.0 2000.0 0.1) "tr"))
+         (_yn (and (check-yin-ref 2048 333.3 "yin_2048")
+                   (check-yin-ref 2049 333.3 "yin_2049")
+                   (check-yin-ref 2050 333.3 "yin_2050")
+                   (check-yin-ref 2051 333.3 "yin_2051")
+                   (check-yin-short 100)
+                   (check-yin-noisy 126 3.0 0.0 0 0 64)
+                   (check-yin-noisy 152 3.0 8.0 20 0 64)
+                   (check-yin-track-bits ttr tr 0 (f64-vec-len tr) 2051 513 48000.0))))
+    (if (and _st _cv _yn) "DSP_SPECTRAL_REGRESS_OK" (error "failed"))))

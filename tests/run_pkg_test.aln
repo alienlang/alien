@@ -6630,7 +6630,10 @@
         "DSP_SHA256=624793b451a413eb0f39a17654e22440c3d658f41db111dcae4053acc62f67ff ALL_TESTS_PASSED")
       (ra run-modes "dsp_hostile regressions + sweep + 52,000 mutated calls (0 raises, finite Ok) --strict-types --caps io,try"
         "tests/stdlib/media/dsp_hostile_test.aln" ("--strict-types" "--caps" "io,try") "DSP_HOSTILE_OK" (o2 o2gc))
-      (rat run-dsp-a64 "tests/stdlib/media/dsp_hostile_test.aln" "io,try" "smoke" "DSP_HOSTILE_OK") (ra run-dsp-oracle)))
+      (rat run-dsp-a64 "tests/stdlib/media/dsp_hostile_test.aln" "io,try" "smoke" "DSP_HOSTILE_OK")
+      (ra run-modes "dsp_spectral_regress (all-bin DFT oracle, seq==par, tiny-conv/1e307 errs, YIN independent ref)"
+        "tests/stdlib/media/dsp_spectral_regress_test.aln" strict "DSP_SPECTRAL_REGRESS_OK" all)
+      (ra run-dsp-oracle)))
     ;; Section html5: zero-caps compiles, conformance (native/AArch64/Wasm32 compact), u64 entity diff on Wasm32,
     ;; hot-kernel -O2 --fail-on-opt-fallback gates, hostile + 60k fuzz, adversarial/R72/linear-fuel regressions,
     ;; css_selector_parse_w8m parity (native/AArch64/Wasm32), and bench/html5 C baseline under ASan/LSan/UBSan.
