@@ -174,6 +174,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The iOS reconciler host now implements its existing C ABI in [Typed Alien-S](alien-s.md). The verified host calls the
   same UIKit callbacks; reload and gesture recording stay in a separate object omitted from release links.
 - Explicit module exports expose `def-` and `defun-local` at XAO and interface boundaries without changing whole-program roots or binary bytes. Provider signature edits invalidate cached callers, old scanner caches rescan, and exported constrained generics retain their templates.
+- A durable HTAP table (`dw-htap-durable-start`, `mvc-dw-durable-start`) could keep the rows of an old history on disk when its database had been restored and had reached the same
+  transaction number again. A flush and `dw-verify-table!` didn't notice it. The start now always writes the table, which costs one more table version each time.
 - Typed Alien-S freestanding leaves gain over-aligned stack buffers, slot addresses, borrowed pointers and pointer tables, C functions
   and callbacks (`--allow-extern-c`) on x86-64, AArch64 and Wasm32, all covered by `--verify-ir`
   ([rules](alien-s.md)). A new suite runs each pair of module forms in one program on x86-64 and QEMU AArch64.

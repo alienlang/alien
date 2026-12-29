@@ -1,0 +1,102 @@
+;;; tests/dw/dw_htap_restart_test.aln -- A durable HTAP table after its database was restored or only started again.
+;;; A restored database counts its transactions on from an earlier number, so it can reach the number in the manifest with other rows.
+;;; Every check reads the files with dw-open-table, as another process does. The actor answers from memory and is right anyway.
+;;;   build/alien --lib-dir lib --lib-dir tests/dw --strict-types -O2 --file tests/dw/dw_htap_restart_test.aln --run main
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as disk)
+(import db.pitr :as p)
+(import dw.schema :as sc)
+(import dw.format :as f)
+(import dw.storage :as ds)
+(import dw.aql :as aql)
+(import dw.db_cdc_actor :as cdc)
+(import dw_test_helpers :as th)
+
+(def- chk ((name str) (ok bool)) -> bool !io (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
+(def- (db-ok a) ((r (res/Result a dbt/DbErr))) -> a (match r ((res/Ok v) v) ((res/Err e) (error (dbt/db-err-msg e)))))
+(def- (why a) ((r (res/Result a sc/DwErr))) -> str (match r ((res/Ok _) "") ((res/Err e) (sc/dw-err-msg e))))
+(def- sh-ok ((argv (list str))) -> bool !exec (or (fx= (at (sys-exec argv "") 0) 0) (error (cat "failed: " (car argv)))))
+
+;; Commit f on d, or raise.
+(def- commit-with ((d disk/DiskDb) (f (fn (st/DbTxn) (res/Result st/DbTxn dbt/DbErr)))) -> disk/DiskDb (!fs !try)
+  (match (disk/disk-db-exec-txn-checked d
+           (lambda ((x st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+             (match (f x) ((res/Ok y) (res/Ok (cons y t))) ((res/Err e) (res/Err e)))))
+    ((disk/DiskTxnOk d2 _) d2)
+    ((disk/DiskTxnErr _ e) (error (dbt/db-err-msg e)))))
+
+;; Rows i to n with v, one commit for each.
+(def- puts ((d disk/DiskDb) (i i64) (n i64) (v i64)) -> disk/DiskDb (!fs !try)
+  (if (fx> i n) d
+    (puts (commit-with d (lambda ((x st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-put x 1 (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt v)))))) (fx+ i 1) n v)))
+
+(def- create ((dir str)) -> disk/DiskDb (!fs !fs-ro !try)
+  (commit-with (db-ok (disk/disk-db-create dir "0123456789abcdef" (disk/DurableTier2Sync) 0 0))
+    (lambda ((x st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+      (st/db-txn-create-table x (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "")) nil 'full)))))
+(def- open-db ((dir str)) -> disk/DiskDb (!fs !fs-ro !try) (db-ok (disk/disk-db-open-mode dir 0 0 (disk/DurableTier2Sync))))
+(def- lsn ((d disk/DiskDb)) -> i64 (st/dbsnap-lsn (disk/diskdb-snap d)))
+(def- tx-of ((d disk/DiskDb)) -> i64 (st/dbsnap-tx-id (disk/diskdb-snap d)))
+
+;; Count and sum of v in the files, and the version of the table.
+(def- on-disk ((w str)) -> str (!io !fs !fs-ro !try)
+  (let ((tbl (th/ok-or-err (ds/dw-open-table (cat w "/wh/t") (f/LOCK-MODE-M2)))))
+    (th/rows-str (aql/dwaqlresult-rows (th/ok-or-err (aql/dw-aql-query (sc/dw-default-config) (put (map) "t" tbl) "(query :from t :select ((count *) (sum v)))"))) "")))
+(def- version ((w str)) -> i64 (!fs !fs-ro !try) (f/dwmanifest-version (th/ok-or-err (ds/dw-open-head-manifest (cat w "/wh/t") (f/LOCK-MODE-M2)))))
+
+;; Start the actor for d, stop it, and return "" or why the start was refused.
+(def- start ((w str) (d disk/DiskDb) (inc i64)) -> str (!io !fs !fs-ro !try !actors)
+  (let ((r (cdc/dw-htap-durable-start (cat w "/wh") "t" (disk/diskdb-snap d) 1 7 inc 1)))
+    (match r ((res/Ok a) (progn (cdc/dw-htap-durable-stop a) "")) (_ (why r)))))
+
+;; The old history: ten rows with v = 1 in the table on disk, a backup after row 3 and a copy of the directory after row 6.
+(def- old-history ((w str)) -> disk/DiskDb (!io !fs !fs-ro !try !actors !exec)
+  (let* ((_w (sys-mkdir (cat w "/wh"))) (d (puts (create (cat w "/a")) 1 3 1)) (_b (db-ok (p/pitr-backup-online d (cat w "/bk") 100)))
+         (d2 (puts d 4 6 1)) (_c (sh-ok (list "cp" "-r" (cat w "/a") (cat w "/copy")))) (d3 (puts d2 7 10 1))
+         (_a (db-ok (p/pitr-archive-disk-wal d3 (cat w "/ar") 1 (lsn d) 200))) (_s (start w d3 1)))
+    d3))
+
+;; n is an earlier state of the same database. It writes other rows up to the same number, and the table must follow at the next start.
+(def- same-number ((w str) (what str) (o disk/DiskDb) (n disk/DiskDb)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((old (on-disk w)) (behind (start w n 1)) (kept (on-disk w)) (n2 (puts n 7 10 100)) (same (fx= (tx-of o) (tx-of n2))) (r (start w n2 1)) (now (on-disk w)) (v (version w))
+         (r2 (start w n2 1)) (again (on-disk w)))
+    (all-ok (list
+      (chk (cat what ": the numbers are equal") same)
+      (chk (cat what ": a database behind the table is refused and changes nothing") (and (fx>= (string-find behind "is behind" 0) 0) (equal kept old)))
+      (chk (cat what ": the files have the rows of the new history") (and (equal r "") (equal now "[10,406]")))
+      (chk (cat what ": the same after one more start") (and (equal r2 "") (equal again now)))
+      (chk (cat what ": the table verifies") (res/ok-p (ds/dw-verify-table! (cat w "/wh/t"))))
+      (chk (cat what ": another incarnation is refused and changes nothing") (and (not (equal (start w n2 2) "")) (equal (on-disk w) now)))
+      (chk (cat what ": one more commit") (and (equal (start w (puts n2 11 11 100) 1) "") (equal (on-disk w) "[11,506]") (fx> (version w) v)))))))
+(def- all-ok ((oks (list bool))) -> bool (or (null oks) (and (car oks) (all-ok (cdr oks)))))
+
+(def- restored ((w str)) -> bool (!io !fs !fs-ro !try !actors !exec)
+  (let ((o (old-history w))) (same-number w "restore with db.pitr" o (db-ok (p/pitr-restore-to-dir (cat w "/bk") (cat w "/ar") (p/PitrTargetLsn 7) (cat w "/n") (disk/DurableTier2Sync))))))
+(def- copied ((w str)) -> bool (!io !fs !fs-ro !try !actors !exec) (let ((o (old-history w))) (same-number w "file copy" o (open-db (cat w "/copy")))))
+
+;; An ordinary start keeps the rows. A start that can't write is refused, and the files stay readable; the next one repairs them.
+;; Only writers need the lock file, so a directory in its place makes the write fail, also for root.
+(def- ordinary ((w str)) -> bool (!io !fs !fs-ro !try !actors !exec)
+  (let* ((d (old-history w)) (old (on-disk w)) (r (start w d 1)) (kept (on-disk w)) (n (puts (open-db (cat w "/copy")) 7 10 100)) (lock (cat w "/wh/t/.commit.flock")) (_m (sys-rename lock (cat w "/lock"))) (_d (sys-mkdir lock)) (bad (start w n 1)) (after (on-disk w))
+         (_u (sys-rename lock (cat w "/dir"))) (_v (sys-rename (cat w "/lock") lock)) (r2 (start w n 1)))
+    (all-ok (list
+      (chk "ordinary start: the same rows" (and (equal r "") (equal old "[10,10]") (equal kept old)))
+      (chk "a start that can't write is refused and leaves the old table" (and (not (equal bad "")) (equal after old)))
+      (chk "the next start repairs it" (and (equal r2 "") (equal (on-disk w) "[10,406]")))))))
+
+;; The text before the first line feed.
+(def- first-line ((t1 str)) -> str (let ((i (string-find t1 "\n" 0))) (if (fx< i 0) t1 (sub t1 0 i))))
+
+;; Run one case in its own directory. A raised error is a failure of this case only.
+(def- (in-dir !e) ((name str) (f (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
+  (let* ((r (sys-exec (list "mktemp" "-d" "-t" "dw-htap-restart-XXXXXX") "")) (w (first-line (at r 1))))
+    (if (or (not (fx= (at r 0) 0)) (equal w "")) (chk (cat name ": scratch directory") nil)
+      (let* ((tr (xa-try (lambda () (funcall f w)))) (_rm (sys-exec (list "rm" "-rf" "--" w) "")))
+        (if (eq (at tr 0) 'ok) (at tr 1) (chk (cat name " raised: " (str (at tr 1))) nil))))))
+
+(def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((a (in-dir "restored" restored)) (b (in-dir "copied" copied)) (c (in-dir "ordinary" ordinary)))
+    (if (and a b c) (progn (print "DW_HTAP_RESTART_OK ALL_TESTS_PASSED") 0) (progn (print "DW_HTAP_RESTART FAILED") 1))))
