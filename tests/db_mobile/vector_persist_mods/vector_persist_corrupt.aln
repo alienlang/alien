@@ -3,8 +3,31 @@
 (module vector_persist_mods.vector_persist_corrupt
   (import db_mobile.vector :as vc)
   (import db_mobile.vector_seg :as vs)
-  (import vector_persist_mods.vector_persist_shared :only (check-ok cases-pass-p dataset with-crc patch-re-crc patch-u32-re-crc both-decode-p bad-snapshot-p random-vector hits-bit-eq-p hits-has-pk-p reopen))
+  (import vector_persist_mods.vector_persist_shared :only (check-ok cases-pass-p err-code dataset with-crc patch-re-crc patch-u32-re-crc both-decode-p bad-snapshot-p random-vector hits-bit-eq-p hits-has-pk-p reopen single-l2))
   (export g3-adversarial-corruption g4-recall-and-reopen-parity)
+
+  ;; Reject malformed header peeks (nlive > n, empty max_level != -1, empty total_upper != 0) beside valid controls.
+  (def- bad-header-peeks-p ((raw str)) -> bool
+    (check-ok ((emp (vs/admv-index-new 1 1 (vc/MetricL2) 4 4 16)))
+      (let ((eraw (vs/admv-encode emp)))
+        (and (fx= (err-code (vs/admv-peek-header raw)) 0)
+             (fx= (err-code (vs/admv-peek-header eraw)) 0)
+             (fx= (err-code (vs/admv-peek-header (patch-u32-re-crc raw 44 25))) 6)
+             (fx= (err-code (vs/admv-peek-header (patch-u32-re-crc eraw 32 0))) 6)
+             (fx= (err-code (vs/admv-peek-header (patch-u32-re-crc eraw 72 1))) 6)
+             (fx= (err-code (vs/admv-decode eraw)) 0)
+             (fx= (err-code (vs/admv-decode (with-crc (cat (sub eraw 0 (fx- (len eraw) 4)) (bytes-byte 0))))) 6)
+             (fx= (err-code (vs/admv-decode (patch-u32-re-crc eraw 84 1))) 6)))))
+
+  ;; Reject trailing unused tombstone bit (both eager and view) and nonzero PK trailing pad beside valid 1-row controls.
+  ;; Patch n_live to 0 on trail-tomb so only the unused-bit guard rejects it (otherwise popcount 1 mismatches n_live 1).
+  (def- single-row-trail-and-pad-p () -> bool
+    (check-ok ((one (single-l2 1 1 7 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 1 1))))
+      (let* ((raw (vs/admv-encode one)) (toff (bytes-u32-at raw 60))
+             (trail-tomb (patch-u32-re-crc (patch-re-crc raw toff (bytes-byte 128)) 44 0))
+             (pk-pad (patch-re-crc raw (fx- toff 1) (bytes-byte 1))))
+        (and (both-decode-p raw 0) (bad-snapshot-p trail-tomb)
+             (fx= (err-code (vs/admv-decode pk-pad)) 6)))))
 
   ;; Group 3: Adversarial corruption suite: every malformed snapshot MUST fail closed with VecBadSegment (code 6).
   (def g3-adversarial-corruption () -> bool
@@ -32,7 +55,9 @@
                        (cons 80 2147483648) (cons 80 2143289344) (cons 80 1073741824)
                        (cons (fx+ poff (fx+ (fx* 24 24) 8)) 1)) ; corrupt sorted PK ordinal
                  (lambda ((row (pair i64 i64))) (bad-snapshot-p (patch-u32-re-crc raw (car row) (cdr row)))))
-               (bad-snapshot-p (patch-re-crc raw toff (bytes-byte 1))))))))
+               (bad-snapshot-p (patch-re-crc raw toff (bytes-byte 1)))
+               (bad-header-peeks-p raw)
+               (single-row-trail-and-pad-p))))))
 
   ;; Count how many PKs in `ann` appear in exact top-k `truth` (tail-rec).
   (def- count-overlap ((ann (list vc/VecHit)) (truth (list vc/VecHit)) (acc i64)) -> i64

@@ -6,6 +6,7 @@
   (import db.vector :as dv)
   (import db_mobile.vector :as vc)
   (import db_mobile.vector_seg :as vs)
+  (import db_mobile.vector_seg_view :as vsv)
   (import vector_persist_mods.vector_persist_shared :only (check-ok cases-pass-p err-code single-l2 patch-u32-re-crc fill-pks))
   (export g6-wave-a-audit-regressions)
 
@@ -75,6 +76,35 @@
                       (hdr (vs/admv-peek-header raw)))
              (and (fx= (vs/admvheader-tid hdr) 4294967295) (fx= (vs/admvheader-col-id hdr) 4294967295))))))
 
+  ;; Check build duplicate-PK refusal, prebuilt shard guards, and mapped-shard no-op in vec-rebuild-shards.
+  (def- prebuilt-shard-guards-p () -> bool
+    (let* ((a (f32-vec-set (f32-vec-make 4 0.0) 0 1.0))
+           (h1 (dv/hnsw-build-batch (dv/VecDistL2) 4 16 100 (vec a)))
+           (h-ip (dv/hnsw-build-batch (dv/VecDistIP) 4 16 100 (vec a)))
+           (sh1 (vc/vec-shard-make 1 h1 (vec 10) (map) 1))
+           (sh2 (vc/vec-shard-make 2 h1 (vec 20) (map) 1))
+           (sh-dup-id (vc/vec-shard-make 1 h1 (vec 20) (map) 1))
+           (sh-sid0 (vc/vec-shard-make 0 h1 (vec 10) (map) 1))
+           (sh-ip (vc/vec-shard-make 1 h-ip (vec 10) (map) 1))
+           (sh-bad-live (vc/vec-shard-make 1 h1 (vec 10) (map) 0))
+           (rows2 (vec (vec 1.0 0.0 0.0 0.0) (vec 0.0 1.0 0.0 0.0)))
+           (toks2 (vec (vc/make-vectoken 1 1) (vc/make-vectoken 2 2))))
+      (and (fx= (err-code (vs/admv-index-build 1 1 (vc/MetricL2) 4 4 16 (vec 10 20) rows2 toks2)) 0)
+           (fx= (err-code (vs/admv-index-build 1 1 (vc/MetricL2) 4 4 16 (vec 10 10) rows2 toks2)) 1)
+           (fx= (err-code (vc/vec-sidecar-from-shards (vc/MetricL2) 4 1048576 (list sh1 sh2) (map))) 0)
+           (cases-pass-p (list (list sh-sid0) (list sh1 sh-dup-id) (list sh-ip) (list sh-bad-live))
+             (lambda ((shs (list vc/VecShard)))
+               (fx= (err-code (vc/vec-sidecar-from-shards (vc/MetricL2) 4 1048576 shs (map))) 6)))
+           (check-ok ((one (single-l2 1 1 10 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 1 1))))
+             (match (vsv/admh-open-view-ext (ext-bytes-from-str (vs/admv-encode one)) nil t "")
+               ((res/Err _) nil)
+               ((res/Ok vw)
+                (check-ok ((ms (vc/vec-sidecar-from-mapped-view vw 1048576)))
+                  (let ((dirty (vc/vec-delete ms 10)))
+                    (and (vc/vec-sidecar-has-mapped-p (vc/vec-rebuild-shards dirty))
+                         (check-ok ((pr (vc/vec-rebuild-shards-checked dirty nil)))
+                           (not (vc/vec-sidecar-has-mapped-p (car pr)))))))))))))
+
   ;; Group 6: ID bounds, dead-delta compaction, empty PRNG state and invalid shard recovery.
   (def g6-wave-a-audit-regressions () -> bool
     (let ((big-id 4294967297) (metric (vc/MetricL2)))
@@ -86,6 +116,7 @@
                   (check-ok ((rx (vs/admv-decode (patch-u32-re-crc (vs/admv-encode empty) 68 12345)))
                              (hdr (vs/admv-peek-header (vs/admv-encode rx))))
                     (fx= (vs/admvheader-prng-state hdr) 12345))))
-           (rejects-invalid-shards-p) (shard-id-boundaries-p big-id))))
+           (rejects-invalid-shards-p) (shard-id-boundaries-p big-id)
+           (prebuilt-shard-guards-p))))
 
 )
