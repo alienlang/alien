@@ -1,0 +1,847 @@
+;;; Pure, zero-GC W3C Subresource Integrity (SRI) strict wire validator,
+;;; streaming hash-metadata scanner, strongest-algorithm selector, and
+;;; canonical emitter (`--caps none --strict-types --fail-on-opt-fallback`,
+;;; zero imports, direct self tail-recursion only with zero mutual recursion,
+;;; Wasm32 `--wasm-compact --wasm-no-tail-call` safe). Arithmetic is fixnum-only
+;;; bounded arithmetic with one deliberate exception: `get-i64` range-checks raw
+;;; 64-bit metadata slots via unboxed `u64+`/`u64<`/`u64->i64` so foreign wide
+;;; integers (`INT64_MAX`, `INT64_MIN`, `2^60`, `-2^60 - 1`) never allocate a box.
+;;;
+;;; Grammar (W3C SRI section 3.1 + RFC 4648 sections 3.5 & 4 strict profile):
+;;;   hash-metadata   = *WSP [ hash-expression *( 1*WSP hash-expression ) *WSP ]
+;;;   hash-expression = hash-algo "-" base64-value [ "?" options ]
+;;;   WSP             = HT (0x09) / LF (0x0A) / FF (0x0C) / CR (0x0D) / SP (0x20)
+;;;   hash-algo       = "sha256" / "sha384" / "sha512" (ASCII case-insensitive)
+;;;                     or ALPHA *( ALPHA / DIGIT ) when FLAG-ALLOW-UNKNOWN-ALG
+;;;   base64-value    = 1*( ALPHA / DIGIT / "+" / "/" ) [ "=" / "==" ],
+;;;                     non-empty, length mod 4 = 0, "=" only at end
+;;;   options         = 1*( %x21-3E / %x40-7E ) (VCHAR except "?") when FLAG-ALLOW-OPTIONS
+;;;
+;;; Rules of this strict checked-wire profile vs W3C SRI / HTTP headers:
+;;; - Whitespace (`WSP` vs HTTP `OWS`): Leading, trailing, and inter-item HTML/Infra
+;;;   ASCII whitespace (HT, LF, FF, CR, SP) is always accepted; VT (0x0B), other
+;;;   CTLs, DEL (0x7F), and bytes >= 0x80 fail `-4`. Callers validating HTTP fields
+;;;   restricted to RFC 9110 `OWS` (SP / HTAB only) must reject LF, FF, and CR first.
+;;; - Algorithm tokens: The first `-` splits `hash-algo` and `base64-value` (so
+;;;   `sha512-256-...` matches known `sha512` and fails `-8` at the second `-`).
+;;;   Known `sha256`/`sha384`/`sha512` always enforce their exact digest length and
+;;;   `=` pad count (`-10`), even under `FLAG-ALLOW-UNKNOWN-ALG`. W3C SRI section 3.1
+;;;   defines only the three fixed names `sha256`, `sha384`, and `sha512` (agility is
+;;;   in section 3.2.1); extension names under `FLAG-ALLOW-UNKNOWN-ALG` require
+;;;   `ALPHA *( ALPHA / DIGIT )` (`_`, `.`, or digits at byte 0 fail `-6`).
+;;; - Base64 & padding bits: Only standard RFC 4648 section 4 Base64 (`A-Z`, `a-z`,
+;;;   `0-9`, `+`, `/`) with mandatory `=` padding (`len mod 4 = 0`, at most two `=`)
+;;;   is accepted; CSP Level 3 Base64url (`-`, `_`) and unpadded digests fail `-8`.
+;;;   Without `FLAG-ALLOW-NONCANON-B64`, RFC 4648 section 3.5 unused low bits before
+;;;   `=` must be zero: `sha256` (32 bytes = 44 chars, 1 `=`) requires low 2 bits of
+;;;   digest char 42 = 0 (mask `0x03`, canonical `0x3C`); `sha384` (48 bytes = 64
+;;;   chars, 0 `=`) has no unused bits; `sha512` (64 bytes = 88 chars, 2 `=`) requires
+;;;   low 4 bits of digest char 85 = 0 (mask `0x0F`, canonical `0x30`); any 1-pad or
+;;;   2-pad unknown-alg digest enforces the same 2-bit / 4-bit zero rule (`-9`).
+;;; - Options (`?opt`): Rejected with `-11` at `?` unless `FLAG-ALLOW-OPTIONS` is set.
+;;;   When enabled, options require at least one VCHAR and forbid `?` (`-12` on empty
+;;;   options before WSP/EOF or on a second `?`, stricter than W3C SRI `*VCHAR`).
+;;; - Duplicate & same-algorithm digests: Permitted per W3C SRI section 3.3 agility
+;;;   and never deduplicated. `item-count`, `known-count`, and `unknown-count` count
+;;;   every item. `sri-validate-into` records the first (leftmost) item of the
+;;;   strictly highest known rank (`1..3`) in slots `[3..9]` (if all items are unknown,
+;;;   slots `[3..9]` stay `0, -1, 0, -1, 0, -1, 0`). `sri-next-item-into` populates
+;;;   slots `[3..9]` for each yielded item (including `alg = 0` for unknown algorithms)
+;;;   and yields `rc = 0, item-count = 0` at EOF/trailing-WSP even without
+;;;   `FLAG-ALLOW-EMPTY-LIST`.
+;;;
+;;; Caller security contract:
+;;;   Validation (`rc = 0`) is NOT an integrity check by itself: an empty/WSP input
+;;;   with `FLAG-ALLOW-EMPTY-LIST` (`8`) or an input with only unknown algorithms under
+;;;   `FLAG-ALLOW-UNKNOWN-ALG` (`1`) validates with `known-count = 0` (`strongest-alg = 0`),
+;;;   so callers enforcing SRI MUST require `known-count > 0`. Conversely, an error MUST
+;;;   NOT be read as "no integrity check": e.g. `md5-AAAA sha256-<good>` returns `-7`
+;;;   here without `FLAG-ALLOW-UNKNOWN-ALG`, whereas a browser skips the unknown/weak
+;;;   first item and enforces `sha256-<good>`. Under W3C SRI section 3.3, ANY item of
+;;;   the strongest algorithm may match; `sri-validate-into` metadata slots `[4..9]`
+;;;   report ONLY the first, so callers MUST iterate with `sri-next-item-into` to check
+;;;   all strongest-algorithm digests. Finally, canonical output preserving unknown
+;;;   items or an empty list (`0` bytes) requires passing the corresponding flag
+;;;   (`FLAG-ALLOW-UNKNOWN-ALG` `1` / `FLAG-ALLOW-EMPTY-LIST` `8`) again when re-parsing.
+;;;
+;;; Policy flags (valid `0..15`; any other value fails closed with `-1`):
+;;;   0  FLAG-NONE
+;;;   1  FLAG-ALLOW-UNKNOWN-ALG  (allow ALPHA*(ALPHA/DIGIT) extension algorithms)
+;;;   2  FLAG-ALLOW-OPTIONS      (allow ?<1*(VCHAR without '?')> option suffixes)
+;;;   4  FLAG-ALLOW-NONCANON-B64 (allow nonzero unused RFC 4648 Base64 padding bits)
+;;;   8  FLAG-ALLOW-EMPTY-LIST   (allow empty or WSP-only integrity metadata list)
+;;;
+;;; Known algorithm IDs / strength ranks:
+;;;   0 = unknown, 1 = sha256, 2 = sha384, 3 = sha512.
+;;;
+;;; Error codes (`0` = ok, `-1..-12` = error; absolute byte offsets):
+;;; Pre-scan O(1) checks run before reading any byte of `buf`: short `meta` (`len < 12`,
+;;; returned untouched), `wp`/`dlen` bounds (`-1` or `dst` untouched), `src` bounds /
+;;; `flags` / `max-len` (`-1` before `end - start`), then `(end - start) > max-len`
+;;; (`-2`). Thereafter the first error from left to right wins:
+;;;   -1  invalid `src` bounds, `flags` (`<0` or `>15`), `max-len` (`<0`), short `meta`
+;;;       (`<12`), `wp`/`dlen` bounds, or insufficient `dst` room (`err-off = -1`)
+;;;   -2  span `(end - start)` (or `(end - cur)`) exceeds `max-len`
+;;;       (`err-off = start + max-len` or `cur + max-len`)
+;;;   -3  empty or WSP-only list without `FLAG-ALLOW-EMPTY-LIST` (`err-off = start`)
+;;;   -4  illegal byte (CTL `0x00..0x08`, VT `0x0B`, `0x0E..0x1F`, DEL `0x7F`, `>=0x80`)
+;;;       (`err-off = offending byte index`)
+;;;   -5  missing `-` separator after non-empty algorithm token
+;;;       (`err-off = index of '?', WSP, or end`)
+;;;   -6  invalid algorithm token (empty before `-`/`?`/WSP, non-ALPHA start, or
+;;;       non-ALNUM byte before `-`) (`err-off = offending byte index`)
+;;;   -7  unknown algorithm without `FLAG-ALLOW-UNKNOWN-ALG` (`err-off = alg start`)
+;;;   -8  invalid Base64 digest (empty at `dig-s`, bad char / 3rd `=` / data after `=`
+;;;       at offending byte, or `dlen mod 4 != 0` at `dig-e`)
+;;;   -9  non-canonical Base64 unused padding bits without `FLAG-ALLOW-NONCANON-B64`,
+;;;       checked after `dlen mod 4 = 0` and before `-10`
+;;;       (`err-off = index of last non-'=' Base64 char`)
+;;;  -10  known algorithm digest length or `=` count mismatch (`err-off = dig-s`)
+;;;  -11  `?` options suffix present without `FLAG-ALLOW-OPTIONS`, checked before
+;;;       inspecting bytes after `?` (`err-off = '?' index`)
+;;;  -12  invalid options suffix (empty before WSP/end at `'?' index`, or duplicate `?`
+;;;       at the second `'?' index`)
+;;;
+;;; Reusable 12-slot `!i64-vec` metadata layout (slots `0..11` reset on every call;
+;;; tail slots `>= 12` untouched; short `meta < 12` returned untouched and reads `-1`):
+;;;   [0] rc            `0` on ok, `-1..-12` on error
+;;;   [1] err-off       absolute error byte offset, or `-1`
+;;;   [2] item-count    parsed item count (`next-item`: `1` if yielded, `0` if EOF)
+;;;   [3] strongest-alg highest known alg rank `0..3` (`next-item`: yielded item alg)
+;;;   [4] strongest-off start offset of first strongest item (`next-item`: item start), or `-1`
+;;;   [5] strongest-len full item length incl. `?options` (or `0`)
+;;;   [6] digest-off    digest start offset of strongest/yielded item (or `-1`)
+;;;   [7] digest-len    digest length of strongest/yielded item (or `0`)
+;;;   [8] opt-off       options start after `?` of strongest/yielded item (or `-1`)
+;;;   [9] opt-len       options length after `?` of strongest/yielded item (or `0`)
+;;;  [10] known-count   count of `sha256`/`sha384`/`sha512` items (`next-item`: `0` or `1`)
+;;;  [11] unknown-count count of unknown-algorithm items (`next-item`: `0` or `1`)
+;;;
+;;; Allocation contract:
+;;;   All `-into`, `-check`, `-size`, iterator, constant, `sri-err-msg`, and `sri-meta-*`
+;;;   accessor functions allocate `0 B` at `-O1`, `-O2`, and `-Os` (including when
+;;;   `meta` slots hold wide 64-bit integers outside `[-2^60, 2^60 - 1]`). `sri-meta-new`,
+;;;   `sri-validate`, and `sri-valid?` each allocate 1 12-slot `!i64-vec` per call.
+;;;
+;;; Canonical emission:
+;;;   Single ASCII space (`0x20`) separated `<lowercase-alg>-<canonical-b64>` items in
+;;;   input order (duplicates preserved), outer/extra WSP and `?<options>` stripped, and
+;;;   unused Base64 padding bits masked to `0` (idempotent; empty list under
+;;;   `FLAG-ALLOW-EMPTY-LIST` has size `0`). `wp`/`dlen` bounds are checked before
+;;;   scanning; source errors `-2..-12` take precedence over insufficient room `-1` in
+;;;   `sri-emit-canonical-check`; `dst` is left untouched on every error or empty output.
+;;;   `sri-emit-canonical-into` returns only `dst` and refuses writes when
+;;;   `dlen > (u8-vec-len dst)` or on any source/room error; `sri-emit-canonical-check`
+;;;   detects source/room errors, but takes no buffer and cannot see
+;;;   `dlen > (u8-vec-len dst)`, so the caller MUST compare `dlen` against
+;;;   `(u8-vec-len dst)` (`0 <= dlen <= (u8-vec-len dst)`) itself before calling
+;;;   `sri-emit-canonical-into`.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module sri_checked
+  (export sri-flag-none sri-flag-allow-unknown-alg sri-flag-allow-options
+          sri-flag-allow-noncanon-b64 sri-flag-allow-empty-list
+          sri-alg-unknown sri-alg-sha256 sri-alg-sha384 sri-alg-sha512
+          sri-meta-len sri-meta-new sri-meta-rc sri-meta-err-off
+          sri-meta-item-count sri-meta-strongest-alg sri-meta-strongest-off
+          sri-meta-strongest-len sri-meta-digest-off sri-meta-digest-len
+          sri-meta-opt-off sri-meta-opt-len sri-meta-known-count
+          sri-meta-unknown-count
+          sri-validate-into sri-next-item-into sri-strongest-alg-check
+          sri-canonical-size sri-emit-canonical-check sri-emit-canonical-into
+          sri-validate sri-valid? sri-err-msg)
+
+  ;; ==========================================================================
+  ;; 1. Constants, Flags, Metadata Accessors & Fixnum-Only Primitives
+  ;; ==========================================================================
+
+  ;; Default strict policy: known algs only, no options, canonical b64, non-empty.
+  (def sri-flag-none () -> i64 0)
+
+  ;; Allow valid ext algorithm tokens beyond sha256/sha384/sha512.
+  (def sri-flag-allow-unknown-alg () -> i64 1)
+
+  ;; Allow ?<options> suffixes per W3C SRI section 3.1 strict profile.
+  (def sri-flag-allow-options () -> i64 2)
+
+  ;; Allow nonzero unused RFC 4648 trailing Base64 padding bits.
+  (def sri-flag-allow-noncanon-b64 () -> i64 4)
+
+  ;; Allow empty or ASCII-whitespace-only integrity metadata lists.
+  (def sri-flag-allow-empty-list () -> i64 8)
+
+  ;; Algorithm ID for unrecognized extension algorithms.
+  (def sri-alg-unknown () -> i64 0)
+
+  ;; Algorithm ID and strength rank for SHA-256 (32 raw bytes, 44 b64 chars).
+  (def sri-alg-sha256 () -> i64 1)
+
+  ;; Algorithm ID and strength rank for SHA-384 (48 raw bytes, 64 b64 chars).
+  (def sri-alg-sha384 () -> i64 2)
+
+  ;; Algorithm ID and strength rank for SHA-512 (64 raw bytes, 88 b64 chars).
+  (def sri-alg-sha512 () -> i64 3)
+
+  ;; Minimum metadata vector length required by all `-into` and accessor calls.
+  (def sri-meta-len () -> i64 12)
+
+  ;; Maximum signed 61-bit Alien fixnum (2^60 - 1).
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; Safe byte read returning 0 when index is outside `buf`.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe byte store leaving `dst` unchanged when out of bounds.
+  (def- put-u8 ((dst !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (fx>= wp 0) (fx< wp (u8-vec-len dst)) (fx>= b 0) (fx<= b 255))
+      (u8-vec-set dst wp b)
+      dst))
+
+  ;; Safe metadata slot read returning -1 when OOB or outside signed 61-bit fixnum range.
+  ;; Unboxed `u64+`/`u64<`/`u64->i64` avoids boxing wide 64-bit values (`INT64_MAX`/`2^60`).
+  (def- get-i64 ((meta &i64-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (i64-vec-len meta)))
+      (let ((w (u64 (i64-vec-ref meta i))))
+        (if (u64< (u64+ w 1152921504606846976) 2305843009213693952)
+          (let ((x (u64->i64 w))) (if (fixnump x) x -1))
+          -1))
+      -1))
+
+  ;; Safe metadata slot write leaving `meta` unchanged when out of bounds.
+  (def- put-i64 ((meta !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len meta))) (i64-vec-set meta i v) meta))
+
+  ;; Reset metadata slots 0..11 to clean failure/empty defaults; leave tail >= 12 untouched.
+  (def- reset-meta ((meta !i64-vec) (rc i64) (err-off i64)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12)
+      meta
+      (let* (((m0 !i64-vec) (put-i64 meta 0 rc))
+             ((m1 !i64-vec) (put-i64 m0 1 err-off))
+             ((m2 !i64-vec) (put-i64 m1 2 0))
+             ((m3 !i64-vec) (put-i64 m2 3 0))
+             ((m4 !i64-vec) (put-i64 m3 4 -1))
+             ((m5 !i64-vec) (put-i64 m4 5 0))
+             ((m6 !i64-vec) (put-i64 m5 6 -1))
+             ((m7 !i64-vec) (put-i64 m6 7 0))
+             ((m8 !i64-vec) (put-i64 m7 8 -1))
+             ((m9 !i64-vec) (put-i64 m8 9 0))
+             ((m10 !i64-vec) (put-i64 m9 10 0)))
+        (put-i64 m10 11 0))))
+
+  ;; Allocate a fresh reusable 12-slot metadata vector initialized to defaults.
+  (def sri-meta-new () -> !i64-vec
+    (reset-meta (i64-vec-make 12 0) -1 -1))
+
+  ;; Read status code from slot 0; returns -1 when len < 12, non-fixnum, or outside -12..0.
+  (def sri-meta-rc ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12)
+      -1
+      (let ((rc (get-i64 meta 0)))
+        (if (and (fx>= rc -12) (fx<= rc 0)) rc -1))))
+
+  ;; Read absolute error byte offset from slot 1 (-1 on success or short meta).
+  (def sri-meta-err-off ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12) -1 (get-i64 meta 1)))
+
+  ;; Read parsed item count from slot 2 (next-item: 1 if yielded, 0 if EOF).
+  (def sri-meta-item-count ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12) -1 (get-i64 meta 2)))
+
+  ;; Read strongest known algorithm rank (0..3) from slot 3 (next-item: item alg).
+  (def sri-meta-strongest-alg ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12) -1 (get-i64 meta 3)))
+
+  ;; Read start offset of strongest/yielded item from slot 4 (-1 if none).
+  (def sri-meta-strongest-off ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12) -1 (get-i64 meta 4)))
+
+  ;; Read full length (including options) of strongest/yielded item from slot 5.
+  (def sri-meta-strongest-len ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12) -1 (get-i64 meta 5)))
+
+  ;; Read digest start offset of strongest/yielded item from slot 6 (-1 if none).
+  (def sri-meta-digest-off ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12) -1 (get-i64 meta 6)))
+
+  ;; Read digest length of strongest/yielded item from slot 7.
+  (def sri-meta-digest-len ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12) -1 (get-i64 meta 7)))
+
+  ;; Read options start offset (after '?') from slot 8 (-1 if absent).
+  (def sri-meta-opt-off ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12) -1 (get-i64 meta 8)))
+
+  ;; Read options length (after '?') from slot 9 (0 if absent).
+  (def sri-meta-opt-len ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12) -1 (get-i64 meta 9)))
+
+  ;; Read count of known-algorithm items from slot 10.
+  (def sri-meta-known-count ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12) -1 (get-i64 meta 10)))
+
+  ;; Read count of unknown-algorithm items from slot 11.
+  (def sri-meta-unknown-count ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12) -1 (get-i64 meta 11)))
+
+  ;; ==========================================================================
+  ;; 2. Byte Classifiers, Policy Flag Checks & Algorithm Matching
+  ;; ==========================================================================
+
+  ;; True when `flags` only sets known bits 0..15.
+  (def- flags-ok? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 15)))
+
+  ;; True when `bit` is enabled in `flags`.
+  (def- flag? ((flags i64) (bit i64)) -> bool
+    (not (fx= (fxand flags bit) 0)))
+
+  ;; O(1) bounds, flags, and max-len validity check before computing (end - start).
+  (def- src-args-ok? ((n i64) (start i64) (end i64) (flags i64) (max-len i64)) -> bool
+    (and (fx>= n 0)
+         (fx>= start 0)
+         (fx<= start n)
+         (fx>= end start)
+         (fx<= end n)
+         (flags-ok? flags)
+         (fx>= max-len 0)
+         (fx<= max-len (max-fixnum))))
+
+  ;; True for HTML/Infra ASCII whitespace (HT, LF, FF, CR, SP); VT 0x0B is excluded.
+  (def- wsp? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+
+  ;; True for forbidden control (except HTML WSP), DEL, or non-ASCII bytes.
+  (def- illegal-byte? ((b i64)) -> bool
+    (or (fx< b 0)
+        (fx> b 126)
+        (and (fx< b 32) (not (wsp? b)))))
+
+  ;; True for ASCII letters A-Z or a-z.
+  (def- alpha? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))))
+
+  ;; True for ASCII digits 0-9.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Lowercase an ASCII uppercase letter byte without affecting other bytes.
+  (def- ascii-lower ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fxor b 32) b))
+
+  ;; Decode RFC 4648 Base64 data char to 0..63, or -1 if not a data char.
+  (def- b64-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 65) (fx<= b 90)) (fx- b 65))
+      ((and (fx>= b 97) (fx<= b 122)) (fx- b 71))
+      ((and (fx>= b 48) (fx<= b 57)) (fx+ b 4))
+      ((fx= b 43) 62)
+      ((fx= b 47) 63)
+      (t -1)))
+
+  ;; Encode RFC 4648 Base64 value 0..63 to its ASCII byte.
+  (def- b64-char ((v i64)) -> i64
+    (cond
+      ((fx< v 26) (fx+ v 65))
+      ((fx< v 52) (fx+ v 71))
+      ((fx< v 62) (fx- v 4))
+      ((fx= v 62) 43)
+      (t 47)))
+
+  ;; Classify `buf[alg-s..alg-e)` as 1=sha256, 2=sha384, 3=sha512, or 0=unknown.
+  (def- match-known-alg ((buf &u8-vec) (alg-s i64) (alg-e i64)) -> i64
+    (if (not (fx= (fx- alg-e alg-s) 6))
+      0
+      (let ((c0 (ascii-lower (get-u8 buf alg-s)))
+            (c1 (ascii-lower (get-u8 buf (fx+ alg-s 1))))
+            (c2 (ascii-lower (get-u8 buf (fx+ alg-s 2))))
+            (c3 (get-u8 buf (fx+ alg-s 3)))
+            (c4 (get-u8 buf (fx+ alg-s 4)))
+            (c5 (get-u8 buf (fx+ alg-s 5))))
+        (if (and (fx= c0 115) (fx= c1 104) (fx= c2 97))
+          (cond
+            ((and (fx= c3 50) (fx= c4 53) (fx= c5 54)) 1)
+            ((and (fx= c3 51) (fx= c4 56) (fx= c5 52)) 2)
+            ((and (fx= c3 53) (fx= c4 49) (fx= c5 50)) 3)
+            (t 0))
+          0))))
+
+  ;; Check whether digest length and '=' count match a known algorithm requirement.
+  (def- known-digest-ok? ((alg-id i64) (dlen i64) (pads i64)) -> bool
+    (cond
+      ((fx= alg-id 1) (and (fx= dlen 44) (fx= pads 1)))
+      ((fx= alg-id 2) (and (fx= dlen 64) (fx= pads 0)))
+      ((fx= alg-id 3) (and (fx= dlen 88) (fx= pads 2)))
+      (t t)))
+
+  ;; ==========================================================================
+  ;; 3. Streaming Zero-Alloc Scanner Core
+  ;; ==========================================================================
+
+  ;; Advance past HTML ASCII whitespace; return first non-WSP index or `end`.
+  (def- skip-wsp ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (cond
+      ((fx>= i end) end)
+      ((wsp? (get-u8 buf i)) (skip-wsp buf (fx+ i 1) end))
+      (t i)))
+
+  ;; Record failure `(rc, err-off)` in `meta` and reset slots 2..11.
+  (def- fail-meta ((meta !i64-vec) (rc i64) (err-off i64)) -> !i64-vec
+    (reset-meta meta rc err-off))
+
+  ;; Scan options `buf[i..end)` after '?'; writes opt-off/len and item-len or error to `meta`.
+  (def- scan-opts ((buf &u8-vec) (alg-s i64) (opt-s i64) (i i64) (end i64)
+                   (meta !i64-vec)) -> !i64-vec
+    (if (fx>= i end)
+      (let* (((m0 !i64-vec) (put-i64 meta 8 opt-s))
+             ((m1 !i64-vec) (put-i64 m0 9 (fx- i opt-s))))
+        (put-i64 m1 5 (fx- i alg-s)))
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((wsp? b)
+           (let* (((m0 !i64-vec) (put-i64 meta 8 opt-s))
+                  ((m1 !i64-vec) (put-i64 m0 9 (fx- i opt-s))))
+             (put-i64 m1 5 (fx- i alg-s))))
+          ((illegal-byte? b) (fail-meta meta -4 i))
+          ((fx= b 63) (fail-meta meta -12 i))
+          (t (scan-opts buf alg-s opt-s (fx+ i 1) end meta))))))
+
+  ;; Validate trailing digest length, canonical padding bits, known-alg size, and optional suffix.
+  (def- finish-digest ((buf &u8-vec) (alg-s i64) (alg-id i64) (dig-s i64) (dig-e i64)
+                       (end i64) (flags i64) (pads i64) (last-v i64) (last-p i64)
+                       (meta !i64-vec)) -> !i64-vec
+    (let ((dlen (fx- dig-e dig-s)))
+      (cond
+        ((fx= dlen 0) (fail-meta meta -8 dig-s))
+        ((not (fx= (fxand dlen 3) 0)) (fail-meta meta -8 dig-e))
+        ((and (fx= pads 1) (not (flag? flags 4)) (not (fx= (fxand last-v 3) 0)))
+         (fail-meta meta -9 last-p))
+        ((and (fx= pads 2) (not (flag? flags 4)) (not (fx= (fxand last-v 15) 0)))
+         (fail-meta meta -9 last-p))
+        ((not (known-digest-ok? alg-id dlen pads)) (fail-meta meta -10 dig-s))
+        (t
+         (let* (((m00 !i64-vec) (put-i64 meta 0 0))
+                ((m01 !i64-vec) (put-i64 m00 1 -1))
+                ((m02 !i64-vec) (put-i64 m01 2 1))
+                ((m03 !i64-vec) (put-i64 m02 3 alg-id))
+                ((m04 !i64-vec) (put-i64 m03 4 alg-s))
+                ((m05 !i64-vec) (put-i64 m04 5 (fx- dig-e alg-s)))
+                ((m06 !i64-vec) (put-i64 m05 6 dig-s))
+                ((m07 !i64-vec) (put-i64 m06 7 dlen))
+                ((m08 !i64-vec) (put-i64 m07 8 -1))
+                ((m09 !i64-vec) (put-i64 m08 9 0))
+                ((m10 !i64-vec) (put-i64 m09 10 (if (fx> alg-id 0) 1 0)))
+                ((m1 !i64-vec) (put-i64 m10 11 (if (fx= alg-id 0) 1 0))))
+           (if (and (fx< dig-e end) (fx= (get-u8 buf dig-e) 63))
+             (if (not (flag? flags 2))
+               (fail-meta m1 -11 dig-e)
+               (let ((opt-s (fx+ dig-e 1)))
+                 (if (or (fx>= opt-s end) (wsp? (get-u8 buf opt-s)))
+                   (fail-meta m1 -12 dig-e)
+                   (scan-opts buf alg-s opt-s opt-s end m1))))
+             m1))))))
+
+  ;; Scan Base64 digest bytes from `i` to WSP, '?', or `end` with strict pad tracking.
+  (def- scan-b64 ((buf &u8-vec) (alg-s i64) (alg-id i64) (dig-s i64) (i i64) (end i64)
+                  (flags i64) (pads i64) (last-v i64) (last-p i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx>= i end)
+      (finish-digest buf alg-s alg-id dig-s i end flags pads last-v last-p meta)
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((or (wsp? b) (fx= b 63))
+           (finish-digest buf alg-s alg-id dig-s i end flags pads last-v last-p meta))
+          ((illegal-byte? b) (fail-meta meta -4 i))
+          ((fx= b 61)
+           (if (fx>= pads 2)
+             (fail-meta meta -8 i)
+             (scan-b64 buf alg-s alg-id dig-s (fx+ i 1) end flags (fx+ pads 1) last-v last-p meta)))
+          (t
+           (let ((v (b64-val b)))
+             (cond
+               ((fx< v 0) (fail-meta meta -8 i))
+               ((fx> pads 0) (fail-meta meta -8 i))
+               (t (scan-b64 buf alg-s alg-id dig-s (fx+ i 1) end flags 0 v i meta)))))))))
+
+  ;; Scan algorithm token bytes until '-', rejecting empty, non-ALPHA start, or bad bytes.
+  (def- scan-alg ((buf &u8-vec) (alg-s i64) (i i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx>= i end)
+      (fail-meta meta -5 end)
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((illegal-byte? b) (fail-meta meta -4 i))
+          ((fx= b 45)
+           (if (fx= i alg-s)
+             (fail-meta meta -6 i)
+             (let ((alg-id (match-known-alg buf alg-s i)))
+               (if (and (fx= alg-id 0) (not (flag? flags 1)))
+                 (fail-meta meta -7 alg-s)
+                 (let ((dig-s (fx+ i 1)))
+                   (scan-b64 buf alg-s alg-id dig-s dig-s end flags 0 0 dig-s meta))))))
+          ((or (wsp? b) (fx= b 63))
+           (if (fx= i alg-s)
+             (fail-meta meta -6 i)
+             (fail-meta meta -5 i)))
+          ((fx= i alg-s)
+           (if (alpha? b)
+             (scan-alg buf alg-s (fx+ i 1) end flags meta)
+             (fail-meta meta -6 i)))
+          ((or (alpha? b) (digit? b))
+           (scan-alg buf alg-s (fx+ i 1) end flags meta))
+          (t (fail-meta meta -6 i))))))
+
+  ;; Parse one item starting at `cur` into `meta`; EOF yields rc=0, item-count=0.
+  (def- parse-next-item ((buf &u8-vec) (cur i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (let ((p (skip-wsp buf cur end)))
+      (if (fx>= p end)
+        (put-i64 meta 0 0)
+        (scan-alg buf p p end flags meta))))
+
+  ;; Streaming zero-alloc item iterator: yields next item span in `meta[0..11]`.
+  (def sri-next-item-into ((buf &u8-vec) (cur i64) (end i64) (flags i64) (max-len i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12)
+      meta
+      (let (((m0 !i64-vec) (reset-meta meta -1 -1))
+            (n (u8-vec-len buf)))
+        (cond
+          ((not (src-args-ok? n cur end flags max-len)) m0)
+          ((fx> (fx- end cur) max-len) (fail-meta m0 -2 (fx+ cur max-len)))
+          (t (parse-next-item buf cur end flags m0))))))
+
+  ;; ==========================================================================
+  ;; 4. Full-List Validator, Strongest-Algorithm Selector & Wrappers
+  ;; ==========================================================================
+
+  ;; Loop validating all items from `cur` to `end` while tracking strongest known alg in scalars.
+  (def- validate-loop ((buf &u8-vec) (cur i64) (end i64) (flags i64)
+                       (items i64) (known i64) (unknown i64)
+                       (best-alg i64) (best-off i64) (best-len i64)
+                       (best-dig-off i64) (best-dig-len i64)
+                       (best-opt-off i64) (best-opt-len i64)
+                       (meta !i64-vec)) -> !i64-vec
+    (let ((p (skip-wsp buf cur end)))
+      (if (fx>= p end)
+        (let* (((m0 !i64-vec) (put-i64 meta 0 0))
+               ((m1 !i64-vec) (put-i64 m0 1 -1))
+               ((m2 !i64-vec) (put-i64 m1 2 items))
+               ((m3 !i64-vec) (put-i64 m2 3 best-alg))
+               ((m4 !i64-vec) (put-i64 m3 4 best-off))
+               ((m5 !i64-vec) (put-i64 m4 5 best-len))
+               ((m6 !i64-vec) (put-i64 m5 6 best-dig-off))
+               ((m7 !i64-vec) (put-i64 m6 7 best-dig-len))
+               ((m8 !i64-vec) (put-i64 m7 8 best-opt-off))
+               ((m9 !i64-vec) (put-i64 m8 9 best-opt-len))
+               ((m10 !i64-vec) (put-i64 m9 10 known)))
+          (put-i64 m10 11 unknown))
+        (let* (((m1 !i64-vec) (scan-alg buf p p end flags meta))
+               (rc (get-i64 m1 0)))
+          (if (not (fx= rc 0))
+            m1
+            (let* ((alg (get-i64 m1 3))
+                   (ioff (get-i64 m1 4))
+                   (ilen (get-i64 m1 5))
+                   (doff (get-i64 m1 6))
+                   (dlen (get-i64 m1 7))
+                   (ooff (get-i64 m1 8))
+                   (olen (get-i64 m1 9))
+                   (is-known (fx> alg 0))
+                   (better (and is-known (fx> alg best-alg)))
+                   (next-cur (fx+ ioff ilen)))
+              (validate-loop
+               buf next-cur end flags
+               (fx+ items 1)
+               (if is-known (fx+ known 1) known)
+               (if is-known unknown (fx+ unknown 1))
+               (if better alg best-alg)
+               (if better ioff best-off)
+               (if better ilen best-len)
+               (if better doff best-dig-off)
+               (if better dlen best-dig-len)
+               (if better ooff best-opt-off)
+               (if better olen best-opt-len)
+               m1)))))))
+
+  ;; Zero-alloc full-list validator writing summary and strongest item spans into `meta[0..11]`.
+  (def sri-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12)
+      meta
+      (let (((m0 !i64-vec) (reset-meta meta -1 -1))
+            (n (u8-vec-len buf)))
+        (cond
+          ((not (src-args-ok? n start end flags max-len)) m0)
+          ((fx> (fx- end start) max-len) (fail-meta m0 -2 (fx+ start max-len)))
+          (t
+           (let ((first-p (skip-wsp buf start end)))
+             (if (fx>= first-p end)
+               (if (flag? flags 8)
+                 (put-i64 m0 0 0)
+                 (fail-meta m0 -3 start))
+               (validate-loop buf first-p end flags 0 0 0 0 -1 0 -1 0 -1 0 m0))))))))
+
+  ;; Convenience validator wrapper; allocates 1 12-slot meta vec and returns rc (0 or -1..-12).
+  (def sri-validate ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    (let ((m (sri-validate-into buf start end flags max-len (sri-meta-new))))
+      (sri-meta-rc m)))
+
+  ;; Convenience boolean wrapper; allocates 1 12-slot meta vec and returns true iff valid.
+  (def sri-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> bool
+    (fx= (sri-validate buf start end flags max-len) 0))
+
+  ;; ==========================================================================
+  ;; 5. Zero-Alloc Scalar Scanners (Strongest Alg & Canonical Size)
+  ;; ==========================================================================
+
+  ;; Skip options bytes in scalar mode; return next index >= opt-s or error code -4/-12.
+  (def- skip-opts-rc ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (fx>= i end)
+      i
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((wsp? b) i)
+          ((illegal-byte? b) -4)
+          ((fx= b 63) -12)
+          (t (skip-opts-rc buf (fx+ i 1) end))))))
+
+  ;; Validate Base64 digest and optional suffix in scalar mode; return item end or error rc.
+  (def- finish-b64-rc ((buf &u8-vec) (alg-id i64) (dig-s i64) (dig-e i64)
+                       (end i64) (flags i64) (pads i64) (last-v i64)) -> i64
+    (let ((dlen (fx- dig-e dig-s)))
+      (cond
+        ((fx= dlen 0) -8)
+        ((not (fx= (fxand dlen 3) 0)) -8)
+        ((and (fx= pads 1) (not (flag? flags 4)) (not (fx= (fxand last-v 3) 0))) -9)
+        ((and (fx= pads 2) (not (flag? flags 4)) (not (fx= (fxand last-v 15) 0))) -9)
+        ((not (known-digest-ok? alg-id dlen pads)) -10)
+        ((and (fx< dig-e end) (fx= (get-u8 buf dig-e) 63))
+         (if (not (flag? flags 2))
+           -11
+           (let ((opt-s (fx+ dig-e 1)))
+             (if (or (fx>= opt-s end) (wsp? (get-u8 buf opt-s)))
+               -12
+               (skip-opts-rc buf opt-s end)))))
+        (t dig-e))))
+
+  ;; Scan Base64 digest in scalar mode; return item end >= dig-s or negative error code.
+  (def- scan-b64-rc ((buf &u8-vec) (alg-id i64) (dig-s i64) (i i64) (end i64)
+                     (flags i64) (pads i64) (last-v i64)) -> i64
+    (if (fx>= i end)
+      (finish-b64-rc buf alg-id dig-s i end flags pads last-v)
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((or (wsp? b) (fx= b 63))
+           (finish-b64-rc buf alg-id dig-s i end flags pads last-v))
+          ((illegal-byte? b) -4)
+          ((fx= b 61)
+           (if (fx>= pads 2)
+             -8
+             (scan-b64-rc buf alg-id dig-s (fx+ i 1) end flags (fx+ pads 1) last-v)))
+          (t
+           (let ((v (b64-val b)))
+             (cond
+               ((or (fx< v 0) (fx> pads 0)) -8)
+               (t (scan-b64-rc buf alg-id dig-s (fx+ i 1) end flags 0 v)))))))))
+
+  ;; Scan algorithm token in scalar mode; return '-' index >= alg-s or negative error code.
+  (def- scan-alg-rc ((buf &u8-vec) (alg-s i64) (i i64) (end i64) (flags i64)) -> i64
+    (if (fx>= i end)
+      -5
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((illegal-byte? b) -4)
+          ((fx= b 45)
+           (if (fx= i alg-s)
+             -6
+             (let ((alg-id (match-known-alg buf alg-s i)))
+               (if (and (fx= alg-id 0) (not (flag? flags 1)))
+                 -7
+                 i))))
+          ((or (wsp? b) (fx= b 63))
+           (if (fx= i alg-s) -6 -5))
+          ((fx= i alg-s)
+           (if (alpha? b) (scan-alg-rc buf alg-s (fx+ i 1) end flags) -6))
+          ((or (alpha? b) (digit? b))
+           (scan-alg-rc buf alg-s (fx+ i 1) end flags))
+          (t -6)))))
+
+  ;; Scalar loop computing strongest known algorithm rank (0..3) or negative error rc.
+  (def- strongest-loop ((buf &u8-vec) (cur i64) (end i64) (flags i64) (best i64)) -> i64
+    (let ((p (skip-wsp buf cur end)))
+      (if (fx>= p end)
+        best
+        (let ((dash (scan-alg-rc buf p p end flags)))
+          (if (fx< dash 0)
+            dash
+            (let* ((alg-id (match-known-alg buf p dash))
+                   (dig-s (fx+ dash 1))
+                   (next-p (scan-b64-rc buf alg-id dig-s dig-s end flags 0 0)))
+              (if (fx< next-p 0)
+                next-p
+                (strongest-loop buf next-p end flags
+                                (if (fx> alg-id best) alg-id best)))))))))
+
+  ;; Zero-alloc strongest known algorithm selector (returns 0..3 on valid input, else -1..-12).
+  (def sri-strongest-alg-check ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                (max-len i64)) -> i64
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((not (src-args-ok? n start end flags max-len)) -1)
+        ((fx> (fx- end start) max-len) -2)
+        (t
+         (let ((first-p (skip-wsp buf start end)))
+           (if (fx>= first-p end)
+             (if (flag? flags 8) 0 -3)
+             (strongest-loop buf first-p end flags 0)))))))
+
+  ;; Find end of Base64 digest (before '?' or WSP) assuming prior validation.
+  (def- find-dig-end ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (fx>= i end)
+      end
+      (let ((b (get-u8 buf i)))
+        (if (or (wsp? b) (fx= b 63))
+          i
+          (find-dig-end buf (fx+ i 1) end)))))
+
+  ;; Scalar loop accumulating exact canonical output length or negative error rc.
+  (def- canon-size-loop ((buf &u8-vec) (cur i64) (end i64) (flags i64)
+                         (items i64) (total i64)) -> i64
+    (let ((p (skip-wsp buf cur end)))
+      (if (fx>= p end)
+        total
+        (let ((dash (scan-alg-rc buf p p end flags)))
+          (if (fx< dash 0)
+            dash
+            (let* ((alg-id (match-known-alg buf p dash))
+                   (dig-s (fx+ dash 1))
+                   (next-p (scan-b64-rc buf alg-id dig-s dig-s end flags 0 0)))
+              (if (fx< next-p 0)
+                next-p
+                (let* ((dig-e (find-dig-end buf dig-s next-p))
+                       (sep (if (fx> items 0) 1 0))
+                       (item-canon (fx+ (fx- dig-e p) sep)))
+                  (canon-size-loop buf next-p end flags (fx+ items 1) (fx+ total item-canon))))))))))
+
+  ;; Zero-alloc exact canonical byte length (returns >= 0 on valid input, else -1..-12).
+  (def sri-canonical-size ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                           (max-len i64)) -> i64
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((not (src-args-ok? n start end flags max-len)) -1)
+        ((fx> (fx- end start) max-len) -2)
+        (t
+         (let ((first-p (skip-wsp buf start end)))
+           (if (fx>= first-p end)
+             (if (flag? flags 8) 0 -3)
+             (canon-size-loop buf first-p end flags 0 0)))))))
+
+  ;; ==========================================================================
+  ;; 6. Canonical Emitter (Zero-Alloc, Room-Checked Before Scanning)
+  ;; ==========================================================================
+
+  ;; O(1) destination write-position and slice-length check before scanning.
+  (def- dst-args-ok? ((dn i64) (wp i64) (dlen i64)) -> bool
+    (and (fx>= dn 0) (fx>= dlen 0) (fx<= dlen dn) (fx>= wp 0) (fx<= wp dlen)))
+
+  ;; Zero-alloc preflight check returning canonical size >= 0, -1 for bounds/room, or -2..-12.
+  (def sri-emit-canonical-check ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                 (max-len i64) (dlen i64) (wp i64)) -> i64
+    (if (or (fx< dlen 0) (fx> dlen (max-fixnum)) (fx< wp 0) (fx> wp dlen))
+      -1
+      (let ((need (sri-canonical-size buf start end flags max-len)))
+        (cond
+          ((fx< need 0) need)
+          ((fx> need (fx- dlen wp)) -1)
+          (t need)))))
+
+  ;; Find byte index of '-' in a validated item starting at `i`.
+  (def- find-dash ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (cond
+      ((fx>= i end) end)
+      ((fx= (get-u8 buf i) 45) i)
+      (t (find-dash buf (fx+ i 1) end))))
+
+  ;; Skip to next WSP or `end` after a validated item.
+  (def- find-item-end ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (cond
+      ((fx>= i end) end)
+      ((wsp? (get-u8 buf i)) i)
+      (t (find-item-end buf (fx+ i 1) end))))
+
+  ;; Copy lowercased algorithm token and trailing '-' into `dst` at `wp`.
+  (def- emit-alg ((buf &u8-vec) (i i64) (dash i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx> i dash)
+      dst
+      (let ((b (if (fx= i dash) 45 (ascii-lower (get-u8 buf i)))))
+        (emit-alg buf (fx+ i 1) dash (put-u8 dst wp b) (fx+ wp 1)))))
+
+  ;; Copy Base64 digest into `dst` at `wp`, clearing any unused trailing padding bits.
+  (def- emit-b64 ((buf &u8-vec) (i i64) (dig-e i64) (canon-pos i64) (canon-mask i64)
+                  (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx>= i dig-e)
+      dst
+      (let* ((raw (get-u8 buf i))
+             (b (if (fx= i canon-pos) (b64-char (fxand (b64-val raw) canon-mask)) raw)))
+        (emit-b64 buf (fx+ i 1) dig-e canon-pos canon-mask (put-u8 dst wp b) (fx+ wp 1)))))
+
+  ;; Emit all validated items separated by a single ASCII space (0x20).
+  (def- emit-loop ((buf &u8-vec) (cur i64) (end i64) (items i64)
+                   (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((p (skip-wsp buf cur end)))
+      (if (fx>= p end)
+        dst
+        (let* ((dash (find-dash buf p end))
+               (dig-s (fx+ dash 1))
+               (dig-e (find-dig-end buf dig-s end))
+               (item-e (find-item-end buf dig-e end))
+               (pads (cond
+                       ((and (fx>= (fx- dig-e dig-s) 2) (fx= (get-u8 buf (fx- dig-e 1)) 61)
+                             (fx= (get-u8 buf (fx- dig-e 2)) 61)) 2)
+                       ((and (fx>= (fx- dig-e dig-s) 1) (fx= (get-u8 buf (fx- dig-e 1)) 61)) 1)
+                       (t 0)))
+               (canon-pos (cond
+                            ((fx= pads 1) (fx- dig-e 2))
+                            ((fx= pads 2) (fx- dig-e 3))
+                            (t -1)))
+               (canon-mask (if (fx= pads 1) 60 48))
+               ((d1 !u8-vec) (if (fx> items 0) (put-u8 dst wp 32) dst))
+               (wp1 (if (fx> items 0) (fx+ wp 1) wp))
+               ((d2 !u8-vec) (emit-alg buf p dash d1 wp1))
+               (wp2 (fx+ wp1 (fx+ (fx- dash p) 1)))
+               ((d3 !u8-vec) (emit-b64 buf dig-s dig-e canon-pos canon-mask d2 wp2))
+               (wp3 (fx+ wp2 (fx- dig-e dig-s))))
+          (emit-loop buf item-e end (fx+ items 1) d3 wp3)))))
+
+  ;; Zero-alloc canonical emitter; checks wp/dlen BEFORE scanning, leaves `dst` untouched on error.
+  (def sri-emit-canonical-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (not (dst-args-ok? (u8-vec-len dst) wp dlen))
+      dst
+      (let ((need (sri-canonical-size buf start end flags max-len)))
+        (cond
+          ((fx<= need 0) dst)
+          ((fx> need (fx- dlen wp)) dst)
+          (t (emit-loop buf start end 0 dst wp))))))
+
+  ;; ==========================================================================
+  ;; 7. Human-Readable Error Messages
+  ;; ==========================================================================
+
+  ;; Map status code 0 or -1..-12 to a static ASCII diagnostic string.
+  (def sri-err-msg ((rc i64)) -> str
+    (cond
+      ((fx= rc 0) "ok")
+      ((fx= rc -1) "sri: invalid bounds, flags, max-len, meta, or output room")
+      ((fx= rc -2) "sri: input exceeds max-len")
+      ((fx= rc -3) "sri: empty integrity metadata list")
+      ((fx= rc -4) "sri: illegal control or non-ASCII byte")
+      ((fx= rc -5) "sri: missing '-' separator after algorithm")
+      ((fx= rc -6) "sri: invalid algorithm token")
+      ((fx= rc -7) "sri: unknown hash algorithm")
+      ((fx= rc -8) "sri: invalid Base64 digest")
+      ((fx= rc -9) "sri: non-canonical Base64 trailing padding bits")
+      ((fx= rc -10) "sri: digest length or padding mismatch for known algorithm")
+      ((fx= rc -11) "sri: options suffix not allowed by flags")
+      ((fx= rc -12) "sri: invalid options suffix")
+      (t "sri: unknown error"))))

@@ -1,0 +1,1366 @@
+;;; tests/stdlib/checked/net/sri_checked_test.aln -- Comprehensive test suite for
+;;; lib/checked_net_mods/sri_checked.aln: all error codes -1..-12 at start=0 and
+;;; start>0 with varied non-NUL sentinels, end=len+1 and start>end bounds,
+;;; independent flag isolation, RFC 4648 '=' and '==' trailing-bit validation and
+;;; canonical masking across all 64 Base64 chars, 256-byte sweeps, 12-slot meta
+;;; reuse/tail/short and wide-int (INT64_MAX/INT64_MIN/2^60) zero-alloc guards,
+;;; streaming iterator, canonical emitter wp/dlen/exact-fit/room-1 checks,
+;;; 5,000-digest/5,000-call Wasm32 compact stress, and GC64K 0 B alloc probes.
+
+(import sri_checked :as sri)
+
+;; ============================================================================
+;; 1. Buffer, Sentinel & Raw Wide-Int Helpers
+;; ============================================================================
+
+;; Copy ASCII string bytes into `!u8-vec` starting at `off`.
+(def- wrap-fill ((out !u8-vec) (s str) (off i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (wrap-fill (u8-vec-set out (fx+ off i) (byte s i)) s off (fx+ i 1) n)))
+
+;; Construct `u8-vec` of exact length `(len s)` from ASCII string `s`.
+(def- u8-str ((s str)) -> u8-vec
+  (wrap-fill (u8-vec-make (len s) 0) s 0 0 (len s)))
+
+;; Construct `u8-vec` holding `s` at `[pad-b, pad-b + len(s))` flanked by `sent` bytes.
+(def- u8-wrap-sent ((s str) (pad-b i64) (pad-a i64) (sent i64)) -> u8-vec
+  (let* ((n (len s))
+         (tot (fx+ (fx+ pad-b n) pad-a))
+         ((base !u8-vec) (u8-vec-make tot sent)))
+    (wrap-fill base s pad-b 0 n)))
+
+;; Construct `u8-vec` wrapped with `0xFE` sentinels.
+(def- u8-wrap ((s str) (pad-b i64) (pad-a i64)) -> u8-vec
+  (u8-wrap-sent s pad-b pad-a 254))
+
+;; Construct `u8-vec` wrapped with `sent` and overwrite `s[idx]` with raw byte `b`.
+(def- u8-wrap-byte-sent ((s str) (pad-b i64) (pad-a i64) (sent i64) (idx i64) (b i64)) -> u8-vec
+  (let* ((n (len s))
+         (tot (fx+ (fx+ pad-b n) pad-a))
+         ((base !u8-vec) (u8-vec-make tot sent))
+         ((filled !u8-vec) (wrap-fill base s pad-b 0 n)))
+    (u8-vec-set filled (fx+ pad-b idx) b)))
+
+;; Fill 96-byte little-endian buffer with 12 copies of raw 64-bit `(hi, lo)` pattern.
+(def- rep8-le ((out !u8-vec) (i i64) (n i64) (hi i64) (lo i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (rep8-le (u8-vec-set out i (if (fx= (fxand i 7) 7) hi lo)) (fx+ i 1) n hi lo)))
+
+;; Construct 12-slot `i64-vec` filled with raw 64-bit little-endian pattern (`lo` in 0..6, `hi` in 7).
+(def- mk-raw-i64-vec ((hi i64) (lo i64)) -> i64-vec
+  (bytes-to-i64-vec (rep8-le (u8-vec-make 96 0) 0 96 hi lo) 0 12))
+
+;; Compare two `u8-vec` spans `[a0..a0+n)` and `[b0..b0+n)`.
+(def- span-eq-loop ((a &u8-vec) (a0 i64) (b &u8-vec) (b0 i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a (fx+ a0 i)) (u8-vec-ref b (fx+ b0 i)))) nil)
+    (t (span-eq-loop a a0 b b0 (fx+ i 1) n))))
+
+;; True when `buf[i..end)` all equal `val`.
+(def- all-byte? ((buf &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref buf i) val)) nil)
+    (t (all-byte? buf (fx+ i 1) end val))))
+
+;; True when `m` holds exact cleared defaults for error `(rc, eoff)`.
+(def- meta-err? ((m &i64-vec) (rc i64) (eoff i64)) -> bool
+  (and (fx= (sri/sri-meta-rc m) rc)
+       (fx= (sri/sri-meta-err-off m) eoff)
+       (fx= (sri/sri-meta-item-count m) 0)
+       (fx= (sri/sri-meta-strongest-alg m) 0)
+       (fx= (sri/sri-meta-strongest-off m) -1)
+       (fx= (sri/sri-meta-strongest-len m) 0)
+       (fx= (sri/sri-meta-digest-off m) -1)
+       (fx= (sri/sri-meta-digest-len m) 0)
+       (fx= (sri/sri-meta-opt-off m) -1)
+       (fx= (sri/sri-meta-opt-len m) 0)
+       (fx= (sri/sri-meta-known-count m) 0)
+       (fx= (sri/sri-meta-unknown-count m) 0)))
+
+;; True when all 12 `sri-meta-*` accessors return `want` on `m`.
+(def- all-accessors-eq? ((m &i64-vec) (want i64)) -> bool
+  (and (fx= (sri/sri-meta-rc m) want)
+       (fx= (sri/sri-meta-err-off m) want)
+       (fx= (sri/sri-meta-item-count m) want)
+       (fx= (sri/sri-meta-strongest-alg m) want)
+       (fx= (sri/sri-meta-strongest-off m) want)
+       (fx= (sri/sri-meta-strongest-len m) want)
+       (fx= (sri/sri-meta-digest-off m) want)
+       (fx= (sri/sri-meta-digest-len m) want)
+       (fx= (sri/sri-meta-opt-off m) want)
+       (fx= (sri/sri-meta-opt-len m) want)
+       (fx= (sri/sri-meta-known-count m) want)
+       (fx= (sri/sri-meta-unknown-count m) want)))
+
+;; Sum all 12 `sri-meta-*` accessors on `m` without allocating.
+(def- sum-all-accessors ((m &i64-vec)) -> i64
+  (fx+ (fx+ (fx+ (sri/sri-meta-rc m) (sri/sri-meta-err-off m))
+            (fx+ (sri/sri-meta-item-count m) (sri/sri-meta-strongest-alg m)))
+       (fx+ (fx+ (fx+ (sri/sri-meta-strongest-off m) (sri/sri-meta-strongest-len m))
+                 (fx+ (sri/sri-meta-digest-off m) (sri/sri-meta-digest-len m)))
+            (fx+ (fx+ (sri/sri-meta-opt-off m) (sri/sri-meta-opt-len m))
+                 (fx+ (sri/sri-meta-known-count m) (sri/sri-meta-unknown-count m))))))
+
+;; Encode Base64 index 0..63 to ASCII byte.
+(def- b64-ch ((v i64)) -> i64
+  (cond
+    ((fx< v 26) (fx+ v 65))
+    ((fx< v 52) (fx+ v 71))
+    ((fx< v 62) (fx- v 4))
+    ((fx= v 62) 43)
+    (t 47)))
+
+;; Known W3C SRI / RFC test digests.
+(def- sha256-empty () -> str "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=")
+(def- sha384-empty () -> str "sha384-OLBgp1GsljhM2TJ+sbHjaiH9txEUvgdDTAzHv2P24donTt6/529l+9Ua0vFImLlb")
+(def- sha512-empty () -> str "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==")
+(def- sha384-w3c () -> str "sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC")
+(def- sha256-hi () -> str "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=")
+(def- sha1-empty () -> str "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=")
+(def- md5-empty () -> str "md5-1B2M2Y8AsgTpgAmY7PhCfg==")
+
+;; ============================================================================
+;; 2. Cross-Entrypoint & Multi-Sentinel Error Verification Helpers
+;; ============================================================================
+
+;; Check one failing buffer span `[st..en)` across validate, scalar, and emitter APIs.
+(def- check-span-err ((buf &u8-vec) (st i64) (en i64) (flags i64) (max-len i64)
+                      (rc i64) (exp-off i64) (chk-iter bool)) -> bool
+  (let* (((m1 !i64-vec) (sri/sri-validate-into buf st en flags max-len (i64-vec-make 12 99)))
+         (v-rc (sri/sri-validate buf st en flags max-len))
+         (v-ok (sri/sri-valid? buf st en flags max-len))
+         (sc (sri/sri-strongest-alg-check buf st en flags max-len))
+         (cs (sri/sri-canonical-size buf st en flags max-len))
+         (ec (sri/sri-emit-canonical-check buf st en flags max-len 256 4))
+         ((dst !u8-vec) (u8-vec-make 32 171))
+         ((out !u8-vec) (sri/sri-emit-canonical-into buf st en flags max-len dst 4 28))
+         (it-ok (if chk-iter
+                  (meta-err? (sri/sri-next-item-into buf st en flags max-len (i64-vec-make 12 99))
+                             rc exp-off)
+                  t)))
+    (and (meta-err? m1 rc exp-off)
+         (fx= v-rc rc)
+         (not v-ok)
+         (fx= sc rc)
+         (fx= cs rc)
+         (fx= ec rc)
+         (all-byte? out 0 32 171)
+         it-ok)))
+
+;; Verify error `(rc, rel-off)` at `start=0` (exact & trailing-sentinel) and `start=7` across sentinels.
+(def- expect-err-sents? ((s str) (flags i64) (max-len i64) (rc i64) (rel-off i64)
+                         (chk-iter bool) (sents (list i64))) -> bool
+  (if (null sents)
+    (let ((b0 (u8-str s))
+          (e0 (if (fx< rel-off 0) -1 rel-off)))
+      (check-span-err b0 0 (len s) flags max-len rc e0 chk-iter))
+    (let* ((sn (car sents))
+           (n (len s))
+           (e0 (if (fx< rel-off 0) -1 rel-off))
+           (e7 (if (fx< rel-off 0) -1 (fx+ 7 rel-off)))
+           (b-t (u8-wrap-sent s 0 5 sn))
+           (b-w (u8-wrap-sent s 7 5 sn)))
+      (if (and (check-span-err b-t 0 n flags max-len rc e0 chk-iter)
+               (check-span-err b-w 7 (fx+ 7 n) flags max-len rc e7 chk-iter))
+        (expect-err-sents? s flags max-len rc rel-off chk-iter (cdr sents))
+        nil))))
+
+;; Check error at `start=0` and `start=7` with `'A'`, `'a'`, `'0'`, `' '`, `'='`, `'?'`, `'-'`, `0xFE`.
+(def- expect-err-both? ((s str) (flags i64) (max-len i64) (rc i64) (rel-off i64)) -> bool
+  (expect-err-sents? s flags max-len rc rel-off (not (fx= rc -3))
+                     (list 65 97 48 32 61 63 45 254)))
+
+;; Check error when single-item failure also applies to `sri-next-item-into` (`chk-iter = nil` for multi-item).
+(def- expect-err-list? ((s str) (flags i64) (max-len i64) (rc i64) (rel-off i64)) -> bool
+  (expect-err-sents? s flags max-len rc rel-off nil (list 65 32 61 63 254)))
+
+;; Validate `s` at `start=7` with `'A'` flanking sentinels and dirty-reused meta.
+(def- val-wrap ((s str) (flags i64) (max-len i64)) -> !i64-vec
+  (let* ((b (u8-wrap-sent s 7 5 65))
+         ((m !i64-vec) (i64-vec-make 12 99)))
+    (sri/sri-validate-into b 7 (fx+ 7 (len s)) flags max-len m)))
+
+;; ============================================================================
+;; 3. Valid Inputs, Duplicate Digests, Tie-Breaking & Flag Isolation
+;; ============================================================================
+
+;; Verify valid inputs, metadata slots, duplicate digests, tie-breaking, and constants.
+(def- test-valid-and-duplicates () -> bool
+  (let* ((s256 (sha256-empty))
+         (s384 (sha384-empty))
+         (s512 (sha512-empty))
+         (combo (cat " \t\r\n  " (sha1-empty) "  " s256 "?ct=text/js\t" s512 "?v=1 " s384 " " s512 "?v=99\n"))
+         (b (u8-wrap-byte-sent combo 7 5 65 4 12))
+         (m1 (sri/sri-validate-into b 7 (fx+ 7 (len combo)) 3 1024 (sri/sri-meta-new)))
+         (p512 (fx+ 7 (fx+ 6 (fx+ (len (sha1-empty)) (fx+ 2 (fx+ (len s256) 12))))))
+         ;; Tie-breaking when first strongest has NO options and second strongest HAS options:
+         (tie-no-opt (cat s512 " " s512 "?later=1"))
+         (m-tie (val-wrap tie-no-opt 2 1024))
+         ;; Weaker item WITH options followed by stronger item WITHOUT options resets slots 8..9:
+         (up-no-opt (cat s256 "?earlier=1 " s512))
+         (m-up (val-wrap up-no-opt 2 1024))
+         ;; Identical duplicate digests: both counted, first recorded, both emitted:
+         (dups (cat s256 "   " s256))
+         (m-dup (val-wrap dups 0 1024))
+         ;; Unknown-only list with real SHA-1 and MD5 digests:
+         (m-unk (val-wrap (cat (sha1-empty) " " (md5-empty) " blake3-AAAA") 1 1024))
+         ;; Empty / all-WSP list with HT, LF, FF, CR, SP (all 12 slots checked, incl. dirty/populated reuse):
+         (eb (u8-wrap-byte-sent " \t\r\n  " 7 5 63 4 12))
+         (m-emp (sri/sri-validate-into eb 7 13 8 1024 (i64-vec-make 12 99)))
+         (m-emp0 (sri/sri-validate-into (u8-str "") 0 0 8 0 (i64-vec-make 12 99)))
+         ((m-dirty !i64-vec) (sri/sri-validate-into b 7 (fx+ 7 (len combo)) 3 1024 (sri/sri-meta-new)))
+         (m-emp-re (sri/sri-validate-into eb 7 13 8 1024 m-dirty))
+         ;; Case-insensitive known algs across all 3 letter positions + flags=15 + max-fixnum:
+         (m-c1 (val-wrap (cat "SHA256-" (substring s256 7 51)) 0 1024))
+         (m-c2 (val-wrap (cat "Sha384-" (substring s384 7 71)) 0 1024))
+         (m-c3 (val-wrap (cat "sHa512-" (substring s512 7 95)) 0 1024))
+         (m-f15 (val-wrap (cat " " s256 "?o=1 ") 15 1152921504606846975))
+         (m-w3c (val-wrap (sha384-w3c) 0 1024)))
+    (and (fx= (sri/sri-meta-rc m1) 0)
+         (fx= (sri/sri-meta-err-off m1) -1)
+         (fx= (sri/sri-meta-item-count m1) 5)
+         (fx= (sri/sri-meta-strongest-alg m1) 3)
+         (fx= (sri/sri-meta-strongest-off m1) p512)
+         (fx= (sri/sri-meta-strongest-len m1) (fx+ (len s512) 4))
+         (fx= (sri/sri-meta-digest-off m1) (fx+ p512 7))
+         (fx= (sri/sri-meta-digest-len m1) 88)
+         (fx= (sri/sri-meta-opt-off m1) (fx+ p512 (fx+ (len s512) 1)))
+         (fx= (sri/sri-meta-opt-len m1) 3)
+         (fx= (sri/sri-meta-known-count m1) 4)
+         (fx= (sri/sri-meta-unknown-count m1) 1)
+         ;; tie-no-opt keeps opt-off=-1, opt-len=0 of FIRST sha512
+         (fx= (sri/sri-meta-rc m-tie) 0)
+         (fx= (sri/sri-meta-item-count m-tie) 2)
+         (fx= (sri/sri-meta-strongest-off m-tie) 7)
+         (fx= (sri/sri-meta-opt-off m-tie) -1)
+         (fx= (sri/sri-meta-opt-len m-tie) 0)
+         (fx= (sri/sri-meta-rc m-up) 0)
+         (fx= (sri/sri-meta-strongest-alg m-up) 3)
+         (fx= (sri/sri-meta-opt-off m-up) -1)
+         (fx= (sri/sri-meta-opt-len m-up) 0)
+         ;; duplicate digests preserved
+         (fx= (sri/sri-meta-rc m-dup) 0)
+         (fx= (sri/sri-meta-item-count m-dup) 2)
+         (fx= (sri/sri-meta-strongest-off m-dup) 7)
+         (fx= (sri/sri-meta-known-count m-dup) 2)
+         (fx= (sri/sri-canonical-size (u8-str dups) 0 (len dups) 0 1024) (fx+ (fx* 2 (len s256)) 1))
+         ;; unknown-only list leaves strongest slots at defaults
+         (fx= (sri/sri-meta-rc m-unk) 0)
+         (fx= (sri/sri-meta-item-count m-unk) 3)
+         (fx= (sri/sri-meta-strongest-alg m-unk) 0)
+         (fx= (sri/sri-meta-strongest-off m-unk) -1)
+         (fx= (sri/sri-meta-strongest-len m-unk) 0)
+         (fx= (sri/sri-meta-digest-off m-unk) -1)
+         (fx= (sri/sri-meta-digest-len m-unk) 0)
+         (fx= (sri/sri-meta-opt-off m-unk) -1)
+         (fx= (sri/sri-meta-opt-len m-unk) 0)
+         (fx= (sri/sri-meta-known-count m-unk) 0)
+         (fx= (sri/sri-meta-unknown-count m-unk) 3)
+         ;; empty list allowed: verify ALL 12 metadata slots on dirty and populated reuse
+         (meta-err? m-emp 0 -1)
+         (meta-err? m-emp0 0 -1)
+         (meta-err? m-emp-re 0 -1)
+         (fx= (sri/sri-strongest-alg-check eb 7 13 8 1024) 0)
+         ;; strongest-loop keeps higher rank regardless of order:
+         (fx= (sri/sri-strongest-alg-check (u8-str (cat s512 " " s256)) 0 (fx+ (len s512) 52) 0 256) 3)
+         (fx= (sri/sri-strongest-alg-check (u8-str (cat s384 " " s256)) 0 (fx+ (len s384) 52) 0 256) 2)
+         (fx= (sri/sri-strongest-alg-check (u8-str (cat s256 " " s384)) 0 (fx+ (len s384) 52) 0 256) 2)
+         ;; case-insensitive known algs + W3C vector + wrappers + constants
+         (fx= (sri/sri-meta-strongest-alg m-c1) 1)
+         (fx= (sri/sri-meta-strongest-alg m-c2) 2)
+         (fx= (sri/sri-meta-strongest-alg m-c3) 3)
+         (fx= (sri/sri-meta-rc m-f15) 0)
+         (fx= (sri/sri-meta-strongest-alg m-w3c) 2)
+         (fx= (sri/sri-strongest-alg-check (u8-str s256) 0 51 0 1152921504606846975) 1)
+         (fx= (sri/sri-validate (u8-str (sha256-hi)) 0 (len (sha256-hi)) 0 256) 0)
+         (sri/sri-valid? (u8-str (sha256-hi)) 0 (len (sha256-hi)) 0 256)
+         (not (sri/sri-valid? (u8-str "") 0 0 0 256))
+         (fx= (sri/sri-flag-none) 0)
+         (fx= (sri/sri-flag-allow-unknown-alg) 1)
+         (fx= (sri/sri-flag-allow-options) 2)
+         (fx= (sri/sri-flag-allow-noncanon-b64) 4)
+         (fx= (sri/sri-flag-allow-empty-list) 8)
+         (fx= (sri/sri-alg-unknown) 0)
+         (fx= (sri/sri-alg-sha256) 1)
+         (fx= (sri/sri-alg-sha384) 2)
+         (fx= (sri/sri-alg-sha512) 3)
+         (fx= (sri/sri-meta-len) 12))))
+
+;; Verify each policy flag bit (1, 2, 4, 8) enables ONLY its own rule and rejects the other three.
+(def- test-flag-isolation () -> bool
+  (let* ((unk (sha1-empty))
+         (opt (cat (sha256-empty) "?v=1"))
+         (nc1 "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFV=")
+         (nc2 "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPh==")
+         (nc2c "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPC==")
+         (emp "  \t\n ")
+         ;; Full VCHAR option string (0x21..0x3E and 0x40..0x7E, excluding '?')
+         (vchars "!#$%&'()*+,-./0123456789:;<=>@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~")
+         (opt-full (cat (sha256-empty) "?" vchars))
+         (m-vf (val-wrap opt-full 2 512)))
+    (and ;; Flag 0 rejects all four extensions
+         (expect-err-both? unk 0 256 -7 0)
+         (expect-err-both? opt 0 256 -11 51)
+         (expect-err-both? nc1 0 256 -9 49)
+         (expect-err-both? nc2 0 256 -9 92)
+         (expect-err-both? emp 0 256 -3 0)
+         ;; Flag 1 (UNKNOWN-ALG) accepts unk, still rejects opt (-11), nc1/nc2/ext-AC== (-9), emp (-3), and bad known digest (-10)
+         (fx= (sri/sri-meta-rc (val-wrap unk 1 256)) 0)
+         (expect-err-both? opt 1 256 -11 51)
+         (expect-err-both? nc1 1 256 -9 49)
+         (expect-err-both? nc2 1 256 -9 92)
+         (expect-err-both? nc2c 1 256 -9 92)
+         (expect-err-both? "ext-AC==" 1 256 -9 5)
+         (expect-err-both? "ext-AC==" 3 256 -9 5)
+         (expect-err-both? "ext-AC==" 9 256 -9 5)
+         (expect-err-both? "ext-AC==" 11 256 -9 5)
+         (expect-err-both? "ext-AC==?v=1" 3 256 -9 5)
+         (expect-err-both? emp 1 256 -3 0)
+         (expect-err-both? "sha256-AAA=" 1 256 -10 7)
+         (expect-err-both? "sha384-AAAA" 1 256 -10 7)
+         (expect-err-both? "sha512-AA==" 1 256 -10 7)
+         ;; Flag 2 (OPTIONS) accepts opt & all non-'?' VCHARs at EOF, still rejects unk/ext-AC== (-7), nc1/nc2 (-9), emp (-3)
+         (fx= (sri/sri-meta-rc (val-wrap opt 2 256)) 0)
+         (fx= (sri/sri-meta-rc m-vf) 0)
+         (fx= (sri/sri-meta-opt-off m-vf) (fx+ 7 (fx+ (len (sha256-empty)) 1)))
+         (fx= (sri/sri-meta-opt-len m-vf) (len vchars))
+         (expect-err-both? unk 2 256 -7 0)
+         (expect-err-both? "ext-AC==" 2 256 -7 0)
+         (expect-err-both? nc1 2 256 -9 49)
+         (expect-err-both? nc2 2 256 -9 92)
+         (expect-err-both? nc2c 2 256 -9 92)
+         (expect-err-both? emp 2 256 -3 0)
+         ;; Flag 4 (NONCANON-B64) accepts nc1 & nc2 (and ext-AC== with flag 1|4=5), still rejects unk (-7), opt (-11), emp (-3), bad len (-10)
+         (fx= (sri/sri-meta-rc (val-wrap nc1 4 256)) 0)
+         (fx= (sri/sri-meta-rc (val-wrap nc2 4 256)) 0)
+         (fx= (sri/sri-meta-rc (val-wrap nc2c 4 256)) 0)
+         (fx= (sri/sri-meta-rc (val-wrap "ext-AC==" 5 256)) 0)
+         (expect-err-both? unk 4 256 -7 0)
+         (expect-err-both? opt 4 256 -11 51)
+         (expect-err-both? emp 4 256 -3 0)
+         (expect-err-both? "sha256-AAA=" 4 256 -10 7)
+         (expect-err-both? "sha384-AAAA" 4 256 -10 7)
+         (expect-err-both? "sha512-AA==" 4 256 -10 7)
+         ;; Flag 8 (EMPTY-LIST) accepts emp & "", still rejects unk/ext-AC== (-7), opt (-11), nc1/nc2 (-9)
+         (fx= (sri/sri-meta-rc (val-wrap emp 8 256)) 0)
+         (fx= (sri/sri-meta-rc (val-wrap "" 8 256)) 0)
+         (expect-err-both? unk 8 256 -7 0)
+         (expect-err-both? "ext-AC==" 8 256 -7 0)
+         (expect-err-both? opt 8 256 -11 51)
+         (expect-err-both? nc1 8 256 -9 49)
+         (expect-err-both? nc2 8 256 -9 92)
+         (expect-err-both? nc2c 8 256 -9 92))))
+
+;; ============================================================================
+;; 4. All Error Codes (-1..-12) at start=0 and start>0 + Precedence Checks
+;; ============================================================================
+
+;; Test -1 bounds/flags/max-len (`end=len+1`, `start>end`, `-2^60`, `2^60-1`) and -2/-3/-4 at start=0 and start=7.
+(def- test-errors-1-to-4 () -> bool
+  (let* ((s256 (sha256-empty))
+         (b0 (u8-str s256))
+         (n0 (u8-vec-len b0))
+         (b7 (u8-wrap-sent s256 7 5 65))
+         (n7 (u8-vec-len b7))
+         (min-fx -1152921504606846976)
+         (max-fx 1152921504606846975)
+         ;; -4 illegal bytes at BOTH start=0 and start=7 across WSP, alg, b64, and options:
+         (nul0 (u8-wrap-byte-sent s256 0 4 65 10 0))
+         (nul7 (u8-wrap-byte-sent s256 7 4 65 10 0))
+         (vt0 (u8-wrap-byte-sent (cat " " s256) 0 4 65 0 11))
+         (vt7 (u8-wrap-byte-sent (cat " " s256) 7 4 65 0 11))
+         (ctl0 (u8-wrap-byte-sent s256 0 4 65 2 8))
+         (ctl7 (u8-wrap-byte-sent s256 7 4 65 2 31))
+         (del0 (u8-wrap-byte-sent s256 0 4 65 20 127))
+         (del7 (u8-wrap-byte-sent s256 7 4 65 20 127))
+         (hi-s (cat s256 "?a"))
+         (hi0 (u8-wrap-byte-sent hi-s 0 4 65 (fx+ (len s256) 1) 128))
+         (hi7 (u8-wrap-byte-sent hi-s 7 4 65 (fx+ (len s256) 1) 255)))
+    (and ;; -1: start < 0, start > n, end = n + 1 (at start=0 and start=7), start > end, bad flags, bad max-len
+         (check-span-err b0 -1 n0 0 100 -1 -1 t)
+         (check-span-err b0 (fx+ n0 1) (fx+ n0 1) 0 100 -1 -1 t)
+         (check-span-err b0 0 (fx+ n0 1) 0 100 -1 -1 t)
+         (check-span-err b7 7 (fx+ n7 1) 0 100 -1 -1 t)
+         (check-span-err b0 1 0 0 100 -1 -1 t)
+         (check-span-err b7 8 7 0 100 -1 -1 t)
+         (check-span-err b7 n7 (fx- n7 1) 0 100 -1 -1 t)
+         (check-span-err b0 0 n0 -1 100 -1 -1 t)
+         (check-span-err b7 7 58 16 100 -1 -1 t)
+         (check-span-err b7 7 58 255 100 -1 -1 t)
+         (check-span-err b0 0 n0 0 -1 -1 -1 t)
+         (check-span-err b7 min-fx 58 0 100 -1 -1 t)
+         (check-span-err b7 0 max-fx 0 100 -1 -1 t)
+         (check-span-err b7 min-fx max-fx 0 max-fx -1 -1 t)
+         ;; -2: exact max-len passes; max-len - 1 fails -2 before scanning illegal/unknown content
+         (fx= (sri/sri-meta-rc (val-wrap s256 0 (len s256))) 0)
+         (expect-err-both? s256 0 (fx- (len s256) 1) -2 (fx- (len s256) 1))
+         (expect-err-both? s256 0 0 -2 0)
+         (expect-err-both? "sha1-AAAA" 0 4 -2 4)
+         (check-span-err vt0 0 52 0 10 -2 10 t)
+         (check-span-err vt7 7 59 0 10 -2 17 t)
+         ;; -3: empty or WSP-only without flag 8 (err-off = start, even with leading WSP)
+         (expect-err-both? "" 0 100 -3 0)
+         (expect-err-both? " \t\r\n  " 0 100 -3 0)
+         (check-span-err (u8-wrap-byte-sent " \t\r\n  " 0 4 65 4 12) 0 6 0 100 -3 0 nil)
+         (check-span-err (u8-wrap-byte-sent " \t\r\n  " 7 4 65 4 12) 7 13 0 100 -3 7 nil)
+         ;; -4: NUL, BS, VT, US, DEL, 0x80, 0xFF at start=0 AND start=7, plus -11 precedence over -4 past '?'
+         (check-span-err nul0 0 n0 0 100 -4 10 t)
+         (check-span-err nul7 7 (fx+ 7 n0) 0 100 -4 17 t)
+         (check-span-err vt0 0 (fx+ n0 1) 0 100 -4 0 t)
+         (check-span-err vt7 7 (fx+ 8 n0) 0 100 -4 7 t)
+         (check-span-err ctl0 0 n0 0 100 -4 2 t)
+         (check-span-err ctl7 7 (fx+ 7 n0) 0 100 -4 9 t)
+         (check-span-err del0 0 n0 0 100 -4 20 t)
+         (check-span-err del7 7 (fx+ 7 n0) 0 100 -4 27 t)
+         (check-span-err hi0 0 (len hi-s) 2 100 -4 (fx+ (len s256) 1) t)
+         (check-span-err hi7 7 (fx+ 7 (len hi-s)) 2 100 -4 (fx+ 8 (len s256)) t)
+         (check-span-err hi0 0 (len hi-s) 0 100 -11 (len s256) t)
+         (check-span-err hi7 7 (fx+ 7 (len hi-s)) 0 100 -11 (fx+ 7 (len s256)) t))))
+
+;; Test error codes -5..-12 at start=0 and start=7 with varied non-NUL sentinels.
+(def- test-errors-5-to-12 () -> bool
+  (let ((s256 (sha256-empty))
+        (s384 (sha384-empty))
+        (s512 (sha512-empty)))
+    (and ;; -5: missing '-' separator
+         (expect-err-both? "sha256" 0 100 -5 6)
+         (expect-err-both? "sha256 foo" 0 100 -5 6)
+         (expect-err-both? "sha256?opt" 0 100 -5 6)
+         (expect-err-both? "  sha512\t" 0 100 -5 8)
+         ;; -6: invalid algorithm token
+         (expect-err-both? "-AAAA" 0 100 -6 0)
+         (expect-err-both? "  -AAAA" 0 100 -6 2)
+         (expect-err-both? "?opt" 2 100 -6 0)
+         (expect-err-both? "1sha-AAAA" 1 100 -6 0)
+         (expect-err-both? "a!b-AAAA" 1 100 -6 1)
+         (expect-err-both? "a/-AAAA" 1 100 -6 1)
+         (expect-err-both? "a:-AAAA" 1 100 -6 1)
+         (expect-err-both? "sha_256-AAAA" 1 100 -6 3)
+         (expect-err-both? "sha.256-AAAA" 1 100 -6 3)
+         ;; -7: unknown algorithm (`sha1-...`, `md5-...`, near-miss `sha*`)
+         (expect-err-both? (sha1-empty) 0 100 -7 0)
+         (expect-err-both? (md5-empty) 0 100 -7 0)
+         (expect-err-both? "a-AAAA" 0 100 -7 0)
+         (expect-err-both? "sxx256-AAAA" 0 100 -7 0)
+         (expect-err-both? "xha256-AAAA" 0 100 -7 0)
+         (expect-err-both? "sxa256-AAAA" 0 100 -7 0)
+         (expect-err-both? "sha224-AAAA" 0 100 -7 0)
+         (expect-err-both? "sha2560-AAAA" 0 100 -7 0)
+         (expect-err-both? "sha512256-AAAA" 0 100 -7 0)
+         (expect-err-both? "sha255-AAAA" 0 100 -7 0)
+         (expect-err-both? "sha385-AAAA" 0 100 -7 0)
+         (expect-err-both? "sha513-AAAA" 0 100 -7 0)
+         (expect-err-both? (cat "sha25x-" (substring s256 7 51)) 0 100 -7 0)
+         (expect-err-both? (cat "sha38x-" (substring s384 7 71)) 0 100 -7 0)
+         (expect-err-both? (cat "sha51x-" (substring s512 7 95)) 0 120 -7 0)
+         (expect-err-both? "sha-AAAA" 0 100 -7 0)
+         (expect-err-list? (cat s256 " " (sha1-empty)) 0 200 -7 (fx+ (len s256) 1))
+         ;; -8: invalid Base64 (empty, mod4!=0, bad chars '-'/'_'/'!', >2 '=', data after '=')
+         (expect-err-both? "sha256-" 0 100 -8 7)
+         (expect-err-both? "sha512-   " 0 100 -8 7)
+         (expect-err-both? "sha256-?opt" 2 100 -8 7)
+         (expect-err-both? "sha256-A" 0 100 -8 8)
+         (expect-err-both? "sha256-AA" 0 100 -8 9)
+         (expect-err-both? "sha256-AAA" 0 100 -8 10)
+         (expect-err-both? "sha256-AA!A" 0 100 -8 9)
+         (expect-err-both? "sha256-AA_A" 0 100 -8 9)
+         (expect-err-both? "sha256-AA-A" 0 100 -8 9)
+         (expect-err-both? "sha512-256-AAAA" 1 100 -8 10)
+         (expect-err-both? "sha256-A===" 0 100 -8 10)
+         (expect-err-both? "ext-====" 1 100 -8 6)
+         (expect-err-both? "ext-==" 1 100 -8 6)
+         (expect-err-both? "sha256-A=AA" 0 100 -8 9)
+         (expect-err-both? "sha256-=AAA" 0 100 -8 8)
+         (expect-err-both? "ext-=AAA" 1 100 -8 5)
+         (expect-err-both? "sha256-AA=A" 0 100 -8 10)
+         ;; -9: non-zero trailing Base64 padding bits (`=` and `==`), and -9 before -10 precedence
+         (expect-err-both? "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFV=" 0 100 -9 49)
+         (expect-err-both? "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFW=" 0 100 -9 49)
+         (expect-err-both? "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFX=" 0 100 -9 49)
+         (expect-err-both? "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPh==" 0 120 -9 92)
+         (expect-err-both? "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPp==" 0 120 -9 92)
+         (expect-err-both? "ext-AAB=" 1 100 -9 6)
+         (expect-err-both? "ext-AB==" 1 100 -9 5)
+         (expect-err-both? "ext-AC==" 1 100 -9 5)
+         (expect-err-both? "ext-AE==" 1 100 -9 5)
+         (expect-err-both? "ext-AI==" 1 100 -9 5)
+         (expect-err-both? "ext-Af==" 1 100 -9 5)
+         (expect-err-both? "sha256-AB==" 0 100 -9 8)
+         (expect-err-both? "sha256-AC==" 0 100 -9 8)
+         (expect-err-both? "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPC==" 0 120 -9 92)
+         (expect-err-both? "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPE==" 0 120 -9 92)
+         (expect-err-both? "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPI==" 0 120 -9 92)
+         ;; -10: known alg digest length / pad count mismatch (incl. wrong length WITH right '=' count for all 3 algs)
+         (expect-err-both? "sha256-AAA=" 0 100 -10 7)
+         (expect-err-both? "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" 0 100 -10 7)
+         (expect-err-both? "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" 0 100 -10 7)
+         (expect-err-both? "sha256-AA==" 0 100 -10 7)
+         (expect-err-both? "sha256-AAAA" 0 100 -10 7)
+         (expect-err-both? "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" 0 100 -10 7)
+         (expect-err-both? "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==" 0 100 -10 7)
+         (expect-err-both? "sha384-AAAA" 0 100 -10 7)
+         (expect-err-both? "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" 0 100 -10 7)
+         (expect-err-both? "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" 0 100 -10 7)
+         (expect-err-both? "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" 0 100 -10 7)
+         (expect-err-both? "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==" 0 100 -10 7)
+         (expect-err-both? (cat "sha384-" (substring s256 7 51)) 0 100 -10 7)
+         (expect-err-both? "sha512-AA==" 0 120 -10 7)
+         (expect-err-both? "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==" 0 120 -10 7)
+         (expect-err-both? "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==" 0 120 -10 7)
+         (expect-err-both? "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" 0 120 -10 7)
+         (expect-err-both? "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" 0 120 -10 7)
+         (expect-err-both? (cat "sha512-" (substring s384 7 71)) 0 120 -10 7)
+         ;; -11: '?' options forbidden
+         (expect-err-both? (cat s256 "?ct=text/js") 0 100 -11 (len s256))
+         (expect-err-both? (cat s384 "?") 0 100 -11 (len s384))
+         (expect-err-both? (cat s512 "??") 0 120 -11 (len s512))
+         ;; -12: '?' options empty (EOF or WSP) or containing duplicate '?'
+         (expect-err-both? (cat s256 "?") 2 100 -12 (len s256))
+         (expect-err-both? (cat s512 "? ") 2 120 -12 (len s512))
+         (expect-err-both? (cat s384 "?\t") 2 100 -12 (len s384))
+         (expect-err-list? (cat s256 "? " s384) 2 200 -12 (len s256))
+         (expect-err-both? (cat s256 "??") 2 100 -12 (fx+ (len s256) 1))
+         (expect-err-both? (cat s256 "?a?b") 2 100 -12 (fx+ (len s256) 2))
+         (expect-err-list? (cat s256 "?a=1 " s512 "?x?y") 2 250 -12 (fx+ (len s256) (fx+ 5 (fx+ (len s512) 2)))))))
+
+;; Verify a near-miss algorithm token fails -7 under flags=0 and parses as alg=0 under flags=1.
+(def- check-near-miss-alg? ((tok str)) -> bool
+  (let* ((b (u8-wrap-sent tok 7 5 63))
+         (en (fx+ 7 (len tok)))
+         ((mv !i64-vec) (sri/sri-validate-into b 7 en 1 200 (i64-vec-make 12 99)))
+         ((mi !i64-vec) (sri/sri-next-item-into b 7 en 1 200 (i64-vec-make 12 99)))
+         (sg (sri/sri-strongest-alg-check b 7 en 1 200)))
+    (and (expect-err-both? tok 0 200 -7 0)
+         (fx= (sri/sri-meta-rc mv) 0)
+         (fx= (sri/sri-meta-strongest-alg mv) 0)
+         (fx= (sri/sri-meta-known-count mv) 0)
+         (fx= (sri/sri-meta-unknown-count mv) 1)
+         (fx= (sri/sri-meta-rc mi) 0)
+         (fx= (sri/sri-meta-strongest-alg mi) 0)
+         (fx= (sri/sri-meta-known-count mi) 0)
+         (fx= (sri/sri-meta-unknown-count mi) 1)
+         (fx= sg 0))))
+
+;; Verify all tokens in `toks` are rejected as unknown algorithms (kills skipping any alg letter/digit).
+(def- check-near-miss-list? ((toks (list str))) -> bool
+  (cond
+    ((null toks) t)
+    ((not (check-near-miss-alg? (car toks))) nil)
+    (t (check-near-miss-list? (cdr toks)))))
+
+;; Test single-char/digit near-misses (< and > and upper/lower at every position 0..5) of sha256/384/512.
+(def- test-alg-near-misses () -> bool
+  (let ((d256 (substring (sha256-empty) 6 51))
+        (d384 (substring (sha384-empty) 6 71))
+        (d512 (substring (sha512-empty) 6 95)))
+    (check-near-miss-list?
+     (list (cat "aha256" d256) (cat "Xha256" d256) (cat "xha256" d256)
+           (cat "saa256" d256) (cat "sXa256" d256) (cat "sxa256" d256)
+           (cat "shX256" d256) (cat "shx256" d256) (cat "sh0256" d256)
+           (cat "sha056" d256) (cat "shaX56" d256) (cat "shax56" d256) (cat "sha356" d256) (cat "sha556" d256)
+           (cat "sha206" d256) (cat "sha2X6" d256) (cat "sha2x6" d256) (cat "sha286" d256) (cat "sha216" d256)
+           (cat "sha250" d256) (cat "sha25X" d256) (cat "sha25x" d256) (cat "sha254" d256) (cat "sha252" d256)
+           (cat "aha384" d384) (cat "Xha384" d384) (cat "xha384" d384)
+           (cat "saa384" d384) (cat "sXa384" d384) (cat "sxa384" d384)
+           (cat "shX384" d384) (cat "shx384" d384) (cat "sh0384" d384)
+           (cat "sha084" d384) (cat "shaX84" d384) (cat "shax84" d384) (cat "sha284" d384) (cat "sha584" d384)
+           (cat "sha304" d384) (cat "sha3X4" d384) (cat "sha3x4" d384) (cat "sha354" d384) (cat "sha314" d384)
+           (cat "sha380" d384) (cat "sha38X" d384) (cat "sha38x" d384) (cat "sha386" d384) (cat "sha382" d384)
+           (cat "aha512" d512) (cat "Xha512" d512) (cat "xha512" d512)
+           (cat "saa512" d512) (cat "sXa512" d512) (cat "sxa512" d512)
+           (cat "shX512" d512) (cat "shx512" d512) (cat "sh0512" d512)
+           (cat "sha012" d512) (cat "shaX12" d512) (cat "shax12" d512) (cat "sha212" d512) (cat "sha312" d512)
+           (cat "sha502" d512) (cat "sha5X2" d512) (cat "sha5x2" d512) (cat "sha552" d512) (cat "sha582" d512)
+           (cat "sha510" d512) (cat "sha51X" d512) (cat "sha51x" d512) (cat "sha516" d512) (cat "sha514" d512)))))
+
+;; Iterate through all items in `buf[cur..end)` and verify final EOF clears all 12 metadata slots.
+(def- iter-verify-eof ((buf &u8-vec) (cur i64) (end i64) (flags i64) (max-len i64)
+                       (meta !i64-vec) (seen i64)) -> i64
+  (let* (((m1 !i64-vec) (sri/sri-next-item-into buf cur end flags max-len meta))
+         (rc (sri/sri-meta-rc m1))
+         (ic (sri/sri-meta-item-count m1)))
+    (cond
+      ((not (fx= rc 0)) -1)
+      ((fx= ic 0) (if (meta-err? m1 0 -1) seen -1))
+      (t (let ((nxt (fx+ (sri/sri-meta-strongest-off m1) (sri/sri-meta-strongest-len m1))))
+           (iter-verify-eof buf nxt end flags max-len m1 (fx+ seen 1)))))))
+
+;; Verify valid slice `buf[st..en)` across validator, iterator+EOF, strongest-alg, and canonical emitter.
+(def- check-valid-slice-all ((buf &u8-vec) (st i64) (en i64) (flags i64) (max-len i64)
+                             (want-items i64) (want-alg i64) (want-olen i64)
+                             (want-canon str)) -> bool
+  (let* (((mv !i64-vec) (sri/sri-validate-into buf st en flags max-len (i64-vec-make 12 99)))
+         (it-cnt (iter-verify-eof buf st en flags max-len (i64-vec-make 12 99) 0))
+         (sg (sri/sri-strongest-alg-check buf st en flags max-len))
+         (wlen (len want-canon))
+         (cs (sri/sri-canonical-size buf st en flags max-len))
+         (ec (sri/sri-emit-canonical-check buf st en flags max-len (fx+ wlen 4) 2))
+         ((dst !u8-vec) (u8-vec-make (fx+ wlen 4) 171))
+         ((out !u8-vec) (sri/sri-emit-canonical-into buf st en flags max-len dst 2 (fx+ wlen 2)))
+         (want-v (u8-str want-canon)))
+    (and (fx= (sri/sri-meta-rc mv) 0)
+         (fx= (sri/sri-meta-err-off mv) -1)
+         (fx= (sri/sri-meta-item-count mv) want-items)
+         (fx= (sri/sri-meta-strongest-alg mv) want-alg)
+         (fx= (sri/sri-meta-opt-len mv) want-olen)
+         (fx= (sri/sri-validate buf st en flags max-len) 0)
+         (sri/sri-valid? buf st en flags max-len)
+         (fx= it-cnt want-items)
+         (fx= sg want-alg)
+         (fx= cs wlen)
+         (fx= ec wlen)
+         (all-byte? out 0 2 171)
+         (span-eq-loop out 2 want-v 0 0 wlen)
+         (all-byte? out (fx+ 2 wlen) (fx+ 4 wlen) 171))))
+
+;; Verify slice `s` at `start=0` and `start=7` when `post` (`?opt`, `????`, `=AAA`, etc.) sits right at `end`.
+(def- check-post-continuations? ((s str) (flags i64) (want-items i64) (want-alg i64)
+                                 (want-olen i64) (want-canon str) (posts (list str))) -> bool
+  (if (null posts)
+    t
+    (let* ((post (car posts))
+           (n (len s))
+           (b0 (u8-str (cat s post)))
+           (b7 (u8-str (cat "???????" s post))))
+      (if (and (check-valid-slice-all b0 0 n flags 512 want-items want-alg want-olen want-canon)
+               (check-valid-slice-all b7 7 (fx+ 7 n) flags 512 want-items want-alg want-olen want-canon))
+        (check-post-continuations? s flags want-items want-alg want-olen want-canon (cdr posts))
+        nil))))
+
+;; Test slice continuation stop at exact `end` with `?opt`/`????`/`=AAA`/` sha1-AAAA` right behind `end`.
+(def- test-slice-continuation () -> bool
+  (let* ((s256 (sha256-empty))
+         (s384 (sha384-empty))
+         (s512 (sha512-empty))
+         (s256-opt (cat s256 "?v=1"))
+         (pair-s (cat s256 " " s512))
+         (posts (list "?opt" "????" "?" "=AAA" " sha1-AAAA" "-AAA" "AAAA")))
+    (and (check-post-continuations? s256 0 1 1 0 s256 posts)
+         (check-post-continuations? s256 2 1 1 0 s256 posts)
+         (check-post-continuations? s384 0 1 2 0 s384 posts)
+         (check-post-continuations? s384 2 1 2 0 s384 posts)
+         (check-post-continuations? s512 0 1 3 0 s512 posts)
+         (check-post-continuations? s512 2 1 3 0 s512 posts)
+         (check-post-continuations? s256-opt 2 1 1 3 s256 posts)
+         (check-post-continuations? pair-s 0 2 3 0 pair-s posts)
+         (check-post-continuations? pair-s 2 2 3 0 pair-s posts)
+         (check-post-continuations? "" 8 0 0 0 "" posts)
+         (check-post-continuations? "  " 10 0 0 0 "" posts))))
+
+;; Test exact `max-len` pass and `max-len + 1` fail across ALL FOUR entrypoints (incl. iterator :489).
+(def- test-exact-max-len () -> bool
+  (let* ((s256 (sha256-empty))
+         (s512 (sha512-empty))
+         (pair-s (cat s256 " " s512))
+         (n1 (len s256))
+         (np (len pair-s))
+         (b1-0 (u8-str (cat s256 "?opt")))
+         (b1-7 (u8-str (cat "???????" s256 "?opt")))
+         (bp-0 (u8-str (cat pair-s "?opt")))
+         (bp-7 (u8-str (cat "???????" pair-s "?opt")))
+         (be (u8-str "?????"))
+         ;; Step 2 of iterator on `pair-s` (`cur = 51`, remaining `end - cur = 96` vs `95`):
+         ((mi2-ok !i64-vec) (sri/sri-next-item-into bp-7 58 (fx+ 7 np) 0 96 (i64-vec-make 12 99)))
+         ((mi2-err !i64-vec) (sri/sri-next-item-into bp-7 58 (fx+ 7 np) 0 95 (i64-vec-make 12 99)))
+         ;; EOF step of iterator with `cur == end` and `max-len = 0` (`end - cur = 0 == max-len`):
+         ((mi-eof0 !i64-vec) (sri/sri-next-item-into be 0 0 0 0 (i64-vec-make 12 99)))
+         ((mi-eof5 !i64-vec) (sri/sri-next-item-into be 5 5 0 0 (i64-vec-make 12 99))))
+    (and ;; Exact `max-len == span` succeeds across validate, iterator, strongest-alg-check, and canonical:
+         (check-valid-slice-all b1-0 0 n1 0 n1 1 1 0 s256)
+         (check-valid-slice-all b1-7 7 (fx+ 7 n1) 0 n1 1 1 0 s256)
+         (check-valid-slice-all bp-0 0 np 0 np 2 3 0 pair-s)
+         (check-valid-slice-all bp-7 7 (fx+ 7 np) 0 np 2 3 0 pair-s)
+         ;; Exact `max-len = 0` on empty slices (`0..0` and `n..n` at buffer end):
+         (check-valid-slice-all be 0 0 8 0 0 0 0 "")
+         (check-valid-slice-all be 5 5 8 0 0 0 0 "")
+         (meta-err? mi-eof0 0 -1)
+         (meta-err? mi-eof5 0 -1)
+         (fx= (sri/sri-meta-rc mi2-ok) 0)
+         (fx= (sri/sri-meta-strongest-alg mi2-ok) 3)
+         (meta-err? mi2-err -2 (fx+ 58 95))
+         ;; `span = max-len + 1` (`max-len = span - 1` or `end + 1` vs `max-len = span`) fails -2 on ALL 4 entrypoints:
+         (check-span-err b1-0 0 n1 0 (fx- n1 1) -2 (fx- n1 1) t)
+         (check-span-err b1-7 7 (fx+ 7 n1) 0 (fx- n1 1) -2 (fx+ 7 (fx- n1 1)) t)
+         (check-span-err b1-0 0 (fx+ n1 1) 2 n1 -2 n1 t)
+         (check-span-err b1-7 7 (fx+ 8 n1) 2 n1 -2 (fx+ 7 n1) t)
+         (check-span-err bp-0 0 np 0 (fx- np 1) -2 (fx- np 1) t)
+         (check-span-err bp-7 7 (fx+ 7 np) 0 (fx- np 1) -2 (fx+ 7 (fx- np 1)) t)
+         (check-span-err (u8-str " ") 0 1 8 0 -2 0 t)
+         (check-span-err (u8-str "??????? ") 7 8 8 0 -2 7 t))))
+
+;; ============================================================================
+;; 5. Exhaustive 64-Char Base64 Padding + Canonical Masking & 256-Byte Sweeps
+;; ============================================================================
+
+;; Exhaustively verify all 64 Base64 chars at sha256 char 49 across validate, iterator, scalar, and emitter.
+(def- check-b64-pad-256 ((buf !u8-vec) (dst !u8-vec) (v i64)) -> bool
+  (if (fx>= v 64)
+    t
+    (let* (((b1 !u8-vec) (u8-vec-set buf 49 (b64-ch v)))
+           ((mv0 !i64-vec) (sri/sri-validate-into b1 0 51 0 100 (i64-vec-make 12 99)))
+           ((mi0 !i64-vec) (sri/sri-next-item-into b1 0 51 0 100 (i64-vec-make 12 99)))
+           ((mv4 !i64-vec) (sri/sri-validate-into b1 0 51 4 100 (i64-vec-make 12 99)))
+           ((mi4 !i64-vec) (sri/sri-next-item-into b1 0 51 4 100 (i64-vec-make 12 99)))
+           (rc-strict (sri/sri-strongest-alg-check b1 0 51 0 100))
+           (rc-lax (sri/sri-strongest-alg-check b1 0 51 4 100))
+           (cs-strict (sri/sri-canonical-size b1 0 51 0 100))
+           ((d1 !u8-vec) (sri/sri-emit-canonical-into b1 0 51 4 100 dst 0 51))
+           (want-ch (b64-ch (fxand v 60)))
+           (ok-strict (if (fx= (fxand v 3) 0)
+                        (and (fx= (sri/sri-meta-rc mv0) 0) (fx= (sri/sri-meta-strongest-alg mv0) 1)
+                             (fx= (sri/sri-meta-rc mi0) 0) (fx= (sri/sri-meta-strongest-alg mi0) 1)
+                             (fx= rc-strict 1) (fx= cs-strict 51))
+                        (and (meta-err? mv0 -9 49) (meta-err? mi0 -9 49)
+                             (fx= rc-strict -9) (fx= cs-strict -9)))))
+      (if (and ok-strict
+               (fx= (sri/sri-meta-rc mv4) 0) (fx= (sri/sri-meta-strongest-alg mv4) 1)
+               (fx= (sri/sri-meta-rc mi4) 0) (fx= (sri/sri-meta-strongest-alg mi4) 1)
+               (fx= rc-lax 1) (fx= (u8-vec-ref d1 49) want-ch)
+               (fx= (sri/sri-validate d1 0 51 0 100) 0)
+               (fx= (sri/sri-strongest-alg-check d1 0 51 0 100) 1))
+        (check-b64-pad-256 b1 d1 (fx+ v 1))
+        nil))))
+
+;; Exhaustively verify all 64 Base64 chars at sha384 char 70 across validate, iterator, scalar, and emitter.
+(def- check-b64-pad-384 ((buf !u8-vec) (dst !u8-vec) (v i64)) -> bool
+  (if (fx>= v 64)
+    t
+    (let* ((ch (b64-ch v))
+           ((b1 !u8-vec) (u8-vec-set buf 70 ch))
+           ((mv !i64-vec) (sri/sri-validate-into b1 0 71 0 100 (i64-vec-make 12 99)))
+           ((mi !i64-vec) (sri/sri-next-item-into b1 0 71 0 100 (i64-vec-make 12 99)))
+           (rc (sri/sri-strongest-alg-check b1 0 71 0 100))
+           ((d1 !u8-vec) (sri/sri-emit-canonical-into b1 0 71 0 100 dst 0 71)))
+      (if (and (fx= (sri/sri-meta-rc mv) 0) (fx= (sri/sri-meta-strongest-alg mv) 2)
+               (fx= (sri/sri-meta-rc mi) 0) (fx= (sri/sri-meta-strongest-alg mi) 2)
+               (fx= rc 2) (span-eq-loop d1 0 b1 0 0 71))
+        (check-b64-pad-384 b1 d1 (fx+ v 1))
+        nil))))
+
+;; Exhaustively verify all 64 Base64 chars at sha512 char 92 across validate, iterator, scalar, and emitter.
+(def- check-b64-pad-512 ((buf !u8-vec) (dst !u8-vec) (v i64)) -> bool
+  (if (fx>= v 64)
+    t
+    (let* (((b1 !u8-vec) (u8-vec-set buf 92 (b64-ch v)))
+           ((mv0 !i64-vec) (sri/sri-validate-into b1 0 95 0 120 (i64-vec-make 12 99)))
+           ((mi0 !i64-vec) (sri/sri-next-item-into b1 0 95 0 120 (i64-vec-make 12 99)))
+           ((mv4 !i64-vec) (sri/sri-validate-into b1 0 95 4 120 (i64-vec-make 12 99)))
+           ((mi4 !i64-vec) (sri/sri-next-item-into b1 0 95 4 120 (i64-vec-make 12 99)))
+           (rc-strict (sri/sri-strongest-alg-check b1 0 95 0 120))
+           (rc-lax (sri/sri-strongest-alg-check b1 0 95 4 120))
+           (cs-strict (sri/sri-canonical-size b1 0 95 0 120))
+           ((d1 !u8-vec) (sri/sri-emit-canonical-into b1 0 95 4 120 dst 0 95))
+           (want-ch (b64-ch (fxand v 48)))
+           (ok-strict (if (fx= (fxand v 15) 0)
+                        (and (fx= (sri/sri-meta-rc mv0) 0) (fx= (sri/sri-meta-strongest-alg mv0) 3)
+                             (fx= (sri/sri-meta-rc mi0) 0) (fx= (sri/sri-meta-strongest-alg mi0) 3)
+                             (fx= rc-strict 3) (fx= cs-strict 95))
+                        (and (meta-err? mv0 -9 92) (meta-err? mi0 -9 92)
+                             (fx= rc-strict -9) (fx= cs-strict -9)))))
+      (if (and ok-strict
+               (fx= (sri/sri-meta-rc mv4) 0) (fx= (sri/sri-meta-strongest-alg mv4) 3)
+               (fx= (sri/sri-meta-rc mi4) 0) (fx= (sri/sri-meta-strongest-alg mi4) 3)
+               (fx= rc-lax 3) (fx= (u8-vec-ref d1 92) want-ch)
+               (fx= (sri/sri-validate d1 0 95 0 120) 0)
+               (fx= (sri/sri-strongest-alg-check d1 0 95 0 120) 3))
+        (check-b64-pad-512 b1 d1 (fx+ v 1))
+        nil))))
+
+;; Exhaustively verify all 256 byte values in leading/alg-start position across both scanners.
+(def- check-all-bytes-sep ((buf !u8-vec) (b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* (((b1 !u8-vec) (u8-vec-set buf 0 b))
+           ((mv !i64-vec) (sri/sri-validate-into b1 0 52 0 100 (i64-vec-make 12 99)))
+           ((mi !i64-vec) (sri/sri-next-item-into b1 0 52 0 100 (i64-vec-make 12 99)))
+           (rc (sri/sri-strongest-alg-check b1 0 52 0 100))
+           (is-wsp (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+           (is-ill (or (fx< b 32) (fx> b 126)))
+           (is-alpha (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+           (ok (cond
+                 (is-wsp (and (fx= rc 1) (fx= (sri/sri-meta-rc mv) 0) (fx= (sri/sri-meta-rc mi) 0)))
+                 (is-ill (and (fx= rc -4) (meta-err? mv -4 0) (meta-err? mi -4 0)))
+                 (is-alpha (and (fx= rc -7) (meta-err? mv -7 0) (meta-err? mi -7 0)))
+                 (t (and (fx= rc -6) (meta-err? mv -6 0) (meta-err? mi -6 0))))))
+      (if ok (check-all-bytes-sep b1 (fx+ b 1)) nil))))
+
+;; Exhaustively verify all 256 byte values inside `?options` body (`?` + byte + `'a'`) across both scanners.
+(def- check-all-bytes-opt ((buf !u8-vec) (b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* (((b1 !u8-vec) (u8-vec-set buf 52 b))
+           ((mv !i64-vec) (sri/sri-validate-into b1 0 54 2 100 (i64-vec-make 12 99)))
+           ((mi !i64-vec) (sri/sri-next-item-into b1 0 54 2 100 (i64-vec-make 12 99)))
+           (rc (sri/sri-strongest-alg-check b1 0 54 2 100))
+           (is-wsp (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+           (is-ill (or (fx< b 32) (fx> b 126)))
+           (ok (cond
+                 ;; If byte 52 is WSP, options right after '?' at 51 are empty -> -12!
+                 (is-wsp (and (fx= rc -12) (meta-err? mv -12 51) (meta-err? mi -12 51)))
+                 (is-ill (and (fx= rc -4) (meta-err? mv -4 52) (meta-err? mi -4 52)))
+                 ((fx= b 63) (and (fx= rc -12) (meta-err? mv -12 52) (meta-err? mi -12 52)))
+                 (t (and (fx= rc 1) (fx= (sri/sri-meta-rc mv) 0) (fx= (sri/sri-meta-rc mi) 0))))))
+      (if ok (check-all-bytes-opt b1 (fx+ b 1)) nil))))
+
+;; Exhaustively verify all 256 byte values in algorithm tail position (`"a"` + byte + `"-AAAA"`).
+(def- check-all-bytes-alg-tail ((buf !u8-vec) (b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* (((b1 !u8-vec) (u8-vec-set buf 1 b))
+           ((mv !i64-vec) (sri/sri-validate-into b1 0 7 1 100 (i64-vec-make 12 99)))
+           ((mi !i64-vec) (sri/sri-next-item-into b1 0 7 1 100 (i64-vec-make 12 99)))
+           (rc (sri/sri-strongest-alg-check b1 0 7 1 100))
+           (is-wsp (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+           (is-ill (or (fx< b 32) (fx> b 126)))
+           (is-alnum (or (and (fx>= b 65) (fx<= b 90))
+                         (and (fx>= b 97) (fx<= b 122))
+                         (and (fx>= b 48) (fx<= b 57))))
+           (ok (cond
+                 (is-wsp (and (fx= rc -5) (meta-err? mv -5 1) (meta-err? mi -5 1)))
+                 ((fx= b 63) (and (fx= rc -5) (meta-err? mv -5 1) (meta-err? mi -5 1)))
+                 (is-ill (and (fx= rc -4) (meta-err? mv -4 1) (meta-err? mi -4 1)))
+                 ;; If b == '-', item is "a--AAAA" where second '-' in b64 fails -8 at index 2!
+                 ((fx= b 45) (and (fx= rc -8) (meta-err? mv -8 2) (meta-err? mi -8 2)))
+                 (is-alnum (and (fx= rc 0) (fx= (sri/sri-meta-rc mv) 0) (fx= (sri/sri-meta-rc mi) 0)))
+                 (t (and (fx= rc -6) (meta-err? mv -6 1) (meta-err? mi -6 1))))))
+      (if ok (check-all-bytes-alg-tail b1 (fx+ b 1)) nil))))
+
+;; Exhaustively verify all 256 byte values inside Base64 body (`"a-"` + byte + `"AAA"`).
+(def- check-all-bytes-b64 ((buf !u8-vec) (b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* (((b1 !u8-vec) (u8-vec-set buf 2 b))
+           ((mv !i64-vec) (sri/sri-validate-into b1 0 6 1 100 (i64-vec-make 12 99)))
+           ((mi !i64-vec) (sri/sri-next-item-into b1 0 6 1 100 (i64-vec-make 12 99)))
+           (rc (sri/sri-strongest-alg-check b1 0 6 1 100))
+           (is-wsp (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+           (is-ill (or (fx< b 32) (fx> b 126)))
+           (is-b64 (or (and (fx>= b 65) (fx<= b 90))
+                       (and (fx>= b 97) (fx<= b 122))
+                       (and (fx>= b 48) (fx<= b 57))
+                       (fx= b 43)
+                       (fx= b 47)))
+           (ok (cond
+                 ;; WSP or '?' at digest start => empty digest (-8 at 2); '=' => data after '=' (-8 at 3)
+                 ((or is-wsp (fx= b 63)) (and (fx= rc -8) (meta-err? mv -8 2) (meta-err? mi -8 2)))
+                 (is-ill (and (fx= rc -4) (meta-err? mv -4 2) (meta-err? mi -4 2)))
+                 (is-b64 (and (fx= rc 0) (fx= (sri/sri-meta-rc mv) 0) (fx= (sri/sri-meta-rc mi) 0)))
+                 ((fx= b 61) (and (fx= rc -8) (meta-err? mv -8 3) (meta-err? mi -8 3)))
+                 (t (and (fx= rc -8) (meta-err? mv -8 2) (meta-err? mi -8 2))))))
+      (if ok (check-all-bytes-b64 b1 (fx+ b 1)) nil))))
+
+;; Run all exhaustive character and byte-class sweeps.
+(def- test-exhaustive-chars () -> bool
+  (let* (((b256 !u8-vec) (wrap-fill (u8-vec-make 51 0) (sha256-empty) 0 0 51))
+         ((d256 !u8-vec) (u8-vec-make 51 0))
+         ((b384 !u8-vec) (wrap-fill (u8-vec-make 71 0) (sha384-empty) 0 0 71))
+         ((d384 !u8-vec) (u8-vec-make 71 0))
+         ((b512 !u8-vec) (wrap-fill (u8-vec-make 95 0) (sha512-empty) 0 0 95))
+         ((d512 !u8-vec) (u8-vec-make 95 0))
+         ((bsep !u8-vec) (wrap-fill (u8-vec-make 52 32) (sha256-empty) 1 0 51))
+         ((bopt !u8-vec) (wrap-fill (u8-vec-make 54 97) (cat (sha256-empty) "?aa") 0 0 54))
+         ((batl !u8-vec) (wrap-fill (u8-vec-make 7 97) "aa-AAAA" 0 0 7))
+         ((bb64 !u8-vec) (wrap-fill (u8-vec-make 6 65) "a-AAAA" 0 0 6)))
+    (and (check-b64-pad-256 b256 d256 0)
+         (check-b64-pad-384 b384 d384 0)
+         (check-b64-pad-512 b512 d512 0)
+         (check-all-bytes-sep bsep 0)
+         (check-all-bytes-opt bopt 0)
+         (check-all-bytes-alg-tail batl 0)
+         (check-all-bytes-b64 bb64 0))))
+
+;; ============================================================================
+;; 6. Metadata Layout, Short/Tail Contracts & Wide-Int Slot Reader Guards
+;; ============================================================================
+
+;; Verify all valid status codes -12..0 round-trip through `sri-meta-rc`.
+(def- check-valid-rcs ((rc i64)) -> bool
+  (if (fx< rc -12)
+    t
+    (let (((m !i64-vec) (i64-vec-set (sri/sri-meta-new) 0 rc)))
+      (if (fx= (sri/sri-meta-rc m) rc)
+        (check-valid-rcs (fx- rc 1))
+        nil))))
+
+;; Verify 12-slot reuse, tail >= 12 untouched, short < 12 untouched, and wide-int accessors.
+(def- test-meta-contracts () -> bool
+  (let* ((s256 (sha256-empty))
+         (b (u8-str s256))
+         ((m16 !i64-vec) (i64-vec-make 16 777))
+         ((m16b !i64-vec) (sri/sri-validate-into b 0 51 0 100 m16))
+         (tail-ok (and (fx= (i64-vec-ref m16b 12) 777)
+                       (fx= (i64-vec-ref m16b 13) 777)
+                       (fx= (i64-vec-ref m16b 14) 777)
+                       (fx= (i64-vec-ref m16b 15) 777)))
+         ((m16c !i64-vec) (sri/sri-validate-into b 0 51 16 100 m16b))
+         (reset-ok (and (meta-err? m16c -1 -1)
+                        (fx= (i64-vec-ref m16c 12) 777)
+                        (fx= (i64-vec-ref m16c 15) 777)))
+         ;; Fresh `sri-meta-new` has exact length 12 and cleared `(-1, -1)` error defaults:
+         (m-fresh (sri/sri-meta-new))
+         (fresh-ok (and (fx= (i64-vec-len m-fresh) 12) (meta-err? m-fresh -1 -1)))
+         ;; Short meta (len 11 with 42s, len 11 with 0s, and len 0) untouched and all 12 accessors return -1
+         ((m11 !i64-vec) (i64-vec-make 11 42))
+         ((m11b !i64-vec) (sri/sri-validate-into b 0 51 0 100 m11))
+         ((m11c !i64-vec) (sri/sri-next-item-into b 0 51 0 100 m11b))
+         (m11z (i64-vec-make 11 0))
+         (m0-short (i64-vec-make 0 0))
+         (short-ok (and (fx= (i64-vec-ref m11c 0) 42)
+                        (fx= (i64-vec-ref m11c 10) 42)
+                        (all-accessors-eq? m11c -1)
+                        (all-accessors-eq? m11z -1)
+                        (all-accessors-eq? m0-short -1)))
+         ;; Raw wide 64-bit values outside signed 61-bit fixnum range:
+         ;; INT64_MAX (0x7FFFFFFFFFFFFFFF), INT64_MIN (0x8000000000000000),
+         ;; 2^60 (0x1000000000000000), -2^60 - 1 (0xEFFFFFFFFFFFFFFF)
+         (m-intmax (mk-raw-i64-vec 127 255))
+         (m-intmin (mk-raw-i64-vec 128 0))
+         (m-2p60 (mk-raw-i64-vec 16 0))
+         (m-neg2p60m1 (mk-raw-i64-vec 239 255))
+         ;; Exact fixnum boundaries: 2^60 - 1 and -2^60
+         (max-fx 1152921504606846975)
+         (min-fx -1152921504606846976)
+         (m-maxfx (i64-vec-make 12 max-fx))
+         (m-minfx (i64-vec-make 12 min-fx))
+         (m-neg13 (i64-vec-make 12 -13))
+         (m-pos1 (i64-vec-make 12 1)))
+    (and fresh-ok tail-ok reset-ok short-ok
+         (all-accessors-eq? m-intmax -1)
+         (all-accessors-eq? m-intmin -1)
+         (all-accessors-eq? m-2p60 -1)
+         (all-accessors-eq? m-neg2p60m1 -1)
+         (fx= (sri/sri-meta-rc m-maxfx) -1)
+         (fx= (sri/sri-meta-err-off m-maxfx) max-fx)
+         (fx= (sri/sri-meta-item-count m-maxfx) max-fx)
+         (fx= (sri/sri-meta-strongest-alg m-maxfx) max-fx)
+         (fx= (sri/sri-meta-strongest-off m-maxfx) max-fx)
+         (fx= (sri/sri-meta-strongest-len m-maxfx) max-fx)
+         (fx= (sri/sri-meta-digest-off m-maxfx) max-fx)
+         (fx= (sri/sri-meta-digest-len m-maxfx) max-fx)
+         (fx= (sri/sri-meta-opt-off m-maxfx) max-fx)
+         (fx= (sri/sri-meta-opt-len m-maxfx) max-fx)
+         (fx= (sri/sri-meta-known-count m-maxfx) max-fx)
+         (fx= (sri/sri-meta-unknown-count m-maxfx) max-fx)
+         (fx= (sri/sri-meta-rc m-minfx) -1)
+         (fx= (sri/sri-meta-err-off m-minfx) min-fx)
+         (fx= (sri/sri-meta-item-count m-minfx) min-fx)
+         (fx= (sri/sri-meta-strongest-alg m-minfx) min-fx)
+         (fx= (sri/sri-meta-strongest-off m-minfx) min-fx)
+         (fx= (sri/sri-meta-strongest-len m-minfx) min-fx)
+         (fx= (sri/sri-meta-digest-off m-minfx) min-fx)
+         (fx= (sri/sri-meta-digest-len m-minfx) min-fx)
+         (fx= (sri/sri-meta-opt-off m-minfx) min-fx)
+         (fx= (sri/sri-meta-opt-len m-minfx) min-fx)
+         (fx= (sri/sri-meta-known-count m-minfx) min-fx)
+         (fx= (sri/sri-meta-unknown-count m-minfx) min-fx)
+         (fx= (sri/sri-meta-rc m-neg13) -1)
+         (fx= (sri/sri-meta-err-off m-neg13) -13)
+         (fx= (sri/sri-meta-rc m-pos1) -1)
+         (fx= (sri/sri-meta-item-count m-pos1) 1)
+         (check-valid-rcs 0))))
+
+;; ============================================================================
+;; 7. Streaming Iterator & Canonical Emitter Boundary Tests
+;; ============================================================================
+
+;; Verify HTML WSP byte `w` (incl. FF 0x0C) terminates `?x` with `opt-len == 1` across all entrypoints.
+(def- check-opt-wsp-term? ((wsps (list i64))) -> bool
+  (if (null wsps)
+    t
+    (let* ((w (car wsps))
+           (s256 (sha256-empty))
+           (s512 (sha512-empty))
+           (b1-0 (u8-wrap-byte-sent (cat s256 "?x ") 0 0 65 53 w))
+           (b1-7 (u8-wrap-byte-sent (cat s256 "?x ") 7 5 65 53 w))
+           (b2-0 (u8-wrap-byte-sent (cat s256 "?x " s512) 0 0 65 53 w))
+           (want2 (cat s256 " " s512))
+           ((mv0 !i64-vec) (sri/sri-validate-into b1-0 0 54 2 200 (i64-vec-make 12 99)))
+           ((mi0 !i64-vec) (sri/sri-next-item-into b1-0 0 54 2 200 (i64-vec-make 12 99)))
+           (ok-mi0 (and (fx= (sri/sri-meta-rc mi0) 0)
+                        (fx= (sri/sri-meta-strongest-len mi0) 53)
+                        (fx= (sri/sri-meta-opt-off mi0) 52)
+                        (fx= (sri/sri-meta-opt-len mi0) 1)))
+           ((mi0-eof !i64-vec) (sri/sri-next-item-into b1-0 53 54 2 200 mi0))
+           ((mv7 !i64-vec) (sri/sri-validate-into b1-7 7 61 2 200 (i64-vec-make 12 99)))
+           ((mi7 !i64-vec) (sri/sri-next-item-into b1-7 7 61 2 200 (i64-vec-make 12 99))))
+      (if (and (fx= (sri/sri-meta-rc mv0) 0)
+               (fx= (sri/sri-meta-strongest-len mv0) 53)
+               (fx= (sri/sri-meta-opt-off mv0) 52)
+               (fx= (sri/sri-meta-opt-len mv0) 1)
+               ok-mi0
+               (meta-err? mi0-eof 0 -1)
+               (fx= (sri/sri-meta-rc mv7) 0)
+               (fx= (sri/sri-meta-opt-off mv7) 59)
+               (fx= (sri/sri-meta-opt-len mv7) 1)
+               (fx= (sri/sri-meta-rc mi7) 0)
+               (fx= (sri/sri-meta-opt-off mi7) 59)
+               (fx= (sri/sri-meta-opt-len mi7) 1)
+               (check-valid-slice-all b2-0 0 149 2 256 2 3 0 want2))
+        (check-opt-wsp-term? (cdr wsps))
+        nil))))
+
+;; Test streaming `sri-next-item-into` across mixed items, unknown items, EOF without flag 8, and errors.
+(def- test-streaming-iterator () -> bool
+  (let* ((s256 (sha256-empty))
+         (s384 (sha384-empty))
+         (src (cat "  SHA256-" (substring s256 7 51) "?p=1\tblake2-AAAA?q=22 " s384 "  "))
+         (b (u8-wrap-sent src 5 4 65))
+         (end (fx+ 5 (len src)))
+         ((m0 !i64-vec) (sri/sri-meta-new))
+         ((m1 !i64-vec) (sri/sri-next-item-into b 5 end 3 512 m0))
+         (ok1 (and (fx= (sri/sri-meta-rc m1) 0)
+                   (fx= (sri/sri-meta-item-count m1) 1)
+                   (fx= (sri/sri-meta-strongest-alg m1) 1)
+                   (fx= (sri/sri-meta-strongest-off m1) 7)
+                   (fx= (sri/sri-meta-strongest-len m1) 55)
+                   (fx= (sri/sri-meta-digest-off m1) 14)
+                   (fx= (sri/sri-meta-digest-len m1) 44)
+                   (fx= (sri/sri-meta-opt-off m1) 59)
+                   (fx= (sri/sri-meta-opt-len m1) 3)
+                   (fx= (sri/sri-meta-known-count m1) 1)
+                   (fx= (sri/sri-meta-unknown-count m1) 0)))
+         (c2 (fx+ (sri/sri-meta-strongest-off m1) (sri/sri-meta-strongest-len m1)))
+         ((m2 !i64-vec) (sri/sri-next-item-into b c2 end 3 512 m1))
+         (ok2 (and (fx= (sri/sri-meta-rc m2) 0)
+                   (fx= (sri/sri-meta-err-off m2) -1)
+                   (fx= (sri/sri-meta-item-count m2) 1)
+                   (fx= (sri/sri-meta-strongest-alg m2) 0)
+                   (fx= (sri/sri-meta-strongest-off m2) 63)
+                   (fx= (sri/sri-meta-strongest-len m2) 16)
+                   (fx= (sri/sri-meta-digest-off m2) 70)
+                   (fx= (sri/sri-meta-digest-len m2) 4)
+                   (fx= (sri/sri-meta-opt-off m2) 75)
+                   (fx= (sri/sri-meta-opt-len m2) 4)
+                   (fx= (sri/sri-meta-known-count m2) 0)
+                   (fx= (sri/sri-meta-unknown-count m2) 1)))
+         (c3 (fx+ (sri/sri-meta-strongest-off m2) (sri/sri-meta-strongest-len m2)))
+         ((m3 !i64-vec) (sri/sri-next-item-into b c3 end 3 512 m2))
+         (ok3 (and (fx= (sri/sri-meta-rc m3) 0)
+                   (fx= (sri/sri-meta-item-count m3) 1)
+                   (fx= (sri/sri-meta-strongest-alg m3) 2)
+                   (fx= (sri/sri-meta-opt-off m3) -1)
+                   (fx= (sri/sri-meta-opt-len m3) 0)))
+         (c4 (fx+ (sri/sri-meta-strongest-off m3) (sri/sri-meta-strongest-len m3)))
+         ;; Trailing WSP yields rc=0 and resets ALL 12 metadata slots even without FLAG-ALLOW-EMPTY-LIST:
+         ((m4 !i64-vec) (sri/sri-next-item-into b c4 end 0 512 m3))
+         (ok4 (meta-err? m4 0 -1))
+         ;; Also verify ALL 12 slots reset at EOF right after an unknown+options item (`m2` reuse):
+         ((m2b !i64-vec) (sri/sri-next-item-into b c2 c3 3 512 (i64-vec-make 12 99)))
+         ((m2-eof !i64-vec) (sri/sri-next-item-into b c3 c3 0 0 m2b))
+         (ok2-eof (meta-err? m2-eof 0 -1))
+         ;; Iterator on non-6-char unknown alg `ext-AAAA?ok` with flags=3: slot 8 (opt-off) == 9:
+         (ext-b0 (u8-str "ext-AAAA?ok"))
+         ((m-ext0 !i64-vec) (sri/sri-next-item-into ext-b0 0 11 3 64 (i64-vec-make 12 99)))
+         (ext-b7 (u8-wrap-sent "ext-AAAA?ok" 7 5 65))
+         ((m-ext7 !i64-vec) (sri/sri-next-item-into ext-b7 7 18 3 64 (i64-vec-make 12 99)))
+         (ok-ext (and (fx= (sri/sri-meta-rc m-ext0) 0)
+                      (fx= (sri/sri-meta-err-off m-ext0) -1)
+                      (fx= (sri/sri-meta-item-count m-ext0) 1)
+                      (fx= (sri/sri-meta-strongest-alg m-ext0) 0)
+                      (fx= (sri/sri-meta-strongest-off m-ext0) 0)
+                      (fx= (sri/sri-meta-strongest-len m-ext0) 11)
+                      (fx= (sri/sri-meta-digest-off m-ext0) 4)
+                      (fx= (sri/sri-meta-digest-len m-ext0) 4)
+                      (fx= (i64-vec-ref m-ext0 8) 9)
+                      (fx= (sri/sri-meta-opt-off m-ext0) 9)
+                      (fx= (sri/sri-meta-opt-len m-ext0) 2)
+                      (fx= (sri/sri-meta-known-count m-ext0) 0)
+                      (fx= (sri/sri-meta-unknown-count m-ext0) 1)
+                      (fx= (sri/sri-meta-rc m-ext7) 0)
+                      (fx= (sri/sri-meta-strongest-off m-ext7) 7)
+                      (fx= (sri/sri-meta-digest-off m-ext7) 11)
+                      (fx= (sri/sri-meta-opt-off m-ext7) 16)
+                      (fx= (sri/sri-meta-opt-len m-ext7) 2)))
+         ((m5 !i64-vec) (sri/sri-next-item-into b -1152921504606846976 end 3 512 m2-eof)))
+    (and ok1 ok2 ok3 ok4 ok2-eof ok-ext
+         (check-opt-wsp-term? (list 9 10 12 13 32))
+         (meta-err? m5 -1 -1))))
+
+;; Test canonical emitter `wp`/`dlen` bounds, exact-fit, `room-1`, precedence, and untouched `dst`.
+(def- test-canonical-emitter () -> bool
+  (let* ((s512-nc "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPh==?x=1")
+         (src (cat "  SHA256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFV=?ab " s512-nc " A-AAB=?z A0Z9az-Af== EXT-AC== EXT-ff== EXT-fff= EXT-AAbA\n"))
+         (want (cat (sha256-empty) " " (sha512-empty) " a-AAA= a0z9az-AQ== ext-AA== ext-fQ== ext-ffc= ext-AAbA"))
+         (wlen (len want))
+         (b (u8-wrap-sent src 6 5 65))
+         (bend (fx+ 6 (len src)))
+         (want-v (u8-str want))
+         (need (sri/sri-canonical-size b 6 bend 7 512))
+         (bad-src (u8-str "sha1-AAAA"))
+         (s256-v (u8-str (sha256-empty)))
+         ;; Exact-fit at wp=0 (exact buffer) and wp=4 (with trailing room in dst > dlen):
+         ((dst0 !u8-vec) (u8-vec-make wlen 171))
+         ((out0 !u8-vec) (sri/sri-emit-canonical-into b 6 bend 7 512 dst0 0 wlen))
+         ((dst4 !u8-vec) (u8-vec-make (fx+ 10 wlen) 171))
+         ((out4 !u8-vec) (sri/sri-emit-canonical-into b 6 bend 7 512 dst4 4 (fx+ 4 wlen)))
+         ;; Refusals leave sentinel-filled dst untouched: room-1 (wp=0 and wp=4), wp=-1, wp>dlen, dlen>len(dst), bad src:
+         ((dr0 !u8-vec) (sri/sri-emit-canonical-into b 6 bend 7 512 (u8-vec-make wlen 171) 0 (fx- wlen 1)))
+         ((dr4 !u8-vec) (sri/sri-emit-canonical-into b 6 bend 7 512 (u8-vec-make (fx+ 10 wlen) 171) 4 (fx+ 4 (fx- wlen 1))))
+         ((dwp !u8-vec) (sri/sri-emit-canonical-into b 6 bend 7 512 (u8-vec-make (fx+ 10 wlen) 171) -1 (fx+ 4 wlen)))
+         ((dgt !u8-vec) (sri/sri-emit-canonical-into b 6 bend 7 512 (u8-vec-make (fx+ 10 wlen) 171) 8 7))
+         ((ddl !u8-vec) (sri/sri-emit-canonical-into b 6 bend 7 512 (u8-vec-make wlen 171) 0 (fx+ wlen 1)))
+         ((dbs !u8-vec) (sri/sri-emit-canonical-into b 6 bend 0 512 (u8-vec-make (fx+ 10 wlen) 171) 4 (fx+ 4 wlen)))
+         ;; Empty list under flag 8: wp==dlen ok (0), wp>dlen fails (-1)
+         (emp (u8-str "   "))
+         ((demp !u8-vec) (sri/sri-emit-canonical-into emp 0 3 8 10 (u8-vec-make 4 205) 4 4)))
+    (and (fx= need wlen)
+         ;; wp/dlen bounds checked before source errors (-1 beats -7); source errors beat room-1 (-7 beats -1)
+         (fx= (sri/sri-emit-canonical-check bad-src 0 9 0 100 200 -1) -1)
+         (fx= (sri/sri-emit-canonical-check bad-src 0 9 0 100 10 11) -1)
+         (fx= (sri/sri-emit-canonical-check bad-src 0 9 0 100 -1 0) -1)
+         (fx= (sri/sri-emit-canonical-check bad-src 0 9 0 100 0 0) -7)
+         (fx= (sri/sri-emit-canonical-check b 6 bend 7 512 (fx- wlen 1) 0) -1)
+         (fx= (sri/sri-emit-canonical-check b 6 bend 7 512 (fx+ 4 (fx- wlen 1)) 4) -1)
+         (fx= (sri/sri-emit-canonical-check b 6 bend 7 512 (fx+ 4 wlen) 4) wlen)
+         ;; Exact max-len == input len == canonical len, plus dlen == max-fixnum:
+         (fx= (sri/sri-emit-canonical-check s256-v 0 51 0 51 51 0) 51)
+         (fx= (sri/sri-emit-canonical-check s256-v 0 51 0 51 1152921504606846975 0) 51)
+         ;; Exact-fit outputs match canonical string and pass strict re-validation + idempotence
+         (span-eq-loop out0 0 want-v 0 0 wlen)
+         (all-byte? out4 0 4 171)
+         (span-eq-loop out4 4 want-v 0 0 wlen)
+         (all-byte? out4 (fx+ 4 wlen) (u8-vec-len out4) 171)
+         (fx= (sri/sri-strongest-alg-check out4 4 (fx+ 4 wlen) 1 512) 3)
+         ;; All refusal destinations untouched
+         (all-byte? dr0 0 wlen 171)
+         (all-byte? dr4 0 (fx+ 10 wlen) 171)
+         (all-byte? dwp 0 (fx+ 10 wlen) 171)
+         (all-byte? dgt 0 (fx+ 10 wlen) 171)
+         (all-byte? ddl 0 wlen 171)
+         (all-byte? dbs 0 (fx+ 10 wlen) 171)
+         ;; Empty list wp==dlen vs wp>dlen
+         (fx= (sri/sri-emit-canonical-check emp 0 3 8 10 4 4) 0)
+         (fx= (sri/sri-emit-canonical-check emp 0 3 8 10 4 5) -1)
+         (all-byte? demp 0 4 205))))
+
+;; ============================================================================
+;; 8. Rule 2 Compact Wasm32 Stress (5,000 Digests, 5,000-Byte Spans, 5,000 Calls)
+;; ============================================================================
+
+;; Fill `k` space-separated items into `buf` starting at `wp`; return `(buf . end)`.
+(def- build-5k-digests ((buf !u8-vec) (wp i64) (i i64) (total i64)
+                        (t0 str) (t1 str) (t2 str) (t-last str)) -> (pair u8-vec i64)
+  (if (fx>= i total)
+    (cons buf wp)
+    (let* (((sep-b !u8-vec) (if (fx> i 0) (u8-vec-set buf wp 32) buf))
+           (wp1 (if (fx> i 0) (fx+ wp 1) wp))
+           (tok (cond
+                  ((fx= i (fx- total 1)) t-last)
+                  ((fx= (fxand i 3) 0) t0)
+                  ((fx= (fxand i 3) 1) t1)
+                  (t t2)))
+           (tn (len tok))
+           ((b2 !u8-vec) (wrap-fill sep-b tok wp1 0 tn)))
+      (build-5k-digests b2 (fx+ wp1 tn) (fx+ i 1) total t0 t1 t2 t-last))))
+
+;; Stream through all items in `buf[cur..end)` using `sri-next-item-into` and return item count.
+(def- count-stream-items ((buf &u8-vec) (cur i64) (end i64) (flags i64) (max-len i64)
+                          (meta !i64-vec) (cnt i64)) -> i64
+  (let* (((m1 !i64-vec) (sri/sri-next-item-into buf cur end flags max-len meta))
+         (rc (sri/sri-meta-rc m1))
+         (ic (sri/sri-meta-item-count m1)))
+    (cond
+      ((not (fx= rc 0)) -1)
+      ((fx= ic 0) cnt)
+      (t (let ((nxt (fx+ (sri/sri-meta-strongest-off m1) (sri/sri-meta-strongest-len m1))))
+           (count-stream-items buf nxt end flags max-len m1 (fx+ cnt 1)))))))
+
+;; Execute 5,000 back-to-back calls across validator, iterator, selector, size, check, and emitter.
+(def- stress-5k-calls ((buf &u8-vec) (end i64) (dst !u8-vec) (meta !i64-vec)
+                       (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m1 !i64-vec) (sri/sri-validate-into buf 0 end 7 256 meta))
+           (sa (sri/sri-meta-strongest-alg m1))
+           ((m2 !i64-vec) (sri/sri-next-item-into buf 0 end 7 256 m1))
+           (ic (sri/sri-meta-item-count m2))
+           (sg (sri/sri-strongest-alg-check buf 0 end 7 256))
+           (cs (sri/sri-canonical-size buf 0 end 7 256))
+           (cc (sri/sri-emit-canonical-check buf 0 end 7 256 128 0))
+           ((d1 !u8-vec) (sri/sri-emit-canonical-into buf 0 end 7 256 dst 0 128)))
+      (stress-5k-calls buf end d1 m2 (fx- n 1)
+                       (fx+ acc (fx+ sa (fx+ ic (fx+ sg (fx+ cs cc)))))))))
+
+;; Fill `buf[i..end)` with byte `b`.
+(def- fill-range ((buf !u8-vec) (i i64) (end i64) (b i64)) -> !u8-vec
+  (if (fx>= i end) buf (fill-range (u8-vec-set buf i b) (fx+ i 1) end b)))
+
+;; Verify 5,000-digest list, 5,000-byte intra-item spans, and 5,000 API calls (`--wasm-no-tail-call` safe).
+(def- test-5000-stress () -> bool
+  (let* ((t0 (cat "SHA256-" (substring (sha256-empty) 7 49) "V=?v=1"))
+         (t1 (cat "Sha384-" (substring (sha384-empty) 7 71)))
+         (t2 "BLAKE3-AB==?x=9")
+         (t-last (cat "SHA512-" (substring (sha512-empty) 7 92) "h==?top=1"))
+         ;; Preallocate 360 KiB buffer for 5,000 space-separated items
+         ((raw0 !u8-vec) (u8-vec-make 368640 32))
+         (built (build-5k-digests raw0 0 0 5000 t0 t1 t2 t-last))
+         (big-buf (car built))
+         (big-end (cdr built))
+         ((m0 !i64-vec) (sri/sri-meta-new))
+         ((m1 !i64-vec) (sri/sri-validate-into big-buf 0 big-end 7 400000 m0))
+         (stream-cnt (count-stream-items big-buf 0 big-end 7 400000 (sri/sri-meta-new) 0))
+         (sg (sri/sri-strongest-alg-check big-buf 0 big-end 7 400000))
+         (csize (sri/sri-canonical-size big-buf 0 big-end 7 400000))
+         (ccheck (sri/sri-emit-canonical-check big-buf 0 big-end 7 400000 csize 0))
+         ((cdst !u8-vec) (u8-vec-make csize 0))
+         ((cout !u8-vec) (sri/sri-emit-canonical-into big-buf 0 big-end 7 400000 cdst 0 csize))
+         (reval-sg (sri/sri-strongest-alg-check cout 0 csize 1 400000))
+         ;; 5,000 leading WSP + sha256 + '?' + 5,000 option chars (`skip-wsp`, `scan-opts`, `skip-opts-rc`, `find-item-end`)
+         ((wsp-opt0 !u8-vec) (fill-range (u8-vec-make 10052 122) 0 5000 32))
+         ((wsp-opt !u8-vec) (wrap-fill wsp-opt0 (cat (sha256-empty) "?") 5000 0 52))
+         ((m-wo !i64-vec) (sri/sri-validate-into wsp-opt 0 10052 2 20000 (sri/sri-meta-new)))
+         ((wo-dst !u8-vec) (u8-vec-make 51 0))
+         ((wo-out !u8-vec) (sri/sri-emit-canonical-into wsp-opt 0 10052 2 20000 wo-dst 0 51))
+         ;; 5,000-char alg (`A`x5000) + `-` + 5,000-char b64 (`A`x5000) (`scan-alg`, `scan-b64`, `find-dash`, `emit-alg`, `emit-b64`)
+         ((alg-b64 !u8-vec) (u8-vec-set (u8-vec-make 10001 65) 5000 45))
+         ((m-ab !i64-vec) (sri/sri-next-item-into alg-b64 0 10001 1 20000 (sri/sri-meta-new)))
+         ((ab-dst !u8-vec) (u8-vec-make 10001 0))
+         ((ab-out !u8-vec) (sri/sri-emit-canonical-into alg-b64 0 10001 1 20000 ab-dst 0 10001))
+         ;; 5,000-call loop on compact 2-digest input
+         (small (u8-str (cat t0 " " t2)))
+         ((sdst !u8-vec) (u8-vec-make 128 0))
+         ((smeta !i64-vec) (sri/sri-meta-new))
+         (call-sum (stress-5k-calls small (u8-vec-len small) sdst smeta 5000 0)))
+    (and (fx= (sri/sri-meta-rc m1) 0)
+         (fx= (sri/sri-meta-item-count m1) 5000)
+         (fx= (sri/sri-meta-strongest-alg m1) 3)
+         (fx= (sri/sri-meta-strongest-off m1) (fx- big-end (len t-last)))
+         (fx= (sri/sri-meta-known-count m1) 2501)
+         (fx= (sri/sri-meta-unknown-count m1) 2499)
+         (fx= stream-cnt 5000)
+         (fx= sg 3)
+         (fx> csize 0)
+         (fx= ccheck csize)
+         (fx= reval-sg 3)
+         (fx= (sri/sri-meta-rc m-wo) 0)
+         (fx= (sri/sri-meta-opt-len m-wo) 5000)
+         (fx= (sri/sri-strongest-alg-check wo-out 0 51 0 100) 1)
+         (fx= (sri/sri-meta-rc m-ab) 0)
+         (fx= (sri/sri-meta-digest-len m-ab) 5000)
+         (fx= (u8-vec-ref ab-out 0) 97)
+         (fx= (u8-vec-ref ab-out 4999) 97)
+         (fx= (u8-vec-ref ab-out 5000) 45)
+         (fx= (u8-vec-ref ab-out 10000) 65)
+         (fx= call-sum (fx* 5000 129)))))
+
+;; ============================================================================
+;; 9. Error Messages & GC64K 0 B Allocation Probes (-O1, -O2, -Os)
+;; ============================================================================
+
+;; Tail loop checking every error message string is distinct from empty.
+(def- check-err-msgs ((rc i64) (acc i64)) -> i64
+  (if (fx< rc -13)
+    acc
+    (let ((n (len (sri/sri-err-msg rc))))
+      (if (fx> n 0) (check-err-msgs (fx- rc 1) (fx+ acc n)) -1))))
+
+;; Verify every status code 0, -1..-12, and out-of-range codes map to exact ASCII diagnostics.
+(def- test-err-msgs () -> bool
+  (and (equal (sri/sri-err-msg 0) "ok")
+       (equal (sri/sri-err-msg -1) "sri: invalid bounds, flags, max-len, meta, or output room")
+       (equal (sri/sri-err-msg -2) "sri: input exceeds max-len")
+       (equal (sri/sri-err-msg -3) "sri: empty integrity metadata list")
+       (equal (sri/sri-err-msg -4) "sri: illegal control or non-ASCII byte")
+       (equal (sri/sri-err-msg -5) "sri: missing '-' separator after algorithm")
+       (equal (sri/sri-err-msg -6) "sri: invalid algorithm token")
+       (equal (sri/sri-err-msg -7) "sri: unknown hash algorithm")
+       (equal (sri/sri-err-msg -8) "sri: invalid Base64 digest")
+       (equal (sri/sri-err-msg -9) "sri: non-canonical Base64 trailing padding bits")
+       (equal (sri/sri-err-msg -10) "sri: digest length or padding mismatch for known algorithm")
+       (equal (sri/sri-err-msg -11) "sri: options suffix not allowed by flags")
+       (equal (sri/sri-err-msg -12) "sri: invalid options suffix")
+       (equal (sri/sri-err-msg -13) "sri: unknown error")
+       (equal (sri/sri-err-msg 1) "sri: unknown error")
+       (fx> (check-err-msgs 0 0) 0)))
+
+;; Steady-state zero-alloc spin exercising ALL 12 accessors on valid, short, invalid-rc,
+;; INT64_MAX, INT64_MIN, 2^60, -2^60-1, plus valid AND refusal paths (-1..-12, room-1) & err-msg.
+(def- spin-probe ((buf &u8-vec) (end i64) (b-unk &u8-vec) (b-bad &u8-vec) (b-nc &u8-vec)
+                  (b-opt &u8-vec) (m-max &i64-vec) (m-min &i64-vec) (m-2p60 &i64-vec)
+                  (m-n2p60 &i64-vec) (m-badrc &i64-vec) (m-short &i64-vec)
+                  (dst !u8-vec) (meta !i64-vec) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m1 !i64-vec) (sri/sri-validate-into buf 0 end 3 512 meta))
+           (a-ok (sum-all-accessors m1))
+           (a-wide (fx+ (fx+ (sum-all-accessors m-max) (sum-all-accessors m-min))
+                        (fx+ (sum-all-accessors m-2p60) (sum-all-accessors m-n2p60))))
+           (a-misc (fx+ (sum-all-accessors m-badrc) (sum-all-accessors m-short)))
+           ((m2 !i64-vec) (sri/sri-next-item-into buf 0 end 3 512 m1))
+           (a-it (sum-all-accessors m2))
+           (sg (sri/sri-strongest-alg-check buf 0 end 3 512))
+           (cs (sri/sri-canonical-size buf 0 end 3 512))
+           (cc (sri/sri-emit-canonical-check buf 0 end 3 512 256 0))
+           ((d1 !u8-vec) (sri/sri-emit-canonical-into buf 0 end 3 512 dst 0 256))
+           ;; Zero-alloc refusal paths across -1, -2, -3, -7, -8, -9, -11, -12, room-1, wp=-1:
+           ((m3 !i64-vec) (sri/sri-validate-into buf -1152921504606846976 end 0 512 m2))
+           ((m4 !i64-vec) (sri/sri-validate-into buf 0 end 0 4 m3))
+           ((m5 !i64-vec) (sri/sri-validate-into buf 0 0 0 512 m4))
+           ((m6 !i64-vec) (sri/sri-validate-into b-unk 0 (u8-vec-len b-unk) 0 512 m5))
+           ((m7 !i64-vec) (sri/sri-validate-into b-bad 0 (u8-vec-len b-bad) 0 512 m6))
+           ((m8 !i64-vec) (sri/sri-validate-into b-nc 0 (u8-vec-len b-nc) 0 512 m7))
+           ((m9 !i64-vec) (sri/sri-validate-into b-opt 0 (u8-vec-len b-opt) 0 512 m8))
+           ((m10 !i64-vec) (sri/sri-validate-into b-opt 0 (u8-vec-len b-opt) 2 512 m9))
+           ((d2 !u8-vec) (sri/sri-emit-canonical-into buf 0 end 3 512 d1 0 10))
+           ((d3 !u8-vec) (sri/sri-emit-canonical-into buf 0 end 3 512 d2 -1 256))
+           (r-chk (fx+ (sri/sri-emit-canonical-check buf 0 end 3 512 10 0)
+                       (sri/sri-meta-rc m10)))
+           (em (check-err-msgs 0 0))
+           (step (fx+ (fx+ a-ok a-wide)
+                      (fx+ (fx+ a-misc a-it)
+                           (fx+ (fx+ sg cs) (fx+ cc (fx+ r-chk em)))))))
+      (spin-probe buf end b-unk b-bad b-nc b-opt m-max m-min m-2p60 m-n2p60 m-badrc m-short
+                  d3 m10 (fx- n 1) (fx+ acc step)))))
+
+;; Shared setup for exact GC64K `ALLOC_BYTES` comparison between 0 and 2000 iterations.
+(def- run-gc-probe ((iters i64)) -> str
+  (let* ((src (cat (sha256-empty) "?v=1 " (sha512-empty)))
+         (buf (u8-str src))
+         (end (u8-vec-len buf))
+         (b-unk (u8-str (sha1-empty)))
+         (b-bad (u8-str "sha256-AAA"))
+         (b-nc (u8-str "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFV="))
+         (b-opt (u8-str (cat (sha256-empty) "?")))
+         (m-max (mk-raw-i64-vec 127 255))
+         (m-min (mk-raw-i64-vec 128 0))
+         (m-2p60 (mk-raw-i64-vec 16 0))
+         (m-n2p60 (mk-raw-i64-vec 239 255))
+         (m-badrc (i64-vec-make 12 -13))
+         (m-short (i64-vec-make 11 42))
+         ((dst !u8-vec) (u8-vec-make 256 0))
+         ((meta !i64-vec) (sri/sri-meta-new))
+         (one (spin-probe buf end b-unk b-bad b-nc b-opt m-max m-min m-2p60 m-n2p60
+                          m-badrc m-short dst meta 1 0))
+         ((dst2 !u8-vec) (u8-vec-make 256 0))
+         ((meta2 !i64-vec) (sri/sri-meta-new))
+         (got (spin-probe buf end b-unk b-bad b-nc b-opt m-max m-min m-2p60 m-n2p60
+                          m-badrc m-short dst2 meta2 iters 0)))
+    (if (and (fx> one 0) (fx= got (fx* iters one))) "SRI_ALLOC_OK" "SRI_ALLOC_FAIL")))
+
+;; Baseline warm setup (0 iterations) for --gc-stats exact zero-alloc delta check.
+(def gc-probe-0000 () -> str (run-gc-probe 0))
+
+;; Hot steady-state probe (2000 iterations) for --gc-stats exact zero-alloc delta check.
+(def gc-probe-2000 () -> str (run-gc-probe 2000))
+
+;; Test entrypoint returning exact marker on pass.
+(def main () -> str
+  (cond
+    ((not (test-valid-and-duplicates)) (error "sri_checked: valid/duplicates failed"))
+    ((not (test-flag-isolation)) (error "sri_checked: flag isolation failed"))
+    ((not (test-errors-1-to-4)) (error "sri_checked: errors -1..-4 failed"))
+    ((not (test-errors-5-to-12)) (error "sri_checked: errors -5..-12 failed"))
+    ((not (test-alg-near-misses)) (error "sri_checked: alg near-misses failed"))
+    ((not (test-slice-continuation)) (error "sri_checked: slice continuation failed"))
+    ((not (test-exact-max-len)) (error "sri_checked: exact max-len failed"))
+    ((not (test-exhaustive-chars)) (error "sri_checked: exhaustive b64/byte failed"))
+    ((not (test-meta-contracts)) (error "sri_checked: meta/wide-int contracts failed"))
+    ((not (test-streaming-iterator)) (error "sri_checked: streaming iterator failed"))
+    ((not (test-canonical-emitter)) (error "sri_checked: canonical emitter failed"))
+    ((not (test-5000-stress)) (error "sri_checked: 5000-digest/call stress failed"))
+    ((not (test-err-msgs)) (error "sri_checked: error messages failed"))
+    ((not (equal (gc-probe-0000) "SRI_ALLOC_OK")) (error "sri_checked: gc-probe-0000 failed"))
+    ((not (equal (gc-probe-2000) "SRI_ALLOC_OK")) (error "sri_checked: gc-probe-2000 failed"))
+    (t "SRI_CHECKED_OK ALL_TESTS_PASSED")))
