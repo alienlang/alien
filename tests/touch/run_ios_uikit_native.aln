@@ -75,7 +75,9 @@
          (ios-asan-to-line "UIKit native" (cat dir "/asan")
            (append (list wrap obj owner cases leaf san-core) bridge core-os (objects adapter) (list "-lm")) nil (last-line))
          (if mutate (run "UIKit native faults" (uikit-command (append (list "--host-faults" cc (dbm-host-alien-target)) probe))) 0)
-         (run "iOS test ABI suites and faults" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/run_ios_abi.aln"))))))
+         ;; That suite needs Clang, and this one also runs with GCC alone.
+         (if (null (find-clang)) (progn (print "[SKIP] iOS ABI probes: clang not found") 0)
+           (run "iOS test ABI suites and faults" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/run_ios_abi.aln")))))))
 
 ;; Same dev and release smoke objects and inputs as the main Touch runner, for an explicit C compiler.
 (def- smoke ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)

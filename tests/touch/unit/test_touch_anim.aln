@@ -320,10 +320,10 @@
       (check-signatures label want got (cdr names)))))
 
 ;; Compare live animation declarations and layouts without linking the floating-point helpers.
-(def- verify-animation-abi ((cc str)) -> i64 !exec
-  (must (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/c11/touch_abi_check.aln" "--animation" cc)
-    "animation header ABI")
-  0)
+(def- verify-animation-abi ((cc str)) -> i64 (!io !exec)
+  (let ((out (must (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/c11/touch_abi_check.aln" "--animation" cc)
+               "animation header ABI")))
+    (if (s/contains out "[SKIP]") (skipped (cat "animation C ABI layouts and types with " cc ": llvm-dwarfdump not found")) 0)))
 
 ;; Check the syntax of `file` with each set of flags.
 (def- check-syntax ((cc str) (flags (list (list str))) (file str)) -> i64 !exec
@@ -354,10 +354,9 @@
   (let ((hdr (cat dir "/am_core_leaf_s.h")))
     (must (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/touch/ios/build_leaf_xcframework.aln" "--headers-only" hdr)
           "XCFramework header generator")
-    (verify-animation-abi cc)
     (check-syntax cc (list (list "-std=c11" "-Wpedantic" "-include" hdr "-include" "am_anim.h" "-x" "c")) "/dev/null")
-    (print "[PASS] animation C11 layout and function types on 3 ABIs; XCFramework and animation headers co-include")
-    (+ (check-profile dir cc "-O2") (check-profile dir cc "-Os"))))
+    (print "[PASS] animation C11 declarations on 3 ABIs; XCFramework and animation headers co-include")
+    (+ (verify-animation-abi cc) (check-profile dir cc "-O2") (check-profile dir cc "-Os"))))
 
 ;; ---- The same work on each target ----
 
@@ -619,10 +618,9 @@
     (if (or (null gcc) (s/contains (must (list gcc "--version") "GCC identification") "clang"))
       (skipped "animation C ABI GCC compile/link/run: GCC not found")
       (progn
-        (verify-animation-abi gcc)
         (check-native-bin gcc engine obj (cat dir "/test_anim_gcc") probes)
         (print "[PASS] animation C ABI GCC compile, link and run")
-        0))))
+        (verify-animation-abi gcc)))))
 
 ;; Run the host C ABI and platform suites in an isolated workspace.
 (def- run-native-checks () -> i64 (!io !fs !fs-ro !exec !try)

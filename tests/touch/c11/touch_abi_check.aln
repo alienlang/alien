@@ -293,36 +293,52 @@
   (cond ((null rs) nil) ((s/starts-with (car (car rs)) "sizeof(") (constant-names (cdr rs)))
         (t (cons (constant-name (car (car rs))) (constant-names (cdr rs))))))
 
+;; The facts that need no debug info: a macro's value and whether a function is declared. Its types need the typedefs.
+(def- macro-row? ((m (map str str)) (r any)) -> bool
+  (and (not (s/starts-with (car r) "sizeof(")) (h/macro? m (constant-name (car r)))))
+(def- macro-rows ((m (map str str)) (rows (list any))) -> (list any)
+  (cond ((null rows) nil) ((macro-row? m (car rows)) (cons (car rows) (macro-rows m (cdr rows)))) (t (macro-rows m (cdr rows)))))
+(def- check-macro ((m (map str str)) (info dw/Info) (r any)) -> i64 !io
+  (if (macro-row? m r) (same (cat "C constant " (car r)) (nth 2 r) (constant-value m info (car r))) 0))
+(def- check-declared ((decls (map str (list any))) (r any)) -> i64 !io
+  (same (cat "declaration of " (car r)) t (not (null (get-or decls (car r) nil)))))
+
+;; One changed macro has to be rejected without debug info too.
+(def- macro-drift ((m (map str str)) (cs (list any))) -> (list any)
+  (let ((rows (macro-rows m cs))) (if (null rows) nil (list (list 'value (car (car rows)) (+ 1 (nth 2 (car rows))))))))
+
 ;; Read actual C declarations and compare the selected baseline. No generated C is compiled.
-(def- check-c ((dir str) (cc str) (clang bool) (tb any) (label str) (flags (list str)) (phase sym) (bits i64) (wasm bool))
+(def- check-c ((dir str) (cc h/Compiler) (tb any) (label str) (flags (list str)) (phase sym) (bits i64) (wasm bool))
   -> i64 (!exec !fs-ro !io)
   (let* ((flags (append flags (headers phase))) (stem (cat dir "/c"))
-         (info (dw/read-info (h/compile-info cc clang flags stem (not clang))))
-         (decls (h/prototypes cc clang flags stem))
+         (name (h/compiler-path cc)) (text (h/compile-info cc flags stem (not (h/compiler-clang cc)))) (full (not (null text)))
+         (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
          (rs (selected (nth 0 tb) phase bits 'record)) (cs (selected (nth 1 tb) phase bits 'constant))
          (queries (cons "__SIZEOF_POINTER__" (constant-names (append cs (if (eq phase 'full) (pin-consts) nil)))))
-         (m (h/expanded-macros cc flags queries)) (ptr (or (dw/integer (get-or m "__SIZEOF_POINTER__" "")) -1))
+         (m (h/expanded-macros name flags queries)) (ptr (or (dw/integer (get-or m "__SIZEOF_POINTER__" "")) -1))
          (fns (selected (nth 2 tb) phase bits 'fn)) (enums (if (eq phase 'full) 2 0))
          (rs (if wasm (probe/each (lambda ((r any)) -> any (if (equal (car r) "AmAnimHandle") '("AmAnimHandle" nil 8) r)) rs) rs))
          (actual (counts rs cs fns enums))
          (bad (+ (same (cat label " row counts") (expected-counts phase bits wasm) actual)
                  (same (cat label " pointer width") (if wasm 4 8) ptr)
-                 (sum-check (lambda ((r any)) -> i64 (check-record info ptr nil r)) rs 0)
-                 (sum-check (lambda ((r any)) -> i64 (check-constant m info ptr r)) cs 0)
-                 (sum-check (lambda ((r any)) -> i64 (check-fn info decls r)) fns 0)
-                 (if (eq phase 'full)
+                 (sum-check (lambda ((r any)) -> i64 (if full (check-record info ptr nil r) 0)) rs 0)
+                 (sum-check (lambda ((r any)) -> i64 (if full (check-constant m info ptr r) (check-macro m info r))) cs 0)
+                 (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) fns 0)
+                 (if (and full (eq phase 'full))
                    (+ (sum-check (lambda ((r any)) -> i64 (check-record info ptr nil r)) (pin-structs) 0)
                       (sum-check (lambda ((r any)) -> i64 (check-constant m info ptr r)) (pin-consts) 0)) 0)
-                 (if (= enums 0) 0 (+ (check-enum-size info "AmTurnState" ptr) (check-enum-size info "AmViewKind" ptr)))
+                 (if (or (not full) (= enums 0)) 0 (+ (check-enum-size info "AmTurnState" ptr) (check-enum-size info "AmViewKind" ptr)))
                  (if (eq phase 'full)
                    (sum-check (lambda ((r any)) -> i64
                      (if (and (member (nth 1 r) '(dev vm both)) (not (built? (nth 1 r) bits phase)))
                        (same (cat "inactive prototype " (car r)) nil (get decls (car r))) 0)) (nth 2 tb) 0) 0))))
-    (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") cc " " label ": " (str (apply + actual))
-                " rows (size/member/constant/prototype " (str actual) ")"))
+    (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") name " " label ": "
+                (if full (cat (str (apply + actual)) " rows (size/member/constant/prototype " (str actual) ")")
+                  (cat "without debug info, " (str (len (macro-rows m cs))) " macros and " (str (len fns)) " declared names"))))
     (if (= bad 0)
-      (drift-controls (cat cc " " label) info ptr m decls
-        (append (drift-rows phase bits) (if (equal label "freestanding full") '((member "AmApp" "turn.token" 195520 u64)) nil)))
+      (drift-controls (cat name " " label) info ptr m decls
+        (if full (append (drift-rows phase bits) (if (equal label "freestanding full") '((member "AmApp" "turn.token" 195520 u64)) nil))
+          (macro-drift m cs)))
       bad)))
 
 ;; Preserve prototype checks against the compiler-emitted adapter header, not retired C bodies.
@@ -336,7 +352,7 @@
                                   (cons (car r) (cons (cadr r) (cons 'i32 (cdr (cddr r))))) r)))
            (cons r (retired-rows (cdr rows)))))
         (t (retired-rows (cdr rows)))))
-(def- check-retired ((dir str) (cc str) (clang bool) (tb any)) -> i64 (!exec !fs !fs-ro !io)
+(def- check-retired ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs !fs-ro !io)
   (let* ((obj (abi/phase0-object '("phase0" "release") "x86-64-linux" "-O2" dir "adapter"
                                 (read-file "tests/touch/abi_s/phase0.als")))
          (src (cat dir "/adapter.als")) (hdr (cat dir "/adapter.h"))
@@ -345,32 +361,37 @@
     (probe/run (list "build/alien" "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-extern-c"
                      "--verify-ir" "--file" src "--emit-header" hdr "--out-obj" obj) "")
     (let* ((flags (list "-include" hdr)) (stem (cat dir "/adapter-info"))
-           (info (dw/read-info (h/compile-info cc clang flags stem (not clang))))
-           (decls (h/prototypes cc clang flags stem))
+           (text (h/compile-info cc flags stem (not (h/compiler-clang cc)))) (full (not (null text)))
+           (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
            (bad (+ (same "retired adapter prototype count" 4 (len rows))
-                   (sum-check (lambda ((r any)) -> i64 (check-fn info decls r)) rows 0))))
-      (+ bad (if (= bad 0)
+                   (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) rows 0))))
+      (+ bad (if (and full (= bad 0))
                (drift-controls "retired adapter" info 8 (map) decls
                  '((fn "am_mob_add" i64 i64 i64 (* i64)) (fn "am_mob_sub" void i64 i64 (* i64))
                    (fn "am_wr_i64" void (* u8) i32) (fn "am_rd_i64" i32 (*c u8)))) 0)))))
 
 ;; Verify the entire duplicate driver projection, including nested and indexed members.
-(def- check-alien ((dir str) (cc str) (clang bool) (tb any)) -> i64 (!exec !fs !fs-ro !io)
+(def- check-alien-layouts ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs !fs-ro !io)
   (let* ((os (s/trim (probe/run '("uname" "-s") ""))) (arch (s/trim (probe/run '("uname" "-m") "")))
          (target (cond ((equal os "Darwin") "aarch64-apple-darwin")
                        ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux") (t "x86-64-linux")))
          (hdr (probe/emit-layouts dir target))
-         (info (dw/read-info (h/compile-info cc clang (list "-include" hdr) (cat dir "/alien") nil)))
+         (info (dw/read-info (or (h/compile-info cc (list "-include" hdr) (cat dir "/alien") nil) "")))
          (bad (+ (sum-check (lambda ((r any)) -> i64 (check-record info 8 t r)) (append (nth 0 tb) (pin-structs)) 0)
                  (sum-check (lambda ((r any)) -> i64
                    (let ((value (layout-value info (car r) 8 t)))
                      (if value (same (cat "Alien-S layout " (car r)) (nth 2 r) value) 0))) (nth 1 tb) 0))))
-    (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") "native driver projection against am_layouts.als (" cc ")"))
+    (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") "native driver projection against am_layouts.als (" (h/compiler-path cc) ")"))
     bad))
+(def- check-alien ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs !fs-ro !io)
+  (if (null (h/compiler-dumper cc))
+    (progn (print (cat "[SKIP] Touch ABI sizes, offsets, types and enumerators with " (h/compiler-path cc) ": llvm-dwarfdump not found")) 0)
+    (check-alien-layouts dir cc tb)))
 
 ;; Preserve the original freestanding evidence, including the libc-independent header contents.
-(def- check-free ((dir str) (cc str) (clang bool) (tb any)) -> i64 (!exec !fs !fs-ro !io)
-  (let* ((darwin (equal (s/trim (probe/run '("uname" "-s") "")) "Darwin"))
+(def- check-free ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((clang (h/compiler-clang cc)) (path (h/compiler-path cc))
+         (darwin (equal (s/trim (probe/run '("uname" "-s") "")) "Darwin"))
          (target (cond ((not clang) nil) (darwin '("-arch" "arm64" "-mno-outline-atomics"))
                        (t '("--target=aarch64-linux-gnu" "-mno-outline-atomics"))))
          (base (append target '("-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY" "-ffreestanding" "-fno-builtin"
@@ -381,34 +402,34 @@
                     (append base (list "-isystem" dir "-D__WORDSIZE=64")
                       (if (sh/dir-p "/usr/include/x86_64-linux-gnu") '("-idirafter" "/usr/include/x86_64-linux-gnu") nil)))))
          (hs (includes '("am_runtime.h" "am_aot_rt.h")))
-         (m (h/macro-map cc (append flags hs))))
+         (m (h/macro-map path (append flags hs))))
     (+ (same "freestanding macros" '("0" "1" "1")
          (list (get m "__STDC_HOSTED__") (get m "AM_NO_HOST_ALLOC") (get m "ALIEN_TOUCH_AOT_ONLY")))
        (if clang
-         (let ((a (h/preprocess cc (append flags hs) '("-P")))
-               (b (h/preprocess cc (append (cons "-nostdlibinc" base) hs) '("-P"))))
+         (let ((a (h/preprocess path (append flags hs) '("-P")))
+               (b (h/preprocess path (append (cons "-nostdlibinc" base) hs) '("-P"))))
            (+ (same "freestanding AArch64 macro" "1" (get m "__aarch64__"))
               (same "freestanding headers match -nostdlibinc" t (and (not (equal (s/trim a) "")) (equal a b)))))
          (progn (print "[SKIP] freestanding AArch64 declarations: GCC checks the freestanding host ABI") 0))
-       (check-c dir cc clang tb "freestanding full" flags 'full 2 nil)
-       (check-c dir cc clang tb "freestanding Phase 0" flags 'phase0 2 nil))))
+       (check-c dir cc tb "freestanding full" flags 'full 2 nil)
+       (check-c dir cc tb "freestanding Phase 0" flags 'phase0 2 nil))))
 
 ;; Run the old dev/release/AOT matrix as well as standalone Phase 0 for each compiler.
-(def- hosted ((dir str) (cc str) (clang bool) (tb any) (bits i64)) -> i64 (!exec !fs-ro !io)
+(def- hosted ((dir str) (cc h/Compiler) (tb any) (bits i64)) -> i64 (!exec !fs-ro !io)
   (if (> bits 3) 0
     (let ((flags (append (if (= (fxand bits 1) 0) nil '("-DALIEN_TOUCH_RELEASE"))
                          (if (= (fxand bits 2) 0) nil '("-DALIEN_TOUCH_AOT_ONLY"))))
           (label (nth bits '("dev" "release" "AOT-only" "release AOT-only"))))
-      (+ (check-c dir cc clang tb label (cons "-D_GNU_SOURCE" flags) 'full bits nil)
-         (check-c dir cc clang tb (cat label " Phase 0") flags 'phase0 bits nil)
-         (hosted dir cc clang tb (+ bits 1))))))
+      (+ (check-c dir cc tb label (cons "-D_GNU_SOURCE" flags) 'full bits nil)
+         (check-c dir cc tb (cat label " Phase 0") flags 'phase0 bits nil)
+         (hosted dir cc tb (+ bits 1))))))
 
 ;; Animation uses both the native handle and the Wasm scalar ABI; GCC checks the native side too.
-(def- animation ((dir str) (cc str) (clang bool) (tb any)) -> i64 (!exec !fs-ro !io)
-  (+ (check-c dir cc clang tb "animation host" '("-Wpedantic") 'anim 0 nil)
-     (if clang
-       (+ (check-c dir cc clang tb "animation AArch64" '("--target=aarch64-linux-gnu" "-ffreestanding" "-Wpedantic") 'anim 0 nil)
-          (check-c dir cc clang tb "animation Wasm32" '("--target=wasm32" "-ffreestanding" "-Wpedantic") 'anim 0 t)) 0)))
+(def- animation ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs-ro !io)
+  (+ (check-c dir cc tb "animation host" '("-Wpedantic") 'anim 0 nil)
+     (if (h/compiler-clang cc)
+       (+ (check-c dir cc tb "animation AArch64" '("--target=aarch64-linux-gnu" "-ffreestanding" "-Wpedantic") 'anim 0 nil)
+          (check-c dir cc tb "animation Wasm32" '("--target=wasm32" "-ffreestanding" "-Wpedantic") 'anim 0 t)) 0)))
 
 ;; Keep omission checks for built-fn and a misspelled call-built macro expansion.
 (def- macro-controls ((dir str) (cc str)) -> i64 (!exec !fs !io !try)
@@ -426,17 +447,19 @@
 ;; Freestanding inspection checks the iOS headers without a local SDK or executable.
 (def- check-ccs ((dir str) (ccs (list str)) (tb any) (mode sym)) -> i64 (!exec !fs !fs-ro !io)
   (if (null ccs) 0
-    (let* ((cc (car ccs)) (clang (h/clang? cc)))
-      (+ (cond ((eq mode 'anim) (+ (check-alien dir cc clang tb) (animation dir cc clang tb)))
-               ((eq mode 'dev) (+ (check-alien dir cc clang tb)
-                                 (check-c dir cc clang tb "dev" '("-D_GNU_SOURCE") 'full 0 nil)))
-               ((eq mode 'release) (+ (check-alien dir cc clang tb)
-                                     (check-c dir cc clang tb "release" '("-D_GNU_SOURCE" "-DALIEN_TOUCH_RELEASE") 'full 1 nil)))
-               (t (+ (check-alien dir cc clang tb) (check-retired dir cc clang tb)
-                     (hosted dir cc clang tb 0) (check-free dir cc clang tb)
-                     (animation dir cc clang tb)
-                     (if clang
-                       (check-c dir cc clang tb "iOS full" '("--target=arm64-apple-ios17.0" "-ffreestanding" "-DAM_NO_HOST_ALLOC") 'full 0 nil) 0))))
+    (let ((cc (h/look-up (car ccs))))
+      (+ (cond ((eq mode 'anim) (+ (check-alien dir cc tb) (animation dir cc tb)))
+               ((eq mode 'dev) (+ (check-alien dir cc tb)
+                                 (check-c dir cc tb "dev" '("-D_GNU_SOURCE") 'full 0 nil)))
+               ((eq mode 'release) (+ (check-alien dir cc tb)
+                                     (check-c dir cc tb "release" '("-D_GNU_SOURCE" "-DALIEN_TOUCH_RELEASE") 'full 1 nil)))
+               (t (+ (check-alien dir cc tb) (check-retired dir cc tb)
+                     (hosted dir cc tb 0) (check-free dir cc tb)
+                     (animation dir cc tb)
+                     ;; A host with every tool still runs the shorter check of a host without a dumper.
+                     (check-c dir (h/make-compiler (h/compiler-path cc) (h/compiler-clang cc) nil) tb "dev" '("-D_GNU_SOURCE") 'full 0 nil)
+                     (if (h/compiler-clang cc)
+                       (check-c dir cc tb "iOS full" '("--target=arm64-apple-ios17.0" "-ffreestanding" "-DAM_NO_HOST_ALLOC") 'full 0 nil) 0))))
          (check-ccs dir (cdr ccs) tb mode)))))
 
 ;; --facts keeps the smoke runner interface. The compiler queries are themselves the facts check.

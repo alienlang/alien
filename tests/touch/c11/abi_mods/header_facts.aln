@@ -5,7 +5,11 @@
   (import sjson :as j)
   (import abi_mods.debug_info :as dw)
   (import abi_mods.layout_probe :as probe)
-  (export compile-info clang? preprocess prototypes constant macro-map expanded-macros)
+  (export Compiler make-compiler compiler-path compiler-clang compiler-dumper look-up compile-info preprocess prototypes constant macro? macro-map expanded-macros)
+
+  ;; One C compiler: its path, whether it is Clang, and the dumper for its debug info if the host has one.
+  (defstruct Compiler (path str) (clang bool) (dumper (? str)))
+  (def look-up ((path str)) -> Compiler (!fs-ro !exec) (make-compiler path (clang? path) (dwarf-tool path)))
 
   ;; Use identical warnings and include search order for every query.
   (def- command ((cc str) (flags (list str)) (opts (list str)) (input str)) -> (list str)
@@ -18,18 +22,21 @@
     (probe/run (command cc flags (append (list "-E") opts) "/dev/null") ""))
 
   ;; Reject lookalike driver names and use a real preprocessor identity test.
-  (def clang? ((cc str)) -> bool !exec
+  (def- clang? ((cc str)) -> bool !exec
     (let ((name (sh/basename cc)))
       (and (not (s/contains name "++"))
            (not (member name '("clang-cl" "clang-format" "clang-tidy" "clang-check" "clang-cpp")))
            (member "#define __clang__ 1" (s/split-lines (preprocess cc nil (list "-dM")))) t)))
 
-  ;; All supported object formats can be read by LLVM's debug-info dumper.
-  (def- dwarf-tool ((cc str)) -> str (!fs-ro !exec)
+  ;; LLVM's dumper reads the debug info of all supported object formats. GCC never brings it, and some systems pack it
+  ;; apart from Clang, so its absence is a skip with either compiler. Where every compiler is promised, as in CI, it is
+  ;; an error: the layout facts must not get lost there unseen.
+  (def- dwarf-tool ((cc str)) -> (? str) (!fs-ro !exec)
     (let* ((sibling (cat (sh/dirname cc) "/llvm-dwarfdump"))
            (tool (or (sh/which "llvm-dwarfdump") (if (sh/safe-exe-p sibling) sibling nil)
                      (sh/which "dwarfdump"))))
-      (or tool (error "Touch ABI requires llvm-dwarfdump or the LLVM dwarfdump shipped with Xcode"))))
+      (if (and (null tool) (member (or (sh/getenv "ALIEN_REQUIRE_HOST_COMPILERS") "") '("1" "true")))
+        (error "Touch ABI: llvm-dwarfdump not found, but ALIEN_REQUIRE_HOST_COMPILERS is set") tool)))
 
   ;; GCC omits calling conventions from both DWARF callbacks and auxiliary declarations.
   ;; Touch declarations use only visibility annotations. Refuse new annotations rather
@@ -48,14 +55,15 @@
               (t (gcc-default-abi (cdr lines) header))))))
 
   ;; Preserve unused types; GCC's auxiliary output lists declarations that never enter DWARF.
-  (def compile-info ((cc str) (clang bool) (flags (list str)) (stem str) (aux bool)) -> str (!exec !fs-ro)
-    (let ((obj (cat stem ".o")))
+  ;; Without a dumper the headers still have to compile, and the result is nil.
+  (def compile-info ((c Compiler) (flags (list str)) (stem str) (aux bool)) -> (? str) (!exec !fs-ro)
+    (let ((obj (cat stem ".o")) (cc (compiler-path c)) (tool (compiler-dumper c)))
       (if aux (gcc-default-abi (s/split-lines (preprocess cc flags nil)) "") nil)
       (probe/run (command cc flags
                    (append (list "-g" "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-c" "-o" obj)
-                     (if clang (list "-fstandalone-debug") nil)
+                     (if (compiler-clang c) (list "-fstandalone-debug") nil)
                      (if aux (list "-aux-info" (cat stem ".aux")) nil)) "/dev/null") "")
-      (probe/run (list (dwarf-tool cc) "--debug-info" obj) "")))
+      (if (null tool) nil (probe/run (list tool "--debug-info" obj) ""))))
 
   ;; Find the start of the final identifier, even in GCC's attached pointer spellings.
   (def- id-start ((x str) (end i64)) -> i64
@@ -114,10 +122,10 @@
     (if (null lines) out (gcc-rows (cdr lines) (add-proto (gcc-fn (car lines)) out))))
 
   ;; Read frontend types, not source heuristics or symbols from the linker.
-  (def prototypes ((cc str) (clang bool) (flags (list str)) (stem str)) -> (map str (list any)) (!exec !fs-ro)
-    (if clang
+  (def prototypes ((c Compiler) (flags (list str)) (stem str)) -> (map str (list any)) (!exec !fs-ro)
+    (if (compiler-clang c)
       (clang-rows
-        (probe/run (command cc flags '("-Xclang" "-ast-dump=json" "-Xclang" "-ast-dump-filter=am_" "-fsyntax-only") "/dev/null") "")
+        (probe/run (command (compiler-path c) flags '("-Xclang" "-ast-dump=json" "-Xclang" "-ast-dump-filter=am_" "-fsyntax-only") "/dev/null") "")
         0 (map))
       (gcc-rows (s/split-lines (read-file (cat stem ".aux"))) (map))))
 
@@ -190,6 +198,9 @@
       (let ((v (expression (car parts) fuel)))
         (if (or (null v) (< v 0) (> v 2147483647) (and (> v 0) (> acc (fx/ 2147483647 v)))) nil
           (product (cdr parts) fuel (* acc v))))))
+
+  ;; An enumerator keeps its own name and needs debug info. A missing response counts as a macro, so its check fails.
+  (def macro? ((m (map str str)) (name str)) -> bool (not (equal (get m name) name)))
 
   ;; Only an unchanged query token denotes an enum; a missing or invalid response fails.
   (def constant ((m (map str str)) (info dw/Info) (name str)) -> (? i64)

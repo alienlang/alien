@@ -13,7 +13,7 @@
 
 ;; Both exclusion names must omit the same iOS VM, reload and tape address rows.
 (def- ios-exclusions ((dir str) (flags (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (if (null flags) 0
+  (if (or (null flags) (null (sh/which "nm"))) 0
     (let* ((objects (abi/objects (list "ios" (car flags)) "x86-64-linux" dir))
            (r (sh/exec-cmd (append (list "nm" "-u") objects) "")))
       (if (or (not (= (at r 0) 0)) (s/contains (at r 1) "am_ios_host_"))
@@ -74,5 +74,7 @@
       (ios-exclusions dir '("aot-only" "wasm-aot-only"))
       (if (not (= (len (abi/objects '("only-anim" "anim") "x86-64-linux" dir)) 1))
         (error "animation-only profile must return its one requested object") nil)
-      (print (cat "[PASS] test ABI modes: " (str (len bad)) " refused combinations, 2 iOS exclusions, clean failed builds, 3 start folders, animation-only"))
+      (if (null (sh/which "nm")) (print "[SKIP] iOS exclusions of the test ABI: nm not found") nil)
+      (print (cat (if (null (sh/which "nm")) "[PASS-WITH-SKIPS] test ABI modes: " "[PASS] test ABI modes: 2 iOS exclusions, ")
+                  (str (len bad)) " refused combinations, clean failed builds, 3 start folders, animation-only"))
       0))))

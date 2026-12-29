@@ -32,7 +32,10 @@ floating-point ASan/UBSan controls, AArch64 QEMU and isolated faults.
 The core and iOS suites also run direct helper tables. Live header facts check
 types, constants, layouts and build exclusions. These checks replace the old-C
 comparison without requiring Git history; existing historical VM checks skip
-when their pinned revision is unavailable.
+when their pinned revision is unavailable. Sizes, offsets, types and enumerators
+come from `llvm-dwarfdump`. Without it they print `[SKIP]`, and macros, declared
+names and the compile of every header are still checked; with
+`ALIEN_REQUIRE_HOST_COMPILERS=1`, as in CI, its absence is a failure.
 
 Alien-S objects are not ASan/UBSan-instrumented. Memcheck checks their accesses;
 Phase 0's intentional fork traps prevent its full leak-check leg. Animation
