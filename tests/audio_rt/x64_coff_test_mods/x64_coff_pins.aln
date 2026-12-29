@@ -1,0 +1,112 @@
+;;; tests/audio_rt/x64_coff_test_mods/x64_coff_pins.aln -- store-slot, encoder constant and COFF header pins for x64_coff_test.aln.
+
+(module x64_coff_test_mods.x64_coff_pins
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.x64_enc :as xenc)
+  (import audio_rt.x64_regalloc :as xra)
+  (import audio_rt.emit_x64_fold :as xfold)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_coff :as oc)
+  (import audio_rt.x64_obj_coff_dec :as cd)
+  (import audio_rt_test_helpers :only (has u32-at))
+  (import x64_coff_test_mods.x64_coff_common :only (decode-coff emit-coff find-sec patch-bytes))
+  (export t-coff-header-pins t-store-slot-offsets t-store-slot-remat-reject t-xenc-const-pins)
+
+  ;; Store register `src` into the slot `(reg idx ty)`, trapping the backend's own rejection.
+  (def- try-store ((slot xra/LocSlot) (src i64) (frame i64) (w i64) (ymm bool)) -> (vec any) !try
+    (xa-try (lambda () (xfold/store-slot-raw (xenc/buf-new) slot src frame w ymm))))
+
+  ;; True when `store-slot-raw` rejects slot `idx` of type `ty` as a read-only remat slot.
+  (def- remat-rejected? ((idx i64) (ty ir/Ty) (frame i64) (w i64) (ymm bool)) -> bool !try
+    (let ((r (try-store (xra/make-locslot nil idx ty) 0 frame w ymm)))
+      (and (eq (at r 0) 'err) (has (str (at r 1)) "read-only remat slot"))))
+
+  ;; Fail-closed negative & boundary test: `store-slot-raw` rejects read-only remat slab slots (`idx < 0`)
+  ;; while accepting stack spill (`idx = 0`) and register slots.
+  (def t-store-slot-remat-reject () -> bool !try
+    (and (remat-rejected? -65 (ir/TF32x4) 256 32 t)
+         (remat-rejected? -1 (ir/TF32) 160 16 nil)
+         (remat-rejected? -1 (ir/TI32) 160 16 nil)
+         (eq (at (try-store (xra/make-locslot nil 0 (ir/TF32)) 0 160 16 nil) 0) 'ok)
+         (eq (at (try-store (xra/make-locslot t 0 (ir/TF32)) 1 160 16 nil) 0) 'ok)))
+
+  ;; Read an unsigned 16-bit LE integer from `bs` at `off`.
+  (def- cu16-at ((bs str) (off i64)) -> i64
+    (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+  ;; Pin every x64 register, condition, predicate, and COFF constant the audit never checks directly.
+  (def t-xenc-const-pins () -> bool
+    (and (fx= (xenc/RAX) 0) (fx= (xenc/RCX) 1) (fx= (xenc/RDX) 2) (fx= (xenc/RBX) 3)
+         (fx= (xenc/RSP) 4) (fx= (xenc/RBP) 5) (fx= (xenc/RSI) 6) (fx= (xenc/RDI) 7)
+         (fx= (xenc/R8) 8) (fx= (xenc/R9) 9) (fx= (xenc/R10) 10) (fx= (xenc/R11) 11)
+         (fx= (xenc/R12) 12) (fx= (xenc/R13) 13) (fx= (xenc/R14) 14) (fx= (xenc/R15) 15)
+         (fx= (xenc/CC-O) 0) (fx= (xenc/CC-NO) 1) (fx= (xenc/CC-B) 2) (fx= (xenc/CC-AE) 3)
+         (fx= (xenc/CC-E) 4) (fx= (xenc/CC-NE) 5) (fx= (xenc/CC-BE) 6) (fx= (xenc/CC-A) 7)
+         (fx= (xenc/CC-S) 8) (fx= (xenc/CC-NS) 9) (fx= (xenc/CC-P) 10) (fx= (xenc/CC-NP) 11)
+         (fx= (xenc/CC-L) 12) (fx= (xenc/CC-GE) 13) (fx= (xenc/CC-LE) 14) (fx= (xenc/CC-G) 15)
+         (fx= (xenc/CMP-EQ-OQ) 0) (fx= (xenc/CMP-LT-OQ) 17) (fx= (xenc/CMP-LE-OQ) 18)
+         (fx= (oc/IMAGE-FILE-MACHINE-AMD64) 34404) (fx= (oc/IMAGE-REL-AMD64-ADDR32NB) 3)
+         (fx= (oc/IMAGE-REL-AMD64-REL32) 4) (fx= (oc/IMAGE-REL-AMD64-REL32-1) 5)
+         (fx= (oc/IMAGE-SYM-CLASS-EXTERNAL) 2) (fx= (oc/IMAGE-SYM-CLASS-STATIC) 3)
+         (fx= (oc/IMAGE-SYM-DTYPE-FUNCTION) 32)
+         (fx= (oc/UWOP-PUSH-NONVOL) 0) (fx= (oc/UWOP-ALLOC-LARGE) 1) (fx= (oc/UWOP-ALLOC-SMALL) 2)
+         (fx= (oc/UWOP-SAVE-NONVOL) 4) (fx= (oc/UWOP-SAVE-XMM128) 8)))
+
+  ;; Pin raw COFF file header, section characteristics, decoded alignment, and unwind version.
+  (def t-coff-header-pins () -> bool
+    (let ((p (kw1/w1-gain-mix t)))
+      (if-some ((bs (emit-coff p)) (obj (decode-coff bs)))
+        (and (fx= (cu16-at bs 0) 34404)
+          (fx= (cu16-at bs 2) 4)
+          (fx= (u32-at bs 4) 0)
+          (fx> (u32-at bs 8) 0)
+          (fx> (u32-at bs 12) 0)
+          (fx= (cu16-at bs 16) 0)
+          (fx= (cu16-at bs 18) 0)
+          ;; Section headers start at 20, each 40 bytes: chars at +36.
+          (fx= (u32-at bs 56) 1615855648)
+          (fx= (u32-at bs 136) 1076887616)
+          (fx= (u32-at bs 176) 1076887616)
+          ;; .rdata base 0x40000040 with only the align nibble (bits 20..23) added.
+          (fx= (fxand (u32-at bs 96) 4279238655) 1073741888)
+          (fx= (cd/coffdecobj-machine obj) 34404)
+          (fx= (len (cd/coffdecobj-secs obj)) 4)
+          ;; Decoded section alignment must match the characteristic flags (.text 16, .rdata 32, .pdata/.xdata 4).
+          (if-some (ts (find-sec (cd/coffdecobj-secs obj) ".text"))
+            (fx= (cd/coffdecsec-align ts) 16)
+            nil)
+          (if-some (rs (find-sec (cd/coffdecobj-secs obj) ".rdata"))
+            (fx= (cd/coffdecsec-align rs) 32)
+            nil)
+          (if-some (ps (find-sec (cd/coffdecobj-secs obj) ".pdata"))
+            (fx= (cd/coffdecsec-align ps) 4)
+            nil)
+          (if-some (xs (find-sec (cd/coffdecobj-secs obj) ".xdata"))
+            (fx= (cd/coffdecsec-align xs) 4)
+            nil)
+          (fx= (cd/coffdecobj-rdata-align obj) 32)
+          ;; Bad machine must never decode.
+          (match (cd/decode-x64-coff (patch-bytes bs 0 (bytes-u32 332)))
+            ((res/Ok _) nil) ((res/Err m) (has m "Machine")))
+          ;; Unwind is v1, no handler, no frame register.
+          (let ((rs (cd/coffdecobj-pdata-recs obj)))
+            (match (cd/decode-unwind-info (cd/coffdecobj-xdata obj) (cd/coffpdatarec-unwind-off (car rs)))
+              ((res/Ok ui) (and (fx= (cd/coffunwindinfo-version ui) 1) (fx= (cd/coffunwindinfo-flags ui) 0)
+                                 (fx= (cd/coffunwindinfo-frame-reg ui) 0)))
+              ((res/Err _) nil))))
+        nil)))
+
+  ;; Store offsets must follow `loc-base + idx*stride` exactly, not a constant or transposed product.
+  (def- store-disp-ok? ((idx i64) (stride i64) (want i64)) -> bool
+    (let ((bs (car (xenc/buf-finish (xfold/store-slot-raw (xenc/buf-new) (xra/make-locslot nil idx (ir/TF32)) 0 256 stride nil) 0))))
+      (match (dec/decode-span bs 0 (len bs) (dec/MODE-DIRECT))
+        ((res/Ok ins) (and (fx= (len ins) 1) (fx= (dec/decinsn-mem-disp (car ins)) want)))
+        ((res/Err _) nil))))
+
+  ;; Store-slot stack offsets grow with the slot index, at stride 16 and at stride 32.
+  (def t-store-slot-offsets () -> bool
+    (and (store-disp-ok? 0 16 256) (store-disp-ok? 1 16 272) (store-disp-ok? 2 16 288)
+         (store-disp-ok? 0 32 256) (store-disp-ok? 1 32 288) (store-disp-ok? 2 32 320)))
+)
