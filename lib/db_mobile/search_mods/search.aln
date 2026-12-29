@@ -1613,29 +1613,29 @@
                       acc
                       (add-f64s acc (add-srcs (f64-vec-make n 0.0) ic env nil cs qt) 0 n))))))
 
-  ;; Fill `des` with the DocEntry of every located candidate from candidate j on (100% tail-recursive).
-  (def- fill-des ((cs (list CandSrc)) (j i64) (des (!vec DocEntry))) -> (vec DocEntry)
+  ;; Fill `entries` with the DocEntry of every located candidate from candidate j on (100% tail-recursive).
+  (def- fill-des ((cs (list CandSrc)) (j i64) (entries (!vec DocEntry))) -> (vec DocEntry)
     (cond
-      ((null cs) des)
-      ((fx>= j (i64-vec-len (cdr (car cs)))) (fill-des (cdr cs) 0 des))
+      ((null cs) entries)
+      ((fx>= j (i64-vec-len (cdr (car cs)))) (fill-des (cdr cs) 0 entries))
       (t (let* ((e (i64-vec-ref (cdr (car cs)) j)) (sg (car (car (car cs)))) (dd (cdr (car (car cs))))
-                (de (cond ((not (null sg)) (seg-doc-at sg (fxshr e 30))) ((null dd) (vec-ref des 0)) (t (deltadoc-doc dd)))))
-           (fill-des cs (fx+ j 1) (vec-set des (su/cand-pos e) de))))))
+                (de (cond ((not (null sg)) (seg-doc-at sg (fxshr e 30))) ((null dd) (vec-ref entries 0)) (t (deltadoc-doc dd)))))
+           (fill-des cs (fx+ j 1) (vec-set entries (su/cand-pos e) de))))))
 
   ;; Pair the DocEntry and score of candidates [i..n), without those that were not found: only they have no norm bytes (tail-rec).
-  (def- zip-scored ((des (vec DocEntry)) (scs f64-vec) (i i64) (n i64) (acc (list ScoredDoc))) -> (list ScoredDoc)
+  (def- zip-scored ((entries (vec DocEntry)) (scs f64-vec) (i i64) (n i64) (acc (list ScoredDoc))) -> (list ScoredDoc)
     (if (fx>= i n)
       acc
-      (let ((de (vec-ref des i)))
-        (zip-scored des scs (fx+ i 1) n
+      (let ((de (vec-ref entries i)))
+        (zip-scored entries scs (fx+ i 1) n
                     (if (fx= (vec-len (docentry-norm-bytes de)) 0) acc (cons (make-scoreddoc de (f64-vec-ref scs i)) acc))))))
 
   ;; Score the live candidates `c`, one term at a time.
   (def- score-cands ((idx SearchIndex) (c Cands) (qts (list su/QTok))) -> (list ScoredDoc)
     (let* ((cs (located idx c)) (n (len (car c))) (sums (searchindex-field-len-sums idx)) (nf (vec-len sums))
            (avglens (su/build-avglens sums (searchindex-live-n idx) 0 nf (vec-make nf 0.0)))
-           (des (fill-des cs 0 (vec-make n (make-docentry 0 nil 0 (vec-make 0 0) 0)))))
-      (zip-scored des (score-toks (cons idx (cons des avglens)) cs qts
+           (entries (fill-des cs 0 (vec-make n (make-docentry 0 nil 0 (vec-make 0 0) 0)))))
+      (zip-scored entries (score-toks (cons idx (cons entries avglens)) cs qts
                                   (if (or (fx= n 1) (sole-seg-p idx)) nil (map)) (f64-vec-make n 0.0))
                   0 n nil)))
 
