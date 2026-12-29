@@ -11,6 +11,8 @@
 ;;; are f64: one value for BCE and KL, n values for focal, and rows for triplet.
 ;;; A focal target outside [0, 1] (including NaN) writes a quiet NaN for that
 ;;; element only; it does not change the dispatch status or other elements.
+;;; KL treats log_p > 0, log_q > 0, or NaN in either input as invalid and
+;;; returns quiet NaN (even where exp(log_p) == 0).
 ;;; Assumes IEEE round-to-nearest with gradual underflow.
 
 ;; Test two half-open u64 byte ranges without signed comparisons. A range whose
@@ -258,18 +260,25 @@
     (ptr-put-f64! out 0 (f64/ sum div))
     (return path)))
 
-;; One KL term. A rounded zero probability does not even load q, avoiding
-;; both 0 * infinity and arithmetic on a skipped NaN. log_p > 0 is invalid.
+;; One KL term. Reject log_p > 0, log_q > 0, or NaN in either input. Check q
+;; through raw binary32 bits so a signaling NaN returns quiet NaN without
+;; raising FE_INVALID; valid zero mass still skips 0 * (-inf).
 (def- metrics-kl-lane ((p f64) (q (ptr f32)) (i i64) (e f64)) -> f64
-  (if (= (f64-gt p 0.0) 1) (return (bits->f64 0x7ff8000000000000)))
-  (if (= (f64-eq e 0.0) 1) (return 0.0))
-  (return (f64* e (f64- p (f32->f64 (ptr-load-f32 q i))))))
+  (let* ((qf f32 (ptr-load-f32 q i))
+         (qb i64 (bit-and (f32->bits qf) 0xffffffff)))
+    (if (or (= (f64-eq p p) 0) (= (f64-gt p 0.0) 1)
+            (and (> qb 0) (< qb 0x80000000)) (> qb 0xff800000))
+      (return (bits->f64 0x7ff8000000000000)))
+    (if (= (f64-eq e 0.0) 1) (return 0.0))
+    (return (f64* e (f64- p (f32->f64 qf))))))
 
-;; Scalar KL reduction with the same zero-probability convention as the SIMD path.
+;; Scalar KL reduction with the same domain and zero-mass checks as SIMD.
 (def- metrics-kl-scalar ((p (ptr f32)) (q (ptr f32)) (n i64)) -> f64
   (let ((sum f64 0.0) (i i64 0))
     (while (< i n)
-      (let* ((x f64 (f32->f64 (ptr-load-f32 p i))) (e f64 (call-leaf metrics-exp-neg (f64-min 0.0 x))))
+      (let* ((x f64 (f32->f64 (ptr-load-f32 p i)))
+             (e f64 (if (= (f64-eq x x) 0) x
+                      (call-leaf metrics-exp-neg (if (= (f64-lt x 0.0) 1) x 0.0)))))
         (set! sum (f64+ sum (call-leaf metrics-kl-lane x q i e))))
       (set! i (+ i 1)))
     (return sum)))
@@ -293,7 +302,7 @@
   (slice-sub hi buf 96 96)
   (return (call-leaf metrics-kl-chunk q i n hi sum)))
 
-;; Vectorize exponentiation, but read q and accumulate only active nonzero terms.
+;; Vectorize exponentiation, validate every q lane before masking, and accumulate active nonzero terms.
 (def- metrics-kl-wide ((p (ptr f32)) (q (ptr f32)) (n i64)) -> f64 (attrs avx512)
   (local-buf buf 256)
   (let ((sum f64 0.0) (i i64 0))
