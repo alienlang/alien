@@ -1,0 +1,46 @@
+;;; tests/ml/pure_drivers/vk_init_driver.aln
+;;; Calls rt_vulkan_init_ex once and checks that it refuses: the status, no context, and a message that ends inside its buffer.
+;;; tests/ml/m13_vulkan_ml_test.aln links it with ext/ml/rt_vulkan_ops.c.
+;;;
+;;;   vk_init_driver LOADER STATUS WORD
+;;;
+;;; LOADER is the path of the Vulkan loader, STATUS the value of the expected RtVulkanStatus, and WORD a part of the message.
+
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+;; The C function is looked up by name, because extern-c reserves the rt_ namespace.
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+;; Stops the program unless ok.
+(def- check! ((what str) (ok bool)) -> bool (if ok t (error (cat "vk_init_driver: " what))))
+
+;; A block of n bytes 0x5a.
+(def- marked! ((n i64)) -> int !ffi
+  (let ((p (c-malloc n))) (check! "malloc" (not (= p 0))) (ffi-memset p 90 n) p))
+
+;; Number of bytes before the terminator among the n at p from i on, or -1.
+(def- text-length ((p int) (i i64) (n i64)) -> i64 !ffi
+  (cond ((fx>= i n) -1) ((fx= (ffi-read-u8 p i) 0) i) (t (text-length p (fx+ i 1) n))))
+
+;; Runs the call with a context cell that starts as null and a message buffer of 256 bytes.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv))) (path (nth 0 args)) (status (s/parse-int-strict (nth 1 args)))
+         (cell (marked! 8)) (err (marked! 256)) (loader (marked! (fx+ (len path) 1))) (init (c-dlsym 0 "rt_vulkan_init_ex")))
+    (check! "rt_vulkan_init_ex is not in the program" (not (= init 0)))
+    (check! "STATUS is no number" (not (null status)))
+    (ffi-write-u64 cell 0 0)
+    (ffi-write-bytes loader (len path) path)
+    (ffi-write-u8 loader (len path) 0)
+    (let* ((rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> i32) init cell loader err 256)) (n (text-length err 0 256)))
+      (check! "message without an end" (fx>= n 0))
+      (let ((text (ffi-read-str err n)))
+        (check! (cat "status " (str rc) ": " text) (= rc status))
+        (check! "a context after a failure" (= (ffi-read-u64 cell 0) 0))
+        (check! (cat "message: " text) (and (fx> n 0) (s/contains text (nth 2 args))))
+        (print (cat "VK_INIT_REFUSED " text))))
+    (c-free cell)
+    (c-free err)
+    (c-free loader)
+    0))

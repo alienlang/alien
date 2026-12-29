@@ -34,13 +34,25 @@
 (def- vk-srcs () -> (list str)
   (list "ext/ml/rt_vulkan_dispatch.c" "ext/ml/rt_vulkan_ops.c"))
 
-;; Probes whether cc can compile and run a trivial binary with flag.
+;; Alien --target of this host; a host without one is an error.
+(def- host-target () -> str !exec
+  (let ((h (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond ((equal h "Linux x86_64") "x86-64-linux")
+          ((equal h "Linux aarch64") "aarch64-linux")
+          ((equal h "Darwin arm64") "aarch64-apple-darwin")
+          (t (error (cat "m11_inproc_gpu_ffi_test: no Alien target for " h))))))
+
+;; Path of a tool of this tree, or of the installed one.
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (cat "build/" name))) (if (sh/exec-p local) local (or (sh/which name) local))))
+
+;; Probes whether cc compiles with flag, and whether an empty Alien program that it links that way runs.
 (def- san-works-p ((cc str) (flag str) (tmp str)) -> bool (!fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join tmp "san_probe.c"))
-         (out (sh/path-join tmp "san_probe"))
-         (_w (write-file src "int main(void) { return 0; }\n"))
-         (r (sh/exec-cmd (list cc flag src "-o" out) "")))
-    (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list out) "") 0) 0))))
+  (let* ((src (sh/path-join tmp "sanitizer_check.aln")) (obj (sh/path-join tmp "sanitizer_check.o")) (unit (sh/path-join tmp "sanitizer_check_unit.o"))
+         (out (sh/path-join tmp "sanitizer_check")) (_w (write-file src "(def main () -> i64 0)\n"))
+         (ok? (lambda ((argv (list str))) -> bool (fx= (at (sh/exec-cmd argv "") 0) 0))))
+    (check! "compile the sanitizer probe" (ok? (list (tool "alien") "--target" (host-target) "--file" src "--out-obj" obj)))
+    (and (ok? (list cc flag "-x" "c" "-c" "/dev/null" "-o" unit)) (ok? (list cc flag obj unit "-o" out)) (ok? (list out)))))
 
 ;; Finds a sanitizer-capable compiler from ALIEN_ML_SAN_CC, clang, or gcc.
 (def- find-san-cc ((tmp str)) -> str (!fs !fs-ro !exec !try)
@@ -98,144 +110,40 @@
   -> bool (!io !exec)
   (run-step-expect! label argv env stdin-s show-out nil))
 
-;; Minimal C pthread shim part 1: 8-thread TSan worker consuming Alien-prepared input/expected buffers (safe pthread_create cleanup).
-(def- m11-shim-tsan-src () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include <inttypes.h>"
-      "#include <pthread.h>"
-      "#include <stdatomic.h>"
-      "#include <stdbool.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include \"rt_ffi_api.h\""
-      "typedef struct { RtFfiState *ctx; const float *a, *am, *b, *e1, *e2; int iters, errs; } M11TsanW;"
-      "static void *m11_tsan_fn(void *arg) {"
-      "  M11TsanW *w = (M11TsanW *)arg; float out[32], out2[32]; char cmd[160], resp[256];"
-      "  for (int it = 0; it < w->iters; ++it) {"
-      "    size_t off = (size_t)it * 32u;"
-      "    int32_t dts[2] = {RT_FFI_F32, RT_FFI_F32}; const void *ptrs[2] = {w->a + off, w->b + off};"
-      "    int64_t nums[2] = {32, 32}; uint64_t hs[2] = {0, 0};"
-      "    if (alien_ml_ffi_upload_multi(w->ctx, 2, dts, ptrs, nums, hs) != RT_FFI_OK) { w->errs++; continue; }"
-      "    if (alien_ml_ffi_upload_direct(w->ctx, hs[0], w->am + off, 128u) != RT_FFI_OK) w->errs++;"
-      "    int cn = snprintf(cmd, sizeof(cmd), \"EW_BINARY add %\" PRIu64 \" %\" PRIu64, hs[0], hs[1]);"
-      "    int64_t rn = alien_ml_ffi_exec_cmd(w->ctx, cmd, (uint64_t)cn, resp, sizeof(resp));"
-      "    if (rn <= 0 || strncmp(resp, \"OK 1 \", 5) != 0) { w->errs++; }"
-      "    else {"
-      "      uint64_t hc = strtoull(resp + 5, NULL, 10);"
-      "      void *dsts[2] = {out, out2}; uint64_t caps[2] = {128u, 128u}; uint64_t dhs[2] = {hc, hs[0]};"
-      "      if (alien_ml_ffi_download_multi(w->ctx, 2, dhs, dsts, caps, NULL) != RT_FFI_OK) w->errs++;"
-      "      else if (memcmp(out, w->e1 + off, 128u) != 0 || memcmp(out2, w->e2 + off, 128u) != 0) w->errs++;"
-      "      if (alien_ml_ffi_free(w->ctx, hc) != RT_FFI_OK) w->errs++;"
-      "    }"
-      "    if (alien_ml_ffi_cuda_sync(w->ctx) != RT_FFI_OK) w->errs++;"
-      "    if (alien_ml_ffi_free(w->ctx, hs[0]) != RT_FFI_OK || alien_ml_ffi_free(w->ctx, hs[1]) != RT_FFI_OK) w->errs++;"
-      "  }"
-      "  return NULL;"
-      "}"
-      "int32_t m11_run_tsan_workers(RtFfiState **ctxs, const float *a, const float *am, const float *b, const float *e1, const float *e2, int32_t iters) {"
-      "  pthread_t th[8]; M11TsanW wk[8]; int started = 0, launch_err = 0;"
-      "  size_t stride = (size_t)iters * 32u;"
-      "  for (int t = 0; t < 8; ++t) {"
-      "    size_t base = (size_t)t * stride;"
-      "    wk[t] = (M11TsanW){ctxs[t % 4], a + base, am + base, b + base, e1 + base, e2 + base, (int)iters, 0};"
-      "    if (pthread_create(&th[t], NULL, m11_tsan_fn, &wk[t]) != 0) { launch_err = 1; break; }"
-      "    started++;"
-      "  }"
-      "  int errs = launch_err;"
-      "  for (int t = 0; t < started; ++t) { pthread_join(th[t], NULL); errs += wk[t].errs; }"
-      "  return (int32_t)errs;"
-      "}")
-    "\n"))
+;; Output of a command that has to succeed.
+(def- output! ((label str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv ""))) (check! (cat label ": " (at r 1) (at r 2)) (fx= (at r 0) 0)) (at r 1)))
 
-;; Minimal C pthread shim part 2: Audit-1 hammer (8 traffic threads + churn thread + destroy racer, safe cleanup).
-(def- m11-shim-hammer-src () -> str
-  (string-join
-    (list
-      "typedef struct { RtFfiState *ctx; const float *a, *b, *rf; int iters, is_cuda, errs; } M11HamW;"
-      "static void *m11_ham_traffic(void *arg) {"
-      "  M11HamW *w = (M11HamW *)arg; float out[64]; char cmd[160], resp[160];"
-      "  for (int it = 0; it < w->iters; ++it) {"
-      "    size_t off = (size_t)it * 64u; uint64_t ha = 0, hb = 0, nb = 0;"
-      "    if (alien_ml_ffi_upload(w->ctx, RT_FFI_F32, w->a + off, 64, &ha) != RT_FFI_OK ||"
-      "        alien_ml_ffi_upload(w->ctx, RT_FFI_F32, w->b + off, 64, &hb) != RT_FFI_OK) {"
-      "      if (ha) (void)alien_ml_ffi_free(w->ctx, ha);"
-      "      if (hb) (void)alien_ml_ffi_free(w->ctx, hb);"
-      "      w->errs++; continue;"
-      "    }"
-      "    int cn = w->is_cuda ? snprintf(cmd, sizeof(cmd), \"GEMM %\" PRIu64 \" %\" PRIu64 \" 8 8 8 0 0\", ha, hb)"
-      "                        : snprintf(cmd, sizeof(cmd), \"EW_BINARY add %\" PRIu64 \" %\" PRIu64, ha, hb);"
-      "    int64_t rn = alien_ml_ffi_exec_cmd(w->ctx, cmd, (uint64_t)cn, resp, sizeof(resp));"
-      "    uint64_t hc = (rn > 0 && strncmp(resp, \"OK 1 \", 5) == 0) ? strtoull(resp + 5, NULL, 10) : 0;"
-      "    if (hc == 0 || alien_ml_ffi_download(w->ctx, hc, out, sizeof(out), &nb) != RT_FFI_OK || nb != sizeof(out) ||"
-      "        memcmp(out, w->rf + off, sizeof(out)) != 0) w->errs++;"
-      "    if (hc) (void)alien_ml_ffi_free(w->ctx, hc);"
-      "    (void)alien_ml_ffi_free(w->ctx, ha); (void)alien_ml_ffi_free(w->ctx, hb);"
-      "  }"
-      "  return NULL;"
-      "}"
-      "typedef struct { const char *be; int dev, rounds, errs; } M11Churn;"
-      "static void *m11_ham_churn(void *arg) {"
-      "  M11Churn *c = (M11Churn *)arg; float v[8] = {1,2,3,4,5,6,7,8}; char resp[128];"
-      "  static const char k_de[] = \"DYN_EMB_CREATE 16 4 f32 lru 0.01 3\";"
-      "  for (int r = 0; r < c->rounds; ++r) {"
-      "    RtFfiState *x = alien_ml_ffi_gpu_create(c->be, c->dev, 1); if (!x) { c->errs++; continue; }"
-      "    uint64_t h = 0; if (alien_ml_ffi_upload(x, RT_FFI_F32, v, 8, &h) != RT_FFI_OK) c->errs++;"
-      "    int64_t rn = alien_ml_ffi_exec_cmd(x, k_de, (uint64_t)(sizeof(k_de) - 1u), resp, sizeof(resp));"
-      "    if (rn <= 3 || strncmp(resp, \"OK \", 3) != 0) c->errs++;"
-      "    if (alien_ml_ffi_destroy(x) != RT_FFI_OK) c->errs++;"
-      "  }"
-      "  return NULL;"
-      "}"
-      "typedef struct { RtFfiState *ctx; atomic_bool stop; int bad; } M11Racer;"
-      "static void *m11_ham_racer(void *arg) {"
-      "  M11Racer *r = (M11Racer *)arg;"
-      "  while (!atomic_load(&r->stop)) {"
-      "    int32_t rc1 = alien_ml_ffi_cuda_sync(r->ctx);"
-      "    if (rc1 != RT_FFI_OK && rc1 != RT_FFI_E_CLOSED) r->bad++;"
-      "    int64_t live = 0; int32_t rc2 = alien_ml_ffi_stats(r->ctx, &live, NULL, NULL);"
-      "    if (rc2 != RT_FFI_OK && rc2 != RT_FFI_E_CLOSED) r->bad++;"
-      "  }"
-      "  return NULL;"
-      "}"
-      "int32_t m11_run_hammer_threads(RtFfiState **ctxs, const char *be, int32_t is_cuda, const float *a, const float *b, const float *rf, int32_t iters, int32_t churn_rounds) {"
-      "  pthread_t th[8], tc, tr; M11HamW wk[8]; int started = 0, launch_err = 0, tc_ok = 0, tr_ok = 0;"
-      "  int dev = is_cuda ? 0 : -1; size_t stride = (size_t)iters * 64u;"
-      "  M11Churn ch = {be, dev, (int)churn_rounds, 0};"
-      "  M11Racer rc; rc.ctx = alien_ml_ffi_gpu_create(be, dev, 1); atomic_init(&rc.stop, false); rc.bad = 0;"
-      "  if (!rc.ctx) return 1;"
-      "  for (int t = 0; t < 8; ++t) {"
-      "    size_t base = (size_t)t * stride;"
-      "    wk[t] = (M11HamW){ctxs[t % 4], a + base, b + base, rf + base, (int)iters, (int)is_cuda, 0};"
-      "    if (pthread_create(&th[t], NULL, m11_ham_traffic, &wk[t]) != 0) { launch_err = 1; break; }"
-      "    started++;"
-      "  }"
-      "  if (!launch_err) { if (pthread_create(&tc, NULL, m11_ham_churn, &ch) == 0) tc_ok = 1; else launch_err = 1; }"
-      "  if (!launch_err) { if (pthread_create(&tr, NULL, m11_ham_racer, &rc) == 0) tr_ok = 1; else launch_err = 1; }"
-      "  int errs = launch_err;"
-      "  for (int t = 0; t < started; ++t) { pthread_join(th[t], NULL); errs += wk[t].errs; }"
-      "  if (tc_ok) { pthread_join(tc, NULL); errs += ch.errs; }"
-      "  if (alien_ml_ffi_destroy(rc.ctx) != RT_FFI_OK) errs++;"
-      "  if (tr_ok) { atomic_store(&rc.stop, true); pthread_join(tr, NULL); errs += rc.bad; }"
-      "  return (int32_t)errs;"
-      "}")
-    "\n"))
+;; Names that ffi_threads.als imports, as LOCAL=SYMBOL.
+(def- ffi-imports ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (cat "ml_" (car xs) "=alien_ml_ffi_" (car xs)) (ffi-imports (cdr xs)))))
 
-;; Combined minimal C pthread shim source for M11 in-process FFI stress & hammer tests.
-(def- m11-inproc-shim-src () -> str
-  (cat (m11-shim-tsan-src) "\n" (m11-shim-hammer-src)))
+;; Compiles the threads of pure_drivers/ffi_threads.als with the values that cc sees for the macros of rt_ffi_api.h. Returns the
+;; linker inputs, which every build of the harness shares.
+(def- build-threads! ((cc str) (tmp str)) -> (list str) (!io !fs !fs-ro !exec)
+  (let* ((macros (sh/path-join tmp "rt_ffi_api.macros")) (consts (sh/path-join tmp "rt_ffi_api.als")) (run (list (tool "alien-run") "--lib-dir" "lib")))
+    (write-file macros (output! "list the macros of rt_ffi_api.h" (list cc "-E" "-dM" "-x" "c" "ext/ml/rt_ffi_api.h")))
+    (write-file consts
+      (output! "read the macros of rt_ffi_api.h"
+               (append run (list "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/pure_drivers/c_facts.aln" "-" macros "--als"
+                                 "RT_FFI_OK" "RT_FFI_F32" "RT_FFI_E_CLOSED"))))
+    (let ((out (output! "compile ffi_threads.als"
+                        (append run (append (list "tests/ml/pure_drivers/als_object.aln" (tool "alien") (sh/path-join tmp "ffi_threads.o"))
+                                            (append (ffi-imports (list "gpu_create" "destroy" "exec_cmd" "cuda_sync" "stats" "free" "upload" "upload_direct"
+                                                                       "upload_multi" "download" "download_multi"))
+                                                    (list "tests/ml/pure_drivers/base.als" "tests/ml/ffi/inproc/pure_drivers/ffi_threads.als" consts)))))))
+      (print "[PASS] compile ffi_threads.als")
+      (s/split-ws out))))
 
 ;; Compiles one Pure-Alien C-ABI source file to an object file into tmp.
 (def- build-aln-obj! ((label str) (src str) (obj str)) -> (pair bool str) (!io !fs-ro !exec)
-  (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
-         (ok (run-step! label (list alien "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--file" src "--out-obj" obj) nil "" nil)))
-    (cons ok obj)))
+  (cons (run-step! label (list (tool "alien") "-O2" "--target" (host-target) "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--file" src "--out-obj" obj)
+                   nil "" nil)
+        obj))
 
-;; Builds the daemon, shared library, M11 C-ABI harness, and W7 Audit-1 harness with strict -Wshadow checks.
-(def- build-release! ((cc str) (tmp str)) -> (pair bool (list str)) (!io !fs !exec !try)
+;; Builds the daemon, shared library, M11 C-ABI harness, and W7 Audit-1 harness with strict -Wshadow checks. Returns their paths,
+;; followed by the linker inputs of the thread bodies.
+(def- build-release! ((cc str) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
   (let* ((rt-bin (sh/path-join tmp "alien-ml-rt"))
          (lib-dir (sh/path-join tmp "lib"))
          (_mk (sh/exec-cmd (list "mkdir" "-p" lib-dir) ""))
@@ -244,9 +152,7 @@
          (ov-flags (if ov-ok (cdr ov) nil))
          (_oe (if ov-ok t (print (cat "[FAIL] emit PTX overlays: " (str (cdr ov))))))
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
-         (shim-c (sh/path-join tmp "m11_inproc_shim.c"))
-         (shim-o (sh/path-join tmp "m11_inproc_shim_rel.o"))
-         (_ws (write-file shim-c (m11-inproc-shim-src)))
+         (threads (build-threads! cc tmp))
          (h-bin (sh/path-join tmp "harness_rel"))
          (w7-bin (sh/path-join tmp "w7_audit1_rel"))
          (ok1 (and ov-ok
@@ -279,14 +185,11 @@
                              "tests/ml/ffi/inproc/m11_w7_hostile_audit1_cabi_test.aln"
                              (sh/path-join tmp "m11_w7_hostile_audit1_cabi.o")))
          (ok3 (and (car co) (car wo)
-                   (run-step! "gcc -Wshadow m11_inproc_shim"
-                              (append (list cc "-O2") (append (c-flags) (list "-Iext/ml" "-c" shim-c "-o" shim-o)))
-                              nil "" nil)
                    (run-step! "link m11_inproc_gpu_ffi_cabi_test"
-                              (append (list cc "-O2" (cdr co) shim-o
-                                            (cat "-L" lib-dir) (cat "-Wl,-rpath," lib-dir)
-                                            "-lalien_ml_rt" "-o" h-bin)
-                                      (c-libs))
+                              (append (list cc "-O2" (cdr co))
+                                      (append threads
+                                              (append (list (cat "-L" lib-dir) (cat "-Wl,-rpath," lib-dir) "-lalien_ml_rt" "-o" h-bin)
+                                                      (c-libs))))
                               nil "" nil)
                    (run-step! "link m11_w7_hostile_audit1_cabi_test"
                               (append (list cc "-O2" (cdr wo)
@@ -294,10 +197,10 @@
                                             "-lalien_ml_rt" "-o" w7-bin)
                                       (c-libs))
                               nil "" nil))))
-    (cons (and ok1 ok2 ok3) (list rt-bin lib-dir h-bin w7-bin))))
+    (cons (and ok1 ok2 ok3) (append (list rt-bin lib-dir h-bin w7-bin) threads))))
 
 ;; Builds and runs ASan+UBSan and TSan harnesses (including Audit-1 hammer & W7 Audit-1) when sanitizer cc exists.
-(def- run-sanitizers! ((san-cc str) (tmp str) (has-gpu bool)) -> bool (!io !fs !exec !try)
+(def- run-sanitizers! ((san-cc str) (tmp str) (has-gpu bool) (threads (list str))) -> bool (!io !fs !exec !try)
   (if (fx= (len san-cc) 0)
     (progn (print "[SKIP] ASan+UBSan+TSan: sanitizer compiler not found (set ALIEN_ML_SAN_CC)") t)
     (let* ((asan-so (sh/path-join tmp "libalien_ml_rt_asan.so"))
@@ -305,9 +208,6 @@
            (w7-asan (sh/path-join tmp "w7_audit1_asan"))
            (tsan-so (sh/path-join tmp "libalien_ml_rt_tsan.so"))
            (tsan-bin (sh/path-join tmp "harness_tsan"))
-           (shim-c (sh/path-join tmp "m11_inproc_shim.c"))
-           (asan-shim-o (sh/path-join tmp "m11_inproc_shim_asan.o"))
-           (tsan-shim-o (sh/path-join tmp "m11_inproc_shim_tsan.o"))
            (cabi-o (sh/path-join tmp "m11_inproc_gpu_ffi_cabi.o"))
            (w7-o (sh/path-join tmp "m11_w7_hostile_audit1_cabi.o"))
            (af (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
@@ -331,15 +231,12 @@
                                                                      dlp-o dw-o)
                                                                (append (vk-srcs) (append (list "-o" asan-so) (c-libs)))))))
                                nil "" nil)))
-           (b2 (and (run-step! "san build shim_asan"
-                               (append (cons san-cc af) (append (c-flags) (list "-Iext/ml" "-c" shim-c "-o" asan-shim-o)))
-                               nil "" nil)
-                    (run-step! "san link harness_asan"
+           (b2 (and (run-step! "san link harness_asan"
                                (append (cons san-cc af)
-                                       (append (list cabi-o asan-shim-o
-                                                     (cat "-L" tmp) (cat "-Wl,-rpath," tmp)
-                                                     "-l:libalien_ml_rt_asan.so" "-o" asan-bin)
-                                               (c-libs)))
+                                       (append (cons cabi-o threads)
+                                               (append (list (cat "-L" tmp) (cat "-Wl,-rpath," tmp)
+                                                             "-l:libalien_ml_rt_asan.so" "-o" asan-bin)
+                                                       (c-libs))))
                                nil "" nil)
                     (run-step! "san link w7_audit1_asan"
                                (append (cons san-cc af)
@@ -358,16 +255,12 @@
                                                                      dlp-o dw-o)
                                                                (append (vk-srcs) (append (list "-o" tsan-so) (c-libs)))))))
                                nil "" nil)))
-           (b4 (and (run-step! "san build shim_tsan"
-                               (append (cons san-cc tf) (append (c-flags) (list "-Iext/ml" "-c" shim-c "-o" tsan-shim-o)))
-                               nil "" nil)
-                    (run-step! "san link harness_tsan"
-                               (append (cons san-cc tf)
-                                       (append (list cabi-o tsan-shim-o
-                                                     (cat "-L" tmp) (cat "-Wl,-rpath," tmp)
-                                                     "-l:libalien_ml_rt_tsan.so" "-o" tsan-bin)
-                                               (c-libs)))
-                               nil "" nil)))
+           (b4 (run-step! "san link harness_tsan"
+                          (append (cons san-cc tf)
+                                  (append (cons cabi-o threads)
+                                          (append (list (cat "-L" tmp) (cat "-Wl,-rpath," tmp) "-l:libalien_ml_rt_tsan.so" "-o" tsan-bin)
+                                                  (c-libs))))
+                          nil "" nil))
            (r-tsan (and b3 b4
                         (run-step! "TSan 4-ctx x 8-thread stress + Audit-1 hammer (CPU)"
                                    (list tsan-bin "--tsan")
@@ -623,7 +516,7 @@
                                    (list "[SECTION-DONE] ext" "W7_HOSTILE_AUDIT1_PASSED")))
          (ok-vg (run-valgrind! h-bin w7-bin env-ld))
          (ok-aba (run-aba-mock! cc h-bin lib-dir tmp))
-         (ok-san (run-sanitizers! san-cc tmp has-gpu))
+         (ok-san (run-sanitizers! san-cc tmp has-gpu (cddr (cddr (cdr rel)))))
          (ok-gpu (if (not has-gpu)
                    (progn (print "[SKIP] live GPU parity, bench & W7 Audit-1 GPU probes: no GPU visible") t)
                    (let ((csan (find-csan)))
