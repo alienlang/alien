@@ -15,7 +15,6 @@
 (import str :as s)
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.kernels_q8 :as kq8)
-(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import w7_compiler_gaps :as w7g)
 (import w7_pack :as w7p)
@@ -163,6 +162,11 @@
   (if (null lines)
     acc
     (count-lines-with (cdr lines) needle (if (s/contains (car lines) needle) (fx+ acc 1) acc))))
+
+;; Count only explicit child skip verdicts, matching the worker accounting protocol.
+(def- count-skip-lines ((lines (list str)) (acc i64)) -> i64
+  (if (null lines) acc
+    (count-skip-lines (cdr lines) (if (s/starts-with (s/trim (car lines)) "[SKIP]") (fx+ acc 1) acc))))
 
 ;; Count lines containing any of the needles.
 (def- count-lines-any ((lines (list str)) (needles (list str)) (acc i64)) -> i64
@@ -536,14 +540,16 @@
                            (if (equal timers "-") "" " + bench"))) 0)
         (progn (print-err (cat "[FAIL] w7 wasm32 under " name)) 1)))))
 
-;; Emit into private scratch and publish the canonical vectors at the caller's usual path.
+;; The generator checks ABI layouts once, before emitting into private scratch. Preserve its explicit skips
+;; when publishing the canonical vectors at the caller's usual path.
 (def- emit-canonical-dq8 ((vec-file str) (published str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" (input-of "vec-gen") "--emit-dq8" vec-file) "")))
     (if (and (fx= (at r 0) 0) (sh/file-p vec-file) (fx> (sh/file-size vec-file) 0)
              (sh/write-atomic published (read-file vec-file) nil))
       (progn
         (print-child-lines (s/replace-all (at r 1) vec-file published))
-        (print "[PASS] w7 canonical DQ8 vector emit: verified and published") 0)
+        (print "[PASS] w7 canonical DQ8 vector emit: verified and published")
+        (fx* (count-skip-lines (s/split-lines (at r 1)) 0) (tc/skip-mark)))
       (progn (print-err (cat "[FAIL] w7 canonical DQ8 vector emit: " (at r 2))) 1))))
 
 ;; Builds and readers agree on the name of each isolated object.
@@ -690,7 +696,7 @@
          (r-build (h/tally-workers "w7" root (cdr (cddr specs)) (cdr (cddr ready)) (cons 0 0))))
     (if (or (fx> (car r-vec) 0) (fx> (car r-build) 0)) 1
       (let* ((_ (print-footprint root))
-             (counts (check-targets exe root jobs (h/add-counts r-ref r-air)))
+             (counts (check-targets exe root jobs (h/add-counts r-vec (h/add-counts r-ref r-air))))
              (nf (car counts))
              (ns (cdr counts)))
         (cond
@@ -700,7 +706,7 @@
           (t (print "[PASS] w7_kernels: all Wave 7 instruction audits, ULP=0 differential checks, and benchmarks passed")
              0))))))
 
-;; Refuse to run with a harness literal that differs from the headers.
+;; The vectors worker refuses mismatched ABI layouts before any target harness can run.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (if (and (fx>= (len args) 3) (equal (car args) "--worker"))
@@ -710,6 +716,5 @@
              (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0))))
         (cond
           ((null jobs) (print-err "usage: test_w7_kernels.aln [--fast|--full] [--jobs N] [SCRATCH_DIR]") 2)
-          ((not (abi/layouts-ok-p "")) 1)
           ((not (sh/mkdir-p dir)) (print-err (cat "[FAIL] w7: cannot create " dir)) 1)
           (t (sh/with-temp-dir-in dir "w7" (lambda (root) (run-cli dir root jobs)))))))))
