@@ -71,7 +71,7 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
      `ext/touch/core/am_native_service.als`. Both use the same integer flags as the reconciler leaf.
    - the C sources and headers under `ext/touch/core/`
    - one or both emitted `.ambc` files as Copy Bundle Resources
-3. Enable ARC, target iOS 17, and add `ext/touch/core` and `ext/touch/ios` to Header Search Paths. If the target mixes `#import "AMUIKitHost.h"` with the `AlienTouchUIKit` module, define `ALIEN_TOUCH_RELEASE=1` in Release and `DEBUG=1` (or `ALIEN_TOUCH_DEBUG=1`) in Debug. Without a define, Xcode 16 stops with `'AMUIKitViewController' has different definitions in different modules`.
+3. Enable ARC, target iOS 17, and add `ext/touch/core` and `ext/touch/ios` to Header Search Paths. If the target mixes `#import "AMUIKitHost.h"` with the `AlienTouchUIKit` module, define `ALIEN_TOUCH_RELEASE=1` in Release: that is the define `AMUIKitHost.m` reads to leave the dev code out. In Debug leave it undefined, and define `DEBUG=1` (or `ALIEN_TOUCH_DEBUG=1`) so the headers give the debug-only methods; `DEBUG=0` counts as no debug build. Without a define, Xcode 16 stops with `'AMUIKitViewController' has different definitions in different modules`.
 
 Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework` and `ext/touch/ios/build/AlienTouchCoreLeafS.xcframework`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienTouchCoreLeafS` and `AlienTouchIosLeafS` transitively.
 `AlienTouchIosLeafS` contains the UIKit host too, and one archive serves every configuration: the package defines `ALIEN_TOUCH_RELEASE` in Release,
@@ -81,8 +81,8 @@ core imports into the link. Link individual release objects instead when forced 
 
 - `@import AlienTouchUIKit;` or `import AlienTouchUIKit` shows the reload methods in Debug only, so a call in Release does not compile.
 - `#import "AMUIKitHost.h"` in your own target knows nothing of the package's defines. Set `ALIEN_TOUCH_RELEASE=1` in that target's Release
-  configuration too. Without it, a call to a reload method stops with an error that says so. A debug build defines `DEBUG=1`, as Xcode does, or
-  `ALIEN_TOUCH_DEBUG=1`. `DEBUG=0` is none.
+  configuration too, as `AMUIKitHost.m` reads it. Without it, a call to a reload method stops with an error that says so. In Debug leave it undefined and define `DEBUG=1`, as Xcode does, or
+  `ALIEN_TOUCH_DEBUG=1`, for the debug-only methods. `DEBUG=0` is none.
 Rebuild the XCFrameworks after changes to `am_ios_leaf_s.h`, `ext/touch/ios/host`, TouchKit, or any iOS or core leaf module.
 
 ## TouchKit
