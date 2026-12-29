@@ -287,6 +287,8 @@
       (if (ptr-null? env) (return (values 0 3)))
       (let ((at i64 (ptr-load-u64 env 22)) (left i64 (ptr-load-u64 env 23))
             (seen i64 0) (first i64 0) (matches i64 0) (best i64 0))
+        ;; An override entry, inline at byte 56, stands in for the whole table.
+        (if (!= (shr (ptr-load-u64 env 3) 32) 0) (progn (set! at (+ (ptr-addr env) 56)) (set! left 1)))
         (if (= at 0) (return (values 0 3)))
         (if (u> left 76861433640456465) (return (values 0 29)))
         (while (> left 0)
@@ -421,7 +423,7 @@
       (return 0))
 
     ;; Check the row, plan and compile identity before any object exists.
-    ;; Both init checks return 0, or the AMPK_MTL_REJ reason in bits 8.. with the ampk_run.c message number below it.
+    ;; The init checks and steps return 0, or the AMPK_MTL_REJ reason in bits 8.. with the ampk_run.c message number below it.
     (def ampk_mtl_init_check ((m (ptr u64)) (qe (ptr u64)) (hash i64) (tag (ptr u8)) (skip-hash i64)) -> i64
       (if (or (= (call-leaf ampk_metal_qual_entry_valid qe) 0) (ptr-null? qe)) (return 7425))
       (let-mv ((env (ptr u64)) (unused i64)) (call-leaf mtl-word-ptr (+ (ptr-addr qe) 72))
@@ -434,18 +436,52 @@
         (return 1283))
       (return 0))
 
-    ;; Check the buffer limits once the object exists. limits receives the footprint allowance.
-    (def ampk_mtl_init_limits ((m (ptr u64)) (qe (ptr u64)) (limits (ptr u64 mut)) (max-buf i64)) -> i64
-      (if (or (ptr-null? m) (ptr-null? qe) (ptr-null? limits)) (return 5384))
-      (ptr-put-u64! limits 0 (ptr-load-u64 qe 5))
-      (ptr-put-u64! limits 1 (if (= (bit-and (ptr-load-u64 m 2) 4294967295) 1) (ptr-load-u64 m 7) 0))
+    ;; Compare the hooked device identity in io with the row, then check the buffer limits and keep them in io.
+    (def- mtl-init-created ((m (ptr u64)) (qe (ptr u64)) (io (ptr u64 mut))) -> i64
+      (if (or (ptr-null? m) (ptr-null? qe) (ptr-null? io)) (return 5384))
+      (let ((device i64 (ptr-load-u64 io 7)))
+        (if (!= (shr device 32) 0)
+          (if (or (!= (bit-and device 4294967295) (shr (ptr-load-u64 qe 6) 32))
+                  (= (call-leaf ampk_mtl_match (ptr-load-u64 io 6) (ptr-load-u64 qe 7) 0 0) 0)) (return 7685))))
+      (ptr-put-u64! io 3 (ptr-load-u64 qe 5))
+      (ptr-put-u64! io 4 (if (= (bit-and (ptr-load-u64 m 2) 4294967295) 1) (ptr-load-u64 m 7) 0))
       (let-mv ((tens (ptr u64)) (unused i64)) (call-leaf mtl-word-ptr (ptr-load-u64 m 265))
-        (let ((rc i64 (call-leaf ampk_mtl_init_check_bufs tens
-                        (call-leaf mtl-section-size m (bit-and (ptr-load-u64 m 80) 4294967295)) limits 16
-                        (ptr-load-u64 m 96) max-buf)))
-          (if (= rc 27) (return 6918))
-          (if (= rc 21) (return 5384))
-          (return (if (= rc 0) 0 5383)))))))
+        (let-mv ((limits (ptr u64 mut)) (unused-l i64)) (call-leaf mtl-mut-word-ptr (+ (ptr-addr io) 24))
+          (let ((rc i64 (call-leaf ampk_mtl_init_check_bufs tens
+                          (call-leaf mtl-section-size m (bit-and (ptr-load-u64 m 80) 4294967295)) limits 16
+                          (ptr-load-u64 m 96) (ptr-load-u64 io 5))))
+            (if (= rc 27) (return 6918))
+            (if (= rc 21) (return 5384))
+            (return (if (= rc 0) 0 5383))))))
+
+    ;; Advance the init of m on the row qe. Returns -1 to have C measure the footprint, -2 to have it create the object,
+    ;; and otherwise the result, with the model's stats and context set. io is mtl_init_io of ampk_run.c: the step, the
+    ;; measured bytes, those before the object existed, the two limits, the buffer limit hook, the device name, then the
+    ;; int words family, mock, ok (the last measurement succeeded), fp (there is a footprint hook) and skip.
+    (def ampk_mtl_init_next ((m (ptr u64 mut)) (qe (ptr u64)) (io (ptr u64 mut)) (hash i64) (tag (ptr u8))) -> i64
+      (if (or (ptr-null? m) (ptr-null? qe) (ptr-null? io)) (return 7425))
+      (let ((step i64 (ptr-load-u64 io 0)) (hook i64 (ptr-load-u64 io 8)) (bytes i64 (ptr-load-u64 io 1)) (rc i64 0))
+        (ptr-put-u64! io 0 (+ step 1))
+        (cond
+          ((= step 0)
+           (set! rc (call-leaf ampk_mtl_init_check m qe hash tag (ptr-load-u64 io 9)))
+           (if (= rc 0) (if (!= (shr hook 32) 0) (return -1) (progn (ptr-put-u64! io 0 2) (return -2)))))
+          ((= step 1)
+           (ptr-put-u64! io 2 bytes)
+           (if (!= (bit-and hook 4294967295) 0) (return -2))
+           (set! rc 6916))
+          ((= step 2)
+           (set! rc (call-leaf mtl-init-created m qe io))
+           (if (and (= rc 0) (!= (shr hook 32) 0)) (return -1)))
+          (t
+           ;; A second measurement may still find the footprint within the allowance.
+           (let ((before i64 (ptr-load-u64 io 2)))
+             (if (or (= (bit-and hook 4294967295) 0) (and (u> bytes before) (u> (- bytes before) (ptr-load-u64 io 3))))
+               (if (= step 3) (return -1) (set! rc 6921))))))
+        (if (= rc 0) (ptr-put-u64! m 457 1))
+        (let-mv ((stats (ptr u64 mut)) (unused i64)) (call-leaf mtl-mut-word-ptr (+ (ptr-addr m) 3672))
+          (call-leaf ampk_metal_fill_stats stats (if (= rc 0) 1 0) (shr rc 8) (if (>= step 2) 1 0) 0 qe))
+        (return rc)))))
 
 ;; metal_meta_native.o of an Apple image: ampk_metal_host_s.als brings the real commands.
 (def xa-mlm-metal-apple-src ()

@@ -101,8 +101,9 @@ included.
         and Apple systems, and `ampk_open_api_s.o` holds the public open functions and the ledger with its lock. The compiler
         cannot verify the IR of modules that take addresses of C functions, so these three only prepare calls. Alien-S has
         no indirect call either, so `ampk_open_run` in `ampk_pool.c` calls the function that each step names.
-      - `metal_meta_native.o` from `ext/ml_mobile/ampk_metal_meta_s.als`: qualification, eligibility, plan gate
-        and stats. `ampk_run.c` keeps the Metal open and hook mutexes, the Metal test hooks and the host probe.
+      - `metal_meta_native.o` from `ext/ml_mobile/ampk_metal_meta_s.als`: qualification, eligibility, plan gate,
+        stats and the steps of the emulated init. `ampk_run.c` runs the hooks that those steps ask for. It keeps the Metal
+        open and hook mutexes, the Metal test hooks and the host probe.
         `ampk_open_api_s.o` owns the mutex of the native open and its headroom hooks.
       - `metal_e3_native.o` from `ampk_metal_e3_s.als` and `host_e3_native.o` from `open/ampk_host_s.als`.
       - `ampk_validate_plan_s.o`, one module joined from three sources. `ext/ml_mobile/ampk_validate_plan_s.als` holds
@@ -163,6 +164,8 @@ included.
       guarantees, and it is built at `-O2`. The speech, vision and full profiles link the leaf. Its pool adapter in
       `ampk_run.c` owns the worker scratch and records stack use. The adapter and the operator dispatch that speech and
       vision share are only in builds with `AMPK_SPEECH_STRONG` or `AMPK_VISION_STRONG`.
+      `ampk_enc_spans` in the same object resolves the operands of an encoder's PLAN record: address, bytes to the end of
+      the buffer or tensor, row stride and row count.
     - `sample_e10_native.o` from `ext/ml_mobile/ampk_sample_s.als` implements greedy and top-k sampling.
     - `ampk_ops_vision_s.o` from `ext/ml_mobile/ampk_ops_vision_s.als` checks image requests, drives the AMPK-RS1
       resize and runs IMAGE_NORM, CLS_PREPEND, POOL (class token and mean) and L2_NORM. `ampk_run.c` keeps the

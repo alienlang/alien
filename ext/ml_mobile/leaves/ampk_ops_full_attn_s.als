@@ -1,8 +1,8 @@
 ;;; ext/ml_mobile/leaves/ampk_ops_full_attn_s.als -- Bidirectional F32 attention for the Whisper and vision encoders, and
 ;;; the SigLIP attention pool (docs/designs/ml/alien-ml-mobile-design.md, Sections 5.5, 5.6, 9.3 and 9.4).
 ;;; Portable v128 without FMA, so every CPU tier and thread count produces the same bits. The speech, vision and full
-;;; profiles link this object, and text doesn't. The pool adapter in ampk_run.c is its only runtime caller. The PLAN views
-;;; that the encoder operators of ampk_run.c resolve follow at the end.
+;;; profiles link this object, and text doesn't. The pool adapter in ampk_run.c is its only runtime caller. The operands
+;;; that the encoder operators of ampk_run.c take are resolved at the end.
 
 ;; Four query rows share each pass over the keys and values. Packed queries and a tile's sums keep the four rows in
 ;; turn, 16 bytes each. A package's head_dim is 32, 64, 80, 96, 128 or 256, so the leaf takes multiples of 16 only, and
@@ -517,49 +517,40 @@
         (set! i (+ i 1))))
     (return 0)))
 
-;; ---- PLAN views of the encoder operators ----
+;; ---- Operands of the encoder operators ----
 
 ;; Validation has bounded every view and record, so addresses are plain i64 values. Dereferencing zero traps.
-(def- enc_ptrs ((a i64)) -> (values (ptr u32) (ptr u64)) (return (values a a)))
-(def- enc_u32 ((a i64)) -> i64
-  (let-mv ((p (ptr u32)) (_q (ptr u64))) (call-leaf enc_ptrs a) (return (ptr-load-u32 p 0))))
-(def- enc_u64 ((a i64)) -> i64
-  (let-mv ((_p (ptr u32)) (q (ptr u64))) (call-leaf enc_ptrs a) (return (ptr-load-u64 q 0))))
+(def- enc_words ((a i64)) -> (values (ptr u64) i64) (return (values a 0)))
 
 ;; Address of view record vid (32 bytes, after the program table): target, row mode, u64 offset, stride, row bytes, rows.
 (def- enc_view ((plan i64) (vid i64)) -> i64
-  (return (+ (+ plan 16) (+ (shl (call-leaf enc_u32 plan) 4) (shl vid 5)))))
+  (let-mv ((p (ptr u64)) (_p i64)) (call-leaf enc_words plan)
+    (return (+ (+ plan 16) (+ (shl (bit-and (ptr-load-u64 p 0) 0xffffffff) 4) (shl vid 5))))))
 
-;; Address of the MEMPLAN record behind buffer view v: its u64 offset is at byte 8 and its size at 16.
-(def- enc_buffer ((mem i64) (v i64)) -> i64 (return (+ (+ mem 16) (shl (call-leaf enc_u32 v) 5))))
-
-;; Address of the 64-byte record of operator k, which follows the views.
-(def ampk_enc_op ((plan (ptr u8)) (k i64)) -> c-ptr
-  (let ((p i64 (ptr-addr plan))) (return (+ (call-leaf enc_view p (call-leaf enc_u32 (+ p 8))) (shl k 6)))))
-
-;; Data address of tensor view vid. Only the inline layout takes row slices.
-(def ampk_enc_tensor ((tensors (ptr u8)) (plan (ptr u8)) (weights (ptr u8)) (vid i64)) -> c-ptr
-  (let* ((v i64 (call-leaf enc_view (ptr-addr plan) vid))
-         (e i64 (+ (+ (ptr-addr tensors) 16) (shl (bit-and (call-leaf enc_u32 v) 0x7fffffff) 6))))
-    (return (+ (+ (ptr-addr weights) (call-leaf enc_u64 (+ e 32)))
-               (if (< (call-leaf enc_u32 (+ e 4)) 65536) (call-leaf enc_u64 (+ v 8)) 0)))))
-
-;; Address of row r of buffer view vid in Region 2, and the bytes from its first row to the end of the buffer, at most
-;; 4 GiB.
-(def ampk_enc_row ((plan (ptr u8)) (mem (ptr u8)) (r2 (ptr u8)) (vid i64) (r i64)) -> c-ptr
-  (let* ((v i64 (call-leaf enc_view (ptr-addr plan) vid)) (b i64 (call-leaf enc_buffer (ptr-addr mem) v)))
-    (return (+ (+ (ptr-addr r2) (call-leaf enc_u64 (+ b 8)))
-               (+ (call-leaf enc_u64 (+ v 8)) (* r (call-leaf enc_u32 (+ v 16))))))))
-(def ampk_enc_room ((plan (ptr u8)) (mem (ptr u8)) (vid i64)) -> i64
-  (let* ((v i64 (call-leaf enc_view (ptr-addr plan) vid)) (b i64 (call-leaf enc_buffer (ptr-addr mem) v)))
-    (return (- (call-leaf enc_u64 (+ b 16)) (call-leaf enc_u64 (+ v 8))))))
-
-;; Byte stride of view vid, and its row count in an encoder program, where a view has one row or all of them.
-(def ampk_enc_stride ((plan (ptr u8)) (vid i64)) -> i64
-  (return (call-leaf enc_u32 (+ (call-leaf enc_view (ptr-addr plan) vid) 16))))
-(def ampk_enc_rows ((plan (ptr u8)) (vid i64)) -> i64
-  (let ((v i64 (call-leaf enc_view (ptr-addr plan) vid)))
-    (return (if (= (call-leaf enc_u32 (+ v 4)) 2) 1 (call-leaf enc_u32 (+ v 24))))))
+;; Resolve the operands of PLAN operator k into out and return its 64-byte record, which follows the views. An operand is
+;; an ampk_span, four 64-bit words on every target: the address of the first row of its view, the bytes from there to the
+;; end of its buffer or inline tensor, its stride and its rows. In an encoder program a view has one row or all of them.
+(def ampk_enc_spans ((tensors (ptr u8)) (plan (ptr u64)) (mem (ptr u8)) (weights (ptr u8)) (r2 (ptr u8)) (k i64)
+                     (out (ptr u64 mut))) -> c-ptr
+  (let ((rec i64 (+ (call-leaf enc_view (ptr-addr plan) (bit-and (ptr-load-u64 plan 1) 0xffffffff)) (shl k 6))) (i i64 0))
+    (let-mv ((r (ptr u64)) (_r i64)) (call-leaf enc_words rec)
+      (let ((n i64 (bit-and (shr (ptr-load-u64 r 0) 32) 255)))
+        (while (and (< i n) (< i 6))
+          ;; Operand i is u32 word i + 2 of the record.
+          (let ((vid i64 (bit-and (shr (ptr-load-u64 r (+ (shr i 1) 1)) (shl (bit-and i 1) 5)) 0xffffffff)) (j i64 (shl i 2)))
+            (let-mv ((v (ptr u64)) (_v i64)) (call-leaf enc_words (call-leaf enc_view (ptr-addr plan) vid))
+              (let* ((head i64 (ptr-load-u64 v 0)) (off i64 (ptr-load-u64 v 1)) (id i64 (bit-and head 0x7fffffff))
+                     (base i64 (ptr-addr r2)) (at i64 (+ (+ (ptr-addr mem) 24) (shl id 5))))
+                ;; Bit 31 selects a tensor, whose data offset and size are at byte 32 of its 64-byte record.
+                (if (!= (bit-and head 0x80000000) 0)
+                  (progn (set! base (ptr-addr weights)) (set! at (+ (+ (ptr-addr tensors) 48) (shl id 6)))))
+                (let-mv ((b (ptr u64)) (_b i64)) (call-leaf enc_words at)
+                  (ptr-put-u64! out j (+ (+ base off) (ptr-load-u64 b 0)))
+                  (ptr-put-u64! out (+ j 1) (- (ptr-load-u64 b 1) off)))
+                (ptr-put-u64! out (+ j 2) (bit-and (ptr-load-u64 v 2) 0xffffffff))
+                (ptr-put-u64! out (+ j 3) (if (= (shr head 32) 2) 1 (bit-and (ptr-load-u64 v 3) 0xffffffff))))))
+          (set! i (+ i 1)))))
+    (return rec)))
 
 ;; 0 when n binary32 values are finite, else 5.
 (def ampk_enc_finite ((x (ptr u32)) (n i64)) -> i64

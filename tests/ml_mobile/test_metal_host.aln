@@ -351,7 +351,7 @@
                  (cons "AMPK_BACKEND_METAL_PREFERRED" 2) (cons "AMPK_BACKEND_METAL_REQUIRED" 3)
                  (cons "AMPK_METAL_POLICY_ANY" 0) (cons "AMPK_METAL_POLICY_STRICT_ONLY" 1)
                  (cons "AMPK_MTL_PROF_NONE" 0) (cons "AMPK_MTL_PROF_STRICT" 1) (cons "AMPK_MTL_PROF_FTZ_V1" 2)
-                 (cons "AMPK_MTL_OK" 0) (cons "AMPK_MTL_REJ_FOOTPRINT" 27) (cons "AMPK_MTL_REJ_DEVICE_BIND" 30)
+                 (cons "AMPK_MTL_OK" 0) (cons "AMPK_MTL_REJ_FOOTPRINT" 27)
                  (cons "AMPK_MTL_CMD_ERR_STEP" 1) (cons "AMPK_MTL_CMD_ERR_SAMPLE" 2)))
          (aln-consts
            (list (cons "k-ok" 0) (cons "k-err-arg" 1) (cons "k-err-format" 2) (cons "k-err-memory" 3)

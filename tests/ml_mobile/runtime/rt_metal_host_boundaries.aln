@@ -107,10 +107,12 @@
            (_ (ffi-write-ptr tab 32 (ma/sp-get sp 9))) (tag (fx= (eligible f 1 0 0) 5))
            (_ (ffi-write-ptr tab 32 nul)) (no-tag (fx= (eligible f 1 0 0) 5))
            ;; Skipping the hash check leaves the entry check to reject the missing tag; an override row may omit it,
-           ;; but must then fail the entry check too.
+           ;; but must then fail the entry check too. It sits in the environment and hides the table, which is empty here.
            (_ (ffi-write-i32 env 32 1)) (skip (fx= (eligible f 1 0 0) 29)) (_ (ffi-write-i32 env 32 0))
-           (_ (ffi-write-i32 env 28 1)) (ovr (fx= (eligible f 1 0 0) 29))
-           (_ (put-row f 0 4 1 64)) (ovr-dev (fx= (eligible f 1 0 0) 0)) (_ (ffi-write-i32 env 28 0))
+           (_ (ma/write-qual-entry env 56 sp 0 1 (ma/k-fam-a9) 11 64)) (_ (ffi-write-ptr env 88 nul))
+           (_ (ffi-write-i32 env 28 1)) (ovr (fx= (eligible f 0 0 0) 29))
+           (_ (ma/write-qual-entry env 56 sp 4 1 (ma/k-fam-a9) 11 64)) (ovr-dev (fx= (eligible f 0 0 0) 0))
+           (_ (ffi-write-i32 env 28 0))
            (_ (put-row f 0 0 1 0)) (allow (fx= (eligible f 1 0 0) 6))
            (_ (put-row f 0 0 3 64)) (prof (fx= (eligible f 1 0 0) 29))
            (_ (put-row f 0 0 2 64)) (_ (ffi-write-i32 opts 56 1)) (strict (fx= (eligible f 1 0 0) 28))

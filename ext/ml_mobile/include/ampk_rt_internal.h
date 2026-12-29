@@ -56,6 +56,10 @@ struct ampk_model {
     int (*metal_sample_argmax)(struct ampk_model *m, int32_t *out_token);
 };
 static inline int ampk_set_err(ampk_err *e, int code, const char *msg) { if (e) { e->code = code; e->message = msg; } return code; }
+static inline int ampk_set_listed_err(ampk_err *e, int code, const char *list, int64_t i) { /* message i of a NUL-separated list */
+    while (i-- > 0) while (*list++) {}
+    return ampk_set_err(e, code, list);
+}
 static inline int ampk_read_once(const ampk_reader *r, uint64_t off, uint8_t *dst, size_t n, size_t *got) {
     *got = 0;
     return r->read_at ? r->read_at(r->ctx, off, dst, n, got) : r->read_seq(r->ctx, dst, n, got);

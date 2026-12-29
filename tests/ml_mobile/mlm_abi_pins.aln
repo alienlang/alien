@@ -194,7 +194,8 @@
                      "kv_heads 48 8 head_dim 56 8 t_src 64 8"))))
 
   ;; The private records of ampk_run.c that ampk_ops_speech_s.als reads and writes: Op with its six Views, then Tile with
-  ;; its 66 pointers of w bytes. The leaf rejects any other size.
+  ;; its 66 pointers of w bytes. The leaf rejects any other size. Then an operand as ampk_enc_spans writes it: four 64-bit
+  ;; words on every target.
   (def- bridge-structs ((w i64)) -> (list (pair str str))
     (list (cons "ampk_speech_op"
                 (cat "184 op 0 4 flags 4 4 mode 8 4 phase 12 4 items 16 4 floor 20 4 kv 24 8 kv_size 32 8 ints 40 48 "
@@ -202,7 +203,8 @@
           (cons "ampk_tile"
                 (cat (str (fx+ 56 (fx* 66 w))) " base 0 32 kind 32 4 rows 36 4 outs 40 4 dim 44 4 floor 48 4 w 56 " (str w)
                      " bias " (str (fx+ 56 w)) " " (str w) " x " (str (fx+ 56 (fx* 2 w))) " " (str (fx* 32 w))
-                     " y " (str (fx+ 56 (fx* 34 w))) " " (str (fx* 32 w))))))
+                     " y " (str (fx+ 56 (fx* 34 w))) " " (str (fx* 32 w))))
+          (cons "ampk_span" (cat "32 at 0 " (str w) " room 8 8 stride 16 8 rows 24 8"))))
 
   ;; Runtime layouts of the 64-bit hosts.
   (def- lp64-structs () -> (list (pair str str))
@@ -243,7 +245,7 @@
 
   ;; Metal constants that ampk_metal_meta_s.als and ampk_metal_s.als spell as numbers.
   (def- metal-consts () -> (list str)
-    (list "AMPK_MTL_OK 0 AMPK_MTL_REJ_FOOTPRINT 27 AMPK_MTL_REJ_DEVICE_BIND 30 AMPK_MTL_CMD_ERR_STEP 1 AMPK_MTL_CMD_ERR_SAMPLE 2"))
+    (list "AMPK_MTL_OK 0 AMPK_MTL_REJ_FOOTPRINT 27 AMPK_MTL_CMD_ERR_STEP 1 AMPK_MTL_CMD_ERR_SAMPLE 2"))
 
   ;; Qualification and test-override layouts of the 64-bit hosts, which are private to ampk_run.c.
   (def- metal-file-structs () -> (list (pair str str))
@@ -418,8 +420,6 @@
     (list (FnTypes (list "ampk_metal_prefix_eligible")
                    (cat "int (*)(const ampk_prefix_info *, uint32_t, int, const ampk_budget_info *, const ampk_open_opts *, "
                         "ampk_metal_qual_entry *, ampk_budget_info *, uint32_t *)"))
-          (FnTypes (list "ampk_metal_fill_stats")
-                   "void (*)(ampk_metal_open_stats *, uint32_t, uint32_t, uint32_t, uint64_t, const ampk_metal_qual_entry *)")
           (FnTypes (list "ampk_metal_init") "int (*)(ampk_model *, const ampk_metal_qual_entry *, int *, ampk_err *)")
           (FnTypes (list "ampk_metal_exec_step") "int (*)(ampk_model *, uint32_t, uint32_t, int)")
           (FnTypes (list "ampk_metal_sample_argmax") "int (*)(ampk_model *, int32_t *)")
@@ -432,7 +432,6 @@
           (FnTypes (list "ampk_metal_test_get_live_device_mock") "int (*)(uint32_t *, const char **)")
           (FnTypes (list "ampk_metal_plan_eligible")
                    "int (*)(const ampk_model *, const void *, void *, uint32_t *)")
-          (FnTypes (list "ampk_mtl_e3_fp_over_limit") "int64_t (*)(int64_t, int64_t, int64_t, int64_t)")
           (FnTypes (list "ampk_xxh64_init") "void (*)(ampk_xxh64_state *)")
           (FnTypes (list "ampk_xxh64_update") "void (*)(ampk_xxh64_state *, const uint8_t *, size_t)")
           (FnTypes (list "ampk_xxh64_final") "uint64_t (*)(const ampk_xxh64_state *)")
