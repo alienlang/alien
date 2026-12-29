@@ -1,0 +1,572 @@
+;;; Check flush and manifest reports, sync writes, and vector snapshot boundaries.
+;;; A nonzero result identifies the first failing group in both native and WASI runs.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.proto :as pr)
+(import db_mobile.segment :as sg)
+(import db_mobile.engine :as en)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_state :as ss)
+(import db_mobile.verified_view :as vv)
+(import db_mobile.vector :as vc)
+(import db_mobile.step_local :as loc)
+(import db_mobile.step_core :as core)
+(import db_mobile.step_full :as fstep)
+(import db_mobile.row_seg_view :as rsv)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync :as sy)
+(import db_mobile.vector_seg_view :as vsv)
+(import step_cases.fixtures :as fx)
+(import step_cases.wire :as wire)
+
+;; ---------------------------------------------------------------------------
+;; 1a. OP-FLUSHED refusals at next-lsn, next-lsn+1 and DB-U60-MAX.
+;; ---------------------------------------------------------------------------
+
+;; Compare the flush bounds on snapshots with and without an outstanding write.
+(def- (check-flushed-bounds r m) ((call (fn ((ss/CoreState r m) wire/Request) (pair (ss/CoreState r m) pr/Msg)))
+                                  (empty (ss/CoreState r m)) (staged-n i64)) -> bool
+  (let* ((cr (funcall call empty (wire/fast-notes "saltFB01")))
+         (w (funcall call (car cr) (wire/write-op (wire/note-insert 10 "a" 1))))
+         (same (car (funcall call (car w) (wire/persisted 1))))
+         (st (if (fx= staged-n 0) same (car w)))
+         (good (funcall call st (wire/flushed 1)))
+         (zero (funcall call st (wire/flushed 0)))
+         (at-next (funcall call st (wire/flushed 2)))
+         (over (funcall call st (wire/flushed 3)))
+         (max-lsn (funcall call st (wire/flushed (dbt/DB-U60-MAX))))
+         (after (funcall call (car at-next) (wire/persisted 1))))
+    (and (wire/ok (cdr cr)) (wire/ok (cdr w)) (wire/ok (cdr good))
+         (fx= (ss/corestate-pending-flush-lsn (car good)) staged-n)
+         (wire/status-is (cdr zero) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (cdr at-next) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (cdr over) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (cdr max-lsn) (sc/STATUS-BAD-REQUEST))
+         (fx= (ss/corestate-pending-flush-lsn (car zero)) 0)
+         (fx= (ss/corestate-pending-flush-lsn (car at-next)) 0)
+         (fx= (ss/corestate-pending-flush-lsn (car over)) 0)
+         (fx= (ss/corestate-pending-flush-lsn (car max-lsn)) 0)
+         (or (fx= staged-n 0) (and (wire/ok (cdr after)) (fx= (fx/list-int (cdr after) 1) 0))))))
+
+;; Run the flush bounds across Local and Core with 0 and 1 staged writes.
+(def- test-flushed-bounds () -> bool
+  (and (check-flushed-bounds fx/l-call (fx/local-state) 0)
+       (check-flushed-bounds fx/l-call (fx/local-state) 1)
+       (check-flushed-bounds fx/c-call (fx/core-state) 0)
+       (check-flushed-bounds fx/c-call (fx/core-state) 1)))
+
+;; ---------------------------------------------------------------------------
+;; 1b. Poisoned flag on failed manifest (normal checkpoint and open finishing).
+;; ---------------------------------------------------------------------------
+
+;; Compare adjacent failed-manifest generations from the same checkpoint state.
+(def- check-manifest-failure ((st loc/LocalState) (gen i64)) -> bool
+  (let* ((bad (loc/local-step-raw st (fx/encode (wire/request (pr/OP-MANIFEST-FAILED) (wire/one-int (fx+ gen 1))))))
+         (good (loc/local-step-raw st (fx/encode (wire/request (pr/OP-MANIFEST-FAILED) (wire/one-int gen)))))
+         (rejected (fx/dec-resp (loc/local-stepout-resp bad))))
+    (and (fx> gen 0)
+         (wire/status-is rejected (sc/status-from-eng (en/EngBadArg)))
+         (not (loc/local-stepout-poisoned bad))
+         (fx= (ss/corestate-phase (loc/local-stepout-state bad)) (ss/corestate-phase st))
+         (wire/ok (fx/dec-resp (loc/local-stepout-resp good)))
+         (loc/local-stepout-poisoned good)
+         (fx= (ss/corestate-phase (loc/local-stepout-state good)) (ss/PHASE-POISONED)))))
+
+;; A generation-matched checkpoint failure poisons the handle.
+(def- test-manifest-failed-poisoned () -> bool
+  (let* ((cr (fx/l-call (fx/local-state) (wire/fast-notes "saltMF01")))
+         (w (fx/l-call (car cr) (wire/write-op (wire/note-insert 10 "a" 1))))
+         (ck (fx/l-call (fx/flush fx/l-call (car w) 1) (wire/checkpoint 7))))
+    (and (wire/ok (cdr cr)) (wire/ok (cdr w)) (wire/ok (cdr ck))
+         (check-manifest-failure (car ck) (fx/list-int (cdr ck) 3)))))
+
+;; A failed open-end manifest poisons the handle during PHASE-OPEN-FINISHING.
+(def- test-open-finishing-failed-poisoned () -> bool
+  (let* ((cr (fx/l-call (fx/local-state) (wire/fast-notes "saltMF02")))
+         (st0 (car cr))
+         (l-gen (fx/list-bytes (cdr cr) 0))
+         (l-log (fx/list-bytes (cdr cr) 1))
+         (w (car (fx/l-call st0 (wire/write-op (wire/note-insert 10 "a" 1)))))
+         (st1 (fx/flush fx/l-call w 1))
+         (ck (fx/l-call st1 (wire/checkpoint 3)))
+         (ck-seg-nm (fx/list-str (cdr ck) 0))
+         (ck-seg (fx/list-bytes (cdr ck) 1))
+         (ck-man (fx/list-bytes (cdr ck) 4))
+         ;; Reopen writable; OPEN-END leaves the handle finishing until its manifest publishes.
+         (st-fin (car (fx/run-steps fx/l-call (fx/local-state)
+                     (wire/select-manifest "" ck-man)
+                     (list (wire/begin-open 3 t (sg/DUR-CLASS-POWER) 67108864 22)
+                           (wire/inspect (list "manifest.1" "genesis.adms" ck-seg-nm "log-1.adml"))
+                           (wire/load 0 "genesis.adms" l-gen nil)
+                           (wire/load 0 ck-seg-nm ck-seg nil)
+                           (wire/load 1 "log-1.adml" l-log t)
+                           (wire/end-open 2 "saltMF02")))))
+         (ph (ss/corestate-phase st-fin)))
+    (and (wire/ok (cdr cr)) (wire/ok (cdr ck))
+         (fx= ph (ss/PHASE-OPEN-FINISHING))
+         (check-manifest-failure st-fin (ss/corestate-open-end-gen st-fin)))))
+
+;; ---------------------------------------------------------------------------
+;; 1c. handle-persist-failed reports the exact lost LSN list.
+;; ---------------------------------------------------------------------------
+
+;; The i64 list at index idx of a reply body, or nil when it does not decode.
+(def- reply-i64-list ((msg pr/Msg) (idx i64)) -> (list i64)
+  (let ((xs (sc/mv-as-list (pr/msg-body msg))))
+    (if (or (null xs) (fx< idx 0) (fx>= idx (vec-len xs))) nil
+      (match (sc/mv-to-i64-list (vec-ref xs idx)) ((res/Ok ls) ls) (_ nil)))))
+
+;; Identical failure reports from a staged batch and from that batch after one flush.
+(def- test-persist-failed-lost () -> bool
+  (let* ((cr (fx/l-call (fx/local-state) (wire/fast-notes "saltPF01")))
+         (w1 (fx/l-call (car cr) (wire/write-op (wire/note-insert 10 "a" 1))))
+         (w2 (fx/l-call (car w1) (wire/write-op (wire/note-insert 20 "b" 2))))
+         (fail (wire/request (pr/OP-PERSIST-FAILED) (pr/MvNull)))
+         (both (fx/l-call (car w2) fail))
+         (one (fx/l-call (fx/flush fx/l-call (car w2) 1) fail))
+         (none (fx/l-call (fx/flush fx/l-call (fx/flush fx/l-call (car w2) 1) 2) fail)))
+    (and (wire/ok (cdr w1)) (wire/ok (cdr w2))
+         (wire/ok (cdr both)) (fx/list-bool (cdr both) 0)
+         (wire/ok (cdr one)) (fx/list-bool (cdr one) 0)
+         (wire/ok (cdr none)) (fx/list-bool (cdr none) 0)
+         (equal (reply-i64-list (cdr both) 1) (list 1 2))
+         (equal (reply-i64-list (cdr one) 1) (list 2))
+         (fx= (fx/list-sublen (cdr none) 1) 0))))
+
+;; ---------------------------------------------------------------------------
+;; 1d. Refused sync write item inside a batch reports its error.
+;; ---------------------------------------------------------------------------
+
+;; Decode the same request for the message entry point.
+(def- request-msg ((req wire/Request)) -> pr/Msg
+  (match (pr/admq-decode (fx/encode req) (pr/ADMP-MAX-HEAP-BYTES))
+    ((res/Ok m) m)
+    (_ (error "invalid test request"))))
+
+;; Set the clock without changing the replica's rows or the batch.
+(def- at-sync-counter ((st core/CoreState) (counter i64)) -> core/CoreState
+  (let* ((rep (ss/corestate-sync-rep st))
+         (clock (rg/make-hlc (fx- (rg/HLC-CEILING-MS) 1) counter))
+         (updated (if (null rep) (error "missing sync replica") (sy/sync-set-hlc rep clock))))
+    (ss/core-state-with-sync st updated updated (ss/corestate-sync-mgr st))))
+
+;; Engine next-lsn of a Core handle, or -1 when the engine is absent.
+(def- core-next-lsn ((st core/CoreState)) -> i64
+  (let ((eng (ss/corestate-eng st))) (if (null eng) -1 (en/engine-next-lsn eng))))
+
+;; Staged replica clock ms of a Core handle, or -1 when the replica is absent.
+(def- staged-hlc-ms ((st core/CoreState)) -> i64
+  (let ((rep (ss/corestate-staged-sync-rep st)))
+    (if (null rep) -1 (rg/hlc-ms (sy/syncreplica-hlc rep)))))
+
+;; Staged replica clock counter of a Core handle, or -1 when the replica is absent.
+(def- staged-hlc-counter ((st core/CoreState)) -> i64
+  (let ((rep (ss/corestate-staged-sync-rep st)))
+    (if (null rep) -1 (rg/hlc-counter (sy/syncreplica-hlc rep)))))
+
+;; The last clock tick can accommodate the first row, and the second must reject the entire batch.
+(def- test-sync-batch-refused () -> bool
+  (let* ((cr (fx/c-call (fx/core-state) (wire/create-notes 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "saltSY01" 1)))
+         (st (car cr))
+         (rows (vec (wire/note-insert 10 "a" 1) (wire/note-insert 20 "b" 2)))
+         (good-clock (at-sync-counter st 65533))
+         (bad-clock (at-sync-counter st 65534))
+         (batch (wire/write rows))
+         (first-only (fx/c-call bad-clock (wire/write-op (vec-ref rows 0))))
+         (ok (fx/c-call good-clock batch))
+         (bad (fx/c-call bad-clock batch))
+         (msg-ok (core/core-step-msg good-clock (request-msg batch)))
+         (msg-bad (core/core-step-msg bad-clock (request-msg batch)))
+         (status (sc/status-from-sync (sy/sync-err-code (sy/SyncClockExhausted)))))
+    (and (wire/ok (cdr cr)) (wire/ok (cdr first-only)) (wire/ok (cdr ok))
+         (wire/ok (fx/dec-resp (core/stepout-resp msg-ok)))
+         (wire/status-is (cdr bad) status)
+         (wire/status-is (fx/dec-resp (core/stepout-resp msg-bad)) status)
+         (fx= (ss/corestate-last-staged-lsn (car bad)) 0)
+         (fx= (ss/corestate-last-staged-lsn (core/stepout-state msg-bad)) 0)
+         (fx= (core-next-lsn (car bad)) (core-next-lsn bad-clock))
+         (equal (ss/corestate-staged-tids (car bad)) (ss/corestate-staged-tids bad-clock))
+         (fx= (staged-hlc-ms (car bad)) (staged-hlc-ms bad-clock))
+         (fx= (staged-hlc-counter (car bad)) (staged-hlc-counter bad-clock))
+         (fx= (core-next-lsn (core/stepout-state msg-bad)) (core-next-lsn bad-clock))
+         (equal (ss/corestate-staged-tids (core/stepout-state msg-bad)) (ss/corestate-staged-tids bad-clock))
+         (fx= (staged-hlc-ms (core/stepout-state msg-bad)) (staged-hlc-ms bad-clock))
+         (fx= (staged-hlc-counter (core/stepout-state msg-bad)) (staged-hlc-counter bad-clock)))))
+
+;; ---------------------------------------------------------------------------
+;; 1e. NEW-ID seed lengths: 8 bytes accepted, 9 bytes rejected.
+;; ---------------------------------------------------------------------------
+
+;; A 9-byte NEW-ID seed is a bad request beside a valid 8-byte seed.
+(def- test-new-id-seed () -> bool
+  (let* ((st (fx/local-state))
+        (good (fx/l-call st (wire/request (pr/OP-NEW-ID) (pr/MvList (vec (pr/MvBytes "ABCDEFGH"))))))
+        (bad (fx/l-call st (wire/request (pr/OP-NEW-ID) (pr/MvList (vec (pr/MvBytes "ABCDEFGHI"))))))
+        (empty (fx/l-call st (wire/request (pr/OP-NEW-ID) (pr/MvList (vec (pr/MvBytes "")))))))
+    (and (wire/ok (cdr good))
+         (wire/status-is (cdr bad) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (cdr empty) (sc/STATUS-BAD-REQUEST)))))
+
+;; ---------------------------------------------------------------------------
+;; 1f. Raw Local write on a lazy segment commits the verified cache.
+;; ---------------------------------------------------------------------------
+
+;; Upsert one row in the integer/integer/text schema.
+(def- iit-upsert ((pk i64) (value str)) -> pr/Mv
+  (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1)
+    (pr/MvList (vec (pr/MvInt pk) (pr/MvList (vec (pr/MvInt pk) (pr/MvInt pk) (pr/MvStr value))))))))
+
+;; Repeat string s n times.
+(def- rep-str ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+;; Lazy segment view for table 1 on a Local handle, or nil when absent.
+(def- local-seg-view ((st loc/LocalState)) -> (? rsv/RowSegView)
+  (let ((eng (ss/corestate-eng st)))
+    (if (null eng) nil
+      (let ((ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) 1 nil)))
+        (if (null ts) nil (en/tablesnap-seg-view ts))))))
+
+;; True iff block 1 of the lazy segment is marked verified in the handle cache.
+(def- block1-verified-p ((st loc/LocalState)) -> bool
+  (let ((sv (local-seg-view st)))
+    (if (null sv) nil
+      (vv/vv-cache-block-verified-p (rsv/rowsegview-vv sv)
+        (ss/r2extstate-verified-blocks (ss/corestate-r2 st)) 1))))
+
+;; True iff the handle cache still holds an entry for the lazy segment.
+(def- cache-entry-preserved-p ((st loc/LocalState)) -> bool
+  (let ((sv (local-seg-view st)))
+    (if (null sv) nil
+      (vv/vv-cache-has-seg-key-p (ss/r2extstate-verified-blocks (ss/corestate-r2 st))
+        (vv/vv-seg-key (rsv/rowsegview-vv sv))))))
+
+;; Reopen the published checkpoint lazily from its checkpoint bytes.
+(def- open-published ((ck-man str) (ck-seg-nm str) (ck-seg str) (l-gen str) (l-log str)) -> loc/LocalState
+  (car (fx/run-steps fx/l-call (fx/local-state)
+          (wire/select-manifest "" ck-man)
+          (list (wire/request (pr/OP-OPEN-BEGIN)
+                   (pr/MvList (vec (pr/MvInt 3) (pr/MvBool t) (pr/MvBool t)
+                     (pr/MvInt (sg/DUR-CLASS-POWER)) (pr/MvInt 67108864)
+                     (pr/MvInt 1048576) (pr/MvInt 22) (pr/MvInt 2) (pr/MvInt 0))))
+                (wire/inspect (list "manifest.1" "genesis.adms" ck-seg-nm "log-1.adml"))
+                (wire/load 0 "genesis.adms" l-gen nil)
+                (wire/load 0 ck-seg-nm ck-seg nil)
+                (wire/load 1 "log-1.adml" l-log t)
+                (wire/end-open 2 "saltVC01")
+                (wire/publish 3)))))
+
+;; After a checkpoint the published segment is lazy with 2 blocks; raw writes must commit the verified cache.
+(def- test-fast-local-write-vcache () -> bool
+  (let* ((big100 (rep-str "a" 100 ""))
+         (bigA (rep-str big100 80 ""))
+         (cr (fx/l-call (fx/local-state) (wire/create-iit 8192 "saltVC01")))
+         (st0 (car cr))
+         (rows (vec (iit-upsert 1 bigA) (iit-upsert 2 bigA) (iit-upsert 3 bigA)
+                    (iit-upsert 4 bigA) (iit-upsert 5 bigA) (iit-upsert 6 bigA)
+                    (iit-upsert 7 bigA) (iit-upsert 8 bigA) (iit-upsert 9 bigA)))
+         (st1 (fx/flush fx/l-call (car (fx/l-call st0 (wire/write rows))) 1))
+         ;; Checkpoint in ADMS v2 so the segment can be opened lazily.
+         (ck (fx/l-call st1 (wire/maintain (list 1 1 67108864 2))))
+         (ck-seg-nm (fx/list-str (cdr ck) 0))
+         (ck-seg (fx/list-bytes (cdr ck) 1))
+         (ck-man (fx/list-bytes (cdr ck) 4))
+         (l-gen (fx/list-bytes (cdr cr) 0))
+         (l-log (fx/list-bytes (cdr cr) 1))
+         ;; Two fresh cold lazy reopens so each raw write starts with block 1 unverified.
+         (st-pub1 (open-published ck-man ck-seg-nm ck-seg l-gen l-log))
+         (st-pub2 (open-published ck-man ck-seg-nm ck-seg l-gen l-log))
+         (b1-c1 (block1-verified-p st-pub1))
+         (b1-c2 (block1-verified-p st-pub2))
+         ;; Accepted upsert of the last row lives in block 1 and must verify it.
+         (raw (fx/encode (wire/write-op (iit-upsert 9 "z"))))
+         (ok-out (loc/local-step-raw st-pub1 raw))
+         (b1-ok (block1-verified-p (loc/local-stepout-state ok-out)))
+         ;; Refused duplicate insert of the same last row must still verify block 1 and keep the entry.
+         (ins (fx/encode (wire/write-op (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1)
+                (pr/MvList (vec (pr/MvInt 9) (pr/MvList (vec (pr/MvInt 9) (pr/MvInt 9) (pr/MvStr "z"))))))))))
+         (dup-out (loc/local-step-raw st-pub2 ins))
+         (b1-dup (block1-verified-p (loc/local-stepout-state dup-out)))
+         (entry-ok (cache-entry-preserved-p (loc/local-stepout-state dup-out))))
+    (and (wire/ok (cdr cr)) (wire/ok (cdr ck))
+         (cache-entry-preserved-p st-pub1) (cache-entry-preserved-p st-pub2)
+         (not b1-c1) (not b1-c2)
+         (wire/ok (fx/dec-resp (loc/local-stepout-resp ok-out))) b1-ok
+         (wire/status-is (fx/dec-resp (loc/local-stepout-resp dup-out)) (sc/STATUS-DUPLICATE-KEY))
+         b1-dup entry-ok)))
+
+;; ---------------------------------------------------------------------------
+;; 2a. Vector IDs at 2^31 / 2^32-1 accepted, 2^32 refused.
+;; ---------------------------------------------------------------------------
+
+;; Run an inline export and return its bytes, or empty on refusal.
+(def- inline-export ((st fstep/FullState) (sid i64)) -> str
+  (let ((r (cdr (fx/f-call st (wire/maintain (list 25 sid))))))
+    (if (wire/ok r) (fx/list-bytes r 0) "")))
+
+;; Check the format and both unsigned ids, including ids above signed i32.
+(def- admh-ids-p ((raw str) (tid i64) (sid i64)) -> bool
+  (and (fx>= (len raw) 16) (equal (sub raw 0 4) "ADMH")
+       (fx= (bytes-u32-at raw 8) tid) (fx= (bytes-u32-at raw 12) sid)))
+
+;; Check the inline fallback format and verify that all expected rows decode.
+(def- admv-count-p ((raw str) (n i64)) -> bool
+  (and (fx>= (len raw) 4) (equal (sub raw 0 4) "ADMV")
+       (match (vc/vec-seg-decode raw)
+         ((res/Ok fields) (fx= (len (cdr (cdr fields))) n))
+         (_ nil))))
+
+;; An identical initialized database for the vector export fixtures.
+(def- vector-db () -> fstep/FullState
+  (car (fx/f-call (fx/full-state)
+          (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltVI01" 1))))
+
+;; Replace the sidecar registry to vary an unsigned id independently of its contents.
+(def- with-sidecar ((st fstep/FullState) (sid i64) (tid i64) (vs vc/VecSidecar)) -> fstep/FullState
+  (fstep/make-fullstate (fstep/fullstate-search st) (put (map) sid vs) (put (map) sid tid) 1 0))
+
+;; Check the native exporter on the same sidecar and id as the inline exporter.
+(def- native-admh-p ((st fstep/FullState) (sid i64) (tid i64)) -> bool
+  (match (fstep/full-vec-export-admh st sid)
+    ((res/Ok raw) (admh-ids-p raw tid sid))
+    (_ nil)))
+
+;; The native format requires u32 ids; the inline format can fall back to ADMV.
+(def- test-vec-ids () -> bool
+  (let* ((st (vector-db))
+         (vs0 (match (vc/vec-sidecar-new (vc/MetricL2) 4 4194304)
+                ((res/Ok vs) vs) (_ (error "sidecar fixture"))))
+         (vs (match (vc/vec-put vs0 1 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 1 0))
+               ((res/Ok vs) vs) (_ (error "vector fixture"))))
+         (high 2147483648) (max-id 4294967295) (over 4294967296)
+         (sid-high (with-sidecar st high 1 vs))
+         (sid-max (with-sidecar st max-id 1 vs))
+         (sid-over (with-sidecar st over 1 vs))
+         (tid-max (with-sidecar st 1 max-id vs))
+         (tid-over (with-sidecar st 1 over vs)))
+    (and (admh-ids-p (inline-export sid-high high) 1 high)
+         (admh-ids-p (inline-export sid-max max-id) 1 max-id)
+         (admv-count-p (inline-export sid-over over) 1)
+         (admh-ids-p (inline-export tid-max 1) max-id 1)
+         (admv-count-p (inline-export tid-over 1) 1)
+         (native-admh-p sid-high high 1)
+         (native-admh-p sid-max max-id 1)
+         (native-admh-p tid-max 1 max-id)
+         (match (fstep/full-vec-export-admh sid-over over) ((res/Err -1) t) (_ nil))
+         (match (fstep/full-vec-export-admh tid-over 1) ((res/Err -1) t) (_ nil)))))
+
+;; A CRC-valid change to the ADMV magic must reach the magic check itself.
+(def- bad-snapshot-magic ((raw str)) -> str
+  (let ((body (cat "X" (sub raw 1 (fx- (len raw) 4)))))
+    (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (bytes-crc32c body 0 (len body)))))))
+
+;; Put ones-pk vectors for pk 1..n onto sidecar vs (dim 4096).
+(def- cap-put-loop ((s vc/VecSidecar) (i i64) (n i64) (ones (vec f64))) -> vc/VecSidecar
+  (if (fx> i n) s
+    (cap-put-loop (match (vc/vec-put s i ones (vc/make-vectoken 1 0))
+                   ((res/Ok s1) s1) (_ (error "cap put"))) (fx+ i 1) n ones)))
+
+;; Build a dim-4096 sidecar holding n uniform vectors.
+(def- cap-sidecar ((n i64)) -> vc/VecSidecar
+  (let ((vs0 (match (vc/vec-sidecar-new (vc/MetricL2) 4096 67108864)
+             ((res/Ok s) s) ((res/Err _) (error "cap sidecar")))))
+    (cap-put-loop vs0 1 n (vec-make 4096 1.0))))
+
+;; Export both sides of the shard cap: the 63-row sidecar exports as ADMH and the same sidecar
+;; with a 64th row exports as ADMV; two minimal shards prove multi-shard counts.
+(def- test-vec-export-cap () -> bool
+  (let* ((cap (vc/vec-shard-cap-for-dim 4096))
+         (db (vector-db))
+         (delta (cap-sidecar 63))
+         (raw-cap (inline-export (with-sidecar db 7 1 delta) 7))
+         (extra (cap-put-loop delta 64 64 (vec-make 4096 1.0)))
+         (raw-extra (inline-export (with-sidecar db 7 1 extra) 7))
+         (tiny1 (vc/vec-promote-delta (cap-sidecar 1)))
+         (tiny2 (vc/vec-promote-delta (cap-put-loop tiny1 2 2 (vec-make 4096 1.0)))))
+    (and (fx= cap 63) (fx= (vc/vec-shard-cap-for-dim 1) 8192)
+         (fx= (vc/vec-sidecar-live-count delta) 63)
+         (admh-ids-p raw-cap 1 7) (fx>= (len raw-cap) 80)
+         (fx= (bytes-u32-at raw-cap 16) 4096)
+         (fx= (bytes-u32-at raw-cap 40) 63)
+         (fx= (bytes-u32-at raw-cap 44) 63)
+         (fx= (vc/vec-sidecar-live-count extra) 64)
+         (admv-count-p raw-extra 64)
+         (fx= (vc/vec-sidecar-shard-count tiny1) 1)
+         (fx= (vc/vec-sidecar-delta-count tiny1) 0)
+         (fx= (vc/vec-sidecar-shard-count tiny2) 2)
+         (fx= (vc/vec-sidecar-delta-count tiny2) 0)
+         (admh-ids-p (inline-export (with-sidecar db 1 1 tiny2) 1) 1 1)
+         (match (vc/vec-seg-decode (bad-snapshot-magic raw-extra)) ((res/Err (vc/VecBadSegment)) t) (_ nil)))))
+
+;; Reopen without certifying lanes, as the checked exporter must perform that validation.
+(def- open-uncertified ((raw str)) -> (res/Result vc/VecSidecar vc/VecErr)
+  (match (vsv/admh-open-view-ext (ext-bytes-from-str raw) t nil "mapped")
+    ((res/Ok view) (vc/vec-sidecar-from-mapped-view view 4194304))
+    (_ (res/Err (vc/VecBadSegment)))))
+
+;; Change one f32 lane and renew the checksum so ADMV export reaches deferred lane validation.
+(def- test-checked-vec-encode () -> bool
+  (let* ((db (vector-db))
+         (empty (match (vc/vec-sidecar-new (vc/MetricL2) 4 4194304)
+                  ((res/Ok s) s) (_ (error "sidecar fixture"))))
+         (heap (match (vc/vec-put empty 7 (vec 1.0 2.0 3.0 4.0) (vc/make-vectoken 1 0))
+                 ((res/Ok s) s) (_ (error "vector fixture"))))
+         (raw (inline-export (with-sidecar db 1 1 heap) 1))
+         (body (bytes-patch-u32 (sub raw 0 (fx- (len raw) 4)) 80 2143289344))
+         (bad (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (bytes-crc32c body 0 (len body)))))))
+    (match (open-uncertified raw)
+      ((res/Ok good)
+       (match (open-uncertified bad)
+         ((res/Ok corrupt)
+          (and (match (vc/vec-seg-encode-checked good)
+                 ((res/Ok out) (admv-count-p out 1))
+                 (_ nil))
+               (match (vc/vec-seg-encode-checked corrupt)
+                 ((res/Err (vc/VecBadSegment)) t)
+                 (_ nil))))
+         (_ nil)))
+      (_ nil))))
+
+;; ---------------------------------------------------------------------------
+;; 2c. Reopen two mapped sidecars: named, empty, duplicate import IDs.
+;; ---------------------------------------------------------------------------
+
+;; Inline import dispatches ADMH to the view opener and ADMV to the legacy decoder.
+(def- reopen-inline ((st fstep/FullState) (raw str) (tid i64)) -> pr/Msg
+  (cdr (fx/f-call st (wire/request (pr/OP-MAINTAIN)
+    (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 24) (pr/MvInt 4194304) (pr/MvBytes raw) (pr/MvInt tid)))))))
+
+;; Duplicate active import IDs are refused; empty IDs are never duplicates.
+(def- test-vec-reopen-import-ids () -> bool
+  (let* ((cr (fx/f-call (fx/full-state) (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltVR01" 1)))
+         (st0 (car cr))
+         (w (fx/f-call st0 (wire/write-op (wire/note-insert 1 "a" 1))))
+         (st1 (car (fx/run-steps fx/f-call (car w) (wire/persisted 1)
+                   (list (wire/maintain (list 20 21 2 4 4194304 1))
+                         (wire/put-vector 21 1 (wire/vector4 1.0 0.0 0.0 0.0) 0)
+                         (wire/maintain (list 23 21))))))
+         (enc1 (fx/f-call st1 (wire/maintain (list 25 21))))
+         (admh (fx/list-bytes (cdr enc1) 0))
+         (eb (ext-bytes-from-str admh))
+         (vecs (fstep/fullstate-vectors st1))
+         (admv (vc/vec-seg-encode (get vecs 21)))
+         (segment-error (sc/status-from-vec (vc/vec-err-code (vc/VecBadSegment))))
+         ;; First mapped reopen with a named import ID.
+         (r1 (fstep/full-vec-reopen-ext st1 22 1 4194304 t "imp-named" eb t))
+         (st-r1 (fstep/fullstepout-state r1))
+         ;; Second sidecar with an empty import ID must succeed.
+         (r2 (fstep/full-vec-reopen-ext st-r1 23 1 4194304 t "" eb t))
+         (st-r2 (fstep/fullstepout-state r2))
+         ;; Duplicate of the named ID must be refused.
+         (r3 (fstep/full-vec-reopen-ext st-r2 24 1 4194304 t "imp-named" eb t))
+         (other (fstep/full-vec-reopen-ext st-r2 24 1 4194304 t "imp-other" eb t))
+         (empty (fstep/full-vec-reopen-ext st-r2 24 1 4194304 t "" eb t)))
+    (and (wire/ok (cdr enc1))
+         (wire/ok (reopen-inline st1 admh 1))
+         (wire/status-is (reopen-inline st1 admh 2) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (reopen-inline st1 (bad-snapshot-magic admh) 1) segment-error)
+         (wire/ok (reopen-inline st1 admv 1))
+         (wire/status-is (reopen-inline st1 (bad-snapshot-magic admv) 1) segment-error)
+         (fx= (bytes-u32-at (fstep/fullstepout-resp r1) 12) (sc/STATUS-OK))
+         (fx= (bytes-u32-at (fstep/fullstepout-resp r2) 12) (sc/STATUS-OK))
+         (fx= (bytes-u32-at (fstep/fullstepout-resp r3) 12) (sc/STATUS-BAD-REQUEST))
+         (fx= (bytes-u32-at (fstep/fullstepout-resp other) 12) (sc/STATUS-OK))
+         (fx= (bytes-u32-at (fstep/fullstepout-resp empty) 12) (sc/STATUS-OK))
+         (fstep/full-state-has-import-id-p st-r2 "imp-named")
+         (not (fstep/full-state-has-import-id-p st-r2 "")))))
+
+;; ---------------------------------------------------------------------------
+;; 2d. Vector search with distinct k and ef (catches swapped k/ef).
+;; ---------------------------------------------------------------------------
+
+;; With k=1 and ef=5 the reply holds one hit; swapped k/ef would hold five.
+(def- test-vec-search-k-ef () -> bool
+  (let* ((v0 (wire/vector4 1.0 0.0 0.0 0.0))
+         (v1 (wire/vector4 0.9 0.1 0.0 0.0))
+         (v2 (wire/vector4 0.8 0.2 0.0 0.0))
+         (v3 (wire/vector4 0.7 0.3 0.0 0.0))
+         (v4 (wire/vector4 0.6 0.4 0.0 0.0))
+         (nul (pr/MvNull))
+         (cr (fx/f-call (fx/full-state) (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltVS01" 1)))
+         (st0 (car cr))
+         (rows (vec (wire/note-insert 1 "a" 1) (wire/note-insert 2 "b" 2) (wire/note-insert 3 "c" 3)
+                    (wire/note-insert 4 "d" 4) (wire/note-insert 5 "e" 5)))
+         (st1 (car (fx/run-steps fx/f-call st0 (wire/write rows)
+                   (list (wire/persisted 1) (wire/maintain (list 20 31 2 4 4194304 1))
+                         (wire/put-vector 31 1 v0 0) (wire/put-vector 31 2 v1 0)
+                         (wire/put-vector 31 3 v2 0) (wire/put-vector 31 4 v3 0)
+                         (wire/put-vector 31 5 v4 0)))))
+         ;; k=1, ef=5: exactly one hit. Raw and decoded paths agree.
+         (q (wire/request (pr/OP-VECTOR-SEARCH)
+              (pr/MvList (vec (pr/MvInt 31) v0 (pr/MvInt 1) (pr/MvInt 5) (pr/MvBool t) nul nul (pr/MvReal 60.0)))))
+         (r (fx/f-call st1 q))
+         (raw (fx/encode q))
+         (by-raw (fstep/fullstepout-resp (fstep/full-step-raw st1 raw)))
+         (msg (match (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) ((res/Err _) (error "k-ef decode"))))
+         (by-msg (fstep/fullstepout-resp (fstep/full-step-msg st1 msg))))
+    (and (wire/ok (cdr r))
+      (fx= (fx/list-sublen (cdr r) 0) 1)
+      (equal by-raw by-msg)
+      (not (fstep/fullstepout-poisoned (fstep/full-step-msg st1 msg))))))
+
+;; ---------------------------------------------------------------------------
+;; 2e. Faulted-handle refusal, checkpoint-permitted search, poisoned=nil.
+;; ---------------------------------------------------------------------------
+
+;; Vector ops on a poisoned handle are refused; vector search during a checkpoint is allowed.
+(def- test-vec-poisoned-ckpt () -> bool
+  (let* ((cr (fx/f-call (fx/full-state) (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltVP01" 1)))
+         (st0 (car cr))
+         (w (fx/f-call st0 (wire/write-op (wire/note-insert 1 "a" 1))))
+         (st1 (car (fx/run-steps fx/f-call (car w) (wire/persisted 1)
+                   (list (wire/maintain (list 20 41 2 4 4194304 1))
+                         (wire/put-vector 41 1 (wire/vector4 1.0 0.0 0.0 0.0) 0)))))
+         ;; Poison the handle via persist-failed.
+         (p-out (fstep/full-step-raw st1 (fx/encode (wire/request (pr/OP-PERSIST-FAILED) (pr/MvNull)))))
+         (st-p (fstep/fullstepout-state p-out))
+         (poisoned (fstep/fullstepout-poisoned p-out))
+         (maint (wire/maintain (list 23 41)))
+         (put-req (wire/put-vector 41 1 (wire/vector4 0.0 1.0 0.0 0.0) 0))
+         (r-vec (fx/f-call st-p maint))
+         (r-put (fx/f-call st-p put-req))
+         ;; Checkpoint-allowed vector search on a healthy handle.
+         (ck (fx/f-call st1 (wire/checkpoint 1)))
+         (st-ck (car ck))
+         (q (wire/request (pr/OP-VECTOR-SEARCH)
+              (pr/MvList (vec (pr/MvInt 41) (wire/vector4 1.0 0.0 0.0 0.0) (pr/MvInt 1) (pr/MvInt 4) (pr/MvBool t) (pr/MvNull) (pr/MvNull) (pr/MvReal 60.0)))))
+         (r-q (fx/f-call st-ck q))
+         (q-msg (match (pr/admq-decode (fx/encode q) (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) ((res/Err _) (error "ckpt search decode"))))
+         (ok-poisoned-nil (fstep/fullstepout-poisoned (fstep/full-step-msg st-ck q-msg))))
+    (and (wire/ok (cdr w))
+         poisoned
+         (wire/ok (cdr (fx/f-call st1 maint)))
+         (wire/ok (cdr (fx/f-call st1 put-req)))
+         (wire/ok (cdr (fx/f-call st1 q)))
+         (wire/status-is (cdr (fx/f-call st-p q)) (sc/STATUS-HANDLE-POISONED))
+         (wire/status-is (cdr (fx/f-call st-ck maint)) (sc/STATUS-BUSY))
+         (wire/status-is (cdr r-vec) (sc/STATUS-HANDLE-POISONED))
+         (wire/status-is (cdr r-put) (sc/STATUS-HANDLE-POISONED))
+         (wire/ok (cdr ck))
+         (wire/ok (cdr r-q))
+         (not ok-poisoned-nil))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Run the groups in order, returning the first nonzero group index.
+(defmacro run-groups (code group &rest remaining)
+  (if (not (and (fixnump code) (fx>= code 1)))
+    (error "run-groups requires a positive fixnum code")
+    `(let (((ok# bool) (,group)))
+       (if ok#
+         ,(if (null remaining) 0 `(run-groups ,(fx+ code 1) ,@remaining))
+         ,code))))
+
+;; Run the bounds suite; return 0 or the first failing group index.
+(def main () -> i64
+  (run-groups 1 test-flushed-bounds test-manifest-failed-poisoned test-open-finishing-failed-poisoned
+              test-persist-failed-lost test-sync-batch-refused
+              test-new-id-seed test-fast-local-write-vcache test-vec-ids test-vec-export-cap test-checked-vec-encode
+              test-vec-reopen-import-ids test-vec-search-k-ef test-vec-poisoned-ckpt))
