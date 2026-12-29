@@ -16,7 +16,7 @@
                     (measure (ptr u8 mut))) -> i64 "am_reload_s_plain")
 
 ;; Apply the RFC 2104 inner or outer pad in place. The second pass changes the inner pad into the outer one using their
-;; XOR, 0x6a. am_mem.h's am_hmac_sha256 calls this leaf and the next.
+;; XOR, 0x6a.
 (def am_reload_s_hmac_pad ((pad (slice u8 mut)) (outer i64)) -> i64
   (let ((i i64 0) (mask i64 (if (= outer 0) 0x3636363636363636 0x6a6a6a6a6a6a6a6a)))
     (while (< i 64)
@@ -61,7 +61,7 @@
 (struct-layout RaDigest (b (array u8 32)))
 
 ;; Go on only with a digest. The hash refuses a missing or impossible range with -1 and writes nothing. Any code but 0
-;; divides by 0 here, which traps, as am_hmac_sha256 does. Like that one, `mac` wipes its frame first.
+;; divides by 0 here, which traps. `mac` wipes its frame first.
 (def- hashed ((rc i64)) -> i64 (return (if (= rc 0) 0 (udiv 1 0))))
 
 ;; Copy a nonce and a sequence number.
