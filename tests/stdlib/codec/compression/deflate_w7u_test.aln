@@ -597,6 +597,68 @@
          (high-is (gen-trigrams 0 70000 4100 rnd noise (strbuf-new 70000)) 1 466771766 466771766 466771766)
          (high-is words 16 797195434 160075017 1028589602))))
 
+;; Appends k empty stored blocks with header byte pad (3 zero header bits below 5 padding bits).
+(def- push-empties ((k i64) (pad i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= k 0) sb
+    (push-empties (fx- k 1) pad (strbuf-push-u32! (strbuf-push-byte! sb pad) 4294901760))))
+
+;; Head: "a" in a stored block (kind 0), or in a fixed block closed by a sync flush (kind 1), so both the stored-only
+;; path and the general block loops meet the run that follows.
+(def- er-head ((kind i64)) -> str
+  (if (fx= kind 0) (cat (bytes-byte 0) (bytes-u32 4294836225) "a")
+    (cat (bytes-byte 74) (bytes-byte 4) (bytes-byte 0) (bytes-u32 4294901760))))
+
+;; Head, k empty blocks, one stored block "bc", k more empty blocks, then tail.
+(def- er-stream ((kind i64) (k i64) (pad i64) (tail str)) -> str
+  (let* (((s1 !strbuf) (push-empties k pad (strbuf-push-str! (strbuf-new (fx+ 64 (fx* k 10))) (er-head kind))))
+         ((s2 !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! s1 0) 4294770690) "bc")))
+    (strbuf-to-str (strbuf-push-str! (push-empties k pad s2) tail))))
+
+;; gzip framing of raw with the CRC-32 and size of plain.
+(def- er-gz ((raw str) (plain str)) -> str
+  (cat (bytes-u32 559903) (bytes-u32 0) (bytes-byte 0) (bytes-byte 255) raw (bytes-u32 (z/crc32 plain)) (bytes-u32 (len plain))))
+
+;; True when every decoder returns "abc" for er-stream, also with four gzip members and under a work budget of exactly the
+;; two data blocks (a 1 KiB cap allows two), which empty blocks must not use up.
+(def- er-good? ((raw str) (cx z/DeflateCtx)) -> bool
+  (let ((gz (er-gz raw "abc")) (zl (wrap-zlib-cinfo "abc" raw 7)))
+    (and (raw-ok3-is raw "abc" 3 cx) (zlib-ok3-is zl "abc" 3 cx)
+         (match (z/gzip-decompress-limit gz 3) ((res/Ok o) (equal o "abc")) ((res/Err _) nil))
+         (match (z/gzip-decompress-limit (cat gz gz gz gz) 12) ((res/Ok o) (equal o "abcabcabcabc")) ((res/Err _) nil))
+         (match (z/gzip-decompress-single gz 1024 0) ((res/Ok o) (equal o "abc")) ((res/Err _) nil))
+         (match (z/zlib-decompress-budget zl 1024 0) ((res/Ok o) (equal o "abc")) ((res/Err _) nil)))))
+
+;; True when the raw string, caller buffer and gzip decoders all reject raw with message msg.
+(def- er-bad? ((raw str) (msg str) (cx z/DeflateCtx)) -> bool
+  (let (((b !u8-vec) (z/deflate-decompress-into-ctx! raw 0 (len raw) (u8-vec-make 0 0) 9 cx)))
+    (and (equal (z/deflate-into-err b) msg)
+         (match (z/deflate-decompress-limit raw 9) ((res/Ok _) nil) ((res/Err m) (equal m msg)))
+         (or (equal msg "deflate: trailing data after end of stream")
+             (match (z/gzip-decompress-limit (cat (bytes-u32 559903) (bytes-u32 0) (bytes-byte 0) (bytes-byte 255) raw) 9)
+               ((res/Ok _) nil) ((res/Err m) (equal m msg)))))))
+
+;; Truncates raw at every offset from i on. Each prefix must report the end of the stream.
+(def- er-trunc? ((raw str) (i i64) (cx z/DeflateCtx)) -> bool
+  (or (fx>= i (len raw)) (and (er-bad? (sub raw 0 i) "deflate: unexpected end of stream" cx) (er-trunc? raw (fx+ i 1) cx))))
+
+;; Sweeps runs of k..20 empty blocks (the scan steps by eight blocks, then by one) with zero and nonzero padding, before a
+;; fixed and a stored final block. A final, reserved-type or corrupt block right behind the run must stop the scan, and so
+;; must a final block with more empty blocks between it and a gzip trailer.
+(def- empty-runs-ok? ((kind i64) (k i64) (cx z/DeflateCtx)) -> bool
+  (if (fx> k 20) t
+    (let* ((fin (cat (bytes-byte 1) (bytes-u32 4294901760))) (e2 (cat (bytes-byte 0) (bytes-u32 4294901760) (bytes-byte 0) (bytes-u32 4294901760)))
+           (g0 (er-stream kind k 0 (cat (bytes-byte 3) (bytes-byte 0)))))
+      (and (er-good? g0 cx) (er-good? (er-stream kind k 0 fin) cx) (er-good? (er-stream kind k 248 fin) cx)
+           (er-good? (er-stream kind k 8 (cat (bytes-byte 3) (bytes-byte 0))) cx)
+           (er-trunc? g0 (fx- (len g0) 12) cx)
+           (er-bad? (er-stream kind k 0 (cat fin e2)) "deflate: trailing data after end of stream" cx)
+           (er-bad? (er-stream kind k 0 (cat (bytes-byte 6) (bytes-u32 4294901760) e2)) "deflate: invalid block type" cx)
+           (match (z/gzip-decompress-single (er-gz (er-stream kind k 0 (cat fin e2)) "abc") 1024 0)
+             ((res/Ok _) nil) ((res/Err e) (match e ((z/DeflateCorrupt m) (equal m "gzip: invalid trailer")) (_ nil))))
+           (er-bad? (er-stream kind k 0 (cat (bytes-byte 0) (bytes-u32 4278124544) e2)) "deflate: invalid stored block lengths" cx)
+           (er-bad? (er-stream kind k 0 (cat (bytes-byte 0) (bytes-u32 4294901761) e2)) "deflate: invalid stored block lengths" cx)
+           (empty-runs-ok? kind (fx+ k 1) cx)))))
+
 ;; Runs all Wave-7U regression & adversarial checks.
 (def- run-all () -> Tally
   (let* ((cx (z/deflate-fixed-ctx))
@@ -681,8 +743,10 @@
          (t15 (check "w3f4-r3-softcap-and-budget-mutants"
                      (w3f4-r3-mutant-ok?) t14))
          (t16 (check "w7u-l7-l9-window-edge-and-tail-goldens"
-                     (high-goldens-ok? rnd80k) t15)))
-    t16))
+                     (high-goldens-ok? rnd80k) t15))
+         (t17 (check "empty-stored-block-runs"
+                     (and (empty-runs-ok? 0 0 cx) (empty-runs-ok? 1 0 cx)) t16)))
+    t17))
 
 ;; Formats failed check labels into a single space-separated string.
 (def- fmt-fails ((xs (list str)) (acc str)) -> str

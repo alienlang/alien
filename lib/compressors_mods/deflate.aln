@@ -817,8 +817,33 @@
                        (fx+ (i32-vec-ref cl 3) (i32-vec-ref cl 4))) 0)
              (fx>= (i32-vec-ref cl 5) 4))))
 
-  ;; Decodes one RFC 1951 stored block (BTYPE=0) into out !u8-vec and records exit state via save-blk-st!.
-  (def- inf-blk-stored! ((src str) (end i64) (p1 i64) (c2 i64) (out !u8-vec) (olen i64) (lim i64) (emp u8-vec)) -> !u8-vec
+  ;; Returns the offset just past the run of empty non-final stored blocks (3 zero header bits, 5 padding bits, 00 00 ff ff)
+  ;; that starts at byte p. Such blocks change no decoder state, so callers may jump over the whole run. Compares eight
+  ;; blocks with zero padding per step, else one block, and leaves a block within 8 bytes of end alone.
+  (def- skip-empty-stored ((src str) (p i64) (end i64)) -> i64
+    (if (fx> (fx+ p 8) end) p
+      (let ((w0 (bytes-u64-at src p)))
+        (cond
+          ((not (u64= (u64-and w0 1099511627527) 1099494850560)) p)
+          ((and (fx<= (fx+ p 40) end)
+                (u64= (u64-or (u64-or (u64-xor w0 1099494850560) (u64-xor (bytes-u64-at src (fx+ p 8)) 72056494526365695))
+                              (u64-or (u64-or (u64-xor (bytes-u64-at src (fx+ p 16)) 18374686483966525440)
+                                              (u64-xor (bytes-u64-at src (fx+ p 24)) 281470681743615))
+                                      (u64-xor (bytes-u64-at src (fx+ p 32)) 18446462598749617920)))
+                      0))
+           (skip-empty-stored src (fx+ p 40) end))
+          (t (skip-empty-stored src (fx+ p 5) end))))))
+
+  ;; Offset of the block behind an empty non-final stored block that ends at d, past any further empty blocks. An inline
+  ;; test of the LEN and NLEN of the n-th next block guards the call: 1 in the block loops, where each block is costly and a
+  ;; sync flush leaves a lone empty block, and 8 in the stored-only walkers, where only a full step beats plain walking.
+  (defmacro past-empty (src d end n)
+    (let ((o (fx- (fx* n 5) 4)))
+      `(if (and (fx<= (fx+ ,d ,(fx+ o 7)) ,end) (fx= (bytes-u32-at ,src (fx+ ,d ,o)) 4294901760)) (skip-empty-stored ,src ,d ,end) ,d)))
+
+  ;; Decodes one RFC 1951 stored block (BTYPE=0) into out !u8-vec and records exit state via save-blk-st!. A non-final
+  ;; empty block also takes the run of empty blocks behind it.
+  (def- inf-blk-stored! ((src str) (end i64) (p1 i64) (c2 i64) (out !u8-vec) (olen i64) (lim i64) (emp u8-vec) (fin bool)) -> !u8-vec
     (let ((ps (fx- p1 (fxshr c2 3))))
       (if (fx> (fx+ ps 4) end)
         (save-blk-st! out ps 0 0 olen 4)
@@ -827,9 +852,10 @@
             ((not (fx= ln (fxxor nl 65535))) (save-blk-st! out ps 0 0 olen 6))
             ((fx> (fx+ d ln) end) (save-blk-st! out d 0 0 olen 4))
             ((fx> (fx+ olen ln) lim) (save-blk-st! out d 0 0 olen 1))
+            ((fx= ln 0) (save-blk-st! out (if fin d (past-empty src d end 1)) 0 0 olen 0))
             (t (let* ((ocap (fx- (u8-vec-len out) 40))
                       ((o0 !u8-vec) (if (fx> (fx+ olen ln) ocap) (grow-out! out olen (fx+ olen ln) lim) out))
-                      ((o1 !u8-vec) (if (fx= ln 0) o0 (u8-vec-png-unfilter-row 0 1 o0 olen src d emp 0 ln))))
+                      ((o1 !u8-vec) (u8-vec-png-unfilter-row 0 1 o0 olen src d emp 0 ln)))
                  (save-blk-st! o1 (fx+ d ln) 0 0 (fx+ olen ln) 0))))))))
 
   ;; Decodes one non-empty RFC 1951 fixed-Huffman block (BTYPE=1) into out !u8-vec using prebuilt ft &u8-vec.
@@ -897,7 +923,7 @@
               (cinfo (fxand cinfo-fl 7)) (hw-bit (if (not (fx= (fxand cinfo-fl 8) 0)) 160 0)))
           (cond
             ((fx= ty 0)
-             (let* (((o1 !u8-vec) (inf-blk-stored! src end p1 c2 out olen lim emp))
+             (let* (((o1 !u8-vec) (inf-blk-stored! src end p1 c2 out olen lim emp fin))
                     (oc1 (fx- (u8-vec-len o1) 40)) (st (fxand (u8-vec-u32-at o1 (fx+ oc1 20)) 127)))
                (if (not (fx= st 0)) (put-err! o1 st)
                  (let* ((pn (u8-vec-u32-at o1 oc1)) (ol1 (u8-vec-u32-at o1 (fx+ oc1 16)))
@@ -969,20 +995,21 @@
             (cond
               ((or (not (fx= ln (fxxor nl 65535))) (fx> nx end) (fx> tot1 lim) (fx< dl1 0)) (values -1 0))
               (fin (values tot1 nx))
-              (t (stored-scan src nx end tot1 lim dl1))))))))
+              (t (stored-scan src (if (fx= ln 0) (past-empty src nx end 8) nx) end tot1 lim dl1))))))))
 
   ;; Computes running IEEE CRC-32 directly over validated RFC 1951 stored blocks in src[pos..end-pos) without copying.
   (def- stored-crc ((src str) (pos i64) (end-pos i64) (crc i64)) -> i64
     (if (fx>= pos end-pos) crc
       (let ((ln (le16 src (fx+ pos 1))) (d (fx+ pos 5)))
-        (stored-crc src (fx+ d ln) end-pos (if (fx= ln 0) crc (crc32-ieee-str crc src d ln))))))
+        (if (fx= ln 0) (stored-crc src (past-empty src d end-pos 8) end-pos crc)
+          (stored-crc src (fx+ d ln) end-pos (crc32-ieee-str crc src d ln))))))
 
   ;; Appends validated RFC 1951 stored blocks from src[pos..end-pos) directly onto affine !strbuf sb (zero eager zeroing).
   (def- stored-push-sb! ((src str) (pos i64) (end-pos i64) (sb !strbuf)) -> !strbuf
     (if (fx>= pos end-pos) sb
-      (let* ((ln (le16 src (fx+ pos 1))) (d (fx+ pos 5))
-             ((sb1 !strbuf) (if (fx= ln 0) sb (strbuf-push-slice! sb src d (fx+ d ln)))))
-        (stored-push-sb! src (fx+ d ln) end-pos sb1))))
+      (let ((ln (le16 src (fx+ pos 1))) (d (fx+ pos 5)))
+        (if (fx= ln 0) (stored-push-sb! src (past-empty src d end-pos 8) end-pos sb)
+          (stored-push-sb! src (fx+ d ln) end-pos (strbuf-push-slice! sb src d (fx+ d ln)))))))
 
   ;; Fast-path stored-only raw DEFLATE decode into an exact uninitialized !strbuf (zero eager zeroing, in-place FBIP freeze).
   ;; Returns (values end-pos out) with end-pos >= 0 on hit, or (values -1 "") to fall back to general !u8-vec inflate.
@@ -1275,6 +1302,8 @@
                             ((not (fx= ln (fxxor nl 65535))) (values "" -6))
                             ((fx> (fx+ d ln) end) (values "" -4))
                             ((fx> (fx+ btot ln) lim) (values "" -1))
+                            ((and (fx= ln 0) (not fin))
+                             (,self src start end (past-empty src d end 1) 0 0 out olen base flushed btot lim flg cx tab emp emp acc crc acc-cap prev-bout ,@mb))
                             (t (bind (sc ep) ,gz-sc-e
                                  (cond
                                    ((and (fx>= sc 0) (fx> (fx+ ep 8) end)) ,(if gz-p '(values "gzip: truncated trailer" -99) '(values "" -5)))
