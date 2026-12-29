@@ -1,5 +1,12 @@
-;;; Hybrid page reconciliation. Each failing group has a distinct exit number.
+;;; Hybrid page reconciliation and surviving-fault pins for search_attach, search_seg, search_util, and search_norm.
+;;; Each failing group has a distinct exit number.
+(import result :as res)
 (import db_mobile.hybrid_search :as h)
+(import db_mobile.search :as sr)
+(import db_mobile.search_attach :as sa)
+(import db_mobile.search_norm :as sn)
+(import db_mobile.search_seg :as sseg)
+(import db_mobile.search_util :as su)
 
 ;; Displayed payload and key are independent so winning source can be observed.
 (def- hit ((key str) (v i64)) -> (h/HybridHit i64) (h/make-hybridhit key v nil))
@@ -124,9 +131,205 @@
          (equal (h/hybridhit-key row) "note:1") (fx= (h/hybridhit-value row) 5)
          (h/hybridhit-pending row))))
 
+;; Return the SearchSegErr integer code, or 0 when r is Ok.
+(def- (sseg-err-code a) ((r (res/Result a sa/SearchSegErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sa/search-seg-err-code e))))
+
+;; Replace one byte in an ADMF body and recompute the trailing CRC32C.
+(def- patch-admf-byte ((raw str) (off i64) (val i64)) -> str
+  (let* ((end (fx- (len raw) 4))
+         (body (cat (sub raw 0 off) (bytes-byte val) (sub raw (fx+ off 1) end))))
+    (cat body (bytes-u32 (bytes-crc32c body 0 end)))))
+
+;; Build a valid 1-field or 2-field SearchDef with configurable static-rank spec.
+(def- mk-sd ((nf i64) (rk-has bool) (rk-desc bool)) -> sr/SearchDef
+  (let ((fs (if (fx= nf 1)
+              (vec (sr/make-fieldspec 1 1.0))
+              (vec (sr/make-fieldspec 1 2.0) (sr/make-fieldspec 2 1.0)))))
+    (sr/make-searchdef 7 1 fs (sr/make-staticrankspec rk-has (fx+ nf 1) rk-desc))))
+
+;; Build a minimal valid materialized 1-doc SearchSeg for encoding validation pins.
+(def- mk-mat-seg ((nf i64) (hr bool) (fm i64) (tfs (vec i64)) (del-m (map i64 bool)) (adj-m (map str i64)))
+    -> sr/SearchSeg
+  (let* ((norms (vec-make nf 1))
+         (de (sr/make-docentry 10 hr (if hr 5 0) norms nf))
+         (p (sr/make-posting 0 fm tfs)))
+    (sr/make-searchseg 1 (vec de) (vec (list "alpha")) (map 10 0) (vec "alpha") (vec (vec p))
+                       (map "a" (list 0) "al" (list 0)) (map "a" (list 0) "al" (list 0)) del-m adj-m)))
+
+;; Encode a 2-doc 1-field or 1-doc 2-field segment and return its (ADMF, ADMD) pair.
+(def- enc-pair ((nf i64) (rk-has bool) (rk-desc bool)) -> (? (pair str str))
+  (let* ((sd (mk-sd nf rk-has rk-desc))
+         (seg (if (fx= nf 1)
+                (sr/make-searchseg 1
+                  (vec (sr/make-docentry 10 t 5 (vec 1) 1) (sr/make-docentry 20 t 3 (vec 1) 1))
+                  (vec (list "alpha") (list "alpha")) (map 10 0 20 1) (vec "alpha")
+                  (vec (vec (sr/make-posting 0 1 (vec 1)) (sr/make-posting 1 1 (vec 1))))
+                  (map "a" (list 0 1) "al" (list 0 1)) (map "a" (list 0 1) "al" (list 0 1)) (map) (map))
+                (mk-mat-seg 2 t 1 (vec 1 0) (map) (map)))))
+    (match (sseg/search-seg-encode sd seg)
+      ((res/Err _) nil)
+      ((res/Ok admf)
+       (match (sseg/search-del-encode sd seg)
+         ((res/Err _) nil)
+         ((res/Ok admd) (cons admf admd)))))))
+
+;; Open raw ADMF with header-only view check, attach clean ADMD, and run mseg-reopen-stats-single.
+(def- reopen-stats-ok-p ((admf str) (admd str) (nf i64)) -> bool
+  (match (sa/search-seg-open-view-ext (ext-bytes-from-str admf) nil)
+    ((res/Err _) nil)
+    ((res/Ok v)
+     (match (sa/search-del-decode admd)
+       ((res/Err _) nil)
+       ((res/Ok dr)
+        (match (sa/search-seg-attach-del v dr)
+          ((res/Err _) nil)
+          ((res/Ok att)
+           (bind (ok _live _sums) (sa/mseg-reopen-stats-single att nf) ok))))))))
+
+;; A03: 1-field zero-delete reopen must reject non-zero trailing pad word w28 on doc 1.
+(def- pin-a03 () -> bool
+  (let ((pr (enc-pair 1 t t)))
+    (and (not (null pr))
+         (reopen-stats-ok-p (car pr) (cdr pr) 1)
+         (not (reopen-stats-ok-p (patch-admf-byte (car pr) 148 1) (cdr pr) 1)))))
+
+;; A05: multi-field reopen must reject non-zero reserved bytes [9..12) in rank flag word.
+(def- pin-a05 () -> bool
+  (let ((pr (enc-pair 2 t t)))
+    (and (not (null pr))
+         (reopen-stats-ok-p (car pr) (cdr pr) 2)
+         (not (reopen-stats-ok-p (patch-admf-byte (car pr) 97 1) (cdr pr) 2)))))
+
+;; A08: multi-field reopen must reject rank-flag byte values other than 0 or 1.
+(def- pin-a08 () -> bool
+  (let ((pr (enc-pair 2 t t)))
+    (and (not (null pr))
+         (reopen-stats-ok-p (car pr) (cdr pr) 2)
+         (not (reopen-stats-ok-p (patch-admf-byte (car pr) 96 2) (cdr pr) 2)))))
+
+;; A14: ADMF open must reject non-zero trailing padding bytes in a pref12-index entry.
+(def- pin-a14 () -> bool
+  (let ((pr (enc-pair 1 t t)))
+    (if (null pr) nil
+      (let* ((admf (car pr)) (o-pi (bytes-u32-at admf 48)))
+        (and (res/ok-p (sa/search-seg-open admf))
+             (fx= (sseg-err-code (sa/search-seg-open (patch-admf-byte admf (fx+ o-pi 11) 1))) 10))))))
+
+;; A15: posting-ords must reject a forged TermInfo whose owner CRC differs from the view.
+(def- pin-a15 () -> bool
+  (let ((pr (enc-pair 1 t t)))
+    (if (null pr) nil
+      (match (sa/search-seg-open (car pr))
+        ((res/Err _) nil)
+        ((res/Ok v)
+         (let ((ti (sa/search-seg-view-find-term v "alpha")))
+           (if (null ti) nil
+             (let ((bad (sa/make-terminfo (sa/terminfo-ord ti) (sa/terminfo-df ti)
+                          (sa/terminfo-post-off ti) (sa/terminfo-post-len ti)
+                          (fx+ (sa/terminfo-owner-crc ti) 1) (sa/terminfo-owner-raw ti))))
+               (and (equal (sa/search-seg-view-posting-ords v ti) (list 0 1))
+                    (null (sa/search-seg-view-posting-ords v bad)))))))))))
+
+;; A17: preverified ADMS unwrap must reject trailing bytes beyond ADMS-MIN-BYTES + payload-len.
+(def- pin-a17 () -> bool
+  (let ((pr (enc-pair 1 t t)))
+    (if (null pr) nil
+      (match (sseg/search-seg-wrap-adms "0123456789abcdef0123456789abcdef" 1 7 1 1 1 (car pr))
+        ((res/Err _) nil)
+        ((res/Ok env)
+         (and (res/ok-p (sa/search-seg-unwrap-adms-preverified-ext (ext-bytes-from-str env) nil))
+              (fx= (sseg-err-code (sa/search-seg-unwrap-adms-preverified-ext
+                                    (ext-bytes-from-str (cat env (bytes-byte 0))) nil)) 13)))))))
+
+;; S04: ADMF encode must reject has-rank=t DocEntry when the SearchDef has no rank column.
+(def- pin-s04 () -> bool
+  (let ((sd (mk-sd 1 nil nil)))
+    (and (res/ok-p (sseg/search-seg-encode sd (mk-mat-seg 1 nil 1 (vec 1) (map) (map))))
+         (fx= (sseg-err-code (sseg/search-seg-encode sd (mk-mat-seg 1 t 1 (vec 1) (map) (map)))) 7))))
+
+;; S05: ADMF encode must reject a non-zero TF on an unset field-mask bit.
+(def- pin-s05 () -> bool
+  (let ((sd (mk-sd 2 t t)))
+    (and (res/ok-p (sseg/search-seg-encode sd (mk-mat-seg 2 t 1 (vec 1 0) (map) (map))))
+         (fx= (sseg-err-code (sseg/search-seg-encode sd (mk-mat-seg 2 t 1 (vec 1 1) (map) (map)))) 8))))
+
+;; A04: 1-field zero-delete reopen must reject non-zero rank value when doc 1 has has-rank == 0.
+(def- pin-a04 () -> bool
+  (let ((pr (enc-pair 1 t t)))
+    (and (not (null pr))
+         (reopen-stats-ok-p (car pr) (cdr pr) 1)
+         (not (reopen-stats-ok-p (patch-admf-byte (patch-admf-byte (car pr) 128 0) 136 1) (cdr pr) 1)))))
+
+;; Helper for S09/S10: attempt search-index-reopen of a valid persisted segment under target SearchDef.
+(def- reopen-err-code ((sd sr/SearchDef) (admf str) (admd str)) -> i64
+  (sseg-err-code (sseg/search-index-reopen sd t 1 2 (list (sseg/make-persistedsearchseg 1 admf admd)))))
+
+;; S09: search-index-reopen must reject a rank-has-col mismatch with the SearchDef.
+(def- pin-s09 () -> bool
+  (let ((pr (enc-pair 1 t t)))
+    (and (not (null pr))
+         (fx= (reopen-err-code (mk-sd 1 t t) (car pr) (cdr pr)) 0)
+         (fx= (reopen-err-code (mk-sd 1 nil nil) (car pr) (cdr pr)) 6))))
+
+;; S10: search-index-reopen must reject a rank-desc mismatch with the SearchDef.
+(def- pin-s10 () -> bool
+  (let ((pr (enc-pair 1 t t)))
+    (and (not (null pr))
+         (fx= (reopen-err-code (mk-sd 1 t t) (car pr) (cdr pr)) 0)
+         (fx= (reopen-err-code (mk-sd 1 t nil) (car pr) (cdr pr)) 6))))
+
+;; U04: uvarint-hdr-len must stay 4 bytes at 2^28 - 1 and jump to 5 at 2^28.
+(def- pin-u04 () -> bool
+  (and (fx= (su/uvarint-hdr-len 268435455) 4)
+       (fx= (su/uvarint-hdr-len 268435456) 5)))
+
+;; U05: list-len-lt-p must be false at lim == 0 for an empty list and true at lim == 1.
+(def- pin-u05 () -> bool
+  (and (su/list-len-lt-p nil 1)
+       (not (su/list-len-lt-p nil 0))))
+
+;; U07: scan-tok-k56 tail scanner must accept byte 122 ('z') and reject byte 123 ('{').
+(def- pin-u07 () -> bool
+  (bind (e1 k1) (su/scan-tok-k56 "az" 0 2)
+    (bind (e2 k2) (su/scan-tok-k56 "a{" 0 2)
+      (and (fx= e1 2) (fx> k1 0) (fx= e2 2) (fx= k2 0)))))
+
+;; U08: ascii-lower-space-p scalar tail must accept '9' (57) and reject ':' (58).
+(def- pin-u08 () -> bool
+  (and (su/ascii-lower-space-p "a9 z" 0 4)
+       (not (su/ascii-lower-space-p "a: z" 0 4))))
+
+;; U15: doc-terms-match-p must reject duplicate terms even when total count equals cardinality.
+(def- pin-u15 () -> bool
+  (let ((exp (map "a" t "b" t)))
+    (and (su/doc-terms-match-p (list "a" "b") exp (map) 0)
+         (not (su/doc-terms-match-p (list "a" "a") exp (map) 0)))))
+
+;; N01: bm25-field-score must reject doc-len == 2^24 even when tf == 0.
+(def- pin-n01 () -> bool
+  (and (match (sn/bm25-field-score 1.0 1.0 0 16777215 1.0)
+         ((res/Ok v) (f64= v 0.0)) ((res/Err _) nil))
+       (match (sn/bm25-field-score 1.0 1.0 0 16777216 1.0)
+         ((res/Err e) (fx= (sn/norm-err-code e) 2)) ((res/Ok _) nil))))
+
+;; N09: bm25-field-score must reject weight > 1000.0 even when tf == 0.
+(def- pin-n09 () -> bool
+  (and (match (sn/bm25-field-score 1000.0 1.0 0 1 1.0)
+         ((res/Ok v) (f64= v 0.0)) ((res/Err _) nil))
+       (match (sn/bm25-field-score 1000.1 1.0 0 1 1.0)
+         ((res/Err e) (fx= (sn/norm-err-code e) 2)) ((res/Ok _) nil))))
+
 ;; Pure suite entry used by the native and wasm32 directory runners.
 (def main () -> i64
   (cond ((not (tickets)) 1) ((not (precedence)) 2) ((not (shadow)) 3)
         ((not (typed-rows)) 4) ((not (stress)) 5) ((not (truthy)) 6)
         ((not (protected)) 7) ((not (overflow)) 8) ((not (case-ticket)) 9)
-        ((not (cat-ticket)) 10) ((not (low-cursor)) 11) ((not (ticket-fields)) 12) (t 0)))
+        ((not (cat-ticket)) 10) ((not (low-cursor)) 11) ((not (ticket-fields)) 12)
+        ((not (pin-a03)) 13) ((not (pin-a05)) 14) ((not (pin-a08)) 15)
+        ((not (pin-a14)) 16) ((not (pin-a15)) 17) ((not (pin-a17)) 18)
+        ((not (pin-s04)) 19) ((not (pin-s05)) 20) ((not (pin-a04)) 21)
+        ((not (pin-s09)) 22) ((not (pin-s10)) 23)
+        ((not (pin-u04)) 24) ((not (pin-u05)) 25) ((not (pin-u07)) 26)
+        ((not (pin-u08)) 27) ((not (pin-u15)) 28)
+        ((not (pin-n01)) 29) ((not (pin-n09)) 30) (t 0)))
