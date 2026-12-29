@@ -379,6 +379,155 @@
     (trie-verify (best-b vals vw 4 nil) vals 0)))
 
 ;; ---------------------------------------------------------------------------
+;; Class tables read straight from UTF-8
+;; ---------------------------------------------------------------------------
+;; A class k is stored as its code (b91-code k), which readers use as it is, and the code after the last class marks
+;; ill-formed text. t2 holds the code of a two-byte sequence at (c & 63) << 5 | b & 31 for lead b and continuation c;
+;; i3 names the 64-entry leaf block in l3 of each 64 code points of the BMP and of U+1F000..U+1FFFF by two
+;; characters, 5 bits of its number in the first. The other supplementary scalars go through top (one block per 4096),
+;; row, mid (two characters again) and leaf, each in blocks of 16.
+
+;; The direct class tables.
+(struct Direct (t2 str) (i3 str) (l3 str) (top str) (row str) (mid str) (leaf str))
+
+;; Code of code point cp in arr, or of ill-formed text (class n) where no three-byte sequence encodes a cp below 65536.
+(def- direct-code ((arr i64-vec) (n i64) (cp i64)) -> i64
+  (b91-code (if (or (fx< cp 2048) (and (fx>= cp 55296) (fx<= cp 57343))) n (i64-vec-ref arr cp))))
+
+;; The table t2, from position p.
+(def- direct-two ((arr i64-vec) (n i64) (p i64) (sb !strbuf)) -> str
+  (if (fx>= p 2048)
+    (strbuf-to-str sb)
+    (let ((cp (fxor (fxshl (fxand p 31) 6) (fxshr p 5))))
+      (direct-two arr n (fx+ p 1) (strbuf-push-byte! sb (b91-code (if (fx< cp 128) n (i64-vec-ref arr cp))))))))
+
+;; Appends block number v as two characters: 35 plus its low 5 bits, then 35 plus the rest.
+(def- push-pair ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 35 (fxand v 31))) (fx+ 35 (fxshr v 5))))
+
+;; The codes of the code points cp..end.
+(def- direct-key ((arr i64-vec) (n i64) (cp i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= cp end) (strbuf-to-str sb) (direct-key arr n (fx+ cp 1) end (strbuf-push-byte! sb (direct-code arr n cp)))))
+
+;; The tables i3 and l3, from block b: 0..1023 are the BMP, 1024..1087 U+1F000..U+1FFFF.
+(def- direct-blocks ((arr i64-vec) (n i64) (b i64) (seen (map str i64)) (count i64) (idx !strbuf) (leaves !strbuf))
+                    -> (pair str str)
+  (if (fx>= b 1088)
+    (cons (strbuf-to-str idx) (strbuf-to-str leaves))
+    (let* ((lo (if (fx< b 1024) (fxshl b 6) (fx+ 126976 (fxshl (fx- b 1024) 6))))
+           (key (direct-key arr n lo (fx+ lo 64) (strbuf-new 64))) (hit (get seen key)))
+      (if (null hit)
+        (direct-blocks arr n (fx+ b 1) (put seen key count) (fx+ count 1) (push-pair idx count) (strbuf-push-str! leaves key))
+        (direct-blocks arr n (fx+ b 1) seen count (push-pair idx hit) leaves)))))
+
+;; Rewrites a table of two-digit values as push-pair characters.
+(def- pairs-of ((tb str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len tb)) (strbuf-to-str sb) (pairs-of tb (fx+ i 2) (push-pair sb (read-b91 tb i 2 0)))))
+
+;; The supplementary classes from U+10000, with U+1F000..U+1FFFF, which i3 covers, set to the class before it.
+(def- supp-classes ((arr i64-vec) (cp i64) (out !i64-vec)) -> i64-vec
+  (if (fx>= cp (ncp))
+    out
+    (supp-classes arr (fx+ cp 1)
+                  (i64-vec-set out (fx- cp 65536)
+                               (i64-vec-ref arr (if (and (fx>= cp 126976) (fx< cp 131072)) 126975 cp))))))
+
+;; Builds the direct tables of the classes arr of n classes.
+(def- build-direct ((arr i64-vec) (n i64)) -> Direct
+  (let* ((bl (direct-blocks arr n 0 (map) 0 (strbuf-new 2176) (strbuf-new 16384)))
+         (supp (supp-classes arr 65536 (i64-vec-make (fx- (ncp) 65536) 0)))
+         (d1 (dedup supp 0 (i64-vec-len supp) 16 1))
+         (d2 (dedup (dedup-idx d1) 0 (i64-vec-len (dedup-idx d1)) 16 2))
+         (d3 (dedup (dedup-idx d2) 0 (i64-vec-len (dedup-idx d2)) 16 1)))
+    (make-direct (direct-two arr n 0 (strbuf-new 2048)) (car bl) (cdr bl)
+                 (enc-vec (dedup-idx d3) 0 (i64-vec-len (dedup-idx d3)) 1) (dedup-table d3)
+                 (pairs-of (dedup-table d2) 0 (strbuf-new 4096)) (dedup-table d1))))
+
+;; Block number at entry i of a table of push-pair characters.
+(def- pair-at ((tb str) (i i64)) -> i64
+  (fx+ (fx- (byte tb (fx* 2 i)) 35) (fx* 32 (fx- (byte tb (fx+ (fx* 2 i) 1)) 35))))
+
+;; Looks cp up exactly as the emitted function does (from U+0080).
+(def- direct-get ((d Direct) (cp i64)) -> i64
+  (cond
+    ((fx< cp 2048) (byte (direct-t2 d) (fxor (fxshl (fxand cp 63) 5) (fxshr cp 6))))
+    ((or (fx< cp 65536) (fx= (fxshr cp 12) 31))
+     (byte (direct-l3 d) (fx+ (fxshl (pair-at (direct-i3 d) (if (fx< cp 65536) (fxshr cp 6) (fx- (fxshr cp 6) 960))) 6) (fxand cp 63))))
+    (t (let* ((c (fxshr (fx- cp 65536) 4))
+              (r (b91-digit (byte (direct-top d) (fxshr c 8))))
+              (m (b91-digit (byte (direct-row d) (fxor (fxshl r 4) (fxand (fxshr c 4) 15))))))
+         (byte (direct-leaf d) (fx+ (fxshl (pair-at (direct-mid d) (fxor (fxshl m 4) (fxand c 15))) 4) (fxand cp 15)))))))
+
+;; Raises unless d gives the class of every code point from cp (the ill-formed code for surrogates).
+(def- direct-verify ((d Direct) (arr i64-vec) (n i64) (cp i64)) -> bool
+  (cond
+    ((fx>= cp (ncp)) t)
+    ((fx= (direct-get d cp) (if (fx< cp 2048) (b91-code (i64-vec-ref arr cp)) (direct-code arr n cp))) (direct-verify d arr n (fx+ cp 1)))
+    (t (error "gen-unicode-tables: direct table mismatch at" cp))))
+
+;; A docblocked public (pub) or private string definition and a blank line.
+(def- table-def ((pub bool) (nm str) (doc str) (text str)) -> (list str)
+  (append (if pub (pub-lit-def nm doc text) (lit-def nm doc text)) (list "")))
+
+;; Source lines of the direct tables of the segmentation classes arr (n of them), the macros seg-w2, seg-w3 and seg-w4
+;; that read the code of the sequence in the low bytes of a word, and the function seg-code from a code point.
+(def- direct-defs ((arr i64-vec) (n i64)) -> (list str)
+  (let* ((d (build-direct arr n)) (ok (direct-verify d arr n 128)) (bad (num (b91-code n))))
+    (concat-lines
+      (list
+        (table-def t "seg-t2" (cat "Codes of the segmentation class (35 + k, or 36 + k from 57 on; " bad " for ill-formed text) "
+                                   "of two-byte sequences, at (c & 63) << 5 | b & 31 for lead b and continuation c.")
+                   (if ok (direct-t2 d) ""))
+        (table-def t "seg-i3" (cat "Leaf block of seg-l3 for each 64 code points of the BMP and U+1F000..U+1FFFF, two characters "
+                                   "each (see blk).")
+                   (direct-i3 d))
+        (table-def t "seg-l3" "Leaf blocks of 64 class codes." (direct-l3 d))
+        (table-def nil "seg4-top" "Supplementary index: a block of seg4-row per 4096 code points from U+10000, one digit each."
+                   (direct-top d))
+        (table-def nil "seg4-row" "Blocks of 16 one-digit block numbers of seg4-mid." (direct-row d))
+        (table-def nil "seg4-mid" "Blocks of 16 block numbers of seg4-leaf, two characters each (see blk)." (direct-mid d))
+        (table-def nil "seg4-leaf" "Leaf blocks of 16 class codes." (direct-leaf d))
+        (direct-readers)
+        (doc-lines (cat "Code of the segmentation class of code point cp (" bad " for a surrogate)."))
+        (list "  (def seg-code ((cp i64)) -> i64"
+              "    (cond"
+              "      ((fx< cp 128) (byte (seg-ascii) cp))"
+              "      ((fx< cp 2048) (byte (seg-t2) (fxor (fxshl (fxand cp 63) 5) (fxshr cp 6))))"
+              "      ((or (fx< cp 65536) (fx= (fxshr cp 12) 31))"
+              "       (byte (seg-l3) (fx+ (blk (bytes-u16-at (seg-i3) (fxshl (if (fx< cp 65536) (fxshr cp 6) (fx- (fxshr cp 6) 960)) 1))) (fxand cp 63))))"
+              "      (t (let* ((c (fxshr (fx- cp 65536) 4))"
+              "                (r (d1 (seg4-top) (fxshr c 8)))"
+              "                (m (d1 (seg4-row) (fxor (fxshl r 4) (fxand (fxshr c 4) 15))))"
+              "                (u (bytes-u16-at (seg4-mid) (fxshl (fxor (fxshl m 4) (fxand c 15)) 1))))"
+              "           (byte (seg4-leaf) (fx+ (fxshr (blk u) 2) (fxand cp 15)))))))"
+              "")))))
+
+;; The macros blk, seg-w2, seg-w3 and seg-w4 of direct-defs.
+(def- direct-readers () -> (list str)
+  (list "  ;; Offset of the 64-entry block named by the two characters read as the 16-bit word u: 35 + its low 5 bits, then"
+        "  ;; 35 + the rest."
+        "  (defmacro blk (u)"
+        "    `(let ((u# ,u)) (fx- (fx+ (fxshl (fxand u# 255) 6) (fxshl (fxshr u# 8) 11)) 73920)))"
+        ""
+        "  ;; Class code of the two-byte sequence in the low bytes of word w (110xxxxx 10xxxxxx; ill-formed if overlong)."
+        "  (defmacro seg-w2 (w)"
+        "    `(let ((w# ,w)) (byte (seg-t2) (fxor (fxand (fxshr w# 3) 2016) (fxand w# 31)))))"
+        ""
+        "  ;; Class code of the three-byte sequence in the low bytes of word w (1110xxxx 10xxxxxx 10xxxxxx; ill-formed if"
+        "  ;; overlong or a surrogate)."
+        "  (defmacro seg-w3 (w)"
+        "    `(let ((w# ,w))"
+        "       (byte (seg-l3) (fx+ (blk (bytes-u16-at (seg-i3) (fxor (fxshl (fxand w# 15) 7) (fxand (fxshr w# 7) 126))))"
+        "                             (fxand (fxshr w# 16) 63)))))"
+        ""
+        "  ;; Class code of the four-byte sequence F0 9F 10xxxxxx 10xxxxxx (U+1F000..U+1FFFF) in the low bytes of word w."
+        "  (defmacro seg-w4 (w)"
+        "    `(let ((w# ,w))"
+        "       (byte (seg-l3) (fx+ (blk (bytes-u16-at (seg-i3) (fx+ 2048 (fxand (fxshr w# 15) 126))))"
+        "                             (fxand (fxshr w# 24) 63)))))"
+        ""))
+
+;; ---------------------------------------------------------------------------
 ;; Normalization data (UAX #15)
 ;; ---------------------------------------------------------------------------
 
@@ -814,12 +963,11 @@
                (flag-array (data-rows (get m "emoji/emoji-data.txt")) "Extended_Pictographic")
                (prop-array (data-rows (get m "DerivedCoreProperties.txt")) "InCB" (incb-names))))
 
-;; Quick bits of cp: 1 plain for graphemes, 2 plain for words, 4 Sentence_Break OLetter.
-(def- seg-bits ((sp Sprops) (cp i64)) -> i64
-  (let ((ep (i64-vec-ref (sprops-ep sp) cp)))
-    (fxor (fxor (if (and (fx= (i64-vec-ref (sprops-gcb sp) cp) 0) (fx= ep 0) (fx= (i64-vec-ref (sprops-incb sp) cp) 0)) 1 0)
-                (if (and (fx= (i64-vec-ref (sprops-wb sp) cp) 0) (fx= ep 0)) 2 0))
-          (if (fx= (i64-vec-ref (sprops-sb sp) cp) 9) 4 0))))
+;; True for an ordinary scalar in grapheme clusters: Grapheme_Cluster_Break Other, not Extended_Pictographic and
+;; Indic_Conjunct_Break None.
+(def- seg-plain? ((sp Sprops) (cp i64)) -> bool
+  (and (fx= (i64-vec-ref (sprops-gcb sp) cp) 0) (fx= (i64-vec-ref (sprops-ep sp) cp) 0)
+       (fx= (i64-vec-ref (sprops-incb sp) cp) 0)))
 
 ;; Combined segmentation key of cp: gcb + 16 * (wb + 32 * (sb + 16 * (extpict + 2 * incb))).
 (def- skey ((sp Sprops) (cp i64)) -> i64
@@ -831,7 +979,7 @@
 ;; Per-code-point class array of a combined key function, with the key of each class in order of first use.
 (struct Classes (arr i64-vec) (keys (list i64)))
 
-;; Numbers the distinct segmentation keys in code point order.
+;; Numbers the distinct segmentation keys in code point order, starting from the numbers in seen.
 (def- sclass-loop ((sp Sprops) (cp i64) (arr !i64-vec) (seen (map i64 i64)) (keys (list i64)) (k i64)) -> Classes
   (if (fx>= cp (ncp))
     (make-classes arr (reverse keys))
@@ -839,6 +987,24 @@
       (if (null hit)
         (sclass-loop sp (fx+ cp 1) (i64-vec-set arr cp k) (put seen key k) (cons key keys) (fx+ k 1))
         (sclass-loop sp (fx+ cp 1) (i64-vec-set arr cp hit) seen keys k)))))
+
+;; The keys of ordinary scalars (want 1: gcb, extpict and incb all 0; see skey) or of the others (0), in order.
+(def- plain-keys ((keys (list i64)) (want i64) (acc (list i64))) -> (list i64)
+  (if (null keys)
+    (reverse acc)
+    (let ((plain (if (and (fx= (fxmod (car keys) 16) 0) (fx= (fx/ (car keys) 8192) 0)) 1 0)))
+      (plain-keys (cdr keys) want (if (fx= plain want) (cons (car keys) acc) acc)))))
+
+;; Maps each key to its position in keys, from k.
+(def- key-numbers ((keys (list i64)) (k i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (null keys) m (key-numbers (cdr keys) (fx+ k 1) (put m (car keys) k))))
+
+;; The segmentation classes with those of ordinary scalars first, so that one comparison finds them.
+(def- seg-classes ((sp Sprops)) -> Classes
+  (let* ((sc (sclass-loop sp 0 (i64-vec-make (ncp) 0) (map) nil 0))
+         (keys (append (plain-keys (classes-keys sc) 1 nil) (plain-keys (classes-keys sc) 0 nil)))
+         (again (sclass-loop sp 0 (i64-vec-make (ncp) 0) (key-numbers keys 0 (map)) nil (length keys))))
+    (make-classes (classes-arr again) keys)))
 
 ;; Field of every segmentation key: (key / div) mod modulus.
 (def- key-field ((keys (list i64)) (div i64) (modulus i64) (acc (list i64))) -> (list i64)
@@ -1334,50 +1500,112 @@
         "  (def special-cp-at ((start i64) (i i64)) -> i64"
         "    (d3 (special-data) (fx+ start (fx* 3 i))))"))
 
-;; Packs the OLetter property of four consecutive two-byte scalars into a digit.
-(def- sb-two-byte-bits ((sb i64-vec) (cp i64) (out !strbuf)) -> str
-  (if (fx>= cp 2048)
-    (strbuf-to-str out)
-    (let ((digit (fxor (fxor (if (fx= (i64-vec-ref sb cp) 9) 1 0) (if (fx= (i64-vec-ref sb (fx+ cp 1)) 9) 2 0))
-                       (fxor (if (fx= (i64-vec-ref sb (fx+ cp 2)) 9) 4 0) (if (fx= (i64-vec-ref sb (fx+ cp 3)) 9) 8 0)))))
-      (sb-two-byte-bits sb (fx+ cp 4) (push-b91 out digit 1)))))
+;; Entries of a table indexed by class code - 35: the values vals of the classes, with fill for the code 92 that no
+;; class has and for the ill-formed code after the last class.
+(def- by-code ((vals (list i64)) (k i64) (fill i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((null vals) (reverse (cons fill acc)))
+    ((fx= k 57) (by-code vals (fx+ k 1) fill (cons fill acc)))
+    (t (by-code (cdr vals) (fx+ k 1) fill (cons (car vals) acc)))))
+
+;; Transition table column of a segmentation key for graphemes: the Grapheme_Cluster_Break value, or 14
+;; Extended_Pictographic, 15 InCB Consonant, 16 Extend with InCB Extend and 17 InCB Linker.
+(def- gcol-of ((key i64)) -> i64
+  (let ((g (fxmod key 16)) (x (fx/ key 8192)))
+    (cond
+      ((or (and (fx= x 0) (not (fx= g 5))) (and (fx= x 4) (fx= g 5))) g)
+      ((and (fx= x 1) (fx= g 0)) 14)
+      ((and (fx= x 2) (fx= g 0)) 15)
+      ((and (fx= x 4) (fx= g 4)) 16)
+      ((and (fx= x 6) (fx= g 4)) 17)
+      (t (error "gen-unicode-tables: unexpected grapheme key" g x)))))
+
+;; Column of a segmentation key for words: the Word_Break value, or 19 and 20 for Extended_Pictographic scalars that
+;; are Other and ALetter.
+(def- wcol-of ((key i64)) -> i64
+  (let ((w (fxmod (fx/ key 16) 32)) (ep (fxmod (fx/ key 8192) 2)))
+    (cond ((fx= ep 0) w) ((fx= w 0) 19) ((fx= w 10) 20) (t (error "gen-unicode-tables: unexpected word key" w)))))
+
+;; Column of a segmentation key for sentences: the Sentence_Break value.
+(def- scol-of ((key i64)) -> i64
+  (fxmod (fx/ key 512) 16))
+
+;; The definition of a column map, one digit per class code - 35, with column bad for ill-formed text.
+(def- col-defs ((nm str) (doc str) (keys (list i64)) (col-of (fn (i64) i64)) (bad i64)) -> (list str)
+  (append (pub-lit-def nm doc (enc-list (by-code (key-cols col-of keys nil) 0 bad nil) 1)) (list "")))
+
+;; Applies f to every key.
+(def- key-cols ((f (fn (i64) i64)) (keys (list i64)) (acc (list i64))) -> (list i64)
+  (if (null keys) (reverse acc) (key-cols f (cdr keys) (cons (funcall f (car keys)) acc))))
+
+;; The exported readers of a segmentation class: bad is the ill-formed code and cs the one of the surrogates.
+(def- class-accessors ((bad str) (cs str)) -> (list str)
+  (append (doc-lines "Segmentation class of cp, as its code; see seg-gcb, seg-wb, seg-sb and seg-x.")
+    (append
+      (list "  (def seg-class ((cp i64)) -> i64"
+            (cat "    (let ((c (seg-code cp))) (if (fx= c " bad ") " cs " c)))")
+            "")
+      (append
+        (doc-lines (cat "Grapheme_Cluster_Break of class k, in the order " (string-join (gcb-names) " ") "."))
+        (append
+          (list "  (def seg-gcb ((k i64)) -> i64"
+                "    (let ((c (fx- (byte (seg-gcol) (fx- k 35)) 35))) (cond ((fx< c 14) c) ((fx< c 16) 0) (t 4))))"
+                "")
+          (append
+            (doc-lines (cat "Word_Break of class k, in the order " (string-join (wb-names) " ") "."))
+            (append
+              (list "  (def seg-wb ((k i64)) -> i64"
+                    "    (let ((c (fx- (byte (seg-wcol) (fx- k 35)) 35))) (cond ((fx< c 19) c) ((fx= c 19) 0) (t 10))))"
+                    "")
+              (append
+                (doc-lines (cat "Sentence_Break of class k, in the order " (string-join (sb-names) " ") "."))
+                (list "  (def seg-sb ((k i64)) -> i64"
+                      "    (fx- (byte (seg-scol) (fx- k 35)) 35))"
+                      ""
+                      "  ;; Extended_Pictographic (bit 0) + 2 * Indic_Conjunct_Break (None Consonant Extend Linker) of class k."
+                      "  (def seg-x ((k i64)) -> i64"
+                      "    (case (fx- (byte (seg-gcol) (fx- k 35)) 35)"
+                      "      (14 1)"
+                      "      (15 2)"
+                      "      (5 4)"
+                      "      (16 4)"
+                      "      (17 6)"
+                      "      (else 0)))"
+                      "")))))))))
 
 ;; Source of lib/unicode_mods/unicode_data_seg.aln.
 (def- emit-seg ((sp Sprops)) -> str
-  (let* ((sc (sclass-loop sp 0 (i64-vec-make (ncp) 0) (map) nil 0))
-         (keys (classes-keys sc)))
+  (let* ((sc (seg-classes sp)) (keys (classes-keys sc)) (n (length keys)))
     (render-module
       (concat-lines
         (list
           (header "lib/unicode_mods/unicode_data_seg.aln"
                   "Internal to unicode: UAX #29 Grapheme_Cluster_Break, Word_Break and Sentence_Break classes.")
           (list "(module unicode_data_seg"
-                "  (export seg-class seg-gcb seg-wb seg-sb seg-x seg-qbits seg-qbits-idx seg-qbits-leaf g-plain-w2 g-plain-w3 g-plain-w4"
-                "          g-plain-t2 g-plain-i3 g-plain-l3 seg-ascii sb-two-byte)"
+                "  (export seg-class seg-gcb seg-wb seg-sb seg-x seg-ascii seg-t2 seg-i3 seg-l3 seg-w2 seg-w3 seg-w4 seg-code seg-bad"
+                "          seg-plain? seg-gcol seg-wcol seg-scol g-plain-w4)"
                 "")
           (reader-defs)
-          (trie-defs "seg-class" (cat "Segmentation class of cp (" (num (length keys)) " classes).")
-                     (build-trie (classes-arr sc)))
-          (pub-lit-def "seg-ascii" "Segmentation class of each ASCII code point, one digit each."
-                       (enc-vec (classes-arr sc) 0 128 1))
+          (pub-lit-def "seg-ascii" "Class code of each ASCII code point." (enc-vec (classes-arr sc) 0 128 1))
           (list "")
-          (pub-lit-def "sb-two-byte" "Sentence_Break=OLetter for two-byte scalars, four bits per digit starting at U+0080."
-                       (sb-two-byte-bits (sprops-sb sp) 128 (strbuf-new 480)))
-          (list "")
-          (bitset-defs "g-plain" "Grapheme_Cluster_Break Other, not Extended_Pictographic and Indic_Conjunct_Break None"
-                       (lambda ((cp i64)) -> bool (fx= (fxand (seg-bits sp cp) 1) 1)))
-          (qbits-defs "seg-qbits" (cat "Quick bits of the BMP scalar cp: 1 Grapheme_Cluster_Break Other, not "
-                                       "Extended_Pictographic and Indic_Conjunct_Break None; 2 Word_Break Other and not "
-                                       "Extended_Pictographic; 4 Sentence_Break OLetter.")
-                      (lambda ((cp i64)) -> i64 (seg-bits sp cp)) 7)
-          (table-defs "seg-gcb" (cat "Grapheme_Cluster_Break of class k, in the order " (string-join (gcb-names) " ")
-                                     ".") (key-field keys 1 16 nil) 1)
-          (table-defs "seg-wb" (cat "Word_Break of class k, in the order " (string-join (wb-names) " ") ".")
-                      (key-field keys 16 32 nil) 1)
-          (table-defs "seg-sb" (cat "Sentence_Break of class k, in the order " (string-join (sb-names) " ") ".")
-                      (key-field keys 512 16 nil) 1)
-          (table-defs "seg-x" "Extended_Pictographic (bit 0) + 2 * Indic_Conjunct_Break (None Consonant Extend Linker)."
-                      (key-field keys 8192 8 nil) 1))))))
+          (direct-defs (classes-arr sc) n)
+          (list "  ;; The class code of ill-formed text."
+                (cat "  (defmacro seg-bad () " (num (b91-code n)) ")")
+                ""
+                "  ;; True for the class codes of ordinary scalars: Grapheme_Cluster_Break Other, not Extended_Pictographic and"
+                "  ;; Indic_Conjunct_Break None."
+                "  (defmacro seg-plain? (c)"
+                (cat "    `(fx< ,c " (num (b91-code (length (plain-keys keys 1 nil)))) "))")
+                "")
+          (col-defs "seg-gcol" (cat "Grapheme table column of class code - 35: " (string-join (gcb-names) " ")
+                                    " ExtPict Consonant InCB-Extend Linker (ill-formed: CR).") keys gcol-of 1)
+          (col-defs "seg-wcol" (cat "Word table column of class code - 35: " (string-join (wb-names) " ")
+                                    " ExtPict ExtPict-ALetter (ill-formed: Other).") keys wcol-of 0)
+          (col-defs "seg-scol" (cat "Sentence table column of class code - 35: " (string-join (sb-names) " ")
+                                    " (ill-formed: STerm).") keys scol-of 13)
+          (class-accessors (num (b91-code n)) (num (b91-code (i64-vec-ref (classes-arr sc) 55296))))
+          (bitset-w4-macro "g-plain" "Grapheme_Cluster_Break Other, not Extended_Pictographic and Indic_Conjunct_Break None"
+                           (bitset-mask4 (lambda ((cp i64)) -> bool (seg-plain? sp cp)) 16 0)))))))
 
 ;; Source of lib/unicode_mods/unicode_data_prop.aln.
 (def- emit-prop ((pp Pprops)) -> str
@@ -1390,7 +1618,7 @@
                   "Internal to unicode: General_Category, Script, East_Asian_Width, widths and flag properties.")
           (list "(module unicode_data_prop"
                 "  (export gc-of gc-abbrev gc-long-name script-of script-code script-long-name misc-of misc-eaw"
-                "          misc-width misc-flags eaw-abbrev)"
+                "          misc-width width-two-byte misc-flags eaw-abbrev)"
                 "")
           (reader-defs)
           (trie-defs "gc-of" "General_Category index of cp (see gc-abbrev)." (build-trie (pprops-gc pp)))
@@ -1405,9 +1633,20 @@
           (table-defs "misc-eaw" "East_Asian_Width index of class k (see eaw-abbrev)." (key-field keys 1 8 nil) 1)
           (table-defs "misc-width" "Terminal width class of class k: 0 zero, 1 narrow, 2 wide, 3 ambiguous."
                       (key-field keys 8 4 nil) 1)
+          (pub-lit-def "width-two-byte" (cat "misc-width of the two-byte scalars from U+0080, two per digit: the even one in "
+                                             "the low two bits.")
+                       (width-pairs (pprops-misc pp) 128 (strbuf-new 960)))
+          (list "")
           (table-defs "misc-flags" "Flags of class k: 1 Default_Ignorable_Code_Point, 2 Emoji."
                       (key-field keys 32 4 nil) 1)
           (name-defs "eaw-abbrev" "East_Asian_Width alias of index k." (eaw-names)))))))
+
+;; The width classes (bits 0..1 of misc) of the scalars cp..U+07FF, two per digit.
+(def- width-pairs ((misc i64-vec) (cp i64) (sb !strbuf)) -> str
+  (if (fx>= cp 2048)
+    (strbuf-to-str sb)
+    (width-pairs misc (fx+ cp 2)
+                 (push-b91 sb (fxor (fxand (i64-vec-ref misc cp) 3) (fxshl (fxand (i64-vec-ref misc (fx+ cp 1)) 3) 2)) 1))))
 
 ;; Numbers the distinct (East_Asian_Width, width, flags) keys in code point order: eaw + 8 * misc.
 (def- misc-classes ((misc i64-vec) (eaw i64-vec) (cp i64) (arr !i64-vec) (seen (map i64 i64)) (keys (list i64)) (k i64))
@@ -1787,6 +2026,11 @@
              (if (fx= bits 6) "(fxand (fxshr w# 16) 63)" "(fxor (fxand (fxshr w# 2) 64) (fxand (fxshr w# 16) 63))")
              ")) 36))))))")
         "")
+    (bitset-w4-macro nm doc m4)))
+
+;; Source lines of the exported macro nm-w4 (region mask m4).
+(def- bitset-w4-macro ((nm str) (doc str) (m4 i64)) -> (list str)
+  (append
     (doc-lines (cat "True when " doc " holds for every code point of the 4096-code-point region of the four-byte "
                     "sequence in the low bytes of word w (planes 1 and 2 only; the caller checked the bit pattern, "
                     "and an overlong or out-of-range lead gives false)."))

@@ -238,6 +238,15 @@
          (equal (uc/nfkd invalid) (res/Err "unicode: invalid UTF-8 at byte 67108863"))
          (equal (uc/nfkc invalid) (res/Err "unicode: invalid UTF-8 at byte 67108863")))))
 
+;; An output of exactly 64 MiB is returned and one byte more is refused, for a last scalar that op maps to size bytes.
+(def- cap-edge? ((op i64) (tail i64) (size i64)) -> bool
+  (let ((x (rep "x" (fx- 67108864 size))) (y (u (list tail))))
+    (and (fx= (run-op (cat x y) op) 67108864) (fx= (run-op (cat x "x" y) op) -1))))
+
+;; The cap edges of the special case mappings, for U+0390 (six bytes in upper case and folded).
+(def- cap-edges? () -> bool
+  (and (cap-edge? 6 912 6) (cap-edge? 4 912 6)))
+
 ;; Runs the throughput and hostile-input gates.
 (def main () -> str !io
   (let* ((m (mixed))
@@ -245,4 +254,4 @@
          (a (rep "The quick brown fox jumps over the lazy dog. " 23302))
          (fast (throughput? m d a))
          (safe (hostile?)))
-    (if (and fast safe (nfkd-limit-error-order?) (compat-room-ok?)) "UNICODE_SCALE_OK" "FAIL unicode scale or hostile-input gate")))
+    (if (and fast safe (nfkd-limit-error-order?) (compat-room-ok?) (cap-edges?)) "UNICODE_SCALE_OK" "FAIL unicode scale or hostile-input gate")))

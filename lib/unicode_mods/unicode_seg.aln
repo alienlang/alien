@@ -1,113 +1,110 @@
 ;;; lib/unicode_seg.aln -- Internal to unicode: UAX #29 grapheme cluster, word and sentence boundaries
 ;;;
-;;; Pure (`--caps none --strict-types`). Each segmenter is one pass with a small state. Printable ASCII, Hangul
-;;; syllables and BMP code points of a quick block (a whole 32-code-point block with no special break behavior) are
-;;; decided inline; anything else takes one trie lookup. Lookahead (WB6, WB7b, WB12, SB8) skips only what its rule
-;;; allows, and the SB8 scan is memoized, so long runs of spaces, closing punctuation or extending marks stay linear.
-;;; Ill-formed UTF-8 yields -1 (or Err from the list builders).
+;;; Pure (`--caps none --strict-types`). A scalar is classified straight from its UTF-8 bytes with one or two table
+;;; loads (unicode_data_seg), and each segmenter is a small automaton over a transition table. Rules that need
+;;; lookahead (WB6, WB7b, WB12, SB8) keep the undecided boundary aside until the text settles it, so every byte is read
+;;; once and long runs of spaces, closing punctuation or extending marks stay linear. Runs that cannot change the
+;;; answer (ASCII, letters, CJK) are skipped a word at a time. Ill-formed UTF-8 yields -1 (or Err from the lists).
 
 (module unicode_seg
-  (export grapheme-next grapheme-count grapheme-bounds word-bounds sentence-bounds seg-at grapheme-start grapheme-step)
+  (export grapheme-next grapheme-count grapheme-bounds word-bounds sentence-bounds seg-at grapheme-start grapheme-step
+          grapheme-cuts word-cuts sentence-cuts grapheme-code-step grapheme-other grapheme-prepend?)
   (import result :as res)
   (import unicode_utf8 :as u)
   (import unicode_data_seg :as sd)
 
-  ;; Segmentation class of the scalar cp (the ASCII table first).
+  ;; Segmentation class of the scalar cp.
   (def seg-at ((cp i64)) -> i64
-    (if (fx< cp 128)
-      (let ((c (byte (sd/seg-ascii) cp))) (fx- (fx- c 35) (fxshr (fx+ c 35) 7)))
-      (sd/seg-class cp)))
+    (sd/seg-class cp))
 
   ;; The error for ill-formed UTF-8 at byte i.
   (def- bad ((i i64)) -> (res/Result (list i64) str)
     (res/Err (cat "unicode: invalid UTF-8 at byte " (str i))))
 
-  ;; Decodes the scalar at byte i < n inline for 1-, 2-, 3- and common 4-byte (0xF0 0x90..0xBF) UTF-8: cp*8 + len, or -1.
-  (defmacro dec-lead (s i n b)
-    `(let ((b# ,b))
-       (cond
-         ((fx< b# 128) (fxor (fxshl b# 3) 1))
-         ((and (fx>= b# 194) (fx< b# 224) (fx< (fx+ ,i 1) ,n))
-          (let ((c# (byte ,s (fx+ ,i 1))))
-            (if (fx= (fxand c# 192) 128) (fxor (fxshl (u/cp2 b# c#) 3) 2) -1)))
-         ((and (fx>= b# 224) (fx< b# 240) (fx< (fx+ ,i 2) ,n))
-          (let ((c1# (byte ,s (fx+ ,i 1))) (c2# (byte ,s (fx+ ,i 2))))
-            (if (and (fx= (fxand c2# 192) 128) (u/ok3 b# c1#)) (fxor (fxshl (u/cp3 b# c1# c2#) 3) 3) -1)))
-         ((and (fx= b# 240) (fx<= (fx+ ,i 4) ,n))
-          (let* ((w# (bytes-u32-at ,s ,i)) (c1# (fxand (fxshr w# 8) 255)))
-            (if (and (fx>= c1# 144) (fx<= c1# 191) (fx= (fxand w# 3233808384) 2155872256))
-              (fxor (fxshl (fxor (fxshl (fxand c1# 63) 12)
-                                 (fxor (fxshl (fxand (fxshr w# 16) 63) 6) (fxand (fxshr w# 24) 63))) 3) 4)
-              -1)))
-         (t (u/dec ,s ,i ,n)))))
+  ;; Puts a list of boundaries that starts with the last one in order.
+  (def- ascending ((r (res/Result (list i64) str))) -> (res/Result (list i64) str)
+    (match r ((res/Ok bs) (res/Ok (reverse bs))) (_ r)))
 
-  ;; Loads the UTF-8 lead byte when the caller does not already have it.
-  (defmacro dec-at (s i n)
-    `(dec-lead ,s ,i ,n (byte ,s ,i)))
+  ;; The least class code * 8 + byte length of ill-formed text; larger than that of any scalar.
+  (defmacro code-bad ()
+    `(fxshl (sd/seg-bad) 3))
+
+  ;; Class code * 8 + byte length of a four-byte sequence, of one of the last three bytes, or of ill-formed text
+  ;; (code-bad).
+  (def- code-slow ((s str) (i i64) (n i64)) -> i64
+    (let ((d (u/dec s i n)))
+      (if (fx< d 0) (code-bad) (fxor (fxshl (sd/seg-code (fxshr d 3)) 3) (fxand d 7)))))
+
+  ;; Runs body with k bound to the class code (seg-bad: ill-formed) and j to the end of the scalar at byte i < n. Each
+  ;; length has its own copy of body, so the next load never waits for this one.
+  (defmacro with-code (s i n k j body)
+    `(let ((b# (byte ,s ,i)))
+       (if (fx< b# 128)
+         (let ((,k (byte (sd/seg-ascii) b#)) (,j (fx+ ,i 1))) ,body)
+         (let ((w# (if (fx<= (fx+ ,i 4) ,n) (bytes-u32-at ,s ,i) 0)))
+           (cond
+             ((u/w2? w#) (let ((,k (sd/seg-w2 w#)) (,j (fx+ ,i 2))) ,body))
+             ((u/w3? w#) (let ((,k (sd/seg-w3 w#)) (,j (fx+ ,i 3))) ,body))
+             ((fx>= b# 240)
+              (let ((,k (if (fx= (fxand w# 3233873919) 2155913200) (sd/seg-w4 w#) (fxshr (code-slow ,s ,i ,n) 3))) (,j (fx+ ,i 4)))
+                ,body))
+             (t (let* ((d# (code-slow ,s ,i ,n)) (,k (fxshr d# 3)) (,j (fx+ ,i (fxand d# 7)))) ,body)))))))
+
+  ;; Pads the rows of a transition table to 32 columns and joins them (a helper of the macro dfa).
+  (def- dfa-pad ((rows any) (acc str)) -> str
+    (if (null rows)
+      acc
+      (dfa-pad (cdr rows) (cat acc (car rows) (sub "################################" 0 (fxand (fx- 0 (len (car rows))) 31))))))
+
+  ;; One string literal holding a transition table: a row per state, a column per break class. An entry is the next
+  ;; state plus 32 (no boundary before this scalar), 64 (boundary) or 96 (see w-dfa and s-dfa).
+  (defmacro dfa (&rest rows)
+    (dfa-pad rows ""))
+
+  ;; Entry of table tb for state st and the class code k, through the column map cm.
+  (defmacro next-of (tb cm st k)
+    `(byte ,tb (fx- (fx+ (fxshl ,st 5) (byte ,cm (fx- ,k 35))) 35)))
 
   ;; ---------------------------------------------------------------------------
   ;; Grapheme clusters (GB3..GB999)
   ;; ---------------------------------------------------------------------------
-  ;; Break classes (unicode_data_seg order): 0 Other, 1 CR, 2 LF, 3 Control, 4 Extend, 5 ZWJ,
-  ;; 6 Regional_Indicator, 7 Prepend, 8 SpacingMark, 9 L, 10 V, 11 T, 12 LV, 13 LVT. A state packs the previous
-  ;; class (15 at the start) in bits 0..3, the GB11 emoji state in 4..5 (1 after ExtPict Extend*, 2 right after its
-  ;; ZWJ), the GB9c conjunct state in 6..7 (1 after Consonant [Extend Linker]*, 2 once a Linker followed) and the
-  ;; parity of the regional indicators just before in bit 8.
 
-  ;; The state at the start of the text.
-  (def- g-start () -> i64 15)
-
-  ;; GB6..GB8: no break between Hangul jamo p and c.
-  (def- hangul-joins ((p i64) (c i64)) -> bool
-    (or (and (fx= p 9) (or (fx= c 9) (fx= c 10) (fx= c 12) (fx= c 13)))
-        (and (or (fx= p 12) (fx= p 10)) (or (fx= c 10) (fx= c 11)))
-        (and (or (fx= p 13) (fx= p 11)) (fx= c 11))))
-
-  ;; g-breaks? and g-next fused in one call (fetches seg-gcb and seg-x once instead of twice): next-st | (brk<<9).
-  (def- g-step ((st i64) (k i64)) -> i64
-    (let* ((p (fxand st 15))
-           (c (sd/seg-gcb k))
-           (x (sd/seg-x k))
-           (emo (fxand (fxshr st 4) 3))
-           (conj (fxand (fxshr st 6) 3))
-           (incb (fxshr x 1))
-           (brk (cond
-                  ((fx= p 15) t)
-                  ((and (fx= p 1) (fx= c 2)) nil)
-                  ((or (fx= p 1) (fx= p 2) (fx= p 3)) t)
-                  ((or (fx= c 1) (fx= c 2) (fx= c 3)) t)
-                  ((hangul-joins p c) nil)
-                  ((or (fx= c 4) (fx= c 5) (fx= c 8) (fx= p 7)) nil)
-                  ((and (fx= conj 2) (fx= incb 1)) nil)
-                  ((and (fx= emo 2) (fx= p 5) (fx= (fxand x 1) 1)) nil)
-                  ((and (fx= p 6) (fx= c 6)) (fx= (fxand st 256) 0))
-                  (t t)))
-           (emo2 (cond ((fx= (fxand x 1) 1) 1) ((and (fx= emo 1) (fx= c 4)) 1) ((and (fx= emo 1) (fx= c 5)) 2) (t 0)))
-           (conj2 (cond ((fx= incb 1) 1) ((and (fx> conj 0) (fx= incb 3)) 2) ((and (fx> conj 0) (fx= incb 2)) conj) (t 0)))
-           (ri (if (and (fx= c 6) (fx= (fxand st 256) 0)) 256 0)))
-      (fxor (fxor (fxor c (fxshl emo2 4)) (fxor (fxshl conj2 6) ri)) (if brk 512 0))))
+  ;; Transitions after the text named at each row, by column of seg-gcol: Other, CR, LF, Control, Extend, ZWJ,
+  ;; Regional_Indicator, Prepend, SpacingMark, L, V, T, LV, LVT, ExtPict, InCB Consonant, InCB Extend, Linker.
+  (def- g-dfa () -> str
+    (dfa
+      "AB@@AAEFAGHIHIDCAA"  ; 0 Start, LF or Control
+      "AB@@!!EF!GHIHIDC!!"  ; 1 Other
+      "AB @AAEFAGHIHIDCAA"  ; 2 CR
+      "AB@@!#EF!GHIHIDC#+"  ; 3 InCB Consonant [Extend]*
+      "AB@@$*EF!GHIHIDC$$"  ; 4 ExtPict Extend*
+      "AB@@!!!F!GHIHIDC!!"  ; 5 one Regional_Indicator
+      "!B@@!!%&!'()()$#!!"  ; 6 Prepend
+      "AB@@!!EF!'(I()DC!!"  ; 7 L
+      "AB@@!!EF!G()HIDC!!"  ; 8 LV or V
+      "AB@@!!EF!GH)HIDC!!"  ; 9 LVT or T
+      "AB@@!!EF!GHIHI$C!!"  ; 10 ExtPict Extend* ZWJ
+      "AB@@!+EF!GHIHID#++"  ; 11 Consonant [Extend Linker]* with a Linker
+      ""))
 
   ;; The grapheme state at the start of a text, for grapheme-step.
   (def grapheme-start () -> i64
-    (g-start))
+    0)
+
+  ;; The state after an ordinary scalar such as a printable ASCII character.
+  (defmacro grapheme-other () 1)
+
+  ;; True for the state after a Prepend scalar, the only one an ordinary scalar does not start a cluster after.
+  (defmacro grapheme-prepend? (st) `(fx= ,st 6))
+
+  ;; grapheme-step for a class code of unicode_data_seg: the next state plus 32, or plus 64 at a cluster boundary.
+  (def grapheme-code-step ((st i64) (k i64)) -> i64
+    (next-of (g-dfa) (sd/seg-gcol) st k))
 
   ;; Advances the grapheme state st over the scalar cp: the next state, plus 512 when a cluster boundary comes
   ;; before cp (always for the first scalar).
   (def grapheme-step ((st i64) (cp i64)) -> i64
-    (g-step st (seg-at cp)))
-
-  ;; Class of a code point decided without a trie lookup, or -1: 0 for printable ASCII and quick BMP blocks, 12 or
-  ;; 13 (LV, LVT) for Hangul syllables. Such a code point never extends a cluster except after Prepend (or L for a
-  ;; syllable), and leaves every GB9c, GB11 and GB12 state at 0.
-  (defmacro g-fast (cp)
-    `(cond ((fx< ,cp 128) (if (and (fx>= ,cp 32) (fx< ,cp 127)) 0 -1))
-           ((and (fx>= ,cp 44032) (fx<= ,cp 55203)) (if (fx= (fxmod (fx- ,cp 44032) 28) 0) 12 13))
-           ((and (fx< ,cp 65536) (fx> (fxand (sd/seg-qbits ,cp) 1) 0)) 0)
-           (t -1)))
-
-  ;; True when a fast class c (0, 12 or 13) starts a new cluster after state st.
-  (defmacro g-fast-breaks (st c)
-    `(let ((p# (fxand ,st 15))) (not (or (fx= p# 7) (and (fx> ,c 0) (fx= p# 9))))))
+    (let ((v (next-of (g-dfa) (sd/seg-gcol) (fxand st 15) (sd/seg-code cp)))) (fxor (fxand v 31) (fxshl (fxand v 64) 3))))
 
   ;; True when all 7 bytes of w = (bytes-u56-at s i) are printable ASCII 0x20..0x7E (0 iff all 7 printable; else lowest 0x80 lane is first non-printable).
   (defmacro printable7-mask (w)
@@ -124,7 +121,7 @@
     "22240000000000000000011111111111111111111111111111111111112420444222222224444344022222221111111100220000000000000000000011111111")
 
   ;; Leaf Devanagari (U+0900..U+097F) + inline printable ASCII grapheme counter (exact UAX #29 GB9c, zero trie lookups).
-  ;; Precondition: incoming st has emo=0 and p not in {1, 2, 3, 7, 9, 15} (CR/LF/Control/Prepend/L/Start; mask 33422).
+  ;; Precondition: st is one of 1, 3, 5, 8, 9 and 11 (mask 2858).
   (def- g-deva ((s str) (n i64) (i i64) (st i64) (acc i64)) -> (values i64 i64 i64)
     (if (fx> (fx+ i 4) n)
       (values i st acc)
@@ -134,13 +131,13 @@
            (let ((cls (byte (deva-tbl) (fxor (fxand (fxshr w 2) 64) (fxand (fxshr w 16) 63)))))
              (cond
                ((fx= cls 49)
-                (g-deva s n (fx+ i 3) 64 (if (fx= (fxand st 192) 128) acc (fx+ acc 1))))
-               ((fx= cls 50) (g-deva s n (fx+ i 3) (fxor (fxand st 192) 4) acc))
-               ((fx= cls 52) (g-deva s n (fx+ i 3) 8 acc))
-               ((fx= cls 51) (g-deva s n (fx+ i 3) (if (fx> (fxand st 192) 0) 132 4) acc))
-               (t (g-deva s n (fx+ i 3) 0 (fx+ acc 1))))))
+                (g-deva s n (fx+ i 3) 3 (if (fx= st 11) acc (fx+ acc 1))))
+               ((fx= cls 50) (g-deva s n (fx+ i 3) (if (fx= (fxand st 7) 3) st 1) acc))
+               ((fx= cls 52) (g-deva s n (fx+ i 3) 1 acc))
+               ((fx= cls 51) (g-deva s n (fx+ i 3) (if (fx= (fxand st 7) 3) 11 1) acc))
+               (t (g-deva s n (fx+ i 3) 1 (fx+ acc 1))))))
           ((let ((b0 (fxand w 255))) (and (fx>= b0 32) (fx< b0 127)))
-           (g-deva s n (fx+ i 1) 0 (fx+ acc 1)))
+           (g-deva s n (fx+ i 1) 1 (fx+ acc 1)))
           (t (values i st acc))))))
 
   ;; True when the three-byte sequence in the low bytes of word w is a Hangul syllable (U+AC00..U+D7A3).
@@ -154,26 +151,24 @@
        (and (u/w3x2? w#)
             (fx> (fxand (fxand (fxshr 17392 (fxand w# 15)) (fxshr 17392 (fxand (fxshr w# 24) 15))) 1) 0))))
 
-  ;; True when low 3 bytes of valid 3-byte word w are guaranteed g-plain Hiragana/Katakana (0xE3 0x81/0x83 xx).
-  (defmacro kana-w3? (w)
-    `(fx= (fxand ,w 65023) 33251))
-
-  ;; Caller-bound table variant of sd/g-plain-w2 (eliminates repeated g-plain-t2 pointer reloads in 3x2B scans).
-  (defmacro g-plain-w2-with (t2 w)
+  ;; True for a plain two-byte sequence in the low bytes of word w; leads in 71028728 hold nothing else. The caller
+  ;; binds t2 to sd/seg-t2 once for a word.
+  (defmacro plain2? (t2 w)
     `(let ((w# ,w))
        (or (fx> (fxand (fxshr 71028728 (fxand w# 31)) 1) 0)
-           (fx= (byte ,t2 (fxor (fxand (fxshr w# 3) 2016) (fxand w# 31))) 36))))
+           (sd/seg-plain? (byte ,t2 (fxor (fxand (fxshr w# 3) 2016) (fxand w# 31)))))))
 
-  ;; Caller-bound table variant of sd/g-plain-w3 (eliminates repeated g-plain-i3/l3 pointer reloads in 2x3B scans).
-  (defmacro g-plain-w3-with (i3 l3 w)
-    `(let ((w# ,w))
-       (or (fx> (fxand (fxshr 17392 (fxand w# 15)) 1) 0)
-           (let ((r# (byte ,i3 (fxor (fxand (fxshr w# 5) 496) (fxand w# 15)))))
-             (or (fx= r# 35) (fx= (byte ,l3 (fxor (fxshl (fx- r# 36) 7) (fxor (fxand (fxshr w# 2) 64) (fxand (fxshr w# 16) 63)))) 36))))))
+  ;; True for a plain three-byte sequence in the low bytes of word w; leads in 17392, kana (E3 81, E3 83), U+1E00..U+1FFF
+  ;; (E1 B8..BF), full-width forms (EF BC, EF BD) and the punctuation U+3000..U+300F (all odd leads) need no table.
+  (defmacro plain3? (w)
+    `(or (fx= (fxand ,w 65023) 33251) (fx> (fxand (fxshr 17392 (fxand ,w 15)) 1) 0)
+         (and (fx> (fxand ,w 1) 0)
+              (or (fx= (fxand ,w 15794175) 8421603) (fx= (fxand ,w 63743) 47329) (fx= (fxand ,w 65279) 48367)))
+         (sd/seg-plain? (sd/seg-w3 ,w))))
 
-  ;; Leaf 7-byte (bytes-u56-at) plain-run counter: 28/14/7-byte printable ASCII via i64-ctz, inline LF (st != 1),
-  ;; 3x2-byte Cyrillic/Greek SWAR + caller-bound table, 2x3-byte CJK/Kana/Hangul/table, trailing ASCII, and 4-byte plain.
-  ;; Precondition: incoming st has p != 1 (CR), 7 (Prepend), 9 (L).
+  ;; Leaf 7-byte (bytes-u56-at) plain-run counter: 28/14/7-byte printable ASCII via i64-ctz, inline LF (st != 2),
+  ;; 3x2-byte Cyrillic/Greek SWAR + class table, 2x3-byte CJK/Kana/Hangul/table, trailing ASCII, and 4-byte plain.
+  ;; Precondition: st is not 2 (CR), 6 (Prepend) or 7 (L). State 14 marks a Hangul syllable not yet told LV from LVT.
   (def- g-plain ((s str) (n i64) (i i64) (st i64) (acc i64)) -> (values i64 i64 i64)
     (if (fx> (fx+ i 7) n)
       (values i st acc)
@@ -186,338 +181,271 @@
                  (if (and (fx<= (fx+ i 28) n)
                           (printable7? (bytes-u56-at s (fx+ i 14)))
                           (printable7? (bytes-u56-at s (fx+ i 21))))
-                   (g-plain s n (fx+ i 28) 0 (fx+ acc 28))
-                   (g-plain s n (fx+ i 14) 0 (fx+ acc 14)))
-                 (g-plain s n (fx+ i 7) 0 (fx+ acc 7)))
+                   (g-plain s n (fx+ i 28) 1 (fx+ acc 28))
+                   (g-plain s n (fx+ i 14) 1 (fx+ acc 14)))
+                 (g-plain s n (fx+ i 7) 1 (fx+ acc 7)))
                (let ((k (fxshr (i64-ctz m) 3)))
                  (cond
                    ((fx= (fxand (fxshr w (fxshl k 3)) 255) 10)
-                    (g-plain s n (fx+ i (fx+ k 1)) 2 (fx+ acc (fx+ k 1))))
-                   ((fx> k 0) (g-plain s n (fx+ i k) 0 (fx+ acc k)))
+                    (g-plain s n (fx+ i (fx+ k 1)) 0 (fx+ acc (fx+ k 1))))
+                   ((fx> k 0) (g-plain s n (fx+ i k) 1 (fx+ acc k)))
                    (t (values i st acc)))))))
           ((u/w2? w)
            (let ((p (fxand w 212200392147198)))
-             (if (or (fx= p 141633002701008) (fx= p 141624412635342))
-               (g-plain s n (fx+ i 6) 0 (fx+ acc 3))
-               (let ((t2 (sd/g-plain-t2)))
-                 (if (g-plain-w2-with t2 w)
-                   (let ((h1 (fxshr w 16)))
-                     (cond
-                       ((and (u/w2? h1) (g-plain-w2-with t2 h1))
-                        (let ((h2 (fxshr w 32)))
-                          (cond
-                            ((and (u/w2? h2) (g-plain-w2-with t2 h2)) (g-plain s n (fx+ i 6) 0 (fx+ acc 3)))
-                            ((let ((b4 (fxand h2 255))) (and (fx>= b4 32) (fx< b4 127)))
-                             (g-plain s n (fx+ i 5) 0 (fx+ acc 3)))
-                            (t (g-plain s n (fx+ i 4) 0 (fx+ acc 2))))))
-                       ((let ((b2 (fxand h1 255))) (and (fx>= b2 32) (fx< b2 127)))
-                        (g-plain s n (fx+ i 3) 0 (fx+ acc 2)))
-                       (t (g-plain s n (fx+ i 2) 0 (fx+ acc 1)))))
-                   (values i st acc))))))
+             (cond
+               ((or (fx= p 141633002701008) (fx= p 141624412635342))
+                (g-plain s n (fx+ i 6) 1 (fx+ acc 3)))
+               (t
+                (let ((t2 (sd/seg-t2)) (h1 (fxshr w 16)))
+                  (cond
+                    ((not (plain2? t2 w)) (values i st acc))
+                    ((and (u/w2? h1) (plain2? t2 h1))
+                     (let ((h2 (fxshr w 32)))
+                       (cond
+                         ((and (u/w2? h2) (plain2? t2 h2)) (g-plain s n (fx+ i 6) 1 (fx+ acc 3)))
+                         ((let ((b4 (fxand h2 255))) (and (fx>= b4 32) (fx< b4 127)))
+                          (g-plain s n (fx+ i 5) 1 (fx+ acc 3)))
+                         (t (g-plain s n (fx+ i 4) 1 (fx+ acc 2))))))
+                    ((let ((b2 (fxand h1 255))) (and (fx>= b2 32) (fx< b2 127)))
+                     (g-plain s n (fx+ i 3) 1 (fx+ acc 2)))
+                    (t (g-plain s n (fx+ i 2) 1 (fx+ acc 1)))))))))
           ((u/w3? w)
            (cond
-             ((w3x2-gplain? w) (g-plain s n (fx+ i 6) 0 (fx+ acc 2)))
-             ((fx= (fxand w 212197150096895) 141295355986403) (g-plain s n (fx+ i 6) 0 (fx+ acc 2)))
+             ((w3x2-gplain? w) (g-plain s n (fx+ i 6) 1 (fx+ acc 2)))
+             ((fx= (fxand w 212197150096895) 141295355986403) (g-plain s n (fx+ i 6) 1 (fx+ acc 2)))
              ((and (fx>= (fxand w 15) 10) (syllable-w? w))
               (let ((h3 (fxshr w 24)))
                 (cond
                   ((and (u/w3? h3) (syllable-w? h3)) (g-plain s n (fx+ i 6) 14 (fx+ acc 2)))
                   ((let ((b3 (fxand h3 255))) (and (fx>= b3 32) (fx< b3 127)))
-                   (g-plain s n (fx+ i 4) 0 (fx+ acc 2)))
+                   (g-plain s n (fx+ i 4) 1 (fx+ acc 2)))
                   (t (g-plain s n (fx+ i 3) 14 (fx+ acc 1))))))
              (t
-              (let ((i3 (sd/g-plain-i3)) (l3 (sd/g-plain-l3)))
-                (if (or (kana-w3? w) (g-plain-w3-with i3 l3 w))
-                  (let ((h3 (fxshr w 24)))
-                    (cond
-                      ((and (u/w3? h3) (or (kana-w3? h3) (g-plain-w3-with i3 l3 h3))) (g-plain s n (fx+ i 6) 0 (fx+ acc 2)))
-                      ((let ((b3 (fxand h3 255))) (and (fx>= b3 32) (fx< b3 127)))
-                       (g-plain s n (fx+ i 4) 0 (fx+ acc 2)))
-                      (t (g-plain s n (fx+ i 3) 0 (fx+ acc 1)))))
-                  (values i st acc))))))
-          ((and (u/w4? w) (sd/g-plain-w4 w)) (g-plain s n (fx+ i 4) 0 (fx+ acc 1)))
+              (if (plain3? w)
+                (let ((h3 (fxshr w 24)))
+                  (cond
+                    ((and (u/w3? h3) (plain3? h3)) (g-plain s n (fx+ i 6) 1 (fx+ acc 2)))
+                    ((let ((b3 (fxand h3 255))) (and (fx>= b3 32) (fx< b3 127)))
+                     (g-plain s n (fx+ i 4) 1 (fx+ acc 2)))
+                    (t (g-plain s n (fx+ i 3) 1 (fx+ acc 1)))))
+                (values i st acc)))))
+          ((and (u/w4? w) (sd/g-plain-w4 w)) (g-plain s n (fx+ i 4) 1 (fx+ acc 1)))
           (t (values i st acc))))))
 
-  ;; Resolves deferred Hangul syllable sentinel state 14 to exact LV (12) or LVT (13) at the end of a g-plain run.
+  ;; Resolves the Hangul syllable state 14 to LV (8) or LVT (9) at the end j of a g-plain run.
   (def- hangul-st ((s str) (j i64)) -> i64
     (let ((cp (u/cp3 (byte s (fx- j 3)) (byte s (fx- j 2)) (byte s (fx- j 1)))))
-      (if (fx= (fxmod (fx- cp 44032) 28) 0) 12 13)))
+      (if (fx= (fxmod (fx- cp 44032) 28) 0) 8 9)))
 
   ;; Counts the cluster boundaries of s from byte i (state st, acc the total so far); -1 for ill-formed UTF-8.
-  ;; Self-tail-recursive for O(1) Wasm32 stack: delegates plain runs to leaf g-plain and Devanagari runs to leaf g-deva.
+  ;; Self-tail-recursive for O(1) Wasm32 stack: hands runs of plain scalars to g-plain and Devanagari to g-deva.
   (def- g-count ((s str) (n i64) (i i64) (st i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let ((b (byte s i)))
-        (cond
-          ((fx< b 128)
-           (cond
-             ((and (fx>= b 32) (fx< b 127))
-              (let ((a1 (if (fx= (fxand st 15) 7) acc (fx+ acc 1)))
-                    (i1 (fx+ i 1)))
-                (if (and (fx<= (fx+ i1 7) n)
-                         (let ((b1 (byte s i1)))
-                           (or (and (fx>= b1 32) (fx< b1 127))
-                               (and (fx>= b1 194) (not (fx= b1 224)) (fx< b1 240)))))
-                  (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n i1 0 a1)
-                    (g-count s n j2 (if (fx= st2 14) (hangul-st s j2) st2) a2))
-                  (g-count s n i1 0 a1))))
-             ((fx= b 10)
-              (let ((a1 (if (fx= (fxand st 15) 1) acc (fx+ acc 1)))
-                    (i1 (fx+ i 1)))
-                (if (fx<= (fx+ i1 7) n)
-                  (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n i1 2 a1)
-                    (g-count s n j2 (if (fx= st2 14) (hangul-st s j2) st2) a2))
-                  (g-count s n i1 2 a1))))
-             (t
-              (let ((r (g-step st (seg-at b))))
-                (g-count s n (fx+ i 1) (fxand r 511) (fx+ acc (fxshr r 9)))))))
-          ((and (fx= b 224) (fx<= (fx+ i 4) n)
-                (fx= (fxand st 48) 0)
-                (fx= (fxand (fxshr 33422 (fxand st 15)) 1) 0)
-                (fx= (fxand (bytes-u32-at s i) 12648191) 8430816))
-           (bind ((j2 i64) (st2 i64) (a2 i64)) (g-deva s n i st acc)
-             (g-count s n j2 st2 a2)))
-          ((and (fx= b 226) (fx<= (fx+ i 3) n) (fx= (byte s (fx+ i 1)) 128) (fx= (byte s (fx+ i 2)) 141))
-           (let ((r (g-step st 44)))
-             (g-count s n (fx+ i 3) (fxand r 511) (fx+ acc (fxshr r 9)))))
-          ((and (fx= b 239) (fx<= (fx+ i 3) n) (fx= (byte s (fx+ i 1)) 184) (fx= (byte s (fx+ i 2)) 143))
-           (let ((r (g-step st 26)))
-             (g-count s n (fx+ i 3) (fxand r 511) (fx+ acc (fxshr r 9)))))
-          (t
-           (let ((d (dec-at s i n)))
-             (if (fx< d 0)
-               -1
-               (let* ((cp (fxshr d 3))
-                      (j (fx+ i (fxand d 7)))
-                      (cls (cond
-                             ((and (fx>= cp 127462) (fx<= cp 127487)) 56)
-                             ((and (fx>= cp 127995) (fx<= cp 127999)) 57)
-                             (t (sd/seg-class cp))))
-                      (r (g-step st cls))
-                      (st1 (fxand r 511))
-                      (a1 (fx+ acc (fxshr r 9))))
-                 (if (and (fx<= (fx+ j 7) n)
-                          (or (fx= st1 0) (fx= st1 12) (fx= st1 13))
-                          (let ((b1 (byte s j)))
-                            (or (and (fx>= b1 32) (fx< b1 127)
-                                     (not (and (fx= b1 32) (fx= (byte s (fx+ j 1)) 240))))
-                                (and (fx>= b1 194) (not (fx= b1 224)) (fx< b1 240)))))
-                   (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n j st1 a1)
-                     (g-count s n j2 (if (fx= st2 14) (hangul-st s j2) st2) a2))
-                   (g-count s n j st1 a1))))))))))
+    (cond
+      ((fx>= i n) acc)
+      ((and (fx= (byte s i) 224) (fx<= (fx+ i 4) n)
+            (fx> (fxand (fxshr 2858 st) 1) 0)
+            (fx= (fxand (bytes-u32-at s i) 12648191) 8430816))
+       (bind ((j2 i64) (st2 i64) (a2 i64)) (g-deva s n i st acc)
+         (g-count s n j2 st2 a2)))
+      (t
+       (with-code s i n k j
+         (cond
+             ((and (sd/seg-plain? k) (not (fx= st 6)))
+              (if (fx= st 1)
+                (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n j 1 (fx+ acc 1))
+                  (g-count s n j2 (if (fx= st2 14) (hangul-st s j2) st2) a2))
+                (g-count s n j 1 (fx+ acc 1))))
+             ((fx= k (sd/seg-bad)) -1)
+             (t (let ((v (next-of (g-dfa) (sd/seg-gcol) st k)))
+                  (g-count s n j (fxand v 31) (fx+ acc (fxand (fxshr v 6) 1))))))))))
 
   ;; Number of grapheme clusters of s, or -1 for ill-formed UTF-8.
   (def grapheme-count ((s str)) -> i64
     (let ((n (len s)))
-      (if (fx<= 7 n)
-        (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n 0 (g-start) 0)
-          (g-count s n j2 (if (fx= st2 14) (hangul-st s j2) st2) a2))
-        (g-count s n 0 (g-start) 0))))
+      (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n 0 0 0)
+        (g-count s n j2 (if (fx= st2 14) (hangul-st s j2) st2) a2))))
 
   ;; Collects the cluster boundaries of s from byte i (state st), reversed onto acc.
   (def- g-collect ((s str) (n i64) (i i64) (st i64) (acc (list i64))) -> (res/Result (list i64) str)
     (if (fx>= i n)
-      (res/Ok (reverse (if (fx> n 0) (cons n acc) acc)))
-      (let ((d (dec-at s i n)))
-        (if (fx< d 0)
-          (bad i)
-          (let* ((cp (fxshr d 3)) (j (fx+ i (fxand d 7))) (c (g-fast cp)))
-            (if (fx>= c 0)
-              (g-collect s n j c (if (and (fx> i 0) (g-fast-breaks st c)) (cons i acc) acc))
-              (let ((r (g-step st (seg-at cp))))
-                (g-collect s n j (fxand r 511) (if (and (fx> i 0) (fx>= r 512)) (cons i acc) acc)))))))))
+      (res/Ok (cons n acc))
+      (with-code s i n k j
+        (cond
+          ((and (sd/seg-plain? k) (not (fx= st 6))) (g-collect s n j 1 (cons i acc)))
+          ((fx= k (sd/seg-bad)) (bad i))
+          (t (let ((v (next-of (g-dfa) (sd/seg-gcol) st k)))
+               (g-collect s n j (fxand v 31) (if (fx>= v 64) (cons i acc) acc))))))))
+
+  ;; Every grapheme cluster boundary of s, last first.
+  (def grapheme-cuts ((s str)) -> (res/Result (list i64) str)
+    (g-collect s (len s) 0 0 nil))
 
   ;; Every grapheme cluster boundary of s as byte offsets, 0 and (len s) included.
   (def grapheme-bounds ((s str)) -> (res/Result (list i64) str)
-    (g-collect s (len s) 0 (g-start) (list 0)))
+    (ascending (grapheme-cuts s)))
 
-  ;; Walks from byte i (state st, after at least one code point) to the next cluster boundary; -1 when ill-formed.
+  ;; Walks from byte i (state st, after at least one scalar) to the next cluster boundary; -1 when ill-formed.
   (def- g-walk ((s str) (n i64) (i i64) (st i64)) -> i64
     (if (fx>= i n)
       n
-      (let ((d (dec-at s i n)))
-        (if (fx< d 0)
+      (with-code s i n k j
+        (if (fx= k (sd/seg-bad))
           -1
-          (let* ((cp (fxshr d 3)) (c (g-fast cp)))
-            (cond
-              ((fx>= c 0) (if (g-fast-breaks st c) i (g-walk s n (fx+ i (fxand d 7)) c)))
-              (t (let ((r (g-step st (seg-at cp))))
-                   (if (fx>= r 512) i (g-walk s n (fx+ i (fxand d 7)) (fxand r 511)))))))))))
+          (let ((v (next-of (g-dfa) (sd/seg-gcol) st k)))
+            (if (fx>= v 64) i (g-walk s n j (fxand v 31))))))))
 
   ;; Byte offset of the grapheme cluster boundary after the boundary i < n (n when the cluster ends the string), or
-  ;; -1 when s is ill-formed there.
+  ;; -1 when s is ill-formed there. Two printable ASCII bytes in a row need no table.
   (def grapheme-next ((s str) (i i64) (n i64)) -> i64
-    (let ((d (dec-at s i n)))
-      (if (fx< d 0)
-        -1
-        (let* ((cp (fxshr d 3)) (c (g-fast cp)))
-          (g-walk s n (fx+ i (fxand d 7)) (if (fx>= c 0) c (fxand (g-step (g-start) (seg-at cp)) 511)))))))
+    (let ((j (fx+ i 1)))
+      (if (and (fx< j n) (let ((w (bytes-u16-at s i))) (fx= (fxand (fxor w (fxor (fx- w 8224) (fx+ w 257))) 32896) 0)))
+        j
+        (with-code s i n k e
+          (if (fx= k (sd/seg-bad)) -1 (g-walk s n e (fxand (next-of (g-dfa) (sd/seg-gcol) 0 k) 31)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Words (WB3..WB999)
   ;; ---------------------------------------------------------------------------
-  ;; Word_Break values (unicode_data_seg order): 1 CR, 2 LF, 3 Newline, 4 Extend, 5 ZWJ, 6 Regional_Indicator,
-  ;; 7 Format, 8 Katakana, 9 Hebrew_Letter, 10 ALetter, 11 Single_Quote, 12 Double_Quote, 13 MidNumLet,
-  ;; 14 MidLetter, 15 MidNum, 16 Numeric, 17 ExtendNumLet, 18 WSegSpace.
 
-  ;; AHLetter: ALetter or Hebrew_Letter.
-  (def- ahl? ((c i64)) -> bool (or (fx= c 10) (fx= c 9)))
+  ;; Transitions by column of seg-wcol: Other, CR, LF, Newline, Extend, ZWJ, Regional_Indicator, Format, Katakana,
+  ;; Hebrew_Letter, ALetter, Single_Quote, Double_Quote, MidNumLet, MidLetter, MidNum, Numeric, ExtendNumLet,
+  ;; WSegSpace, ExtPict, ExtPict ALetter. WB4 keeps the state over Extend and Format. States from 20 on hold back the
+  ;; boundary before the Mid class they name: 96 enters one with no boundary known yet, 64 from one means the needed
+  ;; class did not follow, so both boundaries stand, and 96 from one leaves only the held one (WB3c).
+  (def- w-dfa () -> str
+    (dfa
+      "ABCCADEAFGHAAAAAIJKAH"  ; 0 start
+      "ABCC!$E!FGHAAAAAIJKAH"  ; 1 Other
+      "AB#CADEAFGHAAAAAIJKAH"  ; 2 CR
+      "ABCCADEAFGHAAAAAIJKAH"  ; 3 LF or Newline
+      "ABCC!$E!FGHAAAAAIJK!("  ; 4 Other ZWJ
+      "ABCC%,!%FGHAAAAAIJKAH"  ; 5 one Regional_Indicator
+      "ABCC&-E&&GHAAAAAI*KAH"  ; 6 Katakana
+      "ABCC'.E'F'(/tuuA)*KA("  ; 7 Hebrew_Letter
+      "ABCC(0E(F'(uAuuA)*KA("  ; 8 ALetter
+      "ABCC)1E)F'(vAvAv)*KA("  ; 9 Numeric
+      "ABCC*2E*&'(AAAAA)*KA("  ; 10 ExtendNumLet
+      "ABCC!$E!FGHAAAAAIJ+AH"  ; 11 WSegSpace
+      "ABCC%,!%FGHAAAAAIJK!("  ; 12 5 ZWJ
+      "ABCC&-E&&GHAAAAAI*K!("  ; 13 6 ZWJ
+      "ABCC'.E'F'(/tuuA)*K!("  ; 14 7 ZWJ
+      "ABCC/3E/F'(AAAAAIJKA("  ; 15 Hebrew_Letter Single_Quote
+      "ABCC(0E(F'(uAuuA)*K!("  ; 16 8 ZWJ
+      "ABCC)1E)F'(vAvAv)*K!("  ; 17 9 ZWJ
+      "ABCC*2E*&'(AAAAA)*K!("  ; 18 10 ZWJ
+      "ABCC/3E/F'(AAAAAIJK!("  ; 19 15 ZWJ
+      "ABCC47E4F'HAAAAAIJKAH"  ; 20 7 Double_Quote, needs Hebrew_Letter (WB7b)
+      "ABCC58E5F'(AAAAAIJKA("  ; 21 7 or 8 then MidLetter or MidNumLetQ, needs AHLetter (WB6)
+      "ABCC69E6FGHAAAAA)JKAH"  ; 22 9 then MidNum or MidNumLetQ, needs Numeric (WB12)
+      "ABCC47E4F'HAAAAAIJKah"  ; 23 20 ZWJ
+      "ABCC58E5F'(AAAAAIJKa("  ; 24 21 ZWJ
+      "ABCC69E6FGHAAAAA)JKah"  ; 25 22 ZWJ
+      ""))
 
-  ;; MidLetter or MidNumLetQ (MidNumLet, Single_Quote).
-  (def- mid-letter? ((c i64)) -> bool (or (fx= c 14) (fx= c 13) (fx= c 11)))
+  ;; Marks each byte of the 7-byte word w that is not an ASCII letter or digit with its high bit. High bits are
+  ;; cleared before the range biases are added, so carries cannot cross lanes.
+  (defmacro nonalnum7 (w)
+    `(let* ((w# ,w) (a# (fxand w# 35887507618889599)) (l# (fxor a# 9042521604759584)))
+       (fxand (fxor w# (fxxor (fxor (fxxor (fx+ l# 8759942804610847) (fx+ l# 1412894000743685))
+                                    (fxxor (fx+ a# 22606304011898960) (fx+ a# 19780516010411590)))
+                              36170086419038336))
+              36170086419038336)))
 
-  ;; MidNum or MidNumLetQ.
-  (def- mid-num? ((c i64)) -> bool (or (fx= c 15) (fx= c 13) (fx= c 11)))
+  ;; End of the run of spaces from byte i, as far as whole 7-byte words show it.
+  (def- space-end ((s str) (n i64) (i i64)) -> i64
+    (if (fx> (fx+ i 7) n)
+      i
+      (let ((d (fxxor (bytes-u56-at s i) 9042521604759584)))
+        (if (fx= d 0) (space-end s n (fx+ i 7)) (fx+ i (fxshr (i64-ctz d) 3))))))
 
-  ;; Newline, CR or LF.
-  (def- w-newline? ((c i64)) -> bool (and (fx>= c 1) (fx<= c 3)))
-
-  ;; Extend, Format or ZWJ (ignored by WB4).
-  (def- w-ignorable? ((c i64)) -> bool (or (fx= c 4) (fx= c 5) (fx= c 7)))
-
-  ;; Word_Break of the first code point at or after byte i that WB4 does not ignore, or -1 at the end (or on
-  ;; ill-formed input).
-  (def- w-ahead ((s str) (n i64) (i i64)) -> i64
-    (if (fx>= i n)
-      -1
-      (let ((d (u/dec s i n)))
-        (if (fx< d 0)
-          -1
-          (let ((c (sd/seg-wb (seg-at (fxshr d 3))))) (if (w-ignorable? c) (w-ahead s n (fx+ i (fxand d 7))) c))))))
-
-  ;; WB5..WB999 between the effective classes p2 p1 and c (j is the offset after c, for the lookahead rules).
-  (def- w-rules ((s str) (n i64) (j i64) (p2 i64) (p1 i64) (c i64) (ri i64)) -> bool
-    (cond
-      ((and (ahl? p1) (ahl? c)) nil)
-      ((and (ahl? p1) (mid-letter? c) (ahl? (w-ahead s n j))) nil)
-      ((and (ahl? p2) (mid-letter? p1) (ahl? c)) nil)
-      ((and (fx= p1 9) (fx= c 11)) nil)
-      ((and (fx= p1 9) (fx= c 12) (fx= (w-ahead s n j) 9)) nil)
-      ((and (fx= p2 9) (fx= p1 12) (fx= c 9)) nil)
-      ((and (fx= p1 16) (fx= c 16)) nil)
-      ((and (ahl? p1) (fx= c 16)) nil)
-      ((and (fx= p1 16) (ahl? c)) nil)
-      ((and (fx= p2 16) (mid-num? p1) (fx= c 16)) nil)
-      ((and (fx= p1 16) (mid-num? c) (fx= (w-ahead s n j) 16)) nil)
-      ((and (fx= p1 8) (fx= c 8)) nil)
-      ((and (or (ahl? p1) (fx= p1 16) (fx= p1 8) (fx= p1 17)) (fx= c 17)) nil)
-      ((and (fx= p1 17) (or (ahl? c) (fx= c 16) (fx= c 8))) nil)
-      ((and (fx= p1 6) (fx= c 6)) (fx= (fxand ri 1) 0))
-      (t t)))
-
-  ;; True for ASCII letters and digits.
-  (def- ascii-alnum? ((b i64)) -> bool
-    (or (let ((lower (fxor b 32))) (and (fx>= lower 97) (fx<= lower 122)))
-        (and (fx>= b 48) (fx<= b 57))))
-
-  ;; Marks each non-alphanumeric byte with its high bit. Clear high bits before
-  ;; adding the range biases so carries cannot cross lanes.
-  (def- ascii-nonalnum4 ((w i64)) -> i64
-    (let* ((ascii (fxand w 2139062143))
-           (lower (fxor ascii 538976288))
-           (letters (fxxor (fx+ lower 522133279) (fx+ lower 84215045)))
-           (digits (fxxor (fx+ ascii 1347440720) (fx+ ascii 1179010630))))
-      (fxand (fxor w (fxxor (fxor letters digits) 2155905152)) 2155905152)))
-
-  ;; Walks the word boundaries from byte i (self-tail-recursive for O(1) Wasm32 stack). Fast-paths ASCII letters,
-  ;; digits, space, and 2x3B CJK WB=Other pairs without trie lookups.
-  (def- w-walk ((s str) (n i64) (i i64) (x i64) (p2 i64) (p1 i64) (ri i64) (acc (list i64))) -> (res/Result (list i64) str)
-    (if (fx>= i n)
-      (res/Ok (reverse (if (fx> n 0) (cons n acc) acc)))
-      (let ((b (byte s i)))
+  ;; Adds the boundaries of a text of letters, digits and spaces from byte i, in state 8, 9 or 11 (after a letter, a
+  ;; digit or a space), returning (next state boundaries). A run of letters and digits breaks only before and after,
+  ;; and so does a run of spaces. Three Cyrillic letters are taken at once.
+  (def- w-run ((s str) (n i64) (i i64) (st i64) (acc (list i64))) -> (values i64 i64 (list i64))
+    (if (fx> (fx+ i 7) n)
+      (values i st acc)
+      (let ((w (bytes-u56-at s i)))
         (cond
-          ((and (fx= b 32) (fx>= x 0))
-           (w-walk s n (fx+ i 1) 18 p1 18 0 (if (fx= x 18) acc (cons i acc))))
-          ((ascii-alnum? b)
-           (let ((c (if (fx<= b 57) 16 10))
-                 (j (fx+ i 1)))
-             (cond
-               ((or (alnum? p1) (fx= p1 17))
-                (if (fx<= (fx+ i 4) n)
-                  (let ((w (bytes-u32-at s i)))
-                    (cond
-                      ((fx= (fxand w 65280) 8192)
-                       (w-walk s n (fx+ i 2) 18 c 18 0 (cons j acc)))
-                      ((and (fx= (fxand w 16711680) 2097152)
-                            (ascii-alnum? (fxand (fxshr w 8) 255)))
-                       (let* ((e (fx+ i 2)) (last (if (fx<= (fxand (fxshr w 8) 255) 57) 16 10)))
-                         (w-walk s n (fx+ i 3) 18 last 18 0 (cons e acc))))
-                      (t (let* ((m (ascii-nonalnum4 w))
-                             (k (if (fx= m 0) 4 (fxshr (i64-ctz m) 3)))
-                             (last (fxshr w (fxshl (fx- k 1) 3)))
-                             (a
-                               (cond
-                                 ((fx= k 1) p1)
-                                 ((fx<= (fxand (fxshr w (fxshl (fx- k 2) 3)) 255) 57)
-                                  16)
-                                 (t 10)))
-                             (b (if (fx<= (fxand last 255) 57) 16 10))
-                             (e (fx+ i k)))
-                        (if (and (fx< k 4) (fx= (fxand (fxshr last 8) 255) 32))
-                          (w-walk s n (fx+ e 1) 18 b 18 0 (cons e acc))
-                          (w-walk s n e b a b 0 acc))))))
-                  (w-walk s n j c p1 c 0 acc)))
-               ((fx< x 0) (w-walk s n j c p1 c 0 acc))
-               ((and (fx= x p1) (or (fx= p1 18) (fx= p1 0)))
-                (let ((next (cons i acc)))
-                  (if (and (fx< j n) (fx= (byte s j) 32))
-                    (w-walk s n (fx+ j 1) 18 c 18 0 (cons j next))
-                    (w-walk s n j c p1 c 0 next))))
-               (t (bind ((c2 i64) (np2 i64) (np1 i64) (nri i64) (brk bool)) (w-step s n j (seg-at b) x p2 p1 ri)
-                    (w-walk s n j c2 np2 np1 nri (if brk (cons i acc) acc)))))))
-          ((and (fx>= b 228) (fx<= b 238) (fx> i 0) (fx<= (fx+ i 7) n) (w3x2-gplain? (bytes-u56-at s i)))
-           (w-walk s n (fx+ i 6) 0 0 0 0 (cons (fx+ i 3) (cons i acc))))
-          (t (let ((d (u/dec s i n)))
-               (if (fx< d 0)
-                 (bad i)
-                 (let ((cp (fxshr d 3)) (j (fx+ i (fxand d 7))))
-                   (if (and (fx>= cp 128) (fx< cp 65536) (fx> (fxand (sd/seg-qbits cp) 2) 0))
-                     (w-walk s n j 0 p1 0 0 (if (fx> i 0) (cons i acc) acc))
-                     (let* ((k (seg-at cp)) (c (sd/seg-wb k)))
-                       (cond
-                         ((and (alnum? c) (or (alnum? p1) (fx= p1 17))) (w-walk s n j c p1 c 0 acc))
-                         ((and (alnum? c) (fx= x p1) (or (fx= p1 18) (fx= p1 0))) (w-walk s n j c p1 c 0 (cons i acc)))
-                         ((and (fx= c 18) (fx>= x 0)) (w-walk s n j 18 p1 18 0 (if (fx= x 18) acc (cons i acc))))
-                         (t (bind ((c2 i64) (np2 i64) (np1 i64) (nri i64) (brk bool)) (w-step s n j k x p2 p1 ri)
-                              (w-walk s n j c2 np2 np1 nri (if brk (cons i acc) acc)))))))))))))))
+          ((fx= (fxand w 128) 0)
+           (let* ((m (nonalnum7 w)) (k (if (fx= m 0) 7 (fxshr (i64-ctz m) 3))))
+             (if (fx= k 0)
+               (cond
+                 ((not (fx= (fxand w 255) 32)) (values i st acc))
+                 ((fx= st 11)
+                  (let ((d (fxxor w 9042521604759584)))
+                    (w-run s n (if (fx= d 0) (space-end s n (fx+ i 7)) (fx+ i (fxshr (i64-ctz d) 3))) 11 acc)))
+                 (t (w-run s n (fx+ i 1) 11 (cons i acc))))
+               (let* ((e (fx+ i k)) (a1 (if (fx= st 11) (cons i acc) acc)))
+                 (if (and (fx< k 7) (fx= (byte s e) 32))
+                   (w-run s n (fx+ e 1) 11 (cons e a1))
+                   (w-run s n e (if (fx<= (byte s (fx- e 1)) 57) 9 8) a1))))))
+          ((fx= st 11)
+           (cond
+             ((and (u/w2? w) (fx= (byte (sd/seg-wcol) (fx- (sd/seg-w2 w) 35)) 45)) (w-run s n (fx+ i 2) 8 (cons i acc)))
+             ((and (u/w3? w) (fx= (byte (sd/seg-wcol) (fx- (sd/seg-w3 w) 35)) 45)) (w-run s n (fx+ i 3) 8 (cons i acc)))
+             (t (values i 11 acc))))
+          ((fx= (fxand w 212200392147198) 141633002701008) (w-run s n (fx+ i 6) 8 acc))
+          ((and (u/w2? w) (fx= (byte (sd/seg-wcol) (fx- (sd/seg-w2 w) 35)) 45)) (w-run s n (fx+ i 2) 8 acc))
+          ((and (u/w3? w) (fx= (byte (sd/seg-wcol) (fx- (sd/seg-w3 w) 35)) 45)) (w-run s n (fx+ i 3) 8 acc))
+          (t (values i st acc))))))
 
-  ;; AHLetter or Numeric. w-walk decides three cases inline: such a code point after such a class or ExtendNumLet
-  ;; never breaks (WB5, WB8, WB9, WB10, WB13b); after Other or WSegSpace with nothing skipped by WB4 it always breaks
-  ;; (no rule before WB999 applies); and WSegSpace breaks except after WSegSpace (WB3d).
-  (def- alnum? ((c i64)) -> bool
-    (or (fx= c 10) (fx= c 16) (fx= c 9)))
+  ;; Adds a boundary before each of the pairs of ideographs from byte i, returning (next boundaries).
+  (def- w-han ((s str) (n i64) (i i64) (acc (list i64))) -> (values i64 (list i64))
+    (if (and (fx<= (fx+ i 7) n) (w3x2-gplain? (bytes-u56-at s i)))
+      (w-han s n (fx+ i 6) (cons (fx+ i 3) (cons i acc)))
+      (values i acc)))
 
-  ;; Computes one word-break transition for segmentation class k ending at j, returning (c next-p2 next-p1 next-ri brk).
-  (def- w-step ((s str) (n i64) (j i64) (k i64) (x i64) (p2 i64) (p1 i64) (ri i64))
-                -> (values i64 i64 i64 i64 bool)
-    (let* ((c (sd/seg-wb k))
-           (ep (fx= (fxand (sd/seg-x k) 1) 1))
-           (attach (and (w-ignorable? c) (fx>= x 0) (not (w-newline? x))))
-           (brk (cond ((fx< x 0) nil)
-                      ((and (fx= x 1) (fx= c 2)) nil)
-                      ((or (w-newline? x) (w-newline? c)) t)
-                      ((and (fx= x 5) ep) nil)
-                      ((and (fx= x 18) (fx= c 18)) nil)
-                      (attach nil)
-                      (t (w-rules s n j p2 p1 c ri)))))
-      (values c (if attach p2 p1) (if attach p1 c) (cond (attach ri) ((fx= c 6) (fx+ ri 1)) (t 0)) brk)))
+  ;; Walks the word boundaries from byte i (self-tail-recursive for O(1) Wasm32 stack); pend is the boundary a state
+  ;; from 20 on holds back.
+  (def- w-walk ((s str) (n i64) (i i64) (st i64) (pend i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (fx>= i n)
+      (res/Ok (cons n (if (fx>= st 20) (cons pend acc) acc)))
+      (with-code s i n k j
+        (let* ((v (next-of (w-dfa) (sd/seg-wcol) st k)) (nx (fxand v 31)))
+          (cond
+            ((fx< v 64) (w-walk s n j nx pend acc))
+            ((fx= k (sd/seg-bad)) (bad i))
+            ((fx< v 96)
+             (let ((a1 (cons i (if (fx>= st 20) (cons pend acc) acc))))
+               (cond
+                 ((or (fx= (fxand nx 30) 8) (fx= nx 11))
+                  (bind ((j2 i64) (st2 i64) (a2 (list i64))) (w-run s n j nx a1) (w-walk s n j2 st2 pend a2)))
+                 ((and (fx= nx 1) (fx< j n) (let ((b (byte s j))) (and (fx>= b 228) (fx<= b 238))))
+                  (bind ((j2 i64) (a2 (list i64))) (w-han s n j a1) (w-walk s n j2 1 pend a2)))
+                 (t (w-walk s n j nx pend a1)))))
+            ((fx>= st 20) (w-walk s n j nx pend (cons pend acc)))
+            (t (w-walk s n j nx i acc)))))))
+
+  ;; Every word boundary of s, last first.
+  (def word-cuts ((s str)) -> (res/Result (list i64) str)
+    (w-walk s (len s) 0 0 0 nil))
 
   ;; Every word boundary of s as byte offsets, 0 and (len s) included.
   (def word-bounds ((s str)) -> (res/Result (list i64) str)
-    (w-walk s (len s) 0 -1 -1 -1 0 (list 0)))
+    (ascending (word-cuts s)))
 
   ;; ---------------------------------------------------------------------------
   ;; Sentences (SB3..SB998)
   ;; ---------------------------------------------------------------------------
-  ;; Sentence_Break values (unicode_data_seg order): 1 CR, 2 LF, 3 Extend, 4 Sep, 5 Format, 6 Sp, 7 Lower,
-  ;; 8 Upper, 9 OLetter, 10 Numeric, 11 ATerm, 12 SContinue, 13 STerm, 14 Close.
 
-  ;; ParaSep: Sep, CR or LF.
-  (def- para? ((c i64)) -> bool (or (fx= c 4) (fx= c 1) (fx= c 2)))
-
-  ;; SATerm: ATerm or STerm.
-  (def- saterm? ((c i64)) -> bool (or (fx= c 11) (fx= c 13)))
+  ;; Transitions by column of seg-scol: Other, CR, LF, Extend, Sep, Format, Sp, Lower, Upper, OLetter, Numeric, ATerm,
+  ;; SContinue, STerm, Close. SB5 keeps the state over Extend and Format. State 11 holds back the boundary after an
+  ;; ATerm until a Lower drops it or another class that ends the SB8 scan confirms it (96).
+  (def- s-dfa () -> str
+    (dfa
+      " #$ $  !!  % & "  ; 0 no open SATerm
+      " #$!$! !!  ' & "  ; 1 Upper or Lower
+      "###############"  ; 2 unused
+      "@C$@D@@AA@@E@F@"  ; 3 CR
+      "@CD@D@@AA@@E@F@"  ; 4 Sep or LF
+      "k#$%$%(!A@ % &)"  ; 5 ATerm
+      "@#$&$&*AA@@% &&"  ; 6 STerm
+      "k#$'$'(!!@ % &)"  ; 7 ATerm after Upper or Lower
+      "k#$($((!A@k% &k"  ; 8 ATerm Close* Sp+
+      "k#$)$)(!A@k% &)"  ; 9 ATerm Close+
+      "@#$*$**AA@@% &@"  ; 10 STerm Close* Sp+
+      "+cd+d++!a`+e+f+"  ; 11 SB8 scan, needs Lower
+      ""))
 
   ;; The lowest marked lane is a control, non-ASCII, or sentence terminator.
   ;; Borrow can mark later lanes, so only the first mark can be used.
@@ -528,96 +456,55 @@
            (qst (fx- (fxxor w 17802464409370431) 282578800148737)))
       (fxand (fxor w (fxor ctl (fxor dot (fxor exc qst)))) 36170086419038336)))
 
-  ;; Skips printable ASCII through the lane before the first sentence terminator.
+  ;; End of the printable ASCII from byte i that holds no sentence terminator, as far as whole 7-byte words show it.
   (def- sb-ascii-skip ((s str) (n i64) (i i64)) -> i64
-    (if (fx<= (fx+ i 7) n)
+    (if (fx> (fx+ i 7) n)
+      i
       (let ((m (sb-plain7-mask (bytes-u56-at s i))))
-        (if (fx= m 0) (sb-ascii-skip s n (fx+ i 7)) (fx+ i (fxshr (i64-ctz m) 3))))
-      i))
+        (if (fx= m 0) (sb-ascii-skip s n (fx+ i 7)) (fx+ i (fxshr (i64-ctz m) 3))))))
 
-  ;; Looks up Sentence_Break directly for two-byte scalars and for whole OLetter blocks.
-  (def- sb-at ((d i64)) -> i64
-    (let ((cp (fxshr d 3)))
-      (cond
-        ((and (fx= (fxand d 7) 2)
-              (fx> (fxand (fxshr (fx- (byte (sd/sb-two-byte) (fx- (fxshr cp 2) 32)) 35) (fxand cp 3)) 1) 0))
-         9)
-        ((and (fx>= cp 20480) (fx< cp 53248) (fx> (fxand (fxshr 7136 (fxshr cp 12)) 1) 0)) 9)
-        (t (sd/seg-sb (seg-at cp))))))
+  ;; Skips scalars from byte i that keep a text with no open SATerm (states 0 and 1) that way, returning (next state).
+  (def- s-run ((s str) (n i64) (i i64) (st i64)) -> (values i64 i64)
+    (if (fx> (fx+ i 7) n)
+      (values i st)
+      (let ((w (bytes-u56-at s i)))
+        (cond
+          ((fx= (fxand w 128) 0)
+           (let* ((m (sb-plain7-mask w)) (e (if (fx= m 0) (sb-ascii-skip s n (fx+ i 7)) (fx+ i (fxshr (i64-ctz m) 3)))))
+             (if (fx= e i)
+               (values i st)
+               (let ((lo (fxor (byte s (fx- e 1)) 32)))
+                 (s-run s n e (if (and (fx>= lo 97) (fx<= lo 122)) 1 0))))))
+          ((and (u/w3x2? w) (fx> (fxand (fxand (fxshr 7136 (fxand w 15)) (fxshr 7136 (fxand (fxshr w 24) 15))) 1) 0))
+           (s-run s n (fx+ i 6) 0))
+          (t
+           (let* ((l (if (u/w2? w) 2 3))
+                  (k (cond ((fx= l 2) (sd/seg-w2 w)) ((u/w3? w) (sd/seg-w3 w)) (t (sd/seg-bad))))
+                  (v (next-of (s-dfa) (sd/seg-scol) st k)))
+             (if (fx<= v 33) (s-run s n (fx+ i l) (fxand v 31)) (values i st))))))))
 
-  ;; Offset and class (offset * 16 + class) of the first code point at or after byte i whose class stops the SB8
-  ;; scan (OLetter, Upper, Lower, ParaSep or SATerm); n * 16 when there is none.
-  (def- sb8-stop ((s str) (n i64) (i i64)) -> i64
+  ;; Walks the sentence boundaries from byte i (self-tail-recursive for O(1) Wasm32 stack); pend is the boundary
+  ;; state 11 holds back.
+  (def- s-walk ((s str) (n i64) (i i64) (st i64) (pend i64) (acc (list i64))) -> (res/Result (list i64) str)
     (if (fx>= i n)
-      (fxshl n 4)
-      (let ((d (dec-at s i n)))
-        (if (fx< d 0)
-          (fxshl n 4)
-          (let ((c (sb-at d)))
-            (if (or (fx= c 9) (fx= c 8) (fx= c 7) (para? c) (saterm? c))
-              (fxor (fxshl i 4) c)
-              (sb8-stop s n (fx+ i (fxand d 7)))))))))
+      (res/Ok (cons n (if (fx= st 11) (cons pend acc) acc)))
+      (with-code s i n k j
+        (let* ((v (next-of (s-dfa) (sd/seg-scol) st k)) (nx (fxand v 31)))
+          (cond
+            ((fx= k (sd/seg-bad)) (bad i))
+            ;; s-run leaves a four-byte scalar to this loop.
+            ((and (fx< v 64) (fx> nx 1)) (s-walk s n j nx pend acc))
+            (t
+             (let ((a1 (cond ((fx< v 64) acc) ((fx< v 96) (cons i acc)) ((fx= st 11) (cons pend acc)) (t acc)))
+                   (p1 (if (and (fx= nx 11) (not (fx= st 11))) i pend)))
+               (if (and (fx<= nx 1) (fx< j n) (fx< (byte s j) 240))
+                 (bind ((j2 i64) (st2 i64)) (s-run s n j nx) (s-walk s n j2 st2 p1 a1))
+                 (s-walk s n j nx p1 a1)))))))))
 
-  ;; Sentence walk (self-tail-recursive for O(1) Wasm32 stack): fast-paths plain ASCII letters, digits, and space.
-  (def- s-walk ((s str) (n i64) (i i64) (x i64) (p2 i64) (p1 i64) (term i64) (sp bool) (memo i64)
-                (acc (list i64))) -> (res/Result (list i64) str)
-    (if (fx>= i n)
-      (res/Ok (reverse (if (fx> n 0) (cons n acc) acc)))
-      (let ((b (byte s i)))
-        (if (and (fx< b 128) (fx= term 0) (fx>= x 0) (not (para? x))
-                 (fx>= b 32) (not (or (fx= b 46) (fx= b 33) (fx= b 63))))
-          (let ((nx (fx+ i 1)))
-            (if (or (fx>= (fx+ i 2) n) (fx>= (byte s nx) 128) (fx>= (byte s (fx+ i 2)) 128))
-              (if (fx= b 32)
-                (s-walk s n nx 6 p1 6 0 sp memo acc)
-                (let ((c (sd/seg-sb (seg-at b))))
-                  (s-walk s n nx c -1 c 0 sp memo acc)))
-              (let* ((j0 (sb-ascii-skip s n i)) (j (if (fx> j0 i) j0 nx))
-                     (c (sd/seg-sb (seg-at (byte s (fx- j 1))))))
-                ;; When the next scalar is an ATerm, it copies this final class into p2.
-                (s-walk s n j c -1 c 0 sp memo acc))))
-          (let ((d (dec-lead s i n b)))
-            (if (fx< d 0)
-              (bad i)
-              (let* ((j (fx+ i (fxand d 7))) (c (sb-at d)))
-                (cond
-                  ((and (fx= c 9) (fx>= x 0) (not (para? x))) (s-walk s n j 9 p1 9 0 sp memo (if (fx> term 0) (cons i acc) acc)))
-                  ((and (fx= term 0) (fx>= x 0) (not (para? x)) (plain-sb? c)) (s-walk s n j c p1 c 0 sp memo acc))
-                  (t (bind ((np2 i64) (np1 i64) (nterm i64) (nsp bool) (nm i64) (brk bool))
-                           (s-step s n i c x p2 p1 term sp memo)
-                       (s-walk s n j c np2 np1 nterm nsp nm (if brk (cons i acc) acc))))))))))))
-
-  ;; A Sentence_Break class that neither opens a SATerm context, attaches by SB5 nor ends a paragraph: outside an
-  ;; open context (and not after ParaSep) only SB4 can break, so such a code point never does.
-  (def- plain-sb? ((c i64)) -> bool
-    (not (or (fx= c 11) (fx= c 13) (fx= c 3) (fx= c 5) (para? c))))
-
-  ;; Computes one sentence-break transition for Sentence_Break c at byte i, returning (p2 p1 term sp memo brk).
-  (def- s-step ((s str) (n i64) (i i64) (c i64) (x i64) (p2 i64) (p1 i64) (term i64) (sp bool)
-                (memo i64)) -> (values i64 i64 i64 bool i64 bool)
-    (let* ((attach (and (or (fx= c 3) (fx= c 5)) (fx>= x 0) (not (para? x))))
-           (m (if (and (fx= term 11) (not attach) (fx> i 0) (not (para? x)) (or (fx< memo 0) (fx> i (fxshr memo 4))))
-                (sb8-stop s n i)
-                memo))
-           (brk (cond ((fx< x 0) nil)
-                      ((and (fx= x 1) (fx= c 2)) nil)
-                      ((para? x) t)
-                      (attach nil)
-                      ((and (fx= p1 11) (fx= c 10)) nil)
-                      ((and (or (fx= p2 8) (fx= p2 7)) (fx= p1 11) (fx= c 8)) nil)
-                      ((and (fx= term 11) (fx= (fxand m 15) 7)) nil)
-                      ((and (fx> term 0) (or (fx= c 12) (saterm? c))) nil)
-                      ((and (fx> term 0) (not sp) (or (fx= c 14) (fx= c 6) (para? c))) nil)
-                      ((and (fx> term 0) (or (fx= c 6) (para? c))) nil)
-                      ((fx> term 0) t)
-                      (t nil))))
-      (if attach
-        (values p2 p1 term sp m nil)
-        (values p1 c
-                (cond ((saterm? c) c) ((and (fx> term 0) (fx= c 14) (not sp)) term) ((and (fx> term 0) (fx= c 6)) term) (t 0))
-                (cond ((saterm? c) nil) ((fx= c 6) t) (t sp))
-                m brk))))
+  ;; Every sentence boundary of s, last first.
+  (def sentence-cuts ((s str)) -> (res/Result (list i64) str)
+    (s-walk s (len s) 0 4 0 nil))
 
   ;; Every sentence boundary of s as byte offsets, 0 and (len s) included.
   (def sentence-bounds ((s str)) -> (res/Result (list i64) str)
-    (s-walk s (len s) 0 -1 -1 -1 0 nil -1 (list 0))))
+    (ascending (sentence-cuts s))))

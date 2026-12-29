@@ -31,6 +31,7 @@
   (import unicode_case :as cs)
   (import unicode_seg :as sg)
   (import unicode_data_prop :as pd)
+  (import unicode_data_seg :as sd)
 
   ;; The Unicode Character Database version every table was generated from.
   (def unicode-version () -> str
@@ -88,10 +89,9 @@
   (def- cps-loop ((s str) (n i64) (i i64) (acc (list i64))) -> (res/Result (list i64) str)
     (if (fx>= i n)
       (res/Ok (reverse acc))
-      (let ((d (u/dec s i n)))
-        (if (fx< d 0)
-          (res/Err (cat "unicode: invalid UTF-8 at byte " (str i)))
-          (cps-loop s n (fx+ i (fxand d 7)) (cons (fxshr d 3) acc))))))
+      (u/with-scalar s i n cp j
+        (cps-loop s n j (cons cp acc))
+        (res/Err (cat "unicode: invalid UTF-8 at byte " (str i))))))
 
   ;; The scalar values of x in order.
   (def (utf8-code-points a) ((x a)) -> (res/Result (list i64) str)
@@ -125,30 +125,28 @@
               (res/Ok k)
               (res/Err (cat "unicode: invalid UTF-8 at byte " (str (fx- -1 k))))))))))
 
-  ;; True when i is an exact integer index into string x.
-  (def- (index-in? a b) ((x a) (i b)) -> bool
-    (and (stringp x) (fixnump i) (let (((s str) (cast x)) ((k i64) (cast i))) (and (fx>= k 0) (fx< k (len s))))))
+  ;; body with s and k bound to string x and index i when i is an exact integer index into x, else -1.
+  (defmacro with-index (x i s k body)
+    `(if (and (stringp ,x) (fixnump ,i))
+       (let (((,s str) (cast ,x)) ((,k i64) (cast ,i)))
+         (if (and (fx>= ,k 0) (fx< ,k (len ,s))) ,body -1))
+       -1))
 
   ;; Scalar at byte i of x, or -1 when x is not a string, i is out of range or the bytes there are ill-formed.
   (def (utf8-decode-at a b) ((x a) (i b)) -> i64
-    (if (index-in? x i)
-      (let* (((s str) (cast x)) ((k i64) (cast i)) (d (u/dec s k (len s)))) (if (fx< d 0) -1 (fxshr d 3)))
-      -1))
+    (with-index x i s k (let ((d (u/dec s k (len s)))) (if (fx< d 0) -1 (fxshr d 3)))))
 
   ;; Byte offset just after the scalar at byte i of x, or -1 under the conditions of utf8-decode-at.
   (def (utf8-next a b) ((x a) (i b)) -> i64
-    (if (index-in? x i)
-      (let* (((s str) (cast x)) ((k i64) (cast i)) (d (u/dec s k (len s)))) (if (fx< d 0) -1 (fx+ k (fxand d 7))))
-      -1))
+    (with-index x i s k (let ((d (u/dec s k (len s)))) (if (fx< d 0) -1 (fx+ k (fxand d 7))))))
 
   ;; Folds f over the scalars of s from byte i, reading each maximal ill-formed subpart as U+FFFD.
   (def- (fold-loop b !e) ((s str) (n i64) (i i64) (acc b) (f (fn (b i64) b !e))) -> b !e
     (if (fx>= i n)
       acc
-      (let ((d (u/dec s i n)))
-        (if (fx< d 0)
-          (fold-loop s n (fx+ i (u/bad-len s i n)) (funcall f acc 65533) f)
-          (fold-loop s n (fx+ i (fxand d 7)) (funcall f acc (fxshr d 3)) f)))))
+      (u/with-scalar s i n cp j
+        (fold-loop s n j (funcall f acc cp) f)
+        (fold-loop s n (fx+ i (u/bad-len s i n)) (funcall f acc 65533) f))))
 
   ;; (f ... (f (f init cp0) cp1) ...) over the scalars of x, never raising: each maximal ill-formed subpart is passed as U+FFFD, and a non-string x folds nothing.
   (def (cp-fold a b !e) ((x a) (init b) (f (fn (b i64) b !e))) -> b !e
@@ -297,19 +295,19 @@
 
   ;; Segmentation (UAX #29)
 
-  ;; The substrings of s between consecutive boundaries bs (offsets in order, 0 first).
-  (def- pieces ((s str) (bs (list i64)) (acc (list str))) -> (list str)
-    (if (or (null bs) (null (cdr bs)))
-      (reverse acc)
-      (pieces s (cdr bs) (cons (sub s (car bs) (cadr bs)) acc))))
+  ;; The substrings of s that end at e and at each boundary of bs (offsets in descending order, 0 last), before acc.
+  (def- pieces ((s str) (e i64) (bs (list i64)) (acc (list str))) -> (list str)
+    (if (null bs)
+      acc
+      (pieces s (car bs) (cdr bs) (cons (sub s (car bs) e) acc))))
 
-  ;; Splits a string at the boundaries a segmenter returns.
+  ;; Splits a string at the boundaries, last first, that a segmenter returns.
   (def- split-with ((r (res/Result (list i64) str)) (s str)) -> (res/Result (list str) str)
-    (match r ((res/Ok bs) (res/Ok (pieces s bs nil))) ((res/Err e) (res/Err e))))
+    (match r ((res/Ok bs) (res/Ok (pieces s (car bs) (cdr bs) nil))) ((res/Err e) (res/Err e))))
 
   ;; The extended grapheme clusters of x (UAX #29, emoji ZWJ sequences and Indic conjuncts included).
   (def (graphemes a) ((x a)) -> (res/Result (list str) str)
-    (with-str x s (split-with (sg/grapheme-bounds s) s)))
+    (with-str x s (split-with (sg/grapheme-cuts s) s)))
 
   ;; Number of extended grapheme clusters of x.
   (def (grapheme-count a) ((x a)) -> (res/Result i64 str)
@@ -323,13 +321,11 @@
 
   ;; The grapheme cluster boundary after the boundary i of x (0, or a value grapheme-next returned), or -1 when x is not a string, i is not in 0..(len x) - 1 or the UTF-8 at i is ill-formed.
   (def (grapheme-next a b) ((x a) (i b)) -> i64
-    (if (index-in? x i)
-      (let (((s str) (cast x)) ((k i64) (cast i))) (sg/grapheme-next s k (len s)))
-      -1))
+    (with-index x i s k (sg/grapheme-next s k (len s))))
 
   ;; The UAX #29 word segments of x: words, and the spaces and punctuation between them.
   (def (words a) ((x a)) -> (res/Result (list str) str)
-    (with-str x s (split-with (sg/word-bounds s) s)))
+    (with-str x s (split-with (sg/word-cuts s) s)))
 
   ;; Word boundaries of x as byte offsets, 0 and (len x) included.
   (def (word-bounds a) ((x a)) -> (res/Result (list i64) str)
@@ -337,7 +333,7 @@
 
   ;; The UAX #29 sentences of x.
   (def (sentences a) ((x a)) -> (res/Result (list str) str)
-    (with-str x s (split-with (sg/sentence-bounds s) s)))
+    (with-str x s (split-with (sg/sentence-cuts s) s)))
 
   ;; Sentence boundaries of x as byte offsets, 0 and (len x) included.
   (def (sentence-bounds a) ((x a)) -> (res/Result (list i64) str)
@@ -389,28 +385,26 @@
   (def- ri? ((cp i64)) -> bool
     (and (fx>= cp 127462) (fx<= cp 127487)))
 
-  ;; Columns of a finished cluster whose first scalar is first (-1: no cluster yet): 2 for a regional-indicator
-  ;; pair (ri: its second scalar is one too) or an emoji with U+FE0F (vs), else the first scalar's class, with amb
-  ;; for East Asian ambiguous.
-  (def- cluster-cols ((first i64) (ri bool) (vs bool) (amb i64)) -> i64
-    (cond
-      ((fx< first 0) 0)
-      ((and vs (emoji? first)) 2)
-      ((and (fx>= first 32) (fx< first 127)) 1)
-      ((fx= first 65533) amb)
-      ((and ri (ri? first)) 2)
-      (t (let ((w (width-class first))) (if (fx= w 3) amb w)))))
+  ;; Columns of a cluster whose first scalar is cp, before any U+FE0F or second regional indicator: its width class,
+  ;; with amb for East Asian ambiguous.
+  (def- first-cols ((cp i64) (amb i64)) -> i64
+    (let ((w (cond ((and (fx>= cp 128) (fx< cp 2048))
+                    (fxand (fxshr (fx- (byte (pd/width-two-byte) (fx- (fxshr cp 1) 64)) 35) (fxshl (fxand cp 1) 1)) 3))
+                   ((and (fx>= cp 44032) (fx<= cp 55203)) 2)
+                   (t (pd/misc-width (pd/misc-of cp))))))
+      (if (fx= w 3) amb w)))
 
-  ;; True when all 7 bytes of w = (bytes-u56-at s i) are printable ASCII 0x20..0x7E.
-  (defmacro printable7? (w)
+  ;; Zero when all 7 bytes of w = (bytes-u56-at s i) are printable ASCII 0x20..0x7E, else its lowest set bit marks the
+  ;; first other byte.
+  (defmacro printable7-mask (w)
     `(let ((w# ,w))
-       (fx= (fxand (fxor w# (fxor (fx- w# 9042521604759584) (fx+ w# 282578800148737))) 36170086419038336) 0)))
+       (fxand (fxor w# (fxor (fx- w# 9042521604759584) (fx+ w# 282578800148737))) 36170086419038336)))
 
-  ;; Tight 7-byte SWAR printable-ASCII run scanner for display-width, returning (values next-i last-first next-acc).
-  (def- width-ascii7 ((s str) (n i64) (i i64) (first i64) (acc i64)) -> (values i64 i64 i64)
-    (if (and (fx<= (fx+ i 7) n) (printable7? (bytes-u56-at s i)))
-      (width-ascii7 s n (fx+ i 7) (byte s (fx+ i 6)) (fx+ acc 7))
-      (values i first acc)))
+  ;; End of the run of 7-byte printable ASCII words from byte i.
+  (def- width-ascii7 ((s str) (n i64) (i i64)) -> i64
+    (if (and (fx<= (fx+ i 7) n) (fx= (printable7-mask (bytes-u56-at s i)) 0))
+      (width-ascii7 s n (fx+ i 7))
+      i))
 
   ;; Single-return 7-byte SWAR scanner for display-width: kind=0 skips 3B CJK/Kana (gcb=0, width 2), kind=1 skips
   ;; 2B Cyrillic U+0410..U+044F (gcb=0, width amb), kind=2 skips 7B 0xF8..0xFF invalid-UTF-8 runs (7x U+FFFD).
@@ -436,46 +430,55 @@
           ((fx= (fxand w 70079542436886776) 70079542436886776) (width-skip s n (fx+ i 7) 2 (fx+ cnt 7)))
           (t cnt)))))
 
-  ;; One pass over s from byte i, reading each maximal ill-formed subpart as U+FFFD (no repaired copy). Enters 7B
-  ;; SWAR on printable ASCII and CJK/Kana/Cyrillic runs, and 7B SWAR on 0xF8..0xFF invalid runs (in cold d<0 path);
-  ;; strictly self-tail-recursive for O(1) Wasm32 stack.
-  (def- width-scan ((s str) (n i64) (i i64) (amb i64) (st i64) (first i64) (pos i64) (ri bool) (vs bool) (acc i64))
-                    -> i64
+  ;; Scalar * 1024 + class code * 8 + byte length at byte i < n; class code seg-bad for ill-formed UTF-8.
+  (defmacro cp-code (s i n)
+    `(let ((w# (if (fx<= (fx+ ,i 4) ,n) (bytes-u32-at ,s ,i) 0)))
+       (cond
+         ((u/w2? w#) (fxor (fxshl (u/cp2 w# (fxshr w# 8)) 10) (fxor (fxshl (sd/seg-w2 w#) 3) 2)))
+         ((u/w3? w#)
+          (fxor (fxshl (u/cp3 w# (fxshr w# 8) (fxshr w# 16)) 10) (fxor (fxshl (sd/seg-w3 w#) 3) 3)))
+         (t (let ((d# (u/dec ,s ,i ,n)))
+              (if (fx< d# 0)
+                (fxshl (sd/seg-bad) 3)
+                (fxor (fxshl (fxshr d# 3) 10) (fxor (fxshl (sd/seg-code (fxshr d# 3)) 3) (fxand d# 7)))))))))
+
+  ;; One pass over s from byte i, reading each maximal ill-formed subpart as U+FFFD (no repaired copy). acc counts
+  ;; the current cluster by its first scalar (first, cw columns); U+FE0F after an emoji and the second regional
+  ;; indicator of a pair raise it to 2. Runs of printable ASCII, CJK, kana, Cyrillic and 0xF8..0xFF go a word at a
+  ;; time; strictly self-tail-recursive for O(1) Wasm32 stack.
+  (def- width-scan ((s str) (n i64) (i i64) (amb i64) (st i64) (first i64) (cw i64) (acc i64)) -> i64
     (if (fx>= i n)
-      (fx+ acc (cluster-cols first ri vs amb))
+      acc
       (let ((b (byte s i)))
         (if (and (fx>= b 32) (fx< b 127))
-          (if (fx= (fxand st 15) 7)
-            (width-scan s n (fx+ i 1) amb 0 first (fx+ pos 1) ri vs acc)
-            (let ((acc1 (fx+ acc (cluster-cols first ri vs amb))))
-              (if (and (fx<= (fx+ i 8) n) (printable7? (bytes-u56-at s (fx+ i 1))))
-                (bind ((i2 i64) (f2 i64) (a2 i64)) (width-ascii7 s n (fx+ i 8) (byte s (fx+ i 7)) (fx+ acc1 7))
-                  (width-scan s n i2 amb 0 f2 1 nil nil a2))
-                (width-scan s n (fx+ i 1) amb 0 b 1 nil nil acc1))))
-          (let ((d (u/dec s i n)))
-            (if (fx< d 0)
+          (if (sg/grapheme-prepend? st)
+            (width-scan s n (fx+ i 1) amb (sg/grapheme-other) first cw acc)
+            (let* ((m (if (fx<= (fx+ i 8) n) (printable7-mask (bytes-u56-at s (fx+ i 1))) 128))
+                   (j (if (fx= m 0) (width-ascii7 s n (fx+ i 8)) (fx+ (fx+ i 1) (fxshr (i64-ctz m) 3)))))
+              (width-scan s n j amb (sg/grapheme-other) (byte s (fx- j 1)) 1 (fx+ acc (fx- j i)))))
+          (let* ((x (cp-code s i n)) (k (fxand (fxshr x 3) 127)) (cp (fxshr x 10)))
+            (if (fx= k (sd/seg-bad))
               (let ((j (fx+ i (u/bad-len s i n))))
-                (if (fx= (fxand st 15) 7)
-                  (width-scan s n j amb 0 first (fx+ pos 1) ri vs acc)
+                (if (sg/grapheme-prepend? st)
+                  (width-scan s n j amb (sg/grapheme-other) first cw acc)
                   (let ((c (if (fx>= b 248) (width-skip s n j 2 0) 0)))
-                    (width-scan s n (fx+ j c) amb 0 65533 1 nil nil
-                      (fx+ (fx+ acc (cluster-cols first ri vs amb)) (fx* c amb))))))
-              (let* ((cp (fxshr d 3)) (j (fx+ i (fxand d 7))) (r (sg/grapheme-step st cp)))
-                (if (fx>= r 512)
-                  (let ((acc1 (fx+ acc (cluster-cols first ri vs amb))))
-                    (if (and (fx>= cp 1040) (fx<= cp 40959) (or (fx>= cp 16384) (fx<= cp 1103)))
-                      (let* ((k (if (fx>= cp 16384) 0 1)) (c (width-skip s n j k 0)))
-                        (width-scan s n (fx+ j (fx* c (fx- 3 k))) amb 0 cp 1 nil nil
-                          (fx+ acc1 (fx* c (if (fx= k 0) 2 amb)))))
-                      (width-scan s n j amb (fxand r 511) cp 1 nil nil acc1)))
-                  (width-scan s n j amb r first (fx+ pos 1) (or ri (and (fx= pos 1) (ri? cp))) (or vs (fx= cp 65039)) acc)))))))))
+                    (width-scan s n (fx+ j c) amb (sg/grapheme-other) 65533 amb (fx+ acc (fx* (fx+ c 1) amb))))))
+              (let* ((j (fx+ i (cond ((fx< b 224) (if (fx< b 128) 1 2)) ((fx< b 240) 3) (t 4)))) (r (sg/grapheme-code-step st k)))
+                (cond
+                  ((fx< r 64)
+                   (let ((w (if (or (and (fx= cp 65039) (emoji? first)) (and (ri? cp) (ri? first))) 2 cw)))
+                     (width-scan s n j amb (fxand r 31) first w (fx+ acc (fx- w cw)))))
+                  ((and (fx>= cp 1040) (fx<= cp 40959) (or (fx>= cp 16384) (fx<= cp 1103)))
+                   (let* ((q (if (fx>= cp 16384) 0 1)) (c (width-skip s n j q 0)) (w (if (fx= q 0) 2 amb)))
+                     (width-scan s n (fx+ j (fx* c (fx- 3 q))) amb (sg/grapheme-other) cp w (fx+ acc (fx* (fx+ c 1) w)))))
+                  (t (let ((w (first-cols cp amb))) (width-scan s n j amb (fxand r 31) cp w (fx+ acc w))))))))))))
 
   ;; Columns of x on a terminal: the sum over its grapheme clusters, each as wide as its first character, or 2 for
   ;; an emoji with U+FE0F or a regional-indicator flag pair; each maximal ill-formed subpart counts as U+FFFD (an
   ;; East Asian ambiguous character) and a non-string as 0. Linear, with no copy of the input.
   (def- (width-of a) ((x a) (amb i64)) -> i64
     (if (stringp x)
-      (let (((s str) (cast x))) (width-scan s (len s) 0 amb (sg/grapheme-start) -1 0 nil nil 0))
+      (let (((s str) (cast x))) (width-scan s (len s) 0 amb (sg/grapheme-start) -1 0 0))
       0))
 
   ;; Terminal columns of x with East Asian ambiguous characters one column wide.
