@@ -9,8 +9,8 @@
 ;;;      kernel roots of Section 3.2; the typed adapters are never callable), scanner probes, WC-ROOT-COUNT = 20,
 ;;;      lib/os/whole_mods/whole_ceilings.aln imports only result, and the advisory adapters (ONESHOT refusal, one timestamp,
 ;;;      lease boundary, FsStore sink-16 refusal).
-;;;   2. The zero-edit set (Section 2.2: the explicit set plus the landed crypto-owned-path-p and alienfs-owned-path-p
-;;;      predicates of tests/os/fs/run_os_fs_modularity_test.aln, evaluated from their parsed source) against --base-ref.
+;;;   2. The zero-edit set (Section 2.2: zero-edit-path-p of lib/devtools/os_git_audit.aln, the frozen paths plus the
+;;;      crypto-owned and AlienFS-owned ones) against --base-ref.
 ;;;      AlienFS test drivers under tests/os/ are excluded from the AlienFS portion of that set.
 ;;;      Accepting protected edits in separate ordinary commits lets upstream changes coexist with Whole-Access work.
 ;;;      Merge-authored edits are checked when the merge or its ancestry contains Whole-Access work.
@@ -23,7 +23,9 @@
 
 (import result :as res)
 (import str :as s)
-(import os_git_audit :as ga)
+(import devtools.os_git_audit :as ga)
+(import os_git_audit :as gf)
+(import os_path_owners :only (rule-problem))
 (import sh :as sh)
 (import os.access :as acc)
 (import os.net_access :as net)
@@ -698,79 +700,6 @@
 
 ;; 2. Zero-edit set (Section 2.2)
 
-;; Frozen Section 2.2 paths are protected even without a dirty Whole-Access path.
-;; Crypto and the fs_ prefix are covered by their respective ownership predicates.
-(def- explicit-protected-p ((p str)) -> bool
-  (or (s/starts-with p "src/") (s/starts-with p ".github/workflows/")
-      (s/starts-with p "lib/os/access")
-      (s/starts-with p "lib/os/net_wl_") (s/starts-with p "lib/os/vault_") (s/starts-with p "bench/verify/vault/")
-      (member-p p (list "lib/os/net_mods/net_access.aln" "lib/os/ui_access.aln" "lib/os/dev_access.aln" "lib/os/boot_mods/boot_access.aln"
-                        "lib/os/net_proto_mods/net_ipv6_access.aln" "lib/os/net_proto_mods/net_tcp_srv_access.aln" "lib/os/ui_v2_sm.aln"
-                        "lib/os/sys.aln"))
-      (s/starts-with p "examples/alien_os/embedded/")
-      (and (s/starts-with p "bench/verify/os/")
-           (not (member-p p (list "bench/verify/os/OsWholeSystemExtracted.lean" "bench/verify/os/OsWholeSystemSafety.lean"
-                                  "bench/verify/os/OsWholeSystemObligations.lean"
-                                  "bench/verify/os/AlienOsWholeSystemCert.lean"))))))
-
-;; The body of the landed (def- name ((p str)) -> bool BODY) predicate in forms (nil when absent or reshaped).
-(def- landed-pred ((forms any) (name str)) -> any
-  (cond
-    ((null forms) nil)
-    ((and (pairp (car forms)) (or (eq (car (car forms)) 'def-) (eq (car (car forms)) 'def)) (pairp (cdr (car forms)))
-          (equal (str (car (cdr (car forms)))) name))
-     (let ((f (car forms)))
-       (if (equal (str (car (car (car (cdr (cdr f)))))) "p") (car (cdr (cdr (cdr (cdr (cdr f)))))) nil)))
-    (t (landed-pred (cdr forms) name))))
-
-;; A predicate argument: the path for the symbol p, a string literal as itself, else nil (unsupported).
-(def- pred-arg ((e any) (p str)) -> (? str)
-  (cond ((stringp e) e) ((and (symbolp e) (equal (str e) "p")) p) (t nil)))
-
-;; Evaluate a landed path predicate body over p (or, and, not, equal, s/starts-with, s/contains): 1 true, 0 false,
-;; -1 when the body uses any other form (the caller fails closed).
-(def- pred-eval ((e any) (p str)) -> i64
-  (if (not (and (pairp e) (symbolp (car e))))
-    -1
-    (let ((h (str (car e)))
-          (as (cdr e)))
-      (cond
-        ((equal h "or") (pred-fold as p 0 0))
-        ((equal h "and") (pred-fold as p 1 1))
-        ((equal h "not") (let ((v (pred-eval (car as) p))) (if (fx< v 0) -1 (fx- 1 v))))
-        ((member-p h (list "equal" "s/starts-with" "s/contains"))
-         (let ((a (pred-arg (car as) p))
-               (b (pred-arg (car (cdr as)) p)))
-           (cond
-             ((or (null a) (null b) (not (null (cdr (cdr as))))) -1)
-             ((cond
-                ((equal h "equal") (equal a b))
-                ((equal h "s/contains") (s/contains a b))
-                (t (s/starts-with a b)))
-              1)
-             (t 0))))
-        (t -1)))))
-
-;; Fold or (unit 0) or and (unit 1) over every argument; any unsupported argument makes the fold -1.
-(def- pred-fold ((as any) (p str) (unit i64) (acc i64)) -> i64
-  (if (null as)
-    acc
-    (let ((v (pred-eval (car as) p)))
-      (if (fx< v 0) -1 (pred-fold (cdr as) p unit (if (fx= v unit) acc (fx- 1 unit)))))))
-
-;; The landed crypto-owned-path-p and alienfs-owned-path-p bodies of tests/os/fs/run_os_fs_modularity_test.aln.
-(def- landed-preds ((root str)) -> (list any) (!fs-ro !try)
-  (let ((forms (parse-lisp (read-file (sh/path-join root "tests/os/fs/run_os_fs_modularity_test.aln")))))
-    (list (landed-pred forms "crypto-owned-path-p") (landed-pred forms "alienfs-owned-path-p"))))
-
-;; Protect frozen and crypto-owned paths and AlienFS-owned paths outside tests/os/.
-;; Return -1 if a landed predicate cannot be evaluated.
-(def- protected-path ((p str) (preds (list any))) -> i64
-  (let ((c (pred-eval (at preds 0) p)) (a (pred-eval (at preds 1) p)))
-    (cond ((or (fx< c 0) (fx< a 0)) -1)
-          ((or (explicit-protected-p p) (fx= c 1) (and (fx= a 1) (not (s/starts-with p "tests/os/")))) 1)
-          (t 0))))
-
 ;; The number of strings of xs starting with pre.
 (def- count-prefix ((pre str) (xs (list str)) (n i64)) -> i64
   (if (null xs) n (count-prefix pre (cdr xs) (if (s/starts-with (car xs) pre) (fx+ n 1) n))))
@@ -779,80 +708,75 @@
 (def- member-p ((x str) (xs (list str))) -> bool
   (not (null (member x xs))))
 
-;; The landed predicates classify known paths: lib/acr_tls.aln and lib/x509.aln are crypto-owned,
-;; tests/os/fs/run_os_fs_modularity_test.aln is AlienFS-owned, and no path of this change set is either.
-(def- preds-self-check ((preds (list any))) -> bool !io
-  (chk (and (not (null (at preds 0))) (not (null (at preds 1))) (fx= (pred-eval (at preds 0) "lib/acr_tls.aln") 1)
-            (fx= (pred-eval (at preds 0) "lib/pki_mods/x509.aln") 1) (fx= (pred-eval (at preds 1) "tests/os/fs/run_os_fs_modularity_test.aln") 1)
-            (fx= (protected-path "lib/os/whole_mods/whole_access.aln" preds) 0) (fx= (protected-path "tools/os_whole_audit.aln" preds) 0)
-            (fx= (protected-path "tests/run_os_whole_kernel_test.aln" preds) 0)
-            (fx= (protected-path "bench/verify/os/OsWholeSystemSafety.lean" preds) 0)
-            (fx= (protected-path "bench/verify/os/OsAccessSafety.lean" preds) 1)
-            (fx= (protected-path "lib/os/boot_mods/boot_access.aln" preds) 1))
-       "the landed crypto-owned-path-p and alienfs-owned-path-p classify their reference paths" t))
+;; The path rules classify known paths. No path of the kernel's own change set is protected.
+(def- rules-self-check () -> bool !io
+  (chk (and (ga/crypto-owned-path-p "lib/acr_tls.aln") (ga/crypto-owned-path-p "lib/pki_mods/x509.aln")
+            (ga/alienfs-owned-path-p "tests/os/fs/run_os_fs_modularity_test.aln")
+            (not (ga/zero-edit-path-p "lib/os/whole_mods/whole_access.aln")) (not (ga/zero-edit-path-p "tools/os_whole_audit.aln"))
+            (not (ga/zero-edit-path-p "tests/run_os_whole_kernel_test.aln"))
+            (not (ga/zero-edit-path-p "bench/verify/os/OsWholeSystemSafety.lean"))
+            (ga/zero-edit-path-p "bench/verify/os/OsAccessSafety.lean") (ga/zero-edit-path-p "lib/os/boot_mods/boot_access.aln"))
+       "the ownership rules classify their reference paths" t))
 
-;; Read the shared module's crypto predicate to check the entire AST, including unused path prefixes.
-(def- crypto-pred-parity ((root str) (preds (list any))) -> bool (!fs-ro !try)
-  (let* ((forms (parse-lisp (read-file (sh/path-join root "tests/os/os_git_audit.aln"))))
-         (module-body (cddr (car forms)))
-         (shared (landed-pred module-body "crypto-owned-path-p")))
-    (equal shared (car preds))))
+;; Every clause of the ownership rules stands in tests/os/os_path_owners.aln too, so no path changes its owner by accident.
+(def- rules-listed-p ((root str)) -> bool (!io !fs-ro !try)
+  (let ((e (rule-problem (read-file (sh/path-join root "lib/devtools/os_git_audit.aln")))))
+    (chk (equal e "") (cat "the ownership rules are the ones listed in tests/os/os_path_owners.aln" (if (equal e "") "" (cat ": " e))) t)))
 
 ;; Apply the same zero-edit predicate to both the real and fixture histories.
-(def- zero-edit-hits ((snapshot (vec any)) (preds (list any)) (quiet bool)) -> (map str bool) !io
+(def- zero-edit-hits ((snapshot (vec any)) (quiet bool)) -> (map str bool) !io
   (ga/audit-units (at snapshot 1) (at snapshot 2) ga/whole-owned-path-p
-    (lambda (p) (not (fx= (protected-path p preds) 0))) "ZERO_EDIT_HITS" quiet explicit-protected-p))
+    ga/zero-edit-path-p "ZERO_EDIT_HITS" quiet ga/frozen-path-p))
 
 ;; Exercise standalone and coupled dirty edits to frozen and domain-owned files.
-(def- fixture-dirty-zero-edit ((git str) (dir str) (preds (list any))) -> bool (!io !fs !fs-ro !exec !try)
+(def- fixture-dirty-zero-edit ((git str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((src "src/xa_comp.aln") (access "lib/os/access.aln") (crypto "lib/crypto.aln")
         (fs "lib/os/fs_mods/fs_core.aln") (whole "lib/os/whole_mods/whole_access.aln"))
-    (and (ga/fixture-git git dir (list "init" "-qb" "os"))
-         (ga/fixture-write git dir src "compiler base\n")
-         (ga/fixture-write git dir access "access base\n")
-         (ga/fixture-write git dir fs "AlienFS base\n")
-         (ga/fixture-write git dir crypto "crypto base\n")
-         (ga/fixture-write git dir whole "Whole-Access base\n")
-         (ga/fixture-git git dir (list "commit" "-qm" "base"))
-         (fixture-dirty-protected git dir preds src nil (list src))
-         (fixture-dirty-protected git dir preds access nil (list access))
-         (fixture-dirty-protected git dir preds fs nil nil)
-         (fixture-dirty-protected git dir preds crypto nil nil)
-         (fixture-dirty-protected git dir preds fs whole (list fs))
-         (fixture-dirty-protected git dir preds crypto whole (list crypto)))))
+    (and (gf/fixture-git git dir (list "init" "-qb" "os"))
+         (gf/fixture-write git dir src "compiler base\n")
+         (gf/fixture-write git dir access "access base\n")
+         (gf/fixture-write git dir fs "AlienFS base\n")
+         (gf/fixture-write git dir crypto "crypto base\n")
+         (gf/fixture-write git dir whole "Whole-Access base\n")
+         (gf/fixture-git git dir (list "commit" "-qm" "base"))
+         (fixture-dirty-protected git dir src nil (list src))
+         (fixture-dirty-protected git dir access nil (list access))
+         (fixture-dirty-protected git dir fs nil nil)
+         (fixture-dirty-protected git dir crypto nil nil)
+         (fixture-dirty-protected git dir fs whole (list fs))
+         (fixture-dirty-protected git dir crypto whole (list crypto)))))
 
 ;; Assert the exact hit set for unstaged tracked edits.
-(def- fixture-dirty-protected ((git str) (dir str) (preds (list any)) (path str) (whole (? str)) (hits (list str))) -> bool
+(def- fixture-dirty-protected ((git str) (dir str) (path str) (whole (? str)) (hits (list str))) -> bool
   (!io !fs !fs-ro !exec !try)
   (and (sh/write-atomic (sh/path-join dir path) "dirty protected file\n" 420)
        (or (null whole) (sh/write-atomic (sh/path-join dir whole) "dirty Whole-Access file\n" 420))
        (let ((r (ga/scan-branch git dir "HEAD")))
-         (and (equal (at r 0) "") (equal (map-keys (zero-edit-hits r preds t)) hits)))
-       (ga/fixture-git git dir (list "reset" "--hard" "HEAD"))))
+         (and (equal (at r 0) "") (equal (map-keys (zero-edit-hits r t)) hits)))
+       (gf/fixture-git git dir (list "reset" "--hard" "HEAD"))))
 
 ;; Read the fixture verdict through the production audit.
-(def- zero-edit-fixture-verdict ((git str) (dir str) (ref str) (preds (list any))) -> str (!io !fs-ro !exec !try)
+(def- zero-edit-fixture-verdict ((git str) (dir str) (ref str)) -> str (!io !fs-ro !exec !try)
   (let ((r (ga/scan-branch git dir ref)))
-    (ga/verdict (vec (at r 0) (if (equal (at r 0) "") (zero-edit-hits r preds t) (map))))))
+    (ga/verdict (vec (at r 0) (if (equal (at r 0) "") (zero-edit-hits r t) (map))))))
 
 ;; Exercise the production gate against the shared history matrix.
-(def- zero-edit-self-check ((git str) (preds (list any))) -> bool (!io !fs !fs-ro !exec !try)
-  (and (sh/with-temp-dir "r4-osmod-kernel" (lambda (dir) (fixture-dirty-zero-edit git dir preds)))
-       (ga/path-pair-fixtures git 4 (lambda (g dir ref) (zero-edit-fixture-verdict g dir ref preds)))
-       (ga/merge-fixtures git "tests/run_os_whole_kernel_test.aln"
-         (lambda (g dir ref) (zero-edit-fixture-verdict g dir ref preds)))))
+(def- zero-edit-self-check ((git str)) -> bool (!io !fs !fs-ro !exec !try)
+  (and (sh/with-temp-dir "r4-osmod-kernel" (lambda (dir) (fixture-dirty-zero-edit git dir)))
+       (gf/path-pair-fixtures git 4 (lambda (g dir ref) (zero-edit-fixture-verdict g dir ref)))
+       (gf/merge-fixtures git "tests/run_os_whole_kernel_test.aln"
+         (lambda (g dir ref) (zero-edit-fixture-verdict g dir ref)))))
 
 ;; Apply the Section 2.2 zero-edit policy to each Whole-Access unit.
 ;; Returns 1 ok, 0 skipped for an optional unavailable base, or -1 on failure.
 (def- test-zero-edit ((root str) (base str) (strict bool)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((preds (landed-preds root))
-         (git (sh/which "git"))
+  (let* ((git (sh/which "git"))
          (r (if (null git) (vec "skip") (ga/scan-branch git root base)))
          (err (at r 0)))
     (cond
-      ((not (preds-self-check preds)) -1)
-      ((not (chk (crypto-pred-parity root preds) "shared and AlienFS crypto predicates have the same body" t)) -1)
-      ((and (not (null git)) (not (chk (zero-edit-self-check git preds) "kernel zero-edit history and dirty-path fixtures" t))) -1)
+      ((not (rules-self-check)) -1)
+      ((not (rules-listed-p root)) -1)
+      ((and (not (null git)) (not (chk (zero-edit-self-check git) "kernel zero-edit history and dirty-path fixtures" t))) -1)
       ((equal err "skip")
        (let ((reason (cond ((null git) "git not found")
                            ((and (fx> (len r) 3) (not (equal (at r 3) ""))) (at r 3))
@@ -861,7 +785,7 @@
            (progn (print-err (cat "[FAIL] os_whole_kernel: " reason)) -1)
            (progn (print (cat "[SKIP] os_whole_kernel zero-edit: " reason)) 0))))
       ((not (equal err "")) (progn (print-err (cat "[FAIL] os_whole_kernel: " err)) -1))
-      (t (let ((bad (zero-edit-hits r preds nil)))
+      (t (let ((bad (zero-edit-hits r nil)))
            (print (cat "ZERO_EDIT_HITS=" (str (len bad))))
            (if (fx= (len bad) 0)
              (progn (print (cat "[OK] os_whole_kernel: zero-edit units audited against " base)) 1)
