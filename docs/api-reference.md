@@ -2417,6 +2417,18 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Cap:** `!actors`
   - **Description:** Spawn a new OS-thread actor with a private `2 MiB` nursery running `(apply fn args-list)` and return its `pid` (`args-list` must be a proper list before the actor starts).
   - **Type Checking:** Checks `args-list` against `fn`'s parameters like `apply` (refined-newtype and effect-claiming params reject `any`, bare `list`, or raw base values; pass mixed-type args as a `(list ...)` literal).
+- **[`try-spawn` (ACR hook)](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance):**
+  - **Signature:** `(__acr_rt_try_spawn fn args-list) -> (? pid)`
+  - **Cap:** `!actors`
+  - **Description:** Like ACR `spawn`, but returns `nil` at `ALIEN_ACR_MAX_LIVE` before argument encoding/serialization.
+    The non-closure `fn` and improper-list `args-list` checks run before the limit check and still raise at the cap;
+    serialization and later id/memory errors raise only when a slot is available.
+    Right after `DOWN`, a transient `nil` may still occur while an idle worker returns credits, so retry.
+    Available only through an effect-polymorphic ACR hook declaration compiled with `--acr` (matching `_f`'s parameter list
+    to the worker's arity, as in `t84_acr_try_spawn.aln`, so `!actors` workers need no `!dyn`):
+    `(def- (__acr_rt_try_spawn !e) ((_f (fn (any any any) any !e)) _args) -> (? pid) (!actors !e) (progn (self) nil))`.
+    Never use a bare `nil` body: it gets inlined away before the ACR pass replaces `__acr_rt_try_spawn`, silently
+    admitting 0 actors.
 - **[`self`](../src/air/rt/xa_air_rt_w2_par.aln#L878):**
   - **Signature:** `(self)`
   - **Cap:** `!actors`

@@ -48,6 +48,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The ACR guide has a [known problem](acr.md) of persistent Raft clusters (`raft-start-persistent`): two processes on one data
   directory, damage in `wal.bin`, or large writes can lose acknowledged writes or stop the cluster for good. The guide names
   the limits and says what to do until this is repaired.
+- **ACR `try-spawn`:** The `__acr_rt_try_spawn` hook returns `nil` at the live actor limit so a caller can decline
+  work without unwinding. It needs only `!actors`; ordinary `spawn` still raises at the limit.
 - **`make compiler-fast` links again:** `alien-link` wrote every ELF file from one string, so it stopped with `String length
   limit exceeded` when the per-module compiler grew past 64 MiB. It now writes a larger image in blocks of 32 MiB. The
   compiler also expands all of its own macros on the host again. The packed runtime tables had sent its whole macro wave

@@ -1,0 +1,220 @@
+;;; Tight-cap try-spawn, wired at ALIEN_ACR_MAX_LIVE=8 and four workers on both Linux targets.
+;;; Re-exec at ALIEN_ACR_MAX_LIVE=2000 to cover batched live-credit reclamation too.
+;;; Keep the PASS marker on stdout for the standalone executables used by the runners.
+
+(import acr_test_helpers :as th)
+
+;; The ACR pass replaces this non-inlinable stock placeholder with its tagged-val runtime entry.
+(def- (__acr_rt_try_spawn !e) ((_f (fn (any any any) any !e)) _args) -> (? pid) (!actors !e)
+  (progn (self) nil))
+
+;; Fail outside the scopes whose exception behavior is being tested.
+(def- check (ok label)
+  (if ok t (error (cat "try-spawn: " label))))
+
+;; Hold one live slot and prove successful argument transfer and mailbox exchange.
+(def- parked (payload stamp pad) -> any !actors
+  (recv-match
+    ((list 'ping reply) (send reply (list 'pong payload stamp (len pad))))
+    ((:after 10000) (error "parked actor timed out"))))
+
+;; Require the monitored actor to exit normally before reusing its slot.
+(def- wait-down (p) -> bool !actors
+  (check (eq (recv-match ((list 'down q why) :when (equal q p) why) ((:after 10000) nil)) 'normal)
+    "actor did not exit normally"))
+
+;; Check the message exchange before joining the actor.
+(def- stop-child (p payload stamp pad-len) -> bool !actors
+  (monitor p)
+  (send p (list 'ping (self)))
+  (check (equal (recv-match ((list 'pong a b c) (list a b c)) ((:after 10000) nil))
+                (list payload stamp pad-len)) "child did not receive its arguments and reply")
+  (wait-down p))
+
+;; Keep every winner alive. A proper list with heap data exercises the wire argument path,
+;; including the race in which preparation succeeds but another worker takes the last slot.
+(def- hammer (n args won) -> any !actors
+  (if (fx= n 0) won
+    (let ((p (__acr_rt_try_spawn parked args)))
+      (hammer (fx- n 1) args (if (null p) won (cons p won))))))
+
+;; Run a real cleanup while the other actors still hold all eight slots. The original
+;; exception must survive, and the cleanup must reach the instruction after try-spawn.
+(def- cleanup-refusal (parent args) -> any (!actors !try)
+  (let ((result (xa-try (lambda ()
+                          (unwind-protect (error "original try-spawn test error")
+                            (send parent (if (null (__acr_rt_try_spawn parked args)) 'refused 'admitted)))))))
+    (send parent (list 'cleanup (at result 0) (at result 1)))))
+
+;; Start only after all four contenders are ready. Stay live until the main thread has
+;; checked the exact combined winner count, refusals, and the cleanup path.
+(def- contender (parent args) -> any (!actors !try)
+  (send parent (list 'ready (self)))
+  (check (recv-match ('start t) ((:after 10000) nil)) "start barrier timed out")
+  (send parent (list 'winners (hammer 256 args nil)))
+  (recv-match
+    ('cleanup (cleanup-refusal parent args) (recv-match ('stop t) ((:after 10000) nil)))
+    ('stop t)
+    ((:after 10000) (error "contender timed out"))))
+
+;; The direct hook retains the raising spawn's caller-side diagnostics for malformed values.
+(def- check-invalid (f args) -> bool (!actors !try)
+  (let ((old (xa-try (lambda () (spawn f args))))
+        (new (xa-try (lambda () (__acr_rt_try_spawn f args)))))
+    (check (and (eq (at old 0) 'err) (equal old new)) "invalid arguments changed the spawn diagnostic")))
+
+;; A DOWN may arrive just before the scheduler returns the corresponding live credit.
+(def- after-reap (n args) -> pid !actors
+  (let ((p (__acr_rt_try_spawn parked args)))
+    (cond ((pidp p) p)
+          ((fx= n 0) (error "try-spawn never recovered the live slot"))
+          (t (recv-match ((:after 1) (after-reap (fx- n 1) args)))))))
+
+;; Gather all four reports; each child stays parked until the combined count is checked.
+(def- winners (n acc) -> any !actors
+  (if (fx= n 0) acc
+    (let ((ps (recv-match ((list 'winners xs) xs) ((:after 10000) (error "winners timed out")))))
+      (winners (fx- n 1) (append ps acc)))))
+
+;; Monitor contenders before opening the start barrier.
+(def- wait-ready (ps) -> bool !actors
+  (if (null ps) t
+    (let ((p (car ps)))
+      (monitor p)
+      (check (recv-match ((list 'ready q) :when (equal p q) t) ((:after 10000) nil)) "ready barrier timed out")
+      (wait-ready (cdr ps)))))
+
+;; Deliver the barrier or exit command to each contender.
+(def- tell (ps msg) -> bool !actors
+  (if (null ps) t (progn (send (car ps) msg) (tell (cdr ps) msg))))
+
+;; Consume the DOWN for each contender after asking it to exit.
+(def- join-all (ps) -> bool !actors
+  (if (null ps) t (progn (wait-down (car ps)) (join-all (cdr ps)))))
+
+;; Check the arguments of each admitted actor and let it exit.
+(def- stop-children (ps args pad-len) -> bool !actors
+  (if (null ps) t
+    (progn
+      (stop-child (car ps) (nth 0 args) (nth 1 args) pad-len)
+      (stop-children (cdr ps) args pad-len))))
+
+;; Fill, race, release, and immediately verify admission again without restarting the runtime.
+(def- wave (args) -> bool (!actors !try)
+  (let* ((parent (self))
+         (ps (list (spawn contender (list parent args)) (spawn contender (list parent args))
+                   (spawn contender (list parent args)) (spawn contender (list parent args))))
+         (pad-len (len (nth 2 args))))
+    (wait-ready ps)
+    (tell ps 'start)
+    (let ((won (winners 4 nil)))
+      (check (fx= (len won) 4) "4 contenders did not leave exactly 4 places for their children")
+      (check (null (hammer 256 args nil)) "main admitted an actor at the cap")
+      (let ((r (xa-try (lambda () (spawn parked args)))))
+        (check (and (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) "ACR max live actors limit exceeded" 0) 0))
+          "ordinary spawn no longer raises at the cap"))
+      (check-invalid 42 nil)
+      (check-invalid (lambda (_x _y _z) nil) (cons 'dotted 42))
+      (send (car ps) 'cleanup)
+      (check (recv-match ('refused t) ('admitted nil) ((:after 10000) nil)) "cleanup did not finish the refusal")
+      (let ((r (recv-match ((list 'cleanup tag message) (list tag message)) ((:after 10000) nil))))
+        (check (and (eq (car r) 'err) (equal (nth 1 r) "original try-spawn test error")) "cleanup replaced the error"))
+      (stop-children won args pad-len))
+    (tell ps 'stop)
+    (join-all ps)
+    (stop-child (after-reap 1000 args) (nth 0 args) (nth 1 args) pad-len)
+    (stop-child (spawn parked args) (nth 0 args) (nth 1 args) pad-len)))
+
+;; Repeat the race with fresh copied arguments and different stamps.
+(def- run-waves (n payload) -> bool (!actors !try)
+  (if (fx= n 0) t
+    (progn
+      (wave (list payload n (cat payload payload payload)))
+      (run-waves (fx- n 1) payload))))
+
+;; Hold a live slot until the exact-cap test has checked every admission.
+(def- live-holder (_a _b _c) -> any !actors
+  (recv-match ('stop t) ((:after 60000) (error "live holder timed out"))))
+
+;; Admit every requested actor on the first attempt, never hiding a premature refusal with retries.
+(def- live-fill (n ps) -> any !actors
+  (if (fx= n 0) ps
+    (let ((p (__acr_rt_try_spawn live-holder (list nil nil nil))))
+      (check (pidp p) (cat "live reclaim stalled with " (str n) " admissions remaining"))
+      (live-fill (fx- n 1) (cons p ps)))))
+
+;; Keep the worker non-idle so it cannot give back its spare spawn credits on an idle path.
+(def- live-spin () -> any !actors
+  (let ((r (recv-timeout 0)))
+    (if (and (pairp r) (eq (cdr r) 'stop)) t (live-spin))))
+
+;; Taking a child slot above 256 live actors leaves batched credits on a green worker.
+(def- live-hoarder (parent _b _c) -> any !actors
+  (let ((p (__acr_rt_try_spawn live-holder (list nil nil nil))))
+    (check (pidp p) "live hoarder could not start its child")
+    (send parent (list 'hoarded p))
+    (live-spin)))
+
+;; Collect the four children while their parents keep the workers busy.
+(def- live-hoarded (n ps) -> any !actors
+  (if (fx= n 0) ps
+    (let ((p (recv-match ((list 'hoarded q) q) ((:after 10000) nil))))
+      (check (pidp p) "live hoarder ready timed out")
+      (live-hoarded (fx- n 1) (cons p ps)))))
+
+;; Monitor the complete population before releasing any live slot.
+(def- monitor-all (ps) -> bool !actors
+  (if (null ps) t (progn (monitor (car ps)) (monitor-all (cdr ps)))))
+
+;; At 2000, credits batch in groups of 32. All 2000 spawned actors must fit, not stall near 1971.
+;; The final admissions force rt_acr_live_reclaim_all to take spare credits from non-idle workers.
+(def- live-reclaim () -> i64 (!actors !io !fs-ro)
+  (check (equal (th/env-of "ALIEN_ACR_MAX_LIVE") "2000") "live reclaim needs the exact 2000 cap")
+  (let* ((pre (live-fill 300 nil))
+         (parent (self))
+         (hs (list (spawn live-hoarder (list parent nil nil)) (spawn live-hoarder (list parent nil nil))
+                   (spawn live-hoarder (list parent nil nil)) (spawn live-hoarder (list parent nil nil))))
+         (kids (live-hoarded 4 nil))
+         (ps (live-fill 1692 (append pre (append hs kids)))))
+    (check (fx= (len ps) 2000) "did not admit all 2000 live actors")
+    (check (null (__acr_rt_try_spawn live-holder (list nil nil nil))) "admitted actor 2001")
+    (monitor-all ps)
+    (tell ps 'stop)
+    (join-all ps)
+    (print "PASS t84_live_reclaim_2000")
+    0))
+
+;; Run the permanent 2000-cap case from every ordinary runner cell, preserving its GC64K mode.
+(def- check-live-reclaim () -> bool (!io !fs-ro !exec !try)
+  (check (and (th/exec-file-p "/usr/bin/timeout") (th/exec-file-p "/usr/bin/env")) "live reclaim tools missing")
+  (let* ((exe (nth 0 (sys-argv)))
+         (cmd (append (list "/usr/bin/timeout" "90" "/usr/bin/env" "ALIEN_ACR_MAX_LIVE=2000"
+                            "ALIEN_ACR_WORKERS=4" "ALIEN_POOL_MAX_WORKERS=4")
+                      (append (th/self-exec-prefix exe)
+                              (list "--gc-size" "65536" "--" "--live-reclaim"))))
+         (r (sys-exec cmd "")))
+    (check (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) "PASS t84_live_reclaim_2000" 0) 0))
+      (cat "2000-cap child failed: " (str r)))))
+
+;; Use captured heap data in the normal spawn and several fresh exact-cap races.
+(def- tight-cap () -> i64 (!actors !try !io)
+  (let ((parent (self)) (payload (cat "captured-" (str (self)))))
+    (let ((p (__acr_rt_try_spawn (lambda (a _b _c) (send parent (cat payload a)) (recv)) (list "-ok" nil nil))))
+      (if (pidp p)
+        (progn
+          (monitor p)
+          (check (equal (recv-match (x x) ((:after 10000) nil)) (cat payload "-ok")) "capture did not run")
+          (send p 'stop)
+          (wait-down p))
+        (error "normal spawn did not return a pid")))
+    (run-waves 16 payload)
+    0))
+
+;; The child mode runs only the large-cap case; ordinary cells always run both permanent cases.
+(def xa-cli-main () -> i64 (!actors !try !io !fs-ro !exec)
+  (if (member "--live-reclaim" (sys-argv)) (live-reclaim)
+    (progn
+      (tight-cap)
+      (check-live-reclaim)
+      (print "PASS t84_acr_try_spawn")
+      0)))

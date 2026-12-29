@@ -198,6 +198,8 @@
                  (small-stack-p (cons (cons "ALIEN_ACR_STACK_KB" "64") env0))
                  ((equal name "t42_acr_sessions")
                   (append (list (cons "ALIEN_ACR_MAX_LIVE" "256") (cons "ALIEN_ACR_MAX_MBOX" "4")) env0))
+                 ((equal name "t84_acr_try_spawn")
+                  (append (list (cons "ALIEN_ACR_MAX_LIVE" "8") (cons "ALIEN_POOL_MAX_WORKERS" "4")) env0))
                  ;; t76 drives the lid_seed and test_mon_fail test hooks, which fail closed without this opt-in.
                  ((equal name "t76_acr_wave2_lifecycle") (cons (cons "ALIEN_ACR_TEST_HOOKS" "1") env0))
                  ((equal name "t_w14a_rss_scale") (append (rss-fixture-env tier rss-mode) env0))
@@ -448,6 +450,7 @@
            (cons "O2 uring" 8)))
     ((equal name "t80_acr_slab_cold_outage")
      (list (cons "O2 GC64K" 4) (cons "O2" 8)))
+    ((equal name "t84_acr_try_spawn") (list (cons "O2 GC64K" 4)))
     (t nil)))
 
 ;; Run (tier . workers) cells of fixture name on bin in order (stress flags when budget1-p), threading the tally.
