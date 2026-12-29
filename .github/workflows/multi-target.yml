@@ -117,6 +117,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too. A whole healthy fetch of one commit took at most 45 s;
+        # this one takes two commits.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -903,7 +909,9 @@ jobs:
           # archived policy scripts (trusted-toolchain PR enforcement lives in tools/ci/pre-push-gate.yml,
           # and pre-push local enforcement lives in .githooks/pre-push).
           if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-            git fetch --no-tags origin "$BEFORE_SHA"
+            # Two tries, each ended when it stays below 100 bytes/s for 120 s.
+            fetch_before() { git -c http.lowSpeedLimit=100 -c http.lowSpeedTime=120 fetch --no-tags origin "$BEFORE_SHA"; }
+            fetch_before || { sleep 10; fetch_before; }
           fi
           TRUSTED_DIR=$(mktemp -d)
           trap 'rm -rf -- "$TRUSTED_DIR"' EXIT
@@ -3263,6 +3271,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy fetch of one commit took at most 45 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         with:
           fetch-depth: 1
           persist-credentials: false
