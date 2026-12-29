@@ -514,7 +514,7 @@
         (cons "(u>= (- x 1) (* side side))" "(= x 0)")
         (cons "(+ 400 (* 160 (- x 1)))" "400") (cons "(!= st (ptr-load-u64 s 4))" "(= st 0)")))
 
-;; Reuse the two independent oracles built for PLAN. Compilation, link failures and traps never count.
+;; Reuse the two independent oracles and the scanner leaf built for PLAN. Compilation, link failures and traps never count.
 (def- probe ((cc str) (dir str) (objs (list str)) (args (list str)) (old str) (new str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((bin (cat dir "/probe")) (obj (fx/mutant-obj bin 0 "" (cons old new)))
          (l (sh/exec-cmd (append (cons cc objs) (list obj "-o" bin "-lm") (tc/host-link-libs)) "")))
@@ -530,7 +530,7 @@
 (def- probe-boundaries ((dir str) (oracle-dir str) (hosted (list str)) (fix str) (expected str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (sh/which "clang")))
     (if (or (null cc) (equal (tc/host-alien-target) "")) (tc/skip "PLAN probes: clang or native target unavailable")
-      (let* ((rt (list (cat oracle-dir "/oracle.o")))
+      (let* ((rt (list (cat oracle-dir "/oracle.o") (cat oracle-dir "/scanner.o")))
              (objs (fx/companions cc hosted dir)) (args (list fix expected))
              (bad (+ (probe cc dir rt nil "(<= kind 2)" "(< kind 2)")
                      (probe cc dir rt nil "(* 34 dim)" "(* 32 dim)")

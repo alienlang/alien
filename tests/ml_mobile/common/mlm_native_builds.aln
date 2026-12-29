@@ -7,7 +7,7 @@
   (import str :as s)
   (import common.mlm_toolchain :as tc)
   (export build-direct-leaf build-whisper build-open-leaf-one view-obj validators-obj compile-validators ship-validators
-          validator-parts validator-defs nolibc-objs leaf-obj counters-obj counters-path
+          validator-parts validator-defs tok-parts tok-src scanner-obj nolibc-objs leaf-obj counters-obj counters-path
           audit-gap wasm-mem-objs wasm-fp-obj fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
           text-native-objs open-native-objs metal-objs build-metal-native-obj build-metal-e3-obj
@@ -71,7 +71,7 @@
   ;; Concatenate parts into one source file, as the Makefile does.
   (def- join-parts ((parts (list str)) (out str)) -> str !exec
     (let ((r (sh/exec-cmd (append (list "sh" "-c" "cat \"$@\" > \"$0\"" out) parts) "")))
-      (if (fx= (at r 0) 0) out (error (cat "validator sources: " (at r 2))))))
+      (if (fx= (at r 0) 0) out (error (cat "joined sources: " (at r 2))))))
 
   ;; Exercise the same size-optimized, IR-verified leaves as the shipping build. flags adds options such as a header.
   (def compile-validators ((parts (list str)) (defs str) (tgt str) (obj str) (flags (list str))) -> str !exec
@@ -80,7 +80,18 @@
                                          "--file" src "--quoted-def" defs "--out-obj" obj) flags) "")))
       (if (fx= (at r 0) 0) obj (error (cat "validators " tgt ": " (at r 1) (at r 2))))))
 
-  ;; The structural and tokenizer leaves alone, for links without the PLAN validator.
+  ;; The sources of the tokenizer unit, in the Makefile's order, and the joined file.
+  (def tok-parts () -> (list str)
+    (list "ext/ml_mobile/leaves/ampk_tok_e9_s.als" "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" "ext/ml_mobile/ampk_tok_s.als"))
+  (def tok-src ((out str)) -> str !exec (join-parts (tok-parts) out))
+
+  ;; The piece scanner and request checks alone, for the scanner oracle and for reference builds of ampk_tok.c. The
+  ;; tokenizer unit defines the same leaves, so no link may hold both.
+  (def scanner-obj ((src str) (tgt str) (obj str)) -> str (!io !fs-ro !exec)
+    (let ((r (build-direct-leaf src tgt obj nil)))
+      (if (fx= (at r 0) 0) obj (error (cat "tokenizer scanner " tgt ": " (at r 1) (at r 2))))))
+
+  ;; The structural leaves alone, for links without the PLAN validator.
   (def view-obj ((tgt str) (dir str)) -> str !exec
     (compile-validators (list (car (validator-parts))) "xa-mlm-view-src" tgt (cat dir "/ampk_view_s-" tgt ".o") nil))
 
@@ -355,7 +366,7 @@
       (build-whisper "ext/ml_mobile/ampk_whisper_s.als" tgt obj t)
       (let ((src (cond ((equal name "run") "ext/ml_mobile/runtime/ampk_run_s.als")
                        ((equal name "xxh64") "ext/ml_mobile/ampk_xxh64_e11_s.als")
-                       (t "ext/ml_mobile/leaves/ampk_tok_e9_s.als"))))
+                       (t (tok-src (cat obj ".als"))))))
         (build-direct-leaf src tgt obj nil))))
 
   ;; Standalone links must not silently fall back to an earlier object's bytes on compiler failure.

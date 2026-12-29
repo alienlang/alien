@@ -1,18 +1,18 @@
 ;;; ext/ml_mobile/ampk_tok_e9_s.als -- Wave E9 Part 2 freestanding Typed Alien-S leaves for
 ;;; ext/ml_mobile/ampk_tok.c (tokenizer validation, BFS special-token trie, MSD radix vocab index,
-;;; bounded indexed-heap BPE, and token_bytes lookup; the shipped piece scanner is
-;;; ampk_view_piece in ext/ml_mobile/ampk_view_leaf_s.als).
-;;; Target-independent fixed-width ABI (zero pointer-bearing structs, zero local-buf):
-;;; compiles identically to x86-64-none, aarch64-none, aarch64-apple-none, and wasm32-none
+;;; bounded indexed-heap BPE, and token_bytes lookup). The shipped tok_native.o joins this file with
+;;; ampk_tokenize_view_s.als (piece scanner, request checks) and ../ampk_tok_s.als (special-token passes).
+;;; Zero local-buf: compiles to x86-64-none, aarch64-none, aarch64-apple-none, and wasm32-none
 ;;; with 0 UND, 0 FP/SIMD, MH_SUBSECTIONS_VIA_SYMBOLS (0x2000), and 0 Wasm imports.
 
-;; Fixed-width ABI descriptor (80 B, zero pointers, identical on LP64 and ILP32/Wasm32) and layouts.
-(struct-layout TokDesc
+;; The tokenizer context that C and every leaf share: ampk_tok_info, in the natural layout of the target.
+;; mlm_abi_check.aln compares each field with C. Only C stores the pointers, since a leaf gets the bytes as slices.
+(struct-layout TokCtx
+  (sec c-ptr) (sec_size u64)
+  (family u32) (vocab u32) (merges u32) (ranges u32) (blob_bytes u32) (specials u32) (special_bytes u32)
   (tok_tab_off u64) (merge_off u64) (range_off u64) (blob_off u64)
-  (family u32) (vocab u32) (merges u32) (ranges u32)
-  (blob_bytes u32) (specials u32) (special_bytes u32)
-  (trie_nodes u32) (has_user_defined u32) (vocab_idx_len u32)
-  (flags u32) (out_cap u32))
+  (trie c-ptr) (trie_nodes u32) (has_user_defined u32)
+  (vocab_idx c-ptr) (vocab_idx_len u32) (byte_tok (array u32 256)))
 (struct-layout TokTrieNode
   (first_child u32) (child_count u32) (token_id u32)
   (edge_byte u8) (tok_flags u8) (pad0 u8) (pad1 u8))
@@ -41,10 +41,11 @@
         (t 0)))))
 
 ;; Exported token span lookup: returns packed ((blob_off + toff) | (tlen << 32)) or -1 on bad arg.
-(def ampk_tok_e9_token_span ((sec (slice u8)) (tab-off i64) (blob-off i64)
-                             (vocab i64) (token i64)) -> i64
-  (if (or (slice-null? sec) (< token 0) (u>= token vocab) (< (len sec) 8)) (return -1))
-  (let ((te i64 (+ tab-off (* token 12))))
+(def ampk_tok_e9_token_span ((ctx (slice u8)) (sec (slice u8)) (token i64)) -> i64
+  (if (or (slice-null? sec) (< (len ctx) (sizeof TokCtx)) (< token 0) (< (len sec) 8)) (return -1))
+  (if (u>= token (field-get TokCtx vocab ctx 0)) (return -1))
+  (let ((te i64 (+ (field-get TokCtx tok_tab_off ctx 0) (* token 12)))
+        (blob-off i64 (field-get TokCtx blob_off ctx 0)))
     (if (u> te (- (len sec) 8)) (return -1))
     (let ((toff i64 (load-u32 sec te)) (tlen i64 (load-u32 sec (+ te 4))))
       (let ((abs-off i64 (+ blob-off toff)))
@@ -53,13 +54,13 @@
 
 ;; Special-token trie builder and merge table validator.
 ;; Build immutable BFS sorted-children special-token trie in trie_mem.
-;; Returns 0 on OK (writes trie_nodes to desc), or error code (22=mem small, 23=overflow).
-(def- tok_build_trie ((sec (slice u8)) (trie-mem (slice u8 mut)) (desc (slice u8 mut))
+;; Returns 0 on OK (writes trie_nodes to ctx), or error code (22=mem small, 23=overflow).
+(def- tok_build_trie ((sec (slice u8)) (trie-mem (slice u8 mut)) (ctx (slice u8 mut))
                      (tok-off i64) (sp-idx-off i64) (blob-off i64)
                      (specials i64) (sp-bytes i64)) -> i64
-  (if (< (len desc) 80) (return 22))
+  (if (< (len ctx) (sizeof TokCtx)) (return 22))
   (if (= specials 0)
-    (progn (field-put! TokDesc trie_nodes desc 0 0) (return 0)))
+    (progn (field-put! TokCtx trie_nodes ctx 0 0) (return 0)))
   (let ((max-nodes i64 (+ sp-bytes 1)))
     (if (or (slice-null? trie-mem) (< (len trie-mem) 16) (u< (len trie-mem) (shl max-nodes 4))
             (< (len sec) 12))
@@ -126,7 +127,7 @@
               (field-put! TokTrieNode first_child trie-mem qo (bit-and first-c 4294967295))
               (field-put! TokTrieNode child_count trie-mem qo (bit-and cnt 4294967295)))))
         (set! q (+ q 1)))
-      (field-put! TokDesc trie_nodes desc 0 (bit-and n-nodes 4294967295))
+      (field-put! TokCtx trie_nodes ctx 0 (bit-and n-nodes 4294967295))
       (return 0))))
 
 ;; Validate sorted unique-rank BPE merge table (returns 0 on OK, or error code 14..20).
@@ -181,11 +182,12 @@
 ;; Exported tokenizer section validator.
 ;; Exported tokenizer section validator: returns 0 (OK) or error ID 1..23.
 (def ampk_tok_e9_validate ((meta (slice u8)) (sec (slice u8))
-                           (rank-bmp (slice u8 mut)) (trie-mem (slice u8 mut))
-                           (desc (slice u8 mut)) (byte-tok (slice u8 mut))) -> i64
+                           (rank_bmp (slice u8 mut)) (trie_mem (slice u8 mut))
+                           (ctx (slice u8 mut))) -> i64
   (if (or (slice-null? sec) (< (len sec) 32)) (return 1))
-  (if (or (slice-null? meta) (< (len meta) 512) (< (len desc) 80) (< (len byte-tok) 1024))
+  (if (or (slice-null? meta) (< (len meta) 512) (< (len ctx) (sizeof TokCtx)))
     (return 2))
+  (slice-sub byte-tok ctx (offsetof TokCtx byte_tok) 1024)
   (let ((fam i64 (load-u32 sec 0))
         (vocab i64 (load-u32 sec 4))
         (merges i64 (load-u32 sec 8))
@@ -210,25 +212,26 @@
         (let ((range-off i64 (+ merge-off (shl merges 4))))
           (let ((blob-off i64 (+ range-off (* ranges 12))))
             (if (!= (len sec) (+ blob-off blob-b)) (return 6))
-            (field-put! TokDesc tok_tab_off desc 0 32)
-            (field-put! TokDesc merge_off desc 0 merge-off)
-            (field-put! TokDesc range_off desc 0 range-off)
-            (field-put! TokDesc blob_off desc 0 blob-off)
-            (field-put! TokDesc family desc 0 (bit-and fam 4294967295))
-            (field-put! TokDesc vocab desc 0 (bit-and vocab 4294967295))
-            (field-put! TokDesc merges desc 0 (bit-and merges 4294967295))
-            (field-put! TokDesc ranges desc 0 (bit-and ranges 4294967295))
-            (field-put! TokDesc blob_bytes desc 0 (bit-and blob-b 4294967295))
-            (field-put! TokDesc specials desc 0 (bit-and specials 4294967295))
-            (field-put! TokDesc special_bytes desc 0 (bit-and sp-b 4294967295)))))))
+            (field-put! TokCtx sec_size ctx 0 (len sec))
+            (field-put! TokCtx tok_tab_off ctx 0 32)
+            (field-put! TokCtx merge_off ctx 0 merge-off)
+            (field-put! TokCtx range_off ctx 0 range-off)
+            (field-put! TokCtx blob_off ctx 0 blob-off)
+            (field-put! TokCtx family ctx 0 (bit-and fam 4294967295))
+            (field-put! TokCtx vocab ctx 0 (bit-and vocab 4294967295))
+            (field-put! TokCtx merges ctx 0 (bit-and merges 4294967295))
+            (field-put! TokCtx ranges ctx 0 (bit-and ranges 4294967295))
+            (field-put! TokCtx blob_bytes ctx 0 (bit-and blob-b 4294967295))
+            (field-put! TokCtx specials ctx 0 (bit-and specials 4294967295))
+            (field-put! TokCtx special_bytes ctx 0 (bit-and sp-b 4294967295)))))))
   (let ((b i64 0))
     (while (< b 1024)
       (if (u> b (- (len byte-tok) 8)) (return 1))
       (put-u64! byte-tok b -1)
       (set! b (+ b 8))))
-  (let ((vocab i64 (field-get TokDesc vocab desc 0))
-        (blob-off i64 (field-get TokDesc blob_off desc 0))
-        (blob-b i64 (field-get TokDesc blob_bytes desc 0))
+  (let ((vocab i64 (field-get TokCtx vocab ctx 0))
+        (blob-off i64 (field-get TokCtx blob_off ctx 0))
+        (blob-b i64 (field-get TokCtx blob_bytes ctx 0))
         (sp-cnt i64 0) (ud-cnt i64 0) (sp-sum i64 0) (i i64 0))
     (while (< i vocab)
       (let ((te i64 (+ 32 (* i 12))))
@@ -251,11 +254,11 @@
               (set! sp-sum (+ sp-sum tlen))
               (if (= tfl 2) (set! ud-cnt (+ ud-cnt 1)))))))
       (set! i (+ i 1)))
-    (if (or (!= sp-cnt (field-get TokDesc specials desc 0))
-            (!= sp-sum (field-get TokDesc special_bytes desc 0)))
+    (if (or (!= sp-cnt (field-get TokCtx specials ctx 0))
+            (!= sp-sum (field-get TokCtx special_bytes ctx 0)))
       (return 9))
-    (field-put! TokDesc has_user_defined desc 0 (if (> ud-cnt 0) 1 0)))
-  (let ((fam i64 (field-get TokDesc family desc 0)))
+    (field-put! TokCtx has_user_defined ctx 0 (if (> ud-cnt 0) 1 0)))
+  (let ((fam i64 (field-get TokCtx family ctx 0)))
     (if (and (>= fam 1) (<= fam 3))
       (progn
         (if (and (= fam 3) (= (load-u32 byte-tok 40) 4294967295)) (return 10))
@@ -264,10 +267,10 @@
             (if (u> bo (- (len byte-tok) 4)) (return 10))
             (if (= (load-u32 byte-tok bo) 4294967295) (return 10))
             (set! bo (+ bo 4)))))))
-  (let ((vocab i64 (field-get TokDesc vocab desc 0))
-        (specials i64 (field-get TokDesc specials desc 0))
-        (blob-off i64 (field-get TokDesc blob_off desc 0))
-        (sp-idx-off i64 (+ 32 (* (field-get TokDesc vocab desc 0) 12)))
+  (let ((vocab i64 (field-get TokCtx vocab ctx 0))
+        (specials i64 (field-get TokCtx specials ctx 0))
+        (blob-off i64 (field-get TokCtx blob_off ctx 0))
+        (sp-idx-off i64 (+ 32 (* (field-get TokCtx vocab ctx 0) 12)))
         (prev-off i64 0) (prev-len i64 0) (si i64 0))
     (while (< si specials)
       (let ((spo-idx i64 (+ sp-idx-off (shl si 2))))
@@ -285,14 +288,14 @@
                 (return 13))
               (set! prev-off spo) (set! prev-len slen)))))
       (set! si (+ si 1))))
-  (let ((mrc i64 (call-leaf tok_validate_merges sec rank-bmp 32
-                   (field-get TokDesc merge_off desc 0)
-                   (field-get TokDesc blob_off desc 0)
-                   (field-get TokDesc vocab desc 0)
-                   (field-get TokDesc merges desc 0))))
+  (let ((mrc i64 (call-leaf tok_validate_merges sec rank_bmp 32
+                   (field-get TokCtx merge_off ctx 0)
+                   (field-get TokCtx blob_off ctx 0)
+                   (field-get TokCtx vocab ctx 0)
+                   (field-get TokCtx merges ctx 0))))
     (if (!= mrc 0) (return mrc)))
-  (let ((range-off i64 (field-get TokDesc range_off desc 0))
-        (ranges i64 (field-get TokDesc ranges desc 0))
+  (let ((range-off i64 (field-get TokCtx range_off ctx 0))
+        (ranges i64 (field-get TokCtx ranges ctx 0))
         (prev-last i64 0) (ri i64 0))
     (while (< ri ranges)
       (let ((re i64 (+ range-off (* ri 12))))
@@ -305,11 +308,11 @@
             (return 21))
           (set! prev-last l)))
       (set! ri (+ ri 1))))
-  (return (call-leaf tok_build_trie sec trie-mem desc 32
-            (+ 32 (* (field-get TokDesc vocab desc 0) 12))
-            (field-get TokDesc blob_off desc 0)
-            (field-get TokDesc specials desc 0)
-            (field-get TokDesc special_bytes desc 0))))
+  (return (call-leaf tok_build_trie sec trie_mem ctx 32
+            (+ 32 (* (field-get TokCtx vocab ctx 0) 12))
+            (field-get TokCtx blob_off ctx 0)
+            (field-get TokCtx specials ctx 0)
+            (field-get TokCtx special_bytes ctx 0))))
 
 ;; MSD radix sort for Family 1 ordinary-token vocab index.
 ;; Radix key at depth d for token id: 0 if d >= len, else byte[d] + 1.
@@ -324,17 +327,18 @@
         (if (u>= bo (len sec)) (return 0))
         (return (+ (at sec bo) 1))))))
 
-;; Exported in-place bounded-stack MSD radix vocab index builder (returns n >= 0, or -1 if skipped).
-(def ampk_tok_e9_build_vocab_idx ((sec (slice u8)) (desc (slice u8))
+;; Exported in-place bounded-stack MSD radix vocab index builder. Stores and returns n >= 0, or returns -1 if skipped.
+(def ampk_tok_e9_build_vocab_idx ((sec (slice u8)) (ctx (slice u8 mut))
                                   (buf (slice u8 mut)) (stk (slice u8 mut))) -> i64
-  (if (or (slice-null? sec) (slice-null? buf) (< (len sec) 12) (< (len buf) 4)
-          (< (len desc) 80) (< (len stk) 384))
+  (if (< (len ctx) (sizeof TokCtx)) (return -1))
+  (field-put! TokCtx vocab_idx_len ctx 0 0)
+  (if (or (slice-null? sec) (slice-null? buf) (< (len sec) 12) (< (len buf) 4) (< (len stk) 384))
     (return -1))
-  (let ((fam i64 (field-get TokDesc family desc 0))
-        (vocab i64 (field-get TokDesc vocab desc 0))
-        (merges i64 (field-get TokDesc merges desc 0))
-        (tab-off i64 (field-get TokDesc tok_tab_off desc 0))
-        (blob-off i64 (field-get TokDesc blob_off desc 0)))
+  (let ((fam i64 (field-get TokCtx family ctx 0))
+        (vocab i64 (field-get TokCtx vocab ctx 0))
+        (merges i64 (field-get TokCtx merges ctx 0))
+        (tab-off i64 (field-get TokCtx tok_tab_off ctx 0))
+        (blob-off i64 (field-get TokCtx blob_off ctx 0)))
     (if (or (!= fam 1) (= merges 0) (= vocab 0) (> vocab 262144) (< (len buf) (shl vocab 2)))
       (return -1))
     (let ((n i64 0) (id i64 0))
@@ -411,6 +415,7 @@
             (set! lo (field-get TokRsFrame lo stk fo))
             (set! hi (field-get TokRsFrame hi stk fo))
             (set! d (field-get TokRsFrame d stk fo))))
+        (field-put! TokCtx vocab_idx_len ctx 0 (bit-and n 4294967295))
         (return n)))))
 
 ;; Special-token trie walk/scan and BPE merge binary search helpers.
@@ -455,24 +460,6 @@
         (set! step (+ step 1)))
       (if (< best-tok 0) (return -1))
       (return (bit-or best-tok (shl best-len 32))))))
-
-;; Scan text[0..tlen) for the earliest active special-token match in BFS trie.
-;; On match: writes relative byte offset pos into desc.out_cap and returns (tok | (len << 32)); else -1.
-(def- tok_trie_scan ((trie (slice u8)) (desc (slice u8 mut)) (text (slice u8))
-                     (parse-sp i64)) -> i64
-  (if (or (slice-null? trie) (slice-null? text) (< (len trie) 16) (< (len desc) 80)) (return -1))
-  (let ((tn i64 (field-get TokDesc trie_nodes desc 0))
-        (tlen i64 (len text)) (pos i64 0))
-    (if (or (<= tn 0) (<= tlen 0)) (return -1))
-    (if (= (field-get TokTrieNode child_count trie 0) 0) (return -1))
-    (while (< pos tlen)
-      (let ((m i64 (call-leaf tok_trie_longest trie tn text pos tlen parse-sp)))
-        (if (>= m 0)
-          (progn
-            (field-put! TokDesc out_cap desc 0 (bit-and pos 4294967295))
-            (return m))))
-      (set! pos (+ pos 1)))
-    (return -1)))
 
 ;; Binary search BPE merge (left, right): returns packed (dst | (rank << 32)) or -1.
 (def- tok_find_merge ((sec (slice u8)) (merge-off i64) (merges i64)
@@ -569,13 +556,13 @@
       (return hsz))))
 
 ;; Binary search Family 1 sorted ordinary vocab index for piece text[ppos..ppos+plen).
-(def- tok_find_whole_vocab ((sec (slice u8)) (vidx (slice u8)) (desc (slice u8))
+(def- tok_find_whole_vocab ((sec (slice u8)) (vidx (slice u8)) (ctx (slice u8))
                            (text (slice u8)) (ppos i64) (plen i64)) -> i64
-  (if (or (slice-null? vidx) (< (len sec) 8) (< (len vidx) 4) (< (len desc) 80) (> plen 256))
+  (if (or (slice-null? vidx) (< (len sec) 8) (< (len vidx) 4) (< (len ctx) (sizeof TokCtx)) (> plen 256))
     (return -1))
-  (let ((vn i64 (field-get TokDesc vocab_idx_len desc 0))
-        (tab-off i64 (field-get TokDesc tok_tab_off desc 0))
-        (blob-off i64 (field-get TokDesc blob_off desc 0)))
+  (let ((vn i64 (field-get TokCtx vocab_idx_len ctx 0))
+        (tab-off i64 (field-get TokCtx tok_tab_off ctx 0))
+        (blob-off i64 (field-get TokCtx blob_off ctx 0)))
     (if (or (<= vn 0) (< (len vidx) (shl vn 2))) (return -1))
     (let ((lo i64 0) (hi i64 vn))
       (while (< lo hi)
@@ -599,7 +586,7 @@
                 (return tid))))))
       (return -1))))
 
-;; BPE piece encoder and exported ampk_tok_e9_tokenize entry point.
+;; BPE piece encoder.
 ;; Append one token id to out (when wo!=0) and return cnt+1, or -1 on cap/bounds overflow.
 (def- tok_emit ((out (slice u8 mut)) (cnt i64) (cap i64) (wo i64) (tok i64)) -> i64
   (if (>= cnt cap) (return -1))
@@ -609,22 +596,21 @@
       (put-u32! out oo (bit-and tok 4294967295))))
   (return (+ cnt 1)))
 
-;; Encode one literal BPE piece text[0..len) into out[0..out_cap) (wo=0 dry-run, wo=1 write).
-;; Returns number of tokens emitted (>= 0) or -1 on output cap overflow.
-(def- tok_encode_bpe_piece ((sec (slice u8)) (vidx (slice u8)) (desc (slice u8))
-                           (btok (slice u8)) (scratch (slice u8 mut))
-                           (text (slice u8)) (out (slice u8 mut)) (wo i64)) -> i64
-  (if (or (< (len desc) 80) (< (len btok) 1024) (< (len scratch) 1572864)) (return -1))
+;; Append the tokens of one literal BPE piece to out[0..cnt) (wo=0 only counts, wo=1 writes).
+;; Returns the new count, or -1 when out is full.
+(def- tok_encode_bpe_piece ((sec (slice u8)) (vidx (slice u8)) (ctx (slice u8)) (scratch (slice u8 mut))
+                           (text (slice u8)) (out (slice u8 mut)) (cnt i64) (wo i64)) -> i64
+  (if (or (< (len ctx) (sizeof TokCtx)) (< (len scratch) 1572864)) (return -1))
+  (slice-sub btok ctx (offsetof TokCtx byte_tok) 1024)
   (let ((plen i64 (len text))
-        (cnt i64 0)
-        (cap i64 (field-get TokDesc out_cap desc 0)))
-    (if (= plen 0) (return 0))
+        (cap i64 (shr (len out) 2)))
+    (if (= plen 0) (return cnt))
     (if (or (slice-null? text) (u> plen 65536)) (return -1))
-    (if (and (= (field-get TokDesc family desc 0) 1)
-             (> (field-get TokDesc vocab_idx_len desc 0) 0) (<= plen 256))
-      (let ((hit i64 (call-leaf tok_find_whole_vocab sec vidx desc text 0 plen)))
-        (if (>= hit 0) (return (call-leaf tok_emit out 0 cap wo hit)))))
-    (let ((merges i64 (field-get TokDesc merges desc 0)))
+    (if (and (= (field-get TokCtx family ctx 0) 1)
+             (> (field-get TokCtx vocab_idx_len ctx 0) 0) (<= plen 256))
+      (let ((hit i64 (call-leaf tok_find_whole_vocab sec vidx ctx text 0 plen)))
+        (if (>= hit 0) (return (call-leaf tok_emit out cnt cap wo hit)))))
+    (let ((merges i64 (field-get TokCtx merges ctx 0)))
       (if (or (= plen 1) (= merges 0))
         (let ((i i64 0))
           (while (< i plen)
@@ -652,8 +638,8 @@
                     (bit-and sym-n 4294967295)))
                 (set! sym-n (+ sym-n 1)))))
           (set! i (+ i 1)))
-        (if (or (<= sym-n 0) (> sym-n 65536)) (return 0))
-        (let ((moff i64 (field-get TokDesc merge_off desc 0)))
+        (if (or (<= sym-n 0) (> sym-n 65536)) (return cnt))
+        (let ((moff i64 (field-get TokCtx merge_off ctx 0)))
           (let ((unsorted i64 0) (prev-it i64 0) (ckey i64 -1) (cfm i64 -1) (nkey i64 -1) (nval i64 -1))
             (set! i 0)
             (while (and (< (+ i 1) sym-n) (u< i 65535))
@@ -726,21 +712,3 @@
               (if (< cnt 0) (return -1))
               (set! cur (field-get TokBpeSym next scratch co))))
           (return cnt))))))
-
-;; Exported ampk_tok_e9_tokenize entry point.
-;; Exported tokenizer leaf (dispatched by desc.flags bit 2):
-;;   flags & 4 != 0: scan text for earliest special-token match (parse_sp = flags & 1),
-;;                   writing relative byte offset to desc.out_cap and returning (tok | (len << 32)) or -1.
-;;   flags & 4 == 0: encode single pre-tokenized piece text[0..len) into out[0..out_cap)
-;;                   (write_out = (flags >> 1) & 1), returning emitted count (>= 0) or -1 on cap error.
-(def ampk_tok_e9_tokenize ((sec (slice u8)) (trie (slice u8)) (vidx (slice u8))
-                           (desc (slice u8 mut)) (btok (slice u8))
-                           (scratch (slice u8 mut)) (text (slice u8))
-                           (out (slice u8 mut))) -> i64
-  (if (< (len desc) 80) (return -1))
-  (let ((fl i64 (field-get TokDesc flags desc 0)))
-    (if (!= (bit-and fl 4) 0)
-      (return (call-leaf tok_trie_scan trie desc text (bit-and fl 1))))
-    (if (or (slice-null? sec) (< (len btok) 1024) (< (len scratch) 1572864)) (return -1))
-    (return (call-leaf tok_encode_bpe_piece sec vidx desc btok scratch text out
-              (bit-and (shr fl 1) 1)))))

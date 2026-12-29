@@ -127,7 +127,7 @@
                    " /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do"
                    " $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -DAMPK_SPEECH_STRONG=1"
                    " -DAMPK_VISION_STRONG=1 -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/$$u.c"))
-          (xxh-rule (cat "\tfor src in $(MLM_WT_SRCS); do \\\n"
+          (wt-rule (cat "\tfor src in $(MLM_WT_SRCS); do \\\n"
                          "\t\tu=$${src##*/ampk_}; u=$${u%_s.als}; \\\n"
                          "\t\tbuild/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \\\n"
                          "\t\t\t$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file \"$$src\" \\\n"
@@ -141,9 +141,12 @@
              (string-join want " ") "'"))))) 1)
         ((not (s/contains mk rule)) (print-err "[FAIL] unit lists: the Makefile's cold rule is not the audited one") 1)
         ((not (and (equal (mk-flags "" "MLM_WT_SRCS")
-                         (list "$(MLM_DIR)/leaves/ampk_tok_e9_s.als" "$(MLM_DIR)/ampk_xxh64_e11_s.als"))
-                  (s/contains mk xxh-rule)))
-         (print-err "[FAIL] unit lists: missing verified integer XXH64 build") 1)
+                         (list "$(MLM_BUILD)/ampk_tok_s.als" "$(MLM_DIR)/ampk_xxh64_e11_s.als"))
+                  (equal (s/split-ws (s/replace-all (string-join (mk-flags "" "MLM_TOK_SRCS") " ") "$(MLM_DIR)" "ext/ml_mobile"))
+                         (tc/tok-parts))
+                  (s/contains mk "$(MLM_BUILD)/ampk_tok_s.als: $(MLM_TOK_SRCS)\n\tmkdir -p $(@D)\n\tcat $(MLM_TOK_SRCS) > $@\n")
+                  (s/contains mk wt-rule)))
+         (print-err "[FAIL] unit lists: missing verified tokenizer or integer XXH64 build") 1)
         ((not (s/contains mk dp-rule)) (print-err "[FAIL] unit lists: Makefile lacks audited DotProd rule") 1)
         ((not (s/contains mk i8-rule)) (print-err "[FAIL] unit lists: Makefile lacks audited I8MM rule") 1)
         ((lists-overlap-p hot cold) (print-err "[FAIL] unit lists: MLM_UNITS and MLM_COLD_UNITS overlap") 1)

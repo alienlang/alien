@@ -16,7 +16,7 @@
           run-defs with-run-obj
           metal-objs build-metal-native-obj build-metal-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj
-          validators-obj compile-validators ship-validators validator-parts validator-defs layout-obj build-whisper
+          validators-obj compile-validators ship-validators validator-parts validator-defs tok-parts tok-src scanner-obj layout-obj build-whisper
           wt-obj runtime-leaves text-native-objs nolibc-objs leaf-obj counters-obj
           counters-path wasm-mem-objs wasm-fp-obj fenv-obj audit-gap strip-index first-diff at-list compare-verdicts canary-run
           mutate-source mutant-outcome memory-cap check-header-constants wasm-mem-grow-count
@@ -198,6 +198,15 @@
 
   (def validator-defs () -> str
     (native/validator-defs))
+
+  (def tok-parts () -> (list str)
+    (native/tok-parts))
+
+  (def tok-src ((out str)) -> str !exec
+    (native/tok-src out))
+
+  (def scanner-obj ((src str) (tgt str) (obj str)) -> str (!io !fs-ro !exec)
+    (native/scanner-obj src tgt obj))
 
   (def layout-obj ((src str) (tgt str) (dir str)) -> str !exec
     (native/layout-obj src tgt dir))

@@ -82,6 +82,7 @@
           "AMPK_KIND_WHISPER 2 AMPK_KIND_VAD 3 AMPK_ARCH_LLAMA 1 AMPK_ARCH_CLIP 8 AMPK_POOL_PROBE 2"
           "AMPK_ROLE_LOGITS_OUT 4 AMPK_ROLE_EMBEDDING_OUT 5 AMPK_ROLE_TOKEN_HISTORY 7 AMPK_ROLE_ENCODER_KV 8"
           "AMPK_ROLE_TOKENIZER_SCRATCH 12 AMPK_ROLE_LOGIT_MASK 13"
+          "AMPK_TOKENIZER_INPUT_CAP 65536 AMPK_TOK_PARSE_SPECIAL 1"
           "AMPK_TOKENIZER_SCRATCH_BYTES 1572864 AMPK_MIN_WORKER_STACK 65536 AMPK_WEIGHTS_COPY 0 AMPK_WEIGHTS_MAP 1"
           "AMPK_BACKEND_AUTO 0 AMPK_BACKEND_CPU 1 AMPK_BACKEND_METAL_PREFERRED 2 AMPK_BACKEND_METAL_REQUIRED 3"
           "AMPK_METAL_POLICY_ANY 0 AMPK_METAL_POLICY_STRICT_ONLY 1 AMPK_MTL_PROF_NONE 0 AMPK_MTL_PROF_STRICT 1"
@@ -108,7 +109,7 @@
   (def- fixed-structs () -> (list (pair str str))
     (list (cons "ampk_diag" "16 check 0 4 where 8 8") (cons "ampk_section" "32 kind 0 4 flags 4 4 offset 8 8 size 16 8 align 24 4")
           (cons "ampk_fenv_saved" "16 control 0 8 status 8 8") (cons "ampk_cpu_features" "8 dotprod 0 4 i8mm 4 4")
-          (cons "ampk_trie_node" "16 first_child 0 4 child_count 4 4 token_id 8 4 edge_byte 12 1 tok_flags 13 1")
+          (cons "ampk_trie_node" "16 first_child 0 4 child_count 4 4 token_id 8 4 edge_byte 12 1 tok_flags 13 1 pad 14 2")
           (cons "ampk_sampling"
                 "48 temperature 0 8 top_k 8 4 top_p 16 8 min_p 24 8 repetition_penalty 32 8 seed 40 8")
           (cons "ampk_xxh64_state" "80 v 0 32 total 32 8 memsize 40 4 mem 44 32")
@@ -167,6 +168,11 @@
                 (cat "64 weights 0 4 max_ctx 4 4 threads 8 4 backend 12 4 memory_ceiling 16 8 margin_bytes 24 8 "
                      "disable_avail_check 32 4 disable_thread_pinning 36 4 max_input 40 4 force_tier 48 8 "
                      "metal_profile_policy 56 4"))
+          ;; TokCtx of leaves/ampk_tok_e9_s.als, the context that the tokenizer leaves share with C.
+          (cons "ampk_tok_info"
+                (cat "1136 sec 0 8 sec_size 8 8 family 16 4 vocab 20 4 merges 24 4 ranges 28 4 blob_bytes 32 4 "
+                     "specials 36 4 special_bytes 40 4 tok_tab_off 48 8 merge_off 56 8 range_off 64 8 blob_off 72 8 "
+                     "trie 80 8 trie_nodes 88 4 has_user_defined 92 4 vocab_idx 96 8 vocab_idx_len 104 4 byte_tok 108 1024"))
           (cons "ampk_prefix_info"
                 "576 file_size 0 8 count 8 4 sec 16 512 idx 528 28 idx[0] 528 4 idx[3] 540 4 unknown_optional 560 8 meta 568 8")
           (cons "ampk_ten_ref" "32 dt 0 4 layout 4 4 d0 8 4 rows 12 4 q 16 8 s 24 8")
@@ -226,6 +232,11 @@
   ;; The runtime layouts that differ on the 32-bit targets.
   (def- ilp32-structs () -> (list (pair str str))
     (list (cons "void *" "4") (cons "size_t" "4") (cons "ampk_err" "8 code 0 4 message 4 4")
+          ;; TokCtx of leaves/ampk_tok_e9_s.als, the context that the tokenizer leaves share with C.
+          (cons "ampk_tok_info"
+                (cat "1128 sec 0 4 sec_size 8 8 family 16 4 vocab 20 4 merges 24 4 ranges 28 4 blob_bytes 32 4 "
+                     "specials 36 4 special_bytes 40 4 tok_tab_off 48 8 merge_off 56 8 range_off 64 8 blob_off 72 8 "
+                     "trie 80 4 trie_nodes 84 4 has_user_defined 88 4 vocab_idx 92 4 vocab_idx_len 96 4 byte_tok 100 1024"))
           (cons "ampk_prefix_info" "576 file_size 0 8 count 8 4 sec 16 512 idx 528 28 unknown_optional 560 8 meta 568 4")
           (cons "ampk_ten_ref" "24 dt 0 4 layout 4 4 d0 8 4 rows 12 4 q 16 4 s 20 4")
           (cons "ampk_open_opts"

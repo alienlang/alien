@@ -120,12 +120,21 @@
         (cons rc nil)
         (compile-ml-wasm-objs clang opt (cdr srcs) dir (cons obj acc))))))
 
-;; The AMPK validator module: both leaf files and the C ABI, joined like the Makefile does.
+;; Join AMPK leaf files into one module like the Makefile does.
+(def- join-leaves ((out str) (parts (list str))) -> str !exec
+  (let ((r (sh/exec-cmd (append (list "sh" "-c" "cat \"$@\" > \"$0\"" out) parts) "")))
+    (if (= (at r 0) 0) out (error (cat "AMPK sources of " out ": " (at r 2))))))
+
+;; The validator module: both leaf files and the C ABI.
 (def- join-validators ((dir str)) -> str !exec
-  (let* ((out (cat dir "/ampk_validate_plan_s.als"))
-         (r (sh/exec-cmd (list "sh" "-c" "cat \"$@\" > \"$0\"" out "ext/ml_mobile/ampk_view_s.aln"
-                               "ext/ml_mobile/ampk_plan_s.aln" "ext/ml_mobile/ampk_validate_plan_s.als") "")))
-    (if (= (at r 0) 0) out (error (cat "AMPK validator sources: " (at r 2))))))
+  (join-leaves (cat dir "/ampk_validate_plan_s.als")
+               (list "ext/ml_mobile/ampk_view_s.aln" "ext/ml_mobile/ampk_plan_s.aln" "ext/ml_mobile/ampk_validate_plan_s.als")))
+
+;; The tokenizer module: context and BPE, piece scanner, then the special-token passes.
+(def- join-tok ((dir str)) -> str !exec
+  (join-leaves (cat dir "/ampk_tok_s.als")
+               (list "ext/ml_mobile/leaves/ampk_tok_e9_s.als" "ext/ml_mobile/leaves/ampk_tokenize_view_s.als"
+                     "ext/ml_mobile/ampk_tok_s.als")))
 (def- validator-defs () -> str "xa-mlm-view-src,xa-mlm-ops-src,xa-mlm-abi-src")
 
 ;; Build ampk_text_simd128.wasm and verify 3-family C11 vs Wasm32 SIMD128 bit-exact parity.
@@ -177,7 +186,7 @@
                 (tok (cat odir "/tok_native.o"))
                 (tr (run "Build Wasm32 tokenizer"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
-                            "--file" "ext/ml_mobile/leaves/ampk_tok_e9_s.als"
+                            "--file" (join-tok odir)
                             "--out-obj" tok)))
                 (xxh (cat odir "/xxh64_native.o"))
                 (xr (run "Build Wasm32 streaming XXH64"
@@ -544,7 +553,7 @@
                                   (list "metal_e3.o" "ext/ml_mobile/ampk_metal_e3_s.als" "" op-m3)
                                   (list "host_e3.o" "ext/ml_mobile/open/ampk_host_s.als" "" op-h3)
                                   (list "ampk_validate_plan_s.o" (join-validators dir) (validator-defs) view)
-                                  (list "tok_native.o" "ext/ml_mobile/leaves/ampk_tok_e9_s.als" "" tok)
+                                  (list "tok_native.o" (join-tok dir) "" tok)
                                   (list "xxh64_native.o" "ext/ml_mobile/ampk_xxh64_e11_s.als" "" xxh))
                             (darwin-minos-flags))
                           (build-mlm-e10-leaves (host-e10-target)

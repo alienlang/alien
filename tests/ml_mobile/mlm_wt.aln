@@ -150,20 +150,6 @@
       (checked (append cmd (list "ext/ml_mobile/ampk_tok.c" "-o" tok)))
       (list tok)))
 
-  ;; Build Mach-O ampk_view_s.o providing Lean-verified ampk_view_piece for arm64 or x86_64 dead-strip links.
-  (def- macho-view-obj ((dir str) (x bool)) -> str (!io !exec)
-    (let ((out (cat dir "/view-" (if x "x86-64" "aarch64") "-apple-darwin.o")))
-      (checked
-        (if x
-          (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                "--src" "ext/ml_mobile/leaves/ampk_view_leaf_s.als"
-                "--target" "x86-64-none" "--format" "macho64" "--visibility" "hidden"
-                "--platform" "macos" "--minos" "14.0" "--optimize-size" "--out" out)
-          (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" "aarch64-apple-darwin"
-                "--minos" "14.0" "--file" "ext/ml_mobile/leaves/ampk_view_leaf_s.als"
-                "--out-obj" out)))
-      out))
-
   ;; Use the actual shipping tokenizer adapter and its exports in the dead-strip link, with the hidden Whisper entry
   ;; points as extra roots; on arm64 also link the stacked E10 math leaf.
   (def- macho ((cc str) (ld str) (nm str) (dir str) (arch str)) -> i64 (!io !exec !fs-ro)
@@ -171,7 +157,7 @@
            (flags (list (cat "--target=" arch "-apple-macos14") "-ffreestanding" "-fno-stack-protector"))
            (objs (wrappers cc flags prefix))
            (suffix (if x "-x86-64-apple-darwin.o" "-aarch64-apple-none.o"))
-           (tok (cat dir "/tok" suffix)) (wh (cat dir "/whisper" suffix)) (vobj (macho-view-obj dir x))
+           (tok (cat dir "/tok" suffix)) (wh (cat dir "/whisper" suffix))
            (mobj (if x nil
                    (let ((mp (cat dir "/math-aarch64-apple-darwin.o")))
                      (checked (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" "aarch64-apple-darwin"
@@ -184,7 +170,7 @@
            (cmd (append (list ld "-arch" arch "-platform_version" "macos" "14.0" "14.0" "-dylib" "-dead_strip"
                               "-fixup_chains" "-exported_symbol" "_ampk_tokenize" "-exported_symbol" "_ampk_token_bytes"
                               "-u" "_ampk_whisper_grammar_state" "-u" "_ampk_exec_logit_rules")
-                        xexp (list "-o" out wh tok vobj) mobj)))
+                        xexp (list "-o" out wh tok) mobj)))
       (checked (append cmd objs))
       (let ((symbols (checked (list nm out))))
         (if (and (s/contains symbols "_ampk_tokenize") (s/contains symbols "_ampk_whisper_grammar_state")
@@ -214,14 +200,16 @@
 
   ;; llvm-nm sorts by name; compare the entire sequence, including multiplicity and the Mach-O ABI prefix.
   (def- exports ((tag str) (apple bool)) -> (list str)
-    (let ((p (cat (if apple "_" "") "ampk_" tag (cond ((equal tag "xxh64") "_e11_") ((equal tag "run") "_") (t "_e9_")))))
+    (let ((p (cat (if apple "_" "") "ampk_" tag (cond ((equal tag "xxh64") "_e11_") (t "_")))))
       (cond
         ((equal tag "run")
          (cons (cat (if apple "_" "") "ampk_open_vis_ws")
                (map-prefix p (list "audio" "audio_end" "commit" "greedy" "init" "kv" "prefill" "profile" "ready" "reset"
                                    "sizes" "vad" "vad_end" "vad_reset" "vocab"))))
         ((equal tag "xxh64") (list (cat p "final") (cat p "init") (cat p "update")))
-        ((equal tag "tok") (list (cat p "build_vocab_idx") (cat p "token_span") (cat p "tokenize") (cat p "validate")))
+        ((equal tag "tok")
+         (append (map-prefix p (list "e9_build_vocab_idx" "e9_token_span" "e9_validate" "s_encode"))
+                 (map-prefix (if apple "_ampk_view_" "ampk_view_") (list "piece" "tokenize_args"))))
         (t (let ((w (cat (if apple "_" "") "ampk_whisper_")))
              (append (if (equal tag "whisper") (list (cat (if apple "_" "") "ampk_exec_logit_rules")) nil)
                      (list (cat w "admit") (cat w "grammar_accept") (cat w "grammar_state") (cat w "grammar_step") (cat w "meta_check"))))))))
@@ -315,7 +303,8 @@
     (if (null ls) t
       (let ((ln (s/trim (car ls))))
         (and (or (not (s/starts-with ln "0x"))
-                 (and (equal tgt "aarch64-apple-none") (s/contains ln "ARM64_RELOC_BRANCH26 0 l_xa_"))
+                 (and (equal tgt "aarch64-apple-none")
+                      (or (s/contains ln "ARM64_RELOC_BRANCH26 0 l_xa_") (s/ends-with ln "ARM64_RELOC_BRANCH26 0 _ampk_view_piece")))
                  (and (equal tgt "wasm32-none") (s/contains ln "R_WASM_FUNCTION_INDEX_LEB "))
                  (and stack (s/ends-with ln " R_WASM_GLOBAL_INDEX_LEB __stack_pointer")))
              (relocs-ok (cdr ls) tgt stack)))))
@@ -486,6 +475,7 @@
                     (if (fx= (at built 0) 0) out (error (cat (at built 1) (at built 2)))))
                   (tc/wt-obj tag tgt dir)))
            (fp (equal tag "whisper"))
+           (bounds (or int (equal tag "tok")))
            (stack (and (or int fp) (equal tgt "wasm32-none")))
            (undef (s/split-ws (s/trim (checked (list nm "-u" obj)))))
            (apple (s/contains tgt "apple")) (x (s/starts-with tgt "x86-64")))
@@ -513,9 +503,10 @@
                        "no ud2/int3/hlt/udf/brk outside bounds guards")))
         ;; The model leaves follow pointers stored in ampk_model, so their null checks keep a trap.
         ((equal tag "run") (pass (cat tag " " tgt ": " (str (len (exports tag nil))) " hidden globals, no undefined symbols")))
-        ((not (scalar-ok od obj x (llvm-text-bytes sz obj) int
-                         (if (and int apple x) (cat dir "/whisper-int-x86-64-none.o") ""))) (fail (cat "non-scalar or incomplete: " obj)))
-        (t (pass (cat tag " " tgt ": " (str (len (exports tag nil))) " globals, scalar integer only, " (if (equal tag "whisper-int") "traps only on NULL or bounds" "no native traps")))))))
+        ((not (scalar-ok od obj x (llvm-text-bytes sz obj) bounds
+                         (if (and bounds apple x) (cat dir "/" tag "-x86-64-none.o") ""))) (fail (cat "non-scalar or incomplete: " obj)))
+        (t (pass (cat tag " " tgt ": " (str (len (exports tag nil))) " globals, scalar integer only, "
+                      (cond (int "traps only on NULL or bounds") (bounds "traps only on bounds") (t "no native traps"))))))))
 
   ;; ELF, Mach-O (both architectures) and freestanding Wasm32.
   (def- targets ((nm str) (od str) (ro str) (sz str) (dir str) (ts (list str))) -> i64 (!io !exec !fs-ro !fs)
@@ -573,7 +564,7 @@
                              "--target" etgt "--file" "ext/ml_mobile/ampk_math_e10_s.als" "--out-obj" obj) minos))
       obj))
 
-  ;; Leaves that both arms link: math, piece boundaries, and the row exponential of the text operators.
+  ;; Leaves that both arms link: math, structure checks, and the row exponential of the text operators.
   (def- shared-objs ((tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
     (let ((text (cat dir "/text-" tgt ".o")))
       (checked (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt text))
@@ -633,12 +624,11 @@
                                 (shipping (list str)) (reference (list str)) (old (list str)))
     -> i64 (!io !fs !fs-ro !exec)
     (let* ((d (cat dir "/tokenizer-canary")) (src (cat d "/tok-last.als"))
-           (body (read-file "ext/ml_mobile/leaves/ampk_tok_e9_s.als"))
+           (body (progn (sh/mkdir-p d) (read-file (tc/tok-src src))))
            (mut (s/replace-all body "(if (= (load-u32 byte-tok bto) 4294967295)" "(if (= 1 1)"))
            (cmd (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-ffp-contract=off" "-ffunction-sections" "-O2")))
       (if (equal body mut) (fail "tokenizer canary insertion point missing")
         (progn
-          (sh/mkdir-p d)
           (write-file src mut)
           (write-file (cat d "/requests") (wc/encode (wc/duplicate-bytes)))
           (let* ((want (arm cmd "" "" d "native" t bridge shared reference old))
@@ -653,7 +643,7 @@
 
   ;; Pin the exact pre-port blobs, including the Typed Alien-S leaves the C reference calls.
   (def- differential ((cc str) (ld (? str)) (node (? str)) (dir str) (host-bridge str) (wasm-inputs (list str))) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((git (sh/which "git")) (host (tc/host-alien-target))
+    (let* ((git (sh/which "git")) (host (tc/host-alien-target)) (view "ext/ml_mobile/leaves/ampk_tokenize_view_s.als")
            (tok "97461ba857efc55aed08117f30d01187ad12474a") (wh "15507c3c4e914da9229b598b7e7934aa73462fbd")
            (leaf "ac52d3aaeb78077de01a4a00486d20aad2d9e9d5")
            (tok-leaf "16806fa327da5ea701002887a639b139cb4e0e93"))
@@ -671,7 +661,8 @@
           (let* ((htok (if (equal host "") nil (list (tc/wt-obj "tok" host dir))))
                  (hsh (if htok (shared-objs host dir) nil))
                  (hnew (if htok (append htok (list (tc/wt-obj "whisper" host dir))) nil))
-                 (href (if htok (list (ref-leaf dir host "tok" tok-ref) (ref-leaf dir host "whisper" wt-ref)) nil))
+                 (href (if htok (list (ref-leaf dir host "tok" tok-ref) (ref-leaf dir host "whisper" wt-ref)
+                                       (tc/scanner-obj view host (cat dir "/reference-view-" host ".o"))) nil))
                  (a (if htok (replay cc "" "" dir "native" (list "-O2") host-bridge hsh hnew href old ps)
                       (skip "native differential: unsupported host")))
                  (b (if (and htok (equal (car san) 'ok))
@@ -688,7 +679,8 @@
                                                              "-msimd128" "-mbulk-memory") bridge
                                 (append mem (shared-objs wasm dir))
                                 (list (tc/wt-obj "tok" wasm dir) (tc/wt-obj "whisper" wasm dir))
-                                (list (ref-leaf dir wasm "tok" tok-ref) (ref-leaf dir wasm "whisper" wt-ref)) old ps))
+                                (list (ref-leaf dir wasm "tok" tok-ref) (ref-leaf dir wasm "whisper" wt-ref)
+                                      (tc/scanner-obj view wasm (cat dir "/reference-view-" wasm ".o"))) old ps))
                       (skip "Wasm32 differential: wasm-ld or node not found"))))
             (fx+ (if htok (check-tokenizer-oracle cc dir host host-bridge hsh hnew href old) 0)
                  (fx+ a (fx+ b c))))))))

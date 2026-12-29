@@ -2811,7 +2811,9 @@ MLM_FP_TARGET := $(if $(DARWIN_HOST),aarch64-apple-darwin,$(MLM_FS_TARGET))
 MLM_TYPED_UNITS := cpu-tiers pool
 MLM_FS_MINOS := $(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),)
 MLM_WT_TARGET := $(if $(DARWIN_HOST),aarch64-apple-none,$(MLM_FS_TARGET))
-MLM_WT_SRCS := $(MLM_DIR)/leaves/ampk_tok_e9_s.als $(MLM_DIR)/ampk_xxh64_e11_s.als
+# The tokenizer is one unit: context, validation and BPE, then the piece scanner, then the special-token passes.
+MLM_TOK_SRCS := $(MLM_DIR)/leaves/ampk_tok_e9_s.als $(MLM_DIR)/leaves/ampk_tokenize_view_s.als $(MLM_DIR)/ampk_tok_s.als
+MLM_WT_SRCS := $(MLM_BUILD)/ampk_tok_s.als $(MLM_DIR)/ampk_xxh64_e11_s.als
 MLM_ATTN_SRC := $(MLM_DIR)/leaves/ampk_ops_full_attn_s.als
 MLM_FENV_SRC := $(MLM_DIR)/runtime/ampk_fenv_$(if $(filter x86-64-none,$(MLM_FS_TARGET)),x64,a64)_s.als
 MLM_NATIVE_TYPED := metal_e3
@@ -2900,6 +2902,10 @@ $(MLM_BUILD)/ampk_validate_plan_s.o: $(MLM_VALIDATORS) ext/ml/kernels/build_fs_l
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src $(@:.o=.als) \
 		--quoted-def xa-mlm-view-src,xa-mlm-ops-src,xa-mlm-abi-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
 		$(MLM_FS_MINOS) --visibility hidden --optimize-size --out $@
+
+$(MLM_BUILD)/ampk_tok_s.als: $(MLM_TOK_SRCS)
+	mkdir -p $(@D)
+	cat $(MLM_TOK_SRCS) > $@
 
 $(MLM_BUILD)/ampk_scalar_s.o: $(if $(MLM_HOST_ERR),check-ampk-host) \
 	$(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_scalar_s.als \
