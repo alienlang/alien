@@ -486,7 +486,7 @@
            (_ (check-subs! sw-src
                 (:has "_Concurrency.Task.isCancelled" "swiftui _Concurrency.Task.isCancelled")
                 (:no "Swift.Task.isCancelled" "swiftui must not emit Swift.Task.isCancelled")
-                (:has "SecureField(ph, text: bind)" "swiftui SecureField")
+                (:has "SecureField(ph, text: bind, prompt: hint)" "swiftui SecureField")
                 (:has ".focused($isFocused)" "swiftui AM_PROP_FOCUSED")
                 (:has "_hadDeclFocus" "swiftui AM_PROP_FOCUSED removal blur")
                 (:has ".onChange(of: enabled)" "swiftui AM_PROP_FOCUSED enabled transition")
