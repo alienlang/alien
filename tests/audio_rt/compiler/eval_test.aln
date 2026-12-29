@@ -353,7 +353,6 @@
          (funcall runs (list (ir/SIf c nil (list w rd)) (ir/SOut 0 x)) 0)
          (not (funcall runs (list (ir/SIf c nil (list (ir/SIf c (list w) nil) rd)) (ir/SOut 0 x)) 0)))))
 
-
 ;; Group 12: strict float order, large multiplies, wide clz, and 32-bit shift counts.
 (def- t-mutation () -> bool
   (let ((ib (lambda ((op ir/IBin) (a int) (b int)) -> int (ival (ir/XIBin op (ir/TI32) (i32 a) (i32 b)) (ir/TI32)))))
@@ -375,7 +374,12 @@
          (= (funcall ib (ir/IShl) 1 32) 1)
          (= (funcall ib (ir/IShl) 1 31) -2147483648))))
 
+;; Group 13: f32 division rounds to f32 (the double nearest to 1 divided by 3 differs from its
+;; f32 rounding, so the rounded result pins the division to f32).
+(def- t-fdiv32 () -> bool
+  (same (fval (ir/XFBin (ir/FDiv) (f32) (c32 1.0) (c32 3.0))) 0.3333333432674408))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-gain) (t-int) (t-misc) (t-vec) (t-control) (t-delay) (t-more) (t-block) (t-rules) (t-edges)
-                    (t-refusals) (t-mutation)) 1))
+                    (t-refusals) (t-mutation) (t-fdiv32)) 1))
