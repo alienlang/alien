@@ -10,6 +10,8 @@
 ;;;   c) connection churn with peer FIN (""), bytes that arrive before the read (stash),
 ;;;      local close of a blocked read (nil), forced kill of a blocked read (down error),
 ;;;      read timeout (nil) and write after peer close (nil)
+;;;      and splices whose source other actors read, splice or close (no byte lost, buffer rings back after every exit),
+;;;      and reads that must choose between the buffer ring and the socket in every state of the ring
 ;;;   d) HTTP/1.1 keep-alive stress: 50 rounds of 16 clients x 12 requests
 ;;;   e) quiescence: no SEND op in flight, every received buffer returned to its ring,
 ;;;      and no descriptor leak
@@ -19,7 +21,7 @@
 (import acr_net :as net)
 (import acr_http :as http)
 (import acr_supervisor :as sup)
-(import acr_test_helpers :only (env-get windows-acr-p))
+(import acr_test_helpers :only (env-get read-status-kb windows-acr-p))
 (import acr_actor_helpers :only (sleep-ms))
 (import acr_pure_helpers :only (repeat-to))
 
@@ -39,6 +41,13 @@
 (def- uring-stat ((which i64)) -> i64 !io
   (let ((r (if (windows-acr-p) nil (__acr_rt_tcp_write 0 (vec 5 "" which 0 "") 0))))
     (if (null r) 0 r)))
+
+;; Run test probe what on handle h. 0: one byte through the shared kernel read (-1000 = the buffer ring owns the stream,
+;; -11 = no data, 0 = end). 1: wait up to tmo ms for readiness (0 = timed out). 2: readers parked on readiness, plus
+;; 2^32 times those parked on the ring. 3: nanoseconds of 1,000 checks whether a read may arm a RECV.
+(def- read-probe ((h i64) (what i64) (tmo i64)) -> i64 !io
+  (let ((r (__acr_rt_tcp_write h (vec 7 "" what 0 "") tmo)))
+    (if (null r) -9999 r)))
 
 ;; Number of rings that registered a provided buffer ring.
 (def- pbuf-rings () -> i64 !io
@@ -392,6 +401,801 @@
     (print "[SKIP] t60 splice relay: Windows has no splice(2)")
     0))
 
+;; Splicer actor: splice cnt bytes (< 0: to EOF) and report (spliced result). With late > 0 it first starts a second
+;; reader of the source on its own worker, which reads for late ms while the splice runs.
+(def- guard-splicer ((src i64) (dst i64) (cnt i64) (tmo i64) (late i64) (parent pid)) (!io !actors)
+  (if (fx> late 0) (spawn guard-late-reader (list src late parent)) nil)
+  (send parent (list 'spliced (net/acr-net-splice src dst cnt tmo))))
+
+;; Second reader: once the splice waits, read src for tmo ms and report (late-read result).
+(def- guard-late-reader ((src i64) (tmo i64) (parent pid)) (!io !actors)
+  (sleep-ms 30)
+  (send parent (list 'late-read (net/acr-tcp-read src 4096 tmo))))
+
+;; Reader actor: read exactly want bytes from fd and report them as (sunk bytes).
+(def- guard-sink ((fd i64) (want i64) (parent pid)) (!io !actors)
+  (send parent (list 'sunk (read-exact fd want 65536 10000 nil 0))))
+
+;; Buffer rings must serve src again after a splice left it: a read arms a RECV (when armed-p: single worker with
+;; rings, so the read runs on the socket's home) and delivers the bytes sent after the splice.
+(def- guard-rearmed ((label str) (peer i64) (src i64) (armed-p bool)) -> bool (!io !actors)
+  (let ((arms (uring-stat 17)))
+    (assert-ok (cat label ": idle read times out") (null (net/acr-tcp-read src 64 20)))
+    (assert-ok (cat label ": read arms a RECV again") (or (not armed-p) (fx= (uring-stat 17) (fx+ arms 1))))
+    (assert-ok (cat label ": write after splice") (equal (net/acr-tcp-write peer "after-splice" 5000) 12))
+    (assert-ok (cat label ": read after splice") (equal (read-exact src 12 4096 5000 nil 0) "after-splice"))))
+
+;; Close both ends of the pairs p and q.
+(def- close-pairs ((p (pair i64 i64)) (q (pair i64 i64))) -> bool !io
+  (net/acr-tcp-close (car p))
+  (net/acr-tcp-close (cdr p))
+  (net/acr-tcp-close (car q))
+  (net/acr-tcp-close (cdr q)))
+
+;; A second reader times out with nothing while the splice waits, then n bytes and the end follow: all n must reach the
+;; target. Without the guard its RECV stayed armed, and the splice reported the end (or lost one ring of buffers).
+(def- guard-late ((lp (pair i64 i64)) (n i64)) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp))
+         (stream (stamp-payload n 19)))
+    (spawn guard-splicer (list (cdr src) (cdr dst) -1 10000 40 (self)))
+    (assert-ok "late reader gets nothing" (null (nth 1 (await-tag 'late-read))))
+    (spawn guard-sink (list (car dst) n (self)))
+    (spawn late-writer (list (car src) stream 0 t (self)))
+    (let* ((a (recv-timeout 10000))
+           (b (recv-timeout 10000))
+           (c (recv-timeout 10000))
+           (ms (if (and (pairp a) (pairp b) (pairp c)) (list (cdr a) (cdr b) (cdr c)) nil)))
+      (assert-ok "late reader: splice count" (equal (tagged ms 'spliced) n))
+      (assert-ok "late reader: target bytes" (equal (tagged ms 'sunk) stream)))
+    (close-pairs src dst)
+    n))
+
+;; Second element of the message in ms whose tag is tag, or nil.
+(def- tagged ((ms (list any)) (tag sym)) -> any
+  (cond ((null ms) nil) ((eq (car (car ms)) tag) (nth 1 (car ms))) (t (tagged (cdr ms) tag))))
+
+;; Two splices wait on one source. The first times out, which must not end the guard of the second: a reader comes and
+;; goes, and every byte sent afterwards must still reach the second target.
+(def- guard-two ((lp (pair i64 i64)) (n i64)) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (d1 (tcp-pair lp))
+         (d2 (tcp-pair lp))
+         (stream (stamp-payload n 23)))
+    (spawn guard-splicer (list (cdr src) (cdr d1) -1 60 0 (self)))
+    (spawn guard-splicer (list (cdr src) (cdr d2) n 10000 0 (self)))
+    (assert-ok "first splice times out" (null (nth 1 (await-tag 'spliced))))
+    (assert-ok "reader beside the second splice" (null (net/acr-tcp-read (cdr src) 4096 40)))
+    (spawn guard-sink (list (car d2) n (self)))
+    (assert-ok "two splices: write" (equal (net/acr-tcp-write (car src) stream 10000) n))
+    (let* ((a (await-any)) (b (await-any)) (ms (list a b)))
+      (assert-ok "second splice count" (equal (tagged ms 'spliced) n))
+      (assert-ok "second splice bytes" (equal (tagged ms 'sunk) stream)))
+    (net/acr-tcp-close (car d1))
+    (net/acr-tcp-close (cdr d1))
+    (close-pairs src d2)
+    n))
+
+;; Next tagged report from the mailbox, or fail after 10 s.
+(def- await-any () -> (list any) !actors
+  (let ((r (recv-timeout 10000)))
+    (assert-ok "await report" (and (pairp r) (pairp (cdr r))))
+    (cdr r)))
+
+;; The next n tagged reports, in any order. Reports of different actors are not ordered, so a test that waits for
+;; several looks them up by tag.
+(def- await-all ((n i64) (acc (list any))) -> (list any) !actors
+  (if (fx<= n 0) acc (await-all (fx- n 1) (cons (await-any) acc))))
+
+;; Two splices share a flowing source to its end: the counts must add up to n and match what each target received.
+(def- guard-share ((lp (pair i64 i64)) (n i64)) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (d1 (tcp-pair lp))
+         (d2 (tcp-pair lp)))
+    (spawn guard-splicer (list (cdr src) (cdr d1) -1 10000 40 (self)))
+    (spawn guard-splicer (list (cdr src) (cdr d2) -1 10000 0 (self)))
+    (assert-ok "shared source: late reader" (null (nth 1 (await-tag 'late-read))))
+    (spawn guard-drain (list (car d1) 'got1 0 (self)))
+    (spawn guard-drain (list (car d2) 'got2 0 (self)))
+    (guard-send-chunks (car src) (stamp-payload n 29) 0)
+    (net/acr-tcp-close (car src))
+    (let* ((s1 (nth 1 (await-tag 'spliced))) (s2 (nth 1 (await-tag 'spliced))))
+      (assert-ok "shared source: counts" (and (not (null s1)) (not (null s2)) (fx= (fx+ s1 s2) n)))
+      (net/acr-tcp-close (cdr d1))
+      (net/acr-tcp-close (cdr d2))
+      (let* ((a (await-any)) (b (await-any)))
+        (assert-ok "shared source: delivered" (fx= (fx+ (nth 1 a) (nth 1 b)) n))))
+    (net/acr-tcp-close (cdr src))
+    (net/acr-tcp-close (car d1))
+    (net/acr-tcp-close (car d2))
+    n))
+
+;; Count the bytes of fd up to its end and report (tag count).
+(def- guard-drain ((fd i64) (tag sym) (n i64) (parent pid)) (!io !actors)
+  (let ((r (net/acr-tcp-read fd 65536 10000)))
+    (assert-ok "drain" (not (null r)))
+    (if (fx= (len r) 0) (send parent (list tag n)) (guard-drain fd tag (fx+ n (len r)) parent))))
+
+;; Write data to fd in 16 KiB pieces with short pauses, so reads and splices run between them.
+(def- guard-send-chunks ((fd i64) (data str) (i i64)) -> bool (!io !actors)
+  (if (fx>= i (len data))
+    t
+    (let ((e (if (fx< (fx+ i 16384) (len data)) (fx+ i 16384) (len data))))
+      (assert-ok "chunk write" (equal (net/acr-tcp-write fd (sub data i e) 10000) (fx- e i)))
+      (sleep-ms 1)
+      (guard-send-chunks fd data e))))
+
+;; Mid-stream reader: take k reads of up to 4096 bytes from src, then report (chunks list), oldest first.
+(def- guard-mid-reader ((src i64) (k i64) (acc (list str)) (parent pid)) (!io !actors)
+  (let ((r (if (fx> k 0) (net/acr-tcp-read src 4096 2000) nil)))
+    (if (or (null r) (fx= (len r) 0))
+      (send parent (list 'chunks (reverse acc)))
+      (progn (sleep-ms 1) (guard-mid-reader src (fx- k 1) (cons r acc) parent)))))
+
+;; Remove the reader's chunks from stream in order; what remains is what the target must hold. The stamps make every
+;; chunk of 16 bytes or more unique, so a lost, repeated or reordered span cannot match.
+(def- without-chunks ((stream str) (from i64) (chunks (list str)) (acc (list str))) -> str
+  (if (null chunks)
+    (bytes-concat (reverse (cons (sub stream from (len stream)) acc)))
+    (let ((k (string-find stream (car chunks) from)))
+      (assert-ok "reader chunk is in the stream" (fx>= k from))
+      (without-chunks stream (fx+ k (len (car chunks))) (cdr chunks) (cons (sub stream from k) acc)))))
+
+;; A reader joins a flowing splice, takes some reads and leaves: target and reader together hold the stream exactly.
+(def- guard-mid ((lp (pair i64 i64)) (n i64)) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp))
+         (stream (stamp-payload n 31))
+         (half (fx/ n 2)))
+    (spawn guard-splicer (list (cdr src) (cdr dst) -1 10000 0 (self)))
+    (spawn guard-drain-text (list (car dst) nil (self)))
+    (guard-send-chunks (car src) (sub stream 0 half) 0)
+    (spawn guard-mid-reader (list (cdr src) 5 nil (self)))
+    (guard-send-chunks (car src) (sub stream half n) 0)
+    (net/acr-tcp-close (car src))
+    (let* ((a (await-any)) (b (await-any)) (_c (net/acr-tcp-close (cdr dst))) (c (await-any)) (ms (list a b c))
+           (left (without-chunks stream 0 (tagged ms 'chunks) nil)))
+      (assert-ok "mid-stream reader: splice count" (equal (tagged ms 'spliced) (len left)))
+      (assert-ok "mid-stream reader: target bytes" (equal (tagged ms 'text) left)))
+    (net/acr-tcp-close (cdr src))
+    (net/acr-tcp-close (car dst))
+    n))
+
+;; Collect the bytes of fd up to its end and report (text bytes).
+(def- guard-drain-text ((fd i64) (acc (list str)) (parent pid)) (!io !actors)
+  (let ((r (net/acr-tcp-read fd 65536 10000)))
+    (assert-ok "drain text" (not (null r)))
+    (if (fx= (len r) 0) (send parent (list 'text (bytes-concat (reverse acc)))) (guard-drain-text fd (cons r acc) parent))))
+
+;; Reader actor: read src until it stays empty for 150 ms, then report (chunks list), oldest first.
+(def- guard-empty-source ((src i64) (acc (list str)) (parent pid)) (!io !actors)
+  (let ((r (net/acr-tcp-read src 65536 150)))
+    (if (or (null r) (fx= (len r) 0))
+      (send parent (list 'chunks (reverse acc)))
+      (guard-empty-source src (cons r acc) parent))))
+
+;; A splice that waits for its full target is not parked on the source, so only its count can hold off a RECV. n must
+;; exceed what the unread target buffers (and stay below 8 MB, where the stamps repeat). Once the writer is quiet, a
+;; reader empties the source. A second splice then times out, which must leave the count of the first, and an idle read
+;; follows. The bytes sent after that belong to the splice. The full-target block is forced and proven: the source
+;; reader must have taken bytes the splice never saw, and the splice must still be waiting when the tail goes out.
+(def- guard-blocked ((lp (pair i64 i64)) (n i64)) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp))
+         (d2 (tcp-pair lp))
+         (stream (stamp-payload n 37))
+         (bulk (fx- n 100)))
+    (spawn guard-splicer (list (cdr src) (cdr dst) -1 60000 0 (self)))
+    (spawn guard-writer (list (car src) (sub stream 0 bulk) 0 (self)))
+    (let ((early (guard-await-quiet 0)))
+      (spawn guard-empty-source (list (cdr src) nil (self)))
+      (let ((chunks (guard-gather (fx- bulk early) nil nil)))
+        (assert-ok "blocked splice: source reader took bytes" (and (not (null chunks)) (fx> (len chunks) 0)))
+        (assert-ok "blocked splice: splice still waiting on full target"
+                   (let ((peek (recv-timeout 0)))
+                     (or (null peek) (not (and (pairp peek) (pairp (cdr peek)) (eq (car (cdr peek)) 'spliced))))))
+        (assert-ok "blocked splice: second splice times out" (null (net/acr-net-splice (cdr src) (cdr d2) -1 60)))
+        (assert-ok "blocked splice: idle read" (null (net/acr-tcp-read (cdr src) 4096 40)))
+        (assert-ok "blocked splice: tail" (equal (net/acr-tcp-write (car src) (sub stream bulk n) 5000) 100))
+        (net/acr-tcp-close (car src))
+        (spawn guard-drain-text (list (car dst) nil (self)))
+        (let* ((got (nth 1 (await-tag 'spliced)))
+               (_c (net/acr-tcp-close (cdr dst)))
+               (left (without-chunks stream 0 chunks nil)))
+          (assert-ok "blocked splice: count" (equal got (len left)))
+          (assert-ok "blocked splice: target bytes" (equal (nth 1 (await-tag 'text)) left)))
+        (net/acr-tcp-close (cdr src))
+        (net/acr-tcp-close (car dst))
+        (net/acr-tcp-close (car d2))
+        (net/acr-tcp-close (cdr d2))
+        n))))
+
+;; Writer actor: write data to fd from offset i in 256 KiB pieces and report each as (wrote bytes).
+(def- guard-writer ((fd i64) (data str) (i i64) (parent pid)) (!io !actors)
+  (if (fx>= i (len data))
+    nil
+    (let ((e (if (fx< (fx+ i 262144) (len data)) (fx+ i 262144) (len data))))
+      (assert-ok "bulk write" (equal (net/acr-tcp-write fd (sub data i e) 10000) (fx- e i)))
+      (send parent (list 'wrote (fx- e i)))
+      (guard-writer fd data e parent))))
+
+;; Sum the writer's reports until none arrives for 300 ms.
+(def- guard-await-quiet ((n i64)) -> i64 !actors
+  (let ((r (recv-timeout 300)))
+    (if (pairp r) (guard-await-quiet (fx+ n (nth 1 (cdr r)))) n)))
+
+;; Await the remaining want written bytes and the reader's report, in any order, and return its chunks.
+(def- guard-gather ((want i64) (chunks (list str)) (done bool)) -> (list str) !actors
+  (if (and done (fx<= want 0))
+    chunks
+    (let ((m (await-any)))
+      (if (eq (car m) 'wrote)
+        (guard-gather (fx- want (nth 1 m)) chunks done)
+        (guard-gather want (nth 1 m) t)))))
+
+;; A read that began during a splice waits for readiness. After the splice has left, a short second read must not arm
+;; a RECV that takes the parked reader's bytes.
+(def- guard-parked ((lp (pair i64 i64))) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp)))
+    (spawn guard-splicer (list (cdr src) (cdr dst) -1 80 0 (self)))
+    (sleep-ms 20)
+    (spawn report-read (list (cdr src) 64 4000 'parked (self)))
+    (let ((ms (await-all 2 nil)))
+      (assert-ok "parked reader: started" (eq (tagged ms 'parked) 'ready))
+      (assert-ok "parked reader: splice times out" (null (tagged ms 'spliced))))
+    (let ((arms (uring-stat 17)))
+      (assert-ok "parked reader: short read" (null (net/acr-tcp-read (cdr src) 64 30)))
+      (assert-ok "parked reader: short read arms no RECV" (fx= (uring-stat 17) arms)))
+    (assert-ok "parked reader: write" (equal (net/acr-tcp-write (car src) "for-parked" 5000) 10))
+    (assert-ok "parked reader gets its bytes" (equal (nth 1 (await-tag 'parked)) "for-parked"))
+    (close-pairs src dst)
+    1))
+
+;; One exit of a splice that waits on an armed source: 'count, 'timeout, 'error (target closed), 'kill or 'peer-gone
+;; (target reset). Afterwards the source must be served by the buffer rings again.
+(def- guard-exit ((lp (pair i64 i64)) (how sym) (armed-p bool)) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp))
+         (label (cat "splice exit " (str how)))
+         (_a (net/acr-tcp-read (cdr src) 64 5))
+         (pid (spawn guard-splicer (list (cdr src) (cdr dst) (if (eq how 'count) 100 -1)
+                                         (if (eq how 'timeout) 60 10000) 0 (self)))))
+    (sleep-ms 30)
+    (assert-ok (cat label ": read beside the splice") (null (net/acr-tcp-read (cdr src) 64 10)))
+    (cond
+      ((eq how 'count)
+       (assert-ok (cat label ": write") (equal (net/acr-tcp-write (car src) (stamp-payload 100 3) 5000) 100))
+       (assert-ok (cat label ": result") (equal (nth 1 (await-tag 'spliced)) 100)))
+      ((eq how 'kill)
+       (monitor pid)
+       (sup/exit-actor pid 'kill)
+       (assert-ok (cat label ": down") (await-splicer-down pid)))
+      (t
+       (if (eq how 'error) (net/acr-tcp-close (cdr dst)) nil)
+       (if (eq how 'peer-gone) (guard-reset-target (car src) (car dst)) nil)
+       (assert-ok (cat label ": result") (null (nth 1 (await-tag 'spliced))))))
+    (guard-rearmed label (car src) (cdr src) armed-p)
+    (close-pairs src dst)
+    1))
+
+;; Await the down error of a killed splicer, which may still report the nil of its cancelled splice first.
+(def- await-splicer-down ((pid pid)) -> bool !actors
+  (let ((r (recv-timeout 3000)))
+    (assert-ok "killed splicer goes down" (and (pairp r) (pairp (cdr r))))
+    (let ((m (cdr r)))
+      (if (eq (car m) 'spliced)
+        (progn (assert-ok "killed splice returns nil" (null (nth 1 m))) (await-splicer-down pid))
+        (and (eq (car m) 'down) (equal (nth 1 m) pid) (eq (nth 2 m) 'error))))))
+
+;; Close the target's peer and push two writes through the splice: the first draws a reset, the second fails on it.
+(def- guard-reset-target ((peer i64) (target i64)) -> bool (!io !actors)
+  (net/acr-tcp-close target)
+  (net/acr-tcp-write peer "one" 5000)
+  (sleep-ms 40)
+  (net/acr-tcp-write peer "two" 5000)
+  t)
+
+;; Close the source during a splice, then prove that new connections (which reuse its handle slot and descriptor)
+;; start without a leftover guard.
+(def- guard-close ((lp (pair i64 i64)) (n i64) (armed-p bool)) -> i64 (!io !actors)
+  (if (fx<= n 0)
+    1
+    (let* ((src (tcp-pair lp))
+           (dst (tcp-pair lp)))
+      (spawn guard-splicer (list (cdr src) (cdr dst) -1 10000 0 (self)))
+      (sleep-ms 20)
+      (net/acr-tcp-close (cdr src))
+      (assert-ok "source closed during splice" (null (nth 1 (await-tag 'spliced))))
+      (net/acr-tcp-close (car src))
+      (net/acr-tcp-close (car dst))
+      (net/acr-tcp-close (cdr dst))
+      (let ((next (tcp-pair lp)))
+        (guard-rearmed "slot reuse after a closed splice" (car next) (cdr next) armed-p)
+        (net/acr-tcp-close (car next))
+        (net/acr-tcp-close (cdr next)))
+      (guard-close lp (fx- n 1) armed-p))))
+
+;; Two readers park on one source while a splice holds it disarmed, then the splice leaves. Bytes sent after both
+;; parked go to one reader, whichever runs first. The other gets "" (FIN) or nil (its timeout). Neither hangs and no
+;; byte is lost, although the first to run arms a RECV while the other is between its wait and its next read.
+(def- guard-twin ((lp (pair i64 i64)) (how sym)) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp)))
+    (spawn guard-splicer (list (cdr src) (cdr dst) -1 80 0 (self)))
+    (sleep-ms 20)
+    (spawn report-read (list (cdr src) 64 2000 'wa (self)))
+    (spawn report-read (list (cdr src) 64 2000 'wb (self)))
+    (assert-ok "twin: splice times out" (null (tagged (await-all 3 nil) 'spliced)))
+    (assert-ok "twin: write" (equal (net/acr-tcp-write (car src) "twin-bytes" 5000) 10))
+    (if (eq how 'fin) (net/acr-tcp-close (car src)) nil)
+    (let* ((ms (await-all 2 nil))
+           (ra (tagged ms 'wa))
+           (rb (tagged ms 'wb))
+           (won (equal ra "twin-bytes")))
+      (assert-ok "twin: one reader gets the bytes" (or won (equal rb "twin-bytes")))
+      (assert-ok "twin: other reader resolves without bytes" (equal (if won rb ra) (if (eq how 'fin) "" nil))))
+    (close-pairs src dst)
+    1))
+
+;; Readers without a timeout between two with one. Once any of them has armed a RECV, a reader that wakes from its
+;; readiness wait must join the buffered read. If it skips that for want of a timeout, it spins on its worker and never
+;; yields, because the wait reports ready while a RECV is armed. A reader with a timeout is at each end of the wait
+;; list, so one of them wakes first and arms, whichever way the list is walked.
+(def- guard-forever ((lp (pair i64 i64))) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp)))
+    (spawn guard-splicer (list (cdr src) (cdr dst) -1 80 0 (self)))
+    (sleep-ms 20)
+    (spawn report-read (list (cdr src) 4 8000 'first (self)))
+    (spawn report-read (list (cdr src) 4 -1 'forever-1 (self)))
+    (spawn report-read (list (cdr src) 4 -1 'forever-2 (self)))
+    (spawn report-read (list (cdr src) 4 8000 'last (self)))
+    (assert-ok "forever: splice times out" (null (tagged (await-all 5 nil) 'spliced)))
+    (guard-feed (car src) 0 4)
+    (close-pairs src dst)
+    1))
+
+;; Send n messages of four bytes, each after the last one was read, and check that some reader reports it whole.
+(def- guard-feed ((fd i64) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (let ((msg (cat "msg" (str i))))
+      (assert-ok "forever: write" (equal (net/acr-tcp-write fd msg 5000) 4))
+      (assert-ok (cat "forever: " msg " is read") (equal (nth 1 (await-any)) msg))
+      (guard-feed fd (fx+ i 1) n))))
+
+;; Splice handoff completeness (rt_acr_upb_off_p): stash-n bytes sit in the ring before the splice, late-n follow while
+;; it runs, and cnt is relayed. All must reach the target in order. If the handoff check always said yes, splice(2)
+;; would skip the stash and the target would start late (or the splice would wait for bytes that never come).
+(def- guard-offp ((lp (pair i64 i64)) (stash-n i64) (late-n i64) (cnt i64)) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp))
+         (hdr "H-")
+         (n (fx+ stash-n late-n))
+         (body (stamp-payload n 41)))
+    (assert-ok "offp: write"
+      (equal (net/acr-tcp-write (car src) (cat hdr (sub body 0 stash-n)) 5000) (fx+ (len hdr) stash-n)))
+    (assert-ok "offp: header" (equal (read-exact (cdr src) (len hdr) (len hdr) 5000 nil 0) hdr))
+    (sleep-ms 10)
+    (spawn guard-sink (list (car dst) n (self)))
+    (spawn late-writer (list (car src) (sub body stash-n n) 20 (fx< cnt 0) (self)))
+    (assert-ok "offp: splice count" (equal (net/acr-net-splice (cdr src) (cdr dst) cnt 5000) n))
+    (assert-ok "offp: stash bytes" (equal (tagged (await-all 2 nil) 'sunk) body))
+    (close-pairs src dst)
+    n))
+
+;; Reader actor: one read of fd, reported as (tag result).
+(def- one-read ((fd i64) (max i64) (tmo i64) (tag sym) (parent pid)) (!io !actors)
+  (send parent (list tag (net/acr-tcp-read fd max tmo))))
+
+;; Length of a read result, 0 for nil.
+(def- got-len ((r any)) -> i64
+  (if (null r) 0 (len r)))
+
+;; Phase 0, before anything starts the reactor: a read of a pinned handle enters the epoll fast path, and starts the
+;; reactor (and with it buffered receive) from there. Each round then sends a byte and takes it back at once, so the
+;; read wakes to an empty socket, and wakes a second reader through another socket. When that one runs first, it arms a
+;; RECV. The pinned read must then join it on the ring. If it only waited again, the wait would return at once, and it
+;; would spin on its worker until its timeout. The rounds alternate the order of the two wakes.
+(def- run-pinned-first () -> i64 (!io !actors)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (c (net/acr-tcp-connect "127.0.0.1" (cdr lp) 5000))
+         (s (net/acr-tcp-accept (car lp) 0)))
+    (assert-ok "pinned: pair" (and (not (null c)) (not (null s))))
+    (pin-handle c s 6)
+    (assert-ok "pinned: the reactor has not started" (fx= (uring-stat 25) 0))
+    (spawn one-read (list s 64 5000 'pinned (self)))
+    (sleep-ms 5)
+    (let ((q (tcp-pair lp)))
+      (spawn nudged-reader (list (cdr q) s 0 (self)))
+      (sleep-ms 5)
+      (let ((back (pinned-rounds c s (car q) 20 0)))
+        (net/acr-tcp-close (car q))
+        (sleep-ms 20)
+        (assert-ok "pinned: last write" (equal (net/acr-tcp-write c "x" 5000) 1))
+        (let* ((ms (await-all 2 nil))
+               (pinned (got-len (tagged ms 'pinned))))
+          (assert-ok "pinned: the read ends with bytes" (fx> pinned 0))
+          (assert-ok "pinned: no byte lost"
+            (fx= (fx+ (fx+ back (drain-count s 0)) (fx+ pinned (tagged ms 'nudged))) 21))))
+      (net/acr-tcp-close (cdr q)))
+    (net/acr-tcp-close c)
+    (net/acr-tcp-close s)
+    (net/acr-tcp-close (car lp))
+    1))
+
+;; Reader beside the pinned one: for every byte of q, read src for up to 5 ms. Reports (nudged bytes) at the end of q.
+(def- nudged-reader ((q i64) (src i64) (got i64) (parent pid)) (!io !actors)
+  (if (fx= (got-len (net/acr-tcp-read q 1 -1)) 0)
+    (send parent (list 'nudged got))
+    (nudged-reader q src (fx+ got (got-len (net/acr-tcp-read src 64 5))) parent)))
+
+;; Count the bytes that fd still yields before a read of 30 ms finds none.
+(def- drain-count ((fd i64) (n i64)) -> i64 !io
+  (let ((k (got-len (net/acr-tcp-read fd 64 30))))
+    (if (fx= k 0) n (drain-count fd (fx+ n k)))))
+
+;; Read fd without waiting, trying again every millisecond while nothing has arrived. On Linux the bytes of a finished
+;; loopback write are there at once, so the first try succeeds and the handle is borrowed once. Other systems may
+;; deliver them later.
+(def- read-soon ((fd i64) (tries i64)) -> (? str) (!io !actors)
+  (let ((r (net/acr-tcp-read fd 16 0)))
+    (if (or (not (null r)) (fx<= tries 0)) r (progn (sleep-ms 1) (read-soon fd (fx- tries 1))))))
+
+;; Borrow both handles n times without waiting. The sixth borrow of a stream that never waited pins it to its worker,
+;; and the next read takes the pinned path (which starts the reactor, so n may not be larger).
+(def- pin-handle ((c i64) (s i64) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (progn
+      (assert-ok "pin: write" (equal (net/acr-tcp-write c "p" 0) 1))
+      (assert-ok "pin: read" (equal (read-soon s 200) "p"))
+      (pin-handle c s (fx- n 1)))))
+
+;; n rounds: write a byte to c and try to take it back from s at once, and write one to q, before or after that.
+;; Returns how many bytes came back.
+(def- pinned-rounds ((c i64) (s i64) (q i64) (n i64) (acc i64)) -> i64 (!io !actors)
+  (if (fx<= n 0)
+    acc
+    (let ((q-first (fx= (fxmod n 2) 1)))
+      (if q-first (net/acr-tcp-write q "q" 5000) nil)
+      (assert-ok "pinned: write" (equal (net/acr-tcp-write c "b" 5000) 1))
+      (let ((k (got-len (net/acr-tcp-read s 1 0))))
+        (if q-first nil (net/acr-tcp-write q "q" 5000))
+        (sleep-ms 8)
+        (pinned-rounds c s q (fx- n 1) (fx+ acc k))))))
+
+;; In one state of src's ring: a kernel read must be refused (rc -1000), and a readiness wait must return at once.
+;; Only checked when armed-p says that this actor runs on the source's home ring.
+(def- check-held ((label str) (src i64) (armed-p bool)) -> bool !io
+  (if (not armed-p)
+    t
+    (progn
+      (assert-ok (cat label ": kernel read refused") (fx= (read-probe src 0 0) -1000))
+      (let ((t0 (net/acr-monotonic-ns)))
+        (assert-ok (cat label ": readiness wait returns") (fx= (read-probe src 1 3000) 1))
+        (assert-ok (cat label ": at once") (fx< (elapsed-ms t0) 1500))))))
+
+;; Walk one source through every state of buffered receive: armed and empty, bytes held, bytes and end held, only the
+;; end held, all consumed. In each, reads without time left (timeout 0) must return exactly what is due: held bytes in
+;; order, then "", and never "" while bytes are held. Before that, while a splice keeps buffered receive off, the kernel
+;; read is allowed, a readiness wait really waits, and once the splice is gone and another read has armed, the kernel
+;; read that was allowed a moment ago is refused.
+(def- guard-states ((lp (pair i64 i64)) (armed-p bool)) -> i64 (!io !actors)
+  (let* ((pr (tcp-pair lp))
+         (dst (tcp-pair lp))
+         (src (cdr pr)))
+    (spawn guard-splicer (list src (cdr dst) -1 60 0 (self)))
+    (sleep-ms 20)
+    (assert-ok "states: kernel read during a splice" (or (not armed-p) (fx= (read-probe src 0 0) -11)))
+    (assert-ok "states: wait during a splice sleeps" (or (not armed-p) (fx= (read-probe src 1 10) 0)))
+    (assert-ok "states: splice times out" (null (nth 1 (await-tag 'spliced))))
+    (assert-ok "states: arming read" (null (net/acr-tcp-read src 64 5)))
+    (check-held "armed" src armed-p)
+    (assert-ok "states: read without time, empty" (null (net/acr-tcp-read src 64 0)))
+    (assert-ok "states: write" (equal (net/acr-tcp-write (car pr) "0123456789" 5000) 10))
+    (sleep-ms 20)
+    (check-held "bytes held" src armed-p)
+    (assert-ok "states: first bytes" (equal (net/acr-tcp-read src 4 0) "0123"))
+    (net/acr-tcp-close (car pr))
+    (sleep-ms 20)
+    (check-held "bytes and end held" src armed-p)
+    (assert-ok "states: next bytes" (equal (net/acr-tcp-read src 3 0) "456"))
+    (check-held "last bytes and end held" src armed-p)
+    (assert-ok "states: last bytes" (equal (net/acr-tcp-read src 64 0) "789"))
+    (check-held "end held" src armed-p)
+    (assert-ok "states: end" (equal (net/acr-tcp-read src 64 0) ""))
+    (assert-ok "states: kernel read at the end" (or (not armed-p) (fx= (read-probe src 0 0) 0)))
+    (assert-ok "states: end again" (equal (net/acr-tcp-read src 64 0) ""))
+    (net/acr-tcp-close src)
+    (close-pair dst)
+    1))
+
+;; Position stamped into the 8-byte record at the start of chunk (see stamp-records).
+(def- stamp-pos ((chunk str)) -> i64
+  (int (sub chunk 1 7)))
+
+;; Racing reader: short reads of whole records from src, with timeouts of 0 to 3 ms so that many run out just as bytes
+;; arrive. Its positions must only grow (else a later span overtook an earlier one). After the first "" no read may
+;; give bytes (else that end was false). Reports (raced bytes), or (raced -1 what) if something is wrong.
+(def- race-reader ((src i64) (i i64) (last i64) (got i64) (parent pid)) (!io !actors)
+  (let ((r (net/acr-tcp-read src (at (vec 8 64 4096 24) (fxmod i 4)) (fxmod i 4))))
+    (cond
+      ((null r) (race-reader src (fx+ i 1) last got parent))
+      ((fx= (len r) 0)
+       (send parent (if (race-ended-p src 5) (list 'raced got) (list 'raced -1 "bytes after a reported end"))))
+      ((not (fx= (fxmod (len r) 8) 0)) (send parent (list 'raced -1 "a torn record")))
+      ((fx<= (stamp-pos r) last)
+       (send parent (list 'raced -1 (cat "record " (str (stamp-pos r)) " after " (str last)))))
+      (t (race-reader src (fx+ i 1) (fx+ (stamp-pos r) (fx- (fx/ (len r) 8) 1)) (fx+ got (len r)) parent)))))
+
+;; True when n more reads of src yield no bytes (each reports the end again, or runs out of time first).
+(def- race-ended-p ((src i64) (n i64)) -> bool !io
+  (cond
+    ((fx<= n 0) t)
+    ((fx= (got-len (net/acr-tcp-read src 64 2)) 0)
+     (race-ended-p src (fx- n 1)))
+    (t nil)))
+
+;; Racing splicer: splices of one record from src until left of them ran or one saw the end. Reports (raced bytes).
+;; They have no timeout, because a splice that runs out of time may drop bytes it has already taken.
+(def- race-splicer ((src i64) (dst i64) (left i64) (got i64) (parent pid)) (!io !actors)
+  (let ((r (if (fx> left 0) (net/acr-net-splice src dst 8 -1) 0)))
+    (cond
+      ((null r) (send parent (list 'raced -1 "a failed splice")))
+      ((fx< r 8) (send parent (list 'raced (fx+ got r))))
+      (t (sleep-ms 1) (race-splicer src dst (fx- left 1) (fx+ got r) parent)))))
+
+;; Send the records of data in pieces of 8 to 64 bytes with pauses of up to 1 ms, then close fd.
+(def- race-feed ((fd i64) (data str) (i i64)) -> bool (!io !actors)
+  (if (fx>= i (len data))
+    (net/acr-tcp-close fd)
+    (let* ((k (fx* 8 (fx+ 1 (fxmod (fx/ i 8) 8))))
+           (e (if (fx< (fx+ i k) (len data)) (fx+ i k) (len data))))
+      (assert-ok "race: write" (equal (net/acr-tcp-write fd (sub data i e) 10000) (fx- e i)))
+      (if (fx= (fxmod (fx/ i 8) 3) 0) (sleep-ms 1) nil)
+      (race-feed fd data e))))
+
+;; Three readers and a splicer race for one source of n bytes, so that buffered receive turns off and on between their
+;; decisions (until its 40 splices are done, every read during one falls back to the kernel). Every byte must be taken
+;; exactly once, in order, and the end must come last.
+(def- guard-race ((lp (pair i64 i64)) (n i64)) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp)))
+    (spawn race-reader (list (cdr src) 0 -1 0 (self)))
+    (spawn race-reader (list (cdr src) 1 -1 0 (self)))
+    (spawn race-reader (list (cdr src) 2 -1 0 (self)))
+    (spawn race-splicer (list (cdr src) (cdr dst) 40 0 (self)))
+    (race-feed (car src) (stamp-payload n 43) 0)
+    (let ((ms (await-all 4 nil)))
+      (assert-ok (cat "race: every byte once and in order, not " (format-sexp ms)) (fx= (sum-raced ms 0) n)))
+    (net/acr-tcp-close (cdr src))
+    (close-pair dst)
+    n))
+
+;; Run guard-race k times: a wrong decision needs a narrow overlap, and takes several workers.
+(def- race-times ((lp (pair i64 i64)) (n i64) (k i64)) -> bool (!io !actors)
+  (if (fx<= k 0) t (progn (guard-race lp n) (race-times lp n (fx- k 1)))))
+
+;; Sum of the (raced bytes) reports.
+(def- sum-raced ((ms (list any)) (acc i64)) -> i64
+  (if (null ms) acc (sum-raced (cdr ms) (fx+ acc (nth 1 (car ms))))))
+
+;; A read of more than 64 KiB maps its own buffer. When it parks beside a splice and is then served by the buffer ring,
+;; it must unmap that buffer: n rounds of 16 MiB may not grow the address space by even four of them.
+(def- guard-big-read ((lp (pair i64 i64)) (n i64)) -> i64 (!io !actors !fs-ro)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp))
+         (kb0 (if (windows-acr-p) -1 (read-status-kb "VmSize:"))))
+    (big-read-rounds src dst n)
+    (assert-ok "big read: buffers are unmapped" (or (fx< kb0 0) (fx< (fx- (read-status-kb "VmSize:") kb0) 65536)))
+    (close-pairs src dst)
+    n))
+
+;; n rounds of guard-big-read: the read outlives a splice of 10 ms, then the bytes arrive.
+(def- big-read-rounds ((src (pair i64 i64)) (dst (pair i64 i64)) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (progn
+      (spawn guard-splicer (list (cdr src) (cdr dst) -1 10 0 (self)))
+      (sleep-ms 2)
+      (spawn one-read (list (cdr src) 16777216 5000 'big (self)))
+      (assert-ok "big read: splice times out" (null (nth 1 (await-tag 'spliced))))
+      (assert-ok "big read: write" (equal (net/acr-tcp-write (car src) "big-bytes" 5000) 9))
+      (assert-ok "big read: bytes" (equal (nth 1 (await-tag 'big)) "big-bytes"))
+      (big-read-rounds src dst (fx- n 1)))))
+
+;; Blocked writer: fill fd until the write waits (its peer does not read), and report when the write ends.
+(def- stuck-writer ((fd i64) (data str) (parent pid)) (!io !actors)
+  (net/acr-tcp-write fd data 60000)
+  (send parent (list 'unstuck 0)))
+
+;; Spawn n blocked writers on fd.
+(def- spawn-stuck ((fd i64) (n i64) (data str) (parent pid)) (!io !actors)
+  (if (fx<= n 0) t (progn (spawn stuck-writer (list fd data parent)) (spawn-stuck fd (fx- n 1) data parent))))
+
+;; Elapsed microseconds of k one-byte round trips from peer to src.
+(def- byte-reads ((peer i64) (src i64) (k i64)) -> i64 (!io !actors)
+  (let ((t0 (net/acr-monotonic-ns)))
+    (byte-read-loop peer src k)
+    (fx/ (fx- (net/acr-monotonic-ns) t0) 1000)))
+
+;; One byte at a time from peer to src, k times.
+(def- byte-read-loop ((peer i64) (src i64) (k i64)) -> bool (!io !actors)
+  (if (fx<= k 0)
+    t
+    (progn
+      (assert-ok "byte write" (equal (net/acr-tcp-write peer "." 5000) 1))
+      (assert-ok "byte read" (equal (net/acr-tcp-read src 1 5000) "."))
+      (byte-read-loop peer src (fx- k 1)))))
+
+;; Reads of a socket must not cost more with n writers waiting on it: neither the check before a RECV is armed, nor the
+;; delivery of its bytes, nor a poll event for them may walk the writers. The writers must not count as readers. A parked
+;; reader counts once, and not any more when its wait is over.
+(def- guard-writers ((lp (pair i64 i64)) (n i64) (armed-p bool)) -> i64 (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp))
+         (_warm (byte-reads (car src) (cdr src) 100))
+         (alone (byte-reads (car src) (cdr src) 2000))
+         (check-alone (read-probe (cdr src) 3 0)))
+    (spawn-stuck (cdr src) n (make-payload 65536 1) (self))
+    (sleep-ms 100)
+    (assert-ok "writers: none counts as a reader" (or (not armed-p) (fx= (read-probe (cdr src) 2 0) 0)))
+    (let ((check-crowd (read-probe (cdr src) 3 0)))
+      (assert-ok (cat "writers: 1000 arm checks took " (str check-crowd) " ns, alone " (str check-alone) " ns")
+        (or (not armed-p) (and (fx> check-alone 0) (fx< check-crowd (fx+ 1000000 (fx* check-alone 10)))))))
+    ;; The allowance is for the kernel, whose wait queue of the socket holds one entry per writer.
+    (let ((crowd (byte-reads (car src) (cdr src) 2000)))
+      (assert-ok (cat "writers: 2000 reads took " (str crowd) " us, alone " (str alone) " us")
+        (fx< crowd (fx+ 100000 (fx* alone 4)))))
+    (net/acr-tcp-close (cdr src))
+    (await-all n nil)
+    (net/acr-tcp-close (car src))
+    (let ((next (tcp-pair lp)))
+      (spawn guard-splicer (list (cdr next) (cdr dst) -1 60 0 (self)))
+      (sleep-ms 10)
+      (spawn one-read (list (cdr next) 64 30 'counted (self)))
+      (sleep-ms 10)
+      (assert-ok "writers: splice and reader are counted" (or (not armed-p) (fx= (read-probe (cdr next) 2 0) 2)))
+      (await-all 2 nil)
+      (assert-ok "writers: count is back to zero" (or (not armed-p) (fx= (read-probe (cdr next) 2 0) 0)))
+      (close-pairs next dst))
+    n))
+
+;; A read keeps its deadline when a splice takes the source away from its buffered wait. Three readers with a limit of
+;; 600 ms (a small and a large read, and one of a pinned handle, which has its own wait) are interrupted after 450 ms
+;; by splices that outlast them. Each must time out within 20% of its limit. When the limit started again with the wait
+;; that follows, they took 1,050 ms.
+(def- guard-deadline ((lp (pair i64 i64))) -> i64 (!io !actors)
+  (let* ((small (tcp-pair lp))
+         (large (tcp-pair lp))
+         (pinned (tcp-pair lp))
+         (dst (tcp-pair lp)))
+    (pin-handle (car pinned) (cdr pinned) 6)
+    ;; The wait of a pinned handle needs a RECV that is already armed.
+    (assert-ok "deadline: arming read" (null (net/acr-tcp-read (cdr pinned) 64 5)))
+    (spawn report-read (list (cdr small) 64 600 'small (self)))
+    (spawn report-read (list (cdr large) 65536 600 'large (self)))
+    (spawn report-read (list (cdr pinned) 64 600 'pinned (self)))
+    (await-all 3 nil)
+    (sleep-ms 450)
+    (spawn guard-splicer (list (cdr small) (cdr dst) -1 400 0 (self)))
+    (spawn guard-splicer (list (cdr large) (cdr dst) -1 400 0 (self)))
+    (spawn guard-splicer (list (cdr pinned) (cdr dst) -1 400 0 (self)))
+    (check-deadlines (await-all 6 nil) 600)
+    (close-pairs small large)
+    (close-pairs pinned dst)
+    1))
+
+;; Every report must be a timeout, and those of readers (tag nil elapsed-ms) must come at limit ms to limit + 20%.
+(def- check-deadlines ((ms (list any)) (limit i64)) -> bool
+  (if (null ms)
+    t
+    (let* ((m (car ms))
+           (took (if (eq (car m) 'spliced) limit (nth 2 m))))
+      (assert-ok (cat "deadline: " (format-sexp m) " with a limit of " (str limit) " ms")
+        (and (null (nth 1 m)) (fx>= took (fx- limit 5)) (fx<= (fx* took 5) (fx* limit 6))))
+      (check-deadlines (cdr ms) limit))))
+
+;; Read src without a limit, for ever. Reports (cleaned result) after the first read.
+(def- endless-reads ((src i64) (max i64) (n i64) (parent pid)) -> i64 (!io !actors)
+  (let ((r (net/acr-tcp-read src max -1)))
+    (if (fx= n 0) (send parent (list 'cleaned r)) nil)
+    (endless-reads src max (fx+ n 1) parent)))
+
+;; Victim of guard-cleanup: read src without a limit until killed (or, with late-p, return at once), then read it for
+;; ever in the cleanup.
+(def- cleanup-victim ((src i64) (max i64) (late-p bool) (parent pid)) (!io !actors)
+  (unwind-protect (if late-p nil (progn (send parent (list 'victim-ready 0)) (net/acr-tcp-read src max -1)))
+    (progn
+      (if late-p (send parent (list 'victim-ready 0)) nil)
+      (endless-reads src max 0 parent))))
+
+;; A killed actor whose cleanup reads a socket without a limit, while a splice holds that socket, ends with the bound of
+;; its cleanups (100 ms). The splice starts before the victim reads ('before), takes the socket from its buffered wait
+;; ('after), or there is none ('none, which leaves the RECV armed). The kill finds the victim in its body or, with
+;; late-p, in the read of its cleanup. The splice is not disturbed: it relays what comes after the kill. The limit of
+;; 1,000 ms leaves room for a slow host, since a cleanup without a bound never ends.
+(def- guard-cleanup ((lp (pair i64 i64)) (max i64) (pinned-p bool) (when sym) (late-p bool)) -> bool (!io !actors)
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp))
+         (label (cat "cleanup read of " (str max) (if pinned-p " pinned" "") ", splice " (str when)
+                     (if late-p ", killed in the cleanup" "")))
+         (splice (lambda () (progn (spawn guard-splicer (list (cdr src) (cdr dst) -1 10000 0 (self))) (sleep-ms 10)))))
+    (if pinned-p
+      (progn (pin-handle (car src) (cdr src) 6)
+             (assert-ok (cat label ": arming read") (null (net/acr-tcp-read (cdr src) 64 5))))
+      nil)
+    (if (eq when 'before) (splice) nil)
+    (let ((vic (spawn cleanup-victim (list (cdr src) max late-p (self)))))
+      (monitor vic)
+      (await-tag 'victim-ready)
+      (sleep-ms 10)
+      (if (eq when 'after) (splice) nil)
+      (let* ((t0 (net/acr-monotonic-ns))
+             (_k (sup/exit-actor vic 'kill))
+             (first (await-tag 'cleaned))
+             (down (await-tag 'down))
+             (took (elapsed-ms t0)))
+        (assert-ok (cat label ": the read gives nothing") (null (nth 1 first)))
+        (assert-ok (cat label ": error exit") (and (equal (nth 1 down) vic) (eq (nth 2 down) 'error)))
+        (assert-ok (cat label ": ended after " (str took) " ms") (fx< took 1000))))
+    (assert-ok (cat label ": write") (equal (net/acr-tcp-write (car src) "after-kill" 5000) 10))
+    (let ((end (if (eq when 'none) (cdr src) (car dst))))
+      (assert-ok (cat label ": bytes after the kill") (equal (read-exact end 10 64 5000 nil 0) "after-kill")))
+    (net/acr-tcp-close (car src))
+    (if (eq when 'none) nil (assert-ok (cat label ": splice count") (equal (nth 1 (await-tag 'spliced)) 10)))
+    (net/acr-tcp-close (cdr src))
+    (close-pair dst)))
+
+;; Run guard-cleanup for a small, a large and a pinned read, for each place of the splice in whens and both kills.
+(def- guard-cleanups ((lp (pair i64 i64)) (whens (list sym))) -> bool (!io !actors)
+  (if (null whens)
+    t
+    (let ((w (car whens)))
+      (guard-cleanup lp 64 nil w nil)
+      (guard-cleanup lp 64 nil w t)
+      (guard-cleanup lp 65536 nil w nil)
+      (guard-cleanup lp 65536 nil w t)
+      (guard-cleanup lp 64 t w nil)
+      (guard-cleanup lp 64 t w t)
+      (guard-cleanups lp (cdr whens)))))
+
+;; Phase c5: other readers of a splice's source. No byte may leave the stream, and every exit of a splice (count, end,
+;; timeout, error, kill, close) must give the source back to the buffer rings. armed-p also checks the RECV arms.
+(def- run-splice-guard ((armed-p bool)) -> i64 (!io !actors !fs-ro)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (_l (assert-ok "guard listen" (pairp lp)))
+         (a (guard-late lp 100))
+         (b (guard-late lp 3145728))
+         (c (guard-two lp 300000))
+         (d (guard-share lp 600000))
+         (e (guard-mid lp 600000))
+         (f (guard-blocked lp 7340032)))
+    (guard-parked lp)
+    (guard-deadline lp)
+    (guard-cleanups lp (list 'before 'after 'none))
+    (guard-twin lp 'fin)
+    (guard-twin lp 'timeout)
+    (guard-forever lp)
+    (guard-offp lp 8192 0 8192)
+    (guard-offp lp 20000 30000 50000)
+    (guard-offp lp 9000 5000 -1)
+    (guard-offp lp 0 5000 5000)
+    (guard-states lp armed-p)
+    (race-times lp 40000 10)
+    (guard-big-read lp 12)
+    (guard-writers lp 1500 armed-p)
+    (map-exits lp (list 'count 'timeout 'error 'kill 'peer-gone) armed-p)
+    (guard-close lp 4 armed-p)
+    (net/acr-tcp-close (car lp))
+    (fx+ (fx+ a b) (fx+ (fx+ c d) (fx+ e f)))))
+
+;; Run guard-exit for each exit in hows.
+(def- map-exits ((lp (pair i64 i64)) (hows (list sym)) (armed-p bool)) -> bool (!io !actors)
+  (if (null hows) t (progn (guard-exit lp (car hows) armed-p) (map-exits lp (cdr hows) armed-p))))
+
 ;; Wait up to tries x 5 ms until no ring keeps a provided buffer ring.
 (def- await-retired ((tries i64)) -> bool (!io !actors)
   (cond
@@ -402,7 +1206,7 @@
 ;; Retire mode (T60_RETIRE=1, rings opened with ALIEN_ACR_TEST_URING_FAIL_AFTER): stash 12000 bytes
 ;; behind a short read and park a reader on a second socket, retire every ring (test stat 26), then
 ;; require the stashed bytes, in order, from the handle's spill and the parked reader to finish on epoll.
-(def- run-retire ((pbuf bool)) -> i64 (!io !actors)
+(def- run-retire ((pbuf bool) (armed-p bool)) -> i64 (!io !actors)
   (let* ((lp (net/acr-tcp-listen 0))
          (_l (assert-ok "retire listen" (pairp lp)))
          (p1 (tcp-pair lp))
@@ -419,6 +1223,7 @@
     (assert-ok "parked reader write" (equal (net/acr-tcp-write (car p2) "0123456789" 5000) 10))
     (let ((r2 (await-tag 'r2)))
       (assert-ok "parked reader survives retirement" (equal (nth 1 r2) "0123456789")))
+    (check-held "spill" (cdr p1) armed-p)
     (assert-ok "stash spilled in order" (equal (read-exact (cdr p1) 12000 700 5000 nil 0) body))
     (assert-ok "socket after spill" (equal (net/acr-tcp-write (car p1) "tail" 5000) 4))
     (assert-ok "read after spill" (equal (read-exact (cdr p1) 4 4096 5000 nil 0) "tail"))
@@ -561,7 +1366,8 @@
 
 ;; Run every phase and report.
 (def- run-all () -> i64 (!io !actors !dyn !fs-ro)
-  (let* ((echo1 (run-echo 16 96))
+  (let* ((_p (run-pinned-first))
+         (echo1 (run-echo 16 96))
          ;; The reactor's epoll/eventfd/ring descriptors exist once the first phase ran.
          (base-fds (fd-count))
          (pbuf (fx> (pbuf-rings) 0))
@@ -574,6 +1380,7 @@
          (churn (run-churn))
          (edges (run-edges))
          (splices (run-splice))
+         (guarded (if (windows-acr-p) 0 (run-splice-guard (and pbuf (equal (env-get "ALIEN_ACR_WORKERS") "1")))))
          (kills (run-kills 20))
          (http-n (run-http-stress 50))
          (bufs (check-buffers pbuf)))
@@ -583,7 +1390,8 @@
              " recv_arms=" (str (uring-stat 17)) " send_ops=" (str (uring-stat 18))
              " buffers_cycled=" (str bufs) " enobufs=" (str (uring-stat 21))
              " echo_bytes=" (str (fx+ echo1 echo2)) " large=" (str large) " churn=" (str churn)
-             " edges=" (str edges) " splice=" (str splices) " kills=" (str kills) " http_reqs=" (str http-n)))
+             " edges=" (str edges) " splice=" (str splices) " splice_guard=" (str guarded)
+             " kills=" (str kills) " http_reqs=" (str http-n)))
     0))
 
 ;; T60_RETIRE=1: retirement with stashed bytes and a parked reader, then splice and echo on epoll.
@@ -592,7 +1400,7 @@
          (pbuf (fx> (pbuf-rings) 0))
          (_r (assert-ok "required provided buffer ring unavailable"
                (or (not (equal (env-get "T60_REQUIRE_PBUF") "1")) pbuf)))
-         (retired (run-retire pbuf))
+         (retired (run-retire pbuf (and pbuf (equal (env-get "ALIEN_ACR_WORKERS") "1"))))
          (splices (run-splice))
          (echo2 (run-echo 4 16)))
     (print (cat "PASS t60_acr_uring_pbuf retire pbuf=" (if pbuf "on" "off") " retired_rings=" (str retired)

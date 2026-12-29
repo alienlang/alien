@@ -15,6 +15,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **ML test drivers in Alien:** The ALDW stream, Hopper Batch 2 and embedding cache suites build their mock CUDA
   drivers, C ABI shims, host ABI callers and white-box probes from Alien and Typed Alien-S sources instead of C text. The
   stream suite also checks that a stream ends with a CUDA error when a batch can't be acquired.
+- **`acr-net-splice` with a second reader on `io_uring`:** With `ALIEN_ACR_IO_URING=1`, a read of the source during a
+  splice could turn buffered receive back on, even if it timed out with no bytes. The splice then missed what the
+  peer sent next and could report a normal end. A running splice now keeps buffered receive off for its source,
+  counted so that several splices can share one source, and every exit allows it again. The default `epoll` backend
+  was not affected.
+- **Several readers of one socket on `io_uring`:** With `ALIEN_ACR_IO_URING=1` and more than one worker, a read that
+  waited beside a splice or another reader could return later bytes before earlier ones, or report the end too early.
+  The read that started the reactor could also wait until its timeout although bytes had arrived. Every read and
+  splice now makes one locked check before it touches the socket. A read that a splice interrupts keeps its timeout,
+  which used to start again (a limit of 600 ms could take 1,050 ms). Small reads of a socket with many blocked writers
+  are also faster, because they no longer walk the list of those writers.
 - Added `lib/checked_mods/flatbuffers_checked.aln`, a pure, allocation-free FlatBuffers validator and emitter. It checks
   roots, vtables, fields, vectors and strings, and walks nested tables described by a small schema under depth and work
   limits, so deep chains and shared subtrees cannot run away. The suite compares it with `data.flatbuffers` on truncated

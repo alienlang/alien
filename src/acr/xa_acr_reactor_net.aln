@@ -518,8 +518,8 @@
                             (if (>= cur_hi want_hi) (break))
                             (let-mv ((_oh i64) (ok_h b1)) (cas i64 hip 0 cur_hi want_hi) (if ok_h (break)))))
                         (store i64 (i64->ptr ep) 0 gen)
-                        ;; +16: TCP drain token or UDP backend seal; +24: socket kind; +32/+40:
-                        ;; retired-ring FIFO/spill and SEND ops in flight (src/acr/xa_acr_uring_pbuf.aln).
+                        ;; +16: TCP drain token or UDP backend seal; +24: socket kind; +32: retired-ring
+                        ;; FIFO/spill; +40/+44: SEND ops in flight and kernel readers (src/acr/xa_acr_uring_pbuf.aln).
                         (call-void "rt_acr_upb_spill_drop" ep) (store i64 (i64->ptr ep) 16 0)
                         (store i64 (i64->ptr ep) 24 kind)
                         ;; A new handle starts with one owner for both TLS directions.
@@ -854,7 +854,7 @@ tbl_p 0))($x9(st0(load-acq i64(i64->ptr(+ tbl_p(shl(and th 1048575)6)))8))($x11(
           (let ((st i64 (load-acq i64 (i64->ptr ep) 8)))
             ;; Mask 6291456 (CLOSING=2097152 | PINNED_EVER=4194304) == 4194304 + single-owner wid+1 match + no in-flight SEND ops.
             (if (and (!= (and st 2097151) 0) (== (and st 6291456) 4194304) (== (and (shr st 54) 511) (+ wid 1))
-                     (== (load-acq i64 (i64->ptr ep) 0) (shr th 20)) (== (load-acq i64 (i64->ptr ep) 40) 0))
+                     (== (load-acq i64 (i64->ptr ep) 0) (shr th 20)) (== (load-acq i32 (i64->ptr ep) 40) (trunc i32 0)))
               (let ((slen i64 (load i64 (i64->ptr (- (val->i64 data_str) 2)) 8)))
                 (if (== slen 0) (progn (store-rel i64 (i64->ptr ps) 0 0) (ret (fix-word 0))))
                 (let ((fd i64 (- (and st 2097151) 1))
@@ -926,8 +926,8 @@ tbl_p 0))($x9(st0(load-acq i64(i64->ptr(+ tbl_p(shl(and th 1048575)6)))8))($x11(
                   ;; path non-blocking, checks that b bytes (b < 0 = all) exist from byte offset a, and only then writes
                   ;; prefix (corked with MSG_MORE) and sendfile(2)s the b file bytes in bounded chunks; op 2 splice(2)s up to
                   ;; b bytes (b < 0 = until EOF) from owned TCP handle a through a kernel pipe; op 3 probes io_uring
-                  ;; setup, op 4 counts active ring shards, op 5 queries multishot test counters, and op 6 half-closes
-                  ;; the handle for writing (shutdown SHUT_WR; reads stay open).
+                  ;; setup, op 4 counts active ring shards, op 5 queries multishot test counters, op 6 half-closes
+                  ;; the handle for writing (shutdown SHUT_WR; reads stay open), op 7 runs test probe a on the handle.
                   ;; timeout_ms_val bounds the whole transfer from entry
                   ;; (< 0 none, 0 never wait), and every chunk
                   ;; rechecks it and a pending forced exit. Returns the bytes written to the socket (op 3: 1 or the negative
@@ -960,6 +960,7 @@ tbl_p 0))($x9(st0(load-acq i64(i64->ptr(+ tbl_p(shl(and th 1048575)6)))8))($x11(
                               (let ((rc i64 (sys shutdown fd 1)))
                   (call-void "rt_acr_tcp_fd_put" th)
                   (ret (if (< rc 0) (nil) (fix-word 0))))))
+                          (if (== op 7) (ret (fix-word (shl (call "rt_acr_upb_test_probe" th a tmo_ms) 3))))
                           (if (== op 1)
               (progn
                 (call-void "rt_w1s_chk_cap" 2)
