@@ -201,7 +201,7 @@
          (depths-ok split (mk 100 1) 0) (depths-ok straddle (mk 1 15) 0)
          (from "cursor before the node" 11 (mk 0 5) 101) (from "cursor inside the node" 9 (mk 100 50) 50)
          (from "cursor before the node, digit 10 is 15" 11 (mk 0 1966080) 101) (from "pages of one row" 1 (mk 100 90) 10)
-         (from "cursor behind the node" 9 (mk 500 0) 0))))
+         (from "cursor behind the node" 9 (mk 500 0) 0) (from "cursor at the largest key" 9 (mk-max) 0))))
 
 ;; MixedKey holding only bit b of the 61-bit key (bits 30..60 in hi31, bits 0..29 in lo30).
 (def- bit-key ((b i64)) -> rg/MixedKey
@@ -318,8 +318,8 @@
                      (fx= (ft/fptree-node-count (both-tree s-d7)) 3)
                      (match (ft/fptree-root (both-tree s-d7))
                        ((ft/FpInner p c _ ch)
-                        (and (fx= (ft/prefix-depth p) 7) (fx= c 65) (fx= (map-len ch) 2)
-                             (fx= (leaf-count (get ch 10)) 34) (fx= (leaf-count (get ch 11)) 31)))
+                        (and (fx= (ft/prefix-depth p) 7) (fx= c 65) (fx= (vec-len ch) 16)
+                             (fx= (leaf-count (vec-ref ch 10)) 34) (fx= (leaf-count (vec-ref ch 11)) 31)))
                        (_ nil))
                      (root-ok "depth 7 split" s-d7)
                      (depths-ok s-d7 (rg/make-mixedkey 5 0) 0)
@@ -355,6 +355,13 @@
 (def- corrupt-tree ((tr ft/FpTree) (root ft/FpNode) (nodes i64)) -> ft/FpTree
   (funcall vec-set (funcall vec-set tr 1 root) 2 nodes))
 
+;; Return occupied slot indices (non-FpEmpty) in an interior child vector.
+(def- occupied-slots ((ch (vec ft/FpNode)) (d i64)) -> (list i64)
+  (if (fx>= d (vec-len ch)) nil
+    (match (vec-ref ch d)
+      ((ft/FpEmpty) (occupied-slots ch (fx+ d 1)))
+      (_ (cons d (occupied-slots ch (fx+ d 1)))))))
+
 ;; Pin independent count, XOR, exact-prefix and admission-node-count checks, not just valid trees.
 (def- damaged-trees () -> bool
   (let* ((leaf (two-key-tree (mk0) (mk0))) (inner (both-tree (change (none) (pks 1 65) 1))))
@@ -371,8 +378,8 @@
         (_ (error "FAIL: expected leaf control")))
       (match (ft/fptree-root inner)
         ((ft/FpInner p c x ch)
-         (let* ((ks (map-keys ch)) (a (car ks)) (b (car (cdr ks)))
-                (swapped (put (put ch a (get ch b)) b (get ch a))))
+         (let* ((ks (occupied-slots ch 0)) (a (car ks)) (b (car (cdr ks)))
+                (swapped (vec-set (vec-set ch a (vec-ref ch b)) b (vec-ref ch a))))
            (and (invariant-pair "inner count" inner
                   (corrupt-tree inner (ft/FpInner p (fx+ c 1) x ch) (ft/fptree-node-count inner)))
                 (invariant-pair "inner XOR" inner
