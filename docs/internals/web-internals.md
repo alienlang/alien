@@ -181,7 +181,7 @@ Or run individual suites from the repository root. Pure suites build under `--ca
 - **[`w8_client_acr_test`](../../tests/web/server/w8_client_acr_test.aln)**
   - **Covers:** Live loopback redirect chains, HTTPS-to-HTTP downgrade refusal, cross-origin stripping and sensitive override, literal/mapped/DNS SSRF on hops 1-2, post-redirect retry, distinct per-call `traceparent` spans, and per-hop breaker/probe recovery after worker crash
   - **Also checks:** Per-scope physical keys, TLS non-retry vs plaintext retry, backoff outside worker slots, retry-timer-full fallback, dead-caller reservation reap, fault-injected `CgReserved`/`CgAck`/`CgAckRetire` ring turnover, refused `CgCall` cancel handoff, slow-trickle deadlines, and idempotent `client-stop`
-  - **Command:** `ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 ./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/w8_client_acr_test.aln --run main`
+  - **Command:** `ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 ./build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir tests/web --file tests/web/server/w8_client_acr_test.aln --run main`
 - **[`fuzz_w8_hostile_test`](../../tests/web/fuzz/fuzz_w8_hostile_test.aln)**
   - **Covers:** Seeded hostile inputs (5,000+ checks with reproducible seeds) across `mvc.auth_cbor` (with `lib/data/cbor` differential), Brotli/DEFLATE/`inflate_stream` bombs and chunk splits, AlienLive slot/event/replay/diff budgets, `web.client_core` SSRF/header/redirect checks, `mvc.admin_core` allowlists, and `AW8E`/OIDC framing
   - **Command:** `./build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/web/fuzz/fuzz_w8_hostile_test.aln --run main` (`--run report` prints per-family counts; also `-O1` and `--gc-size 65536`)
@@ -193,7 +193,7 @@ The HTTP/1.1 differential fuzzer [`fuzz_http_diff_test.aln`](../../tests/web/fuz
 
 Those 551 inputs (151 structured and 400 seeded random) cover malformed request lines, obs-fold, bare LF, control bytes, conflicting `Content-Length` and `Transfer-Encoding`, pipelined smuggling, and bad percent-encoding.
 
-It fails if AlienWeb ever accepts a request Go rejects, or if both accept a request but disagree on its method or body; AlienWeb being stricter is informational. Run it with `build/alien --acr -O2 --lib-dir lib --file tests/web/fuzz/fuzz_http_diff_test.aln --run xa-cli-main`; it prints `[SKIP]` without `go`.
+It fails if AlienWeb ever accepts a request Go rejects, or if both accept a request but disagree on its method or body; AlienWeb being stricter is informational. Run it with `build/alien --acr -O2 --lib-dir lib --lib-dir tests/web --file tests/web/fuzz/fuzz_http_diff_test.aln --run xa-cli-main`; it prints `[SKIP]` without `go`.
 
 Other Node.js end-to-end checks (need `node`; report as skipped when missing):
 - [`browser_e2e_test.aln`](../../tests/web/browser_e2e_test.aln), [`wasm_rpc_e2e.aln`](../../tests/web/wasm_rpc_e2e.aln), [`slice_w_wasm_test.aln`](../../tests/web/slice_w_wasm_test.aln), [`alienpic_e2e_test.aln`](../../tests/web/alienpic_e2e_test.aln) (driving the shared thin [`desktop_e2e_shim.mjs`](../../tests/web/desktop_e2e_shim.mjs))

@@ -1,0 +1,80 @@
+;;; fuzz_http_diff regression helpers: fuzzgen.
+
+(module fuzz_http_diff_mods.fuzzgen
+  (export build-all-cases)
+  (import fuzz_http_diff_mods.text :only (b1))
+  (import fuzz_http_diff_mods.corpus :only (cases-reqline cases-headers cases-framing cases-smuggle-and-methods))
+
+  ;; Advance unsigned 32-bit xorshift state.
+  (def- xorshift32 ((s0 i64)) -> i64
+    (let* ((s1 (fxand (fxxor s0 (fxshl s0 13)) 4294967295))
+           (s2 (fxxor s1 (fxshr s1 17))))
+      (fxand (fxxor s2 (fxshl s2 5)) 4294967295)))
+
+  ;; Apply k random mutations to template t, returning (mutated . next-state).
+  (def- mutate-loop ((t str) (k i64) (s i64) (tokens (vec str))) -> (pair str i64)
+    (if (fx<= k 0)
+      (cons t s)
+      (let* ((s1 (xorshift32 s))
+             (tlen (len t))
+             (pos (fxmod s1 (fx+ tlen 1)))
+             (s2 (xorshift32 s1))
+             (op (fxmod s2 4)))
+        (cond
+          ((fx= op 0)
+           (let* ((s3 (xorshift32 s2))
+                  (tok (at tokens (fxmod s3 (len tokens))))
+                  (nt (cat (sub t 0 pos) tok (sub t pos tlen))))
+             (mutate-loop nt (fx- k 1) s3 tokens)))
+          ((fx= op 1)
+           (let* ((s3 (xorshift32 s2))
+                  (cut (fx+ pos (fx+ 1 (fxmod s3 3))))
+                  (end (if (fx> cut tlen) tlen cut))
+                  (nt (cat (sub t 0 pos) (sub t end tlen))))
+             (mutate-loop nt (fx- k 1) s3 tokens)))
+          ((fx= op 2)
+           (let* ((s3 (xorshift32 s2))
+                  (ch (b1 (fxmod s3 256)))
+                  (end (if (fx>= pos tlen) tlen (fx+ pos 1)))
+                  (nt (cat (sub t 0 pos) ch (sub t end tlen))))
+             (mutate-loop nt (fx- k 1) s3 tokens)))
+          (t
+           (let* ((s3 (xorshift32 s2))
+                  (cut1 (fx+ pos (fx+ 1 (fxmod s3 8))))
+                  (end1 (if (fx> cut1 tlen) tlen cut1))
+                  (s4 (xorshift32 s3))
+                  (cut2 (fx+ pos (fx+ 1 (fxmod s4 8))))
+                  (end2 (if (fx> cut2 tlen) tlen cut2))
+                  (nt (cat (sub t 0 pos) (sub t pos end1) (sub t pos end2) (sub t end2 tlen))))
+             (mutate-loop nt (fx- k 1) s4 tokens)))))))
+
+  ;; Generate n seeded pseudo-random mutated HTTP wire requests.
+  (def- gen-random-cases ((i i64) (n i64) (seed i64) (s i64) (tmpls (vec str)) (tokens (vec str))
+                          (acc (list (pair str str)))) -> (list (pair str str))
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((s1 (xorshift32 s))
+             (base (at tmpls (fxmod s1 (len tmpls))))
+             (s2 (xorshift32 s1))
+             (muts (fx+ 1 (fxmod s2 3)))
+             (res (mutate-loop base muts s2 tokens)))
+        (gen-random-cases (fx+ i 1) n seed (cdr res) tmpls tokens
+                          (cons (cons (cat "random#" (str i) " seed=" (str seed)) (car res)) acc)))))
+
+  ;; Build full list of structured + random cases.
+  (def build-all-cases ((nrand i64) (seed i64)) -> (pair i64 (list (pair str str)))
+    (let* ((structured (append (cases-reqline)
+                               (append (cases-headers)
+                                       (append (cases-framing) (cases-smuggle-and-methods)))))
+           (tmpls (vec "GET /r HTTP/1.1\r\nHost: a.test\r\n\r\n"
+                       "POST /r HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\n\r\nbody"
+                       "POST /r HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"
+                       "GET /r?q=1 HTTP/1.1\r\nHost: a.test\r\nX-A: b\r\n\r\nGET /s HTTP/1.1\r\nHost: a.test\r\n\r\n"))
+           (tokens (vec "\r\n" "\n" "\r" " " "\t" ":" (b1 0) (b1 127)
+                        (b1 255) "Content-Length: 4\r\n" "Content-Length: 99\r\n"
+                        "Transfer-Encoding: chunked\r\n" "Transfer-Encoding: xchunked\r\n"
+                        "Host: b.test\r\n" " x\r\n" "0\r\n\r\n" "%" "%2e%2e/" "GET / HTTP/1.1\r\n"))
+           (s0 (if (fx= seed 0) 1 seed))
+           (rands (gen-random-cases 0 nrand seed s0 tmpls tokens nil)))
+      (cons (len structured) (append structured rands))))
+)

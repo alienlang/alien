@@ -1,0 +1,181 @@
+;;; fuzz_http_diff regression helpers: corpus.
+
+(module fuzz_http_diff_mods.corpus
+  (export cases-reqline cases-headers cases-framing cases-smuggle-and-methods)
+  (import fuzz_http_diff_mods.text :only (b1 b2 many-hdrs mk-req repeat-s))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Structured adversarial corpus (151 cases) + seeded xorshift32 fuzzer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Transform request-line (label . line) pairs into (label . wire) cases.
+  (def- map-reqline ((xs (list (pair str str))) (h str) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null xs)
+      (reverse acc)
+      (let ((p (car xs)))
+        (map-reqline (cdr xs) h (cons (cons (cat "reqline " (car p)) (mk-req (list (cdr p) h) "")) acc)))))
+
+  ;; Transform header (label . lines) pairs into (label . wire) cases.
+  (def- map-headers ((xs (list (pair str (list str)))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null xs)
+      (reverse acc)
+      (let ((p (car xs)))
+        (map-headers (cdr xs) (cons (cons (cat "hdr " (car p)) (mk-req (cons "GET / HTTP/1.1" (cdr p)) "")) acc)))))
+
+  ;; Transform method strings into (label . wire) cases.
+  (def- map-methods ((xs (list str)) (h str) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null xs)
+      (reverse acc)
+      (let ((m (car xs)))
+        (map-methods (cdr xs) h (cons (cons (cat "method " m) (mk-req (list (cat m " / HTTP/1.1") h) "")) acc)))))
+
+  ;; Build request-line adversarial cases (41 cases).
+  (def cases-reqline () -> (list (pair str str))
+    (let* ((h "Host: a.test")
+           (specs
+             (list
+               (cons "lowercase method" "get / HTTP/1.1") (cons "two spaces" "GET  / HTTP/1.1")
+               (cons "tab sep" "GET\t/\tHTTP/1.1") (cons "no version" "GET /")
+               (cons "HTTP/2.0" "GET / HTTP/2.0") (cons "HTTP/1.2" "GET / HTTP/1.2")
+               (cons "HTTP/1.10" "GET / HTTP/1.10") (cons "http lowercase version" "GET / http/1.1")
+               (cons "trailing space" "GET / HTTP/1.1 ") (cons "leading space" " GET / HTTP/1.1")
+               (cons "empty target" "GET  HTTP/1.1") (cons "star target GET" "GET * HTTP/1.1")
+               (cons "OPTIONS star" "OPTIONS * HTTP/1.1") (cons "absolute-form" "GET http://a.test/x HTTP/1.1")
+               (cons "absolute-form other host" "GET http://b.test/x HTTP/1.1")
+               (cons "authority-form CONNECT" "CONNECT a.test:443 HTTP/1.1")
+               (cons "NUL in target" (cat "GET /" (b1 0) " HTTP/1.1"))
+               (cons "DEL in target" (cat "GET /" (b1 127) " HTTP/1.1"))
+               (cons "CTL in method" (cat "G" (b1 1) "T / HTTP/1.1"))
+               (cons "space in target" "GET /a b HTTP/1.1") (cons "hash in target" "GET /a#b HTTP/1.1")
+               (cons "bad pct" "GET /%zz HTTP/1.1") (cons "trunc pct" "GET /%4 HTTP/1.1")
+               (cons "pct NUL" "GET /%00 HTTP/1.1") (cons "pct slash" "GET /a%2fb HTTP/1.1")
+               (cons "dot segments" "GET /a/../b HTTP/1.1") (cons "backslash" "GET /a\\b HTTP/1.1")
+               (cons "high bytes target" (cat "GET /" (b2 255 254) " HTTP/1.1"))
+               (cons "method with slash" "GE/T / HTTP/1.1") (cons "method with colon" "GE:T / HTTP/1.1")
+               (cons "very long method" (cat (repeat-s "A" 300) " / HTTP/1.1"))
+               (cons "custom method" "PURGE / HTTP/1.1") (cons "method digit" "G3T / HTTP/1.1")
+               (cons "empty method" " / HTTP/1.1"))))
+      (append
+        (list
+          (cons "baseline GET" (mk-req (list "GET / HTTP/1.1" h) ""))
+          (cons "baseline POST CL" (mk-req (list "POST /p HTTP/1.1" h "Content-Length: 5") "hello"))
+          (cons "HTTP/1.0 GET no host" (mk-req (list "GET / HTTP/1.0") ""))
+          (cons "bare LF everywhere" "GET / HTTP/1.1\nHost: a.test\n\n")
+          (cons "bare LF header end" "GET / HTTP/1.1\r\nHost: a.test\n\r\n")
+          (cons "bare CR in header" "GET / HTTP/1.1\r\nHost: a.test\rX: y\r\n\r\n")
+          (cons "leading CRLF" "\r\nGET / HTTP/1.1\r\nHost: a.test\r\n\r\n"))
+        (map-reqline specs h nil))))
+
+  ;; Build adversarial header cases (26 cases).
+  (def cases-headers () -> (list (pair str str))
+    (let* ((h "Host: a.test")
+           (specs
+             (list
+               (cons "space before colon" (list "Host : a.test"))
+               (cons "tab before colon" (list "Host\t: a.test"))
+               (cons "missing host" nil)
+               (cons "empty host" (list "Host:"))
+               (cons "two hosts" (list h "Host: b.test"))
+               (cons "host with path" (list "Host: a.test/x"))
+               (cons "host with space" (list "Host: a .test"))
+               (cons "host with userinfo" (list "Host: u@a.test"))
+               (cons "obs-fold" (list h "X-A: 1" " folded"))
+               (cons "obs-fold tab" (list h "X-A: 1" "\tfolded"))
+               (cons "first header folded" (list "  X: y" h))
+               (cons "no colon" (list h "NoColonHeader"))
+               (cons "empty name" (list h ": v"))
+               (cons "NUL in value" (list h (cat "X: a" (b1 0) "b")))
+               (cons "CTL in value" (list h (cat "X: a" (b1 1) "b")))
+               (cons "DEL in value" (list h (cat "X: a" (b1 127) "b")))
+               (cons "NUL in name" (list h (cat "X" (b1 0) "Y: v")))
+               (cons "space in name" (list h "X Y: v"))
+               (cons "obs-text value" (list h (cat "X: caf" (b1 233))))
+               (cons "HTAB value" (list h "X: a\tb"))
+               (cons "many headers" (cons h (many-hdrs 0 120 nil)))
+               (cons "oversized header 20k" (list h (cat "X: " (repeat-s "a" 20000))))
+               (cons "oversized header 9k" (list h (cat "X: " (repeat-s "a" 9000))))
+               (cons "expect continue no body" (list h "Expect: 100-continue"))
+               (cons "expect bogus" (list h "Expect: bogus"))
+               (cons "connection close" (list h "Connection: close")))))
+      (map-headers specs nil)))
+
+  ;; Build Content-Length and Transfer-Encoding framing cases (41 cases).
+  (def cases-framing () -> (list (pair str str))
+    (let* ((h "Host: a.test")
+           (b "hello")
+           (chk "5\r\nhello\r\n0\r\n\r\n")
+           (mk (lambda ((l str) (hs (list str)) (body str)) -> (pair str str)
+                 (cons (cat "frame " l) (mk-req (cons "POST /f HTTP/1.1" (cons h hs)) body)))))
+      (list
+        (mk "CL ok" (list "Content-Length: 5") b)
+        (mk "CL short body" (list "Content-Length: 10") b)
+        (mk "CL long body" (list "Content-Length: 2") b)
+        (mk "dup CL equal" (list "Content-Length: 5" "Content-Length: 5") b)
+        (mk "dup CL unequal" (list "Content-Length: 5" "Content-Length: 6") "hellox")
+        (mk "CL list" (list "Content-Length: 5, 5") b)
+        (mk "CL list unequal" (list "Content-Length: 5, 6") b)
+        (mk "CL plus" (list "Content-Length: +5") b)
+        (mk "CL minus" (list "Content-Length: -5") b)
+        (mk "CL hex" (list "Content-Length: 0x5") b)
+        (mk "CL space inside" (list "Content-Length: 5 5") b)
+        (mk "CL leading zeros" (list "Content-Length: 005") b)
+        (mk "CL huge" (list "Content-Length: 99999999999999999999") b)
+        (mk "CL empty" (list "Content-Length:") b)
+        (mk "CL trailing ws" (list "Content-Length: 5 ") b)
+        (mk "CL tab" (list "Content-Length:\t5") b)
+        (mk "CL name case" (list "content-LENGTH: 5") b)
+        (mk "CL space before colon" (list "Content-Length : 5") b)
+        (mk "TE chunked" (list "Transfer-Encoding: chunked") chk)
+        (mk "TE chunked + CL" (list "Transfer-Encoding: chunked" "Content-Length: 5") chk)
+        (mk "CL + TE chunked" (list "Content-Length: 5" "Transfer-Encoding: chunked") chk)
+        (mk "TE xchunked" (list "Transfer-Encoding: xchunked") chk)
+        (mk "TE xchunked + CL" (list "Transfer-Encoding: xchunked" "Content-Length: 5") b)
+        (mk "TE chunked space colon" (list "Transfer-Encoding : chunked" "Content-Length: 5") b)
+        (mk "TE tab chunked" (list "Transfer-Encoding:\tchunked") chk)
+        (mk "TE CHUNKED upper" (list "Transfer-Encoding: CHUNKED") chk)
+        (mk "TE gzip, chunked" (list "Transfer-Encoding: gzip, chunked") chk)
+        (mk "TE chunked, gzip" (list "Transfer-Encoding: chunked, gzip") chk)
+        (mk "TE identity" (list "Transfer-Encoding: identity" "Content-Length: 5") b)
+        (mk "TE dup chunked" (list "Transfer-Encoding: chunked" "Transfer-Encoding: chunked") chk)
+        (mk "TE chunked obs-fold" (list "Transfer-Encoding:" " chunked") chk)
+        (mk "TE empty + CL" (list "Transfer-Encoding:" "Content-Length: 5") b)
+        (mk "TE NUL" (list (cat "Transfer-Encoding: chunked" (b1 0)) "Content-Length: 5") b)
+        (mk "chunk size hex upper" (list "Transfer-Encoding: chunked") "A\r\n0123456789\r\n0\r\n\r\n")
+        (mk "chunk ext" (list "Transfer-Encoding: chunked") "5;x=y\r\nhello\r\n0\r\n\r\n")
+        (mk "chunk bad size" (list "Transfer-Encoding: chunked") "zz\r\nhello\r\n0\r\n\r\n")
+        (mk "chunk LF only" (list "Transfer-Encoding: chunked") "5\nhello\n0\n\n")
+        (mk "chunk trailer" (list "Transfer-Encoding: chunked") "5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n")
+        (mk "chunk size overflow" (list "Transfer-Encoding: chunked") "ffffffffffffffffff\r\nhello\r\n0\r\n\r\n")
+        (cons "HTTP/1.0 TE chunked" (mk-req (list "POST /f HTTP/1.0" "Transfer-Encoding: chunked") chk))
+        (cons "GET with body CL" (mk-req (list "GET / HTTP/1.1" h "Content-Length: 3") "abc")))))
+
+  ;; Build pipelining, request smuggling, and method fuzz cases (43 cases).
+  (def cases-smuggle-and-methods () -> (list (pair str str))
+    (let* ((h "Host: a.test")
+           (smug "GET /admin HTTP/1.1\r\nHost: a.test\r\n\r\n")
+           (smug-len (str (len smug)))
+           (p1 (cat "GET /1 HTTP/1.1\r\n" h "\r\n\r\n"))
+           (pipe-cases
+             (list
+               (cons "pipeline 2 valid" (cat p1 "GET /2 HTTP/1.1\r\n" h "\r\n\r\n"))
+               (cons "pipeline 3 valid" (cat p1 p1 p1))
+               (cons "smuggle CL.TE" (cat "POST / HTTP/1.1\r\n" h "\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nG" smug))
+               (cons "smuggle TE.CL" (cat "POST / HTTP/1.1\r\n" h "\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n5c\r\n" smug "\r\n0\r\n\r\n"))
+               (cons "smuggle CL.CL" (cat "POST / HTTP/1.1\r\n" h "\r\nContent-Length: 0\r\nContent-Length: " smug-len "\r\n\r\n" smug))
+               (cons "smuggle body is request" (cat "POST / HTTP/1.1\r\n" h "\r\nContent-Length: " smug-len "\r\n\r\n" smug))
+               (cons "smuggle after short CL" (cat "POST / HTTP/1.1\r\n" h "\r\nContent-Length: 0\r\n\r\n" smug))
+               (cons "smuggle xchunked" (cat "POST / HTTP/1.1\r\n" h "\r\nTransfer-Encoding: xchunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n" smug))
+               (cons "smuggle space-colon TE" (cat "POST / HTTP/1.1\r\n" h "\r\nTransfer-Encoding : chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n" smug))
+               (cons "smuggle bare LF second" (cat "GET / HTTP/1.1\r\n" h "\r\n\r\nGET /admin HTTP/1.1\nHost: a.test\n\n"))
+               (cons "smuggle obs-fold CL" (cat "POST / HTTP/1.1\r\n" h "\r\nContent-Length: 0\r\n 44\r\n\r\n" smug))
+               (cons "pipeline bad second" (cat "GET / HTTP/1.1\r\n" h "\r\n\r\nGET / HTTP/1.1\r\nHost : a.test\r\n\r\n"))
+               (cons "pipeline missing host second" (cat "GET / HTTP/1.1\r\n" h "\r\n\r\nGET /x HTTP/1.1\r\n\r\n"))))
+           (methods
+             (list "GET" "HEAD" "POST" "PUT" "DELETE" "PATCH" "OPTIONS" "TRACE" "CONNECT" "PRI"
+                   "get" "GeT" "G E T" (cat "GET" (b1 0))
+                   "MKCOL" "PROPFIND" "X-CUSTOM" "~!#$%&'*+-.^_`|"
+                   "GET(" "GET)" "GET," "GET;" "GET=" "GET@" "GET[" "GET]" "GET{" "GET}" "GET\"" "GET?")))
+      (append
+        pipe-cases
+        (map-methods methods h nil))))
+)

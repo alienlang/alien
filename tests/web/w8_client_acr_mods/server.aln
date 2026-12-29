@@ -1,0 +1,123 @@
+;;; w8_client_acr regression helpers: server.
+
+(module w8_client_acr_mods.server
+  (export tls-downgrade-peer start-srv)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import acr_http_parse :as hp)
+  (import w8_client_acr_mods.common :only (sleep-ms now-ms rep-str))
+  (import w8_client_acr_mods.log :only (LogMsg LogRec log-loop log-next-retry req-path wait-release))
+
+  ;; Serve one HTTPS connection returning a 302 downgrade redirect to http://127.0.0.1:plain-port/ok.
+  (def tls-downgrade-peer ((lfd i64) (tcfg tls/TLSServerCfg) (plain-port i64)) -> bool (!io !fs-ro !actors !try)
+    (let ((fd (net/acr-tcp-accept-opt lfd 3000)))
+      (if (null fd) nil
+        (let ((conn (tls/acr-tls-accept-fd-opts fd tcfg 3000)))
+          (if (null conn) (net/acr-tcp-close fd)
+            (let ((rd (tls/acr-tls-read conn 3000)))
+              (if (null rd) nil
+                (let ((c1 (tls/acr-tls-write (car rd)
+                            (cat "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" (str plain-port)
+                                 "/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))))
+                  (if (not (null c1)) (xa-try (lambda () -> bool (tls/acr-tls-close c1))) nil)))
+              (net/acr-tcp-close fd)))))))
+
+  ;; Write s one byte every gap-ms to simulate a slow-trickle peer.
+  (def- trickle ((fd i64) (s str) (i i64) (gap-ms i64)) -> bool (!io !actors)
+    (if (fx>= i (len s)) t
+      (let ((w (net/acr-tcp-write-opt fd (sub s i (fx+ i 1)) 500)))
+        (if (null w) nil (progn (sleep-ms gap-ms) (trickle fd s (fx+ i 1) gap-ms))))))
+
+  ;; Build a canned 200 OK response with body.
+  (def- resp-200 ((body str)) -> str
+    (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str (len body)) "\r\nConnection: close\r\n\r\n" body))
+
+  ;; Build a redirect response with status st and Location loc.
+  (def- resp-redir ((st i64) (loc str)) -> str
+    (cat "HTTP/1.1 " (str st) " Redirect\r\nLocation: " loc "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+
+  ;; Serve one HTTP/1.1 request on fd according to path, recording the raw head + body into logp.
+  (def- srv-conn ((fd i64) (other-port i64) (logp (pid LogMsg))) -> bool (!io !actors)
+    (let ((req (hp/read-header-block fd "" 65536 3000 0)))
+      (if (not (eq (at req 0) 'ok)) (net/acr-tcp-close fd)
+        (let* ((head (at req 1)) (rest (at req 2)) (path (req-path head)))
+          (send logp (LogRec (cat head rest)))
+          (cond
+            ((equal path "/ok") (net/acr-tcp-write-opt fd (resp-200 "ok") 2000) (net/acr-tcp-close fd))
+            ((equal path "/same302") (net/acr-tcp-write-opt fd (resp-redir 302 "/ok") 2000) (net/acr-tcp-close fd))
+            ((equal path "/redir-retry") (net/acr-tcp-write-opt fd (resp-redir 302 "/retry-once") 2000) (net/acr-tcp-close fd))
+            ((equal path "/cross302")
+             (net/acr-tcp-write-opt fd (resp-redir 302 (cat "http://127.0.0.1:" (str other-port) "/ok")) 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/cross303")
+             (net/acr-tcp-write-opt fd (resp-redir 303 (cat "http://127.0.0.1:" (str other-port) "/ok")) 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/cross307")
+             (net/acr-tcp-write-opt fd (resp-redir 307 (cat "http://127.0.0.1:" (str other-port) "/ok")) 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/cross503")
+             (net/acr-tcp-write-opt fd (resp-redir 302 (cat "http://127.0.0.1:" (str other-port) "/err503")) 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/ssrf-lit")
+             (net/acr-tcp-write-opt fd (resp-redir 302 "http://10.0.0.1:80/secret") 2000) (net/acr-tcp-close fd))
+            ((equal path "/ssrf-mapped")
+             (net/acr-tcp-write-opt fd (resp-redir 302 "http://[::ffff:10.0.0.1]:80/secret") 2000) (net/acr-tcp-close fd))
+            ((equal path "/ssrf-dns")
+             (net/acr-tcp-write-opt fd (resp-redir 302 (cat "http://evil-hop2.test:" (str other-port) "/x")) 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/err503")
+             (net/acr-tcp-write-opt fd "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/retry-once")
+             (let ((n (log-next-retry logp)))
+               (if (fx= n 0)
+                 (net/acr-tcp-write-opt fd "HTTP/1.1 503 Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" 2000)
+                 (net/acr-tcp-write-opt fd (resp-200 "recovered") 2000))
+               (net/acr-tcp-close fd)))
+            ((equal path "/bighead")
+             (net/acr-tcp-write-opt fd (cat "HTTP/1.1 200 OK\r\nX-Big: " (rep-str "b" 4000 nil) "\r\nContent-Length: 2\r\n\r\nok") 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/bigbody")
+             (net/acr-tcp-write-opt fd (cat "HTTP/1.1 200 OK\r\nContent-Length: 12000\r\n\r\n" (rep-str "z" 12000 nil)) 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/interim")
+             (net/acr-tcp-write-opt fd
+               (cat (rep-str (cat "HTTP/1.1 103 Early Hints\r\nLink: </" (rep-str "a" 800 nil) ">\r\n\r\n") 4 nil) (resp-200 "ok")) 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/switch")
+             (net/acr-tcp-write-opt fd "HTTP/1.1 101 Switching Protocols\r\nUpgrade: ws\r\nConnection: Upgrade\r\n\r\n" 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/trickle")
+             (trickle fd "HTTP/1.1 200 OK\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n" 0 120)
+             (net/acr-tcp-close fd))
+            ((equal path "/hang600")
+             (sleep-ms 650)
+             (net/acr-tcp-write-opt fd (resp-200 "late") 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/slow350")
+             (sleep-ms 350)
+             (net/acr-tcp-write-opt fd (resp-200 "slow") 2000)
+             (net/acr-tcp-close fd))
+            ((equal path "/held")
+             ;; Hold the response until the test releases it. The call can't finish early however long the
+             ;; runner stalls the test, and an unreleased call closes without a response instead of passing.
+             (if (wait-release logp (fx+ (now-ms) 20000)) (net/acr-tcp-write-opt fd (resp-200 "slow") 10000) nil)
+             (net/acr-tcp-close fd))
+            (t (net/acr-tcp-write-opt fd (resp-200 "default") 2000) (net/acr-tcp-close fd)))))))
+
+  ;; Accept loop for one scripted loopback server.
+  (def- srv-accept ((lfd i64) (other-port i64) (logp (pid LogMsg))) -> bool (!io !actors)
+    (let ((fd (net/acr-tcp-accept-opt lfd 150)))
+      (cond
+        ((not (null fd)) (spawn (lambda () (srv-conn fd other-port logp)) nil) (srv-accept lfd other-port logp))
+        ((null (net/acr-tcp-read-opt lfd 0 0)) t)
+        (t (srv-accept lfd other-port logp)))))
+
+  ;; Start one loopback server returning (vec lfd port logp).
+  (def start-srv ((other-port i64)) -> (tuple i64 i64 (pid LogMsg)) (!io !actors)
+    (let* ((lp (net/acr-tcp-listen-opt 0))
+           ((logp (pid LogMsg)) (spawn (lambda () (log-loop nil 0 nil)) nil)))
+      (if (null lp) (error "srv listen failed")
+        (progn (spawn (lambda () (srv-accept (car lp) other-port logp)) nil)
+               (vec (car lp) (cdr lp) logp)))))
+)
