@@ -782,6 +782,11 @@
                  (t
                   (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm chk-u (fxor flg 16) lm em
                     (if (null udef) hn udef))))))))))))
+;; The early interface graph counts only known bits; compilation checks the raw names separately.
+(def- xa-otel-iface-known-cap-p (caps)
+  (and (not (null caps))
+       (or (fx> (xa-cap-one-mask (car caps)) 0) (xa-otel-iface-known-cap-p (cdr caps)))))
+
 ;; Build per-function purity/call-graph map `fn -> (list flags loc-edges ext-edges)` for all defs in `mod`.
 (def- xa-otel-build-pgraph-loop (names funs fncaps exts globs extm pubs chk-u acc)
   (if (null names)
@@ -794,13 +799,13 @@
                (sr (xa-otel-scan-purity-loop (xa-otel-pg-push (nth 3 frec) bnd0 0 nil) funs exts globs extm chk-u 0 (map) (map) nil))
                (fchit (xa-sb-get fn fncaps))
                (dcaps (if (or (null fchit) (null (cdr fchit))) nil (car (cdr fchit))))
-               (cm (xa-caps-to-mask dcaps))
+               (has-cap (if chk-u (fx> (xa-caps-to-mask dcaps) 0) (xa-otel-iface-known-cap-p dcaps)))
                (low (string-downcase fn))
                (xhit (if (null globs) nil (xa-sb-get (cat " ?xf " low) globs)))
                (xm (if (and (not (null xhit)) (numberp (cdr xhit))) (cdr xhit) 0))
                (rawf (nth 0 sr))
                (sflg (fxor (fxand rawf 14) (if (and chk-u (not (fx= (fxand rawf 16) 0))) 8 0)))
-               (f0 (fxor sflg (if (or (fx> cm 0) (fx> xm 0)) 8 0)))
+               (f0 (fxor sflg (if (or has-cap (fx> xm 0)) 8 0)))
                (f1 (fxor f0 (if (has pubs fn) 1 0))))
           (xa-otel-build-pgraph-loop (cdr names) funs fncaps exts globs extm pubs chk-u
             (put acc fn (list f1 (map-keys (nth 1 sr)) (map-keys (nth 2 sr))))))))))

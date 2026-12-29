@@ -1,0 +1,299 @@
+#!/usr/bin/env alien-run
+;;; Permanent four-site capability lookup regression. Run from the repository root after make assemble all.
+;;; Direct production calls bypass earlier syntax checks; only one runtime table datum is fault-injected.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Report every check, including all four failures on an unpatched compiler, rather than stopping at the first.
+(def- check (ok (label str) (got str) (fails i64)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") label " => " (s/trim got)))
+  (if ok fails (fx+ fails 1)))
+
+;; Invoke an exported production function with reader-encoded arguments and retain status plus both streams.
+(def- call ((bin str) (fn str) (args str)) -> vec !exec
+  (let ((r (sh/exec-cmd (list bin "--call" fn "--args" args) "")))
+    (vec (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Check that an exception is a named capability error, not a crash, unrelated error, or silent zero-bit success.
+(def- rejects ((bin str) (fn str) (args str) (message str) (label str) (fails i64)) -> i64 (!io !exec)
+  (let ((r (call bin fn args)))
+    (check (and (fx= (at r 0) 1) (s/contains (at r 1) message)) label (at r 1) fails)))
+
+;; Check exact successful direct-call output, including idempotent composites and absent/pure capability cases.
+(def- accepts ((bin str) (fn str) (args str) (want str) (label str) (fails i64)) -> i64 (!io !exec)
+  (let ((r (call bin fn args)))
+    (check (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) label (at r 1) fails)))
+
+;; Production AIR entry calls expose the returned result and final mask/instruction count; rejection must emit nothing.
+(def- air-probe-source () -> str
+  (cat
+    "\n;; Direct AIR regression entry; no production lowering is replaced.\n"
+    "(def cap-zero-air-probe (site cap)\n"
+    "  (let* ((st (xa-air-l-st-add-cap (xa-air-l-mk-st (map) (map) nil 0) 16))\n"
+    "         (r (if (equal site 0)\n"
+    "              (xa-air-l-eval (sym cap) (map) nil 1 nil st)\n"
+    "              (xa-air-l-finish-args-call-rt (list \"rt_b_print\" cap nil 1) nil nil st)))\n"
+    "         (end (cdr r)))\n"
+    "    (list (car r) (xa-air-l-st-rcaps end) (len (vec-ref end 1)))))\n"
+    ";; Adjacent capability summary helpers must also refuse present unknown names.\n"
+    "(def cap-zero-summary-probe (site cap)\n"
+    "  (let ((st (xa-fncap-st-new 16)))\n"
+    "    (if (equal site 0) (xa-fncap-st-cap st cap) (xa-fncap-st-escbi st \"print\" cap))))\n"))
+
+;; Compile an assembled production tool plus a small probe using the host's packed ELF entry (no make dependency).
+(def- compile-probe ((src str) (bin str)) -> vec !exec
+  (let* ((m (sh/exec-cmd '("uname" "-m") ""))
+         (fn (if (or (s/starts-with (at m 1) "aarch64") (s/starts-with (at m 1) "arm64"))
+               "xa-compile-air-a64-to-elf-packed" "xa-compile-air-m4b-elf-packed")))
+    (sh/exec-cmd (list "build/alien-compiler" "--call" fn "--aln-file-arg" src "--out-elf" bin
+                       "--" "--compiler-host") "")))
+
+;; Run the frontend and linker list/single-stub paths against their real exported functions.
+(def- mask-checks ((link str)) -> i64 (!io !exec)
+  (let ((comp "build/alien-compiler"))
+    (->>
+      (rejects comp "xa-caps-to-mask" "((\"io\" \"iop\" \"ffi\"))" "Unknown capability: iop"
+               "site 1: frontend list refuses iop after a valid bit" 0)
+      (rejects link
+        "xal-stub-cap-mask"
+        "((def method () (!io !iop !ffi) nil))"
+        "Link error: unknown capability !iop"
+        "site 2: XAO stub list refuses !iop")
+      (rejects link
+        "xal-stub-cap-mask"
+        "((def method () !iop nil))"
+        "Link error: unknown capability !iop"
+        "site 2: XAO single stub refuses !iop")
+      (rejects comp
+        "xa-caps-to-mask"
+        "((\"\"))"
+        "Unknown capability: "
+        "frontend empty name refuses zero")
+      (accepts comp
+        "xa-caps-to-mask"
+        "(nil)"
+        "0"
+        "frontend empty list stays pure")
+      (accepts comp
+        "xa-caps-to-mask"
+        "((\"io\" \"ffi\" \"io+ffi\" \"fs\" \"trace\"))"
+        "1543"
+        "frontend valid composites and duplicates preserve OR")
+      (accepts link
+        "xal-stub-cap-mask"
+        "((def method () (!io !ffi !io !fs) nil))"
+        "519"
+        "XAO valid list and duplicates preserve OR")
+      (accepts link
+        "xal-stub-cap-mask"
+        "((def method () !ffi nil))"
+        "512"
+        "XAO valid single cap")
+      (accepts link
+        "xal-stub-cap-mask"
+        "((def method () nil))"
+        "0"
+        "XAO absent spec stays pure")
+      (accepts link
+        "xal-stub-cap-mask"
+        "((def f ((x vec)) -> !vec nil))"
+        "0"
+        "M1: unique return without capabilities stays pure")
+      (accepts link
+        "xal-stub-cap-mask"
+        "((def f (x) -> !io nil))"
+        "0"
+        "M1: capability-named return without capabilities stays pure")
+      (accepts link
+        "xal-stub-cap-mask"
+        "((def f ((x vec)) -> !vec !io nil))"
+        "1"
+        "XAO reads capability after unique return")
+      (rejects link
+        "xal-stub-cap-mask"
+        "((def f ((x vec)) -> !vec !iop nil))"
+        "Link error: unknown capability !iop"
+        "XAO unknown capability after unique return fails closed"))))
+
+;; Every token between a stub's return type and its one body must be one complete concrete capability clause.
+(def- malformed-stub-checks ((link str) (fails i64)) -> i64 (!io !exec)
+  (->>
+    (rejects link "xal-stub-cap-mask" "((def f () -> i64 (!io iop) nil))" "Link error:"
+      "M1: malformed stub (!io iop) refused" fails)
+    (rejects link "xal-stub-cap-mask" "((def f () -> i64 (!io !) nil))" "Link error:"
+      "M1: malformed stub (!io !) refused")
+    (rejects link "xal-stub-cap-mask" "((def f () -> i64 ! nil))" "Link error:"
+      "M1: malformed stub ! refused")
+    (rejects link "xal-stub-cap-mask" "((def f () -> i64 () nil))" "Link error:"
+      "M1: malformed stub () refused")
+    (rejects link "xal-stub-cap-mask" "((def f () -> i64 !io !fs nil))" "Link error:"
+      "M1: malformed stub !io !fs refused")
+    (rejects link "xal-stub-cap-mask" "((def read-key () -> str !pure nil))"
+      "Capability error in read-key: functions are pure by default; !pure is removed"
+      "impl !pure keeps the compiler diagnostic and function context")))
+
+;; The symbol path receives an unknown name through a corrupted builtin table datum, not an earlier parser gate.
+;; The runtime-call path receives it directly. Both must return err with the original mask and no instructions.
+(def- air-checks ((bin str) (fails i64)) -> i64 (!io !exec)
+  (let* ((want "((err \"air-lower: unknown capability iop\") 16 0)")
+         (f0 (accepts bin "cap-zero-air-probe" "(0 \"print\")" want
+                      "site 3: AIR builtin symbol refuses table capability iop without emission" fails))
+         (f1 (accepts bin "cap-zero-air-probe" "(1 \"iop\")" want
+                      "site 4: AIR runtime call refuses iop without emission" f0))
+         (f2 (accepts bin "cap-zero-air-probe" "(1 \"\")" "((err \"air-lower: unknown capability \") 16 0)"
+                      "AIR present empty name refuses zero" f1))
+         (r0 (call bin "cap-zero-air-probe" "(0 \"read-line\")"))
+         (f3 (check (and (fx= (at r0 0) 0) (s/contains (at r0 1) "((ok ") (s/contains (at r0 1) ") 17 1)"))
+                    "AIR valid first-class builtin keeps io bit and emits closure" (at r0 1) f2))
+         (r1 (call bin "cap-zero-air-probe" "(1 \"io\")"))
+         (f4 (check (and (fx= (at r1 0) 0) (s/contains (at r1 1) "((ok ") (s/contains (at r1 1) ") 17 1)"))
+                    "AIR valid runtime call keeps io bit and emits call" (at r1 1) f3))
+         (r2 (call bin "cap-zero-air-probe" "(1 nil)")))
+    (->>
+      (check (and (fx= (at r2 0) 0) (s/contains (at r2 1) "((ok ") (s/contains (at r2 1) ") 16 1)"))
+            "AIR absent runtime capability stays pure" (at r2 1) f4)
+      (rejects bin
+        "cap-zero-summary-probe"
+        "(0 \"iop\")"
+        "Unknown capability: iop"
+        "adjacent summary scanner refuses iop")
+      (rejects bin
+        "cap-zero-summary-probe"
+        "(1 \"iop\")"
+        "Unknown capability: iop"
+        "adjacent escaping builtin summary refuses iop")
+      (accepts bin
+        "cap-zero-summary-probe"
+        "(0 nil)"
+        "#(16 nil nil nil nil nil nil nil nil nil 0 nil nil)"
+        "summary absent capability stays pure")
+      (accepts bin
+        "cap-zero-summary-probe"
+        "(1 \"trace\")"
+        "#(1040 nil nil nil t nil nil nil nil (\"print\") 32 nil nil)"
+        "summary trace preserves mask and escape bookkeeping"))))
+
+;; Bound effect variables in parameterized-impl placeholders are not misspelled concrete capabilities.
+;; Replay the existing separate-unit fixture: concrete !fs calls/escapes are checked on both native targets.
+(def- polymorphic-impl-check ((fails i64)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list "build/alien" "--no-cache" "--file"
+                        "tests/regress/sol/trait_effects_across_units/sol4_r81_t18b_sibling_impl_effects.aln"
+                        "--run" "main") "")))
+    (check (and (fx= (at r 0) 0) (s/ends-with (s/trim (at r 1)) "\"ok\""))
+           "bound impl effect variable stays valid; concrete effects still checked" (cat (at r 1) (at r 2)) fails)))
+
+;; A real impl-method link failure must explain !pure with function context, not call it an unknown capability.
+(def- pure-impl-diagnostic-check ((work str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join work "pure.aln")) (mf (sh/path-join work "pure.manifest"))
+         (_w (progn
+           (write-file src (cat "(trait (Source a) (read-key ((x a)) -> str))\n"
+             "(impl (Source i64) (def read-key ((x i64)) -> str !pure \"x\"))\n"
+             "(def traced () -> bool (otel-enabled-p))\n(def main () -> str (read-key 1))\n"))
+           (write-file mf (cat src "\n"))))
+         (r (sh/exec-cmd (list "build/alien-link" "--compiler" "build/alien-compiler"
+              "--manifest" mf "--out-elf" (sh/path-join work "pure-bin")
+              "--cache-dir" (sh/path-join work "pure-cache") "--workers" "1") ""))
+         (msg (cat (at r 1) (at r 2))))
+    (check (and (fx= (at r 0) 1) (s/contains msg "Capability error in __xat_impl_source_i64_readz2dkey:")
+                (s/contains msg "functions are pure by default; !pure is removed")
+                (not (s/contains msg "unknown capability !pure")))
+      "impl !pure alien-link keeps compiler explanation and method context" msg fails)))
+
+;; Link one valid program and require exact stdout from its native executable.
+(def- link-fixture ((work str) (name str) (source str) (want str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join work (cat name ".aln")))
+         (mf (sh/path-join work (cat name ".manifest")))
+         (out (sh/path-join work name))
+         (_w (progn (write-file src source) (write-file mf (cat src "\n"))))
+         (r (sh/exec-cmd (list "build/alien-link" "--compiler" "build/alien-compiler"
+              "--manifest" mf "--out-elf" out "--cache-dir" (sh/path-join work (cat name "-cache")) "--workers" "1") ""))
+         (rr (if (fx= (at r 0) 0) (sh/exec-cmd (list out "--call" "main") "") (vec 1 "" ""))))
+    (check (and (fx= (at r 0) 0) (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) want))
+      (cat "valid interface links and runs: " name)
+      (if (and (fx= (at r 0) 0) (fx= (at rr 0) 0)) (at rr 1)
+        (cat (at r 1) (at r 2) (at rr 1) (at rr 2))) fails)))
+
+;; Keep valid declarations, body expressions, and trait effects on the unchanged interface path.
+(def- compatibility-checks ((work str) (fails i64)) -> i64 (!io !fs !exec)
+  (->>
+    (link-fixture work "call-named-def" (cat
+      "(def def ((a (fn () str)) (b (list i64)) (c str)) -> i64 0)\n"
+      "(def pure-h () -> str \"k\")\n"
+      "(def my-fn () -> i64 !io (def pure-h nil (read-line)))\n"
+      "(def f () -> i64 (!trace !io) (with-span (pure-h) nil 7))\n"
+      "(def main () -> i64 (!trace !io) (f))\n") "7" fails)
+    (link-fixture work "impl-parameter-shadowing" (cat
+      "(struct Doc (body str)) (struct Row (cells (list i64)))\n"
+      "(trait (Label a) (label-of ((x a) (n i64)) -> str))\n"
+      "(impl (Label Doc) (def label-of ((x Doc) (n i64)) -> str (cat \"doc-\" (str (len (Doc-body x))))))\n"
+      "(impl (Label Row) (def label-of ((x Row) (len i64)) -> str (cat \"row-\" (str len))))\n"
+      "(def f () -> i64 !trace (with-span (label-of (make-doc \"abc\") 1) nil 7))\n"
+      "(def main () -> i64 !trace (f))\n") "7")
+    (link-fixture work "bang-expression-body" (cat
+      "(def id-bang ((!x i64)) -> i64 !x)\n"
+      "(def call-bang ((!g (fn (i64) i64))) -> i64 (!g 41))\n"
+      "(def marker () -> bool (otel-enabled-p))\n"
+      "(def main () -> i64 (+ (id-bang 10) (call-bang (lambda ((n i64)) -> i64 (+ n 1)))))\n") "52")
+    (link-fixture work "supertrait-effects" (cat
+      "(trait (Base a !e) (base-op ((x a)) -> i64 !e))\n"
+      "(trait (Sub a) :super (Base a !io) (sub-op ((x a)) -> i64 !io))\n"
+      "(def base () -> str \"pure-span-name\")\n"
+      "(def main () -> i64 !trace (with-span (base) nil 7))\n") "7")
+    (link-fixture work "nested-trait-effects" (cat
+      "(trait (Source s !e) (sread ((x s)) -> str !e))\n"
+      "(struct Mem (v str)) (struct (Bx a) (v a))\n"
+      "(impl (Source Mem ((!io))) (def sread ((x Mem)) -> str !io (Mem-v x)))\n"
+      "(impl (a !e :where (Source a ((!e)))) (Source (Bx a) ((!io) (!e)))\n"
+      "  (def sread ((x (Bx a))) -> str (!io !e) (sread (Bx-v x))))\n"
+      "(def marker () -> bool (otel-enabled-p))\n"
+      "(def main () -> str !io (sread (make-bx (make-mem \"ok\"))))\n") "\"ok\"")))
+
+;; The early interface check keeps its old behavior; the subsequent compiler must refuse the unknown name.
+(def- compile-boundary-check ((work str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join work "unknown-annotation.aln"))
+         (_w (write-file src "(def marker () -> bool (otel-enabled-p))\n(def main () -> i64 !iop 7)\n"))
+         (xi (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" src "--raw") ""))
+         (r (sh/exec-cmd (list "build/alien" "--no-cache" "--file" src "--run" "main") ""))
+         (msg (cat (at r 1) (at r 2))))
+    (check (and (fx= (at xi 0) 0) (s/contains (at xi 1) "XIF1")
+                (fx= (at r 0) 1) (s/contains msg "Unknown capability annotation: !iop"))
+      "early interface ignores the unknown name; compilation refuses it"
+      (if (fx= (at xi 0) 0) msg (cat (at xi 1) (at xi 2) msg)) fails)))
+
+;; Build private probe images from the live assembled source, then execute every check with no cache or skipped sites.
+(def- run ((work str)) -> i64 (!io !fs !exec)
+  (let* ((src (read-file "build/xa_compiler_all.aln"))
+         (old " print:0:-1::io ") (new " print:0:-1::iop ")
+         (hit (string-find src old 0))
+         (air-src (sh/path-join work "air_probe.aln")) (air-bin (sh/path-join work "air_probe"))
+         (link-src (sh/path-join work "link_probe.aln")) (link-bin (sh/path-join work "link_probe"))
+         (link-all (read-file "build/xa_xao_linker_all.aln"))
+         (link-cli (read-file "tools/xa_xao_linker.aln")))
+    (if (or (fx< hit 0) (fx>= (string-find src old (fx+ hit (len old))) 0)
+            (not (s/ends-with link-all link-cli)))
+      (progn (print-err "FAIL: runtime table or final linker CLI fixture does not match") 1)
+      (let* ((_a (write-file air-src (cat (s/replace-all src old new) (air-probe-source))))
+             ;; Omit only the final standalone CLI driver so --call can reach the unchanged linker functions.
+             (_l (write-file link-src (sub link-all 0 (fx- (len link-all) (len link-cli)))))
+             (ar (compile-probe air-src air-bin)) (lr (compile-probe link-src link-bin)))
+        (if (not (and (fx= (at ar 0) 0) (fx= (at lr 0) 0)))
+          (progn (print-err (cat "FAIL: probe compilation: " (at ar 1) (at ar 2) (at lr 1) (at lr 2))) 1)
+          (let ((fails (->> (mask-checks link-bin)
+                            (malformed-stub-checks link-bin)
+                            (air-checks air-bin)
+                            (polymorphic-impl-check)
+                            (pure-impl-diagnostic-check work)
+                            (compile-boundary-check work)
+                            (compatibility-checks work))))
+            (print (cat "cap_unknown_bit_failclosed: " (if (fx= fails 0) "PASS" "FAIL") " failures=" (str fails)))
+            (if (fx= fails 0) 0 1)))))))
+
+;; An optional work directory retains probe binaries for exact base/head replay; the default cleans its scratch.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !dyn)
+  (let* ((a0 (cdr (sys-argv))) (args (if (and (pairp a0) (equal (car a0) "--")) (cdr a0) a0)))
+    (cond
+      ((and (pairp args) (equal (car args) "--compat-only"))
+       (sh/with-temp-dir "cap_compat" (lambda (td) (if (fx= (compatibility-checks td 0) 0) 0 1))))
+      ((pairp args) (if (sh/mkdir-p (car args)) (run (car args)) 1))
+      (t (sh/with-temp-dir "cap_unknown_bit" (lambda (td) (run td)))))))

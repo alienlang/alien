@@ -901,8 +901,15 @@
        (xa-set-has rt-name
          " rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at rt_mut_bytes_set_u8 rt_mut_bytes_set_u16 rt_mut_bytes_set_u32 rt_mut_bytes_set_i64 rt_mut_bytes_fill rt_mut_bytes_copy_from rt_mut_bytes_swizzle4 rt_mut_bytes_color_conv rt_mut_bytes_png_unfilter rt_mut_bytes_yuv420_to_rgba ")))
 
-;; Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.
+;; Refuse unknown runtime capabilities before updating state or emitting any call.
 (def- xa-air-l-finish-args-call-rt (data vnames kstk st)
+  (let* ((cap (nth 1 data)) (bit (if (null cap) 0 (xa-air-cap-bit cap))))
+    (if (and (not (null cap)) (fx= bit 0))
+      (xa-air-l-cont2 'err (cat "air-lower: unknown capability " cap) kstk st)
+      (xa-air-l-finish-args-call-rt-known data vnames kstk st bit))))
+
+;; Runtime call completion for a checked capability, choosing tail, multi-value, FFI, and plain emission.
+(def- xa-air-l-finish-args-call-rt-known (data vnames kstk st bit)
   (let* ((rt-name (nth 0 data))
         (cap (nth 1 data))
         (in-tail (nth 2 data))
@@ -910,7 +917,7 @@
         (xattrs0 (xa-air-l-nth-or-nil data 4))
         (xattrs (if (xa-air-l-ext-bytes-nogc-rt-p rt-name) (cons (list "nogc" t) xattrs0) xattrs0))
         (attrs (if (null cap) xattrs (cons (list "cap" cap) xattrs)))
-        (st1 (if (null cap) st (xa-air-l-st-add-cap st (xa-air-cap-bit cap))))
+        (st1 (if (null cap) st (xa-air-l-st-add-cap st bit)))
         (mv-rt-p (or (equal rt-name "rt_b_apply") (equal rt-name "rt_b_funcall")
                      (equal rt-name "rt_b_unwind_protect") (equal rt-name "rt_ffi_f64_dot_norm_ptr")))
         (rcnt (xa-air-l-st-retcnt st1))

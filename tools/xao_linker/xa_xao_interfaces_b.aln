@@ -1454,6 +1454,51 @@
         (xal-xif-impl-names-of (car metas) smap acc)
         acc))))
 
+;; Read exactly one optional capability clause between a stub's return type and its one body.
+;; A unique return is never a capability; malformed, empty or multiple clauses fail closed.
+(def xal-stub-cap-mask (stub) -> i64
+  (if (not (and (xal-xif-proper-list-p stub) (fx>= (xal-list-len stub) 4)))
+    (error "Link error: malformed capability stub")
+    (let* ((xs (cdr (cddr stub)))
+           (cs (if (and (pairp xs) (eq (car xs) '->) (pairp (cdr xs))) (cddr xs) xs))
+           (n (xal-list-len cs)) (c (if (pairp cs) (car cs) nil))
+           (_pure (if (and (fx= n 2) (xal-stub-pure-clause-p c))
+                    (error (cat "Capability error in " (str (nth 1 stub))
+                      ": functions are pure by default; !pure is removed")) t)))
+      (cond
+        ((fx= n 1) 0)
+        ((not (fx= n 2)) (error "Link error: malformed capability clause: expected one clause and one body"))
+        ((xal-tgen-bang-p c) (xal-stub-cap-list-mask (list c) 0))
+        ((and (pairp c) (xal-xif-proper-list-p c)) (xal-stub-cap-list-mask c 0))
+        (t (error (cat "Link error: malformed capability clause: " (str c))))))))
+
+;; Detect !pure in a single or list clause so the error keeps the compiler's explanation and method context.
+(def- xal-stub-pure-clause-p (c) -> bool
+  (cond
+    ((symbolp c) (equal (string-downcase (str c)) "!pure"))
+    ((pairp c) (if (and (symbolp (car c)) (equal (string-downcase (str (car c))) "!pure"))
+                 t (xal-stub-pure-clause-p (cdr c))))
+    (t nil)))
+
+;; OR concrete !cap tokens only, rejecting malformed symbols or zero lookups before changing the mask.
+(def xal-stub-cap-list-mask (cs (acc i64)) -> i64
+  (cond
+    ((null cs) acc)
+    ((not (and (pairp cs) (xal-tgen-bang-p (car cs))))
+     (error "Link error: malformed capability clause: expected !cap"))
+    (t
+     (let* ((tok (string-downcase (str (car cs)))) (bit (xal-cap-tok-mask tok)))
+       (if (fx= bit 0) (error (cat "Link error: unknown capability " (str (car cs))))
+         (xal-stub-cap-list-mask (cdr cs) (fxor acc bit)))))))
+
+;; Seed only helpers the checked impl metadata actually publishes. Abstract parameterized-impl placeholders
+;; can carry bound effect variables, not capability names; their concrete instances get masks when instantiated.
+(def xal-xif-seed-published-impl-caps ((ictx vec) (cmap xal-IntMap)) -> xal-IntMap
+  (let* ((smap (at ictx 2))
+         (metas (xal-xif-mods-metas (map-keys (at ictx 0)) (at ictx 0) nil))
+         (names (xal-xif-impl-names metas smap (map))))
+    (xal-xif-seed-impl-caps (map-keys names) smap cmap)))
+
 ;; Encode a sorted name list the way a unit's candidate-reference binary does (u32 length, then bytes).
 (def xal-xif-names-bin ((names xal-StrList) (acc xal-StrList)) -> str
   (if (null names)

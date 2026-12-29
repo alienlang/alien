@@ -324,6 +324,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   run another actor for a whole slice or a long builtin while the 100 ms bound of the cleanup ran out. This park now shows
   and counts the worker's other actors and wakes a peer, as an ordinary I/O wait does, on x86-64 and AArch64. The handover
   probe ends the job at every step of the park, with other work in each of the four queues.
+- Compilation fails closed on unknown capability names instead of silently dropping a zero bit. AIR closure and
+  runtime-call lowering reject unknown names before emitting code, and the linker rejects malformed or unknown
+  capabilities in XAO stubs. The early OTel interface reader still ignores unknown names, as before; it does not
+  replace compile-time validation.
 - **ML test drivers in Alien:** The ALDW stream, Hopper Batch 2 and embedding cache suites build their mock CUDA
   drivers, C ABI shims, host ABI callers and white-box probes from Alien and Typed Alien-S sources instead of C text. The
   stream suite also checks that a stream ends with a CUDA error when a batch can't be acquired.
