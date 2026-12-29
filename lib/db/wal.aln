@@ -1392,9 +1392,9 @@
             ((fx= lk -11) (let ((_ (fd-close fd))) (dbt/db-err-conflict (cat "database locked: " dir))))
             (t (let ((_ (fd-close fd))) (dbt/db-err-io (cat "flock failed: errno=" (str (fx* lk -1)))))))))))
 
-  ;; Write file bytes durably via fd-open + fd-pwrite + fd-fdatasync + fd-close (always fdatasynced).
-  (def- wal-write-file-durable ((path str) (data str)) -> (res/Result bool dbt/DbErr) (!fs)
-    (let ((fd (fd-open path 22 420)))
+  ;; Write file bytes durably, with the rights mode (see wal-mode-like), via wal-open-new + fd-pwrite + fd-fdatasync + fd-close (always fdatasynced).
+  (def- wal-write-file-durable ((path str) (mode i64) (data str)) -> (res/Result bool dbt/DbErr) (!fs)
+    (let ((fd (wal-open-new path mode)))
       (if (fx< fd 0)
         (dbt/db-err-io (cat "open failed: " path))
         (let ((rc (fd-pwrite fd data 0)))
@@ -1414,17 +1414,24 @@
       ((res/Ok r) r)
       ((res/Err msg) (dbt/db-err-range (cat "checkpoint encode failed: " msg)))))
 
-  ;; Stage durable checkpoint, WAL header, MANIFEST.tmp, pre-rename dir fsync, rename MANIFEST, and post-rename fsync.
-  (def- wal-stage-epoch ((dir str) (snap st/DbSnap) (uuid str) (ep i64)) -> (res/Result bool dbt/DbErr) (!fs !try)
-    (let ((ck-p (cat dir "/ckpt." (str ep) ".adbc")) (w-p (cat dir "/wal." (str ep) ".adbw"))
+  ;; Stage durable checkpoint, WAL header, MANIFEST.tmp, pre-rename dir fsync, rename MANIFEST, and post-rename fsync. Each file
+  ;; gets the rights of the one of the epoch before; epoch 1 has none, and there the umask decides. MANIFEST is renamed only
+  ;; when the new WAL can be opened for writing: nobody could open the database otherwise.
+  (def- wal-stage-epoch ((dir str) (snap st/DbSnap) (uuid str) (ep i64)) -> (res/Result bool dbt/DbErr) (!fs !fs-ro !try)
+    (let ((ck-p (cat dir "/ckpt." (str ep) ".adbc")) (w-p (cat dir "/wal." (str ep) ".adbw")) (old (cat "." (str (fx- ep 1)) ".adb"))
           (mt-p (cat dir "/MANIFEST.tmp")) (m-p (cat dir "/MANIFEST"))
           (m (make-manifest uuid ep (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap))))
       (try-ok ((ck-bs (wal-ckpt-encode-safe snap ep)) (wh-bs (wal-header-encode uuid ep)) (m-bs (manifest-encode m))
-               (_ (wal-write-file-durable ck-p ck-bs)) (_ (wal-write-file-durable w-p wh-bs))
-               (_ (wal-write-file-durable mt-p m-bs)) (_ (wal-fsync-dir dir)))
+               (_ (wal-write-file-durable ck-p (stage-mode dir ep (cat dir "/ckpt" old "c")) ck-bs))
+               (_ (wal-write-file-durable w-p (stage-mode dir ep (cat dir "/wal" old "w")) wh-bs)) (_ (wal-opens w-p))
+               (_ (wal-write-file-durable mt-p (stage-mode dir ep m-p) m-bs)) (_ (wal-fsync-dir dir)))
         (if (not (sys-rename mt-p m-p))
                              (dbt/db-err-uncertain "MANIFEST rename failed")
                              (wal-fsync-dir dir)))))
+  (def- stage-mode ((dir str) (ep i64) (old str)) -> i64 (!fs-ro) (if (fx= ep 1) -1 (wal-mode-like dir old)))
+  (def- wal-opens ((path str)) -> (res/Result bool dbt/DbErr) (!fs)
+    (let* ((fd (wal-open-write-fd path)) (_ (if (fx>= fd 0) (fd-close fd) 0)))
+      (if (fx< fd 0) (dbt/db-err-io (cat "wal can't be opened: " path ": errno=" (str (fx- 0 fd)))) (res/Ok t))))
 
   ;; The rights of a new file in dir that takes the place of the file old: those of old, and its owner can always read and
   ;; write it. The new one belongs to whoever writes it, and to a group that can't be seen here. Only in a directory whose
@@ -1447,7 +1454,7 @@
 
   ;; Create a new WalDb at existing directory dir with exclusive LOCK, rejecting existing MANIFEST.
   (def wal-db-create ((dir str) (db-uuid str) (sync-mode WalSyncMode) (max-rows i64))
-      -> (res/Result WalDb dbt/DbErr) (!fs !try)
+      -> (res/Result WalDb dbt/DbErr) (!fs !fs-ro !try)
     (try-ok ((lk (wal-open-lock-fd dir)))
       (let* ((lkfd (car lk)) (ltok (cdr lk)) (mfd (fd-open (cat dir "/MANIFEST") 0 0)))
          (if (fx>= mfd 0)
@@ -1628,7 +1635,7 @@
       (w-db-err fenced e tag)))
 
   ;; Flush, publish epoch E+1 and switch to its WAL. db must come from wal-db-claim-lock.
-  (def- wal-db-ckpt-owned ((db WalDb)) -> WalDbOut (!fs !try)
+  (def- wal-db-ckpt-owned ((db WalDb)) -> WalDbOut (!fs !fs-ro !try)
     (let ((w0 (waldb-writer db)))
       (match (wal-writer-flush-checked w0 (wal-sync-always-p (walwriter-sync-mode w0)))
         ((WalWriteErr w-f e) (wal-db-ckpt-abort db w-f e "w"))
@@ -1657,7 +1664,7 @@
 
   ;; Claim LOCK, then flush and roll over to epoch E+1. Any failure after the claim fences db
   ;; and releases LOCK, so the caller may reopen the database at once.
-  (def wal-db-checkpoint-checked ((db WalDb)) -> WalDbOut (!fs !try)
+  (def wal-db-checkpoint-checked ((db WalDb)) -> WalDbOut (!fs !fs-ro !try)
     (if (or (st/dbengine-fenced (waldb-engine db))
             (not (wal-writer-alive-p (waldb-writer db))))
       (w-db-err db (dbt/DbErrUncertainWrite "writer fenced until recovery") "f")
@@ -1666,7 +1673,7 @@
         ((WalDbOk owned) (wal-db-ckpt-owned owned)))))
 
   ;; Flush pending WAL bytes and execute a durable checkpoint epoch rollover E -> E+1.
-  (def wal-db-checkpoint ((db WalDb)) -> (res/Result WalDb dbt/DbErr) (!fs !try)
+  (def wal-db-checkpoint ((db WalDb)) -> (res/Result WalDb dbt/DbErr) (!fs !fs-ro !try)
     (match (wal-db-checkpoint-checked db) ((WalDbOk db1) (res/Ok db1)) ((WalDbErr _ e) (dbt/db-err e ""))))
 
   ;; Flush buffered WAL bytes, close the WAL and release LOCK. Retiring the lock token first keeps

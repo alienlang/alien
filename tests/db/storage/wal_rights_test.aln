@@ -1,15 +1,20 @@
 #!/usr/bin/env alien-run
-;;; tests/db/storage/wal_rights_test.aln -- db.wal: a new file has the rights of the one that it replaces, and never more.
+;;; tests/db/storage/wal_rights_test.aln -- db.wal and db.wal_fast: a new file has the rights of the one that it replaces, and never more.
 ;;; Run with: build/alien-run --lib-dir lib tests/db/storage/wal_rights_test.aln
 ;;;
 ;;; wal-mode-like says which rights: the group of a file can't be seen, so it gets no more than everybody has, unless the folder
 ;;; gives its group to new files (setgid). wal-open-new makes the file: exclusively, with 0600 first, and what had the name goes
 ;;; before, so nothing is written through a link. Under strace: a failed fchmod leaves 0600, and a failed unlink is reported.
+;;; A checkpoint of WalDb and of wal_fast made its files with 0644, so a private database (0600) could be read by everybody
+;;; afterwards. Here each new file has the rights of the old one, whatever the umask is, and is made with 0600 (strace).
 ;;; Rights that aren't known never widen: an old file that is gone, or a link to nothing, gives 0600. The owner always keeps read and
-;;; write.
+;;; write, and MANIFEST names a new epoch only when its WAL can be opened.
 ;;; Not covered: owner, group and access control lists, which the library can't see or set. Needs strace and fails without it.
 
+(import result :as res)
+(import db.types :as dbt)
 (import db.wal :as wal)
+(import db.wal_fast :as w)
 (import sh :as sh)
 (import str :as s)
 
@@ -42,7 +47,57 @@
                   (like root "0755" "4640" 384) (like root "02755" "2640" 416) (like root "0755" "1640" 384) (like root "0755" "0000" 384) (like root "0755" "0400" 384) (like root "0755" "0444" 420) (like root "02755" "0040" 416)
                   (made root "nothing" "true" "022" -1 420) (made root "nothing" "true" "077" -1 384) (made root "a file" "echo old > new" "077" 420 420) (made root "a file" "echo old > new" "022" 384 384)
                   (made root "a link" "ln -s other new" "022" 384 384) (made root "a second name" "ln other new" "022" 420 420) (made root "a folder" "mkdir new" "022" 420 -21)
-                  (failing root "fchmod:error=EIO" "384\n") (failing root "?unlink,?unlinkat:error=EIO" "-5\n") (collision root))))
+                  (failing root "fchmod:error=EIO" "384\n") (failing root "?unlink,?unlinkat:error=EIO" "-5\n"))))
+;; What a child does with a store in dir: make it with a row, or open it and take a checkpoint.
+(def- must-db ((r (res/Result wal/WalDb dbt/DbErr))) -> wal/WalDb (match r ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+(def- must-log ((l (? w/WalFastLog))) -> w/WalFastLog (if (null l) (error "no log") l))
+(def- schema () -> dbt/TableSchema (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) nil 'wal))
+(def- store ((what str) (dir str)) -> i64 (!fs !fs-ro !try)
+  (cond ((equal what "make-db") (let ((_ (wal/wal-db-close (must-db (wal/wal-db-create-table (must-db (wal/wal-db-create dir "0123456789abcdef" (wal/WalSyncAlways) 0)) (schema)))))) 0))
+        ((equal what "db") (let ((_ (wal/wal-db-close (must-db (wal/wal-db-checkpoint (must-db (wal/wal-db-open dir (wal/WalSyncAlways) 0))))))) 0))
+        ((equal what "make-log") (let ((l (must-log (w/wal-fast-create dir 64 (w/FastSync))))) (w/wal-fast-close l (w/wal-fast-put l (w/wal-fast-state l) 1 2 3 4))))
+        (t (let ((l (must-log (w/wal-fast-open dir 64 (w/FastSync))))) (w/wal-fast-abort (must-log (w/wal-fast-checkpoint l (w/wal-fast-state l))))))))
+;; The files of a store after the checkpoint.
+(def- files-of ((what str)) -> (list str) (if (equal what "db") (list "MANIFEST" "ckpt.2.adbc" "wal.2.adbw") (list "fast.adbw")))
+(def- modes ((d str) (fs (list str))) -> (list i64) (!fs-ro) (if (null fs) nil (cons (mode-at (cat d "/" (car fs))) (modes d (cdr fs)))))
+(def- all-of ((fs (list str)) (m i64)) -> (list i64) (if (null fs) nil (cons m (all-of (cdr fs) m))))
+;; A store whose files have the mode was, in a folder with the mode folder, and a checkpoint under umask. With trace, an strace of it
+;; and the call that fails; then each new file must be made with 0600.
+(def- kept ((root str) (what str) (folder str) (was str) (umask str) (fault str) (want i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/kept")) (fs (files-of what)) (traced (not (equal fault "")))
+         (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" store make-$2 \"$1\" && chmod \"$4\" \"$1\"/*.adb* && if [ -e \"$1/MANIFEST\" ]; then chmod \"$4\" \"$1/MANIFEST\"; fi && chmod \"$3\" \"$1\" && umask " umask " && "
+                        (if traced (cat "strace -f -qq -o \"$1.log\" -e trace=openat,fchmod " (if (equal fault "none") "" (cat "-e \"inject=" fault "\" "))) "") "\"$0\" store \"$2\" \"$1\"") (list d what folder was)))
+         (got (modes d fs)) (n (if traced (made-with (s/split-lines (read-file (cat d ".log"))) 0) (len fs))))
+    (say (cat what " " was " in " folder ", umask " umask (if traced (cat ", under strace, fault: " fault) ""))
+         (cond ((not (fx= (car r) 0)) (cat "status " (str (car r)) ": " (nth 1 r) (nth 2 r))) ((not (equal got (all-of fs want))) (cat "the files have " (str got) ", not " (str want))) ((not (fx= n (len fs))) (cat (str n) " files were made with 0600, not " (str (len fs)))) (t "")))))
+;; The number of files made with O_EXCL and 0600, or -1 when one was made otherwise. LOCK is there already.
+(def- made-with ((ls (list str)) (n i64)) -> i64
+  (cond ((null ls) n) ((or (not (s/contains (car ls) "O_CREAT")) (s/contains (car ls) "/LOCK\"")) (made-with (cdr ls) n)) ((s/contains (car ls) "O_CREAT|O_EXCL|O_CLOEXEC, 0600)") (made-with (cdr ls) (fx+ n 1))) (t -1)))
+;; A store is open, script changes its files, and then comes the checkpoint. want: the rights of the files after it. The store must open again.
+(def- in-dir ((dir str) (script str)) -> i64 (!exec) (car (sys-exec (list "/bin/sh" "-c" (cat "cd \"$0\" && " script) dir) "")))
+(def- late-child ((what str) (dir str) (script str)) -> i64 (!io !fs !fs-ro !try !exec)
+  (if (equal what "db")
+    (let* ((d (must-db (wal/wal-db-open dir (wal/WalSyncAlways) 0))) (e (in-dir dir script)))
+      (match (wal/wal-db-checkpoint-checked d) ((wal/WalDbOk d2) (match (wal/wal-db-close d2) ((res/Ok _) e) ((res/Err _) 95))) ((wal/WalDbErr d2 er) (let* ((_ (wal/wal-db-close d2)) (_p (print (dbt/db-err-msg er)))) 96))))
+    (let* ((l (must-log (w/wal-fast-open dir 64 (w/FastSync)))) (e (in-dir dir script)) (l2 (w/wal-fast-checkpoint l (w/wal-fast-state l)))) (if (null l2) 96 (let ((_ (w/wal-fast-abort l2))) e)))))
+(def- late ((root str) (what str) (was str) (script str) (want (list i64))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/late")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" store make-$2 \"$1\" && chmod \"$3\" \"$1\"/*.adb* && if [ -e \"$1/MANIFEST\" ]; then chmod \"$3\" \"$1/MANIFEST\"; fi && umask 022 && \"$0\" late \"$2\" \"$1\" \"$4\"" (list d what was script))) (got (modes d (files-of what))) (again (sh-do "\"$0\" late \"$1\" \"$2\" true" (list what d))))
+    (say (cat what " " was ", while it is open: " script) (cond ((not (fx= (car r) 0)) (cat "status " (str (car r)) ": " (nth 1 r) (nth 2 r))) ((not (equal got want)) (cat "the files have " (str got) ", not " (str want))) ((not (fx= (car again) 0)) (cat "it doesn't open again: " (nth 1 again) (nth 2 again))) (t "")))))
+;; The new WAL can't be opened for writing: the checkpoint fails, and the database of the old epoch opens.
+(def- locked-out ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/out")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" store make-db \"$1\" && cp \"$1/MANIFEST\" \"$1.m\" && strace -f -qq -o \"$1.log\" -P \"$1/wal.2.adbw\" -e inject=openat:error=EACCES:when=2 \"$0\" late db \"$1\" true; echo $?; cmp \"$1/MANIFEST\" \"$1.m\" && \"$0\" late db \"$1\" true && echo opens" (list d))) (o (nth 1 r)))
+    (say "a new WAL that can't be opened" (if (and (s/contains o "wal can't be opened: ") (s/contains o "errno=13\n96\nopens\n")) "" (cat "says " o (nth 2 r))))))
+;; A new store has none to look at: the umask decides, as before.
+(def- first ((root str) (what str) (fs (list str)) (umask str) (want i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/first")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && umask " umask " && \"$0\" store make-$2 \"$1\"") (list d what))) (got (modes d fs))) (say (cat "a new " what ", umask " umask) (if (and (fx= (car r) 0) (equal got (all-of fs want))) "" (cat "the files have " (str got) ", not " (str want) (nth 2 r))))))
+(def- late-part ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (all-true (list (late root "db" "0600" "rm ckpt.1.adbc" (list 384 384 384)) (late root "db" "0600" "rm wal.1.adbw" (list 384 384 384)) (late root "db" "0600" "rm MANIFEST" (list 384 384 384)) (late root "db" "0644" "rm ckpt.1.adbc" (list 420 384 420)) (late root "db" "0600" "rm ckpt.1.adbc && ln -s gone ckpt.1.adbc" (list 384 384 384))
+                  (late root "db" "0600" "chmod 0400 wal.1.adbw" (list 384 384 384)) (late root "db" "0644" "chmod 0000 wal.1.adbw ckpt.1.adbc MANIFEST" (list 384 384 384)) (late root "db" "0644" "chmod 0444 wal.1.adbw" (list 420 420 420))
+                  (late root "log" "0600" "rm fast.adbw" (list 384)) (late root "log" "0644" "chmod 0400 fast.adbw" (list 384)) (locked-out root) (collision root)
+                  (first root "db" (list "MANIFEST" "ckpt.1.adbc" "wal.1.adbw") "022" 420) (first root "db" (list "MANIFEST" "ckpt.1.adbc" "wal.1.adbw") "027" 416) (first root "log" (list "fast.adbw") "027" 416))))
+(def- store-part ((root str) (what str)) -> bool (!io !fs !fs-ro !exec)
+  (all-true (list (kept root what "0755" "0600" "022" "" 384) (kept root what "0755" "0644" "077" "" 420) (kept root what "0755" "0640" "022" "" 384) (kept root what "02755" "0640" "077" "" 416)
+                  (kept root what "0755" "0644" "022" "none" 420) (kept root what "0755" "0644" "022" "fchmod:error=EPERM" 384))))
 (def- all-true ((bs (list bool))) -> bool (or (null bs) (and (car bs) (all-true (cdr bs)))))
 
 (def- child ((a (list str))) -> i64 (!io !fs !fs-ro !try)
@@ -50,6 +105,6 @@
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
   (let ((a (cdr (sys-argv))))
-    (cond ((and (fx= (len a) 3) (equal (car a) "new")) (child a))
+    (cond ((and (fx= (len a) 3) (equal (car a) "new")) (child a)) ((and (fx= (len a) 3) (equal (car a) "store")) (store (nth 1 a) (nth 2 a))) ((and (fx= (len a) 4) (equal (car a) "late")) (late-child (nth 1 a) (nth 2 a) (nth 3 a)))
           ((not (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "/bin/true") "")))) (print "[FAIL] wal_rights_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace).") 1)
-          (t (if (sh/with-temp-dir-in (if (or (sh/getenv "TMPDIR") (null (sys-stat "/dev/shm"))) "" "/dev/shm") "alien_wal_rights" (lambda ((root str)) -> bool (all-true (list (helper-part root))))) 0 1)))))
+          (t (if (sh/with-temp-dir-in (if (or (sh/getenv "TMPDIR") (null (sys-stat "/dev/shm"))) "" "/dev/shm") "alien_wal_rights" (lambda ((root str)) -> bool (all-true (list (helper-part root) (store-part root "db") (store-part root "log") (late-part root))))) 0 1)))))

@@ -511,6 +511,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   fast path. The search now covers every helper. The CI gate for the HTML5 hot loops passes again.
   On x86-64, the compiler also runs this analysis for packed-vector loops in modules above 2,048 functions with no
   write-proof proposals. A reverse-call worklist replaces repeated full-module scans for single-value call summaries.
+- **A private `WalDb` database and `wal_fast` log stay private:** each checkpoint made its files new with mode `0644`, so
+  everybody could read a database with mode `0600` afterwards. New files now have the rights of those that they replace.
+  **Check the rights of databases that you protected this way** ([details](db.md#3-tier-walwriter-durability-dbwal)).
+  - The group of a file can't be seen, so `0640` becomes `0600` at the next checkpoint. To share a database with a group, run
+    `chmod g+s` on its directory first. On Windows rights are not kept.
+  - **Source change:** `wal-db-create`, `wal-db-checkpoint` and `wal-db-checkpoint-checked` need the capability `!fs-ro` besides
+    `!fs` and `!try`, and so does each function that calls them.
 - The database design points to the known problems of change streams and rejoins.
 - **A TCP Raft node looks at the length of its metadata and of a stored snapshot before it reads them:** with a `raft_meta.bin` or
   `raft_snap.bin` of 100 MB, `db.acr_raft_tcp` took 202 MB of memory before it refused to start. It now takes 1.6 and 3 MB. A named pipe in the place of these files or of

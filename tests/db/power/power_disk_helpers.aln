@@ -300,7 +300,7 @@
   ;; Calls that name the store and change nothing that the disk could lose. A failed call changes nothing either.
   (def- harmless? ((d Disk) (e Ev)) -> bool
     (let ((c (ev-call e)) (x (ev-data e)))
-      (or (fx< (ev-rc e) 0) (not (null (member c (list "pread64" "read" "statx" "newfstatat" "fstat" "lstat" "stat" "readlinkat" "access" "faccessat" "faccessat2" "getdents64" "flock" "fadvise64"))))
+      (or (fx< (ev-rc e) 0) (not (null (member c (list "pread64" "read" "statx" "newfstatat" "fstat" "lstat" "stat" "readlinkat" "access" "faccessat" "faccessat2" "getdents64" "flock" "fchmod" "fadvise64"))))
           (and (equal c "fallocate") (s/contains x ", FALLOC_FL_KEEP_SIZE, "))
           (and (equal c "fcntl") (or (s/contains x ", F_GETF") (s/contains x ", F_SETFD")))
           ;; The program itself starts with the store among its arguments.

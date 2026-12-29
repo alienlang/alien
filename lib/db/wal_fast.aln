@@ -7,6 +7,7 @@
           wal-fast-create wal-fast-open wal-fast-state wal-fast-put wal-fast-get wal-fast-flush
           wal-fast-close wal-fast-abort wal-fast-checkpoint wal-fast-alive-p walfastlog-fd)
   (import result :as res)
+  (import db.wal :as wal)
 
   ;; Durability is explicit; only FastBuffered defers writes in userspace.
   (data WalFastMode (FastUnbuffered) (FastBuffered) (FastSync))
@@ -307,9 +308,8 @@
           (attach dir fd (walfastlog-lock log) (walfastlog-mode log) base count rows))
         (let ((_ (fd-close fd)) (_f (fence log -5))) nil))))
 
-  ;; Unlink a stale staging name under LOCK, then create exclusively so a hard link cannot truncate the live log.
-  (def- open-stage ((tmp str)) -> i64 (!fs !try)
-    (let ((_ (xa-try (lambda () -> bool (sys-unlink tmp))))) (fd-open tmp 78 420)))
+  ;; A new staging file under LOCK for the log of dir, with the rights of the log (see wal/wal-open-new): the fd or -errno.
+  (def- open-stage ((dir str) (tmp str)) -> i64 (!fs !fs-ro) (wal/wal-open-new tmp (wal/wal-mode-like dir (cat dir "/fast.adbw"))))
 
   ;; Flush before staging. Adopt the new generation and claim its state after success.
   ;; Any I/O failure fences the old writer, including failure after rename but before directory fsync.
@@ -317,7 +317,7 @@
     (let* (((next !u8-vec) (wal-fast-flush log buf t)) (base (fx+ (walfastlog-base log) (get-le next 32776 4)))
            (count (count-rows next 32784 0))
            (tmp (cat (walfastlog-dir log) "/fast.adbw.tmp"))
-           (fd (if (fx<= base (fx- 1152921504606846975 count)) (open-stage tmp) -75)))
+           (fd (if (fx<= base (fx- 1152921504606846975 count)) (open-stage (walfastlog-dir log) tmp) -75)))
       (cond
         ((fx< fd 0) (let ((_ (fence log -5))) nil))
         ((and (fx= (fd-pwrite fd (header base count) 0) 24)

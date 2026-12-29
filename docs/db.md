@@ -514,6 +514,11 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 - **`WalSyncUnbuffered`**: one positional `pwrite` per commit. Survives `SIGKILL` (the bytes are in the OS page cache); comparable to LevelDB 1.23 `sync=false`.
 - **`WalSyncBuffered`** (opt-in): a 32 KiB userspace buffer flushed when full, on a `sync=true` override, and on `wal-writer-flush`, checkpoint and close. Up to 32 KiB of acknowledged commits can be lost on `SIGKILL`.
 - **`WalSyncAlways`**: `pwrite` + `fdatasync` per commit, power-loss durable; comparable to LevelDB 1.23 `sync=true`.
+- **File rights** (Linux and macOS): a checkpoint gives each new file the rights of the one that it replaces, so a private database (`0600`) stays private. Before, it made them with `0644`, readable for everybody: check databases that you protected this way.
+  - The library can't see or set the group of a file. The group therefore gets no more rights than everybody has: `0640` becomes `0600`, and `0664` becomes `0644`. To share a database with a group, set the setgid bit of its directory (`chmod g+s`), which gives its group to new files. Then the rights are kept whole. Don't do that when a file in it has another, smaller group than the directory.
+  - Rights that aren't known never widen. When the old file is missing or can't be looked at, or the rights can't be set, only the owner can read and write the new one, and the checkpoint goes on. The owner always keeps read and write.
+  - The new files belong to whoever writes them. A new database follows the umask. To protect one whatever happens to its files, protect its directory (`chmod 700`).
+  - **On Windows none of this holds.** The library can't read or set rights there, and new files get what their folder gives them: protect the folder.
 - **Fencing**: every writer operation returns `WalWriteOk` or `WalWriteErr` with a fenced writer, and generation-tagged tokens stop a stale handle from writing after a fence (Lean section 25). The `WalDb` handle (`wal-db-create`, `wal-db-put-row-checked`, `wal-db-flush-checked`, `wal-db-checkpoint-checked`, `wal-db-close`) builds on it.
   - **Checkpoint contract**: a successful checkpoint retires every handle from before it, so continue only with the returned handle. A checkpoint needs 1 free mapping slot (of 256 per process). Without one it fails before changing any file and the handle stays usable. A checkpoint that fails after claiming LOCK fences its handle and releases LOCK immediately, so the database can be reopened at once.
   - **Close contract**: a close and a checkpoint of the same handle exclude each other. `wal-db-close` returns `Ok t` once the WAL is closed and LOCK is free, or `Ok nil`, touching no file, if the handle was already closed or retired.
@@ -532,6 +537,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 - **Recovery and fencing**:
   - A CRC-bad or partial final record of at most 48 bytes is a torn tail and is dropped; corruption anywhere else fails closed.
   - Uncertain I/O fences every alias via a generation-tagged one-shot token. `wal-fast-checkpoint` uses temp file + `rename` + directory `fsync` and returns a fresh generation; close via `wal-fast-close` or discard buffered writes via `wal-fast-abort`.
+  - A checkpoint gives the new log the rights of the old one, under the same rules as [`WalDb`](#3-tier-walwriter-durability-dbwal). Before, it made a private log (`0600`) readable for everybody: check the rights of yours.
 - Covered by [`tests/db/storage/w12_wal_gin_test.aln`](../tests/db/storage/w12_wal_gin_test.aln), Lean section 29, and 500 chaos-swarm trials; benchmarked in [section 11](internals/db-internals.md#fast-kv-wal-relational-wal--opt-in-jsonb-containment).
 
 ### Inline Small-Row Leaves, Gap Leaves & Opt-In JSONB Columns (`pager_inline`, `pager_gap`, `pager_schema_jsonb`)
