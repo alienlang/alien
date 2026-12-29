@@ -1,0 +1,168 @@
+;;; Input signatures of the tensor-parallel Llama-3 model in ext/ml/rt_cuda_llama3_tp4.h: which options and environment
+;;; variables they cover, compared with the FNV-1a hash of the plain fields.
+;;; C types: RtLlama3Model
+;;; C fields: RtLlama3Model batch_inv input_signature kv_dtype spec shared local_am micro
+;;; C fields: RtState is_cuda cu.loaded sm_arch cu.cuEventElapsedTime cu.cuMemGetInfo_v2 cu.cuMemsetD16Async
+;;; C fields: RtState cu.cuMemsetD32Async cu.cuMemAlloc_v2 llama3_model
+;;; C constants: L3T_KV_BF16
+
+(module cuda_graph_drivers.llama3_signature
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_graph_drivers.multi_gpu_calls :as g)
+  (import cuda_graph_drivers.runtime_calls :as rc)
+  (export check-init! check-fields!)
+
+  (extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+  (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-strlen "strlen" ((text c-ptr)) -> u64)
+  (extern-c fnv-bytes "l3tp_as_fnv1a_bytes" ((sig u64) (p c-ptr) (n i64)) -> u64)
+  (extern-c fnv-words "l3tp_as_fnv1a_u32s" ((sig u64) (p c-ptr) (bytes i64) (n i64)) -> u64)
+  (extern-c agree-word "l3tp_as_agree_meta3" ((sig u64) (graphs i64)) -> i64)
+  (extern-c sign-step "w8d_l3_init_signature" ((m c-ptr) (mn i64) (sig u64) (step i64) (world i64) (p c-ptr) (n i64)) -> u64)
+  ;; The call record goes by value. The x86-64 ABI puts its four words on the stack, so four numbers that the function never
+  ;; reads fill the other registers. On AArch64 the function gets a pointer to the record.
+  (extern-c init-x64 "c_rt_llama3_init"
+    ((args c-ptr) (opts c-str) (r2 i64) (r3 i64) (r4 i64) (r5 i64) (st c-ptr) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+
+  ;; Environment variables in the signature, in its order.
+  (def- knobs () -> (list str)
+    '("ALIEN_ML_LLAMA3_GEMM" "ALIEN_ML_LLAMA3_FUSE" "ALIEN_ML_LLAMA3_FAST_NORM" "ALIEN_ML_LLAMA3_L3_SPLITS"
+      "ALIEN_ML_LLAMA3_FOLD_NORM" "ALIEN_ML_LLAMA3_BATCH_INVARIANT" "ALIEN_ML_LLAMA3_OV_BLOCKS"))
+
+  ;; Sets a variable, or removes it.
+  (def- env! ((name str) (value str)) -> bool !ffi (k/chk! (cat "set " name) (fx= (c-setenv name value 1) 0)))
+  (def- unset! ((name str)) -> bool !ffi (k/chk! (cat "remove " name) (fx= (c-unsetenv name) 0)))
+  (def- no-knobs! () -> bool !ffi (k/each (name (knobs)) (unset! name)))
+
+  ;; The parts of a model that its signature covers besides the variables.
+  (struct Config (dim i64) (kv i64) (cap i64) (batch i64) (src str) (inv i64) (dtype i64) (spec i64) (shared i64) (local i64)
+    (micro i64) (pipe i64))
+
+  ;; Dimension, key heads, capacity and batch size in one word.
+  (def- shape-word ((f Config)) -> int
+    (+ (* 4294967296 (Config-dim f)) (* 16777216 (Config-kv f)) (* 256 (Config-cap f)) (Config-batch f)))
+
+  ;; The signature by its definition, under the variables of this process.
+  (def- signature ((f Config)) -> int !ffi
+    (k/scope
+      (let* ((src (k/cstr (Config-src f))) (named (with-knobs (fnv-bytes (shape-word f) src (len (Config-src f))) (knobs) 256))
+             (tags (list (fx+ 512 (Config-dtype f)) (fx+ 768 (Config-spec f)) (fx+ 1024 (Config-inv f)) (fx+ 1280 (Config-shared f))
+                         (fx+ 1536 (Config-local f)) (fx+ 1792 (Config-micro f)) (fx+ 2048 (Config-pipe f)))))
+        (fnv-words named (k/u32s tags) 28 7))))
+  (def- with-knobs ((sig int) (names (list str)) (code i64)) -> int !ffi
+    (if (null names) sig
+      (let* ((v (c-getenv (car names))) (next (u64* (u64-xor sig code) 1099511628211)))
+        (with-knobs (if (= v 0) next (fnv-bytes next v (c-strlen v))) (cdr names) (fx+ code 1)))))
+
+  ;; The signature that the leaf leaves in a model with these fields, step by step.
+  (def- signed-by-leaf ((f Config)) -> int !ffi
+    (k/scope
+      (let* ((m (c/new "RtLlama3Model")) (n (c/size "RtLlama3Model")) (none (k/cstr "")) (src (k/cstr (Config-src f)))
+             (_m (c/fields! m "RtLlama3Model" ("kv_dtype" (Config-dtype f)) ("spec" (Config-spec f)) ("batch_inv" (Config-inv f))
+                   ("shared" (Config-shared f)) ("local_am" (Config-local f)) ("micro" (Config-micro f))))
+             (named (leaf-knobs m n (sign-step m n (shape-word f) 0 0 src (len (Config-src f))) (knobs) 1 none))
+             (sig (sign-step m n named 8 (Config-pipe f) none 0)))
+        (x/same! "signature in the model" (c/get m "RtLlama3Model.input_signature") sig)
+        sig)))
+  (def- leaf-knobs ((m int) (n i64) (sig int) (names (list str)) (step i64) (none int)) -> int !ffi
+    (if (null names) sig
+      (let ((v (c-getenv (car names))))
+        (leaf-knobs m n (if (= v 0) (sign-step m n sig step 0 none 0) (sign-step m n sig step 0 v (c-strlen v)))
+                    (cdr names) (fx+ step 1) none))))
+
+  ;; Paths of 5001 bytes that differ in the last one, which is past a buffer of 4096.
+  (def- long-path ((last str)) -> str (cat (s/repeat "a" 5000) last))
+
+  ;; A configuration, then others that differ from it in one field each.
+  (def- configs () -> (list Config)
+    (list (make-Config 8192 8 512 4 "ckpt" 0 0 0 0 0 0 0) (make-Config 4096 8 512 4 "ckpt" 0 0 0 0 0 0 0)
+          (make-Config 8192 4 512 4 "ckpt" 0 0 0 0 0 0 0) (make-Config 8192 8 1024 4 "ckpt" 0 0 0 0 0 0 0)
+          (make-Config 8192 8 512 8 "ckpt" 0 0 0 0 0 0 0) (make-Config 8192 8 512 4 "ckpt" 0 7 0 0 0 0 0)
+          (make-Config 8192 8 512 4 "ckpt" 0 0 2 0 0 0 0) (make-Config 8192 8 512 4 "ckpt" 1 0 0 0 0 0 0)
+          (make-Config 8192 8 512 4 "ckpt" 0 0 0 1 0 0 0) (make-Config 8192 8 512 4 "ckpt" 0 0 0 0 1 0 0)
+          (make-Config 8192 8 512 4 "ckpt" 0 0 0 0 0 3 0) (make-Config 8192 8 512 4 "ckpt" 0 0 0 0 0 0 4)
+          (make-Config 8192 8 512 4 "alt" 0 0 0 0 0 0 0) (make-Config 8192 8 512 4 (long-path "A") 0 0 0 0 0 0 0)
+          (make-Config 8192 8 512 4 (long-path "B") 0 0 0 0 0 0 0)))
+
+  ;; The leaf's signature of f, which must be the defined one and none of seen. Returns seen with it.
+  (def- new-signature! ((f Config) (seen (list int))) -> (list int) !ffi
+    (let ((sig (signed-by-leaf f)))
+      (x/same! "signature" sig (signature f))
+      (k/chk! "distinct signature" (null (member sig seen)))
+      (cons sig seen)))
+
+  ;; Signatures of fs, then of the first with one variable set, the last of them with a long path too.
+  (def- sign-all! ((fs (list Config)) (seen (list int))) -> (list int) !ffi
+    (if (null fs) seen (sign-all! (cdr fs) (new-signature! (car fs) seen))))
+  (def- sign-knobs! ((names (list str)) (seen (list int))) -> (list int) !ffi
+    (if (null names) seen
+      (let ((last (null (cdr names))))
+        (env! (car names) (if last "ov2" "val_x"))
+        (let ((next (new-signature! (nth (if last 13 0) (configs)) seen)))
+          (unset! (car names))
+          (sign-knobs! (cdr names) next)))))
+
+  ;; Every field and variable changes the signature, and the number of graphs changes what the ranks compare.
+  (def check-fields! () -> bool !ffi
+    (no-knobs!)
+    (let* ((seen (sign-knobs! (knobs) (sign-all! (configs) nil))) (first (nth 21 seen)))
+      (x/same! "signatures" (len seen) 22)
+      (k/chk! "agreement on graphs"
+        (and (not (= (agree-word first 0) (agree-word first 1))) (not (= (agree-word first 1) (agree-word first 2)))))))
+
+  ;; Device functions that only have to be there. A callback has no 16-bit type, but this one ignores the value to set.
+  (def- on-memory ((free int) (total int)) -> i64 !ffi (k/w! free 0 1073741824) (k/w! total 0 2147483648) 0)
+  (def- on-elapsed ((out int) (_a int) (_b int)) -> i64 !ffi (ffi-write-f32 out 0 0.0) 0)
+  (def- on-set ((_p int) (_v int) (_n int) (_s int)) -> i64 0)
+  ;; Allocations fail. The one while there is a model is for the agreement with the other ranks, right after the model was
+  ;; signed. Tally 2 is the session, 3 counts, and 4 and 5 keep the model's batch invariance and signature.
+  (def- on-alloc ((_out int) (_n int)) -> i64 !ffi
+    (let ((m (c/get (g/kept 2) "RtState.llama3_model")))
+      (if (= m 0) nil
+        (progn (g/count! 3) (k/tally! 4 (c/get m "RtLlama3Model.batch_inv")) (g/keep! 5 (c/get m "RtLlama3Model.input_signature"))))
+      1))
+
+  ;; Initializes the model of a fixture. That must fail for lack of kernels, which this build has none of, but only after it
+  ;; signed the model like the configuration with this batch invariance. Returns the signature.
+  (def- signed-by-init! ((st int) (arm bool) (inv i64)) -> int !ffi
+    (let ((args (rc/argv '("full" "0" "2" "64" "0" "fixture"))) (before (k/tally 3)))
+      (g/group! 2)
+      (g/refused! "Llama-3 without kernels" "ERR_NO_CUDA"
+        (lambda ((code int) (msg int)) -> bool
+          (if (not arm) (init-x64 args "kv=bf16" 0 0 0 0 st code msg 256)
+            (call-c-fn (c-fn (c-ptr c-ptr c-str) -> bool) (c/global "rt_llama3_init") (k/i64s (list st code msg 256)) args "kv=bf16"))))
+      (x/want! ((k/tally 3) (+ before 1)) ((k/tally 4) inv)
+               ((g/kept 5) (signature (make-Config 8192 8 64 2 "fixture" inv (c/const "L3T_KV_BF16") 0 0 0 0 0))))
+      (g/kept 5)))
+
+  ;; A variable makes the model batch invariant, also after its options were parsed. Long values are hashed whole.
+  (def check-init! ((arm bool)) -> bool !ffi
+    (k/scope
+      (let ((st (c/new "RtState")) (set (ffi-callback on-set ((p u64) (v u32) (n u64) (s c-ptr)) -> i32)))
+        (c/fields! st "RtState" ("is_cuda" 1) ("cu.loaded" 1) ("cu.cuMemsetD16Async" set) ("cu.cuMemsetD32Async" set)
+          ("cu.cuEventElapsedTime" (ffi-callback on-elapsed ((out c-ptr) (a c-ptr) (b c-ptr)) -> i32))
+          ("cu.cuMemGetInfo_v2" (ffi-callback on-memory ((free c-ptr) (total c-ptr)) -> i32))
+          ("cu.cuMemAlloc_v2" (ffi-callback on-alloc ((out c-ptr) (n u64)) -> i32)))
+        (k/copy! (c/addr st "RtState.sm_arch") (k/cstr "sm_80") 6)
+        (g/nccl-api!)
+        (g/keep! 2 st)
+        (k/tally! 3 0)
+        (unset! "ALIEN_ML_DIST_REJECT_TOGETHER")
+        (env! "ALIEN_ML_DIST_FAST_EXCHANGE" "0")
+        (env! "ALIEN_ML_LLAMA3_BATCH_INVARIANT" "1")
+        (signed-by-init! st arm 1)
+        (unset! "ALIEN_ML_LLAMA3_BATCH_INVARIANT")
+        (signed-by-init! st arm 0)
+        (env! "ALIEN_ML_LLAMA3_GEMM" (long-path "A"))
+        (env! "ALIEN_ML_LLAMA3_OV_BLOCKS" "1")
+        (let ((one (signed-by-init! st arm 0)))
+          (env! "ALIEN_ML_LLAMA3_OV_BLOCKS" "2")
+          (k/chk! "blocks change the signature" (not (= (signed-by-init! st arm 0) one))))
+        (no-knobs!)
+        (unset! "ALIEN_ML_DIST_FAST_EXCHANGE")
+        (g/clear-groups!)
+        t))))

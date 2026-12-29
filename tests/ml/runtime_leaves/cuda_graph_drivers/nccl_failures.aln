@@ -1,0 +1,196 @@
+;;; Failing CUDA and NCCL calls in ext/ml/rt_nccl_p2p.h, rt_cuda_8gpu_scale.h and rt_cuda_ep8_train.h: which stream the
+;;; peer copies remember, whether every NCCL group that starts also ends, and the error of each failed copy.
+;;; C types: RtCudaStreamsState
+;;; C fields: RtDistGroup active is_nccl pg_id world_size nccl_comm p2p_ar_ready p2p_has_last_stream p2p_last_stream p2p_order_ev
+;;; C fields: RtDistGroup aborted nccl_comm_stream nccl_ev_compute_ready nccl_ev_done nccl_ev_done[0] timeout_ms
+;;; C fields: RtState is_cuda cu.loaded cu.stream cu.cuEventRecord cu.cuStreamWaitEvent cu.cuEventDestroy_v2 cu.cuStreamCreate
+;;; C fields: RtState cu.cuEventCreate cu.cuMemcpyDtoDAsync_v2 cu.cuMemcpyDtoD_v2 slots[0] streams_state has_user_streams
+;;; C fields: RtNcclApi loaded
+;;; C fields: RtNcclP2pApi tried cu_tried p2p_ok ncclGroupStart ncclGroupEnd ncclSend ncclRecv ncclCommAbort cuEventQuery cuStreamQuery
+;;; C fields: RtSlot in_use gen is_cuda dtype numel nbytes alloc_bytes dev_ptr
+;;; C fields: RtCudaStreamsState streams[0] stream_used[0] lanes[0] events events[0] event_used[0]
+;;; C fields: RtCommLane stream
+;;; C constants: DT_F32 ncclSum
+
+(module cuda_graph_drivers.nccl_failures
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_graph_drivers.multi_gpu_calls :as g)
+  (import cuda_graph_drivers.runtime_calls :as rc)
+  (export check-order! check-exchanges!)
+
+  (extern-c order-before "c_rt_p2p_ar_order_before_graph" ((st c-ptr) (stream c-ptr) (code c-ptr) (msg c-ptr) (n u64)) -> bool)
+  (extern-c make-handle "c_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+  (extern-c ring "c_rt_nccl_ring_exchange_async"
+    ((st c-ptr) (pg i32) (to i32) (from i32) (wait i32) (done i32) (n i32) (send c-ptr) (recv c-ptr) (code c-ptr) (msg c-ptr) (mn u64))
+    -> bool)
+  (extern-c all-to-all "c_rt_ep8t_alltoallv"
+    ((st c-ptr) (pg c-ptr) (from u64) (sn c-ptr) (so c-ptr) (to u64) (rn c-ptr) (ro c-ptr) (d i32) (code c-ptr) (msg c-ptr) (mn u64))
+    -> bool)
+  (extern-c run-async "c_rt_nccl_comm_run_async"
+    ((st c-ptr) (pg i32) (kind i32) (verb c-str) (in u64) (out u64) (world i32) (send c-ptr) (recv c-ptr) (op i32) (bf16 bool)
+     (slot i32) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c free-event "c_rt_scale8_temp_event_free" ((st c-ptr) (ss c-ptr) (event i32)) -> void)
+
+  ;; Tallies 10 and 11 count recorded events and waits, 12 and 13 the starts and ends of NCCL groups, and 14 destroyed
+  ;; events. 15 is the last event destroyed, and 16 the address of the group whose stream is stuck.
+  (def- zero-counts! () -> bool !ffi (k/times (i 10 16) (k/tally! i 0)))
+
+  ;; ---- The stream that peer copies remember ----
+
+  ;; The first record fails.
+  (def- on-first-record ((e int) (s int)) -> i64 !ffi
+    (g/h! "recorded event" e '("3030"))
+    (g/h! "stream that records" s '("1010"))
+    (if (= (g/count! 10) 1) 1 0))
+  (def- on-order-wait ((s int) (e int) (_flags int)) -> i64 !ffi
+    (g/h! "stream that waits" s '("2020"))
+    (g/h! "event to wait for" e '("3030"))
+    (g/count! 11)
+    0)
+
+  ;; Before a graph runs on another stream, that stream must wait for the last copy. When recording fails, the group still
+  ;; remembers the old stream, so the next try waits. Waiting is no launch, so it remembers the old stream after that too.
+  (def check-order! () -> bool !ffi
+    (zero-counts!)
+    (g/clear-groups!)
+    (k/scope
+      (let* ((st (c/new "RtState")) (pg (c/global "g_dist_groups")))
+        (c/fields! st "RtState" ("is_cuda" 1) ("cu.loaded" 1)
+          ("cu.cuEventRecord" (ffi-callback on-first-record ((e c-ptr) (s c-ptr)) -> i32))
+          ("cu.cuStreamWaitEvent" (ffi-callback on-order-wait ((s c-ptr) (e c-ptr) (flags u32)) -> i32)))
+        (c/fields! pg "RtDistGroup" ("active" 1) ("p2p_ar_ready" 1) ("p2p_has_last_stream" 1) ("p2p_last_stream" (g/h "1010"))
+          ("p2p_order_ev" (g/h "3030")))
+        (g/refused! "order after a failed record" "ERR_CUDA"
+          (lambda ((code int) (msg int)) -> bool (order-before st (g/h "2020") code msg 256)))
+        (x/want! ((c/get pg "RtDistGroup.p2p_last_stream") (g/h "1010")) ((c/get pg "RtDistGroup.p2p_has_last_stream") 1))
+        (k/chk! "order at the second try" (order-before st (g/h "2020") (k/zbuf 64) (k/zbuf 256) 256))
+        (x/want! ((k/tally 10) 2) ((k/tally 11) 1)
+                 ((c/get pg "RtDistGroup.p2p_last_stream") (g/h "1010")) ((c/get pg "RtDistGroup.p2p_has_last_stream") 1))))
+    (g/clear-groups!)
+    t)
+
+  ;; ---- Groups of sends and receives ----
+
+  ;; Streams and events of the exchanges.
+  (def- streams () -> (list str) '("5000" "6000" "7000"))
+  (def- on-record ((e int) (s int)) -> i64 !ffi (g/h! "recorded event" e '("7001")) (g/h! "stream that records" s '("5000")) 0)
+  (def- on-wait ((s int) (e int) (_flags int)) -> i64 !ffi
+    (g/h! "stream that waits" s '("7000")) (g/h! "event to wait for" e '("7001")) 0)
+  (def- on-destroy ((e int)) -> i64 !ffi (g/count! 14) (g/keep! 15 e) 0)
+  (def- on-create-stream ((out int) (_flags int)) -> i64 !ffi (k/w! out 0 (g/h "7000")) 0)
+  (def- on-create-event ((out int) (_flags int)) -> i64 !ffi (k/w! out 0 (g/h "7001")) 0)
+  (def- on-query-event ((_e int)) -> i64 0)
+  (def- on-start () -> i64 !ffi (g/count! 12) 0)
+  (def- on-end () -> i64 !ffi (g/count! 13) 0)
+
+  ;; Sends fail, with ncclSystemError. Both only see the tensors, the peer and the communicator of the exchange.
+  (def- transfer! ((what str) (p int) (tensor str) (n int) (peer int) (comm int) (s int)) -> bool !ffi
+    (g/h! what p (list tensor))
+    (g/h! "communicator" comm '("1"))
+    (g/h! "stream of a transfer" s '("5000" "6000"))
+    (k/hook-chk! "size and peer of a transfer" (and (or (= n 16) (= n 32)) (= peer 1))))
+  (def- on-send ((p int) (n int) (_dtype int) (peer int) (comm int) (s int)) -> i64 !ffi
+    (transfer! "sent tensor" p "10000" n peer comm s) 2)
+  (def- on-recv ((p int) (n int) (_dtype int) (peer int) (comm int) (s int)) -> i64 !ffi
+    (transfer! "received tensor" p "20000" n peer comm s) 0)
+
+  ;; Copies between tensors, which fail or succeed, and streams that are done at once or only after an abort.
+  (def- on-copy-fail ((_to int) (_from int) (_n int)) -> i64 1)
+  (def- on-copy ((to int) (from int) (n int)) -> i64 !ffi
+    (g/h! "destination" to '("20000")) (g/h! "source" from '("10000")) (k/hook-chk! "size of a copy" (= n 64)) 0)
+  (def- on-idle ((s int)) -> i64 !ffi (g/h! "queried stream" s (streams)) 0)
+  (def- on-stuck ((s int)) -> i64 !ffi
+    (g/h! "queried stream" s (streams))
+    (if (= (c/get (g/kept 16) "RtDistGroup.aborted") 0) (rc/not-ready) 0))
+
+  ;; Puts the fake functions into the session and the libraries.
+  (def- install! ((st int)) -> int !ffi
+    (g/nccl-api!)
+    (c/put! (c/global "g_nccl") "RtNcclApi.loaded" 1)
+    (c/fields! (c/global "g_nccl_p2p") "RtNcclP2pApi" ("p2p_ok" 1)
+      ("ncclGroupStart" (ffi-callback on-start () -> i32)) ("ncclGroupEnd" (ffi-callback on-end () -> i32))
+      ("ncclSend" (ffi-callback on-send ((p c-ptr) (n u64) (dtype i32) (peer i32) (comm c-ptr) (s c-ptr)) -> i32))
+      ("ncclRecv" (ffi-callback on-recv ((p c-ptr) (n u64) (dtype i32) (peer i32) (comm c-ptr) (s c-ptr)) -> i32))
+      ("cuEventQuery" (ffi-callback on-query-event ((e c-ptr)) -> i32)))
+    (c/fields! st "RtState" ("is_cuda" 1) ("cu.loaded" 1) ("cu.stream" (g/h "5000"))
+      ("cu.cuEventRecord" (ffi-callback on-record ((e c-ptr) (s c-ptr)) -> i32))
+      ("cu.cuStreamWaitEvent" (ffi-callback on-wait ((s c-ptr) (e c-ptr) (flags u32)) -> i32))
+      ("cu.cuEventDestroy_v2" (ffi-callback on-destroy ((e c-ptr)) -> i32))
+      ("cu.cuStreamCreate" (ffi-callback on-create-stream ((out c-ptr) (flags u32)) -> i32))
+      ("cu.cuEventCreate" (ffi-callback on-create-event ((out c-ptr) (flags u32)) -> i32))))
+
+  ;; Puts 16 floats at a device address into slot i, and returns their handle.
+  (def- tensor! ((st int) (i i64) (at int)) -> int !ffi
+    (c/fields! (c/elem st "RtState.slots" i) "RtSlot" ("in_use" 1) ("gen" 1) ("is_cuda" 1) ("dtype" (c/const "DT_F32")) ("numel" 16)
+      ("nbytes" 64) ("alloc_bytes" 64) ("dev_ptr" at))
+    (make-handle i 1))
+
+  ;; Streams of the user: number 1, which group 0 has as its lane too.
+  (def- user-streams! ((st int)) -> int !ffi
+    (let ((ss (c/new "RtCudaStreamsState")))
+      (k/w! (c/elem ss "RtCudaStreamsState.streams" 1) 0 (g/h "6000"))
+      (ffi-write-u8 (c/elem ss "RtCudaStreamsState.stream_used" 1) 0 1)
+      (c/put! (c/elem ss "RtCudaStreamsState.lanes" 0) "RtCommLane.stream" (g/h "6000"))
+      (c/fields! st "RtState" ("streams_state" ss) ("has_user_streams" 1))
+      ss))
+
+  ;; A failed send aborts, but the NCCL group that it was in ends.
+  (def- check-pairs! ((st int) (in int) (out int)) -> bool !ffi
+    (g/group! 2)
+    (g/refused! "ring exchange" "ERR_DIST_NCCL"
+      (lambda ((code int) (msg int)) -> bool (ring st 0 1 1 0 0 1 (k/i64s (list in)) (k/i64s (list out)) code msg 256)))
+    (x/want! ((k/tally 12) 1) ((k/tally 13) 1))
+    (let ((pg (g/group! 2)) (counts (k/i32s '(0 2))) (offsets (k/i32s '(0 0))))
+      (g/refused! "all-to-all" "ERR_DIST_NCCL"
+        (lambda ((code int) (msg int)) -> bool
+          (all-to-all st pg (g/h "10000") counts offsets (g/h "20000") counts offsets 16 code msg 256)))
+      (x/want! ((k/tally 12) 2) ((k/tally 13) 2))))
+
+  ;; ---- All-reduce of one rank, which copies its tensor ----
+
+  ;; Events of the slots of asynchronous collectives: h("7002") and the ones after it.
+  (def- slot-events! ((pg int)) -> bool !ffi
+    (k/times (i 0 (fx/ (c/size "RtDistGroup.nccl_ev_done") 8)) (k/w! (c/elem pg "RtDistGroup.nccl_ev_done" i) 0 (+ (g/h "7002") i))))
+
+  ;; The all-reduce with the synchronous copy, or 0 without one, and this stream query must fail with code.
+  (def- copy-fails! ((st int) (in int) (out int) (code str) (copy int) (query int)) -> bool !ffi
+    (let ((pg (g/group! 1)))
+      (c/fields! pg "RtDistGroup" ("nccl_comm_stream" (g/h "7000")) ("nccl_ev_compute_ready" (g/h "7001")) ("timeout_ms" 30))
+      (slot-events! pg)
+      (g/keep! 16 pg)
+      (c/fields! st "RtState" ("cu.cuMemcpyDtoDAsync_v2" 0) ("cu.cuMemcpyDtoD_v2" copy))
+      (c/put! (c/global "g_nccl_p2p") "RtNcclP2pApi.cuStreamQuery" query)
+      (g/refused! "all-reduce of one rank" code
+        (lambda ((ec int) (msg int)) -> bool
+          (run-async st 0 4 "DIST_ALLREDUCE_ASYNC" in out 1 0 0 (c/const "ncclSum") nil 0 ec msg 256)))))
+
+  ;; A failed copy, no copy function, and a stream that is not done before the timeout.
+  (def- check-copies! ((st int) (in int) (out int)) -> bool !ffi
+    (let ((idle (ffi-callback on-idle ((s c-ptr)) -> i32)) (stuck (ffi-callback on-stuck ((s c-ptr)) -> i32)))
+      (copy-fails! st in out "ERR_CUDA" (ffi-callback on-copy-fail ((to u64) (from u64) (n u64)) -> i32) idle)
+      (copy-fails! st in out "ERR_NO_CUDA" 0 idle)
+      (copy-fails! st in out "ERR_DIST_TIMEOUT" (ffi-callback on-copy ((to u64) (from u64) (n u64)) -> i32) stuck)))
+
+  ;; Only an event number in range is freed, and all 64 bits of its handle reach CUDA.
+  (def- check-events! ((st int) (ss int)) -> bool !ffi
+    (let ((event (x/word64 (fxshl 1 31) (x/hx "1234"))))
+      (k/w! (c/elem ss "RtCudaStreamsState.events" 1) 0 event)
+      (ffi-write-u8 (c/elem ss "RtCudaStreamsState.event_used" 1) 0 1)
+      (free-event st ss (fx/ (c/size "RtCudaStreamsState.events") 8))
+      (x/want! ((k/tally 14) 0))
+      (free-event st ss 1)
+      (x/want! ((k/tally 14) 1) ((g/kept 15) event))))
+
+  ;; All of them on one session.
+  (def check-exchanges! () -> bool !ffi
+    (zero-counts!)
+    (k/scope
+      (let* ((st (c/new "RtState")) (_i (install! st)) (in (tensor! st 1 (g/h "10000"))) (out (tensor! st 2 (g/h "20000")))
+             (ss (user-streams! st)))
+        (check-pairs! st in out)
+        (check-copies! st in out)
+        (check-events! st ss)))
+    (g/clear-groups!)
+    t))

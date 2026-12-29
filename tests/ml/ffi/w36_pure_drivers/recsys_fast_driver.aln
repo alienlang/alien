@@ -1,0 +1,192 @@
+;;; Calls the 13 rcf_as_* leaves of ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln through their C ABI: one plain
+;;; request each, then exact plans at the limits, refusals and hostile lengths. m18_w9c_cuda_recsys_fast_fs_test.aln builds
+;;; it, runs it by itself and under Valgrind (argument "memcheck", see leaf_records.aln), and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w36_pure_drivers.leaf_records :as r)
+(import w36_pure_drivers.recsys_request_checks :as requests)
+
+(extern-c c-mode "rcf_as_parse_mode" ((s c-ptr) (n i64)) -> i64)
+(extern-c c-smem "rcf_as_hstu_smem" ((kind i64) (v i64) (nbl i64)) -> i64)
+(extern-c c-shape "rcf_as_hstu_shape_plan" ((rq c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c c-pick "rcf_as_hstu_pick" ((rq c-ptr) (rn i64) (pl c-ptr) (pn i64) (f c-ptr) (fl i64) (o c-ptr) (on i64)) -> i64)
+(extern-c c-fwd "rcf_as_tbe_fwd_plan" ((rq c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c c-bwd "rcf_as_tbe_bwd_plan" ((rq c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c c-silu "rcf_as_silu_plan" ((x u64) (n i64) (dt i64) (o c-ptr) (on i64)) -> i64)
+(extern-c c-topk "rcf_as_topk_plan" ((mock i64) (b i64) (n i64) (kk i64) (largest i64) (o c-ptr) (on i64)) -> i64)
+(extern-c c-recsys "rcf_as_recsys_plan" ((rq c-ptr) (rn i64) (sl c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c c-verb "rcf_as_recsys_verb" ((s c-ptr) (n i64) (nt i64)) -> i64)
+(extern-c c-cache "rcf_as_cache_slot"
+  ((tab c-ptr) (tn i64) (stride i64) (n i64) (s u64) (c u64) (m u64) (next i64) (op i64)) -> i64)
+(extern-c c-hstu-sched "rcf_as_hstu_schedule"
+  ((rq c-ptr) (rn i64) (pl c-ptr) (pn i64) (pk c-ptr) (kn i64) (ex c-ptr) (en i64) (o c-ptr) (on i64)) -> i64)
+(extern-c c-bwd-sched "rcf_as_tbe_bwd_schedule" ((lo c-ptr) (ln i64) (ex c-ptr) (en i64) (o c-ptr) (on i64)) -> i64)
+
+;; Records of the HSTU attention leaves: a request, its shape plan, what is known of the kernels, and the kernel picked.
+(def- hstu-request () -> (list str)
+  '("is_mock" "bwd" "q_dtype" "has_do" "bmode" "dBb" "dHb" "causal" "nb" "total_l" "nh" "nd" "max_s" "n_qkv" "bias_numel"
+    "total_out" "pq" "pk" "pv" "pdo"))
+(def- hstu-plan () -> (list str)
+  '("v" "gx" "gq" "nbl" "vec" "scratch" "tail_off" "alloc_numel" "nblk" "prep_n32" "prep_gx" "nbytes" "tc_var"))
+(def- hstu-kernels () -> (list str) '("fast_mode" "tc_mode" "sms" "smem_sm" "tmask"))
+(def- hstu-choice () -> (list str) '("tv" "threads" "smem_a" "smem_b"))
+
+;; Records of the other leaves.
+(def- tbe-request () -> (list str) '("is_mock" "w_dtype" "w_numel" "pw" "pout" "nb" "nt" "nd" "nl" "nr"))
+(def- fwd-plan () -> (list str) '("nr" "hi" "lg" "ngx" "kern_sel"))
+(def- bwd-plan () -> (list str)
+  '("hi" "lg" "empty" "kern_sel" "key_a" "key_b" "val_a" "val_b" "heads" "hist" "lng" "cnt" "total" "ipt" "ntiles" "passes" "nhist"
+    "gb" "gh" "ctas" "stage_s" "lctas"))
+(def- silu-plan () -> (list str) '("dti" "gx"))
+(def- topk-plan () -> (list str) '("parts" "out_numel" "tail_off" "alloc_numel" "chunk32" "m32" "lg32"))
+
+;; ---- One plain request to each leaf ----
+
+;; The HSTU leaves.
+(def- direct-hstu! () -> bool !ffi
+  (k/chk! "mode 0" (fx= (mode "0") 0))
+  (k/chk! "mode 2" (fx= (mode "2") 2))
+  (k/chk! "mode of no text" (and (fx= (mode "") 1) (fx= (c-mode (k/cstr "2") 0) 1)))
+  (k/chk! "mode of -1 bytes" (fx= (c-mode (k/cstr "2") -1) -1))
+  (k/chk! "forward scratch of variant 0" (fx= (c-smem 0 0 0) 45056))
+  (k/chk! "tensor core forward scratch of variant 1" (fx= (c-smem 3 1 0) 46080))
+  (k/chk! "scratch of a bad kind" (fx= (c-smem 6 0 0) -1))
+  (let ((rq (r/record '(0 0 8 0 0 0 0 0 4 256 8 64 64 131072 0 0 4096 8192 12288 0))) (pl (r/out (hstu-plan))) (pk (r/out (hstu-choice)))
+        (sched (r/out-bytes 1200)))
+    (r/gave! "shape" (hstu-plan) pl (c-shape rq 160 pl 104) 1 '(("v" . 1) ("tc_var" . 1)))
+    (r/gave! "pick" (hstu-choice) pk (c-pick rq 160 pl 104 (r/record '(1 1 108 167936 3)) 40 pk 32) 2 '(("threads" . 128)))
+    (k/chk! "schedule" (fx= (c-hstu-sched rq 160 pl 104 pk 32 (k/zbuf 72) 72 sched 1200) 2))
+    (r/in-bounds! "schedule" sched 1200)))
+
+;; The embedding table, SiLU, top-k and RecSys leaves.
+(def- direct-others! () -> bool !ffi
+  (let ((rq (r/record '(0 0 6400 4096 8192 16 4 64 1024 100))) (f (r/out (fwd-plan))) (b (r/out (bwd-plan))) (ex (k/zbuf 168))
+        (sched (r/out-bytes 3496)) (s (r/out (silu-plan))) (tk (r/out (topk-plan))) (slot (k/i64s '(100 4096 4 16 0))) (o (r/out-bytes 96)))
+    (r/gave! "forward table" (fwd-plan) f (c-fwd rq 80 f 40) 1 '(("nr" . 100)))
+    (r/gave! "backward table" (bwd-plan) b (c-bwd rq 80 b 176) 1 nil)
+    (k/chk! "address of the total" (and (> (r/field (bwd-plan) b "total") 0) (< (r/field (bwd-plan) b "total") (k/imax))))
+    (k/w! ex 7 4096)
+    (k/w! ex 11 1024)
+    (k/chk! "backward schedule" (fx> (c-bwd-sched b 176 ex 168 sched 3496) 5))
+    (r/in-bounds! "backward schedule" sched 3496)
+    (k/chk! "slot of an empty cache" (fx= (c-cache (k/zbuf 64) 64 32 2 100 200 300 0 1) 0))
+    (r/gave! "SiLU" (silu-plan) s (c-silu 4096 1024 8 s 16) 1 '(("dti" . 1)))
+    (r/gave! "top-k" (topk-plan) tk (c-topk 0 1 65536 32 1 tk 56) 1 '(("parts" . 64)))
+    (k/w32! slot 9 3)
+    ;; Dimensions 0 and 1 of the Adam step are the bits of the floats 0.9 and 0.999.
+    (k/chk! "Adam step"
+      (fx= (c-recsys (r/record (list 8 0 (r/hx "3f666666") (r/hx "3f7fbe77") 8192 16 4 64 1024 100 8)) 88 slot 40 o 96) 0))
+    (r/in-bounds! "Adam step" o 96)
+    (k/chk! "verb" (fx= (c-verb (k/bytes-of "TBE_FWD") 7 14) 9))))
+
+;; ---- HSTU attention ----
+
+;; Mode that a text selects.
+(def- mode ((x str)) -> i64 !ffi (k/scope (c-mode (k/bytes-of x) (len x))))
+
+;; Only a single 0 or 2 changes the mode.
+(def- check-modes! () -> bool !ffi
+  (k/chk! "mode of no text at null" (fx= (c-mode 0 0) 1))
+  (k/chk! "mode of a negative length" (and (fx= (c-mode 0 -1) -1) (fx= (c-mode 0 (k/imin)) -1)))
+  (k/chk! "modes 0, 2, 1 and 00" (and (fx= (mode "0") 0) (fx= (mode "2") 2) (fx= (mode "1") 1) (fx= (mode "00") 1))))
+
+;; Bytes of shared memory for each kernel kind and variant, and for the most bias values, 4095, which take 16,384 bytes.
+(def- check-scratch! () -> bool !ffi
+  (k/times (v 0 3)
+    (let* ((tile (fx* 1024 (fx+ (fx* 4 (fxshl 2 v)) 1))) (row (if (fx> tile 17408) tile 17408)))
+      (k/chk! "forward" (fx= (c-smem 0 v 0) (fx+ (fx* 3 tile) 17408)))
+      (k/chk! "forward with bias" (fx= (c-smem 2 v 0) (fx+ (fx* 3 tile) 18432)))
+      (k/chk! "backward" (fx= (c-smem 1 v 0) (fx+ (fx* 3 tile) row)))
+      (k/chk! "backward with the most bias" (fx= (c-smem 1 v 4095) (fx+ (fx+ (fx* 3 tile) row) 16384)))))
+  (k/times (v 0 2)
+    (let ((tile (fx* 64 (if (fx= v 1) 144 80))))
+      (k/chk! "tensor core forward" (and (fx= (c-smem 3 v 0) (fx* 5 tile)) (fx= (c-smem 5 v 0) (fx* 4 tile))))
+      (k/chk! "tensor core backward" (fx= (c-smem 4 v 0) (fx* 4 tile)))
+      (k/chk! "tensor core backward with the most bias" (fx= (c-smem 4 v 4095) (fx+ (fx* 4 tile) 33792)))))
+  (k/each (bad (list '(-1 0 0) '(6 0 0) '(0 3 0) '(3 2 0) '(1 0 -1) '(1 0 4096) '(4 1 4096) (list 1 0 (k/imax))))
+    (k/chk! (cat "no scratch for " (str bad)) (fx= (c-smem (nth 0 bad) (nth 1 bad) (nth 2 bad)) -1))))
+
+;; Changes fields of the request at rq, then plans its shape at pl.
+(def- shape! ((rq int) (pl int) (msg str) (change (list (pair str int))) (want i64) (vs (list (pair str int)))) -> bool !ffi
+  (r/fields! (hstu-request) rq change)
+  (r/gave! msg (hstu-plan) pl (c-shape rq 160 pl 104) want vs))
+
+;; Changes fields of the request and of the kernels at kn, then picks a kernel for the plan at pl.
+(def- pick! ((rq int) (pl int) (kn int) (msg str) (change (list (pair str int))) (kernels (list (pair str int))) (want i64)
+             (vs (list (pair str int)))) -> bool !ffi
+  (r/fields! (hstu-request) rq change)
+  (r/fields! (hstu-kernels) kn kernels)
+  (k/scope (let ((pk (r/out (hstu-choice)))) (r/gave! msg (hstu-choice) pk (c-pick rq 160 pl 104 kn 40 pk 32) want vs))))
+
+;; Plans and kernel choices as the request changes. Each step keeps what the ones before it changed.
+(def- check-hstu! () -> bool !ffi
+  (let ((rq (r/record '(0 1 8 1 1 0 0 1 4 256 8 64 64 131072 1016 400001 4096 8192 12288 16384))) (pl (r/out (hstu-plan)))
+        (kn (r/record '(1 1 108 167936 3))))
+    (k/chk! "request of -1 bytes" (fx= (c-shape rq -1 pl 104) -1))
+    (k/chk! "plan of -1 bytes" (fx= (c-shape rq 160 pl -1) -1))
+    (shape! rq pl "shape" nil 1 '(("v" . 1) ("nbl" . 127) ("tc_var" . 1) ("tail_off" . 400004)))
+    (k/chk! "scratch follows the tail" (= (r/field (hstu-plan) pl "alloc_numel") (+ 400004 (r/field (hstu-plan) pl "scratch"))))
+    (pick! rq pl kn "tensor core kernel" nil nil 2 (list '("tv" . 1) '("threads" . 128) (cons "smem_a" (c-smem 4 1 127))))
+    (pick! rq pl kn "fast mode off" nil '(("fast_mode" . 0)) 0 nil)
+    (pick! rq pl kn "too long in total" (list (cons "total_l" (k/imax))) '(("fast_mode" . 1)) -1 nil)
+    (pick! rq pl kn "tensor cores forced but missing" '(("total_l" . 256)) '(("tmask" . 0) ("tc_mode" . 2)) -2 nil)
+    ;; Fewer than 128 heads in all, and sequences of at most 20.
+    (pick! rq pl kn "small batch" '(("total_l" . 32) ("max_s" . 16)) '(("tc_mode" . 0)) 0 nil)
+    ;; Variant 2, sequences of at most 24, and more blocks than the 108 multiprocessors.
+    (shape! rq pl "short sequences" '(("bmode" . 0) ("nd" . 128) ("nb" . 16) ("nh" . 8) ("total_l" . 128) ("max_s" . 16)) 1 '(("v" . 2)))
+    (pick! rq pl kn "short sequences" nil nil 0 nil)
+    (shape! rq pl "longest sequence" (list (cons "max_s" (k/imax))) 0 nil)
+    (shape! rq pl "sequence of 2049 with bias" '(("bmode" . 1) ("max_s" . 2049)) 0 nil)
+    (shape! rq pl "largest output" (list '("max_s" . 64) (cons "total_out" (k/imax))) 0 nil)
+    (shape! rq pl "largest batch" (list '("total_out" . 100) (cons "nb" (k/imax))) 0 nil)))
+
+;; ---- Embedding tables, SiLU and top-k ----
+
+;; Changes fields of the request at rq, then makes its backward plan at b.
+(def- backward! ((rq int) (b int) (msg str) (change (list (pair str int))) (want i64) (vs (list (pair str int)))) -> bool !ffi
+  (r/fields! (tbe-request) rq change)
+  (r/gave! msg (bwd-plan) b (c-bwd rq 80 b 176) want vs))
+
+;; Forward plans, the buffers of a backward sort, which start at multiples of 256, and sizes that do not fit.
+(def- check-tables! () -> bool !ffi
+  (let ((rq (r/record '(0 8 6400 4096 8192 16 4 64 5000 100))) (f (r/out (fwd-plan))) (b (r/out (bwd-plan))))
+    (k/chk! "table request of -1 bytes" (fx= (c-fwd rq -1 f 40) -1))
+    (r/gave! "forward table" (fwd-plan) f (c-fwd rq 80 f 40) 1 '(("hi" . 0) ("kern_sel" . 2)))
+    (r/fields! (tbe-request) rq '(("nd" . 12)))
+    (r/gave! "BF16 rows of 12" (fwd-plan) f (c-fwd rq 80 f 40) 0 nil)
+    (backward! rq b "backward table" '(("nd" . 64) ("nr" . 256)) 1 '(("passes" . 2)))
+    (k/each (nm '("key_b" "val_a" "cnt")) (k/chk! (cat nm " is aligned") (= (mod (r/field (bwd-plan) b nm) 256) 0)))
+    (k/chk! "total follows the counts" (= (r/field (bwd-plan) b "total") (+ (r/field (bwd-plan) b "cnt") 256)))
+    (backward! rq b "no bags" '(("nb" . 0)) 1 '(("empty" . 1)))
+    (backward! rq b "too many indices" '(("nb" . 16) ("nl" . 2147475455)) 0 nil)
+    (backward! rq b "odd weight address" '(("nl" . 100) ("pw" . 4098)) 0 nil)))
+
+;; Statuses of the SiLU plan, and the largest grid.
+(def- check-silu! () -> bool !ffi
+  (let ((o (r/out (silu-plan))))
+    (r/gave! "no elements" (silu-plan) o (c-silu 4096 0 0 o 16) 0 nil)
+    (r/gave! "SiLU of integers" (silu-plan) o (c-silu 4096 100 2 o 16) -2 nil)
+    (r/gave! "SiLU at an odd address" (silu-plan) o (c-silu 4098 100 0 o 16) -3 nil)
+    (r/gave! "10^9 elements" (silu-plan) o (c-silu 4096 1000000000 0 o 16) 1 '(("gx" . 1024) ("dti" . 0)))
+    (k/chk! "SiLU plan of -1 bytes" (fx= (c-silu 4096 100 0 o -1) -1))))
+
+;; A top-k plan, and requests outside the fast path: (mock batches elements k).
+(def- check-topk! () -> bool !ffi
+  (let ((o (r/out (topk-plan))))
+    (k/chk! "top-k plan of -1 bytes" (fx= (c-topk 0 1 65536 32 1 o -1) -1))
+    (r/gave! "top 32" (topk-plan) o (c-topk 0 1 65536 32 1 o 56) 1 '(("parts" . 64) ("out_numel" . 32) ("tail_off" . 32) ("m32" . 2048)))
+    (k/each (rq '((0 1 4095 16) (0 1 8192 0) (0 1 8192 129) (0 1 100 200) (0 65 8192 16) (0 1 4294967293 16) (1 1 65536 32)))
+      (r/gave! (cat "top-k of " (str rq)) (topk-plan) o (c-topk (nth 0 rq) (nth 1 rq) (nth 2 rq) (nth 3 rq) 1 o 56) 0 nil))))
+
+;; Runs everything.
+(def main () -> i64 (!io !ffi)
+  (r/memcheck! (equal (nth 1 (append (sys-argv) '(""))) "memcheck"))
+  (k/scope (direct-hstu!))
+  (k/scope (direct-others!))
+  (print "[OK] each RecSys leaf called through the C ABI")
+  (k/scope (check-modes!) (check-scratch!) (check-hstu!) (check-tables!) (check-silu!) (check-topk!))
+  (requests/check-operators!)
+  (requests/check-verbs!)
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat "W9C_RECSYS_OK checks=" (str (k/checks))))
+  0)

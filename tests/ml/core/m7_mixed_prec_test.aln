@@ -3,7 +3,6 @@
 
 (import str :as strx)
 (import sh :as sh)
-(import ml.cabi_harness :as ch)
 (import ml.num :as num)
 (import ml.bin_codec :as bc)
 (import ml.philox :as ph)
@@ -332,31 +331,31 @@
 ;; Gate M7-2: Mock CUDA + mock cublasGemmEx / cublasGemmStridedBatchedEx
 ;; ---------------------------------------------------------------------------
 
-;; Compiles a zero-shell C execv wrapper setting mock CUDA + cuBLAS env vars.
-(def build-mock-cuda-launcher! ((tmpdir str) (name str) (rt-bin str)
-                                (cuda-so str) (cublas-so str)
-                                (cuda-log str) (cublas-log str)) -> str (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
-         (bin-path (sh/path-join tmpdir name))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" cuda-log "\", 1);\n"
-                   "    unsetenv(\"ALIEN_ML_NO_CUBLAS\");\n"
-                   "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_MOCK_CUBLAS_LOG\", \"" cublas-log "\", 1);\n"
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_wr (sh/write-atomic c-path src 384))
-         (res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
-    (assert-true (cat "build " name " failed: " (at res 2)) (fx= (at res 0) 0))
+;; Alien's name for the host. An unknown host is an error.
+(def- host-target () -> str !exec
+  (let* ((r (sh/exec-cmd (list "uname" "-sm") "")) (host (strx/trim (at r 1))))
+    (cond ((equal host "Linux x86_64") "x86-64-linux")
+          ((equal host "Linux aarch64") "aarch64-linux")
+          ((equal host "Darwin arm64") "aarch64-apple-darwin")
+          (t (error (cat "no Alien target for host '" host "'"))))))
+
+;; Builds the program tmpdir/name, which starts rt-bin after the changes in env: NAME=VALUE sets a variable and NAME alone
+;; removes it.
+(def- build-launcher! ((tmpdir str) (name str) (rt-bin str) (env (list str))) -> str (!fs !fs-ro !exec !try)
+  (let* ((bin-path (sh/path-join tmpdir name))
+         (_wr (sh/write-atomic (cat bin-path ".env") (string-join (cons rt-bin env) "\n") 384))
+         (res (sh/exec-cmd (list (if (sh/exec-p "build/alien") "build/alien" "alien") "--target" (host-target) "--lib-dir" "lib"
+                                 "-O2" "--verify-ir" "--file" "tests/ml/core/w23_pure_drivers/env_launcher.aln"
+                                 "--link-exe" bin-path) "")))
+    (assert-true (cat "build " name " failed: " (at res 1) (at res 2)) (fx= (at res 0) 0))
     bin-path))
+
+;; Builds a launcher for the mock CUDA and cuBLAS libraries, which log their calls.
+(def- build-mock-cuda-launcher! ((tmpdir str) (name str) (rt-bin str) (cuda-so str) (cublas-so str) (cuda-log str)
+                                 (cublas-log str)) -> str (!fs !fs-ro !exec !try)
+  (build-launcher! tmpdir name rt-bin
+    (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" cuda-so) (cat "ALIEN_ML_MOCK_CUDA_LOG=" cuda-log) "ALIEN_ML_NO_CUBLAS"
+          (cat "ALIEN_ML_CUBLAS_LIB=" cublas-so) (cat "ALIEN_ML_MOCK_CUBLAS_LOG=" cublas-log))))
 
 ;; Resolves the C compiler and flags. In ABI-check mode the daemon and mocks use the same sanitizer runtime.
 (def- mock-build-flags () -> (list str) !exec
@@ -371,7 +370,7 @@
 (def- build-mock-nccl-fs-obj! ((tmpdir str)) -> str (!fs-ro !exec)
   (let* ((out (sh/path-join tmpdir "mock_libnccl_fs.o"))
          (alien-bin (if (sh/exec-p "build/alien") "build/alien" "alien"))
-         (res (sh/exec-cmd (list alien-bin "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
+         (res (sh/exec-cmd (list alien-bin "--target" (host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
                                  "--lib-dir" "lib" "--out-obj" out "--file" "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln") "")))
     (assert-true (cat "build mock_libnccl_fs.o failed: " (at res 2)) (fx= (at res 0) 0))
     out))
@@ -491,30 +490,12 @@
 (def build-ubsan-artifact! ((clang str) (src str) (out str) (shared-p bool)) -> bool (!fs !fs-ro !exec)
   (build-ubsan-artifact-extra! clang src (if shared-p (cublas-extra-objs! src out) nil) out shared-p))
 
-;; Compiles a zero-shell launcher running rt-bin on the sanitized mocks with halting sanitizer options.
-(def build-ubsan-launcher! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (nccl-so str)) -> str (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir "ubsan_abi_launcher.c"))
-         (bin-path (sh/path-join tmpdir "ubsan_abi_launcher"))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
-                   "    unsetenv(\"ALIEN_ML_NO_CUBLAS\");\n"
-                   "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_NCCL_LIB\", \"" nccl-so "\", 1);\n"
-                   "    setenv(\"ASAN_OPTIONS\", \"detect_leaks=1:halt_on_error=1\", 1);\n"
-                   "    setenv(\"UBSAN_OPTIONS\", \"halt_on_error=1:print_stacktrace=1\", 1);\n"
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_wr (sh/write-atomic c-path src 384))
-         (res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
-    (assert-true (cat "build ubsan_abi_launcher failed: " (at res 2)) (fx= (at res 0) 0))
-    bin-path))
+;; Builds a launcher for the sanitized mocks with halting sanitizer options.
+(def- build-ubsan-launcher! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (nccl-so str)) -> str (!fs !fs-ro !exec !try)
+  (build-launcher! tmpdir "ubsan_abi_launcher" rt-bin
+    (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" cuda-so) "ALIEN_ML_NO_CUBLAS" (cat "ALIEN_ML_CUBLAS_LIB=" cublas-so)
+          (cat "ALIEN_ML_NCCL_LIB=" nccl-so) "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1"
+          "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")))
 
 ;; Exercises f32 cuBLAS GEMM and the W=1 NCCL collectives (f32 and bf16) on a mock CUDA session.
 (def check-ubsan-gemm-nccl! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
@@ -889,28 +870,6 @@
           (send parent (list 'rank-ok rank (at tr 1)))
           (send parent (list 'rank-err rank (str (at tr 1)))))))))
 
-;; Compiles a zero-shell C execv wrapper setting mock NCCL env vars.
-(def build-mock-nccl-launcher! ((tmpdir str) (name str) (rt-bin str)
-                                (nccl-so str) (nccl-log str)) -> str (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
-         (bin-path (sh/path-join tmpdir name))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_NCCL_LIB\", \"" nccl-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_MOCK_NCCL_LOG\", \"" nccl-log "\", 1);\n"
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_wr (sh/write-atomic c-path src 384))
-         (res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
-    (assert-true (cat "build " name " failed: " (at res 2)) (fx= (at res 0) 0))
-    bin-path))
-
 ;; Runs one rank of a 2-rank mock-NCCL bf16/f16 allreduce worker and sends its result to parent.
 (def run-nccl-half-rank! ((parent pid) (launcher str) (rank i64) (port i64)
                           (bf-xs (list f64)) (f16-xs (list f64))) -> any (!io !fs !fs-ro !net !exec !actors !try)
@@ -957,34 +916,13 @@
                 (t (round-half dt (if (f64> a b) a b))))))
       (cons v (pure-half-reduce2 dt op (cdr xs) (cdr ys))))))
 
-;; Builds a mock CUDA launcher with one injected fault env var for TCP post-preflight abort testing.
-(def- build-mock-cuda-fault-launcher! ((tmpdir str) (name str) (rt-bin str) (cuda-so str) (fault-env str))
-  -> str (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
-         (bin-path (sh/path-join tmpdir name))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
-                   "    setenv(\"" fault-env "\", \"1\", 1);\n"
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_wr (sh/write-atomic c-path src 384))
-         (res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
-    (assert-true (cat "build " name " failed: " (at res 2)) (fx= (at res 0) 0))
-    bin-path))
-
 ;; Verifies that a post-preflight local fault aborts the TCP ring instead of leaving stale payload bytes.
 (def- check-tcp-post-preflight-abort! ((tmpdir str) (rt-bin str) (cuda-so str)
                                       (name str) (fault-env str) (op sym)) -> bool (!io !fs !fs-ro !net !exec !actors !try)
   (let* ((me (self))
          (port (pick-free-port!))
-         (launcher (build-mock-cuda-fault-launcher! tmpdir name rt-bin cuda-so fault-env))
+         (launcher (build-launcher! tmpdir name rt-bin
+                     (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" cuda-so) (cat fault-env "=1"))))
          (_p0 (spawn
                 (lambda ()
                   (let* ((rs (rt/rt-start launcher "cuda")))
@@ -1087,7 +1025,8 @@
          (nccl-so (sh/path-join tmpdir "mock_libnccl.so"))
          (_cc (build-mock-so-extra! nccl-so "ext/ml/mock_libnccl.c" (list nccl-fs-o)))
          (nccl-log (sh/path-join tmpdir "m7_mock_nccl.log"))
-         (launcher (build-mock-nccl-launcher! tmpdir "mock_nccl_half_launcher" rt-bin nccl-so nccl-log))
+         (launcher (build-launcher! tmpdir "mock_nccl_half_launcher" rt-bin
+                     (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_NCCL_LIB=" nccl-so) (cat "ALIEN_ML_MOCK_NCCL_LOG=" nccl-log))))
          (nccl-port (pick-free-port!))
          (bf-xs '(1.5 -2.0 3.0 0.5))
          (f16-xs '(1.25 -0.5 2.0 4.0))

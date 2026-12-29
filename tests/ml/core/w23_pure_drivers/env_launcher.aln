@@ -1,0 +1,42 @@
+;;; Starts the daemon in a changed environment, for m7_mixed_prec_test.aln: a runtime session takes the path of one
+;;; program and no environment. The file <argv[0]>.env names the daemon on its first line. Each other line changes one
+;;; variable: NAME=VALUE sets it and NAME alone removes it. The daemon gets the arguments of this program.
+
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+
+;; Applies the changes in order. False when one fails.
+(def- change-env! ((lines (list str))) -> bool !ffi
+  (or (null lines)
+      (let* ((line (car lines)) (at (s/index-of line "=")))
+        (and (fx= (if (fx< at 0) (c-unsetenv line) (c-setenv (sub line 0 at) (sub line (fx+ at 1) (len line)) 1)) 0)
+             (change-env! (cdr lines))))))
+
+;; Address of a C string with the text x. It lives until execv replaces the program.
+(def- c-text ((x str)) -> int !ffi
+  (let* ((n (len x)) (p (c-malloc (fx+ n 1))))
+    (ffi-write-bytes p n x)
+    (ffi-write-u8 p n 0)
+    p))
+
+;; Stores the addresses of the C strings args and a null pointer from element i of argv on. Returns argv.
+(def- fill-argv! ((argv int) (i i64) (args (list str))) -> int !ffi
+  (ffi-write-ptr argv (fx* i 8) (if (null args) 0 (c-text (car args))))
+  (if (null args) argv (fill-argv! argv (fx+ i 1) (cdr args))))
+
+;; Becomes the daemon, or ends with status 127. Ignored signals stay ignored over execv, so the two that Alien ignores,
+;; SIGPIPE and SIGXFSZ, get their default action back.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (conf (s/split-lines (s/trim (read-file (cat (car av) ".env"))))))
+    (if (change-env! (cdr conf))
+      (let ((argv (fill-argv! (c-malloc (fx* 8 (fx+ (len av) 1))) 0 (cons (car conf) (cdr av)))))
+        (c-signal 13 0)
+        (c-signal 25 0)
+        (c-execv (car conf) argv))
+      nil)
+    127))
