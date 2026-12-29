@@ -22,12 +22,17 @@
 
   (def d ((i i64)) -> str (str i))
 
-  ;; Join a list of strings with sep.
+  ;; Write separators and fragments without building a second list.
+  (def- join-sb ((xs (list str)) (sep str) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (join-sb (cdr xs) sep (strbuf-push-str! (strbuf-push-str! sb sep) (car xs)))))
+
+  ;; Keep the reversed accumulator as a prefix, with no separator at its boundary.
   (def join ((xs (list str)) (sep str) (acc (list str))) -> str
-    (cond
-      ((null xs) (bytes-concat (reverse acc)))
-      ((null (cdr xs)) (bytes-concat (reverse (cons (car xs) acc))))
-      (t (join (cdr xs) sep (cons sep (cons (car xs) acc))))))
+    (if (null xs) (bytes-concat (reverse acc))
+      (let (((sb !strbuf) (strbuf-new 128)))
+        (join-sb (cdr xs) sep
+          (strbuf-push-str! (strbuf-push-str! sb (bytes-concat (reverse acc))) (car xs))))))
 
   ;; Concatenate a list of strings.
   (def cat-all ((xs (list str))) -> str
@@ -55,14 +60,6 @@
            (lc (bytes-byte (if (< lo 10) (+ 48 lo) (+ 87 lo)))))
       (cat "0x" hc lc)))
 
-  ;; Append one lowercase 0xHH literal in a single buffer write.
-  (def- push-hex! ((sb !strbuf) (b i64)) -> !strbuf
-    (let* ((lo (fxand b 15))
-           (hi (fxand (fxshr b 4) 15))
-           (hc (fx+ hi (if (fx< hi 10) 48 87)))
-           (lc (fx+ lo (if (fx< lo 10) 48 87))))
-      (strbuf-push-u32! sb (fxor 30768 (fxor (fxshl hc 16) (fxshl lc 24))))))
-
   ;; Emit a comma-joined C byte-array initializer with up to 16 bytes per line.
   (def- emit-byte-array-sb ((s str) (i i64) (n i64) (col i64) (sb !strbuf)) -> str
     (if (>= i n)
@@ -71,9 +68,16 @@
                         ((= col 0) ",\n    ")
                         (t ", ")))
              (col1 (+ col 1))
-             (col2 (if (>= col1 16) 0 col1)))
+             (col2 (if (>= col1 16) 0 col1))
+             (b (byte s i))
+             (lo (fxand b 15))
+             (hi (fxshr b 4))
+             (hc (fx+ hi (if (fx< hi 10) 48 87)))
+             (lc (fx+ lo (if (fx< lo 10) 48 87)))
+             (hex-word (fxor 30768 (fxor (fxshl hc 16) (fxshl lc 24)))))
+        ;; Write one packed lowercase 0xHH literal after its separator.
         (emit-byte-array-sb s (+ i 1) n col2
-                            (push-hex! (strbuf-push-str! sb sep) (byte s i))))))
+          (strbuf-push-u32! (strbuf-push-str! sb sep) hex-word)))))
 
   ;; Start the buffer with any initializer fragments already accumulated by the caller.
   (def emit-byte-array-loop ((s str) (i i64) (n i64) (col i64) (acc (list str))) -> str
@@ -84,7 +88,8 @@
     (let ((n (len s)))
       (if (= n 0)
         "    0"
-        (emit-byte-array-sb s 0 n 0 (strbuf-new n)))))
+        ;; Reserve the four initial spaces, literals, separators and line breaks.
+        (emit-byte-array-sb s 0 n 0 (strbuf-new (fx+ (fx+ (fx* 6 n) 2) (fx* 4 (fxshr (fx- n 1) 4))))))))
 
   ;; Mangle one Alien identifier byte into its injective C-identifier encoding:
   ;;   [A-Za-z0-9]  -> byte passed through unchanged
@@ -207,9 +212,9 @@
 
   ;; Indentation string for current depth.
   (def indent-str ((n i64) (acc (list str))) -> str
-    (if (<= n 0)
-      (bytes-concat (reverse acc))
-      (indent-str (- n 1) (cons "    " acc))))
+    (cond ((<= n 0) (bytes-concat (reverse acc)))
+      ((and (= n 1) (null acc)) "    ")
+      (t (indent-str (- n 1) (cons "    " acc)))))
 
   ;; Push one C statement line (already punctuated) onto the state in order.
   (def emit-line ((st EmitSt) (line str)) -> EmitSt
@@ -390,7 +395,7 @@
 
   (def emit-const-str-decls ((pool (list (pair str i64))) (acc (list str))) -> (list str)
     (if (null pool)
-      (if (null acc) nil (append (reverse acc) (list "")))
+      (if (null acc) nil (reverse (cons "" acc)))
       (let* ((e (car pool))
              (s (car e))
              (idx (cdr e))

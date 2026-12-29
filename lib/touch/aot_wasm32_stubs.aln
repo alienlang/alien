@@ -34,12 +34,12 @@
   (def- mem! ((sb !strbuf) (code i64) (al i64) (off i64)) -> !strbuf
     (we/sb-u32! (we/sb-u32! (strbuf-push-byte! sb code) al) off))
 
-  ;; Encode a single-group Wasm locals header: 1 group of `cnt` locals of value type `ty`.
-  (def- locs1 ((cnt i64) (ty i64)) -> str (cat (we/u32-leb 1) (we/u32-leb cnt) (bytes-byte ty)))
+  ;; Encode a single group of locals; all callers use counts below 128.
+  (def- locs1 ((cnt i64) (ty i64)) -> str (cat (bytes-byte 1) (bytes-byte cnt) (bytes-byte ty)))
 
-  ;; Prefix locals+body with its LEB128 byte length.
+  ;; Join the length prefix, locals and body without copying locals+body first.
   (def- wrap-fn ((locs str) (body str)) -> str
-    (let ((full (cat locs body))) (cat (we/u32-leb (len full)) full)))
+    (cat (we/u32-leb (fx+ (len locs) (len body))) locs body))
 
   ;; Emit `(local.get idx)` sign-extended to i64 and tagged left by 3 bits (AmVal fixnum).
   (def- emit-tag-i32! ((sb !strbuf) (idx i64)) -> !strbuf
@@ -58,13 +58,17 @@
     (op! (op! (ops! (op! (opu! (ops! (opu! sb (we/OP-IF) 64) (we/OP-I32-CONST) code) (we/OP-CALL) fn-trap) (we/OP-DROP))
                     (we/OP-I32-CONST) 1) (we/OP-RETURN)) (we/OP-END)))
 
-  ;; Emit `if (cond on stack) { return i32.const v; }`.
+  ;; Emit `i32.const v` after `if`; callers use nonnegative one-byte signed LEBs.
   (def- emit-if-ret-i32! ((sb !strbuf) (v i64)) -> !strbuf
-    (op! (op! (ops! (opu! sb (we/OP-IF) 64) (we/OP-I32-CONST) v) (we/OP-RETURN)) (we/OP-END)))
+    (let* ((word (fxor (we/OP-I32-CONST) (fxshl v 8)))
+           ((out !strbuf) (strbuf-push-u16! (opu! sb (we/OP-IF) 64) word)))
+      (op! (op! out (we/OP-RETURN)) (we/OP-END))))
 
-  ;; Emit `if (cond on stack) { return i64.const v; }`.
+  ;; Emit `i64.const v` after `if`; callers use nonnegative one-byte signed LEBs.
   (def- emit-if-ret-i64! ((sb !strbuf) (v i64)) -> !strbuf
-    (op! (op! (opi64! (opu! sb (we/OP-IF) 64) v) (we/OP-RETURN)) (we/OP-END)))
+    (let* ((word (fxor (we/OP-I64-CONST) (fxshl v 8)))
+           ((out !strbuf) (strbuf-push-u16! (opu! sb (we/OP-IF) 64) word)))
+      (op! (op! out (we/OP-RETURN)) (we/OP-END))))
 
   ;; Emit inline ctx->fuel check and decrement using i64 local `floc` (offset 48); traps -5 returning 1 on exhaustion.
   (def- emit-fuel-step! ((sb !strbuf) (fn-trap i64) (floc i64)) -> !strbuf
@@ -82,11 +86,11 @@
     (let* (((s1 !strbuf) (opu! (op! (mem! (opu! (strbuf-new 64) (we/OP-GLOBAL-GET) 3) (we/OP-I32-LOAD) 2 68) (we/OP-I32-EQZ)) (we/OP-IF) 64))
            ((s2 !strbuf) (mem! (opu! (opu! s1 (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0) (we/OP-I32-STORE) 2 68))
            ((s3 !strbuf) (op! (mem! (opu! (opu! s2 (we/OP-GLOBAL-GET) 4) (we/OP-LOCAL-GET) 0) (we/OP-I32-STORE) 2 0) (we/OP-END))))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str (op! (opi64! s3 1) (we/OP-END))))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (opi64! s3 1) (we/OP-END))))))
 
   ;; Compact error-load helper __w_err() -> i32: reads *cur_err (global 4).
   (def build-local-err-fn () -> str
-    (wrap-fn (we/u32-leb 0)
+    (wrap-fn (bytes-byte 0)
       (strbuf-to-str (op! (mem! (opu! (strbuf-new 16) (we/OP-GLOBAL-GET) 4) (we/OP-I32-LOAD) 2 0) (we/OP-END)))))
 
   ;; Shared non-leaf epilogue helper: () -> void (saturating ctx->depth -= 1 via global 3; prevents underflow).
@@ -109,18 +113,18 @@
   ;; Writes a into linear memory at (global 1 aot_sp) + off.
   (def build-local-store1-fn () -> str
     (let* (((s0 !strbuf) (op! (opu! (opu! (strbuf-new 32) (we/OP-GLOBAL-GET) 1) (we/OP-LOCAL-GET) 1) (we/OP-I32-ADD))))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str (op! (mem! (opu! s0 (we/OP-LOCAL-GET) 0) (we/OP-I64-STORE) 3 0) (we/OP-END))))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (mem! (opu! s0 (we/OP-LOCAL-GET) 0) (we/OP-I64-STORE) 3 0) (we/OP-END))))))
 
   ;; Constant-index vec-get helper: (v:i64, idx:i32) -> i64 (skips idx tag-check + shift).
   (def build-local-vec-get-i-fn ((fn-vec-get i64)) -> str
     (let* (((s0 !strbuf) (op! (opu! (opu! (opu! (strbuf-new 32) (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0)
                                     (we/OP-LOCAL-GET) 1) (we/OP-I64-EXTEND-I32-S))))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str (op! (opu! (opu! s0 (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-vec-get) (we/OP-END))))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (opu! (opu! s0 (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-vec-get) (we/OP-END))))))
 
   ;; Shared delegator (a:i64, k:i32) -> target(a, (i64)k << 3).
   (def- build-bin-i32 ((fn-target i64)) -> str
     (let* (((s0 !strbuf) (emit-tag-i32! (opu! (strbuf-new 24) (we/OP-LOCAL-GET) 0) 1)))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str (op! (opu! s0 (we/OP-CALL) fn-target) (we/OP-END))))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (opu! s0 (we/OP-CALL) fn-target) (we/OP-END))))))
 
   ;; Boxed AmVal equality against signed 32-bit fixnum: (a:i64, k:i32) -> AmVal (delegates to __w_eq_imm).
   (def build-local-eq-i32-fn ((fn-eq-imm i64)) -> str (build-bin-i32 fn-eq-imm))
@@ -154,12 +158,9 @@
            ((s6 !strbuf) (opu! (ops! (op! (opu! (ops! s5 (we/OP-I32-CONST) 8) (we/OP-LOCAL-SET) 4) (we/OP-END))
                                      (we/OP-I32-CONST) 0) (we/OP-LOCAL-SET) 3))
            ((s7 !strbuf) (opu! (op! (opu! (opu! (opu! (opu! s6 (we/OP-BLOCK) 64) (we/OP-LOOP) 64)
-                                                (we/OP-LOCAL-GET) 3) (we/OP-LOCAL-GET) 4) (we/OP-I32-GE-U)) (we/OP-BR-IF) 1)))
-      (build-obj-ptr-body (locs1 9 (we/VAL-I32)) (strbuf-to-str s7))))
-
-  ;; Space-entry bounds scan body for __w_obj_ptr (split to keep functions concise).
-  (def- build-obj-ptr-body ((locs str) (prefix str)) -> str
-    (let* (((s1 !strbuf) (opu! (strbuf-push-str! (strbuf-new 256) prefix) (we/OP-BLOCK) 64))
+                                                (we/OP-LOCAL-GET) 3) (we/OP-LOCAL-GET) 4) (we/OP-I32-GE-U)) (we/OP-BR-IF) 1))
+           ;; Walk each arena space, keeping the same affine buffer.
+           ((s1 !strbuf) (opu! s7 (we/OP-BLOCK) 64))
            ((s2 !strbuf) (opu! (op! (opu! (mem! (op! (op! (ops! (opu! (opu! s1 (we/OP-LOCAL-GET) 10) (we/OP-LOCAL-GET) 3)
                                                                 (we/OP-I32-CONST) 2) (we/OP-I32-SHL)) (we/OP-I32-ADD))
                                                 (we/OP-I32-LOAD) 2 8) (we/OP-LOCAL-TEE) 5) (we/OP-I32-EQZ)) (we/OP-BR-IF) 0))
@@ -170,12 +171,9 @@
            ((s6 !strbuf) (opu! (op! (opu! (opu! (op! (opu! (opu! s5 (we/OP-LOCAL-GET) 2) (we/OP-LOCAL-GET) 6) (we/OP-I32-SUB))
                                                 (we/OP-LOCAL-TEE) 8) (we/OP-LOCAL-GET) 7) (we/OP-I32-GT-U)) (we/OP-BR-IF) 0))
            ((s7 !strbuf) (opu! (op! (ops! (op! (opu! (opu! s6 (we/OP-LOCAL-GET) 7) (we/OP-LOCAL-GET) 8) (we/OP-I32-SUB))
-                                          (we/OP-I32-CONST) 8) (we/OP-I32-LT-U)) (we/OP-BR-IF) 0)))
-      (build-obj-ptr-tail locs (strbuf-to-str s7))))
-
-  ;; Header tag+arena_id+payload bounds tail for __w_obj_ptr.
-  (def- build-obj-ptr-tail ((locs str) (prefix str)) -> str
-    (let* (((s1 !strbuf) (mem! (opu! (strbuf-push-str! (strbuf-new 256) prefix) (we/OP-LOCAL-GET) 2) (we/OP-I32-LOAD16-U) 1 0))
+                                          (we/OP-I32-CONST) 8) (we/OP-I32-LT-U)) (we/OP-BR-IF) 0))
+           ;; Finish with the header tag, arena ID and payload bounds checks.
+           ((s1 !strbuf) (mem! (opu! s7 (we/OP-LOCAL-GET) 2) (we/OP-I32-LOAD16-U) 1 0))
            ((s2 !strbuf) (emit-if-ret-i32!
                            (op! (op! (op! (ops! (mem! (opu! (opu! s1 (we/OP-LOCAL-GET) 1) (we/OP-LOCAL-GET) 5)
                                                       (we/OP-I32-LOAD8-U) 0 12) (we/OP-I32-CONST) 8) (we/OP-I32-SHL))
@@ -186,18 +184,19 @@
                                            (we/OP-I32-CONST) 8) (we/OP-I32-SUB)) (we/OP-I32-GT-U)) 0))
            ((s5 !strbuf) (opu! (op! (ops! (opu! (op! (op! (opu! s4 (we/OP-LOCAL-GET) 2) (we/OP-RETURN)) (we/OP-END))
                                                 (we/OP-LOCAL-GET) 3) (we/OP-I32-CONST) 1) (we/OP-I32-ADD)) (we/OP-LOCAL-SET) 3)))
-      (wrap-fn locs (strbuf-to-str (op! (ops! (op! (op! (opu! s5 (we/OP-BR) 0) (we/OP-END)) (we/OP-END))
-                                              (we/OP-I32-CONST) 0) (we/OP-END))))))
+      (wrap-fn (locs1 9 (we/VAL-I32))
+        (strbuf-to-str (op! (ops! (op! (op! (opu! s5 (we/OP-BR) 0) (we/OP-END)) (we/OP-END))
+                                  (we/OP-I32-CONST) 0) (we/OP-END))))))
 
   ;; Shared 1-arg delegator (a) -> env.fn(cur_ctx, a, cur_err).
   (def- build-thin-1 ((fn-target i64)) -> str
-    (wrap-fn (we/u32-leb 0)
+    (wrap-fn (bytes-byte 0)
       (strbuf-to-str (op! (opu! (opu! (opu! (opu! (strbuf-new 20) (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0)
                                       (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-target) (we/OP-END)))))
 
   ;; Shared 2-arg delegator (a, b) -> env.fn(cur_ctx, a, b, cur_err).
   (def- build-thin-2 ((fn-target i64)) -> str
-    (wrap-fn (we/u32-leb 0)
+    (wrap-fn (bytes-byte 0)
       (strbuf-to-str (op! (opu! (opu! (opu! (opu! (opu! (strbuf-new 24) (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0)
                                             (we/OP-LOCAL-GET) 1) (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-target) (we/OP-END)))))
 
@@ -267,13 +266,13 @@
   (def build-local-vec-get-fn ((_obj i64) (fn-vec-get i64) (fn-trap i64)) -> str
     (let* (((s0 !strbuf) (emit-unbox-i64! (opu! (opu! (emit-ret-chk-fx1! (strbuf-new 48) fn-trap 1)
                                                       (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0) 1)))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str (op! (opu! (opu! s0 (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-vec-get) (we/OP-END))))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (opu! (opu! s0 (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-vec-get) (we/OP-END))))))
 
   ;; Shared pair builder taking s32 local 0 (tagged) and either s32 (tagged) or i64 local 1.
   (def- build-mk-pair-tagged ((fn-mk-pair i64) (tag-rhs bool)) -> str
     (let* (((s0 !strbuf) (emit-tag-i32! (strbuf-new 32) 0))
            ((s1 !strbuf) (if tag-rhs (emit-tag-i32! s0 1) (opu! s0 (we/OP-LOCAL-GET) 1))))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str (op! (opu! s1 (we/OP-CALL) fn-mk-pair) (we/OP-END))))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (opu! s1 (we/OP-CALL) fn-mk-pair) (we/OP-END))))))
 
   ;; Compact pair constructor for two s32 integer constants: (k:i32, v:i32) -> i64.
   (def build-local-mk-pair-ii-fn ((fn-mk-pair i64)) -> str (build-mk-pair-tagged fn-mk-pair t))
@@ -301,7 +300,7 @@
   (def build-local-vec-set-fn ((_obj i64) (fn-vec-set i64) (fn-trap i64)) -> str
     (let* (((s0 !strbuf) (emit-unbox-i64! (opu! (opu! (emit-ret-chk-fx1! (strbuf-new 48) fn-trap 1)
                                                       (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0) 1)))
-      (wrap-fn (we/u32-leb 0)
+      (wrap-fn (bytes-byte 0)
         (strbuf-to-str (op! (opu! (opu! (opu! s0 (we/OP-LOCAL-GET) 2) (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-vec-set) (we/OP-END))))))
 
   ;; Thin delegator __w_mk_struct(tag:i32, fields:i32, count:i32) -> i64 -> env.am_rt_mk_struct.
@@ -313,7 +312,7 @@
                                     (we/OP-LOCAL-SET) 0) (we/OP-END)))
            ((s2 !strbuf) (opu! (opu! (opu! (opu! (opu! s1 (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0)
                                            (we/OP-LOCAL-GET) 1) (we/OP-LOCAL-GET) 2) (we/OP-GLOBAL-GET) 4)))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str (op! (opu! s2 (we/OP-CALL) fn-mk-struct) (we/OP-END))))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (opu! s2 (we/OP-CALL) fn-mk-struct) (we/OP-END))))))
 
   ;; Mirror bytecode's tag predicate: __w_struct_pred(v:i64, want:i32, shift:i32) -> i64.
   (def build-local-struct-pred-fn ((tag-of i64) (eq-imm i64)) -> str
@@ -329,7 +328,7 @@
   ;; Thin delegator __w_str_from_int(n_val:i64) -> i64 -> env.am_rt_str_from_int(ctx, n, err).
   (def build-local-str-from-int-fn ((fn-from-int i64) (fn-trap i64)) -> str
     (let* (((s0 !strbuf) (emit-unbox-i64! (opu! (emit-ret-chk-fx1! (strbuf-new 40) fn-trap 0) (we/OP-GLOBAL-GET) 3) 0)))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str (op! (opu! (opu! s0 (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-from-int) (we/OP-END))))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (opu! (opu! s0 (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-from-int) (we/OP-END))))))
 
   ;; Resolve the cache slot only for the code arena captured by this module's init.
   ;; Param 0 = cidx. Locals: 1=desc_p, 2=slot_p (or 0 for uncached calls), 3=val (i64).
@@ -374,7 +373,7 @@
   ;; Compact function entry prologue helper __w_enter() -> i32 (0=ok, 1=trapped).
   ;; Delegates fuel check to __w_tail_fuel when fn-fuel >= 0; checks/updates ctx->depth (offset 44).
   (def build-local-enter-fn ((fn-trap i64) (fn-fuel i64) (is-leaf bool)) -> str
-    (let* ((locs (if (fx>= fn-fuel 0) (if is-leaf (we/u32-leb 0) (locs1 1 (we/VAL-I32)))
+    (let* ((locs (if (fx>= fn-fuel 0) (if is-leaf (bytes-byte 0) (locs1 1 (we/VAL-I32)))
                    (cat (we/u32-leb 2) (we/u32-leb 1) (bytes-byte (we/VAL-I32)) (we/u32-leb 1) (bytes-byte (we/VAL-I64)))))
            ((s1 !strbuf) (if (fx>= fn-fuel 0) (emit-if-ret-i32! (opu! (strbuf-new 80) (we/OP-CALL) fn-fuel) 1)
                            (emit-fuel-step! (strbuf-new 128) fn-trap 1)))
@@ -394,7 +393,7 @@
                            (op! (opi64! (op! (opi64! (op! (opu! (opu! (strbuf-new 48) (we/OP-LOCAL-GET) 0)
                                                                 (we/OP-LOCAL-GET) 1) (we/OP-I64-OR)) 7)
                                              (we/OP-I64-AND)) 0) (we/OP-I64-NE)) fn-trap -1)))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str (op! (ops! s0 (we/OP-I32-CONST) 0) (we/OP-END))))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (ops! s0 (we/OP-I32-CONST) 0) (we/OP-END))))))
 
   ;; Emit fixnum check on 2 locals (a, b) returning AM_NIL on failure (via shared __w_chk_fx2 when fn-chk2 >= 0).
   (def- emit-ret-chk-fx2! ((sb !strbuf) (fn-trap i64) (fn-chk2 i64) (la i64) (lb i64)) -> !strbuf
@@ -500,7 +499,7 @@
                               (we/OP-I32-WRAP-I64)))
            ((s1 !strbuf) (op! (op! (opi64! (opu! (ops! s0 (we/OP-I32-CONST) -1) (we/OP-LOCAL-GET) 0) 2048)
                                    (we/OP-I64-LT-U)) (we/OP-SELECT))))
-      (wrap-fn (we/u32-leb 0)
+      (wrap-fn (bytes-byte 0)
         (strbuf-to-str (op! (opu! (opu! (opu! s1 (we/OP-LOCAL-GET) 1) (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-mk-effect) (we/OP-END))))))
 
   ;; Shared self-tail backedge fuel check () -> i32 (0=ok, 1=trapped AM_ERR_FUEL).
@@ -512,20 +511,20 @@
   (def- build-arith-cmp ((fn-trap i64) (fn-chk2 i64) (wop i64)) -> str
     (let* (((s0 !strbuf) (op! (op! (opu! (opu! (emit-ret-chk-fx2! (strbuf-new 64) fn-trap fn-chk2 0 1)
                                                (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1) wop) (we/OP-I64-EXTEND-I32-U))))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str (op! (op! (opi64! (op! (opi64! s0 3) (we/OP-I64-SHL)) 9) (we/OP-I64-ADD)) (we/OP-END))))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (op! (opi64! (op! (opi64! s0 3) (we/OP-I64-SHL)) 9) (we/OP-I64-ADD)) (we/OP-END))))))
 
   ;; Checked 59-bit bitwise helper: (a:i64, b:i64) -> i64.
   (def- build-arith-bit ((fn-trap i64) (fn-chk2 i64) (wop i64)) -> str
     (let* (((s0 !strbuf) (op! (opu! (opu! (emit-ret-chk-fx2! (strbuf-new 64) fn-trap fn-chk2 0 1)
                                           (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1) wop)))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str (op! s0 (we/OP-END))))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! s0 (we/OP-END))))))
 
   ;; Checked 59-bit mob-min / mob-max helper: (a:i64, b:i64) -> i64.
   (def- build-arith-minmax ((fn-trap i64) (fn-chk2 i64) (is-max bool)) -> str
     (let* (((s0 !strbuf) (opu! (opu! (opu! (opu! (emit-ret-chk-fx2! (strbuf-new 64) fn-trap fn-chk2 0 1)
                                                  (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1)
                                      (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1)))
-      (wrap-fn (we/u32-leb 0)
+      (wrap-fn (bytes-byte 0)
         (strbuf-to-str (op! (op! (op! s0 (if is-max (we/OP-I64-GT-S) (we/OP-I64-LT-S))) (we/OP-SELECT)) (we/OP-END))))))
 
   ;; Dispatch checked 59-bit arithmetic/comparison/bitwise helper by kind (with optional shared __w_chk_fx2).
