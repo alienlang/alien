@@ -1,5 +1,5 @@
-;;; tests/db_mobile/sync/sync_test_answers.aln -- Groups 3b, 6b, 6c and 7a: malformed answers, child answers, slices
-;;; and leaves of depth 16.
+;;; tests/db_mobile/sync/sync_test_answers.aln -- Groups 3b, 6b, 6c, 6d and 7a: malformed answers, child answers,
+;;; slices, the subtrees of one request, and leaves of depth 16.
 
 (module sync_test_answers
   (import db_mobile.registers :as rg)
@@ -77,22 +77,32 @@
                     (_ nil)))
            (rejects "rows" n1 pull (list (cons "outside the prefix" (list (sy/AnsRows 1 c0 (list (cell n1 pk)) nil))))))))
 
-  ;; Local rows under the first n prefixes of depth 2, one each.
+  ;; A local row under prefix i of depth 2, and one under each of the first n.
+  (def- put-under ((r sy/SyncReplica) (i i64)) -> sy/SyncReplica
+    (put1 r (rg/unmix-pk (rg/make-mixedkey (fxshl i 23) 0)) "x" 1.0 5000))
   (def- put-depth-2 ((r sy/SyncReplica) (n i64)) -> sy/SyncReplica
-    (if (fx<= n 0) r
-      (put-depth-2 (put1 r (rg/unmix-pk (rg/make-mixedkey (fxshl (fx- n 1) 23) 0)) "x" 1.0 5000) (fx- n 1))))
+    (if (fx<= n 0) r (put-depth-2 (put-under r (fx- n 1)) (fx- n 1))))
 
   ;; Group 6d: 17 subtrees of depth 2 differ, 16 under digit 0 and one under digit 1. One request asks for 16 of them.
+  ;; With three under digit 0 and digit 1 put off, that one waits at depth 1: a request asks for one depth only.
   (def g-batch-limit () -> bool
-    (let* ((r (put-depth-2 (peer 6003) 17)) (root (ft/prefix-root)) (large (sum 65 3 3))
-           (top (reply r (reply r (start r 10) (roots (sum 130 1 1)))
-                       (list (sy/AnsChildren 1 root (cons large (cons large (empties 14)))))))
+    (let* ((r (put-depth-2 (peer 6003) 17)) (few (put-under (put-depth-2 (peer 6003) 3) 16))
+           (root (ft/prefix-root)) (large (sum 65 3 3))
+           (two-large (lambda ((rep sy/SyncReplica)) -> sy/PassStep
+                        (reply rep (reply rep (start rep 10) (roots (sum 130 1 1)))
+                               (list (sy/AnsChildren 1 root (cons large (cons large (empties 14))))))))
+           (top (two-large r))
            (deep (reply r top (list (sy/AnsChildren 1 (child root 0)
                                                     (f/tabulate 1 16 (lambda ((_i i64)) -> ft/FpSummary large)))
-                                    (sy/AnsChildren 1 (child root 1) (cons large (empties 15)))))))
+                                    (sy/AnsChildren 1 (child root 1) (cons large (empties 15))))))
+           (three (cons large (cons large (cons large (empties 13)))))
+           (mixed (reply few (two-large few)
+                         (list (sy/AnsChildren 1 (child root 0) three) (sy/AnsRetry 2 1 (child root 1))))))
       (and (f/want "subtrees of depth 1 in one request" 2 (len (asks top)))
            (f/want "depth of the next request" 2 (children-depth deep))
-           (f/want "16 of 17 subtrees in one request" 16 (len (asks deep))))))
+           (f/want "16 of 17 subtrees in one request" 16 (len (asks deep)))
+           (f/want "depth of the request while one of depth 1 waits" 2 (children-depth mixed))
+           (f/want "subtrees of depth 2 only" 3 (len (asks mixed))))))
 
   ;; Rows of the ReqPush a step asks for first, or -1 when it asks for something else.
   (def- push-len ((st sy/PassStep)) -> i64

@@ -159,6 +159,7 @@
            ;; 16 listed logs still ask for maintenance, 17 are no valid ledger.
            (err= (ad/admit-frame-storage (idle 0 500000 36 16 0 nil 0) 10000000 100 500000) 2)
            (err= (ad/admit-frame-storage (idle 0 500000 36 17 0 nil 0) 10000000 100 500000) 5)
+           ;; Pinned on purpose: no other check here fails when the size of a manifest slot changes.
            (fx= (ad/ADMIT-MANIFEST-SLOT-BYTES) 65536)
            (res/ok-p (ad/admit-frame-storage sl-12 10000000 1 500000))
            (err= (ad/admit-frame-storage sl-12 10000000 2 500000) 2)

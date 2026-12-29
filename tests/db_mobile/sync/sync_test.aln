@@ -6,7 +6,8 @@
 ;;;    roots, keys, a slice and a push.
 ;;; 4. Passes paused after every round trip, and the manager's choice of the pass that it drops for a fifth peer.
 ;;; 5. Rows of 900 KB, items that are asked for again, rows held back by the clock, and a push whose answer was lost.
-;;; 6. The order of queries and pushes, child answers, rows outside a prefix, slices, and leaves that grow meanwhile.
+;;; 6. The order of queries and pushes, child answers, the subtrees of one request, rows outside a prefix, slices, and
+;;;    leaves that grow meanwhile.
 ;;; 7. Leaves of depth 16, and a write that arrives just before the final roots.
 ;;; 8. The last stamp of the clock, a flood of delete markers, and logs of more than 4,096 rows.
 ;;; 9. Merge stamps: only changed columns may block a merge, partial cell rows and whole-row ties join to their

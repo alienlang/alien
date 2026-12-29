@@ -410,6 +410,9 @@
             (ck "render-plain-idents" (quoted-as? (list "A" "Z" "a" "z" "_" "x0" "x9" "xA" "xZ" "x_") nil))
             (ck "render-quoted-idents"
                 (quoted-as? (list "@" "[" "`" "{" "0" "9" "x/" "x:" "x;" "x@" "x[" "x`" "x{" "x-") t))
+            ;; Reserved words need quotes in every case, and only as a whole.
+            (ck "render-reserved-idents" (and (quoted-as? (list "select" "SELECT" "Select" "table" "order") t)
+                                              (quoted-as? (list "selec" "selects" "select_" "xselect") nil)))
             (ck "render-reject-empty-ident" (match (sr/sql-quote-ident "") ((res/Err _) t) (_ nil))))
       nil)))
 
