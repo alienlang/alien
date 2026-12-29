@@ -487,6 +487,14 @@
       (progn (print "[PASS] format packer layout rules: invalid META writes refused, file size from lengths, overflow guards, 512-tensor multi-span O(N log N) pack") 0)
       (progn (print-err (cat "[FAIL] format packer layout rules: golden size " (cat (str golden) (cat ", huge " (str huge))))) 1))))
 
+;; Lib reference boundary pins: the largest legal META field value and the largest legal static region must be accepted.
+(def- check-libref-format-boundaries () -> i64 !io
+  (let* ((e-region (af/meta-error nil 1152921504606846975))
+         (e-value (af/meta-error (list (cons 36 4294967295)) 0)))
+    (if (and (null e-region) (null e-value))
+      (progn (print "[PASS] format packer boundary pins: META region 2^60-1 and field value 2^32-1 accepted") 0)
+      (progn (print-err (cat "[FAIL] format packer boundary pins: region 2^60-1 got '" (if (null e-region) "nil" e-region) (cat "', want nil; value 2^32-1 got '" (if (null e-value) "nil" e-value) "'"))) 1))))
+
 ;; Whether meta-error refuses the fields and region.
 (def- meta-refused ((fields (list (pair i64 i64))) (region i64)) -> bool
   (and (not (null (af/meta-error fields region))) (equal (af/meta-section fields region "") "")))
@@ -698,7 +706,7 @@
          (r (cond
               ((equal id "xxh") (xh/native dir (input-of "xxh-probe")))
               ((equal id "pure") (pool/add-counts (check-constants)
-                                                  (pool/add-counts (pool/add-counts (check-golden) (check-layout-rules))
+                                                  (pool/add-counts (pool/add-counts (check-golden) (pool/add-counts (check-layout-rules) (check-libref-format-boundaries)))
                                                                  (check-refusals (refusals) 0))))
               ((or (equal id "clang") (equal id "gcc")) (fx/run-native "format" id opts hosted fix want dir))
               ((equal id "ubsan") (fx/run-ubsan "format" hosted fix want dir))
