@@ -450,7 +450,7 @@
 
 ;; Build the C oracle (../c11/test_inc_frames_c.aln) in the script's own scratch directory and run it on every pair: it verifies
 ;; both binaries and compares committed AMBP frames from the same viewport trace.
-(def- run-vm-tests ((dir str) (pairs (list str)) (cc str)) -> i64 (!io !fs !exec)
+(def- run-vm-tests ((dir str) (pairs (list str)) (cc (list str))) -> i64 (!io !fs !exec)
   (let* ((bin (cat dir "/parity"))
          (htgt (ch/host-target))
          (objs (append
@@ -463,26 +463,28 @@
                                     "--file" "tests/touch/c11/test_inc_frames_c.aln" "--out-obj" (cat dir "/oracle.o")) ""))
          (_ (require (at oracle 2) (= (at oracle 0) 0)))
          (compile (sh/exec-cmd
-                    (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" (cat dir "/oracle.o")
-                              "tests/touch/touch_test_abi.c" "ext/touch/core/am_codec.c"
-                              "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-                              "ext/touch/core/am_vm.c" "-o" bin)
-                            objs) ""))
+                    (append cc (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" (cat dir "/oracle.o")
+                                      "tests/touch/touch_test_abi.c" "ext/touch/core/am_codec.c"
+                                      "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+                                      "ext/touch/core/am_vm.c" "-o" bin)
+                                    objs)) ""))
          (_ (require (at compile 2) (= (at compile 0) 0)))
          (run (sh/exec-cmd (cons bin pairs) "")))
     (require (at run 2) (= (at run 0) 0))
+    (require "C parity success marker"
+      (equal (at run 1) "[PASS] C verification and byte-identical incremental/cold AMBP frames\n"))
     (print (at run 1))
     0))
 
 ;; Optionally run C verifier + AMBP frame parity; pure compiler checks need no C toolchain.
-(def- vm-tests ((dir str) (pairs (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cc (sh/sys-which "cc")))
+(def- vm-tests ((dir str) (pairs (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (ch/cc-command)))
     (if (null cc)
       (progn (print "[SKIP] incremental C AMBC and AMBP parity: cc not found") 0)
       (run-vm-tests dir pairs cc))))
 
 ;; Run the scripted coverage with private scratch artifacts.
-(def- run-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (progn
     (test-split)
     (test-fallback)
@@ -502,6 +504,12 @@
                      (app-edits dir "examples/alienpic/alienpic.aln" "alienpic" 61
                        "35d28461c02a98fdeddb182aead937f469d7460cd42f59ed7c09edb78f800c95"
                        "(vec -1 256 0 0 256" "(vec -1 257 0 0 256" "\"Europa\""))))))
+      (require "C parity covers all 11 distinct incremental/cold names and paths"
+        (equal (s/sort-strings pairs)
+          (s/sort-strings (list (cat dir "/modules-body") (cat dir "/modules-multi")
+                               (cat dir "/counter-body") (cat dir "/counter-literal") (cat dir "/counter-multi")
+                               (cat dir "/pulse-body") (cat dir "/pulse-literal") (cat dir "/pulse-multi")
+                               (cat dir "/alienpic-body") (cat dir "/alienpic-literal") (cat dir "/alienpic-multi")))))
       (print "[PASS] Incremental compiler, AMDP wire, and scaling")
       (vm-tests dir pairs))))
 
