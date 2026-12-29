@@ -1,0 +1,123 @@
+;;; tests/web/slice_w_host_mods/text_revision.aln -- Text revision and lock checks for slice_w_host_test.aln.
+(module slice_w_host_mods.text_revision
+  (export run-text-lock-tests run-text-revision-tests)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import slice_w_host_mods.common :only (flat-recs filter-rec-kind val-of ro-of rev-of chk-text-revs el-of el-st tx-join))
+  (import slice_w_host_mods.text_unbind :only (tx-push tx-type-at tx-type tx-disp tx-compose))
+
+  ;; Build the Section 5C script: fields 5 (no TEXT_REV) and 6 (no text, no TEXT_REV) cover initial rev-0 writes.
+  (def- text-revision-cmds () -> (list str)
+    (let* ((tf (list (w/op-create 1 0) (w/op-create 4 6) (w/op-root 1) (w/op-insert 1 4 0) (w/op-bind 4 4 88)
+                     (w/op-frame 1 0 0 6400 12800) (w/op-frame 4 0 0 3200 640)))
+           (p-boot (w/ambp 1 1 1 (append tf (list (w/op-str 4 100 "h") (w/op-i32 4 13 1) (w/op-create 5 6)
+                                                  (w/op-insert 1 5 1) (w/op-str 5 100 "seed")
+                                                  (w/op-create 6 6) (w/op-insert 1 6 2)))))
+           (p-reset (w/ambp 1 2 7 (append tf (list (w/op-str 4 100 "fresh") (w/op-i32 4 13 1))))))
+      (tx-join
+        (list
+          (list (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-boot) "}") "{\"op\":\"h_snap\"}"
+                (tx-type "hello"))
+          (tx-push (w/ambp 0 1 2 (list (w/op-str 4 101 "hint") (w/op-frame 4 0 0 4000 640) (w/op-str 5 100 "seed2"))))
+          (tx-push (w/ambp 0 1 3 (list (w/op-str 4 100 "") (w/op-i32 4 13 3))))
+          (list (tx-type "a") (tx-type "ab") (tx-type "abc"))
+          (tx-push (w/ambp 0 1 4 (list (w/op-str 4 100 "stale") (w/op-i32 4 13 5))))
+          (tx-push (w/ambp 0 1 5 (list (w/op-str 4 100 "pushed") (w/op-i32 4 13 11))))
+          (tx-push (w/ambp 0 1 6 (list (w/op-str 4 100 "older") (w/op-i32 4 13 9))))
+          (list (tx-type "pushed!") "{\"op\":\"h_snap\"}")
+          (tx-push p-reset)
+          (list (tx-type "again") "{\"op\":\"h_snap\"}")))))
+
+  ;; Build the IME, unbound-lock and u32 revision script over bound fields 4 and 5.
+  (def- text-lock-cmds () -> (list str)
+    (let ((p-boot (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 4 6) (w/op-create 5 6) (w/op-root 1)
+                                      (w/op-insert 1 4 0) (w/op-insert 1 5 1) (w/op-bind 4 4 88) (w/op-bind 5 4 88)
+                                      (w/op-str 4 100 "h") (w/op-i32 4 13 1) (w/op-str 5 100 "h") (w/op-i32 5 13 1)))))
+      (tx-join
+        (list
+          (list (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-boot) "}") "{\"op\":\"h_snap\"}"
+                (tx-disp "compositionstart") (tx-type "nihon"))
+          (tx-push (w/ambp 0 1 2 (list (w/op-str 4 100 "server") (w/op-i32 4 13 3))))
+          (list (tx-disp "compositionend"))
+          (tx-push (w/ambp 0 1 3 (list (w/op-str 4 101 "hint"))))
+          (tx-push (w/ambp 0 1 4 (list (w/op-bind 5 4 0))))
+          (list (tx-type-at "5" "x") (tx-type-at "5" "xy") "{\"op\":\"h_snap\"}")
+          (tx-push (w/ambp 0 1 5 (list (w/op-str 5 100 "server") (w/op-i32 5 13 3))))
+          (tx-push (w/ambp 0 1 6 (list (w/op-bind 5 4 89))))
+          (list (tx-type-at "5" "server!") "{\"op\":\"h_snap\"}")
+          (tx-push (w/ambp 0 1 7 (list (w/op-str 4 100 "max") (w/op-i32 4 13 2147483647))))
+          (tx-push (w/ambp 0 1 8 (list (w/op-str 4 100 "wrap") (w/op-i32 4 13 -2147483647))))
+          (tx-push (w/ambp 0 1 9 (list (w/op-str 4 100 "old") (w/op-i32 4 13 2147483647))))))))
+
+  ;; Assert TEXT_CHANGE record r carries target, handler, rev and text.
+  (def- chk-text-ev ((r any) (target i64) (handler i64) (rev i64) (text str)) -> bool
+    (progn
+      (w/chk-eq-i (j/jget-int r "target" -1) target (cat text ".target"))
+      (w/chk-eq-i (j/jget-int r "handler" -1) handler (cat text ".handler"))
+      (w/chk-eq-i (j/jget-int r "arg1" -1) rev (cat text ".arg1"))
+      (w/chk-eq-s (j/jget-str r "str" "") text (cat text ".str"))))
+
+  ;; Run Section 5C part 2 (IME composition, unbound read-only lock, unsigned u32 revisions) and return pass count.
+  (def run-text-lock-tests ((node-bin str)) -> i64 !exec
+    (let* ((r (w/run-shim node-bin (text-lock-cmds)))
+           (s0 (at r 1)) (s1 (at r 6)) (s2 (at r 10)) (s3 (at r 13)) (s4 (at r 16)) (s5 (at r 19))
+           (s6 (at r 22)) (s7 (at r 24)) (s8 (at r 27)) (s9 (at r 30)) (s10 (at r 33))
+           (evs (filter-rec-kind (flat-recs (j/jget-vec s10 "batches" (vec)) 1 (vec)) 4 0 (vec))))
+      (w/t-sum
+        (list
+          (progn
+            (w/chk (not (ro-of s0 "4" t)) "bound field is editable")
+            (w/chk-eq-s (val-of s1 "4") "nihon" "push during composition does not clobber")
+            (w/chk-eq-i (rev-of s1 "4") 3 "push during composition still advances the revision") 1)
+          (progn
+            (w/chk-eq-s (val-of s2 "4") "nihon" "composed text survives an unrelated patch")
+            (w/chk-eq-i (rev-of s2 "4") 4 "composed text is newer than the deferred push") 1)
+          (progn
+            (w/chk (ro-of s3 "5" nil) "unbound field is read-only")
+            (w/chk-eq-s (val-of s4 "5") "xy" "bypass edits reach the fake DOM")
+            (w/chk (ro-of s4 "5" nil) "unbound field stays read-only")
+            (w/chk-eq-i (rev-of s4 "5") 1 "unbound input never advances the revision") 1)
+          (progn (w/chk-eq-s (val-of s5 "5") "server" "push after unbound edits applies") 1)
+          (progn
+            (w/chk (not (ro-of s6 "5" t)) "rebound field is editable again")
+            (w/chk-eq-s (val-of s7 "5") "server!" "rebound field accepts typing")
+            (w/chk-eq-i (len evs) 2 "only bound input emits TEXT_CHANGE")
+            (chk-text-ev (at evs 0) 4 88 4 "nihon")
+            (chk-text-ev (at evs 1) 5 89 4 "server!") 1)
+          (progn
+            (w/chk-eq-s (val-of s8 "4") "max" "rev 0x7fffffff applies")
+            (w/chk-eq-s (val-of s9 "4") "wrap" "rev 0x80000001 is newer as unsigned u32")
+            (w/chk-eq-s (val-of s10 "4") "wrap" "rev 0x7fffffff is now stale") 1))
+        0)))
+
+  ;; Run Section 5C (TEXT_FIELD applies pushed text only at a strictly newer revision) and return pass count.
+  (def run-text-revision-tests ((node-bin str)) -> i64 !exec
+    (let* ((r (w/run-shim node-bin (text-revision-cmds)))
+           (s0 (at r 1)) (s1 (at r 5)) (s2 (at r 8)) (s3 (at r 14)) (s4 (at r 17)) (s5 (at r 20))
+           (s6 (at r 22)) (s7 (at r 25)) (s8 (at r 27))
+           (recs (lambda ((s any)) -> (vec any)
+                   (filter-rec-kind (flat-recs (j/jget-vec s "batches" (vec)) 1 (vec)) 4 0 (vec))))
+           (typed (list (cons 2 "hello") (cons 4 "a") (cons 6 "ab") (cons 8 "abc") (cons 12 "pushed!"))))
+      (w/t-sum
+        (list
+          (progn
+            (w/chk-eq-s (val-of s0 "4") "h" "first pushed text (rev 1) applied")
+            (w/chk-eq-s (val-of s0 "5") "seed" "initial text without TEXT_REV applied")
+            (w/chk-eq-s (val-of s0 "6") "" "initial empty field written")
+            (w/chk (ro-of s0 "6" nil) "field mounted without TEXT_CHANGE is read-only") 1)
+          (progn
+            (w/chk-eq-s (j/jget-str (el-st s1 "4") "width" "") "250px" "unrelated patch applied")
+            (w/chk-eq-s (val-of s1 "4") "hello" "typed text survives placeholder/width patch")
+            (w/chk-eq-s (val-of s1 "5") "seed" "rev 0 is not newer than applied rev 0") 1)
+          (progn (w/chk-eq-s (val-of s2 "4") "" "newer rev 3 replaces typed text") 1)
+          (progn (w/chk-eq-s (val-of s3 "4") "abc" "rev older than last keystroke ignored") 1)
+          (progn
+            (w/chk-eq-s (val-of s4 "4") "pushed" "newer rev 11 applied after a stale one")
+            (w/chk-eq-s (val-of s5 "4") "pushed" "rev older than last applied push ignored") 1)
+          (progn (chk-text-revs (funcall recs s6) typed 0) 1)
+          (progn
+            (w/chk-eq-s (val-of s7 "4") "fresh" "recreated field starts with no revision: rev 1 applies")
+            (chk-text-revs (funcall recs s8) (append typed (list (cons 2 "again"))) 0) 1))
+        0)))
+
+)

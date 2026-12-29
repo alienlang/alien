@@ -1,0 +1,117 @@
+;;; tests/web/slice_w_host_mods/text_unbind.aln -- Text unbind and accepted-text checks for slice_w_host_test.aln.
+(module slice_w_host_mods.text_unbind
+  (export tx-push tx-type-at tx-type tx-disp tx-compose run-text-unbind-tests run-text-accepted-tests)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import slice_w_host_mods.common :only (flat-recs filter-rec-kind val-of ro-of el-of tx-join))
+
+  ;; Deliver one patch on the next core turn, then snapshot (three shim commands).
+  (def tx-push ((patch str)) -> (list str)
+    (list (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode patch) "}]}")
+          "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}"
+          "{\"op\":\"h_snap\"}"))
+
+  ;; Type val into field id through its real input listener (set_el bypasses readOnly, like a hostile edit).
+  (def tx-type-at ((id str) (val str)) -> str
+    (cat "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_el\",\"id\":" id ",\"val\":\"" val
+         "\"},{\"k\":\"disp\",\"id\":" id ",\"t\":\"input\"},{\"k\":\"tick\"}]}"))
+
+  ;; Type val into field 4.
+  (def tx-type ((val str)) -> str (tx-type-at "4" val))
+
+  ;; Dispatch DOM event t on field 4 and run one host tick.
+  (def tx-disp ((t-name str)) -> str
+    (cat "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":4,\"t\":\"" t-name "\"},{\"k\":\"tick\"}]}"))
+
+  ;; Start composing on bound field 4, apply two patches, end composition, then patch only the placeholder.
+  (def- text-unbind-cmds ((ops-a (list any)) (ops-b (list any))) -> (list str)
+    (let ((p-boot (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 4 6) (w/op-root 1) (w/op-insert 1 4 0)
+                                      (w/op-bind 4 4 88) (w/op-str 4 100 "h") (w/op-i32 4 13 1)))))
+      (tx-join
+        (list
+          (list (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-boot) "}")
+                (tx-disp "compositionstart") (tx-type "nihon"))
+          (tx-push (w/ambp 0 1 2 ops-a))
+          (tx-push (w/ambp 0 1 3 ops-b))
+          (list (tx-disp "compositionend"))
+          (tx-push (w/ambp 0 1 4 (list (w/op-str 4 101 "hint"))))))))
+
+  ;; Assert unbinding mid-composition restores the pushed text; mid is the value after the first patch.
+  (def- chk-text-unbind ((node-bin str) (label str) (ops-a (list any)) (ops-b (list any)) (mid str)) -> i64 !exec
+    (let* ((r (w/run-shim node-bin (text-unbind-cmds ops-a ops-b)))
+           (s1 (at r 5)) (s2 (at r 8)) (s3 (at r 12))
+           (evs (filter-rec-kind (flat-recs (j/jget-vec s3 "batches" (vec)) 1 (vec)) 4 0 (vec))))
+      (progn
+        (w/chk-eq-s (val-of s1 "4") mid (cat label ": value after first patch"))
+        (w/chk-eq-s (val-of s2 "4") "server" (cat label ": value restored synchronously"))
+        (w/chk (ro-of s2 "4" nil) (cat label ": field is read-only"))
+        (w/chk-eq-s (val-of s3 "4") "server" (cat label ": value survives compositionend and a later patch"))
+        (w/chk (ro-of s3 "4" nil) (cat label ": field stays read-only"))
+        (w/chk-eq-i (len evs) 0 (cat label ": no TEXT_CHANGE"))
+        1)))
+
+  ;; Run Section 5C part 3 (unbind with, after and before a pushed revision during IME) and return pass count.
+  (def run-text-unbind-tests ((node-bin str)) -> i64 !exec
+    (let ((unbind (w/op-bind 4 4 0))
+          (server (w/op-str 4 100 "server"))
+          (rev3 (w/op-i32 4 13 3))
+          (other (w/op-str 4 101 "x")))
+      (w/t-sum
+        (list
+          (chk-text-unbind node-bin "unbind with push" (list unbind server rev3) (list other) "server")
+          (chk-text-unbind node-bin "push then unbind" (list server rev3) (list unbind) "nihon")
+          (chk-text-unbind node-bin "unbind then push" (list unbind) (list server rev3) "h"))
+        0)))
+
+  ;; Dispatch compositionstart on field id and type val, which leaves it mid-composition.
+  (def tx-compose ((id str) (val str)) -> (list str)
+    (list (cat "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":" id ",\"t\":\"compositionstart\"}]}")
+          (tx-type-at id val)))
+
+  ;; Build the accepted-text unbind script: 4 accepted, 5 accepted then composing, 6 newer+stale push, 7 composing retype.
+  (def- text-accepted-cmds () -> (list str)
+    (let ((p-boot (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 4 6) (w/op-create 5 6) (w/op-create 6 6)
+                                      (w/op-create 7 6) (w/op-root 1) (w/op-insert 1 4 0) (w/op-insert 1 5 1)
+                                      (w/op-insert 1 6 2) (w/op-insert 1 7 3) (w/op-bind 4 4 88) (w/op-bind 5 4 88)
+                                      (w/op-bind 6 4 88) (w/op-bind 7 4 88) (w/op-str 4 100 "h") (w/op-i32 4 13 1)
+                                      (w/op-str 5 100 "h") (w/op-i32 5 13 1) (w/op-str 6 100 "h") (w/op-i32 6 13 1)
+                                      (w/op-str 7 100 "h") (w/op-i32 7 13 1)))))
+      (tx-join
+        (list
+          (list (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-boot) "}")
+                (tx-type "hello") (tx-type-at "5" "hello"))
+          (tx-compose "5" "hello\\u65e5")
+          (tx-compose "7" "nihon")
+          (list "{\"op\":\"h_snap\"}")
+          (tx-push (w/ambp 0 1 2 (list (w/op-str 6 100 "new") (w/op-i32 6 13 11))))
+          (tx-push (w/ambp 0 1 3 (list (w/op-str 6 100 "stale") (w/op-i32 6 13 9))))
+          (tx-push (w/ambp 0 1 4 (list (w/op-bind 4 4 0) (w/op-bind 5 4 0) (w/op-bind 6 4 0) (w/op-bind 7 4 0)
+                                       (w/op-i32 7 30 4))))
+          (tx-push (w/ambp 0 1 5 (list (w/op-bind 4 4 89))))))))
+
+  ;; Run Section 5C part 4 (unbind keeps the last accepted text, not the older pushed prop) and return pass count.
+  (def run-text-accepted-tests ((node-bin str)) -> i64 !exec
+    (let* ((r (w/run-shim node-bin (text-accepted-cmds)))
+           (s0 (at r 7)) (s1 (at r 13)) (s2 (at r 16)) (s3 (at r 19))
+           (evs (filter-rec-kind (flat-recs (j/jget-vec s3 "batches" (vec)) 1 (vec)) 4 0 (vec))))
+      (w/t-sum
+        (list
+          (progn
+            (w/chk-eq-s (val-of s2 "4") "hello" "accepted text survives unbind without an echo")
+            (w/chk-eq-s (val-of s3 "4") "hello" "accepted text survives rebind")
+            (w/chk (not (ro-of s3 "4" t)) "rebound field is editable") 1)
+          (progn
+            (w/chk (not (equal (val-of s0 "5") "hello")) "composition is pending before unbind")
+            (w/chk-eq-i (j/jget-int (el-of s0 "5") "ime" -1) 1 "composing flag set")
+            (w/chk-eq-s (val-of s2 "5") "hello" "unbind mid-composition restores accepted text")
+            (w/chk-eq-i (j/jget-int (el-of s2 "5") "ime" -1) 0 "unbind clears composing flag") 1)
+          (progn
+            (w/chk-eq-s (val-of s1 "6") "new" "stale push ignored")
+            (w/chk-eq-s (val-of s2 "6") "new" "unbind never restores the ignored stale push") 1)
+          (progn
+            (w/chk-eq-s (j/jget-str (el-of s2 "7") "type" "") "password" "content type changed")
+            (w/chk-eq-s (val-of s2 "7") "h" "unbind with a type change restores accepted text")
+            (w/chk-eq-i (len evs) 2 "composed text never emits") 1))
+        0)))
+
+)

@@ -1,0 +1,101 @@
+;;; tests/web/slice_w_host_mods/native.aln -- Native widget and service checks for slice_w_host_test.aln.
+(module slice_w_host_mods.native
+  (export run-native-tests)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import web_test_helpers :as h)
+  (import slice_w_host_mods.common :only (flat-recs filter-rec-kind chk-all-am-invalid el-of repeat-str))
+
+  ;; Run Section 6 (all 7 native widget, registry, 9 Phase 1 AmInvalid rejections, services, proto-pollution tests).
+  (def run-native-tests ((node-bin str)) -> i64 !exec
+    (let* ((nt1 (w/native-tree 1 "{\"id\":1}" nil))
+           (p-reb (w/ambp 0 1 2 (list (w/op-bind 2 18 34))))
+           (p-cfg (w/ambp 0 1 3 (list (w/op-str 2 109 ""))))
+           (p-badcfg (w/ambp 0 1 2 (list (w/op-str 2 109 "bad"))))
+           (neg1 (w/ambp 0 1 2 (list (w/op-str 2 108 "other.kind"))))
+           (neg2 (w/ambp 0 1 2 (list (w/op-create 9 0) (w/op-insert 2 9 0))))
+           (neg3 (w/ambp 0 1 2 (list (w/op-unset 2 108))))
+           (neg4 (w/ambp 0 1 2 (list (w/op-str 2 109 (repeat-str "x" 8193 "")))))
+           (neg5 (w/ambp 0 1 2 (list (w/op-str 2 109 (cat "a" (w/bytes-of (list 0)))))))
+           (neg6 (w/ambp 0 1 2 (list (w/op-bind 1 18 1))))
+           (neg7 (w/ambp 0 1 2 (list (w/op-str 1 108 "a.b"))))
+           (neg8 (w/ambp 1 1 2 (list (w/op-create 5 9) (w/op-create 6 12) (w/op-str 6 108 "a.b") (w/op-root 5) (w/op-insert 5 6 0))))
+           (neg9 (w/ambp 1 1 2 (list (w/op-create 5 12) (w/op-root 5))))
+           (r (w/run-shim node-bin
+                (list
+                  "{\"op\":\"misc\",\"kind\":\"nat_reg\"}"
+                  ;; create -> updateConfig -> setFrame + NATIVE_EVENT + rebind + config update
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"reg\":{},\"tree\":" (j/encode nt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"rc\":0},{\"patch\":" (j/encode p-reb) "},{\"patch\":" (j/encode p-cfg) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"nat_emit\",\"code\":7,\"a1\":3,\"a2\":-4,\"str\":\"{\\\"bookmarked\\\":true}\"},{\"k\":\"tick\"},{\"k\":\"nat_emit\",\"code\":2147483648,\"a1\":0,\"a2\":0,\"str\":\"\"},{\"k\":\"nat_emit\",\"code\":1,\"a1\":0,\"a2\":0,\"str\":\"a\\u0000b\"},{\"k\":\"nat_emit\",\"code\":1,\"a1\":0,\"a2\":0,\"str\":\"\"},{\"k\":\"guard_turn\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; factory create throw -> inert placeholder
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"reg\":{\"failCreate\":true},\"tree\":" (j/encode nt1) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"nat_emit\",\"code\":1,\"a1\":0,\"a2\":0,\"str\":\"\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; retained updateConfig throw -> destroy + placeholder; unregistered kind -> placeholder
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"reg\":{\"failCfg\":\"bad\"},\"tree\":" (j/encode nt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-badcfg) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"nat_emit\",\"code\":1,\"a1\":0,\"a2\":0,\"str\":\"\"}]}" "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode nt1) "}") "{\"op\":\"h_snap\"}"
+                  ;; All 9 Phase 1 native AmInvalid rejections via binary decodeAmbp + R.prepare
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode nt1) "}")
+                  (cat "{\"op\":\"h_act\",\"acts\":["
+                       "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg1) "},"
+                       "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg2) "},"
+                       "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg3) "},"
+                       "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg4) "},"
+                       "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg5) "},"
+                       "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg6) "},"
+                       "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg7) "},"
+                       "{\"k\":\"prep_ambp_bin\",\"empty\":true,\"hex\":" (j/encode neg8) "},"
+                       "{\"k\":\"prep_ambp_bin\",\"empty\":true,\"hex\":" (j/encode neg9) "}]}")))))
+      (let ((nr (at r 0)) (r-n1 (at r 3)) (s-n1 (at r 4)) (r-fc (at r 6)) (s-fc (at r 7))
+            (r-uc (at r 10)) (s-uc (at r 11)) (s-ur (at r 13)) (r-p1 (j/jget-vec (at r 15) "rets" (vec))))
+        (let ((anc (j/jget-map nr "anc" (map))) (nul (j/jget-vec nr "nul" (vec))))
+          (w/t-sum
+            (list
+              (progn
+                (w/chk (and (j/jget-bool nr "hasA" nil) (not (j/jget-bool nr "hasB" t)) (not (j/jget-bool nr "hasUnreg" t))) "registry isolation")
+                (h/chk-all-bool (j/jget-vec nr "badThrows" (vec)) t 0 "bad registry view names throw")
+                (w/chk (and (j/jget-bool nr "effFrozen" nil) (not (j/jget-bool nr "effActSens" t))) "effect frozen + activationSensitive=false") 1)
+              (progn
+                (h/chk-ivec (j/jget-vec nr "errMap" (vec)) (list -30 -31 -26 -26 -31 -25 -26 0 -26 -25 -31 -31) 0 "standard services error map")
+                (w/chk (and (equal (j/jget-str anc "href" "") "https://example.com/@zorp") (equal (j/jget-str anc "tgt" "") "_blank")
+                            (equal (j/jget-str anc "rel" "") "noopener noreferrer") (j/jget-bool anc "det" nil)) "open_url anchor attrs") 1)
+              (progn
+                (h/chk-all-null (j/jget-vec nr "protoVals" (vec)) 0 "prototype pollution keys rejected")
+                (w/chk-eq-i (j/jget-int nr "protoDisp" 0) -26 "dispatchNative rejects constructor proto key")
+                (w/chk-eq-i (j/jget-int nr "protoShared" -1) 0 "dispatchNative proto reject has no share side effect")
+                (w/chk-eq-s (j/jget-str (j/jget-map nr "okVal" (map)) "text" "") "ok" "valid native.share body admitted")
+                (h/chk-all-null nul 0 "NUL bytes rejected in flat JSON") 1)
+              (let* ((nl1 (j/jget-vec s-n1 "natLog" (vec)))
+                     (evs18 (filter-rec-kind (flat-recs (j/jget-vec s-n1 "batches" (vec)) 0 (vec)) 18 0 (vec)))
+                     (ev0 (at evs18 0)))
+                (w/chk (and (equal (str (at nl1 0)) "create:alienpic.world_card")
+                            (equal (str (at nl1 1)) "cfg:{\"id\":1}")
+                            (equal (str (at nl1 2)) "frame:200x100")
+                            (h/jvec-has nl1 "cfg:" 0)) "native lifecycle log order + cfg: update")
+                (w/chk (and (eq (at (j/jget-vec r-n1 "rets" (vec)) 0) (j/json-true))
+                            (eq (at (j/jget-vec r-n1 "rets" (vec)) 1) (j/json-false))
+                            (eq (at (j/jget-vec r-n1 "rets" (vec)) 2) (j/json-false))
+                            (fx= (len evs18) 1) (fx= (j/jget-int ev0 "target" 0) 2) (fx= (j/jget-int ev0 "handler" 0) 33)
+                            (fx= (j/jget-int ev0 "arg0" 0) 7) (fx= (j/jget-int ev0 "arg1" 0) 3) (fx= (j/jget-int ev0 "arg2" 0) -4)
+                            (fx= (j/jget-int ev0 "arg3" 0) 1) (fx= (j/jget-int ev0 "arg4" -1) 0)
+                            (equal (j/jget-str ev0 "str" "") "{\"bookmarked\":true}")) "exact NATIVE_EVENT + bind_gen") 1)
+              (let ((fc2 (j/jget-map (j/jget-map s-fc "els" (map)) "2" (map))))
+                (w/chk (and (eq (at (j/jget-vec r-fc "rets" (vec)) 0) (j/json-false))
+                            (fx= (j/jget-int fc2 "kids" -1) 0) (fx= (j/jget-int fc2 "natMount" 0) -1)
+                            (j/jget-bool fc2 "natAborted" nil) (equal (j/jget-str s-fc "state" "") "READY"))
+                       "create throw inert placeholder + aborted scope") 1)
+              (let ((uc2 (el-of s-uc "2")))
+                (w/chk (and (h/jvec-has (j/jget-vec s-uc "natLog" (vec)) "destroy" 0)
+                            (eq (at (j/jget-vec r-uc "rets" (vec)) 0) (j/json-false))
+                            (fx= (j/jget-int uc2 "natMount" 0) -1) (fx= (j/jget-int uc2 "kids" -1) 0)
+                            (equal (j/jget-str s-uc "state" "") "READY")
+                            (fx= (j/jget-int (j/jget-map (j/jget-map s-ur "els" (map)) "2" (map)) "kids" -1) 0))
+                       "updateConfig throw destroy + unregistered placeholder") 1)
+              (progn
+                (w/chk-eq-i (len r-p1) 9 "all 9 Phase 1 native negatives executed")
+                (chk-all-am-invalid r-p1 0 "Phase 1 native AmInvalid") 1))
+            0)))))
+
+)

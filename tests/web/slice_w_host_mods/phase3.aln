@@ -1,0 +1,99 @@
+;;; tests/web/slice_w_host_mods/phase3.aln -- Phase 3 ledger and cancel-handoff checks for slice_w_host_test.aln.
+(module slice_w_host_mods.phase3
+  (export run-phase3-tests)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import slice_w_host_mods.common :only (flat-recs filter-rec-kind count-rec-kind chk-ledger-eq chk-batch-seq))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Sections 4-6: Phase 3 ledger, gestures/permits, native widgets/services (23 tests)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Run Section 4 (all 8 Phase 3 / gesture ledger / cancel handoff tests) and return dynamic pass count.
+  (def run-phase3-tests ((node-bin str)) -> i64 !exec
+    (let* ((pt1 (w/pinch-tree 1 50))
+           (pt2 (w/pinch-tree 2 60))
+           (pt2b (w/pinch-tree 2 70))
+           (pt3 (w/pinch-tree 3 50))
+           (p-boom (w/ambp 0 1 2 (list (w/op-str 3 100 "boom"))))
+           (p-ub (w/ambp 0 1 2 (list (w/op-bind 2 16 0) (w/op-str 3 100 "z"))))
+           (p-ub1 (w/ambp 0 1 2 (list (w/op-bind 2 16 0))))
+           (r (w/run-shim node-bin
+                (list
+                  ;; 1. Phase 3 throw before clearing recognizer
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"failApplyAt\":1,\"responses\":[{\"patch\":" (j/encode p-boom) "}],\"recovery\":[{\"patch\":" (j/encode pt2) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 2. Phase 3 throw after clearing recognizer
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"failApplyAfter\":2,\"responses\":[{\"patch\":" (j/encode p-ub) "}],\"recovery\":[{\"patch\":" (j/encode pt2b) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":16,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 3. cancel-enqueue failure is failure-atomic
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"failCancelQ\":true,\"responses\":[{\"patch\":" (j/encode (w/pinch-tree 2 50)) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_cfg\",\"restoreCancelQ\":true,\"responses\":[{\"patch\":" (j/encode pt3) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 4. clean FULL_RESET drains cancels before queued fresh input
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"pushQueue\":{\"kind\":8,\"arg1\":2},\"patch\":" (j/encode (w/pinch-tree 2 80)) "},{\"rc\":0},{\"rc\":0}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":16,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8,\"arg1\":1}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 5. FULL_RESET from flushed rAF turn drains cancels before direct event
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/pinch-tree 2 50)) "},{\"rc\":0},{\"rc\":0}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"cont\",\"ev\":{\"kind\":15,\"target\":2,\"handler\":50,\"arg0\":300,\"arg3\":1,\"arg4\":1}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 6. two consecutive FULL_RESETs emit 1 cancel
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/pinch-tree 2 50)) "},{\"rc\":0},{\"patch\":" (j/encode pt3) "},{\"rc\":0}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 7. ordinary patch retains surviving recognizers + standalone rAF FULL_RESET drains cancels
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-ub1) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"gest\",\"id\":2,\"gk\":16,\"on\":true},{\"k\":\"gest\",\"id\":3,\"gk\":16,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/pinch-tree 2 50)) "},{\"rc\":0}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"cont\",\"ev\":{\"kind\":15,\"target\":2,\"handler\":50,\"arg0\":300,\"arg3\":1,\"arg4\":1}},{\"k\":\"raf\"}]}" "{\"op\":\"h_snap\"}")))
+           (s1 (at r 3))
+           (s2 (at r 7))
+           (s3a (at r 11))
+           (s3b (at r 14))
+           (s4 (at r 18))
+           (s5 (at r 22))
+           (s6 (at r 26))
+           (s7 (at r 30))
+           (s8 (at r 34)))
+      (w/t-sum
+        (list
+          (let* ((cs1 (filter-rec-kind (flat-recs (j/jget-vec s1 "batches" (vec)) 1 (vec)) 15 0 (vec)))
+                 (c0 (at cs1 0)))
+            (w/chk (and (equal (j/jget-str s1 "state" "") "READY") (fx= (j/jget-int s1 "recoveries" 0) 1)
+                        (fx= (len (j/jget-vec s1 "aborts" (vec))) 0) (fx= (len cs1) 1)
+                        (fx= (j/jget-int c0 "arg0" -1) 256) (fx= (j/jget-int c0 "arg1" -1) 0) (fx= (j/jget-int c0 "arg2" -1) 0)
+                        (fx= (j/jget-int c0 "arg3" -1) 2) (fx= (j/jget-int c0 "arg4" -1) 3)
+                        (fx= (j/jget-int c0 "aux" -1) 0) (fx= (j/jget-int c0 "handler" -1) 60)
+                        (fx= (len (j/jget-vec s1 "preReset" (vec))) 0) (fx= (len (j/jget-vec s1 "ledger" (vec))) 0))
+                   "p3 throw before clear exact cancel + state + ledgers") 1)
+          (let* ((cs2 (filter-rec-kind (flat-recs (j/jget-vec s2 "batches" (vec)) 1 (vec)) 16 0 (vec)))
+                 (c0 (at cs2 0)))
+            (w/chk (and (fx= (len cs2) 1) (fx= (j/jget-int c0 "arg0" -1) 0) (fx= (j/jget-int c0 "arg4" -1) 3)
+                        (fx= (j/jget-int c0 "handler" -1) 71) (fx= (j/jget-int c0 "arg3" -1) 2))
+                   "p3 throw after clear exact PAN cancel") 1)
+          (let* ((cs3 (filter-rec-kind (flat-recs (j/jget-vec s3b "batches" (vec)) 1 (vec)) 15 0 (vec)))
+                 (c0 (at cs3 0)))
+            (chk-ledger-eq (j/jget-vec s3a "preReset" (vec)) (list (cons 2 15)) 0 "cancel failure-atomic preReset")
+            (w/chk (and (fx= (len cs3) 1) (fx= (j/jget-int c0 "arg3" -1) 3)
+                        (fx= (len (j/jget-vec s3b "preReset" (vec))) 0)) "cancel failure-atomic delivered") 1)
+          (progn
+            (chk-batch-seq (j/jget-vec s4 "batches" (vec)) 1 0 (list "8:1" "16:3" "8:2") "clean FULL_RESET drain order") 1)
+          (progn
+            (chk-batch-seq (j/jget-vec s5 "batches" (vec)) 1 1 (list "15:1" "15:3") "flushed rAF FULL_RESET cancel order") 1)
+          (progn (w/chk (fx= (count-rec-kind (flat-recs (j/jget-vec s6 "batches" (vec)) 1 (vec)) 15 0 0) 1) "two FULL_RESETs -> 1 cancel") 1)
+          (progn
+            (chk-ledger-eq (j/jget-vec s7 "ledger" (vec)) (list (cons 2 15)) 0 "ordinary patch surviving ledger")
+            (w/chk (j/jget-bool s7 "ledgerFrozen" nil) "ordinary patch ledger frozen") 1)
+          (progn
+            (chk-batch-seq (j/jget-vec s8 "batches" (vec)) 1 1 (list "15:1" "15:3") "standalone rAF FULL_RESET drain order")
+            (w/chk-eq-i (j/jget-int s8 "cancelQLen" -1) 0 "standalone rAF cancelQ empty") 1))
+        0)))
+
+)

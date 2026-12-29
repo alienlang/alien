@@ -1,0 +1,181 @@
+;;; tests/web/slice_w_host_mods/scroll_polish.aln -- Scroll and gesture polish checks for slice_w_host_test.aln.
+(module slice_w_host_mods.scroll_polish
+  (export run-scroll-polish-a run-scroll-polish-b)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import web_test_helpers :as h)
+  (import slice_w_host_mods.common :only (flat-recs filter-rec-kind el-of el-st))
+
+  ;; Run scroll/gesture polish Part A (iOS momentum, syncKids, onScroll/2nd-finger, nested TAP, 650ms/8px/Enter, DOUBLE_TAP-only).
+  (def run-scroll-polish-a ((node-bin str)) -> bool !exec
+    (let* ((pol-tree (w/ambp 1 1 1 (list (w/op-create 1 9) (w/op-create 2 0) (w/op-create 3 0) (w/op-create 4 7)
+                                         (w/op-root 1) (w/op-insert 1 2 0) (w/op-insert 1 3 1) (w/op-insert 2 4 0)
+                                         (w/op-frame 1 0 0 6400 12800) (w/op-frame 2 0 0 6400 3200) (w/op-frame 3 0 3200 6400 3200)
+                                         (w/op-frame 4 0 0 1600 1600) (w/op-bind 2 16 81) (w/op-bind 2 2 82) (w/op-bind 4 2 83)
+                                         (w/op-list 1 9 100 0 3 3200 0 0 0))))
+           (pol-slide (w/ambp 0 1 2 (list (w/op-remove 1 2) (w/op-remove 2 4) (w/op-destroy 4) (w/op-destroy 2)
+                                          (w/op-create 5 0) (w/op-insert 1 5 1) (w/op-frame 5 0 6400 6400 3200)
+                                          (w/op-list 1 9 100 1 4 3200 3200 0 0))))
+           (nest-tree (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 2 0) (w/op-create 3 0) (w/op-root 1)
+                                          (w/op-insert 1 2 0) (w/op-insert 2 3 0) (w/op-bind 2 2 10) (w/op-bind 3 2 11)
+                                          (w/op-frame 1 0 0 6400 6400) (w/op-frame 2 0 0 6400 6400) (w/op-frame 3 0 0 3200 3200))))
+           (dt-tree (w/base-tree 1 (list (w/op-bind 2 17 50) (w/op-bind 3 17 51) (w/op-bind 3 2 52))))
+           (r (w/run-shim node-bin
+                (list
+                  ;; 1 & 2 & 6b: iOS momentum, async decode, inList pan-y, syncKids, onScroll vel=0, touch/fling/jump, 2nd finger
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pol-tree) "}") "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode pol-slide) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"set_el\",\"id\":1,\"clientH\":800},{\"k\":\"disp\",\"id\":1,\"t\":\"touchstart\"},{\"k\":\"set_el\",\"id\":1,\"scrollTop\":400},{\"k\":\"disp\",\"id\":1,\"t\":\"scroll\"},{\"k\":\"raf\"},{\"k\":\"tick\"},{\"k\":\"set_scroll\",\"id\":1,\"y\":0,\"jump\":0}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":1,\"t\":\"touchend\"},{\"k\":\"set_scroll\",\"id\":1,\"y\":0,\"jump\":0}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_scroll\",\"id\":1,\"y\":1600,\"jump\":1},{\"k\":\"disp\",\"id\":1,\"t\":\"touchstart\",\"ev\":{\"touches\":[{},{}]}},{\"k\":\"disp\",\"id\":1,\"t\":\"touchend\",\"ev\":{\"touches\":[{}]}},{\"k\":\"adv\",\"ms\":700},{\"k\":\"set_scroll\",\"id\":1,\"y\":0,\"jump\":0}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":1,\"t\":\"touchend\",\"ev\":{\"touches\":[]}},{\"k\":\"adv\",\"ms\":651},{\"k\":\"set_scroll\",\"id\":1,\"y\":0,\"jump\":0}]}" "{\"op\":\"h_snap\"}"
+                  ;; 3 & 6d(1): nested TAP dedup + 650ms/48px ghost dedup + 9px drag + keyboard Enter at (0,0)
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode nest-tree) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"save\":true,\"stopProp\":true,\"ev\":{\"isTrusted\":true,\"detail\":1,\"clientX\":20,\"clientY\":20}},{\"k\":\"disp\",\"id\":2,\"t\":\"click\",\"reuse\":true}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":11,\"isPrimary\":true,\"clientX\":100,\"clientY\":120}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":11,\"isPrimary\":true,\"clientX\":102,\"clientY\":121}},{\"k\":\"adv\",\"ms\":550},{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true,\"detail\":0,\"clientX\":130,\"clientY\":125}}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":12,\"isPrimary\":true,\"clientX\":100,\"clientY\":100}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointermove\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":12,\"clientX\":100,\"clientY\":109}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":12,\"clientX\":100,\"clientY\":109}}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":41,\"isPrimary\":true,\"clientX\":10,\"clientY\":10}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":41,\"isPrimary\":true,\"clientX\":10,\"clientY\":10}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true,\"detail\":0,\"clientX\":0,\"clientY\":0}}]}" "{\"op\":\"h_snap\"}"
+                  ;; 4: DOUBLE_TAP-only no spurious TAP + TAP+DOUBLE_TAP survives same-epoch commit
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode dt-tree) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-i32 2 8 200)))) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"click\",\"ev\":{\"clientX\":15,\"clientY\":15}},{\"k\":\"adv\",\"ms\":350},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"clientX\":15,\"clientY\":15}},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"adv\",\"ms\":300},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}")))
+           (p0 (at r 1))
+           (p1 (at r 4))
+           (p2 (at r 6))
+           (p3 (at r 8))
+           (p4 (at r 10))
+           (rn1 (at r 12))
+           (n1 (at r 13))
+           (n2 (at r 15))
+           (n3 (at r 17))
+           (n4 (at r 19))
+           (d1 (at r 23))
+           (d2 (at r 25))
+           (e10 (j/jget-map (j/jget-map p0 "els" (map)) "1" (map)))
+           (e20 (j/jget-map (j/jget-map p0 "els" (map)) "2" (map)))
+           (e40 (j/jget-map (j/jget-map p0 "els" (map)) "4" (map)))
+           (e11 (j/jget-map (j/jget-map p1 "els" (map)) "1" (map)))
+           (e31 (j/jget-map (j/jget-map p1 "els" (map)) "3" (map)))
+           (p1bs (j/jget-vec p1 "batches" (vec)))
+           (sev (at (j/jget-vec (at p1bs (fx- (len p1bs) 1)) "recs" (vec)) 0))
+           (n1bs (j/jget-vec n1 "batches" (vec)))
+           (n2bs (j/jget-vec n2 "batches" (vec)))
+           (n3bs (j/jget-vec n3 "batches" (vec)))
+           (n4bs (j/jget-vec n4 "batches" (vec)))
+           (ev1 (at (j/jget-vec rn1 "rets" (vec)) 0))
+           (n1f (flat-recs n1bs 1 (vec)))
+           (d2f (filter-rec-kind (flat-recs (j/jget-vec d2 "batches" (vec)) (len (j/jget-vec d1 "batches" (vec))) (vec)) 2 0 (vec))))
+      (w/chk (and (equal (j/jget-str (j/jget-map e10 "style" (map)) "WebkitOverflowScrolling" "") "touch")
+                  (equal (j/jget-str (j/jget-map e10 "style" (map)) "touchAction" "") "pan-y")
+                  (equal (j/jget-str e40 "dec" "") "async")
+                  (equal (j/jget-str (j/jget-map e20 "style" (map)) "touchAction" "") "pan-y")
+                  (fx= (j/jget-int e31 "rmN" -1) 0)) "polish 1: iOS momentum + async decode + inList pan-y + syncKids")
+      (h/chk-ivec (j/jget-vec e11 "winKids" (vec)) (list 3 5) 0 "polish 1: winKids [3,5]")
+      (w/chk (and (fx= (j/jget-int sev "kind" 0) 6) (fx= (j/jget-int sev "arg2" -1) 0)
+                  (fx= (j/jget-int e11 "st" 0) 400)
+                  (fx= (j/jget-int (j/jget-map (j/jget-map p2 "els" (map)) "1" (map)) "st" 0) 400)
+                  (fx= (j/jget-int (j/jget-map (j/jget-map p3 "els" (map)) "1" (map)) "st" 0) 100)
+                  (fx= (j/jget-int (j/jget-map (j/jget-map p4 "els" (map)) "1" (map)) "st" -1) 0))
+             "polish 2+6b: vel=0 + touch/fling/forced-jump + 2nd-finger block")
+      (w/chk (and (fx= (len n1f) 1) (fx= (j/jget-int (at n1f 0) "target" 0) 3) (fx= (j/jget-int (at n1f 0) "handler" 0) 11)
+                  (j/jget-bool ev1 "stp" nil) (fx= (j/jget-int ev1 "tapH" 0) 1)
+                  (fx= (len (flat-recs n2bs (len n1bs) (vec))) 1)
+                  (fx= (len (flat-recs n3bs (len n2bs) (vec))) 0)
+                  (fx= (len (flat-recs n4bs (len n3bs) (vec))) 2)) "polish 3+6d1: nested TAP + 650ms + 9px slop + Enter")
+      (w/chk (and (fx= (len (flat-recs (j/jget-vec d1 "batches" (vec)) 1 (vec))) 0)
+                  (fx= (len d2f) 1) (fx= (j/jget-int (at d2f 0) "target" 0) 3) (fx= (j/jget-int (at d2f 0) "handler" 0) 52))
+             "polish 4: DOUBLE_TAP-only + same-epoch commit")))
+
+  ;; Run scroll/gesture polish Part B (lostpointercapture, pointercancel, rebind TAP, PAN parent cleanup, syncKids perms, reparent PAN, UX slide/snap).
+  (def run-scroll-polish-b ((node-bin str)) -> i64 !exec
+    (let* ((r4-t (w/base-tree 1 (list (w/op-bind 2 2 60) (w/op-bind 2 17 61) (w/op-bind 2 16 62))))
+           (r5-t (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 2 0) (w/op-create 3 0) (w/op-root 1)
+                                     (w/op-insert 1 2 0) (w/op-insert 2 3 0) (w/op-str 1 104 "list")
+                                     (w/op-bind 2 16 70) (w/op-bind 3 2 71)
+                                     (w/op-frame 1 0 0 6400 6400) (w/op-frame 2 0 0 6400 6400) (w/op-frame 3 0 0 3200 3200))))
+           (r6-t (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 2 0) (w/op-create 3 0) (w/op-create 4 0) (w/op-root 1)
+                                     (w/op-insert 1 2 0) (w/op-insert 1 3 1) (w/op-insert 1 4 2)
+                                     (w/op-frame 1 0 0 6400 6400) (w/op-frame 2 0 0 1600 1600)
+                                     (w/op-frame 3 0 1600 1600 1600) (w/op-frame 4 0 3200 1600 1600))))
+           (r7-t (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 2 8) (w/op-create 3 0) (w/op-create 4 0) (w/op-root 1)
+                                     (w/op-insert 1 2 0) (w/op-insert 1 3 1) (w/op-insert 3 4 0) (w/op-bind 4 16 90)
+                                     (w/op-frame 1 0 0 6400 6400) (w/op-frame 2 0 0 6400 3200)
+                                     (w/op-frame 3 0 0 3200 1600) (w/op-frame 4 0 0 1600 1600))))
+           (r (w/run-shim node-bin
+                (list
+                  ;; 5a + 6d(2,3): lostpointercapture single+double tap, real pointercancel, rebind TAP during 300ms window
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode r4-t) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":21,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":21,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"lostpointercapture\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":21,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"adv\",\"ms\":310},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":22,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":22,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"lostpointercapture\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":22,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"adv\",\"ms\":100},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":23,\"isPrimary\":true,\"clientX\":51,\"clientY\":51}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":23,\"isPrimary\":true,\"clientX\":51,\"clientY\":51}},{\"k\":\"disp\",\"id\":2,\"t\":\"lostpointercapture\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":23,\"isPrimary\":true,\"clientX\":51,\"clientY\":51}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":42,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":42,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointercancel\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":43,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"adv\",\"ms\":310},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-bind 2 2 65)))) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":44,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":44,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"adv\",\"ms\":310},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 5b & 7: non-scroll role=list PAN touchAction none, child pointerup no stopProp + PAN cleanup, UX slide & snap
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode r5-t) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"save\":true,\"ev\":{\"pointerType\":\"touch\",\"pointerId\":31,\"isPrimary\":true,\"clientX\":40,\"clientY\":40}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"reuse\":true},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"save\":true,\"stopProp\":true,\"ev\":{\"pointerType\":\"touch\",\"pointerId\":31,\"isPrimary\":true,\"clientX\":40,\"clientY\":40}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"reuse\":true}]}" "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 2 2 (list (w/op-create 4 0) (w/op-frame 4 0 0 6400 6400) (w/op-present (list (vec 101 4 1 "Chat")))))) "},{\"patch\":" (j/encode (w/ambp 0 3 3 (list (w/op-create 5 0) (w/op-frame 5 0 0 6400 6400) (w/op-i32 5 21 0) (w/op-present (list (vec 101 4 1 "Chat") (vec 102 5 1 "Snap")))))) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 6a: syncKids reverse, rotate, empty
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode r6-t) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-move 1 4 0) (w/op-move 1 3 1)))) "},{\"patch\":" (j/encode (w/ambp 0 1 3 (list (w/op-move 1 4 2)))) "},{\"patch\":" (j/encode (w/ambp 0 1 4 (list (w/op-remove 1 3) (w/op-remove 1 2) (w/op-remove 1 4) (w/op-destroy 3) (w/op-destroy 2) (w/op-destroy 4)))) "}]}")
+                  "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 6c: PAN reparent into & out of ScrollView
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode r7-t) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-remove 1 3) (w/op-insert 2 3 0)))) "},{\"patch\":" (j/encode (w/ambp 0 1 3 (list (w/op-remove 2 3) (w/op-insert 1 3 1)))) "}]}")
+                  "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}")))
+           (s4a (at r 2))
+           (s4b (at r 4))
+           (s4c (at r 6))
+           (s4d (at r 9))
+           (r5a (at r 11))
+           (s5a (at r 12))
+           (s5b (at r 15))
+           (s5c (at r 17))
+           (s60 (at r 20))
+           (s61 (at r 22))
+           (s62 (at r 24))
+           (s63 (at r 26))
+           (s70 (at r 29))
+           (s71 (at r 31))
+           (s72 (at r 33))
+           (b4a (j/jget-vec s4a "batches" (vec)))
+           (b4b (j/jget-vec s4b "batches" (vec)))
+           (b4c (j/jget-vec s4c "batches" (vec)))
+           (b4d (j/jget-vec s4d "batches" (vec)))
+           (sg (filter-rec-kind (flat-recs b4a 1 (vec)) 2 0 (vec)))
+           (db (filter-rec-kind (flat-recs b4b (len b4a) (vec)) 17 0 (vec)))
+           (pc (filter-rec-kind (flat-recs b4c (len b4b) (vec)) 2 0 (vec)))
+           (rb (filter-rec-kind (flat-recs b4d (len b4c) (vec)) 2 0 (vec)))
+           (p5e2 (j/jget-map (j/jget-map s5a "els" (map)) "2" (map)))
+           (lay0 (at (j/jget-vec s5b "layers" (vec)) 0))
+           (lay1 (at (j/jget-vec s5c "layers" (vec)) 1)))
+      (w/chk (and (fx= (len sg) 1) (fx= (j/jget-int (at sg 0) "handler" 0) 60)
+                  (fx= (len db) 1) (fx= (j/jget-int (at db 0) "handler" 0) 61)
+                  (fx= (len pc) 0) (fx= (len rb) 0)) "polish 5a+6d2+6d3: lostpointercapture + pointercancel + rebind")
+      (w/chk (and (equal (j/jget-str (j/jget-map p5e2 "style" (map)) "touchAction" "") "none")
+                  (not (j/jget-bool (at (j/jget-vec r5a "rets" (vec)) 2) "stp" t))
+                  (fx= (j/jget-int p5e2 "amGSize" -1) 0) (fx= (len (j/jget-vec s5a "ledger" (vec))) 0))
+             "polish 5b: role=list PAN none + child pointerup cleanup")
+      (h/chk-ivec (j/jget-vec (el-of s60 "1") "boxKids" (vec)) (list 2 3 4) 0 "syncKids init")
+      (h/chk-ivec (j/jget-vec (el-of s61 "1") "boxKids" (vec)) (list 4 3 2) 0 "syncKids reverse")
+      (h/chk-ivec (j/jget-vec (el-of s62 "1") "boxKids" (vec)) (list 3 2 4) 0 "syncKids rotate")
+      (h/chk-ivec (j/jget-vec (el-of s63 "1") "boxKids" (vec)) nil 0 "syncKids empty")
+      (w/chk (and (equal (j/jget-str (el-st s70 "4") "touchAction" "") "none")
+                  (equal (j/jget-str (el-st s71 "4") "touchAction" "") "pan-y")
+                  (equal (j/jget-str (el-st s72 "4") "touchAction" "") "none"))
+             "polish 6c: PAN reparent into/out of ScrollView")
+      (w/chk (and (equal (j/jget-str s5a "mountTapHL" "") "transparent")
+                  (fx= (len (j/jget-vec s5b "layers" (vec))) 1)
+                  (equal (j/jget-str lay0 "tx" "") "slide") (equal (j/jget-str lay0 "cls" "") "am-l am-in")
+                  (equal (j/jget-str lay1 "tx" "") "") (equal (j/jget-str lay1 "cls" "") "am-l"))
+             "polish 7: tap-highlight + slide + explicit snap")
+      1))
+
+)

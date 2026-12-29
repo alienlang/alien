@@ -1,0 +1,126 @@
+;;; tests/web/slice_w_host_mods/host_tx_b.aln -- Host 4-phase transaction checks part B for slice_w_host_test.aln.
+(module slice_w_host_mods.host_tx_b
+  (export run-host-tx-b)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import str :as s)
+  (import web_test_helpers :as h)
+  (import slice_w_host_mods.common :only (flat-recs find-rec-kind count-rec-kind))
+
+  ;; Run Section 3B (remaining 11 Phase 2 ACK, AmWasmOut, poisoning, and destroy tests) and return dynamic pass count.
+  (def run-host-tx-b ((node-bin str)) -> i64 !exec
+    (let* ((bt1 (w/base-tree 1 nil))
+           (p-x (w/ambp 0 1 2 (list (w/op-str 3 100 "x"))))
+           (eff-sh (w/amef 1 (list (vec 1 6 "native.share\n{\"text\":\"hi\"}"))))
+           (eff-5 (w/amef 1 (list (vec 5 6 "native.share\n{}"))))
+           (r (w/run-shim node-bin
+                (list
+                  ;; 12. empty read skips ACK
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}") "{\"op\":\"h_snap\"}"
+                  ;; 13. clean ACK proves completion + EFFECT_RESULT(-31)
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"share\":true,\"tree\":" (j/encode bt1) ",\"effects0\":" (j/encode eff-5) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 14. initial read error -> FAULTED
+                  "{\"op\":\"h_new\",\"share\":true}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"effects\":" (j/encode eff-sh) "}],\"readScript\":[{\"rc\":-16}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 15. AmWasmOut.status mismatch (patch & measure)
+                  "{\"op\":\"h_new\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"outStatus\":0}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_new\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"measure\":" (j/encode (w/ammq 1 1 1000 "a")) ",\"thenPatch\":" (j/encode bt1) ",\"outStatus\":0}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 16. invalid AmWasmOut bounds
+                  "{\"op\":\"h_new\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"effects\":" (j/encode eff-sh) "}],\"readScript\":[{\"rc\":0,\"out\":{\"flags\":4,\"ptr\":4294967280,\"len\":64}}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 17. ACK fail then proving probe -> single dispatch
+                  "{\"op\":\"h_new\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"effects\":" (j/encode eff-sh) "}],\"ackScript\":[{\"rc\":-1,\"clears\":true}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 18. probe error -> FAULTED, FIFO discarded
+                  "{\"op\":\"h_new\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"effects\":" (j/encode eff-sh) "}],\"ackScript\":[{\"rc\":-1}],\"failReadAt\":2}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 19. unproven final ACK (3 attempts + 3 probes) -> FAULTED without dispatch
+                  "{\"op\":\"h_new\",\"share\":true}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"effects\":" (j/encode eff-sh) "}],\"ackScript\":[{\"rc\":-1},{\"rc\":-1},{\"rc\":-1}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 20. poisoning trap RangeError in step
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                  "{\"op\":\"h_cfg\",\"trap\":{\"name\":\"am_wasm_step\",\"type\":\"RangeError\"}}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"direct\",\"ev\":{\"kind\":2,\"target\":3,\"handler\":77,\"arg3\":1}},{\"k\":\"destroy\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 21. poisoning trap RuntimeError in commit + normal destroy
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-x) "}],\"trap\":{\"name\":\"am_wasm_commit\",\"type\":\"RuntimeError\"}}")
+                  "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"destroy\"},{\"k\":\"destroy\"}]}" "{\"op\":\"h_snap\"}")))
+           (s12 (at r 1))
+           (s13 (at r 4))
+           (s14 (at r 8))
+           (s15a (at r 12))
+           (s15b (at r 16))
+           (s16 (at r 20))
+           (s17 (at r 24))
+           (s18 (at r 28))
+           (s19 (at r 32))
+           (s20a (at r 36))
+           (s20b (at r 38))
+           (s21pre (at r 41))
+           (s21a (at r 43))
+           (s21b (at r 46)))
+      (w/t-sum
+        (list
+          (progn (w/chk (and (fx= (h/jvec-count (j/jget-vec s12 "calls" (vec)) "am_wasm_ack_effects" 0 0) 0)
+                             (fx= (h/jvec-count (j/jget-vec s12 "calls" (vec)) "am_wasm_read_effects" 0 0) 1)) "empty read skips ACK") 1)
+          (let* ((rs13 (flat-recs (j/jget-vec s13 "batches" (vec)) 0 (vec)))
+                 (ef13 (find-rec-kind rs13 9 0))
+                 (c13 (j/jget-vec s13 "calls" (vec))))
+            (w/chk (and (fx= (h/jvec-count c13 "am_wasm_ack_effects" 0 0) 1)
+                        (fx= (h/jvec-count c13 "am_wasm_read_effects" 0 0) 1)
+                        (fx= (j/jget-int s13 "shared" -1) 0) (fx= (count-rec-kind rs13 9 0 0) 1)) "clean ACK + EFFECT_RESULT")
+            (h/chk-ints ef13 (list (cons "arg1" 5) (cons "arg2" -31) (cons "arg3" 1)) "EFFECT_RESULT")
+            (w/chk-eq-s (j/jget-str ef13 "str" "x") "" "EFFECT_RESULT str empty") 1)
+          (let ((c14 (j/jget-vec s14 "calls" (vec))))
+            (w/chk (and (equal (j/jget-str s14 "state" "") "FAULTED")
+                        (fx= (h/jvec-count c14 "am_wasm_emit_recovery_reset" 0 0) 0)
+                        (fx= (h/jvec-count c14 "am_wasm_ack_effects" 0 0) 0)
+                        (fx= (len (map-keys (j/jget-map s14 "els" (map)))) 0)) "read error fault") 1)
+          (progn (w/chk (and (equal (j/jget-str s15a "state" "") "FAULTED") (equal (j/jget-str s15b "state" "") "FAULTED")) "outStatus mismatch") 1)
+          (progn (w/chk-eq-s (j/jget-str s16 "state" "") "FAULTED" "invalid out bounds") 1)
+          (let ((c17 (j/jget-vec s17 "calls" (vec))))
+            (w/chk (and (equal (j/jget-str s17 "state" "") "READY")
+                        (fx= (h/jvec-count c17 "am_wasm_ack_effects" 0 0) 1)
+                        (fx= (h/jvec-count c17 "am_wasm_read_effects" 0 0) 2)
+                        (fx= (count-rec-kind (flat-recs (j/jget-vec s17 "batches" (vec)) 0 (vec)) 9 0 0) 1)) "ACK fail + proving probe") 1)
+          (let ((c18 (j/jget-vec s18 "calls" (vec))))
+            (w/chk (and (equal (j/jget-str s18 "state" "") "FAULTED")
+                        (fx= (h/jvec-count c18 "am_wasm_emit_recovery_reset" 0 0) 0)
+                        (fx= (j/jget-int s18 "fifoLen" -1) 0)) "probe error discards FIFO") 1)
+          (let ((c19 (j/jget-vec s19 "calls" (vec))))
+            (w/chk (and (equal (j/jget-str s19 "state" "") "FAULTED")
+                        (fx= (h/jvec-count c19 "am_wasm_ack_effects" 0 0) 3)
+                        (fx= (h/jvec-count c19 "am_wasm_read_effects" 0 0) 4)
+                        (fx= (h/jvec-count c19 "am_wasm_emit_recovery_reset" 0 0) 0)
+                        (fx= (j/jget-int s19 "shared" -1) 0)) "unproven final ACK") 1)
+          (let ((c20a (j/jget-vec s20a "calls" (vec))) (c20b (j/jget-vec s20b "calls" (vec))) (f20a (j/jget-vec s20a "faults" (vec))))
+            (w/chk (and (equal (j/jget-str s20a "state" "") "FAULTED")
+                        (equal (str (at c20a (fx- (len c20a) 1))) "am_wasm_step")
+                        (fx= (len f20a) 1) (s/starts-with (str (at f20a 0)) "trap")
+                        (fx= (len c20a) (len c20b)) (fx= (j/jget-int s20b "destroyed" -1) 0)) "poisoning RangeError blocks all exports") 1)
+          (let ((c21pre (j/jget-vec s21pre "calls" (vec))) (c21a (j/jget-vec s21a "calls" (vec))) (f21a (j/jget-vec s21a "faults" (vec))))
+            (w/chk (and (equal (j/jget-str s21a "state" "") "FAULTED")
+                        (equal (str (at c21a (fx- (len c21a) 1))) "am_wasm_commit")
+                        (fx= (fx- (len c21a) (len c21pre)) 4)
+                        (fx= (len f21a) 1) (s/starts-with (str (at f21a 0)) "trap")
+                        (fx= (j/jget-int s21a "destroyed" -1) 0)
+                        (fx= (len (map-keys (j/jget-map s21a "els" (map)))) 0)) "commit trap poisons") 1)
+          (progn (w/chk (and (fx= (j/jget-int s21b "destroyed" 0) 1)
+                             (equal (j/jget-str s21b "state" "") "DESTROYED")) "normal destroy") 1))
+        0)))
+
+)
