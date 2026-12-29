@@ -443,7 +443,7 @@ AM_OUT_LINK int32_t am_prop_i32_default(uint16_t prop_id) {
 AM_OUT_LINK
 #else
 AM_SHARED(static inline, int32_t, am_prop_i32_default, (uint16_t prop_id)) {
-    static const int32_t k_def[33] = {
+    static const int32_t k_def[] = {
         0,                  /* 0: unused */
         0,                  /* 1: BG_RGBA */
         (int32_t)0x000000FFU, /* 2: FG_RGBA */
@@ -456,35 +456,26 @@ AM_SHARED(static inline, int32_t, am_prop_i32_default, (uint16_t prop_id)) {
         0,                  /* 9: Z_INDEX */
         0,                  /* 10: CHECKED */
         1,                  /* 11: ENABLED */
-        0,                  /* 12: CLIP */
-        0,                  /* 13: TEXT_REV */
-        0,                  /* 14: MAX_LINES */
-        0,                  /* 15: TEXT_ALIGN */
-        0,                  /* 16: FIELD_ID */
-        0,                  /* 17: SCROLL_CONTENT_H */
-        0,                  /* 18: IMAGE_FIT */
-        0,                  /* 19: IMAGE_ASPECT_Q4 */
-        0,                  /* 20: REFRESHING */
-        0,                  /* 21: NAV_TRANSITION */
-        0,                  /* 22: A11Y_TRAITS */
+        0, 0, 0,            /* 12-14: CLIP, TEXT_REV, MAX_LINES */
+        0, 0, 0,            /* 15-17: TEXT_ALIGN, FIELD_ID, SCROLL_CONTENT_H */
+        0, 0, 0,            /* 18-20: IMAGE_FIT, IMAGE_ASPECT_Q4, REFRESHING */
+        0, 0,               /* 21-22: NAV_TRANSITION, A11Y_TRAITS */
         256,                /* 23: SCALE_Q8 (1.0x) */
-        0,                  /* 24: TRANSLATE_X_Q4 */
-        0,                  /* 25: TRANSLATE_Y_Q4 */
-        0,                  /* 26: ROTATE_Q4 */
-        0,                  /* 27: ANIM_DURATION_MS */
-        0,                  /* 28: ANIM_CURVE */
-        0,                  /* 29: SHEET_DETENT */
-        0,                  /* 30: INPUT_TYPE */
-        0,                  /* 31: RETURN_KEY */
-        0                   /* 32: FOCUSED */
+        0, 0, 0,            /* 24-26: TRANSLATE_X_Q4, TRANSLATE_Y_Q4, ROTATE_Q4 */
+        0, 0, 0,            /* 27-29: ANIM_DURATION_MS, ANIM_CURVE, SHEET_DETENT */
+        0, 0, 0             /* 30-32: INPUT_TYPE, RETURN_KEY, FOCUSED */
     };
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
+    _Static_assert(sizeof(k_def) / sizeof(k_def[0]) == 33U, "k_def rows");
+    _Static_assert(AM_PROP_FOCUSED == 32, "k_def last id");
+#endif
     return (prop_id < 33U) ? k_def[prop_id] : 0;
 }
 
 static inline
 #endif
 bool am_prop_i32_valid(uint16_t prop_id, int32_t val) {
-    static const int32_t k_rng[33][2] = {
+    static const int32_t k_rng[][2] = {
         { 1, -1 },                                  /* 0: unused -> always false */
         { INT32_MIN, INT32_MAX },                   /* 1: BG_RGBA */
         { INT32_MIN, INT32_MAX },                   /* 2: FG_RGBA */
@@ -519,6 +510,10 @@ bool am_prop_i32_valid(uint16_t prop_id, int32_t val) {
         { 0, 4 },                                   /* 31: RETURN_KEY */
         { 0, 1 }                                    /* 32: FOCUSED */
     };
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
+    _Static_assert(sizeof(k_rng) / sizeof(k_rng[0]) == 33U, "k_rng rows");
+    _Static_assert(AM_PROP_FOCUSED == 32, "k_rng last id");
+#endif
     if (prop_id == 0U || prop_id >= 33U) return false;
     return val >= k_rng[prop_id][0] && val <= k_rng[prop_id][1];
 }
