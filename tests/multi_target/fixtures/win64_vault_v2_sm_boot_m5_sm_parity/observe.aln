@@ -1,0 +1,53 @@
+(module observe
+  (import str :as s)
+  (export noise span bits bits2 runs runs2 rows rows2)
+
+  ;; Step a 32-bit linear congruential generator; the value is its state without the low byte.
+  (def noise ((state i64)) -> i64 (fxand (fx+ (fx* state 69069) 1) 4294967295))
+
+  ;; List the integers from lo through hi.
+  (def- span-loop ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx< hi lo) acc (span-loop lo (fx- hi 1) (cons hi acc))))
+  (def span ((lo i64) (hi i64)) -> (list i64) (span-loop lo hi nil))
+
+  ;; Show a predicate over a list as a string of 1 and 0.
+  (def- bit-loop ((f (fn (i64) bool)) (xs (list i64)) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out)
+      (bit-loop f (cdr xs) (strbuf-push-byte! out (if (f (car xs)) 49 48)))))
+  (def bits ((f (fn (i64) bool)) (xs (list i64))) -> str (bit-loop f xs (strbuf-new 64)))
+
+  ;; Join one text for each element of a list.
+  (def- groups ((f (fn (i64) str)) (ys (list i64)) (sep str) (acc (list str))) -> str
+    (if (null ys) (s/join-nonempty (reverse acc) sep)
+      (groups f (cdr ys) sep (cons (f (car ys)) acc))))
+
+  ;; Show a predicate over two lists, one group for each element of the first.
+  (def bits2 ((f (fn (i64 i64) bool)) (ys (list i64)) (xs (list i64))) -> str
+    (groups (lambda ((y i64)) -> str (bits (lambda ((x i64)) -> bool (f y x)) xs)) ys "." nil))
+
+  ;; Name a run of equal results; a run of one has no count.
+  (def- run-text ((v i64) (n i64)) -> str (if (fx= n 1) (str v) (cat (str v) "*" (str n))))
+
+  ;; Fold the results over a list into runs, starting with a run of n times v.
+  (def- run-loop ((f (fn (i64) i64)) (xs (list i64)) (v i64) (n i64) (acc (list str))) -> str
+    (if (null xs) (s/join-nonempty (reverse (cons (run-text v n) acc)) ",")
+      (let ((r (f (car xs))))
+        (if (fx= r v) (run-loop f (cdr xs) v (fx+ n 1) acc)
+          (run-loop f (cdr xs) r 1 (cons (run-text v n) acc))))))
+  (def runs ((f (fn (i64) i64)) (xs (list i64))) -> str (run-loop f (cdr xs) (f (car xs)) 1 nil))
+
+  ;; Show results over two lists, one group for each element of the first.
+  (def runs2 ((f (fn (i64 i64) i64)) (ys (list i64)) (xs (list i64))) -> str
+    (groups (lambda ((y i64)) -> str (runs (lambda ((x i64)) -> i64 (f y x)) xs)) ys "/" nil))
+
+  ;; Print one row for each element of a list.
+  (def rows ((name str) (as (list i64)) (f (fn (i64) str))) -> i64 !io
+    (if (null as) 0
+      (progn (print (cat name "-" (str (car as)) "=" (f (car as)))) (rows name (cdr as) f))))
+
+  ;; Print one row for each pair of elements of two lists.
+  (def rows2 ((name str) (as (list i64)) (bs (list i64)) (f (fn (i64 i64) str))) -> i64 !io
+    (if (null as) 0
+      (let ((a (car as)))
+        (rows (cat name "-" (str a)) bs (lambda ((b i64)) -> str (f a b)))
+        (rows2 name (cdr as) bs f)))))

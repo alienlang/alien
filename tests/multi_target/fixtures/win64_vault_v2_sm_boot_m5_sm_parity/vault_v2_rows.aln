@@ -1,0 +1,177 @@
+(import observe :as o)
+(import os.vault_v2_sm :as v)
+(import str :as s)
+
+;; Largest digest, epoch and clock value.
+(def- top () -> i64 4503599627370495)
+
+;; A flag and its neighbors.
+(def- flags () -> (list i64) (list -1 0 1 2))
+
+;; Values around both ends of the range from 0 or 1 through the largest value.
+(def- edges () -> (list i64) (list -1 0 1 2 (fx- (top) 1) (top) (fx+ (top) 1)))
+
+;; Operation codes 1 to 10 with neighbors on both sides.
+(def- ops () -> (list i64) (o/span -1 12))
+
+;; Outbox lengths around both ends of the range.
+(def- boxes () -> (list i64) (list -1 0 1 15 30 31 32 33))
+
+;; Signature counters around both ends of the range.
+(def- counts () -> (list i64) (list -1 0 1 7 4294967294 4294967295 4294967296))
+
+;; The four guards over flags and range ends.
+(def- guard-rows () -> i64 !io
+  (progn
+    (o/rows2 "emit" (flags) (flags)
+      (lambda ((e i64) (r i64)) -> str (o/bits (lambda ((ob i64)) -> bool (v/os-vlt-v2-sm-can-emit e r ob)) (o/span -2 34))))
+    (o/rows2 "sign" (flags) (flags)
+      (lambda ((e i64) (fin i64)) -> str
+        (o/bits2 (lambda ((sent i64) (dig i64)) -> bool (v/os-vlt-v2-sm-can-sign-ack e fin sent dig)) (flags) (edges))))
+    (o/rows2 "compact" (flags) (list -1 0 1 2 256)
+      (lambda ((fin i64) (tomb i64)) -> str
+        (o/bits2 (lambda ((lo i64) (hi i64)) -> bool (v/os-vlt-v2-sm-can-compact fin lo hi tomb)) (edges) (edges))))
+    (o/rows2 "unlock" (flags) (list -48 0 47 48 49)
+      (lambda ((act i64) (vmk i64)) -> str
+        (o/bits2 (lambda ((old i64) (new i64)) -> bool (v/os-vlt-v2-sm-hw-unlock-ok act vmk old new)) (counts) (counts))))))
+
+;; Epoch and finalized bit for each operation; the groups of a row are the epochs.
+(def- epoch-rows () -> i64 !io
+  (progn
+    (o/rows "epoch" (flags)
+      (lambda ((fin i64)) -> str
+        (o/runs2 (lambda ((ep i64) (op i64)) -> i64 (v/os-vlt-v2-sm-next-ep op ep fin)) (edges) (ops))))
+    (o/rows2 "final" (flags) (flags)
+      (lambda ((fin i64) (cert i64)) -> str
+        (o/runs2 (lambda ((ep i64) (op i64)) -> i64 (v/os-vlt-v2-sm-next-fin op ep fin cert)) (edges) (ops))))))
+
+;; Vote bit and voted digest: operations and epochs first, then the conditions of a vote.
+(def- vote-rows () -> i64 !io
+  (progn
+    (o/rows2 "sent-op" (flags) (list 0 1)
+      (lambda ((fin i64) (sent i64)) -> str
+        (o/runs2 (lambda ((ep i64) (op i64)) -> i64 (v/os-vlt-v2-sm-next-ack-sent op ep fin 1 sent 5)) (edges) (ops))))
+    (o/rows2 "sent-vote" (flags) (flags)
+      (lambda ((e i64) (fin i64)) -> str
+        (o/runs2 (lambda ((sent i64) (dig i64)) -> i64 (v/os-vlt-v2-sm-next-ack-sent 5 3 fin e sent dig)) (flags) (edges))))
+    (o/rows2 "digest-op" (flags) (list 0 1)
+      (lambda ((fin i64) (sent i64)) -> str
+        (o/runs2 (lambda ((ep i64) (op i64)) -> i64 (v/os-vlt-v2-sm-next-ack-dig op ep fin 1 sent 77 5)) (edges) (ops))))
+    (o/rows2 "digest-vote" (flags) (flags)
+      (lambda ((e i64) (fin i64)) -> str
+        (o/runs2 (lambda ((sent i64) (dig i64)) -> i64 (v/os-vlt-v2-sm-next-ack-dig 5 3 fin e sent 77 dig)) (flags) (edges))))))
+
+;; Tombstone floor: each operation, then the conditions of a compaction.
+(def- floor-rows () -> i64 !io
+  (progn
+    (o/rows "floor-op" (flags)
+      (lambda ((fin i64)) -> str (o/runs (lambda ((op i64)) -> i64 (v/os-vlt-v2-sm-next-floor op fin 10 20 3)) (ops))))
+    (o/rows2 "floor-compact" (flags) (flags)
+      (lambda ((fin i64) (tomb i64)) -> str
+        (o/runs2 (lambda ((lo i64) (hi i64)) -> i64 (v/os-vlt-v2-sm-next-floor 3 fin lo hi tomb)) (edges) (edges))))))
+
+;; Fields that one operation sets or clears.
+(def- latch-rows () -> i64 !io
+  (progn
+    (o/rows "pending" (flags)
+      (lambda ((x i64)) -> str (o/runs (lambda ((op i64)) -> i64 (v/os-vlt-v2-sm-next-rec-pend op x)) (ops))))
+    (o/rows "enrolled" (flags)
+      (lambda ((x i64)) -> str (o/runs (lambda ((op i64)) -> i64 (v/os-vlt-v2-sm-next-enrolled op x)) (ops))))
+    (o/rows "active" (flags)
+      (lambda ((x i64)) -> str (o/runs (lambda ((op i64)) -> i64 (v/os-vlt-v2-sm-next-hw-act op x)) (ops))))
+    (o/rows "wrapped" (list -1 0 1 47 48 49)
+      (lambda ((x i64)) -> str (o/runs (lambda ((op i64)) -> i64 (v/os-vlt-v2-sm-next-hw-vmk op x)) (ops))))))
+
+;; Signature counter: each operation, then the conditions of an unlock.
+(def- counter-rows () -> i64 !io
+  (progn
+    (o/rows "counter-op" (flags)
+      (lambda ((act i64)) -> str (o/runs (lambda ((op i64)) -> i64 (v/os-vlt-v2-sm-next-hw-sc op act 48 7 9)) (ops))))
+    (o/rows2 "counter-unlock" (flags) (list 0 47 48 49)
+      (lambda ((act i64) (vmk i64)) -> str
+        (o/runs2 (lambda ((old i64) (new i64)) -> i64 (v/os-vlt-v2-sm-next-hw-sc 8 act vmk old new)) (counts) (counts))))))
+
+;; Counts of field k after one operation: 0 live entries, 1 tombstones, 2 outbox frames.
+(def- pool ((k i64) (op i64) (e i64) (r i64) (fin i64) (ob i64) (live i64) (tomb i64)) -> i64
+  (cond ((fx= k 0) (v/os-vlt-v2-sm-next-live op e r ob live tomb))
+        ((fx= k 1) (v/os-vlt-v2-sm-next-tomb op e r fin ob 10 20 live tomb))
+        (t (v/os-vlt-v2-sm-next-ob op e r fin ob live tomb))))
+
+;; Live and tombstone counts for each operation, then full and almost full pools at each split.
+(def- pool-rows ((k i64) (name str)) -> i64 !io
+  (progn
+    (o/rows (cat name "-live") (list -1 0 1 2 190 191 192 193)
+      (lambda ((live i64)) -> str
+        (o/runs2 (lambda ((tomb i64) (op i64)) -> i64 (pool k op 1 0 1 4 live tomb)) (list -1 0 1 2 190 191 192 255 256 257) (ops))))
+    (o/rows2 (cat name "-gate") (list 1 2) (flags)
+      (lambda ((op i64) (e i64)) -> str
+        (o/runs2 (lambda ((r i64) (ob i64)) -> i64 (pool k op e r 0 ob 40 50)) (flags) (boxes))))
+    (o/rows (cat name "-sum") (list 190 191 192 193)
+      (lambda ((sum i64)) -> str
+        (o/runs (lambda ((live i64)) -> i64
+                  (fx- (pool k 1 1 0 0 4 live (fx- sum live)) (cond ((fx= k 0) live) ((fx= k 1) (fx- sum live)) (t 4))))
+                (o/span -1 194))))))
+
+;; Tombstones after a compaction, and outbox frames after an acknowledgement or a restore.
+(def- prune-rows () -> i64 !io
+  (progn
+    (o/rows2 "tomb-compact" (flags) (flags)
+      (lambda ((fin i64) (tomb i64)) -> str
+        (o/runs2 (lambda ((lo i64) (hi i64)) -> i64 (v/os-vlt-v2-sm-next-tomb 3 1 0 fin 4 lo hi 40 tomb)) (edges) (edges))))
+    (o/rows "outbox-op" (flags)
+      (lambda ((fin i64)) -> str
+        (o/runs2 (lambda ((ob i64) (op i64)) -> i64 (v/os-vlt-v2-sm-next-ob op 1 0 fin ob 40 50)) (boxes) (ops))))))
+
+;; Show the fields of a state in order.
+(def- show ((st (vec i64)) (i i64) (acc (list str))) -> str
+  (if (fx< i 0) (s/join-nonempty acc ",")
+    (show st (fx- i 1) (cons (str (at st i)) acc))))
+
+;; Apply one operation to a state of thirteen fields: epoch, finalized, voted, digest, floor, restore pending,
+;; enrolled, factor active, wrapped key length, signature counter, live entries, tombstones and outbox frames.
+(def- step ((st (vec i64)) (op i64) (x i64)) -> (vec i64)
+  (let* ((ep (at st 0)) (fin (at st 1)) (sent (at st 2)) (dig (at st 3)) (lo (at st 4)) (r (at st 5)) (e (at st 6))
+         (act (at st 7)) (vmk (at st 8)) (sc (at st 9)) (live (at st 10)) (tomb (at st 11)) (ob (at st 12)))
+    (vec (v/os-vlt-v2-sm-next-ep op ep fin)
+         (v/os-vlt-v2-sm-next-fin op ep fin (fxand x 1))
+         (v/os-vlt-v2-sm-next-ack-sent op ep fin e sent x)
+         (v/os-vlt-v2-sm-next-ack-dig op ep fin e sent dig x)
+         (v/os-vlt-v2-sm-next-floor op fin lo x tomb)
+         (v/os-vlt-v2-sm-next-rec-pend op r)
+         (v/os-vlt-v2-sm-next-enrolled op e)
+         (v/os-vlt-v2-sm-next-hw-act op act)
+         (v/os-vlt-v2-sm-next-hw-vmk op vmk)
+         (v/os-vlt-v2-sm-next-hw-sc op act vmk sc x)
+         (v/os-vlt-v2-sm-next-live op e r ob live tomb)
+         (v/os-vlt-v2-sm-next-tomb op e r fin ob lo x live tomb)
+         (v/os-vlt-v2-sm-next-ob op e r fin ob live tomb))))
+
+;; Choose an operation; a restore and a revocation are rare because they block later steps.
+(def- pick ((k i64)) -> i64
+  (cond ((fx= k 48) 4) ((fx= k 49) 9) (t (nth (fxmod k 8) (list 1 2 3 5 6 7 8 10)))))
+
+;; Run n random operations from a state and show the operation and the state of each step.
+(def- walk ((st (vec i64)) (state i64) (n i64) (acc (list str))) -> str
+  (if (fx= n 0) (s/join-nonempty (reverse acc) "/")
+    (let* ((next (o/noise state)) (x (fxshr next 8)) (op (pick (fxmod x 50))) (new (step st op (o/noise x))))
+      (walk new next (fx- n 1) (cons (cat (str op) ":" (show new 12 nil)) acc)))))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (guard-rows)
+    (epoch-rows)
+    (vote-rows)
+    (floor-rows)
+    (latch-rows)
+    (counter-rows)
+    (pool-rows 0 "live")
+    (pool-rows 1 "tomb")
+    (pool-rows 2 "outbox")
+    (prune-rows)
+    (o/rows "walk" (o/span 1 6)
+      (lambda ((seed i64)) -> str (walk (vec 0 0 0 0 0 0 1 1 48 0 3 2 1) seed 40 nil)))
+    (o/rows "walk-full" (o/span 7 10)
+      (lambda ((seed i64)) -> str (walk (vec (fx- (top) 2) 1 0 0 0 0 1 1 48 4000000000 150 40 29) seed 40 nil)))
+    (print "complete")
+    0))
