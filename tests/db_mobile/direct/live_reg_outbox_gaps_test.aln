@@ -5,6 +5,9 @@
 ;;; NEW fault 1 | lib/db_mobile/live.aln:217-218 | swap update-result clauses so
 ;;;   (not (has subs sub-id)) is tested before (not (dbm-u60-valid-p lsn)) | g-live-order-bounds:
 ;;;   (live-reeval-check r1 99 -1 "a") and (live-deliver r1 99 -1 "a") must return 1.
+;;; NEW faults L1,L2 (L776) | lib/db_mobile/live.aln:153 | replace
+;;;   (subscription-last-snap-lsn s) with 0 or cur in mark-dirty-loop | g-live-order-bounds:
+;;;   after deliver@10 and invalidate@6, last-snap-lsn stays 10 and reeval/deliver@9 return 1.
 ;;; NEW faults 3,4,5 | lib/db_mobile/live.aln:43,44,46 | change the BadArg,
 ;;;   NotFound or Closing live-err-msg text | g-live-error-text exact strings.
 ;;; NEW fault 14 | lib/net_mods/offline_outbox.aln:262 | return (Some empty-entry) for a
@@ -87,7 +90,10 @@
          (mxReg (lv/subresult-registry mxSub))
          (rrMx (live-must (lv/live-reeval-check r1 1 mx "a")))
          (raMx (lv/reevalresult-registry rrMx))
-         (rdMx (live-must (lv/live-deliver r1 1 mx "a"))))
+         (rdMx (live-must (lv/live-deliver r1 1 mx "a")))
+         (d5 (lv/live-invalidate-tables r1 5 (list 1)))
+         (c10 (live-must (lv/live-deliver d5 1 10 "a")))
+         (d6 (lv/live-invalidate-tables c10 6 (list 1))))
     (and (live= (lv/live-reeval-check r1 99 -1 "a") 1)
          (live= (lv/live-deliver r1 99 -1 "a") 1)
          (live= (lv/live-reeval-check r1 99 5 "a") 2)
@@ -101,7 +107,11 @@
          (live= (lv/live-reeval-check r1 1 mx "a") 0)
          (fx= (lv/subscription-last-snap-lsn (get (lv/liveregistry-subs raMx) 1)) mx)
          (live= (lv/live-deliver r1 1 mx "a") 0)
-         (fx= (lv/subscription-last-snap-lsn (get (lv/liveregistry-subs rdMx) 1)) mx))))
+         (fx= (lv/subscription-last-snap-lsn (get (lv/liveregistry-subs rdMx) 1)) mx)
+         (fx= (lv/subscription-last-snap-lsn (get (lv/liveregistry-subs d6) 1)) 10)
+         (live= (lv/live-reeval-check d6 1 9 "a") 1)
+         (live= (lv/live-deliver d6 1 9 "a") 1)
+         (live= (lv/live-deliver d6 1 10 "a") 0))))
 
 ;; Group 2: exact live error text beside its exact code (faults 3, 4, 5 are the three
 ;; strings; the codes and the other two strings are kept companions).
