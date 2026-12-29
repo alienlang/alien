@@ -112,8 +112,7 @@
 ;; Normalizes a non-empty symbol or string into an AIR identifier string (downcasing strings).
 (def xa-air-ident-str (x)
   (cond
-    ((symbolp x) (let ((s (symbol-to-string x))) (if (fx> (len s) 0) s nil)))
-    ((stringp x) (if (fx> (len x) 0) (string-downcase x) nil))
+    ((symbolp x) (let ((s (symbol-to-string x))) (if (fx> (len s) 0) s nil))) ((stringp x) (if (fx> (len x) 0) (string-downcase x) nil))
     (t nil)))
 ;; Extracts a valid SSA value identifier, rejecting empty names and the reserved boolean t.
 (def xa-air-val-ident-str (x) (let ((s (xa-air-ident-str x))) (if (or (null s) (equal s "t")) nil s)))
@@ -129,8 +128,7 @@
 ;; Tail-recursively checks that all remaining characters from the given index are hex digits.
 (def- xa-air-hex-digits-loop ((s str) (i i64) (n i64)) -> bool
   (cond
-    ((fx>= i n) t)
-    ((xa-air-hex-char-p (char-code-at s i)) (xa-air-hex-digits-loop s (fx+ i 1) n))
+    ((fx>= i n) t) ((xa-air-hex-char-p (char-code-at s i)) (xa-air-hex-digits-loop s (fx+ i 1) n))
     (t nil)))
 ;; Recognizes #x... / #X... hexadecimal float bit-pattern immediates of 1 to 16 digits.
 (def xa-air-hex-imm-p ((s str)) -> bool
@@ -298,8 +296,7 @@
 ;; Extracts the trailing (key value) attribute alist from an air-term record.
 (def xa-air-term-attrs (tm)
   (cond
-    ((vecp tm) (vec-ref tm 4))
-    ((pairp tm) (let ((t1 (cdr tm))) (if (pairp t1) (nth 3 t1) nil)))
+    ((vecp tm) (vec-ref tm 4)) ((pairp tm) (let ((t1 (cdr tm))) (if (pairp t1) (nth 3 t1) nil)))
     (t nil)))
 
 ;; Borrow masks inform escape analysis but do not change the terminator's control flow or ABI.
@@ -385,24 +382,9 @@
 ;; Maps a capability name (io, fs-ro, fs-rw, fs, net, ..., ffi, trace) to its bitmask value.
 (def xa-air-cap-bit ((name str)) -> i64
   (cond
-    ((equal name "io") 1)
-    ((equal name "fs-ro") 2)
-    ((equal name "fs-rw") 4)
-    ((equal name "fs") 6)
-    ((equal name "net") 8)
-    ((equal name "exec") 16)
-    ((equal name "actors") 32)
-    ((equal name "jit") 64)
-    ((equal name "try") 128)
-    ((equal name "dyn") 256)
-    ((equal name "ffi") 512)
-    ((equal name "trace") 1024)
-    ((equal name "io+ffi") 513)
-    ((equal name "io+fs-ro") 3)
-    ((equal name "io+fs-rw") 5)
-    ((equal name "trace+io") 1025)
-    ((equal name "trace+io+exec") 1041)
-    ((equal name "trace+actors") 1056)
+    ((equal name "io") 1) ((equal name "fs-ro") 2) ((equal name "fs-rw") 4) ((equal name "fs") 6) ((equal name "net") 8) ((equal name "exec") 16) ((equal name "actors") 32) ((equal name "jit") 64)
+    ((equal name "try") 128) ((equal name "dyn") 256) ((equal name "ffi") 512) ((equal name "trace") 1024) ((equal name "io+ffi") 513) ((equal name "io+fs-ro") 3) ((equal name "io+fs-rw") 5)
+    ((equal name "trace+io") 1025) ((equal name "trace+io+exec") 1041) ((equal name "trace+actors") 1056)
     (t 0)))
 ;; Decodes an 11-bit capability bitmask (0..2047) into its canonical ordered list of capability names.
 (def xa-air-cap-names (mask) -> xa-air-str-list
@@ -541,39 +523,24 @@
 ;; Returns (list kind-num tag min-off max-off var-size-p) or nil
 (def- xa-air-kind-info-lo (name)
   (cond
-    ((equal name "bigint")         '(48  6 -6 -1 t))
-    ((equal name "cell")           '(40  5 -5 3  nil))
-    ((equal name "closure")        '(32  4 -4 -1 t))
-    ((equal name "ext-bytes")      '(64  5 -5 35 nil))
-    ((equal name "f32-vec")        '(88  5 -5 -1 t))
-    ((equal name "f64")            '(216 5 -5 3  nil))
-    ((equal name "f64-vec")        '(56  5 -5 -1 t))
-    ((equal name "future")         '(176 5 -5 11 nil))
-    ((equal name "hnode")          '(232 5 -5 -1 t))
-    ((equal name "i32-vec")        '(184 5 -5 -1 t))
-    ((equal name "i64-vec")        '(136 5 -5 -1 t))
-    ((equal name "map")            '(168 5 -5 11 nil))
+    ((equal name "bigint")         '(48  6 -6 -1 t)) ((equal name "cell")           '(40  5 -5 3  nil)) ((equal name "closure")        '(32  4 -4 -1 t))
+    ((equal name "ext-bytes")      '(64  5 -5 35 nil)) ((equal name "f32-vec")        '(88  5 -5 -1 t)) ((equal name "f64")            '(216 5 -5 3  nil))
+    ((equal name "f64-vec")        '(56  5 -5 -1 t)) ((equal name "future")         '(176 5 -5 11 nil)) ((equal name "hnode")          '(232 5 -5 -1 t))
+    ((equal name "i32-vec")        '(184 5 -5 -1 t)) ((equal name "i64-vec")        '(136 5 -5 -1 t)) ((equal name "map")            '(168 5 -5 11 nil))
     ((equal name "mut-bytes")      '(96  5 -5 27 nil))
     (t nil)))
 ;; Upper lookup partition (pair..vec) mapping heap header kinds to (kind-num tag min-off max-off var-size-p).
 (def- xa-air-kind-info-hi (name)
   (cond
-    ((equal name "pair")           '(8   1 -1 15 nil))
-    ((equal name "pid")            '(72  5 -5 3  nil))
-    ((equal name "raw-f64-struct") '(120 5 -5 -1 t))
-    ((equal name "raw-i64-struct") '(152 5 -5 -1 t))
-    ((equal name "slice")          '(200 5 -5 19 nil))
-    ((equal name "strbuf")         '(208 5 -5 -1 t))
-    ((equal name "string")         '(16  2 -2 -1 t))
-    ((equal name "symbol")         '(24  3 -3 21 nil))
-    ((equal name "u8-vec")         '(248 5 -5 -1 t))
+    ((equal name "pair")           '(8   1 -1 15 nil)) ((equal name "pid")            '(72  5 -5 3  nil)) ((equal name "raw-f64-struct") '(120 5 -5 -1 t))
+    ((equal name "raw-i64-struct") '(152 5 -5 -1 t)) ((equal name "slice")          '(200 5 -5 19 nil)) ((equal name "strbuf")         '(208 5 -5 -1 t))
+    ((equal name "string")         '(16  2 -2 -1 t)) ((equal name "symbol")         '(24  3 -3 21 nil)) ((equal name "u8-vec")         '(248 5 -5 -1 t))
     ((equal name "vec")            '(104 5 -5 -1 t))
     (t nil)))
 ;; Dispatches heap object header kind metadata lookup across the split alphabetical tables.
 (def xa-air-kind-info (name)
   (cond
-    ((or (not (stringp name)) (fx= (len name) 0)) nil)
-    ((fx< (char-code-at name 0) 112) (xa-air-kind-info-lo name))
+    ((or (not (stringp name)) (fx= (len name) 0)) nil) ((fx< (char-code-at name 0) 112) (xa-air-kind-info-lo name))
     (t (xa-air-kind-info-hi name))))
 ;; Returns (list off scanned-p) or nil
 (def- xa-air-tc-slot-decode ((code i64))
@@ -598,16 +565,8 @@
 ;; Returns the 64-bit word count of a named TC slot for bounds-checking indexed TC accesses.
 (def xa-air-tc-slot-qwords (slot)
   (cond
-    ((equal slot "mv-roots") 4)
-    ((equal slot "extra-args") 1024)
-    ((equal slot "jit-roots") 2)
-    ((equal slot "sandbox") 10)
-    ((equal slot "catch-records") 6836)
-    ((equal slot "arena-stack") 256)
-    ((equal slot "arena-epochs") 64)
-    ((equal slot "errbuf") 128)
-    ((equal slot "efw") 8)
-    ((not (null (xa-air-tc-slot-info slot))) 1)
+    ((equal slot "mv-roots") 4) ((equal slot "extra-args") 1024) ((equal slot "jit-roots") 2) ((equal slot "sandbox") 10) ((equal slot "catch-records") 6836) ((equal slot "arena-stack") 256)
+    ((equal slot "arena-epochs") 64) ((equal slot "errbuf") 128) ((equal slot "efw") 8) ((not (null (xa-air-tc-slot-info slot))) 1)
     (t 0)))
 ;; Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.).
 (def xa-air-fact-valid-p (f)
@@ -644,9 +603,7 @@
 ;; True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
 (def- xa-air-fact-len-lin-terms-ok-p (terms)
   (cond
-    ((null terms) t)
-    ((not (pairp terms)) nil)
-    ((xa-air-fact-len-lin-term-ok-p (car terms)) (xa-air-fact-len-lin-terms-ok-p (cdr terms)))
+    ((null terms) t) ((not (pairp terms)) nil) ((xa-air-fact-len-lin-term-ok-p (car terms)) (xa-air-fact-len-lin-terms-ok-p (cdr terms)))
     (t nil)))
 ;; True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
 ;; such facts must be dropped or renamed whenever their carrier is copied out of that function.
@@ -656,9 +613,7 @@
 ;; Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata.
 (def xa-air-fact-dyn-p (f)
   (cond
-    ((not (xa-air-fact-valid-p f)) nil)
-    ((stringp f) (or (equal f "fix") (equal f "nonzero")))
-    ((or (equal (car f) "len-is") (equal (car f) "len-class") (equal (car f) "len-lin")) nil)
+    ((not (xa-air-fact-valid-p f)) nil) ((stringp f) (or (equal f "fix") (equal f "nonzero"))) ((or (equal (car f) "len-is") (equal (car f) "len-class") (equal (car f) "len-lin")) nil)
     ((equal (car f) "shape") t)
     (t t)))
 ;;; ============================================================================
@@ -756,8 +711,7 @@
 (def- xa-air-op-info-l-fl ((op str))
   (case (byte op 2)
     (108 (cond ((equal op "l.load") '("l" "op" 3 3 1 16))
-               ((or (equal op "l.lt") (equal op "l.le")) '("l" "op" 2 2 0 0))
-               ((equal op "l.load.imm") '("l" "op" 3 3 0 0)) ((equal op "l.loadx") '("l" "op" 4 5 1 16))
+               ((or (equal op "l.lt") (equal op "l.le")) '("l" "op" 2 2 0 0)) ((equal op "l.load.imm") '("l" "op" 3 3 0 0)) ((equal op "l.loadx") '("l" "op" 4 5 1 16))
                ((or (equal op "l.load.acq") (equal op "l.load.sc")) '("l" "op" 3 3 129 24))
                ((equal op "l.load.vol") '("l" "op" 3 3 129 528)) (t nil)))
     (102 (cond ((or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
@@ -786,13 +740,11 @@
 ;; Operation metadata table for AIR-L l.r*..l.s* ops (shifts, signed div/rem, select, stores, syscalls).
 (def- xa-air-op-info-l-rs ((op str))
   (cond
-    ((fx= (byte op 2) 114) (if (equal op "l.rotr32") '("l" "op" 2 2 0 0) nil))
-    ((or (not (fx= (byte op 2) 115)) (fx< (len op) 5)) nil)
+    ((fx= (byte op 2) 114) (if (equal op "l.rotr32") '("l" "op" 2 2 0 0) nil)) ((or (not (fx= (byte op 2) 115)) (fx< (len op) 5)) nil)
     (t
      (case (byte op 3)
        (116 (cond ((equal op "l.store") '("l" "op" 4 4 2 16)) ((equal op "l.store.wb") '("l" "op" 3 4 2 16))
-                  ((equal op "l.storex") '("l" "op" 5 6 2 16))
-                  ((or (equal op "l.store.rel") (equal op "l.store.sc")) '("l" "op" 4 4 130 24))
+                  ((equal op "l.storex") '("l" "op" 5 6 2 16)) ((or (equal op "l.store.rel") (equal op "l.store.sc")) '("l" "op" 4 4 130 24))
                   ((equal op "l.store.vol") '("l" "op" 4 4 130 528)) (t nil)))
        (117 (if (or (equal op "l.sub") (equal op "l.sub.ovf") (equal op "l.sub.c")) '("l" "op" 2 2 0 0) nil))
        (104 (if (or (equal op "l.shl") (equal op "l.shr")) '("l" "op" 2 2 0 0) nil))
@@ -823,10 +775,7 @@
     nil
     (let ((c2 (byte op 2)))
       (cond
-        ((fx<= c2 101) (xa-air-op-info-l-ae op))
-        ((fx<= c2 108) (xa-air-op-info-l-fl op))
-        ((fx<= c2 112) (xa-air-op-info-l-mp op))
-        ((fx<= c2 115) (xa-air-op-info-l-rs op))
+        ((fx<= c2 101) (xa-air-op-info-l-ae op)) ((fx<= c2 108) (xa-air-op-info-l-fl op)) ((fx<= c2 112) (xa-air-op-info-l-mp op)) ((fx<= c2 115) (xa-air-op-info-l-rs op))
         (t (xa-air-op-info-l-tz op))))))
 ;; Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens low lanes (f32->f64, i32->i64);
 ;; `v.extract` reads scalar lane k or narrower sub-vector; `v.div`/`v.sqrt` are lane-wise IEEE-754;
@@ -870,9 +819,7 @@
 (def- xa-air-op-info-call ((op str))
   (cond
     ((or (equal op "call") (equal op "call.rt") (equal op "call.u") (equal op "call.clo")) '("both" "op" 1 -1 127 17))
-    ((equal op "call.ext") '("l" "op" 2 66 127 1041))
-    ((equal op "call.ext.raw") '("l" "op" 2 66 35 1040))
-    ((equal op "call.ext.ind") '("l" "op" 3 -1 127 1041))
+    ((equal op "call.ext") '("l" "op" 2 66 127 1041)) ((equal op "call.ext.raw") '("l" "op" 2 66 35 1040)) ((equal op "call.ext.ind") '("l" "op" 3 -1 127 1041))
     (t nil)))
 ;; Operation metadata table for all AIR block terminators (jump, br, switch, ret, tailcalls, trap, etc.).
 (def xa-air-op-info-term (op)
@@ -919,18 +866,14 @@
 ;; Indexes the i-th basic block in the compiler's vector representation or in a list fixture.
 (def xa-air-v-blk-at (blocks (i i64))
   (cond
-    ((vecp blocks) (vec-ref blocks i))
-    ((pairp blocks) (nth i blocks))
-    ((null blocks) nil)
+    ((vecp blocks) (vec-ref blocks i)) ((pairp blocks) (nth i blocks)) ((null blocks) nil)
     (t (vec-ref blocks i))))
 ;; Returns the instruction count of a block whether stored as a vector or a list.
 (def xa-air-v-ninsts (insts) -> i64 (if (vecp insts) (vec-len insts) (xa-list-len insts)))
 ;; Indexes the i-th instruction in the compiler's vector representation or in a list fixture.
 (def xa-air-v-inst-at (insts (i i64))
   (cond
-    ((vecp insts) (vec-ref insts i))
-    ((pairp insts) (nth i insts))
-    ((null insts) nil)
+    ((vecp insts) (vec-ref insts i)) ((pairp insts) (nth i insts)) ((null insts) nil)
     (t (vec-ref insts i))))
 ;; Safely extracts the SSA name from a (name type [facts]) parameter entry.
 (def xa-air-v-param-name (p) (if (pairp p) (car p) nil))
@@ -1038,15 +981,12 @@
 ;; (m2 overwritten by m1), avoiding a redundant pre-merge subset allocation.
 (def xa-air-v-set-union (m1 m2 ordered-keys)
   (cond
-    ((or (null m1) (fx= (map-len m1) 0)) (if (null m2) (map) m2))
-    ((or (null m2) (fx= (map-len m2) 0) (eq m1 m2)) m1)
+    ((or (null m1) (fx= (map-len m1) 0)) (if (null m2) (map) m2)) ((or (null m2) (fx= (map-len m2) 0) (eq m1 m2)) m1)
     (t (map-merge m2 m1))))
 ;; True when every key of map `m1` is a key of map `m2` (zero-alloc scan with cardinality fast-reject).
 (def xa-air-v-set-keys-sub-p (m1 m2)
   (cond
-    ((eq m1 m2) t)
-    ((or (null m1) (fx= (map-len m1) 0)) t)
-    ((or (null m2) (fx> (map-len m1) (map-len m2))) nil)
+    ((eq m1 m2) t) ((or (null m1) (fx= (map-len m1) 0)) t) ((or (null m2) (fx> (map-len m1) (map-len m2))) nil)
     (t (map-fold (lambda (ok k _v) (and ok (has m2 k))) t m1))))
 ;; Retains keys present in both maps while keeping values from the first map.
 (def- xa-air-v-set-inter-loop (keys m1 m2 acc)
@@ -1060,8 +1000,7 @@
 ;; all lie in `m2`, else a scan of the smaller map's keys.
 (def xa-air-v-set-inter (m1 m2 ordered-keys)
   (cond
-    ((or (null m1) (fx= (map-len m1) 0)) (map))
-    ((or (null m2) (fx= (map-len m2) 0)) (map))
+    ((or (null m1) (fx= (map-len m1) 0)) (map)) ((or (null m2) (fx= (map-len m2) 0)) (map))
     ((fx<= (map-len m1) (map-len m2))
      (if (xa-air-v-set-keys-sub-p m1 m2) m1 (xa-air-v-set-inter-loop (map-keys m1) m1 m2 (map))))
     (t (xa-air-v-set-inter-loop (map-keys m2) m1 m2 (map)))))
@@ -1141,14 +1080,8 @@
 (def xa-air-v-op-type (op valtbl)
   (let ((tag (xa-air-v-op-tag op)))
     (cond
-      ((eq tag 'var) (xa-air-v-val-type (xa-air-v-op-arg1 op) valtbl))
-      ((eq tag 'imm-i) "i64")
-      ((eq tag 'imm-f) "f64")
-      ((eq tag 'imm-nil) "val")
-      ((eq tag 'imm-t) "val")
-      ((eq tag 'imm-sym) "val")
-      ((eq tag 'imm-str) "val")
-      ((eq tag 'imm-data) "val")
+      ((eq tag 'var) (xa-air-v-val-type (xa-air-v-op-arg1 op) valtbl)) ((eq tag 'imm-i) "i64") ((eq tag 'imm-f) "f64") ((eq tag 'imm-nil) "val") ((eq tag 'imm-t) "val") ((eq tag 'imm-sym) "val")
+      ((eq tag 'imm-str) "val") ((eq tag 'imm-data) "val")
       (t nil))))
 ;; Tests whether a non-nil AIR type equals a given scalar type name.
 (def xa-air-v-type-is-p (ty name) (if (stringp ty) (equal ty name) (and (not (null ty)) (equal (str ty) name))))
@@ -1234,8 +1167,7 @@
 ;; Tallies GPR-class vs. FP-class return slots across a function's return type signature.
 (def xa-air-v-count-mv-types (tys gcnt fcnt)
   (cond
-    ((null tys) (cons gcnt fcnt))
-    ((xa-air-v-fp-type-p (car tys)) (xa-air-v-count-mv-types (cdr tys) gcnt (fx+ fcnt 1)))
+    ((null tys) (cons gcnt fcnt)) ((xa-air-v-fp-type-p (car tys)) (xa-air-v-count-mv-types (cdr tys) gcnt (fx+ fcnt 1)))
     (t (xa-air-v-count-mv-types (cdr tys) (fx+ gcnt 1) fcnt))))
 ;; Tallies GPR-class vs. FP-class return slots across the operands of a ret terminator.
 (def xa-air-v-count-mv-ops (ops valtbl gcnt fcnt)
@@ -1280,8 +1212,7 @@
     (reverse acc)
     (let* ((op (car wl)) (rem (cdr wl)) (tag (xa-air-v-op-tag op)))
       (cond
-        ((eq tag 'var) (xa-air-v-collect-vars-wl rem (cons (xa-air-v-op-arg1 op) acc)))
-        ((eq tag 'blk-ref) (xa-air-v-collect-vars-wl (xa-append-fast (xa-air-v-op-arg2 op) rem) acc))
+        ((eq tag 'var) (xa-air-v-collect-vars-wl rem (cons (xa-air-v-op-arg1 op) acc))) ((eq tag 'blk-ref) (xa-air-v-collect-vars-wl (xa-append-fast (xa-air-v-op-arg2 op) rem) acc))
         ((eq tag 'sw-arm)
          (let ((bref (xa-air-v-op-arg2 op)))
            (if (eq (xa-air-v-op-tag bref) 'blk-ref)
@@ -1310,8 +1241,7 @@
     (let* ((a0 (car args)) (tag (xa-air-v-op-tag a0)))
       (cond
         ((or (eq tag 'imm-sym) (eq tag 'imm-str)) (let ((s (xa-air-v-op-arg1 a0))) (if (stringp s) s (str s))))
-        ((stringp a0) a0)
-        ((symbolp a0) (str a0))
+        ((stringp a0) a0) ((symbolp a0) (str a0))
         (t nil)))))
 ;; Tests whether an opcode is a direct function call or tailcall (call, call.u, tailcall, tailcall.u).
 (def xa-air-v-call-op-p (opstr)
@@ -1365,8 +1295,7 @@
 ;; Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`.
 (def xa-air-v-req-mask (req acc)
   (cond
-    ((null req) acc)
-    ((pairp req) (xa-air-v-req-mask (cdr req) (fxor acc (xa-air-v-cap-atom-mask (car req)))))
+    ((null req) acc) ((pairp req) (xa-air-v-req-mask (cdr req) (fxor acc (xa-air-v-cap-atom-mask (car req)))))
     (t (fxor acc (xa-air-v-cap-atom-mask req)))))
 ;; Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
 ;; rejects, charges all 11 bits.
@@ -1379,9 +1308,7 @@
     (let ((a (car attrs)))
       (xa-air-v-attrs-req-mask (cdr attrs)
         (cond
-          ((not (pairp a)) acc)
-          ((and (equal (str (car a)) "cap") (pairp (cdr a))) (xa-air-v-req-mask (nth 1 a) acc))
-          ((equal (str (car a)) "caps") (xa-air-v-req-mask (cdr a) acc))
+          ((not (pairp a)) acc) ((and (equal (str (car a)) "cap") (pairp (cdr a))) (xa-air-v-req-mask (nth 1 a) acc)) ((equal (str (car a)) "caps") (xa-air-v-req-mask (cdr a) acc))
           (t acc))))))
 ;; Seed map of xa-air-v-eff-fp: the name of each `(name own . deps)` summary of `ss` to its own mask (OR'ed when a
 ;; name repeats).
@@ -1471,8 +1398,7 @@
                 (or (not (fx= (fxand ceff 28) 0)) (xa-air-v-has-attr-p (xa-air-inst-attrs inst) "safepoint")))))))
     ((or (equal opstr "call.clo") (equal opstr "h.mv.call"))
      (not (and (eq priv-p t) (xa-air-v-raw-direct-p opstr (xa-air-inst-attrs inst)))))
-    ((xa-air-v-reentrant-c-call-op-p opstr) t)
-    ((equal opstr "call.ext.raw") nil)
+    ((xa-air-v-reentrant-c-call-op-p opstr) t) ((equal opstr "call.ext.raw") nil)
     ((equal opstr "call.rt")
      (if (null priv-p)
        t
@@ -1572,8 +1498,7 @@
 ;; Tests whether an instruction's operand list contains any static imm-data reference.
 (def xa-air-v-has-imm-data-arg-p (args)
   (cond
-    ((null args) nil)
-    ((eq (xa-air-v-op-tag (car args)) 'imm-data) t)
+    ((null args) nil) ((eq (xa-air-v-op-tag (car args)) 'imm-data) t)
     (t (xa-air-v-has-imm-data-arg-p (cdr args)))))
 ;; `(kind x k dst)` for `dst = l.shl|l.shr x k` with an i64 var x and dst and a constant count 1..63 (kind 'shl or
 ;; 'shr), else nil: one half of the 64-bit rotate idiom `xa-air-rotl-match` recognizes. The count is compared with
@@ -1662,8 +1587,7 @@
 ;; Projects an edge list to unique successors in first-seen order, without a map for ordinary branches.
 (def xa-air-v-edges-to-succs (edges acc)
   (cond
-    ((null edges) (xa-air-v-dedup-ints-loop (reverse acc) nil nil))
-    ((and (null acc) (null (cdr edges))) (list (car (car edges))))
+    ((null edges) (xa-air-v-dedup-ints-loop (reverse acc) nil nil)) ((and (null acc) (null (cdr edges))) (list (car (car edges))))
     ((and (null acc) (null (cddr edges)))
      (let ((first (car (car edges))) (second (car (cadr edges))))
        (if (fx= first second) (list first) (list first second))))
@@ -1772,8 +1696,7 @@
 ;; Finds the first predecessor of a block that already has a computed idom entry.
 (def- xa-air-v-chk-first-pred (preds idom)
   (cond
-    ((null preds) nil)
-    ((not (xa-sb-has-p (car preds) idom)) (xa-air-v-chk-first-pred (cdr preds) idom))
+    ((null preds) nil) ((not (xa-sb-has-p (car preds) idom)) (xa-air-v-chk-first-pred (cdr preds) idom))
     (t (cons (car preds) (cdr preds)))))
 ;; Intersects all processed predecessors' dominator chains to compute a block's new immediate dominator.
 ;; Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur-idom == 0` is absorbing.
@@ -1809,8 +1732,7 @@
 ;; Dense `i64-vec` specialization of `xa-air-v-dom-kids` (inline `i64-vec-ref`, zero per-node type dispatch).
 (def- xa-air-v-dom-kids-v ((idom i64-vec) (k i64) (nn i64) (ilen i64) (root i64) (kids !vec)) -> !vec
   (cond
-    ((fx>= k nn) kids)
-    ((fx= k root) (xa-air-v-dom-kids-v idom (fx+ k 1) nn ilen root kids))
+    ((fx>= k nn) kids) ((fx= k root) (xa-air-v-dom-kids-v idom (fx+ k 1) nn ilen root kids))
     (t (let ((p (if (fx< k ilen) (i64-vec-ref idom k) -1)))
          (xa-air-v-dom-kids-v idom (fx+ k 1) nn ilen root
            (if (and (fx>= p 0) (fx< p nn) (not (fx= p k))) (vec-set kids p (cons k (vec-ref kids p))) kids))))))
@@ -1819,8 +1741,7 @@
   (cond
     ((i64-vecp idom)
      (xa-air-v-dom-kids-v idom k nn (i64-vec-len idom) root kids))
-    ((fx>= k nn) kids)
-    ((fx= k root) (xa-air-v-dom-kids idom (fx+ k 1) nn root kids))
+    ((fx>= k nn) kids) ((fx= k root) (xa-air-v-dom-kids idom (fx+ k 1) nn root kids))
     (t (let ((p (xa-sb-get-val k idom)))
          (xa-air-v-dom-kids idom (fx+ k 1) nn root
            (if (and (numberp p) (fx>= p 0) (fx< p nn) (not (fx= p k))) (vec-set kids p (cons k (vec-ref kids p))) kids))))))
@@ -1831,8 +1752,7 @@
     (cons tin tout)
     (let ((x (car stk)) (rest (cdr stk)))
       (cond
-        ((fx< x 0) (xa-air-v-dom-dfs rest kids tin (i64-vec-set tout (fx- -1 x) tm) tm))
-        ((fx>= (i64-vec-ref tin x) 0) (xa-air-v-dom-dfs rest kids tin tout tm))
+        ((fx< x 0) (xa-air-v-dom-dfs rest kids tin (i64-vec-set tout (fx- -1 x) tm) tm)) ((fx>= (i64-vec-ref tin x) 0) (xa-air-v-dom-dfs rest kids tin tout tm))
         (t
          (let ((cs (vec-ref kids x)) (tm1 (fx+ tm 1)))
            (cond
@@ -1845,8 +1765,7 @@
 ;; Map twin of `xa-air-v-dom-kids` (identical child order) for node counts above the mutable flat-table cap.
 (def- xa-air-v-dom-kids-m (idom (k i64) (nn i64) (root i64) (kids !map)) -> !map
   (cond
-    ((fx>= k nn) kids)
-    ((fx= k root) (xa-air-v-dom-kids-m idom (fx+ k 1) nn root kids))
+    ((fx>= k nn) kids) ((fx= k root) (xa-air-v-dom-kids-m idom (fx+ k 1) nn root kids))
     (t (let ((p (xa-air-v-idom-raw idom k)))
          (xa-air-v-dom-kids-m idom (fx+ k 1) nn root
            (if (and (numberp p) (fx>= p 0) (fx< p nn) (not (fx= p k))) (put kids p (cons k (get kids p))) kids))))))
@@ -1856,8 +1775,7 @@
     (cons tin tout)
     (let ((x (car stk)) (rest (cdr stk)))
       (cond
-        ((fx< x 0) (xa-air-v-dom-dfs-m rest kids tin (put tout (fx- -1 x) tm) tm))
-        ((has tin x) (xa-air-v-dom-dfs-m rest kids tin tout tm))
+        ((fx< x 0) (xa-air-v-dom-dfs-m rest kids tin (put tout (fx- -1 x) tm) tm)) ((has tin x) (xa-air-v-dom-dfs-m rest kids tin tout tm))
         (t (xa-air-v-dom-dfs-m (xa-rev-prepend (get kids x) (cons (fx- -1 x) rest)) kids (put tin x tm) tout (fx+ tm 1)))))))
 ;; Euler tour of the dominator tree rooted at `root` over `nn` nodes: flat `i64-vec` timestamps when `alloc_len = nn`
 ;; fits the mutable cap (Stage-0 256, native 32768), else identical `!map` timestamps (O(nn log nn) build, O(1) queries).
@@ -1872,8 +1790,7 @@
 ;; Tests whether block a dominates block b in O(1) via Euler `(tin . tout)` or by walking `idom` (`i64-vec` or map).
 (def xa-air-v-dom-p (a b idom)
   (cond
-    ((fx= a b) t)
-    ((fx= b 0) nil)
+    ((fx= a b) t) ((fx= b 0) nil)
     ((pairp idom)
      (let ((tin (car idom)) (tout (cdr idom)))
        (if (i64-vecp tin)
@@ -1901,8 +1818,7 @@
                (def-op (str (nth 5 ve)))
                (ok
                  (cond
-                   ((or (not (numberp def-blk)) (f64p def-blk) (not (numberp def-idx)) (f64p def-idx)) nil)
-                   ((fx= def-blk b) (or (fx< def-idx 0) (fx< def-idx idx) (equal def-op "param")))
+                   ((or (not (numberp def-blk)) (f64p def-blk) (not (numberp def-idx)) (f64p def-idx)) nil) ((fx= def-blk b) (or (fx< def-idx 0) (fx< def-idx idx) (equal def-op "param")))
                    ((null reachable-p) t)
                    (t (let ((v (xa-sb-get-val vn late))) (xa-air-v-dom-p (if (null v) def-blk v) b idom))))))
           (if ok
@@ -2000,8 +1916,7 @@
 ;; recent entries to stay linear on pathological identical-content tables, or nil.
 (def- xa-air-l-ident-find (ents src lim)
   (cond
-    ((or (null ents) (fx<= lim 0)) nil)
-    ((eq (car (car ents)) src) (cdr (car ents)))
+    ((or (null ents) (fx<= lim 0)) nil) ((eq (car (car ents)) src) (cdr (car ents)))
     (t (xa-air-l-ident-find (cdr ents) src (fx- lim 1)))))
 ;; Compute a cheap deterministic `datatbl` bucket key for source-identity lookup so distinct literals do not trigger
 ;; O(n^2) linear scans and large (>128-node) literals avoid megabyte formatting.
@@ -2011,8 +1926,7 @@
      (if (xa-air-l-small-sexp-p payload nil 128)
        (cat "QV:" (xa-std-format-sexp payload))
        (cat "QVL:" (number-to-string (vec-len payload)))))
-    ((xa-air-l-small-sexp-p payload nil 128) (cat "QP:" (xa-std-format-sexp payload)))
-    ((symbolp (car payload)) (cat "QPL:S:" (symbol-to-string (car payload))))
+    ((xa-air-l-small-sexp-p payload nil 128) (cat "QP:" (xa-std-format-sexp payload))) ((symbolp (car payload)) (cat "QPL:S:" (symbol-to-string (car payload))))
     (t "QPL:")))
 ;; Reuse the module data label recorded for the identical source datum object `src` (bucketed by `kind` and compact
 ;; content or coarse shape, checking the newest 256 entries), or allocate a fresh label preserving per-occurrence identity.
@@ -2111,8 +2025,7 @@
 ;; True when every word of multi-word bitset `bs` is zero.
 (def- xa-air-v-bs-zero-loop ((bs i64-vec) (i i64) (nw i64)) -> bool
   (cond
-    ((fx>= i nw) t)
-    ((not (fx= (i64-vec-ref bs i) 0)) nil)
+    ((fx>= i nw) t) ((not (fx= (i64-vec-ref bs i) 0)) nil)
     (t (xa-air-v-bs-zero-loop bs (fx+ i 1) nw))))
 ;; True when bitset `bs` (single `i64` for `nw = 1`, else `i64-vec` of `nw` words) is empty.
 (def- xa-air-v-bs-empty-p (bs (nw i64)) -> bool (if (fx= nw 1) (fx= bs 0) (xa-air-v-bs-zero-loop bs 0 nw)))
@@ -2136,8 +2049,7 @@
 ;; True when every bit of `b` is already set in `a`.
 (def- xa-air-v-bs-sub-loop ((a i64-vec) (b i64-vec) (i i64) (nw i64)) -> bool
   (cond
-    ((fx>= i nw) t)
-    ((not (fx= (fxand (i64-vec-ref b i) (fxxor -1 (i64-vec-ref a i))) 0)) nil)
+    ((fx>= i nw) t) ((not (fx= (fxand (i64-vec-ref b i) (fxxor -1 (i64-vec-ref a i))) 0)) nil)
     (t (xa-air-v-bs-sub-loop a b (fx+ i 1) nw))))
 ;; Fills `!i64-vec` `dst` with word-wise OR of `a` and `b`.
 (def- xa-air-v-bs-or-loop ((a i64-vec) (b i64-vec) (i i64) (nw i64) (dst !i64-vec)) -> !i64-vec
@@ -2147,9 +2059,7 @@
 ;; Union of bitsets `a` and `b`, returning `a` identically (zero allocation) whenever `b` is a subset of `a`.
 (def- xa-air-v-bs-or (a b (nw i64))
   (cond
-    ((fx= nw 1) (fxor a b))
-    ((eq a b) a)
-    ((xa-air-v-bs-sub-loop a b 0 nw) a)
+    ((fx= nw 1) (fxor a b)) ((eq a b) a) ((xa-air-v-bs-sub-loop a b 0 nw) a)
     (t (xa-air-v-bs-or-loop a b 0 nw (i64-vec-make nw 0)))))
 ;; Registers `ptr` fparams, all block params, and `ptr` inst dsts into `(pmap nid has-ptr)` in one `!map` tail loop.
 (def xa-air-v-p1-col-all (fparams blocks (b i64) (nb i64) bparams (b0-p bool) (i i64) insts (ni i64) dsts valtbl (pmap !map) (nid i64) has-ptr)
@@ -2847,23 +2757,19 @@
 ;; Tail-recursive deterministic merge of two ascending `(key . arm-ref)` runs.
 (def- xa-air-opt-l-af-merge-arms (a b acc)
   (cond
-    ((null a) (xa-rev-prepend acc b))
-    ((null b) (xa-rev-prepend acc a))
-    ((<= (car (car a)) (car (car b))) (xa-air-opt-l-af-merge-arms (cdr a) b (cons (car a) acc)))
+    ((null a) (xa-rev-prepend acc b)) ((null b) (xa-rev-prepend acc a)) ((<= (car (car a)) (car (car b))) (xa-air-opt-l-af-merge-arms (cdr a) b (cons (car a) acc)))
     (t (xa-air-opt-l-af-merge-arms a (cdr b) (cons (car b) acc)))))
 
 ;; One pairwise merge pass over sorted arm runs `runs`.
 (def- xa-air-opt-l-af-msort-pass (runs acc)
   (cond
-    ((null runs) (reverse acc))
-    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    ((null runs) (reverse acc)) ((null (cdr runs)) (reverse (cons (car runs) acc)))
     (t (xa-air-opt-l-af-msort-pass (cddr runs) (cons (xa-air-opt-l-af-merge-arms (car runs) (cadr runs) nil) acc)))))
 
 ;; Reduce sorted arm runs via bottom-up O(K log K) merge sort until one sorted run remains.
 (def- xa-air-opt-l-af-msort-runs (runs)
   (cond
-    ((null runs) nil)
-    ((null (cdr runs)) (car runs))
+    ((null runs) nil) ((null (cdr runs)) (car runs))
     (t (xa-air-opt-l-af-msort-runs (xa-air-opt-l-af-msort-pass runs nil)))))
 
 ;; Wrap each arm in `xs` as a singleton run preserving input order.

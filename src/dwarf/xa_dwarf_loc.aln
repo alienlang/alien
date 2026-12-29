@@ -22,9 +22,7 @@
 ;; already resolved there; a refinement keeps the base type at its head).
 (def- xa-dwl-f64-type-p (ty)
   (cond
-    ((stringp ty) (xa-set-has ty " f64 f32 f64x2 f32x4 i64x2 i32x4 i16x8 i8x16 "))
-    ((symbolp ty) (xa-dwl-f64-type-p (symbol-to-string ty)))
-    ((pairp ty) (xa-dwl-f64-type-p (car ty)))
+    ((stringp ty) (xa-set-has ty " f64 f32 f64x2 f32x4 i64x2 i32x4 i16x8 i8x16 ")) ((symbolp ty) (xa-dwl-f64-type-p (symbol-to-string ty))) ((pairp ty) (xa-dwl-f64-type-p (car ty)))
     (t nil)))
 
 ;; True when function `name` has an `f64` parameter according to the type table `ftypes` (name -> `(ptypes . rtype)`).
@@ -43,8 +41,7 @@
 ;; Collect the names of the parameter specs `ps`; nil as soon as one cannot be described.
 (def- xa-dwl-params-loop (ps acc)
   (cond
-    ((null ps) (reverse acc))
-    ((not (pairp ps)) nil)
+    ((null ps) (reverse acc)) ((not (pairp ps)) nil)
     (t (let ((n (xa-dwl-param-name (car ps)))) (if (null n) nil (xa-dwl-params-loop (cdr ps) (cons n acc)))))))
 
 ;; Bitmask of bits `0..min(n,30)-1` for loop-invariant parameter tracking.
@@ -57,8 +54,7 @@
 ;; Add one bound parameter/variable name from pattern `pat` into shadow map `sh`.
 (def- xa-dwl-sh-add-pat (pat sh)
   (cond
-    ((symbolp pat) (put sh (symbol-to-string pat) t))
-    ((and (pairp pat) (symbolp (car pat))) (put sh (symbol-to-string (car pat)) t))
+    ((symbolp pat) (put sh (symbol-to-string pat) t)) ((and (pairp pat) (symbolp (car pat))) (put sh (symbol-to-string (car pat)) t))
     (t sh)))
 
 ;; Add every bound name in parameter/variable list `ps` into shadow map `sh`.
@@ -104,8 +100,7 @@
 ;; Clear bit `k` in `inv` for every self-call argument that is not the unshadowed parameter `p_k` (0 on arity mismatch).
 (def- xa-dwl-inv-check-call (args pnames k sh inv)
   (cond
-    ((and (null args) (null pnames)) inv)
-    ((or (not (pairp args)) (not (pairp pnames))) 0)
+    ((and (null args) (null pnames)) inv) ((or (not (pairp args)) (not (pairp pnames))) 0)
     (t
      (let* ((a (car args))
             (pn (car pnames))
@@ -229,54 +224,39 @@
     (list 4)
     (let ((b (char-code-at s i)))
       (cond
-        ((xa-dwc-legacy-pfx-p b) (xa-dwl-eff-pfx s (fx+ i 1) end))
-        ((and (fx>= b 64) (fx<= b 79)) (xa-dwl-eff-op s (fx+ i 1) end b))
+        ((xa-dwc-legacy-pfx-p b) (xa-dwl-eff-pfx s (fx+ i 1) end)) ((and (fx>= b 64) (fx<= b 79)) (xa-dwl-eff-op s (fx+ i 1) end b))
         (t (xa-dwl-eff-op s i end 0))))))
 
 ;; ALU block `00`-`3F`: rows 0-6 write their destination, `cmp` (row 7) writes nothing.
 (def- xa-dwl-eff-alu (op m rex)
   (let ((lo (fxand op 7)))
     (cond
-      ((fx>= lo 6) (list 4))
-      ((fx= (fxand op 56) 56) (list 1 0))
-      ((fx< lo 2) (xa-dwl-rm-write m rex))
-      ((fx< lo 4) (list 1 (xa-dwl-bit (xa-dwl-reg m rex))))
+      ((fx>= lo 6) (list 4)) ((fx= (fxand op 56) 56) (list 1 0)) ((fx< lo 2) (xa-dwl-rm-write m rex)) ((fx< lo 4) (list 1 (xa-dwl-bit (xa-dwl-reg m rex))))
       (t (list 1 1)))))
 
 ;; Groups `F6`/`F7` (test, not, neg, mul/imul/div/idiv) and `FE`/`FF` (inc, dec, call, jmp, push) by ModRM reg `g`.
 (def- xa-dwl-eff-grp (op g m rex)
   (cond
-    ((fx< op 254) (cond ((fx< g 2) (list 1 0)) ((fx< g 4) (xa-dwl-rm-write m rex)) (t (list 1 5))))
-    ((fx< g 2) (xa-dwl-rm-write m rex))
-    ((fx< g 4) (list 3))
-    ((fx< g 6) (list 0))
-    ((fx= g 6) (list 1 0))
+    ((fx< op 254) (cond ((fx< g 2) (list 1 0)) ((fx< g 4) (xa-dwl-rm-write m rex)) (t (list 1 5)))) ((fx< g 2) (xa-dwl-rm-write m rex)) ((fx< g 4) (list 3)) ((fx< g 6) (list 0)) ((fx= g 6) (list 1 0))
     (t (list 4))))
 
 ;; One-byte opcodes `40`-`FF`.
 (def- xa-dwl-eff-1b (op m rex)
   (let ((w (not (fx= (fxand rex 8) 0))) (mod3 (fx= (fxshr m 6) 3)) (reg (xa-dwl-reg m rex)))
     (cond
-      ((and (fx>= op 80) (fx<= op 87)) (list 1 0))
-      ((and (fx>= op 88) (fx<= op 95)) (list 1 (xa-dwl-bit (xa-dwl-opreg op rex))))
-      ((or (fx= op 104) (fx= op 106) (fx= op 132) (fx= op 133) (fx= op 168) (fx= op 169)) (list 1 0))
-      ((or (fx= op 105) (fx= op 107) (fx= op 138) (fx= op 141)) (list 1 (xa-dwl-bit reg)))
+      ((and (fx>= op 80) (fx<= op 87)) (list 1 0)) ((and (fx>= op 88) (fx<= op 95)) (list 1 (xa-dwl-bit (xa-dwl-opreg op rex))))
+      ((or (fx= op 104) (fx= op 106) (fx= op 132) (fx= op 133) (fx= op 168) (fx= op 169)) (list 1 0)) ((or (fx= op 105) (fx= op 107) (fx= op 138) (fx= op 141)) (list 1 (xa-dwl-bit reg)))
       ((and (fx>= op 112) (fx<= op 127)) (list 1 0))
       ((and (fx>= op 128) (fx<= op 131)) (if (fx= (fxand (fxshr m 3) 7) 7) (list 1 0) (xa-dwl-rm-write m rex)))
       ((or (fx= op 134) (fx= op 135)) (list 1 (fxor (xa-dwl-bit reg) (if mod3 (xa-dwl-bit (xa-dwl-rm m rex)) 0))))
-      ((fx= op 136) (xa-dwl-rm-write m rex))
-      ((fx= op 137) (if (and mod3 w) (list 2 (xa-dwl-rm m rex) reg) (xa-dwl-rm-write m rex)))
+      ((fx= op 136) (xa-dwl-rm-write m rex)) ((fx= op 137) (if (and mod3 w) (list 2 (xa-dwl-rm m rex) reg) (xa-dwl-rm-write m rex)))
       ((fx= op 139) (if (and mod3 w) (list 2 reg (xa-dwl-rm m rex)) (list 1 (xa-dwl-bit reg))))
       ((and (fx>= op 144) (fx<= op 151))
        (let ((r (xa-dwl-opreg op rex))) (if (fx= r 0) (list 1 0) (list 1 (fxor 1 (xa-dwl-bit r))))))
-      ((fx= op 152) (list 1 1))
-      ((fx= op 153) (list 1 4))
-      ((and (fx>= op 176) (fx<= op 191)) (list 1 (xa-dwl-bit (xa-dwl-opreg op rex))))
+      ((fx= op 152) (list 1 1)) ((fx= op 153) (list 1 4)) ((and (fx>= op 176) (fx<= op 191)) (list 1 (xa-dwl-bit (xa-dwl-opreg op rex))))
       ((or (fx= op 192) (fx= op 193) (and (fx>= op 208) (fx<= op 211)) (fx= op 198) (fx= op 199))
        (xa-dwl-rm-write m rex))
-      ((or (fx= op 194) (fx= op 195) (fx= op 204) (fx= op 205) (fx= op 233) (fx= op 235)) (list 0))
-      ((fx= op 201) (list 1 48))
-      ((fx= op 232) (list 3))
+      ((or (fx= op 194) (fx= op 195) (fx= op 204) (fx= op 205) (fx= op 233) (fx= op 235)) (list 0)) ((fx= op 201) (list 1 48)) ((fx= op 232) (list 3))
       ((or (fx= op 246) (fx= op 247) (fx= op 254) (fx= op 255)) (xa-dwl-eff-grp op (fxand (fxshr m 3) 7) m rex))
       (t (list 4)))))
 
@@ -286,8 +266,7 @@
     (list 4)
     (let ((op (char-code-at s i)) (m (if (fx< (fx+ i 1) end) (char-code-at s (fx+ i 1)) 0)))
       (cond
-        ((fx= op 15) (xa-dwl-eff-0f s (fx+ i 1) end rex))
-        ((fx< op 64) (xa-dwl-eff-alu op m rex))
+        ((fx= op 15) (xa-dwl-eff-0f s (fx+ i 1) end rex)) ((fx< op 64) (xa-dwl-eff-alu op m rex))
         (t (xa-dwl-eff-1b op m rex))))))
 
 ;; Two-byte opcodes `0F xx`: the general-register forms used by the code generator and the SSE forms whose only
@@ -299,19 +278,14 @@
            (m (if (fx< (fx+ i 1) end) (char-code-at s (fx+ i 1)) 0))
            (reg (xa-dwl-reg m rex)))
       (cond
-        ((fx= op 5) (list 1 2051))
-        ((fx= op 11) (list 0))
-        ((or (fx= op 31) (fx= op 163) (and (fx>= op 128) (fx<= op 143))) (list 1 0))
-        ((fx= op 49) (list 1 5))
-        ((fx= op 162) (list 1 15))
+        ((fx= op 5) (list 1 2051)) ((fx= op 11) (list 0)) ((or (fx= op 31) (fx= op 163) (and (fx>= op 128) (fx<= op 143))) (list 1 0)) ((fx= op 49) (list 1 5)) ((fx= op 162) (list 1 15))
         ((or (and (fx>= op 64) (fx<= op 79)) (fx= op 175) (fx= op 182) (fx= op 183) (fx= op 190) (fx= op 191)
              (fx= op 188) (fx= op 189) (fx= op 184) (fx= op 44) (fx= op 45) (fx= op 80) (fx= op 197) (fx= op 215))
          (list 1 (xa-dwl-bit reg)))
         ((or (and (fx>= op 144) (fx<= op 159)) (fx= op 171) (fx= op 179) (fx= op 187) (fx= op 164) (fx= op 165)
              (fx= op 172) (fx= op 173) (fx= op 126))
          (xa-dwl-rm-write m rex))
-        ((fx= op 186) (if (fx= (fxand (fxshr m 3) 7) 4) (list 1 0) (xa-dwl-rm-write m rex)))
-        ((and (fx>= op 200) (fx<= op 207)) (list 1 (xa-dwl-bit (xa-dwl-opreg op rex))))
+        ((fx= op 186) (if (fx= (fxand (fxshr m 3) 7) 4) (list 1 0) (xa-dwl-rm-write m rex))) ((and (fx>= op 200) (fx<= op 207)) (list 1 (xa-dwl-bit (xa-dwl-opreg op rex))))
         ((or (fx= op 16) (fx= op 17) (fx= op 40) (fx= op 41) (fx= op 46) (fx= op 47) (and (fx>= op 81) (fx<= op 95))
              (fx= op 110) (fx= op 194) (fx= op 198) (fx= op 214) (fx= op 127) (fx= op 111))
          (list 1 0))
@@ -326,15 +300,12 @@
 ;; AArch64 branch, exception and system register effects.
 (def- xa-dwl-eff-a64-br (w)
   (cond
-    ((fx= (fxand w 4227858432) 335544320) (list 0))
-    ((fx= (fxand w 4227858432) 2483027968) (list 3))
+    ((fx= (fxand w 4227858432) 335544320) (list 0)) ((fx= (fxand w 4227858432) 2483027968) (list 3))
     ((or (fx= (fxand w 4278190096) 1409286144)
          (fx= (fxand w 2113929216) 872415232)
          (fx= (fxand w 2113929216) 905969664))
      (list 1 0))
-    ((fx= (fxand w 4294966303) 3592355840) (list 0))
-    ((fx= (fxand w 4294966303) 3594452992) (list 3))
-    ((fx= (fxand w 4294966303) 3596550144) (list 0))
+    ((fx= (fxand w 4294966303) 3592355840) (list 0)) ((fx= (fxand w 4294966303) 3594452992) (list 3)) ((fx= (fxand w 4294966303) 3596550144) (list 0))
     ((or (fx= (fxand w 4292870175) 3558866944) (fx= (fxshr w 16) 0)) (list 0))
     ((or (and (fx= (fxand w 4294967071) 3573751839) (fx<= w 3573751999))
          (fx= (fxand w 4294967103) 3573752863)
@@ -409,10 +380,7 @@
 (def xa-dwl-effect-a64 (w)
   (let ((op0 (fxand (fxshr w 25) 15)))
     (cond
-      ((fx= (fxand op0 14) 10) (xa-dwl-eff-a64-br w))
-      ((fx= (fxand op0 14) 8) (xa-dwl-eff-a64-imm w))
-      ((fx= (fxand op0 5) 4) (xa-dwl-eff-a64-ldst w))
-      ((fx= (fxand op0 7) 5) (xa-dwl-eff-a64-reg w))
+      ((fx= (fxand op0 14) 10) (xa-dwl-eff-a64-br w)) ((fx= (fxand op0 14) 8) (xa-dwl-eff-a64-imm w)) ((fx= (fxand op0 5) 4) (xa-dwl-eff-a64-ldst w)) ((fx= (fxand op0 7) 5) (xa-dwl-eff-a64-reg w))
       ((fx= (fxand op0 7) 7) (xa-dwl-eff-a64-fp w))
       (t (if (fx= (fxshr w 16) 0) (list 0) (list 4))))))
 
@@ -439,15 +407,13 @@
       ((not (fx= (fxand rex 1) 0)) nil)
       ((fx= rm 5)
        (cond
-         ((and (fx= md 1) (fx< (fx+ mi 1) end)) (xa-dwl-s8 (char-code-at s (fx+ mi 1))))
-         ((and (fx= md 2) (fx< (fx+ mi 4) end)) (xa-dwl-s32 s (fx+ mi 1)))
+         ((and (fx= md 1) (fx< (fx+ mi 1) end)) (xa-dwl-s8 (char-code-at s (fx+ mi 1)))) ((and (fx= md 2) (fx< (fx+ mi 4) end)) (xa-dwl-s32 s (fx+ mi 1)))
          (t nil)))
       ((and (fx= rm 4) (or (fx= md 1) (fx= md 2)) (fx< (fx+ mi 1) end))
        (let ((sib (char-code-at s (fx+ mi 1))))
          (cond
            ((or (not (fx= (fxand sib 7) 5)) (not (fx= (fxand rex 2) 0)) (not (fx= (fxand (fxshr sib 3) 7) 4))) nil)
-           ((and (fx= md 1) (fx< (fx+ mi 2) end)) (xa-dwl-s8 (char-code-at s (fx+ mi 2))))
-           ((and (fx= md 2) (fx< (fx+ mi 5) end)) (xa-dwl-s32 s (fx+ mi 2)))
+           ((and (fx= md 1) (fx< (fx+ mi 2) end)) (xa-dwl-s8 (char-code-at s (fx+ mi 2)))) ((and (fx= md 2) (fx< (fx+ mi 5) end)) (xa-dwl-s32 s (fx+ mi 2)))
            (t nil))))
       (t nil))))
 
@@ -484,16 +450,13 @@
 ;; Insert integer `x` into ascending deduplicated list `xs`.
 (def- xa-dwl-slot-add (xs x acc)
   (cond
-    ((null xs) (xa-obj-wasm-bs acc (list x)))
-    ((fx= (car xs) x) (xa-obj-wasm-bs acc xs))
-    ((fx> (car xs) x) (xa-obj-wasm-bs acc (cons x xs)))
+    ((null xs) (xa-obj-wasm-bs acc (list x))) ((fx= (car xs) x) (xa-obj-wasm-bs acc xs)) ((fx> (car xs) x) (xa-obj-wasm-bs acc (cons x xs)))
     (t (xa-dwl-slot-add (cdr xs) x (cons (car xs) acc)))))
 
 ;; Remove any slot in `xs` overlapping `[lo, hi)`.
 (def- xa-dwl-slot-kill-rng (xs lo hi acc)
   (cond
-    ((null xs) (reverse acc))
-    ((and (fx< (car xs) hi) (fx> (fx+ (car xs) 8) lo)) (xa-dwl-slot-kill-rng (cdr xs) lo hi acc))
+    ((null xs) (reverse acc)) ((and (fx< (car xs) hi) (fx> (fx+ (car xs) 8) lo)) (xa-dwl-slot-kill-rng (cdr xs) lo hi acc))
     (t (xa-dwl-slot-kill-rng (cdr xs) lo hi (cons (car xs) acc)))))
 
 ;; Remove any slot in `xs` that instruction `[i, end)` / `w` may overwrite.
@@ -509,9 +472,7 @@
 ;; Intersect two ascending integer lists `a` and `b`.
 (def- xa-dwl-slots-inter (a b acc)
   (cond
-    ((or (null a) (null b)) (reverse acc))
-    ((fx= (car a) (car b)) (xa-dwl-slots-inter (cdr a) (cdr b) (cons (car a) acc)))
-    ((fx< (car a) (car b)) (xa-dwl-slots-inter (cdr a) b acc))
+    ((or (null a) (null b)) (reverse acc)) ((fx= (car a) (car b)) (xa-dwl-slots-inter (cdr a) (cdr b) (cons (car a) acc))) ((fx< (car a) (car b)) (xa-dwl-slots-inter (cdr a) b acc))
     (t (xa-dwl-slots-inter a (cdr b) acc))))
 
 ;; True when integer `x` occurs in ascending list `xs`.
@@ -554,8 +515,7 @@
 ;; Meet two dataflow states `a` and `b` (nil is top / unreached).
 (def- xa-dwl-st-meet (a b)
   (cond
-    ((null a) b)
-    ((null b) a)
+    ((null a) b) ((null b) a)
     (t
      (let ((fp (and (at a 0) (at b 0))))
        (vec fp
@@ -594,13 +554,10 @@
       ((fx= k 4) (cons 0 nil))
       (t
        (let* ((s1 (cond
-                    ((not fp-ok) nil)
-                    ((not (null spills)) (xa-dwl-apply-spills m0 s0 spills))
-                    ((null s0) nil)
+                    ((not fp-ok) nil) ((not (null spills)) (xa-dwl-apply-spills m0 s0 spills)) ((null s0) nil)
                     (t (xa-dwl-slot-kill-inst s0 s i end w x16o x17o a64 nil))))
               (m1 (cond
-                    ((not (null loads)) (xa-dwl-apply-loads m0 s0 loads a64))
-                    ((fx= k 1) (fxand m0 (xa-dwl-not (cadr eff) a64)))
+                    ((not (null loads)) (xa-dwl-apply-loads m0 s0 loads a64)) ((fx= k 1) (fxand m0 (xa-dwl-not (cadr eff) a64)))
                     ((fx= k 2)
                      (let ((dstb (xa-dwl-bit (cadr eff))))
                        (if (fx= (fxand m0 (xa-dwl-bit (nth 2 eff))) 0)
@@ -698,8 +655,7 @@
 (def- xa-dwl-df-fix (decs s off fnlen tgts jt-rels in-map left inv-mask a64 rk)
   (let ((r (xa-dwl-df-sweep decs s off fnlen tgts jt-rels in-map nil nil nil inv-mask a64 rk)))
     (cond
-      ((not (cdr r)) (car r))
-      ((fx<= left 0) nil)
+      ((not (cdr r)) (car r)) ((fx<= left 0) nil)
       (t (xa-dwl-df-fix decs s off fnlen tgts jt-rels (car r) (fx- left 1) inv-mask a64 rk)))))
 
 ;; Lowest register of a non-zero mask.
@@ -714,9 +670,7 @@
 ;; True when `home` (integer GPR or `(mem . fp-off)`) is still valid in parameter state `p` (`(mask . slots)`).
 (def- xa-dwl-home-valid-p (home p)
   (cond
-    ((null home) nil)
-    ((numberp home) (not (fx= (fxand (car p) (xa-dwl-bit home)) 0)))
-    ((and (pairp home) (eq (car home) 'mem)) (xa-dwl-slot-has-p (cdr p) (cdr home)))
+    ((null home) nil) ((numberp home) (not (fx= (fxand (car p) (xa-dwl-bit home)) 0))) ((and (pairp home) (eq (car home) 'mem)) (xa-dwl-slot-has-p (cdr p) (cdr home)))
     (t nil)))
 
 ;; Choose the best home for parameter state `p`: keep `cur-home` if still valid, else prefer callee-saved GPR,
@@ -727,9 +681,7 @@
     (t
      (let* ((m (car p)) (csm (fxand m (xa-dwl-cs-pref-mask a64))))
        (cond
-         ((not (fx= csm 0)) (xa-dwl-low csm 0))
-         ((not (fx= m 0)) (xa-dwl-low m 0))
-         ((pairp (cdr p)) (cons 'mem (car (cdr p))))
+         ((not (fx= csm 0)) (xa-dwl-low csm 0)) ((not (fx= m 0)) (xa-dwl-low m 0)) ((pairp (cdr p)) (cons 'mem (car (cdr p))))
          (t nil))))))
 
 ;; Update per-parameter range accumulators `#(home start end ranges)` for instruction `[rel, nxt)` with state `ps`.
@@ -788,8 +740,7 @@
 ;; Collect function-relative jump-table target offsets from sorted absolute `jts` within `[flo, fhi)`.
 (def- xa-dwl-jt-rel-list (jts flo fhi acc)
   (cond
-    ((or (null jts) (fx>= (car jts) fhi)) (reverse acc))
-    ((fx< (car jts) flo) (xa-dwl-jt-rel-list (cdr jts) flo fhi acc))
+    ((or (null jts) (fx>= (car jts) fhi)) (reverse acc)) ((fx< (car jts) flo) (xa-dwl-jt-rel-list (cdr jts) flo fhi acc))
     (t (xa-dwl-jt-rel-list (cdr jts) flo fhi (cons (fx- (car jts) flo) acc)))))
 
 ;; Count occurrences of each internal branch target offset in `xs`.
@@ -908,8 +859,7 @@
     (vec i 0 f2f3)
     (let ((b (char-code-at s i)))
       (cond
-        ((xa-dwc-legacy-pfx-p b) (xa-dwl-x64-pfx s (fx+ i 1) end (or f2f3 (fx= b 242) (fx= b 243))))
-        ((and (fx>= b 64) (fx<= b 79)) (vec (fx+ i 1) b f2f3))
+        ((xa-dwc-legacy-pfx-p b) (xa-dwl-x64-pfx s (fx+ i 1) end (or f2f3 (fx= b 242) (fx= b 243)))) ((and (fx>= b 64) (fx<= b 79)) (vec (fx+ i 1) b f2f3))
         (t (vec i 0 f2f3))))))
 
 ;; True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`.
@@ -984,8 +934,7 @@
               (t nil)))
            ((fx= base 4)
             (cond
-              ((or (not no-idx) (fx<= foff 0)) (not def-p))
-              ((fx= md 0) (let ((eff (fx- 0 foff))) (and (fx< eff (fx+ val 8)) (fx> (fx+ eff sz) val))))
+              ((or (not no-idx) (fx<= foff 0)) (not def-p)) ((fx= md 0) (let ((eff (fx- 0 foff))) (and (fx< eff (fx+ val 8)) (fx> (fx+ eff sz) val))))
               ((and (fx= md 1) (fx< (fx+ mi 2) end))
                (let ((eff (fx- (xa-dwl-s8 (char-code-at s (fx+ mi 2))) foff)))
                  (and (fx< eff (fx+ val 8)) (fx> (fx+ eff sz) val))))
@@ -1010,8 +959,7 @@
           ((not has-b) nil)
           ((fx= (fxand w 973078528) 671088640)
            (cond
-             ((not (fx= (fxand w 4194304) 0)) nil)
-             ((null boff) (not def-p))
+             ((not (fx= (fxand w 4194304) 0)) nil) ((null boff) (not def-p))
              (t
               (let* ((imm7 (fxand (fxshr w 15) 127))
                      (si7 (if (fx>= imm7 64) (fx- imm7 128) imm7))
@@ -1022,8 +970,7 @@
           ((fx= (fxand w 989855744) 939524096)
            (let ((opc (fxand (fxshr w 22) 3)))
              (cond
-               ((not (or (fx= opc 0) (and v (fx= opc 2)))) nil)
-               ((or (null boff) (not (fx= (fxand w 3072) 0))) (not def-p))
+               ((not (or (fx= opc 0) (and v (fx= opc 2)))) nil) ((or (null boff) (not (fx= (fxand w 3072) 0))) (not def-p))
                (t
                 (let* ((imm9 (fxand (fxshr w 12) 511))
                        (d (fx+ boff (if (fx>= imm9 256) (fx- imm9 512) imm9)))
@@ -1032,8 +979,7 @@
           ((fx= (fxand w 989855744) 956301312)
            (let ((opc (fxand (fxshr w 22) 3)))
              (cond
-               ((not (or (fx= opc 0) (and v (fx= opc 2)))) nil)
-               ((null boff) (not def-p))
+               ((not (or (fx= opc 0) (and v (fx= opc 2)))) nil) ((null boff) (not def-p))
                (t
                 (let* ((imm12 (fxand (fxshr w 10) 4095))
                        (sz (if (and v (fx= opc 2)) 16 (fxshl 1 (fxand (fxshr w 30) 3))))
@@ -1069,9 +1015,7 @@
       0
       (let ((op (char-code-at s oi)))
         (cond
-          ((or (fx= op 196) (fx= op 197)) -1)
-          ((not (fx= op 15)) 0)
-          ((fx>= (fx+ oi 2) end) 0)
+          ((or (fx= op 196) (fx= op 197)) -1) ((not (fx= op 15)) 0) ((fx>= (fx+ oi 2) end) 0)
           (t
            (let* ((op2 (char-code-at s (fx+ oi 1)))
                   (m (char-code-at s (fx+ oi 2)))
@@ -1139,9 +1083,7 @@
               (eff (if a64 (xa-dwl-effect-a64 (xa-dwa-word s i)) (xa-dwl-effect s i end)))
               (k (car eff)))
          (cond
-           ((fx= k 1) (not (fx= (fxand (cadr eff) bit) 0)))
-           ((fx= k 2) (fx= (cadr eff) r))
-           ((fx= k 3) (or (fx= r 0) (if a64 (fx= r 1) (fx= r 2))))
+           ((fx= k 1) (not (fx= (fxand (cadr eff) bit) 0))) ((fx= k 2) (fx= (cadr eff) r)) ((fx= k 3) (or (fx= r 0) (if a64 (fx= r 1) (fx= r 2))))
            (t nil))))
       (t
        (let* ((r (cdr xloc))
@@ -1149,8 +1091,7 @@
               (eff (if a64 (xa-dwl-effect-a64 w) (xa-dwl-effect s i end)))
               (fpm (if a64 (xa-dwl-fp-write-mask-a64 w) (xa-dwl-fp-write-mask-x64 s i end))))
          (cond
-           ((fx= (car eff) 3) (fx= r 0))
-           ((fx< fpm 0) nil)
+           ((fx= (car eff) 3) (fx= r 0)) ((fx< fpm 0) nil)
            (t (not (fx= (fxand fpm (fxshl 1 r)) 0)))))))))
 
 ;; Collect sorted addresses of jump-table landing labels (`xjta_`/`xjtd_`/`xjtb_`) in `tbl` within `[lo, hi)`.
@@ -1167,8 +1108,7 @@
 ;; Mark any jump-table landing addresses in `jts` falling within `[flo, fhi)` as internal branch targets in `tcnt`.
 (def- xa-dwl-add-jt-targets (jts flo fhi tcnt)
   (cond
-    ((or (null jts) (fx>= (car jts) fhi)) tcnt)
-    ((fx< (car jts) flo) (xa-dwl-add-jt-targets (cdr jts) flo fhi tcnt))
+    ((or (null jts) (fx>= (car jts) fhi)) tcnt) ((fx< (car jts) flo) (xa-dwl-add-jt-targets (cdr jts) flo fhi tcnt))
     (t
      (let ((rel (fx- (car jts) flo)))
        (xa-dwl-add-jt-targets (cdr jts) flo fhi (put tcnt rel (fx+ (if (has tcnt rel) (get tcnt rel) 0) 1)))))))
@@ -1202,8 +1142,7 @@
            (k (xa-dwc-pk-kind pk)) (a (xa-dwc-pk-arg pk))
            (tgt-p (and (mapp tcnt) (has tcnt rel))))
       (cond
-        ((and tgt-p (not (fx= delta 0))) (cons 0 nil))
-        ((and (fx= k 3) (fx> a 0)) (xa-dwl-x64-rsp-body (cdr decs) tcnt fnlen pro (fx+ delta a) fmap rk))
+        ((and tgt-p (not (fx= delta 0))) (cons 0 nil)) ((and (fx= k 3) (fx> a 0)) (xa-dwl-x64-rsp-body (cdr decs) tcnt fnlen pro (fx+ delta a) fmap rk))
         ((and (fx= k 4) (fx> a 0) (fx>= delta a))
          (xa-dwl-x64-rsp-body (cdr decs) tcnt fnlen pro (fx- delta a) fmap rk))
         ((fx= k 7)
@@ -1247,8 +1186,7 @@
            (t (cons 0 nil))))
         ((and (mapp tcnt) (has tcnt rel))
          (if (fx> off 0) (xa-dwl-x64-rsp-body decs tcnt fnlen off 0 (map) rk) (cons 0 nil)))
-        ((fx= k 1) (xa-dwl-x64-rsp-pro (cdr decs) tcnt fnlen t (fx+ off 8) rk))
-        ((and (fx= k 3) (fx> a 0)) (xa-dwl-x64-rsp-pro (cdr decs) tcnt fnlen t (fx+ off a) rk))
+        ((fx= k 1) (xa-dwl-x64-rsp-pro (cdr decs) tcnt fnlen t (fx+ off 8) rk)) ((and (fx= k 3) (fx> a 0)) (xa-dwl-x64-rsp-pro (cdr decs) tcnt fnlen t (fx+ off a) rk))
         (t (if (fx> off 0) (xa-dwl-x64-rsp-body decs tcnt fnlen off 0 (map) rk) (cons 0 nil)))))))
 
 ;; Look up exact `rbp - rsp` offset at instruction offset `rel`, or `0` if unknown.
@@ -1274,8 +1212,7 @@
             ((eq tag 'mem)
              (let ((td (xa-dwl-frame-teardown-p pk a64)))
                (cond
-                 ((or td (fx= k 4)) i)
-                 ((fx= k 0) nxt)
+                 ((or td (fx= k 4)) i) ((fx= k 0) nxt)
                  ((if a64
                     (xa-dwl-a64-fp-store-p w (cdr xloc) x16o x17o nil)
                     (xa-dwl-x64-fp-store-p s (fx+ off i) (fx+ off nxt) (cdr xloc) nil (xa-dwl-x64-foff-at rsp-info i)))
@@ -1284,24 +1221,20 @@
                   (let ((nx (if a64 (xa-dwl-a64-track-x1617 w eff x16o x17o) nil)))
                     (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc
                       (if a64 (car nx) nil) (if a64 (cdr nx) nil) rsp-info a64))))))
-            ((fx= k 4) i)
-            ((fx= k 0) nxt)
+            ((fx= k 4) i) ((fx= k 0) nxt)
             ((eq tag 'gpr)
              (let* ((r (cdr xloc))
                     (bit (if a64 (xa-dwl-a64-bit r) (xa-dwl-bit r)))
                     (cs (xa-dws-cs-gpr-p r a64)))
                (cond
-                 ((and (fx= k 3) (not cs)) i)
-                 ((and (fx= k 1) (not (fx= (fxand (cadr eff) bit) 0))) i)
-                 ((and (fx= k 2) (fx= (cadr eff) r)) i)
+                 ((and (fx= k 3) (not cs)) i) ((and (fx= k 1) (not (fx= (fxand (cadr eff) bit) 0))) i) ((and (fx= k 2) (fx= (cadr eff) r)) i)
                  (t (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc x16o x17o rsp-info a64)))))
             (t
              (let* ((r (cdr xloc))
                     (cs-fp (and a64 (fx>= r 8) (fx<= r 15)))
                     (fpm (if a64 (xa-dwl-fp-write-mask-a64 w) (xa-dwl-fp-write-mask-x64 s (fx+ off i) (fx+ off nxt)))))
                (cond
-                 ((and (fx= k 3) (not cs-fp)) i)
-                 ((or (fx< fpm 0) (not (fx= (fxand fpm (fxshl 1 r)) 0))) i)
+                 ((and (fx= k 3) (not cs-fp)) i) ((or (fx< fpm 0) (not (fx= (fxand fpm (fxshl 1 r)) 0))) i)
                  (t (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc x16o x17o rsp-info a64)))))))))))
 
 ;; Recover `(x16o . x17o)` offsets relative to `x29` from up to two straight-line AArch64 instructions before `rel`.
@@ -1350,8 +1283,7 @@
 ;; Find the first label in `lbls` that has an entry in `m`, returning `(lbl . val)` or nil.
 (def- xa-dwl-find-fn-entry (lbls m)
   (cond
-    ((or (null lbls) (not (mapp m))) nil)
-    ((has m (car lbls)) (cons (car lbls) (get m (car lbls))))
+    ((or (null lbls) (not (mapp m))) nil) ((has m (car lbls)) (cons (car lbls) (get m (car lbls))))
     (t (xa-dwl-find-fn-entry (cdr lbls) m))))
 
 ;; Append one `.debug_loc` single-range list `(saddr, eaddr, expr)` at offset `pos`, returning `(bytes . relocs)`.
@@ -1396,8 +1328,7 @@
            (fb (if (and (null hit0) (fx> (vec-len rec) 7)) (at rec 7) nil))
            (hit
              (cond
-               ((not (null hit0)) hit0)
-               ((vecp fb) (xa-dwl-try-one-var fb fstarts flo fhi img vb tcnt nofall pmap rsp-info a64))
+               ((not (null hit0)) hit0) ((vecp fb) (xa-dwl-try-one-var fb fstarts flo fhi img vb tcnt nofall pmap rsp-info a64))
                (t nil))))
       (xa-dwl-collect-raw-vars (cdr recs) fstarts flo fhi img vb tcnt nofall pmap rsp-info a64
         (if (null hit) acc (cons hit acc))))))
@@ -1474,8 +1405,7 @@
     ((stringp ty)
      (let ((s (string-downcase ty)))
        (if (or (xa-dw-prefix-p s "struct:") (xa-dw-prefix-p s "data:")) s "val")))
-    ((symbolp ty) (xa-dwl-param-type-key (symbol-to-string ty)))
-    ((pairp ty) (xa-dwl-param-type-key (car ty)))
+    ((symbolp ty) (xa-dwl-param-type-key (symbol-to-string ty))) ((pairp ty) (xa-dwl-param-type-key (car ty)))
     (t "val")))
 
 ;; Parameter type-key list for function `name` from `ftypes` (nil when unavailable).
@@ -1551,19 +1481,15 @@
 ;; Return `(cons size align)` for a C11 scalar struct field type, or nil if invalid.
 (def- xa-ffi-cs-field-szal (fty)
   (cond
-    ((or (equal fty "i8") (equal fty "u8") (equal fty "bool")) '(1 . 1))
-    ((or (equal fty "i16") (equal fty "u16")) '(2 . 2))
-    ((or (equal fty "i32") (equal fty "u32") (equal fty "f32")) '(4 . 4))
+    ((or (equal fty "i8") (equal fty "u8") (equal fty "bool")) '(1 . 1)) ((or (equal fty "i16") (equal fty "u16")) '(2 . 2)) ((or (equal fty "i32") (equal fty "u32") (equal fty "f32")) '(4 . 4))
     ((or (equal fty "i64") (equal fty "u64") (equal fty "f64") (equal fty "c-ptr")) '(8 . 8))
     (t nil)))
 
 ;; Map C11 struct field type token to exact C11/C99 type spelling.
 (def- xa-ffi-cs-field-c99 (fty)
   (cond
-    ((equal fty "i8") "int8_t") ((equal fty "u8") "uint8_t") ((equal fty "bool") "bool")
-    ((equal fty "i16") "int16_t") ((equal fty "u16") "uint16_t")
-    ((equal fty "i32") "int32_t") ((equal fty "u32") "uint32_t") ((equal fty "f32") "float")
-    ((equal fty "i64") "int64_t") ((equal fty "u64") "uint64_t") ((equal fty "f64") "double")
+    ((equal fty "i8") "int8_t") ((equal fty "u8") "uint8_t") ((equal fty "bool") "bool") ((equal fty "i16") "int16_t") ((equal fty "u16") "uint16_t")
+    ((equal fty "i32") "int32_t") ((equal fty "u32") "uint32_t") ((equal fty "f32") "float") ((equal fty "i64") "int64_t") ((equal fty "u64") "uint64_t") ((equal fty "f64") "double")
     ((equal fty "c-ptr") "void *") (t "int64_t")))
 
 ;; Align non-negative integer `off` up to power-of-two `al`.
@@ -1577,8 +1503,7 @@
   (if (null raw)
     (let ((tot (xa-ffi-cs-align off max-al)))
       (cond
-        ((null acc) (error (cat "FFI error in " (cat ctx ": c-struct requires at least one field"))))
-        ((fx> tot 4096) (error (cat "FFI error in " (cat ctx ": c-struct exceeds 4096-byte limit"))))
+        ((null acc) (error (cat "FFI error in " (cat ctx ": c-struct requires at least one field")))) ((fx> tot 4096) (error (cat "FFI error in " (cat ctx ": c-struct exceeds 4096-byte limit"))))
         (t (list (reverse acc) tot max-al))))
     (let ((f (car raw)))
       (if (or (null (pairp f)) (not (fx= (xa-ffi-list-len f) 2)) (null (symbolp (car f))))
@@ -1870,8 +1795,7 @@
 ;; Count `(cons ngpr nxmm)` required by SysV eightbyte class list `ebs`.
 (def- xa-ffi-sysv-eb-cnt (ebs ng nx)
   (cond
-    ((null ebs) (cons ng nx))
-    ((eq (car ebs) 'sse) (xa-ffi-sysv-eb-cnt (cdr ebs) ng (fx+ nx 1)))
+    ((null ebs) (cons ng nx)) ((eq (car ebs) 'sse) (xa-ffi-sysv-eb-cnt (cdr ebs) ng (fx+ nx 1)))
     (t (xa-ffi-sysv-eb-cnt (cdr ebs) (fx+ ng 1) nx))))
 
 ;; Assign concrete SysV `(kind . reg-idx)` slots for eightbyte classes `ebs` starting at `(gi, fi)`.
@@ -1909,8 +1833,7 @@
 ;; Classify SysV AMD64 C-struct export signature: returns `(cons ret-cls param-cls-list)`.
 (def xa-ffi-classify-sysv-cstruct (ps rty)
   (let* ((rcls (cond
-                 ((not (xa-ffi-c-struct-ty-p rty)) 'scalar)
-                 ((fx> (nth 3 rty) 16) (list 'sret (nth 3 rty)))
+                 ((not (xa-ffi-c-struct-ty-p rty)) 'scalar) ((fx> (nth 3 rty) 16) (list 'sret (nth 3 rty)))
                  (t (list 'regs (xa-ffi-sysv-cs-ebs rty) (nth 3 rty)))))
          (gi0 (if (and (pairp rcls) (eq (car rcls) 'sret)) 1 0)))
     (cons rcls (xa-ffi-sysv-cls-ps ps gi0 0 0 nil))))
@@ -1918,9 +1841,7 @@
 ;; Emit x86-64 zero-initialization of `n` bytes starting at `[breg + off]` (uses `rax = 0`).
 (def- xa-fsc-x64-zero-mem (breg off n acc)
   (cond
-    ((fx<= n 0) acc)
-    ((fx>= n 8) (xa-fsc-x64-zero-mem breg (fx+ off 8) (fx- n 8) (xa-cl4 3 breg off 0 acc)))
-    ((fx>= n 4) (xa-fsc-x64-zero-mem breg (fx+ off 4) (fx- n 4) (xa-cl4 136 breg off 0 acc)))
+    ((fx<= n 0) acc) ((fx>= n 8) (xa-fsc-x64-zero-mem breg (fx+ off 8) (fx- n 8) (xa-cl4 3 breg off 0 acc))) ((fx>= n 4) (xa-fsc-x64-zero-mem breg (fx+ off 4) (fx- n 4) (xa-cl4 136 breg off 0 acc)))
     ((fx>= n 2) (xa-fsc-x64-zero-mem breg (fx+ off 2) (fx- n 2) (xa-cl4 144 breg off 0 acc)))
     (t (xa-fsc-x64-zero-mem breg (fx+ off 1) (fx- n 1) (xa-cl4 39 breg off 0 acc)))))
 
@@ -1990,17 +1911,14 @@
            (sfx (cat cs (cat "_" (str ci))))
            (a0 (cond
                  (is-sret (if (eq (car rcls) 'sret) (xa-cl3 1 0 3 acc) (xa-cl4 14 0 4 out-off acc)))
-                 ((eq (car c) 'cs-regs) (xa-cl4 14 0 4 bo acc))
-                 ((eq (car c) 'cs-stk) (xa-cl4 14 0 5 (fx+ 16 (nth 2 c)) acc))
-                 ((eq (car c) 'gpr) (xa-cl4 2 0 4 (fx+ gsave (fx* (nth 1 c) 8)) acc))
+                 ((eq (car c) 'cs-regs) (xa-cl4 14 0 4 bo acc)) ((eq (car c) 'cs-stk) (xa-cl4 14 0 5 (fx+ 16 (nth 2 c)) acc)) ((eq (car c) 'gpr) (xa-cl4 2 0 4 (fx+ gsave (fx* (nth 1 c) 8)) acc))
                  ((eq (car c) 'xmm) (xa-cl4 (if (equal fty "f32") 114 95) 15 4 (fx+ xsave (fx* (nth 1 c) 8)) acc))
                  ((eq (car c) 'stk)
                   (if is-fp (xa-cl4 (if (equal fty "f32") 114 95) 15 5 (fx+ 16 (nth 1 c)) acc)
                     (xa-cl4 2 0 5 (fx+ 16 (nth 1 c)) acc)))
                  (t acc)))
            (a1 (cond
-                 ((equal fty "f32") (xa-fsc-x64-cs-put-arg t stk-p dst doff (cons '(116 15 15) a0)))
-                 ((equal fty "f64") (xa-fsc-x64-cs-put-arg t stk-p dst doff a0))
+                 ((equal fty "f32") (xa-fsc-x64-cs-put-arg t stk-p dst doff (cons '(116 15 15) a0))) ((equal fty "f64") (xa-fsc-x64-cs-put-arg t stk-p dst doff a0))
                  ((equal aty "i64") (xa-fsc-x64-cs-put-arg nil stk-p dst doff a0))
                  ((equal fty "i32") (xa-fsc-x64-cs-put-arg nil stk-p dst doff (->> a0 (cons '(145 32 0 0)) (cons '(34 0 3)))))
                  ((equal fty "u32") (xa-fsc-x64-cs-put-arg nil stk-p dst doff (->> a0 (cons '(56 0 0)) (cons '(34 0 3)))))
@@ -2068,8 +1986,7 @@
          (a5 (xa-fsc-x64-cs-marshal eps fps pcls pboffs norm-ps raw-ps 0 0 0 0 gsave xsave big-base rcls out-off cs l-ovf a4))
          (a6 (xa-cl2 9 flbl a5))
          (a7 (cond
-               ((and (pairp rcls) (eq (car rcls) 'sret)) (xa-cl3 1 0 3 a6))
-               ((and (pairp rcls) (eq (car rcls) 'regs)) (xa-fsc-x64-cs-ret-regs (nth 1 rcls) out-off 0 0 0 a6))
+               ((and (pairp rcls) (eq (car rcls) 'sret)) (xa-cl3 1 0 3 a6)) ((and (pairp rcls) (eq (car rcls) 'regs)) (xa-fsc-x64-cs-ret-regs (nth 1 rcls) out-off 0 0 0 a6))
                (t (xa-fsc-x64-ret-pub ert rty-air cs (and (not has-pa) (fx= nbig 0)) a6))))
          (a8 (->> a7 (xa-cl3 11 4 fsz)
                (xa-rev-prepend (if has-pa '((19 13) (19 12) (19 3) (19 5) (21)) '((19 3) (19 5) (21))))))
@@ -2124,9 +2041,7 @@
            (stk (if fp (fx>= fi 8) (fx>= gi 6)))
            (dst (cond (fp fi) (stk 0) (t (nth gi '(7 6 2 1 8 9)))))
            (a0 (cond
-                 ((eq (car c) 'cs-regs) (xa-cl4 14 0 4 bo acc))
-                 ((eq (car c) 'cs-stk) (xa-cl4 14 0 5 (fx+ 16 (nth 2 c)) acc))
-                 ((eq (car c) 'gpr) (xa-cl4 2 0 4 (fx+ gsave (fx* (nth 1 c) 8)) acc))
+                 ((eq (car c) 'cs-regs) (xa-cl4 14 0 4 bo acc)) ((eq (car c) 'cs-stk) (xa-cl4 14 0 5 (fx+ 16 (nth 2 c)) acc)) ((eq (car c) 'gpr) (xa-cl4 2 0 4 (fx+ gsave (fx* (nth 1 c) 8)) acc))
                  ((eq (car c) 'xmm)
                   (xa-cl4 (if (equal ty "f32") 114 95) 15 4 (fx+ xsave (fx* (nth 1 c) 8)) acc))
                  ((eq (car c) 'stk)
@@ -2355,8 +2270,7 @@
            (had-lead-u (car r))
            (core (cdr r))
            (s1 (cond
-                 ((fx= (len core) 0) (cat "arg" (str idx)))
-                 ((or had-lead-u (not (xa-ffi-c-ident-start-p (at core 0)))) (cat "p_" core))
+                 ((fx= (len core) 0) (cat "arg" (str idx))) ((or had-lead-u (not (xa-ffi-c-ident-start-p (at core 0)))) (cat "p_" core))
                  (t core))))
       (if (xa-ffi-c-header-top-reserved-p s1) (cat "p_" s1) s1))))
 
@@ -2470,9 +2384,7 @@
        (xa-be-a64-emit-store-off 'x 16 31 (nth 1 c) 17)))
     ((eq (car c) 'stk)
      (let ((wk (cond ((equal ty "f64") 'd) ((equal ty "f32") 's)
-                     ((not apple-p) 'x)
-                     ((or (equal ty "bool") (equal ty "i8") (equal ty "u8")) 'b)
-                     ((or (equal ty "i16") (equal ty "u16")) 'h)
+                     ((not apple-p) 'x) ((or (equal ty "bool") (equal ty "i8") (equal ty "u8")) 'b) ((or (equal ty "i16") (equal ty "u16")) 'h)
                      ((or (equal ty "i32") (equal ty "u32")) 'w) (t 'x))))
        (if (or (eq wk 'd) (eq wk 's))
          (->> st (xa-be-a64-emit-load-off wk 30 31 op-off 17)
@@ -2538,8 +2450,7 @@
 ;; Capture a register struct or scalar result before frame teardown; x8 sret needs no capture.
 (def- xa-cs-a64-capture (rcls rtok off st)
   (cond
-    ((and (pairp rcls) (eq (car rcls) 'hfa)) (xa-cs-a64-capture-hfa (nth 1 rcls) (nth 2 rcls) off 0 st))
-    ((and (pairp rcls) (eq (car rcls) 'gprs)) (xa-cs-a64-capture-gprs (nth 1 rcls) off 0 st))
+    ((and (pairp rcls) (eq (car rcls) 'hfa)) (xa-cs-a64-capture-hfa (nth 1 rcls) (nth 2 rcls) off 0 st)) ((and (pairp rcls) (eq (car rcls) 'gprs)) (xa-cs-a64-capture-gprs (nth 1 rcls) off 0 st))
     ((eq rcls 'scalar)
      (cond ((equal rtok "void") st)
            ((or (equal rtok "f64") (equal rtok "f32")) (xa-be-a64-emit-store-off 'd 0 31 off 17 st))
@@ -2559,8 +2470,7 @@
        (->> st (xa-be-a64-emit-load-off 'x 9 31 op-off 17) (xa-cs-a64-copy 9 0 31 off 0 sz)))
       ((eq rcls 'scalar)
        (cond ((equal rtok "void") st)
-             ((equal rtok "f32") (xa-be-a64-emit-load-off 's 0 31 off 17 st))
-             ((equal rtok "f64") (xa-be-a64-emit-load-off 'd 0 31 off 17 st))
+             ((equal rtok "f32") (xa-be-a64-emit-load-off 's 0 31 off 17 st)) ((equal rtok "f64") (xa-be-a64-emit-load-off 'd 0 31 off 17 st))
              (t (xa-be-a64-emit-load-off 'x 0 31 off 17 st))))
       (t st))))
 
@@ -2692,8 +2602,7 @@
 ;; Load opcode and alignment for a scalarized field as `(cons opcode align)`.
 (def- xa-cs-wasm-load-op (ty)
   (cond ((or (equal ty "i64") (equal ty "u64")) '(41 . 3)) ((equal ty "f64") '(43 . 3))
-        ((equal ty "f32") '(42 . 2)) ((equal ty "i8") '(44 . 0))
-        ((or (equal ty "u8") (equal ty "bool")) '(45 . 0)) ((equal ty "i16") '(46 . 1))
+        ((equal ty "f32") '(42 . 2)) ((equal ty "i8") '(44 . 0)) ((or (equal ty "u8") (equal ty "bool")) '(45 . 0)) ((equal ty "i16") '(46 . 1))
         ((equal ty "u16") '(47 . 1)) (t '(40 . 2))))
 
 ;; Store opcode and alignment for a scalarized field as `(cons opcode align)`.

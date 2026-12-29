@@ -37,10 +37,7 @@
 ;; Tests whether every element of a proper list is an effect token or a nested effect list.
 (def- xa-tref-efflist-p (xs)
   (cond
-    ((null xs) t)
-    ((null (pairp xs)) nil)
-    ((xa-tref-efftok-p (car xs)) (xa-tref-efflist-p (cdr xs)))
-    ((and (pairp (car xs)) (xa-tref-efflist-p1 (car xs))) (xa-tref-efflist-p (cdr xs)))
+    ((null xs) t) ((null (pairp xs)) nil) ((xa-tref-efftok-p (car xs)) (xa-tref-efflist-p (cdr xs))) ((and (pairp (car xs)) (xa-tref-efflist-p1 (car xs))) (xa-tref-efflist-p (cdr xs)))
     (t nil)))
 
 ;; Indirection keeping `xa-tref-efflist-p` free of non-tail direct self-recursion.
@@ -50,8 +47,7 @@
 ;; list of them (`(!io !fs)`). A type target never qualifies (uniqueness-annotated types are not effect tokens).
 (def xa-tref-effarg-p (x)
   (cond
-    ((symbolp x) (xa-tref-efftok-p x))
-    ((pairp x) (and (xa-asm-proper-list-p x) (xa-tref-efflist-p x)))
+    ((symbolp x) (xa-tref-efftok-p x)) ((pairp x) (and (xa-asm-proper-list-p x) (xa-tref-efflist-p x)))
     (t nil)))
 
 ;; Splits trailing effect arguments off an application's argument list, returning `(types . effect-args)`.
@@ -71,18 +67,13 @@
 ;; Byte walk of `xa-tref-str-lt`.
 (def- xa-tref-str-lt-loop (a b i na nb)
   (cond
-    ((>= i nb) nil)
-    ((>= i na) t)
-    ((< (at a i) (at b i)) t)
-    ((> (at a i) (at b i)) nil)
+    ((>= i nb) nil) ((>= i na) t) ((< (at a i) (at b i)) t) ((> (at a i) (at b i)) nil)
     (t (xa-tref-str-lt-loop a b (+ i 1) na nb))))
 
 ;; Inserts one string into a sorted, duplicate-free list.
 (def- xa-tref-ins (s xs acc)
   (cond
-    ((null xs) (xa-obj-wasm-bs acc (list s)))
-    ((equal s (car xs)) (xa-obj-wasm-bs acc xs))
-    ((xa-tref-str-lt s (car xs)) (xa-obj-wasm-bs acc (cons s xs)))
+    ((null xs) (xa-obj-wasm-bs acc (list s))) ((equal s (car xs)) (xa-obj-wasm-bs acc xs)) ((xa-tref-str-lt s (car xs)) (xa-obj-wasm-bs acc (cons s xs)))
     (t (xa-tref-ins s (cdr xs) (cons (car xs) acc)))))
 
 ;; Normal form of a raw effect clause under the substitution `sigma` (an AVL from `"!e"` to a normal-form set):
@@ -97,13 +88,11 @@
     acc
     (let ((x (car stk)) (rem (cdr stk)))
       (cond
-        ((null x) (xa-tref-norm-loop rem sigma acc))
-        ((pairp x) (xa-tref-norm-loop (cons (car x) (cons (cdr x) rem)) sigma acc))
+        ((null x) (xa-tref-norm-loop rem sigma acc)) ((pairp x) (xa-tref-norm-loop (cons (car x) (cons (cdr x) rem)) sigma acc))
         ((or (symbolp x) (stringp x))
          (let* ((s (string-downcase (str x))) (h (if (null sigma) nil (xa-avl-get s sigma))))
            (cond
-             ((xa-tref-pure-tok-p s) (xa-tref-norm-loop rem sigma acc))
-             ((not (null h)) (xa-tref-norm-loop rem sigma (xa-tref-union (cdr h) acc)))
+             ((xa-tref-pure-tok-p s) (xa-tref-norm-loop rem sigma acc)) ((not (null h)) (xa-tref-norm-loop rem sigma (xa-tref-union (cdr h) acc)))
              (t (xa-tref-norm-loop rem sigma (xa-tref-ins s acc nil))))))
         (t (xa-tref-norm-loop rem sigma acc))))))
 
@@ -116,16 +105,14 @@
 ;; Display text of a normal-form set for diagnostics: `!pure`, `!fs` or `(!fs !io)`.
 (def xa-tref-show (set)
   (cond
-    ((null set) "!pure")
-    ((null (cdr set)) (car set))
+    ((null set) "!pure") ((null (cdr set)) (car set))
     (t (cat "(" (cat (xa-trmp-join set " " "") ")")))))
 
 ;; Tests whether a normal-form set satisfies a required set under a variance: subset (covariant), superset
 ;; (contravariant) or equality (invariant).
 (def xa-tref-var-ok-p (var eff req)
   (cond
-    ((equal var "co") (xa-tr-eff-subset-p eff req))
-    ((equal var "contra") (xa-tr-eff-subset-p req eff))
+    ((equal var "co") (xa-tr-eff-subset-p eff req)) ((equal var "contra") (xa-tr-eff-subset-p req eff))
     (t (xa-tref-set-eq-p eff req))))
 
 ;; Diagnostic word of a variance string.
@@ -155,9 +142,7 @@
 ;; The header of a trait with its effect parameters removed (the type parameter part `xa-trmp-chk-tparams` reads).
 (def xa-tref-hdr-types (xs acc)
   (cond
-    ((null (pairp xs)) (reverse acc))
-    ((xa-sym-bang-p (car xs)) (xa-tref-hdr-types (cdr xs) acc))
-    ((and (pairp (car xs)) (xa-sym-bang-p (car (car xs)))) (xa-tref-hdr-types (cdr xs) acc))
+    ((null (pairp xs)) (reverse acc)) ((xa-sym-bang-p (car xs)) (xa-tref-hdr-types (cdr xs) acc)) ((and (pairp (car xs)) (xa-sym-bang-p (car (car xs)))) (xa-tref-hdr-types (cdr xs) acc))
     (t (xa-tref-hdr-types (cdr xs) (cons (car xs) acc)))))
 
 ;; Effect parameters `("!e" ...)` of a trait header read from the form alone (declaration-only: Pass A validates
@@ -177,8 +162,7 @@
 ;; Rule 2: every entry of a method effect clause is a capability, `!pure` or a declared effect parameter.
 (def- xa-tref-chk-clause (effs eps mdisp tdisp)
   (cond
-    ((null (pairp effs)) t)
-    ((xa-tref-eff-ok-p (car effs) eps) (xa-tref-chk-clause (cdr effs) eps mdisp tdisp))
+    ((null (pairp effs)) t) ((xa-tref-eff-ok-p (car effs) eps) (xa-tref-chk-clause (cdr effs) eps mdisp tdisp))
     (t (error (cat "Trait error: undeclared effect variable " (cat (car effs) (cat " in method " (cat mdisp
          (cat " of trait " tdisp)))))))))
 
@@ -282,8 +266,7 @@
 ;; variable becomes its rendered set, an effect list mentioning one is re-normalized; quoted data is left alone.
 (def xa-tref-subst (x sigma)
   (cond
-    ((null sigma) x)
-    ((null x) x)
+    ((null sigma) x) ((null x) x)
     ((symbolp x)
      (let ((h (xa-avl-get (string-downcase (str x)) sigma)))
        (if (and h (xa-sym-bang-p x)) (xa-tr-stub-caps (cdr h)) x)))
@@ -322,9 +305,7 @@
 ;; Tests whether a flat or nested effect list names a variable bound by `sigma`.
 (def- xa-tref-mentions-p (x sigma)
   (cond
-    ((null x) nil)
-    ((pairp x) (or (xa-tref-mentions-p1 (car x) sigma) (xa-tref-mentions-p1 (cdr x) sigma)))
-    ((symbolp x) (not (null (xa-avl-get (string-downcase (str x)) sigma))))
+    ((null x) nil) ((pairp x) (or (xa-tref-mentions-p1 (car x) sigma) (xa-tref-mentions-p1 (cdr x) sigma))) ((symbolp x) (not (null (xa-avl-get (string-downcase (str x)) sigma))))
     (t nil)))
 
 ;; Indirection keeping `xa-tref-mentions-p` free of non-tail direct self-recursion.
@@ -339,8 +320,7 @@
 ;; Replaces element `i` of a list.
 (def xa-tref-put-nth (xs i v acc)
   (cond
-    ((null (pairp xs)) (reverse acc))
-    ((equal i 0) (xa-obj-wasm-bs acc (cons v (cdr xs))))
+    ((null (pairp xs)) (reverse acc)) ((equal i 0) (xa-obj-wasm-bs acc (cons v (cdr xs))))
     (t (xa-tref-put-nth (cdr xs) (- i 1) v (cons (car xs) acc)))))
 
 ;; Trait method records instantiated at one impl's effect substitution (rules 8 and 15): parameter and result
@@ -395,8 +375,7 @@
 ;; parameters as validated lowercase `"!e"` strings.
 (def xa-tref-pimpl-split (xs tdisp tps eps seen)
   (cond
-    ((null (pairp xs)) (list (reverse tps) (reverse eps) nil))
-    ((xa-tref-where-kw-p (car xs)) (list (reverse tps) (reverse eps) (cdr xs)))
+    ((null (pairp xs)) (list (reverse tps) (reverse eps) nil)) ((xa-tref-where-kw-p (car xs)) (list (reverse tps) (reverse eps) (cdr xs)))
     ((xa-sym-bang-p (car xs))
      (let ((nm (xa-tref-evar-name (car xs))) (s (string-downcase (str (car xs)))))
        (cond
@@ -430,8 +409,7 @@
 ;; Pads a list of sets with pure sets up to length n.
 (def xa-tref-pad (sets n acc)
   (cond
-    ((<= n 0) (reverse acc))
-    ((pairp sets) (xa-tref-pad (cdr sets) (- n 1) (cons (car sets) acc)))
+    ((<= n 0) (reverse acc)) ((pairp sets) (xa-tref-pad (cdr sets) (- n 1) (cons (car sets) acc)))
     (t (xa-tref-pad nil (- n 1) (cons nil acc)))))
 
 ;; Parses the `:where` effect constraints of a parameterized impl or a generic header into
@@ -475,8 +453,7 @@
 ;; Tests whether an effect parameter occurs in the effect position of a parsed constraint list.
 (def- xa-tref-determined-p (e wcons)
   (cond
-    ((null wcons) nil)
-    ((xa-tref-in-sets-p e (nth 2 (car wcons))) t)
+    ((null wcons) nil) ((xa-tref-in-sets-p e (nth 2 (car wcons))) t)
     (t (xa-tref-determined-p e (cdr wcons)))))
 
 ;; Tests whether a name occurs in any set of a list.
@@ -486,8 +463,7 @@
 ;; Rule 9: every effect parameter of a parameterized impl is determined by one of its `:where` constraints.
 (def xa-tref-chk-determined (ieps wcons tdisp)
   (cond
-    ((null ieps) t)
-    ((xa-tref-determined-p (car ieps) wcons) (xa-tref-chk-determined (cdr ieps) wcons tdisp))
+    ((null ieps) t) ((xa-tref-determined-p (car ieps) wcons) (xa-tref-chk-determined (cdr ieps) wcons tdisp))
     (t (error (cat "Impl error: effect parameter " (cat (car ieps) (cat " of impl of trait " (cat tdisp
          " is not determined by a :where constraint"))))))))
 
@@ -565,8 +541,7 @@
          (ident (xa-trmp-tuple-ident tys))
          (ie (if (and ident (> n 0)) (xa-avl-get (cat "ie:" (xa-tr-k2 tlow ident)) ctx) nil)))
     (cond
-      ((equal n 0) nil)
-      ((not (null ie)) (cdr ie))
+      ((equal n 0) nil) ((not (null ie)) (cdr ie))
       ((or (> d (xa-tr-depth-cap)) (and ident (xa-sb-has-p (cat "i:" (xa-tr-k2 tlow ident)) ctx))) (xa-tref-pad nil n nil))
       (t (xa-tref-pimpl-effs tlow tys n ctx d)))))
 
@@ -625,8 +600,7 @@
 ;; Bare names of the header effect parameters `effenv` does not determine (they stay in a specialized header).
 (def xa-tref-undet (names effenv acc)
   (cond
-    ((null names) (reverse acc))
-    ((xa-sb-has-p (cat "!" (car names)) effenv) (xa-tref-undet (cdr names) effenv acc))
+    ((null names) (reverse acc)) ((xa-sb-has-p (cat "!" (car names)) effenv) (xa-tref-undet (cdr names) effenv acc))
     (t (xa-tref-undet (cdr names) effenv (cons (car names) acc)))))
 
 ;; The determined effect parameters of one specialization (rule 13) as an AVL `"!e"` -> set, after checking every
@@ -641,8 +615,7 @@
 ;; The effect parameters of a list that some constraint determines.
 (def- xa-tref-det-only (eps econs acc)
   (cond
-    ((null eps) (reverse acc))
-    ((xa-tref-determined-p (car eps) econs) (xa-tref-det-only (cdr eps) econs (cons (car eps) acc)))
+    ((null eps) (reverse acc)) ((xa-tref-determined-p (car eps) econs) (xa-tref-det-only (cdr eps) econs (cons (car eps) acc)))
     (t (xa-tref-det-only (cdr eps) econs acc))))
 
 ;; Rule 12 over every effect constraint of a specialization.
@@ -689,8 +662,7 @@
 ;; Expressions are walked but never rewritten, so a variable that happens to be spelled `!e` keeps its name.
 (def- xa-tref-subst-body (x sigma)
   (cond
-    ((or (null sigma) (null (pairp x))) x)
-    ((xa-trdyn-head-p x "quote") x)
+    ((or (null sigma) (null (pairp x))) x) ((xa-trdyn-head-p x "quote") x)
     ((and (xa-trdyn-head-p x "pack-dyn") (pairp (cdr x)) (xa-asm-proper-list-p x))
      (cons (car x) (cons (xa-tref-subst (nth 1 x) sigma) (xa-tref-subst-body-elems (cdr (cdr x)) sigma nil))))
     ((and (xa-trdyn-head-p x "call-c-fn") (pairp (cdr x)) (xa-asm-proper-list-p x))
@@ -853,8 +825,7 @@
 ;; Effect-variable symbols (`!e`, as symbols or strings) a list of types and sets mentions, without repeats.
 (def- xa-tref-evar-syms (stk acc)
   (cond
-    ((null stk) (reverse acc))
-    ((pairp (car stk)) (xa-tref-evar-syms (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))
+    ((null stk) (reverse acc)) ((pairp (car stk)) (xa-tref-evar-syms (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))
     ((and (or (symbolp (car stk)) (stringp (car stk))) (not (null (car stk))) (xa-tref-evar-name (sym (str (car stk))))
        (null (xa-str-in-list-p (string-downcase (str (car stk))) (xa-tref-sym-names acc nil))))
      (xa-tref-evar-syms (cdr stk) (cons (sym (string-downcase (str (car stk)))) acc)))
@@ -904,8 +875,7 @@
 ;; Declaration-only split of a parameterized impl's parameter list into `(type-params effect-params where-tail)`.
 (def- xa-tref-pimpl-split-raw (xs tps eps)
   (cond
-    ((null (pairp xs)) (list (reverse tps) (reverse eps) nil))
-    ((xa-tref-where-kw-p (car xs)) (list (reverse tps) (reverse eps) (cdr xs)))
+    ((null (pairp xs)) (list (reverse tps) (reverse eps) nil)) ((xa-tref-where-kw-p (car xs)) (list (reverse tps) (reverse eps) (cdr xs)))
     ((xa-sym-bang-p (car xs)) (xa-tref-pimpl-split-raw (cdr xs) tps (cons (string-downcase (str (car xs))) eps)))
     (t (xa-tref-pimpl-split-raw (cdr xs) (cons (car xs) tps) eps))))
 
@@ -931,17 +901,14 @@
 ;; Tests whether every element of a list satisfies `xa-tref-meta-ep-p`, without repeats.
 (def- xa-tref-meta-eps-p (xs seen)
   (cond
-    ((null xs) t)
-    ((null (pairp xs)) nil)
+    ((null xs) t) ((null (pairp xs)) nil)
     ((and (xa-tref-meta-ep-p (car xs)) (null (xa-sb-has-p (car xs) seen))) (xa-tref-meta-eps-p (cdr xs) (xa-avl-put (car xs) t seen)))
     (t nil)))
 
 ;; Tests whether a list of variance strings is well formed and as long as the parameter list.
 (def- xa-tref-meta-vars-p (vs eps)
   (cond
-    ((and (null vs) (null eps)) t)
-    ((or (null (pairp vs)) (null (pairp eps))) nil)
-    ((xa-str-in (car vs) "co" "contra" "inv") (xa-tref-meta-vars-p (cdr vs) (cdr eps)))
+    ((and (null vs) (null eps)) t) ((or (null (pairp vs)) (null (pairp eps))) nil) ((xa-str-in (car vs) "co" "contra" "inv") (xa-tref-meta-vars-p (cdr vs) (cdr eps)))
     (t nil)))
 
 ;; Validates the 9th element of a `__xa_trait_meta2` record and every method effect entry against it.
@@ -963,8 +930,7 @@
 ;; Tests whether a list of strings holds only capabilities, `"!pure"` and listed parameters.
 (def- xa-tref-set-ok-p (xs eps)
   (cond
-    ((null xs) t)
-    ((null (pairp xs)) nil)
+    ((null xs) t) ((null (pairp xs)) nil)
     ((and (stringp (car xs)) (equal (car xs) (string-downcase (car xs))) (xa-tref-eff-ok-p (car xs) eps)) (xa-tref-set-ok-p (cdr xs) eps))
     (t nil)))
 
@@ -978,9 +944,7 @@
 ;; Tests whether every published effect argument of a list is well formed.
 (def- xa-tref-meta-eargs-p (es eps)
   (cond
-    ((null es) t)
-    ((null (pairp es)) nil)
-    ((xa-tref-meta-earg-p (car es) eps) (xa-tref-meta-eargs-p (cdr es) eps))
+    ((null es) t) ((null (pairp es)) nil) ((xa-tref-meta-earg-p (car es) eps) (xa-tref-meta-eargs-p (cdr es) eps))
     (t nil)))
 
 ;; Tests whether one published constraint names a trait, then type-variable strings of slot 4, then effect args.
@@ -1009,16 +973,13 @@
 ;; Tests whether some constraint's effect argument names a parameter.
 (def- xa-tref-meta-named-p (e cs)
   (cond
-    ((null cs) nil)
-    ((xa-tref-meta-arg-names-p e (cdr (car cs))) t)
+    ((null cs) nil) ((xa-tref-meta-arg-names-p e (cdr (car cs))) t)
     (t (xa-tref-meta-named-p e (cdr cs)))))
 
 ;; Tests whether one constraint's argument list names a parameter in an effect argument.
 (def- xa-tref-meta-arg-names-p (e xs)
   (cond
-    ((null xs) nil)
-    ((and (stringp (car xs)) (equal (car xs) e)) t)
-    ((and (pairp (car xs)) (xa-str-in-list-p e (car xs))) t)
+    ((null xs) nil) ((and (stringp (car xs)) (equal (car xs) e)) t) ((and (pairp (car xs)) (xa-str-in-list-p e (car xs))) t)
     (t (xa-tref-meta-arg-names-p e (cdr xs)))))
 
 ;; Validates the optional 7th element of a `__xa_impl_meta2` record (slot 4 type variables `ivs`).
@@ -1036,9 +997,7 @@
 ;; Tests whether every published constraint of a list is well formed.
 (def- xa-tref-meta-wcons-p (cs eps ivs)
   (cond
-    ((null cs) t)
-    ((null (pairp cs)) nil)
-    ((xa-tref-meta-wcon-p (car cs) eps ivs) (xa-tref-meta-wcons-p (cdr cs) eps ivs))
+    ((null cs) t) ((null (pairp cs)) nil) ((xa-tref-meta-wcon-p (car cs) eps ivs) (xa-tref-meta-wcons-p (cdr cs) eps ivs))
     (t nil)))
 
 ;; Tests whether any string of a list is in another.
@@ -1136,8 +1095,7 @@
 ;; Tests whether every token of an effect list is a capability, `!pure` or one of `eps`.
 (def- xa-tref-eff-ok-all-p (xs eps)
   (cond
-    ((null xs) t)
-    ((xa-tref-eff-ok-p (string-downcase (str (car xs))) eps) (xa-tref-eff-ok-all-p (cdr xs) eps))
+    ((null xs) t) ((xa-tref-eff-ok-p (string-downcase (str (car xs))) eps) (xa-tref-eff-ok-all-p (cdr xs) eps))
     (t nil)))
 
 ;; The trait effect slot `(eps variances)` extended with its supertrait effect arguments: a parameter passed to
@@ -1157,8 +1115,7 @@
 ;; Tests whether any supertrait effect argument mentions one parameter name.
 (def- xa-tref-seffs-mention-p (seffs nm)
   (cond
-    ((null seffs) nil)
-    ((xa-tref-mentions-name-p (cdr (car seffs)) nm) t)
+    ((null seffs) nil) ((xa-tref-mentions-name-p (cdr (car seffs)) nm) t)
     (t (xa-tref-seffs-mention-p (cdr seffs) nm))))
 
 ;; Tests whether a datum mentions a bang symbol or string spelled `nm`.
@@ -1296,8 +1253,7 @@
 ;; Tail-recursive worklist proving every `(w . fuel)` item in `wl` is a non-negative `<= 2^59` `i64` word.
 (def- xa-air-opt-sf-w59-wl (wl blocks valtbl (steps i64)) -> bool
   (cond
-    ((null wl) t)
-    ((fx<= steps 0) nil)
+    ((null wl) t) ((fx<= steps 0) nil)
     (t (let* ((it (car wl)) (w (car it)) (fuel (cdr it)) (rest (cdr wl)))
          (if (fx<= fuel 0) nil
            (let* ((ins (xa-air-opt-def-inst0 w blocks valtbl))
@@ -1364,9 +1320,7 @@
 ;; True when `an` at pred block `pb` is a proven `fix` (`l.fix.word`, `val (fix)`, or nested non-loop fix join up to depth `d`).
 (def xa-air-uiv2-join-var-fix-p (an (pb i64) (blocks vec) valtbl idom inc-m (d i64)) -> bool
   (cond
-    ((not (null (xa-air-uiv2-fixword-src an pb valtbl blocks idom))) t)
-    ((xa-air-v-has-fact-p (xa-air-opt-val-owned-facts an blocks valtbl) "fix") t)
-    ((fx<= d 0) nil)
+    ((not (null (xa-air-uiv2-fixword-src an pb valtbl blocks idom))) t) ((xa-air-v-has-fact-p (xa-air-opt-val-owned-facts an blocks valtbl) "fix") t) ((fx<= d 0) nil)
     (t (let* ((e (xa-air-v-val-entry an valtbl)) (bi (if (pairp e) (nth 3 e) nil)) (ii (if (pairp e) (nth 4 e) nil))
               (jb (if (and (numberp bi) (numberp ii) (fx< ii 0) (fx> bi 0) (fx< bi (vec-len blocks))) bi -1)))
          (if (fx< jb 0) nil
@@ -1468,16 +1422,12 @@
 ;; Extended lattice meet for `(j K sh [ge0])`: supports `sh = 100 + M` low-`M`-bit field bounds meeting non-negative `sh = 0`.
 (def xa-air-ipa-ub-meet-ex (a b)
   (cond
-    ((null a) b) ((null b) a)
-    ((or (eq a 'bot) (eq b 'bot)) 'bot)
-    ((not (and (pairp a) (pairp b) (fx= (nth 0 a) (nth 0 b)))) 'bot)
+    ((null a) b) ((null b) a) ((or (eq a 'bot) (eq b 'bot)) 'bot) ((not (and (pairp a) (pairp b) (fx= (nth 0 a) (nth 0 b)))) 'bot)
     (t (let* ((j (nth 0 a)) (k (if (fx< (nth 1 a) (nth 1 b)) (nth 1 a) (nth 1 b)))
               (sa (nth 2 a)) (sb (nth 2 b))
               (ga (and (pairp (cdr (cddr a))) (nth 3 a))) (gb (and (pairp (cdr (cddr b))) (nth 3 b))))
          (cond
-           ((fx= sa sb) (list j k sa (and (fx< sa 100) ga gb)))
-           ((and (fx= sa 0) ga (fx>= sb 108) (fx<= sb 132)) (list j k sb nil))
-           ((and (fx= sb 0) gb (fx>= sa 108) (fx<= sa 132)) (list j k sa nil))
+           ((fx= sa sb) (list j k sa (and (fx< sa 100) ga gb))) ((and (fx= sa 0) ga (fx>= sb 108) (fx<= sb 132)) (list j k sb nil)) ((and (fx= sb 0) gb (fx>= sa 108) (fx<= sa 132)) (list j k sa nil))
            (t 'bot))))))
 
 ;; Record `(cons 'nn d0)`, `(cons 'nm d0)` (`<= 2^33 - 1`), `'cm30`, and `(cons 'sh d0)` (`M in [8, 32]`) in `sub-m`.
@@ -1488,8 +1438,7 @@
           (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (car as))))
      (let ((c (xa-air-v-op-arg1 (car as))))
        (cond ((and (>= c 0) (<= c 1073741823)) (put (put sm0 (cons 'nn d0) t) (cons 'nm d0) (fxshl c 3)))
-             ((>= c 0) (put sm0 (cons 'nn d0) t))
-             ((>= c -1073741823) (put sm0 (cons 'cm30 d0) t))
+             ((>= c 0) (put sm0 (cons 'nn d0) t)) ((>= c -1073741823) (put sm0 (cons 'cm30 d0) t))
              (t sm0))))
     ((and (equal op "l.and") (fx= al 2) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
           (equal (str (xa-air-v-val-type d0 vt)) "i64")
@@ -1513,8 +1462,7 @@
                   (t nil)))
          (lim
            (cond
-             ((null v) -1)
-             ((eq tg 'ic) (nth 3 c))
+             ((null v) -1) ((eq tg 'ic) (nth 3 c))
              (t (nth 2 c))))
          (m (if (and (not (null v)) (numberp lim) (not (f64p lim)) (>= lim 2048) (<= lim 34359738368))
               (xa-air-ipa-ub-pow2m lim 8 2048) -1)))
@@ -2139,8 +2087,7 @@
          (xa-air-dsb-idx-ge0-p v def-m len-m fit-m span-m))))
 (def xa-air-dsb-i64-ge0-p (v def-m len-m fit-m span-m) -> bool
   (cond
-    ((has span-m (cat v "@ge0")) t)
-    ((xa-air-dsb-nz-idx-ge0-p v def-m len-m fit-m span-m) t)
+    ((has span-m (cat v "@ge0")) t) ((xa-air-dsb-nz-idx-ge0-p v def-m len-m fit-m span-m) t)
     (t (let ((dv (get def-m v)))
          (cond
            ((and (pairp dv) (equal (car dv) "l.shl") (fx= (xa-list-len (cdr dv)) 2)
@@ -2222,16 +2169,14 @@
 ;; Map allowlisted allocation subtag `st` (`hdr & 248`) to its exact heap kind name, or nil (fails closed on `32`/`48`/`120`/`152`/`208`).
 (def xa-lrt-ur-subtag-kind ((st i64))
   (cond
-    ((fx= st 8) "pair") ((fx= st 16) "string") ((fx= st 40) "cell")
-    ((fx= st 56) "f64-vec") ((fx= st 88) "f32-vec") ((fx= st 104) "vec")
+    ((fx= st 8) "pair") ((fx= st 16) "string") ((fx= st 40) "cell") ((fx= st 56) "f64-vec") ((fx= st 88) "f32-vec") ((fx= st 104) "vec")
     ((fx= st 136) "i64-vec") ((fx= st 184) "i32-vec") ((fx= st 216) "f64")
     ((fx= st 248) "u8-vec") (t nil)))
 
 ;; Map tag-5 header subtag `st` (`hdr & 248`) to its allowlisted tag-5 kind name, or nil (fails closed on `120`/`152`).
 (def xa-lrt-ur-t5-subtag-kind ((st i64))
   (cond
-    ((fx= st 40) "cell") ((fx= st 56) "f64-vec") ((fx= st 88) "f32-vec") ((fx= st 104) "vec")
-    ((fx= st 136) "i64-vec") ((fx= st 184) "i32-vec") ((fx= st 208) "strbuf") ((fx= st 216) "f64")
+    ((fx= st 40) "cell") ((fx= st 56) "f64-vec") ((fx= st 88) "f32-vec") ((fx= st 104) "vec") ((fx= st 136) "i64-vec") ((fx= st 184) "i32-vec") ((fx= st 208) "strbuf") ((fx= st 216) "f64")
     ((fx= st 248) "u8-vec") (t nil)))
 
 ;; Map low 3-bit pointer tag `tg` to its unique heap kind (excluding polymorphic tag 5), or nil.
@@ -2241,9 +2186,7 @@
 ;; Return element stride in bytes for vector kind `k`, or 0 for non-vector kinds.
 (def xa-lrt-ur-vec-esz (k) -> i64
   (cond
-    ((or (equal k "u8-vec") (equal k "string")) 1)
-    ((or (equal k "i32-vec") (equal k "f32-vec")) 4)
-    ((or (equal k "i64-vec") (equal k "f64-vec") (equal k "vec")) 8)
+    ((or (equal k "u8-vec") (equal k "string")) 1) ((or (equal k "i32-vec") (equal k "f32-vec")) 4) ((or (equal k "i64-vec") (equal k "f64-vec") (equal k "vec")) 8)
     (t 0)))
 
 ;; Return tagged `val` payload base offset for vector kind `k`.
@@ -2256,9 +2199,7 @@
 (def xa-lrt-ur-any-mem-op-p (op) -> bool
   (let ((n (len op)))
     (cond
-      ((fx< n 5) nil)
-      ((fx= n 5) (equal op "l.cas"))
-      ((not (or (fx= (byte op 0) 108) (fx= (byte op 0) 118))) nil)
+      ((fx< n 5) nil) ((fx= n 5) (equal op "l.cas")) ((not (or (fx= (byte op 0) 108) (fx= (byte op 0) 118))) nil)
       (t (or (string-eq-at op 0 "l.load") (string-eq-at op 0 "l.store")
              (string-eq-at op 0 "v.load") (string-eq-at op 0 "v.store")
              (xa-set-has op " l.memcpy l.memset l.xchg l.xadd l.xbor l.xband l.alloc.fill l.tc.load l.tc.store "))))))
@@ -2303,9 +2244,7 @@
          (rem (if hty (cdr as) as))
          (rty (cond
                 (hty (xa-air-v-op-arg1 (car as)))
-                ((equal op "l.store.wb") "val")
-                ((pairp ds) (xa-air-v-param-type (car ds)))
-                ((pairp rem) (xa-air-v-op-type (car (reverse rem)) vt))
+                ((equal op "l.store.wb") "val") ((pairp ds) (xa-air-v-param-type (car ds))) ((pairp rem) (xa-air-v-op-type (car (reverse rem)) vt))
                 (t nil))))
     (cons rty rem)))
 
@@ -2381,8 +2320,7 @@
                        (sv (if (pairp as) (xa-lrt-ur-var-nm (car as)) nil))
                        (k1 (or (xa-lrt-ur-fs-kind rfs) (xa-lrt-ur-fs-kind fs))))
                   (cond ((stringp k1) k1) ((stringp sv) (get sknd sv)) (t nil))))
-               ((equal op "l.tag") (xa-lrt-ur-tag-kind-ok as al1 vlen-ok))
-               ((null fs) nil)
+               ((equal op "l.tag") (xa-lrt-ur-tag-kind-ok as al1 vlen-ok)) ((null fs) nil)
                (t (xa-lrt-ur-fs-kind fs))))
            (is-t5 (cond
                     ((not (stringp d)) nil)
@@ -2390,8 +2328,7 @@
                      (let ((rfs (if (and (fx>= n 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-fact)) (list (xa-air-v-op-arg1 (nth 1 as))) nil))
                            (sv (if (pairp as) (xa-lrt-ur-var-nm (car as)) nil)))
                        (or (and (stringp sv) (has st5 sv)) (xa-lrt-ur-fs-t5-p fs) (xa-lrt-ur-fs-t5-p rfs))))
-                    ((equal op "l.tag") (and (fx>= n 2) (equal (nth 1 as) '(imm-i 5))))
-                    ((null fs) nil)
+                    ((equal op "l.tag") (and (fx>= n 2) (equal (nth 1 as) '(imm-i 5)))) ((null fs) nil)
                     (t (xa-lrt-ur-fs-t5-p fs))))
            (ln (if (and (stringp d) (pairp fs)) (xa-lrt-ur-fs-len-is fs) -1))
            (gg (if (and (stringp d) (pairp fs)) (xa-lrt-ur-fs-ge0 fs) -1))
@@ -2422,8 +2359,7 @@
 (def xa-lrt-ur-idx-margin (bm len-eq def-m vb v ik) -> i64
   (let ((m0 (xa-lrt-ur-bnd-get bm len-eq v ik)))
     (cond
-      ((fx>= m0 0) m0)
-      ((not (stringp ik)) -1)
+      ((fx>= m0 0) m0) ((not (stringp ik)) -1)
       (t
        (let* ((ins (get def-m ik))
               (op (if (null ins) "" (str (xa-air-inst-op ins))))
@@ -2436,13 +2372,11 @@
                    (c0 (xa-lrt-ur-imm-i (nth 0 as)))
                    (bx
                      (cond
-                       ((and (stringp v0) (numberp c1)) v0)
-                       ((and (stringp v1) (numberp c0)) v1)
+                       ((and (stringp v0) (numberp c1)) v0) ((and (stringp v1) (numberp c0)) v1)
                        (t nil)))
                    (dc
                      (cond
-                       ((and (stringp v0) (numberp c1)) c1)
-                       ((and (stringp v1) (numberp c0)) c0)
+                       ((and (stringp v0) (numberp c1)) c1) ((and (stringp v1) (numberp c0)) c0)
                        (t -1))))
               (if (and (stringp bx) (fx>= dc 0))
                 (let ((mb (xa-lrt-ur-bnd-get bm len-eq v bx))) (if (fx>= mb dc) (fx- mb dc) -1)) -1)))
@@ -2490,13 +2424,11 @@
                  (c0 (xa-lrt-ur-imm-i (nth 0 as)))
                  (bx
                    (cond
-                     ((and (stringp v0) (numberp c1)) v0)
-                     ((and (stringp v1) (numberp c0)) v1)
+                     ((and (stringp v0) (numberp c1)) v0) ((and (stringp v1) (numberp c0)) v1)
                      (t nil)))
                  (d
                    (cond
-                     ((and (stringp v0) (numberp c1)) c1)
-                     ((and (stringp v1) (numberp c0)) c0)
+                     ((and (stringp v0) (numberp c1)) c1) ((and (stringp v1) (numberp c0)) c0)
                      (t -1))))
             (if (or (not (stringp bx)) (fx< d boff) (fx> d 1073741824) (fx> vbytes 64) (not (fx= (fxmod (fx- d boff) esz) 0))) nil
               (let ((req (fx/ (fx- (fx+ (fx- d boff) vbytes) 1) esz)))
@@ -2548,8 +2480,7 @@
       ((and (equal op "v.load") (fx= n 2))
        (let ((bnm (xa-lrt-ur-var-nm bop)))
          (cond
-           ((not (stringp bnm)) nil)
-           ((has ffi-p bnm) t)
+           ((not (stringp bnm)) nil) ((has ffi-p bnm) t)
            ((equal (str (xa-air-v-val-type bnm vt)) "val")
             (let ((k (get knd bnm)))
               (if (not (and (stringp k) (xa-lrt-ur-svec-kind-p k))) nil
@@ -2559,8 +2490,7 @@
       ((and (equal op "l.loadx") (fx= n 4))
        (let ((bnm (xa-lrt-ur-var-nm bop)))
          (cond
-           ((not (stringp bnm)) nil)
-           ((has ffi-p bnm) t)
+           ((not (stringp bnm)) nil) ((has ffi-p bnm) t)
            ((equal (str (xa-air-v-val-type bnm vt)) "val")
             (let ((k (get knd bnm)))
               (and (stringp k) (xa-lrt-ur-svec-kind-p k)
@@ -2569,25 +2499,18 @@
       ((and (or (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.acq")) (fx= n 2))
        (let ((o (xa-lrt-ur-imm-i (nth 1 rem))) (bnm (xa-lrt-ur-var-nm bop)))
          (cond
-           ((and (pairp bop) (eq (xa-air-v-op-tag bop) 'imm-data) (numberp o)) t)
-           ((not (stringp bnm)) nil)
-           ((has ffi-p bnm) t)
-           ((not (numberp o)) nil)
-           ((and (fx= o -5) (equal (str rty) "i64") (has t5 bnm)) t)
-           ((not (equal (str (xa-air-v-val-type bnm vt)) "val")) nil)
+           ((and (pairp bop) (eq (xa-air-v-op-tag bop) 'imm-data) (numberp o)) t) ((not (stringp bnm)) nil) ((has ffi-p bnm) t) ((not (numberp o)) nil)
+           ((and (fx= o -5) (equal (str rty) "i64") (has t5 bnm)) t) ((not (equal (str (xa-air-v-val-type bnm vt)) "val")) nil)
            (t
             (let ((k (get knd bnm)) (w (xa-air-type-bytes rty)))
               (cond
-                ((not (stringp k)) nil)
-                ((equal k "f64") (and (fx> w 0) (fx<= w 8) (fx>= o 3) (fx<= o (fx- 11 w))))
+                ((not (stringp k)) nil) ((equal k "f64") (and (fx> w 0) (fx<= w 8) (fx>= o 3) (fx<= o (fx- 11 w))))
                 ((xa-lrt-ur-svec-kind-p k)
                  (cond
-                   ((and (fx= o (xa-lrt-ur-vec-loff k)) (equal (str rty) "i64")) t)
-                   ((and (equal k "string") (fx= o -2) (equal (str rty) "i64")) t)
+                   ((and (fx= o (xa-lrt-ur-vec-loff k)) (equal (str rty) "i64")) t) ((and (equal k "string") (fx= o -2) (equal (str rty) "i64")) t)
                    (t (and (or (fx= (xa-lrt-ur-vec-esz k) 1) (fx= w (xa-lrt-ur-vec-esz k)))
                            (xa-lrt-ur-const-vec-ok-p bnm k o w lis bnd len-eq)))))
-                ((and (equal k "vec") (fx= o 3) (equal (str rty) "i64")) t)
-                ((and (equal k "bigint") (fx= o -6) (equal (str rty) "i64")) t)
+                ((and (equal k "vec") (fx= o 3) (equal (str rty) "i64")) t) ((and (equal k "bigint") (fx= o -6) (equal (str rty) "i64")) t)
                 (t nil)))))))
       ((or (equal op "l.load.vol") (equal op "l.load.sc"))
        (let ((bnm (xa-lrt-ur-var-nm bop))) (and (stringp bnm) (has ffi-p bnm))))
@@ -2600,8 +2523,7 @@
       ((and (equal op "v.store") (fx= n 3))
        (let ((bnm (xa-lrt-ur-var-nm bop)))
          (cond
-           ((not (stringp bnm)) nil)
-           ((has ffi-p bnm) t)
+           ((not (stringp bnm)) nil) ((has ffi-p bnm) t)
            ((equal (str (xa-air-v-val-type bnm vt)) "val")
             (let ((k (get knd bnm)))
               (if (not (and (stringp k) (xa-lrt-ur-svec-kind-p k) (not (equal k "string")))) nil
@@ -2611,8 +2533,7 @@
       ((and (equal op "l.storex") (fx= n 5))
        (let ((bnm (xa-lrt-ur-var-nm bop)))
          (cond
-           ((not (stringp bnm)) nil)
-           ((has ffi-p bnm) t)
+           ((not (stringp bnm)) nil) ((has ffi-p bnm) t)
            ((equal (str (xa-air-v-val-type bnm vt)) "val")
             (let ((k (get knd bnm)))
               (and (stringp k) (xa-lrt-ur-svec-kind-p k) (not (equal k "string"))
@@ -2621,9 +2542,7 @@
       ((and (equal op "l.store") (fx= n 3))
        (let ((bnm (xa-lrt-ur-var-nm bop)) (o (xa-lrt-ur-imm-i (nth 1 rem))) (w (xa-air-type-bytes rty)))
          (cond
-           ((not (stringp bnm)) nil)
-           ((has ffi-p bnm) t)
-           ((or (not (numberp o)) (fx<= w 0)) nil)
+           ((not (stringp bnm)) nil) ((has ffi-p bnm) t) ((or (not (numberp o)) (fx<= w 0)) nil)
            ((equal (str (xa-air-v-val-type bnm vt)) "ptr")
             (let ((ah (get al-h bnm)))
               (if (not (pairp ah)) nil
@@ -2641,8 +2560,7 @@
            ((equal (str (xa-air-v-val-type bnm vt)) "val")
             (let ((k (get knd bnm)))
               (cond
-                ((not (stringp k)) nil)
-                ((equal k "f64") (and (fx<= w 8) (fx>= o 3) (fx<= o (fx- 11 w))))
+                ((not (stringp k)) nil) ((equal k "f64") (and (fx<= w 8) (fx>= o 3) (fx<= o (fx- 11 w))))
                 ((and (xa-lrt-ur-svec-kind-p k) (not (equal k "string")))
                  (and (or (fx= (xa-lrt-ur-vec-esz k) 1) (fx= w (xa-lrt-ur-vec-esz k)))
                       (xa-lrt-ur-const-vec-ok-p bnm k o w lis bnd len-eq)))
@@ -2662,10 +2580,7 @@
           ((and (or (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.acq")) (fx= n 2))
            (let ((o (xa-lrt-ur-imm-i (nth 1 rem))))
              (cond
-               ((not (numberp o)) nil)
-               ((equal k "pair") (or (fx= o 7) (fx= o 15)))
-               ((equal k "cell") (fx= o 3))
-               ((equal k "vec") (xa-lrt-ur-const-vec-ok-p bnm "vec" o 8 lis bnd len-eq))
+               ((not (numberp o)) nil) ((equal k "pair") (or (fx= o 7) (fx= o 15))) ((equal k "cell") (fx= o 3)) ((equal k "vec") (xa-lrt-ur-const-vec-ok-p bnm "vec" o 8 lis bnd len-eq))
                (t nil))))
           ((and (equal op "l.loadx") (fx= n 4) (equal k "vec"))
            (xa-lrt-ur-svec-idx-ok-p bnm "vec" "val" (nth 1 rem) (nth 2 rem) (nth 3 rem) bnd len-eq def-m vb lis))
@@ -2686,16 +2601,12 @@
               (if (not (pairp ah)) nil
                 (let ((sz (car ah)) (st (fxand (cdr ah) 248)))
                   (cond
-                    ((fx= st 8) (and (fx= sz 24) (or (fx= o 8) (fx= o 16))))
-                    ((fx= st 40) (and (fx= sz 16) (fx= o 8)))
-                    ((fx= st 104) (and (fx>= o 16) (fx<= o (fx- sz 8)) (fx= (fxand (fx- o 16) 7) 0)))
+                    ((fx= st 8) (and (fx= sz 24) (or (fx= o 8) (fx= o 16)))) ((fx= st 40) (and (fx= sz 16) (fx= o 8))) ((fx= st 104) (and (fx>= o 16) (fx<= o (fx- sz 8)) (fx= (fxand (fx- o 16) 7) 0)))
                     (t nil))))))
            ((equal bty "val")
             (let ((k (get knd bnm)))
               (cond
-                ((equal k "pair") (or (fx= o 7) (fx= o 15)))
-                ((equal k "cell") (fx= o 3))
-                ((equal k "vec") (xa-lrt-ur-const-vec-ok-p bnm "vec" o 8 lis bnd len-eq))
+                ((equal k "pair") (or (fx= o 7) (fx= o 15))) ((equal k "cell") (fx= o 3)) ((equal k "vec") (xa-lrt-ur-const-vec-ok-p bnm "vec" o 8 lis bnd len-eq))
                 (t nil))))
            (t nil))))
       ((and (equal op "l.storex") (fx= n 5) (equal bty "val") (equal (get knd bnm) "vec"))
@@ -2722,8 +2633,7 @@
          ((or (null rty) is-ptr) nil)
          (is-rmw (and (not is-val) (pairp rem) (let ((bnm (xa-lrt-ur-var-nm (car rem)))) (and (stringp bnm) (has ffi-p bnm)))))
          ((and is-ld (not is-val)) (xa-lrt-ur-q1-ok-p op rty rem vt ffi-p t5 knd bnd len-eq def-m vb lis))
-         ((and is-st (not is-val)) (xa-lrt-ur-q2-ok-p op rty rem vt ffi-p al-h knd bnd len-eq def-m vb lis))
-         ((and is-ld is-val) (xa-lrt-ur-q3-ok-p op rem vt knd bnd len-eq def-m vb lis))
+         ((and is-st (not is-val)) (xa-lrt-ur-q2-ok-p op rty rem vt ffi-p al-h knd bnd len-eq def-m vb lis)) ((and is-ld is-val) (xa-lrt-ur-q3-ok-p op rem vt knd bnd len-eq def-m vb lis))
          ((and is-st is-val) (xa-lrt-ur-q4-ok-p op rem vt al-h knd bnd len-eq def-m vb lis))
          (t nil))))))
 
