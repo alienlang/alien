@@ -203,12 +203,17 @@
         (t (refused label dir bad) (all-zeros dir w before k (fx+ i 1) (fx+ n 1)))))))
 
 
-;; A log of n entries, each written alone, and with a vote behind them or not, and where each record starts.
-(def- plain-log ((base str) (n i64) (vote bool)) -> (tuple str (list i64)) (!io !fs !actors !try)
-  (let* ((dir (cat base (if vote "/plainvote" "/plain"))) (wal (cat (rs/raft-store-node-dir dir 0) "/wal.bin")) (st (open-store dir)) (es (plain-entries st wal 1 n nil)) (o (len (read-file wal))) (me (self)))
-    (if vote (progn (send st (rs/StoreSaveMeta 0 2 1 (list 0 1 2) (list 0 1 2) me)) (answer "a vote" t)) t)
-    (close-store st)
-    (vec (read-file wal) (reverse (if vote (cons o es) es)))))
+;; A log of n entries, each written alone, and what end says behind them: nothing, a vote, or a new leader's vote, a
+;; truncation to entry 1 and another entry 2. Also where each record starts.
+(def- plain-log ((base str) (n i64) (end str)) -> (tuple str (list i64)) (!io !fs !actors !try)
+  (let* ((dir (cat base "/plain" end)) (wal (cat (rs/raft-store-node-dir dir 0) "/wal.bin")) (st (open-store dir)) (me (self)) (size (lambda () -> i64 (len (read-file wal)))) (es (plain-entries st wal 1 n nil)) (o1 (size)))
+    (if (equal end "") t (progn (send st (rs/StoreSaveMeta 0 2 1 (list 0 1 2) (list 0 1 2) me)) (answer "a vote" t)))
+    (let ((o2 (size)))
+      (if (equal end "replace") (progn (send st (rs/StoreTruncate 0 1 me)) (answer "a truncation" t)) t)
+      (let ((o3 (size)))
+        (if (equal end "replace") (progn (send st (rs/StoreAppend 0 (list (ent 2 2 'put "k2" "NEW" "")) me)) (answer "another entry 2" t)) t)
+        (close-store st)
+        (vec (read-file wal) (reverse (cond ((equal end "") es) ((equal end "vote") (cons o1 es)) (t (cons o3 (cons o2 (cons o1 es)))))))))))
 (def- plain-entries ((st (pid rs/RaftStoreMsg)) (wal str) (i i64) (n i64) (acc (list i64))) -> (list i64) (!fs !actors !try)
   (if (fx> i n) acc
     (let ((o (len (read-file wal))))
@@ -229,16 +234,16 @@
 
 ;; The worst kind: a record says that it is much longer, so does its text, and its checksum is another one. It looks like
 ;; the beginning of a long append then, with the records behind it as a part of its text.
-(def- swallowing ((dir str) (w str) (os (list i64)) (k i64)) -> i64 (!fs !try)
-  (if (fx>= (fx+ k 1) (len os)) k
+(def- swallowing ((dir str) (w str) (os (list i64)) (k i64) (n i64)) -> i64 (!fs !try)
+  (if (or (fx>= k n) (fx>= (fx+ k 1) (len os))) k
     (let ((a (nth k os)))
       (refused (cat "record " (str (fx+ k 1)) " swallows those behind it") dir (flip (flip (flip w (fx+ a 1) 95) (fx+ a 4) 1) (fx+ a (fx+ 33 (len (cat "k" (str (fx+ k 1)))))) 95))
-      (swallowing dir w os (fx+ k 1)))))
+      (swallowing dir w os (fx+ k 1) n))))
 (def- test-damage-in-the-middle ((base str)) -> bool (!io !fs !actors !try)
-  (let* ((p (plain-log base 9 nil)) (v (plain-log base 9 t)) (dd (cat base "/middle")) (_ (sys-mkdir dd)))
-    (check "ten records with the vote" (fx= (len (at v 1)) 10))
-    (swallowing dd (at p 0) (at p 1) 0) (swallowing dd (at v 0) (at v 1) 0)
-    (random-damage dd (at p 0) (at p 1) 1 3000) (random-damage dd (at v 0) (at v 1) 5001 1000)
+  (let* ((p (plain-log base 9 "")) (v (plain-log base 9 "vote")) (q (plain-log base 4 "replace")) (dd (cat base "/middle")) (_ (sys-mkdir dd)))
+    (check "ten records with the vote, seven with the other entry 2" (and (fx= (len (at v 1)) 10) (fx= (len (at q 1)) 7)))
+    (swallowing dd (at p 0) (at p 1) 0 9) (swallowing dd (at v 0) (at v 1) 0 9) (swallowing dd (at q 0) (at q 1) 0 4)
+    (random-damage dd (at p 0) (at p 1) 1 2000) (random-damage dd (at v 0) (at v 1) 5001 1000) (random-damage dd (at q 0) (at q 1) 9001 1500)
     (refused "three bytes that no append leaves" dd (cat (at p 0) "abc"))))
 
 ;; What no start can tell apart: damage to the last record, which was acknowledged, that looks like an append which never
@@ -347,8 +352,8 @@
 (def- all-windows ((dir str) (w str) (win i64) (n i64)) -> i64 (!fs !try)
   (if (fx> win (len w)) n
     (progn
-      (same-by dir w win) (same-by dir (flip w (fxmod (fx* win 7) (len w)) 255) win) (same-by dir (sub w 0 (fxmod (fx* win 13) (len w))) win)
-      (all-windows dir w (fx+ win 1) (fx+ n 3)))))
+      (same-by dir w win) (same-by dir (cat (sub w 0 62) (zeros 30) (sub w 92 (len w))) win) (same-by dir (flip w (fxmod (fx* win 7) (len w)) 255) win) (same-by dir (sub w 0 (fxmod (fx* win 13) (len w))) win)
+      (all-windows dir w (fx+ win 1) (fx+ n 4)))))
 (def- same-by ((dir str) (w str) (win i64)) -> bool (!fs !try)
   (let* ((path (cat dir "/wal.bin")) (vs (list 0 1 2)) (_a (put-file path w)) (a (rs/raft-store-recover-dir dir vs)) (fa (read-file path)) (_b (put-file path w)) (b (rs/raft-store-recover-by dir vs win)) (fb (read-file path)))
     (check (cat "a log of " (str (len w)) " bytes read by " (str win))
@@ -377,10 +382,27 @@
     (let ((w (read-file wal)))
       (put-file wal "") (init-is st "an empty log of a node with a term is refused" nil)
       (put-file wal (sub w 0 5)) (init-is st "and so is half a header" nil)
+      (put-file wal (sub w 0 8)) (init-is st "and a header without a record" nil)
       (sys-rename wal (cat wal ".gone")) (init-is st "and a missing log" nil)
       (check "no new log is made" (null (sys-stat wal)))
       (put-file wal w) (init-is st "with its log it starts" t))
     (close-store st)))
+
+;; An error can come behind the rename of the new log: then the store has a file open that isn't wal.bin any more, and what it
+;; writes there is gone at the next start. Here another file with the same content takes the place of wal.bin.
+(def- test-renamed ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/renamed")) (nd (rs/raft-store-node-dir dir 0)) (wal (cat nd "/wal.bin")) (st (open-store dir)) (me (self)) (e (lambda ((i i64)) -> (list rs/WalEntry) (list (ent 1 i 'put "k" (str i) ""))))
+         (snap (lambda () -> bool (progn (send st (rs/StoreSaveSnap 0 1 1 (list 0 1 2) 1 1 (list 0 1 2) (put (make-map) "k" "1") (e 2) me)) (answer "a snapshot whose log can't be written" nil)))))
+    (send st (rs/StoreAppend 0 (append (e 1) (e 2)) me)) (answer "two entries" t)
+    (sys-mkdir (cat wal ".tmp")) (snap)
+    (send st (rs/StoreAppend 0 (e 3) me)) (answer "wal.bin is still the open file, so the store goes on" t)
+    (put-file (cat nd "/other") (read-file wal)) (sys-rename (cat nd "/other") wal) (snap)
+    (send st (rs/StoreAppend 0 (e 4) me)) (answer "wal.bin is another file, so nothing more is acknowledged" nil)
+    (send st (rs/StoreSaveMeta 0 3 1 (list 0 1 2) (list 0 1 2) me)) (answer "no vote either" nil)
+    (init-is st "a start goes on with wal.bin" t) (send st (rs/StoreAppend 0 (e 4) me)) (answer "and takes entries" t)
+    (close-store st)
+    (check "every acknowledged entry is there" (equal (at (hist-of (recover-ok "after a rename" nd)) 3) (show-all (append (e 2) (append (e 3) (e 4))) nil)))
+    (let ((s2 (rs/raft-store-actor-start dir))) (send s2 (rs/StoreInitNode -1 (list 0 1 2) me)) (recv-match ((rs/StoreRecRes r) (check "a negative node id is refused" (match r ((Ok _) nil) ((Err _) t))))) (close-store s2))))
 
 ;; A second store on the same directory is refused while the first one has it open, and changes nothing. Reading it then
 ;; doesn't cut what the first one may be writing. Afterwards the directory is free again.
@@ -835,6 +857,7 @@
         (test-damage-in-the-middle base)
         (test-snapshot-by-size base)
         (test-lost-log base)
+        (test-renamed base)
         (test-lock base)
         (test-votes base)
         (test-repair base)
@@ -845,5 +868,5 @@
         (all-small base 3)
         (all-ranges 0)
         (print (cat "PASS t96_acr_raft_wal: cuts=" (str (at n 0)) " flips=" (str (at n 1)) " moves=" (str (at n 2)) " windows=" (str (at n 3))
-                 " snapshots=4 sizes=ok full=ok fullcluster=ok noway=ok middle=4000 bysize=ok lost=ok lock=ok repair=ok failures=ok messages=ok seeds=300 small=162 ranges=4096"))
+                 " snapshots=4 sizes=ok full=ok fullcluster=ok noway=ok middle=4500 bysize=ok lost=ok renamed=ok lock=ok repair=ok failures=ok messages=ok seeds=300 small=162 ranges=4096"))
         0))))

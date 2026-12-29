@@ -36,13 +36,22 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
       - A persistent Raft node (`raft-start-persistent`) locks its directory with the file `LOCK` while it is open. A second
         process or cluster on the same directory is refused. So is a file system without `flock`, since nothing else keeps
         two writers apart. Versions before this don't look at the lock. Never delete `LOCK` while a node runs.
-      - A start cuts off an append that never finished, and says how many bytes that was. It refuses all other damage in
-        `wal.bin`, says so on standard error and changes no file, since acknowledged entries can be behind it. The other
-        nodes go on. Keep all files, and don't start with an empty directory: that node would have forgotten its vote.
+      - A start cuts off an append that never finished, and says how many bytes that was. It refuses other damage in `wal.bin`,
+        says so on standard error and changes no file, since acknowledged entries can be behind it. The other nodes go on.
+        Don't start with an empty directory: that node would have forgotten its vote. **To bring one refused node back** while
+        the others have a leader:
+        1. Read any key with `raft-kv-get`. When it answers, ask `raft-leader`, and stop the cluster.
+        2. Move the directory of the refused node away, `node-2` for example, and keep it.
+        3. Copy the whole directory of the leader to its place, `node-0` to `node-2` for example. Start the cluster.
+      - A node can also refuse to start after a power cut, although nothing is lost: when an append broke off that had a whole
+        `wal.bin`, or a part of one, as a value, for example in a cluster that stores backups of such logs. The start can't tell
+        these records from its own. Bring the node back in the same way.
       - **Known problem: damage at the very end of `wal.bin`.** When it looks just like an append that never finished, the last
         append is cut off although it was acknowledged: zeros from its checksum to the end of the file, or a file that
         has lost its end. The start says how many bytes it cuts off. After a normal stop there should be none, so take the
-        message seriously then: the other nodes still have that write, as long as they have no damage too.
+        message seriously then: the other nodes still have that write, as long as they have no damage too. The same goes for
+        damage with nothing but one truncation behind it, which a node writes when a new leader replaces its last entries: the
+        start cuts both off. Then entries that were replaced can come back on this node, until the leader replaces them again.
       - A node takes a snapshot by itself after 256 entries or 64 MiB of them. That shortens `wal.bin`, and holds up writes for
         a moment: 0.2 to 0.7 s with 60 MiB of data on a busy disk. A start reads a log of any length, in pieces, and says so
         when it takes more than 10 seconds.
