@@ -541,7 +541,43 @@
          (fields= ((state-bits vb 0) (fe/f32-bits 0.125)) ((state-bits vb 3) (fe/f32-bits 0.75)) ((state-bits vb 4) 0))
          (equal (channel (mono sv nan-g sig 4) 0) (channel (mono sv s0 sig 4) 0)))))
 
+;; Group 9: bank magnitude and margin edges: a zero magnitude bound and a coefficient
+;; exactly on the stability boundary are refused, while a coefficient exactly at the
+;; magnitude bound is kept.
+(def- t-bank-edges () -> bool
+  (let* ((lp (list 0.1 0.2 0.1 -1.0 0.4))
+         (bq (lambda ((defs (list f64)) (mb f64) (mg f64)) -> gr/Graph
+               (one "bq" 1 1 nil nil (list (gr/make-gbank 0 "b" 1 t mb mg defs 0 0)) (gr/NBiquad 1 1 0)
+                    (list (gr/GIn 0)) (list (pt 0 0))))))
+    (and (says (funcall bq (list 0.0 0.0 0.0 0.0 0.0) 0.0 0.001) "invalid mag_bound")
+         (good (funcall bq (list 100.0 0.2 0.1 -1.0 0.4) 100.0 0.001))
+         (says (funcall bq (list 0.1 0.2 0.1 0.0 0.9999998807907104) 100.0 1.1920928955078125e-7)
+               "unstable defaults"))))
+
+;; Group 10: every node parameter id is looked up in the parameter list, SVF widths admit
+;; only 1 or a multiple of 4, voice-bank bases must be 4-aligned, and the init-phase count
+;; must match the voice count.
+(def- t-node-param-ids () -> bool
+  (and (says (mono-graph "pbad" nil (pars 1 nil) (gr/NPan 3)) "NPan invalid param id")
+       (says (one "psb" 0 1 nil (pars 1 nil) nil (gr/NPolySine 3) nil (list (pt 0 0)))
+             "NPolySine invalid dt param")
+       (says (one "pol" 0 1 nil (pars 1 nil) nil (gr/NPolyBlep 0 3) nil (list (pt 0 0)))
+             "NPolyBlep invalid dt param")
+       (says (one "mtb" 1 2 nil (pars 1 nil) nil (gr/NMeter 1 3) (list (gr/GIn 0)) (list (pt 0 0) (pt 0 1)))
+             "NMeter invalid decay param")
+       (says (mono-graph "wvb" nil (pars 1 nil) (gr/NWaveshaper 1 3 0)) "NWaveshaper invalid drive param")
+       (says (one "adb" 0 1 nil (pars 1 nil) nil (gr/NAdsr 9 0 0 0 0) nil (list (pt 0 0)))
+             "NAdsr invalid parameter id")
+       (says (mono-graph "nilim" nil (pars 1 nil) (gr/NLimiter 1 4 1 3 0)) "NLimiter invalid parameter id")
+       (says (mono-graph "nclim" nil (pars 1 nil) (gr/NComp 1 4 1 3 0 0 0 0)) "NComp invalid parameter id")
+       (says (mono-graph "sv6" nil (pars 2 nil) (gr/NSvf 6 0 1 (gr/SvfLP) (list 1.0 1.0 1.0 1.0 1.0 1.0)))
+             "n-filters")
+       (says (one "vb6" 0 0 nil (pars 16 nil) nil (gr/NVoiceBank 4 6 0 0 0 0 0 0 0 (list 0.0 0.25 0.5 0.75)) nil nil)
+             "dt_base must be")
+       (says (one "vb3" 0 0 nil (pars 4 nil) nil (gr/NVoiceBank 4 0 0 0 0 0 0 0 0 (list 0.0 0.5)) nil nil)
+             "init_phases must have")))
+
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
   (first-fail (list (t-graph-validation) (t-core-nodes) (t-biquad-dsp-parity) (t-cert-emit) (t-graph-limits)
-                    (t-node-limits) (t-graph-order) (t-lowered-state)) 1))
+                    (t-node-limits) (t-graph-order) (t-lowered-state) (t-bank-edges) (t-node-param-ids)) 1))

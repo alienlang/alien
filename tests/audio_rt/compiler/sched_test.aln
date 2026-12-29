@@ -804,8 +804,31 @@
          (fx= (funcall two (list 3.0 4.0)) (sc/ADSP-OK))
          (fx= (funcall two (list 3.0)) (sc/ADSP-ERR-ARG)))))
 
+;; Group 15: a zero bank magnitude bound and a unit stability margin are refused, a table
+;; image shorter than its declared length is refused, and a custom event kind with no
+;; declaration is refused.
+(def- t-bank-table-custom () -> bool
+  (let* ((rp (rich-program t)) (k0 (sc/program-kernel rp)) (ps (sc/program-params rp)) (sws (sc/program-step-wires rp))
+         (bmag (lambda ((mb f64) (mg f64) (biquad bool)) -> sc/Program
+                 (variant-of rp k0 ps (list (sc/make-bankspec 0 "eq" "ba" "bt" "bp" "bs" 5 5 t mb mg biquad
+                                             (list 4 3 2 1 0) (list 0.0 0.0 0.0 0.0 0.0) (list "st0") 0 0)) sws)))
+         (cu (sc/program-build (sc/program-kernel rp) 0 (sc/program-params rp) nil nil nil nil nil nil nil (list (cons 16 4))))
+         (single (lambda ((q sc/Program) (kd i64) (tg i64)) -> bool (sc/validate-batch q (list (sc/make-event kd 0 tg 0 0 0.0))))))
+    (and (viol-has (funcall bmag 0.0 0.001 t) "bank validation")
+         (viol-has (funcall bmag 100.0 1.0 nil) "bank validation")
+         (null (sc/program-violations (funcall bmag 100.0 0.001 t)))
+         (viol-has (sc/program-build (ir/make-kernel "tb2" 4 0 0 (list 48000) 4 4 2 nil 40000
+                                         (list (reg "tt" (ir/EF32) 4 (ir/KTable) "")) nil)
+                                     0 nil (list (sc/make-tablespec 0 "t" "tt" 4 0 (list 1.0 2.0)))
+                                     nil nil nil nil nil nil nil)
+                   "defaults length must be 0 or length")
+         (not (funcall single cu 17 0))
+         (funcall single cu 16 3)
+         (not (funcall single cu 16 4)))))
+
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
   (first-fail (list (t-validation) (t-entries) (t-ring-and-drain) (t-split-invariance) (t-regressions)
                     (t-guard-bypasses) (t-guard-bypasses-2) (t-bank-wrap-guard) (t-declarations)
-                    (t-header-limits) (t-storage) (t-two-trips) (t-guard-edges) (t-runtime-limits)) 1))
+                    (t-header-limits) (t-storage) (t-two-trips) (t-guard-edges) (t-runtime-limits)
+                    (t-bank-table-custom)) 1))

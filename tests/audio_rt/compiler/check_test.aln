@@ -286,6 +286,28 @@
          (any-has (ck/kernel-check-violations (kern t (list (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ld "msc" 0)))))))
                   "reads another node's scratch 'msc'"))))
 
+;; Group 11: i64 shifts, a float-to-integer conversion from f64, bitwise not on a vector, a TF64x2
+;; select with its 2-lane mask, and splatting into a scalar type, which is refused.
+(def- t-edges2 () -> bool
+  (and (fx= (fr1 (list (ir/SLet "s" (ir/TI64) (ir/XIBin (ir/IShl) (ir/TI64) (ir/XInt (ir/TI64) 1)
+                                                       (ir/XInt (ir/TI64) 1)))
+                       (ir/SOut 0 (x)))) 0)
+       (fx= (fr1 (list (ir/SLet "b" (ir/TI32) (ir/XCvt (ir/CvtFI32) (ir/TF64) (ir/TI32) (ir/XF64 1.5)))
+                       (ir/SOut 0 (x)))) 0)
+       (fx= (fr1 (list (ir/SLet "s" (ir/TI32x4) (ir/XIUn (ir/INot) (ir/TI32x4)
+                                                        (ir/XSplat (ir/TI32x4) (ir/XInt (ir/TI32) 1))))
+                       (ir/SOut 0 (x)))) 0)
+       (fx= (fr1 (list (ir/SLet "m" (ir/TMask2) (ir/XSplat (ir/TMask2)
+                                                        (ir/XFCmp (ir/FLt) (f32) (x) (one))))
+                       (ir/SLet "v" (ir/TF64x2)
+                                (ir/XSelect (ir/TF64x2) (ir/XVar "m")
+                                            (ir/XSplat (ir/TF64x2) (ir/XF64 3.0))
+                                            (ir/XSplat (ir/TF64x2) (ir/XF64 4.0))))
+                       (ir/SOut 0 (x)))) 0)
+       (fx= (fr1 (list (ir/SLet "v" (ir/TI32) (ir/XSplat (ir/TI32) (ir/XInt (ir/TI32) 1)))
+                       (ir/SOut 0 (x)))) 1)))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-types) (t-ops) (t-perm) (t-scratch) (t-kinds) (t-scratch2) (t-roles) (t-limits) (t-scope) (t-scratch3)) 1))
+  (first-fail (list (t-types) (t-ops) (t-perm) (t-scratch) (t-kinds) (t-scratch2) (t-roles) (t-limits) (t-scope) (t-scratch3)
+                    (t-edges2)) 1))

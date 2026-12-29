@@ -255,7 +255,6 @@
          (null (sites (list (ir/SOut 0 (ld (ir/TF32) "nope" c1)))))
          (null (sites (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst 0)))))))))
 
-
 ;; Group 12: byte limit, masked/clamped strides, narrow-element alignment, and exact range edges.
 (def- t-limits () -> bool
   (and (fx= (bd/BYTE-LIMIT) 134217728)
@@ -310,7 +309,17 @@
          (fx= (nvh fr (list (ir/SOut 0 (ld (ir/TI32) "hi16" (ir/IConst 67108863))))) 0)
          (fx= (nvh fr (list (ir/SOut 0 (ld (ir/TI32) "hi16" (ir/IConst 67108864))))) 1))))
 
+;; Group 14: a counter with a single trip has the exact range [0, 0], and the stride of a
+;; negative constant uses its absolute value (0 is divided by every power of two; any other
+;; constant by the largest power of two dividing it).
+(def- t-trip1-stride () -> bool
+  (and (match (bd/iexpr-range (list (bd/make-varinfo "u" 1 nil)) (ir/IMulc 5 (ir/IVar "u")))
+         ((res/Ok r) (and (fx= (bd/range-lo r) 0) (fx= (bd/range-hi r) 0))) ((res/Err _) nil))
+       (fx= (bd/iexpr-stride (ir/IConst -8)) 8)
+       (fx= (bd/iexpr-stride (ir/IConst -1)) 1)
+       (fx= (bd/iexpr-stride (ir/IConst -12)) 4)))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-exact) (t-modular) (t-align) (t-access) (t-data) (t-elem) (t-block-loops) (t-straddle) (t-deep-o1-stack)
-                    (t-operands) (t-sites) (t-limits) (t-edges)) 1))
+                    (t-operands) (t-sites) (t-limits) (t-edges) (t-trip1-stride)) 1))
