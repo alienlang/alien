@@ -84,12 +84,13 @@
        (car lines))
       (t (first-bad-adsp-vis (cdr lines)))))
 
-  ;; True when `lines` has a `GLOBAL HIDDEN` `readelf -sW` row ending with exact symbol `sym`.
+  ;; True when `lines` has a defined `GLOBAL HIDDEN` symbol row naming exactly `sym`, never an undefined declaration.
   (def- has-hidden-sym ((lines (list str)) (sym str)) -> bool
     (cond
       ((null lines) nil)
-      ((and (s/contains (car lines) " GLOBAL ") (s/contains (car lines) " HIDDEN ")
-            (s/ends-with (s/trim (car lines)) (cat " " sym)))
+      ((let ((toks (s/split-ws (car lines))))
+         (and (dynsym-row-p toks) (equal (tok-at toks 4) "GLOBAL") (equal (tok-at toks 5) "HIDDEN")
+              (not (equal (tok-at toks 6) "UND")) (equal (tok-at toks 7) sym)))
        t)
       (t (has-hidden-sym (cdr lines) sym))))
 
@@ -103,7 +104,7 @@
   ;; True when `toks` is a `readelf` symbol row (first token is a decimal index like `12:`).
   (def- dynsym-row-p ((toks (list str))) -> bool
     (let ((t0 (tok-at toks 0)))
-      (and (fx> (len t0) 1) (s/ends-with t0 ":") (fx>= (byte t0 0) 48) (fx<= (byte t0 0) 57))))
+      (and (fx> (len t0) 1) (s/ends-with t0 ":") (s/digits-p (sub t0 0 (fx- (len t0) 1))))))
 
   ;; Return the first GLOBAL or WEAK symbol row that is undefined or lacks HIDDEN visibility.
   (def- first-invalid-external ((lines (list str))) -> str
@@ -114,6 +115,30 @@
               (or (equal (tok-at toks 6) "UND") (not (equal (tok-at toks 5) "HIDDEN")))))
        (car lines))
       (t (first-invalid-external (cdr lines)))))
+
+  ;; Pure controls pin exact names, defined hidden leaves, weak/undefined externals and RT helper libcalls.
+  (def- audit-parser-selftest () -> bool
+    (let* ((nm "adsp_s_sh_core_cfg_ok")
+           (good (cat "  12: 0000000000000000 32 FUNC GLOBAL HIDDEN 1 " nm))
+           (undef (cat "  12: 0000000000000000 0 NOTYPE GLOBAL HIDDEN UND " nm))
+           (weak "  13: 0000000000000000 0 NOTYPE WEAK HIDDEN UND helper")
+           (visible (cat "  12: 0000000000000000 32 FUNC GLOBAL DEFAULT 1 " nm))
+           (rt "00000000 <adsp_swap_rack_process>:")
+           (ctrl "00000000 <adsp_swap_slot_setup>:")
+           (mem "  10: R_X86_64_PLT32 memcpy-0x4"))
+      (and (has-hidden-sym (list good) nm)
+           (not (has-hidden-sym (list undef) nm)) (not (has-hidden-sym (list visible) nm))
+           (not (has-hidden-sym (list (cat good "_extra")) nm))
+           (equal (first-missing-sym (list undef) (list nm)) nm)
+           (equal (first-invalid-external (list good)) "")
+           (equal (first-invalid-external (list good undef)) undef)
+           (equal (first-invalid-external (list good weak)) weak)
+           (equal (first-invalid-external (list visible)) visible)
+           (dynsym-row-p (list "12:")) (not (dynsym-row-p (list "12x:")))
+           (not (dynsym-row-p (list ":")))
+           (equal (find-rt-mem-reloc (list ctrl mem rt "  20: R_X86_64_PC32 leaf-0x4") "" nil) "")
+           (not (equal (find-rt-mem-reloc (list ctrl mem rt mem) "" nil) ""))
+           (not (equal (find-rt-mem-reloc (list "00000000 <copy_helper>:" mem) "" nil) "")))))
 
   ;; Audit the symbols of `obj`: `first-bad` must find no offending row, and every symbol in `want` must be GLOBAL HIDDEN,
   ;; so a missing leaf can't pass just because nothing else escaped either.
@@ -129,6 +154,7 @@
     (if-some (re (find-readelf))
       (let ((rule "undefined or non-HIDDEN external symbol"))
         (if (fx= 0 (total (list
+                     (check (audit-parser-selftest) "native audit parser controls")
                      (audit-hidden re aa-host rule first-invalid-external
                        (list "adsp_s_aa_host_request_ok" "adsp_s_aa_host_handle_ok" "adsp_s_aa_host_buffer_request"
                              "adsp_s_aa_host_buffer_set_ok" "adsp_s_aa_host_retry_shared" "adsp_s_aa_host_no_stream"))
@@ -162,6 +188,7 @@
            (r-nm (if-some (nm-p nm)
                    (check-silent (list nm-p "-u" obj) "nm -u adsp_shim_leaf_s.o" "UND in adsp_shim_leaf_s.o")
                    (skip "(shim leaf nm -u): nm not found")))
+           (r-self (check (audit-parser-selftest) "native audit parser controls"))
            (r-vis (if-some (re-p re)
                     (audit-hidden re-p obj "non-HIDDEN adsp_s_*" first-bad-adsp-vis (shim-leaf-expected-syms))
                     (skip "(shim leaf hidden vis): readelf not found")))
@@ -180,7 +207,7 @@
                1))
            (ran (append (if (null nm) nil (list "0 UND" "nm -D 0 defined"))
                         (if (null re) nil (list "41 GLOBAL HIDDEN" "leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym")))))
-      (cond ((not (fx= (total (list r-nm r-vis r-dso)) 0)) 1)
+      (cond ((not (fx= (total (list r-nm r-self r-vis r-dso)) 0)) 1)
             ((null ran) (skip "(adsp_shim_leaf_s.o ELF audit: neither nm nor readelf found)"))
             (t (pass (cat "adsp_shim_leaf_s.o: " (s/join-nonempty ran ", ")))))))
 )
