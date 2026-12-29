@@ -13,13 +13,7 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "CAlienGameABI",
-            path: "../native",
-            publicHeadersPath: "."
-        ),
-        .target(
             name: "AlienGameHost",
-            dependencies: ["CAlienGameABI"],
             path: "Sources/AlienGameHost"
         ),
     ]
