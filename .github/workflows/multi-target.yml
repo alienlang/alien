@@ -34,7 +34,7 @@
 #                             (enforced fail-closed by `tools/ci/check_ci_coverage.aln`).
 #   linux-perf-guard-opt-hot  downloads `linux-x64-build`: Perf Guard v3 quick host-independent size/RSS/LOC/
 #                             Valgrind budgets (`--allow-unbudgeted`) + dual-target `@opt-hot` `--fail-on-opt-fallback` gate.
-#   linux-domain-suites       downloads `linux-x64-build`: 22 parallel CPU domain shards covering `test-dw`,
+#   linux-domain-suites       downloads `linux-x64-build`: 14 parallel CPU domain shards covering `test-dw`,
 #                             `test-db`, `test-db-mobile`, `test-web`, `test-mvc`, `test-surface`, `test-browser`,
 #                             `test-game`, `test-audio-rt`, `test-touch`, 5-way sharded `test-ml-cpu`, `test-ml-mobile`,
 #                             `test-ml-*`, `test-moe`, `test-otel*`, `test-pgo`, `test-sanitizers`, `test-tv*` (with
@@ -42,9 +42,10 @@
 #                             6-way sharded `test-lib`, whose five `media_*` sections partition `test-media`
 #                             (enforced fail-closed by `tools/ci/check_ci_coverage.aln`).
 #                             Shards are packed by measured duration. Fixed places: `test-db` on 1 (sql.js step),
-#                             `test-touch-native-codegen` on 6 and `test-touch` on 7 (JDK 21 check), `test-tv` on 12 (Lean),
-#                             git-history checks on 13.
-#                             Suites that run extra Lean checks when `lean` is on PATH must stay off shard 12.
+#                             `test-touch-native-codegen` on 6 and `test-touch` on 7 (JDK 21 check), `test-tv*` on 12 (Lean).
+#                             Suites that run extra Lean checks when `lean` is on PATH (`test-game`, `test-quick`, `test-web`
+#                             and others) must stay off shard 12. In a shard, checks that read the state of the checkout run
+#                             before the targets that build into it.
 #   linux-acr                 6 parallel matrix shards (`--shard 0/6 .. 5/6`) of the x86-64 ACR suite + compile perf.
 #   linux-acr-a64             3 parallel matrix shards (`--shard 0/3 .. 2/3`) of the AArch64 ACR QEMU suite, three units at
 #                             a time, then its timing-sensitive units one by one.
@@ -1360,14 +1361,14 @@ jobs:
           if-no-files-found: ignore
 
   linux-domain-suites:
-    name: Linux x86-64 CPU domain suites (shard ${{ matrix.shard }}/22)
+    name: Linux x86-64 CPU domain suites (shard ${{ matrix.shard }}/14)
     runs-on: ubuntu-24.04
     needs: [bootstrap-and-crossbuild]
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     steps:
       # Full history is 2 GB, almost all of it old file versions. A push to main starts from a copy that an earlier push to
       # main saved this week and fetches only what is newer. The clone is as complete as a new one, so every test that reads
@@ -1689,7 +1690,7 @@ jobs:
             esac
           done
 
-      - name: Run CPU domain suites (shard ${{ matrix.shard }}/22)
+      - name: Run CPU domain suites (shard ${{ matrix.shard }}/14)
         shell: bash
         run: |
           set -euo pipefail
@@ -1703,8 +1704,14 @@ jobs:
               echo "::group::make test-repo-template"
               if ! make test-repo-template; then FAILED+=("test-repo-template"); fi
               echo "::endgroup::"
+              echo "::group::make test-lib (shard 0/6)"
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=1 PKG_TEST_ARGS="--shard 0 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-0"); fi
+              echo "::endgroup::"
               ;;
             1)
+              echo "::group::make test-aliennet"
+              if ! make test-aliennet; then FAILED+=("test-aliennet"); fi
+              echo "::endgroup::"
               echo "::group::make test-db"
               if ! make test-db DB_TEST_JOBS=4; then FAILED+=("test-db"); fi
               echo "::endgroup::"
@@ -1714,10 +1721,22 @@ jobs:
               echo "::group::make test-sanitizers"
               if ! make test-sanitizers; then FAILED+=("test-sanitizers"); fi
               echo "::endgroup::"
+              echo "::group::make test-lib (shard 5/6)"
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 5 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-5"); fi
+              echo "::endgroup::"
               ;;
             2)
+              echo "::group::make test-alienfs-modularity"
+              if ! make test-alienfs-modularity; then FAILED+=("test-alienfs-modularity"); fi
+              echo "::endgroup::"
+              echo "::group::make test-os-hal"
+              if ! make test-os-hal; then FAILED+=("test-os-hal"); fi
+              echo "::endgroup::"
               echo "::group::make test-ml-cpu (cpu_b)"
               if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_b ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-b"); fi
+              echo "::endgroup::"
+              echo "::group::make test-aln-tools"
+              if ! make test-aln-tools; then FAILED+=("test-aln-tools"); fi
               echo "::endgroup::"
               ;;
             3)
@@ -1747,6 +1766,9 @@ jobs:
                 trap - EXIT
               fi
               echo "::endgroup::"
+              echo "::group::make test-db-mobile"
+              if ! make test-db-mobile DB_MOBILE_TEST_JOBS=4; then FAILED+=("test-db-mobile"); fi
+              echo "::endgroup::"
               ;;
             4)
               echo "::group::make test-surface"
@@ -1755,44 +1777,80 @@ jobs:
               echo "::group::make test-multicore"
               if ! make test-multicore; then FAILED+=("test-multicore"); fi
               echo "::endgroup::"
-              echo "::group::make test-db-mobile"
-              if ! make test-db-mobile DB_MOBILE_TEST_JOBS=4; then FAILED+=("test-db-mobile"); fi
+              echo "::group::make test-lib (shard 2/6)"
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 2 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-2"); fi
               echo "::endgroup::"
-              echo "::group::make test-ml-mobile"
-              if ! make test-ml-mobile MLM_TEST_JOBS=4; then FAILED+=("test-ml-mobile"); fi
+              echo "::group::make test-mvc"
+              if ! make test-mvc MVC_TEST_JOBS=4; then FAILED+=("test-mvc"); fi
+              echo "::endgroup::"
+              echo "::group::make test-otel"
+              if ! make test-otel; then FAILED+=("test-otel"); fi
               echo "::endgroup::"
               ;;
             5)
               echo "::group::make test-browser"
               if ! make test-browser; then FAILED+=("test-browser"); fi
               echo "::endgroup::"
+              echo "::group::make test-lib (shard 3/6)"
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 3 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-3"); fi
+              echo "::endgroup::"
+              echo "::group::make test-otel-runtime"
+              if ! make test-otel-runtime; then FAILED+=("test-otel-runtime"); fi
+              echo "::endgroup::"
               ;;
             6)
-              echo "::group::make test-quick"
-              if ! make test-quick QUICK_TEST_JOBS=4; then FAILED+=("test-quick"); fi
-              echo "::endgroup::"
               echo "::group::make test-touch-native-codegen"
               if ! make test-touch-native-codegen; then FAILED+=("test-touch-native-codegen"); fi
               echo "::endgroup::"
               ;;
             7)
+              echo "::group::make test-os-wasm"
+              if ! make test-os-wasm; then FAILED+=("test-os-wasm"); fi
+              echo "::endgroup::"
+              echo "::group::make test-quick"
+              if ! make test-quick QUICK_TEST_JOBS=4; then FAILED+=("test-quick"); fi
+              echo "::endgroup::"
               echo "::group::make test-touch"
               # The runner image has kotlinc, swiftc, JDK 21 and Android SDK 35, so here host_sources_test must compile
               # every Swift, Kotlin and Java host file.
               if ! ALIEN_TOUCH_SLOW_HOST=1 ALIEN_REQUIRE_HOST_COMPILERS=1 make test-touch; then FAILED+=("test-touch"); fi
               echo "::endgroup::"
+              echo "::group::make test-tutorial"
+              if ! make test-tutorial; then FAILED+=("test-tutorial"); fi
+              echo "::endgroup::"
               ;;
             8)
-              echo "::group::make test-ml-cpu (cpu_a)"
-              if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_a ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-a"); fi
+              echo "::group::make test-os-unified"
+              if ! make test-os-unified; then FAILED+=("test-os-unified"); fi
+              echo "::endgroup::"
+              echo "::group::make test-os-unified-a64"
+              if ! make test-os-unified-a64; then FAILED+=("test-os-unified-a64"); fi
+              echo "::endgroup::"
+              echo "::group::make test-ml-cpu (cpu_e + tail)"
+              if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_e ML_TEST_TAIL=1; then FAILED+=("test-ml-cpu-e"); fi
               echo "::endgroup::"
               ;;
             9)
+              echo "::group::make test-os-desktop"
+              if ! make test-os-desktop; then FAILED+=("test-os-desktop"); fi
+              echo "::endgroup::"
+              echo "::group::make test-pgo"
+              if ! make test-pgo; then FAILED+=("test-pgo"); fi
+              echo "::endgroup::"
               echo "::group::make test-ml-cpu (cpu_d)"
               if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_d ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-d"); fi
               echo "::endgroup::"
+              echo "::group::make test-ml-serve"
+              if ! make test-ml-serve; then FAILED+=("test-ml-serve"); fi
+              echo "::endgroup::"
               ;;
             10)
+              echo "::group::make test-ml-mobile"
+              if ! make test-ml-mobile MLM_TEST_JOBS=4; then FAILED+=("test-ml-mobile"); fi
+              echo "::endgroup::"
+              echo "::group::make test-ml-cpu (cpu_a)"
+              if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_a ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-a"); fi
+              echo "::endgroup::"
               echo "::group::make test-ml-dw-gpu"
               if ! make test-ml-dw-gpu; then FAILED+=("test-ml-dw-gpu"); fi
               echo "::endgroup::"
@@ -1805,22 +1863,22 @@ jobs:
               echo "::group::make test-ml-fsm"
               if ! make test-ml-fsm; then FAILED+=("test-ml-fsm"); fi
               echo "::endgroup::"
-              echo "::group::make test-ml-serve-scale-abba"
-              if ! make test-ml-serve-scale-abba; then FAILED+=("test-ml-serve-scale-abba"); fi
-              echo "::endgroup::"
               echo "::group::make test-dw-stream"
               if ! make test-dw-stream; then FAILED+=("test-dw-stream"); fi
               echo "::endgroup::"
               echo "::group::make test-ml-vulkan"
               if ! make test-ml-vulkan; then FAILED+=("test-ml-vulkan"); fi
               echo "::endgroup::"
-              echo "::group::make test-moe"
-              if ! make test-moe; then FAILED+=("test-moe"); fi
-              echo "::endgroup::"
               ;;
             11)
               echo "::group::make test-lib (shard 4/6)"
               if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 4 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-4"); fi
+              echo "::endgroup::"
+              echo "::group::make test-lib (shard 1/6)"
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 1 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-1"); fi
+              echo "::endgroup::"
+              echo "::group::make test-otel-compiler"
+              if ! make test-otel-compiler; then FAILED+=("test-otel-compiler"); fi
               echo "::endgroup::"
               ;;
             12)
@@ -1830,16 +1888,25 @@ jobs:
               echo "::group::make test-tv-x86"
               if ! make test-tv-x86; then FAILED+=("test-tv-x86"); fi
               echo "::endgroup::"
+              echo "::group::make test-ml-serve-scale-abba"
+              if ! make test-ml-serve-scale-abba; then FAILED+=("test-ml-serve-scale-abba"); fi
+              echo "::endgroup::"
+              echo "::group::make test-moe"
+              if ! make test-moe; then FAILED+=("test-moe"); fi
+              echo "::endgroup::"
               ;;
             13)
+              echo "::group::make test-alienfs-footprint"
+              if ! make test-alienfs-footprint; then FAILED+=("test-alienfs-footprint"); fi
+              echo "::endgroup::"
+              echo "::group::make test-os-whole-access"
+              if ! make test-os-whole-access; then FAILED+=("test-os-whole-access"); fi
+              echo "::endgroup::"
               echo "::group::make test-alienfs"
               if ! make test-alienfs; then FAILED+=("test-alienfs"); fi
               echo "::endgroup::"
               echo "::group::make test-alienfs-hw-storage"
               if ! make test-alienfs-hw-storage; then FAILED+=("test-alienfs-hw-storage"); fi
-              echo "::endgroup::"
-              echo "::group::make test-alienfs-modularity"
-              if ! make test-alienfs-modularity; then FAILED+=("test-alienfs-modularity"); fi
               echo "::endgroup::"
               echo "::group::make test-alienfs-extensions"
               if ! make test-alienfs-extensions; then FAILED+=("test-alienfs-extensions"); fi
@@ -1847,96 +1914,14 @@ jobs:
               echo "::group::make test-alienfs-desktop-sync"
               if ! make test-alienfs-desktop-sync; then FAILED+=("test-alienfs-desktop-sync"); fi
               echo "::endgroup::"
-              echo "::group::make test-alienfs-footprint"
-              if ! make test-alienfs-footprint; then FAILED+=("test-alienfs-footprint"); fi
-              echo "::endgroup::"
               echo "::group::make test-os-vault"
               if ! make test-os-vault; then FAILED+=("test-os-vault"); fi
-              echo "::endgroup::"
-              echo "::group::make test-os-whole-access"
-              if ! make test-os-whole-access; then FAILED+=("test-os-whole-access"); fi
-              echo "::endgroup::"
-              echo "::group::make test-ml-serve"
-              if ! make test-ml-serve; then FAILED+=("test-ml-serve"); fi
-              echo "::endgroup::"
-              ;;
-            14)
-              echo "::group::make test-aliennet"
-              if ! make test-aliennet; then FAILED+=("test-aliennet"); fi
-              echo "::endgroup::"
-              echo "::group::make test-os-hal"
-              if ! make test-os-hal; then FAILED+=("test-os-hal"); fi
-              echo "::endgroup::"
-              echo "::group::make test-os-wasm"
-              if ! make test-os-wasm; then FAILED+=("test-os-wasm"); fi
-              echo "::endgroup::"
-              echo "::group::make test-os-desktop"
-              if ! make test-os-desktop; then FAILED+=("test-os-desktop"); fi
-              echo "::endgroup::"
-              echo "::group::make test-os-unified"
-              if ! make test-os-unified; then FAILED+=("test-os-unified"); fi
-              echo "::endgroup::"
-              echo "::group::make test-os-unified-a64"
-              if ! make test-os-unified-a64; then FAILED+=("test-os-unified-a64"); fi
               echo "::endgroup::"
               echo "::group::make test-game"
               if ! make test-game; then FAILED+=("test-game"); fi
               echo "::endgroup::"
-              ;;
-            15)
-              echo "::group::make test-lib (shard 0/6)"
-              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=1 PKG_TEST_ARGS="--shard 0 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-0"); fi
-              echo "::endgroup::"
-              ;;
-            16)
-              echo "::group::make test-lib (shard 1/6)"
-              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 1 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-1"); fi
-              echo "::endgroup::"
-              ;;
-            17)
-              echo "::group::make test-lib (shard 2/6)"
-              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 2 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-2"); fi
-              echo "::endgroup::"
-              ;;
-            18)
-              echo "::group::make test-lib (shard 3/6)"
-              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 3 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-3"); fi
-              echo "::endgroup::"
-              ;;
-            19)
-              echo "::group::make test-lib (shard 5/6)"
-              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 5 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-5"); fi
-              echo "::endgroup::"
-              echo "::group::make test-mvc"
-              if ! make test-mvc MVC_TEST_JOBS=4; then FAILED+=("test-mvc"); fi
-              echo "::endgroup::"
-              ;;
-            20)
               echo "::group::make test-ml-cpu (cpu_c)"
               if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_c ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-c"); fi
-              echo "::endgroup::"
-              echo "::group::make test-otel-compiler"
-              if ! make test-otel-compiler; then FAILED+=("test-otel-compiler"); fi
-              echo "::endgroup::"
-              echo "::group::make test-otel-runtime"
-              if ! make test-otel-runtime; then FAILED+=("test-otel-runtime"); fi
-              echo "::endgroup::"
-              echo "::group::make test-otel"
-              if ! make test-otel; then FAILED+=("test-otel"); fi
-              echo "::endgroup::"
-              echo "::group::make test-pgo"
-              if ! make test-pgo; then FAILED+=("test-pgo"); fi
-              echo "::endgroup::"
-              echo "::group::make test-aln-tools"
-              if ! make test-aln-tools; then FAILED+=("test-aln-tools"); fi
-              echo "::endgroup::"
-              echo "::group::make test-tutorial"
-              if ! make test-tutorial; then FAILED+=("test-tutorial"); fi
-              echo "::endgroup::"
-              ;;
-            21)
-              echo "::group::make test-ml-cpu (cpu_e + tail)"
-              if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_e ML_TEST_TAIL=1; then FAILED+=("test-ml-cpu-e"); fi
               echo "::endgroup::"
               ;;
             *)
@@ -1945,7 +1930,7 @@ jobs:
               ;;
           esac
           if [ "${#FAILED[@]}" -gt 0 ]; then
-            echo "FAIL: shard ${{ matrix.shard }}/22 had ${#FAILED[@]} failed target(s): ${FAILED[*]}" >&2
+            echo "FAIL: shard ${{ matrix.shard }}/14 had ${#FAILED[@]} failed target(s): ${FAILED[*]}" >&2
             exit 1
           fi
 
