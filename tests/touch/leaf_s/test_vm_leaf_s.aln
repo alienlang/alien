@@ -222,17 +222,61 @@
                    wasm) 0)
         (print (cat "[PASS] VM cases Node Wasm32 " opt)) 0))))
 
-;; Run each VM mutant natively; it must match one source site and exit with the ID of its own case, or stop on
-;; SIGILL (-4) or SIGTRAP (-5) for "trap", a read past the registers.
-(def- vm-mutant-loop ((wd str) (arch str) (src str) (ms (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
+;; Each mutant has fresh paths, while the unchanged cases are compiled only once. Bound compiler memory as well as jobs.
+(def- mutant-jobs ((wd str) (tgt str) (src str) (ms (list (vec str))) (i i64))
+  -> (list (tuple str (list str) (list (pair str str)) str i64)) !fs
+  (if (null ms) nil
+    (let* ((p (cat wd "/mutant-" (str i))) (m (car ms)))
+      (write-file (cat p ".als") (replace-one src (at m 2) (at m 3)))
+      (cons (vec p (list "sh" "-c" "ulimit -c 0; ulimit -v 1048576; exec \"$@\"" "sh" "build/alien" "--target" tgt
+                        "--alien-s" "--hidden" "--emit-leaf-sigs" "-O2" "--file" (cat p ".als") "--out-obj" (cat p ".o"))
+                 nil "." 60)
+            (mutant-jobs wd tgt src (cdr ms) (+ i 1))))))
+
+;; A failed build, timeout or missing result cannot count as a killed mutant. The pool is drained before any error.
+(def- built-mutants ((jobs (list (tuple str (list str) (list (pair str str)) str i64)))
+                    (rs (list (tuple str i64 str str i64)))) -> i64
+  (cond ((and (null jobs) (null rs)) 0)
+        ((or (null jobs) (null rs)) (error "missing mutant build result"))
+        ((or (not (equal (at (car jobs) 0) (at (car rs) 0))) (not (= (at (car rs) 1) 0)))
+         (error (cat "mutant build: " (at (car jobs) 0) "\n" (at (car rs) 2) (at (car rs) 3))))
+        (t (built-mutants (cdr jobs) (cdr rs)))))
+
+;; The same freestanding cases and entry, but with external leaf calls so every mutant shares their object.
+(def- mutant-driver ((wd str) (arch str)) -> str (!fs !fs-ro !exec !io)
+  (let ((src (cat wd "/mutant-cases.als")) (obj (cat wd "/mutant-cases.o")))
+    (write-file src (run-text (read-file "tests/touch/leaf_s/helpers/vm_imports.als") arch))
+    (build src obj arch (list "--allow-syscall" "-O2")) obj))
+
+;; Link and run every register-loop mutant, preserving its exact case exit or the original SIGILL/SIGTRAP witness.
+(def- run-mutants ((ld str) (drv str) (ms (list (vec str))) (jobs (list (tuple str (list str) (list (pair str str)) str i64))))
+  -> i64 (!exec !io)
+  (if (null ms) 0
+    (let* ((m (car ms)) (p (at (car jobs) 0))
+           (_ (run (list ld "-static" "-e" "vm_run_entry" drv (cat p ".o") "-o" p) 0))
+           (r (sys-exec (list "sh" "-c" "ulimit -c 0; exec timeout 60 \"$@\"" "sh" p) ""))
+           (hit (if (equal (at m 1) "trap") (or (= (car r) -4) (= (car r) -5)) (equal (str (car r)) (at m 1)))))
+      (if (not hit) (error (cat "VM mutant '" (at m 0) "' wants exit " (at m 1) ", got " (str (car r)) ": " (cadr r) (nth 2 r))))
+      (run-mutants ld drv (cdr ms) (cdr jobs)))))
+
+;; Without ld.lld, emit each executable directly as before; preserve every exact case exit or SIGILL/SIGTRAP witness.
+(def- direct-vm-mutants ((wd str) (arch str) (src str) (ms (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
   (if (null ms) 0
     (let* ((m (car ms)) (r (run-vm-elf wd (replace-one src (at m 2) (at m 3)) arch "-O2" nil))
            (hit (if (equal (at m 1) "trap") (or (= (at r 0) -4) (= (at r 0) -5)) (equal (str (at r 0)) (at m 1)))))
       (if (not hit) (error (cat "VM mutant '" (at m 0) "' wants exit " (at m 1) ", got " (str (at r 0)) ": " (at r 1))))
-      (vm-mutant-loop wd arch src (cdr ms)))))
+      (direct-vm-mutants wd arch src (cdr ms)))))
+
+;; Reuse the unchanged driver only with ld.lld; otherwise all 77 faults still run via direct -O2 executable emission.
+(def- vm-mutant-loop ((wd str) (arch str) (src str) (ms (list (vec str)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((ld (oa/find-tool "ld.lld")))
+    (if (null ld) (direct-vm-mutants wd arch src ms)
+      (let ((drv (mutant-driver wd arch)) (jobs (mutant-jobs wd arch src ms 0)))
+        (built-mutants jobs (sh/run-parallel 8 jobs))
+        (run-mutants ld drv ms jobs)))))
 
 ;; VM parity at both tiers on every architecture (including Wasm32 -O1/-O2), then the 77 VM source mutants.
-(def- check-vm ((wd str) (arch str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-vm ((wd str) (arch str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((src (read-file (core "am_vm_leaf_s.als"))) (ms (mut/run-mutants))
          (sk (+ (vm-elf-parity wd arch src "-O2") (vm-elf-parity wd arch src "-Os")
                 (vm-wasm-parity wd src "-O1") (vm-wasm-parity wd src "-O2"))))
@@ -242,22 +286,32 @@
     sk))
 
 ;; Exact baseline and per-mutant witness; timeout, trap and build failure never count as leaf kills.
-(def- leaf-mutants ((wd str) (tgt str) (cc str) (driver (list str))) -> i64 (!fs !fs-ro !exec !io !dyn)
-  (let* ((src (read-file (core "am_vm_leaf_s.als"))) (ms (mut/leaf-mutants))
-         (p (cat wd "/mutant")) (file (cat p ".als")) (obj (cat p ".o")))
+(def- leaf-mutants ((wd str) (tgt str) (cc str) (driver (list str))) -> i64 (!fs !fs-ro !exec !io !dyn !actors !try)
+  (let* ((src (read-file (core "am_vm_leaf_s.als"))) (ms (mut/leaf-mutants)) (dir (cat wd "/leaf-mutants")))
     (if (not (= (len ms) 66)) (error "missing VM leaf mutants"))
-    (parity "leaf mutation baseline" (list (link-host cc driver (leaf (tier wd "-O2") tgt ".o") p nil) "0" "0"))
-    (each (lambda ((m (vec str)))
-            (let ((id (at m 1)))
-              (write-file file (replace-one src (at m 2) (at m 3)))
-              (build file obj tgt (list "--hidden" "-O2"))
-              (expect (list "timeout" "20" (link-host cc driver obj p nil) "0" "0") (string-to-number id) (cat "VM LEAF FAIL " id)))) ms)
+    (sh/mkdir-p dir)
+    (parity "leaf mutation baseline" (list (link-host cc driver (leaf (tier wd "-O2") tgt ".o") (cat dir "/baseline") nil) "0" "0"))
+    (let ((jobs (mutant-jobs dir tgt src ms 0)))
+      (built-mutants jobs (sh/run-parallel 8 jobs))
+      (leaf-mutant-exits cc driver ms jobs))
     (print (cat "[PASS] VM " (str (len ms)) " leaf source mutants killed at exact fixture exits")) 0))
 
-;; Link only the reachable loader functions, keeping the C part of the loader instrumentable.
+;; Every original hosted witness still checks both the status and exact first-failing fixture line.
+(def- leaf-mutant-exits ((cc str) (driver (list str)) (ms (list (vec str)))
+                        (jobs (list (tuple str (list str) (list (pair str str)) str i64)))) -> i64 (!exec !io)
+  (if (null ms) 0
+    (let ((id (at (car ms) 1)) (p (at (car jobs) 0)))
+      (expect (list "timeout" "20" (link-host cc driver (cat p ".o") p nil) "0" "0") (string-to-number id) (cat "VM LEAF FAIL " id))
+      (leaf-mutant-exits cc driver (cdr ms) (cdr jobs)))))
+
+;; Compile the unchanged C loader once per instrumentation variant, not once per guard mutant.
+(def- loader-runtime ((cc str) (obj str) (flags (list str))) -> str (!exec !io)
+  (run (append (list cc "-std=c11" "-ffunction-sections" "-fdata-sections" "-Iext/touch/core"
+                     "-c" (core "am_runtime.c") "-o" obj) flags) 0) obj)
+
+;; Link only the reachable loader functions; objs includes the separately instrumented C loader.
 (def- link-loader ((cc str) (bin str) (objs (list str)) (flags (list str))) -> str (!exec !io)
-  (run (append (list cc "-std=c11" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections" "-Iext/touch/core"
-                     "-o" bin (core "am_runtime.c")) (append objs flags)) 0) bin)
+  (run (append (list cc "-Wl,--gc-sections" "-o" bin) (append objs flags)) 0) bin)
 
 ;; Without either guard of am_vm_s_load, a section runs past the module: its slices trap or the load faults at PROT_NONE.
 ;; objs are those of the loader without the VM leaf. SIGILL is how rt_prim_oob ends on x86-64, and SIGTRAP on AArch64.
@@ -443,7 +497,8 @@
 (def- loader ((wd str) (tgt str) (cc str) (clang (? str)) (san (pair sym str))) -> i64 (!fs !fs-ro !io !exec !dyn)
   (let* ((ambc (cat wd "/counter.ambc")) (extra (cat wd "/core.o")) (codec (cat wd "/codec.o")) (bin (cat wd "/loader"))
          (drv (build-host "loader" (cat wd "/loader.o") tgt "io,fs-ro,ffi"))
-         (rest (list drv extra codec (cat (tier wd "-Os") "/am_rt_leaf_s_" tgt ".o"))) (objs (cons (leaf (tier wd "-O2") tgt ".o") rest)))
+         (runtime (loader-runtime cc (cat wd "/loader-runtime.o") (list "-O2")))
+         (rest (list runtime drv extra codec (cat (tier wd "-Os") "/am_rt_leaf_s_" tgt ".o"))) (objs (cons (leaf (tier wd "-O2") tgt ".o") rest)))
     (build "lib/touch/am_core_leaf_s.aln" extra tgt (list "--alien-s" "--hidden" "--verify-ir" "-O2"))
     (build "ext/touch/core/am_codec_leaf_s.als" codec tgt (list "--alien-s" "--hidden" "--verify-ir" "-Os"))
     (run (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" "examples/touch/counter.aln" ambc) 0)
@@ -456,9 +511,11 @@
       (+ abi-skips
          (if (eq (car san) 'ok)
            (progn
-             (expect (list (link-loader (cdr san) (cat bin "-san") objs
-                                        (append (list "-O1" "-g") (sp/sanitizer-flags 'asan-ubsan))) ambc "heap")
-                     0 "[PASS] am_vm loader bounds")
+             (let* ((flags (append (list "-O1" "-g") (sp/sanitizer-flags 'asan-ubsan)))
+                    (rt (loader-runtime (cdr san) (cat wd "/loader-runtime-san.o") flags)))
+               (expect (list (link-loader (cdr san) (cat bin "-san")
+                                         (cons (car objs) (cons rt (cdr rest))) flags) ambc "heap")
+                       0 "[PASS] am_vm loader bounds"))
              (print "[PASS] VM loader: ASan/UBSan on exact heap blocks") 0)
            (skip (cat "loader ASan/UBSan: " (cdr san))))))))
 
@@ -481,12 +538,23 @@
 ;; The skip count of a gate of helpers.vm_support, which returns -1 once it has reported a failure.
 (def- sup-ok ((n i64)) -> i64 (if (< n 0) (error "value runtime gate failed") n))
 
+;; Header pins need code generation for the predicate error attributes, but not the expensive -O2 assembly optimizations.
+;; Forward every argument at -O1 instead; all 19 planted layout, constant and predicate faults must still be refused.
+(def- pin-compiler ((wd str) (cc str)) -> str (!fs !exec)
+  (let ((p (cat wd "/pin-compiler")))
+    (write-file p (cat "#!/bin/sh\ncc='" (s/replace-all cc "'" "'\\''") "'\nn=$#\n"
+                       "while [ \"$n\" -gt 0 ]; do\n  arg=$1; shift\n"
+                       "  if [ \"$arg\" = -O2 ]; then arg=-O1; fi\n"
+                       "  set -- \"$@\" \"$arg\"\n  n=$((n - 1))\ndone\nexec \"$cc\" \"$@\"\n"))
+    (if (not (sh/chmod "u+x" p)) (error "pin compiler adapter is not executable")) p))
+
 ;; The value runtime leaf besides its audits: C pins, tagged addresses, and calls on Wasm32.
 (def- runtime-gates ((wd str)) -> i64 (!fs !fs-ro !exec !io)
   (let ((clang (oa/find-tool "clang")))
     (+ (sup-ok (check-signs wd))
        (if (null clang) (skip "struct pins, tagged addresses and Wasm32 values: clang not found")
-         (+ (sup-ok (sup/check-pins "." wd clang)) (sup-ok (check-tagged "." wd clang)) (sup-ok (check-wasm-values "." wd clang)))))))
+         (+ (sup-ok (sup/check-pins "." wd (pin-compiler wd clang))) (sup-ok (check-tagged "." wd clang))
+            (sup-ok (check-wasm-values "." wd clang)))))))
 
 ;; The object audits are mandatory; runtime legs account for missing tools independently.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try !dyn)
