@@ -9,7 +9,7 @@
 ;;; real effects, so the driver only compiles while those can reach the engine calls past the shader emitters. The driver
 ;;; needs a C linker and is reported as a skip without one.
 ;;;
-;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods/submods_e2e_test.aln
+;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods/submods_e2e_test.aln
 
 (import sh :as sh)
 (import str :as s)

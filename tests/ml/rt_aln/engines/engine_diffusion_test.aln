@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/engines
 ;;; tests/ml/rt_aln/engines/engine_diffusion_test.aln -- The diffusion engine on strict mock GPUs.
 ;;;
 ;;; Three drivers implement the engine's trait. Tracer writes one line per device command, and the checksums below are
@@ -1730,6 +1730,20 @@
               (list "13" "19" "ERR_NOT_FOUND -1"))
         ;; Every callback the shipped CUPTI gate audits, by the family it counts it under.
         (same "families of the shipped gate" (families (gate-table) nil) nil)
+        ;; Exact table: versioned _v2 and _v9 accepted, prefix inventions and _v: rejected, libc accepted.
+        (same "exact allocator families"
+              (list (d/diffusion-alloc-family "malloc") (d/diffusion-alloc-family "calloc")
+                    (d/diffusion-alloc-family "realloc") (d/diffusion-alloc-family "posix_memalign")
+                    (d/diffusion-alloc-family "aligned_alloc") (d/diffusion-alloc-family "mmap")
+                    (d/diffusion-alloc-family "sbrk") (d/diffusion-alloc-family "cudaMalloc")
+                    (d/diffusion-alloc-family "cudaMalloc_v3020") (d/diffusion-alloc-family "cuMemAlloc_v2")
+                    (d/diffusion-alloc-family "cuMemAlloc_v9") (d/diffusion-alloc-family "cuMemAllocFoo")
+                    (d/diffusion-alloc-family "cudaMallocFoo") (d/diffusion-alloc-family "cudaMallocAsyncX")
+                    (d/diffusion-alloc-family "cuMemHostAllocFake") (d/diffusion-alloc-family "cuMemAlloc_v")
+                    (d/diffusion-alloc-family "cuMemAlloc_v:") (d/diffusion-alloc-family "cudaMalloc_v:")
+                    (d/diffusion-alloc-family "malloc_v2") (d/diffusion-alloc-family "")
+                    (d/diffusion-alloc-family "cu"))
+              '(0 1 2 3 4 5 6 10 10 16 16 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
         (same "failed audit call" (answer (call (arm y 0 1 1) "DIFFUSION_CUPTI_SUBSCRIBE" nil)) "ERR_CUDA -5")
         (same "destroyed" (answer (call (car (call y "DIFFUSION_DESTROY" (list "1"))) "DIFFUSION_RUN_VAE" (list "1")))
               "ERR_NOT_FOUND -1")
