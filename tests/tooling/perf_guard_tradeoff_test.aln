@@ -296,13 +296,14 @@
                          "gpt-6.3-astra" "gpt-6.3-astra-aws" "muse"
                          "gpt-6.2-sol" "sol" "gemini-4-carbon" "gemini-helium" "gemini-4-argon"
                          "gemini-3.8-flash" "claude-opus-5" "claude-opus-4-8"
-                         "claude-opus-4-7" "claude-sonnet-5-5" "claude-sonnet-5"
+                         "claude-opus-4-7" "claude-sonnet-5-6" "claude-sonnet-5-5" "claude-sonnet-5"
                          "gpt-6-luna" "gpt-6.1-sol" "gpt-5.6-sol"))
          (np-triples (list (list "gemini-4-argon" "claude-opus-5-6" "gpt-6.3-astra")
                            (list "gemini-3.8-flash" "claude-opus-5-6" "gpt-6.3-astra")
                            (list "gemini-4-neon" "claude-opus-5" "gpt-6.3-astra")
                            (list "gemini-4-neon" "claude-opus-4-8" "gpt-6.3-astra")
                            (list "gemini-4-neon" "claude-opus-4-7" "gpt-6.3-astra")
+                           (list "gemini-4-neon" "claude-sonnet-5-6" "gpt-6.3-astra")
                            (list "gemini-4-neon" "claude-sonnet-5-5" "gpt-6.3-astra")
                            (list "gemini-4-neon" "claude-sonnet-5" "gpt-6.3-astra")
                            (list "gemini-4-neon" "claude-opus-5-6" "gpt-5.6-sol")))
