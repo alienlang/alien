@@ -317,6 +317,22 @@
     (need (cal/alarm-ringing (at alarms 1)) "last supported day still crosses due alarm")
     2))
 
+;; The shared allocator must refuse exhaustion without issuing or reusing an ID.
+(def- test-id-exhaustion () -> i64
+  (let* ((last 1152921504606846975)
+         (empty (cal/engine-init 0 0))
+         (almost (cal/make-ClockCalEngine t 0 0 0 0 0 (- last 1) (vec) (vec)
+                                         (cal/clockcalengine-stopwatch empty) (vec)))
+         (one (cal/event-add almost "Last ID" 2026 1 1 0 1 (cal/RECUR-NONE) 0 nil 0 0 0 0))
+         (gone (cal/event-remove one (- last 1))))
+    (need (= (cal/calevent-id (at (cal/clockcalengine-events one) 0)) (- last 1)) "last usable ID")
+    (need (= (cal/clockcalengine-next-id gone) last) "deleting the last event does not rewind next ID")
+    (need (equal (cal/event-add gone "No ID" 2026 1 1 0 1 (cal/RECUR-NONE) 0 nil 0 0 0 0) gone)
+          "exhausted event add leaves state unchanged")
+    (need (equal (cal/alarm-add gone 0 0 0 "No ID") gone) "exhausted alarm add leaves state unchanged")
+    (need (equal (cal/timer-add gone "No ID" 1) gone) "exhausted timer add leaves state unchanged")
+    5))
+
 ;; Add n overlapping recurring and one-off events around March 2026.
 (def- add-mixed-events ((st cal/ClockCalEngine) (i i64) (n i64)) -> cal/ClockCalEngine
   (if (fx>= i n) st
@@ -394,7 +410,8 @@
          (c5 (test-round1-regressions))
          (cx (test-month-sweeps-and-ticks))
          (cb (test-alarm-civil-boundary))
-         (tot (+ c1 c2 c3 c4 c5 cx cb)))
+         (ci (test-id-exhaustion))
+         (tot (+ c1 c2 c3 c4 c5 cx cb ci)))
     (progn
       (print (cat "OS_CALENDAR_TESTS_PASSED checks=" (str tot)))
       (print "ALL_TESTS_PASSED")
