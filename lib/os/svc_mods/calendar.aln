@@ -327,10 +327,15 @@
   (def- tick-alarms ((as (vec Alarm)) (prev-local i64) (cur-local i64) (cur-tz i64) (mono-ms i64)
                      (eval-wall? bool)) -> (vec Alarm)
     (if (fx= (len as) 0) as
-      (let* ((end-day (fdiv cur-local 86400000)) (win-lo (- end-day 7))
-             (start-day (if (fx< cur-local prev-local) end-day (fdiv prev-local 86400000)))
-             (out (tick-alarms-loop as 0 (len as) prev-local cur-local cur-tz mono-ms end-day
-                    (cond ((not eval-wall?) (+ end-day 1)) ((fx> start-day win-lo) start-day) (t win-lo)) nil)))
+      (let* ((local-day (fdiv cur-local 86400000)) (win-lo (- local-day 7))
+             (end-day (if (fx> local-day (MAX-DAY-NUM)) (MAX-DAY-NUM) local-day))
+             (start-day (if (fx< cur-local prev-local) local-day (fdiv prev-local 86400000)))
+             ;; UTC can be valid while the local date is outside the supported years.
+             (scan-start (if (fx> start-day win-lo) start-day win-lo))
+             (min-day (cond ((not eval-wall?) (+ end-day 1))
+                            ((fx< scan-start (MIN-DAY-NUM)) (MIN-DAY-NUM))
+                            (t scan-start)))
+             (out (tick-alarms-loop as 0 (len as) prev-local cur-local cur-tz mono-ms end-day min-day nil)))
         (if (null out) as out))))
   ;; Copy of tm with its remaining time, run state, completion flag and fire count replaced together.
   (def- timer-with ((tm CountdownTimer) (rem i64) (running bool) (completed bool) (fires i64)) -> CountdownTimer

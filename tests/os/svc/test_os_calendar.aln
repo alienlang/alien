@@ -305,6 +305,18 @@
                   "negative wall-clock engine-init (-70000 ms) rings 23:59 alarm cleanly at -30000 ms")))
     9))
 
+;; An offset can cross the last civil midnight without making year 10000 schedulable.
+(def- test-alarm-civil-boundary () -> i64
+  (let* ((ep (cal/datetime-to-epoch-ms 9999 12 31 21 0 0 0))
+         (st (cal/engine-set-tz-offset (cal/engine-init ep 0) 120))
+         (st (cal/alarm-add st 0 1 (cal/MASK-EVERYDAY) "Outside"))
+         (st (cal/alarm-add st 23 59 (cal/MASK-EVERYDAY) "Last day"))
+         (now (cal/datetime-to-epoch-ms 9999 12 31 22 1 0 0))
+         (alarms (cal/clockcalengine-alarms (cal/engine-tick st now 3660000))))
+    (need (not (cal/alarm-ringing (at alarms 0))) "no alarm on year 10000")
+    (need (cal/alarm-ringing (at alarms 1)) "last supported day still crosses due alarm")
+    2))
+
 ;; Add n overlapping recurring and one-off events around March 2026.
 (def- add-mixed-events ((st cal/ClockCalEngine) (i i64) (n i64)) -> cal/ClockCalEngine
   (if (fx>= i n) st
@@ -381,7 +393,8 @@
          (c4 (test-events-conflicts-and-hash))
          (c5 (test-round1-regressions))
          (cx (test-month-sweeps-and-ticks))
-         (tot (+ cx (+ c1 (+ c2 (+ c3 (+ c4 c5)))))))
+         (cb (test-alarm-civil-boundary))
+         (tot (+ c1 c2 c3 c4 c5 cx cb)))
     (progn
       (print (cat "OS_CALENDAR_TESTS_PASSED checks=" (str tot)))
       (print "ALL_TESTS_PASSED")
