@@ -786,6 +786,21 @@
     (and (fx= (rc/sum-replaceable-segs (list rows) (fx- max-bytes 128)) max-bytes)
          (fx= (rc/sum-replaceable-segs (list rows) (fx- max-bytes 127)) -1))))
 
+;; Group 25: a checkpoint replaces only the row and register segments. The genesis, search,
+;; search-delete and vector segments stay listed in order, and only replaced bytes are counted.
+(def- g-replaced-segs () -> bool
+  (let* ((seg (lambda ((kind i64) (name str) (n i64)) -> sg/SegEntry
+                (sg/make-segentry kind name n 0 0 0 0)))
+         (gs (seg (sg/SEG-KIND-GENESIS) "genesis.adms" 1))
+         (ss (seg (sg/SEG-KIND-SEARCH) "seg-2-1.adms" 20))
+         (sd (seg (sg/SEG-KIND-SEARCH-DEL) "seg-2-2.adms" 300))
+         (sv (seg (sg/SEG-KIND-VECTOR) "seg-2-3.adms" 4000))
+         (segs (list gs (seg (sg/SEG-KIND-ROWS) "seg-2-0.adms" 50000) ss
+                     (seg (sg/SEG-KIND-REGISTERS) "seg-2-4.adms" 600000) sd sv)))
+    (bind (keep obs bytes) (rc/split-replaced-segs segs nil nil 0)
+      (and (equal keep (list gs ss sd sv)) (equal obs (list "seg-2-0.adms" "seg-2-4.adms"))
+           (fx= bytes 650000)))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end
@@ -795,4 +810,4 @@
                     g-higher-log-limit g-owned-ckpt-id g-new-log-above-active
                     g-rotation-recorded-end g-checkpoint-segment-split g-replay-end-empty-logs
                     g-genesis-min-budget g-replay-end-sources g-higher-log-seq
-                    g-replaceable-byte-limit) 1))
+                    g-replaceable-byte-limit g-replaced-segs) 1))

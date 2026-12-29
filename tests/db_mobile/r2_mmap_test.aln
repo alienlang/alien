@@ -48,9 +48,15 @@
          (pay (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows)))))
          (bad-hi (bytes-patch-u32 pay (fx+ (bytes-u32-at pay 12) 4) 1))
          (fp (ok-str (val/schema-fingerprint (list mt))))
-         (seg (ok-str (sg/adms-encode
-                         (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay) 1) pay)))
+         (envelope (lambda ((hfp str) (ver i64)) -> str
+                     (ok-str (sg/adms-encode
+                               (sg/make-segheader (sg/SEG-KIND-ROWS) hfp ver 0 0 1 (len pay) 1)
+                               pay))))
+         (seg (envelope fp 1))
          (crc (bytes-u32-at seg (fx- (len seg) 4)))
+         (attach (lambda ((b str) (cut i64)) -> i64
+                   (mut-cc (rsv/row-seg-validate-ckpt-ext (ext-bytes-from-str b) t (len b)
+                              (bytes-u32-at b (fx- (len b) 4)) cut 1 fp 1))))
          (wr (cons (pr/OP-WRITE) (mvl (mvl (put-doc 1 "hello" 10)) 1048576)))
          (act (script (list wr (cons (pr/OP-PERSISTED) (mvl 1)) (cons (pr/OP-FLUSHED) (mvl 1))
                             (maint-op (mvl 1 1 1048576)))
@@ -72,7 +78,12 @@
                          (len seg) crc 1 2 fp 1)) 2))
       ;; Maintenance action 6 begins a close, which the active checkpoint refuses.
       (4 (fx= (run-code act) 0) (fx= (run-code (step (maint-op (mvl 6)) act)) 913)
-         (fx= (run-code (step (maint-op (mvl 3)) act)) 0)))))
+         (fx= (run-code (step (maint-op (mvl 3)) act)) 0))
+      ;; A replacement segment holds the rows of one cut, so an earlier or later one is refused.
+      (5 (fx= (attach seg 1) 0) (fx= (attach seg 0) 2) (fx= (attach seg 2) 2))
+      ;; Its header must name the schema itself, also when the rows inside have the right one.
+      (6 (fx= (attach (envelope fp 1) 1) 0) (fx= (attach (envelope fp 2) 1) 2)
+         (fx= (attach (envelope "00000000000000000000000000000000" 1) 1) 2)))))
 
 ;; Entry point returning 0 on PASS, non-zero on failure.
 (def main () -> i64

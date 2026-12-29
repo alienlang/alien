@@ -6,11 +6,13 @@
 ;;; Prints 0 when every group passes, else 1-based failing group index. The last groups pin
 ;;; checkpoint and replay guards that no importing pure suite noticed when they changed.
 
+(import result :as res)
 (import db_mobile.log :as lg)
 (import db_mobile.engine :as en)
+(import db_mobile.row_seg_view :as rsv)
 (import db_mobile.verified_view :as vv)
-(import step_cases.engine_rows :only (steps err= mk-tbl put1))
-(import step_cases.engine_kit :only (create eng0 gen0 reopen write ck-eng seg-of))
+(import step_cases.engine_rows :only (Eng? steps all= err= mk-tbl mk-row2 put1 row-is-p))
+(import step_cases.engine_kit :only (create eng0 gen0 reopen stage held write ckpt ck-eng seg-of))
 (import step_cases.engine_commit_cases :only (g-create-poison-est g-commit-admit g-ckpt-rotate))
 (import step_cases.engine_migrate_cases :only (g-migrate-recover g-c2-regressions))
 (import step_cases.engine_guard_cases :only (g-c3-regressions))
@@ -80,15 +82,124 @@
          (steps ((ew (en/eng-ckpt-seg-written (ck-eng ck))))
            (err= (en/eng-ckpt-seg-written ew) 6)))))
 
+;; Code of reporting a failed manifest of generation gen.
+(def- mut-failed-code ((e en/Engine) (gen i64)) -> i64
+  (match (en/eng-on-manifest-failed e gen) ((res/Ok _) 0) ((res/Err x) (en/eng-err-code x))))
+
 ;; A manifest failure for another generation changes nothing, so the real
 ;; publication still succeeds afterwards.
 (def- g-mut-failed-gen () -> bool
   (let ((ck (mut-started)))
     (and (not (null ck))
          (steps ((ew (en/eng-ckpt-seg-written (ck-eng ck)))
-                 (:check (err= (en/eng-on-manifest-failed ew 999) 1))
-                 (mp (en/eng-on-manifest-published ew (en/ckptstartresult-manifest-gen ck))))
+                 (:let gen (en/ckptstartresult-manifest-gen ck))
+                 ;; A late report of the generation before this one is as foreign as a future one.
+                 (:check (all= (lambda ((g i64)) -> i64 (mut-failed-code ew g)) 1
+                               (list 999 (fx- gen 1))))
+                 (:check (fx= (mut-failed-code ew gen) 0))
+                 (mp (en/eng-on-manifest-published ew gen)))
            (fx= (en/engine-active-log-seq (en/manifestpubresult-engine mp)) 2)))))
+
+;; A database in durability mode `mode` whose one row is durable.
+(def- mut-row1 ((mode i64)) -> (? en/Engine)
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) mode 2097152 7 "SALT0001"))
+          (e1 (write (eng0 cr) (put1 1 "alpha"))))
+    e1))
+
+;; Start checkpoint 1 in segment format fmt. It cuts over to log seq when seq is above 0.
+(def- mut-start ((e en/Engine) (fmt i64) (seq i64) (salt str)) -> (Eng? en/CkptStartResult)
+  (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e 1 8388608 fmt seq salt)))
+
+;; A checkpoint must not cut over to the number or the salt of a listed log. While a write is
+;; staged, it keeps the active log instead of cutting over.
+(def- g-mut-cutover-log () -> bool
+  (let ((e1 (mut-row1 2)))
+    (and (not (null e1))
+         (steps ((ck (mut-start e1 2 2 "ROTSALT2"))
+                 (:check (equal (en/ckptstartresult-new-log-name ck) "log-2.adml"))
+                 (:check (err= (mut-start e1 2 1 "ROTSALT2") 1))
+                 (:check (err= (mut-start e1 2 2 "SALT0001") 1))
+                 (sr (stage e1 (put1 2 "beta")))
+                 (kept (mut-start (held sr) 2 2 "ROTSALT2")))
+           (equal (en/ckptstartresult-new-log-name kept) "")))))
+
+;; A replacement snapshot holds only checkpointed rows. It is refused while a newer row is
+;; published but unflushed, and publishing without it keeps that row.
+(def- g-mut-rebase-unflushed () -> bool
+  (let ((e1 (mut-row1 1)))
+    (and (not (null e1))
+         (steps ((ck (mut-start e1 2 0 ""))
+                 (:let gen (en/ckptstartresult-manifest-gen ck))
+                 (:let eb (ext-bytes-from-str (seg-of ck)))
+                 (snap (en/eng-validate-ckpt-row-view (ck-eng ck) "seg-1-0.adms" eb t))
+                 (ew (en/eng-ckpt-seg-written (ck-eng ck)))
+                 (:check (err= (en/eng-on-manifest-published-rebase ew gen snap) 0))
+                 (sr (stage ew (put1 2 "beta")))
+                 (e2 (en/eng-on-append-ok (held sr) 2))
+                 (:check (fx= (en/engine-published-lsn e2) 2))
+                 (:check (err= (en/eng-on-manifest-published-rebase e2 gen snap) 6))
+                 (mp (en/eng-on-manifest-published-rebase e2 gen nil)))
+           (row-is-p (en/manifestpubresult-engine mp) 1 (mk-row2 2 "beta"))))))
+
+;; Loading the segment of checkpoint 5 uses up that id, even if the directory scan missed it.
+(def- g-mut-loaded-ckpt-id () -> bool
+  (let ((e1 (mut-row1 2)) (ro (mut-recovery)))
+    (and (not (null e1)) (not (null ro))
+         (steps ((ck (ckpt e1 5)) (r1 (en/eng-load-row-segment ro (seg-of ck))))
+           (and (err= (ckpt r1 5) 1) (err= (ckpt r1 6) 0))))))
+
+;; Checksum of a whole string.
+(def- mut-crc ((s str)) -> i64 (bytes-crc32c s 0 (len s)))
+
+;; s with the case of letter at + i changed for every set bit i of mask.
+(def- mut-recase ((s str) (at i64) (mask i64)) -> str
+  (if (fx= mask 0) s
+    (let* ((c (fxxor (char-code-at s at) (fx* 32 (fxand mask 1)))) (nxt (fx+ at 1)))
+      (mut-recase (cat (sub s 0 at) (bytes-byte c) (sub s nxt (len s))) nxt (fxshr mask 1)))))
+
+;; Reduce a (CRC difference . letters) pair by a basis over GF(2).
+(def- mut-reduce ((v (pair i64 i64)) (basis (list (pair i64 i64)))) -> (pair i64 i64)
+  (if (null basis) v
+    (let* ((b (car basis)) (x (fxxor (car v) (car b))))
+      (mut-reduce (if (fx< x (car v)) (cons x (fxxor (cdr v) (cdr b))) v) (cdr basis)))))
+
+;; Basis of the CRC differences that changing the case of letters at + i to at + n - 1 makes.
+(def- mut-basis ((s str) (at i64) (i i64) (n i64) (basis (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+  (if (fx>= i n) basis
+    (let* ((bit (fxshl 1 i)) (d (fxxor (mut-crc s) (mut-crc (mut-recase s at bit))))
+           (v (mut-reduce (cons d bit) basis)))
+      (mut-basis s at (fx+ i 1) n (if (fx= (car v) 0) basis (append basis (list v)))))))
+
+;; The v1 segment seg with the case of its n letters at `at` chosen so that its checksum is crc.
+(def- mut-forge ((seg str) (at i64) (n i64) (crc i64)) -> str
+  (let* ((body (sub seg 0 (fx- (len seg) 4)))
+         (v (mut-reduce (cons (fxxor (mut-crc body) crc) 0) (mut-basis body at 0 n nil))))
+    (cat (mut-recase body at (cdr v)) (bytes-u32 crc))))
+
+;; A checkpoint started in format 2 refuses a format 1 file, even one with the same length and
+;; checksum. Such a file is valid by itself, so only the format tells the two apart. A title that
+;; is 20 letters longer makes up for the footer that format 1 lacks.
+(def- g-mut-attach-format () -> bool
+  (steps ((:let l40 "abcdefghijklmnopqrstabcdefghijklmnopqrst")
+          (:let l60 (cat l40 "abcdefghijklmnopqrst"))
+          (cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (e2 (write (eng0 cr) (put1 1 l40)))
+          (e1 (write (eng0 cr) (put1 1 l60)))
+          (ck (mut-start e2 2 0 ""))
+          (c1 (mut-start e1 1 0 ""))
+          (:let good (seg-of ck))
+          (:let crc (bytes-u32-at good (fx- (len good) 4)))
+          ;; The title is the last value of the only row, so it ends right before the checksum.
+          (:let at (fx- (len good) 64))
+          (:check (string-eq-at (seg-of c1) at l60))
+          (:let forged (mut-forge (seg-of c1) at 60 crc))
+          (:let fp (en/dbsnap-schema-fp (en/engine-pub-snap e2)))
+          (:let v1 (ext-bytes-from-str forged))
+          (:let v2 (ext-bytes-from-str good))
+          (_ (rsv/row-seg-validate-ckpt-ext v1 t (len good) crc 1 1 fp 1))
+          (_ (en/eng-validate-ckpt-row-view (ck-eng ck) "seg-1-0.adms" v2 t)))
+    (err= (en/eng-validate-ckpt-row-view (ck-eng ck) "seg-1-0.adms" v1 t) 12)))
 
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
@@ -101,4 +212,5 @@
                     g-alternating-tid-stack g-shared-rsv-replay-retained g-replay-compact-heap-rsv
                     g-ckpt-rot-blocks-stage g-live-charge-transitions g-delete-chunk-edge g-lazy-write-corruption
                     g-mut-adsm-chunks g-mut-abandon-log g-mut-attach-name g-mut-written-twice
-                    g-mut-failed-gen) 1))
+                    g-mut-failed-gen g-mut-cutover-log g-mut-rebase-unflushed g-mut-loaded-ckpt-id
+                    g-mut-attach-format) 1))
