@@ -1,0 +1,84 @@
+;;; tests/audio_rt/wasm_oracle_mods/ops_fp.aln -- Floating-point IR torture statements for wasm_oracle_test.aln.
+
+(module wasm_oracle_mods.ops_fp
+  (export fadd fmul iadd load-at store-at i32c isplat f32-0 f64-0 ops-fp-stmts)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+
+  ;; Short constructors for the opcode programs below. `ty` is the operand type, and `k` a constant index.
+  (def fadd ((ty ir/Ty) (a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) ty a b))
+  (def fmul ((ty ir/Ty) (a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FMul) ty a b))
+  (def iadd ((ty ir/Ty) (a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XIBin (ir/IAddW) ty a b))
+  (def load-at ((ty ir/Ty) (rn str) (k i64)) -> ir/Expr (ir/XLoad ty rn (ir/IConst k)))
+  (def store-at ((ty ir/Ty) (rn str) (k i64) (e ir/Expr)) -> ir/Stmt (ir/SStore ty rn (ir/IConst k) e))
+  (def i32c ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
+  (def isplat ((ty ir/Ty) (v i64)) -> ir/Expr (ir/XSplat ty (i32c v)))
+  (def f32-0 ((e ir/Expr)) -> ir/Expr (ir/XGuard (ir/TF32) e (ir/XF32 0)))
+  (def f64-0 ((e ir/Expr)) -> ir/Expr (ir/XGuard (ir/TF64) e (ir/XF64 0.0)))
+  ;; Floating-point, flush-threshold, pmin/pmax NaN/-0, f32x4, and f64x2 statements of `adsp_ops_u`.
+  (def ops-fp-stmts () -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32)) (i64 (ir/TI64)) (m2 (ir/TMask2)) (m4 (ir/TMask4))
+           (f32x4 (ir/TF32x4)) (f64x2 (ir/TF64x2)) (in0-f64 (ir/XCvt (ir/CvtF32F64) f32 f64 (ir/XIn 0)))
+           (d64-splat (ir/XSplat f64x2 (ir/XVar "d64"))))
+      (list
+        ;; Delay read-before-write (clamped [1, 4]), write, read-after-write (clamped [0, 3]).
+        (ir/SLet "d_old" f32 (ir/XDelayRead "dl" (i32c 2)))
+        (ir/SDelayWrite "dl" (f32-0 (ir/XIn 0)))
+        (ir/SLet "d_new" f32 (ir/XDelayRead "dl" (i32c 0)))
+        ;; Unfused mul+add, fsub, fdiv, feq, sqrt, flush threshold boundaries, and unguarded pmin/pmax with NaN/-0.
+        (ir/SLet "p0" f32 (load-at f32 "pr" 0))
+        (ir/SLet "b0" f32 (load-at f32 "ba" 4))
+        (ir/SLet "tm" f32 (load-at f32 "tb" 4))
+        (ir/SLet "fm" f32 (fadd f32 (fmul f32 (ir/XIn 0) (ir/XVar "p0")) (ir/XIn 1)))
+        (ir/SLet "fdiv_r" f32 (ir/XFBin (ir/FDiv) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "p0") (ir/XF32 1056964608)) (ir/XF32 1077936128)))
+        (ir/SLet "gf" f32 (ir/XGuard f32 (ir/XVar "fm") (ir/XF32 1056964608)))
+        ;; Exact f32 flush boundaries: 0x0D7FFFFF -> +0, 0x0D800000 -> kept, -0x0D7FFFFF -> +0.
+        (ir/SLet "fl32_lo" f32 (ir/XFUn (ir/FFlush) f32 (ir/XF32 226492415)))
+        (ir/SLet "fl32_hi" f32 (ir/XFUn (ir/FFlush) f32 (ir/XF32 226492416)))
+        (ir/SLet "fl32_neg" f32 (ir/XFUn (ir/FFlush) f32 (ir/XF32 2373976063)))
+        (ir/SLet "fl32_v" f32x4 (ir/XFUn (ir/FFlush) f32x4 (load-at f32x4 "ct_fl32" 0)))
+        (store-at f32x4 "st_fl32" 0 (ir/XGuard f32x4 (ir/XVar "fl32_v") (ir/XSplat f32x4 (ir/XF32 0))))
+        ;; Unguarded scalar & vector pmin/pmax with NaN and -0.0 / +0.0.
+        (ir/SLet "pm_nan" f32 (ir/XFBin (ir/FPmin) f32 (ir/XIn 0) (ir/XF32 2147483648)))
+        (ir/SLet "px_nan" f32 (ir/XFBin (ir/FPmax) f32 (ir/XF32 0) (ir/XIn 0)))
+        (ir/SLet "pm_eq" (ir/TMask) (ir/XFCmp (ir/FEq) f32 (ir/XVar "fl32_lo") (ir/XF32 0)))
+        (ir/SLet "sq" f32 (ir/XFUn (ir/FSqrt) f32 (ir/XFBin (ir/FPmax) f32 (ir/XFUn (ir/FAbs) f32 (ir/XVar "gf")) (ir/XF32 1048576000))))
+        (ir/SLet "pm" f32 (ir/XFBin (ir/FPmin) f32 (ir/XVar "sq") (ir/XF32 1082130432)))
+        ;; f32x4 SIMD + TMask4 + XExtract + pairwise hadd.
+        (ir/SLet "v4a" f32x4 (load-at f32x4 "ct_f32" 0))
+        (ir/SLet "v4b" f32x4 (ir/XInsert f32x4 0 (ir/XSplat f32x4 (ir/XVar "pm")) (ir/XVar "d_old")))
+        (ir/SLet "v4m" m4 (ir/XFCmp (ir/FLt) f32x4 (ir/XVar "v4a") (ir/XVar "v4b")))
+        (ir/SLet "v4m2" m4 (ir/XInsert m4 2 (ir/XVar "v4m") (ir/XExtract m4 0 (ir/XSplat m4 (ir/XVar "pm_eq")))))
+        (ir/SLet "v4mul" f32x4 (fadd f32x4 (fmul f32x4 (ir/XVar "v4a") (ir/XVar "v4b")) (ir/XSplat f32x4 (ir/XVar "b0"))))
+        (ir/SLet "v4s" f32x4 (ir/XSelect f32x4 (ir/XVar "v4m2") (ir/XVar "v4mul")
+                               (ir/XFBin (ir/FPmin) f32x4 (ir/XVar "v4b") (ir/XVar "v4a"))))
+        (store-at f32x4 "sc_f32" 0 (ir/XVar "v4s"))
+        (ir/SLet "vh" f32 (fadd f32 (ir/XHadd f32x4 (load-at f32x4 "sc_f32" 0)) (ir/XExtract f32x4 1 (ir/XVar "v4s"))))
+        ;; Exact f64 flush boundaries: 0x39AFFFFFFFFFFFFF -> +0, 0x39B0000000000000 -> kept (scalar + f64x2)!
+        (ir/SLet "fl64_lo" f64 (ir/XFUn (ir/FFlush) f64 (ir/XF64 (fe/f64-of-bits-u 4156822456062967807))))
+        (ir/SLet "fl64_hi" f64 (ir/XFUn (ir/FFlush) f64 (ir/XF64 (fe/f64-of-bits-u 4156822456062967808))))
+        (ir/SLet "fl64_v" f64x2 (ir/XFUn (ir/FFlush) f64x2 (load-at f64x2 "ct_fl64" 0)))
+        (store-at f64x2 "st_fl64" 0 (ir/XGuard f64x2 (ir/XVar "fl64_v") (ir/XSplat f64x2 (ir/XF64 0.0))))
+        ;; f64 scalar pmin/pmax with NaN/-0, TMask2 splat/insert/extract/select, CvtFI32 from f64, BitsIF from i64.
+        (ir/SLet "d64" f64 (fadd f64 (ir/XCvt (ir/CvtF32F64) f32 f64 (ir/XVar "d_new")) (load-at f64 "pr64" 0)))
+        (ir/SLet "d64_pm" f64 (ir/XFBin (ir/FPmin) f64 in0-f64 (ir/XF64 -0.0)))
+        (ir/SLet "d64_px" f64 (ir/XFBin (ir/FPmax) f64 (ir/XF64 0.0) in0-f64))
+        (ir/SLet "d64_i" i32 (ir/XCvt (ir/CvtFI32) f64 i32 in0-f64))
+        (ir/SLet "bif64" f64 (ir/XGuard f64 (ir/XCvt (ir/BitsIF) i64 f64 (load-at i64 "st_i64" 0)) (ir/XF64 1.0)))
+        (ir/SLet "m2" m2 (ir/XInsert m2 1 (ir/XSplat m2 (ir/XVar "pm_eq"))
+                           (ir/XExtract m2 0 (ir/XFCmp (ir/FLe) f64x2 (load-at f64x2 "ct_f64" 0) d64-splat))))
+        (ir/SLet "v2" f64x2 (ir/XSelect f64x2 (ir/XVar "m2")
+                              (ir/XFBin (ir/FPmax) f64x2 (fmul f64x2 (load-at f64x2 "ct_f64" 0) d64-splat) (ir/XSplat f64x2 (ir/XF64 -0.5)))
+                              (load-at f64x2 "ct_fl64" 0)))
+        (store-at f64x2 "st_f64" 0 (ir/XGuard f64x2 (ir/XVar "v2") (ir/XSplat f64x2 (ir/XF64 0.5))))
+        (store-at f64 "st_f64_s" 0 (f64-0 (fadd f64 (ir/XVar "fl64_lo") (ir/XVar "fl64_hi"))))
+        (store-at f64 "st_f64_s" 1 (f64-0 (fadd f64 (ir/XVar "d64_pm") (fadd f64 (ir/XVar "d64_px") (ir/XVar "bif64")))))
+        (ir/SLet "u2f" f32 (ir/XCvt (ir/CvtU) i32 f32 (i32c -1)))
+        (ir/SLet "s2f" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "d64_i")))
+        (ir/SLet "u64f" f64 (ir/XCvt (ir/CvtU) i64 f64 (ir/XInt i64 -1)))
+        (ir/SLet "bif32" f32 (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (load-at i32 "st_i32" 0)) (ir/XF32 1065353216)))
+        (ir/SLet "f64_to_32" f32
+          (ir/XCvt (ir/CvtF64F32) f64 f32
+            (fadd f64 (fadd f64 (ir/XHadd f64x2 (load-at f64x2 "st_f64" 0)) (ir/XExtract f64x2 0 (ir/XVar "v2")))
+                      (fmul f64 (ir/XVar "u64f") (ir/XF64 1.0e-20))))))))
+)

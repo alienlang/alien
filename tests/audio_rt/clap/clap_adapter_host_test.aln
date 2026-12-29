@@ -51,7 +51,7 @@
 (def- object-jobs ((root str) (dir str) (tgt str)) -> (list Job)
   (let ((src (sh/path-join root "tests/audio_rt/bridges")))
     (list (cons "compile host"
-                (driver-cmd root (list "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi")
+                (driver-cmd root (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi")
                             tgt (sh/path-join src "clap_adapter_host_driver.aln") (sh/path-join dir "host.o")))
           (cons "compile context slot"
                 (alien-s-cmd root (list "--hidden" "-O2" "--allow-static-mut" "--verify-ir") tgt

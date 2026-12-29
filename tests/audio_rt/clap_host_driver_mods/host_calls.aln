@@ -1,0 +1,131 @@
+;;; tests/audio_rt/clap_host_driver_mods/host_calls.aln -- Adapter calls, host events, and process blocks for the CLAP driver.
+
+(module clap_host_driver_mods.host_calls
+  (export destroy activate reset extension count port-info param-count param-info param-value flush save load value? set? push-p push? push-at?   events  list-of gets got?  param-ev note-ev note-on all-off volume-ev missing in-buf out-at audio  process run-io run?)
+  (import clap_host_driver_mods.ffi)
+  (import clap_host_driver_mods.kernel :only (k-in k-out k-pos put32 get32 close?))
+
+  ;; ---- Calls into the adapter ----
+  (def destroy ((p int)) -> i64 !ffi (progn (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr p 24) p) 0))
+  (def activate ((p int) (rate f64)) -> bool !ffi
+    (call-c-fn (c-fn (c-ptr f64 u32 u32) -> bool) (ffi-read-ptr p 32) p rate 1 64))
+  (def reset ((p int)) -> i64 !ffi (progn (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr p 64) p) 0))
+  (def extension ((p int) (id str)) -> int !ffi (call-c-fn (c-fn (c-ptr c-str) -> c-ptr) (ffi-read-ptr p 80) p id))
+
+  ;; Extension calls by vtable offset: a count for one direction, an info record, a value, flush, and state.
+  (def count ((ext int) (p int) (input bool)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr bool) -> u32) (ffi-read-ptr ext 0) p input))
+  (def port-info ((ext int) (p int) (input bool) (info int)) -> bool !ffi
+    (call-c-fn (c-fn (c-ptr u32 bool c-ptr) -> bool) (ffi-read-ptr ext 8) p 0 input info))
+  (def param-count ((ext int) (p int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> u32) (ffi-read-ptr ext 0) p))
+  (def param-info ((ext int) (p int) (i i64) (info int)) -> bool !ffi
+    (call-c-fn (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr ext 8) p i info))
+  (def param-value ((ext int) (p int) (id i64) (out int)) -> bool !ffi
+    (call-c-fn (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr ext 16) p id out))
+  (def flush ((ext int) (p int) (in int)) -> i64 !ffi
+    (progn (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) (ffi-read-ptr ext 40) p in 0) 0))
+  (def save ((ext int) (p int) (stream int)) -> bool !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr) -> bool) (ffi-read-ptr ext 0) p stream))
+  (def load ((ext int) (p int) (stream int)) -> bool !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr) -> bool) (ffi-read-ptr ext 8) p stream))
+
+  ;; True when parameter id reads back as v.
+  (def value? ((ext int) (p int) (id i64) (v f64)) -> bool !ffi
+    (let ((out (c-calloc 1 8))) (and (param-value ext p id out) (close? (ffi-read-f64 out 0) v))))
+  ;; ---- Trace checks ----
+  (def set? ((h int) (i i64) (id i64) (v f64)) -> bool !ffi
+    (let ((p (+ h (fx+ 1024 (fx* 16 i))))) (and (fx= (get32 p 0) id) (close? (ffi-read-f64 p 8) v))))
+  (def push-p ((h int) (i i64)) -> int (+ h (fx+ 9216 (fx* 24 i))))
+  (def push? ((h int) (i i64) (id i64) (v f64)) -> bool !ffi
+    (let ((p (push-p h i))) (and (fx= (get32 p 0) id) (close? (ffi-read-f64 p 16) v))))
+  (def push-at? ((h int) (i i64) (id i64) (when i64) (v f64)) -> bool !ffi
+    (and (push? h i id v) (fx= (get32 (push-p h i) 1) when)))
+  ;; ---- Host events ----
+  ;; An event list keeps its count at 0, the number of gets at 4, gets per index at 8, then for each get its
+  ;; index at 1288 and the kernel position at 3848, and item pointers at 6408. The CLAP list struct sits at 8968.
+  ;; A count past 320 claims events that turn out to be missing.
+  (def- ev-size ((l int)) -> i64 !ffi (get32 (ffi-read-ptr l 0) 0))
+  (def- ev-get ((l int) (i i64)) -> int !ffi
+    (let ((e (ffi-read-ptr l 0)))
+      (if (or (fx>= i (get32 e 0)) (fx>= i 320))
+        0
+        (let ((n (get32 e 1)))
+          (put32 (+ e 8) i (fx+ (get32 (+ e 8) i) 1))
+          (if (fx< n 640)
+            (progn (put32 (+ e 1288) n i) (put32 (+ e 3848) n (get32 (host-get) (k-pos))) (put32 e 1 (fx+ n 1))))
+          (ffi-read-ptr (+ e 6408) (fx* 8 i))))))
+
+  ;; Build a list over up to 320 headers.
+  (def events ((items (list int))) -> int !ffi
+    (let ((e (c-calloc 1 9000)))
+      (put32 e 0 (len items))
+      (put-items (+ e 6408) items)
+      (ffi-write-ptr e 8968 e)
+      (ffi-write-ptr e 8976 (ffi-callback ev-size ((l c-ptr)) -> u32))
+      (ffi-write-ptr e 8984 (ffi-callback ev-get ((l c-ptr) (i u32)) -> c-ptr))
+      e))
+  (def- put-items ((p int) (items (list int))) -> i64 !ffi
+    (if (null items) 0 (progn (ffi-write-ptr p 0 (car items)) (put-items (+ p 8) (cdr items)))))
+  (def list-of ((e int)) -> int (+ e 8968))
+  (def gets ((e int) (i i64)) -> i64 !ffi (get32 (+ e 8) i))
+
+  ;; True when get number i asked for event `index` while the kernel stood at `pos`.
+  (def got? ((e int) (i i64) (index i64) (pos i64)) -> bool !ffi
+    (and (fx= (get32 (+ e 1288) i) index) (fx= (get32 (+ e 3848) i) pos)))
+
+  ;; A 16-byte event header in the core space.
+  (def- header ((size i64) (time i64) (type i64)) -> int !ffi
+    (let ((e (c-calloc 1 size))) (put32 e 0 size) (put32 e 1 time) (ffi-write-u16 e 10 type) e))
+
+  ;; A parameter event aimed at no particular note.
+  (def param-ev ((time i64) (id i64) (v f64)) -> int !ffi
+    (let ((e (header 56 time 5)))
+      (put32 e 4 id) (ffi-write-i32 e 32 -1)
+      (ffi-write-u16 e 36 65535) (ffi-write-u16 e 38 65535) (ffi-write-u16 e 40 65535) (ffi-write-f64 e 48 v)
+      e))
+
+  ;; A note event of any type on port 0, where -1 matches every note, channel or key.
+  (def note-ev ((type i64) (id i64) (channel i64) (key i64) (vel f64)) -> int !ffi
+    (let ((e (header 40 0 type)))
+      (ffi-write-i32 e 16 id)
+      (ffi-write-u16 e 22 (fxand channel 65535)) (ffi-write-u16 e 24 (fxand key 65535)) (ffi-write-f64 e 32 vel)
+      e))
+  (def note-on ((i i64)) -> int !ffi (note-ev 0 (fx+ 10 i) 0 (fx+ 69 i) 0.5))
+  (def all-off () -> int !ffi (note-ev 1 -1 -1 -1 0.0))
+
+  ;; Volume expression for one note.
+  (def volume-ev ((id i64) (v f64)) -> int !ffi
+    (let ((e (header 40 0 4))) (ffi-write-i32 e 20 id) (ffi-write-u16 e 28 60) (ffi-write-f64 e 32 v) e))
+
+  ;; A list of n events that all turn out to be missing.
+  (def missing ((n i64)) -> int !ffi (let ((e (events nil))) (put32 e 0 n) (list-of e)))
+  ;; ---- Process blocks ----
+  ;; Channel c's 4096 samples, inputs first, in one block the host keeps at offset 96.
+  (def in-buf ((h int) (c i64)) -> int !ffi (+ (ffi-read-ptr h 96) (fx* c 16384)))
+  (def out-at ((h int) (c i64) (i i64)) -> f64 !ffi (ffi-read-f32 (+ (ffi-read-ptr h 96) (fx+ 524288 (fx* c 16384))) (fx* i 4)))
+
+  ;; An audio buffer struct over 32 channel pointers, claiming `channels` of them and a constant mask of ones.
+  (def audio ((h int) (first i64) (channels i64)) -> int !ffi
+    (let ((b (c-calloc 1 288)))
+      (channel-ptrs (+ b 32) (+ (ffi-read-ptr h 96) first) 0)
+      (ffi-write-ptr b 0 (+ b 32)) (put32 b 4 channels) (ffi-write-u64 b 24 18446744073709551615)
+      b))
+  (def- channel-ptrs ((p int) (base int) (c i64)) -> i64 !ffi
+    (if (fx= c 32) 0 (progn (ffi-write-ptr p (fx* 8 c) (+ base (fx* c 16384))) (channel-ptrs p base (fx+ c 1)))))
+
+  ;; Call the plugin's process entry.
+  (def process ((p int) (pr int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr p 72) p pr))
+
+  ;; One process call. Returns its status, or an error when a rendered block still claims constant output.
+  (def run-io ((h int) (p int) (frames i64) (in int) (channels i64)) -> i64 !ffi
+    (let ((pr (c-calloc 1 64)) (ab-in (audio h 0 channels)) (ab-out (audio h 524288 (get32 h (k-out)))))
+      (put32 pr 2 frames)
+      (ffi-write-ptr pr 24 ab-in) (ffi-write-ptr pr 32 ab-out)
+      (put32 pr 10 (if (fx> (get32 h (k-in)) 0) 1 0)) (put32 pr 11 (if (fx> (get32 h (k-out)) 0) 1 0))
+      (ffi-write-ptr pr 48 in)
+      (let ((st (process p pr)))
+        (if (and (fx= st 1) (fx> frames 0) (fx> (get32 h (k-out)) 0) (not (= (ffi-read-u64 ab-out 24) 0))) 0 st))))
+
+  ;; Process with the kernel's own channel count. True when the adapter asks to continue.
+  (def run? ((h int) (p int) (frames i64) (in int)) -> bool !ffi (fx= (run-io h p frames in (get32 h (k-in))) 1))
+)
