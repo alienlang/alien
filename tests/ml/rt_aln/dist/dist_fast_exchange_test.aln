@@ -829,7 +829,7 @@
          (tally (root-only-case tally)) (tally (trust-ceiling-case 1 tally)) (tally (trust-ceiling-case 7 tally))
          (tally (interval-case 0 tally)) (tally (interval-case 1 tally))
          (tally (env-cases '((nil 16) ("" 16) ("0" 0) ("2048" 1024) ("+2" 16) ("-2" 16)
-             (" 2" 2) (" +2" 2) (" -0" 0) (" -2" 1024) ("2 " 16) ("999999999999999999999999" 1024) ("junk" 16)) tally))
+             (" 2" 2) ("\t2" 2) (" +2" 2) (" -0" 0) (" -2" 1024) ("2 " 16) ("999999999999999999999999" 1024) ("junk" 16)) tally))
          (tally (cleanup-error-case tally)) (tally (emitter-case tally))) tally))
 ;; Direct audit verification: stale, pg, flags, history, negatives, rank, short, trusted.
 (def- tg () -> map (map 'trust-hash 0 'trust-n 0 'audit-n 0 'audit-hash 0))
@@ -897,6 +897,7 @@
          (tally (check tally "short/payload" (= (a/payload "short") 0)))
          (tally (check tally "short/eligible" (null (a/eligible? "short" 4 512))))
          (tally (check tally "short/trusted" (null (a/trusted? "short" 4 128 0 nil))))
+         (tally (check tally "eligible/exact-cap" (a/eligible? (a/record 0 2 1 8 0 0) 4 32)))
          (tpf (a/record 0 1 1 8 0 0))
          (tally (check tally "trusted/neg-count" (null (a/trusted? tpf 4 128 -1 nil))))
          (tally (check tally "trusted/u32max" (null (a/trusted? tpf 4 128 4294967295 nil))))
