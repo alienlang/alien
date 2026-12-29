@@ -682,6 +682,47 @@
         nil)
       (churn-ttl-slab st (fx+ i 2) n big))))
 
+;; Monotonic milliseconds, matching the clock the ETS shards use for TTL deadlines.
+(def- ttl-now-ms () -> i64 !io (fx/ (sys-time-ns) 1000000))
+
+;; Sleep until the monotonic clock reaches target, however long scheduling takes to get there.
+(def- ttl-wait-until ((target i64)) -> bool (!io !actors)
+  (let ((rem (fx- target (ttl-now-ms))))
+    (if (fx<= rem 0) t (progn (recv-match ((:after rem) t)) (ttl-wait-until target)))))
+
+;; Run TTL grow/remap/delete/churn with a window ms TTL: deadlines fall in [t0 + window, t1 + window], so a setup under
+;; window ms drained nothing and waiting past t1 + window makes all evens due; a slower setup retries fresh at 2x.
+(def- test-ttl-remap ((window i64)) -> bool (!io !actors)
+  (let* ((st (ets/ets-new 1))
+         (it (ets/ets-i64-new 1))
+         (t0 (ttl-now-ms))
+         (_seed (seed-ttl-remap st it 0 400 window))
+         (_del (del-every-3rd st it 0 400))
+         (_churn (churn-ttl-slab st 1 120 (make-exact-str "Z" 512)))
+         (ssz (ets/ets-size st))
+         (isz (ets/ets-i64-size it))
+         (t1 (ttl-now-ms)))
+    (if (fx>= (fx- t1 t0) window)
+      (progn
+        (ets/ets-delete-table st)
+        (ets/ets-i64-delete-table it)
+        (test-ttl-remap (fx* window 2)))
+      (progn
+        ;; Surviving before expiry: 400 - 134 (0,3,..,399) = 266; even surviving = 200 - 67 = 133; odd surviving = 133
+        (check "ttl-remap pre-expire sizes 266" (and (equal ssz 266) (equal isz 266)))
+        (ttl-wait-until (fx+ (fx+ t1 window) 25))
+        (let ((sev (ets/ets-expire-now st))
+              (iev (ets/ets-i64-expire-now it)))
+          (check "ttl-remap expired exactly 133 even keys and kept 133 odd keys"
+            (and (equal sev 133) (equal iev 133)
+                 (equal (ets/ets-size st) 133) (equal (ets/ets-i64-size it) 133)
+                 (equal (ets/ets-get st "rm-1") "1")
+                 (equal (ets/ets-i64-get it -199) 1)
+                 (null (ets/ets-get st "rm-2"))
+                 (null (ets/ets-i64-get it -198)))))
+        (ets/ets-delete-table st)
+        (ets/ets-i64-delete-table it)))))
+
 ;; Insert all keys in xs into packed i64 table.
 (def- put-all-i64 ((tbl ets/EtsI64Table) (xs (list i64))) -> bool (!io !actors)
   (if (null xs)
@@ -745,26 +786,7 @@
     (check "put-many mixed small & side values" (and (ets/ets-put-many st batch) (ets-get-all st batch)))
     (ets/ets-delete-table st))
   ;; B. TTL-mode multi-doubling grow & remap (400 keys on 1 shard) + backward-shift delete + TTL compaction + shrink
-  (let ((st (ets/ets-new 1))
-        (it (ets/ets-i64-new 1)))
-    (seed-ttl-remap st it 0 400 300)
-    (del-every-3rd st it 0 400)
-    (churn-ttl-slab st 1 120 (make-exact-str "Z" 512))
-    ;; Surviving before expiry: 400 - 134 (0,3,..,399) = 266; even surviving = 200 - 67 = 133; odd surviving = 133
-    (check "ttl-remap pre-expire sizes 266"
-      (and (equal (ets/ets-size st) 266) (equal (ets/ets-i64-size it) 266)))
-    (recv-match ((:after 420) t))
-    (let ((sev (ets/ets-expire-now st))
-          (iev (ets/ets-i64-expire-now it)))
-      (check "ttl-remap expired exactly 133 even keys and kept 133 odd keys"
-        (and (equal sev 133) (equal iev 133)
-             (equal (ets/ets-size st) 133) (equal (ets/ets-i64-size it) 133)
-             (equal (ets/ets-get st "rm-1") "1")
-             (equal (ets/ets-i64-get it -199) 1)
-             (null (ets/ets-get st "rm-2"))
-             (null (ets/ets-i64-get it -198)))))
-    (ets/ets-delete-table st)
-    (ets/ets-i64-delete-table it))
+  (test-ttl-remap 300)
   ;; C. Stale reply discard preserves non-ETS mailbox messages
   (check "stale str/i64 replies discarded & unrelated mailbox message preserved" (ets/ets-self-check-stale))
   ;; D. HIGH-1 & H1 regression: 9x 32 MiB VALUES all succeed via zero-copy side arena,
@@ -816,6 +838,59 @@
     (ets/ets-delete-table st))
   6)
 
+;; Run the live TTL lifecycle under test-ttl-remap's timing rule, retrying fresh at 2x when setup outruns its window.
+;; The long TTL scales with the window, so a retried attempt cannot outlive the keys it means to keep.
+(def- test-live-ttl ((window i64)) -> bool (!io !actors)
+  (let* ((st (ets/ets-new 4))
+         (it (ets/ets-i64-new 4))
+         (long (fx+ (fx* window 4) 60000))
+         (t0 (ttl-now-ms))
+         (p1 (ets/ets-put-ttl st "ephem" "v1" window))
+         (p2 (ets/ets-put-ttl st "keep" "v2" window))
+         (p3 (ets/ets-put-ttl st "keep" "v2b" long))
+         (p4 (and (ets/ets-put-ttl st "persist" "t1" window) (ets/ets-put st "persist" "p1")))
+         (p5 (and (ets/ets-put st "gone" "x") (ets/ets-put-ttl st "gone" "y" 0) (null (ets/ets-get st "gone"))))
+         (p6 (and (fx> (ets/ets-ttl st "keep") 0)
+                  (fx= (ets/ets-ttl st "persist") -1)
+                  (fx= (ets/ets-ttl st "missing") -2)))
+         (p7 (and (ets/ets-i64-put-ttl it 0 99 window)
+                  (ets/ets-i64-put-ttl it 10 100 window)
+                  (ets/ets-i64-put-ttl it 20 200 long)
+                  (ets/ets-i64-put-ttl it 30 300 window)
+                  (ets/ets-i64-put it 30 301)
+                  (fx> (ets/ets-i64-ttl it 20) 0)
+                  (fx= (ets/ets-i64-ttl it 30) -1)
+                  (fx= (ets/ets-i64-ttl it 999) -2)))
+         (t1 (ttl-now-ms)))
+    ;; None of these depends on the window, so a slow setup never discards a false one.
+    (check "str put-ttl" p1)
+    (check "str put-ttl refresh" p2)
+    (check "str put-ttl long" p3)
+    (check "str put-ttl then persistent cancel" p4)
+    (check "str ttl<=0 deletes" p5)
+    (check "str ttl query" p6)
+    (check "i64 put-ttl key=0 + nonzero" p7)
+    (if (fx>= (fx- t1 t0) window)
+      (progn
+        (ets/ets-delete-table st)
+        (ets/ets-i64-delete-table it)
+        (test-live-ttl (fx* window 2)))
+      (progn
+        (ttl-wait-until (fx+ (fx+ t1 window) 25))
+        (let ((sev (ets/ets-expire-now st))
+              (iev (ets/ets-i64-expire-now it)))
+          (check "str ttl expired exactly ephem"
+            (and (equal sev 1) (null (ets/ets-get st "ephem"))
+                 (equal (ets/ets-get st "keep") "v2b")
+                 (equal (ets/ets-get st "persist") "p1")
+                 (equal (ets/ets-size st) 2)))
+          (check "i64 ttl expired key=0 and 10, kept 20 and 30"
+            (and (equal iev 2) (null (ets/ets-i64-get it 0)) (null (ets/ets-i64-get it 10))
+                 (equal (ets/ets-i64-get it 20) 200) (equal (ets/ets-i64-get it 30) 301)
+                 (equal (ets/ets-i64-size it) 2))))
+        (ets/ets-delete-table st)
+        (ets/ets-i64-delete-table it)))))
+
 ;; Test live ACR EtsTable & EtsI64Table APIs, TTL lifecycle, batch ops, 10k load, and dead-table fast-fail.
 (def- test-live-acr () -> i64 (!io !actors)
   ;; 1. Empty & 1-entry tables
@@ -840,42 +915,7 @@
     (ets/ets-delete-table t1)
     (ets/ets-i64-delete-table i1))
   ;; 2. Live TTL lifecycle on both EtsTable and EtsI64Table (schedule, query, refresh, cancel, expire)
-  (let ((st (ets/ets-new 4))
-        (it (ets/ets-i64-new 4)))
-    (check "str put-ttl" (ets/ets-put-ttl st "ephem" "v1" 250))
-    (check "str put-ttl refresh" (ets/ets-put-ttl st "keep" "v2" 220))
-    (check "str put-ttl long" (ets/ets-put-ttl st "keep" "v2b" 60000))
-    (check "str put-ttl then persistent cancel"
-      (and (ets/ets-put-ttl st "persist" "t1" 220) (ets/ets-put st "persist" "p1")))
-    (check "str ttl<=0 deletes"
-      (and (ets/ets-put st "gone" "x") (ets/ets-put-ttl st "gone" "y" 0) (null (ets/ets-get st "gone"))))
-    (check "str ttl query"
-      (and (fx> (ets/ets-ttl st "keep") 0)
-           (fx= (ets/ets-ttl st "persist") -1)
-           (fx= (ets/ets-ttl st "missing") -2)))
-    (check "i64 put-ttl key=0 + nonzero"
-      (and (ets/ets-i64-put-ttl it 0 99 250)
-           (ets/ets-i64-put-ttl it 10 100 250)
-           (ets/ets-i64-put-ttl it 20 200 60000)
-           (ets/ets-i64-put-ttl it 30 300 220)
-           (ets/ets-i64-put it 30 301)
-           (fx> (ets/ets-i64-ttl it 20) 0)
-           (fx= (ets/ets-i64-ttl it 30) -1)
-           (fx= (ets/ets-i64-ttl it 999) -2)))
-    (recv-match ((:after 400) t))
-    (let ((sev (ets/ets-expire-now st))
-          (iev (ets/ets-i64-expire-now it)))
-      (check "str ttl expired exactly ephem"
-        (and (equal sev 1) (null (ets/ets-get st "ephem"))
-             (equal (ets/ets-get st "keep") "v2b")
-             (equal (ets/ets-get st "persist") "p1")
-             (equal (ets/ets-size st) 2)))
-      (check "i64 ttl expired key=0 and 10, kept 20 and 30"
-        (and (equal iev 2) (null (ets/ets-i64-get it 0)) (null (ets/ets-i64-get it 10))
-             (equal (ets/ets-i64-get it 20) 200) (equal (ets/ets-i64-get it 30) 301)
-             (equal (ets/ets-i64-size it) 2))))
-    (ets/ets-delete-table st)
-    (ets/ets-i64-delete-table it))
+  (test-live-ttl 250)
   ;; 3. Packed batch ops + 10k load + 16-worker concurrent stress
   (let* (((me (pid ConcDone)) (self))
          (stbl (ets/ets-new 8))
