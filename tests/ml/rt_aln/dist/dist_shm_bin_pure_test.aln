@@ -308,6 +308,8 @@
       (ok (= (c/write-dl-hdr-check 12 1) -1) "dl hdr tight")
       (ok (= (c/write-dl-hdr-check 11 0) -1) "dl hdr small cap")
       (ok (= (c/write-dl-hdr-check 0 0) -1) "dl hdr zero cap")
+      (ok (= (c/write-dl-hdr-check 13 1) 12) "dl hdr exact")
+      (ok (= (c/write-dl-hdr-check 13 2) -1) "dl hdr over")
       (ok (= (c/bulkchk-code bk) 0) "bulk good code")
       (ok (= (c/bulkchk-has-chain bk) 0) "bulk no chain")
       (ok (= (c/bulkchk-append-out bk) 1) "bulk read flag")
