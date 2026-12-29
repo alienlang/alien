@@ -1762,20 +1762,28 @@
     (check! (fx= (x-ioctl listener 3222806785 (fx+ p 80)) 0) "answer syscall notification")
     0))
 
-;; Services notifications until the child exits, with a bounded poll loop rather than blocking after the last syscall.
-(def- fault-serve! ((listener i64) (p i64) (nums (list i64)) (child i64) (low i64) (high i64) (deny i64) (ticks i64))
-  -> i64 (!ffi !fs)
+;; Services notifications until the child exits, with bounded poll and notification counts rather than blocking after
+;; the last syscall. On Linux, seccomp_filter_release() wakes POLLHUP on the listener before exit_notify() makes the
+;; child reapable by waitpid(WNOHANG), so non-POLLIN immediate wakeups (POLLHUP/POLLERR/EINTR) sleep 10 ms instead of
+;; busy-spinning through the tick budget in sub-millisecond time.
+(def- fault-serve! ((listener i64) (p i64) (nums (list i64)) (child i64) (low i64) (high i64) (deny i64)
+                    (ticks i64) (notifs i64)) -> i64 (!ffi !fs)
   (check! (fx< ticks 1000) "syscall fault child finishes before timeout")
+  (check! (fx< notifs 10000) "syscall fault child within notification bound")
   (ffi-write-i32 p 144 listener)
   (ffi-write-u16 p 148 1)
   (ffi-write-u16 p 150 0)
-  (let ((ready (x-poll (fx+ p 144) 1 100)))
-    (if (and (fx> ready 0) (not (fx= (fxand (ffi-read-u16 p 150) 1) 0)))
-      (fault-answer! listener p nums child low high deny) 0)
+  (let* ((ready (x-poll (fx+ p 144) 1 100))
+         (got-in (and (fx> ready 0) (not (fx= (fxand (ffi-read-u16 p 150) 1) 0)))))
+    (if got-in (fault-answer! listener p nums child low high deny) 0)
     (let ((done (x-waitpid child (fx+ p 152) 1)))
       (if (fx= done child)
         (check! (fx= (ffi-read-i32 p 152) 0) "syscall fault child passes")
-        (fault-serve! listener p nums child low high deny (fx+ ticks 1))))))
+        (progn
+          (if (and (not got-in) (not (fx= ready 0))) (x-poll (fx+ p 144) 0 10) 0)
+          (fault-serve! listener p nums child low high deny
+                        (if got-in ticks (fx+ ticks 1))
+                        (if got-in (fx+ notifs 1) notifs)))))))
 
 ;; Runs the valid, invalid and truncated borrowed-memory regressions under exact kernel faults, plus a real writer.
 (def- fault-test! ((dir str) (deny i64)) -> i64 (!ffi !dyn !fs !fs-ro)
@@ -1810,7 +1818,7 @@
           (x-close (ffi-read-i32 sockets 4))
           (let ((listener (listener-transfer! (ffi-read-i32 sockets 0) -1 nil)))
             (x-close (ffi-read-i32 sockets 0))
-            (fault-serve! listener p nums pid low high deny 0)
+            (fault-serve! listener p nums pid low high deny 0 0)
             (x-close listener))
           (check! (and (fx>= (ffi-read-i64-fx p 112) 3) (fx> (ffi-read-i64-fx p 120) 0)
                         (fx>= (ffi-read-i64-fx p 128) 5) (fx>= (ffi-read-i64-fx p 136) 4)) "all requested syscall faults were exercised")
