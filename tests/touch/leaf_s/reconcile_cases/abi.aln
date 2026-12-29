@@ -1,5 +1,6 @@
-;;; The records that the runtime in C shares with the reconcile leaf, as Clang lays both out for a target: a comparison
-;;; of every field of both sides, and the constants that the AMBS fixtures use. Nothing here compiles C test code.
+;;; The records that the runtime in C shares with the reconcile leaf, and those that am_layouts.als shares with the stream
+;;; leaf, as Clang lays out both sides for a target: a comparison of every field, and the constants that the AMBS fixtures
+;;; use. Nothing here compiles C test code.
 (module reconcile_cases.abi
   (import str :as s)
   (export layouts drift stream-drift fixture-abi)
@@ -216,7 +217,7 @@
               (record-drift abi header "AmRec" "rec" 4 (rec-pins) ptr 132 4 132)
               (stream-drift abi header target))))
 
-  ;; Compare every stream field, size, alignment and field count directly with the production C header.
+  ;; Compare every stream field, size, alignment and field count directly with those of am_layouts.als.
   (def stream-drift ((abi (map str (tuple i64 str))) (header str) (target str)) -> (list str)
     (let* ((ptr (if (equal target "wasm32-none") 4 8)) (rd-sz (+ (* ptr 2) 24)) (gt-sz (+ (* ptr 3) 48)))
       (append (record-drift abi header "AmAmbpStreamReader" "ambsreader" 1 (reader-pins) ptr rd-sz ptr (+ ptr 28))

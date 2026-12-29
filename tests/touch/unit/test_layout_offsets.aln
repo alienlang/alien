@@ -17,7 +17,7 @@
         "amasyncreceipt" "amtextrevreceipt" "amscrollackreceipt" "ampatchenvelope" "ammeasureenvelope"
         "amslabconfig" "ammentry" "ammreq" "amasyncslot" "amviewport" "amstagedscroll"
         "amstagedsv" "amstagededit" "amtnode" "amefwriter" "ampw" "ambcheader" "amcodeslot" "amturn" "amappstats" "amapp"
-        "amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth" "amambpstreamreader" "amambshostgate"
+        "amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth"
         "amvarlist" "amvarlistwindow" "amanimengine" "amanimout" "amspringconfig" "amprimsection" "amprimpinned"
         "ambpop" "amwave3envblock" "amtreehdr" "amtprop" "amtbind" "amtpresent" "ammkey" "ambcview" "amflexitem"
         "amlazyin" "amlazyout" "amstructobj" "amlayoutstyle" "ampropentry" "ambindentry" "amvnodeobj" "nodeidx"
@@ -32,8 +32,8 @@
   '("-include" "ext/touch/ios/am_ios_reconciler.h"))
 
 ;; Records without a C declaration. String and vector payloads start just after AmObjHdr. am_ios_leaf_s.aln reads an index
-;; entry as two u32 words, and the iOS test ABI writes the service arguments.
-(def- alien-records () -> (list str) '("amstrobj" "amvecobj" "amiosindexentry" "amnativeserviceargs"))
+;; entry as two u32 words, and the iOS test ABI writes the service arguments. The AMBS records belong to am_ambp_stream.als.
+(def- alien-records () -> (list str) '("amstrobj" "amvecobj" "amiosindexentry" "amnativeserviceargs" "amambpstreamreader" "amambshostgate"))
 
 ;; Their full inventory in bytes, as (name offset size) with offset -1 for the record itself. w is the size of a usize.
 (def- alien-rows ((w i64)) -> (list (tuple str i64 i64))
@@ -43,7 +43,20 @@
         (vec "amnativeserviceargs.has_title" 0 1) (vec "amnativeserviceargs.has_text" 1 1) (vec "amnativeserviceargs.has_url" 2 1)
         (vec "amnativeserviceargs.title" 3 124) (vec "amnativeserviceargs.title_len" 128 w)
         (vec "amnativeserviceargs.text" (+ 128 w) 7808) (vec "amnativeserviceargs.text_len" (+ 7936 w) w)
-        (vec "amnativeserviceargs.url" (+ 7936 (* 2 w)) 2056) (vec "amnativeserviceargs.url_len" (+ 9992 (* 2 w)) w)))
+        (vec "amnativeserviceargs.url" (+ 7936 (* 2 w)) 2056) (vec "amnativeserviceargs.url_len" (+ 9992 (* 2 w)) w)
+        (vec "amambpstreamreader" -1 (+ 24 (* 2 w))) (vec "amambpstreamreader.dst" 0 w)
+        (vec "amambpstreamreader.dst_cap" w 4) (vec "amambpstreamreader.dst_used" (+ 4 w) 4)
+        (vec "amambpstreamreader.view_epoch" (+ 8 w) 4) (vec "amambpstreamreader.frame_seq" (+ 12 w) 4)
+        (vec "amambpstreamreader.total_ops" (+ 16 w) 4) (vec "amambpstreamreader.expected_idx" (+ 20 w) 2)
+        (vec "amambpstreamreader.total_chunks" (+ 22 w) 2) (vec "amambpstreamreader.started" (+ 24 w) 1)
+        (vec "amambpstreamreader.complete" (+ 25 w) 1) (vec "amambpstreamreader.aborted" (+ 26 w) 1)
+        (vec "amambpstreamreader.full_reset" (+ 27 w) 1)
+        (vec "amambshostgate" -1 (if (= w 8) 72 60)) (vec "amambshostgate.reader" 0 (+ 24 (* 2 w))) (vec "amambshostgate.dst" (+ 24 (* 2 w)) w)
+        (vec "amambshostgate.dst_cap" (+ 24 (* 3 w)) 4) (vec "amambshostgate.applied_epoch" (+ 28 (* 3 w)) 4)
+        (vec "amambshostgate.applied_seq" (+ 32 (* 3 w)) 4) (vec "amambshostgate.inflight_epoch" (+ 36 (* 3 w)) 4)
+        (vec "amambshostgate.inflight_seq" (+ 40 (* 3 w)) 4) (vec "amambshostgate.has_applied" (+ 44 (* 3 w)) 1)
+        (vec "amambshostgate.has_inflight" (+ 45 (* 3 w)) 1) (vec "amambshostgate.chunk0_full_reset" (+ 46 (* 3 w)) 1)
+        (vec "amambshostgate._pad" (+ 47 (* 3 w)) 1)))
 
 ;; The same rows as the bit facts that `layout` reads from debug info.
 (def- alien-facts ((rows (list (tuple str i64 i64))) (m (map str i64))) -> (map str i64)
@@ -53,8 +66,8 @@
 
 ;; Force inclusion of the C headers that own the bridge records and constants.
 (def- web-headers () -> (list str)
-  (list "-include" "ext/touch/core/am_ambp_stream.h" "-include" "ext/touch/core/am_anim.h"
-        "-include" "ext/touch/core/am_layout_v2.h" "-include" "ext/touch/core/am_primitives.h"))
+  (list "-include" "ext/touch/core/am_anim.h" "-include" "ext/touch/core/am_layout_v2.h"
+        "-include" "ext/touch/core/am_primitives.h"))
 
 ;; Take the text between a key and the next delimiter, or empty when absent.
 (def- part ((line str) (key str) (end str)) -> str
