@@ -1,0 +1,110 @@
+(import cookie_checked :as ck)
+(import observe :as obs)
+
+;; Validate a request header slice and show status plus every metadata slot.
+(def- hdr ((tag str) (wire str) (pairs i64) (maxlen i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (ck/cookie-header-meta-into src sp ep pairs maxlen (i64-vec-make 12 703))))
+    (print (cat tag "=" (str (i64-vec-ref m 0)) (obs/slots m 0 "")))))
+
+;; Validate a Set-Cookie response slice with the strict policy flag.
+(def- setc ((tag str) (wire str) (attrs i64) (maxlen i64) (strict bool)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (ck/set-cookie-meta-into src sp ep attrs maxlen strict (i64-vec-make 12 703))))
+    (print (cat tag "=" (str (i64-vec-ref m 0)) (obs/slots m 0 "")))))
+
+;; Predict pair bytes and emit into a guarded destination with sentinels.
+(def- emit-pair ((tag str) (wire str) (ns i64) (ne i64) (vs i64) (ve i64) (quoted bool)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (bs (len lead))
+         (cap 24) (wp 4) ((buf !u8-vec) (u8-vec-make cap 165))
+         (size (ck/cookie-pair-wire-size src (fx+ bs ns) (fx+ bs ne) (fx+ bs vs) (fx+ bs ve) quoted)))
+    (bind ((next i64) (out u8-vec))
+        (ck/cookie-emit-pair-into src (fx+ bs ns) (fx+ bs ne) (fx+ bs vs) (fx+ bs ve) quoted buf wp)
+      (print (cat tag "=" (str size) ":" (str next) ":" (obs/buffer-hex out 0 (strbuf-new cap)))))))
+
+;; Emit a whole Set-Cookie wire into a guarded destination with sentinels.
+(def- emit-set ((tag str) (wire str) (attrs i64) (strict bool)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         (cap (fx+ (fx- ep sp) 8)) (wp 3) ((buf !u8-vec) (u8-vec-make cap 165))
+         (size (ck/set-cookie-wire-size src sp ep attrs (len wire) strict)))
+    (bind ((next i64) (out u8-vec))
+        (ck/set-cookie-emit-into src sp ep attrs (len wire) strict buf wp)
+      (print (cat tag "=" (str size) ":" (str next) ":" (obs/buffer-hex out 0 (strbuf-new cap)))))))
+
+;; Pair and length budgets use one-apart neighbours on the same wire.
+(def- budgets () -> nil !io
+  (hdr "pairs-one-extra" "a=b" 2 64)
+  (hdr "pairs-one-limit" "a=b" 1 64)
+  (hdr "pairs-one-over" "a=b" 0 64)
+  (hdr "pairs-two-extra" "a=b; c=d" 3 64)
+  (hdr "pairs-two-limit" "a=b; c=d" 2 64)
+  (hdr "pairs-two-over" "a=b; c=d" 1 64)
+  (hdr "len-extra" "a=b" 5 4)
+  (hdr "len-limit" "a=b" 5 3)
+  (hdr "len-over" "a=b" 5 2)
+  (hdr "many-exact" (cat "a=b" (obs/repeat-text "; c=d" 7 (strbuf-new 0))) 8 64)
+  (hdr "many-over" (cat "a=b" (obs/repeat-text "; c=d" 7 (strbuf-new 0))) 7 64)
+  (setc "attrs-extra" "s=v; Path=/" 2 64 nil)
+  (setc "attrs-limit" "s=v; Path=/" 1 64 nil)
+  (setc "attrs-over" "s=v; Path=/" 0 64 nil))
+
+;; Grammar refusals each differ from an accepted neighbour in one rule.
+(def- grammar () -> nil !io
+  (hdr "one-ok" "a=b" 5 64)
+  (hdr "empty-name-neighbour" "a=b" 5 64)
+  (hdr "empty-name" "=b" 5 64)
+  (hdr "missing-eq-neighbour" "a=b" 5 64)
+  (hdr "missing-eq" "ab" 5 64)
+  (hdr "separator-neighbour" "a=b; c=d" 5 64)
+  ;; Both refusals are the separator rule itself (-7): a value stops at ';', so no
+  ;; earlier rule can fire, and ";;" would parse cleanly if any separator passed.
+  (hdr "separator-refused" "a=b;c=d" 5 64)
+  (hdr "separator-double" "a=b;;c=d" 5 64)
+  (hdr "quoted-value" "a=\"bc\"" 5 64)
+  (hdr "quoted-unclosed-neighbour" "a=\"bc\"" 5 64)
+  (hdr "quoted-unclosed" "a=\"bc" 5 64)
+  (setc "path-ok" "s=v; Path=/" 5 64 nil)
+  (setc "path-relative-neighbour" "s=v; Path=/" 5 64 nil)
+  (setc "path-relative" "s=v; Path=rel" 5 64 nil)
+  (setc "domain-ok" "s=v; Domain=example.com" 5 64 nil)
+  (setc "domain-numeric-neighbour" "s=v; Domain=example.com" 5 64 t)
+  (setc "domain-numeric" "s=v; Domain=127.0.0.1" 5 64 t)
+  (setc "domain-hex-neighbour" "s=v; Domain=example.com" 5 64 t)
+  ;; The final label "0x7f" is not numeric, so only the 0x rule can refuse it.
+  (setc "domain-hex" "s=v; Domain=a.0x7f" 5 64 t)
+  (setc "age-ok" "s=v; Max-Age=60" 5 64 nil)
+  (setc "age-empty-neighbour" "s=v; Max-Age=60" 5 64 nil)
+  (setc "age-empty" "s=v; Max-Age=" 5 64 nil)
+  (setc "age-negative" "s=v; Max-Age=-5" 5 64 nil)
+  (setc "samesite-none-needs-secure-neighbour" "s=v; SameSite=None; Secure" 5 64 t)
+  (setc "samesite-none-needs-secure" "s=v; SameSite=None" 5 64 t)
+  (setc "host-prefix-needs-secure-neighbour" "__Host-s=v; Path=/; Secure" 5 64 nil)
+  (setc "host-prefix-needs-secure" "__Host-s=v; Path=/" 5 64 nil)
+  (setc "host-prefix-root-neighbour" "__Host-s=v; Path=/; Secure" 5 64 nil)
+  (setc "host-prefix-root" "__Host-s=v; Path=/a; Secure" 5 64 nil)
+  (setc "duplicate-neighbour" "s=v; Path=/; Secure" 5 64 nil)
+  (setc "duplicate" "s=v; Path=/; Path=/" 5 64 nil)
+  (setc "unknown-neighbour" "s=v; Path=/" 5 64 nil)
+  (setc "unknown" "s=v; X-New=1" 5 64 nil))
+
+;; Status slot and writer paths check the full buffer behind the output.
+(def- writers () -> nil !io
+  (emit-pair "emit-plain" "a=b" 0 1 2 3 nil)
+  (emit-pair "emit-quoted-neighbour" "a=b" 0 1 2 3 nil)
+  (emit-pair "emit-quoted" "a=b" 0 1 2 3 t)
+  (emit-pair "emit-bad-name-neighbour" "a=b" 0 1 2 3 nil)
+  (emit-pair "emit-bad-name" "a b=v" 0 3 4 5 nil)
+  (emit-set "emit-set-case" "s=v; path=/; samesite=lax" 5 nil)
+  (emit-set "emit-set-unknown-neighbour" "s=v; Path=/" 5 nil)
+  (emit-set "emit-set-unknown" "s=v; X-New=1" 5 nil))
+
+(def xa-cli-main () -> i64 !io
+  (budgets)
+  (grammar)
+  (writers)
+  (print "complete")
+  0)

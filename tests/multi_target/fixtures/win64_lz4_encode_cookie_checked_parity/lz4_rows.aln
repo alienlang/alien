@@ -1,0 +1,82 @@
+(import lz4_encode :as lz)
+(import observe :as obs)
+(import result :as res)
+
+;; Encode one input and show the full binary output as hex.
+(def- enc ((tag str) (text str)) -> nil !io
+  (match (lz/encode text)
+    ((res/Err e) (print (cat tag "=ERR:" e)))
+    ((res/Ok out) (print (cat tag "=OK:" (obs/str-hex out) ":n=" (str (len text)))))))
+
+;; Encode with an explicit byte budget and show refusal as empty output.
+(def- below ((tag str) (text str) (lim i64)) -> nil !io
+  (let ((out (lz/encode-below text lim)))
+    (print (cat tag "=BELOW:" (obs/str-hex out) ":lim=" (str lim) ":n=" (str (len text))))))
+
+;; Extend a deterministic linear congruential stream of printable ASCII. The state stays
+;; below 2^31, so the multiplication cannot overflow a fixnum.
+(def- noise-into ((n i64) (state i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (let ((next (fxmod (fx+ (fx* state 1664525) 1013904223) 2147483648)))
+      (noise-into (fx- n 1) next
+                  (strbuf-push-byte! out (fx+ 33 (fxmod (fxshr next 16) 94)))))))
+
+;; The 271-byte stream has no repeated four-byte sequence, and neither does a prefix of it,
+;; so the encoder can find no match and must emit every byte as a literal.
+(def- noise ((n i64)) -> str (noise-into n 42 (strbuf-new n)))
+
+;; Short path and the 14/15 boundary use the same distinct neighbours.
+(def- shorts () -> nil !io
+  (enc "empty" "")
+  (enc "one" "a")
+  (enc "two" "ab")
+  (enc "thirteen" "abcdefghijklm")
+  (enc "fourteen" "abcdefghijklmn")
+  (enc "fifteen" "abcdefghijklmno")
+  (enc "sixteen" "abcdefghijklmnop")
+  (enc "seventeen" "abcdefghijklmnopq"))
+
+;; Incompressible literal runs cross from one extension byte to two at 270 literals:
+;; 269 literals end the extension at fe, 270 needs ff 00, and 271 needs ff 01.
+(def- exts () -> nil !io
+  (enc "ext-46" (noise 46))
+  (enc "ext-269" (noise 269))
+  (enc "ext-270" (noise 270))
+  (enc "ext-271" (noise 271)))
+
+;; Fourteen repeated bytes still take the short literal path; from fifteen on, the
+;; repeated inputs exercise the match path with distinct neighbours.
+(def- matches () -> nil !io
+  (enc "repeat-14a" "aaaaaaaaaaaaaa")
+  (enc "repeat-15a" "aaaaaaaaaaaaaaa")
+  (enc "repeat-16a" "aaaaaaaaaaaaaaaa")
+  (enc "repeat-32ab" (obs/repeat-text "ab" 16 (strbuf-new 0)))
+  (enc "repeat-64ab" (obs/repeat-text "ab" 32 (strbuf-new 0)))
+  (enc "repeat-128ab" (obs/repeat-text "ab" 64 (strbuf-new 0)))
+  (enc "zeros-64" (obs/repeat-text "0" 64 (strbuf-new 0)))
+  (enc "mixed-rep" (cat "hellohellohello" "worldworldworld"))
+  (enc "mixed-neighbour" (cat "hellohellohello" "worldworldworlx")))
+
+;; Budget triplets isolate the limit rule with one-apart neighbours. Every input has
+;; at least 15 bytes, as the encode-below contract requires.
+(def- budgets () -> nil !io
+  (below "fifteen-accept" "abcdefghijklmno" 18)
+  (below "fifteen-limit" "abcdefghijklmno" 17)
+  (below "fifteen-refuse" "abcdefghijklmno" 16)
+  (below "repeat15-accept" (obs/repeat-text "a" 15 (strbuf-new 0)) 11)
+  (below "repeat15-limit" (obs/repeat-text "a" 15 (strbuf-new 0)) 10)
+  (below "repeat15-refuse" (obs/repeat-text "a" 15 (strbuf-new 0)) 9)
+  (below "literals271-accept" (noise 271) 275)
+  (below "literals271-limit" (noise 271) 274)
+  (below "literals271-refuse" (noise 271) 273)
+  (below "rep-accept" (obs/repeat-text "ab" 32 (strbuf-new 0)) 13)
+  (below "rep-limit" (obs/repeat-text "ab" 32 (strbuf-new 0)) 12)
+  (below "rep-refuse" (obs/repeat-text "ab" 32 (strbuf-new 0)) 11))
+
+(def xa-cli-main () -> i64 !io
+  (shorts)
+  (exts)
+  (matches)
+  (budgets)
+  (print "complete")
+  0)
