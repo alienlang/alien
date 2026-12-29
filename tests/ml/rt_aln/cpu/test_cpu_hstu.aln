@@ -30,7 +30,8 @@
 
 ;; True when two values agree within an absolute tolerance.
 (def- near ((a f64) (b f64) (tol f64)) -> bool
-  (not (f64> (fabs (f64- a b)) tol)))
+  (let ((d (fabs (f64- a b))))
+    (or (f64< d tol) (f64= d tol))))
 
 ;; Dispatches one verb and returns the raw contract pair.
 (def- call-raw ((c Ctx) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
@@ -490,6 +491,12 @@
     (check (near (read-f32 ctx bias 4) (f64+ (nth-f64 pos-vals 4) 4.0) 0.00001) "timestamp bucket center")
     (check (and (zeros-from ctx bias 35 36) (zeros-from ctx bias 44 48))
            "bias padding stays zero")
+    (let* ((off0 (make-idx ctx (rt/DT-I64) (list 1) (list 0)))
+           (ts0 (make-idx ctx (rt/DT-I64) (list 0) (list)))
+           (tsw0 (make-f32 ctx (list 2 0) (list))))
+      (check (call-err ctx "HSTU_REL_BIAS"
+                       (list (str off0) (str pos) (str ts0) (str tsw0) "0" "0" "2" "4" "1" "2" "0" "1") "ERR_INVALID_ARG")
+             "zero bucket count is refused at empty batch"))
     (check-fwd ctx c "timestamp bias forward")))
 
 ;; Every registered name is present, and malformed calls fail with contract
@@ -659,7 +666,7 @@
 ;; the value survives f32 storage: at bias -87.5 the correct weight is about
 ;; -8.7e-37, not zero (a -87 cutoff would zero it), and the gradient at
 ;; bias 10 is 1.00040856, not 1.0 (a tail cutoff of 5 would pass it through).
-;; K/V magnitudes turn those tiny weights into O(1) outputs.
+;; K/V magnitudes turn those tiny weights into ~1e-35 outputs. Keeping -87.5 differs from C's -87 cutoff on purpose (more accurate).
 (def- test-silu-edges ((ctx Ctx)) -> i64 (!ffi !dyn)
   (let* ((zero (make-f32 ctx (list 2 1 1) (list 0.0 0.0)))
          (k (make-f32 ctx (list 2 1 1) (list 2.0 3.0)))
@@ -679,9 +686,7 @@
     (check (and (f64< (read-f32 ctx deep-out 0) 0.0)
                 (near (read-f32 ctx deep-out 0) (f64* 5.0 w) 0.000000000000000000000000000000000000001))
            "bias -87.5 keeps its tiny SiLU weight, not a masked zero")
-    (check (and (f64< (read-f32 ctx deep-grads 0) 0.0)
-                (f64> (f64/ (read-f32 ctx deep-grads 0) 0.00000000000000000000000000000000001) -2.0)
-                (f64< (f64/ (read-f32 ctx deep-grads 0) 0.00000000000000000000000000000000001) -0.5))
+    (check (near (read-f32 ctx deep-grads 0) (f64* 13.0 (f64+ (f64/ 1.0 (f64+ 1.0 (c-exp 87.5))) (f64* -87.5 (f64* (f64/ 1.0 (f64+ 1.0 (c-exp 87.5))) (f64- 1.0 (f64/ 1.0 (f64+ 1.0 (c-exp 87.5)))))))) 1e-39)
            "bias -87.5 keeps its tiny SiLU gradient, not a masked zero")
     (check (near (read-f32 ctx hot-grads 0) (f64* 13.0 grad10) 0.0005)
            "gradient at bias 10 follows sigma + x*sigma*(1-sigma), not a flat 1.0")))
@@ -698,7 +703,15 @@
          (out (call ctx "HSTU_FWD" (fwd-args c))))
     (check (and (fx= (rt/tensorslot-dtype (cdr (rt/rt-tensor-get (ctx-st ctx) out))) (rt/DT-BF16))
                 (near (read-bf16 ctx out 0) 1.0234375 0.000000001))
-           "bf16 output rounds to nearest even (0x3f83), not truncates")))
+           "bf16 output rounds to nearest even (0x3f83), not truncates")
+    (let* ((rab257 (make-f32 ctx (list 1) (list 257.0)))
+           (c257 (make-case zero zero v off rab257 1 1 1 1 1 1 1.0 2 0 0 0))
+           (out257 (call ctx "HSTU_FWD" (fwd-args c257)))
+           (rab259 (make-f32 ctx (list 1) (list 259.0)))
+           (c259 (make-case zero zero v off rab259 1 1 1 1 1 1 1.0 2 0 0 0))
+           (out259 (call ctx "HSTU_FWD" (fwd-args c259))))
+      (check (near (read-bf16 ctx out257 0) 256.0 0.000000001) "bf16 tie 257 -> 256")
+      (check (near (read-bf16 ctx out259 0) 260.0 0.000000001) "bf16 tie 259 -> 260"))))
 
 ;; Positive infinity, for bias masking fixtures.
 (def- pos-inf () -> f64 (bits->f64 9218868437227405312))
@@ -862,6 +875,8 @@
          (fwd-worst (test-forward ctx))
          (rel-worst (test-rel-bias ctx))
          (fd-worst (test-backward ctx)))
+    (check (not (near (bits->f64 9221120237041090560) 1.0 0.001)) "NaN never passes near")
+    (check (not (near 1.0 (bits->f64 9221120237041090560) 0.001)) "NaN never passes near (rhs)")
     (test-mask-sums ctx)
     (test-empty ctx)
     (test-bf16 ctx)

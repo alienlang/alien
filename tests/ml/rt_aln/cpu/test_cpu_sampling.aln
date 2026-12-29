@@ -365,6 +365,28 @@
     (check (and (= (ffi-read-i64 (ptr out) 0) 99) (= (ffi-read-i64 (ptr step) 0) 0)) "sampling error leaves tokens and step unchanged")
     (expect-error (rt/verb-dispatch reg st "SAMPLE_MISSING" nil) "ERR_UNKNOWN_VERB" "unknown verb")))
 
+;; Min-p keeps exact equal weights, and identical rows draw independently:
+;; each row folds its own index into the Philox counter.
+(def- test-gaps ((st rt/RtState) (reg rt/VerbRegistry)) -> i64 (!ffi !dyn)
+  (let* ((x (slot st (rt/DT-F32) (list 1 3))) (out (slot st (rt/DT-I64) (list 1)))
+         (step (slot st (rt/DT-U64) (list 1)))
+         (pr (slot st (rt/DT-F32) (list 3))) (ids (slot st (rt/DT-I64) (list 3))))
+    (set-f32! (ptr x) 0 (list 0.0 0.0 -10.0))
+    (ffi-write-u64 (ptr step) 0 0)
+    (checked (rt/verb-dispatch reg st "SAMPLE_TOPK_TOPP"
+                               (list (handle x) (handle out) (handle step) "1" "3" "3" "1" "1" "42" "0" "min_p=1" (handle pr) (handle ids))))
+    (check (and (= (ffi-read-i64 (ptr ids) 0) 0) (= (ffi-read-i64 (ptr ids) 8) 1)
+                (= (ffi-read-i64 (ptr ids) 16) -1))
+           "min-p keeps exact ties, drops weaker third"))
+  (let* ((x (slot st (rt/DT-F32) (list 2 2))) (out (slot st (rt/DT-I64) (list 2)))
+         (step (slot st (rt/DT-U64) (list 1))))
+    (set-f32! (ptr x) 0 (list 0.0 0.0 0.0 0.0))
+    (ffi-write-u64 (ptr step) 0 0)
+    (checked (rt/verb-dispatch reg st "SAMPLE_TOPK_TOPP"
+                               (list (handle x) (handle out) (handle step) "2" "2" "0" "1" "1" "0" "0")))
+    (check (and (= (ffi-read-i64 (ptr out) 0) 0) (= (ffi-read-i64 (ptr out) 8) 1))
+           "identical rows draw independently")))
+
 ;; Run all suites against one registry and reusable runtime state.
 (def main () -> i64 (!ffi !dyn !io)
   (let ((st (rt/rt-state-new 1)) (reg (samp/register-sampling-verbs! (rt/verb-registry-new))))
@@ -382,6 +404,7 @@
     (test-grammar st reg)
     (test-beam st reg)
     (test-errors st reg)
+    (test-gaps st reg)
     (rt/rt-state-destroy! st)
     (print "[PASS] CPU sampling: greedy, temperature, repetition, filters, seeded distribution, grammar, beam, errors")
     0))
