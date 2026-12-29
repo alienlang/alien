@@ -486,11 +486,11 @@
   (def- table-files () -> (list str) (list "schema.aps" "pager.db" "pager.wal" "heap.dat"))
 
   ;; Open heap.dat, or create it with the rights m. Its name has to be on the disk before a commit counts on it, so the directory is
-  ;; synced then.
+  ;; synced then. Created exclusively (O_EXCL): what has the name meanwhile, or a link to nothing, is an error, and no row goes there.
   (def- heap-open ((dir str) (m i64)) -> i64 (!fs)
     (let* ((p (cat dir "/heap.dat")) (fd (fd-open p 2 0)))
       (if (not (fx= fd -2)) fd
-        (let* ((new (fd-open p 6 (if (fx< m 0) 420 384))) (_m (if (or (fx< new 0) (fx< m 0)) 0 (fd-fchmod new m)))
+        (let* ((new (fd-open p 14 (if (fx< m 0) 420 384))) (_m (if (or (fx< new 0) (fx< m 0)) 0 (fd-fchmod new m)))
                (rc (if (fx>= new 0) (fd-fsync-dir dir) 0)))
           (if (or (fx>= rc 0) (fx= rc -38)) new (let ((_c (fd-close new))) -1))))))
 

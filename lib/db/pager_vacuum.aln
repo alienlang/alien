@@ -417,14 +417,18 @@
            (_r (if (fx= e2 0) t (unlink-quiet vac))))
       (cons e2 (if (fx= e2 0) vfd -1))))
 
-  ;; Swap pager.db.vac in for pager.db of the checkpointed, unmapped state st (dir d) once the WAL is empty: rename,
+  ;; True when path opens for reading and writing.
+  (def- opens-p ((path str)) -> bool (!fs) (let ((fd (fd-open path 2 0))) (if (fx< fd 0) nil (fx= (fd-close fd) 0))))
+
+  ;; Swap pager.db.vac in for pager.db of the checkpointed, unmapped state st (dir d) once the WAL is empty and both files are
+  ;; known to open: behind the rename there is no way back to the old handle. Rename,
   ;; checked directory fsync, make the new handle on vfd (locked since it was made: no opener gets in between) while the old
   ;; one is still open and locked, then close the old handle. vfd is closed with the new handle, or here. On dir-fsync failure (not ENOSYS -38), fence the reopened handle with PG-ERR-IO. Reclaimed bytes are
   ;; computed only on successful reopen (never old-bytes - (-1)).
   (def- swap ((st !i64-vec) (d str) (old-bytes i64) (stop i64) (vfd i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((vac (cat d "/pager.db.vac"))
            (wal (sys-stat (cat d "/pager.wal")))
-           (ok (and (not (null wal)) (= (car wal) 0) (not (fx= stop -2))))
+           (ok (and (not (null wal)) (= (car wal) 0) (not (fx= stop -2)) (opens-p vac) (opens-p (cat d "/pager.wal"))))
            (rr (if ok (xa-try (lambda () (sys-rename vac (cat d "/pager.db")))) nil))
            (rn (and ok (not (null rr)) (eq (at rr 0) 'ok) (not (null (at rr 1))))))
       (if (not rn)

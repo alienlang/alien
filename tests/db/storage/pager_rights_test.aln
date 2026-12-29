@@ -8,6 +8,8 @@
 ;;; - vacuum: a table with its rows in pager.db (inline), and plain: db.pager alone   - index: a new index
 ;;; - heap: heap.dat is gone, and an open makes it again.   Under strace each new file is made with 0600, also when the rights can't
 ;;;   be set afterwards. An interrupted vacuum of an older version can have left pager.db.vac with 0644; the next one replaces it.
+;;; - the files change while the table is open: a vacuum gives a file that opens again, or it fails and the handle still works.
+;;; - a link in the place of heap.dat: no row goes through it.
 ;;; - files that are gone: what an open makes in their place beside a table with 0600 has 0600. A new table follows the umask.
 ;;; It needs strace and fails without it.
 
@@ -33,6 +35,13 @@
              (ok (or (not (equal what "vacuum")) (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1))) (rows (i64-vec-ref s1 (pg/pager-ix-rows))) (rc (close-at s1 plain)))
         (cond ((not ok) 90) ((fx= rows 0) 91) (t rc)))))))
 
+;; A table is open, script changes its files, and then comes a vacuum. When that fails, the same handle must still take a row. The
+;; exit code is 0 after a vacuum that worked, 50 after one that failed and left a working handle.
+(def- late ((what str) (dir str) (script str)) -> i64 (!fs !fs-ro !try !exec)
+  (let* ((plain (equal what "plain")) ((s0 !i64-vec) (open-at what dir)) (e (car (sys-exec (list "/bin/sh" "-c" (cat "cd \"$0\" && " script) dir) "")))
+         ((s1 !i64-vec) (if plain (pv/pager-vacuum s0) (pv/pschema-vacuum s0))) (ok (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1))
+         ((s2 !i64-vec) (if plain (pg/pager-commit (pg/pager-put s1 1 1)) (ps/pschema-commit (ps/pschema-put s1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))))) (e2 (i64-vec-ref s2 (pg/pager-ix-err))) (rc (close-at s2 plain)))
+    (cond ((not (fx= e 0)) 92) ((not (fx= e2 0)) 93) ((not (fx= rc 0)) 94) (ok 0) (t 50))))
 (def- say ((id str) (why str)) -> bool !io (if (equal why "") (progn (print (cat "[PASS] " id)) t) (progn (print (cat "[FAIL] " id ": " why)) nil)))
 (def- sh-do ((script str) (args (list str))) -> (list any) (!fs-ro !exec) (sys-exec (append (list "/bin/sh" "-c" script (or (sys-readlink "/proc/self/exe") "")) args) ""))
 (def- mode-at ((path str)) -> i64 (!fs-ro) (let ((st (sys-lstat path))) (if (null st) -1 (fxand (nth 2 st) 511))))
@@ -83,10 +92,29 @@
 (def- first ((root str) (what str) (umask str) (want i64)) -> bool (!io !fs !fs-ro !exec)
   (let* ((d (cat root "/first")) (fs (if (equal what "plain") (list "pager.db" "pager.wal") (list "pager.db" "pager.wal" "heap.dat" "schema.aps"))) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && umask " umask " && \"$0\" \"$2\" make \"$1\"") (list d what))) (got (modes d fs)))
     (say (cat "a new table, " what ", umask " umask) (if (and (fx= (car r) 0) (equal got (all-of fs want))) "" (cat "the files have " (str got) ", not " (str want) (nth 2 r))))))
+;; Without setgid the group of 0640 can be another one for the new file: it has 0600, and the others stay as they are.
+(def- narrowed ((root str) (what str) (new str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/narrowed")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" \"$2\" make \"$1\" && chmod 640 \"$1\"/* && " (if (equal what "heap") "rm \"$1/heap.dat\" && " "") "umask 022 && \"$0\" \"$2\" step \"$1\" && cd \"$1\" && stat -c '%n %a' * | sort | tr '\\n' ' '") (list d what))) (o (nth 1 r)))
+    (say (cat what " 0640 without setgid") (if (and (s/contains o (cat new " 600 ")) (fx= (count-of o " 640 " 0 0) 3)) "" (cat "the files are " o (nth 2 r))))))
+(def- count-of ((x str) (p str) (i i64) (n i64)) -> i64 (let ((k (string-find x p i))) (if (fx< k 0) n (count-of x p (fx+ k 1) (fx+ n 1)))))
+(def- vacuumed ((root str) (what str) (script str) (code i64) (want i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/late")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" \"$2\" make \"$1\" && chmod 644 \"$1\"/* && umask 022 && \"$0\" \"$2\" late \"$1\" \"$3\"; e=$?; ls \"$1\"; chmod u+rw \"$1\"/*; exit $e" (list d what script))) (m (mode-at (cat d "/pager.db"))))
+    (say (cat what ", while it is open: " script) (cond ((not (fx= (car r) code)) (cat "status " (str (car r)) ", not " (str code))) ((s/contains (nth 1 r) "pager.db.vac") "pager.db.vac is left") ((not (fx= m want)) (cat "pager.db has " (str m) ", not " (str want))) (t "")))))
+;; heap.dat is gone, and a link to nothing has its name, there from the start or planted between the look and the creation (strace makes
+;; the look say that there is nothing). No row may go through it.
+(def- planted ((root str) (how str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/planted")) (trap (cat root "/trap")) (r (sh-do (cat "rm -rf \"$1\" \"$2\" && mkdir \"$1\" && \"$0\" index make \"$1\" && rm \"$1/heap.dat\" && " how " && ln -s \"$2\" \"$1/heap.dat\" && strace -f -qq -o \"$1.log\" -P \"$1/heap.dat\" -e inject=openat:error=ENOENT:when=1 \"$0\" index touch \"$1\"") (list d trap))) (now (if (null (sys-lstat trap)) "none" (read-file trap))))
+    (say (cat "a link in the place of heap.dat, " (if (equal how "true") "to nothing" "to a file")) (cond ((fx= (car r) 0) "the table opens") ((not (equal now (if (equal how "true") "none" ""))) "a row went through the link") (t "")))))
+;; The new file can't be opened for writing: the vacuum fails before the rename, and the handle works.
+(def- shut ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/shut")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" plain make \"$1\" && strace -f -qq -o \"$1.log\" -P \"$1/pager.db.vac\" -e inject=openat:error=EACCES:when=2 \"$0\" plain late \"$1\" true" (list d))))
+    (say "a new pager.db that can't be opened" (cond ((not (fx= (car r) 50)) (cat "status " (str (car r)) ", not 50")) ((not (null (sys-lstat (cat d "/pager.db.vac")))) "pager.db.vac is left") (t "")))))
 (def- more-part ((root str)) -> bool (!io !fs !fs-ro !exec)
   (all-true (list (gone root "plain" "pager.wal") (gone root "plain" "pager.db") (gone root "index" "pager.wal") (gone root "index" "pager.db") (gone root "index" "heap.dat") (gone root "index" "schema.aps") (gone root "index" "heap.dat schema.aps") (gone root "index" "pager.wal heap.dat")
                   (gone root "vacuum" "pager.db pager.wal") (gone root "vacuum" "pager.db heap.dat schema.aps") (gone root "empty" "heap.dat schema.aps") (gone root "empty" "pager.wal heap.dat schema.aps")
-                  (tightest root "pager.db") (tightest root "schema.aps") (first root "plain" "022" 420) (first root "plain" "027" 416) (first root "plain" "002" 420) (first root "index" "022" 420) (first root "index" "027" 416) (first root "vacuum" "077" 384) (first root "index" "002" 420))))
+                  (tightest root "pager.db") (tightest root "schema.aps") (shut root)
+                  (narrowed root "vacuum" "pager.db") (narrowed root "index" "schema.aps") (narrowed root "heap" "heap.dat") (planted root "true") (planted root ": > \"$2\"")
+                  (vacuumed root "vacuum" "true" 0 420) (vacuumed root "vacuum" "chmod 0400 pager.db" 0 384) (vacuumed root "vacuum" "chmod 0444 pager.db schema.aps" 0 420) (vacuumed root "vacuum" "chmod 0400 pager.wal" 50 420) (vacuumed root "plain" "chmod 0400 pager.db" 0 384) (vacuumed root "plain" "chmod 0000 pager.wal pager.db" 50 384) (first root "plain" "022" 420) (first root "plain" "027" 416) (first root "plain" "002" 420) (first root "index" "022" 420) (first root "index" "027" 416) (first root "vacuum" "077" 384) (first root "index" "002" 420))))
 (def- all-true ((bs (list bool))) -> bool (or (null bs) (and (car bs) (all-true (cdr bs)))))
 (def- part ((root str) (what str)) -> bool (!io !fs !fs-ro !exec)
   (all-true (list (kept root what "0755" "0600" "022" "" 384) (kept root what "0755" "0644" "077" "" 420) (kept root what "02755" "0640" "077" "" 416) (kept root what "0755" "0600" "022" "none" 384) (kept root what "0755" "0644" "022" "none" 420)
@@ -94,6 +122,6 @@
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
   (let ((a (cdr (sys-argv))))
-    (cond ((fx= (len a) 3) (child (nth 0 a) (nth 1 a) (nth 2 a)))
+    (cond ((and (fx= (len a) 4) (equal (nth 1 a) "late")) (late (nth 0 a) (nth 2 a) (nth 3 a))) ((fx= (len a) 3) (child (nth 0 a) (nth 1 a) (nth 2 a)))
           ((not (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "/bin/true") "")))) (print "[FAIL] pager_rights_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace).") 1)
           (t (if (sh/with-temp-dir-in (if (or (sh/getenv "TMPDIR") (null (sys-stat "/dev/shm"))) "" "/dev/shm") "alien_pager_rights" (lambda ((root str)) -> bool (all-true (list (part root "vacuum") (part root "plain") (part root "index") (part root "heap") (more-part root))))) 0 1)))))
