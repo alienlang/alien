@@ -1,0 +1,174 @@
+;;; tests/ml_mobile/msl/rt_msl_planner.aln -- Edges of the packets that the shipped command planner hands to the kernels.
+;;; Each case plans one operation through ampk_mtl_command_begin and ampk_mtl_command_next. The wanted words are written
+;;; out by hand from the tile sizes of the kernels and the package format, and never computed as the planner does.
+
+(module rt_msl_planner
+  (import rt_msl_common :as mc)
+  (export check-planner)
+
+  (extern-c command-begin "ampk_mtl_command_begin"
+    ((plan c-ptr) (pn i64) (lay c-ptr) (ln i64) (slab c-ptr) (sn i64) (cmd c-ptr) (cn i64) (first i64) (count i64)
+     (pos i64) (rows i64) (log-off i64) (vocab i64) (flags i64)) -> i64)
+  (extern-c command-next "ampk_mtl_command_next"
+    ((plan c-ptr) (pn i64) (mp c-ptr) (mn i64) (ten c-ptr) (tn i64) (meta c-ptr) (metan i64) (cmd c-ptr) (cn i64)) -> i64)
+
+  ;; One operation: its code, flags, view operands and batch rows, then the weight matrix by data type, layout, scale bytes
+  ;; and output rows, and the bytes of TENSORS that the planner may read.
+  (struct Case (op i64) (flags i64) (views (list i64)) (rows i64) (dt i64) (layout i64) (scales i64) (outs i64) (tensors i64))
+
+  ;; Views: 0 is the input buffer, 1 the weight matrix, 2 the output buffer and 3 the bias.
+  (def- matmul ((flags i64) (rows i64) (dt i64) (layout i64) (scales i64) (outs i64)) -> Case
+    (make-Case 6 flags (list 1 0 2 3) rows dt layout scales outs 176))
+  (def- layernorm ((flags i64)) -> Case (make-Case 3 flags (list 0 1 2 3) 2 0 0 0 1 176))
+  (def- attention ((rows i64)) -> Case (make-Case 20 0 (list 0 2 0 0) rows 0 0 0 1 176))
+  (def- logits ((dt i64) (layout i64) (scales i64) (outs i64)) -> Case
+    (make-Case 21 0 (list 0 1 0 0) 3 dt layout scales outs 176))
+
+  ;; Offsets in the block at mem: PLAN, layout, META, slab, command, MEMPLAN and TENSORS. The packets follow in the command.
+  (def- layout-at () -> i64 256)
+  (def- meta-at () -> i64 512)
+  (def- slab-at () -> i64 640)
+  (def- command-at () -> i64 768)
+  (def- memplan-at () -> i64 1936)
+  (def- tensors-at () -> i64 2048)
+  (def- first-packet () -> i64 1152)
+  (def- second-packet () -> i64 1320)
+
+  ;; Write view i: its target, byte offset, stride and rows.
+  (def- write-view ((mem int) (i i64) (target i64) (off i64) (stride i64) (rows i64)) -> i64 !ffi
+    (let ((v (fx+ 16 (fx* i 32))))
+      (ffi-write-i32 mem v target) (ffi-write-u64 mem (fx+ v 8) off)
+      (ffi-write-i32 mem (fx+ v 16) stride) (ffi-write-i32 mem (fx+ v 24) rows)
+      0))
+
+  ;; Write the operands of the operation from the one at off on.
+  (def- write-operands ((mem int) (off i64) (views (list i64))) -> i64 !ffi
+    (if (null views) 0 (progn (ffi-write-i32 mem off (car views)) (write-operands mem (fx+ off 4) (cdr views)))))
+
+  ;; Write the weight matrix and its bias. The weights lie in the second 16 KiB span, whose offset must be taken from
+  ;; every weight address, and the bias in the first. A matrix without scales has scale offset 0, as the format demands.
+  (def- write-tensors ((mem int) (c Case)) -> i64 !ffi
+    (let ((ten (fx+ (tensors-at) 16)))
+      (ffi-write-i32 mem (tensors-at) 2) (ffi-write-i32 mem (fx+ (tensors-at) 4) 2)
+      (ffi-write-u16 mem (fx+ ten 4) (Case-dt c)) (ffi-write-u16 mem (fx+ ten 6) (Case-layout c))
+      (ffi-write-i32 mem (fx+ ten 12) 1) (ffi-write-i32 mem (fx+ ten 16) 256)
+      (ffi-write-u64 mem (fx+ ten 32) 16896)
+      (ffi-write-u64 mem (fx+ ten 48) (if (fx= (Case-scales c) 0) 0 24576)) (ffi-write-u64 mem (fx+ ten 56) (Case-scales c))
+      (ffi-write-i32 mem (fx+ ten 80) 256) (ffi-write-u64 mem (fx+ ten 96) 64)
+      (ffi-write-u64 mem (fx+ ten 136) 16384) (ffi-write-u64 mem (fx+ ten 144) 16384) (ffi-write-u64 mem (fx+ ten 152) 16384)
+      0))
+
+  ;; Write a model with 8 query heads and 2 key heads whose PLAN holds the operation alone.
+  (def- write-case ((mem int) (c Case)) -> i64 !ffi
+    (mc/c-memset mem 0 2224)
+    (ffi-write-i32 mem 4 1) (ffi-write-i32 mem 8 4)
+    (write-view mem 0 1 64 1024 1) (write-view mem 1 2147483648 32 0 (Case-outs c))
+    (write-view mem 2 2 128 2048 1) (write-view mem 3 2147483649 0 0 1)
+    (ffi-write-u16 mem 144 (Case-op c)) (ffi-write-u16 mem 146 (Case-flags c))
+    (write-operands mem 152 (Case-views c))
+    (ffi-write-i32 mem 176 (if (fx= (Case-op c) 3) 256 0))
+    (ffi-write-u64 mem (fx+ (layout-at) 16) 64) (ffi-write-u64 mem (fx+ (layout-at) 40) 4096) (ffi-write-u64 mem (fx+ (layout-at) 72) 8192)
+    (ffi-write-i32 mem (fx+ (meta-at) 52) 8) (ffi-write-i32 mem (fx+ (meta-at) 56) 2) (ffi-write-i32 mem (fx+ (meta-at) 60) 32)
+    (ffi-write-i32 mem (fx+ (command-at) 368) 2)
+    (ffi-write-u16 mem (fx+ (memplan-at) 8) 3)
+    (ffi-write-u64 mem (fx+ (memplan-at) 56) 1024) (ffi-write-u64 mem (fx+ (memplan-at) 88) 2048)
+    (write-tensors mem c))
+
+  ;; Plan the operation and return the index of its first packet, or -1. LOGITS runs as the terminal of its STEP.
+  (def- plan-case ((mem int) (c Case)) -> i64 !ffi
+    (write-case mem c)
+    (let ((command (ffi-ptr-add mem (command-at))) (terminal (fx= (Case-op c) 21)))
+      (if (fx= (command-begin mem 208 (ffi-ptr-add mem (layout-at)) 152 (ffi-ptr-add mem (slab-at)) 128 command 1168 0 1 5
+                              (Case-rows c) (if terminal 32768 -1) 64 (if terminal 1 0)) 1)
+        (command-next mem 208 (ffi-ptr-add mem (memplan-at)) 112 (ffi-ptr-add mem (tensors-at)) (Case-tensors c)
+                      (ffi-ptr-add mem (meta-at)) 128 command 1168)
+        -2)))
+
+  ;; Report the first word of the packet at p that differs from its (offset . value). Offsets below 80 hold 64-bit words.
+  (def- words-p ((label str) (p int) (want (list (pair i64 i64)))) -> bool (!io !ffi)
+    (or (null want)
+        (let* ((off (car (car want))) (got (if (fx< off 80) (ffi-read-u64 p off) (ffi-read-u32 p off))))
+          (if (= got (cdr (car want)))
+            (words-p label p (cdr want))
+            (progn (print-err (cat "[FAIL] metal planner " label ": packet word " (str off) " is " (str got) ", want "
+                                   (str (cdr (car want))))) nil)))))
+
+  ;; Plan the operation and check words of the packet at offset packet.
+  (def- packet-p ((mem int) (label str) (c Case) (packet i64) (want (list (pair i64 i64)))) -> bool (!io !ffi)
+    (let ((rc (plan-case mem c)))
+      (if (fx= rc 1)
+        (words-p label (ffi-ptr-add mem packet) want)
+        (progn (print-err (cat "[FAIL] metal planner " label ": result " (str rc) ", want 1")) nil))))
+
+  ;; Check that the planner refuses the operation.
+  (def- refused-p ((mem int) (label str) (c Case)) -> bool (!io !ffi)
+    (let ((rc (plan-case mem c)))
+      (or (fx= rc -1) (progn (print-err (cat "[FAIL] metal planner " label ": result " (str rc) ", want -1")) nil))))
+
+  ;; The prefill kernel takes 32 batch rows in one threadgroup: (batch rows . grid height).
+  (def- batch-tiles-p ((mem int) (tiles (list (pair i64 i64)))) -> bool (!io !ffi)
+    (or (null tiles)
+        (and (packet-p mem (cat "MATMUL of " (str (car (car tiles))) " batch rows") (matmul 0 (car (car tiles)) 8 0 0 64)
+                       (first-packet) (list (cons 144 5) (cons 148 2) (cons 152 (cdr (car tiles))) (cons 156 128)))
+             (batch-tiles-p mem (cdr tiles)))))
+
+  ;; The decode kernel takes 16 output rows in one threadgroup and the prefill kernel 32: (output rows decode prefill).
+  (def- output-tiles-p ((mem int) (tiles (list (list i64)))) -> bool (!io !ffi)
+    (or (null tiles)
+        (let* ((outs (nth 0 (car tiles))) (decode (nth 1 (car tiles))) (label (cat " of " (str outs) " output rows")))
+          (and (packet-p mem (cat "decode MATMUL" label) (matmul 0 1 8 0 0 outs) (first-packet)
+                         (list (cons 144 4) (cons 148 decode) (cons 152 1) (cons 156 128)))
+               (packet-p mem (cat "prefill MATMUL" label) (matmul 0 2 8 0 0 outs) (first-packet)
+                         (list (cons 144 5) (cons 148 (nth 2 (car tiles))) (cons 152 1)))
+               (packet-p mem (cat "LOGITS" label) (logits 8 0 0 outs) (second-packet)
+                         (list (cons 144 4) (cons 148 decode) (cons 152 1) (cons 156 128)))
+               (output-tiles-p mem (cdr tiles))))))
+
+  ;; Weight addresses are relative to their span. A layout 0 view adds its offset, here 32. An interleaved matrix is
+  ;; always bound whole, so the offset of its view is ignored. A matrix without scales gives scale offset 0.
+  (def- weights-p ((mem int)) -> bool (!io !ffi)
+    (and (packet-p mem "MATMUL of Q8_0 rows" (matmul 4 2 8 0 0 64) (first-packet)
+                   (list (cons 32 544) (cons 40 0) (cons 48 64) (cons 96 4) (cons 120 8) (cons 124 0) (cons 160 1) (cons 164 0)))
+         (packet-p mem "MATMUL of interleaved Q4_0" (matmul 0 2 2 1 1024 64) (first-packet)
+                   (list (cons 32 512) (cons 40 8192) (cons 120 2) (cons 124 1) (cons 160 1) (cons 164 4294967295)))
+         (packet-p mem "LOGITS of Q8_0 rows" (logits 8 0 0 64) (second-packet) (list (cons 32 544) (cons 40 0) (cons 160 1)))
+         (packet-p mem "LOGITS of interleaved Q4_0" (logits 2 1 1024 64) (second-packet)
+                   (list (cons 32 512) (cons 40 8192) (cons 160 1)))))
+
+  ;; LOGITS first quantizes the last of its 3 rows: (data type, block flag, bytes of 256 activations). Q4_0 and Q8_0 take
+  ;; eight 36-byte blocks of 32, Q4_K and Q6_K one 276-byte block of 256.
+  (def- activations-p ((mem int) (types (list (list i64)))) -> bool (!io !ffi)
+    (or (null types)
+        (let* ((dt (nth 0 (car types))) (bytes (nth 2 (car types))) (label (cat "LOGITS of data type " (str dt))) (c (logits dt 0 0 64)))
+          (and (packet-p mem (cat label " activations") c (first-packet)
+                         (list (cons 8 7232) (cons 24 8192) (cons 88 bytes) (cons 92 5) (cons 96 (nth 1 (car types))) (cons 108 256) (cons 144 3)))
+               (packet-p mem label c (second-packet) (list (cons 8 8192) (cons 24 32768) (cons 80 bytes) (cons 120 dt)))
+               (activations-p mem (cdr types))))))
+
+  ;; LAYERNORM binds a bias for flag 4 alone. Flags 1 and 2 only choose the format of its output.
+  (def- norm-flags-p ((mem int) (flags (list (pair i64 i64)))) -> bool (!io !ffi)
+    (or (null flags)
+        (and (packet-p mem (cat "LAYERNORM with flags " (str (car (car flags)))) (layernorm (car (car flags))) (first-packet)
+                       (list (cons 48 (if (fx= (cdr (car flags)) 0) 64 0)) (cons 96 (car (car flags))) (cons 144 1) (cons 160 1)
+                             (cons 164 (cdr (car flags)))))
+             (norm-flags-p mem (cdr flags)))))
+
+  ;; TENSORS ends one byte short of the complete record of the span that holds the weights.
+  (def- cut-spans-p ((mem int)) -> bool (!io !ffi)
+    (and (refused-p mem "MATMUL with a cut span table" (make-Case 6 0 (list 1 0 2 3) 2 8 0 0 64 175))
+         (refused-p mem "LOGITS with a cut span table" (make-Case 21 0 (list 0 1 0 0) 3 8 0 0 64 175))))
+
+  ;; Run every planner edge. Return 0, or 1 after printing the first mismatch.
+  (def check-planner () -> i64 (!io !ffi)
+    (let* ((mem (mc/c-calloc 2224))
+           (none 4294967295)
+           (ok (and (batch-tiles-p mem (list (cons 2 1) (cons 31 1) (cons 32 1) (cons 33 2) (cons 64 2) (cons 65 3)))
+                    (output-tiles-p mem (list (list 1 1 1) (list 16 1 1) (list 17 2 1) (list 32 2 1) (list 33 3 2)))
+                    (weights-p mem)
+                    (activations-p mem (list (list 2 1 288) (list 8 1 288) (list 12 2 276) (list 14 2 276)))
+                    (norm-flags-p mem (list (cons 0 none) (cons 1 none) (cons 2 none) (cons 4 0) (cons 5 0) (cons 6 0)))
+                    ;; ATTN runs one threadgroup for each row and query head.
+                    (packet-p mem "ATTN of 3 rows" (attention 3) (first-packet) (list (cons 144 9) (cons 148 24) (cons 156 128)))
+                    (cut-spans-p mem))))
+      (mc/c-free mem)
+      (if ok 0 1))))

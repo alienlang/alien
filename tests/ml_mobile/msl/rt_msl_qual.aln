@@ -148,8 +148,12 @@
     (and (or (fx>= step 8) (poison-p (Rig-out r) (at (vec 0 0 16 24 0 0 48 40) step)))
          (or (fx= step 1) (fx= (next-step r step) 0))))
 
+  ;; The step after step. Only the subnormal probe, step 2, may be left out, and only under a profile that is not strict.
+  (def- step-after ((r Rig) (step i64)) -> i64 !ffi
+    (if (and (fx= step 1) (not (fx= (ffi-read-u32 (Rig-qe r) 48) 1))) 3 (fx+ step 1)))
+
   ;; Run from step until qualification finishes. Return 47 when qualified, the negated step that a planted fault
-  ;; got past, or 0 on rejection.
+  ;; got past or that the wrong step follows, or 0 on rejection.
   (def- run-from ((r Rig) (saved Rig) (step i64) (faults bool)
                   (gpu (fn (i64 i64 int int int int i64 i64 i64) i64 (!ffi)))) -> i64 !ffi
     (cond
@@ -158,7 +162,8 @@
       (t (dispatch r gpu)
          (if (and faults (not (faults-rejected-p r saved step)))
            (fx- 0 step)
-           (run-from r saved (next-step r step) faults gpu)))))
+           (let ((next (next-step r step)))
+             (if (or (fx= next 0) (fx= next (step-after r step))) (run-from r saved next faults gpu) (fx- 0 step)))))))
 
   ;; Allocate zeroed buffers for one run.
   (def- open-rig ((cfg i64) (qe int)) -> Rig !ffi
@@ -170,9 +175,10 @@
     (mc/c-free (Rig-slab r)) (mc/c-free (Rig-weights r)) (mc/c-free (Rig-out r))
     (mc/c-free (Rig-x r)) (mc/c-free (Rig-row r)) (mc/c-free (Rig-state r)))
 
-  ;; Qualify the emulated GPU against the entry at qe. With faults, also corrupt every step's output.
-  (def run-qualification ((cfg i64) (qe int) (faults bool) (gpu (fn (i64 i64 int int int int i64 i64 i64) i64 (!ffi)))) -> i64 !ffi
-    (let* ((r (open-rig cfg qe)) (saved (open-rig cfg qe))
-           (rc (run-from r saved (next-step r 0) faults gpu)))
+  ;; Qualify the emulated GPU from step 1 against the entry at qe. With faults, also corrupt every step's output.
+  (def run-qualification ((cfg i64) (qe int) (faults bool) (gpu (fn (i64 i64 int int int int i64 i64 i64) i64 (!ffi)))) -> i64 (!io !ffi)
+    (let* ((r (open-rig cfg qe)) (saved (open-rig cfg qe)) (first (next-step r 0))
+           (rc (if (fx= first 1) (run-from r saved first faults gpu)
+                 (progn (print-err (cat "[FAIL] qualification: first step " (str first) ", want 1")) -1))))
       (close-rig r) (close-rig saved)
       rc)))

@@ -119,6 +119,21 @@
       (progn (print (cat "[PASS] metal msl " tgt ": build-object read-only payload matches exactly")) 0)
       (progn (print-err (cat "[FAIL] metal msl " tgt ": object payload audit " (at c 2))) 1))))
 
+;; Require byte 127 to remain a literal and higher bytes to fail with the ASCII diagnostic, not an unrelated error.
+(def- pack-byte-ok? ((value i64)) -> bool (!io !try)
+  (let* ((src (bytes-byte value)) (result (rio/try-result (lambda () -> str (shader/pack-msl src)))))
+    (match result
+      ((r/Ok packed)
+       (or (and (fx= value 127) (equal packed src))
+           (progn (print-err (cat "[FAIL] metal msl packer: byte " (str value) " returned an unexpected payload")) nil)))
+      ((r/Err msg)
+       (or (and (fx> value 127) (s/contains msg "shader must be ASCII"))
+           (progn (print-err (cat "[FAIL] metal msl packer: byte " (str value) ": " msg)) nil))))))
+
+;; The packer keeps bytes up to 127 as they are. From 128 on they would read as back-references, so it must refuse them.
+(def- pack-ascii-only? () -> bool (!io !try)
+  (and (pack-byte-ok? 127) (pack-byte-ok? 128) (pack-byte-ok? 255)))
+
 ;; Require the existing operators to survive compaction and separate punctuator fragments to stay distinct.
 (def- compact-punctuators-ok? () -> bool
   (equal (msl/compact "x <<= 1 ; y >>= 2 ; p ->* m ; p -> * m ; x <= > y ; x << = 1 ; y >> = 2 ; <=> ; %: %: ; ...")
@@ -745,7 +760,7 @@
 ;; Check the executed IDs against an independent coverage list, including the x86-64 canary.
 (def- memcheck-msl-coverage? ((results (list any)) (mutant (? str))) -> bool !io
   (let* ((valid (list "attn-wide" "bounds" "div" "elem-rope" "embed-norm" "faults" "kv-attn"
-                      "matmul-q4-0" "matmul-q4-k" "matmul-q6-k" "matmul-q8-0" "probes" "qualification"
+                      "matmul-q4-0" "matmul-q4-k" "matmul-q6-k" "matmul-q8-0" "planner" "probes" "qualification"
                       "quantizer" "sqrt" "step"))
          (expected (if mutant (s/sort-strings (cons "mxcsr-lane7" valid)) valid))
          (actual (s/sort-strings (memcheck-msl-result-names results nil))))
@@ -768,7 +783,7 @@
 ;; strictly bounded by the outer 1200 s Metal limit; the outer session shim kills the whole session on TERM, INT, HUP and EXIT.
 (def- run-memcheck-msl-suites ((vg-bin str) (bin str) (mutant (? str)) (workers i64)) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((names (list "matmul-q4-k" "matmul-q6-k" "matmul-q8-0" "matmul-q4-0" "kv-attn" "attn-wide" "step"
-                      "qualification" "bounds" "faults" "embed-norm" "elem-rope" "probes" "quantizer" "div" "sqrt"))
+                      "qualification" "bounds" "faults" "embed-norm" "elem-rope" "probes" "quantizer" "planner" "div" "sqrt"))
          (secs 600)
          (vg (vgs/valgrind-argv vg-bin (sh/dirname bin)
                (list "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99")))
@@ -899,6 +914,7 @@
   (let ((dump (run-dump-audit d-cc base kpath)))
     (cond
       ((not (fx= dump 0)) 1)
+      ((not (pack-ascii-only?)) 1)
       ((not (compact-punctuators-ok?))
        (progn (print-err "[FAIL] metal msl: punctuator compaction") 1))
       ((not (emit-structure-ok?))
