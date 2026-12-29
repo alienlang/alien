@@ -27,6 +27,7 @@
                              canonical-linux-gradle-methodology canonical-macos-ios-methodology
                              swift-first-frame-host rooted-link-flags))
 (import bench_abi :as abi)
+(import abi.toolchain :as tc)
 
 ;; Record describing one AlienTouch workload to compile.
 (struct Workload
@@ -804,8 +805,8 @@
   0)
 
 ;; Resolve host Linux --target triple for Typed Alien-S leaves.
-(def- linux-host-target () -> str (!exec)
-  (let ((m (car (cdr (sys-exec (list "uname" "-m") "")))))
+(def- linux-host-target () -> str (!exec !io)
+  (let ((m (must-exec (list "uname" "-m") "identify Linux host target")))
     (if (or (>= (string-find m "aarch64" 0) 0) (>= (string-find m "arm64" 0) 0))
       "aarch64-linux" "x86-64-linux")))
 
@@ -1526,7 +1527,7 @@
          (android-jar (cat sdk-dir "/platforms/android-35/android.jar"))
          (dexdump (resolve-dexdump sdk-dir))
          (gradle (if (cliopts-skip-gradle opts) "" (env-or-home-exe "GRADLE" ".local/opt/gradle-8.11.1/bin/gradle")))
-         (clang (sh/getenv-or "CLANG" "clang"))
+         (clang (tc/require-clang))
          (_ (require-linux-tools clang swiftc kotlinc d8 android-jar kt-stdlib))
          (_ (require-java21))
          (clang-ver (version-line (list clang "--version") "NF" "Clang version"))
@@ -1562,7 +1563,7 @@
          (d8 (sdk-exe "build-tools/35.0.0/d8"))
          (android-jar (cat sdk-dir "/platforms/android-35/android.jar"))
          (dexdump (resolve-dexdump sdk-dir))
-         (clang (sh/getenv-or "CLANG" "clang"))
+         (clang (tc/require-clang))
          (_ (require-linux-tools clang swiftc kotlinc d8 android-jar kt-stdlib))
          (_ (require-java21))
          (clang-ver (version-line (list clang "--version") "NF" "Clang version"))
@@ -2113,7 +2114,7 @@
 
 ;; Check the Linux C11 compile/link plans and untimed frame parity without Swift, Kotlin or perf.
 (def- self-check-linux-hosts () -> i64 (!fs !fs-ro !exec !io !try)
-  (let ((clang (require-tool (sh/getenv-or "CLANG" "clang"))))
+  (let ((clang (tc/require-clang)))
     (require-tools (list "ar" "uname" "rm" "mkdir" (sh/abs-path "./build/alien")))
     (sh/with-temp-dir "clean-aot-hosts"
       (lambda ((dir str)) -> i64

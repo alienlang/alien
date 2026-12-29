@@ -30,8 +30,7 @@
 (import touch.layout :as lay)
 (import touch.app :as app)
 (import result :as res)
-(import sh :as sh)
-(import str :as s)
+
 
 ;; ---------------------------------------------------------------------------
 ;; Default style constant (matches ui/default-style in every workload).
@@ -632,22 +631,37 @@
 ;; Entrypoint.
 ;; ---------------------------------------------------------------------------
 
+;; Parse the same all-digit 1..1000000 counts as the engine driver, rejecting prefixes and empty trials.
+(def- count-arg ((s str) (what str)) -> i64
+  (let ((v (count-loop s 0 0)))
+    (if (and (fx>= v 1) (fx<= v 1000000)) v
+      (error (cat "native_bench: " what " must be 1..1000000, got '" s "'")))))
+
+;; Accumulate decimal digits with a cap before another multiply, so malformed or overflowing counts fail.
+(def- count-loop ((s str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx> acc 1000000) -1)
+    ((fx>= i (len s)) acc)
+    (t (let ((d (fx- (byte s i) 48)))
+         (if (or (fx< d 0) (fx> d 9)) -1 (count-loop s (fx+ i 1) (fx+ (fx* acc 10) d)))))))
+
 ;; CLI entrypoint: dispatch on <workload>, run (warm + samples) * runs turns,
 ;; verify cross-run trace parity, emit one-line JSON report. Rejects
 ;; --end-to-end loudly because the alien-native arm is engine-only by
 ;; design (the alien-c11-engine-end-to-end arm covers iOS host apply).
-(def xa-cli-main () -> i64 (!io !fs !exec !try !fs-ro)
+(def xa-cli-main () -> i64 !io
   (let* ((args (cdr (sys-argv))))
-    (if (< (len args) 5)
+    (if (not (or (= (len args) 5)
+                 (and (= (len args) 6) (equal (nth 5 args) "--end-to-end"))))
       (progn
         (print (cat "usage: native_bench.aln <workload> <arm-label> "
                     "<warm> <frames> <runs> [--end-to-end]"))
         2)
       (let* ((wid (nth 0 args))
              (label (nth 1 args))
-             (warm (int (nth 2 args)))
-             (samples (int (nth 3 args)))
-             (runs (int (nth 4 args)))
+             (warm (count-arg (nth 2 args) "warmup"))
+             (samples (count-arg (nth 3 args) "frames"))
+             (runs (count-arg (nth 4 args) "runs"))
              (end-to-end (and (> (len args) 5) (equal (nth 5 args) "--end-to-end"))))
         (if end-to-end
           (progn

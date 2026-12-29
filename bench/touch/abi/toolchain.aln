@@ -1,0 +1,63 @@
+;;; Shared Clang C-driver selection for the Touch benchmark harnesses.
+
+(module abi.toolchain
+  (export find-clang require-clang self-check)
+
+  (import sh :as sh)
+
+  ;; Empty or all-ASCII-whitespace environment values mean no explicit compiler was requested.
+  (def- blank? ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((b (byte s i)))
+        (and (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))) (blank? s (fx+ i 1))))))
+
+  ;; Remove only command-output line endings, preserving every byte of an executable name.
+  (def- eol-end ((s str) (hi i64)) -> i64
+    (if (and (fx> hi 0) (or (fx= (byte s (fx- hi 1)) 10) (fx= (byte s (fx- hi 1)) 13)))
+      (eol-end s (fx- hi 1)) hi))
+
+  ;; Resolve one executable on PATH, including explicit paths, without changing its arguments.
+  (def- executable ((name str)) -> str !exec
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v \"$1\"" "_" name) "")))
+      (if (fx= (at r 0) 0) (sub (at r 1) 0 (eol-end (at r 1) (len (at r 1)))) "")))
+
+  ;; Match the entire predefined macro line, never a prefix such as __clang__ 10.
+  (def- clang-macros? ((s str)) -> bool
+    (and (fx>= (string-find (cat "\n" s) "\n#define __clang__ 1\n" 0) 0)
+         (fx< (string-find (cat "\n" s) "\n#define __cplusplus " 0) 0)))
+
+  ;; Forced C input is CWD-independent but overrides clang++, so reject C++ driver names first.
+  (def- clang-c-driver? ((cc str)) -> bool !exec
+    (if (or (equal cc "") (fx>= (string-find (sh/basename cc) "++" 0) 0)) nil
+      (let ((r (sh/exec-cmd (list cc "-dM" "-E" "-x" "c" "/dev/null") "")))
+        (and (fx= (at r 0) 0) (clang-macros? (at r 1))))))
+
+  ;; Nonblank CLANG fails closed; absence of implicit candidates returns nil for optional arms.
+  ;; Compound CC (for example "ccache clang") is not one executable and falls through to PATH clang.
+  (def find-clang () -> (? str) (!exec !io)
+    (let ((explicit (sh/getenv-or "CLANG" "")))
+      (if (not (blank? explicit 0))
+        (let ((cc (executable explicit)))
+          (if (clang-c-driver? cc) cc
+            (error (cat "Touch benchmark: CLANG is not an executable Clang C driver: '" explicit "'"))))
+        (let ((cc (executable (sh/getenv-or "CC" ""))))
+          (if (clang-c-driver? cc) cc
+            (let ((fallback (executable "clang")))
+              (if (clang-c-driver? fallback) fallback nil)))))))
+
+  ;; Pure regressions run in the Touch self-check even when the optional Clang arm is absent.
+  (def self-check () -> bool
+    (and (blank? "" 0) (blank? (cat " \t\n\r" (bytes-byte 11) (bytes-byte 12)) 0) (not (blank? " x " 0))
+         (fx= (eol-end "clang" 5) 5) (fx= (eol-end "clang\r\n" 7) 5)
+         (fx= (eol-end "clang " 6) 6)
+         (clang-macros? "#define __clang__ 1\n")
+         (clang-macros? "#define OTHER 0\n#define __clang__ 1\n")
+         (not (clang-macros? "#define __clang__ 10\n"))
+         (not (clang-macros? "x#define __clang__ 1\n"))
+         (not (clang-macros? "#define __clang__ 1"))
+         (not (clang-macros? "#define __clang__ 1\n#define __cplusplus 202002L\n"))))
+
+  ;; Required C11 build arms must not run or publish results without a verified compiler.
+  (def require-clang () -> str (!exec !io)
+    (let ((cc (find-clang)))
+      (if (null cc) (error "Touch benchmark: Clang C driver not found (CLANG, CC, PATH clang)") cc))))

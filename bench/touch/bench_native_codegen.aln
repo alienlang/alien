@@ -10,9 +10,21 @@
 (import touch.aot_swift :as sw)
 (import touch.aot_kotlin :as kt)
 (import sh :as sh)
-(import str :as s)
 (import clean_aot_kit :only (swift-turn-driver))
 (import bench_abi :as abi)
+(import abi.toolchain :as tc)
+
+;; Trim ASCII compiler output without pulling in unrelated dynamic table-formatting aliases.
+(def- trim ((text str)) -> str
+  (let ((lo (trim-edge text 0 (len text) 1)))
+    (sub text lo (trim-edge text (len text) lo -1))))
+
+;; Scan one edge over ASCII whitespace, with the index pointing between bytes.
+(def- trim-edge ((text str) (i i64) (end i64) (step i64)) -> i64
+  (if (fx= i end) i
+    (let ((b (byte text (if (fx= step 1) i (fx- i 1)))))
+      (if (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))
+        (trim-edge text (fx+ i step) end step) i))))
 
 ;; Encode u16 little-endian.
 (def- enc-u16 ((v i64)) -> str
@@ -156,16 +168,16 @@
          (maj (if (= (at r 0) 0) (nc/parse-java-major-version txt) -1)))
     (if (>= maj 21)
       t
-      (error (cat "bench_native_codegen: expected JDK >= 21, got \"" (s/trim txt) "\" from " java-bin)))))
+      (error (cat "bench_native_codegen: expected JDK >= 21, got \"" (trim txt) "\" from " java-bin)))))
 
 ;; Locate kotlin-stdlib.jar relative to resolved kotlinc, falling back to standard locations or nil (-include-runtime).
 (def- find-kt-stdlib ((kotlinc str)) -> (? str) (!exec !fs-ro)
   (let* ((r-real (sh/exec-cmd (list "readlink" "-f" kotlinc) ""))
-         (kreal (if (= (at r-real 0) 0) (s/trim (at r-real 1)) kotlinc))
+         (kreal (if (= (at r-real 0) 0) (trim (at r-real 1)) kotlinc))
          (r-dir (sh/exec-cmd (list "dirname" kreal) ""))
-         (bin-d (if (= (at r-dir 0) 0) (s/trim (at r-dir 1)) ""))
+         (bin-d (if (= (at r-dir 0) 0) (trim (at r-dir 1)) ""))
          (r-root (sh/exec-cmd (list "dirname" bin-d) ""))
-         (kroot (if (= (at r-root 0) 0) (s/trim (at r-root 1)) ""))
+         (kroot (if (= (at r-root 0) 0) (trim (at r-root 1)) ""))
          (c0 (if (equal kroot "") "" (cat kroot "/lib/kotlin-stdlib.jar")))
          (home (sh/getenv-or "HOME" ""))
          (c1 (if (equal home "") "" (cat home "/.local/opt/kotlinc/lib/kotlin-stdlib.jar")))
@@ -425,10 +437,10 @@
        "    }\n"
        "  }\n"))
 
-;; Main benchmark entrypoint.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((args (cdr (sys-argv)))
-         (work-dir (if (null args) "/tmp/touch_native_bench_work" (car args)))
+;; Keep published C11 rows on cc; Clang is required only for untimed ABI header inspection.
+(def- bench-main ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((clang (tc/require-clang))
+         (work-dir (car args))
          (_ (time-cmd-us (list "mkdir" "-p" work-dir) "mkdir work-dir"))
          (oracle-ambc (cat work-dir "/oracle_ambc"))
          (driver-ambc (cat work-dir "/driver_ambc"))
@@ -439,7 +451,7 @@
                       (append (core-srcs) leaves (list "-pthread" "-o" oracle-ambc)))
               "build oracle_ambc"))
          ;; The Alien turn driver of the bytecode and C11 rows, compiled once outside every timer.
-         (_ (if (abi/check-app "cc" nil) nil (error "app host ABI check failed")))
+         (_ (if (abi/check-app clang nil) nil (error "app host ABI check failed")))
          (_ (time-cmd-us (abi/slab-argv "build/alien" "x86-64-linux" (cat work-dir "/app_abi.o")) "build slab ABI"))
          (fallback (cat work-dir "/app_no_aot.o"))
          (_ (if (abi/no-aot-obj "build/alien" "x86-64-linux" fallback "app_get_vtable") nil
@@ -485,6 +497,8 @@
          (json (cat "{\n"
                     "  \"schema\": \"alien.touch.native_codegen_bench.v4\",\n"
                     "  \"host\": \"linux-x86_64\",\n"
+                    "  \"c11_compiler\": \"cc -std=c11 -O2\",\n"
+                    "  \"abi_header_inspector\": \"Clang C driver (untimed; not the C11 compiler)\",\n"
                     "  \"note\": \"Same-host separated compile stages (the C and Swift compile and runtime rows run app-only turn drivers of equal scope: each reads the shared ATSC script, boots the module, steps and commits every turn, skips the sample requests, and serializes nothing; the bytecode and C11 driver is Alien and compiled beforehand, so c11_cc_o2 compiles the generated C and engine and links the prebuilt driver and slab-address object, while the oracle and the Swift parity main build untimed and verify the same script once; the Kotlin rows still run the parity driver and its step encodes AMST state inside the timer by design, so they are not comparable with the others; earlier C and Swift rows timed parity drivers, so any change there is a change of method, not a code gain) and parity-verified 21-turn process wall time (5 warmup + 20 timed runs, reporting conventional even-count median, p95, and IQR; includes process/JVM startup). Every TAP workload asserts committed AMST state mutation on turn 1 (including AlienPic Dark/Light button wireId=6, handlerId=1); W3 drives AM_EV_SCROLL on root lazy-list wireId=1 (listId=42, handlerId=10, scrollGen=0) with 20 sampled rows (0..19 on mount, sliding window t..t+19 on scroll turn t=1..20 covering 19 visible rows plus 1 overscan row in the 12,016 Q4 viewport) and W4 samples 20 rows (0..19 on listId=77). Target mobile SDK release sizes below are a separate recorded snapshot (excluding demo assets).\",\n"
                     "  \"workloads\": [\n"
                     r1 ",\n" r2 ",\n" r3 ",\n" r4 ",\n" r5 ",\n" r6 "\n"
@@ -493,4 +507,41 @@
                     "}\n")))
     (write-file "bench/touch/results_native_codegen.json" json)
     (print "[PASS] wrote bench/touch/results_native_codegen.json")
+    0))
+
+;; Validate arguments before any compiler probe; isolate intermediates unless the caller provides a directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((null args) (sh/with-temp-dir "touch-native-codegen"
+                    (lambda ((dir str)) -> i64 (bench-main (list dir)))))
+      ((equal args (list "--self-check")) (sh/with-temp-dir "touch-native-codegen-check" self-check))
+      ((and (= (len args) 1) (> (len (car args)) 0) (not (= (byte (car args) 0) 45))) (bench-main args))
+      (t (progn (print-err "usage: bench_native_codegen.aln [work_dir | --self-check]") 2)))))
+
+;; Verify both C11/AMBC oracles with cc on two active turns, without Clang or mobile SDKs.
+(def- self-check ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (read-file "bench/touch/workloads/w5_chat60.aln"))
+         (script (build-bench-script 1 nil 2 1 0))
+         (leaves (oracle-leaves dir "self-check"))
+         (ambc (cat dir "/app.ambc")) (c-file (cat dir "/app.c")) (atsc (cat dir "/turns.atsc"))
+         (vm (cat dir "/vm")) (aot (cat dir "/aot")))
+    (write-file ambc (bc/bc-ok-bytes (bc/bc-compile-src src)))
+    (write-file c-file (c11/aot-ok-c (c11/aot-compile-src src "app")))
+    (write-file atsc script)
+    (time-cmd-us (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AMBC"
+                               "tests/touch/touch_test_abi.c")
+                         (append (core-srcs) leaves (list "-pthread" "-o" vm))) "self-check VM link")
+    (time-cmd-us (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
+                               "tests/touch/touch_test_abi.c" c-file)
+                         (append (core-srcs) leaves (list "-pthread" "-o" aot))) "self-check AOT link")
+    (time-cmd-us (list vm "--profile" "2" "--policy-mask" "63" "--ambc" ambc "--in" atsc "--out" (cat dir "/vm.atob"))
+                 "self-check VM run")
+    (time-cmd-us (list aot "--profile" "2" "--policy-mask" "63" "--in" atsc "--out" (cat dir "/aot.atob"))
+                 "self-check AOT run")
+    (let ((p (extract-atob-v2-payload (read-file (cat dir "/aot.atob")) 2 2 "self-check AOT"))
+          (q (extract-atob-v2-payload (read-file (cat dir "/vm.atob")) 1 2 "self-check VM")))
+      (if (not (equal p q)) (error "bench_native_codegen: self-check parity mismatch") nil)
+      (verify-active-workload p nil "self-check"))
+    (print "[PASS] native codegen C11/AMBC parity: 2 active turns")
     0))

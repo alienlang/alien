@@ -18,6 +18,7 @@
 (import str :as s)
 (import engine_stats :as st)
 (import bench_abi :as abi)
+(import abi.toolchain :as tc)
 (import host_fixtures :as hf)
 (import touch.codec :as cod)
 (import result :as res)
@@ -100,9 +101,9 @@
 
 ;; Resolve every optional host tool once so every downstream stage can gate
 ;; on presence and print clean [SKIP] markers for the missing arms.
-(def- run-preflight () -> Pre (!exec !fs-ro)
+(def- run-preflight () -> Pre (!exec !fs-ro !io)
   (make-Pre
-    (or (sh/sys-which "clang") (sh/which "clang"))
+    (tc/find-clang)
     (or (sh/sys-which "clang++") (sh/which "clang++"))
     (or (sh/sys-which "node") (sh/which "node"))
     (find-javac)
@@ -2819,6 +2820,16 @@
   (list (host-alien) "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs-ro" "--target" (host-target) "-O2" "--verify-ir"
         "--file" (cat "bench/touch/" name ".aln") "--out-obj" obj))
 
+;; Native counts and engine flags must reject malformed invocations rather than print plausible empty results.
+(def- sc-driver-args ((native str) (engine str) (out-dir str)) -> i64 (!io !exec)
+  (+ (+ (sc-reject (list native "w5" "sc" "1" "1" "0") "runs must be 1..1000000")
+        (sc-reject (list native "w5" "sc" "1" "1x" "1") "frames must be 1..1000000"))
+     (+ (+ (sc-reject (list native "w5" "sc" "-1" "1" "1") "warmup must be 1..1000000")
+           (let ((r (sh/exec-cmd (list native "w5" "sc" "1" "1" "1" "--bogus") nil)))
+             (sc (and (= (at r 0) 2) (s/contains (at r 1) "usage: native_bench")) "native driver rejects unknown flag")))
+        (sc-reject (list engine "w5" (cat out-dir "/w5.ambc") "sc" "1" "1" "1" "vm" "--bogus")
+          "usage: bench_engine"))))
+
 ;; Build every driver in `out-dir` and check it; returns the number of failures.
 (def- sc-drivers ((pre Pre) (clang str) (out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wls (workloads-quick))
@@ -2835,14 +2846,15 @@
       ((null reload) (sc nil "bench-reload-iter build"))
       ((not (and native-ok (= (len aots) (len wls)) (= (len compiled) (len wls)))) (sc nil "workload builds"))
       (t
-        (+ (+ (sc-workloads engine native aots out-dir 0) (+ (+ (sc-rss clang engine out-dir) (sc-bottom engine native out-dir)) (sc-rejects engine reload out-dir)))
+        (+ (+ (sc-workloads engine native aots out-dir 0) (+ (+ (sc-rss clang engine out-dir) (sc-bottom engine native out-dir)) (+ (sc-rejects engine reload out-dir) (sc-driver-args native engine out-dir))))
            (+ (+ (sc-reload reload out-dir) (sc-app-hosts clang (cdr tools) out-dir dev)) (+ (+ (sc-leaves clang out-dir) (sc-napi-leaves clang out-dir)) (+ (sc-js pre native out-dir) (sc-probe pre out-dir dev)))))))))
 
 ;; Run every check; returns the exit code.
 (def- self-check ((out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((pre (run-preflight))
          (clang (Pre-clang pre))
-         (stats (+ (+ (+ (sc-stats) (sc-summary)) (sc-pulse (Pre-clangxx pre) out-dir)) (+ (sc-args) (sc-js-report))))
+         (stats (+ (sc (tc/self-check) "toolchain blank values, line endings and exact Clang macro")
+                   (+ (+ (+ (sc-stats) (sc-summary)) (sc-pulse (Pre-clangxx pre) out-dir)) (+ (sc-args) (sc-js-report)))))
          (fails (if (null clang)
                   (progn (print "[SKIP] engine drivers: clang not found") stats)
                   (+ stats (+ (+ (sc-drivers pre clang out-dir) (sc-anim clang out-dir)) (sc-jni pre clang out-dir))))))
