@@ -255,6 +255,7 @@
           "t56_acr_https_security"
           "t_r42_acr_https_linger_close"
           "t_r42_acr_https_gate_stress"
+          "t107_acr_http_handoff"
           "t_r45_acr_https_tiny_records"
           "t_w9e_tls_perf"
           "t_m4_tls_hardening"

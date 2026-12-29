@@ -1,0 +1,646 @@
+;;; tests/acr/net/http/t107_acr_http_handoff.aln -- Sockets that the HTTP server or client pool can't hand over are closed
+;;; An acceptor gives each accepted socket to the reaper, which spawns its connection actor. When the reaper's mailbox
+;;; was full, the send ended the acceptor and nobody closed the socket: the client got neither an answer nor an end. At
+;;; the actor limit the spawn ended the reaper, and then no client got anything. This program runs itself again with
+;;; tight limits. A client must then be answered, or see its connection end at once.
+;;;   mbox: ALIEN_ACR_MAX_MBOX=1 and one worker. An actor that keeps the worker busy lets connections queue up, so the
+;;;         acceptor hands over several before the reaper runs. Eight rounds each for HTTP and HTTPS. Then a stop whose
+;;;         first message finds the reaper's mailbox full, reports of four acceptors at once, an answer to an actor with
+;;;         a full mailbox (once while each wait takes 10 ms), a stop that arrives during a drain, and a server without
+;;;         its reaper. For the client pool: its own or its caller's mailbox is full at each step of a request, and a
+;;;         reply that is lost or late while another caller already uses the socket.
+;;;   busy: ALIEN_ACR_MAX_MBOX=1 and four workers. The reaper is busy for longer than the acceptor waits for it.
+;;;   live: ALIEN_ACR_MAX_LIVE=64. New connections are refused at the limit, 500 in a row, and open ones go on. As soon as
+;;;         another actor has ended, the server answers the next client. It stops as usual, also with a stop right behind a
+;;;         refused socket, and its reaper ends as normal.
+;;;         First, below the limit, sockets that reach a reaper late and the socket of a handler that raised. A stop whose
+;;;         supervisor and reaper never answer runs beside all of this and must end by the clock.
+;;; Run: build/alien --acr --strict-types --lib-dir lib --lib-dir tests/acr --file tests/acr/net/http/t107_acr_http_handoff.aln
+
+(import acr_net :as net)
+(import acr_http :as http)
+(import acr_supervisor :as sup)
+(import acr_tls :as tls)
+(import acr_actor_helpers :only (sleep-ms))
+(import acr_pure_helpers :only (repeat-to))
+(import acr_test_helpers :only (ms-since spin-until exec-file-p self-exec-prefix))
+
+;; Abort the fixture with a diagnostic when ok is false.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t107_acr_http_handoff FAIL: " label))))
+
+;; Number of open descriptors of this process, or -1 without /proc.
+(def- fd-count () -> i64 !fs-ro
+  (let ((fds (sys-readdir "/proc/self/fd"))) (if (pairp fds) (len fds) -1)))
+
+;; Wait up to tries * 10 ms until at most want descriptors are open.
+(def- fds-settle ((want i64) (tries i64)) -> bool (!fs-ro !actors)
+  (cond ((fx<= (fd-count) want) t) ((fx<= tries 0) nil) (t (sleep-ms 10) (fds-settle want (fx- tries 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Clients
+;; ---------------------------------------------------------------------------
+
+;; The request of every plain client.
+(def- get-req ((conn-hdr str)) -> str
+  (cat "GET / HTTP/1.1\r\nHost: a\r\nConnection: " conn-hdr "\r\n\r\n"))
+
+;; Open n connections and send wire on each.
+(def- open-conns ((port i64) (wire str) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= n 0) (reverse acc)
+    (if-some (c (net/acr-tcp-connect-opt "127.0.0.1" port 3000))
+      (progn (net/acr-tcp-write-opt c wire 3000) (open-conns port wire (fx- n 1) (cons c acc)))
+      (error "t107_acr_http_handoff FAIL: connect"))))
+
+;; How connection c ends: 'answered, 'closed (end of input or a reset), or 'hung after 3 s without either.
+(def- outcome ((c i64)) -> sym !io
+  (let* ((t0 (sys-time-ns)) (r (net/acr-tcp-read-opt c 4096 3000)) (ms (ms-since t0)))
+    (net/acr-tcp-close c)
+    (cond ((null r) (if (fx< ms 2900) 'closed 'hung)) ((equal r "") 'closed) (t 'answered))))
+
+;; Number of the connections cs that were closed without an answer; none may hang.
+(def- count-closed ((label str) (cs (list i64)) (n i64)) -> i64 !io
+  (if (null cs) n
+    (let ((o (outcome (car cs))))
+      (check (cat label ": a client hangs") (not (eq o 'hung)))
+      (count-closed label (cdr cs) (if (eq o 'closed) (fx+ n 1) n)))))
+
+;; ---------------------------------------------------------------------------
+;; ALIEN_ACR_MAX_MBOX=1 on one worker
+;; ---------------------------------------------------------------------------
+
+;; Keep the only worker from every other actor for ms milliseconds. ALIEN_ACR_BUDGET is too large for a preemption.
+(def- hog ((to (pid sym)) (ms i64)) -> sym (!io !actors)
+  (send to 'busy)
+  (spin-until (fx+ (sys-time-ns) (fx* ms 1000000)))
+  'done)
+
+;; Start a hog of ms milliseconds and wait until it runs.
+(def- start-hog ((ms i64)) -> bool (!io !actors)
+  (let (((me (pid sym)) (self)))
+    (spawn hog (list me ms))
+    (recv-match ('busy t) ((:after 5000) nil))))
+
+;; Actor p of a server or pool as a target for any message.
+(def- (target p m) ((to p)) -> (pid m)
+  (nth 0 (list to 'pid)))
+
+;; Send msg to p unless its mailbox is full, and return whether it was sent.
+(def- (put-p m) ((p (pid m)) (msg m)) -> bool (!actors !try)
+  (eq (at (xa-try (lambda () -> bool (progn (send p msg) t))) 0) 'ok))
+
+;; Send msg to p, trying again every 5 ms while its mailbox is full.
+(def- (put-wait m) ((p (pid m)) (msg m)) -> bool (!actors !try)
+  (if (put-p p msg) t (progn (sleep-ms 5) (put-wait p msg))))
+
+;; Run step until it returns true or end-ns has passed, each time in a new actor, so every other actor that is ready gets
+;; the only worker in between.
+(def- (chain !e) ((step (fn () bool !e)) (end-ns i64)) -> sym (!io !actors !e)
+  (if (or (step) (fx>= (sys-time-ns) end-ns)) 'done
+    (progn (spawn (lambda () -> sym (chain step end-ns)) nil) 'next)))
+
+;; The time ms milliseconds from now.
+(def- in-ms ((ms i64)) -> i64 !io
+  (fx+ (sys-time-ns) (fx* ms 1000000)))
+
+;; n rounds of three connections that reach the acceptor together. The first is handed over, and the second finds its
+;; message still in the reaper's mailbox, so the acceptor has to wait. A plain server answers all of them. A round in
+;; which this process was too slow to connect is done again.
+(def- rounds ((label str) (port i64) (wire str) (n i64) (ms i64)) -> bool (!io !actors)
+  (if (fx<= n 0) t
+    (let* ((t0 (sys-time-ns)) (_h (check "the hog runs" (start-hog ms))) (cs (open-conns port wire 3 nil))
+           (in-time (fx< (ms-since t0) ms)) (closed (count-closed label cs 0)))
+      (check (cat label ": a client got no answer") (or (equal wire "no TLS") (fx= closed 0)))
+      (rounds label port wire (if in-time (fx- n 1) n) (if (or in-time (fx> ms 5000)) ms (fx* ms 2))))))
+
+;; The handler of every plain server.
+(def- handler ((_req http/HttpReq)) -> http/HttpHandlerOut
+  (http/acr-http-text 200 "ok"))
+
+;; Stop srv and return the milliseconds it took.
+(def- stop-ms ((srv http/HttpServerHandle)) -> i64 (!io !actors)
+  (let ((t0 (sys-time-ns)))
+    (check "the server stopped" (http/acr-http-stop srv))
+    (ms-since t0)))
+
+;; A running plain server with n acceptors.
+(def- start-http ((n i64)) -> http/HttpServerHandle (!io !actors)
+  (if-some (srv (http/acr-http-start 0 handler (map ':acceptors n ':accept-poll-ms 50))) srv
+    (error "t107_acr_http_handoff FAIL: the HTTP server didn't start")))
+
+;; True when the plain server on port answers.
+(def- answers-p ((port i64)) -> bool !io
+  (if-some
+    (r (http/acr-http-request "127.0.0.1" port "GET" "/" (map) "" 3000))
+    (equal (get r ':body) "ok")
+    nil))
+
+;; True when the HTTPS server on port, whose key is pin, answers.
+(def- https-answers-p ((port i64) (pin str)) -> bool (!io !fs-ro)
+  (if-some (r (http/acr-https-fetch-pinned "127.0.0.1" port "GET" "/" (map) "" pin 3000))
+    (equal (get r ':body) "ok")
+    nil))
+
+;; Eight rounds against a plain server, which then still answers and has closed every socket.
+(def- test-http () -> bool (!io !fs-ro !actors)
+  (let* ((srv (start-http 1)) (port (http/acr-http-port srv)) (_a (check "HTTP: first answer" (answers-p port)))
+         (_s (sleep-ms 50)) (fds (fd-count)))
+    (rounds "HTTP" port (get-req "close") 8 60)
+    (check "HTTP: answers after the rounds" (answers-p port))
+    (check "HTTP: descriptors are left open" (fds-settle fds 200))
+    ;; The stop's first message finds another one in the reaper's mailbox and has to wait for the worker.
+    (sleep-ms 50)
+    (check "the hog runs" (start-hog 100))
+    (send (target (get srv ':reaper)) (list 'junk))
+    (check "HTTP: the stop is slow" (fx< (stop-ms srv) 2000))))
+
+;; Eight rounds against an HTTPS server. The clients send no TLS, so a connection that was handed over ends as well.
+(def- test-https () -> bool (!io !fs-ro !actors)
+  (let* ((cp (tls/acr-tls-self-signed-cert)) (pin (tls/acr-tls-cert-pubkey (car cp)))
+         (srv (http/acr-https-serve-opts 0 handler (car cp) (cdr cp) (map ':accept-poll-ms 50 ':read-timeout-ms 2000))))
+    (if (or (null srv) (null pin)) (check "the HTTPS server didn't start" nil)
+      (let* ((port (http/acr-http-port srv)) (_a (check "HTTPS: first answer" (https-answers-p port pin)))
+             (_s (sleep-ms 100)) (fds (fd-count)))
+        (rounds "HTTPS" port "no TLS" 8 60)
+        (check "HTTPS: answers after the rounds" (https-answers-p port pin))
+        (check "HTTPS: descriptors are left open" (fds-settle fds 200))
+        (check "HTTPS: the stop is slow" (fx< (stop-ms srv) 2000))))))
+
+;; Four acceptors report to the reaper together when they start and when they end. A report that finds its mailbox full
+;; is sent again, so no acceptor fails and the supervisor has nothing to tell.
+(def- test-reports () -> bool (!io !actors)
+  (let ((srv (start-http 4)))
+    (check "reports: the server answers" (answers-p (http/acr-http-port srv)))
+    (check "reports: the stop is slow" (fx< (stop-ms srv) 2000))
+    (check "reports: an acceptor failed" (recv-match (_ nil) ((:after 0) t)))))
+
+;; The reaper tries again to answer a drain request while the mailbox of the asking actor, this one, is full.
+(def- test-full-asker () -> bool (!io !actors)
+  (let* ((srv (start-http 1)) (_a (check "full asker: first answer" (answers-p (http/acr-http-port srv))))
+         (_s (sleep-ms 50)) ((me (pid sym)) (self)))
+    (send me 'junk)
+    (send (target (get srv ':reaper)) (list 'drain 0 me))
+    ;; This actor has a thread of its own, so the reaper runs meanwhile.
+    (spin-until (fx+ (sys-time-ns) 50000000))
+    (check "full asker: the other message is gone" (recv-match ('junk t) ((:after 0) nil)))
+    (check "full asker: no answer" (recv-match ((list 'reaper-drained _) t) ((:after 3000) nil)))
+    (check "full asker: the stop is slow" (fx< (stop-ms srv) 2000))))
+
+;; The reaper tries to answer a full mailbox, that of this actor, for 1 s by the clock, also when each wait of 1 ms takes
+;; 10 ms because other actors keep the only worker. Only then does it take the next message, a socket, which it closes.
+(def- test-slow-waits () -> bool (!io !actors)
+  (let* ((srv (start-http 1)) (_a (check "slow waits: first answer" (answers-p (http/acr-http-port srv))))
+         (_s (sleep-ms 50)) ((me (pid sym)) (self)) (t0 (sys-time-ns)))
+    (send me 'junk)
+    (send (target (get srv ':reaper)) (list 'drain 0 me))
+    (spawn (lambda () -> sym (chain (lambda () -> bool (progn (spin-until (in-ms 10)) nil)) (in-ms 5000))) nil)
+    (check "slow waits: the reaper waits too long"
+      (fx= (count-closed "slow waits" (open-conns (http/acr-http-port srv) (get-req "close") 1 nil) 0) 1))
+    (check "slow waits: the reaper didn't wait" (fx>= (ms-since t0) 900))
+    (check "slow waits: the other message is gone" (recv-match ('junk t) ((:after 0) nil)))
+    (check "slow waits: the stop is slow" (fx< (stop-ms srv) 4000))))
+
+;; A stop that reaches the reaper during a drain isn't lost, although a message ahead of it would fill the mailbox again.
+(def- test-held-stop () -> bool (!io !actors !try)
+  (let* ((srv (start-http 1)) (reaper (target (get srv ':reaper))) ((me (pid sym)) (self)))
+    (put-wait reaper (list 'drain 2 me))
+    (put-wait reaper (list 'junk))
+    (put-wait reaper (list 'stop me))
+    (put-wait reaper (list 'drained 'one))
+    (put-wait reaper (list 'drained 'two))
+    (check "held stop: no answer to the drain" (recv-match ((list 'reaper-drained _) t) ((:after 5000) nil)))
+    (check "held stop: the stop is lost" (recv-match ((list 'reaper-stopped _) t) ((:after 3000) nil)))
+    (check "held stop: the stop is slow" (fx< (stop-ms srv) 2000))))
+
+;; A server that lost its reaper closes what it accepts.
+(def- test-no-reaper () -> bool (!io !actors)
+  (let ((srv (start-http 1)))
+    (sup/exit-actor (target (get srv ':reaper)) 'kill)
+    (sleep-ms 50)
+    (check "no reaper: every connection is closed"
+      (fx= (count-closed "no reaper" (open-conns (http/acr-http-port srv) (get-req "close") 3 nil) 0) 3))
+    (check "no reaper: the stop is slow" (fx< (stop-ms srv) 2000))))
+
+;; ---------------------------------------------------------------------------
+;; ALIEN_ACR_MAX_MBOX=1 with a reaper that is busy for longer than an acceptor waits
+;; ---------------------------------------------------------------------------
+
+;; A list of n times s, then last. All of its strings share one buffer, also in a message.
+(def- big-slot ((s str) (n i64) (last i64)) -> (list (or str i64))
+  (if (fx<= n 0) (list last) (cons s (big-slot s (fx- n 1) last))))
+
+;; Eight connections while the reaper compares two reports of finished acceptors, whose names are equal up to the end of
+;; 1 GiB. It takes no message in that time, so the acceptor must close what it can't hand over. When both have the same
+;; worker, the acceptor waits as well and refuses nothing, so there are up to n tries, each with a new server.
+(def- test-busy-reaper ((n i64)) -> bool (!io !actors)
+  (let* ((srv (start-http 1)) (reaper (target (get srv ':reaper))) (_s (sleep-ms 50)))
+    (send reaper (list 'drained (big-slot (repeat-to "a" 1048576) 1000 1)))
+    (sleep-ms 20)
+    (send reaper (list 'drained (big-slot (repeat-to "a" 1048576) 1000 2)))
+    (let ((closed (count-closed "busy reaper" (open-conns (http/acr-http-port srv) (get-req "close") 8 nil) 0)))
+      (check "busy reaper: the server stops" (http/acr-http-stop srv))
+      (cond ((fx> closed 0) t)
+            ((fx<= n 1) (check "busy reaper: no connection was refused" nil))
+            (t (test-busy-reaper (fx- n 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; The client pool under ALIEN_ACR_MAX_MBOX=1
+;; ---------------------------------------------------------------------------
+
+;; Write the answer body, of four bytes, to the client of req by hand, so that the handler goes on after it has arrived.
+(def- answer-early ((req http/HttpReq) (body str)) -> bool !io
+  (not (null (net/acr-tcp-write-opt (get req ':fd)
+               (cat "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\n" body) 3000))))
+
+;; Answer /full while the pool's only mailbox slot is taken, and keep the worker busy until the client has tried to give
+;; its socket back. After /late the pool gets the worker only when the client no longer waits for its reply. After /lent
+;; an actor fills the mailbox of caller, the client, again and again. /slow takes longer than any wait for the pool.
+(def- pool-handler ((pool (pid http/HttpPoolCmd)) (caller (pid sym)) (req http/HttpReq)) -> http/HttpHandlerOut (!io !actors !try)
+  (let ((path (get req ':path)) (done (map ':streamed t ':keep-alive t ':ok t)))
+    (cond
+      ((equal path "/full")
+       (send (target pool) (list 'junk)) (answer-early req "full") (spin-until (in-ms 150)) done)
+      ((equal path "/late") (answer-early req "late") (spin-until (in-ms 2400)) done)
+      ((equal path "/lent")
+       (answer-early req "lent")
+       (spawn (lambda () -> sym (chain (lambda () -> bool (progn (put-p caller 'late) nil)) (in-ms 200))) nil)
+       done)
+      ((equal path "/slow") (sleep-ms 2600) (http/acr-http-text 200 "slow"))
+      (t (http/acr-http-text 200 "ok")))))
+
+;; The body of the pooled GET of path, or "" without a response.
+(def- pool-get ((pool (pid http/HttpPoolCmd)) (port i64) (path str)) -> str (!io !actors)
+  (pool-ask pool port "GET" path))
+
+;; The body of the pooled request method path, or "" without a response. A failed POST is not sent again.
+(def- pool-ask ((pool (pid http/HttpPoolCmd)) (port i64) (method str) (path str)) -> str (!io !actors)
+  (if-some
+    (r (http/acr-http-pool-request pool "127.0.0.1" port method path (map) "" 5000))
+    (get r ':body)
+    ""))
+
+;; The count named key of pool.
+(def- pool-count ((pool (pid http/HttpPoolCmd)) (key sym)) -> i64 (!io !actors)
+  (get-or (http/acr-http-pool-stats pool) key -1))
+
+;; A server of pool-handler for pool, one of whose clients is caller.
+(def- start-pool-server ((pool (pid http/HttpPoolCmd)) (caller (pid sym))) -> http/HttpServerHandle (!io !actors !try)
+  (if-some (srv (http/acr-http-start 0 (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (pool-handler pool caller req))
+                  (map ':acceptors 1 ':accept-poll-ms 50))) srv
+    (error "t107_acr_http_handoff FAIL: pool: the server didn't start")))
+
+;; Ask pool for its counts while another actor, which the only worker runs before the pool, fills this mailbox. Tell to
+;; whether the reply was refused: the counts are then all 0.
+(def- full-caller ((pool (pid http/HttpPoolCmd)) (to (pid sym))) -> sym (!io !actors)
+  (let (((me (pid sym)) (self)))
+    (spawn (lambda () -> sym (send me 'late)) nil)
+    (send to (if (fx= (get (http/acr-http-pool-stats pool) 'idle) 0) 'refused 'counted))))
+
+;; True once a full caller got no reply. The pool runs first when its own timer has just fired, so there are up to n tries.
+(def- refuse-reply ((pool (pid http/HttpPoolCmd)) (n i64)) -> bool (!io !actors)
+  (let (((me (pid sym)) (self)))
+    (spawn full-caller (list pool me))
+    (cond ((recv-match ('refused t) ('counted nil) ((:after 5000) nil)) t)
+          ((fx<= n 1) nil)
+          (t (refuse-reply pool (fx- n 1))))))
+
+;; Ask pool for path like full-caller, so that the reply that lends out a socket is refused.
+(def- full-asker ((pool (pid http/HttpPoolCmd)) (port i64) (to (pid sym))) -> sym (!io !actors)
+  (let (((me (pid sym)) (self)))
+    (spawn (lambda () -> sym (send me 'late)) nil)
+    (send to (if (equal (pool-get pool port "/") "") 'refused 'served))))
+
+;; True once a request got no reply to its checkout, in up to n tries.
+(def- refuse-checkout ((pool (pid http/HttpPoolCmd)) (port i64) (n i64)) -> bool (!io !actors)
+  (let (((me (pid sym)) (self)))
+    (spawn full-asker (list pool port me))
+    (cond ((recv-match ('refused t) ('served nil) ((:after 5000) nil)) t)
+          ((fx<= n 1) nil)
+          (t (refuse-checkout pool port (fx- n 1))))))
+
+;; A caller with a full mailbox loses only its reply, not the pool. A socket that the pool can't take back, or can't lend
+;; out because of that, is closed, and the response of a request still arrives.
+(def- test-pool () -> bool (!io !fs-ro !actors !try)
+  (let* ((pool (http/acr-http-pool-start 4 60000)) (srv (start-pool-server pool (self))) (port (http/acr-http-port srv))
+         (fds (fd-count)))
+    (check "pool: the response arrives" (equal (pool-get pool port "/full") "full"))
+    (check "pool: the refused socket is closed" (fds-settle fds 200))
+    (check "pool: a socket is kept" (and (equal (pool-get pool port "/") "ok") (fx= (pool-count pool 'idle) 1)))
+    (check "pool: no reply was refused" (refuse-reply pool 5))
+    (check "pool: goes on after a refused reply" (fx= (pool-count pool 'idle) 1))
+    (check "pool: no checkout was refused" (refuse-checkout pool port 5))
+    (check "pool: a socket that wasn't lent out is closed" (and (fx= (pool-count pool 'idle) 0) (fds-settle fds 200)))
+    (check "pool: stopped" (http/acr-http-pool-stop pool))
+    (check "pool: the server stops" (fx< (stop-ms srv) 2000))))
+
+;; Keep the only worker busy for 100 ms and take the only slot in the mailbox of pool meanwhile.
+(def- fill-pool ((pool (pid http/HttpPoolCmd))) -> bool (!io !actors)
+  (check "the hog runs" (start-hog 100))
+  (send (target pool) (list 'junk))
+  t)
+
+;; n requests while an actor takes the pool's mailbox slot as soon as the pool has answered the checkout, and keeps the
+;; worker for 30 ms. The claim then finds the mailbox full, and the caller has to use another socket than the lent one.
+(def- full-claims ((pool (pid http/HttpPoolCmd)) (port i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx<= n 0) t
+    (progn
+      (check "the hog runs" (start-hog 20))
+      (spawn (lambda () -> sym
+               (chain (lambda () -> bool (and (put-p (target pool) (list 'junk)) (spin-until (in-ms 30)))) (in-ms 3000))) nil)
+      (check "full pool: a request without its claim fails" (equal (pool-ask pool port "POST" "/") "ok"))
+      (sleep-ms 40)
+      (full-claims pool port (fx- n 1)))))
+
+;; A request to a pool whose mailbox is full waits for it and doesn't end its caller.
+(def- test-full-pool () -> bool (!io !fs-ro !actors !try)
+  (let* ((pool (http/acr-http-pool-start 4 60000)) (srv (start-pool-server pool (self))) (port (http/acr-http-port srv))
+         (fds (fd-count)))
+    (check "full pool: first answer" (equal (pool-get pool port "/") "ok"))
+    (fill-pool pool)
+    (check "full pool: no counts" (fx= (pool-count pool 'idle) 1))
+    (fill-pool pool)
+    (check "full pool: no answer" (equal (pool-ask pool port "POST" "/") "ok"))
+    (check "full pool: the socket is used again" (fx= (pool-count pool 'hits) 1))
+    (full-claims pool port 8)
+    (fill-pool pool)
+    (check "full pool: stopped" (http/acr-http-pool-stop pool))
+    (check "full pool: descriptors are left open" (fds-settle fds 200))
+    (check "full pool: the server stops" (fx< (stop-ms srv) 2000))))
+
+;; The pool answers a checkin only after its caller, this actor, has stopped waiting. The pool then keeps the socket, so
+;; the caller must not have closed it: the next request, a POST that isn't sent twice, uses it.
+(def- test-late-reply () -> bool (!io !actors !try)
+  (let* ((pool (http/acr-http-pool-start 4 60000)) (srv (start-pool-server pool (self))) (port (http/acr-http-port srv)))
+    (check "late reply: the response arrives" (equal (pool-get pool port "/late") "late"))
+    (recv-match (_ t) ((:after 3000) nil))
+    (check "late reply: the caller closed the pool's socket" (equal (pool-ask pool port "POST" "/") "ok"))
+    (check "late reply: the socket is used again" (fx= (pool-count pool 'hits) 1))
+    (check "late reply: stopped" (http/acr-http-pool-stop pool))
+    (check "late reply: the server stops" (fx< (stop-ms srv) 2000))))
+
+;; Start a server and tell to its port and its pool. Get /lent there, for which this actor's mailbox is full when the pool
+;; answers its checkin. Then tell to that the request is done and stop the server.
+(def- lent-caller ((pool (pid http/HttpPoolCmd)) (to (pid i64))) -> sym (!io !actors !try)
+  (let* ((srv (start-pool-server pool (self))) (port (http/acr-http-port srv)))
+    (send to port)
+    (let ((ok (equal (pool-get pool port "/lent") "lent")))
+      (recv-match ('stop t))
+      (http/acr-http-stop srv)
+      (send to (if ok 1 0))
+      'done)))
+
+;; Two callers never use one socket. The reply to the first one's checkin is refused, and it waits for that for 2 s. A
+;; second caller then sends a POST that takes longer. When the first caller closes its socket, that is not the one of the
+;; second. The pool may run before the first caller's mailbox is full, so there are up to n tries.
+(def- test-lent ((n i64)) -> bool (!io !actors !try)
+  (let* ((pool (http/acr-http-pool-start 4 60000)) ((me (pid i64)) (self)) (first (spawn lent-caller (list pool me)))
+         (port (recv)))
+    (sleep-ms 400)
+    (check "lent socket: the other caller closed it" (equal (pool-ask pool port "POST" "/slow") "slow"))
+    (let ((hits (pool-count pool 'hits)))
+      (put-wait (target first) 'stop)
+      (check "lent socket: the first response arrives" (recv-match (1 t) (0 nil) ((:after 9000) nil)))
+      (check "lent socket: stopped" (http/acr-http-pool-stop pool))
+      (cond ((fx= hits 0) t)
+            ((fx<= n 1) (check "lent socket: no reply was refused" nil))
+            (t (test-lent (fx- n 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; Sockets that nobody serves any more
+;; ---------------------------------------------------------------------------
+
+;; Raise for /crash, tell to about /slow and then take a minute, and answer anything else.
+(def- odd-handler ((to (pid sym)) (req http/HttpReq)) -> http/HttpHandlerOut !actors
+  (cond ((equal (get req ':path) "/crash") (error "crash"))
+        ((equal (get req ':path) "/slow") (send to 'slow) (sleep-ms 60000) (http/acr-http-text 200 "slow"))
+        (t (http/acr-http-text 200 "ok"))))
+
+;; A connected loopback pair (client . accepted).
+(def- sock-pair () -> (pair i64 i64) !io
+  (if-some (lp (net/acr-tcp-listen-opt 0))
+    (let ((c (net/acr-tcp-connect-opt "127.0.0.1" (cdr lp) 3000)) (a (net/acr-tcp-accept-opt (car lp) 3000)))
+      (net/acr-tcp-close (car lp))
+      (if (or (null c) (null a)) (error "t107_acr_http_handoff FAIL: late: no socket pair") (cons c a)))
+    (error "t107_acr_http_handoff FAIL: late: listen")))
+
+;; Send the request req to an HTTPS reaper and right behind it, before the only worker runs the reaper,
+;; an accepted socket in a message of its own. True when the client's connection ends at once, and not
+;; only at the drain's deadline of 3 s.
+(def- (late-closed-p p a) ((reaper p) (req a)) -> bool (!io !actors)
+  (let ((pr (sock-pair)) (t0 (sys-time-ns)))
+    (spawn (lambda () -> bool
+             (progn (send (target reaper) req) (send (target reaper) (list 'accept-fd (cdr pr))) t)) nil)
+    (and (eq (outcome (car pr)) 'closed) (fx< (ms-since t0) 2000))))
+
+;; A reaper that is told to stop while it has no connection still closes a socket that is handed over behind that.
+(def- test-late-idle ((label str) (srv0 (? http/HttpServerHandle))) -> bool (!io !actors)
+  (if-some (srv srv0)
+    (progn
+      (check (cat label ": a late socket without a connection is closed") (late-closed-p (get srv ':reaper) (list 'stop (self))))
+      (check (cat label ": no answer to the stop") (recv-match ((list 'reaper-stopped _) t) ((:after 5000) nil)))
+      (check (cat label ": the stop is slow") (fx< (stop-ms srv) 3000)))
+    (check (cat label ": the server didn't start") nil)))
+
+;; A socket that reaches the HTTPS reaper while it waits for its acceptors, or for a handler that a stop has to kill, is
+;; closed. So is the socket of a handler that raised.
+(def- test-late () -> bool (!io !fs-ro !actors)
+  (let* ((cp (tls/acr-tls-self-signed-cert)) (pin (tls/acr-tls-cert-pubkey (car cp))) ((me (pid sym)) (self))
+         (plain (http/acr-http-start 0 (lambda ((r http/HttpReq)) -> http/HttpHandlerOut (odd-handler me r))
+                  (map ':acceptors 1 ':accept-poll-ms 50)))
+         (srv (http/acr-https-serve-opts 0 (lambda ((r http/HttpReq)) -> http/HttpHandlerOut (odd-handler me r))
+                (car cp) (cdr cp) (map ':accept-poll-ms 50))))
+    (if (or (null srv) (null pin) (null plain)) (check "late: a server didn't start" nil)
+      (let ((reaper (get srv ':reaper)) (port (http/acr-http-port srv)))
+        (check "crash: the socket is closed"
+          (fx= (count-closed "crash" (open-conns (http/acr-http-port plain) "GET /crash HTTP/1.1\r\nHost: a\r\n\r\n" 2 nil) 0) 2))
+        (http/acr-http-stop plain)
+        (spawn (lambda () -> bool
+                 (null (http/acr-https-fetch-pinned "127.0.0.1" port "GET" "/slow" (map) "" pin 60000))) nil)
+        (check "late: the slow handler runs" (recv-match ('slow t) ((:after 20000) nil)))
+        (check "late: a socket in a drain is closed" (late-closed-p reaper (list 'drain 2 me)))
+        (send (target reaper) (list 'drained 'one))
+        (send (target reaper) (list 'drained 'two))
+        (check "late: no answer to the drain" (recv-match ((list 'reaper-drained _) t) ((:after 5000) nil)))
+        (check "late: a socket in a stop is closed" (late-closed-p reaper (list 'stop me)))
+        (check "late: no answer to the stop" (recv-match ((list 'reaper-stopped _) t) ((:after 5000) nil)))
+        (check "late: the stop is slow" (fx< (stop-ms srv) 3000))
+        (test-late-idle "idle HTTP" (http/acr-http-start 0 handler (map ':acceptors 1 ':accept-poll-ms 50)))
+        (test-late-idle "idle HTTPS" (http/acr-https-serve-opts 0 handler (car cp) (cdr cp) (map ':accept-poll-ms 50)))))))
+
+;; Take messages and answer none until the end of the program.
+(def- mute () -> sym !actors
+  (recv-match ('never 'ended)))
+
+;; Stop a server whose supervisor and reaper never answer, and tell to how many milliseconds that took.
+(def- mute-stop ((to (pid i64))) -> i64 (!io !actors)
+  (if-some (lp (net/acr-tcp-listen-opt 0))
+    (send to (stop-ms (map ':lfd (car lp) ':port (cdr lp) ':sup (target (spawn mute nil)) ':reaper (target (spawn mute nil)))))
+    (send to -1)))
+
+;; ---------------------------------------------------------------------------
+;; ALIEN_ACR_MAX_LIVE=64
+;; ---------------------------------------------------------------------------
+
+;; Take up one place among the live actors until told to end.
+(def- idler () -> sym !actors
+  (recv-match ('end 'ended)))
+
+;; Spawn idlers until the runtime refuses one.
+(def- fill-live ((acc (list (pid sym)))) -> (list (pid sym)) (!actors !try)
+  (let ((r (xa-try (lambda () -> (pid sym) (spawn idler nil)))))
+    (if (eq (at r 0) 'ok) (fill-live (cons (at r 1) acc)) acc)))
+
+;; End the idlers ps.
+(def- end-all ((ps (list (pid sym)))) -> bool !actors
+  (if (null ps) t (progn (send (car ps) 'end) (end-all (cdr ps)))))
+
+;; Ask with ask every 20 ms, at most tries times, until the server answers.
+(def- (recovers !e) ((ask (fn () bool !e)) (tries i64)) -> bool (!actors !e)
+  (cond ((ask) t) ((fx<= tries 0) nil) (t (sleep-ms 20) (recovers ask (fx- tries 1)))))
+
+;; Open n connections in groups of ten at the limit. Each must be closed without an answer.
+(def- all-refused ((label str) (port i64) (wire str) (n i64)) -> bool !io
+  (if (fx<= n 0) t
+    (progn
+      (check (cat label ": every new connection is closed")
+        (fx= (count-closed label (open-conns port wire 10 nil) 0) 10))
+      (all-refused label port wire (fx- n 10)))))
+
+;; End the first n of the idlers ps and return the others.
+(def- end-some ((ps (list (pid sym))) (n i64)) -> (list (pid sym)) !actors
+  (if (or (fx<= n 0) (null ps)) ps (progn (send (car ps) 'end) (end-some (cdr ps) (fx- n 1)))))
+
+;; Fill the actor table and see 500 new connections closed. Then let only as many other actors end as one connection
+;; needs, and see the server answer without a pause. meanwhile runs while the table is full.
+(def- (limit-round !e) ((label str) (port i64) (wire str) (needs i64) (ask (fn () bool !e)) (meanwhile (fn () bool !e)))
+    -> bool (!io !actors !try !e)
+  (let ((ps (fill-live nil)))
+    (all-refused label port wire 500)
+    (meanwhile)
+    (let* ((left (end-some ps needs)) (t0 (sys-time-ns)))
+      (check (cat label ": the server doesn't recover") (recovers ask 1000))
+      (check (cat label ": the server paused") (fx< (ms-since t0) 700))
+      (end-all left))))
+
+;; Stop srv and check that this is quick and that its reaper ends as normal.
+(def- stop-clean ((label str) (srv http/HttpServerHandle)) -> bool (!io !actors)
+  (let (((reaper (pid sym)) (target (get srv ':reaper))))
+    (monitor reaper)
+    (check (cat label ": the stop is slow") (fx< (stop-ms srv) 3000))
+    (check (cat label ": the reaper failed")
+      (eq (recv-match ((list 'down p why) :when (equal p reaper) why) ((:after 3000) nil)) 'normal))))
+
+;; At the limit, a stop still waits for the acceptors, one of which may hold a socket: the reaper doesn't answer a drain
+;; request for two acceptors before both have reported. This server has one, and it goes on.
+(def- limit-drain ((srv http/HttpServerHandle)) -> bool !actors
+  (let (((me (pid sym)) (self)))
+    (send (target (get srv ':reaper)) (list 'drain 2 me))
+    (check "limit: a drain doesn't wait"
+      (recv-match ((list 'reaper-drained _) nil) ((:after 300) t)))
+    (send (target (get srv ':reaper)) (list 'drained 'one))
+    (send (target (get srv ':reaper)) (list 'drained 'two))
+    (check "limit: no answer to a drain"
+      (recv-match ((list 'reaper-drained _) t) ((:after 5000) nil)))))
+
+;; At the limit a server closes new connections and answers on the one that was open. Each time an actor has ended it
+;; answers the next client, and at last it stops as usual while the table is full.
+(def- test-live () -> bool (!io !fs-ro !actors !try)
+  (let* ((srv (start-http 1)) (port (http/acr-http-port srv)) (_a (check "limit: first answer" (answers-p port)))
+         (_s (sleep-ms 50)) (fds (fd-count))
+         (open (car (open-conns port (get-req "keep-alive") 1 nil))) (first (net/acr-tcp-read-opt open 4096 3000)))
+    (check "limit: an answer before the limit" (and (not (null first)) (not (equal first ""))))
+    (limit-round "limit" port (get-req "close") 1 (lambda () -> bool (answers-p port))
+      (lambda () -> bool
+        (progn (net/acr-tcp-write-opt open (get-req "close") 3000)
+               (check "limit: the open connection is answered" (eq (outcome open) 'answered)))))
+    (sleep-ms 50)
+    (limit-round "second limit" port (get-req "close") 1 (lambda () -> bool (answers-p port)) (lambda () -> bool t))
+    (check "limit: descriptors are left open" (fds-settle fds 200))
+    (sleep-ms 50)
+    (let ((ps (fill-live nil)))
+      (all-refused "third limit" port (get-req "close") 10)
+      (limit-drain srv)
+      (stop-clean "third limit" srv)
+      (end-all ps))))
+
+;; The same for HTTPS, where a refused client sees the end instead of a handshake. A request takes two actors there, that
+;; of its connection and the one that encrypts streams. With room for only one the connection is closed as well.
+(def- test-live-https () -> bool (!io !fs-ro !actors !try)
+  (let* ((cp (tls/acr-tls-self-signed-cert)) (pin (tls/acr-tls-cert-pubkey (car cp)))
+         (srv (http/acr-https-serve-opts 0 handler (car cp) (cdr cp) (map ':accept-poll-ms 50 ':read-timeout-ms 20000))))
+    (if (or (null srv) (null pin)) (check "HTTPS limit: the server didn't start" nil)
+      (let ((port (http/acr-http-port srv)) (fds (fd-count)))
+        (limit-round "HTTPS limit" port "" 2 (lambda () -> bool (https-answers-p port pin)) (lambda () -> bool t))
+        (check "HTTPS limit: descriptors are left open" (fds-settle fds 200))
+        (sleep-ms 50)
+        (let* ((ps (fill-live nil)) (left (end-some ps 1)) (_s (sleep-ms 50)) (t0 (sys-time-ns)))
+          (check "HTTPS limit: one actor served a request" (not (https-answers-p port pin)))
+          (check "HTTPS limit: a client hangs with one actor" (fx< (ms-since t0) 2000))
+          (end-all left))
+        (check "HTTPS limit: the server answers again" (recovers (lambda () -> bool (https-answers-p port pin)) 1000))
+        (check "HTTPS limit: descriptors are left open after that" (fds-settle fds 200))
+        (stop-clean "HTTPS limit" srv)))))
+
+;; Once told to, send reaper an accepted socket, a stop that to asks for, and another socket. The only worker runs the
+;; reaper after all three are sent. Then stay until told to end, because an end would leave room for the first socket.
+(def- stop-sender ((reaper (pid sym)) (to (pid sym)) (a i64) (b i64)) -> sym !actors
+  (recv-match
+    ('go
+     (send (target reaper) (list 'accept-fd a))
+     (send (target reaper) (list 'stop to))
+     (send (target reaper) (list 'accept-fd b))
+     (idler))))
+
+;; A connection that is refused while a stop is already waiting is closed, and so is one that comes behind the stop. The
+;; stop is carried out and answered, and the reaper ends as normal.
+(def- test-refused-stop ((label str) (srv0 (? http/HttpServerHandle))) -> bool (!io !actors !try)
+  (if-some (srv srv0)
+    (let* (((reaper (pid sym)) (target (get srv ':reaper))) ((me (pid sym)) (self)) (a (sock-pair)) (b (sock-pair))
+           (sender (spawn stop-sender (list reaper me (cdr a) (cdr b)))) (ps (fill-live nil)))
+      (monitor reaper)
+      (send sender 'go)
+      (check (cat label ": the refused socket is closed") (eq (outcome (car a)) 'closed))
+      (check (cat label ": the socket behind the stop is closed") (eq (outcome (car b)) 'closed))
+      (check (cat label ": no answer to the stop") (recv-match ((list 'reaper-stopped _) t) ((:after 3000) nil)))
+      (check (cat label ": the reaper failed")
+        (eq (recv-match ((list 'down p why) :when (equal p reaper) why) ((:after 3000) nil)) 'normal))
+      (check (cat label ": the stop is slow") (fx< (stop-ms srv) 3000))
+      (end-all (cons sender ps))
+      (sleep-ms 50))
+    (check (cat label ": the server didn't start") nil)))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Run this program again as mode with the environment settings env.
+(def- run-child ((mode str) (env (list str))) -> bool (!io !fs-ro !exec !try)
+  (let ((r (sys-exec (append (list "/usr/bin/env") (append env (append (self-exec-prefix (car (sys-argv))) (list "--" mode)))) "")))
+    (check (cat mode ": rc=" (str (car r)) " out=" (nth 1 r) " err=" (nth 2 r))
+      (and (fx= (car r) 0) (fx>= (string-find (nth 1 r) (cat "CHILD-OK " mode) 0) 0)))))
+
+;; Without an argument, run the three children.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((args (cli-args)) (mode (if (null args) "" (car args))))
+    (cond
+      ((equal mode "mbox") (test-http) (test-https) (test-reports) (test-full-asker) (test-slow-waits) (test-held-stop) (test-no-reaper)
+       (test-pool) (test-full-pool) (test-late-reply) (test-lent 5) (print "CHILD-OK mbox") 0)
+      ((equal mode "busy") (test-busy-reaper 12) (print "CHILD-OK busy") 0)
+      ((equal mode "live")
+       (let (((me (pid i64)) (self)))
+         (spawn mute-stop (list me))
+         (test-late) (test-live) (test-live-https)
+         (test-refused-stop "refused stop" (http/acr-http-start 0 handler (map ':acceptors 1 ':accept-poll-ms 50)))
+         (let ((cp (tls/acr-tls-self-signed-cert)))
+           (test-refused-stop "refused stop HTTPS" (http/acr-https-serve-opts 0 handler (car cp) (cdr cp) (map ':accept-poll-ms 50))))
+         (let ((ms (recv-match (n :when (fixnump n) n) ((:after 20000) -1))))
+           (check (cat "a stop without answers took " (str ms) " ms") (and (fx>= ms 9000) (fx< ms 13000)))))
+       (print "CHILD-OK live") 0)
+      ((not (exec-file-p "/usr/bin/env")) (print "[SKIP] t107_acr_http_handoff: /usr/bin/env not found") 0)
+      (t
+       (run-child "mbox" (list "ALIEN_ACR_MAX_MBOX=1" "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_BUDGET=100000000"))
+       (run-child "busy" (list "ALIEN_ACR_MAX_MBOX=1" "ALIEN_ACR_WORKERS=4"))
+       (run-child "live" (list "ALIEN_ACR_MAX_LIVE=64" "ALIEN_ACR_WORKERS=1"))
+       (print (cat "PASS t107_acr_http_handoff: http=8/8 https=8/8 busy_reaper=closed no_reaper=closed stop=retried+timed "
+                   "pool=one_owner late=closed actor_limit=closed+recovered"))
+       0))))

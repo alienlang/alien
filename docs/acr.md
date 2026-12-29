@@ -327,6 +327,9 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 
 - `acr-http-request` skips informational `1xx` responses (such as `103 Early Hints`), lowercases header names, returns single or wire-ordered list `set-cookie` values without comma-splitting, drops caller/handler `Content-Length`/`Transfer-Encoding` (except `Content-Length` on `HEAD`/`304`), and closes on handler `1xx` responses.
 - On keep-alive connections, standalone `GET`/`HEAD` heads `<= 256` B reuse their last parse directly when byte-identical, or derive via `repeat-http-request` ([`lib/acr_tls_mods/acr_http_parse.aln`](../lib/acr_tls_mods/acr_http_parse.aln)) when only one non-framing single-occurrence header value changes (`t_w12b_http_varied_rss`). All other heads take the strict parser.
+- A server closes an accepted HTTP or HTTPS socket at once, without an answer, when it can't hand it over: the reaper's mailbox stays at `ALIEN_ACR_MAX_MBOX` for about 5 ms, or the reaper has ended. At `ALIEN_ACR_MAX_LIVE` it closes the new socket as well and goes on: open connections are still served, and the next client is answered as soon as enough actors have ended. A plain connection needs one actor, and an HTTPS connection with a request needs two. There is no `503`, because the client's unread request would turn the close into a reset that can drop the answer.
+- `acr-http-stop` ends within about 10 s by the clock, also when the server's actors don't answer.
+- A pooled client socket has one owner. It belongs to the caller from its claim until its checkin is queued, and to the pool otherwise. The pool keeps a socket only if its reply reached the caller, and closes it when the caller's mailbox is full. A request that finds the pool's mailbox full waits for up to 2 s; if only the claim or the checkin finds it full, the request uses a new connection or closes its own, and still returns its response.
 
 ## 3. Compiler Preemption Pass and Post-RA CFG Verifier
 
