@@ -40,8 +40,6 @@
   (def- sched-hr ((r Sched)) -> i64 (pa-hr (sched-a r)))
   ;; Allowed months (bits 1..12).
   (def- sched-mon ((r Sched)) -> i64 (pa-mon (sched-a r)))
-  ;; Plain weekdays (bits 0..6, Sunday 0).
-  (def- sched-dow ((r Sched)) -> i64 (pb-dow (sched-b r)))
   ;; RRULE frequency 0 YEARLY .. 6 SECONDLY, -1 for cron.
   (def- sched-freq ((r Sched)) -> i64 (pb-freq (sched-b r)))
   ;; RRULE INTERVAL.
@@ -78,9 +76,9 @@
   ;; Nonzero fixnum whose bits all lie in a mask, given the mask complement bad.
   (defmacro raw-mask1? (x bad)
     `(let ((rn# ,x)) (and (fixnump rn#) (not (fx= rn# 0)) (fx= (fxand rn# ,bad) 0))))
-  ;; Validator for all five raw parts of a Sched, with typed parts so each accessor is one load.
-  (def- sched-parts-ok? ((pa PA) (pb PB) (pc PC) (pd PD) (pe PE)) -> bool
-    (let ((fl (pa-fl pa))) (and (raw-mask? fl -128) (raw-mask1? (pa-sec pa) -1152921504606846976)
+  ;; Validator for all five raw parts of a cron schedule (rr 0) or RRULE (rr 1), typed so each accessor is one load.
+  (def- sched-parts-ok? ((pa PA) (pb PB) (pc PC) (pd PD) (pe PE) (rr i64)) -> bool
+    (let ((fl (pa-fl pa))) (and (raw-mask? fl -128) (fx= (fxand fl 1) rr) (raw-mask1? (pa-sec pa) -1152921504606846976)
                (raw-mask1? (pa-mn pa) -1152921504606846976) (raw-mask1? (pa-hr pa) -16777216)
                (raw-mask1? (pa-mon pa) -8191) (raw-mask? (pa-dom pa) -4294967295) (let ((fr (pb-freq pb)))
                  (and (raw-mask? (pb-rneg pb) -4294967295) (raw-mask? (pb-near pb) -4294967295)
@@ -89,7 +87,7 @@
                         (and (raw-in? iv 1 10000) (raw-in? (pc-dts pc) 0 253402300799)
                              (raw-in? (pc-last pc) -1 253402300799) (raw-in? (pc-anc pc) -1 253402300799)
                              (raw-in? (pc-wkst pc) 0 6) (raw-in? (pc-cnt pc) 0 100000)
-                             (raw-in? nsp 0 12) (raw-in? (pe-unt pe) -1 253402300799) (if (fx= (fxand fl 1) 0)
+                             (raw-in? nsp 0 12) (raw-in? (pe-unt pe) -1 253402300799) (if (fx= rr 0)
                                (and (fx= fr -1) (fx= iv 1) (fx= nsp 0)
                                     (let ((d0 (pd-s0 pd)) (d1 (pd-s1 pd)) (d2 (pd-s2 pd)) (d3 (pd-s3 pd)) (d4 (pd-s4 pd)) (d5 (pd-nyo pd)))
                                       (and (fixnump d5) (fx= d5 0) (fixnump d0) (fixnump d1) (fixnump d2) (fixnump d3) (fixnump d4)
@@ -98,13 +96,13 @@
                                     (raw-mask? (pd-s1 pd) -1152921504606846976) (raw-mask? (pd-s2 pd) -1152921504606846976)
                                     (raw-mask? (pd-s3 pd) -1152921504606846976) (raw-mask? (pd-s4 pd) -1152921504606846976)
                                     (raw-in? (pd-nyo pd) 0 18))))))))))
-  ;; True for a schedule built from five genuine raw parts whose every slot is in range.
-  (def- (sched-ok? a) ((x a)) -> bool
+  ;; True for a schedule of kind rr built from five genuine raw parts whose every slot is in range.
+  (def- (sched-ok? a) ((x a) (rr i64)) -> bool
     (and (sched-p x)
          (let* (((v (vec a)) (cast x))
                 (v1 (vec-ref v 1)) (v2 (vec-ref v 2)) (v3 (vec-ref v 3)) (v4 (vec-ref v 4)) (v5 (vec-ref v 5)))
            (and (pa-p v1) (pb-p v2) (pc-p v3) (pd-p v4) (pe-p v5)
-                (sched-parts-ok? (cast v1) (cast v2) (cast v3) (cast v4) (cast v5))))))
+                (sched-parts-ok? (cast v1) (cast v2) (cast v3) (cast v4) (cast v5) rr)))))
   ;; Public name of a compiled cron expression.
   (type CronExpr Sched)
   ;; Public name of a compiled RFC 5545 recurrence rule anchored at its DTSTART.
@@ -115,8 +113,6 @@
   (def cron-max-year-span () -> i64 400)
   ;; Last supported instant, 9999-12-31T23:59:59Z.
   (def cron-max-time () -> i64 253402300799)
-  ;; Seconds in 400 Gregorian years.
-  (def- span-secs () -> i64 12622780800)
   ;; All 60 low bits set.
   (def- all60 () -> i64 1152921504606846975)
   ;; Offset marking a step result as an exact occurrence; real cursors stay far below 2^59.
@@ -276,10 +272,11 @@
   (def- days-possible? ((r Sched) (pa PA) (pb PB) (r0 i64) (r1 i64) (r2 i64)) -> bool
     (if (and (fx= r0 72057594037927935) (fx= r1 72057594037927935) (fx= r2 72057594037927935)
              (not (fx= (pa-mon pa) 0)) (not (fx= (fxand (pa-dom pa) 536870910) 0)) (not (fx= (pb-dow pb) 0))) t
-      (dp-months r pa pb 0 (pa-mon pa) r0 r1 r2)))
-  ;; Walks year shapes 0..13 (leap flag, then weekday of January 1) over the months still set in mons.
+      (dp-months r pa pb 13 (pa-mon pa) r0 r1 r2)))
+  ;; Walks year shapes 13..0 (leap * 7 + weekday of January 1) over the months still set in mons. Leap years come first,
+  ;; so a February 29 schedule is settled by its first shape.
   (def- dp-months ((r Sched) (pa PA) (pb PB) (shape i64) (mons i64) (r0 i64) (r1 i64) (r2 i64)) -> bool
-    (cond ((fx> shape 13) nil) ((fx= mons 0) (dp-months r pa pb (fx+ shape 1) (pa-mon pa) r0 r1 r2))
+    (cond ((fx< shape 0) nil) ((fx= mons 0) (dp-months r pa pb (fx- shape 1) (pa-mon pa) r0 r1 r2))
           (t (let* ((m (lowbit mons)) (lp (if (fx< shape 7) 0 1)) (j1 (fx- shape (fx* lp 7))))
                (or (and (reachable3? r0 r1 r2 m lp j1) (not (fx= (dmask-p r pa pb lp j1 m) 0)))
                    (dp-months r pa pb shape (fxand mons (fx- mons 1)) r0 r1 r2))))))
@@ -759,36 +756,39 @@
              (let ((a (dec-12 s i cm)) (b (dec-12 s (fx+ cm 1) e)))
                (if (and (fx>= a lo) (fx<= a hi) (fx>= b lo) (fx<= b hi)) (fxor (fxshl 1 a) (fxshl 1 b)) (mask-field s i e lo hi has-names kind 0))))))
         (t (mask-field s i e lo hi has-names kind 0)))))
+  ;; Error for an expression that does not parse.
+  (def- bad-expr ((s str)) -> (res/Result CronExpr str) (res/Err (cat "cron: invalid expression " (clip s))))
   ;; Zero-Acc fast parser for standard 5-field Vixie cron (O(1) " * * ?"/" * * *" suffix + zero days-possible? when dom/mon are '*').
-  (def- parse-5-fast ((s str) (n i64) (strict? bool)) -> (? Sched)
+  ;; Minute, hour and month have no Quartz forms, so a bad one is an error here; nil leaves the day fields to fields.
+  (def- parse-5-fast ((s str) (n i64) (strict? bool)) -> (? (res/Result CronExpr str))
     (let* ((e1 (field-end-n s 0 n)) (mn (parse-5-tok s 0 e1 0))
            (i2 (if (fx< mn 0) n (skip-ws-n s e1 n))) (e2 (field-end-n s i2 n))
            (hr (if (fx< mn 0) -1 (parse-5-tok s i2 e2 1))))
       (cond
-        ((fx< hr 0) nil)
+        ((fx< hr 0) (bad-expr s))
         ((and (fx= (fx+ e2 6) n) (fx= (bytes-u32-at s e2) 706751008) (fx= (byte s (fx+ e2 4)) 32))
          (let* ((c5 (byte s (fx+ e2 5)))
                 (dw (cond ((or (fx= c5 42) (fx= c5 63)) 127)
                           ((and (fx>= c5 48) (fx<= c5 55)) (fxshl 1 (if (fx= c5 55) 0 (fx- c5 48))))
                           (t -1))))
            (if (fx< dw 0) nil
-             (make-sched (make-pa (if strict? 64 0) 1 mn hr 8190 4294967294) (make-pb 0 0 dw 0 0 -1)
-                         (make-pc 1 0 0 0 0 0) (make-pd 0 0 0 0 0 0) (make-pe 0 0)))))
+             (res/Ok (make-sched (make-pa (if strict? 64 0) 1 mn hr 8190 4294967294) (make-pb 0 0 dw 0 0 -1)
+                                 (make-pc 1 0 0 0 0 0) (make-pd 0 0 0 0 0 0) (make-pe 0 0))))))
         (t
          (let* ((i3 (skip-ws-n s e2 n)) (e3 (field-end-n s i3 n)) (dm (parse-5-tok s i3 e3 2))
                 (i4 (if (fx< dm 0) n (skip-ws-n s e3 n))) (e4 (field-end-n s i4 n))
                 (mo (if (fx< dm 0) -1 (parse-5-tok s i4 e4 3)))
                 (i5 (if (fx< mo 0) n (skip-ws-n s e4 n))) (e5 (field-end-n s i5 n))
                 (dw0 (if (or (fx< mo 0) (not (fx= e5 n))) -1 (parse-5-tok s i5 e5 4))))
-           (if (fx< dw0 0) nil
+           (if (fx< dw0 0) (if (and (fx>= dm 0) (fx< mo 0)) (bad-expr s) nil)
              (let* ((c3 (byte s i3)) (c5 (byte s i5))
                     (dw (fxand (fxor dw0 (fxshr dw0 7)) 127))
                     (fl (cond (strict? 64) ((or (fx= c3 42) (fx= c3 63) (fx= c5 42) (fx= c5 63)) 0) (t 4)))
                     (pa (make-pa fl 1 mn hr mo dm)) (pb (make-pb 0 0 dw 0 0 -1))
                     (r (make-sched pa pb (make-pc 1 0 0 0 0 0) (make-pd 0 0 0 0 0 0) (make-pe 0 0))))
-               (if (and (fx= dm 4294967294) (fx= mo 8190)) r
-                 (let ((aw (reach-all-word)))
-                   (if (days-possible? r pa pb aw aw aw) r (sched-with-fl r (fxor fl 16))))))))))))
+               (res/Ok (if (and (fx= dm 4294967294) (fx= mo 8190)) r
+                         (let ((aw (reach-all-word)))
+                           (if (days-possible? r pa pb aw aw aw) r (sched-with-fl r (fxor fl 16)))))))))))))
   ;; Parses fields f..5 (0 second, 1 minute, 2 hour, 3 day-of-month, 4 month, 5 day-of-week) into a reversed Acc list.
   (def- fields ((s str) (i0 i64) (f i64) (out (list Acc))) -> (list Acc)
     (let* ((n (len s)) (i (skip-ws-n s i0 n)) (e (field-end-n s i n)))
@@ -796,12 +796,12 @@
             ((fx= i e) nil)
             ((and (fx= e (fx+ i 1)) (fx= (byte s i) 42))
              (fields s e (fx+ f 1) (cons (make-acc (case f ((0 1) (all60)) (2 16777215) (3 4294967294) (4 8190) (else 127)) 0 0 2 1) out)))
-            (t (let* ((a0 (make-acc 0 0 0 0 1)) (c0 (byte s i)) (star (if (or (fx= c0 42) (fx= c0 63)) 2 0))
+            (t (let* ((c0 (byte s i)) (star (if (or (fx= c0 42) (fx= c0 63)) 2 0))
                       (a (cond ((and (fx= c0 63) (fx= e (fx+ i 1)) (or (fx= f 3) (fx= f 5))) (make-acc (if (fx= f 3) 4294967294 127) 0 0 0 1))
-                               ((fx= f 3) (field s i e 1 31 nil 1 a0))
-                               ((fx= f 5) (field s i e 0 7 t 2 a0))
+                               ((fx= f 3) (field s i e 1 31 nil 1 (make-acc 0 0 0 0 1)))
+                               ((fx= f 5) (field s i e 0 7 t 2 (make-acc 0 0 0 0 1)))
                                (t (let ((m (mask-field s i e (if (fx= f 4) 1 0) (case f (2 23) (4 12) (else 59)) (fx= f 4) 0 0)))
-                                    (if (fx< m 0) (acc-with-ok a0 0) (make-acc m 0 0 0 1)))))))
+                                    (make-acc m 0 0 0 (if (fx< m 0) 0 1)))))))
                  (if (fx= (acc-ok a) 0) nil (fields s e (fx+ f 1) (cons (if (fx= star 0) a (acc-with-z a (fxor (acc-z a) star))) out))))))))
   ;; Builds the schedule from reversed accumulators (day-of-week first), so parsing never reverses or pads the list.
   (def- cron-build ((v (list Acc)) (secs? bool) (strict? bool)) -> Sched
@@ -836,12 +836,12 @@
                (s (if (and (fx= lo 0) (fx= hi n0)) s0 (sub s0 lo hi))) (ns (len s)))
           (if (fx= ns 0) (res/Err "cron: invalid expression (empty)")
             (let ((fast (if (and (not secs?) (not (fx= (byte s 0) 64))) (parse-5-fast s ns strict?) nil)))
-              (if (not (null fast)) (res/Ok fast)
+              (if (not (null fast)) fast
                 (let* ((mac (if (fx= (byte s 0) 64) (macro s) s))
                        (body (if (and secs? (not (equal mac s))) (cat "0 " mac) mac))
                        (fs (if (fx= (len body) 0) nil (fields body 0 (if secs? 0 1) nil))))
                   (cond ((fx= (len mac) 0) (res/Err (cat "cron: unknown macro " (clip s))))
-                        ((null fs) (res/Err (cat "cron: invalid expression " (clip s))))
+                        ((null fs) (bad-expr s))
                         (t (res/Ok (cron-build fs secs? strict?))))))))))))
   ;; Parses a 5-field Vixie expression (minute hour day-of-month month day-of-week) or macro.
   (def (cron-parse a) ((src a)) -> (res/Result CronExpr str) (cron-parse-opts src nil nil))
@@ -850,18 +850,17 @@
 
   ;; === Guards and shared iteration ===
   ;; True for a compiled cron expression.
-  (def (cron-expr? a) ((x a)) -> bool (and (sched-ok? x) (fx= (fxand (sched-fl (cast x)) 1) 0)))
+  (def (cron-expr? a) ((x a)) -> bool (sched-ok? x 0))
   ;; True for a compiled recurrence rule.
-  (def (rrule? a) ((x a)) -> bool (and (sched-ok? x) (fx= (fxand (sched-fl (cast x)) 1) 1)))
+  (def (rrule? a) ((x a)) -> bool (sched-ok? x 1))
   ;; True when the cron expression has a seconds field.
   (def (cron-has-seconds? a) ((x a)) -> bool (and (cron-expr? x) (fx= (fxand (sched-fl (cast x)) 2) 2)))
   ;; True when the expression was parsed with the strict AND option (both day fields must match).
   (def (cron-strict-and? a) ((x a)) -> bool (and (cron-expr? x) (fx= (fxand (sched-fl (cast x)) 64) 64)))
-  ;; Earliest occurrence in [c0, hi] within budget n: (values time steps-left), time -1 for none and -2 out of budget.
+  ;; Earliest RRULE occurrence in [c0, hi] within budget n: (values time steps-left), time -1 for none and -2 out of budget.
   (def- geq ((r Sched) (c0 i64) (hi i64) (n i64)) -> (values i64 i64)
-    (let* ((fl (sched-fl r)) (rr (fx= (fxand fl 1) 1)) (c (if (and rr (fx< c0 (sched-dts r))) (sched-dts r) c0))
-           (lim0 (if rr (sched-last r) (fx+ c (span-secs)))) (lim (if (fx< lim0 hi) lim0 hi)))
-      (cond ((not (fx= (fxand fl 16) 0)) (values -1 n)) ((and rr (fx> (sched-nsp r) 0)) (sp-geq r c lim n)) (t (scan r c lim 1 n)))))
+    (let* ((c (if (fx< c0 (sched-dts r)) (sched-dts r) c0)) (lim (if (fx< (sched-last r) hi) (sched-last r) hi)))
+      (cond ((not (fx= (fxand (sched-fl r) 16) 0)) (values -1 n)) ((fx> (sched-nsp r) 0) (sp-geq r c lim n)) (t (scan r c lim 1 n)))))
   ;; Converts a search result into a Result.
   (def- found ((o i64) (who str)) -> (res/Result i64 str)
     (cond ((fx>= o 0) (res/Ok o)) ((fx= o -1) (res/Err (cat who ": no occurrence in range")))
@@ -877,49 +876,120 @@
   ;; Next occurrence in [c, hi]; right after an occurrence in the same day it continues by time levels (no BYSETPOS).
   (def- next-in ((r Sched) (c i64) (hi i64) (n i64) (same? bool)) -> (values i64 i64)
     (let* ((pa (sched-a r)) (pb (sched-b r)) (pc (sched-c r))
-           (lim (if (and (fx= (fxand (pa-fl pa) 1) 1) (fx< (pc-last pc) hi)) (pc-last pc) hi)) (dst (fx* (div-86400-m c) 86400)))
+           (lim (if (fx< (pc-last pc) hi) (pc-last pc) hi)) (dst (fx* (div-86400-m c) 86400)))
       (cond ((fx> c lim) (values -1 n)) ((fx<= n 0) (values -2 0)) ((and same? (fx= (sched-nsp r) 0) (fx> c dst))
              (bind ((x i64) (c2 i64) (used i64)) (day-next pa pb pc c dst 64 0 n) (let ((n2 (fx- n used))) (cond ((fx= x -2) (values -2 0))
                        ((fx>= x 0) (if (fx> x lim) (values -1 n2) (values x n2))) ((fx> c2 lim) (values -1 n2)) ((fx<= n2 0) (values -2 0))
                        (t (geq r c2 hi n2)))))) (t (geq r c hi n)))))
   ;; Fast fixed-stride collection for unfiltered RRULEs with uniform-gap > 0 (e.g. FREQ=WEEKLY;INTERVAL=2).
-  (def- collect-uniform ((c i64) (lim i64) (gap i64) (cap i64) (strict? bool) (k i64) (acc (list i64)) (who str))
-      -> (res/Result (list i64) str)
-    (cond
-      ((and (not strict?) (fx>= k cap)) (res/Ok (reverse acc)))
-      ((fx> c lim) (res/Ok (reverse acc)))
-      ((fx>= k cap) (res/Err (cat who ": more than 100000 results")))
-      (t (collect-uniform (fx+ c gap) lim gap cap strict? (fx+ k 1) (cons c acc) who))))
+  (def- collect-uniform ((c i64) (lim i64) (gap i64) (cap i64) (strict? bool) (k i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (cond ((or (fx> c lim) (and (not strict?) (fx>= k cap))) (res/Ok (reverse acc)))
+          ((fx>= k cap) (res/Err "rrule: more than 100000 results"))
+          (t (collect-uniform (fx+ c gap) lim gap cap strict? (fx+ k 1) (cons c acc)))))
   ;; Collects occurrences in [c, hi], at most cap (over-cap is an error when strict?). Dispatches BYSETPOS rules to
   ;; period-cached collection and uniform-gap RRULEs to fixed-stride collection.
-  (def- collect ((r Sched) (c i64) (hi i64) (cap i64) (strict? bool) (k i64) (rem i64) (acc (list i64)) (who str)) -> (res/Result (list i64) str)
-    (let* ((pa (sched-a r)) (fl (pa-fl pa)) (rr (fx= (fxand fl 1) 1)))
-      (cond
-        ((not (fx= (fxand fl 16) 0)) (res/Ok nil))
-        ((and rr (fx> (sched-nsp r) 0))
-         (let ((c1 (if (fx< c (sched-dts r)) (sched-dts r) c))
-               (lim (if (fx< (sched-last r) hi) (sched-last r) hi)))
-           (sp-collect r c1 lim cap strict? 0 rem nil who)))
-        (rr
-         (let ((gap (uniform-gap r)))
-           (if (fx> gap 0)
-             (let* ((dts (sched-dts r))
-                    (c0 (if (fx< c dts) dts c))
-                    (lim (if (fx< (sched-last r) hi) (sched-last r) hi))
-                    (rem0 (fxmod (fx- c0 dts) gap))
-                    (first (if (fx= rem0 0) c0 (fx+ c0 (fx- gap rem0)))))
-               (collect-uniform first lim gap cap strict? k acc who))
-             (collect-loop r c hi cap strict? k rem acc who))))
-        (t (collect-loop r c hi cap strict? k rem acc who)))))
+  (def- collect ((r Sched) (c i64) (hi i64) (cap i64) (strict? bool) (k i64) (rem i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (let* ((dts (sched-dts r)) (c0 (if (fx< c dts) dts c)) (lim (if (fx< (sched-last r) hi) (sched-last r) hi)) (gap (uniform-gap r)))
+      (cond ((not (fx= (fxand (sched-fl r) 16) 0)) (res/Ok nil))
+            ((fx> (sched-nsp r) 0) (sp-collect r c0 lim cap strict? 0 rem nil))
+            ((fx> gap 0) (let ((past (fxmod (fx- c0 dts) gap)))
+                           (collect-uniform (if (fx= past 0) c0 (fx+ c0 (fx- gap past))) lim gap cap strict? k acc)))
+            (t (collect-loop r c hi cap strict? k rem acc)))))
   ;; Main non-BYSETPOS collection loop enforcing both per-gap call-budget and cumulative listing budget rem.
-  (def- collect-loop ((r Sched) (c i64) (hi i64) (cap i64) (strict? bool) (k i64) (rem i64) (acc (list i64)) (who str)) -> (res/Result (list i64) str)
+  (def- collect-loop ((r Sched) (c i64) (hi i64) (cap i64) (strict? bool) (k i64) (rem i64) (acc (list i64))) -> (res/Result (list i64) str)
     (if (and (not strict?) (fx>= k cap)) (res/Ok (reverse acc))
       (let ((bn (if (fx< rem (call-budget)) rem (call-budget))))
         (bind ((o i64) (n2 i64)) (if (fx> c hi) (values -1 bn) (next-in r c hi bn (fx> k 0)))
-          (cond ((fx= o -2) (res/Err (cat who ": search budget exhausted")))
+          (cond ((fx= o -2) (res/Err "rrule: search budget exhausted"))
                 ((fx< o 0) (res/Ok (reverse acc)))
-                ((fx>= k cap) (res/Err (cat who ": more than 100000 results")))
-                (t (collect-loop r (fx+ o 1) hi cap strict? (fx+ k 1) (fx- rem (fx- bn n2)) (cons o acc) who)))))))
+                ((fx>= k cap) (res/Err "rrule: more than 100000 results"))
+                (t (collect-loop r (fx+ o 1) hi cap strict? (fx+ k 1) (fx- rem (fx- bn n2)) (cons o acc))))))))
+  ;; === Cron calendar walk ===
+  ;; Conses the matching days of each remaining month of year y (mons), then of later (dir 1) or earlier (dir -1)
+  ;; years, as month-start-day * 2^32 + day-mask words, until need fire times at tn per day are found or months leave
+  ;; day zl. yz is January 1 of y. Returns the words, last month first, and the count still missing (0 or less when found).
+  (def- walk ((r Sched) (pa PA) (pb PB) (y i64) (yz i64) (mons i64) (dir i64) (zl i64) (tn i64) (need i64) (acc (list i64))) -> (values (list i64) i64)
+    (let ((lp (leap y)))
+      (if (fx= mons 0)
+        (let ((y2 (fx+ y dir)))
+          (walk r pa pb y2 (if (fx> dir 0) (fx+ yz (fx+ 365 lp)) (fx- yz (fx+ 365 (leap y2)))) (pa-mon pa) dir zl tn need acc))
+        (let* ((m (ext mons dir)) (ms (fx+ yz (cum lp m))))
+          (if (if (fx> dir 0) (fx> ms zl) (fx< (fx+ ms 30) zl)) (values acc need)
+            (let* ((mask (dmask-w r pa pb lp m (wday ms))) (n (fx- need (fx* tn (pop mask))))
+                   (acc2 (if (fx= mask 0) acc (cons (fx+ (fxshl ms 32) mask) acc))))
+              (if (fx<= n 0) (values acc2 n) (walk r pa pb y yz (fxxor mons (fxshl 1 m)) dir zl tn n acc2))))))))
+  ;; Starts walk in the month of day z, from day z + skip on toward dir. q0 of day z's fire times are already past.
+  (def- walk-from ((r Sched) (pa PA) (pb PB) (z i64) (skip i64) (dir i64) (zl i64) (tn i64) (q0 i64) (need i64)) -> (values (list i64) i64)
+    (let* ((p (cfd z)) (y (fxshr p 9)) (m (fxand (fxshr p 5) 15)) (ms (fx- z (fx- (fxand p 31) 1))) (lp (leap y))
+           (d (fx+ (fxand p 31) skip)) (up (fx> dir 0)) (mon (pa-mon pa))
+           (mask (if (bit? mon m) (fxand (dmask-w r pa pb lp m (wday ms)) (if up (fx- 0 (fxshl 1 d)) (fx- (fxshl 2 d) 1))) 0))
+           (ds (if (fx= mask 0) nil (list (fx+ (fxshl ms 32) mask))))
+           (n (fx- (fx+ need (if (bit? mask d) q0 0)) (fx* tn (pop mask)))))
+      (if (fx<= n 0) (values ds n)
+        (walk r pa pb y (fx- ms (cum lp m)) (fxand mon (if up (fx- 0 (fxshl 2 m)) (fx- (fxshl 1 m) 1))) dir zl tn n ds))))
+  ;; Day number of matching day b of a walk word.
+  (def- word-day ((w i64) (b i64)) -> i64 (fx+ (fxshr w 32) (fx- b 1)))
+  ;; Nearest cron fire time at or beyond c toward lim, or -1. A valid cron schedule never needs a search budget: it
+  ;; fires within 400 years or not at all.
+  (def- cron-seek ((r Sched) (pa PA) (pb PB) (c i64) (lim i64) (dir i64)) -> i64
+    (if (if (fx> dir 0) (fx> c lim) (fx< c lim)) -1
+      (let* ((z (div-86400-m c)) (x (day-time (pa-hr pa) (pa-mn pa) (pa-sec pa) (fx- c (fx* z 86400)) dir)))
+        (bind ((ds (list i64)) (_n i64)) (walk-from r pa pb z (if (fx< x 0) dir 0) dir (div-86400-m lim) 1 0 1)
+          (let ((z2 (if (null ds) -1 (word-day (car ds) (ext (fxand (car ds) 4294967295) dir)))))
+            (cond ((fx< z2 0) -1) ((fx= z2 z) (fx+ (fx* z 86400) x))
+                  (t (fx+ (fx* z2 86400) (fx+ (fx* (ext (pa-hr pa) dir) 3600) (fx+ (fx* (ext (pa-mn pa) dir) 60) (ext (pa-sec pa) dir)))))))))))
+  ;; Bits b of m whose instant base + b * st lies in [lo, hi].
+  (def- clip-bits ((m i64) (st i64) (base i64) (lo i64) (hi i64)) -> i64
+    (let ((m1 (if (fx<= lo base) m
+                (let ((k (fx/ (fx+ (fx- lo base) (fx- st 1)) st))) (if (fx> k 59) 0 (fxand m (fx- 0 (fxshl 1 k))))))))
+      (cond ((fx>= (fx- hi base) (fx* 59 st)) m1) ((fx< hi base) 0)
+            (t (fxand m1 (fx- (fxshl 2 (fx/ (fx- hi base) st)) 1))))))
+  ;; Conses base + b * st for every bit b of m, highest first, so the list ends up ascending without a reverse.
+  (def- emit-bits ((m i64) (st i64) (base i64) (acc (list i64))) -> (list i64)
+    (if (fx= m 0) acc
+      (let ((b (fx- 63 (i64-clz m)))) (emit-bits (fxxor m (fxshl 1 b)) st base (cons (fx+ base (fx* b st)) acc)))))
+  ;; Conses t, t - st, ... down to lo: emit-bits for a full mask, without the bit scans.
+  (def- emit-run ((t0 i64) (st i64) (lo i64) (acc (list i64))) -> (list i64)
+    (if (fx< t0 lo) acc (emit-run (fx- t0 st) st lo (cons t0 acc))))
+  ;; Conses the instants in [lo, hi] of a two-level grid, latest first: units of 60 * st set in om, then of st in im.
+  (def- emit-grid ((om i64) (im i64) (st i64) (base i64) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx= om 0) acc
+      (let* ((b (fx- 63 (i64-clz om))) (tb (fx+ base (fx* b (fx* 60 st)))) (te (fx+ tb (fx* 59 st)))
+             (m (if (and (fx<= lo tb) (fx<= te hi)) im (clip-bits im st tb lo hi))))
+        (emit-grid (fxxor om (fxshl 1 b)) im st base lo hi (if (fx= m (all60)) (emit-run te st tb acc) (emit-bits m st tb acc))))))
+  ;; Conses the fire times in [lo, hi] of hours hr of the day starting at base, for a schedule with several seconds.
+  (def- emit-hours ((hr i64) (pa PA) (base i64) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx= hr 0) acc
+      (let ((b (fx- 63 (i64-clz hr))))
+        (emit-hours (fxxor hr (fxshl 1 b)) pa base lo hi
+          (let ((tb (fx+ base (fx* b 3600)))) (emit-grid (clip-bits (pa-mn pa) 60 tb (fx- lo 59) hi) (pa-sec pa) 1 tb lo hi acc))))))
+  ;; Conses the fire times in [lo, hi] of the days in mask, latest first; day 0 of the month starts at base.
+  (def- emit-days ((mask i64) (pa PA) (base i64) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx= mask 0) acc
+      (let* ((b (fx- 63 (i64-clz mask))) (tb (fx+ base (fx* b 86400))) (hr (clip-bits (pa-hr pa) 3600 tb (fx- lo 3599) hi)))
+        (emit-days (fxxor mask (fxshl 1 b)) pa base lo hi
+          (if (fx= (pop (pa-sec pa)) 1) (emit-grid hr (pa-mn pa) 60 (fx+ tb (lowbit (pa-sec pa))) lo hi acc)
+            (emit-hours hr pa tb lo hi acc))))))
+  ;; Expands the words of walk, last month first; one is the only time of day, or -1 when there are several.
+  (def- emit-months ((ds (list i64)) (pa PA) (one i64) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (null ds) acc
+      (let* ((many (fx< one 0)) (base (fx+ (fx* 86400 (word-day (car ds) 0)) (if many 0 one)))
+             (mask (clip-bits (fxand (car ds) 4294967295) 86400 base (if many (fx- lo 86399) lo) hi)))
+        (emit-months (cdr ds) pa one lo hi (if many (emit-days mask pa base lo hi acc) (emit-bits mask 86400 base acc))))))
+  ;; The first k cron fire times in [lo, hi], where k above cron-max-results turns a k-th one into an error. Days are
+  ;; counted by month mask first, so the k-th time bounds the range before anything is listed.
+  (def- cron-list ((r Sched) (pa PA) (pb PB) (lo i64) (hi i64) (k i64)) -> (res/Result (list i64) str)
+    (cond ((or (fx> lo hi) (fx<= k 0) (not (fx= (fxand (pa-fl pa) 16) 0))) (res/Ok nil))
+          ((fx= k 1) (let ((o (cron-seek r pa pb lo hi 1))) (res/Ok (if (fx< o 0) nil (list o)))))
+          (t (let* ((hr (pa-hr pa)) (mn (pa-mn pa)) (sec (pa-sec pa)) (tn (fx* (pop hr) (fx* (pop mn) (pop sec)))) (z (div-86400-m lo)))
+               (bind ((ds (list i64)) (n i64))
+                     (walk-from r pa pb z 0 1 (div-86400-m hi) tn (trank hr mn sec (fx- lo (fx* z 86400))) k)
+                 (let ((tk (if (or (fx> n 0) (null ds)) (fx+ hi 1)
+                             (let* ((mask (fxand (car ds) 4294967295)) (j (fx+ (fx* (pop mask) tn) (fx- n 1))))
+                               (fx+ (fx* 86400 (word-day (car ds) (nth-bit mask (fx/ j tn)))) (tsel hr mn sec (fxmod j tn)))))))
+                   (if (and (fx<= tk hi) (fx> k (cron-max-results))) (res/Err "cron: more than 100000 results")
+                     (res/Ok (emit-months ds pa (if (fx= tn 1) (tsel hr mn sec 0) -1) lo (if (fx< tk hi) tk hi) nil)))))))))
+
   ;; Validates a timestamp argument (-1 when invalid).
   (def- (tval a) ((t0 a)) -> i64 (int-in t0 0 (cron-max-time)))
   ;; Weekday mask when r is a plain weekly/daily cron (unrestricted months/DOM, no special day forms, any sec mask), else 0.
@@ -930,8 +1000,7 @@
       (pb-dow pb) 0))
   ;; O(1) cron-next/cron-prev for plain weekly/daily cron schedules without cfd/dmask (dir 1 forward, -1 backward).
   (def- weekly-step-one ((pa PA) (dow i64) (c i64) (dir i64)) -> (res/Result i64 str)
-    (if (or (fx< c 0) (fx> c (cron-max-time)))
-      (res/Err "cron: no occurrence in range")
+    (if (or (fx< c 0) (fx> c (cron-max-time))) (res/Err "cron: no occurrence in range")
       (let* ((z (div-86400-m c)) (sod (fx- c (fx* z 86400))) (wd (wday z))
              (hr (pa-hr pa)) (mn (pa-mn pa)) (sec (pa-sec pa))
              (x (if (bit? dow wd) (day-time hr mn sec sod dir) -1)))
@@ -944,68 +1013,39 @@
                        (let* ((prv (seek dow (fx- wd 1) -1))
                               (del (if (fx< prv 0) (fx+ wd (fx- 7 (highbit dow))) (fx- wd prv))))
                          (fx- z del))))
-                 (t1 (fx+ (fx* z2 86400)
-                          (fx+ (fx* (ext hr dir) 3600) (fx+ (fx* (ext mn dir) 60) (ext sec dir))))))
-            (if (or (fx< t1 0) (fx> t1 (cron-max-time)))
-              (res/Err "cron: no occurrence in range")
-              (res/Ok t1)))))))
+                 (t1 (fx+ (fx* z2 86400) (fx+ (fx* (ext hr dir) 3600) (fx+ (fx* (ext mn dir) 60) (ext sec dir))))))
+            (if (or (fx< t1 0) (fx> t1 (cron-max-time))) (res/Err "cron: no occurrence in range") (res/Ok t1)))))))
   ;; True when t is a fire time of the cron expression.
   (def (cron-matches? a b) ((e a) (t0 b)) -> (res/Result bool str)
     (let ((c (tval t0)))
-      (cond ((not (cron-expr? e)) (res/Err "cron: not a CronExpr"))
-            ((fx< c 0) (res/Err "cron: time out of range"))
+      (cond ((not (cron-expr? e)) (res/Err "cron: not a CronExpr")) ((fx< c 0) (res/Err "cron: time out of range"))
+            (t (let* (((r Sched) (cast e)) (pa (sched-a r)) (pb (sched-b r)) (w (plain-weekly-dow pa pb))
+                        (z (div-86400-m c)) (sod (fx- c (fx* z 86400))) (mt (minutes-of-day sod)) (h (hour-of-day mt)))
+                 (res/Ok (and (bit? (pa-sec pa) (fx- sod (fx* mt 60))) (bit? (pa-hr pa) h) (bit? (pa-mn pa) (fx- mt (fx* h 60)))
+                              (if (fx> w 0) (bit? w (wday z))
+                                (let* ((p (cfd z)) (m (fxand (fxshr p 5) 15)) (d (fxand p 31)))
+                                  (and (bit? (pa-mon pa) m) (bit? (ymask-p r pa pb (leap (fxshr p 9)) z m d) d)))))))))))
+  ;; Nearest fire time strictly after (dir 1) or before (dir -1) t.
+  (def- (cron-step a b) ((e a) (t0 b) (dir i64)) -> (res/Result i64 str)
+    (let ((c (tval t0)))
+      (cond ((not (cron-expr? e)) (res/Err "cron: not a CronExpr")) ((fx< c 0) (res/Err "cron: time out of range"))
             (t (let* (((r Sched) (cast e)) (pa (sched-a r)) (pb (sched-b r)) (w (plain-weekly-dow pa pb)))
-                 (if (fx> w 0)
-                   (let* ((z (div-86400-m c)) (sod (fx- c (fx* z 86400))))
-                     (res/Ok (and (bit? w (wday z))
-                                  (let ((mt (minutes-of-day sod)))
-                                    (and (bit? (pa-sec pa) (fx- sod (fx* mt 60)))
-                                         (let ((h (hour-of-day mt)))
-                                           (and (bit? (pa-hr pa) h)
-                                                (bit? (pa-mn pa) (fx- mt (fx* h 60))))))))))
-                   (bind ((c2 i64) (k i64)) (step-p r pa pb (sched-c r) c 1 1 c) (res/Ok (fx= c2 -9)))))))))
+                 (cond ((not (fx= (fxand (pa-fl pa) 16) 0)) (res/Err "cron: schedule never fires"))
+                       ((fx> w 0) (weekly-step-one pa w (fx+ c dir) dir))
+                       (t (found (cron-seek r pa pb (fx+ c dir) (if (fx> dir 0) (cron-max-time) 0) dir) "cron"))))))))
   ;; Earliest fire time strictly after t.
-  (def (cron-next a b) ((e a) (t0 b)) -> (res/Result i64 str)
-    (let ((c (tval t0)))
-      (cond ((not (cron-expr? e)) (res/Err "cron: not a CronExpr"))
-            ((fx< c 0) (res/Err "cron: time out of range"))
-            (t (let* (((r Sched) (cast e)) (pa (sched-a r)))
-                 (if (not (fx= (fxand (pa-fl pa) 16) 0))
-                   (res/Err "cron: schedule never fires")
-                   (let* ((pb (sched-b r)) (w (plain-weekly-dow pa pb)))
-                     (if (fx> w 0)
-                       (weekly-step-one pa w (fx+ c 1) 1)
-                       (bind ((o i64) (n i64)) (geq r (fx+ c 1) (cron-max-time) (call-budget)) (found o "cron"))))))))))
+  (def (cron-next a b) ((e a) (t0 b)) -> (res/Result i64 str) (cron-step e t0 1))
   ;; Latest fire time strictly before t.
-  (def (cron-prev a b) ((e a) (t0 b)) -> (res/Result i64 str)
-    (let ((c (tval t0)))
-      (cond ((not (cron-expr? e)) (res/Err "cron: not a CronExpr"))
-            ((fx< c 0) (res/Err "cron: time out of range"))
-            (t (let* (((r Sched) (cast e)) (pa (sched-a r)))
-                 (if (not (fx= (fxand (pa-fl pa) 16) 0))
-                   (res/Err "cron: schedule never fires")
-                   (let* ((pb (sched-b r)) (w (plain-weekly-dow pa pb)))
-                     (if (fx> w 0)
-                       (weekly-step-one pa w (fx- c 1) -1)
-                       (let ((lo (fx- (fx- c 1) (span-secs))))
-                         (bind ((o i64) (n i64)) (scan r (fx- c 1) (if (fx< lo 0) 0 lo) -1 (call-budget)) (found o "cron")))))))))))
+  (def (cron-prev a b) ((e a) (t0 b)) -> (res/Result i64 str) (cron-step e t0 -1))
   ;; All fire times in [t1, t2] in ascending order, or an error above 100000 results.
   (def (cron-between a b c) ((e a) (t1 b) (t2 c)) -> (res/Result (list i64) str)
     (let ((lo (tval t1)) (hi (tval t2)))
       (cond ((not (cron-expr? e)) (res/Err "cron: not a CronExpr"))
             ((or (fx< lo 0) (fx< hi 0)) (res/Err "cron: time out of range"))
-            ((over-cap? (cast e) lo hi (cron-max-results)) (res/Err "cron: more than 100000 results"))
-            (t (collect (cast e) lo hi (cron-max-results) t 0 (list-budget) nil "cron")))))
+            (t (let (((r Sched) (cast e))) (cron-list r (sched-a r) (sched-b r) lo hi (fx+ (cron-max-results) 1)))))))
   ;; A five-field schedule with unrestricted months/DOM and plain weekdays repeats weekly.
-  ;; Exclude every special-day form and all RRULEs so calendar/budget semantics stay in collect.
-  (def- weekly-mask ((r Sched)) -> i64
-    (let ((pa (sched-a r)) (pb (sched-b r)))
-      (if (and (fx= (fxand (pa-fl pa) -65) 0)
-               (fx= (pa-sec pa) 1)
-               (fx= (pa-mon pa) 8190) (fx= (pa-dom pa) 4294967294)
-               (fx= (fxor (fxor (pb-rneg pb) (pb-near pb)) (fxor (pb-dpos pb) (pb-dnth pb))) 0)
-               (fx> (pa-hr pa) 0) (fx> (pa-mn pa) 0))
-        (pb-dow pb) 0)))
+  ;; Returns the weekday mask of such a schedule when it also fires only at second 0, else 0.
+  (def- weekly-mask ((pa PA) (pb PB)) -> i64 (if (fx= (pa-sec pa) 1) (plain-weekly-dow pa pb) 0))
   ;; Materialize minutes of one hour directly into !i32-vec (typed i32-vec-set + direct i64-ctz, zero generic put!).
   (def- daily-minutes ((m i64) (base i64) (i i64) (v !i32-vec)) -> !i32-vec
     (if (fx= m 0) v
@@ -1022,41 +1062,6 @@
   ;; Next weekday delta in 1..7 strictly after wd (0..6) for non-zero 7-bit mask w (division-free via i64-ctz).
   (def- next-wday-step ((w i64) (wd i64)) -> i64
     (fx+ 1 (i64-ctz (fxshr (fxor w (fxshl w 7)) (fx+ wd 1)))))
-  ;; Emit timestamps for one safe day slice v[i..lim) into reversed list acc (zero multiply, zero per-elem max-time check).
-  (def- weekly-day-list ((v i32-vec) (base i64) (i i64) (lim i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i lim) acc
-      (weekly-day-list v base (fx+ i 1) lim (cons (fx+ base (i32-vec-ref v i)) acc))))
-  ;; Emit timestamps for a boundary day slice near cron-max-time, stopping early on overflow.
-  (def- weekly-day-list-chk ((v i32-vec) (base i64) (i i64) (lim i64) (acc (list i64))) -> (values bool (list i64))
-    (if (fx>= i lim) (values t acc)
-      (let ((c (fx+ base (i32-vec-ref v i))))
-        (if (fx> c (cron-max-time)) (values nil acc)
-          (weekly-day-list-chk v base (fx+ i 1) lim (cons c acc))))))
-  ;; Copy a suffix of matching days' offsets into the reversed result list (hoisted day-base, division-free weekday step).
-  (def- weekly-emit ((v i32-vec) (w i64) (base i64) (wd i64) (i i64) (left i64) (acc (list i64))) -> (list i64)
-    (if (fx<= left 0) (reverse acc)
-      (let* ((vlen (len v)) (avail (fx- vlen i))
-             (cnt (if (fx< avail left) avail left)) (lim (fx+ i cnt))
-             (step (next-wday-step w wd))
-             (nwd (let ((t0 (fx+ wd step))) (if (fx>= t0 7) (fx- t0 7) t0)))
-             (nbase (fx+ base (fx* step 86400))))
-        (if (fx<= base 253402214399)
-          (weekly-emit v w nbase nwd 0 (fx- left cnt) (weekly-day-list v base i lim acc))
-          (bind ((ok bool) (acc1 (list i64))) (weekly-day-list-chk v base i lim acc)
-            (if ok (weekly-emit v w nbase nwd 0 (fx- left cnt) acc1) (reverse acc1)))))))
-  ;; Jump at most a week via the weekday mask and reset the daily index after a jump.
-  (def- weekly-day ((v i32-vec) (w i64) (z i64) (i i64) (left i64) (acc (list i64))) -> (list i64)
-    (let* ((day (wday z)) (next (seek w day 1))
-           (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day)))
-           (wd0 (let ((t0 (fx+ day delta))) (if (fx>= t0 7) (fx- t0 7) t0))))
-      (weekly-emit v w (fx* (fx+ z delta) 86400) wd0 (if (fx= delta 0) i 0) left acc)))
-  ;; These bounded batches have at most seven days between results, no expensive
-  ;; day filters, and cannot exhaust either legacy work budget or a 400-year gap.
-  (def- take-weekly ((r Sched) (w i64) (start i64) (n i64)) -> (list i64)
-    (let* ((pa (sched-a r)) (h (pa-hr pa)) (m (pa-mn pa)) (stride (pop m))
-           (v (daily-hours h m stride 0 (i32-vec-make (fx* (pop h) stride) 0)))
-           (z (fx/ start 86400)) (i (daily-start v (fxmod start 86400) 0 (len v))))
-      (weekly-day v w z i n nil)))
   ;; Write one safe day slice v[i..lim) directly into !i64-vec out starting at idx (6 regs, zero multiply/overflow checks).
   (def- weekly-day-vec ((out !i64-vec) (v i32-vec) (base i64) (i i64) (lim i64) (idx i64)) -> !i64-vec
     (if (fx>= i lim) out
@@ -1228,7 +1233,7 @@
   (def (cron-take-u32-into! a b c) ((e a) (t0 b) (n c) (out !strbuf)) -> !strbuf
     (let ((s (tval t0)) (k (int-in n 0 (cron-max-results))) (start-len (strbuf-len out)))
       (if (or (not (cron-expr? e)) (fx< s 0) (fx> s 4294967295) (fx<= k 0)) out
-        (let* ((r (cast e)) (w (weekly-mask r)))
+        (let* ((r (cast e)) (w (weekly-mask (sched-a r) (sched-b r))))
           (if (fx> w 0)
             (let* ((pa (sched-a r)) (h (pa-hr pa)) (m (pa-mn pa)) (nh (pop h)) (stride (pop m))
                    (st (fx+ s 1)) (z0 (div-86400-m st)) (sod0 (fx- st (fx* z0 86400)))
@@ -1284,7 +1289,7 @@
                               (weekly-emit-pairs-lp! o1 vp (fxor (fxshl w 15) (fxor (fxshl np 3) nwd))
                                                      (fx+ base0 (fx* step 86400)) 0 rem)))))
                        (t (weekly-emit-u32-fast! out v (fxor (fxshl w 16) (fxor (fxshl vlen 3) wd0)) base0 istart k)))))))
-            (match (collect r (fx+ s 1) (cron-max-time) k nil 0 (list-budget) nil "cron")
+            (match (cron-list r (sched-a r) (sched-b r) (fx+ s 1) (cron-max-time) k)
               ((res/Err _) out) ((res/Ok xs) (push-list-u32! out xs start-len))))))))
 
   ;; The first n (0..100000) fire times strictly after t returned as a packed i64-vec (zero list consing).
@@ -1294,10 +1299,10 @@
             ((fx< s 0) (res/Err "cron: time out of range"))
             ((fx< k 0) (res/Err "cron: count must be 0..100000"))
             ((fx= k 0) (res/Ok (i64-vec-make 0 0)))
-            (t (let* ((r (cast e)) (w (if (fx>= k 1) (weekly-mask r) 0)))
+            (t (let* ((r (cast e)) (w (if (fx>= k 1) (weekly-mask (sched-a r) (sched-b r)) 0)))
                  (if (fx> w 0)
                    (res/Ok (take-weekly-vec r w (fx+ s 1) k))
-                   (match (collect r (fx+ s 1) (cron-max-time) k nil 0 (list-budget) nil "cron")
+                   (match (cron-list r (sched-a r) (sched-b r) (fx+ s 1) (cron-max-time) k)
                      ((res/Err err) (res/Err err))
                      ((res/Ok xs) (res/Ok (list-to-i64-vec xs (i64-vec-make (len xs) 0) 0))))))))))
 
@@ -1307,9 +1312,7 @@
       (cond ((not (cron-expr? e)) (res/Err "cron: not a CronExpr"))
             ((fx< s 0) (res/Err "cron: time out of range"))
             ((fx< k 0) (res/Err "cron: count must be 0..100000"))
-            (t (let* ((r (cast e)) (w (if (fx>= k 64) (weekly-mask r) 0)))
-                 (if (fx> w 0) (res/Ok (take-weekly r w (fx+ s 1) k))
-                   (collect r (fx+ s 1) (cron-max-time) k nil 0 (list-budget) nil "cron")))))))
+            (t (let (((r Sched) (cast e))) (cron-list r (sched-a r) (sched-b r) (fx+ s 1) (cron-max-time) k))))))
   ;; Unix seconds of a UTC civil time in years 1970..9999.
   (def (cron-civil-to-unix a b c d e f) ((y a) (mo b) (dd c) (h d) (mi e) (s f)) -> (res/Result i64 str)
     (let* ((yv (int-in y 1970 9999)) (mv (int-in mo 1 12)) (dv (int-in dd 1 31)) (hv (int-in h 0 23))
@@ -1535,20 +1538,20 @@
     (if (or (null xs) (fx<= need 0)) (values acc added)
       (take-into (cdr xs) (fx- need 1) (cons (car xs) acc) (fx+ added 1))))
   ;; Collects BYSETPOS occurrences in [c, lim] evaluating each period once, enforcing per-gap call-budget and total rem.
-  (def- sp-collect ((r Sched) (c i64) (lim i64) (cap i64) (strict? bool) (k i64) (rem i64) (acc (list i64)) (who str))
+  (def- sp-collect ((r Sched) (c i64) (lim i64) (cap i64) (strict? bool) (k i64) (rem i64) (acc (list i64)))
       -> (res/Result (list i64) str)
     (if (and (not strict?) (fx>= k cap)) (res/Ok (reverse acc))
       (let ((bn (if (fx< rem (call-budget)) rem (call-budget))))
         (bind ((xs (list i64)) (pe i64) (n2 i64)) (sp-next-period r c lim bn)
-          (cond ((fx= pe -2) (res/Err (cat who ": search budget exhausted")))
+          (cond ((fx= pe -2) (res/Err "rrule: search budget exhausted"))
                 ((null xs) (res/Ok (reverse acc)))
                 (t (let ((m (len xs)))
-                     (cond ((and strict? (fx> (fx+ k m) cap)) (res/Err (cat who ": more than 100000 results")))
+                     (cond ((and strict? (fx> (fx+ k m) cap)) (res/Err "rrule: more than 100000 results"))
                            ((and (not strict?) (fx>= (fx+ k m) cap))
                             (bind ((acc2 (list i64)) (added i64)) (take-into xs (fx- cap k) acc 0)
                               (res/Ok (reverse acc2))))
                            (t (bind ((acc2 (list i64)) (added i64)) (take-into xs m acc 0)
-                                (sp-collect r (fx+ pe 1) lim cap strict? (fx+ k added) (fx- rem (fx- bn n2)) acc2 who)))))))))))
+                                (sp-collect r (fx+ pe 1) lim cap strict? (fx+ k added) (fx- rem (fx- bn n2)) acc2)))))))))))
   ;; Element k (0-based) of non-empty list xs, or the last element if k >= len.
   (def- nth-or-last ((xs (list i64)) (k i64)) -> i64
     (if (or (fx<= k 0) (null (cdr xs))) (car xs) (nth-or-last (cdr xs) (fx- k 1))))
@@ -1582,26 +1585,32 @@
                  (if (fx>= q 4) (fxor (pd-s4 pd) b) (pd-s4 pd)) (pd-nyo pd)))))
   ;; Marks a parse failure with an error code and the offending offset.
   (def- fail ((r Sched) (code i64) (at i64)) -> Sched (sched-with-anc (sched-with-last (sched-with-fl r 128) code) at))
+  ;; Adds allowed second, minute, hour, month and month-day bits to pa.
+  (def- pa-or ((pa PA) (sec i64) (mn i64) (hr i64) (mon i64) (dom i64)) -> PA
+    (make-pa (pa-fl pa) (fxor (pa-sec pa) sec) (fxor (pa-mn pa) mn) (fxor (pa-hr pa) hr) (fxor (pa-mon pa) mon) (fxor (pa-dom pa) dom)))
+  ;; Adds days counted from the month end, plain weekdays, and ordinal weekdays from the month start and end to pb.
+  (def- pb-or ((pb PB) (rneg i64) (dow i64) (dpos i64) (dnth i64)) -> PB
+    (make-pb (fxor (pb-rneg pb) rneg) (pb-near pb) (fxor (pb-dow pb) dow) (fxor (pb-dpos pb) dpos) (fxor (pb-dnth pb) dnth) (pb-freq pb)))
   ;; Adds one list item s[i..e) of list rule part key.
   (def- add-item ((r Sched) (key i64) (s str) (i i64) (e i64)) -> Sched
     (let* ((v (snum s i e)) (pos? (and (fx>= v 0) (fx< i e) (not (fx= (byte s i) 43)) (not (fx= (byte s i) 45)))))
       (case key
-        (5 (if (and pos? (fx>= v 1) (fx<= v 12)) (let ((pa (sched-a r))) (sched-with-a r (pa-with-mon pa (fxor (pa-mon pa) (bit v))))) (fail r key i)))
-        (6 (cond ((and (fx>= v 1) (fx<= v 31)) (let ((pa (sched-a r))) (sched-with-a r (pa-with-dom pa (fxor (pa-dom pa) (bit v))))))
-                 ((and (fx<= v -1) (fx>= v -31)) (let ((pb (sched-b r))) (sched-with-b r (pb-with-rneg pb (fxor (pb-rneg pb) (bit (fx+ 32 v)))))))
+        (5 (if (and pos? (fx>= v 1) (fx<= v 12)) (sched-with-a r (pa-or (sched-a r) 0 0 0 (bit v) 0)) (fail r key i)))
+        (6 (cond ((and (fx>= v 1) (fx<= v 31)) (sched-with-a r (pa-or (sched-a r) 0 0 0 0 (bit v))))
+                 ((and (fx<= v -1) (fx>= v -31)) (sched-with-b r (pb-or (sched-b r) (bit (fx+ 32 v)) 0 0 0)))
                  (t (fail r key i))))
         (7 (if (fx< (fx- e i) 2)
              (fail r key i)
              (let* ((w (wd-name s (fx- e 2) e)) (n (if (fx= (fx- e 2) i) 0 (snum s i (fx- e 2)))) (k (sched-nyo r)))
                (cond ((fx< w 0) (fail r key i))
-                     ((fx= n 0) (if (fx= (fx- e 2) i) (let ((pb (sched-b r))) (sched-with-b r (pb-with-dow pb (fxor (pb-dow pb) (bit w))))) (fail r key i)))
+                     ((fx= n 0) (if (fx= (fx- e 2) i) (sched-with-b r (pb-or (sched-b r) 0 (bit w) 0 0)) (fail r key i)))
                      ((or (fx> n 53) (fx< n -53)) (fail r key i))
                      ((has-slot? r (fx+ (fx* w 128) (fx+ n 64)) 0 k 0) r)
                      ((fx>= k 18) (fail r key i))
                      (t (let ((r2 (slot-put r k (fx+ (fx* w 128) (fx+ n 64))))) (sched-with-d r2 (pd-with-nyo (sched-d r2) (fx+ k 1)))))))))
-        (8 (if (and pos? (fx<= v 23)) (let ((pa (sched-a r))) (sched-with-a r (pa-with-hr pa (fxor (pa-hr pa) (bit v))))) (fail r key i)))
-        (9 (if (and pos? (fx<= v 59)) (let ((pa (sched-a r))) (sched-with-a r (pa-with-mn pa (fxor (pa-mn pa) (bit v))))) (fail r key i)))
-        (10 (if (and pos? (fx<= v 59)) (let ((pa (sched-a r))) (sched-with-a r (pa-with-sec pa (fxor (pa-sec pa) (bit v))))) (fail r key i)))
+        (8 (if (and pos? (fx<= v 23)) (sched-with-a r (pa-or (sched-a r) 0 0 (bit v) 0 0)) (fail r key i)))
+        (9 (if (and pos? (fx<= v 59)) (sched-with-a r (pa-or (sched-a r) 0 (bit v) 0 0 0)) (fail r key i)))
+        (10 (if (and pos? (fx<= v 59)) (sched-with-a r (pa-or (sched-a r) (bit v) 0 0 0 0)) (fail r key i)))
         (else (let ((k (sched-nsp r)))
                 (cond ((or (fx= v 0) (fx> v 366) (fx< v -366)) (fail r key i))
                       ((has-slot? r (fx+ v 512) 0 k 18) r)
@@ -1695,8 +1704,7 @@
       (let ((pd (sched-d r))) (sched-with-d r (make-pd 0 0 0 (pd-s3 pd) (pd-s4 pd) 0)))
       (let* ((e (slot r i)) (w (fxshr e 7)) (n (fx- (fxand e 127) 64)) (b (bit (fx+ (fx* w 5) (fx- (if (fx< n 0) (fx- 0 n) n) 1)))))
         (cond ((or (fx> n 5) (fx< n -5)) (fail r 29 0))
-              ((fx> n 0) (let ((pb (sched-b r))) (month-ords (sched-with-b r (pb-with-dpos pb (fxor (pb-dpos pb) b))) (fx+ i 1))))
-              (t (let ((pb (sched-b r))) (month-ords (sched-with-b r (pb-with-dnth pb (fxor (pb-dnth pb) b))) (fx+ i 1))))))))
+              (t (month-ords (sched-with-b r (pb-or (sched-b r) 0 0 (if (fx> n 0) b 0) (if (fx> n 0) 0 b))) (fx+ i 1)))))))
   ;; Bits 0, g, 2g, ... below 60.
   (def- stride ((g i64) (i i64) (acc i64)) -> i64 (if (fx> i 59) acc (stride g (fx+ i g) (fxor acc (bit i)))))
   ;; True when an aligned period start (w0 modulo g) of a DAILY or finer rule falls on an allowed time. The walk
@@ -1923,9 +1931,8 @@
   (def- tcount3 ((r Sched)) -> i64 (fx* (pop (sched-hr r)) (fx* (pop (sched-mn r)) (pop (sched-sec r)))))
   ;; True when [lo, hi] provably holds more than cap occurrences (closed form for uniform-gap, or month counting).
   (def- over-cap? ((r Sched) (lo i64) (hi i64) (cap i64)) -> bool
-    (let* ((rr (fx= (fxand (sched-fl r) 1) 1)) (c (if (and rr (fx< lo (sched-dts r))) (sched-dts r) lo))
-           (lim (if (and rr (fx< (sched-last r) hi)) (sched-last r) hi))
-           (gap (if (and rr (fx= (fxand (sched-fl r) 16) 0)) (uniform-gap r) 0)))
+    (let* ((c (if (fx< lo (sched-dts r)) (sched-dts r) lo)) (lim (if (fx< (sched-last r) hi) (sched-last r) hi))
+           (gap (if (fx= (fxand (sched-fl r) 16) 0) (uniform-gap r) 0)))
       (cond ((fx> c lim) nil)
             ((fx> gap 0)
              (let* ((rem (fxmod (fx- c (sched-dts r)) gap))
@@ -1978,9 +1985,9 @@
     (let ((lo (tval t1)) (hi (tval t2)))
       (cond ((not (rrule? x)) (res/Err "rrule: not an RRule")) ((or (fx< lo 0) (fx< hi 0)) (res/Err "rrule: time out of range"))
             ((over-cap? (cast x) lo hi (cron-max-results)) (res/Err "rrule: more than 100000 results"))
-            (t (collect (cast x) lo hi (cron-max-results) t 0 (list-budget) nil "rrule")))))
+            (t (collect (cast x) lo hi (cron-max-results) t 0 (list-budget) nil)))))
   ;; The first n (0..100000) occurrences from DTSTART, honoring COUNT and UNTIL.
   (def (rrule-take a b) ((x a) (n b)) -> (res/Result (list i64) str)
     (let ((k (int-in n 0 (cron-max-results))))
       (cond ((not (rrule? x)) (res/Err "rrule: not an RRule")) ((fx< k 0) (res/Err "rrule: count must be 0..100000"))
-            (t (collect (cast x) (sched-dts (cast x)) (cron-max-time) k nil 0 (list-budget) nil "rrule"))))))
+            (t (collect (cast x) (sched-dts (cast x)) (cron-max-time) k nil 0 (list-budget) nil))))))
