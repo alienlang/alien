@@ -1,10 +1,14 @@
 ;;; Wave 4 spectral verification: FFT parity and round-trip, STFT overlap-add, partitioned reverb, log-mel, Freeverb and the music chain.
 (import audio_rt.nodes_fft :as nfft)
+(import audio_rt.eval :as ev)
+(import audio_rt.ir :as ir)
+(import result :as res)
+(import audio_rt.sched :as sc)
 (import ml.math_pure :as mp)
-(import audio_rt_ref_helpers :only (near-abs))
+(import audio_rt_ref_helpers :only (channel mono near-abs run-block start-ok))
 (import audio_rt.nodes_spectral :as nsp)
 (import audio_rt_test_helpers :only (first-fail))
-(import dsp.sample_helpers :only (finite-p))
+(import dsp.sample_helpers :only (finite-p sample-list))
 (import dsp.spectral_fft :only (t-fft-all-sizes))
 (import dsp.spectral_logmel :only (t-logmel))
 (import dsp.spectral_reverb :only (t-w4-conv-reverb t-freeverb-and-w10a))
@@ -54,7 +58,128 @@
        (room-rate-ok 0.0 48000.0) (room-rate-ok -1.0 48000.0)
        (room-rate-ok (f64/ 0.0 0.0) 48000.0) (room-rate-ok (f64/ 1.0 0.0) 48000.0)))
 
+;; The compact FFT table includes both quadrant endpoints in order.
+(def- qcos-ok ((xs (list ev/Val)) (k i64) (q i64)) -> bool
+  (cond
+    ((fx> k q) (null xs))
+    ((null xs) nil)
+    (t (match (car xs)
+         ((ev/VF x)
+          (and (if (fx= k q) (f64= x 0.0)
+                 (near-abs x (mp/cos (f64/ (f64* 1.5707963267948966 (f64 k)) (f64 q))) 6.0e-8))
+               (qcos-ok (cdr xs) (fx+ k 1) q)))
+         (_ nil)))))
+
+;; Reconstruct both the radix-4 and radix-2/radix-4 tables from the compact quarter wave.
+(def- t-compact-unpack ((n i64) (first-q i64)) -> bool
+  (let* ((qcos (nfft/fft-qcos-values n))
+         (body (nfft/emit-unpack-fft-qcos "probe" n))
+         (st (ir/make-step "unpack" (ir/SKBlock 1) 0 0 body))
+         (regs (append (nfft/fft-compact-const-regions "probe" n)
+                       (nfft/fft-compact-state-regions "probe" n "unpack")))
+         (k (ir/make-kernel "spectral_unpack_probe" 0 0 0 (list 48000) 4 4 4 nil 1048576 regs (list st)))
+         (sl (ev/slab-put (ev/slab-of k) "probe_qcos" (apply vec qcos))))
+    (match (ev/eval-step k st sl (ev/make-prims nil nil (map)))
+      ((res/Err _) nil)
+      ((res/Ok r)
+       (let ((sl (ev/run-slab r)))
+         (if-some (perm (ev/slab-get sl "probe_perm"))
+           (if-some (tw (ev/slab-get sl "probe_tw"))
+             (and (compact-perm-ok perm n first-q 0)
+                  (compact-twiddles-ok tw n first-q 0))
+             nil)
+           nil))))))
+
+;; Each input digit becomes the most significant remaining digit in the reversed index.
+(def- reverse-radix4 ((i i64) (n i64)) -> i64
+  (if (fx= n 1) 0
+    (let ((q (fx/ n 4)))
+      (fx+ (fx* (fxmod i 4) q) (reverse-radix4 (fx/ i 4) q)))))
+
+;; At 128 points the low input bit selects the output half.
+(def- compact-perm-ok ((v (vec ev/Val)) (n i64) (first-q i64) (i i64)) -> bool
+  (if (fx= i n) (fx= (len v) n)
+    (let ((want (if (fx= first-q 4) (reverse-radix4 i n)
+                   (fx+ (fx* (fxmod i 2) (fx/ n 2)) (reverse-radix4 (fx/ i 2) (fx/ n 2))))))
+      (match (at v i)
+        ((ev/VI x) (and (= x want) (compact-perm-ok v n first-q (fx+ i 1))))
+        (_ nil)))))
+
+;; A radix-4 stage of size 4*q uses the first three multiples of its complex unit roots.
+(def- compact-twiddles-ok ((v (vec ev/Val)) (n i64) (q i64) (off i64)) -> bool
+  (if (fx> (fx* 4 q) n) (fx= off (len v))
+    (and (compact-pair-ok v q off 0) (compact-pair-ok v q (fx+ off (fx* 2 q)) 1)
+         (compact-pair-ok v q (fx+ off (fx* 4 q)) 2)
+         (compact-twiddles-ok v n (fx* 4 q) (fx+ off (fx* 6 q))))))
+
+;; Cosine then sine for harmonic h+1, sampled at every lane in a quarter of the stage.
+(def- compact-pair-ok ((v (vec ev/Val)) (q i64) (off i64) (h i64)) -> bool
+  (compact-pair-lanes-ok v q off (f64/ (f64* 1.5707963267948966 (f64 (fx+ h 1))) (f64 q)) 0))
+
+;; Preserve the signs and the order of both components in the unpacked table.
+(def- compact-pair-lanes-ok ((v (vec ev/Val)) (q i64) (off i64) (step f64) (j i64)) -> bool
+  (or (fx= j q)
+      (let ((theta (f64* step (f64 j))))
+        (and (twiddle-near (at v (fx+ off j)) (mp/cos theta))
+             (twiddle-near (at v (fx+ (fx+ off q) j)) (mp/sin theta))
+             (compact-pair-lanes-ok v q off step (fx+ j 1))))))
+
+;; A twiddle slot must be a float before comparing its value.
+(def- twiddle-near ((v ev/Val) (want f64)) -> bool
+  (match v ((ev/VF x) (near-abs x want 1.0e-7)) (_ nil)))
+
+;; Two stereo IR partitions with impulses at distinct offsets and signed amplitudes.
+(def- t-ir-table-layout () -> bool
+  (let* ((l (f64-vec-set (f64-vec-set (f64-vec-make 193 0.0) 64 0.5) 192 -0.25))
+         (r (f64-vec-set (f64-vec-set (f64-vec-make 193 0.0) 0 -0.125) 129 0.75))
+         (ts (nsp/w4-conv-ir-tables l r 2)))
+    (and (fx= (len ts) 4)
+         (ir-bins-ok (nth 0 ts) (nth 1 ts) (nth 2 ts) (nth 3 ts) 0))))
+
+;; A tap at time d gives a * exp(-2*pi*i*k*d/256). Each group stores four bins per partition.
+(def- ir-bins-ok ((lr (list f64)) (li (list f64)) (rr (list f64)) (ri (list f64)) (i i64)) -> bool
+  (cond
+    ((fx= i 264) (and (null lr) (null li) (null rr) (null ri)))
+    ((or (null lr) (null li) (null rr) (null ri)) nil)
+    (t (let* ((k (fx+ (fx* 4 (fx/ i 8)) (fxmod i 4)))
+              (p1 (fx>= (fxmod i 8) 4))
+              (a (if p1 -0.25 0.5))
+              (b (if p1 0.75 -0.125))
+              (th (f64* 1.5707963267948966 (f64 k)))
+              (rh (if p1 (f64/ th 64.0) 0.0)))
+         (and (near-abs (car lr) (if (fx<= k 128) (f64* a (mp/cos th)) 0.0) 1.0e-7)
+              (near-abs (car li) (if (and (fx> k 0) (fx< k 128)) (f64* (f64- 0.0 a) (mp/sin th)) 0.0) 1.0e-7)
+              (near-abs (car rr) (if (fx<= k 128) (f64* b (mp/cos rh)) 0.0) 1.0e-7)
+              (near-abs (car ri) (if (and (fx> k 0) (fx< k 128)) (f64* (f64- 0.0 b) (mp/sin rh)) 0.0) 1.0e-7)
+              (ir-bins-ok (cdr lr) (cdr li) (cdr rr) (cdr ri) (fx+ i 1)))))))
+
+;; Three mel triangles peak at bins 5, 6, and 7 with a 25 Hz half-width.
+(def- t-logmel-isolated-bins ((fused bool)) -> bool
+  (let* ((p (nsp/logmel-program 64 64 3 1600 100.0 200.0 fused))
+         (xs (sample-list 0 64 (lambda ((i i64)) -> f64
+                                 (case i (0 9.0) (16 1.25) (48 -0.75) (else 0.0)))))
+         (z (sample-list 0 64 (lambda ((_ i64)) -> f64 0.0)))
+         (a (run-block p (start-ok p 1600) (list xs) 64))
+         (b (mono p (sc/schedout-state a) z 64))
+         (c (mono p (sc/schedout-state b) z 64))
+         (bands (channel b 0)))
+    ;; Hann halves the two taps; opposite signs give amplitude 1 on odd bins, 1/4 on even bins.
+    (and (fx= (sc/schedout-status b) 0) (fx= (sc/schedout-status c) 0)
+         (near-abs (nth 0 bands) (mp/log 0.04) 5.0e-6)
+         (near-abs (nth 1 bands) (mp/log 0.0025) 5.0e-6)
+         (near-abs (nth 2 bands) (mp/log 0.04) 5.0e-6)
+         (f64= (nth 3 bands) 0.0) (f64= (nth 63 bands) 0.0)
+         (near-abs (car (channel c 0)) (mp/log 1.0e-10) 5.0e-6))))
+
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-fft-all-sizes) (t-stft-ola) (t-w4-conv-reverb) (t-logmel) (t-freeverb-and-w10a)
-                    (t-spectral-hostile-bounds) (t-stft-stream-bits) (t-room-ir)) 1))
+  (cond
+    ((not (and (qcos-ok (nfft/fft-qcos-values 64) 0 16) (qcos-ok (nfft/fft-qcos-values 128) 0 32)))
+     (error "[FAIL] spectral compact quarter-wave cosine"))
+    ((not (and (t-compact-unpack 64 4) (t-compact-unpack 128 8)))
+     (error "[FAIL] spectral unpacked FFT permutation and twiddles"))
+    ((not (t-ir-table-layout)) (error "[FAIL] spectral stereo IR table layout"))
+    ((not (and (t-logmel-isolated-bins t) (t-logmel-isolated-bins nil)))
+     (error "[FAIL] spectral isolated log-mel bins"))
+    (t (first-fail (list (t-fft-all-sizes) (t-stft-ola) (t-w4-conv-reverb) (t-logmel) (t-freeverb-and-w10a)
+                    (t-spectral-hostile-bounds) (t-stft-stream-bits) (t-room-ir)) 1))))
