@@ -467,8 +467,9 @@
 
 (def- kill-all ((pids (list str))) -> bool (!exec !try) (if (null pids) t (progn (xa-try (lambda () (sys-exec (list "/bin/kill" "-9" (car pids)) ""))) (kill-all (cdr pids)))))
 ;; What happens just before a message is passed on: processes are killed; another coordinator runs its first n steps of move id (last:
-;; after the answer, and then the port is gone); a late page puts one more row under the open move id; or this one message goes to another port.
-(data Act (DoKill (pids (list str))) (DoTwin (src i64) (dst i64) (id i64) (n i64) (last bool)) (DoLatePage (dst i64)) (DoDivert (port i64)))
+;; after the answer, and then the port is gone); a late page puts one more row under the open move id; another one makes the whole move and then moves the
+;; interval on to far; or this one message goes to another port.
+(data Act (DoKill (pids (list str))) (DoTwin (src i64) (dst i64) (id i64) (n i64) (last bool)) (DoTwinOn (src i64) (dst i64) (far i64) (id i64)) (DoLatePage (dst i64)) (DoDivert (port i64)))
 ;; act at the message op (a confirmation, rows -1, is not a MIG_COMMIT) after skip others of it; op 0: it has happened. mute: confirmations get lost.
 (struct Scene (op i64) (skip i64) (act Act) (mute bool))
 (def- acting ((dst i64) (x Scene)) -> i64 (!io !actors !exec !try)
@@ -484,7 +485,7 @@
   (let ((q (rpc/alnr-read-frame c 60000)))
     (if (or (null q) (and (scene-mute x) (confirms? q))) x
       (let* ((at-op (and (fx> (scene-op x) 0) (fx= (byte q 8) (scene-op x)) (not (confirms? q)))) (hit (and at-op (fx= (scene-skip x) 0)))
-             (to (if hit (match (scene-act x) ((DoKill ps) (progn (kill-all ps) -1)) ((DoTwin a b id n last) (progn (if last t (steps a b id n -1)) -1)) ((DoDivert p) p)
+             (to (if hit (match (scene-act x) ((DoKill ps) (progn (kill-all ps) -1)) ((DoTwin a b id n last) (progn (if last t (steps a b id n -1)) -1)) ((DoTwinOn a b f id) (progn (steps a b id 7 -1) (steps b f (fx+ id 1) 7 -1) -1)) ((DoDivert p) p)
                               ((DoLatePage p) (progn (extra-row p (dn/dan-rd-i61 q 13)) -1))) -1))
              (r (if (fx>= to 0) (ask-frame to q) (progn (net/acr-tcp-write-opt d q 5000) (rpc/alnr-read-frame d 30000)))) (y (cond (hit (scene-with-op x 0)) (at-op (scene-with-skip x (fx- (scene-skip x) 1))) (t x))))
         (if (null r) y
@@ -590,7 +591,7 @@
 (def- late-twin-case ((cl da/DanCluster) (id i64) (n i64) (gone bool)) -> bool (!io !actors !exec !try)
   (let* ((src (port-of cl 0 0)) (dst (port-of cl 1 0)) (ps (list src dst)) (e (late-twin src dst id n gone)) (g (get-at src (K))) (r (report ps)) (want (cond ((fx= n 0) "undone, but the destination could not be told") (gone "in doubt: ") (t "ok -1"))))
     (and (check (cat "the first coordinator is at step " (str n) (if gone ", and the destination is gone: " ": ") e " " (str r))
-           (and (starts e want) (or (not gone) (and (fx>= (string-find e "reserve failed: 25" 0) 0) (fx>= (string-find e "; run dist-alnr-move-recover" 0) 0))) (fx= g (cond ((fx= n 0) 0) ((and gone (fx= n 5)) 7) (t 6))) (says r nil) (fx= (at r 0) (if (and gone (fx< 0 n) (fx< n 7)) 1 0)) (fx= (at r 1) 0)
+           (and (if (or gone (fx= n 0)) (starts e want) (equal e want)) (or (not gone) (and (fx>= (string-find e "reserve failed: 25" 0) 0) (fx>= (string-find e "; run dist-alnr-move-recover" 0) 0))) (fx= g (cond ((fx= n 0) 0) ((and gone (fx= n 5)) 7) (t 6))) (says r nil) (fx= (at r 0) (if (and gone (fx< 0 n) (fx< n 7)) 1 0)) (fx= (at r 1) 0)
                 (fx= (get-at src (K)) (if (fx= n 0) 0 6)) (fx= (val ps (K)) 10)))
          (or (fx= n 0) (equal (split ps 1 0) "ok") (error "the interval does not go back")))))
 ;; The same, but the first coordinator has another id. Its commit is none of the second move, which is undone; the error says who has the interval.
@@ -598,11 +599,22 @@
   (let* ((src (port-of cl 0 0)) (dst (port-of cl 1 0)) (ps (list src dst)) (e (move-as (list src (acting dst (make-scene 52 0 (DoTwin src dst id n nil) nil))) 0 1)) (g (get-at src (K))) (r (report ps)))
     (and (check (cat "the first coordinator has another id and is at step " (str n) ": " e " " (str r)) (and (equal e want) (fx= g get1) (says r nil) (fx= (at r 0) fin) (fx= (at r 1) 0) (fx= (get-at src (K)) 6) (fx= (val ps (K)) 10)))
          (or (equal (split ps 1 0) "ok") (error "the interval does not go back")))))
+;; The destination has a commit of this very move, but an earlier one: the interval went back under another id since. The reservation gets the
+;; refusal (1), no answer (255), or another refusal (4): each time the move takes a new id and really moves. on: instead another coordinator
+;; makes the move and moves the interval on to a third shard while the reservation is under way: no Ok, and nothing is moved.
+(def- old-commit ((cl da/DanCluster) (id i64) (st i64) (on bool)) -> bool (!io !actors !exec !try)
+  (let* ((src (port-of cl 0 0)) (dst (port-of cl 1 0)) (far (port-of cl 2 0)) (ps (list src dst far)) (_s (if on t (and (steps src dst id 7 -1) (steps dst src (fx+ id 1) 7 -1))))
+         (via (if on (acting dst (make-scene 52 0 (DoTwinOn src dst far id) nil)) (proxied dst ps (make-trick 52 t (cond ((fx= st 1) -2) ((fx= st 255) -1) (t st)) nil nil)))) (s (da/dist-alnr-session (list (aliased src id) (aliased via id) far) nil 89)) (r (da/dist-alnr-move s 0 1 (MID) (dbt/DB-I61-MAX))) (_ (da/dist-alnr-close (car r)))
+         (e (match (cdr r) ((res/Ok p) (cat "ok " (str (car p)))) ((res/Err x) x))) (g (get-at dst (K))) (x (report ps)))
+    (and (check (cat (if on "the interval went on to a third shard: " (cat "an earlier commit, the reservation answers " (str st) ": ")) e " " (str x))
+           (and (equal e (if on "reserve failed: 1, and the destination has a commit of this very move, but does not show the interval now" "ok 1")) (fx= g (if on 6 0)) (fx= (get-at src (K)) 6) (says x nil) (fx= (val ps (K)) 10)))
+         (or (equal (split ps (if on 2 1) 0) "ok") (error "the interval does not go back")))))
 (def- late-twin-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
-  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/lt") 1 1 1 0 nil 1048575))) (_a (put! (da/dancluster-seeds cl) (K) 10)))
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/lt") 1 2 1 0 nil 1048575))) (_a (put! (da/dancluster-seeds cl) (K) 10)))
     (and (late-twin-case cl 741 5 nil) (late-twin-case cl 742 6 nil) (late-twin-case cl 743 7 nil) (late-twin-case cl 744 5 t) (late-twin-case cl 745 6 t) (late-twin-case cl 746 0 t)
          (other-id cl 747 5 "reserve failed: 3, another move is open there and has brought the interval to the destination" 7 1) (other-id cl 748 6 "reserve failed: 3, another move is open there and has brought the interval to the destination" 6 1) (other-id cl 749 7 "reserve failed: 2, another move has brought the interval to the destination" 6 0)
-         (check "late-twin cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 2)))))
+         (old-commit cl 750 1 nil) (old-commit cl 760 255 nil) (old-commit cl 770 4 nil) (old-commit cl 790 8 nil) (old-commit cl 780 1 t)
+         (check "late-twin cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 3)))))
 ;; Port of a proxy to the source src. When the first page is asked for, the first coordinator of move id freezes, ships the delta, commits,
 ;; and a client writes 78 at the destination; then the source gets the question.
 (def- overtaken ((src i64) (dst i64) (id i64)) -> i64 (!io !actors)
@@ -654,7 +666,7 @@
          (a (must-proc (da/dist-alnr-proc cl 0 0))) (b (must-proc (da/dist-alnr-proc cl 1 0))) (c1 (car (da/dist-alnr-kill9 cl 1 0)))
          (_x (old-freeze (cat dir "/g1r0") (MID) (dbt/DB-I61-MAX))) (c2 (must (da/dist-alnr-restart c1 b)))
          (_1 (check "an old reservation is reported and cleared by the first move that it stops"
-               (and (is3 (recover ps) 0 0 1) (equal (split ps 0 1) "reserve failed: 3, another move is open there") (equal (split ps 0 1) "ok") (equal (split ps 1 0) "ok") (fx= (val ps (K)) 10))))
+               (and (is3 (recover ps) 0 0 1) (equal (split ps 0 1) "reserve failed: 3") (equal (split ps 0 1) "ok") (equal (split ps 1 0) "ok") (fx= (val ps (K)) 10))))
          (c3 (car (da/dist-alnr-kill9 c2 0 0))) (_y (old-freeze (cat dir "/g0r0") (MID) (dbt/DB-I61-MAX))) (c4 (must (da/dist-alnr-restart c3 a)))
          (_2 (check "an old freeze at a source is reported and never lifted by guess"
                (and (is3 (recover ps) 0 0 1) (starts (split ps 0 1) "page export failed: 3") (fx= (st-of src 55 (job 990 (MID) (dbt/DB-I61-MAX) 1 0)) 0) (fx= (get-at src (K)) 7) (fx= (role-at src) 3)))))

@@ -1128,13 +1128,16 @@ mk \"$2\" 1")
           ((fx= end 5) "undone, but the destination still has a record of it") ((fx= end 6) "finished, but the destination still has a record of it") (t "in doubt")))
   ;; True when a side refused the move because its id was used before.
   (def- id-used-p ((why str)) -> bool (or (equal why "reserve failed: 1") (equal why "freeze failed: 1")))
-  ;; Error text of a move that failed with why and settled as end. there: the destination has the interval although this move is
-  ;; undone. Another move, under another id, brought it there.
-  (def- move-why ((why str) (end i64) (there bool)) -> str
-    (if (fx= end 0)
-      (cat why (cond ((equal why "reserve failed: 3") (if there ", another move is open there and has brought the interval to the destination" ", another move is open there"))
-                 (there ", another move has brought the interval to the destination") ((id-used-p why) ", another move has used its id") (t "")))
-      (cat (end-text end) ": " why "; run dist-alnr-move-recover")))
+  ;; Error text of a move that failed with why and settled as end; more is what else to say when it is undone.
+  (def- move-why ((why str) (end i64) (more str)) -> str
+    (if (fx= end 0) (cat why more) (cat (end-text end) ": " why "; run dist-alnr-move-recover")))
+  ;; What else the caller should hear about the undone move x: another move, under another id, is open at the destination now, or has
+  ;; brought the interval there.
+  (def- undone-more ((s DanSess) (x mv/MoveJob) (why str) (used bool)) -> (pair DanSess str) !io
+    (let* ((d (route-gid (dansess-routes s) (mv/movejob-dst x))) (there (has-all? d x)) (c (if (or (null d) (not (equal why "reserve failed: 3"))) (cons s "") (call-port s (danroute-port d) 73 ""))) (r (cdr c))
+           (open (and (fx= (len r) 34) (fx= (byte r 0) 0) (fx> (byte r 1) 0))))
+      (cons (car c) (cond (open (if there ", another move is open there and has brought the interval to the destination" ", another move is open there")) (there ", another move has brought the interval to the destination")
+                          (used ", another move has used its id") (t "")))))
 
   ;; Cursor-paginated online move of the edge interval [lo, hi] of group src into group dst (empty or adjacent) with
   ;; pages of at most limit bytes: (rows, KV sum, pages, bytes shipped). Writers keep writing to the source during
@@ -1151,23 +1154,27 @@ mk \"$2\" 1")
         ((null (move-ranges rs rd lo hi)) (cons s2 (res/Err "interval is not a movable edge")))
         (t (move-with s2 rs rd (mv/make-movejob 0 src dst lo hi) limit 3)))))
 
-  ;; True when group src has the interval of x and group dst doesn't, by what their primaries say.
-  (def- still-at-source? ((s DanSess) (x mv/MoveJob)) -> bool
-    (let ((a (route-gid (dansess-routes s) (mv/movejob-src x))) (b (route-gid (dansess-routes s) (mv/movejob-dst x)))) (and (has-all? a x) (not (has-all? b x)))))
+  ;; True when the group of route r has the whole interval of x, by what its primary says.
   (def- has-all? ((r (? DanRoute)) (x mv/MoveJob)) -> bool (and (not (null r)) (fx<= (danroute-lo r) (mv/movejob-lo x)) (fx<= (mv/movejob-hi x) (danroute-hi r))))
+  ;; What a confirmed commit of x says about today, by the routes: 1 it stands, 0 it is from an earlier move of the same name whose
+  ;; interval is back at the source, so another id is needed, 7 the interval is elsewhere or nobody shows it. When the reservation was
+  ;; accepted there was no commit before, so it is about today. After any other answer, or none, the destination has to show the interval.
+  (def- commit-today ((s DanSess) (x mv/MoveJob) (why str)) -> i64
+    (cond ((not (string-eq-at why 0 "reserve failed: ")) 1) ((has-all? (route-gid (dansess-routes s) (mv/movejob-dst x)) x) 1) ((has-all? (route-gid (dansess-routes s) (mv/movejob-src x)) x) 0) (t 7)))
 
   ;; Run job x0 under a new id. A side refuses an id that an earlier move has used (1); then what was begun is undone and another
-  ;; id is tried. The earlier one can even have been this very move, and the interval went back since: then the source has it, and
-  ;; its commit says nothing about today. Ok means that this very move has committed, and that the destination confirmed it.
+  ;; id is tried. The same when the commit that the destination confirms is from an earlier move of this very name. Ok means that this
+  ;; very move has committed, that the destination confirmed it, and that the source has dropped the interval.
   (def- move-with ((s DanSess) (rs DanRoute) (rd DanRoute) (x0 mv/MoveJob) (limit i64) (tries i64)) -> (pair DanSess (res/Result (tuple i64 i64 i64 i64) str)) (!io !actors)
     (let* ((n (next-txid s)) (now (net/acr-monotonic-ns)) (x (mv/movejob-with-id x0 (mv/move-new-id (cat (str (cdr n)) ":" (str now)) now))) (m (move-run (car n) rs rd x limit)))
       (match (cdr m)
         ((MoveDone v) (cons (dist-alnr-refresh (car m)) (res/Ok v)))
         ((MoveFailed why k v)
-         (let* ((e (settle (car m) x k 40)) (s2 (dist-alnr-refresh (car e))) (used (id-used-p why)) (done (or (fx= (cdr e) 1) (fx= (cdr e) 6))) (end (if (and used done (still-at-source? s2 x)) 0 (cdr e))))
-           (cond ((or (fx= end 1) (fx= end 6)) (cons s2 (res/Ok v)))
+         (let* ((e (settle (car m) x k 40)) (s2 (dist-alnr-refresh (car e))) (today (if (or (fx= (cdr e) 1) (fx= (cdr e) 6)) (commit-today s2 x why) 1)) (end (if (fx= today 0) 0 (cdr e))) (used (or (id-used-p why) (fx= today 0))))
+           (cond ((fx= today 7) (cons s2 (res/Err (cat why ", and the destination has a commit of this very move, but does not show the interval now"))))
+                 ((or (fx= end 1) (fx= end 6)) (cons s2 (res/Ok v)))
                  ((and (fx= end 0) (fx> tries 0) used) (move-with s2 rs rd x0 limit (fx- tries 1)))
-                 (t (cons s2 (res/Err (move-why why end (has-all? (route-gid (dansess-routes s2) (mv/movejob-dst x)) x)))))))))))
+                 (t (let ((u (if (fx= end 0) (undone-more s2 x why used) (cons s2 "")))) (cons (car u) (res/Err (move-why why end (cdr u))))))))))))
 
   ;; What a recovery hears from the groups. jobs: the open moves, each once, newest first; a freeze without a record has id 0. heard: ports
   ;; of the primaries that answered with a majority. good: their groups. named: the ports of the replicas of these groups. why: what a
