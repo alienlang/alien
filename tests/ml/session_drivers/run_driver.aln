@@ -1,0 +1,102 @@
+;;; Builds and runs one of the Alien drivers in this directory, which call static functions of the C runtime. No C is written
+;;; for them: the compiler makes each function under test visible under a second name, w50_NAME, and the bindings come from the
+;;; debug information (cuda_leaves/w50_pure_drivers/c_bindings.aln).
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/runtime_leaves --lib-dir tests/ml/w31_pure_drivers
+;;;          run_driver.aln DIR DRIVER LAST-LINE CC SAN-CC DAEMON [FLAG-OR-OBJECT...]
+;;; DIR is a scratch directory. The driver runs natively, under Memcheck, and with ASan and UBSan unless SAN-CC is "", and must
+;;; end with LAST-LINE each time. Unless DAEMON is "", the same runtime object is also linked to that program, as the daemon.
+;;; The output is one line for each run: "native", "sanitized", and "memcheck" or "no valgrind".
+
+(import sh :as sh)
+(import str :as s)
+(import dwarf_reader :as d)
+(import c_macros :as m)
+(import ml.cabi_harness :as ch)
+(import cuda_leaves.w50_pure_drivers.c_bindings :as b)
+(import cuda_leaves.w50_pure_drivers.driver_build :as db)
+(import driver_table :as table)
+
+;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+(def- must-run! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; True on macOS, whose linker and assembler have other names for things.
+(def- darwin? () -> bool !exec (s/contains (db/target!) "darwin"))
+
+;; The compiler flags among xs when flags is true, or else its objects and libraries.
+(def- pick ((xs (list str)) (flags bool)) -> (list str)
+  (cond ((null xs) nil)
+        ((equal flags (or (s/starts-with (car xs) "-D") (s/starts-with (car xs) "-I"))) (cons (car xs) (pick (cdr xs) flags)))
+        (t (pick (cdr xs) flags))))
+
+;; Flags of the sanitizer build.
+(def- sanitizers () -> (list str) '("-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"))
+
+;; Command that compiles the C input of a driver, up to its last step. Every warning is an error.
+(def- c-command ((cc str) (driver str) (flags (list str)) (step (list str)) (out str)) -> (list str)
+  (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "-Dmain=rt_daemon_main" "-gdwarf-4"
+                "-fno-eliminate-unused-debug-types")
+          flags step (table/c-input driver) (list "-o" out)))
+
+;; Text that gives each symbol its second, global name: in assembly, or in LLVM IR for Clang.
+(def- second-names ((names (list str)) (clang bool) (us str)) -> str
+  (if (null names) ""
+    (let ((nm (car names)))
+      (cat (if clang (cat "@w50_" nm " = alias i8, ptr @" nm "\n")
+             (cat "\t.globl " us "w50_" nm "\n\t.set " us "w50_" nm ", " us nm "\n"))
+           (second-names (cdr names) clang us)))))
+
+;; Compiles the C input to the object base.o. The second names go in between compiling and optimizing with Clang, and
+;; between compiling and assembling with GCC, so either compiler knows that code elsewhere can call these functions.
+(def- session-object! ((cc str) (driver str) (flags (list str)) (san (list str)) (base str)) -> str (!fs !fs-ro !exec)
+  (let* ((clang (s/contains (must-run! "compiler version" (list cc "--version")) "clang")) (opt (cons "-O1" san))
+         (keep (if clang
+                 (append (ch/clang-emit-all-decls-flags (list cc) nil)
+                         (list "-fkeep-static-consts" "-Xclang" "-disable-llvm-passes" "-emit-llvm"))
+                 (list "-fkeep-static-functions" "-fkeep-inline-functions")))
+         (mid (cat base (if clang ".ll" ".s"))) (obj (cat base ".o")))
+    (must-run! (cat "compile the C input of " driver) (c-command cc driver (append flags keep opt) (list "-S") mid))
+    (append-file mid (second-names (append (table/functions driver) (table/data driver)) clang (if (darwin?) "_" "")))
+    (must-run! (cat "assemble the C input of " driver)
+      (append (list cc) (if clang (append opt (list "-x" "ir")) nil) (list "-c" mid "-o" obj)))
+    (sh/rm-rf mid)
+    obj))
+
+;; Writes module w50_c, the bindings of a driver, for the object obj and its leaves. The reader needs final offsets, so an ELF
+;; object is linked first; that program never runs. A Mach-O object has them already.
+(def- write-bindings! ((dir str) (driver str) (cc str) (flags (list str)) (obj str) (leaves (list str))) -> nil (!fs !fs-ro !exec !try)
+  (let ((image (if (darwin?) obj (cat obj ".linked"))) (macros (sh/path-join dir "c_macros.h")))
+    (if (darwin?) nil
+      (must-run! "link for debug information"
+        (append (list cc obj) leaves (list "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" image))))
+    (must-run! "list the macros" (c-command cc driver flags (list "-E" "-dM") macros))
+    (write-file (sh/path-join dir "w50_c.aln")
+      (b/runtime-source (d/dwarf-new (d/load-image image)) (m/read-macros (s/split-lines (read-file macros)) (map)) (db/target!)
+                        (table/structs driver) (table/constants driver) (table/functions driver)))
+    nil))
+
+;; Links the runtime object to the daemon itself, whose main has another name in it.
+(def- link-daemon! ((cc str) (obj str) (leaves (list str)) (exe str)) -> str !exec
+  (must-run! "link the daemon"
+    (append (list cc obj) leaves
+            (list (if (darwin?) "-Wl,-alias,_rt_daemon_main,_main" "-Wl,--defsym=main=rt_daemon_main")
+                  "-o" exe "-pthread" "-ldl" "-lm"))))
+
+;; Builds everything, then runs the driver in each way.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv))) (dir (nth 0 av)) (driver (nth 1 av)) (want (nth 2 av)) (cc (nth 3 av)) (san-cc (nth 4 av))
+         (daemon (nth 5 av)) (rest (cddr (cddr (cddr av)))) (flags (pick rest t)) (leaves (pick rest nil))
+         (src (cat "tests/ml/session_drivers/" driver ".aln"))
+         (obj (session-object! cc driver flags nil (sh/path-join dir "c_input"))))
+    (write-bindings! dir driver cc flags obj leaves)
+    (if (equal daemon "") nil (link-daemon! cc obj leaves daemon))
+    (let ((exe (car (db/build-driver! dir (list cc) src nil leaves (list (list "native" obj))))))
+      (db/run-driver! exe want)
+      (print "native")
+      (print (if (db/memcheck-driver! dir exe want) "memcheck" "no valgrind")))
+    (if (equal san-cc "") nil
+      (let ((san-obj (session-object! san-cc driver flags (sanitizers) (sh/path-join dir "c_input_san"))))
+        (db/run-driver! (car (db/build-driver! dir (cons san-cc (sanitizers)) src nil leaves (list (list "sanitized" san-obj)))) want)
+        (print "sanitized")))
+    0))

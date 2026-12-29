@@ -1,0 +1,142 @@
+;;; Buffers that cuBLASLt keeps for each stream (ext/ml/rt_cublaslt.h), in the unmodified runtime against a fake allocator.
+;;; gpu/m12_bh10_cuda_plan_cublaslt_test.aln builds and runs this, with ASan and UBSan where it can, and pins the checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import session_kit :as r)
+(import w50_c :as rt)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; ---- Fake driver ----
+
+;; Device blocks in use.
+(def- live () -> int !ffi (k/tally 0))
+;; Top byte of every device address of this round, in place.
+(def- tag () -> int !ffi (u64-and (r/dev 0) 18374686479671623680))
+
+;; Each device block is a host block, so ASan and Memcheck see one that the runtime loses or frees twice. Its address has the
+;; tag of the round.
+(def- on-alloc ((out int) (n int)) -> i64 !ffi
+  (let ((p (c-malloc (if (= n 0) 1 n))))
+    (if (= p 0) 2
+      (progn
+        (k/hook-chk! "host blocks have no tag" (= (u64-shr p 56) 0))
+        (ffi-write-u64 out 0 (u64-or p (tag)))
+        (k/tally! 0 (+ (live) 1))
+        0))))
+(def- on-free ((p int)) -> i64 !ffi
+  (if (= p 0) nil
+    (progn
+      (k/hook-chk! "tag of a freed block" (= (u64-and p 18374686479671623680) (tag)))
+      (c-free (u64-and p 72057594037927935))
+      (k/tally! 0 (- (live) 1))))
+  0)
+(def- on-sync ((_s int)) -> i64 0)
+;; The transform that session! sets.
+(def- transform () -> int !ffi (r/dev 16))
+(def- on-transform-destroy ((d int)) -> i64 !ffi (progn (k/hook-chk! "destroyed transform" (= d (transform))) 0))
+
+;; A session with cuBLASLt, which the runtime frees itself.
+(def- session! () -> int !ffi
+  (let ((lt (c/hooks! (c/fill! (k/given (c/size "struct RtCublasLt")) "struct RtCublasLt" "transpose" (transform)) "struct RtCublasLt"
+                      "transform_destroy" on-transform-destroy)))
+    (c/hooks! (c/new "RtState" "is_cuda" 1 "cu.loaded" 1 "cublaslt" lt) "RtState" "cu.cuMemAlloc_v2" on-alloc "cu.cuMemFree_v2" on-free
+              "cu.cuStreamSynchronize" on-sync)))
+
+;; ---- Calls ----
+
+(def- use-stream! ((st int) (s i64)) -> i64 !ffi (progn (c/put! st "RtState.cu.stream" (r/dev s)) 0))
+(def- free-stream! ((st int) (s i64)) -> i64 !ffi (progn (rt/rt_cublaslt_on_stream_free st (r/dev s)) 0))
+
+;; Result of f, which gets a message block of 256 bytes. A result of 0 must come with a message that has part in it.
+(def- with-message ((part str) (f (fn (int) int !ffi))) -> int !ffi
+  (k/scope
+    (let* ((msg (k/dirty 256 (r/filler))) (v (f msg)))
+      (if (= v 0)
+        (k/chk! "message of a refusal" (and (not (equal part "")) (fx>= (string-find (r/text "message" msg 256) part 0) 0)))
+        nil)
+      v)))
+;; Buffers of the current stream, or 0 with part in the message.
+(def- buffers ((st int) (part str)) -> int !ffi (with-message part (lambda ((msg int)) -> int (rt/rt_lt_stream_bufs st msg 256))))
+;; Whether these buffers have room for a transpose of 4,096 bytes, or part in the message.
+(def- transpose? ((st int) (bufs int) (part str)) -> bool !ffi
+  (= (with-message part (lambda ((msg int)) -> int (if (rt/rt_lt_prepare_transpose st bufs 4096 msg 256) 1 0))) 1))
+
+;; Whether so many streams have buffers, and so many buffers are retired and device blocks in use.
+(def- counts? ((st int) (streams i64) (retired i64) (blocks i64)) -> bool !ffi
+  (let ((lt (c/get st "RtState.cublaslt")))
+    (and (fx= (c/get lt "struct RtCublasLt.n_bufs") streams) (fx= (c/get lt "struct RtCublasLt.n_retired") retired) (= (live) blocks))))
+
+;; Makes graph 1 live with this id.
+(def- live-graph! ((st int) (id i64)) -> i64 !ffi
+  (c/fill! (c/at st "RtState.cgraphs" 1) "RtCudaGraph" "in_use" 1 "id" id)
+  (c/put! st "RtState.live_cgraph_count" 1)
+  0)
+
+;; ---- Phases ----
+
+;; 1. Every one of 25 streams with the same address gives its workspace and its scratch buffer back.
+(def- check-recycled ((st int)) -> bool !ffi
+  (k/times (_i 0 25)
+    (use-stream! st 4096)
+    (let ((bufs (buffers st "")))
+      (k/chk! "phase 1 buffers" (not (= bufs 0)))
+      (k/chk! "phase 1 transpose" (transpose? st bufs ""))
+      (k/chk! "phase 1 has two blocks" (= (live) 2))
+      (free-stream! st 4096)
+      (k/chk! "phase 1 is clean" (counts? st 0 0 0)))))
+
+;; 2. 25 streams in turn never fill the table of 20.
+(def- check-distinct ((st int)) -> bool !ffi
+  (k/times (i 0 25)
+    (let ((s (fx+ 8192 (fx* 16 i))))
+      (use-stream! st s)
+      (k/chk! "phase 2 buffers" (not (= (buffers st "") 0)))
+      (free-stream! st s)))
+  (k/chk! "phase 2 is clean" (counts? st 0 0 0)))
+
+;; 3. A live graph keeps the buffers of a freed stream, and a new stream at its address gets others. Returns those.
+(def- check-retired ((st int)) -> int !ffi
+  (use-stream! st 4096)
+  (let* ((old (buffers st "")) (workspace (progn (k/chk! "phase 3 buffers" (not (= old 0))) (c/get old "RtLtStreamBufs.workspace"))))
+    (live-graph! st 0)
+    (free-stream! st 4096)
+    (k/chk! "phase 3 retires" (counts? st 0 1 1))
+    (let ((new (buffers st "")))
+      (k/chk! "phase 3 new buffers" (and (not (= new 0)) (not (= (c/get new "RtLtStreamBufs.workspace") workspace)) (= (live) 2)))
+      new)))
+
+;; 4. A capture refuses a stream without buffers and a larger scratch buffer, and allocates and frees nothing.
+(def- check-capture ((st int) (warm int)) -> bool !ffi
+  (c/put! st "RtState.cu.is_capturing" 1)
+  (use-stream! st 12288)
+  (k/chk! "phase 4 refuses a cold stream" (= (buffers st "no workspace on this stream") 0))
+  (use-stream! st 4096)
+  (k/chk! "phase 4 accepts a warm stream" (= (buffers st "") warm))
+  (k/chk! "phase 4 refuses a transpose" (not (transpose? st warm "scratch is cold on this stream")))
+  (k/chk! "phase 4 changes nothing" (counts? st 1 1 2))
+  (c/put! st "RtState.cu.is_capturing" 0)
+  t)
+
+;; 5. The end of the last graph frees what it kept, and shutdown the rest.
+(def- check-shutdown ((st int)) -> bool !ffi
+  (live-graph! st 1)
+  (k/chk! "phase 5 discards the graph" (rt/rt_cgraph_discard st 1))
+  (k/chk! "phase 5 frees retired buffers" (counts? st 1 0 1))
+  (rt/rt_cublaslt_shutdown st)
+  (k/chk! "phase 5 is clean" (and (= (c/get st "RtState.cublaslt") 0) (= (live) 0))))
+
+;; All phases on one session in each round.
+(def main () -> i64 (!io !ffi)
+  (r/rounds!
+    (lambda () -> any
+      (k/tally! 0 0)
+      (let ((st (session!)))
+        (check-recycled st)
+        (check-distinct st)
+        (check-capture st (check-retired st))
+        (check-shutdown st))))
+  (print (cat "LT_STREAM_BUFFERS_OK checks=" (str (k/checks))))
+  0)
