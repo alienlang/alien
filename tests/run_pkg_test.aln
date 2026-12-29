@@ -1113,6 +1113,12 @@
       (alone-queue-modes repo-dir alien label file extra marker modes dir tally)
       (run-modes-call repo-dir alien label file extra "main" nil marker modes tally))))
 
+;; Runs a test that counts the work of a library with tests/stdlib/growth/wasm_count.aln, which needs the compiler that the
+;; suites test. The count is of an -O2 Wasm build whatever the mode, so the mode that builds fastest is enough.
+(def run-growth (repo-dir alien label file marker tally) (!io !fs-ro !exec !try)
+  (run-modes-call repo-dir alien label file (list "--lib-dir" "tests/stdlib/growth" "--strict-types" "--caps" "fs,exec,try") "main"
+                  (list "--args" (format-sexp (list alien))) marker (list 'o1) tally))
+
 ;; Runs file's main in -O1 modes with extra (shared binaries, as run-modes does) and in -O2 modes from one
 ;; -O2 --bin build carrying extra plus opt-flags. The CLI forbids --fail-on-opt-fallback with --run, so the -O2
 ;; build runs without --run and both -O2 runs execute the binary with --call. --fast runs only the -O2 pair,
@@ -7337,7 +7343,7 @@
     (sec "csv_checked" '((rat run-checked-codec "csv_checked" "tests/stdlib/checked/csv_checked_test.aln" "CSV_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section xml_checked: XML 1.0 well-formedness, limits, encoder and data.xml parity on x86-64, AArch64, and Wasm32 compact.
     (sec "xml_checked" '((rat run-checked-codec "xml_checked" "tests/stdlib/checked/xml_checked_test.aln" "XML_CHECKED_OK ALL_TESTS_PASSED")
-      (ra run-modes "xml_checked 256 long colliding attribute names" "tests/stdlib/checked/xml_checked_scale_test.aln" ("--strict-types" "--caps" "io") "XML_CHECKED_SCALE_OK" (o2))))
+      (ra run-growth "xml_checked long colliding attribute names" "tests/stdlib/checked/xml_checked_scale_test.aln" "XML_CHECKED_SCALE_OK")))
     ;; Section flatbuffers_checked: FlatBuffers wire conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "flatbuffers_checked" '((rat run-checked-codec "flatbuffers_checked" "tests/stdlib/checked/flatbuffers_checked_test.aln" "FLATBUFFERS_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section graphql_checked: GraphQL checked lexer, DoS-bounded validator, and canonical string emitter conformance.

@@ -1,0 +1,73 @@
+;;; tests/stdlib/growth/wasm_count.aln -- Counts the work of a pure library call, for tests of how its cost grows
+;;; The count is the fuel that the interpreter in lib/binary_mods/wasm.aln spends on the library, compiled to Wasm at -O2:
+;;; about one per instruction, but copying or filling memory costs only one per 64 bytes, and growing it one whatever the size.
+;;; It is the same in every run and on every machine, unlike a time. It doesn't see a slowdown that only the native code has.
+;;;
+;;; A cost function takes i64 arguments. The last one is `run`: with 0 the function only builds its input, and with 1 it
+;;; also makes the call to measure and returns a value that proves the result. Run the tests from the repository root.
+(module wasm_count
+  (import result :as res)
+  (import sh :as sh)
+  (import wasm :as w)
+  (export load! count)
+
+  ;; Compile the cost functions fns, pairs of a name and a number of arguments, of the module mod in dir with the compiler
+  ;; alien, and start the Wasm program. The compiler refuses an output path behind a link, as the temporary directory of macOS
+  ;; is, so it gets the real one.
+  (def load! ((alien str) (dir str) (mod str) (fns (list (pair str i64)))) -> w/WasmInstance (!fs !fs-ro !exec !try)
+    (sh/with-temp-dir "wasm-count"
+      (lambda ((dir0 str)) -> w/WasmInstance
+        (let* ((tmp (or (sh/realpath dir0) (error (cat "no real path for " dir0))))
+               (src (sh/path-join tmp "cost.aln")) (bin (sh/path-join tmp "cost.wasm")) (_w (write-file src (program mod fns)))
+               (r (sh/exec-cmd (list alien "--strict-types" "--caps" "none" "--target" "wasm32-unknown-unknown" "-O2" "--file" src
+                                     "--out-obj" bin "--lib-dir" "lib" "--lib-dir" dir) "")))
+          (if (fx= (at r 0) 0) (start (read-file bin)) (error (cat "compile for wasm32: " (at r 1) (at r 2))))))))
+  (def- start ((bytes str)) -> w/WasmInstance
+    (w/wasmoutcome-inst (need (w/wasm-invoke (need (w/wasm-instantiate (need (w/wasm-compile bytes)) (map))) "main" nil))))
+
+  ;; The program that exports the cost functions.
+  (def- program ((mod str) (fns (list (pair str i64)))) -> str
+    (cat "(import " mod " :as c)\n" (exports fns) "(def xa-cli-main () -> i64 0)\n"))
+  (def- exports ((fns (list (pair str i64)))) -> str
+    (if (null fns) ""
+      (cat "(export-c \"" (car (car fns)) "\" c/" (car (car fns)) " (" (params (cdr (car fns))) ") -> i64)\n" (exports (cdr fns)))))
+  (def- params ((n i64)) -> str (if (fx= n 0) "" (cat "(a" (str n) " i64) " (params (fx- n 1)))))
+
+  ;; The value of an Ok, or stop with the message of an Err.
+  (def- (need a) ((x (res/Result a str))) -> a
+    (match x ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Fuel that the call made by fn with args takes, without that for building its input, or -1 if the call takes more than
+  ;; most. The call must return want. Stops with a message when fn fails, or when it does as much without the call.
+  (def count ((inst w/WasmInstance) (fn str) (args (list i64)) (want i64) (most i64)) -> i64
+    (let* ((what (cat "FAIL: " fn " " (str args)))
+           (build (match (spend inst fn args 0 (build-fuel))
+                    ((res/Ok x) (cdr x)) ((res/Err e) (error (cat what ", building its input: " e))))))
+      (match (spend inst fn args 1 (fx+ build most))
+        ((res/Err e) (if (equal e (no-fuel)) -1 (error (cat what ": " e))))
+        ((res/Ok x) (cond ((not (fx= (car x) want)) (error (cat what " returned " (str (car x)) ", expected " (str want))))
+                          ((fx<= (cdr x) build) (error (cat what " takes " (str (cdr x)) " fuel with the call and " (str build) " without it")))
+                          (t (fx- (cdr x) build)))))))
+
+  ;; More than any input here needs, about a minute.
+  (def- build-fuel () -> i64 20000000000)
+  (def- no-fuel () -> str "wasm: out of fuel")
+
+  ;; Result and fuel of one call. Every call starts from the same state of inst. An error in the Wasm code comes back as the
+  ;; result 0, so ask for its message too.
+  (def- spend ((inst w/WasmInstance) (fn str) (args (list i64)) (run i64) (fuel i64)) -> (res/Result (pair i64 i64) str)
+    (match (w/wasm-invoke-fuel inst fn (wasm-args (append args (list run))) fuel)
+      ((res/Err e) (res/Err e))
+      ((res/Ok out)
+       (let ((v (w/wasm-val-i64 (car (w/wasmoutcome-vals out)))) (e (last-error (w/wasmoutcome-inst out))))
+         (cond ((not (equal e "")) (res/Err e))
+               ((null v) (res/Err "a cost function must return an i64"))
+               (t (res/Ok (cons v (fx- fuel (w/wasmoutcome-fuel out))))))))))
+  (def- wasm-args ((xs (list i64))) -> (list w/WasmVal) (if (null xs) nil (cons (w/wasm-i64 (car xs)) (wasm-args (cdr xs)))))
+
+  ;; The message of the error that ended the last call, or "".
+  (def- last-error ((inst w/WasmInstance)) -> str
+    (let ((p (w/wasm-val-i64 (car (w/wasmoutcome-vals (need (w/wasm-invoke inst "alien_last_error" nil)))))))
+      (if (or (null p) (fx= p 0)) "" (text-at inst p ""))))
+  (def- text-at ((inst w/WasmInstance) (p i64) (acc str)) -> str
+    (let ((c (need (w/wasm-memory-read inst p 1)))) (if (or (fx= (byte c 0) 0) (fx> (len acc) 500)) acc (text-at inst (fx+ p 1) (cat acc c))))))

@@ -1,49 +1,65 @@
-;;; Time the duplicate-attribute check of lib/checked_mods/xml_checked.aln on its worst input: long names
+;;; Count what the duplicate-attribute check of lib/checked_mods/xml_checked.aln does on its worst input: long names
 ;;; of one length that share all but their last 56 bytes and collide under a base-257 polynomial hash.
-;;; Comparing scaling at a fixed input size keeps the gate independent of machine speed.
+;;; The unit is interpreter fuel (see tests/stdlib/growth/wasm_count.aln), so the machine's speed doesn't matter.
+;;; Run it from the repository root. The argument of main is the compiler to test, such as build/alien.
 (import data.xml :as xml)
 (import result :as res)
-(import xml_checked :as xc)
+(import wasm :as w)
+(import wasm_count :as wc)
+(import xml_scale_docs :as d)
 
-;; Copy a string's raw bytes into a vector, last byte first.
-(def- to-u8-loop ((s str) (i i64) (dst !u8-vec)) -> !u8-vec
-  (if (fx< i 0) dst (to-u8-loop s (fx- i 1) (u8-vec-set dst i (byte s i)))))
+;; Fuel to validate a tag of n names of size bytes, of which name j repeats name i when they differ. At most `most`.
+;; The result must be the length of the tag, or -7 for a repeat. Less than one fuel for 16 bytes means that hardly anything
+;; was read. That is only a sanity check. The repeats below prove the comparisons.
+(def- cost ((inst w/WasmInstance) (n i64) (size i64) (i i64) (j i64) (most i64)) -> i64
+  (let* ((size-all (len (d/tag n size i j))) (fuel (wc/count inst "cost" (list n size i j) (if (fx= i j) size-all -7) most)))
+    (cond ((fx< fuel 0) (error (cat "FAIL: " (label n size i j) " take over " (str most) " fuel")))
+          ((fx< (fx* fuel 16) size-all) (error (cat "FAIL: " (label n size i j) " take " (str fuel) " fuel, too little to read " (str size-all) " bytes")))
+          (t fuel))))
+(def- label ((n i64) (size i64) (i i64) (j i64)) -> str
+  (cat (str n) " names of " (str size) " bytes" (if (fx= i j) "" (cat ", " (str j) " a repeat of " (str i)))))
 
-;; Repeat a string with logarithmic construction depth.
-(def- rep ((s str) (n i64)) -> str
-  (cond ((fx<= n 0) "") ((fx= n 1) s)
-    (t (let ((half (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat half half) (cat half half s))))))
+;; The same, but at most max percent of base. The fuel ends at twice that, so a bad fault can't run for long.
+(def- grown ((inst w/WasmInstance) (n i64) (size i64) (i i64) (j i64) (base i64) (max i64)) -> i64
+  (let ((fuel (cost inst n size i j (fx/ (fx* base max) 50))))
+    (if (fx<= (fx* fuel 100) (fx* base max)) fuel
+      (error (cat "FAIL: " (label n size i j) " take " (percent fuel base) " percent of " (str base) " fuel, limit " (str max))))))
 
-;; Eight blocks chosen by the bits of i; the two blocks have equal hashes, so all 256 names do too.
-(def- blocks ((i i64) (k i64) (acc str)) -> str
-  (if (fx= k 0) acc (blocks (fxshr i 1) (fx- k 1) (cat acc (if (fx= (fxand i 1) 0) "jwzpcym" "jxwretl")))))
+;; Percentage of a in b, rounded up to one decimal.
+(def- percent ((a i64) (b i64)) -> str
+  (let ((p (fx/ (fx+ (fx* a 1000) (fx- b 1)) b))) (cat (str (fx/ p 10)) "." (str (fxmod p 10)))))
+(def- larger ((a i64) (b i64)) -> i64 (if (fx< a b) b a))
 
-;; Append attributes i..n, whose names share the prefix pre.
-(def- attrs ((i i64) (n i64) (pre str) (sb !strbuf)) -> str
-  (if (fx= i n) (strbuf-to-str sb)
-    (attrs (fx+ i 1) n pre (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb " ") pre) (blocks i 8 "")) "=''"))))
+;; Native check that the validation and data.xml come to the right verdict on a tag. Only for tags whose counted run has
+;; ended: this one has no limit.
+(def- right? ((n i64) (size i64) (i i64) (j i64)) -> bool
+  (let ((s (d/tag n size i j)))
+    (and (fx= (d/validate (d/bytes-of s)) (if (fx= i j) (len s) -7)) (eq (res/ok-p (xml/xml-parse s)) (fx= i j)))))
+(def- check ((n i64) (size i64) (i i64) (j i64)) -> bool
+  (if (right? n size i j) t (error (cat "FAIL: wrong native verdict for " (label n size i j)))))
 
-;; One tag with n names of size bytes; extra is appended after them.
-(def- tag ((n i64) (size i64) (extra str)) -> str
-  (cat "<a" (attrs 0 n (rep "p" (fx- size 56)) (strbuf-new (fx* n (fx+ size 4)))) extra "/>"))
+;; Find a repeat at each of the pairs, which are spread over the names and some of which are neighbours, in Wasm and then
+;; natively. Code that skips comparisons to save work misses some. Each takes under 50,000,000 fuel now.
+(def- repeats ((inst w/WasmInstance) (n i64) (size i64) (pairs (list (pair i64 i64)))) -> i64
+  (if (null pairs) 0
+    (let* ((i (car (car pairs))) (j (cdr (car pairs))) (_f (cost inst n size i j 200000000)) (_v (check n size i j)))
+      (fx+ 1 (repeats inst n size (cdr pairs))))))
+(def- of-64 () -> (list (pair i64 i64))
+  (list (cons 0 1) (cons 31 32) (cons 62 63) (cons 0 63) (cons 5 40) (cons 7 9) (cons 13 50) (cons 16 48) (cons 21 42) (cons 33 60)))
+(def- of-256 () -> (list (pair i64 i64))
+  (list (cons 0 1) (cons 100 101) (cons 127 128) (cons 254 255) (cons 3 200) (cons 17 251) (cons 37 74) (cons 64 192) (cons 90 93) (cons 230 251)))
 
-;; Fastest of several runs in nanoseconds, or -1 if the result is ever not want.
-(def- best ((buf u8-vec) (n i64) (want i64) (trials i64) (fastest i64)) -> i64 !io
-  (if (fx= trials 0) fastest
-    (let* ((start (sys-time-ns)) (rc (xc/xml-validate-doc buf 0 n 1 256 257 65536)) (ns (fx- (sys-time-ns) start)))
-      (if (fx= rc want) (best buf n want (fx- trials 1) (if (fx< ns fastest) ns fastest)) -1))))
-
-;; Time a document that must give want, or return -1 when data.xml reaches the other verdict.
-(def- timed ((s str) (want i64)) -> i64 !io
-  (let ((n (len s)))
-    (if (eq (res/ok-p (xml/xml-parse s)) (fx> want 0))
-      (best (to-u8-loop s (fx- n 1) (u8-vec-make n 0)) n want 5 1000000000000) -1)))
-
-;; At equal size, four times the names may cost 8/6 as much when sorted, but four times as much pairwise.
-(def main () -> str !io
-  (let* ((few (tag 64 32768 "")) (many (tag 256 8192 "")) (again (tag 255 8192 (cat " " (rep "p" 8136) (blocks 0 8 "") "=''")))
-         (few-ns (timed few (len few))) (many-ns (timed many (len many))) (again-ns (timed again -7))
-         (note (cat (str (len many)) " bytes, 64 names " (str few-ns) " ns, 256 names " (str many-ns) " ns, last repeats first " (str again-ns) " ns")))
-    (cond ((or (fx<= few-ns 0) (fx<= many-ns 0) (fx<= again-ns 0)) (cat "FAIL: wrong verdict: " note))
-      ((or (fx> (fx* many-ns 2) (fx* few-ns 5)) (fx> (fx* again-ns 2) (fx* few-ns 5))) (cat "FAIL: more than 2.5x growth: " note))
-      (t (cat "XML_CHECKED_SCALE_OK " note)))))
+;; Names four times as long may cost four times as much. At equal size, four times the names may cost little more: the
+;; prefix that they share is read once for each name, and only the rest is sorted. Comparing them in pairs would cost four
+;; times as much. A base is at least what its input takes now, so that code which gets faster for one input doesn't fail
+;; for the other. The counted run of an input comes before the native one, because it ends even when the validation doesn't.
+(def main ((alien str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((inst (wc/load! alien "tests/stdlib/growth" "xml_scale_docs" (list (cons "cost" 5))))
+         (short (cost inst 64 8192 0 0 250000000)) (base1 (larger short 83000000)) (few (grown inst 64 32768 0 0 base1 450))
+         (base2 (larger few 328000000)) (many (grown inst 256 8192 0 0 base2 125))
+         (again1 (grown inst 64 32768 31 32 base2 125)) (again2 (grown inst 256 8192 0 255 base2 125))
+         (_v (list (check 64 32768 0 0) (check 256 8192 0 0) (check 64 32768 31 32) (check 256 8192 0 255)))
+         (found (fx+ (repeats inst 64 4160 (of-64)) (repeats inst 256 512 (of-256)))))
+    (cat "XML_CHECKED_SCALE_OK " (label 64 8192 0 0) " " (str short) "; " (label 64 32768 0 0) " " (str few) ", " (percent few base1) " percent; "
+         (label 256 8192 0 0) " " (str many) ", " (percent many base2) " percent; with a repeat " (percent again1 base2) " and " (percent again2 base2)
+         " percent; " (str found) " more repeats found")))
