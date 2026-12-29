@@ -207,7 +207,7 @@
   (def- padded-row-width ((dim i64)) -> i64 (fxand (fx+ dim 8) -8))
 
   ;; Maximum vectors per shard fitting BOTH `VEC-SHARD-MAX-LANES` (262,144 slab lanes = 1 MiB slab) and
-  ;; `VEC-SHARD-MAX-GRAPH-NODES` (8,192 graph nodes, section 8.2/8.5).
+  ;; `VEC-SHARD-MAX-GRAPH-NODES` (8,192 graph nodes, section 8.2/8.5); dims outside 1..4096 return fallback 1.
   (def vec-shard-cap-for-dim ((dim i64)) -> i64
     (if (or (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM)))
       1

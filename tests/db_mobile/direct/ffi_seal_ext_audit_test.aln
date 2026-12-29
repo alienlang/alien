@@ -1,13 +1,16 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/direct/ffi_seal_ext_audit_test.aln -- Paired boundaries for the db_mobile FFI
 ;;; and seal-key modules (ffi_ext_native, ffi_serve_native, seal_ffi, seal_key_native, seal_key_wasm).
-;;; Each numeric bound gets both sides, because a reject-only check stays green when a floor rises
-;;; or a ceiling falls. Where the at-limit input cannot succeed outright, the check pins the exact
-;;; downstream code that only the passed bound can reach: a 256-byte name reaches the token RANGE,
-;;; while 64 manifest salts and a 64-byte segment name reach BAD-INNER for a deliberately invalid
-;;; inner manifest or segment. The duplicate 47-byte and 64-byte sites in the mapped reopen and
-;;; segment open get pairs here too, since a fault can move either copy on its own. The Win64 profile
-;;; fixtures already probe a 257-byte attach name, so that rejection isn't new here; its accept side and this runner's native coverage are.
+;;; Each tested floor and ceiling (512-byte ack cap, 256-byte attach name, 47-byte meta in both
+;;; heap and mapped reopen, 84-byte heap raw buffer, 64 manifest salts, and 64-byte segment name
+;;; in both seal and open) gets both sides, because a reject-only check stays green when a floor
+;;; rises or a ceiling falls. Where the at-limit input cannot succeed outright, the check pins the
+;;; exact downstream code that only the passed bound can reach: a 256-byte name reaches the token
+;;; RANGE, while 64 manifest salts and a 64-byte segment name reach BAD-INNER for a deliberately
+;;; invalid inner manifest or segment (or SealBadHeader in segment open). Empty log-header and
+;;; sync opens pin admission of length 0 past the span gate. The Win64 profile fixtures already
+;;; probe a 257-byte attach name, so that rejection isn't new here; its accept side and this
+;;; runner's native coverage are.
 ;;; This is a shebang script suite, and the wasm32 pass doesn't run script suites. The wasm key
 ;;; backend therefore appears here only as imported logic on the native host.
 ;;; The serve-loop checks compile the checked-in Pure-Alien host and library in abi_shell_hosts/ and
@@ -161,10 +164,10 @@
     (chk-eq bad -102 "manifest seal with 65 salts must answer SPAN")
     (chk-eq good -106 "manifest seal with 64 salts must reach BAD-INNER")))
 
-;; One segment seal on h with a name of flen bytes and a body that isn't ADMS.
+;; One segment seal on h, in kind 1, with a name of flen bytes and a body that isn't ADMS.
 (def- segment-rc ((h i64) (flen i64)) -> i64 !ffi
   (let ((req (cat (seq-bytes 51 24) (bytes-u32 0) (bytes-u32 flen) (seq-bytes 61 flen) (seq-bytes 71 100))))
-    (sf/r1-seal-segment-seal h 0 (buf-of req) (len req) (ffi-alloc-buf 1024) 1024)))
+    (sf/r1-seal-segment-seal h 1 (buf-of req) (len req) (ffi-alloc-buf 1024) 1024)))
 
 ;; A 65-byte name is SPAN (-102); 64 bytes pass and reach BAD-INNER (-106) for the non-ADMS body.
 (def- g-seg-fname () -> bool !ffi

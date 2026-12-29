@@ -453,8 +453,8 @@
              ((s2 !strbuf) (strbuf-push-u32! s1 (fxor (fxand (structentry-kind e) 255) (if (structentry-available e) 256 0)))))
         (push-structs! s2 (cdr xs)))))
 
-  ;; Push segment entries into sb (72 bytes each). Callers must ensure 0 <= crc32c <= 4294967295
-  ;; (validated by check-segs/segs-ok-p) so the packed u64 leaves the trailing 4-byte padding zero.
+  ;; Push segment entries into sb (72 bytes each); callers must keep crc32c in 0..4294967295 so trailing
+  ;; pad stays 0. check-segs checks crc32c directly; seal's segs-ok-p checks (crc|oid|dv)>>32 = 0 (fxor).
   (def push-segs! ((sb !strbuf) (xs (list SegEntry))) -> !strbuf
     (if (null xs)
       sb

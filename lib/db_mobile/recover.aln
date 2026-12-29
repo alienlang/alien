@@ -226,14 +226,15 @@
     (if (null fs) names
       (collect-present (cdr fs) (put names (car fs) 0))))
 
-  ;; Classify first occurrences of unlisted files in directory order; listed files already carry state 1.
+  ;; Classify first occurrences of unlisted files; listed files carry state 1, and reserved names
+  ;; (manifest.0, manifest.1, genesis.adms) parse to -1 and are skipped when active-log-seq >= 1.
   (def- inspect-loop ((fs (list str)) (names (!map str i64)) (max-listed-seq i64)
                       (max-seq i64) (max-cid i64) (suspects (list (pair i64 str))) (obs (list str))
                       (slots i64) (more bool)) -> InspectSummary
     (if (null fs)
       (make-inspectsummary max-seq max-cid (reverse suspects) (reverse obs) more)
       (let* ((nm (car fs)) (state (get names nm)))
-        (if (or (fx>= state 1) (equal nm "manifest.0") (equal nm "manifest.1") (equal nm "genesis.adms"))
+        (if (fx>= state 1)
           (inspect-loop (cdr fs) names max-listed-seq max-seq max-cid suspects obs slots more)
           (let* (((seen (!map str i64)) (put names nm 2))
                  (lseq (parse-log-seq nm)) (scid (if (fx> lseq 0) -1 (parse-seg-ckpt-id nm)))
@@ -277,6 +278,7 @@
           (res/Err (RecMissingFile))))))
 
   ;; Verify all required files before separating unlisted higher logs from a capped batch of obsolete files.
+  ;; Precondition: m is a valid decoded manifest (active-log-seq >= 1), so reserved names parsing to -1 skip.
   (def inspect-dir ((m sg/Manifest) (files (list str)) (max-obsolete i64)) -> (res/Result InspectSummary RecErr)
     (if (fx< max-obsolete 0)
       (res/Err (RecBadArg))
