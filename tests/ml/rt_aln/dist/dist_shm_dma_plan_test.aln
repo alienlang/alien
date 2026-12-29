@@ -890,11 +890,28 @@
     (parity "all FP16 encodings"
       "f6888c40cf6de1d7838633237f84c8b70924b911d6eef19d06973d88d863815f" (all-digest 7))))
 
+;; Limits the grids do not reach, each with its neighbour.
+(def- limit-cases () -> i64
+  (let* ((slot (p/worker-span 0 2 0 7 16 nil)) (empty (p/worker-span 0 2 0 0 0 nil))
+         (full (p/worker-span 0 2 0 0 1048576 nil)) (rec (repeat "a" 256 "")))
+    (total
+      (check "the last worker slot, and one past it"
+        (and slot (= (p/workerspan-count slot) 4) (null (p/worker-span 0 2 0 8 16 nil))))
+      (check "an empty worker chunk, and a negative one"
+        (and empty (= (p/workerspan-count empty) 0) (null (p/worker-span 0 2 0 0 -1 nil))))
+      (check "a worker chunk that fills its slot, and one a byte past it"
+        (and full (= (p/workerspan-count full) 262144) (null (p/worker-span 0 2 0 0 1048577 nil))))
+      (check "the capture size floor for a scattered reduction"
+        (and (= (p/cap-route (p/make-CapQuery 4 3 8 0 0 65536 65536 nil 0)) 3)
+          (= (p/cap-route (p/make-CapQuery 4 3 8 0 0 65535 65536 nil 0)) 0)))
+      (check "a record name in the last field, cut at 63 bytes"
+        (and (= (len (whole (c/record-name rec 192))) 63) (null (c/record-name rec 193)))))))
+
 ;; Standalone and native runs share this entry.
 (def xa-cli-main () (!io !try)
   (let ((n (total (lane-cases) (plan-cases) (address-cases) (register-cases) (frame-cases) (name-cases)
              (reduce-cases)
              (geometry-parity) (collective-parity) (limit-parity) (capture-parity)
-             (record-parity) (reduction-parity))))
+             (record-parity) (reduction-parity) (limit-cases))))
     (print (cat "[PASS] dist_shm_dma_plan: " (str n) " checks"))
     0))

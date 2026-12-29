@@ -357,7 +357,11 @@
       (range-row "first byte at 1" 9 1 1 t)
       (range-row "2^64-1 bytes" 9 18446744073709551615 1 t)
       (range-row "nothing at address -1" 0 0 -1 t)
-      (range-row "nothing at address 2^64" 0 0 18446744073709551616 t))))
+      (range-row "nothing at address 2^64" 0 0 18446744073709551616 t)
+      (let ((w (wp (world) 'slots (list (tensor 200 9 1 0) (tensor 201 9 0 0)))))
+        (fx+ (replies "nothing at address 0" w "0 0 0 1 s 2 201" (ok))
+          (expect "one byte at address 0" w "0 0 0 1 s 2 200"
+            (bad "NCCL_P2P_ASYNC null device address at op 0") '((streams) (symbols) (slot 200))))))))
 
 ;; A send and a receive of n elements of dtype dt at addr are accepted, or refused before the lane is opened.
 (def- range-row ((name str) (dt int) (n int) (addr int) (fits bool)) -> i64
