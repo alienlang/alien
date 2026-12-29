@@ -1,0 +1,96 @@
+;;; Fast row validation and resumable migration limit checks for eng_rec_schema_gaps_test.
+(module eng_rec_schema_gaps_mods.eng_rec_schema
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.engine :as en)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.sql_migrate :as sm)
+  (import eng_rec_schema_gaps_mods.eng_rec_shared :only (with-ok create manifest))
+  (export g-fast-int g-fast-kinds g-fast-null-real g-resume-limits)
+
+  ;; Fast validation consumes real table metadata, including both integer bounds and scalar kinds.
+  (def- fast ((ty sym) (nullable bool) (lim val/ColLimit) (value dbt/DbVal)) -> i64
+    (let* ((cols (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "x" ty nullable "")))
+           (tbl (val/make-mobiletable (dbt/make-tableschema 1 "t" 1 "id" cols nil 'local)
+                  (vec 1 2) (vec (val/col-limit-none) lim) (val/SyncLocal) nil 0)))
+      (cd/fast-validate-row-enc-bytes cols (val/mobiletable-limits tbl) 0 "id" 2
+        (val/row-base-bytes tbl 2) (dbt/make-dbrow 7 (vec (dbt/DbInt 7) value)))))
+
+  ;; Both inclusive integer bounds are observed, with one-step-outside refusals.
+  (def g-fast-int () -> bool
+    (let ((lim (val/col-limit-int-range 3 5)))
+      (and (fx= (fast 'i64 t lim (dbt/DbInt 3)) 32)
+           (fx= (fast 'i64 t lim (dbt/DbInt 2)) -1)
+           (fx= (fast 'int t lim (dbt/DbInt 5)) 32)
+           (fx= (fast 'int t lim (dbt/DbInt 6)) -1))))
+
+  ;; Boolean and byte widths differ from integer width; their type and byte caps stay exact.
+  (def g-fast-kinds () -> bool
+    (let ((none (val/col-limit-none)) (two (val/col-limit-bytes 2)))
+      (and (fx= (fast 'bool t none (dbt/DbBool t)) 25)
+           (fx= (fast 'bool t none (dbt/DbInt 1)) -1)
+           (fx= (fast 'i64 t none (dbt/DbInt 1)) 32)
+           (fx= (fast 'i64 t none (dbt/DbBool t)) -1)
+           (fx= (fast 'bytes t two (dbt/DbBytes "ab")) 30)
+           (fx= (fast 'bytes t two (dbt/DbBytes "abc")) -1)
+           (fx= (fast 'bytes t two (dbt/DbBytes "ab")) 30)
+           (fx= (fast 'bytes t two (dbt/DbText "ab")) -1)
+           (fx= (fast 'str t two (dbt/DbText "ab")) 30)
+           (fx= (fast 'str t two (dbt/DbBytes "ab")) -1))))
+
+  ;; NULL needs a nullable non-key column; finite reals need a real column.
+  (def g-fast-null-real () -> bool
+    (let ((none (val/col-limit-none)))
+      (and (fx= (fast 'i64 t none (dbt/DbNull)) 24)
+           (fx= (fast 'i64 nil none (dbt/DbNull)) -1)
+           (fx= (fast 'real t none (dbt/DbReal 1.0)) 32)
+           (fx= (fast 'real t none (dbt/DbReal (f64/ 0.0 0.0))) -1)
+           (fx= (fast 'bool t none (dbt/DbBool t)) 25)
+           (fx= (fast 'bool t none (dbt/DbReal 1.0)) -1))))
+
+  ;; A quiet writable recovery engine can migrate an empty table without a rebuild fence.
+  (def- migration-open ((cr en/CreateResult)) -> (res/Result en/Engine en/EngErr)
+    (let* ((e (en/createresult-engine cr)) (logs (en/engine-listed-logs e))
+           (m (manifest cr 1 logs (en/engine-listed-segs e) 0 0))
+           (rep (rc/make-replayresult nil 0 (list (rc/make-closedlog (car logs) 0)) nil)))
+      (en/eng-open-for-recovery m rep (en/createresult-genesis-bytes cr) 0 (en/engine-log-sizes e) 0 0 1 nil)))
+
+  ;; Complete a migration frame through the real append/flush transitions.
+  (def- land ((sr en/StageResult)) -> (res/Result en/Engine en/EngErr)
+    (match (en/eng-on-append-ok (en/stageresult-engine sr) (en/stageresult-lsn sr))
+      ((res/Err e) (res/Err e))
+      ((res/Ok e) (en/eng-on-flush-ok e (en/stageresult-lsn sr)))))
+
+  ;; A partial step repeats its stored column, then adds the last column.
+  (def- partial ((ty sym) (lim val/ColLimit)) -> (list sm/MigrationStep)
+    (list (sm/make-migrationstep 3 "extend"
+            (list (sm/MigAddNullableCol 1 (dbt/make-coldef "a" ty t "") 2 lim)
+                  (sm/MigAddNullableCol 1 (dbt/make-coldef "b" 'i64 t "") 3 (val/col-limit-none))))))
+
+  ;; Exact progress, including the one remaining frame and resulting schema column count.
+  (def- completed ((r (res/Result sm/MigPlanOutcome sm/MigErr))) -> bool
+    (match r
+      ((res/Ok (sm/MigPlanComplete x))
+       (and (fx= (sm/migplanresult-version x) 3) (fx= (sm/migplanresult-applied x) 1)
+            (fx= (len (sm/migplanresult-frames x)) 1)
+            (let ((ts (get (en/dbsnap-tables (en/engine-pub-snap (sm/migplanresult-eng x))) 1)))
+              (fx= (vec-len (val/mobiletable-col-ids (en/tablesnap-table ts))) 3))))
+      (_ nil)))
+
+  ;; The same stored limit resumes; lowering either bound or a byte cap is an edited plan.
+  (def- resume-limits ((ty sym) (stored val/ColLimit) (changed val/ColLimit)) -> bool
+    (with-ok cr (create 1 8388608 7)
+      (with-ok ro (migration-open cr)
+        (with-ok sr (en/eng-migrate-add-nullable-col ro 1 (dbt/make-coldef "a" ty t "") 2 stored 8388608)
+          (with-ok v2 (land sr)
+            (and (completed (sm/migrate-apply-plan-resumable v2 (partial ty stored) 8388608))
+                 (match (sm/migrate-apply-plan-resumable v2 (partial ty changed) 8388608)
+                   ((res/Err (sm/MigBadPlan)) t) (_ nil))))))))
+
+  ;; Direction matters: a smaller planned limit must not alias the persisted one.
+  (def g-resume-limits () -> bool
+    (and (resume-limits 'str (val/col-limit-bytes 4) (val/col-limit-bytes 3))
+         (resume-limits 'i64 (val/col-limit-int-range 0 10) (val/col-limit-int-range -1 10))
+         (resume-limits 'i64 (val/col-limit-int-range 0 10) (val/col-limit-int-range 0 9)))))

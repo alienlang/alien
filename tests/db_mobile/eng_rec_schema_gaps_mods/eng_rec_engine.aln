@@ -1,0 +1,86 @@
+;;; Engine creation, admission limits, promotion, and segment format checks for eng_rec_schema_gaps_test.
+(module eng_rec_schema_gaps_mods.eng_rec_engine
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.engine :as en)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.log :as lg)
+  (import db_mobile.verified_view :as vv)
+  (import eng_rec_schema_gaps_mods.eng_rec_shared :only (ok= eng= with-ok create log1 logs1 manifest))
+  (export g-create g-open-limits g-promote g-format)
+
+  ;; Creation preserves each last valid metadata value, beside its invalid lower control.
+  (def g-create () -> bool
+    (and
+      (with-ok cr (create 4294967295 8388608 7)
+        (and (fx= (en/dbsnap-schema-version (en/engine-pub-snap (en/createresult-engine cr))) 4294967295)
+             (eng= (create 0 8388608 7) 1)))
+      (with-ok cr (create 1 (dbt/DB-U60-MAX) 7)
+        (with-ok gp (sg/adms-decode (en/createresult-genesis-bytes cr))
+          (with-ok id (rc/genesis-payload-decode (sg/segment-payload gp))
+            (and (fx= (rc/genesisparams-heap-budget id) (dbt/DB-U60-MAX))
+                 (eng= (create 1 0 7) 1)))))
+      (with-ok cr (create 1 8388608 (dbt/DB-U60-MAX))
+        (and (fx= (en/engine-replica-id (en/createresult-engine cr)) (dbt/DB-U60-MAX))
+             (eng= (create 1 8388608 0) 1)))))
+
+  ;; A real read-only recovery handle; no fake Engine state is constructed.
+  (def- open-ro ((cr en/CreateResult) (m sg/Manifest)) -> (res/Result en/Engine en/EngErr)
+    (en/eng-open-for-recovery-v2 m (en/createresult-genesis-bytes cr) 0 0 0
+      (sg/manifest-active-log-seq m) 1 (vv/vv-cache-new 0)))
+
+  ;; Generate unique canonical row entries for the manifest segment count boundary.
+  (def- row-segs ((n i64) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
+    (if (fx<= n 0) acc
+      (row-segs (fx- n 1)
+        (cons (sg/make-segentry (sg/SEG-KIND-ROWS) (cat "seg-" (rc/u60-to-dec n) "-0.adms") 84 0 0 0 0) acc))))
+
+  ;; The admission caps and maximum generation are inclusive. The valid manifests also encode.
+  (def g-open-limits () -> bool
+    (with-ok cr (create 1 8388608 7)
+      (let* ((e (en/createresult-engine cr)) (segs (en/engine-listed-segs e))
+             (logs (logs1 16 nil)) (many (row-segs 447 segs))
+             (m16 (manifest cr 1 logs segs 0 0))
+             (m448 (manifest cr 1 (logs1 1 nil) many 0 0))
+             (mmax (manifest cr (dbt/DB-U60-MAX) (logs1 1 nil) segs 0 0)))
+        (and
+          (with-ok _ (sg/admn-encode m16)
+            (with-ok ro (open-ro cr m16)
+              (and (fx= (len (en/engine-listed-logs ro)) 16)
+                   (eng= (open-ro cr (manifest cr 1 (logs1 17 nil) segs 0 0)) 1))))
+          (with-ok _ (sg/admn-encode m448)
+            (with-ok ro (open-ro cr m448)
+              (and (fx= (len (en/engine-listed-segs ro)) 448)
+                   (eng= (open-ro cr (manifest cr 1 (logs1 1 nil) (row-segs 448 segs) 0 0)) 1))))
+          (with-ok _ (sg/admn-encode mmax)
+            (with-ok ro (open-ro cr mmax)
+              (and (fx= (en/engine-manifest-gen ro) (dbt/DB-U60-MAX))
+                   (eng= (open-ro cr (manifest cr 0 (logs1 1 nil) segs 0 0)) 1))))))))
+
+  ;; Promotion proves an empty fresh log starts immediately after the replayed prefix.
+  (def g-promote () -> bool
+    (with-ok cr (create 1 8388608 7)
+      (let* ((e (en/createresult-engine cr)) (segs (en/engine-listed-segs e))
+             (m (manifest cr 2 (list (log1 2 1)) segs 0 0))
+             (sizes (put (map) 2 (lg/ADML-HEADER-BYTES))))
+        (with-ok ro (open-ro cr m)
+          (with-ok rw (en/eng-promote-writable-open ro m sizes 1 0 nil)
+            (and (not (en/engine-read-only rw)) (fx= (en/engine-published-lsn rw) 0)
+                 (fx= (en/engine-durable-frontier rw) 0) (fx= (en/engine-selected-slot rw) 1)
+                 (eng= (en/eng-promote-writable-open ro m (put sizes 2 37) 1 0 nil) 6)
+                 (with-ok rw2 (en/eng-promote-writable-open ro m sizes 1 0 nil)
+                   (and (fx= (en/engine-active-log-seq rw2) 2)
+                        (eng= (en/eng-promote-writable-open ro
+                                (manifest cr 2 (list (log1 2 2)) segs 0 0) sizes 1 0 nil) 6)))
+                 (with-ok rw3 (en/eng-promote-writable-open ro m sizes 1 0 nil)
+                   (and (fx= (en/engine-next-lsn rw3) 1)
+                        (eng= (en/eng-promote-writable-open ro
+                                (manifest cr 2 (list (log1 2 1)) segs 1 0) sizes 1 0 nil) 6)))))))))
+
+  ;; Staying in the current segment format costs no free bytes, but negative space is invalid.
+  (def g-format () -> bool
+    (with-ok cr (create 1 8388608 7)
+      (let ((e (en/createresult-engine cr)))
+        (and (ok= (en/eng-set-seg-format e 1 0) e)
+             (eng= (en/eng-set-seg-format e 1 -1) 1))))))
