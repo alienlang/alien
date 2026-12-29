@@ -12,7 +12,7 @@
 ;;; types from `kernel-pins`.
 (module bridges.core_header_pins
   (export record-pins kernel-pins kernel-slots kernel-function-pins check-pins check-leaf-layouts check-records check-kernel-macros
-          flags-or macro-flags readelf-c)
+          flags-or macro-flags readelf-c compile-header-probe)
   (import sh :as sh)
   (import str :as s)
   (import bridges.c_header_layout :as layout)
@@ -249,7 +249,8 @@
   ;; pin holding both names with the signature, so a swapped or retargeted label cannot pass as a set.
   (def- die-facts ((index (map str (list die))) (dies (list die)) (shift i64)) -> (list str)
     (let* ((d (car dies)) (tag (at d 2)) (name (attr d "DW_AT_name")))
-      (cond ((or (not (= (at d 0) 1)) (not (s/starts-with name "adsp_"))) nil)
+      (cond ((not (= (at d 0) 1)) nil)
+            ((not (s/starts-with name "adsp_")) nil)
             ((equal tag "(DW_TAG_structure_type)")
              (cons (cat name " sizeof " (moved (attr d "DW_AT_byte_size") shift))
                    (each (lambda ((m die)) -> str
@@ -302,6 +303,16 @@
             (t (print (cat "[OK] header pins: " (str (len pins)) " layout and signature facts match " (sh/basename obj)
                            (if (= (layout-count pins 0) 0) "" (cat ", " (str (layout-count pins 0)) " shifted ones rejected"))))
                t))))
+
+  ;; Compile a public header with one reference to every named declaration. A header alone retains
+  ;; its types but not unused function declarations, while the references preserve exact signatures
+  ;; and __asm__ linkage labels without defining any external function.
+  (def compile-header-probe ((cc str) (header str) (obj str) (flags (list str)) (functions (list str))) -> bool (!exec !io)
+    (let* ((refs (string-join (each (lambda ((name str)) -> str (cat "(void *)" name)) functions) ","))
+           (r (sh/exec-cmd (cons cc (append flags (list "-g" "-fno-eliminate-unused-debug-types"
+                                                        "-include" header "-x" "c" "-c" "-" "-o" obj)))
+                           (cat "void *adsp_header_probe_refs[] = {" refs "};\n"))))
+      (if (= (at r 0) 0) t (progn (print-err (cat "[FAIL] header probe:\n" (at r 1) (at r 2))) nil))))
 
   ;; Every pin must be a fact of the C adapter `src`, compiled with debug info into `obj`.
   (def check-pins ((cc str) (src str) (obj str) (flags (list str)) (target str) (groups (list (list str))))

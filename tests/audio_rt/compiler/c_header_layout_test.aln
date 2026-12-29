@@ -65,12 +65,16 @@
   (if (null specs)
     (reverse acc)
     (let* ((stem (cdr (car specs)))
-           (source (chl-sh/path-join root (cat "ext/audio_rt/" (car (car specs)) "/" stem ".c")))
+           (source (chl-sh/path-join root (cat "ext/audio_rt/" (car (car specs)) "/"
+                                               (if (equal stem "adsp_aaudio_core") "adsp_aaudio.h" (cat stem ".c")))))
            (obj (chl-sh/path-join dir (cat stem ".o"))))
       (chl-object-compile-specs cc root dir (cdr specs)
                                 (cons (chl-pool-spec stem source
                                                      (layout/compile-argv cc source obj
-                                                       (append (if (equal stem "adsp_swap_rack") (list "-D_WIN32") nil)
+                                                       (append (cond ((equal stem "adsp_swap_rack") (list "-D_WIN32"))
+                                                                     ((equal stem "adsp_aaudio_core")
+                                                                      (list "-x" "c" "-fno-eliminate-unused-debug-types"))
+                                                                     (t nil))
                                                                (list "-std=c11" "-fPIC" (cat "-I" dir)))))
                                       acc)))))
 
@@ -465,7 +469,7 @@
                                   (list (cons "android" "adsp_aaudio_core") (cons "apple" "adsp_coreaudio_core")
                                         (cons "native" "adsp_gate") (cons "native" "adsp_swap_rack"))))
          (aa (nth 0 objects)) (ca (nth 1 objects)) (gate (nth 2 objects)) (rack (nth 3 objects))
-         (aa-source (chl-sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c"))
+         (aa-source (chl-sh/path-join root "ext/audio_rt/android/adsp_aaudio.h"))
          (defines (layout/read-defines cc aa-source "" (list "-std=c11" "-fPIC" (cat "-I" dir))))
          (producer (if (has defines "__clang__") "clang" "gcc")))
     (chl-assert-equal "AAudio compiler" (layout/compiler aa) producer)

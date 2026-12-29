@@ -1,0 +1,124 @@
+;;; The compile-time contract between the AAudio core leaf and the public C headers. A C compiler
+;;; reads both headers for the host and, when clang is at hand, for Linux, Android and Darwin. Every
+;;; record size and field offset the leaf chose has to be the one C chooses, and the public signatures
+;;; that can share a translation unit have to agree exactly.
+
+(module android.aaudio_core_leaf_contract
+  (export check-contract)
+  (import sh :as sh)
+  (import str :as s)
+  (import apple.core_leaf_suite :as cs)
+  (import audio_rt_host_helpers :only (find-tool))
+
+  ;; A C file that includes both headers. Capture is a word in the leaf, and the selector and replay
+  ;; users are words too, so those four prototypes get another name and an exact check of their own.
+  ;; The policy records are pinned to the same offsets, with their scratch and function arrays named
+  ;; where the public records keep them.
+  (def- contract-src () -> str
+    (cat "#include \"android/adsp_aaudio.h\"\n"
+         "#define adsp_aa_validate_cb aa_leaf_validate\n#define adsp_aa_data_callback_ex aa_leaf_callback_ex\n"
+         "#define adsp_aa_manager_start_or_restart aa_leaf_start\n#define adsp_aa_manager_poll_teardown aa_leaf_poll\n"
+         "#include \"adsp_aaudio_core_leaf_s.h\"\n"
+         "#undef adsp_aa_validate_cb\n#undef adsp_aa_data_callback_ex\n"
+         "#undef adsp_aa_manager_start_or_restart\n#undef adsp_aa_manager_poll_teardown\n"
+         "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
+         "#error \"adsp_aaudio_core requires a little-endian target\"\n#endif\n"
+         "#define AA_SIZE(t, n) (sizeof(struct t) == n && t##_SIZEOF == n)\n"
+         "#define AA_AT(t, f, o) (offsetof(struct t, f) == o && t##_OFF_##f == o)\n"
+         "_Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 && ADSP_DEFAULT_H_MAX == 4096u &&\n"
+         "  ADSP_AA_MAX_CHANS == 32u && ADSP_AA_FORMAT_PCM_FLOAT == 2 && ADSP_AA_OK == 0 &&\n"
+         "  ADSP_AA_ERR_DISCONNECTED == -899 && ADSP_AA_ERR_INVALID_STATE == -895 && ADSP_AA_STATE_OPEN == 2 &&\n"
+         "  ADSP_AA_STATE_STOPPING == 9 && ADSP_AA_STATE_STOPPED == 10 && ADSP_AA_STATE_CLOSING == 11 &&\n"
+         "  ADSP_AA_STATE_CLOSED == 12 && ADSP_AA_STATE_DISCONNECTED == 13 && ADSP_AA_CONTINUE == 0 &&\n"
+         "  ADSP_AA_STOP == 1 && ADSP_GATE_B == 1u && ADSP_GATE_C == 2u && ADSP_GATE_GAP == 4u &&\n"
+         "  ADSP_AA_HOOK_AFTER_ADMIT == 1u && ADSP_AA_HOOK_BEFORE_EXIT == 2u && ADSP_AA_HOOK_AFTER_REJECT == 3u &&\n"
+       "  AA_SIZE(adsp_gate, 12) && AA_AT(adsp_gate, word, 0) && AA_AT(adsp_gate, ready, 4) && AA_AT(adsp_gate, ever_opened, 8) &&\n"
+       "  AA_SIZE(adsp_producer_gate, 4) && AA_AT(adsp_producer_gate, word, 0) &&\n"
+       "  AA_SIZE(adsp_kernel_vtable, 144) && AA_AT(adsp_kernel_vtable, abi_version, 0) && AA_AT(adsp_kernel_vtable, layout_hash, 8) && AA_AT(adsp_kernel_vtable, slab_bytes, 16) &&\n"
+       "  AA_AT(adsp_kernel_vtable, slab_align, 24) && AA_AT(adsp_kernel_vtable, max_frames, 32) && AA_AT(adsp_kernel_vtable, channels_in, 40) && AA_AT(adsp_kernel_vtable, channels_out, 48) &&\n"
+       "  AA_AT(adsp_kernel_vtable, latency_frames, 56) && AA_AT(adsp_kernel_vtable, ring_capacity, 64) && AA_AT(adsp_kernel_vtable, init, 72) && AA_AT(adsp_kernel_vtable, param_set, 80) &&\n"
+       "  AA_AT(adsp_kernel_vtable, table_set, 88) && AA_AT(adsp_kernel_vtable, bank_set, 96) && AA_AT(adsp_kernel_vtable, prefault, 104) && AA_AT(adsp_kernel_vtable, position, 112) &&\n"
+       "  AA_AT(adsp_kernel_vtable, ring_push_n, 120) && AA_AT(adsp_kernel_vtable, process, 128) && AA_AT(adsp_kernel_vtable, process_interleaved, 136) &&\n"
+       "  AA_SIZE(adsp_shim_stats, 96) && AA_AT(adsp_shim_stats, callbacks_admitted, 0) && AA_AT(adsp_shim_stats, callbacks_rejected_unready, 8) && AA_AT(adsp_shim_stats, callbacks_rejected_closed, 16) &&\n"
+       "  AA_AT(adsp_shim_stats, callbacks_rejected_held, 24) && AA_AT(adsp_shim_stats, callbacks_oversized, 32) && AA_AT(adsp_shim_stats, callbacks_bad_buffers, 40) && AA_AT(adsp_shim_stats, chunk_errors, 48) &&\n"
+       "  AA_AT(adsp_shim_stats, ts_discontinuities, 56) && AA_AT(adsp_shim_stats, gap_frames_marked, 64) && AA_AT(adsp_shim_stats, frames_rendered, 72) && AA_AT(adsp_shim_stats, restarts, 80) &&\n"
+       "  AA_AT(adsp_shim_stats, min_callback_frames, 88) && AA_AT(adsp_shim_stats, max_callback_frames, 92) &&\n"
+       "  AA_SIZE(adsp_aa_stream_info, 36) && AA_AT(adsp_aa_stream_info, format, 0) && AA_AT(adsp_aa_stream_info, sample_rate, 4) && AA_AT(adsp_aa_stream_info, channel_count, 8) &&\n"
+       "  AA_AT(adsp_aa_stream_info, performance_mode, 12) && AA_AT(adsp_aa_stream_info, sharing_mode, 16) && AA_AT(adsp_aa_stream_info, frames_per_burst, 20) && AA_AT(adsp_aa_stream_info, buffer_capacity, 24) &&\n"
+       "  AA_AT(adsp_aa_stream_info, buffer_size, 28) && AA_AT(adsp_aa_stream_info, xrun_probe_result, 32) &&\n"
+       "  AA_SIZE(adsp_aa_ctx, 264) && AA_AT(adsp_aa_ctx, gate, 0) && AA_AT(adsp_aa_ctx, teardown_req, 12) && AA_AT(adsp_aa_ctx, h_max, 16) &&\n"
+       "  AA_AT(adsp_aa_ctx, speaker_chans, 20) && AA_AT(adsp_aa_ctx, input_chans, 24) && AA_AT(adsp_aa_ctx, output_chans, 28) && AA_AT(adsp_aa_ctx, has_validity_bus, 32) &&\n"
+       "  AA_AT(adsp_aa_ctx, vt, 40) && AA_AT(adsp_aa_ctx, slab, 184) && AA_AT(adsp_aa_ctx, max_frames, 192) && AA_AT(adsp_aa_ctx, sample_rate, 196) &&\n"
+       "  AA_AT(adsp_aa_ctx, zero_in_buf, 200) && AA_AT(adsp_aa_ctx, validity_buf, 208) && AA_AT(adsp_aa_ctx, planar_in_buf, 216) && AA_AT(adsp_aa_ctx, planar_out_buf, 224) &&\n"
+       "  AA_AT(adsp_aa_ctx, last_frame0_gap, 232) && AA_AT(adsp_aa_ctx, stats, 240) && AA_AT(adsp_aa_ctx, test_hook, 248) && AA_AT(adsp_aa_ctx, test_hook_user, 256) &&\n"
+       "  AA_SIZE(adsp_aa_platform_ops, 64) && AA_AT(adsp_aa_platform_ops, user, 0) && AA_AT(adsp_aa_platform_ops, open_stream, 8) && AA_AT(adsp_aa_platform_ops, start_stream, 16) &&\n"
+       "  AA_AT(adsp_aa_platform_ops, get_state, 24) && AA_AT(adsp_aa_platform_ops, request_stop, 32) && AA_AT(adsp_aa_platform_ops, wait_for_state_change, 40) && AA_AT(adsp_aa_platform_ops, close_stream, 48) &&\n"
+       "  AA_AT(adsp_aa_platform_ops, get_xrun_count, 56) &&\n"
+       "  AA_SIZE(adsp_aa_manager, 288) && AA_AT(adsp_aa_manager, ops, 0) && AA_AT(adsp_aa_manager, prod_gate, 64) && AA_AT(adsp_aa_manager, stats, 72) &&\n"
+       "  AA_AT(adsp_aa_manager, last_info, 168) && AA_AT(adsp_aa_manager, active_ctx, 208) && AA_AT(adsp_aa_manager, active_stream, 216) && AA_AT(adsp_aa_manager, retired_ctx, 224) &&\n"
+       "  AA_AT(adsp_aa_manager, slab, 232) && AA_AT(adsp_aa_manager, slab_bytes, 240) && AA_AT(adsp_aa_manager, slab_align, 244) && AA_AT(adsp_aa_manager, slab_mlocked, 248) &&\n"
+       "  AA_AT(adsp_aa_manager, h_max, 252) && AA_AT(adsp_aa_manager, speaker_chans, 256) && AA_AT(adsp_aa_manager, has_validity_bus, 260) && AA_AT(adsp_aa_manager, quiesce_timeout_ns, 264) &&\n"
+       "  AA_AT(adsp_aa_manager, stop_wait_timeout_ns, 272) && AA_AT(adsp_aa_manager, failed, 280) &&\n"
+       "  AA_SIZE(adsp_event, 24) && AA_AT(adsp_event, kind, 0) && AA_AT(adsp_event, flags, 2) && AA_AT(adsp_event, target, 4) &&\n"
+       "  AA_AT(adsp_event, when, 8) && AA_AT(adsp_event, group, 12) && AA_AT(adsp_event, value, 16) &&\n"
+         "  gate_words_SIZEOF == 12 && gate_words_OFF_word == 0 && gate_words_OFF_ready == 4 && gate_words_OFF_ever_opened == 8 &&\n"
+         "  kernel_vtable_SIZEOF == 144 && kernel_vtable_OFF_fns == 0 &&\n"
+         "  shim_stats_SIZEOF == 96 && shim_stats_OFF_callbacks_admitted == 0 && shim_stats_OFF_callbacks_rejected_unready == 8 && shim_stats_OFF_callbacks_rejected_closed == 16 &&\n"
+         "  shim_stats_OFF_callbacks_rejected_held == 24 && shim_stats_OFF_callbacks_oversized == 32 && shim_stats_OFF_callbacks_bad_buffers == 40 && shim_stats_OFF_chunk_errors == 48 &&\n"
+         "  shim_stats_OFF_ts_discontinuities == 56 && shim_stats_OFF_gap_frames_marked == 64 && shim_stats_OFF_frames_rendered == 72 && shim_stats_OFF_restarts == 80 &&\n"
+         "  shim_stats_OFF_min_callback_frames == 88 && shim_stats_OFF_max_callback_frames == 92 &&\n"
+         "  stream_info_SIZEOF == 36 && stream_info_OFF_format == 0 && stream_info_OFF_sample_rate == 4 && stream_info_OFF_channel_count == 8 &&\n"
+         "  stream_info_OFF_performance_mode == 12 && stream_info_OFF_sharing_mode == 16 && stream_info_OFF_frames_per_burst == 20 && stream_info_OFF_buffer_capacity == 24 &&\n"
+         "  stream_info_OFF_buffer_size == 28 && stream_info_OFF_xrun_probe_result == 32 &&\n"
+         "  aa_ctx_SIZEOF == 264 && aa_ctx_OFF_gate == 0 && aa_ctx_OFF_teardown_req == 12 && aa_ctx_OFF_h_max == 16 &&\n"
+         "  aa_ctx_OFF_speaker_chans == 20 && aa_ctx_OFF_input_chans == 24 && aa_ctx_OFF_output_chans == 28 && aa_ctx_OFF_has_validity_bus == 32 &&\n"
+         "  aa_ctx_OFF_vt == 40 && aa_ctx_OFF_slab == 184 && aa_ctx_OFF_max_frames == 192 && aa_ctx_OFF_sample_rate == 196 &&\n"
+         "  aa_ctx_OFF_scratch == 200 && aa_ctx_OFF_last_frame0_gap == 232 && aa_ctx_OFF_stats == 240 && aa_ctx_OFF_test_hook == 248 &&\n"
+         "  aa_ctx_OFF_test_hook_user == 256 &&\n"
+         "  platform_ops_SIZEOF == 64 && platform_ops_OFF_user == 0 && platform_ops_OFF_open_stream == 8 && platform_ops_OFF_start_stream == 16 &&\n"
+         "  platform_ops_OFF_get_state == 24 && platform_ops_OFF_request_stop == 32 && platform_ops_OFF_wait_for_state_change == 40 && platform_ops_OFF_close_stream == 48 &&\n"
+         "  platform_ops_OFF_get_xrun_count == 56 &&\n"
+         "  aa_manager_SIZEOF == 288 && aa_manager_OFF_ops == 0 && aa_manager_OFF_prod_gate == 64 && aa_manager_OFF_stats == 72 &&\n"
+         "  aa_manager_OFF_last_info == 168 && aa_manager_OFF_active_ctx == 208 && aa_manager_OFF_active_stream == 216 && aa_manager_OFF_retired_ctx == 224 &&\n"
+         "  aa_manager_OFF_slab == 232 && aa_manager_OFF_slab_bytes == 240 && aa_manager_OFF_slab_align == 244 && aa_manager_OFF_slab_mlocked == 248 &&\n"
+         "  aa_manager_OFF_h_max == 252 && aa_manager_OFF_speaker_chans == 256 && aa_manager_OFF_has_validity_bus == 260 && aa_manager_OFF_quiesce_timeout_ns == 264 &&\n"
+         "  aa_manager_OFF_stop_wait_timeout_ns == 272 && aa_manager_OFF_failed == 280 &&\n"
+         "  1,\n"
+         "  \"adsp_aaudio_core ABI layout/constant mismatch\");\n"
+         "_Static_assert(_Generic(&aa_leaf_validate, int32_t (*)(int32_t, uint32_t, void *): 1, default: 0) &&\n"
+         "  _Generic(&aa_leaf_callback_ex, int32_t (*)(struct adsp_aa_ctx *, void *, void *, int32_t): 1, default: 0) &&\n"
+         "  _Generic(&aa_leaf_start, int32_t (*)(struct adsp_aa_manager *, const struct adsp_kernel_vtable *, uint32_t,\n"
+         "    int32_t (*)(uint64_t, uint32_t, struct adsp_kernel_vtable *), uint64_t,\n"
+         "    int32_t (*)(uint64_t, const struct adsp_kernel_vtable *, uint64_t, uint32_t), uint64_t): 1, default: 0) &&\n"
+         "  _Generic(&aa_leaf_poll, int32_t (*)(struct adsp_aa_manager *, const struct adsp_kernel_vtable *, uint32_t,\n"
+         "    int32_t (*)(uint64_t, uint32_t, struct adsp_kernel_vtable *), uint64_t,\n"
+         "    int32_t (*)(uint64_t, const struct adsp_kernel_vtable *, uint64_t, uint32_t), uint64_t): 1, default: 0),\n"
+         "  \"adsp_aaudio_core callback signature mismatch\");\n"))
+
+  ;; Compile the contract without output, for one compiler and its target flags.
+  (def- contract-cmd ((cc (list str)) (c cs/Core) (src str)) -> (list str)
+    (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffreestanding"
+                     (cat "-I" (sh/path-join (cs/core-root c) "ext/audio_rt")) (cat "-I" (cs/core-dir c))
+                     "-fsyntax-only" src)))
+
+  ;; Every clang target whose headers have to agree. Darwin doesn't run the Android core, but the
+  ;; shared gate records and the leaf's own records still have to lay out the same way there.
+  (def- targets () -> (list str)
+    (list "x86_64-linux-gnu" "aarch64-linux-gnu" "aarch64-linux-android29" "arm64-apple-macos14"))
+
+  ;; Compile the contract for each target, stopping at the first refusal.
+  (def- check-targets ((clang str) (c cs/Core) (src str) (ts (list str))) -> bool (!exec !io)
+    (or (null ts)
+        (and (cs/run-ok (contract-cmd (list clang (cat "--target=" (car ts))) c src))
+             (check-targets clang c src (cdr ts)))))
+
+  ;; Check the host contract, then every cross target clang can name.
+  (def check-contract ((c cs/Core)) -> bool (!exec !io !fs)
+    (let ((src (cs/core-path c "aaudio_contract.c")))
+      (write-file src (contract-src))
+      (and (cs/run-ok (contract-cmd (list (cs/core-cc c)) c src))
+           (if-some (clang (find-tool "clang"))
+             (and (check-targets clang c src (targets))
+                  (progn (print "[OK] AAudio core header contract: every size and field offset agrees for Linux, Android and Darwin") t))
+             (cs/skip "AAudio core header contract cross targets: clang not found")))))
+)

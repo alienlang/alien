@@ -24,19 +24,16 @@
   (def libaudio-job ((clang str) (root str) (tmp str)) -> Job
     (cons "lazy ELF compile"
           (append (c11-cmd clang root tmp)
-                  (list "-shared" "-fPIC" "-Wl,-z,defs" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                        (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c"))
+                  (list "-shared" "-fPIC" "-Wl,-z,defs" (sh/path-join root "ext/audio_rt/native/adsp_gate.c"))
                   (oboe-shims tmp) (list "-pthread" "-lm" "-o" (sh/path-join tmp "libaudio.so")))))
 
-  ;; Compile the C++ comparator, the kernel and both native shims.
+  ;; Compile the C++ comparator, the kernel and the native gate.
   (def oboe-jobs ((clangxx str) (clang str) (root str) (tmp str) (ksrc str)) -> (list Job)
     (let ((src (lambda ((rel str)) -> str (sh/path-join root (cat "ext/audio_rt/" rel))))
           (obj (lambda ((name str)) -> str (sh/path-join tmp name)))
           (inc (cat "-I" (sh/path-join root "ext/audio_rt"))))
       (list
         (cons "compile Oboe comparator kernel" (list clang "-std=c11" "-O2" inc "-c" ksrc "-o" (obj "oboe_kernel.o")))
-        (cons "oboe_test compile adsp_aaudio_core.c"
-              (append (c11-cmd clang root tmp) (list "-c" (src "android/adsp_aaudio_core.c") "-o" (obj "oboe_aa.o"))))
         (cons "compile Oboe comparator"
               (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" inc (cat "-I" tmp)
                     "-c" (sh/path-join root "tests/audio_rt/native_oboe_test.cc") "-o" (obj "oboe_cxx.o")))
@@ -47,7 +44,7 @@
   ;; number of the case that failed.
   (def- run-oboe ((clangxx str) (tmp str) (objs (list str))) -> i64 (!io !exec)
     (if (link-run (append (list clangxx (sh/path-join tmp "oboe_driver.o")) objs (oboe-shims tmp)
-                          (list (sh/path-join tmp "oboe_gate.o") (sh/path-join tmp "oboe_aa.o") "-pthread" "-lm"))
+                          (list (sh/path-join tmp "oboe_gate.o") "-pthread" "-lm"))
                   (sh/path-join tmp "oboe_test") "oboe_test case")
       (progn (print "[OK] native_oboe_test (C++17 parity, teardown, GAP, counters and zero-fill)") 0)
       1))

@@ -1,4 +1,4 @@
-;;; End-to-end driver for the real AAudio C shell. It supplies two recording kernels and a mock
+;;; End-to-end driver for the real AAudio core leaf. It supplies two recording kernels and a mock
 ;;; platform through C callbacks, then drives the public API. Call order is part of the contract,
 ;;; so kernels and platform calls append to one log. The suite pins every offset used here to
 ;;; adsp_aaudio.h and links the gate inlines straight from adsp_gate.h.
@@ -354,6 +354,43 @@
          (chk "null slab refused" (= (ctx-create vt 0 48000 64 2 0 st) 0))
          (chk "speaker mismatch refused" (= (ctx-create vt slab 48000 64 3 0 st) 0)))))
 
+;; An unready context that is all zeros except for its slab word has no stats and no buffers. Its callback
+;; stops the stream, asks for teardown and leaves the block alone. A null slab catches a core that builds
+;; its empty stats slice there, because the slab isn't the callback's to read before the gate admits it.
+(def- unready-without-stats? ((g int) (slab int)) -> bool (!ffi !io)
+  (let ((out (output-p g)) (c (alloc 1 264)))
+    (and (chk "zeroed context" (not (= c 0)))
+         (progn (ffi-write-ptr c 184 slab) (fill-out out 0 128 -1.0))
+         (chk "unready callback without stats stops" (= (data-callback-ex c (input-p g) out 4) 1))
+         (chk "unready callback without stats requests teardown" (= (teardown-requested c) 1))
+         (chk "unready callback without stats leaves the block alone"
+              (and (all? out 0 128 -1.0) (= (ffi-read-ptr c 184) slab)))
+         (progn (release c) t))))
+
+;; Without stats, every later gate answer and both chunk endings still work. The kernels here never look
+;; at their slab, so the word they get can be null or unmapped, and only the core could trip over it.
+(def- gate-without-stats? ((g int) (slab int)) -> bool (!ffi !io)
+  (reset-k g 2 2 16) (fill-out (output-p g) 0 128 -1.0)
+  (let ((in (input-p g)) (out (output-p g)) (c (ctx-create (kernel-a g) (slab-p g) 48000 64 2 0 0)))
+    (and (chk "context without stats" (not (= c 0)))
+         (progn (ffi-write-ptr c 184 slab) (gate-ready c) t)
+         (chk "closed gate without stats"
+              (and (= (data-callback-ex c in out 8) 0) (all? out 0 16 0.0) (sample? out 16 -1.0)))
+         (chk "gate without stats opens" (= (gate-open c) 1))
+         (chk "chunks without stats" (and (= (data-callback-ex c in out 40) 0) (= (i32-at g 24) 3) (plus-one? in out 0 80)))
+         (put g 24 0) (put g 20 1)
+         (chk "chunk error without stats"
+              (and (= (data-callback-ex c in out 40) 0) (= (i32-at g 24) 2) (plus-one? in out 0 32) (all? out 32 80 0.0) (gap? c)))
+         (chk "no teardown before a held gate" (= (teardown-requested c) 0))
+         (progn (store-rel c (fxor (load-acq c) 1))
+                (chk "held gate without stats" (and (= (data-callback-ex c in out 4) 1) (= (teardown-requested c) 1))))
+         (progn (store-rel c (fxand (load-acq c) 4294967294)) (close-ctx c)))))
+
+;; Run both with a null slab word, then with an unmapped odd one.
+(def- no-stats? ((g int)) -> bool (!ffi !io)
+  (and (unready-without-stats? g 0) (unready-without-stats? g 3735928559)
+       (gate-without-stats? g 0) (gate-without-stats? g 3735928559)))
+
 ;; Poison the manager and initialize it, so a field the shell forgets to set can't read as zero.
 (def- fresh-mgr ((g int) (ops int) (timeout i64)) -> int !ffi
   (let ((m (mgr-p g)))
@@ -489,7 +526,7 @@
 (def- run-all? ((g int)) -> bool (!ffi !io)
   (slot-set g) (arm-guards g (spans)) (build-kernels g) (build-ops g) (ramp (input-p g) 0)
   (and (chk "guard words notice every change" (guards-watch? g (spans)))
-       (direct-callbacks? g) (chunk-error? g) (validity? g) (refusals? g)
+       (direct-callbacks? g) (chunk-error? g) (validity? g) (refusals? g) (no-stats? g)
        (no-platform? g) (full-platform? g) (stop-results? g) (timed-out-stop? g)
        (start-failures? g) (close-paths? g)))
 

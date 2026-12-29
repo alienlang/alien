@@ -50,15 +50,15 @@
                   "adsp_s_sh_ca_ts_step:5:gpr:1" "adsp_s_sh_core_val_prep:8:gpr:0" "adsp_s_sh_ca_chunk_ptrs:9:gpr:0"
                   "adsp_s_sh_slab_reusable:5:gpr:0" "adsp_s_sh_ca_ctx_init:10:gpr:0") ",")))
 
-  ;; Extra compile flags of adsp_aaudio_core_leaf_s.als, which calls the shared shim leaves.
+  ;; Extra compile flags of adsp_aaudio_core_leaf_s.als. The core calls libc, the native gate and the
+  ;; shim helpers that take its stack records as C functions, and the other shim leaves stay external
+  ;; leaves with their signature companions.
   (def aa-core-leaf-flags () -> (list str)
-    (list "--allow-extern-leaf"
+    (list "--allow-extern-c" "--allow-fp-simd" "--allow-extern-leaf"
           (s/join-nonempty
-            (list "adsp_s_sh_core_cfg_ok:5:gpr:0" "adsp_s_sh_aa_ctx_init:10:gpr:0" "adsp_s_sh_aa_validate_cb:3:gpr:0"
-                  "adsp_s_sh_aa_cb_gate:6:gpr:0" "adsp_s_sh_core_val_prep:8:gpr:0" "adsp_s_sh_aa_chunk_prep:8:gpr:0"
-                  "adsp_s_sh_interleave:4:gpr:0" "adsp_s_sh_zero_u32:3:gpr:0" "adsp_s_sh_aa_stop_step:3:gpr:0"
-                  "adsp_s_sh_aa_wait_rem:4:gpr:0" "adsp_s_sh_slab_reusable:5:gpr:0" "adsp_s_sh_aa_stream_info_ok:4:gpr:0"
-                  "adsp_s_sh_aa_default_info:4:gpr:0") ",")))
+            (list "adsp_s_sh_aa_validate_cb:3:gpr:0" "adsp_s_sh_interleave:4:gpr:0"
+                  "adsp_s_sh_zero_u32:3:gpr:0" "adsp_s_sh_aa_stop_step:3:gpr:0"
+                  "adsp_s_sh_aa_wait_rem:4:gpr:0" "adsp_s_sh_slab_reusable:5:gpr:0") ",")))
 
   ;; The shared 14-name shim ABI allowlist for the AAudio duplex leaves, imported by compiler and audit steps alike.
   (def aa-duplex-allow () -> str

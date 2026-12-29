@@ -5,6 +5,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-28` (`27` complete days, `11,426` first-parent commits on `main`).
 
 ## Unreleased
+
+- **The AAudio core has no C file:** Typed Alien-S now owns gate entry and exit, kernel and platform
+  dispatch, hooks, allocation, selector and replay handling, bounded stop waits, polling and destruction,
+  beside the policy leaves that already decided each step. Channel tables live on the callback stack, so the
+  real-time path allocates nothing. A host running under the RT interposer enters that scope before calling
+  the callback, because a leaf can't make the call conditional; the Oboe Alien path and the native test build
+  both do this. The core suite checks every record size and field offset against the public headers for Linux,
+  Android and Darwin, then runs parity, the real adapter, register guards and planted faults.
+
 - **AArch64 table loops verify again:** The IR verifier keeps a loop-carried scaled table offset tied to the row its guard bounds, through an exact affine relation that a clobbered side, a mismatched step or a missing guard drops. Strength-reduced byte-table scans that read a deferred byte through `add` and `ldurb` now pass `--verify-ir` at `-O2` and `-Os`, without a source workaround.
 - **ACR preemption polls behind type refinements:** `--acr` builds at `-O2` and `-Os` no longer stop with "Pinned op
   h.refine must appear only in the leading prefix of block" when a loop header begins with a type refinement. The

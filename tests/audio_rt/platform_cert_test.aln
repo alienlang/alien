@@ -882,8 +882,7 @@
            (r (sh/exec-cmd (append (list ndk "-std=c11" "-O2" "-fvisibility=hidden" "-Wl,-z,max-page-size=16384"
                                          "-D_POSIX_C_SOURCE=200809L" (entry-flag nil))
                                    (audio-includes root dir) (gate-inputs root dir "android")
-                                   (list (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
-                                         (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o")
+                                   (list (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o")
                                          (sh/path-join dir "adsp_aaudio_host_leaf_s_android.o"))
                                    (suffixed dir (kernel-names) "_android.o")
                                    (smoke-inputs dir "android" (boundary-path dir "android") driver)
@@ -929,8 +928,7 @@
               (rb (sh/exec-cmd (append (list (or cc "clang") "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
                                              "-D_POSIX_C_SOURCE=200809L" "-rdynamic" (entry-flag nil))
                                        (audio-includes root dir) (gate-inputs root dir "host")
-                                       (list (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
-                                             (sh/path-join dir "adsp_aaudio_core_leaf_s_host.o")
+                                       (list (sh/path-join dir "adsp_aaudio_core_leaf_s_host.o")
                                              (sh/path-join dir "a64_smoke_s_host.o") driver)
                                        (suffixed dir (kernel-names) "_host.c") (list "-ldl" "-lm" "-o" bin)) "")))
          (cond
@@ -968,7 +966,7 @@
 ;; Statically link the driver and `boundary` with the production leaves and audited NEON kernels.
 (def- build-qemu-smoke ((root str) (dir str) (tmp str) (cc str) (boundary str) (driver str) (v (vec any)) (bin str)) -> (vec any) !exec
   (let ((platform (if (null (at v 1))
-                    (list (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c") (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o"))
+                    (list (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o"))
                     (append (list (sh/path-join tmp "stub_sdk.c") (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                   (sh/path-join tmp "adsp_coreaudio_core_leaf_s_qemu.o"))
                             (coreaudio-host-objs tmp "qemu" (fx= (at v 2) 5))))))

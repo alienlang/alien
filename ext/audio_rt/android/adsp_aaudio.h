@@ -1,9 +1,11 @@
 /* ext/audio_rt/android/adsp_aaudio.h -- Android AAudio (API 29+) real-time audio shim and lifecycle
  * state machine (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 8.2 and 8.6).
  *
- * Separates the pure C11 data callback & control-thread stop/wait/close/restart engine
- * (adsp_aaudio_core.c, testable under ASan/UBSan/TSan and LD_PRELOAD RT interposer) from the
- * Android NDK <aaudio/AAudio.h> host adapter (adsp_aaudio_host_leaf_s.als).
+ * Separates the data callback & control-thread stop/wait/close/restart engine
+ * (adsp_aaudio_core_leaf_s.als, testable under ASan/UBSan/TSan and the LD_PRELOAD RT interposer)
+ * from the Android NDK <aaudio/AAudio.h> host adapter (adsp_aaudio_host_leaf_s.als). Neither has a
+ * C file. The callback allocates nothing; a host running under the interposer enters that scope
+ * first, because a leaf can't make the call conditional.
  */
 #ifndef ALIEN_AUDIO_RT_ADSP_AAUDIO_H
 #define ALIEN_AUDIO_RT_ADSP_AAUDIO_H

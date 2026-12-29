@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/native_shim_mods/shim_core_b.aln -- chunking timestamp and gate concurrency tests 3 and 4.
 
 (module native_shim_mods.shim_core_b
-  (export test-3-chunking-and-ts test-4-gate-concurrency)
+  (export test-3-chunking-and-ts test-3b-aa-no-stats test-4-gate-concurrency)
 
   (import native_shim_mods.shim_common :only (b-gate-op b-get-ctrl b-set-ctrl b-sizeof chk zalloc128))
   (import native_shim_mods.shim_slab :only (b-aa-gate b-aa-u32 b-ca-cb b-ca-u32 b-read-stats b-slab-alloc b-slab-free))
@@ -91,6 +91,29 @@
            (fails (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ (fx+ e4 e5) (fx+ e6 e7)))))
       (free-all! c-free inter ch1 ch0 s4 st fl-p ml-p)
       fails))
+
+
+  ;; Test 3b: An AAudio context without stats leaves its slab word alone until the gate admits a callback. The
+  ;; faulty kernel fails before it looks at the slab, so a null or unmapped word reaches the chunk end as well.
+  (def test-3b-aa-no-stats () -> i64 (!io !ffi)
+    (fx+ (aa-no-stats 0) (aa-no-stats 3735928559)))
+  (def- aa-no-stats ((word int)) -> i64 (!io !ffi)
+    (let* ((ml-p (c-calloc 1 4)) (inter (c-calloc 256 4)) (zctx (c-calloc 1 264))
+           (slab (b-slab-alloc 3 48000 ml-p)) (ml (ffi-read-i32 ml-p 0))
+           (_ (ffi-write-ptr zctx 184 word)) (_ (fill-f32! inter 0 256 4 8.5))
+           (r0 (c-aa-cb zctx inter 64))
+           (e0 (chk (and (fx= r0 1) (fx= (c-aa-td-req zctx) 1) (= (ffi-read-f32 inter 0) 8.5)) "AA unready without stats"))
+           (actx (c-aa-create (b-vt 3) slab 48000 128 2 0 (ffi-null-ptr)))
+           (_ (b-aa-gate actx 0)) (_ (b-aa-gate actx 1)) (_ (b-set-ctrl 1 0)) (_ (b-set-ctrl 0 -1))
+           (r1 (c-aa-cb actx inter 128))
+           (e1 (chk (and (not (= actx 0)) (fx= r1 0) (= (ffi-read-f32 inter 0) 0.25)) "AA chunk without stats"))
+           (_ (ffi-write-ptr actx 184 word)) (_ (b-set-ctrl 1 0)) (_ (b-set-ctrl 0 0))
+           (r2 (c-aa-cb actx inter 128))
+           (e2 (chk (and (fx= r2 0) (fx= (b-get-ctrl 1) 1) (= (ffi-read-f32 inter 0) 0.0) (= (ffi-read-f32 inter 1020) 0.0)
+                         (fx= (c-aa-td-req actx) 0)) "AA chunk error without stats"))
+           (_ (b-set-ctrl 0 -1)) (_ (c-aa-destroy actx)) (_ (b-slab-free 3 slab ml)))
+      (free-all! c-free zctx inter ml-p)
+      (fx+ e0 (fx+ e1 e2))))
 
 
   ;; Test 4: Multi-threaded section 8.6 Gate Races (CoreAudio & AAudio held-gate overlap).
