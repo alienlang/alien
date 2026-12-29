@@ -1,0 +1,173 @@
+;;; Parity fixture for os.ui_proto_sm. Prints one LABEL=VALUE row per case, then `complete`.
+(import os.ui_proto_sm :as u)
+(import observe :as o)
+(import str :as s)
+
+;; Transfer reservation admission with its ten scalar inputs in declaration order.
+(def- reserve ((name str) (a i64) (b i64) (c i64) (dd i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)) -> i64 !io
+  (o/row name (str (u/os-ui-psm-xfer-reserve-ok a b c dd e f g h i j))))
+
+;; Outbound share admission; the last two inputs describe a peer endpoint.
+(def- outbound ((name str) (a i64) (b i64) (c i64) (dd i64) (e i64) (f i64)) -> i64 !io
+  (o/row name (str (u/os-ui-psm-xfer-outbound-admit a b c dd e f))))
+
+;; Detach gate and the token state that follows it.
+(def- token ((name str) (t i64) (exp i64) (act i64) (ret i64)) -> i64 !io
+  (o/row name (cat (str (u/os-ui-psm-xfer-detach-ok t exp act)) ":" (str (u/os-ui-psm-xfer-next-token t exp act ret)))))
+
+;; Custody transitions for events -1 through 6 from one state.
+(def- state ((name str) (st i64)) -> i64 !io
+  (o/row name (s/join-nonempty (list (str (u/os-ui-psm-xfer-next-state st -1)) (str (u/os-ui-psm-xfer-next-state st 0))
+                                     (str (u/os-ui-psm-xfer-next-state st 1)) (str (u/os-ui-psm-xfer-next-state st 2))
+                                     (str (u/os-ui-psm-xfer-next-state st 3)) (str (u/os-ui-psm-xfer-next-state st 4))
+                                     (str (u/os-ui-psm-xfer-next-state st 5)) (str (u/os-ui-psm-xfer-next-state st 6))) ",")))
+
+;; Seqlock parity, write bracket and published flag for one generation.
+(def- seq ((name str) (g i64) (commit i64)) -> i64 !io
+  (o/row name (cat (str (u/os-ui-psm-seq-is-even g)) ":" (str (u/os-ui-psm-seq-begin-write g))
+                   ":" (str (u/os-ui-psm-seq-end-write g commit)) ":" (str (u/os-ui-psm-seq-end-published g commit)))))
+
+;; Seqlock reader acceptance in declaration order.
+(def- reader ((name str) (a i64) (b i64) (c i64) (dd i64) (e i64) (f i64) (g i64)) -> i64 !io
+  (o/row name (str (u/os-ui-psm-seq-reader-accept a b c dd e f g))))
+
+;; Lock rank, normal acquisition and the HAL leaf exception.
+(def- dag ((name str) (held i64) (hal i64) (nx i64)) -> i64 !io
+  (o/row name (cat (str (u/os-ui-psm-dag-rank nx)) ":" (str (u/os-ui-psm-dag-acquire-ok held hal nx))
+                   ":" (str (u/os-ui-psm-dag-hal-exception-ok hal held nx)))))
+
+;; Version stability, one transition and a snapshot against a second read.
+(def- ver ((name str) (v i64) (ev i64) (other i64)) -> i64 !io
+  (o/row name (cat (str (u/os-ui-psm-ver-is-stable v)) ":" (str (u/os-ui-psm-ver-next v ev))
+                   ":" (str (u/os-ui-psm-ver-snapshot-ok v other)))))
+
+;; Receipt burn gate in declaration order, plus the spent state that follows.
+(def- burn ((name str) (a i64) (b i64) (c i64) (dd i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64) (m i64)) -> i64 !io
+  (let ((ok (u/os-ui-psm-burn-allowed a b c dd e f g h i j k l m)))
+    (o/row name (cat (str ok) ":" (str (u/os-ui-psm-burn-next-spent a ok))))))
+
+;; Bounds and protocol encodings in export order.
+(def- consts () -> i64 !io
+  (o/row "consts" (s/join-nonempty (list (str (u/PSM-MAX-ID)) (str (u/PSM-PURP-FRAME)) (str (u/PSM-PURP-AUDIO)) (str (u/PSM-AUDIO-MAX-BYTES)) (str (u/PSM-AUDIO-STAGING-MAX)) (str (u/PSM-ENV-WINDOW-MAX)) (str (u/PSM-ENV-BYTES-MAX)) (str (u/PSM-OUTBOUND-SLOTS-MAX)) (str (u/PSM-MAX-SURFACES)) (str (u/PSM-TOK-NONE)) (str (u/PSM-TOK-READY)) (str (u/PSM-TOK-DETACHED)) (str (u/PSM-TOK-RETIRED)) (str (u/PSM-XFER-IDLE)) (str (u/PSM-XFER-RESERVED)) (str (u/PSM-XFER-DETACHED)) (str (u/PSM-XFER-IN-CUSTODY)) (str (u/PSM-XFER-CONSUMED)) (str (u/PSM-XFER-SCRUBBED)) (str (u/PSM-EV-RESERVE)) (str (u/PSM-EV-DETACH)) (str (u/PSM-EV-ACCEPT-CUSTODY)) (str (u/PSM-EV-COMMIT)) (str (u/PSM-EV-FAIL-OR-EXPIRE)) (str (u/PSM-EV-RECLAIM)) (str (u/PSM-LOCK-HAL-GUARD)) (str (u/PSM-LOCK-DISPLAY-COORD)) (str (u/PSM-LOCK-SENSOR)) (str (u/PSM-LOCK-CONSENT-LEDGER)) (str (u/PSM-LOCK-MEDIA-SESSION)) (str (u/PSM-LOCK-DOMAIN-PROV)) (str (u/PSM-LOCK-FOCUS-REC)) (str (u/PSM-LOCK-PERMIT)) (str (u/PSM-VER-EV-BEGIN-UPDATE)) (str (u/PSM-VER-EV-PUBLISH)) (str (u/PSM-VER-EV-CRASH-STALL)) (str (u/PSM-VER-EV-RECOVER-PUBLISH)) (str (u/PSM-SESSION-UNLOCKED)) (str (u/PSM-QSTATE-RUNNING)) (str (u/PSM-QSTATE-PENDING)) (str (u/PSM-QSTATE-QUARANTINED)) (str (u/PSM-QSTATE-RECOVERING))) ",")))
+
+;; Run the os.ui_proto_sm fixture in the same order on each target.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (consts)
+    (o/row "cap-neg" (str (u/os-ui-psm-xfer-resv-cap -1)))
+    (o/row "cap-0" (str (u/os-ui-psm-xfer-resv-cap 0)))
+    (o/row "cap-1" (str (u/os-ui-psm-xfer-resv-cap 1)))
+    (o/row "cap-2" (str (u/os-ui-psm-xfer-resv-cap 2)))
+    (o/row "cap-63" (str (u/os-ui-psm-xfer-resv-cap 63)))
+    (o/row "cap-64" (str (u/os-ui-psm-xfer-resv-cap 64)))
+    (o/row "cap-65" (str (u/os-ui-psm-xfer-resv-cap 65)))
+    (reserve "res-frame" 1 5000 100000 4 0 0 0 5000 1 0)
+    (reserve "res-out-9" 1 5000 100000 4 9 0 0 5000 1 0)
+    (reserve "res-out-10" 1 5000 100000 4 10 0 0 5000 1 0)
+    (reserve "res-env-15" 1 5000 100000 4 0 15 0 5000 1 0)
+    (reserve "res-env-16" 1 5000 100000 4 0 16 0 5000 1 0)
+    (reserve "res-envbytes-exact" 1 5000 100000 4 0 0 60536 5000 1 0)
+    (reserve "res-envbytes-over" 1 5000 100000 4 0 0 60537 5000 1 0)
+    (reserve "res-no-credit" 1 5000 100000 4 0 0 0 5000 0 0)
+    (reserve "res-frame-over" 1 100001 100000 4 0 0 0 5000 1 0)
+    (reserve "res-frame-0" 1 0 100000 4 0 0 0 5000 1 0)
+    (reserve "res-purpose-3" 3 5000 100000 4 0 0 0 5000 1 0)
+    (reserve "res-surfaces-65" 1 5000 100000 65 0 0 0 5000 1 0)
+    (reserve "res-maxframe-0" 1 5000 0 4 0 0 0 5000 1 0)
+    (reserve "res-audio" 2 16384 0 4 0 0 0 100 0 0)
+    (reserve "res-audio-over" 2 16385 0 4 0 0 0 100 0 0)
+    (reserve "res-audio-staged-exact" 2 16384 0 4 0 0 0 100 0 49152)
+    (reserve "res-audio-staged-over" 2 16384 0 4 0 0 0 100 0 49153)
+    (reserve "res-audio-0" 2 0 0 4 0 0 0 100 0 0)
+    (outbound "out-6" 6 100 50 1000 99 999999)
+    (outbound "out-7" 7 100 50 1000 99 999999)
+    (outbound "out-8" 8 100 50 1000 99 999999)
+    (outbound "out-9" 9 100 50 1000 99 999999)
+    (outbound "out-exact" 0 950 50 1000 8 1000)
+    (outbound "out-over" 0 951 50 1000 0 0)
+    (outbound "out-cap-0" 0 0 1 0 0 0)
+    (outbound "out-neg" -1 0 1 1000 0 0)
+    (token "tok-ready" 1 500 500 0)
+    (token "tok-short" 1 500 499 0)
+    (token "tok-long" 1 500 501 0)
+    (token "tok-retire" 1 500 500 1)
+    (token "tok-bad-retire" 1 500 500 2)
+    (token "tok-detached" 2 500 500 0)
+    (token "tok-retired" 3 500 500 1)
+    (token "tok-none" 0 500 500 0)
+    (token "tok-max" 1 4503599627370495 4503599627370495 0)
+    (token "tok-over" 1 4503599627370496 4503599627370496 0)
+    (state "state--1" -1)
+    (state "state-0" 0)
+    (state "state-1" 1)
+    (state "state-2" 2)
+    (state "state-3" 3)
+    (state "state-4" 4)
+    (state "state-5" 5)
+    (state "state-6" 6)
+    (seq "seq-0" 0 1)
+    (seq "seq-1" 1 1)
+    (seq "seq-1-abort" 1 0)
+    (seq "seq-2" 2 1)
+    (seq "seq-3-badcommit" 3 2)
+    (seq "seq-neg" -2 1)
+    (seq "seq-max-1" 4503599627370494 1)
+    (seq "seq-max" 4503599627370495 1)
+    (seq "seq-over" 4503599627370496 1)
+    (seq "seq-mid" 123456 0)
+    (reader "read-ok" 4 4 1 7 7 9 9)
+    (reader "read-torn" 4 6 1 7 7 9 9)
+    (reader "read-odd" 5 5 1 7 7 9 9)
+    (reader "read-unpub" 4 4 0 7 7 9 9)
+    (reader "read-sid" 4 4 1 7 8 9 9)
+    (reader "read-epoch" 4 4 1 7 7 9 10)
+    (reader "read-sid0" 4 4 1 0 0 9 9)
+    (reader "read-max" 4503599627370494 4503599627370494 1 4503599627370495 4503599627370495 4503599627370495 4503599627370495)
+    (dag "dag-2-4" 2 0 4)
+    (dag "dag-3-4" 3 0 4)
+    (dag "dag-4-4" 4 0 4)
+    (dag "dag-5-4" 5 0 4)
+    (dag "dag-first" 0 0 1)
+    (dag "dag-last" 6 0 7)
+    (dag "dag-hal" 0 1 4)
+    (dag "dag-hal-leaf" 0 1 7)
+    (dag "dag-hal-held" 1 1 7)
+    (dag "dag-badlock" 0 0 8)
+    (dag "dag-lock0" 0 0 0)
+    (dag "dag-held8" 8 0 7)
+    (dag "dag-heldneg" -1 0 7)
+    (ver "ver-begin" 4 0 4)
+    (ver "ver-publish" 5 1 5)
+    (ver "ver-crash" 5 2 4)
+    (ver "ver-recover" 5 3 6)
+    (ver "ver-begin-odd" 5 0 5)
+    (ver "ver-publish-even" 4 1 4)
+    (ver "ver-bad-ev" 4 9 4)
+    (ver "ver-max-1" 4503599627370494 0 4503599627370494)
+    (ver "ver-max" 4503599627370495 1 4503599627370495)
+    (ver "ver-zero" 0 0 0)
+    (ver "ver-neg" -2 0 -2)
+    (burn "burn-at" 1 1 7 7 9 9 1000 1000 1 0 0 4 4)
+    (burn "burn-below" 1 1 7 7 9 9 999 1000 1 0 0 4 4)
+    (burn "burn-over" 1 1 7 7 9 9 1001 1000 1 0 0 4 4)
+    (burn "burn-spent" 0 1 7 7 9 9 1000 1000 1 0 0 4 4)
+    (burn "burn-target" 1 0 7 7 9 9 1000 1000 1 0 0 4 4)
+    (burn "burn-gen" 1 1 7 8 9 9 1000 1000 1 0 0 4 4)
+    (burn "burn-epoch" 1 1 7 7 9 10 1000 1000 1 0 0 4 4)
+    (burn "burn-locked" 1 1 7 7 9 9 1000 1000 0 0 0 4 4)
+    (burn "burn-framed" 1 1 7 7 9 9 1000 1000 1 1 0 4 4)
+    (burn "burn-pending" 1 1 7 7 9 9 1000 1000 1 0 1 4 4)
+    (burn "burn-quarantined" 1 1 7 7 9 9 1000 1000 1 0 2 4 4)
+    (burn "burn-recovering" 1 1 7 7 9 9 1000 1000 1 0 3 4 4)
+    (burn "burn-odd-ver" 1 1 7 7 9 9 1000 1000 1 0 0 5 5)
+    (burn "burn-torn" 1 1 7 7 9 9 1000 1000 1 0 0 4 6)
+    (burn "burn-gen0" 1 1 0 0 9 9 1000 1000 1 0 0 4 4)
+    (burn "burn-now-neg" 1 1 7 7 9 9 -1 1000 1 0 0 4 4)
+    (burn "burn-max" 1 1 4503599627370495 4503599627370495 4503599627370495 4503599627370495 4503599627370495 4503599627370495 1 0 0 4503599627370494 4503599627370494)
+    (o/row "spent-burned" (str (u/os-ui-psm-burn-next-spent 1 1)))
+    (o/row "spent-kept" (str (u/os-ui-psm-burn-next-spent 1 0)))
+    (o/row "spent-odd-ok" (str (u/os-ui-psm-burn-next-spent 1 2)))
+    (o/row "spent-gone" (str (u/os-ui-psm-burn-next-spent 0 0)))
+    (o/row "spent-bad" (str (u/os-ui-psm-burn-next-spent 3 0)))
+    (print "complete")
+    0))
