@@ -1,0 +1,879 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/rt_aln/wire_oracle/wire_oracle_test.aln -- C-oracle differential audit for ext/ml/rt_aln/wire.
+;;;
+;;; Run with:
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --lib-dir ext/ml/rt_aln/dist_shm_bin --lib-dir ext/ml/rt_aln/cuda_pretrain \
+;;;     --file tests/ml/rt_aln/wire_oracle/wire_oracle_test.aln \
+;;;     --link-exe /tmp/wire_oracle_test --link-lib dl --link-lib pthread --link-lib m
+;;;
+;;; Rows marked [C] were produced directly by compiling and executing the real
+;;; shipped C: a disposable -O2 C harness that #includes ext/ml/rt_common.h
+;;; (rt_parse_u64/i64/int/hex_u64/fmt_u64 wrappers, RT_MAX literals) and
+;;; ext/ml/rt_cuda_xform_ops.h (rt_xf_f64, the finite-float twin) and ext/ml/rt_shm.h
+;;; (RtShmHeader layout, constants, rt_shm_write_text), linked against the
+;;; freestanding leaf objects compiled from ext/ml/kernels/rt_common_leaves.aln
+;;; (xa-cmn-*), rt_daemon_leaves_wire.aln (w7rt_*) and
+;;; rt_wave_mods/rt_w4d_fa4_shm_rq_leaves.aln (w4d_shm_*). The harness output was
+;;; diffed twice and matched byte for byte; the harness itself was deleted
+;;; before commit, and its outputs are pinned below.
+;;; Rows marked [C] compare a shipped Alien call against its pinned C value,
+;;; so a change on either side fails loudly. Rows marked [A] assert Alien-only
+;;; contracts with no shipped C twin. Test-local helpers only format bytes
+;;; for comparison; they implement no parser, clamp, or header logic, and no
+;;; row transcribes a literal without a shipped twin.
+;;;
+;;; Deliberate deviations kept on purpose (Alien is the contract owner):
+;;;   - C parse wrappers using strlen truncate at an embedded NUL ("7" before
+;;;     NUL parses); wire framing rejects NUL lines upstream, so the Alien
+;;;     parsers return nil there (see deviation rows).
+;;;   - The finite-float twin is rt_xf_f64 (ext/ml/rt_cuda_xform_ops.h), not
+;;;     rt_parse_f64_str. Both accept the exact binary64 subnormal 0x1p-1074
+;;;     (bits 1), both refuse inexact subnormals such as 1e-320 and 5e-324 and
+;;;     underflow-to-zero such as 1e-999, and both skip leading blanks like
+;;;     strtod, so those rows are parity and pinned under [C].
+;;;   - Socket EOF surfaces the unterminated tail with status eof; the C
+;;;     daemon drops it. The status, never ok, says not to run it.
+;;;   - The Alien daemon header carries flags 10 (liveness plus the worker
+;;;     stop capability); w4d_shm_init_hdr writes 2. Version 2 peers ignore
+;;;     the extra bit, which is the whole point of the capability.
+;;;   - wire-line-* and shm-* status codes are Alien layering; only the
+;;;     C-backed spellings (ERR_IO, ERR_TOO_LARGE, ERR_INVALID_ARG,
+;;;     ERR_STALE_HANDLE, ERR_CLOSED) match a shipped C string.
+;;;
+;;; One genuine C parity divergence was found and fixed: dist_shm_bin_codec
+;;; fmt-ok-u64 formats a negative handle with a sign ("OK -1") while
+;;; w4d_shm_fmt_ok_u64 formats the unsigned bits ("OK 18446744073709551615").
+;;; Handles are always non-negative in production; the fix restores the
+;;; claimed byte-for-byte mirror, and the [C] row fmtok/neg pins it.
+(import wire.transport :as tr)
+(import wire.shm_ring :as ring)
+(import dist_shm_bin_codec :as c)
+(import pretrain_wire :as w)
+(import core.error :as e)
+
+(extern-c c-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+
+;; Raises with the failed check's name.
+(def- check ((label str) (ok bool)) -> i64
+  (if ok 1 (error (cat "wire-oracle: " label))))
+
+;; Fails loudly unless got equals the C-pinned want.
+(def- same ((label str) (got any) (want any)) -> i64
+  (if (equal got want) 1
+    (error (cat "wire-oracle: " label ": expected " (format-sexp want)
+                ", got " (format-sexp got)))))
+
+;; hex output helpers for binary echoes (bytes built programmatically).
+(def- hexbyte ((b i64)) -> str
+  (let ((h "0123456789abcdef"))
+    (cat (sub h (fxshr b 4) (fx+ (fxshr b 4) 1))
+         (sub h (fxand b 15) (fx+ (fxand b 15) 1)))))
+(def- hexstr ((s str) (i i64)) -> str
+  (if (fx>= i (len s)) ""
+    (cat (hexbyte (byte s i)) (hexstr s (fx+ i 1)))))
+(def- hexptr ((base i64) (n i64) (i i64)) -> str (!ffi)
+  (if (fx>= i n) ""
+    (cat (hexbyte (ffi-read-u8 base i)) (hexptr base n (fx+ i 1)))))
+
+;; One byte as a one-byte string; never a raw non-ASCII literal in source.
+(def- byte1 ((b i64)) -> str (bytes-byte b))
+
+;; ---------------------------------------------------------------------------
+;; Files, readers, and temp dirs (only in this test; never the shipped code).
+;; ---------------------------------------------------------------------------
+
+;; String of n copies of a one-character string.
+(def- rep-str ((ch str) (n i64)) -> str
+  (if (fx<= n 0) "" (cat ch (rep-str ch (fx- n 1)))))
+
+;; TMPDIR or the default temp root when the variable is unset or empty.
+;; Reads with a 4096 cap so a TMPDIR of 512 or more refuses cleanly in
+;; make-private-dir instead of trapping on an unterminated C string.
+(def- tmp-base () -> str (!ffi !try)
+  (let ((p (c-getenv "TMPDIR")))
+    (if (fx= p 0)
+      "/tmp"
+      (let* ((r (xa-try (lambda () (or (ffi-read-cstr p 4096) ""))))
+             (s (if (eq (at r 0) 'err) (rep-str "t" 600) (or (at r 1) ""))))
+        (if (equal s "") "/tmp" s)))))
+
+;; Private directory under $TMPDIR via mkdtemp; empty when creation fails.
+;; The template length is guarded before mkdtemp: a 512-byte read cap means a
+;; template of 512 or more bytes could create a directory whose name no read
+;; can return, leaving it behind with no cleanup installed. Refusing upfront
+;; keeps every path leak-free.
+(def- make-private-dir ((prefix str)) -> str (!ffi !try)
+  (let* ((tmpl (cat (tmp-base) "/" prefix "XXXXXX"))
+         (n (len tmpl)))
+    (if (fx>= n 512) ""
+      (let ((buf (c-malloc (fx+ n 1))))
+        (if (fx= buf 0) ""
+          (progn (ffi-write-bytes buf n tmpl)
+                 (ffi-write-u8 buf n 0)
+                 (let ((made (c-mkdtemp buf)))
+                   (if (fx= made 0) (progn (c-free buf) "")
+                     (let ((dir (or (ffi-read-cstr made 512) "")))
+                       (c-free buf)
+                       dir)))))))))
+
+;; Unprivileged host kind for O_NOFOLLOW, matching wire.transport.
+(def- host-is-a64 () -> bool !ffi
+  (let* ((ub (c-malloc 1024)))
+    (if (fx= ub 0) nil
+      (let ((rc (c-uname ub)))
+        (if (fx= rc 0)
+          (let ((machine (or (ffi-read-cstr (u64+ ub 260) 65) "")))
+            (progn (c-free ub) (equal machine "aarch64")))
+          (progn (c-free ub) nil))))))
+
+;; True on Darwin, from sysname at offset 0 of struct utsname.
+(def- host-is-darwin () -> bool !ffi
+  (let* ((ub (c-malloc 1024)))
+    (if (fx= ub 0) nil
+      (let ((rc (c-uname ub)))
+        (if (fx= rc 0)
+          (let ((sys (or (ffi-read-cstr ub 65) "")))
+            (progn (c-free ub) (equal sys "Darwin")))
+          (progn (c-free ub) nil))))))
+
+;; O_RDONLY | O_NOFOLLOW | O_CLOEXEC for the readback open. Linux x86-64
+;; uses 131072 for NOFOLLOW, Linux aarch64 uses 32768, and Darwin uses 256
+;; for NOFOLLOW with 16777216 for CLOEXEC; CLOEXEC is 524288 on Linux.
+(def- read-flags () -> i64 !ffi
+  (cond
+    ((host-is-darwin) 16777472)
+    ((host-is-a64) 557056)
+    (t 655360)))
+
+;; O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC for exclusive files.
+(def- excl-flags () -> i64 !ffi
+  (if (host-is-a64) 557250 655554))
+
+;; Writes str into a temp file, opens it O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+;; unlinks it, returns the fd.
+;; Creation uses O_CREAT | O_EXCL | O_NOFOLLOW so a planted symlink or an
+;; existing entry fails loudly instead of being truncated. The readback uses
+;; O_NOFOLLOW | O_CLOEXEC so a swapped-in link fails instead of opening.
+(def- tempfile ((bytes str) (n i64) (path str)) -> i64 !ffi
+  (let ((wfd (c-open path (excl-flags) 384)))
+    (if (fx< wfd 0)
+      -1
+      (let ((buf (c-malloc (if (fx= n 0) 1 n))))
+        (if (fx= buf 0)
+          (progn (c-close wfd) (c-unlink path) -1)
+          (progn (ffi-write-bytes buf n bytes)
+                 (let ((wr (c-write wfd buf n)))
+                   (c-free buf)
+                   (c-close wfd)
+                   (if (not (fx= wr n))
+                     (progn (c-unlink path) -1)
+                     (let ((rfd (c-open path (read-flags) 0)))
+                       (c-unlink path)
+                       (if (fx< rfd 0) -1 rfd))))))))))
+
+;; Best-effort removal of the private directory and its known files.
+(def- cleanup-dir ((dir str)) -> i64 !ffi
+  (progn (c-unlink (cat dir "/linebuf.bin"))
+         (c-unlink (cat dir "/rpc.shm"))
+         (c-unlink (cat dir "/b1"))
+         (c-rmdir dir)
+         0))
+
+;; Saved TMPDIR value or nil when unset. Reads with a 4096 cap under xa-try
+;; so a hostile long value never traps the saver itself.
+(def- tmpdir-save-old () -> (? str) (!ffi !try)
+  (let ((oldp (c-getenv "TMPDIR")))
+    (if (fx= oldp 0) nil
+      (let ((r (xa-try (lambda () (or (ffi-read-cstr oldp 4096) nil)))))
+        (if (eq (at r 0) 'err) nil (at r 1))))))
+
+;; Restores a saved TMPDIR value, failing loudly so a broken restore never
+;; leaks into later rows.
+(def- tmpdir-restore-old ((old (? str))) -> i64 (!ffi !try)
+  (let ((rc (if (null old) (c-unsetenv "TMPDIR") (c-setenv "TMPDIR" old 1))))
+    (if (not (fx= rc 0)) (error "wire-oracle: A/tmpdir/restore") 0)))
+
+;; 78-byte TMPDIR under /tmp, unique per process. Errors loudly on mkdir
+;; failure so a leftover never passes silently.
+(def- make-tmpdir-78 () -> str (!io !try !ffi)
+  (let* ((base (cat "w" (str (tr/daemon-pid)) "-"))
+         (comp (cat base (rep-str "a" (fx- 73 (len base)))))
+         (p (cat "/tmp/" comp)))
+    (if (not (fx= (c-mkdir p 448) 0))
+      (error (cat "wire-oracle: A/tmpdir/mkdir78: " p))
+      p)))
+
+;; Three-level TMPDIR under /tmp with last component last-n bytes.
+;; Full length is 407 + last-n. Errors loudly, removing partial parents.
+(def- make-tmpdir-3 ((last-n i64)) -> str (!io !try !ffi)
+  (let* ((base (cat "w" (str (tr/daemon-pid)) "-"))
+         (c1 (cat base (rep-str "a" (fx- 200 (len base)))))
+         (p1 (cat "/tmp/" c1))
+         (p2 (cat p1 "/" (rep-str "b" 200)))
+         (p3 (cat p2 "/" (rep-str "c" last-n))))
+    (cond
+      ((not (fx= (c-mkdir p1 448) 0))
+       (error (cat "wire-oracle: A/tmpdir/mkdir1: " p1)))
+      ((not (fx= (c-mkdir p2 448) 0))
+       (progn (c-rmdir p1) (error (cat "wire-oracle: A/tmpdir/mkdir2: " p2))))
+      ((not (fx= (c-mkdir p3 448) 0))
+       (progn (c-rmdir p2) (c-rmdir p1)
+              (error (cat "wire-oracle: A/tmpdir/mkdir3: " p3))))
+      (t p3))))
+
+;; 78-byte existing TMPDIR must allow make-private-dir. Swaps TMPDIR under
+;; unwind-protect, removes the private dir and the 78-byte parent checking
+;; rmdir codes, and restores TMPDIR even when a check fails.
+(def- tmpdir-success-78 () -> i64 (!io !try !ffi !fs-ro)
+  (let* ((tdir (make-tmpdir-78))
+         (old (tmpdir-save-old)))
+    (unwind-protect
+      (let ((setrc (c-setenv "TMPDIR" tdir 1)))
+        (if (not (fx= setrc 0))
+          (error "wire-oracle: A/tmpdir78/setenv")
+          (let ((got (make-private-dir "wire-oracle-")))
+            (if (equal got "")
+              (error "wire-oracle: A/tmpdir78/refused")
+              (let ((rm1 (c-rmdir got)))
+                (+ (same "A/tmpdir78/len" (len tdir) 78)
+                   (same "A/tmpdir78/rm-private" rm1 0)))))))
+      (progn (tmpdir-restore-old old)
+             (if (not (fx= (c-rmdir tdir) 0))
+               (error "wire-oracle: A/tmpdir78/rmdir") 0)))))
+
+;; Existing n-byte TMPDIR (407 + last-n) must allow make-private-dir.
+;; Removes the private dir plus all three levels checking rmdir codes.
+(def- tmpdir-success-3 ((last-n i64) (want-len i64) (label str)) -> i64 (!io !try !ffi !fs-ro)
+  (let* ((tdir (make-tmpdir-3 last-n))
+         (old (tmpdir-save-old)))
+    (unwind-protect
+      (let ((setrc (c-setenv "TMPDIR" tdir 1)))
+        (if (not (fx= setrc 0))
+          (error (cat "wire-oracle: " label "/setenv"))
+          (let ((got (make-private-dir "wire-oracle-")))
+            (if (equal got "")
+              (error (cat "wire-oracle: " label "/refused"))
+              (let ((rm1 (c-rmdir got)))
+                (+ (same (cat label "/len") (len tdir) want-len)
+                   (same (cat label "/rm-private") rm1 0)))))))
+      (progn
+        (tmpdir-restore-old old)
+        (let ((p2 (sub tdir 0 406))
+              (p1 (sub tdir 0 205)))
+          (cond
+            ((not (fx= (c-rmdir tdir) 0))
+             (error (cat "wire-oracle: " label "/rmdir3")))
+            ((not (fx= (c-rmdir p2) 0))
+             (error (cat "wire-oracle: " label "/rmdir2")))
+            ((not (fx= (c-rmdir p1) 0))
+             (error (cat "wire-oracle: " label "/rmdir1")))
+            (t 0)))))))
+
+;; Long existing TMPDIR (407 + last-n) must refuse before mkdtemp and leave
+;; its listing equal. Restores TMPDIR and removes all three levels checking
+;; rmdir codes under unwind-protect.
+(def- tmpdir-refusal-3 ((last-n i64) (want-len i64) (label str)) -> i64 (!io !try !ffi !fs-ro)
+  (let* ((tdir (make-tmpdir-3 last-n))
+         (old (tmpdir-save-old)))
+    (unwind-protect
+      (let ((setrc (c-setenv "TMPDIR" tdir 1)))
+        (if (not (fx= setrc 0))
+          (error (cat "wire-oracle: " label "/setenv"))
+          (let* ((before (sys-readdir tdir))
+                 (got (make-private-dir "wire-oracle-"))
+                 (after (sys-readdir tdir)))
+            (+ (same (cat label "/len") (len tdir) want-len)
+               (same (cat label "/refused") got "")
+               (same (cat label "/no-leak") after before)))))
+      (progn
+        (tmpdir-restore-old old)
+        (let ((p2 (sub tdir 0 406))
+              (p1 (sub tdir 0 205)))
+          (cond
+            ((not (fx= (c-rmdir tdir) 0))
+             (error (cat "wire-oracle: " label "/rmdir3")))
+            ((not (fx= (c-rmdir p2) 0))
+             (error (cat "wire-oracle: " label "/rmdir2")))
+            ((not (fx= (c-rmdir p1) 0))
+             (error (cat "wire-oracle: " label "/rmdir1")))
+            (t 0)))))))
+
+;; Long-TMPDIR guard: fixed-length TMPDIRs under /tmp refuse or succeed
+;; without depending on the caller's TMPDIR length. A 78-byte and a 485-byte
+;; TMPDIR must succeed; 493 bytes (493 + 19 == 512) is the exact refusal
+;; boundary; 512 and 600 bytes must refuse cleanly instead of trapping on an
+;; unterminated C string. Every TMPDIR swap runs under unwind-protect with
+;; rmdir codes checked, so nothing leaks even on error.
+(def- tmpdir-guard-no-leak ((dir str)) -> i64 (!io !try !ffi !fs-ro)
+  (+ (tmpdir-success-78)
+     (tmpdir-success-3 78 485 "A/tmpdir485")
+     (tmpdir-refusal-3 86 493 "A/tmpdir493")
+     (tmpdir-refusal-3 105 512 "A/tmpdir512")
+     (tmpdir-refusal-3 193 600 "A/tmpdir600")))
+
+;; ---------------------------------------------------------------------------
+;; [A] Alien wire constants, clamp, flags, statuses, names.
+;; ---------------------------------------------------------------------------
+(def- wire-constants () -> i64
+  (+ (same "A/max-line" (tr/transport-max-line-bytes) 16777216)
+     (same "A/max-blob" (tr/transport-max-blob-read-bytes) 268435456)
+     (same "A/default-cap" (ring/shm-ring-default-cap) 4194304)
+     (same "A/flags-8" (ring/FLAG-STOP-AWARE-WORKER) 8)
+     (same "A/flags-16" (ring/FLAG-STOP-AWARE-CLIENT) 16)
+     (same "A/flags-24" (ring/FLAG-STOP-AWARE) 24)
+     (same "A/wire-line-ok" (tr/wire-line-ok) 0)
+     (same "A/wire-line-eof" (tr/wire-line-eof) 1)
+     (same "A/wire-line-too-long" (tr/wire-line-too-long) 2)
+     (same "A/wire-line-io" (tr/wire-line-io) 3)
+     (same "A/wire-line-nul" (tr/wire-line-nul) 4)
+     (same "A/wire-line-cr" (tr/wire-line-cr) 5)
+     (same "A/wire-line-stopped" (tr/wire-line-stopped) 6)
+     (same "A/shm-status-0" (ring/shm-status-code 0) "OK")
+     (same "A/shm-status-1" (ring/shm-status-code 1) "ERR_TIMEOUT")
+     (same "A/shm-status-2" (ring/shm-status-code 2) "ERR_CLOSED")
+     (same "A/shm-status-3" (ring/shm-status-code 3) "ERR_IO")
+     (same "A/shm-status-4" (ring/shm-status-code 4) "ERR_PROTOCOL")
+     (same "A/shm-status-5" (ring/shm-status-code 5) "ERR_FULL")
+     (same "A/shm-status-6" (ring/shm-status-code 6) "ERR_TOO_LARGE")
+     (same "A/shm-status-7" (ring/shm-status-code 7) "ERR_STOPPED")
+     (same "A/shm-status-8" (ring/shm-status-code 8) "ERR_INVALID_ARG")
+     (same "A/shm-status-9" (ring/shm-status-code 9) "ERR_STALE_HANDLE")
+     (same "A/shm-status-10" (ring/shm-status-code 10) "ERR_IO")
+     (same "A/shm-status-11" (ring/shm-status-code 11) "ERR_INVALID_ARG")
+     (same "A/seq-mask" (c/seq-mask) 2147483647)
+     (same "A/bin-hdr" (c/bin-hdr) 12)
+     (same "A/bin-ok" (c/bin-ok) 0)
+     (same "A/bin-err" (c/bin-err) 255)
+     (same "A/cap-note" (c/cap-note) " (CUDA Graph capture aborted)")
+     (same "A/rpc-name" (c/rpc-name) "rpc.shm")
+     (same "A/bin-upload" (c/bin-upload) 1)
+     (same "A/bin-download" (c/bin-download) 2)
+     (same "A/bin-bulk" (c/bin-bulk) 3)
+     (same "A/bulk-read" (c/bulk-read) 1)
+     (same "A/index-ok" (c/index 5) 5)))
+
+;; Blob names: 1 to 255 bytes, one component, not dot entries.
+(def- wire-names () -> i64
+  (+ (same "A/name/simple" (tr/valid-blob-name? "blob_1") t)
+     (same "A/name/one" (tr/valid-blob-name? "a") t)
+     (same "A/name/empty" (tr/valid-blob-name? "") nil)
+     (same "A/name/dot" (tr/valid-blob-name? ".") nil)
+     (same "A/name/dotdot" (tr/valid-blob-name? "..") nil)
+     (same "A/name/slash" (tr/valid-blob-name? "a/b") nil)
+     (same "A/name/nul" (tr/valid-blob-name? (cat "a" (byte1 0) "b")) nil)
+     (same "A/name/dotdots" (tr/valid-blob-name? "a..b") t)))
+
+;; ---------------------------------------------------------------------------
+;; [C] clamp, constants, and header pins against the Alien twins.
+;; ---------------------------------------------------------------------------
+(def- clamp-battery ((cases (list (pair i64 i64)))) -> i64 (!io !try !ffi)
+  (if (null cases) 0
+    (let ((row (car cases)))
+      (+ (same (cat "C/clamp/" (str (car row)))
+               (ring/shm-ring-clamp-cap (car row)) (cdr row))
+         (same (cat "C/clamp-codec/" (str (car row)))
+               (c/shm-clamp-cap (car row)) (cdr row))
+         (clamp-battery (cdr cases))))))
+
+(def- C-clamp-pins () -> i64
+  (clamp-battery (list (cons 0 4194304)
+                          (cons 1 65536)
+                          (cons 65535 65536)
+                          (cons 65536 65536)
+                          (cons 65537 65600)
+                          (cons 100000 100032)
+                          (cons 4194304 4194304)
+                          (cons 33554369 33554432)
+                          (cons 33554370 33554432)
+                          (cons 33554432 33554432)
+                          (cons 33554433 33554432)
+                          (cons 67108864 33554432)
+                          (cons -1 33554432)
+                          (cons -100 33554432))))
+
+;; ---------------------------------------------------------------------------
+;; [C] codec mirrors: upload/download/bulk/text/fmt/note pins vs the twins.
+;; ---------------------------------------------------------------------------
+(def- upchk ((label str) (chk c/UploadChk) (code i64) (dt i64) (num i64) (exp i64)) -> i64
+  (+ (same (cat label "/code") (c/uploadchk-code chk) code)
+     (same (cat label "/dt") (c/uploadchk-dt chk) dt)
+     (same (cat label "/numel") (c/uploadchk-numel chk) num)
+     (same (cat label "/expected") (c/uploadchk-expected chk) exp)))
+
+(def- up-head ((dt i64) (num i64)) -> str
+  (cat (byte1 1) (byte1 dt) (byte1 0) (byte1 0)
+       (byte1 (fxand num 255)) (byte1 (fxand (fxshr num 8) 255))
+       (byte1 (fxand (fxshr num 16) 255)) (byte1 (fxand (fxshr num 24) 255))
+       (byte1 (fxand (fxshr num 32) 255)) (byte1 (fxand (fxshr num 40) 255))
+       (byte1 (fxand (fxshr num 48) 255)) (byte1 (fxand (fxshr num 56) 255))))
+
+(def- bulk-head ((flags i64) (flen i64) (rsv i64)) -> str
+  (cat (byte1 3) (byte1 flags) (byte1 0) (byte1 0)
+       (byte1 (fxand flen 255)) (byte1 (fxand (fxshr flen 8) 255))
+       (byte1 (fxand (fxshr flen 16) 255)) (byte1 (fxand (fxshr flen 24) 255))
+       (byte1 (fxand rsv 255)) (byte1 (fxand (fxshr rsv 8) 255))
+       (byte1 (fxand (fxshr rsv 16) 255)) (byte1 (fxand (fxshr rsv 24) 255))))
+
+(def- bulkchk ((label str) (chk c/BulkChk) (code i64) (flen i64) (chain i64) (ao i64)) -> i64
+  (+ (same (cat label "/code") (c/bulkchk-code chk) code)
+     (same (cat label "/flen") (c/bulkchk-flen chk) flen)
+     (same (cat label "/chain") (c/bulkchk-has-chain chk) chain)
+     (same (cat label "/ao") (c/bulkchk-append-out chk) ao)))
+
+;; The w4d leaves leave out untouched on refusal, so only the code matches C.
+;; The Alien codec zeroes sibling fields for the caller, not for the oracle.
+(def- upchk-code-only ((label str) (chk c/UploadChk) (code i64)) -> i64
+  (same (cat label "/code") (c/uploadchk-code chk) code))
+(def- bulkchk-code-only ((label str) (chk c/BulkChk) (code i64)) -> i64
+  (same (cat label "/code") (c/bulkchk-code chk) code))
+(def- dl-code-only ((label str) (got (pair int int)) (code i64)) -> i64
+  (same (cat label "/code") (car got) code))
+
+(def- C-codec-pins () -> i64
+  (+ ;; upload frames: [C] harness rows vs the codec twin
+     (upchk "C/up/ok" (c/check-upload (up-head 0 2) 20) 0 0 2 8)
+     (upchk-code-only "C/up/short" (c/check-upload (up-head 0 2) 11) -1)
+     (upchk-code-only "C/up/mismatch" (c/check-upload (up-head 0 2) 21) -4)
+     (upchk-code-only "C/up/baddt" (c/check-upload (up-head 10 1) 13) -2)
+     (upchk "C/up/bool" (c/check-upload (up-head 6 3) 15) 0 6 3 3)
+     (upchk "C/up/f64" (c/check-upload (up-head 1 1) 20) 0 1 1 8)
+     (upchk-code-only "C/up/f64short" (c/check-upload (up-head 1 1) 12) -4)
+     (upchk "C/up/f16" (c/check-upload (up-head 7 2) 16) 0 7 2 4)
+     (upchk "C/up/u8" (c/check-upload (up-head 9 5) 17) 0 9 5 5)
+     ;; 1-byte dtype numel overflow is -3, distinct from size mismatch -4:
+     ;; dtype 9 width 1 with numel 2^63 overflows the signed bound even
+     ;; though the request is exactly 12 bytes. Without the signed bound the
+     ;; Alien codec would answer -4 here.
+     (upchk-code-only "C/up/overflow64"
+       (c/check-upload
+         (cat (byte1 1) (byte1 9) (byte1 0) (byte1 0)
+              (byte1 0) (byte1 0) (byte1 0) (byte1 0)
+              (byte1 0) (byte1 0) (byte1 0) (byte1 128))
+         12)
+       -3)
+     ;; download requests: (12 bytes, handle 12345) at exactly req_len 12
+     (same "C/dl/ok" (c/check-dl-req (up-head 2 12345) 12) (cons 0 12345))
+     (dl-code-only "C/dl/short" (c/check-dl-req (up-head 2 12345) 11) -1)
+     (dl-code-only "C/dl/long" (c/check-dl-req (up-head 2 12345) 13) -1)
+     ;; download header fit check (resp 32 bytes: nbytes 20 fits, 21 refuses)
+     (same "C/dlhdr/edge" (c/write-dl-hdr-check 32 20) 12)
+     (same "C/dlhdr/small" (c/write-dl-hdr-check 11 0) -1)
+     (same "C/dlhdr/big" (c/write-dl-hdr-check 32 21) -1)
+     (same "C/dlhdr/cap0" (c/write-dl-hdr-check 0 0) -1)
+     ;; bulk frames
+     (bulkchk "C/bulk/chain" (c/check-bulk (bulk-head 0 4 0) 24) 0 4 1 0)
+     (bulkchk "C/bulk/append" (c/check-bulk (bulk-head 1 4 0) 24) 0 4 1 1)
+     (bulkchk "C/bulk/noupd" (c/check-bulk (bulk-head 0 0 0) 20) 1 0 1 0)
+     (bulkchk "C/bulk/empty" (c/check-bulk (bulk-head 0 0 0) 12) -2 0 0 0)
+     (bulkchk-code-only "C/bulk/badflag" (c/check-bulk (bulk-head 2 4 0) 24) -1)
+     (bulkchk-code-only "C/bulk/rsv" (c/check-bulk (bulk-head 0 4 1) 24) -1)
+     (bulkchk-code-only "C/bulk/over" (c/check-bulk (bulk-head 0 99 0) 24) -1)
+     ;; OK reply formatting, including the negative-handle parity fix
+     (same "C/fmtok/12345" (c/fmt-ok-u64 12345 64) "OK 12345\n")
+     (same "C/fmtok/0" (c/fmt-ok-u64 0 64) "OK 0\n")
+     (same "C/fmtok/7" (c/fmt-ok-u64 7 64) "OK 7\n")
+     (same "C/fmtok/clip5" (c/fmt-ok-u64 12345 5) "OK 12")
+     (same "C/fmtok/cap0" (c/fmt-ok-u64 12345 0) "")
+     (same "C/fmtok/neg" (c/fmt-ok-u64 -1 64) "OK 18446744073709551615\n")
+     (same "C/fmtok/neg2" (c/fmt-ok-u64 -123 64) (cat "OK " (str 18446744073709551493) "\n"))
+     (same "C/fmtok/min" (c/fmt-ok-u64 -9223372036854775808 64) "OK 9223372036854775808\n")
+     (same "C/fmtok/negclip5" (c/fmt-ok-u64 -1 5) "OK 18")
+     (same "C/fmtok/minclip8" (c/fmt-ok-u64 -9223372036854775808 8) "OK 92233")
+     ;; text validation with NUL/CR/LF priority
+     (same "C/text/abc" (c/validate-text-line "abc") 3)
+     (same "C/text/abc-lf" (c/validate-text-line "abc\n") 3)
+     (same "C/text/embed-lf" (c/validate-text-line "a\nb") -3)
+     (same "C/text/cr" (c/validate-text-line "a\rb") -2)
+     (same "C/text/lf-only" (c/validate-text-line "\n") 0)
+     (same "C/text/empty" (c/validate-text-line "") 0)
+     (same "C/text/nul0" (c/validate-text-line (byte1 0)) -1)
+     (same "C/text/cr-only" (c/validate-text-line "\r") -2)
+     (same "C/text/lf2" (c/validate-text-line "\n\n") -3)
+     (same "C/text/a-lf" (c/validate-text-line "a\n") 1)
+     (same "C/text/a-crlf" (c/validate-text-line "a\r\n") -2)
+     (same "C/text/cr-lf" (c/validate-text-line "a\rb\n") -2)
+     (same "C/text/nulmid" (c/validate-text-line (cat "a" (byte1 0) "bcd")) -1)
+     (same "C/text/cr-nul" (c/validate-text-line (cat "a" (byte1 13) (byte1 0) "bc")) -1)
+     (same "C/text/high80" (c/validate-text-line (cat "x" (byte1 128) "y")) 3)
+     (same "C/text/del" (c/validate-text-line (cat "x" (byte1 127) "y")) 3)
+     (same "C/text/ctrl1" (c/validate-text-line (cat "x" (byte1 1) "y")) 3)
+     ;; capture note append and error text clipping
+     (same "C/note/text" (c/append-cap-note "ERR 0 0 ERR_PARSE bad\n" 128 t)
+       "ERR 0 0 ERR_PARSE bad (CUDA Graph capture aborted)\n")
+     (same "C/note/bin" (c/append-cap-note "ERR 0 0 ERR_PARSE bad" 128 nil)
+       "ERR 0 0 ERR_PARSE bad (CUDA Graph capture aborted)")
+     (same "C/note/tiny" (c/append-cap-note "ERR 0 0 ERR_PARSE bad" 30 t)
+       "ERR 0 0 ERR_PARSE bad")
+     (same "C/writetext/hello" (c/write-text "hello" 32) "hello")
+     (same "C/writetext/clip" (c/write-text "hello" 3) "hel")
+     (same "C/writetext/empty" (c/write-text "" 32) "")
+     (same "C/writetext/cap0" (c/write-text "hello" 0) "")))
+
+;; ---------------------------------------------------------------------------
+;; [C] integer parsing: pretrain twins against the harness battery.
+;; ---------------------------------------------------------------------------
+(def- C-parse-u64 () -> i64
+  (+ (same "C/u64/zero" (w/parse-u64 "0") 0)
+     (same "C/u64/leadzeros" (w/parse-u64 "0000000000000000000000007") 7)
+     (same "C/u64/max" (w/parse-u64 "18446744073709551615") 18446744073709551615)
+     (same "C/u64/maxplus" (w/parse-u64 "18446744073709551616") nil)
+     (same "C/u64/huge" (w/parse-u64 "99999999999999999999999999999") nil)
+     (same "C/u64/plus" (w/parse-u64 "+7") nil)
+     (same "C/u64/minus" (w/parse-u64 "-7") nil)
+     (same "C/u64/leadsp" (w/parse-u64 " 7") nil)
+     (same "C/u64/trailsp" (w/parse-u64 "7 ") nil)
+     (same "C/u64/tab" (w/parse-u64 "\t7") nil)
+     (same "C/u64/junk" (w/parse-u64 "7x") nil)
+     (same "C/u64/empty" (w/parse-u64 "") nil)
+     (same "C/u64/hex" (w/parse-u64 "0x10") nil)
+     (same "C/u64/high80" (w/parse-u64 (byte1 128)) nil)
+     (same "C/u64/trailff" (w/parse-u64 (cat "7" (byte1 255))) nil)
+     (same "C/u64/ctrl1" (w/parse-u64 (cat (byte1 1) "7")) nil)))
+
+;; Deviation: the C wrapper gives 7 for "7 NUL x" (strlen); Alien gives nil.
+(def- A-parse-u64-nul () -> i64
+  (same "A/u64/nul-deviation" (w/parse-u64 (cat "7" (byte1 0) "x")) nil))
+
+(def- C-parse-i64 () -> i64
+  (+ (same "C/i64/max" (w/parse-i64 "9223372036854775807") 9223372036854775807)
+     (same "C/i64/maxplus" (w/parse-i64 "9223372036854775808") nil)
+     (same "C/i64/min" (w/parse-i64 "-9223372036854775808") -9223372036854775808)
+     (same "C/i64/minminus" (w/parse-i64 "-9223372036854775809") nil)
+     (same "C/i64/neg42" (w/parse-i64 "-42") -42)
+     (same "C/i64/minuszero" (w/parse-i64 "-0") 0)
+     (same "C/i64/zero" (w/parse-i64 "0") 0)
+     (same "C/i64/plus" (w/parse-i64 "+7") nil)
+     (same "C/i64/lone" (w/parse-i64 "-") nil)
+     (same "C/i64/empty" (w/parse-i64 "") nil)
+     (same "C/i64/leadsp" (w/parse-i64 " -7") nil)
+     (same "C/i64/leadzerosneg" (w/parse-i64 "-0009223372036854775808")
+           -9223372036854775808)
+     (same "C/i64/hex" (w/parse-i64 "0x10") nil)))
+
+(def- C-parse-int () -> i64
+  (+ (same "C/int/max" (w/parse-int "2147483647") 2147483647)
+     (same "C/int/maxplus" (w/parse-int "2147483648") nil)
+     (same "C/int/min" (w/parse-int "-2147483648") -2147483648)
+     (same "C/int/minminus" (w/parse-int "-2147483649") nil)
+     (same "C/int/neg42" (w/parse-int "-42") -42)
+     (same "C/int/zero" (w/parse-int "0") 0)
+     (same "C/int/plus" (w/parse-int "+1") nil)))
+
+;; finite-float is compared by trap-free bits only, never by printing.
+;; local bit pattern of the accepted value (nil means refused).
+(def- ff-bits ((s str)) -> any
+  (let ((v (w/finite-float s)))
+    (if (null v) nil (f64->bits v))))
+
+(def- C-parse-f64 () -> i64
+  (+ (same "C/f64/1.5" (ff-bits "1.5") 4609434218613702656)
+     (same "C/f64/dot5" (ff-bits ".5") 4602678819172646912)
+     (same "C/f64/5dot" (ff-bits "5.") 4617315517961601024)
+     (same "C/f64/neg" (ff-bits "-1.5") 13832806255468478464)
+     (same "C/f64/plus" (ff-bits "+1") 4607182418800017408)
+     (same "C/f64/zeroe999" (ff-bits "0e999") 0)
+     (same "C/f64/ovf" (ff-bits "1e999") nil)
+     (same "C/f64/e309" (ff-bits "1e309") nil)
+     (same "C/f64/max" (ff-bits "1.7976931348623157e308") 9218868437227405311)
+     (same "C/f64/maxplus" (ff-bits "1.7976931348623159e308") nil)
+     (same "C/f64/hexnop" (ff-bits "0x1.8") 4609434218613702656)
+     (same "C/f64/hexp" (ff-bits "0x1.8p1") 4613937818241073152)
+     (same "C/f64/hexover" (ff-bits "0x1p1024") nil)
+     (same "C/f64/minsub-exact" (ff-bits "0x1p-1074") 1)
+     (same "C/f64/minsub-1050" (ff-bits "0x1p-1050") 16777216)
+     (same "C/f64/subnormal" (ff-bits "1e-320") nil)
+     (same "C/f64/minsub-inexact" (ff-bits "5e-324") nil)
+     (same "C/f64/under" (ff-bits "1e-999") nil)
+     (same "C/f64/leadsp" (ff-bits " 1.5") 4609434218613702656)
+     (same "C/f64/inf" (ff-bits "inf") nil)
+     (same "C/f64/negninf" (ff-bits "-inf") nil)
+     (same "C/f64/infinity" (ff-bits "infinity") nil)
+     (same "C/f64/nan" (ff-bits "nan") nil)
+     (same "C/f64/nanpay" (ff-bits "nan(123_abc)") nil)
+     (same "C/f64/trailsp" (ff-bits "1.5 ") nil)
+     (same "C/f64/ties" (ff-bits "9007199254740993") 4845873199050653696)
+     (same "C/f64/longdig" (ff-bits "0.30000000000000004") 4599075939470750516)
+     (same "C/f64/empty" (ff-bits "") nil)
+     (same "C/f64/x" (ff-bits "x") nil)
+     (same "C/f64/junk" (ff-bits "1.5x") nil)
+     (same "C/f64/ealone" (ff-bits "1e") nil)
+     (same "C/f64/e5" (ff-bits "e5") nil)
+     (same "C/f64/dot" (ff-bits ".") nil)
+     (same "C/f64/negdot5" (ff-bits "-.5") 13826050856027422720)
+     (same "C/f64/comma" (ff-bits "1,5") nil)
+     (same "C/f64/hexneg" (ff-bits "-0x1.8p1") 13837309855095848960)
+     (same "C/f64/negzero" (ff-bits "-0.0") 9223372036854775808)))
+
+;; The oracle pins only shipped calls. Conversions, framing stores, reply
+;; stores, header verb flags, and shm constants live in their own suites with
+;; shipped twins; this file asserts no literal-only transcription row.
+
+;; ---------------------------------------------------------------------------
+;; [A] line reader over real bytes (file-backed like the C recv loop).
+;; ---------------------------------------------------------------------------
+(def- wire-line-reader ((dir str)) -> i64 (!io !try !ffi)
+  (let* ((path (cat dir "/linebuf.bin"))
+         (fd (tempfile "hello\nworld" 11 path)))
+    (if (fx< fd 0)
+      (check "A/line-open" nil)
+      (let* ((r (tr/fd-reader-new fd))
+             (w1 (tr/fd-read-line! r 16777216))
+             (w2 (tr/fd-read-line! r 16777216))
+             (w3 (tr/fd-read-line! r 16777216)))
+        (+ (same "A/line/hello" (tr/WireLine-status w1) (tr/wire-line-ok))
+           (same "A/line/hello-text" (tr/WireLine-text w1) "hello")
+           (same "A/line/eof" (tr/WireLine-status w2) (tr/wire-line-eof))
+           (same "A/line/eof-text" (tr/WireLine-text w2) "world")
+           (same "A/line/eof2" (tr/WireLine-status w3) (tr/wire-line-eof))
+           (same "A/line/eof2-text" (tr/WireLine-text w3) "")
+           (progn (tr/fd-reader-free! r) (c-close fd) 0))))))
+
+(def- wire-line-adversarial ((dir str)) -> i64 (!io !try !ffi)
+  (let* ((path (cat dir "/linebuf.bin"))
+         (nul-line (cat "a" (byte1 0) "b\nOK\n"))
+         (fd (tempfile nul-line (len nul-line) path))
+         (r (tr/fd-reader-new fd))
+         (w1 (tr/fd-read-line! r 16777216))
+         (w2 (tr/fd-read-line! r 16777216)))
+    (+ (same "A/line/nul-st" (tr/WireLine-status w1) (tr/wire-line-nul))
+       (same "A/line/nul-text" (hexstr (tr/WireLine-text w1) 0) "610062")
+       (same "A/line/nul-next" (tr/WireLine-status w2) (tr/wire-line-ok))
+       (same "A/line/nul-next-text" (tr/WireLine-text w2) "OK")
+       (progn (tr/fd-reader-free! r) (c-close fd) 0))))
+
+(def- wire-line-cr-and-priority ((dir str)) -> i64 (!io !try !ffi)
+  (let* ((path (cat dir "/linebuf.bin"))
+         (cr-line (cat "a" (byte1 13) "b\n"))
+         (both-line (cat "a" (byte1 13) (byte1 0) "b\n"))
+         (high-line (cat "x" (byte1 128) (byte1 255))))
+    (+
+      (let* ((fd (tempfile cr-line (len cr-line) path))
+             (r (tr/fd-reader-new fd))
+             (w (tr/fd-read-line! r 16777216)))
+        (+ (same "A/line/cr-st" (tr/WireLine-status w) (tr/wire-line-cr))
+           (same "A/line/cr-text" (hexstr (tr/WireLine-text w) 0) "610d62")
+           (progn (tr/fd-reader-free! r) (c-close fd) 0)))
+      (let* ((fd (tempfile both-line (len both-line) path))
+             (r (tr/fd-reader-new fd))
+             (w (tr/fd-read-line! r 16777216)))
+        (+ (same "A/line/crnul-st" (tr/WireLine-status w) (tr/wire-line-nul))
+           (progn (tr/fd-reader-free! r) (c-close fd) 0)))
+      (let* ((fd (tempfile high-line (len high-line) path))
+             (r (tr/fd-reader-new fd))
+             (w (tr/fd-read-line! r 16777216)))
+        (+ (same "A/line/high-eof" (tr/WireLine-status w) (tr/wire-line-eof))
+           (same "A/line/high-text" (hexstr (tr/WireLine-text w) 0) "7880ff")
+           (progn (tr/fd-reader-free! r) (c-close fd) 0))))))
+
+(def- wire-line-caps ((dir str)) -> i64 (!io !try !ffi)
+  (let* ((path (cat dir "/linebuf.bin")))
+    (+
+      (let* ((fd (tempfile "1234\n" 5 path))
+             (r (tr/fd-reader-new fd))
+             (w (tr/fd-read-line! r 5)))
+        (+ (same "A/line/cap-exact" (tr/WireLine-status w) (tr/wire-line-ok))
+           (same "A/line/cap-exact-text" (tr/WireLine-text w) "1234")
+           (progn (tr/fd-reader-free! r) (c-close fd) 0)))
+      (let* ((fd (tempfile "12345\n" 6 path))
+             (r (tr/fd-reader-new fd))
+             (w (tr/fd-read-line! r 5)))
+        (+ (same "A/line/cap-over" (tr/WireLine-status w) (tr/wire-line-too-long))
+           (let ((w2 (tr/fd-read-line! r 5)))
+             (+ (same "A/line/cap-over-stays" (tr/WireLine-status w2)
+                     (tr/wire-line-too-long))
+                (progn (tr/fd-reader-free! r) (c-close fd) 0)))))
+      (let* ((fd (tempfile "12345" 5 path))
+             (r (tr/fd-reader-new fd))
+             (w (tr/fd-read-line! r 5)))
+        (+ (same "A/line/cap-nolf" (tr/WireLine-status w) (tr/wire-line-too-long))
+           (progn (tr/fd-reader-free! r) (c-close fd) 0))))))
+
+(def- wire-line-pipelined ((dir str)) -> i64 (!io !try !ffi)
+  (let* ((path (cat dir "/linebuf.bin"))
+         (fd (tempfile "a\nb\nc\n" 6 path))
+         (r (tr/fd-reader-new fd))
+         (w1 (tr/fd-read-line! r 16777216))
+         (w2 (tr/fd-read-line! r 16777216))
+         (w3 (tr/fd-read-line! r 16777216))
+         (w4 (tr/fd-read-line! r 16777216)))
+    (+ (same "A/line/pipe-1" (tr/WireLine-text w1) "a")
+       (same "A/line/pipe-2" (tr/WireLine-text w2) "b")
+       (same "A/line/pipe-3" (tr/WireLine-text w3) "c")
+       (same "A/line/pipe-eof" (tr/WireLine-status w4) (tr/wire-line-eof))
+       (progn (tr/fd-reader-free! r) (c-close fd) 0))))
+
+;; ---------------------------------------------------------------------------
+;; [A] ring header, validation, exchange, and blob smoke over real files.
+;; ---------------------------------------------------------------------------
+
+;; C init bytes for a 65536 header (flags 2 in C, 10 in Alien); geometry must
+;; agree byte for byte apart from that deliberately extended word.
+(def- A-hdr-bytes ((base i64)) -> str (!ffi)
+  (hexptr base 64 0))
+
+(def- ring-header-exact ((base i64)) -> i64 (!ffi)
+  (+ (same "A/hdr/magic-lo" (ffi-read-u32 base 0) 1313620312)
+     (same "A/hdr/magic-hi" (ffi-read-u32 base 4) 827148371)
+     (same "A/hdr/version" (ffi-read-u32 base 8) 2)
+     (same "A/hdr/flags" (ffi-read-u32 base 12) 10)
+     (same "A/hdr/req-off" (ffi-read-u32 base 16) 64)
+     (same "A/hdr/req-cap" (ffi-read-u32 base 20) 65536)
+     (same "A/hdr/resp-off" (ffi-read-u32 base 24) 65600)
+     (same "A/hdr/resp-cap" (ffi-read-u32 base 28) 65536)
+     (same "A/hdr/req-seq" (ffi-atomic-load-acq-u32 base 32) 0)
+     (same "A/hdr/req-len" (ffi-atomic-load-acq-u32 base 36) 0)
+     (same "A/hdr/resp-seq" (ffi-atomic-load-acq-u32 base 44) 0)
+     (same "A/hdr/resp-len" (ffi-atomic-load-acq-u32 base 48) 0)
+     (same "A/hdr/bytes" (A-hdr-bytes base)
+           (cat "58414c4e53484d31020000000a00000040000000000001004000010000000100"
+                "0000000000000000000000000000000000000000000000000000000000000000"))))
+
+;; Save, overwrite, and restore one u32 word, then re-validate.
+;; Stores a u32 as four little-endian bytes (the ffi has no u32 writer).
+(def- write-u32 ((base i64) (off i64) (val i64)) -> i64 (!ffi)
+  (ffi-write-bytes (u64+ base off) 4
+    (cat (byte1 (fxand val 255)) (byte1 (fxand (fxshr val 8) 255))
+         (byte1 (fxand (fxshr val 16) 255)) (byte1 (fxand (fxshr val 24) 255)))))
+
+(def- tamper-check ((base i64) (off i64) (val i64) (want i64) (label str)) -> i64 (!ffi)
+  (let ((saved (ffi-read-u32 base off)))
+    (write-u32 base off val)
+    (let ((got (ring/shm-ring-validate-header base 131136)))
+      (write-u32 base off saved)
+      (+ (same label got want)
+         (same (cat label "/restored")
+               (ring/shm-ring-validate-header base 131136) (ring/shm-ok))))))
+
+(def- ring-validate-tamper ((base i64)) -> i64 (!ffi)
+  (+ (tamper-check base 0 305419896 (ring/shm-protocol) "A/validate/magic")
+     (tamper-check base 8 3 (ring/shm-protocol) "A/validate/version")
+     (tamper-check base 12 1 (ring/shm-closed) "A/validate/closed")
+     (tamper-check base 12 4 (ring/shm-stopped) "A/validate/stopped")
+     (tamper-check base 12 5 (ring/shm-stopped) "A/validate/stop-beats-closed")
+     (tamper-check base 20 4095 (ring/shm-protocol) "A/validate/tinycap")
+     (tamper-check base 32 1 (ring/shm-protocol) "A/validate/seq-mismatch")
+     (tamper-check base 32 2147483648 (ring/shm-protocol) "A/validate/closed-seq")))
+
+;; One full exchange over a real ring at the minimum capacity.
+(def- ring-exchange ((dir str)) -> i64 (!io !try !ffi)
+  (let* ((dfd (tr/dir-open-safe dir)))
+    (if (fx< dfd 0)
+      (check "A/ring/dirok" nil)
+      (let ((r (ring/shm-ring-create dfd "rpc.shm" 65536)))
+        (if (not (e/rt-ok? r))
+          (check "A/ring/create" nil)
+          (let* ((daemon (e/rt-val r))
+                 (base (ring/shm-ring-base daemon))
+                 (hk (+ (ring-header-exact base)
+                        (ring-validate-tamper base)))
+                 (path (cat dir "/rpc.shm"))
+                 (r2 (ring/shm-ring-open path)))
+            (if (not (e/rt-ok? r2))
+              (check "A/ring/open" nil)
+              (let* ((client (e/rt-val r2))
+                     (req (ffi-alloc-buf 128)))
+                (ffi-write-bytes req 11 "PING 1\nPONG")
+                (let* ((sent (ring/shm-ring-push! client req 11))
+                       (f (ring/shm-ring-wait-request! daemon 3000 -1))
+                       (pub (ring/shm-ring-publish-text! daemon "PONG 1\n")))
+                  (+ hk
+                     (same "A/ring/push" (ring/ShmFrame-status sent) (ring/shm-ok))
+                     (same "A/ring/wait" (ring/ShmFrame-status f) (ring/shm-ok))
+                     (same "A/ring/wait-seq" (ring/ShmFrame-seq f) 1)
+                     (same "A/ring/wait-nbytes" (ring/ShmFrame-nbytes f) 11)
+                     (same "A/ring/wait-bytes"
+                           (ffi-read-str (ring/shm-ring-req-ptr daemon) 11)
+                           "PING 1\nPONG")
+                     (same "A/ring/publish" pub (ring/shm-ok))
+                     (let ((resp (ring/shm-ring-wait-response! client 3000)))
+                       (+ (same "A/ring/resp" (ring/ShmFrame-status resp)
+                              (ring/shm-ok))
+                          (same "A/ring/resp-seq"
+                                (ring/ShmFrame-seq resp) 1)
+                          (same "A/ring/resp-n" (ring/ShmFrame-nbytes resp) 7)
+                          (same "A/ring/resp-text"
+                                (ffi-read-str (ring/shm-ring-resp-ptr client) 7)
+                                "PONG 1\n")
+                          (let ((c1 (ring/shm-ring-close! client))
+                                (c2 (ring/shm-ring-close! daemon)))
+                            (+ (same "A/ring/close-client" c1 (ring/shm-ok))
+                               (same "A/ring/close-daemon" c2 (ring/shm-ok))
+                               (same "A/ring/unlink"
+                                     (tr/blob-unlink-safe dfd "rpc.shm") t)
+                               (progn (c-close dfd) 0)))
+                       0))))))))))))
+
+;; Blob round trip: write 100 bytes, read back, map, unmap, unlink.
+(def- blob-smoke ((dir str)) -> i64 (!io !try !ffi)
+  (let ((dfd (tr/dir-open-safe dir)))
+    (if (fx< dfd 0)
+      (check "A/blob/dirok" nil)
+      (let ((buf (c-malloc 100)))
+        (if (fx= buf 0)
+          (progn (c-close dfd) (check "A/blob/alloc" nil))
+          (progn (ffi-write-bytes buf 3 "abc")
+                 (let* ((okw (tr/blob-write-safe dfd "b1" buf 3))
+                        (rb (tr/blob-read-safe dfd "b1" 1024))
+                        (mb (tr/blob-mmap-safe dfd "b1" 1024)))
+                   (+ (same "A/blob/write" okw t)
+                      (same "A/blob/read-n" (tr/WireBlob-nbytes rb) 3)
+                      (same "A/blob/read-text"
+                            (ffi-read-str (tr/WireBlob-ptr rb) 3) "abc")
+                      (same "A/blob/map-n" (tr/WireBlob-nbytes mb) 3)
+                      (same "A/blob/map-text"
+                            (ffi-read-str (tr/WireBlob-ptr mb) 3) "abc")
+                      (progn (tr/blob-free! rb) (tr/blob-munmap! mb)
+                             (c-free buf) 0)
+                      (same "A/blob/unlink" (tr/blob-unlink-safe dfd "b1") t)
+                      (same "A/blob/gone"
+                            (fx< (tr/WireBlob-nbytes (tr/blob-read-safe dfd "b1" 1024)) 0)
+                            t)
+                      (progn (c-close dfd) 0)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Driver.
+;; ---------------------------------------------------------------------------
+(def- run-wire-oracle ((dir str)) -> i64 (!io !try !ffi !fs-ro)
+  (let* ((n (+ (wire-constants)
+                 (wire-names)
+                 (C-clamp-pins)
+                 (C-codec-pins)
+                 (C-parse-u64)
+                 (A-parse-u64-nul)
+                 (C-parse-i64)
+                 (C-parse-int)
+                 (C-parse-f64)
+                 (tmpdir-guard-no-leak dir)
+                 (wire-line-reader dir)
+                 (wire-line-adversarial dir)
+                 (wire-line-cr-and-priority dir)
+                 (wire-line-caps dir)
+                 (wire-line-pipelined dir)))
+           (ring-ok (ring-exchange dir))
+           (blob-ok (blob-smoke dir)))
+      (+ n ring-ok blob-ok)))
+
+(def xa-cli-main () -> i64 (!io !try !ffi !fs-ro)
+  (tr/install-daemon-signals!)
+  (let ((dir (make-private-dir "wire-oracle-")))
+    (if (equal dir "")
+      (error "wire-oracle: mkdtemp failed")
+      (let ((out (xa-try (lambda () (run-wire-oracle dir)))))
+        (cleanup-dir dir)
+        (if (eq (at out 0) 'err)
+          (error (at out 1))
+          (progn (print (cat "[PASS] wire oracle: " (str (at out 1)) " checks"))
+                 0))))))
