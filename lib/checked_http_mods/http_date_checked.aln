@@ -1,0 +1,617 @@
+;;; Pure, checked HTTP-date validator, Unix-time converter and canonical emitter for RFC 9110
+;;; section 5.6.7 (`--caps none --strict-types`, no imports, fixnum-only arithmetic, one forward pass
+;;; over the input with no backtracking).
+;;;
+;;; Formats (`GMT` only, names are case-sensitive):
+;;;   1 IMF-fixdate   `Sun, 06 Nov 1994 08:49:37 GMT`   29 bytes, the only format a sender may write
+;;;   2 RFC 850 date  `Sunday, 06-Nov-94 08:49:37 GMT`  30 to 33 bytes, full weekday, two-digit year
+;;;   3 asctime date  `Sun Nov  6 08:49:37 1994`        24 bytes, day is SP `1`..`9` or `10`..`31`
+;;; Years are 1970..9999, so every accepted date has a Unix time in 0..253402300799.
+;;; Format 3 is stricter than the RFC grammar, which also lets a day be written `06`: C `asctime` pads
+;;; with a space, so `Nov 06` is refused.
+;;;
+;;; Flags (any other bit is refused with -1):
+;;;   0 FLAG-NONE                strict: IMF-fixdate only, no surrounding whitespace
+;;;   1 FLAG-ALLOW-OWS           skip SP and HTAB before and after the date
+;;;   2 FLAG-ALLOW-OBS-DATE      also accept formats 2 and 3, as RFC 9110 requires of a recipient
+;;;   4 FLAG-SKIP-WEEKDAY-CHECK  accept a well-formed weekday that is wrong for the date
+;;;   8 FLAG-ALLOW-LEAP-SECOND   accept `23:59:60`
+;;;
+;;; Two-digit years: the year is the only one in `pivot..pivot+99` that ends in those digits. The
+;;; default pivot 1970 is the POSIX-like fixed window 70..99 -> 1970..1999 and 00..69 -> 2000..2069.
+;;; It needs no clock, so it is not the RFC 9110 rule, which reads a time more than 50 years ahead as
+;;; the most recent past year with the same digits. For that rule call
+;;; `http-date-validate-with-pivot-into` with pivot `Y-49`, where `Y` is the current year, and when the
+;;; result is still more than 50 years ahead call it again with pivot `Y-50`. Note: the first call can
+;;; also return -12 (wrong weekday) or -9 (29 Feb missing in the later century), so retry with Y-50 on
+;;; -12 and -9 as well. The weekday check uses
+;;; the resolved year. A date read 100 or 200 years off never keeps its weekday, so unless
+;;; FLAG-SKIP-WEEKDAY-CHECK is set a wrong window gives an error, never a wrong time.
+;;;
+;;; Leap seconds: the date is not compared with a leap second table. `23:59:60` gets the Unix time of
+;;; the next midnight, as POSIX does, while the metadata keeps second 60 on the written day. The
+;;; emitters therefore write it as the next day at `00:00:00`. `9999-12-31 23:59:60` is refused.
+;;;
+;;; Errors. The first error from left to right wins, and offsets are absolute in `buf`. A two- or
+;;; four-digit field is read whole: a non-digit is reported at that byte, a bad value at the field
+;;; start. Days in the month and the weekday are checked as soon as the year is known.
+;;;   -1  bad bounds, flags, `max-len`, pivot, Unix time or output window, or short metadata (offset -1)
+;;;   -2  more than `max-len` bytes (at `start + max-len`), found before any byte is read
+;;;   -3  empty, or only whitespace (at `end`)
+;;;   -4  SP or HTAB around the date without FLAG-ALLOW-OWS
+;;;   -5  format 2 or 3 without FLAG-ALLOW-OBS-DATE (at the fourth byte, which decides the format)
+;;;   -6  cut short: everything up to `end` was good (at `end`)
+;;;   -7  bad weekday name
+;;;   -8  bad separator: comma, space, hyphen or colon
+;;;   -9  bad day, month name or year, or a day the month does not have (at the day)
+;;;   -10 bad hour, minute or second, or second above 60
+;;;   -11 bad `GMT`
+;;;   -12 weekday does not match the date (at the weekday name)
+;;;   -13 extra bytes after the date (at the first one that is not skipped whitespace)
+;;;   -14 second 60 without FLAG-ALLOW-LEAP-SECOND, not at 23:59, or on 9999-12-31
+;;;
+;;; Metadata: an `!i64-vec` with at least 12 slots. Each call sets slots 0..11 and leaves later slots
+;;; alone. A shorter vector is returned untouched and its accessors all return -1.
+;;;   [0] rc, 0 or -1..-14        [1] error offset, -1 on success   [2] format 1..3
+;;;   [3] Unix seconds            [4] year   [5] month   [6] day    [7] hour   [8] minute   [9] second
+;;;   [10] true weekday of the date, 0=Sun..6=Sat
+;;;   [11] the flags this value needed: 1 whitespace, 2 old format, 4 wrong weekday, 8 leap second
+;;; Slots 2..11 are -1 on error.
+;;;
+;;; `max-len` limits the whole slice. `MAX-DATE-LEN` (33) fits every format without whitespace.
+;;; An `-into` emitter leaves `dst` untouched on any error, so call its `-check` when the caller needs
+;;; to know. To emit with a custom pivot, validate first and emit the Unix time from the metadata.
+;;; `http-date-meta-new`, `http-date-validate` and `http-date-valid?` allocate one metadata vector.
+;;; Every other function allocates 0 B.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module http_date_checked
+  (export FLAG-NONE FLAG-ALLOW-OWS FLAG-ALLOW-OBS-DATE FLAG-SKIP-WEEKDAY-CHECK FLAG-ALLOW-LEAP-SECOND
+          KIND-IMF KIND-RFC850 KIND-ASCTIME
+          IMF-FIXDATE-LEN MAX-DATE-LEN MAX-UNIX-SEC DEFAULT-PIVOT-YEAR
+          http-date-leap-year? http-date-days-in-month
+          http-date-meta-new http-date-meta-rc http-date-meta-err-off http-date-meta-format-kind
+          http-date-meta-unix-sec http-date-meta-year http-date-meta-month http-date-meta-day
+          http-date-meta-hour http-date-meta-minute http-date-meta-second http-date-meta-weekday
+          http-date-meta-flags-seen
+          http-date-validate-into http-date-validate-with-pivot-into http-date-validate http-date-valid?
+          http-date-emit-imf-check http-date-emit-imf-from-unix-into
+          http-date-emit-canonical-check http-date-emit-canonical-into
+          http-date-err-msg)
+
+  ;; ==========================================================================
+  ;; 1. Constants, packed errors and byte access
+  ;; ==========================================================================
+
+  ;; Strict policy: IMF-fixdate only, no surrounding whitespace, correct weekday, no second 60.
+  (def FLAG-NONE () -> i64 0)
+  ;; Skip SP and HTAB around the date.
+  (def FLAG-ALLOW-OWS () -> i64 1)
+  ;; Accept the obsolete RFC 850 and asctime formats.
+  (def FLAG-ALLOW-OBS-DATE () -> i64 2)
+  ;; Accept a weekday name that does not match the date.
+  (def FLAG-SKIP-WEEKDAY-CHECK () -> i64 4)
+  ;; Accept the leap second `23:59:60`.
+  (def FLAG-ALLOW-LEAP-SECOND () -> i64 8)
+  ;; Format tag of an IMF-fixdate.
+  (def KIND-IMF () -> i64 1)
+  ;; Format tag of an RFC 850 date.
+  (def KIND-RFC850 () -> i64 2)
+  ;; Format tag of a C `asctime` date.
+  (def KIND-ASCTIME () -> i64 3)
+  ;; Length of an IMF-fixdate, and so of every emitted date.
+  (def IMF-FIXDATE-LEN () -> i64 29)
+  ;; Length of the longest date, an RFC 850 date on a Wednesday.
+  (def MAX-DATE-LEN () -> i64 33)
+  ;; Unix time of 9999-12-31 23:59:59, the last one with a four-digit year.
+  (def MAX-UNIX-SEC () -> i64 253402300799)
+  ;; First year of the default two-digit year window, 1970..2069.
+  (def DEFAULT-PIVOT-YEAR () -> i64 1970)
+
+  ;; Bind each scanner result in turn and return the first packed error unchanged.
+  (defmacro chain (binds body)
+    (let ((go (lambda (self bs)
+                (if (null bs)
+                  body
+                  `(let (,(car bs))
+                     (if (fx< ,(car (car bs)) 0) ,(car (car bs)) ,(self self (cdr bs))))))))
+      (go go binds)))
+
+  ;; Pack error `rc` and its offset into one negative fixnum; rc -1 at offset 0 packs to -1.
+  (def- fail ((rc i64) (off i64)) -> i64
+    (fx- rc (fx* off 16)))
+
+  ;; Error code of a packed error.
+  (def- err-rc ((e i64)) -> i64
+    (fx- -1 (fxand (fx- -1 e) 15)))
+
+  ;; Offset of a packed error, or -1 for rc -1.
+  (def- err-off ((e i64)) -> i64
+    (if (fx= e -1) -1 (fxshr (fx- -1 e) 4)))
+
+  ;; Error for an unwanted byte at `i`: the input is cut short when `i` has reached `end`.
+  (def- miss ((rc i64) (i i64) (end i64)) -> i64
+    (if (fx>= i end) (fail -6 end) (fail rc i)))
+
+  ;; Test one flag bit.
+  (def- has? ((flags i64) (bit i64)) -> bool
+    (not (fx= (fxand flags bit) 0)))
+
+  ;; Byte at `i`, or -1 from `end` on, which matches no expected byte.
+  (def- peek ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (fx< i end) (u8-vec-ref buf i) -1))
+
+  ;; True for the two HTTP optional whitespace bytes.
+  (def- ows? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; First index at or after `p` that is not optional whitespace.
+  (def- skip-ows ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (requires (fx<= p end))
+    (decreases (fx- end p))
+    (if (ows? (peek buf p end)) (skip-ows buf (fx+ p 1) end) p))
+
+  ;; ==========================================================================
+  ;; 2. Gregorian calendar
+  ;; ==========================================================================
+
+  ;; True iff `y` in 1..9999 is a Gregorian leap year; false for any other `y`.
+  (def http-date-leap-year? ((y i64)) -> bool
+    (and (fx>= y 1) (fx<= y 9999)
+         (fx= (fxand y 3) 0)
+         (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))))
+
+  ;; Days in month `m` of year `y`, or -1 unless `y` is 1..9999 and `m` is 1..12.
+  (def http-date-days-in-month ((y i64) (m i64)) -> i64
+    (if (or (fx< y 1) (fx> y 9999) (fx< m 1) (fx> m 12))
+      -1
+      (case m
+        (2 (if (http-date-leap-year? y) 29 28))
+        ((4 6 9 11) 30)
+        (else 31))))
+
+  ;; Days from 1970-01-01 to a valid date. Howard Hinnant's `days_from_civil`, with the 400-year eras
+  ;; folded into one leap-day count because the year is never negative.
+  (def- civil-to-days ((y i64) (m i64) (d i64)) -> i64
+    (let* ((early (fx<= m 2))
+           (yr (if early (fx- y 1) y))
+           (mp (if early (fx+ m 9) (fx- m 3)))
+           (leaps (fx+ (fx- (fx/ yr 4) (fx/ yr 100)) (fx/ yr 400)))
+           (doy (fx+ (fx/ (fx+ (fx* 153 mp) 2) 5) d)))
+      (fx- (fx+ (fx+ (fx* 365 yr) leaps) doy) 719469)))
+
+  ;; Howard Hinnant's `civil_from_days`, packed as `year << 9 | month << 5 | day`.
+  (def- days-to-civil ((days i64)) -> i64
+    (let* ((z (fx+ days 719468))
+           (era (fx/ z 146097))
+           (doe (fxmod z 146097))
+           (yoe (fx/ (fx- (fx+ (fx- doe (fx/ doe 1460)) (fx/ doe 36524)) (fx/ doe 146096)) 365))
+           (doy (fx- doe (fx- (fx+ (fx* 365 yoe) (fx/ yoe 4)) (fx/ yoe 100))))
+           (mp (fx/ (fx+ (fx* 5 doy) 2) 153))
+           (d (fx- doy (fx- (fx/ (fx+ (fx* 153 mp) 2) 5) 1)))
+           (early (fx>= mp 10))
+           (m (if early (fx- mp 9) (fx+ mp 3)))
+           (y (fx+ (fx+ yoe (fx* era 400)) (if early 1 0))))
+      (fx+ (fx* y 512) (fx+ (fx* m 32) d))))
+
+  ;; Weekday of a day count, 0=Sun..6=Sat; 1970-01-01 was a Thursday.
+  (def- weekday-of ((days i64)) -> i64
+    (fxmod (fx+ days 4) 7))
+
+  ;; ==========================================================================
+  ;; 3. Field scanners (value, or a packed error)
+  ;; ==========================================================================
+
+  ;; Weekday names in weekday order, shared by the scanner and the emitter.
+  (def- day-names () -> str "SunMonTueWedThuFriSat")
+
+  ;; Month names in month order, shared by the scanner and the emitter.
+  (def- month-names () -> str "JanFebMarAprMayJunJulAugSepOctNovDec")
+
+  ;; What follows the first three letters of the full name of weekday `k`.
+  (def- day-rest ((k i64)) -> str
+    (case k
+      (2 "sday")
+      (3 "nesday")
+      (4 "rsday")
+      (6 "urday")
+      (else "day")))
+
+  ;; Index of the three-letter name `c0 c1 c2` in `names`, or `-1 - k` where `k` is the longest
+  ;; prefix it shares with any name, so the caller can report the exact bad byte.
+  (def- find-name ((c0 i64) (c1 i64) (c2 i64) (names str) (i i64) (k i64)) -> i64
+    (requires (fx>= i 0))
+    (decreases (fx- (len names) i))
+    (cond
+      ((fx>= i (len names)) (fx- -1 k))
+      ((not (fx= c0 (byte names i))) (find-name c0 c1 c2 names (fx+ i 3) k))
+      ((not (fx= c1 (byte names (fx+ i 1)))) (find-name c0 c1 c2 names (fx+ i 3) (if (fx= k 2) 2 1)))
+      ((not (fx= c2 (byte names (fx+ i 2)))) (find-name c0 c1 c2 names (fx+ i 3) 2))
+      (t (fx/ i 3))))
+
+  ;; Scan a three-letter name at `p`; returns its index in `names`.
+  (def- scan-name ((buf &u8-vec) (p i64) (end i64) (names str) (rc i64)) -> i64
+    (let ((r (find-name (peek buf p end) (peek buf (fx+ p 1) end) (peek buf (fx+ p 2) end) names 0 0)))
+      (if (fx< r 0) (miss rc (fx+ p (fx- -1 r)) end) r)))
+
+  ;; Match the rest of a full weekday name; returns the index after it.
+  (def- scan-rest ((buf &u8-vec) (p i64) (end i64) (s str) (i i64)) -> i64
+    (requires (and (fx>= i 0) (fx<= i (len s))))
+    (decreases (fx- (len s) i))
+    (cond
+      ((fx>= i (len s)) p)
+      ((fx= (peek buf p end) (byte s i)) (scan-rest buf (fx+ p 1) end s (fx+ i 1)))
+      (t (miss -7 p end))))
+
+  ;; Require byte `want` at `p`; returns 0.
+  (def- expect ((buf &u8-vec) (p i64) (end i64) (want i64) (rc i64)) -> i64
+    (if (fx= (peek buf p end) want) 0 (miss rc p end)))
+
+  ;; Value of the decimal digit at `p`.
+  (def- scan-digit ((buf &u8-vec) (p i64) (end i64) (rc i64)) -> i64
+    (let ((b (peek buf p end)))
+      (if (and (fx>= b 48) (fx<= b 57)) (fx- b 48) (miss rc p end))))
+
+  ;; Two digits at `p` with a value in `lo..hi`.
+  (def- scan-2 ((buf &u8-vec) (p i64) (end i64) (rc i64) (lo i64) (hi i64)) -> i64
+    (chain ((a (scan-digit buf p end rc))
+            (b (scan-digit buf (fx+ p 1) end rc)))
+      (let ((v (fx+ (fx* a 10) b)))
+        (if (and (fx>= v lo) (fx<= v hi)) v (fail rc p)))))
+
+  ;; Four-digit year 1970..9999 at `p`.
+  (def- scan-year4 ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (chain ((hi (scan-2 buf p end -9 0 99))
+            (lo (scan-2 buf (fx+ p 2) end -9 0 99)))
+      (let ((y (fx+ (fx* hi 100) lo)))
+        (if (fx< y 1970) (fail -9 p) y))))
+
+  ;; Two-digit year at `p`, resolved to the only match in `pivot..pivot+99` (`fxmod` is never negative).
+  (def- scan-year2 ((buf &u8-vec) (p i64) (end i64) (pivot i64)) -> i64
+    (chain ((yy (scan-2 buf p end -9 0 99)))
+      (fx+ pivot (fxmod (fx- yy pivot) 100))))
+
+  ;; `asctime` day at `p`: SP and `1`..`9`, or `10`..`31`.
+  (def- scan-padded-day ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (fx= (peek buf p end) 32)
+      (chain ((d (scan-digit buf (fx+ p 1) end -9)))
+        (if (fx= d 0) (fail -9 (fx+ p 1)) d))
+      (scan-2 buf p end -9 10 31)))
+
+  ;; `HH:MM:SS` at `p`, packed as `hour << 12 | minute << 6 | second`. In the leap second test 1531 is
+  ;; 23:59, `23 << 6 | 59`.
+  (def- scan-time ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (chain ((h (scan-2 buf p end -10 0 23))
+            (_c1 (expect buf (fx+ p 2) end 58 -8))
+            (m (scan-2 buf (fx+ p 3) end -10 0 59))
+            (_c2 (expect buf (fx+ p 5) end 58 -8))
+            (s (scan-2 buf (fx+ p 6) end -10 0 60)))
+      (let ((hm (fx+ (fx* h 64) m)))
+        (if (and (fx= s 60) (or (not (has? flags 8)) (not (fx= hm 1531))))
+          (fail -14 (fx+ p 6))
+          (fx+ (fx* hm 64) s)))))
+
+  ;; ==========================================================================
+  ;; 4. Date scanners
+  ;;
+  ;; A scanned date is one non-negative fixnum: flags needed (bits 0..3), format (4..5), weekday
+  ;; (6..8), second (9..14), minute (15..20), hour (21..25), day (26..30), month (31..34),
+  ;; year (35..48) and wire length (49..54).
+  ;; ==========================================================================
+
+  ;; Check a date against the calendar and its weekday name `k`; returns its part of the packed date.
+  ;; `day-p` and `name-p` are where the day and the weekday name are reported.
+  (def- pack-date ((y i64) (m i64) (d i64) (k i64) (day-p i64) (name-p i64) (flags i64)) -> i64
+    (if (fx> d (http-date-days-in-month y m))
+      (fail -9 day-p)
+      (let* ((wd (weekday-of (civil-to-days y m d)))
+             (w (fx+ (fxshl (fx+ (fx* y 512) (fx+ (fx* m 32) d)) 26) (fx* wd 64))))
+        (cond
+          ((fx= wd k) w)
+          ((has? flags 4) (fx+ w 4))
+          (t (fail -12 name-p))))))
+
+  ;; Add packed time `tm` to packed date `dt`. A leap second on 9999-12-31 has no four-digit year
+  ;; left for its Unix time, so it is refused at `sec-p`; 5119903 is `9999 << 9 | 12 << 5 | 31`.
+  (def- pack-time ((dt i64) (tm i64) (sec-p i64)) -> i64
+    (let ((w (fx+ dt (fx* tm 512))))
+      (cond
+        ((not (fx= (fxand tm 63) 60)) w)
+        ((fx= (fxshr dt 26) 5119903) (fail -14 sec-p))
+        (t (fx+ w 8)))))
+
+  ;; Scan `DD-Mon-YY HH:MM:SS GMT` at `q` for a date that starts at `p`, or, when `pivot` is 0,
+  ;; `DD Mon YYYY HH:MM:SS GMT`.
+  (def- scan-dmy ((buf &u8-vec) (p i64) (q i64) (end i64) (flags i64) (k i64) (pivot i64)) -> i64
+    (let* ((imf (fx= pivot 0))
+           (sep (if imf 32 45))
+           (r (fx+ q (if imf 11 9))))
+      (chain ((d (scan-2 buf q end -9 1 31))
+              (_s1 (expect buf (fx+ q 2) end sep -8))
+              (m (scan-name buf (fx+ q 3) end (month-names) -9))
+              (_s2 (expect buf (fx+ q 6) end sep -8))
+              (y (if imf (scan-year4 buf (fx+ q 7) end) (scan-year2 buf (fx+ q 7) end pivot)))
+              (dt (pack-date y (fx+ m 1) d k q p flags))
+              (_s3 (expect buf r end 32 -8))
+              (tm (scan-time buf (fx+ r 1) end flags))
+              (w (pack-time dt tm (fx+ r 7)))
+              (_s4 (expect buf (fx+ r 9) end 32 -8))
+              (_g (expect buf (fx+ r 10) end 71 -11))
+              (_m (expect buf (fx+ r 11) end 77 -11))
+              (_t (expect buf (fx+ r 12) end 84 -11)))
+        ;; Format 1, or format 2 with its needed flag.
+        (fx+ (fx+ w (if imf 16 34)) (fxshl (fx- (fx+ r 13) p) 49)))))
+
+  ;; Scan an RFC 850 date at `p` after its first three letters named weekday `k`.
+  (def- scan-rfc850 ((buf &u8-vec) (p i64) (end i64) (flags i64) (k i64) (pivot i64)) -> i64
+    (chain ((q (scan-rest buf (fx+ p 3) end (day-rest k) 0))
+            (_c (expect buf q end 44 -8))
+            (_s (expect buf (fx+ q 1) end 32 -8)))
+      (scan-dmy buf p (fx+ q 2) end flags k pivot)))
+
+  ;; Scan an asctime date at `p` after `Www` and SP named weekday `k`.
+  (def- scan-asctime ((buf &u8-vec) (p i64) (end i64) (flags i64) (k i64)) -> i64
+    (chain ((m (scan-name buf (fx+ p 4) end (month-names) -9))
+            (_s1 (expect buf (fx+ p 7) end 32 -8))
+            (d (scan-padded-day buf (fx+ p 8) end))
+            (_s2 (expect buf (fx+ p 10) end 32 -8))
+            (tm (scan-time buf (fx+ p 11) end flags))
+            (_s3 (expect buf (fx+ p 19) end 32 -8))
+            (y (scan-year4 buf (fx+ p 20) end))
+            (dt (pack-date y (fx+ m 1) d k (fx+ p 8) p flags))
+            (w (pack-time dt tm (fx+ p 17))))
+      ;; Format 3 with its needed flag, 24 bytes long.
+      (fx+ (fx+ w 50) (fxshl 24 49))))
+
+  ;; Scan one date at `p`. The byte after the three-letter weekday decides the format.
+  (def- scan-date ((buf &u8-vec) (p i64) (end i64) (flags i64) (pivot i64)) -> i64
+    (chain ((k (scan-name buf p end (day-names) -7)))
+      (let* ((b (peek buf (fx+ p 3) end))
+             (asctime (fx= b 32)))
+        (cond
+          ((fx= b 44)
+           (chain ((_s (expect buf (fx+ p 4) end 32 -8)))
+             (scan-dmy buf p (fx+ p 5) end flags k 0)))
+          ((not (or asctime (fx= b (byte (day-rest k) 0)))) (miss -8 (fx+ p 3) end))
+          ((not (has? flags 2)) (fail -5 (fx+ p 3)))
+          (asctime (scan-asctime buf p end flags k))
+          (t (scan-rfc850 buf p end flags k pivot))))))
+
+  ;; Check the arguments in constant time, then scan `buf[start..end)` as exactly one date.
+  ;; Every public validator and canonical emitter goes through here.
+  (def- check-all ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (pivot i64)) -> i64
+    (cond
+      ((not (and (fx>= start 0) (fx<= start end) (fx<= end (u8-vec-len buf))
+                 (fx>= flags 0) (fx<= flags 15) (fx>= max-len 0)
+                 (fx>= pivot 1970) (fx<= pivot 9900)))
+       -1)
+      ((fx> (fx- end start) max-len) (fail -2 (fx+ start max-len)))
+      (t
+       (let* ((ows (has? flags 1))
+              (p (if ows (skip-ows buf start end) start)))
+         (cond
+           ((fx= p end) (fail -3 end))
+           ((ows? (peek buf p end)) (fail -4 p))
+           (t
+            (chain ((w (scan-date buf p end flags pivot)))
+              (let* ((e (fx+ p (fxshr w 49)))
+                     (q (if ows (skip-ows buf e end) e)))
+                (cond
+                  ((fx< q end) (fail (if (ows? (peek buf q end)) -4 -13) q))
+                  ((fx< (fx- e p) (fx- end start)) (fx+ w 1))
+                  (t w))))))))))
+
+  ;; ==========================================================================
+  ;; 5. Metadata
+  ;; ==========================================================================
+
+  ;; Allocate a reusable 12-slot metadata vector filled with -1.
+  (def http-date-meta-new () -> !i64-vec
+    (i64-vec-make 12 -1))
+
+  ;; Slot `i` when the metadata is long enough and the slot is in `lo..hi`, else -1. The test uses raw
+  ;; `u64` words, because loading a foreign value such as INT64_MAX as an `i64` would box it.
+  (def- slot ((m &i64-vec) (i i64) (lo i64) (hi i64)) -> i64
+    (if (fx< (i64-vec-len m) 12)
+      -1
+      (let ((d (u64- (i64-vec-ref m i) lo)))
+        (if (u64<= d (u64- hi lo))
+          (let ((v (u64->i64 d)))
+            (if (fixnump v) (fx+ lo v) -1))
+          -1))))
+
+  ;; Status: 0, or an error code -1..-14; -1 for short or foreign metadata.
+  (def http-date-meta-rc ((m &i64-vec)) -> i64
+    (slot m 0 -14 0))
+
+  ;; Slot `i` of a valid date when it is in `lo..hi`, else -1.
+  (def- ok-slot ((m &i64-vec) (i i64) (lo i64) (hi i64)) -> i64
+    (if (fx= (http-date-meta-rc m) 0) (slot m i lo hi) -1))
+
+  ;; Absolute offset of an error -2..-14, else -1.
+  (def http-date-meta-err-off ((m &i64-vec)) -> i64
+    (if (fx< (http-date-meta-rc m) -1) (slot m 1 0 72057594037927935) -1))
+
+  ;; Format 1 IMF-fixdate, 2 RFC 850 or 3 asctime of a valid date, else -1.
+  (def http-date-meta-format-kind ((m &i64-vec)) -> i64
+    (ok-slot m 2 1 3))
+
+  ;; Unix time of a valid date, else -1.
+  (def http-date-meta-unix-sec ((m &i64-vec)) -> i64
+    (ok-slot m 3 0 253402300799))
+
+  ;; Four-digit year of a valid date, else -1.
+  (def http-date-meta-year ((m &i64-vec)) -> i64
+    (ok-slot m 4 1970 9999))
+
+  ;; Month 1..12 of a valid date, else -1.
+  (def http-date-meta-month ((m &i64-vec)) -> i64
+    (ok-slot m 5 1 12))
+
+  ;; Day of the month of a valid date, else -1.
+  (def http-date-meta-day ((m &i64-vec)) -> i64
+    (ok-slot m 6 1 31))
+
+  ;; Hour of a valid date, else -1.
+  (def http-date-meta-hour ((m &i64-vec)) -> i64
+    (ok-slot m 7 0 23))
+
+  ;; Minute of a valid date, else -1.
+  (def http-date-meta-minute ((m &i64-vec)) -> i64
+    (ok-slot m 8 0 59))
+
+  ;; Second of a valid date, 60 for a leap second, else -1.
+  (def http-date-meta-second ((m &i64-vec)) -> i64
+    (ok-slot m 9 0 60))
+
+  ;; True weekday of a valid date, 0=Sun..6=Sat, else -1.
+  (def http-date-meta-weekday ((m &i64-vec)) -> i64
+    (ok-slot m 10 0 6))
+
+  ;; The smallest set of flags that accepts this valid date, else -1.
+  (def http-date-meta-flags-seen ((m &i64-vec)) -> i64
+    (ok-slot m 11 0 15))
+
+  ;; Set slots 0 and 1 to `rc` and `off` and slots 2..11 to -1.
+  (def- write-error ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (fill-unset m 2) 0 rc) 1 off))
+
+  ;; Set slots `i..11` to -1.
+  (def- fill-unset ((m !i64-vec) (i i64)) -> !i64-vec
+    (requires (and (fx>= i 0) (fx<= i 12)))
+    (decreases (fx- 12 i))
+    (if (fx= i 12) m (fill-unset (i64-vec-set m i -1) (fx+ i 1))))
+
+  ;; Unix time of a packed date; second 60 lands on the next midnight.
+  (def- unix-of ((w i64)) -> i64
+    (let* ((days (civil-to-days (fxand (fxshr w 35) 16383) (fxand (fxshr w 31) 15) (fxand (fxshr w 26) 31)))
+           (h (fx+ (fx* days 24) (fxand (fxshr w 21) 31)))
+           (m (fx+ (fx* h 60) (fxand (fxshr w 15) 63))))
+      (fx+ (fx* m 60) (fxand (fxshr w 9) 63))))
+
+  ;; Unpack a scanned date into all 12 slots.
+  (def- write-date ((m !i64-vec) (w i64)) -> !i64-vec
+    (let* (((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set m 0 0) 1 -1) 2 (fxand (fxshr w 4) 3)))
+           ((b !i64-vec) (i64-vec-set (i64-vec-set a 3 (unix-of w)) 4 (fxand (fxshr w 35) 16383)))
+           ((c !i64-vec) (i64-vec-set (i64-vec-set b 5 (fxand (fxshr w 31) 15)) 6 (fxand (fxshr w 26) 31)))
+           ((d !i64-vec) (i64-vec-set (i64-vec-set c 7 (fxand (fxshr w 21) 31)) 8 (fxand (fxshr w 15) 63)))
+           ((e !i64-vec) (i64-vec-set (i64-vec-set d 9 (fxand (fxshr w 9) 63)) 10 (fxand (fxshr w 6) 7))))
+      (i64-vec-set e 11 (fxand w 15))))
+
+  ;; ==========================================================================
+  ;; 6. Validators
+  ;; ==========================================================================
+
+  ;; Validate `buf[start..end)` into `meta`, resolving a two-digit year inside `pivot..pivot+99`.
+  ;; `pivot` is 1970..9900 and is checked even when the date has a four-digit year.
+  (def http-date-validate-with-pivot-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                           (pivot i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12)
+      meta
+      (let ((w (check-all buf start end flags max-len pivot)))
+        (if (fx< w 0) (write-error meta (err-rc w) (err-off w)) (write-date meta w)))))
+
+  ;; Validate `buf[start..end)` into `meta` with the default two-digit year window 1970..2069.
+  (def http-date-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                (meta !i64-vec)) -> !i64-vec
+    (http-date-validate-with-pivot-into buf start end flags max-len 1970 meta))
+
+  ;; Return 0 or the error code -1..-14. Allocates one metadata vector.
+  (def http-date-validate ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    (let (((m !i64-vec) (http-date-validate-into buf start end flags max-len (http-date-meta-new))))
+      (http-date-meta-rc m)))
+
+  ;; True iff `buf[start..end)` is a valid date. Allocates one metadata vector.
+  (def http-date-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> bool
+    (fx= (http-date-validate buf start end flags max-len) 0))
+
+  ;; ==========================================================================
+  ;; 7. Canonical emitters
+  ;; ==========================================================================
+
+  ;; True iff 29 bytes fit at `wp` in a destination of `dlen` bytes.
+  (def- room? ((dlen i64) (wp i64)) -> bool
+    (and (fx>= wp 0) (fx<= wp dlen) (fx>= (fx- dlen wp) 29)))
+
+  ;; Copy `s[i..)` to `dst` at `wp`.
+  (def- put-str ((dst !u8-vec) (wp i64) (s str) (i i64)) -> !u8-vec
+    (requires (and (fx>= i 0) (fx<= i (len s))))
+    (decreases (fx- (len s) i))
+    (if (fx= i (len s))
+      dst
+      (put-str (u8-vec-set dst wp (byte s i)) (fx+ wp 1) s (fx+ i 1))))
+
+  ;; Copy the three-letter name at `names[i..i+3)` to `dst` at `wp`.
+  (def- put-name ((dst !u8-vec) (wp i64) (names str) (i i64)) -> !u8-vec
+    (u8-vec-set (u8-vec-set (u8-vec-set dst wp (byte names i)) (fx+ wp 1) (byte names (fx+ i 1)))
+                (fx+ wp 2) (byte names (fx+ i 2))))
+
+  ;; Write `v` in 0..99 as two digits at `wp`.
+  (def- put-2 ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (u8-vec-set (u8-vec-set dst wp (fx+ 48 (fx/ v 10))) (fx+ wp 1) (fx+ 48 (fxmod v 10))))
+
+  ;; Write the IMF-fixdate of a valid Unix time at a checked `wp`: the fixed bytes first, then each field.
+  (def- put-date ((dst !u8-vec) (wp i64) (unix-sec i64)) -> !u8-vec
+    (let* ((days (fx/ unix-sec 86400))
+           (s (fxmod unix-sec 86400))
+           (ymd (days-to-civil days))
+           (y (fxshr ymd 9))
+           ((a !u8-vec) (put-str dst wp "___, __ ___ ____ __:__:__ GMT" 0))
+           ((b !u8-vec) (put-name a wp (day-names) (fx* 3 (weekday-of days))))
+           ((c !u8-vec) (put-2 b (fx+ wp 5) (fxand ymd 31)))
+           ((d !u8-vec) (put-name c (fx+ wp 8) (month-names) (fx- (fx* 3 (fxand (fxshr ymd 5) 15)) 3)))
+           ((e !u8-vec) (put-2 (put-2 d (fx+ wp 12) (fx/ y 100)) (fx+ wp 14) (fxmod y 100)))
+           ((f !u8-vec) (put-2 (put-2 e (fx+ wp 17) (fx/ s 3600)) (fx+ wp 20) (fxmod (fx/ s 60) 60))))
+      (put-2 f (fx+ wp 23) (fxmod s 60))))
+
+  ;; Return 29 when `unix-sec` is 0..253402300799 and 29 bytes fit at `wp`, else -1.
+  (def http-date-emit-imf-check ((unix-sec i64) (dlen i64) (wp i64)) -> i64
+    (if (and (fx>= unix-sec 0) (fx<= unix-sec 253402300799) (room? dlen wp)) 29 -1))
+
+  ;; Write a Unix time as a 29-byte IMF-fixdate at `wp`; `dst` is untouched if the check fails.
+  (def http-date-emit-imf-from-unix-into ((dst !u8-vec) (wp i64) (unix-sec i64)) -> !u8-vec
+    (if (fx< (http-date-emit-imf-check unix-sec (u8-vec-len dst) wp) 0)
+      dst
+      (put-date dst wp unix-sec)))
+
+  ;; Unix time of `src[start..end)` when it is a valid date and 29 bytes fit, else a packed error.
+  ;; The output window is checked before `src` is read.
+  (def- canonical-unix ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (dlen i64)
+                        (wp i64)) -> i64
+    (if (not (room? dlen wp))
+      -1
+      (chain ((w (check-all src start end flags max-len 1970)))
+        (unix-of w))))
+
+  ;; Return 29 when `src[start..end)` is valid and 29 bytes fit at `wp`, else the error code.
+  (def http-date-emit-canonical-check ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                       (dlen i64) (wp i64)) -> i64
+    (let ((u (canonical-unix src start end flags max-len dlen wp)))
+      (if (fx< u 0) (err-rc u) 29)))
+
+  ;; Rewrite a valid date in any accepted format as a 29-byte IMF-fixdate at `wp`, with the true
+  ;; weekday; `dst` is untouched on any error.
+  (def http-date-emit-canonical-into ((dst !u8-vec) (wp i64) (src &u8-vec) (start i64) (end i64)
+                                      (flags i64) (max-len i64)) -> !u8-vec
+    (let ((u (canonical-unix src start end flags max-len (u8-vec-len dst) wp)))
+      (if (fx< u 0) dst (put-date dst wp u))))
+
+  ;; Describe a status code.
+  (def http-date-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok")
+      (-1 "http_date_checked: bad bounds, flags, max-len, pivot, Unix time, output window or metadata")
+      (-2 "http_date_checked: value is longer than max-len")
+      (-3 "http_date_checked: empty value")
+      (-4 "http_date_checked: whitespace around the date is not allowed")
+      (-5 "http_date_checked: obsolete RFC 850 or asctime format is not allowed")
+      (-6 "http_date_checked: date is cut short")
+      (-7 "http_date_checked: bad weekday name")
+      (-8 "http_date_checked: bad separator")
+      (-9 "http_date_checked: bad day, month or year")
+      (-10 "http_date_checked: bad hour, minute or second")
+      (-11 "http_date_checked: time zone is not GMT")
+      (-12 "http_date_checked: weekday does not match the date")
+      (-13 "http_date_checked: extra bytes after the date")
+      (-14 "http_date_checked: leap second is not allowed here")
+      (else "http_date_checked: unknown status"))))

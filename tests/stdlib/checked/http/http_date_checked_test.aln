@@ -1,0 +1,660 @@
+;;; Conformance tests for `lib/checked_mods/http_date_checked.aln` (`--strict-types --caps none`):
+;;; explicit rows for every error code in every format, an exhaustive one-byte fault sweep and a pivot
+;;; sweep pinned to digests from an independent Python reference, every day of 1970..9999 against an
+;;; independent day counter, metadata and emitter boundaries, and the exact 0 B allocation probes.
+(import http_date_checked :as hd)
+
+;; Fail loudly with the row name.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat "http_date_checked_test failed: " name " got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless `ok`.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "http_date_checked_test failed: " name))))
+
+;; Copy `s` to `out` at `off`.
+(def- put-text ((out !u8-vec) (off i64) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-text (u8-vec-set out (fx+ off i) (byte s i)) off s (fx+ i 1))))
+
+;; Bytes of `s` as a fresh vector.
+(def- bytes-of ((s str)) -> !u8-vec
+  (put-text (u8-vec-make (len s) 0) 0 s 0))
+
+;; `v[i..n)` as a string.
+(def- text-of ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (text-of v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; `s` with `pad` bytes `fill` on both sides.
+(def- framed ((s str) (pad i64) (fill i64)) -> !u8-vec
+  (put-text (u8-vec-make (fx+ (len s) (fx* 2 pad)) fill) pad s 0))
+
+;; The accessor for slot `i`.
+(def- field ((m &i64-vec) (i i64)) -> i64
+  (case i
+    (0 (hd/http-date-meta-rc m))
+    (1 (hd/http-date-meta-err-off m))
+    (2 (hd/http-date-meta-format-kind m))
+    (3 (hd/http-date-meta-unix-sec m))
+    (4 (hd/http-date-meta-year m))
+    (5 (hd/http-date-meta-month m))
+    (6 (hd/http-date-meta-day m))
+    (7 (hd/http-date-meta-hour m))
+    (8 (hd/http-date-meta-minute m))
+    (9 (hd/http-date-meta-second m))
+    (10 (hd/http-date-meta-weekday m))
+    (else (hd/http-date-meta-flags-seen m))))
+
+;; Compare all 12 raw slots and accessors with a literal vector.
+(def- slots! ((name str) (m &i64-vec) (want &i64-vec) (i i64)) -> i64
+  (if (fx= i 12)
+    0
+    (progn
+      (eq! (cat name " slot " (str i)) (i64-vec-ref m i) (i64-vec-ref want i))
+      (eq! (cat name " accessor " (str i)) (field m i) (i64-vec-ref want i))
+      (slots! name m want (fx+ i 1)))))
+
+;; Copy 12 expected fields into a metadata vector.
+(def- pack ((fields (vec i64)) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (fx= i 12) out (pack fields (fx+ i 1) (i64-vec-set out i (at fields i)))))
+
+;; Expected metadata of an error.
+(def- err-meta ((rc i64) (off i64)) -> !i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-make 12 -1) 0 rc) 1 off))
+
+;; Reject `s` with `rc` at `off` (relative to `s`), alone and framed by each non-NUL sentinel.
+(def- bad ((s str) (flags i64) (rc i64) (off i64)) -> i64
+  (let* ((b (bytes-of s)) (n (len s)))
+    (progn
+      (slots! s (hd/http-date-validate-into b 0 n flags 4096 (i64-vec-make 12 777)) (err-meta rc off) 0)
+      (eq! (cat s " wrapper") (hd/http-date-validate b 0 n flags 4096) rc)
+      (ok! (cat s " predicate") (not (hd/http-date-valid? b 0 n flags 4096)))
+      (eq! (cat s " canonical check") (hd/http-date-emit-canonical-check b 0 n flags 4096 29 0) rc)
+      (bad-framed s flags rc off 0))))
+
+;; Repeat a rejection inside sentinels that could extend a name, number, separator or zone.
+(def- bad-framed ((s str) (flags i64) (rc i64) (off i64) (i i64)) -> i64
+  (if (fx= i 9)
+    0
+    (let* ((b (framed s 7 (byte " 069:,GTd" i))))
+      (progn
+        (slots! (cat s " framed " (str i)) (hd/http-date-validate-into b 7 (fx+ 7 (len s)) flags 4096 (hd/http-date-meta-new))
+          (err-meta rc (fx+ off 7)) 0)
+        (bad-framed s flags rc off (fx+ i 1))))))
+
+;; Accept `s` with the given fields `kind unix y m d h mi s wd seen`, alone and framed. The flags it
+;; reports must accept it, and removing any one of them must not.
+(def- good ((s str) (flags i64) (fields (vec i64))) -> i64
+  (let* ((want (pack fields 0 (i64-vec-make 12 0))) (n (len s)) (b (framed s 5 57)) (seen (i64-vec-ref want 11)))
+    (progn
+      (slots! s (hd/http-date-validate-into (bytes-of s) 0 n flags n (i64-vec-make 12 777)) want 0)
+      (slots! (cat s " framed") (hd/http-date-validate-into b 5 (fx+ 5 n) flags n (hd/http-date-meta-new)) want 0)
+      (eq! (cat s " wrapper") (hd/http-date-validate b 5 (fx+ 5 n) flags n) 0)
+      (ok! (cat s " predicate") (hd/http-date-valid? b 5 (fx+ 5 n) flags n))
+      (ok! (cat s " needed flags") (hd/http-date-valid? b 5 (fx+ 5 n) seen n))
+      (needs-all s b n seen 1))))
+
+;; Every flag in `seen` is needed to accept `b[5..5+n)`.
+(def- needs-all ((s str) (b &u8-vec) (n i64) (seen i64) (bit i64)) -> i64
+  (cond
+    ((fx> bit 8) 0)
+    ((fx= (fxand seen bit) 0) (needs-all s b n seen (fx* bit 2)))
+    (t (progn
+         (ok! (cat s " needs flag " (str bit)) (not (hd/http-date-valid? b 5 (fx+ 5 n) (fx- seen bit) n)))
+         (needs-all s b n seen (fx* bit 2))))))
+
+;; Constants, calendar helpers and one distinct message per code.
+(def- test-constants () -> i64
+  (progn
+    (eq! "FLAG-NONE" (hd/FLAG-NONE) 0)
+    (eq! "FLAG-ALLOW-OWS" (hd/FLAG-ALLOW-OWS) 1)
+    (eq! "FLAG-ALLOW-OBS-DATE" (hd/FLAG-ALLOW-OBS-DATE) 2)
+    (eq! "FLAG-SKIP-WEEKDAY-CHECK" (hd/FLAG-SKIP-WEEKDAY-CHECK) 4)
+    (eq! "FLAG-ALLOW-LEAP-SECOND" (hd/FLAG-ALLOW-LEAP-SECOND) 8)
+    (eq! "KIND-IMF" (hd/KIND-IMF) 1)
+    (eq! "KIND-RFC850" (hd/KIND-RFC850) 2)
+    (eq! "KIND-ASCTIME" (hd/KIND-ASCTIME) 3)
+    (eq! "IMF-FIXDATE-LEN" (hd/IMF-FIXDATE-LEN) (len "Sun, 06 Nov 1994 08:49:37 GMT"))
+    (eq! "MAX-DATE-LEN" (hd/MAX-DATE-LEN) (len "Wednesday, 09-Nov-94 08:49:37 GMT"))
+    (eq! "MAX-UNIX-SEC" (hd/MAX-UNIX-SEC) 253402300799)
+    (eq! "DEFAULT-PIVOT-YEAR" (hd/DEFAULT-PIVOT-YEAR) 1970)
+    (ok! "leap 1900" (not (hd/http-date-leap-year? 1900)))
+    (ok! "leap 2000" (hd/http-date-leap-year? 2000))
+    (ok! "leap 2023" (not (hd/http-date-leap-year? 2023)))
+    (ok! "leap 2022" (not (hd/http-date-leap-year? 2022)))
+    (ok! "leap 2024" (hd/http-date-leap-year? 2024))
+    (ok! "leap 2100" (not (hd/http-date-leap-year? 2100)))
+    (ok! "leap 2400" (hd/http-date-leap-year? 2400))
+    (ok! "leap 4" (hd/http-date-leap-year? 4))
+    (ok! "leap 0" (not (hd/http-date-leap-year? 0)))
+    (ok! "leap -4" (not (hd/http-date-leap-year? -4)))
+    (ok! "leap 9996" (hd/http-date-leap-year? 9996))
+    (ok! "leap 10000" (not (hd/http-date-leap-year? 10000)))
+    (eq! "days 2024-00" (hd/http-date-days-in-month 2024 0) -1)
+    (eq! "days 2024-13" (hd/http-date-days-in-month 2024 13) -1)
+    (eq! "days 0-1" (hd/http-date-days-in-month 0 1) -1)
+    (eq! "days 1-1" (hd/http-date-days-in-month 1 1) 31)
+    (eq! "days 9999-12" (hd/http-date-days-in-month 9999 12) 31)
+    (eq! "days 10000-1" (hd/http-date-days-in-month 10000 1) -1)
+    (eq! "days 1900-02" (hd/http-date-days-in-month 1900 2) 28)
+    (eq! "days 2000-02" (hd/http-date-days-in-month 2000 2) 29)
+    (ok! "message 0" (equal (hd/http-date-err-msg 0) "ok"))
+    (ok! "message 1" (equal (hd/http-date-err-msg 1) (hd/http-date-err-msg -15)))
+    (eq! "message text" (fold-messages -14 0) 1908300919)
+    (test-messages -14 -15)))
+
+;; Digest the text of messages `rc..-1`.
+(def- fold-messages ((rc i64) (h i64)) -> i64
+  (if (fx= rc 0) h (fold-messages (fx+ rc 1) (fold-text (hd/http-date-err-msg rc) 0 h))))
+
+;; Fold the bytes of `s` into a digest.
+(def- fold-text ((s str) (i i64) (h i64)) -> i64
+  (if (fx= i (len s)) h (fold-text s (fx+ i 1) (fxmod (fx+ (fx* h 1000003) (byte s i)) 2147483647))))
+
+;; Messages of codes `i..0` differ from those of every code from `j` up to `i`.
+(def- test-messages ((i i64) (j i64)) -> i64
+  (cond
+    ((fx> i 0) 0)
+    ((fx= j i) (test-messages (fx+ i 1) -15))
+    (t (progn
+         (ok! (cat "message " (str i) " vs " (str j)) (not (equal (hd/http-date-err-msg i) (hd/http-date-err-msg j))))
+         (test-messages i (fx+ j 1))))))
+
+;; Accepted IMF-fixdate values: RFC example, range ends, leap days, whitespace, weekday and leap second.
+(def- test-good-imf () -> i64
+  (progn
+    (good "Sun, 06 Nov 1994 08:49:37 GMT" 0 (vec 0 -1 1 784111777 1994 11 6 8 49 37 0 0))
+    (good "Sun, 06 Nov 1994 08:49:37 GMT" 15 (vec 0 -1 1 784111777 1994 11 6 8 49 37 0 0))
+    (good "Thu, 01 Jan 1970 00:00:00 GMT" 0 (vec 0 -1 1 0 1970 1 1 0 0 0 4 0))
+    (good "Fri, 31 Dec 9999 23:59:59 GMT" 0 (vec 0 -1 1 253402300799 9999 12 31 23 59 59 5 0))
+    (good "Tue, 29 Feb 2000 12:34:56 GMT" 0 (vec 0 -1 1 951827696 2000 2 29 12 34 56 2 0))
+    (good "Thu, 29 Feb 2024 23:59:59 GMT" 0 (vec 0 -1 1 1709251199 2024 2 29 23 59 59 4 0))
+    (good "Sun, 28 Feb 2100 00:00:00 GMT" 0 (vec 0 -1 1 4107456000 2100 2 28 0 0 0 0 0))
+    (good "Mon, 01 Mar 2100 00:00:00 GMT" 0 (vec 0 -1 1 4107542400 2100 3 1 0 0 0 1 0))
+    (good "Wed, 01 Mar 2023 00:00:00 GMT" 0 (vec 0 -1 1 1677628800 2023 3 1 0 0 0 3 0))
+    (good "Sat, 01 Apr 2023 00:00:00 GMT" 0 (vec 0 -1 1 1680307200 2023 4 1 0 0 0 6 0))
+    (good "Mon, 01 May 2023 00:00:00 GMT" 0 (vec 0 -1 1 1682899200 2023 5 1 0 0 0 1 0))
+    (good "Thu, 01 Jun 2023 00:00:00 GMT" 0 (vec 0 -1 1 1685577600 2023 6 1 0 0 0 4 0))
+    (good "Sat, 01 Jul 2023 00:00:00 GMT" 0 (vec 0 -1 1 1688169600 2023 7 1 0 0 0 6 0))
+    (good "Tue, 01 Aug 2023 00:00:00 GMT" 0 (vec 0 -1 1 1690848000 2023 8 1 0 0 0 2 0))
+    (good "Fri, 01 Sep 2023 00:00:00 GMT" 0 (vec 0 -1 1 1693526400 2023 9 1 0 0 0 5 0))
+    (good "Sun, 01 Oct 2023 00:00:00 GMT" 0 (vec 0 -1 1 1696118400 2023 10 1 0 0 0 0 0))
+    (good "Tue, 29 Feb 2400 00:00:00 GMT" 0 (vec 0 -1 1 13574563200 2400 2 29 0 0 0 2 0))
+    (good " \t Sun, 06 Nov 1994 08:49:37 GMT" 1 (vec 0 -1 1 784111777 1994 11 6 8 49 37 0 1))
+    (good "Sun, 06 Nov 1994 08:49:37 GMT\t " 1 (vec 0 -1 1 784111777 1994 11 6 8 49 37 0 1))
+    (good " Sun, 06 Nov 1994 08:49:37 GMT " 9 (vec 0 -1 1 784111777 1994 11 6 8 49 37 0 1))
+    (good "Wed, 06 Nov 1994 08:49:37 GMT" 4 (vec 0 -1 1 784111777 1994 11 6 8 49 37 0 4))
+    (good "Sat, 31 Dec 2016 23:59:60 GMT" 8 (vec 0 -1 1 1483228800 2016 12 31 23 59 60 6 8))
+    (good "Thu, 30 Dec 9999 23:59:60 GMT" 8 (vec 0 -1 1 253402214400 9999 12 30 23 59 60 4 8))
+    (good "\tMon, 31 Dec 2016 23:59:60 GMT" 15 (vec 0 -1 1 1483228800 2016 12 31 23 59 60 6 13))))
+
+;; Accepted RFC 850 dates: all seven full names and the default window 1970..2069.
+(def- test-good-rfc850 () -> i64
+  (progn
+    (good "Sunday, 06-Nov-94 08:49:37 GMT" 2 (vec 0 -1 2 784111777 1994 11 6 8 49 37 0 2))
+    (good "Monday, 07-Nov-94 00:00:00 GMT" 2 (vec 0 -1 2 784166400 1994 11 7 0 0 0 1 2))
+    (good "Tuesday, 08-Nov-94 00:00:00 GMT" 2 (vec 0 -1 2 784252800 1994 11 8 0 0 0 2 2))
+    (good "Wednesday, 09-Nov-94 00:00:00 GMT" 2 (vec 0 -1 2 784339200 1994 11 9 0 0 0 3 2))
+    (good "Thursday, 10-Nov-94 00:00:00 GMT" 2 (vec 0 -1 2 784425600 1994 11 10 0 0 0 4 2))
+    (good "Friday, 11-Nov-94 00:00:00 GMT" 2 (vec 0 -1 2 784512000 1994 11 11 0 0 0 5 2))
+    (good "Saturday, 12-Nov-94 00:00:00 GMT" 2 (vec 0 -1 2 784598400 1994 11 12 0 0 0 6 2))
+    (good "Tuesday, 31-Dec-69 23:59:59 GMT" 2 (vec 0 -1 2 3155759999 2069 12 31 23 59 59 2 2))
+    (good "Thursday, 01-Jan-70 00:00:00 GMT" 2 (vec 0 -1 2 0 1970 1 1 0 0 0 4 2))
+    (good "Friday, 31-Dec-99 23:59:59 GMT" 2 (vec 0 -1 2 946684799 1999 12 31 23 59 59 5 2))
+    (good "Tuesday, 29-Feb-00 00:00:00 GMT" 2 (vec 0 -1 2 951782400 2000 2 29 0 0 0 2 2))
+    (good "Friday, 06-Nov-94 08:49:37 GMT" 6 (vec 0 -1 2 784111777 1994 11 6 8 49 37 0 6))
+    (good " Saturday, 31-Dec-16 23:59:60 GMT\t" 11 (vec 0 -1 2 1483228800 2016 12 31 23 59 60 6 11))))
+
+;; Accepted asctime dates: padded and two-digit days.
+(def- test-good-asctime () -> i64
+  (progn
+    (good "Sun Nov  6 08:49:37 1994" 2 (vec 0 -1 3 784111777 1994 11 6 8 49 37 0 2))
+    (good "Tue Nov  1 00:00:00 1994" 2 (vec 0 -1 3 783648000 1994 11 1 0 0 0 2 2))
+    (good "Wed Nov  9 00:00:00 1994" 2 (vec 0 -1 3 784339200 1994 11 9 0 0 0 3 2))
+    (good "Thu Nov 10 00:00:00 1994" 2 (vec 0 -1 3 784425600 1994 11 10 0 0 0 4 2))
+    (good "Wed Nov 16 08:49:37 1994" 2 (vec 0 -1 3 784975777 1994 11 16 8 49 37 3 2))
+    (good "Fri Dec 31 23:59:59 9999" 2 (vec 0 -1 3 253402300799 9999 12 31 23 59 59 5 2))
+    (good "Tue Feb 29 00:00:00 2000" 2 (vec 0 -1 3 951782400 2000 2 29 0 0 0 2 2))
+    (good "Mon Nov  6 08:49:37 1994 " 7 (vec 0 -1 3 784111777 1994 11 6 8 49 37 0 7))
+    (good "Sat Dec 31 23:59:60 2016" 10 (vec 0 -1 3 1483228800 2016 12 31 23 59 60 6 10))))
+
+;; Rejections shared by all formats or specific to IMF-fixdate.
+(def- test-bad-imf () -> i64
+  (progn
+    (bad "" 0 -3 0)
+    (bad "" 15 -3 0)
+    (bad " \t " 1 -3 3)
+    (bad " " 0 -4 0)
+    (bad "\tSun, 06 Nov 1994 08:49:37 GMT" 14 -4 0)
+    (bad "Sun, 06 Nov 1994 08:49:37 GMT " 14 -4 29)
+    (bad "Sun, 06 Nov 1994 08:49:37 GMT\tx" 0 -4 29)
+    (bad "xun, 06 Nov 1994 08:49:37 GMT" 0 -7 0)
+    (bad "sun, 06 Nov 1994 08:49:37 GMT" 0 -7 0)
+    (bad "SUN, 06 Nov 1994 08:49:37 GMT" 0 -7 1)
+    (bad "Son, 06 Nov 1994 08:49:37 GMT" 0 -7 1)
+    (bad "Sut, 06 Nov 1994 08:49:37 GMT" 0 -7 2)
+    (bad "Thr, 06 Nov 1994 08:49:37 GMT" 0 -7 2)
+    (bad "  Sux, 06 Nov 1994 08:49:37 GMT" 1 -7 4)
+    (bad "Sun; 06 Nov 1994 08:49:37 GMT" 15 -8 3)
+    (bad "Sunx, 06 Nov 1994 08:49:37 GMT" 0 -8 3)
+    (bad "Sun\t06 Nov 1994 08:49:37 GMT" 15 -8 3)
+    (bad "Sun,06 Nov 1994 08:49:37 GMT" 0 -8 4)
+    (bad "Sun, 06-Nov 1994 08:49:37 GMT" 0 -8 7)
+    (bad "Sun, 06 Nov-1994 08:49:37 GMT" 0 -8 11)
+    (bad "Sun, 06 Nov 1994T08:49:37 GMT" 0 -8 16)
+    (bad "Sun, 06 Nov 1994 08.49:37 GMT" 0 -8 19)
+    (bad "Sun, 06 Nov 1994 08:49.37 GMT" 0 -8 22)
+    (bad "Sun, 06 Nov 1994 08:49:37GMT" 0 -8 25)
+    (bad "Sun,  6 Nov 1994 08:49:37 GMT" 0 -9 5)
+    (bad "Sun, 6 Nov 1994 08:49:37 GMT" 0 -9 6)
+    (bad "Sun, 00 Nov 1994 08:49:37 GMT" 0 -9 5)
+    (bad "Sun, 32 Dec 1994 08:49:37 GMT" 0 -9 5)
+    (bad "Sun, 32xDec 1994 08:49:37 GMT" 0 -9 5)
+    (bad "Thu, 31 Nov 1994 08:49:37 GMT" 0 -9 5)
+    (bad "Wed, 29 Feb 2023 00:00:00 GMT" 4 -9 5)
+    (bad "Mon, 29 Feb 2100 00:00:00 GMT" 4 -9 5)
+    (bad "Wed, 30 Feb 2000 00:00:00 GMT" 4 -9 5)
+    (bad "Thu, 29 Feb 1900 00:00:00 GMT" 4 -9 12)
+    (bad "Sun, 06 nov 1994 08:49:37 GMT" 0 -9 8)
+    (bad "Sun, 06 NOV 1994 08:49:37 GMT" 0 -9 9)
+    (bad "Sun, 06 Mat 1994 08:49:37 GMT" 0 -9 10)
+    (bad "Wed, 31 Dec 1969 23:59:59 GMT" 0 -9 12)
+    (bad "Sun, 06 Nov 19x4 08:49:37 GMT" 0 -9 14)
+    (bad "Sun, 06 Nov 00x4 08:49:37 GMT" 0 -9 14)
+    (bad "Sun, 06 Nov 94 08:49:37 GMT" 0 -9 14)
+    (bad "Sun, 06 Nov 1994 24:00:00 GMT" 0 -10 17)
+    (bad "Sun, 06 Nov 1994 0x:49:37 GMT" 0 -10 18)
+    (bad "Sun, 06 Nov 1994 08:60:37 GMT" 0 -10 20)
+    (bad "Sun, 06 Nov 1994 08:49:61 GMT" 8 -10 23)
+    (bad "Sun, 06 Nov 1994 08:49:3" 0 -6 24)
+    (bad "Sun, 06 Nov 1994 08:49:37 UTC" 0 -11 26)
+    (bad "Sun, 06 Nov 1994 08:49:37 GmT" 0 -11 27)
+    (bad "Sun, 06 Nov 1994 08:49:37 GMt" 0 -11 28)
+    (bad "Sat, 06 Nov 1994 08:49:37 GMT" 11 -12 0)
+    (bad " Mon, 06 Nov 1994 99:99:99 XXX" 1 -12 1)
+    (bad "Sun, 06 Nov 1994 08:49:37 GMTx" 0 -13 29)
+    (bad "Sun, 06 Nov 1994 08:49:37 GMT \tx" 1 -13 31)
+    (bad "Sat, 31 Dec 2016 23:59:60 GMT" 7 -14 23)
+    (bad "Sat, 31 Dec 2016 22:59:60 GMT" 8 -14 23)
+    (bad "Sat, 31 Dec 2016 23:58:60 GMT" 8 -14 23)
+    (bad "Fri, 31 Dec 9999 23:59:60 XXX" 8 -14 23)))
+
+;; Rejections of the two obsolete formats.
+(def- test-bad-obsolete () -> i64
+  (progn
+    (bad "Sunday, 06-Nov-94 08:49:37 GMT" 13 -5 3)
+    (bad "Sun Nov  6 08:49:37 1994" 13 -5 3)
+    (bad "Wedn" 0 -5 3)
+    (bad "Sun " 0 -5 3)
+    (bad "Sunday, 06-Nov-94 08:49:37 GMT " 2 -4 30)
+    (bad "SunDay, 06-Nov-94 08:49:37 GMT" 2 -8 3)
+    (bad "Sundaz, 06-Nov-94 08:49:37 GMT" 2 -7 5)
+    (bad "Wednessday, 09-Nov-94 08:49:37 GMT" 2 -7 6)
+    (bad "Monsday, 07-Nov-94 08:49:37 GMT" 2 -8 3)
+    (bad "Sunday 06-Nov-94 08:49:37 GMT" 2 -8 6)
+    (bad "Sunday,06-Nov-94 08:49:37 GMT" 2 -8 7)
+    (bad "Sunday, 06 Nov 1994 08:49:37 GMT" 2 -8 10)
+    (bad "Sunday, 06-Nov 94 08:49:37 GMT" 2 -8 14)
+    (bad "Sunday, 06-Nov-1994 08:49:37 GMT" 2 -12 0)
+    (bad "Friday, 06-Nov-1994 08:49:37 GMT" 6 -8 17)
+    (bad "Sunday, 6-Nov-94 08:49:37 GMT" 2 -9 9)
+    (bad "Sunday, 31-Nov-94 08:49:37 GMT" 2 -9 8)
+    (bad "Sunday, 29-Feb-01 08:49:37 GMT" 2 -9 8)
+    (bad "Sunday, 06-Nov-9x 08:49:37 GMT" 2 -9 16)
+    (bad "Sunday, 06-Nov-94 25:49:37 GMT" 2 -10 18)
+    (bad "Sunday, 06-Nov-94 08:49:37 UTC" 2 -11 27)
+    (bad "Monday, 06-Nov-94 08:49:37 GMT" 2 -12 0)
+    (bad "Sunday, 06-Nov-94 08:49:37 GMT!" 2 -13 30)
+    (bad "Saturday, 31-Dec-16 23:59:60 GMT" 2 -14 26)
+    (bad "Sun Nov 06 08:49:37 1994" 2 -9 8)
+    (bad "Wed Nov 09 08:49:37 1994" 2 -9 8)
+    (bad "Sun Nov   6 08:49:37 1994" 2 -9 9)
+    (bad "Sun Nov  0 08:49:37 1994" 2 -9 9)
+    (bad "Sun Nov 6 08:49:37 1994" 2 -9 9)
+    (bad "Sun Nov 32 08:49:37 1994" 2 -9 8)
+    (bad "Thu Nov 31 08:49:37 1994" 2 -9 8)
+    (bad "Wed Feb 29 00:00:00 2023" 2 -9 8)
+    (bad "Sun nov  6 08:49:37 1994" 2 -9 4)
+    (bad "Wed Dec 31 23:59:59 1969" 2 -9 20)
+    (bad "Sun  Nov  6 08:49:37 1994" 2 -9 4)
+    (bad "Sun Nov\t 6 08:49:37 1994" 2 -8 7)
+    (bad "Sun Nov 16-08:49:37 1994" 2 -8 10)
+    (bad "Sun Nov  6 08:49-37 1994" 2 -8 16)
+    (bad "Sun Nov  6 08:49:37 GMT 1994" 2 -9 20)
+    (bad "Sun Nov  6 08:49:37\n1994" 2 -8 19)
+    (bad "Sun Nov  6 24:49:37 1994" 2 -10 11)
+    (bad "Mon Nov  6 08:49:37 1994" 2 -12 0)
+    (bad "Sun Nov  6 08:49:37 1994\n" 3 -13 24)
+    (bad "Sat Dec 31 23:59:60 2016" 2 -14 17)
+    (bad "Fri Dec 31 23:59:60 9999" 10 -14 17)))
+
+;; Cut `s` at every length, with its true continuation still in the buffer after `end`.
+(def- test-cuts ((s str) (flags i64) (n i64)) -> i64
+  (if (fx= n (len s))
+    0
+    (let ((b (framed s 3 48)))
+      (progn
+        (slots! (cat s " cut " (str n)) (hd/http-date-validate-into b 3 (fx+ 3 n) flags 99 (hd/http-date-meta-new))
+          (err-meta (if (fx= n 0) -3 -6) (fx+ 3 n)) 0)
+        (test-cuts s flags (fx+ n 1))))))
+
+;; Refuse arguments with exactly `rc` and `off`, resetting every slot.
+(def- refuse ((b &u8-vec) (name str) (st i64) (e i64) (fl i64) (ml i64) (pv i64) (rc i64) (off i64)) -> i64
+  (slots! name (hd/http-date-validate-with-pivot-into b st e fl ml pv (i64-vec-make 12 777)) (err-meta rc off) 0))
+
+;; Argument errors take precedence over the input and touch no byte; every bound is exact.
+(def- test-arguments () -> i64
+  (let* ((s "Sun, 06 Nov 1994 08:49:37 GMT") (b (bytes-of s)) (lo -1152921504606846976) (hi 1152921504606846975))
+    (progn
+      (refuse b "start -1" -1 29 0 99 1970 -1 -1)
+      (refuse b "start min" lo 29 0 99 1970 -1 -1)
+      (refuse b "start max" hi 29 0 99 1970 -1 -1)
+      (refuse b "end min" 0 lo 0 99 1970 -1 -1)
+      (refuse b "both min" lo lo 0 99 1970 -1 -1)
+      (refuse b "end max" 0 hi 0 99 1970 -1 -1)
+      (refuse b "end 30" 0 30 0 99 1970 -1 -1)
+      (refuse b "reversed" 2 1 0 99 1970 -1 -1)
+      (refuse b "flags -1" 0 29 -1 99 1970 -1 -1)
+      (refuse b "flags 16" 0 29 16 99 1970 -1 -1)
+      (refuse b "flags max" 0 29 hi 99 1970 -1 -1)
+      (refuse b "max-len -1" 0 29 0 -1 1970 -1 -1)
+      (refuse b "max-len -1 empty" 0 0 0 -1 1970 -1 -1)
+      (refuse b "pivot 1969" 0 29 0 99 1969 -1 -1)
+      (refuse b "pivot 9901" 0 29 0 99 9901 -1 -1)
+      (refuse b "max-len 28" 0 29 0 28 1970 -2 28)
+      (refuse b "max-len 0 at 4" 4 29 1 0 1970 -2 4)
+      (refuse b "max-len 0 empty at 29" 29 29 0 0 1970 -3 29)
+      (eq! "min start wrapper" (hd/http-date-validate b lo 29 0 99) -1)
+      (eq! "pivot 9900" (hd/http-date-meta-rc (hd/http-date-validate-with-pivot-into b 0 29 0 29 9900 (hd/http-date-meta-new))) 0)
+      (eq! "max-len max" (hd/http-date-validate b 0 29 15 hi) 0))))
+
+;; Set the two digits at `b[p..p+2)`.
+(def- put-dd ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b p (fx+ 48 (fx/ v 10))) (fx+ p 1) (fx+ 48 (fxmod v 10))))
+
+;; For pivot `pv`, every two-digit year resolves to the year in `pv..pv+99` found by counting up.
+(def- test-window ((b !u8-vec) (m !i64-vec) (pv i64) (y i64)) -> i64
+  (if (fx= y (fx+ pv 100))
+    0
+    (let* (((c !u8-vec) (put-dd b 15 (fxmod y 100)))
+           ((r !i64-vec) (hd/http-date-validate-with-pivot-into c 0 30 6 33 pv m)))
+      (progn
+        (eq! (cat "pivot " (str pv)) (hd/http-date-meta-year r) y)
+        (test-window c r pv (fx+ y 1))))))
+
+;; Windows at every pivot 1970..2070, then every 90th up to the last one, 9900.
+(def- test-windows ((pv i64)) -> i64
+  (if (fx> pv 9900)
+    0
+    (progn
+      (test-window (bytes-of "Sunday, 06-Nov-94 08:49:37 GMT") (hd/http-date-meta-new) pv pv)
+      (test-windows (fx+ pv (if (fx< pv 2070) 1 90))))))
+
+;; Fold every slot into a digest.
+(def- fold-meta ((m &i64-vec) (i i64) (h i64)) -> i64
+  (if (fx= i 12) h (fold-meta m (fx+ i 1) (fxmod (fx+ (fx* h 1000003) (fx+ (i64-vec-ref m i) 17)) 2147483647))))
+
+;; Put every byte value at every position of `b`, one at a time, and digest all outcomes.
+(def- sweep ((b !u8-vec) (n i64) (flags i64) (p i64) (v i64) (keep i64) (m !i64-vec) (h i64)) -> i64
+  (cond
+    ((fx= p n) h)
+    ((fx= v 256) (sweep (u8-vec-set b p keep) n flags (fx+ p 1) 0 -1 m h))
+    (t
+     (let* ((orig (if (fx= v 0) (u8-vec-ref b p) keep))
+            ((c !u8-vec) (u8-vec-set b p v))
+            ((r !i64-vec) (hd/http-date-validate-into c 0 n flags 64 m))
+            (g (fold-meta r 0 h)))
+       (sweep c n flags p (fx+ v 1) orig r g)))))
+
+;; Digest the byte sweep of `s` under flag sets `f..15`.
+(def- sweep-flags ((s str) (f i64) (h i64)) -> i64
+  (if (fx= f 16) h (sweep-flags s (fx+ f 1) (sweep (bytes-of s) (len s) f 0 0 -1 (hd/http-date-meta-new) h))))
+
+;; One-byte faults under all 16 flag sets; the digests come from the Python reference.
+(def- test-sweeps () -> i64
+  (progn
+    (eq! "sweep IMF" (sweep-flags "Sun, 06 Nov 1994 08:49:37 GMT" 0 0) 1300940176)
+    (eq! "sweep IMF leap" (sweep-flags "Tue, 29 Feb 2000 23:59:60 GMT " 0 0) 972024065)
+    (eq! "sweep IMF end" (sweep-flags "Fri, 31 Dec 9999 23:59:60 GMT" 0 0) 226120688)
+    (eq! "sweep RFC 850" (sweep-flags "Wednesday, 09-Jun-94 08:49:37 GMT" 0 0) 1773828218)
+    (eq! "sweep RFC 850 leap" (sweep-flags " Tuesday, 29-Feb-00 23:59:60 GMT" 0 0) 1798293036)
+    (eq! "sweep asctime" (sweep-flags "Sun Nov  6 08:49:37 1994" 0 0) 267859769)
+    (eq! "sweep asctime leap" (sweep-flags "Thu Aug 31 23:59:60 2017" 0 0) 1386815863)))
+
+;; Independent month length: count up from a table written out in full.
+(def- month-days ((y i64) (m i64)) -> i64
+  (if (and (fx= m 2) (or (fx= (fxmod y 400) 0) (and (fx= (fxmod y 4) 0) (fx> (fxmod y 100) 0))))
+    29
+    (fx- (byte "OLONONOONONO" (fx- m 1)) 48)))
+
+;; Walk every day of 1970..9999 with a plain counter: emit it, read it back in all 12 slots, refuse
+;; the day after each month's last one, and stop with the number of days walked.
+(def- walk-days ((b !u8-vec) (m !i64-vec) (y i64) (mo i64) (d i64) (n i64)) -> i64
+  (let* ((sec (fxmod (fx* n 7919) 86400)) (unix (fx+ (fx* n 86400) sec))
+         ((c !u8-vec) (hd/http-date-emit-imf-from-unix-into b 0 unix))
+         ((r !i64-vec) (hd/http-date-validate-into c 0 29 0 29 m))
+         (ok (and (fx= (i64-vec-ref r 0) 0) (fx= (i64-vec-ref r 3) unix) (fx= (i64-vec-ref r 4) y)
+                  (fx= (i64-vec-ref r 5) mo) (fx= (i64-vec-ref r 6) d) (fx= (i64-vec-ref r 7) (fx/ sec 3600))
+                  (fx= (i64-vec-ref r 8) (fx/ (fxmod sec 3600) 60)) (fx= (i64-vec-ref r 9) (fxmod sec 60))
+                  (fx= (i64-vec-ref r 10) (fxmod (fx+ n 4) 7)) (fx= (i64-vec-ref r 11) 0))))
+    (cond
+      ((not ok) (error (cat "http_date_checked_test failed: day " (str n))))
+      ((fx< d (month-days y mo)) (walk-days c r y mo (fx+ d 1) (fx+ n 1)))
+      (t
+       (let* (((c2 !u8-vec) (put-dd c 5 (fx+ d 1)))
+              ((r2 !i64-vec) (hd/http-date-validate-into c2 0 29 4 29 r)))
+         (cond
+           ((not (fx= (i64-vec-ref r2 0) -9)) (error (cat "http_date_checked_test failed: extra day " (str n))))
+           ((fx< mo 12) (walk-days c2 r2 y (fx+ mo 1) 1 (fx+ n 1)))
+           ((fx< y 9999) (walk-days c2 r2 (fx+ y 1) 1 1 (fx+ n 1)))
+           (t (fx+ n 1))))))))
+
+;; Accessor `i` of a vector with status `rc`, `v` in slot `i` and 777 elsewhere.
+(def- read-slot ((rc i64) (i i64) (v int)) -> i64
+  (field (i64-vec-set (i64-vec-set (i64-vec-make 12 777) 0 rc) i v) i))
+
+;; Lowest and highest legal value of each slot, and one accessor check on each side of both.
+(def- test-slot-range ((i i64) (lo i64) (hi i64)) -> i64
+  (let* ((rc (if (fx= i 1) -9 0))
+         (name (cat "accessor range " (str i))))
+    (progn
+      (eq! name (read-slot rc i lo) lo)
+      (eq! name (read-slot rc i hi) hi)
+      (eq! name (read-slot rc i (fx- lo 1)) -1)
+      (eq! name (read-slot rc i (fx+ hi 1)) -1)
+      (eq! name (read-slot rc i 1152921504606846976) -1)
+      (eq! name (read-slot rc i 9223372036854775807) -1)
+      (eq! name (read-slot rc i -9223372036854775808) -1)
+      (eq! (cat name " wrong rc") (field (i64-vec-set (i64-vec-set (i64-vec-make 12 1) 0 (if (fx= i 1) -1 -9)) i lo) i)
+        (if (fx= i 0) lo -1))
+      (eq! (cat name " short") (field (i64-vec-set (i64-vec-make 11 0) (if (fx= i 11) 0 i) (if (fx= i 11) 0 lo)) i) -1))))
+
+;; Metadata ranges, reuse across every outcome, untouched tail slots and untouched short vectors.
+(def- test-metadata () -> i64
+  (let* ((imf (bytes-of "Sun, 06 Nov 1994 08:49:37 GMT")) (old (bytes-of "Wed Nov 16 08:49:37 1994"))
+         ((w0 !i64-vec) (i64-vec-make 14 777))
+         ((w1 !i64-vec) (hd/http-date-validate-into imf 0 29 0 29 w0))
+         (y1 (hd/http-date-meta-day w1))
+         ((w2 !i64-vec) (hd/http-date-validate-into old 0 24 0 29 w1))
+         (y2 (fx+ (hd/http-date-meta-rc w2) (hd/http-date-meta-day w2)))
+         ((w3 !i64-vec) (hd/http-date-validate-into old 0 24 2 29 w2))
+         ((s0 !i64-vec) (i64-vec-make 11 777))
+         ((s1 !i64-vec) (hd/http-date-validate-into imf 0 29 0 29 s0))
+         ((s2 !i64-vec) (hd/http-date-validate-into imf 0 99 0 29 s1))
+         (new (hd/http-date-meta-new)))
+    (progn
+      (test-slot-range 0 -14 0)
+      (test-slot-range 1 0 72057594037927935)
+      (test-slot-range 2 1 3)
+      (test-slot-range 3 0 253402300799)
+      (test-slot-range 4 1970 9999)
+      (test-slot-range 5 1 12)
+      (test-slot-range 6 1 31)
+      (test-slot-range 7 0 23)
+      (test-slot-range 8 0 59)
+      (test-slot-range 9 0 60)
+      (test-slot-range 10 0 6)
+      (test-slot-range 11 0 15)
+      (eq! "new length" (i64-vec-len new) 12)
+      (slots! "new" new (i64-vec-make 12 -1) 0)
+      (eq! "reuse ok" y1 6)
+      (eq! "reuse error" y2 -6)
+      (slots! "reuse ok again" w3 (pack (vec 0 -1 3 784975777 1994 11 16 8 49 37 3 2) 0 (i64-vec-make 12 0)) 0)
+      (eq! "tail 12" (i64-vec-ref w3 12) 777)
+      (eq! "tail 13" (i64-vec-ref w3 13) 777)
+      (all-777 s2 0))))
+
+;; Every slot of a short vector still holds 777.
+(def- all-777 ((m &i64-vec) (i i64)) -> i64
+  (if (fx= i (i64-vec-len m)) 0 (progn (eq! "short untouched" (i64-vec-ref m i) 777) (all-777 m (fx+ i 1)))))
+
+;; Emit `unix` at `wp` into `dlen` dots and return the whole buffer.
+(def- emit ((unix i64) (dlen i64) (wp i64)) -> str
+  (text-of (hd/http-date-emit-imf-from-unix-into (u8-vec-make dlen 46) wp unix) 0 dlen (strbuf-new dlen)))
+
+;; Rewrite `s` at `wp` into `dlen` dots and return the whole buffer.
+(def- rewrite ((s str) (flags i64) (dlen i64) (wp i64)) -> str
+  (text-of (hd/http-date-emit-canonical-into (u8-vec-make dlen 46) wp (bytes-of s) 0 (len s) flags 64)
+    0 dlen (strbuf-new dlen)))
+
+;; Unix emitter: exact text, exact fit, and an untouched destination for every refusal.
+(def- test-emit-unix () -> i64
+  (let ((dots29 ".............................") (lo -1152921504606846976) (hi 1152921504606846975))
+    (progn
+      (ok! "emit epoch" (equal (emit 0 29 0) "Thu, 01 Jan 1970 00:00:00 GMT"))
+      (ok! "emit last" (equal (emit 253402300799 29 0) "Fri, 31 Dec 9999 23:59:59 GMT"))
+      (ok! "emit middle" (equal (emit 784111777 33 3) "...Sun, 06 Nov 1994 08:49:37 GMT."))
+      (ok! "emit end fit" (equal (emit 951827696 31 2) "..Tue, 29 Feb 2000 12:34:56 GMT"))
+      (ok! "emit room 28" (equal (emit 0 30 2) (cat dots29 ".")))
+      (ok! "emit wp -1" (equal (emit 0 29 -1) dots29))
+      (ok! "emit wp min" (equal (emit 0 29 lo) dots29))
+      (ok! "emit wp max" (equal (emit 0 29 hi) dots29))
+      (ok! "emit wp over" (equal (emit 0 29 30) dots29))
+      (ok! "emit -1" (equal (emit -1 29 0) dots29))
+      (ok! "emit over" (equal (emit 253402300800 29 0) dots29))
+      (eq! "check first" (hd/http-date-emit-imf-check 0 29 0) 29)
+      (eq! "check last" (hd/http-date-emit-imf-check 253402300799 40 11) 29)
+      (eq! "check -1" (hd/http-date-emit-imf-check -1 29 0) -1)
+      (eq! "check over" (hd/http-date-emit-imf-check 253402300800 29 0) -1)
+      (eq! "check room 28" (hd/http-date-emit-imf-check 0 28 0) -1)
+      (eq! "check room 28 at 12" (hd/http-date-emit-imf-check 0 40 12) -1)
+      (eq! "check wp -1" (hd/http-date-emit-imf-check 0 99 -1) -1)
+      (eq! "check wp min" (hd/http-date-emit-imf-check 0 29 lo) -1)
+      (eq! "check wp max" (hd/http-date-emit-imf-check 0 29 hi) -1)
+      (eq! "check dlen -1" (hd/http-date-emit-imf-check 0 -1 0) -1)
+      (eq! "check dlen min" (hd/http-date-emit-imf-check 0 lo 1) -1))))
+
+;; Canonical emitter: every format gives the same IMF-fixdate, and refusals change nothing.
+(def- test-emit-canonical () -> i64
+  (let ((want "Sun, 06 Nov 1994 08:49:37 GMT") (dots29 ".............................") (lo -1152921504606846976))
+    (progn
+      (ok! "canonical IMF" (equal (rewrite want 0 29 0) want))
+      (ok! "canonical RFC 850" (equal (rewrite " Sunday, 06-Nov-94 08:49:37 GMT\t" 3 32 1) (cat "." want "..")))
+      (ok! "canonical asctime" (equal (rewrite "Sun Nov  6 08:49:37 1994" 2 31 2) (cat ".." want)))
+      (ok! "canonical weekday" (equal (rewrite "Friday, 06-Nov-94 08:49:37 GMT" 6 29 0) want))
+      (ok! "canonical leap second" (equal (rewrite "Sat Dec 31 23:59:60 2016" 10 29 0) "Sun, 01 Jan 2017 00:00:00 GMT"))
+      (ok! "canonical 1970" (equal (rewrite "Thursday, 01-Jan-70 00:00:00 GMT" 2 29 0) "Thu, 01 Jan 1970 00:00:00 GMT"))
+      (eq! "canonical check 1970" (hd/http-date-emit-canonical-check (bytes-of "Thu, 01 Jan 1970 00:00:00 GMT") 0 29 0 29 29 0) 29)
+      (ok! "canonical 2069" (equal (rewrite "Tuesday, 31-Dec-69 23:59:59 GMT" 2 29 0) "Tue, 31 Dec 2069 23:59:59 GMT"))
+      (ok! "canonical room 28" (equal (rewrite want 0 28 0) (sub dots29 0 28)))
+      (ok! "canonical wp -1" (equal (rewrite want 0 29 -1) dots29))
+      (ok! "canonical wp min" (equal (rewrite want 0 29 lo) dots29))
+      (ok! "canonical wp over" (equal (rewrite want 0 29 30) dots29))
+      (ok! "canonical bad" (equal (rewrite "Sun, 06 Nov 1994 08:49:37 GMX" 0 29 0) dots29))
+      (ok! "canonical obsolete" (equal (rewrite "Sun Nov  6 08:49:37 1994" 0 29 0) dots29))
+      (let ((b (framed want 4 57)))
+        (progn
+          (eq! "canonical check" (hd/http-date-emit-canonical-check b 4 33 0 29 40 11) 29)
+          (eq! "canonical check room 28" (hd/http-date-emit-canonical-check b 4 33 0 29 40 12) -1)
+          (eq! "canonical check wp -1" (hd/http-date-emit-canonical-check b 4 33 0 29 40 -1) -1)
+          (eq! "canonical check window first" (hd/http-date-emit-canonical-check b 5 33 0 29 28 0) -1)
+          (eq! "canonical check start min" (hd/http-date-emit-canonical-check b lo 33 0 29 29 0) -1)
+          (eq! "canonical check max-len" (hd/http-date-emit-canonical-check b 4 33 0 28 29 0) -2)
+          (eq! "canonical check bad" (hd/http-date-emit-canonical-check b 4 32 0 29 29 0) -6))))))
+
+;; Sum of all 12 accessors.
+(def- all-fields ((m &i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx= i 12) acc (all-fields m (fx+ i 1) (fx+ acc (field m i)))))
+
+;; Probe calls that only read: accessors on foreign metadata, checks, calendar helpers and constants.
+(def- probe-reads ((imf &u8-vec) (old &u8-vec) (big &i64-vec) (big0 &i64-vec) (big9 &i64-vec) (small &i64-vec)) -> i64
+  (let* ((lo -1152921504606846976)
+         (x1 (fx+ (all-fields big 0 0) (fx+ (all-fields big0 0 0) (fx+ (all-fields big9 0 0) (all-fields small 0 0)))))
+         (x2 (fx+ (hd/http-date-emit-imf-check 0 29 0) (hd/http-date-emit-imf-check -1 29 lo)))
+         (x3 (fx+ (hd/http-date-emit-canonical-check old 0 33 7 33 29 0) (hd/http-date-emit-canonical-check old 0 33 0 33 29 0)))
+         (x4 (fx+ (hd/http-date-emit-canonical-check imf lo 29 0 29 29 0) (hd/http-date-emit-canonical-check imf 0 29 0 29 28 0)))
+         (x5 (fx+ (if (hd/http-date-leap-year? 2400) 1 0) (hd/http-date-days-in-month 2100 2)))
+         (x6 (fx+ (hd/FLAG-NONE) (fx+ (hd/FLAG-ALLOW-OWS) (fx+ (hd/FLAG-ALLOW-OBS-DATE)
+               (fx+ (hd/FLAG-SKIP-WEEKDAY-CHECK) (hd/FLAG-ALLOW-LEAP-SECOND))))))
+         (x7 (fx+ (hd/KIND-IMF) (fx+ (hd/KIND-RFC850) (fx+ (hd/KIND-ASCTIME) (fx+ (hd/IMF-FIXDATE-LEN) (hd/MAX-DATE-LEN))))))
+         (x8 (fx+ (hd/MAX-UNIX-SEC) (fx+ (hd/DEFAULT-PIVOT-YEAR) (len (hd/http-date-err-msg x4))))))
+    (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ x5 x6) (fx+ x7 x8)))))
+
+;; Run `k` rounds of every zero-allocation export on accepted, refused and foreign input. A planted
+;; round also calls the allocating wrapper, which the probe must notice.
+(def- probe-loop ((imf &u8-vec) (old &u8-vec) (big &i64-vec) (big0 &i64-vec) (big9 &i64-vec) (small &i64-vec)
+                  (m !i64-vec) (short !i64-vec) (d !u8-vec) (k i64) (planted bool) (acc i64)) -> i64
+  (if (fx= k 0)
+    acc
+    (let* (((a !i64-vec) (hd/http-date-validate-into imf 0 29 0 29 m))
+           (x1 (all-fields a 0 0))
+           ((b !i64-vec) (hd/http-date-validate-with-pivot-into old 0 33 7 33 1999 a))
+           (x2 (all-fields b 0 0))
+           ((c !i64-vec) (hd/http-date-validate-into old 0 33 0 33 b))
+           (x3 (all-fields c 0 0))
+           ((e !i64-vec) (hd/http-date-validate-into imf -1152921504606846976 29 0 29 c))
+           (x4 (all-fields e 0 0))
+           ((f !i64-vec) (hd/http-date-validate-into imf 0 28 1 29 e))
+           (x5 (all-fields f 0 0))
+           ((s !i64-vec) (hd/http-date-validate-into imf 0 29 0 29 short))
+           ((d1 !u8-vec) (hd/http-date-emit-imf-from-unix-into d 0 253402300799))
+           ((d2 !u8-vec) (hd/http-date-emit-imf-from-unix-into d1 -1 0))
+           ((d3 !u8-vec) (hd/http-date-emit-canonical-into d2 3 old 0 33 7 33))
+           ((d4 !u8-vec) (hd/http-date-emit-canonical-into d3 0 imf 0 28 0 29))
+           ((d5 !u8-vec) (hd/http-date-emit-canonical-into d4 33 imf 0 29 0 29))
+           (x6 (fx+ (fx+ (u8-vec-ref d5 0) (u8-vec-ref d5 31)) (all-fields s 0 0)))
+           (x7 (if planted (hd/http-date-validate imf 0 29 0 29) 0))
+           (x8 (probe-reads imf old big big0 big9 small)))
+      (probe-loop imf old big big0 big9 small f s d5 (fx- k 1) planted
+        (fx+ acc (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ x5 x6) (fx+ x7 x8))))))))
+
+;; Run `k` probe rounds after a fixed setup and check their total, so no call can be optimised away.
+(def- probe ((k i64) (planted bool)) -> str
+  (let ((total (probe-loop (bytes-of "Sun, 06 Nov 1994 08:49:37 GMT") (bytes-of "Wednesday, 09-Nov-94 08:49:37 GMT")
+                 (i64-vec-make 12 9223372036854775807)
+                 (i64-vec-set (i64-vec-make 12 9223372036854775807) 0 0)
+                 (i64-vec-set (i64-vec-make 12 1152921504606846976) 0 -9)
+                 (i64-vec-set (i64-vec-make 12 -9223372036854775808) 0 0)
+                 (hd/http-date-meta-new) (i64-vec-make 11 0) (u8-vec-make 32 0) k planted 0)))
+    (progn (eq! "probe total" total (fx* k 258126550130)) "HTTP_DATE_GC_OK")))
+
+;; Setup cost alone.
+(def gc-probe-0 () -> str (probe 0 nil))
+
+;; Setup and 2000 rounds, which must allocate exactly what `gc-probe-0` does.
+(def gc-probe-2000 () -> str (probe 2000 nil))
+
+;; Positive control: 2000 rounds with one planted allocation each, which must allocate more.
+(def gc-probe-planted () -> str (probe 2000 t))
+
+;; Run every test and return the runner marker.
+(def main () -> str
+  (progn
+    (test-constants)
+    (test-good-imf)
+    (test-good-rfc850)
+    (test-good-asctime)
+    (test-bad-imf)
+    (test-bad-obsolete)
+    (test-cuts "Sun, 06 Nov 1994 08:49:37 GMT" 0 0)
+    (test-cuts "Wednesday, 09-Nov-94 08:49:37 GMT" 2 0)
+    (test-cuts "Sun Nov  6 08:49:37 1994" 2 0)
+    (test-cuts "Wed Nov 16 08:49:37 1994" 15 0)
+    (test-arguments)
+    (test-windows 1970)
+    (test-sweeps)
+    (eq! "days walked" (walk-days (u8-vec-make 29 0) (hd/http-date-meta-new) 1970 1 1 0) 2932897)
+    (test-metadata)
+    (test-emit-unix)
+    (test-emit-canonical)
+    (ok! "probe" (equal (probe 3 nil) "HTTP_DATE_GC_OK"))
+    "HTTP_DATE_CHECKED_OK ALL_TESTS_PASSED"))
