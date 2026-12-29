@@ -14,8 +14,11 @@
 (import w47_pure_drivers.driver_build :as b)
 
 ;; Allocations and file calls of the runtime that the driver replaces to make them fail.
+;; Disable _FORTIFY_SOURCE so glibc <bits/unistd.h> fortified inline read() never collides with
+;; or bypasses -Dread=driver_read under -O2 / _FORTIFY_SOURCE=2/3.
 (def- renamed-calls () -> (list str)
-  (list "-Dread=driver_read" "-Dwrite=driver_write" "-Dmmap=driver_mmap" "-Dfsync=driver_fsync" "-Dmalloc=driver_malloc"
+  (list "-U_FORTIFY_SOURCE" "-D_FORTIFY_SOURCE=0"
+        "-Dread=driver_read" "-Dwrite=driver_write" "-Dmmap=driver_mmap" "-Dfsync=driver_fsync" "-Dmalloc=driver_malloc"
         "-Dcalloc=driver_calloc" "-Drealloc=driver_realloc"))
 
 ;; Static functions of the runtime that the driver calls.
