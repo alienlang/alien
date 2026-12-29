@@ -1,0 +1,81 @@
+;;; Good and bad plan forms with the exact expansion or error that each one owes the reader.
+(module web_sdk_checks_expand_cases
+  (import web_sdk_checks_kit :only (chk))
+  (import web_sdk_checks_expand :only (expand-plan))
+  (export expand-good-cases expand-bad-cases check-expand-good check-expand-bad)
+
+  ;; One good form for each shorthand and its exact expansion, including the shortest calls, every
+  ;; object member in order, a spread outside an object, and the plain binding and callback lists a
+  ;; member check must not claim.
+  (def expand-good-cases () -> (list any)
+    '(((path "db.rows.0.10") (field (field (field (ref "db") "rows") 0) 10))
+      ((send "mkOpfs") (call (ref "mkOpfs")))
+      ((send "db.write" (big 1)) (call (field (ref "db") "write") (big "1")))
+      ((invoke (ref "x") "entries") (call (field (ref "x") "entries")))
+      ((invoke (new "Uint8Array" 8) "fill" 7) (call (field (new (ref "Uint8Array") 8) "fill") 7))
+      ((new "Set") (new (ref "Set")))
+      ((new "WebAssembly.Module" (ref "b")) (new (field (ref "WebAssembly") "Module") (ref "b")))
+      ((new (ref "Uint8Array") 8) (new (ref "Uint8Array") 8))
+      ((object) (object))
+      ((object ("k" (big 1)) "host" (spread (ref "cfg")) (getter "bytes" (callback () ((return 1))))
+          (entry "name" "n"))
+        (object (entry "k" (big "1")) (entry "host" (ref "host")) (spread (ref "cfg"))
+          (getter "bytes" (callback () ((return 1)))) (entry "name" "n")))
+      ((big 1) (big "1"))
+      ((big "9007199254740993") (big "9007199254740993"))
+      ((array (spread (ref "xs")) (big 2)) (array (spread (ref "xs")) (big "2")))
+      ((call (field (ref "db") "get") (big 1)) (call (field (ref "db") "get") (big "1")))
+      ((bind (fields ("port1" "port1")) (new "MessageChannel"))
+        (bind (fields ("port1" "port1")) (new (ref "MessageChannel"))))
+      ((callback ("f") ((return (path "f.type")))) (callback ("f") ((return (field (ref "f") "type")))))))
+
+  ;; One bad form for every rule the expander enforces, with the exact error it owes the reader. The
+  ;; operand rows cover both directions where a form can go wrong in both, because an extra operand
+  ;; used to disappear while a missing receiver, key or class read as nil.
+  (def expand-bad-cases () -> (list any)
+    '(((bogus-op 1) "unknown plan operation: bogus-op")
+      ((path "0db.rows") "plan path must start at a binding: 0db.rows")
+      ((path 5) "plan path must start at a binding: 5")
+      ((path "db.rows-1") "plan path is not bindings and indices (no leading zeros): db.rows-1")
+      ((path "db..rows") "plan path is not bindings and indices (no leading zeros): db..rows")
+      ((path "Array.01") "plan path is not bindings and indices (no leading zeros): Array.01")
+      ((object (ref "x")) "malformed plan object member: (ref \"x\")")
+      ((object ("k")) "malformed plan object member: (\"k\")")
+      ((object ("mode" "exclusive" "shared")) "malformed plan object member: (\"mode\" \"exclusive\" \"shared\")")
+      ((object . "x") "plan object takes a proper list of members: (object . \"x\")")
+      ((path) "plan path takes one string: (path)")
+      ((path "a" "b") "plan path takes one string: (path \"a\" \"b\")")
+      ((send) "plan send needs a path before its arguments: (send)")
+      ((invoke) "plan invoke needs a receiver and a key before its arguments: (invoke)")
+      ((invoke (ref "x")) "plan invoke needs a receiver and a key before its arguments: (invoke (ref \"x\"))")
+      ((new) "plan new needs a class before its arguments: (new)")
+      ((big) "plan BigInt takes one operand: (big)")
+      ((big 1000 7) "plan BigInt takes one operand: (big 1000 7)")
+      ((big 1 (bogus 999)) "plan BigInt takes one operand: (big 1 (bogus 999))")
+      ((big (ref "x")) "plan BigInt must be an integer or a string: (ref \"x\")")
+      ((object (entry "k")) "plan entry takes a key and a value: (entry \"k\")")
+      ((object (entry "k" 1 2)) "plan entry takes a key and a value: (entry \"k\" 1 2)")
+      ((object (getter "k")) "plan getter takes a key and a value: (getter \"k\")")
+      ((object (getter "k" 1 2)) "plan getter takes a key and a value: (getter \"k\" 1 2)")
+      ((object (spread)) "plan spread takes one operand: (spread)")
+      ((object (spread (ref "x") (ref "y"))) "plan spread takes one operand: (spread (ref \"x\") (ref \"y\"))")
+      ((array (spread (ref "x") 2)) "plan spread takes one operand: (spread (ref \"x\") 2)")))
+
+  ;; Pin every good shorthand to the exact plain operations the host should see.
+  (def check-expand-good ((rows (list any))) -> bool
+    (or (null rows)
+      (and (chk (equal (expand-plan (list (car (car rows)))) (list (car (cdr (car rows)))))
+             (cat "expand-plan expanded " (str (car (car rows))) " incorrectly"))
+        (check-expand-good (cdr rows)))))
+
+  ;; True when expanding the row's form raises exactly the error the row expects.
+  (def- expand-error-p ((row any)) -> bool !try
+    (let ((r (xa-try (lambda () (expand-plan (list (car row)))))))
+      (and (vecp r) (fx= (len r) 2) (eq (at r 0) 'err) (equal (at r 1) (car (cdr row))))))
+
+  ;; Require every bad form to fail closed with its own message, not merely to fail somehow.
+  (def check-expand-bad ((rows (list any))) -> bool !try
+    (or (null rows)
+      (and (chk (expand-error-p (car rows))
+             (cat "expand-plan must reject " (str (car (car rows))) " with: " (str (car (cdr (car rows))))))
+        (check-expand-bad (cdr rows))))))

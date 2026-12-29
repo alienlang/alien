@@ -1,0 +1,77 @@
+;;; Page support, sealed checkpoint and free space probes, and the runner that joins them with the WAL probes.
+(module web_sdk_recovery_rotation
+  (import web_sdk_recovery_wal :only (wal-probe-js))
+  (export web-rotation-js)
+
+  ;; Pages delegate the sync handle check but need Worker; a dedicated worker needs the handle, not Worker.
+  (def- page-probe-js () -> str
+    (cat
+      "const page = { isSecureContext: true, WebAssembly, Worker: class {}, FileSystemFileHandle: class {},\n"
+      "  navigator: { storage: { getDirectory() {} }, locks: { request() {} } } }; page.window = page;\n"
+      "const supports = patch => AlienDBMobile.checkPlatformSupport({ ...page, ...patch }).supported;\n"
+      "chk(supports({}), 'page incorrectly requires worker-only sync handles');\n"
+      "chk(!supports({ Worker: undefined, FileSystemSyncAccessHandle: class {} }), 'no Worker');\n"
+      "chk(!supports({ navigator: { locks: page.navigator.locks } }), 'no OPFS');\n"
+      "const dw = { ...page, window: undefined, Worker: undefined, FileSystemSyncAccessHandle: class {} };\n"
+      "const nested = AlienDBMobile.checkPlatformSupport(dw), bare = AlienDBMobile.checkPlatformSupport(\n"
+      "  { ...page, Worker: undefined });\n"
+      "chk(nested.supported && nested.details.worker === true, 'dedicated worker without nested Worker');\n"
+      "chk(bare.details.worker === false && bare.missing.join() === 'worker', 'page worker detail');\n"
+      "chk(!AlienDBMobile.checkPlatformSupport({ ...dw, FileSystemSyncAccessHandle: undefined,\n"
+      "  FileSystemFileHandle: undefined }).supported, 'dedicated worker without sync handles');\n"))
+  ;; Sealed register segments keep a seg- name, so reopen must open them with the manifest's kind 3.
+  (def- web-sealed-ckpt-js () -> str
+    (cat
+      "const mem = mkMem(), h = new AlienDBWorkerHost(mem);\n"
+      "const opts = { name: 'sealed-ckpt', profile: 'core', requireWritable: true, heapBudget: 64n << 20n,\n"
+      "  wasmBytes: new WebAssembly.Module(coreBytes), sealWasmBytes: fs.readFileSync(wd + '/profile_seal.wasm'),\n"
+      "  seal: sealKeys(),\n"
+      "  tables: [{ id: 1n, name: 't', version: 1n, pkColumn: 'pk', syncGranularity: 'row', columns: [\n"
+      "    { id: 1n, name: 'pk', type: 'i64' }, { id: 2n, name: 'v', type: 'i64' }] }] };\n"
+      "const put = (id, pk) => h.write(id, [{ kind: 'upsert', tableId: 1n, row: { pk, values: [pk, pk * 7n] } }]);\n"
+      "await h.create(opts); const { dbId } = await h.open(opts);\n"
+      "await h.syncCreateGroup(dbId, 1n); await put(dbId, 1n); await put(dbId, 2n);\n"
+      "chk((await h.syncPass(dbId, 'repB', 1n, 16n)).wire?.length > 0, 'sealed syncPass');\n"
+      "const rec = h.getDbInternalForTest(dbId), log = rec.activeLogName; rec.activeLogOffset = 8388608n;\n"
+      "const ck = await h.maintainCheckpoint(dbId);\n"
+      "chk(rec.activeLogName !== log && ck.registerSegmentName?.startsWith('seg-'), 'no sealed register cutover');\n"
+      "await h.close(dbId); const re = (await h.open(opts)).dbId;\n"
+      "for (const pk of [1n, 2n]) chk((await h.get(re, 1n, pk))?.values[1] === pk * 7n, `sealed lost row ${pk}`);\n"
+      "await put(re, 3n);\n"
+      "chk((await h.syncPass(re, 'repB', 2n, 16n)).wire?.length > 0, 'sealed syncPass after reopen');\n"
+      "await h.close(re);\n"))
+  ;; Admission must account for the WAL header and manifest written by rotation.
+  ;; Overwriting both large rows makes checkpoint reclamation possible, so refusal calls for maintenance.
+  (def- web-rotation-space-js () -> str
+    (cat
+      "const mem = mkMem(), h = new AlienDBWorkerHost({ ...mem, nowMs: () => 0 }); let quota = 67108864;\n"
+      "mem.storage.estimate = async () => ({ quota, usage: 0 }); const opts = localOpts('space');\n"
+      "await h.create(opts); const { dbId } = await h.open(opts);\n"
+      "const rec = h.getDbInternalForTest(dbId), log = rec.activeLogName;\n"
+      "const put = (pk, n) => h.write(dbId, [{ kind: 'upsert', tableId: 1n,\n"
+      "  row: { pk, values: [pk, new Uint8Array(n)] } }]);\n"
+      "for (const pk of [0n, 1n, 0n, 1n]) await put(pk, 930000);\n"
+      "quota = 1970000; await h.adapter.sampleFreeSpace(true); await put(2n, 8);\n"
+      "chk(rec.activeLogName === log, 'pre-rotation write admitted without rotation');\n"
+      "await h.adapter.sampleFreeSpace(true); rec.activeLogOffset = 8388608n;\n"
+      "const got = await put(3n, 8).then(() => 'accepted', e => `${e.code} ${e.status}`);\n"
+      "chk(rec.activeLogName !== log && rec.walDeferred === false, 'rotation did not happen');\n"
+      "chk(got === 'maintenance-required 109', `admitted on stale free space: ${got}`);\n"
+      "chk(await h.get(dbId, 1n, 3n) === null, 'rejected write became visible'); await h.close(dbId);\n"))
+  ;; Collect independent failures so a broken page probe cannot hide either WAL regression.
+  (def web-rotation-js () -> str
+    (cat "{ const errors = []; try {\n" (page-probe-js)
+         "} catch (e) { errors.push(e.message); }\n"
+         "try {\n" (web-sealed-ckpt-js) "} catch (e) { errors.push(`sealed-ckpt: ${e.code} ${e.stack}`); }\n"
+         "try {\n" (web-rotation-space-js) "} catch (e) { errors.push(`space: ${e.code} ${e.stack}`); }\n"
+         "for (const count of [2400, 4000, 'legacy', 'checkpoint', 'limit', 'torn',\n"
+         "  'torn-sealed', 'sealed']) try {\n" (wal-probe-js)
+         "} catch (e) { errors.push(`${count}: ${e.code} ${e.stack}`); }\n"
+         "chk(!errors.length, errors.join('\\n'));\n"
+         "chk(C.walDeferred(2, 109) && !C.walDeferred(1, 109) && !C.walDeferred(2, 110) && !C.walDeferred(),\n"
+         "  'only a rotation maintenance response may defer');\n"
+         "chk(C.walAction(-1n, C.OP.WRITE) === 0 && C.walAction(2n ** 32n, C.OP.WRITE) === 2\n"
+         "  && C.walAction(8388608n, 2 ** 32) === -1, 'walAction saturation');\n"
+         "chk(C.walAction(8388607n, C.OP.WRITE) === 0 && C.walAction(8388608n, C.OP.WRITE) === 2\n"
+         "  && C.walAction(8388608n, C.OP.MAINTAIN) === 1 && C.wcCtl(55, [2n, C.U60_MAX]) == null\n"
+         "  && C.wcCtl(55, [2n, C.U60_MAX - 1n])[1] === C.U60_MAX, 'WAL plan boundaries'); }\n")))

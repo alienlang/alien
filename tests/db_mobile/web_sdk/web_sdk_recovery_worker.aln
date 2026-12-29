@@ -1,0 +1,116 @@
+;;; Shared recovery fixtures, and probes of OPEN plans, worker ownership paths and UTF-8 decoding.
+(module web_sdk_recovery_worker
+  (export fixtures-js recovery-probe-js recovery-worker-js utf8-probe-js)
+
+  ;; Fixtures shared by the recovery probes in the block recovery-probes opens. Tables, options and seal keys
+  ;; stay factories because the WAL probe rewrites its options per scenario and a host may wipe what it is
+  ;; given, so no scenario can hand its mutated copy to the next one.
+  (def fixtures-js () -> str
+    (cat
+      "const err = (p) => p.then(() => 'ok', (e) => e.code); const mkHost = () => { const mem = mkMem();\n"
+      "  return new AlienDBWorkerHost({ storage: mem.storage, locks: mem.locks }); };\n"
+      "const idTables = () => [{ id: 1n, name: 't', version: 1n, pkColumn: 'id',\n"
+      "  columns: [{ id: 1n, name: 'id', type: 'i64' }] }];\n"
+      "const localOpts = (name) => ({ name, profile: 'local', requireWritable: true, heapBudget: 64n << 20n,\n"
+      "  wasmBytes: new WebAssembly.Module(fs.readFileSync(wd + '/profile_local.wasm')),\n"
+      "  tables: [{ id: 1n, name: 't', version: 1n, pkColumn: 'pk', columns: [{ id: 1n, name: 'pk', type: 'i64' },\n"
+      "    { id: 2n, name: 'v', type: 'bytes', maxBytes: 1000000n }] }] }); const sealKeys = () => {\n"
+      "  const key = (v) => new Uint8Array(32).fill(v);\n"
+      "  return { dbId: key(1), dekAtRest: key(2), groupId: 1n, dekSync: key(3) }; };\n"))
+  ;; Differential OPEN segment and WAL plans, plus exact enum codes (including fallback and near misses).
+  (def recovery-probe-js () -> str
+    (cat
+      "{ const chunk = 1 << 20, cap = 67371192, lens = [0, 1, chunk - 1, chunk, chunk + 1, cap, cap + 1];\n"
+      "for (const seal of [false, true]) for (const exp of lens) for (const size of lens) {\n"
+      "  const want = seal ? (size > cap ? -1 : size) : exp && size !== exp ? -1 : size <= chunk ? size : exp ? -2 : 0;\n"
+      "  chk(C.wcCtl(38, [seal, BigInt(exp), size]) === BigInt(want), `read ${seal}/${exp}/${size}`); }\n"
+      "for (const bad of [[1, 1, 1], [true, -1, 1], [false, 1, 1n], [false, 1, 1.1], [false, 1, 1, 0], []])\n"
+      "  chk(C.wcCtl(38, bad) === -1n, `bad segment plan ${bad}`); const cut = 3n, dur = C.U60_MAX;\n"
+      "for (let n = 0; n <= 16; n++) for (const fin of [0n, 1n, dur]) {\n"
+      "  const ring = Array.from({ length: n }, (_, i) => [i % 4 ? BigInt(i * 2) : 0n,\n"
+      "    i === n - 1 ? fin : i % 2 ? 0n : BigInt(i * 2 + 1)]); const got = C.wcCtl(39, [cut, dur, ring]);\n"
+      "  chk(got.length === n, `ring length ${n}`); ring.forEach(([first, end], i) => {\n"
+      "    const next = ring[i + 1]?.[0], w = C.planSealLogWindow(next != null, end, next ?? 0n, dur);\n"
+      "    const want = [first, cut, w.reqLsn, w.endLsn, w.endRec, 1000000];\n"
+      "    chk(got[i].length === 6 && want.every((x, j) => got[i][j] === x), `window ${i}/${n}/${fin}`); }); }\n"
+      "for (const bad of [null, [[0n]], [[1n, 2]], [[1n, 2n, 3n]], Array(17).fill([1n, 2n])])\n"
+      "  chk(C.wcCtl(39, [cut, dur, bad]) === undefined, 'reject malformed ring');\n"
+      "chk(C.wcCtl(23, [1n, [[1n, 2n, 3n]], dur]) === undefined, 'retired single-log planner');\n"
+      "const vocab = ['i64 f64 bool str bytes', 'local cell row', 'insert upsert update delete', 'pk pk-range scan',\n"
+      "  'all pk-cursor offset', 'none normal full', 'local core search full', 'full lazy-block',\n"
+      "  'checkCapabilities setPersisted initCodec create open destroy newId write flush get query search '\n"
+      "  + 'vectorSearch maintain setSegFormat maintainCheckpoint syncCreateGroup syncJoin syncPass syncStep '\n"
+      "  + 'syncAbort syncSeal syncOpen stats poll subscribe unsubscribe close',\n"
+      "  'host port env workerUrl dedicatedWorker allowInsecureTestHost '\n"
+      "  + 'wasmUrl sealWasmUrl codecWasmUrl wasmBytes codecWasmBytes sealWasmBytes seal'];\n"
+      "vocab.forEach((s, k) => s.split(' ').forEach((v, i) => {\n"
+      "  const code = k === 9 ? [0,0,0,0,0,0,1,1,1,2,2,2,3][i] : i + Number([2, 7, 8].includes(k));\n"
+      "  chk(C.rpcEnum(k, v) === code && C.rpcEnum(k, v.slice(0, -1) + '!') === (k === 9 ? 4 : -1), v); })); }\n"))
+  ;; Drive the real worker and OPFS ownership paths through size/read faults, short reads and writable fallback.
+  (def recovery-worker-js () -> str
+    (cat
+      "{ const h = mkHost(); const chunk = 1 << 20, calls = [], reads = []; const br = { exec(op, args) {\n"
+      "  calls.push([op, args, op === C.OP.LOAD_CHUNK ? args[3][0] : null]); return { body: [] }; } };\n"
+      "let closes = 0, fault, size; const sh = { getSize() { if (fault === 'size') throw Error(); return size;\n"
+      "  }, read(dst, { at }) { reads.push([at, dst.length]); if (fault === 'read') throw Error();\n"
+      "    dst[0] = 1 + at / chunk; return dst.length - Number(fault === 'short'); }, close() { closes++; } };\n"
+      "const dir = { getFileHandle: async () => ({ createSyncAccessHandle: async () => sh }) };\n"
+      "const load = (n, sealed = null) => err(h._loadOpenSeg(br, dir, [0, 'seg-1.adms', BigInt(n)], sealed));\n"
+      "size = chunk + 1;\n"
+      "chk(await load(chunk) === 'database-corrupt' && !reads.length && closes === 1, 'reject before read');\n"
+      "chk(await load(size) === 'ok' && reads.join() === `0,${chunk},${chunk},1` && closes === 2\n"
+      "  && calls.length === 2 && calls.every(([op]) => op === C.OP.LOAD_CHUNK), 'two exact chunks');\n"
+      "size = 67371193;\n"
+      "chk(await load(10, {}) === 'database-corrupt' && reads.length === 2 && closes === 3, 'envelope cap');\n"
+      "for (size of [100, chunk + 1]) for (fault of ['size', 'read', 'short'])\n"
+      "  chk(await load(size) === 'persist-failed', `${size}/${fault}`);\n"
+      "chk(closes === 9 && calls.length === 2, 'all handles closed, no partial LOAD'); fault = null;\n"
+      "let reply, plans = 0; chk(initAs((x, a) => { plans++;\n"
+      "  const out = new DataView(x.memory.buffer, a[3], 9); out.setUint8(0, 3);\n"
+      "  out.setBigInt64(1, reply, true); return 9; }, 38) === 'ok', 'inject segment reply'); try {\n"
+      "  for (const [actual, expected, n, seal] of [[1048577, 1048577, 1048577n], [1, 500, 1n],\n"
+      "    [67371193, 500, 67371193n, {}], [500, 0, 1n], [500, 501, -2n], [500, 500, 1n, {}]]) {\n"
+      "    size = actual; reply = n; const before = [plans, reads.length, calls.length, closes];\n"
+      "    chk(await load(expected, seal) === 'database-corrupt' && plans === before[0] + 1\n"
+      "      && reads.length === before[1] && calls.length === before[2] && closes === before[3] + 1,\n"
+      "      `reject plan before read: ${size}/${expected}/${n}`); } size = 500;\n"
+      "  chk(await load(size) === 'database-corrupt' && plans === 7 && closes === 16,\n"
+      "    'even exact small reads reject a forged plan'); } finally { C.initWebCodec(wcB); }\n"
+      "size = 2 * chunk + 17;\n"
+      "chk(await load(size) === 'ok' && closes === 17 && calls.slice(-3).every(([op, args, first], i) =>\n"
+      "  op === C.OP.LOAD_CHUNK && args[1] === BigInt(i * chunk) && args[2] === BigInt(size)\n"
+      "  && args[3].length === (i === 2 ? 17 : chunk) && first === i + 1), 'reuse full chunks and short tail');\n"
+      "const o = { name: 'fallback', wasmBytes: coreBytes, tables: idTables() }; await h.create(o);\n"
+      "const stop = h.adapter.runCreationBarrierAndStabilize;\n"
+      "h.adapter.runCreationBarrierAndStabilize = async () => { throw C.dbErr('persist-failed', 'barrier'); };\n"
+      "chk(await err(h.open({ ...o, requireWritable: true })) === 'persist-failed' && !h.admission.usedSlots,\n"
+      "  'mandatory writable fails and releases lock'); const ro = await h.open(o);\n"
+      "chk(ro.readOnly && ro.durabilityDegraded && ro.manifestGeneration === 1n && h.admission.usedSlots === 1,\n"
+      "  'retry selects the original generation read-only with one reservation'); await h.close(ro.dbId);\n"
+      "h.adapter.runCreationBarrierAndStabilize = stop; const wr = await h.open(o);\n"
+      "chk(!wr.readOnly && wr.manifestGeneration === 2n, 'writable reopen after fallback');\n"
+      "await h.close(wr.dbId); }\n"))
+  ;; Exercise each RFC 3629 second-byte boundary with valid ADMP framing, including truncation and late errors.
+  (def utf8-probe-js () -> str
+    (cat
+      "{ const check = (bytes, valid) => { const msg = C.admrEncode(0, 'x'.repeat(bytes.length));\n"
+      "  msg.set(bytes, 21); C.writeU32LE(msg, msg.length - 4, C.crc32c(msg, 0, msg.length - 4));\n"
+      "  let status = 0; try { C.admrDecode(msg); } catch (e) { status = e.status; }\n"
+      "  chk(status === (valid ? 0 : 11), `UTF-8 [${bytes}] status ${status}`); };\n"
+      "for (const [lead, width, lo, hi] of [[194,2,128,191], [223,2,128,191], [224,3,160,191], [237,3,128,159],\n"
+      "  [239,3,128,191], [240,4,144,191], [241,4,128,191], [244,4,128,143]]) {\n"
+      "  const v = [lead, lo, ...Array(width - 2).fill(128)]; for (let i = 1; i < width; i++) {\n"
+      "    check(v.slice(0, i), false); check(v.map((b, j) => j === i ? 127 : b), false); }\n"
+      "  for (const b of [lo - 1, lo, hi, hi + 1]) check([lead, b, ...v.slice(2)], b >= lo && b <= hi); }\n"
+      "for (const b of [128, 191, 192, 193, 245, 255]) check([b, 128, 128, 128], false);\n"
+      "const req = C.admqEncode(C.OP.GET, [12n, true]), resp = C.admrEncode(0, [31n, 'ok']);\n"
+      "const ta = Object.getPrototypeOf(Uint8Array.prototype);\n"
+      "const saved = Object.getOwnPropertyDescriptor(ta, 'byteLength'); let touched = 0;\n"
+      "Object.defineProperty(ta, 'byteLength', { configurable: true, get() { touched++; return 0; } });\n"
+      "try { chk(C.admqDecode(req).body[0] === 12n && C.admrDecode(resp).body[0] === 31n && !touched,\n"
+      "  'ADMQ/ADMR decoders use intrinsic lengths for input, snapshot and body'); }\n"
+      "finally { Object.defineProperty(ta, 'byteLength', saved); }\n"
+      "const text = 'a\\u07ff\\u0800\\u{10ffff}'.repeat(20000), raw = C.admrEncode(0, text);\n"
+      "const seed = C.crc32c(raw, 0, 19), tail = C.crc32cUpdate(seed, raw, 19, raw.length, true);\n"
+      "chk(C.admrDecode(raw).body === text && tail === C.crc32c(raw), 'long mixed UTF-8 and seeded chunk CRC');\n"
+      "}\n")))

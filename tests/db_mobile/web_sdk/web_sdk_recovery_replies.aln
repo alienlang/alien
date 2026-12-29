@@ -1,0 +1,58 @@
+;;; Probes of forged op 20 replies, patched views and short backing buffers.
+(module web_sdk_recovery_replies
+  (export w16m-plan-seal-js w16m-view-bounds-js)
+
+  ;; JS for Suite 37 part H (cont.): op 84 rejects non-list and misshapen error replies (dropping the codec), accepts
+  ;; BigInt/MvNull nine-argument requests, and a patched TypedArray subarray cannot rename STABILIZE/DESTROY removals.
+  (def w16m-plan-seal-js () -> str
+    (cat
+      "const bytesR = (tag, b) => [tag, ...u4(b.length), ...b], errR = rL(rI(1), rL(), rI(-1), rI(0));\n"
+      "const forged = [bytesR(6, rI(1)), bytesR(5, rI(1)), rL(rI(1), rL(rT([2, 0])), rI(-1), rI(0)),\n"
+      "  rL(rI(1), rL(), rI(0), rI(0)), rL(rI(1), rL(), rI(-1), rI(1)), rL(rI(1), rL(), rI(-1), rI(0), rI(0))];\n"
+      "const direct = (rep) => { installInst(fake(rep, 0)); let code = 'ok';\n"
+      "  try { C.wcCtl(20, [3, 1, one, null, 0, 0, 0, true, 1]); } catch (e) { code = e.code; }\n"
+      "  const out = `${code}:${C.hasWebCodec()}`; C.initWebCodec(wcB); return out; };\n"
+      "const forgedOut = forged.map(direct), errOut = direct(errR);\n"
+      "chk(forgedOut.every((o) => o === 'protocol-error:false') && errOut === 'ok:true',\n"
+      "  `W16M: op 84 rejects non-list or misshapen error replies and drops the codec (${forgedOut}; ${errOut})`);\n"
+      "const nine = [[2n, 1n, one, null, null, null, null, true, 1n], [2, 1, one, null, 0n, 0n, 0n, true, 1n]]\n"
+      "  .map((a) => C.wcCtl(20, a));\n"
+      "chk(nine.every((r) => r[0] === 0n && r[2] === 1n), 'W16M: op 84 accepts op 20 BigInt/MvNull requests');\n"
+      "const TA = Object.getPrototypeOf(Uint8Array.prototype), realSub = TA.subarray;\n"
+      "const evil = new TextEncoder().encode('manifest.0'); let subCalls = 0;\n"
+      "const fh = { async createSyncAccessHandle() {\n"
+      "  return { getSize: () => 0, write: (b) => b.byteLength, truncate() {}, flush() {}, close() {} }; } };\n"
+      "const spoofed = async (op, o) => { const rm = [], note = { async removeEntry(n) { rm.push(n); } };\n"
+      "  const ed = mkEd(0, { edDir: { ...note, async *entries() {}, async getFileHandle() { return fh; } }, ...o });\n"
+      "  TA.subarray = function (a, b) { subCalls++;\n"
+      "    const r = realSub.call(this, a, b), name = Array.from(r, (c) => String.fromCharCode(c)).join('');\n"
+      "    return name === '.stable' || name === '.destroying' ? evil : r; };\n"
+      "  try { return `${await ec(() => ad._execPlan(op, note, [ed], 'p'))}:${rm}`; }\n"
+      "  finally { TA.subarray = realSub; } };\n"
+      "const rec = { mode: 0, cls: 0, heapBudget: 1n, edId: '0'.repeat(16), encName: 'p' };\n"
+      "const stab = await spoofed(3, { stateId: 3, rec, stbInvalidPresent: true });\n"
+      "const dest = await spoofed(2, { stateId: 2, gate: { ok: true, mode: 0, cls: 0 }, destRv: { kind: 'ok' } });\n"
+      "chk(stab === 'ok:.stable' && dest === 'ok:.destroying,.created,.destroying,ed-0' && subCalls === 0,\n"
+      "  `W16M: patched subarray cannot redirect STABILIZE/DESTROY removals (${stab}; ${dest}; ${subCalls})`);\n"))
+  ;; JS for Suite 37 part H (cont.): segKindFromAdms, checkAdmlFrame and crc32c read only a view's intrinsic bytes,
+  ;; never the backing buffer past a short view, even when an own byteLength claims 24.
+  (def w16m-view-bounds-js () -> str
+    (cat
+      "const over = (bytes, n, claim) => { const v = new Uint8Array(Uint8Array.from(bytes).buffer, 0, n);\n"
+      "  return claim ? Object.defineProperty(v, 'byteLength', { value: claim }) : v; };\n"
+      "const code = (f) => { try { f(); return 'ok'; } catch (e) { return e.code ?? e.name; } };\n"
+      "const adms = [...Buffer.from('ADMS'), 1, 0, 0, 0, 3, ...Array(23).fill(7)];\n"
+      "const adml = [0, 0, 0, 0, 16, 0, 0, 0, 5, ...Array(15).fill(0)];\n"
+      "chk(C.segKindFromAdms(over(adms, 9), 9) === 3 && C.checkAdmlFrame(over(adml, 24)).opcode === 16,\n"
+      "  'W16M: exact-length ADMS and ADML views parse');\n"
+      "const bounded = (v) => [C.segKindFromAdms(v, 9), code(() => C.checkAdmlFrame(v)),\n"
+      "  code(() => chk([C.crc32c(v), C.crc32c(v, 0, 32)].every((c) => c === C.crc32c(v.slice()))\n"
+      "    && C.crc32c(v, 5) === 0, 'W16M: crc32c clamps to the view'))].join();\n"
+      "const short = [over(adms, 3), over(adml, 3)].map(bounded);\n"
+      "chk(short.every((o) => o === '9,protocol-error,ok') && C.segKindFromAdms(over(adms, 8), 9) === 9,\n"
+      "  `W16M: a short view never reads its larger backing buffer (${short.join(';')})`);\n"
+      "const lied = [over(adms, 3, 24), over(adml, 3, 24), over(adms.slice(0, 3), 3, 24)].map(bounded);\n"
+      "chk(lied.every((o) => o === '9,protocol-error,ok'),\n"
+      "  `W16M: a shadowed byteLength cannot widen a 3-byte view (${lied.join(';')})`);\n"
+      "chk([1, 64].every((n) => C.segKindFromAdms(over(adms, 9, n), 9) === 3\n"
+      "  && C.checkAdmlFrame(over(adml, 24, n)).opcode === 16), 'W16M: parsers ignore a shadowed byteLength');\n")))

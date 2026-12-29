@@ -1,0 +1,140 @@
+;;; Assertions for Suites 1 to 17 over the observations that the host reports.
+(module web_sdk_checks_suites_a
+  (import web_sdk_checks_kit :only (chk jtrue jfalse json-int json-int-at json-str-at rej-code jmap jvec jstr
+                                    true-at false-at rej-at true-n bools-at ints-at strs-at rej-ci-each missing-p
+                                    pass-suite))
+  (export verify-suites-1-to-3 verify-suites-4-to-7 verify-suites-8-to-11 verify-suites-12-to-17)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Pure-Alien Assertions for All 34 Suites
+  ;; ---------------------------------------------------------------------------
+  ;; Verify Suites 1..3 (ADMQ/ADMR codec, ADMK/ADMT/ADMD/ADMF/ADMN, 6 edition states).
+  (def verify-suites-1-to-3 ((cs (map str any)) (disable-codec bool) (p i64)) -> i64 !io
+    (let*
+      ((s1 (jmap cs "s1")) (e1 (jvec s1 "errs")) (b1 (jvec s1 "budgets"))
+       (_ (chk (and (if disable-codec (and (jfalse s1 "initCodecRc") (jfalse s1 "hasCodecInit"))
+               (and (jtrue s1 "initCodecRc") (jtrue s1 "hasCodecInit"))) (fx= (json-int s1 "crc9" 0) 3808858755)
+             (jtrue s1 "codeEq") (jtrue s1 "rtEq")
+             (rej-ci-each e1 (list "61-bit" "61-bit" "61-bit" "61-bit" "bigint" "61-bit" "61-bit" "60-bit" "60-bit"
+                 "non-finite" "non-finite" "deeper than 8" "crc32c" "trailing bytes" "utf-8"))
+             (fx= (json-int-at b1 0) (json-int-at b1 3)) (fx= (json-int-at b1 1) 0) (fx= (json-int-at b1 2) 0))
+           "Suite 1 ADMQ/ADMR codec failed"))
+       (p1 (pass-suite p "ADMQ/ADMR codec round-trips all types & enforces fail-closed limits")) (s2 (jmap cs "s2"))
+       (en (jvec s2 "encNames")) (bn (jvec s2 "badNames")) (ln (jvec s2 "lens"))
+       (_ (chk (and (equal (json-str-at en 0) "+my+d+b_1-a") (equal (json-str-at en 1) "mydb_1-a") (true-at en 2)
+             (bools-at s2 "valFlags" (list t nil t nil t t t nil nil t t))
+             (rej-ci-each bn (list "invalid database name" "invalid database name"))
+             (fx= (json-int-at ln 0) (json-int-at ln 1)) (fx= (json-int-at ln 2) (json-int-at ln 3))
+             (fx= (json-int-at ln 4) (json-int-at ln 5)) (true-n s2 "decOk" 7) (true-n s2 "admn" 6))
+           "Suite 2 ADMK/ADMT/ADMD/ADMF/ADMN parity failed"))
+       (p2 (pass-suite p1 "ADMK/ADMT/ADMD/ADMF/ADMN binary parity & +-name encoding")) (s3 (jmap cs "s3"))
+       (_ (chk (and (true-n s3 "states" 13) (true-n s3 "gates" 3)) "Suite 3 6 edition states & destroy gates failed")))
+      (pass-suite p2 "All 6 edition states & evidence-of-use priority order (Storage Design s3.2)")))
+
+  ;; Verify Suites 4..7 (OPFS crash steps, Web Locks & quarantine, 16-LRU & 448 early flush, 1s estimate cache).
+  (def verify-suites-4-to-7 ((of (map str any)) (p i64)) -> i64 !io
+    (let*
+      ((s4 (jmap of "s4"))
+       (_ (chk (and (rej-at s4 "c1" "persist-failed") (rej-at s4 "c2" "not-found") (fx= (json-int s4 "c3" -1) 0)
+             (rej-at s4 "q1" "persist-failed") (true-n s4 "qHas" 2) (rej-at s4 "qRw" "durability-unavailable")
+             (true-n s4 "qRo" 2) (rej-at s4 "q2" "persist-failed") (jtrue s4 "q2Has")
+             (rej-at s4 "u1" "persist-failed") (rej-at s4 "uEx" "exists") (jfalse s4 "uOpRo") (true-n s4 "roFb" 2)
+             (rej-at s4 "roRw" "durability-unavailable") (true-n s4 "roQ" 2) (rej-at s4 "qd1" "persist-failed")
+             (jfalse s4 "qdRem") (fx= (json-int s4 "unSz" -1) 0) (rej-at s4 "urR" "persist-failed")
+             (jtrue s4 "urNoFl") (rej-at s4 "pw1" "durability-unavailable") (fx= (json-int s4 "pwSz" -1) 0))
+           "Suite 4 OPFS crash-at-every-step failed"))
+       (p1 (pass-suite p "OPFS crash-at-every-step creation/open/destroy & QuotaExceededError on .destroying"))
+       (s5 (jmap of "s5")) (rm (jvec s5 "rMid")) (re (jvec s5 "rEnd"))
+       (_ (chk (and (rej-at s5 "lOp" "locked") (rej-at s5 "lDs" "locked") (rej-at s5 "lExt" "locked")
+             (rej-at s5 "lSync" "locked") (jtrue s5 "preOk") (fx= (json-int-at rm 0) 64) (false-at rm 1)
+             (true-at re 0) (fx= (json-int-at re 1) 64) (true-at re 2) (true-at re 3))
+           "Suite 5 Web Lock exclusion & 64-entry quarantine latch failed"))
+       (p2 (pass-suite p1 "Web Lock exclusion, NoModificationAllowedError -> locked, 64-entry quarantine latch"))
+       (s6 (jmap of "s6"))
+       (_ (chk (and (jtrue s6 "noneZero") (jtrue s6 "lruOk") (jtrue s6 "peakLe20") (fx= (json-int s6 "ef448" 0) 448)
+             (jfalse s6 "didFl") (jtrue s6 "noExFl") (fx= (json-int s6 "ef447" 0) 447) (true-n s6 "evOk" 3))
+           "Suite 6 16-LRU & 448 early-flush table failed"))
+       (p3 (pass-suite p2
+           "16-LRU handle cache, 448-segment early-flush table (<= 20 handles), & `none` 0 flushes/0 probes"))
+       (s7 (jmap of "s7")) (_ (chk (true-n s7 "vals" 11) "Suite 7 1-second estimate() cache failed")))
+      (pass-suite p3 "1-second navigator.storage.estimate() cache, BigInt clamping, & invalidation")))
+
+  ;; Verify Suites 8..11 (live profile_core, profile_search/full, platform floor, 4-slot/near-budget admission).
+  (def verify-suites-8-to-11 ((lp (map str any)) (p i64)) -> i64 !io
+    (let*
+      ((s8 (jmap lp "s8")) (missing (jmap s8 "missing")) (short (jmap s8 "short"))
+       (_ (chk (and (rej-code missing "not-found") (fx= (json-int missing "status" 0) 912) (true-n s8 "range" 6))
+           "Suite 8 strict delete rollback or range page failed"))
+       (_ (chk (rej-at s8 "oversize" "schema-error") "Suite 8 oversized row must fail"))
+       (_ (chk (true-n s8 "stored" 36)
+           "Suite 8 stored bytes must cost the same in memory, after a checkpoint and after a reopen"))
+       (_ (chk (and (rej-code short "limit-exceeded") (fx= (json-int short "status" 0) 205))
+           "Suite 8 range one byte over budget must fail"))
+       (_ (chk (and (true-n s8 "ok" 12) (rej-at s8 "afterD" "not-found")) "Suite 8 live profile_core E2E failed"))
+       (_ (chk (true-n s8 "responseLimit" 4) "Suite 8 core response limit must preserve subscriptions"))
+       (p1 (pass-suite p
+           "Live Wasm32 E2E: profile_core (create -> write -> query -> subscribe -> close -> reopen -> destroy)"))
+       (s9 (jmap lp "s9"))
+       (_ (chk (and (ints-at s9 "sPks" (list 10 30)) (fx= (json-int s9 "vhLen" 0) 2) (fx= (json-int s9 "vh0" 0) 1)
+             (fx= (json-int s9 "fu0" 0) 1)) "Suite 9 live profile_search/full E2E failed"))
+       (p2 (pass-suite p1
+           "Live Wasm32 E2E: profile_search (BM25 instant search) & profile_full (HNSW vectorSearch + RRF)"))
+       (s10 (jmap lp "s10")) (ok10 (jmap s10 "ok"))
+       (_ (chk (and (jtrue ok10 "supported") (jtrue (jmap ok10 "details") "wasmTailCalls")
+             (missing-p s10 "noSync" "opfs-sync-access-handle") (missing-p s10 "undefSec" "secure-context")
+             (jtrue (jmap s10 "optIn") "supported") (missing-p s10 "noLocks" "web-locks")
+             (missing-p s10 "insec" "secure-context") (rej-at s10 "openBad" "unsupported-platform")
+             (rej-at s10 "noSyncCre" "unsupported-platform") (jtrue s10 "noSyncClean"))
+           "Suite 10 platform feature floor check failed"))
+       (p3 (pass-suite p2
+           "Platform feature floor check rejects missing secure-context / OPFS sync handles / Web Locks / tail calls"))
+       (s11 (jmap lp "s11"))
+       (_ (chk (and (rej-at s11 "bo3" "capacity-exceeded") (fx= (json-int s11 "u2" 0) 2)
+             (fx= (json-int s11 "u0" -1) 0) (fx= (json-int s11 "u4" 0) 4) (rej-at s11 "s5o" "capacity-exceeded")
+             (rej-at s11 "s5d" "capacity-exceeded") (fx= (json-int s11 "uEnd" -1) 0))
+           "Suite 11 dual near-budget & 5th slot admission failed")))
+      (pass-suite p3 "Dual near-budget instances & 5th slot rejected with capacity-exceeded (Storage Design s8)")))
+
+  ;; Verify Suites 12..17 (real Wasm trap drain, fixed exchange bufs, status table, WasmBridge rlen, profile mismatch, plain Quota).
+  (def verify-suites-12-to-17 ((te (map str any)) (cs (map str any)) (p i64)) -> i64 !io
+    (let*
+      ((s12 (jmap te "s12")) (evd (jvec s12 "evD")) (evc (jvec s12 "evC")) (evo (jvec s12 "evOkE"))
+       (_ (chk (and (equal (jstr s12 "ev0") "initial") (rej-at s12 "r1" "unknown-outcome")
+             (rej-at s12 "r2" "unknown-outcome") (rej-at s12 "lck" "locked") (fx= (json-int s12 "sl2" 0) 2)
+             (jtrue s12 "lateOk") (jtrue s12 "bOk") (equal (json-str-at evd 0) "durability-lost")
+             (fx= (json-int-at evd 1) 1) (fx= (json-int-at evd 2) 1) (equal (json-str-at evc 0) "closed")
+             (equal (json-str-at evc 1) "trapped") (true-at evc 2) (fx= (json-int s12 "sl1" 0) 1)
+             (true-n s12 "arFlags" 2) (rej-at s12 "okTrap" "unknown-outcome") (equal (json-str-at evo 0) "closed")
+             (equal (json-str-at evo 1) "trapped") (true-at evo 2) (jtrue s12 "okSurv")
+             (rej-at s12 "nTrap" "unknown-outcome") (jtrue s12 "nNoFl") (fx= (json-int s12 "slEnd" -1) 0))
+           "Suite 12 real Wasm trap drain failed"))
+       (p1 (pass-suite p "Real Wasm trap in Instance A: Section 9 trap drain, durability-lost, locked until drain, Instance B unaffected"))
+       (s13 (jmap te "s13"))
+       (_ (chk (and (true-n s13 "ok" 6) (rej-at s13 "ov" "capacity-exceeded"))
+           "Suite 13 fixed 16+4 MiB exchange buffers failed"))
+       (p2 (pass-suite p1
+           "Fixed 16 MiB + 4 MiB exchange buffers never leak or fragment linear memory across heap growth"))
+       (want-st (list "bad-argument" "schema-error" "not-found" "read-only" "handle-poisoned" "invalid-state"
+           "maintenance-required" "persist-backlog" "maintenance-required" "storage-full" "capacity-exceeded"
+           "database-corrupt" "limit-exceeded" "internal-error" "unsupported-profile" "bad-argument" "invalid-state"
+           "invalid-state" "unsupported-profile" "durability-unavailable" "schema-too-new" "schema-older"
+           "index-unavailable" "handle-poisoned" "bad-argument" "duplicate-key" "not-found" "busy"))
+       (_ (chk (strs-at cs "s14" want-st) "Suite 14 errorCodeFromStatus table failed"))
+       (p3
+         (pass-suite p2 "Exact errorCodeFromStatus table matches engine.aln (101..115) & step_codec.aln (901..912)"))
+       (s15 (jmap cs "s15"))
+       (_ (chk (and (rej-at s15 "rZ" "unknown-outcome") (jtrue (jmap s15 "rZ") "trapped") (true-n s15 "zFlags" 2)
+             (rej-at s15 "rS" "protocol-error") (true-n s15 "sFlags" 2) (rej-at s15 "rS2" "handle-poisoned")
+             (rej-at s15 "rM" "protocol-error") (true-n s15 "mFlags" 2))
+           "Suite 15 WasmBridge rlen/readRc poison failed"))
+       (p4 (pass-suite p3 "WasmBridge: rlen===0n traps; bad rlen or readRc!==rlen poisons & discards instance"))
+       (s16 (jmap te "s16"))
+       (_ (chk (and (rej-at s16 "m1" "unsupported-profile") (fx= (json-int s16 "m1Sz" -1) 0)
+             (rej-at s16 "m2" "unsupported-profile") (rej-at s16 "m3" "unsupported-profile")
+             (fx= (json-int s16 "m3Sl" -1) 0)) "Suite 16 profile mismatch failed"))
+       (p5 (pass-suite p4 "Profile mismatch rejected with unsupported-profile before any storage mutation"))
+       (s17 (jmap te "s17"))
+       (_ (chk (and (rej-at s17 "wR" "persist-failed") (bools-at s17 "qFlags" (list t nil nil)) (jfalse s17 "ro2")
+             (fx= (json-int s17 "unh" -1) 0)) "Suite 17 plain append QuotaExceededError failed")))
+      (pass-suite p5
+        "Plain append QuotaExceededError poisons handle only (does NOT quarantine) & emits 0 unhandled rejections"))))
