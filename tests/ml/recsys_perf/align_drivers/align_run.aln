@@ -1,0 +1,138 @@
+;;; Builds the drivers in this directory and runs them, on a GPU or on the stand-in for the CUDA library. Two suites use it:
+;;; multi_task/m13_cr17_mmoe_ple_fused_test.aln and sequence/m13_cr17_jagged_hstu_perf_test.aln.
+
+(module align_drivers.align_run
+  (import common_util :as cu)
+  (import crypto :as crypto)
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (export build-driver! run-driver! check-stand-in!)
+
+  ;; Where the drivers are, from the root of the repository.
+  (def- driver-dir () -> str "tests/ml/recsys_perf/align_drivers")
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def- must-run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; The compiler's name for the host. An unknown host is an error.
+  (def- target () -> str !exec
+    (let ((host (s/trim (must-run! "uname" (list "uname" "-sm")))))
+      (cond ((equal host "Linux x86_64") "x86-64-linux")
+            ((equal host "Linux aarch64") "aarch64-linux")
+            ((equal host "Darwin arm64") "aarch64-apple-darwin")
+            (t (error (cat "no Alien target for " host))))))
+
+  ;; Compiles src to obj for this host, with the machine code verified. Returns obj.
+  (def- object! ((src str) (obj str) (flags (list str))) -> str !exec
+    (must-run! (cat "compile " src)
+      (append (list (sh/getenv-or "ALIEN_BIN" "build/alien") "--target" (target) "-O2" "--verify-ir") flags
+              (list "--file" src "--out-obj" obj)))
+    obj)
+
+  ;; Builds driver name.aln with the linker cc as dir/name and returns that path.
+  (def build-driver! ((cc str) (dir str) (name str)) -> str !exec
+    (let ((exe (sh/path-join dir name)))
+      (must-run! (cat "link " name)
+        (list cc "-O2"
+              (object! (cat (driver-dir) "/" name ".aln") (cat exe ".o")
+                       (list "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir" "tests/ml/recsys_perf"))
+              (object! "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" (cat exe ".state.o") (list "--allow-static-mut"))
+              "-ldl" "-lm" "-pthread" "-o" exe))
+      exe))
+
+  ;; Runs the driver exe with changes env to its environment. Gives nil when it ends with PASS and its name, or else what it wrote.
+  (def run-driver! ((exe str) (env (list (pair str (? str)))) (args (list str))) -> (? str) !exec
+    (complaint (sh/basename exe) (sh/exec-env env (cons exe args) "")))
+  (def- complaint ((name str) (r (vec any))) -> (? str)
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (cat "PASS " name))) nil (cat "rc=" (str (at r 0)) " " (at r 1) (at r 2))))
+
+  ;; ---- The stand-in ----
+
+  ;; The functions of the stand-in by their exact names. Alien reads names without case, so the leaves have lower-case ones.
+  (def- driver-names () -> (list str)
+    '("cuInit" "cuDeviceGet" "cuCtxCreate_v2" "cuCtxDestroy_v2" "cuCtxSynchronize" "cuModuleLoadData" "cuModuleGetFunction"
+      "cuMemAlloc_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuLaunchKernel"))
+  (def- leaf-name ((name str) (i i64)) -> str
+    (if (fx>= i (len name)) "" (cat (bytes-byte (cu/lower (byte name i))) (leaf-name name (fx+ i 1)))))
+  (def- name-flags ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "-Wl,--defsym=" (car names) "=" (leaf-name (car names) 0)) (name-flags (cdr names)))))
+
+  ;; Linker flags for the signature symbols among the lines of nm -u. Only an Alien-S file has such symbols, not a C function.
+  (def- signature-flags ((lines (list str))) -> (list str)
+    (cond ((null lines) nil)
+          ((s/contains (car lines) "xa_leafsig_")
+           (cons (cat "-Wl,--defsym=" (car (reverse (s/split-ws (car lines)))) "=0") (signature-flags (cdr lines))))
+          (t (signature-flags (cdr lines)))))
+
+  ;; Builds libcuda.so.1 in dir/stand_in and returns that directory.
+  (def- build-stand-in! ((cc str) (dir str)) -> str (!fs !fs-ro !exec)
+    (let* ((out (sh/path-join dir "stand_in")) (_d (sh/mkdir-p out))
+           (obj (object! (cat (driver-dir) "/fake_libcuda.als") (sh/path-join out "fake_libcuda.o")
+                         (list "--allow-static-mut" "--allow-extern-leaf" "getenv:2:gpr:0:b1,write:3:gpr:0:b2"))))
+      (must-run! "link the stand-in"
+        (append (list cc "-shared" "-Wl,-z,defs" obj) (name-flags (driver-names))
+                (signature-flags (s/split-lines (must-run! "nm" (list "nm" "-u" obj))))
+                (list "-o" (sh/path-join out "libcuda.so.1"))))
+      out))
+
+  ;; Changes to the environment for a run on the library in dir.
+  (def- on-stand-in ((dir str) (tagged str) (fault str)) -> (list (pair str (? str)))
+    (list (cons "LD_LIBRARY_PATH" dir) (cons "STAND_IN_CUDA_TAGGED" tagged) (cons "STAND_IN_CUDA_FAULT" fault)))
+
+  ;; The start of the SHA-256 of all calls of a run. Without a GPU, equal traces mean equal calls with equal arguments.
+  (def- trace-digest ((trace str)) -> str (sub (crypto/sha256-hex trace) 0 16))
+
+  ;; One run on correct stand-ins with plain and with tagged handles, whose traces must have the digests in want.
+  (def- check-traces! ((exe str) (dir str) (args (list str)) (want (list str)) (tagged (list str))) -> bool !exec
+    (if (null want) t
+      (let* ((r (sh/exec-env (on-stand-in dir (car tagged) "0") (cons exe args) "")) (bad (complaint (sh/basename exe) r)))
+        (if (null bad) nil (error (cat exe " on the stand-in: " bad)))
+        (if (equal (trace-digest (at r 2)) (car want)) nil
+          (error (cat exe " made other calls, digest " (trace-digest (at r 2)) ", want " (car want) ":\n" (at r 2))))
+        (check-traces! exe dir args (cdr want) (cdr tagged)))))
+
+  ;; Runs on stand-ins with each fault of faults, which the driver must find with this message.
+  (def- check-faults! ((exe str) (dir str) (args (list str)) (faults (list (pair str str)))) -> bool !exec
+    (if (null faults) t
+      (let ((bad (or (run-driver! exe (on-stand-in dir "1" (car (car faults))) args) "PASS")))
+        (if (s/contains bad (cdr (car faults))) nil
+          (error (cat exe " missed fault " (car (car faults)) ", want \"" (cdr (car faults)) "\": " bad)))
+        (check-faults! exe dir args (cdr faults)))))
+
+  ;; Runs the driver under Memcheck, which must find no error and no lost block. The library stays loaded to the end, so blocks of
+  ;; the loader are still in use then. The driver itself checks that it freed its own.
+  (def- memcheck! ((exe str) (dir str) (scratch str) (args (list str))) -> bool (!fs-ro !exec)
+    (let* ((vg (sh/which "valgrind"))
+           (argv (if (null vg) nil
+                   (vgs/valgrind-argv (str vg) scratch
+                     (append (list "--quiet" "--error-exitcode=99" "--leak-check=full"
+                                   "--errors-for-leak-kinds=definite,indirect,possible" exe) args)))))
+      (if (null argv) nil
+        (let ((bad (complaint (sh/basename exe) (sh/exec-env (on-stand-in dir "1" "0") argv ""))))
+          (if (null bad) t (error (cat "Valgrind " exe ": " bad)))))))
+
+  ;; Checks what the stand-in itself refuses.
+  (def- check-refusals! ((self str) (dir str) (tagged str) (args (list str))) -> bool !exec
+    (let ((bad (run-driver! self (on-stand-in dir tagged "0") args)))
+      (if (null bad) t (error (cat "the CUDA stand-in with " (car args) " handles: " bad)))))
+
+  ;; Checks driver exe on the stand-in, once for each row of arguments, digests of both traces, and faults with the message of the
+  ;; driver. ptx and kernel are for the checks of the stand-in itself. The result says what ran. None of this needs or tests a GPU.
+  (def check-stand-in! ((cc str) (scratch str) (exe str) (ptx str) (kernel str) (rows (list (list any)))) -> str (!fs !fs-ro !exec)
+    (if (s/ends-with (target) "-darwin") "[SKIP] alignment driver on the CUDA stand-in: macOS has no CUDA"
+      (let* ((dir (build-stand-in! cc scratch)) (self (build-driver! cc scratch "stand_in_driver")))
+        (check-refusals! self dir "0" (list "plain" ptx kernel))
+        (check-refusals! self dir "1" (list "tagged" ptx kernel))
+        (check-rows! exe dir scratch rows)
+        (cat "[PASS] " (sh/basename exe) " on the CUDA stand-in, not a GPU: plain and tagged handles, planted faults"
+             (if (null (sh/which "valgrind")) "\n[SKIP] alignment driver Memcheck: valgrind not found" ", Memcheck")))))
+  (def- check-rows! ((exe str) (dir str) (scratch str) (rows (list (list any)))) -> bool (!fs-ro !exec)
+    (if (null rows) t
+      (let ((args (nth 0 (car rows))))
+        (check-traces! exe dir args (nth 1 (car rows)) (list "0" "1"))
+        (check-faults! exe dir args (nth 2 (car rows)))
+        (memcheck! exe dir scratch args)
+        (check-rows! exe dir scratch (cdr rows))))))

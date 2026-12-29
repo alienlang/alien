@@ -4,6 +4,7 @@
 ;;; LayerNorm * SiLU(U) gate (ml.cuda_jagged_hstu_gate) wired into ml.plan_jagged_wire / ml.cuda_jagged_plan:
 ;;;   * Gate 1 (pure + ptxas): config validation, 0 bra.uni, ptxas -v 0 stack / 0 spill / 0 warnings across
 ;;;     sm_80/86/90/100 (native sm_90 emit for sm_90/100) for bf16, f16, f32, aligned and general entries.
+;;;   * Gate 1b: the alignment driver of Gate 3 makes the right calls on a stand-in for the CUDA library (../align_drivers/).
 ;;;   * Gate 2 (live GPU): FP64 CPU reference parity across f32/bf16/f16, dense uniform + jagged with empty
 ;;;     sequences, causal + non-causal, bias + no-bias, odd D=65 & misaligned u_col_off=1 scalar fallback,
 ;;;     L=4 stack A/B/A bit-identical CUDA-Graph replay, and 0 handle leaks.
@@ -20,6 +21,7 @@
 (import ml.cuda_jagged_hstu_gate :as hg)
 (import ml.plan_jagged_wire :as pw)
 (import ml.cuda_jagged_plan :as jp)
+(import align_drivers.align_run :as al)
 (import ml_common_helpers :only (lcg))
 (import ml_recsys_perf_math_pure_helpers :only (silu64))
 (import ml_recsys_perf_pure_helpers :only (max-rel-n))
@@ -654,86 +656,43 @@
            (and (eq (car r2) 'err) (or (s/contains msg "719") (s/contains msg "POISONED"))))
     t))
 
-;; C11 CUDA driver probe source verifying attention +2B/+4B misaligned scalar fallback and +1B/+2B 719 traps.
-(def- align-probe-c-src () -> str
-  (string-join
-    (list
-      "#include <dlfcn.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext; typedef void* CUmodule;"
-      "typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
-      "static char* slurp(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;fseek(f,0,SEEK_END);"
-      "long n=ftell(f);fseek(f,0,SEEK_SET);char* b=malloc(n+1);if(!b){fclose(f);return 0;}"
-      "fread(b,1,n,f);b[n]=0;fclose(f);return b;}"
-      "int main(int ac, char** av){"
-      " if(ac<4)return 2;"
-      " int mode=atoi(av[1]); const char* ptxp=av[2]; const char* kname=av[3];"
-      " void* dl=dlopen(\"libcuda.so.1\",RTLD_LAZY); if(!dl)dl=dlopen(\"libcuda.so\",RTLD_LAZY); if(!dl)return 3;"
-      " CUresult(*f_init)(unsigned)=dlsym(dl,\"cuInit\");"
-      " CUresult(*f_dev)(CUdevice*,int)=dlsym(dl,\"cuDeviceGet\");"
-      " CUresult(*f_ctx)(CUcontext*,unsigned,CUdevice)=dlsym(dl,\"cuCtxCreate_v2\");"
-      " CUresult(*f_mod)(CUmodule*,const void*)=dlsym(dl,\"cuModuleLoadData\");"
-      " CUresult(*f_fn)(CUfunction*,CUmodule,const char*)=dlsym(dl,\"cuModuleGetFunction\");"
-      " CUresult(*f_alloc)(CUdeviceptr*,size_t)=dlsym(dl,\"cuMemAlloc_v2\");"
-      " CUresult(*f_h2d)(CUdeviceptr,const void*,size_t)=dlsym(dl,\"cuMemcpyHtoD_v2\");"
-      " CUresult(*f_d2h)(void*,CUdeviceptr,size_t)=dlsym(dl,\"cuMemcpyDtoH_v2\");"
-      " CUresult(*f_launch)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)=dlsym(dl,\"cuLaunchKernel\");"
-      " CUresult(*f_sync)(void)=dlsym(dl,\"cuCtxSynchronize\");"
-      " CUdevice dev; CUcontext ctx; CUmodule mod; CUfunction fn;"
-      " if(f_init(0)||f_dev(&dev,0)||f_ctx(&ctx,0,dev))return 4;"
-      " char* ptx=slurp(ptxp); if(!ptx||f_mod(&mod,ptx)||f_fn(&fn,mod,kname))return 5;"
-      " int is32=(mode==1||mode==3); size_t esz=is32?4:2; uint32_t B=1,TL=20,H=1,D=64,MS=20,CAUS=1;"
-      " float alpha=0.125f, invn=0.05f; uint64_t qlen=TL*256, clen=2, olen=TL*64;"
-      " size_t qb=qlen*esz, ob=olen*esz; CUdeviceptr dq,dc,do1,do2;"
-      " if(f_alloc(&dq,qb+64)||f_alloc(&dc,16)||f_alloc(&do1,ob+64)||f_alloc(&do2,ob+64))return 6;"
-      " uint8_t* hq=calloc(1,qb+64); int32_t hcu[2]={0,20};"
-      " for(size_t i=0;i<qlen;i++){float v=((int)(i%17)-8)*0.05f;"
-      "  if(is32){memcpy(hq+i*4,&v,4);}else{uint32_t u;memcpy(&u,&v,4);uint16_t bf=(uint16_t)(u>>16);memcpy(hq+i*2,&bf,2);}}"
-      " f_h2d(dc,hcu,8);"
-      " if(mode==0||mode==1){"
-      "  size_t off=is32?4:2; f_h2d(dq,hq,qb); CUdeviceptr pq=dq,po=do1;"
-      "  void* a1[]={&pq,&qlen,&dc,&clen,&po,&olen,&B,&TL,&H,&D,&MS,&CAUS,&alpha,&invn};"
-      "  if(f_launch(fn,1,1,1,128,1,1,0,0,a1,0)||f_sync())return 7;"
-      "  f_h2d(dq+off,hq,qb); pq=dq+off; po=do2+off;"
-      "  void* a2[]={&pq,&qlen,&dc,&clen,&po,&olen,&B,&TL,&H,&D,&MS,&CAUS,&alpha,&invn};"
-      "  if(f_launch(fn,1,1,1,128,1,1,0,0,a2,0)||f_sync())return 8;"
-      "  uint8_t *r1=malloc(ob),*r2=malloc(ob); f_d2h(r1,do1,ob); f_d2h(r2,do2+off,ob);"
-      "  if(memcmp(r1,r2,ob)!=0)return 9; return 0;"
-      " } else {"
-      "  size_t off=(mode==2)?1:2; CUdeviceptr pq=dq+off, po=do1;"
-      "  void* a[]={&pq,&qlen,&dc,&clen,&po,&olen,&B,&TL,&H,&D,&MS,&CAUS,&alpha,&invn};"
-      "  CUresult r=f_launch(fn,1,1,1,128,1,1,0,0,a,0); if(!r)r=f_sync();"
-      "  return (r==719)?0:(100+r);"
-      " }}"
-    )
-    "\n"))
-
-;; Runs standalone CUDA driver alignment probe in dir: +2B bf16 / +4B f32 scalar fallback & +1B/+2B 719 traps.
-(def- probe-attn-align! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+;; Builds the alignment driver and writes both of its kernels into dir. Gives the driver, or nil without a C compiler to link it.
+(def- align-driver! ((dir str)) -> (? str) (!fs !fs-ro !exec)
   (let ((cc (sh/which "cc")))
-    (if (or (null cc) (equal cc ""))
-      (progn (print "[SKIP] Gate 3 align-probe: cc not found") t)
-      (let* ((cfile (sh/path-join dir "align_probe.c"))
-             (pbin  (sh/path-join dir "align_probe"))
-             (pbf16 (sh/path-join dir "attn_bf16.ptx"))
-             (pf32  (sh/path-join dir "attn_f32.ptx"))
-             (_w0 (write-file cfile (align-probe-c-src)))
-             (_w1 (write-file pbf16 (ha/hstu-attn-ptx-module 'bf16 64 'sm_80)))
-             (_w2 (write-file pf32  (ha/hstu-attn-ptx-module 'f32  64 'sm_80)))
-             (rc (sh/exec-cmd (list cc "-O2" cfile "-ldl" "-o" pbin) "")))
-        (check (cat "compile align_probe: " (at rc 2)) (fx= (at rc 0) 0))
-        (let* ((r0 (sh/exec-cmd (list pbin "0" pbf16 (ha/hstu-attn-kernel-name 'bf16 64)) ""))
-               (r1 (sh/exec-cmd (list pbin "1" pf32  (ha/hstu-attn-kernel-name 'f32  64)) ""))
-               (r2 (sh/exec-cmd (list pbin "2" pbf16 (ha/hstu-attn-kernel-name 'bf16 64)) ""))
-               (r3 (sh/exec-cmd (list pbin "3" pf32  (ha/hstu-attn-kernel-name 'f32  64)) "")))
-          (check (cat "align_probe bf16 +2B fallback rc=" (str (at r0 0))) (fx= (at r0 0) 0))
-          (check (cat "align_probe f32  +4B fallback rc=" (str (at r1 0))) (fx= (at r1 0) 0))
-          (check (cat "align_probe bf16 +1B 719 trap rc=" (str (at r2 0))) (fx= (at r2 0) 0))
-          (check (cat "align_probe f32  +2B 719 trap rc=" (str (at r3 0))) (fx= (at r3 0) 0))
-          t)))))
+    (write-file (sh/path-join dir "attn_bf16.ptx") (ha/hstu-attn-ptx-module 'bf16 64 'sm_80))
+    (write-file (sh/path-join dir "attn_f32.ptx") (ha/hstu-attn-ptx-module 'f32 64 'sm_80))
+    (if (or (null cc) (equal cc "")) nil (al/build-driver! cc dir "hstu_attention_driver"))))
+
+;; Arguments of the alignment driver for its mode "fallback" or "trap" and dtype dt with esz bytes.
+(def- align-args ((dir str) (mode str) (dt sym) (esz str)) -> (list str)
+  (list mode (sh/path-join dir (cat "attn_" (str dt) ".ptx")) (ha/hstu-attn-kernel-name dt 64) esz))
+
+;; Gate 1b: the alignment driver on a stand-in for the CUDA library. Each row has the digests of all calls that it makes with
+;; plain and with tagged handles, and faults of the stand-in that it must find.
+(def- gate-1b-align-stand-in! ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((exe (align-driver! dir)) (b (align-args dir "fallback" 'bf16 "2"))
+        (same '(("1" . "the scalar path gives the same bytes") ("4" . "the scalar path gives the same bytes")))
+        (trap1 '(("2" . "launch at +1 bytes returned 0, want 719") ("3" . "launch at +1 bytes returned 700, want 719") ("5" . "PASS")))
+        (trap2 '(("2" . "launch at +2 bytes returned 0, want 719") ("3" . "launch at +2 bytes returned 700, want 719") ("5" . "PASS"))))
+    (print (if (null exe) "[SKIP] Gate 1b: cc not found"
+             (al/check-stand-in! (str (sh/which "cc")) dir exe (nth 1 b) (nth 2 b)
+               (list (list b '("fb522893477d78a6" "c9b9f038cd6d1e70") same)
+                     (list (align-args dir "fallback" 'f32 "4") '("9df340804cc8cc43" "f4e0d05704027bb8") same)
+                     (list (align-args dir "trap" 'bf16 "2") '("1718c27330171a9d" "905ed3b9721be11b") trap1)
+                     (list (align-args dir "trap" 'f32 "4") '("ef73f6d5e4cc079a" "09ce83563d210b49") trap2)))))
+    t))
+
+;; Runs the alignment driver on the GPU: scalar fallback at +2B for bf16 and +4B for f32, and 719 traps at +1B and +2B.
+(def- probe-attn-align! ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((exe (align-driver! dir)))
+    (if (null exe) (progn (print "[SKIP] Gate 3 align-probe: cc not found") t)
+      (let ((r0 (al/run-driver! exe nil (align-args dir "fallback" 'bf16 "2"))) (r1 (al/run-driver! exe nil (align-args dir "fallback" 'f32 "4")))
+            (r2 (al/run-driver! exe nil (align-args dir "trap" 'bf16 "2"))) (r3 (al/run-driver! exe nil (align-args dir "trap" 'f32 "4"))))
+        (check (cat "align driver bf16 +2B fallback: " (str r0)) (null r0))
+        (check (cat "align driver f32  +4B fallback: " (str r1)) (null r1))
+        (check (cat "align driver bf16 +1B 719 trap: " (str r2)) (null r2))
+        (check (cat "align driver f32  +2B 719 trap: " (str r3)) (null r3))
+        t))))
 
 ;; Gate 3: live 719 trap probes (grid, CSR, len>ms, cu0!=0, cuB!=tl, gate-bounds) + misaligned fallback/traps.
 (def- gate-3-traps! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -814,6 +773,7 @@
 ;; Runs all gates inside private temp dir and returns 0 on success.
 (def- run-all! ((dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (gate-1-ptx! dir)
+  (gate-1b-align-stand-in! dir)
   (let ((req-cuda (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1"))
         (skip-gpu (equal (sh/getenv-or "ALIEN_SKIP_CUDA" "0") "1")))
     (if (and skip-gpu (not req-cuda))

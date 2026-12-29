@@ -1,0 +1,134 @@
+;;; Checks the host side of ext/ml/rt_cuda_shampoo.h and ext/ml/rt_cuda_flash_attn.h in the real runtime: the half-precision
+;;; codec on every 16-bit word, a step of AdamClippy and of Shampoo, and the slots that a captured graph remembers.
+;;; C types: RtState rt_adam_clippy_v3_options_t rt_shampoo_options_t
+;;; C fields: RtState cu.is_capturing cu.capturing_gid cgraphs[0]
+;;; C fields: RtCudaGraph flash_handles n_flash_handles flash_handle_capacity
+;;; C fields: rt_adam_clippy_v3_options_t base.lr base.beta1 base.beta2 base.eps base.weight_decay base.grad_scale
+;;; C fields: rt_adam_clippy_v3_options_t base.gamma1 base.gamma2 base.step flags
+;;; C fields: rt_shampoo_options_t lr beta1 beta2 eps weight_decay root_iterations
+;;; C constants: RT_SHAMPOO_BF16 RT_SHAMPOO_F16
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import cuda_graph_drivers.shampoo_launches :as launches)
+
+;; Both take or return a float, which travels in the low half of a register for a double. Declared as a double, it keeps all
+;; its bits, also those of a signaling NaN.
+(extern-c c-read "c_rt_shampoo_read" ((p c-ptr) (i u64) (dtype i32)) -> f64)
+(extern-c c-narrow "c_rt_shampoo_narrow" ((v f64) (dtype i32)) -> i32)
+
+(extern-c adam-v3 "c_rt_cpu_adam_clippy_v3_step"
+  ((w c-ptr) (shadow c-ptr) (g c-ptr) (m c-ptr) (v c-ptr) (vmax c-ptr) (n u32) (dtype i32) (options c-ptr)) -> i32)
+(extern-c shampoo-step "c_rt_cpu_shampoo_step" ((s c-ptr) (w c-ptr) (g c-ptr) (options c-ptr)) -> i32)
+(extern-c capture-slots "c_rt_cuda_flash_capture_slots"
+  ((st c-ptr) (handles c-ptr) (n i32) (code c-ptr) (msg c-ptr) (size u64)) -> bool)
+(extern-c compact "w4a_fa_capture_compact" ((handles c-ptr) (bytes i64) (n i64)) -> i64)
+
+;; ---- The codec ----
+
+;; The low n bits of v, and one bit of it.
+(def- low ((v i64) (n i64)) -> i64 (fxand v (fx- (fxshl 1 n) 1)))
+(def- bit ((v i64) (i i64)) -> i64 (fxand (fxshr v i) 1))
+
+;; Drops the low n bits of v and rounds to nearest, ties to even.
+(def- round-off ((v i64) (n i64)) -> i64 (fxshr (fx+ v (fx+ (fx- (fxshl 1 (fx- n 1)) 1) (bit v n))) n))
+
+;; Bits of the float with the value of the half-precision word h.
+(def- f16-wide ((h i64)) -> i64
+  (let ((sign (fxshl (bit h 15) 31)) (e (low (fxshr h 10) 5)) (frac (low h 10)))
+    (if (fx= e 0) (fxor sign (x/bits32 (f64/ (f64 frac) 16777216.0)))
+      (fxor sign (fxor (fxshl (if (fx= e 31) 255 (fx+ e 112)) 23) (fxshl frac 13))))))
+
+;; The word for the float with bits n. Every NaN becomes 7fff.
+(def- bf16-narrow ((n i64)) -> i64 (if (fx> (low n 31) (fxshl 255 23)) (x/hx "7fff") (round-off n 16)))
+(def- f16-narrow ((n i64)) -> i64
+  (let ((sign (fxshl (bit n 31) 15)) (e (fx- (low (fxshr n 23) 8) 127)) (frac (low n 23)))
+    (cond ((and (fx= e 128) (fx> frac 0)) (x/hx "7fff"))
+          ((fx> e 15) (fxor sign (x/hx "7c00")))
+          ((fx< e -25) sign)
+          ((fx< e -14) (fxor sign (round-off (fx+ frac (fxshl 1 23)) (fx- -1 e))))
+          (t (fxor sign (fx+ (fxshl (fx+ e 15) 10) (round-off frac 13)))))))
+
+;; What the runtime makes of the word at p and of the float with bits n.
+(def- wide ((p int) (dtype i64)) -> i64 !ffi (k/low32 (f64->bits (c-read p 0 dtype))))
+(def- narrow ((n i64) (dtype i64)) -> i64 !ffi (low (c-narrow (bits->f64 n) dtype) 16))
+
+;; Compares both dtypes on every word, there and back.
+(def- check-words () -> bool !ffi
+  (k/scope
+    (let ((p (k/buf 2)) (f16 (c/const "RT_SHAMPOO_F16")) (bf16 (c/const "RT_SHAMPOO_BF16")))
+      (k/times (h 0 65536)
+        (ffi-write-u16 p 0 h)
+        (let ((a (wide p f16)) (b (wide p bf16)))
+          (if (and (fx= a (f16-wide h)) (fx= b (fxshl h 16)) (fx= (narrow a f16) (f16-narrow a)) (fx= (narrow b bf16) (bf16-narrow b))) t
+            (x/same! (cat "codec on word " (str h)) (list a b (narrow a f16) (narrow b bf16))
+                     (list (f16-wide h) (fxshl h 16) (f16-narrow a) (bf16-narrow b))))))
+      (k/chk! "codec on all words" t))))
+
+;; Floats on either side of the places where rounding changes: zeros, the smallest half and what is below it, the largest
+;; half, infinities, NaNs, and ties.
+(def- check-edges () -> bool !ffi
+  (k/each (hex '("0" "80000000" "33000000" "33800000" "387fffff" "38800000" "477fefff" "477ff000" "7f7fffff" "7f800000"
+                 "ff800000" "7fc00001" "ffc00001" "3f808000" "3f818000"))
+    (let ((n (x/hx hex)))
+      (x/same! (cat "F16 of " hex) (narrow n (c/const "RT_SHAMPOO_F16")) (f16-narrow n))
+      (x/same! (cat "BF16 of " hex) (narrow n (c/const "RT_SHAMPOO_BF16")) (bf16-narrow n)))))
+
+;; ---- Steps ----
+
+;; One tensorwise AdamClippy step whose second moment only grows, and one Shampoo step of four 2 by 2 blocks.
+(def- check-steps () -> bool !ffi
+  (k/scope
+    (x/want! ((adam-v3 (k/f32s '(1.0 -2.0 3.0 -4.0)) 0 (k/f32s '(0.25 -0.5 0.75 -1.0)) (k/zbuf 16) (k/zbuf 16) 0 4 0
+                       (launches/v3-options 0.01 0.9 1.0 1e-8 0.01 (cons 0.1 0.01) 1 1)) 0))
+    (let ((s (launches/state-init 0 4 4 2)) (w (k/buf 64)) (g (k/buf 64)))
+      (k/times (i 0 16)
+        (k/f32! w i (f64* (f64 (fx+ i 1)) (x/single 0.1)))
+        (k/f32! g i (f64* (f64 (fx- (fxmod i 5) 2)) 0.25)))
+      (x/want! ((shampoo-step s w g (launches/shampoo-options 0)) 0))
+      (launches/destroy s)
+      t)))
+
+;; ---- Slots of a captured graph ----
+
+;; Hands ops batches of eight handles to graph cg, all from the 120 that start at first. Returns how often the number of
+;; remembered handles did not grow, which is when the runtime compacted them. count is the address of that number.
+(def- capture! ((st int) (batch int) (first int) (op i64) (ops i64) (count int) (compactions i64)) -> i64 !ffi
+  (if (fx= op ops) compactions
+    (let ((before (ffi-read-u64 count 0)))
+      (k/times (i 0 8) (ffi-write-u64 batch (fx* 8 i) (+ first (fxmod (fx+ (fx* 8 op) i) 120))))
+      (k/scope
+        (let ((code (k/zbuf 32)) (msg (k/zbuf 128)))
+          (if (capture-slots st batch 8 code msg 128) t
+            (k/chk! (cat "capture of batch " (str op) ": " (k/cstr-at code 32) " " (k/cstr-at msg 128)) nil))))
+      (capture! st batch first (fx+ op 1) ops count (if (<= (ffi-read-u64 count 0) before) (fx+ compactions 1) compactions)))))
+
+;; 100,000 batches of 120 handles, fewer than the first capacity of 128. The capacity may double once. A compaction pays off
+;; only after 136 more handles, so there are about 5,882. Without that rule every batch would compact.
+(def- check-capture ((first int)) -> bool !ffi
+  (k/scope
+    (let* ((st (c/new "RtState")) (cg (c/elem st "RtState.cgraphs" 1)) (_a (c/put! st "RtState.cu.is_capturing" 1))
+           (_b (c/put! st "RtState.cu.capturing_gid" 1))
+           (n (capture! st (k/buf 64) first 0 100000 (c/addr cg "RtCudaGraph.n_flash_handles") 0))
+           (handles (c/get cg "RtCudaGraph.flash_handles")) (cap (c/get cg "RtCudaGraph.flash_handle_capacity")))
+      (k/chk! (cat (str n) " compactions, at most 7000") (fx<= n 7000))
+      (k/chk! (cat "capacity " (str cap) ", at most 256") (<= cap 256))
+      (x/want! ((compact handles (* 8 cap) (c/get cg "RtCudaGraph.n_flash_handles")) 120)
+               ((ffi-read-u64 handles 0) first) ((ffi-read-u64 handles 952) (+ first 119)))
+      (k/take-back! handles)
+      t)))
+
+;; Handles are plain, and then have the top byte b4 as tagged addresses do.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (check-words)
+    (check-edges)
+    (check-steps)
+    (check-capture 1000)
+    (check-capture (+ (* 4294967296 (x/hx "b4000000")) 1000)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS shampoo_host_driver")
+  0)

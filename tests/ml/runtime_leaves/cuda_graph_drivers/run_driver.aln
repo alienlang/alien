@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Builds and runs one of the pure Alien drivers in this directory, or in one next to it. These suites use it:
-;;; m18_w10d_cuda_shampoo_cg_fs_test.aln and m18_w8d_nccl_tp_ep_fs_test.aln next to this directory, m18_w11_cuda_dist_graph_fs_test.aln in
-;;; tests/ml/ffi/cuda_leaves, m18_w3a_safetensors_bulkio_fs_test.aln and m18_w4d_vlm_qmm_fa4_vk_fs_test.aln in
-;;; tests/ml/ffi/host_leaves, and m13_cr11_cg_zerocopy_test.aln and m13_cr17_moe_v2_test.aln in tests/ml/recsys_perf.
+;;; m18_w10d_cuda_shampoo_cg_fs_test.aln and m18_w8d_nccl_tp_ep_fs_test.aln next to this directory, m18_w11_cuda_dist_graph_fs_test.aln
+;;; and m18_w4a_graph_flash_shampoo_fs_test.aln in tests/ml/ffi/cuda_leaves, m18_w3a_safetensors_bulkio_fs_test.aln and
+;;; m18_w4d_vlm_qmm_fa4_vk_fs_test.aln in tests/ml/ffi/host_leaves, m13_cr11_cg_zerocopy_test.aln and
+;;; m13_cr17_moe_v2_test.aln in tests/ml/recsys_perf, and m14_gap4_cpu_bf16_prefill_test.aln in tests/ml/cpu.
 ;;;
 ;;;   run_driver.aln DIR DRIVER TAG run|memcheck|check|build CC [FLAG...] --link [OBJECT-OR-FLAG...]
 ;;;   run_driver.aln object SOURCE OBJECT [FLAG...]

@@ -1,0 +1,58 @@
+;;; Checks that the warm thread pool of ext/ml/rt_common.h runs a task with the FP settings of the thread that starts it: the
+;;; rounding mode, and on x86-64 also FTZ and DAZ. pool_fp_probe.als is the task.
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+;;; C types: RtPool
+;;; C fields: RtPool nthreads
+
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c set-round "fesetround" ((mode i32)) -> i32)
+(extern-c round-mode "fegetround" () -> i32)
+(extern-c lrint "lrint" ((x f64)) -> i64)
+(extern-c control "c_rt_mxcsr_get" () -> u32)
+(extern-c control! "c_rt_mxcsr_set" ((v u32)) -> void)
+(extern-c pool-init "c_rt_pool_init" ((p c-ptr)) -> void)
+(extern-c pool-run "c_rt_pool_run" ((p c-ptr) (threads i32) (task c-ptr) (ctx c-ptr)) -> void)
+(extern-c pool-destroy "c_rt_pool_destroy" ((p c-ptr)) -> void)
+(extern-c task "pool_fp_probe_address" () -> c-ptr)
+
+;; FE_TONEAREST is 0 everywhere. FE_DOWNWARD has the bits of its FP control register.
+(def- downward ((target str)) -> i64 (x/hx (if (s/starts-with target "x86-64") "400" "800000")))
+
+;; Rounds as mode says from now on. Only when that is down does -0.25 become -1.
+(def- round! ((mode i64)) -> bool !ffi
+  (x/want! ((set-round mode) 0) ((round-mode) mode) ((lrint -0.25) (if (fx= mode 0) 0 -1))))
+
+;; Runs the task on four threads, each of which must have the rounding mode and this control word.
+(def- check-pool! ((pool int) (mode i64) (word i64)) -> bool !ffi
+  (k/scope
+    (let ((records (k/dirty 64 90)))
+      (pool-run pool 4 (task) records)
+      (k/times (tid 0 4)
+        (x/same! (cat "rounding mode of thread " (str tid)) (k/w records (fx* 2 tid)) mode)
+        (x/same! (cat "FP control of thread " (str tid)) (k/w records (fx+ (fx* 2 tid) 1)) word)))))
+
+;; To nearest first, which warms the pool up, and then down with FTZ and DAZ.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let* ((av (sys-argv)) (target (nth 2 av)) (x86 (s/starts-with target "x86-64")))
+    (k/scope
+      (c/load-facts! (nth 1 av))
+      (x/same! "setenv" (c-setenv "ALIEN_ML_THREADS" "4" 1) 0)
+      (let ((pool (c/new "RtPool")))
+        (pool-init pool)
+        (k/chk! "the pool has four threads" (>= (c/get pool "RtPool.nthreads") 4))
+        (round! 0)
+        (check-pool! pool 0 (control))
+        (round! (downward target))
+        (let ((before (control)))
+          (if x86 (control! (fxor before (x/hx "8040"))) nil)
+          (check-pool! pool (downward target) (control))
+          (if x86 (control! before) nil))
+        (round! 0)
+        (pool-destroy pool)))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print "PASS pool_fp_driver")
+    0))
