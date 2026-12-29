@@ -2,7 +2,7 @@
 
 Daily engineering summaries of `main` since Alien's initial public snapshot (`9e1daddf40`, `2026-12-02`, `America/Los_Angeles`). Each daily page (~1 page) covers important new features, performance wins, bug fixes and hardening, and formal verification and testing milestones. Every community GitHub PR and issue contributor is credited with their public `@handle` and clickable PR/issue link (with no cap on how many contributors are thanked; inline or cleanly grouped on high-volume days).
 
-**Coverage:** `2026-12-02` through `2026-12-27` (`26` complete days, `9,832` first-parent commits on `main`).
+**Coverage:** `2026-12-02` through `2026-12-28` (`27` complete days, `11,426` first-parent commits on `main`).
 
 ## Unreleased
 
@@ -3848,6 +3848,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and checks that the public opcodes and internal checkpoint exclusions cover every valid opcode.
 
 ## Daily Entries (Newest First)
+
+- **[2026-12-28](changelog/2026-12-28.md)** (1,595 commits):
+  - [Typed Alien-S](alien-s.md) added x86-64 ELF AVX2/FMA3/F16C 256-bit SIMD and `f16`/`bf16`, per-leaf symbol visibility (verified on ELF64/Mach-O64), and over-aligned stack buffers, borrow tables, and typed C callbacks (`--allow-extern-c`) under `--verify-ir` (bringing the compiler to 280 modules). Retired `am_vm.c`, the [AlienTouch](touch.md) C codec and AMBS stream C code, and four C preload/probe files (558 lines) into Typed Alien-S, while preserving explicit module exports and profile-determined return-SROA budgets.
+  - Added CI shape, timing, and cost budgets to Perf-Guard and the [Rational Tradeoff Framework](tradeoff-framework.md), sharded multi-target CI into four `linux-mt-suites` jobs, landed Wave-32 Genoa downward-only ratchets (37 tightened, clean Row 299), cached Linux `alien --file --run` executables, pruned unreachable helpers and sped macro dispatch in the compile-time sandbox, and accelerated WebP VP8, Parquet hybrid run scanning, and XLSX lookups.
+  - Documented [AlienDB](db.md#known-problems-acknowledged-writes-can-be-lost) `ALNR`/Raft cluster warnings (linked from `README.md`) and [`db.pitr`](db.md#known-problem-archiving-after-a-restore-dbpitr) archive caveats, hardened archives against Windows device names (raising uncalled library proofs to `41` files / `1,282` public theorems), retired the manual `lib/README.md` catalog count, and trimmed `AGENTS.md` back under 10,240 bytes (ending at 10,118 bytes).
+  - Thanks to [@tuannx](https://github.com/tuannx) for [#60](https://github.com/alienlang/alien/issues/60), [#57](https://github.com/alienlang/alien/issues/57), new browser PRs [#70](https://github.com/alienlang/alien/pull/70)-[#73](https://github.com/alienlang/alien/pull/73), new RFCs [#66](https://github.com/alienlang/alien/issues/66)-[#69](https://github.com/alienlang/alien/issues/69), follow-ups on [#48](https://github.com/alienlang/alien/pull/48) and [#56](https://github.com/alienlang/alien/pull/56) (plus project replies on [#52](https://github.com/alienlang/alien/pull/52), [#55](https://github.com/alienlang/alien/pull/55), [#62](https://github.com/alienlang/alien/issues/62), and [#65](https://github.com/alienlang/alien/issues/65)); and to [anthropics/rattle](https://github.com/anthropics/rattle) for clean-room inspiration. [Full credits](changelog/2026-12-28.md#community-and-project-credits).
 
 - **[2026-12-27](changelog/2026-12-27.md)** (1,148 commits):
   - [Typed Alien-S](alien-s.md) added Windows x64 COFF objects, 18 AArch64 NEON ML SIMD ops, and x86-64 AVX-512/VNNI vectors (bringing the compiler to 277 modules). The Pure-Alien ML runtime added freestanding Metal and Vulkan/SPIR-V helper leaves, Hopper/Blackwell host orchestration, and an NCCL implementation in Alien, tested only with mock drivers (not yet run on a GPU; the runtime still used its C entry points), ring-3 AlienFS retired C, and [AlienDB Mobile](db-mobile.md) added read-only `rescue` open.
