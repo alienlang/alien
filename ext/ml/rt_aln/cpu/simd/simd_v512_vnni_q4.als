@@ -87,9 +87,10 @@
   (if (or (ptr-null? a) (ptr-null? w) (ptr-null? c) (ptr-null? ws)) (return 0))
   (return (if (or (< al 0) (< wl 0) (< cl 0) (< sl 314240)) 0 1)))
 
-;; 1 when the pn bytes at p and the qn bytes at q share none. Each start must lie at least one length past the other,
-;; modulo 2^64.
+;; 1 when neither span wraps around 2^64 and the pn bytes at p and the qn bytes at q share none.
 (def- apart ((p i64) (pn i64) (q i64) (qn i64)) -> i64
+  (if (or (and (!= pn 0) (u> (- pn 1) (bit-not p)))
+          (and (!= qn 0) (u> (- qn 1) (bit-not q)))) (return 0))
   (if (or (= pn 0) (= qn 0)) (return 1))
   (return (if (and (u>= (- q p) pn) (u>= (- p q) qn)) 1 0)))
 

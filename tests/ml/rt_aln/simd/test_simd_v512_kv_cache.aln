@@ -288,7 +288,8 @@
                (= (rms api y x -1 1 2 1.0) -1) (= (rms api y x over 1 2 1.0) -1) (= (rms api y x 0 0 2 1.0) -1)
                (= (rms api y x 0 over 2 1.0) -1) (= (rms api y x 0 1 over 1.0) -1) (= (rms api y x 0 1 0 1.0) -1)
                (= (rms api y x edge edge edge 1.0) -1) (= (rms api y x 0 1 2 nan) -1) (= (rms api y x 0 1 2 0.0) -1)
-               (= (rms api y x 0 1 2 -1.0) -1) (= (rms api (ffi-ptr-add x 4) x 1 1 2 1.0) -1)) "RMS validation")
+               (= (rms api y x 0 1 2 -1.0) -1) (= (rms api (ffi-ptr-add x 4) x 1 1 2 1.0) -1)
+               (= (rms api 1099511627776 35184372088832 over 1 2 1.0) -1)) "RMS validation")
     (must (and (= (rope api y x tab tab 0 1 2) 0) (= (rope api 0 x tab tab 0 1 2) -1)
                (= (rope api y 0 tab tab 0 1 2) -1) (= (rope api y x 0 tab 0 1 2) -1) (= (rope api y x tab 0 0 1 2) -1)
                (= (rope api y x tab tab 0 1 3) -1) (= (rope api y x tab tab 0 over 2) -1)
@@ -345,8 +346,9 @@
     (must (and (still-sentinel kc 0 16 width) (still-sentinel vc 0 16 width)) "invalid call wrote cache")
     ;; Empty batch: synthetic disjoint addresses isolate the inclusive dimension cap from overlap rejection.
     (must (and (= (append-kv f 1099511627776 35184372088832 x y slots blocks 0 1 2 1 1 edge 0 0) 0)
-               (= (append-kv f 1099511627776 35184372088832 x y slots blocks 0 1 2 1 1 over 0 0) -1))
-          "physical block count cap in empty batch")))
+               (= (append-kv f 1099511627776 35184372088832 x y slots blocks 0 1 2 1 1 over 0 0) -1)
+               (= (append-kv f 1099511627776 35184372088832 x y slots blocks 0 1 2 over 1 1 0 0) -1))
+          "physical and page caps in empty batch")))
 
 ;; Move one base so it overlaps only the final element of a different span.
 ;; Separate 256-byte regions keep a missed rejection safe to execute in a mutant.

@@ -543,6 +543,11 @@
                     (progn
                       (must! (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 i64) -> i64) (car fs) q x 18446744073709551614 0) -1) "empty wrapped decode scale")
                       (self self (cdr fs))))))) (loop loop (list (api-dequant api) (api-i4 api))))
+    ;; Widely separated synthetic addresses isolate the 2^30 element cap from overlap rejection.
+    (must! (fx= (quant! (api-quant api) 1099511627776 35184372088832 70368744177664 1073741825) -1) "quant cap isolated")
+    (must! (fx= (quant! (api-pack4 api) 1099511627776 35184372088832 70368744177664 1073741825) -1) "pack4 cap isolated")
+    (must! (fx= (dequant! (api-dequant api) 1099511627776 35184372088832 70368744177664 1073741825) -1) "dequant cap isolated")
+    (must! (fx= (dequant! (api-i4 api) 1099511627776 35184372088832 70368744177664 1073741825) -1) "i4 dequant cap isolated")
     (must! (fx= (ffi-read-u8 q 0) 165) "rejected calls wrote output")
     (must! (fx= (overlap! api 100 4 104 8) 0) "adjacent ranges")
     (must! (fx= (overlap! api 104 8 100 4) 0) "reverse adjacent ranges")
@@ -632,7 +637,7 @@
   (single-specials! api) (invalid-traps! api) (i4-subnormals! api) (decode-tails! api) (boundaries! api)
   (odd-pack-overlap! api) (args! api) (specials! api) (raw-i8! api)
   (q8-half-edges! api (list 0.0 1e-10 2.9802322387695312e-8 5.960464477539063e-8 8.940696716308594e-8
-                           0.000061005353927612305 0.00006103515625 1.00048828125 1.00146484375 65504.0 65520.0))
+                           0.000061005353927612305 0.00006103515625 1.00048828125 1.00146484375 65504.0 65520.0 98304.0))
   (shapes! api (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 31 32 33 63 64 65 127 257))
   (let ((loop (lambda (self mode)
                 (if (fx>= mode 6) 0

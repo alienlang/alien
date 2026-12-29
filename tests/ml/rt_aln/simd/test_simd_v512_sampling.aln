@@ -1067,7 +1067,12 @@
                    (fx= (soft! api y c 0 0) -1)
                    (fx= (soft! api y c x 0) 0)
                    (sentinel? y 0 16)
-                   (sentinel? c 0 16))))
+                   (sentinel? c 0 16)
+                   ;; Widely separated synthetic addresses isolate the 2^30 vocab cap from overlap rejection.
+                   (fx= (temp! api 1099511627776 35184372088832 (fx+ (dim-max) 1) 2.0) -1)
+                   (fx= (minp! api 1099511627776 35184372088832 (fx+ (dim-max) 1) 0.5) -1)
+                   (fx= (pen! api 1099511627776 35184372088832 70368744177664 (fx+ (dim-max) 1) 0.25 0.5) -1)
+                   (fx= (soft! api 1099511627776 35184372088832 70368744177664 (fx+ (dim-max) 1)) -1))))
       (free-all! (list x y c counts))
       ok)))
 
