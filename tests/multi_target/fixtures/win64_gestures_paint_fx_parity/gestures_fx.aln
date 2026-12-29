@@ -1,0 +1,348 @@
+;;; Parity fixture for os.gestures (lib/os/ui_mods/gestures.aln).
+;;; Prints strict LABEL=VALUE rows: full event tuples plus the full GestureState
+;;; snapshot, so every mutated field (consent, lock, ambiguous, epoch, fences,
+;;; policy, momentum) is pinned after each step and checked by the outer suite.
+
+(import os.gestures :as g)
+
+;; Render a GestureEvent as full tuple string.
+(def- ev-s ((e g/GestureEvent)) -> str
+  (cat (str (g/gestureevent-kind e)) "," (str (g/gestureevent-x-fp256 e)) ","
+    (str (g/gestureevent-y-fp256 e)) "," (str (g/gestureevent-dx-fp256 e)) ","
+    (str (g/gestureevent-dy-fp256 e)) "," (str (g/gestureevent-vy-fp256-ms e)) ","
+    (str (g/gestureevent-momentum-fp256 e)) "," (str (g/gestureevent-scale-fp256 e)) ","
+    (str (g/gestureevent-time-ms e))))
+
+;; Render GestureStep as event plus full state snapshot: phase, epoch, consent,
+;; locked, ambiguous, policy, contact count, vy, momentum, remainder, pinch
+;; span and scale, watermarks, fences, FNV hash and SHA-256.
+(def- step-s ((st g/GestureStep)) -> str
+  (cat (ev-s (g/gesturestep-event st)) "|" (state-s (g/gesturestep-state st))))
+
+;; Build a TouchFrame from pixel coordinates (fp256 = px<<8).
+(def- tf ((seq i64) (cid i64) (px i64) (py i64) (phase i64) (tms i64) (mep i64)) -> g/TouchFrame
+  (g/make-TouchFrame seq cid (fxshl px 8) (fxshl py 8) phase tms mep))
+
+;; Build a TouchFrame with raw fp256 coordinates (for clamping tests).
+(def- tfr ((seq i64) (cid i64) (xf i64) (yf i64) (phase i64) (tms i64) (mep i64)) -> g/TouchFrame
+  (g/make-TouchFrame seq cid xf yf phase tms mep))
+
+;; Render an EdgeZonePolicy as full field tuple.
+(def- pol-s ((p g/EdgeZonePolicy)) -> str
+  (cat (if (g/edgezonepolicy-left-edge-enabled p) "1" "0") ","
+    (str (g/edgezonepolicy-left-edge-zone-fp256 p)) "," (str (g/edgezonepolicy-left-edge-min-dx-fp256 p)) ","
+    (if (g/edgezonepolicy-top-edge-enabled p) "1" "0") ","
+    (str (g/edgezonepolicy-top-edge-zone-fp256 p)) "," (str (g/edgezonepolicy-top-edge-min-dy-fp256 p))))
+
+;; Render full state scalar snapshot in fixed order.
+(def- state-s ((st g/GestureState)) -> str
+  (cat (str (g/gesturestate-phase st)) "," (str (g/gesturestate-mode-epoch st)) ","
+    (if (g/gesturestate-consent-active st) "1" "0") "," (if (g/gesturestate-locked st) "1" "0") ","
+    (if (g/gesturestate-ambiguous-stream st) "1" "0") "," (pol-s (g/gesturestate-policy st)) ","
+    (str (g/gesture-active-count st)) "," (str (g/gesturestate-vy-fp256-ms st)) ","
+    (str (g/gesturestate-momentum-fp256 st)) "," (str (g/gesturestate-momentum-rem-ms st)) ","
+    (str (g/gesturestate-pinch-start-span st)) "," (str (g/gesturestate-pinch-scale-fp256 st)) ","
+    (str (g/gesturestate-last-time-ms st)) "," (str (g/gesturestate-last-event-seq st)) ","
+    (str (g/gesturestate-fence-time-ms st)) "," (str (g/gesturestate-fence-seq st)) ","
+    (str (g/gesture-state-hash st)) "," (g/gesture-state-sha256 st)))
+
+;; Print one LABEL=VALUE row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit "g.round" (cat
+      (str (g/fp256-round-half-even 5 2)) "," (str (g/fp256-round-half-even 7 2)) ","
+      (str (g/fp256-round-half-even 9 2)) "," (str (g/fp256-round-half-even 11 2)) ","
+      (str (g/fp256-round-half-even 10 4)) "," (str (g/fp256-round-half-even 6 4)) ","
+      (str (g/fp256-round-half-even 2 4)) "," (str (g/fp256-round-half-even 14 4)) ","
+      (str (g/fp256-round-half-even 18 4)) "," (str (g/fp256-round-half-even 1 3)) ","
+      (str (g/fp256-round-half-even 100 7)) "," (str (g/fp256-round-half-even 0 5)) ","
+      (str (g/fp256-round-half-even 5 0)) "," (str (g/fp256-round-half-even 5 -3))))
+    (emit "g.hypot" (cat
+      (str (g/gesture-hypot-fp256 0 0)) "," (str (g/gesture-hypot-fp256 (fxshl 3 8) (fxshl 4 8))) ","
+      (str (g/gesture-hypot-fp256 (fxshl 0 8) (fxshl 5 8))) "," (str (g/gesture-hypot-fp256 256 256)) ","
+      (str (g/gesture-hypot-fp256 (fxshl -3 8) (fxshl 4 8))) "," (str (g/gesture-hypot-fp256 1000 0)) ","
+      (str (g/gesture-hypot-fp256 772 0)) "," (str (g/gesture-hypot-fp256 773 0)) ","
+      (str (g/gesture-hypot-fp256 33554432 33554432)) ","
+      (str (g/gesture-hypot-fp256 67108864 0)) ","
+      (str (g/gesture-hypot-fp256 -67108864 0))))
+    (emit "g.const" (cat
+      (str (g/TOUCH-DOWN)) "," (str (g/TOUCH-MOVE)) "," (str (g/TOUCH-UP)) "," (str (g/TOUCH-CANCEL)) ","
+      (str (g/GEST-NONE)) "," (str (g/GEST-TAP)) "," (str (g/GEST-LONG-PRESS)) "," (str (g/GEST-SCROLL)) ","
+      (str (g/GEST-FLING)) "," (str (g/GEST-SWIPE-BACK)) "," (str (g/GEST-PULL-SHADE)) "," (str (g/GEST-PINCH)) ","
+      (str (g/GEST-CANCELLED)) "," (str (g/GPHASE-IDLE)) "," (str (g/GPHASE-POSSIBLE)) ","
+      (str (g/GPHASE-LONG-PRESSED)) "," (str (g/GPHASE-SCROLLING)) "," (str (g/GPHASE-EDGE-BACK)) ","
+      (str (g/GPHASE-PULL-SHADE)) "," (str (g/GPHASE-PINCHING)) "," (str (g/GPHASE-CONSUMED)) ","
+      (str (g/GESTURE-MAX-CONTACTS)) "," (str (g/GESTURE-MAX-CONTACT-ID)) ","
+      (str (g/FP256-ONE)) "," (str (g/COORD-MIN-FP256)) "," (str (g/COORD-MAX-FP256)) "," (str (g/TAP-SLOP-FP256)) ","
+      (str (g/TAP-MAX-MS)) "," (str (g/LONG-PRESS-MS)) "," (str (g/SCROLL-SLOP-FP256)) ","
+      (str (g/FLING-MIN-VEL-FP256-MS)) "," (str (g/FLING-MAX-VEL-FP256-MS)) "," (str (g/FLING-STALE-MS)) ","
+      (str (g/FLING-JITTER-FP256)) "," (str (g/MOMENTUM-MAX-DELTA-FP256)) "," (str (g/MOMENTUM-SUBSTEP-MS)) ","
+      (str (g/MOMENTUM-MAX-SUBSTEPS)) "," (str (g/EDGE-BACK-ZONE-FP256)) "," (str (g/EDGE-BACK-MIN-DX-FP256)) ","
+      (str (g/TOP-SHADE-ZONE-FP256)) "," (str (g/TOP-SHADE-MIN-DY-FP256)) "," (str (g/PINCH-MIN-SPAN-FP256)) ","
+      (str (g/PINCH-MIN-SCALE-FP256)) "," (str (g/PINCH-MAX-SCALE-FP256))))
+    (emit "g.policy" (cat
+      (pol-s (g/gesture-policy-mobile)) "|" (pol-s (g/gesture-policy-desktop)) "|"
+      (pol-s (g/gesture-policy-custom t 4096 8192 t 4096 8192)) "|"
+      (pol-s (g/gesture-policy-custom t -5 99999999 t 0 100)) "|"
+      (pol-s (g/gesture-policy-custom nil 4096 8192 nil 4096 8192)) "|"
+      (pol-s (g/gesture-policy-custom t 0 8192 t 4096 0))))
+    (emit "g.init" (cat
+      (state-s (g/gesture-init 7)) "|" (state-s (g/gesture-init-locked 3)) "|"
+      (state-s (g/gesture-init-locked-with-policy 5 (g/gesture-policy-desktop)))))
+    (emit "g.tap" (tap-row))
+    (emit "g.tap-boundary" (tap-boundary-row))
+    (emit "g.longpress" (longpress-row))
+    (emit "g.slop-move" (slop-move-row))
+    (emit "g.up-limit" (up-limit-row))
+    (emit "g.scroll" (scroll-row))
+    (emit "g.scroll2" (scroll2-row))
+    (emit "g.fling" (fling-row))
+    (emit "g.fling-vel" (fling-vel-row))
+    (emit "g.momentum" (momentum-row))
+    (emit "g.momentum-rem" (momentum-rem-row))
+    (emit "g.edge" (edge-row))
+    (emit "g.edge-neg" (edge-neg-row))
+    (emit "g.edge-up" (edge-up-row))
+    (emit "g.pinch" (pinch-row))
+    (emit "g.fingers" (fingers-row))
+    (emit "g.guards" (guards-row))
+    (emit "g.clamp" (clamp-row))
+    (emit "g.lifecycle" (lifecycle-row))
+    (emit "g.fences" (fences-row))
+    (emit "g.lock" (lock-row))
+    (emit "g.order" (order-row))
+    (emit "g.accessors" (accessors-row))
+    (print "complete")
+    0))
+
+(def- tap-row () -> str
+  (let* ((s0 (g/gesture-init 1))
+         (r1 (g/gesture-step-touch s0 (tf 1 1 100 200 (g/TOUCH-DOWN) 1000 1)))
+         (r2 (g/gesture-step-touch (g/gesturestep-state r1) (tf 2 1 104 202 (g/TOUCH-UP) 1120 1))))
+    (step-s r2)))
+
+(def- tap-boundary-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 2 1 112 100 (g/TOUCH-UP) 150 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 2 1 113 100 (g/TOUCH-UP) 150 1)))
+         (c (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 2 1 100 100 (g/TOUCH-UP) 400 1)))
+         (d (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 2 1 100 100 (g/TOUCH-UP) 401 1)))
+         (e (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 2 1 100 107 (g/TOUCH-UP) 150 1)))
+         (f (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 2 1 100 108 (g/TOUCH-UP) 150 1))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c) "|" (step-s d) "|" (step-s e) "|" (step-s f))))
+
+(def- longpress-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 150 250 (g/TOUCH-DOWN) 2000 1))) (tf 2 1 150 250 (g/TOUCH-UP) 2600 1)))
+         (b (g/gesture-step-tick (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 150 250 (g/TOUCH-DOWN) 2000 1))) 2500))
+         (c (g/gesture-step-tick (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 150 250 (g/TOUCH-DOWN) 2000 1))) 2499)))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c))))
+
+(def- slop-move-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 150 250 (g/TOUCH-DOWN) 2000 1))) (tf 2 1 150 250 (g/TOUCH-MOVE) 2500 1)))
+         (b (g/gesture-step-tick (g/gesturestep-state (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 150 250 (g/TOUCH-DOWN) 2000 1))) (tf 2 1 120 250 (g/TOUCH-MOVE) 2010 1))) 2600))
+         (c (g/gesture-step-tick (g/gesturestep-state (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 150 250 (g/TOUCH-DOWN) 2000 1))) (tf 2 1 162 250 (g/TOUCH-MOVE) 2010 1))) 2500)))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c))))
+
+(def- up-limit-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 150 250 (g/TOUCH-DOWN) 2000 1))) (tf 2 1 150 250 (g/TOUCH-UP) 2499 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 150 250 (g/TOUCH-DOWN) 2000 1))) (tf 2 1 150 250 (g/TOUCH-UP) 2500 1))))
+    (cat (step-s a) "|" (step-s b))))
+
+(def- scroll-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1))) (tf 2 1 180 408 (g/TOUCH-MOVE) 110 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1))) (tf 2 1 180 407 (g/TOUCH-MOVE) 110 1)))
+         (c (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 2 1 108 108 (g/TOUCH-MOVE) 120 1))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c))))
+
+(def- scroll2-row () -> str
+  (let* ((s1 (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1)))
+         (a (g/gesture-step-touch (g/gesturestep-state s1) (tf 2 1 180 392 (g/TOUCH-MOVE) 110 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state a) (tf 3 1 180 380 (g/TOUCH-MOVE) 118 1)))
+         (c (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1))) (tf 2 1 180 392 (g/TOUCH-MOVE) 110 1))) (tfr 3 1 46080 100152 (g/TOUCH-MOVE) 400 1))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c))))
+
+(def- fling-row () -> str
+  (let* ((s0 (g/gesture-init 1))
+         (r1 (g/gesture-step-touch s0 (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1)))
+         (r2 (g/gesture-step-touch (g/gesturestep-state r1) (tf 2 1 180 380 (g/TOUCH-MOVE) 110 1)))
+         (a (g/gesture-step-touch (g/gesturestep-state r2) (tf 3 1 180 340 (g/TOUCH-UP) 120 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1))) (tf 2 1 180 392 (g/TOUCH-MOVE) 110 1))))
+    (cat (step-s a) "|" (step-s b))))
+
+(def- fling-vel-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1))) (tfr 2 1 46080 97360 (g/TOUCH-UP) 180 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1))) (tfr 2 1 46080 97280 (g/TOUCH-UP) 180 1)))
+         (c (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1))) (tfr 2 1 46080 97360 (g/TOUCH-UP) 181 1)))
+         (d (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1))) (tf 2 1 180 200 (g/TOUCH-UP) 110 1))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c) "|" (step-s d))))
+
+(def- fling-state () -> g/GestureState
+  (let* ((s1 (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1)))
+         (s2 (g/gesture-step-touch (g/gesturestep-state s1) (tf 2 1 180 380 (g/TOUCH-MOVE) 110 1)))
+         (s3 (g/gesture-step-touch (g/gesturestep-state s2) (tf 3 1 180 340 (g/TOUCH-UP) 120 1))))
+    (g/gesturestep-state s3)))
+
+(def- momentum-row () -> str
+  (let* ((fs (fling-state))
+         (m16 (g/gesture-momentum-tick fs 16 136))
+         (m8a (g/gesture-momentum-tick fs 8 128))
+         (m8b (g/gesture-momentum-tick (g/gesturestep-state m8a) 8 136)))
+    (cat (step-s m16) "|" (step-s m8a) "|" (step-s m8b))))
+
+(def- momentum-rem-row () -> str
+  (let* ((fs (fling-state))
+         (m5 (g/gesture-momentum-tick fs 5 125))
+         (m6 (g/gesture-momentum-tick (g/gesturestep-state m5) 6 131))
+         (m700 (g/gesture-momentum-tick fs 700 820))
+         (fenced (g/gesture-resync-at fs 200 50))
+         (m200 (g/gesture-momentum-tick (g/gesturestep-state fenced) 16 200))
+         (m201 (g/gesture-momentum-tick (g/gesturestep-state fenced) 16 201)))
+    (cat (step-s m5) "|" (step-s m6) "|" (step-s m700) "|" (step-s m200) "|" (step-s m201))))
+
+(def- edge-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init-with-policy 1 (g/gesture-policy-mobile)) (tf 1 1 10 200 (g/TOUCH-DOWN) 100 1))) (tf 2 1 90 200 (g/TOUCH-MOVE) 140 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init-with-policy 1 (g/gesture-policy-desktop)) (tf 1 1 100 10 (g/TOUCH-DOWN) 100 1))) (tf 2 1 100 90 (g/TOUCH-MOVE) 140 1)))
+         (c (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 10 200 (g/TOUCH-DOWN) 100 1))) (tf 2 1 74 200 (g/TOUCH-MOVE) 140 1)))
+         (d (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 10 200 (g/TOUCH-DOWN) 100 1))) (tf 2 1 73 200 (g/TOUCH-MOVE) 140 1))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c) "|" (step-s d))))
+
+(def- edge-neg-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 -100 200 (g/TOUCH-DOWN) 100 1))) (tf 2 1 -20 200 (g/TOUCH-MOVE) 140 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 10 200 (g/TOUCH-DOWN) 100 1))) (tf 2 1 74 264 (g/TOUCH-MOVE) 140 1)))
+         (c (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 10 200 (g/TOUCH-DOWN) 100 1))) (tf 2 1 74 265 (g/TOUCH-MOVE) 140 1)))
+         (d (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 24 200 (g/TOUCH-DOWN) 100 1))) (tf 2 1 88 200 (g/TOUCH-MOVE) 140 1)))
+         (e (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 23 200 (g/TOUCH-DOWN) 100 1))) (tf 2 1 87 200 (g/TOUCH-MOVE) 140 1)))
+         (f (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 10 (g/TOUCH-DOWN) 100 1))) (tf 2 1 100 90 (g/TOUCH-MOVE) 140 1))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c) "|" (step-s d) "|" (step-s e) "|" (step-s f))))
+
+(def- edge-up-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 10 200 (g/TOUCH-DOWN) 100 1))) (tf 2 1 74 200 (g/TOUCH-UP) 140 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 10 (g/TOUCH-DOWN) 100 1))) (tf 2 1 100 90 (g/TOUCH-UP) 140 1)))
+         (c (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 10 200 (g/TOUCH-DOWN) 100 1))) (tf 2 1 73 264 (g/TOUCH-UP) 140 1))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c))))
+
+(def- pinch-row () -> str
+  (let* ((s1 (g/gesture-step-touch (g/gesture-init 1) (tf 1 10 100 300 (g/TOUCH-DOWN) 3000 1)))
+         (s2 (g/gesture-step-touch (g/gesturestep-state s1) (tf 2 11 200 300 (g/TOUCH-DOWN) 3010 1)))
+         (a (g/gesture-step-touch (g/gesturestep-state s2) (tf 3 11 300 300 (g/TOUCH-MOVE) 3030 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 10 100 300 (g/TOUCH-DOWN) 3000 1))) (tf 2 11 101 300 (g/TOUCH-DOWN) 3010 1)))
+         (c (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 10 100 300 (g/TOUCH-DOWN) 3000 1))) (tf 2 11 200 300 (g/TOUCH-DOWN) 3010 1))) (tf 3 10 100 400 (g/TOUCH-MOVE) 3030 1))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c))))
+
+(def- fingers-row () -> str
+  (let* ((small-a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 10 100 300 (g/TOUCH-DOWN) 3000 1))) (tf 2 11 101 300 (g/TOUCH-DOWN) 3010 1)))
+         (a (g/gesture-step-touch (g/gesturestep-state small-a) (tf 3 11 101 300 (g/TOUCH-MOVE) 3030 1)))
+         (lift-a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 10 100 300 (g/TOUCH-DOWN) 3000 1))) (tf 2 11 200 300 (g/TOUCH-DOWN) 3010 1))) (tf 3 10 100 300 (g/TOUCH-UP) 3030 1)))
+         (lift-then-move (g/gesture-step-touch (g/gesturestep-state lift-a) (tf 4 11 250 300 (g/TOUCH-MOVE) 3040 1)))
+         (third (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 10 100 300 (g/TOUCH-DOWN) 3000 1))) (tf 2 11 200 300 (g/TOUCH-DOWN) 3010 1))) (tf 3 12 150 300 (g/TOUCH-DOWN) 3020 1)))
+         (big-a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 10 0 300 (g/TOUCH-DOWN) 3000 1))) (tf 2 11 200 300 (g/TOUCH-DOWN) 3010 1)))
+         (big (g/gesture-step-touch (g/gesturestep-state big-a) (tf 3 11 4000 300 (g/TOUCH-MOVE) 3030 1)))
+         (cap8 (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 10 10 (g/TOUCH-DOWN) 100 1)))
+         (cap8b (g/gesture-step-touch (g/gesturestep-state cap8) (tf 2 2 20 10 (g/TOUCH-DOWN) 110 1)))
+         (cap8c (g/gesture-step-touch (g/gesturestep-state cap8b) (tf 3 3 30 10 (g/TOUCH-DOWN) 120 1)))
+         (cap8d (g/gesture-step-touch (g/gesturestep-state cap8c) (tf 4 4 40 10 (g/TOUCH-DOWN) 130 1)))
+         (cap8e (g/gesture-step-touch (g/gesturestep-state cap8d) (tf 5 5 50 10 (g/TOUCH-DOWN) 140 1)))
+         (cap8f (g/gesture-step-touch (g/gesturestep-state cap8e) (tf 6 6 60 10 (g/TOUCH-DOWN) 150 1)))
+         (cap8g (g/gesture-step-touch (g/gesturestep-state cap8f) (tf 7 7 70 10 (g/TOUCH-DOWN) 160 1)))
+         (cap8h (g/gesture-step-touch (g/gesturestep-state cap8g) (tf 8 8 80 10 (g/TOUCH-DOWN) 170 1)))
+         (cap9 (g/gesture-step-touch (g/gesturestep-state cap8h) (tf 9 9 90 10 (g/TOUCH-DOWN) 180 1))))
+    (cat (step-s a) "|" (step-s lift-a) "|" (step-s lift-then-move) "|" (step-s third) "|" (step-s big) "|" (step-s cap9))))
+
+(def- guards-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 2 1 100 100 (g/TOUCH-DOWN) 110 1)))
+         (b (g/gesture-step-touch (g/gesture-init 1) (tf 1 9 100 100 (g/TOUCH-MOVE) 100 1)))
+         (c (g/gesture-step-touch (g/gesture-init 1) (tf 1 9 100 100 (g/TOUCH-UP) 100 1)))
+         (d (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-CANCEL) 100 1)))
+         (e (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 2)))
+         (f (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 5 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 6 1 100 100 (g/TOUCH-UP) 99 1)))
+         (h (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 5 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 5 1 100 100 (g/TOUCH-UP) 110 1)))
+         (i (g/gesture-step-touch (g/gesture-init 1) (tf 1 -1 100 100 (g/TOUCH-DOWN) 100 1)))
+         (j (g/gesture-step-touch (g/gesture-init 1) (tf 1 4294967295 100 100 (g/TOUCH-DOWN) 100 1)))
+         (k (g/gesture-step-touch (g/gesture-init 1) (tf 1 4294967296 100 100 (g/TOUCH-DOWN) 100 1)))
+         (m (g/gesture-step-touch (g/gesture-init 1) (tf 0 1 100 100 (g/TOUCH-DOWN) 0 1)))
+         (n (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) -1 1))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c) "|" (step-s d) "|" (step-s e) "|" (step-s f) "|" (step-s h) "|" (step-s i) "|" (step-s j) "|" (step-s k) "|" (step-s m) "|" (step-s n))))
+
+(def- clamp-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesture-init 1) (tfr 1 1 33554432 33554432 (g/TOUCH-DOWN) 100 1)))
+         (b (g/gesture-step-touch (g/gesture-init 1) (tfr 1 1 -33554432 -33554432 (g/TOUCH-DOWN) 100 1)))
+         (c (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tfr 1 1 33554432 33554432 (g/TOUCH-DOWN) 100 1))) (tfr 2 1 33554432 33554432 (g/TOUCH-UP) 150 1)))
+         (d (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tfr 1 1 -33554432 -33554432 (g/TOUCH-DOWN) 100 1))) (tfr 2 1 -33554432 -33554432 (g/TOUCH-UP) 150 1))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c) "|" (step-s d))))
+
+(def- lifecycle-row () -> str
+  (let* ((a (g/gesture-resync (g/gesturestep-state (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 2 1 100 100 (g/TOUCH-DOWN) 110 1))) 300))
+         (b (g/gesture-resync-at (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) 300 50))
+         (c (g/gesture-on-mode-change (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) 2 200))
+         (d (g/gesture-on-mode-change-at (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) 2 200 20))
+         (e (g/gesture-on-consent-modal (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) t 200))
+         (f (g/gesture-set-consent-at (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) t 200 20))
+         (h (g/gesture-on-lock (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) t 200))
+         (i (g/gesture-set-locked-at (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) t 200 20))
+         (j (g/gesture-cancel-all (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) 200))
+         (k (g/gesture-set-policy (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (g/gesture-policy-desktop) 200)))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c) "|" (step-s d) "|" (step-s e) "|" (step-s f) "|" (step-s h) "|" (step-s i) "|" (step-s j) "|" (step-s k))))
+
+(def- fences-row () -> str
+  (let* ((down (g/gesture-step-touch (g/gesture-init 1) (tf 5 1 100 100 (g/TOUCH-DOWN) 100 1)))
+         (rs (g/gesture-resync-at (g/gesturestep-state down) 200 50))
+         (a (g/gesture-step-touch (g/gesturestep-state rs) (tf 51 1 100 100 (g/TOUCH-DOWN) 200 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state rs) (tf 50 1 100 100 (g/TOUCH-DOWN) 201 1)))
+         (c (g/gesture-step-touch (g/gesturestep-state rs) (tf 51 1 100 100 (g/TOUCH-DOWN) 201 1)))
+         (d (g/gesture-step-tick (g/gesturestep-state rs) 200))
+         (e (g/gesture-step-tick (g/gesturestep-state rs) 201))
+         (f (g/gesture-set-consent-at (g/gesturestep-state rs) nil 200 50))
+         (h (g/gesture-set-consent-at (g/gesturestep-state rs) t 201 51))
+         (i (g/gesture-on-mode-change-at (g/gesturestep-state down) 2 50 1)))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c) "|" (step-s d) "|" (step-s e) "|" (step-s f) "|" (step-s h) "|" (step-s i))))
+
+(def- lock-row () -> str
+  (let* ((down (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1)))
+         (a (g/gesture-step-touch (g/gesturestep-state (g/gesture-on-lock (g/gesturestep-state down) t 150)) (tf 2 1 100 100 (g/TOUCH-DOWN) 160 1)))
+         (b (g/gesture-step-touch (g/gesture-init-locked 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1)))
+         (c0 (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1)))
+         (c1 (g/gesture-on-consent-modal (g/gesturestep-state c0) t 150))
+         (c2 (g/gesture-step-touch (g/gesturestep-state c1) (tf 2 1 100 100 (g/TOUCH-DOWN) 160 1)))
+         (c3 (g/gesture-on-consent-modal (g/gesturestep-state c2) nil 170))
+         (c4 (g/gesture-step-touch (g/gesturestep-state c3) (tf 3 1 100 100 (g/TOUCH-DOWN) 180 1)))
+         (d0 (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1)))
+         (d1 (g/gesture-on-mode-change (g/gesturestep-state d0) 2 150))
+         (d2 (g/gesture-step-touch (g/gesturestep-state d1) (tf 2 1 100 100 (g/TOUCH-DOWN) 160 1)))
+         (d3 (g/gesture-step-touch (g/gesturestep-state d1) (tf 2 1 100 100 (g/TOUCH-DOWN) 160 2))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c1) "|" (step-s c2) "|" (step-s c3) "|" (step-s c4) "|" (step-s d1) "|" (step-s d2) "|" (step-s d3))))
+
+(def- order-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 9 100 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 2 1 100 100 (g/TOUCH-UP) 100 1)))
+         (c (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 1 1 100 100 (g/TOUCH-UP) 101 1)))
+         (d-pre (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1)))
+         (d (g/gesture-step-tick (g/gesturestep-state d-pre) 99))
+         (e (g/gesture-step-tick (g/gesturestep-state d-pre) 100))
+         (f (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1)))
+         (h (g/gesture-step-touch (g/gesturestep-state (g/gesture-step-touch (g/gesture-init 1) (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1))) (tf 2 2 100 100 (g/TOUCH-DOWN) 110 1))))
+    (cat (step-s a) "|" (step-s b) "|" (step-s c) "|" (step-s d) "|" (step-s e) "|" (step-s f) "|" (step-s h))))
+
+(def- accessors-row () -> str
+  (let* ((fr (g/make-TouchFrame 11 22 3300 4400 2 555 9))
+         (ct (g/make-ContactTrack 7 256 512 1000 512 1000 512 512 1000 t 512 1000))
+         (down (g/gesture-step-touch (g/gesture-init 1) (tf 1 42 100 200 (g/TOUCH-DOWN) 100 1)))
+         (down2 (g/gesture-step-touch (g/gesturestep-state down) (tf 2 43 200 200 (g/TOUCH-DOWN) 110 1))))
+    (cat (str (g/touchframe-event-seq fr)) "," (str (g/touchframe-contact-id fr)) ","
+      (str (g/touchframe-x-fp256 fr)) "," (str (g/touchframe-y-fp256 fr)) ","
+      (str (g/touchframe-phase fr)) "," (str (g/touchframe-time-ms fr)) ","
+      (str (g/touchframe-mode-epoch fr)) "|"
+      (str (g/contacttrack-id ct)) "," (str (g/contacttrack-down-x ct)) "," (str (g/contacttrack-down-y ct)) ","
+      (str (g/contacttrack-down-time-ms ct)) "," (str (g/contacttrack-prev-y ct)) "," (str (g/contacttrack-prev-time-ms ct)) ","
+      (str (g/contacttrack-last-x ct)) "," (str (g/contacttrack-last-y ct)) "," (str (g/contacttrack-last-time-ms ct)) ","
+      (if (g/contacttrack-stayed-within-slop ct) "1" "0") "," (str (g/contacttrack-last-meaningful-y ct)) ","
+      (str (g/contacttrack-last-meaningful-move-ms ct)) "|"
+      (str (len (g/gesturestate-contacts (g/gesturestep-state down)))) "," (str (len (g/gesturestate-contacts (g/gesturestep-state down2)))) ","
+      (str (g/contacttrack-id (at (g/gesturestate-contacts (g/gesturestep-state down)) 0))) "|"
+      (if (g/touchframe-p (g/make-TouchFrame 1 1 0 0 1 0 1)) "1" "0") ","
+      (if (g/contacttrack-p (g/make-ContactTrack 1 0 0 0 0 0 0 0 0 nil 0 0)) "1" "0") ","
+      (if (g/gestureevent-p (g/make-GestureEvent 3 1 2 3 4 5 6 256 7)) "1" "0") ","
+      (if (g/gesturestate-p (g/gesture-init 1)) "1" "0") ","
+      (if (g/gesturestep-p (g/gesture-cancel-all (g/gesture-init 1) 100)) "1" "0") ","
+      (if (g/edgezonepolicy-p (g/gesture-policy-mobile)) "1" "0"))))
