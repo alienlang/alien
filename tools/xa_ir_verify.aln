@@ -1416,14 +1416,18 @@
 ;; it may overlap, a trap handed a frame address may write any of them, and stores through non-frame pointers alias none.
 ;; A raw Alien-S call keeps every word: `xav-a64-s-alloca-pw-ok-p` rejects a local callee whose access window overlaps a label
 ;; word, and C can only put its own data there, never the address of Alien-S code. Stores in realigned-`sp` coordinates kill
-;; the whole alignment-pad window and record none.
+;; the whole alignment-pad window and record none. Every `sp` write clears the table, including the `and-bm` realignment and
+;; register `add-ext`/`sub-ext` moves that `xav-a64-s-modifies-sp-p` does not name (a plain `mov sp, xN` never reaches here, since
+;; the frame step already rejects it as untracked), so no slot recorded before an `sp` move can be recovered after it.
 (def- xav-a64-ro-stores ((op sym) (ins list) (st vec) (ctx vec) (ro i64) (slots i64)) -> i64
   (cond
     ((not (at st 1)) 0)
     ((and (or (eq op 'bl) (eq op 'blr)) (fx> (vec-len ctx) 16) (vecp (at ctx 14))) slots)
     ((case op ((bl blr svc hvc smc) t) (else nil))
      (if (fx= (fxand 255 (xav-a64-all-ptr-mask st)) 0) slots 0))
-    ((or (xav-a64-s-modifies-sp-p ins) (not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit 29)) 0))) 0)
+    ((or (xav-a64-s-modifies-sp-p ins)
+         (and (case op ((and-bm add-ext sub-ext) t) (else nil)) (equal (xav-i1 ins) 31))
+         (not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit 29)) 0))) 0)
     (t (bind (store b0 lo hi) (xav-a64-store-span ins)
          (bind (known off) (xav-a64-stk-base-off b0 st)
            (let ((b (if store b0 (xav-a64-dyn-store-base ins)))
@@ -1448,9 +1452,21 @@
          (slots (get-or c 15196 0))
          (next (if (fx= (fxor slots ro0) 0) 0 (xav-a64-ro-stores op ins st ctx ro0 slots)))
          (ro-k (fxand ro0 (fxxor (fxand dm 268435455) 268435455)))
-         (pair (and (eq op 'ldp-off) (fx= (xav-i3 ins) 29)))
-         (off (cond (pair (fx* 8 (xav-i4 ins)))
-                    ((and (or (eq op 'ldur-x) (eq op 'ldr-x)) (fx= (xav-i2 ins) 29)) (xav-i3 ins)) (t 0)))
+         ;; `sp` names one exact `x29`-relative word only when there is no alignment pad. A dynamically realigned
+         ;; `sp` (`consts[29990] > 0`) sits anywhere in a pad-sized window, and `at st 0` is merely its lowest
+         ;; possible address, so `[sp, #imm]` may read a neighbouring word that holds a code address rather than
+         ;; the table base an exact `x29` spill recorded. Clearing the table at the `and-bm` is not enough on its
+         ;; own, because a spill after the realignment records a fresh slot, so realigned reloads never resolve.
+         (spx (and (at st 1) (fixnump (at st 0)) (fixnump (at st 3)) (fx= (xav-a64-s3-al-pad st 31) 0)))
+         (spb (if spx (fx- (at st 0) (at st 3)) 0))
+         (pair (and (eq op 'ldp-off) (or (fx= (xav-i3 ins) 29) (and (fx= (xav-i3 ins) 31) spx))))
+         (off (cond (pair (if (and (fx= (xav-i3 ins) 31) (or (not (fixnump (xav-i4 ins))) (fx< (xav-i4 ins) 0))) 0
+                            (fx+ (if (fx= (xav-i3 ins) 31) spb 0) (fx* 8 (xav-i4 ins)))))
+                    ((and (or (eq op 'ldur-x) (eq op 'ldr-x)) (fx= (xav-i2 ins) 29)) (xav-i3 ins))
+                    ((and (or (eq op 'ldur-x) (eq op 'ldr-x)) (fx= (xav-i2 ins) 31) spx
+                          (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0))
+                     (fx+ spb (xav-i3 ins)))
+                    (t 0)))
          (sa-all (fxor (fxand (at st 25) 1073741823) (fxshr (at st 25) 30)))
          (um (at st 7)) (mp0 (fxand (get-or (at st 13) 15033 0) 268435455))
          (set-p

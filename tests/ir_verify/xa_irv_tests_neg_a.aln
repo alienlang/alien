@@ -2469,6 +2469,116 @@
             (xav-raw-a64 (list (xav-raw-af "top" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (ret)) nil 0 nil)))
             nil "local code label"))))
 
+;; 36 raw-`.rodata` address materializations cycling `x0..x7` (nominal 36+ literals pressuring spills past `x29` reach).
+(def- xav-a64-ro-sp-adrs ((n i64) (k i64)) -> list
+  (if (fx<= n 0) nil
+    (cons (list 'adr-lbl (fxand k 7) (cat "xbx_dr_" (str (fx- 36 n)))) (xav-a64-ro-sp-adrs (fx- n 1) (fx+ k 1)))))
+
+;; Raw `.rodata` (`xbx_dr_*`) provenance across `sp`-relative frame-slot spills/reloads: an `a64-alien-s` leaf with
+;; 36+ live literals spills past `x29` reach through a derived pointer and reloads via `sp`. The spill side records
+;; any stack base; the reload side must resolve the dynamic `sp` (and fail closed on overwrite/shift/store-through).
+(def- xav-a64-ro-sp-rows () -> list
+  (let* ((pre '((sub-i 31 31 272)))
+         ;; 64B realignment: the pad is 48B, so `[sp, #80]` reaches any word in `[x29-240, x29-192]`.
+         (al '((sub-i 31 31 272) (add-i 9 31 0) (and-bm 31 9 58 57)))
+         (mk (lambda ((nm str) (body list) (ok bool) why) -> list
+                (list nm (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr (append pre body)) nil 288 nil))) ok why)))
+         (mk-al (lambda ((nm str) (body list) (ok bool) why) -> list
+                   (list nm (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr (append al body)) nil 336 nil))) ok why)))
+         ;; Same declared frame as `mk-al`, but the row spells out its whole prologue and epilogue.
+         (mk-336 (lambda ((nm str) (insts list) (ok bool) why) -> list
+                    (list nm (xav-raw-a64 (list (xav-raw-af "f" insts nil 336 nil))) ok why))))
+    (list
+      ;; Positive: 36 literals, deep `sp`-slot spill, `sp` reload, byte use, clean return.
+      (funcall mk "a64-ro-sp-reload-36"
+        (append (xav-a64-ro-sp-adrs 36 0)
+                '((sub-i 4 29 264) (str-x 3 4 0) (ldr-x 3 31 8) (ldur-b 0 3 0)
+                  (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (movz 4 0 0) (movz 5 0 0) (movz 6 0 0) (movz 7 0 0)))
+        t nil)
+      ;; Positive: the unscaled form through exact `sp` itself. The `x29` rows cannot cover this leg, so
+      ;; narrowing the reload rule to `ldr-x` alone must turn this row red.
+      (funcall mk "a64-ro-sp-ldur"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 264) (str-x 3 4 0) (movz 3 0 0)
+          (ldur-x 3 31 8) (ldur-b 0 3 0) (movz 3 0 0) (movz 4 0 0))
+        t nil)
+      ;; Narrow overwrite of the `sp` slot kills provenance: stale reuse stays rejected.
+      (funcall mk "a64-ro-sp-overwrite-narrow"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 264) (str-x 3 4 0) (movz 5 0 0) (str-b 5 31 8)
+          (ldr-x 3 31 8) (ldur-b 0 3 0))
+        nil "read-only .rodata")
+      ;; Forged code-address overwrite of the `sp` slot never gains `.rodata` provenance.
+      (funcall mk "a64-ro-sp-overwrite-code"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 264) (str-x 3 4 0) (lbl ".Lloc") (adr-lbl 5 ".Lloc")
+          (str-x 5 4 0) (ldr-x 3 31 8) (ldur-b 0 3 0))
+        nil "read-only .rodata")
+      ;; A store through an `sp`-reloaded `.rodata` address stays rejected.
+      (funcall mk "a64-ro-sp-store-through"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 264) (str-x 3 4 0) (ldr-x 3 31 8) (movz 5 0 0)
+          (str-x 5 3 0) (movz 0 0 0))
+        nil "store through static")
+      ;; An `sp` shift retires the slot: reloading the stale word stays rejected.
+      (funcall mk "a64-ro-sp-shift-stale"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 264) (str-x 3 4 0) (sub-i 31 31 16)
+          (ldr-x 3 31 24) (ldur-b 0 3 0))
+        nil "read-only .rodata")
+      ;; The register `sp` moves that `xav-a64-s-modifies-sp-p` does not name retire the table too. Each row
+      ;; reloads the very word it spilled through exact `x29` -- an `sp` reload would also be refused by the
+      ;; Tier-2 scan, which does not track register moves -- so dropping that clearing case alone lets it pass.
+      (funcall mk "a64-ro-sp-sub-ext-stale"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 240) (str-x 3 4 0) (movz 5 16 0) (sub-ext 31 31 5)
+          (ldur-x 3 29 -240) (ldur-b 0 3 0) (movz 3 0 0) (movz 4 0 0))
+        nil "read-only .rodata")
+      (funcall mk "a64-ro-sp-add-ext-stale"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 240) (str-x 3 4 0) (movz 5 16 0) (add-ext 31 31 5)
+          (ldur-x 3 29 -240) (ldur-b 0 3 0) (movz 3 0 0) (movz 4 0 0))
+        nil "read-only .rodata")
+      ;; Realignment after the spill, which the prologue itself must carry (`adr-lbl` before the frame, an
+      ;; allowed `x29` store inside it): only the table clear can reject this one, because the reload goes
+      ;; through exact `x29` and the pad guard never sees it.
+      (funcall mk-336 "a64-ro-sp-and-bm-stale"
+        '((adr-lbl 3 "xbx_dr_0") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 272)
+          (stur-x 3 29 -240) (add-i 9 31 0) (and-bm 31 9 58 57) (movz 9 0 0) (movz 3 0 0)
+          (ldur-x 3 29 -240) (ldur-b 0 3 0) (movz 3 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+        nil "read-only .rodata")
+      ;; `ldp` recovers the table base from either lane of an exact `sp` pair.
+      (funcall mk "a64-ro-sp-ldp-lo"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 264) (str-x 3 4 0) (movz 5 7 0) (str-x 5 31 16)
+          (movz 3 0 0) (ldp-off 3 6 31 1) (ldur-b 0 3 0) (movz 3 0 0) (movz 4 0 0) (movz 6 0 0))
+        t nil)
+      (funcall mk "a64-ro-sp-ldp-hi"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 256) (str-x 3 4 0) (movz 5 7 0) (str-x 5 31 8)
+          (movz 3 0 0) (ldp-off 6 3 31 1) (ldur-b 0 3 0) (movz 3 0 0) (movz 4 0 0) (movz 6 0 0))
+        t nil)
+      ;; A clobbered, code-overwritten or simply different `ldp` pair carries no `.rodata` provenance.
+      (funcall mk "a64-ro-sp-ldp-clobber"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 264) (str-x 3 4 0) (movz 5 7 0) (str-x 5 31 16)
+          (str-b 5 31 8) (movz 3 0 0) (ldp-off 3 6 31 1) (ldur-b 0 3 0))
+        nil "read-only .rodata")
+      (funcall mk "a64-ro-sp-ldp-code"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 264) (str-x 3 4 0) (movz 5 7 0) (str-x 5 31 16)
+          (lbl ".Lloc") (adr-lbl 5 ".Lloc") (str-x 5 4 0) (movz 3 0 0) (ldp-off 3 6 31 1) (ldur-b 0 3 0))
+        nil "read-only .rodata")
+      (funcall mk "a64-ro-sp-ldp-wrong-slot"
+        '((adr-lbl 3 "xbx_dr_0") (sub-i 4 29 264) (str-x 3 4 0) (lbl ".Lloc") (adr-lbl 5 ".Lloc")
+          (str-x 5 31 24) (movz 5 7 0) (str-x 5 31 32) (movz 3 0 0) (ldp-off 3 6 31 3) (ldur-b 0 3 0))
+        nil "read-only .rodata")
+      ;; Realigned `sp` names a window, not the `[x29-240]` word the spill recorded: at some pads `[sp, #80]`
+      ;; reads the code address at `[x29-208]` instead, so neither `ldr` nor `ldp` may inherit the slot.
+      (funcall mk-al "a64-ro-sp-realigned"
+        '((movz 9 0 0) (movz 5 0 0) (str-x 5 31 80) (lbl ".Lloc") (adr-lbl 5 ".Lloc")
+          (stur-x 5 29 -208) (adr-lbl 3 "xbx_dr_0") (stur-x 3 29 -240) (movz 3 0 0) (movz 5 0 0)
+          (ldr-x 3 31 80) (ldur-b 0 3 0) (movz 3 0 0))
+        nil "read-only .rodata")
+      (funcall mk-al "a64-ro-sp-ldp-realigned"
+        '((movz 9 0 0) (movz 5 0 0) (str-x 5 31 80) (str-x 5 31 88) (adr-lbl 3 "xbx_dr_0")
+          (stur-x 3 29 -240) (movz 3 0 0) (ldp-off 3 6 31 10) (ldur-b 0 3 0) (movz 3 0 0))
+        nil "read-only .rodata")
+      ;; The same slot still reloads cleanly through exact `x29`, which the pad never moves.
+      (funcall mk-al "a64-ro-fp-realigned"
+        '((movz 9 0 0) (adr-lbl 3 "xbx_dr_0") (stur-x 3 29 -240) (movz 3 0 0)
+          (ldur-x 3 29 -240) (ldur-b 0 3 0) (movz 3 0 0))
+        t nil))))
+
 ;; Label of the first AArch64 branch in `brs` that `xav-s-pure-reads-fp-p` misclassifies for the FP-reading target `f` or the FP-free
 ;; target `g`, else nil. The far forms do not appear in a dump, so only this direct check covers them.
 (def- xav-a64-fp-tail-unit ((brs list)) -> (? str)
@@ -2499,4 +2609,5 @@
         (xav-fs-run-rows (xav-s3-borrow-a64-rows) rt-ec-fp "aarch64" t)
         (xav-fs-run-rows (xav-s3-anchor-a64-ec-rows) rt-ec-fp "aarch64" t)
         (xav-fs-run-rows (xav-s3-join-a64-ec-rows) rt-ec-fp "aarch64" t)
+        (xav-fs-run-rows (xav-a64-ro-sp-rows) rt-b "aarch64" t)
         (xav-fs-test-xcall-taint rt-fp rt-ec-fp))))
