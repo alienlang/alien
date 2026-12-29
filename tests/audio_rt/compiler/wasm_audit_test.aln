@@ -23,6 +23,7 @@
 (import audio_rt.regalloc_common :as ra)
 (import audio_rt.pack_common :as pc)
 (import audio_rt.emit_wasm :as ew)
+(import audio_rt.emit_wasm_expr :as ex)
 (import audio_rt.manifest :as man)
 (import audio_rt_test_helpers :only (first-fail mini-model has any-has u32-at))
 (import audio_rt_lower_helpers :only (must-lower))
@@ -1009,6 +1010,304 @@
     (and (fx= (len plain) 2) (equal (map-get plain 0) 1) (equal (map-get plain 2) 3)
          (fx= (len init) 2) (equal (map-get init 0) 2) (equal (map-get init 2) 3))))
 
+;; ---- Wasm structured last-use table L2 (emit_wasm_expr.aln:1121-1201) ----
+;; Exact last uses plus emitted local allocation for twenty-one small bodies. A fault here gives wrong sound
+;; without an error (aliasing/clobber trap: `let x = input; let y = input; set x = 0; out y` must keep `x`
+;; and `y` in distinct locals, else `out y` reads `0`), so each body checks the pure table vector, the
+;; end-to-end `emit-stmts` allocation, AND the actual emitted bytecode local indices (decoded `local.get` /
+;; `local.set` / `local.tee` references, not just pool metadata).
+
+;; Read a last-use table vector as exact integers.
+(def- lu-vec-list ((v i64-vec) (i i64) (n i64)) -> (list i64)
+  (if (fx>= i n) nil (cons (i64-vec-ref v i) (lu-vec-list v (fx+ i 1) n))))
+
+;; Exact vector of the last-use table for `ss`.
+(def- lu-vec ((ss (list ir/Stmt))) -> (list i64)
+  (let ((v (ex/last-use-table ss))) (lu-vec-list v 0 (i64-vec-len v))))
+
+;; True when the table for `ss` is exactly `want`.
+(def- lu-is ((ss (list ir/Stmt)) (want (list i64))) -> bool (equal (lu-vec ss) want))
+
+;; Aliasing/clobber trap: `set x` must not free `y`.
+(def- lu-b1 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (xin (ir/XIn 0)))
+    (list (ir/SLet "x" f xin) (ir/SLet "y" f xin) (ir/SSet "x" (ir/XF32 0)) (ir/SOut 0 (ir/XVar "y")))))
+
+;; Condition of `if` keeps `x` live.
+(def- lu-b2 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (z (ir/XF32 0)) (o (ir/XF32 1065353216)))
+    (list (ir/SLet "x" f (ir/XIn 0))
+          (ir/SIf (ir/XFCmp (ir/FLt) f (ir/XVar "x") z) (list (ir/SOut 0 z)) (list (ir/SOut 0 o)))
+          (ir/SOut 0 z))))
+
+;; `then` branch only uses `x`.
+(def- lu-b3 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (z (ir/XF32 0)) (xin (ir/XIn 0)))
+    (list (ir/SLet "x" f xin)
+          (ir/SIf (ir/XFCmp (ir/FLt) f xin z) (list (ir/SOut 0 (ir/XVar "x"))) nil) (ir/SOut 0 z))))
+
+;; `else` branch only uses `x`.
+(def- lu-b4 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (z (ir/XF32 0)) (xin (ir/XIn 0)))
+    (list (ir/SLet "x" f xin)
+          (ir/SIf (ir/XFCmp (ir/FLt) f xin z) (list (ir/SOut 0 z)) (list (ir/SOut 0 (ir/XVar "x"))))
+          (ir/SOut 0 z))))
+
+;; Both branches use a var (`x` in `then`, `y` in `else`).
+(def- lu-b5 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (z (ir/XF32 0)) (xin (ir/XIn 0)))
+    (list (ir/SLet "x" f xin) (ir/SLet "y" f xin)
+          (ir/SIf (ir/XFCmp (ir/FLt) f xin z) (list (ir/SOut 0 (ir/XVar "x"))) (list (ir/SOut 0 (ir/XVar "y"))))
+          (ir/SOut 0 z))))
+
+;; Loop body uses `x`.
+(def- lu-b6 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (z (ir/XF32 0)))
+    (list (ir/SLet "x" f (ir/XIn 0)) (ir/SFor "k" 2 (list (ir/SOut 0 (ir/XVar "x")))) (ir/SOut 0 z))))
+
+;; Loop-exit test uses `x` and the body uses `y`.
+(def- lu-b7 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (z (ir/XF32 0)))
+    (list (ir/SLet "x" f (ir/XIn 0)) (ir/SLet "y" f (ir/XIn 0))
+          (ir/SLoopExit "k" 2 (ir/XFCmp (ir/FLt) f (ir/XVar "x") z) (list (ir/SOut 0 (ir/XVar "y"))))
+          (ir/SOut 0 z))))
+
+;; Index expression of a store uses `i`.
+(def- lu-b8 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (i (ir/TI32)))
+    (list (ir/SLet "i" i (ir/XInt i 1)) (ir/SStore f "si" (ir/IVar "i") (ir/XF32 0)))))
+
+;; Value expression of a store uses `x`.
+(def- lu-b9 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)))
+    (list (ir/SLet "x" f (ir/XIn 0)) (ir/SStore f "si" (ir/IConst 0) (ir/XVar "x")))))
+
+;; Use after the loop keeps `x` live across the entire loop.
+(def- lu-b10 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (z (ir/XF32 0)))
+    (list (ir/SLet "x" f (ir/XIn 0)) (ir/SFor "k" 2 (list (ir/SOut 0 z))) (ir/SOut 0 (ir/XVar "x")))))
+
+;; Nested `if` inside `for` uses `x`.
+(def- lu-b11 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (z (ir/XF32 0)) (xin (ir/XIn 0)))
+    (list (ir/SLet "x" f xin)
+          (ir/SFor "k" 2
+            (list (ir/SIf (ir/XFCmp (ir/FLt) f xin z) (list (ir/SOut 0 (ir/XVar "x"))) (list (ir/SOut 0 z)))))
+          (ir/SOut 0 z))))
+
+;; Chained `let`s sharing one type: `a` and `b` overlap at the final `out`, so reuse would corrupt.
+(def- lu-b12 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (xin (ir/XIn 0)))
+    (list (ir/SLet "a" f xin) (ir/SLet "b" f (ir/XFBin (ir/FAdd) f (ir/XVar "a") xin))
+          (ir/SOut 0 (ir/XFBin (ir/FAdd) f (ir/XVar "a") (ir/XVar "b"))))))
+
+;; Store index covers `IAdd` of `IMask`: both `i` and `j` are live at the store.
+(def- lu-b13 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (i (ir/TI32)))
+    (list (ir/SLet "i" i (ir/XInt i 1)) (ir/SLet "j" i (ir/XInt i 2))
+          (ir/SStore f "si" (ir/IAdd (ir/IVar "i") (ir/IMask 3 (ir/IVar "j"))) (ir/XF32 0)))))
+
+;; Unary plus ternary: `XSelect` of `XFNeg x`, both temps `f32` so reuse can collide.
+(def- lu-b14 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (z (ir/XF32 0)))
+    (list (ir/SLet "x" f (ir/XIn 0)) (ir/SLet "m" f z)
+          (ir/SOut 0 (ir/XSelect f (ir/XVar "m") (ir/XFUn (ir/FNeg) f (ir/XVar "x")) z)))))
+
+;; Region load: `XLoad` of index `i`, both temps `i32` so reuse can collide.
+(def- lu-b15 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (i (ir/TI32)))
+    (list (ir/SLet "i" i (ir/XInt i 1)) (ir/SLet "v" i (ir/XLoad i "si" (ir/IVar "i")))
+          (ir/SOut 0 (ir/XVar "v")))))
+
+;; `SSet` value temp in a loop: `t` and `x` are `i32` like the `i32` loop counter, so dropping the `SSet`
+;; value use frees `t` at its definition and the counter reuses `t` (`set x = t` reads the counter, wrong sound).
+;; `t` is read ONLY as the `SSet` RHS inside the loop, while `x` (written there) is read after the loop.
+(def- lu-b16 () -> (list ir/Stmt)
+  (let ((i (ir/TI32)))
+    (list (ir/SLet "t" i (ir/XInt i 1)) (ir/SLet "x" i (ir/XInt i 0))
+          (ir/SFor "k" 2 (list (ir/SSet "x" (ir/XVar "t"))))
+          (ir/SOut 0 (ir/XVar "x")))))
+
+;; Loop-carried accumulator reused across iterations: `acc` is read and written by the `SSet` RHS on every
+;; pass while `tmp` feeds each update, and `acc` is read after the loop. `dead` (`i32`) dies at the store
+;; before the loop and the `i32` loop counter reuses its local so `pool-next` stays bounded (an emitter
+;; that never frees allocates a fresh counter and fails). Truncating either lifetime reuses mid-loop.
+(def- lu-b17 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (i (ir/TI32)) (z (ir/XF32 0)) (xin (ir/XIn 0)))
+    (list (ir/SLet "dead" i (ir/XInt i 1)) (ir/SLet "acc" f z) (ir/SLet "tmp" f xin)
+          (ir/SStore f "si" (ir/IVar "dead") (ir/XF32 0))
+          (ir/SFor "k" 2 (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) f (ir/XVar "acc") (ir/XVar "tmp")))))
+          (ir/SOut 0 (ir/XVar "acc")))))
+
+;; `let` inside a loop: `for k 2 { let a = in; let b = 0; out a + b }` -- inner lets need the inner frame.
+(def- lu-b18 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (z (ir/XF32 0)) (xin (ir/XIn 0)))
+    (list (ir/SFor "k" 2 (list (ir/SLet "a" f xin) (ir/SLet "b" f z)
+                               (ir/SOut 0 (ir/XFBin (ir/FAdd) f (ir/XVar "a") (ir/XVar "b"))))))))
+
+;; Third operand of ternary (`select`): `let a = in; let b = 0; out select(0, b, a)`.
+(def- lu-b19 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (i (ir/TI32)) (z (ir/XF32 0)) (xin (ir/XIn 0)))
+    (list (ir/SLet "a" f xin) (ir/SLet "b" f z)
+          (ir/SOut 0 (ir/XSelect f (ir/XInt i 0) (ir/XVar "b") (ir/XVar "a"))))))
+
+;; Shadowing: `let a = in; let a = a + 0; let b = 0; out a + b` -- RHS reads the first `a`.
+(def- lu-b20 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (z (ir/XF32 0)) (xin (ir/XIn 0)))
+    (list (ir/SLet "a" f xin) (ir/SLet "a" f (ir/XFBin (ir/FAdd) f (ir/XVar "a") z))
+          (ir/SLet "b" f z)
+          (ir/SOut 0 (ir/XFBin (ir/FAdd) f (ir/XVar "a") (ir/XVar "b"))))))
+
+;; Non-overlapping sequential reuse chain `a -> b -> c`: one type, each dies before the next begins.
+(def- lu-b21 () -> (list ir/Stmt)
+  (let ((f (ir/TF32)) (xin (ir/XIn 0)))
+    (list (ir/SLet "a" f xin) (ir/SOut 0 (ir/XVar "a"))
+          (ir/SLet "b" f xin) (ir/SOut 0 (ir/XVar "b"))
+          (ir/SLet "c" f xin) (ir/SOut 0 (ir/XVar "c")))))
+
+;; Exact last-use vectors for all 21 bodies (covered `SLet`/`SSet`/`SStore`/`SOut`/`SIf`/`SFor`/`SLoopExit` plus `XVar`/`XF32`/`XF64`/`XIn`/`XInt`/`XFBin`/`XFUn`/`XFCmp`/`XSelect`/`XLoad` and `IVar`/`IAdd`/`IMask`/`IConst`; untried in these bodies are `SDelayWrite`, `IMulc`, `IClamp`, `XIdx`, `XBlockIn`, `XIUn`, `XCvt`, `XSplat`, `XExtract`, `XHadd`, `XDelayRead`, `XIBin`, `XICmp`, `XGuard`, `XInsert`, `XFma`).
+(def- test-wasm-last-use-exact () -> bool
+  (bool-cases lu-is
+    ((lu-b1) (list 5 5 2 5 3 3)) ((lu-b2) (list 3 4 1 0 2)) ((lu-b3) (list 3 4 1 0 2))
+    ((lu-b4) (list 3 4 1 0 2)) ((lu-b5) (list 5 6 2 6 2 0 3)) ((lu-b6) (list 3 4 1 0 2))
+    ((lu-b7) (list 5 6 2 6 2 0 3)) ((lu-b8) (list 3 3 1 1)) ((lu-b9) (list 3 3 1 1))
+    ((lu-b10) (list 3 4 2 0 2)) ((lu-b11) (list 3 5 1 0 0 2)) ((lu-b12) (list 5 5 2 5 2 2))
+    ((lu-b13) (list 5 5 2 5 2 2)) ((lu-b14) (list 5 5 2 5 2 2)) ((lu-b15) (list 5 5 1 5 2 2))
+    ((lu-b16) (list 5 6 2 6 3 0 3)) ((lu-b17) (list 7 8 3 8 5 8 4 0 5))
+    ((lu-b18) (list 5 5 2 5 2 2 0)) ((lu-b19) (list 5 5 2 5 2 2)) ((lu-b20) (list 7 7 1 7 3 7 3 3))
+    ((lu-b21) (list 7 7 1 7 3 7 5 5))))
+
+;; Fresh pool with one f32 input local and one f32 output local for `XIn 0` / `SOut 0` bodies.
+(def- lu-fresh-pool () -> ex/Pool
+  (let* ((pl0 (ex/pool-new 2))
+         (a1 (ex/pool-alloc pl0 (we/WT-F32))) (in0 (car a1)) (pl1 (cdr a1))
+         (a2 (ex/pool-alloc pl1 (we/WT-F32))) (out0 (car a2)) (pl2 (cdr a2)))
+    (ex/make-pool (ex/pool-next pl2) (ex/pool-types pl2) (ex/pool-scr pl2) nil (list in0) (list out0) (map) nil 0)))
+
+;; Emit `ss` with the `div-simd` program layout (has `si`/`st` regions for store tests).
+(def- lu-emit ((ss (list ir/Stmt))) -> (pair str ex/Pool)
+  (let ((p (div-simd-program))) (ex/emit-stmts p (wl/wasm-layout-of p) (lu-fresh-pool) ss)))
+
+;; True when `ss` emits bytes with `want-next` fresh locals and `a`/`b` in distinct locals.
+(def- lu-distinct ((ss (list ir/Stmt)) (a str) (b str) (want-next i64)) -> bool
+  (let* ((r (lu-emit ss)) (pl (cdr r)) (la (ex/pool-lookup pl a)) (lb (ex/pool-lookup pl b)))
+    (and (fx> (len (car r)) 0) (fx= (ex/pool-next pl) want-next) (fx>= la 0) (fx>= lb 0) (not (fx= la lb)))))
+
+;; True when `ss` emits bytes binding `a` with `want-next` fresh locals.
+(def- lu-single ((ss (list ir/Stmt)) (a str) (want-next i64)) -> bool
+  (let* ((r (lu-emit ss)) (pl (cdr r)) (la (ex/pool-lookup pl a)))
+    (and (fx> (len (car r)) 0) (fx= (ex/pool-next pl) want-next) (fx>= la 0))))
+
+;; True when `ss` emits bytes with `want-next` fresh locals (inner `let`s have no outer lookup).
+(def- lu-next-is ((ss (list ir/Stmt)) (want-next i64)) -> bool
+  (let ((r (lu-emit ss)))
+    (and (fx> (len (car r)) 0) (fx= (ex/pool-next (cdr r)) want-next))))
+
+;; True when sequential temporaries `a`/`b`/`c` reuse one local (`pool-next` bounded).
+(def- lu-reuse3 ((ss (list ir/Stmt)) (a str) (b str) (c str) (want-next i64)) -> bool
+  (let* ((r (lu-emit ss)) (pl (cdr r))
+         (la (ex/pool-lookup pl a)) (lb (ex/pool-lookup pl b)) (lc (ex/pool-lookup pl c)))
+    (and (fx> (len (car r)) 0) (fx= (ex/pool-next pl) want-next) (fx>= la 0) (fx>= lb 0) (fx>= lc 0)
+         (fx= la lb) (fx= lb lc))))
+
+;; End-to-end emitted allocation for all 21 bodies: overlapping pairs stay distinct (else wrong sound),
+;; loop bodies keep their own counter local, and every body emits bytes.
+(def- test-wasm-last-use-alloc () -> bool
+  (and (lu-distinct (lu-b1) "x" "y" 24) (lu-single (lu-b2) "x" 23) (lu-single (lu-b3) "x" 23)
+       (lu-single (lu-b4) "x" 23) (lu-distinct (lu-b5) "x" "y" 24) (lu-single (lu-b6) "x" 24)
+       (lu-distinct (lu-b7) "x" "y" 25) (lu-single (lu-b8) "i" 23) (lu-single (lu-b9) "x" 23)
+       (lu-single (lu-b10) "x" 24) (lu-single (lu-b11) "x" 24) (lu-distinct (lu-b12) "a" "b" 24)
+       (lu-distinct (lu-b13) "i" "j" 24) (lu-distinct (lu-b14) "x" "m" 24)
+       (lu-distinct (lu-b15) "i" "v" 24) (lu-distinct (lu-b16) "t" "x" 25)
+       (lu-distinct (lu-b17) "acc" "tmp" 25) (lu-next-is (lu-b18) 25)
+       (lu-distinct (lu-b19) "a" "b" 24) (lu-distinct (lu-b20) "a" "b" 24)
+       (lu-reuse3 (lu-b21) "a" "b" "c" 23)))
+
+;; True when emitted bytes `bs` contain a `local.get/set/tee idx` (opcodes 32/33/34) with single-byte `idx`.
+;; All test locals are below 32, so their LEB128 index is one byte; larger module indices are out of scope here.
+(def- lu-bytes-ref? ((bs str) (idx i64) (i i64)) -> bool
+  (if (fx>= i (fx- (len bs) 1)) nil
+    (let ((b (byte bs i)))
+      (if (and (or (fx= b 32) (fx= b 33) (fx= b 34)) (fx= (byte bs (fx+ i 1)) idx)) t
+        (lu-bytes-ref? bs idx (fx+ i 1))))))
+
+;; True when `ss` emits bytes referencing BOTH locals `a` and `b` (actual bytecode, not pool metadata).
+;; Reusing one live local for both leaves a single index in the bytes, failing this check.
+(def- lu-bc-distinct ((ss (list ir/Stmt)) (a str) (b str)) -> bool
+  (let* ((r (lu-emit ss)) (bs (car r)) (pl (cdr r))
+         (la (ex/pool-lookup pl a)) (lb (ex/pool-lookup pl b)))
+    (and (fx> (len bs) 0) (fx>= la 0) (fx>= lb 0) (not (fx= la lb))
+         (lu-bytes-ref? bs la 0) (lu-bytes-ref? bs lb 0))))
+
+;; True when `ss` emits bytes binding `a` (actual bytecode reference present).
+(def- lu-bc-single ((ss (list ir/Stmt)) (a str)) -> bool
+  (let* ((r (lu-emit ss)) (bs (car r)) (pl (cdr r)) (la (ex/pool-lookup pl a)))
+    (and (fx> (len bs) 0) (fx>= la 0) (lu-bytes-ref? bs la 0))))
+
+;; True when loop `ss` emits bytes referencing `a`, `b`, AND a third distinct loop-counter local
+;; (the fresh index just below `pool-next`). Early reuse of `a`/`b` for the counter drops that index.
+(def- lu-bc-loop ((ss (list ir/Stmt)) (a str) (b str)) -> bool
+  (let* ((r (lu-emit ss)) (bs (car r)) (pl (cdr r))
+         (la (ex/pool-lookup pl a)) (lb (ex/pool-lookup pl b)) (lc (fx- (ex/pool-next pl) 1)))
+    (and (fx> (len bs) 0) (fx>= la 0) (fx>= lb 0) (not (fx= la lb))
+         (not (fx= lc la)) (not (fx= lc lb))
+         (lu-bytes-ref? bs la 0) (lu-bytes-ref? bs lb 0) (lu-bytes-ref? bs lc 0))))
+
+;; True when loop `ss` emits bytes referencing `a` AND a second distinct loop-counter local.
+(def- lu-bc-loop-single ((ss (list ir/Stmt)) (a str)) -> bool
+  (let* ((r (lu-emit ss)) (bs (car r)) (pl (cdr r))
+         (la (ex/pool-lookup pl a)) (lc (fx- (ex/pool-next pl) 1)))
+    (and (fx> (len bs) 0) (fx>= la 0) (not (fx= lc la))
+         (lu-bytes-ref? bs la 0) (lu-bytes-ref? bs lc 0))))
+
+;; Ordered `local.get/set/tee` stream of `bs` as `op*100+idx` (op 32/33/34, idx<100).
+;; Simplified reader treats any 32/33/34 as local ops; no constant in these streams hits those bytes.
+(def- lu-local-seq ((bs str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc)
+    (let ((b (byte bs i)))
+      (if (and (or (fx= b 32) (fx= b 33) (fx= b 34)) (fx< (fx+ i 1) n))
+        (lu-local-seq bs (fx+ i 2) n (cons (fx+ (fx* b 100) (byte bs (fx+ i 1))) acc))
+        (lu-local-seq bs (fx+ i 1) n acc)))))
+
+;; Ordered local stream of emitting `ss`.
+(def- lu-seq-of ((ss (list ir/Stmt))) -> (list i64)
+  (let ((r (lu-emit ss))) (lu-local-seq (car r) 0 (len (car r)) nil)))
+
+;; True when emitting `ss` yields exactly the ordered local stream `want` (instruction-site check).
+(def- lu-seq-is ((ss (list ir/Stmt)) (want (list i64))) -> bool (equal (lu-seq-of ss) want))
+
+;; Loop body where the `i32` counter reuses dead `dead`: three distinct locals, `dead` is the counter.
+(def- lu-bc-loop-reuse ((ss (list ir/Stmt)) (dead str) (a str) (b str)) -> bool
+  (let* ((r (lu-emit ss)) (bs (car r)) (pl (cdr r))
+         (ld (ex/pool-lookup pl dead)) (la (ex/pool-lookup pl a)) (lb (ex/pool-lookup pl b)))
+    (and (fx> (len bs) 0) (fx>= ld 0) (fx>= la 0) (fx>= lb 0)
+         (not (fx= la lb)) (not (fx= ld la)) (not (fx= ld lb))
+         (lu-bytes-ref? bs ld 0) (lu-bytes-ref? bs la 0) (lu-bytes-ref? bs lb 0))))
+
+;; Decoded local-index bytecode for all 21 bodies: overlapping pairs use two distinct emitted indices
+;; (a still-live reuse collapses to one and fails), loops keep a distinct counter (except `b17`, whose
+;; `i32` counter reuses dead `dead`). Ordered streams pin `b1`, `b16`, `b17`, `b18`, `b19`, `b20`, `b21`;
+;; other bodies use presence checks.
+(def- test-wasm-last-use-bytecode () -> bool
+  (and (lu-bc-distinct (lu-b1) "x" "y") (lu-bc-single (lu-b2) "x") (lu-bc-single (lu-b3) "x")
+       (lu-bc-single (lu-b4) "x") (lu-bc-distinct (lu-b5) "x" "y") (lu-bc-loop-single (lu-b6) "x")
+       (lu-bc-loop (lu-b7) "x" "y") (lu-bc-single (lu-b8) "i") (lu-bc-single (lu-b9) "x")
+       (lu-bc-loop-single (lu-b10) "x") (lu-bc-loop-single (lu-b11) "x") (lu-bc-distinct (lu-b12) "a" "b")
+       (lu-bc-distinct (lu-b13) "i" "j") (lu-bc-distinct (lu-b14) "x" "m")
+       (lu-bc-distinct (lu-b15) "i" "v") (lu-bc-loop (lu-b16) "t" "x")
+       (lu-bc-loop-reuse (lu-b17) "dead" "acc" "tmp")
+       (lu-seq-is (lu-b16) (list 3322 3323 3324 3224 3222 3323 3224 3324 3223 3321))
+       (lu-seq-is (lu-b17) (list 3322 3323 3220 3324 3222 3322 3222 3223 3224 3323 3222 3322 3223 3321))
+       (lu-seq-is (lu-b18) (list 3322 3222 3220 3323 3324 3223 3224 3321 3222 3322))
+       (lu-bc-distinct (lu-b19) "a" "b") (lu-seq-is (lu-b19) (list 3220 3322 3323 3223 3222 3321))
+       (lu-bc-distinct (lu-b20) "a" "b") (lu-seq-is (lu-b20) (list 3220 3322 3222 3323 3322 3223 3222 3321))
+       (lu-seq-is (lu-b21) (list 3220 3322 3222 3321 3220 3322 3222 3321 3220 3322 3222 3321))
+       (lu-seq-is (lu-b1) (list 3220 3322 3220 3323 3322 3223 3321))))
+
+;; Exact tables plus emitted allocation plus decoded local-index bytecode for all 21 last-use bodies.
+(def- test-wasm-last-use () -> bool
+  (and (test-wasm-last-use-exact) (test-wasm-last-use-alloc) (test-wasm-last-use-bytecode)))
+
 ;; `wml` with the parameter records at `pm`, the bank map at `l2p`, the bank records at `bm` and a mailbox of `mb-bytes`.
 (def- with-areas ((wml wl/WasmMemLayout) (pm i64) (l2p i64) (bm i64) (mb-bytes i64)) -> wl/WasmMemLayout
   (wl/make-wasmmemlayout (wl/wasmmemlayout-const-base wml) (wl/wasmmemlayout-const-bytes wml) (wl/wasmmemlayout-aux-end wml)
@@ -1330,5 +1629,6 @@
         (test-remu-guards rp rp-u)
         (test-flow-write-slices rp wml)
         (test-recurrence-facts)
-        (test-shadow-last-use))
+        (test-shadow-last-use)
+        (test-wasm-last-use))
       1)))

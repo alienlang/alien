@@ -13,7 +13,7 @@
     ir-ty-to-wt proven-align
     emit-clamp-i32! emit-iexpr! emit-expr! emit-stmts emit-hoist-stmts emit-hoist-stmts-with-env
     emit-inlined-body-with-env emit-inlined-body-with-env-nn emit-inlined-body-with-env-dcur
-    emit-inlined-body-with-env-dcur-safe emit-inlined-step)
+    emit-inlined-body-with-env-dcur-safe emit-inlined-step last-use-table)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.internal_helpers :as ih)
@@ -1168,6 +1168,14 @@
       (_ v)))
 
   ;; Fill the table for `ss` in one pass over all nested lists. `env` maps each `SLet` name in scope to its record.
+  ;; Coverage (all 8 `ir/Stmt` forms, no wildcard): `SLet` (binds a record), `SSet` (records BOTH the value
+  ;; expression vars AND the target name at this statement, so a temp used only as an `SSet` RHS stays live),
+  ;; `SStore` (index plus value), `SOut`/`SDelayWrite` (value), `SIf` (condition plus both branches),
+  ;; `SFor`/`SLoopExit` (loop-exit test plus body). A body use of an outer `SLet` resolves through the
+  ;; enclosing list slot, so its last use is the whole loop statement in the outer list (loop-carried lifetimes
+  ;; span every iteration, never truncated to one pass). `live-ix!` covers all 6 `ir/IExpr` forms (`IConst`
+  ;; via wildcard, var-free) and `live-expr!` covers every `ir/Expr` form with subterms (leaf `XF32`/`XF64`/
+  ;; `XInt`/`XIn` constants via wildcard, var-free).
   (def- live-stmts! ((v !i64-vec) (ss (list ir/Stmt)) (idx i64) (fr i64) (env (map str i64))) -> !i64-vec
     (if (null ss) v
       (let (((v0 !i64-vec) (i64-vec-set v fr idx)) (tail (cdr ss)) (nxt (fx+ idx 1)) (in (fx- fr 1)))
@@ -1188,7 +1196,7 @@
              (live-stmts! (live-stmts! (live-expr! v0 env1 test) body 0 in env1) tail nxt fr env)))))))
 
   ;; Build the last-use table for `ss` and every list nested in it.
-  (def- last-use-table ((ss (list ir/Stmt))) -> i64-vec
+  (def last-use-table ((ss (list ir/Stmt))) -> i64-vec
     (let ((n (live-slots ss 2)))
       (live-stmts! (i64-vec-set (i64-vec-make n 0) 0 1) ss 0 (fx- n 1) (map))))
 
