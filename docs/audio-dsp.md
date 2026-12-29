@@ -491,8 +491,12 @@ before (roughly 28% slower). These timings are development measurements.
 
   Replace the target and drop `--minos` for Linux. Add the generated header's directory to the C include path,
   and link the object with the shell and the shim object, which needs `--emit-leaf-sigs`. The object has no data
-  and no BSS. Its callback leaves allocate nothing, and the shell makes three leaf calls per callback plus one
-  for each kernel call (about 35%, 21 to 137 ns more per callback with a kernel that does nothing).
+  and no BSS. Its callback leaves allocate nothing. The shell makes three leaf calls per callback, one more
+  before each kernel call and a last one that ends the loop. With a kernel that does nothing, a callback of 64
+  to 512 frames takes between 7 ns less and 3 ns more (-1.7% to +4.1%) than in the earlier C shell on x86-64.
+  It took 9 to 33 ns more (+6.5% to +18.7%) while its usual path called small private leaves, which the
+  compiler doesn't inline here. The shell and leaf have 6,797 bytes of code with GCC, down from 6,861, and
+  6,638 with Clang, down from 6,670.
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation. [`adsp_aaudio_duplex_leaf_s.als`](../ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als) owns admission, the callback-private capture FIFO, and bus assembly. C keeps the SDK and kernel calls, gate entry and exit, and the far-end and send FIFOs, whose other end is on another thread.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and
