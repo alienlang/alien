@@ -62,15 +62,15 @@
   ;; Accepted SHA-256 digests of that whole job, comments included. Its other steps decide which suites and tools the runner
   ;; finds, so they are pinned too. The pre-push gate judges a commit with the pins of `origin/main`: land a new pin first.
   (def- mt-job-pins () -> (list str)
-    (list "e07f819c8909244cdc0951de07c376d73e38a132eebc9b120cd46f5318706c94" "e803c8eab709685d83001c37931b7b39f5254e32d8e4b82d65a1c080c9d1d8d5"))
+    (list "e803c8eab709685d83001c37931b7b39f5254e32d8e4b82d65a1c080c9d1d8d5"))
 
   ;; Jobs that install their packages beside their checkout and have no pin of their whole text, each with the accepted SHA-256
   ;; digests of its start: every line down to the end of its step `Install host tools`, comments included. That step waits for the
   ;; install, and what stands above it decides what it reads and which programs it runs. The steps below it may change freely.
   ;; Land a new digest first, as for `mt-job-pins`.
   (def- start-pins () -> (list (list str))
-    (list (list "core-and-mt" "0f687ca384955a5e4e3d462f5d1b1e72dfccf8f3c36442db76727e6ce7f0c2f2" "8454be8055b9a13e02540bcaee366fa2d040873a230ba6033ee466b43bf5d1ff")
-          (list "linux-perf-guard-opt-hot" "5ebdeef1cc26abacf0ac687c26026d038fcfc8c40466e9e5ffb0cee24c7eba4b" "c8f023e826e72dc737d49283107ed5fa2bef77cb689a3316a3d96373fb014c17")))
+    (list (list "core-and-mt" "8454be8055b9a13e02540bcaee366fa2d040873a230ba6033ee466b43bf5d1ff")
+          (list "linux-perf-guard-opt-hot" "c8f023e826e72dc737d49283107ed5fa2bef77cb689a3316a3d96373fb014c17")))
 
   ;; True for a blank line or a comment.
   (def- idle-line-p ((ln str)) -> bool (let ((tr (s/trim ln))) (or (fx= (len tr) 0) (fx= (at tr 0) 35))))
