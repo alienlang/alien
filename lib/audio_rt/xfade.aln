@@ -11,37 +11,28 @@
   (import audio_rt.ir :as ir)
   (import audio_rt.f32_exact :as fe)
 
-  ;; True when expression `e` loads region `rn`.
-  (def- expr-uses-reg ((e ir/Expr) (rn str)) -> bool
-    (match e ((ir/XLoad _ r _) (equal r rn)) (_ (ir/any-sub-p x e (expr-uses-reg x rn)))))
+  ;; True when expression `e` loads region `rn`, or with `dl` reads delay line `rn` (any line when `rn` is nil).
+  (def- expr-uses-reg ((e ir/Expr) (rn (? str)) (dl bool)) -> bool
+    (match e
+      ((ir/XLoad _ r _) (equal r rn))
+      ((ir/XDelayRead ln d) (or (and dl (or (null rn) (equal ln rn))) (expr-uses-reg d rn dl)))
+      (_ (ir/any-sub-p x e (expr-uses-reg x rn dl)))))
 
-  ;; True when statement list `ss` loads or stores region `rn`.
-  (def- stmts-uses-reg ((ss (list ir/Stmt)) (rn str)) -> bool
+  ;; True when statement list `ss` loads or stores region `rn`, or with `dl` reads or writes delay line `rn` (any line when `rn` is nil).
+  (def- stmts-uses-reg ((ss (list ir/Stmt)) (rn (? str)) (dl bool)) -> bool
     (if (null ss)
       nil
       (or (match (car ss)
-            ((ir/SStore _ r _ v) (or (equal r rn) (expr-uses-reg v rn)))
-            (_ (let ((acc nil)) (ir/fold-stmt (car ss) acc e (expr-uses-reg e rn) b (or acc (stmts-uses-reg b rn))))))
-          (stmts-uses-reg (cdr ss) rn))))
+            ((ir/SStore _ r _ v) (or (equal r rn) (expr-uses-reg v rn dl)))
+            ((ir/SDelayWrite ln v) (or (and dl (or (null rn) (equal ln rn))) (expr-uses-reg v rn dl)))
+            (_ (let ((acc nil)) (ir/fold-stmt (car ss) acc e (expr-uses-reg e rn dl) b (or acc (stmts-uses-reg b rn dl))))))
+          (stmts-uses-reg (cdr ss) rn dl))))
 
   ;; True when step `st` loads or stores region `rn`.
-  (def step-uses-region ((st ir/Step) (rn str)) -> bool (stmts-uses-reg (ir/step-body st) rn))
-
-  ;; True when expression `e` references a delay primitive.
-  (def- expr-uses-delay ((e ir/Expr)) -> bool
-    (match e ((ir/XDelayRead _ _) t) (_ (ir/any-sub-p x e (expr-uses-delay x)))))
-
-  ;; True when statement list `ss` references any delay primitive.
-  (def- stmts-uses-delay ((ss (list ir/Stmt))) -> bool
-    (if (null ss)
-      nil
-      (or (match (car ss)
-            ((ir/SDelayWrite _ _) t)
-            (_ (let ((acc nil)) (ir/fold-stmt (car ss) acc e (expr-uses-delay e) b (or acc (stmts-uses-delay b))))))
-          (stmts-uses-delay (cdr ss)))))
+  (def step-uses-region ((st ir/Step) (rn str)) -> bool (stmts-uses-reg (ir/step-body st) rn nil))
 
   ;; True when step `st` uses any delay primitive.
-  (def step-uses-delay ((st ir/Step)) -> bool (stmts-uses-delay (ir/step-body st)))
+  (def step-uses-delay ((st ir/Step)) -> bool (stmts-uses-reg (ir/step-body st) nil t))
 
   ;; Collect step indices in `sts` whose body references `rn`.
   (def- scan-bank-steps ((sts (list ir/Step)) (rn str) (si i64) (acc (list i64))) -> (list i64)
@@ -84,7 +75,7 @@
   ;; True when any step in `sts` (other than index `skip-si`; pass -1 to check all steps) references `rn`.
   (def any-other-step-uses-region ((sts (list ir/Step)) (rn str) (skip-si i64) (si i64)) -> bool
     (if (null sts) nil
-      (or (and (not (fx= si skip-si)) (not (null (member rn (stmts-regs (ir/step-body (car sts)) nil)))))
+      (or (and (not (fx= si skip-si)) (stmts-uses-reg (ir/step-body (car sts)) rn t))
           (any-other-step-uses-region (cdr sts) rn skip-si (fx+ si 1)))))
 
   ;; Substitute region name `r` mapping `act-bk -> tgt-bk` and `act-st -> tgt-st`.

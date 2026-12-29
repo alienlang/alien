@@ -59,37 +59,40 @@
   (def- str-list->set ((xs (list str)) (acc (map str bool))) -> (map str bool)
     (if (null xs) acc (str-list->set (cdr xs) (map-put acc (car xs) t))))
 
+  ;; True when `nm` is lexically shadowed; a nil set shadows nothing.
+  (def- shadowed-p ((shadow (? (map str bool))) (nm str)) -> bool (and (not (null shadow)) (map-has shadow nm)))
+
   ;; Record all variable names referenced by `IExpr` into `acc` at statement index `idx`, skipping lexically shadowed names in O(1).
-  (def- iexpr-uses ((ix ir/IExpr) (idx i64) (shadow (map str bool)) (acc (map str i64))) -> (map str i64)
+  (def- iexpr-uses ((ix ir/IExpr) (idx i64) (shadow (? (map str bool))) (acc (map str i64))) -> (map str i64)
     (match ix
-      ((ir/IVar nm) (if (map-has shadow nm) acc (record-use acc nm idx)))
+      ((ir/IVar nm) (if (shadowed-p shadow nm) acc (record-use acc nm idx)))
       ((ir/IAdd a b) (iexpr-uses b idx shadow (iexpr-uses a idx shadow acc)))
       ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (iexpr-uses a idx shadow acc))
       (_ acc)))
 
   ;; Record all variable names referenced by `Expr` into `acc` at statement index `idx`, skipping lexically shadowed names in O(1).
-  (def- expr-uses ((e ir/Expr) (idx i64) (shadow (map str bool)) (acc (map str i64))) -> (map str i64)
+  (def- expr-uses ((e ir/Expr) (idx i64) (shadow (? (map str bool))) (acc (map str i64))) -> (map str i64)
     (match e
-      ((ir/XVar nm) (if (map-has shadow nm) acc (record-use acc nm idx)))
+      ((ir/XVar nm) (if (shadowed-p shadow nm) acc (record-use acc nm idx)))
       ((or (ir/XIdx ix) (ir/XLoad _ _ ix) (ir/XBlockIn _ ix)) (iexpr-uses ix idx shadow acc))
       (_ (ir/fold-sub (x acc) e (expr-uses x idx shadow acc)))))
 
   ;; Internal O(1)-shadow worker for `nested-uses`.
-  (def- nested-uses-map ((ss (list ir/Stmt)) (idx i64) (shadow (map str bool)) (acc (map str i64))) -> (map str i64)
+  (def- nested-uses-map ((ss (list ir/Stmt)) (idx i64) (shadow (? (map str bool))) (acc (map str i64))) -> (map str i64)
     (if (null ss) acc
       (match (car ss)
-        ((ir/SLet nm _ e) (nested-uses-map (cdr ss) idx (map-put shadow nm t) (expr-uses e idx shadow acc)))
+        ((ir/SLet nm _ e) (nested-uses-map (cdr ss) idx (map-put (or shadow (map)) nm t) (expr-uses e idx shadow acc)))
         (s (nested-uses-map (cdr ss) idx shadow (stmt-uses s idx shadow acc))))))
 
   ;; Record the variables a statement other than a declaration references, nested bodies included.
-  (def- stmt-uses ((s ir/Stmt) (idx i64) (shadow (map str bool)) (acc (map str i64))) -> (map str i64)
+  (def- stmt-uses ((s ir/Stmt) (idx i64) (shadow (? (map str bool))) (acc (map str i64))) -> (map str i64)
     (match s
       ((ir/SSet nm e)
-       (let ((a1 (expr-uses e idx shadow acc))) (if (map-has shadow nm) a1 (record-use a1 nm idx))))
+       (let ((a1 (expr-uses e idx shadow acc))) (if (shadowed-p shadow nm) a1 (record-use a1 nm idx))))
       ((ir/SStore _ _ ix v) (expr-uses v idx shadow (iexpr-uses ix idx shadow acc)))
-      ((ir/SFor vn _ body) (nested-uses-map body idx (map-put shadow vn t) acc))
+      ((ir/SFor vn _ body) (nested-uses-map body idx (map-put (or shadow (map)) vn t) acc))
       ((ir/SLoopExit vn _ test body)
-       (let ((sh1 (map-put shadow vn t))) (nested-uses-map body idx sh1 (expr-uses test idx sh1 acc))))
+       (let ((sh1 (map-put (or shadow (map)) vn t))) (nested-uses-map body idx sh1 (expr-uses test idx sh1 acc))))
       (_ (ir/fold-stmt s acc e (expr-uses e idx shadow acc) b (nested-uses-map b idx shadow acc)))))
 
   ;; Record all variable references inside nested statement list `ss` attributed to outer statement index `idx`.
@@ -97,13 +100,13 @@
     (nested-uses-map ss idx (str-list->set shadow (map)) acc))
 
   ;; Backward liveness scan mapping every `SLet` statement index to its rightmost use index.
-  (def- scan-back ((rev-ss (list ir/Stmt)) (idx i64) (live (map str i64)) (defs (map i64 i64))) -> (map i64 i64)
+  (def- scan-back ((rev-ss (list ir/Stmt)) (idx i64) (live (map str i64)) (defs (!map i64 i64))) -> (map i64 i64)
     (if (null rev-ss) defs
       (match (car rev-ss)
         ((ir/SLet nm _ e)
-         (scan-back (cdr rev-ss) (fx- idx 1) (expr-uses e idx (map) (map-del live nm))
-                    (map-put defs idx (rmax (or (map-get live nm) idx) idx))))
-        (s (scan-back (cdr rev-ss) (fx- idx 1) (stmt-uses s idx (map) live) defs)))))
+         (scan-back (cdr rev-ss) (fx- idx 1) (expr-uses e idx nil (map-del live nm))
+                    (map-put defs idx (or (map-get live nm) idx))))
+        (s (scan-back (cdr rev-ss) (fx- idx 1) (stmt-uses s idx nil live) defs)))))
 
   ;; Compute map `stmt-index -> last-use-stmt-index` for every `SLet` in `ss`.
   (def compute-last-use ((ss (list ir/Stmt))) -> (map i64 i64)
@@ -112,7 +115,7 @@
   ;; Compute last-use map for hoisted statement list `hs` whose outputs are consumed by `body-ss`.
   (def compute-last-use-ext ((hs (list ir/Stmt)) (body-ss (list ir/Stmt))) -> (map i64 i64)
     (let* ((n (len hs))
-           (live-out (nested-uses-map body-ss n (map) (map))))
+           (live-out (nested-uses-map body-ss n nil (map))))
       (scan-back (reverse hs) (fx- n 1) live-out (map))))
 
   ;; Per-block precomputed liveness (`lu`), free variables (`fv`), peak register usage (`pk-v`, `pk-g`),
@@ -162,85 +165,46 @@
       ((or (ir/XIdx ix) (ir/XLoad _ _ ix) (ir/XBlockIn _ ix)) (iexpr-fvs ix acc))
       (_ (ir/fold-sub (x acc) e (expr-fvs x acc)))))
 
-  ;; Count `SLet` definitions per variable name in top-level statements `ss` (`O(|ss|)`).
-  (def- count-slets ((ss (list ir/Stmt)) (cnt (map str i64)) (pend (map str bool)))
-      -> (pair (map str i64) (map str bool))
-    (if (null ss) (cons cnt pend)
-      (match (car ss)
-        ((ir/SLet nm _ _)
-         (count-slets (cdr ss) (map-put cnt nm (fx+ (or (map-get cnt nm) 0) 1)) (map-put pend nm t)))
-        (_ (count-slets (cdr ss) cnt pend)))))
+  ;; Add the names `ss` declares at its top level to `acc`.
+  (def- let-names ((ss (list ir/Stmt)) (acc (!map str bool))) -> (!map str bool)
+    (if (null ss) acc (let-names (cdr ss) (match (car ss) ((ir/SLet nm _ _) (map-put acc nm t)) (_ acc)))))
 
-  ;; Intersect `small` against `other` via unordered `map-fold`, recording `idx` into `live` and dropping hits from `pend`.
-  (def- intersect-fvs-fold ((small (map str bool)) (other (map str bool)) (idx i64)
-                            (live (map str i64)) (pend (map str bool)))
-      -> (pair (map str i64) (map str bool))
-    (map-fold
-      (lambda ((lp (pair (map str i64) (map str bool))) (k str) (_ bool)) -> (pair (map str i64) (map str bool))
-        (if (map-has other k)
-          (cons (record-use (car lp) k idx) (map-del (cdr lp) k))
-          lp))
-      (cons live pend) small))
+  ;; Record a use at `idx` of every name in both `a` and `b`, folding over the smaller one (zero sorts).
+  (def- common-uses ((a (map str bool)) (b (map str bool)) (idx i64) (live (map str i64))) -> (map str i64)
+    (if (fx< (len b) (len a)) (common-uses b a idx live)
+      (map-fold (lambda ((acc (map str i64)) (k str) (_ bool)) -> (map str i64) (if (map-has b k) (record-use acc k idx) acc)) live a)))
 
-  ;; Attribute free-variable set `cfv` to `idx` for still-pending `SLet`s in O(min(|pend|, |cfv|)) (zero sorts).
-  (def- attribute-fvs ((cfv (map str bool)) (idx i64) (live (map str i64)) (pend (map str bool)))
-      -> (pair (map str i64) (map str bool))
-    (cond
-      ((or (fx= (len pend) 0) (fx= (len cfv) 0)) (cons live pend))
-      ((fx<= (len pend) (len cfv)) (intersect-fvs-fold pend cfv idx live pend))
-      (t (intersect-fvs-fold cfv pend idx live pend))))
+  ;; What the nested bodies of a statement add to its block: free variables and peak registers, a loop counter included.
+  (struct BodyMeta (cfv (map str bool)) (cpv i64) (cpg i64))
 
-  ;; Set of the variables a statement's own expressions read, plus the one it assigns (nested bodies and exit tests excluded).
-  (def- own-fvs ((st ir/Stmt)) -> (map str bool)
-    (match st
-      ((or (ir/SLet _ _ e) (ir/SOut _ e) (ir/SDelayWrite _ e) (ir/SIf e _ _)) (expr-fvs e (map)))
-      ((ir/SSet nm e) (map-put (expr-fvs e (map)) nm t))
-      ((ir/SStore _ _ ix v) (expr-fvs v (iexpr-fvs ix (map))))
-      ((or (ir/SFor _ _ _) (ir/SLoopExit _ _ _ _)) (map))))
+  ;; A statement with the metadata of its nested bodies, or nil when it has none.
+  (type StmtMeta (pair ir/Stmt (? BodyMeta)))
 
-  ;; Per-statement metadata collected during forward child-block walk: `(stmt . (child-fv . (child-pk-v . child-pk-g)))`.
-  (struct StmtMeta (st ir/Stmt) (cfv (map str bool)) (cpv i64) (cpg i64))
-
-  ;; Backward liveness + exact free-variable walk over one block's `StmtMeta` list (reversed), zero descendant rescans.
-  (def- scan-block-back ((rm (list StmtMeta)) (idx i64) (live (map str i64)) (pend (map str bool))
-                         (cnt (map str i64)) (defs (map i64 i64)) (fv (map str bool)))
+  ;; Backward liveness + exact free-variable walk over one block's `StmtMeta` list (reversed), zero descendant rescans. `live` holds the
+  ;; names used since their last `SLet`, and `fv` those free in nested bodies, whose uses `live` tracks only for the block's own `lets`.
+  (def- scan-block-back ((rm (list StmtMeta)) (idx i64) (lets (map str bool)) (live (map str i64)) (defs (!map i64 i64)) (fv (map str bool)))
       -> (pair (map i64 i64) (map str bool))
-    (if (null rm) (cons defs fv)
-      (let* ((st (StmtMeta-st (car rm))) (cfv (StmtMeta-cfv (car rm))) (efv (own-fvs st)))
+    (if (null rm)
+      (cons defs (map-fold (lambda ((acc (map str bool)) (k str) (_ i64)) -> (map str bool) (map-put acc k t)) fv live))
+      (let* ((st (car (car rm))) (m (cdr (car rm))))
         (match st
-          ((ir/SLet nm _ _)
-           (let* ((c0 (fx- (or (map-get cnt nm) 1) 1))
-                  (more (fx> c0 0))
-                  (lp (attribute-fvs efv idx (map-del live nm) (if more (map-put pend nm t) (map-del pend nm)))))
-             (scan-block-back (cdr rm) (fx- idx 1) (car lp) (cdr lp) (if more (map-put cnt nm c0) (map-del cnt nm))
-                              (map-put defs idx (rmax (or (map-get live nm) idx) idx))
-                              (map-union-s2l (map-del fv nm) efv))))
-          (_
-           (let ((lp (if (fx= (len cfv) 0) (attribute-fvs efv idx live pend)
-                       (let ((lp0 (attribute-fvs cfv idx live pend))) (attribute-fvs efv idx (car lp0) (cdr lp0))))))
-             (scan-block-back (cdr rm) (fx- idx 1) (car lp) (cdr lp) cnt defs
-                              (map-union-s2l (map-union-s2l fv cfv) efv))))))))
+          ((ir/SLet nm _ e)
+           (scan-block-back (cdr rm) (fx- idx 1) lets (expr-uses e idx nil (map-del live nm))
+                            (map-put defs idx (or (map-get live nm) idx)) (map-del fv nm)))
+          (_ (let ((l1 (if (null m) (stmt-uses st idx nil live) (common-uses lets (BodyMeta-cfv m) idx live))))
+               (scan-block-back (cdr rm) (fx- idx 1) lets (match st ((ir/SIf c _ _) (expr-uses c idx nil l1)) (_ l1)) defs
+                                (if (null m) fv (map-union-s2l fv (BodyMeta-cfv m))))))))))
 
-  ;; Linear peak-reg simulation over one block using precomputed child peaks from `StmtMeta` (zero recursive calls).
-  (def- peak-loop-meta ((ms (list StmtMeta)) (idx i64) (lu (map i64 i64))
-                        (cur-v i64) (cur-g i64) (pv i64) (pg i64)
-                        (fv (map i64 i64)) (fg (map i64 i64))) -> (pair i64 i64)
+  ;; Linear peak-reg simulation over one block using precomputed child peaks from `StmtMeta` (zero recursive calls). `cur`, the live
+  ;; locals, and `rel`, those last used at each index, count vector registers in the low 30 bits and general registers above.
+  (def- peak-loop-meta ((ms (list StmtMeta)) (idx i64) (lu (map i64 i64)) (cur i64) (pv i64) (pg i64) (rel !i64-vec)) -> (pair i64 i64)
     (if (null ms) (cons pv pg)
-      (let ((m (car ms)))
-        (match (StmtMeta-st m)
-          ((ir/SLet _ ty _)
-           (let* ((end-i (or (map-get lu idx) idx)) (is-fp (ir/ty-vreg-p ty))
-                  (cv1 (if is-fp (fx+ cur-v 1) cur-v)) (fv1 (if is-fp (map-inc fv end-i 1) fv))
-                  (cg1 (if is-fp cur-g (fx+ cur-g 1))) (fg1 (if is-fp fg (map-inc fg end-i 1))))
-             (peak-loop-meta (cdr ms) (fx+ idx 1) lu
-                             (fx- cv1 (or (map-get fv1 idx) 0)) (fx- cg1 (or (map-get fg1 idx) 0))
-                             (rmax pv cv1) (rmax pg cg1) fv1 fg1)))
-          (st
-           (let ((counters (match st ((or (ir/SFor _ _ _) (ir/SLoopExit _ _ _ _)) 1) (_ 0))))
-             (peak-loop-meta (cdr ms) (fx+ idx 1) lu
-                             (fx- cur-v (or (map-get fv idx) 0)) (fx- cur-g (or (map-get fg idx) 0))
-                             (rmax pv (fx+ cur-v (StmtMeta-cpv m)))
-                             (rmax pg (fx+ cur-g (fx+ counters (StmtMeta-cpg m)))) fv fg)))))))
+      (let* ((m (cdr (car ms))) (new (match (car (car ms)) ((ir/SLet _ ty _) (if (ir/ty-vreg-p ty) 1 1073741824)) (_ 0)))
+             (end-i (if (fx= new 0) idx (or (map-get lu idx) idx))) (at (fx+ cur new))
+             ((rel1 !i64-vec) (i64-vec-set rel end-i (fx+ (i64-vec-ref rel end-i) new))))
+        (peak-loop-meta (cdr ms) (fx+ idx 1) lu (fx- at (i64-vec-ref rel1 idx))
+                        (rmax pv (fx+ (fxand at 1073741823) (if (null m) 0 (BodyMeta-cpv m))))
+                        (rmax pg (fx+ (fxshr at 30) (if (null m) 0 (BodyMeta-cpg m)))) rel1))))
 
   ;; Walk statements of one block forward, recursively precomputing child blocks in exact pre-order `bid`.
   (def- precompute-stmts-fwd ((ss (list ir/Stmt)) (wm (map str bool)) (nbid i64) (bm (map i64 BlockInfo))
@@ -251,49 +215,40 @@
         (match st
           ((ir/SSet nm _)
            (precompute-stmts-fwd (cdr ss) (map-put wm nm t) nbid bm
-                                 (cons (make-StmtMeta st (map) 0 0) rm-acc)))
+                                 (cons (cons st nil) rm-acc)))
           ((ir/SIf _ th el)
-           (let* ((rt (precompute-block-rec th nbid bm))
-                  (fvt (car rt)) (wmt (car (cdr rt))) (pt (car (cdr (cdr rt))))
-                  (nb1 (car (cdr (cdr (cdr rt))))) (bm1 (cdr (cdr (cdr (cdr rt)))))
-                  (re (precompute-block-rec el nb1 bm1))
-                  (fve (car re)) (wme (car (cdr re))) (pe (car (cdr (cdr re))))
-                  (nb2 (car (cdr (cdr (cdr re))))) (bm2 (cdr (cdr (cdr (cdr re)))))
-                  (cfv (map-union-s2l fvt fve))
-                  (wm1 (map-union-s2l wm (map-union-s2l wmt wme)))
-                  (meta (make-StmtMeta st cfv (rmax (car pt) (car pe)) (rmax (cdr pt) (cdr pe)))))
-             (precompute-stmts-fwd (cdr ss) wm1 nb2 bm2 (cons meta rm-acc))))
+           (let* ((rt (precompute-block-rec th nbid bm)) (bt (car rt))
+                  (re (precompute-block-rec el (BlockInfo-next-bid bt) (cdr rt))) (be (car re))
+                  (meta (make-BodyMeta (map-union-s2l (BlockInfo-fv bt) (BlockInfo-fv be))
+                                       (rmax (BlockInfo-pk-v bt) (BlockInfo-pk-v be)) (rmax (BlockInfo-pk-g bt) (BlockInfo-pk-g be)))))
+             (precompute-stmts-fwd (cdr ss) (map-union-s2l wm (map-union-s2l (BlockInfo-wm bt) (BlockInfo-wm be)))
+                                   (BlockInfo-next-bid be) (cdr re) (cons (cons st meta) rm-acc))))
           ((or (ir/SFor vn _ body) (ir/SLoopExit vn _ _ body))
-           (let* ((rb (precompute-block-rec body nbid bm))
-                  (fvs (match st ((ir/SLoopExit _ _ test _) (expr-fvs test (car rb))) (_ (car rb))))
-                  (wmb (car (cdr rb))) (pb (car (cdr (cdr rb))))
-                  (nb1 (car (cdr (cdr (cdr rb))))) (bm1 (cdr (cdr (cdr (cdr rb)))))
-                  (meta (make-StmtMeta st (map-del fvs vn) (car pb) (cdr pb))))
-             (precompute-stmts-fwd (cdr ss) (map-union-s2l wm wmb) nb1 bm1 (cons meta rm-acc))))
+           (let* ((rb (precompute-block-rec body nbid bm)) (bb (car rb)) (fv (BlockInfo-fv bb))
+                  (fvs (match st ((ir/SLoopExit _ _ test _) (expr-fvs test fv)) (_ fv)))
+                  (meta (make-BodyMeta (map-del fvs vn) (BlockInfo-pk-v bb) (fx+ 1 (BlockInfo-pk-g bb)))))
+             (precompute-stmts-fwd (cdr ss) (map-union-s2l wm (BlockInfo-wm bb)) (BlockInfo-next-bid bb) (cdr rb)
+                                   (cons (cons st meta) rm-acc))))
           (_ (precompute-stmts-fwd (cdr ss) wm nbid bm
-                                   (cons (make-StmtMeta st (map) 0 0) rm-acc)))))))
+                                   (cons (cons st nil) rm-acc)))))))
 
-  ;; Bottom-up precompute one block at `bid`, returning `(fv . (wm . ((pk-v . pk-g) . (next-bid . bm))))`.
-  (def- precompute-block-rec ((ss (list ir/Stmt)) (bid i64) (bm (map i64 BlockInfo)))
-      -> (pair (map str bool) (pair (map str bool) (pair (pair i64 i64) (pair i64 (map i64 BlockInfo)))))
+  ;; Bottom-up precompute one block at `bid`, returning its `BlockInfo` and `bm` with it and its descendants added.
+  (def- precompute-block-rec ((ss (list ir/Stmt)) (bid i64) (bm (map i64 BlockInfo))) -> (pair BlockInfo (map i64 BlockInfo))
     (let* ((fwd (precompute-stmts-fwd ss (map) (fx+ bid 1) bm nil))
-           (rm (car fwd)) (wm (car (cdr fwd))) (nbid (car (cdr (cdr fwd)))) (bm1 (cdr (cdr (cdr fwd))))
-           (cp (count-slets ss (map) (map)))
-           (bk (scan-block-back rm (fx- (len ss) 1) (map) (cdr cp) (car cp) (map) (map)))
-           (lu (car bk)) (fv (cdr bk))
-           (pk (peak-loop-meta (reverse rm) 0 lu 0 0 0 0 (map) (map)))
-           (bm2 (map-put bm1 bid (make-BlockInfo lu fv (car pk) (cdr pk) wm nbid))))
-      (cons fv (cons wm (cons pk (cons nbid bm2))))))
+           (rm (car fwd)) (n (len ss))
+           (bk (scan-block-back rm (fx- n 1) (let-names ss (map)) (map) (map) (map)))
+           (pk (peak-loop-meta (reverse rm) 0 (car bk) 0 0 0 (i64-vec-make n 0)))
+           (bi (make-BlockInfo (car bk) (cdr bk) (car pk) (cdr pk) (car (cdr fwd)) (car (cdr (cdr fwd))))))
+      (cons bi (map-put (cdr (cdr (cdr fwd))) bid bi))))
 
   ;; Precompute per-block `BlockInfo` (liveness, free vars, peak regs, `SSet` mutations, pre-order `next-bid`) in O(N log N).
   ;; Root block is keyed at `0`; each `SIf` assigns `th` then `el`, and each `SFor`/`SLoopExit` assigns `body` in pre-order.
   (def precompute-block-info ((ss (list ir/Stmt))) -> (map i64 BlockInfo)
-    (cdr (cdr (cdr (cdr (precompute-block-rec ss 0 (map)))))))
+    (cdr (precompute-block-rec ss 0 (map))))
 
   ;; Return conservative exact `(peak-vregs . peak-gregs)` needed by `ss` under last-use recycling (O(N log N)).
   (def stmts-peak-regs ((ss (list ir/Stmt))) -> (pair i64 i64)
-    (let ((b0 (or (map-get (precompute-block-info ss) 0) (make-BlockInfo (map) (map) 0 0 (map) 1))))
-      (cons (BlockInfo-pk-v b0) (BlockInfo-pk-g b0))))
+    (let ((b0 (car (precompute-block-rec ss 0 (map))))) (cons (BlockInfo-pk-v b0) (BlockInfo-pk-g b0))))
 
   ;; Build a boolean set map from a list of integer keys.
   (def- i64-list-to-set ((xs (list i64)) (acc (map i64 bool))) -> (map i64 bool)

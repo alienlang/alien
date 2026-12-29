@@ -17,18 +17,27 @@
     (let ((word (bytes-u64 u)))
       (cons (bytes-u32-at word 0) (bytes-u32-at word 4))))
 
+  ;; Push `f32` elements, the bulk of constant data with `i32`, without dispatching on the element type for each.
+  (def- push-f32-vals! ((sb !strbuf) (vs (list ev/Val))) -> !strbuf
+    (if (null vs) sb (push-f32-vals! (strbuf-push-f32! sb (match (car vs) ((ev/VF x) x) (_ 0.0))) (cdr vs))))
+
+  ;; Push `i32` elements.
+  (def- push-i32-vals! ((sb !strbuf) (vs (list ev/Val))) -> !strbuf
+    (if (null vs) sb (push-i32-vals! (strbuf-push-u32! sb (match (car vs) ((ev/VI n) (if (fixnump n) n 0)) (_ 0))) (cdr vs))))
+
   ;; Push a list of `ev/Val` values with element type `el` into `!strbuf`.
   (def- push-vals! ((sb !strbuf) (el ir/Elem) (vs (list ev/Val))) -> !strbuf
-    (if (null vs) sb
-      (let* ((v (car vs))
-             ((sb1 !strbuf)
-              (match el
-                ((ir/EF32) (strbuf-push-f32! sb (match v ((ev/VF x) x) (_ 0.0))))
-                ((ir/EF64) (strbuf-push-f64! sb (match v ((ev/VF x) x) (_ 0.0))))
-                ((ir/EI32) (strbuf-push-u32! sb (match v ((ev/VI n) (if (fixnump n) n 0)) (_ 0))))
-                ((ir/EI64) (strbuf-push-u64! sb (match v ((ev/VI n) n) (_ 0))))
-                ((ir/EI16) (strbuf-push-u16! sb (match v ((ev/VI n) (if (fixnump n) n 0)) (_ 0)))))))
-        (push-vals! sb1 el (cdr vs)))))
+    (match el
+      ((ir/EF32) (push-f32-vals! sb vs))
+      ((ir/EI32) (push-i32-vals! sb vs))
+      (_ (if (null vs) sb
+           (let ((v (car vs)))
+             (push-vals!
+               (match el
+                 ((ir/EF64) (strbuf-push-f64! sb (match v ((ev/VF x) x) (_ 0.0))))
+                 ((ir/EI64) (strbuf-push-u64! sb (match v ((ev/VI n) n) (_ 0))))
+                 (_ (strbuf-push-u16! sb (match v ((ev/VI n) (if (fixnump n) n 0)) (_ 0)))))
+               el (cdr vs)))))))
 
   ;; Serialize a list of `ev/Val` with element type `el` into raw little-endian bytes.
   (def ro-pack-vals ((el ir/Elem) (vs (list ev/Val))) -> str
@@ -50,25 +59,27 @@
   (def ro-pack-f32s ((xs (list f64))) -> str
     (strbuf-to-str (push-f32s! (strbuf-new (fx* (len xs) 4)) xs)))
 
-  ;; Push 32-byte parameter metadata records `(lo, hi, def, slab_off, f32_p)` into `!strbuf`.
-  (def- push-param-meta! ((tag str) (p sc/Program) (ps (list sc/ParamSpec)) (sb !strbuf)) -> !strbuf
+  ;; Push 32-byte parameter metadata records `(lo, hi, def, slab_off, f32_p)` into `!strbuf`; `base` is the offset of the previous record's region `rn`.
+  (def- push-param-meta! ((tag str) (p sc/Program) (rn (? str)) (base i64) (ps (list sc/ParamSpec)) (sb !strbuf)) -> !strbuf
     (if (null ps) sb
       (let* ((pr (car ps))
              (eb (if (sc/paramspec-f32-p pr) 4 8))
-             (r-off (if-some (pl (lay/layout-find (sc/program-layout p) (sc/paramspec-region pr)))
-                      (lay/placed-offset pl)
-                      (error (cat tag ": missing param region " (sc/paramspec-region pr)))))
+             (prn (sc/paramspec-region pr))
+             (r-off (if (equal prn rn) base
+                      (if-some (pl (lay/layout-find (sc/program-layout p) prn))
+                        (lay/placed-offset pl)
+                        (error (cat tag ": missing param region " prn)))))
              (off (fx+ r-off (fx* (sc/paramspec-index pr) eb)))
-             (f32p (if (sc/paramspec-f32-p pr) 1 0))
-             ((s1 !strbuf) (strbuf-push-f64! sb (sc/paramspec-lo pr)))
-             ((s2 !strbuf) (strbuf-push-f64! s1 (sc/paramspec-hi pr)))
-             ((s3 !strbuf) (strbuf-push-f64! s2 (sc/paramspec-def pr)))
-             ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 off) f32p)))
-        (push-param-meta! tag p (cdr ps) s4))))
+             (f32p (if (sc/paramspec-f32-p pr) 1 0)))
+        (push-param-meta! tag p prn r-off (cdr ps)
+          (strbuf-push-u32!
+            (strbuf-push-u32! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb (sc/paramspec-lo pr)) (sc/paramspec-hi pr)) (sc/paramspec-def pr))
+              off)
+            f32p)))))
 
   ;; Pack O(1) `.rodata` parameter metadata table (`Lparam_meta`, 32 bytes per param).
   (def ro-pack-param-meta-bytes ((tag str) (p sc/Program) (ps (list sc/ParamSpec))) -> str
-    (strbuf-to-str (push-param-meta! tag p ps (strbuf-new (fx* (len ps) 32)))))
+    (strbuf-to-str (push-param-meta! tag p nil -1 ps (strbuf-new (fx* (len ps) 32)))))
 
   ;; ---- Backend-neutral `.rodata` tables; each backend adds them to its own pool in order ----
 
