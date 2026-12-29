@@ -117,6 +117,14 @@
             (ah/act-close fd)
             (ints-client port ck (cdr vals) (cons (cat v " " st) lines))))))))
 
+;; Wait until the listener's log has n lines from received messages, at most until deadline (ms). The client is done long
+;; before that on a quiet host, but the listener may still have a message to print.
+(def- wait-got ((log str) (n i64) (deadline i64)) -> bool (!io !fs-ro !try !actors)
+  (cond
+    ((fx>= (ah/act-log-count-prefix (ah/act-read-log log) "(got") n) t)
+    ((fx> (ah/act-now-ms) deadline) nil)
+    (t (progn (ah/act-sleep-ms 20) (wait-got log n deadline)))))
+
 ;; Scenario 1: boundary ints are delivered unchanged; out-of-range ints close the connection. Failure count.
 (def- check-ints (reg env (w str) (ck str) (runner str)) -> i64 (!io !fs-ro !exec !try !actors)
   (let* ((in-range (list "5" "-7" "1152921504606846975" "-1152921504606846976"))
@@ -127,6 +135,7 @@
       1
       (let* ((txt (ints-client (ah/act-listener-port l) ck (append in-range out-range) nil))
              (alive (not (ah/act-proc-done-p (ah/act-listener-wrapper-pid l))))
+             (_w (wait-got log (len in-range) (fx+ (ah/act-now-ms) 10000)))
              (_k (ah/act-kill (ah/act-listener-server-pid l) "TERM"))
              (_r (ah/act-wait-listener reg l 30000))
              (out (ah/act-read-log log))
@@ -136,8 +145,11 @@
              (b2 (count-fails out-range (lambda (v) (ah/act-log-has-line txt (cat v " closed")))
                               "FAIL: out-of-range int " " not rejected" 0))
              (n (ah/act-log-count-prefix out "(got"))
-             (b3 (if (and (fx> n 0) (not (fx= n 4))) (progn (print "FAIL: extra message delivered") 1) 0)))
-        (fx+ b0 (fx+ b1 (fx+ b2 b3)))))))
+             (b3 (if (fx> n (len in-range)) (progn (print (cat "FAIL: " (str n) " messages delivered, want 4")) 1) 0))
+             (bad (fx+ b0 (fx+ b1 (fx+ b2 b3)))))
+        ;; What the client saw tells a refused handshake from a message that was sent but not printed.
+        (if (fx> bad 0) (print (cat "client:\n" txt "listener:\n" out)) nil)
+        bad))))
 
 ;; Count (and report) the values for which pred fails.
 (def- count-fails (vals pred (pre str) (post str) (n i64)) -> i64 !io
