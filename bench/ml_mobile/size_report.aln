@@ -1636,8 +1636,9 @@
          (fs (plan-hosted-jobs "elf64" "macos" "14.0" adir "and" vsrc))
          (jni-nat-out (cat (mk-job-dir adir "and_jni_nat") "/jni_native.o"))
          (jni-nat-job (make-job "and_jni_nat"
-                                (fs-leaf-cmd "ext/ml_mobile/ampk_jni_s.als" "" "aarch64-none"
-                                             "elf64" "macos" "14.0" jni-nat-out)))
+                                (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-none" "-Os"
+                                      "--verify-ir" "--allow-static-mut" "--file" "ext/ml_mobile/ampk_jni_s.als"
+                                      "--out-obj" jni-nat-out)))
          (jni-txt-out (cat (mk-job-dir adir "and_jni_txt") "/ampk_jni_s.o"))
          (jni-txt-job (make-job "and_jni_txt"
                                 (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "-Os"

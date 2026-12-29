@@ -1,7 +1,11 @@
 ;;; Android JNI handle transitions, marshalling and the action sequence of every native call.
-;;; The bridge operation enum and the text table both use rows of five
-;;; diagnostics: argument, buffer, runtime error, missing result, and full.
+;;; Operations are numbered by the enum of ampk_jni.c, which pins them: OPEN is 11 and HANDLE, which only closes, is 12.
+;;; The text table has a row of five diagnostics for each: argument, buffer, runtime error, missing result, and full.
+;;; Compile with --allow-static-mut, because the live handle table is static storage of this file.
 
+;; Handle transition on a table of 64 slots, each a model address, the generation of its handle and a busy flag. Returns the
+;; new handle or the model address. A failed install returns a negative number, and a failed lookup 0 for a malformed
+;; handle or 1 for a stale or busy one.
 (def ampk_jni_slot ((slots (slice u8 mut)) (arg i64) (op i64)) -> i64
   (if (or (slice-null? slots) (!= (len slots) 1024)) (return 0))
   ;; Install (0): reserve the lowest free slot. Pointer words 0 and 1 are lookup sentinels.
@@ -84,57 +88,46 @@
 
 ;; One native method call, mirrored by jni_call in ampk_jni.c.
 (struct-layout JniCall
-  (script i64) (phase i64) (handle i64) (move i64) (outcome i64) (diagnostic i64) (rc i64) (result i64) (text i64)
-  (op i32) (a i32) (b i32) (cap i32) (value i32) (prob u32)
+  (script i64) (phase i64) (handle i64) (move i64) (outcome i64) (rc i64) (result i64) (text i64)
+  (op u32) (a i32) (b i32) (cap i32) (value i32) (prob u32)
   (in c-ptr) (in_cap i64) (out c-ptr) (out_cap i64) (model c-ptr) (code i32) (message c-ptr) (data c-ptr) (n u64))
 
 ;; ampk_open_opts at the start of jni_open. The path buffer follows it.
 (struct-layout JniOpen
-  (weights u32) (max_ctx u32) (threads u32) (backend u32) (ceiling u64) (margin u64) (no_avail u32) (no_pin u32)
+  (weights i32) (max_ctx u32) (threads i32) (backend u32) (ceiling u64) (margin u64) (no_avail u32) (no_pin u32)
   (max_input u32) (tier c-ptr) (policy u32))
 
-;; Handle transition that a call asks for: install (0), acquire (1), close (2) or release (3). C holds the mutex.
-;; The outcome is the new handle or a model address, or 0 on a failed lookup.
-(def ampk_jni_transition ((slots (slice u8 mut)) (k (slice u8 mut))) -> i64
-  (if (or (slice-null? k) (< (len k) (sizeof JniCall))) (return 0))
-  ;; Diagnostic layout is named and statically pinned in ampk_jni.c: five causes,
-  ;; OPEN=11, HANDLE=12. Install uses OPEN/FULL; lookup uses HANDLE/ARGUMENT or BUFFER.
-  (let* ((move i64 (field-get JniCall move k 0)) (diagnostic i64 -1)
-         (outcome i64 (call-leaf ampk_jni_slot slots (field-get JniCall handle k 0) move)))
-    (cond
-      ((= move 0) (if (u> (- outcome 1) 2147483646) (set! diagnostic (+ (* 11 5) 4))))
-      ((= outcome 1) (set! outcome 0) (set! diagnostic (+ (* 12 5) 1)))
-      ((and (= outcome 0) (!= move 2)) (set! diagnostic (* 12 5))))
-    (field-put! JniCall outcome k 0 outcome)
-    (field-put! JniCall diagnostic k 0 diagnostic))
-  (return 0))
+;; The live handle table. Only ampk_jni_step uses it, while C holds the mutex.
+(static-buf AMPK_JNI_SLOTS 1024)
 
-;; Normalize the flags of the options and copy the path. The bridge has narrowed the thread count and weights mode to
-;; u32, so a negative jint is above 2^31-1.
+;; Normalize the flags of the options and copy the path behind them.
 (def- jni-open ((open (slice u8 mut)) (path (slice u8)) (n i64)) -> i64
   (if (or (slice-null? open) (< (len open) (+ (sizeof JniOpen) 4096))) (return -2))
   (field-put! JniOpen no_avail open 0 (if (= (field-get JniOpen no_avail open 0) 0) 0 1))
   (field-put! JniOpen no_pin open 0 (if (= (field-get JniOpen no_pin open 0) 0) 0 1))
   (slice-sub dst open (sizeof JniOpen) 4096)
-  (return (call-leaf ampk_jni_path path dst n (- 2147483647 (field-get JniOpen threads open 0))
-                     (- 2147483647 (field-get JniOpen weights open 0)) (field-get JniOpen ceiling open 0))))
+  (return (call-leaf ampk_jni_path path dst n (field-get JniOpen threads open 0) (field-get JniOpen weights open 0)
+                     (field-get JniOpen ceiling open 0))))
 
 ;; Next action of a native method call: an operation of ampk_jni.c, whose runtime call C then makes, or PROBE (13),
-;; TRANSITION (14), COPY (15), DISCARD (16), REPORT (17) or DONE (18). script holds the actions already decided, five
-;; bits each from the lowest. Once it is empty, phase tells what C has just finished: nothing (0), a handle transition
-;; (1), the logits probe (2) or a runtime call (3). A diagnostic is the row of ampk_jni_text, or -1 for none.
+;; LOCK (14), COPY (15), DISCARD (16), REPORT (17), DONE (18), UNLOCK (19) or DECODE (22). Asking for UNLOCK also makes the
+;; handle transition. script holds the actions already decided, five bits each from the lowest. Once it is empty, phase
+;; tells what has just finished: nothing (0), a handle transition (1), the logits probe (2) or a runtime call (3). text is
+;; the diagnostic, as an index of ampk_jni_text, or -1 for none.
 (def ampk_jni_step ((k (slice u8 mut)) (arg (slice u8 mut)) (in (slice u8))) -> i64
   (if (or (slice-null? k) (< (len k) (sizeof JniCall))) (return 18))
-  (let ((script i64 (field-get JniCall script k 0)) (phase i64 (field-get JniCall phase k 0))
-        (done i64 (+ 17 (* 18 32))) (release i64 (+ 17 (* 32 (+ 14 (* 32 18))))))
+  ;; An unknown operation has no action, and must not reach the handle table.
+  (if (u> (field-get JniCall op k 0) 12) (return 18))
+  (let ((script i64 (field-get JniCall script k 0)) (phase i64 (field-get JniCall phase k 0)) (action i64 0))
     (if (= script 0)
-      (let* ((op i64 (field-get JniCall op k 0)) (row i64 (* op 5))
+      (let* ((op i64 (field-get JniCall op k 0)) (row i64 (* op 5)) (transition i64 (+ 14 (* 32 19)))
+             (done i64 (+ 17 (* 32 18))) (release i64 (+ 17 (* 32 (+ 14 (* 32 (+ 19 (* 32 18)))))))
              ;; Errors of prefill, VAD, audio, append, resets and close stay positive. Those of a value or a new handle
              ;; are negative.
              (status i64 (bit-and (shr 0x17a2 op) 1)))
-        ;; Release the lease after the next transition, and return -1 without a diagnostic, unless decided below.
+        ;; Release the lease after the next transition, and fail without a diagnostic, unless decided below.
         (field-put! JniCall move k 0 3)
-        (field-put! JniCall result k 0 -1)
+        (field-put! JniCall result k 0 (- (* 2 status) 1))
         (field-put! JniCall text k 0 -1)
         (set! script done)
         (cond
@@ -150,25 +143,26 @@
                              (field-get JniCall a k 0) (field-get JniCall b k 0)))
                 (field-put! JniCall cap k 0 (bit-and checked 2147483647))))
              (cond
-               ((< checked 0)
-                (field-put! JniCall result k 0 (- (* 2 status) 1))
-                (field-put! JniCall text k 0 (- (- row checked) 1)))
+               ((< checked 0) (field-put! JniCall text k 0 (- (- row checked) 1)))
                ((= op 11) (field-put! JniCall phase k 0 3) (set! script op))
                (t
                 (field-put! JniCall move k 0 (if (= op 12) 2 1))
                 (field-put! JniCall phase k 0 1)
-                (set! script 14)))))
+                (set! script transition)))))
           ((= phase 1)
-           (let ((outcome i64 (field-get JniCall outcome k 0)) (diagnostic i64 (field-get JniCall diagnostic k 0)))
-             (field-put! JniCall text k 0 diagnostic)
+           (let ((outcome i64 (field-get JniCall outcome k 0)))
              (cond
                ((= op 11)
                 (field-put! JniCall result k 0 outcome)
-                (if (>= diagnostic 0) (set! script (+ 16 (* 32 done)))))
+                ;; A failed install takes the text of a full table.
+                (if (< outcome 0)
+                  (progn (field-put! JniCall text k 0 (+ row 4)) (set! script (+ 16 (* 32 done))))))
+               ((u<= outcome 1)
+                ;; Row 12 has the texts of a malformed and of a stale handle. Close leaves out the first.
+                (if (or (= outcome 1) (!= op 12)) (field-put! JniCall text k 0 (+ 60 outcome))))
                (t
                 (field-put! JniCall model k 0 outcome)
                 (cond
-                  ((= outcome 0) (field-put! JniCall result k 0 (- (* 2 status) 1)))
                   ((= op 12) (field-put! JniCall result k 0 0) (set! script (+ 16 (* 32 done))))
                   (t
                    (field-put! JniCall phase k 0 3)
@@ -197,8 +191,8 @@
                    (field-put! JniCall handle k 0 (field-get JniCall model k 0))
                    (field-put! JniCall move k 0 0)
                    (field-put! JniCall phase k 0 1)
-                   (set! script 14))
-                  ((= op 5) (set! bytes 4))
+                   (set! script transition))
+                  ((= op 5) (field-put! JniCall data k 0 (+ (slice-addr k) (offsetof JniCall prob))) (set! bytes 4))
                   ((and (>= op 2) (<= op 4))
                    (if (= op 3) (set! n (field-get JniCall n k 0)))
                    (set! bytes (call-leaf ampk_jni_bytes (field-get JniCall data k 0) n (field-get JniCall out_cap k 0)
@@ -208,4 +202,11 @@
                 (if (> bytes 0)
                   (progn (field-put! JniCall n k 0 bytes) (set! script (+ 15 (* 32 release))))))))))))
     (field-put! JniCall script k 0 (shr script 5))
-    (return (bit-and script 31))))
+    (set! action (bit-and script 31))
+    ;; UNLOCK follows LOCK, so C holds the mutex now.
+    (if (= action 19)
+      (field-put! JniCall outcome k 0
+                  (call-leaf ampk_jni_slot AMPK_JNI_SLOTS (field-get JniCall handle k 0) (field-get JniCall move k 0))))
+    ;; a is nonzero for a decode.
+    (if (and (= action 6) (!= (field-get JniCall a k 0) 0)) (set! action 22))
+    (return action)))

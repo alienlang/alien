@@ -4,7 +4,7 @@
 ;;;   math   the static inline functions of ampk_math.h as linkable functions, an entry on binary32 words for each one with a
 ;;;          float in its signature
 ;;;   pool   the callbacks of the pool audit with the C function type that UBSan checks
-;;;   jni    the start routine and the NewStringUTF of a thread that runs no Alien code
+;;;   jni    the start routine, NewStringUTF and ExceptionCheck of a thread that runs no Alien code
 ;;;   attn   the stack that the full attention callback of ampk_run.c uses, with what an instrumented AArch64 build without a
 ;;;          libc has to link in place of the sanitizer runtimes
 ;;;   meta   the math functions, and a linkable entry for each of the two static validators of ampk_rt_internal.h
@@ -92,15 +92,16 @@
         (cons (cat "int " leaf "(" (string-join tys ", ") ");")
               (cons (entry (cat "pool_" (car names)) "int" leaf tys) (pool-entries (cdr names)))))))
 
-  ;; For a thread that runs no Alien code: a start routine that calls nativeLastError on the environment it is given, and a
-  ;; NewStringUTF that copies the text over that environment.
+  ;; For a thread that runs no Alien code: a start routine that calls nativeLastError on the environment it is given, a
+  ;; NewStringUTF that copies the text over that environment, and an ExceptionCheck that finds nothing pending.
   (def- jni-lines () -> (list str)
     (list "#include <jni.h>"
           "#include <stddef.h>"
           "#include <string.h>"
           "jstring Java_com_alienlang_ampk_Ampk_nativeLastError(JNIEnv *env, jclass cls);"
           "void *hx_jni_last_error(void *env) { return Java_com_alienlang_ampk_Ampk_nativeLastError((JNIEnv *)env, NULL); }"
-          "jstring hx_jni_new_string(JNIEnv *env, const char *text) { return strcpy((char *)env, text); }"))
+          "jstring hx_jni_new_string(JNIEnv *env, const char *text) { return strcpy((char *)env, text); }"
+          "jboolean hx_jni_exception_check(JNIEnv *env) { return env == NULL; }"))
 
   ;; The system headers, included first so that they keep their static functions.
   (def- system-lines () -> (list str)
