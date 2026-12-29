@@ -2071,7 +2071,7 @@
            (let* ((i0 (car xs)) (o0 (car i0))
                   (c-ins (cond ((fx= o0 9) i0)
                                ((and (fx= o0 1) (not (fx= (nth 2 i0) 0)) (pairp (cdr xs)) (fx= (car (cadr xs)) 9)) (cadr xs)) (t nil))))
-             (and (not (null c-ins)) (stringp (nth 1 c-ins)) (fx>= (len (nth 1 c-ins)) 4) (string-eq-at (nth 1 c-ins) 0 "xfn_"))))))
+             (and (not (null c-ins)) (xa-fn-lbl-own-p (nth 1 c-ins)))))))
 
 ;; True when `d` is only read in low-32-bit positions (`43`/`136` value operand) across a straight-line window `k`
 ;; of non-clobbering 32-bit loads/stores and is dead afterwards (demotes interleaved 2-load/2-store swaps!).

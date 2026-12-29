@@ -1,0 +1,107 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/lib_objects/xaoa_x64_encoder_test.aln -- the x86-64 `XAOA` span encoder of `--stdlib-cache` units
+;;; uses the size fusions of direct `-O2` builds.
+;;; Checks one unit object byte by byte: 1-byte `leave`, tags folded into `lea [rip+lbl+tag]` with a positive `xrel2` addend,
+;;; and the `TC[sandbox] == 2` tests, which only a unit promised never to meet the JIT runtime (`--xaoa-nojit`) may drop.
+;;; Then runs cached and direct builds of the same program, also under a 64 KiB nursery, and a JIT-entry program that has to
+;;; be built again with the units that keep the sandbox tests.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (chk-full-detail))
+
+;; Byte string of the listed byte values.
+(def- raw-bytes ((xs (list i64))) -> str (raw-go xs nil))
+(def- raw-go ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (raw-go (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; Sum of the first `n` u32 section lengths of an `XAOA` header.
+(def- sum-lens ((raw str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-lens raw (fx+ i 1) n (fx+ acc (bytes-u32-at raw (fx+ 8 (fxshl i 2)))))))
+;; Bytes of section `k` (0-based) of an `XAOA` object: 2 is `.text`, 27 is `xrel2`.
+(def- sec ((raw str) (k i64)) -> str
+  (let ((a (fx+ 124 (sum-lens raw 0 k 0)))) (sub raw a (fx+ a (bytes-u32-at raw (fx+ 8 (fxshl k 2)))))))
+
+;; `#(positive negative)` counts of nonzero `RIP_REL32` addends in `xrel2` bytes.
+(def- addends ((xr str) (pos i64) (p i64) (n i64)) -> (vec i64)
+  (if (fx>= pos (len xr)) (vec p n)
+    (let ((a (bytes-u32-at xr (fx+ pos 12))) (rip (fx= (at xr (fx+ pos 1)) 1)))
+      (cond ((or (not rip) (fx= a 0)) (addends xr (fx+ pos 16) p n))
+            ((fx< a 2147483648) (addends xr (fx+ pos 16) (fx+ p 1) n))
+            (t (addends xr (fx+ pos 16) p (fx+ n 1)))))))
+
+;; Framed private calls, string and closure literals, in-place builder writes, multiple results and quoted data.
+(def- unit-src () -> str
+  (cat "(def- push2 ((sb !strbuf) (c i64)) -> !strbuf (strbuf-push-byte! (strbuf-push-byte! sb c) 45))\n"
+       "(def- fill ((sb !strbuf) (i i64)) -> !strbuf (if (fx>= i 40) sb (fill (push2 sb (fx+ 65 (mod i 26))) (fx+ i 1))))\n"
+       "(def- two ((x i64)) (if (fx> x 3) (values \"big\" x) (values \"small\" (fx- 0 x))))\n"
+       "(def- show ((x i64)) -> str (bind (a b) (two x) (cat a \":\" (str b))))\n"
+       "(def- walk ((n i64) (acc any)) -> any (if (fx<= n 0) acc (walk (fx- n 1) (cons (show n) (if (fx= (mod n 500) 0) nil acc)))))\n"
+       "(def- app ((f any) (x any)) -> any (f x))\n"
+       "(def xa-cli-main () -> i64 (!io)\n"
+       "  (print (strbuf-to-str (fill (strbuf-new 4) 0)))\n"
+       "  (print (format-sexp (list (walk 9 nil) (len (walk 20499 nil)) (app (lambda (y) (list y 'q \"z\")) 7) '(a \"b\" 3)))) 0)\n"))
+(def- unit-out () -> str
+  (cat "A-B-C-D-E-F-G-H-I-J-K-L-M-N-O-P-Q-R-S-T-U-V-W-X-Y-Z-A-B-C-D-E-F-G-H-I-J-K-L-M-N-\n"
+       "((\"small:-1\" \"small:-2\" \"small:-3\" \"big:4\" \"big:5\" \"big:6\" \"big:7\" \"big:8\" \"big:9\") 500 (7 q \"z\") (a \"b\" 3))\n"))
+
+;; Compile `src` to an x86-64 `XAOA` object with extra compiler flags; "" on failure.
+(def- unit-obj ((tmp str) (src str) (tag str) (flags (list str))) -> str (!io !fs !exec)
+  (let* ((out (cat tmp "/u_" tag ".xao")) (ext (cat tmp "/ext.sexp")) (_w (bytes-write-file "" ext 420))
+         (r (sh/exec-cmd (append (list "build/alien-compiler" "--call" "xa-compile-xaoa-air-x64" "--aln-file-arg" src "--arg" "oe1_"
+                                   "--aln-file-arg" ext "--raw" "--out" out "--" "--xaoa" "-O2") flags) "")))
+    (if (fx= (at r 0) 0) (read-file out) "")))
+
+(def- test-object ((tmp str) (src str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((plain (unit-obj tmp src "plain" nil)) (nojit (unit-obj tmp src "nojit" (list "--xaoa-nojit")))
+         (ok (and (fx> (len plain) 124) (fx> (len nojit) 124)))
+         (tx (if ok (sec nojit 2) "")) (ad (if ok (addends (sec nojit 27) 0 0 0) (vec 0 0)))
+         (sb-load (raw-bytes '(37 64 1 0 0)))
+         (f1 (chk-full-detail (and ok (fx>= (string-find tx (raw-bytes '(201 195)) 0) 0) (fx< (string-find tx (raw-bytes '(72 137 236 93)) 0) 0))
+               "encoder: every framed return is a 1-byte leave, never mov rsp, rbp + pop rbp" (cat "text=" (str (len tx))) fail))
+         (f2 (chk-full-detail (and (fx> (at ad 0) 0) (fx= (at ad 1) 0))
+               (cat "encoder: " (str (at ad 0)) " literal tags are folded into positive xrel2 addends") (cat "negative=" (str (at ad 1))) f1)))
+    (chk-full-detail (and ok (fx>= (string-find (sec plain 2) sb-load 0) 0) (fx< (string-find tx sb-load 0) 0) (fx< (len tx) (len (sec plain 2))))
+      "encoder: a unit keeps its sandbox tests by default and drops them only under --xaoa-nojit"
+      (cat "plain=" (str (len (sec plain 2))) " nojit=" (str (len tx))) f2)))
+
+(def- build ((alien str) (src str) (out str) (flags (list str))) -> vec !exec
+  (sh/exec-cmd (append (list alien "--lib-dir" "lib" "--file" src "-O2" "--bin" out) flags) ""))
+
+(def- test-run ((alien str) (tmp str) (src str) (st str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((d (cat tmp "/d.elf")) (c (cat tmp "/c.elf")) (rd (build alien src d nil))
+         (rc (build alien src c (list "--stdlib-cache" st "--stdlib-cache-strict")))
+         (od (sh/exec-cmd (list d) "")) (oc (sh/exec-cmd (list c) "")) (og (sh/exec-cmd (list c "--gc-size" "65536") "")))
+    (chk-full-detail (and (fx= (at rd 0) 0) (fx= (at rc 0) 0) (fx= (at od 0) 0) (fx= (at oc 0) 0) (fx= (at og 0) 0)
+                          (equal (at od 1) (unit-out)) (equal (at oc 1) (unit-out)) (equal (at og 1) (unit-out)))
+      "encoder: cached output equals direct -O2 and the expected text, also with a 64 KiB nursery"
+      (cat "d=" (at od 1) " c=" (at oc 1) " gc=" (at og 1) (at og 2) " err=" (at rc 2)) fail)))
+
+;; The store already holds the plain runtime and `lib` units; the JIT-entry program must not reuse units without sandbox tests.
+(def- test-jit-family ((alien str) (tmp str) (st str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src (cat tmp "/jit.aln")) (d (cat tmp "/jd.elf")) (c (cat tmp "/jc.elf"))
+         (_w (bytes-write-file (cat "(import result :as r)\n(def xa-jit-compile ((x i64)) -> i64 x)\n"
+                                    "(def xa-cli-main () -> i64 (!io) (print (str (xa-jit-compile (r/option-unwrap-or (r/some 42) 1)))) 0)\n") src 420))
+         (sp (cat tmp "/plain.aln"))
+         (_p (bytes-write-file "(import result :as r)\n(def xa-cli-main () -> i64 (!io) (print (str (r/option-unwrap-or (r/some 41) 1))) 0)\n" sp 420))
+         (rp (build alien sp c (list "--stdlib-cache" st "--stdlib-cache-strict")))
+         (op (sh/exec-cmd (list c) ""))
+         (n0 (count-pfx (store-names st) "std_" 0)) (rd (build alien src d nil))
+         (rc (build alien src c (list "--stdlib-cache" st "--stdlib-cache-strict")))
+         (n1 (count-pfx (store-names st) "std_" 0)) (od (sh/exec-cmd (list d) "")) (oc (sh/exec-cmd (list c) "")))
+    (chk-full-detail (and (fx= (at rp 0) 0) (equal (at op 1) "41\n") (fx= (at rd 0) 0) (fx= (at rc 0) 0) (equal (at od 1) "42\n") (equal (at oc 1) "42\n")
+                          (fx> n0 0) (fx= n1 (fx* n0 2)))
+      "encoder: a JIT-entry program gets its own cached units, which keep the sandbox tests"
+      (cat "units " (str n0) " -> " (str n1) " out=" (at oc 1) " err=" (at rc 2)) fail)))
+;; File names in directory `d`, one per `ls` line.
+(def- store-names ((d str)) -> (list str) !exec (s/split-lines (at (sh/exec-cmd (list "/bin/ls" d) "") 1)))
+(def- count-pfx ((xs (list str)) (p str) (n i64)) -> i64
+  (cond ((null xs) n) ((string-eq-at (car xs) 0 p) (count-pfx (cdr xs) p (fx+ n 1))) (t (count-pfx (cdr xs) p n))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien "build/alien"))
+    (sh/with-temp-dir "xaoa_x64_enc" (lambda (tmp)
+      (let* ((src (cat tmp "/unit.aln")) (_w (bytes-write-file (unit-src) src 420))
+             (st (cat tmp "/store")) (_m (sh/exec-cmd (list "/bin/mkdir" "-m" "700" st) ""))
+             (f (test-jit-family alien tmp st (test-run alien tmp src st (test-object tmp src 0)))))
+        (if (fx= f 0) (progn (print "ALL XAOA X86-64 ENCODER CHECKS PASSED") 0) (progn (print (cat (str f) " FAILED")) 1)))))))

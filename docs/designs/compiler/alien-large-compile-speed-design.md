@@ -107,9 +107,12 @@ Cold from-source (`alien -O2 --no-stdlib-cache`) remains the primary cold-compil
   - `xis_use`: erased-call obligation records `(owner_mod, sym, expected_body_sha256, umask, bmask, cmask, abi_tag)`.
   - `xrel2` : flat `16` -byte records `[patch_sec (0..3), patch_kind (0=TEXT_REL32, 1=RIP_REL32, 2=ABS64, 3=A64_CALL26, 4=A64_JUMP26, 5=A64_ADRP_ADD21), flags (0), patch_off, target_id (bit31=0 symbolic, bit31=1 unit-local), signed_addend]`. Every local effective target must stay inside its atom (`eff == atom_end` allowed only for symbolic address-only end markers). Every address-dependent encoding (including intra-span `ADRP+ADD` and
     `ABS64` ) emits `XREL2`, and AArch64 cross-atom conditional branches widen to inverted short branch + `A64_JUMP26`.
+    x86-64 spans use the per-function streaming encoder of direct builds; a tag folded into `lea [rip+sym+tag]` becomes a positive `signed_addend`.
 - **Checked codec & Lean 4 proof (`tools/xao_linker/xa_xao_checked.aln`):** Pure top-level codec wired into `XAO_LINKER_MODULES` with `-- @alien-proof: extracted` proof `bench/verify/xaoa_checked_proof.lean` (`verify-xaoa-checked` in `make verify`).
 - **Factored 3-phase linker (`xa_xao_elf.aln` + `xa_xao_shake.aln` ):** Phase 1 validates symbols, COMDAT, `UNIQ` /`BORROW`/`CAP_SOURCE_DEP`/`pgraph`, and `xis_use` against selected `fspan` digests before physical layout; Phase 2 runs reachability BFS from user exports, `xa_init_*`, `xa_top_*`, and `xa-air-rt-shake-core-roots` and compacts atoms; Phase 3 assigns VAs, plans AArch64 `CALL26` /`JUMP26` veneers, and patches `XREL2`.
   `_runtime.xao10` is shaken once per compiler+flag+JIT/trampoline family.
+- **JIT unit family:** only a program with a JIT host can enter sandbox mode 2, so the driver compiles units with `--xaoa-nojit`, which folds the `TC[sandbox] == 2` tests away as direct builds do.
+  When compiled facts then select the JIT runtime, the driver builds once more with units that keep the tests, under separate cache keys.
 
 ### 5.3 Component C2: Total Zero-`imm-data` Side-Table AIR-H `.xis` Leaf Summaries (`ALNXIS1`)
 

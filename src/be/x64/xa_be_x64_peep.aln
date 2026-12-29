@@ -2304,7 +2304,7 @@
   (and (stringp tgt) (not (xa-be-x64-peep-local-lbl-p tgt))
        (not (equal tgt "rt_sb_longjmp")) (not (equal tgt "rt_tail_guard"))
        (not (equal tgt "rt_tail_guard_chk")) (not (equal tgt "rt_err_i64_r11")) (not (xa-be-x64-pa-rt-p tgt))
-       (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
+       (or (xa-fn-lbl-p tgt)
            (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))
            (and (fx>= (len tgt) 6) (string-eq-at tgt 0 "__air_")))))
 
@@ -2363,7 +2363,7 @@
           (let ((lbl (nth 1 ins)))
             (if (and (stringp lbl)
                      (or (and (fx= r 11) (xa-be-x64-pp-ext-kills-r11-p lbl)) (and (or (fx= r 9) (fx= r 10)) (equal lbl "rt_prim_oob"))
-                         (and (fx= r 0) (fx>= (len lbl) 4) (string-eq-at lbl 0 "xfn_"))))
+                         (and (fx= r 0) (xa-fn-lbl-own-p lbl))))
               (xa-be-x64-pp-r2-dead-wl r nil wl seen lt-m single-ret-p f1) nil)))
          (t
           (let ((lbl (nth 1 ins)))

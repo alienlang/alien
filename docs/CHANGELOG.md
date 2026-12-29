@@ -84,6 +84,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   with little memory in `max-bytes`, and for every picture under `ALIEN_NO_HW_MEDIA=1`. They now take the slower path over
   whole YUV planes, as `webp-decode` already did, and every failure names its reason. That path also accepts up to
   67,108,864 pixels instead of 33,554,432, so 48 MP photos work without SIMD.
+- **`--stdlib-cache` units are as compact as direct `-O2` code:** x86-64 cached units and the cached runtime now go through the same
+  encoder as direct builds (1-byte `leave`, compares with memory, tags folded into `lea`), and the peephole passes treat calls between
+  cached units like calls inside one program. Cached programs without a JIT host also lose their sandbox tests, on AArch64 too. A
+  program that uses `sjson` and `crypto` falls from 305,392 to 293,104 bytes (direct: 282,968). Every cached build of a program that
+  uses the JIT makes two passes, the first with units that lack the tests. A warm build makes the first pass too, and user units
+  without a cache entry compile twice.
 - **The iOS UIKit host is written in Typed Alien-S.** `AMUIKitHost.m` keeps 64 lines without logic, and the three headers behind it
   are gone. Apps need no new build step, and `AMUIKitHost.h` keeps every method and function. A few things behave differently, such
   as sheets in the style of their page, a Back bar below the status bar, and an effect handler that throws. The

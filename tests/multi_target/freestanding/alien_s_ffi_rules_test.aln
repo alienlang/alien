@@ -252,6 +252,27 @@
        (if (and (not (fx= (at r 0) 0)) (s/contains out "invalid or reserved")) (fr-static-label-loop dir tgts (cdr syms))
          (error (cat "[FAIL] C symbol " (car syms) " on " (car tgts) ": got rc=" (str (at r 0)) " " out)))))))
 
+;; Legal C symbols that hold the `_xfn_` of Alien function labels, down to the exact spelling of a prefixed lambda label. A
+;; variadic callee reads `al`, so the x86-64 passes may not drop `mov eax, 1` as a dead write in front of its call.
+(def- fr-xfn-names () -> (list str)
+  '("host_var" "host_xfn_var" "something_xfn_something" "host_xfn_lam_0" "_c0_xfn_lam_0" "std_xfn_lam_0" "o1a2b3c4d_xfn_lam_0" "o1a2b3c4d_2_xfn_lam_0"))
+
+;; Compile a call `(sym 7 x)` with one variadic `f64` with and without `--verify-ir`; both objects must hold `mov eax, 1; call rel32`.
+(def- fr-xfn-loop ((dir str) (syms (list str)) (opts (list str))) -> bool (!io !fs !exec)
+  (cond
+    ((null syms) t)
+    ((null opts) (fr-pass (cat "variadic call of C symbol " (car syms) " sets al")) (fr-xfn-loop dir (cdr syms) '("-O1" "-O2" "-Os")))
+    (t
+     (write-file (cat dir "/m.aln") (cat "(extern-c hv ((tag i64) (x f64)) -> i64 \"" (car syms) "\" :variadic 1)\n(def f ((x f64)) -> i64 (return (+ (hv 7 x) 1)))\n"))
+     (let* ((go (lambda ((fl (list str)))
+                  (let* ((o (cat dir "/m.o"))
+                         (r (sys-exec (append (list (fr-alien) "--file" (cat dir "/m.aln") "--target" "x86-64-none" (car opts) "--out-obj" o "--allow-extern-c" "--allow-fp-simd") fl) "")))
+                    (cond ((not (fx= (at r 0) 0)) (cat (at r 1) (at r 2)))
+                          ((s/contains (read-file o) (cat (bytes-byte 184) (bytes-u32 1) (bytes-byte 232))) "")
+                          (t "no mov eax, 1 before the call")))))
+            (e (cat (go nil) (go '("--verify-ir")))))
+       (if (equal e "") (fr-xfn-loop dir syms (cdr opts)) (error (cat "[FAIL] variadic call of C symbol " (car syms) " " (car opts) ": " e)))))))
+
 (def- fr-accept-loop ((dir str) (rows list)) -> bool (!io !fs !exec)
   (if (null rows) t
     (let ((r (car rows)))
@@ -361,6 +382,7 @@
       (fr-shipped-loop dir '("x86-64-linux" "aarch64-linux") '("-O1" "-O2" "-Os"))
       (fr-reject-loop dir (fr-reject-rows))
       (fr-static-label-loop dir (fr-all-targets) '("xsd_gb" "xba_df64_0" "xjtb_0" "xdbg_f"))
+      (fr-xfn-loop dir (fr-xfn-names) '("-O1" "-O2" "-Os"))
       (fr-live dir)
       (print "ALL alien_s_ffi_rules_test CHECKS PASSED")
       0)))

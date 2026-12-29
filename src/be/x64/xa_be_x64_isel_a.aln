@@ -1547,7 +1547,7 @@
        (not (equal tgt "rt_tail_guard"))
        (not (equal tgt "rt_tail_guard_chk"))
        (not (equal tgt "rt_err_i64_r11")) (not (xa-be-x64-pa-rt-p tgt))
-       (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
+       (or (xa-fn-lbl-p tgt)
            (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))
            (and (fx>= (len tgt) 6) (string-eq-at tgt 0 "__air_")))))
 
@@ -1908,7 +1908,7 @@
          ((and (pairp tins) (fx= (car tins) 7)
                (let ((tgt (nth 1 tins)))
                  (and (stringp tgt)
-                      (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
+                      (or (xa-fn-lbl-p tgt)
                           (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))))))
           (list (if (fx= k 0) 1 k) (cat (nth 1 tins) (cat "#" (str sig))) (cdr (cddr xs))
             (cons tins (cons '(19 5) (cons '(1 4 5) epi-rev)))))

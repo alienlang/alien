@@ -14,7 +14,7 @@
 ;; `"xfn_*"` plus an explicit fail-closed allowlist of live non-MV arithmetic/allocation/collection `rt_*` helpers.
 (def- xa-be-x64-mv-user-call-p (tgt)
   (and (stringp tgt)
-       (or (string-eq-at tgt 0 "xfn_")
+       (or (xa-fn-lbl-p tgt)
            (xa-be-x64-peep-rt-sv-p tgt)
            (case tgt
              (("rt_cmp_i" "rt_alloc" "rt_alloc_clo" "rt_f64_box" "rt_f64_box_slow"
