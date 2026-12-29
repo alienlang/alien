@@ -232,6 +232,10 @@
     (same-bytes (p u) (p unpacked) 0 (fx* 2 k))
     (call reg st "QUANT_INT4_GEMM" gemm)
     (check-dense (p x) (p w) (p y) 3 2 k 0)
+    ;; A zero affine scale is valid and annihilates every weight group.
+    (rt/rt-memset (p s) 0 16)
+    (call reg st "QUANT_INT4_GEMM" gemm)
+    (check-floats (p y) 0 (list 0.0 0.0 0.0 0.0 0.0 0.0) "zero INT4 scales")
     (ffi-write-u8 (p u) (fx- (fx* 2 k) 1) 16)
     (reject reg st "QUANT_INT4_PACK" pack "ERR_INVALID_ARG")
     (ffi-write-u8 (p z) 3 16)

@@ -282,7 +282,10 @@
   (near (call reg st "LR_WSD" (list "5" "2" "3" "4" "1" "0.2")) 1.0 0.0 "WSD leaves plateau")
   (near (call reg st "LR_WSD" (list "7" "2" "3" "4" "1" "0.2")) 0.6 1e-14 "WSD decay midpoint")
   (near (call reg st "LR_WSD" (list "9" "2" "3" "4" "1" "0.2")) 0.2 0.0 "WSD at decay end")
-  (near (call reg st "LR_WSD" (list "99" "2" "3" "0" "1" "0.2")) 1.0 0.0 "WSD holds peak without decay"))
+  (near (call reg st "LR_WSD" (list "99" "2" "3" "0" "1" "0.2")) 1.0 0.0 "WSD holds peak without decay")
+  ;; Summing warmup and plateau would overflow the fixnum range.
+  (near (call reg st "LR_WSD" (list "1000000000000000001" "1000000000000000000" "1000000000000000000" "10" "1" "0.2"))
+        1.0 0.0 "WSD large phases stay on plateau"))
 
 ;; Reduce the observed FWD result against the given upstream, then release it.
 (def- objective ((reg rt/VerbRegistry) (st rt/RtState) (fwd str) (args (list str)) (up rt/TensorSlot) (reduced bool)) -> f64 (!ffi !dyn)

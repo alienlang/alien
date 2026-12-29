@@ -85,7 +85,12 @@
     (expect ret 0 '(1.75 2.0 4.5 4.0 1.03125 1.625 1.5 2.0) 0.0 "GAE returns")
     (write! v 2 (f64/ 0.0 0.0))
     (invoke st reg "RL_GAE" args)
-    (expect a 0 '(1.25 1.0) 0.0 "GAE reset ignores next NaN")))
+    (expect a 0 '(1.25 1.0) 0.0 "GAE reset ignores next NaN")
+    ;; Lambda zero must ignore the next advantage even when it is NaN.
+    (fill! r 0 (list 1.0 (bits->f64 9221120237041090560)))
+    (fill! v 0 (list 0.0 0.0))
+    (invoke st reg "RL_GAE" (list (handle r) (handle v) (handle d) (handle a) (handle ret) "1" "2" "0.5" "0"))
+    (expect a 0 '(1.0) 0.0 "GAE zero lambda suppresses later NaN")))
 
 ;; Verify mean and population deviation directly from a normalized three-sample group.
 (def- moments ((out rt/TensorSlot) (i i64) (tol f64)) -> bool !ffi
