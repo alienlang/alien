@@ -1,0 +1,100 @@
+;;; tests/web/fuzz/fuzz_w8_hostile_compress.aln -- fuzz_w8_hostile_compress helper for tests/web/fuzz/fuzz_w8_hostile_test.aln.
+
+(module fuzz_w8_hostile_compress
+  (export brotli-case deflate-case bomb-checks)
+
+  (import result :as res)
+  (import crypto :as crypto)
+  (import deflate :as df)
+  (import inflate_stream :as is)
+  (import brotli :as br)
+  (import fuzz_w8_hostile_common :only (step rnd check bs rep flip noise ok-p))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. brotli, deflate and inflate_stream
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode lowercase hex.
+  (def- hx ((s str)) -> str (match (crypto/hex-decode s) ((res/Ok b) b) ((res/Err e) (error e))))
+
+  ;; A reference-encoder (q = 11) Brotli stream and its 1,740-byte plaintext.
+  (def- br-sample () -> str
+    (hx (cat "17cb0620c4f296ea7da804446cd61599edc36f3fccbe800d38705a029c701a0006e76163ecbc40e8"
+             "792ab20aefc16b0d4d54d0d95b4548dea1bc632af8271415e0dacab0c077fe2a7f914006")))
+
+  ;; Plaintext of br-sample.
+  (def- br-plain () -> str (rep "AlienWeb Wave 8 pure RFC 7932 Brotli static and request body compression test payload! " 20))
+
+  ;; True iff a hostile outcome stays within its bounds (an Ok never exceeds max-out).
+  (def- br-bounded-p ((o br/BrotliOutcome) (max-out i64)) -> bool (match o ((br/BrotliOk b) (fx<= (len b) max-out)) (_ t)))
+
+  ;; One Brotli case: bit flip, truncation, trailing byte, output bound, window bound and a first-byte sweep (6 checks).
+  (def brotli-case ((d br/BrotliDict) (s i64)) -> i64
+    (let* ((w (br-sample)) (n (len w)) (lim (rnd s 1 1740)))
+      (fx+ (check "brotli bit flip stays bounded" s (br-bounded-p (br/brotli-decompress-limits d (flip w (rnd s 2 n) (rnd s 3 8)) 4096 16777216) 4096))
+        (fx+ (check "brotli truncation never succeeds" s (match (br/brotli-decompress-limits d (sub w 0 (rnd s 4 n)) 4096 16777216) ((br/BrotliOk _) nil) (_ t)))
+          (fx+ (check "brotli trailing data is BrotliTrailing" s (equal (br/brotli-decompress-limits d (cat w (bytes-byte (rnd s 5 256))) 4096 16777216) (br/BrotliTrailing)))
+            (fx+ (check "brotli output bomb caught by max-out" s (equal (br/brotli-decompress-limits d w lim 16777216) (br/BrotliOutputLimit)))
+              (fx+ (check "brotli first-byte (window bits) sweep stays bounded" s
+                     (br-bounded-p (br/brotli-decompress-budget d (cat (bytes-byte (rnd s 6 256)) (sub w 1 n)) 4096 (fxshl 1 (fx+ 10 (rnd s 7 15))) (rnd s 8 9)) 4096))
+                (check "brotli empty stream followed by hostile bytes refused" s
+                  (not (match (br/brotli-decompress-limits d (cat (bs (list 6)) (noise s (fx+ 1 (rnd s 9 64)) (bs (list 6 0)))) 1024 65536) ((br/BrotliOk _) t) (_ nil)))))))))))
+
+  ;; Drive an inflater over raw with input slices of in-step bytes and max-chunk out-step: Ok output or the error.
+  (def- inflate-all ((inf is/InflateStream) (raw str) (pos i64) (in-step i64) (out-step i64) (sb !strbuf)) -> (res/Result str df/DeflateErr)
+    (let* ((n (len raw)) (end (if (fx> (fx+ pos in-step) n) n (fx+ pos in-step))) (slice (if (fx< pos n) (sub raw pos end) ""))
+           ((s1 is/InflateStream) (is/inflate-stream-step! inf slice 0 out-step)))
+      (match (is/inflate-stream-out s1)
+        ((res/Err e) (res/Err e))
+        ((res/Ok stp)
+         (match stp
+           ((is/InflateStep out consumed done)
+            (let (((sb1 !strbuf) (strbuf-push-str! sb out)) (np (fx+ pos consumed)))
+              (cond (done (res/Ok (strbuf-to-str sb1)))
+                    ((and (fx>= np n) (fx= (len out) 0)) (res/Err (df/DeflateCorrupt "unexpected eof")))
+                    (t (inflate-all s1 raw np in-step out-step sb1))))))))))
+
+  ;; inflate_stream over raw with output cap cap, a generous work budget and max-empty 8.
+  (def- inflate ((raw str) (cap i64) (in-step i64) (out-step i64)) -> (res/Result str df/DeflateErr)
+    (inflate-all (is/inflate-stream-new cap (fx+ (fx* 16 (len raw)) (fx+ (fx* 4 cap) 65536)) 8) raw 0 in-step out-step (strbuf-new 64)))
+
+  ;; A compressible hostile plaintext of up to 3 KiB (runs, text and binary noise).
+  (def- plain-of ((s i64)) -> str
+    (cat (rep (noise s 3 "ab") (rnd s 10 200)) (noise (step s) (rnd s 11 1500) "the quick brown fox ") (noise (step (step s)) (rnd s 12 400) (bs (list 0 255 127 128)))))
+
+  ;; Raw DEFLATE of plain split into chunks of random sizes, carrying 0..7 pending bits.
+  (def- chunked ((plain str) (s i64) (pos i64) (pb i64) (pc i64) (acc (list str))) -> str
+    (let* ((n (len plain)) (k (fx+ 1 (rnd s pos 700))) (end (if (fx> (fx+ pos k) n) n (fx+ pos k))) (fin (fx>= end n))
+           (c (df/deflate-compress-chunk (sub plain pos end) (rnd s 13 10) fin pb pc)))
+      (if fin (bytes-concat (reverse (cons (df/deflatechunk-bytes c) acc)))
+        (chunked plain s end (df/deflatechunk-pending-bits c) (df/deflatechunk-pending-cnt c) (cons (df/deflatechunk-bytes c) acc)))))
+
+  ;; One DEFLATE case: split round trips, a bit-flip differential, truncation and the chunked encoder (5 checks).
+  (def deflate-case ((s i64)) -> i64
+    (let* ((p (plain-of s)) (raw (df/deflate-compress-level p (rnd s 1 10))) (cap (fx+ 64 (fx* 2 (len p))))
+           (mut (flip raw (rnd s 2 (len raw)) (rnd s 3 8))) (mi (inflate mut cap (fx+ 1 (rnd s 4 97)) (fx+ 1 (rnd s 5 4096))))
+           (mr (df/deflate-decompress-at-limit mut 0 cap)) (ch (chunked p s 0 0 0 nil)))
+      (fx+ (check "inflate_stream split round trip" s (equal (inflate raw cap (fx+ 1 (rnd s 6 257)) (fx+ 1 (rnd s 7 4096))) (res/Ok p)))
+        (fx+ (check "bit-flipped stream: inflate_stream agrees with deflate and stays bounded" s
+               (match mi ((res/Ok o) (and (fx<= (len o) cap) (match mr ((res/Ok q) (equal (car q) o)) (_ nil)))) ((res/Err _) t)))
+          (fx+ (check "truncated stream never completes" s (not (ok-p (inflate (sub raw 0 (rnd s 8 (len raw))) cap 64 4096))))
+            (fx+ (check "chunk-split deflate-compress-chunk round trip (deflate)" s (equal (df/deflate-decompress ch) (res/Ok p)))
+              (check "chunk-split deflate-compress-chunk round trip (inflate_stream)" s (equal (inflate ch cap (fx+ 1 (rnd s 9 300)) 4096) (res/Ok p)))))))))
+
+  ;; Bombs and floods: output and work budgets, gzip and zlib caps, empty stored-block floods (8 checks).
+  (def bomb-checks () -> i64
+    (let* ((zeros (rep (bs (list 0)) 262144)) (raw (df/deflate-compress zeros)) (gz (df/gzip-compress zeros)) (zl (df/zlib-compress zeros))
+           (flood (cat (rep (bs (list 0 0 0 255 255)) 100) (bs (list 1 0 0 255 255)))))
+      (fx+ (check "inflate_stream bomb caught by max-out" 1
+             (equal (inflate-all (is/inflate-stream-new 4096 10000000 8) raw 0 4096 4096 (strbuf-new 64)) (res/Err (df/DeflateOutputLimit))))
+        (fx+ (check "inflate_stream bomb caught by max-work" 2
+               (equal (inflate-all (is/inflate-stream-new 1000000 64 8) raw 0 4096 4096 (strbuf-new 64)) (res/Err (df/DeflateWorkBudget))))
+          (fx+ (check "gzip bomb caught by cap" 3 (equal (df/gzip-decompress-single gz 1000 8) (res/Err (df/DeflateOutputLimit))))
+            (fx+ (check "zlib bomb caught by cap" 4 (equal (df/zlib-decompress-budget zl 1000 8) (res/Err (df/DeflateOutputLimit))))
+              (fx+ (check "bomb decodes within an ample cap" 5 (equal (inflate raw 262144 4096 4096) (res/Ok zeros)))
+                (fx+ (check "empty stored-block flood refused at max-empty 8" 6
+                       (not (ok-p (inflate-all (is/inflate-stream-new 1024 1000000 8) flood 0 64 64 (strbuf-new 64)))))
+                  (fx+ (check "empty stored-block flood accepted at max-empty 200" 7
+                         (equal (inflate-all (is/inflate-stream-new 1024 1000000 200) flood 0 64 64 (strbuf-new 64)) (res/Ok "")))
+                    (check "stored block with a bad NLEN refused" 8 (not (ok-p (inflate (bs (list 1 3 0 0 0 97 98 99)) 64 64 64)))))))))))))
+)

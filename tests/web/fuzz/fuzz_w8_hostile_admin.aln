@@ -1,0 +1,84 @@
+;;; tests/web/fuzz/fuzz_w8_hostile_admin.aln -- fuzz_w8_hostile_admin helper for tests/web/fuzz/fuzz_w8_hostile_test.aln.
+
+(module fuzz_w8_hostile_admin
+  (export doc-table filter-case ifmatch-case cursor-case secret-case)
+
+  (import result :as res)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import mvc.core :as core)
+  (import mvc.schema :as sc)
+  (import mvc.admin_core :as adc)
+  (import fuzz_w8_hostile_common :only (rnd check noise has-p pick))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. mvc.admin_core
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tenant docs with a required secret token.
+  (sc/defschema Doc
+    (:table-id 40)
+    (:pk id i64 :auto t :expose t)
+    (:col ws i64 :permit (create) :expose t :index :ordered)
+    (:col title str :permit (create update) :expose t :validate ((length 1 40)))
+    (:col body str :permit (create update) :expose t :default "")
+    (:col token str :permit (create update) :expose nil :secret t :validate ((required)) :default ""))
+
+  ;; The doc table of a one-table registry.
+  (def doc-table () -> adc/AdminTable
+    (let* ((ep (dbt/make-tableschema 7 "_mvc_user_epochs" 1 "uid" (list (dbt/make-coldef "uid" 'i64 nil "") (dbt/make-coldef "epoch" 'i64 nil "") (dbt/make-coldef "role" 'str nil "")) nil 'raft))
+           (sp (adc/make-admintablespec "doc" (doc-table-id) (list "title") nil (list "title" "body") "ws" nil (doc-pk-auto-p) (doc-api-fields) (doc-api-secret-names) (doc-unique-cols)))
+           (reg (match (adc/admin-registry-validate 'operator 90 (list sp) (list (doc-schema)) ep) ((res/Ok r) r) ((res/Err e) (error e))))
+           (t0 (adc/admin-table-find reg "doc")))
+      (if (null t0) (error "FAIL: doc table") t0)))
+
+  ;; One filter case: accepted parameters are a subset of the :edit columns, never the pk, tenant or secret (1 check).
+  (def filter-case ((t0 adc/AdminTable) (s i64)) -> i64
+    (let* ((keys (list "_csrf" "_method" "_if_match" "title" "body" "token" "ws" "id" "row-ver" "zzz" "" "TITLE" "title "))
+           (ps (filter-pairs s 0 (rnd s 1 5) keys nil)))
+      (check "admin field allowlist" s
+        (match (adc/admin-filter-params t0 (core/rawparams-from-pairs ps) (fx= (rnd s 2 4) 0))
+          ((res/Ok p) (subset-p (core/rawparams-keys p) (list "title" "body"))) ((res/Err _) t)))))
+
+  ;; n random (key . value) pairs.
+  (def- filter-pairs ((s i64) (i i64) (n i64) (keys (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (fx>= i n) acc (filter-pairs s (fx+ i 1) n keys (cons (cons (pick keys (rnd s (fx+ 10 i) 13)) (noise s (fx+ 1 i) "x\"<")) acc))))
+
+  ;; True iff every element of xs is in ys.
+  (def- subset-p ((xs (list str)) (ys (list str))) -> bool (or (null xs) (and (not (null (member (car xs) ys))) (subset-p (cdr xs) ys))))
+
+  ;; One precondition case: If-Match values from a hostile pool; Ok only for one strong tag, 428 only when absent (1 check).
+  (def ifmatch-case ((s i64)) -> i64
+    (let* ((pool (list "\"40-5-1\"" "W/\"40-5-1\"" "*" "\"a\", \"b\"" "40-5-1" "\"\"" " \"40-5-2\" " "\"x\"y" ""))
+           (hd (if (fx= (rnd s 1 3) 0) nil (list (pick pool (rnd s 2 9))))) (fm (if (fx= (rnd s 3 3) 0) nil (list (pick pool (rnd s 4 9))))))
+      (check (cat "admin If-Match " (format-sexp hd) " " (format-sexp fm) " -> " (format-sexp (adc/admin-if-match hd fm))) s
+        (match (adc/admin-if-match hd fm)
+          ((res/Ok v) (and (not (has-p v "\"")) (not (or (equal (car (append hd fm)) "*") (has-p (car (append hd fm)) "W/") (has-p (car (append hd fm)) ",")))))
+          ((res/Err st) (if (and (null hd) (null fm)) (fx= st 428) (or (fx= st 400) (fx= st 428))))))))
+
+  ;; One cursor case: page limits are 1..100 and cursors plain decimals (2 checks).
+  (def cursor-case ((s i64)) -> i64
+    (let ((q (noise s (rnd s 1 8) "0123456789-+e x")))
+      (fx+ (check "admin page limit bounds" s (let ((n (adc/admin-page-limit q))) (or (null n) (and (fx>= n 1) (fx<= n 100)))))
+        (check "admin cursor is a plain non-negative decimal" s (let ((c (adc/admin-parse-cursor q))) (or (null c) (and (fx>= c 0) (equal (str c) q) (not (has-p q "-")))))))))
+
+  ;; Every public view of row r: projections as HTML text, JSON and CSV, the validator and three plans' public outputs.
+  (def- views ((t0 adc/AdminTable) (r dbt/DbRow)) -> str
+    (let* ((cells (adc/admin-project-row (adc/admintable-show-proj t0) r)) (vals (cell-vals cells nil))
+           (tag (adc/admin-row-tag t0 r)) (e (adc/make-adminauditentry 0 10 "tenant" 1 "update" 40 5 1700000000 "title")))
+      (cat (string-join vals "|") "#" (string-join (json-cells vals nil) ",") "#" (string-join vals ",") "#" tag "#"
+           (string-join (cell-vals (adc/admin-audit-cells e) nil) "|"))))
+
+  ;; Cell texts.
+  (def- cell-vals ((cs (list (pair str str))) (acc (list str))) -> (list str) (if (null cs) (reverse acc) (cell-vals (cdr cs) (cons (cdr (car cs)) acc))))
+
+  ;; JSON-quoted cells.
+  (def- json-cells ((xs (list str)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (json-cells (cdr xs) (cons (json/quote-str (car xs)) acc))))
+
+  ;; One noninterference case: rows differing only in the secret look identical and never show it (2 checks).
+  (def secret-case ((t0 adc/AdminTable) (s i64)) -> i64
+    (let* ((title (noise s (fx+ 1 (rnd s 1 30)) "abc<>&\"")) (ver (fx+ 1 (rnd s 2 9)))
+           (a (doc->dbrow (make-doc 5 1 title "b" (cat "SENTINEL-" (str s)) ver))) (b (doc->dbrow (make-doc 5 1 title "b" (noise s (rnd s 3 20) "xyz") ver))))
+      (fx+ (check "secret noninterference across views" s (equal (views t0 a) (views t0 b)))
+        (check "secret sentinel never in any view" s (not (has-p (views t0 a) "SENTINEL"))))))
+)

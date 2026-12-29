@@ -1,0 +1,78 @@
+;;; tests/web/desktop_fs_sync_ops_mods/e2.aln -- desktop_fs_sync_ops_mods.e2 builders for tests/web/desktop_fs_sync_e2e.aln.
+
+(module desktop_fs_sync_ops_mods.e2
+  (export op-e2)
+
+  (import web_bridge :as b)
+  (import desktop_fs_sync_ops_mods.common :only (mk-bridge boot-live unlock-live mut-app mut-ctrl))
+
+  ;; E2E 2: Wasm32 reload, snapshot/rollback, confirm_token Space revocation.
+  (def op-e2 () -> (list any)
+    (append
+      (list (b/s-let "bootLog" (b/jvec)) (b/s-let "unlockLog" (b/jvec)) (b/s-mk "mock" "mock_opfs" (b/jmap nil)))
+      (boot-live "k1" "s1" "boot" 1000)
+      (list
+        (b/s-call "earlyU" (list "k1" "execHostCtrl") (list (b/jmap (list (cons "op" "host_unlock") (cons "passphrase" "alien-demo-unlock") (cons "now_ms" 1050)))))
+        (b/s-call "earlyOR" (list "k1" "execHostCtrl") (list (b/jmap (list (cons "op" "host_register_oneshot") (cons "dom" 6) (cons "gen" 1) (cons "slot" 77) (cons "space_id" 1) (cons "obj_id" 7) (cons "sink" 16)))))
+        (b/s-new "be1" (list "wfp" "OpfsPersistBackend") (list "desktop.img" (b/rp (list "mock" "storage")) (b/jmap (list (cons "desktopMeta" (b/jt))))))
+        (mk-bridge "br1" "k1" (b/r "be1") nil)
+        (b/s-call "st1" (list "br1" "restoreOrSeedPersist") (list 1100)))
+      (unlock-live "ul1" "s1" 1200)
+      (list
+        (b/s-call "q0R" (list "k1" "execAppFs") (list "files" 1 "afs_query" (b/jmap (list (cons "space_id" 1) (cons "tag" "fav"))) (b/jmap (list (cons "nowMs" 1210)))))
+        (b/s-let "q0" (b/rp (list "q0R" "body"))) (b/s-let "beachId" (b/rp (list "q0" "rows" 0 "obj_id")))
+        (b/s-call "unauthR" (list "k1" "execJson") (list (b/jmap (list (cons "ep" "alien-files") (cons "inc" 1) (cons "dom" "alien-files") (cons "gen" 1) (cons "req_id" 99) (cons "body" "{\"op\":\"afs_query\",\"args\":{\"space_id\":1}}")))))
+        (b/s-call "inspOkR" (list "k1" "execAppFs") (list "inspector" 1 "afs_inspect_caps" (b/jmap (list (cons "cap_offset" 0) (cons "cap_limit" 64))) (b/jmap (list (cons "nowMs" 1215)))))
+        (b/s-call "inspDenyR" (list "k1" "execAppFs") (list "inspector" 2 "afs_read" (b/jmap (list (cons "space_id" 1) (cons "obj_id" (b/r "beachId")))) (b/jmap (list (cons "nowMs" 1216)))))
+        (b/s-call "rd0R" (list "k1" "execAppFs") (list "files" 2 "afs_read" (b/jmap (list (cons "space_id" 1) (cons "obj_id" (b/r "beachId")) (cons "offset" 0) (cons "max_bytes" 9))) (b/jmap (list (cons "nowMs" 1220)))))
+        (b/s-let "rd0" (b/rp (list "rd0R" "body")))
+        (mut-ctrl "sp3" "br1" "k1" (b/jmap (list (cons "op" "host_fs_app_state_put") (cons "label" "layout.json") (cons "payload_hex" (b/hexof (b/utf8 "{\"grid\":2}"))) (cons "now_ms" 1230))))
+        (mut-app "snap" "br1" "k1" "files" 3 "afs_snapshot" (b/jmap (list (cons "space_id" 1) (cons "name" "snap-v1"))) 1240)
+        (mut-app "put" "br1" "k1" "files" 4 "afs_put" (b/jmap (list (cons "space_id" 1) (cons "type_bit" 32) (cons "req_cls" 3) (cons "req_sinks" 7) (cons "label" "alps.png") (cons "tags" (b/jlist (list "photo" "winter"))) (cons "payload_hex" (b/hexof (b/utf8 "AOSPHOTO1:alps_payload"))))) 1250)
+        (mut-app "ren" "br1" "k1" "files" 5 "afs_rename" (b/jmap (list (cons "space_id" 1) (cons "obj_id" (b/rp (list "put" "obj_id"))) (cons "new_label" "alps_renamed.png"))) 1260)
+        (mut-app "rb" "br1" "k1" "files" 6 "afs_rollback" (b/jmap (list (cons "space_id" 1) (cons "snap_id" (b/rp (list "snap" "snap_id"))))) 1270)
+        (mut-app "putF" "br1" "k1" "files" 7 "afs_put" (b/jmap (list (cons "space_id" 1) (cons "type_bit" 32) (cons "req_cls" 3) (cons "req_sinks" 7) (cons "label" "persisted_ok.png") (cons "tags" (b/jlist (list "photo" "keep"))) (cons "payload_hex" (b/hexof (b/utf8 "AOSPHOTO1:persisted_bytes"))))) 1280)
+        (b/s-call "badNowR" (list "k1" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_compact") (cons "now_ms" 900)))))
+        (b/s-call0 (list "br1" "close") nil))
+      (boot-live "k2" "s2" "b2" 2000)
+      (list
+        (b/s-new "be2" (list "wfp" "OpfsPersistBackend") (list "desktop.img" (b/rp (list "mock" "storage")) (b/jmap (list (cons "desktopMeta" (b/jt))))))
+        (mk-bridge "br2" "k2" (b/r "be2") nil)
+        (b/s-call "st2" (list "br2" "restoreOrSeedPersist") (list 2100)))
+      (unlock-live "ul2" "s2" 2200)
+      (list
+        (b/s-call "q2R" (list "k2" "execAppFs") (list "files" 1 "afs_query" (b/jmap (list (cons "space_id" 1) (cons "tag" "keep"))) (b/jmap (list (cons "nowMs" 2210)))))
+        (b/s-call "cb" (list "k2" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_confirm_begin") (cons "action" "revoke_space") (cons "space_id" 1) (cons "now_ms" 2220)))))
+        (b/s-call "badRevR" (list "k2" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_revoke_space") (cons "space_id" 1) (cons "confirm_token" "deadbeef") (cons "now_ms" 2221)))))
+        (mut-ctrl "revSp" "br2" "k2" (b/jmap (list (cons "op" "host_fs_revoke_space") (cons "space_id" 1) (cons "confirm_token" (b/rp (list "cb" "confirm_token"))) (cons "now_ms" 2225))))
+        (b/s-call "qAftR" (list "k2" "execAppFs") (list "files" 2 "afs_query" (b/jmap (list (cons "space_id" 1))) (b/jmap (list (cons "nowMs" 2230)))))
+        (b/s-call0 (list "br2" "close") nil))
+      (boot-live "k3" "s3" "b3" 3000)
+      (list
+        (b/s-new "be3" (list "wfp" "OpfsPersistBackend") (list "desktop.img" (b/rp (list "mock" "storage")) (b/jmap (list (cons "desktopMeta" (b/jt))))))
+        (mk-bridge "br3" "k3" (b/r "be3") nil)
+        (b/s-call "st3" (list "br3" "restoreOrSeedPersist") (list 3100)))
+      (unlock-live "ul3" "s3" 3200)
+      (list
+        (b/s-call "insp3R" (list "k3" "execAppFs") (list "inspector" 1 "afs_inspect_caps" (b/jmap (list (cons "cap_offset" 0) (cons "cap_limit" 64))) (b/jmap (list (cons "nowMs" 3210)))))
+        (b/s-call0 (list "br3" "close") nil)
+        (b/s-wasm-val "wv" (b/r "WASM_BYTES"))
+        (b/s-outs (list
+          (cons "wasmValid" (b/r "wv")) (cons "boot" (b/r "boot")) (cons "earlyUOk" (b/rp (list "earlyU" "ok")))
+          (cons "earlyUCode" (b/rp (list "earlyU" "code"))) (cons "earlyO" (b/rp (list "earlyOR" "code")))
+          (cons "st1" (b/r "st1")) (cons "ul1" (b/r "ul1")) (cons "q0" (b/r "q0"))
+          (cons "unauth" (b/rp (list "unauthR" "code"))) (cons "inspOk" (b/rp (list "inspOkR" "body" "ok")))
+          (cons "inspSpaces" (b/jlen (b/rp (list "inspOkR" "body" "spaces"))))
+          (cons "inspDeny" (b/rp (list "inspDenyR" "body"))) (cons "rd0" (b/r "rd0"))
+          (cons "rdTxt" (b/utf8of (b/hex (b/rp (list "rd0" "payload_hex")))))
+          (cons "sp3Ok" (b/rp (list "sp3" "ok"))) (cons "snapOk" (b/rp (list "snap" "ok")))
+          (cons "putOk" (b/rp (list "put" "ok"))) (cons "putObjId" (b/rp (list "put" "obj_id")))
+          (cons "renOk" (b/rp (list "ren" "ok"))) (cons "renObjId" (b/rp (list "ren" "obj_id")))
+          (cons "rbOk" (b/rp (list "rb" "ok"))) (cons "putFOk" (b/rp (list "putF" "ok")))
+          (cons "badNow" (b/rp (list "badNowR" "code"))) (cons "st2" (b/r "st2"))
+          (cons "q2" (b/rp (list "q2R" "body"))) (cons "cbOk" (b/rp (list "cb" "ok")))
+          (cons "badRev" (b/rp (list "badRevR" "code"))) (cons "revSp" (b/r "revSp"))
+          (cons "qAfter" (b/rp (list "qAftR" "body" "ok"))) (cons "st3" (b/r "st3"))
+          (cons "sp0" (b/rp (list "insp3R" "body" "spaces" 0)))
+          (cons "bootLog" (b/r "bootLog")) (cons "unlockLog" (b/r "unlockLog")))))))
+)
