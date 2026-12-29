@@ -602,6 +602,56 @@
          (check "daq-serve scan limit=4096 returns exact 4096 rows in O(N)"
                 (and (not (null sdec)) (not (car sdec)) (fx= (len (cdr (cdr sdec))) 4096))))))
 
+;; Little-endian f32 bit patterns i..n-1: signed zeros, subnormals, infinities, quiet NaN payloads and mixed bits.
+(def- f32-lanes ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (f32-lanes (fx+ i 1) n
+      (cons (bytes-u32 (case (fxmod i 11)
+                         (0 1065353216) (1 2147483648) (2 1) (3 2139095040) (4 4286578688) (5 2143289345)
+                         (6 4290772993) (7 2139095039) (8 0) (9 2155872255) (t (fxand (fx* i 2654435761) 1073741823))))
+            acc))))
+
+;; True when dan-dec-f32s returns the exact lane bits for every dimension in ns behind a header at pad.
+(def- f32-dims-exact ((ns (list i64)) (pad str)) -> bool
+  (or (null ns)
+      (let* ((n (car ns)) (raw (f32-lanes 0 n nil))
+             (v (dn/dan-dec-f32s (cat pad (bytes-u32 n) raw "tail") (len pad))))
+        (and (fx= (f32-vec-len v) n) (equal (bytes-from-tvec v 0 n) raw) (f32-dims-exact (cdr ns) pad)))))
+
+;; True when decoding b at off raises exactly msg.
+(def- f32-dec-err ((b str) (off i64) (msg str)) -> bool !try
+  (match (res/from-try (xa-try (lambda () -> f32-vec (dn/dan-dec-f32s b off)))) ((res/Err e) (equal e msg)) (_ nil)))
+
+;; Dimension of one decoded 4,096-lane vector. A child enters here on its main thread, whose allocations --gc-stats counts.
+(def f32-dec-probe () -> i64 (f32-vec-len (dn/dan-dec-f32s (cat (bytes-u32 4096) (f32-lanes 0 4096 nil)) 0)))
+
+;; Bytes allocated by a child that decodes one 4,096-lane vector, or -1 without a GC report.
+(def- f32-dec-alloc ((exe str)) -> i64 !exec
+  (let* ((r (sys-exec (list exe "--call" "f32-dec-probe" "--gc-stats") "")) ((txt str) (cat (at r 1) (at r 2)))
+         (p (string-find txt "ALLOC_BYTES=" 0)) (e (if (fx< p 0) -1 (string-find txt " " p))))
+    (if (or (not (fx= (at r 0) 0)) (fx< e 0)) -1 (int (sub txt (fx+ p 12) e)))))
+
+;; Verify dan-dec-f32s lane bits, dimension limits and error text, and that decoding copies the vector only once.
+(def- check-dan-f32-codec ((exe str)) -> bool (!io !try !exec)
+  (let* ((dims (list 0 1 2 3 4 5 7 8 9 15 16 17 31 33 64 127 768 4095 4096)) (full (cat (bytes-u32 4096) (f32-lanes 0 4096 nil)))
+         (snan (dn/dan-dec-f32s (cat (bytes-u32 2) (bytes-u32 2139095041) (bytes-u32 4286578690)) 0))
+         (used (f32-dec-alloc exe)))
+    (and (check "dan-dec-f32s returns exact lane bits for 0 to 4096 lanes" (f32-dims-exact dims ""))
+         (check "dan-dec-f32s returns exact lane bits at unaligned offsets" (and (f32-dims-exact dims "abc") (f32-dims-exact dims "0123456789ab")))
+         (check "dan-dec-f32s quiets signaling NaNs and keeps their payloads"
+                (equal (bytes-from-tvec snan 0 2) (cat (bytes-u32 2143289345) (bytes-u32 4290772994))))
+         (check "dan-dec-f32s rejects 4097 lanes and bodies one byte short"
+                (and (f32-dec-err (cat (bytes-u32 4097) (f32-lanes 0 4097 nil)) 0 "ALNR cluster: bad vector")
+                     (f32-dec-err (sub full 0 (fx- (len full) 1)) 0 "ALNR cluster: bad vector")
+                     (f32-dec-err (bytes-u32 1) 0 "ALNR cluster: bad vector")))
+         (check "dan-dec-f32s accepts a header or a body that ends the string"
+                (and (fx= (f32-vec-len (dn/dan-dec-f32s (cat "abc" (bytes-u32 0)) 3)) 0) (fx= (f32-vec-len (dn/dan-dec-f32s full 0)) 4096)))
+         (check "dan-dec-f32s rejects short headers and bad offsets"
+                (and (f32-dec-err "" 0 "ALNR cluster: short body") (f32-dec-err "abc" 0 "ALNR cluster: short body")
+                     (f32-dec-err full -1 "ALNR cluster: short body") (f32-dec-err full (fx- (len full) 3) "ALNR cluster: short body")
+                     (f32-dec-err full (fx+ (len full) 1) "ALNR cluster: short body")))
+         (check (cat "decoding 4096 lanes allocates below 1 MiB (" (str used) " B)") (and (fx>= used 16384) (fx< used 1048576))))))
+
 ;; Reference naive O(S * R) min-head index for differential equivalence checks.
 (def- km-ref-min ((ls (list (list (vec dbt/DbVal)))) (ks (list (pair i64 bool))) (i i64) (best i64)
                   (bv (? (vec dbt/DbVal)))) -> i64
@@ -1057,7 +1107,7 @@
 
 ;; Run every phase.
 (def- run-all ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
-  (and (check-dan-codec-guards) (check-kmerge-heap) (cfg-phase exe base) (aql-phase exe base) (member-phase exe base)))
+  (and (check-dan-codec-guards) (check-dan-f32-codec exe) (check-kmerge-heap) (cfg-phase exe base) (aql-phase exe base) (member-phase exe base)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)

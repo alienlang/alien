@@ -137,7 +137,7 @@
   ;; Bounds-checked u32 read for request decoding (overflow-safe for 61-bit fixnum offsets).
   (def- rd-u32 ((b str) (off i64)) -> i64
     (let ((n (len b)))
-      (if (or (fx< off 0) (fx> off n) (fx> 4 (fx- n off)))
+      (if (or (fx< off 0) (fx> off (fx- n 4)))
         (error "ALNR cluster: short body")
         (bytes-u32-at b off))))
 
@@ -163,7 +163,7 @@
   (def dan-enc-f32s ((v f32-vec)) -> str
     (cat (bytes-u32 (f32-vec-len v)) (strbuf-to-str (push-f32s (strbuf-new (fx* 4 (f32-vec-len v))) v 0))))
   ;; Fill lanes i.. of out from b starting at byte off.
-  (def- fill-f32s ((out f32-vec) (b str) (off i64) (i i64)) -> f32-vec
+  (def- fill-f32s ((out !f32-vec) (b str) (off i64) (i i64)) -> !f32-vec
     (if (fx= i (f32-vec-len out)) out (fill-f32s (f32-vec-set out i (bytes-f32-at b (fx+ off (fx* 4 i)))) b off (fx+ i 1))))
   ;; Decode a dan-enc-f32s vector at off, raising on truncation or absurd dimension.
   (def dan-dec-f32s ((b str) (off i64)) -> f32-vec
@@ -1450,12 +1450,11 @@
   ;; Answer a search opcode from the document indexes (44 fuses the vector top-k with the BM25 statistics).
   (def- search-reply ((c DocCache) (op i64) (b str)) -> str
     (cond
-      ((fx= op 41) (reply 0 (dan-enc-hits (sd/dan-vec-topk (doccache-vs c) (dan-dec-f32s b 4) (rd-u32 b 0)))))
       ((fx= op 42) (reply 0 (fts-stats (doccache-fts c) (cdr (dan-dec-strs b 0)))))
-      ((fx= op 44)
-       (let ((q (dan-dec-f32s b 4)))
-         (reply 0 (cat (dan-enc-hits (sd/dan-vec-topk (doccache-vs c) q (rd-u32 b 0)))
-                    (fts-stats (doccache-fts c) (cdr (dan-dec-strs b (fx+ 8 (fx* 4 (f32-vec-len q))))))))))
+      ((or (fx= op 41) (fx= op 44))
+       (let* ((q (dan-dec-f32s b 4)) (hits (dan-enc-hits (sd/dan-vec-topk (doccache-vs c) q (rd-u32 b 0)))))
+         (reply 0 (if (fx= op 41) hits
+                    (cat hits (fts-stats (doccache-fts c) (cdr (dan-dec-strs b (fx+ 8 (fx* 4 (f32-vec-len q)))))))))))
       (t (let* ((k (rd-u32 b 0)) (n (dan-rd-i61 b 4)) (avgdl (bytes-f64-at b 12)) (tp (dan-dec-strs b 20))
                 (dfs (cdr (dan-dec-i61s b (car tp)))))
            (reply 0 (dan-enc-hits (sd/dan-fts-topk (doccache-fts c) (cdr tp) n avgdl dfs k)))))))
