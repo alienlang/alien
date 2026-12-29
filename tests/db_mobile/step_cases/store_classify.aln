@@ -2,10 +2,13 @@
 
 (module step_cases.store_classify
   (import result :as res)
+  (import db_mobile.log :as lg)
+  (import db_mobile.recover :as rc)
   (import db_mobile.segment :as sg)
   (import db_mobile.store :as st)
-  (import step_cases.store_kit :only (steps chk all= err= perr= fails rep-b set-b ok-str ed1 mk-slot
-      mk-gen created stable destroying fill-quar native-fs open-any open-ro seed pend))
+  (import step_cases.store_kit :only (steps chk all= err= perr= fails rep-b set-b ok-str ed1 ed2
+      mk-slot mk-gen created stable destroying fill-quar native-fs create open-any open-ro degraded-p
+      seed drop pend dur))
   (export g-classify-gate g-quar-hcache g-mutation-gaps g-lifecycle-mutation-gaps)
 
   ;; Classify the edition from each row (code destroying created stable slot0 slot1 log1-stat listing).
@@ -166,8 +169,117 @@
   (def- names-of ((s str) (i i64)) -> (list str)
     (if (fx>= i (len s)) nil (cons (sub s i (fx+ i 1)) (names-of s (fx+ i 1)))))
 
+  ;; State code of edition 1 of "notes" in the simulator.
+  (def- state-of ((fs st/SimFs)) -> i64 (st/ed-state-code (st/sim-classify fs "notes" (ed1))))
+
+  ;; True iff edition 1 has this state, and a writable open fails with this code and keeps its log.
+  (def- kept-p ((fs st/SimFs) (state i64) (code i64)) -> bool
+    (steps ((left (fails (open-any fs "notes") code)))
+      (and (fx= (state-of fs) state) (fx> (len (pend left "notes" (ed1) "log-1.adml")) 0))))
+
+  ;; What cannot be read, and files written after creation, must never look like an unfinished
+  ;; creation (which an open completes) or like garbage (which an open deletes).
+  (def- damaged-editions-ok () -> bool
+    (let* ((fs0 (native-fs 2 "boot-1"))
+           (hide (lambda ((fs st/SimFs) (file str)) -> st/SimFs
+                   (st/sim-set-unreadable fs "notes" (ed1) file t)))
+           ;; Edition `gone` is being destroyed and edition `live` is stable.
+           (two (lambda ((gone str) (live str)) -> st/SimFs
+                  (let* ((a (seed fs0 "notes" gone ".destroying" (destroying "notes" gone 2 2)))
+                         (b (seed a "notes" live ".created" (created "notes" live 2 2))))
+                    (seed b "notes" live ".stable" (stable "notes" live 2 2))))))
+      (steps ((f1 (create fs0 "notes" (ed1) 2 2))
+              (:let unstable (drop f1 "notes" (ed1) ".stable"))
+              (:let garbage (drop unstable "notes" (ed1) ".created"))
+              (:let md (destroying "notes" (ed1) 2 2)))
+        (and (chk "an unstable edition opens and garbage is removed when every file can be read"
+                  (and (fx= (state-of unstable) 4) (perr= (open-any unstable "notes") 0)
+                       (fx= (state-of garbage) 6) (perr= (open-any garbage "notes") 3)))
+             (chk "a log or a directory that cannot be read keeps both (2, open fails with 7)"
+                  (all= (lambda ((file str)) -> bool
+                          (and (kept-p (hide unstable file) 2 7)
+                               (kept-p (hide garbage file) 2 7))) t
+                    (list "log-1.adml" ".")))
+             (chk "a later log or segment beside either edition proves use (5, open fails with 6)"
+                  (all= (lambda ((file str)) -> bool
+                          (and (kept-p (seed unstable "notes" (ed1) file "x") 5 6)
+                               (kept-p (seed garbage "notes" (ed1) file "x") 5 6))) t
+                    (list "log-2.adml" "seg-1-0.adms")))
+             (chk "an edition known only by a record that cannot be read blocks open and create"
+                  (let ((fs (hide fs0 ".created")))
+                    (and (perr= (open-ro fs0 "notes") 3) (perr= (open-ro fs "notes") 7)
+                         (perr= (create fs0 "notes" (ed2) 2 2) 0)
+                         (perr= (create fs "notes" (ed2) 2 2) 7))))
+             ;; Editions come in map order, so each of the two is the one being destroyed once.
+             (chk "create refuses to destroy a stable edition beside one that is being destroyed"
+                  (and (perr= (create (seed f1 "notes" (ed1) ".destroying" md) "notes" (ed2) 2 2) 0)
+                       (all= (lambda ((row (pair str str))) -> bool
+                               (steps ((:let fs (two (car row) (cdr row)))
+                                       (left (fails (create fs "notes" "1111111111111111" 2 2) 4)))
+                                 (equal (pend left "notes" (cdr row) ".stable")
+                                        (stable "notes" (cdr row) 2 2)))) t
+                         (list (cons (ed1) (ed2)) (cons (ed2) (ed1))))))))))
+
+  ;; A boot id is compared whole, and a failed flush is recorded again for each boot it happens in.
+  (def- boot-records-ok () -> bool
+    (let* ((ed (ed1)) (short "boot-1") (long "boot-12")
+           (wf (lambda ((rec str) (known bool) (cur str)) -> bool
+                 (let ((b (ok-str (st/admf-encode (st/make-writefailedrec t rec ed "notes")))))
+                   (st/write-failed-quarantined-p (st/ReadOk b) ed "notes" known cur))))
+           (marker (lambda ((rec str) (cur str)) -> bool
+                     (st/intent-failed-active-p (cat ".intent-failed-" rec) t cur)))
+           (fail1 (lambda ((fs st/SimFs)) -> st/SimFs (st/sim-set-fail-flush fs 1))))
+      (and (chk "a marker or a record of boot-1 says nothing about boot-12, nor the reverse"
+                (and (marker short short) (marker long long)
+                     (not (marker short long)) (not (marker long short))
+                     (wf short t short) (wf long t long)
+                     (not (wf short t long)) (not (wf long t short))))
+           (chk "a record counts when the current boot is not known, whatever the boot id says"
+                (and (not (wf short t "boot-2")) (wf short nil "boot-2")))
+           (chk "a failed flush replaces the record of an earlier boot, so a new process sees it"
+                (steps ((f1 (create (native-fs 2 short) "notes" ed 2 2))
+                        (o1 (open-any (fail1 f1) "notes"))
+                        (:let f2 (st/sim-reboot (st/simopenres-fs o1) t "boot-2"))
+                        (:check (not (degraded-p f2 "notes")))
+                        (o2 (open-any (fail1 f2) "notes"))
+                        (:let f3 (st/sim-crash (st/simopenres-fs o2) nil))
+                        (rec (st/admf-decode (dur f3 "notes" ed ".write-failed") ed "notes")))
+                  (and (equal (st/writefailedrec-boot-id rec) "boot-2")
+                       (degraded-p f3 "notes")))))))
+
+  ;; Log 1 with the frames of LSN lsn to 9, appended to acc.
+  (def- log-to-9 ((lsn i64) (acc str)) -> str
+    (if (fx> lsn 9)
+      acc
+      (log-to-9 (fx+ lsn 1) (cat acc (ok-str (lg/adml-frame-encode "SALT0001" 1 lsn "x"))))))
+
+  ;; What recovery adds up over the segments and frames that it is given, in any order.
+  (def- recovery-sums-ok () -> bool
+    (let* ((seg (lambda ((kind i64) (n i64)) -> sg/SegEntry (sg/make-segentry kind "x" n 0 0 0 0)))
+           (gen (seg (sg/SEG-KIND-GENESIS) 84)) (rows (seg (sg/SEG-KIND-ROWS) 100))
+           (entry (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))
+           (m (sg/make-manifest 1 2 2 1048576 (rep-b 17 32 (strbuf-new 32)) 1 0 2 1 nil (list gen)
+                                (list entry)))
+           (log (log-to-9 1 (ok-str (lg/adml-header-encode 1 "SALT0001" 1))))
+           ;; The end that a scan up to LSN 5 names together with these frames.
+           (end (lambda ((frames (list rc/ReplayedFrame))) -> i64
+                  (let ((closed (list (rc/make-closedlog entry 5))))
+                    (rc/manifest-replay-end m (rc/make-replayresult frames 5 closed nil) (map))))))
+      (and (chk "genesis bytes are not replaceable, and a negative length fails the sum"
+                (all= (lambda ((row (pair i64 i64))) -> bool
+                        (let ((segs (list gen rows (seg (sg/SEG-KIND-SEARCH) (car row)))))
+                          (fx= (rc/sum-replaceable-segs segs 0) (cdr row)))) t
+                  (list (cons 20 120) (cons 0 100) (cons -20 -1))))
+           (chk "replay must reach the largest frame, wherever it is listed"
+                (steps ((all (rc/replay-log-chain m (put (map) "log-1.adml" log) 9))
+                        (:let fs (rc/replayresult-frames all)))
+                  (and (fx= (len fs) 9) (fx= (end nil) 5) (fx= (end fs) 9)
+                       (fx= (end (reverse fs)) 9)
+                       (fx= (end (append (cdr fs) (list (car fs)))) 9)))))))
+
   ;; Group 9: single-site faults of store.aln that no other group sees: LRU order around a removed
-  ;; entry, the owner name of a record, an unreadable .stable, and an early flush kept after a deletion.
+  ;; entry, the owner name of a record, an unreadable .stable, an early flush kept after a deletion,
+  ;; damaged editions, and records of other boots. The last check covers the sums of recover.aln.
   (def g-mutation-gaps () -> bool
     (let* ((ed (ed1)) (full (sg/DUR-MODE-FULL)) (a (st/ReadAbsent)) (st36 (st/StatSize 36))
            (lru (open-files (st/hcache-empty full) (names-of "abcdefghijklmnop" 0)))
@@ -193,7 +305,8 @@
                         ((res/Ok (cons _ kept)) (st/hcache-explicit-flush hc "a" t))
                         (:let gone (st/hcache-delete-file hc "a"))
                         ((res/Ok (cons _ again)) (st/hcache-explicit-flush gone "a" nil)))
-                  (and early (not kept) again (perr= (st/hcache-explicit-flush gone "a" t) 7)))))))
+                  (and early (not kept) again (perr= (st/hcache-explicit-flush gone "a" t) 7))))
+           (damaged-editions-ok) (boot-records-ok) (recovery-sums-ok))))
 
   ;; Group 10: lifecycle faults the other groups miss, each with its valid control beside it.
   (def g-lifecycle-mutation-gaps () -> bool

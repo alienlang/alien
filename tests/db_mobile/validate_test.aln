@@ -841,6 +841,20 @@
          (ok= (v/validate-row tbl row) row)
          (err= (v/validate-row bad-version row) 7))))
 
+;; Group 21: both names of the float type refuse a hash index and accept an ordered one. Every other
+;; type accepts both.
+(def- g-hash-index-types () -> bool
+  (let ((code (lambda ((ty sym) (ordered bool)) -> i64
+                (let* ((d (dbt/make-indexdef "ix" "x" ordered))
+                       (cols (list (id-col) (col "x" ty t)))
+                       (sc (dbt/make-tableschema 1 "t" 1 "id" cols (list d) 'local)))
+                  (err-code (v/validate-table
+                              (v/make-mobiletable sc (vec 1 2) (vec-make 2 (no-limit)) (v/SyncLocal)
+                                (list (v/make-mobileindex d nil 1)) 0)))))))
+    (and (all-of (list 'f64 'real) (lambda (ty) (and (fx= (code ty nil) 20) (fx= (code ty t) 0))))
+         (all-of (list 'i64 'int 'bool 'str 'text 'bytes)
+           (lambda (ty) (and (fx= (code ty nil) 0) (fx= (code ty t) 0)))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (cond ((not (g-names)) 1) ((not (g-errors)) 2) ((not (g-schema-valid)) 3) ((not (g-schema-reject)) 4)
@@ -849,4 +863,4 @@
         ((not (g-index-and-bytes-bounds)) 10) ((not (g-dups)) 11) ((not (g-width)) 12) ((not (g-row-exact)) 13)
         ((not (g-rep-bytes)) 14) ((not (g-limits-mig)) 15) ((not (g-col-order)) 16) ((not (g-order)) 17)
         ((not (g-fields)) 18) ((not (g-index-eq)) 19)
-        ((not (g-row-limits-and-shape)) 20) (t 0)))
+        ((not (g-row-limits-and-shape)) 20) ((not (g-hash-index-types)) 21) (t 0)))
