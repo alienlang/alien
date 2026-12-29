@@ -6,7 +6,6 @@
 ;;; unit.
 
 (module w54_pure_drivers.driver_build
-  (import ml.cabi_harness :as ch)
   (import sh :as sh)
   (import str :as s)
   (import w54_pure_drivers.dwarf_layout :as dwarf)
@@ -73,10 +72,9 @@
 
   ;; ---- C unit and layout ----
 
-  ;; Text of the unit. The main function of the runtime is static, so the compiler drops what the table doesn't reach.
+  ;; Text of the unit.
   (def- unit-text ((entries (list str)) (words i64)) -> str
-    (cat (ch/static-main-source)
-         "#include \"ext/ml/alien_ml_rt.c\"\n#undef main\n#define E(i, x) case i: return (void *)(uintptr_t)(x);\n"
+    (cat "#include \"ext/ml/alien_ml_rt.c\"\n#undef main\n#define E(i, x) case i: return (void *)(uintptr_t)(x);\n"
          "static uint64_t w54_cells[" (str words) "];\nvoid *w54_entry(int64_t i);\n"
          "void *w54_entry(int64_t i) {\n    switch (i) {\n   " (wrapped entries 0 3 "")
          "\n    }\n    return NULL;\n}\n"))
