@@ -37,7 +37,7 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 **AlienDB Pay-For-What-You-Use Architecture:**
 
-- `lib/db/` has 65 modules (50 at the top level, 15 in the topic folders `embed_mods/`, `acr_mods/` and `log_mods/`) and two distributed helpers (43,755 lines total). All compile with `--strict-types -O2`.
+- `lib/db/` has 65 modules (50 at the top level, 15 in the topic folders `embed_mods/`, `acr_mods/` and `log_mods/`) and two distributed helpers (43,781 lines total). All compile with `--strict-types -O2`.
   - 28 core and lite modules.
   - 37 opt-in modules.
 - `lib/db_mobile/` has 63 mobile storage modules (47,826 lines).
