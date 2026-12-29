@@ -140,7 +140,18 @@
     (vec "VM features miss the start of an instance" "release" 2 "(if (!= @WASM_MODE@ 2) (b-aux-init pages))" "(if (= @WASM_MODE@ 2) (b-aux-init pages))")
     (vec "VM features outlive their instance" "release" 2 "(if (!= @WASM_MODE@ 2) (b-aux-destroy))" "(if (= @WASM_MODE@ 2) (b-aux-destroy))")
     (vec "output record outlives its instance" "release" 2 "(call-leaf am_wasm_b_clear (static-addr out) (sizeof AmWasmOut))"
-         "(call-leaf am_wasm_b_clear (static-addr out) 0)")))
+         "(call-leaf am_wasm_b_clear (static-addr out) 0)")
+    (vec "dead instance commits a direct stream patch" "release" 4 "(return (if (!= (b-app) 0) (c-gate-commit-direct (static-addr gate) ep seq) @AM_ERR_INVALID@))"
+         "(return (c-gate-commit-direct (static-addr gate) ep seq))")
+    (vec "dead instance commits a stream patch" "release" 4 "(return (if (!= (b-app) 0) (c-gate-commit (static-addr gate) ep seq) @AM_ERR_INVALID@))"
+         "(return (c-gate-commit (static-addr gate) ep seq))")
+    (vec "dead instance aborts a stream patch" "release" 4 "(if (= (b-app) 0) (return @AM_ERR_INVALID@))\n  (c-gate-abort (static-addr gate))"
+         "(c-gate-abort (static-addr gate))")
+    (vec "dead instance writes a sticky header" "release" 4 "(if (= (b-app) 0) (return @AM_ERR_INVALID@))\n  (return (s-sticky"
+         "(return (s-sticky")
+    (vec "dead instance stops the tape" "dev" 5 "(if (= (b-app) 0) (return @AM_ERR_INVALID@))\n  (static-set! recording 0)"
+         "(static-set! recording 0)")
+    (vec "AOT registration runs a step" "aot" 3 "(b-admit 6 0 0)" "(b-admit 0 0 0)")))
 
 ;; Prefix the staged source names for one copy command.
 (def- source-paths ((dir str) (names (vec str)) (i i64)) -> (list str)
