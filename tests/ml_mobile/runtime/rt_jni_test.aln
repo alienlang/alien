@@ -572,11 +572,29 @@
        (equal (judged p 0 0 -1 -1 0 -1) "0 18446744073709551615 18446744073709551615")
        (equal (judged p 5 -1 0 5 5 0) "3 1048576 0") (equal (judged p 5 -1 0 5 -1 0) "0 1048576 0")))
 
+;; IEEE-754 signed zero is valid for temperature and min_p. Dirty ABI padding after top_k must not count
+;; as part of that int32 argument, and validation must not raise FE_INVALID for signaling NaNs.
+(def- check-sampling-adversarial ((p int)) -> bool (!ffi !io)
+  (fc/write-sampling p 0.0 0 1.0 0.0 1.0 0)
+  (ffi-write-u64 p 0 9223372036854775808)
+  (let* ((temperature (fx= (sampling p 48) 0))
+         (_ (ffi-write-u64 p 0 0)) (_ (ffi-write-u64 p 24 9223372036854775808))
+         (minp (fx= (sampling p 48) 0))
+         (_ (ffi-write-u64 p 24 0)) (_ (ffi-write-i32 p 12 -1))
+         (padding (fx= (sampling p 48) 0))
+         (_ (c-feclearexcept (k-fe-invalid))) (_ (ffi-write-u64 p 16 9218868437227405313))
+         (snan (and (fx= (sampling p 48) 1) (fx= (c-fetestexcept (k-fe-invalid)) 0))))
+    (if temperature nil (fail "JNI sampling negative-zero temperature"))
+    (if minp nil (fail "JNI sampling negative-zero min_p"))
+    (if padding nil (fail "JNI sampling ignores top_k ABI padding"))
+    (if snan nil (fail "JNI sampling signaling-NaN top_p is rejected without FE_INVALID"))
+    (and temperature minp padding snan)))
+
 ;; The driver runs the production object under each compiler, sanitizer and Memcheck.
 (def- check-native () -> bool (!ffi !io)
   (let* ((p (fc/xalloc 8192))
          (ok (and (not (= p 0)) (check-slots p) (fuzz-jni p 10000 72871)
-                  (check-buffers) (check-sampling p) (check-strings p) (check-steps p) (check-host p))))
+                  (check-buffers) (check-sampling p) (check-sampling-adversarial p) (check-strings p) (check-steps p) (check-host p))))
     (fc/xfree p)
     (if ok (print "[PASS] jni_native: 64 slots, busy/ABA/retirement, sampling and 10000 boundary cases")
       (fail "jni_native slot, fuzz, buffer, sampling, text or call contract, or the Apple timing host's options or verdict"))
