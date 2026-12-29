@@ -27,8 +27,14 @@
   (if (null names) acc
     (sum-gz-bytes dir (cdr names) (+ acc (gz-bytes (cat dir "/" (car names)))))))
 
-;; Build strict CSP static AOT index.html (connect-src 'self'; img-src 'self').
-(def- render-index-html () -> str
+;; Preload links for the modules called names in the folder dir.
+(def- module-links ((dir str) (names (list str))) -> str
+  (if (null names) ""
+    (cat "<link rel=\"modulepreload\" href=\"" dir (car names) "\">\n" (module-links dir (cdr names)))))
+
+;; Build strict CSP static AOT index.html (connect-src 'self'; img-src 'self'). It asks for all files of the start together;
+;; else each level of the imports is one more round trip, and the Wasm modules come last.
+(def- render-index-html ((core-js (list str)) (kit-js (list str))) -> str
   (cat "<!doctype html>\n<html lang=\"en\">\n<head>\n"
        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'\">\n"
        "<meta charset=\"utf-8\">\n"
@@ -37,6 +43,10 @@
        "<title>AlienTouch Kit Showcase (AOT Wasm32)</title>\n"
        "<link rel=\"stylesheet\" href=\"./styles.css\">\n"
        "<link rel=\"stylesheet\" href=\"./touch_kit/web/touch_kit.css\">\n"
+       (module-links "./touch/web/" core-js)
+       (module-links "./touch_kit/web/" kit-js)
+       "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"./alien_touch_core.wasm\">\n"
+       "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"./showcase.aot.wasm\">\n"
        "<script type=\"module\" src=\"./boot.mjs\"></script>\n"
        "</head>\n<body>\n<div id=\"app\"></div>\n"
        "<noscript>AlienTouch Kit Showcase requires JavaScript and WebAssembly.</noscript>\n"
@@ -103,6 +113,7 @@
          (frags (bc/load-mob-frags root (bc/mob-frag-names) nil))
          (core-js-files (list "am_web_protocol.mjs" "am_web_codec.mjs" "am_web_measure.mjs"
                               "am_web_native.mjs" "am_web_gestures.mjs" "am_web_reconciler.mjs" "am_web_host.mjs"))
+         (kit-js-files (list "touch_kit_web.mjs" "touch_kit_scroll.mjs"))
          (out-touch-web (cat out-dir "/touch/web"))
          (out-tk-web (cat out-dir "/touch_kit/web"))
          (out-assets (cat out-dir "/assets"))
@@ -125,11 +136,11 @@
                                     (cat web-core "/build_wasm.aln") "--aot-core" "--out-dir" out-dir))
       ;; 3. Stage ONLY the actually loaded split core Web JS modules, companion adapter + opt-in scroll, assets, and shell.
       (bc/copy-files "build_web" web-core out-touch-web core-js-files)
-      (bc/copy-files "build_web" tk-web out-tk-web (list "touch_kit_web.mjs" "touch_kit_scroll.mjs" "touch_kit.css"))
+      (bc/copy-files "build_web" tk-web out-tk-web (cons "touch_kit.css" kit-js-files))
       (bc/write-all-cards "build_web" out-assets)
       (need (sh/write-atomic (cat out-dir "/boot.mjs") (render-boot-mjs) 420) "write boot.mjs failed")
       (need (sh/write-atomic (cat out-dir "/styles.css") (render-styles-css) 420) "write styles.css failed")
-      (need (sh/write-atomic (cat out-dir "/index.html") (render-index-html) 420) "write index.html failed")
+      (need (sh/write-atomic (cat out-dir "/index.html") (render-index-html core-js-files kit-js-files) 420) "write index.html failed")
       ;; 4. Enforce showcase.aot.wasm + split companion adapter budgets and report actual cold graph layers separately.
       (let* ((app-raw (len aot-bytes))
              (app-gz (gz-bytes aot-path))

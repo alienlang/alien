@@ -11,6 +11,7 @@
 (import web_bridge :as b)
 (import alienpic_e2e_ops :as aops)
 (import web_test_helpers :as h)
+(import page_start_mods.browser_start :as bs)
 
 ;; True when JSON string vector contains a single text node containing all substrings in needles.
 (def- texts-has-all ((xs (vec any)) (needles (list str)) (i i64)) -> bool
@@ -428,9 +429,56 @@
       (h/chk (j/jget-bool r "ok" nil) (cat "shim op #" (str i) " failed: " (j/jget-str r "err" "")))
       (check-all-shim-ok res (fx+ i 1)))))
 
+;; Start the built page in a real browser. prefix is the folder of the release files.
+(def- verify-page-start ((root str) (node-bin str) (dist str) (gen str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((browser (bs/find-browser)) (v (cat "/v/" gen "/")))
+    (if (null browser) (progn (print "[SKIP] AlienPic page start: headless browser not found") t)
+      (bs/check-start node-bin root browser dist (cat v "alienpic_web.mjs")
+        (list (cat v "alien_touch_web.mjs") (cat v "alien_touch_core.wasm") (cat v "alienpic.aot.wasm"))
+        ">Refresh</button>" "AlienPic page start"))))
+
+;; Run a build tool of the checkout and expect success.
+(def- build-with ((root str) (args (list str))) -> bool !exec
+  (let ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")) args) "")))
+    (h/chk-eq-i (at r 0) 0 (cat (car args) " failed: " (at r 2)))))
+
+;; Copy the files called names from one directory to another.
+(def- copy-all ((from str) (to str) (names (list str))) -> bool (!fs !fs-ro)
+  (if (null names) t
+    (progn (write-file (sh/path-join to (car names)) (read-file (sh/path-join from (car names))))
+           (copy-all from to (cdr names)))))
+
+;; URL paths of the files called names in the folder dir.
+(def- rooted ((dir str) (names (list str))) -> (list str)
+  (if (null names) nil (cons (cat dir (car names)) (rooted dir (cdr names)))))
+
+;; Start the other pages that load an app: those of the bytecode VM and of a packed app, both with AlienPic, and the showcase.
+(def- verify-other-starts ((root str) (node-bin str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((browser (bs/find-browser)) (vm (sh/path-join tmp "vm")) (web (sh/path-join root "ext/touch/web"))
+         (cli (sh/path-join root "examples/touch/touch_cli.aln")) (app (sh/path-join root "examples/alienpic/alienpic.aln"))
+         (mods (list "am_web_codec.mjs" "am_web_protocol.mjs" "am_web_measure.mjs" "am_web_native.mjs" "am_web_reconciler.mjs" "am_web_gestures.mjs")))
+    (if (null browser) (progn (print "[SKIP] VM and packed page start: headless browser not found") t)
+      (progn
+        (h/chk (sh/mkdir-p vm) "mkdir vm")
+        (copy-all web vm (cons "index.html" (cons "manifest.webmanifest" (cons "sw.js" (cons "am_web_host.mjs" mods)))))
+        (build-with root (list (sh/path-join web "build_wasm.aln") "--release" "--out-dir" vm "--test-no-search"))
+        (build-with root (list cli "build" app "--target" "ambc" "--out" vm))
+        (write-file (sh/path-join vm "alienpic.ambc") (read-file (sh/path-join vm "app.ambc")))
+        (bs/check-start node-bin root browser vm "/am_web_host.mjs"
+          (rooted "/" (append mods (list "alien_touch_vm.wasm" "alienpic.ambc"))) ">Refresh</button>" "VM page start")
+        (build-with root (list cli "pack" app "--target" "web" "--out" tmp "--name" "AlienPic" "--allow-a11y-warn"))
+        (bs/check-start node-bin root browser (sh/path-join tmp "web") "/boot.mjs"
+          (list "/alien_touch_web.mjs" "/alien_touch_core.wasm" "/app.aot.wasm") ">Refresh</button>" "Packed page start")
+        (build-with root (list (sh/path-join root "examples/touch_kit_showcase/build_web.aln") "--out" (sh/path-join tmp "kit")))
+        (bs/check-start node-bin root browser (sh/path-join tmp "kit") "/boot.mjs"
+          (append (rooted "/touch/web/" (cons "am_web_host.mjs" mods))
+                  (rooted "/" (list "touch_kit/web/touch_kit_web.mjs" "touch_kit/web/touch_kit_scroll.mjs" "alien_touch_core.wasm" "showcase.aot.wasm")))
+          ">Theme</button>" "Showcase page start")))))
+
 ;; Run full AlienPic E2E verification against an existing dist directory.
-(def- run-on-dist ((root str) (node-bin str) (dist str)) -> i64 (!io !fs-ro !exec)
+(def- run-on-dist ((root str) (node-bin str) (dist str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((ga (verify-static-bundle dist))
+         (_ (verify-page-start root node-bin dist (car ga)))
          (vdir (sh/path-join dist (cat "v/" (car ga))))
          (alien-txt (utf8-bytes (list 240 159 145 189 32) (strbuf-new 5)))
          (fire-txt (utf8-bytes (list 240 159 148 165 32) (strbuf-new 5)))
@@ -503,4 +551,5 @@
                                           (sh/path-join root "examples/alienpic/build_web.aln") "--out-dir" tmp) "")))
                (h/chk-eq-i (at rb 0) 0 (cat "build_web.aln failed: " (at rb 2)))
                (sh/with-temp-dir "alienpic-lists" (lambda ((top str)) -> bool (verify-photo-list-gates root top)))
+               (sh/with-temp-dir "page-starts" (lambda ((d str)) -> bool (verify-other-starts root node-bin d)))
                (run-on-dist root node-bin tmp))))))))

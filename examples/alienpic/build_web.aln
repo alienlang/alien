@@ -73,6 +73,10 @@
          "<meta name=\"alienpic-app-wasm\" content=\"" base "alienpic.aot.wasm\">"
          "<meta name=\"alienpic-assets\" content=\"./media/" mgen "/\">"
          "<title>AlienPic</title>"
+         ;; Ask for all files of the start together: else the glue is read first, then its import, and then both Wasm modules.
+         "<link rel=\"modulepreload\" href=\"" base "alien_touch_web.mjs\">"
+         "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"" base "alien_touch_core.wasm\">"
+         "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"" base "alienpic.aot.wasm\">"
          "<link rel=\"manifest\" href=\"./manifest.webmanifest\">"
          "<link rel=\"stylesheet\" href=\"" base "styles.css\">"
          "<script type=\"module\" src=\"" base "alienpic_web.mjs\"></script>"
