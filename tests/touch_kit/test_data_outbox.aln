@@ -225,13 +225,21 @@
                      (kd/outbox-is-acked? c4 "h") (kd/outbox-is-acked? c4 "t")
                      (fx= (kd/outbox-acked-count c5) 3) (not (kd/outbox-is-acked? c5 "h"))
                      (kd/outbox-is-acked? c5 "t") (kd/outbox-is-acked? c5 "e-1")))
-         (empty-ack (match (kd/outbox-ack c0 "none") ((kd/OutboxNotFound _) t) (_ nil))))
+         (empty-ack (match (kd/outbox-ack c0 "none") ((kd/OutboxNotFound _) t) (_ nil)))
+         ;; An ack keeps max-pending -1 but turns anything lower, which only make-outboxstate can store, into 0.
+         (acked-cap (lambda ((m i64)) -> i64
+                      (match (kd/outbox-ack (kd/make-outboxstate (kd/outboxstate-pending-by-id c2) (kd/outboxstate-pend-nodes c2)
+                                              1 2 3 m (map) (map) 1 1 3) "h")
+                        ((kd/OutboxAckOk s _) (kd/outboxstate-max-pending s))
+                        (_ 999))))
+         (cap-ok (and (fx= (funcall acked-cap 7) 7) (fx= (funcall acked-cap -1) -1) (fx= (funcall acked-cap -2) 0))))
     (fx+ (chk ids-ok "outbox-op-id-valid? length 1..64 and printable ASCII 32..126 boundaries")
          (fx+ (chk caps-ok "outbox-init-caps clamps max-pending=256 and max-dedup=1024")
               (fx+ (chk c-full "cap=2 rejects 3rd enqueue without advancing next_seq")
                    (fx+ (chk has-ok "has-pending?/is-acked?/get-pending lookups")
                         (fx+ (chk ev-ok "head/tail/last ack clears bounds and dedup=3 evicts oldest")
-                             (chk empty-ack "ack on empty outbox returns NotFound"))))))))
+                             (fx+ (chk cap-ok "ack max-pending normalization")
+                                  (chk empty-ack "ack on empty outbox returns NotFound")))))))))
 
 ;; Compare every byte with an independent scalar class at each position, not with scanner logic.
 (def- check-id-bytes ((base str) (pos i64) (b i64) (fails i64)) -> i64 !io
@@ -331,7 +339,10 @@
        (fx+ (chk (fx= (kd/outbox-pending-count obr) 2) "ooo C/D reopen pending count == 2")
             (fx+ (chk (fx= (len drained) 2) "ooo C/D reopen drained len == 2")
                  (fx+ (chk (equal (kd/outboxop-client-op-id (nth 0 drained)) "op-C") "ooo C/D reopen FIFO[0] == op-C")
-                      (fx+ (chk (equal (kd/outboxop-client-op-id (nth 1 drained)) "op-D") "ooo C/D reopen FIFO[1] == op-D")
+                      (fx+ (chk (and (equal (kd/outboxop-client-op-id (nth 1 drained)) "op-D")
+                                     (fx= (kd/outboxop-seq (nth 0 drained)) 3) (fx= (kd/outboxop-seq (nth 1 drained)) 4)
+                                     (fx= (kd/outboxstate-pend-head obr) 3) (fx= (kd/outboxstate-pend-tail obr) 4))
+                                "ooo C/D reopen FIFO[1] == op-D, seqs 3 and 4")
                            (fx+ (chk (not (null (kd/outbox-get-pending obr "op-C"))) "ooo C/D reopen get-pending op-C")
                                 (fx+ (chk (fx= (kd/outboxstate-next-seq obr) 5) "ooo C/D reopen monotonic next_seq == 5")
                                      (fx+ (chk (fx= (kd/outbox-acked-count obr) 2) "ooo C/D reopen acked count == 2")
