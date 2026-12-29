@@ -149,7 +149,7 @@
 ;; Core SecretSlot header, allocator spinlock, per-slot seqlock write helpers, and lazy table allocator.
 (def- xa-air-rt-w1d-sslot-core ()
   '(
-    (routine "rt_w1d_sslot_hdr" () -> (i64) (attrs noguard noinline) (ret (val->i64 (data "rt_d_sslot_hdr"))))
+    (routine "rt_w1d_sslot_hdr" () -> (i64) (attrs noguard no-tc noinline) (ret (val->i64 (data "rt_d_sslot_hdr"))))
     (parse-s "rt_w1d_sslot_lock" () () (attrs noguard)
       "(routine\"rt_w1d_sslot_lock\"()->()(attrs noguard)(impl(wasm32(ret))(portable(let((lp ptr(i64->ptr(
   call\"rt_w1d_sslot_hdr\"))))(while(== 1 1)(let-mv((old i64)(ok b1))(cas i64 lp 0 0 1)(if ok(break)))(

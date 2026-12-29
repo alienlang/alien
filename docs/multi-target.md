@@ -872,9 +872,34 @@ The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows T
   - Immediate next-trim probes fire on direct drops of LOS, `>= 64 KiB` old-gen, `>= 64 KiB` actor `sbin`, or `ext-bytes` roots backed by `>= 64 KiB`/LOS strings (with a different backing), and on `>= 64 KiB` map/vec shrinks (`>= 2048` map entries or `>= 8192` vec elements).
   - Wrapping a dropped value in a retaining cons is a 0-GC no-op; other pointer-bearing container drops and `< 64 KiB` old-gen leaf drops mark the thread dirty without resetting backoff (up to every 32 trims until a profitable probe, major GC, or threshold allocation resets it).
   - Returns advised bytes `>= 0`, or `-1` if uninitialized, active/reentrant, holding a taken FFI handle, or OOM. On Win64, returns `-1` if uninitialized or active and `0` when idle.
+- **`fork()` on Linux, Android and macOS:**
+  - Supported is the standard `fork()`, which runs `pthread_atfork` handlers. The first call into a library registers one
+    bracket: a `fork()` waits until no other thread holds a runtime lock, so the child can attach threads, call exports,
+    run `pmap`, futures and actors, and shut the library down.
+    [`lib_cold_attach_syscall_test.aln`](../tests/multi_target/lib_objects/lib_cold_attach_syscall_test.aln) forks against
+    8 threads that attach and detach, during library init and during shutdown.
+  - Not supported, because no handler runs: `_Fork()`, `vfork()`, a raw `fork` or `clone` system call, a shared object
+    linked with `-nostartfiles` (it has no `__dso_handle`), a static musl link without `-u pthread_atfork`, and Android
+    below API level 23. A child made that way must not call the library; `exec` and `_exit` are fine.
+  - Let the first call into the library return before another thread forks, for example by calling `<pfx>alien_lib_init()`
+    at startup. A `fork()` that is already running its handlers does not see one registered meanwhile.
+  - `pthread_atfork` handlers that the application registered before its first call into the library must not call into it.
+    They run while the library's locks are held (child and parent handlers run before the library's own).
+  - The child keeps the calling thread and its state. Actors, pool workers, node connections and listeners of the parent
+    are gone there, and memory owned by the missing threads stays mapped. An init that another thread was running starts
+    over on the next call. An `io_uring` handle opened before the fork is closed in the child.
+  - A future that another thread was computing never completes in the child. A `fork()` made inside `pmap` or another
+    parallel form is not supported.
+  - An `--acr --lib` child can call exports, but not ones that need the scheduler: its threads exist only in the parent.
+  - Call `<pfx>alien_otel_after_fork()` in the child of an `--otel` library, as before.
+  - On Linux the first call also allocates and frees one byte, so that a `malloc` with its own fork handlers (such as
+    jemalloc) registers them first and is locked last.
+  - A macOS dynamic library stays loaded after its first call, because macOS never removes fork handlers. `dlclose()` then
+    has no effect, and a call after `<pfx>alien_lib_shutdown()` starts the library again.
 - **Host quiescence & `dlclose` contract:**
   - Before `<pfx>alien_lib_shutdown()` or `dlclose()`, the host **must quiesce** all concurrent calls into the library and join worker threads or call `<pfx>alien_lib_thread_detach()` on every calling thread.
   - `<pfx>alien_lib_shutdown()` returns `-1` (`EBUSY`) if any attached thread remains; otherwise it deletes `pthread_key_t`, unmaps permanent slabs, and destroys Darwin futex mutexes/condvars with zero leaks across `dlopen`/`dlclose` cycles.
+  - A successful `<pfx>alien_lib_shutdown()` also unbinds the registry passed to `<pfx>alien_ext_bytes_bind_registry()`. The host may free that registry afterwards, and has to bind one again if it restarts the library.
 
 ## 4. Apple Silicon Mach-O Embedding (macOS, iOS & Swift/Xcode)
 

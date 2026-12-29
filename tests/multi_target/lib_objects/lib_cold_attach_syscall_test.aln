@@ -11,6 +11,9 @@
 ;;;      0 /proc/self/maps opens and at most 1 /proc/self/auxv open across init + first call + ext-bytes + workers.
 ;;;   4. 3x dlopen -> init -> call -> ext-bytes -> detach -> shutdown -> dlclose cycles.
 ;;;   5. Cross-target .o builds and import/disassembly audits across Linux, Android, Apple, and Win64.
+;;;   6. fork() in every library flavor (`--lib` with gs and r15, `--strict-c-abi`, `--lib-shared-rt`, `--acr`, Android):
+;;;      against 8 threads that attach, call and detach, with a busy worker pool, during init and shutdown, after the host
+;;;      freed a bound ext-bytes registry, and while another thread holds an actor or message lock. 0 hangs or crashes. The macOS parking buckets are checked under qemu-aarch64.
 
 (import sh :as sh)
 (import str :as s)
@@ -439,6 +442,313 @@
                    win-ok)))))
     (lca-run-a64-live s3 dir a64-lin)))
 
+;; Alien --lib source of the fork suite: an allocating call and one that needs the worker pool.
+(def- lca-fork-src () -> str
+  (cat
+    "(def rep ((n int) (acc str)) -> str (if (<= n 0) acc (rep (- n 1) (cat acc (str n)))))\n"
+    "(def af-sum ((n int)) -> int (len (rep n \"\")))\n"
+    "(def sq ((x any)) -> any (* x x))\n"
+    "(def total ((xs any) (acc int)) -> int (if (null xs) acc (total (cdr xs) (+ acc (car xs)))))\n"
+    "(def af-pmap ((n int)) -> int (!actors !try) (total (pmap sq (list n 2 3 4 5 6 7 8)) 0))\n"
+    "(export-c \"af_sum\" af-sum ((n i64)) -> i64)\n"
+    "(export-c \"af_pmap\" af-pmap ((n i64)) -> i64)\n"))
+
+;; More calls for the libraries without --acr: nested parallel work (its results use the small-message slab), actors with
+;; monitors, and an io_uring ring.
+(def- lca-fork-src-rt () -> str
+  (cat
+    "(def af-row ((x int)) -> any (par-let ((a (list x 1)) (b (list x 2))) (cons a b)))\n"
+    "(def af-nest ((n int)) -> int (len (par-let ((a (af-row n)) (b (af-row 2)) (c (af-row 3))) (list a b c))))\n"
+    "(def af-id () -> int !actors (let ((s (str (self)))) (int (sub s 8 (- (len s) 1)))))\n"
+    "(def af-msgs ((n int)) -> int !actors\n"
+    "  (if (<= n 0) 0 (progn (send (self) (list n 1 2)) (+ (total (recv) -3) (af-msgs (- n 1))))))\n"
+    "(def af-mon ((id int)) -> int (!actors !net) (progn (monitor (make-pid 0 id)) 1))\n"
+    "(def af-ring () -> int !fs (uring-open 8))\n"
+    "(def af-ring-use ((h int)) -> int !fs (uring-ring-pwrite-sync h 1 (vec) (vec) 0))\n"
+    "(export-c \"af_nest\" af-nest ((n i64)) -> i64)\n"
+    "(export-c \"af_id\" af-id () -> i64)\n"
+    "(export-c \"af_msgs\" af-msgs ((n i64)) -> i64)\n"
+    "(export-c \"af_mon\" af-mon ((id i64)) -> i64)\n"
+    "(export-c \"af_ring\" af-ring () -> i64)\n"
+    "(export-c \"af_ring_use\" af-ring-use ((h i64)) -> i64)\n"))
+
+;; Library whose init calls back into the host.
+(def- lca-fork-src-init () -> str
+  (cat
+    "(extern-c hook \"af_hook\" ((n i64)) -> i64)\n"
+    "(hook 1)\n"
+    "(def rep ((n int) (acc str)) -> str (if (<= n 0) acc (rep (- n 1) (cat acc (str n)))))\n"
+    "(def af-sum ((n int)) -> int (len (rep n \"\")))\n"
+    "(export-c \"af_sum\" af-sum ((n i64)) -> i64)\n"))
+
+;; C host of the fork suite, part 1: `c`/`p` N forks against 8 threads that attach, call (`p`: also into the worker pool)
+;; and detach.
+(def- lca-fork-host-c1 () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <pthread.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <sys/mman.h>\n"
+    "#include <sys/socket.h>\n"
+    "#include <sys/wait.h>\n"
+    "#include <unistd.h>\n"
+    "#include \"fork.h\"\n"
+    "#ifdef INIT\n"
+    "#define af_pmap(n) 204\n"
+    "#define af_msgs(n) 0\n"
+    "#define af_nest(n) 0\n"
+    "#define af_mon(n) 0\n"
+    "#define af_id() 0\n"
+    "#define af_ring() 0\n"
+    "#define af_ring_use(h) 0\n"
+    "static int64_t rt_hs_slots[32], rt_actor_buckets[1024], rt_pool_l0_scratch;\n"
+    "#elif !defined(ACR)\n"
+    "extern int64_t rt_hs_slots[32], rt_actor_buckets[1024], rt_pool_l0_scratch;\n"
+    "#endif\n"
+    "static volatile int stop, go, kid, hook;\n"
+    "static int pool, id;\n"
+    "static int child(void);\n"
+    "static int reap(pid_t p) { int st = 0; return p < 0 || waitpid(p, &st, 0) != p || st; }\n"
+    "static void call(void) { if (af_sum(20) != 31 || (pool && af_pmap(1) != 204)) _exit(9); }\n"
+    "static void *once(void *a) { call(); if (kid == 1) { kid = 2; _exit(child()); } alien_lib_thread_detach(); return a; }\n"
+    "static void *churn(void *a) { while (!stop) once(a); return a; }\n"
+    "/* What every child must manage within 20 s: attach two new threads, call, detach and shut down. */\n"
+    "static int child(void) {\n"
+    "  pthread_t q[2]; alarm(20);\n"
+    "  for (int i = 0; i < 2; i++) pthread_create(&q[i], 0, once, 0);\n"
+    "  for (int i = 0; i < 2; i++) pthread_join(q[i], 0);\n"
+    "  once(0); return alien_lib_shutdown() ? 7 : 0; }\n"
+    "static int storm(int n) {\n"
+    "  pthread_t t[8]; int bad = 0;\n"
+    "  for (int i = 0; i < 8; i++) pthread_create(&t[i], 0, churn, 0);\n"
+    "  for (; n > 0 && !bad; n--) { pid_t p = fork(); if (!p) _exit(child()); bad = reap(p); }\n"
+    "  stop = 1; for (int i = 0; i < 8; i++) pthread_join(t[i], 0);\n"
+    "  return bad; }\n"))
+
+;; C host of the fork suite, part 2.
+;;   i 1|2 fork inside the library init, by its own thread or another one, while a second thread waits for that init
+;;   s N   fork during alien_lib_shutdown, at N different moments
+;;   r     fork with a bound ext-bytes registry, then again after a shutdown and an munmap of that registry
+;;   h     fork while another thread holds the monitor lock of this thread's actor, or the small-message slab lock
+;;   m     fork while another thread monitors this thread's actor; the child must not walk the list of watchers
+;;   o     a child that uses and shuts down its copy leaves the parent's sockets and io_uring ring alone
+(def- lca-fork-host-c2 () -> str
+  (cat
+    "int64_t af_hook(int64_t n) {\n"
+    "  if (hook && !kid) { go = 1; usleep(20000); if (hook == 1) { kid = !fork(); if (!kid) { int st = 1; wait(&st); hook = st ? 9 : 3; } } }\n"
+    "  return n; }\n"
+    "int af_slow_wait(pthread_cond_t *c, pthread_mutex_t *m) { usleep(40000); return pthread_cond_wait(c, m); }\n"
+    "static int init(int m) {\n"
+    "  pthread_t t[2]; int bad = 0; hook = m; pthread_create(&t[0], 0, once, 0); while (!go) {}\n"
+    "  pthread_create(&t[1], 0, once, 0);\n"
+    "  if (m == 2) { usleep(5000); pid_t p = fork(); if (!p) { kid = 2; _exit(child()); } bad = reap(p); }\n"
+    "  for (int i = 0; i < 2; i++) pthread_join(t[i], 0);\n"
+    "  return bad || hook == 9; }\n"
+    "#ifndef ACR\n"
+    "static void *down(void *a) { if (alien_lib_shutdown()) _exit(7); return a; }\n"
+    "static int shut(int n) {\n"
+    "  int bad = 0; pool = 1;\n"
+    "  for (int i = 0; i < n && !bad; i++) { pid_t r = fork();\n"
+    "    if (!r) { pthread_t t; alarm(60); once(0); pthread_create(&t, 0, down, 0); usleep(i % 64 * 8);\n"
+    "      for (int k = 0; k < 2 && !bad; k++) { pid_t p = fork(); if (!p) _exit(alien_lib_init() ? 0 : child()); bad = reap(p); }\n"
+    "      pthread_join(t, 0); _exit(bad); }\n"
+    "    bad = reap(r); }\n"
+    "  return bad; }\n"
+    "static int reg(void) {\n"
+    "  ExtBytesRegistry *r = mmap(0, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); uint64_t v = 0; pid_t p;\n"
+    "  if (alien_ext_bytes_registry_init(r, 128, 1) || alien_ext_bytes_bind_registry(r)) return 1;\n"
+    "  if (alien_ext_bytes_va_reserve(4096, &v) || alien_ext_bytes_va_release(v)) return 2;\n"
+    "  if (!(p = fork())) _exit(child()); if (reap(p)) return 3;\n"
+    "  once(0); if (alien_lib_shutdown() || munmap(r, 4096)) return 4;\n"
+    "  if (!(p = fork())) _exit(0); return reap(p); }\n"
+    "static void *hold(void *a) {\n"
+    "  while (__atomic_exchange_n((int64_t *)a, 1, 5)) {}\n"
+    "  go = 1; usleep(20000); __atomic_store_n((int64_t *)a, 0, 5); return 0; }\n"
+    "static int held(void) {\n"
+    "  pthread_t t; pool = 1; call(); id = af_id(); if (af_msgs(1) != 1 || af_mon(id) != 1) return 1;\n"
+    "  char *act = (char *)(rt_actor_buckets[id & 1023] & 0xffffffffffff), *lk[2] = { act + 48, (char *)rt_pool_l0_scratch + 2128 };\n"
+    "  if (*(int64_t *)act != id || !rt_pool_l0_scratch) return 2;\n"
+    "  for (int k = 0; k < 2; k++) { go = 0; pthread_create(&t, 0, hold, lk[k]); while (!go) {}\n"
+    "    pid_t p = fork(); if (!p) { alarm(20); _exit(af_nest(7) != 3 || af_msgs(3) != 6 || alien_lib_thread_detach() ? 6 : child()); }\n"
+    "    pthread_join(t, 0); if (reap(p)) return 3 + k; }\n"
+    "  return 0; }\n"
+    "static void *watch(void *a) { if (af_mon(id) != 1) _exit(8); go = 1; while (!stop) usleep(100); alien_lib_thread_detach(); return a; }\n"
+    "static int mons(void) {\n"
+    "  pthread_t t; call(); id = af_id(); pthread_create(&t, 0, watch, 0); while (!go) {}\n"
+    "  int64_t *act = (int64_t *)(rt_actor_buckets[id & 1023] & 0xffffffffffff); while (act && *act != id) act = (int64_t *)act[1];\n"
+    "  if (!act || !act[7]) return 1;\n"
+    "  pid_t p = fork(); if (!p) { int64_t *w = (int64_t *)act[7]; if (w) w[1] = 8; /* a walk past this node crashes */\n"
+    "    alarm(20); _exit(alien_lib_thread_detach() ? 6 : w ? 5 : child()); }\n"
+    "  int bad = reap(p); stop = 1; pthread_join(t, 0); return bad; }\n"
+    "static int own(void) {\n"
+    "  int s[2]; char b; int64_t h = af_ring(); if (h <= 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, s)) return 1;\n"
+    "  rt_hs_slots[3] = s[0] + 1; pid_t p = fork();\n"
+    "  if (!p) _exit(af_ring_use(h) != -22 || af_ring_use(af_ring()) || alien_lib_thread_detach() ? 5 : child());\n"
+    "  return reap(p) || af_ring_use(h) || write(s[0], \"x\", 1) != 1 || read(s[1], &b, 1) != 1; }\n"
+    "#endif\n"
+    "int main(int c, char **v) {\n"
+    "  int n = atoi(v[2]); alarm(170);\n"
+    "  switch (*v[1]) {\n"
+    "    case 'p': pool = 1; case 'c': return storm(n);\n"
+    "    case 'i': return init(n);\n"
+    "#ifndef ACR\n"
+    "    case 's': return shut(n);\n"
+    "    case 'r': return reg();\n"
+    "    case 'h': return held();\n"
+    "    case 'm': return mons();\n"
+    "    case 'o': return own();\n"
+    "#endif\n"
+    "  }\n"
+    "  return 99; }\n"))
+
+;; Build fixture `name` from `src` with `opts`, `defs` for the C host and `syms` for objcopy, and return `(ok . binary)`.
+(def- lca-fork-build ((dir str) (gcc str) (oc str) (name str) (src str) (opts (list str)) (defs (list str)) (syms (list str))) -> any (!io !fs !fs-ro !exec)
+  (let* ((d (cat dir (cat "/" name))) (obj (cat d "/fork.o")) (rt (cat d "/fork_rt.o")) (bin (cat d "/fork"))
+         (_m (lca-run (list "mkdir" "-p" d)))
+         (_s (write-file (cat d "/fork.aln") src))
+         (_c (write-file (cat d "/fork.c") (cat (lca-fork-host-c1) (lca-fork-host-c2))))
+         (rt-p (and (pairp opts) (equal (car opts) "--lib-shared-rt")))
+         (b (lca-run (append (list "build/alien" "--file" (cat d "/fork.aln") "--lib" "-O2" "--out-obj" obj
+                               "--emit-header" (cat d "/fork.h")) opts)))
+         (r (if rt-p (lca-run (list "build/alien" "--lib" "--emit-lib-rt" "--rt-from" obj "--out-obj" rt)) (vec 0 "" "")))
+         (o (if (null syms) (vec 0 "" "") (lca-run (append (list oc) (append syms (list (if rt-p rt obj)))))))
+         (l (lca-run (append (list gcc "-O2" (cat d "/fork.c") obj) (append (if rt-p (list rt) nil) (append defs (list "-lpthread" "-o" bin)))))))
+    (cons (and (fx= (at b 0) 0) (fx= (at r 0) 0) (fx= (at o 0) 0) (fx= (at l 0) 0)) bin)))
+
+;; Run every `(mode count what)` of `modes` on the fixture `fx` built by lca-fork-build.
+(def- lca-fork-modes ((st (list i64)) (label str) (fx any) (modes list)) -> (list i64) (!io !fs-ro !exec)
+  (if (null modes) st
+    (let ((m (car modes)))
+      (lca-fork-modes
+        (tally3-check st (cat label (cat ": " (nth 2 m)))
+          (and (car fx) (fx= (at (lca-run (list (cdr fx) (nth 0 m) (nth 1 m))) 0) 0)))
+        label fx (cdr modes)))))
+
+;; Fork suite of one library flavor. The scheduler threads of --acr are not in a child, so only plain calls work there.
+(def- lca-fork-one ((st (list i64)) (dir str) (gcc str) (oc str) (label str) (opts (list str))) -> (list i64) (!io !fs !fs-ro !exec)
+  (let ((storm (list "c" "600" "600 forks against 8 attaching threads, 0 hangs")))
+    (if (and (pairp opts) (equal (car opts) "--acr"))
+      (lca-fork-modes st label (lca-fork-build dir gcc oc "acr" (lca-fork-src) opts (list "-DACR") nil) (list storm))
+      (let* ((fx (lca-fork-build dir gcc oc "rt" (cat (lca-fork-src) (lca-fork-src-rt)) opts nil
+                   (list "--globalize-symbol=rt_hs_slots" "--globalize-symbol=rt_actor_buckets" "--globalize-symbol=rt_pool_l0_scratch")))
+             (fi (lca-fork-build dir gcc oc "init" (lca-fork-src-init) opts (list "-DINIT")
+                   (list "--redefine-sym" "pthread_cond_wait=af_slow_wait")))
+             (s1 (lca-fork-modes st label fx
+                   (list storm
+                     (list "p" "20" "20 forks with a busy worker pool, 0 hangs")
+                     (list "s" "400" "800 forks during alien_lib_shutdown, 0 crashes")
+                     (list "r" "0" "fork after shutdown and munmap of a bound ext-bytes registry")
+                     (list "h" "0" "fork while another thread holds an actor monitor or small-message lock")
+                     (list "m" "0" "child detaches without walking the parent's watchers")
+                     (list "o" "0" "child leaves the parent's sockets and io_uring ring alone")))))
+        (lca-fork-modes s1 label fi
+          (list (list "i" "1" "fork by the thread that runs the library init, with a waiter")
+            (list "i" "2" "fork while another thread runs the library init")))))))
+
+;; Freestanding AArch64 host for a macOS library built as ELF (`--leaf-twin-elf`): stub libSystem functions, whose mutexes
+;; count misuse, and one real fork. Checks the 64 condvar buckets that macOS parks on without os_sync (`OS` 0): prepare
+;; locks those that exist, also while an init is still adding some, and the child builds them again, restarts an
+;; unfinished os_sync probe and can use, shut down and restart the library.
+(def- lca-fork-darwin-c () -> str
+  (cat
+    "typedef long i64; typedef unsigned long u64;\n"
+    "static void *tls; static i64 *tab; static void (*pre)(void), (*par)(void), (*chi)(void); static int regs, errs, inits, locks, unlocks, e, os;\n"
+    "static char *stk; static volatile int race, in, held, win, wins, pass, quit, done, forks, bad_forks, lock_destroyed, destroy_held;\n"
+    "__asm__(\".text\\n.global _start\\n_start:\\n bl main\\n mov x8,#94\\n svc #0\\n\");\n"
+    "static i64 sc(i64 n, i64 a, i64 b, i64 c, i64 d, i64 f, i64 g) { register i64 x8 __asm__(\"x8\") = n, x0 __asm__(\"x0\") = a, x1 __asm__(\"x1\") = b, x2 __asm__(\"x2\") = c, x3 __asm__(\"x3\") = d, x4 __asm__(\"x4\") = f, x5 __asm__(\"x5\") = g;\n"
+    " __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2), \"r\"(x3), \"r\"(x4), \"r\"(x5) : \"memory\"); return x0; }\n"
+    "int *__error(void) { return &e; } void _exit(int c) { sc(94, c, 0, 0, 0, 0, 0); for (;;) {} } i64 write(int f, const void *p, u64 n) { return sc(64, f, (i64)p, n, 0, 0, 0); } int close(int f) { return 0; }\n"
+    "int getpagesize(void) { return 4096; } int sched_yield(void) { return 0; } int madvise(void *a, u64 n, int x) { return 0; }\n"
+    "static int bad(int); void *mmap(void *a, u64 n, int p, int f, int d, i64 o) { if (n == 131072 && bad(4)) return (void *)-1; i64 r = sc(222, (i64)a, n, p, 0x22, d, o); return r < 0 && r > -4096 ? (void *)-1 : (void *)r; } int munmap(void *a, u64 n) { return sc(215, (i64)a, n, 0, 0, 0, 0); }\n"
+    "void *pthread_get_stackaddr_np(u64 t) { int x; return (void *)(((u64)&x + 65535) & ~65535UL); } u64 pthread_get_stacksize_np(u64 t) { return 4 << 20; }\n"
+    "static void nap(void) { i64 t[2] = { 0, 1000000 }; sc(101, (i64)t, 0, 0, 0, 0, 0); }\n"
+    "/* Init failure number k: it happens while the other thread is inside the fork bracket (`in`) or outside. */\n"
+    "static int bad(int k) { if (race != k) return 0; while (held != in) nap(); return 12; }\n"
+    "int pthread_mutex_init(i64 *m, void *a) { if (!inits++) tab = m; if (m == tab + 640 && bad(1)) return 12; m[0] = 1; return 0; }\n"
+    "/* The first destroy of a failed init leaves the other thread 20 ms for a whole fork bracket. */\n"
+    "int pthread_mutex_destroy(i64 *m) { i64 v = __atomic_exchange_n(m, 0, 5); if (v != 1) errs++; if (v == 2) destroy_held++;\n"
+    "  if (race && !win) { win = 1; wins++; for (int i = 0, p = pass; i < 20 && pass - p < 2; i++) nap(); } return 0; }\n"
+    "int pthread_mutex_lock(i64 *m) { i64 v; int n = 0; while ((v = __atomic_exchange_n(m, 2, 5)) == 2 && n++ < 2000) nap(); if (v != 1) errs++; if (!v) lock_destroyed++; locks++; return 0; }\n"
+    "int pthread_mutex_unlock(i64 *m) { if (__atomic_exchange_n(m, 1, 5) != 2) errs++; unlocks++; return 0; }\n"
+    "int pthread_cond_init(i64 *c, void *a) { return c == tab + 648 ? bad(2) : 0; } int pthread_cond_destroy(void *c) { return 0; }\n"
+    "void *dlsym(void *h, const char *s) { return os ? (void *)&sched_yield : 0; } void *dlopen(const char *p, int f) { return (void *)1; }\n"
+    "static unsigned mh[8] = { 0, 0, 0, 6 }; int dladdr(const void *a, void **i) { i[0] = \"x.dylib\"; i[1] = mh; return 1; }\n"
+    "int pthread_atfork(void (*a)(void), void (*b)(void), void (*c)(void)) { regs++; pre = a; par = b; chi = c; return 0; }\n"
+    "u64 pthread_self(void) { int x; return stk && (u64)&x - (u64)stk < 8 << 20 ? 65 : 64; } int pthread_key_create(unsigned *k, void (*d)(void *)) { *k = 0; return bad(3); } int pthread_key_delete(unsigned k) { tls = 0; return 0; }\n"
+    "void *pthread_getspecific(unsigned k) { return tls; } int pthread_setspecific(unsigned k, const void *p) { tls = (void *)p; return 0; }\n"
+    "int alien_lib_init(void), alien_lib_shutdown(void), alien_lib_thread_detach(void); i64 af_sum(i64); \n"
+    "#define B(i) (tab + 16 * (i))\n"
+    "static int kid(void) { int in0 = inits; chi(); if (!os && (inits != in0 + 64 || errs)) return 1; if (af_sum(20) != 31) return 2;\n"
+    "  for (int i = 0; i < 64; i++) if (!os && (B(i)[0] != 1 || B(i)[14] != 1)) return 3;\n"
+    "  if (alien_lib_thread_detach() || alien_lib_shutdown()) return 4; if (af_sum(20) != 31) return 5; /* dylib restarts */ return errs ? 6 : 0; }\n"
+    "/* Second thread of the RACE run: one fork bracket after the other, every fourth one with a real fork. */\n"
+    "__attribute__((used)) void forker(void) {\n"
+    "  while (!quit) { i64 p = -1; int st = 0; pre(); held = 1; nap(); nap(); if (pass % 4 == 3) p = sc(220, 17, 0, 0, 0, 0, 0);\n"
+    "    if (!p) { race = 0; tls = 0; errs = 0; chi(); sc(93, alien_lib_shutdown() || af_sum(20) != 31 || alien_lib_thread_detach() || alien_lib_shutdown() || errs, 0, 0, 0, 0, 0); }\n"
+    "    par(); held = 0; pass++; nap(); nap(); if (p > 0) { sc(260, p, (i64)&st, 0, 0, 0, 0); forks++; if (st) bad_forks++; } }\n"
+    "  done = 1; for (;;) sc(93, 0, 0, 0, 0, 0, 0); }\n"
+    "/* 40 inits fail while the other thread forks: at a mutex, a condvar, the thread key or the thread context. */\n"
+    "static int races(void) {\n"
+    "  if (alien_lib_thread_detach() || alien_lib_shutdown()) return 40; char *m = mmap(0, 8 << 20, 3, 0, -1, 0); stk = m;\n"
+    "  register i64 x8 __asm__(\"x8\") = 220, x0 __asm__(\"x0\") = 0x50f00, x1 __asm__(\"x1\") = (i64)m + (6 << 20), x2 __asm__(\"x2\") = 0, x3 __asm__(\"x3\") = 0, x4 __asm__(\"x4\") = 0;\n"
+    "  __asm__ volatile(\"svc #0\\n cbnz x0, 1f\\n bl forker\\n1:\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2), \"r\"(x3), \"r\"(x4) : \"memory\", \"x30\");\n"
+    "  for (int k = 0; k < 40; k++) { win = 0; in = k / 4 & 1; race = k % 4 + 1; int rc = alien_lib_init(); race = 0; if (!rc) return 41; if (k % 4 == 2 && alien_lib_shutdown()) return 42; }\n"
+    "  if (af_sum(20) != 31 || alien_lib_thread_detach() || alien_lib_shutdown()) return 43; quit = 1; while (!done) nap();\n"
+    "  return lock_destroyed ? 44 : destroy_held ? 45 : errs ? 46 : bad_forks ? 47 : wins != 40 || forks < 5 ? 48 : 0; }\n"
+    "int main(void) { __asm__ volatile(\"\" : : : \"memory\"); os = OS; if (af_sum(20) != 31 || regs != 1) return 10;\n"
+    "#ifdef RACE\n"
+    "  return races();\n"
+    "#endif\n"
+    "  pre(); if (locks != (os ? 0 : 64)) return 11; par(); if (unlocks != locks || errs) return 12;\n"
+    "  if (!os) { for (int i = 10; i < 64; i++) B(i)[14] = B(i)[0] = 0;  /* only 10 buckets exist yet */\n"
+    "    locks = unlocks = 0; pre(); if (locks != 10) return 13; for (int i = 10; i < 64; i++) { pthread_mutex_init(B(i), 0); B(i)[14] = 1; } par(); if (unlocks != 10 || errs) return 14; }\n"
+    "  for (int k = 0; k < 2 - os; k++) { int st = -1; pre(); if (k) tab[79] = 3; /* another thread is probing for os_sync */\n"
+    "    i64 p = sc(220, 17, 0, 0, 0, 0, 0);\n"
+    "    if (!p) { if (k) { chi(); st = tab[79] ? 7 : 0; } else st = kid(); sc(93, st, 0, 0, 0, 0, 0); }\n"
+    "    if (k) tab[79] = 2; par(); sc(260, p, (i64)&st, 0, 0, 0, 0); if (st) return 20 + 20 * k + (st >> 8); }\n"
+    "  if (alien_lib_thread_detach() || alien_lib_shutdown() || errs) return 15; return 0; }\n"))
+
+;; Link one lca-fork-darwin-c host with `cc` and run it: true on exit 0.
+(def- lca-fork-darwin-run ((args (list str)) (cc str) (qemu str) (exe str)) -> bool (!io !fs-ro !exec)
+  (and (fx= (at (lca-run (cons cc (append args (list "-O1" "-w" "-ffreestanding" "-fno-builtin" "-fno-stack-protector"
+                                                 "-mno-outline-atomics" "-nostdlib" "-static" "-o" exe)))) 0) 0)
+       (fx= (at (lca-run (list qemu "-cpu" "max" exe)) 0) 0)))
+
+;; Run lca-fork-darwin-c with and without os_sync under qemu-aarch64, then with a second thread that forks during failed
+;; inits (RACE).
+(def- lca-fork-darwin ((st (list i64)) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((label "aarch64-apple-darwin fork bracket (twin ELF, qemu-aarch64), condvar buckets and os_sync")
+         (clang (lca-find-home-tool "clang"))
+         (cc (if (null clang) (sh/which "aarch64-linux-gnu-gcc") clang))
+         (cc-args (if (null clang) nil (list "--target=aarch64-linux-gnu" "-fuse-ld=lld")))
+         (qemu (or (sh/find-qemu-aarch64) (lca-find-home-tool "qemu-aarch64")))
+         (src (cat dir "/dw.aln")) (hc (cat dir "/dw.c")) (obj (cat dir "/dw.o")) (exe (cat dir "/dw")))
+    (cond
+      ((null cc) (tally3-skip st label "clang"))
+      ((null qemu) (tally3-skip st label "qemu-aarch64"))
+      (t (let* ((_s (write-file src (cat "(def rep ((n int) (acc str)) -> str (if (<= n 0) acc (rep (- n 1) (cat acc (str n)))))\n"
+                                         "(def af-sum ((n int)) -> int (len (rep n \"\")))\n"
+                                         "(export-c \"af_sum\" af-sum ((n i64)) -> i64)\n")))
+                (_c (write-file hc (lca-fork-darwin-c)))
+                (b (lca-run (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin"
+                              "--leaf-twin-elf" "--lib" "-O2" "--caps" "ffi" "--file" src "--out-obj" obj))))
+           (tally3-check
+             (tally3-check st label (and (fx= (at b 0) 0) (lca-fork-darwin-run (append cc-args (list "-DOS=0" hc obj)) cc qemu exe)
+                                        (lca-fork-darwin-run (append cc-args (list "-DOS=1" hc obj)) cc qemu exe)))
+             "aarch64-apple-darwin fork() during 40 failed inits: 0 locks of a destroyed bucket, 0 destroys of a held one"
+             (and (fx= (at b 0) 0) (lca-fork-darwin-run (append cc-args (list "-DOS=0" "-DRACE" hc obj)) cc qemu exe))))))))
+
+;; Run the fork suite for each library flavor whose lifecycle code differs.
+(def- lca-fork-suite ((st (list i64)) (dir str) (gcc str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let ((oc (or (sh/which "objcopy") (lca-find-tool "llvm-objcopy" '("/opt/llvm/bin" "/usr/bin")))))
+    (if (null oc) (tally3-skip st "fork() checks of every --lib flavor" "objcopy")
+      (let* ((s1 (lca-fork-one st dir gcc oc "--lib" nil))
+             (s2 (lca-fork-one s1 dir gcc oc "--lib --strict-c-abi" (list "--strict-c-abi")))
+             (s3 (lca-fork-one s2 dir gcc oc "--lib --lib-tc=r15" (list "--lib-tc=r15")))
+             (s4 (lca-fork-one s3 dir gcc oc "--lib --lib-shared-rt" (list "--lib-shared-rt")))
+             (s5 (lca-fork-one s4 dir gcc oc "--lib x86-64-linux-android" (list "--target" "x86-64-linux-android"))))
+        (lca-fork-one s5 dir gcc oc "--acr --lib" (list "--acr"))))))
+
 ;; Entrypoint: build --lib objects, execute x86-64/Android/dlopen/AArch64 live and strace checks, and clean up scratch dir.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((dir (sh/mktemp-dir "lca-syscall"))
@@ -464,8 +774,9 @@
          (st0 (tally3-check (list 0 0 0) "x86-64-linux --lib .o (gs + r15) + header builds"
                 (and (fx= (at r-x64 0) 0) (fx= (at r-r15 0) 0))))
          (st1 (lca-cross-target-audits st0 alien src dir nm od))
+         (st1d (lca-fork-darwin st1 dir))
          (st2 (if (null gcc)
-                (tally3-skip st1 "live x86-64-linux, x86-64-linux-android, and dlopen C host checks" "gcc")
+                (tally3-skip st1d "live x86-64-linux, x86-64-linux-android, dlopen, and fork C host checks" "gcc")
                 (let* ((bin-lin (cat dir "/host_lin"))
                        (bin-r15 (cat dir "/host_r15"))
                        (bin-and (cat dir "/host_and"))
@@ -478,7 +789,7 @@
                        (rl3 (lca-run (list gcc "-shared" "-o" so-lin x64-obj "-lpthread")))
                        (rl4 (lca-run (list gcc "-O3" dl-c "-ldl" "-lpthread" "-o" bin-dl)))
                        (rl5 (lca-run (list gcc "-O3" (cat "-I" dir) dg-c x64-obj "-ldl" "-lpthread" "-o" bin-dg)))
-                       (sa (tally3-check st1 "gcc links x86-64-linux (gs + r15), android, dlopen, and degenerate-bounds hosts"
+                       (sa (tally3-check st1d "gcc links x86-64-linux (gs + r15), android, dlopen, and degenerate-bounds hosts"
                              (and (fx= (at rl1 0) 0) (fx= (at rl1b 0) 0) (fx= (at rl2 0) 0)
                                   (fx= (at rl3 0) 0) (fx= (at rl4 0) 0) (fx= (at rl5 0) 0))))
                        (sb (lca-run-x64-suite sa "x86-64-linux" bin-lin strace 0))
@@ -492,8 +803,10 @@
                        (se (tally3-check sd "x86-64-linux degenerate stack bounds (<16K/0/wrap/OOB) fail closed & exact 16K attaches"
                              (fx= (at rdg 0) 0)))
                        (rdl (lca-run (list bin-dl so-lin))))
-                  (tally3-check se "x86-64-linux 3x dlopen -> init -> ext_bytes -> Stack overflow -> detach -> shutdown -> dlclose"
-                    (fx= (at rdl 0) 0))))))
+                  (lca-fork-suite
+                    (tally3-check se "x86-64-linux 3x dlopen -> init -> ext_bytes -> Stack overflow -> detach -> shutdown -> dlclose"
+                      (fx= (at rdl 0) 0))
+                    dir gcc)))))
     (sh/rm-rf dir)
     (print (cat "=== lib_cold_attach_syscall_test: PASS=" (str (nth 0 st2))
                 " FAIL=" (str (nth 1 st2)) " SKIP=" (str (nth 2 st2)) " ==="))

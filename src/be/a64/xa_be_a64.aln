@@ -1519,7 +1519,7 @@
                            (t 64)))
                   (addend (if (and (eq op 'adrp-ldr-lbl) (fx>= (xa-list-len form) 5)) (nth 4 form) 0))
                   (li (xa-be-a64-obj-ldst-info nil width))
-                  (ext-st (if (or (equal lbl "__environ@GOT") (equal lbl "environ@GOT")) (xa-be-a64-obj-ext-add ext-st lbl) ext-st)) ;; GOT import
+                  (ext-st (if (null (xa-obj-got-import lbl)) ext-st (xa-be-a64-obj-ext-add ext-st lbl))) ;; GOT import
                   (sk (xa-be-a64-obj-sym-kind lbl text-lbls (vec-ref oenv 1) (vec-ref oenv 2) (vec-ref ext-st 0)))
                   (w0 (xa-be-a64-u32 (fxor 2415919104 rt)))
                   (w1 (xa-be-a64-ldst-scaled-word (car li) rt rt 0 (fxshr width 3)))

@@ -141,9 +141,10 @@
 (def xa-obj-rt-roots-for-opts (cmod lib-p has-ffi-p exact-ffi-p f64-p ir-refs bclo-flbls)
   (xa-obj-rt-roots-for-opts-qs cmod lib-p has-ffi-p exact-ffi-p f64-p nil ir-refs bclo-flbls))
 ;; Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
-;; imports (PAL call-ext targets and the `__environ@GOT` / `environ@GOT` data imports) plus the user's extern-c C symbols.
+;; imports (PAL call-ext targets and the weak GOT imports of `xa-obj-got-import`) plus the user's extern-c C symbols.
 (def- xa-obj-allowed-exts (exts)
-  (let ((m0 (xa-obj-x64-str-set (xa-air-rt-pal-import-names) (map "__environ@GOT" t "environ@GOT" t))))
+  (let ((m0 (xa-obj-x64-str-set (xa-air-rt-pal-import-names) (map "__environ@GOT" t "environ@GOT" t "__register_atfork@GOT" t "pthread_atfork@GOT" t "__dso_handle@GOT" t
+                "malloc@GOT" t "free@GOT" t))))
     (xa-obj-x64-str-set (xa-obj-extern-c-syms exts nil) m0)))
 ;; Target-aware xa-obj-allowed-exts: Windows objects also import the Win32 PAL symbols (kernel32 and friends) and the
 ;; GetLastError/SetLastError pair the Win64 entry wrappers call to preserve the caller's last-error value.

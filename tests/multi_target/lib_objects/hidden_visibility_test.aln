@@ -71,8 +71,17 @@
     ((fx= (rd-u32 b (fx+ (fx+ shoff (fx* i shent)) 4)) want-ty) i)
     (t (elf-find-sh-by-type b shoff shent (fx+ i 1) n want-ty))))
 
+;; True when import `nm` may bind `bind` (1 GLOBAL, 2 WEAK). The runtime's own GOT imports (`xa-obj-got-import` in the
+;; compiler) are weak. ACR objects also call malloc and free directly, and one symbol entry then serves both uses.
+(def- import-bind-p ((nm str) (bind i64)) -> bool
+  (cond
+    ((or (equal nm "__environ") (equal nm "environ") (equal nm "__register_atfork") (equal nm "pthread_atfork")
+         (equal nm "__dso_handle")) (fx= bind 2))
+    ((or (equal nm "malloc") (equal nm "free")) (or (fx= bind 1) (fx= bind 2)))
+    (t (fx= bind 1))))
+
 ;; Scan ELF64 `.symtab` entries into `#(locals globals-hid globals-def undefs bad-vis)`. Imports must bind GLOBAL, except
-;; the weak libc `__environ` (Linux) or `environ` (Android).
+;; the runtime's weak libc imports: `__environ` (Linux) or `environ` (Android), and what registers the fork handlers.
 (def- elf-scan-syms-loop ((b str) (so i64) (n i64) (i i64) (stro i64) (strend i64)
                           (locs map) (ghid map) (gdef map) (unds map) (bad list)) -> vec
   (if (fx>= i n)
@@ -92,7 +101,7 @@
            (elf-scan-syms-loop b so n (fx+ i 1) stro strend
              (if (fx> (len nm) 0) (put locs nm t) locs) ghid gdef unds bad1)))
         ((fx= shndx 0)
-         (let ((bad1 (if (and (fx= bind (if (or (equal nm "__environ") (equal nm "environ")) 2 1)) (fx= vis 0)) bad (cons (cat "undef-vis:" nm ":" (str bind) ":" (str vis)) bad))))
+         (let ((bad1 (if (and (import-bind-p nm bind) (fx= vis 0)) bad (cons (cat "undef-vis:" nm ":" (str bind) ":" (str vis)) bad))))
            (elf-scan-syms-loop b so n (fx+ i 1) stro strend locs ghid gdef (put unds nm t) bad1)))
         ((fx= bind 1)
          (cond

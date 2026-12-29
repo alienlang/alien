@@ -55,6 +55,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Modules with the copying collector grow by about 1.2 KB. Embedded and heap-free modules do not change.
   - The Wasm suite runner also turns off V8 fast API calls, because Node 22 can crash inside its own `fd_write` when that
     call collects the V8 heap. That host crash looked like a Wasm heap failure in list-building loops.
+- **`fork()` in a process that uses an Alien `--lib` library:** A child could hang at 100% CPU when another thread was
+  attaching to or detaching from the library during the fork, and always hung when it used a worker pool that the parent
+  had started. The library now registers `pthread_atfork` handlers for all its runtime locks and resets what the missing
+  threads left behind. See the [fork contract](multi-target.md#c-abi-lifecycle-functions--dlclose-quiescence-contract).
+- **`<pfx>alien_lib_shutdown()` unbinds a bound `ExtBytesRegistry`:** the host may free the registry right after the
+  shutdown, and binds one again when it restarts the library.
 - The `make verify` wiring check temporarily accepts either of two complete sets of Make cache macros, so a follow-up can replace them and narrow it back.
   It now also refuses a pinned macro that is conditional, uses `?=`, `+=` or `override`, or has the `CACHE_OS_SH` body of the other system.
 - `--verify-ir` on `wasm32-none` no longer rejects valid code that mixes more than 16 large integers into one value, such as

@@ -904,24 +904,26 @@
           (xa-obj-elf-emit-syms-fast (cdr defs) bind gseen nxt explicit-sz-m filter-p gc
             om1 str-off1 sblk1 sn1 sdone1 yblk1 (fx+ (if yflush 0 yn) 1) ydone1 (fx+ cnt 1) nul))))))
 
-;; Fused undefined symbol emitter: indexes `ext-idx-m`, interns names, packs `Elf64_Sym` chunks. Only the runtime's
-;; own GOT imports (`__environ@GOT` on Linux, `environ@GOT` on Android) are weak; each fails closed on a name clash.
+;; Fused undefined symbol emitter: indexes `ext-idx-m`, interns names, packs `Elf64_Sym` chunks. Only the GOT imports of
+;; the runtime are weak. One that user code also declares keeps the strong symbol, which sorts first in `exts`.
 (def- xa-obj-elf-emit-exts-fast (exts idx ext-idx-m om str-off sblk sn sdone yblk yn ydone nul z8)
-  (if (null exts)
-    (list ext-idx-m (xa-obj-elf-join-done (xa-obj-elf-close-blk yblk ydone))
-          (xa-obj-elf-join-done (xa-obj-elf-close-blk sblk sdone)) str-off)
-    (let* ((sym (car exts)) (g0 (equal sym "__environ@GOT")) (g1 (equal sym "environ@GOT")) (got (or g0 g1)) (nm (cond (g0 "__environ") (g1 "environ") (t sym)))
-           (_c (if (or (and g1 (has om "environ")) (and (equal sym "environ") (has ext-idx-m "environ@GOT"))) (error "Android target cannot declare extern-c 'environ' (conflicts with Bionic environ@GOT)") nil))
-           (_d (if (or (and g0 (has om "__environ")) (and (equal sym "__environ") (has ext-idx-m "__environ@GOT"))) (error "Linux target cannot declare extern-c '__environ' (conflicts with libc __environ@GOT)") nil))
-           (hit (get om nm)) (st-name (if (null hit) str-off hit)) (om1 (if (null hit) (put om nm str-off) om))
-           (str-off1 (if (null hit) (fx+ str-off (fx+ (len nm) 1)) str-off))
-           (sflush (and (null hit) (fx>= sn 1024))) (sdone1 (if sflush (xa-obj-elf-close-blk sblk sdone) sdone))
-           (sblk1 (if (null hit) (cons nul (cons nm (if sflush nil sblk))) sblk))
-           (sn1 (if (null hit) (fx+ (if sflush 0 sn) 2) sn))
-           (yflush (fx>= yn 512)) (ydone1 (if yflush (xa-obj-elf-close-blk yblk ydone) ydone))
-           (yblk1 (cons z8 (cons z8 (cons (bytes-u32 (if got 32 16)) (cons (bytes-u32 st-name) (if yflush nil yblk)))))))
-      (xa-obj-elf-emit-exts-fast (cdr exts) (fx+ idx 1) (put ext-idx-m sym idx)
-        om1 str-off1 sblk1 sn1 sdone1 yblk1 (fx+ (if yflush 0 yn) 1) ydone1 nul z8))))
+  (cond
+    ((null exts)
+     (list ext-idx-m (xa-obj-elf-join-done (xa-obj-elf-close-blk yblk ydone))
+           (xa-obj-elf-join-done (xa-obj-elf-close-blk sblk sdone)) str-off))
+    ((has ext-idx-m (xa-obj-got-shared-name (car exts)))
+     (xa-obj-elf-emit-exts-fast (cdr exts) idx (put ext-idx-m (car exts) (get ext-idx-m (xa-obj-got-shared-name (car exts))))
+       om str-off sblk sn sdone yblk yn ydone nul z8))
+    (t
+     (let* ((sym (car exts)) (gi (xa-obj-got-import sym)) (nm (if (null gi) sym gi)) (_c (xa-obj-got-check-environ sym om ext-idx-m))
+            (hit (get om nm)) (st-name (if (null hit) str-off hit)) (om1 (if (null hit) (put om nm str-off) om))
+            (str-off1 (if (null hit) (fx+ str-off (fx+ (len nm) 1)) str-off)) (sflush (and (null hit) (fx>= sn 1024)))
+            (sdone1 (if sflush (xa-obj-elf-close-blk sblk sdone) sdone)) (sn1 (if (null hit) (fx+ (if sflush 0 sn) 2) sn))
+            (sblk1 (if (null hit) (cons nul (cons nm (if sflush nil sblk))) sblk)) (yflush (fx>= yn 512))
+            (ydone1 (if yflush (xa-obj-elf-close-blk yblk ydone) ydone))
+            (yblk1 (cons z8 (cons z8 (cons (bytes-u32 (if (null gi) 16 32)) (cons (bytes-u32 st-name) (if yflush nil yblk)))))))
+       (xa-obj-elf-emit-exts-fast (cdr exts) (fx+ idx 1) (put ext-idx-m sym idx)
+         om1 str-off1 sblk1 sn1 sdone1 yblk1 (fx+ (if yflush 0 yn) 1) ydone1 nul z8)))))
 
 ;; Resolve an internal relocation against the compact `name -> (shndx . off)` map with exact section validation.
 (def- xa-obj-elf-resolve-local-fast (skind sname local-m)
@@ -1875,8 +1877,8 @@
                        (t (error (cat "xa-obj-elf-emit: unsupported x86-64 text reloc kind: " (str kind)))))
                  (xa-obj-elf-a64-kind-info kind)))
            (sname (xa-obj-tr-sname r)) (rt0 (car ki))
-           ;; `__environ@GOT` / `environ@GOT` loads its address from the GOT: R_X86_64_GOTPCREL, R_AARCH64_ADR_GOT_PAGE / LD64_GOT_LO12_NC.
-           (rtype (if (or (equal sname "__environ@GOT") (equal sname "environ@GOT")) (case rt0 (2 9) (275 311) (286 312) (else rt0)) rt0))
+           ;; A weak GOT import loads its address from the GOT: R_X86_64_GOTPCREL, R_AARCH64_ADR_GOT_PAGE / LD64_GOT_LO12_NC.
+           (rtype (if (not (null (xa-obj-got-import sname))) (case rt0 (2 9) (275 311) (286 312) (else rt0)) rt0))
            (tg (xa-obj-elf-gc-target (xa-obj-tr-skind r) sname (xa-obj-tr-addend r) gc local-m ext-idx-m (cdr ki)))
            (ra (if none-p 0 (- (cdr tg) (if is-x64 (if (fx> nextoff off) (fx- nextoff off) 4) 0))))
            (_a (cond (is-x64 nil)
