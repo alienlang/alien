@@ -1,0 +1,18 @@
+;;; tests/multi_target/ffi/hosts/u16_u64_nonstrict_host.aln -- Pure Alien C-ABI host driver checking
+;;; non-strict :on-error defaults (0 and explicit -7). Zero C lines.
+
+(extern-c lib-init "alien_lib_init" () -> i32)
+(extern-c lib-detach "alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "alien_lib_shutdown" () -> i32)
+(extern-c st-i64 "st_i64" ((x i64)) -> i64)
+(extern-c st-exp7 "st_exp7" ((x i64)) -> i64)
+
+(def- run-all () -> i64 !ffi
+  (if (not (fx= (lib-init) 0))
+    90
+    (let ((rc (if (and (= (st-i64 0) 0) (= (st-exp7 0) -7)) 0 1))
+          (rd (lib-detach))
+          (rs (lib-shutdown)))
+      (cond ((not (fx= rc 0)) rc) ((not (fx= rd 0)) 91) ((not (fx= rs 0)) 92) (t 0)))))
+
+(export-c "h_main" run-all () -> i32 :on-error 99)

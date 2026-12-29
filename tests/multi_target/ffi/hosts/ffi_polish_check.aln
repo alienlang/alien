@@ -1,0 +1,21 @@
+;;; tests/multi_target/ffi/hosts/ffi_polish_check.aln -- Pure Alien C-ABI callee verifying inbound bool
+;;; dirty upper-byte masking (0x100/0x101) for both exported alien_bits and ffi-callback cb. Zero C lines.
+
+(extern-c alien-bits "alien_bits"
+          ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (z i64)) -> i64)
+
+;; Invoke alien_bits directly with full 64-bit words 0x100 and 0x101.
+(def- check-export () -> bool !ffi
+  (and (= (alien-bits 256 0 0 0 0 0 0 0 257) 2)
+       (= (alien-bits 257 0 0 0 0 0 0 0 256) 1)))
+
+;; Invoke callback pointer cb indirectly with full 64-bit words 0x100 and 0x101.
+(def- check-cb ((cb int)) -> bool !ffi
+  (and (= (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64) -> i64) cb 256 0 0 0 0 0 0 0 257) 2)
+       (= (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64) -> i64) cb 257 0 0 0 0 0 0 0 256) 1)))
+
+;; C-ABI entrypoint called by host.aln's (extern-c c-check "c_check" ...).
+(def c-check ((cb int)) -> i64 !ffi
+  (if (and (check-export) (check-cb cb)) 42 -1))
+
+(export-c "c_check" c-check ((cb c-ptr)) -> i64 :on-error -1)

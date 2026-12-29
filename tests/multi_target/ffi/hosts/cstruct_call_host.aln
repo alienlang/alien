@@ -1,0 +1,250 @@
+;;; tests/multi_target/ffi/hosts/cstruct_call_host.aln -- Pure Alien C-ABI host driver for
+;;; ffi_cstruct_call_test.aln. Links against the compiled SysV, AArch64 and Win64 fixture objects (--lib)
+;;; and minimal C struct-by-value callees with --lib-prefix h_ --lib-tc=r15 and
+;;; -Wl,--defsym=main=h_main. Zero test logic or assertions in C.
+
+(extern-c lib-init "alien_lib_init" () -> i32)
+(extern-c lib-detach "alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "alien_lib_shutdown" () -> i32)
+(extern-c cs-fn "cs_fn" ((id i32)) -> c-ptr)
+
+(extern-c cs-rect "cs_rect" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-point "cs_point" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-mix "cs_mix" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-odd "cs_odd" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-big "cs_big" ((p c-ptr)) -> i64)
+(extern-c cs-stack "cs_stack" ((p c-ptr)) -> i64)
+(extern-c cs-fp "cs_fp" ((p c-ptr)) -> f64)
+(extern-c cs-one "cs_one" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-spring "cs_spring" ((p c-ptr)) -> i32)
+(extern-c cs-packed "cs_packed" ((p c-ptr)) -> i64)
+(extern-c cs-bigret "cs_bigret" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-s64 "cs_s64" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-su64 "cs_su64" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-n1 "cs_n1" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-n2 "cs_n2" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-n3 "cs_n3" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-n5 "cs_n5" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-n7 "cs_n7" ((o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-16 "cs_16" ((o c-ptr)) -> c-ptr)
+
+(extern-c cs-ind "cs_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-s64-ind "cs_s64_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-su64-ind "cs_su64_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-rect-ind "cs_rect_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-mix-ind "cs_mix_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-odd-ind "cs_odd_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-bigind "cs_bigind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-one-ind "cs_one_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-n1-ind "cs_n1_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-n2-ind "cs_n2_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-n3-ind "cs_n3_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-n5-ind "cs_n5_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-n7-ind "cs_n7_ind" ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)
+(extern-c cs-16ind "cs_16ind" ((fp c-ptr) (o c-ptr)) -> c-ptr)
+
+(extern-c cs-live "cs_live" ((p c-ptr)) -> i64)
+(extern-c cs-live-hop "cs_live_hop" ((p c-ptr)) -> i64)
+(extern-c cs-outer "cs_outer" ((p c-ptr)) -> i64)
+(extern-c cs-null "cs_null" ((p c-ptr)) -> i32)
+
+;; Compare n bytes of two foreign buffers for exact equality.
+(def- bytes-eq ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (bytes-eq a b (fx+ i 1) n))
+    (t nil)))
+
+;; Write a little-endian i32 at offset off.
+(def- wr-i32 ((p int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-u8 p off (fxand v 255))
+  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255))
+  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr v 16) 255))
+  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr v 24) 255))
+  0)
+
+;; Write a signed byte (masked to u8) at offset off.
+(def- wr-i8 ((p int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-u8 p off (fxand v 255))
+  0)
+
+;; Write list of i64 words at consecutive 8-byte offsets.
+(def- wr-i64s ((p int) (off i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-i64 p off (car xs)) (wr-i64s p (fx+ off 8) (cdr xs)))))
+
+;; Write list of f64 values at consecutive 8-byte offsets.
+(def- wr-f64s ((p int) (off i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-f64 p off (car xs)) (wr-f64s p (fx+ off 8) (cdr xs)))))
+
+;; Write list of i32 values at consecutive 4-byte offsets.
+(def- wr-i32s ((p int) (off i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (wr-i32 p off (car xs)) (wr-i32s p (fx+ off 4) (cdr xs)))))
+
+;; Write list of i8 bytes at consecutive 1-byte offsets.
+(def- wr-i8s ((p int) (off i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (wr-i8 p off (car xs)) (wr-i8s p (fx+ off 1) (cdr xs)))))
+
+;; Check direct return == out and byte-for-byte match against want (size sz).
+(def- eq-ret ((ret int) (out int) (want int) (sz i64)) -> bool !ffi
+  (and (= ret out) (bytes-eq out want 0 sz)))
+
+;; Check canary-guarded call: pre-fill 64B buffers with 0xAA, copy sz input bytes to cb+16,
+;; invoke fn(cbo+16, cb+16), verify result bytes match want and guard bytes 15 and 16+sz remain 0xAA.
+(def- chk-can ((cb int) (cbo int) (in int) (want int) (sz i64) (tag i64)) -> bool !ffi
+  (ffi-memset cbo 170 64)
+  (ffi-memset cb 170 64)
+  (ffi-memcpy (+ cb 16) in sz)
+  (let ((o (+ cbo 16)) (i (+ cb 16)))
+    (case tag
+      (39 (cs-n1 o i))
+      (40 (cs-n3 o i))
+      (41 (cs-n5 o i))
+      (42 (cs-n7 o i))
+      (43 (cs-n2 o i))
+      (44 (cs-one o i))
+      (else (cs-odd o i))))
+  (and (bytes-eq (+ cbo 16) want 0 sz)
+       (fx= (ffi-read-u8 cbo 15) 170)
+       (fx= (ffi-read-u8 cbo (fx+ 16 sz)) 170)))
+
+;; Verify direct struct calls (cases 2..20).
+(def- check-direct ((so int) (in int) (want int) (bi int)) -> i64 !ffi
+  (let* ((_ (progn (wr-f64s in 0 (list 1.0 2.0 3.0 4.0)) (wr-f64s want 0 (list 11.0 3.0 6.0 3.0)) (ffi-memset so 170 32)))
+         (ok2 (eq-ret (cs-rect so in) so want 32))
+         (_ (progn (wr-f64s in 0 (list 2.0 4.0)) (wr-f64s want 0 (list 7.0 12.0)) (ffi-memset so 170 16)))
+         (ok3 (eq-ret (cs-point so in) so want 16))
+         (_ (progn (ffi-write-i64 in 0 32) (ffi-write-f64 in 8 1.5) (ffi-write-i64 want 0 42) (ffi-write-f64 want 8 4.0) (ffi-memset so 170 16)))
+         (ok4 (eq-ret (cs-mix so in) so want 16))
+         (_ (progn (wr-i32s in 0 (list 1 2 3)) (wr-i32s want 0 (list 2 4 6)) (ffi-memset so 170 12)))
+         (ok5 (eq-ret (cs-odd so in) so want 12))
+         (_ (wr-i64s bi 0 (list 11 22 33 44)))
+         (ok6 (and (= (cs-big bi) 1370) (= (ffi-read-i64 bi 0) 11)))
+         (ok7 (and (= (cs-stack bi) 225) (= (ffi-read-i64 bi 0) 11)))
+         (_ (wr-f64s in 0 (list 2.0 4.0)))
+         (ok8 (f64= (cs-fp in) 59.0))
+         (_ (progn (wr-i32 in 0 1) (wr-i32 want 0 42) (ffi-memset so 170 4)))
+         (ok9 (eq-ret (cs-one so in) so want 4))
+         (_ (progn (wr-f64s in 0 (list 10.0 2.0 3.0)) (wr-i32 in 24 5)))
+         (ok10 (= (cs-spring in) 37))
+         (_ (wr-i64s in 0 (list 1000 2000)))
+         (ok11 (= (cs-packed in) 3048)))
+    (cond
+      ((not ok2) 2) ((not ok3) 3) ((not ok4) 4) ((not ok5) 5) ((not ok6) 6)
+      ((not ok7) 7) ((not ok8) 8) ((not ok9) 9) ((not ok10) 10) ((not ok11) 11)
+      (t (check-direct-2 so in want bi)))))
+
+;; Verify direct struct calls (cases 12..20).
+(def- check-direct-2 ((so int) (in int) (want int) (bi int)) -> i64 !ffi
+  (let* ((_ (progn (wr-i64s want 0 (list 12 22 33 48)) (ffi-memset so 170 32)))
+         (ok12 (eq-ret (cs-bigret so bi) so want 32))
+         (_ (progn (ffi-write-i64 in 0 42) (ffi-write-i64 want 0 43) (ffi-memset so 170 8)))
+         (ok13 (eq-ret (cs-s64 so in) so want 8))
+         (_ (ffi-memset so 170 8))
+         (ok14 (eq-ret (cs-su64 so in) so want 8))
+         (_ (progn (wr-i8 in 0 42) (wr-i8 want 0 43) (ffi-memset so 170 1)))
+         (ok15 (eq-ret (cs-n1 so in) so want 1))
+         (_ (progn (ffi-write-u16 in 0 1000) (ffi-write-u16 want 0 1001) (ffi-memset so 170 2)))
+         (ok16 (eq-ret (cs-n2 so in) so want 2))
+         (_ (progn (wr-i8s in 0 (list 1 2 3)) (wr-i8s want 0 (list 2 4 6)) (ffi-memset so 170 3)))
+         (ok17 (eq-ret (cs-n3 so in) so want 3))
+         (_ (progn (wr-i8s in 0 (list 10 20 30 40 50)) (wr-i8s want 0 (list 11 20 30 40 55)) (ffi-memset so 170 5)))
+         (ok18 (eq-ret (cs-n5 so in) so want 5))
+         (_ (progn (wr-i8s in 0 (list 1 2 3 4 5 6 7)) (wr-i8s want 0 (list 2 2 3 4 5 6 14)) (ffi-memset so 170 7)))
+         (ok19 (eq-ret (cs-n7 so in) so want 7))
+         (_ (progn (wr-i64s want 0 (list 36 100)) (ffi-memset so 170 16)))
+         (ok20 (eq-ret (cs-16 so) so want 16)))
+    (cond
+      ((not ok12) 12) ((not ok13) 13) ((not ok14) 14) ((not ok15) 15) ((not ok16) 16)
+      ((not ok17) 17) ((not ok18) 18) ((not ok19) 19) ((not ok20) 20) (t 0))))
+
+;; Verify indirect call-c-fn struct calls (cases 21..34).
+(def- check-indirect ((so int) (in int) (want int) (bi int)) -> i64 !ffi
+  (let* ((_ (progn (wr-f64s in 0 (list 2.0 4.0)) (wr-f64s want 0 (list 7.0 12.0)) (ffi-memset so 170 16)))
+         (ok21 (eq-ret (cs-ind (cs-fn 0) so in) so want 16))
+         (_ (progn (ffi-write-i64 in 0 42) (ffi-write-i64 want 0 43) (ffi-memset so 170 8)))
+         (ok22 (eq-ret (cs-s64-ind (cs-fn 1) so in) so want 8))
+         (_ (ffi-memset so 170 8))
+         (ok23 (eq-ret (cs-su64-ind (cs-fn 2) so in) so want 8))
+         (_ (progn (wr-f64s in 0 (list 1.0 2.0 3.0 4.0)) (wr-f64s want 0 (list 11.0 3.0 6.0 3.0)) (ffi-memset so 170 32)))
+         (ok24 (eq-ret (cs-rect-ind (cs-fn 3) so in) so want 32))
+         (_ (progn (ffi-write-i64 in 0 32) (ffi-write-f64 in 8 1.5) (ffi-write-i64 want 0 42) (ffi-write-f64 want 8 4.0) (ffi-memset so 170 16)))
+         (ok25 (eq-ret (cs-mix-ind (cs-fn 4) so in) so want 16))
+         (_ (progn (wr-i32s in 0 (list 1 2 3)) (wr-i32s want 0 (list 2 4 6)) (ffi-memset so 170 12)))
+         (ok26 (eq-ret (cs-odd-ind (cs-fn 5) so in) so want 12))
+         (_ (progn (wr-i64s want 0 (list 12 22 33 48)) (ffi-memset so 170 32)))
+         (ok27 (eq-ret (cs-bigind (cs-fn 6) so bi) so want 32)))
+    (cond
+      ((not ok21) 21) ((not ok22) 22) ((not ok23) 23) ((not ok24) 24)
+      ((not ok25) 25) ((not ok26) 26) ((not ok27) 27)
+      (t (check-indirect-2 so in want)))))
+
+;; Verify indirect call-c-fn struct calls (cases 28..34).
+(def- check-indirect-2 ((so int) (in int) (want int)) -> i64 !ffi
+  (let* ((_ (progn (wr-i32 in 0 1) (wr-i32 want 0 42) (ffi-memset so 170 4)))
+         (ok28 (eq-ret (cs-one-ind (cs-fn 7) so in) so want 4))
+         (_ (progn (wr-i8 in 0 42) (wr-i8 want 0 43) (ffi-memset so 170 1)))
+         (ok29 (eq-ret (cs-n1-ind (cs-fn 8) so in) so want 1))
+         (_ (progn (ffi-write-u16 in 0 1000) (ffi-write-u16 want 0 1001) (ffi-memset so 170 2)))
+         (ok30 (eq-ret (cs-n2-ind (cs-fn 9) so in) so want 2))
+         (_ (progn (wr-i8s in 0 (list 1 2 3)) (wr-i8s want 0 (list 2 4 6)) (ffi-memset so 170 3)))
+         (ok31 (eq-ret (cs-n3-ind (cs-fn 10) so in) so want 3))
+         (_ (progn (wr-i8s in 0 (list 10 20 30 40 50)) (wr-i8s want 0 (list 11 20 30 40 55)) (ffi-memset so 170 5)))
+         (ok32 (eq-ret (cs-n5-ind (cs-fn 11) so in) so want 5))
+         (_ (progn (wr-i8s in 0 (list 1 2 3 4 5 6 7)) (wr-i8s want 0 (list 2 2 3 4 5 6 14)) (ffi-memset so 170 7)))
+         (ok33 (eq-ret (cs-n7-ind (cs-fn 12) so in) so want 7))
+         (_ (progn (wr-i64s want 0 (list 36 100)) (ffi-memset so 170 16)))
+         (ok34 (eq-ret (cs-16ind (cs-fn 13) so) so want 16)))
+    (cond
+      ((not ok28) 28) ((not ok29) 29) ((not ok30) 30) ((not ok31) 31)
+      ((not ok32) 32) ((not ok33) 33) ((not ok34) 34) (t 0))))
+
+;; Verify narrow-struct canary guards (cases 39..45).
+(def- check-canaries ((cb int) (cbo int) (in int) (want int)) -> i64 !ffi
+  (let* ((_ (progn (wr-i8 in 0 42) (wr-i8 want 0 43)))
+         (ok39 (chk-can cb cbo in want 1 39))
+         (_ (progn (wr-i8s in 0 (list 1 2 3)) (wr-i8s want 0 (list 2 4 6))))
+         (ok40 (chk-can cb cbo in want 3 40))
+         (_ (progn (wr-i8s in 0 (list 10 20 30 40 50)) (wr-i8s want 0 (list 11 20 30 40 55))))
+         (ok41 (chk-can cb cbo in want 5 41))
+         (_ (progn (wr-i8s in 0 (list 1 2 3 4 5 6 7)) (wr-i8s want 0 (list 2 2 3 4 5 6 14))))
+         (ok42 (chk-can cb cbo in want 7 42))
+         (_ (progn (ffi-write-u16 in 0 1000) (ffi-write-u16 want 0 1001)))
+         (ok43 (chk-can cb cbo in want 2 43))
+         (_ (progn (wr-i32 in 0 1) (wr-i32 want 0 42)))
+         (ok44 (chk-can cb cbo in want 4 44))
+         (_ (progn (wr-i32s in 0 (list 1 2 3)) (wr-i32s want 0 (list 2 4 6))))
+         (ok45 (chk-can cb cbo in want 12 45)))
+    (cond
+      ((not ok39) 39) ((not ok40) 40) ((not ok41) 41) ((not ok42) 42)
+      ((not ok43) 43) ((not ok44) 44) ((not ok45) 45) (t 0))))
+
+;; Run all 45 checks and shut down the library cleanly.
+(def- run-all () -> i64 !ffi
+  (if (not (fx= (lib-init) 0))
+    1
+    (let* ((so (ffi-alloc-buf 64))
+           (in (ffi-alloc-buf 64))
+           (want (ffi-alloc-buf 64))
+           (bi (ffi-alloc-buf 32))
+           (cb (ffi-alloc-buf 64))
+           (cbo (ffi-alloc-buf 64))
+           (r1 (check-direct so in want bi))
+           (r2 (if (fx= r1 0) (check-indirect so in want bi) r1))
+           (r3 (cond
+                 ((not (fx= r2 0)) r2)
+                 ((not (= (cs-live bi) 363)) 35)
+                 ((not (= (cs-live-hop bi) 507)) 36)
+                 ((= (cs-outer bi) 0) 37)
+                 ((not (= (cs-null 0) 1)) 38)
+                 (t (check-canaries cb cbo in want))))
+           (_ (ffi-free-buf so 64))
+           (_ (ffi-free-buf in 64))
+           (_ (ffi-free-buf want 64))
+           (_ (ffi-free-buf bi 32))
+           (_ (ffi-free-buf cb 64))
+           (_ (ffi-free-buf cbo 64))
+           (rd (lib-detach))
+           (rs (lib-shutdown)))
+      (cond ((not (fx= r3 0)) r3) ((not (fx= rd 0)) 91) ((not (fx= rs 0)) 92) (t 0)))))
+
+(export-c "h_main" run-all () -> i32 :on-error 99)

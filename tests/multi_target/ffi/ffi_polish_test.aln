@@ -1,5 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Run via make test-mt. AARCH64_CC can point to a static AArch64 C toolchain.
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 
 ;; Drive one subprocess and retain its diagnostics if the step fails.
@@ -16,27 +17,20 @@
          "(extern-c c-check \"c_check\" ((cb (c-fn " ps " -> i64))) -> i64)\n"
          "(def xa-cli-main () (!ffi !io) (print (c-check (ffi-callback bits " ps " -> i64))) 0)\n")))
 
-;; Use full-width C arguments so the harness controls unspecified bytes without C's _Bool conversion.
-(def- fp-c () -> str
-  (cat "typedef long long word;\n"
-       "typedef word (*raw_fn)(word,word,word,word,word,word,word,word,word);\n"
-       "extern word alien_bits(word,word,word,word,word,word,word,word,word);\n"
-       "/* Bionic requires 64-byte PT_TLS alignment when used as static libc under QEMU. */\n"
-       "#ifdef __ANDROID__\n__asm__(\".pushsection .tbss,\\\"awT\\\",%nobits\\n.p2align 6\\n.zero 64\\n.popsection\");\n#endif\n"
-       "static int check(raw_fn fn) {\n"
-       "  return fn(0x100,0,0,0,0,0,0,0,0x101)==2 && fn(0x101,0,0,0,0,0,0,0,0x100)==1;\n"
-       "}\n"
-       "word c_check(raw_fn cb) { return check(alien_bits) && check(cb) ? 42 : -1; }\n"))
-
 ;; Assert the actual mmap length, not just the object bytes or a successful program exit.
-(def- fp-native-case ((dir str) (target str) (cc str) (prefix (list str)) (small bool)) -> bool (!io !exec)
+(def- fp-native-case ((dir str) (target str) (cc-cmd (list str)) (prefix (list str)) (small bool)) -> bool (!io !exec)
   (let* ((stem (cat dir "/" target (if small "-small" "-default")))
          (obj (cat stem ".o"))
+         (chk-obj (cat stem "-chk.o"))
          (opts (if small (list "--gc-size" "196608") nil))
          (build (fp-run (append (list "./build/alien" "--target" target "--file" (cat dir "/host.aln") "--out-obj" obj) opts)))
-         (link (append (if (equal target "aarch64-linux") (list cc "-static" "-Wl,--no-gc-sections") (list cc))
-                 (list "-O2" "-pthread" (cat dir "/host.c") obj "-o" stem)))
-         (ok (and (= (at build 0) 0) (= (at (fp-run link) 0) 0))))
+         (tc-opt (if (equal target "x86-64-linux") (list "--lib-tc=r15") nil))
+         (chk-build (fp-run (append (list "./build/alien" "--target" target "--lib" "--lib-prefix" "p_" "--caps" "ffi" "-O2" "--verify-ir")
+                                    (append tc-opt (list "--file" "tests/multi_target/ffi/hosts/ffi_polish_check.aln" "--out-obj" chk-obj)))))
+         (link (append cc-cmd
+                 (append (if (equal target "aarch64-linux") (list "-static" "-Wl,--no-gc-sections") nil)
+                   (list "-O2" "-pthread" chk-obj obj "-o" stem))))
+         (ok (and (= (at build 0) 0) (= (at chk-build 0) 0) (= (at (fp-run link) 0) 0))))
     (if (not ok)
       nil
       (let* ((r (fp-run (append prefix (list stem))))
@@ -68,14 +62,14 @@
   (if ok 0 1))
 
 ;; Probe host tools before executing or skipping a lane; compilation and execution failures stay failures.
-(def- fp-native ((dir str) (target str) (cc any) (trace any)) -> i64 (!io !exec)
+(def- fp-native ((dir str) (target str) (cc-cmd (list str)) (trace any)) -> i64 (!io !exec)
   (let ((name (cat target " inbound bool + object nursery")))
     (cond
-      ((null cc) (print (cat "[SKIP] " name ": C compiler not found")) 0)
+      ((null cc-cmd) (print (cat "[SKIP] " name ": C compiler not found")) 0)
       ((null trace) (print (cat "[SKIP] " name ": " (if (equal target "aarch64-linux") "qemu-aarch64" "strace") " not found")) 0)
       (t (let* ((prefix (if (equal target "aarch64-linux") (list trace "-strace") (list trace "-e" "trace=mmap")))
-                (default (fp-report (cat name " (default)") (fp-native-case dir target cc prefix nil)))
-                (small (fp-report (cat name " (override)") (fp-native-case dir target cc prefix t))))
+                (default (fp-report (cat name " (default)") (fp-native-case dir target cc-cmd prefix nil)))
+                (small (fp-report (cat name " (override)") (fp-native-case dir target cc-cmd prefix t))))
            (+ default small))))))
 
 ;; Run the native and Wasm checks in an isolated temporary directory.
@@ -83,12 +77,13 @@
   (sh/with-temp-dir "alien-ffi-polish"
     (lambda ((dir str))
       (let* ((engine (or (sh/which "node") (sh/which "bun")))
+             (cc-cmd (ch/cc-command))
              (override (sh/getenv "AARCH64_CC"))
-             (cross (if (and (stringp override) (sh/exec-p override)) override (sh/which "aarch64-linux-gnu-gcc"))))
+             (cross-bin (if (and (stringp override) (sh/exec-p override)) override (sh/which "aarch64-linux-gnu-gcc")))
+             (cross-cmd (if (stringp cross-bin) (list cross-bin) nil)))
         (write-file (cat dir "/host.aln") (fp-alien))
-        (write-file (cat dir "/host.c") (fp-c))
-        (+ (fp-native dir "x86-64-linux" (sh/which "cc") (sh/which "strace"))
-           (fp-native dir "aarch64-linux" cross (sh/find-qemu-aarch64))
+        (+ (fp-native dir "x86-64-linux" cc-cmd (sh/which "strace"))
+           (fp-native dir "aarch64-linux" cross-cmd (sh/find-qemu-aarch64))
            (if (null engine)
              (progn (print "[SKIP] wasm32 inbound export bool: node or bun not found") 0)
              (fp-report "wasm32 inbound export bool" (fp-wasm dir engine))))))))

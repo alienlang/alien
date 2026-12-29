@@ -1,0 +1,229 @@
+;;; tests/multi_target/ffi/hosts/ffi_fast_bulk_host.aln -- Pure Alien C-ABI host driver for ffi_fast_bulk_test.
+;;; Linked against real compiled ffi_O1.o / ffi_O2.o (--lib) with --lib-prefix h_ --lib-tc=r15 and
+;;; -Wl,--defsym=main=h_main. Zero C lines.
+
+(import str :as s)
+
+(extern-c lib-init "alien_lib_init" () -> i32)
+(extern-c lib-detach "alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "alien_lib_shutdown" () -> i32)
+(extern-c sut-last-err "alien_last_error" () -> c-ptr)
+(extern-c ff-null-u8 "ff_null_u8" () -> i64)
+(extern-c ff-null-i64-r "ff_null_i64_r" () -> i64)
+(extern-c ff-null-f64-r "ff_null_f64_r" () -> f64)
+(extern-c ff-null-u8-w "ff_null_u8_w" () -> i64)
+(extern-c ff-null-i64-w "ff_null_i64_w" () -> i64)
+(extern-c ff-null-f64-w "ff_null_f64_w" () -> i64)
+(extern-c ff-i64-rt "ff_i64_rt" ((p c-ptr) (v i64)) -> i64)
+(extern-c ff-i64-wr "ff_i64_wr" ((p c-ptr) (v i64)) -> i64)
+(extern-c ff-i64-fx-rt "ff_i64_fx_rt" ((p c-ptr) (v i64)) -> i64)
+(extern-c ff-f64-rt "ff_f64_rt" ((p c-ptr) (v f64)) -> f64)
+(extern-c ff-u8-rt "ff_u8_rt" ((p c-ptr) (b i64)) -> i64)
+(extern-c ff-fc-read-u8 "ff_fc_read_u8" ((p c-ptr)) -> i64)
+(extern-c ff-memcpy "ff_memcpy" ((dst c-ptr) (src c-ptr) (n i64)) -> i64)
+(extern-c ff-memset "ff_memset" ((dst c-ptr) (b i64) (n i64)) -> i64)
+(extern-c ff-wb-str "ff_wb_str" ((p c-ptr) (cap i64)) -> i64)
+(extern-c ff-wb-u8v "ff_wb_u8v" ((p c-ptr) (cap i64)) -> i64)
+(extern-c ff-f64v-sum3 "ff_f64v_sum3" ((p c-ptr)) -> f64)
+(extern-c ff-i64v-sum3 "ff_i64v_sum3" ((p c-ptr)) -> i64)
+(extern-c ff-fill-into "ff_fill_into" ((p c-ptr) (n i64)) -> f64)
+
+;; Fail with an error message if condition is false.
+(def- req ((ok bool) (msg str) (code i64)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "FAIL(" (str code) "): " msg)) code)))
+
+;; Assert that alien_last_error() is non-null and mentions "null pointer".
+(def- expect-null-trap ((name str) (code i64)) -> i64 (!io !ffi)
+  (let ((ep (sut-last-err)))
+    (if (ffi-ptr-null? ep)
+      (progn (print-err (cat name ": expected null-pointer trap, got (null)")) code)
+      (let ((msg (or (ffi-read-cstr ep 256) "")))
+        (if (s/contains msg "null pointer")
+          0
+          (progn (print-err (cat name ": expected null-pointer trap, got '" msg "'")) code))))))
+
+;; Check all 6 scalar null-pointer fast-path traps and error clearing.
+(def- check-null-traps ((buf int)) -> i64 (!io !ffi)
+  (let* ((_ (ff-null-u8)) (r1 (expect-null-trap "ff_null_u8" 10))
+         (_ (ff-null-i64-r)) (r2 (expect-null-trap "ff_null_i64_r" 11))
+         (_ (ff-null-f64-r)) (r3 (expect-null-trap "ff_null_f64_r" 12))
+         (_ (ff-null-u8-w)) (r4 (expect-null-trap "ff_null_u8_w" 13))
+         (_ (ff-null-i64-w)) (r5 (expect-null-trap "ff_null_i64_w" 14))
+         (_ (ff-null-f64-w)) (r6 (expect-null-trap "ff_null_f64_w" 15)))
+    (cond
+      ((not (fx= r1 0)) r1)
+      ((not (fx= r2 0)) r2)
+      ((not (fx= r3 0)) r3)
+      ((not (fx= r4 0)) r4)
+      ((not (fx= r5 0)) r5)
+      ((not (fx= r6 0)) r6)
+      ((not (= (ff-i64-fx-rt buf 42) 42)) (req nil "ff_i64_fx_rt(buf, 42)" 16))
+      ((not (ffi-ptr-null? (sut-last-err))) (req nil "last_error not cleared after good call" 17))
+      (t 0))))
+
+;; Check fixnum i64 round-trips via ff_i64_fx_rt.
+(def- check-fx-cases ((buf int) (xs (list int))) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (let* ((v (car xs)) (got (ff-i64-fx-rt buf v)))
+      (if (= got v)
+        (check-fx-cases buf (cdr xs))
+        (req nil (cat "i64 fx rt: want " (str v) " got " (str got)) 20)))))
+
+;; Check full 64-bit boundary writes via ff_i64_wr reading raw buf[0] back.
+(def- check-big-cases ((buf int) (xs (list int))) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (let ((v (car xs)))
+      (ffi-write-i64 buf 0 0)
+      (ff-i64-wr buf v)
+      (sut-last-err)
+      (let ((got (ffi-read-i64 buf 0)))
+        (if (= got v)
+          (check-big-cases buf (cdr xs))
+          (req nil (cat "i64 big wr: want " (str v) " got " (str got)) 23))))))
+
+;; True when a and b have identical IEEE-754 bits (distinguishes -0.0 from +0.0, preserves ±inf).
+(def- f64-same-p ((a f64) (b f64)) -> bool
+  (= (f64->bits a) (f64->bits b)))
+
+;; Check f64 round-trips including -0.0, huge/tiny, and infinities.
+(def- check-f64-cases ((buf int) (xs (list f64))) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (let* ((v (car xs)) (g (ff-f64-rt buf v)))
+      (if (f64-same-p g v)
+        (check-f64-cases buf (cdr xs))
+        (req nil "f64 rt mismatch" 21)))))
+
+;; Check u8 round-trips for valid byte values.
+(def- check-u8-cases ((buf int) (xs (list i64))) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (let* ((b (car xs)) (g (ff-u8-rt buf b)))
+      (if (= g b)
+        (check-u8-cases buf (cdr xs))
+        (req nil "u8 rt mismatch" 22)))))
+
+;; Verify all bytes in [off, end) of ptr equal want.
+(def- check-bytes-eq ((ptr int) (off i64) (end i64) (want i64)) -> bool !ffi
+  (cond
+    ((fx>= off end) t)
+    ((fx= (ffi-read-u8 ptr off) want)
+     (check-bytes-eq ptr (fx+ off 1) end want))
+    (t nil)))
+
+;; Absolute value of an f64.
+(def- fabs-d ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Check bulk memcpy, memset, write-bytes (str + u8-vec), f64-vec, and i64-vec operations.
+(def- check-bulk-ops ((buf int)) -> i64 (!io !ffi)
+  (let* ((src (ffi-alloc-buf 16))
+         (dst (ffi-alloc-buf 16))
+         (sb (ffi-alloc-buf 32))
+         (fv (ffi-alloc-buf 32))
+         (iv (ffi-alloc-buf 24))
+         (one (ffi-alloc-buf 1))
+         (_ (ffi-memset src 171 16))
+         (_ (ffi-memset dst 0 16))
+         (mc (ff-memcpy dst src 16))
+         (mc-ok (and (= mc 16) (check-bytes-eq dst 0 16 171)))
+         (ms (ff-memset dst 90 10))
+         (ms-ok (and (= ms 10) (check-bytes-eq dst 0 10 90) (check-bytes-eq dst 10 16 171)))
+         (_ (ffi-memset sb 0 32))
+         (ws (ff-wb-str sb 32))
+         (ws-ok (and (= ws 3) (fx= (ffi-read-u8 sb 0) 104) (fx= (ffi-read-u8 sb 1) 105) (fx= (ffi-read-u8 sb 2) 33)))
+         (_ (ffi-memset sb 0 32))
+         (wu (ff-wb-u8v sb 32))
+         (wu-ok (and (= wu 4) (fx= (ffi-read-u8 sb 0) 65) (fx= (ffi-read-u8 sb 3) 68)))
+         (_ (ffi-write-f64 fv 0 1.0))
+         (_ (ffi-write-f64 fv 8 2.0))
+         (_ (ffi-write-f64 fv 16 3.0))
+         (_ (ffi-write-f64 fv 24 4.0))
+         (fsum (ff-f64v-sum3 fv))
+         (finto (ff-fill-into fv 4))
+         (_ (ffi-write-i64 iv 0 10))
+         (_ (ffi-write-i64 iv 8 20))
+         (_ (ffi-write-i64 iv 16 30))
+         (isum (ff-i64v-sum3 iv))
+         (_ (ffi-write-u8 one 0 123))
+         (fc-ok (and (= (ff-fc-read-u8 one) 123) (ffi-ptr-null? (sut-last-err))))
+         (_ (ffi-free-buf src 16))
+         (_ (ffi-free-buf dst 16))
+         (_ (ffi-free-buf sb 32))
+         (_ (ffi-free-buf fv 32))
+         (_ (ffi-free-buf iv 24))
+         (_ (ffi-free-buf one 1)))
+    (cond
+      ((not fc-ok) (req nil "ff_fc_read_u8 failed" 30))
+      ((not mc-ok) (req nil "ff_memcpy failed" 31))
+      ((not ms-ok) (req nil "ff_memset failed" 32))
+      ((not ws-ok) (req nil "ff_wb_str failed" 33))
+      ((not wu-ok) (req nil "ff_wb_u8v failed" 34))
+      ((not (f64< (fabs-d (f64- fsum 6.0)) 0.000000000001)) (req nil "ff_f64v_sum3 failed" 35))
+      ((not (f64< (fabs-d (f64- finto 10.0)) 0.000000000001)) (req nil "ff_fill_into failed" 36))
+      ((not (= isum 60)) (req nil "ff_i64v_sum3 failed" 37))
+      (t 0))))
+
+;; GC stress loop: 2000 iterations of mixed i64/u8 round-trips keeping last_error clean.
+(def- gc-stress ((buf int) (i i64)) -> i64 !ffi
+  (if (fx>= i 2000)
+    (if (ffi-ptr-null? (sut-last-err)) 0 40)
+    (progn
+      (ff-i64-rt buf i)
+      (ff-u8-rt buf (fxand i 255))
+      (gc-stress buf (fx+ i 1)))))
+
+;; Run all checks, detach thread, and shut down the library cleanly.
+(def- run-all () -> i64 (!io !ffi)
+  (let* ((rc-init (lib-init))
+         (buf (ffi-alloc-buf 16))
+         (_ (ffi-write-i64 buf 0 0))
+         (_ (ffi-write-i64 buf 8 0))
+         (p60 1152921504606846976)
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (r1 (if (not (fx= rc-init 0)) (req nil "alien_lib_init failed" 1) 0))
+         (r2 (if (fx= r1 0) (check-null-traps buf) r1))
+         (r3 (if (fx= r2 0)
+               (check-fx-cases buf (list 0 1 -1 1000000 -1000000 (- p60 1) (- 0 p60) (+ (- 0 p60) 1)))
+               r2))
+         (r4 (if (fx= r3 0)
+               (check-big-cases buf (list p60 (- (- 0 p60) 1)
+                                          9223372036854775807 -9223372036854775808
+                                          9223372036854775806 -9223372036854775807))
+               r3))
+         (r5 (if (fx= r4 0)
+               (check-f64-cases buf (list 0.0 -0.0 1.5 -2.25 1.0e300 -1.0e-300 pinf ninf))
+               r4))
+         (r6 (if (fx= r5 0)
+               (check-u8-cases buf (list 0 1 127 128 254 255))
+               r5))
+         (r7 (if (fx= r6 0)
+               (progn
+                 (ff-u8-rt buf -1)
+                 (cond
+                   ((ffi-ptr-null? (sut-last-err)) (req nil "u8 -1 must trap" 24))
+                   ((not (and (= (ff-u8-rt buf 42) 42) (ffi-ptr-null? (sut-last-err))))
+                    (req nil "u8 42 must clear error" 25))
+                   (t
+                    (progn
+                      (ff-u8-rt buf 256)
+                      (cond
+                        ((ffi-ptr-null? (sut-last-err)) (req nil "u8 256 must trap" 26))
+                        ((not (and (= (ff-u8-rt buf 7) 7) (ffi-ptr-null? (sut-last-err))))
+                         (req nil "u8 7 must clear error" 27))
+                        (t 0))))))
+               r6))
+         (r8 (if (fx= r7 0) (check-bulk-ops buf) r7))
+         (r9 (if (fx= r8 0) (gc-stress buf 0) r8))
+         (_ (ffi-free-buf buf 16))
+         (rc-det (lib-detach))
+         (rc-sh (lib-shutdown)))
+    (cond
+      ((not (fx= r9 0)) r9)
+      ((not (fx= rc-det 0)) (req nil "alien_lib_thread_detach failed" 41))
+      ((not (fx= rc-sh 0)) (req nil "alien_lib_shutdown failed" 42))
+      (t (progn (print "FFI_FAST_BULK_OK") 0)))))
+
+(export-c "h_main" run-all () -> i32 :on-error 99)

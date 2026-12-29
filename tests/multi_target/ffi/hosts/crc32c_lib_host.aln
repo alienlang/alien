@@ -1,0 +1,81 @@
+;;; tests/multi_target/ffi/hosts/crc32c_lib_host.aln -- Pure Alien C-ABI host driver for
+;;; ffi_crc32c_update_parity_test.aln. Links against nogc_x64.o (--lib) with --lib-prefix h_
+;;; --lib-tc=r15 and -Wl,--defsym=main=h_main. Zero C lines.
+
+(extern-c lib-init "alien_lib_init" () -> i32)
+(extern-c lib-detach "alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "alien_lib_shutdown" () -> i32)
+(extern-c crc-upd-nogc "crc_upd_nogc" ((seed u32) (p c-ptr) (n i64)) -> u32)
+(extern-c crc-one-nogc "crc_one_nogc" ((p c-ptr) (n i64)) -> u32)
+
+;; Bitwise reference step (8 bits per byte, polynomial 0x82F63B78).
+(def- ref-bits ((c i64) (b i64)) -> i64
+  (if (fx<= b 0)
+    c
+    (let* ((odd (fxand c 1))
+           (shifted (fxand (fxshr c 1) 2147483647))
+           (next (if (fx= odd 1) (fxxor shifted 2197175160) shifted)))
+      (ref-bits next (fx- b 1)))))
+
+;; Bitwise reference CRC32C over buf[0..n) with u32 seed.
+(def- ref-loop ((buf int) (i i64) (n i64) (c i64)) -> i64 !ffi
+  (if (fx>= i n)
+    (fxand (fxxor c 4294967295) 4294967295)
+    (let ((nc (ref-bits (fxand (fxxor c (ffi-read-u8 buf i)) 4294967295) 8)))
+      (ref-loop buf (fx+ i 1) n nc))))
+
+(def- ref-crc32c ((seed i64) (buf int) (n i64)) -> i64 !ffi
+  (ref-loop buf 0 n (fxand (fxxor seed 4294967295) 4294967295)))
+
+;; Fill buf[0..n) with deterministic byte pattern (i * 37 + 13) & 0xff.
+(def- fill-buf ((buf int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-u8 buf i (fxand (fx+ (fx* i 37) 13) 255))
+      (fill-buf buf (fx+ i 1) n))))
+
+;; Verify lengths 0..130 for unseeded, seeded (0x12345678), and split at n/2.
+(def- check-0-130 ((buf int) (n i64)) -> i64 !ffi
+  (if (fx> n 130)
+    0
+    (let* ((e0 (ref-crc32c 0 buf n))
+           (e1 (ref-crc32c 305419896 buf n))
+           (k (fxshr n 1)))
+      (cond
+        ((or (not (= (crc-one-nogc buf n) e0))
+             (not (= (crc-upd-nogc 0 buf n) e0)))
+         1)
+        ((not (= (crc-upd-nogc 305419896 buf n) e1))
+         2)
+        ((not (= (crc-upd-nogc (crc-upd-nogc 0 buf k) (+ buf k) (fx- n k)) e0))
+         3)
+        (t (check-0-130 buf (fx+ n 1)))))))
+
+;; Verify 0..130, 512, 4096, RFC 123456789, zero-len seed preservation, and lifecycle cleanup.
+(def- run-all () -> i64 (!io !ffi)
+  (let* ((rc-init (lib-init))
+         (buf (ffi-alloc-buf 4096))
+         (rfc (ffi-alloc-buf 16))
+         (_ (fill-buf buf 0 4096))
+         (_ (ffi-write-bytes rfc 16 "123456789"))
+         (r0 (if (not (fx= rc-init 0)) 90 0))
+         (r1 (if (fx= r0 0) (check-0-130 buf 0) r0))
+         (r2 (cond
+               ((not (fx= r1 0)) r1)
+               ((not (= (crc-upd-nogc 3735928559 buf 512) (ref-crc32c 3735928559 buf 512))) 4)
+               ((not (= (crc-upd-nogc 3735928559 buf 4096) (ref-crc32c 3735928559 buf 4096))) 5)
+               ((not (= (crc-upd-nogc 0 rfc 9) 3808858755)) 6)
+               ((not (= (crc-upd-nogc 2882400001 buf 0) 2882400001)) 7)
+               (t 0)))
+         (_ (ffi-free-buf buf 4096))
+         (_ (ffi-free-buf rfc 16))
+         (rd (lib-detach))
+         (rs (lib-shutdown)))
+    (cond
+      ((not (fx= r2 0)) r2)
+      ((not (fx= rd 0)) 91)
+      ((not (fx= rs 0)) 92)
+      (t (progn (print "LIB_X64_OK") 0)))))
+
+(export-c "h_main" run-all () -> i32 :on-error 99)
