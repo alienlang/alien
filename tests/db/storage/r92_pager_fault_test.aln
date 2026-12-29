@@ -221,7 +221,7 @@
                                  ""))
                   1)))
     (if (not (= probe 0))
-      (progn (print "[SKIP] r92_pager_fault_test cases 4, 10, 11 and 19: strace not found or cannot trace") t)
+      (progn (print "[SKIP] r92_pager_fault_test cases 4, 10, 11, 19 and 20: strace not found or cannot trace") t)
       (let* ((dm (cat root "/cmeta"))
              (rcm (r92-make dm 64 5000))
              (dw (cat root "/cwal"))
@@ -234,8 +234,9 @@
                       (r92-run-child self "inject=io_uring_enter:error=EIO:when=1" "ring" (cat root "/cring"))))
              (c10 (r94-strace self root))
              (c11 (r96-strace self root))
-             (c19 (stale-root-reads self root)))
-        (and c4 c10 c11 c19)))))
+             (c19 (stale-root-reads self root))
+             (c20 (stale-height-reads self root)))
+        (and c4 c10 c11 c19 c20)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Round 94: cases 5-10
@@ -706,6 +707,29 @@
            (ok (r92-chk (cat "stale root, " (car injs) ": child error " (str e) (if same "" ", a file changed"))
                         (and same (or (fx= e (pg/PG-ERR-IO)) (fx= e (pg/PG-ERR-CRC)))))))
       (stale-root-points self t (cdr injs) (fxor mask (if ok (fxshl 1 e) 1048576))))))
+
+;; Case 20: the same reads of an open whose older meta slot has the right root, but height 1 for a tree of height 2 (a bulk
+;; load into the empty root page). An open with a failed read is refused or finds the right height, never the old one.
+(def- stale-height-reads ((self str) (root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((t (cat root "/t6")) (ks (i64-vec-from-list (r96-range 0 4999 nil)))
+         ((s !i64-vec) (pg/pager-checkpoint (pg/pager-bulk-load (pg/pager-open t 64 0) ks ks))) (newest (i64-vec-ref s 25))
+         (e (pg/pager-crash-close s)) (f (r94-flip (cat t "/pager.db") (fx+ (fx* newest 4096) 200) 1))
+         (n (cdr (r96-preads self t (cat root "/x6") "64")))
+         (ok (r92-chk (cat "stale height: setup, " (str n) " reads") (and (fx= e 0) (fx= f 1) (fx>= n 4))))
+         (m (if ok (stale-height-points self root t (r96-injs (r96-range 1 n nil) nil) 0) 1048576)))
+    (and ok (r94-saw-io "stale-height" m))))
+
+;; Runs one child per injection of injs on a copy of t, then opens that copy: the bitmask of the error codes of the
+;; children, plus 2^20 when a child gave another one than PG-ERR-IO or the height isn't 2.
+(def- stale-height-points ((self str) (root str) (t str) (injs (list str)) (mask i64)) -> i64 (!io !fs !fs-ro !try !exec)
+  (if (null injs) mask
+    (let* ((dir (cat root "/h" (str (len injs)))) (cp (sh/copy-tree t dir))
+           (r (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" "/dev/null" "-e" (car injs) self "--r96-open" dir "64") ""))
+           (e (r94-child-code (cat (nth 1 r) (nth 2 r)) 0)) ((s !i64-vec) (pg/pager-open dir 64 0))
+           (h (i64-vec-ref s (pg/pager-ix-height))) (e1 (pg/pager-crash-close s))
+           (ok (r92-chk (cat "stale height, " (car injs) ": child error " (str e) ", then " (str e1) ", height " (str h))
+                        (and cp (or (fx= e 0) (fx= e (pg/PG-ERR-IO))) (fx= e1 0) (fx= h 2)))))
+      (stale-height-points self root t (cdr injs) (fxor mask (if ok (fxshl 1 e) 1048576))))))
 
 ;; Rewrites meta slot slot of the pager.db at db with page count np and a fresh CRC32C (a crafted but valid slot);
 ;; returns the bytes written (4,096).

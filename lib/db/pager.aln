@@ -1314,16 +1314,22 @@
     (if (wb/meta-rec-ok-p p o)
       (wr* st (hx root) (bytes-i64-at p (fx+ o 24)) (hx npages) (bytes-i64-at p (fx+ o 32)) (hx height) (bytes-i64-at p (fx+ o 40)))
       (set-err st (PG-ERR-WAL))))
-  ;; Replay records of verified WAL block payload p (nw words) from w, checking fixnum range and consecutive LSNs (rnext).
+  ;; LSN of the record at word w of WAL block p (nw words) if it may come next: it fits, all its words are fixnums, a
+  ;; page record names a possible page, and its LSN is nx, or for the first record (nx = 0) at most one past checkpoint
+  ;; LSN ck. Else 0, or -1 for a log that starts later. Shared by replay and by the check of a fallback (lead-recs).
+  (def- rec-lsn ((p str) (w i64) (nw i64) (nx i64) (ck i64)) -> i64
+    (let* ((o (fx* w 8)) (h0 (bytes-i64-at p o)) (h (if (and (>= h0 0) (< h0 1099511627776)) h0 0)) (ty (fxand h 255)) (sz (fxshr h 8))
+           (fits (and (fx> h 0) (fx>= sz (wb/rec-min-words ty)) (fx<= sz (fx- nw w)) (wb/words-fix-p p (fx+ o 8) (fx- sz 1))))
+           (lsn (if fits (bytes-i64-at p (fx+ o 8)) 0)) (pid (if fits (bytes-i64-at p (fx+ o 16)) 0)))
+      (cond ((or (fx<= lsn 0) (and (wb/page-rec-p ty) (or (fx< pid 2) (fx> pid 1099511627776)))) 0)
+            ((not (fx= nx 0)) (if (fx= lsn nx) lsn 0))
+            (t (if (or (fx< ck 0) (fx> (fx- lsn 1) ck)) -1 lsn)))))
+  ;; Replay records of verified WAL block p (nw words) from w (see rec-lsn); rnext is the LSN that has to follow.
   (def- replay-recs ((st !i64-vec) (p str) (w i64) (nw i64)) -> !i64-vec (!fs !fs-ro !try)
     (if (or (fx>= w nw) (errp st)) st
-      (let* ((o (fx* w 8)) (h0 (bytes-i64-at p o)) (h (if (and (>= h0 0) (< h0 1099511627776)) h0 0)) (ty (fxand h 255)) (sz (fxshr h 8))
-             (fits0 (and (fx> h 0) (fx>= sz (wb/rec-min-words ty)) (fx<= sz (fx- nw w)) (wb/words-fix-p p (fx+ o 8) (fx- sz 1))))
-             (lsn0 (if fits0 (bytes-i64-at p (fx+ o 8)) 0)) (pid0 (if fits0 (bytes-i64-at p (fx+ o 16)) 0))
-             (fits (and fits0 (wb/fixp lsn0) (wb/fixp pid0))) (lsn (if fits lsn0 0)) (pid (if fits pid0 0))
-             (nx (rd st (hx rnext))) (ck (rd st (hx ckpt))) (nxl (if (fx= lsn (PG-FIXMAX)) -1 (fx+ lsn 1)))
-             (gap (or (fx<= lsn 0) (if (fx= nx 0) (or (fx< ck 0) (fx> (fx- lsn 1) ck)) (not (fx= lsn nx))))))
-        (cond ((or (not fits) gap (and (wb/page-rec-p ty) (or (fx< pid 2) (fx> pid 1099511627776)))) (set-err st (PG-ERR-WAL)))
+      (let* ((ck (rd st (hx ckpt))) (lsn (rec-lsn p w nw (rd st (hx rnext)) ck)) (o (fx* w 8)) (h (if (fx> lsn 0) (bytes-i64-at p o) 0))
+             (ty (fxand h 255)) (sz (fxshr h 8)) (pid (if (fx> lsn 0) (bytes-i64-at p (fx+ o 16)) 0)) (nxl (if (fx= lsn (PG-FIXMAX)) -1 (fx+ lsn 1))))
+        (cond ((fx<= lsn 0) (set-err st (PG-ERR-WAL)))
           ((fx<= lsn ck) (replay-recs (wr st (hx rnext) nxl) p (fx+ w sz) nw))
           (t (let* ((ml (if (fx> lsn (rd st (hx lsn))) lsn (rd st (hx lsn)))) (cur-rows (rd st (hx rows))) (rdlt (wb/rec-row-delta ty))
                     (rows-bad (or (and (fx< rdlt 0) (fx< cur-rows (fx- 0 rdlt))) (and (fx> rdlt 0) (fx> cur-rows (fx- 1152921504606846975 rdlt)))))
@@ -1335,17 +1341,22 @@
                        ((fx= ty (wx rowset)) (if (fx>= (bytes-i64-at p (fx+ o 24)) 0) (wr s1 (hx rows) (bytes-i64-at p (fx+ o 24))) (set-err s1 (PG-ERR-WAL))))
                        ((fx= ty (wx meta)) (replay-meta s1 p o)) ((wb/page-rec-p ty) (replay-page s1 ty lsn pid p (fx+ o 24) sz)) (t (set-err s1 (PG-ERR-WAL))))))
                (replay-recs s2 p (fx+ w sz) nw)))))))
+  ;; The WAL block at byte off, header (4 words) and payload, if it is whole and its CRC32C fits; "" if not (the torn or
+  ;; clean end of the log); nil when a read fails or comes up short. The generation is for the caller to check.
+  (def- wal-block ((wfd i64) (off i64) (size i64)) -> (? str) (!fs-ro !try)
+    (if (fx> (fx+ off 32) size) ""
+      (let* ((hr (wb/pread-or-nil wfd 32 off)) (hdr (if (null hr) "" hr)) (full (fx= (len hdr) 32)) (n (if full (bytes-i64-at hdr 16) 0))
+             (nw (if (and (> n 0) (<= n (rx wbcap)) (<= n (fxshr (fx- size (fx+ off 32)) 3)) (fx= (bytes-u32-at hdr 0) (WAL-MAGIC))) n 0))
+             (nb (fx+ 32 (fx* nw 8))) (r (if (fx> nw 0) (wb/pread-or-nil wfd nb off) "")) (b (if (null r) "" r)))
+        (cond ((or (not full) (null r) (and (fx> nw 0) (not (fx= (len b) nb)))) nil)
+              ((and (fx> nw 0) (fx= (bytes-u32-at b 24) (crc32c-str (crc32c-str 0 b 0 24) b 32 (fx- nb 32)))) b)
+              (t "")))))
   ;; Replay WAL blocks from byte offset off; truncates first incomplete/bad-CRC torn tail, fails PG-ERR-IO on OS/short read.
   (def- replay-blocks ((st !i64-vec) (off i64) (size i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((wfd (rd st (hx walfd))) (inh (fx<= (fx+ off 32) size)) (hr (if inh (wb/pread-or-nil wfd 32 off) ""))
-           (hdr (if (null hr) "" hr)) (full (fx= (len hdr) 32)) (nw (if full (bytes-i64-at hdr 16) -1))
-           (okh (and full (fx= (bytes-u32-at hdr 0) (WAL-MAGIC)) (> nw 0) (<= nw (rx wbcap)) (<= nw (fxshr (fx- size (fx+ off 32)) 3))))
-           (pr (if okh (wb/pread-or-nil wfd (fx* nw 8) (fx+ off 32)) "")) (p (if (null pr) "" pr))
-           (short (or (and inh (not full)) (and okh (not (fx= (len p) (fx* nw 8))))))
-           (okc (and okh (not short) (fx= (bytes-u32-at hdr 24) (crc32c-str (crc32c-str 0 hdr 0 24) p 0 (len p))))))
-      (cond ((errp st) st) ((or (null hr) (null pr) short) (set-err st (PG-ERR-IO)))
-        ((and okc (not (fx= (bytes-u32-at hdr 4) (rd st (hx gen))))) (set-err st (PG-ERR-WAL)))
-        (okc (replay-blocks (replay-recs st p 0 nw) (fx+ off (fx+ 32 (fx* nw 8))) size))
+    (let* ((wfd (rd st (hx walfd))) (r (if (errp st) "" (wal-block wfd off size))) (b (if (null r) "" r)) (nb (len b)))
+      (cond ((errp st) st) ((null r) (set-err st (PG-ERR-IO)))
+        ((and (fx> nb 0) (not (fx= (bytes-u32-at b 4) (rd st (hx gen))))) (set-err st (PG-ERR-WAL)))
+        ((fx> nb 0) (replay-blocks (replay-recs st b 4 (fxshr nb 3)) (fx+ off nb) size))
         ((and (fx< off size) (not (fx= (rd st (hx sync)) 0)) (wb/wal-has-valid-block-after-p wfd (fx+ off 1) size (rd st (hx gen)) (rd st (hx lsn)))) (set-err st (PG-ERR-WAL)))
         ((fx< off size) (if (fx= (fd-ftruncate wfd off) 0) (wr st (hx woff) off) (set-err st (PG-ERR-IO)))) (t (wr st (hx woff) off)))))
   ;; Drop every clean resident frame whose page is blank (a CRC failure seen during replay that no page image repaired), so a later access re-reads it and reports PG-ERR-CRC.
@@ -1354,55 +1365,50 @@
       ((and (fx>= (rd st (fmx f 0)) 0) (fx< (rd st (fx+ (fb st f) (px lsn))) 0))
        (let ((pid (rd st (fmx f 0)))) (drop-blank (wr (gp/dir-delete st pid) (fmx f 0) -1) (fx+ f 1))))
       (t (drop-blank st (fx+ f 1)))))
-  ;; After recovering past an unreadable meta slot, sync replayed pages and raise LSN/rows/npages counters before checkpoint.
+  ;; After recovering past an unreadable meta slot, sync replayed pages, take the height from the tree (a bulk load into
+  ;; the emptied root page changes it, but not the root) and raise LSN/rows/npages counters before checkpoint. If a
+  ;; damaged page ends the walk (0), the height stays: the log led past all other pages, so it can only be an old one if
+  ;; the damaged page is the root itself, and then every read fails with PG-ERR-CRC.
   (def- fallback-fix ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (let* (((s1 !i64-vec) (flush-dirty st 0 0 (map))) (dbfd (rd s1 (hx dbfd)))
            (sz (if (and (not (errp s1)) (fx= (fd-fdatasync dbfd) 0)) (fd-size dbfd) -1))
            (fp (fxshr sz 12)) (r (if (fx< sz 0) nil (wb/scan-pages dbfd 2 fp -1 0)))
-           (cr (if (null r) -2 (wb/chain-rows dbfd (rd s1 (hx root)) fp 0 0))))
-      (cond ((errp s1) s1) ((or (null r) (fx= cr -2)) (set-err s1 (PG-ERR-IO)))
-            (t (let ((np (if (fx> fp (rd s1 (hx npages))) fp (rd s1 (hx npages)))) (rows (if (fx>= cr 0) cr (cdr r)))
+           (cr (if (null r) -2 (wb/chain-rows dbfd (rd s1 (hx root)) fp 0 0))) (h (if (fx= cr -2) -1 (root-height dbfd (rd s1 (hx root)) fp 1))))
+      (cond ((errp s1) s1) ((or (null r) (fx= cr -2) (fx< h 0)) (set-err s1 (PG-ERR-IO)))
+            (t (let ((np (if (fx> fp (rd s1 (hx npages))) fp (rd s1 (hx npages)))) (rows (if (fx>= cr 0) cr (cdr r))) (ht (if (fx> h 0) h (rd s1 (hx height))))
                      (lsn (if (fx> (car r) (rd s1 (hx lsn))) (car r) (rd s1 (hx lsn)))))
-                 (wr* s1 (hx lsn) lsn (hx flsn) lsn (hx rows) rows (hx npages) np (hx mfall) 0))))))
-  ;; Fold the good records of WAL block payload p (nw words) from w into to = (last LSN, root, next LSN), read only.
-  ;; The next LSN is 0 before the first record and -1 once a record is bad or out of order. A WAL that starts past
-  ;; checkpoint LSN ck leads to PG-FIXMAX: replay refuses that gap itself (PG-ERR-WAL).
+                 (wr* s1 (hx lsn) lsn (hx flsn) lsn (hx rows) rows (hx npages) np (hx height) ht (hx mfall) 0))))))
+  ;; Fold the good records of WAL block p (nw words) from w into to = (last LSN, root, next LSN), read only. The next LSN
+  ;; is 0 before the first record and -1 once a record is bad or out of order, or the last possible one. A WAL that
+  ;; starts too late leads to PG-FIXMAX: replay refuses that gap itself (PG-ERR-WAL).
   (def- lead-recs ((to (vec i64)) (ck i64) (p str) (w i64) (nw i64)) -> (vec i64)
     (if (or (fx>= w nw) (fx< (at to 2) 0)) to
-      (let* ((o (fx* w 8)) (h0 (bytes-i64-at p o)) (h (if (and (> h0 0) (< h0 1099511627776)) h0 0))
-             (ty (fxand h 255)) (sz (fxshr h 8)) (nx (at to 2)) (m (fx= ty (wx meta)))
-             (fits (and (fx> h 0) (fx>= sz (wb/rec-min-words ty)) (fx<= sz (fx- nw w))))
-             (l0 (if fits (bytes-i64-at p (fx+ o 8)) 0)) (lsn (if (and (wb/fixp l0) (< l0 (PG-FIXMAX))) l0 0))
-             (gap (and (fx= nx 0) (fx> (fx- lsn 1) ck))))
-        (cond (gap (vec (PG-FIXMAX) 0 -1))
-              ((or (fx<= lsn 0) (and (fx> nx 0) (not (fx= lsn nx))) (and m (not (wb/meta-rec-ok-p p o)))) (put to 2 -1))
-              ((fx<= lsn ck) (lead-recs (put to 2 (fx+ lsn 1)) ck p (fx+ w sz) nw))
-              (t (lead-recs (vec lsn (if m (bytes-i64-at p (fx+ o 24)) (at to 1)) (fx+ lsn 1)) ck p (fx+ w sz) nw))))))
+      (let* ((o (fx* w 8)) (lsn (rec-lsn p w nw (at to 2) ck)) (h (if (fx> lsn 0) (bytes-i64-at p o) 0))
+             (m (and (fx> lsn ck) (fx= (fxand h 255) (wx meta)))))
+        (cond ((fx< lsn 0) (vec (PG-FIXMAX) 0 -1))
+              ((or (fx= lsn 0) (and m (not (wb/meta-rec-ok-p p o)))) (put to 2 -1))
+              (t (lead-recs (vec (if (fx> lsn ck) lsn (at to 0)) (if m (bytes-i64-at p (fx+ o 24)) (at to 1))
+                                 (if (fx= lsn (PG-FIXMAX)) -1 (fx+ lsn 1))) ck p (fx+ w (fxshr h 8)) nw))))))
   ;; Where the good WAL blocks from byte off lead (see lead-recs), read only; nil when a read fails or comes up short.
   (def- wal-lead ((st &i64-vec) (to (vec i64)) (off i64) (size i64)) -> (? (vec i64)) (!fs-ro !try)
-    (if (or (fx> (fx+ off 32) size) (fx< (at to 2) 0)) to
-      (let* ((wfd (rd st (hx walfd))) (hr (wb/pread-or-nil wfd 32 off)) (hdr (if (null hr) "" hr))
-             (full (fx= (len hdr) 32)) (n0 (if full (bytes-i64-at hdr 16) 0)) (rest (fxshr (fx- size (fx+ off 32)) 3))
-             (nw (if (and (> n0 0) (<= n0 (rx wbcap)) (<= n0 rest) (fx= (bytes-u32-at hdr 0) (WAL-MAGIC))
-                          (fx= (bytes-u32-at hdr 4) (rd st (hx gen)))) n0 0))
-             (pr (if (fx> nw 0) (wb/pread-or-nil wfd (fx* nw 8) (fx+ off 32)) "")) (p (if (null pr) "" pr)))
-        (cond ((or (not full) (not (fx= (len p) (fx* nw 8)))) nil)
-              ((or (fx= nw 0) (not (fx= (bytes-u32-at hdr 24) (crc32c-str (crc32c-str 0 hdr 0 24) p 0 (len p))))) to)
-              (t (wal-lead st (lead-recs to (rd st (hx ckpt)) p 0 nw) (fx+ off (fx+ 32 (fx* nw 8))) size))))))
-  ;; Follow the last child from page pid (at most left levels): 1 when it ends in a leaf without a right sibling, so pid
-  ;; covers every key; 0 when not (the last leaf under a root that was split since has one) or at a bad page; -1 on a
-  ;; failed or short read.
-  (def- root-spans ((dbfd i64) (pid i64) (fp i64) (left i64)) -> i64 (!fs-ro !try)
-    (if (or (fx<= left 0) (fx< pid 2) (fx>= pid fp)) 0
-      (let* ((r (wb/pread-or-nil dbfd 4096 (fx* pid 4096))) (s (if (null r) "" r)))
-        (cond ((fx< (len s) 4096) -1)
+    (let* ((r (if (fx< (at to 2) 0) "" (wal-block (rd st (hx walfd)) off size))) (b (if (null r) "" r)) (nb (len b)))
+      (cond ((null r) nil) ((or (fx= nb 0) (not (fx= (bytes-u32-at b 4) (rd st (hx gen))))) to)
+            (t (wal-lead st (lead-recs to (rd st (hx ckpt)) b 4 (fxshr nb 3)) (fx+ off nb) size)))))
+  ;; Follow the last child from page pid (level lv, at most 31): the level of the leaf where it ends if that has no right
+  ;; sibling, so pid covers every key, and the height of the tree when lv was 1; 0 when it has one (the last leaf under a
+  ;; root that was split since does) or at a bad page; -1 on a failed or short read.
+  (def- root-height ((dbfd i64) (pid i64) (fp i64) (lv i64)) -> i64 (!fs-ro !try)
+    (if (or (fx> lv 31) (fx< pid 2) (fx>= pid fp)) 0
+      (let* ((r (wb/pread-or-nil dbfd 4096 (fx* pid 4096))) (s (if (null r) "" r)) (ty (if (fx< (len s) 4096) -1 (bytes-u32-at s 4))))
+        (cond ((fx< ty 0) -1)
           ((not (and (wb/page-valid-p s pid) (wb/layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32)))) 0)
-          ((fx= (bytes-u32-at s 4) 2) (if (= (bytes-i64-at s 48) 0) 1 0))
+          ((fx= ty 2) (if (= (bytes-i64-at s 48) 0) lv 0))
+          ((not (fx= ty 1)) 0)
           (t (let* ((n (bytes-i64-at s 24)) (last (fx+ (bytes-u32-at s 36) n))
                     (c (bytes-i64-at s (if (fx= n 0) 40 (fx+ 56 (fx* 16 last))))))
-               (root-spans dbfd (if (wb/fixp c) c 0) fp (fx- left 1))))))))
+               (root-height dbfd (if (wb/fixp c) c 0) fp (fx+ lv 1))))))))
   ;; With one bad meta slot, decide before the first write whether the other one is recent enough. It is when the WAL
-  ;; leads past every page LSN, or when its root still covers the tree (fallback-fix repairs LSN, rows and page count).
+  ;; leads past every page LSN, or when its root still covers the tree (fallback-fix repairs all other fields).
   ;; Else PG-ERR-CRC, since most keys would silently be missing under the old root. r0 says which meta page is bad: 1
   ;; the first (page 0), 2 the second (page 1), 3 both (meta-load).
   (def- fallback-check ((st !i64-vec) (wsz i64) (dbsz i64)) -> !i64-vec (!fs-ro !try)
@@ -1411,9 +1417,9 @@
              (hi (wb/scan-pages dbfd 2 fp -1 0)) (from (vec (rd st (hx ckpt)) (rd st (hx root)) 0))
              (to (if (null hi) nil (wal-lead st from 0 wsz)))
              (ok (cond ((or (null hi) (null to)) -1) ((fx<= (car hi) (at to 0)) 1)
-                       (t (root-spans dbfd (at to 1) fp 31)))))
-        (cond ((fx= ok 1) st) ((fx< ok 0) (set-err st (PG-ERR-IO)))
-              (t (wr* (set-err st (PG-ERR-CRC)) (hx r1) 0 (hx r0) bad))))))
+                       (t (root-height dbfd (at to 1) fp 1)))))
+        (cond ((fx> ok 0) st) ((fx< ok 0) (set-err st (PG-ERR-IO)))
+              (t (wr (set-err st (PG-ERR-CRC)) (hx r0) bad))))))
   ;; Recover database: load meta, check a fallback, fdatasync non-empty WAL, replay WAL, repair fallback counters,
   ;; stage-replay, checkpoint.
   (def- recover ((st !i64-vec) (wsz i64) (dbsz i64)) -> !i64-vec (!fs !fs-ro !try)

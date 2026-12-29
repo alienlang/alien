@@ -473,10 +473,16 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 
 ### Damaged Meta Pages (`db.pager`)
 
-- **Two meta pages**: pages 0 and 1 of `pager.db` name the root of the tree. Each checkpoint writes the other one, so one good page is left if the power fails during that write. Every open and every close writes a checkpoint.
-- **One bad page**: `pager-open` uses the other one with the WAL, and takes the row count and page count from the data pages. It reads the whole file for this; an open with two good pages does not.
-- **Refused**: if the good page is the older one, the WAL doesn't lead to the newer data pages and the root was split since, the open fails with `PG-ERR-CRC` and changes neither file. Under the old root most keys would be missing without an error. The value register (`pager-ix-val`) names the bad page: `1` for page 0, `2` for page 1, `3` for both.
-- **What to do**: restore a backup. `pager.db` still holds the rows: the leaves form a chain by their right siblings, starting at page 2 or, if that is an internal page, at the first leaf below it.
+- **Two meta pages**: pages 0 and 1 of `pager.db` name the root of the tree. Each checkpoint writes the other one, so one good page is left if the power fails during that write. Every successful open and every close writes a checkpoint.
+- **One bad page**: `pager-open` uses the other one with the WAL, and takes the height of the tree, the row count and the page count from the data pages. It reads the whole file for this; an open with two good pages does not. If a data page is damaged too, the file can still open; reads that need that page fail with `PG-ERR-CRC`, and if it is the root page, all do.
+- **Refused**: if the good page is the older one, the WAL doesn't lead to the newer data pages and the root was split since (or a page on the way to the last leaf is damaged too), the open fails with `PG-ERR-CRC` and changes neither file. The same if both are bad. Under the old root most keys would be missing without an error. The value register (`pager-ix-val`) names the bad page: `1` for page 0, `2` for page 1, `3` for both.
+- **What to do**: restore a backup. Without one, copy all files of the database first. Then read the rows from the leaves of `pager.db` and put them into a new database. There is no tool for this; the function `rescue` in the test below does it.
+  - Go through all pages from page 2 on. Don't follow the tree or the right siblings: page 2 can be a leaf of a deleted tree, whose chain has no rows.
+  - A page is a leaf if its CRC32C fits and the `u32` at byte 4 is `2`. It has `n` rows (`i64` at byte 24) from slot `s` (`u32` at byte 36) on: row `i` is the key and the value (two `i64`) at byte `64 + 16 * (s + i)`.
+  - If `pager.wal` is empty, these are all rows, except those in damaged leaves. After an interrupted bulk load there can also be rows of that load which were never part of the table, and a key can be there twice: the page with the higher LSN (`i64` at byte 16) is right.
+  - If `pager.wal` isn't empty, the changes since the last checkpoint may be only there. The rescue doesn't read them, so rows can be missing, have an old value, or be back after a delete.
+  - For a `db.pager_schema` table, `pager.db` holds the index entries and, except for small rows of an inline table, only the place of each row in `heap.dat`. Put copies of `heap.dat` and `schema.aps` from the same directory beside the new `pager.db`. Without that `heap.dat` these rows are lost.
+- **Not noticed**: the checksums find damage, not a file or a log that somebody has changed on purpose. If an older version has already opened such a file, the old root or a wrong height can be in both meta pages, and the file opens without an error.
 - **Tests**: covered by [`tests/db/storage/pager_meta_test.aln`](../tests/db/storage/pager_meta_test.aln).
 
 ### Opt-In `mmap` Read Path (`db.pager_mmap`)

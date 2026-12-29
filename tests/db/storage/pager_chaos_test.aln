@@ -387,10 +387,10 @@
          (found (i64-vec-ref v0 (pg/pager-ix-found))) (why (i64-vec-ref v0 (pg/pager-ix-val))) (_v (pg/pager-crash-close v0))
          ;; One more checkpoint, so that the older meta slot knows the present root too: with a root from before the first
          ;; split the open is refused (pager_meta_test).
-         (_o (pg/pager-close (pg/pager-open (funcall dir "s3") 64 0)))
+         (again (pg/pager-close (pg/pager-open (funcall dir "s3") 64 0)))
          (_f (file-flip d3 (fx+ (fx* (newest-slot d3) 4096) 24) 1))
          ((r0 !i64-vec) (pg/pager-open (funcall dir "s3") 64 0)) (rows (i64-vec-ref r0 (pg/pager-ix-rows))) (rerr (err-of r0)) (_r (pg/pager-crash-close r0)))
-    (and (chk "forged-layout-setup" (and made forged (fx> n 0) (fx< n 2000) (fx> mapped 0) (fx= warm 1)))
+    (and (chk "forged-layout-setup" (and made forged (fx= again 0) (fx> n 0) (fx< n 2000) (fx> mapped 0) (fx= warm 1)))
          (chk "forged-layout-not-mapped" (fx= handle 0))
          (chk (cat "forged-layout-under-a-mapping-corrupt garbage=" (str garbage) " err=" (str merr)) (and (fx= garbage 0) (fx= merr (pg/PG-ERR-CORRUPT))))
          (chk "forged-layout-not-vacuumed" (and (fx= found 0) (fx= why (pv/PV-ERR-READ))))
