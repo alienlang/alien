@@ -16,11 +16,45 @@
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.manifest :as mf)
+(import audio_rt.sched :as sc)
+(import audio_rt.f32_exact :as fe)
 (import web_worklet_checks :only (run-functional-checks))
 (import audio_rt_lower_helpers :only (must-lower))
 (import audio_rt_host_helpers :only (repo-root))
 (import web.worklet_bundles :only (gain-mix-custom whole-bank-with-table-program two-bus-program duplex-program write-bundle-buses))
 (import web.worklet_gc :only (check-gc-stat-cases run-node-gc-gates))
+
+;; Pins one bundle ParamSpec by exact IR fields plus evaluated clamp behavior.
+;; Reads lo, hi, def and below-lo, above-hi, NaN results against f32-rounded
+;; expectations. No source-text search: exact AST fields plus `clamp-param`.
+(def- check-bundle-param ((p sc/Program) (id i64) (lo f64) (hi f64) (df f64)) -> bool
+  (let* ((ps (nth id (sc/program-params p)))
+         (alo (sc/paramspec-lo ps))
+         (ahi (sc/paramspec-hi ps))
+         (adf (sc/paramspec-def ps))
+         (nan (f64/ 0.0 0.0))
+         (clo (sc/clamp-param ps (f64- lo 1.0)))
+         (chi (sc/clamp-param ps (f64+ hi 1.0)))
+         (cnan (sc/clamp-param ps nan))
+         (elo (fe/f32-round lo))
+         (ehi (fe/f32-round hi))
+         (edef (fe/f32-round df)))
+    (and (if (f64= alo lo) t (error (cat "web_worklet bundle param " (str id) " lo drift")))
+         (if (f64= ahi hi) t (error (cat "web_worklet bundle param " (str id) " hi drift")))
+         (if (f64= adf df) t (error (cat "web_worklet bundle param " (str id) " def drift")))
+         (if (f64= clo elo) t (error (cat "web_worklet bundle param " (str id) " below-lo clamp")))
+         (if (f64= chi ehi) t (error (cat "web_worklet bundle param " (str id) " above-hi clamp")))
+         (if (f64= cnan edef) t (error (cat "web_worklet bundle param " (str id) " NaN fallback"))))))
+
+;; Pins all 7 bundle gain params (2 gain-mix + 2 two-bus + 3 duplex) with exact
+;; lo/hi/def plus below-lo, above-hi, NaN clamps. Functional tests set gains
+;; explicitly, so default mutants survive them but fail here.
+(def- check-bundle-params () -> bool
+  (let ((gm (gain-mix-custom 128 6)) (tb (two-bus-program)) (dx (duplex-program)))
+    (and (check-bundle-param gm 0 0.0 2.0 1.0) (check-bundle-param gm 1 0.0 2.0 1.0)
+         (check-bundle-param tb 0 0.0 2.0 0.5) (check-bundle-param tb 1 0.0 2.0 0.25)
+         (check-bundle-param dx 0 0.0 2.0 1.0) (check-bundle-param dx 1 0.0 2.0 1.0)
+         (check-bundle-param dx 2 0.0 2.0 1.0))))
 
 ;; Run the functional worklet matrix on `eng-name` (`node` or `bun`), or print [SKIP] if absent.
 (def- run-functional-engine ((root str) (spec-path str) (eng-name str)) -> i64 (!io !fs-ro !exec)
@@ -49,6 +83,7 @@
 ;; Emit all 8 audited bundles into `tdir` and run functional + separate-process GC + [BROWSER] gates.
 (def- run-in-tmp ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((_c (if (check-gc-stat-cases) 0 (error "web_worklet gc_stat_strict_validation")))
+         (_p (if (check-bundle-params) 0 (error "web_worklet bundle param bounds")))
          (model (read-file (sh/path-join root "bench/verify/audio_rt/AdspModel.lean.in")))
          (e1 (write-bundle-buses tdir model "gain_mix" (gain-mix-custom 128 6) nil nil))
          (e2 (write-bundle-buses tdir model "gain_mix_r7" (gain-mix-custom 128 7) nil nil))

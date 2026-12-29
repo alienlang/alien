@@ -211,6 +211,112 @@
                            (f64= (f64-vec-ref (region (sc/schedout-state out) "tp_dc") 4) (first-sample out 0)))
                       "tape DC blocker must decay signed stored output by 0.995"))))
 
+;; Pins one ParamSpec by exact IR fields plus evaluated clamp behavior.
+;; Reads all three field values (lo, hi, def) and all three clamped results
+;; (below-lo, above-hi, NaN) and asserts each against its exact f32-rounded
+;; expectation. No source-text search: exact AST fields plus `clamp-param`.
+;; When retuning a default, update lo/hi/def here and in the kernel ParamSpec together.
+(def- check-one-param ((kernel str) (p sc/Program) (id i64) (lo f64) (hi f64) (df f64)) -> bool
+  (let* ((ps (nth id (sc/program-params p)))
+         (alo (sc/paramspec-lo ps))
+         (ahi (sc/paramspec-hi ps))
+         (adf (sc/paramspec-def ps))
+         (nan (f64/ 0.0 0.0))
+         (clo (sc/clamp-param ps (f64- lo 1.0)))
+         (chi (sc/clamp-param ps (f64+ hi 1.0)))
+         (cnan (sc/clamp-param ps nan))
+         (elo (fe/f32-round lo))
+         (ehi (fe/f32-round hi))
+         (edef (fe/f32-round df)))
+    (and (common/need (f64= alo lo) (cat kernel " param " (str id) " lo drift: got " (str alo) " want " (str lo)))
+         (common/need (f64= ahi hi) (cat kernel " param " (str id) " hi drift: got " (str ahi) " want " (str hi)))
+         (common/need (f64= adf df) (cat kernel " param " (str id) " def drift: got " (str adf) " want " (str df)))
+         (common/need (f64= clo elo) (cat kernel " param " (str id) " below-lo clamp: got " (str clo) " want " (str elo)))
+         (common/need (f64= chi ehi) (cat kernel " param " (str id) " above-hi clamp: got " (str chi) " want " (str ehi)))
+         (common/need (f64= cnan edef) (cat kernel " param " (str id) " NaN fallback: got " (str cnan) " want " (str edef))))))
+
+;; Pins all 43 fm4 params (ids 0..42: 8 voice dt + 8 voice gate + alg/feedback/gain + 24 op params).
+(def- check-fm4-params ((p sc/Program)) -> bool
+  (and (check-one-param "fm4" p 0 0.0001 0.45 0.009166667) (check-one-param "fm4" p 1 0.0001 0.45 0.009166667)
+       (check-one-param "fm4" p 2 0.0001 0.45 0.009166667) (check-one-param "fm4" p 3 0.0001 0.45 0.009166667)
+       (check-one-param "fm4" p 4 0.0001 0.45 0.009166667) (check-one-param "fm4" p 5 0.0001 0.45 0.009166667)
+       (check-one-param "fm4" p 6 0.0001 0.45 0.009166667) (check-one-param "fm4" p 7 0.0001 0.45 0.009166667)
+       (check-one-param "fm4" p 8 0.0 1.0 0.0) (check-one-param "fm4" p 9 0.0 1.0 0.0)
+       (check-one-param "fm4" p 10 0.0 1.0 0.0) (check-one-param "fm4" p 11 0.0 1.0 0.0)
+       (check-one-param "fm4" p 12 0.0 1.0 0.0) (check-one-param "fm4" p 13 0.0 1.0 0.0)
+       (check-one-param "fm4" p 14 0.0 1.0 0.0) (check-one-param "fm4" p 15 0.0 1.0 0.0)
+       (check-one-param "fm4" p 16 0.0 3.0 0.0) (check-one-param "fm4" p 17 -0.85 0.85 0.25)
+       (check-one-param "fm4" p 18 0.0 2.0 0.8) (check-one-param "fm4" p 19 0.125 16.0 1.0)
+       (check-one-param "fm4" p 20 0.0 4.0 1.0) (check-one-param "fm4" p 21 0.00001 1.0 0.005)
+       (check-one-param "fm4" p 22 0.00001 1.0 0.0005) (check-one-param "fm4" p 23 0.0 1.0 0.7)
+       (check-one-param "fm4" p 24 0.00001 1.0 0.0005) (check-one-param "fm4" p 25 0.125 16.0 2.0)
+       (check-one-param "fm4" p 26 0.0 4.0 1.2) (check-one-param "fm4" p 27 0.00001 1.0 0.005)
+       (check-one-param "fm4" p 28 0.00001 1.0 0.0005) (check-one-param "fm4" p 29 0.0 1.0 0.7)
+       (check-one-param "fm4" p 30 0.00001 1.0 0.0005) (check-one-param "fm4" p 31 0.125 16.0 3.0)
+       (check-one-param "fm4" p 32 0.0 4.0 0.6) (check-one-param "fm4" p 33 0.00001 1.0 0.005)
+       (check-one-param "fm4" p 34 0.00001 1.0 0.0005) (check-one-param "fm4" p 35 0.0 1.0 0.7)
+       (check-one-param "fm4" p 36 0.00001 1.0 0.0005) (check-one-param "fm4" p 37 0.125 16.0 4.0)
+       (check-one-param "fm4" p 38 0.0 4.0 0.4) (check-one-param "fm4" p 39 0.00001 1.0 0.005)
+       (check-one-param "fm4" p 40 0.00001 1.0 0.0005) (check-one-param "fm4" p 41 0.0 1.0 0.7)
+       (check-one-param "fm4" p 42 0.00001 1.0 0.0005)))
+
+;; Pins all 22 wt params (ids 0..21: 8 voice dt + 8 voice gate + morph/atk/dec/sus/rel/gain).
+(def- check-wt-params ((p sc/Program)) -> bool
+  (and (check-one-param "wt" p 0 0.0001 0.45 0.009166667) (check-one-param "wt" p 1 0.0001 0.45 0.009166667)
+       (check-one-param "wt" p 2 0.0001 0.45 0.009166667) (check-one-param "wt" p 3 0.0001 0.45 0.009166667)
+       (check-one-param "wt" p 4 0.0001 0.45 0.009166667) (check-one-param "wt" p 5 0.0001 0.45 0.009166667)
+       (check-one-param "wt" p 6 0.0001 0.45 0.009166667) (check-one-param "wt" p 7 0.0001 0.45 0.009166667)
+       (check-one-param "wt" p 8 0.0 1.0 0.0) (check-one-param "wt" p 9 0.0 1.0 0.0)
+       (check-one-param "wt" p 10 0.0 1.0 0.0) (check-one-param "wt" p 11 0.0 1.0 0.0)
+       (check-one-param "wt" p 12 0.0 1.0 0.0) (check-one-param "wt" p 13 0.0 1.0 0.0)
+       (check-one-param "wt" p 14 0.0 1.0 0.0) (check-one-param "wt" p 15 0.0 1.0 0.0)
+       (check-one-param "wt" p 16 0.0 7.0 0.0) (check-one-param "wt" p 17 0.00001 1.0 0.005)
+       (check-one-param "wt" p 18 0.00001 1.0 0.0005) (check-one-param "wt" p 19 0.0 1.0 0.7)
+       (check-one-param "wt" p 20 0.00001 1.0 0.0005) (check-one-param "wt" p 21 0.0 2.0 0.8)))
+
+;; Pins all 5 granular params (ids 0..4: density/grain_size/pitch_rate/spray/mix).
+(def- check-granular-params ((p sc/Program)) -> bool
+  (and (check-one-param "granular" p 0 0.5 8.0 4.0) (check-one-param "granular" p 1 64.0 8192.0 2048.0)
+       (check-one-param "granular" p 2 0.25 4.0 1.0) (check-one-param "granular" p 3 0.0 1.0 0.35)
+       (check-one-param "granular" p 4 0.0 1.0 0.65)))
+
+;; Pins all 4 zdf params (ids 0..3: cutoff/resonance/drive/mix).
+(def- check-zdf-params ((p sc/Program)) -> bool
+  (and (check-one-param "zdf" p 0 20.0 18000.0 1200.0) (check-one-param "zdf" p 1 0.0 3.85 1.5)
+       (check-one-param "zdf" p 2 0.25 4.0 1.0) (check-one-param "zdf" p 3 0.0 1.0 1.0)))
+
+;; Pins all 4 tape params (ids 0..3: drive/bias/mix/out_gain).
+(def- check-tape-params ((p sc/Program)) -> bool
+  (and (check-one-param "tape" p 0 0.5 8.0 2.0) (check-one-param "tape" p 1 -0.5 0.5 0.15)
+       (check-one-param "tape" p 2 0.0 1.0 1.0) (check-one-param "tape" p 3 0.1 2.0 1.0)))
+
+;; Pins all 6 shimmer params (ids 0..5: bpm/beat_div/feedback/shimmer/mix/r_ratio).
+(def- check-shimmer-params ((p sc/Program)) -> bool
+  (and (check-one-param "shimmer" p 0 40.0 240.0 120.0) (check-one-param "shimmer" p 1 0.125 2.0 0.5)
+       (check-one-param "shimmer" p 2 0.0 0.92 0.55) (check-one-param "shimmer" p 3 0.0 1.0 0.45)
+       (check-one-param "shimmer" p 4 0.0 1.0 0.5) (check-one-param "shimmer" p 5 0.25 1.0 0.75)))
+
+;; Pins all 84 params across 6 kernels (43 fm4 + 22 wt + 5 granular + 4 zdf + 4 tape + 6 shimmer).
+;; Each pin reads exact AST fields plus evaluated below-lo, above-hi, and NaN fallbacks.
+(def test-param-bounds ((pfm sc/Program) (pwt sc/Program) (pgr sc/Program)
+                        (pzd sc/Program) (ptp sc/Program) (psh sc/Program)) -> i64 !io
+  (let ((_c0 (common/need (fx= (len (sc/program-params pfm)) 43) "fm4 param count drift: 85th param would silently pass"))
+        (_c1 (common/need (fx= (len (sc/program-params pwt)) 22) "wt param count drift: 85th param would silently pass"))
+        (_c2 (common/need (fx= (len (sc/program-params pgr)) 5) "granular param count drift"))
+        (_c3 (common/need (fx= (len (sc/program-params pzd)) 4) "zdf param count drift"))
+        (_c4 (common/need (fx= (len (sc/program-params ptp)) 4) "tape param count drift"))
+        (_c5 (common/need (fx= (len (sc/program-params psh)) 6) "shimmer param count drift"))
+        (_ct (common/need (fx= (fx+ (len (sc/program-params pfm))
+                                    (fx+ (len (sc/program-params pwt))
+                                         (fx+ (len (sc/program-params pgr))
+                                              (fx+ (len (sc/program-params pzd))
+                                                   (fx+ (len (sc/program-params ptp)) (len (sc/program-params psh))))))) 84)
+                          "synth param total drift: expected exactly 84")))
+    (let ((_1 (check-fm4-params pfm)) (_2 (check-wt-params pwt)) (_3 (check-granular-params pgr))
+          (_4 (check-zdf-params pzd)) (_5 (check-tape-params ptp)) (_6 (check-shimmer-params psh)))
+      (print "  [OK] synth param bounds: all 84 params (43+22+5+4+4+6) with exact lo/hi/def plus below-lo, above-hi, NaN clamps")
+      0)))
+
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_ump (test-ump-boundaries))
@@ -230,6 +336,7 @@
          (_v6 (verify-kernel-all-backends "shimmer_delay" psh ush))
          (_t1 (test-tape-sat-spec ptp))
          (_t2 (test-dsp-invariants pfm pwt pgr pzd ptp psh))
+         (_pb (test-param-bounds pfm pwt pgr pzd ptp psh))
          ;; Golden hashes from the scheduler before removing the redundant ZDF iterate clamps.
          (_z1 (common/need (= (zdf-edge-hash pzd) 13431914656339623148) "fused ZDF edge samples changed"))
          (_z2 (common/need (= (zdf-edge-hash uzd) 11913049274973411562) "unfused ZDF edge samples changed"))
