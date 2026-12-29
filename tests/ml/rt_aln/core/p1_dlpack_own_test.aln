@@ -918,6 +918,15 @@
     (chk c "every accepted descriptor retired without a fault"
          (and (= (o/dlownershipstats-live (stats ledger)) 0)
               (= (o/dlownershipstats-total-retired (stats ledger)) 17)))
+    ;; 11e9 f32 elements are 44 GB: above 32 GiB but below the 64 GiB slot ceiling, so this import must work.
+    (let* ((ledger2 (ledger-new 1)) (spy2 (spy-new)) (p2 (producer data 1 0)))
+      (ffi-write-i64 p2 128 11000000000)
+      (chk c "a 44 GB tensor under the 64 GiB ceiling imports" (o/rt-ok? (import! ledger2 0 p2 1 nil)))
+      (chk c "the 44 GB tensor retires cleanly"
+           (eq (must-ok "retire 44 GB" (o/dl-own-retire! ledger2 0 (live-gen ledger2 0) (drain-of spy2) (free-of spy2))) 'retired))
+      (must-ok "free 44 GB ledger" (o/dl-own-ledger-free! ledger2))
+      (c-free spy2)
+      (c-free p2))
     (let ((p (producer-versioned data 1 0)))
       (ffi-write-u64 p 24 3)
       (let ((res (o/dl-own-import! ledger 0 p t 1 nil 0)))
