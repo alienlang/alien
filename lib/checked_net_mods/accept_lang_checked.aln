@@ -1,0 +1,708 @@
+;;; Pure, zero-GC RFC 9110 Section 12.5.4 / RFC 4647 basic `language-range`
+;;; `Accept-Language` strict wire validator, streaming scanner, and canonical emitter
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, ZERO imports, non-mutual DAG
+;;; loops, Wasm32 `--wasm-no-tail-call` safe, fixnum arithmetic on all bounded paths).
+;;;
+;;; Flags (bitmask `0..15`; any other value fails closed with `-1`; default `flags = 0`
+;;; is stricter than RFC 9110 Section 5.6.1.2 because it refuses empty / OWS-only
+;;; headers and empty list elements, and stricter than RFC 9110 Section 12.5.4
+;;; because it refuses standalone `*`; set value `2` (bit `1`,
+;;; `ALANG_FLAG_ALLOW_EMPTY_ELEMENTS`) for empty elements and value `1` (bit `0`,
+;;; `ALANG_FLAG_ALLOW_WILDCARD`) for `*`):
+;;; - `1` (`FLAG_ALLOW_WILDCARD`): allow standalone `*` language-range.
+;;; - `2` (`FLAG_ALLOW_EMPTY_ELEMENTS`): allow empty / OWS-only header and empty
+;;;   list elements (`en,,fr`, `,en`, `en,`).
+;;; - `4` (`FLAG_FORBID_ZERO_Q`): reject items whose parsed q-value is `0`.
+;;; - `8` (`FLAG_STRICT_LOWER_Q`): reject uppercase `Q` in weight parameter `;Q=...`.
+;;;
+;;; Grammar (RFC 9110 `#( language-range [ weight ] )`, RFC 4647 basic range):
+;;; - `OWS = *( SP / HTAB )` (`0x20` / `0x09`); CTLs and non-ASCII fail with `-3`.
+;;; - `language-range = (1*8ALPHA *("-" 1*8alphanum)) / "*"` (digits forbidden in
+;;;   primary subtag; 9+ char subtags, leading/trailing/double `-`, `*-x`, `x-*`, `**`
+;;;   rejected with `-4`; standalone `*` without flag `1` rejected with `-6`).
+;;; - `weight = OWS ";" OWS ("q" / "Q") "=" qvalue` (spaces around `=`, missing `q`/`=`,
+;;;   uppercase `Q` under flag `8`, trailing `;` params, or trailing tokens fail `-8`).
+;;; - `qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )`, scaled exactly
+;;;   to `0..1000` (default `1000` when omitted); `1.001`, `1.1`, `0.1234`, `2`, `.5`,
+;;;   empty, and non-digit bytes fail `-7`.
+;;;
+;;; Error codes (`-1..-11`):
+;;; - `-1` invalid bounds, budgets (`max-len < 0`, `max-items < 0`, `max-subtags < 1`),
+;;;        flags outside `0..15`, short meta (`< 10`), or short item (`< 5`).
+;;; - `-2` `end - start > max-len`, checked BEFORE scanning any input byte (off=`start+max-len`).
+;;; - `-3` illegal byte (CTL `0x00..0x08`, `0x0A..0x1F`, `0x7F`, or non-ASCII `>= 0x80`).
+;;; - `-4` invalid `language-range` syntax or unexpected byte after a range before `,`/`;`.
+;;; - `-5` empty header or empty list element (when flag `2` is clear).
+;;; - `-6` wildcard `*` forbidden (when flag `1` is clear).
+;;; - `-7` invalid `qvalue` syntax or out-of-range fractional digits.
+;;; - `-8` invalid `weight` syntax (bad name, uppercase `Q` under flag `8`, spaces around `=`,
+;;;        trailing `;` parameter, or unexpected byte after weight).
+;;; - `-9` zero q-value (`q == 0`) forbidden (when flag `4` is set).
+;;; - `-10` `max-subtags` exceeded (off = `-` introducing the disallowed extra subtag).
+;;; - `-11` `max-items` exceeded (off = start of the disallowed extra item).
+;;;
+;;; Reusable 10-slot `!i64-vec` meta buffer (`alang-meta-new`):
+;;; `[0]` item-count, `[1]` has-wildcard (0/1), `[2]` has-explicit-q (0/1),
+;;; `[3]` max-q (0..1000, or -1 if 0 items), `[4]` min-q (0..1000, or -1 if 0 items),
+;;; `[5]` max-subtags-seen (0 if 0 items), `[6]` best-item-offset (first item achieving
+;;; max-q, or -1 if 0 items), `[7]` flags, `[8]` rc (0 ok, <0 err),
+;;; `[9]` exact-absolute-error-offset (-1 on ok or `-1` args error).
+;;; On reuse or refusal (`len >= 10`), slots `0..9` are reset (0..7 = -1 on error).
+;;; Slots `>= 10` are untouched on both success and error. Short meta (`< 10`) is
+;;; left completely untouched. `alang-meta-rc` and `alang-item-rc` inspect raw
+;;; 64-bit slots via `u64` (0 B allocation even on non-fixnum foreign values).
+;;;
+;;; Reusable 5-slot `!i64-vec` streaming item buffer (`alang-item-new`):
+;;; `[0]` tag-start, `[1]` tag-end, `[2]` q-milli (0..1000), `[3]` next-pos (or
+;;; exact error offset when rc < 0), `[4]` rc (1 item, 0 EOF, <0 error).
+;;; Slots `>= 5` and short buffers (`< 5`) are left untouched.
+;;; `alang-next-item-into` is a stateless cursor step and returns `0` (EOF) on empty
+;;; or OWS-only `buf[pos..end)` because it cannot distinguish EOF after the last item
+;;; from an empty/blank header without tracking whether an item was seen; callers
+;;; enforcing non-empty headers when flag `2` is clear must call `alang-validate-into`
+;;; or reject `rc == 0` when zero items were yielded.
+;;;
+;;; Zero-alloc contract: `alang-validate-into`, `alang-next-item-into`, `alang-range-valid?`,
+;;; `alang-q-wire-size`, `alang-item-wire-size`, `alang-emit-item-into`, `alang-meta-rc`,
+;;; and `alang-item-rc` allocate 0 B in steady-state reuse. Convenience predicate
+;;; `alang-valid?` allocates a temporary 10-slot `!i64-vec` meta buffer per call.
+;;; Emitters allow standalone `*` as a valid RFC 9110 `language-range`, check exact-fit
+;;; room in O(1) BEFORE scanning tag bytes, validate all arguments and strict range
+;;; syntax BEFORE writing, omit `;q=1` when `q-milli == 1000`, emit canonical trimmed
+;;; decimals (`;q=0`, `;q=0.8`, `;q=0.75`, `;q=0.125`), and leave `dst` completely
+;;; untouched on any error. Because `alang-emit-item-into` returns `dst` with no
+;;; separate status code, callers detect refusal by checking `0 <= wp <= dlen` and
+;;; `alang-item-wire-size` (`>= 0` and `<= dlen - wp`) before calling `alang-emit-item-into`.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module accept_lang_checked
+  (export ALANG_FLAG_ALLOW_WILDCARD ALANG_FLAG_ALLOW_EMPTY_ELEMENTS
+          ALANG_FLAG_FORBID_ZERO_Q ALANG_FLAG_STRICT_LOWER_Q
+          alang-meta-new alang-meta-rc alang-item-new alang-item-rc
+          alang-range-valid? alang-next-item-into alang-validate-into alang-valid?
+          alang-q-wire-size alang-item-wire-size alang-emit-item-into alang-err-msg)
+
+  ;; ============================================================================
+  ;; 1. Flag Constants & Safe Fixnum Buffer Primitives
+  ;; ============================================================================
+
+  ;; Allow standalone `*` language-range (bit 0).
+  (def ALANG_FLAG_ALLOW_WILDCARD () -> i64 1)
+
+  ;; Allow empty / OWS-only headers and empty comma-separated elements (bit 1).
+  (def ALANG_FLAG_ALLOW_EMPTY_ELEMENTS () -> i64 2)
+
+  ;; Reject items whose parsed q-value equals `0` (bit 2).
+  (def ALANG_FLAG_FORBID_ZERO_Q () -> i64 4)
+
+  ;; Reject uppercase `Q` in weight parameter `;Q=...` (bit 3).
+  (def ALANG_FLAG_STRICT_LOWER_Q () -> i64 8)
+
+  ;; Maximum signed 61-bit Alien fixnum for overflow-free span arithmetic.
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; True when `flags` only sets defined bits `0..3` (`0 <= flags <= 15`).
+  (def- flags-valid? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 15)))
+
+  ;; True when bit `mask` is set in validated `flags`.
+  (def- flag-on? ((flags i64) (mask i64)) -> bool
+    (not (fx= (fxand flags mask) 0)))
+
+  ;; Safe single-byte load from borrowed `&u8-vec`, returning `0` if out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec`, leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe `i64` store into affine `!i64-vec`, leaving `v` unchanged if out of bounds.
+  (def- put-i64 ((v !i64-vec) (i i64) (val i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len v))) (i64-vec-set v i val) v))
+
+  ;; Safe `i64` load from borrowed `&i64-vec`, returning `-1` if out of bounds.
+  (def- get-i64 ((v &i64-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (i64-vec-len v))) (i64-vec-ref v i) -1))
+
+  ;; True iff `[start..end)` is a valid subrange of a buffer of length `blen`.
+  (def- bounds-ok? ((blen i64) (start i64) (end i64)) -> bool
+    (and (fx>= blen 0) (fx>= start 0) (fx<= start end) (fx<= end blen)))
+
+  ;; ============================================================================
+  ;; 2. Character Classification (RFC 9110 / RFC 4647 ASCII bytes)
+  ;; ============================================================================
+
+  ;; True iff byte `b` is HTTP optional whitespace (`SP` `0x20` or `HTAB` `0x09`).
+  (def- ows? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; True iff byte `b` is a forbidden CTL (`0x00..0x08`, `0x0A..0x1F`, `0x7F`) or non-ASCII (`>= 0x80`).
+  (def- illegal-byte? ((b i64)) -> bool
+    (or (fx< b 9) (and (fx> b 9) (fx< b 32)) (fx>= b 127)))
+
+  ;; True iff byte `b` is ASCII `ALPHA` (`A-Z` or `a-z`).
+  (def- alpha? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; True iff byte `b` is ASCII `DIGIT` (`0-9`).
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True iff byte `b` is ASCII `alphanum` (`ALPHA` or `DIGIT`).
+  (def- alphanum? ((b i64)) -> bool
+    (or (alpha? b) (digit? b)))
+
+  ;; True iff byte `b` is a valid delimiter following a range or weight (`OWS`, `,`, `;`).
+  (def- range-delim? ((b i64)) -> bool
+    (or (ows? b) (fx= b 44) (fx= b 59)))
+
+  ;; ============================================================================
+  ;; 3. Reusable Meta (10 slots) & Streaming Item (5 slots) Buffers
+  ;; ============================================================================
+
+  ;; Allocate a fresh 10-slot reusable `!i64-vec` metadata buffer initialized to `-1`.
+  (def alang-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read validation status from `meta[8]` (`0` ok, `< 0` error, `-1` if short `< 10` or non-fixnum).
+  ;; Uses unboxed `u64` inspection so non-fixnum foreign slots allocate 0 B.
+  (def alang-meta-rc ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10)
+      -1
+      (let ((w (u64 (i64-vec-ref meta 8))))
+        (cond
+          ((u64= w 0) 0)
+          ((u64>= w 17293822569102704640)
+           (let ((x (u64->i64 w)))
+             (if (fixnump x) x -1)))
+          (t -1)))))
+
+  ;; Allocate a fresh 5-slot reusable `!i64-vec` streaming item buffer initialized to `-1`.
+  (def alang-item-new () -> !i64-vec
+    (i64-vec-make 5 -1))
+
+  ;; Read streaming status from `item[4]` (`1` item, `0` EOF, `< 0` error, `-1` if short `< 5` or non-fixnum).
+  ;; Uses unboxed `u64` inspection so non-fixnum foreign slots allocate 0 B.
+  (def alang-item-rc ((item &i64-vec)) -> i64
+    (if (fx< (i64-vec-len item) 5)
+      -1
+      (let ((w (u64 (i64-vec-ref item 4))))
+        (cond
+          ((u64= w 0) 0)
+          ((u64= w 1) 1)
+          ((u64>= w 17293822569102704640)
+           (let ((x (u64->i64 w)))
+             (if (fixnump x) x -1)))
+          (t -1)))))
+
+  ;; Overwrite slots `0..9` of `meta` (leaving slots `>= 10` and short `< 10` untouched).
+  (def- write-meta10 ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                      (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 10)
+      meta
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+
+  ;; Record error `rc` at absolute offset `off` in `meta[8..9]`, resetting `meta[0..7]` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (write-meta10 meta -1 -1 -1 -1 -1 -1 -1 -1 rc off))
+
+  ;; Overwrite slots `0..4` of `out` (leaving slots `>= 5` and short `< 5` untouched).
+  (def- write-item5 ((out !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 5)
+      out
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 out 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)))
+
+  ;; Record streaming error `rc` at exact offset `off` in `out[3]`, resetting `out[0..2]` to `-1`.
+  (def- item-fail ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (write-item5 out -1 -1 -1 off rc))
+
+  ;; Record clean streaming EOF in `out` with `next-pos = end`.
+  (def- item-eof ((out !i64-vec) (end i64)) -> !i64-vec
+    (write-item5 out -1 -1 -1 end 0))
+
+  ;; ============================================================================
+  ;; 4. OWS, Empty-Element & Language-Range Scanners (Zero-Alloc)
+  ;; ============================================================================
+
+  ;; Advance `p` past `SP`/`HTAB` bytes inside `buf[p..end)`, stopping at first non-OWS or `end`.
+  (def- skip-ows-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= p end) end)
+      ((fx<= rem 0) p)
+      ((ows? (get-u8 buf p)) (skip-ows-loop buf (fx+ p 1) end (fx- rem 1)))
+      (t p)))
+
+  ;; Skip `OWS` from `p`, never reading past `end`.
+  (def- skip-ows ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (skip-ows-loop buf p end (if (fx> (fx- end p) 0) (fx- end p) 0)))
+
+  ;; Skip leading/consecutive `,` and `OWS` elements when `FLAG_ALLOW_EMPTY_ELEMENTS` is set.
+  (def- skip-empty-elems-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= p end) end)
+      ((fx<= rem 0) p)
+      (t
+       (let ((b (get-u8 buf p)))
+         (if (or (ows? b) (fx= b 44))
+           (skip-empty-elems-loop buf (fx+ p 1) end (fx- rem 1))
+           p)))))
+
+  ;; Skip any mix of `OWS` and `,` from `p`, never reading past `end`.
+  (def- skip-empty-elems ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (skip-empty-elems-loop buf p end (if (fx> (fx- end p) 0) (fx- end p) 0)))
+
+  ;; Scan one subtag of `1..8` `ALPHA` (when `is-prim`) or `alphanum` bytes.
+  ;; Writes end offset to `out[3]` and `0` to `out[4]` on success, else error code/offset.
+  (def- scan-subtag-loop ((buf &u8-vec) (p i64) (end i64) (cnt i64) (is-prim bool)
+                          (rem i64) (out !i64-vec)) -> !i64-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= p end)
+       (if (fx= cnt 0) (item-fail out -4 end) (write-item5 out -1 -1 -1 p 0)))
+      ((fx<= rem 0) (item-fail out -4 p))
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((illegal-byte? b) (item-fail out -3 p))
+           ((if is-prim (alpha? b) (alphanum? b))
+            (if (fx>= cnt 8)
+              (item-fail out -4 p)
+              (scan-subtag-loop buf (fx+ p 1) end (fx+ cnt 1) is-prim (fx- rem 1) out)))
+           ((fx= cnt 0) (item-fail out -4 p))
+           ((or (fx= b 45) (range-delim? b)) (write-item5 out -1 -1 -1 p 0))
+           (t (item-fail out -4 p)))))))
+
+  ;; Scan `*( "-" 1*8alphanum )` after the primary subtag, enforcing `max-subtags`.
+  ;; Stores `subtags-count` in `out[2]`, `tag-end` in `out[3]`, and `0` in `out[4]` on success.
+  (def- scan-subtags-loop ((buf &u8-vec) (p i64) (end i64) (subtags i64) (max-subtags i64)
+                           (rem i64) (out !i64-vec)) -> !i64-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= p end) (write-item5 out -1 -1 subtags end 0))
+      ((fx<= rem 0) (item-fail out -4 p))
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((illegal-byte? b) (item-fail out -3 p))
+           ((range-delim? b) (write-item5 out -1 -1 subtags p 0))
+           ((not (fx= b 45)) (item-fail out -4 p))
+           (t
+            (let ((p1 (fx+ p 1)))
+              (cond
+                ((fx>= p1 end) (item-fail out -4 end))
+                ((illegal-byte? (get-u8 buf p1)) (item-fail out -3 p1))
+                ((not (alphanum? (get-u8 buf p1))) (item-fail out -4 p1))
+                ((fx>= subtags max-subtags) (item-fail out -10 p))
+                (t
+                 (let* (((o1 !i64-vec) (scan-subtag-loop buf p1 end 0 nil (fx- end p1) out))
+                        (rc (get-i64 o1 4)))
+                   (if (fx< rc 0)
+                     o1
+                     (let ((np (get-i64 o1 3)))
+                       (scan-subtags-loop buf np end (fx+ subtags 1) max-subtags
+                                          (fx- rem (fx- np p)) o1)))))))))))))
+
+  ;; Scan a basic RFC 4647 `language-range` at `buf[p..end)`.
+  ;; On ok: `out[0]=p`, `out[1]=tag-end`, `out[2]=subtags`, `out[3]=tag-end`, `out[4]=0`.
+  (def- scan-range-into ((buf &u8-vec) (p i64) (end i64) (max-subtags i64) (flags i64)
+                         (out !i64-vec)) -> !i64-vec
+    (if (fx>= p end)
+      (item-fail out -4 end)
+      (let ((b (get-u8 buf p)))
+        (cond
+          ((illegal-byte? b) (item-fail out -3 p))
+          ((fx= b 42)
+           (let ((p1 (fx+ p 1)))
+             (cond
+               ((fx< p1 end)
+                (let ((nb (get-u8 buf p1)))
+                  (cond
+                    ((illegal-byte? nb) (item-fail out -3 p1))
+                    ((not (range-delim? nb)) (item-fail out -4 p1))
+                    ((not (flag-on? flags 1)) (item-fail out -6 p))
+                    (t (write-item5 out p p1 1 p1 0)))))
+               ((not (flag-on? flags 1)) (item-fail out -6 p))
+               (t (write-item5 out p p1 1 p1 0)))))
+          ((not (alpha? b)) (item-fail out -4 p))
+          (t
+           (let* (((o1 !i64-vec) (scan-subtag-loop buf p end 0 t (fx- end p) out))
+                  (rc1 (get-i64 o1 4)))
+             (if (fx< rc1 0)
+               o1
+               (let* ((np1 (get-i64 o1 3))
+                      ((o2 !i64-vec) (scan-subtags-loop buf np1 end 1 max-subtags (fx- end np1) o1))
+                      (rc2 (get-i64 o2 4)))
+                 (if (fx< rc2 0)
+                   o2
+                   (let ((t-end (get-i64 o2 3))
+                         (subs (get-i64 o2 2)))
+                     (write-item5 o2 p t-end subs t-end 0)))))))))))
+
+  ;; True when `buf[sp..ep)` is a standalone strict RFC 4647 basic `language-range`
+  ;; (no trailing delimiters/whitespace; allows `*` iff `allow-wildcard` is true).
+  (def alang-range-valid? ((buf &u8-vec) (sp i64) (ep i64) (allow-wildcard bool)) -> bool
+    (if (or (not (bounds-ok? (u8-vec-len buf) sp ep)) (fx>= sp ep))
+      nil
+      (let ((b0 (get-u8 buf sp)))
+        (cond
+          ((fx= b0 42) (and allow-wildcard (fx= (fx- ep sp) 1)))
+          ((not (alpha? b0)) nil)
+          (t (range-exact-loop buf sp ep 0 t (fx- ep sp)))))))
+
+  ;; Exact full-span subtag checker for `alang-range-valid?` (zero allocations).
+  (def- range-exact-loop ((buf &u8-vec) (p i64) (ep i64) (cnt i64) (is-prim bool) (rem i64)) -> bool
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= p ep) (fx> cnt 0))
+      ((fx<= rem 0) nil)
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((if is-prim (alpha? b) (alphanum? b))
+            (and (fx< cnt 8) (range-exact-loop buf (fx+ p 1) ep (fx+ cnt 1) is-prim (fx- rem 1))))
+           ((and (fx= b 45) (fx> cnt 0))
+            (range-exact-loop buf (fx+ p 1) ep 0 nil (fx- rem 1)))
+           (t nil))))))
+
+  ;; ============================================================================
+  ;; 5. RFC 9110 Weight / Scaled q-Value Parser (`0..1000`, Zero-Alloc)
+  ;; ============================================================================
+
+  ;; Parse `0*3DIGIT` fractional part after `"0."` or `"1."`, writing `q-milli` to `out[2]`,
+  ;; `next-pos` to `out[3]`, and `0` to `out[4]`. Rejects non-zero digits when `is-one` is true.
+  (def- scan-qfrac-loop ((buf &u8-vec) (p i64) (end i64) (is-one bool) (q-acc i64)
+                         (scale i64) (ndig i64) (rem i64) (out !i64-vec)) -> !i64-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= p end) (write-item5 out -1 -1 q-acc end 0))
+      ((fx<= rem 0) (item-fail out -7 p))
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((illegal-byte? b) (item-fail out -3 p))
+           ((or (ows? b) (fx= b 44) (fx= b 59)) (write-item5 out -1 -1 q-acc p 0))
+           ((not (digit? b)) (item-fail out -7 p))
+           ((fx>= ndig 3) (item-fail out -7 p))
+           (t
+            (let ((d (fx- b 48)))
+              (if (and is-one (not (fx= d 0)))
+                (item-fail out -7 p)
+                (scan-qfrac-loop buf (fx+ p 1) end is-one (fx+ q-acc (fx* d scale))
+                                 (fx/ scale 10) (fx+ ndig 1) (fx- rem 1) out)))))))))
+
+  ;; Parse `weight` starting at the `;` byte `buf[p]` (`p < end` and `buf[p] == 59`).
+  ;; On ok: writes `q-milli` to `out[2]`, `next-pos` to `out[3]`, and `0` to `out[4]`.
+  (def- scan-weight-into ((buf &u8-vec) (p i64) (end i64) (flags i64) (out !i64-vec)) -> !i64-vec
+    (let ((p1 (skip-ows buf (fx+ p 1) end)))
+      (cond
+        ((fx>= p1 end) (item-fail out -8 end))
+        ((illegal-byte? (get-u8 buf p1)) (item-fail out -3 p1))
+        ((not (or (fx= (get-u8 buf p1) 113)
+                  (and (fx= (get-u8 buf p1) 81) (not (flag-on? flags 8)))))
+         (item-fail out -8 p1))
+        (t
+         (let ((p2 (fx+ p1 1)))
+           (cond
+             ((fx>= p2 end) (item-fail out -8 end))
+             ((illegal-byte? (get-u8 buf p2)) (item-fail out -3 p2))
+             ((not (fx= (get-u8 buf p2) 61)) (item-fail out -8 p2))
+             (t
+              (let ((p3 (fx+ p2 1)))
+                (cond
+                  ((fx>= p3 end) (item-fail out -7 end))
+                  ((illegal-byte? (get-u8 buf p3)) (item-fail out -3 p3))
+                  ((ows? (get-u8 buf p3)) (item-fail out -8 p3))
+                  (t (scan-qvalue-into buf p3 end flags out)))))))))))
+
+  ;; Parse RFC 9110 `qvalue` starting at `buf[p3]`, enforcing `FLAG_FORBID_ZERO_Q`.
+  (def- scan-qvalue-into ((buf &u8-vec) (p3 i64) (end i64) (flags i64) (out !i64-vec)) -> !i64-vec
+    (let ((d0 (get-u8 buf p3)))
+      (cond
+        ((not (or (fx= d0 48) (fx= d0 49))) (item-fail out -7 p3))
+        (t
+         (let* ((is-one (fx= d0 49))
+                (base-q (if is-one 1000 0))
+                (p4 (fx+ p3 1)))
+           (cond
+             ((fx>= p4 end)
+              (if (and (not is-one) (flag-on? flags 4))
+                (item-fail out -9 p3)
+                (write-item5 out -1 -1 base-q end 0)))
+             (t
+              (let ((b4 (get-u8 buf p4)))
+                (cond
+                  ((illegal-byte? b4) (item-fail out -3 p4))
+                  ((or (ows? b4) (fx= b4 44) (fx= b4 59))
+                   (if (and (not is-one) (flag-on? flags 4))
+                     (item-fail out -9 p3)
+                     (write-item5 out -1 -1 base-q p4 0)))
+                  ((not (fx= b4 46)) (item-fail out -7 p4))
+                  (t
+                   (let* (((o1 !i64-vec)
+                           (scan-qfrac-loop buf (fx+ p4 1) end is-one base-q 100 0
+                                            (fx- end (fx+ p4 1)) out))
+                          (rc (get-i64 o1 4)))
+                     (cond
+                       ((fx< rc 0) o1)
+                       ((and (fx= (get-i64 o1 2) 0) (flag-on? flags 4))
+                        (item-fail o1 -9 p3))
+                       (t o1)))))))))))))
+
+  ;; ============================================================================
+  ;; 6. Streaming Iterator & Whole-Header Validator (Zero-Alloc Core)
+  ;; ============================================================================
+
+  ;; Consume item delimiter after tag/weight (`end` or `,` + OWS), failing on trailing
+  ;; params/garbage or disallowed empty elements, and write final 5-slot item record.
+  (def- finish-item-into ((buf &u8-vec) (t-start i64) (t-end i64) (q-val i64) (p i64)
+                          (end i64) (had-q bool) (flags i64) (out !i64-vec)) -> !i64-vec
+    (let ((p1 (skip-ows buf p end)))
+      (cond
+        ((fx>= p1 end) (write-item5 out t-start t-end q-val end 1))
+        ((illegal-byte? (get-u8 buf p1)) (item-fail out -3 p1))
+        ((fx= (get-u8 buf p1) 44)
+         (let ((p2 (skip-ows buf (fx+ p1 1) end)))
+           (cond
+             ((fx>= p2 end)
+              (if (flag-on? flags 2)
+                (write-item5 out t-start t-end q-val end 1)
+                (item-fail out -5 end)))
+             ((illegal-byte? (get-u8 buf p2)) (item-fail out -3 p2))
+             ((fx= (get-u8 buf p2) 44)
+              (if (flag-on? flags 2)
+                (write-item5 out t-start t-end q-val (skip-empty-elems buf p2 end) 1)
+                (item-fail out -5 p2)))
+             (t (write-item5 out t-start t-end q-val p2 1)))))
+        (had-q (item-fail out -8 p1))
+        (t (item-fail out -4 p1)))))
+
+  ;; Parse one item starting at non-OWS, non-comma offset `p` (`p < end`).
+  ;; Writes `(t-start, t-end, q-val, next-pos, 1)` to `out[0..4]`.
+  ;; When `save-extra` is true (`out` has `>= 10` slots), stores `subtags` in `out[5]`
+  ;; and `has-explicit-q` (`0`/`1`) in `out[6]` without touching slots `>= 10`.
+  (def- parse-item-at ((buf &u8-vec) (p i64) (end i64) (max-subtags i64) (flags i64)
+                        (save-extra bool) (out !i64-vec)) -> !i64-vec
+    (let* (((o1 !i64-vec) (scan-range-into buf p end max-subtags flags out))
+           (rc1 (get-i64 o1 4)))
+      (if (fx< rc1 0)
+        o1
+        (let* ((t-start (get-i64 o1 0))
+               (t-end (get-i64 o1 1))
+               (subs (get-i64 o1 2))
+               (p1 (skip-ows buf (get-i64 o1 3) end)))
+          (cond
+            ((fx>= p1 end)
+             (let (((o2 !i64-vec) (write-item5 o1 t-start t-end 1000 end 1)))
+               (if save-extra (put-i64 (put-i64 o2 5 subs) 6 0) o2)))
+            ((illegal-byte? (get-u8 buf p1)) (item-fail o1 -3 p1))
+            ((fx= (get-u8 buf p1) 59)
+             (let* (((o2 !i64-vec) (scan-weight-into buf p1 end flags o1))
+                    (rc2 (get-i64 o2 4)))
+               (if (fx< rc2 0)
+                 o2
+                 (let* ((q-val (get-i64 o2 2))
+                        (np (get-i64 o2 3))
+                        ((o3 !i64-vec) (finish-item-into buf t-start t-end q-val np end t flags o2)))
+                   (if (and save-extra (fx= (get-i64 o3 4) 1))
+                     (put-i64 (put-i64 o3 5 subs) 6 1)
+                     o3)))))
+            (t
+             (let (((o2 !i64-vec) (finish-item-into buf t-start t-end 1000 p1 end nil flags o1)))
+               (if (and save-extra (fx= (get-i64 o2 4) 1))
+                 (put-i64 (put-i64 o2 5 subs) 6 0)
+                 o2))))))))
+
+  ;; Streaming zero-GC iterator over `buf[pos..end)`. Writes `(tag-start, tag-end,
+  ;; q-milli, next-pos, rc)` into `out-item[0..4]` (`rc`: `1` item, `0` EOF, `< 0` error).
+  ;; Returns `0` (EOF) on empty or OWS-only `buf[pos..end)`; validate empty headers via
+  ;; `alang-validate-into` or reject `rc == 0` with zero items when flag `2` is clear.
+  ;; Leaves slots `>= 5` and short buffers (`< 5`) untouched.
+  (def alang-next-item-into ((buf &u8-vec) (pos i64) (end i64) (max-subtags i64)
+                             (flags i64) (out-item !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len out-item) 5) out-item)
+      ((or (not (bounds-ok? (u8-vec-len buf) pos end))
+           (fx< max-subtags 1)
+           (not (flags-valid? flags)))
+       (item-fail out-item -1 -1))
+      (t
+       (let ((p (if (flag-on? flags 2) (skip-empty-elems buf pos end) (skip-ows buf pos end))))
+         (cond
+           ((fx>= p end) (item-eof out-item end))
+           ((illegal-byte? (get-u8 buf p)) (item-fail out-item -3 p))
+           ((fx= (get-u8 buf p) 44) (item-fail out-item -5 p))
+           (t (parse-item-at buf p end max-subtags flags nil out-item)))))))
+
+  ;; Self-tail-recursive validator loop accumulating all 10 meta fields in unboxed `i64` args.
+  (def- validate-loop ((buf &u8-vec) (p i64) (end i64) (max-items i64) (max-subtags i64)
+                       (flags i64) (count i64) (has-wc i64) (has-xq i64)
+                       (max-q i64) (min-q i64) (max-st i64) (best-off i64)
+                       (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (let ((cur (if (flag-on? flags 2) (skip-empty-elems buf p end) (skip-ows buf p end))))
+      (cond
+        ((fx>= cur end)
+         (if (and (fx= count 0) (not (flag-on? flags 2)))
+           (meta-fail meta -5 end)
+           (write-meta10 meta count has-wc has-xq max-q min-q max-st best-off flags 0 -1)))
+        ((fx<= rem 0) (meta-fail meta -1 cur))
+        ((illegal-byte? (get-u8 buf cur)) (meta-fail meta -3 cur))
+        ((fx= (get-u8 buf cur) 44) (meta-fail meta -5 cur))
+        ((fx>= count max-items) (meta-fail meta -11 cur))
+        (t
+         (let* (((m1 !i64-vec) (parse-item-at buf cur end max-subtags flags t meta))
+                (rc (get-i64 m1 4)))
+           (if (fx< rc 0)
+             (let ((eoff (get-i64 m1 3)))
+               (meta-fail m1 rc eoff))
+             (let* ((t-start (get-i64 m1 0))
+                    (t-end (get-i64 m1 1))
+                    (q-val (get-i64 m1 2))
+                    (np (get-i64 m1 3))
+                    (subs (get-i64 m1 5))
+                    (xq (get-i64 m1 6))
+                    (is-wc (if (and (fx= (fx- t-end t-start) 1) (fx= (get-u8 buf t-start) 42)) 1 0))
+                    (n-wc (if (fx= is-wc 1) 1 has-wc))
+                    (n-xq (if (fx= xq 1) 1 has-xq))
+                    (n-max-q (if (or (fx= count 0) (fx> q-val max-q)) q-val max-q))
+                    (n-min-q (if (or (fx= count 0) (fx< q-val min-q)) q-val min-q))
+                    (n-best (if (or (fx= count 0) (fx> q-val max-q)) t-start best-off))
+                    (n-max-st (if (fx> subs max-st) subs max-st))
+                    (step (if (fx> (fx- np p) 0) (fx- np p) 1)))
+               (validate-loop buf np end max-items max-subtags flags
+                              (fx+ count 1) n-wc n-xq n-max-q n-min-q n-max-st n-best
+                              (if (fx> (fx- rem step) 0) (fx- rem step) 0) m1))))))))
+
+  ;; Validate `Accept-Language` header `buf[start..end)` into reusable 10-slot `meta`.
+  ;; Checks `max-len` (`-2`) strictly BEFORE scanning any byte. Leaves slots `>= 10`
+  ;; and short meta (`< 10`) completely untouched.
+  (def alang-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                            (max-items i64) (max-subtags i64) (flags i64)
+                            (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len meta) 10) meta)
+      ((or (not (bounds-ok? (u8-vec-len buf) start end))
+           (fx< max-len 0)
+           (fx< max-items 0)
+           (fx< max-subtags 1)
+           (not (flags-valid? flags)))
+       (meta-fail meta -1 -1))
+      ((fx> (fx- end start) max-len)
+       (meta-fail meta -2 (fx+ start max-len)))
+      (t
+       (validate-loop buf start end max-items max-subtags flags
+                      0 0 0 -1 -1 0 -1 (fx+ (fx- end start) 1) meta))))
+
+  ;; Convenience boolean wrapper around `alang-validate-into` (allocates a 10-slot meta vec).
+  (def alang-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                     (max-items i64) (max-subtags i64) (flags i64)) -> bool
+    (let ((m (alang-validate-into buf start end max-len max-items max-subtags flags (alang-meta-new))))
+      (fx= (alang-meta-rc m) 0)))
+
+  ;; ============================================================================
+  ;; 7. Zero-GC Canonical Item Emitter (`;q=1` omitted, trimmed decimal)
+  ;; ============================================================================
+
+  ;; Exact canonical wire byte length of the `;q=...` weight suffix for `q-milli` in `0..1000`,
+  ;; returning `0` when `q-milli == 1000` (omitted) or `-1` when `q-milli` is out of range.
+  (def alang-q-wire-size ((q-milli i64)) -> i64
+    (cond
+      ((or (fx< q-milli 0) (fx> q-milli 1000)) -1)
+      ((fx= q-milli 1000) 0)
+      ((fx= q-milli 0) 4)
+      ((fx= (fxmod q-milli 100) 0) 6)
+      ((fx= (fxmod q-milli 10) 0) 7)
+      (t 8)))
+
+  ;; Exact canonical wire byte length for `tag-bytes[sp..ep)` plus canonical weight suffix,
+  ;; or `-1` if bounds, `q-milli`, or strict RFC 4647 `language-range` validation fails.
+  (def alang-item-wire-size ((tag-bytes &u8-vec) (sp i64) (ep i64) (q-milli i64)) -> i64
+    (let ((qsz (alang-q-wire-size q-milli)))
+      (cond
+        ((fx< qsz 0) -1)
+        ((not (alang-range-valid? tag-bytes sp ep t)) -1)
+        (t
+         (let ((tlen (fx- ep sp)))
+           (if (fx> tlen (fx- (max-fixnum) qsz)) -1 (fx+ tlen qsz)))))))
+
+  ;; Copy `n` bytes from `src[sp..sp+n)` into `dst[wp..wp+n)` (tail-recursive, zero-alloc).
+  (def- copy-bytes-loop ((src &u8-vec) (sp i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (if (fx<= rem 0)
+      dst
+      (copy-bytes-loop src (fx+ sp 1) (put-u8 dst wp (get-u8 src sp)) (fx+ wp 1) (fx- rem 1))))
+
+  ;; Emit canonical trimmed `;q=...` suffix for valid `q-milli` in `0..1000` at `dst[wp..]`.
+  (def- write-q-suffix ((dst !u8-vec) (wp i64) (q-milli i64)) -> !u8-vec
+    (if (fx= q-milli 1000)
+      dst
+      (let* (((d1 !u8-vec) (put-u8 (put-u8 (put-u8 dst wp 59) (fx+ wp 1) 113) (fx+ wp 2) 61)))
+        (if (fx= q-milli 0)
+          (put-u8 d1 (fx+ wp 3) 48)
+          (let* ((d-hun (fx/ q-milli 100))
+                 (r-hun (fxmod q-milli 100))
+                 ((d2 !u8-vec) (put-u8 (put-u8 (put-u8 d1 (fx+ wp 3) 48) (fx+ wp 4) 46)
+                                       (fx+ wp 5) (fx+ 48 d-hun))))
+            (if (fx= r-hun 0)
+              d2
+              (let* ((d-ten (fx/ r-hun 10))
+                     (d-one (fxmod r-hun 10))
+                     ((d3 !u8-vec) (put-u8 d2 (fx+ wp 6) (fx+ 48 d-ten))))
+                (if (fx= d-one 0)
+                  d3
+                  (put-u8 d3 (fx+ wp 7) (fx+ 48 d-one))))))))))
+
+  ;; Emit canonical `language-range` item (`tag-bytes[sp..ep)` plus optional trimmed `;q=...`)
+  ;; into `dst[wp..]`. Checks `wp`, bounds, `q-milli`, and O(1) exact-fit room BEFORE
+  ;; scanning `tag-bytes`, then validates strict `language-range` (allowing `*`). Returns
+  ;; `dst` completely untouched on any error; callers detect refusal by checking
+  ;; `0 <= wp <= dst-len` and `alang-item-wire-size` (`>= 0` and `<= dst-len - wp`)
+  ;; before calling.
+  (def alang-emit-item-into ((tag-bytes &u8-vec) (sp i64) (ep i64) (q-milli i64)
+                             (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((dlen (u8-vec-len dst)))
+      (cond
+        ((or (fx< wp 0) (fx> wp dlen) (not (bounds-ok? (u8-vec-len tag-bytes) sp ep))) dst)
+        (t
+         (let ((qsz (alang-q-wire-size q-milli))
+               (tlen (fx- ep sp))
+               (avail (fx- dlen wp)))
+           (cond
+             ((or (fx< qsz 0) (fx<= tlen 0) (fx> tlen (fx- avail qsz))) dst)
+             ((not (alang-range-valid? tag-bytes sp ep t)) dst)
+             (t
+              (let (((d1 !u8-vec) (copy-bytes-loop tag-bytes sp dst wp tlen)))
+                (write-q-suffix d1 (fx+ wp tlen) q-milli)))))))))
+
+  ;; Human-readable diagnostic for `accept_lang_checked` status codes `0` and `-1..-11`.
+  (def alang-err-msg ((code i64)) -> str
+    (case code
+      (0 "ok")
+      (-1 "invalid bounds, budgets, flags, or short output buffer")
+      (-2 "Accept-Language header exceeds max-len")
+      (-3 "illegal control or non-ASCII byte")
+      (-4 "invalid language-range syntax")
+      (-5 "empty header or empty list element")
+      (-6 "wildcard '*' language-range forbidden")
+      (-7 "invalid qvalue")
+      (-8 "invalid weight syntax")
+      (-9 "zero qvalue forbidden")
+      (-10 "language-range exceeds max-subtags")
+      (-11 "Accept-Language header exceeds max-items")
+      (else "unknown accept_lang_checked error"))))

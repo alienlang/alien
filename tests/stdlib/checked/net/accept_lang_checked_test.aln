@@ -1,0 +1,1217 @@
+;;; Conformance, sentinel-slice, emitter, zero-alloc, and 50,000-case independent
+;;; differential oracle suite for lib/checked_mods/accept_lang_checked.aln.
+;;; Run: NO_CACHE=1 build/alien-run --lib-dir lib tests/run_pkg_test.aln accept_lang_checked
+(import accept_lang_checked :as al)
+
+;; ============================================================================
+;; 1. Test Assertion & Buffer Helpers
+;; ============================================================================
+
+;; Copy string bytes into a fresh `!u8-vec` starting at index `i`.
+(def- str->u8-loop ((s str) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx>= i n) dst (str->u8-loop s (fx+ i 1) n (u8-vec-set dst i (at s i)))))
+
+;; Convert ASCII/byte string `s` to a `!u8-vec`.
+(def- str->u8 ((s str)) -> !u8-vec
+  (let ((n (len s)))
+    (str->u8-loop s 0 n (u8-vec-make n 0))))
+
+;; Fill `buf[i..end)` with byte `b`.
+(def- fill-u8 ((buf !u8-vec) (i i64) (end i64) (b i64)) -> !u8-vec
+  (if (fx>= i end) buf (fill-u8 (u8-vec-set buf i b) (fx+ i 1) end b)))
+
+;; Copy `src[0..slen)` into `dst[off..off+slen)`.
+(def- copy-into ((src &u8-vec) (i i64) (slen i64) (dst !u8-vec) (off i64)) -> !u8-vec
+  (if (fx>= i slen) dst (copy-into src (fx+ i 1) slen (u8-vec-set dst (fx+ off i) (u8-vec-ref src i)) off)))
+
+;; Wrap `src` inside a longer buffer padded with sentinel byte `pad` on both sides.
+(def- wrap-sent ((src &u8-vec) (pre i64) (post i64) (pad i64)) -> !u8-vec
+  (let* ((sn (u8-vec-len src))
+         ((d !u8-vec) (fill-u8 (u8-vec-make (fx+ (fx+ pre sn) post) pad) 0 (fx+ (fx+ pre sn) post) pad)))
+    (copy-into src 0 sn d pre)))
+
+;; True when every byte in `buf[sp..ep)` equals `b`.
+(def- all-byte? ((buf &u8-vec) (sp i64) (ep i64) (b i64)) -> bool
+  (cond
+    ((fx>= sp ep) t)
+    ((not (fx= (u8-vec-ref buf sp) b)) nil)
+    (t (all-byte? buf (fx+ sp 1) ep b))))
+
+;; True when `a[ap..ap+n)` and `b[bp..bp+n)` match byte-for-byte.
+(def- bytes-eq? ((a &u8-vec) (ap i64) (b &u8-vec) (bp i64) (n i64)) -> bool
+  (cond
+    ((fx<= n 0) t)
+    ((not (fx= (u8-vec-ref a ap) (u8-vec-ref b bp))) nil)
+    (t (bytes-eq? a (fx+ ap 1) b (fx+ bp 1) (fx- n 1)))))
+
+;; True when `dst[wp..wp+len(s))` matches ASCII string `s`.
+(def- eq-str-span? ((dst &u8-vec) (wp i64) (s str)) -> bool
+  (let ((b (str->u8 s))
+        (n (len s)))
+    (and (fx<= (fx+ wp n) (u8-vec-len dst)) (bytes-eq? dst wp b 0 n))))
+
+;; Assert integer equality with descriptive failure message.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat "ALANG_FAIL " name " got=" (str got) " want=" (str want)))))
+
+;; Assert boolean truth with descriptive failure message.
+(def- true! ((name str) (cond-v bool)) -> i64
+  (if cond-v 0 (error (cat "ALANG_FAIL " name))))
+
+;; Assert all 10 slots of `meta` match expected values.
+(def- check-meta! ((name str) (m &i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                   (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> i64
+  (progn
+    (eq! (cat name ".items") (i64-vec-ref m 0) s0)
+    (eq! (cat name ".wc") (i64-vec-ref m 1) s1)
+    (eq! (cat name ".xq") (i64-vec-ref m 2) s2)
+    (eq! (cat name ".maxq") (i64-vec-ref m 3) s3)
+    (eq! (cat name ".minq") (i64-vec-ref m 4) s4)
+    (eq! (cat name ".maxst") (i64-vec-ref m 5) s5)
+    (eq! (cat name ".best") (i64-vec-ref m 6) s6)
+    (eq! (cat name ".flags") (i64-vec-ref m 7) s7)
+    (eq! (cat name ".rc") (i64-vec-ref m 8) s8)
+    (eq! (cat name ".eoff") (i64-vec-ref m 9) s9)
+    (eq! (cat name ".mrc") (al/alang-meta-rc m) s8)))
+
+;; Assert a raw byte-vector header fails with exact `(want-rc, want-rel-off)` at `start=0`
+;; and `start=3` across all 9 non-NUL sentinel bytes before `start` and after `end`.
+(def- err-bytes-sent! ((name str) (raw &u8-vec) (ml i64) (mi i64) (ms i64) (flags i64)
+                       (want-rc i64) (want-rel i64)) -> i64
+  (let* ((n (u8-vec-len raw))
+         (want-abs0 (if (fx< want-rel 0) -1 want-rel))
+         ((m0 !i64-vec) (al/alang-validate-into raw 0 n ml mi ms flags (al/alang-meta-new))))
+    (progn
+      (check-meta! (cat name "@0") m0 -1 -1 -1 -1 -1 -1 -1 -1 want-rc want-abs0)
+      (err-sent-loop name raw n ml mi ms flags want-rc want-rel 0))))
+
+;; Copy string `s` to `!u8-vec` and overwrite byte at `idx` with `b`.
+(def- patch-byte ((s str) (idx i64) (b i64)) -> !u8-vec
+  (u8-vec-set (str->u8 s) idx b))
+
+;; Assert a header string fails with exact `(want-rc, want-rel-off)` at BOTH `start=0`
+;; AND `start>0` across all 9 non-NUL sentinel bytes before `start` and after `end`.
+(def- err-sent! ((name str) (hdr str) (ml i64) (mi i64) (ms i64) (flags i64)
+                 (want-rc i64) (want-rel i64)) -> i64
+  (err-bytes-sent! name (str->u8 hdr) ml mi ms flags want-rc want-rel))
+
+;; Run one error assertion across all 9 non-NUL sentinel bytes at `start = 3`.
+(def- err-sent-loop ((name str) (raw &u8-vec) (n i64) (ml i64) (mi i64) (ms i64)
+                     (flags i64) (want-rc i64) (want-rel i64) (si i64)) -> i64
+  (if (fx>= si 9)
+    0
+    (let* ((pad (sentinel-byte si))
+           (st 3)
+           (en (fx+ st n))
+           (buf (wrap-sent raw st 3 pad))
+           (want-abs (if (fx< want-rel 0) -1 (fx+ st want-rel)))
+           ((m !i64-vec) (i64-vec-set (i64-vec-make 12 777) 11 999))
+           ((m1 !i64-vec) (al/alang-validate-into buf st en ml mi ms flags m)))
+      (progn
+        (check-meta! (cat name "@3.p" (str pad)) m1 -1 -1 -1 -1 -1 -1 -1 -1 want-rc want-abs)
+        (eq! (cat name ".s10") (i64-vec-ref m1 10) 777)
+        (eq! (cat name ".s11") (i64-vec-ref m1 11) 999)
+        (err-sent-loop name raw n ml mi ms flags want-rc want-rel (fx+ si 1))))))
+
+;; The 9 required non-NUL sentinel bytes: `,`, `;`, `=`, `-`, `.`, `*`, `9`, `a`, ` `.
+(def- sentinel-byte ((i i64)) -> i64
+  (case i
+    (0 44) (1 59) (2 61) (3 45) (4 46) (5 42) (6 57) (7 97) (else 32)))
+
+;; Assert a valid header succeeds identically at `start=0` and `start=4` with all 9 sentinels.
+(def- ok-sent! ((name str) (hdr str) (ml i64) (mi i64) (ms i64) (flags i64)
+                (items i64) (wc i64) (xq i64) (maxq i64) (minq i64) (maxst i64)
+                (best-rel i64)) -> i64
+  (let* ((raw (str->u8 hdr))
+         (n (u8-vec-len raw))
+         ((m0 !i64-vec) (al/alang-validate-into raw 0 n ml mi ms flags (al/alang-meta-new))))
+    (progn
+      (check-meta! (cat name "@0") m0 items wc xq maxq minq maxst best-rel flags 0 -1)
+      (true! (cat name ".valid?") (al/alang-valid? raw 0 n ml mi ms flags))
+      (ok-sent-loop name raw n ml mi ms flags items wc xq maxq minq maxst best-rel 0))))
+
+;; Check valid header across all 9 sentinel bytes at `start = 4`.
+(def- ok-sent-loop ((name str) (raw &u8-vec) (n i64) (ml i64) (mi i64) (ms i64) (flags i64)
+                    (items i64) (wc i64) (xq i64) (maxq i64) (minq i64) (maxst i64)
+                    (best-rel i64) (si i64)) -> i64
+  (if (fx>= si 9)
+    0
+    (let* ((pad (sentinel-byte si))
+           (st 4)
+           (en (fx+ st n))
+           (buf (wrap-sent raw st 4 pad))
+           (best-abs (if (fx< best-rel 0) -1 (fx+ st best-rel)))
+           ((m !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 13 555) 11 888) 12 999))
+           ((m1 !i64-vec) (al/alang-validate-into buf st en ml mi ms flags m)))
+      (progn
+        (check-meta! (cat name "@4.p" (str pad)) m1 items wc xq maxq minq maxst best-abs flags 0 -1)
+        (eq! (cat name ".s10") (i64-vec-ref m1 10) 555)
+        (eq! (cat name ".s11") (i64-vec-ref m1 11) 888)
+        (eq! (cat name ".s12") (i64-vec-ref m1 12) 999)
+        (ok-sent-loop name raw n ml mi ms flags items wc xq maxq minq maxst best-rel (fx+ si 1))))))
+
+;; Assert one streaming `alang-next-item-into` call matches all 5 slots and leaves slots >=5 untouched.
+(def- check-item! ((name str) (buf &u8-vec) (pos i64) (end i64) (ms i64) (flags i64)
+                   (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)) -> i64
+  (let* (((it !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 8 321) 6 654) 7 987))
+         ((o !i64-vec) (al/alang-next-item-into buf pos end ms flags it)))
+    (progn
+      (eq! (cat name ".s") (i64-vec-ref o 0) s0)
+      (eq! (cat name ".e") (i64-vec-ref o 1) s1)
+      (eq! (cat name ".q") (i64-vec-ref o 2) s2)
+      (eq! (cat name ".np") (i64-vec-ref o 3) s3)
+      (eq! (cat name ".rc") (i64-vec-ref o 4) s4)
+      (eq! (cat name ".irc") (al/alang-item-rc o) s4)
+      (eq! (cat name ".s5") (i64-vec-ref o 5) 321)
+      (eq! (cat name ".s6") (i64-vec-ref o 6) 654)
+      (eq! (cat name ".s7") (i64-vec-ref o 7) 987))))
+
+;; Build `n` comma-separated `"a"` items (`"a,a,...,a"`, length `2*n - 1`).
+(def- fill-a-items ((dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (let* ((p (fx* i 2))
+           ((d1 !u8-vec) (u8-vec-set dst p 97)))
+      (fill-a-items (if (fx< (fx+ i 1) n) (u8-vec-set d1 (fx+ p 1) 44) d1) (fx+ i 1) n))))
+
+;; Build `n` copies of `"a-"` followed by `"a"` (yields `n + 1` subtags).
+(def- fill-subtags ((dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    (u8-vec-set dst (fx* n 2) 97)
+    (fill-subtags (u8-vec-set (u8-vec-set dst (fx* i 2) 97) (fx+ (fx* i 2) 1) 45) (fx+ i 1) n)))
+
+;; ============================================================================
+;; 2. Valid Grammar, Meta Slots, Flags & Short/Extended Buffer Preservation
+;; ============================================================================
+
+;; Verify valid headers, exact 10-slot meta values, tie-breaking, and flag combinations.
+(def- test-valid () -> i64
+  (progn
+    (eq! "flag-wc" (al/ALANG_FLAG_ALLOW_WILDCARD) 1)
+    (eq! "flag-emp" (al/ALANG_FLAG_ALLOW_EMPTY_ELEMENTS) 2)
+    (eq! "flag-q0" (al/ALANG_FLAG_FORBID_ZERO_Q) 4)
+    (eq! "flag-lq" (al/ALANG_FLAG_STRICT_LOWER_Q) 8)
+    (ok-sent! "simple" "en" 256 16 8 0 1 0 0 1000 1000 1 0)
+    (ok-sent! "rfc-ex" "fr-CH, fr;q=0.9, en;q=0.8, de;q=0.7, *;q=0.5" 256 16 8 1
+              5 1 1 1000 500 2 0)
+    (ok-sent! "tie-best" "fr;q=0.5,en;q=0.9,de;q=0.9,es;q=0.1" 256 16 8 0
+              4 0 1 900 100 1 9)
+    (ok-sent! "default-wins" "fr;q=0.5,de" 256 16 8 0 2 0 1 1000 500 1 9)
+    (ok-sent! "upper-q" "en-US;Q=0.75,zh-Hans-CN;q=0.125" 256 16 8 0 2 0 1 750 125 3 0)
+    (ok-sent! "ows-mix" " \ten\t ;\tq=0.5 ,  fr ; q=1.000\t " 256 16 8 0 2 0 1 1000 500 1 17)
+    (ok-sent! "8char-sub" "abcdefgh-12345678-0a9Z" 256 16 8 0 1 0 0 1000 1000 3 0)
+    (ok-sent! "q-edge-0dot" "en;q=0." 256 16 8 0 1 0 1 0 0 1 0)
+    (ok-sent! "q-edge-1dot" "en;q=1." 256 16 8 0 1 0 1 1000 1000 1 0)
+    (ok-sent! "q-edge-000" "en;q=0.000" 256 16 8 0 1 0 1 0 0 1 0)
+    (ok-sent! "q-edge-001" "en;q=0.001" 256 16 8 4 1 0 1 1 1 1 0)
+    (ok-sent! "q-edge-050" "en;q=0.05" 256 16 8 0 1 0 1 50 50 1 0)
+    (ok-sent! "q-edge-1000" "en;q=1.000" 256 16 8 8 1 0 1 1000 1000 1 0)
+    (ok-sent! "wc-only" "*" 256 16 8 1 1 1 0 1000 1000 1 0)
+    (ok-sent! "empty-ok" "" 0 0 1 2 0 0 0 -1 -1 0 -1)
+    (ok-sent! "ows-empty-ok" " \t " 16 0 1 2 0 0 0 -1 -1 0 -1)
+    (ok-sent! "comma-only-ok" " , ,, " 16 0 1 2 0 0 0 -1 -1 0 -1)
+    (ok-sent! "empty-elems-ok" ", , en , , fr, " 64 2 1 2 2 0 0 1000 1000 1 4)
+    (ok-sent! "exact-max-len" "en-US" 5 1 2 0 1 0 0 1000 1000 2 0)
+    (ok-sent! "all-flags-ok" " , en-US;q=0.25, *;q=0.001, " 64 4 2 15 2 1 1 250 1 2 3)
+    (ok-sent! "wc-with-q0" "*;q=0" 64 4 1 1 1 1 1 0 0 1 0)
+    (ok-sent! "digit-subtag" "es-419,en-001" 64 4 2 0 2 0 0 1000 1000 2 0)
+    ;; Coverage table pinning R1 Part A/B validator faults (V-a..V-t, flags 0..15, budgets).
+    (ok-sent! "v-c-q0-comma" "a;q=0,b" 64 4 2 1 2 0 1 1000 0 1 6)
+    (ok-sent! "v-d-q0dot0" "a;q=0.0" 64 4 2 1 1 0 1 0 0 1 0)
+    (ok-sent! "v-e-q1-f4" "a;q=1" 64 4 2 4 1 0 1 1000 1000 1 0)
+    (ok-sent! "v-f-q1-comma-f4" "a;q=1,b" 64 4 2 4 2 0 1 1000 1000 1 0)
+    (ok-sent! "v-g-sp-wc" " *" 64 4 2 1 1 1 0 1000 1000 1 1)
+    (ok-sent! "v-hi-q0-second" "a;q=0.5,b;q=0" 64 4 2 0 2 0 1 500 0 1 0)
+    (ok-sent! "v-jk-four-q0" "a;q=0,b;q=0,c;q=0,d;q=0" 64 8 2 0 4 0 1 0 0 1 0)
+    (ok-sent! "v-q-8tie" "a,b,c,d,e,f,g,h" 64 16 2 0 8 0 0 1000 1000 1 0)
+    (ok-sent! "v-f13" "a;q=0.5, *;q=1.000" 64 4 2 13 2 1 1 1000 500 1 9)
+    ;; V-m (17 items), V-p (257 items), V-n (9 subtags), V-o (260 bytes), V-r (100 blanks + a), V-s (empty slice at end>0).
+    (let* ((b17 (fill-a-items (u8-vec-make 33 0) 0 17))
+           (m17 (al/alang-validate-into b17 0 33 64 20 4 0 (al/alang-meta-new)))
+           (b257 (fill-a-items (u8-vec-make 513 0) 0 257))
+           (m257 (al/alang-validate-into b257 0 513 600 300 4 0 (al/alang-meta-new)))
+           (bs9 (fill-subtags (u8-vec-make 17 0) 0 8))
+           (ms9 (al/alang-validate-into bs9 0 17 64 4 9 0 (al/alang-meta-new)))
+           (b260 (fill-u8 (u8-vec-set (u8-vec-make 260 32) 259 97) 0 259 32))
+           (m260 (al/alang-validate-into b260 0 260 260 4 4 0 (al/alang-meta-new)))
+           (b101 (fill-u8 (u8-vec-set (u8-vec-make 101 32) 100 97) 0 100 32))
+           (m101 (al/alang-validate-into b101 0 101 128 4 4 0 (al/alang-meta-new)))
+           (be (str->u8 "en")))
+      (progn
+        (check-meta! "v-m-17" m17 17 0 0 1000 1000 1 0 0 0 -1)
+        (check-meta! "v-p-257" m257 257 0 0 1000 1000 1 0 0 0 -1)
+        (check-meta! "v-n-9st" ms9 1 0 0 1000 1000 9 0 0 0 -1)
+        (check-meta! "v-o-260" m260 1 0 0 1000 1000 1 259 0 0 -1)
+        (check-meta! "v-r-100sp" m101 1 0 0 1000 1000 1 100 0 0 -1)
+        (check-meta! "v-s-eof-f0" (al/alang-validate-into be 2 2 10 4 4 0 (al/alang-meta-new)) -1 -1 -1 -1 -1 -1 -1 -1 -5 2)
+        (check-meta! "v-s-eof-f2" (al/alang-validate-into be 2 2 10 4 4 2 (al/alang-meta-new)) 0 0 0 -1 -1 0 -1 2 0 -1)
+        ;; Pin alang-valid? returning false on error, -1, max-len, max-items, max-subtags (P-a..P-e).
+        (true! "p-a-dbl-comma" (not (al/alang-valid? (str->u8 "a,,b") 0 4 64 4 4 0)))
+        (true! "p-b-oob" (not (al/alang-valid? be 0 3 64 4 4 0)))
+        (true! "p-c-maxlen" (not (al/alang-valid? (str->u8 "a-b,c") 0 5 4 4 4 0)))
+        (true! "p-d-maxitems" (not (al/alang-valid? (str->u8 "a-b,c") 0 5 64 1 4 0)))
+        (true! "p-e-maxsub" (not (al/alang-valid? (str->u8 "a-b,c") 0 5 64 4 1 0)))))
+    0))
+
+;; Assert constructor initializes every slot to `-1` and has exact expected length.
+(def- test-constructors () -> i64
+  (let ((mn (al/alang-meta-new))
+        (itn (al/alang-item-new)))
+    (progn
+      (eq! "meta-new-len" (i64-vec-len mn) 10)
+      (eq! "item-new-len" (i64-vec-len itn) 5)
+      (test-all-neg1 "meta-init" mn 0 10)
+      (test-all-neg1 "item-init" itn 0 5))))
+
+;; Assert every element of `v[i..n)` equals `-1`.
+(def- test-all-neg1 ((name str) (v &i64-vec) (i i64) (n i64)) -> i64
+  (if (fx>= i n) 0 (progn (eq! (cat name "." (str i)) (i64-vec-ref v i) -1) (test-all-neg1 name v (fx+ i 1) n))))
+
+;; Assert exact diagnostic message string equality.
+(def- str-eq! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "ALANG_FAIL " name " got=" got " want=" want))))
+
+;; Verify short meta (<10) and short item (<5) remain untouched, and meta reuse resets 0..9.
+(def- test-meta-and-item-buffers () -> i64
+  (let* ((raw (str->u8 "en;q=0.8"))
+         (bad (str->u8 "1en"))
+         ((s0 !i64-vec) (al/alang-validate-into raw 0 8 64 8 8 0 (i64-vec-make 0 42)))
+         ((s9 !i64-vec) (al/alang-validate-into raw 0 8 64 8 8 0 (i64-vec-set (i64-vec-make 9 42) 8 0)))
+         ((i4 !i64-vec) (al/alang-next-item-into raw 0 8 8 0 (i64-vec-make 4 77)))
+      ((m !i64-vec) (al/alang-validate-into raw 0 8 64 8 8 0 (al/alang-meta-new))))
+    (progn
+      (eq! "short-m0-len" (i64-vec-len s0) 0)
+      (eq! "short-m0-rc" (al/alang-meta-rc s0) -1)
+      (eq! "short-m9-untouched0" (i64-vec-ref s9 0) 42)
+      (eq! "short-m9-untouched8" (i64-vec-ref s9 8) 0)
+      (eq! "short-m9-rc" (al/alang-meta-rc s9) -1)
+      (eq! "short-i4-untouched0" (i64-vec-ref i4 0) 77)
+      (eq! "short-i4-untouched3" (i64-vec-ref i4 3) 77)
+      (eq! "short-i4-rc" (al/alang-item-rc i4) -1)
+      (let* (((m2 !i64-vec) (al/alang-validate-into bad 0 3 64 8 8 0 m)))
+        (progn
+          (check-meta! "reuse-err" m2 -1 -1 -1 -1 -1 -1 -1 -1 -4 0)
+          (let* (((m3 !i64-vec) (al/alang-validate-into raw 0 8 64 8 8 0 m2)))
+            (progn
+              (check-meta! "reuse-ok" m3 1 0 1 800 800 1 0 0 0 -1)
+              ;; Verify alang-meta-rc and alang-item-rc reject positive bogus and non-fixnum rc values.
+              (eq! "meta-rc-bogus1" (al/alang-meta-rc (i64-vec-set (al/alang-meta-new) 8 1)) -1)
+              (eq! "meta-rc-bogus5" (al/alang-meta-rc (i64-vec-set (al/alang-meta-new) 8 5)) -1)
+              (eq! "meta-rc-i64max" (al/alang-meta-rc (i64-vec-set (al/alang-meta-new) 8 9223372036854775807)) -1)
+              (eq! "meta-rc-i64min" (al/alang-meta-rc (i64-vec-set (al/alang-meta-new) 8 -9223372036854775808)) -1)
+              (eq! "meta-rc-neg-out" (al/alang-meta-rc (i64-vec-set (al/alang-meta-new) 8 -1152921504606846977)) -1)
+              (eq! "meta-rc-neg-in" (al/alang-meta-rc (i64-vec-set (al/alang-meta-new) 8 -1152921504606846976)) -1152921504606846976)
+              (eq! "item-rc-bogus2" (al/alang-item-rc (i64-vec-set (al/alang-item-new) 4 2)) -1)
+              (eq! "item-rc-bogus3" (al/alang-item-rc (i64-vec-set (al/alang-item-new) 4 3)) -1)
+              (eq! "item-rc-i64max" (al/alang-item-rc (i64-vec-set (al/alang-item-new) 4 9223372036854775807)) -1)
+              (eq! "item-rc-i64min" (al/alang-item-rc (i64-vec-set (al/alang-item-new) 4 -9223372036854775808)) -1)
+              (eq! "item-rc-neg-out" (al/alang-item-rc (i64-vec-set (al/alang-item-new) 4 -1152921504606846977)) -1)
+              (eq! "item-rc-one" (al/alang-item-rc (i64-vec-set (al/alang-item-new) 4 1)) 1)
+              (eq! "item-rc-zero" (al/alang-item-rc (i64-vec-set (al/alang-item-new) 4 0)) 0)
+              (eq! "meta-rc-neg" (al/alang-meta-rc (i64-vec-set (al/alang-meta-new) 8 -7)) -7)
+              (eq! "item-rc-neg" (al/alang-item-rc (i64-vec-set (al/alang-item-new) 4 -5)) -5)
+              ;; Verify constructors and exact alang-err-msg strings for codes 0..-11 and default.
+              (test-constructors)
+              (test-err-msgs))))))))
+
+;; Check `alang-err-msg` returns exact distinct text for every code `0..-11` and default.
+(def- test-err-msgs () -> i64
+  (progn
+    (str-eq! "em-0" (al/alang-err-msg 0) "ok")
+    (str-eq! "em-1" (al/alang-err-msg -1) "invalid bounds, budgets, flags, or short output buffer")
+    (str-eq! "em-2" (al/alang-err-msg -2) "Accept-Language header exceeds max-len")
+    (str-eq! "em-3" (al/alang-err-msg -3) "illegal control or non-ASCII byte")
+    (str-eq! "em-4" (al/alang-err-msg -4) "invalid language-range syntax")
+    (str-eq! "em-5" (al/alang-err-msg -5) "empty header or empty list element")
+    (str-eq! "em-6" (al/alang-err-msg -6) "wildcard '*' language-range forbidden")
+    (str-eq! "em-7" (al/alang-err-msg -7) "invalid qvalue")
+    (str-eq! "em-8" (al/alang-err-msg -8) "invalid weight syntax")
+    (str-eq! "em-9" (al/alang-err-msg -9) "zero qvalue forbidden")
+    (str-eq! "em-10" (al/alang-err-msg -10) "language-range exceeds max-subtags")
+    (str-eq! "em-11" (al/alang-err-msg -11) "Accept-Language header exceeds max-items")
+    (str-eq! "em-12" (al/alang-err-msg -12) "unknown accept_lang_checked error")))
+
+;; ============================================================================
+;; 3. All Error Codes (-1..-11) at start=0 AND start>0 with 9 Non-NUL Sentinels
+;; ============================================================================
+
+;; Verify every error code `-1..-11` with exact absolute offset and 9 sentinel paddings.
+(def- test-all-errors () -> i64
+  (let ((raw (str->u8 "en")))
+    (progn
+      ;; -1: invalid bounds, budgets, flags
+      (eq! "err1-neg-start" (al/alang-meta-rc (al/alang-validate-into raw -1 2 10 10 4 0 (al/alang-meta-new))) -1)
+      (eq! "err1-end-lt-start" (al/alang-meta-rc (al/alang-validate-into raw 2 1 10 10 4 0 (al/alang-meta-new))) -1)
+      (eq! "err1-end-gt-len" (al/alang-meta-rc (al/alang-validate-into raw 0 3 10 10 4 0 (al/alang-meta-new))) -1)
+      (err-sent! "err1-neg-maxlen" "en" -1 10 4 0 -1 -1)
+      (err-sent! "err1-neg-maxitems" "en" 10 -1 4 0 -1 -1)
+      (err-sent! "err1-zero-maxsub" "en" 10 10 0 0 -1 -1)
+      (err-sent! "err1-neg-flags" "en" 10 10 4 -1 -1 -1)
+      (err-sent! "err1-big-flags" "en" 10 10 4 16 -1 -1)
+      ;; -2: max-len checked strictly BEFORE syntax/illegal-byte scanning
+      (err-sent! "err2-len0" "en" 0 10 4 0 -2 0)
+      (err-sent! "err2-len4" "en-US" 4 10 4 0 -2 4)
+      (err-bytes-sent! "err2-before-ctl" (u8-vec-set (u8-vec-make 3 1) 0 0) 1 10 4 0 -2 1)
+      (err-sent! "err2-before-bad" "12345" 2 10 4 0 -2 2)
+      ;; -3: CTL and non-ASCII bytes anywhere in span
+      (err-bytes-sent! "err3-nul-start" (patch-byte "xen" 0 0) 64 10 4 0 -3 0)
+      (err-bytes-sent! "err3-bs" (patch-byte "enx" 2 8) 64 10 4 0 -3 2)
+      (err-bytes-sent! "err3-us" (patch-byte "enx" 2 31) 64 10 4 0 -3 2)
+      (err-bytes-sent! "err3-cr" (patch-byte "enx" 2 13) 64 10 4 0 -3 2)
+      (err-bytes-sent! "err3-lf" (patch-byte "enx" 2 10) 64 10 4 0 -3 2)
+      (err-bytes-sent! "err3-vt" (patch-byte "enx" 2 11) 64 10 4 0 -3 2)
+      (err-bytes-sent! "err3-lead-vt" (patch-byte "xa" 0 11) 64 10 4 0 -3 0)
+      (err-bytes-sent! "err3-ff" (patch-byte "enx" 2 12) 64 10 4 0 -3 2)
+      (err-bytes-sent! "err3-del" (patch-byte "enx" 2 127) 64 10 4 0 -3 2)
+      (err-bytes-sent! "err3-utf8" (u8-vec-set (patch-byte "en-xx" 3 195) 4 169) 64 10 4 0 -3 3)
+      (err-bytes-sent! "err3-in-q" (patch-byte "en;q=0.x" 7 128) 64 10 4 0 -3 7)
+      (err-bytes-sent! "err3-after-wc" (patch-byte "*x" 1 1) 64 10 4 1 -3 1)
+      (err-bytes-sent! "err3-after-comma" (patch-byte "en, x" 4 2) 64 10 4 0 -3 4)
+      ;; -4: invalid language-range syntax
+      (err-sent! "err4-lparen-f1" "(" 64 10 4 1 -4 0)
+      (err-sent! "err4-tilde" "~" 64 10 4 0 -4 0)
+      (err-sent! "err4-at" "@en" 64 10 4 0 -4 0)
+      (err-sent! "err4-lbrk" "[en" 64 10 4 0 -4 0)
+      (err-sent! "err4-btick" "`en" 64 10 4 0 -4 0)
+      (err-sent! "err4-lbrace" "{en" 64 10 4 0 -4 0)
+      (err-sent! "err4-sub-colon" "en-a:b" 64 10 4 0 -4 4)
+      (err-sent! "err4-sub-slash" "en-/a" 64 10 4 0 -4 3)
+      (err-sent! "err4-digit-prim" "1en" 64 10 4 0 -4 0)
+      (err-sent! "err4-digit-in-prim" "en1" 64 10 4 0 -4 2)
+      (err-sent! "err4-lead-dash" "-en" 64 10 4 0 -4 0)
+      (err-sent! "err4-trail-dash-eof" "en-" 64 10 4 0 -4 3)
+      (err-sent! "err4-trail-dash-sp" "en- " 64 10 4 0 -4 3)
+      (err-sent! "err4-trail-dash-comma" "en-,fr" 64 10 4 0 -4 3)
+      (err-sent! "err4-trail-dash-semi" "en-;q=0.5" 64 10 4 0 -4 3)
+      (err-sent! "err4-double-dash" "en--US" 64 10 4 0 -4 3)
+      (err-sent! "err4-prim-9" "abcdefghi" 64 10 4 0 -4 8)
+      (err-sent! "err4-sub-9" "en-123456789" 64 10 4 0 -4 11)
+      (err-sent! "err4-wc-wc" "**" 64 10 4 1 -4 1)
+      (err-sent! "err4-wc-dash" "*-en" 64 10 4 1 -4 1)
+      (err-sent! "err4-dash-wc" "en-*" 64 10 4 1 -4 3)
+      (err-sent! "err4-en-wc" "en*" 64 10 4 1 -4 2)
+      (err-sent! "err4-underscore" "en_US" 64 10 4 0 -4 2)
+      (err-sent! "err4-space-token" "en fr" 64 10 4 0 -4 3)
+      ;; -5: empty header or empty element (without flag 2)
+      (err-sent! "err5-lead-comma-f1" ",a" 64 10 4 1 -5 0)
+      (err-sent! "err5-empty" "" 64 10 4 0 -5 0)
+      (err-sent! "err5-ows" " \t " 64 10 4 0 -5 3)
+      (err-sent! "err5-lead-comma" ",en" 64 10 4 0 -5 0)
+      (err-sent! "err5-lead-sp-comma" " ,en" 64 10 4 0 -5 1)
+      (err-sent! "err5-double-comma" "en,,fr" 64 10 4 0 -5 3)
+      (err-sent! "err5-trail-comma" "en," 64 10 4 0 -5 3)
+      (err-sent! "err5-trail-comma-sp" "en, " 64 10 4 0 -5 4)
+      ;; -6: wildcard forbidden (without flag 1)
+      (err-sent! "err6-wc" "*" 64 10 4 0 -6 0)
+      (err-sent! "err6-wc-second" "en, *;q=0.5" 64 10 4 0 -6 4)
+      ;; -7: invalid qvalue
+      (err-sent! "err7-empty" "en;q=" 64 10 4 0 -7 5)
+      (err-sent! "err7-dot5" "en;q=.5" 64 10 4 0 -7 5)
+      (err-sent! "err7-two" "en;q=2" 64 10 4 0 -7 5)
+      (err-sent! "err7-alpha" "en;q=a" 64 10 4 0 -7 5)
+      (err-sent! "err7-neg" "en;q=-0.5" 64 10 4 0 -7 5)
+      (err-sent! "err7-plus" "en;q=+0.5" 64 10 4 0 -7 5)
+      (err-sent! "err7-00" "en;q=00" 64 10 4 0 -7 6)
+      (err-sent! "err7-10" "en;q=10" 64 10 4 0 -7 6)
+      (err-sent! "err7-1p1" "en;q=1.1" 64 10 4 0 -7 7)
+      (err-sent! "err7-1p01" "en;q=1.01" 64 10 4 0 -7 8)
+      (err-sent! "err7-1p001" "en;q=1.001" 64 10 4 0 -7 9)
+      (err-sent! "err7-0p1234" "en;q=0.1234" 64 10 4 0 -7 10)
+      (err-sent! "err7-1p0000" "en;q=1.0000" 64 10 4 0 -7 10)
+      (err-sent! "err7-0p5x" "en;q=0.5x" 64 10 4 0 -7 8)
+      (err-sent! "err7-0p5dot" "en;q=0.5.1" 64 10 4 0 -7 8)
+      ;; -8: invalid weight syntax
+      (err-sent! "err8-eof-semi" "en;" 64 10 4 0 -8 3)
+      (err-sent! "err8-bad-name" "en;x=0.5" 64 10 4 0 -8 3)
+      (err-sent! "err8-upper-q" "en;Q=0.5" 64 10 4 8 -8 3)
+      (err-sent! "err8-no-eq" "en;q" 64 10 4 0 -8 4)
+      (err-sent! "err8-sp-before-eq" "en;q =0.5" 64 10 4 0 -8 4)
+      (err-sent! "err8-sp-after-eq" "en;q= 0.5" 64 10 4 0 -8 5)
+      (err-sent! "err8-tab-before-eq" "en;q\t=0.5" 64 10 4 0 -8 4)
+      (err-sent! "err8-tab-after-eq" "en;q=\t0.5" 64 10 4 0 -8 5)
+      (err-sent! "err8-trail-param" "en;q=0.5;foo=1" 64 10 4 0 -8 8)
+      (err-sent! "err8-dup-q" "en;q=0.5;q=0.6" 64 10 4 0 -8 8)
+      (err-sent! "err8-q1-param" "a;q=1;x" 64 10 4 0 -8 5)
+      (err-sent! "err8-trail-tok" "en;q=0.5 fr" 64 10 4 0 -8 9)
+      ;; -9: zero qvalue forbidden (flag 4)
+      (err-sent! "err9-q0" "en;q=0" 64 10 4 4 -9 5)
+      (err-sent! "err9-q0-comma" "en;q=0,fr" 64 10 4 4 -9 5)
+      (err-sent! "err9-q0-sp" "en;q=0 " 64 10 4 4 -9 5)
+      (err-sent! "err9-q0-semi" "en;q=0;x=1" 64 10 4 4 -9 5)
+      (err-sent! "err9-q0dot" "en;q=0." 64 10 4 4 -9 5)
+      (err-sent! "err9-q0000" "en;q=0.000" 64 10 4 4 -9 5)
+      ;; -10: max-subtags exceeded
+      (err-sent! "err10-sub2" "en-US" 64 10 1 0 -10 2)
+      (err-sent! "err10-sub3" "zh-Hans-CN" 64 10 2 0 -10 7)
+      ;; -11: max-items exceeded
+      (err-sent! "err11-item0" "en" 64 0 4 0 -11 0)
+      (err-sent! "err11-item2" "en,fr" 64 1 4 0 -11 3)
+      (err-sent! "err11-item3" "en, fr;q=0.5, de" 64 2 4 0 -11 14)
+      0)))
+
+;; ============================================================================
+;; 4. Streaming Iterator (`alang-next-item-into`)
+;; ============================================================================
+
+;; Verify streaming iteration returns exact `(start, end, q, next-pos, rc)` and leaves slots >=5 untouched.
+(def- test-streaming () -> i64
+  (let* ((raw (str->u8 "fr-CH, *;q=0.5, en;Q=0.125"))
+         (buf (wrap-sent raw 5 5 59))
+         (st 5)
+         (en (fx+ 5 (u8-vec-len raw)))
+         ((it !i64-vec) (i64-vec-set (i64-vec-make 7 321) 6 654))
+         ((it1 !i64-vec) (al/alang-next-item-into buf st en 4 1 it)))
+    (progn
+      (eq! "it1.rc" (i64-vec-ref it1 4) 1)
+      (eq! "it1.s" (i64-vec-ref it1 0) 5)
+      (eq! "it1.e" (i64-vec-ref it1 1) 10)
+      (eq! "it1.q" (i64-vec-ref it1 2) 1000)
+      (eq! "it1.np" (i64-vec-ref it1 3) 12)
+      (eq! "it1.s5" (i64-vec-ref it1 5) 321)
+      (let* ((np1 (i64-vec-ref it1 3))
+             ((it2 !i64-vec) (al/alang-next-item-into buf np1 en 4 1 it1)))
+        (progn
+          (eq! "it2.rc" (i64-vec-ref it2 4) 1)
+          (eq! "it2.s" (i64-vec-ref it2 0) 12)
+          (eq! "it2.e" (i64-vec-ref it2 1) 13)
+          (eq! "it2.q" (i64-vec-ref it2 2) 500)
+          (eq! "it2.np" (i64-vec-ref it2 3) 21)
+          (let* ((np2 (i64-vec-ref it2 3))
+                 ((it3 !i64-vec) (al/alang-next-item-into buf np2 en 4 1 it2)))
+            (progn
+              (eq! "it3.rc" (i64-vec-ref it3 4) 1)
+              (eq! "it3.s" (i64-vec-ref it3 0) 21)
+              (eq! "it3.e" (i64-vec-ref it3 1) 23)
+              (eq! "it3.q" (i64-vec-ref it3 2) 125)
+              (eq! "it3.np" (i64-vec-ref it3 3) en)
+              (let* ((np3 (i64-vec-ref it3 3))
+                     ((it4 !i64-vec) (al/alang-next-item-into buf np3 en 4 1 it3)))
+                (progn
+                  (eq! "it4.rc" (i64-vec-ref it4 4) 0)
+                  (eq! "it4.s" (i64-vec-ref it4 0) -1)
+                  (eq! "it4.np" (i64-vec-ref it4 3) en)
+                  (eq! "it4.s5" (i64-vec-ref it4 5) 321)
+                  (eq! "it4.s6" (i64-vec-ref it4 6) 654)
+                  ;; Verify trailing comma error inside streaming iterator at nonzero start.
+                  (let* ((tc (wrap-sent (str->u8 "en,") 3 3 44))
+                         ((ite !i64-vec) (al/alang-next-item-into tc 3 6 4 0 it4)))
+                    (progn
+                      (eq! "it-tc.rc" (i64-vec-ref ite 4) -5)
+                      (eq! "it-tc.off" (i64-vec-ref ite 3) 6)
+                      (eq! "it-tc.s5" (i64-vec-ref ite 5) 321)
+                      (let* ((lc (wrap-sent (str->u8 ",en") 4 3 32))
+                             ((itl !i64-vec) (al/alang-next-item-into lc 4 7 4 0 ite)))
+                        (progn
+                          (eq! "it-lc.rc" (i64-vec-ref itl 4) -5)
+                          (eq! "it-lc.off" (i64-vec-ref itl 3) 4)
+                          (eq! "it-bad" (al/alang-item-rc (al/alang-next-item-into buf 5 4 4 0 itl)) -1)
+                          (test-streaming-edge-matrix))))))))))))))
+
+;; Verify all iterator refusal, flag, budget, EOF, whitespace, and sentinel edge cases (I-a..I-x).
+(def- test-streaming-edge-matrix () -> i64
+  (let ((b0161 (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 1) 1 97))
+        (b612c01 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 3 0) 0 97) 1 44) 2 1)))
+    (progn
+      (check-item! "i-a-upperq-f8" (str->u8 "a;Q=1") 0 5 4 8 -1 -1 -1 2 -8)
+      (check-item! "i-b-q0-f4" (str->u8 "a;q=0") 0 5 4 4 -1 -1 -1 4 -9)
+      (check-item! "i-c-wc-f0" (str->u8 "*") 0 1 4 0 -1 -1 -1 0 -6)
+      (check-item! "i-d-sub-lim1" (str->u8 "a-b") 0 3 1 0 -1 -1 -1 1 -10)
+      (check-item! "i-e-sub-ok1" (str->u8 "a") 0 1 1 0 0 1 1000 1 1)
+      (check-item! "i-f-sub-0" (str->u8 "a") 0 1 0 0 -1 -1 -1 -1 -1)
+      (check-item! "i-g-flags-neg" (str->u8 "a") 0 1 4 -1 -1 -1 -1 -1 -1)
+      (check-item! "i-g-flags-16" (str->u8 "a") 0 1 4 16 -1 -1 -1 -1 -1)
+      (check-item! "i-h-comma-f2" (str->u8 ",a") 0 2 4 2 1 2 1000 2 1)
+      (check-item! "i-i-comma-f1" (str->u8 ",a") 0 2 4 1 -1 -1 -1 0 -5)
+      (check-item! "i-j-ctl-0161" b0161 0 2 4 0 -1 -1 -1 0 -3)
+      (check-item! "i-k-end-gt-len" (str->u8 "a") 0 2 4 0 -1 -1 -1 -1 -1)
+      (check-item! "i-l-err-lparen" (str->u8 "(") 0 1 4 0 -1 -1 -1 0 -4)
+      (check-item! "i-m-eof-empty" (str->u8 "") 0 0 4 0 -1 -1 -1 0 0)
+      (check-item! "i-w-eof-ows" (str->u8 " ") 0 1 4 0 -1 -1 -1 1 0)
+      (check-item! "i-n-dbl-comma" (str->u8 "a,,b") 0 4 4 0 -1 -1 -1 2 -5)
+      (check-item! "i-o-ctl-after-c" b612c01 0 3 4 0 -1 -1 -1 2 -3)
+      (check-item! "i-p-np-q1-sp" (str->u8 "a;q=1 ") 0 6 4 0 0 1 1000 6 1)
+      (check-item! "i-q-np-a-sp" (str->u8 "a ") 0 2 4 0 0 1 1000 2 1)
+      (check-item! "i-r-np-ac-sp-f2" (str->u8 "a, ") 0 3 4 2 0 1 1000 3 1)
+      (check-item! "i-su-a-cc-b-f2" (str->u8 "a ,, b") 0 6 4 2 0 1 1000 5 1)
+      (check-item! "i-tu-aq0-cc-b" (str->u8 "a;q=0 ,, b") 0 10 4 2 0 1 0 9 1)
+      (check-item! "i-u-a-sp-q1-b" (str->u8 "a ;q=1,b") 0 8 4 0 0 1 1000 7 1)
+      (check-item! "i-u-a-sp-c-b" (str->u8 "a ,b") 0 4 4 0 0 1 1000 3 1)
+      (check-item! "i-fail-ac" (str->u8 "a,") 0 2 4 0 -1 -1 -1 2 -5))))
+
+;; ============================================================================
+;; 5. Canonical Emitter (`alang-q-wire-size`, `alang-item-wire-size`, `alang-emit-item-into`)
+;; ============================================================================
+
+;; Verify all 1,001 q-values `0..1000` round-trip canonically with exact wire size.
+(def- test-emit-all-q ((q i64) (tag &u8-vec) (dst !u8-vec) (meta !i64-vec) (item !i64-vec)) -> i64
+  (if (fx> q 1000)
+    0
+    (let* ((sz (al/alang-item-wire-size tag 2 7 q))
+           ((d0 !u8-vec) (fill-u8 dst 0 20 170))
+           ((d1 !u8-vec) (al/alang-emit-item-into tag 2 7 q d0 3))
+           ((m1 !i64-vec) (al/alang-validate-into d1 3 (fx+ 3 sz) 64 4 4 0 meta))
+           ((i1 !i64-vec) (al/alang-next-item-into d1 3 (fx+ 3 sz) 4 0 item)))
+      (progn
+        (true! (cat "emit-sz-" (str q)) (fx>= sz 5))
+        (eq! (cat "emit-rc-" (str q)) (al/alang-meta-rc m1) 0)
+        (eq! (cat "emit-it-rc-" (str q)) (al/alang-item-rc i1) 1)
+        (eq! (cat "emit-it-q-" (str q)) (i64-vec-ref i1 2) q)
+        ;; Check sentinels before wp=3 and after wp+sz remain 170.
+        (true! (cat "emit-pre-" (str q)) (all-byte? d1 0 3 170))
+        (true! (cat "emit-post-" (str q)) (all-byte? d1 (fx+ 3 sz) 20 170))
+        ;; Check no trailing zero after decimal point when q in 1..999.
+        (if (and (fx> q 0) (fx< q 1000))
+          (true! (cat "emit-trim-" (str q)) (not (fx= (u8-vec-ref d1 (fx- (fx+ 3 sz) 1)) 48)))
+          0)
+        (test-emit-all-q (fx+ q 1) tag d1 m1 i1)))))
+
+;; Verify canonical emitter output examples, exact-fit vs 1-byte-short, and bad inputs.
+(def- test-emitters () -> i64
+  (let* ((padded (wrap-sent (str->u8 "en-US") 2 2 45))
+         (wc (wrap-sent (str->u8 "*") 3 3 97))
+         (bad1 (wrap-sent (str->u8 "en-") 3 3 97))
+         (bad2 (wrap-sent (str->u8 "en;q=0.5") 3 3 97))
+         (bad3 (wrap-sent (str->u8 "1en") 3 3 97))
+         (bad4 (wrap-sent (str->u8 "abcdefghi") 3 3 97))
+         (bad5 (wrap-sent (str->u8 "*-en") 3 3 97))
+         (bad6 (wrap-sent (patch-byte "enx" 2 128) 3 3 97)))
+    (progn
+      ;; Exact canonical text pins
+      (let* (((d !u8-vec) (fill-u8 (u8-vec-make 16 170) 0 16 170)))
+        (true! "em-1000" (eq-str-span? (al/alang-emit-item-into padded 2 7 1000 d 0) 0 "en-US")))
+      (let* (((d !u8-vec) (fill-u8 (u8-vec-make 16 170) 0 16 170)))
+        (true! "em-800" (eq-str-span? (al/alang-emit-item-into padded 2 7 800 d 2) 2 "en-US;q=0.8")))
+      (let* (((d !u8-vec) (fill-u8 (u8-vec-make 16 170) 0 16 170)))
+        (true! "em-750" (eq-str-span? (al/alang-emit-item-into padded 2 7 750 d 1) 1 "en-US;q=0.75")))
+      (let* (((d !u8-vec) (fill-u8 (u8-vec-make 16 170) 0 16 170)))
+        (true! "em-125" (eq-str-span? (al/alang-emit-item-into padded 2 7 125 d 1) 1 "en-US;q=0.125")))
+      (let* (((d !u8-vec) (fill-u8 (u8-vec-make 16 170) 0 16 170)))
+        (true! "em-0" (eq-str-span? (al/alang-emit-item-into wc 3 4 0 d 2) 2 "*;q=0")))
+      ;; Exact-fit vs 1-byte-short at wp=0 AND wp>0
+      (true! "fit-wp0" (eq-str-span? (al/alang-emit-item-into padded 2 7 800 (fill-u8 (u8-vec-make 11 170) 0 11 170) 0) 0 "en-US;q=0.8"))
+      (true! "short-wp0" (all-byte? (al/alang-emit-item-into padded 2 7 800 (fill-u8 (u8-vec-make 10 170) 0 10 170) 0) 0 10 170))
+      (let* (((d !u8-vec) (al/alang-emit-item-into padded 2 7 800 (fill-u8 (u8-vec-make 14 170) 0 14 170) 3)))
+        (progn (true! "fit-wp3-pre" (all-byte? d 0 3 170)) (true! "fit-wp3" (eq-str-span? d 3 "en-US;q=0.8"))))
+      (true! "short-wp3" (all-byte? (al/alang-emit-item-into padded 2 7 800 (fill-u8 (u8-vec-make 13 170) 0 13 170) 3) 0 13 170))
+      ;; Bad inputs leave dst completely untouched
+      (true! "bad-wp-neg" (all-byte? (al/alang-emit-item-into padded 2 7 800 (fill-u8 (u8-vec-make 16 170) 0 16 170) -1) 0 16 170))
+      (true! "bad-wp-over" (all-byte? (al/alang-emit-item-into padded 2 7 800 (fill-u8 (u8-vec-make 16 170) 0 16 170) 17) 0 16 170))
+      (true! "bad-wp-max" (all-byte? (al/alang-emit-item-into padded 2 7 800 (fill-u8 (u8-vec-make 16 170) 0 16 170) 1152921504606846975) 0 16 170))
+      (true! "bad-q-neg" (all-byte? (al/alang-emit-item-into padded 2 7 -1 (fill-u8 (u8-vec-make 16 170) 0 16 170) 0) 0 16 170))
+      (true! "bad-q-1001" (all-byte? (al/alang-emit-item-into padded 2 7 1001 (fill-u8 (u8-vec-make 16 170) 0 16 170) 0) 0 16 170))
+      (true! "bad-sp-neg" (all-byte? (al/alang-emit-item-into padded -1 7 500 (fill-u8 (u8-vec-make 16 170) 0 16 170) 0) 0 16 170))
+      (true! "bad-empty" (all-byte? (al/alang-emit-item-into padded 2 2 500 (fill-u8 (u8-vec-make 16 170) 0 16 170) 0) 0 16 170))
+      (true! "bad-tag1" (all-byte? (al/alang-emit-item-into bad1 3 6 500 (fill-u8 (u8-vec-make 16 170) 0 16 170) 2) 0 16 170))
+      (true! "bad-tag2" (all-byte? (al/alang-emit-item-into bad2 3 11 500 (fill-u8 (u8-vec-make 16 170) 0 16 170) 2) 0 16 170))
+      (true! "bad-tag3" (all-byte? (al/alang-emit-item-into bad3 3 6 500 (fill-u8 (u8-vec-make 16 170) 0 16 170) 2) 0 16 170))
+      (true! "bad-tag4" (all-byte? (al/alang-emit-item-into bad4 3 12 500 (fill-u8 (u8-vec-make 24 170) 0 24 170) 2) 0 24 170))
+      (eq! "isz-bad-prim9" (al/alang-item-wire-size bad4 3 12 500) -1)
+      (true! "rv-prim9-no" (not (al/alang-range-valid? bad4 3 12 t)))
+      (true! "bad-tag5" (all-byte? (al/alang-emit-item-into bad5 3 7 500 (fill-u8 (u8-vec-make 16 170) 0 16 170) 2) 0 16 170))
+      (true! "bad-tag6" (all-byte? (al/alang-emit-item-into bad6 3 6 500 (fill-u8 (u8-vec-make 16 170) 0 16 170) 2) 0 16 170))
+      (eq! "qsz-neg" (al/alang-q-wire-size -1) -1)
+      (eq! "qsz-1001" (al/alang-q-wire-size 1001) -1)
+      (eq! "qsz-1000" (al/alang-q-wire-size 1000) 0)
+      (eq! "qsz-0" (al/alang-q-wire-size 0) 4)
+      (eq! "qsz-800" (al/alang-q-wire-size 800) 6)
+      (eq! "qsz-750" (al/alang-q-wire-size 750) 7)
+      (eq! "qsz-125" (al/alang-q-wire-size 125) 8)
+      (eq! "isz-bad-q" (al/alang-item-wire-size padded 2 7 1001) -1)
+      (eq! "isz-bad-tag" (al/alang-item-wire-size bad1 3 6 500) -1)
+      (true! "rv-wc-no" (not (al/alang-range-valid? wc 3 4 nil)))
+      (true! "rv-wc-yes" (al/alang-range-valid? wc 3 4 t))
+      ;; R1 Part A/B range-checker and writer coverage (W-a..W-k, range-colon, range-sub9, copy-Z, emit-wp-end).
+      (let ((w-dbl (str->u8 "en--US"))
+            (w-e1 (str->u8 "e1"))
+            (w-sub9 (str->u8 "a-123456789"))
+            (w-sub8 (str->u8 "a-12345678"))
+            (w-prim8 (str->u8 "abcdefgh"))
+            (w-es419 (str->u8 "es-419"))
+            (w-lparen (str->u8 "("))
+            (w-colon (str->u8 "a-:"))
+            (w-abc (wrap-sent (str->u8 "a-b-c") 20 5 45))
+            (w-long (wrap-sent (str->u8 "abcdefgh-12345678-87654321") 12 4 45))
+            (w-a (wrap-sent (str->u8 "a") 7 3 97))
+            (w-zh (str->u8 "zh-CZ"))
+            (w-Z (str->u8 "Z")))
+        (progn
+          (true! "w-a-dbl" (not (al/alang-range-valid? w-dbl 0 6 t)))
+          (true! "w-a-emit" (all-byte? (al/alang-emit-item-into w-dbl 0 6 500 (fill-u8 (u8-vec-make 16 170) 0 16 170) 0) 0 16 170))
+          (true! "w-b-e1" (not (al/alang-range-valid? w-e1 0 2 t)))
+          (true! "w-b-emit" (all-byte? (al/alang-emit-item-into w-e1 0 2 500 (fill-u8 (u8-vec-make 16 170) 0 16 170) 0) 0 16 170))
+          (true! "w-c-sub9" (not (al/alang-range-valid? w-sub9 0 11 t)))
+          (true! "w-c-emit" (all-byte? (al/alang-emit-item-into w-sub9 0 11 500 (fill-u8 (u8-vec-make 24 170) 0 24 170) 0) 0 24 170))
+          (true! "w-d-sub8" (eq-str-span? (al/alang-emit-item-into w-sub8 0 10 500 (fill-u8 (u8-vec-make 24 170) 0 24 170) 0) 0 "a-12345678;q=0.5"))
+          (true! "w-e-prim8" (eq-str-span? (al/alang-emit-item-into w-prim8 0 8 1000 (fill-u8 (u8-vec-make 16 170) 0 16 170) 0) 0 "abcdefgh"))
+          (true! "w-f-es419" (eq-str-span? (al/alang-emit-item-into w-es419 0 6 1000 (fill-u8 (u8-vec-make 16 170) 0 16 170) 0) 0 "es-419"))
+          (true! "w-g-lparen" (not (al/alang-range-valid? w-lparen 0 1 t)))
+          (true! "w-colon" (not (al/alang-range-valid? w-colon 0 3 t)))
+          (true! "w-a-comma-a" (not (al/alang-range-valid? (str->u8 "a,a") 0 3 t)))
+          (true! "w-h-long" (eq-str-span? (al/alang-emit-item-into w-long 12 38 1000 (fill-u8 (u8-vec-make 32 170) 0 32 170) 0) 0 "abcdefgh-12345678-87654321"))
+          (true! "w-i-a" (eq-str-span? (al/alang-emit-item-into w-a 7 8 1000 (fill-u8 (u8-vec-make 8 170) 0 8 170) 0) 0 "a"))
+          (true! "w-i-abc" (eq-str-span? (al/alang-emit-item-into w-abc 20 25 1000 (fill-u8 (u8-vec-make 16 170) 0 16 170) 0) 0 "a-b-c"))
+          (true! "w-j-zh-CZ" (eq-str-span? (al/alang-emit-item-into w-zh 0 5 1000 (fill-u8 (u8-vec-make 8 170) 0 8 170) 0) 0 "zh-CZ"))
+          (true! "w-j-Z" (eq-str-span? (al/alang-emit-item-into w-Z 0 1 1000 (fill-u8 (u8-vec-make 4 170) 0 4 170) 0) 0 "Z"))
+          (true! "w-k-wc1000" (eq-str-span? (al/alang-emit-item-into wc 3 4 1000 (fill-u8 (u8-vec-make 4 170) 0 4 170) 0) 0 "*"))
+          (eq! "w-k-isz-wc1000" (al/alang-item-wire-size wc 3 4 1000) 1)
+          (true! "w-wp-end" (all-byte? (al/alang-emit-item-into w-a 7 8 1000 (fill-u8 (u8-vec-make 4 170) 0 4 170) 4) 0 4 170))))
+      (test-emit-all-q 0 padded (u8-vec-make 20 170) (al/alang-meta-new) (al/alang-item-new)))))
+
+;; ============================================================================
+;; 6. Independent Reference Oracle (>= 50,000 Generated Headers)
+;; ============================================================================
+
+;; Xorshift32-style PRNG step returning a non-negative 31-bit fixnum (avoids LCG low-bit cycles).
+(def- rng-next ((s i64)) -> i64
+  (let* ((x0 (if (fx= (fxand s 2147483647) 0) 1357924681 (fxand s 2147483647)))
+         (x1 (fxxor x0 (fxand (fxshl x0 13) 2147483647)))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxxor x2 (fxand (fxshl x2 5) 2147483647))))
+    (fxand x3 2147483647)))
+
+;; Independent byte classification helpers for reference oracle.
+(def- o-ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+(def- o-bad? ((b i64)) -> bool (or (fx< b 9) (and (fx> b 9) (fx< b 32)) (fx>= b 127)))
+(def- o-alpha? ((b i64)) -> bool (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+(def- o-digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+(def- o-alnum? ((b i64)) -> bool (or (o-alpha? b) (o-digit? b)))
+
+;; Independent reference parser writing expected 10-slot result into `ref` (`!i64-vec`).
+;; Written straight from RFC 9110 / RFC 4647 grammar without sharing code with `accept_lang_checked`.
+(def- oracle-parse ((buf &u8-vec) (start i64) (end i64) (ml i64) (mi i64) (ms i64)
+                    (flags i64) (ref !i64-vec)) -> !i64-vec
+  (cond
+    ((or (fx< start 0) (fx< end start) (fx> end (u8-vec-len buf))
+         (fx< ml 0) (fx< mi 0) (fx< ms 1) (fx< flags 0) (fx> flags 15))
+     (o-fail ref -1 -1))
+    ((fx> (fx- end start) ml) (o-fail ref -2 (fx+ start ml)))
+    (t (o-loop buf start end mi ms flags 0 0 0 -1 -1 0 -1 ref))))
+
+;; Write oracle error into 10-slot `ref`.
+(def- o-fail ((r !i64-vec) (rc i64) (off i64)) -> !i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set r 0 -1) 1 -1) 2 -1) 3 -1) 4 -1)
+    5 -1) 6 -1) 7 -1) 8 rc) 9 off))
+
+;; Skip OWS (and `,` when `skip-comma` is true) in oracle.
+(def- o-skip ((buf &u8-vec) (p i64) (end i64) (skip-comma bool)) -> i64
+  (if (fx>= p end)
+    end
+    (let ((b (u8-vec-ref buf p)))
+      (if (or (o-ows? b) (and skip-comma (fx= b 44)))
+        (o-skip buf (fx+ p 1) end skip-comma)
+        p))))
+
+;; Independent oracle item loop.
+(def- o-loop ((buf &u8-vec) (p i64) (end i64) (mi i64) (ms i64) (flags i64)
+              (cnt i64) (wc i64) (xq i64) (mxq i64) (mnq i64) (mxst i64) (best i64)
+              (ref !i64-vec)) -> !i64-vec
+  (let* ((allow-wc (not (fx= (fxand flags 1) 0)))
+         (allow-emp (not (fx= (fxand flags 2) 0)))
+         (no-q0 (not (fx= (fxand flags 4) 0)))
+         (lower-q (not (fx= (fxand flags 8) 0)))
+         (cur (o-skip buf p end allow-emp)))
+    (cond
+      ((fx>= cur end)
+       (if (and (fx= cnt 0) (not allow-emp))
+         (o-fail ref -5 end)
+         (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+           (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+             ref 0 cnt) 1 wc) 2 xq) 3 mxq) 4 mnq) 5 mxst) 6 best) 7 flags) 8 0) 9 -1)))
+      ((o-bad? (u8-vec-ref buf cur)) (o-fail ref -3 cur))
+      ((fx= (u8-vec-ref buf cur) 44) (o-fail ref -5 cur))
+      ((fx>= cnt mi) (o-fail ref -11 cur))
+      (t
+       (let ((b0 (u8-vec-ref buf cur)))
+         (cond
+           ((fx= b0 42)
+            (let ((n1 (fx+ cur 1)))
+              (cond
+                ((and (fx< n1 end) (o-bad? (u8-vec-ref buf n1))) (o-fail ref -3 n1))
+                ((and (fx< n1 end) (not (or (o-ows? (u8-vec-ref buf n1))
+                                            (fx= (u8-vec-ref buf n1) 44)
+                                            (fx= (u8-vec-ref buf n1) 59))))
+                 (o-fail ref -4 n1))
+                ((not allow-wc) (o-fail ref -6 cur))
+                (t (o-after-range buf cur n1 1 1 end mi ms flags cnt wc xq mxq mnq mxst best
+                                  allow-emp no-q0 lower-q ref)))))
+           ((not (o-alpha? b0)) (o-fail ref -4 cur))
+           (t (o-subtags buf cur cur end 1 0 t mi ms flags cnt wc xq mxq mnq mxst best
+                         allow-emp no-q0 lower-q ref))))))))
+
+;; Independent oracle subtag scanner.
+(def- o-subtags ((buf &u8-vec) (tstart i64) (p i64) (end i64) (subs i64) (slen i64) (prim bool)
+                 (mi i64) (ms i64) (flags i64) (cnt i64) (wc i64) (xq i64) (mxq i64) (mnq i64)
+                 (mxst i64) (best i64) (allow-emp bool) (no-q0 bool) (lower-q bool)
+                 (ref !i64-vec)) -> !i64-vec
+  (if (fx>= p end)
+    (if (fx= slen 0) (o-fail ref -4 end)
+      (o-after-range buf tstart p subs 0 end mi ms flags cnt wc xq mxq mnq mxst best
+                     allow-emp no-q0 lower-q ref))
+    (let ((b (u8-vec-ref buf p)))
+      (cond
+        ((o-bad? b) (o-fail ref -3 p))
+        ((if prim (o-alpha? b) (o-alnum? b))
+         (if (fx>= slen 8) (o-fail ref -4 p)
+           (o-subtags buf tstart (fx+ p 1) end subs (fx+ slen 1) prim mi ms flags
+                      cnt wc xq mxq mnq mxst best allow-emp no-q0 lower-q ref)))
+        ((fx= slen 0) (o-fail ref -4 p))
+        ((fx= b 45)
+         (let ((p1 (fx+ p 1)))
+           (cond
+             ((fx>= p1 end) (o-fail ref -4 end))
+             ((o-bad? (u8-vec-ref buf p1)) (o-fail ref -3 p1))
+             ((not (o-alnum? (u8-vec-ref buf p1))) (o-fail ref -4 p1))
+             ((fx>= subs ms) (o-fail ref -10 p))
+             (t (o-subtags buf tstart p1 end (fx+ subs 1) 0 nil mi ms flags
+                           cnt wc xq mxq mnq mxst best allow-emp no-q0 lower-q ref)))))
+        ((or (o-ows? b) (fx= b 44) (fx= b 59))
+         (o-after-range buf tstart p subs 0 end mi ms flags cnt wc xq mxq mnq mxst best
+                        allow-emp no-q0 lower-q ref))
+        (t (o-fail ref -4 p))))))
+
+;; Independent oracle weight & separator parser after a range.
+(def- o-after-range ((buf &u8-vec) (tstart i64) (p i64) (subs i64) (is-wc i64)
+                     (end i64) (mi i64) (ms i64) (flags i64) (cnt i64) (wc i64) (xq i64)
+                     (mxq i64) (mnq i64) (mxst i64) (best i64) (allow-emp bool) (no-q0 bool)
+                     (lower-q bool) (ref !i64-vec)) -> !i64-vec
+  (let ((p1 (o-skip buf p end nil)))
+    (cond
+      ((fx>= p1 end) (o-commit buf tstart 1000 subs is-wc 0 end end mi ms flags cnt wc xq mxq mnq mxst best allow-emp ref))
+      ((o-bad? (u8-vec-ref buf p1)) (o-fail ref -3 p1))
+      ((fx= (u8-vec-ref buf p1) 44)
+       (let ((p2 (o-skip buf (fx+ p1 1) end nil)))
+         (cond
+           ((fx>= p2 end)
+            (if allow-emp
+              (o-commit buf tstart 1000 subs is-wc 0 end end mi ms flags cnt wc xq mxq mnq mxst best allow-emp ref)
+              (o-fail ref -5 end)))
+           ((o-bad? (u8-vec-ref buf p2)) (o-fail ref -3 p2))
+           ((and (fx= (u8-vec-ref buf p2) 44) (not allow-emp)) (o-fail ref -5 p2))
+           (t (o-commit buf tstart 1000 subs is-wc 0 p2 end mi ms flags cnt wc xq mxq mnq mxst best allow-emp ref)))))
+      ((fx= (u8-vec-ref buf p1) 59)
+       (let ((pq (o-skip buf (fx+ p1 1) end nil)))
+         (cond
+           ((fx>= pq end) (o-fail ref -8 end))
+           ((o-bad? (u8-vec-ref buf pq)) (o-fail ref -3 pq))
+           ((not (or (fx= (u8-vec-ref buf pq) 113)
+                     (and (fx= (u8-vec-ref buf pq) 81) (not lower-q))))
+            (o-fail ref -8 pq))
+           ((fx>= (fx+ pq 1) end) (o-fail ref -8 end))
+           ((o-bad? (u8-vec-ref buf (fx+ pq 1))) (o-fail ref -3 (fx+ pq 1)))
+           ((not (fx= (u8-vec-ref buf (fx+ pq 1)) 61)) (o-fail ref -8 (fx+ pq 1)))
+           ((fx>= (fx+ pq 2) end) (o-fail ref -7 end))
+           ((o-bad? (u8-vec-ref buf (fx+ pq 2))) (o-fail ref -3 (fx+ pq 2)))
+           ((o-ows? (u8-vec-ref buf (fx+ pq 2))) (o-fail ref -8 (fx+ pq 2)))
+           (t (o-qval buf tstart (fx+ pq 2) subs is-wc end mi ms flags cnt wc xq mxq mnq mxst best
+                      allow-emp no-q0 ref)))))
+      (t (o-fail ref -4 p1)))))
+
+;; Independent oracle qvalue parser.
+(def- o-qval ((buf &u8-vec) (tstart i64) (p i64) (subs i64) (is-wc i64)
+              (end i64) (mi i64) (ms i64) (flags i64) (cnt i64) (wc i64) (xq i64)
+              (mxq i64) (mnq i64) (mxst i64) (best i64) (allow-emp bool) (no-q0 bool)
+              (ref !i64-vec)) -> !i64-vec
+  (let ((d0 (u8-vec-ref buf p)))
+    (cond
+      ((not (or (fx= d0 48) (fx= d0 49))) (o-fail ref -7 p))
+      (t
+       (let ((is1 (fx= d0 49))
+             (p1 (fx+ p 1)))
+         (cond
+           ((fx>= p1 end)
+            (if (and (not is1) no-q0) (o-fail ref -9 p)
+              (o-after-q buf tstart (if is1 1000 0) subs is-wc p1 end mi ms flags cnt wc xq mxq mnq mxst best allow-emp ref)))
+           ((o-bad? (u8-vec-ref buf p1)) (o-fail ref -3 p1))
+           ((or (o-ows? (u8-vec-ref buf p1)) (fx= (u8-vec-ref buf p1) 44) (fx= (u8-vec-ref buf p1) 59))
+            (if (and (not is1) no-q0) (o-fail ref -9 p)
+              (o-after-q buf tstart (if is1 1000 0) subs is-wc p1 end mi ms flags cnt wc xq mxq mnq mxst best allow-emp ref)))
+           ((not (fx= (u8-vec-ref buf p1) 46)) (o-fail ref -7 p1))
+           (t (o-qfrac buf tstart p (fx+ p1 1) is1 (if is1 1000 0) 100 0 subs is-wc end mi ms flags
+                       cnt wc xq mxq mnq mxst best allow-emp no-q0 ref))))))))
+
+;; Independent oracle fractional qvalue parser.
+(def- o-qfrac ((buf &u8-vec) (tstart i64) (qstart i64) (p i64) (is1 bool) (acc i64) (sc i64) (nd i64)
+               (subs i64) (is-wc i64) (end i64) (mi i64) (ms i64) (flags i64) (cnt i64) (wc i64)
+               (xq i64) (mxq i64) (mnq i64) (mxst i64) (best i64) (allow-emp bool) (no-q0 bool)
+               (ref !i64-vec)) -> !i64-vec
+  (if (or (fx>= p end) (o-ows? (u8-vec-ref buf p)) (fx= (u8-vec-ref buf p) 44) (fx= (u8-vec-ref buf p) 59))
+    (if (and (fx= acc 0) no-q0) (o-fail ref -9 qstart)
+      (o-after-q buf tstart acc subs is-wc p end mi ms flags cnt wc xq mxq mnq mxst best allow-emp ref))
+    (let ((b (u8-vec-ref buf p)))
+      (cond
+        ((o-bad? b) (o-fail ref -3 p))
+        ((not (o-digit? b)) (o-fail ref -7 p))
+        ((fx>= nd 3) (o-fail ref -7 p))
+        ((and is1 (not (fx= b 48))) (o-fail ref -7 p))
+        (t (o-qfrac buf tstart qstart (fx+ p 1) is1 (fx+ acc (fx* (fx- b 48) sc)) (fx/ sc 10)
+                    (fx+ nd 1) subs is-wc end mi ms flags cnt wc xq mxq mnq mxst best
+                    allow-emp no-q0 ref))))))
+
+;; Independent oracle post-weight delimiter check.
+(def- o-after-q ((buf &u8-vec) (tstart i64) (q i64) (subs i64) (is-wc i64) (p i64)
+                  (end i64) (mi i64) (ms i64) (flags i64) (cnt i64) (wc i64) (xq i64)
+                  (mxq i64) (mnq i64) (mxst i64) (best i64) (allow-emp bool)
+                  (ref !i64-vec)) -> !i64-vec
+  (let ((p1 (o-skip buf p end nil)))
+    (cond
+      ((fx>= p1 end) (o-commit buf tstart q subs is-wc 1 end end mi ms flags cnt wc xq mxq mnq mxst best allow-emp ref))
+      ((o-bad? (u8-vec-ref buf p1)) (o-fail ref -3 p1))
+      ((fx= (u8-vec-ref buf p1) 44)
+       (let ((p2 (o-skip buf (fx+ p1 1) end nil)))
+         (cond
+           ((fx>= p2 end)
+            (if allow-emp
+              (o-commit buf tstart q subs is-wc 1 end end mi ms flags cnt wc xq mxq mnq mxst best allow-emp ref)
+              (o-fail ref -5 end)))
+           ((o-bad? (u8-vec-ref buf p2)) (o-fail ref -3 p2))
+           ((and (fx= (u8-vec-ref buf p2) 44) (not allow-emp)) (o-fail ref -5 p2))
+           (t (o-commit buf tstart q subs is-wc 1 p2 end mi ms flags cnt wc xq mxq mnq mxst best allow-emp ref)))))
+      (t (o-fail ref -8 p1)))))
+
+;; Commit one parsed item in oracle and continue loop.
+(def- o-commit ((buf &u8-vec) (tstart i64) (q i64) (subs i64) (is-wc i64) (is-xq i64) (np i64)
+                (end i64) (mi i64) (ms i64) (flags i64) (cnt i64) (wc i64) (xq i64)
+                (mxq i64) (mnq i64) (mxst i64) (best i64) (allow-emp bool)
+                (ref !i64-vec)) -> !i64-vec
+  (o-loop buf np end mi ms flags (fx+ cnt 1)
+          (if (fx= is-wc 1) 1 wc)
+          (if (fx= is-xq 1) 1 xq)
+          (if (or (fx= cnt 0) (fx> q mxq)) q mxq)
+          (if (or (fx= cnt 0) (fx< q mnq)) q mnq)
+          (if (fx> subs mxst) subs mxst)
+          (if (or (fx= cnt 0) (fx> q mxq)) tstart best)
+          ref))
+
+;; Generate one byte from a rich alphabet covering valid syntax, weights, delimiters, and faults.
+(def- gen-byte ((k i64)) -> i64
+  (case k
+    (0 97) (1 101) (2 110) (3 102) (4 114) (5 65) (6 90) (7 122)
+    (8 45) (9 42) (10 44) (11 59) (12 113) (13 81) (14 61) (15 46)
+    (16 48) (17 49) (18 50) (19 53) (20 57) (21 32) (22 9) (23 0)
+    (24 13) (25 127) (26 128) (27 255) (28 95) (29 47) (30 43) (else 120)))
+
+;; Fill `buf[st..en)` with independent pseudo-random bytes covering syntax, weights, and faults.
+(def- gen-span ((buf !u8-vec) (i i64) (en i64) (seed i64)) -> !u8-vec
+  (if (fx>= i en)
+    buf
+    (let* ((s1 (rng-next seed))
+           (s2 (rng-next s1))
+           (mode (fxand (fxshr s1 16) 3))
+           (idx (fxand (fxshr s2 11) (if (fx= mode 0) 31 23))))
+      (gen-span (u8-vec-set buf i (gen-byte idx)) (fx+ i 1) en s2))))
+
+;; Emit structured ASCII segment covering tags, subtags, qvalue forms (d, d., d.d), and empty elements.
+(def- emit-struct-loop ((buf !u8-vec) (pos i64) (lim i64) (items-left i64) (seed i64)) -> !u8-vec
+  (if (or (fx<= items-left 0) (fx>= pos lim))
+    buf
+    (let* ((s1 (rng-next seed))
+           (rkind (fxand (fxshr s1 12) 7))
+           ((b0 !u8-vec) (if (and (fx= rkind 7) (fx< pos lim)) (u8-vec-set buf pos 44) buf))
+           (p0 (if (and (fx= rkind 7) (fx< pos lim)) (fx+ pos 1) pos))
+           ((b1 !u8-vec) (if (fx>= p0 lim) b0
+                           (u8-vec-set b0 p0 (if (fx= rkind 0) 42 (if (fx= (fxand (fxshr s1 8) 1) 0) 101 102)))))
+           (p1 (if (fx>= p0 lim) p0 (fx+ p0 1)))
+           (s1b (rng-next s1))
+           ((b2 !u8-vec) (if (and (not (fx= rkind 0)) (fx< p1 lim)) (u8-vec-set b1 p1 110) b1))
+           (p2 (if (and (not (fx= rkind 0)) (fx< p1 lim)) (fx+ p1 1) p1))
+           (do-sub (and (not (fx= rkind 0)) (fx>= rkind 4) (fx< (fx+ p2 3) lim)))
+           ((b3 !u8-vec) (if do-sub
+                           (u8-vec-set (u8-vec-set (u8-vec-set b2 p2 45) (fx+ p2 1) (if (fx= (fxand (fxshr s1b 9) 1) 0) 85 52))
+                                       (fx+ p2 2) (if (fx= (fxand (fxshr s1b 9) 1) 0) 83 49))
+                           b2))
+           (p3 (if do-sub (fx+ p2 3) p2))
+           (s2 (rng-next s1b))
+           (qmode (fxand (fxshr s2 13) 7))
+           (qch (if (fx= (fxand (fxshr s2 7) 1) 0) 113 81))
+           (d0 (if (fx= (fxand (fxshr s2 8) 1) 0) 48 49))
+           (s3 (rng-next s2))
+           (df (fx+ 48 (fxmod (fxshr s3 10) 10)))
+           ((b4 !u8-vec) (cond
+                           ((or (fx= qmode 0) (fx>= (fx+ p3 4) lim)) b3)
+                           ((fx<= qmode 2)
+                            (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b3 p3 59)
+                              (fx+ p3 1) qch) (fx+ p3 2) 61) (fx+ p3 3) d0))
+                           ((and (fx= qmode 3) (fx< (fx+ p3 5) lim))
+                            (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b3 p3 59)
+                              (fx+ p3 1) qch) (fx+ p3 2) 61) (fx+ p3 3) d0) (fx+ p3 4) 46))
+                           ((fx< (fx+ p3 6) lim)
+                            (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b3 p3 59)
+                              (fx+ p3 1) qch) (fx+ p3 2) 61) (fx+ p3 3) d0) (fx+ p3 4) 46) (fx+ p3 5) df))
+                           (t b3)))
+           (p4 (cond
+                 ((or (fx= qmode 0) (fx>= (fx+ p3 4) lim)) p3)
+                 ((fx<= qmode 2) (fx+ p3 4))
+                 ((and (fx= qmode 3) (fx< (fx+ p3 5) lim)) (fx+ p3 5))
+                 ((fx< (fx+ p3 6) lim) (fx+ p3 6))
+                 (t p3)))
+           (more (and (fx> items-left 1) (fx< (fx+ p4 2) lim)))
+           ((b5 !u8-vec) (if more (u8-vec-set (u8-vec-set b4 p4 44) (fx+ p4 1) 32) b4))
+           (p5 (if more (fx+ p4 2) p4)))
+      (emit-struct-loop b5 p5 lim (fx- items-left 1) s3))))
+
+;; Run 50,000 differential trials (half structured+mutated, half random bytes) with
+;; independent seed draws for text, bounds, limits, flags, and sentinel padding.
+(def- test-oracle-loop ((n i64) (seed i64) (buf !u8-vec) (m !i64-vec) (r !i64-vec)) -> i64
+  (if (fx<= n 0)
+    0
+    (let* ((s1 (rng-next seed))
+           (st (fxand (fxshr s1 16) 3))
+           (s2 (rng-next s1))
+           (slen (fxmod (fxshr s2 11) 24))
+           (en (fx+ st slen))
+           (s3 (rng-next s2))
+           (bad-arg? (fx= (fxand (fxshr s3 18) 63) 0))
+           (flags (if (and bad-arg? (fx= (fxand (fxshr s3 13) 3) 0))
+                    (if (fx= (fxand (fxshr s3 15) 1) 0) -1 16)
+                    (fxand (fxshr s3 13) 15)))
+           (s4 (rng-next s3))
+           (ml (cond
+                 ((and bad-arg? (fx= (fxand (fxshr s3 13) 3) 1)) -1)
+                 ((fx= (fxmod (fxshr s4 12) 10) 0) (fxmod (fxshr s4 16) 24))
+                 (t 64)))
+           (s5 (rng-next s4))
+           (mi (if (and bad-arg? (fx= (fxand (fxshr s3 13) 3) 2)) -1 (fxmod (fxshr s5 12) 6)))
+           (s6 (rng-next s5))
+           (ms (if (and bad-arg? (fx= (fxand (fxshr s3 13) 3) 3)) 0 (fx+ 1 (fxmod (fxshr s6 12) 4))))
+           (s7 (rng-next s6))
+           (pad (sentinel-byte (fxmod (fxshr s7 11) 9)))
+           (s-text (rng-next (fxxor s7 987654321)))
+           (buflen (u8-vec-len buf))
+           ((b1 !u8-vec) (fill-u8 buf 0 buflen pad))
+           (structured? (fx= (fxand n 1) 0))
+           ((b2 !u8-vec) (if structured?
+                           (emit-struct-loop b1 st en (fx+ 1 (fxmod (fxshr s-text 14) 3)) s-text)
+                           (gen-span b1 st en s-text)))
+           (s-mut (rng-next s-text))
+           (mut? (and structured? (fx> slen 0) (fx= (fxand (fxshr s-mut 12) 3) 0)))
+           (mpos (if mut? (fx+ st (fxmod (fxshr s-mut 15) slen)) 0))
+           (mval (gen-byte (fxand (fxshr s-mut 20) 31)))
+           ((b3 !u8-vec) (if mut? (u8-vec-set b2 mpos mval) b2))
+           (s8 (rng-next (fxxor s-mut slen)))
+           ((m1 !i64-vec) (al/alang-validate-into b3 st en ml mi ms flags m))
+           ((r1 !i64-vec) (oracle-parse b3 st en ml mi ms flags r)))
+      (if (and (fx= (i64-vec-ref m1 0) (i64-vec-ref r1 0))
+               (fx= (i64-vec-ref m1 1) (i64-vec-ref r1 1))
+               (fx= (i64-vec-ref m1 2) (i64-vec-ref r1 2))
+               (fx= (i64-vec-ref m1 3) (i64-vec-ref r1 3))
+               (fx= (i64-vec-ref m1 4) (i64-vec-ref r1 4))
+               (fx= (i64-vec-ref m1 5) (i64-vec-ref r1 5))
+               (fx= (i64-vec-ref m1 6) (i64-vec-ref r1 6))
+               (fx= (i64-vec-ref m1 7) (i64-vec-ref r1 7))
+               (fx= (i64-vec-ref m1 8) (i64-vec-ref r1 8))
+               (fx= (i64-vec-ref m1 9) (i64-vec-ref r1 9)))
+        (test-oracle-loop (fx- n 1) s8 b3 m1 r1)
+        (error (cat "ALANG_ORACLE_DIFF n=" (str n)
+                    " rc=" (str (i64-vec-ref m1 8)) "/" (str (i64-vec-ref r1 8))
+                    " off=" (str (i64-vec-ref m1 9)) "/" (str (i64-vec-ref r1 9))))))))
+
+;; ============================================================================
+;; 7. Zero-Allocation Steady-State Probe (ALL 8 zero-alloc fns, ok + refusal + wide)
+;; ============================================================================
+
+;; Loop exercising ALL 8 zero-alloc functions across valid, refusal, boundary, short-buffer,
+;; and non-fixnum foreign status-vector paths while reusing preallocated buffers.
+(def- gc-probe-loop ((n i64) (hdr &u8-vec) (bad &u8-vec) (comma &u8-vec) (star &u8-vec)
+                     (midbad &u8-vec) (ltag &u8-vec) (tag &u8-vec) (dst !u8-vec) (sdst !u8-vec)
+                     (meta !i64-vec) (item !i64-vec) (sm !i64-vec) (si !i64-vec)
+                     (mwide &i64-vec) (iwide &i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* ((hn (u8-vec-len hdr))
+           (tn (u8-vec-len tag))
+           (ln (u8-vec-len ltag))
+           ;; Validator: valid (flags=2, ;Q=, 3 decimals, 4 items, 3 subtags, start=2, >=32 B) + refusals + short.
+           ((m1 !i64-vec) (al/alang-validate-into hdr 2 hn 128 8 4 2 meta))
+           (r1 (al/alang-meta-rc m1))
+           ((m2 !i64-vec) (al/alang-validate-into hdr 0 hn 4 8 4 0 m1))
+           (r2 (al/alang-meta-rc m2))
+           ((m3 !i64-vec) (al/alang-validate-into hdr 0 999 128 8 4 0 m2))
+           (r3 (al/alang-meta-rc m3))
+           ((m4 !i64-vec) (al/alang-validate-into bad 0 2 128 8 4 0 m3))
+           (r4 (al/alang-meta-rc m4))
+           ((sm1 !i64-vec) (al/alang-validate-into hdr 2 hn 128 8 4 0 sm))
+           (rs (al/alang-meta-rc sm1))
+           ;; Iterator: item at pos=0 and pos>0, EOF, -5, -4, -1, short.
+           ((i1 !i64-vec) (al/alang-next-item-into hdr 2 hn 4 2 item))
+           (ir1 (al/alang-item-rc i1))
+           ((i2 !i64-vec) (al/alang-next-item-into hdr hn hn 4 0 i1))
+           (ir2 (al/alang-item-rc i2))
+           ((i3 !i64-vec) (al/alang-next-item-into comma 0 1 4 0 i2))
+           (ir3 (al/alang-item-rc i3))
+           ((i4 !i64-vec) (al/alang-next-item-into bad 0 2 4 0 i3))
+           (ir4 (al/alang-item-rc i4))
+           ((i5 !i64-vec) (al/alang-next-item-into bad 0 9 4 0 i4))
+           (ir5 (al/alang-item-rc i5))
+           ((si1 !i64-vec) (al/alang-next-item-into hdr 2 hn 4 0 si))
+           (irs (al/alang-item-rc si1))
+           ;; Foreign non-fixnum status vectors (INT64_MAX = 9223372036854775807).
+           (mw (al/alang-meta-rc mwide))
+           (iw (al/alang-item-rc iwide))
+           ;; Range validator: valid >=9, comma, wildcard '*', empty slice, bad start, mid-bad, bad bounds.
+           (rv1 (if (al/alang-range-valid? ltag 0 ln t) 1 0))
+           (rv2 (if (al/alang-range-valid? comma 0 1 t) 1 0))
+           (rv3 (if (al/alang-range-valid? bad 0 2 t) 1 0))
+           (rv4 (if (al/alang-range-valid? tag 3 1 t) 1 0))
+           (rv5 (if (al/alang-range-valid? star 0 1 nil) 1 0))
+           (rv6 (if (al/alang-range-valid? tag 2 2 t) 1 0))
+           (rv7 (if (al/alang-range-valid? midbad 0 3 t) 1 0))
+           ;; Wire size functions: 1000, 125, -1, bad tag, bad q.
+           (q1 (al/alang-q-wire-size 1000))
+           (q2 (al/alang-q-wire-size 125))
+           (q3 (al/alang-q-wire-size -1))
+           (sz1 (al/alang-item-wire-size ltag 0 ln 125))
+           (sz2 (al/alang-item-wire-size bad 0 2 500))
+           (sz3 (al/alang-item-wire-size tag 0 tn -1))
+           ;; Emitter: valid wp=0/wp>0/q=1000/q=125/long tag + mid-bad (room ok) + no room + bad wp + bad q.
+           ((d1 !u8-vec) (al/alang-emit-item-into ltag 0 ln 125 dst 3))
+           ((d2 !u8-vec) (al/alang-emit-item-into tag 0 tn 1000 d1 0))
+           ((d3 !u8-vec) (al/alang-emit-item-into midbad 0 3 500 d2 0))
+           ((sd1 !u8-vec) (al/alang-emit-item-into tag 0 tn 750 sdst 0))
+           ((sd2 !u8-vec) (al/alang-emit-item-into tag 0 tn 750 sd1 4))
+           ((sd3 !u8-vec) (al/alang-emit-item-into tag 0 tn -1 sd2 0))
+           ((sd4 !u8-vec) (al/alang-emit-item-into tag 0 tn 750 sd3 -1))
+           ((sd5 !u8-vec) (al/alang-emit-item-into tag 0 tn 750 sd4 5))
+           (sum (fx+ (fx+ (fx+ r1 r2) (fx+ r3 r4))
+                     (fx+ (fx+ rs mw) (fx+ iw (fx+ ir1 ir2)))))
+           (db (u8-vec-ref d3 0))
+           (sb (u8-vec-ref sd5 0)))
+      (gc-probe-loop (fx- n 1) hdr bad comma star midbad ltag tag d3 sd5 m4 i5 sm1 si1 mwide iwide
+                     (fx+ acc (fx+ sum (fx+ (fx+ (fx+ ir3 ir4) (fx+ ir5 irs))
+                                            (fx+ (fx+ (fx+ rv1 rv2) (fx+ rv3 rv4))
+                                                 (fx+ (fx+ (fx+ rv5 rv6) rv7)
+                                                      (fx+ (fx+ (fx+ q1 q2) (fx+ q3 sz1))
+                                                           (fx+ (fx+ sz2 sz3) (fx+ db sb))))))))))))
+
+;; Run `n` zero-alloc iterations reusing preallocated buffers; used by run_pkg_test to verify 0 B ALLOC_BYTES delta.
+(def- run-gc-probe ((n i64)) -> str
+  (let* ((hdr (str->u8 "  fr-CH, a-b-c;Q=0.125, d;q=0.5, e;q=1.000  "))
+         (bad (str->u8 "??"))
+         (comma (str->u8 ","))
+         (star (str->u8 "*"))
+         (midbad (str->u8 "a?a"))
+         (ltag (str->u8 "abcdefgh-12345678"))
+         (tag (str->u8 "en-US"))
+         ((dst !u8-vec) (u8-vec-make 40 0))
+         ((sdst !u8-vec) (u8-vec-make 4 0))
+         ((meta !i64-vec) (al/alang-meta-new))
+         ((item !i64-vec) (al/alang-item-new))
+         ((sm !i64-vec) (i64-vec-make 9 0))
+         ((si !i64-vec) (i64-vec-make 4 0))
+         ((mwide !i64-vec) (i64-vec-set (al/alang-meta-new) 8 9223372036854775807))
+         ((iwide !i64-vec) (i64-vec-set (al/alang-item-new) 4 9223372036854775807))
+         (res (gc-probe-loop n hdr bad comma star midbad ltag tag dst sdst meta item sm si mwide iwide 0)))
+    (if (fx= res (fx* n 112)) "ALANG_ALLOC_OK" (error (cat "ALANG_ALLOC_BAD got=" (str res))))))
+
+;; Zero-round baseline after warm-up.
+(def gc-probe-0 () -> str (run-gc-probe 0))
+
+;; 10,000-round steady-state probe asserting exact 0 B allocation delta vs `gc-probe-0`.
+(def gc-probe-10000 () -> str (run-gc-probe 10000))
+
+;; ============================================================================
+;; 8. O(1) Early-Refusal Probes (1 MiB inputs, S-a..S-h, M3, scan-on)
+;; ============================================================================
+
+;; Fill `buf[0..n)` with alternating `"a,"` pattern (`a,a,a,...`).
+(def- fill-alt-ac ((buf !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    buf
+    (fill-alt-ac (u8-vec-set buf i (if (fx= (fxand i 1) 0) 97 44)) (fx+ i 1) n)))
+
+;; Run `k` calls of one O(1) refusal scenario on a 1 MiB buffer (mode 0..9).
+(def- early-loop ((k i64) (mode i64) (buf &u8-vec) (n i64) (dst !u8-vec)
+                  (meta !i64-vec) (item !i64-vec) (acc i64)) -> i64
+  (cond
+    ((fx<= k 0) acc)
+    ((fx= mode 0)
+     (let* (((m1 !i64-vec) (al/alang-validate-into buf 0 n 0 8 4 0 meta))
+            (rc (al/alang-meta-rc m1)))
+       (early-loop (fx- k 1) mode buf n dst m1 item (fx+ acc rc))))
+    ((fx= mode 1)
+     (let* (((m1 !i64-vec) (al/alang-validate-into buf 0 n n 8 4 0 meta))
+            (rc (al/alang-meta-rc m1)))
+       (early-loop (fx- k 1) mode buf n dst m1 item (fx+ acc rc))))
+    ((fx= mode 2)
+     (let* (((m1 !i64-vec) (al/alang-validate-into buf 0 n n 0 4 0 meta))
+            (rc (al/alang-meta-rc m1)))
+       (early-loop (fx- k 1) mode buf n dst m1 item (fx+ acc rc))))
+    ((fx= mode 3)
+     (let* (((m1 !i64-vec) (al/alang-validate-into buf 0 n n 8 4 0 meta))
+            (rc (al/alang-meta-rc m1)))
+       (early-loop (fx- k 1) mode buf n dst m1 item (fx+ acc rc))))
+    ((fx= mode 4)
+     (let* (((i1 !i64-vec) (al/alang-next-item-into buf 0 n 4 0 item))
+            (rc (al/alang-item-rc i1)))
+       (early-loop (fx- k 1) mode buf n dst meta i1 (fx+ acc rc))))
+    ((fx= mode 5)
+     (let* (((i1 !i64-vec) (al/alang-next-item-into buf 0 n 4 0 item))
+            (rc (al/alang-item-rc i1)))
+       (early-loop (fx- k 1) mode buf n dst meta i1 (fx+ acc rc))))
+    ((fx= mode 6)
+     (let* (((d1 !u8-vec) (al/alang-emit-item-into buf 0 n 0 dst 0))
+            (b0 (u8-vec-ref d1 0)))
+       (early-loop (fx- k 1) mode buf n d1 meta item (fx+ acc b0))))
+    ((fx= mode 7)
+     (let* (((d1 !u8-vec) (al/alang-emit-item-into buf 0 n 0 dst -1))
+            (b0 (u8-vec-ref d1 0)))
+       (early-loop (fx- k 1) mode buf n d1 meta item (fx+ acc b0))))
+    ((fx= mode 8)
+     (let* (((m1 !i64-vec) (al/alang-validate-into buf 0 n n 200 4 0 meta))
+            (rc (al/alang-meta-rc m1)))
+       (early-loop (fx- k 1) mode buf n dst m1 item (fx+ acc rc))))
+    (t
+     (let* (((m1 !i64-vec) (al/alang-validate-into buf 0 n n 8 4 0 meta))
+            (rc (al/alang-meta-rc m1)))
+       (early-loop (fx- k 1) mode buf n dst m1 item (fx+ acc rc))))))
+
+;; Fill `buf[0..n)` with alternating `"a-"` pattern (`a-a-a-...`) for M3 room-before-scan check.
+(def- fill-alt-ad ((buf !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    buf
+    (fill-alt-ad (u8-vec-set buf i (if (fx= (fxand i 1) 0) 97 45)) (fx+ i 1) n)))
+
+;; Run all 10 O(1) early-refusal probes `k` times each on 1 MiB buffers.
+(def- run-early-all ((k i64)) -> str
+  (let* ((n 1048577)
+         (b-a (u8-vec-make n 97))
+         (b-tag (fill-alt-ad (u8-vec-make n 0) 0 n))
+         (b-q (u8-vec-set (u8-vec-make n 32) 0 63))
+         (b-c (u8-vec-set (u8-vec-make n 97) 0 44))
+         (b-ac (fill-alt-ac (u8-vec-make n 0) 0 n))
+         (b-ac-stop (u8-vec-set (fill-alt-ac (u8-vec-make n 32) 0 200) 200 63))
+         (r0 (early-loop k 0 b-a n (u8-vec-make 1 7) (al/alang-meta-new) (al/alang-item-new) 0))
+         (r1 (early-loop k 1 b-q n (u8-vec-make 1 7) (al/alang-meta-new) (al/alang-item-new) 0))
+         (r2 (early-loop k 2 b-ac n (u8-vec-make 1 7) (al/alang-meta-new) (al/alang-item-new) 0))
+         (r3 (early-loop k 3 b-c n (u8-vec-make 1 7) (al/alang-meta-new) (al/alang-item-new) 0))
+         (r4 (early-loop k 4 b-c n (u8-vec-make 1 7) (al/alang-meta-new) (al/alang-item-new) 0))
+         (r5 (early-loop k 5 b-ac n (u8-vec-make 1 7) (al/alang-meta-new) (al/alang-item-new) 0))
+         (r6 (early-loop k 6 b-tag n (u8-vec-make 1 7) (al/alang-meta-new) (al/alang-item-new) 0))
+         (r7 (early-loop k 7 b-tag n (u8-vec-make 1 7) (al/alang-meta-new) (al/alang-item-new) 0))
+         (r8 (early-loop k 8 b-ac-stop n (u8-vec-make 1 7) (al/alang-meta-new) (al/alang-item-new) 0))
+         (r9 (early-loop k 9 b-a n (u8-vec-make 1 7) (al/alang-meta-new) (al/alang-item-new) 0)))
+    (if (and (fx= r0 (fx* k -2)) (fx= r1 (fx* k -4)) (fx= r2 (fx* k -11))
+             (fx= r3 (fx* k -5)) (fx= r4 (fx* k -5)) (fx= r5 (fx* k 1))
+             (fx= r6 (fx* k 7)) (fx= r7 (fx* k 7)) (fx= r8 (fx* k -4))
+             (fx= r9 (fx* k -4)))
+      "ALANG_EARLY_OK"
+      (error "ALANG_EARLY_BAD"))))
+
+;; Zero-round baseline for O(1) early-refusal timing check.
+(def early-probe-0 () -> str (run-early-all 0))
+
+;; Early-refusal entry point called by run_pkg_test timing check (64 rounds x 10 probes).
+(def early-probe-64 () -> str (run-early-all 64))
+
+;; Run complete `accept_lang_checked` conformance, sentinel, emitter, and 50k oracle suite.
+(def main () -> str
+  (progn
+    (test-valid)
+    (test-meta-and-item-buffers)
+    (test-all-errors)
+    (test-streaming)
+    (test-emitters)
+    (test-oracle-loop 50000 1337 (u8-vec-make 40 44) (al/alang-meta-new) (i64-vec-make 10 -1))
+    (run-gc-probe 100)
+    (run-early-all 1))
+  "ACCEPT_LANG_CHECKED_OK ALL_TESTS_PASSED")
