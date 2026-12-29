@@ -244,7 +244,7 @@
 (def- leaf-faults () -> (list (tuple str i64 str str))
   (list
     (vec "treat a quarantined batch as a regular one" 1 "(if (!= (bit-and flags 2) 0)" "(if (!= (bit-and flags 0) 0)")
-    (vec "report a new mismatch as repeated" 1 "(= (load-u64 app 2136) (load-u64 hdr 4))" "(!= (load-u64 app 2136) (load-u64 hdr 4))")
+    (vec "report a new mismatch as repeated" 1 "(= (load-u64 app 2136) epochs)" "(!= (load-u64 app 2136) epochs)")
     (vec "pair a resize across timestamps" 1 "(!= (load-u32 events 12) (load-u32 events 76))" "(!= (load-u32 events 12) (load-u32 events 12))")
     (vec "miss a lifecycle event in a batch" 1 "(bit-and seen 540672)" "(bit-and seen 16384)")
     (vec "match only part of a completion ID" 2 "0xffffffff000000ff) want)" "0xffffff00000000ff) want)")
