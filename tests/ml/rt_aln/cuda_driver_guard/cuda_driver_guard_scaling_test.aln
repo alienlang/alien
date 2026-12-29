@@ -1,0 +1,131 @@
+;;; tests/ml/rt_aln/cuda_driver_guard/cuda_driver_guard_scaling_test.aln -- Timed CUDA guard ledger checks.
+;;;
+;;; The safety test exercises the same ledger but also spawns actors for epoch
+;;; isolation, including its 16,000-buffer lifecycle. This separate harness times
+;;; note, request, confirmed graph destroy, and the batch drain-and-free without
+;;; mock log allocations. Run from the repository root with:
+;;; build/alien-run --lib-dir ext/ml/rt_aln/cuda --lib-dir lib
+;;;   tests/ml/rt_aln/cuda_driver_guard/cuda_driver_guard_scaling_test.aln
+;;; Or compile with -O1, -O2, or -Os and --out-elf, then execute the binary.
+
+(import cuda_driver_guard :as g)
+
+;; A successful driver without a log, so the benchmark measures the ledger itself.
+(struct Driver (unused i64))
+(impl (g/GuardDriver Driver)
+  (def guard-drv-streams! ((x Driver)) -> (pair Driver g/GuardStreams)
+    (cons x (g/make-GuardStreams nil 0 nil nil nil nil)))
+  (def guard-drv-capture-status! ((x Driver) (h int)) -> (pair Driver (pair i64 i64))
+    (cons x (cons 0 0)))
+  (def guard-drv-stream-sync! ((x Driver) (h int)) -> (pair Driver i64) (cons x 0))
+  (def guard-drv-mem-free! ((x Driver) (h int)) -> (pair Driver i64) (cons x 0))
+  (def guard-drv-module-unload! ((x Driver) (h int)) -> (pair Driver i64) (cons x 0))
+  (def guard-drv-launch! ((x Driver) (k g/GuardLaunch)) -> (pair Driver i64) (cons x 0))
+  (def guard-drv-graph-launch! ((x Driver) (h int)) -> (pair Driver i64) (cons x 0))
+  (def guard-drv-capture-end! ((x Driver) (h int)) -> (pair Driver i64) (cons x 0))
+  (def guard-drv-graph-destroy! ((x Driver) (h int)) -> (pair Driver i64) (cons x 0)))
+
+;; Nanoseconds spent in the four phases of one completed lifecycle.
+(struct Timing (note i64) (request i64) (destroy i64) (batch i64))
+;; Total nanoseconds in a lifecycle.
+(def- elapsed ((t0 Timing)) -> i64
+  (fx+ (fx+ (Timing-note t0) (Timing-request t0)) (fx+ (Timing-destroy t0) (Timing-batch t0))))
+;; Realistic allocation addresses, 2 MiB apart.
+(def- ptrs ((n i64) (acc (list int))) -> (list int)
+  (if (fx= n 0) acc (ptrs (fx- n 1) (cons (+ 140000000000000 (* n 2097152)) acc))))
+;; Unwraps a ledger result, failing rather than timing an incomplete lifecycle.
+(def- must ((l (? g/CaptureLedger))) -> g/CaptureLedger
+  (if l l (error "cuda_driver_guard_scaling: refused ledger operation")))
+;; The live allocation id at ptr, or zero when untracked.
+(def- id-of ((l g/CaptureLedger) (ptr int)) -> int
+  (let ((e (map-get (g/CaptureLedger-entries l) ptr)))
+    (if e (g/LedgerEntry-id e) 0)))
+;; Pins every allocation.
+(def- note ((l g/CaptureLedger) (ps (list int))) -> g/CaptureLedger
+  (if (null ps) l (note (must (g/ledger-note-use l (car ps) 64 'buffer)) (cdr ps))))
+;; Requests each pinned allocation once.
+(def- request ((l g/CaptureLedger) (ps (list int))) -> g/CaptureLedger
+  (if (null ps)
+    l
+    (let ((d (g/ledger-request-free l (g/guard-session-new) (car ps) 64 'buffer (id-of l (car ps)))))
+      (if (and (null (g/LedgerDecision-err d)) (eq (g/LedgerDecision-action d) 'deferred))
+        (request (g/LedgerDecision-ledger d) (cdr ps))
+        (error "cuda_driver_guard_scaling: pinned allocation did not defer")))))
+;; The addresses in a list of released entries, in order.
+(def- entry-ptrs ((es (list g/LedgerEntry)) (acc (list int))) -> (list int)
+  (if (null es) (reverse acc) (entry-ptrs (cdr es) (cons (g/LedgerEntry-ptr (car es)) acc))))
+;; The exact alloc ids in a list of released entries, in order.
+(def- entry-ids ((es (list g/LedgerEntry)) (acc (list int))) -> (list int)
+  (if (null es) (reverse acc) (entry-ids (cdr es) (cons (g/LedgerEntry-id (car es)) acc))))
+;; Times exactly one successful pin/request/destroy/batch lifecycle. The last
+;; phase is the batch drain-and-free itself, so a quadratic batch shows up here.
+(def- round ((ps (list int))) -> Timing (!io !ffi)
+  (let* ((t0 (sys-time-ns))
+         (l (must (g/ledger-end-capture (note (must (g/ledger-begin-capture (g/ledger-new) 1)) ps) 1)))
+         (t1 (sys-time-ns)) (a (request l ps)) (t2 (sys-time-ns))
+         (r (g/guard-destroy-graph! (g/guard-session-new) a (make-Driver 0) 1))
+         (t3 (sys-time-ns))
+         (f (g/guard-drain-and-free-all! (g/guard-session-new)
+              (g/GuardOutcome-ledger (car r)) (make-Driver 0)
+              (entry-ptrs (cdr r) nil) (entry-ids (cdr r) nil)))
+         (end (g/GuardOutcome-ledger f)) (t4 (sys-time-ns)))
+    (if (and (null (g/GuardOutcome-err (car r))) (null (g/GuardOutcome-err f))
+             (fx= (len (cdr r)) (len ps))
+             (fx= (len (g/CaptureLedger-entries end)) 0)
+             (fx= (len (g/CaptureLedger-graphs end)) 0)
+             (= (g/CaptureLedger-capturing end) 0)
+             (not (g/CaptureLedger-aborting end))
+             (fx= (g/ledger-range-height end) 0))
+      (make-Timing (fx- t1 t0) (fx- t2 t1) (fx- t3 t2) (fx- t4 t3))
+      (error "cuda_driver_guard_scaling: incomplete lifecycle"))))
+;; The fastest complete round, retaining its individual phase measurements.
+(def- best ((ps (list int)) (tries i64) (old (? Timing))) -> Timing (!io !ffi)
+  (let* ((now (round ps))
+         (winner (if (and old (fx< (elapsed old) (elapsed now))) old now)))
+    (if (fx<= tries 1) winner (best ps (fx- tries 1) winner))))
+;; Reports one measurement in microseconds.
+(def- report ((n i64) (t0 Timing)) -> i64 !io
+  (progn
+    (print (cat "cuda_driver_guard scaling: n=" (str n)
+             " note=" (str (fx/ (Timing-note t0) 1000)) "us"
+             " request=" (str (fx/ (Timing-request t0) 1000)) "us"
+             " destroy=" (str (fx/ (Timing-destroy t0) 1000)) "us"
+             " batch=" (str (fx/ (Timing-batch t0) 1000)) "us"
+             " total=" (str (fx/ (elapsed t0) 1000)) "us"))
+    0))
+;; Adversarial addresses, each a multiple of 2^32 + 40503. The old mixer
+;; collapsed every multiple to one shared priority, so the treap degenerated
+;; into a sorted list and each later insert walked it. The SplitMix64 mixer
+;; above must keep these balanced.
+(def- adv-ptrs ((n i64) (acc (list int))) -> (list int)
+  (if (fx= n 0) acc (adv-ptrs (fx- n 1) (cons (* n 4295007799) acc))))
+;; Builds a ledger over the adversarial addresses and proves it stays balanced.
+(def- check-adv ((ps (list int))) -> i64 (!io !ffi)
+  (let* ((l (note (must (g/ledger-begin-capture (g/ledger-new) 1)) ps))
+         (ended (must (g/ledger-end-capture l 1)))
+         (h (g/ledger-range-height ended))
+         (d (g/ledger-request-free ended (g/guard-session-new) (car ps) 64 'buffer (id-of ended (car ps)))))
+    (if (and (fx= (len (g/CaptureLedger-entries ended)) (len ps))
+             (fx> h 0) (fx< h 200)
+             (null (g/LedgerDecision-err d))
+             (eq (g/LedgerDecision-action d) 'deferred))
+      (progn
+        (print (cat "cuda_driver_guard scaling: adversarial n=" (str (len ps))
+                    " height=" (str h)))
+        0)
+      (error "cuda_driver_guard_scaling: adversarial treap is not balanced"))))
+;; Linear work costs 16 times as much at 32,000 as at 2,000; a list scan costs 256.
+;; The limit of 64 leaves room for caches, collections, and a busy unpinned host.
+(def- run () -> i64 (!io !ffi)
+  (let* ((small (best (ptrs 2000 nil) 7 nil)) (mid (best (ptrs 16000 nil) 5 nil))
+         (large (best (ptrs 32000 nil) 5 nil)))
+    (progn
+      (report 2000 small) (report 16000 mid) (report 32000 large)
+      (check-adv (adv-ptrs 8000 nil))
+      (if (and (fx> (elapsed small) 0) (fx< (elapsed large) (fx* 64 (elapsed small))))
+        nil
+        (error "cuda_driver_guard_scaling: ledger cost must stay linear"))
+      (print "CUDA_DRIVER_GUARD_SCALING_PASS")
+      0)))
+;; The executable entry point.
+(def xa-cli-main () -> i64 (!io !ffi) (run))
