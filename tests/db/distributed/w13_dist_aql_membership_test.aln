@@ -10,7 +10,7 @@
 ;;; fresh 4th replica, ADD_REPLICA, snapshot-stream rejoin past the WAL retention window, SIGKILL the leader, promote
 ;;; within the new membership, then 100% acknowledged-write durability with zero duplicates and strict epoch fencing.
 ;;; Every shard is a separate OS process of this binary under one mktemp -d root; the root and every process are
-;;; removed on exit (graceful shutdown, then pkill -9 as a safety net) and lingering processes are counted by pgrep.
+;;; removed on exit (graceful shutdown, then pkill -9 as a safety net) and lingering processes are counted from /proc.
 (import result :as res)
 (import acr_net :as net)
 (import acr_tls :as tls)
