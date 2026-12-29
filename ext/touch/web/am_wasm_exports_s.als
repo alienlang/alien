@@ -6,50 +6,53 @@
   (if (ptr-null? a) (return 0))
   (let ((turn i64 (bit-and (ptr-load-u64 a 24404) 3)))
     (if (!= turn 0) (return (+ turn 2)))
-    (let ((code i64 (bit-and (ptr-load-u64 a 24133) 1)))
-      (return (+ 1 (bit-and 1 (ptr-load-u64 a (+ 24103 (* code 15)))))))))
-
-;; Evaluate the operation's arguments after the turn and effects checks have passed.
-;; x and y are zero-extended u32 values except for the full-width token in operations 1..3.
-;; b holds the bytecode, event and measure buffer capacities at 3, 4 and 5.
-(def- bad-args ((a (ptr u64)) (b (ptr u32)) (op i64) (x i64) (y i64)) -> i64
-  (let ((events i64 (ptr-load-u32 b 4)))
-    ;; Measures, commit and abort name the pending token. An abort reason is 1 or 2.
-    (if (u<= (- op 1) 2)
-      (return (if (or (!= x (ptr-load-u64 a 24406))
-                      (and (= op 1) (u> y (ptr-load-u32 b 5)))
-                      (and (= op 3) (u> (- y 1) 1))) 1 0)))
-    ;; Recovery needs a tree, and readiness has no arguments.
-    (if (= op 4) (return (if (= (bit-and (ptr-load-u64 a 24135) 255) 0) 1 0)))
-    (if (= op 5) (return 0))
-    ;; A step and both stream feeds, of which only the second refuses an empty span.
-    (if (or (= op 0) (>= op 10)) (return (if (or (u> x events) (and (= op 11) (= x 0))) 1 0)))
-    ;; A delta, then load, reload with a viewport event, and replay.
-    (if (= op 8) (return (if (or (= x 0) (= y 0) (u> (+ x y) events)) 1 0)))
-    (return (if (or (u> x (ptr-load-u32 b 3)) (and (= op 7) (u> y events)) (and (= op 9) (= y 0))) 1 0))))
+    (let ((code i64 (ptr-load-u64 a 24103)))
+      (if (!= (bit-and (ptr-load-u64 a 24133) 1) 0) (set! code (ptr-load-u64 a 24118)))
+      (return (+ 1 (bit-and 1 code))))))
 
 ;; Reject in state/effects/argument order, preserving every byte of the old output on rejection.
 ;; Operations are in the order of AmWasmOp. Five bits each, from operation 0 up, hold the allowed
 ;; states in bits 1..4 (no code, ready, measure, patch) and in bit 0 whether in-flight effects
 ;; block the call, so 0x05 means ready only and blocked by effects.
+;; The mask stops the invalid turn state 3, which reads as state 5, from using the next operation's bits.
+;; x and y are zero-extended u32 values except for the full-width token in operations 1..3.
+;; b holds the bytecode, event and measure buffer capacities at 3, 4 and 5.
+;; Every rejection with -1 falls through to the last line.
 (def am_wasm_s_admit ((a (ptr u64)) (o (ptr i64 mut)) (b (ptr u32)) (op i64) (x i64) (y i64)) -> i64
-  (if (ptr-null? a) (return -1))
-  (let ((need i64 (bit-and (shr 0xf78a428885c4105 (* op 5)) 31)) (st i64 (call-leaf am_wasm_s_state a)))
-    (if (= (bit-and need (shl 1 st)) 0)
-      (return (cond ((or (= st 1) (u<= (- op 1) 2) (>= op 10)) -1)
-                    ((= op 6) -21)
-                    (else -16))))
-    (if (!= (bit-and (bit-and need 1) (shr (ptr-load-u64 a 24135) 16)) 0) (return -17))
-    (if (!= (call-leaf bad-args a b op x y) 0) (return -1))
-    (ptr-put-i64! o 0 0) (ptr-put-i64! o 1 0) (ptr-put-i64! o 2 0) (ptr-put-i64! o 3 0)
-    (return 0)))
+  (if (not (ptr-null? a))
+    (let ((st i64 (call-leaf am_wasm_s_state a)) (need i64 (bit-and (shr 0xf78a428885c4105 (* op 5)) 31)))
+      (if (= (bit-and need (shl 1 st)) 0)
+        (if (and (!= st 1) (u> (- op 1) 2) (< op 10)) (return (if (= op 6) -21 -16)))
+        (progn
+          (if (!= (bit-and (bit-and need (shr (ptr-load-u64 a 24135) 16)) 1) 0) (return -17))
+          (let ((events i64 (ptr-load-u32 b 4)))
+            (if (cond
+                  ;; Measures, commit and abort name the pending token. An abort reason is 1 or 2.
+                  ((u<= (- op 1) 2)
+                    (not (or (!= x (ptr-load-u64 a 24406))
+                             (and (= op 1) (u> y (ptr-load-u32 b 5)))
+                             (and (= op 3) (u> (- y 1) 1)))))
+                  ;; Recovery needs a tree, and readiness has no arguments.
+                  ((= op 4) (!= (bit-and (ptr-load-u64 a 24135) 255) 0))
+                  ((= op 5) (= 0 0))
+                  ;; A step and both stream feeds, of which only the second refuses an empty span.
+                  ((or (= op 0) (>= op 10)) (not (or (u> x events) (and (= op 11) (= x 0)))))
+                  ;; A delta, then load, reload with a viewport event, and replay.
+                  ((= op 8) (not (or (= x 0) (= y 0) (u> (+ x y) events))))
+                  (else (not (or (u> x (ptr-load-u32 b 3)) (and (= op 7) (u> y events)) (and (= op 9) (= y 0))))))
+              (progn
+                (ptr-put-i64! o 0 0) (ptr-put-i64! o 1 0) (ptr-put-i64! o 2 0) (ptr-put-i64! o 3 0)
+                (return 0))))))))
+  (return -1))
 
 ;; Return a tier's page count after busy/profile/tier validation. Packed page counts for the
 ;; widget, compact, and feed tiers are [23, 59, 116] (dev), [22, 57, 110] (release), [22, 46, 94] (AOT).
 (def am_wasm_s_tier ((a (ptr u32)) (profile i64) (tier i64) (mode i64)) -> i64
   (if (not (ptr-null? a)) (return -21))
   (if (or (u> profile 2) (u> tier 2)) (return -1))
-  (let ((pages i64 (cond ((= mode 0) 7617303) ((= mode 1) 7223574) (else 6172182))))
+  (let ((pages i64 6172182))
+    (if (= mode 1) (set! pages 7223574))
+    (if (= mode 0) (set! pages 7617303))
     (return (bit-and (shr pages (shl tier 3)) 255))))
 
 ;; Set the first pending-token epoch above the 32-bit boundary, and fold the host's random number into the seed of the text
@@ -62,22 +65,23 @@
 ;; Read a live buffer's address or capacity. Uninitialized instances expose neither.
 (def am_wasm_s_buffer ((a (ptr u32)) (b (ptr u32)) (k i64) (cap i64)) -> i64
   (if (or (ptr-null? a) (u>= k 3)) (return 0))
-  (return (ptr-load-u32 b (+ k (* cap 3)))))
+  (return (ptr-load-u32 b (+ k (+ cap (shl cap 1))))))
 
-;; Pack an envelope's pointer/length and reorder its metadata for the browser.
-(def- publish-pending ((o (ptr i64 mut)) (rc i64) (e (ptr i64))) -> i64
-  (let ((m i64 (ptr-load-i64 e 1)))
-    (ptr-put-i64! o 0 (bit-or rc (shl (- 3 rc) 32)))
-    (ptr-put-i64! o 1 (ptr-load-i64 e 0))
-    (ptr-put-i64! o 2 (ptr-load-i64 e 2))
-    (ptr-put-i64! o 3 (if (= rc 2) (bit-or (shl m 32) (shr m 32)) (bit-and m 281474976710655))))
-  (return rc))
+;; Type the address of an envelope. The second word is unused.
+(def- as-words ((addr i64)) -> (values (ptr i64) i64) (return (values addr 0)))
 
-;; Publish the pending envelope, if any, then write the 32-bit status.
+;; Write the 32-bit status. For a pending turn, also pack its envelope's pointer/length and reorder the metadata for
+;; the browser. Choosing the envelope by address first leaves one copy of the publishing code. The metadata is read
+;; before the first store, so a null envelope traps with the output untouched.
 (def am_wasm_s_pending ((o (ptr i64 mut)) (rc i64) (patch (ptr i64)) (measure (ptr i64))) -> i64
-  (if (= rc 2) (return (call-leaf publish-pending o rc patch)))
-  (if (> rc 0) (return (call-leaf publish-pending o rc measure)))
-  (ptr-put-i64! o 0 (bit-and rc 4294967295))
+  (if (> rc 0)
+    (let-mv ((e (ptr i64)) (_z i64)) (call-leaf as-words (if (= rc 2) (ptr-addr patch) (ptr-addr measure)))
+      (let ((m i64 (ptr-load-i64 e 1)))
+        (ptr-put-i64! o 0 (bit-or rc (shl (- 3 rc) 32)))
+        (ptr-put-i64! o 1 (ptr-load-i64 e 0))
+        (ptr-put-i64! o 2 (ptr-load-i64 e 2))
+        (ptr-put-i64! o 3 (if (= rc 2) (bit-or (shl m 32) (shr m 32)) (bit-and m 281474976710655)))))
+    (ptr-put-i64! o 0 (bit-and rc 4294967295)))
   (return rc))
 
 ;; Publish successful spans and metadata. An empty effects read publishes no span or epoch.
@@ -109,15 +113,17 @@
 
 ;; Reject out-of-range spring properties and formats before narrowing them to u8.
 (def am_wasm_s_spring_valid ((pk i64) (fmt i64)) -> i64
-  (return (if (and (u<= pk 255) (u<= fmt 1)) 1 0)))
+  (return (if (= (bit-or (shr pk 8) (shr fmt 1)) 0) 1 0)))
 
 ;; The handle's low half is the slot and the high half is its generation. Invalid handles encode as zero.
 (def am_wasm_s_handle ((slot i64) (gen i64)) -> i64
-  (return (if (and (u< slot 64) (!= gen 0)) (bit-or slot (shl gen 16)) 0)))
+  (if (or (u>= slot 64) (= gen 0)) (return 0))
+  (return (bit-or slot (shl gen 16))))
 
 ;; Check the list count before reserving memory.
 (def am_wasm_s_varlist_valid ((a (ptr u32)) (count i64)) -> i64
-  (return (if (and (not (ptr-null? a)) (!= count 0) (u<= count 4096)) 1 0)))
+  (if (or (ptr-null? a) (= count 0)) (return 0))
+  (return (if (u<= count 4096) 1 0)))
 
 ;; Widen the packed row range to the first two words of the JS result.
 (def am_wasm_s_window ((q (ptr i64 mut)) (rc i64)) -> i64
@@ -128,7 +134,8 @@
 
 ;; Return the clearable byte count for a list allocation that has not been overtaken by a larger tier.
 (def am_wasm_s_varlist_clear ((at i64) (end i64)) -> i64
-  (return (if (and (!= at 0) (u>= at end)) 49160 0)))
+  (if (= at 0) (return 0))
+  (return (if (u>= at end) 49160 0)))
 
 ;; Select a stage action for a recording tape and replace the pending event.
 ;; Return -1 to stop recording, 0 to skip the copy, or n to copy into pending.
@@ -138,8 +145,9 @@
   (ptr-put-u32! words 49290 0)
   (if (and (!= rc 1) (!= rc 2)) (return 0))
   (if (or (= n 0) (u> n 65536)) (return -1))
-  (ptr-put-u64! tape 24644 (if (= rc 2) (ptr-load-u64 patch 0) (ptr-load-u64 measure 0)))
-  (ptr-put-u32! words 49290 n)
+  (let-mv ((e (ptr i64)) (_z i64)) (call-leaf as-words (if (= rc 2) (ptr-addr patch) (ptr-addr measure)))
+    (ptr-put-u64! tape 24644 (ptr-load-i64 e 0))
+    (ptr-put-u32! words 49290 n))
   (return n))
 
 ;; Consume the staged event once. Only a matching commit can record it.
@@ -147,12 +155,14 @@
   (if (= recording 0) (return 0))
   (let ((n i64 (ptr-load-u32 words 49290)))
     (ptr-put-u32! words 49290 0)
-    (return (if (or (= n 0) (!= token (ptr-load-u64 tape 24644))) 0 n))))
+    (if (or (= n 0) (!= token (ptr-load-u64 tape 24644))) (return 0))
+    (return n)))
 
 ;; Access dev tape checkpoint presence (for replay) or recorded turn count.
 (def am_wasm_s_tape_info ((tape (ptr u32)) (count i64)) -> i64
   (if (ptr-null? tape) (return 0))
-  (return (if (= count 0) (bit-and (ptr-load-u32 tape 32773) 1) (ptr-load-u32 tape 49286))))
+  (if (= count 0) (return (bit-and (ptr-load-u32 tape 32773) 1)))
+  (return (ptr-load-u32 tape 49286)))
 
 ;; Pinned header over the first n packed (id, top, height) i64 records of b, which holds 256. 1 stores the id and the
 ;; push-up offset in q, 0 pins nothing, -1 rejects the batch. Coordinates lie in [-lim, lim]. Tops ascend, so one pass
@@ -165,7 +175,7 @@
     (while (<= p last)
       (slice-sub r b p 24)
       (let ((top i64 (load-u64 r 8)) (hh i64 (load-u64 r 16)))
-        (if (or (< top prev) (> top lim) (u> hh 1000000000)) (return -1))
+        (if (or (u> hh 1000000000) (< top prev) (> top lim)) (return -1))
         (set! prev top)
         (if (<= top y)
           (progn (set! id (load-u64 r 0)) (set! h hh))
