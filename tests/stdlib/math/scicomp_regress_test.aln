@@ -3690,8 +3690,9 @@
   (check-ok (a (sp/csr-from-dense 3 1 (f64s 9007199254740992.0 1.0 1.0)))
     (check-ok (v (sp/csr-norm a 'one)) (u64= (f64->bits v) (u64 4845873199050653696)))))
 
-;; A 1 x 2,000,000 matrix with one entry keeps csr-norm 'one's memory O(nnz + cols) in 4-byte CSC lanes (it must
-;; return 7.0 even under ALIEN_MAX_HEAP=12582912, where an 8-byte-per-column sum vector runs out of heap).
+;; A 1 x 2,000,000 matrix with one entry keeps csr-norm 'one's heap at or below BASE's transpose footprint
+;; (4 * (ncols + 1) + 12 * nnz bytes, since ncols > 3 * nnz takes the transpose path; it must return 7.0
+;; even under ALIEN_MAX_HEAP=8388608, where an 8-byte-per-column sum vector runs out of heap).
 (def reg-sparse-norm-one-wide () -> bool
   (check-ok (a (sp/csr-from-coo 1 2000000 (i64s 0) (i64s 1999999) (f64s 7.0)))
     (check-ok (v (sp/csr-norm a 'one)) (f64= v 7.0))))

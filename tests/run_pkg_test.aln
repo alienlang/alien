@@ -7225,6 +7225,22 @@
       (ra run-modes "scicomp_regress adversarial-review regressions --strict-types --caps none" "tests/stdlib/math/scicomp_regress_test.aln" strict
         "SCICOMP_REGRESS_OK" all)
       (rat run-pure-a64 "scicomp_regress" "tests/stdlib/math/scicomp_regress_test.aln")
+      (ra run-modes "sparse_core_dense_norm targeted guards --strict-types --caps none" "tests/stdlib/math/sparse_core_dense_norm_test.aln" strict
+        "DENSE_NORM_OK" all)
+      (r run-marker-check "sparse_core_dense_norm build -O2 for wide-heap gate"
+        (alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/math/sparse_core_dense_norm_test.aln" "--bin" (tmp "sparse_dense_norm_heap_bin")) nil nil)
+      (r run-marker-check "sparse_core_dense_norm wide 1x2M transpose-side under ALIEN_MAX_HEAP=8388608 (-O2)"
+        ((tmp "sparse_dense_norm_heap_bin") "--call" "wide-main")
+        ((pair "ALIEN_MAX_HEAP" "8388608")) "DENSE_NORM_WIDE_OK")
+      (r run-marker-check "sparse_core_dense_norm switch-factor 1x400k/100k transpose-side under ALIEN_MAX_HEAP=3000000 (-O2)"
+        ((tmp "sparse_dense_norm_heap_bin") "--call" "switch-main")
+        ((pair "ALIEN_MAX_HEAP" "3000000")) "DENSE_NORM_SWITCH_OK")
+      (r run-marker-check "sparse_core_dense_norm tight-switch 1x250k/100k dense-side under ALIEN_MAX_HEAP=2100000 (-O2)"
+        ((tmp "sparse_dense_norm_heap_bin") "--call" "switch2-main")
+        ((pair "ALIEN_MAX_HEAP" "2100000")) "DENSE_NORM_SWITCH2_OK")
+      (r run-marker-check "sparse_core_dense_norm dense-side 2M/2M+1 cols x 1M entries under ALIEN_MAX_HEAP=25165824 (-O2)"
+        ((tmp "sparse_dense_norm_heap_bin") "--call" "wide-heap-main")
+        ((pair "ALIEN_MAX_HEAP" "25165824")) "DENSE_NORM_HEAP_OK")
       (ra run-peak-live-modes "scicomp_fuzz 56,000 hostile cases, 0 raises, PEAK_LIVE <= 256 MiB" "tests/stdlib/math/scicomp_fuzz_test.aln"
         ("--strict-types" "--caps" "io") "SCICOMP_FUZZ_OK" 268435456 (o2 o2gc))
       (rat run-scicomp-parity) (ra run-scicomp-oracle)))))
