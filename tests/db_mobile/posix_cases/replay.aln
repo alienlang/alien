@@ -18,7 +18,7 @@
                     (list (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
                                 "--lib-dir" cdir "--file" (sh/path-join cdir (cat "posix_leaf_s_" k ".aln"))
                                 "--out-obj" (sh/path-join wd (cat k ".o")))
-                          (append (replay-cc root k cc (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-c"))
+                          (append (replay-cc root wd k cc (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-c"))
                                   (list (sh/path-join core-dir "adm_store_posix.c") "-o"
                                         (sh/path-join wd (cat k "_posix.o")))))))
            (cmds (list (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
@@ -26,6 +26,8 @@
                              "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                              "--out-obj" (sh/path-join wd "flow_leaf.o"))
                        (objs/helper-argv root tgt "adm_test_state" (sh/path-join wd "flow_state.o")))))
+      (write-file (sh/path-join wd "flow_hook.h") (hook-header "flow"))
+      (write-file (sh/path-join wd "io_hook.h") (hook-header "io"))
       (or (support/first-bad (support/batch wd (append (suite "flow") (append (suite "io") cmds))))
           ;; This one reads the header that the store leaf compile writes.
           (first-failure (list (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
@@ -39,20 +41,38 @@
       (let ((rc (sh/exec-cmd (car cmds) "")))
         (if (fx= (at rc 0) 0) (first-failure (cdr cmds)) (cat (at rc 1) (at rc 2))))))
 
-  ;; Compiler prefix that renames the adapter's traced system calls to the exports of replay suite k: "flow" for the
-  ;; edition protocols, "io" for the file operations of an open handle.
-  (def- replay-cc ((root str) (k str) (cc str) (flags (list str))) -> (list str)
-    (append (list cc "-std=c11" "-O0" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
-            (append (support/each (lambda ((f str)) -> str (cat "-D" f "=" k "_" f))
-                          (append (list "fsync" "fdatasync" "pwrite" "unlinkat" "getrandom")
-                                  (if (equal k "flow")
-                                    (list "mkdirat" "lseek")
-                                    (list "openat" "close" "fstat" "fstatat" "ftruncate"))))
-                    flags)))
+  ;; System calls of the adapter that replay suite k traces, as [result, name, parameters] in C: "flow" for the edition
+  ;; protocols, "io" for the file operations of an open handle.
+  (def- hooks ((k str)) -> (list (vec str))
+    (append (list (vec "int" "fsync" "int fd") (vec "int" "fdatasync" "int fd")
+                  (vec "ssize_t" "pwrite" "int fd, const void *buf, size_t n, off_t off")
+                  (vec "int" "unlinkat" "int dfd, const char *name, int flags")
+                  (vec "ssize_t" "getrandom" "void *buf, size_t n, unsigned flags"))
+            (if (equal k "flow")
+              (list (vec "int" "mkdirat" "int dfd, const char *name, mode_t mode")
+                    (vec "off_t" "lseek" "int fd, off_t off, int whence"))
+              (list (vec "int" "openat" "int dfd, const char *name, int flags, ...") (vec "int" "close" "int fd")
+                    (vec "int" "fstat" "int fd, struct stat *st")
+                    (vec "int" "fstatat" "int dfd, const char *name, struct stat *st, int flags")
+                    (vec "int" "ftruncate" "int fd, off_t n")))))
+
+  ;; Header that renames those calls to the exports of suite k. It reads libc's declarations first: a fortified inline
+  ;; or a 64-bit offset alias declared under the hook name would still call libc.
+  (def- hook-header ((k str)) -> str
+    (cat "#include <fcntl.h>\n#include <sys/random.h>\n#include <sys/stat.h>\n#include <unistd.h>\n"
+         (string-join (support/each (lambda ((h (vec str))) -> str
+                                      (cat "extern " (at h 0) " " k "_" (at h 1) "(" (at h 2) ");\n#undef " (at h 1)
+                                           "\n#define " (at h 1) " " k "_" (at h 1) "\n")) (hooks k)) "")))
+
+  ;; Compiler prefix that builds the adapter with the renamed calls of replay suite k.
+  (def- replay-cc ((root str) (wd str) (k str) (cc str) (flags (list str))) -> (list str)
+    (append (list cc "-std=c11" "-O0" "-D_GNU_SOURCE" "-include" (sh/path-join wd (cat k "_hook.h"))
+                  (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+            flags))
 
   ;; Link command of replay suite k with adapter src (C source or object) and store leaf object leaf.
   (def- replay-link ((root str) (wd str) (k str) (cc str) (flags (list str)) (src str) (leaf str) (exe str)) -> (list str)
-    (append (replay-cc root k cc flags)
+    (append (replay-cc root wd k cc flags)
             (append (list src leaf)
                     (append (support/each (lambda ((f str)) -> str (sh/path-join wd f))
                                   (list (cat k ".o") "flow_state.o" "cleaf.o" "pleaf_host.o" "core_s.o" "hc.o"))

@@ -7,8 +7,12 @@
 (import sh :as sh)
 (import str :as s)
 
-;; The calls that the suite performs and records for the core.
-(def- calls () -> (list str) (list "openat" "pwrite" "ftruncate" "fsync" "fdatasync" "unlinkat" "mkdirat"))
+;; The calls that the suite performs and records for the core, as [result, name, parameters] in C.
+(def- calls () -> (list (vec str))
+  (list (vec "int" "openat" "int dfd, const char *name, int flags, ...")
+        (vec "ssize_t" "pwrite" "int fd, const void *buf, size_t n, off_t off")
+        (vec "int" "ftruncate" "int fd, off_t n") (vec "int" "fsync" "int fd") (vec "int" "fdatasync" "int fd")
+        (vec "int" "unlinkat" "int dfd, const char *name, int flags") (vec "int" "mkdirat" "int dfd, const char *name, mode_t mode")))
 ;; Alien-S modules of the core.
 (def- leaves () -> (list str)
   (list "lib/db_mobile/adm_core_leaf_s.aln" "lib/db_mobile/adm_store_leaf_s.aln" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_core_s.aln"))
@@ -37,23 +41,32 @@
 (def- leaf-objs ((root str) (wd str) (xs (list str))) -> bool (!io !exec)
   (or (null xs)
       (and (alien-obj root wd (car xs) (cat (sh/basename (car xs)) ".o") (list "--alien-s" "--hidden" "-O2")) (leaf-objs root wd (cdr xs)))))
-;; Compile a C source, for the core itself with the renamed calls.
-(def- c-obj ((root str) (wd str) (cc str) (src str) (renames (list str))) -> bool (!io !exec)
+;; Compile a C source of the core with the renamed calls.
+(def- c-obj ((root str) (wd str) (cc str) (src str)) -> bool (!io !exec)
   (run-ok (cat src " compile")
-    (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-                  "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL")
-            (append renames (list "-c" (sh/path-join root src) "-o" (sh/path-join wd (cat (sh/basename src) ".o")))))))
-(def- renames ((xs (list str))) -> (list str) (if (null xs) nil (cons (cat "-D" (car xs) "=pw_" (car xs)) (renames (cdr xs)))))
+    (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" (sh/path-join root "ext/db_mobile/core"))
+          "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL" "-D_GNU_SOURCE" "-include" (sh/path-join wd "hook.h")
+          "-c" (sh/path-join root src) "-o" (sh/path-join wd (cat (sh/basename src) ".o")))))
+;; Header that renames every call. It reads libc's declarations first: a fortified inline or a 64-bit
+;; offset alias declared under the hook name would still call libc.
+(def- hook-header () -> str
+  (cat "#include <fcntl.h>\n#include <sys/stat.h>\n#include <unistd.h>\n" (renames (calls))))
+;; Declaration and rename of each call in xs.
+(def- renames ((xs (list (vec str)))) -> str
+  (if (null xs) ""
+    (let ((f (at (car xs) 1)))
+      (cat "extern " (at (car xs) 0) " pw_" f "(" (at (car xs) 2) ");\n#undef " f "\n#define " f " pw_" f "\n" (renames (cdr xs))))))
 
 ;; Every object that the four programs share.
-(def- shared-objs ((root str) (wd str) (cc str)) -> bool (!io !exec)
+(def- shared-objs ((root str) (wd str) (cc str)) -> bool (!io !fs !exec)
+  (write-file (sh/path-join wd "hook.h") (hook-header))
   (and (leaf-objs root wd (leaves))
        (alien-obj root wd "ext/db_mobile/core/adm_codec_s.als" "codec.o" (list "--hidden" "-O2" "--allow-static-mut" "--allow-crc32"))
        (alien-obj root wd "lib/db_mobile/profile_seal_native.aln" "seal.o" (lib-flags root (list "-O1" "--lib-prefix" "adm_seal_")))
        (alien-obj root wd "tests/db_mobile/host/c_power_suite.aln" "suite.o"
                   (list "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/db_mobile/c_core")))
-       (c-obj root wd cc "ext/db_mobile/core/adm_store_posix.c" (renames (calls)))
-       (c-obj root wd cc "ext/db_mobile/core/adm_core.c" (renames (calls)))
+       (c-obj root wd cc "ext/db_mobile/core/adm_store_posix.c")
+       (c-obj root wd cc "ext/db_mobile/core/adm_core.c")
        (alien-obj root wd "tests/db_mobile/c_core/adm_test_state.als" "adm_test_state.o"
                   (list "--alien-s" "--hidden" "-O2" "--allow-static-mut" "--allow-syscall" "--verify-ir"))))
 (def- in-dir ((wd str) (xs (list str))) -> (list str) (if (null xs) nil (cons (sh/path-join wd (car xs)) (in-dir wd (cdr xs)))))
