@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Compiler XAO effects:** The AArch64 ACR unwind-object helpers declare their `!try` effect, so per-module
+  compiler builds pass capability checks.
 - Embedded database tests compile every public header declaration with typed C11 consumers, keep reactive handles
   as unsigned pointers, and distinguish missing external toolchains from failed library builds. DB fixture discovery
   runs all suites. Native game drivers honor compiler argument lists and release their buffers; the Android tagged
