@@ -6,7 +6,8 @@
   (import db_mobile.ffi_lib :as flib)
   (import db_mobile.step_local :as loc)
   (import step.fuzz_r1_fixtures)
-  (export test-r1-handle-primitives test-r1-db-shell-isolation test-slot-commit-short-response)
+  (export test-r1-handle-primitives test-r1-db-shell-isolation test-r1-step-read-error-priority
+          test-slot-commit-short-response)
 
   ;; Allocate temporary heap garbage to force minor and major GC collections (especially under --gc-size 64K).
   (def- gc-churn ((n i64) (acc i64)) -> i64
@@ -108,6 +109,103 @@
            (chk "r1db-h2-live" (and (fx> s2 20) (fx= r2 s2)))
            (chk "r1db-oob" (fx= r-oob (sl/ADM-ABI-ERR-RANGE)))
            (chk "r1db-close" (and (fx= c1 0) (fx= c1-dup (sl/ADM-ABI-ERR-BAD-HANDLE)) (fx= c2 0))))))
+  ;; A missing, poisoned, or busy handle must outrank every step and read span or range error. A failed take must
+  ;; also resolve to that exact state, so only a genuinely busy handle can report ADM-ABI-ERR-BUSY.
+  (def- rejected-handle-priority-p ((label str) (h i64) (want i64) (qbuf int) (rbuf int)) -> bool !ffi
+    (and (chk (cat label "-step-short-length")
+              (fx= (flib/r1-adm-step h qbuf (fx- (pr/ADMP-MIN-BYTES) 1) local-step-cb) want))
+         (chk (cat label "-step-long-length")
+              (fx= (flib/r1-adm-step h qbuf (fx+ (pr/ADMQ-MAX-BYTES) 1) local-step-cb) want))
+         (chk (cat label "-step-negative-length") (fx= (flib/r1-adm-step h qbuf -1 local-step-cb) want))
+         (chk (cat label "-step-range-length")
+              (fx= (flib/r1-adm-step h qbuf 4611686018427387904 local-step-cb) want))
+         (chk (cat label "-step-null-request") (fx= (flib/r1-adm-step h 0 (pr/ADMP-MIN-BYTES) local-step-cb) want))
+         (chk (cat label "-step-failed-take") (fx= (flib/r1-adm-step h qbuf (pr/ADMP-MIN-BYTES) local-step-cb) want))
+         (chk (cat label "-read-negative-capacity") (fx= (flib/r1-adm-read h rbuf -1) want))
+         (chk (cat label "-read-range-capacity") (fx= (flib/r1-adm-read h rbuf 4611686018427387904) want))
+         (chk (cat label "-read-null-failed-take") (fx= (flib/r1-adm-read h 0 4096) want))
+         (chk (cat label "-read-failed-take") (fx= (flib/r1-adm-read h rbuf 4096) want))))
+
+  ;; On an idle handle the competing errors stay visible, and a null read destination doesn't invent a response.
+  (def- idle-handle-rejections-p ((h i64) (qbuf int) (rbuf int)) -> bool !ffi
+    (and (chk "r1-priority-idle-step-short-length"
+              (fx= (flib/r1-adm-step h qbuf (fx- (pr/ADMP-MIN-BYTES) 1) local-step-cb) (sl/ADM-ABI-ERR-SPAN)))
+         (chk "r1-priority-idle-step-long-length"
+              (fx= (flib/r1-adm-step h qbuf (fx+ (pr/ADMQ-MAX-BYTES) 1) local-step-cb) (sl/ADM-ABI-ERR-SPAN)))
+         (chk "r1-priority-idle-step-negative-length"
+              (fx= (flib/r1-adm-step h qbuf -1 local-step-cb) (sl/ADM-ABI-ERR-SPAN)))
+         (chk "r1-priority-idle-step-range-length"
+              (fx= (flib/r1-adm-step h qbuf 4611686018427387904 local-step-cb) (sl/ADM-ABI-ERR-RANGE)))
+         (chk "r1-priority-idle-step-null-request"
+              (fx= (flib/r1-adm-step h 0 (pr/ADMP-MIN-BYTES) local-step-cb) (sl/ADM-ABI-ERR-SPAN)))
+         (chk "r1-priority-idle-read-negative-capacity" (fx= (flib/r1-adm-read h rbuf -1) (sl/ADM-ABI-ERR-RANGE)))
+         (chk "r1-priority-idle-read-range-capacity"
+              (fx= (flib/r1-adm-read h rbuf 4611686018427387904) (sl/ADM-ABI-ERR-RANGE)))
+         (chk "r1-priority-idle-read-null" (fx= (flib/r1-adm-read h 0 4096) (sl/ADM-ABI-ERR-NO-RESP)))
+         (chk "r1-priority-idle-read" (fx= (flib/r1-adm-read h rbuf 4096) (sl/ADM-ABI-ERR-NO-RESP)))))
+
+  ;; Pending is still a valid handle state, so request and capacity errors win until the slot is taken. The
+  ;; short-buffer length then wins over a null destination, and none of these refusals consumes the response.
+  (def- pending-handle-rejections-p ((h i64) (qbuf int) (rbuf int) (req str)) -> bool !ffi
+    (let ((n (local-send h qbuf req)))
+      (and (chk "r1-priority-pending-setup" (fx> n (pr/ADMP-MIN-BYTES)))
+           (chk "r1-priority-pending-step-short-length"
+                (fx= (flib/r1-adm-step h qbuf (fx- (pr/ADMP-MIN-BYTES) 1) local-step-cb) (sl/ADM-ABI-ERR-SPAN)))
+           (chk "r1-priority-pending-step-long-length"
+                (fx= (flib/r1-adm-step h qbuf (fx+ (pr/ADMQ-MAX-BYTES) 1) local-step-cb) (sl/ADM-ABI-ERR-SPAN)))
+           (chk "r1-priority-pending-step-range-length"
+                (fx= (flib/r1-adm-step h qbuf 4611686018427387904 local-step-cb) (sl/ADM-ABI-ERR-RANGE)))
+           (chk "r1-priority-pending-step-null-request"
+                (fx= (flib/r1-adm-step h 0 (pr/ADMP-MIN-BYTES) local-step-cb) (sl/ADM-ABI-ERR-SPAN)))
+           (chk "r1-priority-pending-step-taken-slot"
+                (fx= (flib/r1-adm-step h qbuf (len req) local-step-cb) (sl/ADM-ABI-ERR-RESP-PENDING)))
+           (chk "r1-priority-pending-read-negative-capacity" (fx= (flib/r1-adm-read h rbuf -1) (sl/ADM-ABI-ERR-RANGE)))
+           (chk "r1-priority-pending-read-range-capacity"
+                (fx= (flib/r1-adm-read h rbuf 4611686018427387904) (sl/ADM-ABI-ERR-RANGE)))
+           (chk "r1-priority-pending-read-short" (fx= (flib/r1-adm-read h rbuf 4) (fx- 0 n)))
+           (chk "r1-priority-pending-read-null-short" (fx= (flib/r1-adm-read h 0 4) (fx- 0 n)))
+           (chk "r1-priority-pending-read-null" (fx= (flib/r1-adm-read h 0 4096) (sl/ADM-ABI-ERR-SPAN)))
+           (chk "r1-priority-pending-response-kept" (fx= (flib/r1-adm-read h rbuf 4096) n)))))
+
+  ;; Pin the full error priority of r1-adm-step and r1-adm-read: missing and closed handles report -1, poisoned
+  ;; handles report -7, and only an actually busy handle reports -8, whatever else is wrong with the call.
+  (def test-r1-step-read-error-priority () -> bool !ffi
+    (let* ((req (ok-str (pr/admq-encode (pr/OP-STATS) (pr/MvNull)))) (qbuf (ffi-alloc-buf 4096))
+           (rbuf (ffi-alloc-buf 4096)) (open (lambda () (flib/r1-adm-open (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)))))
+           (h (open)) (busy (open)) (poisoned (open)) (closed (open))
+           (closed-rc (flib/r1-adm-close closed)) (poisoned-rc (ffi-handle-poison poisoned))
+           (taken (ffi-handle-take busy)))
+      (and (chk "r1-priority-setup"
+                (and (fx> h 0) (fx> busy 0) (fx> poisoned 0) (fx> closed 0) (fx= closed-rc 0) (fx= poisoned-rc 1)
+                     (not (null taken)) (fx= (ffi-handle-valid-p h) 1) (fx= (ffi-handle-valid-p busy) 2)
+                     (fx= (ffi-handle-valid-p poisoned) -1) (fx= (ffi-handle-valid-p closed) 0)))
+           (rejected-handle-priority-p "r1-priority-invalid-zero" 0 (sl/ADM-ABI-ERR-BAD-HANDLE) qbuf rbuf)
+           (rejected-handle-priority-p "r1-priority-invalid-negative" -5 (sl/ADM-ABI-ERR-BAD-HANDLE) qbuf rbuf)
+           (rejected-handle-priority-p "r1-priority-invalid-large" 999999 (sl/ADM-ABI-ERR-BAD-HANDLE) qbuf rbuf)
+           (rejected-handle-priority-p "r1-priority-closed" closed (sl/ADM-ABI-ERR-BAD-HANDLE) qbuf rbuf)
+           (rejected-handle-priority-p "r1-priority-poisoned" poisoned (sl/ADM-ABI-ERR-POISONED) qbuf rbuf)
+           (rejected-handle-priority-p "r1-priority-busy" busy (sl/ADM-ABI-ERR-BUSY) qbuf rbuf)
+           (idle-handle-rejections-p h qbuf rbuf)
+           (pending-handle-rejections-p h qbuf rbuf req)
+           ;; A handle outside the fixnum range isn't a handle state at all, so both calls report the range error.
+           (chk "r1-priority-handle-range-step"
+                (fx= (flib/r1-adm-step 4611686018427387904 qbuf (fx- (pr/ADMP-MIN-BYTES) 1) local-step-cb)
+                     (sl/ADM-ABI-ERR-RANGE)))
+           (chk "r1-priority-handle-range-step-null"
+                (fx= (flib/r1-adm-step 4611686018427387904 0 (pr/ADMP-MIN-BYTES) local-step-cb) (sl/ADM-ABI-ERR-RANGE)))
+           (chk "r1-priority-handle-range-read"
+                (fx= (flib/r1-adm-read 4611686018427387904 rbuf 4096) (sl/ADM-ABI-ERR-RANGE)))
+           (chk "r1-priority-handle-range-read-null"
+                (fx= (flib/r1-adm-read 4611686018427387904 0 -1) (sl/ADM-ABI-ERR-RANGE)))
+           ;; The refusals didn't disturb the busy slot, so it can go back and serve normally again.
+           (chk "r1-priority-busy-restored"
+                (and (fx= (ffi-handle-put busy taken) 1) (fx= (ffi-handle-valid-p busy) 1)
+                     (fx= (flib/r1-adm-read busy rbuf 4096) (sl/ADM-ABI-ERR-NO-RESP))))
+           (chk "r1-priority-close"
+                (and (fx= (flib/r1-adm-close h) 0) (fx= (flib/r1-adm-close busy) 0)
+                     (fx= (flib/r1-adm-close poisoned) 0)
+                     (fx= (flib/r1-adm-close closed) (sl/ADM-ABI-ERR-BAD-HANDLE))))
+           (progn (ffi-free-buf qbuf 4096) (ffi-free-buf rbuf 4096) t))))
   ;; A response one byte short of the minimum ADMR envelope must poison the handle in the returned table.
   (def test-slot-commit-short-response () -> bool
     (let* ((opened (sl/ffi-table-open (sl/ffi-table-empty 1) 0)) (h (cdr opened))
