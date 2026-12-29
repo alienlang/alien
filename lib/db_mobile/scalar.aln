@@ -35,9 +35,9 @@
   (def dbm-push-i61! ((sb !strbuf) (n i64)) -> !strbuf
     (strbuf-push-u64! sb (fx+ n 0)))
 
-  ;; True iff finite f64 r is IEEE-754 negative zero (-0.0), purely in f64 without pulling f64->bits or BigInt cmp.
+  ;; Match the IEEE-754 negative zero pattern using an unboxed u64 comparison.
   (def dbm-neg-zero-p ((r f64)) -> bool
-    (and (f64= r 0.0) (f64< (f64/ 1.0 r) 0.0)))
+    (u64= (f64->bits r) (u64-shl 1 63)))
 
   ;; Shared non-acyclic ret-sroa-opaque error Result builder (1 copy across all db_mobile modules at -O2).
   (def (dbm-err a e) ((err e) (tag str)) -> (res/Result a e)
@@ -67,9 +67,9 @@
   (def dbm-i61-valid-p ((n int)) -> bool
     (and (>= n (DBM-I61-MIN)) (<= n (DBM-I61-MAX))))
 
-  ;; True when IEEE-754 f64 r is finite (neither NaN nor +/-Inf).
+  ;; Subtracting a finite value from itself yields zero. Infinite or NaN values yield NaN.
   (def dbm-f64-finite-p ((r f64)) -> bool
-    (and (f64= r r) (f64= (f64- r r) 0.0)))
+    (f64= (f64- r r) 0.0))
 
   ;; Find the first high bit in a short tail or a word already known to contain one.
   (def- ascii-stop-byte ((s str) (i i64) (end i64)) -> i64
@@ -98,7 +98,7 @@
       (bytes-find-non-ascii s i)
       (ascii-stop-words s i end)))
 
-  ;; Check a validated [i,end) field without copying. Bound the native finder's extra scan to one field length.
+  ;; Check a validated [i,end) field without copying. Bound the extra scan to one field length.
   (def dbm-ascii-span-p ((s str) (i i64) (end i64)) -> bool
     (fx>= (ascii-stop s i end) end))
 

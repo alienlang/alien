@@ -153,19 +153,18 @@
           (let ((next-free (if (fx>= delta 0) (fx- free delta) (cd/add-u60 free (fx- 0 delta)))))
             (res/Ok (cons fs1 (if (fx< next-free 0) free next-free))))))))
 
-  ;; Flush only when requested and durable; charge even the .write-failed marker on a fault.
+  ;; Successful flushes only update durable storage. On failure, charge any pending .write-failed marker.
   (def- fs-flush-checked ((fs st/SimFs) (nm str) (ed str) (mode i64) (do-flush bool) (free i64))
       -> (res/Result (pair st/SimFs i64) (pair st/SimFs (pair i64 st/StoreErr)))
     (if (or (not do-flush) (fx= mode (sg/DUR-MODE-NONE)))
       (res/Ok (cons fs free))
-      (let ((u0 (sim-ed-used-bytes fs nm ed)))
-        (match (st/sim-flush-data fs nm ed mode)
-          ((res/Ok fs1)
-           (res/Ok (cons fs1 (adjust-free-by-delta free u0 (sim-ed-used-bytes fs1 nm ed)))))
-          ((res/Err pr)
-           (let* ((fsx (car pr))
-                  (free1 (adjust-free-by-delta free u0 (sim-ed-used-bytes fsx nm ed))))
-             (res/Err (cons fsx (cons free1 (cdr pr))))))))))
+      (match (st/sim-flush-data fs nm ed mode)
+        ((res/Ok fs1) (res/Ok (cons fs1 free)))
+        ((res/Err pr)
+         (let* ((fsx (car pr))
+                (free1 (adjust-free-by-delta free (sim-ed-used-bytes fs nm ed)
+                                             (sim-ed-used-bytes fsx nm ed))))
+           (res/Err (cons fsx (cons free1 (cdr pr)))))))))
 
   ;; Collect segment filenames from segs onto acc (100% tail-recursive).
   (def- collect-seg-names ((segs (list sg/SegEntry)) (acc (list str))) -> (list str)
@@ -191,8 +190,8 @@
     (if (null logs)
       acc
       (let* ((le (car logs))
-             (nm (sg/logentry-name le))
-             (sz (if (has fmap nm) (len (get fmap nm)) (lg/ADML-HEADER-BYTES))))
+             (raw (get fmap (sg/logentry-name le)))
+             (sz (if (null raw) (lg/ADML-HEADER-BYTES) (len raw))))
         (build-log-sizes (cdr logs) fmap (put acc (sg/logentry-seq le) sz)))))
 
   ;; Unlink even unreadable obsolete files one crash step at a time, crediting only bytes actually freed.
@@ -236,20 +235,20 @@
   (def- suspect-fnames ((xs (list (pair i64 str))) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (suspect-fnames (cdr xs) (cons (cdr (car xs)) acc))))
 
-  ;; Replay all frames but confirm only through rec-frontier unless stabilization made the entire replay durable.
+  ;; Reuse the log bytes across consecutive frames. Confirm only the durable prefix unless stabilization flushed all.
   (def- replay-frames-to-eng ((eng en/Engine) (fmap (map str str)) (fs (list rc/ReplayedFrame))
-                              (confirm-all bool) (rec-frontier i64)) -> (res/Result en/Engine SimErr)
+                              (confirm-all bool) (rec-frontier i64) (prev-name str) (prev-raw str))
+      -> (res/Result en/Engine SimErr)
     (if (null fs)
       (res/Ok eng)
-      (let* ((rf (car fs))
-             (fr (rc/replayedframe-frame rf))
-             (lsn (lg/frame-lsn fr))
-             (raw (get fmap (rc/replayedframe-log-name rf)))
-             (pay (lg/adml-frame-payload raw fr))
-             (conf (or confirm-all (fx<= lsn rec-frontier))))
-        (match (en/eng-apply-replay-frame-checked eng (lg/frame-opcode fr) lsn pay conf)
+      (let* ((lsn (lg/frame-lsn (rc/replayedframe-frame (car fs))))
+             (name (rc/replayedframe-log-name (car fs)))
+             (raw (if (equal name prev-name) prev-raw (get fmap name)))
+             (pay (lg/adml-frame-payload raw (rc/replayedframe-frame (car fs)))))
+        (match (en/eng-apply-replay-frame-checked eng (lg/frame-opcode (rc/replayedframe-frame (car fs)))
+                                                   lsn pay (or confirm-all (fx<= lsn rec-frontier)))
           ((res/Err e) (res/Err (SimEngErr e)))
-          ((res/Ok e1) (replay-frames-to-eng e1 fmap (cdr fs) confirm-all rec-frontier))))))
+          ((res/Ok e1) (replay-frames-to-eng e1 fmap (cdr fs) confirm-all rec-frontier name raw))))))
 
   ;; Load optional row segment & replay frames into recovery engine e0 (pure in-memory load, zero disk writes).
   (def- load-recovery-eng ((fmap (map str str)) (segs (list sg/SegEntry)) (rep rc/ReplayResult)
@@ -261,7 +260,7 @@
                         ((res/Err e) (res/Err (SimEngErr e)))
                         ((res/Ok ex) (res/Ok ex))))))
       (with-ok e-seg e-seg-r
-        (replay-frames-to-eng e-seg fmap (rc/replayresult-frames rep) confirm-all rec-frontier))))
+        (replay-frames-to-eng e-seg fmap (rc/replayresult-frames rep) confirm-all rec-frontier "" ""))))
 
   ;; Build a read-only engine without writes. Only a completed step 1 flush permits confirming past the frontier.
   (def- build-ro-engine ((m sg/Manifest) (sel-slot i64) (max-cid i64) (max-seq i64) (gc-headroom i64)
@@ -651,7 +650,7 @@
       -> (res/Result SimDb SimFail)
     (if (or (fx< free-bytes 0) (and read-only-req require-writable))
       (res/Err (make-simfail fs nil free-bytes (SimBadArg)))
-      (let* ((scan (scan-editions-ro fs nm (st/sim-editions-for-name fs nm) nil 0))
+      (let* ((scan (if read-only-req (cons nil 0) (scan-editions-ro fs nm (st/sim-editions-for-name fs nm) nil 0)))
              (ng (car scan))
              (ngarb (cdr scan)))
         (cond
@@ -693,15 +692,16 @@
                   (reopen-edition fs fs-ro nm ed free-bytes new-log-seq new-log-salt gc-headroom
                                   (or read-only-req deg) deg require-writable nil))))))))))
 
-  ;; After a crash, credit discarded bytes across all editions of nm before reopening so used + free stays fixed.
+  ;; Only power loss can discard pending bytes. Credit those bytes across all editions before reopening.
   (def sim-db-crash-and-reopen ((sdb SimDb) (power-loss bool) (new-log-seq i64) (new-log-salt str)
                                 (gc-headroom i64) (read-only-req bool) (require-writable bool))
       -> (res/Result SimDb SimFail)
     (let* ((fs0 (simdb-fs sdb))
            (nm (simdb-name sdb))
-           (used0 (sim-name-used-bytes fs0 nm))
            (fsc (st/sim-crash fs0 power-loss))
-           (used1 (sim-name-used-bytes fsc nm))
-           (free1 (adjust-free-by-delta (simdb-free-bytes sdb) used0 used1)))
+           (free0 (simdb-free-bytes sdb))
+           (free1 (if power-loss
+                    (adjust-free-by-delta free0 (sim-name-used-bytes fs0 nm) (sim-name-used-bytes fsc nm))
+                    free0)))
       (sim-db-reopen fsc nm free1 new-log-seq new-log-salt gc-headroom read-only-req require-writable)))
 )
