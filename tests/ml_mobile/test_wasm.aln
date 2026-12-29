@@ -519,7 +519,14 @@
           (vec leaf "(return (call-leaf ampk_open_fd -1 o out e))" "(return 0)")
           (vec leaf "(if (not (ptr-null? e))" "(if (ptr-null? e)")
           (vec leaf "(if (= v 0) (return 0))"
-               "(if (= v 0) (progn (ptr-put-u32! e 0 0) (ptr-put-u32! e 1 0) (return 0)))"))))
+               "(if (= v 0) (progn (ptr-put-u32! e 0 0) (ptr-put-u32! e 1 0) (return 0)))")
+          (vec leaf "(if (u> (ptr-load-u32 o 3) 3) (return (call-leaf fail 1 (offsetof Diagnostic backend_enum)))"
+               "(if (u> (ptr-load-u32 o 3) 4) (return (call-leaf fail 1 (offsetof Diagnostic backend_enum)))")
+          (vec leaf "(if (u>= request (call-leaf request-count))" "(if (u> request (call-leaf request-count))")
+          (vec leaf "(u<= size (- base addr))" "(u< size (- base addr))")
+          (vec leaf "(and (u< a (+ b 4)) (u< b (+ a 3080)))" "(and (u<= a (+ b 4)) (u< b (+ a 3080)))")
+          (vec leaf "(and (u< a (+ b 4)) (u< b (+ a 3080)))" "(and (u< a (+ b 4)) (u<= b (+ a 3080)))")
+          (vec leaf "(if (or (u< size 1152) (u>= size 4294967296))" "(if (or (u< size 1151) (u>= size 4294967296))"))))
 
 ;; Keep the unmutated objects in their original order.
 (def- replace-obj ((objs (list str)) (suffix str) (obj str)) -> (list str)
