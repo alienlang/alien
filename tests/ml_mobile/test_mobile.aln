@@ -332,13 +332,102 @@
           (cons 0 obj)
           (progn (print-err (cat "[FAIL] rt_jni_test.o build: " (cat (at r 1) (at r 2)))) (cons 1 "")))))))
 
+;; Minimal foreign-thread boundary: real pthreads cannot call Alien callbacks or share GC state. Conditions impose
+;; the schedule, not sleeps. The worker enters a real prefill only after the contender has tried close and prefill.
+;; Each thread owns its JNIEnv and string scratch. All model opens and final closes still use the shipping bridge.
+(def- jni-thread-source () -> str
+  (string-join
+    (list "#include <jni.h>"
+          "#include <pthread.h>"
+          "#include <stdint.h>"
+          "#include <string.h>"
+          "#include \"ampk.h\""
+          "extern jlong Java_com_alienlang_ampk_Ampk_nativeOpenPath(JNIEnv*,jclass,jobject,jint,jint,jint,jlong,jint,jint);"
+          "extern jint Java_com_alienlang_ampk_Ampk_nativeClose(JNIEnv*,jclass,jlong);"
+          "extern jint Java_com_alienlang_ampk_Ampk_nativeAppend(JNIEnv*,jclass,jlong,jint);"
+          "extern jint Java_com_alienlang_ampk_Ampk_nativeReset(JNIEnv*,jclass,jlong,jint);"
+          "extern jint Java_com_alienlang_ampk_Ampk_nativePrefill(JNIEnv*,jclass,jlong,jobject,jint);"
+          "extern jstring Java_com_alienlang_ampk_Ampk_nativeLastError(JNIEnv*,jclass);"
+          "typedef struct { void *p; jlong cap; } AJBuf;"
+          "typedef struct { const struct JNINativeInterface_ *v; char text[160]; } AJEnv;"
+          "static jstring aj_string(JNIEnv *e,const char *s) { AJEnv *v=(AJEnv*)e; size_t n=strlen(s); if(n>159)n=159; memcpy(v->text,s,n); v->text[n]=0; return (jstring)v->text; }"
+          "static jboolean aj_exception(JNIEnv *e) { (void)e; return 0; }"
+          "static void *aj_addr(JNIEnv *e,jobject b) { (void)e; return ((AJBuf*)b)->p; }"
+          "static jlong aj_cap(JNIEnv *e,jobject b) { (void)e; return ((AJBuf*)b)->cap; }"
+          "static const struct JNINativeInterface_ aj_table={.NewStringUTF=aj_string,.ExceptionCheck=aj_exception,.GetDirectBufferAddress=aj_addr,.GetDirectBufferCapacity=aj_cap};"
+          "static const char *aj_error(AJEnv *e) { return (const char*)Java_com_alienlang_ampk_Ampk_nativeLastError((JNIEnv*)e,0); }"
+          "static pthread_mutex_t aj_mu=PTHREAD_MUTEX_INITIALIZER;"
+          "static pthread_cond_t aj_cv=PTHREAD_COND_INITIALIZER;"
+          "static int aj_phase,aj_gate,aj_entered,aj_go,aj_closes;"
+          "static void aj_wait(int p) { pthread_mutex_lock(&aj_mu); while(aj_phase<p)pthread_cond_wait(&aj_cv,&aj_mu); pthread_mutex_unlock(&aj_mu); }"
+          "static void aj_signal(int p) { pthread_mutex_lock(&aj_mu); if(aj_phase<p)aj_phase=p; pthread_cond_broadcast(&aj_cv); pthread_mutex_unlock(&aj_mu); }"
+          "int aj_prefill(ampk_model *m,const int32_t *t,int32_t n,ampk_err *e) {"
+          "  pthread_mutex_lock(&aj_mu); if(aj_gate && !aj_entered) { aj_entered=1; pthread_cond_broadcast(&aj_cv); while(!aj_go)pthread_cond_wait(&aj_cv,&aj_mu); } pthread_mutex_unlock(&aj_mu);"
+          "  return ampk_prefill(m,t,n,e);"
+          "}"
+          "void aj_close(ampk_model *m) { pthread_mutex_lock(&aj_mu); ++aj_closes; pthread_mutex_unlock(&aj_mu); ampk_close(m); }"
+          "typedef struct { AJEnv e; jlong h; int bad,rc; } AJThread;"
+          "static void *aj_a(void *p) { AJThread *a=p;"
+          "  if(Java_com_alienlang_ampk_Ampk_nativeAppend((JNIEnv*)&a->e,0,0,0)!=1 || strcmp(aj_error(&a->e),\"invalid handle\"))a->bad=1;"
+          "  aj_signal(1); aj_wait(2);"
+          "  if(strcmp(aj_error(&a->e),\"invalid handle\"))a->bad=1;"
+          "  if(Java_com_alienlang_ampk_Ampk_nativeReset((JNIEnv*)&a->e,0,a->h,0)!=0 || strcmp(aj_error(&a->e),\"\"))a->bad=1;"
+          "  aj_signal(3); aj_wait(4); return 0;"
+          "}"
+          "static void *aj_b(void *p) { AJThread *b=p; aj_wait(1);"
+          "  if(strcmp(aj_error(&b->e),\"\"))b->bad=1;"
+          "  if(Java_com_alienlang_ampk_Ampk_nativePrefill((JNIEnv*)&b->e,0,b->h,0,1)!=1 || strcmp(aj_error(&b->e),\"invalid prefill args\"))b->bad=1;"
+          "  aj_signal(2); aj_wait(3); if(strcmp(aj_error(&b->e),\"invalid prefill args\"))b->bad=1; aj_signal(4); return 0;"
+          "}"
+          "static void *aj_worker(void *p) { AJThread *w=p; int32_t tokens[3]={1,2,3}; AJBuf b={tokens,sizeof tokens};"
+          "  w->rc=Java_com_alienlang_ampk_Ampk_nativePrefill((JNIEnv*)&w->e,0,w->h,(jobject)&b,3);"
+          "  if(strcmp(aj_error(&w->e),\"\")) { w->bad=1; } return 0;"
+          "}"
+          "int aj_check(const char *path) {"
+          "  AJEnv e={&aj_table,{0}}; AJBuf p={(void*)path,(jlong)strlen(path)}; pthread_t a,b,w; int bad=0;"
+          "  AJThread ta={{&aj_table,{0}},0,0,0},tb=ta,tw=ta;"
+          "  aj_phase=aj_gate=aj_entered=aj_go=aj_closes=0;"
+          "  jlong h=Java_com_alienlang_ampk_Ampk_nativeOpenPath((JNIEnv*)&e,0,(jobject)&p,(jint)p.cap,1,0,268435456,1,1); if(h<=0)return 1;"
+          "  ta.h=tb.h=tw.h=h; Java_com_alienlang_ampk_Ampk_nativeAppend((JNIEnv*)&e,0,0,0);"
+          "  if(pthread_create(&a,0,aj_a,&ta)) { bad=2; goto close; }"
+          "  if(pthread_create(&b,0,aj_b,&tb)) { aj_signal(4); pthread_join(a,0); bad=2; goto close; }"
+          "  int ja=pthread_join(a,0),jb=pthread_join(b,0); if(ja || jb)bad|=2;"
+          "  if(ta.bad || tb.bad || strcmp(aj_error(&e),\"invalid handle\"))bad|=4;"
+          "  aj_gate=1; if(pthread_create(&w,0,aj_worker,&tw)) { bad|=2; goto close; }"
+          "  pthread_mutex_lock(&aj_mu); while(!aj_entered)pthread_cond_wait(&aj_cv,&aj_mu); pthread_mutex_unlock(&aj_mu);"
+          "  if(Java_com_alienlang_ampk_Ampk_nativeClose((JNIEnv*)&e,0,h)!=1 || strcmp(aj_error(&e),\"stale or busy handle\"))bad|=8;"
+          "  int32_t token=1; AJBuf t={&token,4};"
+          "  if(Java_com_alienlang_ampk_Ampk_nativePrefill((JNIEnv*)&e,0,h,(jobject)&t,1)!=1 || strcmp(aj_error(&e),\"stale or busy handle\"))bad|=16;"
+          "  pthread_mutex_lock(&aj_mu); if(aj_closes!=0)bad|=32; aj_go=1; pthread_cond_broadcast(&aj_cv); pthread_mutex_unlock(&aj_mu);"
+          "  if(pthread_join(w,0)) { bad|=2; } aj_gate=0; if(tw.rc || tw.bad)bad|=64;"
+          "  if(Java_com_alienlang_ampk_Ampk_nativeReset((JNIEnv*)&e,0,h,0)!=0 || strcmp(aj_error(&e),\"\"))bad|=64;"
+          "close:"
+          "  if(Java_com_alienlang_ampk_Ampk_nativeClose((JNIEnv*)&e,0,h)!=0)bad|=128;"
+          "  if(Java_com_alienlang_ampk_Ampk_nativeClose((JNIEnv*)&e,0,h)!=1 || strcmp(aj_error(&e),\"stale or busy handle\"))bad|=128;"
+          "  jlong next=Java_com_alienlang_ampk_Ampk_nativeOpenPath((JNIEnv*)&e,0,(jobject)&p,(jint)p.cap,1,0,268435456,1,1);"
+          "  if(next<=0 || next==h)bad|=256;"
+          "  if(Java_com_alienlang_ampk_Ampk_nativeClose((JNIEnv*)&e,0,h)!=1 || strcmp(aj_error(&e),\"stale or busy handle\"))bad|=256;"
+          "  if(next>0 && Java_com_alienlang_ampk_Ampk_nativeClose((JNIEnv*)&e,0,next)!=0)bad|=256;"
+          "  if(aj_closes!=2) { bad|=512; } return bad;"
+          "}") "\n"))
+
+;; Compile the probe with the same sanitizer flags as the shipping C boundary, never with runtime redirects.
+(def- build-jni-thread-probe ((cc str) (flags (list str)) (dir str)) -> (vec any) (!fs !exec)
+  (let ((src (cat dir "/jni_threads.c")) (obj (cat dir "/jni_threads.o")))
+    (write-file src (jni-thread-source))
+    (sh/exec-cmd (cons cc (append flags (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
+                                            "-c" src "-o" obj))) "")))
+
 ;; Compile the bridge and the ABI pins under the same flags. Linux archive members may have absolute relocations.
-(def- link-jni-bin ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs-ro !exec)
-  (sh/exec-cmd (cons cc (append flags (if (host-darwin-p) nil (list "-no-pie"))
+(def- link-jni-bin ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs !fs-ro !exec)
+  (let ((probe (build-jni-thread-probe cc flags (sh/dirname rt-obj))))
+    (if (not (fx= (at probe 0) 0)) probe
+      (sh/exec-cmd (cons cc (append flags (list "-Dampk_prefill=aj_prefill" "-Dampk_close=aj_close") (if (host-darwin-p) nil (list "-no-pie"))
                                 (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
                                       (input-of "jni-shim") rt-obj)
                                 (jni-leaf-objs (sh/dirname rt-obj)) (list liba)
-                                (tc/host-link-libs) (list "-lm" "-o" out-bin))) ""))
+                                (list (cat (sh/dirname rt-obj) "/jni_threads.o"))
+                                (tc/host-link-libs) (list "-lm" "-o" out-bin))) ""))))
 
 ;; Flags that point every runtime, mutex and copy call of the bridge at the fault model in rt_jni_test.aln. A fortified libc
 ;; would replace memcpy by its own inline function.
@@ -364,24 +453,33 @@
 ;; the "jni" probe, which it starts a thread with.
 (def- run-jni-faults ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs !fs-ro !exec)
   (let* ((bridge (cat out-bin ".o"))
-         (c1 (sh/exec-cmd (cons cc (append flags (fault-defines (bridge-calls) nil)
+         (probe (build-jni-thread-probe cc flags (sh/dirname rt-obj)))
+         (c1 (if (not (fx= (at probe 0) 0)) probe (sh/exec-cmd (cons cc (append flags (fault-defines (bridge-calls) nil)
                                            (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
-                                                 "-c" (input-of "jni-shim") "-o" bridge))) ""))
+                                                 "-c" (input-of "jni-shim") "-o" bridge))) "")))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cc (append flags (if (host-darwin-p) nil (list "-no-pie"))
                                              (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
-                                                   "-rdynamic" bridge (cp/probe "jni" (sh/dirname rt-obj)) rt-obj)
+                                                   "-rdynamic" bridge (cp/probe "jni" (sh/dirname rt-obj)) rt-obj
+                                                   (cat (sh/dirname rt-obj) "/jni_threads.o"))
                                              (jni-leaf-objs (sh/dirname rt-obj)) (list liba) (tc/host-link-libs)
                                              (list "-lm" "-o" out-bin))) "")
                c1)))
     (if (fx= (at c2 0) 0)
-      (let ((signed (sh/exec-timeout 300 nil (list out-bin "--negative-rc") "")))
-        (if (and (fx= (at signed 0) 0) (equal (s/trim (at signed 1))
-                        "JNI_NEGATIVE_OK cases=208 codes=-1,-3,-5,INT_MIN messages=owned,null,empty,long success=clear")
-                 (equal (s/trim (at signed 2)) ""))
-          (sh/exec-timeout 300 nil (list out-bin "--faults") "")
-          (vec 1 (at signed 1) (at signed 2))))
+      (let* ((signed (sh/exec-timeout 300 nil (list out-bin "--negative-rc") ""))
+             (corners (sh/exec-timeout 30 nil (list out-bin "--corners") "")))
+        (if (and (jni-corners-ok-p corners) (fx= (at signed 0) 0) (equal (s/trim (at signed 1))
+                      "JNI_NEGATIVE_OK cases=208 codes=-1,-3,-5,INT_MIN messages=owned,null,empty,long success=clear")
+               (equal (s/trim (at signed 2)) ""))
+        (sh/exec-timeout 300 nil (list out-bin "--faults") "")
+        (vec 1 (cat (at signed 1) (at corners 1)) (cat (at signed 2) (at corners 2)))))
       (vec 1 "" (at c2 2)))))
+
+;; Pin all adversarial families rather than accepting an exit-zero driver that silently drops one.
+(def- jni-corners-ok-p ((r (vec any))) -> bool
+  (and (fx= (at r 0) 0) (equal (s/trim (at r 1))
+             "JNI_CORNERS_OK path=4095/4096/NUL bytes=empty/null/oversize cap=INT_MAX align=int/float ABA=retired")
+       (equal (s/trim (at r 2)) "")))
 
 ;; Check that a fault run exited 0 with the pinned result and an empty stderr.
 (def- jni-faults-ok-p ((r (vec any))) -> bool
@@ -396,6 +494,7 @@
          (not (s/contains err "[FAIL]"))
          (not (s/contains err "[SKIP]"))
          (fx= (len (s/trim err)) 0)
+         (s/contains out "JNI_THREADS_OK TLS=two-way/clear prefill=busy-close/contention/reuse closes=exactly-once")
          (s/contains out "[PASS] jni_native:")
          (s/contains out "[PASS] ampk_jni:")
          (s/contains out "[PASS] ampk_jni vision:")
@@ -411,15 +510,16 @@
       (t (let* ((va (vgs/valgrind-argv vg (sh/dirname b-cl)
                       (list "--leak-check=full" "--show-leak-kinds=all"
                             "--errors-for-leak-kinds=all" "--error-exitcode=99")))
-                (r1 (sh/exec-cmd (append va (list b-cl uni-path wp vp ip)) ""))
-                (r2 (sh/exec-cmd (append va (list b-flt "--faults")) ""))
+                (r1 (sh/exec-timeout 300 nil (append va (list b-cl uni-path wp vp ip)) ""))
+                (r2 (sh/exec-timeout 300 nil (append va (list b-flt "--faults")) ""))
+                (r3 (sh/exec-timeout 300 nil (append va (list b-flt "--corners")) ""))
                 (ok1 (and (fx= (at r1 0) 0) (not (s/contains (at r1 1) "[FAIL]")) (not (s/contains (at r1 2) "[FAIL]"))
                           (s/contains (at r1 1) "[PASS] ampk_jni:") (s/contains (at r1 1) "[PASS] ampk_jni vision:")
                           (s/contains (at r1 1) "[PASS] ampk_jni speech:")))
                 (ok2 (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) (want-faults)))))
-           (if (and ok1 ok2)
-             (progn (print "[PASS] mobile jni valgrind: rt_jni_test models + faults passed Memcheck (0 errors, 0 bytes leaked)") (cons 0 0))
-             (progn (print-err (cat "[FAIL] mobile jni valgrind: " (cat (at r1 2) (cat " | " (at r2 2))))) (cons 1 0))))))))
+           (if (and ok1 ok2 (fx= (at r3 0) 0) (s/contains (at r3 1) "JNI_CORNERS_OK"))
+             (progn (print "[PASS] mobile jni valgrind: models + pthreads + corners + faults passed Memcheck (0 errors, 0 bytes leaked)") (cons 0 0))
+             (progn (print-err (cat "[FAIL] mobile jni valgrind: " (cat (at r1 2) (cat " | " (cat (at r2 2) (at r3 2)))))) (cons 1 0))))))))
 
 ;; A probe can skip missing sanitizer runtimes, but a failed instrumented bridge is always fatal.
 (def- check-jni-sanitizers ((dir str) (rt-obj str) (liba str) (args (list str))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -428,7 +528,7 @@
       (let* ((bin (cat dir "/jni_asan"))
              (flags (append (list "-O1" "-fno-sanitize-recover=all") (san/sanitizer-flags 'asan-ubsan)))
              (c (link-jni-bin cc flags rt-obj liba bin))
-             (r (if (fx= (at c 0) 0) (sh/exec-cmd (cons bin args) "") c))
+             (r (if (fx= (at c 0) 0) (sh/exec-timeout 60 nil (cons bin args) "") c))
              (rf (run-jni-faults cc flags rt-obj liba (cat dir "/jni_asan_faults"))))
         (if (and (jni-run-ok-p r) (jni-faults-ok-p rf))
           (progn (print "[PASS] mobile jni ASan+UBSan") (cons 0 0))
@@ -474,7 +574,7 @@
                            (c1 (link-jni-bin cl (list "-Os") rt-obj liba b-cl))
                            (r1 (cond ((not (car spf)) (vec 1 "" (cat "speech fixtures: " wp)))
                                      ((not (car vif)) (vec 1 "" (cat "vision fixture: " ip)))
-                                     ((fx= (at c1 0) 0) (sh/exec-cmd (list b-cl uni-path wp vp ip) ""))
+                                     ((fx= (at c1 0) 0) (sh/exec-timeout 60 nil (list b-cl uni-path wp vp ip) ""))
                                      (t (vec 1 "" (at c1 2)))))
                            (r-u (if (fx= (at c1 0) 0) (sh/exec-cmd (list b-cl) "") (vec 1 "" "build failed")))
                            (r-ev (if (and (fx= (at c1 0) 0) (car spf))
@@ -482,11 +582,11 @@
                                    (vec 0 "" "skipped")))
                            (c2 (link-jni-bin cl (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined")
                                              rt-obj liba b-ub))
-                           (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-ub uni-path wp vp ip) "") (vec 1 "" (at c2 2))))
+                           (r2 (if (fx= (at c2 0) 0) (sh/exec-timeout 60 nil (list b-ub uni-path wp vp ip) "") (vec 1 "" (at c2 2))))
                            (c3 (if (null gc) (vec 0 "" "")
                                  (link-jni-bin gc (list "-Os") rt-obj liba b-gc)))
                            (r3 (cond ((null gc) (vec 0 "" ""))
-                                     ((fx= (at c3 0) 0) (sh/exec-cmd (list b-gc model-path wp vp ip) ""))
+                                     ((fx= (at c3 0) 0) (sh/exec-timeout 60 nil (list b-gc model-path wp vp ip) ""))
                                      (t (vec 1 "" (at c3 2)))))
                            (sk (if (null gc) (progn (print "[SKIP] mobile jni shim gcc: gcc not found") 1) 0)))
                       (if (and (jni-run-ok-p r1) (fx= (at r-u 0) 2) (fx= (at r-ev 0) 1)
@@ -495,6 +595,7 @@
                         (let ((rv (check-jni-valgrind b-cl b-flt uni-path wp vp ip))
                               (rs (check-jni-sanitizers dir rt-obj liba (list uni-path wp vp ip))))
                           (print (cat "[PASS] mobile jni shim (clang, UBSan-trap" (cat (if (null gc) "): " ", gcc): ") (s/replace-all (s/trim (at r1 1)) "\n" " | "))))
+                          (print "[PASS] mobile jni corners: 4095/4096/NUL, empty/null/oversized token bytes, INT_MAX cap, int/float alignment, retired ABA")
                           (print (cat "[PASS] mobile jni faults (clang UBSan-trap" (if (null gc) "" ", gcc") "): " (want-faults)))
                           (cons (fx+ (car rv) (car rs)) (fx+ sk (fx+ (cdr rv) (cdr rs)))))
                         (progn (print-err (cat "[FAIL] mobile jni shim: r1="
