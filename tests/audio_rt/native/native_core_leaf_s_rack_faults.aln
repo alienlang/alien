@@ -1,0 +1,273 @@
+;;; tests/audio_rt/native/native_core_leaf_s_rack_faults.aln -- Faults of the swap-rack leaf for native_core_leaf_s_test.aln.
+;;; Each row has a name, the assertion of native_core_leaf_s_rack_cases.aln that must reject it, and one edit of the leaf as
+;;; an anchor, which must be unique, and its replacement. A label that ends in "trapped" means that the leaf stopped on a
+;;; null pointer that it should have refused.
+
+(module native.native_core_leaf_s_rack_faults
+  (export rack-mutants)
+
+  ;; Slabs and slots.
+  (def- slot-faults () -> (list (vec str))
+    (list
+      (vec "slot-swapped" "init failure calls"
+           "(if (= i 0) (return (ptr-field adsp_swap_rack slot0 r)))"
+           "(if (= i 1) (return (ptr-field adsp_swap_rack slot0 r)))")
+      (vec "free-unguarded" "init failure calls"
+           "  (if (!= (field-get adsp_swap_slot slab s) 0)\n    (slab-free (field-get adsp_swap_slot slab s) (field-get adsp_swap_slot slab_cap_bytes s) (field-get adsp_swap_slot mlocked s)))\n  (c-memset"
+           "  (slab-free (field-get adsp_swap_slot slab s) (field-get adsp_swap_slot slab_cap_bytes s) (field-get adsp_swap_slot mlocked s))\n  (c-memset")
+      (vec "free-skips-unlocked" "stale free calls"
+           "(def- slot-free ((s (ptr adsp_swap_slot mut))) -> void\n  (if (!= (field-get adsp_swap_slot slab s) 0)"
+           "(def- slot-free ((s (ptr adsp_swap_slot mut))) -> void\n  (if (!= (field-get adsp_swap_slot mlocked s) 0)")
+      (vec "free-by-size" "init failure calls"
+           "(slab-free (field-get adsp_swap_slot slab s) (field-get adsp_swap_slot slab_cap_bytes s) (field-get adsp_swap_slot mlocked s)))\n  (c-memset"
+           "(slab-free (field-get adsp_swap_slot slab s) (field-get adsp_swap_slot slab_bytes s) (field-get adsp_swap_slot mlocked s)))\n  (c-memset")
+      (vec "free-keeps-slot" "init failure calls" "(c-memset (ptr-addr s) 0 (sizeof adsp_swap_slot))" "(c-memset (ptr-addr s) 0 184)")
+      (vec "slot-begin-skipped" "init calls"
+           "(!= (slot-begin s (sizeof adsp_swap_slot) nb na) 0)"
+           "(and (!= (field-get adsp_swap_slot slab s) 0) (>= (field-get adsp_swap_slot slab_cap_bytes s) nb) (>= (field-get adsp_swap_slot slab_align s) na))")
+      (vec "slot-need-one" "init calls" "(sizeof adsp_swap_slot) nb na)" "(sizeof adsp_swap_slot) 1 na)")
+      (vec "slot-any-align" "init calls" "(sizeof adsp_swap_slot) nb na)" "(sizeof adsp_swap_slot) nb 1)")
+      (vec "reuse-dirty" "prepare again calls" "(c-memset (field-get adsp_swap_slot slab s) 0 nb)" "(c-memset (field-get adsp_swap_slot slab s) 0 1)")
+      (vec "grow-leaks" "resize calls" "(return 0)))\n  (if (!= (field-get adsp_swap_slot slab s) 0)" "(return 0)))\n  (if (= 0 1)")
+      (vec "grow-frees-new-size" "resize calls"
+           "(slab-free (field-get adsp_swap_slot slab s) (field-get adsp_swap_slot slab_cap_bytes s) (field-get adsp_swap_slot mlocked s)))\n  (field-put!"
+           "(slab-free (field-get adsp_swap_slot slab s) nb (field-get adsp_swap_slot mlocked s)))\n  (field-put!")
+      (vec "grow-frees-by-size" "resize calls"
+           "(slab-free (field-get adsp_swap_slot slab s) (field-get adsp_swap_slot slab_cap_bytes s) (field-get adsp_swap_slot mlocked s)))\n  (field-put!"
+           "(slab-free (field-get adsp_swap_slot slab s) (field-get adsp_swap_slot slab_bytes s) (field-get adsp_swap_slot mlocked s)))\n  (field-put!")
+      (vec "grow-frees-unlocked" "resize calls"
+           "(slab-free (field-get adsp_swap_slot slab s) (field-get adsp_swap_slot slab_cap_bytes s) (field-get adsp_swap_slot mlocked s)))\n  (field-put!"
+           "(slab-free (field-get adsp_swap_slot slab s) (field-get adsp_swap_slot slab_cap_bytes s) 0))\n  (field-put!")
+      (vec "grow-frees-none" "init calls" "(return 0)))\n  (if (!= (field-get adsp_swap_slot slab s) 0)" "(return 0)))\n  (if (= 0 0)")
+      (vec "grow-keeps-freed-slab" "grow failure slot" "(field-put! adsp_swap_slot slab s 0)" "")
+      (vec "grow-keeps-capacity" "grow failure slot" "(field-put! adsp_swap_slot slab_cap_bytes s 0)" "")
+      (vec "grow-keeps-lock" "grow failure slot" "(field-put! adsp_swap_slot mlocked s 0)" "")
+      (vec "alloc-swapped" "init status" "(slab-alloc nb na (slot-addr locked))" "(slab-alloc na nb (slot-addr locked))")
+      (vec "alloc-failure-ignored" "init failure status" "(if (= mem 0) (return -1))" "")
+      (vec "capacity-lost" "init slot" "(field-put! adsp_swap_slot slab_cap_bytes s nb)" "(field-put! adsp_swap_slot slab_cap_bytes s 0)")
+      (vec "lock-lost" "init slot" "(field-put! adsp_swap_slot mlocked s locked)" "")))
+
+  ;; Starting a kernel, pausing the producer and checking the standby slot.
+  (def- setup-faults () -> (list (vec str))
+    (list
+      (vec "vtable-short" "init vtable" "(shr (sizeof adsp_kernel_vtable) 3)" "17")
+      (vec "setup-other-slot" "init calls"
+           "(if (= i 0) (ptr-field adsp_swap_rack slot0 r) (ptr-field adsp_swap_rack slot1 r)))\n         (nb"
+           "(if (= i 0) (ptr-field adsp_swap_rack slot1 r) (ptr-field adsp_swap_rack slot0 r)))\n         (nb")
+      (vec "init-status-ignored" "init failure status"
+           "(set! rc (call-fn-ptr (field-get adsp_kernel_vtable init vt) (field-get adsp_swap_slot slab s) rate))"
+           "(set! rc (* 0 (call-fn-ptr (field-get adsp_kernel_vtable init vt) (field-get adsp_swap_slot slab s) rate)))")
+      (vec "prefault-status-ignored" "init failure status"
+           "(set! rc (call-fn-ptr (field-get adsp_kernel_vtable prefault vt) (field-get adsp_swap_slot slab s)))"
+           "(set! rc (* 0 (call-fn-ptr (field-get adsp_kernel_vtable prefault vt) (field-get adsp_swap_slot slab s))))")
+      (vec "prefault-skipped" "init calls" "(set! rc (call-fn-ptr (field-get adsp_kernel_vtable prefault vt) (field-get adsp_swap_slot slab s)))" "")
+      (vec "vtable-before-status" "prepare failure vtable"
+           "(if (!= rc 0) (return rc))\n    (call-leaf copy-vtable s vt)"
+           "(call-leaf copy-vtable s vt)\n    (if (!= rc 0) (return rc))")
+      (vec "frames-from-latency" "init slot"
+           "(field-put! adsp_swap_slot max_frames s (call-fn-ptr (field-get adsp_kernel_vtable max_frames vt)))"
+           "(field-put! adsp_swap_slot max_frames s (call-fn-ptr (field-get adsp_kernel_vtable latency_frames vt)))")
+      (vec "channels-swapped" "init slot"
+           "(field-put! adsp_swap_slot ch_in s (call-fn-ptr (field-get adsp_kernel_vtable channels_in vt)))"
+           "(field-put! adsp_swap_slot ch_in s (call-fn-ptr (field-get adsp_kernel_vtable channels_out vt)))")
+      (vec "never-initialized" "init slot" "(field-put! adsp_swap_slot initialized s 1)" "")
+      (vec "pause-ignored" "prepare timeout"
+           "(return (if (!= (producer-pause (ptr-field adsp_swap_rack prod_gate r) 50000000) 0) 0 -7))"
+           "(return (* 0 (producer-pause (ptr-field adsp_swap_rack prod_gate r) 50000000)))")
+      (vec "pause-too-short" "prepare calls" "prod_gate r) 50000000)" "prod_gate r) 5000000)")
+      (vec "standby-state-dropped" "prepare in flight" "(bit-or flags (shl (call-leaf load-state r) 8))" "flags")
+      (vec "channels-truncated" "prepare mismatch calls" "(if (> n 256) 65535 n)" "(bit-and n 255)")
+      (vec "channels-off-by-one" "prepare mismatch calls" "(> n 256)" "(> n 257)")))
+
+  ;; Init.
+  (def- init-faults () -> (list (vec str))
+    (list
+      (vec "init-null-rack" "null rack trapped" "(ptr-null? r) (ptr-null? vt) (= sample_rate 0)" "(ptr-null? vt) (= sample_rate 0)")
+      (vec "init-null-kernel" "init refusal calls" "(ptr-null? r) (ptr-null? vt) (= sample_rate 0)" "(ptr-null? r) (= sample_rate 0)")
+      (vec "init-rate-unchecked" "init refusal calls" "(= sample_rate 0) " "")
+      (vec "init-no-frames" "init refusal calls" "(= max_frames 0) (> max_frames 4096)" "(> max_frames 4096)")
+      (vec "init-frames-off-by-one" "init refusal calls" "(> max_frames 4096)" "(> max_frames 4097)")
+      (vec "init-largest-refused" "init largest block" "(> max_frames 4096)" "(>= max_frames 4096)")
+      (vec "init-kernel-unchecked" "init bad kernel" "(if (= (vtable-ok vt 4096) 0) (return -2))" "(vtable-ok vt 4096)")
+      (vec "init-channels-unchecked" "init bad channels"
+           "(if (= (init-check sample_rate max_frames vt_frames ci co) 0) (return -2))"
+           "(init-check sample_rate max_frames vt_frames ci co)")
+      (vec "init-rack-dirty" "init calls"
+           "(c-memset (ptr-addr r) 0 (sizeof adsp_swap_rack))\n    (let* ((n i64"
+           "(c-memset (ptr-addr r) 0 488)\n    (let* ((n i64")
+      (vec "fade-buffer-mono" "init calls" "(n i64 (* co max_frames))" "(n i64 max_frames)")
+      (vec "fade-alloc-unchecked" "init failure status" "(if (or (= buf 0) (= ptrs 0))" "(if (= buf 0)")
+      (vec "fade-alloc-leaks" "init failure calls" "          (call-leaf free-fades buf ptrs)\n          (return -1)" "          (return -1)")
+      (vec "init-failure-leaks-slab" "init failure calls"
+           "(call-leaf slot-free (call-leaf slot-at r 0))\n            (call-leaf free-fades buf ptrs)"
+           "(call-leaf free-fades buf ptrs)")
+      (vec "init-failure-leaks-fades" "init failure calls"
+           "(call-leaf slot-free (call-leaf slot-at r 0))\n            (call-leaf free-fades buf ptrs)"
+           "(call-leaf slot-free (call-leaf slot-at r 0))")
+      (vec "init-dims-swapped" "init calls" "(bit-or (shl ci 16) (shl co 32))" "(bit-or (shl co 16) (shl ci 32))")))
+
+  ;; Reclaiming, preparing and setting parameters.
+  (def- prepare-faults () -> (list (vec str))
+    (list
+      (vec "reclaim-any-state" "reclaim nothing" "(if (!= (call-leaf load-state r) 3) (return 0))" "(if (< (call-leaf load-state r) 2) (return 0))")
+      (vec "reclaim-refusal-ignored" "prepare stuck swap"
+           "(if (= (reclaim-apply r (sizeof adsp_swap_rack) (call-leaf load-active r)) 0) (return 0))"
+           "(reclaim-apply r (sizeof adsp_swap_rack) (call-leaf load-active r))")
+      (vec "reclaim-stuck" "prepare reclaim" "(atomic-store-u32! state 0 0 :release)" "(atomic-store-u32! state 0 2 :release)")
+      (vec "reclaim-relaxed" "prepare reclaim atomics" "(atomic-store-u32! state 0 0 :release)" "(atomic-store-u32! state 0 0 :relaxed)")
+      (vec "prepare-null-rack" "null rack trapped"
+           "(if (ptr-null? r) (return -2))\n  (if (!= (field-get adsp_swap_rack failed r) 0) (return -7))\n"
+           "(if (!= (field-get adsp_swap_rack failed r) 0) (return -7))\n")
+      (vec "prepare-failed-rack" "prepare failed rack"
+           "(if (!= (field-get adsp_swap_rack failed r) 0) (return -7))\n  (if (ptr-null? new_vt)"
+           "(if (ptr-null? new_vt)")
+      (vec "prepare-null-kernel" "prepare no kernel calls" "(if (ptr-null? new_vt) (return -2))" "")
+      (vec "prepare-kernel-unchecked" "prepare bad kernel" "(if (= (vtable-ok new_vt 4096) 0) (return -2))" "(vtable-ok new_vt 4096)")
+      (vec "prepare-no-reclaim" "prepare stuck swap calls" "(call-leaf adsp_swap_rack_poll_reclaim r)\n        (set! sb" "(set! sb")
+      (vec "prepare-stuck-swap" "prepare stuck swap" "(if (= sb 2) (return -3))" "")
+      (vec "prepare-error-ignored" "standby error"
+           "(if (= sb 2) (return -3))\n    (if (< sb 0) (return sb))"
+           "(if (= sb 2) (return -3))\n    (if (< sb -2) (return sb))")
+      (vec "prepare-timeout-ignored" "prepare timeout"
+           "(if (!= (call-leaf pause-producer r) 0) (return -7))\n    (field-put! adsp_swap_rack standby_ready r 0)\n    (let"
+           "(call-leaf pause-producer r)\n    (field-put! adsp_swap_rack standby_ready r 0)\n    (let")
+      (vec "prepare-ready-early" "prepare again calls" "(field-put! adsp_swap_rack standby_ready r 0)\n    (let" "(let")
+      (vec "prepare-always-ready" "grow failure control" "(if (= rc 0) 1 0)" "1")
+      (vec "prepare-stays-paused" "prepare calls"
+           "(field-put! adsp_swap_rack standby_ready r (if (= rc 0) 1 0))\n      (producer-resume (ptr-field adsp_swap_rack prod_gate r))"
+           "(field-put! adsp_swap_rack standby_ready r (if (= rc 0) 1 0))")
+      (vec "param-null-rack" "null rack trapped"
+           "-> i32\n  (attrs (visibility default))\n  (if (ptr-null? r) (return -2))\n  (let ((sb i64 (call-leaf check-standby r 0 0 0)))"
+           "-> i32\n  (attrs (visibility default))\n  (let ((sb i64 (call-leaf check-standby r 0 0 0)))")
+      (vec "param-active-slot" "param status"
+           "(s (ptr adsp_swap_slot mut) (call-leaf slot-at r sb))"
+           "(s (ptr adsp_swap_slot mut) (call-leaf slot-at r (- 1 sb)))")
+      (vec "param-status-lost" "param status"
+           "param_id value)))\n      (producer-resume (ptr-field adsp_swap_rack prod_gate r))\n      (return rc)"
+           "param_id value)))\n      (producer-resume (ptr-field adsp_swap_rack prod_gate r))\n      (return 0)")))
+
+  ;; Committing, aborting, freeing and destroying.
+  (def- control-faults () -> (list (vec str))
+    (list
+      (vec "commit-null-rack" "null rack trapped"
+           "(def- commit-swap ((r (ptr adsp_swap_rack mut)) (fade i64) (warm i64)) -> i64\n  (if (ptr-null? r) (return -2))"
+           "(def- commit-swap ((r (ptr adsp_swap_rack mut)) (fade i64) (warm i64)) -> i64")
+      (vec "warm-active-ignored" "warm atomics" "(if (and (!= warm 0) (= state 3)) (call-leaf load-active r) 0)" "0")
+      (vec "cold-reads-active" "commit unreclaimed calls" "(and (!= warm 0) (= state 3))" "(= state 3)")
+      (vec "commit-error-ignored" "commit in flight" "(if (!= rc 0) (return rc))\n    (let* ((gen" "(let* ((gen")
+      (vec "generation-frozen" "commit atomics" "(atomic-xadd-u32! gen 0 1 :relaxed)" "(atomic-xadd-u32! gen 0 0 :relaxed)")
+      (vec "generation-twice" "commit atomics" "(atomic-xadd-u32! gen 0 1 :relaxed)" "(atomic-xadd-u32! gen 0 2 :relaxed)")
+      (vec "commit-skips-pending" "commit atomics" "(atomic-store-u32! state_word 0 1 :release)" "(atomic-store-u32! state_word 0 2 :release)")
+      (vec "commit-relaxed" "commit atomics" "(atomic-store-u32! state_word 0 1 :release)" "(atomic-store-u32! state_word 0 1 :relaxed)")
+      (vec "warm-is-cold" "warm status" "(call-leaf commit-swap r xfade_frames 1)" "(call-leaf commit-swap r xfade_frames 0)")
+      (vec "cold-is-warm" "commit calls" "(call-leaf commit-swap r xfade_frames 0)" "(call-leaf commit-swap r xfade_frames 1)")
+      (vec "fade-length-dropped" "commit calls" "(call-leaf commit-swap r xfade_frames 0)" "(call-leaf commit-swap r 0 0)")
+      (vec "abort-null-rack" "null rack calls"
+           "(if (ptr-null? r) (return -2))\n  (return (abort-pending r (sizeof adsp_swap_rack)))"
+           "(return (abort-pending r (sizeof adsp_swap_rack)))")
+      (vec "free-no-reclaim" "free status" "(call-leaf adsp_swap_rack_poll_reclaim r)\n  (let" "(let")
+      (vec "free-in-flight" "standby error"
+           "(let ((sb i64 (call-leaf check-standby r 1 0 0)))\n    (if (< sb 0) (return sb))"
+           "(let ((sb i64 (call-leaf check-standby r 1 0 0)))\n    (if (< sb -3) (return sb))")
+      (vec "free-keeps-ready" "free control" "(field-put! adsp_swap_rack standby_ready r 0)\n    (call-leaf slot-free" "(call-leaf slot-free")
+      (vec "free-active-slot" "free empty standby calls"
+           "(call-leaf slot-free (call-leaf slot-at r sb))"
+           "(call-leaf slot-free (call-leaf slot-at r (- 1 sb)))")
+      (vec "destroy-null-rack" "null rack trapped"
+           "(if (ptr-null? r) (return -2))\n  (if (= (field-get adsp_swap_rack failed r) 0)\n"
+           "(if (= (field-get adsp_swap_rack failed r) 0)\n")
+      (vec "destroy-failed-rack" "destroy failed rack" "(if (= (field-get adsp_swap_rack failed r) 0)\n" "(if (= 0 0)\n")
+      (vec "destroy-timeout-ignored" "destroy timeout" "(if (= (call-leaf pause-producer r) 0)" "(if (<= (call-leaf pause-producer r) 0)")
+      (vec "destroy-leaks-standby" "destroy calls" "(call-leaf slot-free (call-leaf slot-at r 1))" "")
+      (vec "destroy-leaks-fades" "destroy calls"
+           "(call-leaf free-fades (field-get adsp_swap_rack xfade_buf r) (field-get adsp_swap_rack xfade_ptrs r))"
+           "")
+      (vec "destroy-keeps-rack" "destroy calls"
+           "(field-get adsp_swap_rack xfade_ptrs r))\n        (c-memset (ptr-addr r) 0 (sizeof adsp_swap_rack))"
+           "(field-get adsp_swap_rack xfade_ptrs r))\n        (c-memset (ptr-addr r) 0 384)")
+      (vec "destroy-not-latched" "destroy timeout control" "(field-put! adsp_swap_rack failed r 1)" "")))
+
+  ;; Rendering.
+  (def- render-faults () -> (list (vec str))
+    (list
+      (vec "silence-null-row" "refused block trapped" "(if (or (ptr-null? outs) (= frames 0)) (return))" "(if (= frames 0) (return))")
+      (vec "silence-empty-block" "silence nothing calls" "(if (or (ptr-null? outs) (= frames 0)) (return))" "(if (ptr-null? outs) (return))")
+      (vec "fill-input-channels" "process calls" "(chans i64 (field-get adsp_swap_rack ch_out r))" "(chans i64 (field-get adsp_swap_rack ch_in r))")
+      (vec "fill-from-second" "process calls" "(let ((c i64 0) (chans" "(let ((c i64 1) (chans")
+      (vec "kernel-slot-swapped" "process calls"
+           "(if (= i 0) (ptr-field adsp_swap_rack slot0 r) (ptr-field adsp_swap_rack slot1 r))))\n    (return (call-fn-ptr (field-get adsp_kernel_vtable process"
+           "(if (= i 0) (ptr-field adsp_swap_rack slot1 r) (ptr-field adsp_swap_rack slot0 r))))\n    (return (call-fn-ptr (field-get adsp_kernel_vtable process")
+      (vec "done-active-lost" "fade atomics" "(atomic-store-u32! active 0 act :release)" "")
+      (vec "done-state-first" "fade atomics"
+           "(atomic-store-u32! active 0 act :release)\n    (atomic-store-u32! state 0 3 :release)"
+           "(atomic-store-u32! state 0 3 :release)\n    (atomic-store-u32! active 0 act :release)")
+      (vec "done-relaxed" "fade atomics" "(atomic-store-u32! state 0 3 :release)" "(atomic-store-u32! state 0 3 :relaxed)")
+      (vec "fade-active-first" "fade calls"
+           "(rc_new i64 (call-leaf run-kernel r (- 1 act) ins fades frames))\n           (rc_old i64 (call-leaf run-kernel r act ins outs frames))"
+           "(rc_old i64 (call-leaf run-kernel r act ins outs frames))\n           (rc_new i64 (call-leaf run-kernel r (- 1 act) ins fades frames))")
+      (vec "fade-statuses-swapped" "failed fade calls" "rc_old rc_new frames)))\n      (cond" "rc_new rc_old frames)))\n      (cond")
+      (vec "rollback-promotes" "failed fade atomics" "((= step 1) (call-leaf publish-done r act)" "((= step 1) (call-leaf publish-done r (- 1 act))")
+      (vec "promote-rolls-back" "failed fade atomics"
+           "(call-leaf publish-done r (- 1 act))\n         (call-leaf fill-outs"
+           "(call-leaf publish-done r act)\n         (call-leaf fill-outs")
+      (vec "promote-keeps-old" "failed fade calls" "(call-leaf fill-outs r outs (ptr-addr fades) frames)" "")
+      (vec "both-fail-keeps-audio" "failed fade calls" "(call-leaf fill-outs r outs 0 frames)\n         (return rc_old)" "(return rc_old)")
+      (vec "both-fail-succeeds" "failed fade status" "(return rc_old)" "(return 0)")
+      (vec "blend-total-off-by-one" "fade calls"
+           "(blend outs fades step (field-get adsp_swap_rack xfade_total r) frames"
+           "(blend outs fades step (+ (field-get adsp_swap_rack xfade_total r) 1) frames")
+      (vec "blend-late-total" "fade calls" "(field-get adsp_swap_rack xfade_total r)" "(field-get adsp_swap_rack req_xfade_frames r)")
+      (vec "blend-reversed" "fade calls" "(blend outs fades step" "(blend fades outs step")
+      (vec "fade-stands-still" "fade calls" "(shr step 32)" "0")
+      (vec "fade-never-ends" "fade atomics"
+           "(if (!= (fade-done r (sizeof adsp_swap_rack) (shr step 32)) 0) (call-leaf publish-done r (- 1 act)))"
+           "(fade-done r (sizeof adsp_swap_rack) (shr step 32))")
+      (vec "fade-ends-on-old" "fade atomics"
+           "(call-leaf publish-done r (- 1 act)))\n      (return 0)"
+           "(call-leaf publish-done r act))\n      (return 0)")
+      (vec "process-null-rack" "null rack trapped" "(if (ptr-null? r) (return -2))\n  (let ((v i64" "(let ((v i64")
+      (vec "refusal-ignored" "refused block calls" "(if (< v 0)" "(if (< v -2)")
+      (vec "null-channel-keeps-audio" "refused block calls" "(if (= v -1) (call-leaf fill-outs r outs 0 frames))" "")
+      (vec "empty-block-refused" "refused block" "(return (if (= v -2) 0 -2))" "(return -2)")
+      (vec "bad-block-accepted" "refused block" "(return (if (= v -2) 0 -2))" "(return 0)")
+      (vec "active-from-state" "process calls" "(act i64 (shr begun 32))" "(act i64 (bit-and begun 1))")
+      (vec "fade-not-started" "fade calls" "(if (= (bit-and begun 4294967295) 2) (return" "(if (= begun 2) (return")
+      (vec "positive-status-passes" "process calls"
+           "(let ((rc i64 (call-leaf run-kernel r act ins outs frames)))\n      (if (!= rc 0)"
+           "(let ((rc i64 (call-leaf run-kernel r act ins outs frames)))\n      (if (< rc 0)")
+      (vec "error-keeps-audio" "process calls" "(call-leaf fill-outs r outs 0 frames)\n          (count-event" "(count-event")
+      (vec "error-uncounted" "process calls" "(count-event r (sizeof adsp_swap_rack) (offsetof adsp_swap_rack process_errors))" "")
+      (vec "error-miscounted" "process calls" "(offsetof adsp_swap_rack process_errors)" "(offsetof adsp_swap_rack swap_errors)")))
+
+  ;; Events, and the orders of the shared loads.
+  (def- event-faults () -> (list (vec str))
+    (list
+      (vec "push-null-rack" "null rack trapped"
+           "(if (ptr-null? r) (return -2))\n  (if (or (= (field-get adsp_swap_rack max_frames r) 0)"
+           "(if (or (= (field-get adsp_swap_rack max_frames r) 0)")
+      (vec "push-stopped-rack" "push stopped rack"
+           "(or (= (field-get adsp_swap_rack max_frames r) 0) (and (ptr-null? evs) (> n 0)))"
+           "(and (ptr-null? evs) (> n 0))")
+      (vec "push-null-events" "push no events" "(and (ptr-null? evs) (> n 0))" "(= 0 1)")
+      (vec "push-empty-refused" "push empty" "(and (ptr-null? evs) (> n 0))" "(ptr-null? evs)")
+      (vec "push-empty-enters" "push refusal calls" "(if (= n 0) (return 0))" "")
+      (vec "push-paused" "push paused"
+           "(if (= (producer-enter (ptr-field adsp_swap_rack prod_gate r)) 0) (return -3))"
+           "(producer-enter (ptr-field adsp_swap_rack prod_gate r))")
+      (vec "push-slot-swapped" "push calls"
+           "(if (= i 0) (ptr-field adsp_swap_rack slot0 r) (ptr-field adsp_swap_rack slot1 r))))\n    (return (call-fn-ptr (field-get adsp_kernel_vtable ring_push_n"
+           "(if (= i 0) (ptr-field adsp_swap_rack slot1 r) (ptr-field adsp_swap_rack slot0 r))))\n    (return (call-fn-ptr (field-get adsp_kernel_vtable ring_push_n")
+      (vec "fanout-skips-slot-0" "push calls" "(if (>= sb 0)\n      (let ((rc2" "(if (> sb 0)\n      (let ((rc2")
+      (vec "fanout-error-ignored" "push status" "(if (= rc 0) (set! rc rc2))" "(if (= rc2 0) (set! rc rc2))")
+      (vec "fanout-error-wins" "push status" "(if (= rc 0) (set! rc rc2))" "(set! rc rc2)")
+      (vec "push-stays-active" "push calls" "(producer-leave (ptr-field adsp_swap_rack prod_gate r))" "")
+      (vec "push-leaves-by-resume" "push calls"
+           "(extern-c producer-leave ((pg (ptr adsp_producer_gate mut))) -> void \"adsp_producer_leave\")"
+           "(extern-c producer-leave ((pg (ptr adsp_producer_gate mut))) -> void \"adsp_producer_resume\")")
+      (vec "state-relaxed" "prepare reclaim atomics" "(atomic-load-u32 state 0 :acquire)" "(atomic-load-u32 state 0 :relaxed)")
+      (vec "active-relaxed" "prepare reclaim atomics" "(atomic-load-u32 active 0 :acquire)" "(atomic-load-u32 active 0 :relaxed)")))
+
+  ;; Every fault, in the order of the leaf.
+  (def rack-mutants () -> (list (vec str))
+    (append (slot-faults) (append (setup-faults) (append (init-faults) (append (prepare-faults)
+      (append (control-faults) (append (render-faults) (event-faults)))))))))

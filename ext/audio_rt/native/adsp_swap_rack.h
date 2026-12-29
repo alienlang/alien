@@ -168,8 +168,8 @@ int adsp_swap_rack_free_standby(struct adsp_swap_rack *r);
  * Note: resumes warm standby DSP state (filter/delay/ring state preserved); call prepare() for fresh state. */
 int adsp_swap_rack_commit_warm(struct adsp_swap_rack *r, uint32_t xfade_frames);
 
-/* Real-time audio thread callback (zero heap allocation, zero syscalls, zero locks; wrapped in
- * ADSP_RT_SCOPE_ENTER/LEAVE). Supports in-place buffers (`ins[c] == outs[c]`). Runs active kernel, or
+/* Real-time audio thread callback (zero heap allocation, zero syscalls, zero locks). A host under the interposer
+ * enters its callback scope first. Supports in-place buffers (`ins[c] == outs[c]`). Runs active kernel, or
  * standby + active with smooth C1 crossfade across arbitrary chunk sizes during swap; rolls back or
  * completes cleanly to DONE on single-kernel error without dropping audio or sticking in CROSSFADING. */
 int32_t adsp_swap_rack_process(struct adsp_swap_rack *r, const float *const *ins,

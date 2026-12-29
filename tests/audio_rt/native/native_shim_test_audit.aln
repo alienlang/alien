@@ -1,63 +1,189 @@
 (module native.native_shim_test_audit
-  (export audit-host-policy-vis audit-shim-leaf check-swap-rack-zero-plt swap-rack-job)
+  (export audit-host-policy-vis audit-shim-leaf check-swap-rack-calls)
   (import audio_rt_host_helpers :only (find-tool tok-at first-defined-dynsym))
   (import sh :as sh)
   (import str :as s)
-  (import audio_rt_pool_helpers :only (Job))
-  (import native.native_shim_test_support :only (c11-cmd check fail find-readelf pass run-out skip total))
+  (import native.native_core_leaf_s_host :only (plant-once))
+  (import native.native_shim_test_support :only (check fail find-readelf pass run-out skip total))
   (import native.native_shim_test_build :only (ran))
 
-  ;; Return t iff `hdr` names a control-thread-only lifecycle function allowed to call libc memset/memcpy.
-  (def- swap-ctrl-fn? ((hdr str)) -> bool
-    (or (s/contains hdr "adsp_swap_slot_free>:")
-        (s/contains hdr "adsp_swap_slot_setup>:")
-        (s/contains hdr "adsp_swap_rack_init>:")
-        (s/contains hdr "adsp_swap_rack_destroy>:")))
+  ;; The public rack functions that must stay free of allocation, locks and system calls, each with every function outside
+  ;; the object that it may reach, sorted, and the number of kernel callbacks behind it.
+  (def- rt-calls () -> (list (tuple str (list str) i64))
+    (list
+      (vec "adsp_swap_rack_process"
+           (list "adsp_s_core_swap_blend" "adsp_s_core_swap_proc_begin" "adsp_s_core_swap_u32_move" "adsp_s_swap_proc_validate"
+                 "adsp_s_swap_proc_xfade_done" "adsp_s_swap_proc_xfade_step" "adsp_s_swap_telemetry_inc") 1)
+      (vec "adsp_swap_rack_push_events" (list "adsp_producer_leave" "adsp_producer_try_enter" "adsp_s_core_swap_push_fanout") 1)
+      (vec "adsp_swap_rack_commit" (list "adsp_s_swap_commit_prep") 0)
+      (vec "adsp_swap_rack_commit_warm" (list "adsp_s_swap_commit_prep") 0)
+      (vec "adsp_swap_rack_abort" (list "adsp_s_core_swap_abort") 0)
+      (vec "adsp_swap_rack_poll_reclaim" (list "adsp_s_swap_reclaim_apply") 0)))
 
-  ;; Scan every function in `objdump -dr` output; return first offending RT line with memcpy/memmove/memset or "".
-  (def- find-rt-mem-reloc ((lines (list str)) (cur-fn str) (in-rt bool)) -> str
-    (if (null lines)
-      ""
+  ;; `sym` without its addend, and without the underscore that Mach-O puts before a C name.
+  (def- bare-sym ((sym str) (macho bool)) -> str
+    (let ((s0 (car (s/split-str (car (s/split-str sym "-0x")) "+0x"))))
+      (if (and macho (s/starts-with s0 "_")) (sub s0 1 (len s0)) s0)))
+
+  ;; What one line of `objdump -dr --no-show-raw-insn` refers to: the symbol of a relocation, the function a branch or
+  ;; address names, "syscall", "indirect" for a call through a register or memory, or "".
+  (def- line-target ((ln str) (macho bool)) -> str
+    (let* ((toks (s/split-ws ln)) (op (tok-at toks 1)) (at0 (string-find ln " <" 0)))
+      (cond
+        ((reloc-line? ln) (bare-sym (tok-at toks 2) macho))
+        ((not (null (member op (list "syscall" "sysenter" "int" "svc")))) "syscall")
+        ((or (not (null (member op (list "blr" "br"))))
+             (and (or (s/starts-with op "call") (s/starts-with op "jmp")) (s/starts-with (tok-at toks 2) "*"))) "indirect")
+        ((fx>= at0 0) (bare-sym (sub ln (fx+ at0 2) (string-find ln ">" at0)) macho))
+        (t ""))))
+
+  ;; Whether a disassembly line is a relocation of ELF or Mach-O.
+  (def- reloc-line? ((ln str)) -> bool
+    (let ((kind (tok-at (s/split-ws ln) 1))) (or (s/starts-with kind "R_") (s/contains kind "_RELOC_"))))
+
+  ;; What each function of the object refers to, in order. The operand of an instruction with a relocation is only a
+  ;; placeholder, so the relocation on the next line replaces it.
+  (type Calls (map str (list str)))
+  (def- call-map ((lines (list str)) (cur str) (macho bool) (acc Calls)) -> Calls
+    (if (null lines) acc
       (let ((ln (car lines)))
-        (cond
-          ((s/contains ln ">:")
-           (find-rt-mem-reloc (cdr lines) ln (not (swap-ctrl-fn? ln))))
-          ((and in-rt (or (s/contains ln "memcpy") (s/contains ln "memmove") (s/contains ln "memset")))
-           (cat cur-fn " -> " (s/trim ln)))
-          (t (find-rt-mem-reloc (cdr lines) cur-fn in-rt))))))
+        (if (s/ends-with ln ">:")
+          (let ((name (bare-sym (sub ln (fx+ (string-find ln "<" 0) 1) (fx- (len ln) 2)) macho))) (call-map (cdr lines) name macho (put acc name nil)))
+          (let ((to (if (and (not (null (cdr lines))) (reloc-line? (cadr lines))) "" (line-target ln macho))))
+            (call-map (cdr lines) cur macho
+                      (if (or (equal to "") (equal cur "")) acc (put acc cur (cons to (map-get-or acc cur nil))))))))))
 
-  ;; Compile `adsp_swap_rack.c` and its core leaves with `cc` for the audit below.
-  (def- swap-rack-obj ((tmp str) (tag str)) -> str (sh/path-join tmp (cat "adsp_swap_rack_" tag ".o")))
-  (def swap-rack-job ((cc str) (root str) (tmp str) (tag str)) -> Job
-    (cons (cat "compile adsp_swap_rack.c (" tag ")")
-          (append (c11-cmd cc root tmp)
-                  (list "-fPIC" "-DADSP_CORE_S=1" "-c" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c") "-o" (swap-rack-obj tmp tag)))))
+  ;; Every function of the object that `todo` can reach.
+  (def- reach ((calls Calls) (todo (list str)) (seen (list str))) -> (list str)
+    (cond ((null todo) seen)
+          ((or (not (has calls (car todo))) (not (null (member (car todo) seen)))) (reach calls (cdr todo) seen))
+          (t (reach calls (append (map-get-or calls (car todo) nil) (cdr todo)) (cons (car todo) seen)))))
 
-  ;; Audit all RT-path functions (incl. helpers) of one compiled swap rack for zero libcalls and zero references to the
-  ;; shim module.
-  (def- audit-swap-rack-one ((od str) (tmp str) (tag str)) -> i64 (!io !exec)
-    (let* ((obj (swap-rack-obj tmp tag))
-           (raw (run-out (list od "-dr" obj) (cat "objdump -dr (" tag ")")))
-           (syms (if raw (run-out (list od "-t" obj) (cat "objdump -t (" tag ")")) nil)))
-      (if (or (null raw) (null syms)) 1
-        (let ((hdr (if (s/contains raw "file format mach-o") "<_adsp_swap_rack_process>:" "<adsp_swap_rack_process>:"))
-              (bad-rt (find-rt-mem-reloc (s/split-lines raw) "" nil)))
-          (cond
-            ((not (s/contains raw hdr)) (fail (cat "objdump -dr (" tag ") missing " hdr)))
-            ((not (equal bad-rt "")) (fail (cat "RT memcpy/memset (" tag "): " bad-rt)))
-            (t (check (not (or (s/contains raw "adsp_s_sh_") (s/contains syms "adsp_s_sh_")))
-                      (cat tag " unexpectedly references adsp_s_sh_* shim leaves"))))))))
+  ;; `xs` with `x`, unless it is there already.
+  (def- add-sym ((x str) (xs (list str))) -> (list str) (if (null (member x xs)) (cons x xs) xs))
 
-  ;; Verify the swap rack across all RT functions (clang + gcc if present): the core leaves are
-  ;; unconditional now, so no configuration may reference the shim module or a libc buffer call.
-  (def check-swap-rack-zero-plt ((tmp str) (objdump (? str)) (gcc (? str))) -> i64 (!io !exec)
-    (if-some (od objdump)
-      (let* ((r0 (audit-swap-rack-one od tmp "clang_core"))
-             (rg (if (null gcc) (skip "(swap rack zero-PLT gcc): gcc not found") (audit-swap-rack-one od tmp "gcc_core"))))
-        (if (fx= (fx+ r0 rg) 0)
-          (pass (cat "adsp_swap_rack RT+helpers 0 memcpy/memset@PLT, core leaves: clang" (if (null gcc) "" "+gcc")))
-          1))
-      (skip "(swap rack zero-PLT): objdump not found")))
+  ;; The functions outside the object, and any system calls, among `targets`, sorted.
+  (def- outside ((calls Calls) (targets (list str)) (acc (list str))) -> (list str)
+    (cond ((null targets) (s/sort-strings acc))
+          ((or (equal (car targets) "indirect") (has calls (car targets))) (outside calls (cdr targets) acc))
+          (t (outside calls (cdr targets) (add-sym (car targets) acc)))))
+
+  ;; Everything that the functions `fns` refer to.
+  (def- refs-of ((calls Calls) (fns (list str))) -> (list str)
+    (if (null fns) nil (append (map-get-or calls (car fns) nil) (refs-of calls (cdr fns)))))
+
+  ;; How often `x` occurs in `xs`, and the members of `xs` that `ys` lacks.
+  (def- count-of ((x str) (xs (list str)) (n i64)) -> i64 (if (null xs) n (count-of x (cdr xs) (if (equal (car xs) x) (fx+ n 1) n))))
+  (def- missing-from ((ys (list str)) (xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((null (member (car xs) ys)) (cons (car xs) (missing-from ys (cdr xs)))) (t (missing-from ys (cdr xs)))))
+
+  ;; "" when the real-time functions of `rows` reach exactly the calls listed for them, or else the first violation.
+  ;; A listed call that the audit can't find also fails, since then it can't read this object.
+  (def- rt-violation ((calls Calls) (rows (list (tuple str (list str) i64)))) -> str
+    (if (null rows) ""
+      (let* ((row (car rows)) (name (at row 0)) (refs (refs-of calls (reach calls (list name) nil)))
+             (got (outside calls refs nil)) (extra (missing-from (at row 1) got)) (lost (missing-from got (at row 1)))
+             (ind (count-of "indirect" refs 0)))
+        (cond ((not (null extra)) (cat name " reaches " (string-join extra ", ")))
+              ((not (null lost)) (cat name " never reaches " (string-join lost ", ")))
+              ((not (fx= ind (at row 2))) (cat name " has " (str ind) " indirect calls, not " (str (at row 2))))
+              (t (rt-violation calls (cdr rows)))))))
+
+  ;; The undefined symbols that `nm -u` lists, sorted.
+  (def- undefined-syms ((lines (list str)) (macho bool) (acc (list str))) -> (list str)
+    (cond ((null lines) (s/sort-strings acc))
+          ((equal (s/trim (car lines)) "") (undefined-syms (cdr lines) macho acc))
+          (t (undefined-syms (cdr lines) macho (add-sym (bare-sym (car (reverse (s/split-ws (car lines)))) macho) acc)))))
+
+  ;; Audit one object's disassembly and undefined symbols. Every import has to show up as a relocation, so that none can
+  ;; hide from the walk.
+  (def- calls-violation ((dis str) (und str) (macho bool)) -> str
+    (let* ((calls (call-map (s/split-lines dis) "" macho (map))) (seen (outside calls (refs-of calls (map-keys calls)) nil))
+           (want (undefined-syms (s/split-lines und) macho nil)))
+      (if (equal seen want) (rt-violation calls (rt-calls))
+        (cat "relocations name (" (string-join seen ", ") "), but nm lists (" (string-join want ", ") ")"))))
+
+  ;; Faults for the audit: a tag, the violation each must cause, and edits as anchor and replacement. The first two
+  ;; plant a call in the callback itself, and the others hide it in a helper, whose name a Mach-O object doesn't keep.
+  (def- call-faults () -> (list (tuple str str (list (pair str str))))
+    (list
+      (vec "malloc in the callback" "adsp_swap_rack_process reaches malloc"
+           (list (cons "(extern-c c-free " "(extern-c c-malloc ((n u64)) -> u64 \"malloc\")\n(extern-c c-free ")
+                 (cons "(let* ((begun i64 (proc-begin" "(let* ((_m i64 (c-malloc 8)) (begun i64 (proc-begin")))
+      (vec "prefault in the callback" "adsp_swap_rack_process reaches adsp_s_prefault"
+           (list (cons "(let* ((begun i64 (proc-begin" "(let* ((_p i64 (prefault 0 0 0)) (begun i64 (proc-begin")))
+      (vec "producer pause in a fade" "adsp_swap_rack_process reaches adsp_producer_pause_and_wait"
+           (list (cons "(call-leaf publish-done r act) (return 0))" "(call-leaf pause-producer r) (call-leaf publish-done r act) (return 0))")))
+      (vec "slot teardown in a push" "adsp_swap_rack_push_events reaches adsp_slab_free, memset"
+           (list (cons "(producer-leave (ptr-field adsp_swap_rack prod_gate r))\n    (return rc)"
+                       "(producer-leave (ptr-field adsp_swap_rack prod_gate r))\n    (call-leaf slot-free (call-leaf slot-at r 1))\n    (return rc)")))
+      (vec "a second kernel call" "adsp_swap_rack_process has 2 indirect calls, not 1"
+           (list (cons "(count-event r " "(call-fn-ptr (field-get adsp_kernel_vtable prefault (ptr-field adsp_swap_slot vt (ptr-field adsp_swap_rack slot0 r))) 0)\n          (count-event r ")))
+      (vec "zeroing removed" "adsp_swap_rack_process never reaches adsp_s_core_swap_u32_move"
+           (list (cons "(move-words (ptr-load-u64 outs c) 0 (if (ptr-null? src) 0 (ptr-load-u64 src c)) 0 frames)" "")))))
+
+  ;; `src` with every edit made, or nil when an anchor is gone or not unique.
+  (def- edited ((src str) (edits (list (pair str str)))) -> (? str)
+    (if (null edits)
+      src
+      (if-some (next (plant-once src (car (car edits)) (cdr (car edits))))
+        (edited next (cdr edits))
+        nil)))
+
+  ;; Compile the rack leaf at `path` for `target` and audit it. Returns the violation, "" when there is none, or nil after
+  ;; reporting that a tool failed.
+  (def- audit-source ((root str) (tmp str) (target str) (path str) (od str) (nm str)) -> (? str) (!io !exec)
+    (let ((obj (sh/path-join tmp (cat "rack_calls_" target ".o"))))
+      (if (null (run-out (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-extern-c" "--allow-fp-simd" "-O2" "--verify-ir"
+                               "--target" target "--file" path "--out-obj" obj) (cat "compile " path " for " target))) nil
+        (let ((dis (run-out (list od "-dr" "--no-show-raw-insn" obj) (cat "objdump -dr " obj)))
+              (und (run-out (list nm "-u" obj) (cat "nm -u " obj))))
+          (if (or (null dis) (null und)) nil (calls-violation dis und (s/contains target "apple")))))))
+
+  ;; Plant each fault and require its violation. Returns the number of failures.
+  (def- fault-failures ((root str) (tmp str) (target str) (src str) (od str) (nm str) (faults (list (tuple str str (list (pair str str))))))
+      -> i64 (!io !fs !exec)
+    (if (null faults) 0
+      (let* ((fault (car faults)) (path (sh/path-join tmp "rack_calls_fault.als")) (text (edited src (at fault 2)))
+             (got (if (null text) nil (progn (write-file path text) (audit-source root tmp target path od nm)))))
+        (fx+ (check (equal got (at fault 1)) (cat "rack call audit (" target ", " (at fault 0) "): expected \"" (at fault 1) "\", got \""
+                                                  (or got "no result") "\""))
+             (fault-failures root tmp target src od nm (cdr faults))))))
+
+  ;; Audit the rack's calls on x86-64 or AArch64 ELF, whichever the host runs, and on arm64 Mach-O, which only LLVM's
+  ;; tools read. Every fault above must be caught on both.
+  (def check-swap-rack-calls ((root str) (tmp str) (target str)) -> i64 (!io !fs !fs-ro !exec)
+    (fx+ (check (calls-parser-selftest) "rack call audit parser controls")
+         (fx+ (check-calls-for root tmp target (or (find-tool "llvm-objdump") (find-tool "objdump")) (or (find-tool "llvm-nm") (find-tool "nm")))
+              (if (equal target "aarch64-apple-darwin") 0
+                (check-calls-for root tmp "aarch64-apple-darwin" (find-tool "llvm-objdump") (find-tool "llvm-nm"))))))
+
+  ;; Audit one target with the shipped leaf and then with each fault.
+  (def- check-calls-for ((root str) (tmp str) (target str) (od (? str)) (nm (? str))) -> i64 (!io !fs !fs-ro !exec)
+    (if (or (null od) (null nm)) (skip (cat "(swap rack calls, " target "): " (if (s/contains target "apple") "llvm-objdump or llvm-nm" "objdump or nm") " not found"))
+      (let* ((leaf (sh/path-join root "ext/audio_rt/native/adsp_swap_rack_leaf_s.als")) (bad (audit-source root tmp target leaf od nm)))
+        (cond ((null bad) 1)
+              ((not (equal bad "")) (fail (cat "rack calls (" target "): " bad)))
+              ((fx= (fault-failures root tmp target (read-file leaf) od nm (call-faults)) 0)
+               (pass (cat "adsp_swap_rack calls, " target ": 6 real-time functions reach only the calls listed for them; "
+                          (str (len (call-faults))) " planted calls caught")))
+              (t 1)))))
+
+  ;; Pure controls on the lines of both objdumps: raw system calls, indirect calls, tail jumps, a placeholder operand
+  ;; that points at the next function, and Mach-O names.
+  (def- calls-parser-selftest () -> bool
+    (let* ((elf (list "0000 <f>:" "  0:  callq  0x5 <g>" "\t\t01:  R_X86_64_PLT32  malloc-0x4" "  5:  jmp  0x9 <h+0x4>" "0009 <g>:"
+                      "  9:  call   *0x80(%rax)" "000b <h>:" "  b:  syscall" "  d:  leaq  0x0(%rip), %rax  # 0x14 <k>" "0014 <k>:"
+                      "  14:  movq  0x0(%rip), %rax" "\t\t17:  R_X86_64_REX_GOTPCRELX  free-0x4"))
+           (calls (call-map elf "" nil (map)))
+           (mach (call-map (list "0000 <_f>:" "  0:  bl  0x0 <_f>" "\t\t00:  ARM64_RELOC_BRANCH26  _malloc" "  4:  b  0x8 <l_xa_1>" "0008 <l_xa_1>:"
+                                 "  8:  blr  x9" "  c:  svc  #0x80") "" t (map))))
+      (and (equal (outside calls (refs-of calls (reach calls (list "f") nil)) nil) (list "free" "malloc" "syscall"))
+           (equal (map-get-or calls "f" nil) (list "h" "malloc"))
+           (equal (map-get-or calls "h" nil) (list "k" "syscall"))
+           (equal (map-get-or calls "g" nil) (list "indirect")) (equal (map-get-or calls "k" nil) (list "free"))
+           (equal (outside mach (refs-of mach (reach mach (list "f") nil)) nil) (list "malloc" "syscall"))
+           (equal (map-get-or mach "l_xa_1" nil) (list "syscall" "indirect")))))
 
   ;; Expected 41 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
   (def- shim-leaf-expected-syms () -> (list str)
@@ -116,16 +242,13 @@
        (car lines))
       (t (first-invalid-external (cdr lines)))))
 
-  ;; Pure controls pin exact names, defined hidden leaves, weak/undefined externals and RT helper libcalls.
+  ;; Pure controls pin exact names, defined hidden leaves and weak/undefined externals.
   (def- audit-parser-selftest () -> bool
     (let* ((nm "adsp_s_sh_core_cfg_ok")
            (good (cat "  12: 0000000000000000 32 FUNC GLOBAL HIDDEN 1 " nm))
            (undef (cat "  12: 0000000000000000 0 NOTYPE GLOBAL HIDDEN UND " nm))
            (weak "  13: 0000000000000000 0 NOTYPE WEAK HIDDEN UND helper")
-           (visible (cat "  12: 0000000000000000 32 FUNC GLOBAL DEFAULT 1 " nm))
-           (rt "00000000 <adsp_swap_rack_process>:")
-           (ctrl "00000000 <adsp_swap_slot_setup>:")
-           (mem "  10: R_X86_64_PLT32 memcpy-0x4"))
+           (visible (cat "  12: 0000000000000000 32 FUNC GLOBAL DEFAULT 1 " nm)))
       (and (has-hidden-sym (list good) nm)
            (not (has-hidden-sym (list undef) nm)) (not (has-hidden-sym (list visible) nm))
            (not (has-hidden-sym (list (cat good "_extra")) nm))
@@ -135,10 +258,7 @@
            (equal (first-invalid-external (list good weak)) weak)
            (equal (first-invalid-external (list visible)) visible)
            (dynsym-row-p (list "12:")) (not (dynsym-row-p (list "12x:")))
-           (not (dynsym-row-p (list ":")))
-           (equal (find-rt-mem-reloc (list ctrl mem rt "  20: R_X86_64_PC32 leaf-0x4") "" nil) "")
-           (not (equal (find-rt-mem-reloc (list ctrl mem rt mem) "" nil) ""))
-           (not (equal (find-rt-mem-reloc (list "00000000 <copy_helper>:" mem) "" nil) "")))))
+           (not (dynsym-row-p (list ":"))))))
 
   ;; Audit the symbols of `obj`: `first-bad` must find no offending row, and every symbol in `want` must be GLOBAL HIDDEN,
   ;; so a missing leaf can't pass just because nothing else escaped either.
@@ -209,5 +329,4 @@
                         (if (null re) nil (list "41 GLOBAL HIDDEN" "leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym")))))
       (cond ((not (fx= (total (list r-nm r-self r-vis r-dso)) 0)) 1)
             ((null ran) (skip "(adsp_shim_leaf_s.o ELF audit: neither nm nor readelf found)"))
-            (t (pass (cat "adsp_shim_leaf_s.o: " (s/join-nonempty ran ", ")))))))
-)
+            (t (pass (cat "adsp_shim_leaf_s.o: " (s/join-nonempty ran ", "))))))))

@@ -120,7 +120,8 @@ given without a file name refer to the `.c` file of the pair:
     `QueryPerformanceFrequency` / `QueryPerformanceCounter` (returning 32-bit Win32 `BOOL`),
     `SwitchToThread`, `Sleep`, `_aligned_malloc`, and `_aligned_free`. Note: `adsp_gate.h` uses GCC `__atomic_*`
     builtins in inline helpers and is shared by Android, Apple, CLAP, swap-rack, and WASAPI.
-  - [`ext/audio_rt/native/adsp_swap_rack.c`](../../../ext/audio_rt/native/adsp_swap_rack.c) (`183` lines) and
+  - [`ext/audio_rt/native/adsp_swap_rack.c`](../../../ext/audio_rt/native/adsp_swap_rack.c) (`185` lines, used only on
+    Windows) and
     [`ext/audio_rt/native/adsp_swap_rack.h`](../../../ext/audio_rt/native/adsp_swap_rack.h) (`348` lines): dual-slot
     hot-swap rack (`struct adsp_swap_rack`, `496` bytes), `f32` smoothstep crossfade loop, 32-bit CAS state machine,
     64-bit relaxed atomic telemetry, indirect calls through `vt.process` / `vt.param_set` / `vt.ring_push_n`, and

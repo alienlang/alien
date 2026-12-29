@@ -1,0 +1,207 @@
+;;; tests/audio_rt/native/native_core_leaf_s_driver_trace.aln -- Random rack operations as one hash, for native_core_leaf_s_test.aln.
+
+(module native.native_core_leaf_s_driver_trace
+  (import native.native_core_leaf_s_driver_state :only (driver-common))
+  (export trace-driver)
+
+  ;; The rack calls bound to their public signatures.
+  (def- trace-abi () -> (list any)
+    '((extern-c rack-init "adsp_swap_rack_init" ((r c-ptr) (vt c-ptr) (sr u32) (mf u32)) -> i32)
+      (extern-c rack-prepare "adsp_swap_rack_prepare" ((r c-ptr) (vt c-ptr) (sr u32)) -> i32)
+      (extern-c rack-param "adsp_swap_rack_prepare_param" ((r c-ptr) (id u32) (value f64)) -> i32)
+      (extern-c rack-commit "adsp_swap_rack_commit" ((r c-ptr) (n u32)) -> i32)
+      (extern-c rack-commit-warm "adsp_swap_rack_commit_warm" ((r c-ptr) (n u32)) -> i32)
+      (extern-c rack-abort "adsp_swap_rack_abort" ((r c-ptr)) -> i32)
+      (extern-c rack-reclaim "adsp_swap_rack_poll_reclaim" ((r c-ptr)) -> i32)
+      (extern-c rack-free-standby "adsp_swap_rack_free_standby" ((r c-ptr)) -> i32)
+      (extern-c rack-process "adsp_swap_rack_process" ((r c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
+      (extern-c rack-push "adsp_swap_rack_push_events" ((r c-ptr) (e c-ptr) (n u32)) -> i32)
+      (extern-c rack-destroy "adsp_swap_rack_destroy" ((r c-ptr)) -> i32)))
+
+  ;; A kernel that folds every call and argument into the hash, so the two racks must also agree on the order of their
+  ;; calls. The words of ctx are hash, slab bytes, alignment, frames, inputs, outputs, init status, prefault status,
+  ;; failing tag (255 fails all), next tag and ABI version. A kernel keeps its tag in the first byte of its slab.
+  (def- trace-kernel () -> (list any)
+    '((def- fold ((c int) (v int)) -> i64 !ffi
+        (ffi-write-i64 c 0 (mod (+ (* (ffi-read-i64 c 0) 1000003) (mod (+ v 4294967296) 2147483647)) 2147483647))
+        0)
+      (def- cfg ((i i64)) -> i64 !ffi (ffi-read-i64 (ffi-state-get) (* i 8)))
+      (def- note ((id i64) (v i64)) -> i64 !ffi (fold (ffi-state-get) id) (fold (ffi-state-get) v) v)
+      (def- k-abi () -> i64 !ffi (note 101 (cfg 10)))
+      (def- k-hash () -> int 1)
+      (def- k-slab () -> i64 !ffi (note 102 (cfg 1)))
+      (def- k-align () -> i64 !ffi (note 103 (cfg 2)))
+      (def- k-max () -> i64 !ffi (note 104 (cfg 3)))
+      (def- k-in () -> i64 !ffi (note 105 (cfg 4)))
+      (def- k-out () -> i64 !ffi (note 106 (cfg 5)))
+      (def- k-zero () -> i64 0)
+      ;; Check that the whole slab is aligned and clear, then dirty its last byte.
+      (def- k-init ((slab int) (sr i64)) -> i64 !ffi
+        (note 107 sr)
+        (note 108 (mod slab (cfg 2)))
+        (dotimes (i (cfg 1)) (if (= (ffi-read-u8 slab i) 0) 0 (note 109 i)))
+        (ffi-write-u8 slab (- (cfg 1) 1) 165)
+        (ffi-write-u8 slab 0 (cfg 9))
+        (cfg 6))
+      (def- k-param ((slab int) (id i64) (v f64)) -> i64 !ffi
+        (note 110 (+ (* id 256) (ffi-read-u8 slab 0)))
+        (note 111 (f64->f32-bits v))
+        (if (= id 9) -5 0))
+      (def- k-blob ((slab int) (id i64) (p int) (n i64)) -> i64 0)
+      (def- k-prefault ((slab int)) -> i64 !ffi (note 112 (ffi-read-u8 slab 0)) (cfg 7))
+      (def- k-position ((slab int) (out int)) -> i64 0)
+      (def- fails ((tag i64)) -> bool !ffi (or (= tag (cfg 8)) (= 255 (cfg 8))))
+      (def- k-push ((slab int) (ev int) (n i64)) -> i64 !ffi
+        (let ((tag (ffi-read-u8 slab 0)))
+          (note 113 (+ (* n 256) tag))
+          (note 114 (ffi-read-u32 ev 4))
+          (if (fails tag) (- 0 tag) 0)))
+      ;; Add the tag, channel and input, reading each input before writing, as an in-place kernel does.
+      (def- k-proc ((slab int) (in int) (out int) (n i64)) -> i64 !ffi
+        (let ((tag (ffi-read-u8 slab 0)))
+          (note 115 (+ (* n 256) tag))
+          (dotimes (c 2)
+            (let ((src (ffi-read-ptr in (* c 8))) (dst (ffi-read-ptr out (* c 8))))
+              (dotimes (f n)
+                (ffi-write-f32 dst (* f 4) (f64+ (f64 (+ (* tag 8) c)) (ffi-read-f32 src (* f 4)))))))
+          (if (fails tag) (- 0 tag) 0)))
+      (def- k-interleaved ((slab int) (in int) (out int) (n i64)) -> i64 0)
+
+      ;; The 18 entries of adsp_kernel_vtable.
+      (def- vtable () -> int !ffi
+        (let ((v (aligned 144)))
+          (ffi-write-ptr v 0 (ffi-callback k-abi () -> u32))
+          (ffi-write-ptr v 8 (ffi-callback k-hash () -> u64))
+          (ffi-write-ptr v 16 (ffi-callback k-slab () -> u32))
+          (ffi-write-ptr v 24 (ffi-callback k-align () -> u32))
+          (ffi-write-ptr v 32 (ffi-callback k-max () -> u32))
+          (ffi-write-ptr v 40 (ffi-callback k-in () -> u32))
+          (ffi-write-ptr v 48 (ffi-callback k-out () -> u32))
+          (ffi-write-ptr v 56 (ffi-callback k-zero () -> u32))
+          (ffi-write-ptr v 64 (ffi-callback k-zero () -> u32))
+          (ffi-write-ptr v 72 (ffi-callback k-init ((p c-ptr) (sr u32)) -> i32))
+          (ffi-write-ptr v 80 (ffi-callback k-param ((p c-ptr) (i u32) (v f64)) -> i32))
+          (ffi-write-ptr v 88 (ffi-callback k-blob ((p c-ptr) (i u32) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 96 (ffi-callback k-blob ((p c-ptr) (i u32) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 104 (ffi-callback k-prefault ((p c-ptr)) -> i32))
+          (ffi-write-ptr v 112 (ffi-callback k-position ((p c-ptr) (q c-ptr)) -> i32))
+          (ffi-write-ptr v 120 (ffi-callback k-push ((p c-ptr) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 128 (ffi-callback k-proc ((p c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 136 (ffi-callback k-interleaved ((p c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+          v))))
+
+  ;; One random operation at a time. b holds the fixture: rack, vtable, input and output pointer arrays, samples, events.
+  (def- trace-steps () -> (list any)
+    '((def- pick ((s int) (xs (vec i64))) -> i64 !ffi (at xs (mod (random32 s) (len xs))))
+      ;; Choose the next kernel. One in four is wild, and the rack must refuse most of those. Any kernel can fail to start.
+      (def- configure ((c int) (s int)) -> i64 !ffi
+        (let ((wild (= (mod (random32 s) 4) 0)))
+          (ffi-write-i64 c 8 (pick s (if wild (vec 1 4097 67108865 0) (vec 128 256 256 4096))))
+          (ffi-write-i64 c 16 (pick s (if wild (vec 128 256 64) (vec 128 128 256 4096))))
+          (ffi-write-i64 c 24 (pick s (if wild (vec 64 63 4097) (vec 64 128 256))))
+          (ffi-write-i64 c 32 (pick s (if wild (vec 2 2 1 258 300) (vec 2))))
+          (ffi-write-i64 c 40 (pick s (if wild (vec 2 2 3 257 258) (vec 2))))
+          (ffi-write-i64 c 48 (pick s (vec 0 0 0 0 0 0 0 -9)))
+          (ffi-write-i64 c 56 (pick s (vec 0 0 0 0 0 0 0 -4)))
+          (ffi-write-i64 c 64 (pick s (vec 0 0 0 0 1 2 3 255)))
+          (ffi-write-i64 c 72 (+ 1 (mod (random32 s) 3)))
+          (ffi-write-i64 c 80 (pick s (if wild (vec 1 1 1 2) (vec 1)))))
+        0)
+
+      ;; Fold every rack word except slab and buffer addresses, which differ between runs, and mlock's result.
+      (def- fold-rack ((c int) (r int) (v int)) -> i64 !ffi
+        (dotimes (i 2)
+          (let ((s (ffi-ptr-add r (* i 192))))
+            (fold c (if (= (ffi-read-ptr s 144) 0) 0 1))
+            (dotimes (k 18)
+              (let ((f (ffi-read-ptr s (* k 8)))) (fold c (cond ((= f 0) 0) ((= f (ffi-read-ptr v (* k 8))) 1) (t 2)))))
+            (dotimes (k 9) (if (= k 3) 0 (fold c (ffi-read-i32 s (+ 152 (* k 4))))))))
+        (dotimes (k 28)
+          (if (and (> k 3) (< k 8)) (fold c (if (= (ffi-read-i32 r (+ 384 (* k 4))) 0) 0 1)) (fold c (ffi-read-i32 r (+ 384 (* k 4))))))
+        (let ((rows (ffi-read-ptr r 408)))
+          (if (= rows 0) 0 (dotimes (k 2) (fold c (- (ffi-read-ptr rows (* k 8)) (ffi-read-ptr r 400)))))))
+
+      ;; Process one block, sometimes in place, too long, or with a missing buffer, and fold every output bit.
+      (def- process-step ((c int) (s int) (r int) (ip int) (op int) (in int) (out int)) -> i64 !ffi
+        (let* ((n (pick s (vec 1 7 16 33 64 64 64 0 65))) (how (mod (random32 s) 16)) (row (mod how 2)) (saved (ffi-read-ptr op (* 8 row))))
+          (dotimes (i 144) (ffi-write-f32 in (* i 4) (f64 (mod (random32 s) 64))) (ffi-write-f32 out (* i 4) 77.0))
+          (cond ((< how 2) (ffi-write-ptr op (* 8 row) 0))
+                ((< how 4) (ffi-write-ptr op (* 8 row) (ffi-read-ptr ip (* 8 row)))) (t 0))
+          (fold c (rack-process r (if (= how 4) 0 ip) (if (= how 5) 0 op) n))
+          (ffi-write-ptr op (* 8 row) saved)
+          (dotimes (i 144) (fold c (ffi-read-u32 in (* i 4))) (fold c (ffi-read-u32 out (* i 4))))))
+
+      ;; Hold the producer gate during one control call, which must time out after 50 ms.
+      (def- timeout-step ((c int) (s int) (r int) (v int)) -> i64 !ffi
+        (ffi-write-i32 r 452 1)
+        (fold c (cond ((= (mod (random32 s) 2) 0) (rack-free-standby r)) (t (rack-prepare r v 48000))))
+        (fold-rack c r v)
+        (fold c (rack-destroy r))
+        (fold-rack c r v)
+        (fold c (rack-prepare r v 48000))
+        (fold c (rack-commit r 0))
+        (fold c (rack-abort r))
+        (fold c (rack-reclaim r))
+        (fold c (rack-free-standby r))
+        (fold c (rack-destroy r))
+        (ffi-write-i32 r 440 0)
+        (ffi-write-i32 r 452 0)
+        0)
+
+      ;; Destroy the rack, use what is left, and start again, retrying until a kernel is good.
+      (def- restart ((c int) (s int) (r int) (v int)) -> i64 !ffi
+        (configure c s)
+        (let ((rc (rack-init r v (pick s (vec 48000 48000 0)) (pick s (vec 64 64 64 0 4097)))))
+          (fold c rc)
+          (fold-rack c r v)
+          (if (= rc 0) 0 (restart c s r v))))
+
+      ;; Every call refuses a missing rack, and the ones that take a vtable or events refuse a missing one.
+      (def- null-step ((c int) (r int) (v int) (ip int) (op int) (ev int)) -> i64 !ffi
+        (fold c (rack-init 0 v 48000 64)) (fold c (rack-init r 0 48000 64)) (fold c (rack-prepare 0 v 48000))
+        (fold c (rack-prepare r 0 48000)) (fold c (rack-param 0 1 1.0)) (fold c (rack-commit 0 0)) (fold c (rack-commit-warm 0 0))
+        (fold c (rack-abort 0)) (fold c (rack-reclaim 0)) (fold c (rack-free-standby 0)) (fold c (rack-destroy 0))
+        (fold c (rack-process 0 ip op 1)) (fold c (rack-push 0 ev 1)) (fold c (rack-push r 0 1)) (fold c (rack-push r 0 0)))
+
+      ;; Run one step and fold its result and the rack it leaves.
+      (def- step ((c int) (s int) (r int) (v int) (ip int) (op int) (in int) (out int) (ev int) (i i64)) -> i64 !ffi
+        (let ((op-id (mod (random32 s) 24)))
+          (fold c op-id)
+          (cond
+            ((= (mod i 4000) 3999) (timeout-step c s r v))
+            ((< op-id 5) (configure c s) (fold c (rack-prepare r v (pick s (vec 48000 48000 48000 48000 48000 48000 44100 0)))))
+            ((= op-id 5) (fold c (rack-param r (pick s (vec 1 2 9)) (f64/ (f64 (mod (random32 s) 1000)) 8.0))))
+            ((< op-id 9) (fold c (rack-commit r (pick s (vec 0 1 7 100 100 480000 480001)))))
+            ((< op-id 11) (fold c (rack-commit-warm r (pick s (vec 0 40 100)))))
+            ((= op-id 11) (fold c (rack-abort r)))
+            ((= op-id 12) (fold c (rack-reclaim r)))
+            ((and (= op-id 13) (= (mod i 3) 0)) (fold c (rack-free-standby r)))
+            ((= op-id 14) (ffi-write-i64 c 64 (pick s (vec 0 1 2 3 255))) 0)
+            ((< op-id 17) (fold c (rack-push r ev (pick s (vec 0 1 3)))))
+            ((and (= op-id 17) (= (mod i 4) 0)) (fold c (rack-destroy r)) (fold-rack c r v) (process-step c s r ip op in out) (restart c s r v))
+            ((= op-id 18) (null-step c r v ip op ev))
+            (t (process-step c s r ip op in out)))
+          (fold-rack c r v)))
+
+      ;; Print the hash with a count of finished swaps, which shows that the steps got through whole fades.
+      (def main () -> i64 (!io !ffi)
+        (let* ((c (aligned 88)) (s (aligned 8)) (r (aligned 496)) (v (vtable)) (ip (aligned 16)) (op (aligned 16))
+               (in (aligned 576)) (out (aligned 576)) (ev (aligned 72)) (total (aligned 8)))
+          (ffi-state-set c)
+          (ffi-write-i32 s 0 2463534242)
+          (channel-pointers ip in 2 72)
+          (channel-pointers op out 2 72)
+          (dotimes (i 3) (ffi-write-i32 ev (+ 4 (* i 24)) (+ 7 i)))
+          (restart c s r v)
+          (dotimes (i 16000)
+            (let ((before (ffi-read-i64 r 456)))
+              (step c s r v ip op in out ev i)
+              (if (> (ffi-read-i64 r 456) before) (ffi-write-i64 total 0 (+ 1 (ffi-read-i64 total 0))) 0)))
+          (fold c (rack-destroy r))
+          (check (> (ffi-read-i64 total 0) 300) "trace swaps" (ffi-read-i64 total 0))
+          (print (cat "rack trace " (str (ffi-read-i64 c 0)) " swaps " (str (ffi-read-i64 total 0))))
+          0))))
+
+  ;; The whole driver.
+  (def trace-driver () -> (list any)
+    (append (driver-common) (append (trace-abi) (append (trace-kernel) (trace-steps))))))

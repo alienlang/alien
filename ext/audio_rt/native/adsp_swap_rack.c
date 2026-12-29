@@ -1,23 +1,21 @@
+/* The hot-swap rack for Windows, where Typed Alien-S can't call C functions or callbacks yet.
+ * Every other target links adsp_swap_rack_leaf_s.als, and there this file defines nothing. */
 #if defined(_WIN32) && !defined(ADSP_USE_WIN64_COFF_OBJ)
 #define ADSP_WIN32_INLINE_LEAVES 1
 #endif
 #include "adsp_swap_rack.h"
-#if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
-#include <adsp_native_leaf_s.h>
-#include <adsp_native_core_leaf_s.h>
-#endif
-#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "adsp_swap_rack requires a little-endian target"
-#endif
+#ifdef _WIN32
 #include <stdlib.h>
 #include <string.h>
-#define ADSP_PAUSE_NS 50000000ull
-#define RACK_SLICE (uint8_t *)r, sizeof(*r)
-#if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
+#ifdef ADSP_USE_WIN64_COFF_OBJ
+#include <adsp_native_leaf_s.h>
+#include <adsp_native_core_leaf_s.h>
 #define PIN(c, a, n) ((c) == (a) && (a) == (n))
 #else
 #define PIN(c, a, n) ((c) == (n))
 #endif
+#define ADSP_PAUSE_NS 50000000ull
+#define RACK_SLICE (uint8_t *)r, sizeof(*r)
 #define OFF(t, a, f, n) && PIN(offsetof(struct adsp_##t, f), a##_OFF_##f, n)
 #define SLOT(f, n) OFF(swap_slot, adspswapslot, f, n)
 #define RACK(f, n) OFF(swap_rack, adspswaprack, f, n)
@@ -138,10 +136,9 @@ int adsp_swap_rack_free_standby(struct adsp_swap_rack *r) {
   return ADSP_OK;
 }
 int32_t adsp_swap_rack_process(struct adsp_swap_rack *r, const float *const *ins, float *const *outs, uint32_t frames) {
-  ADSP_RT_SCOPE_ENTER();
-  if (!r) { ADSP_RT_SCOPE_LEAVE(); return ADSP_ERR_ARG; }
+  if (!r) return ADSP_ERR_ARG;
   int64_t v = adsp_s_swap_proc_validate(RACK_SLICE, (const uint64_t *)ins, (const uint64_t *)outs, frames);
-  if (v < 0) { if (v == -1) adsp_swap_move_outs(outs, NULL, r->ch_out, frames); ADSP_RT_SCOPE_LEAVE(); return (v == -2) ? ADSP_OK : ADSP_ERR_ARG; }
+  if (v < 0) { if (v == -1) adsp_swap_move_outs(outs, NULL, r->ch_out, frames); return (v == -2) ? ADSP_OK : ADSP_ERR_ARG; }
   int64_t pa = adsp_s_core_swap_proc_begin(RACK_SLICE);
   uint32_t st = (uint32_t)pa, act = (uint32_t)((uint64_t)pa >> 32);
   if (st == ADSP_SWAP_CROSSFADING) {
@@ -154,16 +151,16 @@ int32_t adsp_swap_rack_process(struct adsp_swap_rack *r, const float *const *ins
       adsp_swap_publish_done(r, (step == 2) ? (1u - act) : act);
       if (step == 2) adsp_swap_move_outs(outs, r->xfade_ptrs, r->ch_out, frames);
       else if (step == 3) adsp_swap_move_outs(outs, NULL, r->ch_out, frames);
-      ADSP_RT_SCOPE_LEAVE(); return (step == 3) ? rc_old : ADSP_OK;
+      return (step == 3) ? rc_old : ADSP_OK;
     }
     uint32_t fade_n = (uint32_t)((uint64_t)step >> 32);
     adsp_s_core_swap_blend((const uint64_t *)outs, (const uint64_t *)r->xfade_ptrs, step, r->xfade_total, frames, r->ch_out);
     if (adsp_s_swap_proc_xfade_done(RACK_SLICE, fade_n)) adsp_swap_publish_done(r, 1u - act);
-    ADSP_RT_SCOPE_LEAVE(); return ADSP_OK;
+    return ADSP_OK;
   }
   int32_t rc = r->slots[act].vt.process(r->slots[act].slab, ins, outs, frames);
   if (rc != ADSP_OK) { adsp_swap_move_outs(outs, NULL, r->ch_out, frames); adsp_s_swap_telemetry_inc(RACK_SLICE, 488); }
-  ADSP_RT_SCOPE_LEAVE(); return rc;
+  return rc;
 }
 int32_t adsp_swap_rack_push_events(struct adsp_swap_rack *r, const struct adsp_event *evs, uint32_t n) {
   if (!r || r->max_frames == 0u || (!evs && n > 0u)) return ADSP_ERR_ARG;
@@ -185,3 +182,4 @@ int adsp_swap_rack_destroy(struct adsp_swap_rack *r) {
   adsp_swap_slot_free(&r->slots[0]); adsp_swap_slot_free(&r->slots[1]); free(r->xfade_buf); free(r->xfade_ptrs); memset(r, 0, sizeof(*r));
   return ADSP_OK;
 }
+#endif /* _WIN32 */

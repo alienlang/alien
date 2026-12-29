@@ -1,0 +1,281 @@
+;;; tests/audio_rt/compiler/c_header_layout_rack.aln -- Check the swap-rack leaf's declarations against the C headers it stands for.
+;;; The compiler's generated header only has offsets, so a field that keeps its offset but has the wrong type or width
+;;; would pass a comparison with it. This module reads the types from the leaf's own source instead, and compares every
+;;; struct field, callback, C function and public function with the DWARF that a C compiler emits for the real headers.
+
+(module compiler.c_header_layout_rack
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.c_header_layout :as layout)
+  (export check-rack-abi)
+
+  ;; What the C headers say: record layouts, function types by name, and the offsets the leaf compiler chose.
+  (struct Facts (types any) (protos (map str str)) (offsets (map str str)))
+
+  ;; Leaf scalars with their width and C spelling.
+  (def- scalars () -> (list any)
+    '((u8 1 "unsigned char") (u16 2 "unsigned short") (u32 4 "unsigned int") (i32 4 "int")
+      (u64 8 "unsigned long") (i64 8 "long") (f32 4 "float") (f64 8 "double")))
+
+  ;; The structs and public functions that the leaf has to declare.
+  (def- struct-names () -> (list str)
+    '("adsp_event" "adsp_kernel_vtable" "adsp_swap_slot" "adsp_producer_gate" "adsp_swap_rack"))
+  (def- public-names () -> (list str)
+    '("adsp_swap_rack_init" "adsp_swap_rack_poll_reclaim" "adsp_swap_rack_prepare" "adsp_swap_rack_prepare_param"
+      "adsp_swap_rack_commit" "adsp_swap_rack_commit_warm" "adsp_swap_rack_abort" "adsp_swap_rack_free_standby"
+      "adsp_swap_rack_process" "adsp_swap_rack_push_events" "adsp_swap_rack_destroy"))
+
+  ;; The two buffer addresses that adsp_s_swap_finish_init takes as int64_t words, where the leaf has unsigned ones.
+  (def- signed-words () -> (list str) '("adsp_s_swap_finish_init argument buf" "adsp_s_swap_finish_init argument ptrs_word"))
+
+  ;; The scalar row whose column `i` is `key`, or nil.
+  (def- scalar-by ((i i64) (key any) (rows (list any))) -> any
+    (cond ((null rows) nil) ((equal (nth i (car rows)) key) (car rows)) (t (scalar-by i key (cdr rows)))))
+
+  ;; Whether a C type is a pointer to data.
+  (def- data-ptr? ((c str)) -> bool (and (s/ends-with c "*") (not (s/contains c "("))))
+
+  ;; Width of a leaf type and of a C type. Structs and void count as 0.
+  (def- leaf-width ((ty any)) -> i64 (if (pairp ty) 8 (let ((row (scalar-by 0 ty (scalars)))) (if (null row) 0 (nth 1 row)))))
+  (def- c-width ((c str)) -> i64 (if (s/contains c "*") 8 (let ((row (scalar-by 2 c (scalars)))) (if (null row) 0 (nth 1 row)))))
+
+  ;; C spelling of a leaf scalar, void or struct.
+  (def- c-name ((ty any)) -> str
+    (let ((row (scalar-by 0 ty (scalars))))
+      (cond ((not (null row)) (nth 2 row)) ((eq ty 'void) "void") (t (cat "struct " (str ty))))))
+
+  ;; Whether leaf type `ty` can stand for C type `c`. An address may be a u64 word. A struct pointer may stand for the
+  ;; bytes of a leaf's slice, and (ptr u64) for a constant array of channel pointers.
+  (def- accepts ((ty any) (c str)) -> bool
+    (if (pairp ty)
+      (let* ((to (nth 1 ty)) (const (if (null (cddr ty)) "const " "")))
+        (and (eq (car ty) 'ptr)
+             (or (equal c (cat const (c-name to) " *"))
+                 (and (null (scalar-by 0 to (scalars))) (equal c (cat const "unsigned char *")))
+                 (and (eq to 'u64) (equal const "const ") (s/ends-with c "*const *")))))
+      (or (equal c (c-name ty)) (and (eq ty 'u64) (data-ptr? c)))))
+
+  ;; Nothing when `ty` can stand for `c` at `where`, or else one complaint that tells a wrong width from a wrong type.
+  (def- type-errors ((where str) (ty any) (c str)) -> (list str)
+    (if (or (accepts ty c) (and (eq ty 'u64) (equal c "long") (not (null (member where (signed-words)))))) nil
+      (list (cat (if (= (leaf-width ty) (c-width c)) "type" "width") " of " where ": leaf " (str ty) ", header " c))))
+
+  ;; Compare parameters one by one, once both sides have the same number.
+  (def- param-errors ((where str) (params (list any)) (cs (list str))) -> (list str)
+    (if (null params) nil
+      (append (type-errors (cat where " argument " (str (car (car params)))) (nth 1 (car params)) (car cs))
+              (param-errors where (cdr params) (cdr cs)))))
+
+  ;; Compare a leaf signature with a C function pointer type such as "int (*)(void *, unsigned int)".
+  (def- signature-errors ((where str) (params (list any)) (ret any) (c str)) -> (list str)
+    (let ((mid (string-find c "(*)(" 0)))
+      (if (fx< mid 0) (list (cat "type of " where ": leaf function, header " c))
+        (let* ((inner (sub c (fx+ mid 4) (fx- (len c) 1))) (cs (if (equal inner "void") nil (s/split-str inner ", "))))
+          (append (if (fx= (len params) (len cs)) (param-errors where params cs)
+                    (list (cat "arguments of " where ": leaf " (str (len params)) ", header " (str (len cs)))))
+                  (type-errors (cat where " result") ret (s/trim (sub c 0 mid))))))))
+
+  ;; Compare one field's type.
+  (def- field-type-errors ((where str) (ty any) (c str)) -> (list str)
+    (if (and (pairp ty) (eq (car ty) 'c-fn)) (signature-errors where (nth 1 ty) (nth 3 ty) c) (type-errors where ty c)))
+
+  ;; The C fields of a record as (name type offset), without the members of inner structs. The leaf names the elements of
+  ;; the rack's slot array one by one.
+  (def- c-fields ((fields (list any)) (slot i64)) -> (list any)
+    (if (null fields) nil
+      (let* ((f (car fields)) (name (layout/field-path f)) (ty (layout/field-type f)) (off (layout/field-byte-offset f))
+             (rest (c-fields (cdr fields) slot)))
+        (cond ((s/contains name ".") rest)
+              ((equal name "slots")
+               (let ((one (if (s/ends-with ty "[2]") (sub ty 0 (fx- (len ty) 3)) ty)))
+                 (cons (list "slot0" one off) (cons (list "slot1" one (fx+ off slot)) rest))))
+              (t (cons (list name ty off) rest))))))
+
+  ;; Whether a C field has this name.
+  (def- c-field? ((name str) (cs (list any))) -> bool
+    (and (not (null cs)) (or (equal (car (car cs)) name) (c-field? name (cdr cs)))))
+
+  ;; Compare the fields of struct `name` in order: names, types, and the offset the leaf compiler gave each one.
+  (def- fields-errors ((name str) (fields (list any)) (cs (list any)) (offsets (map str str))) -> (list str)
+    (cond
+      ((and (null fields) (null cs)) nil)
+      ((and (not (null fields)) (not (c-field? (str (car (car fields))) cs)))
+       (cons (cat name "." (str (car (car fields))) " is not in the header") (fields-errors name (cdr fields) cs offsets)))
+      ((or (null fields) (not (equal (str (car (car fields))) (car (car cs)))))
+       (cons (cat name "." (car (car cs)) " is missing from the leaf") (fields-errors name fields (cdr cs) offsets)))
+      (t
+       (let* ((c (car cs)) (where (cat name "." (car c))) (off (layout/macro-value offsets (cat name "_OFF_" (car c)))))
+         (append (field-type-errors where (nth 1 (car fields)) (nth 1 c))
+                 (append (if (= off (nth 2 c)) nil (list (cat "offset of " where ": leaf " (str off) ", header " (str (nth 2 c)))))
+                         (fields-errors name (cdr fields) (cdr cs) offsets)))))))
+
+  ;; Compare a struct with the C record of the same name.
+  (def- struct-errors ((form any) (f Facts)) -> (list str)
+    (let* ((name (str (nth 1 form))) (record (layout/record-layout (Facts-types f) (cat "struct " name)))
+           (size (layout/macro-value (Facts-offsets f) (cat name "_SIZEOF")))
+           (slot (layout/struct-size (layout/record-layout (Facts-types f) "struct adsp_swap_slot"))))
+      (append (if (= size (layout/struct-size record)) nil
+                (list (cat "size of " name ": leaf " (str size) ", header " (str (layout/struct-size record)))))
+              (fields-errors name (cddr form) (c-fields (layout/struct-fields record) slot) (Facts-offsets f)))))
+
+  ;; Compare a function of the leaf with the header that declares it.
+  (def- function-errors ((name str) (params (list any)) (ret any) (f Facts)) -> (list str)
+    (let ((c (map-get-or (Facts-protos f) name "")))
+      (if (equal c "") (list (cat name " is not in the headers")) (signature-errors name params ret c))))
+
+  ;; Every complaint about one top-level form: a struct, a C function, a public function, or a private helper, which has none.
+  (def- form-errors ((form any) (f Facts)) -> (list str)
+    (cond ((eq (car form) 'struct-layout) (struct-errors form f))
+          ((eq (car form) 'extern-c) (function-errors (nth 5 form) (nth 2 form) (nth 4 form) f))
+          ((eq (car form) 'def) (function-errors (str (nth 1 form)) (nth 2 form) (nth 4 form) f))
+          (t nil)))
+
+  ;; The complaints about every form.
+  (def- all-errors ((forms (list any)) (f Facts)) -> (list str)
+    (if (null forms) nil (append (form-errors (car forms) f) (all-errors (cdr forms) f))))
+
+  ;; The names that forms of one kind declare. An extern goes by its C symbol.
+  (def- declared ((forms (list any)) (kind sym)) -> (list str)
+    (cond ((null forms) nil)
+          ((eq (car (car forms)) kind)
+           (cons (if (eq kind 'extern-c) (nth 5 (car forms)) (str (nth 1 (car forms)))) (declared (cdr forms) kind)))
+          (t (declared (cdr forms) kind))))
+
+  ;; One struct whose members have the types of pointers to `names`, so that DWARF spells each prototype.
+  (def- probe-rows ((names (list str))) -> str
+    (if (null names) "" (cat "__typeof__(&" (car names) ") " (car names) ";\n" (probe-rows (cdr names)))))
+
+  ;; Compile the probe of `names` against the real headers with extra `flags`. Returns (exit stdout stderr).
+  (def- probe ((cc str) (flags (list str)) (root str) (dir str) (obj str) (names (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-cmd
+      (append (list "env" "LC_ALL=C" cc "-g" "-fno-eliminate-unused-debug-types" (cat "-I" dir)
+                    "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h") "-include" "adsp_native_leaf_s.h"
+                    "-include" "adsp_native_core_leaf_s.h" "-include" "stdlib.h" "-include" "string.h")
+              (append flags (list "-x" "c" "-c" "-" "-o" obj)))
+      (cat "struct rack_protos {\n" (probe-rows names) "};\nstruct adsp_swap_rack rack; struct adsp_event event;\n"
+           "struct rack_protos protos;\n")))
+
+  ;; The member types of the probe struct by name.
+  (def- proto-map ((fields (list any)) (acc (map str str))) -> (map str str)
+    (if (null fields) acc
+      (proto-map (cdr fields) (put acc (layout/field-path (car fields)) (layout/field-type (car fields))))))
+
+  ;; `form` with element `i` replaced by `x`.
+  (def- with-nth ((form (list any)) (i i64) (x any)) -> (list any)
+    (if (fx= i 0) (cons x (cdr form)) (cons (car form) (with-nth (cdr form) (fx- i 1) x))))
+
+  ;; `xs` without element `i`.
+  (def- without ((xs (list any)) (i i64)) -> (list any)
+    (if (fx= i 0) (cdr xs) (cons (car xs) (without (cdr xs) (fx- i 1)))))
+
+  ;; `xs` with `x` before element `i`.
+  (def- insert ((xs (list any)) (i i64) (x any)) -> (list any)
+    (if (fx= i 0) (cons x xs) (cons (car xs) (insert (cdr xs) (fx- i 1) x))))
+
+  ;; Fail unless a faulty form gets exactly the one complaint `want`.
+  (def- refuse ((form any) (f Facts) (want str)) -> i64
+    (let ((got (form-errors form f)))
+      (if (equal got (list want)) 1 (error (cat "rack ABI fault: expected (" want "), got " (str got))))))
+
+  ;; Try every scalar at the place that `plant` fills. Only the leaf type for the C type `c` may pass, and each other one
+  ;; must be refused there by width or by type. Returns the number refused.
+  (def- try-scalars ((where str) (c str) (plant (fn (any) any)) (f Facts) (rows (list any))) -> i64
+    (if (null rows) 0
+      (let* ((row (car rows)) (ty (car row)) (rest (try-scalars where c plant f (cdr rows))))
+        (if (or (equal c (nth 2 row)) (and (eq ty 'u64) (or (data-ptr? c) (not (null (member where (signed-words)))))))
+          (if (null (form-errors (funcall plant ty) f)) rest (error (cat "rack ABI: refused leaf " (str ty) " for " where)))
+          (fx+ rest (refuse (funcall plant ty) f
+                            (cat (if (= (nth 1 row) (c-width c)) "type" "width") " of " where ": leaf " (str ty) ", header " c)))))))
+
+  ;; Wrong scalars for every parameter of a signature with C types `cs`, then a parameter too few.
+  (def- param-faults ((where str) (params (list any)) (cs (list str)) (i i64) (plant (fn (any) any)) (f Facts)) -> i64
+    (if (fx= i (len cs)) 0
+      (let ((p (nth i params)))
+        (fx+ (try-scalars (cat where " argument " (str (car p))) (nth i cs)
+                          (lambda ((ty any)) -> any (funcall plant (with-nth params i (list (car p) ty)))) f (scalars))
+             (fx+ (refuse (funcall plant (without params i)) f
+                          (cat "arguments of " where ": leaf " (str (fx- (len cs) 1)) ", header " (str (len cs))))
+                  (param-faults where params cs (fx+ i 1) plant f))))))
+
+  ;; Every fault of one signature: a wrong scalar for the result or an argument, an argument too few, and one too many.
+  ;; `with-params` and `with-ret` build the faulty form.
+  (def- signature-faults ((where str) (params (list any)) (c str) (with-params (fn (any) any)) (with-ret (fn (any) any)) (f Facts)) -> i64
+    (let* ((mid (string-find c "(*)(" 0)) (inner (sub c (fx+ mid 4) (fx- (len c) 1)))
+           (cs (if (equal inner "void") nil (s/split-str inner ", "))))
+      (fx+ (try-scalars (cat where " result") (s/trim (sub c 0 mid)) with-ret f (scalars))
+           (fx+ (refuse (funcall with-params (append params (list '(extra u32)))) f
+                        (cat "arguments of " where ": leaf " (str (fx+ (len cs) 1)) ", header " (str (len cs))))
+                (param-faults where params cs 0 with-params f)))))
+
+  ;; Every fault of field `i` and those after it: a wrong scalar or signature, a missing field, and an added one.
+  (def- field-faults ((form any) (cs (list any)) (i i64) (f Facts)) -> i64
+    (if (null cs) 0
+      (let* ((name (str (nth 1 form))) (field (nth i form)) (ty (nth 1 field)) (c (nth 1 (car cs)))
+             (where (cat name "." (car (car cs))))
+             (plant (lambda ((x any)) -> any (with-nth form i (list (car field) x)))))
+        (fx+ (if (and (pairp ty) (eq (car ty) 'c-fn))
+               (signature-faults where (nth 1 ty) c
+                 (lambda ((ps any)) -> any (funcall plant (with-nth ty 1 ps)))
+                 (lambda ((r any)) -> any (funcall plant (with-nth ty 3 r))) f)
+               (try-scalars where c plant f (scalars)))
+             (fx+ (refuse (without form i) f (cat where " is missing from the leaf"))
+                  (fx+ (refuse (with-nth form i (list (car field) 'other_struct)) f
+                               (cat (if (fx= (c-width c) 0) "type" "width") " of " where ": leaf other_struct, header " c))
+                       (fx+ (refuse (insert form i '(extra u32)) f (cat name ".extra is not in the header"))
+                            (field-faults form (cdr cs) (fx+ i 1) f))))))))
+
+  ;; Every fault of the forms that declare something. Returns the number refused.
+  (def- form-faults ((forms (list any)) (f Facts)) -> i64
+    (if (null forms) 0
+      (let* ((form (car forms)) (kind (car form)) (rest (form-faults (cdr forms) f)))
+        (cond
+          ((eq kind 'struct-layout)
+           (let* ((name (str (nth 1 form))) (types (Facts-types f))
+                  (slot (layout/struct-size (layout/record-layout types "struct adsp_swap_slot"))))
+             (fx+ rest
+                  (fx+ (refuse (append form (list '(extra u32))) f (cat name ".extra is not in the header"))
+                       (field-faults form (c-fields (layout/struct-fields (layout/record-layout types (cat "struct " name))) slot) 2 f)))))
+          ((or (eq kind 'extern-c) (eq kind 'def))
+           (let* ((at-name (if (eq kind 'def) 1 5)) (name (str (nth at-name form))) (gone (cat name "_renamed")))
+             (fx+ rest
+                  (fx+ (refuse (with-nth form at-name gone) f (cat gone " is not in the headers"))
+                       (signature-faults name (nth 2 form) (map-get-or (Facts-protos f) name "")
+                         (lambda ((ps any)) -> any (with-nth form 2 ps)) (lambda ((r any)) -> any (with-nth form 4 r)) f)))))
+          (t rest)))))
+
+  ;; Every name with a suffix that no header uses.
+  (def- renamed ((names (list str))) -> (list str) (if (null names) nil (cons (cat (car names) "_renamed") (renamed (cdr names)))))
+
+  ;; The first name that the compiler's errors do not call undeclared, or "". GCC and Clang word that differently.
+  (def- not-undeclared ((names (list str)) (errs str)) -> str
+    (cond ((null names) "")
+          ((or (s/contains errs (cat "use of undeclared identifier '" (car names) "'"))
+               (s/contains errs (cat "'" (car names) "' undeclared here")))
+           (not-undeclared (cdr names) errs))
+          (t (car names))))
+
+  ;; Require that the C compiler itself refuses a name that the headers don't declare, for every function of the leaf.
+  ;; `flags` lifts Clang's limit of 20 errors.
+  (def- check-renames ((cc str) (flags (list str)) (root str) (dir str) (names (list str))) -> i64 !exec
+    (let* ((bad (renamed names)) (r (probe cc flags root dir (sh/path-join dir "rack-renamed.o") bad)) (miss (not-undeclared bad (at r 2))))
+      (cond ((fx= (at r 0) 0) (error "rack ABI: the C headers declare renamed functions"))
+            ((equal miss "") (len bad))
+            (t (error (cat "rack ABI: no undeclared-name error for " miss ":\n" (at r 2)))))))
+
+  ;; Compare the shipped leaf with the headers, then plant every fault above in its declarations. `dir` holds the
+  ;; generated headers of the leaf and of the leaves it calls. Returns how many faults were refused.
+  (def check-rack-abi ((cc str) (root str) (dir str)) -> i64 (!fs-ro !exec)
+    (let* ((forms (parse-lisp (read-file (sh/path-join root "ext/audio_rt/native/adsp_swap_rack_leaf_s.als"))))
+           (externs (declared forms 'extern-c)) (names (append (declared forms 'def) externs))
+           (obj (sh/path-join dir "rack-protos.o")) (r (probe cc nil root dir obj names)))
+      (if (not (fx= (at r 0) 0)) (error (cat "rack ABI: the C headers refuse a name of the leaf:\n" (at r 2)))
+        (let* ((types (layout/read-layouts obj))
+               (offsets (layout/read-defines cc "/dev/null" "" (list "-include" (sh/path-join dir "adsp_swap_rack_leaf_s.h"))))
+               (f (make-Facts types (proto-map (layout/struct-fields (layout/record-layout types "rack_protos")) (map)) offsets))
+               (bad (all-errors forms f)))
+          (cond ((not (null bad)) (error (cat "rack ABI: " (string-join bad "\n"))))
+                ((not (equal (declared forms 'struct-layout) (struct-names))) (error "rack ABI: the leaf's structs changed"))
+                ((not (equal (declared forms 'def) (public-names)))
+                 (error "rack ABI: the leaf's public functions changed"))
+                (t (fx+ (form-faults forms f) (check-renames cc (if (equal (layout/compiler types) "clang") (list "-ferror-limit=0") nil) root dir names))))))))
+)

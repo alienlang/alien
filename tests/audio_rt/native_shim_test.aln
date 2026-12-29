@@ -21,7 +21,7 @@
 (import native.native_shim_test_build :only (Modes check-shim check-shims check-swap-rack-cxx17 inline-rows link-jobs linked? run-jobs sanitized-modes shim-bins timed-modes))
 (import native.native_shim_test_compile :only (build-objects))
 (import native.native_shim_test_units :only (check-leaf-bins leaf-bins))
-(import native.native_shim_test_audit :only (audit-host-policy-vis audit-shim-leaf check-swap-rack-zero-plt swap-rack-job))
+(import native.native_shim_test_audit :only (audit-host-policy-vis audit-shim-leaf check-swap-rack-calls))
 (import native.native_shim_test_oboe :only (check-oboe glibc-host? libaudio-job oboe-jobs probe-host-sdks valgrind-job))
 
 ;; Link everything around the kernel source `ksrc`, run it, then run each gate and return the number of failures. A
@@ -30,16 +30,14 @@
                  (sanitized Modes)) -> i64
     (!io !fs !fs-ro !exec !actors !try)
   (let* ((obj (lambda ((name str)) -> str (sh/path-join tmp name)))
-         (vg (sh/which "valgrind")) (gcc (find-tool "gcc")) (objdump (find-tool "objdump"))
+         (vg (sh/which "valgrind"))
          (timed-bins (shim-bins clang root tmp ksrc so timed))
          (leaves (leaf-bins clang root tmp))
          (others (append (shim-bins clang root tmp ksrc so sanitized) leaves))
          (jobs (append (link-jobs tmp (shim-bins clang root tmp ksrc so (append sanitized timed)))
-                       (if (or (null objdump) (null gcc)) nil (list (swap-rack-job gcc root tmp "gcc_core")))
                        (link-jobs tmp leaves)
                        (if glibc (list (libaudio-job clang root tmp)) nil)
-                       (if (null cxx) nil (oboe-jobs cxx clang root tmp ksrc))
-                       (if (null objdump) nil (list (swap-rack-job clang root tmp "clang_core")))))
+                       (if (null cxx) nil (oboe-jobs cxx clang root tmp ksrc))))
          (linked (pool-by-label "native_shim_test link" jobs nil))
          (r-link (if (all-passed linked jobs) 0 1))
          ;; These two hold the commit latency to 1 us, so nothing of this suite runs beside them.
@@ -64,8 +62,7 @@
               ((fx= r-link 0) (fx+ (check-oboe cxx tmp glibc) (check-swap-rack-cxx17 cxx root)))
               (t 1))
         (probe-host-sdks root tmp)
-        ;; Missing objdump still needs its own skip when the link stage already reported a failure.
-        (if (or (null objdump) (fx= r-link 0)) (check-swap-rack-zero-plt tmp objdump gcc) 1)))))
+        (check-swap-rack-calls root tmp (host-alien-target))))))
 
 ;; Entry point: emit gain_mix C11, then build and run plain+interposer, trap-UBSan, Valgrind, ASan/TSan, Oboe C++17, and SDK probes.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
