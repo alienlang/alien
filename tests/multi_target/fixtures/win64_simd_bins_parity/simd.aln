@@ -1,0 +1,291 @@
+;;; Parity rows exercising simd_batch (Bloom64, bitsets, saturating sketches, ASCII, hashes, dates).
+(import num.simd_batch :as sb)
+(import w :as w)
+
+;; Keys chosen to hit distinct hashes and asymmetric field order.
+(def- k1 () -> i64-vec (w/iv (list 11 22 33 44 55 66 77 88 99 111 222 333 444 555 666 777 -1 -123456789012345 9007199254740993)))
+
+;; Second key set for union/intersect and CMS.
+(def- k2 () -> i64-vec (w/iv (list 3 7 19 23 31 47 59 71 101 103 107 109 113 127 131 137 149 151 157 163)))
+
+;; Third key set for false-positive and count checks.
+(def- k3 () -> i64-vec (w/iv (list 1000 2000 3000 4000 5000 6000 7000 8000 9000 10000 11000 12000 13000 14000 15000 16000 -999 -999999999999999 42 43)))
+
+;; Bloom filters across power-of-two, non-power-of-two and scan paths.
+(def- bloom-ok () -> str
+  (let* ((pow2 (w/must (sb/bloom64-new 4096 7 12345)))
+         (pow2k (sb/bloom64-add-batch pow2 (k1)))
+         (mod7 (w/must (sb/bloom64-new 192 7 42)))
+         (mod7k (sb/bloom64-add-batch mod7 (k2)))
+         (gen (w/must (sb/bloom64-new 256 3 987654)))
+         (genk (sb/bloom64-add-batch gen (k3)))
+         (k1e (w/must (sb/bloom64-new 1024 1 7)))
+         (k1ek (sb/bloom64-add-batch k1e (k1)))
+         (k32 (w/must (sb/bloom64-new 512 32 77)))
+         (k32k (sb/bloom64-add-batch k32 (k2)))
+         (min64 (w/must (sb/bloom64-new 64 7 9)))
+         (min64k (sb/bloom64-add-batch min64 (k1)))
+         (raw (sb/bloom64-add-batch-raw! (i64-vec-make 64 0) (k1) 4096 7 12345)))
+    (cat
+    (w/line "bloom pow2 words" (sb/bloom64-words pow2k))
+    (w/line "bloom pow2 fields" (list (sb/bloom64-nbits pow2k) (sb/bloom64-k pow2k) (sb/bloom64-seed pow2k) (sb/bloom64-popcount pow2k)))
+    (w/line "bloom pow2 contains" (sb/bloom64-contains-batch pow2k (k1)))
+    (w/line "bloom pow2 contains miss" (sb/bloom64-contains-batch pow2k (k3)))
+    (w/line "bloom pow2 count" (sb/bloom64-count-batch pow2k (k1)))
+    (w/line "bloom pow2 single" (list (sb/bloom64-contains? pow2k 11) (sb/bloom64-contains? pow2k -1) (sb/bloom64-contains? pow2k 42)))
+    (w/line "bloom pow2 raw words" raw)
+    (w/line "bloom mod7 words" (sb/bloom64-words mod7k))
+    (w/line "bloom mod7 popcount" (sb/bloom64-popcount mod7k))
+    (w/line "bloom mod7 batch" (sb/bloom64-contains-batch mod7k (k2)))
+    (w/line "bloom mod7 count" (sb/bloom64-count-batch mod7k (k2)))
+    (w/line "bloom gen fields" (list (sb/bloom64-nbits genk) (sb/bloom64-k genk) (sb/bloom64-seed genk) (sb/bloom64-popcount genk)))
+    (w/line "bloom gen words" (sb/bloom64-words genk))
+    (w/line "bloom gen batch" (sb/bloom64-contains-batch genk (k3)))
+    (w/line "bloom k1 words" (sb/bloom64-words k1ek))
+    (w/line "bloom k32 words" (sb/bloom64-words k32k))
+    (w/line "bloom min64 words" (sb/bloom64-words min64k))
+    (w/line "bloom min64 fields" (list (sb/bloom64-nbits min64k) (sb/bloom64-k min64k) (sb/bloom64-popcount min64k)))
+    )))
+
+;; Union/intersection and in-place variants expose field-order sensitivity.
+(def- bloom-set () -> str
+  (let* ((a (sb/bloom64-add-batch (w/must (sb/bloom64-new 256 7 5)) (k1)))
+         (b (sb/bloom64-add-batch (w/must (sb/bloom64-new 256 7 5)) (k2)))
+         (u (w/must (sb/bloom64-union a b)))
+         (v (w/must (sb/bloom64-intersect a b))))
+    (cat
+    (w/line "bloom union words" (sb/bloom64-words u))
+    (w/line "bloom union popcount" (sb/bloom64-popcount u))
+    (w/line "bloom intersect words" (sb/bloom64-words v))
+    (w/line "bloom intersect popcount" (sb/bloom64-popcount v))
+    (w/line "bloom union in place" (sb/bloom64-union! (i64-vec-make 4 0) (sb/bloom64-words a) (sb/bloom64-words b)))
+    (w/line "bloom intersect in place" (sb/bloom64-intersect! (i64-vec-make 4 0) (sb/bloom64-words a) (sb/bloom64-words b)))
+    (w/line "bloom from words" (sb/bloom64-words (w/must (sb/bloom64-from-words (sb/bloom64-words a) 256 7 5))))
+    (w/line "bloom from words fields" (let ((f (w/must (sb/bloom64-from-words (sb/bloom64-words a) 256 7 5))))
+                          (list (sb/bloom64-nbits f) (sb/bloom64-k f) (sb/bloom64-seed f))))
+    )))
+
+;; Result refusals each break exactly one rule with other fields valid.
+(def- bloom-err () -> str
+  (cat
+  (w/check "bloom new nbits low" (w/err-of (sb/bloom64-new 63 7 1)) "simd_batch: bloom64 nbits out of range [64, 268435456]")
+  (w/check "bloom new nbits high" (w/err-of (sb/bloom64-new 268435457 7 1)) "simd_batch: bloom64 nbits out of range [64, 268435456]")
+  (w/check "bloom new k low" (w/err-of (sb/bloom64-new 256 0 1)) "simd_batch: bloom64 k out of range [1, 32]")
+  (w/check "bloom new k high" (w/err-of (sb/bloom64-new 256 33 1)) "simd_batch: bloom64 k out of range [1, 32]")
+  (w/check "bloom from words nbits mod" (w/err-of (sb/bloom64-from-words (i64-vec-make 2 0) 65 7 1)) "simd_batch: bloom64 nbits must be a multiple of 64 in [64, 268435456]")
+  (w/check "bloom from words len" (w/err-of (sb/bloom64-from-words (i64-vec-make 3 0) 256 7 1)) "simd_batch: bloom64 words length does not match nbits / 64")
+  (w/check "bloom from words k" (w/err-of (sb/bloom64-from-words (i64-vec-make 4 0) 256 0 1)) "simd_batch: bloom64 k out of range [1, 32]")
+  (w/check "bloom union nbits" (w/err-of (sb/bloom64-union (w/must (sb/bloom64-new 256 7 1)) (w/must (sb/bloom64-new 512 7 1)))) "simd_batch: bloom64-union incompatible parameters")
+  (w/check "bloom union k" (w/err-of (sb/bloom64-union (w/must (sb/bloom64-new 256 7 1)) (w/must (sb/bloom64-new 256 3 1)))) "simd_batch: bloom64-union incompatible parameters")
+  (w/check "bloom union seed" (w/err-of (sb/bloom64-union (w/must (sb/bloom64-new 256 7 1)) (w/must (sb/bloom64-new 256 7 2)))) "simd_batch: bloom64-union incompatible parameters")
+  (w/check "bloom intersect nbits" (w/err-of (sb/bloom64-intersect (w/must (sb/bloom64-new 256 7 1)) (w/must (sb/bloom64-new 512 7 1)))) "simd_batch: bloom64-intersect incompatible parameters")
+  ))
+
+;; Throw refusals caught with xa-try, each breaking exactly one rule.
+(def- bloom-throw () -> str (!try)
+  (cat
+  (w/line "bloom raw bad nbits" (w/raised-of (lambda () (sb/bloom64-add-batch-raw! (i64-vec-make 64 0) (k1) 4097 7 12345)) "no raise"))
+  (w/line "bloom raw bad k" (w/raised-of (lambda () (sb/bloom64-add-batch-raw! (i64-vec-make 64 0) (k1) 4096 33 12345)) "no raise"))
+  (w/line "bloom union len" (w/raised-of (lambda () (sb/bloom64-union! (i64-vec-make 3 0) (i64-vec-make 4 0) (i64-vec-make 4 0))) "no raise"))
+  (w/line "bloom intersect len" (w/raised-of (lambda () (sb/bloom64-intersect! (i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 3 0))) "no raise"))
+  ))
+
+;; Byte-packed bitsets across word boundaries and tails.
+(def- bitset-ok () -> str
+  (let* ((filled (sb/bitset-u8-set-batch! (u8-vec-make 16 0) (i32-vec-from-list (list 0 1 7 8 63 64 65 100 127))))
+         (bits2 (u8-vec-make 16 255))
+         (f3 (sb/bitset-u8-set-batch! (u8-vec-make 10 0) (i32-vec-from-list (list 0 5 79))))
+         (a13 (u8-vec-from-list (list 12 204 19 153 86 51 240 15 102 85 170 60 195)))
+         (b13 (u8-vec-from-list (list 170 85 240 15 102 153 85 170 15 240 85 102 60)))
+         (u13 (sb/bitset-u8-union! (u8-vec-make 13 0) a13 b13))
+         (v13 (sb/bitset-u8-and! (u8-vec-make 13 0) a13 b13))
+         (a15 (u8-vec-from-list (list 3 29 71 113 157 199 241 11 53 97 139 181 223 7 99)))
+         (b15 (u8-vec-from-list (list 97 139 181 223 7 99 3 29 71 113 157 199 241 11 53)))
+         (u15 (sb/bitset-u8-union! (u8-vec-make 15 0) a15 b15))
+         (v15 (sb/bitset-u8-and! (u8-vec-make 15 0) a15 b15))
+         (a21 (u8-vec-from-list (list 10 20 30 40 50 60 70 80 90 100 110 120 130 140 150 160 170 180 190 200 210)))
+         (b21 (u8-vec-from-list (list 210 200 190 180 170 160 150 140 130 120 110 100 90 80 70 60 50 40 30 20 10)))
+         (u21 (sb/bitset-u8-union! (u8-vec-make 21 0) a21 b21))
+         (v21 (sb/bitset-u8-and! (u8-vec-make 21 0) a21 b21)))
+    (cat
+    (w/line "bitset filled" filled)
+    (w/line "bitset probe" (sb/bitset-u8-probe-batch filled (i32-vec-from-list (list 0 2 7 8 9 63 64 100 126 127))))
+    (w/line "bitset popcount" (sb/bitset-u8-popcount filled))
+    (w/line "bitset union" (sb/bitset-u8-union! (u8-vec-make 16 0) filled bits2))
+    (w/line "bitset and" (sb/bitset-u8-and! (u8-vec-make 16 0) filled bits2))
+    (w/line "bitset tail filled" f3)
+    (w/line "bitset tail popcount" (sb/bitset-u8-popcount f3))
+    (w/line "bitset empty" (sb/bitset-u8-popcount (u8-vec-make 0 0)))
+    (w/line "bitset13 a" a13)
+    (w/line "bitset13 b" b13)
+    (w/line "bitset13 union" u13)
+    (w/line "bitset13 and" v13)
+    (w/line "bitset13 popcount" (list (sb/bitset-u8-popcount a13) (sb/bitset-u8-popcount b13) (sb/bitset-u8-popcount u13) (sb/bitset-u8-popcount v13)))
+    (w/line "bitset15 a" a15)
+    (w/line "bitset15 b" b15)
+    (w/line "bitset15 union" u15)
+    (w/line "bitset15 and" v15)
+    (w/line "bitset15 popcount" (list (sb/bitset-u8-popcount a15) (sb/bitset-u8-popcount b15) (sb/bitset-u8-popcount u15) (sb/bitset-u8-popcount v15)))
+    (w/line "bitset21 a" a21)
+    (w/line "bitset21 b" b21)
+    (w/line "bitset21 union" u21)
+    (w/line "bitset21 and" v21)
+    (w/line "bitset21 popcount" (list (sb/bitset-u8-popcount a21) (sb/bitset-u8-popcount b21) (sb/bitset-u8-popcount u21) (sb/bitset-u8-popcount v21)))
+    )))
+
+;; Bitset throw refusals, each with one out-of-range lane or length mismatch.
+(def- bitset-throw () -> str (!try)
+  (cat
+  (w/line "bitset set high" (w/raised-of (lambda () (sb/bitset-u8-set-batch! (u8-vec-make 16 0) (i32-vec-from-list (list 0 128)))) "no raise"))
+  (w/line "bitset probe low" (w/raised-of (lambda () (sb/bitset-u8-probe-batch (u8-vec-make 16 0) (i32-vec-from-list (list -1)))) "no raise"))
+  (w/line "bitset union len" (w/raised-of (lambda () (sb/bitset-u8-union! (u8-vec-make 16 0) (u8-vec-make 16 0) (u8-vec-make 15 0))) "no raise"))
+  (w/line "bitset and len" (w/raised-of (lambda () (sb/bitset-u8-and! (u8-vec-make 15 0) (u8-vec-make 16 0) (u8-vec-make 16 0))) "no raise"))
+  ))
+
+;; Saturating u32 lanes across saturation edges and field order.
+(def- sat-ok () -> str
+  (let* ((a (i32-vec-from-list (list -2147483648 -2147483647 0 2147483646 2147483647 -1 100 -200)))
+         (b (i32-vec-from-list (list 0 1 2147483647 1 0 2147483647 50 200))))
+    (cat
+    (w/line "sat encode" (list (sb/sat-u32-encode 0) (sb/sat-u32-encode 1) (sb/sat-u32-encode 2147483648) (sb/sat-u32-encode 4294967294) (sb/sat-u32-encode 4294967295) (sb/sat-u32-encode -5) (sb/sat-u32-encode 4294967296)))
+    (w/line "sat decode" (list (sb/sat-u32-decode -2147483648) (sb/sat-u32-decode -2147483647) (sb/sat-u32-decode 0) (sb/sat-u32-decode 2147483647)))
+    (w/line "sat add" (sb/sat-u32-add-batch! (i32-vec-make 8 0) a b))
+    (w/line "sat min" (sb/sat-u32-min-batch! (i32-vec-make 8 0) a b))
+    (w/line "sat add scalar" (sb/sat-u32-add-scalar-batch! (i32-vec-make 8 0) a 100))
+    (w/line "sat add scalar zero" (sb/sat-u32-add-scalar-batch! (i32-vec-make 8 0) a 0))
+    (w/line "sat add scalar max" (sb/sat-u32-add-scalar-batch! (i32-vec-make 8 0) a 4294967295))
+    )))
+
+;; Saturating throw refusals, each breaking one rule.
+(def- sat-throw () -> str (!try)
+  (cat
+  (w/line "sat add len" (w/raised-of (lambda () (sb/sat-u32-add-batch! (i32-vec-make 8 0) (i32-vec-make 8 0) (i32-vec-make 7 0))) "no raise"))
+  (w/line "sat min len" (w/raised-of (lambda () (sb/sat-u32-min-batch! (i32-vec-make 7 0) (i32-vec-make 8 0) (i32-vec-make 8 0))) "no raise"))
+  (w/line "sat scalar len" (w/raised-of (lambda () (sb/sat-u32-add-scalar-batch! (i32-vec-make 7 0) (i32-vec-make 8 0) 5)) "no raise"))
+  (w/line "sat scalar low" (w/raised-of (lambda () (sb/sat-u32-add-scalar-batch! (i32-vec-make 8 0) (i32-vec-make 8 0) -1)) "no raise"))
+  (w/line "sat scalar high" (w/raised-of (lambda () (sb/sat-u32-add-scalar-batch! (i32-vec-make 8 0) (i32-vec-make 8 0) 4294967296)) "no raise"))
+  ))
+
+;; Count-Min sketches at depth 3 and other depths, with saturation.
+(def- cms-ok () -> str
+  (let* ((c3 (w/must (sb/sat-cms-new 64 3 99)))
+         (c3k (sb/sat-cms-add-batch c3 (k1) 7))
+         (c5 (w/must (sb/sat-cms-new 32 5 1234)))
+         (c5k (sb/sat-cms-add-batch c5 (k2) 3))
+         (c1 (w/must (sb/sat-cms-new 8 1 5)))
+         (c1k (sb/sat-cms-add-batch c1 (k1) 4294967295)))
+    (cat
+    (w/line "cms depth3 cells" (sb/satcms32-cells c3k))
+    (w/line "cms depth3 fields" (list (sb/satcms32-width c3k) (sb/satcms32-depth c3k) (sb/satcms32-seed c3k)))
+    (w/line "cms depth3 query" (sb/sat-cms-query c3k 11))
+    (w/line "cms depth3 query batch" (sb/sat-cms-query-batch c3k (k1)))
+    (w/line "cms depth3 sum" (sb/sat-cms-sum-batch c3k (k1)))
+    (w/line "cms depth5 cells" (sb/satcms32-cells c5k))
+    (w/line "cms depth5 query" (sb/sat-cms-query c5k 3))
+    (w/line "cms depth5 batch" (sb/sat-cms-query-batch c5k (k2)))
+    (w/line "cms depth1 cells" (sb/satcms32-cells c1k))
+    (w/line "cms depth1 query" (sb/sat-cms-query c1k 11))
+    (w/line "cms merge cells" (sb/satcms32-cells (w/must (sb/sat-cms-merge c3k c3k))))
+    (w/line "cms from cells" (sb/satcms32-cells (w/must (sb/sat-cms-from-cells (sb/satcms32-cells c3k) 64 3 99))))
+    )))
+
+;; CMS Result refusals, each breaking exactly one rule.
+(def- cms-err () -> str
+  (cat
+  (w/check "cms new width low" (w/err-of (sb/sat-cms-new 0 3 1)) "simd_batch: sat-cms width out of range [1, 1048576]")
+  (w/check "cms new width high" (w/err-of (sb/sat-cms-new 1048577 3 1)) "simd_batch: sat-cms width out of range [1, 1048576]")
+  (w/check "cms new depth low" (w/err-of (sb/sat-cms-new 64 0 1)) "simd_batch: sat-cms depth out of range [1, 16]")
+  (w/check "cms new depth high" (w/err-of (sb/sat-cms-new 64 17 1)) "simd_batch: sat-cms depth out of range [1, 16]")
+  (w/check "cms new width max ok" (sb/satcms32-width (w/must (sb/sat-cms-new 1048576 1 1))) 1048576)
+  (w/check "cms from cells len" (w/err-of (sb/sat-cms-from-cells (i32-vec-make 5 0) 64 3 1)) "simd_batch: sat-cms cells length mismatch")
+  (w/check "cms merge width" (w/err-of (sb/sat-cms-merge (w/must (sb/sat-cms-new 64 3 1)) (w/must (sb/sat-cms-new 32 3 1)))) "simd_batch: sat-cms-merge incompatible dimensions or seed")
+  (w/check "cms merge seed" (w/err-of (sb/sat-cms-merge (w/must (sb/sat-cms-new 64 3 1)) (w/must (sb/sat-cms-new 64 3 2)))) "simd_batch: sat-cms-merge incompatible dimensions or seed")
+  ))
+
+;; CMS throw refusals, each breaking exactly one rule.
+(def- cms-throw () -> str (!try)
+  (let* ((c (w/must (sb/sat-cms-new 64 3 99))))
+    (cat
+    (w/line "cms raw bad w" (w/raised-of (lambda () (sb/sat-cms-add-batch-raw! (i32-vec-make 192 0) (k1) 0 3 99 1)) "no raise"))
+    (w/line "cms raw bad weight" (w/raised-of (lambda () (sb/sat-cms-add-batch-raw! (i32-vec-make 192 0) (k1) 64 3 99 4294967296)) "no raise"))
+    (w/line "cms add bad weight" (w/raised-of (lambda () (sb/sat-cms-add-batch c (k1) -1)) "no raise"))
+    )))
+
+;; Rows for ASCII folds, case-insensitive equality, byte counts and printability.
+(def- ascii-ok () -> str
+  (cat
+  (w/line "ascii downcase" (sb/ascii-downcase "AbC XYZ 09!@ AZaz"))
+  (w/line "ascii upcase" (sb/ascii-upcase "AbC xyz 09!@ azAZ"))
+  (w/line "ascii ieq true" (list (sb/ascii-ieq? "Hello" "hELLo") (sb/ascii-ieq? "" "") (sb/ascii-ieq? "AAAAAAAAAAAAAAAA" "aaaaaaaaaaaaaaaa") (sb/ascii-ieq? "@" "@")))
+  (w/line "ascii ieq false" (list (sb/ascii-ieq? "Hello" "HellO!") (sb/ascii-ieq? "abc" "abd") (sb/ascii-ieq? "a" "A!") (sb/ascii-ieq? "@" "`")))
+  (w/line "ascii count" (list (sb/ascii-count-byte "hello world" 0 11 108) (sb/ascii-count-byte "aaa" 1 3 97) (sb/ascii-count-byte "aaa" 0 3 98) (sb/ascii-count-byte "abc" 5 9 97) (sb/ascii-count-byte "abc" 0 3 256) (sb/ascii-count-byte "abc" 2 1 97)))
+  (w/line "ascii printable" (list (sb/ascii-all-printable? "Hello ~!") (sb/ascii-all-printable? "") (sb/ascii-all-printable? "a b")))
+  (w/line "ascii nonprintable" (list (sb/ascii-all-printable? (cat (bytes-byte 31) "Hello")) (sb/ascii-all-printable? (cat "abc" (bytes-byte 31) "defghijklmno")) (sb/ascii-all-printable? (cat "Hello" (bytes-byte 31))) (sb/ascii-all-printable? (cat (bytes-byte 127) "Hello")) (sb/ascii-all-printable? (cat "abc" (bytes-byte 127) "def")) (sb/ascii-all-printable? (cat "Hello" (bytes-byte 127))) (sb/ascii-all-printable? (cat (bytes-byte 0) "Hi")) (sb/ascii-all-printable? (cat "ab" (bytes-byte 0) "cd")) (sb/ascii-all-printable? (cat "Hi" (bytes-byte 0))) (sb/ascii-all-printable? (cat (bytes-byte 128) "Hi")) (sb/ascii-all-printable? (cat "ab" (bytes-byte 128) "cdefghijklm")) (sb/ascii-all-printable? (cat "Hi" (bytes-byte 128)))))
+  ))
+
+;; Unaligned string hashes and batch hash kernels over distinct spans.
+(def- hash-ok () -> str
+  (cat
+  (w/line "hsieh empty" (sb/hsieh-hash32 "abc" 0 0))
+  (w/line "hsieh lengths" (list (sb/hsieh-hash32 "a" 0 1) (sb/hsieh-hash32 "ab" 0 2) (sb/hsieh-hash32 "abc" 0 3) (sb/hsieh-hash32 "abcd" 0 4) (sb/hsieh-hash32 "abcde" 0 5) (sb/hsieh-hash32 "abcdef" 0 6) (sb/hsieh-hash32 "abcdefg" 0 7) (sb/hsieh-hash32 "abcdefgh" 0 8) (sb/hsieh-hash32 "abcdefghi" 0 9)))
+  (w/line "hsieh offset" (sb/hsieh-hash32 "xxHELLOyy" 2 5))
+  (w/line "murmur lengths" (list (sb/murmur3-hash32 "a" 0 1 0) (sb/murmur3-hash32 "abcd" 0 4 0) (sb/murmur3-hash32 "abcdefgh" 0 8 42) (sb/murmur3-hash32 "abcdefghijklmnop" 0 16 99) (sb/murmur3-hash32 "xabcdefghijklmnopq" 1 17 7)))
+  (w/line "murmur offset" (sb/murmur3-hash32 "xxHELLOyy" 2 5 123))
+  (w/line "fmix batch" (sb/murmur3-fmix64-batch! (k1) (i64-vec-make 19 0)))
+  (w/line "crc batch" (sb/crc32c-batch! "hello world ascii 123" (i32-vec-from-list (list 0 6 0)) (i32-vec-from-list (list 5 5 21)) (i32-vec-make 3 0)))
+  (w/line "xxh batch" (sb/xxh64-batch! "hello world ascii 123" (i32-vec-from-list (list 0 6 0)) (i32-vec-from-list (list 5 5 21)) 99 (i64-vec-make 3 0)))
+  ))
+
+;; Hash throw refusals, each breaking exactly one rule.
+(def- hash-throw () -> str (!try)
+  (cat
+  (w/line "hsieh bad start" (w/raised-of (lambda () (sb/hsieh-hash32 "abc" -1 1)) "no raise"))
+  (w/line "murmur bad n" (w/raised-of (lambda () (sb/murmur3-hash32 "abc" 0 4 0)) "no raise"))
+  (w/line "fmix bad len" (w/raised-of (lambda () (sb/murmur3-fmix64-batch! (k1) (i64-vec-make 18 0))) "no raise"))
+  (w/line "crc bad len" (w/raised-of (lambda () (sb/crc32c-batch! "abc" (i32-vec-from-list (list 0)) (i32-vec-from-list (list 1 1)) (i32-vec-make 1 0))) "no raise"))
+  (w/line "xxh bad span" (w/raised-of (lambda () (sb/xxh64-batch! "abc" (i32-vec-from-list (list 0)) (i32-vec-from-list (list 9)) 0 (i64-vec-make 1 0))) "no raise"))
+  (w/line "crc bad span" (w/raised-of (lambda () (sb/crc32c-batch! "abc" (i32-vec-from-list (list 0)) (i32-vec-from-list (list 9)) (i32-vec-make 1 0))) "no raise"))
+  ))
+
+;; Proleptic Gregorian batch conversions across leap and negative days.
+(def- date-ok () -> str
+  (let* ((days (i32-vec-from-list (list 0 1 -1 11016 19782 20089 2932896 -719162 -1887938 72329337)))
+         (pk (w/must (sb/days-to-packed-batch days)))
+         (ymd (w/must (sb/days-to-ymd-batch days)))
+         (back (w/must (sb/packed-to-days-batch pk)))
+         (ys (i32-vec-from-list (list 1970 1970 1969 2000 2024 2025 9999 1 -3199 200000)))
+         (ms (i32-vec-from-list (list 1 1 12 2 2 1 12 1 1 12)))
+         (ds (i32-vec-from-list (list 1 2 31 29 29 1 31 1 1 31))))
+    (cat
+    (w/line "days packed" pk)
+    (w/line "days ymd years" (sb/civildatebatch-years ymd))
+    (w/line "days ymd months" (sb/civildatebatch-months ymd))
+    (w/line "days ymd days" (sb/civildatebatch-days ymd))
+    (w/line "packed back" back)
+    (w/line "days into" (sb/days-to-packed-batch-into! days (i32-vec-make 10 0)))
+    (w/line "packed into" (sb/packed-to-days-batch-into! pk (i32-vec-make 10 0)))
+    (w/line "ymd days" (w/must (sb/ymd-to-days-batch ys ms ds)))
+    (w/line "ymd into" (sb/ymd-to-days-batch-into! ys ms ds (i32-vec-make 10 0)))
+    )))
+
+;; Civil-date Result refusals, each breaking exactly one rule.
+(def- date-err () -> str
+  (cat
+  (w/check "days out of range" (w/err-of (sb/days-to-packed-batch (i32-vec-from-list (list 0 72329338)))) "simd_batch: batch day out of supported range [-1887938, 72329337]")
+  (w/check "days low out" (w/err-of (sb/days-to-packed-batch (i32-vec-from-list (list -1887939)))) "simd_batch: batch day out of supported range [-1887938, 72329337]")
+  (w/check "ymd len" (w/err-of (sb/ymd-to-days-batch (i32-vec-from-list (list 2024)) (i32-vec-from-list (list 1)) (i32-vec-from-list (list 1 2)))) "simd_batch: ymd-to-days-batch column length mismatch")
+  (w/check "ymd invalid" (w/err-of (sb/ymd-to-days-batch (i32-vec-from-list (list 2023)) (i32-vec-from-list (list 2)) (i32-vec-from-list (list 29)))) "simd_batch: invalid proleptic Gregorian date in batch")
+  (w/check "packed invalid" (w/err-of (sb/packed-to-days-batch (i32-vec-from-list (list 0)))) "simd_batch: invalid proleptic Gregorian date in packed batch")
+  ))
+
+;; Civil-date throw refusals for the into variants.
+(def- date-throw () -> str (!try)
+  (cat
+  (w/line "days into len" (w/raised-of (lambda () (sb/days-to-packed-batch-into! (i32-vec-from-list (list 0)) (i32-vec-make 2 0))) "no raise"))
+  (w/line "packed into len" (w/raised-of (lambda () (sb/packed-to-days-batch-into! (i32-vec-from-list (list 0)) (i32-vec-make 2 0))) "no raise"))
+  (w/line "ymd into len" (w/raised-of (lambda () (sb/ymd-to-days-batch-into! (i32-vec-from-list (list 2024)) (i32-vec-from-list (list 1)) (i32-vec-from-list (list 1 2)) (i32-vec-make 2 0))) "no raise"))
+  ))
+
+;; Every check prints the actual computed value before the completion marker.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish (cat (bloom-ok) (bloom-set) (bloom-err) (bloom-throw) (bitset-ok) (bitset-throw) (sat-ok) (sat-throw) (cms-ok) (cms-err) (cms-throw) (ascii-ok) (hash-ok) (hash-throw) (date-ok) (date-err) (date-throw))))

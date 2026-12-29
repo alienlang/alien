@@ -1,0 +1,101 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare 141 simd rows and 31 bins rows (172 total).
+;;; An independent Python program computes the expected values, compared
+;;; byte-for-byte at -O1 and -O2 on Linux and Win64.
+;;;
+;;; Rules held by rows:
+;;; - bloom64-new k: k=0 and k=33 give Err, k=1 and k=32 give Ok.
+;;; - bloom64-new nbits: nbits=63 gives Err, nbits=64 gives Ok.
+;;; - sat-u32-add-scalar-batch! delta: delta=-1 and delta=4294967296 raise, delta=0 and delta=4294967295 print Ok lanes.
+;;; - sat-cms-new width: width=1048577 gives Err, width=1048576 gives Ok.
+;;;
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Two standalone fixture entry points; w.aln provides shared transcript assertions.
+(def- programs () -> (list str) (list "simd" "bins"))
+
+;; Committed Python-derived transcripts by program title.
+(def- wants () -> (map str str) (!fs-ro !try)
+  (map "simd" (sh/read-file-or "tests/multi_target/fixtures/win64_simd_bins_parity/simd.expected" "")
+       "bins" (sh/read-file-or "tests/multi_target/fixtures/win64_simd_bins_parity/bins.expected" "")))
+
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL set: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Build sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Validate rc=0, empty stderr, exact transcript match, and five rejected tamperings.
+(def- checked ((st (list i64)) (b h/Build) (run h/Run) (want str) (claim str)) -> (list i64) !io
+  (let* ((tag (h/label b)) (got (at run 1))
+         (ok (and (fx= (at run 0) 0) (equal (at run 2) "") (h/same? want got)))
+         (s1 (h/check-run st (cat tag " runs") run))
+         (s2 (tally3-check s1 (cat tag claim) ok)))
+    (if (and (fx= (at run 0) 0) (not (equal (at run 2) ""))) (print (cat "    unexpected stderr: " (at run 2))) nil)
+    (tally3-check s2 (cat tag " refuses all transcript tampering") (and ok (h/tampering-refused? got)))))
+
+;; Validate Linux -O1 outputs against the committed Python-derived transcripts.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (wants (map str str)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (run (car rs)) (want (get-or wants (h/title b) ""))
+           (next (checked st b run want " prints the committed Python-derived transcript")))
+      (references next (cdr bs) (cdr rs) wants (if (fx= (nth 1 next) (nth 1 st)) (put out (h/title b) want) out)))))
+
+;; Compare each build's complete transcript byte-for-byte against the committed transcript.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (compare (checked st (car bs) (car rs) (get-or refs (h/title (car bs)) "") " gives byte-identical complete output")
+      (cdr bs) (cdr rs) refs)))
+
+;; Link, verify exact DLL set, and run Win64 builds under Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (compare linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compile all 8 builds using the harness's standard ALIEN_MT_JOBS compiler sharing.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 l2 wins)) (fix "tests/multi_target/fixtures/win64_simd_bins_parity")
+         (want (wants))
+         (built (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) want (map)))
+             (native (compare (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Fail closed on --no-skip and refuse caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_simd_bins_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_simd_bins_parity: unset WINEPREFIX for private Wine cleanup") 1)))
