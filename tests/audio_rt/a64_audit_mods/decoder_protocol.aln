@@ -1,0 +1,133 @@
+;;; tests/audio_rt/a64_audit_mods/decoder_protocol.aln -- decoder hardening and protocol w32 negatives for a64_audit_test.aln.
+
+(module a64_audit_mods.decoder_protocol
+  (export t-neg-decoder-flow-hardening t-neg-protocol-w32)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.a64_obj_dec :as od)
+  (import audio_rt.a64_audit_cfg :as cfg)
+  (import audio_rt_test_helpers :only (any-has u32-at))
+  (import compiler.check_helpers :only (bool-cases all-true))
+  (import a64_audit_mods.a64_common :only (patch-u32 elf-fn-span find-insn-off neg-elf insns-bs adrp-rels err-has elf-shdr-off))
+  (import a64_audit_mods.flow_helpers :only (neg-fn-flow clean-fn-flow proc-fn))
+  (import a64_audit_mods.a64_programs :only (framed dec-unk-p c11-err-p))
+
+  ;; Group 7: binary decoder bounds, C11 forbidden masks, unallocated umov/smov, getter wrap, and CFG/dataflow hardening.
+  (def t-neg-decoder-flow-hardening ((p sc/Program) (eb str) (mb str)) -> bool
+    (let* ((k (sc/program-kernel p))
+           (mf (ir/kernel-max-frames k))
+           (sp (enc/REG-SP))
+           ;; 1. C11 scanner: msr daifset, eret/eretaa, PAuth blraaz/blraa
+           (ok-c11 (all-true (list (c11-err-p 3573760479) (c11-err-p 3600745440) (c11-err-p 3600747519)
+                                   (c11-err-p 3594455071) (c11-err-p 3611232257))))
+           ;; 2. Direct decoder: unallocated umov/smov lane widths (D on W-umov, H/S on X-umov, S/D on W-smov)
+           (ok-umov (all-true (list (dec-unk-p (fxor 234896384 (fxshl 8 16))) (dec-unk-p (fxor 1308638208 (fxshl 2 16)))
+                                    (dec-unk-p (fxor 1308638208 (fxshl 4 16))) (dec-unk-p (fxor 234892288 (fxshl 4 16)))
+                                    (dec-unk-p (fxor 234892288 (fxshl 8 16))))))
+           ;; 3. ELF64 SHT_NOBITS .text + OOB offset, non-zero section 0 (SHT_NULL), and Mach-O S_ZEROFILL __text + OOB offset must fail closed
+           (sh-txt (elf-shdr-off eb ".text"))
+           (e-nobits (patch-u32 (patch-u32 eb (fx+ sh-txt 4) 8) (fx+ sh-txt 24) 2147483632))
+           (ok-e-nobits (res/err-p (od/decode-elf64-reloc e-nobits)))
+           (shoff0 (u32-at eb 40))
+           (e-sec0 (patch-u32 (patch-u32 (patch-u32 eb (fx+ shoff0 8) 6) (fx+ shoff0 24) (fx+ (len eb) 4096))
+                              (fx+ shoff0 32) 16))
+           (ok-e-sec0 (err-has (od/decode-elf64-reloc e-sec0) "all-zero SHT_NULL"))
+           ;; section_64 #1 (`__text`) starts at byte 104: foff at +48, flags at +64
+           (m-zfill (patch-u32 (patch-u32 mb (fx+ 104 64) 2147484673) (fx+ 104 48) 2147483632))
+           (ok-m-zfill (res/err-p (od/decode-macho64-reloc m-zfill)))
+           ;; 4. Getter 61-bit wraparound: set bit 61 (0x2000) in `movk x0, #im, lsl #48` of `_layout_hash`
+           (lh-sp (elf-fn-span eb "adsp_feat_a64_layout_hash"))
+           (lh-mk3 (find-insn-off eb (car lh-sp) (cdr lh-sp)
+                     (lambda ((w i64)) -> bool (fx= (fxand w 4292870175) 4074766336)))) ;; movk x0, #, lsl #48
+           (e-lh-wrap (if (fx< lh-mk3 0) "" (patch-u32 eb lh-mk3 (fxor (u32-at eb lh-mk3) (fxshl 8192 5)))))
+           (ok-lh-wrap (neg-elf p e-lh-wrap "getter body"))
+           ;; 5. CFG stack body: clobber x30 via `and x30, x0, #0xf` or branch back to pc=0 (`sub sp, sp, #fsz`)
+           (e-lr-and (framed (list (enc/enc-and-imm-mask 1 30 0 4))))
+           (e-prol-jmp0 (framed (list (enc/enc-cbz 0 22 -16))))
+           ;; 6a. Register-offset stack read `ldr x9, [sp, x1]` with unverified x1
+           (e-sp-reg (framed (list (enc/enc-ldr-reg 1 9 sp 1))))
+           ;; 6b. 32-bit pointer truncation `orr w8, wzr, w0` / `add w8, w0, #0` must NOT keep AVSlab
+           (e-ptr32-mov (list (enc/enc-orr-reg 0 8 31 0) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+           (e-ptr32-add (list (enc/enc-add-imm 0 8 0 0 0) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+           ;; 6c. `sxtw` with bit 31 set (`movz x5, #0x8000, lsl #16; sxtw x5, w5`) must NOT stay positive
+           (e-sxtw-neg (list (enc/enc-movz 1 5 32768 1) (enc/enc-sxtw 5 5)
+                             (enc/enc-add-reg 1 8 0 5) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+           ;; 6d. Signed `b.ge` fallthrough on 64-bit AVTop (can be negative -1!) and 32-bit cmp on 64-bit AVTop
+           (e-bge-neg (list (enc/enc-ldr-imm 1 5 0 0) (enc/enc-subs-imm 1 31 5 16 0) (enc/enc-bcond (enc/CC-GE) 3)
+                            (enc/enc-add-reg 1 8 0 5) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+           (e-cmp32-top64 (list (enc/enc-ldr-imm 1 5 0 0) (enc/enc-subs-imm 0 31 5 16 0) (enc/enc-bcond (enc/CC-CS) 3)
+                                (enc/enc-add-reg 1 8 0 5) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+           ;; 6e. Planar H-IN-ARR out-of-bounds channel pointer load `[x1, #128]` (channels_in == 2 -> max offset 8)
+           ;; (`mov w22, w22` first: admission on an unproven x22 is rejected and would mask the in-array check)
+           (e-in-oob (list (enc/enc-orr-reg 0 22 31 22) (enc/enc-subs-imm 0 31 22 mf 0) (enc/enc-bcond (enc/CC-HI) 2)
+                           (enc/enc-ldr-imm 1 9 1 128) (enc/enc-ret 30)))
+           ;; 6f. Branch jumping directly into the `add lo12` half of an `adrp`/`add` relocation pair
+           (ci-split (cfg/audit-fn-cfg "neg_split" "_prefault"
+                       (insns-bs (list (enc/enc-b 2) (enc/enc-adrp 8 0) (enc/enc-add-imm 1 8 8 0 0) (enc/enc-ret 30)))
+                       0 t (adrp-rels 4 "Lconst_ct64" 1 1) (map 1 "Lconst_ct64") p))
+           (ok-split (any-has (cfg/cfginfo-errs ci-split) "relocation pair")))
+      (and ok-c11 ok-umov ok-e-nobits ok-e-sec0 ok-m-zfill ok-lh-wrap ok-split
+           (bool-cases (lambda ((role str) (ws (list i64)) (want str)) -> bool (neg-fn-flow role p ws want))
+                       ("_process" e-lr-and "illegally modifies") ("_process" e-prol-jmp0 "prologue")
+                       ("_process" e-sp-reg "stack") ("_prefault" e-ptr32-mov "unproven")
+                       ("_prefault" e-ptr32-add "unproven") ("_prefault" e-sxtw-neg "unproven")
+                       ("_prefault" e-bge-neg "unproven") ("_prefault" e-cmp32-top64 "unproven")
+                       ("_process" e-in-oob "invalid host in-array")))))
+
+  ;; Group 10: `_process` protocol arms (frame admission, planar vector guard, seg/ev relations, event-unit bound) and
+  ;; symbols of 64-bit sums must not trust 32-bit views of 64-bit registers, nor a frame count rewritten after admission.
+  (def t-neg-protocol-w32 ((p sc/Program)) -> bool
+    (let* ((mf (ir/kernel-max-frames (sc/program-kernel p)))
+           (hi (enc/CC-HI)) (cs (enc/CC-CS))
+           (adm (lambda ((n i64)) -> (list i64) (list (enc/enc-subs-imm 0 31 22 mf 0) (enc/enc-bcond hi n))))
+           (neg (lambda ((ws (list i64)) (want str)) -> bool (neg-fn-flow "_process" p (proc-fn ws) want)))
+           (clean (lambda ((ws (list i64))) -> bool (clean-fn-flow "_process" p (proc-fn ws))))
+           (adm83 (lambda ((h i64)) -> (list i64)
+                    (cons h (append (adm 83) (list (enc/enc-add-lsl 1 9 19 22 2) (enc/enc-ldr-imm 0 10 9 0))))))
+           ;; 1. x22 = 2^32, `cmp w22, #mf` falls through (w22 == 0), then slab[x22 * 4]
+           (e-adm (adm83 (enc/enc-movz 1 22 1 2)))
+           (c-adm (adm83 (enc/enc-movz 1 22 1 0)))
+           ;; 2. `mov x22, x3` keeps the unspecified upper half of the 32-bit `frames` argument
+           (e-adm-x3 (adm83 (enc/enc-orr-reg 1 22 31 3)))
+           ;; 3. x2 = 2^32 before the exact vector guard `add w3, w2, #4; cmp w3, w22; b.hi`
+           (e-vguard (append (adm 87) (list (enc/enc-movz 1 2 1 2) (enc/enc-add-imm 0 3 2 4 0) (enc/enc-subs-reg 0 31 3 22)
+                                            (enc/enc-bcond hi 83) (enc/enc-add-lsl 1 9 19 2 2) (enc/enc-ldr-imm 0 10 9 0))))
+           ;; 4. x23 = 2^32: `cmp w23, w22; b.cs` must not set seg-ok for `sub w24, w22, w23; add x9, x23, x24`
+           (seg (lambda ((x23 (list i64))) -> (list i64)
+                  (append (adm 88) (append x23 (list (enc/enc-subs-reg 0 31 23 22) (enc/enc-bcond cs 85)
+                                                     (enc/enc-sub-reg 0 24 22 23) (enc/enc-add-reg 1 9 23 24)
+                                                     (enc/enc-add-lsl 1 10 19 9 2) (enc/enc-ldr-imm 0 11 10 0))))))
+           ;; 5. x22 rewritten (0xFFFF0000) after admission: fr-adm must not survive the write
+           (e-adm-rw (append (adm 89) (list (enc/enc-movz 1 22 65535 1) (enc/enc-movz 1 23 0 0) (enc/enc-subs-reg 0 31 23 22)
+                                            (enc/enc-bcond cs 85) (enc/enc-sub-reg 0 24 22 23) (enc/enc-add-reg 1 9 23 24)
+                                            (enc/enc-add-lsl 1 10 19 9 2) (enc/enc-ldr-imm 0 11 10 0))))
+           ;; 6. x27 = 2^32: `cmp w27, w26; b.cs` must not set ev-ok for `sub w9, w26, w27; add x10, x27, x9`
+           (ev (lambda ((x27 (list i64))) -> (list i64)
+                 (append (adm 89) (append (cons (enc/enc-movz 1 26 2 0) x27)
+                                          (list (enc/enc-subs-reg 0 31 27 26) (enc/enc-bcond cs 85) (enc/enc-sub-reg 0 9 26 27)
+                                                (enc/enc-add-reg 1 10 27 9) (enc/enc-add-lsl 1 11 19 10 2)
+                                                (enc/enc-ldr-imm 0 12 11 0))))))
+           ;; 7. j = x5 = 2^32: `cmp w5, w9 (S-EV-IDX); b.cs` must not bound j for `add x10, x27, x5`
+           (eu (lambda ((j (list i64))) -> (list i64)
+                 (append (adm 92) (append (list (enc/enc-movz 1 26 2 0) (enc/enc-movz 1 27 0 0) (enc/enc-subs-reg 0 31 27 26)
+                                                (enc/enc-bcond cs 88) (enc/enc-sub-reg 0 9 26 27))
+                                          (append j (list (enc/enc-subs-reg 0 31 5 9) (enc/enc-bcond cs 84)
+                                                          (enc/enc-add-reg 1 10 27 5) (enc/enc-add-lsl 1 11 19 10 2)
+                                                          (enc/enc-ldr-imm 0 12 11 0)))))))
+           ;; 8. 64-bit sums keep their symbol (`drain_cur + 2^32`, `pos + x22`): `cmp w, #16; b.ne` must not pin x to 16
+           (e-dcsum (append (adm 88) (list (enc/enc-ldr-imm 0 9 19 256) (enc/enc-movz 1 10 1 2) (enc/enc-add-reg 1 11 9 10)
+                                           (enc/enc-subs-imm 0 31 11 16 0) (enc/enc-bcond (enc/CC-NE) 83)
+                                           (enc/enc-add-lsl 1 12 19 11 2) (enc/enc-ldr-imm 0 13 12 0))))
+           (e-posf (append (adm 87) (list (enc/enc-ldr-imm 0 9 19 260) (enc/enc-add-reg 1 10 9 22)
+                                          (enc/enc-subs-imm 0 31 10 16 0) (enc/enc-bcond (enc/CC-NE) 83)
+                                          (enc/enc-add-lsl 1 12 19 10 2) (enc/enc-ldr-imm 0 13 12 0)))))
+      (and (neg e-adm "frame admission on a value not proven 32-bit") (clean c-adm)
+           (neg e-adm-x3 "frame admission on a value not proven 32-bit") (neg e-vguard "unproven")
+           (neg (seg (list (enc/enc-movz 1 23 1 2))) "unproven")
+           (clean (seg (list (enc/enc-movz 1 23 1 0)))) (neg e-adm-rw "unproven")
+           (neg (ev (list (enc/enc-movz 1 27 1 2))) "unproven") (clean (ev (list (enc/enc-movz 1 27 1 0))))
+           (neg (eu (list (enc/enc-movz 1 5 1 2))) "unproven") (clean (eu (list (enc/enc-movz 1 5 1 0))))
+           (neg e-dcsum "unproven") (neg e-posf "unproven"))))
+)

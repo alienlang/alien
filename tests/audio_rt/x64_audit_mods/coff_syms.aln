@@ -1,0 +1,48 @@
+;;; tests/audio_rt/x64_audit_mods/coff_syms.aln -- COFF symbol past-text checks for x64_audit_test.aln.
+
+(module x64_audit_mods.coff_syms
+  (export coff-raw t-coff-syms-past-text)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.x64_obj_coff_dec :as cd)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt.x64_audit :as au)
+  (import audio_rt_test_helpers :only (u32-at))
+  (import compiler.check_helpers :only (bool-cases must-ok patch-u32-le))
+
+  ;; Move each external `.text` symbol of COFF `bs` in turn to offset `v`; every object must be refused. Returns the number
+  ;; of symbols moved, or -1 when one is not refused.
+  (def- moved-syms ((p sc/Program) (bs str) (syms (list cd/CoffDecSym)) (v i64) (n i64)) -> i64
+    (if (null syms) n
+      (let* ((s (car syms)) (off (fx+ (u32-at bs 8) (fx+ (fx* (cd/coffdecsym-idx s) 18) 8))))
+        (cond ((not (and (fx= (cd/coffdecsym-sec-num s) 1) (fx= (cd/coffdecsym-sclass s) 2))) (moved-syms p bs (cdr syms) v n))
+              ((null (au/audit-x64-coff p (patch-u32-le bs off v))) -1)
+              (t (moved-syms p bs (cdr syms) v (fx+ n 1)))))))
+
+  ;; Largest `.pdata` start offset, the entry of the last function.
+  (def- last-begin ((rs (list cd/CoffPdataRec)) (best (? cd/CoffPdataRec))) -> (? cd/CoffPdataRec)
+    (cond ((null rs) best)
+          ((or (null best) (fx> (cd/coffpdatarec-begin (car rs)) (cd/coffpdatarec-begin best))) (last-begin (cdr rs) (car rs)))
+          (t (last-begin (cdr rs) best))))
+
+  ;; File offset of section `nm`.
+  (def coff-raw ((ss (list cd/CoffDecSec)) (nm str)) -> i64
+    (cond ((null ss) -1) ((equal (cd/coffdecsec-name (car ss)) nm) (cd/coffdecsec-raw-ptr (car ss))) (t (coff-raw (cdr ss) nm))))
+
+  ;; A COFF symbol past the end of `.text` stretches the span before it out of the section. The padding scan used to read
+  ;; there, and so did the trim of a last function without its `.pdata` record; both are refused now.
+  (def t-coff-syms-past-text () -> bool
+    (let ((p (kw1/w1-gain-mix t)))
+      (must-ok (ex64/emit-x64-coff p) (lambda ((bs str)) -> bool
+        (must-ok (cd/decode-x64-coff bs) (lambda ((obj cd/CoffDecObj)) -> bool
+          (let* ((syms (cd/coffdecobj-syms obj)) (tlen (len (cd/coffdecobj-text obj)))
+                 (all-18 (lambda ((b str) (v i64)) -> bool (fx= (moved-syms p b syms v 0) 18))))
+            (if-some (r (last-begin (cd/coffdecobj-pdata-recs obj) nil))
+              (let ((lost (patch-u32-le bs (fx+ (coff-raw (cd/coffdecobj-secs obj) ".pdata") (cd/coffpdatarec-off r))
+                                        (fx+ (cd/coffpdatarec-begin r) 1))))
+                (bool-cases all-18 (bs tlen) (bs (fx+ tlen 1)) (bs (fx+ tlen 16)) (bs 4294967295)
+                            (lost (fx+ tlen 1)) (lost 4294967295)))
+              nil))))))))
+
+  ;; ---- 14-19: One negative control per auditor rule, each pinned by its own refusal text ----
+)

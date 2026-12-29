@@ -1,0 +1,153 @@
+;;; tests/audio_rt/a64_audit_mods/h1_3llm.aln -- H1 rodata range and 3LLM audit fixes for a64_audit_test.aln.
+
+(module a64_audit_mods.h1_3llm
+  (export t-neg-h1-ro-const-ranges t-3llm-audit-fixes)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.obj_macho :as om)
+  (import audio_rt.a64_obj_dec :as od)
+  (import audio_rt.a64_audit_cfg :as cfg)
+  (import audio_rt.a64_audit_val :as av)
+  (import audio_rt.a64_audit_flow :as af)
+  (import audio_rt.a64_audit :as au)
+  (import audio_rt_test_helpers :only (any-has))
+  (import a64_audit_mods.a64_common :only (must-elf patch-u32 find-sec find-sym neg-elf neg-macho insns-bs adrp-rels flip-byte))
+  (import a64_audit_mods.flow_helpers :only (neg-fn-flow))
+  (import a64_audit_mods.a64_programs :only (check-pos-prog))
+
+  ;; Find `.rodata` offset of decoded symbol `nm` in `ss`, or `-1`.
+  (def- find-decsym-off ((ss (list od/DecSym)) (nm str)) -> i64
+    (cond
+      ((null ss) -1)
+      ((equal (od/decsym-name (car ss)) nm) (od/decsym-offset (car ss)))
+      (t (find-decsym-off (cdr ss) nm))))
+
+  ;; Group 11 (H1): `.rodata` `Lconst_*` certified 32-bit integer ranges must apply strictly to `EI32` tables
+  ;; (never `EI16`!) and must be derived directly from the audited object's actual `.rodata` bytes.
+  (def t-neg-h1-ro-const-ranges () -> bool
+    (let* ((r-c16 (ir/make-region "c16" (ir/EI16) 8 16 (ir/KConst) ""))
+           (r-c32 (ir/make-region "c32" (ir/EI32) 8 16 (ir/KConst) ""))
+           (r-st (ir/make-region "st" (ir/EF32) 16 16 (ir/KState) "n0"))
+           (body (list (ir/SLet "x" (ir/TF32) (ir/XLoad (ir/TF32) "st" (ir/IConst 0)))
+                       (ir/SOut 0 (ir/XVar "x"))))
+           (st (ir/make-step "n0" (ir/SKFrame) 1 1 body))
+           (k (ir/make-kernel "adsp_h1_ro" 16 1 1 (list 48000) 4 8 4 t 16384
+                              (list r-c16 r-c32 r-st) (list st)))
+           (cs (list (sc/make-constinit "c16" (list (ev/VI 1) (ev/VI 1) (ev/VI 1) (ev/VI 1)
+                                                    (ev/VI 1) (ev/VI 1) (ev/VI 1) (ev/VI 1)))
+                     (sc/make-constinit "c32" (list (ev/VI 0) (ev/VI 1) (ev/VI 2) (ev/VI 3)
+                                                    (ev/VI 0) (ev/VI 1) (ev/VI 2) (ev/VI 3)))))
+           (p (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil cs nil))
+           (eb (must-elf p))
+           (st-off
+             (if-some (pl (lay/layout-find (sc/program-layout p) "st"))
+               (lay/placed-offset pl)
+               0)))
+      (match (od/decode-elf64-reloc eb)
+        ((res/Err _) nil)
+        ((res/Ok obj)
+         (let* ((got-bs (od/decobj-rodata obj))
+                (syms (od/decobj-syms obj))
+                (rgs (au/decode-ro-i32-ranges p syms ".rodata" t got-bs (map)))
+                ;; 1. `Lconst_c32` has exact range `[0, 3]`, while `EI16` `Lconst_c16` MUST NOT be present.
+                (ok-map (and (equal (map-get rgs "Lconst_c32") (cons 0 3))
+                             (null (map-get rgs "Lconst_c16"))))
+                ;; Helper: build synthetic `_prefault` loading `ldr w9, [sym]` and indexing `slab[st_off + x9*4]`.
+                (run-idx
+                  (lambda ((sym str) (sz i64) (ro-rgs (map str (pair i64 i64)))) -> (list str)
+                    (let* ((ci (cfg/audit-fn-cfg "h1_fn" "_prefault"
+                                 (insns-bs (list (enc/enc-adrp 10 0) (enc/enc-add-imm 1 10 10 0 0) (enc/enc-ldr-imm 0 9 10 0)
+                                                 (enc/enc-add-lsl 1 11 0 9 2) (enc/enc-ldr-imm 0 12 11 st-off) (enc/enc-ret 30)))
+                                 0 t (adrp-rels 0 sym 1 1) (map 1 sym) p))
+                           (fr (af/audit-fn-flow "h1_fn" "_prefault" ci (map sym sz) ro-rgs p)))
+                      (av/a64flowres-errs fr))))
+                ;; 2. Positive control: valid `EI32` `Lconst_c32` passes with `[0, 3]`.
+                (ok-c32 (null (funcall run-idx "Lconst_c32" 32 rgs)))
+                ;; 3. Negative control: 4-byte `ldr w9` from `EI16` `Lconst_c16` gets NO narrow range -> rejected!
+                (ok-c16 (any-has (funcall run-idx "Lconst_c16" 16 rgs) "unproven"))
+                ;; 4. Negative control: tampered `.rodata` (negative `-1` at `Lconst_c32`) -> omitted -> rejected!
+                (c32-off (find-decsym-off syms "Lconst_c32"))
+                (tampered (lambda ((v i64)) -> (map str (pair i64 i64))
+                            (au/decode-ro-i32-ranges p syms ".rodata" t (patch-u32 got-bs c32-off v) (map))))
+                (rgs-neg (tampered 4294967295))
+                (ok-neg (and (null (map-get rgs-neg "Lconst_c32"))
+                             (any-has (funcall run-idx "Lconst_c32" 32 rgs-neg) "unproven")))
+                ;; 5. Negative control: tampered `.rodata` (out-of-range `999999` at `Lconst_c32`) -> rejected OOB!
+                (rgs-oob (tampered 999999))
+                (ok-oob (and (equal (map-get rgs-oob "Lconst_c32") (cons 0 999999))
+                             (any-has (funcall run-idx "Lconst_c32" 32 rgs-oob) "exceeds slab bounds"))))
+           (and ok-map ok-c32 ok-c16 ok-neg ok-oob))))))
+
+  ;; Group 11: 3-LLM audit fixes (HIGH-1 sym-idx relocs + object-level tamper, HIGH-2 eq refinement on non-singleton range,
+  ;; MED-1/2 KConst EI16 + IClamp compile+audit parity, MED-5 aval-join widening > 2^30).
+  (def t-3llm-audit-fixes ((fp sc/Program) (fp-e str) (fp-m str)) -> bool
+    (let* (;; HIGH-1a: CFG reloc pair checks exact verified rodata sym-idx (non-rodata sym-idx & mismatched sym-idx rejected).
+           (bs-rp (insns-bs (list (enc/enc-adrp 10 0) (enc/enc-add-imm 1 10 10 0 0) (enc/enc-ret 30))))
+           (ridx (map 1 "Lconst_ct64"))
+           (ci-bad (cfg/audit-fn-cfg "h1_bad_idx" "_prefault" bs-rp 0 t (adrp-rels 0 "Lconst_ct64" 99 99) ridx fp))
+           (ci-mis (cfg/audit-fn-cfg "h1_mis_idx" "_prefault" bs-rp 0 t (adrp-rels 0 "Lconst_ct64" 1 2) ridx fp))
+           (ok-h1-cfg (and (any-has (cfg/cfginfo-errs ci-bad) "invalid adrp/add relocation pair")
+                           (any-has (cfg/cfginfo-errs ci-mis) "invalid adrp/add relocation pair")))
+           ;; HIGH-1b: Object-level ELF64 `.rela.text` tamper (repoint first reloc sym-idx to `.text` symbol) +
+           ;; object-level `.rodata` / `__TEXT,__const` byte tamper in full ELF64 & Mach-O objects.
+           (ok-h1-obj
+             (match (od/decode-elf64-reloc fp-e)
+               ((res/Err _) nil)
+               ((res/Ok eobj)
+                (let* ((s-rela (find-sec (od/decobj-secs eobj) ".rela.text"))
+                       (s-ro (find-sec (od/decobj-secs eobj) ".rodata"))
+                       (sy-txt (find-sym (od/decobj-syms eobj) "adsp_feat_a64_init"))
+                       ;; ELF64 Rela entry: r_offset(8), r_info(8: type in low 32, sym_idx in high 32 at +12), r_addend(8).
+                       (e-bad-rel (if (or (null s-rela) (null sy-txt)) ""
+                                    (patch-u32 fp-e (fx+ (od/decsec-offset s-rela) 12) (od/decsym-idx sy-txt))))
+                       (e-bad-ro (if (null s-ro) "" (flip-byte fp-e (od/decsec-offset s-ro))))
+                       (m-bad-ro
+                         (match (od/decode-macho64-reloc fp-m)
+                           ((res/Err _) "")
+                           ((res/Ok mobj)
+                            (let ((ms-ro (find-sec (od/decobj-secs mobj) "__TEXT,__const")))
+                              (if (null ms-ro) "" (flip-byte fp-m (od/decsec-offset ms-ro))))))))
+                  (and (neg-elf fp e-bad-rel "non-rodata or unknown symbol index")
+                       (neg-elf fp e-bad-ro ".rodata/__const bytes differ")
+                       (neg-macho fp (om/PLAT-MACOS) m-bad-ro ".rodata/__const bytes differ"))))))
+           ;; HIGH-2: equality against non-singleton `[0, 3]` must not fabricate `AVConst 3`; `sub x7, x6, #3`
+           ;; can be -3, so `[x0, x7]` must be rejected on both the `b.ne` fallthrough and the taken `b.eq`.
+           (e-eq-ne (list (enc/enc-and-imm-mask 0 5 5 2) (enc/enc-subs-reg 1 31 6 5) (enc/enc-bcond (enc/CC-NE) 4)
+                          (enc/enc-sub-imm 1 7 6 3 0) (enc/enc-add-reg 1 8 0 7) (enc/enc-ldr-imm 0 9 8 0)
+                          (enc/enc-ret 30)))
+           (e-eq-eq (list (enc/enc-and-imm-mask 0 5 5 2) (enc/enc-subs-reg 1 31 6 5) (enc/enc-bcond (enc/CC-EQ) 2)
+                          (enc/enc-ret 30) (enc/enc-sub-imm 1 7 6 3 0) (enc/enc-add-reg 1 8 0 7)
+                          (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+           (ok-h2 (and (neg-fn-flow "_prefault" fp e-eq-ne "unproven")
+                       (neg-fn-flow "_prefault" fp e-eq-eq "unproven")))
+           ;; MED-1/2: KConst EI16 index table + IClamp compiles cleanly AND passes ELF64 & Mach-O audits!
+           (r-c16 (ir/make-region "idx16" (ir/EI16) 8 16 (ir/KConst) ""))
+           (r-st (ir/make-region "tbl" (ir/EF32) 8 16 (ir/KState) "n0"))
+           (s-c16 (ir/make-step "n0" (ir/SKFrame) 1 1
+                    (list (ir/SLet "j" (ir/TI32) (ir/XLoad (ir/TI32) "idx16" (ir/IConst 0)))
+                          (ir/SOut 0 (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0)
+                                               (ir/XLoad (ir/TF32) "tbl" (ir/IClamp 0 7 (ir/IVar "j"))))))))
+           (k-c16 (ir/make-kernel "adsp_ei16_idx" 16 1 1 (list 48000) 4 8 4 t 16384 (list r-c16 r-st) (list s-c16)))
+           (cs-c16 (list (sc/make-constinit "idx16" (list (ev/VI 0) (ev/VI 1) (ev/VI 2) (ev/VI 3)
+                                                          (ev/VI 4) (ev/VI 5) (ev/VI 6) (ev/VI 7)))))
+           (p-c16 (sc/program-build k-c16 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil cs-c16 nil))
+           (ok-m12 (check-pos-prog p-c16))
+           ;; MED-5: `aval-join` widening on `[2^30 - 1, 2^30]` and `[2^30, 2^30 + 1]` must NEVER drop `2^30 + 1`!
+           (r-a (av/AVRange 1073741823 1073741824 1 0))
+           (r-b (av/AVRange 1073741824 1073741825 1 0))
+           (jw (av/aval-join r-a r-b t))
+           (jn (av/aval-join r-a r-b nil))
+           (covers-p
+             (lambda ((v av/AVal) (lo i64) (hi i64)) -> bool
+               (match v
+                 ((av/AVTop) t)
+                 ((av/AVRange vlo vhi _ _) (and (fx<= vlo lo) (fx>= vhi hi)))
+                 (_ nil))))
+           (ok-m5 (and (funcall covers-p jw 1073741823 1073741825)
+                       (funcall covers-p jn 1073741823 1073741825))))
+      (and ok-h1-cfg ok-h1-obj ok-h2 ok-m12 ok-m5)))
+)

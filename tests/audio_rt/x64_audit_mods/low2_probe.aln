@@ -1,0 +1,116 @@
+;;; tests/audio_rt/x64_audit_mods/low2_probe.aln -- LOW2 ABI, probe and preexisting mutants for x64_audit_test.aln.
+
+(module x64_audit_mods.low2_probe
+  (export t-mutants-low2-and-preexist)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_dec :as od)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt.x64_audit :as au)
+  (import compiler.check_helpers :only (bytes-of byte-str patch-bytes patch-u32-le u16-at))
+  (import x64_audit_mods.x64_common :only (le32 sh-field sym-of sec-of sym-insns))
+  (import x64_audit_mods.low2_vex :only (t-low2-vex-p2-p3))
+  (import x64_audit_mods.patch :only (must-reject must-reject-c11 patch-text with-elf patch-insn))
+
+  ;; Append one extra 64-byte section header reusing `src-sec-idx`'s name offset with mutated `sh_type` & `sh_flags`.
+  (def- append-extra-shdr ((bs str) (src-sec-idx i64) (new-stype i64) (new-flags i64)) -> str
+    (let* ((src-off (sh-field bs src-sec-idx 0)) (n1 (fx+ (u16-at bs 60) 1))
+           (hdr (patch-u32-le (patch-u32-le (patch-u32-le (patch-u32-le (patch-u32-le
+                     (sub bs src-off (fx+ src-off 64)) 4 new-stype) 8 new-flags) 12 0) 32 0) 36 0)))
+      (cat (patch-bytes bs 60 (bytes-of (list (fxand n1 255) (fxand (fxshr n1 8) 255)))) hdr)))
+
+  ;; LOW-2 seals for F4 (ABI binding + r12/r13/r14 constancy) and F7 (32-bit prologue/restore/add-esp + r15 drop).
+  (def- t-low2-abi-epilogue ((p sc/Program) (bs str) (obj od/DecObj)
+                             (ins-p (list dec/DecInsn)) (ins-r (list dec/DecInsn))) -> bool
+    (let* ((np (len ins-p))
+           (nr (len ins-r))
+           (p-add (nth (fx- np 3) ins-p))
+           (r-add (nth (fx- nr 3) ins-r)))
+      (and
+        ;; F4 ABI-binding source (`mov rbx, rsi`), width (`mov r14, rcx`), and mem-load (`mov r13, [rdx]`)
+        (must-reject p (patch-insn bs obj ins-p 14 (list 72 137 243)))
+        (must-reject p (patch-insn bs obj ins-p 17 (list 73 137 206)))
+        (must-reject p (patch-insn bs obj ins-p 16 (list 76 139 42)))
+        ;; F4 mid-body constancy for `r12`, `r13` (planar: independent of store provenance!), and `r14`
+        (must-reject p (patch-insn bs obj ins-p 18 (list 65 137 196)))
+        (must-reject p (patch-insn bs obj ins-p 18 (list 65 137 197)))
+        (must-reject p (patch-insn bs obj ins-p 18 (list 65 137 198)))
+        ;; F7 prologue 32-bit `mov ebp, esp` & 32-bit `mov [rsp+0], ebx`
+        (must-reject p (patch-insn bs obj ins-p 1 (list 137 229 144)))
+        (must-reject p (patch-insn bs obj ins-p 3 (list 137 28 36 144)))
+        ;; F7 FP epilogue 32-bit `mov ebx, [rsp+0]`, non-rsp `mov rbx, [rax]`, dropped `r15`, 32-bit `add esp`
+        (must-reject p (patch-insn bs obj ins-p (fx- np 8) (list 139 28 36 144)))
+        (must-reject p (patch-insn bs obj ins-p (fx- np 8) (list 72 139 24 144)))
+        (must-reject p (patch-insn bs obj ins-p (fx- np 4) (list 144 144 144 144 144)))
+        (must-reject p (patch-text bs obj (dec/decinsn-off p-add) (bytes-of (list 144))))
+        ;; F7 non-FP `_ring_push_n` epilogue dropped `r15` & 32-bit `add esp`
+        (must-reject p (patch-insn bs obj ins-r (fx- nr 4) (list 144 144 144 144 144)))
+        (must-reject p (patch-text bs obj (dec/decinsn-off r-add) (bytes-of (list 144)))))))
+
+  ;; LOW-2 F8 pure dominance (`jmp c7-2` / `jmp c1-2` leaving `pass-idx` untargeted) + leaf-1/7 zero checks + P1 ELF types.
+  (def- t-low2-probe-p1 ((p sc/Program) (pfx str) (bs str) (obj od/DecObj)) -> bool
+    (with-elf (ex64/emit-x64-dispatcher-elf p) (lambda ((dbs str) (dobj od/DecObj)) -> bool
+      (let* ((sprb (sym-of dobj (cat "__" pfx "_x64_probe_isa")))
+             (s-str (sec-of obj ".strtab"))
+             (ds-ro (sec-of dobj ".rodata"))
+             (ds-shs (sec-of dobj ".shstrtab"))
+             (s-sym (sec-of obj ".symtab"))
+             (ds-str (sec-of dobj ".strtab")))
+        (if (or (null sprb) (null s-str) (null s-sym) (null ds-str) (null ds-ro) (null ds-shs)) nil
+          (let* ((pins (sym-insns (od/decobj-text dobj) sprb (dec/MODE-DISP)))
+                 (i5 (nth 5 pins))
+                 (jmp-to (lambda ((tidx i64)) -> str
+                           (let ((rel (fx- (dec/decinsn-off (nth tidx pins)) (fx+ (dec/decinsn-off i5) 5))))
+                             (patch-text dbs dobj (dec/decinsn-off i5)
+                                         (cat (byte-str 233 1) (le32 rel))))))
+                 (rep2 (lambda ((idx i64) (xs (list i64))) -> str
+                         (patch-text dbs dobj (dec/decinsn-off (nth idx pins)) (bytes-of xs))))
+                 ;; P1: `SHT_LLVM_DEPENDENT_LIBRARIES` (0x6fff4c04) named `.strtab` & `SHT_INIT_ARRAY` (14) named `.symtab`
+                 (m-str-fl (patch-u32-le bs (sh-field bs (od/decsec-idx s-str) 8) 48))
+                 (m-ro-exec (patch-u32-le dbs (sh-field dbs (od/decsec-idx ds-ro) 8) 6))
+                 ;; `.rodata` renamed `.ctors.` in place (same length): linkers fold `.ctors.*` into `.init_array`
+                 (rnh (sh-field dbs (od/decsec-idx ds-ro) 0))
+                 (rnm (fx+ (od/decsec-off ds-shs)
+                           (fxor (byte dbs rnh) (fxor (fxshl (byte dbs (fx+ rnh 1)) 8)
+                                                      (fxor (fxshl (byte dbs (fx+ rnh 2)) 16)
+                                                            (fxshl (byte dbs (fx+ rnh 3)) 24))))))
+                 (m-ro-ctors (patch-u32-le (patch-u32-le dbs (fx+ rnm 1) 1919906915) (fx+ rnm 3) 779317871)))
+            (and
+              ;; F8 pure dominance bypasses (`idx 5 -> idx 11 (c1-2)` & `idx 5 -> idx 22 (c7-2)`, NOT `pass-idx`!)
+              (must-reject-c11 p (funcall jmp-to 11) (au/C11-MODE-DISP) pfx)
+              (must-reject-c11 p (funcall jmp-to 22) (au/C11-MODE-DISP) pfx)
+              ;; F8 leaf-1 (`idx 12`) & leaf-7 (`idx 23`) 8-bit `xor cl, cl` zeroing
+              (must-reject-c11 p (funcall rep2 12 (list 48 201)) (au/C11-MODE-DISP) pfx)
+              (must-reject-c11 p (funcall rep2 23 (list 48 201)) (au/C11-MODE-DISP) pfx)
+              ;; P1 ELF section-type / flag injection seals in direct & dispatcher modes
+              (must-reject p m-str-fl)
+              (must-reject p (append-extra-shdr bs (od/decsec-idx s-str) 1879002116 48))
+              (must-reject p (append-extra-shdr bs (od/decsec-idx s-sym) 14 3))
+              (must-reject-c11 p (append-extra-shdr dbs (od/decsec-idx ds-str) 1879002116 48)
+                               (au/C11-MODE-DISP) pfx)
+              ;; P1: no C11/dispatcher section other than `.text` may be executable (`.init` code injection!)
+              (must-reject-c11 p m-ro-exec (au/C11-MODE-DISP) pfx)
+              (must-reject-c11 p (patch-u32-le dbs (sh-field dbs (od/decsec-idx ds-ro) 4) 14)
+                               (au/C11-MODE-DISP) pfx)
+              ;; P1: priority-suffixed constructor tables (`.ctors.*`, `.init_array.*`) are rejected too
+              (must-reject-c11 p m-ro-ctors (au/C11-MODE-DISP) pfx))))))))
+
+  ;; 9. Targeted LOW-2 mutation-kill pins + P1/P2/P3 pre-existing auditor seals.
+  (def t-mutants-low2-and-preexist () -> bool
+    (let* ((p (kw1/w1-gain-mix t))
+           (pfx (ir/kernel-name (sc/program-kernel p))))
+      (with-elf (ex64/emit-x64-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+        (let* ((s-proc (sym-of obj (cat pfx "_process")))
+               (s-int (sym-of obj (cat pfx "_process_interleaved")))
+               (s-rpn (sym-of obj (cat pfx "_ring_push_n")))
+               (text (od/decobj-text obj)))
+          (if (or (null s-proc) (null s-int) (null s-rpn)) nil
+            (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                   (ins-i (sym-insns text s-int (dec/MODE-DIRECT)))
+                   (ins-r (sym-insns text s-rpn (dec/MODE-DIRECT))))
+              (and (t-low2-abi-epilogue p bs obj ins-p ins-r)
+                   (t-low2-vex-p2-p3 p bs obj ins-p ins-i)
+                   (t-low2-probe-p1 p pfx bs obj)))))))))
+)

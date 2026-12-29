@@ -1,0 +1,144 @@
+;;; tests/audio_rt/a64_audit_mods/bundle_redteam.aln -- A64Bundle and redteam flow negatives for a64_audit_test.aln.
+
+(module a64_audit_mods.bundle_redteam
+  (export t-a64-bundle t-neg-redteam-flow t-neg-w32-views)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.manifest :as man)
+  (import audio_rt_test_helpers :only (mini-model has))
+  (import compiler.check_helpers :only (bool-cases has-all))
+  (import a64_audit_mods.flow_helpers :only (neg-fn-flow))
+  (import a64_audit_mods.a64_programs :only (framed))
+
+  ;; Group 5: `A64Bundle` builds, verifies all 6 artifact SHA-256 digests, rejects tampering and unfused profile.
+  (def t-a64-bundle ((bq-f sc/Program) (bq-u sc/Program)) -> bool
+    (match (man/build-a64-bundle bq-f (mini-model))
+      ((res/Err _) nil)
+      ((res/Ok ab)
+       (let* ((m (man/abundle-manifest ab))
+              (bad-ab (man/make-A64Bundle (man/abundle-prefix ab) (man/abundle-stem ab)
+                                          (cat (man/abundle-elf ab) "X") (man/abundle-macos ab)
+                                          (man/abundle-ios ab) (man/abundle-iossim ab)
+                                          (man/abundle-header ab) (man/abundle-cert ab) m
+                                          (man/abundle-elf-sha ab) (man/abundle-macos-sha ab)
+                                          (man/abundle-ios-sha ab) (man/abundle-iossim-sha ab)
+                                          (man/abundle-header-sha ab) (man/abundle-cert-sha ab)))
+              (unf-rej (match (man/build-a64-bundle bq-u (mini-model)) ((res/Err s) (has s "fused")) (_ nil))))
+         (and (man/verify-a64-bundle ab)
+              (not (man/verify-a64-bundle bad-ab))
+              unf-rej
+              (has-all m (list "\"schema\": \"adsp-a64-bundle-v1\"" "\"fp_profile\": \"fused\""
+                               "\"target\": \"aarch64\"" "elf_android" "macho_macos"
+                               "macho_ios" "macho_iossim")))))))
+
+  ;; ---- Group 6: Red-Team CFG & Dataflow Soundness Regressions (stale alias, 32-bit/64-bit width,
+  ;;      range-sub underflow, relational seg/ev bypasses, FPCR clobber, cbz wzr, epilogue-interior jump) ----
+
+  ;; Group 6: all 9 adversarial CFG/dataflow bypass PoCs are rejected with exact diagnostics.
+  (def t-neg-redteam-flow () -> bool
+    (let* ((p (kw1/w1-gain-mix t))
+           (mf (ir/kernel-max-frames (sc/program-kernel p)))
+           ;; 1. Stale `reg-src` alias after `add w1` mutates source register
+           (e-alias (list (enc/enc-orr-reg 0 5 31 1) (enc/enc-add-imm 0 1 1 16 1)
+                          (enc/enc-subs-imm 0 31 5 2 0) (enc/enc-bcond (enc/CC-CS) 4)
+                          (enc/enc-add-lsl 1 10 0 1 2) (enc/enc-ldr-imm 0 9 10 0) (enc/enc-str-imm 0 9 10 384)
+                          (enc/enc-ret 30)))
+           ;; 2. 32-bit compare on dirty incoming AAPCS64 arg `w1` followed by 64-bit `x1` index without zero-extend
+           (e-w32 (list (enc/enc-subs-imm 0 31 1 2 0) (enc/enc-bcond (enc/CC-CS) 4)
+                        (enc/enc-add-lsl 1 10 0 1 2) (enc/enc-ldr-imm 0 9 10 0) (enc/enc-str-imm 0 9 10 384)
+                        (enc/enc-ret 30)))
+           ;; 3. Unsound range subtraction `[0,15] - [0,15]` underflow
+           (e-sub (list (enc/enc-and-imm-mask 0 5 1 4) (enc/enc-and-imm-mask 0 6 2 4)
+                        (enc/enc-sub-reg 0 7 5 6) (enc/enc-add-lsl 1 10 0 7 2)
+                        (enc/enc-ldr-imm 0 9 10 0) (enc/enc-ret 30)))
+           ;; 4. `w22 - w23` without dominating `cmp w23, w22; b.cs` (`seg-ok`)
+           ;; Bodies that rely on frame admission first prove x22 32-bit (`mov w22, w22`, like the template's `mov w22, w3`)
+           (e-w22w23 (list (enc/enc-orr-reg 0 22 31 22) (enc/enc-subs-imm 0 31 22 mf 0) (enc/enc-bcond (enc/CC-HI) 5)
+                           (enc/enc-movz 0 23 60000 0) (enc/enc-sub-reg 0 5 22 23)
+                           (enc/enc-add-lsl 1 10 0 5 2) (enc/enc-str-imm 0 9 10 384) (enc/enc-ret 30)))
+           ;; 5. `w23 + w24` without `w24` provenance `S-SEG-LEN`
+           (e-w23w24 (list (enc/enc-orr-reg 0 22 31 22) (enc/enc-subs-imm 0 31 22 mf 0) (enc/enc-bcond (enc/CC-HI) 5)
+                           (enc/enc-and-imm-mask 0 24 1 1) (enc/enc-add-reg 0 5 23 24)
+                           (enc/enc-add-lsl 1 10 0 5 2) (enc/enc-str-imm 0 9 10 384) (enc/enc-ret 30)))
+           ;; 6. `w26 - w27` without dominating `cmp w27, w26; b.cs` (`ev-ok`) + `0 + S-EV-IDX`
+           (e-w26w27 (list (enc/enc-and-imm-mask 0 26 1 1) (enc/enc-sub-reg 0 6 26 27)
+                           (enc/enc-movz 0 9 0 0) (enc/enc-add-reg 0 5 9 6)
+                           (enc/enc-add-lsl 1 10 0 5 2) (enc/enc-str-imm 0 9 10 384) (enc/enc-ret 30)))
+           ;; 7. Arbitrary `msr fpcr` clobber without saving/restoring caller FPCR
+           (e-fpcr (list (enc/enc-movz 1 9 960 1) (enc/enc-msr-fpcr 9) (enc/enc-ret 30)))
+           ;; 8. Infinite loop via `cbz wzr, -1`
+           (e-cbzr (list (enc/enc-nop) (enc/enc-cbz 0 31 -1) (enc/enc-ret 30)))
+           ;; 9. Branch jumping into epilogue interior (skipping callee-saved restores)
+           (e-epjmp (framed (list (enc/enc-b 10)))))
+      (bool-cases (lambda ((role str) (ws (list i64)) (want str)) -> bool (neg-fn-flow role p ws want))
+                  ("_param_set" e-alias "unproven") ("_param_set" e-w32 "unproven")
+                  ("_param_set" e-sub "unproven") ("_process" e-w22w23 "unproven")
+                  ("_process" e-w23w24 "unproven") ("_process" e-w26w27 "unproven")
+                  ("_param_set" e-fpcr "msr fpcr with unverified") ("_prefault" e-cbzr "cbz/cbnz forbids")
+                  ("_process" e-epjmp "epilogue interior"))))
+
+  ;; Group 8: 32-bit (`sf=0`) views of 64-bit values and planar arrays reached through a register offset.
+  (def t-neg-w32-views ((p sc/Program)) -> bool
+    (let* ((mf (ir/kernel-max-frames (sc/program-kernel p)))
+           (cs (enc/CC-CS))
+           ;; 1. `cmp w5` on AVConst(2^32) must not prune the `b.hs` fallthrough (w5 == 0 < 16 falls through)
+           (e-cmp32-c (list (enc/enc-movz 1 5 1 2) (enc/enc-subs-imm 0 31 5 16 0) (enc/enc-bcond cs 2)
+                            (enc/enc-str-imm 1 9 7 0) (enc/enc-ret 30)))
+           ;; 2. `cmp w5` + `b.ne` fallthrough must not pin a 64-bit unknown x5 to AVConst(16)
+           (e-cmp32-eq (list (enc/enc-ldr-imm 1 5 0 0) (enc/enc-subs-imm 0 31 5 16 0) (enc/enc-bcond (enc/CC-NE) 3)
+                             (enc/enc-add-reg 1 8 0 5) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+           ;; 3. `mov w8, w5` truncates AVConst(2^32) to 0, so `x10 - x8` stays 2^32 + 64 (out of slab bounds).
+           ;; 3b. The same body through 32-bit sub-imm, sub-reg, lsl #16 (x5 = 2^16), madd, and csel.
+           (t32 (lambda ((sh i64) (mid (list i64))) -> (list i64)
+                  (append (list (enc/enc-movz 1 10 1 2) (enc/enc-movk 1 10 64 0) (enc/enc-movz 1 5 1 sh))
+                          (append mid (list (enc/enc-sub-reg 1 9 10 8) (enc/enc-ldr-reg 0 12 0 9) (enc/enc-ret 30))))))
+           (e-mov32-c (t32 2 (list (enc/enc-orr-reg 0 8 31 5))))
+           (e-sub32-c (t32 2 (list (enc/enc-sub-imm 0 8 5 0 0))))
+           (e-subreg32-c (t32 2 (list (enc/enc-sub-reg 0 8 5 31))))
+           (e-lsl32-c (t32 1 (list (enc/enc-lsl-imm 0 8 5 16))))
+           (e-madd32-c (t32 2 (list (enc/enc-madd 0 8 31 31 5))))
+           (e-csel32-c (t32 2 (list (enc/enc-subs-imm 1 31 5 0 0) (enc/enc-csel 0 8 5 5 (enc/CC-EQ)))))
+           ;; 3c. `w32-of` on an AVRange exceeding 2^32 (`[2^32, 2^32+60]`) must widen to AVU32, not keep the 64-bit range
+           (e-mov32-rng (list (enc/enc-movz 1 10 1 2) (enc/enc-movk 1 10 128 0) (enc/enc-movz 1 7 1 2)
+                              (enc/enc-and-imm-mask 1 5 5 4) (enc/enc-lsl-imm 1 5 5 2) (enc/enc-add-reg 1 6 7 5)
+                              (enc/enc-orr-reg 0 8 31 6) (enc/enc-sub-reg 1 9 10 8)
+                              (enc/enc-ldr-reg 0 12 0 9) (enc/enc-ret 30)))
+           ;; 3d. Range top exactly 2^32 (`[2^32-4, 2^32]` wraps to 0 in a 32-bit view): `mov w8, w6` must neither keep
+           ;; the 64-bit range (`w32-of`) nor alias x8 to x6 (`w32-exact-p`), so `cmp w8, #16` cannot refine x6
+           (e-mov32-rhi (list (enc/enc-movz 1 10 1 2) (enc/enc-movk 1 10 128 0) (enc/enc-movz 1 7 65532 0)
+                              (enc/enc-movk 1 7 65535 1) (enc/enc-and-imm-mask 1 5 5 1) (enc/enc-lsl-imm 1 5 5 2)
+                              (enc/enc-add-reg 1 6 7 5) (enc/enc-orr-reg 0 8 31 6) (enc/enc-sub-reg 1 9 10 8)
+                              (enc/enc-ldr-reg 0 12 0 9) (enc/enc-ret 30)))
+           (e-mov32-ralias (list (enc/enc-movz 1 7 65532 0) (enc/enc-movk 1 7 65535 1) (enc/enc-and-imm-mask 1 5 5 1)
+                                 (enc/enc-lsl-imm 1 5 5 2) (enc/enc-add-reg 1 6 7 5) (enc/enc-orr-reg 0 8 31 6)
+                                 (enc/enc-subs-imm 0 31 8 16 0) (enc/enc-bcond cs 4) (enc/enc-add-lsl 1 9 0 6 2)
+                                 (enc/enc-ldr-imm 0 10 9 0) (enc/enc-ret 30) (enc/enc-ret 30)))
+           ;; 4. `cbz w5` on AVConst(2^32) is taken (w5 == 0): the target block must be audited
+           (e-cbz32-c (list (enc/enc-movz 1 5 1 2) (enc/enc-cbz 0 5 2) (enc/enc-ret 30)
+                            (enc/enc-str-imm 1 9 7 0) (enc/enc-ret 30)))
+           ;; 5. Planar in/out-array loads: register offset 128 and immediate OOB out-array (2 channels: max offset 8)
+           ;; (`mov w22, w22` first: admission on an unproven x22 is rejected and would mask the in/out-array checks)
+           (adm (lambda ((n i64) (rest (list i64))) -> (list i64)
+                  (append (list (enc/enc-orr-reg 0 22 31 22) (enc/enc-subs-imm 0 31 22 mf 0) (enc/enc-bcond (enc/CC-HI) n)) rest)))
+           (e-in-reg (adm 3 (list (enc/enc-movz 1 10 128 0) (enc/enc-ldr-reg 1 9 1 10) (enc/enc-ret 30))))
+           (e-out-reg (adm 3 (list (enc/enc-movz 1 10 128 0) (enc/enc-ldr-reg 1 9 2 10) (enc/enc-ret 30))))
+           (e-out-oob (adm 2 (list (enc/enc-ldr-imm 1 9 2 128) (enc/enc-ret 30))))
+           ;; 6. `mov w8, w5` must not alias x8 to a 64-bit unknown x5; `add w8, w0, wzr` must not keep AVSlab
+           (e-mov32-alias (list (enc/enc-ldr-imm 1 5 0 0) (enc/enc-orr-reg 0 8 31 5) (enc/enc-subs-imm 0 31 8 16 0)
+                                (enc/enc-bcond cs 4) (enc/enc-add-lsl 1 9 0 5 2) (enc/enc-ldr-imm 0 10 9 0)
+                                (enc/enc-ret 30) (enc/enc-ret 30)))
+           (e-ptr32-addreg (list (enc/enc-add-reg 0 8 0 31) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30))))
+      (bool-cases (lambda ((role str) (ws (list i64)) (want str)) -> bool (neg-fn-flow role p ws want))
+                  ("_prefault" e-cmp32-c "unproven") ("_prefault" e-cmp32-eq "unproven")
+                  ("_prefault" e-mov32-c "out of slab bounds") ("_prefault" e-sub32-c "out of slab bounds")
+                  ("_prefault" e-subreg32-c "out of slab bounds") ("_prefault" e-lsl32-c "out of slab bounds")
+                  ("_prefault" e-madd32-c "out of slab bounds") ("_prefault" e-csel32-c "out of slab bounds")
+                  ("_prefault" e-mov32-rng "unproven") ("_prefault" e-mov32-rhi "unproven")
+                  ("_prefault" e-mov32-ralias "unproven") ("_prefault" e-cbz32-c "unproven")
+                  ("_process" e-in-reg "invalid host in-array") ("_process" e-out-reg "invalid host out-array")
+                  ("_process" e-out-oob "invalid host out-array") ("_prefault" e-mov32-alias "unproven")
+                  ("_prefault" e-ptr32-addreg "unproven"))))
+)

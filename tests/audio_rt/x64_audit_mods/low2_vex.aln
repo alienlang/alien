@@ -1,0 +1,112 @@
+;;; tests/audio_rt/x64_audit_mods/low2_vex.aln -- LOW2 VEX P2/P3 mutant checks for x64_audit_test.aln.
+
+(module x64_audit_mods.low2_vex
+  (export t-low2-vex-p2-p3)
+  (import result :as res)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_dec :as od)
+  (import audio_rt.emit_x64 :as ex64)
+  (import x64_audit_mods.x64_common :only (padded find-test-r14))
+  (import x64_audit_mods.patch :only (must-reject patch-text must-accept patch-insn span-bytes patch-span-nop find-be-span))
+
+  ;; LOW-2 F3 VEX GPR writers (`vpextrw`/`vpextrd`/`vmovq rbp`/`step-role-map`) plus P2 (`add` laundering/`rsp` leak) & P3 (`div`).
+  (def t-low2-vex-p2-p3 ((p sc/Program) (bs str) (obj od/DecObj)
+                          (ins-p (list dec/DecInsn)) (ins-i (list dec/DecInsn))) -> bool
+    (let* ((itst (find-test-r14 ins-p))
+           (itsti (find-test-r14 ins-i))
+           (f0 (if (null itst) -1 (dec/decinsn-off itst)))
+           (f0i (if (null itsti) -1 (dec/decinsn-off itsti)))
+           (k22 (nth 22 ins-p)) (k27 (nth 27 ins-p))
+           (sp22 (fx- (fx+ (dec/decinsn-off k27) (dec/decinsn-len k27)) (dec/decinsn-off k22)))
+           ;; P2 `ret_overwrite`: `mov rax,rsp; sub rax,rbx; lea rcx,[rbx+400]; add rcx,rax; mov [rcx-136],rdx`
+           (ret-ow (list 72 137 224 72 41 216 72 141 139 144 1 0 0 72 1 193 72 137 145 120 255 255 255))
+           (pad26 (lambda ((xs (list i64))) -> str
+                    (if (fx< sp22 (len xs)) ""
+                      (patch-text bs obj (dec/decinsn-off k22)
+                                  (padded xs sp22)))))
+           ;; Interleaved due-events loop (found dynamically): `lea r15, [rbx+400]` before head (`h-3..h-2`),
+           ;; `mov [r15], eax` in body (`h+8`), and `lea r15, [r15 + (hi << 24)]` before back-edge (`j-6..j-5`).
+           (be-pr (find-be-span ins-i 0 80 120))
+           (be-h (car be-pr)) (be-j (cdr be-pr))
+           (be-ok (and (fx>= be-h 3) (fx> be-j (fx+ be-h 14))
+                       (fx>= (span-bytes ins-i (fx- be-h 3) (fx- be-h 2)) 7)
+                       (fx>= (span-bytes ins-i (fx+ be-h 8) (fx+ be-h 8)) 4)
+                       (fx>= (span-bytes ins-i (fx- be-j 6) (fx- be-j 5)) 7)))
+           (be-loop (lambda ((hi i64)) -> str
+                      (if (not be-ok) ""
+                        (patch-span-nop
+                          (patch-span-nop
+                            (patch-span-nop bs obj ins-i (fx- be-h 3) (fx- be-h 2) (list 76 141 187 144 1 0 0))
+                            obj ins-i (fx+ be-h 8) (fx+ be-h 8) (list 65 137 7 144))
+                          obj ins-i (fx- be-j 6) (fx- be-j 5) (list 77 141 191 0 0 0 hi)))))
+           ;; Frame loop in `_process` (found dynamically): 4-reg copy chain `r8 <- r9 <- r10 <- r11`
+           ;; (`lea r8,[rbx+400]; mov r9,r8; mov r10,r9; mov r11,r10` at `h-5..h-1`, shift+`lea r11,[r11+(hi<<24)]`
+           ;; at `h+3..h+5`) requires 4 fixpoint lowering passes to invalidate `r8` (kills `role-sub-p` always-true mutant!).
+           (ch-pr (find-be-span ins-p 436 25 60))
+           (ch-h (car ch-pr)) (ch-j (cdr ch-pr))
+           (ch-ok (and (fx>= ch-h 5) (fx> ch-j (fx+ ch-h 6))
+                       (fx>= (span-bytes ins-p (fx- ch-h 5) (fx- ch-h 1)) 16)
+                       (fx>= (span-bytes ins-p (fx+ ch-h 3) (fx+ ch-h 5)) 19)))
+           (ch-loop (lambda ((hi i64)) -> str
+                      (if (not ch-ok) ""
+                        (patch-span-nop
+                          (patch-span-nop bs obj ins-p (fx- ch-h 5) (fx- ch-h 1)
+                                          (list 76 141 131 144 1 0 0 77 137 193 77 137 202 77 137 211))
+                          obj ins-p (fx+ ch-h 3) (fx+ ch-h 5)
+                          (list 65 137 0 77 137 200 77 137 209 77 137 218 77 141 155 0 0 0 hi)))))
+           (m-retow (funcall pad26 ret-ow))
+           ;; Positive control for P3: `biquad8` emits guarded `div edi` in partial-bank validation and must audit clean!
+           (ok-bq (res/ok-p (ex64/emit-x64-elf (kw1/w1-biquad8 t)))))
+      (and (fx>= f0 0) (fx>= f0i 0) ok-bq (not (equal m-retow ""))
+           ;; F3: `vpextrw esp,xmm0,0`, reg `vpextrd esp,xmm0,0`, `vmovq rbp,xmm0`, `vmovq rdx,xmm0; mov [rdx],eax`
+           (must-reject p (patch-text bs obj f0 (padded (list 197 249 197 224 0) 16)))
+           (must-reject p (patch-text bs obj f0 (padded (list 196 227 121 22 196 0) 16)))
+           (must-reject p (patch-text bs obj f0 (padded (list 196 225 249 126 197) 16)))
+           (must-reject p (patch-text bs obj f0i (padded (list 196 225 249 126 194 137 2) 16)))
+           ;; P2: `ret_overwrite`, pure `SLAB-WR + add` laundering, `mov rax, rsp`, and `lea rax, [rsp+0]`
+           (must-reject p m-retow)
+           (must-reject p (patch-text bs obj f0 (padded (list 72 141 131 144 1 0 0 72 1 200 137 16) 16)))
+           (must-reject p (patch-insn bs obj ins-p 18 (list 72 137 224)))
+           (must-reject p (patch-insn bs obj ins-p 18 (list 72 137 232)))
+           (must-reject p (patch-text bs obj f0 (padded (list 72 141 4 36) 16)))
+           ;; P2: role laundering through a SIB-indexed `lea` and an unbounded slab-pointer displacement
+           (must-reject p (patch-text bs obj f0 (padded (list 72 141 140 195 144 1 0 0 72 137 17) 16)))
+           (must-reject p (patch-text bs obj f0 (padded (list 72 141 139 144 1 0 0 72 137 145 0 0 0 64) 16)))
+           ;; P2 positive control: an in-slab displacement through the same `lea` pointer stays accepted
+           (must-accept p (patch-text bs obj f0 (padded (list 72 141 139 144 1 0 0 72 137 81 16) 16)))
+           ;; P2: the store bound is the pointer's slab offset + `disp` (`[slab+2440+5880]`), not `disp` alone
+           (must-reject p (patch-text bs obj f0 (padded (list 72 141 139 136 9 0 0 72 137 145 248 22 0 0) 16)))
+           ;; P2: chained `lea rcx, [rcx + disp]` keeps the summed offset (1 GiB past, header @0) and in-slab control
+           (must-reject p (funcall pad26 (list 72 141 139 144 1 0 0 72 141 137 0 0 0 64 72 137 17)))
+           (must-reject p (funcall pad26 (list 72 141 139 144 1 0 0 72 141 137 112 254 255 255 72 137 17)))
+           (must-accept p (funcall pad26 (list 72 141 139 144 1 0 0 72 141 137 16 0 0 0 72 137 17)))
+           ;; P2: 32-bit `lea ecx, [rbx+400]` and `mov ecx, ecx` truncate the pointer, so they carry no slab role
+           (must-reject p (patch-text bs obj f0 (padded (list 141 139 144 1 0 0 72 137 17) 16)))
+           (must-reject p (patch-text bs obj f0 (padded (list 72 141 139 144 1 0 0 137 201 72 137 17) 16)))
+           ;; P2: chained 32-bit `lea ecx, [rcx+16]`, a pointer moved below the slab, and the exact slab-end boundary
+           (must-reject p (funcall pad26 (list 72 141 139 144 1 0 0 141 137 16 0 0 0 72 137 17)))
+           (must-reject p (funcall pad26 (list 72 141 139 144 1 0 0 72 141 137 0 240 255 255 72 137 17)))
+           (must-reject p (patch-text bs obj f0 (padded (list 72 141 139 144 1 0 0 72 137 145 108 21 0 0) 16)))
+           (must-accept p (patch-text bs obj f0 (padded (list 72 141 139 144 1 0 0 72 137 145 104 21 0 0) 16)))
+           ;; P2: `mov rax, rcx` and an `SLAB-ES` `add` carry the slab offset into the store bound
+           (must-reject p (funcall pad26 (list 72 141 139 136 9 0 0 72 137 200 72 137 144 248 22 0 0)))
+           (must-reject p (funcall pad26 (list 72 141 139 144 19 0 0 72 1 200 72 137 144 240 22 0 0)))
+           ;; P2 joins: a forward `jmp`/`jne` over the role-establishing `lea` meets the taken path's UNK/other-offset rcx
+           (must-reject p (funcall pad26 (list 72 137 193 233 7 0 0 0 72 141 139 144 1 0 0 72 137 17)))
+           (must-reject p (funcall pad26 (list 72 137 193 15 133 7 0 0 0 72 141 139 144 1 0 0 72 137 17)))
+           (must-reject p (funcall pad26 (list 72 141 139 136 22 0 0 233 7 0 0 0 72 141 139 144 1 0 0 72 137 145 232 3 0 0)))
+           (must-reject p (funcall pad26 (list 72 137 193 233 12 0 0 0 72 141 139 144 1 0 0 233 0 0 0 0 72 137 17)))
+           (must-accept p (funcall pad26 (list 72 141 139 144 1 0 0 233 7 0 0 0 72 141 139 144 1 0 0 72 137 17)))
+           ;; P2 back-edge: a loop body that re-points `r15` by 1 GiB voids the head's `[slab+400]` (offset-0 control)
+           (must-reject p (funcall be-loop 64))
+           (must-accept p (funcall be-loop 0))
+           ;; P2 back-edge 4-reg copy chain (`r8 <- r9 <- r10 <- r11`): needs 4 fixpoint lowering passes (offset-0 control)
+           (must-reject p (funcall ch-loop 64))
+           (must-accept p (funcall ch-loop 0))
+           ;; P3: unguarded `div ecx` in `_process`, and a guarded `div` ENTERED past its own guard
+           (must-reject p (patch-insn bs obj ins-p 18 (list 247 241 144)))
+           (must-reject p (funcall pad26 (list 233 10 0 0 0 49 210 133 201 15 132 2 0 0 0 247 241)))
+           (must-accept p (funcall pad26 (list 144 144 144 144 144 49 210 133 201 15 132 2 0 0 0 247 241))))))
+)

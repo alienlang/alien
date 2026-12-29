@@ -1,0 +1,137 @@
+;;; tests/audio_rt/x64_audit_mods/h1_h5.aln -- H1/H2 and H5/M1-M3/M5 control-flow mutants for x64_audit_test.aln.
+
+(module x64_audit_mods.h1_h5
+  (export mutate-reloc-sym-in swap-relocs-in t-mutants-h1-h2 t-mutants-h5-m1-m2-m3-m5)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_dec :as od)
+  (import audio_rt.emit_x64 :as ex64)
+  (import compiler.check_helpers :only (bytes-of patch-u32-le))
+  (import x64_audit_mods.x64_common :only (nops le32 sh-field sym-of sec-of span-insns find-insn op-pred find-test-r14 two-const-prog idiv-test-prog find-idx-ins))
+  (import x64_audit_mods.mxcsr_c11 :only (mutate-mid-body-ins))
+  (import x64_audit_mods.patch :only (must-reject rejects patch-text patch-rodata with-elf))
+  (import x64_audit_mods.positive_core :only (mutate-reloc-field))
+
+  ;; Rewrite `r_info`'s symbol index for the first relocation inside `[lo, hi)` targeting `want-sym`.
+  (def mutate-reloc-sym-in ((bs str) (obj od/DecObj) (lo i64) (hi i64) (want-sym str) (new-sidx i64)) -> str
+    (mutate-reloc-field bs obj lo hi want-sym 12 (le32 new-sidx)))
+
+  ;; Swap symbol indices of two relocations targeting `sym-a` and `sym-b` within `[lo, hi)`.
+  (def swap-relocs-in ((bs str) (obj od/DecObj) (lo i64) (hi i64) (sym-a str) (sym-b str)) -> str
+    (let ((sa (sym-of obj sym-a))
+          (sb (sym-of obj sym-b)))
+      (if (or (null sa) (null sb)) bs
+        (let ((b1 (mutate-reloc-sym-in bs obj lo hi sym-a (od/decsym-idx sb))))
+          (mutate-reloc-sym-in b1 obj lo hi sym-b (od/decsym-idx sa))))))
+
+  ;; 5. Hardening mutants for H1 (same-class `.rodata` swaps & constant bits) and H2 (branch into middle of FP epilogue).
+  (def t-mutants-h1-h2 () -> bool
+    (let ((p1 (idiv-test-prog))
+          (p2 (two-const-prog)))
+      (with-elf (ex64/emit-x64-elf p1) (lambda ((bs1 str) (obj1 od/DecObj)) -> bool
+        (with-elf (ex64/emit-x64-elf p2) (lambda ((bs2 str) (obj2 od/DecObj)) -> bool
+          (let* ((s-p1 (sym-of obj1 "adsp_idiv_audit_process"))
+                 (s-p2 (sym-of obj2 "adsp_two_const_process"))
+                 (s-abs (sym-of obj1 "Lx64_abs_f32"))
+                 (s-q64 (sym-of obj2 "Lx64_qnan_f64"))
+                 (s-n32 (sym-of obj2 "Lx64_neg_f32")))
+            (if (or (null s-p1) (null s-p2) (null s-abs) (null s-q64) (null s-n32)) nil
+              (let* ((lo1 (od/decsym-val s-p1)) (hi1 (fx+ lo1 (od/decsym-size s-p1)))
+                     (lo2 (od/decsym-val s-p2)) (hi2 (fx+ lo2 (od/decsym-size s-p2)))
+                     ;; H1a: swap `Lx64_abs_f32` <-> `Lx64_span_f32` in `_process`!
+                     (h1a (swap-relocs-in bs1 obj1 lo1 hi1 "Lx64_abs_f32" "Lx64_span_f32"))
+                     ;; H1b: swap `Lx64_qnan_f32` -> `Lx64_qnan_f64` in `two-const-prog` `_process`!
+                     (h1b (mutate-reloc-sym-in bs2 obj2 lo2 hi2 "Lx64_qnan_f32" (od/decsym-idx s-q64)))
+                     ;; H1c: swap `Lx64_neg_f64` -> `Lx64_neg_f32` in `two-const-prog`!
+                     (h1c (mutate-reloc-sym-in bs2 obj2 lo2 hi2 "Lx64_neg_f64" (od/decsym-idx s-n32)))
+                     ;; H1d: swap `Lconst_ca` <-> `Lconst_cb` in `_process`!
+                     (h1d (swap-relocs-in bs2 obj2 lo2 hi2 "Lconst_ca" "Lconst_cb"))
+                     ;; H1e: corrupt `.rodata` bit pattern of `Lx64_abs_f32` (`0x7FFFFFFF` -> `0x7FFFFFFE`)
+                     (h1e (patch-rodata bs1 obj1 (od/decsym-val s-abs) (bytes-of (list 254 255 255 127))))
+                     ;; H2: retarget `frames == 0` `jmp l-ret` forward by +9 bytes (skipping `vzeroupper` + `vldmxcsr`!)
+                     (ins1 (span-insns (od/decobj-text obj1) lo1 hi1 (dec/MODE-DIRECT)))
+                     (ivz (find-insn ins1 (op-pred (dec/OP-VZEROUPPER))))
+                     (vz-pc (if (null ivz) -1 (dec/decinsn-off ivz)))
+                     (ijmp (find-insn ins1 (lambda ((i dec/DecInsn)) -> bool
+                                             (and (fx= (dec/decinsn-op i) (dec/OP-JMP))
+                                                  (fx= (dec/decinsn-target i) vz-pc)))))
+                     (h2 (if (null ijmp) bs1
+                           (let* ((doff (dec/decinsn-disp-off ijmp))
+                                  (new-rel (fx+ (dec/decinsn-imm ijmp) 9)))
+                             (patch-text bs1 obj1 doff
+                                         (le32 new-rel))))))
+                (and (must-reject p1 h1a) (must-reject p2 h1b) (must-reject p2 h1c)
+                     (must-reject p2 h1d) (must-reject p1 h1e) (must-reject p1 h2)))))))))))
+
+  ;; 6. Hardening mutants for H5 (SIB/unknown-base stores, extra back-edge), M1 (early `cons@256`),
+  ;;    M2 (backward `idiv` guard), M3 (`.rela.rodata`, non-NOP gap, missing terminator), and M5 (`rbp`/push/SIB stack).
+  (def t-mutants-h5-m1-m2-m3-m5 () -> bool
+    (let ((p (idiv-test-prog)))
+      (with-elf (ex64/emit-x64-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+        (let* ((s-proc (sym-of obj "adsp_idiv_audit_process"))
+               (s-get (sym-of obj "adsp_idiv_audit_abi_version"))
+               (s-rel (sec-of obj ".rela.text"))
+               (s-ro (sec-of obj ".rodata")))
+          (if (or (null s-proc) (null s-get) (null s-rel) (null s-ro)) nil
+            (let* ((poff (od/decsym-val s-proc))
+                   (pend (fx+ poff (od/decsym-size s-proc)))
+                   (ins-p (span-insns (od/decobj-text obj) poff pend (dec/MODE-DIRECT)))
+                   ;; H5a: unvalidated SIB slab store `mov [rbx + rcx*1 + 0], eax` (`89 04 0B`)
+                   (h5a (mutate-mid-body-ins p (enc/x-mov-sibr (enc/buf-new) 0 (enc/RBX) (enc/RCX) 1 0 (enc/RAX))))
+                   ;; H5b: store through unknown base register `mov [r8], eax` (`41 89 00`)
+                   (h5b (mutate-mid-body-ins p (enc/x-mov-mr (enc/buf-new) 0 (enc/R8) 0 (enc/RAX))))
+                   ;; H5c: extra advancing loop back-edge injected into `_process` (exceeding IR loop budget!)
+                   (h5c (mutate-extra-back-edge p bs obj ins-p))
+                   ;; M1: early `cons @ 256` store injected right at start of body (BEFORE drain & keeping real store!)
+                   (i-es (find-insn ins-p (lambda ((i dec/DecInsn)) -> bool
+                                            (and (fx= (dec/decinsn-op i) (dec/OP-MOV)) (dec/decinsn-mem-write i)
+                                                 (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-disp i) 256)))))
+                   (m1-early (mutate-inject-early-cons p bs obj ins-p))
+                   ;; M2: backward `idiv` guard (`je` after `test ecx, ecx` jumps into `cdq` instead of past `idiv`!)
+                   (m2-idiv (mutate-idiv-back-je bs obj ins-p))
+                   ;; M3a: `.rela.rodata` injection (patch `.rela.text`'s `sh_info` to `.rodata` section index!)
+                   (m3a (patch-u32-le bs (sh-field bs (od/decsec-idx s-rel) 44) (od/decsec-idx s-ro)))
+                   ;; M3b: non-NOP byte (`0x01`) placed inside padding gap right after `_abi_version`
+                   (gap-off (fx+ (od/decsym-val s-get) (od/decsym-size s-get)))
+                   (m3b (patch-text bs obj gap-off (bytes-of (list 1))))
+                   ;; M3c: missing terminator (patch final `ret` of `_abi_version` to `0x90` NOP)
+                   (m3c (patch-text bs obj (fx- gap-off 1) (nops 1)))
+                   ;; M5a: `[rbp - 8]` write (`89 45 F8`: `mov [rbp-8], eax`)
+                   (m5a (mutate-mid-body-ins p (enc/x-mov-mr (enc/buf-new) 0 (enc/RBP) -8 (enc/RAX))))
+                   ;; M5b: mid-body `push rax` (`50`)
+                   (m5b (mutate-mid-body-ins p (enc/x-push (enc/buf-new) (enc/RAX))))
+                   ;; M5c: SIB-indexed stack store `mov [rsp + rcx*4 + 64], eax`
+                   (m5c (mutate-mid-body-ins p (enc/x-mov-sibr (enc/buf-new) 0 (enc/RSP) (enc/RCX) 4 64 (enc/RAX)))))
+              (and (not (null i-es))
+                   (rejects p (list h5a h5b h5c m1-early m2-idiv m3a m3b m3c m5a m5b m5c))))))))))
+
+  ;; Replace the 16-byte `frames == 0` fast-exit block with a valid advancing bounded loop (H5c: extra back-edge!).
+  (def- mutate-extra-back-edge ((p sc/Program) (bs str) (obj od/DecObj) (insns (list dec/DecInsn))) -> str
+    (let ((i-tst (find-test-r14 insns)))
+      (if (null i-tst) bs
+        ;; 14B valid advancing loop + 2 NOPs = 16B (exact size of `test r14d,r14d; jne; xor eax,eax; jmp l_ret`):
+        ;; `31 C9` (xor ecx,ecx), `83 C1 01` (add ecx,1), `83 F9 02` (cmp ecx,2), `0F 82 F4 FF FF FF` (jb -12), `90 90`
+        (let ((loop-bs (bytes-of (list 49 201 131 193 1 131 249 2 15 130 244 255 255 255 144 144))))
+          (patch-text bs obj (dec/decinsn-off i-tst) loop-bs)))))
+
+  ;; Build a mutant where an extra early `mov [rbx + 256], eax` precedes the drain loop (M1).
+  (def- mutate-inject-early-cons ((p sc/Program) (bs str) (obj od/DecObj) (insns (list dec/DecInsn))) -> str
+    ;; Replace the 6-byte `mov eax, [rbx + 128]` (`8B 83 80 00 00 00`) with `mov [rbx + 256], eax` (`89 83 00 01 00 00`)!
+    (let ((i-ld (find-insn insns (lambda ((i dec/DecInsn)) -> bool
+                                   (and (fx= (dec/decinsn-op i) (dec/OP-MOV)) (not (dec/decinsn-mem-write i))
+                                        (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-disp i) 128)
+                                        (fx= (dec/decinsn-len i) 6))))))
+      (if (null i-ld) bs
+        (patch-text bs obj (dec/decinsn-off i-ld) (bytes-of (list 137 131 0 1 0 0))))))
+
+  ;; Retarget the `test ecx, ecx; je` zero-divisor guard before `idiv` so it jumps to `cdq` instead of past `idiv` (M2).
+  (def- mutate-idiv-back-je ((bs str) (obj od/DecObj) (insns (list dec/DecInsn))) -> str
+    (let* ((idiv-idx (find-idx-ins insns 0 (op-pred (dec/OP-IDIV)))))
+      (if (fx< idiv-idx 7) bs
+        (let* ((i-cdq (nth (fx- idiv-idx 1) insns))
+               (i-jz (nth (fx- idiv-idx 6) insns))
+               (new-rel (fx- (dec/decinsn-off i-cdq) (fx+ (dec/decinsn-off i-jz) (dec/decinsn-len i-jz)))))
+          (patch-text bs obj (dec/decinsn-disp-off i-jz)
+                      (le32 new-rel))))))
+)
