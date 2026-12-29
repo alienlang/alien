@@ -1,0 +1,93 @@
+;;; ADMD adjustment terms must obey every RFC 3629 byte boundary after CRC validation.
+;;; Each row changes one term byte; lengths, bitmap, counts and adjustment stay identical.
+
+(import result :as res)
+(import db_mobile.search_attach :as sa)
+
+;; A byte list keeps both valid Unicode controls and malformed terms ASCII in this file.
+(def- term-bytes ((xs (list i64))) -> str
+  (if (null xs) "" (cat (bytes-byte (car xs)) (term-bytes (cdr xs)))))
+
+;; One deleted doc and one adjustment, with an independently assembled canonical header and CRC.
+(def- deletion ((tm str) (dver i64)) -> str
+  (let* ((n (fx+ 55 (len tm)))
+         (body (cat "ADMD" (bytes-u32 1) (bytes-u64 7) (bytes-u64 dver) (bytes-u64 11)
+                    (bytes-u32 1) (bytes-u32 1) (bytes-u32 1) (bytes-u32 n)
+                    (bytes-byte 1) (bytes-byte (len tm)) tm (bytes-byte 1))))
+    (cat body (bytes-u32 (bytes-crc32c body 0 (len body))))))
+
+;; Pin successful decoded values, rather than merely accepting any Ok variant.
+(def- valid-deletion-p ((tm str) (dver i64)) -> bool
+  (match (sa/search-del-decode (deletion tm dver))
+    ((res/Err _) nil)
+    ((res/Ok dr)
+     (and (fx= (sa/searchdelrec-tid dr) 7) (fx= (sa/searchdelrec-def-version dr) dver)
+          (fx= (sa/searchdelrec-target-seg-id dr) 11) (fx= (sa/searchdelrec-doc-count dr) 1)
+          (fx= (sa/searchdelrec-deleted-count dr) 1) (equal (sa/searchdelrec-bitmap dr) (bytes-byte 1))
+          (equal (sa/searchdelrec-term-del-adj dr) (map tm 1))))))
+
+;; Each refusal uses exactly the same decoder as its adjacent valid control and pins the variant and code.
+(def- refused-deletion-p ((tm str) (dver i64)) -> bool
+  (match (sa/search-del-decode (deletion tm dver))
+    ((res/Err (sa/SsegBadDel)) (fx= (sa/search-seg-err-code (sa/SsegBadDel)) 11))
+    (_ nil)))
+
+;; Row: unique failing check, valid term bytes, invalid term bytes differing at one position.
+(struct Boundary (code i64) (good (list i64)) (bad (list i64)))
+
+;; Cover ASCII, two-byte, three-byte and four-byte boundaries, including overlongs and surrogates.
+(def- boundaries () -> (list Boundary)
+  (list
+    ;; ASCII ends before continuation bytes; two-byte leads exclude C1 and E0.
+    (make-boundary 101 (list 127) (list 128))
+    (make-boundary 102 (list 194 128) (list 193 128))
+    (make-boundary 103 (list 223 128) (list 224 128))
+    (make-boundary 104 (list 194 128) (list 194 127))
+    (make-boundary 105 (list 194 191) (list 194 192))
+    ;; Third-byte continuation bounds apply even at the E0 and ED special cases.
+    (make-boundary 107 (list 225 128 128) (list 225 128 127))
+    (make-boundary 108 (list 225 128 191) (list 225 128 192))
+    ;; E0 excludes overlongs; ED excludes UTF-16 surrogate code points.
+    (make-boundary 109 (list 224 160 128) (list 224 159 128))
+    (make-boundary 110 (list 224 191 128) (list 224 192 128))
+    (make-boundary 111 (list 237 128 128) (list 237 127 128))
+    (make-boundary 112 (list 237 159 128) (list 237 160 128))
+    (make-boundary 113 (list 225 128 128) (list 225 127 128))
+    (make-boundary 114 (list 225 191 128) (list 225 192 128))
+    ;; F5 is beyond Unicode, and both final continuation bytes have independent bounds.
+    (make-boundary 115 (list 244 128 128 128) (list 245 128 128 128))
+    (make-boundary 116 (list 241 128 128 128) (list 241 128 127 128))
+    (make-boundary 117 (list 241 128 191 128) (list 241 128 192 128))
+    (make-boundary 118 (list 241 128 128 128) (list 241 128 128 127))
+    (make-boundary 119 (list 241 128 128 191) (list 241 128 128 192))
+    ;; F0 excludes overlongs; F4 caps the scalar value at U+10FFFF.
+    (make-boundary 120 (list 240 144 128 128) (list 240 143 128 128))
+    (make-boundary 121 (list 240 191 128 128) (list 240 192 128 128))
+    (make-boundary 122 (list 244 128 128 128) (list 244 127 128 128))
+    (make-boundary 123 (list 244 143 128 128) (list 244 144 128 128))
+    (make-boundary 124 (list 241 128 128 128) (list 241 127 128 128))
+    (make-boundary 125 (list 241 191 128 128) (list 241 192 128 128))))
+
+;; Check that the fixture itself changes exactly one byte, with no extra missing or trailing bytes.
+(def- byte-differences ((a (list i64)) (b (list i64)) (n i64)) -> i64
+  (cond ((null a) (if (null b) n -1)) ((null b) -1)
+        (t (byte-differences (cdr a) (cdr b) (if (fx= (car a) (car b)) n (fx+ n 1))))))
+
+;; Run each valid control immediately before its one-condition refusal; return a stable unique failure.
+(def- check-boundaries ((xs (list Boundary))) -> i64
+  (if (null xs) 0
+    (let* ((r (car xs)) (good (boundary-good r)) (bad (boundary-bad r)))
+      (if (and (fx= (byte-differences good bad 0) 1)
+               (valid-deletion-p (term-bytes good) 9) (refused-deletion-p (term-bytes bad) 9))
+        (check-boundaries (cdr xs)) (boundary-code r)))))
+
+
+;; Definition version 1 is valid; changing only that header word to zero must refuse after CRC verification.
+(def- check-version () -> i64
+  (if (and (valid-deletion-p "a" 1) (refused-deletion-p "a" 0)) 0 106))
+
+;; Require all 24 byte boundaries plus the independent header boundary in this capability-free matrix.
+(def main () -> i64
+  (let ((xs (boundaries)))
+    (if (fx= (len xs) 24)
+      (let ((rc (check-version))) (if (fx= rc 0) (check-boundaries xs) rc)) 126)))
