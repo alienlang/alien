@@ -1,0 +1,112 @@
+;;; Shared fixtures and helpers for vector persistence checks.
+
+(module vector_persist_mods.vector_persist_shared
+  (import result :as res)
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vs)
+  (export check-ok cases-pass-p err-code random-vector dataset hits-bit-eq-p hits-has-pk-p with-crc patch-re-crc patch-u32-re-crc hits-parity-p reopen both-decode-p bad-snapshot-p push-z! push-u32-list! single-l2 fill-pks)
+
+  ;; Bind successful results in order and stop on the first error.
+  (defmacro check-ok (bindings body)
+    (if (null bindings) body
+      `(match ,(cadr (car bindings))
+         ((res/Ok ,(car (car bindings))) (check-ok ,(cdr bindings) ,body))
+         ((res/Err _) nil))))
+
+  ;; Traverse a nonempty fixture table and stop on the first failure.
+  (def (cases-pass-p a) ((rows (list a)) (check (fn (a) bool))) -> bool
+    (and (not (null rows)) (check (car rows))
+         (or (null (cdr rows)) (cases-pass-p (cdr rows) check))))
+
+  ;; Extract VecErr code (0 when Ok).
+  (def (err-code a) ((r (res/Result a vc/VecErr))) -> i64
+    (match r ((res/Ok _) 0) ((res/Err e) (vc/vec-err-code e))))
+
+  ;; Fill lanes in [-1.0, 1.0] from a deterministic 30-bit LCG.
+  (def- fill-rand-vec ((i i64) (dim i64) (seed i64) (out (!vec f64))) -> (pair (vec f64) i64)
+    (if (fx>= i dim) (cons out seed)
+      (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823))
+             (x (f64- (f64/ (f64 (fxmod s1 20001)) 10000.0) 1.0)))
+        (fill-rand-vec (fx+ i 1) dim s1 (vec-set out i x)))))
+
+  ;; Start lane generation without making callers allocate the scratch vector.
+  (def random-vector ((dim i64) (seed i64)) -> (pair (vec f64) i64)
+    (fill-rand-vec 0 dim seed (vec-make dim 0.0)))
+
+  ;; Build a deterministic dataset of n vectors of dimension dim with PKs `(pk-base + i*pk-step)` (tail-rec).
+  (def- mk-dataset-loop ((i i64) (n i64) (dim i64) (pk-base i64) (pk-step i64) (seed i64)
+                         (pks (!vec i64)) (vecs (!vec (vec f64))) (toks (!vec vc/VecToken)))
+      -> (values (vec i64) (vec (vec f64)) (vec vc/VecToken) i64)
+    (if (fx>= i n) (values pks vecs toks seed)
+      (let* ((pr (random-vector dim seed)) (pk (fx+ pk-base (fx* i pk-step))))
+        (mk-dataset-loop (fx+ i 1) n dim pk-base pk-step (cdr pr)
+                         (vec-set pks i pk) (vec-set vecs i (car pr))
+                         (vec-set toks i (vc/make-vectoken pk (fx+ i 1)))))))
+
+  ;; Allocate the three affine dataset buffers and return the final PRNG state.
+  (def dataset ((n i64) (dim i64) (pk-base i64) (pk-step i64) (seed i64))
+      -> (values (vec i64) (vec (vec f64)) (vec vc/VecToken) i64)
+    (mk-dataset-loop 0 n dim pk-base pk-step seed
+      (vec-make n 0) (vec-make n (vec-make dim 0.0)) (vec-make n (vc/make-vectoken 0 0))))
+
+  ;; Compare two VecHit lists for exact PK and bit-identical f64 score equality (tail-rec).
+  (def hits-bit-eq-p ((a (list vc/VecHit)) (b (list vc/VecHit))) -> bool
+    (cond ((null a) (null b))
+          ((null b) nil)
+          (t (let ((ha (car a)) (hb (car b)))
+               (and (fx= (vc/vechit-pk ha) (vc/vechit-pk hb))
+                    (= (f64->bits (vc/vechit-score ha)) (f64->bits (vc/vechit-score hb)))
+                    (hits-bit-eq-p (cdr a) (cdr b)))))))
+
+  ;; True iff pk appears in hits (tail-rec).
+  (def hits-has-pk-p ((hs (list vc/VecHit)) (pk i64)) -> bool
+    (cond ((null hs) nil) ((fx= (vc/vechit-pk (car hs)) pk) t) (t (hits-has-pk-p (cdr hs) pk))))
+
+  ;; Append the CRC32C of a fixture body.
+  (def with-crc ((body str)) -> str
+    (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (bytes-crc32c body 0 (len body))))))
+
+  ;; Replace a field without leaving a stale CRC that could mask semantic validation.
+  (def patch-re-crc ((raw str) (off i64) (word str)) -> str
+    (with-crc (cat (sub raw 0 off) word (sub raw (fx+ off (len word)) (fx- (len raw) 4)))))
+
+  ;; Replace a little-endian u32 and recompute the CRC.
+  (def patch-u32-re-crc ((raw str) (off i64) (val i64)) -> str
+    (patch-re-crc raw off (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) val))))
+
+  ;; Require both searches to succeed and compare exact scores and PKs.
+  (def hits-parity-p ((a (res/Result (list vc/VecHit) vc/VecErr))
+                       (b (res/Result (list vc/VecHit) vc/VecErr))) -> bool
+    (check-ok ((ha a) (hb b)) (hits-bit-eq-p ha hb)))
+
+  ;; Reopen an index through its default snapshot encoder.
+  (def reopen ((idx vs/AdmvIndex)) -> (res/Result vs/AdmvIndex vc/VecErr)
+    (vs/admv-decode (vs/admv-encode idx)))
+
+  ;; Require the same exact code from the view-backed and the eager decoder (0 when Ok).
+  (def both-decode-p ((raw str) (want i64)) -> bool
+    (and (fx= (err-code (vs/admv-decode raw)) want)
+         (fx= (err-code (vs/admv-decode-eager raw)) want)))
+
+  ;; Reject a malformed snapshot with exactly VecBadSegment.
+  (def bad-snapshot-p ((raw str)) -> bool (both-decode-p raw 6))
+
+  ;; Push `k` zero bytes into `sb`.
+  (def push-z! ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-z! (strbuf-push-byte! sb 0) (fx- k 1))))
+
+  ;; Push a list of u32 words into `sb`.
+  (def push-u32-list! ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb (push-u32-list! (strbuf-push-u32! sb (car xs)) (cdr xs))))
+
+  ;; A one-row L2 fixture with the default small-graph parameters.
+  (def single-l2 ((tid i64) (cid i64) (pk i64) (row (vec f64)) (tok vc/VecToken))
+      -> (res/Result vs/AdmvIndex vc/VecErr)
+    (vs/admv-index-build tid cid (vc/MetricL2) (vec-len row) 4 16 (vec pk) (vec row) (vec tok)))
+
+  ;; Fill PKs from an affine sequence, using first+(i*step).
+  (def fill-pks ((i i64) (first i64) (step i64) (out (!vec i64))) -> (vec i64)
+    (if (fx>= i (vec-len out)) out
+      (fill-pks (fx+ i 1) first step (vec-set out i (fx+ first (fx* i step))))))
+
+)

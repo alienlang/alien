@@ -53,7 +53,7 @@
 (def- support-folders () -> (list str)
   (list "c_core" "c_core_shared" "c_core_runner" "c_core_wb" "core_s_helpers" "native_policy_hosts" "playground" "posix_cases"
         "posix_fixtures" "web_sdk" "posix_fixtures_b" "posix_pure_drivers" "step_cases" "step_cases_profiles" "abi_shell_hosts"
-        "validate_test_mods" "playground_pages_mods" "r2_p2_adms_v2_mods" "row_seg_view_mods" "segment_test_mods" "sync_codec_cases" "tagged_ptr_cases" "search_norm_mods" "eng_rec_schema_gaps_mods" "c_hostile_fuzz_mods"))
+        "validate_test_mods" "playground_pages_mods" "r2_p2_adms_v2_mods" "row_seg_view_mods" "segment_test_mods" "sync_codec_cases" "tagged_ptr_cases" "search_norm_mods" "eng_rec_schema_gaps_mods" "c_hostile_fuzz_mods" "c_store_conformance_mods" "vector_persist_mods"))
 
 ;; The set of the folders ("" for tests/db_mobile itself) of the suite paths whose file name contains filt.
 (def- matching-folders ((paths (list str)) (filt str) (acc (map str bool))) -> (map str bool)
@@ -163,6 +163,8 @@
                               ((equal sub "query")
                                (append flags (list "--lib-dir" (sh/path-join root "tests/db_mobile"))))
                               ((equal sub "host")
+                               (append flags (list "--lib-dir" (sh/path-join root "tests/db_mobile"))))
+                              ((equal sub "c_core")
                                (append flags (list "--lib-dir" (sh/path-join root "tests/db_mobile"))))
                               (t flags)))
            (r (cond (wasm? (sr/run-wasm-suite-dir root dir label filt jobs suite-flags))

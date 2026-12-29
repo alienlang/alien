@@ -314,6 +314,7 @@
 (def- dbm-conf-spec ((wd str)) -> any !exec
   (vec "db_mobile c_store_conformance_suite.o build"
        (list "build/alien" "--target" (dbm-host-target) "--strict-types" "-O2" "--lib-dir" "lib"
+             "--lib-dir" "tests/db_mobile"
              "--file" "tests/db_mobile/c_core/c_store_conformance_suite.aln"
              "--out-obj" (sh/path-join wd "dbm_c_store_conformance.o"))
        nil nil 300))

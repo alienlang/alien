@@ -1,0 +1,91 @@
+;;; ID bounds, dead-delta compaction and shard recovery for vector persistence.
+
+(module vector_persist_mods.vector_persist_ids
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db.vector :as dv)
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vs)
+  (import vector_persist_mods.vector_persist_shared :only (check-ok cases-pass-p err-code single-l2 patch-u32-re-crc fill-pks))
+  (export g6-wave-a-audit-regressions)
+
+  ;; Insert and immediately delete n delta vectors in idx to leave n dead delta slots (tail-rec).
+  (def- ins-del-delta-loop ((idx vs/AdmvIndex) (i i64) (n i64)) -> (res/Result vs/AdmvIndex vc/VecErr)
+    (if (fx>= i n) (res/Ok idx)
+      (let ((pk (fx+ 1000 i)))
+        (let-result (res/Ok res/Err) ((ix1 (vs/admv-insert idx pk (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 0 0))))
+          (ins-del-delta-loop (vs/admv-delete ix1 pk) (fx+ i 1) n)))))
+
+  ;; Both public constructors must reject a table or column ID above u32.
+  (def- rejects-oversized-ids-p ((big-id i64)) -> bool
+    (cases-pass-p (list (cons big-id 1) (cons 1 big-id))
+      (lambda ((id (pair i64 i64)))
+        (let ((tid (car id)) (cid (cdr id)))
+          (and (fx= (err-code (vs/admv-index-new tid cid (vc/MetricL2) 4 4 16)) 1)
+               (fx= (err-code (single-l2 tid cid 1 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 0 0))) 1))))))
+
+  ;; Removing dead delta slots restores the original index, with or without base rows.
+  (def- compact-dead-delta-p ((ix0 vs/AdmvIndex) (single-base bool)) -> bool
+    (check-ok ((ix1 (ins-del-delta-loop ix0 0 128)))
+      (let ((ix2 (vs/admv-compact ix1)))
+        (and (not (equal ix1 ix2)) (equal ix0 ix2)
+             (or (not single-base) (fx= (vs/admv-index-live-count ix2) 1))))))
+
+  ;; Every invalid shard must return the same exact error, including an oversized shard.
+  (def- bad-shard-p ((dim i64) (cap i64) (sh vc/VecShard)) -> bool
+    (fx= (err-code (vc/vec-sidecar-from-shards (vc/MetricL2) dim cap (list sh) (map))) 6))
+
+  ;; Check empty, internally deleted, invalid tombstone, and oversized shards.
+  (def- rejects-invalid-shards-p () -> bool
+    (let* ((a (f32-vec-set (f32-vec-make 4 0.0) 0 1.0))
+           (b (f32-vec-set (f32-vec-make 4 0.0) 1 1.0))
+           (h (dv/hnsw-build-batch (dv/VecDistL2) 4 16 100 (vec a)))
+           (h-del (dv/hnsw-delete (dv/hnsw-build-batch (dv/VecDistL2) 4 16 100 (vec a b)) 0))
+           (dim 512) (n (fx+ (vc/vec-shard-cap-for-dim dim) 2))
+           (v0 (f32-vec-set (f32-vec-make dim 0.0) 0 1.0))
+           (h-big (dv/hnsw-build-batch (dv/VecDistL2) dim 16 16 (vec-make n v0))))
+      (and (cases-pass-p
+             (list (vc/vec-shard-make 1 (dv/hnsw-new (dv/VecDistL2) 4 16 100) (vec-make 0 0) (map) 0)
+                   (vc/vec-shard-make 1 h-del (vec 10 20) (map) 2)
+                   (vc/vec-shard-make 1 h (vec 10) (put (map) 99 t) 1))
+             (lambda ((sh vc/VecShard)) (bad-shard-p 4 1048576 sh)))
+           (bad-shard-p dim 134217728 (vc/vec-shard-make 1 h-big (fill-pks 0 1 1 (vec-make n 0)) (map) n)))))
+
+  ;; Check shard conversion and encoding at and beyond the ID and dimension boundaries.
+  (def- shard-id-boundaries-p ((big-id i64)) -> bool
+    (let* ((metric (vc/MetricL2)) (tok (vc/make-vectoken 1 0))
+           (v (f32-vec-set (f32-vec-make 4 0.0) 0 1.0))
+           (h (dv/hnsw-build-batch (dv/VecDistL2) 4 4 16 (vec v)))
+           (sh (vc/vec-shard-make 1 h (vec 10) (map) 1))
+           (bad-pks (vc/vec-shard-make 1 h (vec 10 20) (map) 2)))
+      (and (cases-pass-p (list (cons big-id 1) (cons 1 big-id) (cons -1 1))
+             (lambda ((id (pair i64 i64)))
+               (fx= (err-code (vs/admv-index-from-shard (car id) (cdr id) metric 4 sh (map))) 1)))
+           (fx= (err-code (vs/admv-index-from-shard 1 1 metric 8 sh (map))) 2)
+           (fx= (err-code (vs/admv-index-from-shard 1 1 metric 4 bad-pks (map))) 1)
+           (cases-pass-p (list (vec 1 1.0 2) (vec 4 (f64/ 0.0 0.0) 3))
+             (lambda ((row (tuple i64 f64 i64)))
+               (let ((lanes (f32-vec-make (at row 0) (at row 1))))
+                 (fx= (err-code (vs/admv-encode-canon-entries 1 1 metric 4 (list (cons 1 (cons tok lanes)))))
+                      (at row 2)))))
+           (cases-pass-p (list (cons big-id 1) (cons 1 -2))
+             (lambda ((id (pair i64 i64)))
+               (fx= (err-code (vs/admv-encode-shard (car id) (cdr id) metric 4 sh (map))) 1)))
+           (check-ok ((raw (vs/admv-encode-shard 4294967295 4294967295 metric 4 sh (map)))
+                      (hdr (vs/admv-peek-header raw)))
+             (and (fx= (vs/admvheader-tid hdr) 4294967295) (fx= (vs/admvheader-col-id hdr) 4294967295))))))
+
+  ;; Group 6: ID bounds, dead-delta compaction, empty PRNG state and invalid shard recovery.
+  (def g6-wave-a-audit-regressions () -> bool
+    (let ((big-id 4294967297) (metric (vc/MetricL2)))
+      (and (rejects-oversized-ids-p big-id)
+           (check-ok ((empty (vs/admv-index-new 1 1 metric 4 4 16)))
+             (and (compact-dead-delta-p empty nil)
+                  (check-ok ((base (single-l2 1 1 1 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 5 6))))
+                    (compact-dead-delta-p base t))
+                  (check-ok ((rx (vs/admv-decode (patch-u32-re-crc (vs/admv-encode empty) 68 12345)))
+                             (hdr (vs/admv-peek-header (vs/admv-encode rx))))
+                    (fx= (vs/admvheader-prng-state hdr) 12345))))
+           (rejects-invalid-shards-p) (shard-id-boundaries-p big-id))))
+
+)

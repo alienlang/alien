@@ -1,0 +1,99 @@
+;;; Admission, trap drain and shell checks for c_store conformance.
+
+(module c_store_conformance_mods.c_store_conformance_shell
+  (import adm_test_ffi :as tf)
+  (import c_store_conformance_mock :as mock)
+  (import c_store_conformance_part2 :only (store-externs with-bufs checks write-i32s arm! shell-new db-new))
+  (import c_store_conformance_mods.c_store_conformance_hardening :only (test-bridge-hints))
+  (export test-admission-trap-and-bridge)
+
+  (store-externs)
+  (extern-c c-sh-rslots "adm_shell_reserved_slots" ((sh c-ptr)) -> u32)
+  (extern-c c-sh-rbytes "adm_shell_reserved_bytes" ((sh c-ptr)) -> u64)
+  (extern-c c-db-prof "adm_db_profile_level" ((sh c-ptr)) -> i32)
+  (extern-c c-db-exec "adm_db_exec_raw" ((db c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c c-db-rresp "adm_db_read_response" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c c-db-ckpt "adm_db_maintain_checkpoint" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c c-db-cancel "adm_db_request_ckpt_cancel" ((db c-ptr)) -> void)
+  (extern-c c-db-sth "adm_db_store_handle" ((db c-ptr)) -> c-ptr)
+
+  ;; Make the 24 bytes at p the mock request with that tag.
+  (def- tag-req ((p int) (tag i64)) -> i64 !ffi
+    (ffi-write-bytes p 4 "ADMQ") (write-i32s p 4 (list 1 24 99)) (ffi-write-u8 p 16 tag) 0)
+
+  ;; Check a root outside its container and one below a symlink.
+  (def- check-root-escapes ((chk int) (base str)) -> i64 (!io !ffi)
+    (with-bufs chk ((let ldir (cat base "/link_parent")) (bst store) (bst2 store) (oo 8) (shb handle))
+      ("root outside container rejected" -1 (c-st-init bst "/tmp/other_root" "/tmp/my_container"))
+      (if (fx= (c-symlink "/tmp" ldir) 0)
+        (checks chk
+          ("init store with intermediate symlink" 0 (c-st-init bst2 (cat ldir "/escaped_db") base))
+          ("intermediate symlink rejected" -6 (c-st-open bst2 "x" oo shb))
+          (c-st-fini bst2) (tf/unlink-p ldir))
+        0)))
+
+  ;; True iff the shell holds no reservations.
+  (def- unreserved-p ((sh int)) -> bool !ffi (and (fx= (c-sh-rslots sh) 0) (= (c-sh-rbytes sh) 0)))
+
+  ;; Test 7C, first shell: Section 8 admission, undersized retry and R319 checkpoint cancel. ureq is a mock request with tag 5Ah.
+  (def- check-admission ((chk int) (sh int) (ureq int) (resp int) (rlen int)) -> i64 (!io !ffi)
+    (with-bufs chk ((tiny 8) (need 8) (got 8) (odb1 8) (odb2 8) (ow 4) (od 4) (lcnt 8))
+      (tf/set-class! (c-sh-st sh) 2)
+      ("create db1" 0 (db-new sh "db1" resp rlen)) ("create db2" 0 (db-new sh "db2" resp rlen))
+      ("create releases reservations" t (unreserved-p sh))
+      ("open db1" t (and (fx= (c-db-open sh "db1" 1 odb1 ow od) 0) (fx= (ffi-read-i32 ow 0) 1) (fx= (ffi-read-i32 od 0) 0)))
+      ("stage 2 budget admission rejects db2" -11 (c-db-open sh "db2" 1 odb2 ow od)) ("failed open releases stage 1 slot" 1 (c-sh-rslots sh))
+      ("adm_shell_destroy rejects while DB open (M3)" -5 (c-sh-del sh))
+      (let db1 (ffi-read-ptr odb1 0))
+      ("undersized resp_cap yields CAPACITY_EXCEEDED" t (and (fx= (c-db-exec db1 ureq 24 tiny 8 need) -11) (>= (ffi-read-u64 need 0) 69)))
+      ("adm_db_read_response drains pending response" t
+       (and (fx= (c-db-rresp db1 resp 256 got) 0) (= (ffi-read-u64 got 0) (ffi-read-u64 need 0)) (fx= (ffi-read-u8 resp 21) 90)))
+      (ffi-write-u64 need 0 999) (mock/override-read! -9223372036854775808)
+      ("read_response handles INT64_MIN" t (and (fx= (c-db-rresp db1 tiny 8 need) -11) (= (ffi-read-u64 need 0) 0)))
+      (ffi-write-u64 need 0 999) (mock/override-read! -4194305)
+      ("read_response clamps > ADMR_MAX" t (and (fx= (c-db-rresp db1 tiny 8 need) -11) (= (ffi-read-u64 need 0) 0)))
+      ("list_engine_files rejects NULL names with cap > 0" -1 (c-st-list (c-db-sth db1) 0 8 lcnt))
+      (mock/cancel-on-publish! db1)
+      ("R319: checkpoint #1 completes OK" 0 (c-db-ckpt db1 resp 131072 rlen))
+      ("R319: OP-MANIFEST-PUBLISHED hook invoked cancel" t (mock/cancel-fired-p))
+      ("R319: checkpoint #2 succeeds OK" 0 (c-db-ckpt db1 resp 131072 rlen))
+      (c-db-cancel db1)
+      ("R319: idle pre-cancel returns BUSY" -20 (c-db-ckpt db1 resp 131072 rlen))
+      ("R319: checkpoint after consumed pre-cancel succeeds" 0 (c-db-ckpt db1 resp 131072 rlen))
+      ("close db1 before MT test" 0 (c-db-close db1)) ("destroy first shell" 0 (c-sh-del sh))))
+
+  ;; Test 7C, second shell: 4-thread MT exec and Section 9 trap drain.
+  (def- check-mt-and-trap ((chk int) (sh int) (ureq int) (resp int) (rlen int)) -> i64 (!io !ffi)
+    (with-bufs chk ((md0 8) (md1 8) (md2 8) (md3 8) (ow 4) (od 4) (r0 24) (r1 24) (r2 24) (r3 24) (lost 24) (fr 24) (plog "log-1.adml"))
+      (tf/set-class! (c-sh-st sh) 2) (tag-req r0 49) (tag-req r1 50) (tag-req r2 51) (tag-req r3 52)
+      (tf/mem-set fr 153 24)
+      ("create db3" 0 (db-new sh "db3" resp rlen)) ("create db4" 0 (db-new sh "db4" resp rlen))
+      ("open mt db1" 0 (c-db-open sh "db1" 1 md0 ow od)) ("open mt db2" 0 (c-db-open sh "db2" 1 md1 ow od))
+      ("open mt db3" 0 (c-db-open sh "db3" 1 md2 ow od)) ("open mt db4" 0 (c-db-open sh "db4" 1 md3 ow od))
+      (let d0 (ffi-read-ptr md0 0)) (let d1 (ffi-read-ptr md1 0)) (let d2 (ffi-read-ptr md2 0)) (let d3 (ffi-read-ptr md3 0))
+      ("4 mt producers received exact non-corrupted replies" t (mock/run-mt4 (list (cons d0 r0) (cons d1 r1) (cons d2 r2) (cons d3 r3)) 49))
+      ("close mt db2" 0 (c-db-close d1)) ("close mt db3" 0 (c-db-close d2))
+      ("close mt db4" 0 (c-db-close d3)) ("set dur lost cb" 0 (mock/watch-lost! d0 lost))
+      ("append unconfirmed lsn 10" 0 (c-st-alog (c-db-sth d0) 1 10 fr 24))
+      (arm! (c-sh-st sh) 2 plog 0 t)
+      (mock/trap-next! t)
+      ("trap yields UNKNOWN_OUTCOME" -14 (c-db-exec d0 ureq 24 resp 64 rlen))
+      ("trap drain emitted durability-lost range [1..10]" t
+       (and (= (ffi-read-u64 lost 0) 1) (= (ffi-read-u64 lost 8) 1) (= (ffi-read-u64 lost 16) 10)))
+      ("trap drain released reservations" t (unreserved-p sh)) ("close drained db1" 0 (c-db-close d0))
+      ("destroy shell after drain & close" 0 (c-sh-del sh))
+      (mock/trap-next! nil)))
+
+  ;; Test 7C: Section 8 admission, undersized retry, R319 checkpoint cancel, 4-thread MT exec, Section 9 trap drain.
+  (def test-admission-trap-and-bridge ((chk int) (base str)) -> i64 (!io !ffi)
+    (with-bufs chk ((pr (cstr (cat base "/core_root"))) (pb (cstr base)) (cfg 32) (osh 8) (resp 131072) (rlen 8) (ureq 24))
+      (tag-req ureq 90)
+      ("profile level NULL shell returns -1" -1 (c-db-prof 0))
+      (check-root-escapes chk base)
+      ("shell create" 0 (shell-new cfg pr pb 14680064 2 osh)) ("profile level 1" 1 (c-db-prof (ffi-read-ptr osh 0)))
+      (check-admission chk (ffi-read-ptr osh 0) ureq resp rlen)
+      ("create MT shell" 0 (shell-new cfg pr pb 67108864 4 osh))
+      (check-mt-and-trap chk (ffi-read-ptr osh 0) ureq resp rlen)
+      (test-bridge-hints chk)))
+
+)

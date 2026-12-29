@@ -1,0 +1,54 @@
+;;; Mountinfo allowlist checks for c_store conformance.
+
+(module c_store_conformance_mods.c_store_conformance_mount
+  (import adm_test_ffi :as tf)
+  (export test-mountinfo-class)
+
+  ;; One mountinfo case: device maj:min, its mount point with options, file system ("" when the device has no line) with options, the
+  ;; expected class and the label of the check.
+  (struct MiVec (maj i64) (min i64) (at str) (fs str) (opts str) (want i64) (lbl str))
+
+  ;; The mountinfo text of the cases xs, whose IDs count up from id.
+  (def- mi-text ((xs (list MiVec)) (id i64)) -> str
+    (if (null xs)
+      ""
+      (let* ((c (car xs)) (fs (mivec-fs c)) (dev (str (mivec-min c))))
+        (if (equal fs "")
+          (mi-text (cdr xs) id)
+          (cat (str id) " 1 " (str (mivec-maj c)) ":" dev " / " (mivec-at c) " - " fs " "
+               (if (equal fs "tmpfs") fs (cat "/dev/sda" dev)) " " (mivec-opts c) "\n" (mi-text (cdr xs) (fx+ id 1)))))))
+
+  ;; Run list of MiVec cases against mountinfo text mi.
+  (def- run-mi-list ((chk int) (mi str) (xs (list MiVec))) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let ((c (car xs)))
+        (tf/chk-ok chk (fx= (tf/store-parse-mountinfo-class mi (mivec-maj c) (mivec-min c)) (mivec-want c)) (mivec-lbl c))
+        (run-mi-list chk mi (cdr xs)))))
+
+  ;; Test 2: mountinfo allowlist durability class detection (20 cases): 2 survives a power loss, 1 only a termination.
+  (def test-mountinfo-class ((chk int)) -> i64 (!io !ffi)
+    (let ((xs (list
+                (make-mivec 8 1 "/data rw,nosuid" "ext4" "rw,seclabel,data=ordered" 2 "ext4 default power")
+                (make-mivec 8 2 "/nobar rw" "ext4" "rw,nobarrier" 1 "ext4 nobarrier term")
+                (make-mivec 8 3 "/b0 rw" "ext4" "rw,barrier=0" 1 "ext4 barrier=0 term")
+                (make-mivec 8 4 "/f2ok rw" "f2fs" "rw,fsync_mode=posix" 2 "f2fs posix power")
+                (make-mivec 8 5 "/f2st rw" "f2fs" "rw,fsync_mode=strict" 2 "f2fs strict power")
+                (make-mivec 8 6 "/f2ckpt rw" "f2fs" "rw,fsync_mode=posix,checkpoint=disable" 1 "f2fs ckpt=disable term")
+                (make-mivec 8 7 "/f2nb rw" "f2fs" "rw,fsync_mode=nobarrier" 1 "f2fs nobarrier term")
+                (make-mivec 0 42 "/tmp rw" "tmpfs" "rw" 1 "tmpfs term")
+                (make-mivec 99 99 "" "" "" 1 "unknown dev term")
+                (make-mivec 8 8 "/f2ckpt0 rw" "f2fs" "rw,lazytime,checkpoint=disable:0,fsync_mode=posix" 1 "f2fs ckpt=disable:0 term")
+                (make-mivec 8 9 "/f2ckptp rw" "f2fs" "rw,fsync_mode=posix,checkpoint=disable:10%" 1 "f2fs ckpt=disable:10% term")
+                (make-mivec 8 10 "/f2ckptn rw" "f2fs" "rw,fsync_mode=strict,checkpoint=disable:1024" 1 "f2fs ckpt=disable:1024 term")
+                (make-mivec 8 11 "/f2ckptf6 rw,checkpoint=disable:0" "f2fs" "rw,fsync_mode=posix" 1 "f2fs mount_opts ckpt=disable:0 term")
+                (make-mivec 8 12 "/f2ckptb6 rw,checkpoint=disable" "f2fs" "rw,fsync_mode=posix" 1 "f2fs mount_opts ckpt=disable term")
+                (make-mivec 8 13 "/f2ckptd rw" "f2fs" "rw,fsync_mode=posix,checkpoint=disabled" 2 "f2fs non-colon checkpoint=disabled power")
+                (make-mivec 8 14 "/f2ckptx rw" "f2fs" "rw,fsync_mode=posix,xcheckpoint=disable:0" 2 "f2fs xcheckpoint=disable:0 power")
+                (make-mivec 8 15 "/f2ckptf rw" "f2fs" "rw,fsync_mode=posix,checkpoint=disablf" 2 "f2fs near-miss checkpoint=disablf power")
+                (make-mivec 8 16 "/f2ckptc rw" "f2fs" "rw,fsync_mode=posix,checkpoint=disablx:0" 2 "f2fs near-miss checkpoint=disablx:0 power")
+                (make-mivec 8 17 "/f2ckptm rw" "f2fs" "rw,fsync_mode=posix,checkpoint=disabl:0" 2 "f2fs near-miss checkpoint=disabl:0 power")
+                (make-mivec 8 18 "/f2ckpte rw" "f2fs" "rw,fsync_mode=posix,checkpoint=disable:" 1 "f2fs empty-arg checkpoint=disable: term"))))
+      (run-mi-list chk (mi-text xs 21) xs)))
+
+)
