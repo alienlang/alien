@@ -1062,6 +1062,30 @@
     (same "scratch overflow factor four refused" (p/scratch-overflow 2305843009213693952 4 2 t) t)
     (same "scratch under factor four accepted" (p/scratch-overflow 2305843009213693951 4 2 t) nil))))
 
+;; Token lists, relay worlds, peers, greetings, hosts and helper counts at their largest value and one past it.
+(def- t-plan-limits () -> i64
+  (let ((csv (lambda (n) (p/parse-csv-u64 (string-join (copies-of "7" n) ",") n)))
+        (relay (lambda (w) (p/relay-source 0 w (fx- w 2) 2064 2056 8)))
+        (peers (lambda (to from) (p/sendrecv-types 4 0 to from 0 2 1)))
+        (greet (lambda (port) (p/hello-verify (p/hello-build 2 1 port "token" nil) "token" 2 4 nil -1)))
+        (v6 (lambda (n) (cat "::" (string-join (copies-of "1" (fx- n 2)) "")))))
+    (total (list
+      (same "512 handles are read" (csv 512) (copies-of 7 512))
+      (same "513 handles are refused" (csv 513) nil)
+      (same "a relay among 256 ranks names its sender" (relay 256) 1)
+      (same "a relay among 257 ranks is refused" (relay 257) -1)
+      (same "the last rank is a send and receive peer" (peers 3 3) '(7 . 2))
+      (same "a send peer equal to the world size is refused" (peers 4 3) 'peers)
+      (same "a receive peer equal to the world size is refused" (peers 3 4) 'peers)
+      (same "a greeting names ring port 65535" (greet 65535) '(1 . 65535))
+      (same "a greeting with ring port 65536 is refused" (greet 65536) nil)
+      (same "a bracketed host of 255 bytes is unwrapped" (p/normalize-host (cat "[" (v6 255) "]")) (cons (v6 255) t))
+      (same "a bracketed host of 256 bytes is refused" (p/normalize-host (cat "[" (v6 256) "]")) nil)
+      (same "a plain host of 255 bytes is kept" (p/normalize-host (v6 255)) (cons (v6 255) nil))
+      (same "a plain host of 256 bytes is refused" (p/normalize-host (v6 256)) nil)
+      (same "default helpers stop at seven" (list (p/thread-want nil 1 7) (p/thread-want nil 1 8) (p/thread-want nil 1 9)) '(6 7 7))
+      (same "requested helpers stop at fifteen" (list (p/thread-want "14" 1 1) (p/thread-want "15" 1 1) (p/thread-want "16" 1 1)) '(14 15 15))))))
+
 ;; The check without the one-call exchange. Rank 2 of 3 runs bad while the others run good. Every rank must name the first rank
 ;; that differs from it, start no data transfer and give up the group.
 (def- slow-case ((tag str) (over any) (good str) (bad str) (mine str) (yours str)) -> i64
@@ -1364,6 +1388,6 @@
 (def- run () (!io !try)
   (print (cat "DIST_NCCL_CORE_TEST_PASS "
               (str (total (list (t-planners) (t-tcp-allreduce) (t-tcp-moves) (t-tcp-splits) (t-tcp-int8) (t-tcp-faults) (t-nccl-reductions) (t-exchange) (t-nccl-moves) (t-p2p) (t-arena) (t-async) (t-multi)
-                                (t-hostred) (t-lanes) (t-refusals) (t-failures) (t-poison) (t-refused) (t-slow-check) (t-into) (t-midway) (t-late-failure) (t-hostred-abort) (t-close) (t-tags) (t-strict) (t-lifetime) (t-ordering) (t-exports) (t-cleanups) (t-exchange-rules) (t-plan-boundaries))))
+                                (t-hostred) (t-lanes) (t-refusals) (t-failures) (t-poison) (t-refused) (t-slow-check) (t-into) (t-midway) (t-late-failure) (t-hostred-abort) (t-close) (t-tags) (t-strict) (t-lifetime) (t-ordering) (t-exports) (t-cleanups) (t-exchange-rules) (t-plan-boundaries) (t-plan-limits))))
               " checks")))
 (run)

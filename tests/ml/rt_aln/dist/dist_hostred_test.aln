@@ -776,10 +776,69 @@
                 (= (c/chunk-bytes 2097153) 262144) (= (c/chunk-bytes 1073741824) 1048576)) "native chunk geometry")
        (ok (and (= (c/slot-offset 0 0) 4096) (= (c/pf-offset 5 1) 1088) (= (c/counter-offset 7 2) 464)) "C SHM offsets"))))
 
+;; Attach group pg to a fresh session with the given timeout in milliseconds.
+(def- attach-with ((pg int) (timeout int)) -> s/Step
+  (s/attach-group (s/step-value (s/open-session (s/new-registry) (up) nil 0 (map) 0)) 1 pg (comm) 0 2 'ring timeout t nil))
+;; The timeout that the attached group keeps, or -1 without a group.
+(def- kept-timeout ((r s/Step)) -> int
+  (let ((g (s/lookup-group (s/step-state r) (s/step-value r)))) (if g (get g 'timeout) -1)))
+;; Session, group and threshold settings at their largest value and, where C refuses or clamps it too, one past it.
+(def- setting-limits () -> int
+  (let* ((reg (s/new-registry)) (env (s/open-session reg (up) nil 2147483648 (map) 0))
+         (last (attach-with 15 100)) (past (attach-with 16 100))
+         (g (attach-with 0 100)) (st (s/step-state g)) (ref (s/step-value g))
+         (n (s/configure st ref 2147483648)) (n1 (s/configure st ref 2147483649)))
+    (+ (ok (and (= (s/step-status env) 0) (= (get (s/step-value env) 'env) 2147483648)) "environment threshold 2^31 is kept")
+       (ok (and (= (s/step-status last) 0) (= (s/groupref-pg (s/step-value last)) 15) (= (kept-timeout last) 100)) "group 15 attaches")
+       (ok (and (= (s/step-status past) (s/invalid)) (= (len (get (s/step-state past) 'groups)) 0)) "group 16 is invalid")
+       (ok (= (kept-timeout (attach-with 0 2592000000)) 2592000000) "a timeout of 30 days is kept")
+       (ok (= (kept-timeout (attach-with 0 2592000001)) 2592000000) "a timeout past 30 days is clamped")
+       (ok (and (= (s/step-status n) 0) (= (s/step-value n) 2147483648)) "requested threshold 2^31 is kept")
+       (ok (and (= (s/step-status n1) (s/invalid)) (equal (s/step-state n1) st)) "requested threshold 2^31 + 1 changes nothing"))))
+;; Segment names, fold sizes and FP16 results at the ends of their ranges.
+(def- codec-limits () -> int
+  (let ((name (lambda (n) (cat "/alien-hr-" (text/repeat "n" n)))) (full (text/repeat "ABCDEFGH" 131072)))
+    (+ (ok (and (c/shm-name? (name 1)) (c/shm-name? (name 53))) "segment names of 11 and 63 bytes")
+       (ok (equal (c/setup-name (c/setup-record 0 1 t (name 53))) (name 53)) "a 63-byte segment name survives its record")
+       (ok (not (c/shm-name? (name 0))) "a segment name of 10 bytes is too short")
+       (ok (not (c/shm-name? (name 54))) "a segment name of 64 bytes leaves no terminator")
+       (ok (equal (c/reduce-bytes (vec full full) 4 2 1048576) full) "a fold of 1 MiB is accepted")
+       (ok (null (let ((more (cat full "ABCDEFGH"))) (c/reduce-bytes (vec more more) 4 2 1048584))) "a fold past 1 MiB is refused")
+       (ok (equal (c/reduce-bytes (vec (words '(0x7bff 0x7bff) 2) (words '(0x4bff 0x4c00) 2)) 7 0 4) (words '(0x7bff 0x7c00) 2))
+           "an FP16 sum of 65504 + 15.992 rounds to 65504 and one of 65504 + 16 to infinity")
+       (ok (equal (c/reduce-bytes (vec (words '(3 2) 2) (words '(0 0) 2) (words '(0 0) 2) (words '(0 0) 2)) 7 1 4) (words '(1 0) 2))
+           "an FP16 mean above half the smallest subnormal rounds up and the tie rounds to zero"))))
+;; Rank zero of w ranks that hold the same 48 bytes. The first schedule exchange of the SHM path times out.
+(def- even-world ((w int) (rows vec)) -> vec
+  (if (= (len rows) w) (fixture 'shm 0 0 rows 48 (map 'faults (map 'nccl-preflight -124)))
+    (even-world w (vec-push rows (text/repeat "@" 48)))))
+;; Status of an all-reduce whose output starts gap bytes after its 12-byte input. An admitted one falls back to NCCL,
+;; because the SHM path takes neither i32 nor 12 bytes.
+(def- output-at ((gap int)) -> int
+  (let* ((row (words '(1 2 3) 4)) (f (fixture 'shm 0 2 (vec row row) 12 (map)))
+         (b (h/bind-buffer (at f 0) (at f 1) 77 (+ (src) gap) 12 2)))
+    (s/step-status (run (vec-set (vec-set f 0 (s/step-state b)) 5 (s/step-value b)) 1 0 0))))
+;; Sequences, wire tokens, buffer neighbours and SHM world sizes at both ends.
+(def- request-limits () -> int
+  (let* ((f (trivial-fixture (map))) (top (run f 1 9223372036854775807 0)) (zeros (text/repeat "0" 21))
+         (eight (run (tiny 0 8 (map)) 1 0 0)) (nine (run (even-world 9 (vec)) 1 0 0)))
+    (+ (ok (and (= (s/step-status top) 0) (= (get (get (get (s/step-state top) 'groups) 0) 'sequence) 9223372036854775807))
+           "the largest signed sequence runs and is recorded")
+       (refusal (run f 1 9223372036854775808 0) (s/invalid) "sequence 2^63")
+       (ok (equal (s/step-value (dispatch f "DIST_HOSTRED" (vec zeros "5"))) "hostred_bytes=5") "a token of 21 digits is read")
+       (ok (equal (s/step-value (dispatch f "DIST_HOSTRED" (vec "0" "2147483648"))) "hostred_bytes=2147483648")
+           "the verb reads a threshold of 2^31")
+       (refusal (dispatch f "DIST_HOSTRED" (vec "0" "2147483649")) (s/invalid) "the verb with a threshold of 2^31 + 1")
+       (ok (and (= (output-at 12) (s/fallback)) (= (output-at -12) (s/fallback))) "adjacent buffers do not overlap")
+       (ok (and (= (output-at 11) (s/invalid)) (= (output-at -11) (s/invalid))) "buffers that share one byte overlap")
+       (ok (and (= (s/step-status eight) 0) (= (tag-count (cookie eight) 'd2h) 1)) "eight ranks use the SHM path")
+       (ok (and (= (s/step-status nine) (s/fallback)) (= (tag-count (cookie nine) 'nccl-preflight) 0))
+           "nine ranks fall back before any exchange"))))
+
 (def xa-cli-main () -> int !io
   (let ((n (+ (layout) (float-edges) (guards) (safety-errors) (ordinary-tests '(704 713) 0)
            (fatal-tests '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 -700) 0)
            (matrix '(0 8 7 2 4) 0 0 0) (schedule-cases) (chunk-cases) (shm-cases) (block-matrix '(3 4 8) 0 0 0 0) (wrap-cases)
-             (sync-cases) (leak-cases) (epochs))))
+             (sync-cases) (leak-cases) (epochs) (setting-limits) (codec-limits) (request-limits))))
     (progn (print (cat "[PASS] dist_hostred: " (str n) " checks")) 0)))
 (def main () -> int !io (xa-cli-main))
