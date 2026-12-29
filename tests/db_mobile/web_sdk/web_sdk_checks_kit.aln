@@ -1,0 +1,132 @@
+;;; Assertion, strict readers of host observations and the comparisons that the suite checks share.
+(module web_sdk_checks_kit
+  (import sjson :as j)
+  (import str :as s)
+  (export chk jtrue jfalse json-int json-int-at json-str-at rej-code jmap jvec jstr true-at false-at rej-at true-n
+    rej-n bools-at ints-at strs-at rej-ci-each readback-ok rej-codes-from missing-p pass-suite check-bridge-types)
+
+  ;; Raise a descriptive error when ok is false.
+  (def chk ((ok bool) (msg str)) -> bool (if ok t (error (cat "[FAIL] " msg))))
+
+  ;; True when JSON map m has key with strict JSON boolean true.
+  (def jtrue ((m (map str any)) (key str)) -> bool (and (has m key) (eq (get m key) '__sjson_true)))
+
+  ;; True when JSON map m has key with strict JSON boolean false.
+  (def jfalse ((m (map str any)) (key str)) -> bool (and (has m key) (eq (get m key) '__sjson_false)))
+
+  ;; Read an exact serialized JS Number, never a tagged BigInt or coerced string.
+  (def json-int ((m (map str any)) (key str) (default i64)) -> i64
+    (if (not (has m key)) default
+      (let ((v (get m key))) (if (fixnump v) v (error (cat "expected safe integer Number at " key))))))
+
+  ;; Reject coercion of arrays, floats, BigInts and strings to integer observations.
+  (def json-int-at ((xs (vec any)) (i i64)) -> i64
+    (let ((v (at xs i))) (if (fixnump v) v (error (cat "expected safe integer Number at index " (str i))))))
+
+  ;; Accept only a string observation, never a value's printed form.
+  (def json-str-at ((xs (vec any)) (i i64)) -> str
+    (let ((v (at xs i))) (if (stringp v) v (error (cat "expected string at index " (str i))))))
+
+  ;; True when JSON vector xs equals expected boolean list bs element-by-element.
+  (def- jbools-eq ((xs (vec any)) (bs (list bool)) (i i64)) -> bool
+    (cond ((null bs) (fx= i (len xs))) ((fx>= i (len xs)) nil)
+      ((eq (at xs i) (if (car bs) '__sjson_true '__sjson_false)) (jbools-eq xs (cdr bs) (fx+ i 1))) (t nil)))
+
+  ;; True when every element of JSON vector xs is strict JSON boolean true.
+  (def- all-true ((xs (vec any)) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) t) ((true-at xs i) (all-true xs (fx+ i 1))) (t nil)))
+
+  ;; True when JSON vector xs has exact length n and every element is strict JSON boolean true.
+  (def- all-true-n ((xs (vec any)) (n i64)) -> bool (and (fx= (len xs) n) (all-true xs 0)))
+
+  ;; True when JSON vector xs has exact length n and every element rejected with code == want.
+  (def- all-rej-code-n ((xs (vec any)) (n i64) (want str)) -> bool (and (fx= (len xs) n) (all-rej-code xs want 0)))
+
+  ;; True when JSON vector xs equals expected integer list ns element-by-element.
+  (def- jints-eq ((xs (vec any)) (ns (list i64)) (i i64)) -> bool
+    (cond ((null ns) (fx= i (len xs))) ((fx>= i (len xs)) nil)
+      ((fx= (json-int-at xs i) (car ns)) (jints-eq xs (cdr ns) (fx+ i 1))) (t nil)))
+
+  ;; True when JSON string vector xs equals expected string list ss element-by-element.
+  (def- jstrs-eq ((xs (vec any)) (ss (list str)) (i i64)) -> bool
+    (cond ((null ss) (fx= i (len xs))) ((fx>= i (len xs)) nil)
+      ((equal (json-str-at xs i) (car ss)) (jstrs-eq xs (cdr ss) (fx+ i 1))) (t nil)))
+
+  ;; True when trySync/tryAsync map rejected with AlienDBError code == want.
+  (def rej-code ((m (map str any)) (want str)) -> bool (and (jfalse m "ok") (equal (jstr m "code") want)))
+
+  ;; True when trySync/tryAsync map rejected with error message containing sub (case-insensitive).
+  (def- rej-ci ((m (map str any)) (sub str)) -> bool
+    (and (jfalse m "ok") (s/contains (string-downcase (jstr m "err")) (string-downcase sub))))
+
+  ;; True when every element in JSON vector xs rejected with code == want.
+  (def- all-rej-code ((xs (vec any)) (want str) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) t) ((rej-code (at xs i) want) (all-rej-code xs want (fx+ i 1))) (t nil)))
+
+  ;; True when JSON string vector xs contains an entry equal to want.
+  (def- vec-has-str ((xs (vec any)) (want str) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) nil) ((equal (json-str-at xs i) want) t) (t (vec-has-str xs want (fx+ i 1)))))
+
+  ;; Read a nested JSON object, or an empty one when the host did not report it.
+  (def jmap ((m (map str any)) (key str)) -> (map str any) (j/jget-map m key (map)))
+
+  ;; Read a JSON array, or an empty one when the host did not report it.
+  (def jvec ((m (map str any)) (key str)) -> (vec any) (j/jget-vec m key (vec)))
+
+  ;; Read a JSON string, or the empty string when the host did not report it.
+  (def jstr ((m (map str any)) (key str)) -> str (j/jget-str m key ""))
+
+  ;; True when element i of JSON vector xs is strict JSON boolean true.
+  (def true-at ((xs (vec any)) (i i64)) -> bool (eq (at xs i) '__sjson_true))
+
+  ;; True when element i of JSON vector xs is strict JSON boolean false.
+  (def false-at ((xs (vec any)) (i i64)) -> bool (eq (at xs i) '__sjson_false))
+
+  ;; True when the named outcome in m rejected with code == want.
+  (def rej-at ((m (map str any)) (key str) (want str)) -> bool (rej-code (jmap m key) want))
+
+  ;; True when the named array in m has exact length n and only strict JSON true values.
+  (def true-n ((m (map str any)) (key str) (n i64)) -> bool (all-true-n (jvec m key) n))
+
+  ;; True when the named array in m has exact length n and every outcome rejected with want.
+  (def rej-n ((m (map str any)) (key str) (n i64) (want str)) -> bool (all-rej-code-n (jvec m key) n want))
+
+  ;; True when the named array in m equals the expected booleans element by element.
+  (def bools-at ((m (map str any)) (key str) (bs (list bool))) -> bool (jbools-eq (jvec m key) bs 0))
+
+  ;; True when the named array in m equals the expected integers element by element.
+  (def ints-at ((m (map str any)) (key str) (ns (list i64))) -> bool (jints-eq (jvec m key) ns 0))
+
+  ;; True when the named array in m equals the expected strings element by element.
+  (def strs-at ((m (map str any)) (key str) (ss (list str))) -> bool (jstrs-eq (jvec m key) ss 0))
+
+  ;; Check a run of rejections from i on against the message fragments the suite expects.
+  (def- rej-ci-from ((xs (vec any)) (subs (list str)) (i i64)) -> bool
+    (or (null subs) (and (rej-ci (at xs i) (car subs)) (rej-ci-from xs (cdr subs) (fx+ i 1)))))
+
+  ;; True when the rejections in xs match the expected message fragments in order.
+  (def rej-ci-each ((xs (vec any)) (subs (list str))) -> bool (rej-ci-from xs subs 0))
+
+  ;; Check readback outcomes: each one failed to persist, and each left the bytes it read unchanged.
+  (def readback-ok ((rb (vec any)) (i i64)) -> bool
+    (or (fx>= i 3) (and (rej-at (at rb i) "r" "persist-failed") (jtrue (at rb i) "same") (readback-ok rb (fx+ i 1)))))
+
+  ;; Check a run of rejections from i on against the error codes the suite expects.
+  (def rej-codes-from ((xs (vec any)) (codes (list str)) (i i64)) -> bool
+    (or (null codes) (and (rej-code (at xs i) (car codes)) (rej-codes-from xs (cdr codes) (fx+ i 1)))))
+
+  ;; True when a platform probe reports itself unsupported and names the missing feature.
+  (def missing-p ((m (map str any)) (key str) (feature str)) -> bool
+    (and (jfalse (jmap m key) "supported") (vec-has-str (jvec (jmap m key) "missing") feature 0)))
+
+  ;; Print one passed suite banner and increment passed count.
+  (def pass-suite ((n i64) (name str)) -> i64 !io (print (cat "  [PASS] " name)) (fx+ n 1))
+
+  ;; Prove that the strict JS comparison and the transport preserve non-JSON value types.
+  (def check-bridge-types ((result (vec any))) -> bool
+    (chk (and (fx= (len result) 8) (all-true-n (at result 0) 5)
+        (equal (jstr (at result 1) "$bigint") "9007199254740993") (equal (jstr (at result 2) "$number") "NaN")
+        (equal (jstr (at result 3) "$number") "-0") (jtrue (at result 4) "$undefined")
+        (equal (jstr (at result 5) "$typed") "Uint8Array") (equal (jstr (at result 5) "hex") "00ff")
+        (equal (jstr (at result 6) "$typed") "Buffer") (equal (jstr (at result 6) "hex") "00ff")
+        (j/json-null-p (at result 7))) "web SDK host transport erased a JS value type")))

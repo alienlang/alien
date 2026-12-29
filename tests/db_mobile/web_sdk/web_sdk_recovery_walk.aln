@@ -1,0 +1,100 @@
+;;; Probes of the value walker: snapshots, error order, scalars and detached or proxied views.
+(module web_sdk_recovery_walk
+  (export w13q-walk-probe-js)
+
+  ;; JS for Suite 37 part I: seeded random ADMP values shared by the ctl probes and both modes of the walker:
+  ;; snapshotMv equals its input (frozen lists, owned bytes, -0, BOM, exact size limit) and fails closed on bad input.
+  (def w13q-walk-probe-js () -> str
+    (cat
+      "{\n"
+      "let qs = 7; const rnd = (n) => { qs = (Math.imul(qs, 1103515245) + 12345) >>> 0; return (qs >>> 8) % n; };\n"
+      "const strs = ['', 'abc', 'h\\u00e9', '\\u20ac'.repeat(9), '\\ud83d\\ude00x', '\\ufeffbom', 'z'.repeat(40)];\n"
+      "const leaf = [() => null, () => true, () => false, () => BigInt(rnd(1000)) - 500n, () => C.I61_MIN,\n"
+      "  () => C.I61_MAX, () => rnd(1000) / 7, () => -0, () => strs[rnd(strs.length)],\n"
+      "  () => Uint8Array.from({ length: rnd(20) }, () => rnd(256))];\n"
+      "const gen = (d) => (d > 1 && rnd(3) > 0 ? Array.from({ length: rnd(5) }, () => gen(d - 1))\n"
+      "  : leaf[rnd(leaf.length)]());\n"
+      "const vals = [...leaf.map((f) => f()), [], [[]], ...Array.from({ length: 400 }, () => gen(8))];\n"
+      "const same = (a, b) => (Array.isArray(a) ? Array.isArray(b) && a !== b && Object.isFrozen(b)\n"
+      "  && a.length === b.length && a.every((x, i) => same(x, b[i]))\n"
+      "  : a instanceof Uint8Array ? b instanceof Uint8Array && b.constructor === Uint8Array && a.buffer !== b.buffer\n"
+      "    && a.join() === b.join() : Object.is(a, b));\n"
+      "const qe = (f) => { try { f(); return 'ok'; } catch (e) { return `${e.code}/${e.status}`; } };\n"
+      "const wire = (v) => C.admqEncode(C.OP.STATS, v), wlen = (v) => wire(v).byteLength - 20;\n"
+      "const badV = vals.findIndex((v) => !same(v, C.snapshotMv(v)) || !same(v, C.snapshotMv(v, wlen(v)))\n"
+      "  || qe(() => C.snapshotMv(v, wlen(v) - 1)) !== 'protocol-error/1'\n"
+      "  || Buffer.compare(wire(C.snapshotMv(v)), wire(v)) !== 0);\n"
+      "chk(badV < 0, `W13Q: snapshotMv is an owned frozen copy with an exact size limit (${badV})`);\n"
+      "const nb = C.snapshotMv(Buffer.from('ab')), gone = new Uint8Array(4);\n"
+      "structuredClone(gone.buffer, { transfer: [gone.buffer] });\n"
+      "let deep = 1n; for (let i = 0; i < 8; i++) deep = [deep];\n"
+      "const wErr = [[2n ** 60n], [NaN], [{}], [undefined], [, 1], ['\\udc00'], [gone], deep,\n"
+      "  new Array(65537).fill(null)];\n"
+      "const wWant = ['bad-argument/0', 'protocol-error/10', 'bad-argument/16', 'bad-argument/16', 'bad-argument/16',\n"
+      "  'protocol-error/11', 'bad-argument/0', 'protocol-error/13', 'protocol-error/12'].join();\n"
+      "const w1 = wErr.map((v) => qe(() => C.snapshotMv(v))).join(), w2 = wErr.map((v) => qe(() => wire(v))).join();\n"
+      "chk(nb.constructor === Uint8Array && nb.join() === '97,98' && w1 === wWant && w2 === wWant\n"
+      "  && wErr.every((v) => C.mvHeapCharge(v, 5000) === (v[0] === gone ? 168 : 5001))\n"
+      "  && qe(() => wire([1n, 'k'])) === 'ok',\n"
+      "  `W13Q: snapshotMv and admqEncode share one walker's rejects and mvHeapCharge matches (${w1} | ${w2})`);\n"
+      "let gR = 0; const once = Object.defineProperty([0], 0, { enumerable: true, get() { gR++; return [1n, 'k']; } });\n"
+      "const oS = C.snapshotMv(once); C.mvHeapCharge(once); wire(once);\n"
+      "const boom = Object.defineProperty([0], 0, { enumerable: true, get() { throw new Error('mine'); } });\n"
+      "const eMsg = [() => C.snapshotMv(boom), () => C.mvHeapCharge(boom), () => wire(boom)].map((f) => {\n"
+      "  try { f(); return ''; } catch (e) { return e.message; } });\n"
+      "chk(gR === 3 && oS[0][1] === 'k' && eMsg.join() === 'mine,mine,mine' && qe(() => wire([1n, 'k'])) === 'ok',\n"
+      "  `W13Q: one getter read per walk; getter errors pass through and later walks still work (${gR}; ${eMsg})`);\n"
+      (w13q-walk-edge-js)
+      (w13q-scalar-probe-js)))
+  ;; JS for Suite 37 part I (cont.): walker error order (an item's own error outranks missing room for its parents'
+  ;; siblings in snapshots), fractional or negative Proxy lengths, detached views and a re-entrant negative limit.
+  (def- w13q-walk-edge-js () -> str
+    (cat
+      "let tr = 0; const trap = Object.defineProperty([[NaN], 0], 1, { get() { tr++; return null; } });\n"
+      "const ord = [[[[NaN], null], 11], [trap, 11], [[[1n], null], 11], [[['\\udc00'], null], 16], [[[{}], null], 11],\n"
+      "  [[[null], null], 11], [[[null], null], 12]].map(([v, n]) => qe(() => C.snapshotMv(v, n)));\n"
+      "chk(ord.join() === 'protocol-error/10,protocol-error/10,protocol-error/1,protocol-error/11,bad-argument/16,'\n"
+      "  + 'protocol-error/1,ok' && tr === 0,\n"
+      "  `W13Q: snapshotMv keeps an item's own error over its parents' missing room (${ord}; ${tr})`);\n"
+      "const lenOf = (n) => new Proxy([1n, 2n], { get: (o, k) => (k === 'length' ? n : o[k]) });\n"
+      "const fr = [1.5, 0.5, -1, NaN, '2'].map((n) => [() => C.snapshotMv(lenOf(n)),\n"
+      "  () => C.snapshotMv([lenOf(n), 3n]), () => wire(lenOf(n)), () => C.snapshotArgs(lenOf(n))].map(qe).join());\n"
+      "chk(fr.every((x) => x === 'bad-argument/16,bad-argument/16,bad-argument/16,bad-arg/0')\n"
+      "  && [1.5, -1, NaN].every((n) => C.mvHeapCharge(lenOf(n), 5000) === 5001)\n"
+      "  && same([1n, 2n], C.snapshotMv(lenOf(2))) && qe(() => C.snapshotMv(lenOf(65536.5))) === 'protocol-error/12',\n"
+      "  `W13Q: non-integer Proxy list lengths fail closed (${fr[0]})`); const det = (n) => {\n"
+      "  const x = new Uint8Array(n); structuredClone(x.buffer, { transfer: [x.buffer] }); return x; };\n"
+      "const dt = [0, 8].flatMap((n) => [() => C.toOwnedBytes(det(n)), () => C.snapshotMv([det(n)]),\n"
+      "  () => wire(det(n)), () => C.snapshotArgs(det(n))].map(qe));\n"
+      "let inner = ''; const re = Object.defineProperty([0], 0, { enumerable: true, get() {\n"
+      "  inner = [-5, 0, 1].map((n) => qe(() => C.snapshotMv(null, n))).join(); return 7n; } });\n"
+      "const reOk = same([7n], C.snapshotMv(re));\n"
+      "chk(dt.every((x) => x === 'bad-argument/0') && reOk && inner === 'protocol-error/1,protocol-error/1,ok',\n"
+      "  `W13Q: detached views are bad-argument; re-entrant limits below 1 fail closed (${dt}; ${inner})`);\n"))
+  ;; JS for Suite 37 part I (cont.): no wire buffer for strings even inside lists, detached and proxied views fail
+  ;; closed everywhere, and AlienDBMobile accessors keep their class getter descriptors.
+  (def- w13q-scalar-probe-js () -> str
+    (cat
+      "const big = 'a'.repeat(12 << 20), ab0 = process.memoryUsage().arrayBuffers;\n"
+      "const same12 = C.snapshotMv(big) === big && C.snapshotArgs(big) === big;\n"
+      "const ab1 = process.memoryUsage().arrayBuffers; const nested = C.snapshotMv([big]);\n"
+      "const ab2 = process.memoryUsage().arrayBuffers;\n"
+      "chk(same12 && ab1 <= ab0 && ab2 <= ab1 && Object.isFrozen(nested) && nested[0] === big,\n"
+      "  `W13Q: 12 MiB string snapshots need no ArrayBuffer (scalar ${ab1 - ab0}, in list ${ab2 - ab1})`);\n"
+      "const lim = [[big, big.length + 5], [big, big.length + 4], ['\\ud800', 99], [2n ** 60n, 99], [NaN, 99],\n"
+      "  [1n, 9], [1n, 8], [1.5, 8], [null, 1], [true, 0], ['', 5], ['', 4], [undefined, 99]]\n"
+      "  .map(([v, n]) => qe(() => C.snapshotMv(v, n))).join();\n"
+      "chk(lim === ['ok', 'protocol-error/1', 'protocol-error/11', 'bad-argument/0',\n"
+      "  'protocol-error/10', 'ok', 'protocol-error/1', 'protocol-error/1', 'ok', 'protocol-error/1', 'ok',\n"
+      "  'protocol-error/1', 'bad-argument/16'].join()\n"
+      "  && [-0, C.I61_MIN, false].every((v) => Object.is(C.snapshotMv(v), v))\n"
+      "  && qe(() => C.snapshotArgs(NaN)) === 'protocol-error/10',\n"
+      "  `W13Q: scalar snapshot limits and error codes hold (${lim})`);\n"
+      "const dv = new DataView(new ArrayBuffer(8)); structuredClone(dv.buffer, { transfer: [dv.buffer] });\n"
+      "const px = new Proxy(new Uint8Array(4), { get: (o, k) => Reflect.get(o, k) });\n"
+      "const rej = [() => C.toOwnedBytes(dv), () => C.snapshotMv(px), () => C.snapshotMv([px]),\n"
+      "  () => C.snapshotArgs(px), () => C.toOwnedBytes(px), () => wire(px)].map(qe);\n"
+      "chk(rej.every((x) => x === 'bad-argument/0'), `W13Q: detached DataView and Proxy byte arrays (${rej})`);\n"
+      "const desc = ['closed', 'dbId'].map((k) => Object.getOwnPropertyDescriptor(AlienDBMobile.prototype, k));\n"
+      "chk(desc.every((d) => d.configurable && !d.enumerable && typeof d.get === 'function' && d.set === undefined),\n"
+      "  'W13Q: AlienDBMobile closed and dbId stay configurable accessors');\n")))

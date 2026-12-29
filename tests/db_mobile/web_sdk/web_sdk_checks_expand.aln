@@ -1,0 +1,153 @@
+;;; Plan shorthand for the browser host and its expansion into plain host operations.
+(module web_sdk_checks_expand
+  (import str :as s)
+  (export expand-plan)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Plan Shorthand for the Browser Host
+  ;; ---------------------------------------------------------------------------
+  ;; The plan modules write the host operations in web_sdk_shim.mjs in a shorter
+  ;; form that reads like the JavaScript it drives. `expand-plan` rewrites that
+  ;; form into the plain operations the host already accepts, so the JSON on
+  ;; the wire does not change at all:
+  ;;
+  ;; - `(path "db.rows.0")` is a chain of field reads starting at a binding,
+  ;;   where a numeric segment reads an index. `(ref "db")` stays as it is for
+  ;;   a bare binding, and `(field expr key)` stays for a computed receiver.
+  ;; - `(send "db.write" args)` calls the function at a path, which keeps the
+  ;;   receiver the host binds as `this`. `(invoke expr key args)` does the
+  ;;   same for a computed receiver, and `(call expr args)` stays for any
+  ;;   other callee, including the callbacks the plans build inline.
+  ;; - `(new "Uint8Array" args)` constructs the class at a path.
+  ;; - An object holds `("key" value)` pairs. A bare `"key"` in an object is
+  ;;   the shorthand property of that name, as in JavaScript, while `spread`
+  ;;   and `getter` keep their plain forms.
+  ;; - `(big 1)` is the BigInt 1. A value that does not fit an Alien integer
+  ;;   keeps its string.
+  ;;
+  ;; Every other operation passes through with its operands expanded, which
+  ;; also covers the plain operations the shared builders in
+  ;; web_sdk_plan_helpers splice into a plan. An unknown operation, a path
+  ;; that is not bindings and indices without leading zeros, a malformed
+  ;; object member, or a shorthand or member with the wrong number of
+  ;; operands is an error here rather than a plan the host would reject
+  ;; later, since silently dropping an operand would test something else.
+  ;; `check-expand-plan` below pins each rule and each shorthand, and the
+  ;; suite runs it before it builds any plan.
+  ;;
+  ;; The expander only builds syntax, so the host still evaluates every
+  ;; operand exactly where the plan wrote it, and two probes never come to
+  ;; share a mutable array, buffer or salt through it.
+
+  ;; True when byte b can start a JavaScript identifier in a plan path.
+  (def- ident-start-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 36)))
+
+  ;; True when every byte of s from i on can continue an identifier.
+  (def- ident-tail-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+      (and (let ((b (byte s i))) (or (ident-start-p b) (and (fx>= b 48) (fx<= b 57)))) (ident-tail-p s (fx+ i 1)))))
+
+  ;; True when s is a non-empty JavaScript identifier.
+  (def- ident-p ((s str)) -> bool (and (fx> (len s) 0) (ident-start-p (byte s 0)) (ident-tail-p s 1)))
+
+  ;; Read a numeric path segment, or -1 when it is not an index or pads one with leading zeros.
+  (def- index-of ((s str) (i i64) (acc i64)) -> i64
+    (cond ((or (fx= (len s) 0) (fx> (len s) 9) (and (fx> (len s) 1) (fx= (byte s 0) 48))) -1) ((fx>= i (len s)) acc)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (index-of s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+      (t -1)))
+
+  ;; Fold the remaining path segments onto the reads built so far.
+  (def- path-tail ((segs (list str)) (acc any) (whole str)) -> any
+    (if (null segs) acc (let*
+        ((seg (car segs)) (idx (index-of seg 0 0)))
+        (cond ((ident-p seg) (path-tail (cdr segs) (list 'field acc seg) whole))
+          ((fx>= idx 0) (path-tail (cdr segs) (list 'field acc idx) whole))
+          (t (error (cat "plan path is not bindings and indices (no leading zeros): " whole)))))))
+
+  ;; Expand a dotted path into the field chain the host evaluates.
+  (def- plan-path ((s any)) -> any
+    (let ((segs (if (stringp s) (s/split-char s ".") nil)))
+      (if (and (pairp segs) (ident-p (car segs))) (path-tail (cdr segs) (list 'ref (car segs)) s)
+        (error (cat "plan path must start at a binding: " (str s))))))
+
+  ;; True when op is an operation the browser host or its binding patterns accept.
+  (def- host-op-p ((op any)) -> bool
+    (let
+      ((ops '(add and array async-callback attempt await band bind branch break bytes call callback choose coalesce
+           count default different each each-async entry false field fields ge getter gt increment instance
+           interpolate items kind le lt maybe-field mod mul neg not null optional or pattern post-increment pow ref
+           rest return same set shl spread sub text throw true undefined ushr xor))) (op-in op ops)))
+
+  ;; True when op appears in the operation list ops.
+  (def- op-in ((op any) (ops (list any))) -> bool (and (pairp ops) (or (eq op (car ops)) (op-in op (cdr ops)))))
+
+  ;; Expand each plan form in xs, keeping the order the host evaluates them in.
+  (def- expand-each ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) (reverse acc) (expand-each (cdr xs) (cons (expand-form (car xs)) acc))))
+
+  ;; Count the operands in a proper list, or -1 when a spliced fragment left it improper.
+  (def- operand-count ((xs any)) -> i64
+    (cond ((null xs) 0)
+      ((pairp xs) (let ((n (operand-count (cdr xs)))) (if (fx< n 0) -1 (fx+ n 1))))
+      (t -1)))
+
+  ;; Reject a form that does not hold exactly n operands, naming what it should hold.
+  (def- exact-operands ((x any) (n i64) (what str)) -> bool
+    (if (fx= (operand-count (cdr x)) n) t (error (cat what ": " (str x)))))
+
+  ;; Reject a form missing one of the n operands it needs before its arguments.
+  (def- at-least-operands ((x any) (n i64) (what str)) -> bool
+    (if (fx>= (operand-count (cdr x)) n) t (error (cat what ": " (str x)))))
+
+  ;; Expand one object member: a pair, a shorthand name, or a plain spread, getter or entry.
+  (def- expand-member ((x any)) -> any
+    (cond ((stringp x) (list 'entry x (list 'ref x)))
+      ((and (pairp x) (stringp (car x)) (pairp (cdr x)) (null (cdr (cdr x))))
+        (list 'entry (car x) (expand-form (car (cdr x)))))
+      ((and (pairp x) (or (eq (car x) 'spread) (eq (car x) 'getter) (eq (car x) 'entry))) (expand-form x))
+      (t (error (cat "malformed plan object member: " (str x))))))
+
+  ;; Expand the members of a plan object, keeping the order the host defines them in.
+  (def- expand-members ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) (reverse acc) (expand-members (cdr xs) (cons (expand-member (car xs)) acc))))
+
+  ;; Expand one plan form into the plain host operations, failing closed on an unknown shape.
+  ;; The count checks come before any operand is read, so an extra operand is never dropped and a
+  ;; missing one never reads as nil. Spread needs its check here as well as in an object, because
+  ;; the host also accepts it among call arguments and array items.
+  (def- expand-form ((x any)) -> any
+    (if (not (pairp x)) x (let ((op (car x)))
+        (cond ((eq op 'path)
+                (progn (exact-operands x 1 "plan path takes one string") (plan-path (car (cdr x)))))
+          ((eq op 'send)
+            (progn (at-least-operands x 1 "plan send needs a path before its arguments")
+              (cons 'call (cons (plan-path (car (cdr x))) (expand-each (cdr (cdr x)) nil)))))
+          ((eq op 'invoke)
+            (progn (at-least-operands x 2 "plan invoke needs a receiver and a key before its arguments")
+              (cons 'call (cons (list 'field (expand-form (car (cdr x))) (expand-form (car (cdr (cdr x)))))
+                            (expand-each (cdr (cdr (cdr x))) nil)))))
+          ((eq op 'new)
+            (progn (at-least-operands x 1 "plan new needs a class before its arguments")
+              (cons 'new (cons
+                  (if (stringp (car (cdr x))) (plan-path (car (cdr x))) (expand-form (car (cdr x))))
+                  (expand-each (cdr (cdr x)) nil)))))
+          ((eq op 'object)
+            (progn (at-least-operands x 0 "plan object takes a proper list of members")
+              (cons 'object (expand-members (cdr x) nil))))
+          ((or (eq op 'entry) (eq op 'getter))
+            (progn (exact-operands x 2 (cat "plan " (str op) " takes a key and a value"))
+              (cons op (expand-each (cdr x) nil))))
+          ((eq op 'spread)
+            (progn (exact-operands x 1 "plan spread takes one operand") (cons op (expand-each (cdr x) nil))))
+          ((eq op 'big)
+            (progn (exact-operands x 1 "plan BigInt takes one operand")
+              (let ((v (car (cdr x))))
+                (cond ((fixnump v) (list 'big (str v))) ((stringp v) x)
+                  (t (error (cat "plan BigInt must be an integer or a string: " (str v))))))))
+          ((symbolp op)
+            (if (host-op-p op) (cons op (expand-each (cdr x) nil)) (error (cat "unknown plan operation: " (str op)))))
+          (t (expand-each x nil))))))
+
+  ;; Expand a plan part, which is a list of statements in the shorthand above.
+  (def expand-plan ((xs (list any))) -> (list any) (expand-each xs nil)))

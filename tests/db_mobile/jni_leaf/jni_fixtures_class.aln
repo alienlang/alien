@@ -1,0 +1,40 @@
+;;; Writer of the Java class file that declares the native methods.
+(module jni_leaf.jni_fixtures_class
+  (export jni-class-file)
+
+  ;; Big-endian 16-bit words of a class file.
+  (def- words ((ns (list i64))) -> str
+    (if (null ns) "" (cat (bytes-byte (fxshr (car ns) 8)) (bytes-byte (fxand (car ns) 255)) (words (cdr ns)))))
+
+  ;; One CONSTANT_Utf8 entry.
+  (def- utf8 ((text str)) -> str (cat (bytes-byte 1) (words (list (len text))) text))
+
+  ;; One constant that refers to other entries.
+  (def- ref ((tag i64) (entries (list i64))) -> str (cat (bytes-byte tag) (words entries)))
+
+  ;; The name and descriptor constants of each method.
+  (def- method-constants ((ms (list (pair str str)))) -> str
+    (if (null ms) "" (cat (utf8 (car (car ms))) (utf8 (cdr (car ms))) (method-constants (cdr ms)))))
+
+  ;; A public static native method_info for each method, whose constants start at entry i.
+  (def- native-methods ((n i64) (i i64)) -> str
+    (if (fx= n 0) "" (cat (words (list 265 i (fx+ i 1) 0)) (native-methods (fx- n 1) (fx+ i 2)))))
+
+  ;; Class file (Java 8) of com.alien.dbmobile.AlienDBNative with these native methods. Like the Kotlin object, its
+  ;; static initializer calls System.loadLibrary("aliendb_mobile").
+  (def jni-class-file ((methods (list (pair str str)))) -> str
+    (let ((n (len methods)))
+      (cat (words (list 51966 47806 0 52 (fx+ 16 (fx* 2 n))))
+           (utf8 "com/alien/dbmobile/AlienDBNative") (ref 7 (list 1))   ;; 1 2: this class
+           (utf8 "java/lang/Object") (ref 7 (list 3))                   ;; 3 4: its superclass
+           (utf8 "Code") (utf8 "<clinit>") (utf8 "()V")                 ;; 5 6 7
+           (utf8 "java/lang/System") (ref 7 (list 8))                   ;; 8 9
+           (utf8 "loadLibrary") (utf8 "(Ljava/lang/String;)V")          ;; 10 11
+           (ref 12 (list 10 11)) (ref 10 (list 9 12))                   ;; 12 13: System.loadLibrary
+           (utf8 "aliendb_mobile") (ref 8 (list 14))                    ;; 14 15
+           (method-constants methods)
+           (words (list 49 2 4 0 0 (fx+ n 1)))
+           ;; <clinit>: a Code attribute of 18 bytes with ldc #15, invokestatic #13, return.
+           (words (list 8 6 7 1 5 0 18 1 0 0 6 4623 47104 3505 0 0))
+           (native-methods n 16)
+           (words (list 0))))))
