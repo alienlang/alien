@@ -17,7 +17,7 @@
         (match (nb/read-object "adm_store_posix" tgt (or (sh/read-file-or obj "") ""))
           ((r/Err x) (verdict nil x))
           ((r/Ok o)
-           (let ((want (append (names-in e tgt (env-hooks-h e)) (names-in e tgt (env-store-h e)))))
+           (let ((want (append (apple-hooks-in e tgt (env-leaf-h e)) (names-in e tgt (env-store-h e)))))
              (fx+ (clean (missing want (nb/functions (list o)) nil) (cat "the storage adapter defines all " (str (len want)) " functions of its headers"))
                   (if (env-has-core e) (fx+ (link-one e cc obj "core" nil) (link-one e cc obj "full" t)) 0))))))))
 

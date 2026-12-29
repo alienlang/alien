@@ -139,22 +139,93 @@
                (fx= (a64-reg-hits b to (fx+ to ts) 18 0) 0)
                (fx= (a64-reg-hits b to (fx+ to ts) 28 0) 0))))))
 
+  ;; The -include flag pairs for hdrs, in order.
+  (def- include-args ((hdrs (list str))) -> (list str)
+    (if (null hdrs) nil (append (list "-include" (car hdrs)) (include-args (cdr hdrs)))))
+
+  ;; Strict C11 -fsyntax-only argv compiling caller TU src with all four headers that
+  ;; alien-s-modules emits (adm_core_leaf_s.h, adm_store_leaf_s.h, adm_store_posix_leaf_s.h
+  ;; and adm_core_s.h) pre-included, so every caller-local leaf declaration in either caller
+  ;; has a prior emitted declaration in the same TU and drift fails. The codec isn't one of
+  ;; the four: its emitted i64 view conflicts with the narrowed public wrappers in
+  ;; adm_types.h, so check-codec-cpu pins the one codec declaration in adm_leaf_s.h instead.
+  ;; -D_GNU_SOURCE mirrors the TU's own top-of-file define, which -include order would
+  ;; otherwise precede.
+  (def- caller-tu-argv ((cc str) (core-dir str) (hdrs (list str)) (src str)) -> (list str)
+    (append (c11-cmd cc core-dir (list "-fsyntax-only") (list "-DADM_NO_NATIVE_ENGINE" "-D_GNU_SOURCE"))
+            (append (include-args hdrs) (list "-include" "adm_leaf_s.h" "-include" "adm_store.h" src))))
+
+  ;; 0 iff the emitted codec header and the private adm_leaf_s.h both carry the exact
+  ;; adm_codec_s_cpu declaration line. A commented or drifted copy doesn't count.
+  (def- check-codec-cpu ((core-dir str) (codec-hdr str)) -> i64 (!io !fs-ro)
+    (let ((decl "int64_t adm_codec_s_cpu(int64_t hw);"))
+      (if (and (not (null (member decl (s/split-lines (read-file codec-hdr)))))
+               (not (null (member decl (s/split-lines (read-file (sh/path-join core-dir "adm_leaf_s.h")))))))
+        (progn (print "[PASS] adm_codec_s_cpu declaration matches --emit-header") 0)
+        (progn (print-err "[FAIL] adm_codec_s_cpu declaration drifted from --emit-header") 1))))
+
+  ;; Compile one caller TU against the pre-included headers; 0 iff cc accepts it unchanged.
+  (def- check-caller-tu ((cc str) (core-dir str) (hdrs (list str)) (src str)) -> i64 (!io !fs-ro !exec)
+    (let ((rc (sh/exec-cmd (caller-tu-argv cc core-dir hdrs src) "")))
+      (if (fx= (at rc 0) 0)
+        (progn (print (cat "[PASS] caller-TU header compatibility: " (sh/basename src))) 0)
+        (progn (print-err (cat "[FAIL] caller-TU header compatibility " src ": " (at rc 2))) 1))))
+
+  ;; Assert cc rejects scratch copy dst of src with old replaced by new; 0 iff rejected.
+  ;; Fails closed when old is absent, so a stale pattern cannot pass silently.
+  (def- expect-caller-tu-reject ((cc str) (core-dir str) (hdrs (list str)) (src str) (dst str)
+                                 (old str) (new str) (label str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((text (read-file src)))
+      (if (not (s/contains text old))
+        (progn (print-err (cat "[FAIL] caller-TU mutation " label ": pattern not found in " src)) 1)
+        (progn (write-file dst (s/replace-all text old new))
+          (let ((rc (sh/exec-cmd (caller-tu-argv cc core-dir hdrs dst) "")))
+            (if (fx= (at rc 0) 0)
+              (progn (print-err (cat "[FAIL] caller-TU mutation " label ": cc accepted drifted " dst)) 1)
+              (progn (print (cat "[PASS] caller-TU mutation " label " rejected")) 0)))))))
+
   ;; Check that the emitted headers and adm_leaf_s.h declare the same functions, then run the unit and edge cases of
   ;; c_core_wb/wb_leaf_unit_suite.aln on adm_{core,store}_leaf_s.o.
-  (def run-leaf-s-unit-check ((root str) (wd str) (cc str) (hdr str) (shdr str)) -> i64 (!io !fs-ro !exec)
+  (def run-leaf-s-unit-check ((root str) (wd str) (cc str) (hdrs (list str)) (codec-hdr str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+           (core-c (sh/path-join core-dir "adm_core.c"))
+           (posix-c (sh/path-join core-dir "adm_store_posix.c"))
            (drv-exe (sh/path-join wd "leaf_s_unit_drv"))
            (drv (wb/driver-objs root wd (native/host-alien-target) "wb_leaf_unit_suite"))
-           (inputs (append drv (cons (sh/path-join core-dir "adm_store_posix.c") (host-objs wd)))))
+           (inputs (append drv (cons posix-c (host-objs wd)))))
       (if (null drv)
         1
         (try-cmd (sh/exec-cmd (append (c11-cmd cc core-dir (list "-fsyntax-only") nil)
-                                      (list "-include" hdr "-include" shdr "-include" "adm_leaf_s.h" "-include" "adm_store.h"
-                                            "-x" "c" "/dev/null")) "")
+                                      (append (include-args hdrs)
+                                              (list "-include" "adm_leaf_s.h" "-include" "adm_store.h" "-x" "c" "/dev/null"))) "")
                  "adm_leaf_s.h against --emit-header" 1
-          (c11-link-run (append (c11-cmd cc core-dir (list "-O2") nil) (append inputs (list "-lpthread" "-lm" "-o" drv-exe)))
-                        nil (list drv-exe wd) "adm_leaf_s unit build" "adm_leaf_s unit run"
-                        "[PASS] adm_{core,store}_leaf_s unit" "")))))
+          (run-steps
+            (check-caller-tu cc core-dir hdrs core-c)
+            (check-caller-tu cc core-dir hdrs posix-c)
+            (check-codec-cpu core-dir codec-hdr)
+            (expect-caller-tu-reject cc core-dir hdrs core-c (sh/path-join wd "adm_core_mut_narrow.c")
+              "int64_t adm_s_next_pow2_cap(int64_t cur_cap, int64_t need, int64_t init_cap, int64_t max_cap);"
+              "int32_t adm_s_next_pow2_cap(int64_t cur_cap, int64_t need, int64_t init_cap, int64_t max_cap);"
+              "narrowed adm_s_next_pow2_cap return")
+            (expect-caller-tu-reject cc core-dir hdrs posix-c (sh/path-join wd "adm_store_posix_mut_omit.c")
+              "int64_t adm_s_fmt_log_name(int64_t seq, uint8_t *dst_base, int64_t dst_len);"
+              "int64_t adm_s_fmt_log_name(int64_t seq, uint8_t *dst_base);"
+              "omitted adm_s_fmt_log_name parameter")
+            (expect-caller-tu-reject cc core-dir hdrs core-c (sh/path-join wd "adm_core_mut_core_s.c")
+              "int64_t adm_s_vec_export_next(int64_t attempt, int64_t cls, int64_t need, int64_t held, int64_t *extra);"
+              "int32_t adm_s_vec_export_next(int64_t attempt, int64_t cls, int64_t need, int64_t held, int64_t *extra);"
+              "narrowed adm_s_vec_export_next return (adm_core_s.h)")
+            (expect-caller-tu-reject cc core-dir hdrs posix-c (sh/path-join wd "adm_store_posix_mut_store_leaf.c")
+              "int64_t adm_s_store_policy(int64_t mode, const int64_t *vals, int64_t *out);"
+              "int32_t adm_s_store_policy(int64_t mode, const int64_t *vals, int64_t *out);"
+              "narrowed adm_s_store_policy return (adm_store_leaf_s.h)")
+            (expect-caller-tu-reject cc core-dir hdrs posix-c (sh/path-join wd "adm_store_posix_mut_swap.c")
+              "int64_t adm_s_adme_log_hdr_valid(const uint8_t *hdr_base, int64_t hdr_len, int64_t calc_crc);"
+              "int64_t adm_s_adme_log_hdr_valid(int64_t hdr_base, const uint8_t *hdr_len, int64_t calc_crc);"
+              "swapped adm_s_adme_log_hdr_valid parameters")
+            (c11-link-run (append (c11-cmd cc core-dir (list "-O2") nil) (append inputs (list "-lpthread" "-lm" "-o" drv-exe)))
+                          nil (list drv-exe wd) "adm_leaf_s unit build" "adm_leaf_s unit run"
+                          "[PASS] adm_{core,store}_leaf_s unit" ""))))))
 
   ;; Build a Linux shared .so linking adm_{store_posix,core}.c + adm_{core,store,store_posix}_leaf_s.o; verify 0 JUMP_SLOT
   ;; and 0 .dynsym adm_s_* / adm_sp_s_* exports.

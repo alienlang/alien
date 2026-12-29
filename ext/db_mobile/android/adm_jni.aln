@@ -89,7 +89,7 @@
   (extern-c adm-db-mapped "adm_db_mapped_segment_count" ((db c-ptr)) -> u32)
   (extern-c adm-db-set-seg-format "adm_db_set_seg_format" ((db c-ptr) (fmt i32)) -> i32)
 
-  ;; AdmStatus values and slot operations (adm_jni_leaf_s.h).
+  ;; AdmStatus values and slot operations (core/adm_leaf_s.h).
   (def- BAD-ARG () -> i64 -1)
   (def- CAPACITY () -> i64 -11)
   (def- IO-ERR () -> i64 -16)

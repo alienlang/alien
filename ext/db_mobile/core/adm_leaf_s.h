@@ -1,14 +1,11 @@
-/*
- * Private internal prototypes for Typed Alien-S zero-GC native leaves
- * (`lib/db_mobile/adm_{core,store}_leaf_s.aln` and `ext/db_mobile/core/adm_{store_posix_leaf,core}_s.aln`,
- * compiled via `--alien-s --hidden --out-obj`).
- * NOT exposed in public iOS/SwiftPM module headers (`adm_types.h`/`adm_store.h`/`adm_core.h`).
- * Checked 1:1 against `--emit-header` under strict C11 in `tests/db_mobile/c_core_suite.aln`.
- */
+/* Private prototypes: Typed Alien-S leaves, the JNI view, and the Apple hooks. adm_sp_s_* stay
+ * verbatim (--emit-header pin); core adm_s_* leaves are forward-declared in their callers.
+ * Not staged with the public XCFramework headers, so nothing here is public SDK surface. */
 #ifndef ADM_LEAF_S_H
 #define ADM_LEAF_S_H
 
 #include <stdint.h>
+#include "adm_core.h"
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "adm_leaf_s requires a little-endian target"
@@ -21,86 +18,7 @@
 extern "C" {
 #endif
 
-int64_t adm_s_copy_cstr(uint8_t *dst_base, int64_t dst_len, int64_t off, int64_t max_ch, const uint8_t *src_base, int64_t src_len);
-int64_t adm_s_check_io_span(int64_t off, int64_t n);
-int64_t adm_s_admq_write_hdr(uint8_t *dst_base, int64_t dst_len, int64_t total, int64_t op);
-int64_t adm_s_rd_span_into(const uint8_t *buf_base, int64_t buf_len, int64_t pos, int64_t tag, int64_t *out, int64_t idx);
-int64_t adm_s_rd_list_cnt(const uint8_t *buf_base, int64_t buf_len, int64_t pos);
-int64_t adm_s_mv_skip_one(const uint8_t *buf_base, int64_t buf_len, int64_t pos);
-int64_t adm_s_parse_create_resp(const uint8_t *body_base, int64_t body_len, int64_t *out);
-int64_t adm_s_open_select_plan(const uint8_t *body, int64_t blen, int64_t gen, int64_t *out);
-int64_t adm_s_open_bind_reply(int64_t direct, int64_t st, int64_t rc);
-int64_t adm_s_parse_open_end_resp(const uint8_t *body_base, int64_t body_len, int64_t *out);
-int64_t adm_s_parse_rotate_resp(const uint8_t *body_base, int64_t body_len, int64_t *out);
-int64_t adm_s_parse_write_resp(const uint8_t *body_base, int64_t body_len, int64_t *out);
-int64_t adm_s_parse_ckpt_resp(const uint8_t *body_base, int64_t body_len, int64_t *out);
-int64_t adm_s_parse_sync_resp(const uint8_t *body_base, int64_t body_len, int64_t mode, int64_t *out);
-int64_t adm_s_parse_vec_receipt(const uint8_t *body_base, int64_t body_len, int64_t mode, int64_t *out);
-int64_t adm_s_suspect_log_hdr_ok(const uint8_t *buf_base, int64_t buf_len, int64_t calc_hdr_crc);
-int64_t adm_s_suspect_log_next_cand(const uint8_t *buf_base, int64_t buf_len, int64_t start_off, int64_t *out);
-int64_t adm_s_extract_admn_log_seqs(const uint8_t *mb_base, int64_t mb_len, uint64_t *out_seqs);
-int64_t adm_s_validate_adms_hdr(const uint8_t *hdr_base, int64_t hdr_len, int64_t exp_kind, int64_t exp_fmt, int64_t exp_len, uint64_t *out_pay);
-int64_t adm_s_validate_adms_v2_footer(const uint8_t *footer_base, int64_t footer_len, int64_t nb);
-int64_t adm_s_adme_log_hdr_valid(const uint8_t *hdr_base, int64_t hdr_len, int64_t calc_crc);
-int64_t adm_s_admn_fast_pair_decide(const uint8_t *g_hdr_base, int64_t g_hdr_len, const uint8_t *o_hdr_base, int64_t o_hdr_len, int64_t has_other);
-int64_t adm_s_adrs_prefetch_targets(const uint8_t *hbuf_base, int64_t hbuf_len, int64_t file_sz, uint64_t *out_blocks);
-int64_t adm_s_cstr64_ht_reindex(const uint8_t *items_base, int64_t items_len, int64_t cnt, int64_t stride, uint32_t *ht, int64_t ht_cap);
-int64_t adm_s_cstr64_ht_probe(const uint8_t *items_base, int64_t items_len, const uint32_t *ht, const uint8_t *name_base, int64_t name_len, int64_t cfg);
-int64_t adm_s_quar_mark(uint8_t *tab_base, int64_t tab_len, const uint8_t *enc_name_base, int64_t enc_name_len, const uint8_t *ed_id_base, int64_t ed_id_len);
-int64_t adm_s_quar_has(const uint8_t *tab_base, int64_t tab_len, const uint8_t *enc_name_base, int64_t enc_name_len, const uint8_t *ed_id_base, int64_t ed_id_len);
-int64_t adm_s_inproc_lock_op(uint8_t *locks_base, int64_t locks_len, const uint8_t *enc_name_base, int64_t enc_name_len, int64_t mode);
-int64_t adm_s_early_flush_op(uint8_t *tab_base, int64_t tab_len, const uint8_t *fname_base, int64_t fname_len, int64_t new_seq, int64_t mode);
-int64_t adm_s_log_ledger_op(uint8_t *logs_base, int64_t logs_len, int64_t log_seq, int64_t active_seq, int64_t init_off, int64_t mode);
-int64_t adm_s_vec_heap_op(uint8_t *entries_base, int64_t entries_len, int64_t cnt, int64_t sid, int64_t mode, uint64_t *out_old);
-int64_t adm_s_mapped_find_name(const uint8_t *segs_base, int64_t segs_len, int64_t cnt, const uint8_t *name_base, int64_t name_len);
-int64_t adm_s_mapped_find_sid(const uint8_t *segs_base, int64_t segs_len, int64_t cnt, int64_t sid, int64_t any_vec);
-int64_t adm_s_vec_bind_check(const int64_t *expected, const uint8_t *name_base, int64_t name_len,
-                             int64_t tok, int64_t owner, const uint8_t *meta, int64_t mlen);
-int64_t adm_s_vec_cstr_len(uint8_t *dst_base, int64_t dst_len, const uint8_t *imp);
-int64_t adm_s_admq_enc_small(uint8_t *dst_base, int64_t dst_len, int64_t op, int64_t kind, int64_t a0, int64_t a1);
-int64_t adm_s_admq_enc_op(uint8_t *dst_base, int64_t dst_len, int64_t op_mode, const int64_t *vals, const uint8_t *s_base, int64_t s_len);
-int64_t adm_s_frame_single_slot_select(uint8_t *slot_alloc_base, int64_t slot_alloc_len, int64_t slot_idx);
-int64_t adm_s_mv_copy_cstr_list(const uint8_t *body_base, int64_t body_len, int64_t pos, int64_t cnt, uint8_t *dst_base, int64_t dst_len);
-int64_t adm_s_parse_inspect_hdr(const uint8_t *body_base, int64_t body_len, int64_t skip_obs, int64_t *out);
-int64_t adm_s_parse_ckpt_chunk_resp(const uint8_t *body_base, int64_t body_len, int64_t exp_tot, int64_t off, int64_t max_tot, int64_t *out);
-int64_t adm_s_parse_open_select_logs(const uint8_t *body_base, int64_t body_len, int64_t pos, int64_t *out);
-int64_t adm_s_parse_pub_or_load(const uint8_t *body_base, int64_t body_len, int64_t mode, int64_t *out);
-int64_t adm_s_bytes_any_nonzero(const uint8_t *buf_base, int64_t buf_len);
-int64_t adm_s_seal_parse_open_man(const uint8_t *mout_base, int64_t mout_len, uint8_t *logs_base, int64_t logs_len, int64_t *out_meta);
-int64_t adm_s_seal_pack_unseal_log_req(const uint8_t *logs_base, int64_t logs_len, int64_t log_cnt, const int64_t *vals, uint8_t *lreq_base, int64_t lreq_len);
-int64_t adm_s_seal_build_man_salts(const uint8_t *logs_base, int64_t logs_len, const uint64_t *seqs, const int64_t *meta, uint8_t *out_pairs_base, int64_t out_pairs_len);
-int64_t adm_s_seal_commit_man_salts(uint8_t *logs_base, int64_t logs_len, const uint8_t *pairs_base, int64_t pairs_len, int64_t new_seq, int64_t new_first_lsn);
-int64_t adm_s_seal_pack_seg_hdr(uint8_t *req_base, int64_t req_len, const uint8_t *salt_base, int64_t salt_len, const uint8_t *fname_base, int64_t fname_len);
-int64_t adm_s_seal_pack_frame_req(const uint8_t *frame_base, int64_t frame_len, const int64_t *meta, uint8_t *req_base, int64_t req_len);
-int64_t adm_s_next_pow2_cap(int64_t cur_cap, int64_t need, int64_t init_cap, int64_t max_cap);
-int64_t adm_s_admit_check(int64_t cur_s, int64_t add_s, int64_t max_s, int64_t cur_b, int64_t add_b, int64_t budget);
-int64_t adm_s_revoke_plan(int64_t rpc, int64_t rc, int64_t strict);
-int64_t adm_s_next_staged(const uint8_t *segs_base, int64_t segs_len, int64_t start);
-int64_t adm_s_vec_parse_commit(const uint8_t *segs_base, int64_t segs_len, int64_t sid,
-                               const uint8_t *body, int64_t blen, int64_t mode, int64_t *out);
-int64_t adm_s_vec_export_cap(const uint8_t *segs_base, int64_t segs_len,
-                              const uint8_t *heap_base, int64_t heap_len, int64_t sid);
-int64_t adm_s_open_can_defer(int64_t flags, const int64_t *vals);
-int64_t adm_s_vec_heap_budget_check(int64_t fsz, int64_t max_b, int64_t res_b, int64_t ret_b, int64_t *out);
-int64_t adm_s_pk_args_ok(int64_t tid, int64_t lo, int64_t hi, int64_t lim, int64_t is_range);
-int64_t adm_s_lru_cache_op(const uint8_t *cache_base, int64_t cache_len, const uint8_t *fname_base, int64_t fname_len, int64_t mode, int64_t *out);
-int64_t adm_s_fmt_log_name(int64_t seq, uint8_t *dst_base, int64_t dst_len);
-int64_t adm_s_log_name_eq(const uint8_t *fname_base, int64_t fname_len, int64_t seq);
-int64_t adm_s_hex16_encode(const uint8_t *rnd8_base, int64_t rnd8_len, uint8_t *out_base, int64_t out_len, int64_t with_prefix);
-int64_t adm_s_path_norm_and_contain(uint8_t *root_base, int64_t root_len, int64_t rlen, uint8_t *cont_base, int64_t cont_len, int64_t clen);
-int64_t adm_s_path_next_comp(const uint8_t *rel_base, int64_t rel_len, int64_t pos, int64_t *out);
-int64_t adm_s_path_split_parent(const uint8_t *path_base, int64_t path_len, int64_t leaf_cap, int64_t *out);
-int64_t adm_s_getdents64_next(const uint8_t *dbuf_base, int64_t dbuf_len, int64_t pos, int64_t *out);
-int64_t adm_s_ed_scan_classify_name(const uint8_t *dn_base, int64_t dn_len);
-int64_t adm_s_seg_prefetch_spans(int64_t ssz, int64_t *out);
-int64_t adm_s_statvfs_avail_bytes(int64_t bavail, int64_t frsize);
-int64_t adm_s_admq_blob_frame(uint8_t *dst_base, int64_t dst_len, int64_t mode, int64_t *vals, const uint8_t *s_base, int64_t s_len);
-int64_t adm_s_admq_enc_inspect_dir(uint8_t *dst_base, int64_t dst_len, const uint8_t *fnames_base, int64_t fnames_len, int64_t fcnt, int64_t dir_cnt);
-int64_t adm_s_admq_enc_inspect_susp(uint8_t *dst_base, int64_t dst_len, const int64_t *vals, const uint8_t *sbuf_base, int64_t sbuf_len);
-int64_t adm_s_ckpt_state_op(uint8_t *st_base, int64_t st_len, int64_t mode);
-int64_t adm_s_mapped_put_entry(uint8_t *segs_base, int64_t segs_len, const int64_t *vals, const uint8_t *name_base, int64_t name_len, const uint8_t *stage);
-int64_t adm_s_seal_pack_req(uint8_t *dst_base, int64_t dst_len, int64_t mode, const int64_t *vals, const uint8_t *src_base, int64_t src_len);
-int64_t adm_s_admq_check_op(const uint8_t *buf_base, int64_t buf_len, int64_t mode, int64_t sealed, int64_t allow_sealed);
+/* POSIX leaves (ext/db_mobile/core/adm_store_posix_leaf_s.aln); verbatim --emit-header lines. */
 int64_t adm_sp_s_ancestry_step(uint8_t *cur_base, int64_t cur_len, int64_t clen, const uint8_t *root_base, int64_t root_len, const uint8_t *cont_base, int64_t cont_len);
 int64_t adm_sp_s_row_push(uint8_t *rows_base, int64_t rows_len, int64_t cnt, int64_t stride, const uint8_t *name_base, int64_t name_len);
 int64_t adm_sp_s_seq_name(int64_t mode, const uint8_t *fname_base, int64_t fname_len);
@@ -134,77 +52,151 @@ int64_t adm_sp_s_record(uint8_t *ed_base, int64_t ed_len, int64_t k, int64_t rs,
 int64_t adm_sp_s_read_bound(int64_t reg, int64_t sz, int64_t max, int64_t cap, uint64_t *size, uint8_t *got_base, int64_t got_len);
 int64_t adm_sp_s_man_stat(uint8_t *row_base, int64_t row_len, int64_t reg, int64_t sz, int64_t links, int64_t secs, int64_t nsecs);
 int64_t adm_sp_s_record_decoder(int64_t k, int64_t rs, int64_t n, int64_t slot);
-int64_t adm_s_root_dir_plan(const uint8_t *root_base, int64_t root_len, const uint8_t *cont_base, int64_t cont_len, int64_t *out);
-int64_t adm_s_core_policy(int64_t mode, const int64_t *vals, int64_t *out);
-int64_t adm_s_boot_id_op(uint8_t *dst_base, int64_t dst_len, const uint8_t *src_base, int64_t src_len, int64_t mode, int64_t flag);
-int64_t adm_s_store_fmt_name(uint8_t *dst_base, int64_t dst_len, int64_t mode, const int64_t *vals, const uint8_t *avoid_base, int64_t avoid_len);
-int64_t adm_s_ed_scan_step(const uint8_t *dn_base, int64_t dn_len, uint8_t *eng_base, int64_t eng_len, int64_t *state);
+
+/* Core leaves with no production C caller; drivers bind them with extern-c. */
+int64_t adm_s_copy_cstr(uint8_t *dst_base, int64_t dst_len, int64_t off, int64_t max_ch, const uint8_t *src_base, int64_t src_len);
+int64_t adm_s_rd_span_into(const uint8_t *buf_base, int64_t buf_len, int64_t pos, int64_t tag, int64_t *out, int64_t idx);
+int64_t adm_s_rd_list_cnt(const uint8_t *buf_base, int64_t buf_len, int64_t pos);
+int64_t adm_s_mv_skip_one(const uint8_t *buf_base, int64_t buf_len, int64_t pos);
+int64_t adm_s_parse_vec_receipt(const uint8_t *body_base, int64_t body_len, int64_t mode, int64_t *out);
+int64_t adm_s_vec_heap_op(uint8_t *entries_base, int64_t entries_len, int64_t cnt, int64_t sid, int64_t mode, uint64_t *out_old);
+int64_t adm_s_parse_open_select_logs(const uint8_t *body_base, int64_t body_len, int64_t pos, int64_t *out);
+int64_t adm_s_log_name_eq(const uint8_t *fname_base, int64_t fname_len, int64_t seq);
+int64_t adm_s_path_next_comp(const uint8_t *rel_base, int64_t rel_len, int64_t pos, int64_t *out);
 int64_t adm_s_ed_fast_slot_plan(int64_t mode, const int64_t *vals, int64_t *out);
-int64_t adm_s_open_ed_eval(const uint8_t *ed_base, int64_t ed_len, int64_t mode, const int64_t *vals, int64_t *out);
-int64_t adm_s_destroy_plan_editions(const uint8_t *classes_base, int64_t classes_len, int64_t ed_cnt, int64_t adp_cls, int64_t strong_cls, uint8_t *out_mc);
-int64_t adm_s_store_handle_guard(int64_t mode, const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len, const int64_t *vals);
-int64_t adm_s_map_status(int64_t kind, int64_t c);
-int64_t adm_s_seal_reply(int64_t kind, int64_t rc, int64_t cap);
-int64_t adm_s_sync_io(int64_t kind, int64_t dir, int64_t n, int64_t dst, int64_t cap);
-int64_t adm_s_admr_verify_hdr(const uint8_t *resp_base, int64_t resp_len, int64_t calc_crc, int64_t *out_st);
-int64_t adm_s_exit_trap(int64_t native, int64_t rc, int64_t err, int64_t shut, int64_t reply);
-int64_t adm_s_live(int64_t state, int64_t started, int64_t eh, int64_t api, int64_t blocked);
-int64_t adm_s_exec_plan(int64_t phase, int64_t rc, int64_t cap, int64_t scratch);
-int64_t adm_s_read_rc(int64_t got, int64_t bias, int64_t cut, int64_t cap, int64_t minlen, int64_t *out);
-int64_t adm_s_classify_abi_reply(int64_t mode, const int64_t *vals, int64_t *out);
-int64_t adm_s_serve_pack_cmd(uint8_t *cmd24_base, int64_t cmd24_len, uint8_t *scratch_base, int64_t scratch_len, const int64_t *vals, const uint8_t *meta);
-int64_t adm_s_ptr_table_op(uint8_t *tab_base, int64_t tab_len, int64_t val, int64_t mode);
-int64_t adm_s_slot_plan(int64_t phase, int64_t a, int64_t b, int64_t hint);
-int64_t adm_s_open_flow_plan(int64_t mode, const uint8_t *buf_base, int64_t buf_len, const int64_t *vals, int64_t *out);
-int64_t adm_s_sync_cap(int64_t pass, int64_t peer, int64_t raw);
-int64_t adm_s_core_op_plan(int64_t mode, const uint8_t *buf_base, int64_t buf_len, const int64_t *vals, int64_t *out);
-int64_t adm_s_open_select_index(const uint8_t *body, int64_t blen, uint8_t *segs_base, int64_t segs_len,
-                                uint32_t *ht, const int64_t *vals, int64_t *out);
-int64_t adm_s_adrs_verify_step(int64_t mode, const uint8_t *p0, int64_t n0, const uint8_t *p1, int64_t n1, int64_t *io);
-int64_t adm_s_admn_seg_meta_and_seal(int64_t mode, const uint8_t *buf, int64_t blen, const uint8_t *name, int64_t nlen, int64_t *out);
-int64_t adm_s_admq_policy(int64_t prof, const uint8_t *buf, int64_t n, int64_t calc_crc, int64_t *out_op);
-int64_t adm_s_vec_meta_encode(uint8_t *dst, int64_t cap, const int64_t *vals, const uint8_t *imp, int64_t ilen);
-int64_t adm_s_seal_key_cfg_check(const int64_t *vals);
 int64_t adm_s_ed_classify_state(const int64_t *vals);
-int64_t adm_s_core_op_guard(int64_t mode, const int64_t *vals, int64_t *out);
-int64_t adm_s_verify_sealed_inner_v1(const uint8_t *pt, int64_t n, const int64_t *vals);
-int64_t adm_s_create_check_editions(const uint8_t *classes, int64_t clen, int64_t ed_cnt);
-int64_t adm_s_vec_heap_upsert(uint8_t *entries, int64_t elen, int64_t sid, int64_t new_b, int64_t *state);
-int64_t adm_s_seal_io_plan(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_store_log_update(int64_t mode, uint8_t *logs, int64_t llen, int64_t idx, const int64_t *vals, int64_t *out);
-int64_t adm_s_store_policy(int64_t mode, const int64_t *vals, int64_t *out);
-int64_t adm_s_ed_flow(int64_t q, int64_t rc);
-int64_t adm_s_prepare_plan(const uint8_t *h_base, int64_t h_len, int64_t armed);
-int64_t adm_s_open_adopt(uint8_t *h_base, int64_t h_len, const uint8_t *ed_base, int64_t ed_len, int64_t ro, int64_t need, int64_t probed, int64_t quar);
-int64_t adm_s_file_step(uint8_t *h_base, int64_t h_len, const uint8_t *nm_base, int64_t nm_len, uint8_t *w_base, int64_t w_len, int64_t rc);
-int64_t adm_s_ckpt_meta_plan(const uint8_t *man, const uint8_t *seg, const uint8_t *reg, const int64_t *vals, int64_t *out);
-int64_t adm_s_core_lifecycle_plan(int64_t mode, const int64_t *vals, int64_t *out);
-int64_t adm_s_seal_lookup_seg_meta(const uint8_t *segs_base, int64_t segs_len, const uint32_t *ht, const uint8_t *name_base, int64_t name_len, int64_t *io);
-/* ext/db_mobile/core/adm_core_s.aln */
-int64_t adm_s_ckpt_rb_walk(int64_t *ws, int64_t rc, int64_t *rq, const uint8_t *ft_base, int64_t ft_len, const uint8_t *tl_base, int64_t tl_len);
-int64_t adm_s_susp_log_walk(int64_t *ws, int64_t rc, int64_t *rq);
-int64_t adm_s_hc_adrs_io(int64_t dir, int64_t m, uint8_t *io_base, int64_t io_len, const int64_t *ab, int64_t *v);
-int64_t adm_s_eng_name(int64_t mode, const uint8_t *src_base, int64_t src_len, uint8_t *dst_base, int64_t dst_len);
-int64_t adm_s_ckpt_names(const uint8_t *body_base, int64_t body_len, const int64_t *cv, uint8_t *nm_base, int64_t nm_len, uint8_t *hdr_base, int64_t hdr_len);
-int64_t adm_s_obs_name(int64_t mode, const uint8_t *src_base, int64_t src_len, const uint8_t *act_base, int64_t act_len, uint8_t *dst_base, int64_t dst_len, int64_t *io);
-int64_t adm_s_load_walk(int64_t *ws, int64_t rc, int64_t *rq);
-int64_t adm_s_ckpt_persist_walk(int64_t *ws, int64_t rc, int64_t *rq);
-int64_t adm_s_rotate_walk(int64_t *ws, int64_t rc, int64_t *rq);
-int64_t adm_s_open_scan_walk(int64_t *ws, int64_t rc, int64_t *rq);
-int64_t adm_s_durable_plan(int64_t op, int64_t phase, int64_t rc, int64_t bl, const int64_t *v);
-int64_t adm_s_vec_heap_need(const uint8_t *rows_base, int64_t rows_len, int64_t cnt, int64_t cap,
-                            int64_t sid, int64_t mapped);
-int64_t adm_s_vec_export_next(int64_t attempt, int64_t cls, int64_t need, int64_t held, int64_t *extra);
-int64_t adm_s_vec_commit(int64_t mode, int64_t tok, int64_t held, int64_t *rv);
-int64_t adm_s_rpc_plan(int64_t op, int64_t phase, int64_t seal, int64_t down, int64_t trap, int64_t owner);
+
 /* ext/db_mobile/core/adm_codec_s.als; its other exports are in adm_types.h */
 int64_t adm_codec_s_cpu(int64_t hw);
+
+/* C view of the private Typed Alien-S leaves and frames of adm_jni.aln. */
+#if defined(__GNUC__) || defined(__clang__)
+#define ADM_JNI_LEAF __attribute__((visibility("hidden"))) int64_t
+#else
+#define ADM_JNI_LEAF int64_t
+#endif
+#if !defined(__cplusplus) && __STDC_VERSION__ >= 201112L
+/* Opaque slot storage: 16 shells, 64 DBs and two counters. */
+typedef uint64_t AdmJniTable[562];
+_Static_assert(sizeof(AdmJniTable) == 4496u && _Alignof(AdmJniTable) == 8u, "opaque table ABI drift");
+/* Pin ops write four words. Unpin returns resp to its DB slot and clears the borrowed shell/dbh. */
+typedef struct {
+    int64_t handle;
+    union { AdmShell *shell; AdmDbHandle *dbh; };
+    uint8_t *resp;
+    int64_t is_shell;
+} AdmJniPin;
+/* Key order: db_id, dek_atrest, dek_sync. Only the first 96 bytes hold key material. */
+typedef struct {
+    uint8_t key[3][ADM_SEAL_KEY_BYTES];
+    AdmSealKeyConfig cfg;
+} AdmJniSealKeys;
+/* Publication borrows only the pin and status prefix. The rest belongs to the synchronous caller. */
+typedef struct {
+    AdmJniPin pin;
+    int32_t status[3]; /* rc/class, writable/aux, degraded/skew */
+    uint8_t *req;
+    uint64_t sizes[2]; /* request length, response capacity */
+    size_t resp_len;
+    AdmJniSealKeys keys;
+    char name[128];
+} AdmJniCall;
+/* Exact offset and type; equal width is not enough. */
+#define J_IS(T, C, f, off) (offsetof(T, f) == (off) && __builtin_types_compatible_p(__typeof__(((T *)0)->f), C))
+#define J_OPT(C, f, off) J_IS(AdmOpenOptsV2, C, f, off)
+#define J_CFG(C, f, i) J_IS(AdmSealKeyConfig, C, f, 8u * (i))
+#define J_KEY(f, i) (J_CFG(const uint8_t *, f, i) && J_CFG(size_t, f##_len, (i) + 1))
+_Static_assert(sizeof(AdmJniPin) == 32u && J_IS(AdmJniPin, int64_t, handle, 0) &&
+    J_IS(AdmJniPin, AdmShell *, shell, 8) && J_IS(AdmJniPin, AdmDbHandle *, dbh, 8) &&
+    J_IS(AdmJniPin, uint8_t *, resp, 16) && J_IS(AdmJniPin, int64_t, is_shell, 24), "Slot-op words");
+_Static_assert(J_IS(AdmJniCall, AdmJniPin, pin, 0) && J_IS(AdmJniCall, int32_t[3], status, 32), "Publish ABI");
+_Static_assert(sizeof(AdmOpenOptsV2) == 40u && ADM_OPEN_OPTS_V2_VERSION == 2u && J_OPT(uint32_t, struct_size, 0) &&
+    J_OPT(uint32_t, abi_version, 4) && J_OPT(int32_t, require_writable, 8) && J_OPT(int32_t, mmap_override, 12) &&
+    J_OPT(const uint8_t *, open_defs_mv, 16) && J_OPT(size_t, open_defs_mv_len, 24) &&
+    J_OPT(int32_t, open_verify, 32) && J_OPT(int32_t, seg_format_override, 36), "Open ABI");
+_Static_assert(sizeof(AdmJniSealKeys) == 160u && _Alignof(AdmJniSealKeys) == 8u && J_CFG(uint64_t, group_id, 4) &&
+    J_IS(AdmJniSealKeys, uint8_t[3][32], key, 0) && J_IS(AdmJniSealKeys, AdmSealKeyConfig, cfg, 96) &&
+    J_KEY(db_id, 0) && J_KEY(dek_atrest, 2) && J_KEY(dek_sync, 5) && J_CFG(uint64_t, min_generation, 7), "Seal ABI");
+_Static_assert(sizeof(uintptr_t) == 8u && sizeof(size_t) == 8u && sizeof(void *) == 8u && sizeof(_Bool) == 1u &&
+               ADM_BRIDGE_MAX_NAME_BYTES == 64u && ADM_ADMR_MAX_BYTES == 4194304u && ADM_SEAL_KEY_BYTES == 32u &&
+               ADM_U60_MAX == UINT64_C(1152921504606846975) && ADM_SEAL_DB_ID_BYTES == 32u &&
+               ADM_OK == 0 && ADM_ERR_BAD_ARG == -1 && ADM_ERR_BAD_RECORD == -2 && ADM_ERR_LOCKED == -5 &&
+               ADM_ERR_CAPACITY_EXCEEDED == -11 && ADM_ERR_UNKNOWN_OUTCOME == -14 && ADM_ERR_IO == -16 &&
+               ADM_ERR_WRONG_KEY == -19, "LP64/core constant ABI drift");
+#undef J_IS
+#undef J_OPT
+#undef J_CFG
+#undef J_KEY
+#endif
+/* Slot operations: a0 = handle (shell pointer on install), a1 = owner. */
+/* Install writes the handle to io[0] and returns status. Close-end and poll: io = {lost, from, to}. */
+enum {
+    ADM_JNI_SH_INSTALL, ADM_JNI_CANCEL, ADM_JNI_LOSS_RECORD, ADM_JNI_DB_PUBLISH, ADM_JNI_SH_DESTROY,
+    ADM_JNI_PIN_SHELL, ADM_JNI_PIN_DB, ADM_JNI_UNPIN, ADM_JNI_DB_CLOSE, ADM_JNI_DB_CLOSE_END, ADM_JNI_LOSS_POLL
+};
+ADM_JNI_LEAF adm_jni_s_slot_op(uint8_t *st_base, int64_t st_len, int64_t op, int64_t a0, int64_t a1, int64_t *io);
+/* The same loss merge as op 2, from scalars alone, so the callback builds no address under the table lock. */
+ADM_JNI_LEAF adm_jni_s_record_loss(uint8_t *st_base, int64_t st_len, int64_t h, int64_t from, int64_t to);
+/* Slot that a handle names among n slots, or -1. */
+ADM_JNI_LEAF adm_jni_s_handle_slot(int64_t h, int64_t n);
+/* Nonempty name or bridge store_id/query_tag. */
+enum { ADM_JNI_STR_NAME = -1, ADM_JNI_STR_STORE_ID, ADM_JNI_STR_TAG };
+enum { ADM_JNI_CHK_SH_CREATE = 5, ADM_JNI_CHK_JSTR = 9, ADM_JNI_CHK_RAND_LEN = 11 };
+ADM_JNI_LEAF adm_jni_s_valid_utf8_no_nul(const uint8_t *s_base, int64_t s_len);
+ADM_JNI_LEAF adm_jni_s_valid_bridge_ident(const uint8_t *s_base, int64_t s_len, int64_t allow_tag);
+ADM_JNI_LEAF adm_jni_s_valid_jstr(const uint8_t *s_base, int64_t s_len, int64_t mode);
+ADM_JNI_LEAF adm_jni_s_check_args(int64_t mode, int64_t a, int64_t b, int64_t c);
+ADM_JNI_LEAF adm_jni_s_pin_plan(int64_t n, int64_t plan, uint64_t *sizes);
+/* Only JNI strings and key arrays need host dispatch. */
+enum { ADM_JNI_PLAN_NAME = 2, ADM_JNI_PLAN_SEAL = 256 };
+ADM_JNI_LEAF adm_jni_s_wipe(uint8_t *buf_base, int64_t buf_len);
+/* Safe for any span; `start` repeats its base. 64-bit volatile stores need 8-byte alignment, else bytes. */
+ADM_JNI_LEAF adm_jni_s_wipe_aligned(uint8_t *span_base, int64_t span_len, const uint8_t *start);
+ADM_JNI_LEAF adm_jni_s_wipe_inputs(int64_t plan, uint8_t *req_base, int64_t req_len,
+                                   uint8_t *keys_base, int64_t keys_len);
+typedef enum {
+    BYTE_EXEC_RAW, BYTE_WRITE_RAW, BYTE_CHECKPOINT, BYTE_SYNC_DURABLE, BYTE_SYNC_SEAL,
+    BYTE_SYNC_OPEN, BYTE_SYNC_PASS, BYTE_SYNC_STEP, BYTE_CREATE, BYTE_CREATE_SEALED
+} ByteOp;
+ADM_JNI_LEAF adm_jni_s_bytes_post(int64_t rc, int64_t ran, int64_t n, const uint8_t *buf, int64_t *io);
+ADM_JNI_LEAF adm_jni_s_bytes_pre(int64_t kind, int64_t out_len, int64_t arg, int64_t x, int64_t y, int64_t *io);
+enum { ADM_JNI_OPEN_PLAIN = 1, ADM_JNI_OPEN_OPTS, ADM_JNI_OPEN_SEALED };
+ADM_JNI_LEAF adm_jni_s_open_pre(uint8_t *u_base, int64_t u_len, int64_t mode, int64_t out_len,
+                                int64_t req_w, int64_t mmap, int64_t verify, int64_t fmt, int64_t *io);
+ADM_JNI_LEAF adm_jni_s_publish_post(int64_t handle, uint8_t *frame_base, int64_t frame_len);
+ADM_JNI_LEAF adm_jni_s_seal_plan(uint64_t *k, int64_t k_len, int64_t *lens, int64_t group_id, int64_t min_gen);
+/* Scalar flag-table indices: shell pins 0..5, DB pins 6..10. */
+enum {
+    SC_DESTROY_DB, SC_PROFILE, SC_DUR_CLASS, SC_FREE_SPACE, SC_SET_MMAP, SC_MMAP,
+    SC_FLUSH, SC_DUR_CB, SC_MANIFEST_GEN, SC_MAPPED, SC_SEG_FMT
+};
+#if !defined(__cplusplus) && __STDC_VERSION__ >= 201112L
+_Static_assert(SC_SEG_FMT == 10 && BYTE_CREATE_SEALED == 9 && ADM_JNI_PIN_SHELL == 5 && ADM_JNI_PIN_DB == 6,
+               "JNI plan ABI drift");
+#endif
+ADM_JNI_LEAF adm_jni_s_call_pre(int64_t kind, int64_t has_env, int64_t out_len, int64_t arg, int64_t *io);
+/* Region: +1 int, -1 long, 0 skip. */
+ADM_JNI_LEAF adm_jni_s_call_post(int64_t kind, int64_t raw, int64_t v, int64_t *io);
 
 #ifdef __cplusplus
 }
 #endif
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility pop
+#endif
+
+/* Private Apple hooks, defined in adm_store_posix.c with portable non-Apple stubs. They keep
+ * default visibility, which the hooks also had before they moved here. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+AdmStatus adm_apple_exclude_backup(const char *path);
+AdmStatus adm_apple_set_protection(const char *path);
+uint64_t adm_apple_proc_available_memory(void);
+bool adm_apple_read_boot_id(char *out, size_t cap);
+#ifdef __cplusplus
+}
 #endif
 
 #endif /* ADM_LEAF_S_H */

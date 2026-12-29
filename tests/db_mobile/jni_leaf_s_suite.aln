@@ -1132,7 +1132,7 @@
        "unit-o" (sh/path-join wd "adm_jni_leaf_unit.o")
        "unit-bin" (sh/path-join wd "adm_jni_leaf_unit_o2")
        "inc-core" (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-       "abi-hdr" (sh/path-join root "ext/db_mobile/android/adm_jni_leaf_s.h")))
+       "abi-hdr" (sh/path-join root "ext/db_mobile/core/adm_leaf_s.h")))
 
 ;; Entry point: run this shard's work list and compare what ran with that list.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
