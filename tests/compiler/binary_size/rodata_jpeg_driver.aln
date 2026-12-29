@@ -1,0 +1,14 @@
+;;; C-ABI JPEG library host; image and frame checks stay in the original Alien fixture.
+(extern-c rj-init "test_lib_init" () -> i32)
+(extern-c rj-detach "test_lib_thread_detach" () -> i32)
+(extern-c rj-shutdown "test_lib_shutdown" () -> i32)
+(extern-c rj-roundtrip "ro_jpeg_rt" () -> i64)
+
+;; Preserve initialization failure 1 and the exact result threshold/failure 2.
+(def main () -> i64 (!ffi !io)
+  (if (not (fx= (rj-init) 0)) 1
+    (let* ((r (rj-roundtrip)) (d (rj-detach)) (s (rj-shutdown)))
+      (if (not (and (fx= d 0) (fx= s 0))) (error "JPEG host teardown failed") nil)
+      (if (fx< r 12288)
+        (progn (print-err (cat "jpeg_ro fail r=" (str r))) 2)
+        (progn (print (cat "JPEG_RO_OK r=" (str r))) 0)))))

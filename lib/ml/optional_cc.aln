@@ -1,0 +1,25 @@
+;;; Optional native tests share the C-ABI resolver without importing gradual types into strict ACR code.
+(module ml.optional_cc
+  (export compiler resolve-exe-path)
+
+  ;; The CLI prints its build notice before the result on a cache miss; retain only the final line.
+  (def- result-line ((out str) (start i64)) -> str
+    (let ((end (string-find out "\n" start)))
+      (if (or (fx< end 0) (fx= end (fx- (len out) 1)))
+        (sub out start (if (fx< end 0) (len out) end))
+        (result-line out (fx+ end 1)))))
+
+  ;; Run the shared library under stock typing, with CC read at execution time even on a cache hit.
+  (def- (resolve a) ((entry str) (args str)) -> a !exec
+    (let ((r (sys-exec (list "./build/alien" "--lib-dir" "lib" "--file" "lib/ml/cabi_harness.aln"
+                             "--run" entry "--args" args) "")))
+      (if (not (fx= (nth 0 r) 0)) (error (cat "native compiler resolution: " (nth 2 r)))
+        (car (parse-lisp (result-line (nth 1 r) 0))))))
+
+  ;; Missing configured compilers fall back on PATH; total absence remains an optional-tool skip.
+  (def compiler () -> (list str) !exec
+    (resolve "ml.cabi_harness/optional-cc-command" "()"))
+
+  ;; Delegate executable lookup to the same library without widening the suite-facing effect contract.
+  (def resolve-exe-path ((name str)) -> (? str) !exec
+    (resolve "ml.cabi_harness/resolve-exe-path" (format-sexp (list name)))))

@@ -1,0 +1,13 @@
+;;; Linked -Os library symbol identity check, with a pure Alien C-ABI caller.
+(extern-c si-init "test_lib_init" () -> i32)
+(extern-c si-detach "test_lib_thread_detach" () -> i32)
+(extern-c si-shutdown "test_lib_shutdown" () -> i32)
+(extern-c si-check "sym_check" ((k i64)) -> i64)
+
+;; The outer suite compares the exact two answers, including their order.
+(def main () -> i64 (!ffi !io)
+  (if (not (fx= (si-init) 0)) 2
+    (let* ((a (si-check 0)) (b (si-check 1)) (d (si-detach)) (s (si-shutdown)))
+      (if (not (and (fx= d 0) (fx= s 0))) (error "symbol host teardown failed") nil)
+      (print (cat (str a) " " (str b)))
+      0)))
