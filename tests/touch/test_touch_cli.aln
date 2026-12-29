@@ -119,16 +119,24 @@
     (result "file snapshots: raced reads keep the baseline and one save gives one notice"
             r (and (= (at r 0) 0) (equal (at r 1) "PASS_DEV_WATCH\n")))))
 
-;; Build the Pure-Alien ACR reference peer independently of the CLI's managed-host launch, then run the
-;; late external peer, verbose --host-bin host, push-hub and daemon checks against it.
-(def- external-reload ((cli str) (app str) (dir str) (ambc str) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+;; Build the Pure-Alien ACR reference peer once, and run every `dev` check with it as the CLI's transport too, but the one that
+;; compiles its transport from source.
+(def- dev-checks ((cli str) (app str) (dir str) (ambc (? str)) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((tool (cat dir "/reference-peer"))
-         (harness (cat dir "/dev-push"))
          (r (sh/exec-cmd (list "./build/alien" "--acr" "--strict-types" "--lib-dir" "lib" "-O2"
-                               "--file" "examples/touch/touch_dev_posix.aln" "--bin" tool) ""))
+                               "--file" "examples/touch/touch_dev_posix.aln" "--bin" tool) "")))
+    (if (not (= (at r 0) 0)) (result "external reference peer compilation" r nil)
+      (+ (reload-app cli app dir tool timeout) (reload-app-multi cli app dir timeout)
+         (failed-host cli app tool timeout) (transport-checks cli app dir tool timeout)
+         (default-transport-checks cli app dir timeout) (ws-listener-checks cli app dir tool timeout)
+         (if (null ambc) 1 (external-reload cli app dir ambc tool cc timeout))
+         (multitarget-fanout cli app dir tool timeout)))))
+
+;; Run the late external peer, verbose --host-bin host, push-hub and daemon checks against the reference peer.
+(def- external-reload ((cli str) (app str) (dir str) (ambc str) (tool str) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((harness (cat dir "/dev-push"))
          (hb (build-push-harness cc harness)))
     (cond
-      ((not (= (at r 0) 0)) (result "external reference peer compilation" r nil))
       ((not (= (at hb 0) 0)) (result "AMDV push harness compilation" hb nil))
       (t (+ (late-peer cli app dir ambc tool timeout) (chatty-host cli app dir tool timeout)
             (push-hub-tests dir tool ambc harness timeout) (daemon-tests app dir tool harness timeout)
@@ -155,10 +163,7 @@
              (ne (native-eject-fs-checks out timeout))
              (photos (sh/with-temp-dir "alienpic" (lambda ((dir str)) (alienpic-checks dir timeout))))
              (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
-                  (+ (reload-app cli app out timeout) (reload-app-multi cli app out timeout)
-                     (failed-host cli app timeout)
-                     (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
-                     (multitarget-fanout cli app out timeout)
+                  (+ (dev-checks cli app out (if (= b 0) (cat product "/reference.ambc") nil) cc timeout)
                      (smoke cli (cat out "/smoke"))))))
         (if (= (+ b c wa dbr ao ipd ios k a j w dw vh ne photos d) 0) 0 1)))))
 

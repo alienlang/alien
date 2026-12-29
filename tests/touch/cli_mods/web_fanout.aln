@@ -46,13 +46,13 @@
                   r (and (= (at r 0) 0) (s/contains (at r 1) "PASS_WEB_HUD")))))))
 
   ;; Verify simultaneous multi-target fanout (native HMAC peer + Web alien-dev-v1 frame + Android AMBC).
-  (def multitarget-fanout ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (def multitarget-fanout ((cli str) (app str) (dir str) (tool str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((src (read-file app))
            (watch (cat dir "/multi.aln"))
            (wdir (cat dir "/web_fanout"))
            (aout (cat dir "/android_hot.ambc"))
            (_ (write-file watch src))
-           (p (proc-spawn (list timeout "-k" "2" "25" cli "dev" watch "--web-dir" wdir "--android-out" aout "--once")))
+           (p (proc-spawn (list timeout "-k" "2" "25" cli "dev" watch "--web-dir" wdir "--android-out" aout "--transport-bin" tool "--once")))
            (ready (proc-read-line p)))
       (if (not (and (stringp ready) (s/starts-with ready "watching ")))
         (progn (proc-wait p) (check nil "multi-target dev startup"))

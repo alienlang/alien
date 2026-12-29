@@ -4,15 +4,15 @@
   (import sh :as sh)
   (import str :as s)
   (import cli_mods.common)
-  (export reload-app reload-app-multi failed-host chatty-host late-peer)
+  (export reload-app reload-app-multi failed-host transport-checks default-transport-checks ws-listener-checks chatty-host late-peer)
 
   ;; Drive the actual CLI and mock UI host across TCP after an editor-style atomic replacement.
-  (def reload-app ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (def reload-app ((cli str) (app str) (dir str) (tool str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((src (read-file app))
            (watch (cat dir "/watch app.aln"))
            (edit (cat dir "/editor.tmp"))
            (_ (write-file watch src))
-           (p (proc-spawn (list timeout "-k" "2" "30" cli "dev" watch "--port" "0" "--once")))
+           (p (proc-spawn (list timeout "-k" "2" "30" cli "dev" watch "--port" "0" "--transport-bin" tool "--once")))
            (ready (proc-read-line p)))
       (if (and (stringp ready) (s/starts-with ready "watching "))
         (progn
@@ -27,13 +27,15 @@
 
   ;; Drive the actual CLI and managed Pure-Alien host across 3 consecutive edits WITHOUT --once
   ;; (50-150 ms pauses between edits), proving managed peer challenge framing survives multi-round reloads.
+  ;; This check has no --transport-bin, so the CLI compiles its transport from source, as it does by default. The shell gives
+  ;; up its own output, so that a CLI that ends early, such as after a failed compile, ends the read of its first line.
   (def reload-app-multi ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((src (read-file app))
            (watch (cat dir "/multi_watch.aln"))
            (edit (cat dir "/multi_editor.tmp"))
            (_ (write-file watch src))
            (p (proc-spawn (list "/bin/sh" "-c"
-                                "\"$1\" dev \"$2\" --port 0 & pid=$!; read _done; kill \"$pid\" 2>/dev/null; wait \"$pid\" 2>/dev/null; exit 0"
+                                "\"$1\" dev \"$2\" --port 0 & pid=$!; exec >&-; read _done; kill \"$pid\" 2>/dev/null; wait \"$pid\" 2>/dev/null; exit 0"
                                 "sh" cli watch)))
            (ready (proc-read-line p)))
       (if (not (and (stringp ready) (s/starts-with ready "watching ")))
@@ -58,12 +60,92 @@
                  "managed dev watch applies 3 consecutive edits without --once (seq=1, seq=2, seq=3)")))))
 
   ;; A failed managed host mount must not leave --once waiting for an impossible patch.
-  (def failed-host ((cli str) (app str) (timeout str)) -> i64 (!io !exec !fs-ro)
+  (def failed-host ((cli str) (app str) (tool str) (timeout str)) -> i64 (!io !exec !fs-ro)
     (let ((fails (sh/sys-which "false")))
       (if (null fails) (progn (print "[SKIP] CLI failed host: false not found") 0)
-        (let ((r (sh/exec-cmd (list timeout "-k" "2" "20" cli "dev" app "--host-bin" fails "--once") "")))
+        (let ((r (sh/exec-cmd (list timeout "-k" "2" "20" cli "dev" app "--host-bin" fails "--transport-bin" tool "--once") "")))
           (result "unavailable managed host fails startup instead of watching forever" r
                   (and (= (at r 0) 1) (s/contains (at r 2) "managed host did not mount and connect")))))))
+
+  ;; --transport-bin runs the given file and compiles none: one that ends at once is a failed bridge. A file that is not
+  ;; there is refused like a missing host, and so is any transport in a release environment.
+  (def transport-checks ((cli str) (app str) (dir str) (tool str) (timeout str)) -> i64 (!io !exec !fs !fs-ro)
+    (let ((fails (sh/sys-which "false")) (odd (cat dir "/odd-transport")))
+      (write-file odd (cat "#!/bin/sh\necho not-a-port\necho " (s/repeat "00" 32) "\ncat > /dev/null\n"))
+      (sh/chmod "755" odd)
+      (+ (transport-refused cli app timeout "0" odd "bridge failed: not a port: not-a-port") (ws-told cli app dir tool timeout)
+         (transport-refused cli app timeout "0" (cat tool ".missing") "mobile tool prerequisite: ")
+         (transport-refused cli app timeout "1" tool "--transport-bin must not be used under ALIEN_TOUCH_RELEASE")
+         (if (null fails) (progn (print "[SKIP] CLI failed transport: false not found") 0)
+           (transport-refused cli app timeout "0" fails "bridge failed")))))
+  ;; In a folder without a compiler, a listener for --ws-port can not be built, and the CLI has to say so.
+  (def- ws-told ((cli str) (app str) (dir str) (tool str) (timeout str)) -> i64 (!io !exec !fs !fs-ro)
+    (let ((root (cat dir "/no-compiler")) (fails (sh/sys-which "false")))
+      (sh/mkdir-p root)
+      (if (null fails) (progn (print "[SKIP] CLI --ws-port without a compiler: false not found") 0)
+        (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "cd \"$0\" && exec \"$@\"" root timeout "-k" "2" "20" (sh/abs-path cli) "dev" (sh/abs-path app)
+                                    "--ws-port" "0" "--transport-bin" (sh/abs-path tool) "--host-bin" fails "--once") "")))
+          (result "dev says that --ws-port has no listener without a compiler" r
+                  (and (= (at r 0) 1) (s/contains (at r 2) "no WebSocket listener for --ws-port: it needs ./build/alien")
+                       (s/contains (at r 2) "managed host did not mount")))))))
+  (def- transport-refused ((cli str) (app str) (timeout str) (release str) (bin str) (want str)) -> i64 (!io !exec)
+    (let ((r (sh/exec-env (list (cons "ALIEN_TOUCH_RELEASE" release))
+                          (list timeout "-k" "2" "20" cli "dev" app "--transport-bin" bin "--once") "")))
+      (result (cat "dev refuses a transport: " want) r (and (= (at r 0) 1) (s/contains (at r 2) want)))))
+
+  ;; A folder that links the sources and has a compiler of its own, which is this shell script.
+  (def- stand-in-root ((dir str) (name str) (compiler str)) -> str (!io !fs !fs-ro !exec)
+    (let ((root (sh/abs-path (cat dir "/" name))))
+      (sh/mkdir-p (cat root "/build"))
+      (sh/exec-cmd (list "/bin/sh" "-c" "for d in ext examples lib; do ln -sfn -- \"$1/$d\" \"$2/$d\"; done" "sh" (sh/abs-path ".") root) "")
+      (write-file (cat root "/build/alien") (cat "#!/bin/sh\n" compiler))
+      (sh/chmod "755" (cat root "/build/alien"))
+      root))
+
+  ;; Without --transport-bin, and with an empty one, `dev` compiles its transport. When that fails, it shows what the compiler said and which source it was.
+  ;; An empty one is no transport to refuse in a release environment.
+  (def default-transport-checks ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((root (stand-in-root dir "broken-compiler" "echo 'planted: line 7 is wrong' >&2\nexit 1\n")))
+      (+ (compile-shown cli app root timeout "0" nil "no --transport-bin") (compile-shown cli app root timeout "0" (list "--transport-bin" "") "an empty --transport-bin")
+         (compile-shown cli app root timeout "1" (list "--transport-bin" "") "an empty --transport-bin in a release environment"))))
+  (def- compile-shown ((cli str) (app str) (root str) (timeout str) (release str) (more (list str)) (what str)) -> i64 (!io !fs-ro !exec)
+    (let ((r (sh/exec-env (list (cons "ALIEN_TOUCH_RELEASE" release))
+                          (append (list "/bin/sh" "-c" "cd \"$0\" && exec \"$@\"" root timeout "-k" "2" "20" (sh/abs-path cli) "dev" (sh/abs-path app) "--once") more) "")))
+      (result (cat "dev compiles its transport and shows why that fails: " what) r
+              (and (= (at r 0) 1) (s/contains (at r 2) "planted: line 7 is wrong") (s/contains (at r 2) "the dev transport does not compile")))))
+
+  ;; An address is printed, and "+ws" reported, only for a listener that listens: with a free port, with one that another process has, and with a bridge that
+  ;; ends without a word. The stand-in compiler copies the bridge, which is built once.
+  (def ws-listener-checks ((cli str) (app str) (dir str) (tool str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((bridge (sh/abs-path (cat dir "/ws-bridge")))
+           (b (sh/exec-cmd (list "./build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "examples/touch/dev_ws_bridge.aln" "--out-elf" bridge) ""))
+           (copy "while [ \"$1\" != --out-elf ]; do shift; done\n")
+           (real (stand-in-root dir "ws-real" (cat copy "cp '" bridge "' \"$2\"\n")))
+           (mute (stand-in-root dir "ws-mute" (cat copy "printf '#!/bin/sh\\nexit 0\\n' > \"$2\"; chmod 755 \"$2\"\n")))
+           (holder (proc-spawn (list tool "push-hub" "0" "--key-out" (cat dir "/ws-holder.key"))))
+           (held (proc-read-line holder))
+           (taken (if (stringp held) (sub held (+ 1 (s/last-index-of held " ")) (len held)) ""))
+           (n (if (not (= (at b 0) 0)) (result "WebSocket bridge compilation" b nil)
+                (+ (check (s/digits-p taken) "a hub holds a port")
+                   (ws-case cli app real tool timeout "0" t "a free port")
+                   (ws-case cli app real tool timeout taken nil "a port that is taken")
+                   (ws-case cli app mute tool timeout "0" nil "a bridge that ends without a word")))))
+      (proc-write holder "Q\n")
+      (proc-wait holder)
+      n))
+  (def- ws-case ((cli str) (app str) (root str) (tool str) (timeout str) (port str) (up bool) (what str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (read-file app)) (err (cat root "/err"))
+           (_ (write-file (cat root "/watch.aln") src))
+           (p (proc-spawn (list "/bin/sh" "-c" "cd \"$0\" && exec \"$@\" 2>err" root timeout "-k" "2" "30" (sh/abs-path cli) "dev" "watch.aln"
+                                "--ws-port" port "--transport-bin" (sh/abs-path tool) "--once")))
+           (l1 (or (proc-read-line p) "")) (url (s/starts-with l1 "ws://127.0.0.1:")) (l2 (if url (or (proc-read-line p) "") l1)))
+      (if (s/starts-with l2 "watching ")
+        (progn (write-file (cat root "/edit.tmp") (s/replace-all src "Increment" "Listener")) (sys-rename (cat root "/edit.tmp") (cat root "/watch.aln")) nil)
+        nil)
+      (let* ((ack (or (proc-read-line p) "")) (rc (proc-wait p)) (said (s/contains (read-file err) "no WebSocket listener for --ws-port: it did not start on port"))
+             (ok (and (= rc 0) (s/starts-with ack "patched seq=1 ") (if up (and url (s/contains ack "native+ws") (not said)) (and (not url) (not (s/contains ack "+ws")) said)))))
+        (if ok nil (print-err (cat "  rc=" (str rc) " " l1 " | " ack " | " (read-file err))))
+        (check ok (cat "dev --ws-port with " what (if up ": address and +ws" ": a warning, no address, no +ws"))))))
 
   ;; A development host that writes about 100 KB to stdout before it starts the reference peer.
   (def- chatty-script () -> str
@@ -89,7 +171,7 @@
            (_w (write-file (cat root "/watch.aln") src))
            (p (proc-spawn (list "/bin/sh" "-c" "cd \"$0\" || exit 97; log=$1; shift; exec \"$@\" 2>\"$log\""
                                 root errlog "env" (cat "MOBILE_TEST_PEER=" (sh/abs-path tool)) timeout "-k" "2" "30"
-                                (sh/abs-path cli) "dev" "watch.aln" "--host-bin" "chatty-host" "--once")))
+                                (sh/abs-path cli) "dev" "watch.aln" "--host-bin" "chatty-host" "--transport-bin" (sh/abs-path tool) "--once")))
            (ready (proc-read-line p)))
       (if (and (stringp ready) (s/starts-with ready "watching "))
         (progn
@@ -109,7 +191,7 @@
     (let* ((src (read-file app)) (watch (cat dir "/remote.aln")) (key (cat dir "/fixture.key"))
            (_ (write-file watch src))
            (_ (write-file key (sha256 "mobile CLI integration fixture, not a deployment key")))
-           (p (proc-spawn (list timeout "-k" "2" "25" cli "dev" watch "--key" key "--once")))
+           (p (proc-spawn (list timeout "-k" "2" "25" cli "dev" watch "--key" key "--transport-bin" tool "--once")))
            (ready (proc-read-line p)))
       (if (not (and (stringp ready) (s/starts-with ready "watching ")))
         (progn (proc-wait p) (check nil "external peer listener startup"))
