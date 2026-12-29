@@ -1413,13 +1413,18 @@
   ;; Open a database with one bad meta page for one checkpoint, which writes that page again; later opens believe it. So
   ;; nothing is written before everything that the files say has been compared, and any contradiction is an error. The
   ;; replay runs in a state of its own, where no dirty page may leave the pool (as in no-WAL mode) and the torn end of the
-  ;; WAL stays; cap frames are doubled until they hold all that the WAL changes. Then the tree is read (walk). The good meta page with the WAL
+  ;; WAL stays; cap frames are doubled until they hold all that the WAL changes: a change to a page has 32 bytes or more, and a page
+  ;; beyond the fp pages of the file needs an image, which has 88. Then the tree is read (walk). The good meta page with the WAL
   ;; - reaches every page of the tree: then the row count and the height that they give must be those of the tree. The good
   ;;   page may be the older one, but whoever changed the tree since would have left a newer page in it.
   ;; - ends before a page of the tree: then the good meta page is the older one, and the tree itself is the newest state. It
   ;;   was written as a whole before the bad page was, so the WAL may not change any page of it.
-  ;; An old page with a good checksum can still look right, if nothing newer names it. So the LSN jumps by 2^32: if the
-  ;; disk gives the newer page again later, changes made since have the higher LSN.
+  ;;   Buffered puts at the end of the WAL are in the tree already: only a flush of the buffer changes pages. Each has to be
+  ;;   in a leaf with a higher LSN.
+  ;; Buffered puts are applied like in any other open, with LSNs that go on from the WAL, so that the next open can start
+  ;; again if this one stops. The last step before the checkpoint raises the LSN by 2^32, when the WAL has no more to say. An
+  ;; old page with a good checksum can still look right, if nothing newer names it. If the disk gives the newer page again
+  ;; later, changes made since have the higher LSN.
   ;; Returns that state, after the checkpoint or with an error.
   (def- repair ((dir str) (dbfd i64) (wfd i64) (sync i64) (wsz i64) (fp i64) (cap i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* (((s0 !i64-vec) (meta-load (wr* (wb/dir-store (st-new cap) dir 0 (rx dpath)) (hx dirlen) (len dir) (hx dbfd) dbfd (hx walfd) wfd (hx ring) -1 (hx sync) sync)))
@@ -1429,11 +1434,20 @@
            (e2 (rd s2 (hx err))) (n (rd s2 (hx blo))) (lv (rd s2 (hx bf))) (top (rd s2 (hx bpid)))
            (l (if (fx> top lsn) top lsn)) (ok (and (fx= (rd s2 (hx bhi)) 0) (if (fx> top lsn) (not (dirty-p s2 0)) (and (fx= n rows) (fx= lv ht)))))
            (up (if (and ok (fx= e2 0)) (parent-of dbfd 2 fp l root) 0)))
-      (cond ((and (fx= e2 (PG-ERR-FULL)) (fx< (fx* cap 88) (fx+ wsz 5632))) (repair dir dbfd wfd sync wsz fp (fx* cap 2)))
+      (cond ((and (fx= e2 (PG-ERR-FULL)) (fx< (fx- cap 64) (if (fx< (fx+ fp (fx/ wsz 88)) (fx/ wsz 32)) (fx+ fp (fx/ wsz 88)) (fx/ wsz 32)))) (repair dir dbfd wfd sync wsz fp (fx* cap 2)))
             ((and (not (fx= e2 0)) (not (fx= e2 (PG-ERR-CORRUPT)))) s2) ((or (not (fx= e2 0)) (not ok) (fx= up 1)) (wr s2 (hx err) (PG-ERR-CRC)))
             ((fx< up 0) (set-err s2 (PG-ERR-IO)))
-            (t (let* ((l1 (if (fx< l 576460752303423488) (fx+ l 4294967296) l)))
-                 (pager-checkpoint (stage-replay (wr* s2 (hx lsn) l1 (hx flsn) l1 (hx rows) n (hx height) lv (hx mfall) 0 (hx nowal) 0 (hx blo) 0 (hx bhi) 0 (hx bf) 0 (hx bpid) 0))))))))
+            (t (let* (((s3 !i64-vec) (wr* s2 (hx lsn) l (hx flsn) l (hx rows) n (hx height) lv (hx mfall) 0 (hx nowal) 0 (hx blo) 0 (hx bhi) 0 (hx bf) 0 (hx bpid) 0))
+                      ((s4 !i64-vec) (if (fx> top lsn) (stage-applied s3) (stage-replay s3))) (l1 (rd s4 (hx lsn))) (l2 (if (fx< l1 576460752303423488) (fx+ l1 4294967296) l1)))
+                 (if (errp s4) s4 (pager-checkpoint (wr* s4 (hx lsn) l2 (hx flsn) l2))))))))
+  ;; For a tree that is newer than the WAL: PG-ERR-CRC unless each buffered put that stage-replay would apply is in it.
+  (def- stage-applied ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+    (let ((kl (wb/stage-scan-lsn (rd st (hx walfd)) (rd st (hx woff)) (rd st (hx ckpt)) (rd st (hx gen)))))
+      (if (null kl) (set-err st (PG-ERR-IO)) (applied-loop st (car kl) (cdr kl) 0 (i64-vec-len (car kl))))))
+  (def- applied-loop ((st !i64-vec) (ks i64-vec) (ls i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+    (if (or (fx>= i n) (errp st)) st
+      (let* ((root (rd st (hx root))) ((s1 !i64-vec) (descend-get st root (i64-vec-ref ks i) 2 (PG-FIXMIN) (PG-FIXMAX))) (f (rd s1 (hx r2))))
+        (if (or (fx< f 0) (fx< (i64-vec-ref ls i) (rd s1 (fx+ (fb s1 f) (px lsn))))) (applied-loop s1 ks ls (fx+ i 1) n) (set-err s1 (PG-ERR-CRC))))))
   ;; st with what repair left in r, which has just written a checkpoint; or with its error, and for PG-ERR-CRC the bad meta
   ;; page in r0: 1 page 0, 2 page 1.
   (def- adopt ((st !i64-vec) (r &i64-vec)) -> !i64-vec
