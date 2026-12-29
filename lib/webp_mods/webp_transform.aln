@@ -235,23 +235,29 @@
                          ptab (fxor psh (fxshl ptw 4)) w height 1)
           b1))))
 
+  ;; Kind of the k-th pending transform, or -1 past the end of trs. One struct check here replaces one per comparison.
+  (def- kind-at ((trs (list Transform)) (k i64)) -> i64
+    (cond ((null trs) -1) ((fx= k 0) (transform-kind (car trs))) (t (kind-at (cdr trs) (fx- k 1)))))
+
+  ;; Length of the leading color -> [subtract-green] -> predictor run that undo-cp! and undo-cp-u8! fuse: 2, 3, or 0.
+  (def- cp-run ((trs (list Transform)) (k0 i64)) -> i64
+    (let ((k1 (if (fx= k0 1) (kind-at trs 1) -1)))
+      (cond ((fx= k1 0) 2) ((and (fx= k1 2) (fx= (kind-at trs 2) 0)) 3) (t 0))))
+
   ;; Reverses transforms in place on affine !i32-vec (small/non-R5 path); defers final subtract-green or unbundled palette when defer-last > 0.
   ;; Fuses adjacent color -> [subtract-green] -> predictor row-by-row to keep rows hot in L1d.
   (def- inverses! ((buf !i32-vec) (trs (list Transform)) (height i64) (defer-last i64)) -> RgbaReady
-    (cond
-      ((null trs) (make-rgbaready buf nil (i32-vec-make 0 0)))
-      ((and (fx> defer-last 0) (null (cdr trs)) (fx= (transform-kind (car trs)) 2))
-       (make-rgbaready buf t (i32-vec-make 0 0)))
-      ((and (fx> defer-last 0) (null (cdr trs)) (fx= (transform-kind (car trs)) 3) (fx= (transform-shift (car trs)) 0))
-       (make-rgbaready buf nil (transform-aux (car trs))))
-      ((and (not (null (cdr trs))) (fx= (transform-kind (car trs)) 1)
-            (or (fx= (transform-kind (car (cdr trs))) 0)
-                (and (not (null (cdr (cdr trs)))) (fx= (transform-kind (car (cdr trs))) 2)
-                     (fx= (transform-kind (car (cdr (cdr trs)))) 0))))
-       (let* ((wg (if (fx= (transform-kind (car (cdr trs))) 2) 1 0))
-              (ptl (if (fx= wg 1) (cdr (cdr trs)) (cdr trs))))
-         (inverses! (undo-cp! buf (car trs) (car ptl) wg height) (cdr ptl) height defer-last)))
-      (t (inverses! (undo! buf (car trs) height) (cdr trs) height defer-last))))
+    (if (null trs)
+      (make-rgbaready buf nil (i32-vec-make 0 0))
+      (let* ((tr (car trs)) (rest (cdr trs)) (k0 (kind-at trs 0)) (run (cp-run trs k0))
+             (last? (and (fx> defer-last 0) (null rest))))
+        (cond
+          ((and last? (fx= k0 2)) (make-rgbaready buf t (i32-vec-make 0 0)))
+          ((and last? (fx= k0 3) (fx= (transform-shift tr) 0)) (make-rgbaready buf nil (transform-aux tr)))
+          ((fx> run 0)
+           (let ((ptl (if (fx= run 3) (cdr rest) rest)))
+             (inverses! (undo-cp! buf tr (car ptl) (fx- run 2) height) (cdr ptl) height defer-last)))
+          (t (inverses! (undo! buf tr height) rest height defer-last))))))
 
   ;; Copies the first n entries of src into a fresh exact-length affine !i32-vec when public callers expect len == n.
   (def- trim-exact ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
@@ -532,29 +538,28 @@
   ;; Reverses transforms in place on !u8-vec; pack-npx > 0 packs RGBA in place; < 0 defers ALPH transforms.
   (def- inverses-u8! ((buf !u8-vec) (empty u8-vec) (trs (list Transform)) (height i64) (pack-npx i64)) -> RgbaReadyU8
     (let ((zpal (i32-vec-make 0 0)))
-      (cond
-        ((null trs)
-         (let ((b1 (if (fx> pack-npx 0) (u8-vec-swizzle4 buf 0 buf 0 1546 pack-npx) buf)))
-           (make-rgbareadyu8 (freeze-u8v b1) nil zpal)))
-        ((and (null (cdr trs)) (or (fx= (transform-kind (car trs)) 2) (and (fx< pack-npx 0) (fx= (transform-kind (car trs)) 1))))
-         (if (fx> pack-npx 0)
-           (let* (((s0 !u8-vec) (u8-vec-swizzle4 buf 0 buf 0 1546 pack-npx))
-                  (s1 (u8-vec-png-unfilter-row 18 0 s0 0 s0 0 empty 0 pack-npx)))
-             (make-rgbareadyu8 (freeze-u8v s1) nil zpal))
-           (make-rgbareadyu8 (freeze-u8v buf) (fx= pack-npx 0) zpal)))
-        ((and (null (cdr trs)) (fx= (transform-kind (car trs)) 3)
-              (or (fx= (transform-shift (car trs)) 0) (and (fx< pack-npx 0) (fx= (transform-shift (car trs)) 1))))
-         (if (fx> pack-npx 0)
-           (make-rgbareadyu8 (freeze-u8v (unbundle-in-place-u8! buf (swizzle-pal-rgba (transform-aux (car trs)) 0 (i32-vec-make 256 0)) 0 pack-npx)) nil zpal)
-           (make-rgbareadyu8 (freeze-u8v buf) nil (transform-aux (car trs)))))
-        ((and (not (null (cdr trs))) (fx= (transform-kind (car trs)) 1)
-              (or (fx= (transform-kind (car (cdr trs))) 0)
-                  (and (not (null (cdr (cdr trs)))) (fx= (transform-kind (car (cdr trs))) 2)
-                       (fx= (transform-kind (car (cdr (cdr trs)))) 0))))
-         (let* ((wg (if (fx= (transform-kind (car (cdr trs))) 2) 1 0))
-                (ptl (if (fx= wg 1) (cdr (cdr trs)) (cdr trs))))
-           (inverses-u8! (undo-cp-u8! buf empty (car trs) (car ptl) t wg height) empty (cdr ptl) height pack-npx)))
-        (t (inverses-u8! (undo-u8! buf empty (car trs) height) empty (cdr trs) height pack-npx)))))
+      (if (null trs)
+        (let ((b1 (if (fx> pack-npx 0) (u8-vec-swizzle4 buf 0 buf 0 1546 pack-npx) buf)))
+          (make-rgbareadyu8 (freeze-u8v b1) nil zpal))
+        (let* ((tr (car trs)) (rest (cdr trs)) (k0 (kind-at trs 0)) (run (cp-run trs k0))
+               ;; Palette shift of a final color indexing transform, else -1.
+               (psh (if (and (null rest) (fx= k0 3)) (transform-shift tr) -1)))
+          (cond
+            ((and (null rest) (or (fx= k0 2) (and (fx< pack-npx 0) (fx= k0 1))))
+             (if (fx> pack-npx 0)
+               (let* (((s0 !u8-vec) (u8-vec-swizzle4 buf 0 buf 0 1546 pack-npx))
+                      (s1 (u8-vec-png-unfilter-row 18 0 s0 0 s0 0 empty 0 pack-npx)))
+                 (make-rgbareadyu8 (freeze-u8v s1) nil zpal))
+               (make-rgbareadyu8 (freeze-u8v buf) (fx= pack-npx 0) zpal)))
+            ((or (fx= psh 0) (and (fx< pack-npx 0) (fx= psh 1)))
+             (let ((pal (transform-aux tr)))
+               (if (fx> pack-npx 0)
+                 (make-rgbareadyu8 (freeze-u8v (unbundle-in-place-u8! buf (swizzle-pal-rgba pal 0 (i32-vec-make 256 0)) 0 pack-npx)) nil zpal)
+                 (make-rgbareadyu8 (freeze-u8v buf) nil pal))))
+            ((fx> run 0)
+             (let ((ptl (if (fx= run 3) (cdr rest) rest)))
+               (inverses-u8! (undo-cp-u8! buf empty tr (car ptl) t (fx- run 2) height) empty (cdr ptl) height pack-npx)))
+            (t (inverses-u8! (undo-u8! buf empty tr height) empty rest height pack-npx)))))))
 
   ;; Reads VP8L transforms via shared read-transforms-list and decodes main raster via R5 flt=17.
   (def- transforms-u8 ((in h/BitInput) (bit0 i64) (w i64) (height i64) (limit i64) (max-pixels i64)
