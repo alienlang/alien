@@ -2726,6 +2726,25 @@
       (if ok (irv-ok irv d (cat tag "-code") "aarch64" fp code) (irv-neg irv d (cat tag "-code-neg") "aarch64" fp m code))
       (a64-fp-lanes irv d nm (fx+ r 1) hi ok gb fb ci))))
 
+;; A function that takes the address of its own entry installs no catch handler, so it may keep a caller's root register (`x19`,
+;; `rbx`) in a frame that has no counted GC slots across a call that never collects. Beside the address of a local block,
+;; which only a catch handler needs, the AArch64 frame is refused.
+(def- own-entry-saves ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let ((a64 (lambda ((lbl str)) -> str
+               (mir-dump-a64
+                 (list (r16-a64-fn "g" 0 "(movz 0 0 0)" "")
+                       (r16-a64-fn "top" 48
+                         (cat "(stur-x 31 29 -8) (stur-x 19 29 -16) (stur-x 31 29 -24) (stur-x 31 29 -32) (adr-lbl 0 " lbl ") (movz 19 7 0) (movz 0 0 0)"
+                              " (bl \"g\") (lbl 100) (ldur-x 19 29 -16) (movz 0 0 0)")
+                         " (11 (call \"g\") 1)"))))))
+    (irv-cases! irv d "aarch64" nil
+      (:ok "a64-own-entry-x19-save" (funcall a64 "\"top\""))
+      (:neg "a64-local-label-x19-save" "x19 saved outside the counted GC slots at call g under a catch handler" (funcall a64 "100")))
+    (irv-ok irv d "x64-own-entry-rbx-save" "x86-64" nil
+      (mir-dump-x64 t
+        (list (mir-x64-fn t "g" 0 -1 "(4 0 0)" (mir-sig-ii))
+              (mir-x64-fn t "top" 32 24 "(3 5 -16 3) (15 0 \"xfn:top\") (4 3 7) (4 7 0) (4 0 0) (9 \"xfn:g\") (2 3 5 -16) (4 0 0)" (mir-sig-ii)))))))
+
 ;; Dump where `top` compares the word at `[x29-off]` with `k`, lets `g` overwrite it on the equal edge (`br` skips `g`
 ;; otherwise), then loads an element through the table base in `[x29-40]` after the join.
 (def- m1-drop-mir ((off str) (k str) (br str) (ci str)) -> str
@@ -2807,6 +2826,7 @@
     (a64-fp-lanes irv d "lane" 0 31 nil "(fmov-dx 0 31) (fmov-dd 1 R)" "(bl \"g\") (movz 9 4096 0) (str-d 1 9 0) (fmov-dx 0 31)" " (8 (call \"g\") 1)")
     (a64-fp-lanes irv d "frame" 16 31 nil "(ldr-x 10 0 0) (movz 9 4096 0) (str-x 10 9 0)" "(sub-i 0 29 16) (bl \"g\")" " (9 (call \"g\") 1)")
     (a64-fp-lanes irv d "save" 8 15 t "" "(fmov-dx R 31) (str-d R 0 0) (movz 2 5 0) (stur-x 2 29 -24) (ldur-x 2 29 -24) (str-x 2 0 0) (movz 2 0 0)" "")
+    (own-entry-saves irv d)
     ;; A slot that lost its label bit on an equality edge is no longer a table base, even after joining an edge that kept it.
     (irv-cases! irv d "aarch64" nil
       (:neg "m1_cmp0_drop_eslots_overwrite" m-mix (m1-drop-mir "40" "0" ne ci))

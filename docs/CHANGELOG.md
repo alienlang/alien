@@ -105,7 +105,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   In any function it refuses a caller's root register kept in an uncounted stack slot across a call that may collect, or
   across any call or trap once the function has a catch handler. Compiler-emitted programs without C calls verify as
   before; a hand-made dump without C calls may now be refused.
-  [Exact rules and gaps](internals.md#known-issues--open-work).
+  [Exact rules and gaps](internals.md#known-issues--open-work). Two kinds of correct code that this refused at first verify
+  again: some functions with two or more catch handlers, such as `--otel` code that pops scratch registers in the second
+  one, and a function that takes the address of its own entry.
 - **`alien-ir-verify` accepts the newest builtins:** `fd-fchmod`, `proc-spawn-pgrp` and `proc-kill-pgrp` verify on
   x86-64 and AArch64 when called right after a user function, which was refused as a stale argument register. The
   tracing builtins (`trace-event` and the rest of the 25 `--otel` closures) verify as first-class values. The reference

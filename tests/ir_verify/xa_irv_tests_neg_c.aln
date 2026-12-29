@@ -2423,6 +2423,76 @@
                               (xav-xc-exp '(s4 (movz 0 8 0) (bl "xfn_Helper") r4 epi) (xav-xc-a64-segs)))))
     (if x64 '("xfn_Helper" 0 32 t ((0 "xfn_Helper") (1 0 7) (21))) '("xfn_Helper" 0 32 t ((lbl "xfn_Helper") (ret))))))
 
+;; Dump for either target of `xfn_h`, which saves the root registers in counted slots, installs a catch record, pops it, and does
+;; the same again with a second handler, in which `hb` runs; `tail` runs after both. The first handler counts as installed on
+;; every later call, so its block joins states with and without the second one, whose stack pointer must stay known.
+(def- xav-xc-two-catch ((x64 bool) (md str) (hb list) (tail list)) -> list
+  (let* ((s0 (append (if x64 (xav-xc-x64-segs) (xav-xc-a64-segs)) (list (cons 'hb hb) (cons 'tail tail))))
+         (x-in (lambda ((h i64) (ok i64)) -> list
+                 (list '(70 1 208) '(10 1 0) (list 5 "e" ok) '(4 0 8) 'r3 'epi (list 0 ok) '(70 2 0) '(11 2 8704) '(3 2 0 1) '(3 2 8 5)
+                   '(3 2 16 4) (list 15 0 h) '(3 2 24 0) '(71 208 2))))
+         (a-in (lambda ((h str) (li str) (lg str)) -> list
+                 (list '(ldr-x 1 28 208) (list 'cbz 1 li) '(add-i 2 1 32) '(add-i12 0 28 15) '(add-i 0 0 1952) '(cmp-r 2 0)
+                   '(bcond "cs" "rt_err_catch_depth") (list 'b lg) (list 'lbl li) '(add-i12 2 28 2) '(add-i 2 2 512) (list 'lbl lg)
+                   '(stp-off 1 29 2 0) '(mov-rr 0 31) '(str-x 0 2 16) (list 'adr-lbl 0 h) '(str-x 0 2 24) '(str-x 2 28 208))))
+         (segs (append s0
+                 (if x64
+                   (list (cons 'in1 (funcall x-in 12 9)) (cons 'in2 (funcall x-in 15 10)) '(pop (4 0 8) (70 11 208) (2 11 11 0) (71 208 11)))
+                   (list (cons 'in1 (funcall a-in ".Lh1" ".Li1" ".Lg1")) (cons 'in2 (funcall a-in ".Lh2" ".Li2" ".Lg2"))
+                     '(pop (ldr-x 16 28 208) (ldr-x 16 16 0) (str-x 16 28 208) (movz 0 7 0))
+                     '(sd (stp-off 24 23 29 -7) (stur-x 25 29 -72) (stp-d-off 9 8 29 -11) (stp-d-off 11 10 29 -13) (stp-d-off 13 12 29 -15) (stp-d-off 15 14 29 -17))
+                     '(rd (ldp-off 24 23 29 -7) (ldur-x 25 29 -72) (ldp-d-off 9 8 29 -11) (ldp-d-off 11 10 29 -13) (ldp-d-off 13 12 29 -15)
+                          (ldp-d-off 15 14 29 -17))))))
+         (is (if x64
+               '((0 "xfn_h") (18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (12 4 40) in1 len pop (7 13) (0 12) (4 0 8) (0 13)
+                 in2 len pop (7 16) (0 15) r3 hb (0 16) tail (4 0 8) r3 epi)
+               '((lbl "xfn_h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (movz 16 4 0) (stur-x 16 29 -8) (sub-i 31 31 112)
+                 (stp-off 20 19 29 -3) (stp-off 22 21 29 -5) sd in1 len pop (b ".Lj1") (lbl ".Lh1") (movz 0 7 0) (lbl ".Lj1")
+                 in2 len pop (b ".Lj2") (lbl ".Lh2") r4 rd hb (lbl ".Lj2") tail (movz 0 7 0) r4 rd epi))))
+    (xav-xc-dump x64 md nil nil (list (list "xfn_h" (if x64 3 4) (if x64 80 176) t (xav-xc-exp (xav-xc-exp is segs) segs))))))
+
+;; Cases `(name dump want)` of xav-xc-two-catch: a word that the second handler pushed and popped, or `rax`/`x0`, may go to an
+;; uncounted slot, but no root register may, by a push, through a pop, or by a store after both handlers.
+(def- xav-xc-two-catch-cases ((x64 bool) (md str)) -> list
+  (let* ((w (cat "R4 violation: callee-saved GC root reg " (if x64 "rbx" "x19") " saved outside the counted GC slots at call rt_"))
+         (hb (if x64 '((4 0 8) (18 0) (18 0) len (19 0) (19 0)) '((movz 0 7 0) (stp-pre 0 0 31 -2) len (ldp-post 0 1 31 2))))
+         (st (if x64 '(3 5 -48 0) '(stur-x 0 29 -144))) (trap (if x64 '((10 7 7) (5 "e" "rt_prim_oob")) '((cbz 0 "rt_prim_oob"))))
+         (row (lambda ((nm str) (h list) (tl list) (want str)) -> list (list nm (xav-xc-two-catch x64 md h tl) want))))
+    (list
+      (funcall row "two-catch" hb (cons st trap) "")
+      (funcall row "two-catch-gc" hb (cons st (if x64 '(r3 cc) '(r4 cc))) "")
+      (funcall row "two-catch-push" (if x64 '((18 3) (18 3) len (19 0) (19 0)) '((stp-pre 19 19 31 -2) len (ldp-post 0 1 31 2))) trap w)
+      (funcall row "two-catch-pop" (if x64 '((18 3) (18 3) (19 0) (19 0)) '((stp-pre 19 19 31 -2) (ldp-post 0 1 31 2))) (cons st trap) w)
+      (funcall row "two-catch-store" hb (append (if x64 '(r3 (1 0 3)) '(r4 (mov-rr 0 19))) (cons st (cons (if x64 '(4 0 8) '(movz 0 7 0)) trap))) w))))
+
+;; Cases `(name dump want)` of a function that takes the address of its own entry. The entry is a function pointer and no catch
+;; handler, so an uncounted save may cross a call that never collects, or a trap, but no call that collects; a catch record
+;; that names the entry is refused; and beside a true handler the save is refused at every call.
+(def- xav-xc-own-entry-cases ((x64 bool) (md str)) -> list
+  (let* ((fn (lambda ((mid list)) -> list
+               (xav-xc-dump x64 md nil nil
+                 (list (list "xfn_xc" 0 80 t
+                         (if x64
+                           (append '((0 "xfn_xc") (18 5) (1 5 4) (20 0) (12 4 24) (3 5 -16 3) (4 3 8) (15 0 "xfn_xc") (4 0 8))
+                             (xav-xc-exp (append mid '((2 3 5 -16) epi)) (xav-xc-x64-segs)))
+                           (append '((lbl "xfn_xc") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (movz 16 0 0) (stur-x 16 29 -8) (stur-x 19 29 -24)
+                                     (adr-lbl 0 "xfn_xc") (movz 0 7 0))
+                             (xav-xc-exp (append mid '((ldur-x 19 29 -24) epi)) (xav-xc-a64-segs)))))))))
+         (trap (if x64 '((10 7 7) (5 "e" "rt_prim_oob")) '((cbz 0 "rt_prim_oob"))))
+         (ctch (lambda ((mid list)) -> list
+                 (if x64 (nth 4 (car (nth 4 (xav-xc-catch-dump md 0 (xav-xc-catch-uncounted) (xav-xc-exp mid (xav-xc-x64-segs))))))
+                   (append '((lbl "xfn_h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (movz 16 0 0)) (xav-xc-exp (xav-xc-a64-catch-body '(hdr0) mid) (xav-xc-a64-segs))))))
+         (hd (if x64 '(15 0 12) '(adr-lbl 0 ".Lh"))) (own (if x64 '(15 0 "xfn_h") '(adr-lbl 0 "xfn_h")))
+         (reg (if x64 "rbx" "x19")) (h-fn (lambda ((is list)) -> list (xav-xc-dump x64 md nil nil (list (list "xfn_h" 0 (if x64 80 160) t is))))))
+    (list
+      (list "own-entry" (funcall fn '(len)) "")
+      (list "own-entry-trap" (funcall fn trap) "")
+      (list "own-entry-gc" (funcall fn '(cc)) (xav-xc-why-out reg))
+      (list "own-entry-handler" (funcall h-fn (reverse (xav-list-fold (lambda ((acc list) i) -> list (cons (if (equal i hd) own i) acc)) nil (funcall ctch '(len)))))
+        (if x64 "catch record handler is not a local code label" "catch record field store outside the verified catch-enter sequence"))
+      (list "own-entry-catch" (funcall h-fn (funcall ctch (list own (if x64 '(4 0 8) '(movz 0 7 0)) 'len)))
+        (cat "R4 violation: callee-saved GC root reg " reg " saved outside the counted GC slots at call rt_b_len under a catch handler")))))
+
 ;; Dumps `(name dump want)` for either target that need more than one body: AIR-L blocks of xav-xc-reach-rows, an AIR-H call that
 ;; AIR-L dropped, a frame whose prologue writes fewer slots than its metadata claims, and `xfn_xc` keeping a caller's
 ;; root register in an uncounted slot around a call of a function that collects without a plain call: through a tail or
@@ -2433,7 +2503,10 @@
                               (cons (list (nth 0 r) (xav-xc-dump x64 md nil (list 'air-module 'm (append '(func xfn_xc ((a val)) -> (val) (attrs)) (nth 1 r))) (xav-xc-quiet x64 k k))
                                       (nth 2 r)) acc))
                nil (xav-xc-reach-rows)))
-         (bodies (if x64 (list (cons "callee-catch" (nth 4 (car (nth 4 (xav-xc-catch-dump md 3 '((18 3) (18 14) (18 15) (12 4 8)) '((10 7 7) (5 "e" "rt_prim_oob"))))))))
+         (self (lambda ((nm str) (xs list)) -> list
+                 (cons nm (append '((0 "xfn_h") (18 5) (1 5 4) (20 0) (12 4 8) (15 0 "xfn_h") (4 0 8)) (xav-xc-exp xs (xav-xc-x64-segs))))))
+         (bodies (if x64 (list (funcall self "callee-ok-self" '(len epi)) (funcall self "callee-self-gc" '(cc epi))
+                           (cons "callee-catch" (nth 4 (car (nth 4 (xav-xc-catch-dump md 3 '((18 3) (18 14) (18 15) (12 4 8)) '((10 7 7) (5 "e" "rt_prim_oob"))))))))
                    (xav-xc-a64-callee-rows)))
          (nm (if x64 "xfn_h" "xfn_xd")))
     (append
@@ -2445,7 +2518,7 @@
         (list "airh-same-calls" (xav-xc-dump x64 md dead dead (xav-xc-quiet x64 k k)) "")
         (list "own-callee-case" (xav-xc-dump x64 md nil (append (xav-xc-c-mod nil 'xfn_Helper nil 1) '((func xfn_Helper ((a val)) -> (val) (attrs) (block entry ((a val)) (ret a)))))
                                  (xav-xc-case-mir x64)) (xav-xc-why-name "xfn_helper")))
-      (append r1
+      (append (append (xav-xc-two-catch-cases x64 md) (append (xav-xc-own-entry-cases x64 md) r1))
         (xav-list-fold (lambda ((acc list) b) -> list
                          (cons (list (car b)
                                  (xav-xc-dump x64 md nil nil
@@ -2474,6 +2547,8 @@
         '((ldur-x 16 9 4) (br 16)))
       (cons "callee-catch" (append '((lbl "xfn_xd") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (movz 16 4 0))
                              (xav-xc-exp (xav-xc-a64-catch-body '((stur-x 16 29 -8)) '((cbz 0 "rt_prim_oob"))) (xav-xc-a64-segs))))
+      (funcall tail (funcall fn "callee-ok-self" '((adr-lbl 10 "xfn_xd") (movz 10 0 0) len)) '((ret)))
+      (funcall tail (funcall fn "callee-self-gc" '((adr-lbl 10 "xfn_xd") (movz 10 0 0) cc)) '((ret)))
       (funcall tail (funcall fn "callee-ok-guard" nil) '((adr-lbl 10 "xfn_xe") (movz 11 0 0) (b "rt_tail_guard")))
       (funcall tail (funcall fn "callee-ok-trap" nil) '((cbz 0 "rt_prim_oob") (ret))))))
 
@@ -2510,6 +2585,24 @@
          (calls nil '((ldur-x 16 31 16) (blr 16))) (calls nil '((ldur-x 17 9 4) (blr 16))) (calls nil '((ldur-x 16 9 4) (ldur-x 16 31 16) (blr 16)))
          (not (calls nil '((ldur-x 16 9 4) (blr 16)))) (not (calls nil '((ldur-x 16 9 4) (mov-rr 0 3) (movz 1 7 0) (blr 16))))
          (not (calls nil '((ldur-x 16 9 4) (stp-off 0 16 31 2) (movz 16 8 0) (ldur-x 16 31 24) (blr 16)))))))
+
+;; True when a join of two states keeps every handler that either path installed, with its stack pointer, in both orders, and
+;; makes the stack pointer unknown when the paths differ. An edge to a handler with an unknown one is never dropped. No
+;; dump can show this: both verifiers refuse a join of paths with different catch records.
+(def xav-xc-hs-unit-ok () -> bool
+  (let* ((unk (xav-xc-unk))
+         (hs (lambda ((ps list)) -> map (xav-list-fold (lambda ((m map) p) -> map (put m (car p) (cdr p))) (map) ps)))
+         (st (lambda ((ps list)) -> vec (vec (put (map) 4 -96) (map) 0 3 1 (map) (funcall hs ps) 16)))
+         (ok (lambda ((a list) (b list) (want list)) -> bool
+               (let ((w (funcall hs want)))
+                 (and (xav-a64-gc-imap-eq-p (at (xav-xc-join (funcall st a) (funcall st b)) 6) w)
+                      (xav-a64-gc-imap-eq-p (at (xav-xc-join (funcall st b) (funcall st a)) 6) w)))))
+         (edges (lambda ((sp i64) (ps list)) -> i64
+                  (xav-list-len (xav-xc-hnd-edges (vec t) (put (funcall st ps) 0 (put (map) 4 sp)) nil)))))
+    (and (ok nil '((3 . -72)) '((3 . -72))) (ok '((3 . -72)) '((3 . -72)) '((3 . -72))) (ok '((3 . -72)) '((5 . -88)) '((3 . -72) (5 . -88)))
+         (ok '((3 . -72)) '((3 . -88) (5 . -72)) (list (cons 3 unk) '(5 . -72))) (ok '((3 . -72)) (list (cons 3 unk)) (list (cons 3 unk)))
+         (ok nil (list (cons 3 unk)) (list (cons 3 unk)))
+         (fx= (edges -96 '((3 . -72) (5 . -88))) 2) (fx= (edges -80 '((3 . -72) (5 . -88))) 1) (fx= (edges 0 (list (cons 3 unk) '(5 . -88))) 1))))
 
 ;; Negative x86-64 fixtures `air-mir-neg-xc-NAME` of xav-xc-x64-neg-rows, with their expected reasons in xav-air-neg-xc-row-expected.
 (def- xav-air-neg-xc-row-cases () -> list

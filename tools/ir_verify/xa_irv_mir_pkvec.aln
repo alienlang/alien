@@ -526,7 +526,7 @@
   (let* ((dflt (fxor (at a 2) (at b 2)))
          (adr (xav-xc-adr-join (at a 0) (at b 0)))
          (s0 (vec adr (map) dflt (if (fx< (at a 3) (at b 3)) (at a 3) (at b 3)) (fxor (at a 4) (at b 4))
-               (xav-a64-gc-imap-inter (at a 5) (at b 5)) (xav-xc-adr-join (at a 6) (at b 6)) (fxor (at a 7) (at b 7))))
+               (xav-a64-gc-imap-inter (at a 5) (at b 5)) (xav-xc-hs-join (at a 6) (at b 6)) (fxor (at a 7) (at b 7))))
          (f (lambda ((s vec) (k i64) _c) -> vec
               (xav-xc-set-cls s k (xav-xc-u2 (xav-xc-cls a k) (xav-xc-cls b k))))))
     (map-fold f (map-fold f s0 (at a 1)) (at b 1))))
@@ -534,6 +534,11 @@
   (let ((one (lambda ((m xai-int-int-map) (k i64) _v) -> xai-int-int-map
                (if (and (has a k) (has b k) (fx= (get a k) (get b k))) (put m k (get a k)) (put m k (xav-xc-unk))))))
     (if (eq a b) a (map-fold one (map-fold one (map) a) b))))
+;; Join of two handler maps. A handler that only one path installed resumes there with that path's stack pointer; one that both
+;; installed with different stack pointers has an unknown one.
+(def- xav-xc-hs-join ((a xai-int-int-map) (b xai-int-int-map)) -> xai-int-int-map
+  (if (eq a b) a
+    (map-fold (lambda ((m xai-int-int-map) (k i64) (v i64)) -> xai-int-int-map (put m k (if (fx= (get-or m k v) v) v (xav-xc-unk)))) a b)))
 (def- xav-xc-st-eq-p ((a vec) (b vec)) -> bool
   (and (fx= (at a 2) (at b 2)) (fx= (at a 3) (at b 3)) (fx= (at a 4) (at b 4))
        (xav-a64-gc-imap-eq-p (at a 1) (at b 1)) (xav-a64-gc-imap-eq-p (at a 0) (at b 0))
@@ -541,9 +546,10 @@
 
 ;;; ---- Catch handlers, jump tables and functions that never collect ----
 
-;; True when `ins` takes the address of a local label (block map `l2b`), which only the installation of a catch handler needs.
+;; True when `ins` takes the address of a local label (block map `l2b`) other than the entry block, which only the installation
+;; of a catch handler needs. The entry is a function pointer: both verifiers refuse a catch record that names it as handler.
 (def xav-xc-catch-ins-p ((x64 bool) (ins list) (l2b xai-str-int-map)) -> bool
-  (and (if x64 (fx= (car ins) 15) (or (eq (car ins) 'adr-lbl) (eq (car ins) 'adr-lbl-add))) (has l2b (xav-lbl-key (xav-i2 ins)))))
+  (and (if x64 (fx= (car ins) 15) (or (eq (car ins) 'adr-lbl) (eq (car ins) 'adr-lbl-add))) (fx> (get-or l2b (xav-lbl-key (xav-i2 ins)) 0) 0)))
 
 ;; Jump tables `((label target...) ...)` of MIR entry `fe`, and those tables that the indirect jump at `i` through register
 ;; `r` dispatches on (nil when it is no dispatch on a table with local targets only).
