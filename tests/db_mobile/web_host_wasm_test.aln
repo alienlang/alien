@@ -1,10 +1,14 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/web_host_wasm_test.aln -- Native -O1/-O2/GC64K parity & zero-import/zero-custom Wasm32
 ;;; verification suite for ext/db_mobile/web/{web_host_codec,web_host_state,web_host_wasm}.aln.
+;;; Also runs paired accept/refuse checks of segment readback, seal windows, the destruction gate
+;;; and the lifecycle planner in every native tier and as a wasm32-wasi program under Node.
 ;;; Prints 0 on pass, 1 on fail.
 
 (import sh :as sh)
+(import str :as s)
 (import step.web_wasm_binary)
+(import step.web_wasm_mv)
 (import step.web_wasm_parity)
 
 ;; Locate Alien checkout root containing ext/db_mobile/web/web_host_wasm.aln.
@@ -15,7 +19,142 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; CLI entrypoint: run zero-import/zero-custom Wasm32 check and native -O1/-O2/GC64K parity check.
+;; Driver helpers that build a two-table row segment and pull it through the readback verifier.
+(def- seg-driver-src () -> str
+  (cat
+    "(import web_host_codec :as wc)\n(import web_host_state :as ws)\n(import web_host_seg :as wg)\n"
+    "(import web_host_opfs :as wo)\n(import web_host_ctl :as wctl)\n"
+    "(def- u32s! ((b int) (p i64) (xs (list i64))) -> i64 !ffi\n"
+    "  (if (null xs) p (progn (wc/write-u32-le! b p (car xs)) (u32s! b (fx+ p 4) (cdr xs)))))\n"
+    "(def- crc! ((b int) (n i64)) -> i64 !ffi (wc/web-crc32c-update 0 b n))\n"
+    ;; One table: its key, two row offsets and a two-byte row, starting at payload offset p.
+    "(def- table! ((b int) (p i64)) -> i64 !ffi\n"
+    "  (ffi-write-u64 b (fx+ 80 p) 5) (u32s! b (fx+ 88 p) (list (fx+ p 16) (fx+ p 18))))\n"
+    ;; File of ADMS version ver whose second table has id tid2, with pad bytes that no table owns.
+    ;; The payload is 122 + pad bytes: header 24, schema 14, directory 48, two 18-byte tables.
+    ;; Returns the CRC a manifest records: the version 1 trailer or the version 2 footer checksum.
+    "(def- seg! ((b int) (ver i64) (tid2 i64) (pad i64)) -> i64 !ffi\n"
+    "  (let* ((n (fx+ 122 pad)) (end (fx+ 80 n)) (ft (ffi-ptr-add b end)))\n"
+    "    (ffi-zeroize! b 512) (u32s! b 0 (list 1397572673 ver 2)) (ffi-write-u64 b 64 n)\n"
+    "    (u32s! b 80 (list 1397900353 2 2 38 86 14 1129530433 1))\n"
+    "    (u32s! b 118 (list 1 0 1 86 94 104 tid2 0 1 104 112 122)) (table! b 86) (table! b 104)\n"
+    "    (if (fx= ver 1) (let ((c (crc! b end))) (wc/write-u32-le! b end c) c)\n"
+    "      (let* ((_ (u32s! ft 0 (list 1112360001 65536 1 0 (crc! (ffi-ptr-add b 80) n))))\n"
+    "             (c (wc/web-crc32c-update (crc! b 80) ft 20)))\n"
+    "        (wc/write-u32-le! ft 20 c) c))))\n"
+    ;; Serve each read request from b until the verifier asks for end of file (2) or refuses.
+    "(def- pull ((st int) (b int) (rq int) (rc i64)) -> i64 !ffi\n"
+    "  (if (not (fx= rc 1)) rc\n"
+    "    (pull st b rq (wg/web-seg-verify-step st (ffi-ptr-add b (ffi-read-u32 rq 0))\n"
+    "                                          (ffi-read-u32 rq 4) rq))))\n"
+    "(def- verify ((st int) (b int) (rq int) (ver i64) (tid2 i64) (pad i64) (flip i64)) -> i64\n"
+    "    !ffi\n"
+    "  (let ((c (fxxor (seg! b ver tid2 pad) flip)) (n (fx+ (if (fx= ver 1) 206 226) pad)))\n"
+    "    (pull st b rq (wg/web-seg-verify-init st n c 2 ver 0 rq))))\n"))
+
+;; Driver helpers for the planners, then one line per check: label, accepted case, refused case.
+(def- pair-driver-src () -> str
+  (cat (seg-driver-src) (native-driver-mv-src)
+    "(def- show ((label str) (xs (list i64)) (acc str)) -> i64 !io\n"
+    "  (if (null xs) (progn (print (cat label acc)) 0)\n"
+    "    (show label (cdr xs) (cat acc \" \" (str (car xs))))))\n"
+    ;; Planned window: return code, required LSN, end LSN, and whether the end is the recorded one.
+    "(def- window ((o int) (cur-end i64)) -> (list i64) !ffi\n"
+    "  (let ((rc (ws/web-plan-seal-log-window 1 cur-end 50 100 o 20)))\n"
+    "    (list rc (ffi-read-i64-fx o 0) (ffi-read-i64-fx o 8) (ffi-read-u32 o 16))))\n"
+    ;; Gate as return code, mode and class when only .stable decodes, on a power-safe adapter.
+    "(def- gate ((b int) (o int) (stable i64)) -> (list i64) !ffi\n"
+    "  (ffi-zeroize! b 16) (wc/write-u32-le! b 0 8)\n"
+    "  (ffi-write-u16 b 4 514) (ffi-write-u16 b 10 stable)\n"
+    "  (let ((rc (ws/web-resolve-destroy-gate b 16 o 3)))\n"
+    "    (list rc (ffi-read-u8 o 0) (ffi-read-u8 o 1))))\n"
+    ;; Open plan over one edition: return length, action count, then the first action's op.
+    "(def- open-plan ((b int) (o int) (state i64)) -> (list i64) !ffi\n"
+    "  (ffi-zeroize! b 12) (ffi-write-u8 b 0 state) (ffi-zeroize! o 32)\n"
+    "  (let ((rc (wo/web-opfs-plan-lifecycle 1 1 1 b 12 0 0 0 t o 128)))\n"
+    "    (list rc (ffi-read-u32 o 0) (ffi-read-u8 o 16))))\n"
+    ;; Prefix of WAL action act at log sequence 7: reply length, format override, next sequence.
+    "(def- wal-prefix ((b int) (o int) (st int) (act i64)) -> (list i64) !ffi\n"
+    "  (ffi-zeroize! o 32)\n"
+    "  (let ((rc (wctl/web-ctl 55 b (w-int b (w-int b (w-list b 0 2) act) 7) st o 128)))\n"
+    "    (list rc (ffi-read-i64-fx o 6) (ffi-read-i64-fx o 15))))\n"
+    "(def xa-cli-main () -> i64 (!io !ffi)\n"
+    "  (let* ((st (ffi-alloc-buf 4608)) (b (ffi-alloc-buf 512)) (o (ffi-alloc-buf 128)))\n"
+    "    (show \"v1-manifest-crc\" (list (verify st b o 1 2 0 0) (verify st b o 1 2 0 1)) \"\")\n"
+    "    (show \"v2-manifest-crc\" (list (verify st b o 2 2 0 0) (verify st b o 2 2 0 1)) \"\")\n"
+    "    (show \"repeated-table-id\" (list (verify st b o 1 9 0 0) (verify st b o 1 1 0 0)) \"\")\n"
+    "    (show \"unowned-row-bytes\" (list (verify st b o 2 9 0 0) (verify st b o 2 9 2 0)) \"\")\n"
+    "    (show \"window-recorded-end\" (append (window o 49) (window o 40)) \"\")\n"
+    "    (show \"gate-stable-only\" (append (gate b o 0) (gate b o 257)) \"\")\n"
+    "    (show \"open-corrupt-edition\" (append (open-plan b o 2) (open-plan b o 4)) \"\")\n"
+    "    (show \"wal-action-range\" (append (wal-prefix b o st 2) (wal-prefix b o st 3)) \"\")\n"
+    "    (ffi-free-buf st 4608) (ffi-free-buf b 512) (ffi-free-buf o 128) 0))\n"))
+
+;; Expected driver output. An accepted segment ends on the end-of-file probe (2).
+(def- pair-lines () -> (list str)
+  (list "v1-manifest-crc 2 -3"
+        "v2-manifest-crc 2 -4"
+        "repeated-table-id 2 -7"
+        "unowned-row-bytes 2 -10"
+        "window-recorded-end 0 49 49 1 0 49 49 0"
+        "gate-stable-only 0 0 0 0 2 2"
+        "open-corrupt-edition 24 1 7 -4 0 0"
+        "wal-action-range 23 2 8 -1 0 0"))
+
+;; Compare the driver's lines with the expected ones and report the first that differs.
+(def- check-lines ((tier str) (got (list str)) (want (list str))) -> i64 !io
+  (cond
+    ((and (null got) (null want)) (print (cat "[PASS] web host accept/refuse pairs " tier)) 0)
+    ((and (not (null got)) (not (null want)) (equal (car got) (car want)))
+     (check-lines tier (cdr got) (cdr want)))
+    (t (print-err (cat "[FAIL] web_host_wasm_test pairs " tier ": want \""
+                       (if (null want) "" (car want)) "\", got \""
+                       (if (null got) "" (car got)) "\"")) 1)))
+
+;; Minimal Node loader for a wasm32-wasi program.
+(def- wasi-loader-src () -> str
+  (cat "import fs from 'node:fs';\nimport { WASI } from 'node:wasi';\n"
+       "const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n"
+       "const mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
+       "const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\n"
+       "process.exitCode = wasi.start(inst);\n"))
+
+;; Build the driver with one tier's flags, run it with argv prefix pre, and check its whole output.
+(def- run-pair-tier ((root str) (wd str) (tier str) (flags (list str)) (pre (list str))) -> i64
+    (!io !fs-ro !exec)
+  (let* ((out (sh/path-join wd "pairs.out"))
+         (b (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--strict-types"
+                                       "--lib-dir" (sh/path-join root "lib")
+                                       "--lib-dir" (sh/path-join root "ext/db_mobile/web")
+                                       "--file" (sh/path-join wd "pairs.aln"))
+                                 (append flags (list out))) "")))
+    (if (not (fx= (at b 0) 0))
+      (progn (print-err (cat "[FAIL] web_host_wasm_test pairs " tier " build: " (at b 1) (at b 2)))
+             1)
+      (let ((r (sh/exec-cmd (append pre (list out)) "")))
+        (if (fx= (at r 0) 0)
+          (check-lines tier (s/split-lines (s/trim (at r 1))) (pair-lines))
+          (progn
+            (print-err (cat "[FAIL] web_host_wasm_test pairs " tier " run: " (at r 1) (at r 2)))
+            1))))))
+
+;; Run the pairs in every native tier, then under Node, stopping at the first failure.
+(def- run-pair-tiers ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((node (sh/sys-which "node")) (mjs (sh/path-join wd "wasi.mjs")))
+    (write-file (sh/path-join wd "pairs.aln") (pair-driver-src))
+    (write-file mjs (wasi-loader-src))
+    (cond
+      ((not (fx= (run-pair-tier root wd "-O1" (list "-O1" "--out-elf") nil) 0)) 1)
+      ((not (fx= (run-pair-tier root wd "-O2" (list "-O2" "--out-elf") nil) 0)) 1)
+      ((not (fx= (run-pair-tier root wd "-Os" (list "-Os" "--out-elf") nil) 0)) 1)
+      ((not (fx= (run-pair-tier root wd "GC64K" (list "-O2" "--gc-size" "65536" "--out-elf") nil)
+                 0)) 1)
+      ((or (null node) (equal (sh/getenv "DB_MOBILE_NO_WASM") "1"))
+       (print "[SKIP] web_host_wasm_test pairs wasm32-wasi: node or wasm unavailable") 0)
+      (t (run-pair-tier root wd "wasm32-wasi" (list "--target" "wasm32-wasi" "-O2" "--out-obj")
+                        (list node "--no-warnings" mjs))))))
+
+;; CLI entrypoint: run the zero-import Wasm32 check, native parity, then the accept/refuse pairs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
@@ -23,7 +162,8 @@
       (progn (print-err "[FAIL] web_host_wasm_test: run from Alien checkout") (print 1) 1)
       (let* ((wd (sh/mktemp-dir "dbm-web-host-test"))
              (rc1 (verify-wasm-binary root wd))
-             (rc2 (if (fx= rc1 0) (run-parity-tiers root wd) rc1)))
+             (rc2 (if (fx= rc1 0) (run-parity-tiers root wd) rc1))
+             (rc3 (if (fx= rc2 0) (run-pair-tiers root wd) rc2)))
         (sh/rm-rf wd)
-        (print rc2)
-        rc2))))
+        (print rc3)
+        rc3))))
