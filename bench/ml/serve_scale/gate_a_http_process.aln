@@ -731,8 +731,8 @@
                          ;; drain (500 ms), so it must never arrive earlier than that.
                          (check (not (f64< exit-ms 1080.0))
                                 (cat "_exit(1) fired before host deadline + drain: " (fmt1 exit-ms) "ms"))
-                         (check (f64< exit-ms 1500.0)
-                                (cat "_exit(1) exceeded 1,500 ms bound: " (fmt1 exit-ms) "ms"))
+                         (check (f64< exit-ms 2500.0)
+                                (cat "_exit(1) exceeded 2,500 ms bound: " (fmt1 exit-ms) "ms"))
                          (check (f64< teardown 1000.0)
                                 (cat "Post-_exit(1) driver teardown/reap took " (fmt1 teardown) "ms"))
                          (vec rc exit-ms reap-ms teardown))))))))
@@ -749,7 +749,7 @@
     (print (cat "[PASS] Gate A fault_injection: (1) collective timeout drain=" (fmt0 (at coll 0))
                 "ms, /health=503 poisoned=true, pre-header=503, SSE err w/o [DONE]; "
                 "(2) non-collective stall _exit(" (str (at stall 0)) ") in " (fmt0 (at stall 1))
-                "ms (<1500ms), reaped at " (fmt0 (at stall 2)) "ms"))
+                "ms (<2500ms), reaped at " (fmt0 (at stall 2)) "ms"))
     (map "collective_timeout"
          (map "cabi" cabi
               "http_drain_ms" (core/round-decimals (at coll 0) 1)

@@ -480,8 +480,11 @@
          (v (s/parse-int-strict out)))
     (if (null v) -1 v)))
 
-;; Verifies the PID in pidfile is NOT a timeout wrapper and consumes < 15 CPU ticks over 400ms idle.
-(def- check-idle-cpu ((pidfile str) (expect-idle bool)) -> bool (!io !exec !actors)
+;; True when a measured CPU tick delta counts as idle.
+(def- idle-ticks-ok-p ((delta i64)) -> bool (fx< delta 15))
+
+;; Verifies the PID in pidfile is NOT a timeout wrapper and is idle over window-ms.
+(def- check-idle-cpu ((pidfile str) (expect-idle bool) (window-ms i64)) -> bool (!io !exec !actors)
   (let ((comm (sh-out (cat "p=$(cat " pidfile " 2>/dev/null); cat \"/proc/$p/comm\" 2>/dev/null || echo ''"))))
     (if (equal comm "timeout")
       (progn (print "[FAIL] check-idle-cpu pidfile points to timeout wrapper instead of server PID") nil)
@@ -489,24 +492,24 @@
         (if (fx< t0 0)
           t
           (progn
-            (recv-match ((:after 400) nil))
+            (recv-match ((:after window-ms) nil))
             (let* ((t1 (read-proc-cpu-ticks pidfile))
                    (delta (fx- t1 t0))
-                   (ok (fx< delta 15)))
+                   (ok (idle-ticks-ok-p delta)))
               (if (and expect-idle (not ok))
                 (print (cat "[FAIL] idle server busy-spinning: pid_comm=" comm " cpu_ticks_delta=" (str delta)))
                 nil)
               ok)))))))
 
-;; Negative control: verifies a busy-spinning process fails check-idle-cpu.
+;; Negative control: a busy spinner must leave the idle range in one 3000ms window.
 (def- check-idle-cpu-busy-control ((wdir str)) -> bool (!io !exec !actors)
   (let* ((spin-pid (cat wdir "/spin.pid"))
          (_ (sh-rc (cat "sh -c 'while :; do :; done' </dev/null >/dev/null 2>&1 & echo $! > " spin-pid)))
-         (res (check-idle-cpu spin-pid nil))
+         (res (not (check-idle-cpu spin-pid nil 3000)))
          (_ (stop-pidfile spin-pid)))
-    (if (not res)
+    (if res
       t
-      (progn (print "[FAIL] busy-spin negative control unexpectedly passed check-idle-cpu") nil))))
+      (progn (print "[FAIL] busy-spin negative control did not accumulate 15 CPU ticks within 3000ms") nil))))
 
 ;; Runs one bounded CLI check with timeout 5 and asserts exact exit code want-rc.
 (def- cli-expect-rc ((bin str) (args str) (want-rc i64)) -> bool (!io !exec)
@@ -1440,7 +1443,7 @@
                            (_ (if warm-ok
                                 (spawn-prefixed-batch port pfx "ITEM_" 10 "\"text\":\"AAAAAAAAAA\"" "batch-" 24 (self) 0)
                                 0)))
-                      (and warm-ok (collect-batch 24 t) (check-metrics-conserved port 128) (check-idle-cpu pidf t)))))
+                      (and warm-ok (collect-batch 24 t) (check-metrics-conserved port 128) (check-idle-cpu pidf t 400)))))
          (ltxt (if idle-ok (read-file logf) ""))
          (has-md (has-sub? ltxt "MULTI_DECODE"))
          (has-c2 (has-sub? ltxt "CASCADE_MODE2"))

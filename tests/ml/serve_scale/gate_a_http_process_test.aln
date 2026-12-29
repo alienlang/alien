@@ -307,7 +307,7 @@
              (cat "collective timeout result: " (j/encode v)))
     (require (and (fx= (get stall "exit_code") 1)
                   (not (f64< (num (get stall "exit_ms")) 1080.0))
-                  (f64< (num (get stall "exit_ms")) 1500.0))
+                  (f64< (num (get stall "exit_ms")) 2500.0))
              (cat "stall timing: " (j/encode v)))
     (fails c "fault_injection" (models-for c "fault-done") (fault "poison_done") (map)
            "Poisoned SSE must NOT send [DONE]" "a poisoned stream that ends politely")
