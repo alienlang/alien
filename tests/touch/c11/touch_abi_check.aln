@@ -10,6 +10,7 @@
 (import abi_mods.layout_probe :as probe)
 (import touch.wasm_abi :only (wasm-abi-rows))
 (import touch_abi :only (abi-table built-fn))
+(import abi_objs :as abi)
 (import uikit.ios_host_pins :only (pin-structs pin-consts))
 
 ;; A mismatch names a concrete ABI row and shows both independent values.
@@ -102,6 +103,10 @@
 (def- anim-record? ((name str)) -> bool
   (member name '("AmAnimEngine" "AmAnimOut" "AmAnimHandle" "AmSpringConfig" "AmDecayConfig" "AmHeroRect")))
 
+;; These former inline C helpers now belong only to the Phase 0 Alien-S adapter.
+(def- retired-helper? ((name str)) -> bool
+  (member name '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64")))
+
 ;; Select exactly the previously asserted rows for a given translation unit.
 (def- selected ((rows (list any)) (phase sym) (bits i64) (which sym)) -> (list any)
   (if (null rows) nil
@@ -110,7 +115,7 @@
                                ((eq which 'fn) (s/starts-with (car r) "am_anim_")) (t nil))
                          (built? (nth 1 r) bits phase)))
            (tail (selected (cdr rows) phase bits which)))
-      (if keep (cons r tail) tail))))
+      (if (and keep (not (and (eq which 'fn) (retired-helper? (car r))))) (cons r tail) tail))))
 
 ;; Convert each frontend declaration to a canonical signature before comparing it.
 (def- actual-prototype ((info dw/Info) (sig any)) -> (list any)
@@ -207,7 +212,7 @@
 
 ;; Exact baseline counts from preprocessing the former assertions, per active build.
 (def- expected-counts ((phase sym) (bits i64) (wasm bool)) -> (list i64)
-  (cond ((eq phase 'phase0) '(2 7 42 33))
+  (cond ((eq phase 'phase0) '(2 7 42 28))
         ((eq phase 'anim) (if wasm '(6 32 0 20) '(6 34 0 20)))
         (t (nth bits '((52 362 56 73) (48 352 54 55) (52 362 56 64) (48 352 54 54))))))
 
@@ -225,7 +230,7 @@
 ;; Replay the old bad assertions as altered facts against the same compiler evidence.
 (def- drift-rows ((phase sym) (bits i64)) -> (list any)
   (cond ((and (eq phase 'phase0) (= bits 0))
-         '((value "AM_SHEET_TOP_MARGIN_Q4" 865) (fn "am_mob_add" i32 i64 i64 (* i64))))
+         '((value "AM_SHEET_TOP_MARGIN_Q4" 865) (fn "am_mob_mul" i32 i64 i64 (* i64))))
         ((not (eq phase 'full)) nil)
         ((= bits 0)
          '((member "AmApp" "turn.token" 195520 u64) (member "AmApp" "has_tree" 193360 u8)
@@ -320,6 +325,35 @@
         (append (drift-rows phase bits) (if (equal label "freestanding full") '((member "AmApp" "turn.token" 195520 u64)) nil)))
       bad)))
 
+;; Preserve prototype checks against the compiler-emitted adapter header, not retired C bodies.
+(def- expose-retired ((src str) (names (list str))) -> str
+  (if (null names) src
+    (expose-retired (s/replace-all src (cat "(def- " (car names) " ") (cat "(def " (car names) " ")) (cdr names))))
+(def- retired-rows ((rows (list any))) -> (list any)
+  (cond ((null rows) nil)
+        ((retired-helper? (car (car rows)))
+         (let* ((r (car rows)) (r (if (member (car r) '("am_mob_add" "am_mob_sub"))
+                                  (cons (car r) (cons (cadr r) (cons 'i32 (cdr (cddr r))))) r)))
+           (cons r (retired-rows (cdr rows)))))
+        (t (retired-rows (cdr rows)))))
+(def- check-retired ((dir str) (cc str) (clang bool) (tb any)) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((obj (abi/phase0-object '("phase0" "release") "x86-64-linux" "-O2" dir "adapter"
+                                (read-file "tests/touch/abi_s/phase0.als")))
+         (src (cat dir "/adapter.als")) (hdr (cat dir "/adapter.h"))
+         (rows (retired-rows (nth 2 tb))))
+    (write-file src (expose-retired (read-file src) '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64")))
+    (probe/run (list "build/alien" "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-extern-c"
+                     "--verify-ir" "--file" src "--emit-header" hdr "--out-obj" obj) "")
+    (let* ((flags (list "-include" hdr)) (stem (cat dir "/adapter-info"))
+           (info (dw/read-info (h/compile-info cc clang flags stem (not clang))))
+           (decls (h/prototypes cc clang flags stem))
+           (bad (+ (same "retired adapter prototype count" 4 (len rows))
+                   (sum-check (lambda ((r any)) -> i64 (check-fn info decls r)) rows 0))))
+      (+ bad (if (= bad 0)
+               (drift-controls "retired adapter" info 8 (map) decls
+                 '((fn "am_mob_add" i64 i64 i64 (* i64)) (fn "am_mob_sub" void i64 i64 (* i64))
+                   (fn "am_wr_i64" void (* u8) i32) (fn "am_rd_i64" i32 (*c u8)))) 0)))))
+
 ;; Verify the entire duplicate driver projection, including nested and indexed members.
 (def- check-alien ((dir str) (cc str) (clang bool) (tb any)) -> i64 (!exec !fs !fs-ro !io)
   (let* ((os (s/trim (probe/run '("uname" "-s") ""))) (arch (s/trim (probe/run '("uname" "-m") "")))
@@ -398,7 +432,8 @@
                                  (check-c dir cc clang tb "dev" '("-D_GNU_SOURCE") 'full 0 nil)))
                ((eq mode 'release) (+ (check-alien dir cc clang tb)
                                      (check-c dir cc clang tb "release" '("-D_GNU_SOURCE" "-DALIEN_TOUCH_RELEASE") 'full 1 nil)))
-               (t (+ (check-alien dir cc clang tb) (hosted dir cc clang tb 0) (check-free dir cc clang tb)
+               (t (+ (check-alien dir cc clang tb) (check-retired dir cc clang tb)
+                     (hosted dir cc clang tb 0) (check-free dir cc clang tb)
                      (animation dir cc clang tb)
                      (if clang
                        (check-c dir cc clang tb "iOS full" '("--target=arm64-apple-ios17.0" "-ffreestanding" "-DAM_NO_HOST_ALLOC") 'full 0 nil) 0))))

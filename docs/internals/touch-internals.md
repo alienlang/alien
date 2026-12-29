@@ -842,9 +842,10 @@ The core's only SHA-256 is Typed Alien-S, in
 [`am_codec_leaf_s.als`](../../ext/touch/core/am_codec_leaf_s.als). Two entries
 share its code:
 
-- **`am_codec_s_sha256`** is for C. The caller lends it a work area, and
-  `am_hmac_sha256` wipes that area with the other buffers that held key material.
-  The HMAC is still C because a Wasm32 leaf can't call another object file.
+- **`am_codec_s_sha256`** is for C. The caller lends it a work area.
+  Native reload authentication in `am_reload_auth_s.als` uses this entry and
+  wipes its work area and other buffers that held key material. The unused
+  general C HMAC wrapper is no longer part of the shipped memory header.
 - **`am_codec_s_digest`** is for other Alien-S leaves, because `--verify-ir`
   doesn't let them lend a stack buffer. It has its own work area and wipes it on
   request.
@@ -852,10 +853,9 @@ share its code:
 **Refused calls:** both return -1, before they read or write anything, if a
 length isn't possible, such as a negative one, or if a buffer that they need is
 at address 0. `am_codec_s_digest` also refuses a range that would wrap around. A
-caller has to check this. The C wrappers trap. On native targets,
-`am_hmac_sha256` does so before it reads the key, so a trap leaves none of it in
-registers or on the stack. On Wasm, only the leaf can tell that a message would
-end past 4 GiB, and then the key is wiped first.
+caller has to check this. The C SHA wrapper traps. Native reload authentication
+wipes its keyed frame before trapping on a refused hash. It does not ship in
+Wasm builds.
 
 **Traps on Wasm:** `am_codec_s_digest` traps on a range that isn't in memory,
 before it stores anything. WebAssembly doesn't restore the stack pointer after a
@@ -865,7 +865,7 @@ after any trap.
 **Secrets:** a hash with a prefix, and one that wipes, leaves none in registers
 on x86-64 and arm64. When it is done, the same code runs once more on public
 values, which overwrite them. That pass needs only one turn of the round loop.
-C can still leave key bytes in vector registers when it copies the key.
+Callers that copy keys in C must also account for key bytes left in vector registers.
 
 On Wasm, an address that a leaf computes has to be checked before use. The first
 Alien-S version made 273 calls per 64-byte block for that. Now two rounds, or two
