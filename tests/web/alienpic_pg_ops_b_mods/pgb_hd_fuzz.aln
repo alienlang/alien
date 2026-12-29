@@ -1,0 +1,92 @@
+;;; tests/web/alienpic_pg_ops_b_mods/pgb_hd_fuzz.aln -- Trusted Types, 250-case DB AQL fuzz, #pg1 share permalinks, and Op 4 outputs.
+;;; Split from tests/web/alienpic_pg_ops_b.aln.
+
+(module alienpic_pg_ops_b_mods.pgb_hd_fuzz
+  (export op-hd-part-b)
+
+  (import web_bridge :as b)
+
+  ;; Op 4 part B: Trusted Types, 250-case DB AQL fuzz, #pg1 shareable permalinks + bomb, emit combined outputs.
+  (def op-hd-part-b () -> (list any)
+    (list
+      (b/s-let "createdPolicies" (b/jvec)) (b/s-let "origTT" (b/rp (list "global" "trustedTypes")))
+      (b/s-set "global" "trustedTypes" (b/jmap (list (cons "createPolicy" (b/jfn (list "name" "rules")
+        (list (b/s-push "createdPolicies" (b/r "name")))
+        (b/jmap (list
+          (cons "createScriptURL" (b/jfn (list "u" "b") (list (b/s-call "_u" (list "rules" "createScriptURL") (list (b/r "u") (b/r "b")))) (b/jmap (list (cons "__tt" (b/r "name")) (cons "url" (b/r "_u"))))))
+          (cons "createHTML" (b/jfn (list "h") (list (b/s-call "_h" (list "rules" "createHTML") (list (b/r "h")))) (b/jmap (list (cons "__tt" (b/r "name")) (cons "html" (b/r "_h")))))))))))))
+      (b/s-let "tt" (b/jmap nil))
+      (b/s-try-blk
+        (list
+          (b/s-let "ttBase" "https://alienlang.github.io/alien/playground/a.mjs")
+          (b/s-let "sf" (b/jmap (list (cons "getAttribute" (b/jfn (list "k") nil (b/jcond (b/jeq (b/r "k") "sandbox") "" (b/jn)))) (cons "srcdoc" (b/jn)))))
+          (b/s-call0 (list "pwrt" "assignTrustedSsrSrcdoc") (list (b/r "sf") "<!doctype html><html><body>Safe</body></html>"))
+          (b/s-call "okW" (list "pwrt" "createTrustedWorkerUrl") (list "./playground_wh_worker.mjs" "https://alienlang.github.io/alien/playground/playground_wh_client.mjs"))
+          (b/s-try "bOrig" (list "pwrt" "createTrustedWorkerUrl") (list "https://evil.example/playground_wh_worker.mjs" (b/r "ttBase")))
+          (b/s-try "bCred" (list "pwrt" "createTrustedWorkerUrl") (list "https://user:pass@alienlang.github.io/alien/playground/playground_wh_worker.mjs" (b/r "ttBase")))
+          (b/s-try "bProto" (list "pwrt" "createTrustedWorkerUrl") (list "ftp://alienlang.github.io/alien/playground/playground_wh_worker.mjs" "ftp://alienlang.github.io/alien/playground/a.mjs"))
+          (b/s-try "bDir" (list "pwrt" "createTrustedWorkerUrl") (list "/other-repo/playground_wh_worker.mjs" (b/r "ttBase")))
+          (b/s-try "bQry" (list "pwrt" "createTrustedWorkerUrl") (list "./playground_wh_worker.mjs?x=1" (b/r "ttBase")))
+          (b/s-try "bName" (list "pwrt" "createTrustedWorkerUrl") (list "./evil_worker.mjs" (b/r "ttBase")))
+          (b/s-try "bHtml" (list "pwrt" "assignTrustedSsrSrcdoc") (list (b/r "sf") "<script>alert(1)</script>"))
+          (b/s-let "sfBadS" (b/jmap (list (cons "getAttribute" (b/jfn (list "k") nil (b/jcond (b/jeq (b/r "k") "sandbox") "allow-scripts" (b/jn)))) (cons "srcdoc" (b/jn)))))
+          (b/s-try "bSand" (list "pwrt" "assignTrustedSsrSrcdoc") (list (b/r "sfBadS") "<!doctype html><html><body>Bad</body></html>"))
+          (b/s-let "sfBadT" (b/jmap (list (cons "tagName" "DIV") (cons "getAttribute" (b/jfn (list "k") nil (b/jcond (b/jeq (b/r "k") "sandbox") "" (b/jn)))) (cons "srcdoc" (b/jn)))))
+          (b/s-try "bTag" (list "pwrt" "assignTrustedSsrSrcdoc") (list (b/r "sfBadT") "<!doctype html><html><body>Bad</body></html>"))
+          (b/s-mut "tt" (b/jmap (list (cons "okW" (b/r "okW")) (cons "badOrigin" (b/r "bOrig")) (cons "badCred" (b/r "bCred")) (cons "badProto" (b/r "bProto"))
+            (cons "badDir" (b/r "bDir")) (cons "badQuery" (b/r "bQry")) (cons "badName" (b/r "bName")) (cons "safeDoc" (b/rp (list "sf" "srcdoc")))
+            (cons "badHtml" (b/r "bHtml")) (cons "badSand" (b/r "bSand")) (cons "badTag" (b/r "bTag")) (cons "policies" (b/r "createdPolicies"))))))
+        "" nil (list (b/s-if2 (b/jeq (b/jtypeof (b/r "origTT")) "undefined") (list (b/s-del "global" "trustedTypes")) (list (b/s-set "global" "trustedTypes" (b/r "origTT"))))))
+      ;; 250-case DB AQL fuzz
+      (b/s-call "fuzzEng" (list "pe" "createPlaygroundEngine") (list (b/jmap (list (cons "compilerWasmBytes" (b/r "compBytes")) (cons "backendWasmBytes" (b/r "backBytes")) (cons "initialAmbcBytes" (b/r "initAmbc"))))))
+      (b/s-let "dbPreCount" -1) (b/s-let "dbPostCount" -1) (b/s-let "dbFuzzOkCount" 0)
+      (b/s-try-blk
+        (list
+          (b/s-call0 (list "fuzzEng" "init") (list (b/jrep1 (b/r "backendSrc") ":rate-limit-cap 120" ":rate-limit-cap 5000")))
+          (b/s-call "_pr" (list "fuzzEng" "request") (list (b/jmap (list (cons "method" "POST") (cons "path" "/api/aql") (cons "body" "{\"aql\":\"(query :from posts :select ((as (count *) n)))\"}")))))
+          (b/s-mut "dbPreCount" (b/rp (list (b/jparse (b/rp (list "_pr" "body"))) "rows" 0 0)))
+          (b/s-each "_fq" (b/rp (list "cHd" "dbFuzzAqls"))
+            (list (b/s-call "_qr" (list "fuzzEng" "request") (list (b/jmap (list (cons "method" "POST") (cons "path" "/api/aql") (cons "body" (b/jstr (b/jmap (list (cons "aql" (b/r "_fq"))))))))))
+                  (b/s-let "_jb" (b/jparse (b/rp (list "_qr" "body"))))
+                  (b/s-if (b/jand (list (b/r "_jb") (b/jeq (b/jtypeof (b/rp (list "_jb" "ok"))) "boolean"))) (list (b/s-inc "dbFuzzOkCount" 1)))))
+          (b/s-call "_po" (list "fuzzEng" "request") (list (b/jmap (list (cons "method" "POST") (cons "path" "/api/aql") (cons "body" "{\"aql\":\"(query :from posts :select ((as (count *) n)))\"}")))))
+          (b/s-mut "dbPostCount" (b/rp (list (b/jparse (b/rp (list "_po" "body"))) "rows" 0 0))))
+        "" nil (list (b/s-call0 (list "fuzzEng" "close") nil)))
+      ;; #pg1 shareable permalinks + deflate bomb
+      (b/s-call "encH" (list "psh" "encodeShareHash") (list (b/jmap (list (cons "tab" "wh") (cons "ws" "split") (cons "wh" "(query :from engagement_events :group-by (creator_world) :select (creator_world (as (count *) n)) :order-by ((n desc)))")))))
+      (b/s-call "decH" (list "psh" "decodeShareHash") (list (b/r "encH")))
+      (b/s-call "unlH" (list "psh" "decodeShareHash") (list "#unrelated=123"))
+      (b/s-try "seTab" (list "psh" "encodeShareHash") (list (b/jmap (list (cons "tab" "evil_tab")))))
+      (b/s-try "seKey" (list "psh" "encodeShareHash") (list (b/jmap (list (cons "tab" "ui") (cons "unknownKey" "x")))))
+      (b/s-try "seSize" (list "psh" "encodeShareHash") (list (b/jmap (list (cons "tab" "aql") (cons "aql" (b/rep "x" 5000))))))
+      (b/s-try "seB64a" (list "psh" "decodeShareHash") (list "#pg1=!!!invalid!!!"))
+      (b/s-try "seB64b" (list "psh" "decodeShareHash") (list "#pg1=a"))
+      (b/s-call "uiEnc" (list "psh" "encodeShareHash") (list (b/jmap (list (cons "tab" "ui") (cons "ws" "playground") (cons "ui" ";; custom ui share test\n")))))
+      (b/s-call "uiDec" (list "psh" "decodeShareHash") (list (b/r "uiEnc")))
+      (b/s-call "shipHash" (list "psh" "encodeShareHash") (list (b/jmap (list (cons "tab" "ui") (cons "ws" "playground") (cons "ui" (b/r "uiSrc"))))))
+      (b/s-call "shipDec" (list "psh" "decodeShareHash") (list (b/r "shipHash")))
+      (b/s-mk "bombB64" "deflate_raw_b64url" (b/jmap (list (cons "data" (b/jstr (b/jmap (list (cons "v" 1) (cons "tab" "ui") (cons "ui" (b/rep "a" (b/jadd (b/rp (list "psh" "SHARE_MAX_DECODED_BYTES")) 8192))))))))))
+      (b/s-let "bombHash" (b/jcat (list "#pg1z=" (b/r "bombB64"))))
+      (b/s-try "bombRes" (list "psh" "decodeShareHash") (list (b/r "bombHash")))
+      ;; Close shared engine cleanly
+      (b/s-call0 (list "engine" "close") nil)
+      (b/s-outs (list
+        (cons "rOk" (b/r "rOk")) (cons "rNull" (b/r "rNull")) (cons "rNeg" (b/r "rNeg")) (cons "rOob" (b/r "rOob"))
+        (cons "rHi" (b/r "rHi")) (cons "dAdj" (b/r "dAdj")) (cons "dOvl" (b/r "dOvl"))
+        (cons "cstr" (b/jlist (list (b/r "cs0") (b/r "cs1") (b/r "cs2"))))
+        (cons "ok1" (b/rp (list "ok1R" "n"))) (cons "trapR" (b/r "trapR")) (cons "trapFree" (b/r "trapFree")) (cons "trapInst" (b/r "trapInst"))
+        (cons "ok2" (b/rp (list "ok2R" "n"))) (cons "oobR" (b/r "oobR")) (cons "oobInst" (b/r "oobInst"))
+        (cons "ovlR" (b/r "ovlR")) (cons "ovlInst" (b/r "ovlInst")) (cons "rszR" (b/r "rszR")) (cons "rszInst" (b/r "rszInst"))
+        (cons "rcR" (b/r "rcR")) (cons "rcInst" (b/r "rcInst")) (cons "cap0R" (b/r "cap0R")) (cons "capBigR" (b/r "capBigR"))
+        (cons "oomR" (b/r "oomR")) (cons "oomMem" (b/rp (list "oomSt" "memoryBytes")))
+        (cons "pValid" (b/r "pValid")) (cons "tValid" (b/r "tValid")) (cons "pFaulted" (b/rp (list "pSt" "kernelFaulted"))) (cons "pCall" (b/r "pCall"))
+        (cons "tBootFault" (b/rp (list "tSt0" "kernelFaulted"))) (cons "tBoot1" (b/r "tBoot1")) (cons "tRec" (b/r "tRec"))
+        (cons "tBoot2" (b/r "tBoot2")) (cons "tStats" (b/r "tStats")) (cons "tRo" (b/r "tRo")) (cons "tAfter" (b/r "tAfter"))
+        (cons "realTrap" (b/r "realTrap")) (cons "tt" (b/r "tt"))
+        (cons "dbPreCount" (b/r "dbPreCount")) (cons "dbPostCount" (b/r "dbPostCount")) (cons "dbFuzzOkCount" (b/r "dbFuzzOkCount"))
+        (cons "share" (b/jmap (list (cons "encH" (b/r "encH")) (cons "decH" (b/r "decH")) (cons "unlH" (b/r "unlH"))
+          (cons "shErrs" (b/jmap (list (cons "tab" (b/r "seTab")) (cons "key" (b/r "seKey")) (cons "size" (b/r "seSize")) (cons "b64a" (b/r "seB64a")) (cons "b64b" (b/r "seB64b")))))
+          (cons "uiDec" (b/r "uiDec")) (cons "shipHashLen" (b/jlen (b/r "shipHash"))) (cons "shipHashPfx" (b/jslice (b/r "shipHash") 0 6))
+          (cons "shipDecEq" (b/jand (list (b/jeq (b/ropt (list "shipDec" "ui")) (b/r "uiSrc")) (b/jeq (b/ropt (list "shipDec" "v")) 1) (b/jeq (b/ropt (list "shipDec" "tab")) "ui") (b/jeq (b/ropt (list "shipDec" "ws")) "playground"))))
+          (cons "bombLen" (b/jlen (b/r "bombHash"))) (cons "bombRes" (b/r "bombRes")))))))))
+)

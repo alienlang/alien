@@ -1,0 +1,68 @@
+;;; tests/web/alienpic_pg_ops_b_mods/pgb_os_gating.aln -- Per-domain gating (H1) and boot-bound approval (H2) scenario steps.
+;;; Split from tests/web/alienpic_pg_ops_b.aln.
+
+(module alienpic_pg_ops_b_mods.pgb_os_gating
+  (export op-os-part-b1)
+
+  (import web_bridge :as b)
+
+  ;; Op 3 part B1: Per-domain gating (H1) & boot-bound approvals (H2).
+  (def op-os-part-b1 () -> (list any)
+    (list
+      (b/s-call "osGatedEng" (list "pe" "createPlaygroundEngine") (list (b/jmap (list
+        (cons "compilerWasmBytes" (b/r "compBytes")) (cons "backendWasmBytes" (b/r "backBytes"))
+        (cons "osGate" (b/jmap (list
+          (cons "getBootId" (b/jfn nil (list (b/s-call "_b" (list "osHost" "getBootId") nil)) (b/r "_b")))
+          (cons "probeDbWrite" (b/jfn (list "d") (list (b/s-call "_p" (list "osHost" "probeDbWrite") (list (b/r "d")))) (b/r "_p")))
+          (cons "checkDbRead" (b/jfn (list "l" "d") (list (b/s-call "_r" (list "osHost" "checkDbRead") (list (b/r "l") (b/jcond (b/jeq (b/jtypeof (b/r "d")) "undefined") "workbench" (b/r "d"))))) (b/r "_r")))
+          (cons "checkDbWrite" (b/jfn (list "l" "d") (list (b/s-call "_r" (list "osHost" "checkDbWrite") (list (b/r "l") (b/jcond (b/jeq (b/jtypeof (b/r "d")) "undefined") "workbench" (b/r "d"))))) (b/r "_r")))
+          (cons "authorizeConfirmedLike" (b/jfn (list "rec") (list (b/s-call "_r" (list "osHost" "authorizeConfirmedLike") (list (b/r "rec")))) (b/r "_r")))
+          (cons "authorizeConfirmedDraft" (b/jfn (list "rec") (list (b/s-call "_r" (list "osHost" "authorizeConfirmedDraft") (list (b/r "rec")))) (b/r "_r"))))))))))
+      (b/s-call0 (list "osGatedEng" "init") (list (b/r "backendSrc")))
+      (b/s-call "aiSlot" (list "osHost" "findSlot") (list "alienai" "o_db" 1))
+      (b/s-call "h1AiGet1" (list "osGatedEng" "request") (list (b/jmap (list (cons "method" "GET") (cons "path" "/api/feed") (cons "callerDomain" "alienai")))))
+      (b/s-call "h1AiAql1" (list "osGatedEng" "request") (list (b/jmap (list (cons "method" "POST") (cons "path" "/api/aql") (cons "body" "{\"aql\":\"(tables)\"}") (cons "callerDomain" "alienai")))))
+      (b/s-call "h1AiRev" (list "osHost" "revokeSlot") (list (b/r "aiSlot")))
+      (b/s-call "h1AiGet2" (list "osGatedEng" "request") (list (b/jmap (list (cons "method" "GET") (cons "path" "/api/feed") (cons "callerDomain" "alienai")))))
+      (b/s-call "h1AiAql2" (list "osGatedEng" "request") (list (b/jmap (list (cons "method" "POST") (cons "path" "/api/aql") (cons "body" "{\"aql\":\"(tables)\"}") (cons "callerDomain" "alienai")))))
+      (b/s-call "h1WbGet" (list "osGatedEng" "request") (list (b/jmap (list (cons "method" "GET") (cons "path" "/api/feed") (cons "callerDomain" "workbench")))))
+      (b/s-call "h1Typo" (list "osGatedEng" "request") (list (b/jmap (list (cons "method" "GET") (cons "path" "/api/feed") (cons "callerDomain" "typo_domain")))))
+      (b/s-call "osGatedWh" (list "pwh" "createWarehouseClient") (list (b/jmap (list
+        (cons "deltaStore" (b/jmap (list (cons "read" (b/jafn nil nil (b/jmap (list (cons "resetEpoch" 1) (cons "stateRev" 0) (cons "nextEventId" 900000) (cons "accountDeltas" (b/jvec)) (cons "engagementDeltas" (b/jvec)))))))))
+        (cons "osCheckOp" (b/jfn (list "op" "meta")
+          (list (b/s-let "_cd" (b/jcond (b/jand (list (b/r "meta") (b/jin "callerDomain" (b/r "meta")))) (b/rp (list "meta" "callerDomain")) "workbench"))
+                (b/s-call "_cr" (list "osHost" "checkDwRead") (list (b/r "op") (b/r "_cd")))) (b/r "_cr")))
+        (cons "createWorker" (b/jfn (list "gen")
+          (list (b/s-let "_dead" (b/jf)) (b/s-let "_we" 1) (b/s-let "_wr" 0)
+                (b/s-let "_w" (b/jmap (list (cons "onmessage" (b/jn)) (cons "onerror" (b/jn)) (cons "terminate" (b/jfn nil (list (b/s-mut "_dead" (b/jt))) (b/jundef))))))
+                (b/s-set "_w" "postMessage" (b/jfn (list "msg")
+                  (list (b/s-if (b/jnot (b/r "_dead"))
+                    (list (b/s-call0 "setTimeout" (list (b/jfn nil
+                      (list (b/s-if (b/jnot (b/r "_dead"))
+                        (list (b/s-if (b/jor (list (b/jeq (b/rp (list "msg" "type")) "INIT") (b/jeq (b/rp (list "msg" "type")) "LOAD_CATALOG")))
+                                (list (b/s-mut "_we" (b/rp (list "msg" "resetEpoch"))) (b/s-mut "_wr" (b/rp (list "msg" "catalogRev")))))
+                              (b/s-if (b/rp (list "_w" "onmessage")) (list (b/s-call0 (list "_w" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list (cons "id" (b/rp (list "msg" "id"))) (cons "type" (b/rp (list "msg" "type"))) (cons "workerGen" (b/r "gen")) (cons "resetEpoch" (b/r "_we")) (cons "catalogRev" (b/r "_wr")) (cons "ok" (b/jt)) (cons "data" (b/jmap (list (cons "ok" (b/jt)) (cons "rows" (b/jlist (list (b/jlist (list 1)))))))) (cons "ms" 1))))))))))))) (b/jundef)) 2))))) (b/jundef))))
+          (b/r "_w")))))))
+      (b/s-call0 (list "osGatedWh" "init") (list (b/jmap (list (cons "usersBytes" (b/rp (list "packBytes" "users_dim_200"))) (cons "accountBytes" (b/rp (list "packBytes" "account_events_500"))) (cons "engagementBytes" (b/rp (list "packBytes" "engagement_events_1500")))))))
+      (b/s-call "aiDwSlot" (list "osHost" "findSlot") (list "alienai" "o_dw" 1))
+      (b/s-call "h1WhAi1" (list "osGatedWh" "queryAql") (list "(tables)" (b/jmap (list (cons "callerDomain" "alienai")))))
+      (b/s-call "h1WhRev" (list "osHost" "revokeSlot") (list (b/r "aiDwSlot")))
+      (b/s-try "h1WhAi2" (list "osGatedWh" "queryAql") (list "(tables)" (b/jmap (list (cons "callerDomain" "alienai")))))
+      (b/s-try "h1WhEmpty" (list "osGatedWh" "queryAql") (list "(tables)" (b/jmap (list (cons "callerDomain" "")))))
+      (b/s-try "h1WhNull" (list "osGatedWh" "queryAql") (list "(tables)" (b/jmap (list (cons "callerDomain" (b/jn))))))
+      (b/s-try "h1WhBogus" (list "osGatedWh" "queryAql") (list "(tables)" (b/jmap (list (cons "callerDomain" "bogus_dom")))))
+      (b/s-try "h1WhProto" (list "osGatedWh" "queryAql") (list "(tables)" (b/jmap (list (cons "callerDomain" "constructor")))))
+      (b/s-call "h1WhWb" (list "osGatedWh" "queryAql") (list "(tables)" (b/jmap (list (cons "callerDomain" "workbench")))))
+      (b/s-call0 (list "osGatedWh" "close") nil)
+      (b/s-call "uiSlot" (list "osHost" "findSlot") (list "alienpic-ui" "o_db" 2))
+      (b/s-call "uiRev" (list "osHost" "revokeSlot") (list (b/r "uiSlot")))
+      (b/s-call "uiLikeDenied" (list "osGatedEng" "request") (list (b/jmap (list (cons "method" "POST") (cons "path" "/api/posts/24/like") (cons "callerDomain" "alienpic-ui")))))
+      (b/s-call "h1Restore" (list "osHost" "restoreDefaults") nil)
+      (b/s-call "_bi0" (list "osHost" "getBootId") nil)
+      (b/s-call "preBootTok" (list "osGatedEng" "createPendingConfirmToken") (list (b/jmap (list (cons "action" "like_post") (cons "normalizedArgs" (b/jmap (list (cons "post_id" 24)))) (cons "llmGenId" 9) (cons "osBootId" (b/r "_bi0"))))))
+      (b/s-call "preDraftTok" (list "osGatedEng" "createPendingConfirmToken") (list (b/jmap (list (cons "action" "draft_caption") (cons "normalizedArgs" (b/jmap (list (cons "world" "Europa") (cons "caption" "hi")))) (cons "llmGenId" 9) (cons "osBootId" (b/r "_bi0"))))))
+      (b/s-call "h2Rb" (list "osHost" "rebootOs") nil)
+      (b/s-call "h2PostLike" (list "osGatedEng" "executeConfirmedLike") (list (b/rp (list "preBootTok" "nonce")) (b/jmap (list (cons "postId" 24) (cons "llmGenId" 9)))))
+      (b/s-call "h2PostDraft" (list "osGatedEng" "executeConfirmedDraft") (list (b/rp (list "preDraftTok" "nonce")) (b/jmap (list (cons "world" "Europa") (cons "caption" "hi") (cons "llmGenId" 9)))))
+      (b/s-call0 (list "osGatedEng" "close") nil)))
+)
