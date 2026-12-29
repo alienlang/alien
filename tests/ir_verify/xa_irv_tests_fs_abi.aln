@@ -892,6 +892,60 @@
                                 (xav-raw-xf "xfn:f" (xav-raw-fr (append (if (fx= reg 7) '((4 6 0)) '((4 7 0))) (list (list 15 reg "xfn:secret") '(9 "__tsan_atomic64_load") '(4 0 0))) 8) '(ev 1))) t)
               nil "rip-relative label address")))
 
+;; The summary may drop a loaded table byte's address taint only when the unshifted base is a table and the offset is scalar.
+(def- xav-a64-ro-scaled-summary-test () -> (? str)
+  (let* ((mark -281474976710665) (so (put (map) 309 mark))
+         (rows '((add-r-lsl 9 0 0 0 0 t) (add-r-lsl 0 9 0 0 0 nil)
+                 (add-r-lsl 9 0 1 0 0 nil) (add-r-lsl 9 0 1024 0 0 nil)
+                 (add-r-lsl 9 0 0 1 0 nil) (add-r-lsl 9 0 0 0 1 nil)
+                 (add-r 0 9 0 0 0 t) (sub-r 9 0 0 0 0 nil))))
+    (xav-list-fold
+      (lambda ((err (? str)) (r list)) -> (? str)
+        (if err err
+          (let* ((out (xav-a64-sa-step-ro-dr-alu2 (nth 0 r) 16 (nth 1 r) (nth 2 r)
+                        (nth 3 r) 0 0 0 0 0 (nth 4 r) (nth 5 r) so (map)))
+                 (got (fx= (get-or out 316 0) mark)))
+            (if (equal got (nth 6 r)) nil (cat "AArch64 scaled table summary: " (format-sexp r))))))
+      nil rows)))
+
+;; A scaled table address stays read-only, but the byte it loads is an integer in x6, as in the audio oracle.
+;; Shifted addresses, unknown/negative/oversized offsets, writes and escapes never gain that permission.
+(def- xav-a64-ro-scaled-rows () -> list
+  (let* ((rd '((mov-rr 0 6) (ret))) (wr '((str-x 31 6 0) (movz 0 0 0) (ret)))
+         (esc '((mov-rr 0 6) (str-x 0 1 0) (movz 0 0 0) (ret)))
+         (row (lambda ((nm str) (pre list) (alu list) (post list) (use list) (want str)) -> list
+                (let* ((body (append pre (append (list alu) (append post '((bl "use") (movz 0 0 0))))))
+                       (ci (fx+ 3 (fx+ (len pre) (fx+ 1 (len post)))))
+                       (d (xav-raw-a64 (list (xav-raw-af "use" use nil 0 nil)
+                                             (xav-raw-af "f" (xav-raw-afr body) (list (list ci '(call "use") 1)) 16 nil)))))
+                  (list (cat "a64-ro-scaled-" nm) d (equal want "") (if (equal want "") nil want)))))
+         (pre '((adr-lbl 9 "xbx_dr_0") (movz 0 8 0))) (alu '(add-r-lsl 16 9 0 1))
+         (ld '((ldr-b 6 16 1))) (addr '((mov-rr 6 16))) (bad "static code/data label address passed in x6")
+         (write "writing/escaping param"))
+    (list
+      (list "a64-ro-scaled-returned-byte"
+            (xav-raw-a64 (list (xav-raw-af "use" rd nil 0 nil)
+                              (xav-raw-af "table" (append pre (list alu '(ldr-b 0 16 1) '(ret))) nil 0 nil)
+                              (xav-raw-af "f" (xav-raw-afr '((bl "table") (mov-rr 6 0) (bl "use") (movz 0 0 0)))
+                                          '((3 (call "table") 1) (5 (call "use") 1)) 16 nil))) t nil)
+      (funcall row "byte-arg" pre alu ld rd "")
+      (funcall row "halfword-arg" pre alu '((ldr-h 6 16 0)) rd "")
+      (funcall row "word-arg" pre alu '((ldr-w 6 16 0)) rd "")
+      (funcall row "raw-arg-read" pre alu addr '((ldr-b 0 6 0) (ret)) "")
+      (funcall row "raw-arg-write" pre alu addr wr write)
+      (funcall row "raw-arg-escape" pre alu addr esc write)
+      (funcall row "shifted-table" pre '(add-r-lsl 16 0 9 1) ld rd bad)
+      (funcall row "unknown-offset" '((adr-lbl 9 "xbx_dr_0")) alu ld rd bad)
+      (funcall row "negative-offset" '((adr-lbl 9 "xbx_dr_0") (movn 0 0 0)) alu ld rd bad)
+      (funcall row "oversized-offset" '((adr-lbl 9 "xbx_dr_0") (movz 0 32768 1)) alu ld rd bad)
+      (funcall row "oversized-scale" pre '(add-r-lsl 16 9 0 20) ld rd bad)
+      (funcall row "table-offset" '((adr-lbl 9 "xbx_dr_0") (adr-lbl 0 "xbx_dr_1")) alu ld rd bad)
+      (funcall row "frame-offset" '((adr-lbl 9 "xbx_dr_0") (mov-rr 0 29)) alu ld rd "unframed/unknown-offset frame pointer")
+      (funcall row "tainted-load-index" pre alu '((ldr-rb 6 16 9 0)) rd bad)
+      (funcall row "overwritten-base" pre alu '((movz 16 4096 0) (ldr-b 6 16 0)) rd "")
+      (funcall row "masked-offset" '((adr-lbl 9 "xbx_dr_0") (and-bm 0 0 0 3)) alu ld rd "")
+      (funcall row "merged-base" (append pre '((cbz 1 1) (b 2) (lbl 1) (movz 9 4096 0) (lbl 2))) alu ld rd bad))))
+
 ;; Stack-buffer forwarding, `extern-leaf` propagation, stored frame pointers, TSan labels, and undeclared externals.
 (def xav-fs-test-extern-c-r5 ((rt-b list)) -> (? str)
   (let* ((rt-ec (xav-rt-with-allow-extern-c rt-b)) (rt-ts (append rt-b '(tsan-atomics))) (rt-ts-ec (append rt-ec '(tsan-atomics)))
@@ -903,7 +957,10 @@
                                                      (xav-raw-xf "xfn:f" (xav-raw-fr '((1 0 5) (9 "xfn:w")) 24) '(ev 1))) t) '(("c_use" 0 0 1 0))))
          (a64-wrap-fp (xav-fwd-ec (xav-raw-a64 (list (xav-raw-af "w" (xav-raw-afr '((bl "c_use"))) '((3 (call "c_use") 1)) 16 nil)
                                                      (xav-raw-af "f" (xav-raw-afr '((mov-rr 0 29) (bl "w"))) '((4 (call "w") 1)) 16 nil))) '(("c_use" 0 0 1 0)))))
-    (or (xav-fs-run-rows (xav-a64-fwd-rows) rt-sc "aarch64" t)
+    (or (xav-a64-ro-scaled-summary-test)
+        (xav-fs-run-rows (xav-a64-ro-scaled-rows) rt-b "aarch64" t)
+        (xav-fs-run-rows (xav-a64-ro-scaled-rows) rt-ec "aarch64" t)
+        (xav-fs-run-rows (xav-a64-fwd-rows) rt-sc "aarch64" t)
         (xav-fs-run-rows (list (list "a64-neg-fwd-void-result" (xav-fwd-ec (xav-fwd-a64 (list (xav-raw-af "w" (xav-raw-afr '((bl "c_use"))) '((3 (call "c_use") 1)) 16 nil)) "w" nil) '(("c_use" 1 0 1))) nil "x0")) rt-void "aarch64" t)
         (xav-fs-run-rows (list (list "a64-neg-fwd-unk-result" (xav-fwd-ec (xav-fwd-a64 (list (xav-raw-af "w" (xav-raw-afr '((bl "c_use"))) '((3 (call "c_use") 1)) 16 nil)) "w" nil) '(("c_use" 1 0 1))) nil "dead register in x0")) rt-sc0 "aarch64" t)
         (xav-fs-run-rows (list (list "a64-neg-wrap-fp-void" a64-wrap-fp nil "x0")) rt-void0 "aarch64" t)
