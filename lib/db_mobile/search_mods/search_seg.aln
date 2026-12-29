@@ -692,42 +692,19 @@
             (mat-doc-terms terms postings ti nt (fx+ i 1)
                            (vec-set out ord (cons (vec-ref terms ti) (vec-ref out ord)))))))))
 
-  ;; Decode canonical u32 LEB128 inside a posting slice. Pack the next offset above the value (under 2^59), or -1.
-  (def- mat-u32 ((raw ext-bytes) (p i64) (end i64) (shift i64) (acc i64)) -> i64
-    (if (fx>= p end)
-      -1
-      (let* ((b (ext-bytes-u8-at raw p)) (next (fx+ p 1)))
-        (cond
-          ((and (fx= shift 28) (fx> b 15)) -1)
-          ((fx>= b 128) (mat-u32 raw next end (fx+ shift 7) (fxor acc (fxshl (fxand b 127) shift))))
-          ((and (fx= b 0) (fx> shift 0)) -1)
-          (t (fxor (fxshl next 32) (fxor acc (fxshl b shift))))))))
-
-  ;; Decode the TFs of one posting, preserving zeroes for unset fields.
-  (def- mat-tfs ((raw ext-bytes) (p i64) (end i64) (f i64) (fm i64) (out (!vec i64))) -> (values i64 (vec i64))
-    (cond
-      ((fx= fm 0) (values p out))
-      ((fx= (fxand fm 1) 0) (mat-tfs raw p end (fx+ f 1) (fxshr fm 1) out))
-      (t
-       (let ((x (mat-u32 raw p end 0 0)))
-         (if (fx< x 0)
-           (values -1 out)
-           (mat-tfs raw (fxshr x 32) end (fx+ f 1) (fxshr fm 1)
-                    (vec-set out f (fx+ (fxand x 4294967295) 1))))))))
-
   ;; Read each posting once. An incomplete or malformed slice must yield no postings for this term.
   (def- mat-postings ((raw ext-bytes) (p i64) (end i64) (left i64) (nd i64) (nf i64) (prev i64)
                        (acc (list srch/Posting))) -> (list srch/Posting)
     (if (fx= left 0)
       (if (fx= p end) acc nil)
-      (let* ((d (mat-u32 raw p end 0 0)) (ord (fx+ (fx+ prev 1) (fxand d 4294967295))))
+      (let* ((d (su/read-uv raw p end 0 0)) (ord (fx+ (fx+ prev 1) (fxand d 4294967295))))
         ;; The -1 varint sentinel has all 32 low bits set, beyond both the ordinal and mask bounds.
         (if (fx>= ord nd)
           nil
-          (let* ((m (mat-u32 raw (fxshr d 32) end 0 0)) (fm (fxand m 4294967295)))
+          (let* ((m (su/read-uv raw (fxshr d 32) end 0 0)) (fm (fxand m 4294967295)))
             (if (or (fx< fm 1) (fx>= fm (fxshl 1 nf)))
               nil
-              (bind (next tfs) (mat-tfs raw (fxshr m 32) end 0 fm (vec-make nf 0))
+              (bind (tfs next) (su/read-tfs raw (fxshr m 32) end fm 0 (vec-make nf 0))
                 (if (fx< next 0)
                   nil
                   (mat-postings raw next end (fx- left 1) nd nf ord (cons (srch/make-posting ord fm tfs) acc))))))))))
@@ -736,16 +713,16 @@
   (def- mat-fill-postings ((ps (list srch/Posting)) (i i64) (pv (!vec srch/Posting))) -> (vec srch/Posting)
     (if (null ps) pv (mat-fill-postings (cdr ps) (fx- i 1) (vec-set pv i (car ps)))))
 
-  ;; Materialize all terms [ord..nt), checking each view-owned TermInfo against the posting section.
-  (def- mat-terms-loop ((v SearchSegView) (ord i64) (nt i64) (nf i64)
+  ;; Materialize terms in dictionary order, decoding each front-coded entry once.
+  (def- mat-terms-loop ((v SearchSegView) (ord i64) (nt i64) (nf i64) (pos i64) (ecnt i64) (prev str)
                         (tvec (!vec str)) (pvec (!vec (vec srch/Posting))))
       -> (values (vec str) (vec (vec srch/Posting)))
     (if (fx>= ord nt)
       (values tvec pvec)
-      (let ((pr (sa/search-seg-view-term-at v ord)))
-        (if (null pr)
+      (bind (ti tm nxt cnt) (sa/search-seg-view-next-term v ord pos ecnt prev)
+        (if (null ti)
           (values tvec pvec)
-          (let* ((tm (car pr)) (ti (cdr pr)) (df (terminfo-df ti)) (nd (sa/searchsegview-doc-count v))
+          (let* ((df (terminfo-df ti)) (nd (sa/searchsegview-doc-count v))
                  (start (fx+ (sa/searchsegview-postings-off v) (terminfo-post-off ti)))
                  (plen (terminfo-post-len ti)) (end (fx+ start plen))
                  (ps (if (or (fx< df 1) (fx> df nd) (fx< plen 1)
@@ -753,7 +730,7 @@
                        nil
                        (mat-postings (sa/searchsegview-raw v) start end df nd nf -1 nil)))
                  (pv (if (null ps) (vec) (mat-fill-postings ps (fx- df 1) (vec-make df (car ps))))))
-            (mat-terms-loop v (fx+ ord 1) nt nf (vec-set tvec ord tm) (vec-set pvec ord pv)))))))
+            (mat-terms-loop v (fx+ ord 1) nt nf nxt cnt tm (vec-set tvec ord tm) (vec-set pvec ord pv)))))))
 
   ;; Materialize pref12-postings and pref12-top200 maps from validated pref12-index (100% tail-recursive).
   (def- mat-pref12-loop ((v SearchSegView) (p i64) (np12 i64)
@@ -789,7 +766,7 @@
                   (adj-m (if (null dr) (map) (sa/searchdelrec-term-del-adj dr)))
                   (dummy-de (srch/make-docentry 0 nil 0 (vec-make nf 0) 0)))
              (bind (dvec p2o) (mat-docs-loop v 0 nd (vec-make nd dummy-de) (map))
-               (bind (tvec pvec) (mat-terms-loop v 0 nt nf (vec-make nt "") (vec-make nt (vec)))
+               (bind (tvec pvec) (mat-terms-loop v 0 nt nf 0 0 "" (vec-make nt "") (vec-make nt (vec)))
                  (let ((dtvec (mat-doc-terms tvec pvec 0 nt 0 (vec-make nd nil))))
                    (bind (pm tm) (mat-pref12-loop v 0 (sa/searchsegview-pref12-count v) (map) (map))
                      (res/Ok (srch/make-searchseg seg-id dvec dtvec p2o tvec pvec pm tm del-m adj-m))))))))))))
