@@ -1,0 +1,49 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; Keep overflow return lanes out of the live heap after full, partial, or scalar receipt.
+(import devtools.prof :as prof)
+(import sh)
+(import str :as s)
+
+;; Fail with the exact command output so missing GC stats are never accepted as zero live bytes.
+(def- run-ok ((cmd (list str))) -> any (!exec)
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0) r
+      (error (cat (format-sexp cmd) " failed: " (at r 1) (at r 2))))))
+
+;; The last collector must have seen less than 2 MiB live, not the 66 MiB built by each eight-value return.
+(def- check-receiver ((cmd (list str)) (label str) (entry str)) -> bool (!exec !io)
+  (let* ((r (run-ok (append cmd (list "--call" entry "--gc-size" "65536" "--gc-stats"))))
+         (stats (prof/parse-gc-stats (at r 2)))
+         (live (or (cdr (assoc "LIVE_BYTES" stats)) (cdr (assoc "PEAK_LIVE" stats)) -1))
+         (major (or (cdr (assoc "MAJOR" stats)) 0)))
+    (if (and (equal (s/rstrip-nl (at r 1)) "8645350") (fx> major 0) (fx>= live 0) (fx< live 2097152))
+      (progn (print (cat label " " entry " live bytes=" (str live))) t)
+      (error (cat label " " entry ": " (at r 1) (at r 2))))))
+
+;; Test each receive independently: a subsequent wide call must not hide a leaked root.
+(def- check-target ((dir str) (alien str) (target str) (runner (list str)) (opt str)) -> bool (!exec !io)
+  (let* ((label (cat target " " opt))
+         (bin (sh/path-join dir (cat target opt)))
+         (cmd (append runner (list bin))))
+    (run-ok (list alien opt "--target" target "--file" "tests/multi_target/fixtures/mv_return_gc/probe.aln"
+              "--out-elf" bin))
+    (and (check-receiver cmd label "unpack") (check-receiver cmd label "truncate-mv")
+         (check-receiver cmd label "discard") (check-receiver cmd label "preserve"))))
+
+;; x86-64 spills values 5..8; AArch64 returns all eight in registers as the parity control.
+(def- check-modes ((dir str) (alien str) (qemu (list str))) -> i64 (!exec !io)
+  (if (and (check-target dir alien "x86-64-linux" nil "-O1")
+           (check-target dir alien "x86-64-linux" nil "-O2")
+           (or (null qemu)
+               (and (check-target dir alien "aarch64-linux" qemu "-O1")
+                    (check-target dir alien "aarch64-linux" qemu "-O2"))))
+    0 1))
+
+;; Use the same binary driver as the other multi-target test scripts.
+(def xa-cli-main () -> i64 (!exec !io !fs !fs-ro !try)
+  (let* ((alien (or (sh/getenv "ALIEN") "build/alien"))
+         (qemu (or (sh/getenv "QEMU_AARCH64") (sh/which "qemu-aarch64"))))
+    (if (null qemu)
+      (if (equal (sh/getenv "ALIEN_NO_SKIP") "1") (error "qemu-aarch64 not found")
+        (print "[SKIP] AArch64 execution: qemu-aarch64 not found")) nil)
+    (sh/with-temp-dir "alien-mv-gc" (lambda (dir) (check-modes dir alien (if (null qemu) nil (list qemu)))))))

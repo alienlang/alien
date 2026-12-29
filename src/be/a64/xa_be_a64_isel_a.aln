@@ -2097,7 +2097,9 @@
               (st2 (if (and (pairp movs07) (eq (car movs07) 'err))
                      (error (cat "A64 MV recv parcopy error: " (nth 1 movs07)))
                      (xa-be-a64-emit-parcopy-movs movs07 fr st1)))
-              (st3 (xa-be-a64-emit-recv-mv-extra-8plus rest8 rest8-l 8 fr st2))
+              ;; Only the overflow receive path touches the scratch slots. xzr leaves result registers alone.
+              (st3 (->> st2 (xa-be-a64-emit-recv-mv-extra-8plus rest8 rest8-l 8 fr)
+                     (xa-be-a64-e5 'stp-off 31 31 28 29) (xa-be-a64-e5 'stp-off 31 31 28 31)))
               (st5 (->> st3 (xa-be-a64-e2 'b ldone) (xa-be-a64-e2 'lbl lsng)))
               (st6 (if live0 (xa-be-a64-store-gpr xloc0 0 st5) st5))
               (st7 (->> st6

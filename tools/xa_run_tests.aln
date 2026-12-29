@@ -1716,6 +1716,7 @@
       (xrt-cmd-job "o2-pwf-f16-ipa-unbox" "" (xrt-aln-script repo "tests/multi_target/optimizer/o2_pwf_f16_ipa_unbox_test.aln" nil) env wd 300)
       (xrt-cmd-job "r1-u8-vec-word-copy-fill" "" (xrt-aln-script repo "tests/multi_target/runtime/r1_u8_vec_word_copy_fill_test.aln" nil) env wd 180)
       (xrt-cmd-job "gc-los-nonmoving" "" (xrt-aln-script repo "tests/multi_target/runtime/gc_los_nonmoving_test.aln" nil) env wd 180)
+      (xrt-cmd-job "mv-return-gc" "" (xrt-aln-script repo "tests/multi_target/runtime/mv_return_gc_test.aln" nil) env wd 180)
       (xrt-cmd-job "par-pool-nursery-perf" "" (xrt-aln-script repo "tests/multi_target/runtime/par_pool_nursery_perf_test.aln" nil) env wd 180)
       (xrt-cmd-job "par-pool-cold-boot" "" (xrt-aln-script repo "tests/multi_target/runtime/par_pool_cold_boot_test.aln" nil) env wd 180)
       (xrt-cmd-job "par-pool-handoff-unwind" "" (xrt-aln-script repo "tests/multi_target/runtime/par_pool_handoff_unwind_test.aln" nil) env wd 180)

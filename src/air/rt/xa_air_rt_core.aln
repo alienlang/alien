@@ -448,8 +448,7 @@
                             (call-void "rt_gc_scan_range" s_beg s_end from_s from_e to_slot))))
                       (set! sfp (load i64 (i64->ptr sfp) 0))))
                   (set! seg (load i64 (i64->ptr seg) 0))))
-              ;; Scan TC root areas
-              (call-void "rt_gc_scan_range" (+ tc 232) (+ tc 264) from_s from_e to_slot)
+              ;; Scan TC root areas, not the safepoint-free multiple-value return scratch at TC+232.
               (call-void "rt_gc_scan_range" (+ tc 65480) (+ tc 65488) from_s from_e to_slot)
               (let ((jrs i64 (load i64 (i64->ptr (+ tc 280)) 0))
                     (jre i64 (load i64 (i64->ptr (+ tc 288)) 0)))

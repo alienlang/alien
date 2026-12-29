@@ -1,0 +1,56 @@
+;; Make an ordinary movable list, not a large object with a separate sweep policy.
+(def- make-list ((n i64) (xs (list i64))) -> (list i64)
+  (if (fx<= n 0) xs (make-list (fx- n 1) (cons n xs))))
+
+;; Keep a real eight-result call, including every overflow return lane, at both optimization levels.
+(def wide ((n i64))
+  (if (fx< n 0) (wide (fx+ n 1))
+    (values n 2 3 4 (make-list n nil) (make-list (fx+ n 1) nil)
+      (make-list (fx+ n 2) nil) (make-list (fx+ n 3) nil))))
+
+;; Check every returned value, then let all four lists die before the next call.
+(def- unpack-once ((n i64)) -> i64
+  (mv-let (a b c d xs ys zs ws) (wide n)
+    (if (and (= a n) (= b 2) (= c 3) (= d 4)
+             (= (car xs) 1) (= (car ys) 1) (= (car zs) 1) (= (car ws) 1)
+             (= (len xs) n) (= (len ys) (fx+ n 1)) (= (len zs) (fx+ n 2)) (= (len ws) (fx+ n 3))) a
+      (error "bad full multiple-value receive"))))
+
+;; Ask for only the first two results; no overflow lane has a destination.
+(def- truncate-once ((n i64)) -> i64
+  (bind (a b) (wide n)
+    (if (= b 2) a (error "bad truncated multiple-value receive"))))
+
+;; Use only the primary result of a normal call.
+(def- discard-once ((n i64)) -> i64
+  (let ((a (wide n))) (if (= a n) a (error "bad primary result"))))
+
+;; Churn after the wide call without overwriting its secondary results with another return.
+(def- churn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (churn (fx- n 1) (fx+ acc (len (make-list (fx+ 12000 (fxand n 1023)) nil))))))
+
+;; Cross a collecting cleanup while all four lists are still live, then check every returned list.
+(def- preserve-once ((n i64)) -> i64
+  (mv-let (a b c d xs ys zs ws) (unwind-protect (wide n) (churn 32 0))
+    (if (and (= a n) (= b 2) (= c 3) (= d 4)
+             (= (car xs) 1) (= (car ys) 1) (= (car zs) 1) (= (car ws) 1)
+             (= (len xs) n) (= (len ys) (fx+ n 1)) (= (len zs) (fx+ n 2)) (= (len ws) (fx+ n 3))) a
+      (error "bad multiple values after unwind-protect cleanup"))))
+
+;; Trigger a final collection after discarded results, rather than measuring the live producer.
+(def- exercise ((kind i64) (left i64)) -> i64
+  (if (fx<= left 0) (churn 700 0)
+    (let* ((n (fx+ 550000 left))
+           (a (case kind (0 (unpack-once n)) (1 (truncate-once n)) (2 (discard-once n))
+                 (else (preserve-once n)))))
+      (if (fx= a n) (exercise kind (fx- left 1)) (error "bad receiver result")))))
+
+;; Run paths separately so one path cannot overwrite another's overflow slots.
+(def unpack () -> i64 (exercise 0 2))
+;; Exercise partial binding with a real secondary result.
+(def truncate-mv () -> i64 (exercise 1 2))
+;; Exercise ordinary single-result callers of a wide producer.
+(def discard () -> i64 (exercise 2 2))
+;; Exercise the runtime transport across an allocating cleanup.
+(def preserve () -> i64 (exercise 3 1))
