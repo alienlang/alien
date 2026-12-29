@@ -178,10 +178,9 @@
 (def- drop-o0 ((xs (list str))) -> (list str)
   (if (and (not (null xs)) (equal (car xs) "-O0")) (cdr xs) xs))
 
-;; Compiles C source src to obj, where each static function or variable of names is also a global symbol c_NAME. GCC
-;; keeps static functions on request, and the assembler can name them again. Clang drops them from optimized code, so
-;; the names go into its IR, before it optimizes.
-(def- build-runtime! ((obj str) (cc str) (src str) (names (list str)) (flags (list str))) -> i64 (!fs !exec)
+;; The same on macOS, where C has no aliases. GCC keeps static functions on request, and the assembler can name them
+;; again. Clang drops them from optimized code, so the names go into its IR, before it optimizes.
+(def- build-runtime-darwin! ((obj str) (cc str) (src str) (names (list str)) (flags (list str))) -> i64 (!fs !exec)
   (let* ((clang (s/contains (must-run! "compiler version" (list cc "--version") "") "clang")) (us (if (darwin?) "_" ""))
          (mid (cat obj (if clang ".ll" ".s")))
          (keep (if clang
@@ -196,6 +195,20 @@
       (cons cc (append (if clang (append (code-flags flags) (list "-x" "ir")) nil) (list "-c" mid "-o" obj))) "")
     (sh/rm-rf mid)
     0))
+
+;; Compiles C source src to obj, where each static function or variable of names is also a global symbol c_NAME. See
+;; named-source of ml.cabi_harness for what the compiler drops. The runtime may come with -include, before the text of
+;; named-source, so its main function becomes static in a header in front of it.
+(def- build-runtime! ((obj str) (cc str) (src str) (names (list str)) (flags (list str))) -> i64 (!fs !fs-ro !exec)
+  (if (darwin?) (build-runtime-darwin! obj cc src names flags)
+    (let ((head (cat obj ".head.h")) (named (cat obj ".c")))
+      (write-file head (ch/static-main-source))
+      (write-file named (ch/named-source src (second-names names)))
+      (must-run! "compile the runtime" (cons cc (append (list "-include" head) flags (list "-c" "-x" "c" named "-o" obj))) "")
+      0)))
+
+(def- second-names ((names (list str))) -> (list str)
+  (if (null names) nil (cons (cat "c_" (car names) "=" (car names)) (second-names (cdr names)))))
 
 ;; The words of xs after "--".
 (def- after-dashes ((xs (list str))) -> (list str)
