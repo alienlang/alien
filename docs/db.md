@@ -332,6 +332,21 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
   - `disk-db-open-mode` automatically discards an incomplete EOF tail and rolls epoch `E -> E+1` cleanly; any mid-log CRC or FSM violation fails closed (`DbErrCorruptWal`).
   - For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption.
 
+### Known problem: archiving after a restore (`db.pitr`)
+
+A restored database gives out the same LSNs again. `pitr-archive-disk-wal` decides by LSNs alone whether commits
+belong behind the archive. If the archiver goes on with the old archive and the cursor of the old database, the new
+commits land behind the old ones, and a later restore can return rows of both histories. `pitr-verify-archive` can
+report no error, and `pitr-vacuum-wal-with-archive` can remove WAL that was never archived.
+- After every restore, take a new base backup with `pitr-backup-online`, archive into a new, empty directory, and
+  start the cursor at the LSN of the new base. All three are needed. The old backup and archive still restore the old
+  state.
+- With `DurableWalBuffered` the same can happen after a power failure, because the WAL isn't synced before it is
+  archived. Use `DurableTier2Sync` for a database that is archived, and pass it at every opening with
+  `disk-db-open-mode` and at a restore with `pitr-restore-to-dir`: `disk-db-open` goes back to `DurableWalBuffered`.
+- After a failed write or sync there is no safe way yet to go on with the archive, also not after opening the database
+  again.
+
 ### Shared Low-Level `fd-*`, Read-Only `mmap`, and Persistent `io_uring` Builtins (Linux x86-64 & AArch64)
 
 Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienDW, plus two pure CRC32C builtins:
@@ -494,10 +509,18 @@ is given only where a test has shown that it works. For the other cases there is
   - `da/dist-alnr-rejoin` replaces the data of a replica with the data of the first process that says it is primary. It
     helps only if that process has the right data. Rejoining a good replica to a wrong primary destroys the good copy.
   - So stop the old primary, copy the directories of all replicas, make sure that the only running primary is the one
-    with the right data, and only then rejoin the old one. The call returns when the process has started:
-    `da/dist-alnr-wait-followers` waits for a number of followers, not for a certain one, and returns the last number
-    when the time is up. So ask for one more than were attached before, and look at the result. If the old replica has
-    the higher epoch, it never attaches.
+    with the right data, and only then rejoin the old one. The call returns when the process has started. No call
+    shows that it has all the data: `da/dist-alnr-wait-followers` can return the wanted number while the replica is
+    still empty. If the old replica has the higher epoch, it never attaches.
+- **Promotion:** `da/dist-alnr-promote` accepts any number of living replicas, also a single one that lacks an
+  acknowledged write or was just emptied by a rejoin. That write is then lost. In a group of two, promoting the last
+  one isn't safe either, and with two of three replicas an acknowledged write was lost in a test too. There is no safe
+  way yet.
+- **Rejoining a replica that isn't outdated:** `da/dist-alnr-rejoin` empties the replica before the new copy has
+  arrived. If the primary fails in between, an acknowledged write that was only on these two is lost.
+  `da/dist-alnr-restart` isn't a safe way around it: it repeats the rejoin for a replica that was rejoined before, and
+  it brings an old primary back. The number from `da/dist-alnr-followers` doesn't show which replicas have the data;
+  it can count a dead one and one that is still empty. There is no safe way yet.
 - **Membership:** `da/dist-alnr-remove-replica` can leave a primary that is its own majority. What it acknowledges
   alone is lost at the next failover. This happens when it has lost its followers, and also when one of three replicas
   is dead and the living follower is removed. Removing the dead replica is safe only while a living one stays attached
@@ -528,11 +551,16 @@ is given only where a test has shown that it works. For the other cases there is
 
 TCP Raft (`db.acr_raft_tcp`):
 - **Failed disk writes:** after a failed write or `fdatasync` a node goes on and acknowledges writes, but may not start
-  again. If this happens on every node, the cluster doesn't start.
+  again. If this happens on every node, the cluster doesn't start. An acknowledged write can also be lost: a node starts
+  with a shortened log and helps to elect a leader that lacks the write.
 - **Large logs:** no node makes snapshots, so the log grows with the writes. When a node has to cut its log or replace
   an entry, it writes the remaining entries again, and it can't do that with more than 64 MiB of them. Then a node
   whose last entry was cut off by a crash doesn't start, and a node that has to replace an entry of an old leader
   stops answering while its process stays alive.
+- **Full log:** once the next write would take the row WAL past 256 MiB, every write is answered with an error, but
+  its entry stays in the log and is committed. Linearizable reads then get no answer, the log grows with each refused
+  write, and a node whose `raft_log.bin` is longer than 256 MiB doesn't start again. No call shows how large the two
+  files are, and none lists or exports all keys, so there is no supported way out yet.
 - **Lagging nodes:** a node that is behind by more than 4 MiB in its next 64 entries never catches up, and its elections
   push the leader out again and again.
 - Copy the directory of a damaged node **before** you restart it: the start cuts the log before it checks whether it can
@@ -654,7 +682,7 @@ Every shard replica is an independent OS process (the same binary started with `
   All nodes of a group and the coordinator must run the same version; stop the group before replacing the executable.
 - **Snapshot-stream rejoin (`OP_SNAP_CHUNK`, 64)**:
   - A follower past the 4,096-entry replication log pins the primary snapshot (`REJOIN` stage 0) and pulls tables 1, 2, 3, 4, and 6 in CRC32C-checked `<= 64 KiB` cursor chunks (retrying a bad CRC up to 3 times).
-  - Installs are idempotent and hold seq at 0 until the final ownership row lands (preventing half-installed promotion), after which the primary replays the WAL tail and attaches the follower to quorum.
+  - Installs are idempotent and hold seq at 0 until the final ownership row lands, after which the primary replays the WAL tail and attaches the follower to quorum. A replica with seq 0 can still be promoted when no better one is reachable ([known problems](#known-problems-acknowledged-writes-can-be-lost)).
 - Verified by [`tests/db/distributed/w13_dist_aql_membership_test.aln`](../tests/db/distributed/w13_dist_aql_membership_test.aln) (live `rf = 3` writers, follower `kill -9`, `REMOVE_REPLICA`/`ADD_REPLICA`, snapshot-stream rejoin past WAL retention, leader `kill -9` failover, exact `SUM`/`COUNT` durability, and stale-epoch fencing).
 
 ### Live Multi-Shard Change Streams (`db.acr_dist_stream`)
@@ -664,7 +692,7 @@ The opt-in `db.acr_dist_stream` streams committed KV mutations from every shard 
 - **`DistChangeStream` API**: `ds/dist-stream-open` starts from high water and `ds/dist-stream-resume` resumes from saved `(group id . seq)` watermarks; `ds/dist-stream-poll` returns per-shard ascending `DStreamEv` events.
   - Manage lifecycle with `ds/dist-stream-watermarks`, `-high-water`, `-groups`, and `-close`, or push `SEvents` batches to a subscriber actor via `ds/dist-stream-subscribe` / `-unsubscribe`.
 - **Delivery**: each poll returns the events after the position of the shard, in ascending order. The number belongs to a log entry: a transaction with two rows gives two events with the same number, and an entry such as `PREPARE` moves the position without an event. After a failover, events can be missing ([known problems](#known-problems-acknowledged-writes-can-be-lost)). Watermarks advance as far as the poll has read, also when it delivers nothing; failed or leaderless shards rediscover the new primary from `HEALTH`, where the numbering need not go on without gaps or repeats, while cursors outside the 4,096-seq window fail closed with a gap error.
-- **Measured** ([`results_dist_aql_w13.json`](../bench/db/results/results_dist_aql_w13.json)): 4 shards, 4 writers, `4,000/4,000` events delivered exactly once (0 duplicates), `51,668` events/s, publish to receive **p50 132 us**, p99 `702 us`.
+- **Measured** ([`results_dist_aql_w13.json`](../bench/db/results/results_dist_aql_w13.json)): 4 shards, 4 writers, `4,000/4,000` events delivered exactly once (0 duplicates), `32,785` events/s, publish to receive **p50 261 us**, p99 `14,010 us`.
 - Verified by [`tests/db/distributed/w14_dist_join_stream_test.aln`](../tests/db/distributed/w14_dist_join_stream_test.aln) (mTLS stream + 4x3 `fdatasync` failover resume), Lean section 42, and 700 chaos-swarm trials.
 
 ---

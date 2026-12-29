@@ -75,7 +75,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - Real multi-process loopback TCP Raft database cluster over `acr_net` + Tier 2 `DiskDb`, content-CRC32C snapshots, ReadIndex linearizable reads, and `raft-tcp-node-main` CLI runner. See the [known problems](../db.md#known-problems-acknowledged-writes-can-be-lost).
 - **`lib/db/pitr.aln`** (`!fs !fs-ro !io !try`)
   - Online MVCC hot backup (`APIT` v1 atomic `.tmp`+`fdatasync`+`rename`), continuous live `DiskDb` `ADBW` WAL archiving (`APWS`/`APIA` v1, CRC32C-authenticated headers & segments).
-  - Exact Point-in-Time Recovery (`pitr-restore-to-lsn` / `pitr-restore-to-ts`) and `DiskDb` WAL epoch vacuum.
+  - Exact Point-in-Time Recovery (`pitr-restore-to-lsn` / `pitr-restore-to-ts`) and `DiskDb` WAL epoch vacuum. After a restore, take a new base backup and start a new archive and cursor ([known problem](../db.md#known-problem-archiving-after-a-restore-dbpitr)).
 - **`lib/db/pitr_multi.aln`** (`Pure (--caps none)`)
   - Opt-in multimodal tombstone vacuum (`pitr-vacuum-vector`, `pitr-vacuum-fts`) for HNSW and BM25 indexes.
 - **`lib/db/embed_mods/embed_c.aln`** (`Pure (--caps none, --lib)`)
@@ -1164,7 +1164,7 @@ Measured with `bench/db/bench_dist_aql_w13.aln` ([`results_dist_aql_w13.json`](.
   - **Co-partitioned row output:** **3,383 q/s** (`3,382.8`, **6.88x**).
   - **`SIDX` range (101 values):** **6,885 q/s** (`6,884.6`, **1.52x**).
   - **`SIDX` equality:** `23,896 q/s` (`0.33x` of 1-shard `72,306 q/s` because point lookups fan out to all shards).
-- **Multi-shard change stream (4 shards, 4 writers):** `4,000/4,000` puts delivered exactly once (0 duplicates), **51,668 events/s**, publish-to-receive **p50 132 us**, p99 `702 us`.
+- **Multi-shard change stream (4 shards, 4 writers):** `4,000/4,000` puts delivered exactly once (0 duplicates), **32,785 events/s**, publish-to-receive **p50 261 us**, p99 `14,010 us`.
 
 <details>
 <summary>Full distributed AQL pushdown, join & SIDX breakdown (median of 3)</summary>
