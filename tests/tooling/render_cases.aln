@@ -3,7 +3,7 @@
 ;;; kotlin, go, cpp and erlang output. `<<HH>>` is the raw byte 0xHH and `<<pN>>` is N letters
 ;;; p. After an intended renderer change, print fresh markers with
 ;;; `build/alien-run --lib-dir lib tests/tooling/tools_golden_test.aln --regen`.
-;;; @case exprs render 85ce95a78327 23719d0c574d ca4672d7b482 45addfdb57a0 799e75d71355
+;;; @case exprs render 85ce95a78327 23719d0c574d ca4672d7b482 1d29d5137d40 799e75d71355
 (import base64 :as b64 :only (encode decode))
 (import hashing)
 (import (bad))
@@ -188,7 +188,7 @@
 (def _ () 1)
 (def dup-name (a-b a_b aB) (list a-b a_b aB))
 (def 9lives (x) x)
-;;; @case stmts render 9f463a3258c1 b014dd39af37 ef1e4bebf9ce efba50563f60 cb5d0d58d29f
+;;; @case stmts render 9f463a3258c1 b014dd39af37 ef1e4bebf9ce bf10ca522314 cb5d0d58d29f
 (data Color Red Green (Rgb (r i64) (g i64) (b i64)))
 (data (Opt a) (Som (v a)) Non)
 (struct Seg (lo i64) (hi i64))
@@ -371,7 +371,7 @@
 (let ((x 1)) (print x))
 bare-symbol
 42
-;;; @case decls render 1ee095e1ce02 a3d413329794 d41d67a63860 346d97f4c397 f7bc632699c5
+;;; @case decls render b7b608947147 7f702a4feeb4 25bd1ff85d64 6a4ab528501b 0bcac4f6cc9a
 ;;; File banner.
 ;; Contracts.
 (def pre ((x i64) (y i64)) -> i64 (requires (> x 0)) (requires (< x y)) (ensures (> result x))
@@ -472,7 +472,7 @@ bare-symbol
 ;; Extern C.
 (extern-c "c_add" c-add (i64 i64) i64)
 (export-c "my_fn" noargs)
-;;; @case more render 195ddfe4e0f8 82bb30cf355f 45775125bb2d 914d1323b766 bb37d57b49d7
+;;; @case more render 195ddfe4e0f8 82bb30cf355f 45775125bb2d 079b5907af80 bb37d57b49d7
 (extern-c c-add "c_add" ((a i64)) -> i64)
 (export-c "al_add" c-add ((a i64)) -> i64)
 (struct Q4 (a i64) (b i64) (c i64) (d i64))
@@ -623,7 +623,7 @@ bare-symbol
 (def setq-in-lam (x) (let ((a 1)) (funcall (lambda () (setq a 2))) a))
 (def setq-mv (x) (bind (a b) (f x) (setq b 2) (list a b)))
 (def neg-lits () (list (- 5) (* -5 2) (+ -1.5 1) (- -5 -6)))
-;;; @case traits render 090f1077c4b8 7fc8a937fcdd aa95687820f5 1697b38d6ab4 be49be456aea
+;;; @case traits render 090f1077c4b8 7fc8a937fcdd aa95687820f5 6f8b3886798d be49be456aea
 (struct Pt (x i64))
 (struct Mem (v i64))
 (struct Disk (v i64))
@@ -687,7 +687,7 @@ bare-symbol
 (def (row-host r) ((m (record (:host str) &open r))) -> str (get m ':host))
 (def uniq-host ((c (!record (:host str) (:port i64)))) -> str (get c ':host))
 (def rec-inline ((c (record (:a i64)))) -> i64 (get c ':a))
-;;; @case more3 render 613ae35adbbe 09355e95e957 78244439aa20 115f6b881b6a a0e0d007d166
+;;; @case more3 render 613ae35adbbe 09355e95e957 78244439aa20 d34ddbe336cc a0e0d007d166
 (import lib.q :only (f64-floor f32-round))
 (struct Seg (lo i64) (hi i64))
 (struct SI (n i64) (s str))
@@ -759,7 +759,7 @@ bare-symbol
 (def slash2 (x) (list |mo/| |mo.sub/| |mo//x| |/| |fx/|))
 (def nils (x) (progn NIL 1))
 (def stray (x) (list 1e999 -1e999 1.0e308))
-;;; @case more2 render a9c06fd228e7 df8417814e07 48e48256dcf9 9473016acec3 5a711c181756
+;;; @case more2 render a9c06fd228e7 df8417814e07 48e48256dcf9 de54a900b91a 5a711c181756
 (data E3 (Na (f any)) Nb)
 (struct SI (n i64) (s str) (b (? bool)))
 (struct class (val any) (return i64))
@@ -850,7 +850,7 @@ bare-symbol
 (def oi-ret (x) -> i64 (oi x))
 (def or-ml (x) (or (cond (x 1)) x))
 (def or-ml2 (x) (list (or (let ((a 1)) a) x) (or x (let ((a 1)) a))))
-;;; @case guards render 526b847d21cb 9f274c8b023e 6796ee65a058 d8b2072652ef f60ba4a878fa
+;;; @case guards render 526b847d21cb 9f274c8b023e 6796ee65a058 6ae9f9e06afe f60ba4a878fa
 (data Col Red (Rgb (r i64) (g i64)))
 (def slow (x) (> x 1))
 (def g1 (x) (match x ((cons a b) :when (slow a) a) ((list z) :when (slow z) (let ((q z)) q))
@@ -870,7 +870,7 @@ bare-symbol
 (def g10 (__msg xar_msg) (recv-match (y y) ((:after 1) 2)))
 (def g11 (x) (list (match x ((cons a b) :when (slow a) (match b (c :when (slow c) c) (_ 1))))
                    (recv-match (1 2) ((:after 1) 2)) (recv-match (y y))))
-;;; @case dyn render 600b5c696ffe f7d201bee298 d05677b612a1 f5d10f71948a 9858fabcfaa4
+;;; @case dyn render 600b5c696ffe f7d201bee298 d05677b612a1 44e7838dddd9 9858fabcfaa4
 (struct Fixed (val i64))
 (struct Bias (bias i64))
 (struct Boxed (n i64))
@@ -910,7 +910,7 @@ bare-symbol
 (def use-multi ((d (dyn (Multi !io (= (Item) str) (= (Other) i64))))) -> str !io (nxt d))
 (def bare ((d (dyn Source))) -> i64 (read-val d 1))
 (def show-len ((f Fixed)) -> i64 (len (nxt f)))
-;;; @case more4 render a6f7e5ed69b3 247065f91f5d f3511b15e65c fd36403d80e2 8db9e0fc2151
+;;; @case more4 render a6f7e5ed69b3 247065f91f5d f3511b15e65c 6d3c2642572e 8db9e0fc2151
 (def long-call3 (x) (f 1000001 1000002 1000003 1000004 1000005 1000006 1000007 1000008 1000009
                       1000010 1000011 1000012 1000013 1000014 1000015 1000016))
 (def long-list3 (x) (list 1000001 1000002 1000003 1000004 1000005 1000006 1000007 1000008
@@ -922,7 +922,7 @@ bare-symbol
 (def and-call (x fd) (and (= x 0) (if (f x (null x) (null x)) 1 2)
                           (if (g x (null x) (null x)) (null x) (null x))))
 (def and-call2 (x fd) (if (f x (null x) (null x)) 1 2))
-;;; @case width render b717d87f4740 09d2b736e308 c7a5408de06e b5b1003a6c31 2c334c8032b8
+;;; @case width render b717d87f4740 09d2b736e308 c7a5408de06e 59bec3b629e8 2c334c8032b8
 (def w-li-90 (x)
   (list
     "<<p90>>" 1))
@@ -945,7 +945,7 @@ bare-symbol
 (def w-or-63 (x) (or "<<p63>>" x))
 (def w-ma2-73 (x)
   (map "<<p73>>" x 1 2))
-;;; @case modt render f55631d0da2c e92e0d821d13 cf8de1bac8da 7966087e5b0b 6b8b3729f9d6
+;;; @case modt render 462a77d5d681 6956dda956f4 3c1adc9e7c95 b9b08252d674 9e390133e663
 (module tr (export Conv conv Coll head size Show show ok-p nm P)
   (struct P (x i64))
   (data D (Da (v i64)) Db)
@@ -986,7 +986,7 @@ bare-symbol
 (def (gen3 c w :where (Shw c)) ((w0 c) (w w)) -> str (shw w0))
 (def use4 ((xs (list i64))) -> i64 (gen2 xs 5 6))
 (def use7 () -> str (gen3 5 6))
-;;; @case t21c render 2314cd2ccd23 14f4b5f4487a 09e3ab206f68 720ab2c61bd7 d4876e5b85e3
+;;; @case t21c render 2314cd2ccd23 14f4b5f4487a 09e3ab206f68 d0da5c6fb811 d4876e5b85e3
 (def (join-vec M N) ((a (vec i64 M)) (b (vec i64 N))) -> (vec i64 (+ M N))
   (vec-append a b))
 (def (push-i64 N) ((v (i64-vec N)) (x i64)) -> (i64-vec (+ N 1))
@@ -1014,14 +1014,14 @@ bare-symbol
 (def (bor-join M N) ((a (&f64-vec M)) (b (&f64-vec N))) -> (f64-vec (+ M N))
   (vec-append a b))
 (def len-w ((v (vec i64))) (len (vec-append v v)))
-;;; @case shadow render 6333c14d59e2 088cee275eb7 1f59b9f06b99 6b1fe33923c3 0c56684d5936
+;;; @case shadow render 6333c14d59e2 088cee275eb7 1f59b9f06b99 6d2efbe9ffee 0c56684d5936
 (def f64-floor (x) x)
 (def f32-round (x) x)
 (def use (x) (list (f64-floor x) (f64-ceil x) (f32-round x) f32-round))
 (def loc (f64-ceil f64-trunc) (list (f64-ceil 1) (f64-trunc 2)))
 (module m (def f64-ceil (x) x)
   (def g (x) (list (f64-ceil x) (f64-floor x) (f64-trunc x) (f32-round x) f32-round)))
-;;; @case chain render 17fd31ac5d12 17f6746498de 409886f15674 ade3e9f08ad2 015d0854e1cd
+;;; @case chain render 17fd31ac5d12 17f6746498de 409886f15674 295c24a12a45 015d0854e1cd
 (def chain (x)
   (or (f x 0) (f x 1) (f x 2) (f x 3) (f x 4) (f x 5) (f x 6) (f x 7) (f x 8) (f x 9) (f x 10)
       (f x 11) (f x 12) (f x 13) (f x 14) (f x 15) (f x 16) (f x 17) (f x 18) (f x 19) (f x 20)
@@ -1070,20 +1070,20 @@ bare-symbol
         (car x 1) (car) (cdr x 1) (cdr) (len x 1) (len) (null) (null x 1) (not) (not x 1)
         (cons 1) (cons 1 2 3) (make-map 1) (vec-make 1) (i64-vec-make 1 2 3) (vec-ref x)
         (at x 1 2) (__xa_vec_lit) (string-length) (print)))
-;;; @case modr render e92ff404ae2a 2f4c6d4536d6 fec8a518a7c3 a849ea43b943 c00acb1c0a33
+;;; @case modr render e92ff404ae2a 2f4c6d4536d6 fec8a518a7c3 091fbd41fec0 c00acb1c0a33
 (module mo (def aB (x) x) (def ab (x) (+ x 1)) (def konst 5) (def none0 () 1)
   (def loc (x) (list aB ab none0)))
 (def modrefs (x) (list mo/aB mo/ab mo/none0 (map mo/ab x)))
 (def modref2 (x) (list mo/konst mo/nope))
 (def (lib f) (x) (f (lib2/mof x)))
-;;; @case recs render 90e363fb3f71 85608f04b9bd d4f5e82f01cc ce1a898695de 94723b8223dc
+;;; @case recs render 90e363fb3f71 85608f04b9bd d4f5e82f01cc 5dd7fbfaa692 94723b8223dc
 (type Cfg (record (:port i64) (:host str) (:t :opt i64)))
 (def cfg-id ((c Cfg)) -> Cfg c)
 (def u (x) (get (cfg-id x) ':host))
 (def u2 (x) (let ((d (cfg-id x))) (list (get d ':port) (get-or d ':t 1) (len (get d ':host)))))
 (module mz (def |aB| (x) x) (def |ab| (x) (+ x 1)) (def mk ((c Cfg)) -> Cfg c))
 (def u3 (x) (list |mz/aB| |mz/ab| (get (mz/mk x) ':host)))
-;;; @case docs render fcd8bc04864d 0df051f00de4 2c09582b7456 287d26092dbf bb7978a51ed7
+;;; @case docs render fcd8bc04864d 0df051f00de4 2c09582b7456 35ce3c523bfe bb7978a51ed7
 (module m
   ;; Doc in module.
   (def g () 1)
@@ -1095,19 +1095,19 @@ bare-symbol
 (module m2
   ;; Doc in module two.
   (def g () 1))
-;;; @case ctl render 345bfab89dde c6f7e661817c b434d3795ece 228aabd75615 fca5abfc80b6
+;;; @case ctl render 345bfab89dde c6f7e661817c b434d3795ece c94345b24849 fca5abfc80b6
 (def ctl ()
   (list "a<<01>>b" "<<7f>>" "x<<08>>y" "<<00>>" "<<1e>>" "caf<<c3>><<a9>>" "bad<<ff>>z"
         "<<e2>><<82>><<ac>>$" "<<0c>>" "<<c2>><<80>>" "$<<7f>>" "<<0d>>"))
 (def ctlq () (list (quote "a<<01>>$") (quote |s<<01>>$|)))
-;;; @case ctl3 render 91ca3eff79ae 53b22e8f2259 32861f53ef5b dd4b245bfc61 cf0faa843774
+;;; @case ctl3 render 91ca3eff79ae 53b22e8f2259 32861f53ef5b 504320f518d6 cf0faa843774
 (def ctl3 () (list "<<ff>><<fe>>x" "<<ff>>\"" "<<ff>><<ff>><<ff>>"))
 (module a
   ;; Outer.
   (module b
     ;; Inner.
     (def f () 1)))
-;;; @case malformed render 3a1760f2778b 105d84d1ca2b 152b1f04f46c 538a61075a53 372c0075b818
+;;; @case malformed render 3a1760f2778b 105d84d1ca2b 152b1f04f46c 7b6b73b62ca8 372c0075b818
 (def 5 x y)
 (defmacro (m x) (y) x)
 (struct 5)
@@ -1122,3 +1122,20 @@ bare-symbol
 (module 5)
 ("s" 1)
 (def ok () 1)
+;;; @case strbuf render ac291965c9b2 fcb8eebdb691 3c13b56ceac0 95971d19455c 27cd3c6654bf
+;; String builder coverage: the C++20 view must emit the demand-gated Strbuf struct
+;; and only the al_strbuf_* helpers this program uses, while other views stay small.
+(def sb-demo () -> str
+  (let ((sb (strbuf-new 16)))
+    (strbuf-push-str! sb "hi")
+    (strbuf-push-byte! sb 33)
+    (strbuf-push-i64! sb -42)
+    (strbuf-to-str sb)))
+(def sb-len () -> i64
+  (let ((sb (strbuf-new 8)))
+    (strbuf-push-str! sb "abcd")
+    (strbuf-len sb)))
+(def sb-clear () -> str
+  (let ((sb (strbuf-new 8)))
+    (strbuf-push-str! sb "drop")
+    (strbuf-to-str (strbuf-clear! sb))))
