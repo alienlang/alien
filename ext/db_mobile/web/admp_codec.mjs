@@ -495,12 +495,9 @@ export const rpcEnum = (k, s) => { const r = strCtl(4, k, s, 64); return r === u
 export const durModeFromName = (n) => {
   const m = rpcEnum(5, n); if (m < 0) throw dbErr('bad-argument', 'invalid durability mode'); return m;
 };
-const mkStrChk = (k, max) => (s) => strCtl(5, k, s, max) === true;
-export const isValidDbName = mkStrChk(0, 120), isValidEncodedName = mkStrChk(1, 240);
-export const isValidEditionId = mkStrChk(2, 16), isValidEditionDir = mkStrChk(3, 19);
-export const isValidBootId = mkStrChk(4, 128), isLogFileName = mkStrChk(5, 32);
-export const isSegFileName = mkStrChk(6, 32), isEngineFileName = mkStrChk(7, 32);
-export const isPostCreateEngineFile = mkStrChk(8, 32);
+export const [isValidDbName, isValidEncodedName, isValidEditionId, isValidEditionDir, isValidBootId, isLogFileName,
+  isSegFileName, isEngineFileName, isPostCreateEngineFile] = [120, 240, 16, 19, 128, 32, 32, 32, 32]
+  .map((max, kind) => (s) => strCtl(5, kind, s, max) === true);
 export function encodeDbName(name) {
   const out = strCtl(6, null, name, STORE_MAX_NAME_BYTES);
   return need(typeof out === 'string' ? out : null, 'bad-argument', 'invalid database name');
@@ -516,12 +513,12 @@ export const segKindFromAdms = (b, fb = 0) => (
 export function checkAdmlFrame(fb, expLsn = null) {
   requireWc(); const n = fb instanceof Uint8Array ? lenOf.call(fb) : 0;
   if (!isIntIn(n, 24, 0x7fffffff)) throw dbErr('protocol-error', 'short');
-  // Wasm op 10 takes expLsn as null, a u60 bigint, or a non-negative safe-integer Number (else MvNull).
+  // Op 10 takes null, u60 bigint or nonnegative safe integer for expLsn, else null.
   const r = wcCtlIn(10, [sub8(fb, 0, 24), n, expLsn]);
   if (r === null) throw dbErr('bad-argument', 'expLsn');
   return need(typeof r === 'object' ? r : null, 'protocol-error', r === -3n ? 'ADML LSN' : 'ADML len');
 }
-// Wasm op 11 checks byte Number mode/cls, edId/encName/bootId (<= 16/240/128 B), and ADMK/ADMT u60 heapBudget >= 1.
+// Op 11 checks byte Numbers mode/cls, edId/encName/bootId (max 16/240/128 B), ADMK/ADMT heapBudget (u60 >= 1).
 const encRec = (kind) => (r) => {
   requireWc(); const k3 = kind === 3;
   const out = !r || typeof r !== 'object' ? null : wcCtlIn(11, [kind, k3 ? (r.bootKnown ? 1 : 0) : r.mode,
@@ -530,15 +527,24 @@ const encRec = (kind) => (r) => {
 };
 const decRec = (kind) => (raw, ed, name) => (requireWc(), raw instanceof Uint8Array && lenOf.call(raw) <= 404
   ? wcCtlIn(12, [kind, raw, ed, name]) ?? null : null);
-export const admkEncode = encRec(0), admkDecode = decRec(0);
-export const admtEncode = encRec(1), admtDecode = decRec(1);
-export const admdEncode = encRec(2), admdDecode = decRec(2);
-export const admfEncode = encRec(3), admfDecode = decRec(3);
+export const [admkEncode, admtEncode, admdEncode, admfEncode] = [0, 1, 2, 3].map(encRec);
+export const [admkDecode, admtDecode, admdDecode, admfDecode] = [0, 1, 2, 3].map(decRec);
 const isAdmn = (r) => (requireWc(), r instanceof Uint8Array && lenOf.call(r) === ADMN_SLOT_BYTES);
 export const parseAdmnSlotHeader = (raw) => (isAdmn(raw) ? wcCtl(13, [raw]) ?? null : null);
 export const isAdmnStructurallyValid = (s) => parseAdmnSlotHeader(s) !== null;
 export const isSealedManifestSlotBytes = (raw) => isAdmn(raw) && wcCtl(14, [raw]) === true;
 export const findManifestSegMeta = (r, name) => isAdmn(r) && chkS(name, 32) ? wcCtl(15, [r, name]) ?? null : null;
+export function slotsMatchProfile(slots, sealed) {
+  const match = slots.length === 2 ? wcCtl(56, slots.map((s) => isAdmn(s) ? s : null).concat(sealed)) : undefined;
+  if (match !== undefined) return match === true;
+  const valid = slots.filter(isAdmnStructurallyValid);
+  return !valid.length || valid.some(isSealedManifestSlotBytes) === sealed;
+}
+export function innerSegmentLoadOp(bytes) {
+  const size = bytes.byteLength, args = [bytes.subarray(0, 8), size], op = wcCtl(57, args);
+  if (op === undefined && wcCtl(18, args) === true) return size > 1048576 ? OP.LOAD_CHUNK : OP.LOAD;
+  return op === 5n || op === 9n ? Number(op) : -1;
+}
 export function verifySegReader(readAt, expLen, expCrc, expKind, expFmt, adrsOnly = false, wipe = false) {
   requireWc(); if (!isI31(expLen) || !isU32(expCrc) || !isByte(expKind) || !isI32(expFmt)) return false;
   return wcCall((w) => {

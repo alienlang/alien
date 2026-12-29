@@ -25,6 +25,9 @@
     (vec "ext/db_mobile/web/web_host_codec.aln" "frame-output" "(fx< n 24) (fx< out-cap 16)" "(fx< n 24) (fx< out-cap 15)")
     (vec "ext/db_mobile/web/web_host_codec.aln" "frame-length-code" "((or (not (fx= (fx+ plen 24) n)) (not (fixnump flsn))) -2)" "((or (not (fx= (fx+ plen 24) n)) (not (fixnump flsn))) -1)")
     (vec "ext/db_mobile/web/web_host_codec.aln" "kind-header" "(fx>= n 9) (fx= (read-u32 ptr 0) 1397572673)" "(fx>= n 8) (fx= (read-u32 ptr 0) 1397572673)")
+    (vec "ext/db_mobile/web/web_host_ctl.aln" "ignore corrupt sealed slot" "(and (fx= (tag-at in o) 6) (fx= (wc/web-admn-slot-header p len sc 24) 0))" "(and (fx= (tag-at in o) 6) (fx>= len 65536))")
+    (vec "ext/db_mobile/web/web_host_ctl.aln" "all invalid slots defer to recovery" "(or (fx= flags 0) (fx= (bit (flag-p flags 2) 1) sealed))" "(and (not (fx= flags 0)) (fx= (bit (flag-p flags 2) 1) sealed))")
+    (vec "ext/db_mobile/web/web_host_ctl.aln" "inner load exact chunk" "((fx> size 1048576) 9)" "((fx>= size 1048576) 9)")
     (vec "lib/db_mobile/ffi_slot.aln" "slot-clamp" "(lo (if (fx< max-slots 1) 1 max-slots))" "(lo (if (fx< max-slots 1) 0 max-slots))")
     (vec "lib/db_mobile/ffi_slot.aln" "slot-limit" "(cap (if (fx> lo limit) limit lo))" "(cap (if (fx> lo limit) lo lo))")
     (vec "lib/db_mobile/ffi_slot.aln" "reply-minimum" "(fx>= rlen (pr/ADMP-MIN-BYTES))" "(fx>= rlen (fx- (pr/ADMP-MIN-BYTES) 1))")
@@ -97,7 +100,7 @@
 (def- mutants ((root str) (wd str) (node (? str)) (xs (list (vec str))) (count i64)) -> i64 (!io !fs !fs-ro !exec)
   (cond
     ((null xs)
-     (progn (print (cat "[PASS] web ABI gaps: " (str count) "/18 killed in "
+     (progn (print (cat "[PASS] web ABI gaps: " (str count) "/" (str (len (faults))) " killed in "
                         (if (null node) "4 native tiers" "4 native tiers and wasm32-wasi"))) 0))
     ((mutant root wd node (car xs))
      (mutants root wd node (cdr xs) (fx+ count 1)))

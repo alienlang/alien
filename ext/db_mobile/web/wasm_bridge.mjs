@@ -27,28 +27,15 @@ function spanLen(b, max = SEAL_MAX_BUF, min = 0, code = 'bad-argument') {
   const v = src(b), n = v ? taLen.call(v) : -1;
   return C.need(n < min || n > max ? null : n, n > max && max === SEAL_MAX_BUF ? 'capacity-exceeded' : code, 'span');
 }
-function disposePair(b, p, n, q, m) {
-  const e = b._exports;
-  if (!e) return;
-  b._disposed = true;
-  zeroSpan(e, p, n);
-  zeroSpan(e, q, m);
-  if (!b._trapped) {
-    if (b._handle) try { e.adm_close(b._handle); } catch {}
-    safeFree(e, q, m);
-    safeFree(e, p, n);
-  }
-  b._instance = b._exports = null;
-}
 export class WasmBridge {
   constructor(wasmSource, options = {}) {
     const o = options ?? {}, reqB = o.reqBufBytes ?? C.ADMQ_MAX_BYTES, respB = o.respBufBytes ?? C.ADMR_MAX_BYTES;
     if (reqB < C.ADMP_MIN_BYTES || reqB > C.ADMQ_MAX_BYTES) throw dbErr('bad-argument', `reqB ${reqB}`);
     if (respB < C.ADMP_MIN_BYTES || respB > C.ADMR_MAX_BYTES) throw dbErr('bad-argument', `respB ${respB}`);
-    const { inst, e } = C.instantiateZeroImportMod(wasmSource, 'engine', ENGINE_EXPORTS);
+    const { e } = C.instantiateZeroImportMod(wasmSource, 'engine', ENGINE_EXPORTS);
     const [reqPtr, respPtr] = C.allocDisjointPair(e, reqB, respB, 'req alloc', 'resp alloc');
     Object.assign(this, {
-      _instance: inst, _exports: e, _reqCap: reqB, _respCap: respB, _decodeCap: o.decodeCap ?? C.ADMP_WASM_TOTAL_CAP,
+      _exports: e, _reqCap: reqB, _respCap: respB, _decodeCap: o.decodeCap ?? C.ADMP_WASM_TOTAL_CAP,
       _trapped: false, _poisoned: false, _disposed: false, _allocCount: 2, _reqPtr: reqPtr, _respPtr: respPtr,
       _profileLevel: Number(e.adm_profile_level()),
     });
@@ -106,7 +93,17 @@ export class WasmBridge {
       throw dbErr(C.errorCodeFromStatus(dec.code), typeof dec.body === 'string' ? dec.body : `s${dec.code}`, dec.code);
     return { status: dec.code, body: dec.body, raw };
   }
-  dispose() { disposePair(this, this._reqPtr, this._reqCap, this._respPtr, this._respCap); }
+  dispose() {
+    const { _exports: e, _reqPtr: p, _reqCap: n, _respPtr: q, _respCap: m } = this;
+    if (!e) return;
+    this._disposed = true;
+    zeroSpan(e, p, n); zeroSpan(e, q, m);
+    if (!this._trapped) {
+      if (this._handle) try { e.adm_close(this._handle); } catch {}
+      safeFree(e, q, m); safeFree(e, p, n);
+    }
+    this._exports = null;
+  }
 }
 C.roProps(WasmBridge,
   'profileLevel handle reqPtr respPtr reqCap respCap allocCount initialMemoryBytes trapped poisoned disposed');
@@ -114,21 +111,21 @@ export class WasmSealBridge {
   constructor(wasmSource, options = {}) {
     const o = options ?? {}, cap = (n) => Math.min(SEAL_MAX_BUF, Math.max(65536, n ?? 1048576));
     const inC = cap(o.inBufBytes), outC = cap(o.outBufBytes);
-    const { inst, e } = C.instantiateZeroImportMod(wasmSource, 'seal', SEAL_EXPORTS, 'unsupported-profile');
+    const { e } = C.instantiateZeroImportMod(wasmSource, 'seal', SEAL_EXPORTS, 'unsupported-profile');
     const [inPtr, outPtr] = C.allocDisjointPair(e, inC, outC, 'seal in', 'seal out');
     Object.assign(this, {
-      _instance: inst, _exports: e, _inPtr: inPtr, _outPtr: outPtr, _inCap: inC, _outCap: outC,
+      _exports: e, _inPtr: inPtr, _outPtr: outPtr, _inCap: inC, _outCap: outC,
       _disposed: false, _trapped: false });
   }
   get trapped() { return this._trapped; }
   _checkLive() { if (this._disposed || this._trapped || !this._exports) throw dbErr('handle-poisoned', 'seal gone'); }
-  _poisonAbi(msg) {
+  _poisonAbi(msg, code = 'protocol-error', status = 0) {
     this._trapped = true; this.dispose();
-    return dbErr('protocol-error', msg, 0, { trapped: true });
+    return dbErr(code, msg, status, { trapped: true });
   }
   _call(ctx, args) {
     this._checkLive(); try { return apply(this._exports[ctx], this._exports, args); } catch {
-      this._trapped = true; this.dispose(); throw dbErr('handle-poisoned', `${ctx}: trap`, null, { trapped: true });
+      throw this._poisonAbi(`${ctx}: trap`, 'handle-poisoned', null);
     }
   }
   _growBuf(isOut, need) {
@@ -257,6 +254,6 @@ export class WasmSealBridge {
   // Wipe all memory in JS; repeat to retry.
   dispose() {
     const e = this._exports; this._disposed = true;
-    if (e) try { new Uint8Array(e.memory.buffer).fill(0); this._instance = this._exports = null; } catch {}
+    if (e) try { new Uint8Array(e.memory.buffer).fill(0); this._exports = null; } catch {}
   }
 }
