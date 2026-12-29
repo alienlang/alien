@@ -25,7 +25,7 @@
     InstallConsentPort make-installconsentport
     AosaInstallPkg make-aosainstallpkg
     pkg-pub-set-digest pkg-aospr1-encode pkg-aospr1-decode pkg-verify-pub-rotation
-    pkg-reg-new pkg-reg-lookup pkg-reg-digest pkg-reg-matches-agg-p pkg-install-admit-and-commit
+    pkg-reg-new pkg-reg-lookup pkg-reg-digest pkg-reg-matches-agg-p pkg-reserved-app-id? pkg-install-admit-and-commit
     pkg-uninstall-begin pkg-uninstall-finish pkg-launch-check)
 
   (import result :as res)
@@ -45,7 +45,6 @@
   (def REG-INSTALLED () -> i64 2)
   (def REG-REMOVING () -> i64 4)
   (def REG-RETIRED () -> i64 5)
-
   (def PKG-ROLE-STORE () -> i64 4)
   (def PKG-ROLE-PUBLISHER () -> i64 16)
   (def PKG-KIND-APP-STORE () -> i64 4)
@@ -79,11 +78,9 @@
           (t (prep-pkg-keys ks nil))))
 
   (def- find-pkg-key ((keys (list PkgSigKey)) (id str) (role i64)) -> (? PkgSigKey)
-    (cond
-      ((null keys) nil)
-      ((and (equal (pkgsigkey-id (car keys)) id) (fx= (pkgsigkey-role (car keys)) role))
-       (car keys))
-      (t (find-pkg-key (cdr keys) id role))))
+    (cond ((null keys) nil)
+          ((and (equal (pkgsigkey-id (car keys)) id) (fx= (pkgsigkey-role (car keys)) role)) (car keys))
+          (t (find-pkg-key (cdr keys) id role))))
 
   (def- pkg-entry-valid-p ((k PkgSigKey) (stmt str) (e bc/SigEntry)) -> bool
     (and (c/ed25519-verify (pkgsigkey-ed k) stmt (bc/sigentry-ed-sig e))
@@ -113,16 +110,9 @@
 
   (def- sig-meets ((n i64) (thr i64)) -> bool (and (fx>= thr 1) (fx>= n thr)))
 
-  (struct PkgRegRow
-    (app-id str) (dom-id i64) (state i64) (class i64) (app-svn i64)
-    (pub-pin str) (rot-seq i64) (aosa1-dig str))
-
-  (struct PkgRegistry
-    (store-uuid str) (gen i64) (dom-hwm i64) (rows (map str PkgRegRow)))
-
-  (struct PubRotationCert
-    (app-id str) (rot-seq i64) (device-class i64) (lineage-id str)
-    (old-pub-dig str) (new-pub-dig str))
+  (struct PkgRegRow (app-id str) (dom-id i64) (state i64) (class i64) (app-svn i64) (pub-pin str) (rot-seq i64) (aosa1-dig str))
+  (struct PkgRegistry (store-uuid str) (gen i64) (dom-hwm i64) (rows (map str PkgRegRow)))
+  (struct PubRotationCert (app-id str) (rot-seq i64) (device-class i64) (lineage-id str) (old-pub-dig str) (new-pub-dig str))
 
   ;; Certified AOSI1/AOSN1 ceilings with SEPARATE consent-required masks and explicit host/path constraints!
   (struct InstallCeilings
@@ -133,9 +123,7 @@
     (net-meta i64) (net-consent-needed i64) (net-allowed-host str) (net-allowed-path str))
 
   ;; Pure UI-free consent port returning (res/Ok (vec receipt-id granted-fs-ops granted-fs-sinks net-consented)) or Err.
-  (struct InstallConsentPort
-    (enabled bool)
-    (burn-consent (fn (i64 i64 str str str i64) (res/Result (vec i64) str))))
+  (struct InstallConsentPort (enabled bool) (burn-consent (fn (i64 i64 str str str i64) (res/Result (vec i64) str))))
 
   (struct AosaInstallPkg
     (aosa1-wire str) (store-sig str) (pub-sig str) (pub-keys (list bc/TrustKey)) (pub-thr i64)
@@ -143,38 +131,28 @@
     (old-pub-keys (list bc/TrustKey)) (old-pub-thr i64)
     (entry-payloads (list str)) (resource-payloads (list str)))
 
-  (def- rd-u32 ((b str) (o i64)) -> i64
-    (bytes-u32-at b o))
-
+  (def- rd-u32 ((b str) (o i64)) -> i64 (bytes-u32-at b o))
   (def- rd-u64-chk ((b str) (o i64)) -> i64
-    (let ((lo (rd-u32 b o)) (hi (rd-u32 b (fx+ o 4))))
-      (if (fx>= hi 1048576) -1 (fxor lo (fxshl hi 32)))))
-
+    (let ((lo (rd-u32 b o)) (hi (rd-u32 b (fx+ o 4)))) (if (fx>= hi 1048576) -1 (fxor lo (fxshl hi 32)))))
   (def- str-lt-at ((a str) (b str) (i i64)) -> bool
-    (cond
-      ((or (fx>= i (len a)) (fx>= i (len b))) (fx< (len a) (len b)))
-      ((fx= (byte a i) (byte b i)) (str-lt-at a b (fx+ i 1)))
-      (t (fx< (byte a i) (byte b i)))))
+    (cond ((or (fx>= i (len a)) (fx>= i (len b))) (fx< (len a) (len b)))
+          ((fx= (byte a i) (byte b i)) (str-lt-at a b (fx+ i 1)))
+          (t (fx< (byte a i) (byte b i)))))
 
   ;; Reverse rev onto tail in O(1) stack.
   (def- rev-append-strs ((rev (list str)) (tail (list str))) -> (list str)
     (if (null rev) tail (rev-append-strs (cdr rev) (cons (car rev) tail))))
 
   (def- insert-sorted-str ((x str) (xs (list str)) (rev (list str))) -> (list str)
-    (if (or (null xs) (str-lt-at x (car xs) 0))
-      (rev-append-strs rev (cons x xs))
+    (if (or (null xs) (str-lt-at x (car xs) 0)) (rev-append-strs rev (cons x xs))
       (insert-sorted-str x (cdr xs) (cons (car xs) rev))))
-
   (def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) acc (sort-strs (cdr xs) (insert-sorted-str (car xs) acc nil))))
-
   (def- unique-sorted-p ((xs (list str))) -> bool
     (or (null xs) (null (cdr xs)) (and (not (equal (car xs) (car (cdr xs)))) (unique-sorted-p (cdr xs)))))
-
   (def- extract-recomputed-kids ((ks (list bc/TrustKey)) (acc (list str))) -> (list str)
     (if (null ks) acc
-      (let ((k (car ks)))
-        (extract-recomputed-kids (cdr ks) (cons (bc/bpk-key-id (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k)) acc)))))
+      (let ((k (car ks))) (extract-recomputed-kids (cdr ks) (cons (bc/bpk-key-id (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k)) acc)))))
 
   ;; Append every string in xs into sb in O(total bytes) without intermediate concatenations.
   (def- push-strs ((xs (list str)) (sb !strbuf)) -> !strbuf
@@ -263,7 +241,6 @@
                             (res/Err (sys/os-err "ERR_SIG" "AOSPR1 old or new publisher signature failed"))))))))))))))
 
   (def pkg-reg-new ((store-uuid str)) -> PkgRegistry (make-pkgregistry store-uuid 0 63 (map)))
-
   (def pkg-reg-lookup ((reg PkgRegistry) (app-id str)) -> (? PkgRegRow)
     (if (has (pkgregistry-rows reg) app-id) (get (pkgregistry-rows reg) app-id) nil))
 
@@ -299,15 +276,11 @@
   (def- verify-entries-p ((es (list bc/AppEntry)) (ps (list str)) (csz i64)) -> bool
     (if (or (null es) (null ps)) (and (null es) (null ps))
       (and (fx= (len (car ps)) (bc/appentry-size (car es)))
-           (res/ok-p (bb/bpk-blob-check (car ps) (bc/appentry-cid (car es)) csz))
-           (verify-entries-p (cdr es) (cdr ps) csz))))
-
+           (res/ok-p (bb/bpk-blob-check (car ps) (bc/appentry-cid (car es)) csz)) (verify-entries-p (cdr es) (cdr ps) csz))))
   (def- verify-resources-p ((rs (list bc/AppResource)) (ps (list str)) (csz i64)) -> bool
     (if (or (null rs) (null ps)) (and (null rs) (null ps))
       (and (fx= (len (car ps)) (bc/appresource-size (car rs)))
-           (res/ok-p (bb/bpk-blob-check (car ps) (bc/appresource-cid (car rs)) csz))
-           (verify-resources-p (cdr rs) (cdr ps) csz))))
-
+           (res/ok-p (bb/bpk-blob-check (car ps) (bc/appresource-cid (car rs)) csz)) (verify-resources-p (cdr rs) (cdr ps) csz))))
   (def- entries-mask ((es (list bc/AppEntry)) (acc i64)) -> i64
     (if (null es) acc (entries-mask (cdr es) (fxor acc (bc/appentry-kind (car es))))))
 
@@ -329,11 +302,9 @@
   ;; True iff s is a canonical literal hostname/IPv4 ([a-z0-9.-], no wildcards '*', leading/trailing '.', or '..').
   (def- exact-host-chars-p ((s str) (i i64) (prev-dot bool)) -> bool
     (if (fx>= i (len s)) (not prev-dot)
-      (let* ((c (byte s i))
-             (is-dot (fx= c 46))
+      (let* ((c (byte s i)) (is-dot (fx= c 46))
              (ok-ch (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 45) is-dot)))
         (and ok-ch (not (and is-dot prev-dot)) (exact-host-chars-p s (fx+ i 1) is-dot)))))
-
   (def- exact-host-lit-p ((s str)) -> bool
     (and (fx>= (len s) 1) (fx<= (len s) 253) (not (fx= (byte s 0) 46)) (exact-host-chars-p s 0 nil)))
 
@@ -375,8 +346,7 @@
          (fx<= commits (fx- (ba/BA-MAX-ID) (ku/aggfreshcoord-agg-gen agg)))))
 
   (def- agg-ready-err ((hws ks/HwLockState) (agg ku/AggFreshCoord)) -> str
-    (if (agg-ready-p hws agg 0)
-        (sys/os-err "ERR_LIMIT" "AOSHF-AGG1 insufficient commit headroom for install")
+    (if (agg-ready-p hws agg 0) (sys/os-err "ERR_LIMIT" "AOSHF-AGG1 insufficient commit headroom for install")
       (sys/os-err "ERR_STATE" "AOSHF-AGG1/HwLockState not ready for install")))
 
   ;; Commit successor registry AFTER KS-OP-ADMIN-PKG gate already succeeded, honoring 3-way persist outcome!
@@ -479,6 +449,20 @@
                            (vec (at fin 0) (at fin 1) (at fin 2) reg-resv (res/Err (res/err-err (at fin 3))))
                            (vec (at fin 0) (at fin 1) (at fin 2) (res/ok-val (at fin 3)) (res/Ok new-row))))))))))))))
 
+  ;; Lower ASCII A-Z bytes to a-z for canonical package ID comparison.
+  (def- ascii-lower-byte ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Reserve built-in "app.*" and "sys" / "sys.*" namespaces (ASCII case-insensitive) against dynamic third-party install.
+  (def pkg-reserved-app-id? ((app-id str)) -> bool
+    (let ((n (len app-id)))
+      (and (fx>= n 3)
+           (or (fx= n 3) (fx= (byte app-id 3) 46))
+           (let ((b0 (ascii-lower-byte (byte app-id 0)))
+                 (b1 (ascii-lower-byte (byte app-id 1)))
+                 (b2 (ascii-lower-byte (byte app-id 2))))
+             (or (and (fx= b0 115) (fx= b1 121) (fx= b2 115))
+                 (and (fx> n 3) (fx= b0 97) (fx= b1 112) (fx= b2 112)))))))
+
   ;; Verify framing, STORE/PUB signatures, BlobRef payloads and optional AOSPR1 rotation, then reserve and commit.
   (def pkg-install-admit-and-commit ((br ks/KsBroker) (adm-cap ks/KeystoreCapRecord) (init-gen i64)
                                      (b be/KeystoreBackend) (hws ks/HwLockState) (agg ku/AggFreshCoord) (reg PkgRegistry)
@@ -505,8 +489,10 @@
              (let ((dm (bc/bpk-aosa1-decode aw)))
                (if (res/err-p dm)
                  (vec br hws agg reg (res/Err (res/err-err dm)))
-                 (let* ((am (res/ok-val dm)) (aid (bc/appmanifest-app-id am)) (csz (bc/appmanifest-chunk-size am))
-                        (pub-pres (if (fx= (fxand (bc/appmanifest-sig-policy am) 2) 2) 1 0))
+                 (let* ((am (res/ok-val dm)) (aid (bc/appmanifest-app-id am)) (csz (bc/appmanifest-chunk-size am)))
+                   (if (pkg-reserved-app-id? aid)
+                     (vec br hws agg reg (res/Err (sys/os-err "ERR_POLICY" "reserved app.*, sys, or sys.* app_id refused by dynamic install")))
+                     (let* ((pub-pres (if (fx= (fxand (bc/appmanifest-sig-policy am) 2) 2) 1 0))
                         (pks-r (if (fx= pub-pres 1) (pkg-sig-prepare-list (aosainstallpkg-pub-keys pkg)) (res/Ok nil)))
                         (pin-r (if (fx= pub-pres 1) (pkg-pub-set-digest (aosainstallpkg-pub-thr pkg) (aosainstallpkg-pub-keys pkg)) (res/Ok (bc/bpk-zero32))))
                         (pv (cond
@@ -554,7 +540,7 @@
                           br adm-cap init-gen b hws agg reg am a-dig pkg row need-new-dom
                           (res/ok-val sv) thr-store pub-pres n-pub new-pin pub-eq
                           (if (res/ok-p rot-r) 1 0) (if (res/ok-p rot-r) (fx+ prev-rot 1) prev-rot)
-                          os-svn tier-code arch-bit install-classes op-id ceils consent persist-reg))))))))))))
+                          os-svn tier-code arch-bit install-classes op-id ceils consent persist-reg))))))))))))))
 
   ;; Phase 1 uninstall: verifies predecessor agg.c_pkg AND KS-OP-ADMIN-PKG (Root 21) BEFORE revoking domain caps!
   (def pkg-uninstall-begin ((br ks/KsBroker) (adm-cap ks/KeystoreCapRecord) (init-gen i64)

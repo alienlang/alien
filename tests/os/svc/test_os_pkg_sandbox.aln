@@ -66,7 +66,7 @@
                        (= (pkg/pkg-auth-kind->cap-bit (pkg/PKG-AUTH-CAP-STORAGE))
                           (pkg/PKG-CAP-STORAGE)))
                   "cap bit <-> auth kind mapping consistent")))
-    7))
+    6))
 
 ;; Test Ed25519 signed install, upgrade, anti-rollback, PkgAuthPolicy grants/handles, quota, and trust policy.
 (def- test-install-grants-handles-and-policy () -> i64
@@ -171,7 +171,7 @@
                            (equal rh (pkg/pkg-registry-hash r6))
                            (= rh56 (pkg/pkg-registry-hash-56 r6)))
                       "registry hash & 56-bit hash deterministic")))
-        18))))
+        17))))
 
 ;; Test end-to-end hybrid named-signer enforcement, tri-signed AOSPR1 rotation, and co-signer revocation.
 (def- test-hybrid-install-rotation-and-cosigner-revocation () -> i64
@@ -339,49 +339,57 @@
     6))
 
 ;; Verify one reserved app-id is flagged and refused by pkg-install even with a valid signature.
-(def- assert-sys-install-rejected ((reg pkg/PkgRegistry) (seed str) (app-id str)) -> bool
+(def- assert-sys-install-rejected ((reg pkg/PkgRegistry) (seed str) (app-id str)) -> i64
   (let* ((pay (cat "payload-" app-id))
          (m (pkg/make-pkgmanifest app-id 1 (pkg/PKG-ABI-REV) 0 4096
                                   (pkg/pkg-payload-sha256-hex pay) "pub-sys"))
          (sig (res/ok-val (pkg/pkg-sign-manifest-ed25519 seed m)))
          (ir (pkg/pkg-install reg (pkg/pkg-manifest-encode m) pay sig)))
-    (and (need (pkg/pkg-reserved-app-id? app-id) (cat app-id " must be reserved"))
-         (need (= (pkg/pkg-manifest-validate m) (pkg/PKG-OK)) (cat app-id " manifest syntax valid"))
-         (need (= (pkg/pkgopresult-code ir) (pkg/PKG-ERR-RESERVED-ID))
-               (cat app-id " refused by pkg-install even when validly signed"))
-         (need (null (pkg/pkg-lookup-installed (pkg/pkgopresult-registry ir) app-id))
-               (cat app-id " not inserted into registry")))))
+    (progn
+      (need (pkg/pkg-reserved-app-id? app-id) (cat app-id " must be reserved"))
+      (need (= (pkg/pkg-manifest-validate m) (pkg/PKG-OK)) (cat app-id " manifest syntax valid"))
+      (need (= (pkg/pkgopresult-code ir) (pkg/PKG-ERR-RESERVED-ID))
+            (cat app-id " refused by pkg-install even when validly signed"))
+      (need (null (pkg/pkg-lookup-installed (pkg/pkgopresult-registry ir) app-id))
+            (cat app-id " not inserted into registry"))
+      4)))
 
-;; Verify all listed reserved IDs are rejected fail-closed by pkg-install.
+;; Verify all listed reserved IDs are rejected fail-closed by pkg-install; returns total checks run.
 (def- assert-sys-ids-rejected ((reg pkg/PkgRegistry) (seed str) (ids (list str))) -> i64
   (if (null ids)
     0
-    (progn
-      (assert-sys-install-rejected reg seed (car ids))
-      (fx+ 1 (assert-sys-ids-rejected reg seed (cdr ids))))))
+    (let ((n (assert-sys-install-rejected reg seed (car ids))))
+      (fx+ n (assert-sys-ids-rejected reg seed (cdr ids))))))
 
-;; Verify reserved sys/sys.* IDs are refused even with valid signatures while third-party IDs install.
+;; Verify reserved app.*/sys/sys.* IDs are refused even with valid signatures while third-party IDs install.
 (def- test-reserved-sys-app-ids () -> i64
   (let* ((seed "55555555555555555555555555555555")
          (pub (res/ok-val (c/ed25519-public-key seed)))
          (kr (pkg/pkg-keyring-add (pkg/pkg-registry-init) "pub-sys" pub "Sys Test Publisher"))
          (_ (need (= (pkg/pkgopresult-code kr) (pkg/PKG-OK)) "add pub-sys key ok"))
          (reg (pkg/pkgopresult-registry kr))
-         ;; Exact/case-insensitive predicate edge checks
+         ;; Exact/ASCII case-insensitive predicate edge checks
          (_ (need (and (pkg/pkg-reserved-app-id? "sys")
                        (pkg/pkg-reserved-app-id? "SYS")
+                       (pkg/pkg-reserved-app-id? "sys.")
+                       (pkg/pkg-reserved-app-id? "SYS.")
                        (pkg/pkg-reserved-app-id? "SYS.kernel")
+                       (pkg/pkg-reserved-app-id? "app.shell")
+                       (pkg/pkg-reserved-app-id? "APP.shell")
+                       (pkg/pkg-reserved-app-id? "App.notes")
+                       (not (pkg/pkg-reserved-app-id? "app"))
                        (not (pkg/pkg-reserved-app-id? "system.app"))
                        (not (pkg/pkg-reserved-app-id? "com.sys.demo"))
                        (not (pkg/pkg-reserved-app-id? "apple.notes"))
                        (not (pkg/pkg-reserved-app-id? "com.example.demo"))
                        (not (pkg/pkg-reserved-app-id? "org.alien.app")))
-                  "pkg-reserved-app-id? matches exact sys, sys.*, app.* only"))
-         ;; All core sys.* identities refused fail-closed even with valid Ed25519 signature
+                  "pkg-reserved-app-id? matches exact sys, sys.*, app.* only (ASCII case-insensitive)"))
+         ;; All core sys.* identities refused fail-closed even with valid Ed25519 signature (7 * 4 = 28 checks)
          (sys-ids (list "sys.kernel" "sys.shell" "sys.init" "sys.lock"
                         "sys.consent" "sys.keyboard" "sys.notifications"))
-         (_ (need (= (assert-sys-ids-rejected reg seed sys-ids) 7)
-                  "all 7 sys.* IDs rejected by pkg-install"))
+         (sys-checks (assert-sys-ids-rejected reg seed sys-ids))
+         (_ (need (= sys-checks 28)
+                  "all 7 sys.* IDs rejected by pkg-install (28 assertions)"))
          ;; Hybrid install path also refuses validly signed sys.kernel
          (sd-st "66666666666666666666666666666666")
          (tk-st (mk-hybrid-key sd-st (pkg/PKG-ROLE-STORE)))
@@ -418,7 +426,7 @@
                        (= (pkg/pkg-app-reg-state (pkg/pkgopresult-registry io) "org.alien.app")
                           (pkg/PKG-REG-INSTALLED)))
                   "org.alien.app installs cleanly")))
-    12))
+    (fx+ 7 sys-checks)))
 
 ;; Execute all os.pkg_sandbox headless test suites and print ALL_TESTS_PASSED.
 (def main () -> i64 !io
