@@ -13,6 +13,26 @@
 (def- has-sub ((hay str) (needle str)) -> bool
   (has-sub-at hay needle 0 (len hay) (len needle)))
 
+;; Count non-overlapping occurrences of needle in hay, for tape truncation checks.
+(def- count-sub-at ((hay str) (needle str) (i i64) (nh i64) (nn i64) (acc i64)) -> i64
+  (cond
+    ((> (+ i nn) nh) acc)
+    ((equal (sub hay i (+ i nn)) needle) (count-sub-at hay needle (+ i nn) nh nn (+ acc 1)))
+    (t (count-sub-at hay needle (+ i 1) nh nn acc))))
+
+(def- count-sub ((hay str) (needle str)) -> i64
+  (count-sub-at hay needle 0 (len hay) (len needle) 0))
+
+;; Build n tape turns with deterministic small fields, for truncation checks.
+(def- tape-n ((n i64) (acc (list dt/DevTapeTurn))) -> (list dt/DevTapeTurn)
+  (if (= n 0)
+    acc
+    (tape-n (- n 1) (cons (dt/make-devtapeturn (- n 1) 1 2 3 4 5) acc))))
+
+;; True when escaped equals the two byte values b0 and b1.
+(def- esc-equals ((escaped str) (b0 i64) (b1 i64)) -> bool
+  (and (= (len escaped) 2) (= (byte escaped 0) b0) (= (byte escaped 1) b1)))
+
 (def- need ((ok bool) (msg str)) -> i64 !io
   (if ok
     0
@@ -42,9 +62,21 @@
     (need (= (dt/devtools-clamp-tape-idx 0 0) 0) "clamp empty")
     (need (= (dt/devtools-clamp-tape-idx 99 10) 9) "clamp upper")
     (need (= (dt/devtools-clamp-tape-idx 99 100) 63) "clamp 64-turn cap")
+    (need (= (dt/devtools-clamp-tape-idx 10 10) 9) "clamp idx equals cap")
+    (need (= (dt/devtools-clamp-tape-idx 64 64) 63) "clamp idx equals 64 cap")
+    (need (= (dt/devtools-clamp-tape-idx 63 64) 63) "clamp idx 63 of 64 ok")
+    (need (= (dt/devtools-clamp-tape-idx 0 1) 0) "clamp single turn")
+    (need (= (dt/devtools-clamp-tape-idx 1 1) 0) "clamp single turn upper")
+    (need (= (dt/devtools-clamp-tape-idx 5 10) 5) "clamp interior unchanged")
+    (need (= (dt/devtools-clamp-tape-idx 5 -3) 0) "clamp negative count empty")
     ;; 2. 120 Hz budget tenth-of-percent math
     (need (= (dt/devtools-frame-budget-x10 8333) 1000) "100.0% at 8333 us")
     (need (= (dt/devtools-frame-budget-x10 225) 27) "2.7% at 225 us")
+    (need (= (dt/devtools-frame-budget-x10 0) 0) "zero step yields zero x10")
+    (need (= (dt/devtools-frame-budget-x10 -1000) 0) "budget negative guard")
+    (need (= (dt/devtools-frame-budget-x10 1) 0) "budget sub percent truncates")
+    (need (= (dt/devtools-frame-budget-x10 8334) 1000) "budget just over 8333")
+    (need (= (dt/devtools-frame-budget-x10 16666) 2000) "budget double frame")
     ;; 3. Strict JSON escaping (quotes & </script> safety)
     (need (has-sub js "\"hero\\\"0\\u003c/script>\"") "escaped quote and </script> in widget key")
     (need (not (has-sub html "hero\"0</script>")) "raw </script> neutralized in inline JSON")
@@ -52,11 +84,16 @@
     (need (has-sub js "\"status\":\"preserved\"") "preserved diff status")
     (need (has-sub js "\"status\":\"defaulted\"") "defaulted diff status")
     (need (has-sub js "\"status\":\"dropped\"") "dropped diff status")
+    (need (has-sub js "\"budget_120hz_us\":8333") "budget constant in JSON")
+    (need (has-sub js "\"seq\":7") "snapshot seq in JSON")
+    (need (has-sub js "\"budget_x10\":27") "frame budget field in JSON")
+    (need (has-sub js "{\"turn\":0,\"ev\":15,\"node\":3,\"a0\":614,\"a1\":0,\"ts\":120}") "tape turn fields in JSON")
     ;; 4. Exported .aln regression test structure (non-empty + empty turns + escaped app-name)
     (need (has-sub reg "(def tape-regression-turns () -> (list (list i64))") "regression fn")
     (need (has-sub reg "(list 15 3 614 0 120)") "turn 0 payload")
     (need (has-sub reg-empty "\n  nil)") "empty turns exports nil, not (list nil)")
     (need (has-sub reg-empty "App\\\"X\\nY") "app-name escaped cleanly")
+    (need (has-sub (dt/devtools-export-tape-test "A" (list (dt/make-devtapeturn 9 -1 -2 -3 -4 -5))) "(list -1 -2 -3 -4 -5)") "negative tape fields verbatim")
     ;; 5. Self-contained zero-CDN HTML companion
     (need (has-sub html "<!doctype html>") "html doctype")
     (need (has-sub html "AmDevTape Scrubber") "scrubber tab")
@@ -98,5 +135,30 @@
     ;; 8. 61-bit fixnum overflow-free frame budget telemetry near I61_MAX
     (need (= (dt/devtools-frame-budget-x10 1152921504606847) 138356114797413) "budget_x10 above I61_MAX/1000 stays positive")
     (need (= (dt/devtools-frame-budget-x10 1152921504606846975) 138356114797413533) "budget_x10 at I61_MAX exact without wrap")
+    ;; 9. Exact constants, direct JSON escape bytes, changed status and tape truncation.
+    (need (= (dt/DEV-TAPE-MAX-TURNS) 64) "tape max turns constant")
+    (need (= (dt/DEV-BUDGET-120HZ-US) 8333) "budget constant")
+    (need (and (= (dt/DEV-STATE-PRESERVED) 0) (= (dt/DEV-STATE-DEFAULTED) 1) (= (dt/DEV-STATE-DROPPED) 2) (= (dt/DEV-STATE-CHANGED) 3)) "state status constants")
+    (let ((cr (dt/devtools-json-escape (bytes-byte 13)))
+          (lf (dt/devtools-json-escape (bytes-byte 10)))
+          (tb (dt/devtools-json-escape (bytes-byte 9)))
+          (qt (dt/devtools-json-escape "\""))
+          (bs (dt/devtools-json-escape "\\"))
+          (lt (dt/devtools-json-escape "<"))
+          (changed-snap (dt/make-devsnapshot "A" 1 nil nil (list (dt/make-devstatediff "f" "a" "b" (dt/DEV-STATE-CHANGED))) nil))
+          (empty-snap (dt/make-devsnapshot "" 0 nil nil nil nil)))
+      (need (esc-equals cr 92 114) "escape CR as backslash r")
+      (need (esc-equals lf 92 110) "escape LF as backslash n")
+      (need (esc-equals tb 92 116) "escape TAB as backslash t")
+      (need (esc-equals qt 92 34) "escape quote as backslash quote")
+      (need (esc-equals bs 92 92) "escape backslash as double backslash")
+      (need (and (= (len lt) 6) (= (byte lt 0) 92) (= (byte lt 1) 117) (= (byte lt 2) 48)
+                 (= (byte lt 3) 48) (= (byte lt 4) 51) (= (byte lt 5) 99))
+            "escape less-than as \\u003c exact bytes")
+      (need (has-sub (dt/devtools-snapshot-json changed-snap) "\"status\":\"changed\"") "changed diff status")
+      (need (has-sub (dt/devtools-snapshot-json empty-snap) "\"widgets\":[]") "empty widgets array")
+      (need (has-sub (dt/devtools-snapshot-json empty-snap) "\"frames\":[]") "empty frames array")
+      (need (= (count-sub (dt/devtools-export-tape-test "A" (tape-n 65 nil)) "(list 1 2 3 4 5)") 64) "export truncates to 64 turns")
+      (need (= (count-sub (dt/devtools-snapshot-json (dt/make-devsnapshot "A" 1 nil nil nil (tape-n 65 nil))) "\"turn\":") 64) "tape JSON truncates to 64 turns"))
     (print "[PASS] Touch devtools: JSON snapshot + live HUD + 120 Hz telemetry + State diff + 64-turn AmDevTape scrubber + .aln export")
     0))

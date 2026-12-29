@@ -54,6 +54,13 @@
       (check (= (d/PinchResult-sin-q16 r) e-sin) (cat name ": sin_q16"))
       0)))
 
+;; Build an n-byte string of 'x' by doubling, for early payload checks.
+(def- xss ((n i64)) -> str
+  (if (<= n 1)
+    (if (= n 1) "x" "")
+    (let ((h (xss (/ n 2))))
+      (if (= (- n (* 2 (/ n 2))) 0) (cat h h) (cat h (cat h "x"))))))
+
 ;; Verify rgba, pt, pinch-fx, pan-vx/vy, and fluent VNode/Style builders.
 (def- check-basics () -> i64
   (progn
@@ -63,10 +70,25 @@
     (check (= (d/rgba 128 0 0 0) -2147483648) "rgba min i32")
     (check (= (d/rgba 127 255 255 255) 2147483647) "rgba max i32")
     (check (= (d/rgba 15 23 42 255) 253176575) "rgba slate")
+    (check (= (d/rgba 0 0 0 0) 0) "rgba transparent black")
+    (check (= (d/rgba 255 255 255 0) -256) "rgba transparent white (alpha 0)")
+    (check (= (d/rgba 512 0 0 0) 0) "rgba channel masks to low 8 bits")
+    (check (= (d/rgba -1 -1 -1 -1) -1) "rgba negative channels mask to white")
     (check (= (d/pinch-fx-u32 4294967168) -128) "pinch-fx neg")
     (check (= (d/pinch-fx-u32 1600) 1600) "pinch-fx pos")
+    (check (= (d/pinch-fx-u32 0) 0) "pinch-fx zero")
+    (check (= (d/pinch-fx-u32 4294967295) -1) "pinch-fx minus one")
+    (check (= (d/pinch-fx-u32 2147483647) 2147483647) "pinch-fx max i32")
+    (check (= (d/pinch-fx-u32 2147483648) -2147483648) "pinch-fx min i32")
     (check (= (d/pan-vx-u32 4216324546) -1200) "pan-vx neg")
     (check (= (d/pan-vy-u32 4216324546) 450) "pan-vy pos")
+    (check (= (d/pan-vx-u32 0) 0) "pan-vx zero")
+    (check (= (d/pan-vx-u32 2147450880) 32767) "pan-vx max i16")
+    (check (= (d/pan-vx-u32 2147483648) -32768) "pan-vx min i16")
+    (check (= (d/pan-vy-u32 0) 0) "pan-vy zero")
+    (check (= (d/pan-vy-u32 32767) 32767) "pan-vy max i16")
+    (check (= (d/pan-vy-u32 32768) -32768) "pan-vy min i16")
+    (check (= (d/pan-vy-u32 65535) -1) "pan-vy minus one")
     (let* ((st (d/st-pad-xy (d/st-size (d/st-default) (d/pt 200) (d/pt 100)) (d/pt 12) (d/pt 8)))
            (card (d/on-native
                    (d/p-anim
@@ -86,10 +108,25 @@
       (check (= (ui/vnode-get-i32 card (p/AM-PROP-ANIM-CURVE)) 2) "p-anim curve")
       (check (equal (ui/vnode-get-str card (p/AM-PROP-NATIVE-KIND)) "alienpic.world_card") "p-native-kind")
       (check (equal (ui/vnode-get-str card (p/AM-PROP-NATIVE-CONFIG)) "{\"id\":13}") "p-native-config"))
+    ;; Fluent style builders preserve exact Q4 fields, including symmetric padding order.
+    (let ((st2 (d/st-pad-xy (d/st-default) 16 8)))
+      (check (and (= (ui/style-pad-top-q4 st2) 8) (= (ui/style-pad-right-q4 st2) 16) (= (ui/style-pad-bot-q4 st2) 8) (= (ui/style-pad-left-q4 st2) 16)) "st-pad-xy px py order"))
+    (let ((st3 (d/st-min (d/st-max (d/st-flex (d/st-default) 2 1 400) 1000 500) 10 20)))
+      (check (and (= (ui/style-flex-grow st3) 2) (= (ui/style-flex-shrink st3) 1) (= (ui/style-flex-basis-q4 st3) 400) (= (ui/style-min-w-q4 st3) 10) (= (ui/style-min-h-q4 st3) 20) (= (ui/style-max-w-q4 st3) 1000) (= (ui/style-max-h-q4 st3) 500)) "st-min max flex fields"))
+    (let ((st4 (d/st-gap (d/st-align-self (d/st-justify (d/st-align (d/st-default) 1) 2) 0) 24)))
+      (check (and (= (ui/style-align-items st4) 1) (= (ui/style-justify-content st4) 2) (= (ui/style-align-self st4) 0) (= (ui/style-gap-q4 st4) 24)) "st-align justify gap fields"))
+    ;; Fluent property builders set exact prop ids and values.
+    (let* ((base (d/ui-box 1 (d/st-default) nil))
+           (probed (d/p-text-align (d/p-max-lines (d/p-opacity (d/p-radius (d/p-bg base (d/rgba 1 2 3 4)) 32) 200) 3) 1)))
+      (check (and (= (ui/vnode-get-i32 probed (p/AM-PROP-BG-RGBA)) (d/rgba 1 2 3 4)) (= (ui/vnode-get-i32 probed (p/AM-PROP-RADIUS-Q4)) 32) (= (ui/vnode-get-i32 probed (p/AM-PROP-OPACITY-Q8)) 200) (= (ui/vnode-get-i32 probed (p/AM-PROP-MAX-LINES)) 3) (= (ui/vnode-get-i32 probed (p/AM-PROP-TEXT-ALIGN)) 1)) "p-bg radius opacity max-lines align"))
     ;; Pure Alien codec/app AM_PROFILE_UI_V1 parity checks
     (check (res/ok-p (cod/validate-eff-native-payload "native.share\n{\"text\":\"hi\"}")) "pure eff_native valid")
     (check (res/err-p (cod/validate-eff-native-payload "native.share")) "pure eff_native no lf")
     (check (res/err-p (cod/validate-eff-native-payload "Native.Share\n{}")) "pure eff_native upper")
+    (check (res/ok-p (cod/validate-eff-native-payload "a\n")) "eff_native single char service and empty body")
+    (check (res/err-p (cod/validate-eff-native-payload "\nbody")) "eff_native empty service rejected")
+    (check (res/ok-p (cod/validate-eff-native-payload (cat "svc\n" (xss 8192)))) "eff_native body at 8192 max ok")
+    (check (match (cod/validate-eff-native-payload (cat "svc\n" (xss 8193))) ((res/Err e) (= e (p/AM-ERR-INVALID))) ((res/Ok _) nil)) "eff_native body at 8193 invalid")
     (let* ((spec (app/make-appspec
                    (lambda () -> i64 0)
                    (lambda ((s i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
@@ -451,6 +488,12 @@
              "sin-deg-q16 i61-max avoids fx+ wraparound")
       (check (= (d/interp-q16 0 -1152921504606846976 1) -72057594037927936)
              "interp-q16/trunc-div i61-min avoids negation wraparound")
+      (check (and (= (d/cos-q16-quarter 3) 65446) (= (d/cos-q16-quarter 45) 46341) (= (d/cos-q16-quarter 0) 65536) (= (d/cos-q16-quarter 90) 0)) "cos-q16-quarter sampled entries exact (deg 0, 3, 45, 90)")
+      (check (and (= (d/cos-deg-q16 0) 65536) (= (d/cos-deg-q16 90) 0) (= (d/cos-deg-q16 180) -65536) (= (d/cos-deg-q16 270) 0)) "cos degree exact")
+      (check (and (= (d/sin-deg-q16 0) 0) (= (d/sin-deg-q16 90) 65536) (= (d/sin-deg-q16 180) 0) (= (d/sin-deg-q16 270) -65536)) "sin degree exact")
+      (check (let ((r0 (d/pinch-translate-delta 0 0 256 0 512 16 4096 2000 1000 0 0 3200 1600))
+                   (r1 (d/pinch-translate-delta 0 0 256 5760 512 16 4096 2000 1000 0 0 3200 1600)))
+             (and (= (d/PinchResult-s-eff r0) (d/PinchResult-s-eff r1)) (= (d/PinchResult-tx-q4 r0) (d/PinchResult-tx-q4 r1)) (= (d/PinchResult-ty-q4 r0) (d/PinchResult-ty-q4 r1)) (= (d/PinchResult-dtx-q4 r0) (d/PinchResult-dtx-q4 r1)) (= (d/PinchResult-dty-q4 r0) (d/PinchResult-dty-q4 r1)) (= (d/PinchResult-cos-q16 r0) (d/PinchResult-cos-q16 r1)) (= (d/PinchResult-sin-q16 r0) (d/PinchResult-sin-q16 r1)))) "pinch 360-degree turn (rot 5760) matches zero rotation")
       (check-reconcile-props-o1))
     (print "[PASS] lib/touch/runtime_mods/dsl.aln: all 13 pinch_translate_delta, 5 rgba, pinch-fx, pan-v & fluent builders")
     (print "[PASS] pure engine AM_PROFILE_UI_V1 render, sheet height & AM_EFF_NATIVE parity")

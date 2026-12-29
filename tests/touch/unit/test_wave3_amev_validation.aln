@@ -513,6 +513,124 @@
          (f3 (match bad-sc2 ((res/Err e) (assert-eq "w21c vel scroll err" e (p/AM-ERR-INVALID))) (_ 1))))
     (+ f1 (+ f2 f3))))
 
+;; Patch one byte of buf at pos to b, preserving every other byte.
+(def- patch-byte ((buf str) (pos i64) (b i64)) -> str
+  (cat (sub buf 0 pos) (cat (bytes-byte b) (sub buf (+ pos 1) (len buf)))))
+
+;; Verify decoded header and record fields for SWIPE/REFRESH/INSETS/DEEP_LINK/LONG_PRESS/NAV_POP
+;; plus a nonzero-header SWIPE, not just status.
+(def- fields-check () -> i64 !io
+  (let ((sw (match (cod/decode-amev-profile 1 (swipe-ok))
+             ((res/Ok p) p) ((res/Err e) (progn (print-err (cat "[FAIL] swipe decode " (str e))) nil))))
+        (rf (match (cod/decode-amev-profile 1 (refresh-ok))
+             ((res/Ok p) p) ((res/Err e) (progn (print-err (cat "[FAIL] refresh decode " (str e))) nil))))
+        (ins (match (cod/decode-amev-profile 1 (insets-ok))
+             ((res/Ok p) p) ((res/Err e) (progn (print-err (cat "[FAIL] insets decode " (str e))) nil))))
+        (dl (match (cod/decode-amev-profile 1 (deep-link-ok))
+             ((res/Ok p) p) ((res/Err e) (progn (print-err (cat "[FAIL] deep-link decode " (str e))) nil))))
+        (lp (match (cod/decode-amev-profile 1 (long-press-ok))
+             ((res/Ok p) p) ((res/Err e) (progn (print-err (cat "[FAIL] long-press decode " (str e))) nil))))
+        (np (match (cod/decode-amev-profile 1 (nav-pop-ok))
+             ((res/Ok p) p) ((res/Err e) (progn (print-err (cat "[FAIL] nav-pop decode " (str e))) nil))))
+        (cust (match (cod/decode-amev-profile 1
+                        (build-amev 3 9 99 (list (build-rec 11 101 202 12345 800 2 100 9 150 0 ""))))
+             ((res/Ok p) p) ((res/Err e) (progn (print-err (cat "[FAIL] custom decode " (str e))) nil)))))
+    (if (or (null sw) (null rf) (null ins) (null dl) (null lp) (null np) (null cust))
+      1
+      (let* ((ev-sw (car (cod/amevpacket-events sw)))
+             (ev-rf (car (cod/amevpacket-events rf)))
+             (ev-ins (car (cod/amevpacket-events ins)))
+             (ev-dl (car (cod/amevpacket-events dl)))
+             (ev-lp (car (cod/amevpacket-events lp)))
+             (ev-np (car (cod/amevpacket-events np)))
+             (ev-cust (car (cod/amevpacket-events cust))))
+        (+ (assert-eq "sw fields" (cod/amevpacket-flags sw) 0)
+           (assert-eq "sw vep" (cod/amevpacket-view-epoch sw) 7)
+           (assert-eq "sw fseq" (cod/amevpacket-last-applied-frame-seq sw) 0)
+           (assert-eq "sw kind" (cod/amevrecord-kind ev-sw) 11)
+           (assert-eq "sw tid" (cod/amevrecord-target-node-id ev-sw) 101)
+           (assert-eq "sw hid" (cod/amevrecord-handler-id ev-sw) 202)
+           (assert-eq "sw ts" (cod/amevrecord-timestamp-ms ev-sw) 0)
+           (assert-eq "sw a0" (cod/amevrecord-arg0 ev-sw) 800)
+           (assert-eq "sw a1" (cod/amevrecord-arg1 ev-sw) 2)
+           (assert-eq "sw a2" (cod/amevrecord-arg2 ev-sw) 0)
+           (assert-eq "sw a3" (cod/amevrecord-arg3 ev-sw) 7)
+           (assert-eq "sw a4" (cod/amevrecord-arg4 ev-sw) 150)
+           (assert-eq "rf kind" (cod/amevrecord-kind ev-rf) 12)
+           (assert-eq "rf tid" (cod/amevrecord-target-node-id ev-rf) 55)
+           (assert-eq "rf hid" (cod/amevrecord-handler-id ev-rf) 77)
+           (assert-eq "rf a0" (cod/amevrecord-arg0 ev-rf) 1024)
+           (assert-eq "ins kind" (cod/amevrecord-kind ev-ins) 13)
+           (assert-eq "ins aux" (cod/amevrecord-aux-seq ev-ins) 42)
+           (assert-eq "ins a1" (cod/amevrecord-arg1 ev-ins) 48)
+           (assert-eq "dl kind" (cod/amevrecord-kind ev-dl) 14)
+           (assert-eq "dl text" (if (equal (cod/amevrecord-text ev-dl) "/foo/bar_1-baz") 0 1) 0)
+           (assert-eq "lp kind" (cod/amevrecord-kind ev-lp) 3)
+           (assert-eq "lp tid" (cod/amevrecord-target-node-id ev-lp) 101)
+           (assert-eq "lp hid" (cod/amevrecord-handler-id ev-lp) 202)
+           (assert-eq "lp ts" (cod/amevrecord-timestamp-ms ev-lp) 0)
+           (assert-eq "lp a3" (cod/amevrecord-arg3 ev-lp) 7)
+           (assert-eq "np kind" (cod/amevrecord-kind ev-np) 7)
+           (assert-eq "np ts" (cod/amevrecord-timestamp-ms ev-np) 0)
+           (assert-eq "np a1" (cod/amevrecord-arg1 ev-np) 0)
+           (assert-eq "np a3" (cod/amevrecord-arg3 ev-np) 7)
+           (assert-eq "cust flags" (cod/amevpacket-flags cust) 3)
+           (assert-eq "cust vep" (cod/amevpacket-view-epoch cust) 9)
+           (assert-eq "cust fseq" (cod/amevpacket-last-applied-frame-seq cust) 99)
+           (assert-eq "cust ts" (cod/amevrecord-timestamp-ms ev-cust) 12345)
+           (assert-eq "cust a2" (cod/amevrecord-arg2 ev-cust) 100)
+           (assert-eq "cust a3" (cod/amevrecord-arg3 ev-cust) 9))))))
+
+;; Verify malformed wire handling: magic, version, truncation, trailing bytes, reserved byte and flags.
+(def- wire-check () -> i64 !io
+  (let ((good (swipe-ok))
+        (dl-bad (let ((dl (patch-byte (deep-link-ok) 64 255)))
+                  (cat (sub dl 0 16) (wr-u32 2) (sub dl 20 (len dl))))))
+    (+ (expect "bad magic" 1 (patch-byte good 0 255) (p/AM-ERR-INVALID))
+       (expect "bad version" 1 (patch-byte good 4 2) (p/AM-ERR-INVALID))
+       (expect "short header" 1 (sub good 0 10) (p/AM-ERR-INVALID))
+       (expect "trailing garbage" 1 (cat good (bytes-byte 255)) (p/AM-ERR-INVALID))
+       (expect "rsv nonzero" 1 (patch-byte good 21 1) (p/AM-ERR-INVALID))
+       (expect "flags bad bit" 1 (build-amev 4 7 0 (list (build-rec 11 101 202 0 800 2 0 7 150 0 ""))) (p/AM-ERR-INVALID))
+       (expect "overcount" 1 dl-bad (p/AM-ERR-INVALID)))))
+
+;; Pin both SWIPE records in wire order so a decoder that drops the second same-kind record fails.
+(def- two-swipe-order () -> i64 !io
+  (match (cod/decode-amev-profile 1
+             (build-amev 0 7 0 (list (build-rec 11 1 2 0 800 2 0 7 50 0 "") (build-rec 11 1 2 0 -800 1 0 7 50 0 ""))))
+    ((res/Err e) (progn (print-err (cat "[FAIL] two SWIPE batch decode " (str e))) 1))
+    ((res/Ok pkt)
+     (let ((evs (cod/amevpacket-events pkt)))
+       (if (= (len evs) 2)
+         (let* ((r0 (car evs)) (r1 (car (cdr evs))))
+           (+ (assert-eq "two SWIPE count" (len evs) 2)
+              (+ (assert-eq "two SWIPE r0 a0" (cod/amevrecord-arg0 r0) 800)
+                 (+ (assert-eq "two SWIPE r0 a1" (cod/amevrecord-arg1 r0) 2)
+                    (+ (assert-eq "two SWIPE r1 a0" (cod/amevrecord-arg0 r1) -800)
+                       (assert-eq "two SWIPE r1 a1" (cod/amevrecord-arg1 r1) 1))))))
+         (assert-eq "two SWIPE count" (len evs) 2))))))
+
+;; Verify multi-record batches, TAP generic rules and proper SCROLL bounds.
+(def- batch-check () -> i64 !io
+  (+ (two-swipe-order)
+     (expect "batch second bad" 1 (build-amev 0 7 0 (list (build-rec 11 1 2 0 800 2 0 7 50 0 "") (build-rec 11 0 2 0 800 2 0 7 50 0 ""))) (p/AM-ERR-INVALID))
+     (expect "TAP ok" 1 (build-amev 0 7 0 (list (build-rec 2 1 2 0 0 0 0 0 0 0 ""))) 0)
+     (expect "TAP aux nonzero" 1 (build-amev 0 7 0 (list (build-rec 2 1 2 0 0 0 0 0 0 1 ""))) (p/AM-ERR-INVALID))
+     (expect "TAP payload" 1 (build-amev 0 7 0 (list (build-rec 2 1 2 0 0 0 0 0 0 0 "x"))) (p/AM-ERR-INVALID))
+     (expect "TOGGLE a1 bad" 1 (build-amev 0 7 0 (list (build-rec 5 1 2 0 0 2 0 0 0 0 ""))) (p/AM-ERR-INVALID))
+     (expect "TOGGLE a1 ok" 1 (build-amev 0 7 0 (list (build-rec 5 1 2 0 0 1 0 0 0 0 ""))) 0)
+     (expect "SCROLL ok" 1 (build-amev 0 7 0 (list (build-rec 6 1 2 0 100 0 0 0 0 0 ""))) 0)
+     (expect "SCROLL neg a0" 1 (build-amev 0 7 0 (list (build-rec 6 1 2 0 -1 0 0 0 0 0 ""))) (p/AM-ERR-INVALID))
+     (expect "SCROLL aux allowed" 1 (build-amev 0 7 0 (list (build-rec 6 1 2 0 100 0 0 0 0 5 ""))) 0)))
+
+;; Additional canonical route grammar: numeric, hyphen and underscore segments.
+(def- dl-extra () -> i64 !io
+  (+ (expect-route "/0" "/0" t)
+     (expect-route "/-" "/-" t)
+     (expect-route "/_" "/_" t)
+     (expect-route "/a-1_b/c2" "/a-1_b/c2" t)
+     (expect-route "/..." "/..." nil)))
+
 ;; Entry point invoked by `run_touch_tests.aln --call main`.
 (def main () -> i64 !io
   (let* ((f1 (pos-cases))
@@ -530,7 +648,11 @@
          (f13 (swipe-and-ui-v1))
          (f14 (runtime-w3-parity))
          (f15 (w21c-codec-parity))
-         (fails (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))
+         (f16 (fields-check))
+         (f17 (wire-check))
+         (f18 (batch-check))
+         (f19 (dl-extra))
+         (fails (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 f19))))))))))))))))))))
     (if (= fails 0)
       (progn (print "[PASS] Wave 3 AMEV + runtime admission parity: pure Alien") 0)
       (progn (print-err (cat "[FAIL] Wave 3 validation: " (str fails) " failure(s)")) 1))))
