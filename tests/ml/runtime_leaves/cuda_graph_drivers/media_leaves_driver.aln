@@ -1,0 +1,129 @@
+;;; Checks the NVFP4, TTS, FLUX, ViT and quantization leaves through their C ABI: plans, caches, optimizer lists and sizes
+;;; that overflow. Every block has exactly the size that the leaf is told, and results land in junk.
+;;; tests/ml/ffi/host_leaves/m18_w2f_nvfp4_tts_flux_fs_test.aln builds and runs this driver.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.leaf_blocks :only (mode! device junk on words set-words! copy-of))
+
+(extern-c nv-rope "nv_as_rope_mirror_u16" ((b c-ptr) (bn i64) (positions i64) (dim i64)) -> i64)
+(extern-c nv-fits "nv_as_slot_fits" ((s c-ptr) (sn i64) (dtype i64) (need i64) (align i64)) -> i64)
+(extern-c nv-overlap "nv_as_slot_overlap" ((a c-ptr) (an i64) (b c-ptr) (bn i64)) -> i64)
+(extern-c nv-plan "nv_as_plan_op" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c tts-mad "tts_as_mad" ((a i64) (b i64) (c i64) (o c-ptr) (on i64)) -> i64)
+(extern-c tts-blocks "tts_as_blocks" ((n i64) (per i64)) -> i64)
+(extern-c tts-wav "tts_as_wav_encode" ((p c-ptr) (pn i64) (o c-ptr) (on i64) (n i64) (rate i64)) -> i64)
+(extern-c tts-plan "tts_as_plan_op" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c flx-find "flx_as_cache_lookup" ((ks c-ptr) (ksn i64) (ix c-ptr) (ixn i64) (k c-ptr) (kn i64)) -> i64)
+(extern-c flx-insert "flx_as_cache_insert" ((ks c-ptr) (ksn i64) (ix c-ptr) (ixn i64) (k c-ptr) (kn i64)) -> i64)
+(extern-c vit-split "vit_as_split_work" ((b i64)) -> i64)
+(extern-c vit-splitk-bad "vit_as_bf16_splitk_bad" ((dtype i64) (sk-ok i64) (sk i64) (red-ok i64) (red i64)) -> i64)
+(extern-c vit-find "vit_as_gemm_cache_lookup" ((ks c-ptr) (ksn i64) (ix c-ptr) (ixn i64) (k c-ptr) (kn i64)) -> i64)
+(extern-c vit-insert "vit_as_gemm_cache_insert" ((ks c-ptr) (ksn i64) (ix c-ptr) (ixn i64) (k c-ptr) (kn i64)) -> i64)
+(extern-c vit-adamw "vit_as_adamw_validate" ((s c-ptr) (sn i64) (ns c-ptr) (nsn i64) (tmp c-ptr) (tn i64)) -> i64)
+(extern-c qs-strip "qs_as_chol_strip" ((n i64) (inverse i64)) -> i64)
+
+;; ---- NVFP4 ----
+
+;; Slot number i of a request: address, elements, bytes used and allocated, dtype, element size, presence and id.
+(def- nv-slot! ((s int) (i i64) (at int) (n i64) (bytes i64) (dtype i64) (size i64) (id i64)) -> int !ffi
+  (set-words! s (fx* 8 i) (list (device at) n bytes bytes dtype size 1 id)))
+
+;; Mirrored rotary tables, empty and misaligned slots, and a product of 16 x 64 x 1024 without a bias.
+(def- check-nvfp4 () -> bool !ffi
+  (let ((table (k/buf 16)))
+    (k/times (i 0 4) (ffi-write-u16 table (fx* 2 i) (nth i '(16256 16384 16320 0))))
+    (k/times (i 4 8) (ffi-write-u16 table (fx* 2 i) 0))
+    (k/chk! "rope_mirror_u16 ok" (= (on (nv-rope table) 2 4) 0))
+    (k/times (i 0 4)
+      (k/chk! "rope_mirror vals" (fx= (ffi-read-u16 table (fx* 4 i)) (if (fx< i 2) 16256 16320))))
+    (k/chk! "rope_mirror ovf" (= (on (nv-rope table) 1152921504606846976 16) -1)))
+  (let ((one (k/zbuf 64)) (s (k/zbuf 576)) (args (words 128 '(2 1 16 64 1024))) (plan (junk 104)))
+    (k/each (p (list one s)) ; a slot by itself, and the first one of nine
+      (nv-slot! p 0 65536 0 0 8 2 101)
+      (k/chk! "overlap self 0B" (= (on (nv-overlap (p 64) (p 64))) 1))
+      (nv-slot! p 0 65538 16 64 0 4 101)
+      (k/chk! "fits misalign F32" (= (on (nv-fits (p 64)) 0 16 1) 0)))
+    (nv-slot! s 0 65536 16384 32768 8 2 1)
+    (nv-slot! s 1 131072 32768 32768 9 1 2)
+    (nv-slot! s 2 196608 4096 4096 9 1 3)
+    (nv-slot! s 3 262144 1 4 0 4 4)
+    (nv-slot! s 5 327680 1024 2048 8 2 6)
+    (k/chk! "matmul bn8 ok" (and (= (on (nv-plan args s plan)) 0) (= (k/w plan 0) 7)))))
+
+;; ---- TTS ----
+
+;; Sizes, a WAV file of 0, 1, -1 and NaN, and plans whose products or offsets overflow.
+(def- check-tts () -> bool !ffi
+  (let ((o (junk 8))) (k/chk! "mad ok" (and (= (tts-mad 10 20 5 o 8) 1) (= (k/w o 0) 205))))
+  (k/chk! "blocks(257,256)==2" (= (tts-blocks 257 256) 2))
+  (let ((pcm (k/u32s '(0 1065353216 3212836864 2143289344))))
+    (k/each (room '(64 52)) (let ((wav (junk room))) (k/chk! "wav_encode ok" (= (on (tts-wav pcm wav) 4 24000) 52)))))
+  (k/each (a '((14 1152921504606846976 16 16) (19 4611686018427387904 4611686018427387904 16) (23 4611686018427387904 2 2 4 1)))
+    (let ((args (words 144 a)) (s (k/zbuf 384)) (plan (junk 88)))
+      (k/chk! (cat "tts overflow in op " (str (car a))) (= (on (tts-plan args s plan)) -1)))))
+
+;; ---- FLUX ----
+
+;; Key number i of the plan cache.
+(def- flux-key ((i i64)) -> int !ffi (words 80 (list 0 i 64 128)))
+
+;; 220 keys for a cache of 160: each is found right after it went in, the oldest one is gone and the last one is there.
+(def- check-flux () -> bool !ffi
+  (let ((ks (k/zbuf 12800)) (ix (k/zbuf 3984)))
+    (k/times (i 1 221)
+      (k/scope
+        (let* ((key (flux-key i)) (put (on (flx-insert ks ix key))))
+          (k/chk! "flx insert ok" (>= put 0))
+          (k/chk! "flx lookup hit" (= (on (flx-find ks ix key)) (k/low32 (mod put 65536)))))))
+    (k/chk! "flx evicted key 1 misses" (let ((key (flux-key 1))) (= (on (flx-find ks ix key)) -1)))
+    (k/chk! "flx recent key 220 hits" (let ((key (flux-key 220))) (>= (on (flx-find ks ix key)) 0)))))
+
+;; ---- ViT ----
+
+;; The state and 32 lists of five tensors with 1,024 elements, where every fifth tensor is bf16.
+(def- adamw-slots () -> int !ffi
+  (let ((s (words 7728 (list (device 65536) 8 0 4 1))))
+    (k/times (i 1 161)
+      (let ((half (fx= (fxmod i 5) 0)))
+        (set-words! s (fx* 6 i) (list (device (fx* 65536 (fx+ i 2))) 1024 (if half 8 0) (if half 2 4) 1))))
+    s))
+
+;; The element counts are 400 bytes with the number of lists in the last word. Shorter buffers are refused, and 32 lists
+;; leave that word alone. An address range that ends at the top of the address space must not wrap past its neighbor.
+(def- check-adamw () -> bool !ffi
+  (let ((s (adamw-slots)) (ns (k/zbuf 400)) (tmp (junk 2576)))
+    (k/times (i 0 32) (k/w! ns i 1024))
+    (k/w! ns 49 32)
+    (k/each (n '(388 391 399))
+      (let ((short (copy-of ns n))) (k/chk! (cat "adamw len=" (str n) " reject") (= (on (vit-adamw s short tmp)) -1)))
+      (k/chk! (cat "adamw len=" (str n) " of 400 reject") (= (on (vit-adamw s (ns n) tmp)) -1)))
+    (k/chk! "adamw k=32 ok, k64 intact"
+      (and (= (on (vit-adamw s ns tmp)) 32) (= (k/w ns 49) 32) (fx= (k/w32 ns 96) 32)))
+    (k/w! s 0 18446744073709551600)
+    (k/w! s 6 18446744073709551584)
+    (k/chk! "adamw UINT64_MAX sat overlap" (= (on (vit-adamw s ns tmp)) -1))))
+
+;; Work splits, the optimizer and one key of the cache of products. Then the strips of a Cholesky factorization.
+(def- check-vit () -> bool !ffi
+  (k/chk! "split_work(2)" (= (vit-split 2) 936144))
+  (k/chk! "bf16_splitk_bad sk4 red1" (= (vit-splitk-bad 8 1 4 1 1) 1))
+  (check-adamw)
+  (let* ((ks (k/zbuf 45056)) (ix (k/zbuf 10256)) (key (words 88 '(0 0 197 768 768))) (put (on (vit-insert ks ix key))))
+    (k/chk! "vit cache insert/lookup" (and (>= put 0) (= (on (vit-find ks ix key)) (k/low32 (mod put 65536))))))
+  (k/chk! "qs chol_strip(1024,1)==128" (= (qs-strip 1024 1) 128)))
+
+;; Every group with addresses of one kind.
+(def- check-all ((tagged i64) (fill i64)) -> bool !ffi
+  (mode! tagged fill)
+  (k/scope (check-nvfp4) (check-tts))
+  (k/scope (check-flux))
+  (k/scope (check-vit)))
+
+;; All groups with ordinary and with tagged device addresses, and a different junk byte each time.
+(def main () -> i64 (!io !ffi)
+  (check-all 0 165)
+  (check-all 1 218)
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS media_leaves_driver")
+  0)

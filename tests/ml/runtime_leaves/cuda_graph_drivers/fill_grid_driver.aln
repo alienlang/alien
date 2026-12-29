@@ -1,0 +1,65 @@
+;;; Launches of rt_cuda_fill_u64_async in ext/ml/alien_ml_rt.c on a CUDA driver that only records them. The kernel stores two
+;;; elements per work item, and its grid of 256-item blocks stops at 131,072 blocks. A fill of no elements launches nothing.
+;;; tests/ml/core/regressions/m9_q4_bitident_r14_test.aln builds and runs this driver.
+;;; C types: RtState
+;;; C fields: RtState cu.recsys_mod cu.fn_fill_u64 cu.stream cu.cuLaunchKernel
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import cuda_graph_drivers.leaf_blocks :only (set-words!))
+
+;; rt_cuda_fill_u64_async, whose C bool is one byte.
+(def- fill-u64 ((st int) (dst int) (v int) (n int) (code int) (msg int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 u64 c-ptr c-ptr u64) -> u8) (c/global "rt_cuda_fill_u64_async") st dst v n code msg 256))
+
+;; Tally 1 counts the launches, and tally 2 has the address of 13 words for the last one: the kernel, the grid, the block,
+;; the shared memory, the stream, the three parameters and the extra options.
+(def- on-launch
+  ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (stream int) (params int) (extra int)) -> i64 !ffi
+  (k/tally! 1 (+ 1 (k/tally 1)))
+  (let ((param (lambda ((i i64)) -> int (ffi-read-u64 (ffi-read-ptr params (fx* 8 i)) 0))))
+    (set-words! (k/tally 2) 0 (list f gx gy gz bx by bz smem stream (param 0) (param 1) (param 2) extra))
+    0))
+
+;; Fills n elements at dst with v, on a session whose kernel and stream are fn and stream. Returns the recorded launches as
+;; a list: how many there were, then the 13 words of the last one. The error buffers must stay as they were, full of junk.
+(def- launches-of ((fn-handle int) (stream int) (dst int) (v int) (n int) (junk i64)) -> (list int) !ffi
+  (k/scope
+    (let ((st (c/new "RtState")) (code (k/dirty 64 junk)) (msg (k/dirty 256 junk)) (log (k/zbuf 104)))
+      (c/fields! st "RtState" ("cu.recsys_mod" 1) ("cu.fn_fill_u64" fn-handle) ("cu.stream" stream)
+        ("cu.cuLaunchKernel" (ffi-callback on-launch
+                               ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (stream c-ptr)
+                                (params c-ptr) (extra c-ptr)) -> i32)))
+      (k/tally! 1 0)
+      (k/tally! 2 log)
+      (x/same! (cat "fill of " (str n)) (fill-u64 st dst v n code msg) 1)
+      (k/chk! (cat "error of a fill of " (str n)) (and (k/filled? code junk 0 64) (k/filled? msg junk 0 256)))
+      (cons (k/tally 1) (k/listing (lambda ((i i64)) -> any (ffi-read-u64 log (fx* 8 i))) 13)))))
+
+;; Element counts on both sides of each change of the grid.
+(def- counts () -> (list int)
+  '(1 2 255 256 257 512 513 514 67108864 67108866 2147483648 549755813632 549755813633 1099511627776 18446744073709551615))
+
+;; Blocks for n elements at an aligned address, in exact arithmetic.
+(def- blocks ((n int)) -> int
+  (let* ((pairs (/ n 2)) (work (if (> pairs 0) pairs 1)) (want (+ 1 (/ (- work 1) 256)))) (if (> want 131072) 131072 want)))
+
+;; Every count, then no elements, at address dst of a session with this kernel and stream.
+(def- check-fills ((f int) (stream int) (dst int) (junk i64)) -> bool !ffi
+  (k/each (n (counts))
+    (x/same! (cat (str n) " elements at " (str dst)) (launches-of f stream dst 81985529216486895 n junk)
+      (list 1 f (blocks n) 1 1 256 1 1 0 stream dst 81985529216486895 n 0)))
+  (x/same! (cat "no elements at " (str dst)) (car (launches-of f stream dst 1 0 junk)) 0))
+
+;; Ordinary addresses, then ones with the tag 0xb4 that ARM64 hosts put in the top byte.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (check-fills 0 0 4096 165)
+    (check-fills 20480 30464 16384 218)
+    (check-fills 12970366926827048960 12970366926827058944 12970366926827094016 165))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS fill_grid_driver")
+  0)

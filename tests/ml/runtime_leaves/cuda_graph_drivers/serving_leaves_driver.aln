@@ -1,0 +1,289 @@
+;;; Checks the sampling, ANN, Whisper, W8A8, Llama-3 and HSTU prefix leaves through their C ABI: plans, launches and refusals.
+;;; Every block has exactly the size that the leaf is told, and results land in junk.
+;;; tests/ml/ffi/host_leaves/m18_w4b_sampling_ann_whisper_fs_test.aln builds and runs this driver.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.leaf_blocks :only (mode! junk device))
+(import cuda_graph_drivers.serving_records :only (request! sampling! ann! whisper! w8a8! llama3! hstu! plan! expect-plan!))
+(import cuda_graph_drivers.sampling_launches :only (check-launches))
+
+(extern-c smp-grave "w4b_smp_grave_next_cap" ((n i64) (cap i64) (extra i64)) -> i64)
+(extern-c smp-ws "w4b_smp_ws_pick" ((e c-ptr) (en i64) (io c-ptr) (ion i64)) -> i64)
+(extern-c smp-tpz "w4b_smp_tpz_plan" ((has i64) (rows i64) (b i64) (capture i64)) -> i64)
+(extern-c smp-plan "w4b_smp_plan_op" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c ann-plan "w4b_ann_plan_op" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c wh-wav "w4b_wh_parse_wav" ((b c-ptr) (bn i64) (samples i64) (o c-ptr) (on i64)) -> i64)
+(extern-c wh-plan "w4b_wh_plan_op" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c w8-plan "w4b_w8a8_plan_op" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c l3-splits "w4b_l3_default_splits" ((m i64) (n i64) (k i64) (sms i64)) -> i64)
+(extern-c l3-plan "w4b_l3_plan_op" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c hst-plan "w4b_hstup_plan_op" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+
+;; ---- Sampling ----
+
+;; Capacity of the graveyard, and rows and MiB of the top-p state.
+(def- check-growth () -> bool !ffi
+  (k/chk! "grave fits" (= (smp-grave 2 4 2) 0))
+  (k/chk! "grave grow" (= (smp-grave 0 0 5) 8))
+  (k/chk! "grave ovf" (= (smp-grave 2147483646 4 2) -1))
+  (k/chk! "tpz fits" (= (smp-tpz 1 64 32 0) 0))
+  (k/chk! "tpz cap err" (= (smp-tpz 1 16 32 1) -1))
+  (k/chk! "tpz rows=500 mib=2" (= (smp-tpz 0 0 500 0) (fx+ (fxshl 500 32) 2))))
+
+;; Workspaces: entry 0 of 18 is on stream 100. The query names the entries, the stream and the bytes it needs, and gets the
+;; slot, the bytes to allocate and the captures that expired.
+(def- check-workspaces () -> bool !ffi
+  (let ((e (k/zbuf 576)) (io (k/zbuf 48)))
+    (k/w32! e 0 3)
+    (k/w! e 1 100)
+    (k/w! e 2 (device 4096))
+    (k/w! e 3 2097152)
+    (k/w32! io 0 18)
+    (k/w! io 1 100)
+    (k/w! io 2 1572864)
+    (k/chk! "ws reuse & clear expired cap" (and (= (smp-ws e 576 io 48) 0) (= (k/w io 5) 1)))
+    (k/w32! io 1 1)
+    (k/w! io 2 4194304)
+    (k/chk! "ws cap grow reject" (= (smp-ws e 576 io 48) -1))
+    (k/w32! io 1 0)
+    (k/w! io 1 200)
+    (k/w! io 2 1572864)
+    (k/chk! "ws adopt idle" (and (= (smp-ws e 576 io 48) 1) (fx= (k/w32 io 7) 0)))
+    (k/w32! e 0 7)
+    (k/w! io 1 300)
+    (k/w32! io 0 1)
+    (k/chk! "ws retire pinned" (and (= (smp-ws e 576 io 48) 3) (= (k/w io 4) 2097152)))))
+
+;; Argmax, top-k and top-p. The floats of a request are at word 8 of 32 bits: top_p is 0.9 first.
+(def- check-token-plans () -> bool !ffi
+  (let ((r (k/zbuf 224)))
+    (sampling! (request! r 0 0 '(64 32000)) '((0 0 4 2048000 65536) (1 2 4 64 16777216)))
+    (plan! "argmax B=64 V=32000" smp-plan r 128 0 (w 16 4) (w 20 8192))
+    (sampling! r '((1 2 4 64 65536)))
+    (plan! "argmax overlap" smp-plan r 128 -12)
+    (sampling! (request! r 1 4 '(4 32000 32)) '((0 8 2 128000 65536) (1 2 4 4 1048576) (2 4 8 1 2097152)))
+    (k/w32! r 8 1063675494)
+    (plan! "topk mode0 t0" smp-plan r 128 0 (w 4 0) (w 8 2) (w 0 1))
+    (k/w! r 3 0)
+    (plan! "topk mode1 tp" smp-plan r 128 0 (w 4 1) (w 8 4) (q> 48 0))
+    (k/w32! r 8 0)
+    (plan! "topk top_p=0" smp-plan r 128 -7)
+    (k/w32! r 8 2139095040) ; +inf turns top_p off
+    (plan! "topk +inf p -> mode2" smp-plan r 128 0 (w 4 2))
+    (k/w32! r 1 2)
+    (plan! "topk nonfinite temp" smp-plan r 128 -1)
+    (k/w32! r 1 9)
+    (plan! "topk greedy+probs" smp-plan r 128 -2)
+    ;; The general path has mode -1.
+    (sampling! (request! r 1 4 '(1 1000 200)) '((0 0 4 1000 65536) (1 2 4 1 1048576) (2 4 8 1 2097152)))
+    (k/w32! r 8 1065353216)
+    (plan! "topk general path" smp-plan r 128 0 (w 4 4294967295))))
+
+;; Repetition penalties up to the longest history, and SwiGLU halves in place.
+(def- check-elementwise-plans () -> bool !ffi
+  (let ((r (k/zbuf 224)))
+    (sampling! (request! r 2 0 '(1 16 2147483392)) '((0 0 4 16 256) (1 2 4 2147483647 4096)))
+    (k/w32! r 8 1065353216)
+    (plan! "rep H=MAX_H" smp-plan r 128 0 (w 40 1))
+    (k/w! r 3 2147483393)
+    (plan! "rep H=MAX_H+1" smp-plan r 128 -13)
+    (k/w! r 3 0)
+    (plan! "rep H=0" smp-plan r 128 1)
+    (sampling! (request! r 4 0 '(2 8 0)) '((0 0 4 32 4096) (1 0 4 16 8192) (2 0 4 32 4096)))
+    (plan! "swiglu bwd in-place vec" smp-plan r 128 0 (w 8 8))
+    (sampling! r '((2 0 4 32 4112)))
+    (plan! "swiglu bwd partial overlap" smp-plan r 128 -19)
+    (k/w! r 2 4611686018427387908)
+    (plan! "swiglu huge h" smp-plan r 128 -17)))
+
+;; ---- ANN ----
+
+;; Splits of a top-k search, which depend on the queries and rows, and the inverted lists.
+(def- check-ann-lists () -> bool !ffi
+  (let ((r (k/zbuf 848)))
+    (request! r 5 0 '(1 4096 64))
+    (plan! "ann topk_plan N<=4096" ann-plan r 64 0 (w 8 1))
+    (k/w! r 2 1000000)
+    (plan! "ann topk_plan Q=1" ann-plan r 64 0 (w 8 108))
+    (k/w! r 1 8)
+    (plan! "ann topk_plan Q=8" ann-plan r 64 0 (w 8 14))
+    (k/w! r 1 16)
+    (plan! "ann topk_plan" ann-plan r 64 0 (w 8 32) (q 40 32768))
+    (ann! (request! r 9 0 '(64 16)) '((0 2 4 64 4096 256 0 1) (1 2 4 16 4224 64 0 2)))
+    (plan! "ann ivf_count overlap" ann-plan r 64 -1)
+    (ann! r '((1 2 4 16 4352 64 0 2)))
+    (plan! "ann ivf_count adjacent" ann-plan r 64 0 (w 12 1))
+    ;; Vectors that start 8 elements into their slot, then 1 element, which is not aligned.
+    (ann! (request! r 11 0 '(4 128 8 0))
+          '((0 8 2 1024 4096 2048 8 1) (1 2 4 4 8192 16 0 2) (2 2 4 8 12288 32 0 3) (3 9 1 1024 16384 1024 0 4)
+            (4 0 4 8 20480 32 0 5) (5 2 4 8 24576 32 0 6)))
+    (plan! "ann scatter +8 bf16 vptr" ann-plan r 64 0 (at 48 4112))
+    (ann! r '((0 8 2 1024 4096 2048 1 1)))
+    (plan! "ann scatter unaligned +1" ann-plan r 64 -3)
+    (request! r 12 0 '(1 256 16 32))
+    (plan! "ann ivf_plan Q=1" ann-plan r 64 0 (w 0 0) (w 4 4))
+    (k/w! r 1 64)
+    (plan! "ann ivf_plan Q=64" ann-plan r 64 0 (w 0 1) (q 40 32768))))
+
+;; Quantized searches of one query with 11 slots, and of 32 queries with all 14. Then hostile lengths and sizes.
+(def- check-ann-search () -> bool !ffi
+  (let ((r (k/zbuf 848)))
+    (ann! (request! r 13 0 '(1 128 16 4 8))
+          '((0 9 1 128 65536 128 0 1) (1 0 4 1 131072 4 0 2) (2 2 4 4 196608 16 0 3) (3 2 4 17 262144 68 0 4)
+            (4 9 1 4096 327680 4096 0 5) (5 0 4 32 393216 128 0 6) (6 2 4 32 458752 128 0 7) (7 0 4 128 524288 512 0 8)
+            (8 2 4 128 589824 512 0 9) (9 0 4 8 655360 32 0 10) (10 2 4 8 720896 32 0 11)))
+    (plan! "ann search md=0 (11 slots)" ann-plan r 64 0 (w 0 0))
+    (k/w! r 1 32)
+    (ann! r '((0 9 1 4096 65536 4096 0 1) (1 0 4 32 131072 128 0 2) (2 2 4 128 196608 512 0 3) (7 0 4 1024 524288 4096 0 8)
+              (8 2 4 1024 589824 4096 0 9) (9 0 4 256 655360 1024 0 10) (10 2 4 256 720896 1024 0 11)
+              (11 2 4 16 786432 64 0 12) (12 2 4 17 851968 68 0 13) (13 3 4 128 917504 512 0 14)))
+    (plan! "ann search md=1 (all 14 slots)" ann-plan r 64 0 (w 0 1))
+    (k/chk! "ann hostile neg len" (= (ann-plan r -1 (junk 64) 64) -1))
+    (k/w32! r 0 14)
+    (k/w! r 1 4294967296)
+    (k/w! r 2 1)
+    (k/w! r 3 1)
+    (plan! "ann op14 p0>INT32_MAX" ann-plan r 64 -1)))
+
+;; ---- Whisper ----
+
+;; A stereo PCM16 file of 72 bytes in a block of room bytes: RIFF, an odd JUNK chunk with its pad byte, fmt at 24 and four
+;; frames of data at 48.
+(def- check-wav ((room i64)) -> bool !ffi
+  (let ((b (k/zbuf room)) (o (junk 32)))
+    (k/each (row '((0 1179011410) (1 64) (2 1163280727) (3 1263424842) (4 3) (6 544501094) (7 16) (8 131073) (9 16000)
+                   (11 1048576) (12 1635017060) (13 16)))
+      (k/w32! b (car row) (cadr row)))
+    (k/chk! "wav with odd JUNK"
+      (and (= (wh-wav b 72 10 o 32) 0) (fx= (k/w32 o 4) 56) (fx= (k/w32 o 6) 4) (fx= (k/w32 o 7) 4)))
+    (k/chk! "wav lim clamped to n_samples=2" (and (= (wh-wav b 72 2 o 32) 0) (fx= (k/w32 o 7) 2)))
+    (k/w32! b 9 44100)
+    (let ((o (junk 32)))
+      (k/chk! "wav 44.1kHz with diagnostics"
+        (and (= (wh-wav b 72 10 o 32) -2) (fx= (k/w32 o 0) 1) (fx= (k/w32 o 2) 44100) (fx= (k/w32 o 3) 16))))
+    (k/w32! b 0 0)
+    (k/chk! "wav non-RIFF" (= (wh-wav b 72 10 o 32) -1))))
+
+;; Log-mel normalization of the second clip, products of one and of four rows, and random numbers for no elements.
+(def- check-whisper () -> bool !ffi
+  (check-wav 128)
+  (check-wav 72)
+  (let ((r (k/zbuf 320)))
+    (whisper! (request! r 3 0 '(2 128 3000 1)) '((0 0 768000 4096 1) (1 7 1152000 65536 2)))
+    (plan! "wh log_mel_norm f16 clip1" wh-plan r 48 0 (w 16 1) (at 24 833536))
+    (whisper! (request! r 17 0 '(1 64 128 1)) '((0 7 128 4096 1) (1 7 8192 8192 2) (3 7 64 16384 4)))
+    (plan! "wh gemm M=1" wh-plan r 48 0 (w 0 17))
+    (k/w! r 1 4)
+    (whisper! r '((0 7 512 4096 1) (3 7 256 16384 4)))
+    (plan! "wh gemm M=4" wh-plan r 48 0 (w 0 18))
+    (whisper! (request! r 20 0 nil) '((0 7 0 4096 1)))
+    (plan! "wh randn empty" wh-plan r 48 1)))
+
+;; ---- W8A8 ----
+
+;; Scratch sizes, then products: one row, 64 rows by cuBLASLt in place, and 64 rows split over K with a residual that must
+;; not overlap the output in part.
+(def- check-w8a8 () -> bool !ffi
+  (let ((r (k/zbuf 304)))
+    (request! r 0 0 '(4194304))
+    (plan! "w8 prepare 4M" w8-plan r 64 0 (q 32 16777216))
+    (k/w! r 1 536870913)
+    (plan! "w8 prepare ovf" w8-plan r 64 -1)
+    (let ((o (junk 64)))
+      (k/chk! "hostile neg len"
+        (and (= (w8-plan r -1 o 64) -1) (= (smp-plan r -1 o 64) -3) (= (wh-plan r -1 o 48) -1) (= (wh-wav r -1 10 o 32) -1)
+             (= (l3-plan r -1 o 64) -1) (= (hst-plan r -1 o 64) -1))))
+    (w8a8! (request! r 7 108 '(1 256 128 0))
+           '((0 9 1 128 4096 1) (1 9 1 32768 8192 2) (2 0 4 1 65536 3) (3 0 4 256 73728 4) (5 8 2 256 81920 6)))
+    (k/w32! r 10 1)
+    (plan! "w8 gemm M=1 -> GEMV" w8-plan r 64 0 (w 0 0) (w 4 6))
+    (k/w! r 1 64)
+    (k/w! r 2 512)
+    (k/w! r 3 4096)
+    (w8a8! r '((0 9 1 262144 4096 1) (1 9 1 2097152 1048576 2) (2 0 4 64 4194304 3) (3 0 4 512 4259840 4)
+               (4 8 2 32768 5242880 5) (5 8 2 32768 5242880 5)))
+    (plan! "w8 gemm M=64 mode=0 in-place res -> cuBLASLt" w8-plan r 64 0 (w 0 2))
+    (k/w! r 4 1)
+    (plan! "w8 gemm M=64 mode=1 -> 64x128 split-K" w8-plan r 64 0 (w 0 1) (w 4 8) (w> 12 1))
+    (w8a8! r '((5 8 2 32768 5242884 6)))
+    (plan! "w8 gemm partial res overlap" w8-plan r 64 -3)))
+
+;; ---- Llama-3 ----
+
+;; Splits, 4-bit products and token copies. Flag 8 at word 12 of 32 bits says that a handle was stale, which a bad shape beats.
+(def- check-llama3 () -> bool !ffi
+  (k/chk! "l3 splits M=1 N=4096 K=4096" (= (l3-splits 1 4096 4096 108) 1))
+  (k/chk! "l3 splits M=1 N=8192 K=8192 tail" (> (l3-splits 1 8192 8192 108) 1))
+  (k/chk! "l3 splits M=8 N=8192 K=2048 TP4-o" (= (l3-splits 8 8192 2048 108) 4))
+  (let ((r (k/zbuf 544)))
+    (request! r 1 108 '(64 28672 4096))
+    (plan! "l3 plan M=64" l3-plan r 64 0 (q 40 224) (q> 32 3538943))
+    (request! r 2 108 '(0 128 128))
+    (k/w32! r 12 8)
+    (plan! "l3 gemm bad M beats stale" l3-plan r 64 -1)
+    (k/w! r 1 1)
+    (plan! "l3 gemm valid M + stale" l3-plan r 64 -5)
+    (llama3! (request! r 2 108 '(64 28672 4096))
+             '((0 8 262144 4096 524288 1) (1 3 14680064 1048576 58720256 2) (2 0 917504 67108864 3670016 3)
+               (4 8 1835008 134217728 3670016 5) (5 0 4194304 268435456 16777216 6) (6 3 224 536870912 896 7)))
+    (plan! "l3 gemm M=64 tail -> Stream-K" l3-plan r 64 0 (w 0 1) (w 4 5) (w 20 216))
+    (llama3! (request! r 8 0 nil) '((0 2 16 4096 64 1) (1 2 16 8192 64 2)))
+    (plan! "l3 copy_i32 n=0" l3-plan r 64 1)
+    (k/w! r 1 -1)
+    (k/w! r 2 1)
+    (plan! "l3 copy_i32 u64 max off" l3-plan r 64 -1)))
+
+;; ---- HSTU prefix ----
+
+;; Attention of the prefix, which needs heads of 64, and of the candidates in blocks of 64 or 128. The scale 1.0 is at word 3
+;; of 32 bits.
+(def- check-hstu-attention () -> bool !ffi
+  (let ((r (k/zbuf 560)))
+    (request! r 3 8 '(0 128 4 32 64 16))
+    (k/w32! r 3 1065353216)
+    (plan! "hstup pfx bf16 dh=32" hst-plan r 64 -5)
+    (k/w! r 4 64)
+    (hstu! r '((0 8 2 32768 4096 65536 1) (1 8 2 32768 131072 65536 2) (2 8 2 32768 262144 65536 3) (3 2 4 128 393216 512 4)
+               (4 0 4 256 409600 1024 5) (5 0 4 64 425984 256 6) (6 8 2 32768 524288 65536 7)))
+    (plan! "hstup pfx bf16 dh=64" hst-plan r 64 0 (w 0 5) (w 24 37632))
+    (hstu! (request! r 4 8 '(0 64 128 4 64 64 16 1000 2))
+           '((0 8 2 32768 4096 65536 1) (1 8 2 32768 131072 65536 2) (2 8 2 32768 262144 65536 3)
+             (3 8 2 32768 393216 65536 4) (4 8 2 32768 524288 65536 5) (5 2 4 128 655360 512 6) (6 0 4 256 786432 1024 7)
+             (7 0 4 64 917504 256 8) (8 0 4 65536 1048576 262144 9) (9 8 2 32768 2097152 65536 10)))
+    (k/w32! r 3 1065353216)
+    (plan! "hstup cand C=64" hst-plan r 64 0 (w 0 6) (w 4 10))
+    (k/w! r 2 128)
+    (plan! "hstup cand C=128" hst-plan r 64 0 (w 0 7))))
+
+;; Copies inside one slot: overlapping, apart, onto itself, and from an offset that wraps.
+(def- check-hstu-copies () -> bool !ffi
+  (let ((r (k/zbuf 560)))
+    (hstu! (request! r 14 0 '(0 0 8 32)) '((0 0 4 128 4096 512 1) (1 0 4 128 4096 512 1)))
+    (plan! "hstup copy_range overlap" hst-plan r 64 -3)
+    (k/w! r 3 32)
+    (plan! "hstup copy_range disjoint" hst-plan r 64 0 (q 48 128))
+    (k/w! r 3 0)
+    (plan! "hstup copy_range ps==pd" hst-plan r 64 1)
+    (k/w! r 2 -1)
+    (k/w! r 4 1)
+    (plan! "hstup copy_range wrap" hst-plan r 64 -2)))
+
+;; Every group in a scope of its own.
+(def- check-all () -> bool !ffi
+  (k/scope (check-growth) (check-workspaces) (check-token-plans) (check-elementwise-plans) (check-launches))
+  (k/scope (check-ann-lists) (check-ann-search))
+  (k/scope (check-whisper))
+  (k/scope (check-w8a8))
+  (k/scope (check-llama3))
+  (k/scope (check-hstu-attention) (check-hstu-copies)))
+
+;; All groups with ordinary and with tagged device addresses, and a different junk byte each time.
+(def main () -> i64 (!io !ffi)
+  (mode! 0 165)
+  (check-all)
+  (mode! 1 218)
+  (check-all)
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS serving_leaves_driver")
+  0)

@@ -1,0 +1,191 @@
+;;; One request to each of the sampling, ANN, Whisper, W8A8, Llama-3 and HSTU prefix dispatchers of the unmodified runtime,
+;;; on a CUDA driver that writes down every call. The kernels, grids, blocks and parameters must be exactly these.
+;;; tests/ml/ffi/host_leaves/m18_w4b_sampling_ann_whisper_fs_test.aln builds and runs this driver, also with trapping UBSan.
+;;; C types: RtState RtSlot RtCudaSamplingCtx RtW8A8State RtWhisperState
+;;; C fields: RtState is_cuda cuda_launches poisoned sm_arch slots[0] wh_state cu.loaded cu.is_mock cu.stream cu.sampling
+;;; C fields: RtState cu.w8a8 cu.ann_mod cu.l3_mod cu.hstup_mod cu.ann_fn cu.l3_fn cu.hstup_fn cu.cuLaunchKernel
+;;; C fields: RtState cu.cuMemAlloc_v2 cu.cuMemFree_v2 cu.cuMemsetD32Async cu.cuMemcpyDtoDAsync_v2 cu.cuDeviceGetAttribute
+;;; C fields: RtSlot in_use gen is_cuda dtype numel nbytes alloc_bytes dev_ptr
+;;; C fields: RtCudaSamplingCtx fn
+;;; C fields: RtW8A8State fn
+;;; C fields: RtWhisperState mod fn
+;;; C fields: RtNcclP2pApi cuStreamQuery
+;;; C constants: DT_F32 DT_I32 DT_F16 DT_BF16
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import cuda_graph_drivers.runtime_calls :as rc)
+(import cuda_graph_drivers.leaf_blocks :only (mode! tag device junk text-in))
+
+(extern-c make-handle "c_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+
+;; ---- The recording driver ----
+
+;; Tally 1 has the address of the text of all calls since the last request, and tally 2 its length. Tally 5 is the next free
+;; address. Streams and kernels have the same tag as device addresses.
+
+;; Hexadecimal digits of n.
+(def- hex ((n int)) -> str
+  (let ((d (k/low32 (mod n 16)))) (cat (if (< n 16) "" (hex (/ n 16))) (sub "0123456789abcdef" d (fx+ d 1)))))
+;; An address without its tag, or a complaint about one with another top byte.
+(def- place ((p int)) -> str !ffi
+  (let ((n (- p (tag)))) (if (and (>= n 0) (< n 72057594037927936)) (hex n) (cat "wrong tag " (hex p)))))
+
+;; Adds a line to the text.
+(def- note! ((line str)) -> i64 !ffi
+  (let* ((n (k/low32 (k/tally 2))) (end (fx+ n (fx+ (len line) 1))))
+    (k/hook-chk! "room for the calls" (fx< end 4096))
+    (ffi-write-bytes (+ (k/tally 1) n) (fx+ (len line) 1) (cat line "\n"))
+    (k/tally! 2 end)
+    0))
+;; The lines since the last request.
+(def- taken! () -> (list str) !ffi
+  (let ((text (if (= (k/tally 2) 0) "" (ffi-read-str (k/tally 1) (k/tally 2)))))
+    (k/tally! 2 0)
+    (s/split-lines (s/trim text))))
+
+;; The kernels that the requests launch, with their parameters: an address, a 64-bit or a 32-bit number.
+(def- kernels () -> (list (pair str str))
+  '(("sampling:0" . "al") ("sampling:1" . "aaaaiii") ("ann:7" . "aaii") ("whisper:6" . "aal") ("w8a8:1" . "aaii")
+    ("llama3:13" . "aaii")))
+(def- families () -> (list str) '("sampling" "ann" "whisper" "w8a8" "llama3" "hstu"))
+;; Handle of kernel i of family number fam, and the name behind a handle.
+(def- kernel ((fam i64) (i i64)) -> int !ffi (device (fx+ 20480 (fx+ (fx* 256 fam) i))))
+(def- kernel-name ((f int)) -> str !ffi
+  (let ((n (- f (kernel 0 0))))
+    (if (or (< n 0) (>= n 1536)) (cat "unknown " (hex f)) (cat (nth (k/low32 (/ n 256)) (families)) ":" (str (mod n 256))))))
+
+;; Text of the parameters of the kinds in ks, from number i on.
+(def- parameters ((ps int) (ks str) (i i64)) -> str !ffi
+  (if (fx>= i (len ks)) ""
+    (let ((p (ffi-read-ptr ps (fx* 8 i))) (kind (sub ks i (fx+ i 1))))
+      (cat " " (cond ((equal kind "a") (place (ffi-read-u64 p 0))) ((equal kind "l") (str (ffi-read-u64 p 0)))
+                     (t (str (ffi-read-u32 p 0))))
+           (parameters ps ks (fx+ i 1))))))
+
+;; The stream of the session. Every call must name it.
+(def- stream () -> int !ffi (if (= (tag) 0) 0 (device 30464)))
+(def- on-stream ((st int)) -> str !ffi (if (= st (stream)) "" (cat " on stream " (hex st))))
+
+(def- on-launch
+  ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (st int) (ps int) (extra int)) -> i64 !ffi
+  (let* ((name (kernel-name f)) (row (assoc name (kernels))))
+    (note! (cat "launch " name " " (str gx) "x" (str gy) "x" (str gz) " of " (str bx) "x" (str by) "x" (str bz)
+                (if (fx= smem 0) "" (cat " with " (str smem) " bytes")) (if (= extra 0) "" " with options") (on-stream st) ":"
+                (if (null row) " unexpected" (parameters ps (cdr row) 0))))
+    (if (null row) 400 0)))
+(def- on-alloc ((out int) (n int)) -> i64 !ffi
+  (let ((at (k/tally 5)))
+    (note! (cat "alloc " (str n)))
+    (k/tally! 5 (+ at (* 4096 (/ (+ n 4095) 4096))))
+    (ffi-write-u64 out 0 (device at))
+    0))
+(def- on-free ((p int)) -> i64 !ffi (note! (cat "free " (place p))))
+(def- on-query ((st int)) -> i64 !ffi (note! (cat "query" (on-stream st))))
+(def- on-set ((p int) (v i64) (n int) (st int)) -> i64 !ffi
+  (note! (cat "set " (place p) " to " (str v) " x " (str n) (on-stream st))))
+(def- on-copy ((to int) (from int) (n int) (st int)) -> i64 !ffi
+  (note! (cat "copy " (place from) " to " (place to) " x " (str n) (on-stream st))))
+;; Device 0 has compute capability 8 (attribute 75) and 108 multiprocessors.
+(def- on-attribute ((out int) (which i64) (dev i64)) -> i64 !ffi
+  (note! (cat "attribute " (str which) " of " (str dev)))
+  (ffi-write-i32 out 0 (if (fx= which 75) 8 108))
+  0)
+
+;; ---- Sessions ----
+
+;; Fills table with the handles of family fam.
+(def- bind! ((table int) (bytes i64) (fam i64)) -> int !ffi
+  (k/times (i 0 (fx/ bytes 8)) (ffi-write-u64 table (fx* 8 i) (kernel fam i)))
+  table)
+
+;; Makes slot i a tensor of n elements of w bytes at address at.
+(def- slot! ((st int) (i i64) (dtype i64) (w i64) (n i64) (at i64)) -> int !ffi
+  (c/fields! (c/item (c/elem st "RtState.slots" 0) "RtSlot" i) "RtSlot" ("in_use" 1) ("gen" 1) ("is_cuda" 1) ("dtype" dtype)
+             ("numel" n) ("nbytes" (fx* n w)) ("alloc_bytes" (fx* n w)) ("dev_ptr" (device at))))
+
+;; A session with loaded modules on the recording driver, and tensors in slots 1 to 7.
+(def- session! () -> int !ffi
+  (let ((st (c/new "RtState")) (f32 (c/const "DT_F32")) (i32 (c/const "DT_I32")) (f16 (c/const "DT_F16"))
+        (bf16 (c/const "DT_BF16"))
+        (sampling (c/new "RtCudaSamplingCtx")) (w8a8 (c/new "RtW8A8State")) (whisper (c/new "RtWhisperState")))
+    (bind! (c/addr sampling "RtCudaSamplingCtx.fn") (c/size "RtCudaSamplingCtx.fn") 0)
+    (bind! (c/addr st "RtState.cu.ann_fn") (c/size "RtState.cu.ann_fn") 1)
+    (bind! (c/addr whisper "RtWhisperState.fn") (c/size "RtWhisperState.fn") 2)
+    (bind! (c/addr w8a8 "RtW8A8State.fn") (c/size "RtW8A8State.fn") 3)
+    (bind! (c/addr st "RtState.cu.l3_fn") (c/size "RtState.cu.l3_fn") 4)
+    (bind! (c/addr st "RtState.cu.hstup_fn") (c/size "RtState.cu.hstup_fn") 5)
+    (c/put! whisper "RtWhisperState.mod" 1)
+    (ffi-write-bytes (c/addr st "RtState.sm_arch") 5 "sm_80")
+    (c/put! (c/global "g_nccl_p2p") "RtNcclP2pApi.cuStreamQuery" (ffi-callback on-query ((s c-ptr)) -> i32))
+    (slot! st 1 f32 4 64 65536)
+    (slot! st 2 i32 4 16 131072)
+    (slot! st 3 i32 4 16 196608)
+    (slot! st 4 f16 2 64 262144)
+    (slot! st 5 f16 2 64 327680)
+    (slot! st 6 bf16 2 64 393216)
+    (slot! st 7 bf16 2 32 458752)
+    (c/fields! st "RtState" ("is_cuda" 1) ("cu.loaded" 1) ("cu.is_mock" 0) ("cu.stream" (stream)) ("cu.sampling" sampling)
+      ("cu.w8a8" w8a8) ("wh_state" whisper) ("cu.ann_mod" 1) ("cu.l3_mod" 1) ("cu.hstup_mod" 1)
+      ("cu.cuLaunchKernel" (ffi-callback on-launch
+                             ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (st c-ptr) (ps c-ptr)
+                              (extra c-ptr)) -> i32))
+      ("cu.cuMemAlloc_v2" (ffi-callback on-alloc ((out c-ptr) (n u64)) -> i32))
+      ("cu.cuMemFree_v2" (ffi-callback on-free ((p u64)) -> i32))
+      ("cu.cuMemsetD32Async" (ffi-callback on-set ((p u64) (v u32) (n u64) (st c-ptr)) -> i32))
+      ("cu.cuMemcpyDtoDAsync_v2" (ffi-callback on-copy ((to u64) (from u64) (n u64) (st c-ptr)) -> i32))
+      ("cu.cuDeviceGetAttribute" (ffi-callback on-attribute ((out c-ptr) (which i32) (dev i32)) -> i32)))))
+
+;; ---- Requests ----
+
+;; The word w of a request, where @n is the handle of slot n.
+(def- word-of ((w str)) -> str !ffi (if (fx= (byte w 0) 64) (str (make-handle (fx- (byte w 1) 48) 1)) w))
+(def- words-of ((ws (list str))) -> (list str) !ffi (if (null ws) nil (cons (word-of (car ws)) (words-of (cdr ws)))))
+
+;; Sends "V1 1 VERB ARGS" to dispatcher f, which must accept it and make exactly the driver calls want. The reply has room
+;; for 256 bytes, the error code for 64 and the message for 256.
+(def- request! ((st int) (f int) (verb str) (args str) (reply str) (want (list str))) -> bool !ffi
+  (k/scope
+    (let* ((ws (words-of (cons "V1" (cons "1" (cons verb (s/split-ws args)))))) (words (rc/argv ws)) (out (junk 256))
+           (code (junk 64)) (msg (junk 256))
+           (got (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) f st (k/cstr verb) words (len ws)
+                           out 256 code msg 256)))
+      (x/same! verb (list got (text-in out 256) (text-in code 64) (text-in msg 256) (taken!))
+        (list 1 reply "untouched" "untouched" want)))))
+
+;; One request to every dispatcher. The first one allocates the workspace of the stream and clears it.
+(def- check-requests ((tagged i64) (fill i64)) -> bool !ffi
+  (k/tally! 1 (k/zbuf 4096))
+  (k/tally! 2 0)
+  (mode! tagged fill)
+  (k/tally! 5 268435456)
+  (let ((st (session!)))
+    (request! st (c/global "rt_cuda_sampling_try_dispatch") "SAMPLE_ARGMAX" "@1 @2 2 32" ""
+      '("alloc 2097152" "launch sampling:0 2048x1x1 of 256x1x1: 10000000 524288"
+        "launch sampling:1 1x2x1 of 256x1x1: 10000 20000 10040000 10000000 32 2048 1" "query"))
+    (request! st (c/global "rt_cuda_ann_try_dispatch") "ANN_IVF_COUNT" "@2 @3 16 16" ""
+      '("launch ann:7 1x1x1 of 256x1x1: 20000 30000 16 16"))
+    (request! st (c/global "rt_cuda_whisper_try_dispatch") "WHISPER_GELU_EXACT" "@4 @5 64" "untouched"
+      '("launch whisper:6 1x1x1 of 256x1x1: 40000 50000 8"))
+    (request! st (c/global "rt_cuda_w8a8_try_dispatch") "W8A8_CALIB_ABSMAX" "@6 @1 2 32" ""
+      '("attribute 75 of 0" "attribute 16 of 0" "launch w8a8:1 1x1x1 of 256x1x1: 60000 10000 2 32"))
+    (request! st (c/global "rt_cuda_llama3_try_dispatch") "L3_SWIGLU_FUSED_BF16" "@6 @7 2 16" ""
+      '("attribute 16 of 0" "launch llama3:13 1x2x1 of 128x1x1: 60000 70000 2 16"))
+    (request! st (c/global "rt_cuda_hstup_try_dispatch") "HSTUP_COPY_RANGE" "@1 0 @1 32 32" ""
+      '("copy 10000 to 10080 x 128"))
+    (x/want! ((c/get st "RtState.cuda_launches") 6) ((c/get st "RtState.poisoned") 0))
+    (c/put! (c/global "g_nccl_p2p") "RtNcclP2pApi.cuStreamQuery" 0)
+    t))
+
+;; The requests with ordinary and with tagged addresses.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (k/scope (check-requests 0 165))
+    (k/scope (check-requests 1 218)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS serving_dispatch_driver")
+  0)

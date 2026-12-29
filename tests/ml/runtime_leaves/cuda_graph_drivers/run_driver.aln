@@ -6,6 +6,8 @@
 ;;; m18_rt_cpu_bf16_fs_test.aln, m18_w3a_safetensors_bulkio_fs_test.aln and m18_w4d_vlm_qmm_fa4_vk_fs_test.aln in
 ;;; tests/ml/ffi/host_leaves, m13_cr11_cg_zerocopy_test.aln and m13_cr17_moe_v2_test.aln in tests/ml/recsys_perf,
 ;;; m14_gap4_cpu_bf16_prefill_test.aln in tests/ml/cpu, and m39_plan_ln_wide_test.aln in tests/ml/gpu/plan.
+;;; So do m9_q4_bitident_r14_test.aln in tests/ml/core/regressions, and m18_w2f_nvfp4_tts_flux_fs_test.aln and
+;;; m18_w4b_sampling_ann_whisper_fs_test.aln in tests/ml/ffi/host_leaves.
 ;;;
 ;;;   run_driver.aln DIR DRIVER TAG run|memcheck|check|build CC [FLAG...] --link [OBJECT-OR-FLAG...]
 ;;;   run_driver.aln object SOURCE OBJECT [FLAG...]

@@ -465,59 +465,65 @@
                                    "--link-exe" bin-path) "")))
       (if (and _wr (fx= (at res 0) 0)) bin-path nil))))
 
+;; Runs one step of the B12 build. A failure names the step and what the tool said.
+(def- b12-step! ((what str) (argv (list str))) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) t
+      (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; Builds the mock driver ext/ml/NAME.c with its Typed Alien-S leaf in dir. Returns the path of the shared library.
+(def- b12-mock! ((dir str) (name str)) -> str (!fs-ro !exec)
+  (let ((so (sh/path-join dir (cat name "_b12.so"))) (leaf (cat name "_fs")))
+    (b12-step! (cat "build of " leaf)
+      (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" dir "--leaf" leaf))
+    (b12-step! (cat "build of " name)
+      (list (or (sh/which "cc") "cc") "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so (cat "ext/ml/" name ".c")
+            (sh/path-join dir (cat leaf ".o"))))
+    so))
+
 ;; B12: rt_dist_all_to_all and rt_dist_all_to_all_v must reject CUDA Graph capture without poisoning the session.
 (def- test-b12-dist-a2a-capture-reject! ((rt-bin str) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((cuda-so (sh/path-join tmpdir "mock_cuda_b12.so"))
-         (cublas-so (sh/path-join tmpdir "mock_cublas_b12.so"))
-         (b1f (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                 "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
-         (b1 (if (fx= (at b1f 0) 0)
-               (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" cuda-so
-                                  "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda_fs.o")) "")
-               b1f))
-         (b2f (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                 "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
-         (b2 (if (fx= (at b2f 0) 0)
-               (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" cublas-so
-                                  "ext/ml/mock_libcublas.c" (sh/path-join tmpdir "mock_libcublas_fs.o")) "")
-               b2f))
-         (launcher-bin (build-launcher! tmpdir "b12_launcher" rt-bin
-                                         (list "ALIEN_ML_ALLOW_MOCK=1"
-                                               (cat "ALIEN_ML_CUDA_LIB=" cuda-so)
-                                               (cat "ALIEN_ML_CUBLAS_LIB=" cublas-so)
-                                               "ALIEN_ML_PLAN_CGRAPH=0"))))
-    (if (not (and (fx= (at b1 0) 0) (fx= (at b2 0) 0) (not (null launcher-bin))))
-      nil
-      (let ((sr (rt/rt-start launcher-bin "cuda")))
-        (if (eq (car sr) 'err)
-          nil
-          (let* ((sess (cdr sr))
-                 (pg-r (dist/dist-init! sess 0 0 1 "tcp" "127.0.0.1" 19012 "bh3_b12" 5000))
-                 (h-r (rt/rt-fill sess "f32" 4 1.0))
-                 (c1 (cg/cg-begin! sess))
-                 (r-a2a (rt/rt-dist-all-to-all sess 0 1 (cdr h-r)))
-                 ;; After rejection during capture, capture is auto-aborted; pg must stay alive (not aborted)!
-                 (bar1 (rt/rt-dist-barrier sess 0 10))
-                 (c2 (cg/cg-begin! sess))
-                 (r-a2av (rt/rt-dist-all-to-all-v sess 0 2 (cdr h-r) '(4) '(4)))
-                 (bar2 (rt/rt-dist-barrier sess 0 11))
-                 (ping-r (rt/rt-ping sess))
-                 (_fh (rt/rt-free sess (cdr h-r)))
-                 (_dd (dist/dist-destroy! (cdr pg-r)))
-                 (leaked (active-handles! sess))
-                 (_st (rt/rt-stop sess)))
-            (and (eq (car pg-r) 'ok)
-                 (eq (car h-r) 'ok)
-                 (eq (car c1) 'ok)
-                 (eq (car r-a2a) 'err)
-                 (s/contains (str (cdr r-a2a)) "ERR_CAPTURE dist operations cannot run during CUDA Graph capture")
-                 (eq (car bar1) 'ok)
-                 (eq (car c2) 'ok)
-                 (eq (car r-a2av) 'err)
-                 (s/contains (str (cdr r-a2av)) "ERR_CAPTURE dist operations cannot run during CUDA Graph capture")
-                 (eq (car bar2) 'ok)
-                 (eq (car ping-r) 'ok)
-                 (fx= leaked 0))))))))
+  (let* ((cuda-so (b12-mock! tmpdir "mock_libcuda"))
+         (cublas-so (b12-mock! tmpdir "mock_libcublas"))
+         (launcher (build-launcher! tmpdir "b12_launcher" rt-bin
+                     (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" cuda-so) (cat "ALIEN_ML_CUBLAS_LIB=" cublas-so)
+                           "ALIEN_ML_PLAN_CGRAPH=0")))
+         (sr (rt/rt-start (or launcher (error "build of the launcher failed")) "cuda")))
+    (if (eq (car sr) 'err) (error (cat "start on the mock drivers: " (str (cdr sr))))
+      (let* ((sess (cdr sr))
+             (pg-r (dist/dist-init! sess 0 0 1 "tcp" "127.0.0.1" 19012 "bh3_b12" 5000))
+             (h-r (rt/rt-fill sess "f32" 4 1.0))
+             (c1 (cg/cg-begin! sess))
+             (r-a2a (rt/rt-dist-all-to-all sess 0 1 (cdr h-r)))
+             ;; After rejection during capture, capture is auto-aborted; pg must stay alive (not aborted)!
+             (bar1 (rt/rt-dist-barrier sess 0 10))
+             (c2 (cg/cg-begin! sess))
+             (r-a2av (rt/rt-dist-all-to-all-v sess 0 2 (cdr h-r) '(4) '(4)))
+             (bar2 (rt/rt-dist-barrier sess 0 11))
+             (ping-r (rt/rt-ping sess))
+             (_fh (rt/rt-free sess (cdr h-r)))
+             (_dd (dist/dist-destroy! (cdr pg-r)))
+             (leaked (active-handles! sess))
+             (_st (rt/rt-stop sess)))
+        (and (eq (car pg-r) 'ok)
+             (eq (car h-r) 'ok)
+             (eq (car c1) 'ok)
+             (eq (car r-a2a) 'err)
+             (s/contains (str (cdr r-a2a)) "ERR_CAPTURE dist operations cannot run during CUDA Graph capture")
+             (eq (car bar1) 'ok)
+             (eq (car c2) 'ok)
+             (eq (car r-a2av) 'err)
+             (s/contains (str (cdr r-a2av)) "ERR_CAPTURE dist operations cannot run during CUDA Graph capture")
+             (eq (car bar2) 'ok)
+             (eq (car ping-r) 'ok)
+             (fx= leaked 0))))))
+
+;; B12 again, with the daemon and the two mock drivers in a directory whose name a shell would expand.
+(def- test-b12-dollar-in-paths! ((rt-bin str) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/path-join tmpdir "b12$HOME")) (daemon (sh/path-join dir "daemon$x")))
+    (b12-step! "mkdir" (list "mkdir" dir))
+    (b12-step! "link to the daemon" (list "ln" "-s" (or (sh/realpath rt-bin) rt-bin) daemon))
+    (test-b12-dist-a2a-capture-reject! daemon dir)))
 
 ;; Entry point running all ML-BH3 regression tests; a failed case or leaked handle exits nonzero via tk/finish!.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
@@ -554,6 +560,8 @@
                              (lambda () -> bool (test-b11-trainer-load-scaler-and-symlink! sess tmpdir)))))
          (fails (fx+ fails (run-case "B12 rt_dist_all_to_all(_v) rejects CUDA Graph capture cleanly"
                              (lambda () -> bool (test-b12-dist-a2a-capture-reject! rt-bin tmpdir)))))
+         (fails (fx+ fails (run-case "B12 the same with $ in the paths of the daemon and the mock drivers"
+                             (lambda () -> bool (test-b12-dollar-in-paths! rt-bin tmpdir)))))
          (leaked (active-handles! sess))
          (_st (rt/rt-stop sess))
          (_rm (sh/rm-rf tmpdir)))
