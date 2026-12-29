@@ -4,6 +4,7 @@
 (module w20_pure_drivers.c_object
   (import binfmt_wire :as w)
   (import elf :as elf)
+  (import ml.cabi_harness :as ch)
   (import result :as r)
   (import sh :as sh)
   (import str :as s)
@@ -21,10 +22,12 @@
   (def keep-flags ((names (list str))) -> (list str)
     (if (null names) nil (cons (cat "-D" (car names) "=__attribute__((used)) " (car names)) (keep-flags (cdr names)))))
 
-  ;; Optimization flags under which static functions with callers also keep their code and the C calling convention. Clang has
-  ;; no flag for that, but doesn't touch them at -O0.
+  ;; Optimization flags for c-object!, which keeps the functions with an alias at every level. On macOS all static functions are
+  ;; kept. Clang has no flag for that, but doesn't touch them at -O0.
   (def static-flags ((cc str) (opt str)) -> (list str) !exec
-    (if (clang-p cc) (list "-O0") (list opt "-fkeep-static-functions")))
+    (cond ((not (darwin-p)) (list opt))
+          ((clang-p cc) (list "-O0"))
+          (t (list opt "-fkeep-static-functions"))))
 
   ;; Includes of the lines of alien_ml_rt.c up to rt_ops.h.
   (def- first-headers ((lines (list str))) -> (list str)
@@ -57,9 +60,20 @@
   (def- run! ((what str) (argv (list str))) -> str !exec
     (let ((r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) (at r 1) (error (cat what ": " (at r 1) (at r 2))))))
 
-  ;; Compile src with cc and flags to dir/stem.o with aliases, and return that path. The compiler writes assembly, and a second
-  ;; assembly file includes it and adds the aliases. A missing name fails when the program is linked.
-  (def c-object! ((dir str) (stem str) (cc str) (flags (list str)) (src str) (aliases (list str))) -> str (!fs !exec)
+  ;; Compile src with cc and flags to dir/stem.o with aliases, and return that path. An alias is "NEW=OLD" with two C names, and a
+  ;; name that src lacks is an error. Naming the functions in assembly text would need a second run, and the assembler of Clang 18
+  ;; takes minutes for the text of the runtime. See named-source of ml.cabi_harness for what the compiler drops and refuses.
+  (def c-object! ((dir str) (stem str) (cc str) (flags (list str)) (src str) (aliases (list str))) -> str (!fs !fs-ro !exec)
+    (if (darwin-p) (assembled-object! dir stem cc flags src aliases)
+      (let ((named (sh/path-join dir (cat stem ".named.c"))) (obj (sh/path-join dir (cat stem ".o"))))
+        (write-file named (ch/named-source src aliases))
+        (run! (cat "compile " src)
+              (cons cc (append flags (append (ch/unused-type-flags flags) (list "-c" "-x" "c" named "-o" obj)))))
+        obj)))
+
+  ;; The same on macOS, where C has no aliases. The compiler writes assembly, and a second assembly file includes it and adds them.
+  ;; A missing name fails when the program is linked.
+  (def- assembled-object! ((dir str) (stem str) (cc str) (flags (list str)) (src str) (aliases (list str))) -> str (!fs !exec)
     (let ((asm (sh/path-join dir (cat stem ".s"))) (top (sh/path-join dir (cat stem ".alias.s")))
           (obj (sh/path-join dir (cat stem ".o"))))
       (run! (cat "compile " src) (cons cc (append flags (list "-S" "-x" "c" src "-o" asm))))

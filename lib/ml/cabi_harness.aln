@@ -34,6 +34,10 @@
           ptx-overlay-cppflags
           clang-emit-all-decls-flags
           clang-native-flags
+          static-main-source
+          second-names-source
+          named-source
+          unused-type-flags
           compile-and-link-cabi!)
 
   ;; Keep the public result constructors stable while sharing the pure tokenizer.
@@ -436,6 +440,53 @@
                                                                              "-c" "-x" "c" "-" "-o" "/dev/null"))))
                                         src)))
               (if (fx= (at r1 0) 0) alt base)))))))
+
+  ;; ---- Second names for static C functions ----
+  ;; A test that calls static functions of a C file compiles a small C file instead, which includes it and gives them global names.
+  ;; The compiler then drops what neither a second name nor a global function reaches. Not for macOS, where C has no aliases.
+
+  ;; Declares main static in front of the file when flags give it another name, as -Dmain=NAME does. No test calls it, and most of
+  ;; the ML runtime is reached through it alone. A main function without parameters does not fit and is an error.
+  (def static-main-source () -> str
+    (cat "#ifdef main\n__attribute__((unused)) static int main(int argc, char **argv); /* a renamed main takes (int, char **) */\n"
+         "#endif\n"))
+
+  ;; For each name "NEW=OLD", a declaration that makes NEW a second, global name of the function or variable OLD, which keeps its
+  ;; code and the C calling convention. Both have to be C names. A macro OLD, as flags may define to give it an attribute, ends
+  ;; here. GCC warns that NEW lacks attributes of OLD such as const. That only costs callers in C an optimization, and there are none.
+  (def second-names-source ((names (list str))) -> str
+    (cat "#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9\n#pragma GCC diagnostic ignored \"-Wmissing-attributes\"\n#endif\n"
+         (string-join (second-names names nil) "")))
+  (def- second-names ((names (list str)) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc)
+      (let* ((n (car names)) (k (string-find n "=" 0)) (new (if (fx< k 0) n (sub n 0 k))) (old (if (fx< k 0) "" (sub n (fx+ k 1) (len n)))))
+        (if (and (c-name? new 0) (c-name? old 0))
+          (second-names (cdr names)
+            (cons (cat "#undef " old "\nextern __typeof__(" old ") " new " __attribute__((alias(\"" old "\")));\n") acc))
+          (error (cat "second name " n " is not NEW=OLD with two C names"))))))
+  ;; Whether w is a C name, from byte i on.
+  (def- c-name? ((w str) (i i64)) -> bool
+    (if (fx>= i (len w)) (fx> i 0)
+      (let ((c (byte w i)))
+        (and (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (and (fx> i 0) (fx>= c 48) (fx<= c 57)))
+             (c-name? w (fx+ i 1))))))
+
+  ;; Text of the small C file for source src. The path in it is absolute, so that no -I directory can put another file in its place.
+  ;; Compared with a compile of src itself, only __BASE_FILE__ and the depth of includes differ.
+  (def named-source ((src str) (names (list str))) -> str !fs-ro
+    (cat (static-main-source) "#include \"" (include-path src) "\"\n" (second-names-source names)))
+  (def- include-path ((src str)) -> str !fs-ro
+    (cond ((or (s/contains src "\"") (s/contains src "\\") (s/contains src "\n")) (error (cat "no C file can include the path " src)))
+          ((s/starts-with src "/") src)
+          (t (cat (str (or (sh/cwd) (error "no working directory"))) "/" src))))
+
+  ;; The flag that describes types without a use in the debug information, for flags that ask for some. Clang refuses it with
+  ;; -Werror where nothing writes debug information.
+  (def unused-type-flags ((flags (list str))) -> (list str)
+    (cond ((null flags) nil)
+          ((or (member (car flags) (list "-g" "-g2" "-g3")) (s/starts-with (car flags) "-gdwarf") (s/starts-with (car flags) "-ggdb"))
+           (list "-fno-eliminate-unused-debug-types"))
+          (t (unused-type-flags (cdr flags)))))
 
   ;; Compile C ABI shim object, compile Alien C-ABI object, and link the native test binary.
   (def compile-and-link-cabi! ((cc-cmd (list str)) (alien str) (lib-dir str)
