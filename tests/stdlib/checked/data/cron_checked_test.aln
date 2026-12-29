@@ -1,0 +1,1009 @@
+;;; Comprehensive boundary-value, hostile-input, emitter, and stdlib parity tests
+;;; for lib/checked_data_mods/cron_checked.aln (`--strict-types --caps none`):
+;;; - Exact 5-field cron dialect (Vixie-compatible plus a/n step and case-insensitive macros), `*`, steps, ranges, lists, names, macros
+;;; - Exact error codes `-1..-13` with absolute offsets (left-to-right first failure)
+;;; - Nonzero `start`/`wp` plus canary checks for every error code
+;;; - 12-slot meta reuse/reset, exact-fit canonical emitter, zero-alloc spin
+;;; - Differential parity against lib/time_mods/cron.aln (Vixie-compatible overlap)
+;;; - Dom/dow star-bit preservation and FULL mask firing parity
+(import cron_checked :as cc)
+(import cron :as cron)
+(import result :as res)
+
+;; Copy raw bytes of string `s` into `!u8-vec` starting from index `i` down to `0`.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (< i 0) out (str->u8-loop s (- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert byte string `s` into a fresh `!u8-vec`.
+(def- str->u8 ((s str)) -> !u8-vec
+  (let ((n (len s))) (str->u8-loop s (- n 1) (u8-vec-make n 0))))
+
+;; Append `v[i..n)` into `!strbuf` `sb` and freeze to a byte string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n) (strbuf-to-str sb) (u8->str-loop v (+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert `&u8-vec` slice `[off..off+n)` into an exact byte string.
+(def- u8-slice->str ((v &u8-vec) (off i64) (n i64)) -> str
+  (u8->str-loop v off (+ off n) (strbuf-new n)))
+
+;; Construct a fresh `!u8-vec` from a list of byte values.
+(def- bytes-loop ((xs (list i64)) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (null xs) out (bytes-loop (cdr xs) (+ i 1) (u8-vec-set out i (car xs)))))
+
+;; Build a `!u8-vec` holding exact byte sequence `xs`.
+(def- mk-bytes ((xs (list i64))) -> !u8-vec
+  (bytes-loop xs 0 (u8-vec-make (len xs) 0)))
+
+;; Verify every byte in `buf[i..end)` equals `val`.
+(def- all-byte-loop ((buf &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((>= i end) t)
+    ((not (= (u8-vec-ref buf i) val)) nil)
+    (t (all-byte-loop buf (+ i 1) end val))))
+
+;; Assert `got == want` for test `name`, returning 0 on pass.
+(def- chk-eq ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean condition `ok` holds for test `name`.
+(def- chk-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Validate byte string `s` with generous budgets and return `rc`.
+(def- val-str ((s str) (flags i64)) -> i64
+  (let ((b (str->u8 s))) (cc/cron-validate b 0 (u8-vec-len b) flags 4096 1024)))
+
+;; Validate byte list `xs` with generous budgets and return `rc`.
+(def- val-bytes ((xs (list i64)) (flags i64)) -> i64
+  (let ((b (mk-bytes xs))) (cc/cron-validate b 0 (u8-vec-len b) flags 4096 1024)))
+
+;; Validate `s` and return its 12-slot meta buffer.
+(def- meta-of ((s str) (flags i64)) -> !i64-vec
+  (let ((b (str->u8 s))) (cc/cron-validate-into b 0 (u8-vec-len b) flags 4096 1024 (cc/cron-meta-new))))
+
+;; Validate `s` with custom budgets and return `rc`.
+(def- val-budgets ((s str) (flags i64) (ml i64) (mi i64)) -> i64
+  (let ((b (str->u8 s))) (cc/cron-validate b 0 (u8-vec-len b) flags ml mi)))
+
+;; Test flags, bounds, short meta, and 12-slot reuse/reset.
+(def- test-flags-bounds-meta () -> i64
+  (let* ((b (str->u8 "* * * * *"))
+         (n (u8-vec-len b))
+         ((meta !i64-vec) (cc/cron-meta-new))
+         ((short !i64-vec) (i64-vec-make 11 -9))
+         ((m1 !i64-vec) (cc/cron-validate-into b 0 n 0 4096 1024 meta))
+         ((m2 !i64-vec) (cc/cron-validate-into b 0 n 0 4096 1024 short)))
+    (chk-true "flags-0" (cc/cron-flags-valid? 0))
+    (chk-true "flags-3" (cc/cron-flags-valid? 3))
+    (chk-true "flags-neg" (not (cc/cron-flags-valid? -1)))
+    (chk-true "flags-4" (not (cc/cron-flags-valid? 4)))
+    (chk-eq "meta-rc-ok" (cc/cron-meta-rc m1) 0)
+    (chk-eq "meta-off-end" (i64-vec-ref m1 1) n)
+    (chk-eq "meta-minute-full" (i64-vec-ref m1 2) 1152921504606846975)
+    (chk-eq "meta-hour-full" (i64-vec-ref m1 3) 16777215)
+    (chk-eq "meta-dom-full" (i64-vec-ref m1 4) 4294967294)
+    (chk-eq "meta-month-full" (i64-vec-ref m1 5) 8190)
+    (chk-eq "meta-dow-full" (i64-vec-ref m1 6) 127)
+    (chk-eq "meta-items" (i64-vec-ref m1 8) 5)
+    (chk-eq "meta-fields" (i64-vec-ref m1 9) 5)
+    (chk-eq "short-rc" (cc/cron-meta-rc m2) -1)
+    (chk-eq "bad-flags" (cc/cron-validate b 0 n 4 4096 1024) -1)
+    (chk-eq "bad-flags-neg" (cc/cron-validate b 0 n -1 4096 1024) -1)
+    (chk-eq "bad-start-neg" (cc/cron-validate b -1 n 0 4096 1024) -1)
+    (chk-eq "bad-start-gt-end" (cc/cron-validate b 5 4 0 4096 1024) -1)
+    (chk-eq "bad-end-gt-len" (cc/cron-validate b 0 (+ n 1) 0 4096 1024) -1)
+    (chk-eq "bad-max-len-neg" (cc/cron-validate b 0 n 0 -1 1024) -1)
+    (chk-eq "bad-max-len-hi" (cc/cron-validate b 0 n 0 4097 1024) -1)
+    (chk-eq "bad-max-items-neg" (cc/cron-validate b 0 n 0 4096 -1) -1)
+    (chk-eq "bad-max-items-hi" (cc/cron-validate b 0 n 0 4096 1025) -1)
+    (chk-eq "bad-max-len-0" (cc/cron-validate b 0 n 0 0 1024) -11)
+    (let (((m3 !i64-vec) (cc/cron-validate-into b 0 n 4 4096 1024 m1)))
+      (chk-eq "reset-rc" (i64-vec-ref m3 0) -1)
+      (chk-eq "reset-minute" (i64-vec-ref m3 2) -1)
+      (chk-eq "reset-dow" (i64-vec-ref m3 6) -1)
+      (chk-eq "reset-items" (i64-vec-ref m3 8) -1)
+      (let (((m4 !i64-vec) (cc/cron-validate-into b 0 n 0 4096 1024 m3)))
+        (chk-eq "reuse-rc" (cc/cron-meta-rc m4) 0)
+        (chk-eq "reuse-minute" (i64-vec-ref m4 2) 1152921504606846975)))
+    (let ((sub (str->u8 "GARBAGE* * * * *GARBAGE")))
+      (chk-eq "slice-ok" (cc/cron-validate sub 7 16 0 4096 1024) 0)
+      (chk-eq "slice-garbage-not-read" (cc/cron-validate sub 0 23 0 4096 1024) -5))
+    0))
+
+;; Test exact masks for singletons, ranges, steps, lists, names, and dow `7`.
+(def- test-masks () -> i64
+  (let ((m (meta-of "0 0 1 1 0" 0)))
+    (chk-eq "mask-single-min" (i64-vec-ref m 2) 1)
+    (chk-eq "mask-single-hr" (i64-vec-ref m 3) 1)
+    (chk-eq "mask-single-dom" (i64-vec-ref m 4) 2)
+    (chk-eq "mask-single-mon" (i64-vec-ref m 5) 2)
+    (chk-eq "mask-single-dow" (i64-vec-ref m 6) 1))
+  (let ((m (meta-of "59 23 31 12 6" 0)))
+    (chk-eq "mask-max-min" (i64-vec-ref m 2) 576460752303423488)
+    (chk-eq "mask-max-hr" (i64-vec-ref m 3) 8388608)
+    (chk-eq "mask-max-dom" (i64-vec-ref m 4) 2147483648)
+    (chk-eq "mask-max-mon" (i64-vec-ref m 5) 4096)
+    (chk-eq "mask-max-dow" (i64-vec-ref m 6) 64))
+  (chk-eq "mask-step15" (i64-vec-ref (meta-of "*/15 * * * *" 0) 2) 35185445863425)
+  (chk-eq "mask-range" (i64-vec-ref (meta-of "10-12 * * * *" 0) 2) 7168)
+  (chk-eq "mask-list" (i64-vec-ref (meta-of "1,3 * * * *" 0) 2) 10)
+  (chk-eq "mask-dow7" (i64-vec-ref (meta-of "0 0 * * 7" 0) 6) 1)
+  (chk-eq "mask-dow-range7" (i64-vec-ref (meta-of "0 0 * * 5-7" 0) 6) 97)
+  (chk-eq "mask-dow-step" (i64-vec-ref (meta-of "0 0 * * */1" 0) 6) 127)
+  (chk-eq "mask-names-mon" (i64-vec-ref (meta-of "0 0 1 JAN *" 2) 5) 2)
+  (chk-eq "mask-names-mon-range" (i64-vec-ref (meta-of "0 0 * FEB-APR *" 2) 5) 28)
+  (chk-eq "mask-names-dow" (i64-vec-ref (meta-of "0 0 * * MON-FRI" 2) 6) 62)
+  (chk-eq "mask-names-ci" (i64-vec-ref (meta-of "0 0 * * mon-fri" 2) 6) 62)
+  (chk-eq "name-feb" (i64-vec-ref (meta-of "0 0 * FEB *" 2) 5) 4)
+  (chk-eq "name-mar" (i64-vec-ref (meta-of "0 0 * MAR *" 2) 5) 8)
+  (chk-eq "name-apr" (i64-vec-ref (meta-of "0 0 * APR *" 2) 5) 16)
+  (chk-eq "name-may" (i64-vec-ref (meta-of "0 0 * MAY *" 2) 5) 32)
+  (chk-eq "name-jun" (i64-vec-ref (meta-of "0 0 * JUN *" 2) 5) 64)
+  (chk-eq "name-aug" (i64-vec-ref (meta-of "0 0 * AUG *" 2) 5) 256)
+  (chk-eq "name-sep" (i64-vec-ref (meta-of "0 0 * SEP *" 2) 5) 512)
+  (chk-eq "name-oct" (i64-vec-ref (meta-of "0 0 * OCT *" 2) 5) 1024)
+  (chk-eq "name-dec" (i64-vec-ref (meta-of "0 0 * DEC *" 2) 5) 4096)
+  (chk-eq "name-sun" (i64-vec-ref (meta-of "0 0 * * SUN" 2) 6) 1)
+  (chk-eq "name-tue" (i64-vec-ref (meta-of "0 0 * * TUE" 2) 6) 4)
+  (chk-eq "name-wed" (i64-vec-ref (meta-of "0 0 * * WED" 2) 6) 8)
+  (chk-eq "name-sat" (i64-vec-ref (meta-of "0 0 * * SAT" 2) 6) 64)
+  (chk-eq "flags-names" (i64-vec-ref (meta-of "0 0 * * MON" 2) 7) 6)
+  (chk-eq "flags-star" (i64-vec-ref (meta-of "* * * * *" 0) 7) 4)
+  (chk-eq "flags-range" (i64-vec-ref (meta-of "1-3 * * * *" 0) 7) 12)
+  (chk-eq "flags-step" (i64-vec-ref (meta-of "*/2 * * * *" 0) 7) 20)
+  (chk-eq "flags-list" (i64-vec-ref (meta-of "1,2 * * * *" 0) 7) 36)
+  (chk-eq "a-slash" (i64-vec-ref (meta-of "10/5 * * * *" 0) 2) 37191016277640192)
+  (chk-eq "tab-sep" (cc/cron-validate (mk-bytes (list 48 9 48 9 42 9 42 9 42)) 0 9 0 4096 1024) 0)
+  0)
+
+;; Test every error code with canary-checked slices and exact offsets.
+(def- test-errors () -> i64
+  (chk-eq "e1-short-meta" (cc/cron-meta-rc (cc/cron-validate-into (str->u8 "* * * * *") 0 9 0 4096 1024 (i64-vec-make 11 -9))) -1)
+  (chk-eq "e2-nul" (val-bytes (list 48 0 32 42 32 42 32 42 32 42) 0) -2)
+  (chk-eq "e2-lf" (val-bytes (list 48 10 32 42 32 42 32 42 32 42) 0) -2)
+  (chk-eq "e2-del" (val-bytes (list 48 127 32 42 32 42 32 42 32 42) 0) -2)
+  (chk-eq "e2-hi" (val-bytes (list 48 128 32 42 32 42 32 42 32 42) 0) -2)
+  (chk-eq "e2-off" (i64-vec-ref (cc/cron-validate-into (mk-bytes (list 48 0 32 42 32 42 32 42 32 42)) 0 10 0 4096 1024 (cc/cron-meta-new)) 1) 1)
+  (chk-eq "e3-empty" (val-str "" 0) -3)
+  (chk-eq "e3-missing" (val-str "* * * *" 0) -3)
+  (chk-eq "e3-leading" (val-str " * * * * *" 0) -3)
+  (chk-eq "e3-trailing" (val-str "* * * * * " 0) -3)
+  (chk-eq "e4-six" (val-str "* * * * * *" 0) -4)
+  (chk-eq "e4-off" (i64-vec-ref (meta-of "* * * * * *" 0) 1) 10)
+  (chk-eq "e5-question" (val-str "? * * * *" 0) -5)
+  (chk-eq "e5-L" (val-str "0 0 L * *" 0) -5)
+  (chk-eq "e5-W" (val-str "0 0 15W * *" 0) -5)
+  (chk-eq "e5-hash" (val-str "0 0 * * 5#3" 0) -5)
+  (chk-eq "e5-starjunk" (val-str "*5 * * * *" 0) -5)
+  (chk-eq "e5-needname" (val-str "0 0 * * MON" 0) -5)
+  (chk-eq "e5-badname" (val-str "0 0 * * FOO" 2) -5)
+  (chk-eq "e6-double" (val-str "1,,2 * * * *" 0) -6)
+  (chk-eq "e6-leading" (val-str ",1 * * * *" 0) -6)
+  (chk-eq "e6-trailing" (val-str "1, * * * *" 0) -6)
+  (chk-eq "e7-3digit" (val-str "100 * * * *" 0) -7)
+  (chk-eq "e7-min60" (val-str "60 * * * *" 0) -7)
+  (chk-eq "e7-hour24" (val-str "* 24 * * *" 0) -7)
+  (chk-eq "e7-dom0" (val-str "* * 0 * *" 0) -7)
+  (chk-eq "e7-month13" (val-str "* * * 13 *" 0) -7)
+  (chk-eq "e7-dow8" (val-str "* * * * 8" 0) -7)
+  (chk-eq "e7-off" (i64-vec-ref (meta-of "60 * * * *" 0) 1) 0)
+  (chk-eq "e8-rev" (val-str "5-1 * * * *" 0) -8)
+  (chk-eq "range-eq-ok" (val-str "1-1 * * * *" 0) 0)
+  (chk-eq "range-eq-mask" (i64-vec-ref (meta-of "1-1 * * * *" 0) 2) 2)
+  (chk-eq "e8-names" (val-str "0 0 * * FRI-MON" 2) -8)
+  (chk-eq "e9-zero" (val-str "*/0 * * * *" 0) -9)
+  (chk-eq "e9-big" (val-str "*/61 * * * *" 0) -9)
+  (chk-eq "e9-dow8" (val-str "0 0 * * */8" 0) -9)
+  (chk-eq "e9-a-big" (val-str "50/61 * * * *" 0) -9)
+  (chk-eq "e10-lead" (val-str "01 * * * *" 0) -10)
+  (chk-eq "e10-huge" (val-str "1000 * * * *" 0) -10)
+  (chk-eq "e10-00" (val-str "00 * * * *" 0) -10)
+  (chk-eq "e10-step00" (val-str "*/00 * * * *" 0) -10)
+  (chk-eq "e11-len" (val-budgets "* * * * *" 0 5 1024) -11)
+  (chk-eq "e11-exact" (val-budgets "* * * * *" 0 9 1024) 0)
+  (chk-eq "e11-off" (i64-vec-ref (cc/cron-validate-into (str->u8 "* * * * *") 0 9 0 5 1024 (cc/cron-meta-new)) 1) 5)
+  (chk-eq "e12-items" (val-budgets "1,2,3 * * * * *" 0 4096 3) -12)
+  (chk-eq "e13-nomacro" (val-str "@daily" 0) -13)
+  (chk-eq "e13-unknown" (val-str "@reboot" 1) -13)
+  (chk-eq "e13-trailing" (val-str "@daily * * * * *" 1) -4)
+  (chk-true "macro-daily" (cc/cron-valid? (str->u8 "@daily") 0 6 1 4096 1024))
+  (chk-true "macro-yearly" (cc/cron-valid? (str->u8 "@yearly") 0 7 1 4096 1024))
+  (chk-true "macro-ci" (cc/cron-valid? (str->u8 "@DAILY") 0 6 1 4096 1024))
+  (chk-eq "macro-yearly-min" (i64-vec-ref (meta-of "@yearly" 1) 2) 1)
+  (chk-eq "macro-yearly-dom" (i64-vec-ref (meta-of "@yearly" 1) 4) 2)
+  (chk-eq "macro-yearly-mon" (i64-vec-ref (meta-of "@yearly" 1) 5) 2)
+  (chk-eq "macro-hourly-min" (i64-vec-ref (meta-of "@hourly" 1) 2) 1)
+  (chk-eq "macro-hourly-hr" (i64-vec-ref (meta-of "@hourly" 1) 3) 16777215)
+  (chk-eq "macro-weekly-dow" (i64-vec-ref (meta-of "@weekly" 1) 6) 1)
+  (chk-eq "macro-id-daily" (i64-vec-ref (meta-of "@daily" 1) 10) 5)
+  (chk-eq "macro-flags" (i64-vec-ref (meta-of "@daily" 1) 7) 1)
+  (chk-true "errmsg-nonempty" (> (len (cc/cron-err-msg -7)) 0))
+  (chk-true "errmsg-e1" (equal (cc/cron-err-msg -1) "cron_checked: invalid arguments or bounds"))
+  (chk-true "errmsg-e2" (equal (cc/cron-err-msg -2) "cron_checked: control or non-ASCII byte"))
+  (chk-true "errmsg-e3" (equal (cc/cron-err-msg -3) "cron_checked: missing or empty field"))
+  (chk-true "errmsg-e4" (equal (cc/cron-err-msg -4) "cron_checked: too many fields or trailing garbage"))
+  (chk-true "errmsg-e5" (equal (cc/cron-err-msg -5) "cron_checked: invalid character"))
+  (chk-true "errmsg-e6" (equal (cc/cron-err-msg -6) "cron_checked: empty list item"))
+  (chk-true "errmsg-e7" (equal (cc/cron-err-msg -7) "cron_checked: out-of-range value"))
+  (chk-true "errmsg-e8" (equal (cc/cron-err-msg -8) "cron_checked: reversed range"))
+  (chk-true "errmsg-e9" (equal (cc/cron-err-msg -9) "cron_checked: zero or out-of-range step"))
+  (chk-true "errmsg-e10" (equal (cc/cron-err-msg -10) "cron_checked: leading-zero or huge integer"))
+  (chk-true "errmsg-e11" (equal (cc/cron-err-msg -11) "cron_checked: max-len exceeded"))
+  (chk-true "errmsg-e12" (equal (cc/cron-err-msg -12) "cron_checked: max-list-items exceeded"))
+  (chk-true "errmsg-e13" (equal (cc/cron-err-msg -13) "cron_checked: macro not allowed or unknown macro"))
+  (chk-true "errmsg-e14" (equal (cc/cron-err-msg -14) "cron_checked: canonical emitter error"))
+  (chk-true "errmsg-unk" (equal (cc/cron-err-msg 0) "cron_checked: malformed cron expression"))
+  0)
+
+;; Test nonzero `start`/`wp` canaries for success and every emitter failure.
+(def- test-canaries () -> i64
+  (let* ((b (str->u8 "X* * * * *Y"))
+         (rc (cc/cron-validate b 1 10 0 4096 1024)))
+    (chk-eq "nz-start-ok" rc 0))
+  (let* ((b (str->u8 "X60 * * * *Y"))
+         ((m !i64-vec) (cc/cron-validate-into b 1 11 0 4096 1024 (cc/cron-meta-new))))
+    (chk-eq "nz-start-err" (cc/cron-meta-rc m) -7)
+    (chk-eq "nz-start-off" (i64-vec-ref m 1) 1))
+  (let* (((m !i64-vec) (meta-of "0 0 1 1 *" 0))
+         (w (cc/cron-canonical-wire-size m))
+         ((out !u8-vec) (u8-vec-make 32 165))
+         ((o2 !u8-vec) (cc/cron-emit-canonical-into out 3 m)))
+    (chk-eq "emit-wp3-size" w 9)
+    (chk-true "emit-pre" (all-byte-loop o2 0 3 165))
+    (chk-true "emit-post" (all-byte-loop o2 (+ 3 w) (u8-vec-len o2) 165))
+    (chk-true "emit-body" (equal (u8-slice->str o2 3 w) "0 0 1 1 *")))
+  (let* (((m !i64-vec) (meta-of "0 0 1 1 *" 0))
+         ((out !u8-vec) (u8-vec-make 12 165))
+         ((o2 !u8-vec) (cc/cron-emit-canonical-into out 3 m)))
+    (chk-true "emit-exact-post" (all-byte-loop o2 12 12 165))
+    (chk-true "emit-exact-body" (equal (u8-slice->str o2 3 9) "0 0 1 1 *")))
+  (let* (((m !i64-vec) (meta-of "0 0 1 1 *" 0))
+         ((out !u8-vec) (u8-vec-make 11 165))
+         ((o2 !u8-vec) (cc/cron-emit-canonical-into out 3 m)))
+    (chk-true "emit-short-untouched" (all-byte-loop o2 0 11 165)))
+  (chk-eq "emit-badmeta" (cc/cron-canonical-wire-size (cc/cron-validate-into (str->u8 "60 * * * *") 0 10 0 4096 1024 (cc/cron-meta-new))) -14)
+  (chk-eq "emit-neg-wp" (cc/cron-canonical-wire-size (meta-of "* * * * *" 0)) 9)
+  (let* (((m !i64-vec) (meta-of "* * * * *" 0))
+         ((out !u8-vec) (u8-vec-make 16 165))
+         ((o2 !u8-vec) (cc/cron-emit-canonical-into out -1 m)))
+    (chk-true "emit-neg-untouched" (all-byte-loop o2 0 16 165)))
+  0)
+
+;; Test canonical emitter round-trips and exact-fit behavior.
+(def- test-emitters () -> i64
+  (chk-true "roundtrip-star" (equal (u8-slice->str (cc/cron-emit-canonical-into (u8-vec-make 16 0) 0 (meta-of "* * * * *" 0)) 0 (cc/cron-canonical-wire-size (meta-of "* * * * *" 0))) "* * * * *"))
+  (chk-eq "wire-single" (cc/cron-canonical-wire-size (meta-of "0 0 1 1 *" 0)) 9)
+  (chk-eq "wire-list" (cc/cron-canonical-wire-size (meta-of "1,2 * * * *" 0)) 11)
+  (chk-true "canon-list" (equal (u8-slice->str (cc/cron-emit-canonical-into (u8-vec-make 32 0) 0 (meta-of "1,2 * * * *" 0)) 0 11) "1,2 * * * *"))
+  (chk-true "canon-range" (equal (u8-slice->str (cc/cron-emit-canonical-into (u8-vec-make 32 0) 0 (meta-of "10-12 * * * *" 0)) 0 16) "10,11,12 * * * *"))
+  (chk-true "canon-max" (equal (u8-slice->str (cc/cron-emit-canonical-into (u8-vec-make 32 0) 0 (meta-of "59 23 31 12 6" 0)) 0 13) "59 23 31 12 6"))
+  (chk-true "canon-normalizes" (equal (u8-slice->str (cc/cron-emit-canonical-into (u8-vec-make 64 0) 0 (meta-of "0 0 * * 7" 0)) 0 9) "0 0 * * 0"))
+  (let* (((m !i64-vec) (meta-of "@hourly" 1))
+         (w (cc/cron-canonical-wire-size m))
+         ((out !u8-vec) (u8-vec-make 32 0))
+         ((o2 !u8-vec) (cc/cron-emit-canonical-into out 0 m)))
+    (chk-true "macro-canon" (equal (u8-slice->str o2 0 w) "0 * * * *")))
+  (let* ((src (str->u8 "30 14 15 6 2"))
+         ((m !i64-vec) (cc/cron-validate-into src 0 (u8-vec-len src) 0 4096 1024 (cc/cron-meta-new)))
+         (w (cc/cron-canonical-wire-size m))
+         ((out !u8-vec) (u8-vec-make w 165))
+         ((o2 !u8-vec) (cc/cron-emit-canonical-into out 0 m))
+         ((m2 !i64-vec) (cc/cron-validate-into o2 0 w 0 4096 1024 (cc/cron-meta-new))))
+    (chk-eq "rt-rc" (cc/cron-meta-rc m2) 0)
+    (chk-eq "rt-minute" (i64-vec-ref m2 2) (i64-vec-ref m 2))
+    (chk-eq "rt-dow" (i64-vec-ref m2 6) (i64-vec-ref m 6)))
+  0)
+
+;; Spin zero-alloc reuse loop over `validate-into` with a shared meta buffer.
+(def- spin-zero-alloc ((i i64) (n i64) (b &u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (>= i n)
+    meta
+    (spin-zero-alloc (+ i 1) n b (cc/cron-validate-into b 0 (u8-vec-len b) 2 4096 1024 meta))))
+
+;; Test steady-state zero-alloc reuse and differential parity with lib/cron.aln.
+(def- test-zero-alloc-parity () -> i64
+  (let* ((b (str->u8 "*/15 9-17 * JAN-MAR MON-FRI"))
+         ((meta !i64-vec) (cc/cron-meta-new))
+         ((m !i64-vec) (spin-zero-alloc 0 500 b meta)))
+    (chk-eq "zero-alloc-rc" (cc/cron-meta-rc m) 0)
+    (chk-true "zero-alloc-minute" (= (i64-vec-ref m 2) 35185445863425)))
+  (chk-true "parity-star" (eq (cc/cron-valid? (str->u8 "* * * * *") 0 9 0 4096 1024) (res/ok-p (cron/cron-parse "* * * * *"))))
+  (chk-true "parity-bad" (eq (cc/cron-valid? (str->u8 "60 * * * *") 0 10 0 4096 1024) (res/ok-p (cron/cron-parse "60 * * * *"))))
+  (chk-true "parity-steps" (eq (cc/cron-valid? (str->u8 "*/15 9-17 * * MON-FRI") 0 21 2 4096 1024) (res/ok-p (cron/cron-parse "*/15 9-17 * * MON-FRI"))))
+  (chk-true "parity-invalid-range" (eq (cc/cron-valid? (str->u8 "5-1 * * * *") 0 11 0 4096 1024) (res/ok-p (cron/cron-parse "5-1 * * * *"))))
+  (chk-true "diverge-leadzero" (and (not (cc/cron-valid? (str->u8 "01 * * * *") 0 9 0 4096 1024)) (res/ok-p (cron/cron-parse "01 * * * *"))))
+  (chk-true "parity-dow7" (eq (cc/cron-valid? (str->u8 "0 0 * * 7") 0 9 0 4096 1024) (res/ok-p (cron/cron-parse "0 0 * * 7"))))
+  (chk-true "parity-macro" (eq (cc/cron-valid? (str->u8 "@daily") 0 6 1 4096 1024) (res/ok-p (cron/cron-parse "@daily"))))
+  ;; Quartz `?` is accepted by lib/cron.aln but refused here (strict POSIX) by design.
+  (chk-true "diverge-question" (and (not (cc/cron-valid? (str->u8 "0 0 ? * 1") 0 9 0 4096 1024)) (res/ok-p (cron/cron-parse "0 0 ? * 1"))))
+  (chk-true "err-msg-1" (> (len (cc/cron-err-msg -1)) 0))
+  (chk-true "err-msg-14" (> (len (cc/cron-err-msg -14)) 0))
+  0)
+
+;; True iff bit `v` of `mask` is set.
+(def- bit-p ((mask i64) (v i64)) -> bool
+  (not (= (fxand (fxshr mask v) 1) 0)))
+
+;; True iff `meta` predicts a fire at civil date (missing weekday computed from epoch).
+(def- cc-matches? ((m &i64-vec) (mo i64) (d i64) (h i64) (mi i64) (wd i64)) -> bool
+  (let ((stars (i64-vec-ref m 11)))
+    (and (bit-p (i64-vec-ref m 2) mi)
+         (bit-p (i64-vec-ref m 3) h)
+         (bit-p (i64-vec-ref m 5) mo)
+         (if (or (not (= (fxand stars 64) 0)) (not (= (fxand stars 128) 0)))
+           (and (bit-p (i64-vec-ref m 4) d) (bit-p (i64-vec-ref m 6) wd))
+           (or (bit-p (i64-vec-ref m 4) d) (bit-p (i64-vec-ref m 6) wd))))))
+
+;; Compare `meta` firing to lib/cron firing at every midnight of a 31-day month.
+(def- full-parity-days ((expr str) (flags i64) (mo i64) (y i64) (d0 i64) (d1 i64)) -> i64
+  (let* ((m (meta-of expr flags))
+         (e (res/ok-val (cron/cron-parse expr))))
+    (if (= d0 0)
+      0
+      (let* ((ts (res/ok-val (cron/cron-civil-to-unix y mo d0 0 0 0)))
+             (z (fx/ ts 86400))
+             (wd (fxmod (fx+ z 4) 7))
+             (want (cc-matches? m mo d0 0 0 wd))
+             (got (res/ok-val (cron/cron-matches? e ts))))
+        (progn
+          (chk-true (cat "full-parity " expr " " (str mo) "/" (str d0)) (equal want got))
+          (full-parity-days expr flags mo y (- d0 1) d1))))))
+
+;; Test FULL mask firing parity for named months and weekdays against lib/cron.
+(def- test-full-parity () -> i64
+  (progn
+    (chk-eq "masks-monthly" (i64-vec-ref (meta-of "@monthly" 1) 4) 2)
+    (chk-eq "masks-monthly-mon" (i64-vec-ref (meta-of "@monthly" 1) 5) 8190)
+    (chk-eq "masks-monthly-dow" (i64-vec-ref (meta-of "@monthly" 1) 6) 127)
+    (chk-eq "masks-annual" (i64-vec-ref (meta-of "@annually" 1) 4) 2)
+    (chk-eq "masks-annual-mon" (i64-vec-ref (meta-of "@annually" 1) 5) 2)
+    (chk-eq "masks-annual-dow" (i64-vec-ref (meta-of "@annually" 1) 6) 127)
+    (chk-eq "masks-yearly-dow" (i64-vec-ref (meta-of "@yearly" 1) 6) 127)
+    (chk-eq "masks-midnight" (i64-vec-ref (meta-of "@midnight" 1) 2) 1)
+    (chk-eq "masks-daily-dow" (i64-vec-ref (meta-of "@daily" 1) 6) 127)
+    (chk-eq "star-midnight" (i64-vec-ref (meta-of "@midnight" 1) 11) 192)
+    (chk-eq "star-annual" (i64-vec-ref (meta-of "@annually" 1) 11) 128)
+    (chk-eq "star-monthly" (i64-vec-ref (meta-of "@monthly" 1) 11) 128)
+    (chk-eq "masks-jul" (i64-vec-ref (meta-of "0 0 * JUL *" 2) 5) 128)
+    (chk-eq "masks-nov" (i64-vec-ref (meta-of "0 0 * NOV *" 2) 5) 2048)
+    (chk-eq "masks-thu" (i64-vec-ref (meta-of "0 0 * * THU" 2) 6) 16)
+    (full-parity-days "0 0 * JUL *" 2 7 2024 31 31)
+    (full-parity-days "0 0 * NOV *" 2 11 2024 30 30)
+    (full-parity-days "0 0 * * THU" 2 3 2024 31 31)
+    (full-parity-days "@monthly" 1 3 2024 31 31)
+    (full-parity-days "@annually" 1 1 2024 31 31)
+    (full-parity-days "@midnight" 1 3 2024 31 31)
+    0))
+
+;; Test dom/dow star-bit preservation and canonical round-trip semantics.
+(def- test-star-bits () -> i64
+  (progn
+    (chk-eq "star-both" (i64-vec-ref (meta-of "* * * * *" 0) 11) 192)
+    (chk-eq "star-none" (i64-vec-ref (meta-of "0 0 1 * 1" 0) 11) 0)
+    (chk-eq "star-dom-step" (i64-vec-ref (meta-of "0 0 */2 * 1" 0) 11) 64)
+    (chk-eq "star-dom-range" (i64-vec-ref (meta-of "0 0 1-31 * 1" 0) 11) 0)
+    (chk-eq "star-dow-range" (i64-vec-ref (meta-of "0 0 1 * 1-7" 0) 11) 0)
+    (chk-eq "star-dow-star" (i64-vec-ref (meta-of "0 0 1 * *" 0) 11) 128)
+    (chk-eq "star-hourly" (i64-vec-ref (meta-of "@hourly" 1) 11) 192)
+    (chk-eq "star-weekly" (i64-vec-ref (meta-of "@weekly" 1) 11) 64)
+    (chk-eq "star-yearly" (i64-vec-ref (meta-of "@yearly" 1) 11) 128)
+    (let* ((m (meta-of "0 0 1-31 * 1" 0))
+           (w (cc/cron-canonical-wire-size m))
+           ((o !u8-vec) (cc/cron-emit-canonical-into (u8-vec-make 32 0) 0 m)))
+      (chk-true "canon-1-31" (equal (u8-slice->str o 0 w) "0 0 1-31 * 1")))
+    (let* ((m (meta-of "0 0 1 * 1-7" 0))
+           (w (cc/cron-canonical-wire-size m))
+           ((o !u8-vec) (cc/cron-emit-canonical-into (u8-vec-make 32 0) 0 m))
+           ((m2 !i64-vec) (cc/cron-validate-into o 0 w 0 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "rt-1-7-rc" (cc/cron-meta-rc m2) 0)
+      (chk-eq "rt-1-7-dow" (i64-vec-ref m2 6) 127)
+      (chk-eq "rt-1-7-star" (i64-vec-ref m2 11) 0))
+    (let* ((m (meta-of "0 0 */2 * 1" 0))
+           (w (cc/cron-canonical-wire-size m))
+           ((o !u8-vec) (cc/cron-emit-canonical-into (u8-vec-make 64 0) 0 m))
+           ((m2 !i64-vec) (cc/cron-validate-into o 0 w 0 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "rt-step-rc" (cc/cron-meta-rc m2) 0)
+      (chk-eq "rt-step-dom" (i64-vec-ref m2 4) (i64-vec-ref m 4))
+      (chk-eq "rt-step-star" (i64-vec-ref m2 11) 64))
+    (full-parity-days "0 0 1-31 * 1" 0 3 2024 31 31)
+    (full-parity-days "0 0 */2 * 1" 0 3 2024 31 31)
+    (let* (((m !i64-vec) (meta-of "0 0 15 * *" 0))
+           ((m2 !i64-vec) (i64-vec-set m 2 0)))
+      (chk-eq "bad-zero-minute" (cc/cron-canonical-wire-size m2) -14))
+    (let* ((m (meta-of "0 0 */2,4 * *" 0))
+           (w (cc/cron-canonical-wire-size m))
+           ((o !u8-vec) (cc/cron-emit-canonical-into (u8-vec-make 96 0) 0 m))
+           ((m2 !i64-vec) (cc/cron-validate-into o 0 w 0 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "rt-fallback-rc" (cc/cron-meta-rc m2) 0)
+      (chk-eq "rt-fallback-dom" (i64-vec-ref m2 4) (i64-vec-ref m 4))
+      (chk-eq "rt-fallback-star" (i64-vec-ref m2 11) 192)
+      (chk-true "rt-fallback-string" (equal (u8-slice->str o 0 w) "0 0 */31,3,4,5,7,9,11,13,15,17,19,21,23,25,27,29,31 * *")))
+    0))
+
+;; Test exact left-to-right first error for control bytes and trailing whitespace.
+(def- test-left-to-right () -> i64
+  (progn
+    (let ((m (cc/cron-validate-into (mk-bytes (list 42 32 42 32 42 32 42 32 42 10)) 0 10 0 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "ltr-lf" (cc/cron-meta-rc m) -2)
+      (chk-eq "ltr-lf-off" (i64-vec-ref m 1) 9))
+    (let ((m (cc/cron-validate-into (mk-bytes (list 42 32 42 32 42 32 42 32 42 0)) 0 10 0 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "ltr-nul" (cc/cron-meta-rc m) -2)
+      (chk-eq "ltr-nul-off" (i64-vec-ref m 1) 9))
+    (let ((m (cc/cron-validate-into (mk-bytes (list 42 32 42 32 42 32 42 32 42 128)) 0 10 0 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "ltr-hi" (cc/cron-meta-rc m) -2)
+      (chk-eq "ltr-hi-off" (i64-vec-ref m 1) 9))
+    (let ((m (meta-of "? * * * * " 0)))
+      (chk-eq "ltr-q-first" (cc/cron-meta-rc m) -5)
+      (chk-eq "ltr-q-off" (i64-vec-ref m 1) 0))
+    (chk-eq "ltr-trailing-space" (val-str "* * * * * " 0) -3)
+    (let ((m (cc/cron-validate-into (mk-bytes (list 42 32 42 32 42 32 42 32 42 32 0)) 0 11 0 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "ltr-trail-nul" (cc/cron-meta-rc m) -2)
+      (chk-eq "ltr-trail-nul-off" (i64-vec-ref m 1) 10))
+    (let ((m (meta-of "0 0 1 M? *" 2)))
+      (chk-eq "ltr-mq" (cc/cron-meta-rc m) -5)
+      (chk-eq "ltr-mq-off" (i64-vec-ref m 1) 6))
+    (let ((m (cc/cron-validate-into (mk-bytes (list 48 32 48 32 49 32 77 63 10 32 42)) 0 11 2 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "ltr-mq-lf" (cc/cron-meta-rc m) -5)
+      (chk-eq "ltr-mq-lf-off" (i64-vec-ref m 1) 6))
+    (let ((m (cc/cron-validate-into (mk-bytes (list 42 32 42 32 42 32 42 32 42 32 10)) 0 11 0 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "ltr-trail-lf" (cc/cron-meta-rc m) -2)
+      (chk-eq "ltr-trail-lf-off" (i64-vec-ref m 1) 10))
+    0))
+
+;; Test macro list-item counting and off-by-one budgets.
+(def- test-budgets () -> i64
+  (progn
+    (chk-eq "macro-zero-items" (val-budgets "@daily" 1 4096 0) -12)
+    (chk-eq "macro-one-item" (val-budgets "@daily" 1 4096 1) 0)
+    (chk-eq "items-exact" (val-budgets "1,2 * * * *" 0 4096 6) 0)
+    (chk-eq "items-over-by-one" (val-budgets "1,2 * * * *" 0 4096 5) -12)
+    (chk-eq "e7-day32" (val-str "* * 32 * *" 0) -7)
+    (chk-eq "e7-month0" (val-str "* * * 0 *" 0) -7)
+    (chk-eq "e7-dow7slash" (val-str "0 0 * * 7/2" 0) -7)
+    (chk-eq "e9-range-step" (val-str "1-30/0 * * * *" 0) -9)
+    (chk-eq "e5-junk-step" (val-str "*/2x * * * *" 0) -5)
+    0))
+
+;; Validate a slice at nonzero start with sentinel bytes on both sides.
+(def- slice-check ((name str) (expr str) (seclen i64) (flags i64) (want i64)) -> i64
+  (let ((middle (str->u8 (cat "XX" expr "XX"))))
+    (chk-eq name (cc/cron-validate middle 2 (+ 2 seclen) flags 4096 1024) want)))
+
+;; Test every error code at nonzero start with sentinel bytes outside the slice.
+(def- test-error-slices () -> i64
+  (progn
+    (slice-check "slice-e2" "* * * * *" 9 0 0)
+    (chk-eq "slice-e7-off" (i64-vec-ref (cc/cron-validate-into (str->u8 "XX60 * * * *XX") 2 12 0 4096 1024 (cc/cron-meta-new)) 1) 2)
+    (chk-eq "slice-e5-off" (i64-vec-ref (cc/cron-validate-into (str->u8 "XX? * * * *XX") 2 11 0 4096 1024 (cc/cron-meta-new)) 1) 2)
+    (chk-eq "no-read-past-name" (val-str "0 0 1 JAN *" 2) 0)
+    (chk-true "no-read-past-digit" (cc/cron-valid? (str->u8 "XX0 0 * * 0XX") 2 11 0 4096 1024))
+    0))
+
+;; Test writer refuses bad masks even with a large destination buffer.
+(def- test-writer-bad () -> i64
+  (let* (((m !i64-vec) (cc/cron-meta-new))
+         ((o !u8-vec) (u8-vec-make 256 165))
+         ((o2 !u8-vec) (cc/cron-emit-canonical-into o 0 m)))
+    (progn
+      (chk-eq "bad-wire" (cc/cron-canonical-wire-size m) -14)
+      (chk-true "bad-untouched" (all-byte-loop o2 0 256 165))))
+  (let* ((m (meta-of "0 0 1 1 *" 0)))
+    (progn
+      (chk-eq "bad-slot7" (cc/cron-canonical-wire-size m) 9)
+      0)))
+
+;; Test slots read by `cron-meta-rc`, `cron-canonical-wire-size` and `cron-emit-canonical-into`.
+(def- wide-slot ((k i64)) -> i64
+  (case k (0 0) (1 2) (2 3) (3 4) (4 5) (5 6) (else 11)))
+
+;; Four-element table of out-of-fixnum boundary values (`INT64_MAX`, `INT64_MIN`, `2^60`, `-2^60 - 1`).
+;; Inline literals stay raw inside `i64-vec-set`; a function returning them would narrow and raise.
+(def- wide-no () -> !i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 9223372036854775807) 1 -9223372036854775808) 2 1152921504606846976) 3 -1152921504606846977))
+
+;; Steady-state zero-alloc GC probe reusing one meta buffer and one destination
+;; buffer across `n` rounds, calling validate-into, canonical-wire-size and
+;; emit-canonical-into each round. Every round also plants one out-of-fixnum value
+;; in one meta slot and requires wire size `-14` with dst untouched. Steady-state
+;; allocation growth is 0 B per round (setup allocations are one-time).
+(def- probe-loop ((i i64) (n i64) (b &u8-vec) (meta !i64-vec) (out !u8-vec) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (let* (((m1 !i64-vec) (cc/cron-validate-into b 0 (u8-vec-len b) 2 4096 1024 meta))
+           (wsz (cc/cron-canonical-wire-size m1))
+           ((o1 !u8-vec) (cc/cron-emit-canonical-into out 0 m1))
+           ((mw !i64-vec) (i64-vec-set m1 (wide-slot (mod i 7))
+                     (case (mod i 4) (0 9223372036854775807) (1 -9223372036854775808) (2 1152921504606846976) (else -1152921504606846977))))
+           (ww (cc/cron-canonical-wire-size mw))
+           ((o2 !u8-vec) (cc/cron-emit-canonical-into o1 0 mw)))
+      (progn
+        (chk-eq "gc-wide" ww -14)
+        (probe-loop (+ i 1) n b mw o2 (+ acc (if (< wsz 0) 0 1)))))))
+
+;; Zero-alloc reuse probe entrypoint (0 B steady-state per round).
+(def gc-probe ((n i64)) -> i64
+  (probe-loop 0 n (str->u8 "*/15 9-17 * JAN-MAR MON-FRI") (cc/cron-meta-new) (u8-vec-make 128 0) 0))
+
+;; Assert one macro fully: all five masks, star bits, flags, items, fields, and id.
+(def- chk-macro ((name str) (expr str) (mn i64) (hr i64) (dm i64) (mo i64) (dw i64)
+                (stars i64) (mid i64)) -> i64
+  (let ((m (meta-of expr 1)))
+    (progn
+      (chk-eq (cat name "-min") (i64-vec-ref m 2) mn)
+      (chk-eq (cat name "-hr") (i64-vec-ref m 3) hr)
+      (chk-eq (cat name "-dom") (i64-vec-ref m 4) dm)
+      (chk-eq (cat name "-mon") (i64-vec-ref m 5) mo)
+      (chk-eq (cat name "-dow") (i64-vec-ref m 6) dw)
+      (chk-eq (cat name "-stars") (i64-vec-ref m 11) stars)
+      (chk-eq (cat name "-flags") (i64-vec-ref m 7) 1)
+      (chk-eq (cat name "-items") (i64-vec-ref m 8) 1)
+      (chk-eq (cat name "-fields") (i64-vec-ref m 9) 5)
+      (chk-eq (cat name "-id") (i64-vec-ref m 10) mid)
+      0)))
+
+;; Test every macro fully (all five masks plus slot 11).
+(def- test-macros-full () -> i64
+  (progn
+    (chk-macro "my-yearly" "@yearly" 1 1 2 2 127 128 1)
+    (chk-macro "my-annually" "@annually" 1 1 2 2 127 128 2)
+    (chk-macro "my-monthly" "@monthly" 1 1 2 8190 127 128 3)
+    (chk-macro "my-weekly" "@weekly" 1 1 4294967294 8190 1 64 4)
+    (chk-macro "my-daily" "@daily" 1 1 4294967294 8190 127 192 5)
+    (chk-macro "my-midnight" "@midnight" 1 1 4294967294 8190 127 192 6)
+    (chk-macro "my-hourly" "@hourly" 1 16777215 4294967294 8190 127 192 7)
+    (chk-true "my-ci-mixed" (cc/cron-valid? (str->u8 "@Daily") 0 6 1 4096 1024))
+    (chk-eq "my-ci-yearly" (i64-vec-ref (meta-of "@YEARLY" 1) 10) 1)
+    0))
+
+;; Test accepted `a-b/n` and `*/n` in each of the five fields with exact step masks.
+(def- test-steps-all-fields () -> i64
+  (progn
+    (chk-eq "st-min-x" (i64-vec-ref (meta-of "*/15 * * * *" 0) 2) 35185445863425)
+    (chk-eq "st-min-r" (i64-vec-ref (meta-of "1-9/2 * * * *" 0) 2) 682)
+    (chk-eq "st-min-a" (i64-vec-ref (meta-of "10/5 * * * *" 0) 2) 37191016277640192)
+    (chk-eq "st-hr-x" (i64-vec-ref (meta-of "* */6 * * *" 0) 3) 266305)
+    (chk-eq "st-hr-r" (i64-vec-ref (meta-of "* 2-10/2 * * *" 0) 3) 1364)
+    (chk-eq "st-dom-x" (i64-vec-ref (meta-of "* * */2 * *" 0) 4) 2863311530)
+    (chk-eq "st-dom-r" (i64-vec-ref (meta-of "* * 1-9/2 * *" 0) 4) 682)
+    (chk-eq "st-mon-x" (i64-vec-ref (meta-of "* * * */3 *" 0) 5) 1170)
+    (chk-eq "st-mon-r" (i64-vec-ref (meta-of "* * * 2-10/3 *" 0) 5) 292)
+    (chk-eq "st-dow-x" (i64-vec-ref (meta-of "* * * * */2" 0) 6) 85)
+    (chk-eq "st-dow-r" (i64-vec-ref (meta-of "* * * * 1-5/2" 0) 6) 42)
+    0))
+
+;; Test slice continuation bytes right behind `end` are never read.
+(def- test-slice-continuation () -> i64
+  (progn
+    (let* (((m !i64-vec) (cc/cron-validate-into (mk-bytes (list 48 32 48 32 42 32 42 32 48 53)) 0 9 0 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "sl-digit-rc" (cc/cron-meta-rc m) 0)
+      (chk-eq "sl-digit-dow" (i64-vec-ref m 6) 1))
+    (let* (((m !i64-vec) (cc/cron-validate-into (str->u8 "0 0 * * MON") 0 10 2 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "sl-name-rc" (cc/cron-meta-rc m) -5)
+      (chk-eq "sl-name-off" (i64-vec-ref m 1) 8))
+    (let* ((buf (str->u8 "XX0 0 * * 05XX"))
+           ((m !i64-vec) (cc/cron-validate-into buf 2 11 0 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "sl-nz-digit-rc" (cc/cron-meta-rc m) 0)
+      (chk-eq "sl-nz-digit-dow" (i64-vec-ref m 6) 1))
+    (let* ((buf (str->u8 "XX0 0 * * MONXX"))
+           ((m !i64-vec) (cc/cron-validate-into buf 2 12 2 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "sl-nz-name-rc" (cc/cron-meta-rc m) -5)
+      (chk-eq "sl-nz-name-off" (i64-vec-ref m 1) 10))
+    (let ((m (cc/cron-validate-into (mk-bytes (list 48 32 48 32 42 32 42 32 77)) 0 9 2 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "l2-short-m" (cc/cron-meta-rc m) -5)
+      (chk-eq "l2-short-m-off" (i64-vec-ref m 1) 8))
+    (let ((m (cc/cron-validate-into (mk-bytes (list 48 32 48 32 42 32 42 32 77 10)) 0 10 2 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "l2-m-lf-field" (cc/cron-meta-rc m) -2)
+      (chk-eq "l2-m-lf-field-off" (i64-vec-ref m 1) 9))
+    (let ((m (cc/cron-validate-into (mk-bytes (list 48 32 48 32 42 32 42 32 77 79 10)) 0 11 2 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "l2-mo-lf" (cc/cron-meta-rc m) -2)
+      (chk-eq "l2-mo-lf-off" (i64-vec-ref m 1) 10))
+    0))
+
+;; Test star bit for `*/2` in dow and flag isolation between macros and names.
+(def- test-flags-isolation () -> i64
+  (progn
+    (chk-eq "iso-dow-star" (i64-vec-ref (meta-of "0 0 1 * */2" 0) 11) 128)
+    (chk-eq "iso-dom-star" (i64-vec-ref (meta-of "0 0 */2 * 1" 0) 11) 64)
+    (chk-eq "iso-flag1-no-names" (val-str "0 0 * * MON" 1) -5)
+    (chk-eq "iso-flag1-no-names-mon" (val-str "0 0 1 JAN *" 1) -5)
+    (chk-eq "iso-flag2-no-macro" (val-str "@daily" 2) -13)
+    (chk-eq "iso-flag2-no-macro-yearly" (val-str "@yearly" 2) -13)
+    (chk-eq "iso-flag0-no-macro" (val-str "@daily" 0) -13)
+    (chk-eq "iso-flag3-both-macro" (val-str "@daily" 3) 0)
+    (chk-eq "iso-flag3-both-names" (val-str "0 0 * * MON" 3) 0)
+    0))
+
+;; Assert rc, absolute offset, and every meta slot [2..11] after an error.
+(def- chk-err-full ((name str) (m &i64-vec) (rc i64) (off i64)) -> i64
+  (progn
+    (chk-eq name (cc/cron-meta-rc m) rc)
+    (chk-eq (cat name "-off") (i64-vec-ref m 1) off)
+    (chk-eq (cat name "-s2") (i64-vec-ref m 2) -1)
+    (chk-eq (cat name "-s3") (i64-vec-ref m 3) -1)
+    (chk-eq (cat name "-s4") (i64-vec-ref m 4) -1)
+    (chk-eq (cat name "-s5") (i64-vec-ref m 5) -1)
+    (chk-eq (cat name "-s6") (i64-vec-ref m 6) -1)
+    (chk-eq (cat name "-s7") (i64-vec-ref m 7) -1)
+    (chk-eq (cat name "-s8") (i64-vec-ref m 8) -1)
+    (chk-eq (cat name "-s9") (i64-vec-ref m 9) -1)
+    (chk-eq (cat name "-s10") (i64-vec-ref m 10) -1)
+    (chk-eq (cat name "-s11") (i64-vec-ref m 11) -1)
+    0))
+
+;; Test absolute offsets at start > 0 for every error code -1..-13.
+(def- test-error-offsets-nz () -> i64
+  (progn
+    (chk-err-full "off-m1" (cc/cron-validate-into (str->u8 "XX* * * * *XX") 2 11 4 4096 1024 (cc/cron-meta-new)) -1 2)
+    (chk-err-full "off-m2" (cc/cron-validate-into (mk-bytes (list 88 88 48 10 32 42 32 42 32 42 32 42 88 88)) 2 12 0 4096 1024 (cc/cron-meta-new)) -2 3)
+    (chk-err-full "off-m3" (cc/cron-validate-into (str->u8 "XX* * * *XX") 2 9 0 4096 1024 (cc/cron-meta-new)) -3 9)
+    (chk-err-full "off-m4" (cc/cron-validate-into (str->u8 "XX* * * * * *XX") 2 13 0 4096 1024 (cc/cron-meta-new)) -4 12)
+    (chk-err-full "off-m5" (cc/cron-validate-into (str->u8 "XX? * * * *XX") 2 11 0 4096 1024 (cc/cron-meta-new)) -5 2)
+    (chk-err-full "off-m6" (cc/cron-validate-into (str->u8 "XX1,,2 * * * *XX") 2 14 0 4096 1024 (cc/cron-meta-new)) -6 4)
+    (chk-err-full "off-m7" (cc/cron-validate-into (str->u8 "XX60 * * * *XX") 2 12 0 4096 1024 (cc/cron-meta-new)) -7 2)
+    (chk-err-full "off-m8" (cc/cron-validate-into (str->u8 "XX5-1 * * * *XX") 2 13 0 4096 1024 (cc/cron-meta-new)) -8 2)
+    (chk-err-full "off-m9" (cc/cron-validate-into (str->u8 "XX*/0 * * * *XX") 2 13 0 4096 1024 (cc/cron-meta-new)) -9 4)
+    (chk-err-full "off-m10" (cc/cron-validate-into (str->u8 "XX01 * * * *XX") 2 12 0 4096 1024 (cc/cron-meta-new)) -10 2)
+    (chk-err-full "off-m11" (cc/cron-validate-into (str->u8 "XX* * * * *XX") 2 11 0 5 1024 (cc/cron-meta-new)) -11 7)
+    (chk-err-full "off-m12" (cc/cron-validate-into (str->u8 "XX1,2 * * * *XX") 2 13 0 4096 3 (cc/cron-meta-new)) -12 8)
+    (chk-err-full "off-m13" (cc/cron-validate-into (str->u8 "XX@dailyXX") 2 8 0 4096 1024 (cc/cron-meta-new)) -13 2)
+    (chk-err-full "off-m13b" (cc/cron-validate-into (str->u8 "XX@dailyXX") 2 8 1 4096 0 (cc/cron-meta-new)) -12 2)
+    (let ((m (cc/cron-validate-into (mk-bytes (list 64 68 97 105 108 121 32 10)) 0 8 1 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "m1-macro-lf" (cc/cron-meta-rc m) -2)
+      (chk-eq "m1-macro-lf-off" (i64-vec-ref m 1) 7))
+    (let ((m (cc/cron-validate-into (mk-bytes (list 64 68 97 105 108 121 32 0)) 0 8 1 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "m1-macro-nul" (cc/cron-meta-rc m) -2)
+      (chk-eq "m1-macro-nul-off" (i64-vec-ref m 1) 7))
+    (let ((m (cc/cron-validate-into (mk-bytes (list 64 68 97 105 108 121 32 128)) 0 8 1 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "m1-macro-hi" (cc/cron-meta-rc m) -2)
+      (chk-eq "m1-macro-hi-off" (i64-vec-ref m 1) 7))
+    (let ((m (cc/cron-validate-into (mk-bytes (list 42 32 42 32 42 32 42 32 42 32 10)) 0 11 0 4096 1024 (cc/cron-meta-new))))
+      (chk-eq "m1-trail-lf" (cc/cron-meta-rc m) -2)
+      (chk-eq "m1-trail-lf-off" (i64-vec-ref m 1) 10))
+    (chk-eq "m1-range-prec" (val-str "60-? * * * *" 0) -7)
+    (let ((m (meta-of "60-? * * * *" 0)))
+      (chk-eq "m1-range-prec-rc" (cc/cron-meta-rc m) -7)
+      (chk-eq "m1-range-prec-off" (i64-vec-ref m 1) 0))
+    0))
+
+;; Assert forged meta is refused with -14 and dst stays untouched.
+(def- chk-forged ((name str) (m &i64-vec)) -> i64
+  (let* (((out !u8-vec) (u8-vec-make 64 165))
+         ((o2 !u8-vec) (cc/cron-emit-canonical-into out 0 m)))
+    (progn
+      (chk-eq name (cc/cron-canonical-wire-size m) -14)
+      (chk-true (cat name "-untouched") (all-byte-loop o2 0 64 165))
+      0)))
+
+;; Test each forged mask in turn for the writer (incl. M3 star mismatch and slot 11 bit 256).
+(def- test-forged-all () -> i64
+  (let ((base (meta-of "0 0 1 1 *" 0)))
+    (progn
+      (chk-eq "forge-base" (cc/cron-canonical-wire-size base) 9)
+      (chk-forged "forge-min" (i64-vec-set (meta-of "0 0 1 1 *" 0) 2 0))
+      (chk-forged "forge-hr" (i64-vec-set (meta-of "0 0 1 1 *" 0) 3 0))
+      (chk-forged "forge-dom0" (i64-vec-set (meta-of "0 0 1 1 *" 0) 4 0))
+      (chk-forged "forge-mon0" (i64-vec-set (meta-of "0 0 1 1 *" 0) 5 0))
+      (chk-forged "forge-dow0" (i64-vec-set (meta-of "0 0 1 1 *" 0) 6 0))
+      (chk-forged "forge-minx" (i64-vec-set (meta-of "0 0 1 1 *" 0) 2 -1))
+      (chk-forged "forge-hrx" (i64-vec-set (meta-of "0 0 1 1 *" 0) 3 33554431))
+      (chk-forged "forge-domx" (i64-vec-set (meta-of "0 0 1 1 *" 0) 4 8589934590))
+      (chk-forged "forge-monx" (i64-vec-set (meta-of "0 0 1 1 *" 0) 5 16380))
+      (chk-forged "forge-dowx" (i64-vec-set (meta-of "0 0 1 1 *" 0) 6 255))
+      (chk-forged "forge-s11-256" (i64-vec-set (meta-of "0 0 1 1 *" 0) 11 256))
+      (chk-forged "forge-s11-neg" (i64-vec-set (meta-of "0 0 1 1 *" 0) 11 -1))
+      (chk-forged "forge-s11-one" (i64-vec-set (meta-of "0 0 1 1 *" 0) 11 1))
+      (chk-forged "forge-dom-star4" (i64-vec-set (i64-vec-set (meta-of "0 0 1 1 *" 0) 4 16) 11 64))
+      (chk-forged "forge-dom-star15" (i64-vec-set (i64-vec-set (meta-of "0 0 1 1 *" 0) 4 32768) 11 192))
+      (chk-forged "forge-dow-star1" (i64-vec-set (i64-vec-set (meta-of "0 0 1 1 *" 0) 6 2) 11 128))
+      (chk-forged "forge-dow-star6" (i64-vec-set (i64-vec-set (meta-of "0 0 1 1 *" 0) 6 64) 11 192))
+      (chk-forged "forge-rc" (i64-vec-set (meta-of "0 0 1 1 *" 0) 0 -7))
+      0)))
+
+;; Plant each out-of-fixnum value in each slot read by meta-rc/size/emit (`0, 2..6, 11`).
+;; Fail-closed contract: `cron-meta-rc` is `-1` for slot 0 else `0`, wire size is `-14`,
+;; and the destination buffer stays untouched (no narrowing error anywhere).
+(def- wide-bad-loop ((k i64) (n i64) (wv &i64-vec)) -> i64
+  (if (>= k n)
+    0
+    (let* ((slot (wide-slot (mod k 7)))
+           ((m !i64-vec) (i64-vec-set (meta-of "0 0 1 1 *" 0) slot (i64-vec-ref wv (mod k 4))))
+           ((out !u8-vec) (u8-vec-make 32 165))
+           ((o2 !u8-vec) (cc/cron-emit-canonical-into out 0 m))
+           (nm (cat "wide-" (str k))))
+      (progn
+        (chk-eq (cat nm "-rc") (cc/cron-meta-rc m) (if (= slot 0) -1 0))
+        (chk-eq (cat nm "-wire") (cc/cron-canonical-wire-size m) -14)
+        (chk-true (cat nm "-untouched") (all-byte-loop o2 0 32 165))
+        (wide-bad-loop (+ k 1) n wv)))))
+
+;; Every out-of-fixnum planted slot must fail closed without a narrowing error.
+(def- test-wide-slots () -> i64
+  (wide-bad-loop 0 28 (wide-no)))
+
+;; Fixnum-boundary arguments fail closed with `-1`; a boundary `wp` leaves dst untouched.
+;; (Out-of-fixnum values cannot cross an `i64` parameter boundary at all; the raw
+;; slot guards in test-wide-slots cover the values that can arrive via vectors.)
+(def- test-wide-args () -> i64
+  (let* ((b (str->u8 "* * * * *"))
+         (n (u8-vec-len b)))
+    (progn
+      (chk-eq "bound-start-max" (cc/cron-validate b 1152921504606846975 n 0 4096 1024) -1)
+      (chk-eq "bound-start-min" (cc/cron-validate b -1152921504606846976 n 0 4096 1024) -1)
+      (chk-eq "bound-end-max" (cc/cron-validate b 0 1152921504606846975 0 4096 1024) -1)
+      (chk-eq "bound-end-min" (cc/cron-validate b 0 -1152921504606846976 0 4096 1024) -1)
+      (chk-eq "bound-flags-max" (cc/cron-validate b 0 n 1152921504606846975 4096 1024) -1)
+      (chk-eq "bound-flags-min" (cc/cron-validate b 0 n -1152921504606846976 4096 1024) -1)
+      (chk-eq "bound-maxlen" (cc/cron-validate b 0 n 0 1152921504606846975 1024) -1)
+      (chk-eq "bound-maxitems" (cc/cron-validate b 0 n 0 4096 1152921504606846975) -1)
+      (chk-eq "bound-baseline" (cc/cron-validate b 0 n 0 4096 1024) 0)
+      (let* (((m !i64-vec) (meta-of "* * * * *" 0))
+             ((out !u8-vec) (u8-vec-make 16 165))
+             ((o2 !u8-vec) (cc/cron-emit-canonical-into out 1152921504606846975 m)))
+        (chk-true "bound-wp-untouched" (all-byte-loop o2 0 16 165)))
+      (let* (((m !i64-vec) (meta-of "* * * * *" 0))
+             ((out !u8-vec) (u8-vec-make 16 165))
+             ((o2 !u8-vec) (cc/cron-emit-canonical-into out -1152921504606846976 m)))
+        (chk-true "bound-wp-neg-untouched" (all-byte-loop o2 0 16 165)))
+      0)))
+
+;; Targeted exact faults: range ends, steps, names, macros, slot-7 flags, control bytes, borders.
+(def- test-targeted-faults () -> i64
+  (progn
+    (chk-err-full "rng-end-min" (meta-of "1-60 * * * *" 0) -7 2)
+    (chk-err-full "rng-end-hr" (meta-of "* 0-24 * * *" 0) -7 4)
+    (chk-err-full "rng-end-dom" (meta-of "* * 1-32 * *" 0) -7 6)
+    (chk-err-full "rng-end-dom-lo" (meta-of "* * 1-0 * *" 0) -7 6)
+    (chk-err-full "rng-end-mon-lo" (meta-of "* * * 1-0 *" 0) -7 8)
+    (chk-eq "step-hr24-ok" (val-str "* */24 * * *" 0) 0)
+    (chk-err-full "step-mon13" (meta-of "* * * 1/13 *" 0) -9 8)
+    (chk-err-full "step-min1000" (meta-of "*/1000 * * * *" 0) -10 2)
+    (chk-err-full "name-dex" (meta-of "0 0 1 DEX *" 2) -5 6)
+    (chk-err-full "name-frx" (meta-of "0 0 * * FRX" 2) -5 8)
+    (chk-err-full "name-jan-hour" (meta-of "0 JAN * * *" 2) -5 2)
+    (chk-err-full "mac-midnighx" (meta-of "@midnighx" 1) -13 0)
+    (chk-err-full "mac-hoxrly" (meta-of "@hoxrly" 1) -13 0)
+    (chk-err-full "mac-ctrl" (cc/cron-validate-into (mk-bytes (list 64 68 97 1 108 121)) 0 6 1 4096 1024 (cc/cron-meta-new)) -2 3)
+    (chk-eq "flag-list-rs" (i64-vec-ref (meta-of "1-5/2,3 * * * *" 0) 7) 60)
+    (chk-eq "flag-dom-only" (i64-vec-ref (meta-of "* * 1-3 * *" 0) 7) 12)
+    (chk-eq "flag-hr-only" (i64-vec-ref (meta-of "* 1-3 * * *" 0) 7) 12)
+    (chk-eq "flag-a-slash" (i64-vec-ref (meta-of "1/2 1 1 1 1" 0) 7) 16)
+    (chk-eq "flag-range-step" (i64-vec-ref (meta-of "1-3/2 1 1 1 1" 0) 7) 24)
+    (chk-eq "flag-name-end" (i64-vec-ref (meta-of "1 1 1 1 1-MON" 2) 7) 10)
+    (chk-err-full "ctrl-31" (cc/cron-validate-into (mk-bytes (list 48 31 32 42 32 42 32 42 32 42)) 0 10 0 4096 1024 (cc/cron-meta-new)) -2 1)
+    (chk-err-full "ctrl-after-step" (cc/cron-validate-into (mk-bytes (list 42 47 50 1 32 42 32 42 32 42)) 0 10 0 4096 1024 (cc/cron-meta-new)) -2 3)
+    (chk-err-full "ctrl-after-range" (cc/cron-validate-into (mk-bytes (list 49 45 50 1 32 42 32 42 32 42)) 0 10 0 4096 1024 (cc/cron-meta-new)) -2 3)
+    (chk-err-full "junk-star5" (meta-of "*5 * * * *" 0) -5 0)
+    (chk-err-full "junk-starstep" (meta-of "*/2x * * * *" 0) -5 3)
+    (chk-err-full "junk-val-x" (meta-of "5x * * * *" 0) -5 1)
+    (chk-err-full "junk-range-x" (meta-of "1-2x * * * *" 0) -5 3)
+    (chk-err-full "junk-dash-end" (meta-of "1- * * * *" 0) -5 2)
+    (chk-err-full "maxlen-minus1" (cc/cron-validate-into (str->u8 "* * * * *") 0 9 0 8 1024 (cc/cron-meta-new)) -11 8)
+    (chk-err-full "miss-hour" (meta-of "*" 0) -3 1)
+    (chk-err-full "trail-blank" (meta-of "* * * * * " 0) -3 9)
+    (let* ((m (meta-of "0 0 */2 * 1" 0))
+           (w (cc/cron-canonical-wire-size m))
+           ((o !u8-vec) (cc/cron-emit-canonical-into (u8-vec-make 32 0) 0 m)))
+      (progn
+        (chk-eq "canon-starstep-w" w 11)
+        (chk-true "canon-starstep" (equal (u8-slice->str o 0 w) "0 0 */2 * 1"))
+        (chk-eq "canon-starstep-star" (i64-vec-ref m 11) 64)))
+    0))
+
+;; Test R5 LOW pins: range/step/ctrl faults, slot 11/0, 11-slot meta, macro prefix.
+(def- test-lows-r5 () -> i64
+  (progn
+    (chk-err-full "low-dom-0-5" (meta-of "* * 0-5 * *" 0) -7 4)
+    (chk-err-full "low-dom-step32" (meta-of "* * */32 * *" 0) -9 6)
+    (chk-err-full "low-ctrl-step" (cc/cron-validate-into (mk-bytes (list 49 47 50 1)) 0 4 0 4096 1024 (cc/cron-meta-new)) -2 3)
+    (chk-err-full "low-zz-ctrl" (cc/cron-validate-into (mk-bytes (list 64 122 122 1)) 0 4 1 4096 1024 (cc/cron-meta-new)) -13 0)
+    (chk-eq "low-s0-neg14-rc" (cc/cron-meta-rc (i64-vec-set (meta-of "0 0 1 1 *" 0) 0 -14)) -1)
+    (let* (((m !i64-vec) (i64-vec-set (meta-of "0 0 1 1 *" 0) 11 193))
+           ((out !u8-vec) (u8-vec-make 64 165))
+           ((o2 !u8-vec) (cc/cron-emit-canonical-into out 0 m)))
+      (progn
+        (chk-eq "low-s11-193-wire" (cc/cron-canonical-wire-size m) -14)
+        (chk-true "low-s11-193-untouched" (all-byte-loop o2 0 64 165))))
+    (let* (((short !i64-vec) (i64-vec-make 11 -9))
+           ((out !u8-vec) (u8-vec-make 32 165))
+           ((o2 !u8-vec) (cc/cron-emit-canonical-into out 0 short)))
+      (progn
+        (chk-eq "low-11slot-rc" (cc/cron-meta-rc short) -1)
+        (chk-eq "low-11slot-wire" (cc/cron-canonical-wire-size short) -14)
+        (chk-true "low-11slot-untouched" (all-byte-loop o2 0 32 165))))
+    0))
+
+;; Test R5 left-to-right first-fault precedence: names, numbers, budget, macro prefix.
+(def- test-precedence-r5 () -> i64
+  (progn
+    (chk-err-full "prec-jx-lf" (cc/cron-validate-into (mk-bytes (list 48 32 48 32 49 32 74 88 10 32 42)) 0 11 2 4096 1024 (cc/cron-meta-new)) -5 6)
+    (chk-err-full "prec-ja-lf" (cc/cron-validate-into (mk-bytes (list 48 32 48 32 49 32 74 65 10 32 42)) 0 11 2 4096 1024 (cc/cron-meta-new)) -2 8)
+    (chk-err-full "prec-x-lf" (cc/cron-validate-into (mk-bytes (list 48 32 48 32 49 32 88 10 32 42)) 0 10 2 4096 1024 (cc/cron-meta-new)) -5 6)
+    (chk-err-full "prec-60x" (meta-of "60x * * * *" 0) -7 0)
+    (chk-err-full "prec-60-ctrl" (cc/cron-validate-into (mk-bytes (list 54 48 1 32 42 32 42 32 42 32 42)) 0 11 0 4096 1024 (cc/cron-meta-new)) -7 0)
+    (chk-err-full "prec-budget-macro-trail" (cc/cron-validate-into (str->u8 "@daily x") 0 8 1 4096 0 (cc/cron-meta-new)) -12 0)
+    (chk-err-full "prec-zz-ctrl" (cc/cron-validate-into (mk-bytes (list 64 122 122 1)) 0 4 1 4096 1024 (cc/cron-meta-new)) -13 0)
+    0))
+
+;; Copy `src[0..n)` into `dst`.
+(def- suffix-append-loop ((src &u8-vec) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+  (if (>= i n) dst (suffix-append-loop src (+ i 1) n (u8-vec-set dst i (u8-vec-ref src i)))))
+
+;; Fresh vector holding `base` plus trailing byte `b`.
+(def- suffix-append ((base &u8-vec) (b i64)) -> !u8-vec
+  (let* ((n (u8-vec-len base))
+         ((dst !u8-vec) (u8-vec-make (+ n 1) 0))
+         ((cpy !u8-vec) (suffix-append-loop base 0 n dst)))
+    (u8-vec-set cpy n b)))
+
+;; Base bytes for suffix-invariance case `id` (0..14).
+(def- suffix-base ((id i64)) -> !u8-vec
+  (cond
+    ((= id 0) (str->u8 "0 0 1 JX"))
+    ((= id 1) (str->u8 "60"))
+    ((= id 2) (str->u8 "@zz"))
+    ((= id 3) (str->u8 "@daily"))
+    ((= id 4) (str->u8 "*/61"))
+    ((= id 5) (str->u8 "5-1 "))
+    ((= id 6) (mk-bytes (list 49 47 50 1)))
+    ((= id 7) (str->u8 "01"))
+    ((= id 8) (str->u8 "1,,"))
+    ((= id 9) (str->u8 "* * * * * *"))
+    ((= id 10) (str->u8 "@daily x"))
+    ((= id 11) (str->u8 "* * * * *"))
+    ((= id 12) (str->u8 "?"))
+    ((= id 13) (str->u8 "* * * * 7/2"))
+    (t (str->u8 "0 0 * * FRI-MON"))))
+
+;; Flags for suffix-invariance case `id`.
+(def- suffix-flags ((id i64)) -> i64
+  (case id (0 2) (2 1) (3 1) (10 1) (14 2) (else 0)))
+
+;; Max-len budget for suffix-invariance case `id`.
+(def- suffix-ml ((id i64)) -> i64
+  (case id (11 5) (else 4096)))
+
+;; Max-items budget for suffix-invariance case `id`.
+(def- suffix-mi ((id i64)) -> i64
+  (case id (3 0) (else 1024)))
+
+;; Expected rc for suffix-invariance case `id`.
+(def- suffix-want-rc ((id i64)) -> i64
+  (case id (0 -5) (1 -7) (2 -13) (3 -12) (4 -9) (5 -8) (6 -2) (7 -10) (8 -6) (9 -4) (10 -4) (11 -11) (12 -5) (13 -7) (else -8)))
+
+;; Expected offset for suffix-invariance case `id`.
+(def- suffix-want-off ((id i64)) -> i64
+  (case id (0 6) (1 0) (2 0) (3 0) (4 2) (5 0) (6 3) (7 0) (8 2) (9 10) (10 7) (11 5) (12 0) (13 8) (else 8)))
+
+;; Check every suffix byte `b..255` behind `base` keeps `want-rc`/`want-off`.
+(def- suffix-byte-loop ((base &u8-vec) (id i64) (b i64) (flags i64) (ml i64) (mi i64) (want-rc i64) (want-off i64)) -> i64
+  (if (> b 255)
+    0
+    (let* ((ext (suffix-append base b))
+           ((m !i64-vec) (cc/cron-validate-into ext 0 (u8-vec-len ext) flags ml mi (cc/cron-meta-new)))
+           (nm (cat "suffix-" (str id) "-" (str b))))
+      (progn
+        (chk-eq nm (cc/cron-meta-rc m) want-rc)
+        (chk-eq (cat nm "-off") (i64-vec-ref m 1) want-off)
+        (suffix-byte-loop base id (+ b 1) flags ml mi want-rc want-off)))))
+
+;; Check base `id` alone plus all 256 suffix bytes behind it.
+(def- suffix-one-base ((id i64)) -> i64
+  (let* ((base (suffix-base id))
+         (flags (suffix-flags id))
+         (ml (suffix-ml id))
+         (mi (suffix-mi id))
+         (want-rc (suffix-want-rc id))
+         (want-off (suffix-want-off id))
+         ((m0 !i64-vec) (cc/cron-validate-into base 0 (u8-vec-len base) flags ml mi (cc/cron-meta-new)))
+         (nm (cat "suffix-base-" (str id))))
+    (progn
+      (chk-eq nm (cc/cron-meta-rc m0) want-rc)
+      (chk-eq (cat nm "-off") (i64-vec-ref m0 1) want-off)
+      (suffix-byte-loop base id 0 flags ml mi want-rc want-off))))
+
+;; Check every suffix-invariance base `id..n)`.
+(def- suffix-all-loop ((id i64) (n i64)) -> i64
+  (if (>= id n) 0 (progn (suffix-one-base id) (suffix-all-loop (+ id 1) n))))
+
+;; Test that no later byte overrides an earlier finalized fault (15 bases x 256 bytes).
+(def- test-suffix-invariance () -> i64
+  (progn (suffix-all-loop 0 15) 0))
+
+;; Check every short meta length `len..11` fails closed with dst untouched.
+(def- short-meta-loop ((len i64)) -> i64
+  (if (> len 11)
+    0
+    (let* (((short !i64-vec) (i64-vec-make len 0))
+           ((out !u8-vec) (u8-vec-make 16 165))
+           ((o2 !u8-vec) (cc/cron-emit-canonical-into out 0 short))
+           (nm (cat "short-" (str len))))
+      (progn
+        (chk-eq nm (cc/cron-meta-rc short) -1)
+        (chk-eq (cat nm "-wire") (cc/cron-canonical-wire-size short) -14)
+        (chk-true (cat nm "-untouched") (all-byte-loop o2 0 16 165))
+        (short-meta-loop (+ len 1))))))
+
+;; Test 0..11-slot meta vectors all fail closed with dst untouched.
+(def- test-short-metas-r5 () -> i64
+  (short-meta-loop 0))
+
+;; Test R5 mutant kills: top bounds, truncated valid meta, trailing tab.
+(def- test-mutant-kills-r5 () -> i64
+  (progn
+    (chk-eq "kill-min-top" (val-str "59/1 * * * *" 0) 0)
+    (chk-eq "kill-min-top-mask" (i64-vec-ref (meta-of "59/1 * * * *" 0) 2) 576460752303423488)
+    (chk-eq "kill-mon-top" (val-str "* * * 12/1 *" 0) 0)
+    (chk-eq "kill-mon-top-mask" (i64-vec-ref (meta-of "* * * 12/1 *" 0) 5) 4096)
+    (chk-eq "kill-hr-top" (val-str "* 23/1 * * *" 0) 0)
+    (chk-eq "kill-hr-top-mask" (i64-vec-ref (meta-of "* 23/1 * * *" 0) 3) 8388608)
+    (chk-err-full "kill-trail-tab" (cc/cron-validate-into (mk-bytes (list 42 32 42 32 42 32 42 32 42 9)) 0 10 0 4096 1024 (cc/cron-meta-new)) -3 9)
+    (let* (((s !i64-vec) (i64-vec-make 11 0))
+           ((s0 !i64-vec) (i64-vec-set s 0 0))
+           ((s2 !i64-vec) (i64-vec-set s0 2 1))
+           ((s3 !i64-vec) (i64-vec-set s2 3 1))
+           ((s4 !i64-vec) (i64-vec-set s3 4 2))
+           ((s5 !i64-vec) (i64-vec-set s4 5 2))
+           ((s6 !i64-vec) (i64-vec-set s5 6 127))
+           ((out !u8-vec) (u8-vec-make 16 165))
+           ((o2 !u8-vec) (cc/cron-emit-canonical-into out 0 s6)))
+      (progn
+        (chk-eq "kill-trunc-wire" (cc/cron-canonical-wire-size s6) -14)
+        (chk-true "kill-trunc-untouched" (all-byte-loop o2 0 16 165))))
+    0))
+
+;; Test R6 closer: max-len precedence over macro faults plus Low pins.
+(def- test-lows-r6 () -> i64
+  (progn
+    (chk-err-full "r6-zx-maxlen" (cc/cron-validate-into (str->u8 "@zx") 0 3 1 2 1024 (cc/cron-meta-new)) -11 2)
+    (chk-err-full "r6-daily-bang-maxlen" (cc/cron-validate-into (str->u8 "@daily!") 0 7 1 6 0 (cc/cron-meta-new)) -11 6)
+    (chk-err-full "r6-z-unknown" (meta-of "@z" 1) -13 0)
+    (chk-err-full "r6-zx-unknown" (meta-of "@zx" 1) -13 0)
+    (chk-err-full "r6-daily-bang-unknown" (meta-of "@daily!" 1) -13 0)
+    (chk-err-full "r6-dom-0slash" (meta-of "* * 0/2 * *" 0) -7 4)
+    (chk-err-full "r6-hour-step25" (meta-of "* */25 * * *" 0) -9 4)
+    (chk-eq "r6-step60-ok" (val-str "*/60 * * * *" 0) 0)
+    (chk-eq "r6-month-step12-ok" (val-str "* * * */12 *" 0) 0)
+    (chk-eq "r6-dow-step7-ok" (val-str "* * * * */7" 0) 0)
+    (chk-err-full "r6-ctrl-range-step" (cc/cron-validate-into (mk-bytes (list 49 45 53 47 50 1)) 0 6 0 4096 1024 (cc/cron-meta-new)) -2 5)
+    (chk-err-full "r6-trail-missing" (meta-of "* * * * " 0) -3 8)
+    (chk-err-full "r6-neg-start" (cc/cron-validate-into (str->u8 "* * * * *") -1 9 0 4096 1024 (cc/cron-meta-new)) -1 0)
+    (let* ((m (meta-of "0 0 1 * 0-6" 0))
+           (w (cc/cron-canonical-wire-size m))
+           ((o !u8-vec) (cc/cron-emit-canonical-into (u8-vec-make 32 0) 0 m)))
+      (progn
+        (chk-eq "r6-canon-wire" w 11)
+        (chk-true "r6-canon-emit" (equal (u8-slice->str o 0 w) "0 0 1 * 0-6"))))
+    0))
+
+;; Run all cron_checked conformance, canary, emitter, and parity tests.
+(def main () -> str
+  (progn
+    (test-flags-bounds-meta)
+    (test-masks)
+    (test-errors)
+    (test-canaries)
+    (test-emitters)
+    (test-zero-alloc-parity)
+    (test-star-bits)
+    (test-left-to-right)
+    (test-budgets)
+    (test-error-slices)
+    (test-writer-bad)
+    (test-full-parity)
+    (test-macros-full)
+    (test-steps-all-fields)
+    (test-slice-continuation)
+    (test-flags-isolation)
+    (test-error-offsets-nz)
+    (test-forged-all)
+    (test-wide-slots)
+    (test-wide-args)
+    (test-targeted-faults)
+    (test-lows-r5)
+    (test-precedence-r5)
+    (test-suffix-invariance)
+    (test-short-metas-r5)
+    (test-mutant-kills-r5)
+    (test-lows-r6)
+    (chk-eq "gc-probe-1000" (gc-probe 1000) 1000)
+    "CRON_CHECKED_OK ALL_TESTS_PASSED"))
