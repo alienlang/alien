@@ -787,10 +787,88 @@
                        (cons (bytes-byte 127) "mime: invalid byte in Quoted-Printable text")))
     "MIME_HEAP_CAP_OK" "FAIL"))
 
+;; Independent delimiter suffix check for the fully assembled emitted header line.
+(def- delimiter-suffix? ((s str) (i i64)) -> bool
+  (or (fx= i (len s))
+      (let ((b (byte s i)))
+        (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)
+            (and (fx= b 45) (fx< (fx+ i 1) (len s)) (fx= (byte s (fx+ i 1)) 45))))))
+
+;; Compare each virtual-prefix decision with a complete, independently assembled header line.
+(def- collision-cases? ((bs (list str)) (name str) (canon str) (v str)) -> bool
+  (if (null bs) t
+    (let* ((b (car bs)) (dash (cat "--" b)) (line (cat canon ": " v))
+           (collision (and (string-eq-at line 0 dash) (delimiter-suffix? line (len dash))))
+           (body (cat "--base\r\n" name ": " v "\r\n\r\nbody\r\n--base--")))
+      (and (match (m/multipart-parse "multipart/form-data; boundary=base" body)
+             ((res/Ok ps)
+              (and (all-pass? (lambda ((p m/Part)) -> bool (m/multipart-part? p)) ps)
+                   (match (m/multipart-encode ps b)
+                ((res/Err _) collision)
+                ((res/Ok wire)
+                 (and (not collision)
+                      (equal wire (cat dash "\r\n" line "\r\n\r\nbody\r\n" dash "--\r\n"))
+                      (match (m/multipart-parse (cat "multipart/form-data; boundary=\"" b "\"") wire)
+                        ((res/Ok qs) (equal qs ps)) (_ nil)))))))
+             (_ nil))
+           (collision-cases? (cdr bs) name canon v)))))
+
+;; Hostile framing, percent decoding, quality values and both QP decode states.
+(def- hostile () -> i64
+  (let ((bs (list "X" "Xy" "Xy:" "Xy: a" "Xy: ab" "Xy: abc" "Xy: abc-" "Xy: abc--"
+                  "Xy: abc--z" "Xy: abc-z" "Xy: abc  z" "Xy: abc:q" "Xy: abcX" "Z")))
+    (first-bad
+      (list
+        (collision-cases? bs "--xy" "--Xy" "abc--z")
+        (collision-cases? bs "--xy" "--Xy" "abc  z")
+        (collision-cases? bs "--xy--z" "--Xy--Z" "abc:q")
+        (collision-cases? (list "Xy:" "Xy: a" "Xy" "X") "--xy" "--Xy" "")
+        (collision-cases? (list (cat "Xy: " (rep "a" 66))) "--xy" "--Xy" (cat (rep "a" 66) "--z"))
+        (collision-cases? (list (cat "Xy: " (rep "a" 66))) "--xy" "--Xy" (cat (rep "a" 66) "-z"))
+        (equal (mp-text "multipart/form-data; boundary=b" (cat "--b\r\n\r\n" (rep "\n--b-prefix" 2000) "\r\n--b--"))
+               (cat "-@-=" (rep "\n--b-prefix" 2000)))
+        (equal (mp-text "multipart/form-data; boundary=b" (cat (rep "--b\r\n\r\n" 1001) "--b--")) "ERR")
+        ;; Nested MIME is raw data, not recursive parsing with an unbounded stack.
+        (equal (mp-text "multipart/form-data; boundary=b" (cat "--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n"
+                                                              (rep "--c\r\n\r\n" 2000) "--c--\r\n--b--"))
+               (cat "-@-=" (rep "--c\r\n\r\n" 2000) "--c--"))
+        (m/multipart-boundary? (rep "b" 70))
+        (not (m/multipart-boundary? (rep "b" 71)))
+        (not (m/multipart-boundary? "b "))
+        (not (m/multipart-boundary? "b\t"))
+        (equal (cd-text "attachment; filename*=UTF-8''%") "ERR")
+        (equal (cd-text "attachment; filename*=UTF-8''%0") "ERR")
+        (equal (cd-text "attachment; filename*=UTF-8''%7F") "ERR")
+        (equal (cd-text "attachment; filename*=UTF-8''%00") "ERR")
+        (equal (cd-text "attachment; filename*=UTF-8''..%2F..%5Csecret.txt") "attachment|-|../..\\secret.txt")
+        (equal (m/mime-safe-filename "../..\\secret.txt") "secret.txt")
+        (equal (cd-text "attachment; filename*=UTF-8''%252Fetc%252Fpasswd") "attachment|-|%2Fetc%2Fpasswd")
+        (equal (acc-text "text/plain;q=-0.1") "ERR")
+        (equal (acc-text "text/plain;q=NaN") "ERR")
+        (equal (acc-text "text/plain;q=1.001") "ERR")
+        (equal (acc-text "text/plain;q=1.0000") "ERR")
+        (equal (acc-text "text/plain;q=0.0000") "ERR")
+        (okv (m/qp-decode "x=\r\ny=\nz") "xyz")
+        (okv (m/qp-decode "=41x=\r\ny=\nz") "Axyz")
+        (res/err-p (m/qp-decode "x=ZZ"))
+        (res/err-p (m/qp-decode "=41x=ZZ"))
+        (res/err-p (m/qp-decode "x="))
+        (res/err-p (m/qp-decode "=41x="))
+        (res/err-p (m/qp-decode "x=\r"))
+        (res/err-p (m/qp-decode "=41x=\r"))
+        (res/err-p (m/media-type-format (vec (tag-of (res/result-unwrap-or (m/media-type-parse "a/b") (as 0)))
+                                               "a" "b" (list (cons "x" "a\r\nInjected: 1")))))
+        (res/err-p (m/content-disposition-format (vec (tag-of (res/result-unwrap-or (m/content-disposition-parse "inline") (as 0)))
+                                                        "inline" (list (cons "filename*" "a\r\nInjected: 1")))))
+        (res/err-p (m/multipart-encode (list (vec (tag-of (res/result-unwrap-or (m/multipart-part-new "a" nil nil "") (as 0)))
+                                                (list (cons "--xy" "abc\r\nInjected: 1")) nil nil nil "")) "Z")))
+      0)))
+
+
 ;; Returns the success marker only after every section passes.
 (def main () -> str
   (let ((r (list (cons "media-types" (media-types)) (cons "accept" (accept)) (cons "dispositions" (dispositions))
-                 (cons "multipart" (multipart)) (cons "qp" (qp)) (cons "encoded-words" (encoded-words)) (cons "forged" (forged)) (cons "review" (review)) (cons "opus-review" (opus-review)) (cons "word-paths" (word-paths)))))
+                 (cons "multipart" (multipart)) (cons "qp" (qp)) (cons "encoded-words" (encoded-words)) (cons "forged" (forged)) (cons "review" (review)) (cons "opus-review" (opus-review)) (cons "word-paths" (word-paths)) (cons "hostile" (hostile)))))
     (report r)))
 
 ;; Names the first failing section and check index.
