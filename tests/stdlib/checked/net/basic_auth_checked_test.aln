@@ -1,0 +1,967 @@
+;;; tests/stdlib/checked/net/basic_auth_checked_test.aln -- Conformance, hostile-wire,
+;;; canonical Base64 padding, strict RFC 3629 UTF-8, 256-byte class sweeps,
+;;; slice-continuation sentinels, canary, round-trip, RFC 7617 challenge, O(1)
+;;; no-room refusal, linear-cost stress, and zero-GC probe suite for
+;;; `basic_auth_checked` (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import basic_auth_checked :as ba)
+
+;; Copy raw bytes of string `s` into `!u8-vec` `out`.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+;; Build an immutable `u8-vec` from byte string `s`.
+(def- u8-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Copy byte values from list `xs` into `!u8-vec` `out`.
+(def- u8-list-loop ((out !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (fx+ i 1) (cdr xs))))
+
+;; Build an immutable `u8-vec` from integer byte list `xs`.
+(def- u8-of ((xs (list i64))) -> u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) 0 xs))
+
+;; Copy `src[0..n)` into `dst[off..off+n)`.
+(def- copy-into-loop ((dst !u8-vec) (off i64) (src &u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-into-loop (u8-vec-set dst (fx+ off i) (u8-vec-ref src i)) off src (fx+ i 1) n)))
+
+;; Wrap `payload` between non-NUL prefix `[0xFF, 0x3A, 0x20, 0x3D, 0x22]` (len 5) and suffix `[0x3D, 0x41, 0x22, 0xA0]` (len 4).
+(def- wrap-sentinels ((payload &u8-vec)) -> u8-vec
+  (let* ((pre (u8-of (list 255 58 32 61 34)))
+         (suf (u8-of (list 61 65 34 160)))
+         (pn (u8-vec-len payload))
+         ((b0 !u8-vec) (u8-vec-make (fx+ pn 9) 170))
+         ((b1 !u8-vec) (copy-into-loop b0 0 pre 0 5))
+         ((b2 !u8-vec) (copy-into-loop b1 5 payload 0 pn)))
+    (copy-into-loop b2 (fx+ 5 pn) suf 0 4)))
+
+;; True iff every byte in `buf[i..end)` equals `val`.
+(def- all-u8-eq? ((buf &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref buf i) val)) nil)
+    (t (all-u8-eq? buf (fx+ i 1) end val))))
+
+;; True iff every raw slot in `v[i..end)` equals `val` (direct `i64-vec-ref`, never masked by accessors).
+(def- all-i64-eq? ((v &i64-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) end val))))
+
+;; True iff `out[off..off+n)` matches `want[0..n)`.
+(def- slice-eq-loop ((out &u8-vec) (off i64) (want &u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref out (fx+ off i)) (u8-vec-ref want i))) nil)
+    (t (slice-eq-loop out off want (fx+ i 1) n))))
+
+;; True iff `want` has length `n` and equals `out[off..off+n)`.
+(def- u8-slice-eq? ((out &u8-vec) (off i64) (want &u8-vec) (n i64)) -> bool
+  (and (fx= (u8-vec-len want) n) (slice-eq-loop out off want 0 n)))
+
+;; Check all 12 metadata slots via BOTH raw `i64-vec-ref` AND public accessors.
+(def- meta12-eq? ((m &i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                  (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)
+                  (s10 i64) (s11 i64)) -> bool
+  (and (fx= (i64-vec-ref m 0) s0) (fx= (ba/basic-auth-meta-rc m) s0)
+       (fx= (i64-vec-ref m 1) s1) (fx= (ba/basic-auth-meta-err-off m) s1)
+       (fx= (i64-vec-ref m 2) s2) (fx= (ba/basic-auth-meta-b64-off m) s2)
+       (fx= (i64-vec-ref m 3) s3) (fx= (ba/basic-auth-meta-b64-len m) s3)
+       (fx= (i64-vec-ref m 4) s4) (fx= (ba/basic-auth-meta-decoded-len m) s4)
+       (fx= (i64-vec-ref m 5) s5) (fx= (ba/basic-auth-meta-user-len m) s5)
+       (fx= (i64-vec-ref m 6) s6) (fx= (ba/basic-auth-meta-pass-len m) s6)
+       (fx= (i64-vec-ref m 7) s7) (fx= (ba/basic-auth-meta-colon-idx m) s7)
+       (fx= (i64-vec-ref m 8) s8) (fx= (ba/basic-auth-meta-scheme-off m) s8)
+       (fx= (i64-vec-ref m 9) s9) (fx= (ba/basic-auth-meta-scheme-len m) s9)
+       (fx= (i64-vec-ref m 10) s10) (fx= (ba/basic-auth-meta-flags-seen m) s10)
+       (fx= (i64-vec-ref m 11) s11) (fx= (ba/basic-auth-meta-pad-count m) s11)))
+
+;; Return accessor value for slot `idx` (`0..11`).
+(def- meta-acc ((m &i64-vec) (idx i64)) -> i64
+  (case idx
+    (0 (ba/basic-auth-meta-rc m))
+    (1 (ba/basic-auth-meta-err-off m))
+    (2 (ba/basic-auth-meta-b64-off m))
+    (3 (ba/basic-auth-meta-b64-len m))
+    (4 (ba/basic-auth-meta-decoded-len m))
+    (5 (ba/basic-auth-meta-user-len m))
+    (6 (ba/basic-auth-meta-pass-len m))
+    (7 (ba/basic-auth-meta-colon-idx m))
+    (8 (ba/basic-auth-meta-scheme-off m))
+    (9 (ba/basic-auth-meta-scheme-len m))
+    (10 (ba/basic-auth-meta-flags-seen m))
+    (else (ba/basic-auth-meta-pad-count m))))
+
+;; Verify error `want-rc` and relative offset `rel-off` at both `start = 0` and `start = 5` (raw slots, tail canary, untouched dst).
+(def- check-auth-err-both ((payload &u8-vec) (flags i64) (max-len i64)
+                           (want-rc i64) (rel-off i64)) -> bool
+  (let* ((pn (u8-vec-len payload))
+         (wrapped (wrap-sentinels payload))
+         ((m0 !i64-vec) (ba/basic-auth-validate-into payload 0 pn flags max-len (i64-vec-make 16 999)))
+         ((m5 !i64-vec) (ba/basic-auth-validate-into wrapped 5 (fx+ 5 pn) flags max-len (i64-vec-make 16 999)))
+         ((d0 !u8-vec) (ba/basic-auth-decode-into payload 0 pn flags max-len (u8-vec-make 64 170) 4))
+         ((d5 !u8-vec) (ba/basic-auth-decode-into wrapped 5 (fx+ 5 pn) flags max-len (u8-vec-make 64 170) 4))
+         (off0 (if (fx= want-rc -1) -1 rel-off))
+         (off5 (if (fx= want-rc -1) -1 (fx+ 5 rel-off))))
+    (and (meta12-eq? m0 want-rc off0 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+         (all-i64-eq? m0 12 16 999)
+         (meta12-eq? m5 want-rc off5 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+         (all-i64-eq? m5 12 16 999)
+         (fx= (ba/basic-auth-validate payload 0 pn flags max-len) want-rc)
+         (fx= (ba/basic-auth-validate wrapped 5 (fx+ 5 pn) flags max-len) want-rc)
+         (not (ba/basic-auth-valid? payload 0 pn flags max-len))
+         (not (ba/basic-auth-valid? wrapped 5 (fx+ 5 pn) flags max-len))
+         (fx= (ba/basic-auth-decode-check payload 0 pn flags max-len 64 4) want-rc)
+         (fx= (ba/basic-auth-decode-check wrapped 5 (fx+ 5 pn) flags max-len 64 4) want-rc)
+         (all-u8-eq? d0 0 64 170)
+         (all-u8-eq? d5 0 64 170))))
+
+;; Verify challenge error `want-rc` and relative offset `rel-off` at both `start = 0` and `start = 5`.
+(def- check-chal-err-both ((payload &u8-vec) (flags i64) (max-len i64)
+                           (want-rc i64) (rel-off i64)) -> bool
+  (let* ((pn (u8-vec-len payload))
+         (wrapped (wrap-sentinels payload))
+         ((m0 !i64-vec) (ba/basic-challenge-validate-into payload 0 pn flags max-len (i64-vec-make 15 888)))
+         ((m5 !i64-vec) (ba/basic-challenge-validate-into wrapped 5 (fx+ 5 pn) flags max-len (i64-vec-make 15 888)))
+         (off0 (if (fx= want-rc -1) -1 rel-off))
+         (off5 (if (fx= want-rc -1) -1 (fx+ 5 rel-off))))
+    (and (meta12-eq? m0 want-rc off0 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+         (all-i64-eq? m0 12 15 888)
+         (meta12-eq? m5 want-rc off5 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+         (all-i64-eq? m5 12 15 888)
+         (fx= (ba/basic-challenge-validate payload 0 pn flags max-len) want-rc)
+         (fx= (ba/basic-challenge-validate wrapped 5 (fx+ 5 pn) flags max-len) want-rc)
+         (not (ba/basic-challenge-valid? payload 0 pn flags max-len))
+         (not (ba/basic-challenge-valid? wrapped 5 (fx+ 5 pn) flags max-len)))))
+
+;; Verify undersized `meta` (`0..11` slots) is left completely untouched and all 12 accessors return `-1`.
+(def- check-short-meta-untouched ((ok-auth &u8-vec) (ok-chal &u8-vec) (k i64)) -> bool
+  (if (fx>= k 12)
+    t
+    (let* (((ma !i64-vec) (ba/basic-auth-validate-into ok-auth 0 (u8-vec-len ok-auth) 0 256 (i64-vec-make k 777)))
+           ((mc !i64-vec) (ba/basic-challenge-validate-into ok-chal 0 (u8-vec-len ok-chal) 0 256 (i64-vec-make k 777))))
+      (and (fx= (i64-vec-len ma) k)
+           (all-i64-eq? ma 0 k 777)
+           (fx= (ba/basic-auth-meta-rc ma) -1)
+           (fx= (ba/basic-auth-meta-err-off ma) -1)
+           (fx= (ba/basic-auth-meta-b64-off ma) -1)
+           (fx= (ba/basic-auth-meta-b64-len ma) -1)
+           (fx= (ba/basic-auth-meta-decoded-len ma) -1)
+           (fx= (ba/basic-auth-meta-user-len ma) -1)
+           (fx= (ba/basic-auth-meta-pass-len ma) -1)
+           (fx= (ba/basic-auth-meta-colon-idx ma) -1)
+           (fx= (ba/basic-auth-meta-scheme-off ma) -1)
+           (fx= (ba/basic-auth-meta-scheme-len ma) -1)
+           (fx= (ba/basic-auth-meta-flags-seen ma) -1)
+           (fx= (ba/basic-auth-meta-pad-count ma) -1)
+           (fx= (i64-vec-len mc) k)
+           (all-i64-eq? mc 0 k 777)
+           (check-short-meta-untouched ok-auth ok-chal (fx+ k 1))))))
+
+;; Verify slot `idx` (`1..11`) returns exact `2^60 - 1` and fails closed on `2^60`, `-2`, `INT64_MAX`, `INT64_MIN`.
+(def- check-meta-64bit-slots ((idx i64)) -> bool
+  (if (fx>= idx 12)
+    t
+    (let ((max-fx 1152921504606846975)
+          (m-hi (i64-vec-set (ba/basic-auth-meta-new) idx 1152921504606846975))
+          (m-ov (i64-vec-set (ba/basic-auth-meta-new) idx 1152921504606846976))
+          (m-n2 (i64-vec-set (ba/basic-auth-meta-new) idx -2))
+          (m-i64max (i64-vec-set (ba/basic-auth-meta-new) idx 9223372036854775807))
+          (m-i64min (i64-vec-set (ba/basic-auth-meta-new) idx -9223372036854775808))
+          (m-nfix (i64-vec-set (ba/basic-auth-meta-new) idx -1152921504606846977)))
+      (and (fx= (meta-acc m-hi idx) max-fx)
+           (fx= (meta-acc m-ov idx) -1)
+           (fx= (meta-acc m-n2 idx) -1)
+           (fx= (meta-acc m-i64max idx) -1)
+           (fx= (meta-acc m-i64min idx) -1)
+           (fx= (meta-acc m-nfix idx) -1)
+           (check-meta-64bit-slots (fx+ idx 1))))))
+
+;; True iff `s` does not match any error message in `ba/basic-auth-err-msg` for codes `(rc + 1) .. 0`.
+(def- err-msg-unique-above? ((rc i64) (k i64) (msg str)) -> bool
+  (cond
+    ((fx> k 0) t)
+    ((equal msg (ba/basic-auth-err-msg k)) nil)
+    (t (err-msg-unique-above? rc (fx+ k 1) msg))))
+
+;; True iff all 15 error messages `-14 .. 0` are non-empty and pairwise distinct.
+(def- all-err-msgs-distinct? ((rc i64)) -> bool
+  (if (fx> rc 0)
+    t
+    (let ((m (ba/basic-auth-err-msg rc)))
+      (and (fx> (len m) 0)
+           (err-msg-unique-above? rc (fx+ rc 1) m)
+           (all-err-msgs-distinct? (fx+ rc 1))))))
+
+;; Reference Base64 character encoder for crafting raw hostile wire payloads in tests.
+(def- b64-enc-byte ((v i64)) -> i64
+  (cond
+    ((fx<= v 25) (fx+ v 65))
+    ((fx<= v 51) (fx+ v 71))
+    ((fx<= v 61) (fx- v 4))
+    ((fx= v 62) 43)
+    (t 47)))
+
+;; Encode raw `src[0..n)` into `dst[6..)` after `"Basic "` without UTF-8 filtering.
+(def- raw-b64-loop ((src &u8-vec) (i i64) (n i64) (dst !u8-vec) (dp i64)) -> !u8-vec
+  (let ((rem (fx- n i)))
+    (cond
+      ((fx<= rem 0) dst)
+      ((fx>= rem 3)
+       (let* ((b0 (u8-vec-ref src i))
+              (b1 (u8-vec-ref src (fx+ i 1)))
+              (b2 (u8-vec-ref src (fx+ i 2)))
+              ((d0 !u8-vec) (u8-vec-set dst dp (b64-enc-byte (fxshr b0 2))))
+              ((d1 !u8-vec) (u8-vec-set d0 (fx+ dp 1) (b64-enc-byte (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
+              ((d2 !u8-vec) (u8-vec-set d1 (fx+ dp 2) (b64-enc-byte (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6)))))
+              ((d3 !u8-vec) (u8-vec-set d2 (fx+ dp 3) (b64-enc-byte (fxand b2 63)))))
+         (raw-b64-loop src (fx+ i 3) n d3 (fx+ dp 4))))
+      ((fx= rem 2)
+       (let* ((b0 (u8-vec-ref src i))
+              (b1 (u8-vec-ref src (fx+ i 1)))
+              ((d0 !u8-vec) (u8-vec-set dst dp (b64-enc-byte (fxshr b0 2))))
+              ((d1 !u8-vec) (u8-vec-set d0 (fx+ dp 1) (b64-enc-byte (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
+              ((d2 !u8-vec) (u8-vec-set d1 (fx+ dp 2) (b64-enc-byte (fxshl (fxand b1 15) 2)))))
+         (u8-vec-set d2 (fx+ dp 3) 61)))
+      (t
+       (let* ((b0 (u8-vec-ref src i))
+              ((d0 !u8-vec) (u8-vec-set dst dp (b64-enc-byte (fxshr b0 2))))
+              ((d1 !u8-vec) (u8-vec-set d0 (fx+ dp 1) (b64-enc-byte (fxshl (fxand b0 3) 4))))
+              ((d2 !u8-vec) (u8-vec-set d1 (fx+ dp 2) 61)))
+         (u8-vec-set d2 (fx+ dp 3) 61))))))
+
+;; Build `"Basic <b64(xs)>"` from arbitrary raw byte list `xs`.
+(def- mk-raw-basic ((xs (list i64))) -> u8-vec
+  (let* ((raw (u8-of xs))
+         (n (u8-vec-len raw))
+         (groups (fx/ (fx+ n 2) 3))
+         ((d0 !u8-vec) (u8-vec-make (fx+ 6 (fxshl groups 2)) 0))
+         ((d1 !u8-vec) (copy-into-loop d0 0 (u8-str "Basic ") 0 6)))
+    (raw-b64-loop raw 0 n d1 6)))
+
+;; Expected RFC 9110 `tchar` predicate for exhaustive 256-byte sweep.
+(def- ref-tchar? ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38)
+      (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
+      (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+
+;; Expected RFC 4648 standard Base64 alphabet predicate for exhaustive 256-byte sweep.
+(def- ref-b64? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 43) (fx= b 47)))
+
+;; Expected ASCII CTL predicate (`0..31` or `127`).
+(def- ref-ctl? ((b i64)) -> bool (or (fx<= b 31) (fx= b 127)))
+
+;; Expected HTTP challenge CTL predicate (`0..8`, `10..31`, `127`).
+(def- ref-chal-ctl? ((b i64)) -> bool
+  (or (fx<= b 8) (and (fx>= b 10) (fx<= b 31)) (fx= b 127)))
+
+;; Test constants, flags, exact error messages (incl. -8, -14, positive unknown), short/corrupt 64-bit `meta`, and `2^60 - 1`.
+(def- test-constants-and-meta () -> bool
+  (let* ((ok-auth (u8-str "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="))
+         (ok-chal (u8-str "Basic realm=\"WallyWorld\""))
+         (an (u8-vec-len ok-auth))
+         (min-fx -1152921504606846976)
+         (max-fx 1152921504606846975))
+    (and (fx= (ba/FLAG-NONE) 0) (fx= (ba/FLAG-STRICT-SCHEME-CASE) 1)
+         (fx= (ba/FLAG-STRICT-SINGLE-SP) 2) (fx= (ba/FLAG-ALLOW-NONCANON-B64) 4)
+         (fx= (ba/FLAG-ALLOW-EMPTY-USER) 8) (fx= (ba/FLAG-ALLOW-EMPTY-PASS) 16)
+         (fx= (ba/FLAG-ALLOW-CTL-PASS) 32)
+         (fx= (ba/SEEN-NONCANON-SCHEME) 1) (fx= (ba/SEEN-MULTI-SP) 2)
+         (fx= (ba/SEEN-NONCANON-B64) 4) (fx= (ba/SEEN-EMPTY-USER) 8)
+         (fx= (ba/SEEN-EMPTY-PASS) 16) (fx= (ba/SEEN-CTL-PASS) 32)
+         (fx= (ba/SEEN-COLON-IN-PASS) 64) (fx= (ba/SEEN-UTF8-MULTIBYTE) 128)
+         (fx= (ba/SEEN-CHARSET-UTF8) 256) (fx= (ba/SEEN-REALM-ESCAPED) 512)
+         (fx= (ba/ERR-OK) 0) (fx= (ba/ERR-ARGS) -1) (fx= (ba/ERR-MAX-LEN) -2)
+         (fx= (ba/ERR-SCHEME) -3) (fx= (ba/ERR-SPACE) -4) (fx= (ba/ERR-B64-LEN) -5)
+         (fx= (ba/ERR-B64-CHAR) -6) (fx= (ba/ERR-B64-PAD) -7) (fx= (ba/ERR-UTF8) -8)
+         (fx= (ba/ERR-COLON) -9) (fx= (ba/ERR-CTL) -10) (fx= (ba/ERR-EMPTY-USER) -11)
+         (fx= (ba/ERR-EMPTY-PASS) -12) (fx= (ba/ERR-CHALLENGE-SYNTAX) -13)
+         (fx= (ba/ERR-CHALLENGE-PARAM) -14)
+         (fx= (ba/basic-auth-meta-len) 12)
+         (fx= (i64-vec-len (ba/basic-auth-meta-new)) 12)
+         (all-i64-eq? (ba/basic-auth-meta-new) 0 12 -1)
+         (ba/basic-auth-flags-valid? 0) (ba/basic-auth-flags-valid? 63)
+         (not (ba/basic-auth-flags-valid? -1)) (not (ba/basic-auth-flags-valid? 64))
+         (not (ba/basic-auth-flags-valid? min-fx)) (not (ba/basic-auth-flags-valid? max-fx))
+         (check-short-meta-untouched ok-auth ok-chal 0)
+         (check-meta-64bit-slots 1)
+         (fx= (ba/basic-auth-meta-rc (i64-vec-set (ba/basic-auth-meta-new) 0 9223372036854775807)) -1)
+         (fx= (ba/basic-auth-meta-rc (i64-vec-set (ba/basic-auth-meta-new) 0 -9223372036854775808)) -1)
+         (fx= (ba/basic-auth-meta-rc (i64-vec-set (ba/basic-auth-meta-new) 0 1152921504606846976)) -1)
+         (fx= (ba/basic-auth-meta-rc (i64-vec-set (ba/basic-auth-meta-new) 0 -1152921504606846977)) -1)
+         (fx= (ba/basic-auth-meta-rc (i64-vec-set (ba/basic-auth-meta-new) 0 1)) -1)
+         (fx= (ba/basic-auth-meta-rc (i64-vec-set (ba/basic-auth-meta-new) 0 -15)) -1)
+         (fx= (ba/basic-auth-meta-rc (i64-vec-set (ba/basic-auth-meta-new) 0 0)) 0)
+         (fx= (ba/basic-auth-meta-rc (i64-vec-set (ba/basic-auth-meta-new) 0 -14)) -14)
+         (fx= (ba/basic-auth-validate ok-auth min-fx an 0 256) -1)
+         (fx= (ba/basic-auth-validate ok-auth -1 an 0 256) -1)
+         (fx= (ba/basic-auth-validate ok-auth 5 4 0 256) -1)
+         (fx= (ba/basic-auth-validate ok-auth 0 (fx+ an 1) 0 256) -1)
+         (fx= (ba/basic-auth-validate ok-auth 0 max-fx 0 256) -1)
+         (fx= (ba/basic-auth-validate ok-auth 0 an 0 -1) -1)
+         (fx= (ba/basic-auth-validate ok-auth 0 an 0 min-fx) -1)
+         (fx= (ba/basic-auth-validate ok-auth 0 an 0 max-fx) 0)
+         (fx= (ba/basic-challenge-validate ok-chal min-fx 24 0 256) -1)
+         (all-err-msgs-distinct? -14)
+         (equal (ba/basic-auth-err-msg 0) "ok")
+         (equal (ba/basic-auth-err-msg -8) "basic_auth_checked: invalid strict RFC 3629 UTF-8 sequence")
+         (equal (ba/basic-auth-err-msg -14) "basic_auth_checked: unknown challenge parameter or unsupported charset")
+         (equal (ba/basic-auth-err-msg 1) "basic_auth_checked: unknown error code")
+         (equal (ba/basic-auth-err-msg 99) "basic_auth_checked: unknown error code")
+         (equal (ba/basic-auth-err-msg -99) "basic_auth_checked: unknown error code"))))
+
+;; Exhaustive 256-byte sweeps for `tchar?`, `b64-val`, `ascii-ctl?`, `challenge-ctl?`, and `http-ows?`.
+(def- sweep-tchar-and-b64 ((b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* (;; Immediately after "Basic": tchar -> -3 at 5; SP -> payload; else -> -4 at 5.
+           (after-sch (u8-of (list 66 97 115 105 99 b 89 84 112 105)))
+           (rc-sch (ba/basic-auth-validate after-sch 0 10 0 64))
+           (want-sch (cond ((fx= b 32) 0) ((ref-tchar? b) -3) (t -4)))
+           ;; First byte of Base64 payload ("Basic <b>Tpi"): SP skips to 3-byte "Tpi" -> -5; b64 -> != -6; else -> -6.
+           (b64-in (u8-of (list 66 97 115 105 99 32 b 84 112 105)))
+           (rc-b64 (ba/basic-auth-validate b64-in 0 10 0 64))
+           (b64-ok (cond ((fx= b 32) (fx= rc-b64 -5)) ((ref-b64? b) (not (fx= rc-b64 -6))) (t (fx= rc-b64 -6))))
+           ;; Extra whitespace byte after "Basic ": only SP (32) skips to payload, else hits b64 check.
+           (ows-in (u8-of (list 66 97 115 105 99 32 b 89 84 112 105)))
+           (rc-ows (ba/basic-auth-validate ows-in 0 11 0 64))
+           (ows-ok (if (fx= b 32) (fx= rc-ows 0) (not (fx= rc-ows 0)))))
+      (and (fx= rc-sch want-sch)
+           b64-ok
+           ows-ok
+           ;; Raw byte inside user ("<b>:a"): ':' -> -11 (empty user), CTL -> -10, >=128 -> -8, else -> 0.
+           (fx= (ba/basic-auth-validate (mk-raw-basic (list b 58 97)) 0 10 0 64)
+                (cond ((fx= b 58) -11) ((ref-ctl? b) -10) ((fx>= b 128) -8) (t 0)))
+           ;; Raw byte inside pass ("a:<b>") with flags=0 vs flags=32.
+           (fx= (ba/basic-auth-validate (mk-raw-basic (list 97 58 b)) 0 10 0 64)
+                (cond ((ref-ctl? b) -10) ((fx>= b 128) -8) (t 0)))
+           (fx= (ba/basic-auth-validate (mk-raw-basic (list 97 58 b)) 0 10 32 64)
+                (if (fx>= b 128) -8 0))
+           ;; Raw byte inside quoted realm ("Basic realm=\"<b>\"").
+           (fx= (ba/basic-challenge-validate (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 b 34)) 0 15 0 64)
+                (cond ((fx= b 34) -13) ((fx= b 92) -13) ((ref-chal-ctl? b) -10) ((fx>= b 128) -8) (t 0)))
+           ;; Escaped byte inside quoted realm ("Basic realm=\"\\<b>\"").
+           (fx= (ba/basic-challenge-validate (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 92 b 34)) 0 16 0 64)
+                (cond ((ref-chal-ctl? b) -10) ((fx>= b 128) -8) (t 0)))
+           ;; OWS between param name and '=' ("Basic realm<b>=\"a\"").
+           (fx= (ba/basic-challenge-validate (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 b 61 34 97 34)) 0 16 0 64)
+                (cond ((or (fx= b 32) (fx= b 9)) 0) ((ref-tchar? b) -14) ((ref-chal-ctl? b) -10) ((fx>= b 128) -8) (t -13)))
+           (sweep-tchar-and-b64 (fx+ b 1))))))
+
+;; Exhaustive 256-byte sweeps for RFC 3629 UTF-8 leads and continuation positions (2/3/4-byte).
+(def- sweep-utf8-bytes ((b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let ((cont (and (fx>= b 128) (fx<= b 191))))
+      (and
+        ;; Single-byte lead: only ASCII 0..127 valid.
+        (equal (ba/basic-auth-utf8-valid-span? (u8-of (list b)) 0 1) (fx< b 128))
+        ;; Boundary leads: C1 80 invalid, DF BF valid, EF BF BF valid, F4 41 41 41 invalid (kills 0->1 step fault).
+        (not (ba/basic-auth-utf8-valid-span? (u8-of (list 193 128)) 0 2))
+        (ba/basic-auth-utf8-valid-span? (u8-of (list 223 191)) 0 2)
+        (ba/basic-auth-utf8-valid-span? (u8-of (list 239 191 191)) 0 3)
+        (not (ba/basic-auth-utf8-valid-span? (u8-of (list 244 65 65 65)) 0 4))
+        ;; 2-byte continuation after C2 (194).
+        (equal (ba/basic-auth-utf8-valid-span? (u8-of (list 194 b)) 0 2) cont)
+        ;; 3-byte E0 (224) byte 1: 160..191; E1 (225) byte 1: 128..191; ED (237) byte 1: 128..159; E1 80 byte 2: 128..191.
+        (equal (ba/basic-auth-utf8-valid-span? (u8-of (list 224 b 128)) 0 3) (and (fx>= b 160) (fx<= b 191)))
+        (equal (ba/basic-auth-utf8-valid-span? (u8-of (list 225 b 128)) 0 3) cont)
+        (equal (ba/basic-auth-utf8-valid-span? (u8-of (list 237 b 128)) 0 3) (and (fx>= b 128) (fx<= b 159)))
+        (equal (ba/basic-auth-utf8-valid-span? (u8-of (list 225 128 b)) 0 3) cont)
+        ;; 4-byte F0 (240) byte 1: 144..191; F1 (241) byte 1: 128..191; F4 (244) byte 1: 128..143; F1 80 b 80 and F1 80 80 b.
+        (equal (ba/basic-auth-utf8-valid-span? (u8-of (list 240 b 128 128)) 0 4) (and (fx>= b 144) (fx<= b 191)))
+        (equal (ba/basic-auth-utf8-valid-span? (u8-of (list 241 b 128 128)) 0 4) cont)
+        (equal (ba/basic-auth-utf8-valid-span? (u8-of (list 244 b 128 128)) 0 4) (and (fx>= b 128) (fx<= b 143)))
+        (equal (ba/basic-auth-utf8-valid-span? (u8-of (list 241 128 b 128)) 0 4) cont)
+        (equal (ba/basic-auth-utf8-valid-span? (u8-of (list 241 128 128 b)) 0 4) cont)
+        ;; F5 (245) always invalid.
+        (not (ba/basic-auth-utf8-valid-span? (u8-of (list 245 b 128 128)) 0 4))
+        (sweep-utf8-bytes (fx+ b 1))))))
+
+;; Test EVERY error code `-1..-14` at `start = 0` AND `start = 5`, plus slice-continuation sentinels right behind `end`.
+(def- test-all-errors-and-slices () -> bool
+  (let ((ok-auth (u8-str "Basic YWxpY2U6cGFzcw=="))
+        (ok-chal (u8-str "Basic realm=\"WallyWorld\""))
+        (bad-tail (u8-of (list 66 97 115 105 99 32 89 81 61 61 88)))
+        (bad-utf8-tail (u8-of (list 97 98 255 254)))
+        (chal-tail (u8-str "Basic realm=\"a\",x=\"y\"")))
+    (and
+      ;; Slice-continuation checks: bytes right behind `end` must never be read!
+      (ba/basic-auth-utf8-valid-span? bad-utf8-tail 0 0)
+      (ba/basic-auth-utf8-valid-span? bad-utf8-tail 2 2)
+      (ba/basic-auth-utf8-valid-span? bad-utf8-tail 0 2)
+      (not (ba/basic-auth-utf8-valid-span? bad-utf8-tail 0 3))
+      (fx= (ba/basic-auth-validate bad-tail 0 4 0 64) -3)
+      (fx= (ba/basic-auth-validate bad-tail 0 5 0 64) -4)
+      (fx= (ba/basic-auth-validate bad-tail 0 6 0 64) -5)
+      (fx= (ba/basic-auth-validate bad-tail 0 10 8 64) -9)
+      (fx= (ba/basic-auth-validate (u8-of (list 66 97 115 105 99 32 89 84 112 105 33)) 0 10 0 64) 0)
+      (fx= (ba/basic-auth-validate (u8-str "basic  Og==X") 0 11 24 64) 0)
+      (fx= (ba/basic-challenge-validate chal-tail 0 15 0 64) 0)
+      (fx= (ba/basic-auth-validate (u8-str "Basic   ") 0 8 60 64) -5)
+      (fx= (ba/basic-auth-validate (u8-str "Basic  ") 0 7 60 64) -5)
+      (fx= (ba/basic-auth-validate (u8-str "Basic  =") 0 8 60 64) -6)
+      (fx= (ba/basic-auth-validate (u8-str "Basic =") 0 7 56 64) -6)
+      (fx= (ba/basic-auth-validate (u8-str "Basic YQ===") 0 11 0 64) -6)
+      (fx= (ba/basic-auth-validate (u8-str "Basic YWI=X") 0 11 0 64) -6)
+      (fx= (ba/basic-auth-validate (u8-str "Basic AAAAA") 0 11 0 64) -5)
+      ;; All 14 error codes at start=0 and start=5
+      (check-auth-err-both ok-auth 64 256 -1 -1)
+      (check-auth-err-both ok-auth -1 256 -1 -1)
+      (check-auth-err-both ok-auth 0 -1 -1 -1)
+      (check-chal-err-both ok-chal 64 256 -1 -1)
+      (check-chal-err-both ok-chal 0 -1 -1 -1)
+      (check-auth-err-both ok-auth 0 10 -2 10)
+      (check-auth-err-both ok-auth 0 0 -2 0)
+      (check-chal-err-both ok-chal 0 10 -2 10)
+      (check-auth-err-both (u8-str "") 0 256 -3 0)
+      (check-auth-err-both (u8-str "Bxsic YTpi") 0 256 -3 1)
+      (check-auth-err-both (u8-str "bXsIc YTpi") 0 256 -3 1)
+      (check-auth-err-both (u8-str "basic YTpi") 1 256 -3 0)
+      (check-auth-err-both (u8-str "BasicX YTpi") 0 256 -3 5)
+      (check-auth-err-both (u8-str "Basi") 0 256 -3 4)
+      (check-chal-err-both (u8-str "Bxsic realm=\"a\"") 0 256 -3 1)
+      (check-auth-err-both (u8-str "Basic") 0 256 -4 5)
+      (check-auth-err-both (u8-str "Basic\tYTpi") 0 256 -4 5)
+      (check-auth-err-both (u8-str "Basic  YTpi") 2 256 -4 6)
+      (check-auth-err-both (u8-str "Basic  YTpi") 3 256 -4 6)
+      (check-auth-err-both (u8-str "Basic  ") 2 256 -4 6)
+      (check-chal-err-both (u8-str "Basic  realm=\"a\"") 2 256 -4 6)
+      (check-auth-err-both (u8-str "Basic ") 0 256 -5 6)
+      (check-auth-err-both (u8-str "Basic Y") 0 256 -5 7)
+      (check-auth-err-both (u8-str "Basic YW") 0 256 -5 8)
+      (check-auth-err-both (u8-str "Basic YWx") 0 256 -5 9)
+      (check-auth-err-both (u8-str "Basic YW=") 0 256 -5 9)
+      (check-auth-err-both (u8-str "Basic !") 0 256 -6 6)
+      (check-auth-err-both (u8-str "Basic Y!") 0 256 -6 7)
+      (check-auth-err-both (u8-str "Basic YQ!") 0 256 -6 8)
+      (check-auth-err-both (u8-str "Basic YQ=!") 0 256 -6 9)
+      (check-auth-err-both (u8-str "Basic \tYTpi") 0 256 -6 6)
+      (check-auth-err-both (u8-str "Basic dTp4Pj4-") 0 256 -6 13)
+      (check-auth-err-both (u8-str "Basic dTp4Pz8_") 0 256 -6 13)
+      (check-auth-err-both (u8-str "Basic YQ==YQ==") 0 256 -6 10)
+      (check-auth-err-both (u8-str "Basic YQ===") 0 256 -6 10)
+      (check-auth-err-both (u8-str "Basic YWI=X") 0 256 -6 10)
+      (check-auth-err-both (u8-str "Basic Yb==") 0 256 -7 7)
+      (check-auth-err-both (u8-str "Basic YRa=") 0 256 -7 8)
+      (check-auth-err-both (u8-str "Basic //86cGFzcw==") 0 256 -8 6)
+      (check-auth-err-both (u8-str "Basic YWxpY2VwYXNz") 0 256 -9 18)
+      (check-auth-err-both (u8-str "Basic ADpwYXNz") 0 256 -10 6)
+      (check-auth-err-both (u8-str "Basic YTpwAQ==") 0 256 -10 10)
+      (check-auth-err-both (u8-str "Basic YTp/") 0 256 -10 8)
+      (check-auth-err-both (u8-str "Basic OnBhc3M=") 0 256 -11 6)
+      (check-auth-err-both (u8-str "Basic Ojo=") 19 256 -11 6)
+      (check-auth-err-both (u8-str "Basic YWxpY2U6") 0 256 -12 14)
+      (check-auth-err-both (u8-str "Basic IDo=") 43 256 -12 10)
+      (check-chal-err-both (u8-str "Basic realm=WallyWorld") 0 256 -13 12)
+      (check-chal-err-both (u8-str "Basic charset=\"UTF-8\"") 0 256 -13 21)
+      (check-chal-err-both (u8-str "Basic realm=\"a\", qop=\"auth\"") 0 256 -14 17)
+      (check-chal-err-both (u8-str "Basic realm=\"a\", charset=\"ISO-8859-1\"") 0 256 -14 25))))
+
+;; Test canonical Base64 padding, strict UTF-8 in payload (incl. byte-0/1/2 error offsets), and exact RFC 7617 vectors.
+(def- test-utf8-pad-and-vectors () -> bool
+  (let* ((v-aladdin (u8-str "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="))
+         (v-utf8-a (u8-str "Basic dGVzdDoxMjPCow=="))
+         (v-decomp (u8-str "Basic ZcyBOnA="))
+         (v-mb0 (u8-str "Basic w6k6w6k="))
+         (v-b3 (u8-str "Basic 4L+AOmI="))
+         (v-b4 (u8-str "Basic 87+AgDpi"))
+         (v-del-only (mk-raw-basic (list 97 58 127)))
+         (v-upper (u8-str "BASIC YTpi"))
+         (v-2sp (u8-str "Basic  YTpi"))
+         (v-nc (u8-str "Basic Oh=="))
+         ((m-nc !i64-vec) (ba/basic-auth-validate-into v-nc 0 10 28 256 (ba/basic-auth-meta-new)))
+         ((m-mb0 !i64-vec) (ba/basic-auth-validate-into v-mb0 0 14 0 256 (ba/basic-auth-meta-new)))
+         ((m-del !i64-vec) (ba/basic-auth-validate-into v-del-only 0 10 32 256 (ba/basic-auth-meta-new)))
+         ((m-2sp !i64-vec) (ba/basic-auth-validate-into v-2sp 0 11 0 256 (ba/basic-auth-meta-new)))
+         ((m-up !i64-vec) (ba/basic-auth-validate-into v-upper 0 10 0 256 (ba/basic-auth-meta-new))))
+    (and (fx= (ba/basic-auth-validate v-aladdin 0 34 0 256) 0)
+         (fx= (ba/basic-auth-validate v-utf8-a 0 22 0 256) 0)
+         (fx= (ba/basic-auth-validate v-decomp 0 14 0 256) 0)
+         (fx= (ba/basic-auth-validate v-b3 0 14 0 256) 0)
+         (fx= (ba/basic-auth-validate v-b4 0 14 0 256) 0)
+         (meta12-eq? m-nc 0 -1 6 4 1 0 0 0 0 5 28 2)
+         (meta12-eq? m-mb0 0 -1 6 8 5 2 2 2 0 5 128 1)
+         (meta12-eq? m-del 0 -1 6 4 3 1 1 1 0 5 32 0)
+         (meta12-eq? m-2sp 0 -1 7 4 3 1 1 1 0 5 2 0)
+         (meta12-eq? m-up 0 -1 6 4 3 1 1 1 0 5 1 0)
+         (fx= (ba/basic-auth-validate (u8-str "Basic cHfCo+KC") 0 14 0 64) -8)
+         ;; Exact wire offsets for invalid UTF-8 starting at decoded byte 0, 1, or 2 of a group
+         (check-auth-err-both (u8-str "Basic cHfCo+KC") 0 256 -8 11)
+         (check-auth-err-both (u8-str "basic  wjo6Ojph") 0 256 -8 7)
+         (check-auth-err-both (u8-str "basic  fsIvK34JdXNlcg==") 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 193 128)) 0 256 -8 8)
+         (fx= (ba/basic-auth-validate (mk-raw-basic (list 97 58 223 191)) 0 14 0 64) 0)
+         (fx= (ba/basic-auth-validate (mk-raw-basic (list 97 58 239 191 191)) 0 14 0 64) 0)
+         (check-auth-err-both (mk-raw-basic (list 97 58 241 127 128 128)) 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 241 192 128 128)) 0 256 -8 8)
+         ;; Bit-1 independence checks (flag 1 must not imply flags 2, 4, 8, 16, or 32)
+         (fx= (ba/basic-auth-validate v-2sp 0 11 1 256) 0)
+         (fx= (ba/basic-auth-validate (mk-raw-basic (list 97 58 0)) 0 10 1 256) -10)
+         (fx= (ba/basic-auth-validate (u8-str "Basic Yb==") 0 10 1 256) -7)
+         (fx= (ba/basic-auth-decode-check (u8-str "Basic Yb==") 0 10 1 256 64 0) -7)
+         (not (ba/basic-auth-utf8-valid-span? (u8-str "ab") -1 2))
+         (not (ba/basic-auth-utf8-valid-span? (u8-str "ab") 0 3))
+         (not (ba/basic-auth-utf8-valid-span? (u8-str "ab") 2 1))
+         (check-auth-err-both (mk-raw-basic (list 97 58 244 144 128 128)) 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 245 128 128 128)) 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 237 160 128)) 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 224 159 191)) 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 240 143 191 191)) 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 194 40)) 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 194 127)) 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 194 192)) 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 225 128 127)) 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 241 128 192 128)) 0 256 -8 8)
+         (check-auth-err-both (mk-raw-basic (list 97 58 241 128 128 127)) 0 256 -8 8)
+         (fx= (ba/basic-auth-validate (mk-raw-basic (list 97 58 244 128 128 128)) 0 14 0 256) 0)
+         (check-auth-err-both (u8-str "Basic Oh==") 24 256 -7 7)
+         (check-auth-err-both (u8-str "Basic Oi==") 24 256 -7 7)
+         (check-auth-err-both (u8-str "Basic Ok==") 24 256 -7 7)
+         (check-auth-err-both (u8-str "Basic Oo==") 24 256 -7 7)
+         (check-auth-err-both (u8-str "Basic YTp=") 16 256 -7 8)
+         (check-auth-err-both (u8-str "Basic YTq=") 16 256 -7 8)
+         (fx= (ba/basic-auth-validate (mk-raw-basic (list 97 58 244 143 191 191)) 0 14 0 64) 0)
+         ;; Password containing colons + flags=40
+         (fx= (ba/basic-auth-validate (u8-str "bAsIc   OgkA") 0 12 40 256) 0)
+         (let* ((vcol (mk-raw-basic (list 115 118 99 58 112 58 97 58 58 115 115 58)))
+                (vn (u8-vec-len vcol))
+                ((mc !i64-vec) (ba/basic-auth-validate-into vcol 0 vn 0 256 (ba/basic-auth-meta-new)))
+                ((dc !u8-vec) (ba/basic-auth-decode-into vcol 0 vn 0 256 (u8-vec-make 24 170) 5))
+                (vcc (u8-str "Basic Ojo="))
+                ((mcc !i64-vec) (ba/basic-auth-validate-into vcc 0 10 8 256 (ba/basic-auth-meta-new))))
+           (and (meta12-eq? mc 0 -1 6 16 12 3 8 3 0 5 64 0)
+                (meta12-eq? mcc 0 -1 6 4 2 0 1 0 0 5 72 1)
+                (all-u8-eq? dc 0 5 170)
+                (u8-slice-eq? dc 5 (u8-str "svc:p:a::ss:") 12)
+                (all-u8-eq? dc 17 24 170))))))
+
+;; Verify one round-trip `encode -> validate -> decode` case at non-zero offsets and exact-fit/room-1 boundaries.
+(def- check-roundtrip-case ((user &u8-vec) (pass &u8-vec) (flags i64)) -> bool
+  (let* ((uwrap (wrap-sentinels user))
+         (pwrap (wrap-sentinels pass))
+         (ulen (u8-vec-len user))
+         (plen (u8-vec-len pass))
+         (wsz (ba/basic-auth-encode-size uwrap 5 (fx+ 5 ulen) pwrap 5 (fx+ 5 plen)))
+         (wp 7)
+         ((efit !u8-vec) (ba/basic-auth-encode-into-flags uwrap 5 (fx+ 5 ulen) pwrap 5 (fx+ 5 plen) flags (u8-vec-make (fx+ wp wsz) 170) wp))
+         ((rless !u8-vec) (ba/basic-auth-encode-into-flags uwrap 5 (fx+ 5 ulen) pwrap 5 (fx+ 5 plen) flags (u8-vec-make (fx- (fx+ wp wsz) 1) 170) wp))
+         ((wire !u8-vec) (ba/basic-auth-encode-into-flags uwrap 5 (fx+ 5 ulen) pwrap 5 (fx+ 5 plen) flags (u8-vec-make (fx+ (fx+ wp wsz) 6) 170) wp))
+         ((m !i64-vec) (ba/basic-auth-validate-into wire wp (fx+ wp wsz) flags wsz (ba/basic-auth-meta-new)))
+         (dlen (fx+ (fx+ ulen 1) plen))
+         ((dfit !u8-vec) (ba/basic-auth-decode-into wire wp (fx+ wp wsz) flags wsz (u8-vec-make (fx+ 3 dlen) 170) 3))
+         ((dless !u8-vec) (ba/basic-auth-decode-into wire wp (fx+ wp wsz) flags wsz (u8-vec-make (fx+ 2 dlen) 170) 3)))
+    (and (fx>= wsz 10)
+         (all-u8-eq? efit 0 wp 170)
+         (all-u8-eq? rless 0 (u8-vec-len rless) 170)
+         (all-u8-eq? wire 0 wp 170)
+         (all-u8-eq? wire (fx+ wp wsz) (u8-vec-len wire) 170)
+         (fx= (ba/basic-auth-meta-rc m) 0)
+         (fx= (ba/basic-auth-meta-decoded-len m) dlen)
+         (all-u8-eq? dless 0 (u8-vec-len dless) 170)
+         (all-u8-eq? dfit 0 3 170)
+         (u8-slice-eq? dfit 3 user ulen)
+         (fx= (u8-vec-ref dfit (fx+ 3 ulen)) 58)
+         (u8-slice-eq? dfit (fx+ (fx+ 3 ulen) 1) pass plen))))
+
+;; Test encoder/decoder room checks, `dlen = 0`/`wp = 0`, exact Base64 outputs, flags 1/2/4/7, and round-trips.
+(def- test-encode-decode-and-roundtrips () -> bool
+  (let* ((u-ok (u8-str "Aladdin"))
+         (p-ok (u8-str "open sesame"))
+         (auth-ok (u8-str "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="))
+         (u-bad-utf8 (u8-of (list 195 40)))
+         (p-bad-utf8 (u8-of (list 255 65 66)))
+         (u-bad-ctl (u8-of (list 117 10)))
+         (u-bad-col (u8-of (list 195 169 58)))
+         (p-bad-ctl (u8-of (list 112 15)))
+         ((e1 !u8-vec) (ba/basic-auth-encode-into u-ok 0 7 p-ok 0 11 (u8-vec-make 34 0) 0)))
+    (and (u8-slice-eq? e1 0 auth-ok 34)
+         ;; Encoder flags 1, 2, 4, 7 must not reject valid calls or enable flags 8/16/32
+         (fx= (ba/basic-auth-encode-check-flags u-ok 0 7 p-ok 0 11 1 34 0) 34)
+         (fx= (ba/basic-auth-encode-check-flags u-ok 0 7 p-ok 0 11 2 34 0) 34)
+         (fx= (ba/basic-auth-encode-check-flags u-ok 0 7 p-ok 0 11 4 34 0) 34)
+         (fx= (ba/basic-auth-encode-check-flags u-ok 0 7 p-ok 0 11 7 34 0) 34)
+         (fx= (ba/basic-auth-encode-check-flags (u8-str "") 0 0 p-ok 0 11 1 64 0) -11)
+         (fx= (ba/basic-auth-encode-check-flags u-ok 0 7 (u8-str "") 0 0 1 64 0) -12)
+         (fx= (ba/basic-auth-encode-check-flags u-ok 0 7 p-bad-ctl 0 2 1 64 0) -10)
+         ;; Encoder rejections: invalid UTF-8 in user/pass, user CTL (even with flag 32), and unknown flags
+         (fx= (ba/basic-auth-encode-check u-bad-utf8 0 2 p-ok 0 11 64 0) -8)
+         (fx= (ba/basic-auth-encode-check u-ok 0 7 p-bad-utf8 0 3 64 0) -8)
+         (fx= (ba/basic-auth-encode-check u-bad-ctl 0 2 p-ok 0 11 64 0) -10)
+         (fx= (ba/basic-auth-encode-check-flags u-bad-ctl 0 2 p-ok 0 11 32 64 0) -10)
+         (fx= (ba/basic-auth-encode-check-flags u-ok 0 7 p-ok 0 11 64 64 0) -1)
+         (fx= (ba/basic-auth-encode-check-flags u-ok 0 7 p-ok 0 11 -1 64 0) -1)
+         (fx= (ba/basic-auth-encode-check (u8-str "a") 0 1 p-bad-ctl 0 2 64 0) -10)
+         (fx= (ba/basic-auth-encode-check u-bad-col 0 3 p-ok 0 11 64 0) -9)
+         (fx= (ba/basic-auth-encode-check (u8-str "") 0 0 (u8-str "u") 0 1 64 0) -11)
+         (fx= (ba/basic-auth-encode-check (u8-str "u") 0 1 (u8-str "") 0 0 64 0) -12)
+         ;; encode-into / encode-into-flags leave dst untouched (all 170) on every refusal incl. wp=-1 and wp>dlen
+         (all-u8-eq? (ba/basic-auth-encode-into u-bad-utf8 0 2 p-ok 0 11 (u8-vec-make 64 170) 0) 0 64 170)
+         (all-u8-eq? (ba/basic-auth-encode-into u-ok 0 7 p-bad-utf8 0 3 (u8-vec-make 64 170) 0) 0 64 170)
+         (all-u8-eq? (ba/basic-auth-encode-into u-bad-col 0 3 p-ok 0 11 (u8-vec-make 64 170) 0) 0 64 170)
+         (all-u8-eq? (ba/basic-auth-encode-into u-bad-ctl 0 2 p-ok 0 11 (u8-vec-make 64 170) 0) 0 64 170)
+         (all-u8-eq? (ba/basic-auth-encode-into-flags u-bad-ctl 0 2 p-ok 0 11 32 (u8-vec-make 64 170) 0) 0 64 170)
+         (all-u8-eq? (ba/basic-auth-encode-into u-ok 0 7 p-bad-ctl 0 2 (u8-vec-make 64 170) 0) 0 64 170)
+         (all-u8-eq? (ba/basic-auth-encode-into-flags u-ok 0 7 p-ok 0 11 64 (u8-vec-make 64 170) 0) 0 64 170)
+         (all-u8-eq? (ba/basic-auth-encode-into u-ok 0 7 p-ok 0 11 (u8-vec-make 40 170) -1) 0 40 170)
+         (all-u8-eq? (ba/basic-auth-encode-into u-ok 0 7 p-ok 0 11 (u8-vec-make 40 170) 41) 0 40 170)
+         ;; Invalid spans, dlen, and wp in encode-check
+         (fx= (ba/basic-auth-encode-check u-ok -1 7 p-ok 0 11 64 0) -1)
+         (fx= (ba/basic-auth-encode-check u-ok 0 7 p-ok 0 12 64 0) -1)
+         (fx= (ba/basic-auth-encode-check u-ok 0 7 p-ok 0 11 -1 0) -1)
+         (fx= (ba/basic-auth-encode-check u-ok 0 7 p-ok 0 11 13 0) -1)
+         (fx= (ba/basic-auth-encode-check u-ok 0 7 p-ok 0 11 64 -1) -1)
+         (fx= (ba/basic-auth-encode-check u-ok 0 7 p-ok 0 11 64 65) -1)
+         ;; decode-into leaves dst (incl. byte 0) untouched on wp=-1 and wp>dlen
+         (all-u8-eq? (ba/basic-auth-decode-into auth-ok 0 34 0 256 (u8-vec-make 40 170) -1) 0 40 170)
+         (all-u8-eq? (ba/basic-auth-decode-into auth-ok 0 34 0 256 (u8-vec-make 40 170) 41) 0 40 170)
+         ;; Early room-check precedence and bounds across padding, unaligned, and bad-wp cases
+         (fx= (ba/basic-auth-decode-check (u8-str "Basic !!!!") 0 10 0 64 0 0) -1)
+         (fx= (ba/basic-auth-decode-check (u8-str "Basic YWJjZ") 0 11 0 64 2 0) -5)
+         (fx= (ba/basic-auth-decode-check (u8-str "Basic YWJjZ") 0 11 0 64 0 0) -1)
+         (fx= (ba/basic-auth-decode-check (u8-str "Basic YQ!=") 0 10 0 64 1 0) -1)
+         (fx= (ba/basic-auth-decode-check (u8-str "Basi") 0 4 0 64 5 6) -1)
+         ;; Zero-capacity destination (dlen=0, wp=0) on bad prefix, 1-byte payload, and valid Base64
+         (fx= (ba/basic-auth-decode-check (u8-str "basi") 0 4 0 3 0 0) -2)
+         (fx= (ba/basic-auth-decode-check (u8-str "Basic =") 0 7 0 64 0 0) -6)
+         (fx= (ba/basic-auth-decode-check (u8-str "Basic YQ==") 0 10 0 64 0 0) -1)
+         (fx= (ba/basic-auth-decode-check (u8-str "Basic YQ==") 0 10 0 64 5 5) -1)
+         (fx= (ba/basic-auth-decode-check (u8-str "Basic YQ==") 0 10 0 64 -1 0) -1)
+         (fx= (ba/basic-auth-decode-check (u8-str "Basic YQ==") 0 10 0 64 5 -1) -1)
+         ;; Exact round-trips (incl. 3-byte valid UTF-8 ED 81 80 = U+D040 and E1 90 81 = U+1401)
+         (check-roundtrip-case (u8-str "q") (u8-of (list 237 129 128)) 0)
+         (check-roundtrip-case (u8-str "q") (u8-of (list 225 144 129)) 0)
+         (check-roundtrip-case (u8-str "a") (u8-str "b") 0)
+         (check-roundtrip-case (u8-str "ab") (u8-str "c") 0)
+         (check-roundtrip-case (u8-str "abc") (u8-str "d") 0)
+         (check-roundtrip-case (u8-str "") (u8-str "secret") 8)
+         (check-roundtrip-case (u8-str "token") (u8-str "") 16)
+         (check-roundtrip-case (u8-str "") (u8-str "") 24)
+         (check-roundtrip-case (u8-str "adm") (u8-of (list 0 9 10 13 31 127)) 32)
+         (check-roundtrip-case (u8-of (list 244 143 191 191 240 159 190 191)) (u8-str "0123456789+/=?~") 0))))
+
+;; Verify exact canonical Base64 bytes for valid 3-byte UTF-8 ED 81 80 (U+D040) and E1 90 81 (U+1401).
+(def- test-exact-encode-utf8-bits () -> bool
+  (let* (((e1 !u8-vec) (ba/basic-auth-encode-into (u8-str "q") 0 1 (u8-of (list 237 129 128)) 0 3 (u8-vec-make 14 0) 0))
+         ((e2 !u8-vec) (ba/basic-auth-encode-into (u8-str "q") 0 1 (u8-of (list 225 144 129)) 0 3 (u8-vec-make 14 0) 0)))
+    (and (u8-slice-eq? e1 0 (u8-str "Basic cTrtgYA=") 14)
+         (u8-slice-eq? e2 0 (u8-str "Basic cTrhkIE=") 14))))
+
+;; Test RFC 7617 challenge rules, single-letter name/value faults, early duplicate refusal, escapes, and raw meta slots.
+(def- test-challenge-validator () -> bool
+  (let* ((c1 (u8-str "Basic realm=\"WallyWorld\""))
+         (c2 (u8-str "Basic realm=\"WallyWorld\", charset=\"UTF-8\""))
+         (c3 (u8-str "bAsIc   CHARSET = \"utf-8\" , REALM = \"a\\\"b\\\\c\""))
+         (c4 (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 99 97 102 195 169 92 226 130 172 34)))
+         (c-htab-esc (u8-str "Basic realm=\"\\	\""))
+         (c-abc-esc (u8-str "Basic realm=\"\\a\\b\\c\""))
+         (c-ee (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 195 169 195 169 34)))
+         (c-mb2 (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 194 163 44 194 163 34)))
+         (c-esc-mb (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 92 194 163 34)))
+         (c-empty (u8-str "Basic realm=\"\""))
+         ((m1 !i64-vec) (ba/basic-challenge-validate-into c1 0 (u8-vec-len c1) 0 256 (ba/basic-auth-meta-new)))
+         ((m2 !i64-vec) (ba/basic-challenge-validate-into c2 0 (u8-vec-len c2) 0 256 (ba/basic-auth-meta-new)))
+         ((m3 !i64-vec) (ba/basic-challenge-validate-into c3 0 (u8-vec-len c3) 0 256 (ba/basic-auth-meta-new)))
+         ((m4 !i64-vec) (ba/basic-challenge-validate-into c4 0 (u8-vec-len c4) 0 256 (ba/basic-auth-meta-new)))
+         ((mh !i64-vec) (ba/basic-challenge-validate-into c-htab-esc 0 (u8-vec-len c-htab-esc) 0 256 (ba/basic-auth-meta-new)))
+         ((ma !i64-vec) (ba/basic-challenge-validate-into c-abc-esc 0 (u8-vec-len c-abc-esc) 0 256 (ba/basic-auth-meta-new)))
+         ((mee !i64-vec) (ba/basic-challenge-validate-into c-ee 0 (u8-vec-len c-ee) 0 256 (ba/basic-auth-meta-new)))
+         ((mm2 !i64-vec) (ba/basic-challenge-validate-into c-mb2 0 (u8-vec-len c-mb2) 0 256 (ba/basic-auth-meta-new)))
+         ((mem !i64-vec) (ba/basic-challenge-validate-into c-esc-mb 0 (u8-vec-len c-esc-mb) 0 256 (ba/basic-auth-meta-new)))
+         ((me !i64-vec) (ba/basic-challenge-validate-into c-empty 0 (u8-vec-len c-empty) 0 256 (ba/basic-auth-meta-new))))
+    (and (meta12-eq? m1 0 -1 13 10 10 -1 -1 -1 0 5 0 0)
+         (meta12-eq? m2 0 -1 13 10 10 -1 -1 -1 0 5 256 0)
+         (meta12-eq? m3 0 -1 37 7 5 -1 -1 -1 0 5 771 0)
+         (meta12-eq? m4 0 -1 13 9 8 -1 -1 -1 0 5 640 0)
+         (meta12-eq? mh 0 -1 13 2 1 -1 -1 -1 0 5 512 0)
+         (meta12-eq? ma 0 -1 13 6 3 -1 -1 -1 0 5 512 0)
+         (meta12-eq? mee 0 -1 13 4 4 -1 -1 -1 0 5 128 0)
+         (meta12-eq? mm2 0 -1 13 5 5 -1 -1 -1 0 5 128 0)
+         (meta12-eq? mem 0 -1 13 3 2 -1 -1 -1 0 5 640 0)
+         (meta12-eq? me 0 -1 13 0 0 -1 -1 -1 0 5 0 0)
+         (fx= (ba/basic-challenge-validate (u8-str "Basic  realm=\"a\"") 0 16 1 64) 0)
+         ;; Valid escaped SP and HTAB around params
+         (fx= (ba/basic-challenge-validate (u8-str "Basic realm=\"\\ \"") 0 16 0 64) 0)
+         (fx= (ba/basic-challenge-validate (u8-str "Basic realm\t=\t\"a\t\\\tb\"\t,\tcharset\t=\t\"UTF-8\"") 0 41 0 64) 0)
+         ;; Single-letter mutations of `realm`, `charset`, `UTF-8`
+         (check-chal-err-both (u8-str "Basic realmx=\"a\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic realm!=\"a\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic xealm=\"a\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic rxalm=\"a\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic rexlm=\"a\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic reaxm=\"a\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic realx=\"a\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic charsets=\"UTF-8\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic charsetx=\"UTF-8\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic xharset=\"UTF-8\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic cxarset=\"UTF-8\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic chxrset=\"UTF-8\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic chaxset=\"UTF-8\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic charxet=\"UTF-8\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic charsxt=\"UTF-8\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic charsex=\"UTF-8\"") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic charset=\"UTF_8\", realm=\"a\"") 0 64 -14 14)
+         (check-chal-err-both (u8-str "Basic charset=\"UTF-9\", realm=\"a\"") 0 64 -14 14)
+         (check-chal-err-both (u8-str "Basic charset=\"UTG-8\", realm=\"a\"") 0 64 -14 14)
+         (check-chal-err-both (u8-str "Basic charset=\"XTF-8\", realm=\"a\"") 0 64 -14 14)
+         (check-chal-err-both (u8-str "Basic charset=\"UXF-8\", realm=\"a\"") 0 64 -14 14)
+         (check-chal-err-both (u8-str "Basic charset=\"UTF\\-8\", realm=\"a\"") 0 64 -14 14)
+         ;; Immediate duplicate parameter refusal including mixed-case keys and bad values or missing '='
+         (check-chal-err-both (u8-str "Basic realm=\"a\", REALM=\"b\"") 0 64 -13 17)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 97 34 44 32 82 69 65 76 77 61 34 0 34)) 0 64 -13 17)
+         (check-chal-err-both (u8-str "Basic realm=\"a\", realm") 0 64 -13 17)
+         (check-chal-err-both (u8-str "Basic realm=\"a\", realm=unquoted") 0 64 -13 17)
+         (check-chal-err-both (u8-str "Basic realm=\"a\", charset=\"UTF-8\", CHARSET=\"UTF-8\"") 0 64 -13 34)
+         (check-chal-err-both (u8-str "Basic charset=\"UTF-8\", CHARSET=\"UTF-9\"") 0 64 -13 23)
+         (check-chal-err-both (u8-str "Basic charset=\"UTF-8\", realm=\"a\", charset=\"UTF\\-8\"") 0 64 -13 34)
+         ;; Challenge syntax, unknown param, CTL, trailing HTAB, lone 0x80, and escapes
+         (check-chal-err-both (u8-str "Basic ") 0 64 -13 6)
+         (check-chal-err-both (u8-str "Basic \"") 0 64 -13 6)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 194 163 61 34 97 34)) 0 64 -13 6)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 97 34 32 194 163)) 0 64 -13 16)
+         (check-chal-err-both (u8-str "Basic ,realm=\"a\"") 0 64 -13 6)
+         (check-chal-err-both (u8-str "Basic \t=\"a\"") 0 64 -13 6)
+         (check-chal-err-both (u8-str "Basic foo=,") 0 64 -13 10)
+         (check-chal-err-both (u8-str "Basic foo=1") 0 64 -14 6)
+         (check-chal-err-both (u8-str "Basic x=\t") 0 64 -13 9)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 120 61 0)) 0 64 -10 8)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 0 61 34 97 34)) 0 64 -10 11)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 97 34 44 0 99 104 97 114 115 101 116 61 34 85 84 70 45 56 34)) 0 64 -10 16)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 97 34 9)) 0 64 -13 15)
+         (check-chal-err-both (u8-str "Basic realm=\"\\\"") 0 64 -13 15)
+         (check-chal-err-both (u8-str "Basic realm=\"\\") 0 64 -13 13)
+         (check-chal-err-both (u8-str "Basic realm=\"a\", ") 0 64 -13 17)
+         (check-chal-err-both (u8-str "Basic realm=\"a\", ,charset=\"UTF-8\"") 0 64 -13 17)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 128 34)) 0 64 -8 13)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 92 128 34)) 0 64 -8 14)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 92 127 34)) 0 64 -10 14)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 8 34)) 0 64 -10 13)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 11 34)) 0 64 -10 13)
+         (check-chal-err-both (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 31 34)) 0 64 -10 13)
+         (fx= (ba/basic-challenge-validate (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 32 34)) 0 15 0 64) 0))))
+
+;; Verify 64x O(1) no-room refusal on 1 MiB encode & decode payloads and leave `dst` byte-identical.
+(def- no-room-1m-loop ((rem i64) (big-b64 &u8-vec) (big-pw &u8-vec) (u1 &u8-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx<= rem 0)
+    (if (all-u8-eq? dst 0 100 170) acc -999)
+    (let* ((dr (ba/basic-auth-decode-check big-b64 0 (u8-vec-len big-b64) 0 2000000 100 0))
+           (er (ba/basic-auth-encode-check u1 0 1 big-pw 0 (u8-vec-len big-pw) 100 0))
+           ((d2 !u8-vec) (ba/basic-auth-decode-into big-b64 0 (u8-vec-len big-b64) 0 2000000 dst 0))
+           ((d3 !u8-vec) (ba/basic-auth-encode-into u1 0 1 big-pw 0 (u8-vec-len big-pw) d2 0)))
+      (no-room-1m-loop (fx- rem 1) big-b64 big-pw u1 d3 (fx+ acc (fx+ dr er))))))
+
+;; Test O(1) no-room decode/encode on 1 MiB buffers plus 16 KiB validate/decode/encode/challenge stress (stack-safe).
+(def- test-1m-no-room-and-stress () -> bool
+  (let* ((big-n 1048576)
+         (big-pw (u8-vec-make big-n 97))
+         ((bb0 !u8-vec) (u8-vec-make (fx+ 6 big-n) 65))
+         ((bb1 !u8-vec) (copy-into-loop bb0 0 (u8-str "Basic ") 0 6))
+         (u1 (u8-str "u"))
+         ((dst !u8-vec) (u8-vec-make 100 170))
+         (sum (no-room-1m-loop 64 bb1 big-pw u1 dst 0))
+         (s16 (u8-vec-make 16384 97))
+         (ew (ba/basic-auth-encode-size u1 0 1 s16 0 16384))
+         ((w16 !u8-vec) (ba/basic-auth-encode-into u1 0 1 s16 0 16384 (u8-vec-make ew 0) 0))
+         ((d16 !u8-vec) (ba/basic-auth-decode-into w16 0 ew 0 65536 (u8-vec-make 16386 0) 0))
+         ((c16-0 !u8-vec) (u8-vec-make 16400 97))
+         ((c16-1 !u8-vec) (copy-into-loop c16-0 0 (u8-str "Basic realm=\"") 0 13))
+         ((c16 !u8-vec) (u8-vec-set c16-1 16399 34)))
+    (and (fx= sum -128)
+         (fx= (ba/basic-auth-validate w16 0 ew 0 65536) 0)
+         (fx= (u8-vec-ref d16 0) 117)
+         (fx= (u8-vec-ref d16 1) 58)
+         (fx= (u8-vec-ref d16 16385) 97)
+         (fx= (ba/basic-challenge-validate c16 0 16400 0 65536) 0))))
+
+;; Timing loop running `rem` iterations of 1 MiB decode-check with `dlen = 0, wp = 0`.
+(def- bench-dec-no-room-loop ((rem i64) (big-b64 &u8-vec) (n i64) (acc i64)) -> i64
+  (if (fx<= rem 0)
+    acc
+    (bench-dec-no-room-loop (fx- rem 1) big-b64 n
+      (fx+ acc (ba/basic-auth-decode-check big-b64 0 n 0 2000000 0 0)))))
+
+;; Timing loop running `rem` iterations of 1 MiB encode-check with `dlen = 0, wp = 0`.
+(def- bench-enc-no-room-loop ((rem i64) (u1 &u8-vec) (big-pw &u8-vec) (n i64) (acc i64)) -> i64
+  (if (fx<= rem 0)
+    acc
+    (bench-enc-no-room-loop (fx- rem 1) u1 big-pw n
+      (fx+ acc (ba/basic-auth-encode-check u1 0 1 big-pw 0 n 0 0)))))
+
+;; Exported timing entrypoint: 64x 1 MiB decode no-room refusal (must return `-64` in O(1)).
+(def bench-decode-no-room-1m () -> i64
+  (let* ((big-n 1048576)
+         ((bb0 !u8-vec) (u8-vec-make (fx+ 6 big-n) 65))
+         ((bb1 !u8-vec) (copy-into-loop bb0 0 (u8-str "Basic ") 0 6)))
+    (bench-dec-no-room-loop 64 bb1 (u8-vec-len bb1) 0)))
+
+;; Exported timing entrypoint: 64x 1 MiB encode no-room refusal (must return `-64` in O(1)).
+(def bench-encode-no-room-1m () -> i64
+  (let* ((big-n 1048576)
+         (big-pw (u8-vec-make big-n 97))
+         (u1 (u8-str "u")))
+    (bench-enc-no-room-loop 64 u1 big-pw big-n 0)))
+
+;; ============================================================================
+;; Zero-GC Allocation Probe (`gc-probe-0` vs `gc-probe-2000`, 0 B delta)
+;; ============================================================================
+
+;; Run `rem` zero-GC iterations covering happy paths, ALL refusal paths, short/corrupt 64-bit `meta`, and all accessors.
+(def- gc-probe-spin ((rem i64) (auth-buf &u8-vec) (chal-buf &u8-vec)
+                     (bad-dup &u8-vec) (bad-unk &u8-vec) (bad-ctl &u8-vec) (bad-uctl &u8-vec)
+                     (bad-b64 &u8-vec) (bad-pad &u8-vec) (bad-u &u8-vec)
+                     (bad-colon &u8-vec) (bad-epass &u8-vec) (bad-utf8 &u8-vec)
+                     (bad-euser &u8-vec) (bad-pctl &u8-vec) (bad-sch &u8-vec)
+                     (bad-sp &u8-vec) (bad-b64len &u8-vec) (bad-cutf8 &u8-vec)
+                     (ubuf &u8-vec) (pbuf &u8-vec) (ucol &u8-vec)
+                     (ubad-u8 &u8-vec) (pbad-u8 &u8-vec) (ubad-ctl &u8-vec) (pbad-ctl &u8-vec)
+                     (empty-b &u8-vec)
+                     (m-short &i64-vec) (m-imax &i64-vec) (m-imin &i64-vec) (m-p60 &i64-vec)
+                     (meta !i64-vec) (dec-dst !u8-vec) (enc-dst !u8-vec) (acc i64)) -> i64
+  (requires (fx>= rem 0))
+  (decreases rem)
+  (if (fx<= rem 0)
+    (fxand acc 1048575)
+    (let* (((m0 !i64-vec) (ba/basic-auth-validate-into auth-buf 0 (u8-vec-len auth-buf) 0 256 meta))
+           (s-ok (fx+ (ba/basic-auth-meta-rc m0)
+                   (fx+ (ba/basic-auth-meta-err-off m0)
+                     (fx+ (ba/basic-auth-meta-b64-off m0)
+                       (fx+ (ba/basic-auth-meta-b64-len m0)
+                         (fx+ (ba/basic-auth-meta-decoded-len m0)
+                           (fx+ (ba/basic-auth-meta-user-len m0)
+                             (fx+ (ba/basic-auth-meta-pass-len m0)
+                               (fx+ (ba/basic-auth-meta-colon-idx m0)
+                                 (fx+ (ba/basic-auth-meta-scheme-off m0)
+                                   (fx+ (ba/basic-auth-meta-scheme-len m0)
+                                     (fx+ (ba/basic-auth-meta-flags-seen m0)
+                                          (ba/basic-auth-meta-pad-count m0)))))))))))))
+           (s-64 (fx+ (fx+ (ba/basic-auth-meta-rc m-short) (ba/basic-auth-meta-user-len m-short))
+                   (fx+ (fx+ (ba/basic-auth-meta-rc m-imax) (ba/basic-auth-meta-user-len m-imax))
+                     (fx+ (fx+ (ba/basic-auth-meta-rc m-imin) (ba/basic-auth-meta-user-len m-imin))
+                          (fx+ (ba/basic-auth-meta-rc m-p60) (ba/basic-auth-meta-user-len m-p60))))))
+           ((m1 !i64-vec) (ba/basic-auth-validate-into bad-b64 0 (u8-vec-len bad-b64) 0 256 m0))
+           ((m2 !i64-vec) (ba/basic-auth-validate-into bad-pad 0 (u8-vec-len bad-pad) 0 256 m1))
+           ((m3 !i64-vec) (ba/basic-auth-validate-into bad-u 0 (u8-vec-len bad-u) 0 256 m2))
+           ((m3a !i64-vec) (ba/basic-auth-validate-into bad-colon 0 (u8-vec-len bad-colon) 0 256 m3))
+           ((m3b !i64-vec) (ba/basic-auth-validate-into bad-epass 0 (u8-vec-len bad-epass) 0 256 m3a))
+           ((m3c !i64-vec) (ba/basic-auth-validate-into bad-utf8 0 (u8-vec-len bad-utf8) 0 256 m3b))
+           ((m3d !i64-vec) (ba/basic-auth-validate-into bad-euser 0 (u8-vec-len bad-euser) 0 256 m3c))
+           ((m3e !i64-vec) (ba/basic-auth-validate-into bad-pctl 0 (u8-vec-len bad-pctl) 0 256 m3d))
+           ((m3f !i64-vec) (ba/basic-auth-validate-into bad-sch 0 (u8-vec-len bad-sch) 0 256 m3e))
+           ((m3g !i64-vec) (ba/basic-auth-validate-into bad-sp 0 (u8-vec-len bad-sp) 0 256 m3f))
+           ((m3h !i64-vec) (ba/basic-auth-validate-into bad-b64len 0 (u8-vec-len bad-b64len) 0 256 m3g))
+           ((m3i !i64-vec) (ba/basic-auth-validate-into auth-buf 0 (u8-vec-len auth-buf) 64 256 m3h))
+           ((m3j !i64-vec) (ba/basic-auth-validate-into auth-buf 0 (u8-vec-len auth-buf) 0 4 m3i))
+           ((m4 !i64-vec) (ba/basic-challenge-validate-into chal-buf 0 (u8-vec-len chal-buf) 0 256 m3j))
+           ((m5 !i64-vec) (ba/basic-challenge-validate-into bad-dup 0 (u8-vec-len bad-dup) 0 256 m4))
+           ((m6 !i64-vec) (ba/basic-challenge-validate-into bad-unk 0 (u8-vec-len bad-unk) 0 256 m5))
+           ((m7 !i64-vec) (ba/basic-challenge-validate-into bad-ctl 0 (u8-vec-len bad-ctl) 0 256 m6))
+           ((m8 !i64-vec) (ba/basic-challenge-validate-into bad-uctl 0 (u8-vec-len bad-uctl) 0 256 m7))
+           ((m9 !i64-vec) (ba/basic-challenge-validate-into bad-cutf8 0 (u8-vec-len bad-cutf8) 0 256 m8))
+           (dc (fx+ (ba/basic-auth-decode-check auth-buf 0 (u8-vec-len auth-buf) 0 256 (u8-vec-len dec-dst) 0)
+                 (fx+ (ba/basic-auth-decode-check auth-buf 0 (u8-vec-len auth-buf) 0 256 2 0)
+                   (fx+ (ba/basic-auth-decode-check auth-buf 0 (u8-vec-len auth-buf) 0 256 -1 0)
+                     (fx+ (ba/basic-auth-decode-check auth-buf 0 (u8-vec-len auth-buf) 0 256 32 -1)
+                       (fx+ (ba/basic-auth-decode-check bad-colon 0 (u8-vec-len bad-colon) 0 256 32 0)
+                         (fx+ (ba/basic-auth-decode-check bad-epass 0 (u8-vec-len bad-epass) 0 256 32 0)
+                              (ba/basic-auth-decode-check bad-utf8 0 (u8-vec-len bad-utf8) 0 256 32 0))))))))
+           ((dd0 !u8-vec) (ba/basic-auth-decode-into auth-buf 0 (u8-vec-len auth-buf) 0 256 dec-dst 0))
+           ((dd1 !u8-vec) (ba/basic-auth-decode-into auth-buf 0 (u8-vec-len auth-buf) 0 256 dd0 -1))
+           ((dd !u8-vec) (ba/basic-auth-decode-into bad-colon 0 (u8-vec-len bad-colon) 0 256 dd1 0))
+           (ec (fx+ (ba/basic-auth-encode-size ubuf 0 4 pbuf 0 5)
+                 (fx+ (ba/basic-auth-encode-check ubuf 0 4 pbuf 0 5 32 0)
+                   (fx+ (ba/basic-auth-encode-check ucol 0 3 pbuf 0 5 32 0)
+                     (fx+ (ba/basic-auth-encode-check ubad-u8 0 2 pbuf 0 5 32 0)
+                       (fx+ (ba/basic-auth-encode-check ubuf 0 4 pbad-u8 0 3 32 0)
+                         (fx+ (ba/basic-auth-encode-check ubad-ctl 0 2 pbuf 0 5 32 0)
+                           (fx+ (ba/basic-auth-encode-check ubuf 0 4 pbad-ctl 0 2 32 0)
+                             (fx+ (ba/basic-auth-encode-check empty-b 0 0 pbuf 0 5 32 0)
+                               (fx+ (ba/basic-auth-encode-check ubuf 0 4 empty-b 0 0 32 0)
+                                 (fx+ (ba/basic-auth-encode-check-flags ubuf 0 4 pbuf 0 5 64 32 0)
+                                   (fx+ (ba/basic-auth-encode-check ubuf 0 4 pbuf 0 5 -1 0)
+                                        (ba/basic-auth-encode-check-flags ubuf 0 4 pbuf 0 5 0 2 0)))))))))))))
+           ((ed0 !u8-vec) (ba/basic-auth-encode-into ubuf 0 4 pbuf 0 5 enc-dst 0))
+           ((ed1 !u8-vec) (ba/basic-auth-encode-into ubuf 0 4 pbad-ctl 0 2 ed0 0))
+           ((ed2 !u8-vec) (ba/basic-auth-encode-into ubad-u8 0 2 pbuf 0 5 ed1 0))
+           ((ed !u8-vec) (ba/basic-auth-encode-into-flags ubuf 0 4 pbuf 0 5 0 ed2 0))
+           (misc (fx+ (if (ba/basic-auth-utf8-valid-span? ubuf 0 4) 1 0)
+                   (fx+ (if (ba/basic-auth-flags-valid? 63) 1 0)
+                     (fx+ (ba/basic-auth-meta-len) (len (ba/basic-auth-err-msg -14))))))
+           (step (fx+ s-ok (fx+ s-64 (fx+ dc (fx+ ec (fx+ misc (ba/basic-auth-meta-rc m9))))))))
+      (gc-probe-spin (fx- rem 1) auth-buf chal-buf bad-dup bad-unk bad-ctl bad-uctl bad-b64 bad-pad bad-u
+                     bad-colon bad-epass bad-utf8 bad-euser bad-pctl bad-sch bad-sp bad-b64len bad-cutf8
+                     ubuf pbuf ucol ubad-u8 pbad-u8 ubad-ctl pbad-ctl empty-b
+                     m-short m-imax m-imin m-p60 m9 dd ed (fxand (fx+ acc step) 1048575)))))
+
+;; Shared setup runner returning a non-constant 6-digit `i64` checksum (exact 0 B delta across `0` vs `2000` iters).
+(def- run-gc-probe ((iters i64)) -> i64
+  (let* ((auth-buf (u8-str "Basic dGVzdDoxMjPCow=="))
+         (chal-buf (u8-str "Basic realm=\"WallyWorld\", charset=\"UTF-8\""))
+         (bad-dup (u8-str "Basic realm=\"a\", REALM=\"b\""))
+         (bad-unk (u8-str "Basic foo=\"1\", realm=\"a\""))
+         (bad-ctl (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 1 34)))
+         (bad-uctl (u8-of (list 66 97 115 105 99 32 120 61 1)))
+         (bad-b64 (u8-str "Basic !!!!"))
+         (bad-pad (u8-str "Basic Yb=="))
+         (bad-u (u8-str "Basic ADpwYXNz"))
+         (bad-colon (u8-str "Basic YWxpY2VwYXNz"))
+         (bad-epass (u8-str "Basic YWxpY2U6"))
+         (bad-utf8 (u8-str "Basic //86cGFzcw=="))
+         (bad-euser (u8-str "Basic OnBhc3M="))
+         (bad-pctl (u8-str "Basic YTpwAQ=="))
+         (bad-sch (u8-str "Bxsic YTpi"))
+         (bad-sp (u8-str "Basic\tYTpi"))
+         (bad-b64len (u8-str "Basic YW"))
+         (bad-cutf8 (u8-of (list 66 97 115 105 99 32 114 101 97 108 109 61 34 128 34)))
+         (ubuf (u8-str "test"))
+         (pbuf (u8-of (list 49 50 51 194 163)))
+         (ucol (u8-str "a:b"))
+         (ubad-u8 (u8-of (list 195 40)))
+         (pbad-u8 (u8-of (list 255 65 66)))
+         (ubad-ctl (u8-of (list 117 10)))
+         (pbad-ctl (u8-of (list 112 15)))
+         (empty-b (u8-str ""))
+         (m-short (i64-vec-make 11 0))
+         (m-imax (i64-vec-make 12 9223372036854775807))
+         (m-imin (i64-vec-make 12 -9223372036854775808))
+         (m-p60 (i64-vec-make 12 1152921504606846976))
+         ((meta !i64-vec) (ba/basic-auth-meta-new))
+         ((dec-dst !u8-vec) (u8-vec-make 32 0))
+         ((enc-dst !u8-vec) (u8-vec-make 32 0)))
+    (gc-probe-spin iters auth-buf chal-buf bad-dup bad-unk bad-ctl bad-uctl bad-b64 bad-pad bad-u
+                   bad-colon bad-epass bad-utf8 bad-euser bad-pctl bad-sch bad-sp bad-b64len bad-cutf8
+                   ubuf pbuf ucol ubad-u8 pbad-u8 ubad-ctl pbad-ctl empty-b
+                   m-short m-imax m-imin m-p60 meta dec-dst enc-dst 123456)))
+
+;; Warm baseline entrypoint (0 steady-state iterations).
+(def gc-probe-0 () -> i64 (run-gc-probe 0))
+
+;; Steady-state 2,000-iteration entrypoint (must match `gc-probe-0` `ALLOC_BYTES` to the byte).
+(def gc-probe-2000 () -> i64 (run-gc-probe 2000))
+
+;; Run the complete `basic_auth_checked` test suite.
+(def main () -> str
+  (cond
+    ((not (test-constants-and-meta)) (error "basic_auth_checked_test: constants/meta failed"))
+    ((not (sweep-tchar-and-b64 0)) (error "basic_auth_checked_test: 256-byte char sweeps failed"))
+    ((not (sweep-utf8-bytes 0)) (error "basic_auth_checked_test: 256-byte utf8 sweeps failed"))
+    ((not (test-all-errors-and-slices)) (error "basic_auth_checked_test: errors/slices failed"))
+    ((not (test-utf8-pad-and-vectors)) (error "basic_auth_checked_test: utf8/pad/vectors failed"))
+    ((not (test-encode-decode-and-roundtrips)) (error "basic_auth_checked_test: encode/decode/roundtrips failed"))
+    ((not (test-exact-encode-utf8-bits)) (error "basic_auth_checked_test: exact encode utf8 bits failed"))
+    ((not (test-challenge-validator)) (error "basic_auth_checked_test: challenge validator failed"))
+    ((not (test-1m-no-room-and-stress)) (error "basic_auth_checked_test: 1M no-room/stress failed"))
+    ((fx= (gc-probe-0) (gc-probe-2000)) (error "basic_auth_checked_test: gc-probe output must differ"))
+    (t "BASIC_AUTH_CHECKED_OK ALL_TESTS_PASSED")))
