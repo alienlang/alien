@@ -349,8 +349,8 @@ Alien's cryptography assurance is continuously enforced by [`make verify-crypto`
   [`tests/crypto/constant_time/slhdsa_ct_taint_test.aln`](../tests/crypto/constant_time/slhdsa_ct_taint_test.aln) across x86-64 and
   AArch64 at `-O1` and `-O2`.
 - **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** reads the machine code of named functions.
-  **1,010** suite checks in
-  [`tests/crypto/constant_time/ct_leaf_audit_test.aln`](../tests/crypto/constant_time/ct_leaf_audit_test.aln) (`671` real `-g`
+  **1,054** suite checks in
+  [`tests/crypto/constant_time/ct_leaf_audit_test.aln`](../tests/crypto/constant_time/ct_leaf_audit_test.aln) (`715` real `-g`
   ELF/object/negative checks + `1` JIT ECC fuel check covering every x86-64 and AArch64 hardware crypto leaf
   including `rt_aead_aes256_cbc_hw`, all C-ABI zero-copy entry/fast/slow shims
   `alien_*`/`xa_lf_fast_alien_*`/`xa_lf_slow_alien_*`, and AArch64 outlined/TC trampoline helpers across
@@ -509,7 +509,7 @@ Alien's built-in primitives are **not** FIPS 140-3, FIPS 140-2, or Common Criter
   `xa-rt-aead-aes256-cbc-onto` in [`src/be/x64/xa_be_x64.aln`](../src/be/x64/xa_be_x64.aln)), and the C-ABI
   entry/fast/slow shims (`alien_*`, `xa_lf_fast_alien_*`, `xa_lf_slow_alien_*`) never pass through MIR, so
   [`alien-ir-verify --ct-leaf`](#machine-code-leaf-audit---ct-leaf) audits their machine code directly
-  (`1,010` checks across x86-64 `--lib-tc=gs`/`r15` + AArch64). General-purpose register residue (outside ECC,
+  (`1,054` checks across x86-64 `--lib-tc=gs`/`r15` + AArch64). General-purpose register residue (outside ECC,
   ChaCha20, ModExp, and AArch64 `x30`/ECB/CBC key regs) and per-instruction latency beyond divides/bit-scans
   are not modeled.
 - **Unreached high-level drivers:** `alien-ir-verify --ct-check` has zero pinned findings (`4,232` + `20`
@@ -725,7 +725,7 @@ build/alien-ir-verify --file examples/crypto_ct_verified.aln --ct-check insecure
 build/alien --file prog.aln --bin prog -g [--target aarch64-linux]
 build/alien-ir-verify --ct-leaf prog
 build/alien-ir-verify --ct-leaf-hex "488b07 4885c0 7400 c3"            # fails: secret jz
-build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_test.aln --run main   # 1,010 checks
+build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_test.aln --run main   # 1,054 checks
 ```
 
 ---
@@ -761,7 +761,7 @@ build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_t
   `> 2 KiB` contexts, and high-offset seeks up to `2^60 - 1`), `diff_webauth_jwks_openssl.aln`,
   `diff_hpke_xwing.aln`, `diff_gcm_siv_openssl.aln`, and `diff_aes_gcm_any_iv_openssl.aln` (**0
   mismatches**).
-- **6. CT-Taint & Machine-Code Leaf Audit:** Runs `ct_taint_test.aln` (**4,232** checks), `slhdsa_ct_taint_test.aln` (**20** checks), and `ct_leaf_audit_test.aln` (**1,010** checks: `671` ELF/object/negative + `1` JIT fuel + `338` synthetic `--ct-leaf-hex`; the 123 leaf-audit unit tests run separately inside `alien-ir-verify --selftest`).
+- **6. CT-Taint & Machine-Code Leaf Audit:** Runs `ct_taint_test.aln` (**4,232** checks), `slhdsa_ct_taint_test.aln` (**20** checks), and `ct_leaf_audit_test.aln` (**1,054** checks: `715` ELF/object/negative + `1` JIT fuel + `338` synthetic `--ct-leaf-hex`; the 123 leaf-audit unit tests run separately inside `alien-ir-verify --selftest`).
 - **7. Post-Quantum ACR TLS 1.3 & QUIC:** Runs [`t63_acr_tls_aes256_mldsa_pq.aln`](../tests/acr/t63_acr_tls_aes256_mldsa_pq.aln) and [`t64_acr_quic_pq_hw_aead.aln`](../tests/acr/t64_acr_quic_pq_hw_aead.aln) on x86-64 (`-O1`, `-O2`) and AArch64 (`qemu-aarch64`) with live OpenSSL interop.
 - **8. Static Crypto Footgun Audit:** Runs `crypto_footgun_audit.aln` enforcing **18** repo-wide source footgun rules (**301** v2 self-test cases), **39** pure `--caps none` modules, and the Web Live import-size budget (`62,920 <= 819,200 B`); hello-world dead-stripping of `rt_zc_*` / `rt_aead_*` symbols on x86-64 and AArch64 ELFs is verified separately by [`tests/crypto/zc_runtime_test.aln`](../tests/crypto/zc_runtime_test.aln).
 

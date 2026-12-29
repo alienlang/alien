@@ -2415,7 +2415,7 @@
     (cons (car r10) (fx+ 4 (cdr r10)))))
 
 ;; Round-10/11/12 real-ELF path-verification regressions (`GZ27..GZ38`): broken `l-fail` target on x86-64 and AArch64;
-;; pure-Alien `.strtab`-renamed `sc-fast-p` (`m == 0, k = 6`) intact `l-msl` vs broken `fchk` overflow; inline TCB entry
+;; pure-Alien `.strtab`-renamed outlined general shims (`m == 0` and mixed types) in place of the guarded one; inline TCB entry
 ;; diamond `syscall`, `%rbp` clobber, backward `je`, header `or` clobber (`gs`/`r15`), 16-bit `lea -> %r11w`, OOB `%rdx`
 ;; add, and `[rbp + ooff]` clobber.
 (def- check-cabi-guarded-zc-r10 ((alien str) (ivf str) (dir str) (ox str) (oxr str) (oa str) (f0 (list str))) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
@@ -2463,91 +2463,22 @@
                              (b3 (cat (sub b1 0 im) "xa_lf_slow_g_v6" (sub b1 (fx+ im 15) (len b1)))))
                         (progn (write-file osc1 b2) (write-file osc2 b3) t))))
          (f3 (if (not ren-ok)
-               (cons (cat "GZ29_x64_scfast_msl_pos setup failed: " (car bs)) f2)
+               (cons (cat "GZ29_x64_outlined_swap setup failed: " (car bs)) f2)
                (let ((r (run (list ivf "--ct-leaf" osc1 "--leaf" "xa_lf_fast_g_v6")))
                      (rm (run (list ivf "--ct-leaf" osc2 "--leaf" "xa_lf_fast_g_v6"))))
-                 (chk (and (fx= (cdr r) 0) (str-has (car r) "CT-LEAF PASS x86-64 xa_lf_fast_g_v6")
-                           (fx= (cdr rm) 0) (str-has (car rm) "CT-LEAF PASS x86-64 xa_lf_fast_g_v6"))
-                   (cat "GZ29_x64_scfast_msl_pos sc-fast-p k=6 with intact l-msl passes: " (car r) " mix=" (car rm)) f2))))
-         (f4 (if (not ren-ok)
-               (cons "GZ30_x64_scfast_msl_neg setup failed" f3)
-               (let* ((bs1 (read-file osc1))
-                      (so (bytes-u64-at bs1 40)) (sn (bytes-u16-at bs1 60)) (si (bytes-u16-at bs1 62))
-                      (sso (bytes-u64-at bs1 (fx+ (fx+ so (fx* si 64)) 24)))
-                      (sse (find-elf-sym bs1 so sn sso "xa_lf_slow_g_v6"))
-                      (sbody (if (fx>= (car sse) 0) (sub bs1 (car sse) (fx+ (car sse) (cdr sse))) ""))
-                      (jne-u (if (fx>= (car sse) 0)
-                               (string-find sbody (cat (b4 72 193 232 60) (bytes-byte 15) (bytes-byte 133)) 0) -1))
-                      (jne-s (if (fx>= (car sse) 0)
-                               (string-find sbody (cat (b4 72 193 232 61) (bytes-byte 117)) 0) -1))
-                      (mb-pos (if (fx>= (car sse) 0)
-                                (string-find sbody (cat (b4 73 186 0 0) (b4 0 0 0 0) (bytes-byte 0) (bytes-byte 16)) 0) -1)))
-                 (if (or (fx< jne-u 0) (fx< jne-s 0) (fx< mb-pos 0))
-                   (cons "GZ30_x64_scfast_msl_neg setup failed" f3)
-                   (let* ((atp-u (fx+ (car sse) (fx+ jne-u 6))) (pu (cat dir "/GZ30_x64_scfast_msl_neg.o"))
-                          (_wu (write-file pu (cat (sub bs1 0 atp-u) (b4 0 0 0 0) (sub bs1 (fx+ atp-u 4) (len bs1)))))
-                          (ru (run (list ivf "--ct-leaf" pu "--leaf" "xa_lf_fast_g_v6")))
-                          (atp-s (fx+ (car sse) (fx+ jne-s 5))) (ps (cat dir "/GZ30_x64_scfast_msl_s61_neg.o"))
-                          (_ws (write-file ps (cat (sub bs1 0 atp-s) (bytes-byte 0) (sub bs1 (fx+ atp-s 1) (len bs1)))))
-                          (rs (run (list ivf "--ct-leaf" ps "--leaf" "xa_lf_fast_g_v6")))
-                          (at-sc (fx+ (car sse) (fx+ jne-u 3))) (psc (cat dir "/GZ30_x64_scfast_u60_cnt_neg.o"))
-                          (_wsc (write-file psc (cat (sub bs1 0 at-sc) (bytes-byte 61) (sub bs1 (fx+ at-sc 1) (len bs1)))))
-                          (rsc (run (list ivf "--ct-leaf" psc "--leaf" "xa_lf_fast_g_v6")))
-                          (at-sw (fx+ (car sse) jne-u)) (psw (cat dir "/GZ30_x64_scfast_u60_w32_neg.o"))
-                          (_wsw (write-file psw (cat (sub bs1 0 at-sw) (bytes-byte 64) (sub bs1 (fx+ at-sw 1) (len bs1)))))
-                          (rsw (run (list ivf "--ct-leaf" psw "--leaf" "xa_lf_fast_g_v6")))
-                          (at-mb (fx+ (car sse) (fx+ mb-pos 9))) (pmb (cat dir "/GZ30_x64_scfast_bias_neg.o"))
-                          (_wmb (write-file pmb (cat (sub bs1 0 at-mb) (bytes-byte 0) (sub bs1 (fx+ at-mb 1) (len bs1)))))
-                          (rmb (run (list ivf "--ct-leaf" pmb "--leaf" "xa_lf_fast_g_v6")))
-                          (at-ss (fx+ (car sse) (fx+ jne-s 3))) (pss (cat dir "/GZ30_x64_scfast_s61_cnt_neg.o"))
-                          (_wss (write-file pss (cat (sub bs1 0 at-ss) (bytes-byte 60) (sub bs1 (fx+ at-ss 1) (len bs1)))))
-                          (rss (run (list ivf "--ct-leaf" pss "--leaf" "xa_lf_fast_g_v6")))
-                          (msh-pos (string-find sbody (b4 73 193 235 60) 0))
-                          (pmsh (cat dir "/GZ30_x64_scfast_msl_shr_neg.o"))
-                          (_wmsh (if (fx>= msh-pos 0)
-                                   (let ((at-m (fx+ (car sse) (fx+ msh-pos 3))))
-                                     (write-file pmsh (cat (sub bs1 0 at-m) (bytes-byte 61) (sub bs1 (fx+ at-m 1) (len bs1)))))
-                                   nil))
-                          (rmsh (if (fx>= msh-pos 0)
-                                  (run (list ivf "--ct-leaf" pmsh "--leaf" "xa_lf_fast_g_v6"))
-                                  (cons "missing msh" 0)))
-                          (bs2 (read-file osc2))
-                          (sse2 (find-elf-sym bs2 so sn sso "xa_lf_slow_g_v6"))
-                          (sbody2 (if (fx>= (car sse2) 0) (sub bs2 (car sse2) (fx+ (car sse2) (cdr sse2))) ""))
-                          (m16-pos (if (fx>= (car sse2) 0)
-                                     (string-find sbody2 (cat (bytes-byte 72) (bytes-byte 99) (bytes-byte 201)) 0) -1))
-                          (pm16 (cat dir "/GZ30_x64_scfast_mov16_neg.o"))
-                          (_wm16 (if (fx>= m16-pos 0)
-                                   (let ((at-16 (fx+ (car sse2) m16-pos)))
-                                     (write-file pm16
-                                       (cat (sub bs2 0 at-16) (bytes-byte 102) (bytes-byte 137) (bytes-byte 201)
-                                            (sub bs2 (fx+ at-16 3) (len bs2)))))
-                                   nil))
-                          (rm16 (if (fx>= m16-pos 0)
-                                  (run (list ivf "--ct-leaf" pm16 "--leaf" "xa_lf_fast_g_v6"))
-                                  (cons "missing m16" 0))))
-                     (chk (and (fx= (cdr ru) 1) (str-has (car ru) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6")
-                               (fx= (cdr rs) 1) (str-has (car rs) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6")
-                               (fx= (cdr rsc) 1) (str-has (car rsc) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6")
-                               (fx= (cdr rsw) 1) (str-has (car rsw) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6")
-                               (fx= (cdr rmb) 1) (str-has (car rmb) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6")
-                               (fx= (cdr rss) 1) (str-has (car rss) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6")
-                               (fx>= msh-pos 0) (fx= (cdr rmsh) 1) (str-has (car rmsh) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6")
-                               (fx>= m16-pos 0) (fx= (cdr rm16) 1) (str-has (car rm16) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6"))
-                       (cat "GZ30_x64_scfast_msl_neg broken sc-fast-p checks fail closed: u60=" (str (cdr ru))
-                            " s61=" (str (cdr rs)) " u60cnt=" (str (cdr rsc)) " u60w32=" (str (cdr rsw))
-                            " bias=" (str (cdr rmb)) " s61cnt=" (str (cdr rss))
-                            " mshr=" (str (cdr rmsh)) " mov16=" (str (cdr rm16))) f3))))))
+                 (chk (and (fx= (cdr r) 1) (str-has (car r) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6")
+                           (fx= (cdr rm) 1) (str-has (car rm) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6"))
+                   (cat "GZ29_x64_outlined_swap general outlined shim named as the guarded one fails closed: " (car r) " mix=" (car rm)) f2))))
          (dm-pat (cat (b4 73 199 130 136) (b4 0 0 0 0) (b4 0 0 0 0)))
          (dm-pos (if (fx>= (car xse) 0)
                    (string-find (sub bx (car xse) (fx+ (car xse) (cdr xse))) (sub dm-pat 0 11) 0) -1))
-         (f5 (if (fx< dm-pos 0) (cons "GZ31_x64_slow_diamond_syscall setup failed" f4)
+         (f5 (if (fx< dm-pos 0) (cons "GZ31_x64_slow_diamond_syscall setup failed" f3)
                (let* ((atp (fx+ (car xse) dm-pos)) (p (cat dir "/GZ31_x64_slow_diamond_syscall.o"))
                       (pad (cat (b4 15 5 144 144) (b4 144 144 144 144) (b4 144 144 144 144)))
                       (_w (write-file p (cat (sub bx 0 atp) (sub pad 0 11) (sub bx (fx+ atp 11) (len bx)))))
                       (r (run (list ivf "--ct-leaf" p "--leaf" "xa_lf_fast_g_v6"))))
                  (chk (and (fx= (cdr r) 1) (str-has (car r) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6"))
-                   (cat "GZ31_x64_slow_diamond_syscall syscall inside inline entry diamond fails closed: " (car r)) f4))))
+                   (cat "GZ31_x64_slow_diamond_syscall syscall inside inline entry diamond fails closed: " (car r)) f3))))
          (f6 (if (fx< dm-pos 0) (cons "GZ32_x64_slow_diamond_clobber setup failed" f5)
                (let* ((atp (fx+ (car xse) dm-pos)) (p (cat dir "/GZ32_x64_slow_diamond_clobber.o"))
                       (pad (cat (b4 72 137 197 144) (b4 144 144 144 144) (b4 144 144 144 144)))
@@ -2564,7 +2495,7 @@
                  (chk (and (fx= (cdr r) 1) (str-has (car r) "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6"))
                    (cat "GZ33_x64_slow_diamond_backbr backward branch inside inline entry diamond fails closed: " (car r)) f6))))
          (r12 (check-cabi-guarded-zc-r12 alien ivf dir bx (read-file oxr) xse dm-pos f7)))
-    (cons (car r12) (fx+ 7 (cdr r12)))))
+    (cons (car r12) (fx+ 6 (cdr r12)))))
 
 ;; Round-12 real-ELF diamond-hardening regressions (`GZ34..GZ38`): header `or` clobber (`gs`/`r15`), 16-bit
 ;; `lea 0(%rip), %r11w` forging `r11` provenance for `lock xadd`, OOB `%rdx` catch-array add, and `[rbp + ooff]` store.
@@ -2845,6 +2776,77 @@
              (f3 (bad "GZ56_a64_bool_ldr_wrong_sym" (fx+ (fx+ (at se 2) pos) 4) f2)))
         (cons f3 3)))))
 
+;; One `--otel` depth save: `TC[tc-off]` loaded through `%gs:` (or `%r15`) into `%r11`, then the 64-bit register store with
+;; opcode bytes `st` (`4c899d` = `%r11`, `4889b5` = `%rsi`) to `disp(%rbp)`.
+(def- otel-save ((r15 bool) (tc-off i64) (st str) (disp i64)) -> str
+  (cat (hex-bytes (if r15 "4d8b9f" "654c8b1c25") 0 nil) (bytes-u32 tc-off) (hex-bytes st 0 nil) (bytes-u32 (fxand disp 4294967295))))
+
+;; Run one planted shim per `(tag offset . bytes)` in `cs`: `b` with these bytes at the offset must be refused.
+(def- otel-plants ((ivf str) (dir str) (pre str) (b str) (cs (list (pair str (pair i64 str)))) (fs (list str))) -> (list str) (!fs !exec)
+  (if (null cs) fs
+    (let* ((tag (cat pre "_" (car (car cs)))) (o (car (cdr (car cs)))) (x (cdr (cdr (car cs)))))
+      (otel-plants ivf dir pre b (cdr cs)
+        (run-elf-patch ivf dir tag (cat (sub b 0 o) x (sub b (fx+ o (len x)) (len b))) "xa_lf_fast_g_v6" "CT-LEAF FAIL x86-64 xa_lf_fast_g_v6" tag fs)))))
+
+;; `--otel` export shims (`GZ57`): the shim must pass with its two depth saves (`TC[77352]` -> `-192(%rbp)`, then `TC[77368]`
+;; -> `-200(%rbp)`) ahead of the fast/reentrant test, and each planted change of them, or of their slots later on, must fail.
+(def- check-otel-saves ((alien str) (ivf str) (dir str) (mode str) (flags (list str))) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
+  (let* ((pre (cat "GZ57_otel_" mode)) (src (cat dir "/" pre ".aln")) (obj (cat dir "/" pre ".o")) (r15 (equal mode "r15")) (a64 (equal mode "a64"))
+         (_w (write-file src
+               (cat "(def g-v6 ((a int) (sp int) (op int) (ol int) (x5 int) (x6 int)) -> int !ffi\n"
+                    "  (if (and (fixnump a) (fixnump ol) (fx< a 5) (fx>= ol 1) (fx<= ol 32)) (ffi-hkdf-sha256-expand sp 32 0 0 op ol) -5))\n"
+                    "(export-c \"g_v6\" g-v6 ((a i64) (sp c-ptr) (op c-ptr) (ol i64) (x5 i64) (x6 i64)) -> int :on-error -99)\n")))
+         (bo (run (append (list alien "-O2" "--otel" "--lib" "--lib-prefix" "gz_" "--strict-types" "--strict-c-abi" "--caps" "ffi" "--file" src "--out-obj" obj) flags)))
+         (ro (run (list ivf "--ct-leaf" obj "--leaf" "xa_lf_fast_g_v6")))
+         (f1 (chk (and (fx= (cdr bo) 0) (fx= (cdr ro) 0) (str-has (car ro) (cat "CT-LEAF PASS " (if a64 "aarch64" "x86-64") " xa_lf_fast_g_v6")))
+               (cat pre " guarded shim passes: " (car bo) (car ro)) nil)))
+    (if a64 (cons f1 1)
+      (let* ((b (if (fx= (cdr bo) 0) (read-file obj) "")) (ok (fx> (len b) 64)) (sh (if ok (bytes-u64-at b 40) 0)) (sn (if ok (bytes-u16-at b 60) 0))
+             (so (if ok (bytes-u64-at b (fx+ (fx+ sh (fx* (bytes-u16-at b 62) 64)) 24)) 0)) (e (if ok (find-elf-sym b sh sn so "xa_lf_slow_g_v6") (cons -1 0)))
+             (sv (lambda ((tc i64) (d i64)) -> str (otel-save r15 tc "4c899d" d)))
+             (to-rsi (lambda ((x str)) -> str (cat (hex-bytes (if r15 "498bb7" "65488b3425") 0 nil) (sub x (if r15 3 5) (len x)))))
+             (s1 (funcall sv 77352 -192)) (s2 (funcall sv 77368 -200)) (gap (nops (len s1) ""))
+             (at0 (lambda ((x str)) -> i64 (if (fx< (car e) 0) -1 (string-find b x (car e)))))
+             (p (funcall at0 (cat s1 s2))) (q (funcall at0 (funcall sv 392 -136))) (fr (funcall at0 (hex-bytes "4881ecc0000000" 0 nil))) (z (fx+ (car e) (cdr e))))
+        (if (or (fx< p 0) (fx< q p) (fx< fr 0) (fx> fr p) (fx> q z)) (cons (cons (cat pre " setup failed") f1) 18)
+          (cons (otel-plants ivf dir pre b
+                  (list (cons "tc_off_1" (cons p (cat (funcall sv 77360 -192) s2))) (cons "tc_off_2" (cons p (cat s1 (funcall sv 77376 -200))))
+                        (cons "slot_1" (cons p (cat (funcall sv 77352 -176) s2))) (cons "slot_2" (cons p (cat s1 (funcall sv 77368 -176))))
+                        (cons "slots_exchanged" (cons p (cat (funcall sv 77352 -200) (funcall sv 77368 -192))))
+                        (cons "arg_reg_1" (cons p (cat (otel-save r15 77352 "4889b5" -192) s2))) (cons "arg_reg_2" (cons p (cat s1 (otel-save r15 77368 "4889b5" -200))))
+                        (cons "load_reg_1" (cons p (cat (funcall to-rsi s1) s2))) (cons "load_reg_2" (cons p (cat s1 (funcall to-rsi s2))))
+                        (cons "order" (cons p (cat s2 s1))) (cons "missing_1" (cons p (cat gap s2))) (cons "missing_2" (cons p (cat s1 gap)))
+                        (cons "twice_1" (cons p (cat s1 s1))) (cons "twice_2" (cons p (cat s2 s2)))
+                        (cons "again_reentrant" (cons q s1)) (cons "overwritten_reentrant" (cons q (funcall sv 392 -200)))
+                        (cons "small_frame" (cons fr (hex-bytes "4881ecb0000000" 0 nil))))
+                  f1)
+            18))))))
+
+;; The guarded `--otel` slow symbol given to a general export with the same arguments (`GZ58`), whose shim calls the shared entry
+;; `__xa_x64_tramp_sysv_entry`. No guarded shim does, and nothing audits that helper here, so the swap must be refused with the
+;; helper intact, without its depth saves, with another TC offset in them, and with `ret` as its first byte.
+(def- check-outlined-swap ((alien str) (ivf str) (dir str) (mode str) (flags (list str))) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
+  (let* ((pre (cat "GZ58_outlined_" mode)) (src (cat dir "/" pre ".aln")) (obj (cat dir "/" pre "_raw.o")) (r15 (equal mode "r15"))
+         (_w (write-file src
+               (cat "(def g-v6 ((a int) (sp int) (op int) (ol int) (x5 int) (x6 int)) -> int !ffi\n"
+                    "  (if (and (fixnump a) (fixnump ol) (fx< a 5) (fx>= ol 1) (fx<= ol 32)) (ffi-hkdf-sha256-expand sp 32 0 0 op ol) -5))\n"
+                    "(def m-v6 ((a int) (b int) (c int) (d int) (e int) (f int)) -> int (+ (+ a b) (+ (+ c d) (+ e f))))\n"
+                    "(export-c \"g_v6\" g-v6 ((a i64) (sp c-ptr) (op c-ptr) (ol i64) (x5 i64) (x6 i64)) -> int :on-error -99)\n"
+                    "(export-c \"m_v6\" m-v6 ((a i64) (b c-ptr) (c c-ptr) (d i64) (e i64) (f i64)) -> int :on-error -99)\n")))
+         (bo (run (append (list alien "-O2" "--otel" "--lib" "--lib-prefix" "gz_" "--strict-types" "--strict-c-abi" "--caps" "ffi" "--file" src "--out-obj" obj) flags)))
+         (b (if (fx= (cdr bo) 0) (read-file obj) "")) (ok (fx> (len b) 64)) (sh (if ok (bytes-u64-at b 40) 0)) (sn (if ok (bytes-u16-at b 60) 0))
+         (so (if ok (bytes-u64-at b (fx+ (fx+ sh (fx* (bytes-u16-at b 62) 64)) 24)) 0)) (h (if ok (find-elf-sym b sh sn so "__xa_x64_tramp_sysv_entry") (cons -1 0)))
+         (ld (lambda ((o i64)) -> str (cat (hex-bytes (if r15 "4d8b9f" "654c8b1c25") 0 nil) (bytes-u32 o)))) (l1 (funcall ld 77352)) (n (fx+ (len l1) 4))
+         (at-h (if (fx< (car h) 0) -1 (string-find b (cat l1 (hex-bytes "4c895f80" 0 nil) (funcall ld 77368)) (car h))))
+         (ig (string-find b (cat "xa_lf_slow_g_v6" (bytes-byte 0)) 0)) (im (string-find b (cat "xa_lf_slow_m_v6" (bytes-byte 0)) 0)))
+    (if (or (not (fx= at-h (car h))) (fx< at-h 0) (fx< ig 0) (fx< im 0)) (cons (list (cat pre " setup failed: " (car bo))) 4)
+      (let* ((b1 (cat (sub b 0 ig) "xa_lf_slow_z_v6" (sub b (fx+ ig 15) (len b)))) (x (cat (sub b1 0 im) "xa_lf_slow_g_v6" (sub b1 (fx+ im 15) (len b1)))))
+        (cons (otel-plants ivf dir pre x
+                (list (cons "intact" (cons at-h l1)) (cons "no_saves" (cons at-h (nops (fx+ n (fx+ (len l1) 7)) ""))) (cons "tc_off" (cons at-h (funcall ld 77360)))
+                      (cons "ret" (cons at-h (bytes-byte 195))))
+                nil)
+          4)))))
+
 ;; Run every group inside a private temporary directory: (pair fails count).
 (def- run-all ((repo str) (alien str) (ivf str) (compiler str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
   (in-temp-dir "ct_leaf.XXXXXX" "ct_leaf_audit_test: failed to create temporary directory"
@@ -2866,6 +2868,9 @@
               (check-cabi-r3d-r39-elf ivf dir)
               (check-open-paths ivf dir (open-leaves) nil 0)
               (check-cabi-guarded-zc-elf alien ivf dir)
+              (check-otel-saves alien ivf dir "gs" (list "--lib-tc=gs")) (check-otel-saves alien ivf dir "r15" (list "--lib-tc=r15"))
+              (check-otel-saves alien ivf dir "a64" (list "--target" "aarch64-linux"))
+              (check-outlined-swap alien ivf dir "gs" (list "--lib-tc=gs")) (check-outlined-swap alien ivf dir "r15" (list "--lib-tc=r15"))
               (check-hex ivf "x86-64" (x64-cases) nil 0)
               (check-hex ivf "x86-64" (x64-shim-hardening-cases) nil 0)
               (check-hex ivf "x86-64" (x64-cc20-seal-cases) nil 0)
