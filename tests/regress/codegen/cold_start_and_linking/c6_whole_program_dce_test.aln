@@ -112,10 +112,43 @@
                            (lib-obj-rejects-p alien "-O2" s20b (cat dir "/t_ext_rt_o2.o") "Type error"))))
     (list ext-dead-ok ext-unbound-ok ext-arity-ok ext-type-ok)))
 
+;; Native libraries with export-c must retain unreferenced functions only with --no-shake, even for a pure leaf.
+(def- c6-export-c-retention ((alien str) (dir str) (target str) (live bool)) -> bool (!exec !fs-ro !fs-rw)
+  (let* ((stem (cat dir "/expc-" target (if live "-live" "-leaf")))
+         (src (cat stem ".aln")) (obj (cat stem ".o")) (all (cat stem "-all.o"))
+         (sentinel "C6_UNREACHABLE_OBJECT_SENTINEL")
+         (_w (write-file src (cat (if live
+                                    "(def entry ((x i64)) -> i64 !io (print x) x)\n"
+                                    "(def entry ((x i64)) -> i64 (fx+ x 1))\n")
+                               "(def- retained () -> str \"" sentinel "\")\n"
+                               "(export-c \"c6_entry\" entry ((x i64)) -> i64)\n")))
+         (opts (list alien "-O2" "--target" target "--lib" "--file" src))
+         (r (sys-exec (append opts (list "--out-obj" obj)) ""))
+         (a (sys-exec (append opts (list "--no-shake" "--out-obj" all)) "")))
+    (and (fx= (car r) 0) (fx= (car a) 0) (not (bin-has-p obj sentinel)) (bin-has-p all sentinel))))
+
+;; Check backend root selection before the frontend has had any chance to remove dead definitions.
+(def- c6-callback-backend-ok () -> bool !exec
+  (let* ((e (sys-exec (list "printenv" "SELFTEST_COMPILER") ""))
+         (bin (if (fx= (car e) 0) (sub (cadr e) 0 (fx- (len (cadr e)) 1)) "./build/alien-compiler-selftest"))
+         (r (sys-exec (list bin "--call" "xa-obj-callback-root-selftest") "")))
+    (and (fx= (car r) 0) (equal (cadr r) "t\n"))))
+
 ;; Run Wave C6 soundness regressions for standalone modules with internal impl/dyn, non-runtime top-level
 ;; declarations, internal ffi-callback / --no-shake preservation, and --strict-types dead-code diagnostics under FFI.
 (def- run-c6-soundness-checks ((alien str) (dir str)) -> (list bool) (!exec !fs-ro !fs-rw)
-  (let* (;; 13: Standalone (module ...) with internal (impl ...) and pack-dyn retains all exports.
+  (let* (;; Callback-only flat units keep public siblings unless an explicit export list excludes them.
+         (cb-src (cat dir "/explicit_cb.aln")) (cb-all (cat dir "/public_cb.o")) (cb-exp (cat dir "/explicit_cb.o"))
+         (cb-body (cat "(def cb-fn ((x i64)) -> i64 (fx+ x 1))\n"
+                       "(def sibling () -> str \"C6_CB_SIBLING\")\n"
+                       "(def- dead () -> str \"C6_CB_PRIVATE\")\n"
+                       "(def entry-fn () -> i64 !ffi (ffi-callback cb-fn ((v i64)) -> i64))\n"))
+         (cb-opts (list alien "-O2" "--lib" "--file" cb-src "--out-obj"))
+         (_cb-all (write-file cb-src cb-body)) (cb-r1 (sys-exec (append cb-opts (list cb-all)) ""))
+         (_cb-exp (write-file cb-src (cat cb-body "(export entry-fn)\n"))) (cb-r2 (sys-exec (append cb-opts (list cb-exp)) ""))
+         (cb-ok (and (fx= (car cb-r1) 0) (fx= (car cb-r2) 0) (bin-has-p cb-all "C6_CB_SIBLING")
+                     (not (bin-has-p cb-all "C6_CB_PRIVATE")) (not (bin-has-p cb-exp "C6_CB_SIBLING"))))
+         ;; 13: Standalone (module ...) with internal (impl ...) and pack-dyn retains all exports.
          (s13 (cat dir "/t_solo_impl_dyn.aln"))
          (b13 (cat dir "/t_solo_impl_dyn"))
          (_w13 (write-file s13
@@ -151,6 +184,7 @@
                   (cat "(module abi_m (export entry-fn cb-fn other-fn)\n"
                        "  (def cb-fn ((x i64)) -> i64 (fx+ x 1))\n"
                        "  (def other-fn () -> str \"C6_SOLO_CB_LIVE_SENTINEL\")\n"
+                       "  (def- dead-private () -> str \"C6_SOLO_CB_PRIVATE_SENTINEL\")\n"
                        "  (def entry-fn ((x i64)) -> i64 !ffi\n"
                        "    (let ((p (ffi-callback cb-fn ((v i64)) -> i64))) (if (fx= p 0) 0 (fx+ x 5)))))\n")))
          (r15a (sys-exec (list alien "-O2" "--lib" "--file" s15a "--out-obj" o15a) ""))
@@ -168,7 +202,12 @@
                        "(def main () -> i64 !ffi (am/entry-fn 37))\n")))
          (r15b (sys-exec (list alien "-O2" "--file" s15b "--out-obj" o15b) ""))
          (r15b-ns (sys-exec (list alien "-O2" "--no-shake" "--file" s15b "--out-obj" o15b-ns) ""))
-         (cb-roots-ok (and (fx= (car r15a) 0) (bin-has-p o15a "C6_SOLO_CB_LIVE_SENTINEL")
+         (cb-roots-ok (and (c6-callback-backend-ok) cb-ok (fx= (car r15a) 0) (bin-has-p o15a "C6_SOLO_CB_LIVE_SENTINEL")
+                           (not (bin-has-p o15a "C6_SOLO_CB_PRIVATE_SENTINEL"))
+                           (c6-export-c-retention alien dir "x86_64-linux" nil)
+                           (c6-export-c-retention alien dir "x86_64-linux" t)
+                           (c6-export-c-retention alien dir "aarch64-linux" nil)
+                           (c6-export-c-retention alien dir "aarch64-linux" t)
                            (fx= (car r15b) 0) (bin-has-p o15b "C6_OBJ_CB_API_SENTINEL")
                            (not (bin-has-p o15b "C6_OBJ_CB_DEAD_SENTINEL"))
                            (fx= (car r15b-ns) 0) (bin-has-p o15b-ns "C6_OBJ_CB_API_SENTINEL")

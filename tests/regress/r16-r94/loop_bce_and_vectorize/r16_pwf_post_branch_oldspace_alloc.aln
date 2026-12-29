@@ -78,13 +78,23 @@
   (let ((j (string-find s pat i)))
     (if (fx< j 0) acc (count-of s pat (fx+ j 1) (fx+ acc 1)))))
 
-;; True when function `name` of dump `txt` carries a loop flag (`pwfc-`) and tests a flag at least `want` times,
-;; or proves writability once per loop entry instead (an `lv-wdisp` writable-dispatch block).
+;; Validate a PTW wrapper's guarded dispatch and its store-only worker, not merely the worker's name.
+(def- ptw-flagged ((txt str) (name str) (f str)) -> bool
+  (let* ((worker (fn-text txt (cat name "__pwf")))
+         (end (string-find f "\n    (block entry " 0))
+         (guard (if (fx> end 0) (sub f 0 end) "")))
+    (and (fx> (len worker) 0) (fx= (count-of guard "rt_w1d_vec_writable" 0 0) 1)
+         (fx>= (string-find guard "(l.eq ptw_t " 0) 0) (fx>= (string-find guard "(l.eq ptw_st " 0) 0)
+         (fx>= (string-find guard (cat "(tailcall (sym " name "__pwf)") 0) 0)
+         (fx>= (string-find worker "(attrs loop-header)" 0) 0) (fx>= (string-find worker "(l.storex " 0) 0)
+         (fx< (string-find worker "rt_w1d_vec_writable" 0) 0) (fx< (string-find worker "vec_set" 0) 0))))
+
+;; True when a carried flag, writable dispatch or fully verified PTW clone removes per-trip ownership probes.
 (def- flagged ((txt str) (name str) (want i64)) -> bool
   (let ((f (fn-text txt name)))
     (and (fx> (len f) 0)
          (or (and (fx>= (string-find f "pwfc-" 0) 0) (fx>= (count-of f "(l.eq pwf_" 0 0) want))
-             (fx>= (string-find f "lv-wdisp" 0) 0)))))
+             (fx>= (string-find f "lv-wdisp" 0) 0) (ptw-flagged txt name f)))))
 
 ;; True when function `name` of dump `txt` exists and carries no loop flag.
 (def- unflagged ((txt str) (name str)) -> bool

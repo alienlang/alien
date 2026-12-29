@@ -48,7 +48,7 @@
     (wdx-expect (list bin "--call" "main") 0 "43\n")
     (sys-unlink star)
     (wdx-expect (list "/bin/ln" "-s" "--" stamp star) 0 "")
-    (wdx-expect link 1 "XAO cache must be a private")
+    (wdx-expect link 1 "XAO cache entry is a symlink or not a regular single-link user-owned file")
     (wdx-expect (list bin "--call" "main") 0 "43\n")))
 
 ;; The '=' in a cache path must not be interpreted as an env assignment on cold or warm runs.

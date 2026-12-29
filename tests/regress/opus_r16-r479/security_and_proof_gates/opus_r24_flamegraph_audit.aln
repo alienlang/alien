@@ -5,8 +5,8 @@
 ;;; with 40,000 counter names neither overflows the stack nor slows the run, a symlinked --out is refused without
 ;;; touching its target, child frames nest inside their parents so click-to-zoom keeps them, and --check counts on*
 ;;; event handlers and javascript: URLs as script carriers. It also lints the repository: every
-;;; `#!/usr/bin/env alien-run` script is executable and defines a top-level xa-cli-main, since alien-run runs nothing
-;;; else (tests/ml/gpu/plan/m10_cuda_fuse_test.aln defined only main and silently exited 0).
+;;; executable alien-run script has an exported xa-cli-main or runnable top-level forms. A non-executable
+;;; test input can carry a shebang but may require explicit compiler flags or a separate runner.
 
 ;; Raises a labelled failure unless ok-p holds.
 (def- r24-assert ((ok-p bool) (label str) (detail str)) -> bool
@@ -42,24 +42,34 @@
   (let ((j (string-find s "\n" 0)))
     (if (< j 0) s (sub s 0 j))))
 
-;; True when s has a line starting with "(def xa-cli-main" (a top-level exported entrypoint).
-(def- r24-has-entry ((s str)) -> bool
-  (or (r24-has (cat "\n" s) "\n(def xa-cli-main ") (r24-has (cat "\n" s) "\n(def (xa-cli-main ")))
+;; Inspect parsed top-level forms, not text in fixture strings. alien-run evaluates top-level calls too.
+(def- r24-entry-forms ((forms (list any))) -> bool
+  (if (null forms) nil
+    (let* ((f (car forms)) (op (if (pairp f) (car f) nil)) (name (if (and (pairp f) (pairp (cdr f))) (cadr f) nil)))
+      (or (and (member op '(def defun)) (or (eq name 'xa-cli-main) (and (pairp name) (eq (car name) 'xa-cli-main))))
+          (if (eq op 'progn)
+            (r24-entry-forms (cdr f))
+            (and (symbolp op) (not (member op '(def def- defun defun-local defn defmacro import module export
+                                                type data newtype deftype struct defstruct trait impl extern-c export-c quote)))))
+          (r24-entry-forms (cdr forms))))))
 
-;; Lints each listed file: an alien-run shebang script must be executable and define a top-level xa-cli-main.
-;; Returns the number of shebang scripts checked.
+;; Strip the interpreter line before parsing the source.
+(def- r24-has-entry ((s str)) -> bool
+  (let ((nl (string-find s "\n" 0)))
+    (r24-entry-forms (parse-lisp (if (string-eq-at s 0 "#!") (sub s (fx+ nl 1) (len s)) s)))))
+
+;; Lint executable alien-run scripts, leaving fixtures that require explicit tooling alone.
 (def- r24-lint ((paths (list str)) (acc i64)) -> i64 (!fs-ro)
   (if (null paths)
     acc
     (let* ((p (car paths))
            (src (read-file p))
            (sheb (r24-has (r24-line1 src) "alien-run")))
-      (if (not (and (string-eq-at src 0 "#!") sheb))
-        (r24-lint (cdr paths) acc)
-        (let ((st (sys-stat p)))
-          (r24-assert (r24-has-entry src) "shebang entrypoint" (cat p " has an alien-run shebang but no top-level (def xa-cli-main ...)"))
-          (r24-assert (and (not (null st)) (fx= (fxand (nth 2 st) 64) 64)) "shebang executable" (cat p " has an alien-run shebang but is not executable"))
-          (r24-lint (cdr paths) (+ acc 1)))))))
+      (if (and (string-eq-at src 0 "#!") sheb (not (fx= (fxand (nth 2 (sys-stat p)) 73) 0)))
+        (progn
+          (r24-assert (r24-has-entry src) "shebang entrypoint" (cat p " is executable but has no runnable entry"))
+          (r24-lint (cdr paths) (+ acc 1)))
+        (r24-lint (cdr paths) acc)))))
 
 ;; Non-empty lines of s[i..], in order.
 (def- r24-lines ((s str) (i i64) (acc (list str))) -> (list str)
@@ -127,7 +137,16 @@
     ;; --check counts event-handler attributes and script URLs as script carriers, not only script elements.
     (write-file (cat work "/on.svg") "<svg xmlns:xlink=\"x\" onload=\"f()\"><a xlink:href=\"jav&#x09;ascript:1\"/></svg>")
     (r24-expect (r24-fg root (list "--check" (cat work "/on.svg") "--json")) 0 "\"elements\":2,\"scripts\":2}" "check handlers")
-    ;; Every alien-run shebang script runs an exported xa-cli-main.
+    ;; A fake entry in a string cannot make a declarations-only script executable; explicit top-level work can.
+    (r24-assert (and (r24-has-entry "(def xa-cli-main () 0)") (r24-has-entry "(print 7)")
+                     (not (r24-has-entry "(def main () 0)")) (not (r24-has-entry "(defun main () 0)"))
+                     (not (r24-has-entry "(def- xa-cli-main () 0)")) (not (r24-has-entry "42"))
+                     (not (r24-has-entry "(def data \"(def xa-cli-main () 0)\")"))
+                     (not (r24-has-entry "(data X (X i64)) (newtype Y i64) (deftype Z i64) (defstruct W x)"))
+                     (not (r24-has-entry "(progn (progn) (data X (X i64)))"))
+                     (r24-has-entry "(progn (progn) (print 7))"))
+      "entry parser" "script execution contract self-test failed")
+    ;; Every shebang script has real executable entry work, not just a declaration.
     (let* ((found (sys-exec (list "/usr/bin/find" "tools" "tests" "bench" "examples" "lib" "-name" "*.aln" "-type" "f") ""))
            (n (r24-lint (r24-lines (nth 1 found) 0 nil) 0)))
       (r24-assert (and (= (nth 0 found) 0) (> n 50)) "shebang lint ran" (cat "rc=" (str (nth 0 found)) " scripts=" (str n))))

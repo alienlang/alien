@@ -286,7 +286,7 @@
   (if (null term)
     nil
     (let ((opstr (str (xa-air-term-op term))) (targs (xa-air-term-args term)))
-      (and (null (xa-air-term-attrs term))
+      (and (null (xa-air-term-semantic-attrs term))
            (xa-xis-ops-no-imm-data-p targs)
            (xa-air-opt-h-inline-term-refs-valid-p targs blkidx)
            (cond ((equal opstr "ret") (fx= (xa-list-len targs) nrets))
@@ -440,7 +440,7 @@
 ;; Devirtualize a tailcall to a side-table `.xis` leaf ONLY when static param types & facts match (preserving `call.u`).
 (def- xa-xis-devirt-blk (blk caller-name caller-rets cand-map valtbl)
   (let ((tm (xa-air-blk-term blk)))
-    (if (or (null tm) (not (null (xa-air-term-attrs tm))))
+    (if (or (null tm) (not (null (xa-air-term-semantic-attrs tm))))
       blk
       (let* ((op (str (xa-air-term-op tm))) (ta (xa-air-term-args tm))
              (cn (if (and (or (equal op "tailcall") (equal op "tailcall.u")) (pairp ta) (eq (xa-air-v-op-tag (car ta)) 'imm-sym))
@@ -450,7 +450,7 @@
                  (xa-xis-args-facts-ok-p (cdr ta) (xa-air-blk-params (vec-ref (xa-air-fn-blocks cal) 0)) valtbl))
           (let* ((rn (cat "__xis_tc_" (str (xa-air-blk-id blk))))
                  (cop (if (equal op "tailcall.u") "call.u" "call"))
-                 (ci (xa-air-mk-inst (list (list rn (car caller-rets))) cop ta nil (xa-air-term-src tm) nil))
+                 (ci (xa-air-mk-inst (list (list rn (car caller-rets))) cop ta nil (xa-air-term-src tm) (xa-air-term-attrs tm)))
                  (oi (xa-air-blk-insts blk))
                  (ni (xa-air-list-to-vec (reverse (cons ci (xa-air-l-small-vec-push oi 0 (vec-len oi) nil))))))
             (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) ni
@@ -470,7 +470,7 @@
           (let ((top (if (equal lop "call.u") "tailcall.u" "tailcall")))
             (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
               (xa-xis-slice-insts oi 0 (fx- ni 1) nil)
-              (xa-air-mk-term top (xa-air-inst-args li) (xa-air-inst-src li) nil) (xa-air-blk-attrs blk)))
+              (xa-air-mk-term top (xa-air-inst-args li) (xa-air-inst-src li) (xa-air-inst-attrs li)) (xa-air-blk-attrs blk)))
           blk)))))
 
 (def- xa-xis-revert-unspliced-blks (blks i n acc chg)

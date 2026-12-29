@@ -56,6 +56,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - `-O2` AIR-L upper-bound analysis indexes its transfer instructions once and only revisits functions that can
   contribute facts. Return-fact stamping avoids work on non-call instructions, and dominator cleanup uses the
   existing SSA definition index instead of rebuilding it. The optimization rules are unchanged.
+- **Stage 0 and Phase 23:** The regression runner derives the Stage 0 tool names from the VM's dispatch table and reports
+  skips emitted by Phase 23 children. The executable bit was added to one test whose shebang was verified to build and
+  run. The sandbox freeze test now distinguishes an out-of-memory trap at the first send from failures during setup.
+- **Borrowed tail calls and native libraries:** Borrow metadata no longer prevents tail-call inlining or mutual recursion
+  from becoming a loop, and is not emitted in AIR-L. Native `export-c` libraries honor `--no-shake`; callback-only
+  libraries use the ordinary Alien export roots when shaking.
+
 - **`make compiler-fast` links again:** `alien-link` wrote every ELF file from one string, so it stopped with `String length
   limit exceeded` when the per-module compiler grew past 64 MiB. It now writes a larger image in blocks of 32 MiB. The
   compiler also expands all of its own macros on the host again. The packed runtime tables had sent its whole macro wave

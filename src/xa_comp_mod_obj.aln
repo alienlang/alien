@@ -68,7 +68,8 @@
          (std-roots (xa-append-fast ent-roots (xa-append-fast cb-roots (xa-append-fast exp-roots std-roots0))))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
          (mod1o (xa-otel-frontend-stage mod1u nil nil))
-         (mod1k (xa-air-shake-mod-u mod1o shk std-roots has-user-std mod-info))
+         (mod1k (if (null shk) (xa-trm-keep-impls mod1o)
+                  (xa-air-shake-mod-u mod1o shk std-roots has-user-std mod-info)))
          (has-exp (xa-air-shake-info-exp mod-info))
          (dchg (xa-air-check-dropped-user-fns-u mod1o mod1k has-exp))
          (mod1s (if has-exp mod1k (xa-fncap-ctx-whole mod1k dchg)))
@@ -76,7 +77,10 @@
                    (if (or (null shk) (null (xa-cmod-caps mod1s)))
                      mod1s
                      (xa-check-fn-caps-mod mod1s t))))
-         (mod1c (xa-otel-check-post-shake-caps mod1c0))
+         (mod1c1 (xa-otel-check-post-shake-caps mod1c0))
+         (u0 (xa-cmod-utbl mod1c1)) (u1 (if (null shk) (xa-sb-put " ?no_shake" t u0) u0))
+         (lib-exports (if (and has-exp (null exps) (pairp cbs)) (xa-cmod-xcmexports mod1c1) nil))
+         (mod1c (xa-cmod-set-utbl mod1c1 (if (null lib-exports) u1 (xa-sb-put " ?obj_lib_exports" lib-exports u1))))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil)))
     (xa-air-prep-cmod-canon-tail mod1c mres0 o2)))
 ;; Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).

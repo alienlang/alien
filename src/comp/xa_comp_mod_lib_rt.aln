@@ -204,7 +204,8 @@
 
 ;; Fail-closed O(|exp-ir| + E) predicate: returns `exp-map` when pure-leaf GC-free `--lib` holds, else `nil`.
 (def- xa-lrt-pure-leaf-lib-map (lib-p cmod lmod exps exts cbs exp-ir tags-m u-refs0 td isa)
-  (let ((win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))) (if (and lib-p (null exts) (null cbs) (not (xa-tgt-alienos-p td))
+  (let ((win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))) (if (and lib-p (not (xa-cmod-no-shake-p cmod))
+             (null exts) (null cbs) (not (xa-tgt-alienos-p td))
              (not (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding"))
              (not (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-o0")) (not (xa-cmod-sandbox-p cmod)) (null (xa-cmod-xcmprof cmod))
              (not (xa-obj-refs-use-eb-p u-refs0)) (xa-lrt-cmod-no-init-p cmod)) (let ((exp-map (xa-lrt-index-exp-ir exps exp-ir isa)))

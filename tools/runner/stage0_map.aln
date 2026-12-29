@@ -1,0 +1,70 @@
+;; Scan only actual VM registration syntax, including the bounded builtin table.
+(module runner.stage0_map
+  (import str :as s)
+  (export scan self-test)
+
+  ;; Skip horizontal whitespace between C registration tokens.
+  (def- hws ((ln str) (i i64)) -> i64
+    (if (and (fx< i (len ln)) (or (fx= (byte ln i) 32) (fx= (byte ln i) 9)))
+      (hws ln (fx+ i 1)) i))
+
+  ;; Collect literal names after prefix, accepting only a quoted first argument.
+  (def- names ((ln str) (prefix str) (pos i64) (have (map str bool))) -> (map str bool)
+    (let ((hit (string-find ln prefix pos)))
+      (if (fx< hit 0) have
+        (let ((p (hws ln (fx+ hit (len prefix)))))
+          (if (and (fx< p (len ln)) (fx= (byte ln p) 34))
+            (let ((q (bytes-find-byte ln (fx+ p 1) 34)))
+              (if (fx< q 0) have
+                (names ln prefix (fx+ q 1)
+                  (if (and (fx> q (fx+ p 1)) (fx< (hws ln (fx+ q 1)) (len ln))
+                           (fx= (byte ln (hws ln (fx+ q 1))) 44))
+                    (put have (sub ln (fx+ p 1) q) t) have))))
+            (names ln prefix (fx+ hit (len prefix)) have))))))
+
+  ;; Retain the registration tokens and literals, not anything inside C comments.
+  (def- uncomment ((ln str) (i i64) (start i64) (quote-byte i64) (block bool) (acc (list str))) -> (pair str bool)
+    (cond
+      ((fx>= i (len ln)) (cons (bytes-concat (reverse (if block acc (cons (sub ln start i) acc)))) block))
+      (block (let ((j (string-find ln "*/" i)))
+               (if (fx< j 0) (cons (bytes-concat (reverse acc)) t)
+                 (uncomment ln (fx+ j 2) (fx+ j 2) 0 nil acc))))
+      ((not (fx= quote-byte 0))
+       (let ((b (byte ln i)))
+         (if (and (fx= b 92) (fx< (fx+ i 1) (len ln)))
+           (uncomment ln (fx+ i 2) start quote-byte nil acc)
+           (uncomment ln (fx+ i 1) start (if (fx= b quote-byte) 0 quote-byte) nil acc))))
+      ((string-eq-at ln i "//") (cons (bytes-concat (reverse (cons (sub ln start i) acc))) nil))
+      ((string-eq-at ln i "/*") (uncomment ln (fx+ i 2) 0 0 t (cons " " (cons (sub ln start i) acc))))
+      (t (let ((b (byte ln i)))
+           (uncomment ln (fx+ i 1) start (if (or (fx= b 34) (fx= b 39)) b 0) nil acc)))))
+
+  ;; Table entries count only between k_builtins' declaration and its terminator.
+  (def- lines ((xs (list str)) (table bool) (block bool) (have (map str bool))) -> (map str bool)
+    (if (null xs) have
+      (let* ((clean (uncomment (car xs) 0 0 0 block nil))
+             (ln (car clean))
+             (start (s/contains ln " k_builtins[] = {"))
+             (active (or table start))
+             (next (and active (not (s/contains ln "};"))))
+             (h1 (names ln "reg_builtin(vm," 0 have))
+             (h2 (if active (names ln "{" 0 h1) h1)))
+        (lines (cdr xs) next (cdr clean) h2))))
+
+  ;; Return the set of registered names, not unrelated quoted C strings.
+  (def scan ((src str)) -> (map str bool)
+    (lines (s/split-lines src) nil nil (map)))
+
+  ;; Keep table scope, multiple entries, and legacy calls under the live gate.
+  (def self-test () -> bool
+    (let ((m (scan (cat "const char *decoy = \"outside\";\n"
+                     "static const struct { const char *name; int bid; } k_builtins[] = {\n"
+                     " {\"cons\", B_CONS}, { \"car\", B_CAR},\n"
+                     " // {\"line-comment\", B_CAR}, };\n"
+                     " /* {\"block-comment\", B_CAR},\n"
+                     " reg_builtin(vm, \"fake\", B_CAR); */ {\"cdr\", B_CDR}\n};\n"
+                     "{\"after\", B_AFTER};\nreg_builtin(vm, \"legacy\", B_LIST);\n"
+                     "reg_builtin(vm, k_builtins[i].name, k_builtins[i].bid);\n"))))
+      (and (fx= (len m) 4) (has m "cons") (has m "car") (has m "cdr") (has m "legacy")
+           (not (has m "outside")) (not (has m "after"))
+           (fx= (len (scan "{\"cons\", B_CONS};\n")) 0)))))

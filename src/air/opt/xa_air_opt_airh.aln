@@ -2357,14 +2357,15 @@
                     (str (xa-air-v-op-arg1 first)) nil))
              (callee (if (or (null cnm) (equal cnm caller-name)) nil (get cand-map cnm)))
              (nr (xa-list-len caller-rets))
-             (ok (and (not (null callee)) (null (xa-air-term-attrs term))
+             (ok (and (not (null callee)) (null (xa-air-term-semantic-attrs term))
                       (xa-air-opt-h-tc-devirt-ok-p callee caller-caps fac-m)
                       (fx>= nr 1) (fx<= nr 4) (equal caller-rets (xa-air-fn-rets callee)))))
         (if (not ok)
           (list blk used-names cnt)
           (let* ((tsrc (xa-air-term-src term))
                  (dr (xa-air-opt-h-tc-devirt-dsts caller-rets used-names cnt nil nil))
-                 (cattrs (if (fx>= nr 2) (list (list "mv-exact" t)) nil))
+                 (attrs (xa-air-term-attrs term))
+                 (cattrs (if (fx>= nr 2) (cons (list "mv-exact" t) attrs) attrs))
                  (call-ins (xa-air-mk-inst (nth 0 dr) "call" targs nil tsrc cattrs))
                  (old-insts (xa-air-blk-insts blk))
                  (new-insts (xa-air-list-to-vec
@@ -2483,9 +2484,10 @@
 
 ;; Drop only the truncation-only guard on a fixed scalar target; preserve all real type guards.
 (def- xa-air-opt-h-scalar-tail-term (term targets)
-  (if (and (not (null term)) (equal (xa-air-term-attrs term) '(("ret-guard" "any")))
+  (if (and (not (null term)) (equal (xa-air-term-semantic-attrs term) '(("ret-guard" "any")))
            (xa-air-opt-h-scalar-tail-target term targets))
-    (xa-air-mk-term (xa-air-term-op term) (xa-air-term-args term) (xa-air-term-src term) nil)
+    (xa-air-mk-term (xa-air-term-op term) (xa-air-term-args term) (xa-air-term-src term)
+      (xa-air-drop-attr-key (xa-air-term-attrs term) "ret-guard" nil))
     term))
 
 ;; Collect only changed blocks so a function with no specialized calls needs no metadata rebuild.

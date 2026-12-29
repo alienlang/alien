@@ -322,7 +322,7 @@
              (put tsites b 'tail-clo))
             ((and (equal op "tailcall") (pairp args)
                   (equal (xa-air-v-callee-name args) hof-name)
-                  (null (xa-air-term-attrs term))
+                  (null (xa-air-term-semantic-attrs term))
                   (xa-air-opt-h-inline-args-match-p (cdr args) hof-params vt)
                   (let ((a (nth idx (cdr args))))
                     (and (not (null a)) (eq (xa-air-v-op-tag a) 'var) (has aset (xa-air-v-op-arg1 a))))
@@ -592,7 +592,7 @@
                     (list nins (cdr sr) t)))))))))))
 ;; Attempts to specialize one `tailcall` terminator in `caller`; returns `(new-term st2 changed)`.
 (def- xa-air-ipa-hof-rw-tail (term caller caller-caps st)
-  (if (or (null term) (not (equal (str (xa-air-term-op term)) "tailcall")) (not (null (xa-air-term-attrs term))))
+  (if (or (null term) (not (equal (str (xa-air-term-op term)) "tailcall")) (not (null (xa-air-term-semantic-attrs term))))
     (list term st nil)
     (let ((args (xa-air-term-args term)) (vt (xa-air-fn-valtbl caller)))
       (if (not (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
@@ -1482,7 +1482,7 @@
            (top (if (null term) "" (xa-air-term-op term))))
       (if (or (equal top "tailcall.clo")
               (and (or (equal top "tailcall") (equal top "tailcall.u"))
-                   (equal (xa-air-term-attrs term) '(("ret-guard" "any"))))
+                   (equal (xa-air-term-semantic-attrs term) '(("ret-guard" "any"))))
               (xa-air-opt-par-has-kclo-insts-p insts 0 (vec-len insts)))
         t
         (xa-air-opt-par-has-kclo-blks-p blocks (fx+ b 1) nb)))))

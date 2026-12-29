@@ -10,6 +10,15 @@
       "(def- ratio ((sb &strbuf)) -> f64 (if (fx>= (strbuf-len sb) 4) 1.5 0.0))"
       "(def- bounds ((sb &strbuf)) -> (values i64 bool) (values (strbuf-len sb) t))"
       "(def- relend? ((sb &strbuf)) -> bool (fits? sb 4))"
+      "(def borrowed-leaf ((sb &strbuf) (n i64) (acc i64)) -> i64"
+      "  (if (fx<= n 0) acc (borrowed-leaf sb (fx- n 1) (fx+ acc n))))"
+      "(def borrowed-tail ((sb &strbuf) (n i64)) -> i64 (borrowed-leaf sb n 0))"
+      "(def- leaf-pair ((sb &strbuf) (x f64) (bias i64)) -> (values f64 bool)"
+      "  (values (f64+ x (f64 (fx+ (strbuf-len sb) bias))) t))"
+      "(def- mid-pair ((sb &strbuf) (x f64)) -> (values f64 bool) (leaf-pair sb x 0))"
+      "(def pos-split ((sb !strbuf) (x f64)) -> str"
+      "  (mv-let (v ok) (mid-pair sb x)"
+      "    (if (and ok (f64> v 0.0)) (strbuf-to-str sb) \"\")))"
       "(def- nonbor ((sb strbuf)) -> i64 (strbuf-len sb))"
       "(def- mixed ((a &strbuf) (b any)) -> i64 (fx+ (strbuf-len a) (if (strbufp b) 1 0)))"
       "(def pos-repro ((sb !strbuf)) -> str"
@@ -44,20 +53,32 @@
   (let ((sl (t20b-fn-slice txt fn)))
     (and (>= (string-find sl want 0) 0) (< (string-find sl forbid 0) 0))))
 
-;; Runs `./build/alien --emit-air-l <opt> --file <path>` and checks all 5 functions.
-(def- t20b-check-opt ((path str) (opt str)) -> (list bool) (!io !exec)
-  (let* ((r (sys-exec (list "./build/alien" "--no-macro-cache" "--emit-air-l" opt "--file" path) ""))
-         (out (cadr r)))
-    (list (t20b-fn-ok out "pos-repro" "rt_fbip_strbuf_to_str" "rt_b_strbuf_to_str")
-          (t20b-fn-ok out "pos-multi" "rt_fbip_strbuf_to_str" "rt_b_strbuf_to_str")
-          (t20b-fn-ok out "neg-after" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str")
-          (t20b-fn-ok out "neg-nonbor" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str")
-          (t20b-fn-ok out "neg-mixed" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str"))))
+;; Returns emitted AIR-L on success; empty text makes the checks fail on compilation errors.
+(def- t20b-emit ((path str) (opt str)) -> str (!io !exec)
+  (let ((r (sys-exec (list "./build/alien" "--no-macro-cache" "--emit-air-l" opt "--file" path) "")))
+    (if (= (car r) 0) (cadr r) "")))
 
-;; Emits AIR-L at -O1 and -O2 and verifies all positive and negative freeze invariants.
+;; Checks the existing positive and negative freeze invariants at -O1 and -O2.
+(def- t20b-check-freeze ((out str)) -> (list bool)
+  (list (t20b-fn-ok out "pos-repro" "rt_fbip_strbuf_to_str" "rt_b_strbuf_to_str")
+        (t20b-fn-ok out "pos-multi" "rt_fbip_strbuf_to_str" "rt_b_strbuf_to_str")
+        (t20b-fn-ok out "neg-after" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str")
+        (t20b-fn-ok out "neg-nonbor" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str")
+        (t20b-fn-ok out "neg-mixed" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str")))
+
+;; Checks that the public borrowed leaf loop is copied into its caller and that the split call still permits FBIP.
+(def- t20b-check-ipa ((out str)) -> (list bool)
+  (list (t20b-fn-ok out "borrowed-tail" "(l.add " "(tailcall")
+        (and (>= (string-find (t20b-fn-slice out "pos-split") "(call (sym __ipa_ret_" 0) 0)
+             (t20b-fn-ok out "pos-split" "rt_fbip_strbuf_to_str" "rt_b_strbuf_to_str"))))
+
+;; Emits AIR-L at -O1, -O2 and -Os to check freeze and borrow-aware IPA.
 (def main () -> (list (list bool)) (!io !fs !exec !try)
   (let* ((path (cat "/tmp/alien_t20_borrow_fbip_" (cat (str (sys-time-ns)) ".aln")))
          (_w (write-file path (t20b-src)))
-         (res (list (t20b-check-opt path "-O1") (t20b-check-opt path "-O2")))
+         (o1 (t20b-emit path "-O1"))
+         (o2 (t20b-emit path "-O2"))
+         (os (t20b-emit path "-Os"))
+         (res (list (t20b-check-freeze o1) (t20b-check-freeze o2) (t20b-check-ipa o2) (t20b-check-ipa os)))
          (_rm (xa-try (lambda () (sys-unlink path)))))
     res))

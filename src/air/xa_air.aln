@@ -301,6 +301,12 @@
     ((vecp tm) (vec-ref tm 4))
     ((pairp tm) (let ((t1 (cdr tm))) (if (pairp t1) (nth 3 t1) nil)))
     (t nil)))
+
+;; Borrow masks inform escape analysis but do not change the terminator's control flow or ABI.
+(def xa-air-term-semantic-attrs (tm)
+  (let ((attrs (xa-air-term-attrs tm)))
+    (if (and (pairp attrs) (xa-air-v-get-attr attrs "bmask"))
+      (xa-air-ipa-drop-bmask attrs nil) attrs)))
 ;;; ============================================================================
 ;;; 2. Types, Constants, Effects, Capabilities, Traps, Orderings
 ;;; ============================================================================

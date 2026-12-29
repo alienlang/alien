@@ -1054,3 +1054,17 @@
                         (cons 'tags (if eh '(0) nil)) '(memory 2 2) (cons 'globals (xa-be-wasm-globals 126976 0 0 (map)))
                         (cons 'exports (nth 2 r)) (cons 'names (nth 3 r))))))
     (xa-obj-write-file (nth 1 av) bytes) 0))
+
+;; Feed native library shaking untrimmed AIR-L to test the backend roots independently of frontend DCE.
+(def xa-obj-callback-root-selftest ()
+  (let* ((m '(air-mod "cb" nil ((air-fn "public" nil nil 0 0 #() nil nil nil nil)
+                               (air-fn "private" nil nil 0 0 #() nil nil nil nil)
+                               (air-fn "callback" nil nil 0 0 #() nil nil nil nil)) nil))
+         (cm (xa-cmod-upd (xa-cmod-new) :funord '("public" "private" "callback")
+               :locals (xa-sb-put "private" t (xa-sb-put "callback" t nil))))
+         (cm-exp (xa-cmod-set-utbl cm (xa-sb-put " ?obj_lib_exports" '("private" "callback") (xa-cmod-utbl cm))))
+         (cbs '((nil "callback")))
+         (implicit (nth 1 (xa-obj-shake-user-lmod-pair m cm nil (map) t nil cbs)))
+         (explicit (nth 1 (xa-obj-shake-user-lmod-pair m cm-exp nil (map) t nil cbs))))
+    (and (has implicit "public") (has implicit "callback") (not (has implicit "private"))
+         (has explicit "private") (has explicit "callback") (not (has explicit "public")))))

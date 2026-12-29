@@ -280,6 +280,44 @@
                          (cat "got=" (cat (s/trim (vec-ref r 1)) (cat " err=" (vec-ref r 2)))))))))
         (fx+ f1 f2)))))
 
+;; Borrowing must not block mutual-tail fusion or inlining the one-line forwarding wrapper.
+(def- borrowed-tail-src ((ty str)) -> str
+  (cat "(def- ping ((v " ty ") (n i64) (a i64)) -> i64\n"
+       "  (if (fx<= n 0) a (pong v (fx- n 1) (fx+ a 1))))\n"
+       "(def- pong ((v " ty ") (n i64) (a i64)) -> i64\n"
+       "  (if (fx<= n 0) a (ping v (fx- n 1) (fx+ a 2))))\n"
+       "(def- leaf ((v " ty ") (n i64)) -> i64 (fx+ n 7))\n"
+       "(def wrap ((v " ty ") (n i64)) -> i64 (leaf v n))\n"
+       "(print (list (ping (i64-vec-make 2 0) 50000 0) (wrap (i64-vec-make 2 0) 5)))\n"))
+
+;; Require identical AIR-L, no borrow metadata, and an actual loop rather than a mutual tail call at -O2.
+(def- check-borrowed-air ((alien str) (comp str) (src str) (plain str) (opt str)) -> i64 (!io !exec)
+  (let* ((args (list alien "--compiler" comp opt "--emit-air-l" "--file"))
+         (a (sh/exec-cmd (append args (list src)) ""))
+         (b (sh/exec-cmd (append args (list plain)) ""))
+         (air (at a 1)))
+    (ck400 (and (fx= (at a 0) 0) (fx= (at b 0) 0) (equal air (at b 1))
+                (s/contains air "(func wrap ") (not (s/contains air "(sym leaf)"))
+                (not (s/contains air "(attr bmask "))
+                (or (equal opt "-Os") (and (s/contains air "(jump entry ll0#") (not (s/contains air "(tailcall ")))))
+      (cat opt " borrowed/unborrowed AIR-L parity") (cat (at a 2) (at b 2)))))
+
+;; Run the same 50,000 borrowed mutual tail calls on native, emulated AArch64, and embedded Wasm without return_call.
+(def- check-borrowed-tail ((alien str) (comp str) (work str) (rjs str)
+                           (node (? str)) (bun (? str)) (qemu (? str))) -> i64 (!io !fs !exec)
+  (let* ((src (join-path work "borrowed.aln")) (plain (join-path work "unborrowed.aln"))
+         (_a (write-file src (borrowed-tail-src "&i64-vec"))) (_b (write-file plain (borrowed-tail-src "i64-vec")))
+         (want "(75000 12)") (opts (list "--compiler" comp "-O2" "--verify-ir"))
+         (n (build-run-bin alien src (join-path work "borrowed_x64") opts nil))
+         (x (ck400 (and (car n) (equal (cdr n) want)) "x86-64 borrowed mutual tail calls" (cdr n)))
+         (a (if (null qemu) (progn (print "[SKIP] AArch64 borrowed mutual tail calls: qemu-aarch64 not found") 0)
+              (let ((r (build-run-bin alien src (join-path work "borrowed_a64")
+                         (append opts (list "--target" "aarch64-linux")) (list qemu))))
+                (ck400 (and (car r) (equal (cdr r) want)) "AArch64 borrowed mutual tail calls" (cdr r)))))
+         (w (check-wasm-mode alien src (join-path work "borrowed.wasm") (append opts (list "--wasm-embedded"))
+              rjs node bun want "borrowed mutual tail calls, 50000 steps, --wasm-embedded")))
+    (fx+ x (fx+ a (fx+ w (fx+ (check-borrowed-air alien comp src plain "-O2") (check-borrowed-air alien comp src plain "-Os")))))))
+
 ;; Run full Wasm32 + AArch64 Track A/B verification suite inside workspace `work`.
 (def- run-suite ((alien str) (comp str) (irv str) (work str)) -> i64 (!io !fs !exec)
   (let* ((src (join-path work "corpus.aln"))
@@ -291,6 +329,7 @@
          (node (find-js-rt "NODE" "node"))
          (bun (find-js-rt "BUN" "bun"))
          (qemu (find-qemu))
+         (f-tc (check-borrowed-tail alien comp work rjs node bun qemu))
          (st-comp (tk/resolve-selftest-compiler))
          ;; 1. Compiler unit selftests for Track A & Track B positive + hostile-negative IR/bytecode cases
          (ut (sh/exec-cmd (list st-comp "--call" "xa-be-a64-opt-trackb-selftest") ""))
@@ -360,7 +399,7 @@
          (f-irv (ck400 (fx= (vec-ref ir-v 0) 0)
                     "alien-ir-verify --arch aarch64 (-O1/-O2 AIR + MIR)"
                     (cat (vec-ref ir-v 1) (vec-ref ir-v 2)))))
-    (fx+ f-ut (fx+ f-ux (fx+ f-uw (fx+ f-n1 (fx+ f-n2 (fx+ fw1 (fx+ fw2 (fx+ fw3 (fx+ fw4 (fx+ fw5 (fx+ fw6 (fx+ fo1 (fx+ fo2 (fx+ fo3 (fx+ fb1 (fx+ fb2 (fx+ f-uc (fx+ f-a64 f-irv))))))))))))))))))))
+    (fx+ (fx+ f-tc f-ut) (fx+ f-ux (fx+ f-uw (fx+ f-n1 (fx+ f-n2 (fx+ fw1 (fx+ fw2 (fx+ fw3 (fx+ fw4 (fx+ fw5 (fx+ fw6 (fx+ fo1 (fx+ fo2 (fx+ fo3 (fx+ fb1 (fx+ fb2 (fx+ f-uc (fx+ f-a64 f-irv))))))))))))))))))))
 
 ;; Entrypoint creating an isolated workspace and running all Wasm32 + AArch64 codegen regression checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

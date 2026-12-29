@@ -539,7 +539,7 @@
 (def xat-dm-cold-compile (comp lp bp o2) !exec
   (let* ((entry (if o2 "xa-compile-air-m4b-elf-o2" "xa-compile-air-m4b-elf-packed"))
          (r (sys-exec (list comp "--call" entry "--aln-file-arg" lp "--out-elf" bp) "")))
-    (values (fx= (car r) 0) (cat (cadr r) (nth 2 r)))))
+    (values (fx= (car r) 0) (cat (cadr r) "\n" (nth 2 r)))))
 
 ;; Compile via warm daemon if live; returns (values ok msg dm-still-healthy).
 ;; On transport failure / 60s timeout, immediately stops the wedged daemon and returns dm-healthy=nil

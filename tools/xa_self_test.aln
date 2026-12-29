@@ -599,7 +599,7 @@
 
 ;; Unified worker actor: handles both Phase 0..22 subprocess buckets and Phase 23 regress units
 ;; in the same pool of `jobs` workers so zero cores sit idle on the tail!
-(def xat-unified-worker (parent wid self-exe base-args comp eval-bin qemu td dm dm-tried) (!actors !fs !net !exec !try)
+(def xat-unified-worker (parent wid self-exe base-args comp eval-bin qemu td dm dm-tried) (!io !actors !fs !net !exec !try)
   (let ((job (recv)))
     (cond
       ((null job) (progn (xat-dm-stop dm) nil))
@@ -633,7 +633,7 @@
          (xat-unified-worker parent wid self-exe base-args comp eval-bin qemu td dm3 tried2))))))
 
 ;; Spawn and monitor `n` unified pool workers that run both self-test phase buckets and regression units.
-(def xat-unified-spawn-workers (parent self-exe base-args comp eval-bin qemu td n acc) (!actors !fs !net !exec !try)
+(def xat-unified-spawn-workers (parent self-exe base-args comp eval-bin qemu td n acc) (!io !actors !fs !net !exec !try)
   (if (fx<= n 0)
     acc
     (let ((pid (spawn xat-unified-worker (list parent n self-exe base-args comp eval-bin qemu td nil nil))))
@@ -828,6 +828,7 @@
          (comp (get cfg "compiler"))
          (eval-bin (get cfg "eval"))
          (jobs (get cfg "jobs"))
+         (sk-before (xat-skip-count td))
          (prep (xat-rg-prepare cfg td))
          (rg-ok (eq (at prep 0) 'ok))
          (rg-units (if rg-ok (at prep 2) nil))
@@ -839,15 +840,16 @@
          (pids (xat-unified-spawn-workers (self) self-exe base-args comp eval-bin rg-qemu td nw nil)))
     (bind (rem pend active) (xat-rg-dispatch-init pids all-jobs 0 (map))
       (bind (ph-map rg-map) (xat-unified-pool-loop rem pend nw (map) (map) active)
-        (let* ((base-res (xat-aggregate-buckets-sb 0 (xat-canonical-specs-22) td ph-map skip-boot 0 nil 0 0))
+        (let* ((child-skips (fx> (xat-skip-count td) sk-before))
+               (base-res (xat-aggregate-buckets-sb 0 (xat-canonical-specs-22) td ph-map skip-boot 0 nil 0 0))
                (npass0 (car base-res))
                (fails0 (cadr base-res))
                (nws0 (nth 2 base-res))
                (nps0 (nth 3 base-res))
                (sk0 (xat-skip-count td))
-               (rg-err (if rg-ok (xat-rg-aggregate prep rg-map td t0-rg) (at prep 1))))
+               (rg-err (if rg-ok (xat-rg-aggregate prep rg-map td t0-rg child-skips) (at prep 1))))
           (if (null rg-err)
-            (list (fx+ npass0 1) fails0 (if (fx> (xat-skip-count td) sk0) (fx+ nws0 1) nws0) nps0)
+            (list (fx+ npass0 1) fails0 (if (or child-skips (fx> (xat-skip-count td) sk0)) (fx+ nws0 1) nws0) nps0)
             (progn
               (print (cat "  [FAIL] " rg-err))
               (list npass0 (xat-append-list fails0 (list rg-err)) nws0 nps0))))))))

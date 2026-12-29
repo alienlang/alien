@@ -1730,7 +1730,7 @@
               (list "Built ") "Phase21 lib/macros.aln aarch64 build")
             (xat-rg-expect-line (xat-rg-timeout "120" (list qemu bin "--call" "test-lib16"))
               "(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"
-              "Phase21 lib/macros.aln newtype/let-result/let-some/do-with aarch64"))))
+              "Phase21 lib/macros.aln newtype/let-result/let-some/do-with aarch64" td))))
     (:fail (cli "--compiler" comp "--lib-dir" libd "--file" lib-bad3 "--run" "main")
      ("Type error") "Phase21 newtype rejects raw i64 for nominal wrapper")
     (:fail (cli "--compiler" comp "--lib-dir" libd "--file" lib-bad4 "--run" "main")
@@ -2175,29 +2175,35 @@
   (let ((nl (string-find s "\n" 0)))
     (if (fx< nl 0) (xat-rstrip-nl s) (xat-rstrip-nl (sub s 0 nl)))))
 
-;; Return the first stdout line of a subprocess result, falling back to stderr when stdout is empty.
-(def xat-rg-out-line (res)
-  (let ((o (xat-first-line (cadr res))))
-    (if (fx> (len o) 0) o (xat-first-line (nth 2 res)))))
+;; Optional-tier notices are diagnostics, not values. Still require a value and the original exit status.
+(def xat-rg-value-line (out)
+  (let ((line (xat-first-line out)) (nl (string-find out "\n" 0)))
+    (if (xat-startswith (xat-trim line) "[SKIP] ")
+      (if (fx< nl 0) "" (xat-rg-value-line (sub out (fx+ nl 1) (len out)))) line)))
 
-;; Invoke the compiler for a regression corpus case and return the raw `sys-exec` tuple.
-(def xat-rg-compile (comp entry lp bp) !exec
-  (sys-exec (list comp "--call" entry "--aln-file-arg" lp "--out-elf" bp) ""))
+;; Extract skips anywhere in a child stream, but not text quoting a skip partway through a line.
+(def- xat-rg-skip-lines (lines acc)
+  (if (null lines) (reverse acc)
+    (let ((ln (xat-trim (car lines))))
+      (xat-rg-skip-lines (cdr lines) (if (xat-startswith ln "[SKIP] ") (cons ln acc) acc)))))
 
-;; Compile must fail (rc != 0) and mention `sub` in stdout+stderr.
-(def xat-rg-expect-cerr (comp entry lp bp sub label) !exec
-  (let* ((r (xat-rg-compile comp entry lp bp))
-         (comb (cat (cadr r) (nth 2 r))))
-    (cond
-      ((fx= (car r) 0)
-       (cat label " expected compile failure containing '" sub "' but compilation succeeded"))
-      ((xat-contains comb sub) nil)
-      (t
-       (cat label " compile failed without '" sub "': " (xat-trunc comb 200))))))
+(def- xat-rg-skips-in (out)
+  (if (xat-contains out "[SKIP] ") (xat-rg-skip-lines (xat-split-lines-loop out 0 (len out) nil) nil) nil))
+
+;; Record child skips before checking values, independently for each stream.
+(def- xat-rg-forward-skips (out ref) (!io !fs)
+  (xat-forward-child-skips (xat-rg-skips-in out) ref))
+
+;; Preserve status and stdout/stderr for exact result/error validation.
+(def- xat-rg-exec (argv ref) (!io !fs !exec)
+  (let ((r (sys-exec argv "")))
+    (xat-rg-forward-skips (cadr r) ref)
+    (xat-rg-forward-skips (nth 2 r) ref)
+    r))
 
 ;; The evaluator must reject the program (rc != 0) with `sub` in stdout+stderr.
-(def xat-rg-expect-eval-cerr (argv sub label) !exec
-  (let* ((r (sys-exec argv ""))
+(def xat-rg-expect-eval-cerr (argv sub label ref) (!io !fs !exec)
+  (let* ((r (xat-rg-exec argv ref))
          (comb (cat (cadr r) (nth 2 r))))
     (cond
       ((fx= (car r) 0)
@@ -2207,9 +2213,9 @@
        (cat label " evaluator rejected without '" sub "': " (xat-trunc comb 200))))))
 
 ;; Value cases require rc 0; cases expecting a "LispError:" line require rc != 0.
-(def xat-rg-expect-line (argv exp label) !exec
-  (let* ((r (sys-exec argv ""))
-         (got (xat-rg-out-line r))
+(def xat-rg-expect-result (r exp label)
+  (let* ((out (xat-rg-value-line (cadr r)))
+         (got (if (fx> (len out) 0) out (xat-rg-value-line (nth 2 r))))
          (want-err (xat-startswith exp "LispError:")))
     (cond
       ((not (equal got exp))
@@ -2220,13 +2226,21 @@
        (cat label " expected a runtime error but exited rc=0"))
       (t nil))))
 
-;; Compile a regression case to an ELF binary and verify its `main` output line (optionally under 64KB GC).
-(def xat-rg-run-compiled (comp bin entry lp bp exp label gc) !exec
-  (or (xat-compile-elf comp entry lp bp label)
-      (xat-rg-expect-line (if gc
-                            (list bp "--gc-size" "65536" "--call" "main")
-                            (list bp "--call" "main"))
-                          exp label)))
+;; Check a live child after recording its optional-tier diagnostics.
+(def xat-rg-expect-line (argv exp label ref) (!io !fs !exec)
+  (xat-rg-expect-result (xat-rg-exec argv ref) exp label))
+
+;; Run inside Phase 23: diagnostics may not bypass the value or exit-status checks.
+(def xat-rg-output-self-test ()
+  (and (equal (xat-rg-skips-in " [SKIP] first\n(t nil)\ntext [SKIP] not a skip\n\t[SKIP] late\r\n[SKIP] last")
+              '("[SKIP] first" "[SKIP] late" "[SKIP] last"))
+       (null (xat-rg-expect-result '(0 " [SKIP] a64\n[SKIP] optional\n(t nil)\n[SKIP] late" "") "(t nil)" "self-test"))
+       (equal (xat-rg-value-line "[SKIP] no newline") "")
+       (not (null (xat-rg-expect-result '(0 "[SKIP] a64\n(nil nil)\n" "") "(t nil)" "self-test")))
+       (not (null (xat-rg-expect-result '(0 "[SKIP] a64\n" "") "(t nil)" "self-test")))
+       (not (null (xat-rg-expect-result '(1 "[SKIP] a64\n(t nil)\n" "") "(t nil)" "self-test")))
+       (null (xat-rg-expect-result '(1 "" "LispError: rejected\n") "LispError: rejected" "self-test"))
+       (not (null (xat-rg-expect-result '(0 "" "LispError: rejected\n") "LispError: rejected" "self-test")))))
 
 ;; Format one executed case/mode result as (err . log-line).
 (def xat-rg-note-line (name mode e)
@@ -2264,8 +2278,8 @@
   (cons "/usr/bin/timeout" (cons "-k" (cons "5" (cons secs argv)))))
 
 ;; Compile a case for AArch64 with `entry`; returns (values err runnable), checking a COMPILE-ERROR case's substring.
-(def xat-rg-a64-build (comp entry lp bp label cerr sub) !exec
-  (let* ((r (sys-exec (xat-rg-timeout "300" (list comp "--call" entry "--aln-file-arg" lp "--out-elf" bp)) ""))
+(def xat-rg-a64-build (comp entry lp bp label cerr sub) (!io !fs !exec)
+  (let* ((r (xat-rg-exec (xat-rg-timeout "300" (list comp "--call" entry "--aln-file-arg" lp "--out-elf" bp)) bp))
          (comb (cat (cadr r) (nth 2 r))))
     (cond
       (cerr
@@ -2279,15 +2293,15 @@
       (t (values nil t)))))
 
 ;; Run a built AArch64 binary under qemu-aarch64 on the default heap and, when `gc` is set, again on a 64 KiB heap.
-(def xat-rg-a64-exec (qemu bp exp label gc) !exec
-  (let ((e1 (xat-rg-expect-line (xat-rg-timeout "120" (list qemu bp "--call" "main")) exp label)))
+(def xat-rg-a64-exec (qemu bp exp label gc) (!io !fs !exec)
+  (let ((e1 (xat-rg-expect-line (xat-rg-timeout "120" (list qemu bp "--call" "main")) exp label bp)))
     (if (or (not (null e1)) (not gc))
       e1
       (xat-rg-expect-line (xat-rg-timeout "120" (list qemu bp "--gc-size" "65536" "--call" "main")) exp
-        (cat label " GC64K")))))
+        (cat label " GC64K") bp))))
 
 ;; Build and run one AArch64 optimization tier, unlinking bp afterwards. Returns nil on success, else an error string.
-(def xat-rg-run-a64-tier (comp qemu entry label lp bp exp cerr sub gc) (!fs !exec)
+(def xat-rg-run-a64-tier (comp qemu entry label lp bp exp cerr sub gc) (!io !fs !exec)
   (bind (e runnable) (xat-rg-a64-build comp entry lp bp label cerr sub)
     (let ((err (if (and (null e) runnable) (xat-rg-a64-exec qemu bp exp label gc) e)))
       (xat-safe-unlink bp)
@@ -2295,7 +2309,7 @@
 
 ;; One a64 unit: compile with the AArch64 entry the CLI uses for `--target aarch64-linux` and run under qemu-aarch64,
 ;; mirroring the header's x86-64 modes (`gc64k` adds a 64 KiB heap run, `o2` adds the -O2 entry). Returns nil or an error.
-(def xat-rg-run-a64 (comp qemu name lp bp exp cerr sub modes) (!fs !exec)
+(def xat-rg-run-a64 (comp qemu name lp bp exp cerr sub modes) (!io !fs !exec)
   (let* ((gc (xat-rg-has modes "gc64k"))
          (e1 (xat-rg-run-a64-tier comp qemu "xa-compile-air-a64-to-elf-packed" (cat "regress " name " [a64]")
                lp bp exp cerr sub gc)))
@@ -2417,6 +2431,7 @@
   (let* ((dir (xat-norm-dir (get cfg "regress-dir")))
          (st (xat-try-lstat dir)))
     (cond
+      ((not (xat-rg-output-self-test)) (vec 'err "regression output self-test failed"))
       ((null st)
        (vec 'err (cat "Regress: corpus directory '" dir "' missing (required in-repo test input)")))
       ((or (not (pairp st)) (not (fx= (fxand (nth 2 st) 61440) 16384)))
@@ -2446,7 +2461,7 @@
     (t (cat label " compile failed without '" sub "': " (xat-trunc comb 200)))))
 
 ;; Execute the standalone eval regression unit for one case without requiring a compiler daemon.
-(def xat-rg-exec-eval (eval-bin name lp exp cerr sub) (!fs !exec)
+(def xat-rg-exec-eval (eval-bin name lp exp cerr sub td) (!io !fs !exec)
   (list
     (cons "eval"
       (xat-rg-note-line name "eval"
@@ -2454,9 +2469,9 @@
           ((or (equal eval-bin "") (null (xat-stat-exists eval-bin)))
            (cat "regress " name " eval: alien-eval binary '" eval-bin "' not found (part of the toolchain; cannot skip)"))
           (cerr
-           (xat-rg-expect-eval-cerr (list eval-bin "--eval-file" lp "--call" "main") sub (cat "regress " name " eval")))
+           (xat-rg-expect-eval-cerr (list eval-bin "--eval-file" lp "--call" "main") sub (cat "regress " name " eval") td))
           (t
-           (xat-rg-expect-line (list eval-bin "--eval-file" lp "--call" "main") exp (cat "regress " name " eval"))))))))
+           (xat-rg-expect-line (list eval-bin "--eval-file" lp "--call" "main") exp (cat "regress " name " eval") td)))))))
 
 ;; Prepend SELFTEST_COMPILER & ALIEN_COMPILER via env when Phase 23 recorded a resolved selftest compiler under td.
 (def- xat-rg-wrap-st-env (td comp argv) !fs
@@ -2469,16 +2484,17 @@
 
 ;; Execute the x86-64 -O1 unit (o1 + gc64k sharing ONE -O1 compile).
 ;; Returns (values pairs dm-healthy).
-(def xat-rg-exec-o1 (dm comp td cid name lp exp cerr sub modes) (!fs !net !exec)
+(def xat-rg-exec-o1 (dm comp td cid name lp exp cerr sub modes) (!io !fs !net !exec)
   (let* ((m-o1 (xat-rg-has modes "o1"))
          (m-gc (xat-rg-has modes "gc64k"))
          (b1 (xat-path-join td (cat "rg_" (str cid) "_o1"))))
     (if (or m-o1 m-gc)
       (bind (ok0 comb0 dmh) (xat-dm-compile-ex dm comp lp b1 nil)
+        (xat-rg-forward-skips comb0 td)
         ;; If COMPILE-ERROR substring missed daemon's stripped error text, re-verify via cold compile.
         (bind (ok1 comb1)
           (if (and cerr (not ok0) (not (null dm)) (not (xat-contains comb0 sub)))
-            (xat-dm-cold-compile comp lp b1 nil)
+            (xat-rg-cold-with-skips comp lp b1 nil td)
             (values ok0 comb0))
           (let* ((r-o1
                    (if m-o1
@@ -2487,7 +2503,7 @@
                          (cond
                            (cerr (xat-rg-check-cerr-res ok1 comb1 sub (cat "regress " name " -O1")))
                            ((not ok1) (cat "regress " name " -O1 failed: " (xat-trunc comb1 240)))
-                           (t (xat-rg-expect-line (xat-rg-wrap-st-env td comp (list b1 "--call" "main")) exp (cat "regress " name " -O1"))))))
+                           (t (xat-rg-expect-line (xat-rg-wrap-st-env td comp (list b1 "--call" "main")) exp (cat "regress " name " -O1") td)))))
                      nil))
                  (r-gc
                    (if m-gc
@@ -2496,48 +2512,54 @@
                          (cond
                            (cerr (xat-rg-check-cerr-res ok1 comb1 sub (cat "regress " name " GC64K")))
                            ((not ok1) (cat "regress " name " GC64K failed: " (xat-trunc comb1 240)))
-                           (t (xat-rg-expect-line (xat-rg-wrap-st-env td comp (list b1 "--gc-size" "65536" "--call" "main")) exp (cat "regress " name " GC64K"))))))
+                           (t (xat-rg-expect-line (xat-rg-wrap-st-env td comp (list b1 "--gc-size" "65536" "--call" "main")) exp (cat "regress " name " GC64K") td)))))
                      nil)))
             (xat-safe-unlink b1)
             (let ((acc1 (if (null r-gc) nil (list r-gc))))
               (values (if (null r-o1) acc1 (cons r-o1 acc1)) dmh)))))
       (values nil (not (null dm))))))
 
+;; Forward cold diagnostic retries as separate invocations, without double-counting daemon output.
+(def- xat-rg-cold-with-skips (comp lp bp o2 td) (!io !fs !exec)
+  (bind (ok out) (xat-dm-cold-compile comp lp bp o2)
+    (xat-rg-forward-skips out td)
+    (values ok out)))
+
 ;; Compile and execute one regression case in `-O2` mode (using the daemon with cold-compile fallback on error-text mismatches) and clean up the binary.
-(def xat-rg-exec-o2 (dm comp td cid name lp exp cerr sub) (!fs !net !exec)
+(def xat-rg-exec-o2 (dm comp td cid name lp exp cerr sub) (!io !fs !net !exec)
   (let ((b2 (xat-path-join td (cat "rg_" (str cid) "_o2"))))
     (bind (ok0 comb0 dmh) (xat-dm-compile-ex dm comp lp b2 t)
+      (xat-rg-forward-skips comb0 td)
       (bind (ok2 comb2)
         (if (and cerr (not ok0) (not (null dm)) (not (xat-contains comb0 sub)))
-          (xat-dm-cold-compile comp lp b2 t)
+          (xat-rg-cold-with-skips comp lp b2 t td)
           (values ok0 comb0))
         (let ((e2 (cond
                     (cerr (xat-rg-check-cerr-res ok2 comb2 sub (cat "regress " name " -O2")))
                     ((not ok2) (cat "regress " name " -O2 failed: " (xat-trunc comb2 240)))
-                    (t (xat-rg-expect-line (xat-rg-wrap-st-env td comp (list b2 "--call" "main")) exp (cat "regress " name " -O2"))))))
+                    (t (xat-rg-expect-line (xat-rg-wrap-st-env td comp (list b2 "--call" "main")) exp (cat "regress " name " -O2") td)))))
           (xat-safe-unlink b2)
           (values (list (cons "o2" (xat-rg-note-line name "O2" e2))) dmh))))))
 
 ;; Compile a value case with `--no-typecheck` through compiler `entry`, run it (under `runner`, e.g. qemu-aarch64,
 ;; when non-empty) and, when `gc` is set, again on a 64 KiB heap; unlinks `bp`. Returns nil or an error string.
-(def xat-rg-notc-tier (comp runner entry label lp bp exp gc) (!fs !exec)
-  (let* ((r (sys-exec (xat-rg-timeout "300" (list comp "--call" entry "--aln-file-arg" lp "--out-elf" bp "--no-typecheck"))
-                      ""))
+(def xat-rg-notc-tier (comp runner entry label lp bp exp gc) (!io !fs !exec)
+  (let* ((r (xat-rg-exec (xat-rg-timeout "300" (list comp "--call" entry "--aln-file-arg" lp "--out-elf" bp "--no-typecheck")) bp))
          (pre (if (equal runner "") (list bp) (list runner bp)))
          (err (if (not (fx= (car r) 0))
                 (cat label " compile failed rc=" (str (car r)) ": " (xat-trunc (cat (cadr r) (nth 2 r)) 200))
-                (let ((e1 (xat-rg-expect-line (xat-rg-timeout "120" (append pre (list "--call" "main"))) exp label)))
+                (let ((e1 (xat-rg-expect-line (xat-rg-timeout "120" (append pre (list "--call" "main"))) exp label bp)))
                   (if (or (not (null e1)) (not gc))
                     e1
                     (xat-rg-expect-line (xat-rg-timeout "120" (append pre (list "--gc-size" "65536" "--call" "main")))
-                      exp (cat label " GC64K")))))))
+                      exp (cat label " GC64K") bp))))))
     (xat-safe-unlink bp)
     err))
 
 ;; The notc unit reruns a value case with `--no-typecheck`, which skips static checking but keeps every runtime
 ;; guard: x86-64 -O1 and -O2, then AArch64 -O1 and -O2 under qemu-aarch64 when present (`gc64k` in the header also
 ;; runs each -O1 binary on a 64 KiB heap). Returns nil or the first error string.
-(def xat-rg-exec-notc (comp qemu td cid name lp exp cerr modes) (!fs !exec)
+(def xat-rg-exec-notc (comp qemu td cid name lp exp cerr modes) (!io !fs !exec)
   (let* ((gc (xat-rg-has modes "gc64k"))
          (bp (xat-path-join td (cat "rg_" (str cid) "_notc")))
          (lbl (cat "regress " name " [notc"))
@@ -2558,7 +2580,7 @@
     (or (eq k 'o1) (eq k 'o2))))
 
 ;; Execute one regress work unit; returns (cons pairs dm-healthy).
-(def xat-rg-exec-unit (dm comp eval-bin qemu td unit) (!fs !net !exec)
+(def xat-rg-exec-unit (dm comp eval-bin qemu td unit) (!io !fs !net !exec)
   (let ((kind (at unit 2))
         (name (at unit 3))
         (lp (at unit 4))
@@ -2569,7 +2591,7 @@
         (cid (at unit 9)))
     (cond
       ((eq kind 'eval)
-       (cons (xat-rg-exec-eval eval-bin name lp exp cerr sub) (not (null dm))))
+       (cons (xat-rg-exec-eval eval-bin name lp exp cerr sub td) (not (null dm))))
       ((eq kind 'o1)
        (bind (ps h) (xat-rg-exec-o1 dm comp td cid name lp exp cerr sub modes)
          (cons ps h)))
@@ -2604,7 +2626,7 @@
       (t (list (cons "a64" (cons msg nil)))))))
 
 ;; Serial execution of all regress units with one warm daemon.
-(def xat-rg-serial-loop (units dm comp eval-bin qemu td res-map) (!fs !net !exec)
+(def xat-rg-serial-loop (units dm comp eval-bin qemu td res-map) (!io !fs !net !exec)
   (if (null units)
     (progn (xat-dm-stop dm) res-map)
     (let* ((u (car units))
@@ -2616,7 +2638,7 @@
 ;; Parallel worker for standalone Phase 23 (`--only 23` / `--phases 23`).
 ;; Lazily starts one private warm compiler daemon on its first o1/o2 unit and stops it on nil.
 ;; Actor worker executing regression cases on demand inside `xa-try` and sending results back to the pool.
-(def xat-rg-worker (parent wid comp eval-bin qemu td dm dm-tried) (!actors !fs !net !exec !try)
+(def xat-rg-worker (parent wid comp eval-bin qemu td dm dm-tried) (!io !actors !fs !net !exec !try)
   (let ((msg (recv)))
     (if (null msg)
       (progn (xat-dm-stop dm) nil)
@@ -2634,7 +2656,7 @@
         (xat-rg-worker parent wid comp eval-bin qemu td dm3 tried2)))))
 
 ;; Spawn and monitor `n` regression worker actors for the parallel regression runner.
-(def xat-rg-spawn-workers (parent comp eval-bin qemu td n acc) (!actors !fs !net !exec !try)
+(def xat-rg-spawn-workers (parent comp eval-bin qemu td n acc) (!io !actors !fs !net !exec !try)
   (if (fx<= n 0)
     acc
     (let ((pid (spawn xat-rg-worker (list parent n comp eval-bin qemu td nil nil))))
@@ -2755,9 +2777,9 @@
     ((xat-rg-has (at (car specs) 3) "notc") t)
     (t (xat-rg-any-notc-p (cdr specs)))))
 
-;; Aggregate Phase 23 results in deterministic sorted order, printing [SKIP] / lines / [PASS].
-(def xat-rg-aggregate (prep res-map td t0) (!io !fs)
-  (let* ((specs (at prep 1))
+;; Aggregate Phase 23 results in deterministic sorted order without counting skips as passes.
+(def xat-rg-aggregate (prep res-map td t0 child-skips) (!io !fs)
+  (let* ((sk0 (xat-skip-count td)) (specs (at prep 1))
          (qemu (at prep 3))
          (_qsk (if (equal qemu "") (xat-skip "qemu-aarch64" "regress a64" td) nil))
          (_nsk (if (and (equal qemu "") (xat-rg-any-notc-p specs)) (xat-skip "qemu-aarch64" "regress notc a64" td) nil))
@@ -2768,7 +2790,10 @@
       ((not (equal errs "")) errs)
       ((fx= n 0) "Regress: 0 cases passed")
       (t
-       (xat-pass t0 "Regress" (cat (str n) " tests/regress cases (-O1/-O2/GC64K/eval + a64/notc per header) OK"))))))
+       (let ((msg (cat (str n) " tests/regress cases (-O1/-O2/GC64K/eval + a64/notc per header) OK")))
+         (if (or child-skips (fx> (xat-skip-count td) sk0)) (print (cat "  [PASSED-WITH-SKIPS] Regress: " msg))
+           (xat-pass t0 "Regress" msg))
+         nil)))))
 
 ;; Ordered list of evicted compiler selftest modules for Phase 23 regress tests.
 (def- xat-rg-selftest-modules ()
@@ -2913,7 +2938,7 @@
                   (let* ((mk (sys-exec (list "/bin/sh" "-c" "command -v make") ""))
                          (mk-bin (if (fx= (car mk) 0) (xat-rg-rstrip-nl (cadr mk)) "")))
                     (if (fx> (len mk-bin) 0)
-                      (let ((br (sys-exec (list mk-bin "-C" repo "-s" "build/alien-compiler-selftest") "")))
+                      (let ((br (xat-rg-exec (list mk-bin "-C" repo "-s" "build/alien-compiler-selftest") td)))
                         (if (fx= (car br) 0) "" (cat "Regress: make -C " repo " -s build/alien-compiler-selftest failed: " (cadr br) (nth 2 br))))
                       (xat-rg-build-selftest-direct repo comp bin))))))
          (if (equal err "")
@@ -2926,6 +2951,7 @@
          (comp (get cfg "compiler"))
          (eval-bin (get cfg "eval"))
          (jobs (get cfg "jobs"))
+         (sk0 (xat-skip-count td))
          (prep (xat-rg-prepare cfg td)))
     (if (eq (at prep 0) 'err)
       (at prep 1)
@@ -2943,7 +2969,7 @@
                          (pids (xat-rg-spawn-workers (self) comp eval-bin qemu td nw nil)))
                     (bind (rem pend active) (xat-rg-dispatch-init pids units 0 (map))
                       (xat-rg-pool-loop rem pend nw (map) active)))))))
-        (xat-rg-aggregate prep res-map td t0)))))
+        (xat-rg-aggregate prep res-map td t0 (fx> (xat-skip-count td) sk0))))))
 
 ;;; ============================================================================
 ;;; Section 15: CLI Argument Parser & Exported Standalone Entry Point
