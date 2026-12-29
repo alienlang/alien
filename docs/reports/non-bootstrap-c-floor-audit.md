@@ -308,7 +308,7 @@ Description: Genuinely irreducible arch boot/IRQ/HAL assembly & Apple ObjC/UIKit
      245 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/smp_net_x64/vmm_vnet.h | signals=[none]
      237 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitMockRuntime.c (deleted since) | signals=[cross_mod_typed_s_link,host_sdk_objc_jni]
      228 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/unified_a64/unified_a64.h | signals=[none]
-     218 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/apple/adsp_coreaudio_host.c | signals=[syscall/os/threading,host_sdk_objc_jni]
+     218 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/apple/adsp_coreaudio_host.c (deleted since) | signals=[syscall/os/threading,host_sdk_objc_jni]
      209 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/boot_x64/ring3/user_domain.c | signals=[syscall/os/threading,arch_boot_asm_mmio]
      207 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/am_ios_reconciler.h | signals=[extern_fn/call_indirect,host_sdk_objc_jni]
      196 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/boot_x64/kvm_boot.c | signals=[syscall/os/threading,arch_boot_asm_mmio]

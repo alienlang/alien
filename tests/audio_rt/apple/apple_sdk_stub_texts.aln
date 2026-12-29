@@ -11,6 +11,9 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifdef STUB_OSX
+#include <TargetConditionals.h>
+#endif
 typedef int32_t OSStatus; typedef uint32_t UInt32; typedef uint64_t UInt64; typedef double Float64;
 typedef struct { UInt32 mNumberChannels, mDataByteSize; void *mData; } AudioBuffer;
 typedef struct AudioBufferList { UInt32 mNumberBuffers; AudioBuffer mBuffers[1]; } AudioBufferList;
@@ -31,8 +34,13 @@ enum { noErr = 0, kAudioTimeStampSampleTimeValid = 1 };
 enum { kAudioFormatLinearPCM = 0x6c70636d, kAudioFormatFlagIsFloat = 1, kAudioFormatFlagIsPacked = 8,
        kAudioFormatFlagIsNonInterleaved = 32 };
 enum { kAudioUnitType_Output = 0x61756f75, kAudioUnitManufacturer_Apple = 0x6170706c,
-       kAudioUnitSubType_GenericOutput = 0x67656e72, kAudioUnitSubType_HALOutput = 0x6168616c,
-       kAudioUnitSubType_RemoteIO = 0x72696f63 };
+       kAudioUnitSubType_GenericOutput = 0x67656e72 };
+#if !TARGET_OS_IPHONE
+enum { kAudioUnitSubType_HALOutput = 0x6168616c };
+#endif
+#if TARGET_OS_IPHONE
+enum { kAudioUnitSubType_RemoteIO = 0x72696f63 };
+#endif
 enum { kAudioUnitScope_Global = 0, kAudioUnitScope_Input = 1, kAudioUnitScope_Output = 2 };
 enum { kAudioUnitProperty_StreamFormat = 8, kAudioUnitProperty_MaximumFramesPerSlice = 14,
        kAudioUnitProperty_SetRenderCallback = 23 };

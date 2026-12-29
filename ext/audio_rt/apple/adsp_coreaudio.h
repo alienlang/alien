@@ -3,7 +3,7 @@
  *
  * Separates the pure C11 render callback & lifecycle state machine (adsp_coreaudio_core.c, testable on Linux
  * under ASan/UBSan/TSan and LD_PRELOAD RT interposer) from the Apple AudioUnit/AVAudioSession adapter
- * (adsp_coreaudio_host.c, compiled on macOS 14+ / iOS 17+ / iOS Simulator 17+).
+ * (adsp_coreaudio_host_leaf_s.als, built for macOS 14+ / iOS 17+ / iOS Simulator 17+).
  */
 #ifndef ALIEN_AUDIO_RT_ADSP_COREAUDIO_H
 #define ALIEN_AUDIO_RT_ADSP_COREAUDIO_H
@@ -95,7 +95,7 @@ struct adsp_ca_ctx {
   void *test_hook_user;
 };
 
-/* Platform AudioUnit operations vtable (implemented by adsp_coreaudio_host.c on Apple and mockable in tests). */
+/* Platform AudioUnit operations vtable (implemented by adsp_coreaudio_host_leaf_s.als on Apple and mockable in tests). */
 struct adsp_ca_platform_ops {
   void *user;
   int (*create_and_start)(void *user, struct adsp_ca_ctx *ctx, uint32_t sample_rate,

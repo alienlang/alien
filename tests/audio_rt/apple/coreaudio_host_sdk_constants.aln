@@ -1,0 +1,20 @@
+;;; One independent SDK constant table shared by contract checks and the strict native trace driver.
+
+(module apple.coreaudio_host_sdk_constants
+  (export sdk-constants sdk-value)
+
+  ;; SDK values behind the plain numbers of the adapter.
+  (def sdk-constants () -> (list (pair str i64))
+    '(("noErr" . 0) ("kAudioUnitType_Output" . 1635086197) ("kAudioUnitSubType_GenericOutput" . 1734700658)
+      ("kAudioUnitSubType_HALOutput" . 1634230636) ("kAudioUnitSubType_RemoteIO" . 1919512419)
+      ("kAudioUnitManufacturer_Apple" . 1634758764) ("kAudioFormatLinearPCM" . 1819304813)
+      ("kAudioFormatFlagIsFloat" . 1) ("kAudioFormatFlagIsPacked" . 8) ("kAudioFormatFlagIsNonInterleaved" . 32)
+      ("kAudioUnitScope_Global" . 0) ("kAudioUnitScope_Input" . 1) ("kAudioUnitScope_Output" . 2)
+      ("kAudioUnitProperty_StreamFormat" . 8) ("kAudioUnitProperty_MaximumFramesPerSlice" . 14)
+      ("kAudioUnitProperty_SetRenderCallback" . 23) ("kAudioTimeStampSampleTimeValid" . 1)))
+
+  ;; Fail closed if a trace or source check asks for an unknown SDK constant.
+  (def sdk-value ((name str)) -> i64
+    (if-some (row (assoc name (sdk-constants)))
+      (cdr row)
+      (error (cat "unknown SDK constant: " name)))))

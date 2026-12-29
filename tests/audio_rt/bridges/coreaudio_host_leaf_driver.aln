@@ -1,8 +1,10 @@
-;;; Differential driver for the CoreAudio host leaves. The reference decisions restate the
-;;; C predicates that the leaves replaced, over the same numbered cases.
+;;; Differential driver for the CoreAudio host adapter. The reference decisions restate the C predicates that the
+;;; policy leaves replaced, over the same numbered cases. With a scenario and an output mode as arguments, it runs the
+;;; whole adapter against the fake SDK instead.
 
 (import bridges.leaf_abi :as abi)
 (import driver_common :only (memory-api fields-match? def-indexed-cases with-scratch))
+(import apple.coreaudio_host_sdk_driver :only (run-scenario))
 
 (memory-api alloc release compare)
 (abi/leaf pcm-format "adsp_s_cah_pcm_format" ((dst c-ptr) (n i64) (rate i64) (channels i64)) -> i64)
@@ -123,13 +125,56 @@
   (let ((error (- (fx/ i 3) 12)) (status (- (mod i 3) 1)))
     (agree (= (cleanup-error status error) (if (= status 0) error -100)) "cleanup precedence" (+ i 14259))))
 
+;; Cases 14286 to 14292: more channel counts, widths and flags as (channels width flags speakers accepted).
+(def- more-formats? ((rows (list (list i64))) (n i64)) -> bool (!ffi !io)
+  (if (null rows) t
+    (let ((r (car rows)))
+      (and (agree (= (format-ok (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)) (nth 4 r)) "effective format" n)
+           (more-formats? (cdr rows) (+ n 1))))))
+
+;; A readback without outputs, for a limit of 256 frames.
+(def- bare-readback ((client f64) (device f64) (requested i64) (frames i64)) -> i64 !ffi
+  (readback client device 0 requested frames 256 (ffi-null-ptr) (ffi-null-ptr)))
+
+;; Cases 14293 to 14307: a client and a device rate with the rate they give, or -1 when both are unusable.
+(def- more-rates? ((rows (list (tuple f64 f64 i64))) (n i64)) -> bool (!ffi !io)
+  (if (null rows) t
+    (let* ((r (car rows)) (rate (at r 2)))
+      (and (agree (= (bare-readback (at r 0) (at r 1) rate 256) (if (= rate -1) -10 0)) "effective rate" n)
+           (more-rates? (cdr rows) (+ n 1))))))
+
+;; Cases 14308 to 14312: the client's rate against a requested one, with a slice, as an accepted or rejected pair.
+(def- more-streams? () -> bool (!ffi !io)
+  (and (agree (= (bare-readback 48000.0 0.0 48000 256) 0) "negotiated stream" 14308)
+       (agree (= (bare-readback 48000.0 0.0 48000 128) 0) "negotiated stream" 14309)
+       (agree (= (bare-readback 44100.0 0.0 48000 256) -12) "negotiated stream" 14310)
+       (agree (= (bare-readback 48000.0 0.0 44100 256) -12) "negotiated stream" 14311)
+       (agree (= (bare-readback 48000.0 0.0 48000 257) -12) "negotiated stream" 14312)))
+
+;; All of those rows.
+(def- more-cases? () -> bool (!ffi !io)
+  (let ((nan (f64 "nan")) (pinf (f64 "inf")) (ninf (f64 "-inf")))
+    (and (more-formats? '((2 32 41 2 1) (1 32 33 2 0) (3 32 33 2 0) (2 16 33 2 0) (2 64 33 2 0) (2 32 32 2 0) (2 32 1 2 0)) 14286)
+         (more-rates?
+           (list (vec 44100.0 47999.5 48000) (vec 48000.49 0.0 48000) (vec 48000.0 -1.0 48000) (vec 4294967295.0 0.0 4294967295)
+                 (vec nan 0.0 -1) (vec pinf 0.0 -1) (vec ninf 0.0 -1) (vec 48000.0 nan 48000) (vec 48000.0 pinf -1)
+                 (vec 48000.0 ninf 48000) (vec -0.4 0.0 -1) (vec -1.0 0.0 -1) (vec 4294967295.5 0.0 -1)
+                 (vec 48000.0 4294967296.0 -1) (vec 0.0 0.0 -1)) 14293)
+         (more-streams?))))
+
 ;; Exit 42 marks a semantic mismatch, so a crash or a runtime error can't pass for a kill.
+(def- check-policy () -> i64 (!ffi !io)
+  (with-scratch (p (alloc 1 128)) release (progn (print "coreaudio host leaf allocation failed") 1)
+    (let ((ref (+ p 64)))
+      (if (and (agree (short-format? p ref) "short format destination" 1)
+               (requests p ref (vec 0 1 2 31 32 44100 48000 4294967295) 0)
+               (effectives 0) (readbacks p (rate-values) 0) (lifecycles p 0) (cleanups 0) (more-cases?))
+        (progn (print "14312 parity cases") 0)
+        42))))
+
+;; Run the probe's negative control, one scenario or the policy corpus.
 (def main () -> i64 (!ffi !io)
-  (if (abi/negative-request?) (abi/check-negative)
-    (with-scratch (p (alloc 1 128)) release (progn (print "coreaudio host leaf allocation failed") 1)
-      (let ((ref (+ p 64)))
-        (if (and (agree (short-format? p ref) "short format destination" 1)
-                 (requests p ref (vec 0 1 2 31 32 44100 48000 4294967295) 0)
-                 (effectives 0) (readbacks p (rate-values) 0) (lifecycles p 0) (cleanups 0))
-          (progn (print "14285 parity cases") 0)
-          42)))))
+  (let ((args (sys-argv)))
+    (cond ((abi/negative-request?) (abi/check-negative))
+          ((fx= (len args) 3) (run-scenario (nth 1 args) (nth 2 args)))
+          (t (check-policy)))))
