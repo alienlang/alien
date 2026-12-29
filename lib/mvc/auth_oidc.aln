@@ -24,7 +24,6 @@
   (import base64 :as b64)
   (import json :as json)
   (import uri :as uri)
-  (import web.auth :as wauth)
   (import web.oidc :as oidc)
   (import web.webhook_core :as whc)
   (import webauth :as webauth)
@@ -148,12 +147,14 @@
              (res/Err "oidc: iss mismatch")
              (res/Ok (oidc/oidccallback-code cb))))))))
 
-  ;; Percent-encoding of the client secret without the general URI encoder. Written so that branches and memory
-  ;; addresses do not depend on the secret text. The static check in secret_text_ct_test.aln reads compiler dumps at -O1
-  ;; and -O2 for x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same as the shipped
-  ;; code, and -Os is not covered. This is no guarantee about timing. Treated as public: the length of the secret, the
-  ;; number of escaped characters in each block of 128 (the length of the request shows their sum) and the verdict. Only
-  ;; `sec-public` makes them so, and the check replaces it.
+  ;; Percent-encoding of the client secret without the general URI encoder, also used for the authorization code and the
+  ;; PKCE verifier of a token request. Written so that branches and memory addresses do not depend on the secret text.
+  ;; The static checks in secret_text_ct_test.aln and mvc_session_auth_ct_test.aln read compiler dumps at -O1 and -O2 for
+  ;; x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same as the shipped code, and
+  ;; -Os is not covered. This is no guarantee about timing. Treated as public: the length of each secret, whether it is
+  ;; refused, and the size of its encoding when it is not. The length of a form shows only the sum of the sizes that are in
+  ;; it. Only `sec-public` makes them so, and the checks replace it. Which characters are escaped, or how many in any part
+  ;; of the secret, is not treated as public.
   (def- sec-public ((x i64)) -> i64 x)
 
   ;; -1 when lo <= c <= hi, else 0.
@@ -163,6 +164,9 @@
   (def- sec-single ((c i64) (form? bool)) -> i64
     (fxor (fxor (fxor (sec-in c 97 122) (sec-in c 65 90)) (fxor (sec-in c 48 57) (sec-in c 45 46)))
           (fxor (sec-in c 95 95) (if form? (fxor (sec-in c 42 42) (sec-in c 32 32)) (sec-in c 126 126)))))
+
+  ;; The byte sent for a character that is not escaped: '+' for a space, else the character.
+  (def- sec-char ((c i64)) -> i64 (fxxor c (fxand (sec-in c 32 32) (fxxor c 43))))
 
   ;; Upper-case hex digit of v.
   (def- sec-hex ((v i64)) -> i64 (fx+ (fx+ v 48) (fxand (fxshr (fx- 9 v) 60) 7)))
@@ -175,32 +179,59 @@
         (sec-size s (fx+ i 1) n form?
           (fx+ acc (fx+ (fx- 3 (fxand (sec-single c form?) 2)) (fxand (sec-in c 0 0) 65537)))))))
 
-  ;; Byte t of the encoding of s[i..n), whose character i starts at byte pos; found by a scan of every character.
-  (def- sec-byte ((s str) (i i64) (n i64) (form? bool) (t i64) (pos i64) (acc i64)) -> i64
-    (if (fx>= i n) acc
-      (let* ((c (byte s i)) (one (sec-single c form?)) (esc (fxxor one -1)) (d (fx- t pos))
-             (ch (fxxor c (fxand (sec-in c 32 32) (fxxor c 43))))
-             (b (fxor (fxand (sec-in d 0 0) (fxor (fxand one ch) (fxand esc 37)))
-                      (fxand esc (fxor (fxand (sec-in d 1 1) (sec-hex (fxshr c 4)))
-                                       (fxand (sec-in d 2 2) (sec-hex (fxand c 15))))))))
-        (sec-byte s (fx+ i 1) n form? t (fx+ pos (fx- 3 (fxand one 2))) (fxor acc b)))))
+  ;; The bytes sent for c, the first one lowest: c itself, or '%' and two digits. 0 when c is 0.
+  (def- sec-word ((c i64) (form? bool)) -> i64
+    (let ((one (sec-single c form?)))
+      (fxand (fxxor (sec-in c 0 0) -1)
+             (fxor (fxand one (sec-char c))
+                   (fxand (fxxor one -1) (fxor 37 (fxor (fxshl (sec-hex (fxshr c 4)) 8) (fxshl (sec-hex (fxand c 15)) 16))))))))
 
-  ;; Append bytes t..m-1 of the encoding of s[i..n).
-  (def- sec-push ((out !strbuf) (s str) (i i64) (n i64) (form? bool) (t i64) (m i64)) -> !strbuf
-    (if (fx>= t m) out
-      (sec-push (strbuf-push-byte! out (sec-byte s i n form? t 0 0)) s i n form? (fx+ t 1) m)))
+  ;; Cells i..m-1 of four bytes: character i of s in the low byte with the number e of escaped ones before it above, and
+  ;; 0 after the end of s.
+  (def- sec-cells ((out !strbuf) (s str) (i i64) (m i64) (form? bool) (e i64)) -> str
+    (cond ((fx>= i m) (strbuf-to-str out))
+          ((fx>= i (len s)) (sec-cells (strbuf-push-u32! out 0) s (fx+ i 1) m form? e))
+          (t (let ((c (byte s i)))
+               (sec-cells (strbuf-push-u32! out (fxor (fxshl e 8) c)) s (fx+ i 1) m form? (fx+ e (fxand (fxxor (sec-single c form?) -1) 1)))))))
 
-  ;; Encode s[i..) block by block.
-  (def- sec-blocks ((out !strbuf) (s str) (i i64) (form? bool)) -> str
-    (if (fx>= i (len s)) (strbuf-to-str out)
-      (let ((n (if (fx< (fx+ i 128) (len s)) (fx+ i 128) (len s))))
-        (sec-blocks (sec-push out s i n form? 0 (sec-public (sec-size s i n form? 0))) s n form?))))
+  ;; The cell x when bit b of its count is on (1 or 0), else 0.
+  (def- sec-when ((x i64) (b i64) (on i64)) -> i64 (fxand x (fx- (fxxor (fxand (fxshr x (fx+ b 8)) 1) on) 1)))
 
-  ;; Encoding of a secret, or nil when it holds a NUL byte or needs more than limit bytes.
+  ;; Cells t..m-1 of v after every character with bit b of its count set has moved d = 2 * 2^b cells up. Reads cell t and,
+  ;; from t = d on, cell t - d, whether they move or not.
+  (def- sec-shift ((out !strbuf) (v str) (t i64) (m i64) (b i64) (d i64)) -> str
+    (if (fx>= t m) (strbuf-to-str out)
+      (sec-shift (strbuf-push-u32! out (fxor (sec-when (bytes-u32-at v (fx* t 4)) b 0)
+                                             (if (fx< t d) 0 (sec-when (bytes-u32-at v (fx* (fx- t d) 4)) b 1))))
+                 v (fx+ t 1) m b d)))
+
+  ;; Move every character up by two cells for each escaped one before it, which is where its first byte goes, by bits b..0
+  ;; of that count. No two meet: the count never falls from one character to the next, and neither does it without its low
+  ;; bits.
+  (def- sec-spread ((v str) (m i64) (b i64)) -> str
+    (if (fx< b 0) v (sec-spread (sec-shift (strbuf-new (fx* m 4)) v 0 m b (fxshl 2 b)) m (fx- b 1))))
+
+  ;; Append the bytes of cells t..m-1; w holds those still to come from the last character.
+  (def- sec-emit ((out !strbuf) (v str) (t i64) (m i64) (form? bool) (w i64)) -> str
+    (if (fx>= t m) (strbuf-to-str out)
+      (let ((w1 (fxor w (sec-word (byte v (fx* t 4)) form?))))
+        (sec-emit (strbuf-push-byte! out (fxand w1 255)) v (fx+ t 1) m form? (fxshr w1 8)))))
+
+  ;; Number of the highest bit of x plus b, or b - 1 when x is 0.
+  (def- sec-top ((x i64) (b i64)) -> i64 (if (fx= x 0) (fx- b 1) (sec-top (fxshr x 1) (fx+ b 1))))
+
+  ;; Encoding of a secret, or nil when it holds a NUL byte or needs more than limit bytes. An encoding of m bytes takes
+  ;; O(m log m) steps; m and the length of the secret fix their number.
   (def- sec-encode ((s str) (form? bool) (limit i64)) -> (? str)
-    (cond ((fx> (len s) limit) nil)
-          ((fx< (sec-public (fxshr (fx- limit (sec-size s 0 (len s) form? 0)) 60)) 0) nil)
-          (t (sec-blocks (strbuf-new (fx* 3 (len s))) s 0 form?))))
+    (let* ((n (len s)) (size (if (fx> n limit) 0 (sec-size s 0 n form? 0))))
+      (if (or (fx> n limit) (fx< (sec-public (fxshr (fx- limit size) 60)) 0)) nil
+        (let ((m (fx+ n (sec-public (fx- size n)))))
+          (sec-emit (strbuf-new m) (sec-spread (sec-cells (strbuf-new (fx* m 4)) s 0 m form? 0) m (sec-top (fxshr (fx- m n) 1) 0)) 0 m form? 0)))))
+
+  ;; True iff v can be a PKCE code_verifier (RFC 7636): 43 to 128 characters, none of which a URI component escapes. Every
+  ;; character is read before the verdict, which is all that is made public here, not how many are bad or where.
+  (def- verifier-ok-p ((v str)) -> bool
+    (let ((n (len v))) (and (fx>= n 43) (fx<= n 128) (fx= (sec-public (fxshr (fx- n (sec-size v 0 n nil 0)) 60)) 0))))
 
   ;; "Basic " and the Base64 of id ":" secret, both already percent-encoded.
   (def- basic-value ((id str) (secret str)) -> str
@@ -224,37 +255,53 @@
   (def oidc-token-request ((p OidcProvider) (code str) (verifier str)) -> (res/Result (pair (list (pair str str)) str) str)
     (cond
       ((or (fx= (len code) 0) (fx> (len code) 4096)) (res/Err "oidc: invalid authorization code"))
-      ((not (wauth/pkce-verifier-valid-p verifier)) (res/Err "oidc: invalid PKCE code_verifier"))
+      ((not (verifier-ok-p verifier)) (res/Err "oidc: invalid PKCE code_verifier"))
       (t
-       (let* ((c (oidcprovider-client p)) (cid (oidc/oidcclientcfg-client-id c))
-              (base (list (cons "grant_type" "authorization_code") (cons "code" code)
-                          (cons "redirect_uri" (oidc/oidcclientcfg-redirect-uri c)) (cons "code_verifier" verifier)))
-              (ct (cons "content-type" "application/x-www-form-urlencoded")))
+       (let ((c (oidcprovider-client p)) (ct (cons "content-type" "application/x-www-form-urlencoded")))
          (match (oidcprovider-client-auth p)
            ((ClientSecretBasic s)
-            (match (oidc-basic-auth cid s)
+            (match (oidc-basic-auth (oidc/oidcclientcfg-client-id c) s)
               ((res/Err e) (res/Err e))
-              ((res/Ok h) (form-body (list ct (cons "authorization" h)) base))))
+              ((res/Ok h) (form-body (list ct (cons "authorization" h)) (grant-body c code verifier nil)))))
            ((ClientSecretPost s)
             (if (fx= (len s) 0) (res/Err "oidc: empty client secret")
-              (form-body-secret (list ct) (append base (list (cons "client_id" cid))) s)))
-           ((ClientPublic) (form-body (list ct) (append base (list (cons "client_id" cid))))))))))
+              (match (grant-body c code verifier t)
+                ((res/Err e) (res/Err e))
+                ((res/Ok b) (form-body-secret (list ct) b s)))))
+           ((ClientPublic) (form-body (list ct) (grant-body c code verifier t))))))))
 
-  ;; Form-encode the body pairs.
-  (def- form-body ((hs (list (pair str str))) (kvs (list (pair str str)))) -> (res/Result (pair (list (pair str str)) str) str)
-    (match (uri/uri-query-encode kvs 'form)
+  ;; Form fields of the code grant, with the client ID when id? holds. The code (at most 4,096 bytes), the verifier (128),
+  ;; the redirect URI (2,048) and the client ID (256) stay below the limit of the URI encoder together, so only a NUL byte
+  ;; in the code is refused, with the error of that encoder.
+  (def- grant-body ((c oidc/OidcClientCfg) (code str) (verifier str) (id? bool)) -> (res/Result str str)
+    (match (uri/uri-query-encode (list (cons "redirect_uri" (oidc/oidcclientcfg-redirect-uri c))) 'form)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ru)
+       (match (if id? (uri/uri-query-encode (list (cons "client_id" (oidc/oidcclientcfg-client-id c))) 'form) (res/Ok ""))
+         ((res/Err e) (res/Err e))
+         ((res/Ok id)
+          (let ((fs (code-fields code verifier ru)))
+            (if (null fs) (res/Err "uri: invalid query pairs or output exceeds 65536 bytes")
+              (res/Ok (if id? (cat fs "&" id) fs)))))))))
+
+  ;; The grant type, code and verifier around the encoded redirect URI field ru, or nil when the code holds a NUL byte.
+  ;; Both are credentials until the exchange, so they are encoded like the client secret.
+  (def- code-fields ((code str) (verifier str) (ru str)) -> (? str)
+    (let ((c (sec-encode code t 65536)) (v (sec-encode verifier t 65536)))
+      (if (or (null c) (null v)) nil
+        (cat (cat (cat "grant_type=authorization_code&code=" c) (cat "&" ru)) (cat "&code_verifier=" v)))))
+
+  ;; The headers with an encoded body, or its error.
+  (def- form-body ((hs (list (pair str str))) (body (res/Result str str))) -> (res/Result (pair (list (pair str str)) str) str)
+    (match body
       ((res/Err e) (res/Err e))
       ((res/Ok b) (res/Ok (cons hs b)))))
 
-  ;; Form-encode the body pairs, then the client secret as the last field.
-  (def- form-body-secret ((hs (list (pair str str))) (kvs (list (pair str str))) (secret str))
-      -> (res/Result (pair (list (pair str str)) str) str)
-    (match (uri/uri-query-encode kvs 'form)
-      ((res/Err e) (res/Err e))
-      ((res/Ok b)
-       (let* ((head (cat b "&client_secret=")) (enc (sec-encode secret t (fx- 65536 (len head)))))
-         (if (null enc) (res/Err "uri: invalid query pairs or output exceeds 65536 bytes")
-           (res/Ok (cons hs (cat head enc))))))))
+  ;; The headers with the encoded fields b and the client secret as the last field.
+  (def- form-body-secret ((hs (list (pair str str))) (b str) (secret str)) -> (res/Result (pair (list (pair str str)) str) str)
+    (let* ((head (cat b "&client_secret=")) (enc (sec-encode secret t (fx- 65536 (len head)))))
+      (if (null enc) (res/Err "uri: invalid query pairs or output exceeds 65536 bytes")
+        (res/Ok (cons hs (cat head enc))))))
 
   ;; The ID token of a token endpoint response.
   (def oidc-token-id-token ((body str)) -> (res/Result str str)

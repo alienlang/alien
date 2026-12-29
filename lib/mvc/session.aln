@@ -352,11 +352,14 @@
         ((res/Err e) (res/Err e))
         ((res/Ok csrf) (res/Ok (mvc/mvcctx-with-csrf-token ctx csrf))))))
 
-  ;; Reject whitespace and coalesced values before verifying a singleton token header.
-  (def- header-token-clean-p ((s str) (i i64)) -> bool
-    (if (fx>= i (len s)) t
+  ;; bad with its sign bit set when a character of s[i..] is not in 33..126 or is a comma. No character ends the scan.
+  (def- token-marks ((s str) (i i64) (bad i64)) -> i64
+    (if (fx>= i (len s)) bad
       (let ((b (byte s i)))
-        (and (fx> b 32) (fx< b 127) (not (fx= b 44)) (header-token-clean-p s (fx+ i 1))))))
+        (token-marks s (fx+ i 1) (fxor bad (fxor (fxor (fx- b 33) (fx- 126 b)) (fx- (fxxor b 44) 1)))))))
+
+  ;; Reject whitespace and coalesced values before verifying a singleton token header; length and verdict are public.
+  (def- header-token-clean-p ((s str) (i i64)) -> bool (fx>= (token-marks s i 0) 0))
 
   ;; Single-pass scan for singleton X-CSRF-Token header: (dup-p . value-or-nil).
   (def- find-csrf-hdr ((hs (list (pair str str))) (found (? str))) -> (pair bool (? str))

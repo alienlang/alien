@@ -244,9 +244,10 @@
     (report "multi-module .xao build and run" (and (success-42 xao) linked built) xao next)))
 
 ;; Type alias for parallel AlienMVC sh/run-parallel jobs: #(case-meta argv env-vars cwd timeout-s).
-;; case-meta = #(label kind expect) where kind is 'ret42 | 'marker | 'marker-or-skip | 'line | 'neg | 'wasm, or 'build for
-;; a program that tests share; the label of a build is its key.
-;; A 'line job must print expect as a whole line, or "<expect>-WITH-SKIPS" when some of its checks did not run.
+;; case-meta = #(label kind expect) where kind is 'ret42 | 'marker | 'marker-or-skip | 'line | 'full-line | 'neg | 'wasm, or
+;; 'build for a program that tests share; the label of a build is its key.
+;; A 'line job must print expect as a whole line and no [SKIP] line, or "<expect>-WITH-SKIPS" when some of its checks did
+;; not run; for a 'full-line job the second one is a failure.
 (type mvc-job (tuple (tuple str sym str) (list str) (? (list (pair str str))) str i64))
 ;; Captured result of one parallel AlienMVC job: #(case-meta rc stdout stderr elapsed-ms).
 (type mvc-res (tuple (tuple str sym str) i64 str str i64))
@@ -398,26 +399,31 @@
 (def- job-skipped-p ((lines (list str)) (label str)) -> bool
   (and (not (null lines)) (or (s/starts-with (car lines) (cat "[SKIP] " label ": ")) (job-skipped-p (cdr lines) label))))
 
-;; How a 'line job ended: 'pass, 'skip when it printed only "<expect>-WITH-SKIPS", or 'fail. A nonzero exit, a failure
-;; line on stdout or stderr, or both final texts at once is always 'fail.
-(def- line-outcome ((rc i64) (out str) (err str) (expect str)) -> sym
+;; How a 'line or 'full-line job ended: 'pass, 'skip when it printed only "<expect>-WITH-SKIPS" and its kind is 'line, or
+;; 'fail. A nonzero exit, a failure line on stdout or stderr, both final texts at once, or a [SKIP] line together with the
+;; text of a full run is always 'fail. So is any other kind.
+(def- line-outcome ((kind sym) (rc i64) (out str) (err str) (expect str)) -> sym
   (let* ((all (cat out "\n" err)) (partial (cat expect "-WITH-SKIPS")))
     (cond
       ((or (not (fx= rc 0)) (not (null (tk/fail-lines all)))) 'fail)
       ((and (tk/has-output-line all expect) (tk/has-output-line all partial)) 'fail)
-      ((tk/has-output-line out expect) 'pass)
-      ((tk/has-output-line out partial) 'skip)
+      ((tk/has-output-line out expect) (if (and (member kind '(line full-line)) (null (tk/skip-scan all))) 'pass 'fail))
+      ((tk/has-output-line out partial) (if (eq kind 'line) 'skip 'fail))
       (t 'fail))))
 
-;; Print lines after indent; returns their number added to n.
-(def- print-skips ((lines (list str)) (indent str) (n i64)) -> i64 !io
-  (if (null lines) n (progn (print (cat indent (car lines))) (print-skips (cdr lines) indent (fx+ n 1)))))
+;; Print lines after indent when show holds; returns their number added to n.
+(def- print-skips ((lines (list str)) (indent str) (n i64) (show bool)) -> i64 !io
+  (if (null lines) n (progn (if show (progn (print (cat indent (car lines))) 0) 0) (print-skips (cdr lines) indent (fx+ n 1) show))))
 
 ;; Evaluate and report parallel AlienMVC job results in deterministic order: #(failed jobs, skipped jobs, [SKIP] lines).
 ;; Only a 'marker-or-skip or 'line job may be skipped, and only if stdout and stderr have no failure line (tk/fail-lines).
 ;; A skipped 'line job counts at least one [SKIP] line, so the summary always shows it.
 ;; The [SKIP] lines of a job that passed are printed below it.
 (def- report-par-mvc ((results (list mvc-res)) (failed i64) (left-out i64) (skips i64)) -> (tuple i64 i64 i64) (!io !fs-ro)
+  (count-par-mvc results failed left-out skips t))
+
+;; report-par-mvc, which prints only when show holds: the test of the rule for skips counts sample results without a word.
+(def- count-par-mvc ((results (list mvc-res)) (failed i64) (left-out i64) (skips i64) (show bool)) -> (tuple i64 i64 i64) (!io !fs-ro)
   (if (null results)
     (vec failed left-out skips)
     (let* ((r (car results))
@@ -428,25 +434,27 @@
            (rc (at r 1))
            (out (at r 2))
            (err (at r 3))
+           (ended (line-outcome kind rc out err expect))
            (ok (cond
                  ((eq kind 'ret42) (and (fx= rc 0) (tk/has-output-line out "42")))
                  ((or (eq kind 'marker) (eq kind 'marker-or-skip)) (and (fx= rc 0) (s/contains out expect)))
-                 ((eq kind 'line) (eq (line-outcome rc out err expect) 'pass))
+                 ((or (eq kind 'line) (eq kind 'full-line)) (eq ended 'pass))
                  ((eq kind 'neg) (and (fx> rc 0) (fx< rc 124) (s/contains (cat out err) expect)))
                  ((eq kind 'wasm) (and (fx= rc 0) (sh/file-p expect) (fx> (sh/file-size expect) 0)))
                  (t nil)))
            (lines (if (fx= rc 0) (tk/skip-scan (cat out "\n" err)) nil)))
       (cond
         ((and (not ok) (eq kind 'marker-or-skip) (job-skipped-p lines label) (null (tk/fail-lines (cat out "\n" err))))
-         (report-par-mvc (cdr results) failed (fx+ left-out 1) (print-skips lines "" skips)))
-        ((and (eq kind 'line) (eq (line-outcome rc out err expect) 'skip))
+         (count-par-mvc (cdr results) failed (fx+ left-out 1) (print-skips lines "" skips show) show))
+        ((eq ended 'skip)
          (progn
-           (print (cat "[PASSED-WITH-SKIPS] " label))
-           (report-par-mvc (cdr results) failed (fx+ left-out 1)
-             (print-skips (if (null lines) (list (cat "[SKIP] " label ": some checks did not run")) lines) "  " skips))))
+           (if show (progn (print (cat "[PASSED-WITH-SKIPS] " label)) 0) 0)
+           (count-par-mvc (cdr results) failed (fx+ left-out 1)
+             (print-skips (if (null lines) (list (cat "[SKIP] " label ": some checks did not run")) lines) "  " skips show) show)))
         (t
-         (let ((failed1 (report (cat label " (" (str (at r 4)) " ms)") ok (vec rc out err) failed)))
-           (report-par-mvc (cdr results) failed1 left-out (if ok (print-skips lines "  " skips) skips))))))))
+         (progn
+           (if show (report (cat label " (" (str (at r 4)) " ms)") ok (vec rc out err) 0) 0)
+           (count-par-mvc (cdr results) (if ok failed (fx+ failed 1)) left-out (if ok (print-skips lines "  " skips show) skips) show)))))))
 
 ;; An AlienPic MVC platform program and its test with its own isolated ALIEN_MVC_TEST_DIR subdirectory.
 (def- ap-program ((env runner) (dir str) (sub str) (label str) (kind sym) (expect str) (flags (list str))) -> mvc-plan !fs
@@ -475,19 +483,73 @@
        (list (at env 1) "-k" "2" "600" (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" (cat "tests/mvc/" name ".aln"))
        (thread-vars env) (at env 0) 605))
 
-;; Build the job for the token text test, which starts its own compiler and verifier runs.
-(def- mk-token-job ((env runner)) -> mvc-job
-  (vec (vec "mvc_token_mint_ct_test" 'line "MVC_TOKEN_MINT_CT_PASSED")
-       (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
-             "--lib-dir" "lib" "tests/mvc/mvc_token_mint_ct_test.aln")
+;; Build the job for a test that starts its own compiler and verifier runs: the token text test, the one for sessions and
+;; login flows, and the one for MFA secrets. It may leave out its AArch64 runs only when a64 is nil, that is, when there is
+;; no qemu-aarch64.
+(def- mk-line-job ((env runner) (a64 bool) (path str) (label str) (marker str)) -> mvc-job
+  (vec (vec label (if a64 'full-line 'line) marker)
+       (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" path)
        (thread-vars env) (at env 0) 905))
 
-;; Build the job for the test of the MFA secrets, which starts its own compiler and verifier runs and prints
-;; "<marker>-WITH-SKIPS" when qemu-aarch64 is missing.
-(def- mk-mfa-job ((env runner)) -> mvc-job
-  (vec (vec "mvc_mfa_ct_test" 'line "MVC_MFA_CT_PASSED")
-       (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" "tests/mvc/constant_time/mvc_mfa_ct_test.aln")
-       (thread-vars env) (at env 0) 905))
+;; The tests that mk-line-job runs.
+(def- line-tests ((env runner) (a64 bool)) -> (list mvc-test)
+  (list (cons "" (mk-line-job env a64 "tests/mvc/mvc_token_mint_ct_test.aln" "mvc_token_mint_ct_test" "MVC_TOKEN_MINT_CT_PASSED"))
+        (cons "" (mk-line-job env a64 "tests/mvc/constant_time/mvc_session_auth_ct_test.aln" "mvc_session_auth_ct_test" "MVC_SESSION_AUTH_CT_PASSED"))
+        (cons "" (mk-line-job env a64 "tests/mvc/constant_time/mvc_mfa_ct_test.aln" "mvc_mfa_ct_test" "MVC_MFA_CT_PASSED"))))
+
+;; How count-par-mvc counts one result r after 3 failed and 5 skipped jobs and 7 [SKIP] lines: 'pass, 'skip, 'fail or 'other.
+(def- counted-as ((r mvc-res)) -> sym (!io !fs-ro)
+  (let* ((c (count-par-mvc (list r) 3 5 7 nil)) (failed (at c 0)) (left-out (at c 1)) (skips (at c 2)))
+    (cond ((and (fx= failed 3) (fx= left-out 5) (fx= skips 7)) 'pass)
+          ((and (fx= failed 3) (fx= left-out 6) (fx= skips 8)) 'skip)
+          ((and (fx= failed 4) (fx= left-out 5) (fx= skips 7)) 'fail)
+          (t 'other))))
+
+;; Sample outputs of a line test that expects the text expect, where only without an emulator (a64 nil) a skip may count:
+;; (name, how it must count, exit code, stdout, stderr).
+(def- sample-outputs ((label str) (expect str) (a64 bool)) -> (list (tuple str sym i64 str str))
+  (let ((full (cat expect "\n")) (partial (cat expect "-WITH-SKIPS\n")) (skip (cat "[SKIP] " label ": runs on aarch64: qemu-aarch64 not found\n")) (skipped (if a64 'fail 'skip)))
+    (list (vec "a full run" 'pass 0 (cat "[PASS] x\n" full) "")
+          (vec "a run with skips" skipped 0 (cat skip partial) "")
+          (vec "skips without a [SKIP] line" skipped 0 partial "")
+          (vec "a [SKIP] line and the text of a full run" 'fail 0 (cat skip full) "")
+          (vec "a [SKIP] line on stderr and the text of a full run" 'fail 0 full skip)
+          (vec "both final texts" 'fail 0 (cat full partial) "")
+          (vec "a failed run" 'fail 1 full "")
+          (vec "a failed run with skips" 'fail 1 (cat skip partial) "")
+          (vec "a [FAIL] line" 'fail 0 (cat "[FAIL] x\n" skip partial) "")
+          (vec "no final text" 'fail 0 skip ""))))
+
+;; Names of the samples xs of a job with this meta that are counted wrongly.
+(def- outcome-faults ((meta (tuple str sym str)) (a64 bool) (xs (list (tuple str sym i64 str str)))) -> (list str) (!io !fs-ro)
+  (if (null xs) nil
+    (let* ((x (car xs)) (got (counted-as (vec meta (at x 2) (at x 3) (at x 4) 0))) (more (outcome-faults meta a64 (cdr xs))))
+      (if (eq got (at x 1)) more (cons (cat (at meta 0) (if a64 " with" " without") " qemu-aarch64: " (at x 0) ": " (str got) "\n") more)))))
+
+;; All outcome-faults of the line tests with (a64) or without the emulator.
+(def- all-outcome-faults ((tests (list mvc-test)) (a64 bool)) -> (list str) (!io !fs-ro)
+  (if (null tests) nil
+    (let ((meta (at (cdr (car tests)) 0)))
+      (append (outcome-faults meta a64 (sample-outputs (at meta 0) (at meta 2) a64)) (all-outcome-faults (cdr tests) a64)))))
+
+;; What is wrong with the rule that a skip counts only without qemu-aarch64: sample outputs counted wrongly in either case,
+;; and jobs of plan, for which qemu was found or not, that are not the line tests of that case. A fast plan has none.
+;; The live channel job after them is a 'line job in either case, so a skip of that one always counts.
+(def- skip-rule-faults ((env runner) (plan (list mvc-test)) (qemu (? str)) (fast bool)) -> (list str) (!io !fs-ro)
+  (let ((line-p (lambda ((x mvc-test)) -> bool (not (null (member (at (at (cdr x) 0) 1) '(line full-line))))))
+        (wanted (cond (fast nil) ((null qemu) (line-tests env nil)) (t (line-tests env t)))))
+    (append (if (equal (keep-if line-p plan) (if fast nil (append wanted (list (cons "" (mk-livech-job env)))))) nil (list "the jobs that may skip are not those for this machine\n"))
+      (append (all-outcome-faults (line-tests env t) t) (all-outcome-faults (line-tests env nil) nil)))))
+
+;; plan when skip-rule-faults finds nothing, else an error, so that no test runs under a wrong rule.
+(def- checked-plan ((env runner) (plan mvc-plan) (qemu (? str)) (fast bool)) -> mvc-plan (!io !fs-ro)
+  (let ((faults (skip-rule-faults env (cdr plan) qemu fast)))
+    (if (null faults) (progn (print "[PASS] a skip counts only without qemu-aarch64") plan)
+      (error (cat "[FAIL] a skip counts only without qemu-aarch64\n" (string-join faults ""))))))
+
+;; The elements of xs for which f holds, in order.
+(def- (keep-if a) ((f (fn (a) bool)) (xs (list a))) -> (list a)
+  (cond ((null xs) nil) ((funcall f (car xs)) (cons (car xs) (keep-if f (cdr xs)))) (t (keep-if f (cdr xs)))))
 
 ;; Build the job for the live channel CT test, a line-mode job because a missing qemu-aarch64
 ;; skips only the AArch64 runtime runs (LIVE_CH_CT_PASSED-WITH-SKIPS).
@@ -653,10 +715,10 @@
 ;; minimize tail latency. compile-plan limits the number of memory-heavy ACR builds independently of the other jobs.
 (def- build-plan ((env runner) (dir str) (fast bool) (a64 bool)) -> mvc-plan (!io !exec !fs !fs-ro !try)
   (let ((tools (if fast nil
-                 (append (mk-cli-jobs env) (list (cons "" (mk-token-job env)) (cons "" (mk-mfa-job env)) (cons "" (mk-ct-job env "mvc_w8_live_grant_ct_test" "LIVE_GRANT_CT_PASSED"))
+                 (append (mk-cli-jobs env) (append (line-tests env a64) (list (cons "" (mk-ct-job env "mvc_w8_live_grant_ct_test" "LIVE_GRANT_CT_PASSED"))
                       (cons "" (mk-ct-job env "mvc_auth_session_ct_test" "AUTH_SESSION_CT_PASSED"))
                       (cons "" (mk-ct-job env "mvc_stream_ct_test" "MVC_STREAM_CT_PASSED"))
-                      (cons "" (mk-livech-job env)))))))
+                      (cons "" (mk-livech-job env))))))))
     (join-plans
       (append
         (list (cons (list (prod-build env dir)) nil) (acr-o2-long-plan env dir) (cons nil tools) (pure-plan env dir fast) (acr-o2-plan env dir)
@@ -813,7 +875,7 @@
     (lambda ((dir str)) -> i64
       (let* ((start (sys-time-ns))
              (qemu (if fast nil (sh/find-qemu-aarch64)))
-             (plan (build-plan env dir fast (not (null qemu)))) (tests (cdr plan)) (builds (count-builds (car plan) 0))
+             (plan (checked-plan env (build-plan env dir fast (not (null qemu))) qemu fast)) (tests (cdr plan)) (builds (count-builds (car plan) 0))
              (par-n (fx+ (fx- (len (car plan)) builds) (len tests)))
              (_ (print (cat "AlienMVC: running " (str par-n) " checks on " (str builds) " builds + 5 serial integration suites (jobs="
                             (str jobs) (if fast ", --fast" ", --full") ")")))

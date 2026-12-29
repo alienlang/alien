@@ -1,0 +1,307 @@
+;;; tests/mvc/constant_time/session_auth_sweep.aln -- results of the comparisons and encoders that
+;;; mvc_session_auth_ct_test.aln checks. That test writes flows_cut, a module with definitions and conditions taken from
+;;; lib/mvc/auth_flows.aln, then builds this program with the shipped ct/ct-eq and crypto/ct-eq and again with opposite
+;;; ones, which hold for two texts of the same length that differ. A caller that only passes its texts on then gives the
+;;; opposite answer everywhere; one that also looks at the texts itself does not.
+;;; Prints SWEEP_OK, which comparison it found, and the number of checks, or raises at the first difference. With the
+;;; argument cost it also measures the longest token requests and prints SWEEP_COST_OK.
+
+(import ct :as ct)
+(import crypto :as crypto)
+(import base64_ct :as b64)
+(import flows_cut :as fc)
+(import json :as json)
+(import mvc.auth_core :as ac)
+(import mvc.auth_mfa_core :as mf)
+(import mvc.auth_oidc :as ao)
+(import mvc.core :as core)
+(import mvc.session :as se)
+(import mvc.types :as mvc)
+(import result :as res)
+(import uri :as uri)
+(import web.auth :as wauth)
+(import web.mw :as mw)
+(import web.oidc :as oidc)
+(import web.types :as wt)
+
+;; == 1. The sweep ==
+
+;; A caller of a comparison: true iff it takes its two texts for equal.
+(type site (fn (str str) bool !pure))
+
+;; Ok value of r, or an error.
+(def- (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error (cat "SWEEP_FAIL setup: " e)))))
+
+;; True iff this program has the opposite comparison. Both modules must have the same kind, and neither may hold for texts
+;; of different lengths.
+(def- opposite-p () -> bool
+  (let ((a (ct/ct-eq "ab" "ac")) (b (crypto/ct-eq "ab" "ac")))
+    (if (and (eq a b) (eq a (not (ct/ct-eq "ab" "ab"))) (eq a (not (crypto/ct-eq "ab" "ab"))) (not (ct/ct-eq "a" "ab")) (not (crypto/ct-eq "a" "ab")))
+      a (error "SWEEP_FAIL setup: the two comparisons do not match"))))
+
+;; 1 when ok, else an error that names the check.
+(def- want ((ok bool) (what str)) -> i64 (if ok 1 (error (cat "SWEEP_FAIL " what))))
+
+;; One pair of texts at a site. Of digests of the two texts it compares, the lengths are always the same.
+(def- pair-at ((f site) (what str) (digest bool) (a str) (b str)) -> i64
+  (let ((full (or digest (fx= (len a) (len b)))) (same (equal a b)))
+    (want (eq (if (funcall f a b) t nil) (and full (if (opposite-p) (not same) same)))
+      (cat what ": lengths " (str (len a)) " and " (str (len b)) (if same ", same text" ", different text")))))
+
+;; Byte b of a text changed: letters stay letters, for texts that must stay in an alphabet.
+(def- change ((b i64) (m i64)) -> i64 (cond ((fx> m 0) (fxxor b m)) ((fx= b 65) 66) (t 65)))
+
+;; s with byte i changed.
+(def- flip ((s str) (i i64) (m i64)) -> str (cat (sub s 0 i) (bytes-byte (change (byte s i) m)) (sub s (fx+ i 1) (len s))))
+
+;; s with all bytes from i on changed, by masks that differ from byte to byte when m is not 0.
+(def- flip-all ((s str) (i i64) (m i64) (out !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str out)
+    (flip-all s (fx+ i 1) m (strbuf-push-byte! out (change (byte s i) (if (fx= m 0) 0 (fx+ 1 (fxand i 127))))))))
+
+;; A pair in both orders when both holds.
+(def- pairs-at ((f site) (what str) (kind sym) (a str) (b str)) -> i64
+  (fx+ (pair-at f what (eq kind 'digest) a b) (if (eq kind 'both) (pair-at f what nil b a) 0)))
+
+;; Every single byte of s changed, from byte i on.
+(def- flips-at ((f site) (what str) (kind sym) (s str) (m i64) (i i64) (n i64)) -> i64
+  (if (fx>= i (len s)) n (flips-at f what kind s m (fx+ i 1) (fx+ n (pairs-at f what kind s (flip s i m))))))
+
+;; A whole sweep of s at a site: an equal copy, each byte changed, all bytes changed, and other lengths. kind is 'both for
+;; both orders, 'one when only the second text may change, and 'digest when the site compares digests of the texts.
+(def- sweep ((f site) (what str) (kind sym) (s str) (m i64)) -> i64
+  (let ((n (len s)))
+    (->> (pairs-at f what kind s (cat (sub s 0 1) (sub s 1 n)))
+         (fx+ (flips-at f what kind s m 0 0))
+         (fx+ (if (fx= m 0) 0 (flips-at f what kind s 128 0 0)))
+         (fx+ (pairs-at f what kind s (flip-all s 0 m (strbuf-new n))))
+         (fx+ (pairs-at f what kind s (sub s 0 (fx- n 1))))
+         (fx+ (pairs-at f what kind s (sub s 1 n)))
+         (fx+ (pairs-at f what kind s (cat s "A")))
+         (fx+ (if (eq kind 'digest) 0 (pairs-at f what kind s ""))))))
+
+;; == 2. Sites of mvc.auth_flows ==
+
+(def- sid-text () -> str "Qk3-xT9_0aZbYcXdWeVfUA")
+(def- mask-text () -> str "0123456789abcdef0123456789abcdef")
+(def- entropy ((sid str)) -> mvc/MvcEntropy (must (mvc/mvc-entropy-make "nonce0123456789abcdef" sid (mask-text))))
+(def- session ((sid str)) -> mvc/SessionData (mvc/make-sessiondata sid 7 3 2000000000 (mvc/FlashNone) nil))
+(def- request ((hs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "POST" "/auth/x" "" "app.example" hs #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; Context of a verified user with this session ID.
+(def- context ((sid str)) -> mvc/MvcCtx
+  (mvc/make-mvcctx (request nil) (wt/make-reqenv 1000 0 "n" t "7" "") (entropy (sid-text)) (must (mvc/route-policy-make 1 'session 'json)) "POST"
+    (map) (core/rawparams-empty) (core/rawparams-empty) (session sid) (mvc/make-authuser 7 'member 3) ""))
+
+;; User with this handle, stored marker with this binding tag, and sealed flow with this one.
+(def- user ((handle str)) -> mf/UserRow (mf/make-userrow 7 handle "" 0 -1 nil 0 0 0 0 0 nil 1))
+(def- marker ((tag str)) -> mf/ChalObs (mf/make-chalobs 11 12 "o" tag "n" "stepup-ok" 7 3 "" "" 2000))
+(def- flow ((state str) (tag str)) -> ao/OidcFlow
+  (ao/make-oidcflow 'link 7 3 11 12 tag state "nonce-0123456789abcdef" (verifier-text) "idp" "/"))
+
+(def- login ((sid str)) -> fc/PasskeyLogin
+  (fc/make-passkeylogin sid (fc/make-verifiedpasskey 7 3 (ac/make-factor 'passkey "" t nil) (mf/plan-empty)) nil nil))
+
+(def- flow-sites () -> i64
+  (let ((tag (crypto/sha256 "tag")))
+    (->> (sweep (lambda ((a str) (b str)) -> bool (fc/sid-match-p (context a) b)) "sid-match-p" 'both (sid-text) 1)
+         (fx+ (sweep (lambda ((a str) (b str)) -> bool (not (fc/login-refused (context a) (login b)))) "auth-passkey-login-use" 'both (sid-text) 1))
+         (fx+ (sweep (lambda ((a str) (b str)) -> bool (not (fc/enroll-refused (context a) (fc/make-totpbatcha b 7 1 3 ""))))
+                "auth-totp-enroll-finish" 'both (sid-text) 1))
+         (fx+ (sweep (lambda ((a str) (b str)) -> bool (not (fc/handle-refused a (user b)))) "user handle" 'both (sub tag 0 16) 1))
+         (fx+ (want (not (fc/handle-refused nil (user "handle"))) "user handle: absent"))
+         (fx+ (sweep (lambda ((a str) (b str)) -> bool (not (null (fc/marker-for (context "s") (flow "state" b) (marker a))))) "sealed-marker" 'both tag 1)))))
+
+;; == 3. Sites of mvc.session ==
+
+(def- config ((key str)) -> se/SessionCfg
+  (se/make-sessioncfg (mw/make-cookiecfg "sid" "k1" (map) "app.example" t 3600 "Lax") key "https://app.example" 86400))
+
+;; Result of a CSRF check by session-csrf-verify or by session-csrf-check-origin-ok: "ok" or the error.
+(def- csrf-result ((verify bool) (key str) (sid str) (header (? str)) (hidden (? str))) -> str
+  (let ((req (request (if (null header) nil (list (cons "x-csrf-token" header)))))
+        (form (if (null hidden) (core/rawparams-empty) (core/rawparams-from-pairs (list (cons "_csrf" hidden))))))
+    (if verify
+      (match (se/session-csrf-verify (config key) (session sid) req form t) ((res/Ok _) "ok") ((res/Err e) (wt/web-err-msg e)))
+      (match (se/session-csrf-check-origin-ok (config key) (session sid) req form) ((res/Ok _) "ok") ((res/Err e) (wt/web-err-msg e))))))
+
+;; True iff r is not the error for two different tokens; any result but "ok" and the two for a refused token is an error.
+(def- no-conflict-p ((r str)) -> bool
+  (cond ((equal r "bad-request: conflicting CSRF tokens") nil)
+        ((or (equal r "ok") (equal r "forbidden: CSRF token verification failed")) t)
+        (t (error (cat "SWEEP_FAIL csrf-conflict-p: " r)))))
+
+;; Masked token around 64 raw bytes, and a valid one.
+(def- token-of ((raw str)) -> str (b64/base64url-nopad-encode-ct raw))
+(def- raw-token ((key str) (sid str)) -> str
+  (or (b64/base64url-nopad-decode-ct (must (se/session-csrf-token key sid (entropy (sid-text))))) ""))
+
+;; Token made for key and sid checked under others.
+(def- csrf-ok-p ((verify bool) (key str) (sid str) (key2 str) (sid2 str)) -> bool
+  (match (se/session-csrf-token key sid (entropy (sid-text)))
+    ((res/Ok tok) (equal (csrf-result verify key2 sid2 tok nil) "ok"))
+    ((res/Err _) nil)))
+
+(def- csrf-sites ((verify bool) (name str)) -> i64
+  (let* ((key (crypto/sha256 "key")) (sid (sid-text)) (raw (raw-token key sid)))
+    (->> (sweep (lambda ((a str) (b str)) -> bool (no-conflict-p (csrf-result verify key sid a b))) (cat name ": two tokens") 'both (token-of raw) 0)
+         (fx+ (sweep (lambda ((_a str) (b str)) -> bool (equal (csrf-result verify key sid (token-of b) nil) "ok")) (cat name ": header token") 'one raw 1))
+         (fx+ (sweep (lambda ((_a str) (b str)) -> bool (equal (csrf-result verify key sid nil (token-of b)) "ok")) (cat name ": form token") 'one raw 1))
+         (fx+ (sweep (lambda ((a str) (b str)) -> bool (csrf-ok-p verify a sid b sid)) (cat name ": key") 'both key 1))
+         (fx+ (sweep (lambda ((a str) (b str)) -> bool (csrf-ok-p verify key a key b)) (cat name ": session ID") 'digest sid 1)))))
+
+;; Which bytes a token header may hold: every byte value first, in the middle and last, and twice or together with a comma,
+;; where two bad bytes must not make up for each other. The reference is written out.
+(def- header-bytes ((verify bool) (b i64) (n i64)) -> i64
+  (if (fx> b 255) n
+    (let* ((c (bytes-byte b)) (ok (and (fx> b 32) (fx< b 127) (not (fx= b 44))))
+           (is (lambda ((good bool) (s str)) -> i64
+                 (want (eq (equal (csrf-result verify (mask-text) (sid-text) s nil) "bad-request: malformed X-CSRF-Token") (not good))
+                   (cat "header-token-clean-p: byte " (str b) " in a token of " (str (len s)) " bytes")))))
+      (header-bytes verify (fx+ b 1)
+        (->> (funcall is ok (cat c "abc")) (fx+ (funcall is ok (cat "ab" c "c"))) (fx+ (funcall is ok (cat "abc" c)))
+             (fx+ (funcall is ok (cat "a" c c "b"))) (fx+ (funcall is ok (cat c "ab" c))) (fx+ (funcall is ok (cat c c c c)))
+             (fx+ (funcall is nil (cat "a," c "b"))) (fx+ (funcall is nil (cat c ",,"))) (fx+ n))))))
+
+;; The new session ID must differ from the old one.
+(def- rotation-site () -> i64
+  (sweep (lambda ((a str) (b str)) -> bool
+           (match (se/session-rotate-data (session b) (entropy a) 1000)
+             ((res/Ok s) (progn (want (equal (mvc/sessiondata-sid s) a) "session-rotate-data: new ID") nil))
+             ((res/Err e) (progn (want (equal e "session: invalid rotation") (cat "session-rotate-data: " e)) t))))
+    "session-rotate-data" 'one (sid-text) 1))
+
+;; == 4. mvc.auth_oidc ==
+
+(def- verifier-text () -> str "verifier-0123456789abcdef0123456789abcdef01234")
+(def- discovery () -> oidc/OidcDiscovery
+  (must (oidc/oidc-parse-discovery
+          (cat "{\"issuer\":\"https://idp.example\",\"authorization_endpoint\":\"https://idp.example/auth\",\"token_endpoint\":\"https://idp.example/token\""
+               ",\"jwks_uri\":\"https://idp.example/jwks\"}") "https://idp.example")))
+(def- client () -> oidc/OidcClientCfg (must (oidc/oidc-client-cfg-build "client~1:*" "https://app.example/auth/oidc/idp/callback?a=b%20c" nil)))
+(def- provider ((auth ao/ClientAuth)) -> ao/OidcProvider (ao/make-oidcprovider "idp" (discovery) (client) auth (list "RS256") nil))
+
+;; State of a callback against the sealed one.
+(def- state-site ((p ao/OidcProvider)) -> i64
+  (sweep (lambda ((a str) (b str)) -> bool (res/ok-p (ao/oidc-callback-check p (cat "code=c1&state=" a) (flow b "")))) "oidc-callback-check" 'both (sid-text) 0))
+
+;; The token request that the general encoders give, which is how it was built before: (headers . body) or the error.
+(def- reference ((auth ao/ClientAuth) (code str) (verifier str)) -> (res/Result (pair (list (pair str str)) str) str)
+  (let* ((c (client)) (id (oidc/oidcclientcfg-client-id c)) (ct (cons "content-type" "application/x-www-form-urlencoded"))
+         (base (list (cons "grant_type" "authorization_code") (cons "code" code) (cons "redirect_uri" (oidc/oidcclientcfg-redirect-uri c))
+                     (cons "code_verifier" verifier)))
+         (body (lambda ((hs (list (pair str str))) (more (list (pair str str)))) -> (res/Result (pair (list (pair str str)) str) str)
+                 (match (uri/uri-query-encode (append base more) 'form) ((res/Err e) (res/Err e)) ((res/Ok b) (res/Ok (cons hs b)))))))
+    (cond
+      ((or (fx= (len code) 0) (fx> (len code) 4096)) (res/Err "oidc: invalid authorization code"))
+      ((not (wauth/pkce-verifier-valid-p verifier)) (res/Err "oidc: invalid PKCE code_verifier"))
+      (t (match auth
+           ((ao/ClientSecretBasic s)
+            (if (equal s "") (res/Err "oidc: empty basic auth credentials")
+              (match (uri/uri-encode-component s)
+                ((res/Err e) (res/Err e))
+                ((res/Ok b) (funcall body (list ct (cons "authorization" (cat "Basic " (crypto/base64-encode (cat (must (uri/uri-encode-component id)) ":" b))))) nil)))))
+           ((ao/ClientSecretPost s)
+            (if (equal s "") (res/Err "oidc: empty client secret") (funcall body (list ct) (list (cons "client_id" id) (cons "client_secret" s)))))
+           ((ao/ClientPublic) (funcall body (list ct) (list (cons "client_id" id)))))))))
+
+;; A code and a verifier with each kind of client authentication.
+(def- requests ((auths (list ao/ClientAuth)) (code str) (verifier str) (n i64)) -> i64
+  (if (null auths) n
+    (requests (cdr auths) code verifier
+      (fx+ n (want (equal (ao/oidc-token-request (provider (car auths)) code verifier) (reference (car auths) code verifier))
+               (cat "oidc-token-request: code of " (str (len code)) " bytes, verifier of " (str (len verifier))))))))
+
+(def- auth-kinds () -> (list ao/ClientAuth) (list (ao/ClientSecretBasic "p+/s w0rd~*:%=") (ao/ClientSecretPost "p+/s w0rd~*:%=") (ao/ClientPublic)))
+
+;; Every byte value first, in the middle and last in a code and in a verifier.
+(def- request-bytes ((b i64) (n i64)) -> i64
+  (if (fx> b 255) n
+    (let ((c (bytes-byte b)) (v (sub (verifier-text) 0 42)) (one (lambda ((code str) (v str)) -> i64 (requests (auth-kinds) code v 0))))
+      (request-bytes (fx+ b 1)
+        (->> (funcall one (cat c "aZ") (cat c v)) (fx+ (funcall one (cat "a:" c "-9") (verifier-text))) (fx+ (funcall one (cat "~* " c) (verifier-text)))
+             (fx+ (funcall one "c1" (cat c v))) (fx+ (funcall one "c1" (cat (sub v 0 21) c (sub v 21 42)))) (fx+ (funcall one "c1" (cat v c))) (fx+ n))))))
+
+;; The first n bytes of s repeated.
+(def- repeat-to ((s str) (n i64) (acc str)) -> str (if (fx>= (len acc) n) (sub acc 0 n) (repeat-to s n (cat acc s))))
+
+;; Every byte value from b on, repeated up to n bytes.
+(def- all-bytes ((b i64) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out) (all-bytes (fx+ b 1) (fx- n 1) (strbuf-push-byte! out (fx+ 1 (fxand b 127))))))
+
+;; Codes and verifiers of n..300 bytes, some or all of them escaped, across every size of a shift in the encoder.
+(def- request-sizes ((n i64) (k i64)) -> i64
+  (if (fx> n 300) k
+    (let ((public (lambda ((code str)) -> i64 (requests (list (ao/ClientPublic)) code (verifier-text) 0))))
+      (request-sizes (fx+ n 1)
+        (->> (requests (auth-kinds) (repeat-to "ab+/ c%~*" n "") (verifier-text) 0) (fx+ (requests (auth-kinds) "c1" (repeat-to "aB3-._~" n "") 0))
+             (fx+ (funcall public (repeat-to ":" n ""))) (fx+ (funcall public (cat (repeat-to "a" n "") ":"))) (fx+ (funcall public (cat ":" (repeat-to "a" n ""))))
+             (fx+ (funcall public (all-bytes n (fx+ n 1) (strbuf-new 301)))) (fx+ k))))))
+
+(def- request-limits () -> i64
+  (->> (requests (auth-kinds) (repeat-to "a" 4096 "") (repeat-to "~" 128 "") 0) (fx+ (requests (auth-kinds) (repeat-to "a" 4097 "") (verifier-text) 0))
+       (fx+ (requests (auth-kinds) (repeat-to ":" 4096 "") (verifier-text) 0)) (fx+ (requests (auth-kinds) (cat (repeat-to "a" 4095 "") (bytes-byte 0)) (verifier-text) 0))
+       (fx+ (requests (auth-kinds) (bytes-byte 0) (verifier-text) 0)) (fx+ (requests (auth-kinds) (cat (bytes-byte 0) (bytes-byte 0)) (verifier-text) 0))
+       (fx+ (requests (auth-kinds) (cat (bytes-byte 0) "a") (verifier-text) 0)) (fx+ (requests (auth-kinds) "" (verifier-text) 0))))
+
+;; Requests with these client secrets, sent in either way.
+(def- secrets ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n (secrets (cdr xs) (requests (list (ao/ClientSecretBasic (car xs)) (ao/ClientSecretPost (car xs))) "c1" (verifier-text) n))))
+
+;; Texts whose form encoding takes n bytes, with an escaped character nowhere, first, last, or wherever one fits.
+(def- texts-of ((n i64)) -> (list str)
+  (list (repeat-to "a" n "") (cat ":" (repeat-to "a" (fx- n 3) "")) (cat (repeat-to "a" (fx- n 3) "") ":")
+    (cat (repeat-to ":" (fx/ n 3) "") (repeat-to "a" (fx- n (fx* 3 (fx/ n 3))) ""))))
+
+;; Client secrets around both limits: a Basic secret may take 65,536 bytes, and with Post the whole body may.
+(def- secret-limits () -> i64
+  (let* ((size (lambda ((s str)) -> i64 (len (cdr (must (ao/oidc-token-request (provider (ao/ClientSecretPost s)) "c1" (verifier-text)))))))
+         (room (fx- 65537 (funcall size "a"))) (full (lambda ((s str)) -> i64 (want (fx= (funcall size s) 65536) "oidc-token-request: size of the largest body"))))
+    (->> (secrets (list "" (bytes-byte 0) (cat "a" (bytes-byte 0)) (cat (bytes-byte 0) (bytes-byte 0))) 0)
+         (secrets (texts-of 65535)) (secrets (texts-of 65536)) (secrets (texts-of 65537)) (secrets (texts-of (fx- room 1))) (secrets (texts-of room)) (secrets (texts-of (fx+ room 1)))
+         (fx+ (funcall full (nth 0 (texts-of room)))) (fx+ (funcall full (nth 2 (texts-of room)))) (fx+ (funcall full (nth 3 (texts-of room)))))))
+
+;; Character i of a text is ':', which is escaped, when bit i of k is set, else 'a'.
+(def- pattern ((k i64) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out) (pattern k (fx+ i 1) n (strbuf-push-byte! out (if (fx= (fxand (fxshr k i) 1) 0) 97 58)))))
+
+;; Every choice of escaped characters in codes of n..12 characters.
+(def- request-patterns ((n i64) (k i64) (c i64)) -> i64
+  (cond ((fx> n 12) c)
+        ((fx>= k (fxshl 1 n)) (request-patterns (fx+ n 1) 0 c))
+        (t (request-patterns n (fx+ k 1) (fx+ c (requests (list (ao/ClientPublic)) (pattern k 0 n (strbuf-new n)) (verifier-text) 0))))))
+
+;; == 5. Cost of the longest code ==
+
+;; A plain loop of n steps, each of which reads a byte of s and needs the result of the one before: the measure of time.
+(def- work ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (work s (fx+ i 1) n (fxand (fx+ (fx* acc 33) (byte s (fxand i 4095))) 1099511627775))))
+
+;; Shortest times of k rounds: (request with code a, request with code b, 262,144 steps of work).
+(def- shortest ((a str) (b str) (k i64) (x i64) (y i64) (z i64)) -> (tuple i64 i64 i64) !io
+  (if (fx= k 0) (vec x y z)
+    (let* ((p (provider (ao/ClientPublic))) (t0 (sys-time-ns)) (r (res/ok-p (ao/oidc-token-request p a (verifier-text)))) (t1 (sys-time-ns))
+           (q (res/ok-p (ao/oidc-token-request p b (verifier-text)))) (t2 (sys-time-ns)) (w (work b 0 262144 k)) (t3 (sys-time-ns))
+           (least (lambda ((u i64) (v i64)) -> i64 (if (fx< u v) u v))))
+      (if (and r q (fx>= w 0)) (shortest a b (fx- k 1) (funcall least x (fx- t1 t0)) (funcall least y (fx- t2 t1)) (funcall least z (fx- t3 t2)))
+        (error "SWEEP_FAIL cost: refused")))))
+
+;; The client picks the code, so the longest one must be cheap whatever it holds. In units of the work loop, a request with a
+;; plain one takes 0.4 to 0.6 at -O1 on two x86-64 machines and 0.2 at -O2 on one of them; with one that is all escaped, 2.3 to
+;; 3.2 and 1.3. With an encoder that scans a block of 128 characters for each byte that it writes, they take 14 to 26 and 41 to
+;; 77 on that machine. A loop in the same process is the measure, not the plain code, because a slow encoder may be slow for
+;; both.
+(def- cost-fault () -> (? str) !io
+  (let ((c (shortest (repeat-to "a" 4096 "") (repeat-to ":" 4096 "") 15 1000000000000 1000000000000 1000000000000)))
+    (if (and (fx< (at c 0) (fx* 3 (at c 2))) (fx< (at c 1) (fx* 10 (at c 2)))) nil
+      (cat "SWEEP_FAIL cost: " (str (at c 0)) " ns for a plain code, " (str (at c 1)) " ns for an escaped one, " (str (at c 2)) " ns of work"))))
+
+;; All checks of results; with the argument "cost" also the check of the cost, which means little in an emulator.
+(def xa-cli-main () -> i64 !io
+  (let* ((n (->> (flow-sites) (fx+ (rotation-site)) (fx+ (csrf-sites t "session-csrf-verify")) (fx+ (csrf-sites nil "session-csrf-check-origin-ok"))
+                 (fx+ (header-bytes t 0 0)) (fx+ (header-bytes nil 0 0)) (fx+ (state-site (provider (ao/ClientPublic))))
+                 (fx+ (request-bytes 0 0)) (fx+ (request-sizes 0 0)) (fx+ (request-limits)) (fx+ (secret-limits)) (fx+ (request-patterns 1 0 0))))
+         (cost (equal (cdr (sys-argv)) (list "cost"))) (fault (if cost (cost-fault) nil)))
+    (if (null fault) (progn (print (cat "SWEEP_OK " (if (opposite-p) "opposite " "shipped ") (str n))) (if cost (progn (print "SWEEP_COST_OK") 0) 0))
+      (progn (print fault) 1))))
