@@ -1,0 +1,217 @@
+;;; Byte-at-a-time escaper references, input generators, direct-program codes and builder ops.
+
+(module html_perf_mods.html_perf_kit
+  (import result :as res)
+  (import web.html :as wh)
+  (import web_unit_helpers :only (chk repeat-into))
+  (export ref-text ref-attr ref-href bs utf8-sample rep-str rand-str all-bytes filler run-ops same-p pc dx-o dx-a dx-run fold dx-nest-run id-table-eq-p
+          dbl open-divs why-not depth-is-p run-times label-times Op OpOpen OpAttr OpUrl OpId OpData OpAria OpBool OpEnd OpText OpInt OpClose)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; Byte-at-a-time reference escapers (independent of the module's fast paths)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reference entity for byte b in text/attribute context, or "" when b is not special.
+  (def- ref-entity ((b i64)) -> str
+    (cond
+      ((fx= b 38) "&amp;")
+      ((fx= b 60) "&lt;")
+      ((fx= b 62) "&gt;")
+      ((fx= b 34) "&quot;")
+      ((fx= b 39) "&#x27;")
+      (t "")))
+
+  ;; Reference text escaper: one byte per step, entity or the byte itself.
+  (def- ref-text-loop ((s str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (e (ref-entity b)))
+        (if (fx> (len e) 0)
+          (ref-text-loop s (fx+ i 1) (strbuf-push-str! sb e))
+          (ref-text-loop s (fx+ i 1) (strbuf-push-byte! sb b))))))
+
+  ;; Reference text escaping of s.
+  (def ref-text ((s str)) -> str
+    (ref-text-loop s 0 (strbuf-new 16)))
+
+  ;; Reference attribute escaper: drops C0/DEL bytes, escapes the 5 specials, copies everything else.
+  (def- ref-attr-loop ((s str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (e (ref-entity b)))
+        (cond
+          ((or (fx<= b 31) (fx= b 127)) (ref-attr-loop s (fx+ i 1) sb))
+          ((fx> (len e) 0) (ref-attr-loop s (fx+ i 1) (strbuf-push-str! sb e)))
+          (t (ref-attr-loop s (fx+ i 1) (strbuf-push-byte! sb b)))))))
+
+  ;; Reference attribute escaping of s.
+  (def ref-attr ((s str)) -> str
+    (ref-attr-loop s 0 (strbuf-new 16)))
+
+  ;; Reference href value: the unchanged html-safe-url allowlist, then attribute escaping.
+  (def ref-href ((u str)) -> str
+    (ref-attr (wh/html-safe-url u)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Input generators
+  ;; ---------------------------------------------------------------------------
+
+  ;; String made of the given byte values (string literals cannot spell raw non-ASCII or control bytes).
+  (def bs ((xs (list i64))) -> str
+    (strbuf-to-str (bs-loop xs (strbuf-new 8))))
+
+  ;; Push each byte of xs.
+  (def- bs-loop ((xs (list i64)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (bs-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; UTF-8 sample: e-acute, U+2028, an emoji and i-diaeresis.
+  (def utf8-sample () -> str
+    (cat "caf" (bs (list 195 169)) " " (bs (list 226 128 168)) " " (bs (list 240 159 152 128)) " na" (bs (list 195 175)) "ve"))
+
+  ;; n copies of string s.
+  (def rep-str ((s str) (n i64) (sb !strbuf)) -> str
+    (repeat-into s n sb))
+
+  ;; Deterministic pseudo-random string of n bytes drawn from alphabet a (LCG seeded by seed).
+  (def rand-str ((a str) (seed i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (let ((nx (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+        (rand-str a nx (fx- n 1) (strbuf-push-byte! sb (byte a (fxmod (fxshr nx 8) (len a))))))))
+
+  ;; All 256 byte values in order.
+  (def all-bytes ((i i64) (sb !strbuf)) -> str
+    (if (fx>= i 256) (strbuf-to-str sb) (all-bytes (fx+ i 1) (strbuf-push-byte! sb i))))
+
+  ;; Lowercase filler of n bytes cycling over "abcdefghij".
+  (def filler ((n i64)) -> str
+    (rand-str "abcdefghij" n n (strbuf-new 8)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. SafeHtmlBuilder versus the HtmlNode tree
+  ;; ---------------------------------------------------------------------------
+
+  ;; One SafeHtmlBuilder call, so builder scripts can be written as plain lists.
+  (data Op
+    (OpOpen (tag sym))
+    (OpAttr (name sym) (val str))
+    (OpUrl (name sym) (url str))
+    (OpId (val str))
+    (OpData (suffix str) (val str))
+    (OpAria (suffix str) (val str))
+    (OpBool (name sym) (on bool))
+    (OpEnd)
+    (OpText (s str))
+    (OpInt (i i64))
+    (OpClose))
+
+  ;; Apply one op to the builder.
+  (def- run-op ((b wh/SafeHtmlBuilder) (op Op)) -> wh/SafeHtmlBuilder
+    (match op
+      ((OpOpen t0) (wh/html-sb-open b t0))
+      ((OpAttr n v) (wh/html-sb-attr b n v))
+      ((OpUrl n u) (wh/html-sb-attr-url b n u))
+      ((OpId v) (wh/html-sb-attr-id b v))
+      ((OpData n v) (wh/html-sb-data b n v))
+      ((OpAria n v) (wh/html-sb-aria b n v))
+      ((OpBool n on) (wh/html-sb-bool b n on))
+      ((OpEnd) (wh/html-sb-end-open b))
+      ((OpText t1) (wh/html-sb-text b t1))
+      ((OpInt i) (wh/html-sb-int b i))
+      ((OpClose) (wh/html-sb-close b))))
+
+  ;; Apply ops in order.
+  (def run-ops ((b wh/SafeHtmlBuilder) (ops (list Op))) -> wh/SafeHtmlBuilder
+    (if (null ops) b (run-ops (run-op b (car ops)) (cdr ops))))
+
+  ;; A builder script renders exactly like the tree rendering of the same structure.
+  (def same-p ((label str) (ops (list Op)) (tree wh/HtmlNode)) -> bool
+    (let ((got (wh/safehtml-bytes (wh/html-sb-finish (run-ops (wh/html-builder-new) ops))))
+          (want (wh/html-render tree)))
+      (chk (cat "builder-" label ": " got " vs " want) (equal got want))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Direct documents: html-dx-render against the builder fold on adversarial programs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Program code character of tag or attribute code c.
+  (def pc ((c i64)) -> str (wh/html-prog-char c))
+
+  ;; Direct-program "o" T opening tag t0.
+  (def dx-o ((t0 sym)) -> str (cat "o" (pc (wh/html-prog-tag-code t0))))
+
+  ;; Direct-program "a" A H plain attribute nm = strs[h].
+  (def dx-a ((nm sym) (h i64)) -> str (cat "a" (pc (wh/html-prog-attr-code nm)) (pc h)))
+
+  ;; Bytes of direct program prog rendered over one root frame.
+  (def dx-run ((prog str) (strs (vec str)) (kids (vec wh/DxKid))) -> str
+    (wh/safehtml-bytes (wh/html-dx-render prog (wh/html-dx-frame strs kids) 512)))
+
+  ;; Bytes of the sealed builder fold b.
+  (def fold ((b wh/SafeHtmlBuilder)) -> str (wh/safehtml-bytes (wh/html-sb-finish b)))
+
+  ;; A frame nested d repeats deep around inner (kid 0 of every outer frame repeats its body once).
+  (def- dx-nest-frame ((d i64) (inner wh/DxFrame)) -> wh/DxFrame
+    (if (fx<= d 0) inner (dx-nest-frame (fx- d 1) (wh/html-dx-frame (vec) (vec (wh/DxRep (list inner)))))))
+
+  ;; d nested "[" 0 repeats around the inline text "x".
+  (def- dx-nest-prog ((d i64)) -> str
+    (cat (rep-str "[#" d (strbuf-new (fx* 2 d))) "x#$x" (rep-str "]" d (strbuf-new d))))
+
+  ;; Bytes of the d-deep nested repeat program over its matching nested frames.
+  (def dx-nest-run ((d i64)) -> str
+    (wh/safehtml-bytes (wh/html-dx-render (dx-nest-prog d) (dx-nest-frame d (wh/html-dx-frame (vec) (vec))) 512)))
+
+  ;; Compare html-render-id-table-safe AND html-render-id-table-plan-safe against html-render-table-page-safe.
+  (def id-table-eq-p ((label str) (tpre str) (tid (? i64)) (base i64) (cnt i64)
+                       (npre str) (npost str) (upfx str) (astr i64) (aurl str) (ltxt str)) -> bool
+    (let* ((doc (wh/html-render-id-table-safe tpre tid base cnt npre npost upfx astr aurl ltxt))
+           (plan (wh/html-compile-id-table-plan tpre npre npost upfx astr aurl ltxt))
+           (pdoc (wh/html-render-id-table-plan-safe plan tid base cnt))
+           (title (if (null tid) tpre (cat tpre (str tid))))
+           (ref-doc (wh/html-render-table-page-safe title base cnt
+                      (lambda ((uid i64)) -> str (cat npre (str uid) npost))
+                      (lambda ((uid i64)) -> str
+                        (let ((idx (fx- uid base)))
+                          (if (and (fx> astr 0) (fx= (fxmod idx astr) 0)) aurl (cat upfx (str uid)))))
+                      ltxt))
+           (got (wh/safehtml-bytes doc))
+           (pgot (wh/safehtml-bytes pdoc))
+           (want (wh/safehtml-bytes ref-doc)))
+      (and (chk (cat "id-tbl-" label) (equal got want))
+           (chk (cat "id-tbl-plan-" label) (equal pgot want))
+           (chk (cat "id-tbl-parts-" label) (fx= (wh/safehtml-part-count doc) 1))
+           (chk (cat "id-tbl-plan-parts-" label) (fx= (wh/safehtml-part-count pdoc) 1))
+           (chk (cat "id-tbl-len-" label) (fx= (wh/safehtml-byte-len doc) (len got)))
+           (chk (cat "id-tbl-plan-len-" label) (fx= (wh/safehtml-byte-len pdoc) (len pgot))))))
+
+  ;; s doubled k times (2^k copies) in O(2^k) bytes.
+  (def dbl ((s str) (k i64)) -> str (if (fx<= k 0) s (dbl (cat s s) (fx- k 1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. One-pass tree metadata, plan compiler and embed rules
+  ;; ---------------------------------------------------------------------------
+
+  ;; n nested <div> start tags on b.
+  (def open-divs ((b wh/SafeHtmlBuilder) (n i64)) -> wh/SafeHtmlBuilder (if (fx<= n 0) b (open-divs (wh/html-sb-open b 'div) (fx- n 1))))
+
+  ;; "" when doc embeds in b, else the refusal text.
+  (def why-not ((b wh/SafeHtmlBuilder) (doc wh/SafeHtml)) -> str
+    (match (wh/html-sb-embed-checked b doc) ((res/Ok _) "") ((res/Err e) e)))
+
+  ;; doc nests exactly d elements deep: it embeds below 128 - d open elements and not below one more.
+  (def depth-is-p ((doc wh/SafeHtml) (d i64)) -> bool
+    (and (equal (why-not (open-divs (wh/html-builder-new) (fx- 128 d)) doc) (if (fx= d 0) "html-embed: depth limit" ""))
+         (or (fx= d 0) (equal (why-not (open-divs (wh/html-builder-new) (fx- 129 d)) doc) "html-embed: depth limit"))))
+
+  ;; k runs of prog over vals.
+  (def run-times ((b wh/SafeHtmlBuilder) (prog str) (vals (vec str)) (k i64)) -> wh/SafeHtmlBuilder
+    (if (fx= k 0) b (run-times (wh/html-sb-run b prog vals) prog vals (fx- k 1))))
+
+  ;; k form labels for key.
+  (def label-times ((b wh/SafeHtmlBuilder) (key str) (k i64)) -> wh/SafeHtmlBuilder
+    (if (fx= k 0) b (label-times (wh/html-sb-form-label b key "x") key (fx- k 1))))
+)

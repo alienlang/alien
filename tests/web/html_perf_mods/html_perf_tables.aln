@@ -1,0 +1,187 @@
+;;; Table page, builder and part streaming groups.
+
+(module html_perf_mods.html_perf_tables
+  (import web.html :as wh)
+  (import web_unit_helpers :only (chk))
+  (import html_perf_mods.html_perf_kit :only (Op OpAttr OpClose OpEnd OpId OpInt OpOpen OpText OpUrl bs same-p utf8-sample))
+  (export test-table test-builder-attrs test-builder-structure parts-ok-p w4-doc test-parts)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Table page versus the HtmlNode tree
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tree rows for uids base+i .. base+count-1, mirroring the streaming renderer.
+  (def- tree-rows ((i i64) (count i64) (base i64) (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure))
+                   (link-text str) (acc (list wh/HtmlNode))) -> (list wh/HtmlNode)
+    (if (fx>= i count)
+      (reverse acc)
+      (let ((uid (fx+ base i)))
+        (tree-rows (fx+ i 1) count base name-fn url-fn link-text
+          (cons (wh/h-el 'tr nil
+                  (list (wh/h-el 'td nil (list (wh/h-text (str uid))))
+                        (wh/h-el 'td nil (list (wh/h-text (funcall name-fn uid))))
+                        (wh/h-el 'td nil (list (wh/h-el 'a (list (wh/AUrl 'href (funcall url-fn uid)))
+                                                 (list (wh/h-text link-text)))))))
+                acc)))))
+
+  ;; The same page as an HtmlNode tree, prefixed with the doctype.
+  (def- tree-page ((title str) (base i64) (count i64) (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure))
+                   (link-text str)) -> str
+    (cat "<!doctype html>"
+         (wh/html-render
+           (wh/h-el 'html nil
+             (list (wh/h-el 'head nil (list (wh/h-el 'title nil (list (wh/h-text title)))))
+                   (wh/h-el 'body nil
+                     (list (wh/h-el 'table nil
+                             (list (wh/h-el 'tbody nil (tree-rows 0 count base name-fn url-fn link-text nil)))))))))))
+
+  ;; Run the fast renderer and independent tree reference on the same cells, in that order.
+  (def- render-table-pair ((title str) (base i64) (count i64)
+                           (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure)) (link str)) -> (pair str str)
+    (cons (wh/safehtml-bytes (wh/html-render-table-page-safe title base count name-fn url-fn link))
+          (tree-page title base count name-fn url-fn link)))
+
+  ;; Each W4 row carries the same text input in the page and streaming fixtures.
+  (def- w4-name ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
+
+  ;; W4 URLs alternate between the normal profile URL and the blocked case every eighth row.
+  (def- w4-url ((uid i64) (base i64)) -> str
+    (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
+
+  ;; W4 benchmark page pg: streaming output equals the tree output.
+  (def- w4-page-ok-p ((pg i64)) -> bool
+    (let* ((base (fx* pg 100)) (title (cat "Page " (str pg)))
+           (pages (render-table-pair title base 100 w4-name (lambda ((uid i64)) -> str (w4-url uid base)) "profile")))
+      (chk (cat "w4-page-" (str pg)) (equal (car pages) (cdr pages)))))
+
+  ;; Adversarial table page: hostile title, names, URLs and link text, negative uids, 0 and 1 rows.
+  (def- adversarial-page-ok-p ((count i64) (base i64)) -> bool
+    (let ((pages (render-table-pair "</title><script>alert('t')</script>&" base count
+                   (lambda ((uid i64)) -> str (cat "\"><img src=x onerror=alert(" (str uid) ")> " (utf8-sample)))
+                   (lambda ((uid i64)) -> str
+                     (if (fx= (fxand uid 1) 0) "JaVaScRiPt:alert(1)" (cat "/u/" (str uid) "?a=1&b='<x>'")))
+                   "<b>\"go\"</b> & 'x'")))
+      (chk (cat "adversarial-page-" (str count) "-" (str base)) (equal (car pages) (cdr pages)))))
+
+  ;; Table page checks.
+  (def test-table () -> bool
+    (let ((p3 (wh/safehtml-bytes
+                (wh/html-render-table-page-safe "Page 3" 300 1
+                  w4-name (lambda ((uid i64)) -> str "java\tscript:alert(1)")
+                  "profile"))))
+      (and (w4-page-ok-p 0) (w4-page-ok-p 3) (w4-page-ok-p 99) (w4-page-ok-p 12345)
+           (adversarial-page-ok-p 0 0) (adversarial-page-ok-p 1 5) (adversarial-page-ok-p 37 -20)
+           (adversarial-page-ok-p -3 0)
+           (chk "w4-known-row"
+                (equal p3 (cat "<!doctype html><html><head><title>Page 3</title></head><body><table><tbody>"
+                               "<tr><td>300</td><td>User &lt;300&gt; &amp; &quot;quote&quot; &#x27;x&#x27;</td>"
+                               "<td><a href=\"#blocked-url\">profile</a></td></tr></tbody></table></body></html>"))))))
+
+  ;; URL used in row i of the builder table.
+  (def- row-url ((i i64)) -> str
+    (if (fx= (fxand i 3) 0) "javascript:alert(1)" (cat "https://e.test/" (str i))))
+
+  ;; Builder ops for W4-style table rows i..n-1 (built back to front).
+  (def- builder-rows ((i i64) (n i64) (acc (list Op))) -> (list Op)
+    (if (fx>= i n)
+      acc
+      (builder-rows i (fx- n 1)
+        (append (list (OpOpen 'tr) (OpOpen 'td) (OpInt (fx- n 1)) (OpClose)
+                      (OpOpen 'td) (OpText (builder-row-name (fx- n 1))) (OpClose)
+                      (OpOpen 'td) (OpOpen 'a) (OpUrl 'href (row-url (fx- n 1))) (OpText "profile") (OpClose) (OpClose)
+                      (OpClose))
+                acc))))
+
+  ;; Row name fixture used by the builder table's tree reference.
+  (def- builder-row-name ((uid i64)) -> str (cat "User <" (str uid) "> & \"q\" 'x'"))
+
+  ;; Attribute rules: escaping, u- ids, dropped event/style attributes, DOM-clobbering names.
+  (def test-builder-attrs () -> bool
+    (and
+      (same-p "attrs"
+              (list (OpOpen 'div) (OpAttr 'class "a\"b<c>'d&e") (OpId "main") (OpAttr 'onclick "alert(1)") (OpAttr 'style "x")
+                    (OpText "hi & bye") (OpClose))
+              (wh/h-el 'div (list (wh/AAttr 'class "a\"b<c>'d&e") (wh/AAttr 'id "main") (wh/AAttr 'onclick "alert(1)")
+                                  (wh/AAttr 'style "x"))
+                (list (wh/h-text "hi & bye"))))
+      (same-p "id-clobber"
+              (list (OpOpen 'form) (OpAttr 'name (cat "location" (bs (list 1)))) (OpId "aw-x") (OpClose))
+              (wh/h-el 'form (list (wh/AAttr 'name (cat "location" (bs (list 1)))) (wh/AAttr 'id "aw-x")) nil))
+      (same-p "url-attrs"
+              (list (OpOpen 'a) (OpUrl 'href "java\tscript:alert(1)") (OpUrl 'onclick "/x") (OpText "x") (OpClose)
+                    (OpOpen 'a) (OpUrl 'href "/ok?a=1&b='2'") (OpClose))
+              (wh/h-frag (list (wh/h-el 'a (list (wh/AUrl 'href "java\tscript:alert(1)") (wh/AUrl 'onclick "/x"))
+                                 (list (wh/h-text "x")))
+                               (wh/h-el 'a (list (wh/AUrl 'href "/ok?a=1&b='2'")) nil))))
+      (same-p "uppercase-tag"
+              (list (OpOpen 'DIV) (OpAttr 'CLASS "k") (OpClose))
+              (wh/h-el 'DIV (list (wh/AAttr 'CLASS "k")) nil))))
+
+  ;; Structure rules: void and RCDATA elements, dropped tags, auto-close, stray closes and a 50-row table.
+  (def test-builder-structure () -> bool
+    (and
+      (same-p "void"
+              (list (OpOpen 'p) (OpText "a") (OpOpen 'br) (OpClose) (OpOpen 'img) (OpUrl 'src "/i.png") (OpAttr 'alt "<x>") (OpEnd)
+                    (OpText "b") (OpClose))
+              (wh/h-el 'p nil (list (wh/h-text "a") (wh/h-el 'br nil nil)
+                                    (wh/h-el 'img (list (wh/AUrl 'src "/i.png") (wh/AAttr 'alt "<x>")) nil)
+                                    (wh/h-text "b"))))
+      (same-p "rcdata"
+              (list (OpOpen 'title) (OpText "</title><script>") (OpOpen 'b) (OpText "dropped") (OpClose) (OpText "&end") (OpClose))
+              (wh/h-el 'title nil (list (wh/h-text "</title><script>") (wh/h-el 'b nil (list (wh/h-text "dropped")))
+                                        (wh/h-text "&end"))))
+      (same-p "dropped-tag"
+              (list (OpOpen 'div) (OpOpen 'script) (OpAttr 'class "x") (OpText "alert(1)") (OpOpen 'span) (OpClose) (OpClose)
+                    (OpText "after") (OpClose))
+              (wh/h-el 'div nil (list (wh/h-el 'script nil (list (wh/h-text "alert(1)") (wh/h-el 'span nil nil)))
+                                      (wh/h-text "after"))))
+      (same-p "auto-close"
+              (list (OpOpen 'ul) (OpOpen 'li) (OpText "x") (OpOpen 'em))
+              (wh/h-el 'ul nil (list (wh/h-el 'li nil (list (wh/h-text "x") (wh/h-el 'em nil nil))))))
+      (same-p "table-50"
+              (append (list (OpOpen 'table) (OpOpen 'tbody)) (builder-rows 0 50 nil))
+              (wh/h-el 'table nil (list (wh/h-el 'tbody nil (tree-rows 0 50 0 builder-row-name row-url "profile" nil)))))
+      (same-p "stray-close" (list (OpClose) (OpText "<&>") (OpClose)) (wh/h-text "<&>"))
+      (chk "builder-empty" (equal (wh/safehtml-bytes (wh/html-sb-finish (wh/html-builder-new))) ""))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Part-by-part streaming (safehtml-part-count / safehtml-push-part!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append parts k..n-1 of doc one call at a time, the way a streaming serializer does.
+  (def- push-parts ((doc wh/SafeHtml) (k i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= k n) (strbuf-to-str sb) (push-parts doc (fx+ k 1) n (wh/safehtml-push-part! sb doc k))))
+
+  ;; Streamed parts of doc, appended after a non-empty prefix (so parts never assume an empty buffer), equal the
+  ;; complete document; out-of-range parts append nothing.
+  (def parts-ok-p ((label str) (doc wh/SafeHtml)) -> bool
+    (let* ((n (wh/safehtml-part-count doc))
+           (whole (wh/safehtml-bytes doc))
+           (pre "PRE")
+           (got (push-parts doc 0 n (strbuf-push-str! (strbuf-new 8) pre))))
+      (and (chk (cat label "-concat") (equal got (cat pre whole)))
+           (chk (cat label "-stable") (equal (wh/safehtml-bytes doc) whole))
+           (chk (cat label "-oob-neg") (equal (strbuf-to-str (wh/safehtml-push-part! (strbuf-new 4) doc -1)) ""))
+           (chk (cat label "-oob-n") (equal (strbuf-to-str (wh/safehtml-push-part! (strbuf-new 4) doc n)) "")))))
+
+  ;; Table page with count rows of the W4 cell functions.
+  (def w4-doc ((count i64) (base i64)) -> wh/SafeHtml
+    (wh/html-render-table-page-safe (cat "Page <" (str base) ">") base count
+      w4-name (lambda ((uid i64)) -> str (w4-url uid base)) "pro<file>"))
+
+  ;; Part counts and concatenation for 0..9 rows (every group remainder), W4 and large pages, plus finished documents.
+  (def test-parts () -> bool
+    (and (parts-ok-p "rows-0" (w4-doc 0 0)) (parts-ok-p "rows-1" (w4-doc 1 7)) (parts-ok-p "rows-2" (w4-doc 2 7))
+         (parts-ok-p "rows-3" (w4-doc 3 7)) (parts-ok-p "rows-4" (w4-doc 4 7)) (parts-ok-p "rows-5" (w4-doc 5 7))
+         (parts-ok-p "rows-8" (w4-doc 8 7)) (parts-ok-p "rows-9" (w4-doc 9 7)) (parts-ok-p "rows-100" (w4-doc 100 300))
+         (parts-ok-p "rows-401" (w4-doc 401 -50)) (parts-ok-p "rows-neg" (w4-doc -5 0))
+         (chk "parts-count-0" (fx= (wh/safehtml-part-count (w4-doc 0 0)) 2))
+         (chk "parts-count-4" (fx= (wh/safehtml-part-count (w4-doc 4 0)) 3))
+         (chk "parts-count-5" (fx= (wh/safehtml-part-count (w4-doc 5 0)) 4))
+         (chk "parts-count-100" (fx= (wh/safehtml-part-count (w4-doc 100 0)) 27))
+         (chk "parts-count-tree" (fx= (wh/safehtml-part-count (wh/html-render-safe (wh/h-text "<x>"))) 1))
+         (parts-ok-p "tree" (wh/html-render-safe (wh/h-el 'p nil (list (wh/h-text "a<b>&")))))
+         (parts-ok-p "builder-empty" (wh/html-sb-finish (wh/html-builder-new)))
+         (parts-ok-p "builder" (wh/html-sb-finish (wh/html-sb-text (wh/html-sb-open (wh/html-builder-new) 'b) "x&y")))))
+)

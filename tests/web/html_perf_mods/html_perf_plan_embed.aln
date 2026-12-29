@@ -1,0 +1,102 @@
+;;; Plan compiler, embed rules and builder limit groups.
+
+(module html_perf_mods.html_perf_plan_embed
+  (import result :as res)
+  (import web.html :as wh)
+  (import web_unit_helpers :only (chk))
+  (import html_perf_mods.html_perf_kit :only (Op OpAria OpAttr OpBool OpClose OpData OpId OpInt OpOpen OpText OpUrl bs depth-is-p dx-a dx-o dx-run fold open-divs rep-str run-ops why-not))
+  (import html_perf_mods.html_perf_meta_flat :only (ac flat-run il in-divs meta-doc prefixes-match-p))
+  (export test-plan-compiler test-embed-rules in-n-divs-p test-builder-edges test-builder-limits)
+
+
+  ;; Plan compiler: primitive programs against the builder fold, then every extended operation, literal fusion around
+  ;; blocks and embeds, and malformed programs, which render empty.
+  (def test-plan-compiler () -> bool
+    (let* ((prim (cat (dx-o 'html) (dx-o 'head) (dx-o 'meta) (dx-a 'charset 0) (dx-a 'name 1) (dx-a 'class 0) "e" (dx-o 'title) "t$" "c" (dx-o 'link) "a" (ac 'rel) "%" "u" (ac 'href) "&c" "c" (dx-o 'body)
+                   (dx-o 'form) "a" (ac 'href) "#" "u" (ac 'class) "#" "u" (ac 'action) "'" (dx-o 'input) (dx-a 'name 1) (dx-a 'class 0) (dx-o 'br) "e" (dx-o 'a) "u" (ac 'href) "&" "d'#" "d(#" "r($" "ee" "t$" "c" (dx-a 'class 0) "t#" "cccccc"))
+           (div (dx-o 'div)) (frag (wh/html-render-safe (wh/h-el 'small nil nil))) (em (wh/html-render-safe (wh/h-el 'em nil (list (wh/h-text "!"))))))
+      (and
+        (prefixes-match-p prim 0 (vec "u\"8" "a<b" "stylesheet" "/x?a=1&b" "java\tscript:1" "key"))
+        (chk "plan-rcdata-element" (equal (dx-run (cat (dx-o 'title) (dx-o 'em)) (vec) (vec)) ""))
+        (chk "plan-inline" (equal (flat-run (cat "!" div "s" (ac 'class) (il "a&b") "s" (ac 'id) (il "i") "S" (ac 'href) (il "javascript:1") "x" (il "<t>") "x" (il "") "ic") nil (list -7) nil)
+                             "<!doctype html><div class=\"a&amp;b\" id=\"u-i\" href=\"#blocked-url\">&lt;t&gt;-7</div>"))
+        (chk "plan-inline-meta" (equal (flat-run (cat (dx-o 'meta) "s" (ac 'name) (il "robots") "s" (ac 'content) (il "x") "e" "s" (ac 'class) (il "late") "x" (il "z")) nil nil nil) "<meta content=\"x\">z"))
+        (chk "plan-prefix-int" (equal (flat-run (cat (dx-o 'a) "p" (ac 'id) (il "k\"-") "P" (ac 'href) (il "/u/") "t#c") (list "x" "<") (list 0 1 9) nil) "<a id=\"u-k&quot;-x\" href=\"/u/9\">&lt;</a>"))
+        (chk "plan-prefix-int-refused"
+          (and (equal (flat-run (cat div "p" (ac 'href) (il "/u/")) nil (list 1 1) nil) "") (equal (flat-run (cat div "P" (ac 'href) (il "http:")) nil (list 1 1) nil) "")
+               (equal (flat-run (cat div "P" (ac 'class) (il "/u/")) nil (list 1 1) nil) "") (equal (flat-run (cat (dx-o 'meta) "p" (ac 'content) (il "v")) nil (list 1 1) nil) "")
+               (equal (flat-run (cat div "e" "p" (ac 'class) (il "v")) nil (list 1 1) nil) "")))
+        (chk "plan-blocks" (equal (flat-run (cat div "[#" "x" (il "a") "[#" "i" "]" (dx-o 'em) "t#c]" "[#" (dx-o 'hr) "e]" "c") (list "p" "q") (list 2 2 1 2 0 0) nil) "<div>a12<em>p</em>a<em>q</em></div>"))
+        (chk "plan-block-kids" (equal (dx-run "[$t#][#x#$-t#]" (vec) (vec (wh/DxRep (list (wh/html-dx-frame (vec "a") (vec)))) (wh/DxRep (list (wh/html-dx-frame (vec "b") (vec)) (wh/html-dx-frame (vec "c") (vec)))))) "bc-a"))
+        (chk "plan-block-unbalanced" (and (equal (flat-run (cat "[#" div "]") nil (list 1) nil) "") (equal (flat-run (cat div "[#c]") nil (list 1) nil) "")
+          (equal (flat-run (cat "[#" (dx-o 'br) "]") nil (list 1) nil) "") (equal (flat-run "x#$a]" nil nil nil) "") (equal (flat-run "x#$a[#" nil (list 1) nil) "") (equal (flat-run "[#x#$a" nil (list 1) nil) "")))
+        (chk "plan-embed-pending" (equal (flat-run (cat div "s" (ac 'class) (il "k") "m#s" (ac 'title) (il "gone") "x" (il "t") "c" (dx-o 'br) "m#e" "x" (il "u")) nil nil (list frag em)) "<div class=\"k\"><small></small>t</div><br><em>!</em>u"))
+        (chk "plan-nul-and-junk" (and (equal (flat-run (cat "x#$a" (bs (list 0))) nil nil nil) "") (equal (flat-run (cat div (bs (list 0))) nil nil nil) "") (equal (flat-run "x#$a?" nil nil nil) "")
+          (equal (flat-run "x#%a" nil nil nil) "") (equal (flat-run "o~" nil nil nil) "")
+          (equal (flat-run (cat "[#" div "a" (ac 'class) "\\c]x#$z") nil (list 0) nil) "") (equal (flat-run (cat "[#" div "a" (ac 'class) "#c]x#$z") nil (list 0) nil) "z")))
+        (chk "plan-depth-cap" (and (fx= (len (flat-run (cat (rep-str div 128 (strbuf-new 256)) "t#") (list "") nil nil)) 0) (equal (flat-run (rep-str div 129 (strbuf-new 256)) nil nil nil) "")
+          (fx= (len (flat-run (rep-str div 128 (strbuf-new 256)) nil nil nil)) 1408)))
+        (chk "plan-auto-close" (equal (flat-run (cat (dx-o 'ul) (dx-o 'li) "x" (il "a") (dx-o 'img)) nil nil nil) "<ul><li>a<img></li></ul>")))))
+
+  ;; Bytes of doc embedded by a direct program below the open tags ts, and by the builder, are the same.
+  (def- embed-same-p ((ts (list sym)) (docs (list wh/SafeHtml))) -> bool
+    (or (null docs)
+        (let ((d (car docs)))
+          (and (chk "embed-dx-vs-builder"
+                 (and (equal (flat-run (cat (open-prog ts "") "m#x#$z") nil nil (list d)) (fold (wh/html-sb-text (wh/html-sb-embed (open-tags ts (wh/html-builder-new)) d) "z")))
+                      (equal (flat-run (cat (open-prog ts "") "m#m#x#$z") nil nil (list d d)) (fold (wh/html-sb-text (wh/html-sb-embed (wh/html-sb-embed (open-tags ts (wh/html-builder-new)) d) d) "z")))))
+               (embed-same-p ts (cdr docs))))))
+
+  ;; Direct program opening every tag of ts, outermost first.
+  (def- open-prog ((ts (list sym)) (acc str)) -> str (if (null ts) acc (open-prog (cdr ts) (cat acc (dx-o (car ts))))))
+
+  ;; Builder with every tag of ts open, outermost first.
+  (def- open-tags ((ts (list sym)) (b wh/SafeHtmlBuilder)) -> wh/SafeHtmlBuilder (if (null ts) b (open-tags (cdr ts) (wh/html-sb-open b (car ts)))))
+
+  ;; Embed rules: exact refusal texts, and direct programs refusing and merging exactly like the builder.
+  (def test-embed-rules () -> bool
+    (let* ((b (wh/html-builder-new)) (txt (wh/html-render-safe (wh/h-text "t"))) (live (wh/html-sb-finish (wh/html-sb-live-root-open b)))
+           (root (wh/html-render-safe (wh/h-el 'html nil nil))) (js (meta-doc (wh/h-json-script "aw-a" "{}")))
+           (page (wh/html-render-table-page-safe "T" 1 1 (lambda ((i i64)) -> str "n") (lambda ((i i64)) -> str "/x") "l"))
+           (docs (list txt live root js page (wh/html-render-safe (wh/h-el 'form nil nil)) (wh/html-render-safe (wh/h-el 'a nil nil)) (wh/html-render-safe (wh/h-el 'button nil nil))
+                       (meta-doc (in-divs (wh/h-text "x") 126 nil)) (meta-doc (wh/h-frag (list (wh/h-json-script "aw-b" "1") (wh/h-json-script "aw-b" "2")))))))
+      (and
+        (chk "embed-text" (and (equal (why-not (wh/html-sb-text (wh/html-builder-new-with-limit 0) "x") txt) "html-embed: builder overflowed")
+          (equal (why-not (wh/html-sb-open b 'script) txt) "html-embed: inside a dropped subtree") (equal (why-not (wh/html-sb-open b 'title) txt) "html-embed: inside an RCDATA element")
+          (equal (why-not b page) "html-embed: deferred table page") (equal (why-not (wh/html-sb-live-root-open b) live) "html-embed: second live root")
+          (equal (why-not (wh/html-sb-text b "x") root) "html-embed: document root inside a document") (equal (why-not (wh/html-builder-new-with-limit 0) txt) "html-builder: byte limit exceeded")))
+        (embed-same-p nil docs) (embed-same-p '(p) docs) (embed-same-p '(form p) docs) (embed-same-p '(a) docs) (embed-same-p '(div button) docs) (embed-same-p '(textarea) docs) (embed-same-p '(p br) docs))))
+
+  ;; A closed document built with byte cap k succeeds exactly when it fits, for every k up to n + 3.
+  (def- limits-ok-p ((ops (list Op)) (k i64) (n i64)) -> bool
+    (or (fx> k (fx+ n 3))
+        (let ((r (wh/html-sb-finish-checked (run-ops (wh/html-builder-new-with-limit k) ops))))
+          (and (chk (cat "limit " (str k)) (match r ((res/Ok d) (and (fx>= k n) (fx= (wh/safehtml-byte-len d) n))) ((res/Err e) (and (fx< k n) (equal e "html-builder: byte limit exceeded")))))
+               (limits-ok-p ops (fx+ k 1) n)))))
+
+  ;; True iff the closed document of b is n divs around inner and its byte count is exact.
+  (def in-n-divs-p ((b wh/SafeHtmlBuilder) (n i64) (inner str)) -> bool
+    (let ((d (wh/html-sb-finish b)) (want (cat (rep-str "<div>" n (strbuf-new 640)) inner (rep-str "</div>" n (strbuf-new 768)))))
+      (and (equal (wh/safehtml-bytes d) want) (fx= (wh/safehtml-byte-len d) (len want)))))
+
+  ;; Builder steps at the depth limit, attributes refused on <meta>/<link>, and the counts an embed merges.
+  (def test-builder-edges () -> bool
+    (let* ((b (wh/html-builder-new)) (b127 (open-divs b 127)) (br (wh/html-sb-open b127 'br)) (deep (meta-doc (in-divs (wh/h-text "x") 5 nil))))
+      (and
+        (chk "edge-open-after-void" (in-n-divs-p (wh/html-sb-open br 'p) 127 "<br><p></p>"))
+        (chk "edge-text-after-void" (in-n-divs-p (wh/html-sb-text br "x&") 127 "<br>x&amp;"))
+        (chk "edge-form-label" (and (in-n-divs-p (wh/html-sb-form-label b127 "k<" "L&") 127 "<label for=\"u-k&lt;\"></label>")
+                                    (in-n-divs-p (wh/html-sb-form-label (open-divs b 3) "k<" "L&") 3 "<label for=\"u-k&lt;\">L&amp;</label>")))
+        (chk "edge-meta-attrs" (equal (fold (wh/html-sb-aria (wh/html-sb-open (wh/html-sb-bool (wh/html-sb-data (wh/html-sb-open b 'meta) "k" "v") 'disabled t) 'link) "k" "v")) "<meta><link>"))
+        (chk "edge-embed-counts" (and (in-n-divs-p (wh/html-sb-embed (open-divs b 2) deep) 7 "x") (depth-is-p (wh/html-sb-finish (wh/html-sb-embed (open-divs b 2) deep)) 7))))))
+
+  ;; Exact byte cap of text and elements after pending void, ignored void and ordinary start tags, and dropped subtrees.
+  (def test-builder-limits () -> bool
+    (and (limits-ok-p (list (OpOpen 'p) (OpOpen 'br) (OpText "a<") (OpOpen 'hr) (OpOpen 'em) (OpAttr 'class "k") (OpText "&") (OpClose) (OpClose)) 0 44)
+         (limits-ok-p (list (OpOpen 'title) (OpOpen 'br) (OpText "a") (OpOpen 'br) (OpClose) (OpOpen 'XX) (OpText "no") (OpOpen 'br) (OpClose) (OpOpen 'p) (OpClose)
+                            (OpClose) (OpClose) (OpInt 12)) 0 18)
+         (limits-ok-p (list (OpOpen 'a) (OpUrl 'href "/&") (OpData "k" "<") (OpAria "k" "") (OpBool 'open t) (OpBool 'open nil) (OpId "i") (OpAttr 'name "n") (OpClose)) 0 70)
+         (limits-ok-p (list (OpOpen 'p) (OpOpen 'em)) 0 16) (limits-ok-p (list (OpOpen 'p) (OpOpen 'br)) 0 11)
+         (chk "ignored-void-then-element"
+           (equal (fold (run-ops (wh/html-builder-new) (list (OpOpen 'title) (OpOpen 'br) (OpOpen 'p) (OpText "b") (OpClose) (OpText "a")))) "<title>a</title>"))))
+)

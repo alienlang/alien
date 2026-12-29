@@ -1,0 +1,216 @@
+;;; Gesture and native registry fixtures for the dispatch codec.
+
+(module host_wire.slice_w_host_ops_d_gest_nat
+  (export command-gest command-nat-reg command-nat-reg-2)
+  (import web_bridge :as b)
+
+
+  ;; Build command gest for the browser boundary.
+  (def command-gest () -> any
+    (b/jlist
+      (list
+        (b/jobj
+          (list
+            (vec "ta"
+              (b/jlist
+                (list
+                  (b/jinvoke (b/r "G") "touchActionFor" (b/jlist (list (b/jf) (b/jf))))
+                  (b/jinvoke (b/r "G") "touchActionFor" (b/jlist (list (b/jt) (b/jf))))
+                  (b/jinvoke (b/r "G") "touchActionFor" (b/jlist (list (b/jt) (b/jt))))
+                  (b/jinvoke (b/r "G") "touchActionFor" (b/jlist (list (b/jf) (b/jt)))))))
+            (vec "frz"
+              (b/jlist
+                (list
+                  (b/jinvoke (b/r "Object") "isFrozen" (b/jlist (list (b/r "a"))))
+                  (b/jinvoke (b/r "Object") "isFrozen" (b/jlist (list (b/r "b"))))
+                  (b/jinvoke (b/r "Object") "isFrozen" (b/jlist (list (b/r "cc"))))
+                  (b/jinvoke (b/r "Object") "isFrozen" (b/jlist (list (b/rp (list "b" 0))))))))
+            (vec "a" (b/r "a"))
+            (vec "b" (b/r "b"))
+            (vec "cc" (b/r "cc"))
+            (vec "sameAdd" (b/jeq (b/jinvoke (b/r "G") "ledgerAdd" (b/jlist (list (b/r "b") 1 15))) (b/r "b")))
+            (vec "emptyRm" (b/jeq (b/jinvoke (b/r "G") "ledgerRemove" (b/jlist (list (b/r "cc") 2 16))) (b/rp (list "G" "EMPTY_LEDGER"))))
+            (vec "cb"
+              (b/jinvoke (b/r "G") "buildCancelBatch" (b/jlist (list (b/r "b") (b/jlambda (list "id") nil (b/jcond (b/jeq (b/r "id") 1) 9 0)) 4))))
+            (vec "pOk"
+              (b/jne
+                (b/jinvoke
+                  (b/r "G")
+                  "issuePermit"
+                  (b/jlist (list (b/jobj (list (vec "isTrusted" (b/jt)) (vec "type" "click") (vec "eventPhase" 2))) (b/r "nav"))))
+                (b/jn)))
+            (vec "pBadRes"
+              (b/jinvoke
+                (b/jlist
+                  (list
+                    (b/jobj (list (vec "isTrusted" (b/jf)) (vec "type" "click") (vec "eventPhase" 2)))
+                    (b/jobj (list (vec "isTrusted" (b/jt)) (vec "type" "mousedown") (vec "eventPhase" 2)))
+                    (b/jobj (list (vec "isTrusted" (b/jt)) (vec "type" "click") (vec "eventPhase" 0)))
+                    (b/jn)))
+                "map"
+                (b/jlist
+                  (list (b/jlambda (list "e") nil (b/jne (b/jinvoke (b/r "G") "issuePermit" (b/jlist (list (b/r "e") (b/r "nav")))) (b/jn)))))))
+            (vec "pInactRes"
+              (b/jne
+                (b/jinvoke
+                  (b/r "G")
+                  "issuePermit"
+                  (b/jlist
+                    (list
+                      (b/jobj (list (vec "isTrusted" (b/jt)) (vec "type" "keydown") (vec "eventPhase" 2)))
+                      (b/jobj (list (vec "userActivation" (b/jobj (list (vec "isActive" (b/jf))))))))))
+                (b/jn)))
+            (vec "pOnceRes"
+              (b/jlist
+                (list
+                  (b/jinvoke (b/r "p1") "tryConsume" (b/jvec))
+                  (b/jinvoke (b/r "p1") "tryConsume" (b/jvec))
+                  (b/jinvoke (b/r "p2") "tryConsume" (b/jvec)))))
+            (vec "coLen" (b/rp (list "cfs" "length")))
+            (vec "coOut"
+              (b/jinvoke
+                (b/rp (list "cq" 0))
+                "map"
+                (b/jlist
+                  (list
+                    (b/jlambda
+                      (list "r")
+                      nil
+                      (b/jlist (list (b/rp (list "r" "kind")) (b/rp (list "r" "arg4")) (b/jnullish (b/rp (list "r" "arg0")) (b/jn))))))))))))))
+
+  ;; Build command nat reg for the browser boundary.
+  (def command-nat-reg () -> any
+    (list
+      (b/s-let "a" (b/jconstruct (b/rp (list "N" "AlienWebNativeRegistry")) (b/jvec)))
+      (b/s-let "b" (b/jconstruct (b/rp (list "N" "AlienWebNativeRegistry")) (b/jvec)))
+      (b/s-ignore (b/jinvoke (b/r "a") "registerEffect" (b/jlist (list "x.y" (b/jlambda nil nil 0)))))
+      (b/s-let "badThrows" (b/jvec))
+      (b/s-each "s"
+        (b/jlist (list "Bad" "" (b/jinvoke "a" "repeat" (b/jlist (list 65))) "a b"))
+        (list
+          (b/s-let "th" (b/jf))
+          (b/s-try-blk
+            (list
+              (b/s-ignore
+                (b/jinvoke (b/r "a") "registerView" (b/jlist (list (b/r "s") (b/jobj (list (vec "create" (b/jfn nil nil (b/jundef))))))))))
+            "caughtError"
+            (list (b/s-mut "th" (b/jt)))
+            nil)
+          (b/s-ignore (b/jinvoke (b/r "badThrows") "push" (b/jlist (list (b/r "th")))))))
+      (b/s-let "doc" (b/jconstruct (b/r "FakeDoc") (b/jvec)))
+      (b/s-let "mk"
+        (b/jlambda
+          (list "n")
+          (list (b/s-let "e" (b/jconstruct (b/r "Error") (b/jlist (list (b/r "n"))))) (b/s-set (list "e") "name" (b/r "n")))
+          (b/r "e")))
+      (b/s-let "runS"
+        (b/jalambda
+          (list "svc" "body" "nav" "perm")
+          (list
+            (b/s-if (b/jeq (b/r "perm") (b/jundef)) (list (b/s-mut "perm" (b/jconstruct (b/rp (list "G" "ActivationPermit")) (b/jvec)))))
+            (b/s-await "awaited7601"
+              (b/jinvoke
+                (b/r "N")
+                "dispatchNative"
+                (b/jlist
+                  (list
+                    (b/jinvoke
+                      (b/r "N")
+                      "installStandardServices"
+                      (b/jlist
+                        (list
+                          (b/jconstruct (b/rp (list "N" "AlienWebNativeRegistry")) (b/jvec))
+                          (b/jobj (list (vec "navigator" (b/r "nav")) (vec "document" (b/r "doc")))))))
+                    (b/jcat (list "" (b/sstr (b/r "svc")) "\n" (b/sstr (b/r "body")) ""))
+                    (b/r "perm")
+                    (b/r "nav"))))))
+          (b/rp (list "awaited7601" "status"))))
+      (b/s-await "awaited7634"
+        (b/jinvoke
+          (b/r "runS")
+          (b/jundef)
+          (b/jlist
+            (list
+              "native.share"
+              "{\"text\":\"a\"}"
+              (b/jobj
+                (list
+                  (vec "share"
+                    (b/jalambda
+                      nil
+                      (list (b/s-sync (list (b/s-throw-val (b/jinvoke (b/r "mk") (b/jundef) (b/jlist (list "AbortError")))))))
+                      (b/jundef)))))))))))
+
+  ;; Build command nat reg 2 for the browser boundary.
+  (def command-nat-reg-2 () -> any
+    (list
+      (b/s-await "awaited7642"
+        (b/jinvoke
+          (b/r "runS")
+          (b/jundef)
+          (b/jlist
+            (list
+              "native.share"
+              "{\"text\":\"a\"}"
+              (b/jobj
+                (list
+                  (vec "share"
+                    (b/jalambda
+                      nil
+                      (list (b/s-sync (list (b/s-throw-val (b/jinvoke (b/r "mk") (b/jundef) (b/jlist (list "NotAllowedError")))))))
+                      (b/jundef)))))))))
+      (b/s-await "awaited7650"
+        (b/jinvoke
+          (b/r "runS")
+          (b/jundef)
+          (b/jlist
+            (list
+              "native.share"
+              "{\"text\":\"a\"}"
+              (b/jobj
+                (list
+                  (vec "share"
+                    (b/jalambda
+                      nil
+                      (list (b/s-sync (list (b/s-throw-val (b/jinvoke (b/r "mk") (b/jundef) (b/jlist (list "InvalidStateError")))))))
+                      (b/jundef)))))))))
+      (b/s-await "awaited7658"
+        (b/jinvoke
+          (b/r "runS")
+          (b/jundef)
+          (b/jlist (list "native.share" "{\"title\":\"t\"}" (b/jobj (list (vec "share" (b/jalambda nil nil 0))))))))
+      (b/s-await "awaited7667" (b/jinvoke (b/r "runS") (b/jundef) (b/jlist (list "native.share" "{\"text\":\"a\"}" (b/jmap nil)))))
+      (b/s-await "awaited7673"
+        (b/jinvoke
+          (b/r "runS")
+          (b/jundef)
+          (b/jlist
+            (list
+              "native.clipboard"
+              "{\"text\":\"a\"}"
+              (b/jobj
+                (list
+                  (vec "clipboard"
+                    (b/jobj
+                      (list
+                        (vec "writeText"
+                          (b/jalambda
+                            nil
+                            (list (b/s-sync (list (b/s-throw-val (b/jinvoke (b/r "mk") (b/jundef) (b/jlist (list "NotAllowedError")))))))
+                            (b/jundef))))))))))))
+      (b/s-await "awaited7684"
+        (b/jinvoke
+          (b/r "runS")
+          (b/jundef)
+          (b/jlist
+            (list
+              "native.clipboard"
+              "{\"text\":\"\"}"
+              (b/jobj (list (vec "clipboard" (b/jobj (list (vec "writeText" (b/jalambda nil nil 0)))))))))))
+      (b/s-await "awaited7696"
+        (b/jinvoke (b/r "runS") (b/jundef) (b/jlist (list "native.open_url" "{\"url\":\"https://example.com/@zorp\"}" (b/jmap nil)))))
+      (b/s-await "awaited7702" (b/jinvoke (b/r "runS") (b/jundef) (b/jlist (list "native.open_url" "{\"url\":\"javascript:alert(1)\"}" (b/jmap nil)))))
+      (b/s-await "awaited7708" (b/jinvoke (b/r "runS") (b/jundef) (b/jlist (list "native.unknown" "{}" (b/jmap nil)))))
+      (b/s-await "awaited7714"
+        (b/jinvoke (b/r "runS") (b/jundef) (b/jlist (list "native.open_url" "{\"url\":\"https://example.com\"}" (b/jmap nil) (b/jn)))))))
+)

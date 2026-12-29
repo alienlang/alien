@@ -1,0 +1,149 @@
+;;; Rejected prefix and deferred page budget groups.
+
+(module html_perf_mods.html_perf_budgets
+  (import web.html :as wh)
+  (import web.html_escape :as whe)
+  (import web_unit_helpers :only (chk))
+  (import html_perf_mods.html_perf_kit :only (bs dbl id-table-eq-p))
+  (import html_perf_mods.html_perf_tables :only (parts-ok-p))
+  (export test-r3-budget test-r4-budget test-r5-unused-inputs)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. R3: rejected primary URL prefix classified once, cumulative deferred table page budget
+  ;; ---------------------------------------------------------------------------
+
+  ;; Every prefix in ps fails safe-url-int-prefix-p, and the ID table with that primary prefix (30 rows from uid -15,
+  ;; plain and with a valid alternate URL every 3rd row) equals the reference that runs strbuf-push-safe-url! on
+  ;; pfx + digits for every row.
+  (def- rejected-pfx-p ((ps (list str)) (k i64)) -> bool
+    (or (null ps)
+        (let ((p (car ps)) (lbl (cat "rej-pfx-" (str k))))
+          (and (chk (cat lbl "-rejected") (not (whe/safe-url-int-prefix-p p)))
+               (id-table-eq-p lbl "R" nil -15 30 "a<" ">b" p 0 "" "x")
+               (id-table-eq-p (cat lbl "-alt3") "R" nil -15 30 "a" "b" p 3 "/ok" "x")
+               (rejected-pfx-p (cdr ps) (fx+ k 1))))))
+
+  ;; Deferred table page of rows rows with name nm and url u on every row (title "t", link text "go").
+  (def- page-nu ((rows i64) (nm str) (u str)) -> wh/SafeHtml
+    (wh/html-render-table-page-safe "t" 0 rows (lambda ((i i64)) -> str nm) (lambda ((i i64)) -> str u) "go"))
+
+  ;; Sol M2 (primary prefix once) and Sol M3 / Opus (cumulative 16 MiB deferred page budget) regressions.
+  (def test-r3-budget () -> bool
+    (let* ((q2 (dbl "\"" 21))
+           (long-js (cat "javascript:" (dbl "a" 18)))
+           (long-bad (cat "https://e.test/" (dbl "a" 18) (bs (list 9))))
+           (short (wh/html-render-id-table-safe "P" nil 0 40000 "a" "b" "javascript:x" 0 "" "x"))
+           (short3 (wh/html-render-id-table-safe "P" nil 0 40000 "a" "b" "javascript:x" 3 "/ok" "x"))
+           (opus (wh/html-render-table-page-safe q2 0 2 (lambda ((i i64)) -> str "a") (lambda ((i i64)) -> str "/u") q2))
+           (at-max (page-nu 197377 "a" "/u"))
+           (at-max-bytes (wh/safehtml-bytes at-max))
+           (fat (dbl "\"" 23))
+           (fat-row (page-nu 2 fat "/u"))
+           (clean4 (dbl "a" 22)))
+      (and (rejected-pfx-p (list "" "javascript:" "//e.test/" "h" "http" "https:" "https:/" "HTTP:/" "mailto" "." ".."
+                                 ".a/" "x" "/\\" "\\/" "java\tscript:" "1" "-" "ftp://e.test/" "data:" " /u/" "/\t"
+                                 (cat "https://e.test/" (bs (list 127))) (cat "/u" (bs (list 0))))
+                           0)
+           ;; 40,000 rows with a 256 KiB rejected primary prefix: classified once (O(prefix + rows)), byte-identical
+           ;; to a short rejected prefix, with and without the alternate URL.
+           (chk "pfx-once-js-256k" (and (fx> (wh/safehtml-byte-len short) 0)
+                                        (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "P" nil 0 40000 "a" "b" long-js 0 "" "x"))
+                                               (wh/safehtml-bytes short))))
+           (chk "pfx-once-bad-byte-256k" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "P" nil 0 40000 "a" "b" long-bad 0 "" "x"))
+                                                (wh/safehtml-bytes short)))
+           (chk "pfx-once-js-256k-alt3" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "P" nil 0 40000 "a" "b" long-js 3 "/ok" "x"))
+                                               (wh/safehtml-bytes short3)))
+           ;; The exported row streamer never classifies the prefix again: a nil upfx (rejected by the caller) gives
+           ;; #blocked-url primary rows, a validated escaped upfx its digits.
+           (chk "rows-api-nil-upfx-blocked"
+             (let ((b (id-rows 20 -5 nil 3 65536)))
+               (and (fx>= (string-find b "\"#blocked-url\"" 0) 0) (fx>= (string-find b "\"/ok\"" 0) 0)
+                    (fx< (string-find b "/u/" 0) 0))))
+           (chk "rows-api-upfx-digits" (fx>= (string-find (id-rows 20 -5 "/u/&amp;" 3 65536) "\"/u/&amp;-4\"" 0) 0))
+           ;; Opus: a 2 MiB '"' title and link text over 2 rows (12 MiB escaped each, 36 MiB in total) is the empty
+           ;; document at mint time, never a 37 MiB serialization.
+           (chk "page-budget-opus-2m-title-link-2-rows"
+             (and (fx= (wh/safehtml-part-count opus) 1) (equal (wh/safehtml-bytes opus) "")))
+           ;; Static budget boundary for title "t" and link "go": 107 + 1 + 197377 * 85 <= 16 MiB, one more row is over.
+           (chk "page-budget-197377-rows-mints" (fx= (wh/safehtml-part-count at-max) 49347))
+           (chk "page-budget-197377-rows-fits" (and (fx<= (len at-max-bytes) 16777216) (fx> (len at-max-bytes) 10000000)))
+           (chk "page-budget-197378-rows-empty" (equal (wh/safehtml-bytes (page-nu 197378 "a" "/u")) ""))
+           ;; A callback whose escaped name passes its row's share renders an empty name and #blocked-url (8 MiB '"' =
+           ;; 48 MiB escaped), identically in safehtml-bytes and part by part; a 4 MiB clean name fits its share.
+           (chk "page-budget-fat-row-blocked"
+             (equal (wh/safehtml-bytes fat-row) (wh/safehtml-bytes (page-nu 2 "" "javascript:x"))))
+           (parts-ok-p "page-budget-fat-row-parts" fat-row)
+           (chk "page-budget-4m-clean-names-fit" (fx> (len (wh/safehtml-bytes (page-nu 2 clean4 "/u"))) 8388608)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. R4: per-row URL budget of the bytes a row can emit, zero-row deferred page head-only budget
+  ;; ---------------------------------------------------------------------------
+
+  ;; rows rows from uid base of the exported row streamer (names "a" uid "b", link text "x") with escaped primary
+  ;; prefix upfx and alternate URL /ok every stride rows, within max-bytes.
+  (def- id-rows ((rows i64) (base i64) (upfx (? str)) (stride i64) (max-bytes i64)) -> str
+    (strbuf-to-str (whe/strbuf-push-id-table-rows! (strbuf-push-str! (strbuf-new 64) "<tr><td>") rows base "a" "b" upfx
+                     stride "/ok" "\">x</a></td></tr><tr><td>" "\">x</a></td></tr>" max-bytes)))
+
+  ;; ID table "P" of rows rows (names "a" uid "b", link text "go") with primary prefix pfx and alternate URL /ok every
+  ;; stride rows.
+  (def- id-p ((rows i64) (pfx str) (stride i64)) -> str
+    (wh/safehtml-bytes (wh/html-render-id-table-safe "P" nil 0 rows "a" "b" pfx stride "/ok" "go")))
+
+  ;; Sol R3 M (a rejected primary prefix budgets #blocked-url, not 6 * len(pfx) + 20) and Sol R3 L (a deferred page
+  ;; without rows never measures or escapes its link text) regressions.
+  (def test-r4-budget () -> bool
+    (let* ((js4 (cat "javascript:" (dbl "a" 22)))
+           (bad4 (cat "https://e.test/" (dbl "a" 22) (bs (list 9))))
+           (one-short (id-p 1 "javascript:x" 0))
+           (one-alt-short (id-p 1 "javascript:x" 1))
+           (up8k (dbl "a" 13))
+           (q2 (dbl "\"" 21))
+           (page0 (wh/html-render-table-page-safe q2 0 0 (lambda ((i i64)) -> str "a") (lambda ((i i64)) -> str "/u") q2))
+           (page1 (wh/html-render-table-page-safe q2 0 1 (lambda ((i i64)) -> str "a") (lambda ((i i64)) -> str "/u")
+                    q2)))
+      (and (chk "r4-pfx-short-1-row-169"
+             (and (fx= (len one-short) 169) (fx>= (string-find one-short "\"#blocked-url\"" 0) 0)))
+           ;; Sol repro 1: a 4 MiB rejected primary prefix on 1 row renders the 169-byte page, not the empty document.
+           (chk "r4-pfx-4m-js-1-row" (equal (id-p 1 js4 0) one-short))
+           (chk "r4-pfx-4m-bad-byte-1-row" (equal (id-p 1 bad4 0) one-short))
+           ;; Sol repro 2: with a valid alternate URL on every row (stride 1) the 4 MiB prefix is never emitted.
+           (chk "r4-pfx-4m-alt1-1-row" (and (fx>= (string-find one-alt-short "<a href=\"/ok\">go</a>" 0) 0)
+                                            (equal (id-p 1 js4 1) one-alt-short)))
+           (chk "r4-pfx-4m-alt1-3-rows" (equal (id-p 3 bad4 1) (id-p 3 "javascript:x" 1)))
+           (chk "r4-pfx-4m-alt2-2-rows" (equal (id-p 2 js4 2) (id-p 2 "javascript:x" 2)))
+           ;; An 8 KiB escaped upfx counts only where a primary row exists: row 0 (of 1 row at stride 2 or 3, of every
+           ;; row at stride 1) is alternate and fits 4 KiB, while row 1 at stride 2 and a stride-0 row are primary.
+           (chk "r4-rows-api-unused-upfx"
+             (and (fx>= (string-find (id-rows 1 0 up8k 2 4096) "\"/ok\"" 0) 0) (fx> (len (id-rows 1 0 up8k 3 4096)) 0)
+                  (fx> (len (id-rows 3 0 up8k 1 4096)) 0) (equal (id-rows 2 0 up8k 2 4096) "")
+                  (equal (id-rows 1 0 up8k 0 4096) "")))
+           ;; Sol R3 L: 0 rows with a 2 MiB '"' title and link label is the 12,583,011-byte head (the link is never
+           ;; measured), whole and part by part; 1 row with the same inputs still passes 16 MiB and is empty.
+           (chk "r4-page-0-rows-2m-title-link"
+             (and (fx= (wh/safehtml-part-count page0) 2) (fx= (len (wh/safehtml-bytes page0)) 12583011)))
+           (parts-ok-p "r4-page-0-rows-2m-parts" page0)
+           (chk "r4-page-1-row-2m-title-link-empty" (equal (wh/safehtml-bytes page1) "")))))
+
+  ;; Sol R4 M (an unused primary prefix is never validated or escaped) and Opus R4 note 1 (a page without rows never
+  ;; escapes its link text) regressions through the public html-render-id-table-safe API: "/" + 4 MiB of '&' passes
+  ;; safe-url-int-prefix-p but escapes to 20 MiB, and 4 MiB of '"' link text escapes to 24 MiB, both past 16 MiB.
+  (def test-r5-unused-inputs () -> bool
+    (let* ((amp4 (cat "/" (dbl "&" 22)))
+           (q4 (dbl "\"" 22))
+           (one-alt (cat "<!doctype html><html><head><title>P</title></head><body><table><tbody><tr><td>0</td><td>a0b</td>"
+                         "<td><a href=\"/ok\">go</a></td></tr></tbody></table></body></html>"))
+           (r1 (id-p 1 amp4 1))
+           (r2 (id-p 1 amp4 2))
+           (r3 (wh/safehtml-bytes (wh/html-render-id-table-safe "P" 7 0 0 "a" "b" amp4 0 "/ok" q4))))
+      (and (chk "r5-one-alt-160" (fx= (len one-alt) 160))
+           (chk "r5-pfx-4m-amp-1-row-stride-1" (equal r1 one-alt))
+           (chk "r5-pfx-4m-amp-1-row-stride-2" (equal r2 one-alt))
+           (chk "r5-pfx-4m-amp-3-rows-stride-1" (equal (id-p 3 amp4 1) (id-p 3 "/u/" 1)))
+           (chk "r5-0-rows-4m-link-and-pfx-head"
+             (equal r3 "<!doctype html><html><head><title>P7</title></head><body><table><tbody></tbody></table></body></html>"))
+           ;; A primary row still validates and escapes the prefix, so the 20 MiB escaped prefix stays empty.
+           (chk "r5-pfx-4m-amp-2-rows-stride-2-empty" (equal (id-p 2 amp4 2) ""))
+           (chk "r5-pfx-4m-amp-1-row-stride-0-empty" (equal (id-p 1 amp4 0) "")))))
+)

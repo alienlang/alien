@@ -1,0 +1,189 @@
+;;; Tree metadata, flat program and plan metadata groups.
+
+(module html_perf_mods.html_perf_meta_flat
+  (import result :as res)
+  (import web.html :as wh)
+  (import web_unit_helpers :only (chk))
+  (import html_perf_mods.html_perf_kit :only (dbl depth-is-p dx-a dx-o dx-run fold pc rep-str why-not))
+  (export in-divs meta-doc test-tree-metadata frag-err prefixes-match-p ac il
+          flat-run test-flat-attrs test-flat-embed-order test-flat-embed-refusal-and-ids test-builder-fast-fallback test-plan-metadata test-plan-cap test-plan-embed-cap)
+
+
+  ;; node inside n nested <div> elements, each wrapped in a fragment when frag is true.
+  (def in-divs ((node wh/HtmlNode) (n i64) (frag bool)) -> wh/HtmlNode
+    (if (fx<= n 0) node (in-divs (wh/h-el 'div nil (list (if frag (wh/h-frag (list node (wh/h-text "t"))) node))) (fx- n 1) frag)))
+
+  ;; node inside n nested fragments.
+  (def- in-frags ((node wh/HtmlNode) (n i64)) -> wh/HtmlNode (if (fx<= n 0) node (in-frags (wh/h-frag (list node)) (fx- n 1))))
+
+  ;; Manifest with one accepted and one protocol-relative (refused) script.
+  (def- meta-mf () -> wh/ScriptManifest (wh/make-scriptmanifest (map 'app "/app.js" 'bad "//e.test/x.js")))
+
+  ;; Tree rendered with the test manifest and a valid nonce.
+  (def meta-doc ((node wh/HtmlNode)) -> wh/SafeHtml (wh/html-render-safe-with node (meta-mf) "abcdefghijklmnop"))
+
+  ;; Metadata the renderer records: depth of what it emitted (fragments and dropped nodes add no level), document root,
+  ;; form and interactive content, and the ids of the JSON scripts it emitted.
+  (def test-tree-metadata () -> bool
+    (let* ((b (wh/html-builder-new)) (form (wh/html-sb-open b 'form)) (link (wh/html-sb-open b 'a)) (js (wh/html-sb-json-script b "aw-a" "{}"))
+           (leaf (list (wh/h-text "x"))) (frag "html-fragment: document root"))
+      (and
+        (chk "meta-text" (depth-is-p (meta-doc (wh/h-text "x")) 0))
+        (chk "meta-leaf" (depth-is-p (meta-doc (wh/h-el 'p nil leaf)) 1))
+        (chk "meta-void" (depth-is-p (meta-doc (in-divs (wh/h-el 'br nil nil) 3 nil)) 4))
+        (chk "meta-rcdata" (depth-is-p (meta-doc (in-divs (wh/h-el 'title nil (list (wh/h-el 'form nil leaf) (wh/h-text "y"))) 3 nil)) 4))
+        (chk "meta-rcdata-form-dropped" (equal (why-not form (meta-doc (wh/h-el 'title nil (list (wh/h-el 'form nil leaf))))) ""))
+        (chk "meta-frag-no-level" (depth-is-p (meta-doc (in-divs (wh/h-text "x") 5 t)) 5))
+        (chk "meta-sibling-after-deep"
+          (depth-is-p (meta-doc (wh/h-el 'ul nil (list (in-divs (wh/h-text "x") 6 t) (wh/h-el 'li nil leaf) (wh/h-el 'form nil nil)))) 7))
+        (chk "meta-frag-then-deeper" (depth-is-p (meta-doc (wh/h-el 'div nil (list (wh/h-frag leaf) (wh/h-el 'p nil (list (wh/h-el 'em nil leaf)))))) 3))
+        (chk "meta-frag-depth-cap" (and (equal (wh/html-render (in-frags (wh/h-text "x") 127)) "x") (equal (wh/html-render (in-frags (wh/h-text "x") 128)) "")))
+        (chk "meta-two-forms" (equal (why-not form (meta-doc (wh/h-frag (list (wh/h-el 'form nil nil) (wh/h-el 'form nil nil))))) "html-embed: nested form"))
+        (chk "meta-dropped-tag" (depth-is-p (meta-doc (wh/h-el 'script nil (list (in-divs (wh/h-text "x") 9 nil)))) 0))
+        (chk "meta-depth-cap" (and (depth-is-p (meta-doc (in-divs (wh/h-el 'p nil leaf) 126 nil)) 127) (depth-is-p (meta-doc (in-divs (wh/h-el 'form nil leaf) 200 nil)) 128)))
+        (chk "meta-below-cap-not-recorded" (equal (why-not form (meta-doc (in-divs (wh/h-el 'a nil leaf) 200 nil))) "html-embed: depth limit"))
+        (chk "meta-script-level" (and (depth-is-p (meta-doc (in-divs (wh/h-bootstrap 'app) 2 nil)) 3) (depth-is-p (meta-doc (in-divs (wh/h-bootstrap 'bad) 2 nil)) 2)
+          (depth-is-p (meta-doc (in-divs (wh/h-json-script "aw-a" "[1]") 2 nil)) 3) (depth-is-p (meta-doc (in-divs (wh/h-json-script "aw-a" "[1") 2 nil)) 2)))
+        (chk "meta-form" (and (equal (why-not form (meta-doc (in-divs (wh/h-el 'form nil nil) 2 nil))) "html-embed: nested form")
+                              (equal (why-not form (meta-doc (in-divs (wh/h-el 'a nil nil) 2 nil))) "")))
+        (chk "meta-interactive" (and (equal (why-not link (meta-doc (wh/h-frag (list (wh/h-text "x") (wh/h-el 'button nil nil))))) "html-embed: nested interactive element")
+          (equal (why-not link (meta-doc (wh/h-el 'a nil leaf))) "html-embed: nested interactive element") (equal (why-not link (meta-doc (wh/h-el 'form nil leaf))) "")))
+        (chk "meta-root" (and (equal (frag-err (meta-doc (in-divs (wh/h-el 'body nil nil) 3 nil))) frag) (equal (frag-err (meta-doc (wh/h-el 'head nil nil))) frag)
+          (equal (frag-err (meta-doc (wh/h-el 'html nil nil))) frag) (equal (frag-err (meta-doc (wh/h-el 'header nil nil))) "")))
+        (chk "meta-ids" (and (equal (why-not js (meta-doc (in-divs (wh/h-json-script "aw-a" "[]") 2 t))) "html-embed: script id collision")
+          (equal (why-not js (meta-doc (wh/h-json-script "aw-a" "[,]"))) "") (equal (why-not js (meta-doc (wh/h-json-script "aw-b" "[]"))) "")))
+        (chk "meta-dup-ids" (and (equal (why-not b (meta-doc (wh/h-frag (list (wh/h-json-script "aw-b" "1") (wh/h-json-script "aw-b" "2"))))) "html-embed: duplicate script id in fragment")
+          (equal (why-not b (meta-doc (wh/h-frag (list (wh/h-json-script "aw-b" "1") (wh/h-json-script "aw-b" "x"))))) "")))
+        (chk "tree-bytes"
+          (equal (wh/safehtml-bytes (meta-doc (wh/h-frag (list (wh/h-el 'blockquote (list (wh/AAttr 'class "a\"b")) (list (wh/h-frag (list (wh/h-text "<") (wh/h-el 'hr nil leaf))) (wh/h-text ">")))
+                                                               (wh/h-json-script "aw-a" "[\"</\"]") (wh/h-bootstrap 'app) (wh/h-el 'textarea nil (list (wh/h-frag leaf) (wh/h-el 'em nil leaf)))))))
+            (cat "<blockquote class=\"a&quot;b\">&lt;<hr>&gt;</blockquote><script type=\"application/json\" id=\"aw-a\">[\"\\u003c/\"]</script>"
+                 "<script src=\"/app.js\" nonce=\"abcdefghijklmnop\" defer></script><textarea>x</textarea>"))))))
+
+  ;; "" when doc converts to a stream fragment, else the error text.
+  (def frag-err ((doc wh/SafeHtml)) -> str (match (wh/safehtml-to-fragment doc) ((res/Ok _) "") ((res/Err e) e)))
+
+  ;; Every prefix of a primitive program (malformed ones included) renders over vals exactly like the builder's
+  ;; html-sb-run fold of the same bytes.
+  (def prefixes-match-p ((prog str) (n i64) (vals (vec str))) -> bool
+    (or (fx> n (len prog))
+        (let ((p (sub prog 0 n)))
+          (and (chk (cat "plan-prefix " (str n)) (equal (dx-run p vals (vec)) (fold (wh/html-sb-run (wh/html-builder-new) p vals))))
+               (prefixes-match-p prog (fx+ n 1) vals)))))
+
+  ;; Attribute program code of nm.
+  (def ac ((nm sym)) -> str (pc (wh/html-prog-attr-code nm)))
+
+  ;; Inline literal: two length codes and the bytes of x.
+  (def il ((x str)) -> str (cat (pc (fx/ (len x) 91)) (pc (fxmod (len x) 91)) x))
+
+  ;; Bytes of prog over flat operand lists.
+  (def flat-run ((prog str) (ss (list str)) (is (list i64)) (ds (list wh/SafeHtml))) -> str (wh/safehtml-bytes (wh/html-dx-render-flat prog ss is ds 256)))
+
+  ;; Document of prog over flat operand lists.
+  (def- flat-doc ((prog str) (is (list i64)) (ds (list wh/SafeHtml))) -> wh/SafeHtml (wh/html-dx-render-flat prog nil is ds 256))
+
+  ;; Two-operand attributes must validate both strings even when emission is suppressed.
+  (def- flat-attr-arity-p ((label str) (prog str) (ds (list wh/SafeHtml)) (want str)) -> bool
+    (and (chk (cat label "-zero") (equal (flat-run prog nil nil ds) ""))
+         (chk (cat label "-one") (equal (flat-run prog (list "key") nil ds) ""))
+         (chk (cat label "-two") (equal (flat-run prog (list "key" "v<&") nil ds) want))))
+
+  ;; Check both suffix opcodes when the start tag is pending, sealed by an embed, or absent.
+  (def- flat-suffix-attr-p ((op str) (prefix str)) -> bool
+    (let* ((attr (cat op (pc 0) (pc 1)))
+           (p (dx-o 'p))
+           (docs (list (wh/html-render-safe (wh/h-text "k"))))
+           (after-embed (cat p "m#" attr))
+           (no-start-tag (cat "x" (il "pre") attr))
+           (args (list "key" "v<&" "tail")))
+      (and (flat-attr-arity-p (cat prefix "-pending") (cat p attr "c") nil
+             (cat "<p " prefix "-key=\"v&lt;&amp;\"></p>"))
+           (flat-attr-arity-p (cat prefix "-after-embed") (cat after-embed "c") docs "<p>k</p>")
+           (flat-attr-arity-p (cat prefix "-no-start-tag") no-start-tag nil "pre")
+           (chk (cat prefix "-after-embed-consumes-two")
+             (equal (flat-run (cat after-embed "t#c") args nil docs) "<p>ktail</p>"))
+           (chk (cat prefix "-no-start-tag-consumes-two")
+             (equal (flat-run (cat no-start-tag "t#") args nil nil) "pretail")))))
+
+  ;; The generic one-operand path must still accept exactly one string on a pending <meta>.
+  (def test-flat-attrs () -> bool
+    (let ((named (cat (dx-o 'meta) (dx-a 'content 0) "e")))
+      (and (flat-suffix-attr-p "d" "data")
+           (flat-suffix-attr-p "r" "aria")
+           (chk "flat-named-attr-zero" (equal (flat-run named nil nil nil) ""))
+           (chk "flat-named-attr-one" (equal (flat-run named (list "v<&") nil nil) "<meta content=\"v&lt;&amp;\">")))))
+
+  ;; A large, already chunked embed preserves internal order and its surrounding bytes.
+  (def test-flat-embed-order () -> bool
+    (let* ((first (dbl "a" 12)) (second (dbl "b" 12))
+           (frag (wh/html-dx-render-flat "t#t$" (list first second) nil nil 256))
+           (doc (flat-doc (cat (dx-o 'p) "x" (il "before") "m#x" (il "after") "c") nil (list frag)))
+           (want (cat "<p>before" first second "after</p>")))
+      (and (chk "flat-embed-chunk-order" (equal (wh/safehtml-bytes doc) want))
+           (chk "flat-embed-chunk-length" (fx= (wh/safehtml-byte-len doc) (len want))))))
+
+  ;; Refusals advance the document list, and each accepted script ID remains in the merged metadata.
+  (def test-flat-embed-refusal-and-ids () -> bool
+    (let* ((root (wh/html-render-safe (wh/h-el 'html nil nil)))
+           (text (wh/html-render-safe (wh/h-text "ok")))
+           (a (meta-doc (wh/h-json-script "aw-a" "1")))
+           (b (meta-doc (wh/h-json-script "aw-b" "2")))
+           (doc (flat-doc "m#m$m#m$" nil (list a b a b)))
+           (builder (wh/html-builder-new)))
+      (and (chk "flat-refused-embed-consumes-doc"
+             (equal (flat-run (cat (dx-o 'p) "m#m$c") nil nil (list root text)) "<p>ok</p>"))
+           (chk "flat-embed-skips-duplicate-ids"
+             (equal (wh/safehtml-bytes doc) (cat (wh/safehtml-bytes a) (wh/safehtml-bytes b))))
+           (chk "flat-embed-retains-first-id"
+             (equal (why-not (wh/html-sb-embed builder a) doc) "html-embed: script id collision"))
+           (chk "flat-embed-retains-second-id"
+             (equal (why-not (wh/html-sb-embed builder b) doc) "html-embed: script id collision")))))
+
+  ;; The fast builder loop falls back for child tags in RCDATA and fails closed on unknown attribute codes.
+  (def test-builder-fast-fallback () -> bool
+    (let ((b (wh/html-builder-new)))
+      (and (chk "fast-rcdata-child-dropped"
+             (equal (fold (wh/html-sb-run b (cat (dx-o 'title) (dx-o 'em) "t#ct$c") (vec "dropped" "<&")))
+               "<title>&lt;&amp;</title>"))
+           (chk "fast-unknown-attr-code"
+             (equal (fold (wh/html-sb-run b (cat (dx-o 'p) "a" (pc 90) "#ct$") (vec "v" "tail"))) "")))))
+
+  ;; Metadata of planned documents: root, form and interactive elements and nesting, also of repeat bodies that ran and
+  ;; of embedded documents.
+  (def test-plan-metadata () -> bool
+    (let* ((form (wh/html-sb-open (wh/html-builder-new) 'form)) (link (wh/html-sb-open (wh/html-builder-new) 'a)) (div (dx-o 'div)) (root "html-fragment: document root")
+           (blk (cat div "[#" div div (dx-o 'form) "c" (dx-o 'button) "ccc]" "c")) (emb (cat div div "m#")))
+      (and
+        (chk "plan-root" (and (equal (frag-err (flat-doc (dx-o 'html) nil nil)) root) (equal (frag-err (flat-doc (dx-o 'head) nil nil)) root)
+                              (equal (frag-err (flat-doc (cat div (dx-o 'body)) nil nil)) root) (equal (frag-err (flat-doc "!" nil nil)) root) (equal (frag-err (flat-doc blk (list 1) nil)) "")))
+        (chk "plan-block-metadata" (and (depth-is-p (flat-doc blk (list 1) nil) 4) (depth-is-p (flat-doc blk (list 0) nil) 1)
+          (equal (why-not form (flat-doc blk (list 2) nil)) "html-embed: nested form") (equal (why-not form (flat-doc blk (list 0) nil)) "")
+          (equal (why-not link (flat-doc blk (list 1) nil)) "html-embed: nested interactive element") (equal (why-not link (flat-doc blk (list 0) nil)) "")))
+        (chk "plan-top-metadata" (and (equal (why-not form (flat-doc (cat (dx-o 'form) (dx-o 'form)) nil nil)) "html-embed: nested form")
+          (equal (why-not link (flat-doc (dx-o 'button) nil nil)) "html-embed: nested interactive element")))
+        (chk "plan-embed-metadata" (and (depth-is-p (flat-doc emb nil (list (meta-doc (in-divs (wh/h-text "x") 9 nil)))) 11)
+          (equal (why-not form (flat-doc emb nil (list (meta-doc (wh/h-el 'form nil nil))))) "html-embed: nested form"))))))
+
+  ;; A page of exactly 16 MiB renders and one more byte renders empty: every close reservation is exact.
+  (def test-plan-cap () -> bool
+    (let* ((k (rep-str "k" 8000 (strbuf-new 8000))) (p (html-cap-prog k)) (room (fx- (fx- 16777216 (fx* 2000 8000)) 26)) (tx (rep-str "z" room (strbuf-new room))))
+      (and (chk "plan-cap-fits" (fx= (wh/safehtml-byte-len (wh/html-dx-render-flat p (list tx) (list 2000) nil 256)) 16777216))
+           (chk "plan-cap-exceeded" (fx= (wh/safehtml-byte-len (wh/html-dx-render-flat p (list (cat tx "z")) (list 2000) nil 256)) 0)))))
+
+  ;; The pending '>' of <br adds one byte to the three already emitted. The embed must count all four.
+  (def test-plan-embed-cap () -> bool
+    (let* ((p (cat (dx-o 'br) "m#"))
+           (text (sub (dbl "a" 24) 0 16777212))
+           (at-cap (wh/html-render-safe (wh/h-text text)))
+           (over-cap (wh/html-render-safe (wh/h-text (cat text "b")))))
+      (and (chk "plan-embed-pending-cap-fits"
+             (let ((raw (flat-run p nil nil (list at-cap))))
+               (and (fx= (len raw) 16777216) (string-eq-at raw 0 "<br>") (string-eq-at raw 4 text))))
+           (chk "plan-embed-pending-cap-exceeded"
+             (and (fx= (wh/safehtml-byte-len over-cap) 16777213)
+                  (equal (flat-run p nil nil (list over-cap)) ""))))))
+
+  ;; Fixed markup (26 bytes), a repeat of k and one text operand inside an open <ul><li>.
+  (def- html-cap-prog ((k str)) -> str (cat (dx-o 'br) (dx-o 'hr) "e" (dx-o 'ul) (dx-o 'li) "[#x" (il k) "]t#c" "c" "e"))
+)

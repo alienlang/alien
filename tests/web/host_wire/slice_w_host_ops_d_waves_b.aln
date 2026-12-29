@@ -1,0 +1,221 @@
+;;; Wave fixtures (second half) for the dispatch codec.
+
+(module host_wire.slice_w_host_ops_d_waves_b
+  (export command-waves-extra-6 command-waves-extra-7 command-waves-extra-8)
+  (import web_bridge :as b)
+
+
+  ;; Build command waves extra 6 for the browser boundary.
+  (def command-waves-extra-6 () -> any
+    (list
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "gc")
+          "wheel"
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "ctrlKey" (b/jt))
+                  (vec "deltaY" (b/rp (list "Number" "NaN")))
+                  (vec "clientX" 50)
+                  (vec "clientY" 40)
+                  (vec "preventDefault" (b/jfn nil nil (b/jundef)))))
+              13))))
+      (b/s-let "has13" (b/jinvoke (b/rp (list "gc" "sess")) "has" (b/jlist (list 13))))
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "gc")
+          "wheel"
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "ctrlKey" (b/jt))
+                  (vec "deltaY" -1000000000)
+                  (vec "clientX" 50)
+                  (vec "clientY" 40)
+                  (vec "preventDefault" (b/jfn nil nil (b/jundef)))))
+              13))))
+      (b/s-let "wMax" (b/jinvoke (b/r "fired") "at" (b/jlist (list -1))))
+      (b/s-let "kMax" (b/rp (list (b/jinvoke (b/rp (list "gc" "sess")) "get" (b/jlist (list 13))) "k")))
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "gc")
+          "wheel"
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "ctrlKey" (b/jt))
+                  (vec "deltaY" 50)
+                  (vec "clientX" 50)
+                  (vec "clientY" 40)
+                  (vec "preventDefault" (b/jfn nil nil (b/jundef)))))
+              13))))
+      (b/s-let "recMaxArg0" (b/rp (list (b/jinvoke (b/r "fired") "at" (b/jlist (list -1))) "arg0")))
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "gc")
+          "wheel"
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "ctrlKey" (b/jt))
+                  (vec "deltaY" 1000000000)
+                  (vec "clientX" 50)
+                  (vec "clientY" 40)
+                  (vec "preventDefault" (b/jfn nil nil (b/jundef)))))
+              13))))
+      (b/s-let "wMin" (b/rp (list (b/jinvoke (b/r "fired") "at" (b/jlist (list -1))) "arg0")))
+      (b/s-let "kMin" (b/rp (list (b/jinvoke (b/rp (list "gc" "sess")) "get" (b/jlist (list 13))) "k")))))
+
+  ;; Build command waves extra 7 for the browser boundary.
+  (def command-waves-extra-7 () -> any
+    (list
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "gc")
+          "wheel"
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "ctrlKey" (b/jt))
+                  (vec "deltaY" -50)
+                  (vec "clientX" 50)
+                  (vec "clientY" 40)
+                  (vec "preventDefault" (b/jfn nil nil (b/jundef)))))
+              13))))
+      (b/s-let "recMinArg0" (b/rp (list (b/jinvoke (b/r "fired") "at" (b/jlist (list -1))) "arg0")))
+      (b/s-ignore (b/jinvoke (b/r "gc") "reset" (b/jvec)))
+      (b/s-let "badTypesHits" (b/jvec))
+      (b/s-each "b"
+        (b/jlist
+          (list
+            1.5
+            100.5
+            "1"
+            "100"
+            (b/jnan)
+            (b/jinf 1)
+            (b/jinf -1)
+            (b/jn)
+            (b/jundef)
+            (b/bi "1")
+            (b/jinvoke (b/r "Symbol") (b/jundef) (b/jlist (list "x")))))
+        (list
+          (b/s-ignore
+            (b/jinvoke
+              (b/r "badTypesHits")
+              "push"
+              (b/jlist
+                (list
+                  (b/jinvoke (b/rp (list "P" "AM")) "amProfilePropI32Admitted" (b/jlist (list 2 (b/r "b"))))
+                  (b/jinvoke (b/rp (list "P" "AM")) "amProfilePropStrAdmitted" (b/jlist (list 2 (b/r "b"))))
+                  (b/jinvoke (b/rp (list "P" "AM")) "amProfileEventAdmitted" (b/jlist (list 2 (b/r "b"))))
+                  (b/jinvoke (b/rp (list "P" "AM")) "amProfileEventBindable" (b/jlist (list 2 0 (b/r "b"))))
+                  (b/jinvoke (b/rp (list "P" "AM")) "amProfileEffectAdmitted" (b/jlist (list 2 (b/r "b"))))))))))
+      (b/s-let "mem" (b/jconstruct (b/rp (list "WebAssembly" "Memory")) (b/jlist (list (b/jobj (list (vec "initial" 1) (vec "maximum" 4)))))))
+      (b/s-let "grew" 0)
+      (b/s-let "hW" (b/jinvoke (b/r "Object") "create" (b/jlist (list (b/rp (list "H" "AlienWebHost" "prototype"))))))
+      (b/s-set (list "hW") "mem" (b/r "mem"))
+      (b/s-set
+        (list "hW")
+        "x"
+        (b/jobj
+          (list
+            (vec "memory" (b/r "mem"))
+            (vec "am_wasm_buf_ptr" (b/jlambda nil nil 64))
+            (vec "am_wasm_buf_cap"
+              (b/jlambda
+                nil
+                (list (b/s-if (b/jnot (b/r "grew")) (list (b/s-mut "grew" 1) (b/s-ignore (b/jinvoke (b/r "mem") "grow" (b/jlist (list 1)))))))
+                256)))))
+      (b/s-set
+        (list "hW")
+        "call"
+        (b/jlambda
+          (list "n")
+          (list (b/s-let "a" (b/jslice (b/r "$args") 1 (b/jundef))))
+          (b/jinvoke
+            (b/jnullish (b/rp (list "hW" "x" (b/r "n"))) (b/rp (list "hW" "x" (b/jadd "am_wasm_" (b/r "n")))))
+            (b/jundef)
+            (b/jarray-cat (list (b/r "a"))))))
+      (b/s-let "writeRet" (b/jinvoke (b/r "hW") "write" (b/jlist (list 1 (b/jconstruct (b/r "Uint8Array") (b/jlist (list (b/jlist (list 1 2 3 4)))))))))
+      (b/s-let "writeByte3" (b/rp (list (b/jconstruct (b/r "Uint8Array") (b/jlist (list (b/rp (list "mem" "buffer")) 64 4))) 3)))
+      (b/s-let "clr" 0)
+      (b/s-let "lOff" 0)))
+
+  ;; Build command waves extra 8 for the browser boundary.
+  (def command-waves-extra-8 () -> any
+    (list
+      (b/s-let "tSent" 0)
+      (b/s-let "ep" 1)
+      (b/s-let "tCb" (b/jn))
+      (b/s-let "gc2"
+        (b/jconstruct
+          (b/rp (list "G" "GestureController"))
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "mount" (b/jn))
+                  (vec "bound" (b/jlambda nil nil 1))
+                  (vec "epoch" (b/jlambda nil nil (b/r "ep")))
+                  (vec "emitDirect" (b/jlambda nil nil (b/jupdate "tSent" 1 (b/jf))))
+                  (vec "gesture"
+                    (b/jlambda (list "_i" "_k" "on") (list (b/s-if (b/jnot (b/r "on")) (list (b/s-mut "lOff" (b/jadd (b/r "lOff") 1))))) (b/jundef)))))
+              (b/jobj
+                (list
+                  (vec "now" (b/jlambda nil nil 0))
+                  (vec "timers"
+                    (b/jobj
+                      (list
+                        (vec "setTimeout" (b/jlambda (list "f") (list (b/s-mut "tCb" (b/r "f"))) 77))
+                        (vec "clearTimeout"
+                          (b/jlambda (list "t") (list (b/s-if (b/jeq (b/r "t") 77) (list (b/s-mut "clr" (b/jadd (b/r "clr") 1))))) (b/jundef))))))))))))
+      (b/s-ignore (b/jinvoke (b/r "gc2") "click" (b/jlist (list (b/jobj (list (vec "type" "pointerup") (vec "clientX" 5) (vec "clientY" 5))) 5))))
+      (b/s-mut "ep" 2)
+      (b/s-ignore (b/jinvoke (b/r "tCb") (b/jundef) (b/jvec)))
+      (b/s-ignore (b/jinvoke (b/rp (list "gc2" "taps")) "set" (b/jlist (list 9 (b/jobj (list (vec "timer" 77)))))))
+      (b/s-ignore (b/jinvoke (b/rp (list "gc2" "sess")) "set" (b/jlist (list 9 (b/jobj (list (vec "kind" 16) (vec "timer" 77)))))))
+      (b/s-let "amG2" (b/jconstruct (b/r "Map") (b/jlist (list (b/jlist (list (b/jlist (list 1 (b/jmap nil)))))))))
+      (b/s-let "el2" (b/jobj (list (vec "amG" (b/r "amG2")) (vec "remove" (b/jfn nil nil (b/jundef))))))
+      (b/s-ignore (b/jinvoke (b/rp (list "gc2" "els")) "add" (b/jlist (list (b/r "el2")))))
+      (b/s-let "recF" (b/jinvoke (b/r "Object") "create" (b/jlist (list (b/rp (list "R" "Reconciler" "prototype"))))))
+      (b/s-set (list "recF") "gestures" (b/r "gc2"))
+      (b/s-set (list "recF") "measurer" (b/jn))
+      (b/s-set (list "recF") "els" (b/jconstruct (b/r "Map") (b/jlist (list (b/jlist (list (b/jlist (list 9 (b/jobj (list (vec "el" (b/r "el2"))))))))))))
+      (b/s-ignore (b/jinvoke (b/r "recF") "drop" (b/jlist (list 9 (b/jobj (list (vec "el" (b/r "el2"))))))))
+      (b/s-let "drop"
+        (b/jobj
+          (list
+            (vec "tSent" (b/r "tSent"))
+            (vec "clr" (b/r "clr"))
+            (vec "lOff" (b/r "lOff"))
+            (vec "hasTap9" (b/jinvoke (b/rp (list "gc2" "taps")) "has" (b/jlist (list 9))))
+            (vec "hasSess9" (b/jinvoke (b/rp (list "gc2" "sess")) "has" (b/jlist (list 9))))
+            (vec "amG2" (b/rp (list "amG2" "size")))
+            (vec "hasEl2" (b/jinvoke (b/rp (list "gc2" "els")) "has" (b/jlist (list (b/r "el2"))))))))
+      (b/s-let "hF" (b/jinvoke (b/r "Object") "create" (b/jlist (list (b/rp (list "H" "AlienWebHost" "prototype"))))))
+      (b/s-set (list "hF") "state" "READY")
+      (b/s-set (list "hF") "call" (b/jlambda nil nil 7))
+      (b/s-let "liveT" (b/jinvoke (b/r "hF") "live" (b/jlist (list (b/jobj (list (vec "kind" 9) (vec "arg3" 7)))))))
+      (b/s-let "liveF" (b/jinvoke (b/r "hF") "live" (b/jlist (list (b/jobj (list (vec "kind" 9) (vec "arg3" 6)))))))
+      (b/s-let "doneC" (b/jvec))
+      (b/s-set
+        (list "hF")
+        "fifo"
+        (b/jlist
+          (list (b/jobj (list (vec "key" "k") (vec "bytes" (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "c" "amef2Hex")))))))))))
+      (b/s-set
+        (list "hF")
+        "effects"
+        (b/jobj
+          (list
+            (vec 1 (b/jlambda nil (list (b/s-throw-val (b/jconstruct (b/r "Error") (b/jlist (list "b"))))) (b/jundef)))
+            (vec 3
+              (b/jlambda nil nil (b/jinvoke (b/r "Promise") "reject" (b/jlist (list (b/jconstruct (b/r "Error") (b/jlist (list "r")))))))))))))
+)

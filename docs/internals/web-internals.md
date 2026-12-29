@@ -77,7 +77,7 @@ Or run individual suites from the repository root. Pure suites build under `--ca
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/pure_web_test.aln --run main`
 - **[`html_perf_test`](../../tests/web/pure/html_perf_test.aln)**
   - **Covers:** Fast escapers, URL gate, `SafeHtmlBuilder` and table renderer match the tree renderer bit for bit
-  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/html_perf_test.aln --run main`
+  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --lib-dir tests/web --file tests/web/pure/html_perf_test.aln --run main`
 - **[`auth_test`](../../tests/web/pure/auth_test.aln)**
   - **Covers:** HS256 JWT, CSRF tokens and middleware, PKCE, rate limiter
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/auth_test.aln --run main`

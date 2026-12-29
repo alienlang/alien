@@ -1,0 +1,198 @@
+;;; AMEF and HTTPS fixtures for the dispatch codec.
+
+(module host_wire.slice_w_host_ops_d_amef_https
+  (export command-https)
+  (import web_bridge :as b)
+  (import host_wire.slice_w_host_ops_d_waves_gest :only (command-gest-2))
+
+
+  ;; Build command amef for the browser boundary.
+  (def- command-amef () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "c" "op")) "amef")
+      (list
+        (b/s-try-blk
+          (list
+            (b/s-let "d"
+              (b/jinvoke (b/r "P") "decodeAmef" (b/jlist (list (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "c" "hex")))))))))
+            (b/s-ignore
+              (b/jinvoke
+                (b/r "result")
+                "push"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list
+                        (vec "ok" (b/jt))
+                        (vec "ce" (b/rp (list "d" "codeEpoch")))
+                        (vec "effs"
+                          (b/jinvoke
+                            (b/rp (list "d" "effects"))
+                            "map"
+                            (b/jlist
+                              (list
+                                (b/jlambda
+                                  (list "e")
+                                  nil
+                                  (b/jobj
+                                    (list
+                                      (vec "id" (b/rp (list "e" "id")))
+                                      (vec "pl"
+                                        (b/jinvoke (b/jinvoke (b/r "Buffer") "from" (b/jlist (list (b/rp (list "e" "payload"))))) "toString" (b/jvec)))))))))))))))))
+          "caughtError"
+          (list
+            (b/s-let "e" (b/rp (list "caughtError" "raw")))
+            (b/s-ignore
+              (b/jinvoke
+                (b/r "result")
+                "push"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list (vec "ok" (b/jf)) (vec "inv" (b/jinstof (b/r "e") (b/rp (list "P" "AmInvalid")))) (vec "msg" (b/rp (list "e" "message"))))))))))
+          nil))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "c" "op")) "ammq")
+          (list
+            (b/s-let "d"
+              (b/jinvoke (b/r "P") "decodeAmmq" (b/jlist (list (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "c" "hex")))))))))
+            (b/s-let "r"
+              (b/jinvoke
+                (b/r "P")
+                "encodeAmmr"
+                (b/jlist (list 2 (b/rp (list "d" "token")) 3 (b/jlist (list (b/jobj (list (vec "id" 5) (vec "w" 10) (vec "h" 20)))))))))
+            (b/s-ignore
+              (b/jinvoke
+                (b/r "result")
+                "push"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list
+                        (vec "tok" (b/jcat (list "" (b/sstr (b/rp (list "d" "token"))) "n")))
+                        (vec "eg" (b/rp (list "d" "envGen")))
+                        (vec "t0" (b/rp (list "d" "reqs" 0 "text")))
+                        (vec "mw0" (b/rp (list "d" "reqs" 0 "maxWQ4")))
+                        (vec "rLen" (b/rp (list "r" "length")))
+                        (vec "rTok"
+                          (b/jcat
+                            (list
+                              ""
+                              (b/sstr
+                                (b/jinvoke
+                                  (b/jconstruct (b/r "DataView") (b/jlist (list (b/rp (list "r" "buffer")))))
+                                  "getBigUint64"
+                                  (b/jlist (list 8 (b/jt)))))
+                              "n"))))))))))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "c" "op")) "missing_exps")
+              (list
+                (b/s-let "core" (b/jconstruct (b/r "FakeCore") (b/jvec)))
+                (b/s-let "bad" (b/jvec))
+                (b/s-each "n"
+                  (b/rp (list "H" "WASM_EXPORTS"))
+                  (list
+                    (b/s-let "ex" (b/jspread (list (b/rp (list "core" "exports")))))
+                    (b/s-del (list "ex") (b/r "n"))
+                    (b/s-let "t" (b/jf))
+                    (b/s-try-blk
+                      (list
+                        (b/s-ignore
+                          (b/jconstruct
+                            (b/rp (list "H" "AlienWebHost"))
+                            (b/jlist
+                              (list
+                                (b/jobj
+                                  (list
+                                    (vec "wasm" (b/jobj (list (vec "exports" (b/r "ex")))))
+                                    (vec "doc" (b/jconstruct (b/r "FakeDoc") (b/jvec)))
+                                    (vec "mount" (b/jinvoke (b/jconstruct (b/r "FakeDoc") (b/jvec)) "createElement" (b/jlist (list "div"))))
+                                    (vec "win" (b/jmap nil)))))))))
+                      "caughtError"
+                      (list (b/s-mut "t" (b/jt)))
+                      nil)
+                    (b/s-if (b/jnot (b/r "t")) (list (b/s-ignore (b/jinvoke (b/r "bad") "push" (b/jlist (list (b/r "n")))))))))
+                (b/s-ignore
+                  (b/jinvoke
+                    (b/r "result")
+                    "push"
+                    (b/jlist (list (b/jobj (list (vec "n" (b/rp (list "H" "WASM_EXPORTS" "length"))) (vec "bad" (b/r "bad")))))))))
+              (list (b/s-if (b/jeq (b/rp (list "c" "op")) "misc") (list (b/s-let "m" (b/jinvoke (b/r "mkMeas") (b/jundef) (b/jvec))) (command-gest-2))))))))))
+
+  ;; Build command https for the browser boundary.
+  (def command-https () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "c" "op")) "https")
+      (list
+        (b/s-ignore
+          (b/jinvoke
+            (b/r "result")
+            "push"
+            (b/jlist
+              (list
+                (b/jinvoke
+                  (b/rp (list "c" "urls"))
+                  "map"
+                  (b/jlist (list (b/jlambda (list "u") nil (b/jinvoke (b/r "N") "isHttpsUrl" (b/jlist (list (b/r "u")))))))))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "c" "op")) "proto")
+          (list
+            (b/s-let "res" (b/jmap nil))
+            (b/s-each "item6853"
+              (b/rp (list "c" "qs"))
+              (list
+                (b/s-let "destructure6854" (b/r "item6853"))
+                (b/s-let "k" (b/rp (list "destructure6854" 0)))
+                (b/s-let "a" (b/rp (list "destructure6854" 1)))
+                (b/s-set
+                  (list "res")
+                  (b/r "k")
+                  (b/jcond
+                    (b/jinvoke (b/r "k") "startsWith" (b/jlist (list "AM.")))
+                    (b/jinvoke (b/rp (list "P" "AM")) (b/jinvoke (b/r "k") "slice" (b/jlist (list 3))) (b/jarray-cat (list (b/r "a"))))
+                    (b/jinvoke (b/r "P") (b/r "k") (b/jarray-cat (list (b/r "a"))))))))
+            (b/s-ignore (b/jinvoke (b/r "result") "push" (b/jlist (list (b/r "res"))))))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "c" "op")) "ambp")
+              (list
+                (b/s-try-blk
+                  (list
+                    (b/s-let "d"
+                      (b/jinvoke
+                        (b/r "P")
+                        "decodeAmbp"
+                        (b/jlist (list (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "c" "hex"))))) (b/rp (list "c" "prof"))))))
+                    (b/s-ignore
+                      (b/jinvoke
+                        (b/r "result")
+                        "push"
+                        (b/jlist
+                          (list
+                            (b/jobj
+                              (list
+                                (vec "ok" (b/jt))
+                                (vec "n" (b/rp (list "d" "ops" "length")))
+                                (vec "reset" (b/rp (list "d" "reset")))
+                                (vec "ve" (b/rp (list "d" "viewEpoch")))
+                                (vec "op0" (b/jor (list (b/rp (list "d" "ops" 0)) (b/jn)))))))))))
+                  "caughtError"
+                  (list
+                    (b/s-let "e" (b/rp (list "caughtError" "raw")))
+                    (b/s-ignore
+                      (b/jinvoke
+                        (b/r "result")
+                        "push"
+                        (b/jlist
+                          (list
+                            (b/jobj
+                              (list
+                                (vec "ok" (b/jf))
+                                (vec "inv" (b/jinstof (b/r "e") (b/rp (list "P" "AmInvalid"))))
+                                (vec "msg" (b/rp (list "e" "message"))))))))))
+                  nil))
+              (list (command-amef))))))))
+)

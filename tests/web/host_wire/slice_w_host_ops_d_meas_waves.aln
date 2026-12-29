@@ -1,0 +1,145 @@
+;;; Measurement and wave fixtures for the dispatch codec.
+
+(module host_wire.slice_w_host_ops_d_meas_waves
+  (export command-meas-2 command-waves-extra command-waves-extra-2)
+  (import web_bridge :as b)
+
+
+  ;; Build command meas 2 for the browser boundary.
+  (def command-meas-2 () -> any
+    (list
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "result")
+          "push"
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "w1" (b/rp (list (b/jinvoke (b/r "m") "wrap" (b/jlist (list "hello world" 224 400 768))) "lines")))
+                  (vec "w2" (b/rp (list (b/jinvoke (b/r "m") "wrap" (b/jlist (list "abcdefghij" 224 400 512))) "lines")))
+                  (vec "zwj"
+                    (b/jinvoke
+                      (b/rp (list (b/jinvoke (b/r "m") "wrap" (b/jlist (list (b/jadd (b/jadd "ab" (b/r "fam")) "cd") 224 400 384))) "lines"))
+                      "some"
+                      (b/jlist (list (b/jlambda (list "l") nil (b/jinvoke (b/r "l") "includes" (b/jlist (list (b/r "fam")))))))))
+                  (vec "nw0" (b/rp (list (b/jinvoke (b/r "m") "wrap" (b/jlist (list "a b c" 224 400 0))) "lines")))
+                  (vec "nwm" (b/rp (list (b/jinvoke (b/r "m") "wrap" (b/jlist (list "a b c" 224 400 (b/rp (list "P" "AM" "AM_Q4_COORD_MAX"))))) "lines")))
+                  (vec "nl" (b/rp (list (b/jinvoke (b/r "m") "wrap" (b/jlist (list "a\n\nb" 224 400 9999))) "lines")))
+                  (vec "ml" (b/rp (list (b/jinvoke (b/r "m") "wrap" (b/jlist (list "aa bb cc dd" 224 400 256 2))) "lines" "length")))
+                  (vec "hi" (b/jinvoke (b/r "m") "wrap" (b/jlist (list "hi" 224 400 9999))))
+                  (vec "lh224" (b/jinvoke (b/r "M") "lineHQ4" (b/jlist (list 224))))
+                  (vec "lh300" (b/jinvoke (b/r "M") "lineHQ4" (b/jlist (list 300))))
+                  (vec "fcss" (b/jinvoke (b/r "M") "fontCss" (b/jlist (list 224 700))))
+                  (vec "pinSame" (b/jeq (b/r "pin") (b/r "pin2")))
+                  (vec "pinLine0" (b/rp (list "pin" "lines" 0)))
+                  (vec "frLines" (b/rp (list "fr" "lines")))
+                  (vec "frMax" (b/rp (list "fr" "maxWQ4")))
+                  (vec "has10" (b/jinvoke (b/rp (list "m" "pinned")) "has" (b/jlist (list 10))))
+                  (vec "why" (b/r "why"))
+                  (vec "mqOff" (b/rp (list "mqs" 1 "off")))
+                  (vec "mqN" (b/rp (list "mqs" "length")))
+                  (vec "mq1" (b/rp (list "mqs" 1 "q")))))))))))
+
+  ;; Build command waves extra for the browser boundary.
+  (def command-waves-extra () -> any
+    (list
+      (b/s-let "doc" (b/jconstruct (b/r "FakeDoc") (b/jvec)))
+      (b/s-let "destN" 0)
+      (b/s-let "recN"
+        (b/jconstruct
+          (b/rp (list "R" "Reconciler"))
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "doc" (b/r "doc"))
+                  (vec "mount" (b/jinvoke (b/r "doc") "createElement" (b/jlist (list "div"))))
+                  (vec "win" (b/jmap nil))
+                  (vec "registry"
+                    (b/jobj
+                      (list
+                        (vec "view"
+                          (b/jlambda
+                            nil
+                            nil
+                            (b/jobj
+                              (list
+                                (vec "create"
+                                  (b/jlambda
+                                    nil
+                                    nil
+                                    (b/jobj
+                                      (list
+                                        (vec "el" (b/jinvoke (b/r "doc") "createElement" (b/jlist (list "div"))))
+                                        (vec "updateConfig"
+                                          (b/jfn nil (list (b/s-throw-val (b/jconstruct (b/r "Error") (b/jlist (list "boom"))))) (b/jundef)))
+                                        (vec "setFrame" (b/jfn nil nil (b/jundef)))
+                                        (vec "destroy" (b/jfn nil (list (b/s-mut "destN" (b/jadd (b/r "destN") 1))) (b/jundef))))))))))))))
+                  (vec "cb" (b/jobj (list (vec "modalChanged" (b/jfn nil nil (b/jundef))))))))))))
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "recN")
+          "publish"
+          (b/jlist
+            (list
+              (b/jinvoke
+                (b/r "R")
+                "prepare"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list
+                        (vec "reset" (b/jt))
+                        (vec "viewEpoch" 1)
+                        (vec "frameSeq" 1)
+                        (vec "ops"
+                          (b/jlist
+                            (list
+                              (b/jobj (list (vec "op" 1) (vec "id" 1) (vec "kind" 12)))
+                              (b/jobj (list (vec "op" 9) (vec "id" 1) (vec "prop" 108) (vec "str" "t.v")))
+                              (b/jobj (list (vec "op" 2) (vec "id" 1))))))))
+                    (b/rp (list "recN" "committed"))
+                    (b/jvec))))))))
+      (b/s-let "prevRaf" (b/rp (list "global" "requestAnimationFrame")))
+      (b/s-let "rafN" 0)
+      (b/s-set
+        (list "global")
+        "requestAnimationFrame"
+        (b/jfn
+          nil
+          (list
+            (b/s-if (b/jne (b/r "$this") (b/r "global")) (list (b/s-throw-val (b/jconstruct (b/r "TypeError") (b/jlist (list "Illegal"))))))
+            (b/s-mut "rafN" (b/jadd (b/r "rafN") 1)))
+          1))))
+
+  ;; Build command waves extra 2 for the browser boundary.
+  (def command-waves-extra-2 () -> any
+    (list
+      (b/s-try-blk
+        (list
+          (b/s-ignore
+            (b/jinvoke
+              (b/jconstruct
+                (b/rp (list "A" "AlienWebPhysics"))
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list
+                        (vec "am_wasm_anim_start_spring" (b/jlambda nil nil 1))
+                        (vec "am_wasm_anim_active_count" (b/jlambda nil nil 0))
+                        (vec "am_wasm_anim_tick" (b/jlambda nil nil 0)))))))
+              "startSpring"
+              (b/jlist (list 1 0 0 0 0 100 320 28 (b/jlambda nil nil (b/jundef)))))))
+        ""
+        nil
+        (list
+          (b/s-if2
+            (b/jeq (b/r "prevRaf") (b/jundef))
+            (list (b/s-del (list "global") "requestAnimationFrame"))
+            (list (b/s-set (list "global") "requestAnimationFrame" (b/r "prevRaf"))))))
+      (b/s-let "fired" (b/jvec))
+      (b/s-let "tm" (b/jconstruct (b/r "Map") (b/jvec)))
+      (b/s-let "led" (b/jconstruct (b/r "Set") (b/jvec)))
+      (b/s-let "tid" 1)))
+)
