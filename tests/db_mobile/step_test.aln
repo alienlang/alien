@@ -6,6 +6,10 @@
 ;;; ADMF/ADMD), and step_full (row-bound vec-put, auto vector drop on delete, RO INDEX-UNAVAILABLE, HNSW + RRF + ADMV).
 ;;; Pure (--caps none --strict-types); runs natively and under wasm32-wasi via make test-db-mobile.
 
+(import db_mobile.proto :as pr)
+(import db_mobile.step_state :as ss)
+(import step_cases.fixtures :as fx)
+(import step_cases.wire :as wire)
 (import step_cases.profiles :as profiles)
 (import step_cases.recovery :as recovery)
 (import step_cases.sync :as sync)
@@ -24,7 +28,38 @@
          ,(if (null remaining) 0 `(run-groups ,(fx+ code 1) ,@remaining))
          ,code))))
 
-;; Run the 38 Wave 2A step and FFI-slot test groups.
+;; A held flush can publish both writes only after its own append completes.
+(def- (check-full-dur-flush r m) ((label str) (st (ss/CoreState r m))
+    (call (fn ((ss/CoreState r m) wire/Request) (pair (ss/CoreState r m) pr/Msg)))) -> bool
+  (let* ((pk 10)
+         (cr (funcall call st (wire/fast-notes "saltOOO1")))
+         (w1 (funcall call (car cr) (wire/write-op (wire/note-insert pk "first" 1))))
+         (w2 (funcall call (car w1) (wire/write-op (wire/note-insert 20 "second" 2))))
+         (fl (funcall call (car w2) (wire/flushed 2)))
+         (p1 (funcall call (car fl) (wire/persisted 1)))
+         (p2 (funcall call (car p1) (wire/persisted 2)))
+         (before (cdr (funcall call (car p1) (wire/get-note pk))))
+         (after (cdr (funcall call (car p2) (wire/get-note pk)))))
+    (and (fx/check-ok (cat label " create") (cdr cr))
+         (fx/check-int (cat label " first write") (cdr w1) 0 1)
+         (fx/check-int (cat label " second write") (cdr w2) 0 2)
+         (fx/chk (cat label " early flush held")
+           (and (wire/ok (cdr fl)) (fx= (fx/list-int (cdr fl) 0) 0)
+                (fx= (fx/list-int (cdr fl) 1) 0) (fx= (ss/corestate-pending-flush-lsn (car fl)) 2)))
+         (fx/chk (cat label " first append leaves the flush held and row hidden")
+           (and (wire/ok (cdr p1)) (fx= (ss/corestate-pending-flush-lsn (car p1)) 2)
+                (wire/ok before) (not (fx/list-bool before 0))))
+         (fx/chk (cat label " append must publish the held full-durability flush")
+           (and (wire/ok (cdr p2)) (fx= (fx/list-int (cdr p2) 0) 2)
+                (fx= (fx/list-int (cdr p2) 1) 2) (fx= (ss/corestate-pending-flush-lsn (car p2)) 0)
+                (wire/ok after) (fx/list-bool after 0))))))
+
+;; Drive the same full-durability request sequence through Core and Local.
+(def- test-full-dur-flush () -> bool
+  (and (check-full-dur-flush "core" (fx/core-state) fx/c-call)
+       (check-full-dur-flush "local" (fx/local-state) fx/l-call)))
+
+;; Run the 40 Wave 2A step and FFI-slot test groups.
 (def main () -> i64
   (run-groups 1 profiles/test-ffi-slot profiles/test-core-crud-query-live recovery/test-checkpoint-and-reopen
               sync/test-two-peer-sync profiles/test-profile-gates-and-poison profiles/test-search-profile
@@ -42,4 +77,4 @@
               sync/test-group-confirm-replay sync/test-sync-capacity-refusal profiles/test-core-write-item-guards
               profiles/test-vector-step-clears-meta profiles/test-vector-reply-bytes
               fast/test-local-write-metadata state/test-state-updates
-              gaps/test-codec-full-gaps))
+              gaps/test-codec-full-gaps test-full-dur-flush))
