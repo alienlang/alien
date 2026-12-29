@@ -1,0 +1,931 @@
+;;; Pure, bounded linear/n-log-n strict DJB Netstring and SCGI header-block
+;;; wire validator (`--caps none --strict-types --fail-on-opt-fallback`, ZERO imports,
+;;; direct self-tail-recursive DAG scanners, Wasm32 `--wasm-no-tail-call` safe),
+;;; zero-alloc streaming single-frame scanner, and canonical encoder into affine
+;;; `!u8-vec` buffers.
+;;;
+;;; Specs:
+;;; - Netstrings: D. J. Bernstein's netstring specification (`[0-9]+ ":" <bytes> ","`).
+;;; - SCGI: Neil Schemenauer's SCGI protocol specification (`CONTENT_LENGTH` first,
+;;;   NUL-terminated `name\0value\0` pairs, no duplicate names, `SCGI=1`).
+;;;
+;;; Allocation & zero-GC scope:
+;;; - `netstring-next-frame-into`, `netstring-wire-size`, and `netstring-emit-into`:
+;;;   always `0 B` steady-state allocation.
+;;; - `netstring-validate-scgi-into` and `netstring-validate-scgi-stream-into`:
+;;;   always `0 B` steady-state allocation for any SCGI header count `<= max-headers`
+;;;   when reusing a `netstring-scgi-meta-new max-headers` buffer.
+;;; - `netstring-validate-into` and `netstring-validate-stream-into`: `0 B` for
+;;;   non-SCGI and `<= 2`-header SCGI blocks; for SCGI blocks with `> 2` headers
+;;;   they allocate a temporary `2 * hdrs` i64 sort scratch (leaving caller slots
+;;;   `>= 10` untouched).
+;;; - `netstring-validate` and `netstring-valid?`: convenience wrappers allocating
+;;;   one 96 B `meta` vector per call, plus the `2 * hdrs` i64 sort scratch for
+;;;   SCGI blocks with `> 2` headers (160 B measured for 3 headers).
+;;;
+;;; Flags (known bits 0..2; any `< 0` or `> 7` fails closed with `-1`):
+;;;   1 = `netstring-flag-allow-trailing-bytes` (stop after frame / max-frames, allow trailing bytes)
+;;;   2 = `netstring-flag-allow-empty-stream`   (accept empty `start == end` input as 0 frames)
+;;;   4 = `netstring-flag-scgi-headers`         (validate each payload as SCGI NUL-terminated header pairs)
+;;;
+;;; Error codes (`0` ok, `-1..-14` error; `netstring-valid?` iff `rc >= 0`):
+;;;   0   ok
+;;;  -1   bad args/bounds/negative budgets/unknown flags/short meta/short scan
+;;;  -2   max-len exceeded (`end - start > max-len`; checked BEFORE syntax scanning)
+;;;  -3   empty input (`start == end` without `FLAG_ALLOW_EMPTY_STREAM`)
+;;;  -4   empty length prefix (no digits before `:`, e.g. `:,`)
+;;;  -5   leading zero in length prefix (e.g. `00:,`, `01:a,`)
+;;;  -6   invalid non-digit byte before `:` (e.g. `+1:a,`, `-1:a,`, `0a:`, `1a:b,`)
+;;;  -7   length prefix i64 overflow (exceeds `2^60 - 1` = `1152921504606846975`)
+;;;  -8   max-payload-len exceeded (`payload-len > max-payload-len`)
+;;;  -9   reserved (unused; superseded by `-14` incomplete)
+;;; -10   missing or invalid trailing terminator (expected `,`, byte `44`)
+;;; -11   max-frames exceeded (stream validator hit `max-frames` with remaining bytes)
+;;; -12   unexpected trailing bytes after frame (without `FLAG_ALLOW_TRAILING_BYTES`)
+;;; -13   invalid SCGI header block (under `FLAG_SCGI_HEADERS`)
+;;; -14   incomplete frame (`netstring-err-incomplete`: valid strict prefix needing
+;;;       more bytes, e.g. `0`, `5`, `5:`, `5:abc`, `3:abc` missing `,`, or
+;;;       truncated SCGI request body in stream mode). `-14` means nothing is wrong
+;;;       so far and more bytes are needed, not that a valid completion exists
+;;;       within `max-len`/`max-payload-len`; callers must keep their own limit and
+;;;       re-validate the full frame.
+;;;
+;;; Metadata (10 slots, single reusable `!i64-vec`; full reset on reuse and mid-refusal):
+;;;  [0] = frame count (`-1` on error)
+;;;  [1] = first payload start (absolute byte offset, `-1` when 0 frames or error)
+;;;  [2] = first payload end   (absolute byte offset, `-1` when 0 frames or error)
+;;;  [3] = total consumed bytes (`-1` on error; includes skipped SCGI body bytes in stream mode)
+;;;  [4] = max payload length  (`0` when 0 frames, `-1` on error)
+;;;  [5] = total payload bytes (`0` when 0 frames, `-1` on error)
+;;;  [6] = scgi header count   (`0` when SCGI flag off or 0 frames, `-1` on error)
+;;;  [7] = flags               (`-1` on error)
+;;;  [8] = error code          (`0` ok, `-1..-14` error)
+;;;  [9] = exact absolute error offset (`-1` on ok or `-1` bad args)
+;;;  For `netstring-validate-scgi-*`, caller provides `10 + 2 * max-headers` slots;
+;;;  slots `10..10+2*max-headers` are reused for in-place O(H log H) heapsort dedup.
+;;;
+;;; Streaming scan output (4 slots, single reusable `!i64-vec`):
+;;;  [0] = payload-start (`-1` on error)
+;;;  [1] = payload-end   (`-1` on error)
+;;;  [2] = next-pos      (`-1` on error)
+;;;  [3] = rc            (`0` ok, negative error code on failure)
+;;;
+;;; SCGI header rules (`FLAG_SCGI_HEADERS`): payload consists of NUL-terminated
+;;; `name\0value\0` pairs; first header MUST be `CONTENT_LENGTH` with non-empty
+;;; ASCII decimal digits (no leading zero unless `"0"`, fits in `2^60 - 1`); all
+;;; header names MUST be non-empty and unique (no duplicate name of any kind,
+;;; checked by in-place O(H log H) heapsort with zero hash collisions); and an
+;;; `SCGI` header with value `"1"` MUST be present. Empty header values are
+;;; allowed. In stream mode, after each valid SCGI header netstring, the stream
+;;; validator advances past the exact `CONTENT_LENGTH` body bytes (returning
+;;; `-14` at `end` if the body is truncated) so a body is never parsed as headers.
+;;;
+;;; Canonical encoder contract:
+;;; `netstring-wire-size` returns `digits(n) + 1 + n + 1` for `0 <= n <= 2^60 - 22`
+;;; (`1152921504606846954`), else `-1`. Call `netstring-wire-size` and check room
+;;; before writing into a reused buffer. `netstring-emit-into` checks wire size,
+;;; source span, and destination room before writing and returns `out` untouched
+;;; on any error (supporting nonzero `sp` and `wp`).
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module netstring_checked
+  (export netstring-flag-allow-trailing-bytes netstring-flag-allow-empty-stream
+          netstring-flag-scgi-headers netstring-err-incomplete
+          netstring-meta-new netstring-scgi-meta-len netstring-scgi-meta-new
+          netstring-meta-rc netstring-meta-err-offset
+          netstring-meta-frames netstring-meta-first-start netstring-meta-first-end
+          netstring-meta-consumed netstring-meta-max-payload netstring-meta-total-payload
+          netstring-meta-scgi-headers netstring-meta-flags
+          netstring-scan-new
+          netstring-validate-into netstring-validate-scgi-into
+          netstring-validate netstring-valid?
+          netstring-validate-stream-into netstring-validate-scgi-stream-into
+          netstring-next-frame-into
+          netstring-wire-size netstring-emit-into
+          netstring-err-msg)
+
+  ;; ============================================================================
+  ;; 1. Constants, Bounds, Buffer Access & Metadata Helpers
+  ;; ============================================================================
+
+  ;; Maximum unboxed safe length (`2^60 - 1`).
+  (def- max-safe-len () -> i64 1152921504606846975)
+
+  ;; Floor(`max-safe-len / 10`) for overflow-free base-10 accumulation.
+  (def- max-safe-div10 () -> i64 115292150460684697)
+
+  ;; Max payload length whose wire encoding `digits(n) + 1 + n + 1` fits in `2^60 - 1`.
+  (def- max-wire-payload () -> i64 1152921504606846954)
+
+  ;; Max `max-headers` such that `10 + 2 * max-headers <= 33554432` (runtime i64-vec limit).
+  (def- max-scgi-headers-cap () -> i64 16777211)
+
+  ;; Max SCGI headers whose temporary `2 * hdrs` scratch fits in `33554432` i64-vec slots.
+  (def- max-scgi-alloc-headers () -> i64 16777216)
+
+  ;; Flag bit 0: allow trailing bytes after the frame (or after `max-frames` in stream mode).
+  (def netstring-flag-allow-trailing-bytes () -> i64 1)
+
+  ;; Flag bit 1: accept empty input (`start == end`) as a valid 0-frame stream.
+  (def netstring-flag-allow-empty-stream () -> i64 2)
+
+  ;; Flag bit 2: validate each frame payload as a strict SCGI NUL-terminated header block.
+  (def netstring-flag-scgi-headers () -> i64 4)
+
+  ;; Dedicated error code for valid strict prefixes needing more bytes (`-14`).
+  (def netstring-err-incomplete () -> i64 -14)
+
+  ;; True iff `flags` sets only known bits `0..2` (`0 <= flags <= 7`).
+  (def- flags-valid? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 7)))
+
+  ;; Test whether a single known power-of-two flag bit is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (fx= (fxand flags bit) bit))
+
+  ;; True iff `[pos .. end)` is a valid subrange of a buffer of length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (fx>= n 0) (fx>= pos 0) (fx<= pos end) (fx<= end n)))
+
+  ;; Overflow-free bounded span check: `0 <= pos <= blen` and `0 <= n <= blen - pos`.
+  (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
+    (and (fx>= blen 0) (fx>= pos 0) (fx<= pos blen) (fx>= n 0) (fx<= n (fx- blen pos))))
+
+  ;; Safe byte read returning `0` when `i` is out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe byte write leaving `out` unchanged when `wp` or `b` is out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe metadata/work slot read returning `-1` when `i` is out of bounds or non-fixnum.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m)))
+      (let ((v (i64-vec-ref m i)))
+        (if (fixnump v) v -1))
+      -1))
+
+  ;; Safe metadata/work slot write leaving `m` unchanged when `i` is out of bounds.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Allocate a fresh 10-slot metadata vector initialized to `-1`.
+  (def netstring-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Return required slot count `10 + 2 * max-headers` for zero-GC SCGI validation,
+  ;; or `-1` if `max-headers` is negative or overflows the safe bound.
+  (def netstring-scgi-meta-len ((max-headers i64)) -> i64
+    (if (or (fx< max-headers 0) (fx> max-headers (max-scgi-headers-cap)))
+      -1
+      (fx+ 10 (fx* max-headers 2))))
+
+  ;; Allocate a reusable SCGI metadata+scratch vector initialized to `-1`.
+  ;; Out-of-range `max-headers` returns a 0-length vector that validators refuse with `-1`.
+  (def netstring-scgi-meta-new ((max-headers i64)) -> !i64-vec
+    (let ((n (netstring-scgi-meta-len max-headers)))
+      (if (fx< n 10) (i64-vec-make 0 -1) (i64-vec-make n -1))))
+
+  ;; Allocate a fresh 4-slot streaming scan output vector initialized to `-1`.
+  (def netstring-scan-new () -> !i64-vec
+    (i64-vec-make 4 -1))
+
+  ;; Return `meta[8]` (error code: `0` ok, `-1..-14` error) or `-1` when `len < 10`.
+  (def netstring-meta-rc ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 8)))
+
+  ;; Return `meta[9]` (exact absolute error offset, or `-1` on ok / `-1` bad args).
+  (def netstring-meta-err-offset ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 9)))
+
+  ;; Return `meta[0]` (frame count, or `-1` on error / short meta).
+  (def netstring-meta-frames ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Return `meta[1]` (first payload start offset, or `-1` on 0 frames / error).
+  (def netstring-meta-first-start ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 1)))
+
+  ;; Return `meta[2]` (first payload end offset, or `-1` on 0 frames / error).
+  (def netstring-meta-first-end ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 2)))
+
+  ;; Return `meta[3]` (total consumed bytes, or `-1` on error).
+  (def netstring-meta-consumed ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 3)))
+
+  ;; Return `meta[4]` (max payload length across frames, `0` when 0 frames, `-1` on error).
+  (def netstring-meta-max-payload ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 4)))
+
+  ;; Return `meta[5]` (total payload bytes across frames, `0` when 0 frames, `-1` on error).
+  (def netstring-meta-total-payload ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 5)))
+
+  ;; Return `meta[6]` (SCGI header count across frames, `0` when off / 0 frames, `-1` on error).
+  (def netstring-meta-scgi-headers ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 6)))
+
+  ;; Return `meta[7]` (flags passed to validator, or `-1` on error).
+  (def netstring-meta-flags ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 7)))
+
+  ;; Clear slots `i..i+rem` of an undersized vector to `-1`.
+  (def- clear-short-loop ((v !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) v)
+      ((fx>= i (i64-vec-len v)) v)
+      (t (clear-short-loop (put-i64 v i -1) (fx+ i 1) (fx- rem 1)))))
+
+  ;; Clear every slot of an undersized output vector to `-1`.
+  (def- clear-short ((v !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len v)))
+      (if (fx<= n 0) v (clear-short-loop v 0 n))))
+
+  ;; Overwrite all 10 slots of `meta` (or clear every slot to `-1` when `len < 10`).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 10)
+      (clear-short meta)
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+
+  ;; Fail closed: reset slots `0..7` to `-1`, record error code `err` in `[8]` and offset `off` in `[9]`.
+  (def- meta-fail-at ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
+    (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 err off))
+
+  ;; Write all 4 slots of a streaming scan output buffer (or clear when `len < 4`).
+  (def- scan-write ((out !i64-vec) (ps i64) (pe i64) (np i64) (rc i64)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 4)
+      (clear-short out)
+      (put-i64 (put-i64 (put-i64 (put-i64 out 0 ps) 1 pe) 2 np) 3 rc)))
+
+  ;; Fail closed on streaming scan output buffer: reset span slots `0..2` to `-1` and store `rc` in `[3]`.
+  (def- scan-fail ((out !i64-vec) (rc i64)) -> !i64-vec
+    (scan-write out -1 -1 -1 rc))
+
+  ;; ============================================================================
+  ;; 2. Decimal Digit Width & Strict DJB Length-Prefix Scanner
+  ;; ============================================================================
+
+  ;; True iff byte `b` is an ASCII decimal digit `'0'..'9'` (`48..57`).
+  (def- is-digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Count base-10 digits of non-negative `n` (tail-recursive, fuel `rem`).
+  (def- dec-digits-loop ((n i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) acc)
+      ((fx< n 10) (fx+ acc 1))
+      (t (dec-digits-loop (/ n 10) (fx+ acc 1) (fx- rem 1)))))
+
+  ;; Exact base-10 digit count for `0 <= n <= 2^60 - 1` (`1..19`).
+  (def- dec-digits ((n i64)) -> i64
+    (dec-digits-loop n 0 20))
+
+  ;; Scan remaining digits of a nonzero length prefix `[i..end)` terminated by `:`.
+  ;; Returns parsed non-negative payload length, `-14` (incomplete prefix), `-6` (bad byte), or `-7` (overflow).
+  (def- scan-len-digits ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) -14)
+      ((fx<= rem 0) -14)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((fx= b 58) acc)
+           ((not (is-digit? b)) -6)
+           (t
+            (let ((d (fx- b 48)))
+              (if (or (fx> acc (max-safe-div10))
+                      (and (fx= acc (max-safe-div10)) (fx> d 5)))
+                -7
+                (scan-len-digits buf (fx+ i 1) end (fx+ (fx* acc 10) d) (fx- rem 1))))))))))
+
+  ;; Find the exact byte offset of the first `-6`/`-7` error in a failed length prefix at `pos`.
+  (def- find-len-err-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) end)
+      ((fx<= rem 0) end)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((not (is-digit? b)) i)
+           (t
+            (let ((d (fx- b 48)))
+              (if (or (fx> acc (max-safe-div10))
+                      (and (fx= acc (max-safe-div10)) (fx> d 5)))
+                i
+                (find-len-err-loop buf (fx+ i 1) end (fx+ (fx* acc 10) d) (fx- rem 1))))))))))
+
+  ;; Strict DJB length-prefix parser at `buf[pos..end)`.
+  ;; Returns payload length (`>= 0`) on success, or error code (`-3..-7`, `-14`).
+  ;; Leading zeros (`00:,`, `01:a,`) return `-5`; empty length (`:,`) returns `-4`;
+  ;; signs/non-digits return `-6`; overflow past `2^60 - 1` returns `-7`;
+  ;; valid digit prefixes ending at `end` (`0`, `5`, `123`) return `-14` (incomplete).
+  (def- parse-len ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((fx>= pos end) -3)
+      (t
+       (let ((b0 (get-u8 buf pos)))
+         (cond
+           ((fx= b0 58) -4)
+           ((not (is-digit? b0)) -6)
+           ((fx= b0 48)
+            (cond
+              ((fx>= (fx+ pos 1) end) -14)
+              (t
+               (let ((b1 (get-u8 buf (fx+ pos 1))))
+                 (cond
+                   ((fx= b1 58) 0)
+                   ((is-digit? b1) -5)
+                   (t -6))))))
+           (t
+            (scan-len-digits buf (fx+ pos 1) end (fx- b0 48) (fx- end (fx+ pos 1)))))))))
+
+  ;; Compute exact absolute error offset for a length-prefix failure `err` starting at `pos`.
+  (def- len-err-offset ((buf &u8-vec) (pos i64) (end i64) (err i64)) -> i64
+    (cond
+      ((or (fx= err -3) (fx= err -4) (fx= err -5) (fx= err -8)) pos)
+      ((fx= err -14) end)
+      (t (find-len-err-loop buf pos end 0 (fx- end pos)))))
+
+  ;; Validate frame terminator & bounds given valid non-negative length `plen` at `pos`.
+  ;; Returns `0` when valid, `-8` (`max-payload-len`), `-14` (incomplete), or `-10` (bad terminator).
+  (def- check-frame-tail ((buf &u8-vec) (pos i64) (end i64)
+                          (plen i64) (max-payload-len i64)) -> i64
+    (if (fx> plen max-payload-len)
+      -8
+      (let* ((d (dec-digits plen))
+             (ds (fx+ (fx+ pos d) 1)))
+        (cond
+          ((fx>= plen (fx- end ds)) -14)
+          ((not (fx= (get-u8 buf (fx+ ds plen)) 44)) -10)
+          (t 0)))))
+
+  ;; Exact absolute error offset for a tail failure (`-8`, `-14`, `-10`).
+  (def- tail-err-offset ((pos i64) (end i64) (plen i64) (rc i64)) -> i64
+    (cond
+      ((fx= rc -8) pos)
+      ((fx= rc -14) end)
+      (t (fx+ (fx+ (fx+ pos (dec-digits plen)) 1) plen))))
+
+  ;; ============================================================================
+  ;; 3. Strict SCGI Header-Block Validator (`FLAG_SCGI_HEADERS`)
+  ;; ============================================================================
+
+  ;; Find the first NUL byte (`0`) in `buf[i..end)`, or `end` if absent.
+  (def- find-nul-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) end)
+      ((fx<= rem 0) end)
+      ((fx= (get-u8 buf i) 0) i)
+      (t (find-nul-loop buf (fx+ i 1) end (fx- rem 1)))))
+
+  ;; True iff `buf[s..e)` equals ASCII `"CONTENT_LENGTH"` (14 bytes).
+  (def- is-content-length-name? ((buf &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx= (fx- e s) 14)
+         (fx= (get-u8 buf s) 67)        (fx= (get-u8 buf (fx+ s 1)) 79)
+         (fx= (get-u8 buf (fx+ s 2)) 78)  (fx= (get-u8 buf (fx+ s 3)) 84)
+         (fx= (get-u8 buf (fx+ s 4)) 69)  (fx= (get-u8 buf (fx+ s 5)) 78)
+         (fx= (get-u8 buf (fx+ s 6)) 84)  (fx= (get-u8 buf (fx+ s 7)) 95)
+         (fx= (get-u8 buf (fx+ s 8)) 76)  (fx= (get-u8 buf (fx+ s 9)) 69)
+         (fx= (get-u8 buf (fx+ s 10)) 78) (fx= (get-u8 buf (fx+ s 11)) 71)
+         (fx= (get-u8 buf (fx+ s 12)) 84) (fx= (get-u8 buf (fx+ s 13)) 72)))
+
+  ;; True iff `buf[s..e)` equals ASCII `"SCGI"` (4 bytes).
+  (def- is-scgi-name? ((buf &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx= (fx- e s) 4)
+         (fx= (get-u8 buf s) 83)
+         (fx= (get-u8 buf (fx+ s 1)) 67)
+         (fx= (get-u8 buf (fx+ s 2)) 71)
+         (fx= (get-u8 buf (fx+ s 3)) 73)))
+
+  ;; True iff `buf[s..e)` equals ASCII `"1"` (1 byte).
+  (def- is-one-val? ((buf &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx= (fx- e s) 1) (fx= (get-u8 buf s) 49)))
+
+  ;; Scan decimal digits of SCGI `CONTENT_LENGTH` value `buf[i..e)` with overflow check.
+  ;; Returns `-1` when valid, or the exact absolute offset of the offending byte.
+  (def- scgi-cl-digits-err ((buf &u8-vec) (i i64) (e i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i e) -1)
+      ((fx<= rem 0) i)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((not (is-digit? b)) i)
+           (t
+            (let ((d (fx- b 48)))
+              (if (or (fx> acc (max-safe-div10))
+                      (and (fx= acc (max-safe-div10)) (fx> d 5)))
+                i
+                (scgi-cl-digits-err buf (fx+ i 1) e (fx+ (fx* acc 10) d) (fx- rem 1))))))))))
+
+  ;; Parse validated SCGI `CONTENT_LENGTH` decimal digits `buf[i..e)` into non-negative `i64`.
+  (def- scgi-cl-parse-loop ((buf &u8-vec) (i i64) (e i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i e) acc)
+      ((fx<= rem 0) acc)
+      (t (scgi-cl-parse-loop buf (fx+ i 1) e (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48)) (fx- rem 1)))))
+
+  ;; Validate SCGI `CONTENT_LENGTH` value `buf[vs..ve)`: non-empty decimal digits,
+  ;; no leading zero unless `"0"`, fits in `2^60 - 1`. Returns `-1` if valid else error offset.
+  (def- scgi-cl-val-err ((buf &u8-vec) (vs i64) (ve i64)) -> i64
+    (cond
+      ((fx>= vs ve) vs)
+      ((fx= (get-u8 buf vs) 48) (if (fx= (fx- ve vs) 1) -1 (fx+ vs 1)))
+      (t (scgi-cl-digits-err buf vs ve 0 (fx- ve vs)))))
+
+  ;; Compare equal-length byte spans `buf[a..a+rem)` and `buf[b..b+rem)` lexicographically.
+  (def- span-diff ((buf &u8-vec) (a i64) (b i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) 0)
+      (t
+       (let ((d (fx- (get-u8 buf a) (get-u8 buf b))))
+         (if (fx= d 0)
+           (span-diff buf (fx+ a 1) (fx+ b 1) (fx- rem 1))
+           d)))))
+
+  ;; Compare two header-name span records `i` and `j` at `work[base..)` by `(length, bytes)`.
+  (def- hdr-name-diff ((buf &u8-vec) (work &i64-vec) (base i64) (i i64) (j i64)) -> i64
+    (let* ((ai (fx+ base (fx* i 2)))
+           (bj (fx+ base (fx* j 2)))
+           (as (get-i64 work ai))
+           (la (fx- (get-i64 work (fx+ ai 1)) as))
+           (bs (get-i64 work bj))
+           (lb (fx- (get-i64 work (fx+ bj 1)) bs))
+           (ld (fx- la lb)))
+      (if (fx= ld 0) (span-diff buf as bs la) ld)))
+
+  ;; Strict weak order: `(length, bytes)`, breaking ties by start offset so
+  ;; heapsort places every repeat immediately after its earlier occurrence.
+  (def- hdr-before? ((buf &u8-vec) (work &i64-vec) (base i64) (i i64) (j i64)) -> bool
+    (let ((d (hdr-name-diff buf work base i j)))
+      (or (fx< d 0)
+          (and (fx= d 0)
+               (fx< (get-i64 work (fx+ base (fx* i 2)))
+                    (get-i64 work (fx+ base (fx* j 2))))))))
+
+  ;; Overwrite header-span records at slots `a` and `b` (write-only for FBIP clarity).
+  (def- put-hdr-spans ((work !i64-vec) (a i64) (as i64) (ae i64)
+                       (b i64) (bs i64) (be i64)) -> !i64-vec
+    (put-i64 (put-i64 (put-i64 (put-i64 work a as) (fx+ a 1) ae) b bs) (fx+ b 1) be))
+
+  ;; Swap two `(start, end)` span records `i` and `j` in `work[base..)`.
+  (def- swap-hdrs ((work !i64-vec) (base i64) (i i64) (j i64)) -> !i64-vec
+    (let* ((a (fx+ base (fx* i 2)))
+           (b (fx+ base (fx* j 2)))
+           (as (get-i64 work a))
+           (ae (get-i64 work (fx+ a 1)))
+           (bs (get-i64 work b))
+           (be (get-i64 work (fx+ b 1))))
+      (put-hdr-spans work a bs be b as ae)))
+
+  ;; Pick the larger child index in `{2*i+1, 2*i+2}` within heap size `n` (read-only).
+  (def- pick-child ((buf &u8-vec) (work &i64-vec) (base i64) (i i64) (n i64)) -> i64
+    (let ((l (fx+ (fx* i 2) 1)))
+      (if (and (fx< (fx+ l 1) n) (hdr-before? buf work base l (fx+ l 1)))
+        (fx+ l 1)
+        l)))
+
+  ;; Sift record `i` down the max-heap of size `n` in `work[base..)`.
+  (def- sift-down ((buf &u8-vec) (base i64) (i i64) (n i64)
+                   (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((l (fx+ (fx* i 2) 1)))
+      (if (or (fx<= rem 0) (fx>= l n))
+        work
+        (let ((c (pick-child buf work base i n)))
+          (if (hdr-before? buf work base i c)
+            (sift-down buf base c n (swap-hdrs work base i c) (fx- rem 1))
+            work)))))
+
+  ;; Build a max-heap over `n` span records in `work[base..)`.
+  (def- heapify-loop ((buf &u8-vec) (base i64) (n i64)
+                      (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (fx<= rem 0)
+      work
+      (heapify-loop buf base n (sift-down buf base (fx- rem 1) n work n) (fx- rem 1))))
+
+  ;; Heapsort `rem` span records in place at `work[base..)` in O(H log H) worst case.
+  (def- heapsort-loop ((buf &u8-vec) (base i64) (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (fx<= rem 1)
+      work
+      (heapsort-loop buf base
+                     (sift-down buf base 0 (fx- rem 1) (swap-hdrs work base 0 (fx- rem 1)) rem)
+                     (fx- rem 1))))
+
+  ;; Return the smallest byte offset of a repeated header name in sorted `work[base..)`, or `-1`.
+  (def- first-dup-loop ((buf &u8-vec) (work &i64-vec) (base i64) (best i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (fx<= rem 0)
+      best
+      (let ((s (get-i64 work (fx+ base (fx* rem 2)))))
+        (first-dup-loop buf work base
+                        (if (and (or (fx< best 0) (fx< s best))
+                                 (fx= (hdr-name-diff buf work base (fx- rem 1) rem) 0))
+                          s
+                          best)
+                        (fx- rem 1)))))
+
+  ;; Populate `scratch[0..2*cnt)` with `(name-start, name-end)` spans from a validated SCGI payload.
+  (def- fill-hdr-spans-loop ((buf &u8-vec) (p i64) (pend i64) (idx i64)
+                             (scratch !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (fx<= rem 0) (fx>= p pend)) scratch)
+      (t
+       (let* ((ne (find-nul-loop buf p pend (fx- pend p)))
+              (ve (find-nul-loop buf (fx+ ne 1) pend (fx- pend (fx+ ne 1))))
+              (off (fx* idx 2)))
+         (fill-hdr-spans-loop buf (fx+ ve 1) pend (fx+ idx 1)
+                              (put-i64 (put-i64 scratch off p) (fx+ off 1) ne)
+                              (fx- rem 1))))))
+
+  ;; Sort `hdrs` header spans in `meta[10..)` in place and check for any duplicate name.
+  ;; On duplicate fails closed with `-13` at the earliest repeated name offset;
+  ;; on success writes `meta[6] = prev-hdrs + hdrs`, `meta[8] = 0`, `meta[9] = cl-val`.
+  (def- scgi-finish-work ((buf &u8-vec) (hdrs i64) (prev-hdrs i64) (cl-val i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (if (fx<= hdrs 2)
+      (put-i64 (put-i64 (put-i64 meta 6 (fx+ prev-hdrs hdrs)) 8 0) 9 cl-val)
+      (let* (((m1 !i64-vec) (heapsort-loop buf 10 (heapify-loop buf 10 hdrs meta (/ hdrs 2)) hdrs))
+             (dup (first-dup-loop buf m1 10 -1 (fx- hdrs 1))))
+        (if (fx>= dup 0)
+          (meta-fail-at m1 -13 dup)
+          (put-i64 (put-i64 (put-i64 m1 6 (fx+ prev-hdrs hdrs)) 8 0) 9 cl-val)))))
+
+  ;; Check duplicates for `hdrs > 2` using a temporary `2 * hdrs` scratch vector
+  ;; (never modifies caller slots `>= 10` of `meta`).
+  (def- scgi-finish-alloc ((buf &u8-vec) (pstart i64) (pend i64) (hdrs i64)
+                           (prev-hdrs i64) (cl-val i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((fx<= hdrs 2)
+       (put-i64 (put-i64 (put-i64 meta 6 (fx+ prev-hdrs hdrs)) 8 0) 9 cl-val))
+      ((fx> hdrs (max-scgi-alloc-headers))
+       (meta-fail-at meta -13 pstart))
+      (t
+       (let* (((sc0 !i64-vec) (fill-hdr-spans-loop buf pstart pend 0 (i64-vec-make (fx* hdrs 2) 0) hdrs))
+              ((sc1 !i64-vec) (heapsort-loop buf 0 (heapify-loop buf 0 hdrs sc0 (/ hdrs 2)) hdrs))
+              (dup (first-dup-loop buf sc1 0 -1 (fx- hdrs 1))))
+         (if (fx>= dup 0)
+           (meta-fail-at meta -13 dup)
+           (put-i64 (put-i64 (put-i64 meta 6 (fx+ prev-hdrs hdrs)) 8 0) 9 cl-val))))))
+
+  ;; Tail-recursive SCGI header-pair validator over `buf[p..pend)`.
+  ;; When `has-work` is true, records `(p, ne)` in `meta[10+2*hdrs..)` and enforces `max-hdrs`.
+  ;; On success updates `meta[6]` (accumulated headers), `meta[8]=0`, and `meta[9]=cl-val`.
+  ;; On any violation fails closed via `meta-fail-at meta -13 err-off`.
+  (def- scgi-loop ((buf &u8-vec) (pstart i64) (p i64) (pend i64)
+                   (hdrs i64) (seen-scgi i64) (cl-val i64) (prev-hdrs i64)
+                   (has-work bool) (max-hdrs i64)
+                   (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= p pend)
+       (cond
+         ((fx= seen-scgi 0) (meta-fail-at meta -13 pend))
+         (has-work (scgi-finish-work buf hdrs prev-hdrs cl-val meta))
+         (t (scgi-finish-alloc buf pstart pend hdrs prev-hdrs cl-val meta))))
+      ((fx<= rem 0) (meta-fail-at meta -13 p))
+      (t
+       (let ((ne (find-nul-loop buf p pend (fx- pend p))))
+         (cond
+           ((fx>= ne pend) (meta-fail-at meta -13 pend))
+           ((fx= ne p) (meta-fail-at meta -13 p))
+           (t
+            (let ((vs (fx+ ne 1)))
+              (cond
+                ((fx>= vs pend) (meta-fail-at meta -13 pend))
+                (t
+                 (let ((ve (find-nul-loop buf vs pend (fx- pend vs))))
+                   (cond
+                     ((fx>= ve pend) (meta-fail-at meta -13 pend))
+                     ((and has-work (fx>= hdrs max-hdrs)) (meta-fail-at meta -13 p))
+                     (t
+                      (let (((m0 !i64-vec)
+                             (if has-work
+                               (let ((off (fx+ 10 (fx* hdrs 2))))
+                                 (put-i64 (put-i64 meta off p) (fx+ off 1) ne))
+                               meta)))
+                        (cond
+                          ((fx= hdrs 0)
+                           (cond
+                             ((not (is-content-length-name? buf p ne)) (meta-fail-at m0 -13 p))
+                             (t
+                              (let ((cerr (scgi-cl-val-err buf vs ve)))
+                                (if (fx>= cerr 0)
+                                  (meta-fail-at m0 -13 cerr)
+                                  (let ((cl (scgi-cl-parse-loop buf vs ve 0 (fx- ve vs))))
+                                    (scgi-loop buf pstart (fx+ ve 1) pend 1 0 cl prev-hdrs
+                                               has-work max-hdrs m0 (fx- rem 1))))))))
+                          ((is-content-length-name? buf p ne)
+                           (meta-fail-at m0 -13 p))
+                          ((is-scgi-name? buf p ne)
+                           (cond
+                             ((not (is-one-val? buf vs ve)) (meta-fail-at m0 -13 vs))
+                             ((not (fx= seen-scgi 0)) (meta-fail-at m0 -13 p))
+                             (t (scgi-loop buf pstart (fx+ ve 1) pend (fx+ hdrs 1) 1 cl-val
+                                           prev-hdrs has-work max-hdrs m0 (fx- rem 1)))))
+                          (t
+                           (scgi-loop buf pstart (fx+ ve 1) pend (fx+ hdrs 1) seen-scgi cl-val
+                                      prev-hdrs has-work max-hdrs m0 (fx- rem 1)))))))))))))))))
+
+  ;; Validate one frame payload `buf[pstart..pend)` as a strict SCGI header block.
+  ;; Expects `prev-hdrs = meta[6]`. Sets `meta[8] = -13` with exact offset on failure,
+  ;; or `meta[8] = 0` and `meta[9] = CONTENT_LENGTH` on success.
+  (def- validate-scgi-span ((buf &u8-vec) (pstart i64) (pend i64)
+                            (prev-hdrs i64) (has-work bool) (max-hdrs i64)
+                            (meta !i64-vec)) -> !i64-vec
+    (if (fx>= pstart pend)
+      (meta-fail-at meta -13 pstart)
+      (scgi-loop buf pstart pstart pend 0 0 0 prev-hdrs has-work max-hdrs meta (fx- pend pstart))))
+
+  ;; ============================================================================
+  ;; 4. Public Streaming Scanner & Single-/Multi-Frame Validators
+  ;; ============================================================================
+
+  ;; Zero-GC streaming single-frame scanner on `buf[pos..end)`.
+  ;; Writes `(payload-start, payload-end, next-pos, rc)` into 4-slot `out` in
+  ;; O(length-prefix) with zero allocation; on error resets slots `0..2` to `-1`
+  ;; and stores `rc` in slot `3` (or clears every slot to `-1` if `len < 4`).
+  ;; Returns `-14` (`netstring-err-incomplete`) for any valid strict prefix.
+  (def netstring-next-frame-into ((buf &u8-vec) (pos i64) (end i64)
+                                  (max-payload-len i64) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len out) 4) (clear-short out))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (fx< max-payload-len 0))
+       (scan-fail out -1))
+      (t
+       (let ((plen (parse-len buf pos end)))
+         (if (fx< plen 0)
+           (scan-fail out plen)
+           (let ((trc (check-frame-tail buf pos end plen max-payload-len)))
+             (if (fx< trc 0)
+               (scan-fail out trc)
+               (let* ((ps (fx+ (fx+ pos (dec-digits plen)) 1))
+                      (pe (fx+ ps plen)))
+                 (scan-write out ps pe (fx+ pe 1) 0)))))))))
+
+  ;; Tail-recursive multi-frame stream loop over `buf[pos..end)`.
+  ;; Under `FLAG_SCGI_HEADERS`, advances past the exact `CONTENT_LENGTH` body bytes
+  ;; after each header frame (returning `-14` at `end` if the body is truncated).
+  (def- stream-loop ((buf &u8-vec) (start i64) (pos i64) (end i64)
+                     (max-payload-len i64) (max-frames i64) (flags i64)
+                     (has-work bool) (max-hdrs i64)
+                     (frames i64) (fstart i64) (fend i64)
+                     (max-p i64) (tot-p i64) (scgi-h i64)
+                     (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos end)
+       (meta-write meta frames fstart fend (fx- pos start) max-p tot-p scgi-h flags 0 -1))
+      ((fx>= frames max-frames)
+       (if (and (fx> frames 0) (flag-set? flags 1))
+         (meta-write meta frames fstart fend (fx- pos start) max-p tot-p scgi-h flags 0 -1)
+         (meta-fail-at meta -11 pos)))
+      ((fx<= rem 0) (meta-fail-at meta -1 -1))
+      (t
+       (let ((plen (parse-len buf pos end)))
+         (if (fx< plen 0)
+           (meta-fail-at meta plen (len-err-offset buf pos end plen))
+           (let ((trc (check-frame-tail buf pos end plen max-payload-len)))
+             (if (fx< trc 0)
+               (meta-fail-at meta trc (tail-err-offset pos end plen trc))
+               (let* ((ps (fx+ (fx+ pos (dec-digits plen)) 1))
+                      (pe (fx+ ps plen))
+                      (np (fx+ pe 1))
+                      (nfs (if (fx= frames 0) ps fstart))
+                      (nfe (if (fx= frames 0) pe fend))
+                      (nmp (if (fx> plen max-p) plen max-p))
+                      (ntp (fx+ tot-p plen)))
+                 (if (flag-set? flags 4)
+                   (let* (((m1 !i64-vec) (validate-scgi-span buf ps pe scgi-h has-work max-hdrs meta))
+                          (rc1 (get-i64 m1 8))
+                          (sh1 (get-i64 m1 6))
+                          (cl1 (get-i64 m1 9)))
+                     (cond
+                       ((fx< rc1 0) m1)
+                       ((fx> cl1 (fx- end np)) (meta-fail-at m1 -14 end))
+                       (t (stream-loop buf start (fx+ np cl1) end max-payload-len max-frames flags
+                                       has-work max-hdrs (fx+ frames 1) nfs nfe nmp ntp sh1
+                                       m1 (fx- rem 1)))))
+                   (stream-loop buf start np end max-payload-len max-frames flags
+                                has-work max-hdrs (fx+ frames 1) nfs nfe nmp ntp scgi-h
+                                meta (fx- rem 1)))))))))))
+
+  ;; Shared entry for multi-frame stream validation (with or without caller SCGI scratch).
+  (def- validate-stream-core ((buf &u8-vec) (start i64) (end i64)
+                              (max-len i64) (max-payload-len i64) (max-frames i64)
+                              (has-work bool) (max-hdrs i64)
+                              (flags i64) (meta !i64-vec)) -> !i64-vec
+    (let ((need (if has-work (netstring-scgi-meta-len max-hdrs) 10)))
+      (cond
+        ((or (fx< need 10) (fx< (i64-vec-len meta) need)) (clear-short meta))
+        ((or (not (check-bounds (u8-vec-len buf) start end))
+             (fx< max-len 0) (fx< max-payload-len 0) (fx< max-frames 0)
+             (not (flags-valid? flags)))
+         (meta-fail-at meta -1 -1))
+        ((fx> (fx- end start) max-len)
+         (meta-fail-at meta -2 (fx+ start max-len)))
+        ((fx= start end)
+         (if (flag-set? flags 2)
+           (meta-write meta 0 -1 -1 0 0 0 0 flags 0 -1)
+           (meta-fail-at meta -3 start)))
+        (t
+         (stream-loop buf start start end max-payload-len max-frames flags
+                      has-work max-hdrs 0 -1 -1 0 0 0 meta (fx- end start))))))
+
+  ;; Strict multi-frame DJB Netstring stream validator on `buf[start..end)`.
+  ;; Checks `max-len` BEFORE syntax scanning so overly long input always reports `-2`.
+  ;; `0 B` alloc for non-SCGI and `<= 2`-header SCGI; allocates temp sort scratch if SCGI `> 2` headers.
+  ;; Never modifies slots `>= 10` of `meta`.
+  (def netstring-validate-stream-into ((buf &u8-vec) (start i64) (end i64)
+                                       (max-len i64) (max-payload-len i64) (max-frames i64)
+                                       (flags i64) (meta !i64-vec)) -> !i64-vec
+    (validate-stream-core buf start end max-len max-payload-len max-frames nil 0 flags meta))
+
+  ;; Zero-GC strict multi-frame validator reusing `meta` of length `>= 10 + 2 * max-headers`
+  ;; (from `netstring-scgi-meta-new`) for in-place O(H log H) SCGI duplicate rejection.
+  (def netstring-validate-scgi-stream-into ((buf &u8-vec) (start i64) (end i64)
+                                            (max-len i64) (max-payload-len i64)
+                                            (max-frames i64) (max-headers i64)
+                                            (flags i64) (meta !i64-vec)) -> !i64-vec
+    (validate-stream-core buf start end max-len max-payload-len max-frames t max-headers flags meta))
+
+  ;; Shared entry for single-frame validation (with or without caller SCGI scratch).
+  (def- validate-single-core ((buf &u8-vec) (start i64) (end i64)
+                              (max-len i64) (max-payload-len i64)
+                              (has-work bool) (max-hdrs i64)
+                              (flags i64) (meta !i64-vec)) -> !i64-vec
+    (let ((need (if has-work (netstring-scgi-meta-len max-hdrs) 10)))
+      (cond
+        ((or (fx< need 10) (fx< (i64-vec-len meta) need)) (clear-short meta))
+        ((or (not (check-bounds (u8-vec-len buf) start end))
+             (fx< max-len 0) (fx< max-payload-len 0)
+             (not (flags-valid? flags)))
+         (meta-fail-at meta -1 -1))
+        ((fx> (fx- end start) max-len)
+         (meta-fail-at meta -2 (fx+ start max-len)))
+        ((fx= start end)
+         (if (flag-set? flags 2)
+           (meta-write meta 0 -1 -1 0 0 0 0 flags 0 -1)
+           (meta-fail-at meta -3 start)))
+        (t
+         (let ((plen (parse-len buf start end)))
+           (if (fx< plen 0)
+             (meta-fail-at meta plen (len-err-offset buf start end plen))
+             (let ((trc (check-frame-tail buf start end plen max-payload-len)))
+               (if (fx< trc 0)
+                 (meta-fail-at meta trc (tail-err-offset start end plen trc))
+                 (let* ((ps (fx+ (fx+ start (dec-digits plen)) 1))
+                        (pe (fx+ ps plen))
+                        (np (fx+ pe 1)))
+                   (cond
+                     ((flag-set? flags 4)
+                      (let* (((m1 !i64-vec) (validate-scgi-span buf ps pe 0 has-work max-hdrs meta))
+                             (rc1 (get-i64 m1 8))
+                             (sh1 (get-i64 m1 6)))
+                        (cond
+                          ((fx< rc1 0) m1)
+                          ((and (fx< np end) (not (flag-set? flags 1)))
+                           (meta-fail-at m1 -12 np))
+                          (t
+                           (meta-write m1 1 ps pe (fx- np start) plen plen sh1 flags 0 -1)))))
+                     ((and (fx< np end) (not (flag-set? flags 1)))
+                      (meta-fail-at meta -12 np))
+                     (t
+                      (meta-write meta 1 ps pe (fx- np start) plen plen 0 flags 0 -1))))))))))))
+
+  ;; Strict single-frame DJB Netstring validator on `buf[start..end)`.
+  ;; Checks `max-len` BEFORE syntax scanning so overly long input always reports `-2`.
+  ;; Rejects trailing bytes with `-12` unless `netstring-flag-allow-trailing-bytes` is set.
+  ;; `0 B` alloc for non-SCGI and `<= 2`-header SCGI; allocates temp sort scratch if SCGI `> 2` headers.
+  ;; Never modifies slots `>= 10` of `meta`.
+  (def netstring-validate-into ((buf &u8-vec) (start i64) (end i64)
+                                (max-len i64) (max-payload-len i64)
+                                (flags i64) (meta !i64-vec)) -> !i64-vec
+    (validate-single-core buf start end max-len max-payload-len nil 0 flags meta))
+
+  ;; Zero-GC strict single-frame validator reusing `meta` of length `>= 10 + 2 * max-headers`
+  ;; (from `netstring-scgi-meta-new`) for in-place O(H log H) SCGI duplicate rejection.
+  (def netstring-validate-scgi-into ((buf &u8-vec) (start i64) (end i64)
+                                     (max-len i64) (max-payload-len i64)
+                                     (max-headers i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (validate-single-core buf start end max-len max-payload-len t max-headers flags meta))
+
+  ;; Convenience single-frame validator returning `0` on valid input or `-1..-14` on error.
+  ;; Allocates a 96 B `meta` vector per call, plus `2 * hdrs` sort scratch for SCGI `> 2` headers.
+  (def netstring-validate ((buf &u8-vec) (start i64) (end i64)
+                           (max-len i64) (max-payload-len i64)
+                           (flags i64)) -> i64
+    (netstring-meta-rc
+      (netstring-validate-into buf start end max-len max-payload-len flags (netstring-meta-new))))
+
+  ;; Convenience boolean predicate returning true iff `netstring-validate` returns `>= 0`.
+  ;; Allocates a 96 B `meta` vector per call, plus `2 * hdrs` sort scratch for SCGI `> 2` headers.
+  (def netstring-valid? ((buf &u8-vec) (start i64) (end i64)
+                         (max-len i64) (max-payload-len i64)
+                         (flags i64)) -> bool
+    (fx>= (netstring-validate buf start end max-len max-payload-len flags) 0))
+
+  ;; ============================================================================
+  ;; 5. Canonical Wire-Size Helper & Zero-GC Encoder (`!u8-vec`)
+  ;; ============================================================================
+
+  ;; Overflow-checked exact wire length `digits(n) + 1 + n + 1`, or `-1` if `n < 0`
+  ;; or `n > 1152921504606846954` (`2^60 - 22`, keeping wire size within `2^60 - 1`).
+  (def netstring-wire-size ((n i64)) -> i64
+    (if (or (fx< n 0) (fx> n (max-wire-payload)))
+      -1
+      (fx+ (fx+ (dec-digits n) n) 2)))
+
+  ;; Write `rem` base-10 digits of `val` right-to-left ending at `out[idx]`.
+  (def- write-dec-rev ((out !u8-vec) (idx i64) (val i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) out)
+      (t
+       (write-dec-rev (put-u8 out idx (fx+ 48 (mod val 10)))
+                      (fx- idx 1) (/ val 10) (fx- rem 1)))))
+
+  ;; Copy `rem` bytes from `src[sp..sp+rem)` into affine `!u8-vec` `out[wp..wp+rem)`.
+  (def- copy-u8-span ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) out)
+      ((and (fx>= sp 0) (fx< sp (u8-vec-len src)) (fx>= wp 0) (fx< wp (u8-vec-len out)))
+       (copy-u8-span (put-u8 out wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- rem 1)))
+      (t out)))
+
+  ;; Zero-GC canonical DJB Netstring encoder: writes `<len>:<src[sp..sp+plen)>,` at `out[wp..)`.
+  ;; Call `netstring-wire-size` and check room before writing into a reused buffer.
+  ;; Checks wire size, source span, and exact-fit destination capacity before writing;
+  ;; leaves `out` completely untouched on any error. Supports nonzero `sp` and `wp`.
+  (def netstring-emit-into ((out !u8-vec) (wp i64)
+                            (src &u8-vec) (sp i64) (plen i64)) -> !u8-vec
+    (let ((sz (netstring-wire-size plen)))
+      (cond
+        ((fx< sz 0) out)
+        ((not (check-span (u8-vec-len src) sp plen)) out)
+        ((not (check-span (u8-vec-len out) wp sz)) out)
+        (t
+         (let* ((d (dec-digits plen))
+                ((o1 !u8-vec) (write-dec-rev out (fx+ wp (fx- d 1)) plen d))
+                ((o2 !u8-vec) (put-u8 o1 (fx+ wp d) 58))
+                ((o3 !u8-vec) (copy-u8-span o2 (fx+ wp (fx+ d 1)) src sp plen))
+                ((o4 !u8-vec) (put-u8 o3 (fx+ wp (fx+ (fx+ d 1) plen)) 44)))
+           o4)))))
+
+  ;; Human-readable diagnostic string for deterministic error codes `0` and `-1..-14`.
+  (def netstring-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok")
+      (-1 "bad arguments, bounds, budgets, flags, or short output buffer")
+      (-2 "max-len budget exceeded")
+      (-3 "empty input")
+      (-4 "empty length prefix")
+      (-5 "leading zero in length prefix")
+      (-6 "invalid byte in length prefix")
+      (-7 "length prefix integer overflow")
+      (-8 "max-payload-len budget exceeded")
+      (-9 "truncated frame (reserved; see -14 incomplete)")
+      (-10 "missing or invalid trailing comma terminator")
+      (-11 "max-frames budget exceeded")
+      (-12 "unexpected trailing bytes")
+      (-13 "invalid SCGI header block")
+      (-14 "incomplete frame (need more bytes)")
+      (else "unknown netstring_checked error"))))

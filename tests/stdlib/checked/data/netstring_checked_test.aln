@@ -1,0 +1,896 @@
+;;; Comprehensive tests for lib/checked_mods/netstring_checked.aln (strict zero-cap
+;;; DJB Netstring + SCGI header-block validator, streaming zero-alloc frame scanner,
+;;; and canonical encoder). Covers:
+;;; - DJB spec vectors (0:,, 12:hello world!,, binary with NUL/:/,, digit transitions)
+;;; - flags (all combinations including 3, 6, 7), constructors, short/long buffers
+;;; - multi-frame streams, max-frames, FLAG_ALLOW_TRAILING_BYTES, FLAG_ALLOW_EMPTY_STREAM
+;;; - SCGI header blocks: valid, every byte of CONTENT_LENGTH & SCGI (+/-1),
+;;;   boundary CONTENT_LENGTH (2^60-1, 2^60, 2^60-6, 2305843009213693953),
+;;;   general duplicate header rejection via O(H log H) heapsort (including 128 headers),
+;;;   max-headers enforcement, zero-GC reusable netstring-scgi-meta-new
+;;; - SCGI stream mode body skipping (bogus netstrings in body, truncated body -> -14)
+;;; - distinct -14 incomplete error code vs syntax errors (-4/-5/-6/-7/-10)
+;;; - 10-slot meta reuse/reset, all 10 accessors at short/exact/long lengths
+;;; - streaming netstring-next-frame-into scanner & fail-closed 4-slot buffer
+;;; - canonical wire-size bounds, exact-fit emitter canaries, nonzero sp/wp, round-trip
+;;; - exact diagnostic string checks for every code 0..-14 and unknown (-15, -99)
+;;; - zero-alloc gc-probe across 10k iterations for ALL -into/scanner/emitter APIs
+;;; --caps none --strict-types --fail-on-opt-fallback.
+(import netstring_checked :as ns)
+
+;; Assert `got == want` for test `name`, failing loudly on mismatch.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean predicate `ok` holds for test `name`.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Assert string equality for test `name`.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want)
+    0
+    (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy bytes of string `s` into `!u8-vec` `out` in reverse index order.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert a byte string into a fresh `u8-vec`.
+(def- str->u8 ((s str)) -> u8-vec
+  (let ((n (len s))) (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Build a buffer by copying `src[soff..soff+n)` into `dst[doff..doff+n)`.
+(def- copy-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; Build `v` prefixed with `plen` bytes of `0xFF`.
+(def- prefixed-vec ((v &u8-vec) (plen i64)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         ((out !u8-vec) (u8-vec-make (fx+ plen n) 255)))
+    (copy-loop v 0 out plen 0 n)))
+
+;; Build `s` prefixed with `plen` bytes of `0xFF`.
+(def- prefixed ((s str) (plen i64)) -> u8-vec
+  (prefixed-vec (str->u8 s) plen))
+
+;; Build a binary payload containing NUL, `:`, `,`, `0xFF`, `'A'`, `0x7F`, `0x80`, `0x00`.
+(def- make-bin-payload () -> u8-vec
+  (let* (((v !u8-vec) (u8-vec-make 8 0))
+         ((v !u8-vec) (u8-vec-set v 0 0))
+         ((v !u8-vec) (u8-vec-set v 1 58))
+         ((v !u8-vec) (u8-vec-set v 2 44))
+         ((v !u8-vec) (u8-vec-set v 3 255))
+         ((v !u8-vec) (u8-vec-set v 4 65))
+         ((v !u8-vec) (u8-vec-set v 5 127))
+         ((v !u8-vec) (u8-vec-set v 6 128))
+         ((v !u8-vec) (u8-vec-set v 7 0)))
+    v))
+
+;; Build a netstring wire buffer from raw payload `p` using canonical encoding.
+(def- wrap-netstring ((p &u8-vec)) -> u8-vec
+  (let* ((n (u8-vec-len p))
+         (wsz (ns/netstring-wire-size n)))
+    (ns/netstring-emit-into (u8-vec-make wsz 170) 0 p 0 n)))
+
+;; Concatenate two `u8-vec` buffers.
+(def- concat-u8 ((a &u8-vec) (b &u8-vec)) -> u8-vec
+  (let* ((na (u8-vec-len a))
+         (nb (u8-vec-len b))
+         ((out !u8-vec) (u8-vec-make (fx+ na nb) 0))
+         ((out !u8-vec) (copy-loop a 0 out 0 0 na)))
+    (copy-loop b 0 out na 0 nb)))
+
+;; Replace every occurrence of byte `sep` with NUL (`0`) in a copy of `s`.
+(def- nul-str-loop ((s str) (i i64) (n i64) (sep i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let ((b (byte s i)))
+      (nul-str-loop s (fx+ i 1) n sep (u8-vec-set out i (if (fx= b sep) 0 b))))))
+
+;; Convert ASCII string `s` using `|` (124) as NUL placeholder into a `u8-vec`.
+(def- scgi-raw ((s str)) -> u8-vec
+  (let ((n (len s)))
+    (nul-str-loop s 0 n 124 (u8-vec-make n 0))))
+
+;; Wrap SCGI header description string (`|` -> NUL) as a netstring frame.
+(def- scgi-frame ((s str)) -> u8-vec
+  (wrap-netstring (scgi-raw s)))
+
+;; True iff every byte in `v[lo..hi)` equals `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; True iff every i64 in `v[lo..hi)` equals `val`.
+(def- all-i64? ((v &i64-vec) (lo i64) (hi i64) (val i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (i64-vec-ref v lo) val) (all-i64? v (fx+ lo 1) hi val))
+    (t nil)))
+
+;; True iff `a[ap..ap+n)` equals `b[bp..bp+n)`.
+(def- slice-eq? ((a &u8-vec) (ap i64) (b &u8-vec) (bp i64) (n i64)) -> bool
+  (cond
+    ((fx<= n 0) t)
+    ((fx= (u8-vec-ref a ap) (u8-vec-ref b bp)) (slice-eq? a (fx+ ap 1) b (fx+ bp 1) (fx- n 1)))
+    (t nil)))
+
+;; Assert all 10 slots of `meta` match `[s0..s9]`.
+(def- check-meta10 ((name str) (m &i64-vec)
+                    (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> i64
+  (progn
+    (check-eq (cat name ".frames") (i64-vec-ref m 0) s0)
+    (check-eq (cat name ".fstart") (i64-vec-ref m 1) s1)
+    (check-eq (cat name ".fend") (i64-vec-ref m 2) s2)
+    (check-eq (cat name ".consumed") (i64-vec-ref m 3) s3)
+    (check-eq (cat name ".maxp") (i64-vec-ref m 4) s4)
+    (check-eq (cat name ".totp") (i64-vec-ref m 5) s5)
+    (check-eq (cat name ".scgi") (i64-vec-ref m 6) s6)
+    (check-eq (cat name ".flags") (i64-vec-ref m 7) s7)
+    (check-eq (cat name ".rc") (i64-vec-ref m 8) s8)
+    (check-eq (cat name ".erroff") (i64-vec-ref m 9) s9)))
+
+;; Assert a failing meta has full reset (`0..7` all `-1`), exact `rc` in `[8]`, and exact `off` in `[9]`.
+(def- check-meta-err ((name str) (m &i64-vec) (rc i64) (off i64)) -> i64
+  (check-meta10 name m -1 -1 -1 -1 -1 -1 -1 -1 rc off))
+
+;; Assert all 4 slots of a streaming scan output buffer match `[s0..s3]`.
+(def- check-scan4 ((name str) (sc &i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> i64
+  (progn
+    (check-eq (cat name ".ps") (i64-vec-ref sc 0) s0)
+    (check-eq (cat name ".pe") (i64-vec-ref sc 1) s1)
+    (check-eq (cat name ".np") (i64-vec-ref sc 2) s2)
+    (check-eq (cat name ".rc") (i64-vec-ref sc 3) s3)))
+
+;; Validate single frame at offset `start` and assert exact error code + offset.
+(def- check-err-at ((name str) (s str) (start i64) (max-len i64) (max-p i64) (flags i64)
+                    (want-rc i64) (want-off i64)) -> i64
+  (let* ((v (prefixed s start))
+         ((m !i64-vec) (ns/netstring-validate-into v start (u8-vec-len v) max-len max-p flags (ns/netstring-meta-new))))
+    (check-meta-err name m want-rc want-off)))
+
+;; Validate single SCGI frame (with `|` -> NUL) at offset `start` and assert error code + offset.
+(def- check-scgi-err ((name str) (hdrs str) (start i64) (want-off-rel i64)) -> i64
+  (let* ((raw (scgi-frame hdrs))
+         (v (prefixed-vec raw start))
+         (ds
+           (fx+ start
+             (fx+
+               (cond
+                 ((fx< (len hdrs) 10) 1)
+                 ((fx< (len hdrs) 100) 2)
+                 (t 3))
+               1)))
+         ((m !i64-vec) (ns/netstring-validate-into v start (u8-vec-len v) 10000 10000
+                         (ns/netstring-flag-scgi-headers) (ns/netstring-meta-new))))
+    (check-meta-err name m -13 (fx+ ds want-off-rel))))
+
+;; Build a buffer with a single byte modified at `idx` by `delta`.
+(def- mutate-byte ((src &u8-vec) (idx i64) (delta i64)) -> u8-vec
+  (let* ((n (u8-vec-len src))
+         ((out !u8-vec) (u8-vec-make n 0))
+         ((out !u8-vec) (copy-loop src 0 out 0 0 n)))
+    (u8-vec-set out idx (fx+ (u8-vec-ref out idx) delta))))
+
+;; Check every byte in `[lo..hi)` of `base` mutated by `+1` and `-1` fails `-13` at `want-off`.
+(def- check-scgi-byte-loop ((label str) (base &u8-vec) (i i64) (hi i64) (want-off i64)) -> i64
+  (if (fx>= i hi)
+    0
+    (let* ((p1 (wrap-netstring (mutate-byte base i 1)))
+           (m1 (wrap-netstring (mutate-byte base i -1)))
+           ((mp !i64-vec) (ns/netstring-validate-into p1 0 (u8-vec-len p1) 1000 1000 4 (ns/netstring-meta-new)))
+           ((mm !i64-vec) (ns/netstring-validate-into m1 0 (u8-vec-len m1) 1000 1000 4 (ns/netstring-meta-new))))
+      (progn
+        (check-meta-err (cat label "+1@" (str i)) mp -13 want-off)
+        (check-meta-err (cat label "-1@" (str i)) mm -13 want-off)
+        (check-scgi-byte-loop label base (fx+ i 1) hi want-off)))))
+
+;; Build a string of `n` repeated `'0'` bytes wrapped between `prefix` and `suffix`.
+(def- repeat-byte-str ((n i64) (b i64)) -> u8-vec
+  (u8-vec-make n b))
+
+;; Build a many-header SCGI payload: `CONTENT_LENGTH|0|H000|v|...|H{n-1}|v|SCGI|1|`,
+;; optionally duplicating header 0's name at index `n-1` when `dup-last` is true.
+(def- build-hdr-i ((i i64) (dup-last bool) (n i64)) -> str
+  (let* ((k (if (and dup-last (fx= i (fx- n 1))) 0 i))
+         (d2 (/ k 100))
+         (d1 (/ (mod k 100) 10))
+         (d0 (mod k 10)))
+    (cat "H" (str d2) (str d1) (str d0) "|v|")))
+
+(def- build-many-hdrs-loop ((i i64) (n i64) (dup-last bool) (acc str)) -> str
+  (if (fx>= i n)
+    (cat acc "SCGI|1|")
+    (build-many-hdrs-loop (fx+ i 1) n dup-last (cat acc (build-hdr-i i dup-last n)))))
+
+;; Check accessor returns `-1` for all lengths `lo..hi` filled with sentinel `7`.
+(def- check-short-acc-loop ((name str) (len i64) (hi i64) (slot i64)) -> i64
+  (if (fx> len hi)
+    0
+    (let* ((v (i64-vec-make len 7))
+           (got (case slot
+                  (0 (ns/netstring-meta-frames v))
+                  (1 (ns/netstring-meta-first-start v))
+                  (2 (ns/netstring-meta-first-end v))
+                  (3 (ns/netstring-meta-consumed v))
+                  (4 (ns/netstring-meta-max-payload v))
+                  (5 (ns/netstring-meta-total-payload v))
+                  (6 (ns/netstring-meta-scgi-headers v))
+                  (7 (ns/netstring-meta-flags v))
+                  (8 (ns/netstring-meta-rc v))
+                  (else (ns/netstring-meta-err-offset v)))))
+      (progn
+        (check-eq (cat name ".len" (str len)) got -1)
+        (check-short-acc-loop name (fx+ len 1) hi slot)))))
+
+;; Check `clear-short` clears every slot of a short meta/scan vector of lengths `1..max-len`.
+(def- check-clear-meta-loop ((vlen i64) (max-len i64)) -> i64
+  (if (fx> vlen max-len)
+    0
+    (let* ((buf (str->u8 "1:a,"))
+           ((o1 !i64-vec) (ns/netstring-validate-into buf 0 4 10 10 0 (i64-vec-make vlen 7)))
+           ((o2 !i64-vec) (ns/netstring-validate-stream-into buf 0 4 10 10 2 0 (i64-vec-make vlen 7))))
+      (progn
+        (check-true (cat "clear-meta-" (str vlen)) (all-i64? o1 0 vlen -1))
+        (check-true (cat "clear-stream-meta-" (str vlen)) (all-i64? o2 0 vlen -1))
+        (check-clear-meta-loop (fx+ vlen 1) max-len)))))
+
+(def- check-clear-scan-loop ((vlen i64) (max-len i64)) -> i64
+  (if (fx> vlen max-len)
+    0
+    (let* ((buf (str->u8 "0:,"))
+           ((o !i64-vec) (ns/netstring-next-frame-into buf 0 3 10 (i64-vec-make vlen 99))))
+      (progn
+        (check-true (cat "clear-scan-" (str vlen)) (all-i64? o 0 vlen -1))
+        (check-clear-scan-loop (fx+ vlen 1) max-len)))))
+
+;; ============================================================================
+;; 1. Constructors, Flags & Accessor Bounds
+;; ============================================================================
+(def- test-ctors-flags-accessors () -> i64
+  (let* (((mn !i64-vec) (ns/netstring-meta-new))
+         ((sn !i64-vec) (ns/netstring-scan-new))
+         ((sm !i64-vec) (ns/netstring-scgi-meta-new 4))
+         ((sm0 !i64-vec) (ns/netstring-scgi-meta-new -1))
+         (scgi (scgi-frame "CONTENT_LENGTH|0|SCGI|1|"))
+         (empty (str->u8 ""))
+         (one-x (str->u8 "1:a,x"))
+         (one (str->u8 "1:a,"))
+         ;; Hand-made length-11 meta filled with 7 (extra slot 10 must stay 7!).
+         ((m11-ok !i64-vec) (ns/netstring-validate-into (str->u8 "0:,") 0 3 10 10 0 (i64-vec-make 11 99)))
+         ((m11-err !i64-vec) (ns/netstring-validate-into one-x 0 5 10 10 0 (i64-vec-make 11 99)))
+         ;; Hand-made length-11 meta for 4-header SCGI: extra slot 10 MUST stay 99!
+         (typ-scgi (scgi-frame "CONTENT_LENGTH|0|SCGI|1|A|1|B|2|"))
+         ((m11-scgi !i64-vec) (ns/netstring-validate-into typ-scgi 0 (u8-vec-len typ-scgi) 100 100 4 (i64-vec-make 11 99)))
+         ;; Hand-made length-20 meta for 4-header SCGI: slots 10..19 MUST stay 99!
+         ((m20-scgi !i64-vec) (ns/netstring-validate-into typ-scgi 0 (u8-vec-len typ-scgi) 100 100 4 (i64-vec-make 20 99))))
+    (progn
+      ;; Exact constants & constructors (length + every slot initialized to -1).
+      (check-eq "flag-1" (ns/netstring-flag-allow-trailing-bytes) 1)
+      (check-eq "flag-2" (ns/netstring-flag-allow-empty-stream) 2)
+      (check-eq "flag-4" (ns/netstring-flag-scgi-headers) 4)
+      (check-eq "err-incomplete-const" (ns/netstring-err-incomplete) -14)
+      (check-eq "meta-new-len" (i64-vec-len mn) 10)
+      (check-true "meta-new-fill" (all-i64? mn 0 10 -1))
+      (check-eq "scan-new-len" (i64-vec-len sn) 4)
+      (check-true "scan-new-fill" (all-i64? sn 0 4 -1))
+      (check-eq "scgi-meta-len-0" (ns/netstring-scgi-meta-len 0) 10)
+      (check-eq "scgi-meta-len-4" (ns/netstring-scgi-meta-len 4) 18)
+      (check-eq "scgi-meta-len-neg" (ns/netstring-scgi-meta-len -1) -1)
+      (check-eq "scgi-meta-len-max-ok" (ns/netstring-scgi-meta-len 16777211) 33554432)
+      (check-eq "scgi-meta-len-first-refused" (ns/netstring-scgi-meta-len 16777212) -1)
+      (check-eq "scgi-meta-len-huge" (ns/netstring-scgi-meta-len 576460752303423483) -1)
+      (check-eq "scgi-meta-new-len" (i64-vec-len sm) 18)
+      (check-true "scgi-meta-new-fill" (all-i64? sm 0 18 -1))
+      (check-eq "scgi-meta-new-bad-len" (i64-vec-len sm0) 0)
+      (check-eq "scgi-meta-new-first-refused" (i64-vec-len (ns/netstring-scgi-meta-new 16777212)) 0)
+      (check-eq "scgi-meta-new-refused-plus1" (i64-vec-len (ns/netstring-scgi-meta-new 16777213)) 0)
+      ;; Non-fixnum INT64_MAX/INT64_MIN slots in a foreign meta vector return -1 without trapping.
+      (let ((mmax (i64-vec-make 10 9223372036854775807))
+            (mmin (i64-vec-make 10 -9223372036854775808)))
+        (progn
+          (check-eq "acc-int64max-rc" (ns/netstring-meta-rc mmax) -1)
+          (check-eq "acc-int64max-off" (ns/netstring-meta-err-offset mmax) -1)
+          (check-eq "acc-int64max-frames" (ns/netstring-meta-frames mmax) -1)
+          (check-eq "acc-int64max-fstart" (ns/netstring-meta-first-start mmax) -1)
+          (check-eq "acc-int64max-fend" (ns/netstring-meta-first-end mmax) -1)
+          (check-eq "acc-int64max-consumed" (ns/netstring-meta-consumed mmax) -1)
+          (check-eq "acc-int64max-maxp" (ns/netstring-meta-max-payload mmax) -1)
+          (check-eq "acc-int64max-totp" (ns/netstring-meta-total-payload mmax) -1)
+          (check-eq "acc-int64max-scgi" (ns/netstring-meta-scgi-headers mmax) -1)
+          (check-eq "acc-int64max-flags" (ns/netstring-meta-flags mmax) -1)
+          (check-eq "acc-int64min-rc" (ns/netstring-meta-rc mmin) -1)))
+      ;; All flag combinations: 3, 6, 7 (verifies independent flag bits).
+      (check-meta10 "flags-7-valid-scgi" (ns/netstring-validate-into scgi 0 28 100 100 7 (ns/netstring-meta-new)) 1 3 27 28 24 24 2 7 0 -1)
+      (check-meta10 "flags-6-empty" (ns/netstring-validate-into empty 0 0 10 10 6 (ns/netstring-meta-new)) 0 -1 -1 0 0 0 0 6 0 -1)
+      (check-meta10 "flags-3-empty" (ns/netstring-validate-into empty 0 0 10 10 3 (ns/netstring-meta-new)) 0 -1 -1 0 0 0 0 3 0 -1)
+      (check-meta10 "flags-3-trailing" (ns/netstring-validate-into one-x 0 5 10 10 3 (ns/netstring-meta-new)) 1 2 3 4 1 1 0 3 0 -1)
+      (check-meta-err "flags-7-bad-scgi" (ns/netstring-validate-into one 0 4 10 10 7 (ns/netstring-meta-new)) -13 3)
+      (check-meta10 "stream-flags-6-empty" (ns/netstring-validate-stream-into empty 0 0 10 10 5 6 (ns/netstring-meta-new)) 0 -1 -1 0 0 0 0 6 0 -1)
+      (check-meta10 "stream-flags-3-empty" (ns/netstring-validate-stream-into empty 0 0 10 10 5 3 (ns/netstring-meta-new)) 0 -1 -1 0 0 0 0 3 0 -1)
+      (check-meta-err "stream-flags-7-bad-scgi" (ns/netstring-validate-stream-into one 0 4 10 10 5 7 (ns/netstring-meta-new)) -13 3)
+      ;; All 10 accessors at short lengths down to slot+1 filled with 7 -> -1.
+      (check-short-acc-loop "acc-frames" 1 9 0)
+      (check-short-acc-loop "acc-fstart" 2 9 1)
+      (check-short-acc-loop "acc-fend" 3 9 2)
+      (check-short-acc-loop "acc-consumed" 4 9 3)
+      (check-short-acc-loop "acc-maxp" 5 9 4)
+      (check-short-acc-loop "acc-totp" 6 9 5)
+      (check-short-acc-loop "acc-scgi" 7 9 6)
+      (check-short-acc-loop "acc-flags" 8 9 7)
+      (check-short-acc-loop "acc-rc" 9 9 8)
+      (check-short-acc-loop "acc-erroff" 10 9 9)
+      ;; clear-short clears every slot of length 1..9 meta and length 1..3 scan.
+      (check-clear-meta-loop 1 9)
+      (check-clear-scan-loop 1 3)
+      ;; Long meta (length 11 and 20) keeps extra slots untouched and reads all 10 accessors.
+      (check-meta10 "m11-ok" m11-ok 1 2 2 3 0 0 0 0 0 -1)
+      (check-eq "m11-ok-extra" (i64-vec-ref m11-ok 10) 99)
+      (check-eq "m11-ok-rc" (ns/netstring-meta-rc m11-ok) 0)
+      (check-eq "m11-ok-off" (ns/netstring-meta-err-offset m11-ok) -1)
+      (check-eq "m11-ok-frames" (ns/netstring-meta-frames m11-ok) 1)
+      (check-eq "m11-ok-fstart" (ns/netstring-meta-first-start m11-ok) 2)
+      (check-eq "m11-ok-fend" (ns/netstring-meta-first-end m11-ok) 2)
+      (check-eq "m11-ok-consumed" (ns/netstring-meta-consumed m11-ok) 3)
+      (check-eq "m11-ok-maxp" (ns/netstring-meta-max-payload m11-ok) 0)
+      (check-eq "m11-ok-totp" (ns/netstring-meta-total-payload m11-ok) 0)
+      (check-eq "m11-ok-scgi" (ns/netstring-meta-scgi-headers m11-ok) 0)
+      (check-eq "m11-ok-flags" (ns/netstring-meta-flags m11-ok) 0)
+      (check-meta-err "m11-err" m11-err -12 4)
+      (check-eq "m11-err-off-acc" (ns/netstring-meta-err-offset m11-err) 4)
+      (check-eq "m11-err-extra" (i64-vec-ref m11-err 10) 99)
+      (check-eq "m11-scgi-rc" (ns/netstring-meta-rc m11-scgi) 0)
+      (check-eq "m11-scgi-extra" (i64-vec-ref m11-scgi 10) 99)
+      (check-eq "m20-scgi-rc" (ns/netstring-meta-rc m20-scgi) 0)
+      (check-true "m20-scgi-extras-untouched" (all-i64? m20-scgi 10 20 99))
+      0)))
+
+;; ============================================================================
+;; 2. DJB Spec Vectors & Digit-Width Transitions
+;; ============================================================================
+(def- test-spec-vectors () -> i64
+  (let* ((v0 (str->u8 "0:,"))
+         ((m0 !i64-vec) (ns/netstring-validate-into v0 0 (u8-vec-len v0) 100 100 0 (ns/netstring-meta-new)))
+         (v1 (str->u8 "12:hello world!,"))
+         ((m1 !i64-vec) (ns/netstring-validate-into v1 0 (u8-vec-len v1) 100 100 0 (ns/netstring-meta-new)))
+         (bin (make-bin-payload))
+         (vbin (wrap-netstring bin))
+         ((mbin !i64-vec) (ns/netstring-validate-into vbin 0 (u8-vec-len vbin) 100 100 0 (ns/netstring-meta-new)))
+         (p9 (u8-vec-make 9 65))
+         (p10 (u8-vec-make 10 66))
+         (p99 (u8-vec-make 99 67))
+         (p100 (u8-vec-make 100 68))
+         (p999 (u8-vec-make 999 69))
+         (p1000 (u8-vec-make 1000 70)))
+    (progn
+      (check-meta10 "empty-0:," m0 1 2 2 3 0 0 0 0 0 -1)
+      (check-meta10 "hello-world" m1 1 3 15 16 12 12 0 0 0 -1)
+      (check-true "valid?-hello" (ns/netstring-valid? v1 0 (u8-vec-len v1) 100 100 0))
+      (check-eq "validate-hello" (ns/netstring-validate v1 0 (u8-vec-len v1) 100 100 0) 0)
+      (check-eq "bin-len" (u8-vec-len vbin) 11)
+      (check-meta10 "binary-frame" mbin 1 2 10 11 8 8 0 0 0 -1)
+      (check-true "bin-payload-eq" (slice-eq? vbin 2 bin 0 8))
+      (check-eq "len-9" (ns/netstring-validate (wrap-netstring p9) 0 12 12 9 0) 0)
+      (check-eq "len-10" (ns/netstring-validate (wrap-netstring p10) 0 14 14 10 0) 0)
+      (check-eq "len-99" (ns/netstring-validate (wrap-netstring p99) 0 103 103 99 0) 0)
+      (check-eq "len-100" (ns/netstring-validate (wrap-netstring p100) 0 105 105 100 0) 0)
+      (check-eq "len-999" (ns/netstring-validate (wrap-netstring p999) 0 1004 1004 999 0) 0)
+      (check-eq "len-1000" (ns/netstring-validate (wrap-netstring p1000) 0 1006 1006 1000 0) 0)
+      ;; Nonzero start and sub-slice end (with trailing bytes excluded by `end`).
+      (let* ((vp (prefixed "12:hello world!,XXXX" 7))
+             ((mp !i64-vec) (ns/netstring-validate-into vp 7 23 16 12 0 (ns/netstring-meta-new))))
+        (check-meta10 "nonzero-start-slice" mp 1 10 22 16 12 12 0 0 0 -1))
+      ;; Accessors on a valid SCGI frame from offset 3 -> consumed 28.
+      (let* ((vs (prefixed-vec (scgi-frame "CONTENT_LENGTH|0|SCGI|1|") 3))
+             ((ms !i64-vec) (ns/netstring-validate-into vs 3 (u8-vec-len vs) 100 100 4 (ns/netstring-meta-new))))
+        (check-meta10 "single-scgi-p3" ms 1 6 30 28 24 24 2 4 0 -1))
+      ;; Convenience netstring-validate & netstring-valid? boundary coverage (Part A + B).
+      (let ((one (str->u8 "1:a,"))
+            (x (str->u8 "x"))
+            (lead0 (str->u8 "01:a,"))
+            (xx1 (str->u8 "xx1:a,"))
+            (n9ab (str->u8 "9:ab"))
+            (n5 (str->u8 "5:abcde,")))
+        (progn
+          (check-eq "conv-validate-bad-range" (ns/netstring-validate one 5 2 10 10 0) -1)
+          (check-eq "conv-validate-9ab-incomp" (ns/netstring-validate n9ab 0 4 4 99 0) -14)
+          (check-eq "conv-validate-scgi-bad" (ns/netstring-validate one 0 4 10 10 4) -13)
+          (check-eq "conv-validate-x" (ns/netstring-validate x 0 1 10 10 0) -6)
+          (check-true "conv-valid?-x-false" (not (ns/netstring-valid? x 0 1 10 10 0)))
+          (check-true "conv-valid?-lead0-false" (not (ns/netstring-valid? lead0 0 5 10 10 0)))
+          (check-true "conv-valid?-xx1-p2-true" (ns/netstring-valid? xx1 2 6 10 10 0))
+          (check-true "conv-valid?-maxp-eq-true" (ns/netstring-valid? one 0 4 9 1 0))
+          (check-true "conv-valid?-maxp-lt-false" (not (ns/netstring-valid? n5 0 8 9 3 0)))
+          (check-true "conv-valid?-scgi-false" (not (ns/netstring-valid? one 0 4 10 10 4)))
+          (check-true "conv-valid?-bad-range-false" (not (ns/netstring-valid? one 5 2 10 10 0)))))
+      0)))
+
+;; ============================================================================
+;; 3. Multi-Frame Streams & Budget/Flag Interaction
+;; ============================================================================
+(def- test-streams () -> i64
+  (let* ((s4 (prefixed "1:a,2:bc,0:,1:d," 3))
+         ((ms4 !i64-vec) (ns/netstring-validate-stream-into s4 3 (u8-vec-len s4) 100 100 10 0 (ns/netstring-meta-new)))
+         ((ms4-3 !i64-vec) (ns/netstring-validate-stream-into s4 3 (u8-vec-len s4) 100 100 3 1 (ns/netstring-meta-new)))
+         (s-max (str->u8 "2:ab,2:cd,3:efg,"))
+         ((m-max !i64-vec) (ns/netstring-validate-stream-into s-max 0 (u8-vec-len s-max) 100 100 10 0 (ns/netstring-meta-new)))
+         (s-tot (str->u8 "2:ab,1:c,1:d,"))
+         ((m-tot !i64-vec) (ns/netstring-validate-stream-into s-tot 0 (u8-vec-len s-tot) 100 100 10 0 (ns/netstring-meta-new)))
+         (s-z (str->u8 "0:,"))
+         ((m-z !i64-vec) (ns/netstring-validate-stream-into s-z 0 3 100 100 10 0 (ns/netstring-meta-new)))
+         (s-p3 (prefixed "0:,1:a," 3))
+         ((m-p3 !i64-vec) (ns/netstring-validate-stream-into s-p3 3 (u8-vec-len s-p3) 100 100 10 0 (ns/netstring-meta-new)))
+         (s3 (concat-u8 (str->u8 "0:,") (concat-u8 (str->u8 "5:hello,") (wrap-netstring (make-bin-payload)))))
+         ((m3 !i64-vec) (ns/netstring-validate-stream-into s3 0 (u8-vec-len s3) 100 100 3 0 (ns/netstring-meta-new)))
+         (empty (str->u8 ""))
+         ((me-err !i64-vec) (ns/netstring-validate-stream-into empty 0 0 100 100 5 0 (ns/netstring-meta-new)))
+         ((me-p2 !i64-vec) (ns/netstring-validate-stream-into (prefixed "" 2) 2 2 100 100 5 0 (ns/netstring-meta-new)))
+         ((me-p3 !i64-vec) (ns/netstring-validate-stream-into (prefixed "" 3) 3 3 100 100 5 0 (ns/netstring-meta-new)))
+         ((me-p2-ok !i64-vec) (ns/netstring-validate-stream-into (prefixed "" 2) 2 2 0 0 0 2 (ns/netstring-meta-new)))
+         ((ms-p2-ok !i64-vec) (ns/netstring-validate-into (prefixed "" 2) 2 2 0 0 2 (ns/netstring-meta-new)))
+         ((mf-over !i64-vec) (ns/netstring-validate-stream-into s3 0 (u8-vec-len s3) 100 100 2 0 (ns/netstring-meta-new)))
+         ((mf-trail !i64-vec) (ns/netstring-validate-stream-into s3 0 (u8-vec-len s3) 100 100 2 1 (ns/netstring-meta-new)))
+         (one-bad (str->u8 "1:a,bad"))
+         ((mf-bad2 !i64-vec) (ns/netstring-validate-stream-into one-bad 0 (u8-vec-len one-bad) 100 100 10 1 (ns/netstring-meta-new)))
+         ((mf-stop1 !i64-vec) (ns/netstring-validate-stream-into one-bad 0 (u8-vec-len one-bad) 100 100 1 1 (ns/netstring-meta-new)))
+         ((mf-zero !i64-vec) (ns/netstring-validate-stream-into (str->u8 "1:a,") 0 4 100 100 0 1 (ns/netstring-meta-new)))
+         (mid-bad (str->u8 "2:ok,01:x,")))
+    (progn
+      (check-meta10 "stream-p3-4" ms4 4 5 6 16 2 4 0 0 0 -1)
+      (check-meta10 "stream-p3-max3-trail" ms4-3 3 5 6 12 2 3 0 1 0 -1)
+      (check-meta10 "stream-max-vs-tot-1" m-max 3 2 4 16 3 7 0 0 0 -1)
+      (check-meta10 "stream-max-vs-tot-2" m-tot 3 2 4 13 2 4 0 0 0 -1)
+      (check-meta10 "stream-zero-max0" m-z 1 2 2 3 0 0 0 0 0 -1)
+      (check-meta10 "stream-bang-p3" m-p3 2 5 5 7 1 1 0 0 0 -1)
+      (check-meta10 "stream-3" m3 3 2 2 22 8 13 0 0 0 -1)
+      (check-meta-err "stream-empty-reject" me-err -3 0)
+      (check-meta-err "stream-empty-p2" me-p2 -3 2)
+      (check-meta-err "stream-empty-p3" me-p3 -3 3)
+      (check-meta10 "stream-empty-p2-allow" me-p2-ok 0 -1 -1 0 0 0 0 2 0 -1)
+      (check-meta10 "single-empty-p2-allow" ms-p2-ok 0 -1 -1 0 0 0 0 2 0 -1)
+      (check-meta-err "stream-max-frames+1" mf-over -11 11)
+      (check-meta10 "stream-max-frames-trail" mf-trail 2 2 2 11 5 5 0 1 0 -1)
+      (check-meta-err "stream-trail-bad-frame2" mf-bad2 -6 4)
+      (check-meta10 "stream-trail-stop1" mf-stop1 1 2 3 4 1 1 0 1 0 -1)
+      (check-meta-err "stream-max-frames-0" mf-zero -11 0)
+      ;; Stream syntax/budget checks (Part A + Part B witnesses).
+      (check-meta-err "stream-x" (ns/netstring-validate-stream-into (str->u8 "x") 0 1 10 10 5 0 (ns/netstring-meta-new)) -6 0)
+      (check-meta-err "stream-maxp-5" (ns/netstring-validate-stream-into (str->u8 "5:abcde,") 0 8 9 3 5 0 (ns/netstring-meta-new)) -8 0)
+      (check-meta-err "stream-maxp-frame2" (ns/netstring-validate-stream-into (str->u8 "1:a,5:abcde,") 0 12 20 3 5 0 (ns/netstring-meta-new)) -8 4)
+      (check-meta-err "stream-maxp-0-on-1a" (ns/netstring-validate-stream-into (str->u8 "1:a,") 0 4 10 0 5 0 (ns/netstring-meta-new)) -8 0)
+      (check-meta-err "stream-trunc-frame2" (ns/netstring-validate-stream-into (str->u8 "1:a,2:b") 0 7 20 20 5 0 (ns/netstring-meta-new)) -14 7)
+      (check-meta-err "stream-bad-term" (ns/netstring-validate-stream-into (str->u8 "5:abcde;") 0 8 20 20 5 0 (ns/netstring-meta-new)) -10 7)
+      (check-meta-err "stream-neg-max-len" (ns/netstring-validate-stream-into s-z 0 3 -1 10 5 0 (ns/netstring-meta-new)) -1 -1)
+      (check-meta-err "stream-neg-max-p" (ns/netstring-validate-stream-into s-z 0 3 10 -1 5 0 (ns/netstring-meta-new)) -1 -1)
+      (check-meta10 "stream-p3-exact-max-len" (ns/netstring-validate-stream-into (prefixed "1:a," 3) 3 7 4 10 5 0 (ns/netstring-meta-new)) 1 5 6 4 1 1 0 0 0 -1)
+      ;; Mid-stream failure resets all slots 0..7 to -1.
+      (let (((mm !i64-vec) (ns/netstring-validate-stream-into mid-bad 0 (u8-vec-len mid-bad) 100 100 5 0
+                              (ns/netstring-validate-stream-into s3 0 (u8-vec-len s3) 100 100 3 0 (ns/netstring-meta-new)))))
+        (check-meta-err "stream-mid-fail-reset" mm -5 5))
+      0)))
+
+;; ============================================================================
+;; 4. SCGI Header Blocks (H1 dup rejection, M2 stream body skip, all byte checks)
+;; ============================================================================
+(def- test-scgi () -> i64
+  (let* ((min-hdrs (scgi-frame "CONTENT_LENGTH|0|SCGI|1|"))
+         (typ-hdrs (scgi-frame "CONTENT_LENGTH|27|SCGI|1|REQUEST_METHOD|POST|QUERY_STRING||"))
+         (body27 (str->u8 "hello=world&foo=bar&baz=123"))
+         (body-req (concat-u8 typ-hdrs body27))
+         (two-scgi-0 (concat-u8 min-hdrs min-hdrs))
+         (two-scgi-body (concat-u8 min-hdrs body-req))
+         (two-scgi-p3 (prefixed-vec two-scgi-0 3))
+         (scgi-trail (concat-u8 min-hdrs (str->u8 "junk")))
+         ;; Request 1 has CL=11 with bogus netstring bytes in body, followed by Request 2!
+         (cl11-hdr (scgi-frame "CONTENT_LENGTH|11|SCGI|1|"))
+         (cl11-body (str->u8 "0:,garbage!"))
+         (cl11-stream (concat-u8 (concat-u8 cl11-hdr cl11-body) min-hdrs))
+         (cl11-trunc (concat-u8 cl11-hdr (str->u8 "0:,garbage")))
+         ;; Body containing an embedded SCGI header prefix (must be skipped, not parsed!).
+         (cl24-hdr (scgi-frame "CONTENT_LENGTH|24|SCGI|1|"))
+         (cl24-stream (concat-u8 (concat-u8 cl24-hdr (scgi-raw "CONTENT_LENGTH|0|SCGI|1|")) min-hdrs))
+         ;; Valid extra names near reserved names (CL/SCGI length checks).
+         (cl-suffix (scgi-frame "CONTENT_LENGTH|0|CONTENT_LENGTHS|0|SCGI|1|"))
+         (scgi-suffix (scgi-frame "CONTENT_LENGTH|0|SCGIX|1|SCGI|1|"))
+         (xxxx-hdr (scgi-frame "CONTENT_LENGTH|0|XXXX|0|SCGI|1|"))
+         ;; Boundary CONTENT_LENGTH values (single-frame mode).
+         (cl-max-m5 (scgi-frame "CONTENT_LENGTH|1152921504606846970|SCGI|1|"))
+         (cl-max-ok (scgi-frame "CONTENT_LENGTH|1152921504606846975|SCGI|1|"))
+         (cl-ovf-0 (scgi-frame "CONTENT_LENGTH|1152921504606846976|SCGI|1|"))
+         (cl-ovf-big (scgi-frame "CONTENT_LENGTH|2305843009213693953|SCGI|1|"))
+         ;; Many headers (128 unique headers ok; duplicate #0 at #127 fails -13!).
+         (many-ok-raw (build-many-hdrs-loop 0 128 nil "CONTENT_LENGTH|0|"))
+         (many-dup-raw (build-many-hdrs-loop 0 128 t "CONTENT_LENGTH|0|"))
+         (many-ok (scgi-frame many-ok-raw))
+         (many-dup (scgi-frame many-dup-raw))
+         ((work130 !i64-vec) (ns/netstring-scgi-meta-new 130))
+         ((work130 !i64-vec) (ns/netstring-validate-scgi-into many-ok 0 (u8-vec-len many-ok) 10000 10000 130 4 work130))
+         (w130-ok-rc (ns/netstring-meta-rc work130))
+         (w130-ok-hdrs (ns/netstring-meta-scgi-headers work130))
+         (w130-ok-cons (ns/netstring-meta-consumed work130))
+         ((work130 !i64-vec) (ns/netstring-validate-scgi-into many-dup 0 (u8-vec-len many-dup) 10000 10000 130 4 work130))
+         ((m-min !i64-vec) (ns/netstring-validate-into min-hdrs 0 (u8-vec-len min-hdrs) 1000 1000 4 (ns/netstring-meta-new)))
+         ((m-typ !i64-vec) (ns/netstring-validate-into typ-hdrs 0 (u8-vec-len typ-hdrs) 1000 1000 4 (ns/netstring-meta-new)))
+         ((m-body !i64-vec) (ns/netstring-validate-into body-req 0 (u8-vec-len body-req) 1000 1000 5 (ns/netstring-meta-new)))
+         ((m-two0 !i64-vec) (ns/netstring-validate-stream-into two-scgi-0 0 (u8-vec-len two-scgi-0) 1000 1000 5 4 (ns/netstring-meta-new)))
+         ((m-two0-p3 !i64-vec) (ns/netstring-validate-stream-into two-scgi-p3 3 (u8-vec-len two-scgi-p3) 1000 1000 5 4 (ns/netstring-meta-new)))
+         ((m-two0-stop1 !i64-vec) (ns/netstring-validate-stream-into two-scgi-0 0 (u8-vec-len two-scgi-0) 1000 1000 1 5 (ns/netstring-meta-new)))
+         ((m-twob !i64-vec) (ns/netstring-validate-stream-into two-scgi-body 0 (u8-vec-len two-scgi-body) 1000 1000 5 4 (ns/netstring-meta-new))))
+    (progn
+      (check-meta10 "scgi-minimal" m-min 1 3 27 28 24 24 2 4 0 -1)
+      (check-meta10 "scgi-typical" m-typ 1 3 62 63 59 59 4 4 0 -1)
+      (check-meta10 "scgi-with-body" m-body 1 3 62 63 59 59 4 5 0 -1)
+      ;; M2: Multi-frame SCGI skips exact CONTENT_LENGTH body bytes!
+      (check-meta10 "scgi-two-cl0" m-two0 2 3 27 56 24 48 4 4 0 -1)
+      (check-meta10 "scgi-two-cl0-p3" m-two0-p3 2 6 30 56 24 48 4 4 0 -1)
+      (check-meta10 "scgi-two-stop1" m-two0-stop1 1 3 27 28 24 24 2 5 0 -1)
+      ;; Frame 1 (28 B, CL=0) + Frame 2 (63 B, CL=27) + Body 2 (27 B) = 118 B consumed!
+      (check-meta10 "scgi-two-with-body" m-twob 2 3 27 118 59 83 6 4 0 -1)
+      ;; Stream with bogus netstring in body is skipped cleanly; truncated body fails -14!
+      (check-meta10 "scgi-skip-bogus-body" (ns/netstring-validate-stream-into cl11-stream 0 (u8-vec-len cl11-stream) 1000 1000 5 4 (ns/netstring-meta-new)) 2 3 28 68 25 49 4 4 0 -1)
+      (check-meta-err "scgi-trunc-body-incomp" (ns/netstring-validate-stream-into cl11-trunc 0 (u8-vec-len cl11-trunc) 1000 1000 5 4 (ns/netstring-meta-new)) -14 (u8-vec-len cl11-trunc))
+      (check-meta10 "scgi-skip-scgi-body" (ns/netstring-validate-stream-into cl24-stream 0 (u8-vec-len cl24-stream) 1000 1000 5 4 (ns/netstring-meta-new)) 2 3 28 81 25 49 4 4 0 -1)
+      (check-meta-err "scgi-stream-missing-body" (ns/netstring-validate-stream-into typ-hdrs 0 (u8-vec-len typ-hdrs) 1000 1000 5 4 (ns/netstring-meta-new)) -14 (u8-vec-len typ-hdrs))
+      (check-meta-err "scgi-stream-stop1-trunc-body" (ns/netstring-validate-stream-into typ-hdrs 0 (u8-vec-len typ-hdrs) 1000 1000 1 5 (ns/netstring-meta-new)) -14 (u8-vec-len typ-hdrs))
+      ;; CL=2^60-1 in stream mode fails -14 (truncated body) without overflow!
+      (check-meta-err "scgi-stream-cl-max-trunc" (ns/netstring-validate-stream-into cl-max-ok 0 (u8-vec-len cl-max-ok) 1000 1000 5 4 (ns/netstring-meta-new)) -14 (u8-vec-len cl-max-ok))
+      ;; Near-reserved valid names (3 headers each).
+      (check-meta10 "scgi-cl-suffix" (ns/netstring-validate-into cl-suffix 0 (u8-vec-len cl-suffix) 1000 1000 4 (ns/netstring-meta-new)) 1 3 45 46 42 42 3 4 0 -1)
+      (check-meta10 "scgi-scgi-suffix" (ns/netstring-validate-into scgi-suffix 0 (u8-vec-len scgi-suffix) 1000 1000 4 (ns/netstring-meta-new)) 1 3 35 36 32 32 3 4 0 -1)
+      (check-meta10 "scgi-xxxx" (ns/netstring-validate-into xxxx-hdr 0 (u8-vec-len xxxx-hdr) 1000 1000 4 (ns/netstring-meta-new)) 1 3 34 35 31 31 3 4 0 -1)
+      ;; CONTENT_LENGTH exact boundaries.
+      (check-meta10 "scgi-cl-max-m5" (ns/netstring-validate-into cl-max-m5 0 (u8-vec-len cl-max-m5) 1000 1000 4 (ns/netstring-meta-new)) 1 3 45 46 42 42 2 4 0 -1)
+      (check-meta10 "scgi-cl-max-ok" (ns/netstring-validate-into cl-max-ok 0 (u8-vec-len cl-max-ok) 1000 1000 4 (ns/netstring-meta-new)) 1 3 45 46 42 42 2 4 0 -1)
+      (check-meta-err "scgi-cl-2pow60" (ns/netstring-validate-into cl-ovf-0 0 (u8-vec-len cl-ovf-0) 1000 1000 4 (ns/netstring-meta-new)) -13 36)
+      (check-meta-err "scgi-cl-ovf-big" (ns/netstring-validate-into cl-ovf-big 0 (u8-vec-len cl-ovf-big) 1000 1000 4 (ns/netstring-meta-new)) -13 36)
+      ;; ALL 14 bytes of CONTENT_LENGTH mutated +1 and -1 -> -13 at payload start (3).
+      (check-scgi-byte-loop "scgi-cl-name" (scgi-raw "CONTENT_LENGTH|0|SCGI|1|") 0 14 3)
+      ;; ALL 4 bytes of SCGI mutated +1 and -1 -> -13 at payload end (27).
+      (check-scgi-byte-loop "scgi-scgi-name" (scgi-raw "CONTENT_LENGTH|0|SCGI|1|") 17 21 27)
+      ;; Structural SCGI error cases & exact offsets.
+      (check-scgi-err "scgi-empty" "" 0 0)
+      (check-scgi-err "scgi-empty-p5" "" 5 0)
+      (check-scgi-err "scgi-no-cl" "SCGI|1|" 0 0)
+      (check-scgi-err "scgi-no-cl-p4" "SCGI|1|" 4 0)
+      (check-scgi-err "scgi-nonfirst-cl" "FOO|bar|CONTENT_LENGTH|0|SCGI|1|" 0 0)
+      (check-scgi-err "scgi-cl-empty" "CONTENT_LENGTH||SCGI|1|" 0 15)
+      (check-scgi-err "scgi-cl-slash" "CONTENT_LENGTH|/|SCGI|1|" 0 15)
+      (check-scgi-err "scgi-cl-colon" "CONTENT_LENGTH|:|SCGI|1|" 0 15)
+      (check-scgi-err "scgi-cl-plus5" "CONTENT_LENGTH|+5|SCGI|1|" 0 15)
+      (check-scgi-err "scgi-cl-lead0-1" "CONTENT_LENGTH|01|SCGI|1|" 0 16)
+      (check-scgi-err "scgi-cl-lead0-0" "CONTENT_LENGTH|00|SCGI|1|" 0 16)
+      (check-scgi-err "scgi-cl-nondigit" "CONTENT_LENGTH|1a|SCGI|1|" 0 16)
+      (check-scgi-err "scgi-cl-overflow" "CONTENT_LENGTH|99999999999999999999|SCGI|1|" 0 33)
+      (check-scgi-err "scgi-dup-cl" "CONTENT_LENGTH|0|CONTENT_LENGTH|0|SCGI|1|" 0 17)
+      (check-scgi-err "scgi-empty-name" "CONTENT_LENGTH|0||val|SCGI|1|" 0 17)
+      (check-scgi-err "scgi-missing" "CONTENT_LENGTH|0|FOO|bar|" 0 25)
+      (check-scgi-err "scgi-val-0" "CONTENT_LENGTH|0|SCGI|0|" 0 22)
+      (check-scgi-err "scgi-val-empty" "CONTENT_LENGTH|0|SCGI||" 0 22)
+      (check-scgi-err "scgi-val-S" "CONTENT_LENGTH|0|SCGI|S|" 0 22)
+      (check-scgi-err "scgi-val-12" "CONTENT_LENGTH|0|SCGI|12|" 0 22)
+      (check-scgi-err "scgi-dup" "CONTENT_LENGTH|0|SCGI|1|SCGI|1|" 0 24)
+      (check-scgi-err "scgi-dup-then-badval" "CONTENT_LENGTH|0|SCGI|1|SCGI|0|" 0 29)
+      (check-scgi-err "scgi-no-trail-nul" "CONTENT_LENGTH|0|SCGI|1" 0 23)
+      (check-scgi-err "scgi-unterm-name" "CONTENT_LENGTH" 0 14)
+      (check-scgi-err "scgi-odd-pair" "CONTENT_LENGTH|0|FOO|" 0 21)
+      ;; H1: General duplicate header name rejection (both -into and -scgi-into!).
+      (check-scgi-err "scgi-dup-generic-req" "CONTENT_LENGTH|0|REQUEST_METHOD|GET|REQUEST_METHOD|POST|SCGI|1|" 0 36)
+      (check-scgi-err "scgi-dup-generic-ab" "CONTENT_LENGTH|0|A|1|B|2|A|3|SCGI|1|" 0 25)
+      ;; Heapify start-index check (hdrs/2 vs hdrs/3): 12-header duplicate through -scgi-into and -into.
+      (let* ((hdup (scgi-frame "CONTENT_LENGTH|0|ZZZ|v|W|v|AB|v|AB|v|ABC|v|B|v|X|v|AA|v|A|v|ZZZ|v|SCGI|1|"))
+             ((hm !i64-vec) (ns/netstring-validate-scgi-into hdup 0 (u8-vec-len hdup) 1000 1000 16 4 (ns/netstring-scgi-meta-new 16)))
+             ((ha !i64-vec) (ns/netstring-validate-into hdup 0 (u8-vec-len hdup) 1000 1000 4 (ns/netstring-meta-new))))
+        (progn
+          (check-meta-err "scgi-heapify-dup" hm -13 35)
+          (check-meta-err "scgi-heapify-dup-into" ha -13 35)))
+      (check-eq "scgi-many-130-ok-rc" w130-ok-rc 0)
+      (check-eq "scgi-many-130-ok-hdrs" w130-ok-hdrs 130)
+      (check-eq "scgi-many-130-ok-cons" w130-ok-cons (u8-vec-len many-ok))
+      (check-meta-err "scgi-many-130-dup" work130 -13 (fx+ 4 (fx+ 17 (fx* 127 7))))
+      ;; Same 130-header duplicate check via standard netstring-validate-into!
+      (check-meta-err "scgi-many-130-dup-into" (ns/netstring-validate-into many-dup 0 (u8-vec-len many-dup) 10000 10000 4 (ns/netstring-meta-new)) -13 (fx+ 4 (fx+ 17 (fx* 127 7))))
+      ;; max-headers enforcement in zero-GC -scgi-into API.
+      (check-meta-err "scgi-max-hdrs-exceeded" (ns/netstring-validate-scgi-into typ-hdrs 0 (u8-vec-len typ-hdrs) 1000 1000 3 4 (ns/netstring-scgi-meta-new 3)) -13 48)
+      (check-true "scgi-short-work-cleared" (all-i64? (ns/netstring-validate-scgi-into min-hdrs 0 28 100 100 4 4 (i64-vec-make 17 55)) 0 17 -1))
+      ;; Left-to-right precedence: bad SCGI payload beats trailing bytes (-13 before -12).
+      (let* ((bad-scgi-trail (concat-u8 (scgi-frame "SCGI|1|") (str->u8 "junk")))
+             ((m !i64-vec) (ns/netstring-validate-into bad-scgi-trail 0 (u8-vec-len bad-scgi-trail) 1000 1000 4 (ns/netstring-meta-new))))
+        (check-meta-err "scgi-before-trailing" m -13 2))
+      (let (((m !i64-vec) (ns/netstring-validate-into scgi-trail 0 (u8-vec-len scgi-trail) 1000 1000 4 (ns/netstring-meta-new))))
+        (check-meta-err "scgi-reject-trailing" m -12 28))
+      ;; Mid-stream SCGI failure resets meta[6] and all slots 0..7.
+      (let* ((bad2 (concat-u8 min-hdrs (scgi-frame "CONTENT_LENGTH|0|")))
+             ((m !i64-vec) (ns/netstring-validate-stream-into bad2 0 (u8-vec-len bad2) 1000 1000 5 4 (ns/netstring-meta-new))))
+        (check-meta-err "scgi-mid-fail-reset" m -13 48))
+      0)))
+
+;; ============================================================================
+;; 5. Hostile Inputs, Error Codes (-1..-14) & Exact Offsets
+;; ============================================================================
+(def- test-errors-and-bounds () -> i64
+  (let* ((v (str->u8 "1:a,"))
+         (ovf30 (concat-u8 (str->u8 "1") (concat-u8 (repeat-byte-str 30 48) (str->u8 ":")))))
+    (progn
+      ;; Bad bounds, negative budgets, unknown flag bits -> -1 at -1.
+      (check-meta-err "bad-start-neg" (ns/netstring-validate-into v -1 4 10 10 0 (ns/netstring-meta-new)) -1 -1)
+      (check-meta-err "bad-end-gt-len" (ns/netstring-validate-into v 0 5 10 10 0 (ns/netstring-meta-new)) -1 -1)
+      (check-meta-err "bad-start-gt-end" (ns/netstring-validate-into v 3 2 10 10 0 (ns/netstring-meta-new)) -1 -1)
+      (check-meta-err "bad-max-len-neg" (ns/netstring-validate-into v 0 4 -1 10 0 (ns/netstring-meta-new)) -1 -1)
+      (check-meta-err "bad-max-p-neg" (ns/netstring-validate-into v 0 4 10 -1 0 (ns/netstring-meta-new)) -1 -1)
+      (check-meta-err "bad-max-frames-neg" (ns/netstring-validate-stream-into v 0 4 10 10 -1 0 (ns/netstring-meta-new)) -1 -1)
+      (check-meta-err "bad-flags-neg" (ns/netstring-validate-into v 0 4 10 10 -1 (ns/netstring-meta-new)) -1 -1)
+      (check-meta-err "bad-flags-8" (ns/netstring-validate-into v 0 4 10 10 8 (ns/netstring-meta-new)) -1 -1)
+      (check-meta-err "bad-flags-255" (ns/netstring-validate-stream-into v 0 4 10 10 5 255 (ns/netstring-meta-new)) -1 -1)
+      ;; -2 max-len checked BEFORE syntax scanning.
+      (check-err-at "max-len-valid" "12:hello world!," 0 15 100 0 -2 15)
+      (check-err-at "max-len-valid-p6" "12:hello world!," 6 15 100 0 -2 21)
+      (check-err-at "max-len-beats-lead0" "00:," 0 2 100 0 -2 2)
+      (check-err-at "max-len-stream" "1:a," 0 3 100 0 -2 3)
+      ;; -3 empty input without FLAG_ALLOW_EMPTY_STREAM.
+      (check-err-at "empty-single" "" 0 10 10 0 -3 0)
+      (check-err-at "empty-single-p9" "" 9 10 10 0 -3 9)
+      ;; -4 empty length prefix.
+      (check-err-at "empty-len" ":," 0 10 10 0 -4 0)
+      (check-err-at "empty-len-p7" ":," 7 10 10 0 -4 7)
+      ;; -5 leading zeros.
+      (check-err-at "lead0-00" "00:," 0 10 10 0 -5 0)
+      (check-err-at "lead0-00-short" "00" 0 10 10 0 -5 0)
+      (check-err-at "lead0-01" "01:a," 0 10 10 0 -5 0)
+      (check-err-at "lead0-0123" "0123:," 5 10 10 0 -5 5)
+      ;; -6 non-digit / sign.
+      (check-err-at "plus-sign" "+1:a," 0 10 10 0 -6 0)
+      (check-err-at "plus-only" "+" 0 10 10 0 -6 0)
+      (check-err-at "minus-sign" "-1:a," 0 10 10 0 -6 0)
+      (check-err-at "alpha-mid" "1a:b," 0 10 10 0 -6 1)
+      (check-err-at "alpha-after-single-digit" "9x" 0 10 10 0 -6 1)
+      (check-err-at "alpha-after0-short" "0x" 0 10 10 0 -6 1)
+      (check-err-at "alpha-after0" "0a:," 4 10 10 0 -6 5)
+      (check-err-at "alpha-start" "abc" 2 10 10 0 -6 2)
+      ;; -7 length prefix i64 overflow.
+      (check-err-at "overflow-20-nines" "99999999999999999999:a," 0 100 100 0 -7 18)
+      (check-err-at "overflow-2pow60" "1152921504606846976:a," 5 100 100 0 -7 23)
+      (check-meta-err "overflow-1-30zeros" (ns/netstring-validate-into ovf30 0 (u8-vec-len ovf30) 100 100 0 (ns/netstring-meta-new)) -7 19)
+      ;; Max safe lengths do NOT overflow (-7)!
+      (check-err-at "max-safe-m5-incomp" "1152921504606846970" 0 100 100 0 -14 19)
+      (check-err-at "max-safe-incomp" "1152921504606846975" 0 100 100 0 -14 19)
+      (check-err-at "max-safe-no-ovf" "1152921504606846975:a," 0 100 100 0 -8 0)
+      ;; -8 max-payload-len exceeded (checked before -14 incomplete).
+      (check-err-at "max-p-plus-1" "5:hello," 0 100 4 0 -8 0)
+      (check-err-at "max-p-before-trunc" "100:a," 4 100 10 0 -8 4)
+      ;; -14 incomplete valid strict prefixes (M3).
+      (check-err-at "incomp-0" "0" 0 10 10 0 -14 1)
+      (check-meta-err "incomp-00-end1" (ns/netstring-validate-into (str->u8 "00") 0 1 10 10 0 (ns/netstring-meta-new)) -14 1)
+      (check-err-at "incomp-0:" "0:" 0 10 10 0 -14 2)
+      (check-err-at "incomp-5" "5" 0 10 10 0 -14 1)
+      (check-err-at "incomp-123" "123" 3 10 10 0 -14 6)
+      (check-err-at "incomp-5:" "5:" 0 10 10 0 -14 2)
+      (check-err-at "incomp-5:abc" "5:abc" 0 10 10 0 -14 5)
+      (check-err-at "incomp-5:abcde" "5:abcde" 0 10 10 0 -14 7)
+      (check-err-at "incomp-3:ab," "3:ab," 0 100 100 0 -14 5)
+      (check-err-at "incomp-3:abc" "3:abc" 6 100 100 0 -14 11)
+      (check-err-at "incomp-1:," "1:," 0 100 100 0 -14 3)
+      (check-err-at "incomp-9:ab" "9:ab" 0 100 100 0 -14 4)
+      ;; -10 wrong trailing terminator.
+      (check-err-at "bad-term-semi" "3:abc;" 0 100 100 0 -10 5)
+      (let ((ctrl1 (u8-vec-set (str->u8 "2:abX") 4 1)))
+        (check-meta-err "bad-term-ctrl1" (ns/netstring-validate-into ctrl1 0 5 100 100 0 (ns/netstring-meta-new)) -10 4))
+      (check-err-at "bad-term-12-X" "12:abcdefghijklX" 0 100 100 0 -10 15)
+      (check-err-at "bad-term-shifted" "3:ab,x" 3 100 100 0 -10 8)
+      ;; -12 unexpected trailing bytes (and allowed with FLAG_ALLOW_TRAILING_BYTES).
+      (check-err-at "trailing-reject" "1:a,extra" 0 100 100 0 -12 4)
+      (check-err-at "trailing-reject-p5" "1:a,extra" 5 100 100 0 -12 9)
+      (let* ((vt (prefixed "1:a,extra" 5))
+             ((mt !i64-vec) (ns/netstring-validate-into vt 5 (u8-vec-len vt) 100 100 1 (ns/netstring-meta-new))))
+        (check-meta10 "trailing-allow-p5" mt 1 7 8 4 1 1 0 1 0 -1))
+      ;; Verify stream max-len & bad-args parity.
+      (check-meta-err "stream-max-len-p4" (ns/netstring-validate-stream-into (prefixed "1:a," 4) 4 8 3 10 5 0 (ns/netstring-meta-new)) -2 7)
+      (check-meta-err "stream-bad-bounds" (ns/netstring-validate-stream-into v 2 1 10 10 5 0 (ns/netstring-meta-new)) -1 -1)
+      0)))
+
+;; ============================================================================
+;; 6. Reusable 10-Slot Meta Full Reset Across Alternating Outcomes
+;; ============================================================================
+(def- test-meta-reuse () -> i64
+  (let* ((good (str->u8 "2:hi,0:,"))
+         (scgi (scgi-frame "CONTENT_LENGTH|0|SCGI|1|"))
+         (bad (str->u8 "3:ab,"))
+         (empty (str->u8 ""))
+         ((m !i64-vec) (ns/netstring-meta-new))
+         ((m !i64-vec) (ns/netstring-validate-stream-into good 0 8 100 100 5 0 m)))
+    (progn
+      (check-meta10 "reuse-1-good" m 2 2 4 8 2 2 0 0 0 -1)
+      (let* (((m !i64-vec) (ns/netstring-validate-into bad 0 5 100 100 0 m)))
+        (progn
+          (check-meta-err "reuse-2-bad-full-reset" m -14 5)
+          (let* (((m !i64-vec) (ns/netstring-validate-into scgi 0 (u8-vec-len scgi) 100 100 4 m)))
+            (progn
+              (check-meta10 "reuse-3-scgi" m 1 3 27 28 24 24 2 4 0 -1)
+              (let* (((m !i64-vec) (ns/netstring-validate-into scgi 0 (u8-vec-len scgi) 100 100 9 m)))
+                (progn
+                  (check-meta-err "reuse-4-bad-args-reset" m -1 -1)
+                  (let* (((m !i64-vec) (ns/netstring-validate-stream-into empty 0 0 10 10 1 2 m)))
+                    (check-meta10 "reuse-5-empty-ok" m 0 -1 -1 0 0 0 0 2 0 -1)))))))))))
+
+;; ============================================================================
+;; 7. Streaming Single-Frame Scanner (`netstring-next-frame-into`)
+;; ============================================================================
+(def- test-scanner () -> i64
+  (let* ((bin (make-bin-payload))
+         (stream (concat-u8 (str->u8 "0:,") (concat-u8 (wrap-netstring bin) (str->u8 "5:alien,"))))
+         ((out !i64-vec) (ns/netstring-scan-new))
+         ((out !i64-vec) (ns/netstring-next-frame-into stream 0 (u8-vec-len stream) 100 out)))
+    (progn
+      (check-scan4 "scan-f1" out 2 2 3 0)
+      (let* (((out !i64-vec) (ns/netstring-next-frame-into stream 3 (u8-vec-len stream) 100 out)))
+        (progn
+          (check-scan4 "scan-f2" out 5 13 14 0)
+          (check-true "scan-f2-bin-eq" (slice-eq? stream 5 bin 0 8))
+          (let* (((out !i64-vec) (ns/netstring-next-frame-into stream 14 (u8-vec-len stream) 100 out)))
+            (progn
+              (check-scan4 "scan-f3" out 16 21 22 0)
+              (let* (((out !i64-vec) (ns/netstring-next-frame-into stream 22 22 100 out)))
+                (progn
+                  (check-scan4 "scan-eof" out -1 -1 -1 -3)
+                  ;; Exact-fit max-payload=0 and 2-digit payload length.
+                  (check-scan4 "scan-0-maxp0" (ns/netstring-next-frame-into (str->u8 "0:,") 0 3 0 (ns/netstring-scan-new)) 2 2 3 0)
+                  (check-scan4 "scan-12" (ns/netstring-next-frame-into (str->u8 "12:abcdefghijkl,") 0 16 12 (ns/netstring-scan-new)) 3 15 16 0)
+                  ;; Long 5-slot scan buffer preserves slot 4!
+                  (let (((s5-ok !i64-vec) (ns/netstring-next-frame-into (str->u8 "0:,") 0 3 10 (i64-vec-make 5 99)))
+                        ((s5-err !i64-vec) (ns/netstring-next-frame-into (str->u8 "3:ab,") 0 5 10 (i64-vec-make 5 99))))
+                    (progn
+                      (check-scan4 "scan-5-ok" s5-ok 2 2 3 0)
+                      (check-eq "scan-5-ok-extra" (i64-vec-ref s5-ok 4) 99)
+                      (check-scan4 "scan-5-err" s5-err -1 -1 -1 -14)
+                      (check-eq "scan-5-err-extra" (i64-vec-ref s5-err 4) 99)))
+                  ;; Bad args, syntax errors, and M3 incomplete prefixes fail closed (all 4 slots checked!).
+                  (check-scan4 "scan-bad-bounds" (ns/netstring-next-frame-into stream -1 4 10 (ns/netstring-scan-new)) -1 -1 -1 -1)
+                  (check-scan4 "scan-neg-maxp" (ns/netstring-next-frame-into stream 0 4 -1 (ns/netstring-scan-new)) -1 -1 -1 -1)
+                  (check-scan4 "scan-empty-len" (ns/netstring-next-frame-into (str->u8 ":,") 0 2 10 (ns/netstring-scan-new)) -1 -1 -1 -4)
+                  (check-scan4 "scan-lead0" (ns/netstring-next-frame-into (str->u8 "01:a,") 0 5 10 (ns/netstring-scan-new)) -1 -1 -1 -5)
+                  (check-scan4 "scan-plus" (ns/netstring-next-frame-into (str->u8 "+") 0 1 10 (ns/netstring-scan-new)) -1 -1 -1 -6)
+                  (check-scan4 "scan-ovf" (ns/netstring-next-frame-into (str->u8 "1152921504606846976:") 0 20 100 (ns/netstring-scan-new)) -1 -1 -1 -7)
+                  (check-scan4 "scan-maxp" (ns/netstring-next-frame-into stream 14 22 4 (ns/netstring-scan-new)) -1 -1 -1 -8)
+                  (check-scan4 "scan-bad-term" (ns/netstring-next-frame-into (str->u8 "3:abc;") 0 6 10 (ns/netstring-scan-new)) -1 -1 -1 -10)
+                  ;; M3: distinct -14 incomplete for valid strict prefixes!
+                  (check-scan4 "scan-incomp-0" (ns/netstring-next-frame-into (str->u8 "0") 0 1 10 (ns/netstring-scan-new)) -1 -1 -1 -14)
+                  (check-scan4 "scan-incomp-5" (ns/netstring-next-frame-into (str->u8 "5") 0 1 10 (ns/netstring-scan-new)) -1 -1 -1 -14)
+                  (check-scan4 "scan-incomp-9:" (ns/netstring-next-frame-into (str->u8 "9:") 0 2 10 (ns/netstring-scan-new)) -1 -1 -1 -14)
+                  (check-scan4 "scan-incomp-925:" (ns/netstring-next-frame-into (str->u8 "925:") 0 4 1000 (ns/netstring-scan-new)) -1 -1 -1 -14)
+                  (check-scan4 "scan-incomp-9ab" (ns/netstring-next-frame-into (str->u8 "9:ab") 0 4 10 (ns/netstring-scan-new)) -1 -1 -1 -14)
+                  (check-scan4 "scan-incomp-3ab," (ns/netstring-next-frame-into (str->u8 "3:ab,") 0 5 10 (ns/netstring-scan-new)) -1 -1 -1 -14)
+                  (check-scan4 "scan-incomp-5abcde" (ns/netstring-next-frame-into (str->u8 "5:abcde") 0 7 10 (ns/netstring-scan-new)) -1 -1 -1 -14)
+                  0)))))))))
+
+;; ============================================================================
+;; 8. Canonical Encoder (`netstring-wire-size`, `netstring-emit-into`) & Messages
+;; ============================================================================
+(def- test-encoder-and-msgs () -> i64
+  (let* ((src (str->u8 "XXXhello world!YYY"))
+         (wsz (ns/netstring-wire-size 12))
+         (exact-dst (ns/netstring-emit-into (u8-vec-make wsz 170) 0 src 3 12))
+         (padded-dst (ns/netstring-emit-into (u8-vec-make (fx+ wsz 10) 170) 5 src 3 12))
+         (short-dst (ns/netstring-emit-into (u8-vec-make (fx- wsz 1) 170) 0 src 3 12))
+         (zero-at-end (ns/netstring-emit-into (u8-vec-make 5 170) 2 src (u8-vec-len src) 0))
+         (zero-oob-sp (ns/netstring-emit-into (u8-vec-make 3 170) 0 (str->u8 "a") 2 0))
+         (sp10-wp0 (ns/netstring-emit-into (u8-vec-make 4 170) 0 (str->u8 "0123456789Z12345678") 10 1))
+         (bad-wp (ns/netstring-emit-into (u8-vec-make 16 170) -1 src 3 12))
+         (bad-sp (ns/netstring-emit-into (u8-vec-make 16 170) 0 src -1 0))
+         (bad-plen-neg (ns/netstring-emit-into (u8-vec-make 16 170) 0 src 0 -1))
+         (bad-plen-big (ns/netstring-emit-into (u8-vec-make 16 170) 0 src 0 1152921504606846955))
+         (bad-src-span (ns/netstring-emit-into (u8-vec-make 32 170) 0 src 10 12))
+         (bin (make-bin-payload))
+         (bin-wire (wrap-netstring bin)))
+    (progn
+      ;; Exact wire-size checks including 2^60 - 22 boundary and overflow.
+      (check-eq "wsz-0" (ns/netstring-wire-size 0) 3)
+      (check-eq "wsz-9" (ns/netstring-wire-size 9) 12)
+      (check-eq "wsz-10" (ns/netstring-wire-size 10) 14)
+      (check-eq "wsz-99" (ns/netstring-wire-size 99) 103)
+      (check-eq "wsz-100" (ns/netstring-wire-size 100) 105)
+      (check-eq "wsz-1000" (ns/netstring-wire-size 1000) 1006)
+      (check-eq "wsz-max-ok" (ns/netstring-wire-size 1152921504606846954) 1152921504606846975)
+      (check-eq "wsz-max+1" (ns/netstring-wire-size 1152921504606846955) -1)
+      (check-eq "wsz-neg" (ns/netstring-wire-size -1) -1)
+      (check-eq "wsz-2pow60-1" (ns/netstring-wire-size 1152921504606846975) -1)
+      ;; Exact-fit emit matches DJB spec vector byte-for-byte.
+      (check-eq "wsz-12" wsz 16)
+      (check-true "emit-exact-eq" (slice-eq? exact-dst 0 (str->u8 "12:hello world!,") 0 16))
+      ;; Nonzero sp & wp preserve leading and trailing 0xAA canaries.
+      (check-true "emit-lead-canary" (all-byte? padded-dst 0 5 170))
+      (check-true "emit-mid-eq" (slice-eq? padded-dst 5 (str->u8 "12:hello world!,") 0 16))
+      (check-true "emit-trail-canary" (all-byte? padded-dst 21 26 170))
+      ;; wp=0, sp=10, plen=1, outlen=4 (Part A witness).
+      (check-true "emit-sp10-wp0" (slice-eq? sp10-wp0 0 (str->u8 "1:Z,") 0 4))
+      ;; Exact-fit empty payload at wp=2 in 5-byte destination (Part B witness).
+      (check-true "emit-zero-lead" (all-byte? zero-at-end 0 2 170))
+      (check-true "emit-zero-mid" (slice-eq? zero-at-end 2 (str->u8 "0:,") 0 3))
+      ;; Empty span at sp=2 on 1-byte source leaves dst untouched (Part B witness).
+      (check-true "emit-zero-oob-sp" (all-byte? zero-oob-sp 0 3 170))
+      ;; Short destination and all error paths leave dst untouched!
+      (check-true "emit-short-untouched" (all-byte? short-dst 0 15 170))
+      (check-true "emit-bad-wp-untouched" (all-byte? bad-wp 0 16 170))
+      (check-true "emit-bad-sp-untouched" (all-byte? bad-sp 0 16 170))
+      (check-true "emit-bad-plen-neg-untouched" (all-byte? bad-plen-neg 0 16 170))
+      (check-true "emit-bad-plen-big-untouched" (all-byte? bad-plen-big 0 16 170))
+      (check-true "emit-bad-src-span-untouched" (all-byte? bad-src-span 0 32 170))
+      ;; Round-trip emit -> validate -> scan on binary payload.
+      (check-eq "rt-bin-valid" (ns/netstring-validate bin-wire 0 (u8-vec-len bin-wire) 100 100 0) 0)
+      (let (((sc !i64-vec) (ns/netstring-next-frame-into bin-wire 0 (u8-vec-len bin-wire) 100 (ns/netstring-scan-new))))
+        (progn
+          (check-eq "rt-bin-rc" (i64-vec-ref sc 3) 0)
+          (check-true "rt-bin-bytes" (slice-eq? bin-wire (i64-vec-ref sc 0) bin 0 8))))
+      ;; Exact text for EVERY error code 0..-14 plus unknown (-15, -99).
+      (check-str "err-0" (ns/netstring-err-msg 0) "ok")
+      (check-str "err-1" (ns/netstring-err-msg -1) "bad arguments, bounds, budgets, flags, or short output buffer")
+      (check-str "err-2" (ns/netstring-err-msg -2) "max-len budget exceeded")
+      (check-str "err-3" (ns/netstring-err-msg -3) "empty input")
+      (check-str "err-4" (ns/netstring-err-msg -4) "empty length prefix")
+      (check-str "err-5" (ns/netstring-err-msg -5) "leading zero in length prefix")
+      (check-str "err-6" (ns/netstring-err-msg -6) "invalid byte in length prefix")
+      (check-str "err-7" (ns/netstring-err-msg -7) "length prefix integer overflow")
+      (check-str "err-8" (ns/netstring-err-msg -8) "max-payload-len budget exceeded")
+      (check-str "err-9" (ns/netstring-err-msg -9) "truncated frame (reserved; see -14 incomplete)")
+      (check-str "err-10" (ns/netstring-err-msg -10) "missing or invalid trailing comma terminator")
+      (check-str "err-11" (ns/netstring-err-msg -11) "max-frames budget exceeded")
+      (check-str "err-12" (ns/netstring-err-msg -12) "unexpected trailing bytes")
+      (check-str "err-13" (ns/netstring-err-msg -13) "invalid SCGI header block")
+      (check-str "err-14" (ns/netstring-err-msg -14) "incomplete frame (need more bytes)")
+      (check-str "err-15" (ns/netstring-err-msg -15) "unknown netstring_checked error")
+      (check-str "err-unknown" (ns/netstring-err-msg -99) "unknown netstring_checked error")
+      0)))
+
+;; ============================================================================
+;; 9. Zero-Alloc Reuse Probe (`gc-probe`) for ALL `-into`/scanner/emitter APIs
+;; ============================================================================
+(def- spin-loop ((src &u8-vec) (scgi &u8-vec) (out !u8-vec)
+                 (m !i64-vec) (sm !i64-vec) (sc !i64-vec) (n i64)) -> i64
+  (if (fx<= n 0)
+    (ns/netstring-meta-frames sm)
+    (let* (((out !u8-vec) (ns/netstring-emit-into out 0 src 0 12))
+           ((m !i64-vec) (ns/netstring-validate-into out 0 16 100 100 0 m))
+           (rc1 (ns/netstring-meta-rc m))
+           ((m !i64-vec) (ns/netstring-validate-stream-into out 0 16 100 100 4 0 m))
+           (rc2 (ns/netstring-meta-rc m))
+           ((sc !i64-vec) (ns/netstring-next-frame-into out 0 16 100 sc))
+           (rc3 (i64-vec-ref sc 3))
+           ((sm !i64-vec) (ns/netstring-validate-scgi-into scgi 0 56 200 200 8 5 sm))
+           (rc4 (ns/netstring-meta-rc sm))
+           ((sm !i64-vec) (ns/netstring-validate-scgi-stream-into scgi 0 (u8-vec-len scgi) 200 200 4 8 4 sm))
+           (rc5 (ns/netstring-meta-rc sm)))
+      (if (and (fx= rc1 0) (fx= rc2 0) (fx= rc3 0) (fx= rc4 0) (fx= rc5 0))
+        (spin-loop src scgi out m sm sc (fx- n 1))
+        -1))))
+
+;; Run `n` steady-state emit + validate + stream + scan + SCGI rounds with zero allocation.
+(def gc-probe ((n i64)) -> i64
+  (let ((src (str->u8 "hello world!"))
+        (scgi (concat-u8
+                (scgi-frame "CONTENT_LENGTH|5|SCGI|1|REQUEST_METHOD|GET|HOST|x|")
+                (str->u8 "hello"))))
+    (spin-loop src scgi (u8-vec-make 16 0)
+               (ns/netstring-meta-new)
+               (ns/netstring-scgi-meta-new 8)
+               (ns/netstring-scan-new)
+               n)))
+
+;; Entry point returning exact pass marker.
+(def main () -> str
+  (progn
+    (test-ctors-flags-accessors)
+    (test-spec-vectors)
+    (test-streams)
+    (test-scgi)
+    (test-errors-and-bounds)
+    (test-meta-reuse)
+    (test-scanner)
+    (test-encoder-and-msgs)
+    (check-eq "gc-probe-10k" (gc-probe 10000) 1)
+    "NETSTRING_CHECKED_OK ALL_TESTS_PASSED"))
