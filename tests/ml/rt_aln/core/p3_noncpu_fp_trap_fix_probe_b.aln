@@ -1,9 +1,13 @@
 ;;; tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_probe_b.aln -- probe B for the non-cpu trap fix (not auto-run)
 ;;;
 ;;; The main suite (p3_noncpu_fp_trap_fix_test.aln) covers cpu.vision_audio and
-;;; submods_vk_metal. This probe covers the remaining pure direct sites in one binary,
+;;; submods_vk_metal, plus the source scan over all nine fixed files. This probe covers
+;;; the remaining pure direct sites in one binary,
 ;;; because importing the cpu vision module together with cuda_core_vision_plan fails
-;;; the capability check on escaping closures. The main suite compiles this file at
+;;; the capability check on escaping closures. Besides the pure direct sites it also
+;;; covers the Hopper PTX emitters (hopper/h100_b2_embed and h100_b2_embed_fa_f64),
+;;; the RecSys math leaves (rt_recsys_math_leaves log, exp and sigmoid via the C-ABI
+;;; entries) and the vision fin? finite test. The main suite compiles this file at
 ;;; -O2, -O1 and -O1 --gc-size 65536 and runs each binary, asserting exit 0. This file
 ;;; intentionally does not match the runner suite pattern (no _test or test_ prefix),
 ;;; so run_ml_tests does not discover it directly.
@@ -12,6 +16,9 @@
 ;;; suite only (compiled, not alien-run).
 
 (import cuda_core_vision_plan :as vp)
+(import h100_b2_embed :as be)
+(import h100_b2_embed_fa_f64 :as faf)
+(import ptx_emit_cabi :as cg)
 (import cuda_recsys_ext :as rx)
 (import cuda_recsys_ext_ctx :as rc)
 (import dist_io_wire_fmt :as wf)
@@ -23,8 +30,25 @@
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-fe-clear "feclearexcept" ((e i32)) -> i32)
 (extern-c c-fe-test "fetestexcept" ((e i32)) -> i32)
-(extern-c c-fe-enable "feenableexcept" ((e i32)) -> i32)
-(extern-c c-fe-disable "fedisableexcept" ((e i32)) -> i32)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+
+;; feenableexcept and fedisableexcept are resolved at runtime via dlsym(RTLD_DEFAULT, ...)
+;; (0 on glibc and musl) instead of linked directly, so macOS and musl link cleanly.
+;; Both helpers return -1 when the symbol is missing, and callers skip gracefully.
+(def- fe-enable! ((e i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 "feenableexcept")))
+    (if (fx= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f e))))
+
+;; Resolves fedisableexcept via dlsym(RTLD_DEFAULT, ...), or -1 when missing (see fe-enable!).
+(def- fe-disable! ((e i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 "fedisableexcept")))
+    (if (fx= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f e))))
+
+;; C-ABI entries of rt_recsys_math_leaves (built to a .o by the main suite and linked in,
+;; since the freestanding leaves file has no (module ...) header to import).
+(extern-c c-rl-log "rs_as_f64_log" ((xb u64)) -> u64)
+(extern-c c-rl-exp-nonpos "rs_as_f64_exp_nonpos" ((xb u64)) -> u64)
+(extern-c c-rl-sigmoid "rs_as_sigmoid" ((xb u64)) -> u64)
 
 ;; FP exception masks for one host. trap = INVALID | DIVBYZERO | OVERFLOW (the three under
 ;; test); allex = FE_ALL_EXCEPT (clear mask); inv/div/ovf = the single bits for the controls.
@@ -208,19 +232,25 @@
               (fx+ (chk "rc: wire -inf is -inf" (f64= ninf (bits->f64 18442240474082181120)))
                    (chk "rc: wire NaN is NaN" (nan? nan)))))))))
 
-;; cuda_recsys_ext_ctx nearest-f64: a huge hex exponent must overflow to nil with no
-;; DIVBYZERO (the fixed site) or OVERFLOW. The parse itself does +Inf - +Inf for its
-;; finite check, which legitimately sets FE_INVALID, so only those two are required clean.
+;; cuda_recsys_ext_ctx nearest-f64: a huge exponent must overflow to nil with no
+;; INVALID, DIVBYZERO or OVERFLOW. The finite check is bits based (masked exponent
+;; compare), so head raises none of those flags on either the hex or decimal path,
+;; through either parse-f64 or parse-wire-f64. Only the rejected (nil) result plus
+;; clean flags are required.
 (def- rc-hex-overflow! ((m Masks)) -> i64 (!io !ffi)
-  (clear-flags! m)
-  (let* ((v (rc/parse-f64 "0x1p2000"))
-         (flags (c-fe-test (masks-trap m)))
-         (bad (cond
-                ((fx= (fxand flags (masks-div m)) 0) 0)
-                (t (progn (print (cat "FAIL rc: hex overflow sets DIVBYZERO ("
-                                     (flag-note m flags) ")"))
-                          1)))))
-    (fx+ bad (chk "rc: hex overflow is rejected" (null v)))))
+  (let* ((v1 (progn (clear-flags! m) (rc/parse-f64 "0x1p2000")))
+         (bad1 (expect-clean m "rc: hex overflow parse-f64 stays trap clean"))
+         (v2 (progn (clear-flags! m) (rc/parse-f64 "1e400")))
+         (bad2 (expect-clean m "rc: decimal overflow parse-f64 stays trap clean"))
+         (v3 (progn (clear-flags! m) (rc/parse-wire-f64 "0x1p2000")))
+         (bad3 (expect-clean m "rc: hex overflow wire stays trap clean"))
+         (v4 (progn (clear-flags! m) (rc/parse-wire-f64 "1e400")))
+         (bad4 (expect-clean m "rc: decimal overflow wire stays trap clean")))
+    (fx+ bad1 (fx+ bad2 (fx+ bad3 (fx+ bad4
+         (fx+ (chk "rc: hex overflow rejected" (null v1))
+              (fx+ (chk "rc: decimal overflow rejected" (null v2))
+                   (fx+ (chk "rc: wire hex overflow rejected" (null v3))
+                        (chk "rc: wire decimal overflow rejected" (null v4)))))))))))
 
 ;; cuda_recsys_ext_ctx finite control: ordinary tokens stay finite and trap clean.
 (def- rc-finite! ((m Masks)) -> i64 (!io !ffi)
@@ -249,6 +279,87 @@
                    (fx+ (chk "wf: f16 NaN is NaN" (nan? nan))
                         (chk "wf: f16 finite is 1" (f64= one 1.0))))))))
 
+;; Hopper emitters: full PTX module plus the FP64 exp and row fallback builders.
+;; The pinf, ninf and qnan literals they evaluate each call must stay trap clean.
+;; At -O2 a reverted divide folds to a constant, so the source scan is the backstop.
+(def- hopper! ((m Masks)) -> i64 (!io !ffi)
+  (clear-flags! m)
+  (let* ((ptx (be/h100-b2-embed-ptx))
+         (g1 (faf/f64-exp-neg "ex_dst" (cg/c-var 'f64 "ex_src")))
+         (g2 (faf/exact-row-f64-stmts 64 nil "qr0"))
+         (g3 (faf/exact-row-f64-stmts 128 nil "qr0"))
+         (bad (expect-clean m "hop: emitters stay trap clean")))
+    (fx+ bad (fx+ (chk "hop: PTX starts with version 8.5" (s/starts-with ptx ".version 8.5"))
+                  (fx+ (chk "hop: PTX holds validate kernel" (s/contains ptx "k_h100_embed_validate_cu"))
+                       (fx+ (chk "hop: PTX holds pool kernel" (s/contains ptx "k_h100_embed_pool_l2norm_bf16"))
+                            (fx+ (chk "hop: PTX holds rope kernel" (s/contains ptx "k_h100_qkv_rope_d64_bf16"))
+                                 (fx+ (chk "hop: PTX holds varlen kernel" (s/contains ptx "k_h100_embed_varlen_fa_bf16_d128_c0"))
+                                      (fx+ (chk "hop: PTX length" (fx> (len ptx) 1000))
+                                           (fx+ (chk "hop: exp GIR nonempty" (not (null g1)))
+                                                (fx+ (chk "hop: row D64 nonempty" (not (null g2)))
+                                                     (chk "hop: row D128 nonempty" (not (null g3))))))))))))))
+
+;; cuda_core_vision_plan fin?: finite values true, +Inf, -Inf and NaN false, trap clean.
+;; The old (f64- x x) test traps FE_INVALID on +Inf, -Inf and NaN at -O1.
+(def- vp-fin! ((m Masks)) -> i64 (!io !ffi)
+  (clear-flags! m)
+  (let* ((one (vp/fin? 1.0))
+         (zero (vp/fin? 0.0))
+         (pinf (vp/fin? (bits->f64 9218868437227405312)))
+         (ninf (vp/fin? (bits->f64 18442240474082181120)))
+         (nan (vp/fin? (bits->f64 9221120237041090560)))
+         (bad (expect-clean m "vp: fin? stays trap clean")))
+    (fx+ bad (fx+ (chk "vp: fin? one" one)
+                  (fx+ (chk "vp: fin? zero" zero)
+                       (fx+ (chk "vp: fin? pinf false" (not pinf))
+                            (fx+ (chk "vp: fin? ninf false" (not ninf))
+                                 (chk "vp: fin? nan false" (not nan)))))))))
+
+;; RecSys math leaves log: 0.0 gives -Inf, negative and NaN give NaN, +Inf gives +Inf,
+;; 1.0 stays 0.0, all trap clean via the rs-f64-log C-ABI entry.
+(def- rl-log-edge! ((m Masks)) -> i64 (!io !ffi)
+  (clear-flags! m)
+  (let* ((z (bits->f64 (c-rl-log (f64->bits 0.0))))
+         (bad-z (expect-clean m "rl: log zero stays trap clean"))
+         (neg (bits->f64 (c-rl-log (f64->bits -1.0))))
+         (bad-neg (expect-clean m "rl: log negative stays trap clean"))
+         (nanin (bits->f64 (c-rl-log (f64->bits (bits->f64 9221120237041090560)))))
+         (bad-nan (expect-clean m "rl: log NaN stays trap clean"))
+         (pinf (bits->f64 (c-rl-log (f64->bits (bits->f64 9218868437227405312)))))
+         (bad-pinf (expect-clean m "rl: log +Inf stays trap clean"))
+         (one (bits->f64 (c-rl-log (f64->bits 1.0))))
+         (bad-one (expect-clean m "rl: log finite stays trap clean")))
+    (fx+ bad-z (fx+ bad-neg (fx+ bad-nan (fx+ bad-pinf (fx+ bad-one
+         (fx+ (chk "rl: log zero is -inf" (f64= z (bits->f64 18442240474082181120)))
+              (fx+ (chk "rl: log negative is NaN" (nan? neg))
+                   (fx+ (chk "rl: log NaN is NaN" (nan? nanin))
+                        (fx+ (chk "rl: log +Inf is +Inf" (f64= pinf (bits->f64 9218868437227405312)))
+                             (chk "rl: log finite is 0" (f64= one 0.0)))))))))))))
+
+
+;; RecSys math leaves exp and sigmoid: finite exp, sigmoid zero, sigmoid at +Inf
+;; and -Inf (which call exp-f64 on -Inf and +Inf), and sigmoid at NaN (which calls
+;; exp-f64 on NaN), all trap clean.
+(def- rl-exp-sigmoid! ((m Masks)) -> i64 (!io !ffi)
+  (clear-flags! m)
+  (let* ((e (bits->f64 (c-rl-exp-nonpos (f64->bits -1.0))))
+         (bad-e (expect-clean m "rl: exp finite stays trap clean"))
+         (s0 (bits->f64 (c-rl-sigmoid (f64->bits 0.0))))
+         (bad-s0 (expect-clean m "rl: sigmoid zero stays trap clean"))
+         (sp (bits->f64 (c-rl-sigmoid (f64->bits (bits->f64 9218868437227405312)))))
+         (bad-sp (expect-clean m "rl: sigmoid +Inf stays trap clean"))
+         (sn (bits->f64 (c-rl-sigmoid (f64->bits (bits->f64 18442240474082181120)))))
+         (bad-sn (expect-clean m "rl: sigmoid -Inf stays trap clean"))
+         (snn (bits->f64 (c-rl-sigmoid (f64->bits (bits->f64 9221120237041090560)))))
+         (bad-snn (expect-clean m "rl: sigmoid NaN stays trap clean")))
+    (fx+ bad-e (fx+ bad-s0 (fx+ bad-sp (fx+ bad-sn (fx+ bad-snn
+         (fx+ (chk "rl: exp finite is finite" (finite-v? e))
+              (fx+ (chk "rl: exp finite near 1/e" (and (f64> e 0.36) (f64< e 0.38)))
+                   (fx+ (chk "rl: sigmoid zero is 0.5" (f64= s0 0.5))
+                        (fx+ (chk "rl: sigmoid +Inf is 1" (f64= sp 1.0))
+                             (fx+ (chk "rl: sigmoid -Inf is 0" (f64= sn 0.0))
+                                  (chk "rl: sigmoid NaN is NaN" (nan? snn))))))))))))))
+
 ;; Armed trap check for pure direct calls: with feenableexcept armed, a clean call must
 ;; survive (no SIGFPE) and leave every flag clear. Printed before arming so a death is
 ;; attributable. Covers the c-logf -Inf, c-expm1f +Inf and f16 -Inf sites.
@@ -264,22 +375,33 @@
 
 ;; Runs the armed pure calls, fetches the flags again, and disarms. A live trap that
 ;; never fired keeps every flag clean, and the disable return must show the armed mask.
+;; The symbols come from dlsym, so a missing symbol skips gracefully below.
 (def- armed-pure-run! ((m Masks)) -> i64 (!io !ffi)
-  (let ((prev (c-fe-enable (masks-trap m))))
+  (let ((prev (fe-enable! (masks-trap m))))
     (if (fx< prev 0)
       (progn (print "[SKIP] armed pure: feenableexcept unsupported on this host") 0)
       (progn (clear-flags! m)
              (vp/c-logf 0.0)
              (vp/c-expm1f 100.0)
              (wf/convert-floats (sub (bytes-u32 64512) 0 2) 7 0)
+             (c-rl-log (f64->bits 0.0))
+             (c-rl-log (f64->bits -1.0))
+             (c-rl-log (f64->bits (bits->f64 9221120237041090560)))
+             (c-rl-log (f64->bits (bits->f64 9218868437227405312)))
+             (c-rl-exp-nonpos (f64->bits -1.0))
+             (c-rl-sigmoid (f64->bits 0.0))
+             (c-rl-sigmoid (f64->bits (bits->f64 9218868437227405312)))
+             (c-rl-sigmoid (f64->bits (bits->f64 18442240474082181120)))
+             (c-rl-sigmoid (f64->bits (bits->f64 9221120237041090560)))
              (let* ((bad (expect-clean m "armed pure stays trap clean"))
-                    (prev2 (c-fe-disable (masks-trap m))))
+                    (prev2 (fe-disable! (masks-trap m))))
                (fx+ bad (chk "armed traps were live (disable returned the trap mask)"
                            (fx= prev2 (masks-trap m)))))))))
 
 ;; Restores the FP environment after all checks: disarm the trap mask and clear the flags.
+;; Missing fedisableexcept (musl, macOS) is harmless: the disable helper returns -1.
 (def- restore-fp! ((m Masks)) -> i64 !ffi
-  (progn (c-fe-disable (masks-trap m)) (c-fe-clear (masks-allex m)) 0))
+  (progn (fe-disable! (masks-trap m)) (c-fe-clear (masks-allex m)) 0))
 
 ;; Sums a list of failure counts (0 when every check passed).
 (def- sum-fails ((xs (list i64)) (acc i64)) -> i64
@@ -289,6 +411,7 @@
 (def- run-all! ((m Masks)) -> i64 (!io !ffi)
   (sum-fails (list (control-div-zero! m) (control-zero-zero! m) (control-overflow! m)
                    (constants-clean! m) (vp-logf! m) (vp-logf-finite! m) (vp-expm1f! m)
+                   (vp-fin! m) (hopper! m) (rl-log-edge! m) (rl-exp-sigmoid! m)
                    (rx-epilogue-sweep! m) (rx-fp8! m) (rc-named! m) (rc-hex-overflow! m)
                    (rc-finite! m) (wf-f16! m) (armed-pure! m)) 0))
 

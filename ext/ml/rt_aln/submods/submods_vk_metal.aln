@@ -263,10 +263,10 @@
   ;; Element i of an FP32 or FP16 tensor.
   (def- rh ((p int) (half bool) (i i64)) -> f64 !ffi (if half (f16-bits->f32 (ffi-read-u16 p (fx* 2 i))) (rf p i)))
 
-  ;; Positive infinity.
+  ;; Positive infinity, built from bits so a trapping FP environment never sees a divide.
   (def- inf () -> f64 (bits->f64 9218868437227405312))
 
-  ;; Quiet NaN.
+  ;; Quiet NaN, built from bits so a trapping FP environment never sees a divide.
   (def- qnan () -> f64 (bits->f64 9221120237041090560))
 
   ;; Strided dot product of k elements.
@@ -346,8 +346,8 @@
   (def- row-max ((x int) (j i64) (k i64) (m f64)) -> f64 !ffi
     (if (fx>= j k) m (let ((v (rf x j))) (if (f64= v v) (row-max x (fx+ j 1) k (if (f64< m v) v m)) v))))
 
-  ;; True for a finite value.
-  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; True for a finite value, by exponent bits so +Inf, -Inf and NaN never raise FE_INVALID.
+  (def- finite-p ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
 
   ;; Fills k elements with v.
   (def- fill-row ((y int) (j i64) (k i64) (v f64)) -> bool !ffi (if (fx>= j k) t (progn (wf y j v) (fill-row y (fx+ j 1) k v))))
