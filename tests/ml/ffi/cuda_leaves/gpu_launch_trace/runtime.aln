@@ -1,7 +1,7 @@
 ;;; tests/ml/ffi/cuda_leaves/gpu_launch_trace/runtime.aln -- What the launch trace drivers share: their state, access to
 ;;; runtime structs and functions, the random generator, the trace digest, and requests as the daemon would parse them.
 ;;;
-;;; The runner generates trace_layout from the DWARF of the runtime object. Unknown cell, field and function names fail to
+;;; The runner generates trace_layout from the DWARF of the runtime object and the macros of <fenv.h>. Unknown cell, field and function names fail to
 ;;; compile. Pointers, handles and other 64-bit words are unsigned; only counters are i64.
 
 (module gpu_launch_trace.runtime

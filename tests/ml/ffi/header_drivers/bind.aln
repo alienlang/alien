@@ -1,0 +1,18 @@
+;;; Writes module w50_c (cuda_leaves.w50_pure_drivers.c_bindings) for the C headers that build.aln compiled: struct layouts,
+;;; constants and calls of static functions, all from debug info and macros.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers bind.aln <image> <macro list>
+;;;        <compile target> <output file> <structs> <constants> <functions>
+;;; Names are separated by commas. The unit that defines the first struct has the functions.
+
+(import str :as s)
+(import dwarf_reader :as d)
+(import c_macros :as m)
+(import cuda_leaves.w50_pure_drivers.c_bindings :as b)
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((av (cdr (sys-argv))) (names (lambda ((i i64)) -> (list str) (if (equal (nth i av) "") nil (s/split-char (nth i av) 44)))))
+    (write-file (nth 3 av)
+      (b/runtime-source (d/dwarf-new (d/load-image (nth 0 av))) (m/read-macros (s/split-lines (read-file (nth 1 av))) (map))
+                        (nth 2 av) (names 4) (names 5) (names 6)))
+    0))

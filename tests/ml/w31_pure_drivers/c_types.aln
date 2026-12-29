@@ -1,0 +1,130 @@
+;;; tests/ml/w31_pure_drivers/c_types.aln
+;;; Compares the type of a C function, variable or member, as the debug info describes it, with one written in C. Typedefs and
+;;; enumerations count as what they stand for, so a typedef that changes its meaning does not match either. Two types are the same
+;;; exactly when C calls them compatible: long and long long differ, and so do char * and const char *.
+
+(module c_types
+  (import str :as s)
+  (import dwarf_reader :as d)
+  (export written declared)
+
+  ;; ---- One spelling for each type ----
+
+  ;; "const " in front of a type that is not const yet.
+  (def- const-of ((ty str)) -> str (if (s/starts-with ty "const ") ty (cat "const " ty)))
+  ;; A parameter type without its own qualifier, which is not part of the type of a function.
+  (def- param ((ty str)) -> str (if (s/starts-with ty "const ") (sub ty 6 (len ty)) ty))
+  ;; A function type.
+  (def- function ((result str) (params (list str))) -> str (cat "fn(" result ";" (string-join params ",") ")"))
+  ;; The arithmetic type that ws name in any order, such as "long unsigned int".
+  (def- arithmetic ((ws (list str))) -> str
+    (let* ((has (lambda ((w str)) -> bool (not (null (member w ws))))) (sign (if (funcall has "unsigned") "unsigned " "")))
+      (cond ((funcall has "char") (cat (if (funcall has "signed") "signed " sign) "char"))
+            ((funcall has "short") (cat sign "short"))
+            ((fx= (count "long" ws) 2) (cat sign "long long"))
+            ((funcall has "long") (cat sign (if (funcall has "double") "long double" "long")))
+            ((or (funcall has "int") (funcall has "unsigned") (funcall has "signed")) (cat sign "int"))
+            (t (string-join ws " ")))))
+  ;; How often w is in ws.
+  (def- count ((w str) (ws (list str))) -> i64
+    (if (null ws) 0 (fx+ (if (equal (car ws) w) 1 0) (count w (cdr ws)))))
+
+  ;; ---- Types in the debug info ----
+
+  ;; The type at entry i of unit u; 0 is void. A record without a tag is known by its entry alone.
+  (def- type-at ((u d/Unit) (i i64)) -> str
+    (if (fx= i 0) "void"
+      (let* ((e (d/die-at u i)) (tag (d/die-tag e)) (to (d/ref e 73)) (nm (d/die-name u e)))
+        (cond
+          ((fx= tag 22) (type-at u to))
+          ((fx= tag 38) (const-of (type-at u to)))
+          ((or (fx= tag 53) (fx= tag 55) (fx= tag 71)) (cat "qualified " (type-at u to)))
+          ((fx= tag 15) (cat "*" (type-at u to)))
+          ((fx= tag 36) (if (equal nm "_Bool") "bool" (arithmetic (s/split-ws nm))))
+          ((fx= tag 4) (if (fx= to 0) "unsigned int" (type-at u to)))
+          ((fx= tag 21) (function (type-at u to) (params-at u e)))
+          ((or (fx= tag 19) (fx= tag 23)) (cat (if (fx= tag 19) "struct " "union ") (if (equal nm "") (cat "@" (str i)) nm)))
+          ((fx= tag 1) (cat "[" (str (d/dims u e)) "]" (type-at u to)))
+          (t (error (cat "C type with DWARF tag " (str tag))))))))
+  ;; The parameters of function or function type e.
+  (def- params-at ((u d/Unit) (e d/Die)) -> (list str) (if (d/die-kids e) (params-from u (d/die-next e)) nil))
+  (def- params-from ((u d/Unit) (i i64)) -> (list str)
+    (let* ((e (d/die-at u i)) (tag (d/die-tag e)))
+      (if (fx= tag 0) nil
+        (let ((rest (params-from u (d/past-kids u e))))
+          (cond ((fx= tag 5) (cons (param (type-at u (d/ref e 73))) rest)) ((fx= tag 24) (cons "..." rest)) (t rest))))))
+
+  ;; The function or variable nm among the entries from i on.
+  (def- entity-from ((u d/Unit) (i i64) (nm str)) -> (? str)
+    (let* ((e (d/die-at u i)) (tag (d/die-tag e)))
+      (cond ((fx= tag 0) nil)
+            ((and (or (fx= tag 46) (fx= tag 52)) (d/with? e 3) (equal (d/die-name u e) nm))
+             (if (fx= tag 46) (function (type-at u (d/ref e 73)) (params-at u e)) (type-at u (d/ref e 73))))
+            (t (entity-from u (d/past-kids u e) nm)))))
+
+  ;; The type of the member that path leads to in the record at i.
+  (def- member-type ((u d/Unit) (i i64) (path (list str))) -> (? str)
+    (if (null path) (type-at u i)
+      (let* ((j (d/bare u i)) (e (if (fx= j 0) nil (d/die-at u j))))
+        (if (or (null e) (not (d/die-kids e))) nil (member-from u (d/die-next e) path)))))
+  (def- member-from ((u d/Unit) (i i64) (path (list str))) -> (? str)
+    (let ((e (d/die-at u i)))
+      (cond ((fx= (d/die-tag e) 0) nil)
+            ((and (fx= (d/die-tag e) 13) (d/with? e 3) (equal (d/die-name u e) (car path))) (member-type u (d/ref e 73) (cdr path)))
+            (t (member-from u (d/past-kids u e) path)))))
+
+  ;; Unit and entry of type nm, which may be the tag of a struct.
+  (def- named ((x d/Dwarf) (nm str)) -> (? (pair d/Unit i64)) (or (d/root-type x nm) (d/root-type x (cat "struct " nm))))
+
+  ;; The type of nm, or nil when there is none: "Type.member.member", or a function or variable of the unit that defines type home.
+  (def declared ((x d/Dwarf) (home str) (nm str)) -> (? str)
+    (let* ((path (s/split-str nm ".")) (at (named x (if (null (cdr path)) home (car path)))) (u (if at (car at) nil)))
+      (cond ((null at) nil)
+            ((null (cdr path)) (entity-from u (d/die-next (d/die-at u (fx+ (d/unit-base u) 11))) nm))
+            (t (member-type u (cdr at) (cdr path))))))
+
+  ;; ---- Types in C ----
+
+  ;; The words and signs of c.
+  (def- tokens ((c str)) -> (list str) (s/split-ws (spaced c (list "*" "(" ")" ","))))
+  (def- spaced ((c str) (signs (list str))) -> str
+    (if (null signs) c (spaced (s/replace-all c (car signs) (cat " " (car signs) " ")) (cdr signs))))
+
+  ;; A type and the tokens after it.
+  (struct Parsed (ty str) (rest (list str)))
+  (def- sign? ((w str)) -> bool (not (null (member w (list "*" "(" ")" ",")))))
+  (def- plain? ((w str)) -> bool
+    (not (null (member w (list "char" "signed" "unsigned" "short" "int" "long" "float" "double" "void" "bool")))))
+
+  ;; The type at the start of ts: specifiers ws so far, stars, and the parameters of a function or of a pointer to one.
+  (def- parse ((x d/Dwarf) (ts (list str)) (ws (list str))) -> Parsed
+    (if (and ts (not (sign? (car ts)))) (parse x (cdr ts) (cons (car ts) ws))
+      (let ((base (specifiers x (reverse (without "const" ws))))) (stars x (if (member "const" ws) (const-of base) base) ts))))
+  (def- without ((w str) (ws (list str))) -> (list str)
+    (cond ((null ws) nil) ((equal (car ws) w) (without w (cdr ws))) (t (cons (car ws) (without w (cdr ws))))))
+  (def- specifiers ((x d/Dwarf) (ws (list str))) -> str
+    (cond ((null ws) (error "C type without a name"))
+          ((plain? (car ws)) (arithmetic ws))
+          ((cdr ws) (string-join ws " "))
+          (t (let ((at (d/root-type x (car ws)))) (if at (type-at (car at) (cdr at)) (error (cat "no C type " (car ws))))))))
+  (def- stars ((x d/Dwarf) (ty str) (ts (list str))) -> Parsed
+    (cond ((null ts) (make-parsed ty nil))
+          ((equal (car ts) "*") (stars x (cat "*" ty) (cdr ts)))
+          ((equal (car ts) "const") (stars x (const-of ty) (cdr ts)))
+          ((not (equal (car ts) "(")) (make-parsed ty ts))
+          ((and (cdr ts) (equal (cadr ts) "*")) (pointer x ty (cdr ts) ""))
+          (t (let ((ps (params x (cdr ts) nil))) (make-parsed (function ty (reverse (car ps))) (cdr ps))))))
+  ;; A pointer to a function that returns ty, from its stars on.
+  (def- pointer ((x d/Dwarf) (ty str) (ts (list str)) (deep str)) -> Parsed
+    (if (equal (car ts) "*") (pointer x ty (cdr ts) (cat deep "*"))
+      (let ((f (stars x ty (cdr ts)))) (make-parsed (cat deep (parsed-ty f)) (parsed-rest f)))))
+  ;; Parameter types, last first, and the tokens after the closing parenthesis.
+  (def- params ((x d/Dwarf) (ts (list str)) (acc (list str))) -> (pair (list str) (list str))
+    (let* ((p (parse x ts nil)) (ps (cons (param (parsed-ty p)) acc)) (after (parsed-rest p)))
+      (cond ((null after) (error "C type without a closing parenthesis"))
+            ((equal (car after) ",") (params x (cdr after) ps))
+            (t (cons (if (equal ps (list "void")) nil ps) (cdr after))))))
+
+  ;; The type that c writes, such as "int (const char *, void (*)(int))". Its typedefs are those of the debug info.
+  (def written ((x d/Dwarf) (c str)) -> str
+    (let ((p (parse x (tokens c) nil))) (if (null (parsed-rest p)) (parsed-ty p) (error (cat "not a C type: " c))))))

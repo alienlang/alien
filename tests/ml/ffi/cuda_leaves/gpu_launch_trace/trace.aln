@@ -9,6 +9,7 @@
   (extern-c c-errno "__errno_location" () -> c-ptr)
   (extern-c c-clear-fe "feclearexcept" ((mask i32)) -> i32)
   (extern-c c-test-fe "fetestexcept" ((mask i32)) -> i32)
+  (extern-c c-clang "trace_clang" () -> i64)
 
   ;;; Request generators.
 
@@ -243,12 +244,12 @@
 
   ;; Offers the request to the three dispatchers in the daemon's order, and keeps errno and the exception flags.
   (def- dispatch-all! ((p int) (c int) (e int) (ez i64)) -> i64 !ffi
-    (c-clear-fe (ffi-read-i32 (t/fn-ref "trace_fe") 0))
+    (c-clear-fe (t/const FE_ALL_EXCEPT))
     (ffi-write-i32 (c-errno) 0 0)
     (let* ((a (t/dispatch "rt_cuda_sampling_try_dispatch" p 256 c e ez))
            (b (if (fx= a 0) (t/dispatch "rt_cuda_kv_quant_try_dispatch" p 256 c e ez) a))
            (r (if (fx= b 0) (t/dispatch "rt_fp4_lt_try_dispatch" c e ez) b)))
-      (t/g! errno (ffi-read-i32 (c-errno) 0) fe (c-test-fe (ffi-read-i32 (t/fn-ref "trace_fe") 4)))
+      (t/g! errno (ffi-read-i32 (c-errno) 0) fe (c-test-fe (fxxor (t/const FE_ALL_EXCEPT) (t/const FE_INEXACT))))
       r))
 
   ;; Sends the current request with an error buffer of ez bytes, and traces the reply and the state after it.
@@ -322,6 +323,6 @@
   (def run-trace! ((n i64)) -> i64 (!io !ffi)
     (let ((retired (trace-cases! 0 n 0)))
       (print (cat "TRACE cases=" (str n) " ok=" (str (t/g ok)) " err=" (str (t/g err)) " unknown=" (str (t/g unknown))
-                  " retired=" (str retired) " kernels=" (str (t/g kernels)) " compiler=" (t/cstr (t/fn-ref "trace_compiler"))
+                  " retired=" (str retired) " kernels=" (str (t/g kernels)) " compiler=" (if (fx= (c-clang) 1) "clang" "gcc")
                   " digest=" (s/pad-left (t/hex (t/w digest)) 16 "0")))
       0)))

@@ -21,8 +21,11 @@
 (def- trace! ((args (list str))) -> i64 (!io !ffi)
   (fake/open-session! (s/parse-uint (nth 0 args)))
   (if (fx= (length args) 3) (t/w! out (c-fopen (nth 2 args) "w")))
-  (let ((rc (trace/run-trace! (s/parse-uint (nth 1 args)))))
-    (if (or (= (t/w out) 0) (= (c-fclose (t/w out)) 0)) rc 1)))
+  (let* ((rc (trace/run-trace! (s/parse-uint (nth 1 args))))
+         (written (or (= (t/w out) 0) (= (c-fclose (t/w out)) 0))))
+    (t/w! out 0)
+    (fake/close-session!)
+    (if written rc 1)))
 
 ;; Program entry.
 (def xa-cli-main () -> i64 (!io !ffi)

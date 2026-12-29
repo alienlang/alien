@@ -23,7 +23,8 @@ libFuzzer reports.
 
 `build_mock_cuda.aln` builds a mock `libcuda.so` from an Alien driver over `ext/ml/mock_libcuda.c`: here `w3_mock_cuda_ext.aln`,
 and `../fixtures/m13_cr8_r89_defer_cuda.aln` for the RecSys ordering tests. It renames every entry point of the base mock that the
-driver exports to `mock_base_<name>`; a generated table opens up the base mock's static functions and pins their signatures.
+driver exports to `mock_base_<name>`, gives the base mock's static functions and variables that the drivers use a second name
+`mbx_<name>`, and checks their types and the layouts that the drivers repeat against the debug info of the library.
 
 The mock driver extension zero-fills device memory, accepts every live stream, provides capture/graph/event/priority
 symbols, and caps "device" allocations (256 MiB each, 1 GiB live) so fuzzed sizes behave like a full GPU. Kernels

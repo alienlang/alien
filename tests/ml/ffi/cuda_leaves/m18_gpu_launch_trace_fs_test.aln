@@ -15,7 +15,8 @@
 ;;; which fails if sampling scratch is reused or freed while another stream may still use it; and DLPack plans that cannot
 ;;; return to the stream of the session.
 ;;;
-;;; The drivers call C and are called by C through one table of signatures, which every compiler checks against the runtime.
+;;; The drivers call C and are called by C through one table of signatures, which is held against the debug info that each compiler
+;;; writes for the runtime.
 ;;;
 ;;; If a verb, error message or kernel signature changes on purpose, compare the text traces of the old and new trees (third
 ;;; argument of the program) before recording new digests. No GPU is used, so kernels do not run.
@@ -73,26 +74,54 @@
                 (append (select (cdr ov) (lambda ((x str)) -> bool (not (option? x))))
                         (list (sh/path-join dir "rt_dlpack_leaves.o") (sh/path-join dir "rt_dw_stream_leaves.o"))))))
 
-;; Command line that compiles src, a C unit around the runtime source, at the level of the shipped runtime. Its host
-;; allocations go through the fault injection of the driver, and its DWARF describes its structs. The caller adds -c or
-;; -fsyntax-only, not both: Clang rejects an unused -c under -Werror.
+;; Command of c_unit.aln that compiles the runtime source src at the level of the shipped runtime. Its host allocations go through the
+;; fault injection of the driver.
 (def- runtime-argv ((b Build) (cc str) (src str) (extra (list str))) -> (list str)
-  (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-g" "-gdwarf-4"
+  (append (list cc "--" "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-g"
                 "-Iext/ml" "-Dmain=alien_ml_rt_main" "-Dmalloc(n)=trace_malloc(n)" "-Dcalloc(n,m)=trace_calloc(n,m)"
                 "-Drealloc(p,n)=trace_realloc(p,n)")
-          (append extra (append (build-options b) (list src)))))
+          extra (build-options b) (list src)))
 
-;; Compiles the runtime source with its function table and returns the object.
+;; Command that runs mode of c_unit.aln, which makes static C names linkable and reads debug info, with args.
+(def- c-unit ((mode str) (args (list str))) -> (list str)
+  (cons "build/alien-run" (append (list "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                                        "tests/ml/w31_pure_drivers/c_unit.aln" mode) args)))
+
+;; Compiles an Alien-S source to obj with these flags. Returns obj.
+(def- compile-leaves! ((b Build) (src str) (obj str) (flags (list str))) -> str !exec
+  (run-ok! (cat "compile " src) (cons "build/alien" (append flags (list "--target" (build-target b) "-O2" "--file" src "--out-obj" obj))))
+  obj)
+
+;; Compiles the runtime source to name.o, and the table of its functions to name.table.o. The code of the table loads
+;; addresses of C symbols, which the compiler doesn't combine with --verify-ir.
 (def- compile-runtime! ((b Build) (cc str) (name str) (source str) (functions (list str)) (extra (list str))) -> str (!fs !exec)
-  (let ((src (sh/path-join (build-dir b) (cat name ".c"))) (obj (sh/path-join (build-dir b) (cat name ".o"))))
-    (write-file src (fns/table-src source functions))
-    (run-ok! (cat "compile " name) (append (runtime-argv b cc src extra) (list "-c" "-o" obj)))
+  (let* ((stem (sh/path-join (build-dir b) name)) (obj (cat stem ".o")) (table (cat stem ".table.als"))
+         (clang (s/contains (run-ok! "compiler version" (list cc "--version")) "clang")))
+    (run-ok! (cat "compile " name)
+             (c-unit "object" (append (list obj (fns/prefix) (string-join (fns/c-names functions) ","))
+                                      (runtime-argv b cc (cat "ext/ml/" source) extra))))
+    (write-file table (fns/table-src functions clang))
+    (compile-leaves! b table (cat stem ".table.o") (list "--allow-extern-c"))
     obj))
 
+;; Runs the rows of c_unit.aln against an image that cc compiled from the library runtime, and returns the result.
+(def- facts! ((b Build) (cc str) (image str) (rows str) (extra (list str))) -> (vec any) (!fs !exec)
+  (let ((in (sh/path-join (build-dir b) "facts.in")))
+    (write-file in rows)
+    (sh/exec-cmd (c-unit "facts" (append (list image "RtState" in (sh/path-join (build-dir b) "facts.out"))
+                                         (runtime-argv b cc "ext/ml/alien_ml_rt_lib.c" extra))) "")))
+
+;; Layout rows of the exception flags that fenv.h defines, for the lines "NAME|value|0" of c_unit.aln.
+(def- flag-rows! ((b Build) (cc str)) -> (list str) (!fs !fs-ro !exec)
+  (let ((r (facts! b cc "-" "FE_ALL_EXCEPT\nFE_INEXACT\n" (list "-include" "fenv.h"))))
+    (if (fx= (at r 0) 0) nil (fail! (cat "fenv.h: " (at r 2))))
+    (let ((ws (s/split-char (s/replace-all (read-file (sh/path-join (build-dir b) "facts.out")) "\n" "|") 124)))
+      (list (cat "(" (nth 0 ws) " " (nth 1 ws) ")") (cat "(" (nth 3 ws) " " (nth 4 ws) ")")))))
+
 ;; Compiles the driver against the struct layout of the runtime object.
-(def- compile-driver! ((b Build) (runtime str)) -> str (!fs !fs-ro !exec)
+(def- compile-driver! ((b Build) (cc str) (runtime str)) -> str (!fs !fs-ro !exec)
   (let ((obj (sh/path-join (build-dir b) "driver.o"))
-        (rows (dwarf/layout (read-file runtime) (append (fns/library-structs) (fns/structs)))))
+        (rows (append (flag-rows! b cc) (dwarf/layout (read-file runtime) (append (fns/library-structs) (fns/structs))))))
     (write-file (sh/path-join (build-dir b) "trace_layout.aln")
                 (cat "(module trace_layout\n  (export fields)\n  (def fields () -> list '(\n" (string-join rows "\n") ")))\n"))
     (run-ok! "compile driver"
@@ -101,11 +130,12 @@
                    "--file" "tests/ml/ffi/cuda_leaves/gpu_launch_trace/driver.aln" "--out-obj" obj))
     obj))
 
-;; Links a runtime object with the driver. The runtime looks up the fake cublasLtGetVersion in the program: -rdynamic.
+;; Links a runtime object and its table with the driver. The runtime looks up the fake cublasLtGetVersion in the program: -rdynamic.
 (def- link! ((b Build) (cc str) (runtime str) (driver str) (extra (list str))) -> str !exec
-  (let ((bin (sub runtime 0 (fx- (len runtime) 2))))
+  (let ((bin (sub runtime 0 (fx- (len runtime) 2))) (cells (sh/path-join (build-dir b) "trace_cells.o")))
+    (compile-leaves! b "tests/ml/ffi/cuda_leaves/gpu_launch_trace/trace_cells.als" cells (list "--allow-static-mut" "--verify-ir"))
     (run-ok! (cat "link " bin)
-             (append (list cc "-o" bin runtime driver)
+             (append (list cc "-o" bin runtime (cat bin ".table.o") cells driver)
                      (append (build-leaves b) (append extra (list "-rdynamic" "-lpthread" "-ldl" "-lm")))))
     bin))
 
@@ -113,12 +143,10 @@
 ;; Checks
 ;; ---------------------------------------------------------------------------
 
-;; Errors of cc for the signature rows against the runtime, or "" if it accepts them.
-(def- signature-errors! ((b Build) (cc str) (rows (list (list str)))) -> str (!fs !exec)
-  (let ((src (sh/path-join (build-dir b) "signatures.c")))
-    (write-file src (fns/signature-src "alien_ml_rt_lib.c" rows))
-    (let ((r (sh/exec-cmd (runtime-argv b cc src (list "-fsyntax-only")) "")))
-      (cond ((fx= (at r 0) 0) "") ((equal (at r 2) "") (cat cc " failed without a message")) (t (at r 2))))))
+;; Differences between the signature rows and the library runtime in program bin, which cc compiled, or "".
+(def- signature-errors! ((b Build) (cc str) (bin str) (rows (list (list str)))) -> str (!fs !exec)
+  (let ((r (facts! b cc bin (fns/signature-facts rows) nil)))
+    (cond ((fx= (at r 0) 0) "") ((equal (at r 2) "") "c_unit.aln failed without a message") (t (at r 2)))))
 
 ;; Rows as they would be after a change of a header: a narrower parameter, result and callback parameter, another pointer, and
 ;; a callback with one more parameter.
@@ -129,26 +157,26 @@
     ("RtState.cu.cuMemFree_v2" "int" "unsigned int")
     ("RtCublasLt.op_destroy" "int" "struct RtLtOpOpaque *" "int")))
 
-;; Requires that cc accepts every signature that the drivers use, and that it rejects each drifted row by name.
-(def- check-signatures! ((b Build) (cc str)) -> bool (!io !fs !exec)
-  (check-groups! b cc (fns/signature-groups))
-  (let ((errors (signature-errors! b cc (drifted-rows))))
+;; Requires that program bin has every signature that the drivers use, and that each drifted row is rejected by name.
+(def- check-signatures! ((b Build) (cc str) (bin str)) -> bool (!io !fs !exec)
+  (check-groups! b cc bin (fns/signature-groups))
+  (let ((errors (signature-errors! b cc bin (drifted-rows))))
     (each-name! (drifted-rows)
                 (lambda ((name str)) -> bool
                   (or (s/contains errors (cat name " has another type")) (fail! (cat cc " accepts a drifted " name ":\n" errors))))))
   (print (cat "[PASS] C signatures of calls and callbacks (" cc ")"))
   t)
-(def- check-groups! ((b Build) (cc str) (groups (list (list (list str))))) -> bool (!io !fs !exec)
+(def- check-groups! ((b Build) (cc str) (bin str) (groups (list (list (list str))))) -> bool (!io !fs !exec)
   (or (null groups)
-      (let ((errors (signature-errors! b cc (car groups))))
-        (if (equal errors "") (check-groups! b cc (cdr groups))
+      (let ((errors (signature-errors! b cc bin (car groups))))
+        (if (equal errors "") (check-groups! b cc bin (cdr groups))
             (fail! (cat "a C signature in gpu_launch_trace/runtime_fns.aln differs from the runtime:\n" errors))))))
 
 ;; Calls fn with the function or field name of every row.
 (def- each-name! ((rows (list (list str))) (fn (fn (str) bool))) -> bool
   (or (null rows)
       (let ((name (car (car rows))))
-        (funcall fn (sub name (fx+ (string-find name "." 0) 1) (len name)))
+        (funcall fn name)
         (each-name! (cdr rows) fn))))
 
 ;; Checks the summary of a trace against the digests, each the compiler of the runtime and its digest, that all 72 kernels ran
@@ -168,7 +196,7 @@
   (let* ((out-of (list "-DALIEN_ML_HAVE_W4B_LEAVES" "-DALIEN_ML_HAVE_GENERATED_PTX"))
          (plain (build-with-options b (select (build-options b) (lambda ((o str)) -> bool (null (member o out-of))))))
          (obj (compile-runtime! plain cc "noleaf" "alien_ml_rt.c" (fns/runtime-fns) nil))
-         (macros (run-ok! "noleaf macros" (append (list cc "-Iext/ml" "-dM" "-E" (sh/path-join (build-dir b) "noleaf.c"))
+         (macros (run-ok! "noleaf macros" (append (list cc "-Iext/ml" "-dM" "-E" "ext/ml/alien_ml_rt.c")
                                                   (build-options plain))))
          (out (run-ok! "noleaf" (list (link! plain cc obj driver nil) "noleaf"))))
     (if (or (s/contains macros "ALIEN_ML_HAVE_W4B_LEAVES") (s/contains macros "ALIEN_ML_HAVE_GENERATED_PTX"))
@@ -208,28 +236,31 @@
   (if (null clang)
     (progn (print "[SKIP] Clang trapping-UBSan trace, signatures and layout reader: clang not found") t)
     (let* ((flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
-           (obj (compile-runtime! b clang "ubsan" "alien_ml_rt_lib.c" (append (fns/runtime-fns) (fns/library-fns)) flags)))
+           (bin (link! b clang (compile-runtime! b clang "ubsan" "alien_ml_rt_lib.c" (append (fns/runtime-fns) (fns/library-fns)) flags)
+                       driver flags)))
       (layout-test/check-layout-reader! clang (build-dir b))
-      (check-signatures! b clang)
-      (check-trace! "Clang trapping-UBSan trace" (list (link! b clang obj driver flags) "2" "20000")
+      (check-signatures! b clang bin)
+      (check-trace! "Clang trapping-UBSan trace" (list bin "2" "20000")
                     (list (list "clang" "77d6be0f14a300c6"))))))
 
-;; The trace under Valgrind Memcheck.
+;; The trace under Valgrind Memcheck. Its last block is still reachable: the runtime never frees its list of handles that it could
+;; not destroy during a capture.
 (def- check-memcheck! ((b Build) (valgrind (? str)) (bin str)) -> bool (!io !fs-ro !exec)
   (if (null valgrind)
     (progn (print "[SKIP] Valgrind Memcheck trace: valgrind not found") t)
     (check-trace! "Valgrind Memcheck trace"
                   (vgs/valgrind-argv valgrind (build-dir b)
-                    (list "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite" bin "3" "9000"))
+                    (list "-q" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=definite,indirect,possible"
+                          "--errors-for-leak-kinds=definite,indirect,possible" bin "3" "9000"))
                   (list (list "gcc" "0f69b5339c7590dd") (list "clang" "0f69b5339c7590dd")))))
 
-;; Checks the layout reader and the signatures, builds the runtime and the driver once, then runs every check of behaviour.
+;; Checks the layout reader, builds the runtime and the driver once, checks the signatures, then runs every check of behaviour.
 (def- run-checks! ((cc str) (target str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((b (prepare! (or (sh/realpath dir) dir) target)))
     (layout-test/check-layout-reader! cc (build-dir b))
-    (check-signatures! b cc)
     (let* ((runtime (compile-runtime! b cc "trace" "alien_ml_rt_lib.c" (append (fns/runtime-fns) (fns/library-fns)) nil))
-           (driver (compile-driver! b runtime)) (bin (link! b cc runtime driver nil)))
+           (driver (compile-driver! b cc runtime)) (bin (link! b cc runtime driver nil)))
+      (check-signatures! b cc bin)
       (check-trace! "trace" (list bin "1" "200000")
                     (list (list "gcc" "50a4b46e38cdb024") (list "clang" "68f547d23b4329e4")))
       (check-run! "sampling scratch stays apart across forked, caller and pooled streams" (list bin "race" "60000")

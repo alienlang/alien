@@ -1,0 +1,117 @@
+;;; Builds an Alien driver that calls the static inline functions of C headers, without a C file.
+;;;
+;;; tests/ml/w31_pure_drivers/c_unit.aln compiles the headers alone and gives the functions and data that a driver uses a second,
+;;; global name. bind.aln writes the module w50_c for the driver from the debug info of that object, so an offset, constant or
+;;; parameter type that changes in a header is followed, and one that disappears is an error.
+
+(module header_drivers.build
+  (import ml.cabi_harness :as ch)
+  (import sh :as sh)
+  (import str :as s)
+  (export Tools make-tools Headers make-headers build-driver!)
+
+  ;; The C compiler, its preprocessor, compiler and linker flags and libraries, alien, alien-run and the root of the repository.
+  (struct Tools (cc (list str)) (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (alien str) (arun str) (root str))
+
+  ;; Compiler flags and the headers, then what the driver uses of them: structs, constants, functions, data, and functions that an
+  ;; Alien-S leaf imports as w50_NAME with their C types. The address of the i-th of data is what header_data_i returns. rows are
+  ;; more facts that must hold, as c_unit.aln reads them.
+  (struct Headers (flags (list str)) (files (list str)) (structs (list str)) (constants (list str)) (functions (list str)) (data (list str))
+          (leaf-imports (list (pair str str))) (rows (list str)))
+
+  ;; The names of functions with types, and their rows for c_unit.aln.
+  (def- names-of ((xs (list (pair str str)))) -> (list str) (if (null xs) nil (cons (car (car xs)) (names-of (cdr xs)))))
+  (def- rows-of ((xs (list (pair str str)))) -> str
+    (if (null xs) "" (cat (car (car xs)) " :: " (cdr (car xs)) "\n" (rows-of (cdr xs)))))
+
+  ;; "-include" for each header.
+  (def- includes ((files (list str))) -> (list str)
+    (if (null files) nil (cons "-include" (cons (car files) (includes (cdr files))))))
+
+  ;; -O2, or the flags the caller asked for instead.
+  (def- code-flags ((x Tools)) -> (list str) (if (null (tools-cf x)) (list "-O2") (tools-cf x)))
+
+  ;; Everything after the compiler that compiles the headers.
+  (def- unit-args ((x Tools) (h Headers)) -> (list str)
+    (append (tools-cppf x) (code-flags x) (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
+            (headers-flags h) (includes (headers-files h)) (list "-x" "c" "/dev/null")))
+
+  ;; Command that runs a script below tests/ml with the modules that the scripts here import.
+  (def- script ((x Tools) (file str) (args (list str))) -> (list str)
+    (let ((at (lambda ((p str)) -> str (sh/path-join (tools-root x) p))))
+      (append (list (tools-arun x) "--lib-dir" (at "lib") "--lib-dir" (at "tests/ml/ffi") "--lib-dir" (at "tests/ml/w31_pure_drivers")
+                    (at (cat "tests/ml/" file))) args)))
+
+  ;; Leaves that return the addresses of data.
+  (def- data-leaves ((data (list str)) (i i64)) -> str
+    (if (null data) ""
+      (cat "(extern-data d" (str i) " \"w50_" (car data) "\")\n(def header_data_" (str i) " () -> i64 (return (extern-addr d" (str i)
+           ")))\n" (data-leaves (cdr data) (fx+ i 1)))))
+
+  ;; Compiles the headers to obj, and writes w50_c.aln and header_data.als to dir.
+  (def- bind-headers! ((x Tools) (h Headers) (dir str) (obj str)) -> bool (!io !fs !exec !try)
+    (let* ((names (string-join (append (headers-functions h) (headers-data h) (names-of (headers-leaf-imports h))) ",")) (target (ch/host-target))
+           (image (if (s/ends-with target "-darwin") obj (cat obj ".linked"))) (macros (sh/path-join dir "macros.txt")))
+      (and (ch/run-step! "compile the headers"
+             (script x "w31_pure_drivers/c_unit.aln" (append (list "object" obj "w50_" names) (tools-cc x) (list "--") (unit-args x h))))
+           ;; Debug info has its final offsets only in a linked image. This one never runs, so it may lack symbols.
+           (or (equal image obj)
+               (ch/run-step! "link for debug info"
+                 (append (tools-cc x) (list obj "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" image))))
+           (progn (write-file (sh/path-join dir "facts.rows") (cat (rows-of (headers-leaf-imports h)) (string-join (headers-rows h) "\n"))) t)
+           (ch/run-step! "check facts about the headers"
+             (script x "w31_pure_drivers/c_unit.aln"
+                     (append (list "facts" image (car (headers-structs h)) (sh/path-join dir "facts.rows") (sh/path-join dir "facts.out"))
+                             (tools-cc x) (list "--") (unit-args x h))))
+           (let ((r (sh/exec-cmd (append (tools-cc x) (unit-args x h) (list "-E" "-dM")) "")))
+             (if (fx= (at r 0) 0) (progn (write-file macros (at r 1)) t) (progn (print-err (cat "[FAIL] list macros: " (at r 2))) nil)))
+           (ch/run-step! "bind the headers"
+             (script x "ffi/header_drivers/bind.aln"
+                     (list image macros target (sh/path-join dir "w50_c.aln") (string-join (headers-structs h) ",")
+                           (string-join (headers-constants h) ",") (string-join (headers-functions h) ","))))
+           (progn (write-file (sh/path-join dir "header_data.als") (data-leaves (headers-data h) 0)) t))))
+
+  ;; Compiles an Alien source with these flags to obj for the host.
+  (def- compile! ((x Tools) (src str) (obj str) (flags (list str))) -> bool (!io !exec !try)
+    (ch/run-step! (cat "compile " src)
+      (append (list (tools-alien x) "--target" (ch/host-target) "-O2") flags (list "--file" src "--out-obj" obj))))
+
+  ;; End of the symbol at i of o.
+  (def- name-end ((o str) (i i64)) -> i64
+    (let ((c (if (fx< i (len o)) (byte o i) 0)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95)) (name-end o (fx+ i 1)) i)))
+  ;; Weak labels for the signature symbols that object bytes o name from i on. An imported leaf refers to one, which a C function
+  ;; does not have. Nothing reads them.
+  (def- signature-labels ((o str) (i i64) (us str) (seen (list str))) -> str
+    (let* ((k (string-find o "xa_leafsig_" i)) (e (if (fx< k 0) 0 (name-end o k))) (nm (if (fx< k 0) "" (sub o k e))))
+      (cond ((fx< k 0) "")
+            ((not (null (member nm seen))) (signature-labels o e us seen))
+            (t (cat ".globl " us nm "\n" (if (equal us "") ".weak " ".weak_definition ") us nm "\n" us nm ":\n"
+                    (signature-labels o e us (cons nm seen)))))))
+
+  ;; Compiles bits, a leaf file next to this one that imports the C functions which contracts describes, unless it is "". Returns
+  ;; its objects.
+  (def- bits-objects! ((x Tools) (dir str) (bits str) (contracts str)) -> (? (list str)) (!io !fs !fs-ro !exec !try)
+    (let ((obj (sh/path-join dir "bits.o")) (labels (sh/path-join dir "bits.labels.s")) (darwin (s/ends-with (ch/host-target) "-darwin")))
+      (cond ((equal bits "") nil)
+            ((compile! x (sh/path-join (tools-root x) (cat "tests/ml/ffi/header_drivers/" bits)) obj
+                       (list "--allow-fp-simd" "--verify-ir" "--allow-extern-leaf" contracts))
+             (write-file labels (cat (if darwin "" ".section .note.GNU-stack,\"\",%progbits\n") ".data\n"
+                                     (signature-labels (read-file obj) 0 (if darwin "_" "") nil)))
+             (list obj labels))
+            (t (error (cat "header_drivers: no " bits))))))
+
+  ;; Builds driver src, a path below tests/ml/ffi, with the objects and libraries link. Returns whether dir/driver exists now.
+  (def build-driver! ((x Tools) (h Headers) (dir str) (src str) (bits str) (contracts str) (link (list str))) -> bool
+      (!io !fs !fs-ro !exec !try)
+    (let ((at (lambda ((p str)) -> str (sh/path-join (tools-root x) p))) (in (lambda ((p str)) -> str (sh/path-join dir p))))
+      (and (bind-headers! x h dir (in "headers.o"))
+           (compile! x (in "header_data.als") (in "data.o") (list "--allow-extern-c"))
+           (compile! x (at "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als") (in "state.o") (list "--allow-static-mut" "--verify-ir"))
+           (compile! x (at (cat "tests/ml/ffi/" src)) (in "driver.o")
+                     (list "--lib-dir" (at "lib") "--lib-dir" (at "tests/ml/ffi") "--lib-dir" (at "tests/ml/runtime_leaves") "--lib-dir" dir))
+           (ch/run-step! (cat "link " src)
+             (append (tools-cc x) (code-flags x) (tools-ldf x) (list (in "driver.o") (in "state.o") (in "data.o") (in "headers.o"))
+                     (bits-objects! x dir bits contracts) link
+                     (list (if (s/ends-with (ch/host-target) "-darwin") "-Wl,-dead_strip" "-Wl,--gc-sections") "-o" (in "driver"))
+                     (tools-ldlibs x)))))))
