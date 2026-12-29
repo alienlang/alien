@@ -1,11 +1,22 @@
 ;;; Run the checks of one ml_mobile suite as parallel worker processes under a single deadline and job budget, and accept
 ;;; only results that prove their own completeness.
 ;;;
-;;; A suite makes one Worker per independent group of checks and calls run-pool. Each worker is a command that prints only
-;;; verdict lines ([PASS], [PASS-WITH-SKIPS], [SKIP] or [FAIL] at the start of the line) and [INFO] diagnostics (at the
-;;; start of the line, never a verdict, and never carrying [PASS], [PASS-WITH-SKIPS], [SKIP] or [FAIL]), on either stream;
-;;; it ends with a finish record and prints at least one verdict. run-pool prints all output in submission order and
-;;; returns (failures . skips).
+;;; A suite makes one Worker per independent group of checks. Each worker is a command that prints verdict lines
+;;; ([PASS], [PASS-WITH-SKIPS], [SKIP] or [FAIL] at the start of the line) and [INFO] diagnostics (at the start of the
+;;; line, never a verdict, and never carrying a verdict tag); a failing worker may add plain diagnostics, while a
+;;; worker that claims success may not. A worker that finishes ends with a finish record as the last line of stdout,
+;;; prints at least one verdict, and reports counts that agree with its lines. The pool prints all output in submission order
+;;; and returns (failures . skips).
+;;;
+;;; run-checked-pool is the only process and report path. It takes an optional audit and an optional map of expected
+;;; checks by worker id, and a pool with either one is checked. The audit sees a worker that claims success and its
+;;; stdout verdict lines while the pool directory still exists, and usually answers with check-problem. Expected
+;;; checks come from stdout alone, one verdict line per check: an entry ending in " (" must be the exact prefix of
+;;; its line before a timing suffix, and every other entry must be the whole line. In a checked pool a verdict on
+;;; stderr never fulfils a check and never counts as a skip, and any verdict on stderr refuses that worker by name,
+;;; failing the pool when the worker would otherwise have passed without inflating a count that already has a
+;;; failure. run-pool is a thin wrapper that passes neither check, so a plain pool keeps the older contract in which
+;;; verdicts, completion records and stray text on either stream all count.
 ;;;
 ;;; Processes. lib/devtools_mods/proc_group.aln runs every worker in its own session (its own process group where the host
 ;;; has no trusted setsid), ends the whole group at the deadline, and does the same when this process dies. A janitor shell
@@ -24,7 +35,8 @@
   (import str :as s)
   (export Worker make-worker worker-id worker-name worker-argv worker-limit-ms
           Outcome make-outcome outcome-id checked-parent resolve-existing
-          parse-jobs child-jobs max-deadline-ms default-grace-ms janitor-body-sh worker-dir finish report check-problem run-pool run-checked-pool)
+          parse-jobs child-jobs max-deadline-ms default-grace-ms janitor-body-sh worker-dir finish report check-problem verify-outcomes run-pool
+          run-checked-pool)
 
   ;; One command: a unique id for its directory and completion record, the name to print, the argv, and its own limit in
   ;; milliseconds (0 leaves only the pool deadline).
@@ -126,9 +138,12 @@
     (let ((rev (reverse (s/split-char out "\n"))))
       (if (and (pairp (cdr rev)) (equal (car rev) "")) (cadr rev) "")))
 
-  ;; Check a normal exit of worker id: (vec failures skips problem). Failed checks that the worker reports properly are
+  ;; Check the exit of worker id: (vec failures skips problem). Failed checks that the worker reports properly are
   ;; plain failures with no problem. [INFO] notes are diagnostics and never verdicts, and one carrying a verdict tag is
   ;; refused. Any other line counts as diagnostics when the worker fails, and refuses its result when it claims success.
+  ;; This structural layer always reads both streams, because the record, a hidden failure and stray text all matter
+  ;; wherever they appear. report-loop adds the checked layer on top of it: that layer refuses every verdict on
+  ;; stderr by name, takes checks from stdout alone, and replaces this skip count with the stdout one.
   (def- check-exit ((id str) (o Outcome)) -> (tuple i64 i64 str)
     (let* ((rec (last-line (outcome-out o)))
            (words (s/split-char rec " "))
@@ -161,12 +176,14 @@
                   (t ""))))
       (vec (cond ((not (equal why "")) (fx+ f 1)) ((fx> fails f) fails) (t f)) k why)))
 
-  ;; The verdict lines of an outcome, stdout before stderr.
+  ;; Verdict lines of an outcome for the checked layer, stdout only and exactly as printed, so an indented line
+  ;; isn't a verdict here either. Verdicts on stderr never satisfy a check.
   (def- verdict-lines ((o Outcome)) -> (list str)
-    (append (keep (s/split-lines (outcome-out o)) verdict-p) (keep (s/split-lines (outcome-err o)) verdict-p)))
+    (keep (s/split-lines (outcome-out o)) verdict-p))
 
-  ;; Compare the verdict lines of a worker with the ones it must print: "" or what is wrong. Each entry of want is the
-  ;; start of exactly one line, and every line needs an entry, so a check that was left out cannot hide behind another.
+  ;; Compare stdout verdict lines with the ones an audit requires: "" or the first thing that's wrong. Each entry
+  ;; of want claims the first line that starts with it, so callers write prefixes that tell their checks apart,
+  ;; and every line needs an entry of its own. A check that was left out can't hide behind another one.
   (def check-problem ((want (list str)) (got (list str))) -> str
     (cond
       ((pairp want)
@@ -204,23 +221,30 @@
     (if (null os) (reverse acc)
       (with-id-loop (cdr os) id same (if (eq (equal (outcome-id (car os)) id) same) (cons (car os) acc) acc))))
 
-  ;; Print the outcomes in worker order and return (failures . skips). Each worker must have exactly one outcome and each
-  ;; outcome a worker. Anything else is a failure, named after the worker.
+  ;; Print the outcomes of a plain pool in worker order and return (failures . skips), with no checked layer at all.
+  ;; Each worker must have exactly one outcome and each outcome a worker. Anything else is a failure, named after
+  ;; the worker.
   (def report ((suite str) (ws (list Worker)) (os (list Outcome))) -> (pair i64 i64) !io
-    (report-loop suite ws os no-audit 0 0))
+    (report-loop suite ws ws os nil nil 0 0))
 
-  ;; Accept the verdict lines of any worker.
-  (def- no-audit ((_w Worker) (_lines (list str))) -> str "")
-
-  ;; report with its running totals. os holds the outcomes that no worker has claimed yet. audit takes a worker that claims
-  ;; success and its verdict lines, and returns "" or what is wrong with them.
-  (def- (report-loop !e) ((suite str) (ws (list Worker)) (os (list Outcome)) (audit (fn (Worker (list str)) str !e)) (fails i64) (skips i64))
+  ;; The one reporter behind every pool, with its running totals. ws holds the workers left, all of them stay in
+  ;; every so expected ids without a worker are still named at the end, and os holds the outcomes that no worker
+  ;; has claimed yet. check-exit judges the record and both streams first. An audit or an expected map then makes
+  ;; the pool checked: stderr verdicts refuse the worker by name and add a failure only when the structural layer
+  ;; found none, so a worker that's already failing keeps its count instead of claiming two failed checks. An
+  ;; audit sees only a worker that claims success. Expected checks also run for a failing worker with one outcome
+  ;; of its own, although that worker only reports usable checks it omitted, and a missing, duplicated or stopped
+  ;; worker gets no expected-check comparison beyond the refusal that already names it. Skips in a checked pool come from stdout alone.
+  (def- (report-loop !e) ((suite str) (ws (list Worker)) (every (list Worker)) (os (list Outcome))
+                          (audit (? (fn (Worker (list str)) str !e))) (expected (? (map str (list str))))
+                          (fails i64) (skips i64))
       -> (pair i64 i64) (!io !e)
     (if (null ws)
-      (progn
+      (let ((extra (if (null expected) nil (verify-extra suite every expected nil))))
         (echo-all os)
         (if (pairp os) (print-err (cat "[FAIL] " suite ": unexpected result for worker id " (outcome-id (car os)))) nil)
-        (cons (fx+ fails (len os)) skips))
+        (print-problems extra)
+        (cons (fx+ fails (fx+ (len os) (len extra))) skips))
       (let* ((w (car ws))
              (mine (with-id os (worker-id w) t))
              (o (if (pairp mine) (car mine) (make-outcome (worker-id w) 1 "has no result" "" "")))
@@ -228,13 +252,204 @@
              (why (cond
                     ((pairp (cdr mine)) (cat "has " (str (len mine)) " results"))
                     ((not (equal (outcome-why o) "")) (outcome-why o))
-                    ((or (not (equal (at v 2) "")) (fx> (at v 0) 0)) (at v 2))
-                    (t (audit w (verdict-lines o)))))
-             (n (if (and (not (equal why "")) (equal (at v 2) "")) (fx+ (at v 0) 1) (at v 0))))
+                    (t (at v 2))))
+             (base (if (and (not (equal why "")) (equal (at v 2) "")) (fx+ (at v 0) 1) (at v 0)))
+             (checked (or (not (null audit)) (not (null expected))))
+             (errs (if checked (stderr-problems suite w mine) nil))
+             (labels (if (and (not (null expected)) (pairp mine) (null (cdr mine)) (equal (outcome-why o) ""))
+                       (expected-problems suite w o expected (fx> base 0)) nil))
+             (audited (if (and (not (null audit)) (equal why "") (fx= base 0)) (audit w (verdict-lines o)) ""))
+             (n (fx+ base (fx+ (if (fx= base 0) (len labels) 0) (fx+ (if (and (pairp errs) (fx= base 0)) 1 0) (if (equal audited "") 0 1))))))
         (echo-all mine)
         (if (equal why "") nil
           (print-err (cat "[FAIL] " suite " " (worker-name w) ": " why " (rc=" (str (outcome-rc o)) ")")))
-        (report-loop suite (cdr ws) (with-id os (worker-id w) nil) audit (fx+ fails n) (fx+ skips (at v 1))))))
+        (print-problems errs)
+        (print-problems labels)
+        (if (equal audited "") nil
+          (print-err (cat "[FAIL] " suite " " (worker-name w) ": " audited " (rc=" (str (outcome-rc o)) ")")))
+        (report-loop suite (cdr ws) every (with-id os (worker-id w) nil) audit expected (fx+ fails n)
+                     (fx+ skips (if checked (stdout-skips o) (at v 1)))))))
+
+  ;; ---- Checked results ----
+
+  ;; Print every checked problem on stderr.
+  (def- print-problems ((problems (list str))) -> bool !io
+    (if (null problems) t (progn (print-err (car problems)) (print-problems (cdr problems)))))
+
+  ;; Skips on stdout, because that's the only stream a checked pool counts skips from.
+  (def- stdout-skips ((o Outcome)) -> i64
+    (len (keep (verdict-lines o) (lambda ((l str)) -> bool (s/starts-with l "[SKIP]")))))
+
+  ;; The first verdict among lines and how many there are, carrying an earlier first and count through the walk.
+  (def- stderr-scan ((lines (list str)) (first str) (n i64)) -> (pair str i64)
+    (cond ((null lines) (cons first n))
+          ((verdict-p (car lines))
+           (stderr-scan (cdr lines) (if (equal first "") (car lines) first) (fx+ n 1)))
+          (t (stderr-scan (cdr lines) first n))))
+
+  ;; The same scan across every outcome a worker has, so a duplicated result can't hide a verdict in its second copy.
+  (def- stderr-scan-os ((os (list Outcome)) (first str) (n i64)) -> (pair str i64)
+    (if (null os) (cons first n)
+      (let ((r (stderr-scan (s/split-lines (outcome-err (car os))) first n)))
+        (stderr-scan-os (cdr os) (car r) (cdr r)))))
+
+  ;; One refusal that names the worker and its first stderr verdict. A checked pool never lets [PASS],
+  ;; [PASS-WITH-SKIPS], [SKIP] or [FAIL] sit on stderr, since that stream fulfils no check and counts no skips.
+  (def- stderr-problems ((suite str) (w Worker) (os (list Outcome))) -> (list str)
+    (let ((r (stderr-scan-os os "" 0)))
+      (if (fx= (cdr r) 0) nil
+        (list (cat "[FAIL] " suite " " (worker-name w) ": printed "
+                   (if (fx= (cdr r) 1) "a verdict" (cat (str (cdr r)) " verdicts")) " on stderr: " (car r))))))
+
+  ;; Whether an expected check is usable. It must be one verdict line, and an entry ending in " (" asks for that
+  ;; exact prefix before a timing suffix, so it may hold no earlier " (" for the suffix to start at. Every other
+  ;; entry stands for its whole line, parenthetical text and all.
+  (def- expected-ok-p ((e str)) -> bool
+    (and (verdict-p e) (not (s/contains e "\n"))
+         (or (not (s/ends-with e " (")) (fx= (s/index-of e " (") (fx- (len e) 2)))))
+
+  ;; A refusal for each expected check that expected-ok-p won't accept, in order.
+  (def- bad-expected ((suite str) (name str) (exp (list str)) (acc (list str))) -> (list str)
+    (cond ((null exp) (reverse acc))
+          ((expected-ok-p (car exp)) (bad-expected suite name (cdr exp) acc))
+          (t (bad-expected suite name (cdr exp)
+               (cons (cat "[FAIL] " suite " " name ": expected check \"" (s/replace-all (car exp) "\n" "\\n")
+                          "\" is no verdict line, or its timing prefix holds an earlier \" (\"") acc)))))
+
+  ;; The expected entries as a set, built in one pass.
+  (def- label-set ((labels (list str)) (seen (map str bool))) -> (map str bool)
+    (if (null labels) seen (label-set (cdr labels) (put seen (car labels) t))))
+
+  ;; The expected entry one stdout line counts for: the line itself when an entry asks for that whole line, and
+  ;; otherwise the entry ending at its first " (" when one asks for that exact timing prefix and a suffix really
+  ;; follows it. Anything else keeps the whole line behind a "?", which no entry can start with, so printing a
+  ;; bare timing prefix can't count as the result it names. Nothing is cut at ":", so aarch64:FAKE never stands
+  ;; for aarch64, and "[SKIP] x (set LLD)" never matches "[SKIP] x (set EVIL)".
+  (def- label-of ((line str) (want (map str bool))) -> str
+    (let* ((p (s/index-of line " ("))
+           (prefix (if (fx< p 0) "" (sub line 0 (fx+ p 2)))))
+      (cond ((and (has want line) (not (s/ends-with line " ("))) line)
+            ((and (not (equal prefix "")) (has want prefix) (fx> (len line) (len prefix))) prefix)
+            (t (cat "?" line)))))
+
+  ;; A label as the worker printed it, without the mark that keeps an unmatched line from equalling an entry.
+  (def- shown-label ((label str)) -> str
+    (if (s/starts-with label "?") (sub label 1 (len label)) label))
+
+  ;; The entry each stdout verdict line counts for, in order and in one pass. Verdicts on stderr aren't here.
+  (def- stdout-labels ((lines (list str)) (want (map str bool)) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (stdout-labels (cdr lines) want (cons (label-of (car lines) want) acc))))
+
+  ;; Count occurrences of each label in labels, single pass, O(n).
+  (def- count-labels ((labels (list str)) (counts (map str i64))) -> (map str i64)
+    (if (null labels) counts
+      (let ((c (if (has counts (car labels)) (map-get counts (car labels)) 0)))
+        (count-labels (cdr labels) (put counts (car labels) (fx+ c 1))))))
+
+  ;; Match each expected label against the actual counts, single pass over want, O(n). Returns (missing-reversed . counts)
+  ;; where missing holds the expected labels with no actual copy left, in reverse order.
+  (def- match-labels ((want (list str)) (counts (map str i64)) (missing (list str))) -> (pair (list str) (map str i64))
+    (if (null want) (cons missing counts)
+      (let ((c (if (has counts (car want)) (map-get counts (car want)) 0)))
+        (if (fx> c 0)
+          (match-labels (cdr want) (put counts (car want) (fx- c 1)) missing)
+          (match-labels (cdr want) counts (cons (car want) missing))))))
+
+  ;; Collect the unexpected actual labels left in counts, single pass over act in order, O(n). Each copy beyond its
+  ;; expected count is unexpected, in order.
+  (def- leftover-labels ((act (list str)) (counts (map str i64)) (acc (list str))) -> (list str)
+    (if (null act) (reverse acc)
+      (let ((c (if (has counts (car act)) (map-get counts (car act)) 0)))
+        (if (fx> c 0)
+          (leftover-labels (cdr act) (put counts (car act) (fx- c 1)) (cons (car act) acc))
+          (leftover-labels (cdr act) counts acc)))))
+
+  ;; Faults for missing expected labels, one per label, in order, O(n).
+  (def- missing-faults ((suite str) (name str) (missing (list str)) (acc (list str))) -> (list str)
+    (if (null missing) (reverse acc)
+      (missing-faults suite name (cdr missing)
+        (cons (cat "[FAIL] " suite " " name ": expected check \"" (car missing) "\" not found") acc))))
+
+  ;; Pair each missing check with one unexpected verdict into a single mismatch fault, so one wrong label reports one
+  ;; fault, not two. Remaining missing or unexpected labels report alone. Single pass, O(n).
+  (def- pair-problems ((suite str) (name str) (missing (list str)) (extra (list str)) (acc (list str))) -> (list str)
+    (cond ((null missing) (append (reverse acc) (extra-problems suite name extra nil)))
+          ((null extra) (append (reverse acc) (missing-faults suite name missing nil)))
+          (t (pair-problems suite name (cdr missing) (cdr extra)
+               (cons (cat "[FAIL] " suite " " name ": expected check \"" (car missing)
+                          "\" not found, got unexpected verdict \"" (shown-label (car extra)) "\"") acc)))))
+
+  ;; Extra problems for every remaining actual label, in order.
+  (def- extra-problems ((suite str) (name str) (act (list str)) (acc (list str))) -> (list str)
+    (if (null act) (reverse acc)
+      (extra-problems suite name (cdr act)
+        (cons (cat "[FAIL] " suite " " name ": unexpected verdict \"" (shown-label (car act)) "\"") acc))))
+
+  ;; Problems of one worker against its expected checks, from stdout alone. Unusable entries are refused first and
+  ;; take no part in the comparison. The program maps each line to the entry it counts for through a set, then
+  ;; counts actual labels once, matches expected once and collects leftovers once, so every walk after the two
+  ;; sorts is O(n). It pairs one missing check with one unexpected verdict into a single mismatch, which keeps one
+  ;; wrong label at one fault. When only-missing holds, the program ignores unexpected verdicts, because the
+  ;; worker is already failing and only an omitted check adds news.
+  (def- worker-problems ((suite str) (w Worker) (o Outcome) (exp (list str)) (only-missing bool)) -> (list str)
+    (let* ((usable (keep exp expected-ok-p))
+           (act (s/sort-strings (stdout-labels (verdict-lines o) (label-set usable (map)) nil)))
+           (want (s/sort-strings usable))
+           (counts (count-labels act (map)))
+           (m (match-labels want counts nil))
+           (missing (reverse (car m)))
+           (extra (leftover-labels act (cdr m) nil)))
+      (append (bad-expected suite (worker-name w) exp nil)
+              (if only-missing
+                (missing-faults suite (worker-name w) missing nil)
+                (pair-problems suite (worker-name w) missing extra nil)))))
+
+  ;; Expected-check problems of one worker with an outcome of its own. A worker the map doesn't name is a fault of
+  ;; the suite, not a worker that quietly owes nothing.
+  (def- expected-problems ((suite str) (w Worker) (o Outcome) (expected (map str (list str)))
+                           (only-missing bool)) -> (list str)
+    (if (has expected (worker-id w))
+      (worker-problems suite w o (map-get expected (worker-id w)) only-missing)
+      (list (cat "[FAIL] " suite " " (worker-name w) ": no expected checks for worker \"" (worker-id w) "\""))))
+
+  ;; Worker ids as a set, built in one pass.
+  (def- worker-ids ((ws (list Worker)) (seen (map str bool))) -> (map str bool)
+    (if (null ws) seen (worker-ids (cdr ws) (put seen (worker-id (car ws)) t))))
+
+  ;; Problems for expected ids that no worker has, in map order.
+  (def- verify-extra ((suite str) (ws (list Worker)) (expected (map str (list str))) (acc (list str))) -> (list str)
+    (verify-extra-loop suite (worker-ids ws (map)) (map-keys expected) acc))
+
+  ;; verify-extra with the worker ids as a set and the expected ids left to scan.
+  (def- verify-extra-loop ((suite str) (seen (map str bool)) (ids (list str)) (acc (list str))) -> (list str)
+    (cond ((null ids) (reverse acc))
+          ((has seen (car ids)) (verify-extra-loop suite seen (cdr ids) acc))
+          (t (verify-extra-loop suite seen (cdr ids)
+               (cons (cat "[FAIL] " suite ": expected worker \"" (car ids) "\" has no worker") acc)))))
+
+  ;; The checked layer on its own, for tests that build outcomes directly: the stderr refusal of every worker, the
+  ;; expected checks of the workers that qualify for them, then the expected ids without a worker. report-loop uses the same helpers while a
+  ;; real pool runs, so this can't drift from what a suite gets. The structural refusal itself isn't repeated
+  ;; here, and neither is its count.
+  (def verify-outcomes ((suite str) (ws (list Worker)) (os (list Outcome)) (expected (map str (list str)))) -> (list str)
+    (append (verify-loop suite ws os expected nil) (verify-extra suite ws expected nil)))
+
+  ;; verify-outcomes with its workers and reversed problems so far. A verdict on stderr still refuses its worker
+  ;; by name even when check-exit has a complaint of its own, and it's still missing from stdout. Expected checks
+  ;; run only for a worker with one outcome the pool didn't stop; a failing worker of that kind reports just the
+  ;; usable checks it omitted, since its unexpected verdicts add nothing to a failure that's already counted.
+  (def- verify-loop ((suite str) (ws (list Worker)) (os (list Outcome)) (expected (map str (list str)))
+                     (acc (list str))) -> (list str)
+    (if (null ws)
+      (reverse acc)
+      (let* ((w (car ws))
+             (mine (with-id os (worker-id w) t))
+             (o (if (pairp mine) (car mine) nil))
+             (labels (if (and (not (null o)) (null (cdr mine)) (equal (outcome-why o) ""))
+                       (expected-problems suite w o expected (fx> (at (check-exit (worker-id w) o) 0) 0)) nil))
+             (problems (append (stderr-problems suite w mine) labels)))
+        (verify-loop suite (cdr ws) os expected (append (reverse problems) acc)))))
 
   ;; ---- Deadline ----
 
@@ -443,7 +658,7 @@
       t))
 
   ;; Keep room threads busy until every worker has run, and return the outcomes. busy maps each thread to its worker id. A
-  ;; thread that dies without an outcome leaves its worker without a result, which report refuses.
+  ;; thread that dies without an outcome leaves its worker without a result, which report-loop refuses.
   (def- drive ((todo (list Worker)) (room i64) (busy (map any str)) (c Ctx) (os (list Outcome)))
       -> (list Outcome) (!io !fs !exec !actors !try)
     (cond
@@ -552,18 +767,26 @@
         dir
         (error (cat "pool scratch is not a directory: " (or dir raw))))))
 
-  ;; Run the workers that make-workers returns for the pool directory, at most jobs at a time, and stop all of them at the
-  ;; deadline. make-workers may write files that the workers share into that directory. Prints their output and every fault,
-  ;; and returns (failures . skips). A directory that cannot be removed is one more failure, also when an error is about to
-  ;; be raised. A deadline that cannot leave a worker one second after the time it takes to stop it is refused.
+  ;; A plain pool: the checked path below with neither check, so verdicts on either stream count the way they
+  ;; always did for the suites that haven't stated what each worker owes.
   (def (run-pool !e) ((suite str) (scratch str) (jobs i64) (deadline-ms i64) (grace-ms i64) (make-workers (fn (str) (list Worker) !e)))
       -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try !e)
-    (run-checked-pool suite scratch jobs deadline-ms grace-ms make-workers no-audit))
+    (run-checked-pool suite scratch jobs deadline-ms grace-ms make-workers nil nil))
 
-  ;; run-pool that also gives each worker that claims success to audit, with its verdict lines, while the pool directory
-  ;; still exists. audit returns "" or why the result is refused, usually from check-problem.
+  ;; The only pool. It runs the workers that make-workers returns for the pool directory, at most jobs at a time,
+  ;; and stops all of them at the deadline. make-workers may write files into that directory for the workers to
+  ;; share, and it still exists while the reporter audits results. An audit answers "" or why a worker that claims
+  ;; success is refused, usually from check-problem. Expected checks, keyed by worker id, are stated up front in
+  ;; the exact-line and timing-prefix spellings that expected-ok-p describes. Either argument makes the pool
+  ;; checked, with the stderr and skip rules in the header.
+  ;;
+  ;; The pool prints the workers' output and every fault, and returns (failures . skips). A directory that can't be
+  ;; removed is one more failure, even when an error is about to be raised. It refuses a deadline that wouldn't
+  ;; leave a worker one second after the time it takes to stop that worker.
   (def (run-checked-pool !e !a) ((suite str) (scratch str) (jobs i64) (deadline-ms i64) (grace-ms i64)
-                                 (make-workers (fn (str) (list Worker) !e)) (audit (fn (Worker (list str)) str !a)))
+                                 (make-workers (fn (str) (list Worker) !e))
+                                 (audit (? (fn (Worker (list str)) str !a)))
+                                 (expected (? (map str (list str)))))
       -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try !e !a)
     (if (or (fx< jobs 1) (fx< grace-ms 0) (fx> grace-ms 60000) (fx< deadline-ms (fx+ grace-ms 1500)) (fx> deadline-ms (max-deadline-ms)))
       (error (cat suite ": pool jobs, deadline or grace window out of range")) nil)
@@ -575,8 +798,8 @@
                         (let* ((ws (make-workers root)) (n (len ws)))
                           (if (null ws) (error "no workers") nil)
                           (prepare ws root (map))
-                          (report-loop suite ws (drive ws (width jobs n) (map) (make-ctx root end-ms grace-ms (child-jobs jobs n)) nil)
-                                       audit 0 0)))))
+                          (report-loop suite ws ws (drive ws (width jobs n) (map) (make-ctx root end-ms grace-ms (child-jobs jobs n)) nil)
+                                       audit expected 0 0)))))
            (left (close-root root grace-ms)))
       (if (equal left "") nil (print-err (cat "[FAIL] " suite ": " left)))
       (if (eq (at r 0) 'ok)

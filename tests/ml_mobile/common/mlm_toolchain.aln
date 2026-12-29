@@ -4,8 +4,8 @@
   (import sh :as sh)
   (import str :as s)
   (export mk-assigns mk-flags prod-flags base-flags host-os-arch host-alien-target host-link-libs
-          host-isa-feat host-isa host-dotprod host-i8mm native-tiers opt-list find-clang find-lld find-wasm-clang
-          find-wasm-ld wasm-ld-has-flag-p wasm-ld-no-stack-first-flags find-llvm-bin)
+          host-isa-feat host-isa host-dotprod host-i8mm native-tiers opt-list find-clang find-clang-strict find-lld find-wasm-clang
+          find-wasm-clang-strict find-wasm-ld wasm-ld-has-flag-p wasm-ld-no-stack-first-flags find-llvm-bin)
 
   ;; The ml_mobile assignments of the Makefile as (condition name value): condition is the HOST_ARCH an
   ;; enclosing ifeq tests, or "" at top level.
@@ -127,6 +127,15 @@
     (let ((env (sh/getenv "MLM_CLANG")))
       (if (and (stringp env) (sh/exec-p env)) env (sh/which "clang"))))
 
+  ;; Strict clang for calibrated suites: unset or empty MLM_CLANG falls back to clang on PATH; a non-empty
+  ;; MLM_CLANG that is not executable is nil, so callers fail closed instead of silently using another compiler.
+  (def find-clang-strict () -> (? str) (!fs-ro !exec)
+    (let ((env (sh/getenv "MLM_CLANG")))
+      (cond ((null env) (sh/which "clang"))
+            ((equal env "") (sh/which "clang"))
+            ((sh/exec-p env) env)
+            (t nil))))
+
   ;; LLD selects its driver by argv[0]. Recover a canonicalized symlink only for the same trusted executable.
   (def- linker ((key str) (name str)) -> (? str) (!fs-ro !exec)
     (let* ((env (sh/getenv key)) (path (if (and (stringp env) (sh/exec-p env)) env (sh/which name))))
@@ -138,22 +147,34 @@
   (def find-lld () -> (? str) (!fs-ro !exec) (linker "LLD" "ld.lld"))
 
   ;; A clang that targets wasm32: $WASM_CC, else clang on PATH, else the system clang, each proven by compiling an
-  ;; empty unit for wasm32-unknown-unknown; nil when none does.
+  ;; empty unit for wasm32-unknown-unknown; nil when none does. Probes "-x c /dev/null", never C text.
   (def find-wasm-clang ((dir str)) -> (? str) (!io !fs !fs-ro !exec)
     (let* ((env (sh/getenv "WASM_CC"))
            (cands (append (if (and (stringp env) (sh/exec-p env)) (list env) nil)
                           (append (opt-list (sh/which "clang")) (opt-list (sh/sys-which "clang")))))
-           (probe (cat dir "/wasm-probe.c")))
-      (write-file probe "int ampk_wasm_probe;\n")
-      (first-wasm-clang cands probe (cat probe ".o"))))
+           (obj (cat dir "/wasm-probe.o")))
+      (first-wasm-clang cands obj)))
 
-  ;; The first candidate that compiles the probe for wasm32.
-  (def- first-wasm-clang ((cands (list str)) (probe str) (obj str)) -> (? str) (!io !exec)
+  ;; Strict wasm32 clang: unset or empty MLM_CLANG behaves like find-wasm-clang; a non-empty MLM_CLANG is the only clang
+  ;; besides a valid WASM_CC, so a valid MLM_CLANG runs with no clang on PATH and an invalid one fails closed to nil.
+  ;; Probes "-x c /dev/null", never C text.
+  (def find-wasm-clang-strict ((dir str)) -> (? str) (!io !fs !fs-ro !exec)
+    (let* ((mlm (sh/getenv "MLM_CLANG")) (env (sh/getenv "WASM_CC")) (obj (cat dir "/wasm-probe.o")))
+      (first-wasm-clang
+        (cond ((and (stringp mlm) (not (equal mlm "")) (not (sh/exec-p mlm))) nil)
+              ((and (stringp mlm) (not (equal mlm "")) (sh/exec-p mlm))
+               (if (and (stringp env) (sh/exec-p env) (not (equal env mlm))) (list env mlm) (list mlm)))
+              (t (append (if (and (stringp env) (sh/exec-p env)) (list env) nil)
+                         (append (opt-list (sh/which "clang")) (opt-list (sh/sys-which "clang"))))))
+        obj)))
+
+  ;; The first candidate that compiles the empty C unit for wasm32.
+  (def- first-wasm-clang ((cands (list str)) (obj str)) -> (? str) (!io !exec)
     (cond
       ((null cands) nil)
-      ((fx= (at (sh/exec-cmd (list (car cands) "--target=wasm32-unknown-unknown" "-ffreestanding" "-c" probe "-o" obj)
+      ((fx= (at (sh/exec-cmd (list (car cands) "--target=wasm32-unknown-unknown" "-ffreestanding" "-c" "-x" "c" "/dev/null" "-o" obj)
           "") 0) 0) (car cands))
-      (t (first-wasm-clang (cdr cands) probe obj))))
+      (t (first-wasm-clang (cdr cands) obj))))
 
   ;; The wasm-ld linker: $WASM_LD, else wasm-ld on PATH, else nil.
   (def find-wasm-ld () -> (? str) (!fs-ro !exec) (linker "WASM_LD" "wasm-ld"))

@@ -9,7 +9,7 @@
   (import mlm_test_common :as tc)
   (import sh :as sh)
   (import str :as s)
-  (export check-specs run-check layouts-ok-p check-layouts layout-runs)
+  (export check-specs run-check layouts-ok-p check-layouts layout-runs layouts-ok-p-strict)
 
   ;; One compiler run: its display name, its path (nil when missing) and the probe it compiles.
   (struct Job (name str) (cc (? str)) (probe ap/Probe))
@@ -29,8 +29,8 @@
   ;; first. ampk_numerics.h includes ../ampk.h and the status codes are defined only in ampk.h;
   ;; the ampk.h probe includes ampk_numerics.h directly as well as via ampk_kernels.h, while the ampk_numerics.h probe
   ;; includes only ampk_numerics.h. Apps include the headers from C++ too, so with cxx both C++ compilers state the host rows.
-  (def- jobs ((dir str) (jni bool) (cxx bool)) -> (list Job) (!io !fs !fs-ro !exec)
-    (let ((cl (tc/find-clang)) (gc (real-gnu "gcc")) (wcl (tc/find-wasm-clang dir))
+  (def- jobs ((dir str) (jni bool) (cxx bool) (strict bool)) -> (list Job) (!io !fs !fs-ro !exec)
+    (let ((cl (if strict (tc/find-clang-strict) (tc/find-clang))) (gc (real-gnu "gcc")) (wcl (if strict (tc/find-wasm-clang-strict dir) (tc/find-wasm-clang dir)))
           (c (lambda ((name str) (cc (? str)) (target str) (order str) (j bool)) -> Job
                (make-job name cc (ap/make-probe target "c" order j)))))
       (append
@@ -53,8 +53,8 @@
           nil))))
 
   ;; The runs that every harness suite makes first. The harnesses are C and Alien, so these need no C++ compiler.
-  (def- harness-jobs ((dir str) (jni-dir str)) -> (list Job) (!io !fs !fs-ro !exec)
-    (jobs dir (not (equal jni-dir "")) nil))
+  (def- harness-jobs ((dir str) (jni-dir str) (strict bool)) -> (list Job) (!io !fs !fs-ro !exec)
+    (jobs dir (not (equal jni-dir "")) nil strict))
 
   ;; How many runs use a C++ compiler.
   (def- count-cxx ((js (list Job))) -> i64
@@ -62,7 +62,7 @@
 
   ;; A broken or missing C++ compiler may fail the abi suite but no harness suite.
   (def- check-harness-jobs ((dir str) (jni-dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (if (and (fx= (count-cxx (harness-jobs dir jni-dir)) 0) (fx= (count-cxx (jobs dir t t)) 2))
+    (if (and (fx= (count-cxx (harness-jobs dir jni-dir nil)) 0) (fx= (count-cxx (jobs dir t t nil)) 2))
       (progn (print "[PASS] abi pins: only this suite needs a C++ compiler") 0)
       (progn (print-err "[FAIL] abi pins: a harness suite needs a C++ compiler, or this suite skips one") 1)))
 
@@ -711,7 +711,7 @@
               (h/worker-job exe root "scalar-ios" (list (or cl "") "aarch64-apple-ios" "ios") 1 1 "abi pins scalar leaf ios:")
               (h/worker-job exe root "scalar-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins scalar leaf wasm32:")
               (h/worker-job exe root "harness-jobs" (list jni-dir) 1 1 "abi pins: only this suite"))
-        (append (bridge-specs exe root) (probe-specs (jobs root t t) exe root jni-dir 0)))))
+        (append (bridge-specs exe root) (probe-specs (jobs root t t nil) exe root jni-dir 0)))))
 
   ;; Resolve one model, bridge or header probe and publish its verdict after the compiler checks.
   (def run-check ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
@@ -750,7 +750,7 @@
   ;; compilers by the same rules and compiles nothing but the wasm32 probe, in dir, so a parent can state what a worker of
   ;; check-layouts owes without trusting that worker.
   (def layout-runs ((dir str) (jni-dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-    (let ((js (harness-jobs dir jni-dir))) (cons (count-judged js 0) (len js))))
+    (let ((js (harness-jobs dir jni-dir nil))) (cons (count-judged js 0) (len js))))
 
   ;; Whether every row matches under each compiler present, with how many compiler runs judged the rows and how many there
   ;; are. Silent unless a row differs or an Apple check is skipped. jni-dir is "" for a script that does not use the JNI
@@ -759,9 +759,29 @@
     (let ((d (sh/mktemp-dir "mlm-abi")))
       (if (null d)
         (progn (print-err "[FAIL] abi pins: no temporary directory") (vec nil 0 0))
-        (let* ((js (harness-jobs d jni-dir)) (r (check-jobs js d jni-dir nil 0)))
+        (let* ((js (harness-jobs d jni-dir nil)) (r (check-jobs js d jni-dir nil 0)))
           (sh/rm-rf d)
           (vec (fx= (tc/fails-of r) 0) (count-judged js 0) (len js))))))
+
+  ;; Non-empty MLM_CLANG, or nil when unset or empty. Strict layouts fail closed when this is set but no clang
+  ;; targets wasm32, instead of silently skipping.
+  (def- explicit-mlm-clang () -> (? str) (!fs-ro !exec)
+    (let ((env (sh/getenv "MLM_CLANG")))
+      (cond ((null env) nil)
+            ((equal env "") nil)
+            (t env))))
+
+  ;; Strict layouts: compilers come from MLM_CLANG alone, so calibrated callers run with no clang on PATH. Only suites that opt in call this.
+  (def layouts-ok-p-strict ((jni-dir str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((d (sh/mktemp-dir "mlm-abi")))
+      (if (null d)
+        (progn (print-err "[FAIL] abi pins: no temporary directory") nil)
+        (let ((wcl (tc/find-wasm-clang-strict d)))
+          (if (and (explicit-mlm-clang) (null wcl))
+            (progn (print-err (cat "[FAIL] abi pins: explicit MLM_CLANG lacks wasm32 target support: " (or (explicit-mlm-clang) ""))) (sh/rm-rf d) nil)
+            (let ((r (check-jobs (harness-jobs d jni-dir t) d jni-dir nil 0)))
+              (sh/rm-rf d)
+              (fx= (tc/fails-of r) 0)))))))
 
   ;; Whether no row differs under the compilers present.
   (def layouts-ok-p ((jni-dir str)) -> bool (!io !fs !fs-ro !exec) (at (check-layouts jni-dir) 0)))

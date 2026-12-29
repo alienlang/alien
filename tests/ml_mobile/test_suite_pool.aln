@@ -1,8 +1,8 @@
 #!/usr/bin/env -S alien-run --lib-dir lib
 ;;; tests/ml_mobile/test_suite_pool.aln -- behavior of tests/ml_mobile/common/mlm_suite_pool.aln with real processes:
 ;;; hung workers, the pool deadline, signals to the pool, hostile directory names, a host without setsid, checked
-;;; paths, refused results, a directory that cannot be removed, long output, the records of worker groups, and the job
-;;; budget. Damaged records only ever meet a janitor whose kill and rm are functions that log.
+;;; paths, refused results, a directory that cannot be removed, long output, checked results, the records of worker
+;;; groups, and the job budget. Damaged records only ever meet a janitor whose kill and rm are functions that log.
 ;;; Usage: test_suite_pool.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 ;;; The program starts itself again for each case, and below that for each pool whose failures are expected, so that their
 ;;; [FAIL] lines are read here and not by the runner.
@@ -31,7 +31,8 @@
 (def- done-script ((id str) (lines str) (skips i64) (fails i64)) -> str
   (cat lines "; echo '@@mlm-worker-done " id " skips=" (str skips) " fails=" (str fails) "'; exit " (if (fx= fails 0) "0" "1")))
 
-;; A worker that finishes at once with one pass and one skip.
+;; A worker that finishes at once with one pass and one skip. The skip goes to stderr, because every pool that
+;; uses this worker is plain and a plain pool still counts verdicts on either stream.
 (def- quick ((id str)) -> pool/Worker
   (shell-worker id (cat "quick " id) (done-script id (cat "echo '[PASS] " id " done'; echo '[SKIP] " id " part' >&2") 1 0) nil 0))
 
@@ -94,6 +95,8 @@
 (def- run-kind ((kind str) (scratch str) (pids str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((grace (if (equal kind "quick") (pool/default-grace-ms) 300))
          (go (lambda ((jobs i64) (ms i64) (ws (list pool/Worker))) (pool/run-pool "demo" scratch jobs ms grace (lambda ((root str)) ws))))
+         (goc (lambda ((ms i64) (w pool/Worker) (exp (list str)))
+                (pool/run-checked-pool "demo" scratch 2 ms grace (lambda ((root str)) (list w)) nil (put (map) "w" exp))))
          (t0 (sys-time-ns))
          (tally (cond
                   ((equal kind "quick") (go 2 1740000 (list (quick "a") (quick "b"))))
@@ -124,6 +127,30 @@
                                                    (done-script "locked" "mkdir -p \"$TMPDIR/d/e\"; chmod 0 \"$TMPDIR/d\"; echo '[PASS] x'" 0 0) nil 0))))
                   ((equal kind "logged") (go 2 30000 (logged pids 1)))
                   ((equal kind "shared") (go 9 30000 (list (quick "a") (quick "b") (car (logged pids 1)))))
+                  ((equal kind "checked-long")
+                   (goc 120000 (shell-worker "w" "long failure"
+                                 (done-script "w" "awk 'BEGIN { while (i++ < 30000) print \"[PASS] line \" i }'; echo '[FAIL] w' >&2" 0 1) nil 0)
+                        (list "[PASS] line 1")))
+                  ((equal kind "checked-omit")
+                   (goc 30000 (shell-worker "w" "omitting pass" (done-script "w" "echo '[PASS] x'" 0 0) nil 0)
+                        (list "[PASS] x" "[PASS] y")))
+                  ((equal kind "checked-invent")
+                   (goc 30000 (shell-worker "w" "inventing pass" (done-script "w" "echo '[PASS] x'; echo '[PASS] y'" 0 0) nil 0)
+                        (list "[PASS] x")))
+                  ((equal kind "checked-err-skip")
+                   (goc 30000 (shell-worker "w" "planted skip" (done-script "w" "echo '[PASS] x'; echo '[SKIP] y' >&2" 1 0) nil 0)
+                        (list "[PASS] x")))
+                  ((equal kind "checked-err-pass")
+                   (goc 30000 (shell-worker "w" "invented stderr pass"
+                                (done-script "w" "echo '[PASS] x'; echo '[PASS] invented' >&2" 0 0) nil 0)
+                        (list "[PASS] x")))
+                  ((equal kind "checked-fail-once")
+                   (goc 30000 (shell-worker "w" "failing worker"
+                                (done-script "w" "echo '[FAIL] tokenizer gcc-O2: boom'" 0 1) nil 0)
+                        (list "[PASS] tokenizer gcc-O2 (")))
+                  ((equal kind "checked-silent")
+                   (goc 30000 (shell-worker "w" "silent death" "exit 3" nil 0)
+                        (list "[PASS] x")))
                   (t (error (cat "unknown pool " kind))))))
     (if (equal kind "inner") nil
       (print (cat "tally fails=" (str (car tally)) " skips=" (str (cdr tally)) " ms=" (str (fx/ (fx- (sys-time-ns) t0) 1000000)))))
@@ -363,6 +390,146 @@
                      (need (s/starts-with (last out (many)) "tally fails=1 skips=0 ") (cat "last line: " (last out (many))))
                      (leftovers (list (cat dir "/scratch") (cat dir "/tmp")) 100)))))
 
+;; ---- Checked results ----
+
+;; Lines of the long checked worker: 30000 verdicts plus one failure.
+(def- checked-many () -> i64 30000)
+
+;; Outcome of one clean worker with these verdict lines and counts, for direct verify-outcomes checks.
+(def- outcome-of ((id str) (lines (list str)) (skips i64) (fails i64) (rc i64)) -> pool/Outcome
+  (pool/make-outcome id rc ""
+    (cat (string-join lines "\n") "\n@@mlm-worker-done " id " skips=" (str skips) " fails=" (str fails) "\n") ""))
+
+;; Outcome with verdicts on stderr only: stdout holds just the completion record.
+(def- outcome-err ((id str) (lines (list str)) (skips i64) (fails i64) (rc i64)) -> pool/Outcome
+  (pool/make-outcome id rc "" (cat "@@mlm-worker-done " id " skips=" (str skips) " fails=" (str fails) "\n")
+    (cat (string-join lines "\n") "\n")))
+
+;; Outcome that keeps a good stdout line beside a verdict on stderr.
+(def- outcome-both ((id str) (out str) (err str) (skips i64) (fails i64) (rc i64)) -> pool/Outcome
+  (pool/make-outcome id rc ""
+    (cat out "\n@@mlm-worker-done " id " skips=" (str skips) " fails=" (str fails) "\n") (cat err "\n")))
+
+;; Problems of one direct verify check on worker id.
+(def- verify-problems ((id str) (o pool/Outcome) (exp (list str))) -> (list str)
+  (pool/verify-outcomes "demo" (list (pool/make-worker id (cat "worker " id) (list "/bin/true") 0))
+                        (list o) (put (map) id exp)))
+
+;; Whether the problems mention this text.
+(def- mentions-p ((problems (list str)) (text str)) -> bool
+  (s/contains (string-join problems "; ") text))
+
+;; Every lie about checks meets the one checked layer, in direct outcomes and in real pools. A verdict on stderr
+;; fulfils nothing and refuses its worker by name even beside a good stdout line, while exact lines and exact
+;; timing prefixes keep a parenthetical skip from standing for another one. The long worker says how the count
+;; treats a [FAIL] on stderr: it's named, and the failure the worker already reported stays the one failure.
+(def- case-checked ((dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((clean (verify-problems "w" (outcome-of "w" (list "[PASS] x") 0 0 0) (list "[PASS] x")))
+         (timing (verify-problems "w" (outcome-of "w" (list "[PASS] tokenizer aarch64 (1 ms): ok") 0 0 0)
+                                  (list "[PASS] tokenizer aarch64 (")))
+         (bare-timing (verify-problems "w" (outcome-of "w" (list "[PASS] tokenizer aarch64 (") 0 0 0)
+                                       (list "[PASS] tokenizer aarch64 (")))
+         (exact-no-timing (verify-problems "w" (outcome-of "w" (list "[PASS] tokenizer aarch64 (1 ms): ok") 0 0 0)
+                                           (list "[PASS] tokenizer aarch64")))
+         (omitted (verify-problems "w" (outcome-of "w" (list "[PASS] tokenizer aarch64 (1 ms): ok") 0 0 0)
+                                   (list "[PASS] tokenizer aarch64 (" "[PASS] tokenizer clang-O2 (")))
+         (duplicated (verify-problems "w" (outcome-of "w" (list "[PASS] x" "[PASS] x") 0 0 0) (list "[PASS] x")))
+         (invented (verify-problems "w" (outcome-of "w" (list "[PASS] x" "[PASS] y") 0 0 0) (list "[PASS] x")))
+         (false-skip (verify-problems "w" (outcome-of "w" (list "[SKIP] tokenizer aarch64: clang not found") 1 0 0)
+                                      (list "[PASS] tokenizer aarch64 (")))
+         (false-pass (verify-problems "w" (outcome-of "w" (list "[PASS] tokenizer aarch64 (1 ms): ok") 0 0 0)
+                                      (list "[SKIP] tokenizer aarch64: clang not found")))
+         (overlapping (verify-problems "w" (outcome-of "w" (list "[PASS] tokenizer aarch64-FAKE (1 ms)") 0 0 0)
+                                       (list "[PASS] tokenizer aarch64 (")))
+         (fake-dot (verify-problems "w" (outcome-of "w" (list "[PASS] tokenizer aarch64.FAKE: bogus") 0 0 0)
+                                    (list "[PASS] tokenizer aarch64 (")))
+         (fake-slash (verify-problems "w" (outcome-of "w" (list "[PASS] tokenizer aarch64/FAKE: bogus") 0 0 0)
+                                      (list "[PASS] tokenizer aarch64 (")))
+         (fake-space (verify-problems "w" (outcome-of "w" (list "[PASS] tokenizer aarch64 FAKE (1 ms)") 0 0 0)
+                                      (list "[PASS] tokenizer aarch64 (")))
+         (foo-bar (verify-problems "w" (outcome-of "w" (list "[PASS] foo bar: ok") 0 0 0) (list "[PASS] foo")))
+         (paren (verify-problems "w" (outcome-of "w" (list "[SKIP] tokenizer aarch64: ld.lld not found (set LLD)") 1 0 0)
+                                 (list "[SKIP] tokenizer aarch64: ld.lld not found (set LLD)")))
+         (paren-fake (verify-problems "w" (outcome-of "w" (list "[SKIP] tokenizer aarch64: ld.lld not found (set EVIL)") 1 0 0)
+                                      (list "[SKIP] tokenizer aarch64: ld.lld not found (set LLD)")))
+         (early-paren (verify-problems "w" (outcome-of "w" (list "[PASS] x (y) z (1 ms)") 0 0 0)
+                                       (list "[PASS] x (y) z (")))
+         (no-verdict (verify-problems "w" (outcome-of "w" (list "[PASS] x") 0 0 0) (list "x")))
+         (stderr-only (verify-problems "w" (outcome-err "w" (list "[PASS] x") 0 0 0) (list "[PASS] x")))
+         (err-skip (verify-problems "w" (outcome-both "w" "[PASS] x" "[SKIP] y" 1 0 0) (list "[PASS] x")))
+         (err-pass (verify-problems "w" (outcome-both "w" "[PASS] x" "[PASS] invented" 0 0 0) (list "[PASS] x")))
+         (err-fail (verify-problems "w" (outcome-both "w" "[PASS] x" "[FAIL] y" 0 1 1) (list "[PASS] x")))
+         (err-skips (verify-problems "w" (outcome-both "w" "[PASS] x" "[PASS-WITH-SKIPS] y" 0 0 0) (list "[PASS] x")))
+         (fail-omits (verify-problems "w" (outcome-of "w" (list "[FAIL] w" "[PASS] x") 0 1 1) (list "[PASS] x" "[PASS] y")))
+         (long-out (cat (s/repeat "[PASS] x\n" (checked-many)) "@@mlm-worker-done w skips=0 fails=0\n"))
+         (long (pool/verify-outcomes "demo" (list (pool/make-worker "w" "worker w" (list "/bin/true") 0))
+                                     (list (pool/make-outcome "w" 0 "" long-out "")) (put (map) "w" (list "[PASS] x"))))
+         (n (checked-many))
+         (_f (fresh dir))
+         (got (sh/exec-env (pool-env (cat dir "/tmp")) (pool-argv "checked-long" dir) ""))
+         (got-omit (sh/exec-env (pool-env (cat dir "/tmp")) (pool-argv "checked-omit" dir) ""))
+         (got-invent (sh/exec-env (pool-env (cat dir "/tmp")) (pool-argv "checked-invent" dir) ""))
+         (got-skip (sh/exec-env (pool-env (cat dir "/tmp")) (pool-argv "checked-err-skip" dir) ""))
+         (got-pass (sh/exec-env (pool-env (cat dir "/tmp")) (pool-argv "checked-err-pass" dir) "")))
+    (verdict "checked results" "stdout alone fulfils a check, every verdict on stderr refuses its worker by name, exact lines and timing prefixes refuse lookalikes, 30000 lines don't overflow, and the real checked pools fail on tally and exit"
+      (append (need (null clean) "clean worker has problems")
+              (need (null timing) "an exact timing prefix doesn't match its own line")
+              (need (mentions-p exact-no-timing "expected check") "an exact line swallows a timing suffix")
+              (need (mentions-p bare-timing "expected check") "a bare timing prefix counts as a result")
+              (need (and (fx= (len omitted) 1) (mentions-p omitted "clang-O2")) "omitted check passes, or the timing line doesn't count")
+              (need (mentions-p duplicated "unexpected verdict") "duplicated check passes")
+              (need (mentions-p invented "unexpected verdict") "invented check passes")
+              (need (mentions-p false-skip "expected check") "false skip passes")
+              (need (mentions-p false-pass "expected check") "false pass passes")
+              (need (mentions-p overlapping "expected check") "overlapping-prefix check passes")
+              (need (mentions-p fake-dot "expected check") "aarch64.FAKE passes")
+              (need (mentions-p fake-slash "expected check") "aarch64/FAKE passes")
+              (need (mentions-p fake-space "expected check") "aarch64 FAKE passes")
+              (need (mentions-p foo-bar "expected check") "foo bar passes as foo")
+              (need (null paren) "a skip that names LLD doesn't match itself")
+              (need (mentions-p paren-fake "expected check") "a different parenthetical passes as the expected skip")
+              (need (mentions-p early-paren "earlier") "a timing prefix with an earlier paren isn't refused")
+              (need (mentions-p no-verdict "no verdict line") "an expected check that isn't a verdict isn't refused")
+              (need (and (mentions-p stderr-only "expected check")
+                         (mentions-p stderr-only "[FAIL] demo worker w: printed a verdict on stderr: [PASS] x"))
+                    "a verdict on stderr satisfies a check, or isn't refused by name")
+              (need (equal err-skip (list "[FAIL] demo worker w: printed a verdict on stderr: [SKIP] y"))
+                    "a planted skip on stderr isn't the one named refusal")
+              (need (equal err-pass (list "[FAIL] demo worker w: printed a verdict on stderr: [PASS] invented"))
+                    "an invented pass on stderr isn't the one named refusal")
+              (need (equal err-fail (list "[FAIL] demo worker w: printed a verdict on stderr: [FAIL] y"))
+                    "a failure on stderr isn't the one named refusal")
+              (need (mentions-p err-skips "printed a verdict on stderr: [PASS-WITH-SKIPS] y")
+                    "a pass-with-skips on stderr isn't refused by name")
+              (need (mentions-p fail-omits "expected check") "failing worker hides an omitted check")
+              (need (fx= (len long) (fx- n 1)) (cat (str (len long)) " problems for 30000 duplicates"))
+              (need (fx= (at got 0) 1) (cat "checked pool exit " (str (at got 0)) ", want 1"))
+              (lacks (cat (at got 1) (at got 2))
+                     (list "tally fails=1 skips=0" "[FAIL] demo long failure: printed a verdict on stderr: [FAIL] w"))
+              (need (fx= (at got-omit 0) 1) (cat "omitting pool exit " (str (at got-omit 0)) ", want 1"))
+              (lacks (cat (at got-omit 1) (at got-omit 2)) (list "expected check" "tally fails=1 skips=0"))
+              (need (fx= (at got-invent 0) 1) (cat "inventing pool exit " (str (at got-invent 0)) ", want 1"))
+              (lacks (cat (at got-invent 1) (at got-invent 2)) (list "unexpected verdict" "tally fails=1 skips=0"))
+              (need (fx= (at got-skip 0) 1) (cat "planted-skip pool exit " (str (at got-skip 0)) ", want 1"))
+              (lacks (cat (at got-skip 1) (at got-skip 2))
+                     (list "[FAIL] demo planted skip: printed a verdict on stderr: [SKIP] y" "tally fails=1 skips=0"))
+              (need (fx= (at got-pass 0) 1) (cat "invented-stderr-pass pool exit " (str (at got-pass 0)) ", want 1"))
+              (lacks (cat (at got-pass 1) (at got-pass 2))
+                     (list "[FAIL] demo invented stderr pass: printed a verdict on stderr: [PASS] invented" "tally fails=1 skips=0"))
+              (leftovers (list (cat dir "/scratch") (cat dir "/tmp")) 100)))))
+
+;; A worker that already failed is one failure, not one per missing check it could not print; a passing worker that
+;; omits a check still fails once.
+(def- case-count-once ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((fail (pool-run "checked-fail-once" (cat dir "/failing") nil 1 nil
+                         (list "[FAIL] tokenizer gcc-O2: boom" "expected check" "tally fails=1 skips=0")))
+         (dead (pool-run "checked-silent" (cat dir "/silent") nil 1 nil
+                         (list "died before it finished" "expected check" "tally fails=1 skips=0")))
+         (omit (pool-run "checked-omit" (cat dir "/omitting") nil 1 nil
+                         (list "expected check" "tally fails=1 skips=0"))))
+    (verdict "checked count" "a failed or dead worker counts once whatever checks it missed, a passing worker that omits one still fails"
+             (append (car fail) (car dead) (car omit)))))
+
 ;; ---- Records of worker groups ----
 
 ;; Runs the janitor with functions in the place of every command that ends or removes something, so nothing gets a signal
@@ -557,7 +724,8 @@
         (list "negative worker limit" "touch \"$1/ran\"" "limit below one second for worker w")
         (list "nonadjacent duplicate id" "touch \"$1/ran\"; echo '[PASS] x'; echo '@@mlm-worker-done w skips=0 fails=0'" "duplicate worker id w")))
 
-;; Complete results of a worker that must report the checks of audit-wants: name, script, text. All but the last are refused.
+;; Complete results of a worker that must report the checks of audit-wants on stdout: name, script, text. All but
+;; the last are refused, and the pool itself refuses the stderr rows, even when the audit is happy with stdout.
 (def- audit-rows () -> (list (list str))
   (let ((rec (lambda ((skips str)) (cat "; echo '@@mlm-worker-done w skips=" skips " fails=0'"))))
     (list (list "check left out" (cat "echo '[PASS] tiers: 3 records'" (rec "0")) "reported no result for: [PASS] NaN words")
@@ -567,7 +735,12 @@
                 "reported an unexpected result: [PASS] more")
           (list "skip in the place of a check" (cat "echo '[PASS] tiers: 3 records'; echo '[SKIP] NaN words'" (rec "1"))
                 "reported no result for: [PASS] NaN words")
-          (list "every check in another order" (cat "echo '[PASS] NaN words' >&2; echo '[PASS] tiers: 3 records'" (rec "0"))
+          (list "skip on stderr beside every check"
+                (cat "echo '[PASS] tiers: 3 records'; echo '[PASS] NaN words'; echo '[SKIP] hidden' >&2" (rec "1"))
+                "[FAIL] demo worker: printed a verdict on stderr: [SKIP] hidden")
+          (list "check only on stderr" (cat "echo '[PASS] tiers: 3 records'; echo '[PASS] NaN words' >&2" (rec "0"))
+                "[FAIL] demo worker: printed a verdict on stderr: [PASS] NaN words")
+          (list "every check in another order" (cat "echo '[PASS] NaN words'; echo '[PASS] tiers: 3 records'" (rec "0"))
                 "tally fails=0 skips=0"))))
 
 ;; The checks that the worker of an audit row must report.
@@ -589,7 +762,8 @@
                        ((equal name "nonadjacent duplicate id") (list w (quick "b") w)) (t (list w)))))
          (r (if (has-row name (audit-rows))
               (pool/run-checked-pool "demo" scratch 2 30000 300 make
-                                     (lambda ((_w pool/Worker) (lines (list str))) -> str (pool/check-problem (audit-wants) lines)))
+                                     (lambda ((_w pool/Worker) (lines (list str))) -> str (pool/check-problem (audit-wants) lines))
+                                     nil)
               (pool/run-pool "demo" scratch 2 30000 300 make))))
     (print (cat "tally fails=" (str (car r)) " skips=" (str (cdr r))))
     (if (fx= (car r) 0) 0 1)))
@@ -655,8 +829,8 @@
     (verdict "refused results" (cat (str n) " faults in output, records and result lists end with exit 1, ordinary failures are counted")
              (append (report-boundary-problems (report-boundaries)) (run "--row" (fault-table) 1) (run "--list" (list-faults) 1)
                      (run "--row" (list (nth 0 rows) (nth 1 rows) (nth 2 rows) (nth 3 rows) (nth 4 rows) (nth 5 rows)) 1)
-                     (run "--row" (list (nth 0 audits) (nth 1 audits) (nth 2 audits) (nth 3 audits)) 1)
-                     (run "--row" (list (nth 6 rows) (nth 7 rows) (nth 4 audits)) 0)
+                     (run "--row" (list (nth 0 audits) (nth 1 audits) (nth 2 audits) (nth 3 audits) (nth 4 audits) (nth 5 audits)) 1)
+                     (run "--row" (list (nth 6 rows) (nth 7 rows) (nth 6 audits)) 0)
                      (run "--row" (list (nth 8 rows) (nth 9 rows) (nth 10 rows)) 1)
                      (run "--list" (list (list "correct results" "" "tally fails=0 skips=0")) 0)
                      (leftovers (list dir) 0)))))
@@ -804,7 +978,7 @@
 
 ;; The cases in report order.
 (def- cases () -> (list str)
-  (list "hung" "deadline" "orphan" "nested" "signals" "tmpdir" "paths" "no-setsid" "cleanup" "lines" "records" "results" "jobs"))
+  (list "hung" "deadline" "orphan" "nested" "signals" "tmpdir" "paths" "no-setsid" "cleanup" "lines" "checked" "count-once" "records" "results" "jobs"))
 
 ;; Run one case in its own directory and return its failures.
 (def- run-case ((name str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -812,7 +986,8 @@
     ((equal name "hung") (case-hung dir)) ((equal name "deadline") (case-deadline dir)) ((equal name "orphan") (case-orphan dir))
     ((equal name "nested") (case-nested dir)) ((equal name "signals") (case-signals dir)) ((equal name "tmpdir") (case-tmpdir dir))
     ((equal name "paths") (case-paths dir)) ((equal name "no-setsid") (case-no-setsid dir)) ((equal name "cleanup") (case-cleanup dir))
-    ((equal name "lines") (case-lines dir)) ((equal name "records") (case-records dir)) ((equal name "results") (case-results dir))
+    ((equal name "lines") (case-lines dir)) ((equal name "checked") (case-checked dir)) ((equal name "records") (case-records dir))
+    ((equal name "count-once") (case-count-once dir)) ((equal name "results") (case-results dir))
     ((equal name "jobs") (case-jobs dir)) (t (error (cat "unknown case " name)))))
 
 ;; Job specs of the cases. They run beside each other but not in the pool under test.

@@ -152,8 +152,8 @@
      (list (list "suite_pool hung workers") (list "suite_pool pool deadline") (list "suite_pool lost supervisor")
            (list "suite_pool nested pools") (list "suite_pool parent signals") (list "suite_pool hostile tmpdir")
            (list "suite_pool no setsid") (list "suite_pool cleanup failure") (list "suite_pool long output")
-           (list "suite_pool group records") (list "suite_pool refused results") (list "suite_pool job budget")
-           (list "suite_pool checked paths") (list "suite_pool:")))
+           (list "suite_pool checked results") (list "suite_pool group records") (list "suite_pool refused results")
+           (list "suite_pool job budget") (list "suite_pool checked paths") (list "suite_pool:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
