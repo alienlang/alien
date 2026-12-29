@@ -10,6 +10,7 @@
   (import db_mobile.step_state :as ss)
   (import db_mobile.step_local :as loc)
   (import db_mobile.step_core :as core)
+  (import db_mobile.step_full :as fstep)
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
   (export test-checkpoint-and-reopen test-read-only-degraded test-ckpt-read-chunk-i61-wrap test-full-dur-out-of-order-flush)
@@ -65,6 +66,34 @@
            (fx/chk "low-storage-ro" (and (wire/ok (cdr ro-oe))
                                       (not (fx/list-bool (cdr ro-oe) 0)) (fx/list-bool (cdr ro-oe) 1))))))
 
+  ;; What a handle must report once it is poisoned: its healthy statistics with the poisoned phase
+  ;; and flag.
+  (def- as-poisoned ((healthy pr/Msg)) -> pr/Mv
+    (let* ((xs (or (sc/mv-as-list (pr/msg-body healthy)) (vec)))
+           (handle (or (sc/mv-as-list (vec-ref xs 0)) (vec))))
+      (pr/MvList
+        (vec-set xs 0
+          (pr/MvList
+            (vec-set (vec-set handle 0 (pr/MvInt (core/PHASE-POISONED))) 5 (pr/MvBool t)))))))
+
+  ;; After a failed write only the status requests of a full handle still answer.
+  (def- poisoned-stats () -> bool
+    (let* ((made (car (fx/f-call (fx/full-state) (wire/fast-notes "salt0003"))))
+           (ready (car (fx/run-steps fx/f-call made (wire/write-op (wire/note-insert 1 "a" 1))
+                         (list (wire/persisted 1) (wire/flushed 1)
+                               (wire/write-op (wire/note-insert 2 "b" 2))))))
+           (bad (car (fx/f-call ready (wire/request (pr/OP-PERSIST-FAILED) (pr/MvNull)))))
+           (stats (lambda ((st fstep/FullState)) -> pr/Msg
+                    (cdr (fx/f-call st (wire/request (pr/OP-STATS) (pr/MvNull))))))
+           (healthy (stats ready)) (poisoned (stats bad)))
+      (and (fx/check-count "stats of a healthy handle" healthy 0 8)
+           (fx/check-ok "stats of a poisoned handle" poisoned)
+           (fx/chk "poisoning changes only the phase and the flag"
+                   (equal (pr/msg-body poisoned) (as-poisoned healthy)))
+           (fx/check-ok "read of a healthy handle" (cdr (fx/f-call ready (wire/get-note 1))))
+           (fx/check-status "read of a poisoned handle" (cdr (fx/f-call bad (wire/get-note 1)))
+                            (sc/STATUS-HANDLE-POISONED)))))
+
   ;; Boolean tag of one reply cell, or -1 when the cell is missing or not a MvBool. Unlike fx/list-bool, a wrong-typed
   ;; or missing flag never reads as false.
   (def- flag-tag ((m pr/Msg) (idx i64)) -> i64
@@ -87,7 +116,8 @@
                                       (fx= (flag-tag (cdr r) 0) (if writable 1 0))
                                       (fx= (flag-tag (cdr r) 1) (if degraded 1 0))
                                       (eq (core/corestate-dur-degraded (car r)) degraded))))))
-      (and (flags "begin weak adapter" weak nil t) (flags "begin matching adapter" full t nil)
+      (and (poisoned-stats)
+           (flags "begin weak adapter" weak nil t) (flags "begin matching adapter" full t nil)
            (flags "end weak adapter" end nil t))))
 
   ;; Exercise the chunk handler directly, including offsets near the i61 boundary.
@@ -111,6 +141,25 @@
            (fx/chk "ckpt-read-chunk mid-to-eof slice & done=true" (and (equal (fx/list-bytes r-mid 0) "_CKPT") (fx/list-bool r-mid 2)))
            (fx/chk "ckpt-read-chunk partial slice & done=false" (and (equal (fx/list-bytes r-part 0) "HELLO") (not (fx/list-bool r-part 2)))))))
 
+  ;; In normal mode the local profile holds the highest of two early flushes and applies it with the
+  ;; append that it waits for.
+  (def- local-held-flush ((first i64) (second i64)) -> bool
+    (let* ((w (fx/run-steps fx/l-call (fx/local-state)
+                (wire/create-notes 0 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) 1 "salt0004" 1)
+                (list (wire/write-op (wire/note-insert 1 "a" 1))
+                      (wire/write-op (wire/note-insert 2 "b" 2)))))
+           (early (car (fx/run-steps fx/l-call (car w) (wire/flushed first)
+                         (list (wire/flushed second)))))
+           (p1 (fx/l-call early (wire/persisted 1))) (p2 (fx/l-call (car p1) (wire/persisted 2))))
+      (and (fx/check-int "local-ooo second lsn" (cdr w) 0 2)
+           (fx/chk "local-ooo highest flush held" (fx= (ss/corestate-pending-flush-lsn early) 2))
+           (fx/check-int "local-ooo first append" (cdr p1) 0 1)
+           (fx/check-int "local-ooo not flushed" (cdr p1) 1 0)
+           (fx/chk "local-ooo still held" (fx= (ss/corestate-pending-flush-lsn (car p1)) 2))
+           (fx/check-int "local-ooo published" (cdr p2) 0 2)
+           (fx/check-int "local-ooo durable" (cdr p2) 1 2)
+           (fx/chk "local-ooo nothing held" (fx= (ss/corestate-pending-flush-lsn (car p2)) 0)))))
+
   ;; Verify DUR-MODE-FULL drains held out-of-order OP-FLUSHED when OP-PERSISTED arrives (Wave 6A H1).
   (def test-full-dur-out-of-order-flush () -> bool
     (let* ((st0 (fx/core-state))
@@ -119,7 +168,8 @@
            (lsn1 (fx/list-int (cdr r-w1) 0)) (r-fl (fx/c-call (car r-w1) (wire/flushed lsn1)))
            (st3 (car r-fl)) (r-p1 (fx/c-call st3 (wire/persisted lsn1)))
            (st4 (car r-p1)) (r-get (fx/c-call st4 (wire/get-note 10))))
-      (and (fx/check-ok "full-ooo create ok" (cdr r-cr)) (fx/chk "full-ooo write lsn=1" (fx= lsn1 1))
+      (and (local-held-flush 2 1) (local-held-flush 1 2)
+           (fx/check-ok "full-ooo create ok" (cdr r-cr)) (fx/chk "full-ooo write lsn=1" (fx= lsn1 1))
            (fx/chk "full-ooo early OP-FLUSHED held (pub=0, df=0)"
                 (and (wire/ok (cdr r-fl)) (fx= (fx/list-int (cdr r-fl) 0) 0) (fx= (fx/list-int (cdr r-fl) 1) 0)
                      (fx= (ss/corestate-pending-flush-lsn st3) 1)))
