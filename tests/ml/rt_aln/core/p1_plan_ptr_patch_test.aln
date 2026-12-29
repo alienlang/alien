@@ -516,6 +516,7 @@
     (demo-run x id ps 0)
     (no "NULL input" 1 0 0 'null-ptr) (no "NULL output" 6 0 0 'null-ptr)
     (no "last fixnum address" 0 0 (- (top) 4) 'addr-range) (no "address 2^60" 0 0 (top) 'addr-range)
+    (refused "mid address space" x id ps (alter (alter rows 0 0 576460752303423488) 1 0 0) 'null-ptr 1)
     (no "address 2^61 + a" 0 0 (+ (* 2 (top)) a) 'addr-range) (no "end of the address space" 3 0 (- (u64-top) 15) 'addr-range)
     (no "misaligned input" 2 0 (fx+ a 2) 'misaligned) (no "misaligned u64 output" 6 0 (fx+ (nth 6 ps) 4) 'misaligned)
     (no "empty input" 0 1 0 'zero-size) (no "empty output" 5 1 0 'zero-size)

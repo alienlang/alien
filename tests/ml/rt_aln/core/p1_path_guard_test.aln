@@ -62,6 +62,10 @@
 (def- xs ((n i64)) -> str
   (xs-loop n "x"))
 
+;; A path with n nested 30-char segments below prefix; a 97-segment nest builds a 3062-byte path under a short prefix.
+(def- deep-nest ((prefix str) (n i64)) -> str
+  (if (= n 0) prefix (deep-nest (cat prefix "/" (xs 30)) (fx- n 1))))
+
 ;; A path in the main fixture tree.
 (def- p ((f Fix) (name str)) -> str
   (cat (Fix-base f) "/" name))
@@ -186,6 +190,11 @@
 (def- policy-err () -> str
   (cat "ERR_INVALID_ARG|path must be relative to the session dir or under an allowed root "
        "(session dir, /tmp, $TMPDIR, $ALIEN_ML_PATH_ROOTS), without '..'"))
+
+;; The walk refusal, exact: a path that passes the precheck but can't be opened under its root.
+(def- walk-err () -> str
+  (cat "ERR_IO|path is not reachable under its root "
+       "(missing, inaccessible, or crosses a symlink)"))
 
 ;; The refusal a closed policy gives every verb.
 (def- closed-err () -> str
@@ -354,7 +363,9 @@
                                 (reads? pol (xs 256)) (reads? pol (cat (xs 256) "/x.txt"))
                                 (reads? pol (cat (sess f) "/" (xs 256) "/x.txt"))))
                    "empty, NUL, trailing slash and overlong spellings are refused"))
-         (st2 (chk st1 (and (not (reads? pol "fifo")) (not (reads? pol "sub"))
+         (st0b (chk st1 (equal (read-err pol (deep-nest (sess f) 97)) (walk-err))
+                    "a 3000-char path passes the precheck and dies in the walk, not the precheck"))
+         (st2 (chk st0b (and (not (reads? pol "fifo")) (not (reads? pol "sub"))
                             (not (reads? pol (sp f "fifo"))))
                    "a FIFO and a directory aren't regular files"))
          (walk (cat "ERR_IO|path is not reachable under its root "
