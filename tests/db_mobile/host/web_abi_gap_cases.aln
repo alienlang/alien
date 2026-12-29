@@ -1,0 +1,121 @@
+;;; Paired boundary checks over the shipped Web host and shared ABI handle table.
+;;; The host runner compares exact diagnostics; foreign buffers include sentinel bytes.
+(import web_host_codec :as wc)
+(import web_host_state :as ws)
+(import db_mobile.ffi_slot :as sl)
+
+;; Report an exact mismatch without throwing, so planted faults must exit cleanly.
+(def- chk ((label str) (got i64) (want i64)) -> bool !io
+  (if (fx= got want) t
+    (progn (print (cat "[FAIL] " label " want=" (str want) " got=" (str got))) nil)))
+
+;; All checkpoint refusals sit beside the closest accepted boundary.
+(def- checkpoint () -> bool !io
+  (and
+    (chk "chunk-total control" (ws/web-check-ckpt-chunk 0 1 1 -1 1 0) 0)
+    (chk "chunk-total" (ws/web-check-ckpt-chunk 0 1 2 -1 1 0) -1)
+    (chk "chunk-expected control" (ws/web-check-ckpt-chunk 0 1 1 1 1 0) 0)
+    (chk "chunk-expected" (ws/web-check-ckpt-chunk 0 1 1 0 1 0) -2)
+    (chk "chunk-negative-length control" (ws/web-check-ckpt-chunk 1 0 1 1 1 1) 0)
+    (chk "chunk-negative-length" (ws/web-check-ckpt-chunk 2 -1 1 1 1 1) -3)
+    (chk "chunk-negative-offset control" (ws/web-check-ckpt-chunk 0 1 1 1 1 0) 0)
+    (chk "chunk-negative-offset" (ws/web-check-ckpt-chunk -1 1 1 1 1 0) -4)
+    (chk "chunk-overrun control" (ws/web-check-ckpt-chunk 0 1 1 1 1 0) 0)
+    (chk "chunk-overrun" (ws/web-check-ckpt-chunk 1 1 1 1 1 0) -4)))
+
+;; Negative slot counts and reservations must refuse before byte-budget arithmetic.
+(def- admission () -> bool !io
+  (and (chk "admission-slots control" (ws/web-admission-check 0 1 0 0 0 0) 0)
+       (chk "admission-slots" (ws/web-admission-check -1 1 0 0 0 0) -1)
+       (chk "admission-reserved control" (ws/web-admission-check 0 1 0 0 0 1) 0)
+       (chk "admission-reserved" (ws/web-admission-check 0 1 -1 0 0 1) -2)))
+
+;; Fill a foreign buffer with a guard value to expose writes after a refusal.
+(def- fill! ((b int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 b i 165) (fill! b (fx+ i 1) n))))
+
+;; Compare every guard byte rather than just the first byte after an output span.
+(def- intact ((b int) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 b i) 165) (intact b (fx+ i 1) n))))
+
+;; Pin encoded fit and invalid-call output preservation.
+(def- names ((b int) (o int)) -> bool (!io !ffi)
+  (and (progn (ffi-write-bytes b 1 "Z") (fill! o 0 32)
+         (and (chk "name-fit control" (wc/web-encode-name b 1 o 2) 2)
+              (equal (ffi-read-str o 2) "+z") (intact o 2 32)))
+       (progn (fill! o 0 32)
+         (and (chk "name-fit" (wc/web-encode-name b 1 o 1) -1) (intact o 0 32)))))
+
+;; A minimal ADML frame yields exact metadata; rejected spans never write output.
+(def- frame ((b int) (o int) (n i64) (cap i64) (want i64) (label str)) -> bool (!io !ffi)
+  (fill! o 0 32)
+  (let ((rc (wc/web-check-adml-frame b n 1 9 o cap)))
+    (and (chk label rc want)
+         (if (fx= want 0)
+           (and (fx= (ffi-read-u32 o 0) 7) (fx= (ffi-read-u32 o 4) 0)
+                (fx= (ffi-read-i64-fx o 8) 9) (intact o 16 32))
+           (intact o 0 32)))))
+
+;; Header and output bounds precede frame-length consistency; all buffers are physically large.
+(def- frames ((b int) (o int)) -> bool (!io !ffi)
+  (ffi-zeroize! b 128)
+  (wc/write-u32-le! b 4 7) (ffi-write-u64 b 8 9)
+  (and (frame b o 24 16 0 "frame-input control")
+       (frame b o 23 16 -1 "frame-input")
+       (frame b o 24 16 0 "frame-output control")
+       (frame b o 24 15 -1 "frame-output")
+       (frame b o 24 16 0 "frame-length-code control")
+       (frame b o 25 16 -2 "frame-length-code")))
+
+;; The kind byte is only available at byte length nine, even if backing memory is larger.
+(def- kind ((b int)) -> bool (!io !ffi)
+  (wc/write-u32-le! b 0 1397572673) (ffi-write-u8 b 8 6)
+  (and (chk "kind-header control" (wc/web-seg-kind 1 b 9 42) 6)
+       (chk "kind-header" (wc/web-seg-kind 1 b 8 42) 42)))
+
+;; Read back an idle slot payload, exposing both missing handles and illicit state changes.
+(def- payload ((tb (sl/FfiSlotTable i64)) (h i64)) -> i64
+  (let* ((r (sl/ffi-table-get-for-exec tb h)) (slot (cdr r)))
+    (if (null slot) (car r) (sl/ffislot-payload slot))))
+
+;; Fill slots through the public allocator, retaining the table for the boundary call.
+(def- opened ((tb (sl/FfiSlotTable i64)) (n i64)) -> (sl/FfiSlotTable i64)
+  (if (fx= n 0) tb (opened (car (sl/ffi-table-open tb n)) (fx- n 1))))
+
+;; Empty tables clamp to one slot, and an oversized request clamps to 64 slots.
+(def- allocation () -> bool !io
+  (let* ((one (sl/ffi-table-open (sl/ffi-table-empty 1) 10))
+         (zero (sl/ffi-table-open (sl/ffi-table-empty 0) 10))
+         (near (opened (sl/ffi-table-empty 65) 63))
+         (last (sl/ffi-table-open near 20))
+         (full (sl/ffi-table-open (car last) 30)))
+    (and (chk "slot-clamp control" (cdr one) 1)
+         (chk "slot-clamp" (cdr zero) 1)
+         (chk "slot-clamp payload" (payload (car zero) 1) 10)
+         (chk "slot-limit control" (cdr last) 64)
+         (chk "slot-limit" (cdr full) -9)
+         (chk "slot-limit preserved" (payload (car full) 64) 20))))
+
+;; Short replies poison, pending slots resist idle replacement, and negative read capacity wins.
+(def- replies () -> bool !io
+  (let* ((o (sl/ffi-table-open (sl/ffi-table-empty 2) 10)) (tb (car o))
+         (valid (sl/ffi-table-commit-exec tb 1 20 "rrrrrrrrrrrrrrrrrrrrr" nil))
+         (short (sl/ffi-table-commit-exec tb 1 20 "rrrrrrrrrrrrrrrrrrrr" nil))
+         (idle (sl/ffi-table-replace-idle tb 1 30))
+         (pending (sl/ffi-table-replace-idle (car valid) 1 30)))
+    (and (chk "reply-minimum control" (cdr valid) 21)
+         (chk "reply-minimum" (cdr short) -7)
+         (chk "reply-minimum state" (car (sl/ffi-table-get-for-exec (car short) 1)) -7)
+         (chk "replace-pending control" (payload idle 1) 30)
+         (chk "replace-pending" (car (sl/ffi-table-get-for-exec pending 1)) -6)
+         (equal (sl/ffi-table-check-read pending 1 21) (cons 21 "rrrrrrrrrrrrrrrrrrrrr"))
+         (chk "read-capacity control" (car (sl/ffi-table-check-read tb 1 0)) -5)
+         (chk "read-capacity" (car (sl/ffi-table-check-read tb 1 -1)) -4))))
+
+;; Run all paired checks and return a clean status, with one exact failure diagnostic.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((b (ffi-alloc-buf 128)) (o (ffi-alloc-buf 32))
+         (ok (and (checkpoint) (admission) (names b o) (frames b o) (kind b)
+                  (allocation) (replies))))
+    (ffi-free-buf b 128) (ffi-free-buf o 32)
+    (if ok (progn (print "[PASS] web ABI gap pairs") 0) 1)))
