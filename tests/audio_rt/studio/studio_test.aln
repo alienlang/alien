@@ -13,7 +13,7 @@
 (import audio_rt.midi_ump :as midi)
 (import audio_rt.nodes_studio :as nst)
 (import audio_rt.sched :as sc)
-(import audio_rt_ref_helpers :only (start setp run-block near-abs))
+(import audio_rt_ref_helpers :only (start setp run-block near-abs f64v collect poke))
 (import audio_rt_host_helpers :only (repo-root))
 (import bridges.leaf_suite_helpers :only (need! plant! each all-p first-p map-l range-l))
 
@@ -95,6 +95,261 @@
                                 (near-abs (nth 60 r) -0.375 0.00001) (near-abs (nth 61 r) -0.375 0.00001))
                            "wet half-sample delay splits one impulse across exactly two adjacent samples"))
             t)) (list nil t))
+  0)
+
+;; Channel-voice payloads beyond Note On/Off, pinned here by hand math.
+;; Each remaining op has its own data-byte shape and divisor, and the
+;; one-byte 0xC0/0xD0 rows send a second data byte to show that running
+;; status survives them. MIDI 1.0 u7 = v/127; pitch raw = msb*128 + lsb,
+;; centered at 8192.
+(def- test-midi-channel-voice-contracts () -> i64
+  (let ((evs (lambda ((bs (list i64))) -> (list midi/MidiEvent)
+               (cdr (midi/midi1-parse-bytes (midi/midi1-init) bs)))))
+    (assert-true (equal (evs (list 128 60 64))
+                        (list (midi/MidiNoteOff 0 0 60 (f64/ 64.0 127.0) 64)))
+                 "MIDI1 0x80 NoteOff carries note + u7 velocity")
+    (assert-true (equal (evs (list 160 60 64))
+                        (list (midi/MidiPolyPress 0 0 60 (f64/ 64.0 127.0))))
+                 "MIDI1 0xA0 PolyPress uses pressure byte, not note")
+    (assert-true (equal (evs (list 176 7 100))
+                        (list (midi/MidiCC 0 0 7 (f64/ 100.0 127.0) 100)))
+                 "MIDI1 0xB0 CC keeps controller number and u7 value distinct")
+    (assert-true (equal (evs (list 192 5 7)) (list (midi/MidiProg 0 0 5) (midi/MidiProg 0 0 7)))
+                 "MIDI1 0xC0 completes on one data byte and keeps running status")
+    (assert-true (equal (evs (list 208 64 32))
+                        (list (midi/MidiChanPress 0 0 (f64/ 64.0 127.0))
+                              (midi/MidiChanPress 0 0 (f64/ 32.0 127.0))))
+                 "MIDI1 0xD0 reads one data byte and keeps running status")
+    (assert-true (and (equal (evs (list 224 0 64)) (list (midi/MidiPitchBend 0 0 0.0 8192)))
+                      (equal (evs (list 224 1 64))
+                             (list (midi/MidiPitchBend 0 0 (f64/ 1.0 8191.0) 8193)))
+                      (equal (evs (list 224 127 31))
+                             (list (midi/MidiPitchBend 0 0 (f64/ -4097.0 8192.0) 4095))))
+                 "MIDI1 0xE0 PitchBend raw is msb*128+lsb centered at 8192, with divisors 8191 above and 8192 below"))
+  0)
+
+;; UMP packet shapes: MT2 is one word, MT4 is two words, MT5 is four words.
+;; The wire suite doesn't cover MT2 PitchBend or an ignored MT2 op, and it
+;; doesn't reach the MT4 per-note bend, CC, or Program paths. These rows pin
+;; each of those paths directly, including both pb32 divisors.
+(def- test-midi-ump-contracts () -> i64
+  (assert-true (and (fx= (midi/ump-packet-words (fxshl 2 28)) 1)
+                    (fx= (midi/ump-packet-words (fxshl 4 28)) 2)
+                    (fx= (midi/ump-packet-words (fxshl 5 28)) 4))
+               "UMP word counts are 1/2/4 for MT 2/4/5")
+  (let ((pb2 (fxor (fxshl 2 28) (fxor (fxshl 14 20) 64))))
+    (assert-true (equal (midi/ump-parse-words (list pb2))
+                        (list (midi/MidiPitchBend 0 0 0.0 8192)))
+                 "UMP MT2 op 14 decodes PitchBend, not silence")
+    ;; 544210944 is 0x20700000: message type 2 with op 7 in bits 20..23.
+    (assert-true (null (midi/ump-parse-words (list 544210944)))
+                 "UMP MT2 op 7 is not a channel event and is ignored"))
+  (let* ((w0bend (fxor (fxshl 4 28)
+                       (fxor (fxshl 5 24) (fxor (fxshl 6 20) (fxor (fxshl 2 16) (fxshl 60 8))))))
+         (w0cc (fxor (fxshl 4 28)
+                     (fxor (fxshl 5 24) (fxor (fxshl 11 20) (fxor (fxshl 2 16) (fxshl 7 8))))))
+         (w0prog (fxor (fxshl 4 28)
+                       (fxor (fxshl 5 24) (fxor (fxshl 12 20) (fxor (fxshl 2 16) (fxshl 0 8)))))))
+    ;; The center alone can't see either divisor. A quarter of the range
+    ;; below it gives exactly -0.5 over 2147483648, while the matching word
+    ;; above it uses 2147483647, so it lands just past +0.5.
+    (assert-true (and (equal (midi/ump-parse-words (list w0bend 2147483648))
+                             (list (midi/MidiPerNoteBend 5 2 60 0.0)))
+                      (equal (midi/ump-parse-words (list w0bend 1073741824))
+                             (list (midi/MidiPerNoteBend 5 2 60 -0.5)))
+                      (equal (midi/ump-parse-words (list w0bend 3221225472))
+                             (list (midi/MidiPerNoteBend 5 2 60 (f64/ 1073741824.0 2147483647.0)))))
+                 "UMP MT4 op 6 pb32: center 0, -0.5 over 2147483648 below, 1073741824/2147483647 above")
+    (assert-true (equal (midi/ump-parse-words (list w0cc 4294967295))
+                        (list (midi/MidiCC 5 2 7 1.0 4294967295)))
+                 "UMP MT4 op 11 keeps CC value, not PolyPress pressure")
+    ;; Bit 31 and every low bit are set, so only program 85 can survive.
+    (assert-true (equal (midi/ump-parse-words
+                         (list w0prog (fxor (fxshl 1 31) (fxor (fxshl 85 24) 16777215))))
+                        (list (midi/MidiProg 5 2 85)))
+                 "UMP MT4 op 12 programs from bits 24..30, ignoring bit 31 and the low 24 bits")
+    (assert-true (null (midi/ump-parse-words (list w0bend)))
+                 "truncated MT4 packet is ignored"))
+  0)
+
+;; MPE allocation, zones, expression clamps and controller numbers.
+;; The rows cover key packing, note frequency, velocity and bend clamps,
+;; and the exact effects of CC74, CC123 and CC121.
+(def- test-mpe-contracts () -> i64
+  (assert-true (and (midi/mpe-is-member-channel (midi/mpe-init 1) 15)
+                    (not (midi/mpe-is-member-channel (midi/mpe-init 1) 0)))
+               "default Lower zone holds ch 15 but not ch 0")
+  (let* ((lo (midi/mpe-set-zones (midi/mpe-init 1) 99 99))
+         (hi (midi/mpe-set-zones (midi/mpe-init 1) 0 99))
+         (split (midi/mpe-set-zones (midi/mpe-init 1) 10 10))
+         (neg (midi/mpe-set-zones (midi/mpe-init 1) -1 -1)))
+    (assert-true (and (fx= (midi/mpealloc-lower-members lo) 15) (fx= (midi/mpealloc-upper-members lo) 0)
+                      (fx= (midi/mpealloc-lower-members hi) 0) (fx= (midi/mpealloc-upper-members hi) 15)
+                      (fx= (midi/mpealloc-lower-members neg) 0) (fx= (midi/mpealloc-upper-members neg) 0))
+                 "Lower and Upper can each reach 15 members, and negative counts clamp to 0")
+    (assert-true (and (fx= (midi/mpealloc-lower-members split) 10)
+                      (fx= (midi/mpealloc-upper-members split) 4)
+                      (midi/mpe-is-member-channel split 10) (midi/mpe-is-member-channel split 11)
+                      (midi/mpe-is-member-channel split 14)
+                      (not (midi/mpe-is-member-channel split 0))
+                      (not (midi/mpe-is-member-channel split 15)))
+                 "10 Lower members leave only ch 11..14 for Upper, so the zones don't overlap"))
+  (assert-true (and (f64= (midi/mpe-note-freq-hz 69 0.0 0.0) 440.0)
+                    (near-abs (midi/mpe-note-freq-hz 60 0.0 0.0) 261.6256 0.001)
+                    (near-abs (midi/mpe-note-freq-hz -5 0.0 0.0) 8.1758 0.01)
+                    (f64= (midi/mpe-note-freq-hz 60 (f64/ 0.0 0.0) 48.0)
+                          (midi/mpe-note-freq-hz 60 0.0 0.0)))
+               "A4 is 440 Hz, middle C near 261.63, low clamp near 8.18, NaN bend is 0")
+  (let* ((nan (f64/ 0.0 0.0))
+         (r-nan (midi/mpe-note-on (midi/mpe-init 1) 0 2 60 nan))
+         (r-hi (midi/mpe-note-on (midi/mpe-init 1) 0 2 60 2.0))
+         (r-lo (midi/mpe-note-on (midi/mpe-init 1) 0 2 60 -1.0)))
+    (assert-true (and (equal (cdr r-nan) (list (midi/VoiceTrigger 0 1 60 0.0 0.0 0.0 0.0)))
+                      (equal (cdr r-hi) (list (midi/VoiceTrigger 0 1 60 1.0 0.0 0.0 0.0)))
+                      (equal (cdr r-lo) (list (midi/VoiceTrigger 0 1 60 0.0 0.0 0.0 0.0))))
+                 "velocities clamp NaN to 0, 2.0 to 1, -1.0 to 0"))
+  (let* ((s0 (midi/mpe-init 2))
+         (r1 (midi/mpe-note-on s0 1 0 0 0.5))
+         (r2 (midi/mpe-note-on (car r1) 0 8 0 0.5))
+         (st (car r2)))
+    (assert-true (and (fx= (midi/mpe-find-voice st 1 0 0) 0)
+                      (fx= (midi/mpe-find-voice st 0 8 0) 1))
+                 "key packing keeps g1/c0 apart from g0/c8"))
+  (let* ((st0 (midi/mpe-init 1))
+         (st1 (car (midi/mpe-process-event st0 (midi/MidiPitchBend 5 2 -0.5 0))))
+         (rn (midi/mpe-note-on st1 5 2 60 0.5)))
+    (assert-true (equal (cdr rn) (list (midi/VoiceTrigger 0 1 60 0.5 -0.5 0.0 0.0)))
+                 "negative channel bend reaches the owning voice"))
+  (let* ((bend-cmd (lambda ((v f64)) -> (list midi/VoiceCmd)
+                     (cdr (midi/mpe-note-on
+                           (car (midi/mpe-process-event (midi/mpe-init 1) (midi/MidiPitchBend 5 2 v 0)))
+                           5 2 60 0.5)))))
+    (assert-true (and (equal (bend-cmd 2.0) (list (midi/VoiceTrigger 0 1 60 0.5 1.0 0.0 0.0)))
+                      (equal (bend-cmd -2.0) (list (midi/VoiceTrigger 0 1 60 0.5 -1.0 0.0 0.0)))
+                      (equal (bend-cmd (f64/ 0.0 0.0)) (list (midi/VoiceTrigger 0 1 60 0.5 0.0 0.0 0.0))))
+                 "channel bends clamp 2.0 to 1, -2.0 to -1, and NaN to 0"))
+  (let* ((st0 (midi/mpe-init 1))
+         (st1 (car (midi/mpe-process-event st0 (midi/MidiCC 5 2 74 0.8 102))))
+         (r74 (midi/mpe-note-on st1 5 2 60 0.5))
+         (st2 (car (midi/mpe-process-event st0 (midi/MidiCC 5 2 75 0.8 102))))
+         (r75 (midi/mpe-note-on st2 5 2 60 0.5)))
+    (assert-true (and (equal (cdr r74) (list (midi/VoiceTrigger 0 1 60 0.5 0.0 0.8 0.0)))
+                      (equal (cdr r75) (list (midi/VoiceTrigger 0 1 60 0.5 0.0 0.0 0.0))))
+                 "CC74 sets timbre while CC75 is ignored"))
+  ;; Slot lookups alone can't see dropped commands or extra releases. Two
+  ;; voices sit on the target channel, with one more on another channel and
+  ;; one more in another group, so the command list has exactly one answer.
+  (let* ((st0 (midi/mpe-init 4))
+         (r1 (midi/mpe-note-on st0 0 2 60 0.5))
+         (r2 (midi/mpe-note-on (car r1) 0 2 61 0.5))
+         (r3 (midi/mpe-note-on (car r2) 0 3 60 0.5))
+         (r4 (midi/mpe-note-on (car r3) 1 2 60 0.5))
+         (off (midi/mpe-process-event (car r4) (midi/MidiCC 0 2 123 0.0 0))))
+    (assert-true (and (equal (cdr off) (list (midi/VoiceRelease 0 1) (midi/VoiceRelease 1 1)))
+                      (fx= (midi/mpe-find-voice (car off) 0 2 60) -1)
+                      (fx= (midi/mpe-find-voice (car off) 0 2 61) -1)
+                      (fx= (midi/mpe-find-voice (car off) 0 3 60) 2)
+                      (fx= (midi/mpe-find-voice (car off) 1 2 60) 3))
+                 "CC123 emits exactly the two target VoiceRelease commands and spares other channels and groups"))
+  ;; RP-015 Reset All Controllers doesn't list CC74. This allocator is
+  ;; broader, though: its reset clears bend, CC74 timbre and pressure
+  ;; together. The row pins that library behavior, not RP-015.
+  (let* ((st0 (midi/mpe-init 1))
+         (st1 (car (midi/mpe-process-event st0 (midi/MidiPitchBend 5 2 0.75 0))))
+         (st2 (car (midi/mpe-process-event st1 (midi/MidiCC 5 2 74 0.8 102))))
+         (st3 (car (midi/mpe-process-event st2 (midi/MidiChanPress 5 2 0.6))))
+         (st4 (car (midi/mpe-process-event st3 (midi/MidiCC 5 2 121 0.0 0))))
+         (rr (midi/mpe-note-on st4 5 2 60 0.5)))
+    (assert-true (equal (cdr rr) (list (midi/VoiceTrigger 0 1 60 0.5 0.0 0.0 0.0)))
+                 "library CC121 resets bend, CC74 timbre and pressure defaults to zero"))
+  0)
+
+;; Copy a parameter list with entry i replaced, so one row changes one value.
+(def- with-param-value ((xs (list f64)) (i i64) (v f64)) -> (list f64)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (with-param-value (cdr xs) (fx- i 1) v))))
+
+;; The (low . high) limit of every parameter, in parameter order.
+(def- param-limits ((p sc/Program)) -> (list (pair f64 f64))
+  (map-l (lambda ((ps sc/ParamSpec)) -> (pair f64 f64) (cons (sc/paramspec-lo ps) (sc/paramspec-hi ps)))
+         (sc/program-params p)))
+
+;; Render 16 blocks with f32-rounded parameters written straight into
+;; g_params. The parameter setter applies the ParamSpec limits first, so
+;; going through it would hide a widened clamp in the emitted kernel.
+(def- studio-limit-render ((p sc/Program) (inp f64-vec) (ps (list f64))) -> f64-vec
+  (collect p (poke (start p 48000) "g_params" 0
+                   (map-l (lambda ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x))) ps))
+           (list inp inp) 0 16 (f64-vec-make 4096 0.0)))
+
+;; Every sample from i on is finite in both renders, with identical bits.
+;; A largest-gap summary wouldn't do here: comparisons with NaN are false,
+;; so an interior NaN disappears as soon as the next sample replaces it.
+(def- renders-exact ((x f64-vec) (y f64-vec) (i i64)) -> bool
+  (cond ((fx>= i (f64-vec-len x)) (fx= (f64-vec-len x) (f64-vec-len y)))
+        ((fx>= i (f64-vec-len y)) nil)
+        (t (let ((a (f64-vec-ref x i)) (b (f64-vec-ref y i)))
+             (and (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0)
+                  (= (f64->bits a) (f64->bits b))
+                  (renders-exact x y (fx+ i 1)))))))
+
+;; Every sample from i on is finite, so NaN can't pass as a difference.
+(def- render-finite ((x f64-vec) (i i64)) -> bool
+  (or (fx>= i (f64-vec-len x))
+      (let ((a (f64-vec-ref x i))) (and (f64= (f64- a a) 0.0) (render-finite x (fx+ i 1))))))
+
+;; One kernel clamp limit, bracketed from both sides. A value past the limit
+;; must match it sample by sample, and a value just inside it must render
+;; finite audio that differs, so moving the limit either way breaks a check.
+(def- assert-param-limit ((p sc/Program) (inp f64-vec) (base (list f64)) (i i64)
+                          (lim f64) (inside f64) (outside f64) (label str)) -> i64
+  (let* ((at-lim (studio-limit-render p inp (with-param-value base i lim)))
+         (past (studio-limit-render p inp (with-param-value base i outside)))
+         (near (studio-limit-render p inp (with-param-value base i inside))))
+    (assert-true (renders-exact at-lim past 0)
+                 (cat label ": a value past the limit renders exactly as the limit"))
+    (assert-true (and (render-finite near 0) (not (renders-exact at-lim near 0)))
+                 (cat label ": a value just inside the limit renders differently")))
+  0)
+
+;; Chorus and flanger parameters clamp twice, once in the ParamSpec and once
+;; in the emitted kernel. The kernel renders bracket every chorus limit,
+;; plus the flanger's own depth and delay limits. Rate, feedback and mix share their kernel clamps
+;; between the programs, while each row's other parameters keep the value
+;; under test audible: deep modulation exposes rate, a short delay lets
+;; feedback recirculate many times, and wet-only output exposes timing.
+;; The inside values sit 0.001 Hz or ms from the rate ceiling and the
+;; depth/delay limits, and 0.0001 from the rate floor, feedback and mix, so
+;; an inward move larger than that distance collapses the pair.
+(def- test-studio-param-clamps () -> i64
+  (let* ((inp (f64v (map-l (lambda ((i i64)) -> f64
+                             (f64* 0.2 (f64 (fx- (fxmod (fx* i 37) 200) 100))))
+                           (range-l 2048))))
+         (ch (nst/chorus-program 48000 t))
+         (fl (nst/flanger-program 48000 t)))
+    (assert-param-limit ch inp (list 0.8 15.0 16.0 0.0 1.0) 0 10.0 9.999 100.0 "chorus rate upper limit 10 Hz")
+    (assert-param-limit ch inp (list 0.8 15.0 16.0 0.0 1.0) 0 0.05 0.0501 -5.0 "chorus rate lower limit 0.05 Hz")
+    (assert-param-limit ch inp (list 10.0 3.0 16.0 0.0 1.0) 1 15.0 14.999 100.0 "chorus depth upper limit 15 ms")
+    (assert-param-limit ch inp (list 10.0 3.0 12.0 0.0 1.0) 1 0.0 0.001 -5.0 "chorus depth lower limit 0 ms")
+    (assert-param-limit ch inp (list 0.8 0.0 12.0 0.0 1.0) 2 30.0 29.999 100.0 "chorus delay upper limit 30 ms")
+    (assert-param-limit ch inp (list 0.8 0.0 12.0 0.0 1.0) 2 1.0 1.001 -5.0 "chorus delay lower limit 1 ms")
+    (assert-param-limit ch inp (list 0.8 0.0 2.0 0.0 1.0) 3 0.9 0.8999 1.5 "chorus feedback upper limit 0.9")
+    (assert-param-limit ch inp (list 0.8 0.0 2.0 0.0 1.0) 3 -0.9 -0.8999 -1.5 "chorus feedback lower limit -0.9")
+    (assert-param-limit ch inp (list 0.8 0.0 12.0 0.0 0.5) 4 1.0 0.9999 2.0 "chorus mix upper limit 1.0")
+    (assert-param-limit ch inp (list 0.8 0.0 12.0 0.0 0.5) 4 0.0 0.0001 -1.0 "chorus mix lower limit 0.0")
+    (assert-param-limit fl inp (list 10.0 2.0 9.0 0.0 1.0) 1 8.0 7.999 100.0 "flanger depth upper limit 8 ms")
+    (assert-param-limit fl inp (list 10.0 2.0 2.5 0.0 1.0) 1 0.0 0.001 -5.0 "flanger depth lower limit 0 ms")
+    (assert-param-limit fl inp (list 0.35 0.0 2.5 0.0 1.0) 2 10.0 9.999 100.0 "flanger delay upper limit 10 ms")
+    (assert-param-limit fl inp (list 0.35 0.0 2.5 0.0 1.0) 2 0.2 0.201 -5.0 "flanger delay lower limit 0.2 ms")
+    ;; The docs name only the feedback limit; these rows pin the library
+    ;; ParamSpec bounds for every parameter of both programs.
+    (assert-true (equal (param-limits ch)
+                        (list (cons 0.05 10.0) (cons 0.0 15.0) (cons 1.0 30.0)
+                              (cons -0.9 0.9) (cons 0.0 1.0)))
+                 "chorus ParamSpec rate/depth/delay/feedback/mix limits match the library")
+    (assert-true (equal (param-limits fl)
+                        (list (cons 0.05 10.0) (cons 0.0 8.0) (cons 0.2 10.0)
+                              (cons -0.9 0.9) (cons 0.0 1.0)))
+                 "flanger ParamSpec rate/depth/delay/feedback/mix limits match the library"))
   0)
 
 ;; Run an executable Alien script inside `root` via `build/alien-run --lib-dir lib`.
@@ -881,7 +1136,11 @@
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (test-midi-wire-contracts)
   (test-midi-voice-lifecycle)
+  (test-midi-channel-voice-contracts)
+  (test-midi-ump-contracts)
+  (test-mpe-contracts)
   (test-studio-delay-contracts)
+  (test-studio-param-clamps)
   (let ((root (repo-root)))
     (sh/with-temp-dir "audio_rt_studio"
       (lambda ((tdir str)) -> i64 (run-all root tdir)))))
