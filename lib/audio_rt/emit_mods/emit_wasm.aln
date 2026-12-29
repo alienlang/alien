@@ -1512,8 +1512,10 @@
            (mf (ir/kernel-max-frames k))
            (evs-addr (wl/wasm-region-addr p wml (sc/program-event-stage p)))
            ;; param 0 = frames; pool starts at 1 with 11 scratch locals + pinned constants
-           (pl0 (ex/pool-new-opts 1 (or (steps-has-v4-safe-p (ir/kernel-steps k))
-                                        (not (null (es/match-single-frame-cascade p))))))
+           (pl0 (ex/pool-with-regions
+                  (ex/pool-new-opts 1 (or (steps-has-v4-safe-p (ir/kernel-steps k))
+                                          (not (null (es/match-single-frame-cascade p)))))
+                  p wml))
            ;; allocate core scheduler i32 locals (7): pos, staged, ev_idx, seg_start, seg_len, f_off, fr
            (p1 (ex/pool-alloc-n pl0 (we/WT-I32) 7 nil))
            (core-ls (car p1))
