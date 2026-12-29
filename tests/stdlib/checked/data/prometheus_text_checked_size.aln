@@ -1,0 +1,22 @@
+;;; Dynamic full-API caller for honest tree-shaken native and compact Wasm sizes.
+(import prometheus_text_checked :as p)
+
+;; Runtime string bytes, allocated once per invocation, are not a codec allocation.
+(def- fill ((s str) (i i64) (b !u8-vec)) -> !u8-vec
+  (if (fx= i (len s)) b (fill s (fx+ i 1) (u8-vec-set b i (byte s i)))))
+;; All exports remain reachable with dynamic bounds, flags, limits and buffers.
+(def full-api ((s str) (f i64) (ml i64) (mc i64) (wp i64) (slot i64)) -> i64
+  (let* ((b (fill s 0 (u8-vec-make (len s) 0))) (end (len s))
+         ((m !i64-vec) (p/prom-validate-into b 0 end f ml mc (p/prom-meta-new)))
+         ((l !i64-vec) (p/prom-next-line-into b 0 end 0 f mc (p/prom-line-new)))
+         ((a !i64-vec) (p/prom-next-label-into b 0 end 0 f mc (p/prom-label-new)))
+         (n (p/prom-canonical-size b 0 end f ml mc))
+         ((d !u8-vec) (p/prom-emit-canonical-into b 0 end f ml mc n (u8-vec-make (fx+ end 64) 0) wp))
+         (check (p/prom-emit-canonical-check b 0 end f ml mc n (u8-vec-len d) wp)))
+    (fx+ (fx+ (fx+ (p/prom-meta-rc m) (p/prom-meta-err-off m)) (p/prom-meta-get m slot))
+      (fx+ (fx+ (fx+ (p/prom-check b 0 end f ml mc) check) (len (p/prom-err-msg (p/prom-meta-rc m))))
+        (fx+ (fx+ (i64-vec-ref l 8) (i64-vec-ref a 8))
+          (fx+ (fx+ (u8-vec-ref d 0) (p/prom-meta-len))
+            (fx+ (fx+ (p/FLAG-OPENMETRICS) (p/FLAG-ALLOW-CRLF)) (p/FLAG-ALLOW-RESERVED-LABELS))))))))
+;; Portable executable entry keeps the full-API dispatch root live.
+(def main () -> i64 (full-api "m 1\n" 0 4 64 0 8))

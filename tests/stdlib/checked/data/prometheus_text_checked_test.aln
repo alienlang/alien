@@ -1,0 +1,633 @@
+;;; Strict lexical exposition conformance, exact errors, slice canaries, full-byte
+;;; sweeps, 5000 samples, nonconstant zero-allocation and foreign-slot probes.
+(import prometheus_text_checked :as p)
+
+;; Exact integer assertion.
+(def- eqn ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name ": got " (str got) " want " (str want)))))
+;; Boolean assertion.
+(def- yes ((name str) (ok bool)) -> i64 (if ok 0 (error name)))
+;; Fill string bytes into a writable vector at a fixed offset.
+(def- fill ((s str) (i i64) (b !u8-vec) (off i64)) -> !u8-vec
+  (if (fx= i (len s)) b (fill s (fx+ i 1) (u8-vec-set b (fx+ off i) (byte s i)) off)))
+;; Exact source vector.
+(def- bytes ((s str)) -> !u8-vec (fill s 0 (u8-vec-make (len s) 0) 0))
+;; Exact byte/string comparison in a destination window.
+(def- same ((b &u8-vec) (off i64) (s str) (i i64)) -> i64
+  (if (fx= i (len s)) 0
+    (progn (eqn "canonical byte" (u8-vec-ref b (fx+ off i)) (byte s i)) (same b off s (fx+ i 1)))))
+;; A full canary span remains untouched.
+(def- canary ((b &u8-vec) (i i64) (end i64) (v i64)) -> i64
+  (if (fx= i end) 0 (progn (eqn "canary" (u8-vec-ref b i) v) (canary b (fx+ i 1) end v))))
+;; Walk all physical lines with slot 8, preserving the borrowed whole-span bounds.
+(def- lines ((b &u8-vec) (s i64) (end i64) (pos i64) (f i64) (n i64) (o !i64-vec)) -> i64
+  (let (((r !i64-vec) (p/prom-next-line-into b s end pos f 64 o)))
+    (if (fx= (i64-vec-ref r 9) 1) n
+      (progn (eqn "line iterator" (i64-vec-ref r 9) 0)
+        (yes "line progress" (fx> (i64-vec-ref r 8) pos))
+        (lines b s end (i64-vec-ref r 8) f (fx+ n 1) r)))))
+;; Accepted text exercises metadata, size, check, emit, idempotence and line streaming.
+(def- good-at ((s str) (canon str) (f i64) (off i64)) -> i64
+  (let* ((end (fx+ off (len s))) (b (fill s 0 (u8-vec-make (fx+ end 4) 128) off))
+         (n (p/prom-canonical-size b off end f (len s) 64))
+         ((m !i64-vec) (p/prom-validate-into b off end f (len s) 64 (i64-vec-make 12 77)))
+         ((d !u8-vec) (p/prom-emit-canonical-into b off end f (len s) 64 n (u8-vec-make (fx+ n 2) 170) 1)))
+    (progn (eqn (cat "good " s) (p/prom-meta-rc m) 0) (eqn "size" n (len canon))
+      (eqn "meta size" (p/prom-meta-get m 8) n) (eqn "good off" (p/prom-meta-err-off m) -1)
+      (eqn "check" (p/prom-check b off end f (len s) 64) 0)
+      (eqn "emit check" (p/prom-emit-canonical-check b off end f (len s) 64 n (fx+ n 2) 1) n)
+      (same d 1 canon 0) (eqn "left" (u8-vec-ref d 0) 170) (eqn "right" (u8-vec-ref d (fx+ n 1)) 170)
+      (eqn "fixed point" (p/prom-canonical-size d 1 (fx+ n 1) f n 64) n)
+      (eqn "walk count" (lines b off end off f 0 (p/prom-line-new)) (p/prom-meta-get m 2))
+      (eqn "tail" (i64-vec-ref m 10) 77) (eqn "tail" (i64-vec-ref m 11) 77)
+      (canary (p/prom-emit-canonical-into b off end f (len s) 64 (fx+ n 1) (u8-vec-make (fx+ n 1) 170) 0) 0 (fx+ n 1) 170)
+      (if (fx= n 0) 0
+        (progn (eqn "room" (p/prom-emit-canonical-check b off end f (len s) 64 n (fx- n 1) 0) -14)
+          (eqn "undersized exact size" (p/prom-emit-canonical-check b off end f (len s) 64 (fx- n 1) n 0) -1)
+          (canary (p/prom-emit-canonical-into b off end f (len s) 64 (fx- n 1) (u8-vec-make n 170) 0) 0 n 170)
+          (canary (p/prom-emit-canonical-into b off end f (len s) 64 n (u8-vec-make n 170) 1) 0 n 170))) 0)))
+;; Accepted slices at both zero and nonzero starts.
+(def- good ((s str) (canon str) (f i64)) -> i64
+  (progn (good-at s canon f 0) (good-at s canon f 3)))
+;; A refusal at each start clears counts, reports exact offset, and never writes dst.
+(def- bad-at ((s str) (f i64) (ml i64) (mc i64) (rc i64) (off i64) (start i64)) -> i64
+  (let* ((e (fx+ start (len s))) (b (fill s 0 (u8-vec-make (fx+ e 4) 128) start))
+         ((m !i64-vec) (p/prom-validate-into b start e f ml mc (i64-vec-make 12 77))))
+    (progn (eqn (cat "bad " s) (p/prom-meta-rc m) rc)
+      (eqn "fault off" (i64-vec-ref m 1) (if (fx< off 0) -1 (fx+ start off)))
+      (zero-slots m 2 10) (eqn "tail" (i64-vec-ref m 10) 77)
+      (eqn "check rc" (p/prom-check b start e f ml mc) rc)
+      (eqn "size rc" (p/prom-canonical-size b start e f ml mc) rc)
+      (eqn "preflight rc" (p/prom-emit-canonical-check b start e f ml mc 100 100 0) rc)
+      (canary (p/prom-emit-canonical-into b start e f ml mc 100 (u8-vec-make 100 170) 0) 0 100 170) 0)))
+;; Metadata zero prefix assertion.
+(def- zero-slots ((m &i64-vec) (i i64) (e i64)) -> i64
+  (if (fx= i e) 0 (progn (eqn "cleared" (i64-vec-ref m i) 0) (zero-slots m (fx+ i 1) e))))
+;; All syntax errors occur at both start positions.
+(def- bad ((s str) (f i64) (rc i64) (off i64)) -> i64
+  (progn (bad-at s f 999 64 rc off 0) (bad-at s f 999 64 rc off 3)))
+;; Float scalar cases with exact canonical preservation.
+(def- float-cases ((xs (list str)) (valid bool)) -> i64
+  (if (null xs) 0
+    (let ((s (cat "m " (car xs) "\n")))
+      (progn (if valid (good s s 0) (bad s 0 -11 2)) (float-cases (cdr xs) valid)))))
+;; Complete directive and sample vectors, including boundary int64 timestamps.
+(def- vectors () -> i64
+  (progn
+    (good "" "" 0) (good " \n\n" "" 0) (good "# comment\n" "# comment\n" 0)
+    (good "  # comment  \n" "# comment  \n" 0)
+    (good "m 1\n" "m 1\n" 0) (good " :m_1{}  1.  -10  \n" ":m_1{} 1. -10\n" 0)
+    (good "m{ a = \"x\", b=\"y\", }   +.5E-2  001\n" "m{a=\"x\",b=\"y\"} +.5E-2 001\n" 0)
+    (good "m{a=\"\\\\\\\"\\n\",b=\"\"} NaN\n" "m{a=\"\\\\\\\"\\n\",b=\"\"} NaN\n" 0)
+    (good "# HELP m a  b\\n\\\\ c  \n# TYPE m counter\nm 1\n" "# HELP m a  b\\n\\\\ c  \n# TYPE m counter\nm 1\n" 0)
+    (good "# HELP m \n" "# HELP m \n" 0) (good "# HELP m\n" "# HELP m \n" 0)
+    (good "# HELP m a\\\"b\n# EOF\n" "# HELP m a\\\"b\n# EOF\n" 1)
+    (bad "# HELP m a\\\"b\n" 0 -9 11)
+    (bad "# TYPE\tm\tnonsense\n" 0 -6 6) (bad "# HELP\tm\t\\x\n" 0 -6 6)
+    (bad "# TYPE m\tnonsense\n" 0 -6 8) (bad "# HELP m\t\\x\n" 0 -6 8)
+    (good "# EOF x\n# UNIT m 2x\n" "# EOF x\n# UNIT m 2x\n" 0)
+    (bad "m {a=\"b\"} 1\n" 0 -11 2) (bad "m{a=\"b\"}1\n" 0 -11 8)
+    (good "m 1e99999\n" "m 1e99999\n" 0)
+    (bad "m{a=\"\\\"x\",b=\"1\",b=\"2\"} 1\n" 0 -8 16)
+    (bad "m{__=\"1\"} 1\n" 0 -7 2) (bad "# UNIT m 2x\n# EOF\n" 1 -6 9)
+    (bad "m 1 # {a=\"b\"} 2\n# EOF\n" 1 -12 4)
+    (yes "float diagnostic" (equal (p/prom-err-msg -11) "prom: float"))
+    (yes "timestamp diagnostic" (equal (p/prom-err-msg -12) "prom: timestamp"))
+    (yes "label cap diagnostic" (equal (p/prom-err-msg -3) "prom: max-labels"))
+    (yes "EOF diagnostic" (equal (p/prom-err-msg -13) "prom: EOF completeness"))
+    (good "#   TYPE   m  gaugehistogram   \n" "# TYPE m gaugehistogram\n" 0)
+    (good "# UNIT m seconds\nm 1 -1.250\n# EOF\n" "# UNIT m seconds\nm 1 -1.250\n# EOF\n" 1)
+    (good "m 1\r\n# EOF\r\n" "m 1\n# EOF\n" 3)
+    (good "# EOF\n" "# EOF\n" 1) (good "m{__x=\"y\"} Inf\n" "m{__x=\"y\"} Inf\n" 4)
+    (good "m 1 9223372036854775807\n" "m 1 9223372036854775807\n" 0)
+    (good "m 1 -9223372036854775808\n" "m 1 -9223372036854775808\n" 0)
+    (good "m 1 00009223372036854775807\n" "m 1 00009223372036854775807\n" 0)
+    (float-cases '("0" "-0" "+00" "123" "1." ".1" "+.1" "-1.23e-10" "1E+2" "NaN" "Inf" "+Inf" "-Inf") t)
+    (float-cases '("+" "-" "." "1e" "1e+" "1.2.3" "nan" "NAN" "infinity" "+NaN" "0x1p2" "1_0" "1x" "1\t") nil)
+    (bad "m \n" 0 -11 1) (bad "m 1" 0 -4 3) (bad "m 1\r\n" 0 -4 4) (bad "1m 1\n" 0 -5 0)
+    (bad "# TYPE m nope\n" 0 -6 9) (good "# UNIT m seconds\n" "# UNIT m seconds\n" 0)
+    (bad "m{a=x} 1\n" 0 -9 4) (bad "m{a=\"x\\t\"} 1\n" 0 -9 7)
+    (bad "# HELP m x\\t\n" 0 -9 11) (bad "m{__a=\"x\"} 1\n" 0 -7 2)
+    (bad "m{a=\"x\",a=\"y\"} 1\n" 0 -8 8) (bad "m{a=\"x\" b=\"y\"} 1\n" 0 -7 8)
+    (bad "m{a=\"x\" 1\n" 0 -7 8) (bad "m 1 1.2\n" 0 -12 4)
+    (bad "m 1 9223372036854775808\n" 0 -12 4) (bad "m 1 -9223372036854775809\n" 0 -12 4)
+    (bad "m 1 1e2\n# EOF\n" 1 -12 4)
+    (bad "m 1 .5\n# EOF\n" 1 -12 4) (bad "m 1 1.\n# EOF\n" 1 -12 4)
+    (bad "# EOF" 1 -4 5) (bad "m 1\n" 1 -13 4)
+    (float-cases '("nAn" "Nan" "inf" "INF" "iNF" "+inf" "-INF") nil)
+    (good "# EOF\n" "# EOF\n" 0) (bad "# EOF x\n" 1 -13 2)
+    (bad "# EOF\n\n" 1 -13 6) (bad "# EOF\n# EOF\n" 1 -13 6)
+    (bad-at "m 1\n" 8 99 64 -1 -1 0) (bad-at "m 1\n" 8 99 64 -1 -1 3)
+    (bad-at "m 1\n" 0 0 64 -2 0 0) (bad-at "m 1\n" 0 0 64 -2 0 3)
+    (bad-at "m{a=\"x\"} 1\n" 0 99 0 -3 2 0) (bad-at "m{a=\"x\"} 1\n" 0 99 0 -3 2 3) 0))
+;; Independent ASCII classes for all 256 possible bytes.
+(def- letter? ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+;; Replace one byte and require acceptance exactly according to the independent class.
+(def- hole ((s str) (i i64) (c i64) (ok bool)) -> i64
+  (let (((b !u8-vec) (u8-vec-set (bytes s) i c)))
+    (yes (cat "class " s " byte=" (str c)) (equal (fx= (p/prom-check b 0 (len s) 0 99 64) 0) ok))))
+;; Sweep metric first/continuation, label first/continuation, escape and numeric positions.
+(def- sweep ((c i64)) -> i64
+  (if (fx= c 256) 0
+    (let ((digit (and (fx>= c 48) (fx<= c 57))))
+      (progn
+        (hole "Xm 1\n" 0 c (or (letter? c) (case c ((10 35 58 32) t) (else nil))))
+        (hole "mX 1\n" 1 c (or (letter? c) digit (fx= c 58) (fx= c 32)))
+        (hole "m{Xb=\"v\"} 1\n" 2 c (or (letter? c) (fx= c 32)))
+        (hole "m{aX=\"v\"} 1\n" 3 c (or (letter? c) digit (fx= c 32)))
+        (hole "m{a=\"\\X\"} 1\n" 6 c (or (fx= c 34) (fx= c 92) (fx= c 110)))
+        (hole "m 1X2\n" 3 c (or digit (fx= c 46) (fx= c 101) (fx= c 69) (fx= c 32)))
+        (hole "m{a=\"X\"} 1\n" 5 c (and (fx< c 128) (not (member c '(10 34 92)))))
+        (sweep (fx+ c 1))))))
+;; RFC 3629 sequences, with continuation bytes immediately behind logical end.
+(def- utf-case ((xs (list i64)) (ok bool)) -> i64
+  (let* ((s "m{a=\"") (n (length xs)) ((b !u8-vec) (fill s 0 (u8-vec-make (fx+ n 17) 128) 3))
+         ((v !u8-vec) (put-list b 8 xs)) ((w !u8-vec) (fill "\"} 1\n" 0 v (fx+ n 8))))
+    (progn (yes "UTF-8 whole" (equal (fx= (p/prom-check w 3 (fx+ n 13) 0 99 64) 0) ok)) 0)))
+;; Copy a list of byte codes.
+(def- put-list ((b !u8-vec) (pos i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) b (put-list (u8-vec-set b pos (car xs)) (fx+ pos 1) (cdr xs))))
+;; Truncated UTF-8 in HELP ends immediately before a valid continuation sentinel.
+(def- utf-truncated ((xs (list i64)) (start i64)) -> i64
+  (let* ((n (length xs)) (end (fx+ start (fx+ n 10)))
+         ((b !u8-vec) (put-list (fill "# HELP m " 0 (u8-vec-make (fx+ end 4) 128) start) (fx+ start 9) xs))
+         ((w !u8-vec) (u8-vec-set b (fx- end 1) 10)))
+    (progn (eqn "truncated" (p/prom-check w start end 0 99 64) -10)
+      (bad-at "m 1\n" 0 99 65 -1 -1 start) 0)))
+;; UTF-8 boundary, overlong, surrogate and range cases.
+(def- utf-tests () -> i64
+  (progn (utf-case '(194 128) t) (utf-case '(223 191) t) (utf-case '(224 160 128) t)
+    (utf-case '(237 159 191) t) (utf-case '(240 144 128 128) t) (utf-case '(244 143 191 191) t)
+    (utf-case '(128) nil) (utf-case '(193 191) nil) (utf-case '(224 159 191) nil)
+    (utf-case '(237 160 128) nil) (utf-case '(240 143 191 191) nil) (utf-case '(244 144 128 128) nil)
+    (utf-case '(245 128 128 128) nil)
+    (utf-truncated '(194) 0) (utf-truncated '(194) 3)
+    (utf-truncated '(224 160) 0) (utf-truncated '(224 160) 3)
+    (bad (cat "# HELP m " (bytes-byte 128) "\n") 0 -10 9) 0))
+;; All raw foreign metadata accessors must reject corrupt values and short vectors.
+(def- foreign ((m &i64-vec) (slot i64)) -> i64
+  (if (fx= slot 10) (fx+ (p/prom-meta-rc m) (p/prom-meta-err-off m))
+    (fx+ (p/prom-meta-get m slot) (foreign m (fx+ slot 1)))))
+;; Scalar and destination argument boundaries, short vectors, exact iterator spans.
+(def- arguments () -> i64
+  (let ((b (bytes "m{a=\"x\",b=\"y\"} 1 22\n")))
+    (progn (eqn "negative start" (p/prom-check b -1 20 0 99 64) -1)
+      (eqn "past end" (p/prom-check b 0 100 0 99 64) -1)
+      (eqn "reversed" (p/prom-check b 9 8 0 99 64) -1)
+      (eqn "bad wp" (p/prom-emit-canonical-check b 0 20 0 99 64 20 20 -1) -1)
+      (eqn "bad dlen" (p/prom-emit-canonical-check b 0 20 0 99 64 20 -1 0) -1)
+      (eqn "foreign hi" (foreign (i64-vec-make 10 9223372036854775807) 0) -12)
+      (eqn "foreign lo" (foreign (i64-vec-make 10 -9223372036854775808) 0) -12)
+      (eqn "foreign big" (foreign (i64-vec-make 10 1152921504606846976) 0) -12)
+      (eqn "foreign small" (foreign (i64-vec-make 10 -1152921504606846977) 0) -12)
+      (eqn "short foreign" (foreign (i64-vec-make 9 0) 0) -12)
+      (eqn "foreign unsupported -15" (p/prom-meta-rc (i64-vec-make 10 -15)) -1)
+      (eqn "foreign supported -14" (p/prom-meta-rc (i64-vec-make 10 -14)) -14)
+      (eqn "invalid slot" (p/prom-meta-get (p/prom-meta-new) -1) -1)
+      (eqn "invalid slot" (p/prom-meta-get (p/prom-meta-new) 10) -1)
+      (eqn "short validate unchanged" (i64-vec-ref (p/prom-validate-into b 0 20 0 99 64 (i64-vec-make 9 77)) 0) 77)
+      (eqn "short line unchanged" (i64-vec-ref (p/prom-next-line-into b 0 20 0 0 64 (i64-vec-make 11 77)) 0) 77)
+      (eqn "short label unchanged" (i64-vec-ref (p/prom-next-label-into b 2 13 2 0 64 (i64-vec-make 9 77)) 0) 77)
+      (eqn "invalid line pos" (i64-vec-ref (p/prom-next-line-into b 3 20 2 0 64 (p/prom-line-new)) 9) -1)
+      (eqn "invalid label pos" (i64-vec-ref (p/prom-next-label-into b 2 13 1 0 64 (p/prom-label-new)) 9) -1)
+      (eqn "label first" (i64-vec-ref (p/prom-next-label-into b 2 13 2 0 64 (p/prom-label-new)) 8) 8)
+      (eqn "label next" (i64-vec-ref (p/prom-next-label-into b 2 13 8 0 64 (p/prom-label-new)) 0) 8)
+      (eqn "label exhausted" (i64-vec-ref (p/prom-next-label-into b 2 13 13 0 64 (p/prom-label-new)) 9) 1)
+      (eqn "flags" (fx+ (fx+ (p/FLAG-OPENMETRICS) (p/FLAG-ALLOW-CRLF)) (p/FLAG-ALLOW-RESERVED-LABELS)) 7)
+      (eqn "meta len" (p/prom-meta-len) 10) (yes "diagnostic" (equal (p/prom-err-msg -8) "prom: duplicate label")) 0)))
+;; Linear fill, without quadratic test input construction.
+(def- repeat-fill ((b !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx= i n) b (repeat-fill (fill s 0 b (fx* i (len s))) s (fx+ i 1) n)))
+;; 5000 accepted samples exercise every stack-sensitive production path.
+(def stress () -> i64
+  (let* ((s "m{a=\"x\",b=\"y\"} 1 2\n") (n (fx* 5000 (len s)))
+         (b (repeat-fill (u8-vec-make n 0) s 0 5000))
+         ((m !i64-vec) (p/prom-validate-into b 0 n 0 n 64 (p/prom-meta-new)))
+         ((d !u8-vec) (p/prom-emit-canonical-into b 0 n 0 n 64 n (u8-vec-make n 170) 0)))
+    (progn (eqn "stress rc" (p/prom-meta-rc m) 0) (eqn "stress samples" (p/prom-meta-get m 3) 5000)
+      (eqn "stress labels" (p/prom-meta-get m 7) 10000)
+      (eqn "stress size" (p/prom-canonical-size b 0 n 0 n 64) n)
+      (eqn "stress walk" (lines b 0 n 0 0 0 (p/prom-line-new)) 5000)
+      (eqn "stress emitted" (p/prom-check d 0 n 0 n 64) 0) 0)))
+;; O(1) early-refusal loop on exactly 1 MiB of ASCII spaces and max-len zero.
+(def- early-loop ((b &u8-vec) (n i64) (m !i64-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (let* (((m1 !i64-vec) (p/prom-validate-into b 0 1048576 0 0 64 m))
+           ((d1 !u8-vec) (p/prom-emit-canonical-into b 0 1048576 0 0 64 1 d 0)))
+      (progn (eqn "early" (p/prom-meta-rc m1) -2) (eqn "early dst" (u8-vec-ref d1 0) 170)
+        (early-loop b (fx- n 1) m1 d1 (fx+ acc 1))))))
+;; 10000 early refusals.
+(def early-refusals () -> i64
+  (early-loop (u8-vec-make 1048576 32) 10000 (p/prom-meta-new) (u8-vec-make 1 170) 0))
+;; Nonconstant checksum covers all zero-GC APIs, successful and refusing reuse.
+(def- probe-loop ((b &u8-vec) (n i64) (acc i64) (m !i64-vec) (o !i64-vec) (l !i64-vec) (d !u8-vec)) -> i64
+  (if (fx= n 0) acc
+    (let* (((m1 !i64-vec) (p/prom-validate-into b 0 20 0 20 64 m))
+           ((o1 !i64-vec) (p/prom-next-line-into b 0 20 0 0 64 o))
+           ((l1 !i64-vec) (p/prom-next-label-into b 2 13 2 0 64 l))
+           ((d1 !u8-vec) (p/prom-emit-canonical-into b 0 20 0 20 64 20 d 0))
+           (x (fx+ (fx+ (p/prom-meta-get m1 8) (i64-vec-ref o1 8)) (fx+ (i64-vec-ref l1 8) (u8-vec-ref d1 0))))
+           (_ (eqn "probe check" (p/prom-check b 0 20 0 20 64) 0))
+           (_s (eqn "probe size" (p/prom-canonical-size b 0 20 0 20 64) 20))
+           (_e (eqn "probe preflight" (p/prom-emit-canonical-check b 0 20 0 20 64 20 20 0) 20)))
+      (probe-loop b (fx- n 1) (fx+ acc x) m1 o1 l1 d1))))
+;; Identical setup for 0 and 2000 rounds; 100000 + 157 per round keeps print width fixed.
+(def gc-probe ((n i64)) -> i64
+  (probe-loop (bytes "m{a=\"x\",b=\"y\"} 1 22\n") n 100000 (p/prom-meta-new) (p/prom-line-new) (p/prom-label-new) (u8-vec-make 20 170)))
+;; Foreign readers used repeatedly on all four corrupt int64 values and a short vector.
+(def- foreign-loop ((n i64) (acc i64) (hi &i64-vec) (lo &i64-vec) (big &i64-vec) (small &i64-vec) (short &i64-vec)) -> i64
+  (if (fx= n 0) acc
+    (let ((v (fx+ (fx+ (foreign hi 0) (foreign lo 0)) (fx+ (fx+ (foreign big 0) (foreign small 0)) (foreign short 0)))))
+      (progn (eqn "foreign probe" v -60) (foreign-loop (fx- n 1) (fx+ acc v) hi lo big small short)))))
+;; Same-sized argument spelling is used by the exact allocation gate.
+(def foreign-probe ((n i64)) -> i64
+  (foreign-loop n -100000 (i64-vec-make 10 9223372036854775807) (i64-vec-make 10 -9223372036854775808)
+    (i64-vec-make 10 1152921504606846976) (i64-vec-make 10 -1152921504606846977) (i64-vec-make 9 0)))
+;; Full API roots remain reachable for cross-target size measurements.
+(def full-api ((n i64)) -> i64
+  (progn (arguments) (stress) (eqn "early" (early-refusals) 10000) (fx+ (gc-probe n) (foreign-probe n))))
+;; Parse decimal length in the independent-oracle framed input.
+(def- frame-num ((s str) (i i64) (v i64)) -> (values i64 i64)
+  (if (fx= (byte s i) 10) (values (fx+ i 1) v)
+    (frame-num s (fx+ i 1) (fx+ (fx* v 10) (fx- (byte s i) 48)))))
+;; Batch independent oracle: flag byte, length line, raw exposition, repeated.
+(def- oracle-loop ((s str) (b &u8-vec) (i i64) (out str)) -> str
+  (if (fx= i (len s)) out
+    (bind (start n) (frame-num s (fx+ i 1) 0)
+      (let ((rc (p/prom-check b start (fx+ start n) (fx- (byte s i) 48) n 64)))
+        (oracle-loop s b (fx+ start n) (cat out (if (fx= rc 0) "1" "0")))))))
+;; External Python oracle can send many cases without per-case process setup.
+(def oracle-batch ((s str)) -> str (oracle-loop s (bytes s) 0 ""))
+;; Serialize every documented output slot for the independent external oracle.
+(def- dump-slots ((m &i64-vec) (i i64) (n i64)) -> str
+  (if (fx= i n) "" (cat (str (i64-vec-ref m i)) "," (dump-slots m (fx+ i 1) n))))
+;; Include every label item and its exhausted result, preserving raw spans.
+(def- oracle-labels ((b &u8-vec) (s i64) (e i64) (pos i64) (o !i64-vec) (out str)) -> str
+  (let* (((o1 !i64-vec) (p/prom-next-label-into b s e pos 4 64 o))
+         (next (cat out (dump-slots o1 0 10))))
+    (if (fx= (i64-vec-ref o1 9) 1) next
+      (progn (eqn "oracle label rc" (i64-vec-ref o1 9) 0)
+        (oracle-labels b s e (i64-vec-ref o1 8) o1 next)))))
+;; Include all line kinds and line exhaustion; label flags come from the frame.
+(def- oracle-lines ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (o !i64-vec) (out str)) -> str
+  (let* (((o1 !i64-vec) (p/prom-next-line-into b s e pos f 64 o))
+         (next (cat out (dump-slots o1 0 12))))
+    (if (fx= (i64-vec-ref o1 9) 1) next
+      (let* ((bs (i64-vec-ref o1 2))
+             (labels (if (and (fx= (i64-vec-ref o1 10) 1) (fx>= bs 0))
+               (oracle-labels b bs (fx+ bs (i64-vec-ref o1 3)) bs (p/prom-label-new) next) next)))
+        (progn (eqn "oracle line rc" (i64-vec-ref o1 9) 0)
+          (oracle-lines b s e (i64-vec-ref o1 8) f o1 labels))))))
+;; Accepted framed oracle cases compare Meta, Line and Label slots, not just rc.
+(def- oracle-slot-loop ((s str) (b &u8-vec) (i i64) (out str)) -> str
+  (if (fx= i (len s)) out
+    (bind (start n) (frame-num s (fx+ i 1) 0)
+      (let* ((f (fx- (byte s i) 48)) (e (fx+ start n))
+             ((m !i64-vec) (p/prom-validate-into b start e f n 64 (p/prom-meta-new))))
+        (progn (eqn "slot oracle accepted" (p/prom-meta-rc m) 0)
+          (oracle-slot-loop s b e (cat out (oracle-lines b start e start f (p/prom-line-new) (dump-slots m 0 10)) "\n")))))))
+;; Raw output is one comma-separated complete slot transcript per framed case.
+(def oracle-slot-batch ((s str)) -> str (oracle-slot-loop s (bytes s) 0 ""))
+;; Accepted size-scaling input: a single long valid comment followed by a sample.
+(def timing-probe ((n i64) (rounds i64)) -> i64
+  (let* (((b !u8-vec) (fill "# " 0 (u8-vec-make n 97) 0))
+         ((w !u8-vec) (fill "\nm 1\n" 0 b (fx- n 5))))
+    (timing-loop w n rounds 0)))
+;; Repeated accepted validator calls, with a nonconstant observable checksum.
+(def- timing-loop ((b &u8-vec) (n i64) (rounds i64) (acc i64)) -> i64
+  (if (fx= rounds 0) acc
+    (progn (eqn "timing accepted" (p/prom-check b 0 n 0 n 64) 0)
+      (timing-loop b n (fx- rounds 1) (fx+ acc n)))))
+;; Every TYPE token is accepted at both slice starts.
+(def- types ((xs (list str))) -> i64
+  (if (null xs) 0 (let ((s (cat "# TYPE m " (car xs) "\n")))
+    (progn (good s s 0) (types (cdr xs))))))
+;; Generate a fixed bounded label set for cap and collision checks.
+(def- label-set ((i i64) (n i64) (out str)) -> str
+  (if (fx= i n) out (label-set (fx+ i 1) n
+    (cat out (if (fx= i 0) "" ",") "a" (str i) "=\"v\""))))
+;; All undersized metadata and iterator vectors retain every existing slot.
+(def- short-slots ((m &i64-vec) (i i64) (n i64)) -> i64
+  (if (fx= i n) 0 (progn (eqn "short unchanged" (i64-vec-ref m i) 77) (short-slots m (fx+ i 1) n))))
+;; No partial writes for any short vector length.
+(def- shorts ((n i64)) -> i64
+  (if (fx= n 12) 0
+    (let ((b (bytes "m 1\n")))
+      (progn
+        (if (fx< n 10)
+          (progn (short-slots (p/prom-validate-into b 0 4 0 4 64 (i64-vec-make n 77)) 0 n)
+            (short-slots (p/prom-next-label-into b 0 0 0 0 64 (i64-vec-make n 77)) 0 n)
+            (eqn "short read" (foreign (i64-vec-make n 77) 0) -12)) 0)
+        (short-slots (p/prom-next-line-into b 0 4 0 0 64 (i64-vec-make n 77)) 0 n)
+        (shorts (fx+ n 1))))))
+;; Continuation sentinels immediately behind label end cannot extend a slice.
+(def- boundary ((start i64) (lead i64) (tail (list i64))) -> i64
+  (let* ((prefix "a=\"") (end (fx+ start (fx+ 4 (length tail))))
+         ((b !u8-vec) (put-list (u8-vec-set (fill prefix 0 (u8-vec-make (fx+ end 4) 128) start)
+           (fx+ start 3) lead) (fx+ start 4) tail)))
+    (eqn "slice UTF-8" (i64-vec-ref (p/prom-next-label-into b start end start 0 64 (p/prom-label-new)) 9) -10)))
+;; Full continuation class sweep and both boundary starts.
+(def- continuations ((c i64)) -> i64
+  (if (fx= c 256) 0
+    (progn (utf-case (list 194 c) (and (fx>= c 128) (fx<= c 191)))
+      (continuations (fx+ c 1)))))
+;; Exact status-to-message mapping, including success and unknown statuses.
+(def- diagnostics ((rc i64) (xs (list str))) -> i64
+  (if (null xs) 0
+    (progn (yes (cat "diagnostic " (str rc)) (equal (p/prom-err-msg rc) (car xs)))
+      (diagnostics (fx- rc 1) (cdr xs)))))
+;; Refusals pin absolute byte offsets, reset spans and preserve caller-owned tails.
+(def- iterator-faults ((off i64)) -> i64
+  (let* ((e (fx+ off 5)) (b (fill "m 1\r\n" 0 (u8-vec-make (fx+ e 4) 128) off))
+         ((o !i64-vec) (p/prom-next-line-into b off e off 0 64 (i64-vec-make 14 77)))
+         (a (fill "a=\"\\t\"" 0 (u8-vec-make (fx+ off 10) 128) off))
+         ((l !i64-vec) (p/prom-next-label-into a off (fx+ off 6) off 0 64 (i64-vec-make 12 77))))
+    (progn
+      (eqn "line CRLF flag zero rc" (i64-vec-ref o 9) -4)
+      (eqn "line ending absolute offset" (i64-vec-ref o 8) (fx+ off 4))
+      (eqn "label escape rc" (i64-vec-ref l 9) -9)
+      (eqn "label escape absolute offset" (i64-vec-ref l 8) (fx+ off 4))
+      (slots o '(-1 0 -1 0 -1 0 -1 0 4 -4 0 0 77 77) 0 off '(8))
+      (slots l '(-1 0 -1 0 -1 0 -1 0 4 -9 77 77) 0 off '(8))
+      (let* ((m (fill "m 1\n" 0 (u8-vec-make (fx+ off 8) 128) off))
+             ((r !i64-vec) (p/prom-next-line-into m off (fx+ off 4) off 0 65 (i64-vec-make 14 77))))
+        (progn (eqn "line max-labels 65 rc" (i64-vec-ref r 9) -1)
+          (slots r '(-1 0 -1 0 -1 0 -1 0 -1 -1 0 0 77 77) 0 off nil))) 0)))
+;; Pin both sides of all grammar and iterator boundaries, including distant duplicates.
+(def- explicit-boundaries () -> i64
+  (let* ((first (label-set 0 41 ""))
+         (unique (cat "m{" first ",a41=\"v\"} 1\n"))
+         (duplicate (cat "m{" first ",a0=\"v\"} 1\n"))
+         (b (bytes "__a=\"x\"")) (a (bytes "a=\"x\"")))
+    (progn
+      (bad "#\tTYPE m nonsense\n" 0 -6 9)
+      (good "#\tTYPE m counter\n" "# TYPE m counter\n" 0)
+      (good "#\tHELP m\n" "# HELP m \n" 0)
+      (bad "#\tHELP\n" 0 -5 6)
+      (good "# \t HELP m docs\n" "# HELP m docs\n" 0)
+      (good "#\tUNIT m s\n# EOF\n" "# UNIT m s\n# EOF\n" 1)
+      (bad "#\tUNIT m 2\n# EOF\n" 1 -6 9)
+      (good "#\tEOF\n" "#\tEOF\n" 0)
+      (bad "#\tEOF\n" 1 -13 6)
+      (good "m 1 +9223372036854775807\n" "m 1 +9223372036854775807\n" 0)
+      (bad "m 1 +9223372036854775808\n" 0 -12 4)
+      (good "m 1.\n# EOF\n" "m 1.\n# EOF\n" 1)
+      (bad "m .\n# EOF\n" 1 -11 2)
+      (good unique unique 0)
+      (bad duplicate 0 -8 (fx+ 3 (len first)))
+      (good "# UNIT m s \n# EOF\n" "# UNIT m s\n# EOF\n" 1)
+      (good "# UNIT m s\n# EOF\n" "# UNIT m s\n# EOF\n" 1)
+      (bad "# UNIT m  \n# EOF\n" 1 -6 8)
+      (good "\r\n" "" 2) (bad "\r\n" 0 -4 1)
+      (good "\n" "" 0) (bad "\r" 2 -4 1)
+      (eqn "iterator cap 64" (i64-vec-ref (p/prom-next-label-into a 0 5 0 0 64 (p/prom-label-new)) 9) 0)
+      (eqn "iterator cap 65" (i64-vec-ref (p/prom-next-label-into a 0 5 0 0 65 (p/prom-label-new)) 9) -1)
+      (eqn "iterator reserved off" (i64-vec-ref (p/prom-next-label-into b 0 7 0 0 64 (p/prom-label-new)) 9) -7)
+      (eqn "iterator reserved on" (i64-vec-ref (p/prom-next-label-into b 0 7 0 4 64 (p/prom-label-new)) 9) 0) 0)))
+;; Exact fixed cap, reserved labels, empty/trailing comma and no hidden COW writes.
+(def- caps-and-boundaries () -> i64
+  (let ((s (cat "m{" (label-set 0 64 "") "} 1\n"))
+        (too (cat "m{" (label-set 0 65 "") "} 1\n")))
+    (progn (good s s 0)
+      (let* ((b (bytes s))
+             ((o !i64-vec) (p/prom-next-line-into b 0 (len s) 0 0 64 (p/prom-line-new)))
+             ((m !i64-vec) (p/prom-validate-into b 0 (len s) 0 (len s) 64 (p/prom-meta-new))))
+        (progn (eqn "line exactly 64 labels" (i64-vec-ref o 11) 64)
+          (eqn "meta exactly 64 labels" (p/prom-meta-get m 7) 64)
+          (eqn "all 64 labels iterated" (i64-vec-ref (label-walk b 2 (fx- (len s) 4) 2 (p/prom-label-new)) 9) 1)))
+      (bad too 0 -3 (fx+ 3 (len (label-set 0 64 ""))))
+      (good "m{ } 1\n" "m{} 1\n" 0) (bad "m{,} 1\n" 0 -7 2)
+      (boundary 0 194 nil) (boundary 3 194 nil)
+      (boundary 0 224 '(160)) (boundary 3 224 '(160))
+      (boundary 0 240 '(144 128)) (boundary 3 240 '(144 128))
+      (shorts 0) (continuations 0)
+      (types '("counter" "gauge" "histogram" "summary" "untyped" "info" "stateset" "gaugehistogram" "unknown")) 0)))
+;; Exact public slots, including untouched tails; only listed offsets relocate.
+(def- slots ((m &i64-vec) (xs (list i64)) (i i64) (off i64) (offsets (list i64))) -> i64
+  (if (null xs) 0
+    (progn (eqn (cat "slot " (str i)) (i64-vec-ref m i)
+      (if (and (member i offsets) (fx>= (car xs) 0)) (fx+ off (car xs)) (car xs)))
+      (slots m (cdr xs) (fx+ i 1) off offsets))))
+;; Pin every line and Meta slot for one kind at both zero and nonzero starts.
+(def- slot-case ((s str) (f i64) (line (list i64)) (meta (list i64)) (off i64)) -> i64
+  (let* ((e (fx+ off (len s))) (b (fill s 0 (u8-vec-make (fx+ e 4) 128) off))
+         ((m !i64-vec) (p/prom-validate-into b off e f (len s) 64 (i64-vec-make 12 77)))
+         ((o !i64-vec) (p/prom-next-line-into b off e off f 64 (i64-vec-make 14 77))))
+    (progn (slots m meta 0 off '(1)) (slots o line 0 off '(0 2 4 6 8))
+      (slots (p/prom-next-line-into b off e e f 64 o)
+        (list -1 0 -1 0 -1 0 -1 0 (len s) 1 0 0 77 77) 0 off '(8)) 0)))
+;; Label offsets, lengths, sentinels, progress, exhaustion and interior bounds.
+(def- label-slots ((off i64)) -> i64
+  (let* ((s "  mm{ aa=\"\\\"x\",bb=\"y\" }  +1.5  -22   \n") (e (fx+ off (len s)))
+         (b (fill s 0 (u8-vec-make (fx+ e 4) 128) off))
+         ((o !i64-vec) (p/prom-next-line-into b off e off 0 64 (p/prom-line-new)))
+         (bs (i64-vec-ref o 2)) (be (fx+ bs (i64-vec-ref o 3)))
+         ((l !i64-vec) (p/prom-next-label-into b bs be bs 0 64 (i64-vec-make 12 77))))
+    (progn (eqn "validated labels" (i64-vec-ref o 9) 0)
+      (slots l '(6 2 10 3 -1 0 -1 0 15 0 77 77) 0 off '(0 2 8))
+      (slots (p/prom-next-label-into b bs be (fx+ off 15) 0 64 l)
+        '(15 2 19 1 -1 0 -1 0 22 0 77 77) 0 off '(0 2 8))
+      (slots (p/prom-next-label-into b bs be be 0 64 (i64-vec-make 12 77))
+        '( -1 0 -1 0 -1 0 -1 0 22 1 77 77) 0 off '(8))
+      (slots (p/prom-next-label-into b bs be (fx- bs 1) 0 64 (i64-vec-make 12 77))
+        '(-1 0 -1 0 -1 0 -1 0 -1 -1 77 77) 0 off nil)
+      (eqn "past label end" (i64-vec-ref (p/prom-next-label-into b bs be (fx+ be 1) 0 64 (p/prom-label-new)) 9) -1)
+      (eqn "interior truncated quote" (i64-vec-ref (p/prom-next-label-into b (fx+ off 6) (fx+ off 12) (fx+ off 6) 0 64 (p/prom-label-new)) 9) -9)
+      (eqn "interior malformed" (i64-vec-ref (p/prom-next-label-into b (fx+ off 9) be (fx+ off 9) 0 64 (p/prom-label-new)) 9) -7) 0)))
+;; Every kind, all documented slots and mid-line faults have independent constants.
+(def- slot-tests-at ((off i64)) -> i64
+  (progn
+    (slot-case "  mm{ aa=\"\\\"x\",bb=\"y\" }  +1.5  -22   \n" 0
+      '(2 2 5 17 25 4 31 3 38 0 1 2 77 77) '(0 -1 1 1 0 0 0 2 29 0 77 77) off)
+    (slot-case "  # HELP mm docs  \n" 0 '(9 2 12 6 -1 0 -1 0 19 0 2 0 77 77)
+      '(0 -1 1 0 1 0 0 0 17 0 77 77) off)
+    (slot-case "  # TYPE mm gauge   \n" 0 '(9 2 12 5 -1 0 -1 0 21 0 3 0 77 77)
+      '(0 -1 1 0 0 1 0 0 16 0 77 77) off)
+    (slot-case "# UNIT mm seconds\n# EOF\n" 1 '(7 2 10 7 -1 0 -1 0 18 0 4 0 77 77)
+      '(0 -1 2 0 0 0 1 0 24 0 77 77) off)
+    (slot-case "  # EOF  \n" 1 '(-1 0 -1 0 -1 0 -1 0 10 0 5 0 77 77)
+      '(0 -1 1 0 0 0 0 0 6 0 77 77) off)
+    (slot-case "  # hi  \n" 0 '(-1 0 2 6 -1 0 -1 0 9 0 6 0 77 77)
+      '(0 -1 1 0 0 0 0 0 7 0 77 77) off)
+    (slot-case "  \n" 0 '(-1 0 -1 0 -1 0 -1 0 3 0 7 0 77 77)
+      '(0 -1 1 0 0 0 0 0 0 0 77 77) off)
+    (let* ((b (fill "  mm 1 bad\n" 0 (u8-vec-make (fx+ off 15) 128) off))
+           ((o !i64-vec) (p/prom-next-line-into b off (fx+ off 11) off 0 64 (i64-vec-make 14 77))))
+      (slots o '(-1 0 -1 0 -1 0 -1 0 7 -12 0 0 77 77) 0 off '(8)))
+    (label-slots off) 0))
+;; Fill 64 distinct fixed-width label names and a value without quadratic cat.
+(def- bench-fill ((b !u8-vec) (i i64) (width i64)) -> !u8-vec
+  (bench-labels b i width 64))
+;; One bounded set with distinct names, long values and an exact final delimiter.
+(def- bench-labels ((b !u8-vec) (i i64) (width i64) (count i64)) -> !u8-vec
+  (if (fx= i count) b
+    (let* ((p (fx+ 2 (fx* i (fx+ width 7))))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-set (fill "a00=\"" 0 b p) (fx+ p 1) (fx+ 48 (fx/ i 10)))
+             (fx+ p 2) (fx+ 48 (fxmod i 10))))
+           ((b2 !u8-vec) (fill (if (fx= i (fx- count 1)) "\"} 1\n" "\",") 0 b1 (fx+ p (fx+ width 5)))))
+      (bench-labels b2 (fx+ i 1) width count))))
+;; Step-only full label walk, also used by allocation coverage.
+(def- label-walk ((b &u8-vec) (s i64) (e i64) (pos i64) (o !i64-vec)) -> !i64-vec
+  (let (((o1 !i64-vec) (p/prom-next-label-into b s e pos 0 64 o)))
+    (if (fx= (i64-vec-ref o1 9) 1) o1
+      (progn (eqn "walk label" (i64-vec-ref o1 9) 0)
+        (label-walk b s e (i64-vec-ref o1 8) o1)))))
+;; Benchmark validation vs a full label walk on identical 64-label inputs.
+(def label-timing ((width i64) (rounds i64) (walk bool)) -> i64
+  (let* ((n (fx+ 5 (fx* 64 (fx+ width 7))))
+         (b (bench-fill (fill "m{" 0 (u8-vec-make n 120) 0) 0 width))
+         ((m !i64-vec) (p/prom-validate-into b 0 n 0 n 64 (p/prom-meta-new))))
+    (progn (eqn "bench validate" (p/prom-meta-rc m) 0)
+      (label-time-loop b n rounds walk (p/prom-label-new) 0))))
+;; Setup and initial validation are outside the repeated operation.
+(def- label-time-loop ((b &u8-vec) (n i64) (rounds i64) (walk bool) (o !i64-vec) (acc i64)) -> i64
+  (if (fx= rounds 0) acc
+    (let (((o1 !i64-vec) (if walk (label-walk b 2 (fx- n 4) 2 o) o)))
+      (progn (if walk (eqn "bench exhaustion" (i64-vec-ref o1 9) 1)
+        (eqn "bench check" (p/prom-check b 0 n 0 n 64) 0))
+        (label-time-loop b n (fx- rounds 1) walk o1 (fx+ acc n))))))
+;; Walk every accepted kind with reusable line output, including exhaustion.
+(def- coverage-lines ((b &u8-vec) (e i64) (pos i64) (o !i64-vec)) -> !i64-vec
+  (let (((o1 !i64-vec) (p/prom-next-line-into b 0 e pos 1 64 o)))
+    (if (fx= (i64-vec-ref o1 9) 1) o1
+      (progn (eqn "coverage line" (i64-vec-ref o1 9) 0)
+        (coverage-lines b e (i64-vec-ref o1 8) o1)))))
+;; Each refusal runs validation, both iterators and emission, never allocates setup.
+(def- refusal-loop ((b &u8-vec) (row (list i64)) (n i64) (m !i64-vec) (o !i64-vec) (l !i64-vec) (d !u8-vec)) -> i64
+  (if (fx= n 0) 0
+    (let* ((f (at row 0)) (ml (at row 1)) (mc (at row 2)) (rc (at row 3))
+           (e (u8-vec-len b))
+           ((m1 !i64-vec) (p/prom-validate-into b 0 e f ml mc m))
+           ((o1 !i64-vec) (p/prom-next-line-into b 0 e 0 f mc o))
+           ((l1 !i64-vec) (p/prom-next-label-into b 0 e 0 f mc l))
+           ((d1 !u8-vec) (p/prom-emit-canonical-into b 0 e f ml mc 100 d 0)))
+      (progn (eqn "coverage refusal" (p/prom-meta-rc m1) rc)
+        (eqn "coverage check" (p/prom-check b 0 e f ml mc) rc)
+        (eqn "coverage emit" (p/prom-emit-canonical-check b 0 e f ml mc 100 100 0) rc)
+        (canary d1 0 100 170)
+        (eqn "coverage local refusal" (i64-vec-ref o1 9)
+          (cond ((fx= rc -2) 0) ((and (fx= rc -13) (fx= e 4)) 0) (t rc)))
+        (eqn "coverage label result" (i64-vec-ref l1 9) (if (fx= rc -1) -1 -7))
+        (refusal-loop b row (fx- n 1) m1 o1 l1 d1)))))
+;; Setup is identical for zero and nonzero rounds; each case owns all outputs.
+(def- coverage-cases ((bs (list u8-vec)) (xs (list (list i64))) (n i64)) -> i64
+  (if (null xs) 0
+    (fx+ (refusal-loop (car bs) (car xs) n (p/prom-meta-new) (p/prom-line-new)
+      (p/prom-label-new) (u8-vec-make 100 170)) (coverage-cases (cdr bs) (cdr xs) n))))
+;; Full successful and refusing API coverage; only the loop count changes per run.
+(def- coverage-loop ((b &u8-vec) (n i64) (acc i64)
+                    (m !i64-vec) (o !i64-vec) (l !i64-vec) (d !u8-vec)) -> i64
+  (if (fx= n 0) acc
+    (let* ((e (u8-vec-len b))
+           ((m1 !i64-vec) (p/prom-validate-into b 0 e 1 e 64 m))
+           ((o1 !i64-vec) (coverage-lines b e 0 o))
+           ((l1 !i64-vec) (label-walk b 2 14 2 l))
+           ((d1 !u8-vec) (p/prom-emit-canonical-into b 0 e 1 e 64 (p/prom-meta-get m1 8) d 0)))
+      (progn (eqn "coverage accepted" (p/prom-meta-rc m1) 0)
+        (eqn "coverage all kinds" (p/prom-meta-get m1 2) 7)
+        (eqn "coverage UNIT" (p/prom-meta-get m1 6) 1)
+        (eqn "coverage emitted" (p/prom-check d1 0 (p/prom-meta-get m1 8) 1 e 64) 0)
+        (coverage-loop b (fx- n 1) (fx+ acc 1) m1 o1 l1 d1)))))
+;; Local label syntax, escapes and truncated UTF-8 also take the zero-GC path.
+(def- label-refusal-loop ((b &u8-vec) (rc i64) (n i64) (o !i64-vec)) -> i64
+  (if (fx= n 0) 0
+    (let (((o1 !i64-vec) (p/prom-next-label-into b 0 (u8-vec-len b) 0 0 64 o)))
+      (progn (eqn "label refusal reuse" (i64-vec-ref o1 9) rc)
+        (label-refusal-loop b rc (fx- n 1) o1)))))
+;; Every line kind and -1..-13 refusal code have preallocated fixtures.
+(def gc-coverage-probe ((n i64)) -> i64
+  (let* ((b (bytes "m{aa=\"x\",b=\"y\"} 1\n# HELP m docs\n# TYPE m gauge\n# UNIT m seconds\n# note\n\n# EOF\n"))
+         (bs (list (bytes "m 1\n") (bytes "m 1\n") (bytes "m{a=\"x\"} 1\n") (bytes "m 1")
+           (bytes "1m 1\n") (bytes "# TYPE m nope\n") (bytes "m{__=\"x\"} 1\n")
+           (bytes "m{a=\"x\",a=\"y\"} 1\n") (bytes "m{a=\"x\\t\"} 1\n")
+           (bytes (cat "# HELP m " (bytes-byte 128) "\n")) (bytes "m x\n") (bytes "m 1 x\n")
+           (bytes "# EOF x\n") (bytes "m 1\n")))
+         (xs '((8 99 64 -1) (0 0 64 -2) (0 99 0 -3) (0 99 64 -4) (0 99 64 -5)
+           (0 99 64 -6) (0 99 64 -7) (0 99 64 -8) (0 99 64 -9) (0 99 64 -10)
+           (0 99 64 -11) (0 99 64 -12) (1 99 64 -13) (1 99 64 -13))))
+    (progn
+      (label-refusal-loop (bytes "a=x") -9 n (p/prom-label-new))
+      (label-refusal-loop (bytes "a=\"\\t\"") -9 n (p/prom-label-new))
+      (label-refusal-loop (bytes (cat "a=\"" (bytes-byte 128) "\"")) -10 n (p/prom-label-new))
+      (fx+ (coverage-cases bs xs n)
+      (coverage-loop b n 100000 (p/prom-meta-new) (p/prom-line-new) (p/prom-label-new)
+        (u8-vec-make (u8-vec-len b) 170))))))
+;; Three scaling shapes: many physical lines, 64 labels, one long comment/value.
+(def validation-scaling-probe ((n i64) (rounds i64) (shape i64)) -> i64
+  (let* (((b !u8-vec) (u8-vec-make n 32))
+         ((w !u8-vec) (case shape
+           (0 (repeat-fill b "m 1\n" 0 (fx/ n 4)))
+           (1 (let ((width (fx- (fx/ n 64) 8)))
+                (fill "\n" 0 (bench-fill (fill "m{" 0 b 0) 0 width) (fx- n 1))))
+           (else (fill "\nm 1\n" 0 (fill "# " 0 b 0) (fx- n 5))))))
+    (timing-loop w n rounds 0)))
+;; Four decimal digits provide distinct fixed-width metric and label names.
+(def- serial ((b !u8-vec) (off i64) (n i64) (digits i64)) -> !u8-vec
+  (if (fx= digits 0) b
+    (serial (u8-vec-set b off (fx+ 48 (fxmod n 10))) (fx- off 1) (fx/ n 10) (fx- digits 1))))
+;; Build distinct records in linear time; fixed spans isolate each iterator loop.
+(def- scale-fill ((b !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx= i n) b
+    (let* ((off (fx* i 22))
+           ((b1 !u8-vec) (fill "m0000{a0000=\"x\"}  1  \n" 0 b off))
+           ((b2 !u8-vec) (serial b1 (fx+ off 4) i 4)))
+      (scale-fill (serial b2 (fx+ off 10) i 4) (fx+ i 1) n))))
+;; Walk labels on separately validated lines; no line walk enters this timed path.
+(def- scale-labels ((b &u8-vec) (i i64) (n i64) (o !i64-vec)) -> !i64-vec
+  (if (fx= i n) o
+    (let* ((s (fx+ (fx* i 22) 6)) (e (fx+ s 9))
+           ((o1 !i64-vec) (p/prom-next-label-into b s e s 0 64 o)))
+      (progn (eqn "scale label rc" (i64-vec-ref o1 9) 0)
+        (eqn "scale label end" (i64-vec-ref o1 8) e)
+        (scale-labels b (fx+ i 1) n o1)))))
+;; Reuse caller-owned outputs; successful progress and bytes are observable.
+(def- scale-loop ((b &u8-vec) (n i64) (rounds i64) (shape i64)
+                 (o !i64-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx= rounds 0) acc
+    (let* ((end (fx* n 22)) (size (fx* n 19))
+           ((o1 !i64-vec) (if (fx= shape 1) (scale-labels b 0 n o) o))
+           ((d1 !u8-vec) (if (fx= shape 2)
+             (p/prom-emit-canonical-into b 0 end 0 end 64 size d 0) d)))
+      (progn
+        (case shape
+          (0 (eqn "scale lines" (lines b 0 end 0 0 0 (p/prom-line-new)) n))
+          (1 (eqn "scale label name" (i64-vec-ref o1 1) 5))
+          (else (eqn "scale emit first" (u8-vec-ref d1 0) 109)
+                (eqn "scale emit last" (u8-vec-ref d1 (fx- size 1)) 10)))
+        (scale-loop b n (fx- rounds 1) shape o1 d1 (fx+ acc n))))))
+;; A single 16/64-label set advances slot 8 through long values, never restarts it.
+(def- single-set-probe ((count i64) (rounds i64)) -> i64
+  (let* ((end (fx+ 5 (fx* count 4103)))
+         (b (bench-labels (fill "m{" 0 (u8-vec-make end 120) 0) 0 4096 count))
+         ((o !i64-vec) (p/prom-next-line-into b 0 end 0 0 64 (p/prom-line-new))))
+    (progn (eqn "single set accepted" (i64-vec-ref o 9) 0)
+      (eqn "single set exact count" (i64-vec-ref o 11) count)
+      (single-set-loop b end count rounds (p/prom-label-new) 0))))
+;; Initial validation is outside the timed repeated full walk of the same set.
+(def- single-set-loop ((b &u8-vec) (end i64) (count i64) (rounds i64) (o !i64-vec) (acc i64)) -> i64
+  (if (fx= rounds 0) acc
+    (let (((o1 !i64-vec) (label-walk b 2 (fx- end 4) 2 o)))
+      (progn (eqn "single set exhausted" (i64-vec-ref o1 9) 1)
+        (single-set-loop b end count (fx- rounds 1) o1 (fx+ acc count))))))
+;; N versus 4N counts distinct samples or labels; zero rounds has identical setup.
+(def scaling-probe ((n i64) (rounds i64) (shape i64)) -> i64
+  (if (fx= shape 1) (single-set-probe n rounds)
+  (let* ((end (fx* n 22)) (b (scale-fill (u8-vec-make end 0) 0 n))
+         (_ (eqn "scale fixture" (p/prom-check b 0 end 0 end 64) 0))
+         (_s (eqn "scale canonical size" (p/prom-canonical-size b 0 end 0 end 64) (fx* n 19))))
+    (scale-loop b n rounds shape (p/prom-label-new) (u8-vec-make (fx* n 19) 170) 0))))
+;; Entry point wired into native, contract-checked and small-stack Wasm runners.
+(def main () -> str
+  (progn (vectors) (sweep 0) (utf-tests) (arguments) (stress) (caps-and-boundaries) (explicit-boundaries)
+    (diagnostics 0 '("prom: ok" "prom: arguments or size" "prom: max-len" "prom: max-labels"
+      "prom: line ending" "prom: metric name" "prom: directive" "prom: label syntax or reserved name"
+      "prom: duplicate label" "prom: quote or escape" "prom: UTF-8" "prom: float" "prom: timestamp"
+      "prom: EOF completeness" "prom: destination room" "prom: unknown status"))
+    (yes "unknown positive status" (equal (p/prom-err-msg 1) "prom: unknown status"))
+    (slot-tests-at 0) (slot-tests-at 3) (iterator-faults 0) (iterator-faults 3)
+    (eqn "single 16 long labels" (single-set-probe 16 1) 16)
+    (eqn "single 64 long labels" (single-set-probe 64 1) 64)
+    (eqn "coverage smoke" (gc-coverage-probe 1) 100001)
+    (eqn "early" (early-refusals) 10000)
+    "PROMETHEUS_TEXT_CHECKED_OK ALL_TESTS_PASSED"))

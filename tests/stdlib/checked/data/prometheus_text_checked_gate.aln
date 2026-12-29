@@ -1,0 +1,391 @@
+#!/usr/bin/env alien-run
+;;; Fail-closed execution gates: exact allocation, production mutations, independent
+;;; Python grammar oracle, accepted scaling, native objects and full-API sizes.
+(import sh :as sh)
+(import str :as s)
+(import prometheus_text_checked_oracle :as oracle)
+
+;; A missing dependency or failed child is never a successful skip.
+(def- need ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "prometheus gate: " name))))
+;; Cap every build, oracle and mutant process at 1.5 GiB and a finite timeout.
+(def- run ((args (list str)) (seconds i64)) -> any (!fs-ro !exec)
+  (sh/exec-timeout seconds nil (append (list "sh" "-c" "ulimit -v 1572864; exec \"$@\"" "_") args) ""))
+;; Compile and require a real output file, never count compiler rejection as a kill.
+(def- build ((alien str) (test str) (lib str) (bin str) (mode str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (run (list alien mode "--strict-types" "--caps" "none" "--lib-dir" lib "--file" test "--bin" bin) 60)))
+    (progn (need (cat "build " bin " " (at r 2)) (and (fx= (at r 0) 0) (sh/file-p bin))) 0)))
+;; Parse one required GC allocation statistic and check exact checksum output.
+(def- allocated ((bin str) (fn str) (n str) (want str)) -> i64 (!fs-ro !exec)
+  (let* ((r (run (list bin "--gc-size" "65536" "--gc-stats" "--call" fn "--args" (cat "(" n ")")) 30))
+         (err (at r 2)) (pos (s/index-of err "ALLOC_BYTES=")))
+    (progn (need (cat "probe " fn " " (at r 1) " " err)
+             (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want) (fx>= pos 0)))
+      (int (car (s/split-ws (sub err (fx+ pos 12) (len err))))))))
+;; Exact delta, with argument and checksum widths held constant.
+(def- delta ((bin str) (fn str)) -> i64 (!fs-ro !exec)
+  (let ((foreign (equal fn "foreign-probe")) (coverage (equal fn "gc-coverage-probe")))
+    (fx- (allocated bin fn "2000" (cond (foreign "-220000") (coverage "102000") (t "414000")))
+         (allocated bin fn "0000" (if foreign "-100000" "100000")))))
+;; Build every native optimization mode and assert both exact zero-GC probes.
+(def- modes ((alien str) (test str) (lib str) (tmp str) (xs (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null xs) 0
+    (let ((bin (sh/path-join tmp (cat "prometheus" (car xs)))))
+      (progn (build alien test lib bin (car xs))
+        (let ((r (run (list bin "--call" "main") 60)))
+          (need (cat "suite " (car xs) " " (at r 2))
+            (and (fx= (at r 0) 0) (s/contains (at r 1) "PROMETHEUS_TEXT_CHECKED_OK ALL_TESTS_PASSED"))))
+        (need "gc-probe delta" (fx= (delta bin "gc-probe") 0))
+        (need "foreign-slot delta" (fx= (delta bin "foreign-probe") 0))
+        (need "all kinds and refusal paths delta" (fx= (delta bin "gc-coverage-probe") 0))
+        (print (cat "[PASS] prometheus " (car xs) " gc-probe=0 B foreign-probe=0 B gc-coverage-probe=0 B"))
+        (modes alien test lib tmp (cdr xs))))))
+;; Mutation patterns pin unique semantic sites rather than offsets or comments.
+(def- manifest () -> (list (list str))
+  '(("(u64< f 8)" "(u64< f 16)")
+    ("(u64< mc 65)" "(u64< mc 66)")
+    ("((fx> (fx- e s) ml) -2)" "((fx> (fx- e s) ml) 0)")
+    ("(fx= c 95) (and (fx>= c 65)" "(fx= c 45) (and (fx>= c 65)")
+    ("(and (fx>= c 48) (fx<= c 57))" "(and (fx>= c 49) (fx<= c 57))")
+    ("(and metric (fx= c 58))" "(and metric (fx= c 59))")
+    ("((fx< c 194) 0)" "((fx< c 193) 0)")
+    ("(if (fx= c 224) 160 128)" "(if (fx= c 224) 159 128)")
+    ("(if (fx= c 237) 159 191)" "(if (fx= c 237) 160 191)")
+    ("(if (fx= c 240) 144 128)" "(if (fx= c 240) 143 128)")
+    ("(if (fx= c 244) 143 191)" "(if (fx= c 244) 144 191)")
+    ("((fx< c 245)" "((fx< c 246)")
+    ("(fx= x 110) (and (or q om)" "(fx= x 116) (and (or q om)")
+    ("(and (or q om) (fx= x 34))" "(and (or q om) (fx= x 39))")
+    ("(same b s e \"NaN\" 0)" "(same b s e \"nan\" 0)")
+    ("(same b s e \"Inf\" 0)" "(same b s e \"INF\" 0)")
+    ("(fx> a (fx+ d 1))" "(fx>= a (fx+ d 1))")
+    ("\"9223372036854775808\" \"9223372036854775807\"" "\"9223372036854775809\" \"9223372036854775808\"")
+    ("(fx> (fxand f 1) 0) (fx< d e)" "(fx>= (fxand f 1) 0) (fx< d e)")
+    ("(fx= (fxand f 4) 0)" "(fx= (fxand f 4) 4)")
+    ("((duplicate? b s ks ne) (values ks -8 0))" "((duplicate? b s ks ne) (values ks 1 0))")
+    ("((fx>= n mc) (values ks -3 0))" "((fx> n mc) (values ks -3 0))")
+    ("(fx+ 1 (fx* lc 16))" "(fx+ 1 (fx* lc 32))")
+    ("(same b s e \"gaugehistogram\" 0)" "(same b s e \"gaugeHistogram\" 0)")
+    ("(if om (directive b z (trim b z e) 4 f)" "(if t (directive b z (trim b z e) 4 f)")
+    ("(and om (same b a z \"EOF\" 0))" "(and t (same b a z \"EOF\" 0))")
+    ("((fx= q e) -4)" "((fx= q e) q)")
+    ("(if (fx> (fxand f 2) 0) (fx- q 1) -4)" "(if t (fx- q 1) -4)")
+    ("(fx> (fxand f 1) 0) (fx= eof 0)" "(fx> (fxand f 1) 0) (fx= eof 2)")
+    ("((fx> eof 0) (values -13 p" "((fx> eof 1) (values -13 p")
+    ("(u64< (i64-vec-ref m slot) 1152921504606846976)" "(u64< (i64-vec-ref m slot) 1152921504606846977)")
+    ("(u64< -15 (i64-vec-ref m 0))" "(u64< -9223372036854775808 (i64-vec-ref m 0))")
+    ("(fx>= pos s) (fx<= pos e)))\n       (i64-vec-set" "(fx>= pos 0) (fx<= pos e)))\n       (i64-vec-set")
+    ("(fx>= pos s) (fx<= pos e))) (none" "(fx>= pos 0) (fx<= pos e))) (none")
+    ("((fx> size room) -14)" "((fx>= size room) -14)")
+    ("(or (fx< n 0) (fx= n size))" "(or (fx< n 0) (fx>= n size))")
+    ("(if (fx< rc 0) (fail m rc" "(if (fx< rc -1) (fail m rc")
+    ("(fx+ cn (line-size ns" "(fx- cn (line-size ns")))
+;; Pin unique mutation source and return the exact transformed text.
+(def- mutate ((source str) (row (list str))) -> str
+  (let* ((old (car row)) (pos (s/index-of source old)))
+    (progn (need (cat "mutation pattern " old)
+             (and (fx>= pos 0) (fx< (string-find source old (fx+ pos 1)) 0)))
+      (cat (sub source 0 pos) (cadr row) (sub source (fx+ pos (len old)) (len source))))))
+;; Every scratch --lib-dir owns a regular source copy, never a symlink.
+(def- mutants ((alien str) (test str) (source str) (tmp str) (xs (list (list str))) (n i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null xs) n
+    (let* ((dir (sh/path-join tmp (cat "mutant-" (str n)))) (bin (sh/path-join dir "test")))
+      (progn (need "mutation mkdir" (sh/mkdir-p dir))
+        (write-file (sh/path-join dir "prometheus_text_checked.aln") (mutate source (car xs)))
+        (build alien test dir bin "-O2")
+        (let ((r (run (list bin "--call" "main") 15)))
+          (need (cat "non-equivalent survivor " (str n) " " (at r 1) " " (at r 2))
+            (and (not (fx= (at r 0) 0)) (not (fx= (at r 0) 124))
+                 (s/contains (at r 2) "LispError:"))))
+        (mutants alien test source tmp (cdr xs) (fx+ n 1))))))
+;; Skip the fixed three-form prefix of a module or definition.
+(def- cdddr ((xs any)) -> any (cdr (cdr (cdr xs))))
+;; List declared function names, not arbitrary symbols in signatures or exports.
+(def- fn-names ((forms any)) -> any
+  (if (null forms) nil
+    (let ((f (car forms)))
+      (if (and (pairp f) (member (car f) '(def def-)))
+        (cons (cadr f) (fn-names (cdr forms))) (fn-names (cdr forms))))))
+;; Thread one pure fault selector through calls, preserving the original arguments.
+(def- fault-call ((tree any) (names any)) -> any
+  (if (not (pairp tree)) tree
+    (let ((xs (fault-list tree names)))
+      (if (member (car tree) names) (append xs '(fault-index)) xs))))
+;; Rewrite only executable bodies; declarations and exports keep their structure.
+(def- fault-list ((xs any) (names any)) -> any
+  (if (null xs) nil (cons (fault-call (car xs) names) (fault-list (cdr xs) names))))
+;; Find one definition by name in a parsed scratch module.
+(def- find-def ((xs any) (name any)) -> any
+  (cond ((null xs) (error "missing mutant definition"))
+    ((and (pairp (car xs)) (member (caar xs) '(def def-)) (equal (cadr (car xs)) name)) (car xs))
+    (t (find-def (cdr xs) name))))
+;; Each selected body comes from exactly one unique textual production mutation.
+(def- fault-branches ((f any) (variants any) (n i64) (names any)) -> any
+  (if (null variants) nil
+    (let ((v (find-def (car variants) (cadr f))))
+      (if (equal f v) (fault-branches f (cdr variants) (fx+ n 1) names)
+        (cons (list (list 'fx= 'fault-index n) (fault-call (car (reverse v)) names))
+          (fault-branches f (cdr variants) (fx+ n 1) names))))))
+;; Preserve contracts/signatures, adding a scalar selector and mutually exclusive bodies.
+(def- fault-defs ((xs any) (variants any) (names any)) -> any
+  (if (null xs) nil
+    (let* ((f (car xs)) (is-def (and (pairp f) (member (car f) '(def def-))))
+           (branches (if is-def (fault-branches f variants 1 names) nil))
+           (body (if is-def (fault-call (car (reverse f)) names) nil))
+           (prefix (if is-def (reverse (cdr (reverse (cdddr f)))) nil))
+           (changed (if is-def
+             (append (list (car f) (cadr f) (append (nth 2 f) '((fault-index i64)))) prefix
+               (list (if (null branches) body (cons 'cond (append branches (list (list t body))))))) f)))
+      (cons changed (fault-defs (cdr xs) variants names)))))
+;; Parse each independently mutated source; exactly one production definition must differ.
+(def- fault-variants ((source str) (rows any) (original any)) -> any
+  (if (null rows) nil
+    (let ((v (cdddr (car (parse-lisp (mutate source (car rows)))))))
+      (progn (need "one definition per fault" (fx= (def-deltas original v) 1))
+        (cons v (fault-variants source (cdr rows) original))))))
+;; Count complete definition deltas to forbid interacting faults in one branch.
+(def- def-deltas ((xs any) (ys any)) -> i64
+  (if (null xs) 0 (fx+ (if (equal (car xs) (car ys)) 0 1) (def-deltas (cdr xs) (cdr ys)))))
+;; Import aliases are the only cross-module calls rewritten in the test body.
+(def- alias-names ((names any)) -> any
+  (if (null names) nil (cons (sym (cat "p/" (str (car names)))) (alias-names (cdr names)))))
+;; Print parsed forms separately, without introducing one enclosing expression.
+(def- forms-text ((forms any)) -> str
+  (if (null forms) "" (cat (str (car forms)) "\n" (forms-text (cdr forms)))))
+;; One compile amortizes compiler setup; every fault runs alone in a fresh process.
+(def- batch-mutants ((alien str) (test str) (source str) (tmp str) (rows any)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tmp "semantic-faults")) (bin (sh/path-join dir "test"))
+         (module (car (parse-lisp source))) (original (cdddr module))
+         (names (fn-names original)) (variants (fault-variants source rows original))
+         (tests (parse-lisp (read-file test)))
+         (test-names (append (fn-names tests) (alias-names names))))
+    (progn (need "batch mkdir" (sh/mkdir-p dir))
+      (write-file (sh/path-join dir "prometheus_text_checked.aln")
+        (str (append (list 'module (cadr module) (nth 2 module)) (fault-defs original variants names))))
+      (write-file (sh/path-join dir "test.aln") (forms-text (fault-defs tests nil test-names)))
+      (build alien (sh/path-join dir "test.aln") dir bin "-O2")
+      (let ((r (run (list bin "--call" "main" "--args" "(0)") 15)))
+        (need "batch clean exact stdout" (and (fx= (at r 0) 0)
+          (equal (s/trim (at r 1)) "\"PROMETHEUS_TEXT_CHECKED_OK ALL_TESTS_PASSED\""))))
+      (batch-runs bin 1 (length rows)))))
+;; Compiler success is checked once above; timeout/crash never counts as a semantic kill.
+(def- batch-runs ((bin str) (n i64) (end i64)) -> i64 (!io !fs-ro !exec)
+  (if (fx> n end) end
+    (let ((r (run (list bin "--call" "main" "--args" (cat "(" (str n) ")")) 15)))
+      (progn (need (cat "batch survivor " (str n) " " (at r 1) " " (at r 2))
+        (and (not (fx= (at r 0) 0)) (not (fx= (at r 0) 124)) (s/contains (at r 2) "LispError:")))
+        (batch-runs bin (fx+ n 1) end)))))
+;; Allocation fault planted in the actual production validator is detected.
+(def- plant ((alien str) (test str) (source str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tmp "allocation-control")) (bin (sh/path-join dir "test"))
+         (changed (mutate source '("(meta m r -1 ln sn hn tn un lc cn 0)" "(meta (i64-vec-make 10 0) r -1 ln sn hn tn un lc cn 0)"))))
+    (progn (need "plant mkdir" (sh/mkdir-p dir))
+      (write-file (sh/path-join dir "prometheus_text_checked.aln") changed)
+      (plants alien test dir bin '("-O1" "-O2" "-Os")))))
+;; Every allocation profile must reject an actual allocating production mutation.
+(def- plants ((alien str) (test str) (lib str) (bin str) (xs (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null xs) 0
+    (progn (build alien test lib bin (car xs)) (need "allocation control" (fx> (delta bin "gc-probe") 0))
+      (print (cat "[PASS] prometheus " (car xs) " planted allocation detected"))
+      (plants alien test lib bin (cdr xs)))))
+;; Exact slot and boundary mutations previously missed by acceptance-only tests.
+(def- slot-manifest () -> (list (list str))
+  '(("(fx- (value-end b vs ce) vs)" "(fx+ (fx- (value-end b vs ce) vs) 1)")
+    ("(fx- (trim b pos ce) ts)" "(fx- ce ts)")
+    ("10 (fxand info 15)) 11" "10 1) 11")
+    ("11 (fxshr info 4)" "11 0")
+    ("(item o ns (fx- ne ns) bs" "(item o 0 (fx- ne ns) bs")
+    ("(none o ns info)" "(none o pos info)")
+    ("(item o p (fx- ne p) vs" "(item o p (fx- ne p) (fx+ vs 1)")
+    ("(item o p (fx- ne p) vs" "(item o p (fx+ (fx- ne p) 1) vs")
+    ("(fx>= pos s) (fx<= pos e))) (none" "(fx>= pos 0) (fx<= pos e))) (none")
+    ("4 hn) 5 tn" "4 tn) 5 tn")
+    ("4 hn) 5 tn" "4 hn) 5 hn")
+    ("6 un) 7 lc" "6 0) 7 lc")
+    ("(92 (old-quote b (fx+ p 2) e))" "(92 (old-quote b (fx+ p 1) e))")
+    ("(fx> (fx- ne p) 1)" "(fx> (fx- ne p) 2)")
+    ("(alpha? (u8-vec-ref b bs))" "(name? (u8-vec-ref b bs) nil)")))
+;; Local iterator admission and exact error/count/status boundaries are independent.
+(def- iterator-manifest () -> (list (list str))
+  '(("(ce (content-end b pos q e f))" "(ce (content-end b pos q e (fxor f 2)))")
+    ("(args? b s e f 0 max-labels) (size? pos) (fx>= pos s) (fx<= pos e)))\n       (i64-vec-set"
+     "(args? b s e f 0 (if (fx= max-labels 65) 64 max-labels)) (size? pos) (fx>= pos s) (fx<= pos e)))\n       (i64-vec-set")
+    ("(none o next rc)" "(none o pos rc)")
+    ("(none o q -4)" "(none o pos -4)")
+    ("11 (fxshr info 4)" "11 (if (fx= (fxshr info 4) 64) 0 (fxshr info 4))")
+    ("(u64< -15 (i64-vec-ref m 0))" "(u64< -16 (i64-vec-ref m 0))")))
+;; Boundary faults and diagnostic swaps must change observable semantic assertions.
+(def- boundary-manifest () -> (list (list str))
+  '(("(a (directive-start b a0 a0 e))" "(a a0)")
+    ("(same b p z \"HELP\" 0)" "(same b p z \"HELPx\" 0)")
+    ("(same b p z \"TYPE\" 0)" "(same b p z \"TYPEx\" 0)")
+    ("(same b p z \"UNIT\" 0)" "(same b p z \"UNITx\" 0)")
+    ("(if negative \"9223372036854775808\" \"9223372036854775807\")"
+     "(if negative \"9223372036854775808\" \"9223372036854775808\")")
+    ("(if negative \"9223372036854775808\" \"9223372036854775807\")"
+     "(if negative \"9223372036854775808\" \"9223372036854775806\")")
+    ("(or (fx> d p) (and dot" "(or (and (fx> d p) (not (and dot (fx= a e)))) (and dot")
+    ("(duplicate? b s ks ne)" "(and (fx< (fx- ks s) 300) (duplicate? b s ks ne))")
+    ("(if om (directive b z (trim b z e) 4 f)" "(if om (directive b z e 4 f)")
+    ("(fx> q p) (fx= (u8-vec-ref b (fx- q 1)) 13)"
+     "(fx> q (fx+ p 1)) (fx= (u8-vec-ref b (fx- q 1)) 13)")
+    ("(u64< mc 65)" "(u64< mc 64)")
+    ("((not (and (args? b s e f 0 max-labels) (size? pos) (fx>= pos s) (fx<= pos e))) (none"
+     "((not (and (args? b s e f 0 (if (fx= max-labels 65) 64 max-labels)) (size? pos) (fx>= pos s) (fx<= pos e))) (none")
+    ("(and (fx= (fxand f 4) 0) (fx> (fx- ne p) 1)"
+     "(and (fx= (fxand f 4) 0) (fx> (fx- ne p) 3)")
+    ("(-11 \"prom: float\") (-12 \"prom: timestamp\")"
+     "(-11 \"prom: timestamp\") (-12 \"prom: float\")")
+    ("(-3 \"prom: max-labels\")" "(-3 \"prom: EOF completeness\")")
+    ("(-13 \"prom: EOF completeness\")" "(-13 \"prom: max-labels\")")
+    ("-11 0))" "-12 0))")
+    ("-12 0))" "-11 0))")
+    ("(values ks -3 0)" "(values ks -13 0)")
+    ("(values -13 e 0 0 0 0 0 0)" "(values -3 e 0 0 0 0 0 0)")
+    ("(not (float? b vs ve))"
+     "(or (not (float? b vs ve)) (and (fx> (fxand f 1) 0) (fx> ve vs) (fx= (u8-vec-ref b (fx- ve 1)) 46)))")
+    ("(int-range? b p d (fx= (u8-vec-ref b s) 45))"
+     "(or (fx= (u8-vec-ref b s) 43) (int-range? b p d (fx= (u8-vec-ref b s) 45)))")
+    ("(bind (ne vs ve next rc) (label b p e f)"
+     "(bind (ne vs ve next rc) (label b p e (fxor f 4))")))
+;; A one-byte allocation on refusal or comment paths must break the exact GC gate.
+(def- coverage-plants ((alien str) (test str) (source str) (tmp str) (xs (list (list str))) (n i64))
+                      -> i64 (!io !fs !fs-ro !exec)
+  (if (null xs) n
+    (let* ((dir (sh/path-join tmp (cat "coverage-allocation-" (str n)))) (bin (sh/path-join dir "test")))
+      (progn (need "coverage plant mkdir" (sh/mkdir-p dir))
+        (write-file (sh/path-join dir "prometheus_text_checked.aln") (mutate source (car xs)))
+        (coverage-plant-modes alien test dir bin '("-O1" "-O2" "-Os"))
+        (coverage-plants alien test source tmp (cdr xs) (fx+ n 1))))))
+;; Controls use the identical checksum/delta predicate as the positive GC runs.
+(def- coverage-plant-modes ((alien str) (test str) (lib str) (bin str) (xs (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null xs) 0
+    (progn (build alien test lib bin (car xs))
+      (need "one-byte coverage allocation control" (fx> (delta bin "gc-coverage-probe") 0))
+      (print (cat "[PASS] " (car xs) " one-byte coverage allocation detected"))
+      (coverage-plant-modes alien test lib bin (cdr xs)))))
+;; Separate timing driver keeps controls independent of the acceptance oracle.
+(def- performance ((bin str) (tmp str) (py str) (control bool)) -> i64 (!io !fs-ro !exec)
+  (let ((r (run (append (list "python3" py bin tmp) (if control '("control") nil)) 180)))
+    (progn (need (cat "scaling " (at r 1) " " (at r 2))
+      (if control (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "quadratic scaling: ratio >= 8x"))
+        (and (fx= (at r 0) 0) (s/contains (at r 1) "PROMETHEUS_SCALING_OK")
+             (s/contains (at r 1) "PROMETHEUS_LABEL_WALK_OK")
+             (s/contains (at r 1) "PROMETHEUS_LOOP_SCALING_OK"))))
+      (print (at r 1)) 0)))
+;; Rescan-from-byte-zero fault preserves results but makes the many-lines fold quadratic.
+(def- scaling-plant ((alien str) (test str) (source str) (tmp str) (py str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tmp "quadratic-control")) (bin (sh/path-join dir "test"))
+         (helper (mutate source '("  ;; Find LF;" "  ;; Deliberate full-prefix walk used only by the mutation control.\n  (def- rescan ((b &u8-vec) (p i64) (e i64)) -> i64\n    (if (fx= p e) p\n      (let ((w (utf8 b p e))) (rescan b (fx+ p (if (fx> w 0) w 1)) e))))\n  ;; Find LF;")))
+         (changed (mutate helper '("(let* ((q (line-end b p e)) (ce (content-end b p q e f)))"
+           "(let* ((q (line-end b (rescan b 0 p) e)) (ce (content-end b p q e f)))"))))
+    (progn (need "scaling plant mkdir" (sh/mkdir-p dir))
+      (write-file (sh/path-join dir "prometheus_text_checked.aln") changed)
+      (build alien test dir bin "-O2") (performance bin tmp py t)
+      (print "[PASS] quadratic rescan detected by the same <8x scaling gate") 0)))
+;; Each production loop gets its own semantics-preserving prefix-rescan fault.
+(def- loop-plants ((alien str) (test str) (source str) (tmp str) (py str)
+                  (xs (list (list str))) (shape i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null xs) shape
+    (let* ((dir (sh/path-join tmp (cat "loop-control-" (str shape)))) (bin (sh/path-join dir "test"))
+           (helper (mutate source '("  ;; Find LF;"
+             "  ;; Prefix walk for an isolated complexity fault.\n  (def- rescan ((b &u8-vec) (p i64) (e i64)) -> i64\n    (if (fx= p e) p\n      (let ((w (utf8 b p e))) (rescan b (fx+ p (if (fx> w 0) w 1)) e))))\n  ;; Find LF;"))))
+      (progn (need "loop plant mkdir" (sh/mkdir-p dir))
+        (write-file (sh/path-join dir "prometheus_text_checked.aln") (mutate helper (car xs)))
+        (build alien test dir bin "-O2")
+        (let ((r (run (list "python3" py bin dir (str shape)) 180)))
+          (progn (print (at r 1))
+            (need (cat "loop control " (str shape) " " (at r 1) " " (at r 2))
+              (and (not (fx= (at r 0) 0)) (not (fx= (at r 0) 124))
+                   (s/contains (at r 2) (cat "loop scaling gate: shape=" (str shape)))))
+            (print (cat "[PASS] loop " (str shape) " prefix-rescan killed by its timed gate: "
+              (if (s/contains (at r 2) "strict wall cap") "strict wall cap" "ratio >= 8x")))))
+        (loop-plants alien test source tmp py (cdr xs) (fx+ shape 1))))))
+;; Both native targets must report exactly zero fallbacks for checks and objects.
+(def- objects ((alien str) (module str) (tmp str) (targets (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null targets) 0
+    (let* ((target (car targets)) (path (sh/path-join tmp (cat target ".o")))
+           (base (list alien "-O2" "--target" target "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--file" module))
+           (check (run (append base (list "--check-only")) 60))
+           (obj (run (append base (list "--out-obj" path)) 60)))
+      (progn (need (cat "zero fallback " target " " (at check 2) " " (at obj 2))
+               (and (fx= (at check 0) 0) (fx= (at obj 0) 0) (sh/file-p path)
+                    (s/contains (at check 2) "0 fallback(s)") (s/contains (at obj 2) "0 fallback(s)")))
+        (print (cat "[PASS] prometheus " target " check-only/out-obj 0 fallback(s)"))
+        (objects alien module tmp (cdr targets))))))
+;; Read bounded little-endian ELF header values.
+(def- le ((b str) (p i64) (n i64)) -> i64
+  (if (fx= n 0) 0 (fx+ (byte b p) (fx* 256 (le b (fx+ p 1) (fx- n 1))))))
+;; Sum all file-backed PT_LOAD segments, not only the entry stub.
+(def- loads ((b str) (p i64) (step i64) (n i64) (acc i64)) -> i64
+  (if (fx= n 0) acc (loads b (fx+ p step) step (fx- n 1)
+    (fx+ acc (if (fx= (le b p 4) 1) (le b (fx+ p 32) 4) 0)))))
+;; Report all six dynamic full-API artifacts at -O2/-Os.
+(def- sizes ((alien str) (test str) (lib str) (tmp str) (xs (list (list str)))) -> i64 (!io !fs-ro !exec)
+  (if (null xs) 0
+    (let* ((target (car (car xs))) (mode (cadr (car xs))) (wasm (equal target "wasm32-wasip1"))
+           (path (sh/path-join tmp (cat "full-api-" target mode)))
+           (r (run (append (list alien mode "--target" target "--strict-types" "--caps" "none" "--lib-dir" lib
+                                 "--file" test (if wasm "--out-obj" "--bin") path)
+                     (if wasm '("--wasm-compact" "--wasm-no-tail-call" "--wasm-strip") nil)) 60)))
+      (progn (need (cat "size " target mode " " (at r 2)) (and (fx= (at r 0) 0) (sh/file-p path)))
+        (let* ((b (read-file path)) (n (if wasm (len b) (loads b (le b 32 4) (le b 54 2) (le b 56 2) 0))))
+          (print (cat "[PASS] full-api " target " " mode " loadable=" (str n) " B file=" (str (len b)) " B")))
+        (sizes alien test lib tmp (cdr xs))))))
+;; Preflight the command actually executed: system-directory discovery alone can
+;; find Python outside PATH and would turn an optional dependency into a failure.
+(def- python? () -> bool (!fs-ro !exec)
+  (fx= (at (run '("python3" "--version") 10) 0) 0))
+;; Count semantic rows, three allocation sites and four independent complexity sites.
+(def- total-faults () -> i64
+  (fx+ (fx+ (length (manifest)) (length (slot-manifest)))
+    (fx+ (fx+ (length (boundary-manifest)) (length (iterator-manifest))) 7)))
+;; Package runner passes compiler, isolated scratch and worktree root.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv))) (_ (need "usage: ALIEN SCRATCH ROOT" (fx= (length args) 3)))
+         (alien (car args)) (tmp (cadr args)) (root (nth 2 args)) (lib (sh/path-join root "lib"))
+         (test (sh/path-join root "tests/stdlib/checked/data/prometheus_text_checked_test.aln"))
+         (module (sh/path-join root "lib/checked_data_mods/prometheus_text_checked.aln"))
+         (source (read-file module)))
+    (progn (need "scratch" (sh/mkdir-p tmp))
+      (objects alien module tmp '("x86-64-linux" "aarch64-linux"))
+      (modes alien test lib tmp '("-O1" "-O2" "-Os"))
+      (if (not (python?))
+        (print "[SKIP] prometheus independent oracle/scaling: python3 not found")
+        (let* ((py (sh/path-join tmp "independent-oracle.py")) (_write (write-file py (oracle/source)))
+               (perf (sh/path-join tmp "performance.py")) (_perf (write-file perf (oracle/performance-source)))
+               (r (run (list "python3" py (sh/path-join tmp "prometheus-O2") tmp) 180)))
+          (progn (need (cat "Python oracle " (at r 1) " " (at r 2))
+            (and (fx= (at r 0) 0) (s/contains (at r 1) "PROMETHEUS_PYTHON_ORACLE_OK")
+                 (s/contains (at r 1) "slot_mismatches\": 0")))
+            (print (at r 1)) (performance (sh/path-join tmp "prometheus-O2") tmp perf nil)
+            (scaling-plant alien test source tmp perf)
+            (need "three loop controls" (fx= (loop-plants alien test source tmp perf
+              '(("(line-end b pos e)" "(line-end b (rescan b 0 pos) e)")
+                ("(let ((p (skip b pos e)))" "(let ((p (skip b (rescan b s pos) e)))")
+                ("((q (line-end b p e))\n             (ce" "((q (line-end b (rescan b 0 p) e))\n             (ce")) 0) 3)))))
+      (let* ((rows (append (manifest) (slot-manifest) (boundary-manifest)))
+             (n (batch-mutants alien test source tmp rows)))
+        (need "all semantic mutants" (fx= n (length rows)))
+        (print (cat "[PASS] prometheus semantic/exact-slot/boundary faults " (str n) "/" (str n)
+          " killed independently, 0 survivors, 0 compile kills; clean selector passed")))
+      (let ((n (mutants alien test source (sh/path-join tmp "iterator-faults") (iterator-manifest) 0)))
+        (need "all iterator mutants" (fx= n 6))
+        (print "[PASS] prometheus iterator faults 6/6 killed, 0 survivors, 0 compile kills")
+        (if (python?)
+          (print "[PASS] iterator admission/offset/count/status and single-set rescan faults 7/7 killed, 0 survivors")
+          (print "[SKIP] seven-fault iterator check incomplete: python3 not found")))
+      (need "coverage controls" (fx= (coverage-plants alien test source tmp
+        '(("(meta m rc off 0 0 0 0 0 0 0 0)"
+           "(meta m rc (fx+ off (u8-vec-ref (u8-vec-make 1 0) 0)) 0 0 0 0 0 0 0 0)")
+          ("(values -1 -1 s e -1 -1 6 0)"
+           "(values -1 -1 (fx+ s (u8-vec-ref (u8-vec-make 1 0) 0)) e -1 -1 6 0)")) 0) 2))
+      (plant alien test source tmp)
+      (if (python?)
+        (print (cat "[PASS] total production faults " (str (total-faults))
+          "/" (str (total-faults)) " killed, 0 survivors, 0 compile kills"))
+        (print (cat "[SKIP] " (str (total-faults)) "-fault proof incomplete: python3 not found")))
+      (sizes alien (sh/path-join root "tests/stdlib/checked/data/prometheus_text_checked_size.aln") lib tmp
+        '(("x86-64-linux" "-O2") ("x86-64-linux" "-Os") ("aarch64-linux" "-O2") ("aarch64-linux" "-Os")
+          ("wasm32-wasip1" "-O2") ("wasm32-wasip1" "-Os")))
+      (print "PROMETHEUS_TEXT_GATE_OK") 0)))
