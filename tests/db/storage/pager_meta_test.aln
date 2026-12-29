@@ -622,19 +622,20 @@
 ;; in order, or at all, but not a look for the key 31. A delete of it that has to count again is refused, and nothing is
 ;; written, except for 4. 1. the first leaf has no sibling; 2. the first and the third one have each other's rows; 3. the sibling of the
 ;; second one is the inner page above the third; 4. it is the last leaf: a scan misses the
-;; third one, and the count is that of the scan; 5. the last one leads to the first.
+;; third one, and the count is that of the scan; 5. the last one leads to the first; 6. the key is 21, and the third leaf,
+;; which has it, has no sibling, so that only the end of the way is wrong.
 (def- contradictions ((dir str)) -> (list i64) (!fs !fs-ro !try)
   (let* ((b (build (leaf-items 0 4 0) nil 6 4 1 nil)) (m (lambda ((slot i64)) -> str (wb/meta-page-gen slot (fx+ 10 slot) 1 (built-root b) 9 (built-height b) 0 0))) (f (bytes-concat (append (list (m 0) (m 1)) (append (leaves 0 4 80 0 nil) (reverse (built-pages b)))))))
-    (list (refusal dir f nil) (refusal dir f (list (list 2 48 0))) (refusal dir f (list (list 2 -1 8) (list 4 -1 4))) (refusal dir f (list (list 3 48 7))) (refusal dir f (list (list 3 48 5))) (refusal dir f (list (list 5 48 2))))))
+    (list (refusal dir f 31 nil) (refusal dir f 31 (list (list 2 48 0))) (refusal dir f 31 (list (list 2 -1 8) (list 4 -1 4))) (refusal dir f 31 (list (list 3 48 7))) (refusal dir f 31 (list (list 3 48 5))) (refusal dir f 31 (list (list 5 48 2))) (refusal dir f 21 (list (list 4 48 0))))))
 ;; The error of that delete, or 100 plus the rows after it, or -1 when a refusal changed the file.
-(def- refusal ((dir str) (f str) (bs (list (list i64)))) -> i64 (!fs !fs-ro !try)
-  (let* ((_p (put-files dir f "")) (_c (each-change dir f bs)) (_o (pg/pager-crash-close (pg/pager-open dir 16 0))) (a (content (db dir))) ((s !i64-vec) (pg/pager-del (pg/pager-open dir 16 0) 31)) (e (i64-vec-ref s (pg/pager-ix-err))) (n (i64-vec-ref s (pg/pager-ix-rows))) (_x (pg/pager-crash-close s)))
+(def- refusal ((dir str) (f str) (key i64) (bs (list (list i64)))) -> i64 (!fs !fs-ro !try)
+  (let* ((_p (put-files dir f "")) (_c (each-change dir f bs)) (_o (pg/pager-crash-close (pg/pager-open dir 16 0))) (a (content (db dir))) ((s !i64-vec) (pg/pager-del (pg/pager-open dir 16 0) key)) (e (i64-vec-ref s (pg/pager-ix-err))) (n (i64-vec-ref s (pg/pager-ix-rows))) (_x (pg/pager-crash-close s)))
     (cond ((fx= e 0) (fx+ 100 n)) ((equal (sub a 8192 (len a)) (sub (content (db dir)) 8192 (len a))) e) (t -1))))
 (def- each-change ((dir str) (f str) (bs (list (list i64)))) -> bool (!fs !fs-ro !try)
   (or (null bs) (and (changed dir f (car bs)) (each-change dir f (cdr bs)))))
 (def- counts ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* ((_c (pg/pager-close (pg/pager-open dir 16 0))) (a (small-trees dir 1 1 0 1 0)) (b (small-trees dir 2 9 0 1 0)) (c (small-trees dir 3 81 0 1 0)) (d (small-trees dir 5 729 0 1999 0)) (e (small-trees dir 7 6561 0 199999 0)) (r (real-trees dir 0 60)) (u (bent-trees dir 2 3 0 1 0)) (v (bent-trees dir 3 9 0 53 0)) (w (bent-trees dir 4 27 0 997 0)) (z (contradictions dir)))
-    (and (chk (cat "count again is what a scan finds, small trees: " (str (list a b c d e))) (and (equal (cdr a) "") (equal (cdr b) "") (equal (cdr c) "") (equal (cdr d) "") (equal (cdr e) ""))) (chk (cat "the same, 60 real trees " r) (equal r "")) (chk (cat "bent trees: count again is what a scan finds, or refused; a repair refuses, or all agree: " (str (list u v w))) (and (equal (cdr u) "") (equal (cdr v) "") (equal (cdr w) ""))) (chk (cat "contradictions between the leaves: refused, or counted as a scan does: " (str z)) (equal z (list 107 6 6 6 105 6))))))
+    (and (chk (cat "count again is what a scan finds, small trees: " (str (list a b c d e))) (and (equal (cdr a) "") (equal (cdr b) "") (equal (cdr c) "") (equal (cdr d) "") (equal (cdr e) ""))) (chk (cat "the same, 60 real trees " r) (equal r "")) (chk (cat "bent trees: count again is what a scan finds, or refused; a repair refuses, or all agree: " (str (list u v w))) (and (equal (cdr u) "") (equal (cdr v) "") (equal (cdr w) ""))) (chk (cat "contradictions between the leaves: refused, or counted as a scan does: " (str z)) (equal z (list 107 6 6 6 105 6 6))))))
 
 ;; Two leaves, the first one level deeper than the second: page 5 stands between it and the root.
 (def- mixed-levels ((dir str)) -> bool (!io !fs !fs-ro !try)
