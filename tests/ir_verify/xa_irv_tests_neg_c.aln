@@ -1209,17 +1209,24 @@
       ("raw-s-call-r12" "xfn_s_drv@6: address-derived or raw allocation pointer in rdi passed to xfn_s_sink"))
     (xav-negc-exp "air-mir-neg-x64-" raw-ret
       ("tagged-sub1-ret" "xfn_t_sub1" 2) ("tagged-addm2-ret" "xfn_t_addm2" 2)
-      ("raw-s-spoof-hmod" "xfn_sp_h" 2) ("raw-s-spoof-lmod" "xfn_sp_l" 2) ("raw-s-spoof-ngc" "xfn_sp_ngc" 2)
-      ("raw-s-spoof-pushi" "xfn_sp_pi" 8) ("raw-s-spoof-op47" "xfn_sp_47" 2) ("raw-s-spoof-op59" "xfn_sp_59" 2)
-      ("raw-s-spoof-op70" "xfn_sp_70" 3) ("raw-s-spoof-op71" "xfn_sp_71" 4) ("raw-s-spoof-op150" "xfn_sp_150" 3)
-      ("raw-s-spoof-op180" "xfn_sp_180" 3) ("raw-s-spoof-op420" "xfn_sp_420" 3) ("raw-s-spoof-jcc-rt" "xfn_sp_j5" 4)
-      ("raw-s-spoof-jccfar-rt" "xfn_sp_j6" 4) ("raw-s-spoof-call-rt" "xfn_sp_rt" 9) ("raw-s-spoof-lea-ext" "xfn_sp_ex" 3)
-      ("raw-s-spoof-lea-xstr" "xfn_sp_15" 4) ("raw-s-spoof-rrip-val" "xfn_sp_16" 3) ("raw-s-spoof-fn2" "xfn_sp_f1" 2)
-      ("raw-s-spoof-rrip-then-gs" "xfn_sp_b39" 4) ("raw-s-spoof-jcc-then-gs" "xfn_sp_b41" 6)
-      ("raw-s-spoof-call-oob-val" "xfn_sp_b27" 12) ("raw-s-spoof-jmp-rt" "xfn_sp_b43" 4)
-      ("raw-s-spoof-jmps-rt" "xfn_sp_b44" 4) ("mode-x64" "xfn_sp_d8" 2) ("mode-alien-sx" "xfn_sp_d9" 2))
+      ("mode-x64" "xfn_sp_d8" 2) ("mode-alien-sx" "xfn_sp_d9" 2))
+    (xav-negc-exp "air-mir-neg-x64-" raw
+      ("raw-s-spoof-hmod" "raw Alien-S requires a closed no-AIR, no-linked-image dump")
+      ("raw-s-spoof-lmod" "raw Alien-S requires a closed no-AIR, no-linked-image dump")
+      ("raw-s-spoof-ngc" "raw Alien-S forbids GC roots")
+      ("raw-s-spoof-pushi" "raw Alien-S forbids instruction") ("raw-s-spoof-op47" "raw Alien-S forbids instruction")
+      ("raw-s-spoof-op59" "raw Alien-S forbids instruction") ("raw-s-spoof-op70" "raw Alien-S forbids instruction")
+      ("raw-s-spoof-op71" "raw Alien-S forbids instruction") ("raw-s-spoof-op150" "raw Alien-S forbids instruction")
+      ("raw-s-spoof-op180" "raw Alien-S forbids instruction") ("raw-s-spoof-op420" "raw Alien-S forbids instruction")
+      ("raw-s-spoof-jcc-rt" "raw Alien-S forbids instruction") ("raw-s-spoof-jccfar-rt" "raw Alien-S forbids instruction")
+      ("raw-s-spoof-call-rt" "raw Alien-S forbids instruction") ("raw-s-spoof-lea-ext" "raw Alien-S forbids instruction")
+      ("raw-s-spoof-lea-xstr" "raw Alien-S forbids instruction") ("raw-s-spoof-rrip-val" "raw Alien-S forbids instruction")
+      ("raw-s-spoof-fn2" "raw Alien-S forbids instruction") ("raw-s-spoof-rrip-then-gs" "raw Alien-S forbids instruction")
+      ("raw-s-spoof-jcc-then-gs" "raw Alien-S forbids instruction") ("raw-s-spoof-jmp-rt" "raw Alien-S forbids instruction")
+      ("raw-s-spoof-jmps-rt" "raw Alien-S forbids instruction")
+      ("raw-s-spoof-call-oob-val" "raw Alien-S forbids instruction"))
     (xav-negc-exp-mix "air-mir-neg-x64-"
-      '((raw "raw-s-bad-pushi" "xfn_sp_e3@1: invalid push-i imm32")
+      '((raw "raw-s-bad-pushi" "invalid push-i imm32")
         (sib-wr "raw-s-sib-rip-wr" "xfn_wb1_ripw" 7 "rax")
         (raw "raw-s-sib-rip-rd" "xfn_wb1_ripr@7: R4 violation: SIB load through a frame register")
         (sib-wr "raw-s-sib-rbx-wr" "xfn_wb1_rbxw" 8 "rax") (sib-wr "raw-s-sib-nobnd" "xfn_wb1_nb" 6 "rax")
@@ -1635,7 +1642,7 @@
     (xav-verify-air-form-rt
       '(xa-air-mir-dump "x64-alien-s" nil nil (("xfn_s_img" 0 0 t ((0 "xfn_s_img") (14 0 7 -5) (21)))))
       (xav-make-rt-tables-image))
-    (and (not ok) (xav-str-contains-p msg "xfn_s_img@2: address-derived or raw allocation pointer in rax passed to <return>"))))
+    (and (not ok) (xav-str-contains-p msg "raw Alien-S requires a closed no-AIR, no-linked-image dump"))))
 
 ;; Positive fixtures for heap-free raw `[x64-alien-s MIR]` integer arithmetic (`sub`/`add`/`lea -1|-2|-5` without false `aux.untag`).
 (def- xav-pol-pos-raw-s-cases () -> list
@@ -1763,7 +1770,17 @@
         ("raw-s-spoof-jmps-rt" "xfn_sp_b44" ((0 "xfn_sp_b44") (28 6 6) (5 "e" ".L_j") (14 0 7 -5) (21) (0 ".L_j") (8 "rt_b_not")))
         ("mode-x64" "x64" "xfn_sp_d8" ((14 0 7 -5)))
         ("mode-alien-sx" "x64-alien-sx" "xfn_sp_d9" ((14 0 7 -5)))
-        ("raw-s-bad-pushi" "xfn_sp_e3" ((20 (1))))))))
+        ;; Use ordinary mode so raw opcode policy cannot mask the invalid immediate check.
+        ("raw-s-bad-pushi" "m4b" "xfn_sp_e3" ((20 (1))))))))
+
+;; Exercise the actual operand check before malformed push values can reach numeric frame transfer logic.
+(def- xav-negc-push-value-cases () -> list
+  (let ((run (lambda (v) -> any (xav-check-inst-operands (list 20 v) "xfn_push_value" 1 20 2))))
+    (list (list "push-value-list" (or (funcall run '(1)) "") "invalid push-i imm32")
+          (list "push-value-symbol" (or (funcall run 'bad) "") "invalid push-i imm32")
+          (list "push-value-overflow" (or (funcall run 2147483648) "") "invalid push-i imm32")
+          (list "push-value-min-pos" (or (funcall run -2147483648) "") "")
+          (list "push-value-max-pos" (or (funcall run 2147483647) "") ""))))
 
 ;; Wave B1 x86-64 raw Alien-S negative PoCs (SIB bounds, .rodata, l.alloca, zinit).
 (def- xav-air-neg-wb1-cases () -> list

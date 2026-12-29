@@ -1268,12 +1268,6 @@
 (def xav-a64-ctx-sys-callee-p ((ctx vec) (tgt str)) -> bool
   (and (fx> (vec-len ctx) 19) (vecp (at ctx 19)) (mapp (at (at ctx 19) 1)) (has (at (at ctx 19) 1) tgt)))
 
-;; Return the `x0..x18` live-in bitmask of `tgt` from `ctx[19]` (0 when not available).
-(def xav-a64-ctx-sys-livein ((ctx vec) (tgt str)) -> i64
-  (if (and (fx> (vec-len ctx) 19) (vecp (at ctx 19)) (mapp (at (at ctx 19) 2)))
-    (get-or (at (at ctx 19) 2) tgt 0)
-    0))
-
 ;; True when AArch64 `op` writes NZCV condition flags.
 (def xav-a64-flag-def-op-p (op) -> bool
   (case op
@@ -1578,6 +1572,7 @@
           ((not (fx= cb-bad 0))
            (cat fn-name "@" (str idx) ": syscall-clobbered dead register passed in x"
                 (str (xav-a64-first-bit cb-bad 0)) " to " tgt))
+          ((and (eq op 'ret) (member (xav-a64-raw-s-ret-cls ctx fn-name) '(1 3 5))) "")
           ((and (eq op 'ret) (not (fx= (fxand sdg 1) 0)))
            (cat fn-name "@" (str idx) ": read of syscall-clobbered GPR"))
           ((xav-a64-sys-fp-spill-load-p op ins st)
@@ -1590,7 +1585,7 @@
 
 ;; Summarize one AArch64 block's `x0..x7` live-in reads, writes, and user callees (`255`).
 ;; Non-argument caller-saved scratch `x8..x18` are enforced dead at every callee entry directly.
-(def- xav-a64-sys-livein-blk ((imap vec) (s i64) (i i64) (e i64) (l2b xai-str-int-map) (use i64) (def i64) (cs list) (sys-kill i64))
+(def- xav-a64-sys-livein-blk ((imap vec) (s i64) (i i64) (e i64) (l2b xai-str-int-map) (use i64) (def i64) (cs list) (sys-kill i64) (ret-m i64))
   -> (values i64 i64 list)
   (if (fx>= i e) (values use def cs)
     (let* ((ins (at imap i)) (op (car ins)) (avail (fxand 255 (fxxor def -1)))
@@ -1599,20 +1594,20 @@
            (rt (and far (string-eq-at tgt 0 "rt_")))
            (sys-p (and (eq op 'svc) (fx> sys-kill 0)))
            (rm (cond (sys-p (fxand (xav-a64-syscall-read-mask sys-kill) 255))
-                     ((eq op 'ret) 1)
+                     ((eq op 'ret) ret-m)
                      (t (fxand (xav-a64-arg-read-mask ins) 255))))
            (wm (cond (sys-p (fxand sys-kill 255)) ((or (eq op 'bl) (eq op 'blr)) 255) (t (fxand (xav-a64-gpr-write-mask ins) 255))))
            (u1 (fxor use (fxand rm avail))))
       (xav-a64-sys-livein-blk imap s (fx+ i 1) e l2b u1 (fxor def wm)
-        (if (and far (not rt)) (cons (cons tgt avail) cs) cs) sys-kill))))
+        (if (and far (not rt)) (cons (cons tgt avail) cs) cs) sys-kill ret-m))))
 
 ;; Build `x0..x7` block summaries for one AArch64 CFG (ordinary CFG edges only, never suppressing `adr-lbl` branch targets).
-(def- xav-a64-sys-livein-sums ((cfg list) (b i64) (acc list) (sys-kill i64)) -> list
+(def- xav-a64-sys-livein-sums ((cfg list) (b i64) (acc list) (sys-kill i64) (ret-m i64)) -> list
   (if (fx>= b (nth 2 cfg)) acc
     (let* ((imap (nth 0 cfg)) (bmap (nth 1 cfg)) (br (at bmap b)))
-      (bind (u d cs) (xav-a64-sys-livein-blk imap (car br) (car br) (cdr br) (nth 3 cfg) 0 0 nil sys-kill)
+      (bind (u d cs) (xav-a64-sys-livein-blk imap (car br) (car br) (cdr br) (nth 3 cfg) 0 0 nil sys-kill ret-m)
         (xav-a64-sys-livein-sums cfg (fx+ b 1)
-          (cons (vec u d (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) nil (nth 5 cfg)) cs) acc) sys-kill)))))
+          (cons (vec u d (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) nil (nth 5 cfg)) cs) acc) sys-kill ret-m)))))
 
 ;; One backward pass of `x0..x7` liveness over block summaries `bs`.
 (def- xav-a64-sys-livein-pass ((bs vec) (b i64) (masks xai-str-int-map) (lin map) (chg bool)) -> (values map bool)
@@ -1655,12 +1650,14 @@
            (xav-a64-sys-livein-wl qf1 qb2 inq2 smap callers (put masks nm nv) order (fx- fuel 1))))))))
 
 ;; Compute interprocedural `x0..x7` live-in masks for all functions in `cfgs` under `--allow-syscall` in O(V + E).
-(def xav-a64-compute-sys-livein ((cfgs list) (sys-kill i64)) -> xai-str-int-map
+(def xav-a64-compute-sys-livein ((cfgs list) (sys-kill i64)) -> xai-str-int-map (xav-a64-compute-sys-livein-rets cfgs sys-kill (map)))
+;; Raw return classes prevent FP-only exits from creating phantom GPR live-ins.
+(def- xav-a64-compute-sys-livein-rets ((cfgs list) (sys-kill i64) (rcm xai-str-int-map)) -> xai-str-int-map
   (let* ((cfgm (xav-list-fold (lambda ((m map) c) -> map (if (pairp (cdr c)) (put m (car c) (cdr c)) m)) (map) cfgs))
          (smap (xav-list-fold
                  (lambda ((m map) c) -> map
                    (if (not (pairp (cdr c))) m
-                     (put m (car c) (apply vec (reverse (xav-a64-sys-livein-sums (cdr c) 0 nil sys-kill))))))
+                     (put m (car c) (apply vec (reverse (xav-a64-sys-livein-sums (cdr c) 0 nil sys-kill (if (member (get-or rcm (car c) -1) '(1 3 5)) 0 1)))))))
                  (map) cfgs)))
     (bind (order callers) (xav-a64-cg-order-callers cfgs cfgm)
       (let ((inq (xav-list-fold (lambda ((s xai-str-set) nm) -> xai-str-set (put s nm t)) (map) order)))
@@ -1668,7 +1665,7 @@
 
 ;; Build AArch64 `--allow-syscall` context tuple `(vec sys-kill sys-fns sys-livein)`.
 (def xav-a64-build-sys-info ((mir-fns list) (cfgs list) (sys-kill i64)) -> vec
-  (vec sys-kill (xav-compute-sys-fns-arch mir-fns t) (xav-a64-compute-sys-livein cfgs sys-kill)))
+  (vec sys-kill (xav-compute-sys-fns-arch mir-fns t) (xav-a64-compute-sys-livein-rets cfgs sys-kill (xav-fs-p3-raw-s-ret-cls-map mir-fns t))))
 
 ;; Verify one parsed dump form with format-preserving `(isa, kind)` binding when `req-arch` is non-nil (`fs-target-p` enforces MIR root).
 (def xav-verify-dump-form-bound-rt (form (rt-tbls list) req-arch (fs-target-p bool)) -> (values bool str i64 i64 i64)

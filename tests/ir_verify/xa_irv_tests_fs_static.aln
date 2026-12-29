@@ -2624,3 +2624,296 @@
         (xav-fs-run-rows (xav-cb-mix-rows nil) rt-fp "aarch64" t)
         (xav-trailer-trust-tests t rt-b)
         (xav-trailer-trust-tests nil rt-b))))
+
+;; Serialize a complete forged native leaf, including its independently checked Tier-2 signature.
+(def- xav-sd-void-fn ((x64 bool) (nm str) (rets str) (body str)) -> str
+  (let* ((lbl (if x64 (cat "xfn:" nm) nm))
+         (code (cat (if x64 (cat "(0 '" lbl "') ") (cat "(lbl '" lbl "') ")) body))
+         (csp (if x64 "" (str (nth 2 (xav-a64-csp-t-ev (car (parse-lisp (xav-sd-q (cat "(" code ")"))))))))))
+    (cat " ('" lbl "' 0 0 t (" code
+         ") nil (ev 1 (air-fn '" nm "') (tier2-v1 (sig (params i64) (rets" rets ") " (if (fx> (xav-list-len (parse-lisp rets)) 1) "(raw-mv)" "legacy")
+         ") (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)) " csp "))")))
+
+;; Whole MIR dump with both compiler-shaped and untouched-register local void callees.
+(def- xav-sd-void-dump ((x64 bool) (rets str) (body str) (rows str)) -> str
+  (xav-sd-q (cat (if x64 "(xa-air-mir-dump-v2 'x64-alien-s'" "(xa-air-a64-mir-dump-v2 'a64-alien-s'")
+    " nil nil (" (xav-sd-void-fn x64 "f" rets body) (xav-sd-void-fn x64 "v" "" (if x64 "(4 0 0) (21)" "(movz 0 0 0) (ret)")) (xav-sd-void-fn x64 "vn" "" (if x64 "(21)" "(ret)"))
+    ")" (cond ((equal rows "") "")
+               ((equal rows "extern-object") (cat " (s3-8a-meta (extern-objects ('xeo_external_word' 'external_word' 16 8 1 0 'xa_dsig_external_word_"
+                  (xav-arr-sha256-16 "16:8:3:u64:2:mut") "' '3:u64' 2)))"))
+               (t (cat " (sdata-table " rows ")"))) ")")))
+
+;; Use the real whole-program verification entrypoint with strict-unpriv, not an isolated transfer helper.
+(def- xav-sd-void-run ((x64 bool) (rets str) (body str) (rows str)) -> str
+  (let* ((pr (try-parse-lisp (xav-sd-void-dump x64 rets body rows)))
+         (em (cdr (xav-parse-allow-extern-leaf "iv:0:void" nil)))
+         (rt (xav-rt-with-ext-leaves (xav-make-rt-tables-opts t) em)))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok))) "parse error"
+      (bind (ok msg _a _f _i) (xav-sd-verify-form (car (at pr 1)) rt nil t
+        (vec t t nil (if x64 "x86-64-none" "aarch64-none") t nil nil nil (put (map) "external_word" (vec 16 8 t nil)) em nil))
+        (if ok "" msg)))))
+
+;; Cases shared by both architectures and both extern/local void callees. Pointer cases have scrubbed controls.
+(def- xav-sd-void-call-cases ((x64 bool) (local bool)) -> list
+  (let* ((arch (if x64 "x64" "a64")) (kind (if local "local" "extern")) (pfx (cat "void-" arch "-" kind "-"))
+         (call (if x64 (cat "(9 '" (if local "xfn:v" "iv") "')") (cat "(bl '" (if local "v" "iv") "')")))
+         (pre (if x64 "(12 4 8) " "(stp-pre 29 30 31 -2) (mov-rr 29 31) "))
+         (post (if x64 " (11 4 8) (21)" " (ldp-post 29 30 31 2) (ret)"))
+         (zero (if x64 "(4 0 0)" "(movz 0 0 0)"))
+         (scalar (if x64 "(4 0 7)" "(movz 0 7 0)"))
+         (add (if x64 "(11 0 1)" "(add-i 0 0 1)"))
+         (lane2 (if x64 "(4 2 9)" "(movz 1 9 0)"))
+         (c (lambda ((nm str) (rets str) (before str) (after str) (rows str) (want str)) -> list
+              (list (cat pfx nm) (xav-sd-void-run x64 rets (cat pre before " " call " " after post) rows) want)))
+         (ptrs (list (list "static" (if x64 "(15 0 'xsd_c')" "(adr-lbl 0 'xsd_c')") (xav-sd-rc))
+                     (list "stack" (if x64 "(14 0 4 0)" "(add-i 0 31 0)") "")
+                     (list "rodata" (if x64 "(15 0 'xbx_dr_0')" "(adr-lbl 0 'xbx_dr_0')") "")
+                     (list "extern-object" (if x64 "(15 0 'xeo_external_word')" "(adr-lbl 0 'xeo_external_word')") "extern-object"))))
+    (append
+      (list (list (cat pfx "untouched-result") (xav-sd-void-run x64 " i64" (cat pre scalar " " (if x64 "(9 'xfn:vn')" "(bl 'vn')") post) "") "call-clobbered")
+            (funcall c "old-result" " i64" scalar "" "" "call")
+            (funcall c "add-result" " i64" scalar add "" "call-clobbered")
+            (funcall c "mv-first-unset" " i64 i64" scalar lane2 "" "call-clobbered")
+            (funcall c "scalar-reset-pos" " i64" scalar zero "" "")
+            (funcall c "mv-reset-pos" " i64 i64" scalar (cat zero " " lane2) "" "")
+            (funcall c "void-no-result-pos" "" "" "" "" ""))
+      (xav-list-fold (lambda ((acc list) (p list)) -> list
+        (append acc (list (funcall c (cat (nth 0 p) "-kept") " i64" (nth 1 p) "" (nth 2 p) (cond ((equal (nth 0 p) "rodata") "rodata") ((equal (nth 0 p) "extern-object") "call-clobbered") (t "pointer")))
+                          (funcall c (cat (nth 0 p) "-scrub-pos") " i64" (nth 1 p) zero (nth 2 p) "")))) nil ptrs))))
+
+;; Void exits still check provenance, and non-void tail transfers must not claim a void callee's result.
+(def- xav-sd-void-exit-cases ((x64 bool)) -> list
+  (let* ((pfx (if x64 "void-x64-" "void-a64-")) (ret (if x64 "(21)" "(ret)"))
+         (ro (if x64 "(15 0 'xbx_dr_0')" "(adr-lbl 0 'xbx_dr_0')"))
+         (zero (if x64 "(4 0 0)" "(movz 0 0 0)"))
+         (c (lambda ((nm str) (rets str) (body str) (rows str) (want str)) -> list
+              (list (cat pfx nm) (xav-sd-void-run x64 rets body rows) want))))
+    (list (funcall c "leaf-rodata-ret" "" (cat ro " " ret) "" "rodata")
+          (funcall c "leaf-rodata-scrub-pos" "" (cat ro " " zero " " ret) "" "")
+          (funcall c "leaf-static-ret" "" (cat (if x64 "(15 0 'xsd_c')" "(adr-lbl 0 'xsd_c')") " " ret) (xav-sd-rc) "pointer")
+          (funcall c "leaf-stack-ret" "" (cat (if x64 "(14 0 4 0)" "(add-i 0 31 0)") " " ret) "" "pointer")
+          (funcall c "leaf-empty-pos" "" ret "" "")
+          (funcall c "tail-extern" " i64" (if x64 "(7 'iv')" "(b 'iv')") "" (if x64 "tail jmp return-class" "tail branch return-class mismatch to void callee"))
+          (funcall c "tail-local" " i64" (if x64 "(7 'xfn:v')" "(b 'v')") "" (if x64 "tail jmp return-class" "tail branch return-class mismatch to void callee"))
+          (funcall c "tail-void-pos" "" (if x64 "(7 'iv')" "(b 'iv')") "" ""))))
+
+;; Parameterized helpers and callers go through the public strict verifier, including FP result-class selection.
+(def- xav-sd-void-extra-run ((x64 bool) (rets str) (body str) (helper str) (bad str) (fp bool)) -> str
+  (let* ((dump (xav-sd-q (cat (if x64 "(xa-air-mir-dump-v2 'x64-alien-s'" "(xa-air-a64-mir-dump-v2 'a64-alien-s'") " nil nil ("
+           (xav-sd-void-fn x64 "f" rets body) (xav-sd-void-fn x64 "v" "" helper) bad "))")))
+         (em (cdr (xav-parse-allow-extern-leaf "iv:0:void" nil)))
+         (rt (xav-rt-with-ext-leaves (if fp (xav-rt-with-allow-fp-simd (xav-make-rt-tables-opts t)) (xav-make-rt-tables-opts t)) em))
+         (pr (try-parse-lisp dump)))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok))) "parse error"
+      (bind (ok msg _a _f _i) (xav-sd-verify-form (car (at pr 1)) rt nil t
+        (vec t t nil (if x64 "x86-64-none" "aarch64-none") t nil nil nil (map) em nil)) (if ok "" msg)))))
+
+;; Every destroyed-base use has a scrubbed control, including copy, loads, atomics and a backedge.
+(def- xav-sd-void-base-cases () -> list
+  (let* ((pre "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (add-i 0 31 0) (movz 1 0 0) ")
+         (post " (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)")
+         (uses (list (list "store" "(str-x 1 0 0)") (list "copy-store" "(mov-rr 2 0) (str-x 1 2 0)")
+                     (list "load" "(ldr-x 2 0 0)") (list "atomic" "(stlr-x 1 0)")
+                     (list "loop-store" "(lbl '.Lloop') (str-x 1 0 0) (cbnz 3 '.Lloop')"))))
+    (xav-list-fold (lambda ((cs list) (u list)) -> list
+      (append cs (list (list (cat "void-a64-base-" (car u)) (xav-sd-void-extra-run nil "" (cat pre "(bl 'v') (movz 1 0 0) (movz 3 0 0) " (nth 1 u) post) "(movz 0 0 0) (ret)" "" nil) (if (or (equal (car u) "load") (equal (car u) "atomic")) "call-clobbered" "pointer"))
+                      (list (cat "void-a64-base-" (car u) "-reset-pos") (xav-sd-void-extra-run nil "" (cat pre "(bl 'v') (movz 1 0 0) (movz 3 0 0) " (if (equal (car u) "atomic") "(movz 0 0 0) " "(add-i 0 31 0) ")
+                         "(str-x 1 0 0) " (nth 1 u) post) "(movz 0 0 0) (ret)" "" nil) "")))) nil uses)))
+
+;; Returning a parameter in the undefined result register must remain visible one call deeper.
+(def- xav-sd-void-helper-cases ((x64 bool)) -> list
+  (let* ((pfx (if x64 "void-x64-helper-" "void-a64-helper-"))
+         (pre (if x64 "(12 4 8) " "(stp-pre 29 30 31 -2) (mov-rr 29 31) "))
+         (post (if x64 " (11 4 8) (21)" " (ldp-post 29 30 31 2) (ret)"))
+         (helper (if x64 "(1 0 7) (21)" "(mov-rr 0 0) (ret)"))
+         (call (if x64 "(1 7 0) (4 0 0) (9 'xfn:v')" "(bl 'v')"))
+         (ptrs (list (list "stack" (if x64 "(14 0 4 0)" "(add-i 0 31 0)"))
+                     (list "rodata" (if x64 "(15 0 'xbx_dr_0')" "(adr-lbl 0 'xbx_dr_0')"))))
+         (zero (if x64 "(4 0 0)" "(movz 0 0 0)")))
+    (append (list (list (cat pfx "scalar-pos") (xav-sd-void-extra-run x64 "" (cat pre zero " " call post) helper "" nil) ""))
+      (xav-list-fold (lambda ((cs list) (p list)) -> list
+        (append cs (list (list (cat pfx (car p)) (xav-sd-void-extra-run x64 "" (cat pre (nth 1 p) " " call post) helper "" nil) (if (equal (car p) "rodata") "address" "pointer"))
+                        (list (cat pfx (car p) "-reset-pos") (xav-sd-void-extra-run x64 "" (cat pre (nth 1 p) " " zero " " call post) helper "" nil) "")))) nil ptrs))))
+
+;; Raw forbidden instructions in an unrelated function must not disable any module policy.
+(def- xav-sd-void-raw-cases ((x64 bool)) -> list
+  (let* ((ret (if x64 "(21)" "(ret)")) (z (if x64 "(4 0 0)" "(movz 0 0 0)"))
+         (ro (if x64 "(15 0 'xbx_dr_0')" "(adr-lbl 0 'xbx_dr_0')"))
+         (bad (xav-sd-void-fn x64 "ind" "" (if x64 "(59 7) (21)" "(br 1)")))
+         (good (xav-sd-void-fn x64 "ind" "" (cat z " " ret)))
+         (pfx (if x64 "void-x64-raw-" "void-a64-raw-")))
+    (list (list (cat pfx "bad-neighbor") (xav-sd-void-extra-run x64 "" (cat ro " " ret) ret bad nil) "raw Alien-S forbids instruction")
+          (list (cat pfx "clean-neighbor-still-refused") (xav-sd-void-extra-run x64 "" (cat ro " " ret) ret good nil) "rodata")
+          (list (cat pfx "scalar-bad-neighbor") (xav-sd-void-extra-run x64 "" (cat z " " ret) ret bad nil) "raw Alien-S forbids instruction")
+          (list (cat pfx "scalar-good-neighbor-pos") (xav-sd-void-extra-run x64 "" (cat z " " ret) ret good nil) ""))))
+
+;; FP-only callees have no GPR result, so their unused x0 may contain an incidental address.
+(def- xav-sd-void-fp-cases () -> list
+  (let ((ro "(adr-lbl 0 'xbx_dr_0')") (helper "(movz 0 0 0) (ret)"))
+    (list (list "void-a64-f64-rodata-pos" (xav-sd-void-extra-run nil " f64" (cat ro " (fmov-dx 0 1) (ret)") helper "" t) "")
+          (list "void-a64-f32-rodata-pos" (xav-sd-void-extra-run nil " f32" (cat ro " (fmov-sx 0 1) (ret)") helper "" t) "")
+          (list "void-a64-f64-stack-pos" (xav-sd-void-extra-run nil " f64" "(add-i 0 31 0) (fmov-dx 0 1) (ret)" helper "" t) "")
+          (list "void-a64-integer-rodata" (xav-sd-void-extra-run nil " i64" (cat ro " (ret)") helper "" t) "rodata")
+          (list "void-a64-void-rodata" (xav-sd-void-extra-run nil "" (cat ro " (ret)") helper "" t) "rodata"))))
+
+;; Conditional sibling transfers check the same return-class invariant as unconditional tails.
+(def- xav-sd-void-tail-cases ((x64 bool)) -> list
+  (let* ((pfx (if x64 "void-x64-conditional-" "void-a64-conditional-"))
+         (helper (if x64 "(4 0 0) (21)" "(movz 0 0 0) (ret)"))
+         (tails (if x64 (list "(10 7 0) (5 'e' 'xfn:v')")
+                    (list "(cmp-i 0 0) (bcond 'eq' 'v')" "(cbz 0 'v')" "(cbnz 0 'v')" "(tbz 0 0 'v')" "(tbnz 0 0 'v')")))
+         (post (if x64 " (4 0 0) (21)" " (movz 0 0 0) (ret)")))
+    (xav-list-fold (lambda ((cs list) (b str)) -> list
+      (append cs (list (list (cat pfx b) (xav-sd-void-extra-run x64 " i64" (cat b post) helper "" nil) (if x64 "tail jmp return-class mismatch" "tail branch return-class mismatch to void callee"))
+                      (list (cat pfx b "-void-pos") (xav-sd-void-extra-run x64 "" (cat b post) helper "" nil) "")))) nil tails)))
+
+;; State-level pins prevent exact call-destroyed provenance from ever becoming an accepted base again.
+(def- xav-sd-void-state-cases () -> list
+  (let* (((st0 vec) (vec-make 34 0)) (st0 (put st0 13 (map))) (st (put (put st0 14 (put (put (map) 28 0) 0 8)) 15 (put (map) 0 -32)))
+         (sm (put (vec-make 16 (map)) 14 (put (put (map) "v" 5) "g" 0)))
+         ((cx vec) (vec-make 19 nil)) (ctx (put cx 14 sm)) (ns (xav-a64-void-call-st 'bl '(bl "v") st ctx st))
+         (ng (xav-a64-void-call-st 'bl '(bl "g") st ctx st))
+         ((si vec) (vec-make 17 nil)) (si (put (put (put (put si 0 (put (map) "v" (vec 0 2 0 0 0 0 0 0))) 1 0) 3 (put (map) "v" t)) 6 (map)))
+         (sc (put (put ctx 9 si) 14 (put sm 0 (put (map) "v" 0))))
+         (sv (put (put (put st 25 2) 28 0) 24 (map))))
+    (list (list "void-a64-state-no-exact-base" (if (or (has (at ns 14) 0) (has (at ns 15) 0)) "stale base" "") "")
+          (list "void-a64-state-ret-only-address" (if (fx= (fxand (at ns 16) 1) 0) "lost address" "") "")
+          (list "void-a64-state-destroyed" (if (fx= (fxand (at ns 33) 1) 0) "live result" "") "")
+          (list "void-a64-state-nonvoid-control" (if (equal ng st) "" "unexpected destruction") "")
+          (list "void-a64-summary-void-label-ret-mask" (if (fx= (xav-a64-sa-fn-ret-m "v" (vec (map)) (put (map) "v" 0)) 1) "" "lost ret-only mask") "")
+          (list "void-a64-callee-parameter-label-ret" (if (not (fx= (fxand (xav-a64-call-sa-pack '(bl "v") sv sc 0) 1) 0)) "" "lost callee address") "")
+          (list "void-a64-raw-mode-invariant" (if (xav-a64-raw-alien-s-dump-p "a64-alien-s" nil nil '(("f" 0 0 t ((br 1)))) (map) nil) "" "fallback") "")
+          (list "void-x64-raw-mode-invariant" (if (xav-amir-raw-alien-s-dump-p "x64-alien-s" nil nil '(("f" 0 0 t ((59 7)))) (list (map)) (map) (map) nil) "" "fallback") "")
+          (list "void-a64-nonraw-mode-control" (if (xav-a64-raw-alien-s-dump-p "a64" nil nil nil (map) nil) "wrong mode" "") "")
+          (list "void-x64-nonraw-mode-control" (if (xav-amir-raw-alien-s-dump-p "x64" nil nil nil nil (map) (map) nil) "wrong mode" "") ""))))
+
+;; Both native summaries ignore the unused integer result lane of an FP-only leaf.
+(def- xav-sd-void-summary-cases ((x64 bool)) -> list
+  (let* ((body (if x64 "(1 0 7) (21)" "(mov-rr 0 0) (ret)"))
+         (vd (car (parse-lisp (xav-sd-void-dump x64 "" body "")))) (fs (nth 4 vd))
+         (fd (car (parse-lisp (xav-sd-void-dump x64 " f64" body "")))) (ff (nth 4 fd))
+         (rm (xav-a64-esc-rmv-map fs (put (map) "f" 0) t)) (fm (xav-a64-esc-rmv-map ff (map) t))
+         (vs (if x64 (xav-amir-compute-s-sum-ext fs nil fs t (map) nil nil (map) (map) (map)) (xav-a64-compute-s-esc-ext fs nil t 0 nil (map) rm (map) (map) (map))))
+         (fp (if x64 (xav-amir-compute-s-sum-ext ff nil ff t (map) nil nil (map) (map) (map)) (xav-a64-compute-s-esc-ext ff nil t 0 nil (map) fm (map) (map) (map))))
+         (key (if x64 "xfn:f" "f")) (pfx (if x64 "void-x64-summary-" "void-a64-summary-"))
+         (ve (get-or (at vs (if x64 1 0)) key 0)) (fe (get-or (at fp (if x64 1 0)) key 0)))
+    (list (list (cat pfx "parameter-at-void-ret") (if (fx= (fxand ve 1) 0) "lost parameter" "") "")
+          (list (cat pfx "fp-incidental-integer-address") (if (fx= (fxand fe 1) 0) "" "wrong return class") ""))))
+
+;; Verify forged raw or ordinary dumps through the public whole-program entrypoint.
+(def- xav-sd-r3-run ((d list)) -> str
+  (bind (ok msg _a _m _i) (xav-verify-dump-form-bound-rt d (xav-rt-with-allow-fp-simd (xav-make-rt-tables-opts t)) nil t)
+    (if ok "" msg)))
+;; Reuse independent signature and CSP evidence generation for raw AArch64 result-class negatives.
+(def- xav-sd-r3-fp-call ((ty str) (before str) (use str) (helper str)) -> list
+  (car (parse-lisp (xav-sd-q (cat "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil ("
+    (xav-sd-void-fn nil "f" " i64" (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) " before " (bl 'p') " use " (ldp-post 29 30 31 2) (ret)"))
+    (xav-sd-void-fn nil "p" ty helper) "))")))))
+;; FP calls destroy all caller-saved GPRs, even if the leaf happens not to touch a register.
+(def- xav-sd-r3-fp-cases () -> list
+  (let ((clean "(movz 0 0 0) (fmov-di 0 0) (ret)"))
+    (append
+      (list (list "C1-all-caller-gprs-dead"
+              (let* (((s vec) (vec-make 34 0)) (m (xav-a64-step-cd '(bl "p") s 1074003967 (put (map) "p" 0) (vec-make 24 nil) "f" 0)))
+                (if (fx= (fxand m 262143) 262143) "" (cat "missing caller-saved GPR clobbers: " (str m)))) "")
+            (list "C1-fp-stack-leaf-pos" (xav-sd-r3-run (xav-sd-r3-fp-call " f64" "" "(movz 0 0 0)" "(add-i 0 31 0) (fmov-di 0 0) (ret)")) "")
+            (list "C1-fp-ro-leaf-pos" (xav-sd-r3-run (xav-sd-r3-fp-call " f64" "" "(movz 0 0 0)" "(adr-lbl 0 'xbx_dr_0') (fmov-di 0 0) (ret)")) "")
+            (list "C1-fp-old-x0-ro" (xav-sd-r3-run (xav-sd-r3-fp-call " f64" "(adr-lbl 0 'xbx_dr_0')" "" clean)) "rodata")
+            (list "C1-fp-scrub-pos" (xav-sd-r3-run (xav-sd-r3-fp-call " f64" "(adr-lbl 0 'xbx_dr_0')" "(movz 0 0 0)" clean)) ""))
+      (xav-list-fold (lambda ((cs list) (r i64)) -> list
+        (let ((s (str r))) (cons (list (cat "C1-fp-dead-x" s)
+          (xav-sd-r3-run (xav-sd-r3-fp-call " f64" (cat "(movz " s " 7 0)") (cat "(mov-rr 0 " s ")") clean)) (if (fx>= r 16) "ret returns" "call-clobbered")) cs))) nil '(0 1 2 7 15 16 17)))))
+;; Cover harmless FP-only callee addresses, mixed GPR refusals and unsupported raw return reps.
+(def- xav-sd-r3-ret-class-cases () -> list
+  (let ((clean "(movz 0 0 0) (fmov-di 0 0) (fmov-di 1 0) (ret)"))
+    (append (xav-list-fold (lambda ((cs list) (ty str)) -> list
+      (append cs
+        (list (list (cat "C1-result-class-" ty) (xav-sd-r3-run (xav-sd-r3-fp-call ty "" "(movz 0 0 0)"
+          (cat "(adr-lbl 0 'xbx_dr_0') (fmov-di 0 0) (fmov-di 1 0) (ret)"))) (if (member ty '(" f32" " f64" " f64 f64")) "" "rodata"))
+          (list (cat "C1-result-clean-" ty) (xav-sd-r3-run (xav-sd-r3-fp-call ty "" "(movz 0 0 0)" clean)) ""))))
+      nil '(" f32" " f64" " f64 f64" " i64 f64" " f64 i64"))
+      (xav-list-fold (lambda ((cs list) (ty str)) -> list
+        (cons (list (cat "C1-unsupported-raw-rep-" ty) (xav-sd-r3-run (xav-sd-r3-fp-call ty "" "(movz 0 0 0)" clean)) "signature must be") cs))
+        nil '(" i32" " ptr" " v128" " i64 i64 i64")))))
+
+;; Narrow address/register cases only; general global/mask/memory/FP taint detours remain a separate soundness issue.
+(def- xav-sd-r3-adr-cases () -> list
+  (let ((mk (lambda ((b str)) -> list
+    (car (parse-lisp (xav-sd-q (cat "(xa-air-a64-mir-dump-v2 'a64' nil nil ("
+      (xav-sd-void-fn nil "xfn_r3" " i64" b) "))")))))))
+    (list (list "C2-adr-load-raw-address" (xav-sd-r3-run (funcall mk "(adr-ldr-x 0 'xsd_cell') (ret)")) "untyped address/register cell")
+          (list "C2-adr-store-scratch-escape" (xav-sd-r3-run (funcall mk "(movz 1 7 0) (adr-str-x 1 0 'xglb_cell') (ret)")) "pointer")
+          (list "C2-adr-store-scratch-deref" (xav-sd-r3-run (funcall mk "(movz 1 7 0) (adr-str-x 1 2 'xglb_cell') (str-x 1 2 0) (movz 0 0 0) (ret)")) "static code/data label")
+          (list "C2-adr-load-value-pos" (xav-sd-r3-run (funcall mk "(adr-ldr-x 0 'rt_val_t') (ret)")) "")
+          (list "C2-adr-store-scrub-pos" (xav-sd-r3-run (funcall mk "(movz 1 7 0) (adr-str-x 1 0 'xglb_cell') (movz 0 0 0) (ret)")) ""))))
+;; Empty machine dumps cannot stand in for mismatched or empty AIR; dead indirect transfers need CFI too.
+(def- xav-sd-r3-dump-cases () -> list
+  (append
+    (xav-list-fold (lambda ((cs list) (a list)) -> list
+      (let ((m (nth 0 a)) (h (nth 1 a)) (l (nth 2 a)))
+        (cons (list (cat "M2-empty-mir-" (str (xav-list-len cs))) (xav-sd-r3-run (list 'xa-air-a64-mir-dump-v2 m h l nil)) "no MIR functions") cs))) nil
+      (list (list "a64-alien-s" nil '(air-module m)) (list "a64-alien-s" '(air-module m) nil)
+            (list "a64" '(air-module m) '(air-module n))
+            (list "a64-alien-s" nil '(air-module m (func f ((x i64)) -> (i64) (block entry ((x i64)) (ret x)))))))
+    (list (list "M3-constant-pruned-indirect" (xav-sd-r3-run '(xa-air-mir-dump "m4b" nil nil
+            (("xfn_w7p_8" 0 0 t ((0 "xfn_w7p_8") (4 0 40) (14 11 0 -4) (13 11 7) (5 "ne" ".Lw7x") (4 10 40)
+              (2 11 10 4) (60 11) (0 ".Lw7x") (21)))))) "indirect transfer lacks verified")
+          (list "M3-dead-jmp-rdi" (xav-sd-r3-run '(xa-air-mir-dump "m4b" nil nil (("xfn:dead" 0 0 t ((0 "xfn:dead") (4 0 7) (21) (0 99) (60 7)))))) "indirect transfer lacks verified")
+          (list "M3-plain-dead-op-pos" (xav-sd-r3-run '(xa-air-mir-dump "m4b" nil nil (("xfn:dead" 0 0 t ((0 "xfn:dead") (4 0 7) (21) (0 99) (4 7 0)))))) ""))))
+
+;; The syscall-enabled liveness pass must use actual return classes, not a phantom integer ret lane.
+(def- xav-sd-fp-sys-livein-cases () -> list
+  (let* ((d (xav-sd-r3-fp-call " f64" "" "(movz 0 0 0)" "(ret)")) (fs (nth 4 d)))
+    (bind (cfgs _env _added) (xav-a64-env-cfgs-opts fs (xav-a64-collect-entries fs (map)) nil 1)
+      (let ((si (xav-a64-build-sys-info fs cfgs 1)))
+        (list (list "fp-only-sys-livein-ret-class" (if (and (pairp cfgs) (fx= (get-or (at si 2) "p" 0) 0)) "" "phantom ret x0 live-in") ""))))))
+
+;; Run external FP-only calls through the public verifier with the exact declared external result class.
+(def- xav-sd-ext-fp-run ((body str) (ng str)) -> str
+  (let* ((d (car (parse-lisp (xav-sd-q (cat "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil ("
+                (xav-sd-void-fn nil "f" " i64" body) "))")))))
+         (em (cdr (xav-parse-allow-extern-leaf (cat "ef:" ng ":fp:1") nil)))
+         (rt (xav-rt-with-ext-leaves (xav-rt-with-allow-fp-simd (xav-make-rt-tables-opts t)) em)))
+    (bind (ok msg _a _m _i) (xav-verify-dump-form-bound-rt d rt nil t) (if ok "" msg))))
+
+;; Each stale external-FP x0 address is refused on return, store, load and spill, with a scrubbed control.
+(def- xav-sd-ext-fp-cases () -> list
+  (let* ((pre "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) ")
+         (post " (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)")
+         (ptrs '(("stack" "(add-i 0 31 40)" "pointer") ("ro" "(adr-lbl 0 'xbx_dr_0')" "rodata")))
+         (uses '(("ret" "" "") ("store" "(movz 1 0 0) (str-x 1 0 0)" " (movz 0 0 0)")
+                 ("load" "(ldr-x 2 0 0)" " (movz 0 0 0)") ("spill" "(str-x 0 31 0)" " (movz 0 0 0)"))))
+    (append
+      (xav-list-fold (lambda ((cs list) (p list)) -> list
+        (append cs (xav-list-fold (lambda ((acc list) (u list)) -> list
+          (let* ((stem (cat "ext-fp-" (car p) "-" (car u)))
+                 (body (cat pre (nth 1 p) " (bl 'ef') " (nth 1 u) (nth 2 u) post)))
+            (append acc (list (list stem (xav-sd-ext-fp-run body "0") (cond ((equal (car u) "load") "call-clobbered") ((and (equal (car p) "ro") (equal (car u) "ret")) "read-only")
+                ((and (equal (car p) "ro") (equal (car u) "store")) "static code/data label") (t "pointer")))
+              (list (cat stem "-scrub-pos") (xav-sd-ext-fp-run (cat pre (nth 1 p) " (bl 'ef') (movz 0 0 0) "
+                (if (member (car u) '("store" "load")) "(add-i 0 31 0) (movz 1 0 0) (str-x 1 0 0) " "") (nth 1 u) (nth 2 u) post) "0") ""))))) nil uses))) nil ptrs)
+      (list (list "ext-fp-scalar-result" (xav-sd-ext-fp-run (cat pre "(movz 0 7 0) (bl 'ef')" post) "1") "call-clobbered")
+            (list "ext-fp-valid-result-pos" (xav-sd-ext-fp-run (cat pre "(bl 'ef') (fcvtzs-xd 0 0)" post) "0") "")
+            (list "fp-only-sys-livein-no-phantom-x0"
+              (let* (((c vec) (vec-make 20 nil)) (ctx (put (put c 5 (put (put (map) "fp" 0) "int" 1))
+                19 (vec 1 (map) (put (put (map) "fp" 1) "int" 1)))))
+                (if (and (fx= (xav-a64-ctx-sys-livein ctx "fp") 0) (fx= (xav-a64-ctx-sys-livein ctx "int") 1)) "" "wrong GPR parameter mask")) "")))))
+
+;; Report all whole-program results, so a scratch mutant exposes every affected case rather than only the first.
+(def- xav-sd-void-loop ((cs list) (n i64) (bad list)) -> (pair bool str) (!io)
+  (if (null cs)
+    (cons (null bad) (if (null bad) (cat "void whole-program cases " (str n) "/" (str n)) (str (reverse bad))))
+    (let* ((c (car cs)) (got (nth 1 c)) (want (nth 2 c))
+           (ok (if (equal want "") (equal got "") (fx>= (string-find got want 0) 0))))
+      (print (cat "[void-class] " (nth 0 c) ": " (if ok "PASS" "FAIL") " expected '" want "', got '" got "'"))
+      (xav-sd-void-loop (cdr cs) (fx+ n 1) (if ok bad (cons c bad))))))
+
+;; Both native architectures run through the same strict whole-program path used by --dump.
+(def- xav-sd-void-selftest () -> (pair bool str) (!io)
+  (xav-sd-void-loop (append (xav-sd-void-call-cases t nil) (xav-sd-void-call-cases t t) (xav-sd-void-exit-cases t)
+                          (xav-sd-void-call-cases nil nil) (xav-sd-void-call-cases nil t) (xav-sd-void-exit-cases nil)
+                          (xav-sd-void-base-cases) (xav-sd-void-helper-cases t) (xav-sd-void-helper-cases nil)
+                          (xav-sd-void-raw-cases t) (xav-sd-void-raw-cases nil) (xav-sd-void-fp-cases)
+                          (xav-sd-void-tail-cases t) (xav-sd-void-tail-cases nil) (xav-sd-void-state-cases)
+                          (xav-sd-void-summary-cases t) (xav-sd-void-summary-cases nil)
+                          (xav-sd-r3-fp-cases) (xav-sd-r3-ret-class-cases) (xav-sd-r3-adr-cases) (xav-sd-r3-dump-cases) (xav-sd-ext-fp-cases) (xav-sd-fp-sys-livein-cases) (xav-a64b-mv-slot-cases) (xav-negc-push-value-cases)) 0 nil))

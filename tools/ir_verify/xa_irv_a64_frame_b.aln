@@ -214,7 +214,7 @@
 
 ;; Return the GPR return-lane mask (`x0..x7`) of function `nm` (`255` for MV publishers, `rmv-m[nm]` for raw-mv, else 1).
 (def- xav-a64-sa-fn-ret-m ((nm str) (mv-sets vec) (rmv-m xai-str-int-map)) -> i64
-  (if (has (at mv-sets 0) nm) 255 (get-or rmv-m nm 1)))
+  (if (has (at mv-sets 0) nm) 255 (let ((m (get-or rmv-m nm 1))) (if (fx= m 0) 1 m))))
 
 ;; Return the input GPR bitmask (`x0..x7`) whose static-label taint passes to `x0` for runtime field/element readers.
 (def- xav-a64-rt-sa-pass-mask (lbl) -> i64

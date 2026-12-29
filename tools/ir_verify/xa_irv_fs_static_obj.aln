@@ -2345,7 +2345,8 @@
          (rc (if raw-s (xav-rt-raw-s-ret-cls rt-tbls fn-name) -1))
          (ext-cb (if (and raw-s (xav-rt-allow-extern-c-p rt-tbls)) -5 -1)))
     (cond
-      ((or (fx= rc 5) (and (not raw-s) (xav-str-ends-with-p fn-name "$f64"))) "")
+      ((and (not raw-s) (xav-str-ends-with-p fn-name "$f64")) "")
+      ((fx= rc 5) (xav-amir-check-arg-reg 0 fpm 0 "<return>" -1 ext-cb -1 fn-name idx))
       ((fx= rc 1)
        (if (and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 83 0) 1) 0)))
          (cat fn-name "@" (str idx) ": return of call-clobbered XMM register xmm0")

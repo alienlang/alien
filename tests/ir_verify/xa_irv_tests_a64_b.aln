@@ -29,6 +29,9 @@
 (defmacro xav-a64b-fs-rows (kind rt-tbls arch &rest rows)
   `(xav-fs-run-rows (xav-a64b-fs-expand ',kind ',rows nil) ,rt-tbls ,arch t))
 
+;; Retag a complete dump without changing its function bodies or independently checked evidence.
+(def- xav-a64b-mode ((d list) (mode str)) -> list (cons (car d) (cons mode (cddr d))))
+
 ;; Shared 64-byte static string literal for derived-`x28` static-address fixtures.
 (def- xav-a64b-s64 () -> str "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 
@@ -860,9 +863,9 @@
         (xav-a64b-isr-loop-dump "isr_loop_n1" "isr_hlp_n1" 32 '((stp-off 3 2 29 -2) (ldur-x 0 29 -16) (ldp-off 3 2 29 -2)))
         "call-clobbered dead register passed in x3 to isr_hlp_n1")
       (list "a64-neg-isr-arg-mv-store" t
-        (xav-a64b-isr-loop-dump "isr_loop_n2" "isr_hlp_n2" 32
-          '((stp-off 3 2 29 -2) (movz 16 4 0) (stur-x 16 28 216) (add-r 0 0 1) (ldp-off 3 2 29 -2)))
-        "call-clobbered dead register passed in x2 to isr_hlp_n2"))
+        (xav-a64b-mode (xav-a64b-isr-loop-dump "xfn_isr_loop_n2" "xfn_isr_hlp_n2" 32
+          '((stp-off 3 2 29 -2) (movz 16 4 0) (stur-x 16 28 216) (add-r 0 0 1) (ldp-off 3 2 29 -2))) "a64-test")
+        "call-clobbered dead register passed in x2 to xfn_isr_hlp_n2"))
     (xav-a64b-rows "a64-neg-isr-x9-" isr-neg
       ("sp-ldpoff" "xfn_isr_a64n2a" "xfn_isr_a64n2b" ((ldp-off 0 1 31 0) (ldur-x 2 0 36)))
       ("sp-ldrw" "xfn_isr_a64n3a" "xfn_isr_a64n3b" ((ldr-w 0 31 0)))
@@ -900,6 +903,16 @@
                   (t (error (cat "xav-a64-link-rows: bad err spec: " (str es)))))))
       (xav-a64-link-rows pfx fp pub (cdr rows)
         (cons (list (cat pfx (car r)) t (xav-a64-dump fn body) err) acc)))))
+
+;; Pin the pure-save predicate independently: publishing MV count makes a saved x3 live.
+(def- xav-a64b-mv-slot-cases () -> list
+  (let* ((prefix '((lbl "xfn_slot") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stp-off 3 2 29 -2)))
+         (tail '((ldp-off 3 2 29 -2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (run (lambda ((mid list) (reg i64)) -> bool
+           (let* ((v (xav-t2-list-to-vec (append prefix mid tail))) (n (vec-len v)))
+             (xav-a64-reg-slot-ok-p v 0 n 4 -16 reg nil 0 (vec (cons 0 n)) (map))))))
+    (list (list "a64-slot-mv-count-not-pure-save" (if (funcall run '((stur-x 16 28 216)) 3) "MV publication classified as pure save" "") "")
+          (list "a64-slot-no-mv-pure-save-pos" (if (funcall run '((stur-x 16 28 200)) 3) "" "lost pure save") ""))))
 
 ;; Frame-link negatives (R141): a load that may read a saved frame link (the own saved x29 through x29, its sp alias, a
 ;; pair, a partial or misaligned word, a caller-frame word, a stale word below sp, the caller's frame record through x29
@@ -1454,7 +1467,15 @@
                   22816 22817 24320 24322 24344 24345 24346))
          (wo-rw '(16944 17985 17987 18009 18013 18014 18015 18017 18019 18020 18021 18022 18023
                   24344 24345 24346)))
-    (or (xav-fs-check-a64-sysregs 'mrs-sysreg ro-rw rt-b rt-bp)
+    (or
+        ;; Ordinary mode bypasses raw no-TC policy, so these kill the cache operand check itself.
+        (xav-fs-run-rows
+          (xav-list-fold (lambda ((cs list) (op sym)) -> list (cons (list (cat "a64-neg-cache-x28-" (str op))
+            (list 'xa-air-a64-mir-dump-v2 "a64-test" nil nil
+              (list (list "xfn_cache" 0 0 t (list '(lbl "xfn_cache") (list op 28) '(movz 0 7 0) '(ret)) nil
+                '(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)))))) nil (cat "forbidden " (str op) " from x28")) cs))
+            nil '(dc-cvac dc-civac dc-ivac ic-ivau)) rt-bp "aarch64" t)
+        (xav-fs-check-a64-sysregs 'mrs-sysreg ro-rw rt-b rt-bp)
         (xav-fs-check-a64-sysregs 'msr-sysreg wo-rw rt-b rt-bp)
         (xav-fs-check-a64-priv-ops '((hvc 0) (smc 0) (wfi) (dc-cvac 0) (dc-civac 0) (dc-ivac 0) (ic-ivau 0)) rt-b rt-bp)
         (xav-a64b-fs-rows a64 rt-bp "aarch64"
@@ -1467,19 +1488,19 @@
           ("a64-neg-mrs-unlisted" (ret (mrs-sysreg 0 16512)) nil "disallowed mrs-sysreg encoding: 16512")
           ("a64-neg-mrs-wo" (ret (mrs-sysreg 0 18013)) nil "disallowed mrs-sysreg encoding: 18013")
           ("a64-neg-msr-ro" (ret (msr-sysreg 0 24322)) nil "disallowed msr-sysreg encoding: 24322")
-          ("a64-neg-msr-x28" (ret (msr-sysreg 28 24345)) nil "forbidden msr-sysreg from x28")
-          ("a64-neg-msr-tc-copy" (ret (mov-rr 0 28) (msr-sysreg 0 24345)) nil "TC/unknown pointer")
-          ("a64-neg-dc-cvac-x28" (ret (dc-cvac 28)) nil "forbidden dc-cvac from x28")
-          ("a64-neg-dc-civac-x28" (ret (dc-civac 28)) nil "forbidden dc-civac from x28")
-          ("a64-neg-dc-ivac-x28" (ret (dc-ivac 28)) nil "forbidden dc-ivac from x28")
-          ("a64-neg-ic-ivau-x28" (ret (ic-ivau 28)) nil "forbidden ic-ivau from x28")
-          ("a64-neg-dc-cvac-tc" (ret (mov-rr 0 28) (dc-cvac 0)) nil "TC/unknown pointer")
-          ("a64-neg-dc-civac-tc" (ret (add-i 0 28 16) (dc-civac 0)) nil "TC/unknown pointer")
+          ("a64-neg-msr-x28" (ret (msr-sysreg 28 24345)) nil "raw Alien-S forbids instruction (msr-sysreg 28 24345)")
+          ("a64-neg-msr-tc-copy" (ret (mov-rr 0 28) (msr-sysreg 0 24345)) nil "raw Alien-S forbids instruction (mov-rr 0 28)")
+          ("a64-neg-dc-cvac-x28" (ret (dc-cvac 28)) nil "raw Alien-S forbids instruction (dc-cvac 28)")
+          ("a64-neg-dc-civac-x28" (ret (dc-civac 28)) nil "raw Alien-S forbids instruction (dc-civac 28)")
+          ("a64-neg-dc-ivac-x28" (ret (dc-ivac 28)) nil "raw Alien-S forbids instruction (dc-ivac 28)")
+          ("a64-neg-ic-ivau-x28" (ret (ic-ivau 28)) nil "raw Alien-S forbids instruction (ic-ivau 28)")
+          ("a64-neg-dc-cvac-tc" (ret (mov-rr 0 28) (dc-cvac 0)) nil "raw Alien-S forbids instruction (mov-rr 0 28)")
+          ("a64-neg-dc-civac-tc" (ret (add-i 0 28 16) (dc-civac 0)) nil "raw Alien-S forbids instruction (add-i 0 28 16)")
           ("a64-pos-dc-cvac-sp-derived" (ret7 (add-i 0 31 0) (dc-cvac 0)) t)
           ("a64-neg-dc-ivac-x29-frame" (fr (dc-ivac 29)) nil "frame pointer x29")
           ("a64-neg-dc-ivac-sp-derived" (ret (add-i 0 31 0) (dc-ivac 0)) nil "frame/stack/TC/unknown pointer")
-          ("a64-neg-dc-ivac-unk" (ret (add-r 0 28 1) (dc-ivac 0)) nil "TC/unknown pointer")
-          ("a64-neg-ic-ivau-unk" (ret (add-r 0 28 1) (ic-ivau 0)) nil "TC/unknown pointer")
+          ("a64-neg-dc-ivac-unk" (ret (add-r 0 28 1) (dc-ivac 0)) nil "raw Alien-S forbids instruction (add-r 0 28 1)")
+          ("a64-neg-ic-ivau-unk" (ret (add-r 0 28 1) (ic-ivau 0)) nil "raw Alien-S forbids instruction (add-r 0 28 1)")
           ("a64-neg-hvc-1" (ret (hvc 1)) nil "only #0 allowed")
           ("a64-neg-smc-1" (ret (smc 1)) nil "only #0 allowed")
           ("a64-neg-dead-hvc-1" ((movz 0 7 0) (ret) (hvc 1)) nil "only #0 allowed")
@@ -1489,7 +1510,7 @@
           ("a64-neg-daifclr" (ret (msr-daifclr 2)) nil "msr-daifclr")
           ("a64-neg-dead-tlbi" ((movz 0 7 0) (ret) (tlbi-aside1is 0)) nil "tlbi-aside1is")
           ("a64-neg-svc" (ret (svc 0)) nil "forbidden privileged/system instruction: svc")
-          ("a64-neg-blr" (fr (blr 0)) nil "unvalidated indirect call blr")
+          ("a64-neg-blr" (fr (blr 0)) nil "raw Alien-S forbids instruction (blr 0)")
           ("a64-neg-rt-io" (fr7 (bl "rt_b_read_file")) nil "rt_b_read_file")
           ("a64-neg-rt-fd-open" (fr7 (bl "rt_b_fd_open")) nil "rt_b_fd_open")
           ("a64-neg-rt-ffi" (fr7 (bl "rt_b_ffi_call")) nil "rt_b_ffi_call")

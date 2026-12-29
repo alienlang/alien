@@ -830,7 +830,7 @@
          (raw-s-p (and (fx> (vec-len ctx) 14) (vecp (at ctx 14))))
          (nsa (cond
                 ((fx= w30 0) (at st 25))
-                ((and sa-zero (fx= lw 0) (not (eq op 'adr-lbl)) (not (eq op 'adr-lbl-add))) 0)
+                ((and sa-zero (fx= lw 0) (not (eq op 'adr-lbl)) (not (eq op 'adr-lbl-add)) (not (eq op 'adr-str-x))) 0)
                 (t (let ((nsa0 (xav-a64-step-sa ins st wmask csa
                                  (or (and (or (eq op 'ldr-rb) (eq op 'ldr-rx) (eq op 'ldr-rw) (eq op 'ldr-rh))
                                           (xav-a64-ro-load-ok-p ins (get-or (at st 13) (xav-i2 ins) 0) (at st 6) (at st 7)))
@@ -854,8 +854,9 @@
                  (if (and (fx= (at st 30) 0) (not (eq op 'mov-rr)) (not (eq op 'ldur-x)))
                    0 (xav-a64-step-env ins st wmask clofn-m))
                  (at st 31) nus ncd nsys))
-         (nst0 (if (and (or (eq op 'mov-rr) (eq op 'add-i)) (equal (xav-i1 ins) 31)
-                        (fx> (get-or (at st 13) 29990 0) 0) (xav-a64-restore-sp-p ins)) (xav-a64-retire-stack st next) next)))
+         (nst0 (xav-a64-void-call-st op ins st ctx
+                  (if (and (or (eq op 'mov-rr) (eq op 'add-i)) (equal (xav-i1 ins) 31)
+                           (fx> (get-or (at st 13) 29990 0) 0) (xav-a64-restore-sp-p ins)) (xav-a64-retire-stack st next) next))))
     (values t
       (if (and (fx= (at st 31) 0) (not (has (at st 13) 179999))
                (or (and nonst-gpr (or (fx= (map-len (at st 23)) 0)
@@ -1034,7 +1035,7 @@
 ;; Packed 46-bit static-label taint returned by call `ins` (`bl` or `blr`) from state `st` and `ctx` in O(1): applies
 ;; the precomputed module summary (`sums`/`clo-gen`/`clo-oc`), HOF specialization, and runtime pass-through (`rt-sa-pass-mask`)
 ;; to caller's tainted GPR (`x0..x7`, `x19..x27`), FP (`d0..d31`), and TC extra-argument inputs.
-(def xav-a64-call-sa-pack ((ins list) (st vec) (ctx vec) (idx i64)) -> i64
+(def xav-a64-call-sa-pack-core ((ins list) (st vec) (ctx vec) (idx i64)) -> i64
   (let* ((op (car ins))
          (sa-info (at ctx 9))
          (sums (at sa-info 0))
@@ -1088,7 +1089,7 @@
                       (tcin (if (xav-a64-tcf-hits-rd-p (at st 24) tr-sv) 512 0))
                       ;; An accepted raw Alien-S call cannot return a label from `x0..x7`: the escape summary covers those.
                       ;; It does not cover `d1..d7` and `d8..d31` on return, so a label in any FP register stays an input.
-                      (in10 (if (and (fx> (vec-len ctx) 14) (vecp (at ctx 14)) (has (at (at ctx 14) 0) tgt))
+                      (in10 (if (and (not (fx= (xav-a64-raw-s-ret-cls ctx tgt) 5)) (fx> (vec-len ctx) 14) (vecp (at ctx 14)) (has (at (at ctx 14) 0) tgt))
                                 ;; `pesc` bit 2048 clear proves the callee neither stores nor returns an entry `d8..d31` value, so a
                                 ;; label held only in the preserved `d8..d15` cannot reach any result register.
                                 (if (and (fx= (fxand fsa-all 4294902015) 0) (fx= (fxand (get (at (at ctx 14) 0) tgt) 2048) 0)) 0 fin)

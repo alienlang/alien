@@ -759,7 +759,7 @@
       (list "aarch64-apple-ios" pair "(sbfm 0 9 0 31)\n" "(mov-rr 0 9)\n" "result register has the undefined upper half")
       (list "x86-64-none" (funcall nine "i32") "(34 6 32)\n(36 6 32)\n" "" e) (list "x86-64-none" (funcall nine "u32") "(56 6 6)\n" "" e)
       (list "aarch64-none" (funcall nine "i32") "(sbfm 1 1 0 31)\n" "" e) (list "aarch64-none" (funcall nine "u32") "(and-bm 1 1 0 31)\n" "" e)
-      (list "x86-64-none" vb "(163 0 0)\n" "" "address-derived or raw allocation pointer in rax") (list "aarch64-none" vb "(movz 0 0 0)\n(mov-rr 31 29)" "(mov-rr 31 29)" "returns a frame/stack/TC pointer in x0"))))
+      (list "x86-64-none" vb "(163 0 0)\n" "" "frame pointer passed in rax to <return>") (list "aarch64-none" vb "(movz 0 0 0)\n(mov-rr 31 29)" "(mov-rr 31 29)" "returns a frame/stack/TC pointer in x0"))))
 ;; Check every row of `strip-rows`.
 (def- strip-suite ((al str) (irv str) (d str) (rows (list (list str)))) -> bool (!io !fs !exec)
   (if (null rows) t
@@ -808,6 +808,26 @@
       (t-check "rdflags emits pushfq with stack i32 metadata" (and (s/contains (read-file mir) "(425)") (s/contains (read-file mir) "xxxxxxw")))
       (rdflags-suite al d (cdr opts)))))
 
+;; Check both FP slice readers at each supported optimization level for one target.
+(def- fp-slice-opts ((al str) (irv str) (d str) (tgt str) (opts (list str))) -> bool (!io !fs !exec)
+  (if (null opts) t
+    (let ((opt (car opts)) (obj (cat d "/fp-slice.o")) (ex (list "--ir-verify-bin" irv)))
+      (t-ok (cat tgt " " opt " f64 from caller stack buffer") (t-build al tgt opt (cat d "/fp-stack.als") obj ex))
+      (t-ok (cat tgt " " opt " f32 from read-only constant") (t-build al tgt opt (cat d "/fp-rodata.als") obj ex))
+      (fp-slice-opts al irv d tgt (cdr opts)))))
+;; A local FP-only leaf may read a borrowed slice without returning its address in x0.
+(def- fp-slice-suite ((al str) (irv str) (d str) (opts (list str))) -> bool (!io !fs !exec)
+  (let ((stack (cat d "/fp-stack.als")) (ro (cat d "/fp-rodata.als")))
+    (write-file stack (t-lines '(
+      "(def one ((s (slice u8))) -> f64 (return (load-f64 s 8)))"
+      "(def f ((x f64)) -> f64 (local-buf b 16) (put-f64! b 0 x) (put-f64! b 8 x) (return (call-leaf one b)))")))
+    (write-file ro (t-lines '(
+      "(const-bytes fp_data \"0123456789abcdef\")"
+      "(def read_const ((s (slice u8))) -> f32 (return (load-f32 s 4)))"
+      "(def from_const () -> f32 (return (call-leaf read_const fp_data)))")))
+    (fp-slice-opts al irv d "aarch64-none" opts)
+    (fp-slice-opts al irv d "aarch64-linux" opts)))
+
 ;;; ============================================================================
 ;;; 6. Entry point
 ;;; ============================================================================
@@ -832,7 +852,7 @@
     (lambda ((d str)) -> i64
       (let* ((al (t-bin "ALIEN" "build/alien")) (irv (t-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify")) (opts '("-O1" "-O2" "-Os"))
              (cc (t-tool '("gcc" "cc" "clang"))) (clang (t-tool '("clang"))) (lld (t-tool '("ld.lld"))) (wld (t-tool '("wasm-ld"))) (node (t-tool '("node"))) (qemu (t-tool '("qemu-aarch64"))) (ar (t-tool '("llvm-ar" "llvm-ar-18"))))
-        (write-sources d) (rdflags-suite al d opts)
+        (write-sources d) (rdflags-suite al d opts) (fp-slice-suite al irv d opts)
         (let* ((s1 (x64-suite al cc d opts)) (s2 (a64-suite al clang lld qemu d opts)) (s3 (elf-suite al irv lld d '("x86-64-none" "aarch64-none")))
                (s4 (macho-suite al clang lld qemu d opts)) (s5 (ios-link-suite al lld ar d)) (_w (win-suite al d opts)) (s6 (wasm-suite al wld node d opts)))
           (wasm-neg-suite al irv d) (neg-suite al d (src-negs)) (link-suite al d (link-rows)) (v512-suite al irv d opts)

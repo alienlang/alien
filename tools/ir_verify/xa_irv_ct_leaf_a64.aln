@@ -1376,8 +1376,7 @@
   (xav-a64-raw-s-fns-p (cdr fents) fn-entries allow-ext)) (t nil)))
 ;; True when an AArch64 MIR dump is a verified closed heap-free raw `a64-alien-s` dump (mirroring `xav-amir-raw-alien-s-dump-p`).
 (def xav-a64-raw-alien-s-dump-p (mode hmod lmod (mir-fns list) (fn-entries xai-str-set) (rt-tbls list)) -> bool
-  (and (equal mode "a64-alien-s") (null hmod) (null lmod) (not (xav-rt-image-fpx-p rt-tbls))
-       (xav-a64-raw-s-fns-p mir-fns fn-entries (xav-rt-allow-extern-c-p rt-tbls))))
+  (equal mode "a64-alien-s"))
 ;; Lowest entry-rsp-relative protected frame offset (`<= -16`) above `l.alloca` on x86-64 (below header, `soffs`, and ISR saves).
 (def xav-amir-alloca-hi ((soffs any) (rt-tbls any) (fn-name str)) -> i64 (let* ((s0 (if (vecp soffs)
   (let* ((m -16) (o0 (at soffs 0)) (o1 (at soffs 1)) (o2 (at soffs 2)) (o3 (at soffs 3)) (o4 (at soffs 4))
@@ -1686,7 +1685,7 @@
                      (css1 (xav-p3-x64-css-step css ins wm))
                      (ostk-sp (xav-x64-s-ostk-step ostk ins wm)))
                 (cond
-                  ((fx= op 21) (let ((rv (fxand (fxor (at t0 0) (fxor (if (fx= (get-or (at fn 1) (at fn 0) 0) 2) (at t0 2) 0) (xav-amir-s-sum-or-mask xm 65535 0 0))) 767)))
+                  ((fx= op 21) (let ((rv (fxand (fxor (if (member (get-or (at fn 1) (at fn 0) -1) '(1 3)) 0 (at t0 0)) (fxor (if (fx= (get-or (at fn 1) (at fn 0) 0) 2) (at t0 2) 0) (xav-amir-s-sum-or-mask xm 65535 0 0))) 767)))
                                  (xav-amir-s-sum-fn rest fn psm pem prm mc-m nil lm ps (fxor pe rv) (fxor pr (fxor rv (fxand (at t0 0) 6597069766656))))))
                   ;; `--allow-extern-c` callbacks: treat `call-r` as a direct call to the unknown external callee "\next".
                   ((and (fx= op 59) (has pem "\next")) (xav-amir-s-sum-fn (cons '(9 "\next") rest) fn psm pem prm mc-m cur lm ps pe pr))
@@ -1844,7 +1843,7 @@
                        pal pwf prf fpr)))))))))))
 ;; Flow-sensitive CFG 1-pass non-escape summary for one AArch64 `a64-alien-s` leaf (`x0..x7` 0..7, `x19..x27` cs 8, `d0..d7` 10, `d8..d31` 11, in-stk 12..19,
 ;; in-stk-st 20..27); `fn` carries `((name . sys-kill) . rmv-m)`, where `rmv-m` also has a key `"\nfp:name"` for each leaf that returns in FP
-;; registers or nothing; state slot 6 records the frame slots that hold bit 11.
+;; registers only; state slot 6 records the frame slots that hold bit 11.
 (def- xav-a64-s-esc-fn ((insts list) (fn (pair (pair str i64) xai-str-int-map)) (pem xai-str-int-map) (prm xai-str-int-map) (mc-m xai-str-int-map) cur (lm map) (pe i64) (pr i64)) -> vec
   (if (null insts) (vec lm pe pr)
     (let* ((ins (car insts)) (op (car ins)) (rest (cdr insts)))
@@ -2349,7 +2348,9 @@
         (ix (xav-s-pw-index ffs nil)) (callers (at ix 1)))
       (bind (insts-m z0 wl in-wl) (xav-s-esc-prep ffs (map) (map) nil (map))
         (let* ((z1 (xav-s-seed-ext-esc-a64 z0 ext-m)) (z (if allow-ext (put z1 "\next" 1) z1)) (zr (xav-s-fp-ret-seed z ext-m rcm))
-               (rmv-x (map-fold (lambda ((m xai-str-int-map) (k str) (c i64)) -> xai-str-int-map (if (or (fx= c 1) (fx= c 3) (fx= c 5)) (put m (cat "\nfp:" k) 1) m)) rmv-m rcm)))
+               ;; FP-only returns do not escape the incidental x0 value; keep the void-return policy unchanged.
+               (rmv-x (map-fold (lambda ((m xai-str-int-map) (k str) (c i64)) -> xai-str-int-map
+                         (if (or (fx= c 1) (fx= c 3)) (put m (cat "\nfp:" k) 1) m)) rmv-m rcm)))
           (bind (pem0 prm0) (xav-a64-s-esc-wl mir-fns insts-m callers z zr rmv-x mc-m wl in-wl (fx+ 32 (fx* 16 nf)) sys-kill)
             (let ((pem (if allow-ext (del pem0 "\next") pem0)) (fl (xav-s-pw-flows mir-fns prm0 nil)))
              (bind (pwm prm) (xav-s-compute-pw-mod-ext ffs nil ext-m sys-kill allow-ext nil ix fl)

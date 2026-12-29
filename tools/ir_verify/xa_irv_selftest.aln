@@ -641,10 +641,10 @@
     (xav-amir-pos "air-mir-pos-w7-static-closure-call" "xfn_w7p_7" 0 t
       (list 0 "xfn_w7p_7") (list 15 7 "xclo_w7p_7") (list 11 7 4) (list 14 11 7 -4) (list 13 11 7)
       (list 5 "ne" ".Lw7x") (list 1 10 7) (list 2 11 10 4) (list 60 11) (list 0 ".Lw7x") (list 21))
-    ;; the never-taken fast path of a funcall of a constant (not verified: its guard cannot match)
+    ;; A never-taken constant fast path may contain a dead load, but not an unverified indirect transfer.
     (xav-amir-pos "air-mir-pos-w7-dead-const-fastpath" "xfn_w7p_8" 0 t
       (list 0 "xfn_w7p_8") (list 4 0 40) (list 14 11 0 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 4 10 40)
-      (list 2 11 10 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+      (list 2 11 10 4) (list 7 ".Lw7x") (list 0 ".Lw7x") (list 21))
     ;; rt_tail_guard to the code word of a guarded closure
     (xav-amir-pos "air-mir-pos-w7-tailguard-closure" "xfn_w7p_9" 0 t
       (list 0 "xfn_w7p_9") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 1 10 7) (list 2 11 10 4)

@@ -1117,7 +1117,8 @@
 
 (def xav-fs-elf-bind-candidate-p ((elf str) form0) -> bool
   (and (pairp form0) (fx>= (xav-list-len form0) 5)
-       (or (equal (nth 1 form0) "x64-alien-s") (equal (nth 1 form0) "a64-alien-s"))))
+       (or (equal (nth 1 form0) "x64-alien-s") (equal (nth 1 form0) "a64-alien-s")
+           (not (null (xav-s3-manifest-of form0))))))
 
 (def- xav-fs-elf-bind-reenc ((elf str) form0 (comp str) (td str) (rt-tbls list) (is-x64 bool) (req-arch str)
                              (segs list) (rx list) entry (fn-m map) (obj-m map) (dm list) (man list)) -> str (!fs !exec)
@@ -1195,7 +1196,7 @@
 ;; Bind `elf` to dump `form0`, whose modeled form `mform` passes the machine-IR verifier; returns the error or "".
 (def- xav-fs-elf-bind-core ((elf str) form0 mform (comp str) (td str) (rt-tbls list)) -> str (!fs !exec)
   (let* ((mode (if (and (pairp form0) (fx>= (xav-list-len form0) 2)) (nth 1 form0) ""))
-         (is-x64 (equal mode "x64-alien-s"))
+         (is-x64 (pairp (xav-mir-dump-root-of form0 "x64")))
          (want-mach (if is-x64 62 183))
          (req-arch (if is-x64 "x86-64" "aarch64"))
          (man (xav-s3-manifest-of form0))
@@ -1211,6 +1212,7 @@
       ((null man) "freestanding --verify-elf-mir requires authenticated (fs-elf-manifest-v1 ...) in MIR dump")
       (hdr-bad (cat "freestanding ELF header invalid or e_machine mismatch for " req-arch))
       ((not (equal kerr "")) kerr)
+      ((not (equal (xav-s3-jtbl-err (nth 4 form0)) "")) (xav-s3-jtbl-err (nth 4 form0)))
       (t
        (let* ((entry (xav-s3-u64 elf 24)) (shoff (xav-s3-u64 elf 40))
               (phnum (xav-s3-u16 elf 56)) (shentsz (xav-s3-u16 elf 58)) (shnum (xav-s3-u16 elf 60)))
@@ -1258,6 +1260,9 @@
 (def- xav-s3-hw-isr-dump ((mode sym) (insts list)) -> list
   (list 'xa-air-mir-dump "x64-alien-s" nil nil
     (list (list "xfn:irq0" 0 0 mode (cons '(0 "xfn:irq0") insts) nil))))
+
+;; Ordinary FPU-transfer MIR keeps its own indirect-call tests; raw Alien-S never borrows that permission.
+(def- xav-s3-nonraw ((d list)) -> list (cons (car d) (cons "v1pol" (cdr (cdr d)))))
 
 (def- xav-s3-x64-dump ((mode any) (insts list)) -> list
   (list 'xa-air-mir-dump "x64-alien-s" nil nil
@@ -1989,9 +1994,12 @@
       (list "ring3-label-name-neg" (xav-s3-x64-dump t '((28 1 1) (6 "e" ".L#21") (4 0 7) (21) (0 21) (427))) rt-bp "x86-64" nil "Ring-3 sysretq missing dominating")
       ;; After a transfer leaf returns, a jump-table arm must not hand back the XMM0 it left.
       (list "fx-jump-table-stale-neg" (xav-s3-x64-tbl-dump '((79 0 1) (4 0 0) (21) (0 "xjta_1") (4 0 0) (21)) t) (xav-rt-with-allow-fp-simd rt-bp) "x86-64" nil "xfn:use@6: stale XMM read")
-      ;; Neither may a function that calls through a register after it defined XMM0.
-      (list "fx-indirect-call-stale-neg" (funcall stale-dump '((79 0 1) (163 10 10) (15 11 "xfn:g") (59 11))) (xav-rt-with-allow-fp-simd rt-bp) "x86-64" nil "xfn:use@6: stale XMM read")
-      (list "fx-indirect-call-fresh-pos" (funcall stale-dump '((163 10 10) (15 11 "xfn:g") (59 11) (163 1 1) (79 0 1))) (xav-rt-with-allow-fp-simd rt-bp) "x86-64" t nil)
+      ;; Raw Alien-S refuses indirect calls even when all XMM state is fresh.
+      (list "fx-raw-indirect-call-stale-neg" (funcall stale-dump '((79 0 1) (163 10 10) (15 11 "xfn:g") (59 11))) (xav-rt-with-allow-fp-simd rt-bp) "x86-64" nil "raw Alien-S forbids instruction (59 11)")
+      (list "fx-raw-indirect-call-fresh-neg" (funcall stale-dump '((163 10 10) (15 11 "xfn:g") (59 11) (163 1 1) (79 0 1))) (xav-rt-with-allow-fp-simd rt-bp) "x86-64" nil "raw Alien-S forbids instruction (59 11)")
+      ;; Keep the ordinary-MIR stale/fresh tests independent of the raw instruction policy.
+      (list "fx-indirect-call-stale-neg" (xav-s3-nonraw (funcall stale-dump '((79 0 1) (163 10 10) (15 11 "xfn:g") (59 11)))) (xav-rt-with-allow-fp-simd rt-bp) "x86-64" nil "xfn:use@6: stale XMM read")
+      (list "fx-indirect-call-fresh-pos" (xav-s3-nonraw (funcall stale-dump '((163 10 10) (15 11 "xfn:g") (59 11) (163 1 1) (79 0 1)))) (xav-rt-with-allow-fp-simd rt-bp) "x86-64" t nil)
       ;; The frame scan does not follow jump tables, so a callee that receives the frame may not have one.
       (list "hw-callee-jump-table-neg"
         (mk-hw-cal "xfn:g" '((163 1 1) (10 1 1) (5 "ae" "rt_prim_oob") (163 7 7) (15 2 "xjtbl_1") (44 0 2 1) (60 0) (21)) '((3 5 -40 7) (9 "xfn:g") (2 7 5 -40)))
@@ -2086,7 +2094,7 @@
               (list "a64-el1-apple-tlbi-is" (xav-s3-a64-dump '((tlbi-vmalle1is) (ret))) rt-a64-apple "aarch64" nil "forbidden privileged")
               (list "a64-el1-esr-ro-wr" (xav-s3-a64-dump '((msr-sysreg 0 17040) (ret))) rt-a64-none "aarch64" nil "disallowed msr-sysreg")
               (list "a64-el1-daif-oob" (xav-s3-a64-dump '((msr-daifset 16) (ret))) rt-a64-none "aarch64" nil "invalid msr-daifset")
-              (list "a64-el1-tlbi-x28" (xav-s3-a64-dump '((tlbi-vae1is 28) (ret))) rt-a64-none "aarch64" nil "forbidden tlbi-vae1is from x28"))
+              (list "a64-el1-tlbi-x28" (xav-s3-a64-dump '((tlbi-vae1is 28) (ret))) rt-a64-none "aarch64" nil "raw Alien-S forbids instruction (tlbi-vae1is 28)"))
             (append (xav-s3-selftest-r3-fx rt-bp rt-b)
               (append (xav-s3-selftest-hw-h1 rt-bp)
                 (append (xav-s3-selftest-r3-extra rt-bp)
@@ -2223,7 +2231,8 @@
 
 ;; Check function exit invariants at `ret`, non-trap tail-`b`, or closure tail-`br`.
 (def xav-a64-check-exit ((st vec) (fn-name str) (idx i64) (what str) (ret-m i64) (ctx vec)) -> str
-  (let ((csr-m (if (xav-a64-ctx-fx-p ctx fn-name) (fxand (at st 4) (fxxor 32640 -1)) (at st 4)))
+  (let ((ret-m (xav-a64-exit-ret-mask ctx fn-name ret-m))
+        (csr-m (if (xav-a64-ctx-fx-p ctx fn-name) (fxand (at st 4) (fxxor 32640 -1)) (at st 4)))
         (allow-ext (and (fx> (vec-len ctx) 16) (at ctx 16))))
   (cond
     ((or (at st 1) (at st 2))
@@ -2234,6 +2243,9 @@
      (cat fn-name "@" (str idx) ": " what " with unrestored callee-saved register(s) mask=" (str csr-m)))
     ((xav-a64-hstk-live-p (at st 26))
      (cat fn-name "@" (str idx) ": " what " with own catch record still installed"))
+    ((and (equal what "ret") (not allow-ext) (vecp (at ctx 14)) (fx= (fxand ret-m 512) 0)
+          (not (fx= (fxand (fxor (at st 25) (fxshr (at st 25) 30)) (fxor 1 (fxand ret-m 255))) 0)))
+     (cat fn-name "@" (str idx) ": ret returns a read-only .rodata label address without --allow-extern-c"))
     ((not (equal (xav-a64-exit-ptr-err st what ret-m allow-ext) ""))
      (cat fn-name "@" (str idx) ": " (xav-a64-exit-ptr-err st what ret-m allow-ext)))
     (t ""))))

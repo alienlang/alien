@@ -769,7 +769,7 @@
 
 ;; Advance the AArch64 call-clobbered-dead GPR mask (state slot 33, `cd-m`, mirroring x86-64 slot 13; bit 31 is a
 ;; sticky marker that some `eslots` word holds a bit-8 `cd-m` spill): on `bl`/`blr`, EVERY caller-saved `x0..x15` is
-;; marked dead unless overwritten by a guaranteed return lane (`x0`, except void `rt_arena_enter`/`rt_arena_unwind_to`,
+;; marked dead (including x16/x17) unless overwritten by a guaranteed GPR return lane (`x0`, except void `rt_arena_enter`/`rt_arena_unwind_to`,
 ;; plus the verified GPR return lanes `rmv-m` of `raw-mv` and raw Alien-S `void` (0) callees), while callee-saved `cd-m` bits and bit 31
 ;; survive (`x0`: see `xav-a64-r0`).
 (def xav-a64-step-cd ((ins list) (st vec) (wmask i64) (rmv-m xai-str-int-map) (ctx any) (fn-name str) (idx i64)) -> i64
@@ -785,7 +785,7 @@
                        ((or (equal tgt "rt_arena_enter") (equal tgt "rt_arena_unwind_to")) 0)
                        ((has rmv-m tgt) (get rmv-m tgt))
                        (t 1)))
-              (cd-lo (fxand 65535 (fxxor ret-m 65535))))
+              (cd-lo (fxand 262143 (fxxor ret-m 262143))))
          (fxor cd-hi cd-lo)))
       ((fx= cd0 0) 0)
       ((fx= (fxand wmask 2147483647) 0) cd0)
@@ -922,7 +922,7 @@
            (fwd-m (if (not (fx= (fxand fl 65536) 0)) (fxand (fxshr fl 17) 255) 0))
            (mv-m (fxor pub-m fwd-m))
            (void-p (fx= (fxand ret-m 255) 0)) (chk-m (fxand (fxor (if void-p 0 (fxor 1 (fxand ret-m 255))) mv-m) (if (fx= (fxand ret-m 512) 0) 255 254)))
-           (pm (fxand (if void-p (fxor (fxand chk-m 254) 1) chk-m) (xav-a64-all-ptr-mask st)))
+           (pm (fxand (if (and void-p (fx= (fxand ret-m 512) 0)) (fxor (fxand chk-m 254) 1) chk-m) (xav-a64-all-ptr-mask st)))
            (cm (fxand chk-m (fxand (at st 33) (if (fx= (fxand ret-m 1024) 0) 255 254))))
            ;; Without the loaded-pointer audit (`ret-m` bit 256) only code labels count: a constant-table address left in `x0`,
            ;; or a value read from a table, is no pointer that slice code could return.
@@ -1496,17 +1496,17 @@
          (es2 (if (not (fx= (fxand cd (xav-bit r2)) 0)) (put es1 (fx+ nsp 8) (fxor (get-or es1 (fx+ nsp 8) 0) 8)) es1)))
     (if (eq es2 es0) nst (put (put nst 23 es2) 33 (fxor (at nst 33) 2147483648)))))
 
-;; Check whether a `raw-mv` function (`ret-m > 1`) may tail-transfer to `tgt` (must be in `rmv-m` covering `ret-m`).
+;; A value-returning leaf cannot tail-transfer to void; raw-mv requires every declared GPR return lane.
 (def xav-a64-rmv-tail-err (tgt (rmv-m xai-str-int-map) (ret-m i64) (fn-name str) (idx i64)) -> str
   (cond
+    ((and (fx> ret-m 0) (stringp tgt) (has rmv-m tgt) (fx= (get rmv-m tgt) 0))
+     (cat fn-name "@" (str idx) ": tail branch return-class mismatch to void callee " tgt))
     ((or (fx<= ret-m 1) (and (stringp tgt) (xav-a64-trap-lbl-p tgt))) "")
-    ((and (stringp tgt) (has rmv-m tgt) (fx= (fxand (get rmv-m tgt) ret-m) ret-m))
-     "")
+    ((and (stringp tgt) (has rmv-m tgt) (fx= (fxand (get rmv-m tgt) ret-m) ret-m)) "")
     (t
      (cat fn-name "@" (str idx) ": raw-mv function tail-transfers to target " (str tgt)
           " that does not return all required GPR lanes"))))
-
-;; True when AIR-L operand `a` is a proven tagged fixnum for `l.select` (`(i 0)` or an SSA var already in `acc`).
+;; True when AIR-L operand `a` is a proven tagged fixnum for `l.select`.
 (def- xav-a64-gc-lsel-arm-fix-p (a (acc xai-str-set)) -> bool
   (or (and (pairp a) (equal (xav-air-id (car a)) "i") (pairp (cdr a)) (equal (nth 1 a) 0))
       (let ((sn (xav-air-id a))) (and (stringp sn) (has acc sn)))))

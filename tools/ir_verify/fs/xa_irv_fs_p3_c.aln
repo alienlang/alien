@@ -2178,8 +2178,7 @@
 ;; `(extern-c ...)`, and freestanding `"x64-alien-s"`/`"a64-alien-s"` trailing `(fs-elf-manifest-v1 ...)`.
 (def xav-mir-dump-len-ok-p (ri form) -> bool
   (let ((n (xav-list-len form))
-        (fs-m (and (pairp form) (pairp (cdr form))
-                   (or (equal (nth 1 form) "x64-alien-s") (equal (nth 1 form) "a64-alien-s")))))
+        (fs-m (and (pairp ri) (member (car ri) '("x64" "a64")))))
     (or (fx= n 5)
         (and (fx= n 6)
              (or (xav-dump-syscall-abi-elem-p (nth 5 form))
