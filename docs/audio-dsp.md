@@ -571,7 +571,7 @@ timings are development measurements of a test tool.
     (`xcrun`). The Windows WASAPI exclusive/shared shim is in
     `ext/audio_rt/windows/adsp_wasapi.{h,c}`, with its state and decisions in
     [`adsp_wasapi_leaf_s.als`](../ext/audio_rt/windows/adsp_wasapi_leaf_s.als).
-    Build `adsp_clap_adapter_s.als` with `--alien-s --allow-fp-simd -O2 --verify-ir` and emit
+    Build `adsp_clap_adapter_s.als` with `build/alien --alien-s -O2 --verify-ir --hidden --allow-fp-simd --allow-extern-leaf adsp_clap_invoke:6:gpr:0:b1,adsp_s_plg_clap_ev_decode:4:gpr:0:b5,adsp_s_plg_midi_pitch:2:fp:1,adsp_s_clap_find_param_slot:3:gpr:0:b1,adsp_s_clap_param_store_slot:6:gpr:0:b5,adsp_s_clap_clamp_bits:4:gpr:0,adsp_s_clap_fill_param_ev:6:gpr:0:b1,adsp_s_clap_voice_step:6:gpr:0:b5,adsp_s_clap_alloc_voice:3:gpr:0:b1,adsp_s_clap_midi_hz_bits:1:gpr:0,adsp_s_clap_note_on_evs:6:gpr:0:b5,adsp_s_clap_voice_commit_on:5:gpr:0:b1,adsp_s_clap_match_note:5:gpr:0:b1,adsp_s_clap_note_mask_evs:6:gpr:0:b5,adsp_s_clap_suffix_note_off:5:gpr:0:b1,adsp_s_clap_first_event:3:gpr:0,adsp_s_clap_chunk_due:8:gpr:0:b5,adsp_s_clap_suffix_plan:3:gpr:0:b2,adsp_s_clap_ev_action:3:gpr:0:b2,adsp_s_clap_state_pack:6:gpr:0:b21,adsp_s_clap_state_hdr_ok:4:gpr:0,adsp_s_clap_state_apply:6:gpr:0:b21,adsp_s_clap_gate_id:3:gpr:0:b1 --target x86-64-linux --file ext/audio_rt/clap/adsp_clap_adapter_s.als --out-obj adsp_clap_adapter_s.o --emit-header adsp_clap_adapter_s.h` and emit
     `adsp_clap_adapter_s.h` beside its object. The
     [build helper](../tests/audio_rt/clap/clap_adapter_build.aln) pins the complete
     `--allow-extern-leaf` list and shows how to select the SysV/AAPCS64 or Win64 signature format.
@@ -580,8 +580,7 @@ timings are development measurements of a test tool.
     policy and dependency objects. On Win64, use `--target x86-64-windows` without `--hidden`. Both gate
     build modes link the same compiled CLAP policies.
 
-    In a separate per-block comparison with the old C adapter, the policy port increased time from
-    0.12 to 0.15 us without events (+25%) and from 4.9 to 7.3 us with 256 events (+49%).
+    The earlier 0.12 to 0.15 us (0 events) and 4.9 to 7.3 us (256 events) figures are withdrawn: they do not reproduce at 4,096 stereo frames through a copying kernel. On this host a stereo memcpy copy alone takes 0.0126 us at 128 frames, 0.0238 us at 256, 0.0469 us at 512 and 0.7177 us at 4,096 frames (GCC 14.4.1 -O2, median of 25 rounds of 10,000 copies on unpinned x86-64 Linux), so 0.12 us fits only small blocks without a 4,096-frame copy. The verified 4,096-frame totals are in the table below.
 
     Chunk zero fetches prefix headers in host order and dispatches its events inline. Single-chunk
     calls skip the timestamp cache. For split blocks, the adapter stores clamped times in a 1 KiB

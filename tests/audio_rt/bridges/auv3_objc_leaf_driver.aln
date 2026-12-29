@@ -198,6 +198,10 @@
 (def- length-fault ((sig i64)) -> i64 !ffi (fault "MISMATCH MIDI length guard (fault)\n" 35))
 ;; Report a fault while testing the cable guard.
 (def- cable-fault ((sig i64)) -> i64 !ffi (fault "MISMATCH MIDI cable guard (fault)\n" 34))
+;; Report a fault while testing the render count width.
+(def- render-width-fault ((sig i64)) -> i64 !ffi (fault "MISMATCH render count width (fault)\n" 36))
+;; Report a fault while testing the pull silence mask width.
+(def- pull-width-fault ((sig i64)) -> i64 !ffi (fault "MISMATCH pull silence mask width (fault)\n" 41))
 
 ;; Handle SIGILL, SIGTRAP, SIGBUS (7 on Linux, 10 on macOS) and SIGSEGV. A null handler restores the default.
 (def- on-fault ((handler int)) -> i64 !ffi
@@ -273,9 +277,11 @@
     (desc (+ e (ref)) 0 7 24 host-data)
     (desc (+ e (ref-pull)) 0 1 12 scratch-data)
     (desc (+ e (ref-pull)) 1 1 12 host-data)
+    (on-fault (ffi-callback render-width-fault ((sig i32)) -> void))
     (check e "render count width" 1
       (and (= (render-plan d 512 s 512 (+ high 1) p 512 table 256 (+ high 2) 3 3 (+ e 8) (+ e 12)) 1)
            (same? e 1 2)))
+    (on-fault 0)
     (fresh e)
     (check e "frame cap width reject" 1
       (and (= (render-plan d 512 s 512 1 p 512 table 256 2 3 (+ positive-high 2) (+ e 8) (+ e 12)) -10874)
@@ -290,8 +296,10 @@
     (desc s 1 9 32 scratch-data)
     (desc (+ e (ref)) 0 7 24 host-data)
     (desc (+ e (ref)) 1 9 32 scratch-data)
+    (on-fault (ffi-callback pull-width-fault ((sig i32)) -> void))
     (check e "pull silence mask width" 1
       (and (= (accept-pull d 512 s 32 (+ high 8) (+ high 16) 2 2 3) 2) (same? e 77 78)))
+    (on-fault 0)
     (fresh e)
     (check e "pulled count width reject" 1
       (and (= (accept-pull d 512 s 32 0 16 (+ positive-high 1) 2 3) -50) (same? e 77 78)))

@@ -170,11 +170,12 @@
     (ffi-write-f64 p 560 (sample-time time)) (ffi-write-i32 p 568 (if (= time 1) 2 3))
     (if block (reference-zero ref 4 4 (valid-mask kind c spk) 0 frames 0))
     (if silent (ffi-write-i32 ref 464 (fxor random 16)))
-    (if (and st (> gate 0)) (ffi-write-u64 ref (cond ((= gate 1) 344) ((= gate 2) 336) (t 328)) 1))
     (let ((want (cond ((= gate 0) (reference-admit ref err frames took time st ds))
                       ((= gate 3) -10863) ((and (= gate 1) (= err 0)) -10863) (t err)))
           (stats (if st (+ p 320) 0)))
       (if ds (counter-seed p ref 440 (ffi-read-u64 ref 440)))
+      ;; Seed rejection counters nonzero so storing 1 instead of adding 1 fails.
+      (if (and st (> gate 0)) (counter-seed p ref (cond ((= gate 1) 344) ((= gate 2) 336) (t 328)) 1))
       (and (= (admit 0 0 0 flags 0 0 frames gate took) -10863)
            (= (admit p stats (if st 96 0) flags (if (= time 0) 0 (+ p 560)) (if (= kind 10) 0 (+ p 544)) frames gate took) want)
            (same? p ref)))))

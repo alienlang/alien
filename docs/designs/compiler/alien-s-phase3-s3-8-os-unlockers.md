@@ -1145,7 +1145,7 @@ Conditions:
 - `windows/`: `adsp_wasapi.c` (289) and `adsp_wasapi.h` (207).
 
 Each shim header holds C copies of the Alien-S leaves its C file calls on `_WIN32`, behind
-`ADSP_WIN32_INLINE_LEAVES`, and the WASAPI and CLAP code depends on them.
+`ADSP_WIN32_INLINE_LEAVES`, and the WASAPI code depends on them.
 S3-8a covers everything else these files need, so POSIX builds can switch first. The C must stay until Windows objects
 exist.
 
