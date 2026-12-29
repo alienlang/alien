@@ -1861,8 +1861,8 @@
   ;; Modes 0111 and 0711.
   (sh/with-temp-dir "cioq" (lambda (dir) (search-only-test! dir (list 73 457))))
   (print "[PASS] search-only: a session opens and saves below parents of mode 0111 and 0711")
-  (let ((st (rt/rt-state-new 1))) (rt/rt-set-poisoned! st) (poison-test! st (cio/compat-io-verb-names)) (rt/rt-state-destroy! st))
-  (print "[PASS] poison: all 35 verbs refused")
+  (let ((st (rt/rt-state-new 1))) (rt/rt-set-poisoned! st) (poison-test! st (append (cio/compat-io-verb-names) (list "CKPT_NOPE"))) (rt/rt-state-destroy! st))
+  (print "[PASS] poison: all 35 verbs and an unknown one refused")
   (sh/with-temp-dir "ciof" (lambda (dir) (failure-test! dir)))
   (print "[PASS] failures: no memory, tensor or descriptor left behind")
   (sh/with-temp-dir "ciow" (lambda (dir) (sh/with-temp-dir "cioo" (lambda (out) (writer-test! dir out)))))

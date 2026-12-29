@@ -526,11 +526,25 @@
       (err f "HYBRID_TBE_FWD" (list id2 (h i) "0" "1") "ERR_PARSE")
       (expect c "discard reply" (call f "HYBRID_TBE_FREE" (list id2 "discard")) ""))))
 
+;; A negative row index is out of range at each position. The other two rows are valid. The message tells this refusal from
+;; the one for a full cache, which has the same code.
+(def- test-negative-rows ((f Fixture) (id str) (i rt/TensorSlot) (width i64) (at i64)) -> i64 (!ffi !dyn)
+  (if (fx= at 3) 0
+    (progn
+      (ffi-memset (p i) 0 (fx* 3 width))
+      (ffi-memset (ffi-ptr-add (p i) (fx* at width)) 255 width)
+      (let ((r (rt/verb-dispatch (fixture-reg f) (fixture-st f) "HYBRID_TBE_PREFETCH" (list id (h i)))))
+        (expect-error f "hybrid negative row" r "ERR_RANGE")
+        (expect (fixture-n f) "hybrid negative row message" (rt/rterr-msg (cdr r)) "hybrid row index is out of range"))
+      (test-negative-rows f id i width (fx+ at 1)))))
+
 ;; Malformed batches must fail before warming any cache rows.
 (def- test-hybrid-bounds ((f Fixture) (id str) (i rt/TensorSlot) (o rt/TensorSlot)) -> i64 (!ffi !dyn)
   (ffi-write-i32 (p i) 0 1) (ffi-write-i32 (p i) 4 1) (ffi-write-i32 (p i) 8 1)
   (expect-error f "hybrid row equal to row count"
     (rt/verb-dispatch (fixture-reg f) (fixture-st f) "HYBRID_TBE_PREFETCH" (list id (h i))) "ERR_RANGE")
+  (test-negative-rows f id i 4 0)
+  (test-negative-rows f id (tensor f 4 3) 8 0)
   (ffi-write-i32 (p i) 0 0) (ffi-write-i32 (p i) 4 0) (ffi-write-i32 (p i) 8 0)
   ;; [0,2,1,3] has the right endpoints and in-range entries, but one descent.
   (ffi-write-i64 (p o) 8 2) (ffi-write-i64 (p o) 16 1)

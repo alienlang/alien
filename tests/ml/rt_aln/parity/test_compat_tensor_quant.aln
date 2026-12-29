@@ -220,6 +220,7 @@
        (gives g "EW_CHAIN @q 1 sqrt" f32 (list 2) (list 2.0 4.0))
        (gives g "EW_CHAIN @q 2 rsqrt rdivs:1" f32 (list 2) (list 2.0 4.0))
        (gives g "EW_CHAIN @q 1 pows:0x3f000000" f32 (list 2) (list 2.0 4.0))
+       (gives g "EW_CHAIN @q 1 pows:0X3F000000" f32 (list 2) (list 2.0 4.0))
        (gives g "EW_CHAIN @z 1 maxs:0" f32 (list 3) (list 0.0 0.0 (qnan)))
        (gives g "EW_CHAIN @z 1 mins:-0.0" f32 (list 3) (list -0.0 -0.0 (qnan)))
        (gives g "EW_CHAIN @z 1 relu" f32 (list 3) (list 0.0 0.0 (qnan)))

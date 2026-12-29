@@ -467,6 +467,11 @@
     (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list path "f64" "4"))
     (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list path "f32" "0"))
     (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list path "f32" "9223372036854775807"))
+    ;; The C daemon looks at the text of the path before it looks at the session roots, which have another message.
+    (let ((r (call e "TBE_MMAP_OPEN" (list (cat path (bytes-byte 1)) "u8" "4"))))
+      (check e (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_INVALID_ARG")
+                    (equal (rt/rterr-msg (cdr r)) "TBE_MMAP_OPEN path contains control byte"))
+             "a control byte in the mmap path is refused before the session roots"))
     (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list "/etc/passwd" "u8" "4"))
     (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list "table.bin" "u8" "4"))
     (err e "ERR_IO" "TBE_MMAP_OPEN" (list (cat path ".missing") "u8" "4"))
