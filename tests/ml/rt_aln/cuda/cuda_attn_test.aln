@@ -1608,6 +1608,37 @@
 ;; ------------------------------------------------------------------ main
 
 (def- total ((xs (list i64))) -> i64 (if (null xs) 0 (+ (car xs) (total (cdr xs)))))
+;; A dtype size as (ok bytes) or (err message). Keeping a raised error as a value lets the
+;; check below fail under its own name when a code past the table has no size at all.
+(def- dtype-size-result ((dt i64)) -> any !try
+  (let ((v (xa-try (lambda () -> i64 (c/dtype-size dt))))) (list (vec-ref v 0) (vec-ref v 1))))
+;; Workspace size classes and wire integers keep their exact end points. A block that already
+;; covers a request stays as it is, even at the size where larger requests round to whole
+;; megabytes, and a C int token keeps both of its extreme values.
+(def- check-context-limits () -> i64 (!io !try)
+  (total (list (expect "workspace at the megabyte-rounding size keeps a larger block"
+                 (and (= (c/workspace-bytes "jagged" 16777216 33554432) 33554432)
+                      (= (c/workspace-bytes "jagged" 16777217 33554432) 17825792))
+                 (c/workspace-bytes "jagged" 16777216 33554432))
+               (expect "workspace at the eight-megabyte floor covers a small request"
+                 (and (= (c/workspace-bytes "jagged" 1 8388608) 8388608)
+                      (= (c/workspace-bytes "jagged" 1 8388607) 16777214))
+                 (c/workspace-bytes "jagged" 1 8388608))
+               (expect "workspace exactly the requested size is kept"
+                 (and (= (c/workspace-bytes "jagged" 8388608 8388608) 8388608)
+                      (= (c/workspace-bytes "jagged" 8388609 8388608) 16777216))
+                 (c/workspace-bytes "jagged" 8388608 8388608))
+               (expect "wire integer keeps the positive C int end"
+                 (and (equal (c/parse-int "2147483647") 2147483647) (null (c/parse-int "2147483648")))
+                 (c/parse-int "2147483647"))
+               (expect "wire integer keeps the negative C int end"
+                 (and (equal (c/parse-int "-2147483648") -2147483648) (null (c/parse-int "-2147483649")))
+                 (c/parse-int "-2147483648"))
+               (expect "last dtype code and shortest architecture name"
+                 (and (equal (dtype-size-result 9) '(ok 1)) (equal (dtype-size-result 10) '(ok 0))
+                      (= (c/sm-num "sm_9") 9) (= (c/sm-num "sm_") 0))
+                 (list (dtype-size-result 9) (dtype-size-result 10) (c/sm-num "sm_9"))))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !actors !try)
   (let* ((sigs (all-signatures (a/cuda-attn-ptx-keys) (map))) (m (start (world-of sigs 90))) (st (session-of m 90))
          (p (start (set-cfg (world-of sigs 90) "poisoned" t))) (s (start (world-of sigs 100)))
@@ -1615,7 +1646,7 @@
                         (check-damaged m st (rows-of-verbs) 0) (check-refusals m st (rows-of-verbs) 0) (check-poisoned p (session-of p 90) (rows-of-verbs) 0)
                         (check-scenarios sigs 90 (scenarios) 0) (check-scenarios sigs 90 (safety-scenarios) 0) (check-scenarios sigs 100 (scenarios-sm100) 0)
                         (check-capture s (session-of s 100)) (check-engine sigs 80 nil) (check-engine sigs 90 t) (check-engine-loads sigs) (check-directives sigs) (check-static sigs)
-                        (check-floats (float-rows) 0) (check-bad-floats (bad-floats) 0) (check-foreign)
+                        (check-floats (float-rows) 0) (check-bad-floats (bad-floats) 0) (check-context-limits) (check-foreign)
                         (if (c/fits-i64? 9223372036854775807) 1 4294967297) (if (not (c/fits-i64? 9223372036854775808)) 1 4294967297)
                         (if (c/fits-i64? -9223372036854775808) 1 4294967297) (if (not (c/fits-i64? -9223372036854775809)) 1 4294967297)))
          (tally (total tallies)) (n (mod tally 4294967296)) (failed (/ tally 4294967296)))

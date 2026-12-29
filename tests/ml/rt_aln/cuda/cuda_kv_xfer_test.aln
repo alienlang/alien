@@ -524,6 +524,28 @@
        (check "tokens/none" (= (l/token-bytes m 1 0 21) -1))
        (check "tokens/vocabulary" (= (l/token-bytes m 1 17 1024) -1)))))
 
+;; The smallest model, the layer and batch ceilings, and the ends of the wait clock and
+;; the verb prefix. The wait rows try both the last start that can earn grace and the next one.
+(def- exact-limit-tests () -> i64
+  (let* ((one (l/make-Shape 0 1 1 1 1 1 1 0 1 1)) (g (l/geometry one '(32 32 0 0) 0 1 0))
+         (deep (l/make-Shape 0 1 4 80 2 4 128 0 64 1024))
+         (dg (l/geometry deep '(1048576 1048576 1048576 1048576) 0 1 0))
+         (rows (l/segment-tables deep (layer-ptrs 0 80) dg 0 nil))
+         (wide (l/make-Shape 0 64 4 1 2 4 128 0 64 1024))
+         (es 9223372036854774807))
+    (+ (check "geometry/one-head-one-cell" (and (not (integerp g)) (equal (geom-row g) '(0 0 32 0 64 64 256))
+         (equal (l/geometry (l/make-Shape 0 1 1 1 1 1 0 0 1 1) '(32 32 0 0) 0 1 0) -3)))
+       (check "tables/eighty-layers" (and (equal (list (nth 0 rows) (len (nth 1 rows)) (len (nth 2 rows))) '(2 160 160))
+         (equal (l/segment-tables (l/make-Shape 0 1 4 81 2 4 128 0 64 1024) (layer-ptrs 0 81) dg 0 nil) -2)))
+       (check "tokens/batch-of-sixty-four" (and (= (l/token-bytes wide 63 64 1023) 256)
+         (= (l/token-bytes (l/make-Shape 0 65 4 1 2 4 128 0 64 1024) 0 1 0) -1)))
+       (check "classify/bare-kv-prefix" (and (= (l/classify "LLAMA3_KV_" 0) -1) (= (l/classify "LLAMA3_KV" 0) 0)))
+       (check "footer/zero-tokens" (and (l/check-footer (shape 1 5 2 0) (l/footer 1 21) 1)
+         (not (l/check-footer (shape 1 5 2 0) (l/footer 0 21) 0))))
+       (check "wait/grace-at-clock-end" (and (equal (l/wait-step t (+ es 1000) 0 0 es) (list 1 es))
+         (equal (l/wait-step t (+ es 999) 0 0 es) (list 0 es))
+         (equal (l/wait-step t (+ es 1001) 0 0 (+ es 1)) (list 0 (+ es 1))))))))
+
 ;; More segments leave fewer tiles each. A wide head makes the tile limit, not the size, decide.
 (def- launch-limit-tests () -> i64
   (let ((plan (lambda ((layers int) (l0 int) (nl int) (spl int))
@@ -832,7 +854,7 @@
 (def xa-cli-main () -> i64 !io
   (let ((n (+ (layout-tests) (send-test) (recv-test nil) (recv-test t) (bf16-layer-test) (async-test)
               (prefill-test) (cleanup-test) (handoff-test) (failure-tests) (teardown-retry-tests) (wait-tests)
-              (header-limit-tests) (geometry-limit-tests) (launch-limit-tests) (rpc-limit-tests) (live-input-tests)
+              (header-limit-tests) (geometry-limit-tests) (exact-limit-tests) (launch-limit-tests) (rpc-limit-tests) (live-input-tests)
               (live-prefill-tests) (schedule-tests) (preflight-failure-tests) (poll-fault-tests) (session-fault-tests) (session-recovery-tests) (foreign-owner-tests) (group-reuse-tests)
               (poison-isolation-tests) (capture-recovery-tests)
               (drain-tests) (abort-tests) (rejected-wire-tests))))
