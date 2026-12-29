@@ -1,0 +1,396 @@
+;;; tests/ml/ffi/host_leaves/w103_pure_drivers/w2f_host_driver.aln
+;;; Pure-Alien host-integration driver replacing embedded C in m18_w2f_nvfp4_tts_flux_fs_test.aln.
+;;; Exercises ext/ml/alien_ml_rt.c (compiled under trapping UBSan) and all 5 W2F leaf families,
+;;; including both ordinary (0x10000) and 0xb4-tagged device addresses. Zero embedded C.
+
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-strcmp "strcmp" ((a c-ptr) (b c-ptr)) -> i32)
+(extern-c c-lrintf "lrintf" ((x f32)) -> i64)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-ptr)) -> c-ptr)
+
+;; Callback hooks from w103_hooks.als.
+(extern-c h2d-reset "w103_h2d_reset" ((expect_len i64)) -> i64)
+(extern-c h2d-count "w103_h2d_count" () -> i64)
+(extern-c h2d-bad "w103_h2d_bad" () -> i64)
+(extern-c h2d-last-dev "w103_h2d_last_dev" () -> i64)
+(extern-c h2d-val "w103_h2d_val" ((i i64)) -> i64)
+
+;; Production runtime functions exposed via w103_ assembler aliases from alien_ml_rt.c.
+(extern-c rt-make-handle "w103_rt_make_handle" ((slot i32) (gen u32)) -> u64)
+(extern-c rt-tts-run-verb "w103_rt_tts_run_verb"
+  ((st c-ptr) (v i32) (argv c-ptr) (argc i32) (ec c-ptr) (eb c-ptr) (ebsz u64)) -> i32)
+(extern-c rt-tts-mega "w103_rt_tts_mega"
+  ((st c-ptr) (argv c-ptr) (ec c-ptr) (eb c-ptr) (ebsz u64)) -> i32)
+(extern-c rt-flx-png-encode "w103_rt_flx_png_encode"
+  ((rgb c-ptr) (w i32) (h i32) (out_n c-ptr)) -> c-ptr)
+(extern-c rt-flx-bf16-round "w103_rt_flx_bf16_round" ((x f32)) -> f32)
+
+;; W2F freestanding leaves.
+(extern-c tts-wav "tts_as_wav_encode" ((p c-ptr) (pn i64) (o c-ptr) (on i64) (n i64) (sr i64)) -> i64)
+(extern-c tts-plan "tts_as_plan_op" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (p c-ptr) (pn i64)) -> i64)
+(extern-c nv-rope "nv_as_rope_mirror_u16" ((b c-ptr) (bn i64) (mp i64) (d i64)) -> i64)
+(extern-c nv-plan "nv_as_plan_op" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (p c-ptr) (pn i64)) -> i64)
+(extern-c flx-plan "flx_as_plan_op" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (p c-ptr) (pn i64)) -> i64)
+(extern-c flx-cl "flx_as_cache_lookup" ((ks c-ptr) (kn i64) (ix c-ptr) (in_n i64) (k c-ptr) (klen i64)) -> i64)
+(extern-c flx-ci "flx_as_cache_insert" ((ks c-ptr) (kn i64) (ix c-ptr) (in_n i64) (k c-ptr) (klen i64)) -> i64)
+(extern-c vit-plan "vit_as_plan_op" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (p c-ptr) (pn i64)) -> i64)
+(extern-c vit-cl "vit_as_gemm_cache_lookup" ((ks c-ptr) (kn i64) (ix c-ptr) (in_n i64) (k c-ptr) (klen i64)) -> i64)
+(extern-c vit-ci "vit_as_gemm_cache_insert" ((ks c-ptr) (kn i64) (ix c-ptr) (in_n i64) (k c-ptr) (klen i64)) -> i64)
+(extern-c vit-awv "vit_as_adamw_validate" ((sl c-ptr) (sln i64) (ns c-ptr) (nsn i64) (sc c-ptr) (scn i64)) -> i64)
+(extern-c qs-run "qs_as_run" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (q c-ptr) (qn i64)) -> i64)
+
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "W2F_HOST FAIL: " msg))))
+
+(def- lc ((m (map str i64)) (k str)) -> i64
+  (let ((v (map-get-or m k nil)))
+    (if (null v) (error (cat "W2F_HOST missing layout key: " k)) v)))
+
+(def- parse-lines ((ls (list str)) (acc (map str i64))) -> (map str i64)
+  (if (null ls) acc
+    (let* ((ln (s/trim (car ls)))
+           (ps (if (equal ln "") nil (s/split-char ln 124))))
+      (if (or (null ps) (fx< (length ps) 2))
+        (parse-lines (cdr ls) acc)
+        (let ((v (s/parse-int-strict (nth 1 ps))))
+          (if (null v) (error (cat "W2F_HOST bad layout int: " ln))
+            (parse-lines (cdr ls) (put acc (nth 0 ps) v))))))))
+
+(def- write-cstr! ((p int) (s str) (i i64)) -> i64 !ffi
+  (if (fx>= i (len s)) (progn (ffi-write-u8 p i 0) i)
+    (progn (ffi-write-u8 p i (byte s i)) (write-cstr! p s (fx+ i 1)))))
+
+(def- read-cstr ((p int) (i i64) (lim i64) (acc (list str))) -> str !ffi
+  (if (fx>= i lim) (bytes-concat (reverse acc))
+    (let ((b (ffi-read-u8 p i)))
+      (if (fx= b 0) (bytes-concat (reverse acc))
+        (read-cstr p (fx+ i 1) lim (cons (bytes-byte b) acc))))))
+
+(def- mk-argv! ((xs (list str))) -> (pair int int) !ffi
+  (let* ((n (length xs))
+         (arr (c-calloc n 8)))
+    (fill-argv! arr xs 0)
+    (cons arr n)))
+
+(def- fill-argv! ((arr int) (xs (list str)) (i i64)) -> i64 !ffi
+  (if (null xs) i
+    (let* ((s (car xs)) (b (c-malloc (fx+ (len s) 1))))
+      (write-cstr! b s 0)
+      (ffi-write-u64 arr (fx* i 8) b)
+      (fill-argv! arr (cdr xs) (fx+ i 1)))))
+
+(def- free-argv! ((arr int) (i i64) (n int)) -> i64 !ffi
+  (if (>= i n) (progn (c-free arr) 0)
+    (progn (c-free (ffi-read-u64 arr (fx* i 8))) (free-argv! arr (fx+ i 1) n))))
+
+;; 1. Bit-exact PCM16 WAV parity across 4,096 samples (NaN, +Inf, -Inf, LCG * 1.25f).
+(def- ref-pcm16 ((x f64)) -> i64 !ffi
+  (let ((v (cond ((not (f64= x x)) 0.0) ((f64< x -1.0) -1.0) ((f64> x 1.0) 1.0) (t x))))
+    (c-lrintf (f64* v 32767.0))))
+
+(def- fill-wav-pcm! ((pcm int) (i i64) (rng i64)) -> i64 !ffi
+  (if (fx>= i 4096) 0
+    (let* ((nr (fxand (fx+ (fx* rng 1664525) 1013904223) 4294967295))
+           (s32 (if (fx>= nr 2147483648) (fx- nr 4294967296) nr))
+           (off (fx* i 4)))
+      (cond
+        ((fx= i 0) (ffi-write-i32 pcm off 2143289344))
+        ((fx= i 1) (ffi-write-i32 pcm off 2139095040))
+        ((fx= i 2) (ffi-write-i32 pcm off -8388608))
+        (t (ffi-write-f32 pcm off (f64* (f64/ (f64 s32) 2147483648.0) 1.25))))
+      (fill-wav-pcm! pcm (fx+ i 1) nr))))
+
+(def- check-wav-pcm! ((pcm int) (wav int) (i i64)) -> bool !ffi
+  (if (fx>= i 4096) t
+    (let* ((raw (ffi-read-u16 wav (fx+ 44 (fx* i 2))))
+           (got (if (fx>= raw 32768) (fx- raw 65536) raw))
+           (want (ref-pcm16 (ffi-read-f32 pcm (fx* i 4)))))
+      (chk! (cat "wav sample " (str i)) (fx= got want))
+      (check-wav-pcm! pcm wav (fx+ i 1)))))
+
+(def- test-wav! () -> bool !ffi
+  (let* ((nw 4096) (pcm (c-malloc (fx* nw 4))) (wav (c-malloc (fx+ 44 (fx* nw 2)))))
+    (c-memset wav 165 (fx+ 44 (fx* nw 2)))
+    (fill-wav-pcm! pcm 0 305419896)
+    (chk! "wav_encode rc" (fx= (tts-wav pcm (fx* nw 4) wav (fx+ 44 (fx* nw 2)) nw 24000) (fx+ 44 (fx* nw 2))))
+    (check-wav-pcm! pcm wav 0)
+    (c-free pcm) (c-free wav) t))
+
+;; 2 & 3. RT_TTS_V_SET_I32 (max 16 values, ordinary AND 0xb4-tagged dev_ptr) + TTS_MEGA overflow guard.
+(def- test-tts-runtime! ((m (map str i64)) (h2d-fn int) (dev-ptr int) (tag str)) -> bool !ffi
+  (let* ((st (c-calloc 1 (lc m "sizeof RtState")))
+         (slot (u64+ st (u64+ (lc m "RtState.slots") (lc m "sizeof RtSlot"))))
+         (ec (c-calloc 1 64))
+         (eb (c-calloc 1 256)))
+    (ffi-write-u8 st (lc m "RtState.is_cuda") 1)
+    (ffi-write-u8 st (lc m "RtState.cu.loaded") 1)
+    (ffi-write-u64 st (lc m "RtState.cu.cuMemcpyHtoD_v2") h2d-fn)
+    (ffi-write-u8 slot (lc m "RtSlot.in_use") 1)
+    (ffi-write-i32 slot (lc m "RtSlot.gen") 1)
+    (ffi-write-u8 slot (lc m "RtSlot.is_cuda") 1)
+    (ffi-write-i32 slot (lc m "RtSlot.dtype") (lc m "DT_I32"))
+    (ffi-write-i64 slot (lc m "RtSlot.numel") 32)
+    (ffi-write-i64 slot (lc m "RtSlot.nbytes") 128)
+    (ffi-write-i64 slot (lc m "RtSlot.alloc_bytes") 128)
+    (ffi-write-u64 slot (lc m "RtSlot.dev_ptr") dev-ptr)
+    (let* ((hs (str (rt-make-handle 1 1)))
+           (a16 (mk-argv! (list hs "4" "1" "2" "3" "4" "5" "6" "7" "8"
+                                "9" "10" "11" "12" "13" "14" "15" "16")))
+           (am (mk-argv! (list hs "256" "256" "2" "300000000" "16" "256" "256" "2"
+                               "300000000" "16" "64" "4" "4" "42" "1.0" "1.0" "1.0"
+                               "0" "0" "1" "0" "1e-5" "1.0"))))
+      (h2d-reset 64)
+      (chk! (cat "TTS_SET_I32(16) " tag)
+            (fx= (rt-tts-run-verb st (lc m "RT_TTS_V_SET_I32") (car a16) 18 ec eb 256) 1))
+      (chk! (cat "h2d count/bad " tag)
+            (and (fx= (h2d-count) 16) (fx= (h2d-bad) 0) (fx= (h2d-val 0) 1) (fx= (h2d-val 15) 16)))
+      (chk! (cat "TTS_SET_I32 dev_ptr " tag) (u64= (h2d-last-dev) (u64+ dev-ptr 16)))
+      (c-memset ec 0 64) (c-memset eb 0 256)
+      (chk! (cat "TTS_MEGA overflow reject " tag)
+            (and (fx= (rt-tts-mega st (car am) ec eb 256) -1)
+                 (equal (read-cstr ec 0 64 nil) "ERR_INVALID_ARG")))
+      (free-argv! (car a16) 0 (cdr a16))
+      (free-argv! (car am) 0 (cdr am))
+      (c-free eb) (c-free ec) (c-free st) t)))
+
+;; 4. Shared PNG + BF16 round parity via rt_common_leaves.
+(def- test-png-bf16! () -> bool !ffi
+  (let ((rgb (c-malloc 12)) (out-n (c-malloc 8)))
+    (ffi-write-u64 out-n 0 18446744073709551615)
+    (write-seq-u8! rgb 0 1 12)
+    (let ((p1 (rt-flx-png-encode rgb 2 2 out-n)))
+      (chk! "png encode 2x2 == 82" (and (> p1 0) (= (ffi-read-u64 out-n 0) 82)))
+      (c-free p1))
+    (chk! "rt_flx_bf16_round(1.0)" (f64= (rt-flx-bf16-round 1.0) 1.0))
+    (c-free out-n) (c-free rgb) t))
+
+(def- write-seq-u8! ((p int) (i i64) (v i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) i (progn (ffi-write-u8 p i v) (write-seq-u8! p (fx+ i 1) (fx+ v 1) n))))
+
+;; 5. ViT O(1) cache stress (1,200 inserts > 512 capacity with LRU eviction) + corrupt htab guards.
+(def- vit-stress-loop! ((vks int) (klen i64) (vix int) (ixlen i64) (k int) (keylen i64) (i i64)) -> bool !ffi
+  (if (fx>= i 1200) t
+    (progn
+      (ffi-write-i64 k 8 (fx+ i 1)) (ffi-write-i64 k 16 (fx+ i 1))
+      (let ((ins (vit-ci vks klen vix ixlen k keylen)))
+        (chk! "vit insert >= 0" (fx>= ins 0))
+        (chk! "vit lookup hit" (fx= (vit-cl vks klen vix ixlen k keylen) (fxand ins 4294967295))))
+      (vit-stress-loop! vks klen vix ixlen k keylen (fx+ i 1)))))
+
+(def- fill-i32! ((p int) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) i (progn (ffi-write-i32 p (fx* i 4) v) (fill-i32! p (fx+ i 1) n v))))
+
+(def- test-caches! ((m (map str i64))) -> bool !ffi
+  (let* ((cap (lc m "VT_GEMM_CACHE"))
+         (ksz (lc m "sizeof RtVitGemmKeyDesc"))
+         (ixsz (lc m "sizeof RtVitCacheIdx"))
+         (vks (c-calloc cap ksz))
+         (vix (c-calloc 1 ixsz))
+         (k (c-calloc 1 ksz)))
+    (ffi-write-i64 k 0 1) (ffi-write-i64 k 24 768) (ffi-write-i64 k 32 768)
+    (ffi-write-i64 k 56 1) (ffi-write-i64 k 64 8) (ffi-write-i64 k 72 8)
+    (vit-stress-loop! vks (fx* cap ksz) vix ixsz k ksz 0)
+    ;; Corrupt htab & tail guards for ViT cache.
+    (ffi-write-i64 k 8 9) (ffi-write-i64 k 16 9)
+    (fill-i32! (u64+ vix (lc m "RtVitCacheIdx.htab")) 0 1024 999999)
+    (chk! "vit corrupt lookup -> -1" (fx= (vit-cl vks (fx* cap ksz) vix ixsz k ksz) -1))
+    (ffi-write-i32 vix (lc m "RtVitCacheIdx.free_head") -1)
+    (ffi-write-i32 vix (lc m "RtVitCacheIdx.tail") 999999)
+    (chk! "vit corrupt tail -> -1" (fx= (vit-ci vks (fx* cap ksz) vix ixsz k ksz) -1))
+    (ffi-write-i32 vix (lc m "RtVitCacheIdx.tail") 0)
+    (ffi-write-i32 (u64+ vix (lc m "RtVitCacheIdx.hslot")) 0 0)
+    (fill-i32! (u64+ vix (lc m "RtVitCacheIdx.htab")) 0 1024 0)
+    (chk! "vit full htab_remove bounded" (= (vit-ci vks (fx* cap ksz) vix ixsz k ksz) 4294967296))
+    (ffi-write-i32 vix (lc m "RtVitCacheIdx.free_head") -1)
+    (ffi-write-i32 vix (lc m "RtVitCacheIdx.tail") 0)
+    (ffi-write-i32 (u64+ vix (lc m "RtVitCacheIdx.hslot")) 0 0)
+    (ffi-write-i32 (u64+ vix (lc m "RtVitCacheIdx.htab")) 0 0)
+    (ffi-write-i32 (u64+ vix (lc m "RtVitCacheIdx.htab")) 4 999999)
+    (chk! "vit corrupt htab_remove -> -1" (fx= (vit-ci vks (fx* cap ksz) vix ixsz k ksz) -1))
+    (c-free k) (c-free vix) (c-free vks)
+    ;; Corrupt htab & tail guards for FLUX cache.
+    (let* ((fixsz (lc m "sizeof RtFlxCacheIdx"))
+           (fks (c-calloc 160 80))
+           (fbk (c-calloc 1 80))
+           (fix (c-calloc 1 fixsz)))
+      (ffi-write-u8 fbk 0 1)
+      (ffi-write-i32 fix (lc m "RtFlxCacheIdx.inited") 1)
+      (fill-i32! (u64+ fix (lc m "RtFlxCacheIdx.htab")) 0 512 999999)
+      (chk! "flx corrupt lookup -> -1" (fx= (flx-cl fks 12800 fix fixsz fbk 80) -1))
+      (ffi-write-i32 fix (lc m "RtFlxCacheIdx.free_head") -1)
+      (ffi-write-i32 fix (lc m "RtFlxCacheIdx.tail") 999999)
+      (chk! "flx corrupt tail -> -1" (fx= (flx-ci fks 12800 fix fixsz fbk 80) -1))
+      (ffi-write-i32 fix (lc m "RtFlxCacheIdx.tail") 0)
+      (ffi-write-i32 (u64+ fix (lc m "RtFlxCacheIdx.hslot")) 0 0)
+      (fill-i32! (u64+ fix (lc m "RtFlxCacheIdx.htab")) 0 512 0)
+      (chk! "flx full htab_remove bounded" (= (flx-ci fks 12800 fix fixsz fbk 80) 4294967296))
+      (ffi-write-i32 fix (lc m "RtFlxCacheIdx.free_head") -1)
+      (ffi-write-i32 fix (lc m "RtFlxCacheIdx.tail") 0)
+      (ffi-write-i32 (u64+ fix (lc m "RtFlxCacheIdx.hslot")) 0 0)
+      (ffi-write-i32 (u64+ fix (lc m "RtFlxCacheIdx.htab")) 0 0)
+      (ffi-write-i32 (u64+ fix (lc m "RtFlxCacheIdx.htab")) 4 999999)
+      (chk! "flx corrupt htab_remove -> -1" (fx= (flx-ci fks 12800 fix fixsz fbk 80) -1))
+      (c-free fix) (c-free fbk) (c-free fks) t)))
+
+;; 6. Hostile C-ABI guards + FX_UNPACK sweep (ordinary AND 0xb4-tagged device ptrs) + AdamW elem_sz.
+(def- flx-unpack-one! ((m (map str i64)) (h i64) (w i64) (off i64) (less i64) (p0 int) (p1 int)) -> bool !ffi
+  (let* ((ua (c-calloc 1 (lc m "sizeof RtFlxArgsDesc")))
+         (fp (c-calloc 1 (lc m "sizeof RtFlxPlanDesc")))
+         (ssz (lc m "sizeof RtFlxSlotDesc"))
+         (us (c-calloc 2 ssz))
+         (in-n (fx* (fx* (fx/ h 2) (fx/ w 2)) 64)))
+    (ffi-write-i64 ua (lc m "RtFlxArgsDesc.op") 8)
+    (ffi-write-i64 (u64+ ua (lc m "RtFlxArgsDesc.d")) 0 h)
+    (ffi-write-i64 (u64+ ua (lc m "RtFlxArgsDesc.d")) 8 w)
+    (ffi-write-i64 (u64+ ua (lc m "RtFlxArgsDesc.d")) 16 16)
+    (ffi-write-u64 us (lc m "RtFlxSlotDesc.dev_ptr") p0)
+    (ffi-write-i64 us (lc m "RtFlxSlotDesc.numel") (fx- (fx+ in-n off) (if (fx= less 1) 1 0)))
+    (ffi-write-i64 us (lc m "RtFlxSlotDesc.off") off)
+    (ffi-write-i64 us (lc m "RtFlxSlotDesc.slot_id") 1)
+    (ffi-write-i64 us (lc m "RtFlxSlotDesc.dtype") (lc m "DT_BF16"))
+    (ffi-write-i64 us (lc m "RtFlxSlotDesc.present") 1)
+    (let ((s1 (u64+ us ssz)))
+      (ffi-write-u64 s1 (lc m "RtFlxSlotDesc.dev_ptr") p1)
+      (ffi-write-i64 s1 (lc m "RtFlxSlotDesc.numel") (fx- (fx* (fx* (fx+ h 2) (fx+ w 2)) 16) (if (fx= less 2) 1 0)))
+      (ffi-write-i64 s1 (lc m "RtFlxSlotDesc.slot_id") 2)
+      (ffi-write-i64 s1 (lc m "RtFlxSlotDesc.dtype") (lc m "DT_BF16"))
+      (ffi-write-i64 s1 (lc m "RtFlxSlotDesc.present") 1))
+    (let* ((rc (flx-plan ua (lc m "sizeof RtFlxArgsDesc") us (fx* 2 ssz) fp (lc m "sizeof RtFlxPlanDesc")))
+           (want (if (or (not (fx= less 0)) (>= in-n 4294967296)) -1 0)))
+      (chk! (cat "FX_UNPACK rc h=" (str h) " w=" (str w) " off=" (str off) " less=" (str less))
+            (and (fx= rc want) (or (not (fx= rc 0)) (fx= (ffi-read-i64-fx fp (lc m "RtFlxPlanDesc.gx")) (fx/ (fx+ in-n 255) 256))))))
+    (c-free us) (c-free fp) (c-free ua) t))
+
+(def- flx-unpack-sweep! ((m (map str i64)) (hws (list (pair i64 i64))) (p0 int) (p1 int)) -> bool !ffi
+  (if (null hws) t
+    (let ((h (car (car hws))) (w (cdr (car hws))))
+      (flx-unpack-one! m h w 0 0 p0 p1) (flx-unpack-one! m h w 0 1 p0 p1) (flx-unpack-one! m h w 0 2 p0 p1)
+      (flx-unpack-one! m h w 8 0 p0 p1) (flx-unpack-one! m h w 8 1 p0 p1) (flx-unpack-one! m h w 8 2 p0 p1)
+      (flx-unpack-sweep! m (cdr hws) p0 p1))))
+
+(def- set-adamw-slot! ((m (map str i64)) (aws int) (idx i64) (ptr int) (dt i64) (esz i64)) -> i64 !ffi
+  (let ((s (u64+ aws (fx* idx (lc m "sizeof RtVitSlotDesc")))))
+    (ffi-write-i64 s (lc m "RtVitSlotDesc.present") 1)
+    (ffi-write-u64 s (lc m "RtVitSlotDesc.ptr") ptr)
+    (ffi-write-i64 s (lc m "RtVitSlotDesc.avail") 8)
+    (ffi-write-i64 s (lc m "RtVitSlotDesc.dt") dt)
+    (ffi-write-i64 s (lc m "RtVitSlotDesc.elem_sz") esz)
+    0))
+
+(def- test-hostile! ((m (map str i64))) -> bool !ffi
+  (let ((buf (c-calloc 1 64)))
+    ;; NVFP4 planner guards.
+    (let ((na (c-calloc 1 (lc m "sizeof RtNvArgsDesc"))) (np (c-calloc 1 (lc m "sizeof RtNvPlanDesc"))))
+      (ffi-write-i64 na 0 1)
+      (chk! "nv slots=0" (fx= (nv-plan na (lc m "sizeof RtNvArgsDesc") buf 0 np (lc m "sizeof RtNvPlanDesc")) -1))
+      (chk! "nv slots=-1" (fx= (nv-plan na (lc m "sizeof RtNvArgsDesc") buf -1 np (lc m "sizeof RtNvPlanDesc")) -1))
+      (chk! "nv slots=3*sz" (fx= (nv-plan na (lc m "sizeof RtNvArgsDesc") buf (fx* 3 (lc m "sizeof RtNvSlotDesc")) np (lc m "sizeof RtNvPlanDesc")) -1))
+      (chk! "nv rope -1" (fx= (nv-rope buf -1 4 4) -1))
+      (c-free np) (c-free na))
+    ;; TTS planner guards.
+    (let ((ta (c-calloc 1 (lc m "sizeof RtTtsArgsDesc"))) (tp (c-calloc 1 (lc m "sizeof RtTtsPlanDesc"))))
+      (ffi-write-i64 ta 0 3)
+      (chk! "tts slots=0" (fx= (tts-plan ta (lc m "sizeof RtTtsArgsDesc") buf 0 tp (lc m "sizeof RtTtsPlanDesc")) -1))
+      (chk! "tts slots=-1" (fx= (tts-plan ta (lc m "sizeof RtTtsArgsDesc") buf -1 tp (lc m "sizeof RtTtsPlanDesc")) -1))
+      (chk! "tts wav -1" (fx= (tts-wav buf -1 buf 64 1 16000) -1))
+      (c-free tp) (c-free ta))
+    ;; FLUX planner guards + FX_UNPACK sweep (ordinary + 0xb4-tagged).
+    (let ((fa (c-calloc 1 (lc m "sizeof RtFlxArgsDesc"))) (fp (c-calloc 1 (lc m "sizeof RtFlxPlanDesc"))))
+      (ffi-write-i64 fa (lc m "RtFlxArgsDesc.op") 1)
+      (chk! "flx slots=0" (fx= (flx-plan fa (lc m "sizeof RtFlxArgsDesc") buf 0 fp (lc m "sizeof RtFlxPlanDesc")) -1))
+      (chk! "flx slots=-1" (fx= (flx-plan fa (lc m "sizeof RtFlxArgsDesc") buf -1 fp (lc m "sizeof RtFlxPlanDesc")) -1))
+      (c-free fp) (c-free fa))
+    (let ((hws (list (cons 2 2) (cons 2 66) (cons 34 18) (cons 64 64)
+                     (cons 130 50) (cons 16384 2) (cons 16382 16384) (cons 16384 16384))))
+      (flx-unpack-sweep! m hws 65536 1099511627776)
+      (flx-unpack-sweep! m hws 12970366926827094016 12970366926827159552))
+    ;; ViT planner guards.
+    (let* ((vasz (lc m "sizeof RtVitArgsDesc")) (vpsz (lc m "sizeof RtVitPlanDesc"))
+           (vssz (lc m "sizeof RtVitSlotDesc"))
+           (va (c-calloc 1 vasz)) (vp (c-calloc 1 vpsz)) (vs6 (c-calloc 6 vssz)))
+      (ffi-write-i64 va (lc m "RtVitArgsDesc.op") 9)
+      (ffi-write-i64 (u64+ va (lc m "RtVitArgsDesc.d")) 0 1073741824)
+      (ffi-write-i64 (u64+ va (lc m "RtVitArgsDesc.d")) 8 1073741824)
+      (ffi-write-i64 (u64+ va (lc m "RtVitArgsDesc.d")) 16 1073741824)
+      (ffi-write-i64 (u64+ va (lc m "RtVitArgsDesc.d")) 40 1)
+      (chk! "vit slots=0" (fx= (vit-plan va vasz buf 0 vp vpsz) -1))
+      (chk! "vit slots=-1" (fx= (vit-plan va vasz buf -1 vp vpsz) -1))
+      (let ((s5 (u64+ vs6 (fx* 5 vssz))))
+        (ffi-write-i64 s5 (lc m "RtVitSlotDesc.avail") 4611686018427387904)
+        (ffi-write-i64 s5 (lc m "RtVitSlotDesc.elem_sz") 8))
+      (chk! "vit slot5 ovf" (fx= (vit-plan va vasz vs6 (fx* 6 vssz) vp vpsz) -1))
+      (c-free vs6) (c-free vp) (c-free va))
+    ;; QS planner guards (ordinary + 0xb4-tagged).
+    (let* ((qasz (lc m "sizeof RtQsArgsDesc")) (qssz (lc m "sizeof RtQsSlotDesc"))
+           (qqsz (lc m "sizeof RtQsQueue"))
+           (qa (c-calloc 1 qasz)) (qs2 (c-calloc 2 qssz)) (qq (c-calloc 1 qqsz)))
+      (ffi-write-i64 qa (lc m "RtQsArgsDesc.op") 1)
+      (ffi-write-i64 (u64+ qa (lc m "RtQsArgsDesc.d")) 0 2)
+      (ffi-write-i64 (u64+ qa (lc m "RtQsArgsDesc.d")) 8 16)
+      (ffi-write-u64 qs2 0 65536) (ffi-write-i64 qs2 8 32) (ffi-write-i64 qs2 16 64)
+      (ffi-write-i64 qs2 24 64) (ffi-write-i64 qs2 32 (lc m "DT_BF16")) (ffi-write-i64 qs2 40 1) (ffi-write-i64 qs2 48 1)
+      (let ((s1 (u64+ qs2 qssz)))
+        (ffi-write-u64 s1 0 131072) (ffi-write-i64 s1 8 16) (ffi-write-i64 s1 16 64)
+        (ffi-write-i64 s1 24 64) (ffi-write-i64 s1 32 (lc m "DT_F32")) (ffi-write-i64 s1 40 1) (ffi-write-i64 s1 48 2))
+      (chk! "qs ok ordinary" (fx= (qs-run qa qasz qs2 (fx* 2 qssz) qq qqsz) 1))
+      (ffi-write-u64 qs2 0 12970366926827094016)
+      (ffi-write-u64 (u64+ qs2 qssz) 0 12970366926827159552)
+      (chk! "qs ok 0xb4" (fx= (qs-run qa qasz qs2 (fx* 2 qssz) qq qqsz) 1))
+      (chk! "qs slots=0" (fx= (qs-run qa qasz qs2 0 qq qqsz) -1))
+      (chk! "qs slots=-1" (fx= (qs-run qa qasz qs2 -1 qq qqsz) -1))
+      (chk! "qs short q" (fx= (qs-run qa qasz qs2 (fx* 2 qssz) qq (fx- qqsz 1)) -1))
+      (c-free qq) (c-free qs2) (c-free qa))
+    ;; ViT AdamW elem_sz width enforcement.
+    (let* ((vssz (lc m "sizeof RtVitSlotDesc"))
+           (aws (c-calloc 6 vssz)) (ns (c-calloc 1 400)) (scr (c-calloc 1 2576)))
+      (ffi-write-i64 ns 0 8) (ffi-write-i64 ns 392 1)
+      (set-adamw-slot! m aws 0 65536 0 4)
+      (set-adamw-slot! m aws 1 131072 0 4)
+      (set-adamw-slot! m aws 2 135168 0 4)
+      (set-adamw-slot! m aws 3 139264 0 4)
+      (set-adamw-slot! m aws 4 143360 0 4)
+      (set-adamw-slot! m aws 5 151552 8 2)
+      (chk! "adamw valid == 1" (fx= (vit-awv aws (fx* 6 vssz) ns 400 scr 2576) 1))
+      (let ((s1 (u64+ aws vssz)) (s2 (u64+ aws (fx* 2 vssz))) (s5 (u64+ aws (fx* 5 vssz))))
+        (ffi-write-i64 s1 (lc m "RtVitSlotDesc.elem_sz") 0)
+        (chk! "adamw esz=0" (fx= (vit-awv aws (fx* 6 vssz) ns 400 scr 2576) -1))
+        (ffi-write-i64 s1 (lc m "RtVitSlotDesc.elem_sz") -1)
+        (chk! "adamw esz=-1" (fx= (vit-awv aws (fx* 6 vssz) ns 400 scr 2576) -1))
+        (ffi-write-i64 s1 (lc m "RtVitSlotDesc.elem_sz") 4611686018427387904)
+        (chk! "adamw esz=1<<62" (fx= (vit-awv aws (fx* 6 vssz) ns 400 scr 2576) -1))
+        (ffi-write-i64 s1 (lc m "RtVitSlotDesc.elem_sz") 1)
+        (ffi-write-u64 s2 (lc m "RtVitSlotDesc.ptr") 131088)
+        (chk! "adamw esz=1 overlap" (fx= (vit-awv aws (fx* 6 vssz) ns 400 scr 2576) -1))
+        (ffi-write-i64 s1 (lc m "RtVitSlotDesc.elem_sz") 4)
+        (ffi-write-u64 s2 (lc m "RtVitSlotDesc.ptr") 135168)
+        (ffi-write-i64 s5 (lc m "RtVitSlotDesc.elem_sz") 4)
+        (chk! "adamw bf16 esz=4" (fx= (vit-awv aws (fx* 6 vssz) ns 400 scr 2576) -1)))
+      (c-free scr) (c-free ns) (c-free aws))
+    (c-free buf) t))
+
+(def- resolve-sym! ((rtld int) (nm str)) -> int !ffi
+  (let* ((buf (c-malloc (fx+ (len nm) 1)))
+         (_w (write-cstr! buf nm 0))
+         (p (c-dlsym rtld buf)))
+    (c-free buf)
+    (chk! (cat "dlsym missing " nm) (> p 0))
+    p))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (cdr (sys-argv)))
+         (m (parse-lines (s/split-lines (read-file (nth 0 av))) (map)))
+         (rtld (if (and (fx> (length av) 1) (equal (nth 1 av) "darwin")) 18446744073709551614 0))
+         (h2d-fn (resolve-sym! rtld "w103_fake_h2d")))
+    (test-wav!)
+    (test-tts-runtime! m h2d-fn 65536 "ordinary")
+    (test-tts-runtime! m h2d-fn 12970366926827094016 "0xb4-tagged")
+    (test-png-bf16!)
+    (test-caches! m)
+    (test-hostile! m)
+    (print "W2F_UBSAN_HOST_OK")
+    0))

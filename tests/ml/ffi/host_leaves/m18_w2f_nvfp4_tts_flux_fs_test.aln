@@ -8,13 +8,14 @@
 ;;;   - ext/ml/kernels/rt_core_mods/rt_flux_leaves.aln (flx_as_*)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_vit_leaves.aln (vit_as_*)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln (qs_as_*)
-;;; The drivers are pure Alien: media_leaves_driver.aln and media_runtime_driver.aln in
-;;; tests/ml/runtime_leaves/cuda_graph_drivers/.
+;;; The shared pure-Alien media drivers exercise the leaf ABI and the runtime. The W103 host
+;;; driver separately checks the runtime using DWARF layouts and Typed Alien-S callback hooks.
 
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import w2_leaf_audit :as wa)
+(import w103_pure_drivers.c_meta :as cm)
 
 ;; Runs the driver of the runtime's TTS, FLUX, ViT and quantization code against the fresh leaf objects objs and the cached
 ;; objects of the other waves: with trapping UBSan in the runtime, then under Valgrind without it.
@@ -28,6 +29,113 @@
     (print (cat "[OK] Trapping UBSan host-integration + TTS_SET_I32(16)/TTS_MEGA/WAV/ViT-O(1)-cache parity (" ub-cc ")"))
     (print (cat "[OK] Host integration without UBSan ("
                 (wa/run-driver! cc tmp "media_runtime_driver" "plain" t (wa/runtime-words '("-O0") leaves)) ")"))))
+
+;; Split leaf flags into -D defines or link inputs, preserving order.
+(def- split-leaf-flags ((xs (list str)) (want-defs bool)) -> (list str)
+  (cond ((null xs) nil)
+        ((eq (s/starts-with (car xs) "-D") want-defs) (cons (car xs) (split-leaf-flags (cdr xs) want-defs)))
+        (t (split-leaf-flags (cdr xs) want-defs))))
+
+;; Private symbols in ext/ml/alien_ml_rt.c exposed via w103_ assembler aliases (zero embedded C).
+(def- w2f-rt-syms () -> (list str)
+  (list "rt_make_handle" "rt_tts_run_verb" "rt_tts_mega" "rt_flx_png_encode" "rt_flx_bf16_round"))
+
+;; DWARF/macro queries required by w2f_host_driver.aln.
+(def- w2f-layout-queries () -> (list str)
+  (list "CUDA_SUCCESS" "DT_F32" "DT_I32" "DT_BF16" "RT_TTS_V_SET_I32" "VT_GEMM_CACHE"
+        "sizeof RtState" "RtState.is_cuda" "RtState.slots" "RtState.cu.loaded" "RtState.cu.cuMemcpyHtoD_v2"
+        "sizeof RtSlot" "RtSlot.in_use" "RtSlot.gen" "RtSlot.is_cuda" "RtSlot.dtype" "RtSlot.numel"
+        "RtSlot.nbytes" "RtSlot.alloc_bytes" "RtSlot.dev_ptr"
+        "sizeof RtNvArgsDesc" "sizeof RtNvPlanDesc" "sizeof RtNvSlotDesc"
+        "sizeof RtTtsArgsDesc" "sizeof RtTtsPlanDesc"
+        "sizeof RtFlxArgsDesc" "RtFlxArgsDesc.op" "RtFlxArgsDesc.d" "sizeof RtFlxPlanDesc" "RtFlxPlanDesc.gx"
+        "sizeof RtFlxSlotDesc" "RtFlxSlotDesc.dev_ptr" "RtFlxSlotDesc.numel" "RtFlxSlotDesc.off"
+        "RtFlxSlotDesc.slot_id" "RtFlxSlotDesc.dtype" "RtFlxSlotDesc.present"
+        "sizeof RtVitArgsDesc" "RtVitArgsDesc.op" "RtVitArgsDesc.d" "sizeof RtVitPlanDesc"
+        "sizeof RtVitSlotDesc" "RtVitSlotDesc.present" "RtVitSlotDesc.ptr" "RtVitSlotDesc.avail"
+        "RtVitSlotDesc.dt" "RtVitSlotDesc.elem_sz"
+        "sizeof RtVitGemmKeyDesc" "sizeof RtVitCacheIdx" "RtVitCacheIdx.htab" "RtVitCacheIdx.hslot"
+        "RtVitCacheIdx.free_head" "RtVitCacheIdx.tail"
+        "sizeof RtFlxCacheIdx" "RtFlxCacheIdx.inited" "RtFlxCacheIdx.htab" "RtFlxCacheIdx.hslot"
+        "RtFlxCacheIdx.free_head" "RtFlxCacheIdx.tail"
+        "sizeof RtQsArgsDesc" "RtQsArgsDesc.op" "RtQsArgsDesc.d" "sizeof RtQsSlotDesc" "sizeof RtQsQueue"))
+
+;; Compiles and runs the pure-Alien host-integration driver against ext/ml/alien_ml_rt.c under trapping UBSan.
+(def- run-ubsan-host! ((tmp str) (w2f-objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let ((clang (sh/which "clang")))
+    (if (null clang)
+      (progn (print "[SKIP] Clang UBSan host-integration check: clang not found") t)
+      (let* ((w2e (rb/emit-ptx-overlays-into "." tmp "w2e"))
+             (w2h (rb/emit-ptx-overlays-into "." tmp "w2h"))
+             (w2b2 (rb/emit-ptx-overlays-into "." tmp "w2b2"))
+             (w5a (rb/emit-ptx-overlays-into "." tmp "w5a"))
+             (w3 (rb/emit-ptx-overlays-into "." tmp "w3"))
+             (w1b (rb/emit-ptx-overlays-into "." tmp "w1b"))
+             (w7a (rb/emit-ptx-overlays-into "." tmp "w7a"))
+             (w7b (rb/emit-ptx-overlays-into "." tmp "w7b"))
+             (w7c (rb/emit-ptx-overlays-into "." tmp "w7c"))
+             (w9b (rb/emit-ptx-overlays-into "." tmp "w9b"))
+             (w9a (rb/emit-ptx-overlays-into "." tmp "w9a"))
+             (w6p (rb/emit-ptx-overlays-into "." tmp "w6-plan"))
+             (w7cf (rb/emit-ptx-overlays-into "." tmp "w7-cpufused"))
+             (w7co (rb/emit-ptx-overlays-into "." tmp "w7-cuda-ops"))
+             (w7rt (rb/emit-ptx-overlays-into "." tmp "w7rt"))
+             (w7ta (rb/emit-ptx-overlays-into "." tmp "w7-tbe-ann"))
+             (w9c (rb/emit-ptx-overlays-into "." tmp "w9c"))
+             (w8b (rb/emit-ptx-overlays-into "." tmp "w8b-cuda-core"))
+             (w8a (rb/emit-ptx-overlays-into "." tmp "w8a-cublas"))
+             (w8c (rb/emit-ptx-overlays-into "." tmp "w8c-dist"))
+             (c9e (rb/emit-ptx-overlays-into "." tmp "c9e"))
+             (w9d (rb/emit-ptx-overlays-into "." tmp "dist-llm"))
+             (w8f (rb/emit-ptx-overlays-into "." tmp "w8f"))
+             (w8e (rb/emit-ptx-overlays-into "." tmp "w8e-io-ckpt"))
+             (w7dl (rb/emit-ptx-overlays-into "." tmp "w7-dlpack-feat"))
+             (w10 (rb/emit-ptx-overlays-into "." tmp "w10-hopper-flash"))
+             (c7b (rb/emit-ptx-overlays-into "." tmp "c7b-interact"))
+             (w8d (rb/emit-ptx-overlays-into "." tmp "w8d-nccl-tp-ep"))
+             (w10a (rb/emit-ptx-overlays-into "." tmp "w10a-plan-p2"))
+             (w10b (rb/emit-ptx-overlays-into "." tmp "w10b-path-cluster"))
+             (w11 (rb/emit-ptx-overlays-into "." tmp "w11-cuda-dist-graph"))
+             (w10c (rb/emit-ptx-overlays-into "." tmp "w10c-cuda-attn-opt"))
+             (w10d (rb/emit-ptx-overlays-into "." tmp "w10d-shampoo-cg"))
+             (c7a (rb/emit-ptx-overlays-into "." tmp "c7a"))
+             (c8b (rb/emit-ptx-overlays-into "." tmp "c8b"))
+             (_ok (wa/chk! "emit w2e/w2h/w2b2/w5a/w3/w1b/w7a/w7b/w7c/w9b/w9a/w6-plan/w7-cpufused/w7-cuda-ops/w7rt/w7-tbe-ann/w9c/w8b/w8a/w8c/c9e/w9d/w8f/w8e/w7dl/w10/c7b/w8d/w11/w10a/w10b/w10c/w10d/c7a/c8b"
+                           (and (eq (car w2e) 'ok) (eq (car w2h) 'ok) (eq (car w2b2) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7b) 'ok) (eq (car w7c) 'ok) (eq (car w9b) 'ok) (eq (car w9a) 'ok) (eq (car w6p) 'ok) (eq (car w7cf) 'ok) (eq (car w7co) 'ok) (eq (car w7rt) 'ok) (eq (car w7ta) 'ok) (eq (car w9c) 'ok) (eq (car w8b) 'ok) (eq (car w8a) 'ok) (eq (car w8c) 'ok) (eq (car c9e) 'ok) (eq (car w9d) 'ok) (eq (car w8f) 'ok) (eq (car w8e) 'ok) (eq (car w7dl) 'ok) (eq (car w10) 'ok) (eq (car c7b) 'ok) (eq (car w8d) 'ok) (eq (car w11) 'ok) (eq (car w10a) 'ok) (eq (car w10b) 'ok) (eq (car w10c) 'ok) (eq (car w10d) 'ok) (eq (car c7a) 'ok) (eq (car c8b) 'ok))))
+             (extra (wa/dedup-strs (append w2f-objs (append (cdr w2e) (append (cdr w2h) (append (cdr w2b2) (append (cdr w5a) (append (cdr w3) (append (cdr w1b) (append (cdr w7a) (append (cdr w7b) (append (cdr w7c) (append (cdr w9b) (append (cdr w9a) (append (cdr w6p) (append (cdr w7cf) (append (cdr w7co) (append (cdr w7rt) (append (cdr w7ta) (append (cdr w9c) (append (cdr w8b) (append (cdr w8a) (append (cdr w8c) (cdr c9e) (append (cdr w9d) (append (cdr w8f) (append (cdr w8e) (append (cdr w7dl) (append (cdr w10) (append (cdr c7b) (append (cdr w8d) (cdr w11) (cdr w10a) (cdr w10b) (cdr w10c) (cdr w10d) (cdr c7a) (cdr c8b)))))))))))))))))))))))))))))))
+             (defs (cons "-DALIEN_ML_HAVE_W2F_LEAVES" (split-leaf-flags extra t)))
+             (objs (split-leaf-flags extra nil))
+             (rt-o (sh/path-join tmp "w2f_rt_ubsan.o"))
+             (drv-o (sh/path-join tmp "w2f_host_drv.o"))
+             (hooks-o (sh/path-join tmp "w103_hooks.o"))
+             (layout (sh/path-join tmp "w2f_host.layout"))
+             (exe (sh/path-join tmp "w2f_ubsan"))
+             (darwin (wa/darwin-p))
+             (cfl (append (list "-std=c11" "-O1" "-g" "-gdwarf-4" "-ffp-contract=off" "-fno-fast-math"
+                                "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                "-Dmain=rt_daemon_main" "-I." "-Iext/ml")
+                          defs)))
+        (cm/build-rt-alias-obj! (list (str clang)) cfl "ext/ml/alien_ml_rt.c" (w2f-rt-syms) "w103_" rt-o)
+        (cm/checked! "compile w2f_host_driver"
+          (list "build/alien" "--target" (wa/host-target) "-O2" "--verify-ir" "--lib-dir" "lib"
+                "--file" "tests/ml/ffi/host_leaves/w103_pure_drivers/w2f_host_driver.aln" "--out-obj" drv-o))
+        (cm/checked! "compile w103_hooks"
+          (list "build/alien" "--target" (wa/host-target) "--allow-static-mut" "-O2" "--verify-ir"
+                "--ir-verify-bin" "build/alien-ir-verify"
+                "--file" "tests/ml/ffi/host_leaves/w103_pure_drivers/w103_hooks.als" "--out-obj" hooks-o))
+        (cm/checked! "link w2f_ubsan"
+          (append (list (str clang) "-fsanitize=undefined" "-fsanitize-trap=undefined" drv-o hooks-o rt-o)
+                  (append objs (list (if darwin "-Wl,-export_dynamic" "-Wl,--export-dynamic")
+                                     "-o" exe "-pthread" "-ldl" "-lm"))))
+        ;; Darwin keeps DWARF in the compilation object, not the linked executable.
+        (cm/query-layout! (if darwin rt-o exe) (w2f-layout-queries) nil layout "@elf"
+                          (append (list (str clang) "-I." "-Iext/ml") defs))
+        (let ((rr (sh/exec-cmd (list exe layout (if darwin "darwin" "linux")) "")))
+          (wa/chk! (cat "clang UBSan run failed: " (at rr 1) (at rr 2))
+                   (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2F_UBSAN_HOST_OK")))
+          (cm/run-with-memcheck! "w2f_ubsan" (list exe layout (if darwin "darwin" "linux")) "W2F_UBSAN_HOST_OK")
+          (print "[OK] Clang trapping UBSan host-integration + TTS_SET_I32(16)/0xb4/TTS_MEGA/WAV/ViT-O(1)-cache parity")
+          t)))))
 
 ;; Main entrypoint: builds & audits all 5 W2F leaves, negative #error checks, direct C-ABI, and host tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -70,7 +178,8 @@
                               (_okn (print "[OK] Negative #error fail-closed verified on all 6 W2F headers"))
                               (how (wa/run-driver! (str cc) tmp "media_leaves_driver" "leaves" t objs))
                               (_dc (print (cat "[OK] Direct C-ABI NVFP4, TTS, FLUX, ViT and quantization leaves (" how ")")))
-                              (_ub (run-runtime! (str cc) tmp objs)))
+                              (_media (run-runtime! (str cc) tmp objs))
+                              (_ub (run-ubsan-host! tmp objs)))
                          (print "M18_W2F_NVFP4_TTS_FLUX_FS_OK")
                          0)))))
     (sh/rm-rf tmp)

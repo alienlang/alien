@@ -12,6 +12,8 @@
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import w2_leaf_audit :as wa)
+(import w103_pure_drivers.c_meta :as cm)
+(import w20_pure_drivers.als_build :as als)
 
 ;; Direct Pure-Alien C-ABI driver declarations and memory helpers.
 (def- driver-preamble () -> str
@@ -312,141 +314,51 @@
       "    (c-free p) (c-free a) (c-free b) (print \"[OK] Direct ring, split, DMA and graph plans\") t))")
     "\n"))
 
-;; Include the full runtime so the ABI tests exercise the exact production adapters.
-(def- ubsan-harness-src () -> str
-  (string-join
-    (list
-      "#define main rt_daemon_main"
-      "#include \"ext/ml/alien_ml_rt.c\""
-      "#undef main"
-      "#include <assert.h>"
-      "extern int64_t dg_as_can_batch_os(int64_t, int64_t, int64_t, const uint8_t *, int64_t);"
-      "extern int64_t dg_as_wait_select_watch(uint8_t *, int64_t, const uint8_t *, int64_t);"
-      "static CUresult plan_sync(CUstream s) { (void)s; return CUDA_SUCCESS; }"
-      "static CUresult plan_read(void *p, CUdeviceptr d, size_t n) {"
-      "  (void)d; assert(n==sizeof(RtOptimStateImg)); RtOptimStateImg img={.step=16777216.0f};"
-      "  memcpy(p,&img,n); return CUDA_SUCCESS; }"
-      "static uint32_t ref_f16_to_f32_bits(uint16_t h) {"
-      "  uint32_t s = ((uint32_t)h & 0x8000u) << 16, e = ((uint32_t)h >> 10) & 0x1fu, m = (uint32_t)h & 0x03ffu;"
-      "  if (e == 0x1fu) return s | (m ? (0x7fc00000u | (m << 13)) : 0x7f800000u);"
-      "  if (e == 0u) { if (!m) return s; uint32_t fe = 113u; while (!(m & 0x0400u)) { m <<= 1; fe--; } return s | (fe << 23) | ((m & 0x03ffu) << 13); }"
-      "  return s | ((e + 112u) << 23) | (m << 13);"
-      "}"
-      "static uint16_t ref_f32_to_bf16(uint32_t u) {"
-      "  if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);"
-      "  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);"
-      "}"
-      "int main(void) {"
-      "  DistShard ring[4]; DmaLanes lanes;"
-      "  assert(dma_as_lanes(0,3,1,16,DIST_OUT(lanes)) == 3 && lanes.v[0].tensor == 16);"
-      "  assert(dist_as_ring_plan(7,1,3,4,DIST_OUT(ring)) == 7 && ring[0].off == 2 && ring[3].n == 2);"
-      "  for (uint32_t i = 0; i < 65536u; ++i) {"
-      "    float f = rt_f16_to_f32((uint16_t)i); uint32_t got = 0; memcpy(&got, &f, 4);"
-      "    assert(got == ref_f16_to_f32_bits((uint16_t)i));"
-      "    uint16_t rt16 = rt_f32_to_f16(f);"
-      "    if ((i & 0x7c00u) != 0x7c00u || (i & 0x03ffu) == 0u) assert(rt16 == (uint16_t)i);"
-      "    assert(rt_f64_to_f16((double)f) == rt16);"
-      "    float bf = rt_bf16_to_f32((uint16_t)i); uint32_t bu = 0; memcpy(&bu, &bf, 4);"
-      "    assert(rt_f32_to_bf16(bf) == ref_f32_to_bf16(bu)); assert(rt_f64_to_bf16((double)bf) == ref_f32_to_bf16(bu));"
-      "  }"
-      "  RtSha256 sh; char hex[65];"
-      "  rt_sha256_init(&sh); rt_sha256_update(&sh, \"abc\", 3); rt_sha256_hex(&sh, hex);"
-      "  assert(strcmp(hex, \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\") == 0);"
-      "  assert(rt_ieee_crc32_update(rt_ieee_crc32_update(0u, (const uint8_t *)\"1234\", 4), (const uint8_t *)\"56789\", 5) == 0xcbf43926u);"
-      "  /* Neon M9: rt_pool_gemv_workers guards parked_macs_per_thread <= 0, NaN, and work < 2*pm under UBSan. */"
-      "  RtPool pool; memset(&pool, 0, sizeof(pool));"
-      "  assert(rt_pool_gemv_workers(&pool, 8, 100.0, 0.0) == 8);"
-      "  assert(rt_pool_gemv_workers(&pool, 8, 100.0, -1.0) == 8);"
-      "  assert(rt_pool_gemv_workers(&pool, 8, 100.0, NAN) == 8);"
-      "  assert(rt_pool_gemv_workers(&pool, 8, NAN, 100.0) == 8);"
-      "  assert(rt_pool_gemv_workers(&pool, 8, -1e30, 100.0) == 1);"
-      "  /* R3 hostile C-ABI guards: Neon H4+GPT M4 (dg_as_can_batch_os O(1) + 1ULL<<60), M1 (neg lens), L2 (cap>32, pg OOB). */"
-      "  { uint8_t b64[64] = {0}, w256[256] = {0}, cfg1040[1040] = {0}; int64_t tmo16[16] = {0};"
-      "    assert(cmn_as_f32_to_lowp_buf(b64, -4, b64, 64, 1, 1) == -1);"
-      "    assert(cmn_as_f32_to_lowp_buf(b64, 64, b64, -2, 1, 1) == -1);"
-      "    assert(cmn_as_lowp_to_f32_buf(b64, -2, b64, 64, 1, 1) == -1);"
-      "    assert(cmn_as_lowp_to_f32_buf(b64, 64, b64, -4, 1, 1) == -1);"
-      "    assert(cmn_as_png_encode(b64, -1, b64, 64, cfg1040, 1040) == 0);"
-      "    assert(cmn_as_sha256_update((uint8_t *)&sh, sizeof(sh), b64, -1, w256, 256) == -1);"
-      "    assert(cmn_as_pool_gemv_workers(64, 0, 4) == 64);"
-      "    assert(dist_as_normalize_host(b64, -1, b64, 64) == -1);"
-      "    assert(dist_as_reduce_int(b64, -4, b64, 64, 0, 0) == -1);"
-      "    assert(dg_as_can_batch_os((int64_t)(1ULL << 60), (int64_t)(1ULL << 60), 1 | 2 | 32, b64, 64) == 0);"
-      "    assert(dg_as_can_batch_os(4, 4, 1 | 2 | 32, b64, -1) == 0);"
-      "    assert(dg_as_can_batch_os(1000000, 1000000, 1 | 2 | 32 | 128, NULL, 0) == 1);"
-      "    assert(dg_as_can_batch_os(1000000, 1000000, 1 | 2 | 32 | 64, NULL, 0) == 0);"
-      "    RtDistGraph *dg = &g_dgraph[1]; memset(dg, 0, sizeof(*dg)); dg->n = 4; dg->used = 1u; dg->pg = 0;"
-      "    g_os_gcolls[1] = 4; g_dist_groups[0].pg_id = 0; g_os[0].state = RT_OS_READY; g_os[0].gen = g_dist_close_gen[0];"
-      "    dg->has_replay_marks = false; assert(rt_dg_can_batch_os(dg, 1, 2) == true);"
-      "    dg->has_replay_marks = true;  assert(rt_dg_can_batch_os(dg, 1, 2) == false);"
-      "    memset(dg, 0, sizeof(*dg)); g_os_gcolls[1] = 0; g_os[0].state = 0;"
-      "    DgWaitState dws; memset(&dws, 0, sizeof(dws)); dws.ci_pg = 99; dws.oe = 1; dws.oe_pg = 99; dws.sparse_tail_pg = -5; dws.tail_live = 1; dws.os_exp = -1;"
-      "    assert(dg_as_wait_select_watch((uint8_t *)&dws, sizeof(dws), (const uint8_t *)tmo16, sizeof(tmo16)) == 0);"
-      "    assert(dws.out_watch_mask == 0 && dws.out_err_mask == 0);"
-      "    assert(dg_as_wait_select_watch(NULL, sizeof(dws), (const uint8_t *)tmo16, sizeof(tmo16)) == -1);"
-      "    assert(dg_as_wait_select_watch((uint8_t *)&dws, sizeof(dws), NULL, sizeof(tmo16)) == -1);"
-      "    /* BD7: Differential & boundary tests for dg_as_wait_step & dg_as_wait_poll_plan */"
-      "    assert(dg_as_wait_poll_plan(0, 1, 0, 750, 0) == 750 && dg_as_wait_poll_plan(0, 1, 200, 750, 0) == 200 && dg_as_wait_poll_plan(0, 0, 0, 750, 0) == 0);"
-      "    assert(dg_as_wait_poll_plan(1, 1, 0, 0, 0) == 0 && dg_as_wait_poll_plan(1, 1, 0, 1, 0) == 4 && dg_as_wait_poll_plan(1, 0, 0, 0, 0) == 1);"
-      "    assert(dg_as_wait_poll_plan(1, 0, 1, 0, 30) == 2 && dg_as_wait_poll_plan(1, 0, 1, 0, 31) == 4 && dg_as_wait_poll_plan(1, 0, 1, 0, 4097) == 3);"
-      "    assert(dg_as_wait_poll_plan(2, 5000, 0, 9000, 0) == 5000 && dg_as_wait_poll_plan(2, 5000, 1, 9000, 0) == 9000 && dg_as_wait_poll_plan(2, 0, 1, 9000, 0) == 0);"
-      "    assert(dg_as_wait_poll_plan(3, 1, 1, 1, 0) == 1 && dg_as_wait_poll_plan(3, 1, 1, 0, 0) == 0 && dg_as_wait_poll_plan(3, 0, 1, 0, 0) == 2 && dg_as_wait_poll_plan(3, 0, 1, 0, 1) == 0 && dg_as_wait_poll_plan(3, 0, 0, 0, 0) == 0);"
-      "    assert(dg_as_wait_poll_plan(9, 0, 0, 0, 0) == -1);"
-      "    RtDistGraph dg_s; memset(&dg_s, 0, sizeof(dg_s)); dg_s.n = 4; dg_s.sparse_any = true; dg_s.sparse_tail = true; dg_s.sparse_tail_pg = 3; dg_s.sparse_tail_mask = (1u << 3);"
-      "    tmo16[2] = 1000; tmo16[3] = 500;"
-      "    DgWaitState wso; memset(&wso, 0, sizeof(wso));"
-      "    wso.span_start = 0; wso.span_mask = (1LL << 3); wso.pre_done = 0; wso.oe = 0; wso.oe_pg = -1; wso.os_exp = -1; wso.now = 2000; wso.clk = 1400;"
-      "    int64_t sa[6] = { 1, 1000, 500, 0, 1, 2 };"
-      "    assert(dg_as_wait_step((const uint8_t *)&dg_s, sizeof(dg_s), (const uint8_t *)sa, sizeof(sa), (const uint8_t *)tmo16, sizeof(tmo16), (uint8_t *)&wso, sizeof(wso)) == 1);"
-      "    assert(wso.out_watch_mask == ((1LL << 2) | (1LL << 3)) && wso.out_watch_pg == 3 && wso.out_watch_tmo == 500 && wso.out_expired == 1);"
-      "    /* at_end with tail done -> returns -1 (spin done); hostile NULL/short slices -> -1 */"
-      "    sa[0] = 4; sa[3] = 1; assert(dg_as_wait_step((const uint8_t *)&dg_s, sizeof(dg_s), (const uint8_t *)sa, sizeof(sa), (const uint8_t *)tmo16, sizeof(tmo16), (uint8_t *)&wso, sizeof(wso)) == -1);"
-      "    sa[3] = 0; assert(dg_as_wait_step((const uint8_t *)&dg_s, sizeof(dg_s), (const uint8_t *)sa, sizeof(sa), (const uint8_t *)tmo16, sizeof(tmo16), (uint8_t *)&wso, sizeof(wso)) == 3 && wso.tail_live == 1 && wso.out_expired == 1);"
-      "    assert(dg_as_wait_step(NULL, -1, (const uint8_t *)sa, sizeof(sa), (const uint8_t *)tmo16, sizeof(tmo16), (uint8_t *)&wso, sizeof(wso)) == -1); }"
-      "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); assert(st);"
-      "  char ec[64] = {0}, eb[256] = {0};"
-      "  /* Check the complete scalar ABI, including the unused bytes after a narrow store. */"
-      "  const char *tok[]={\"0x7fc00001\",\"0x0000000000000001\",\"-2147483648\",\"4294967295\",\"-1\","
-      "    \"18446744073709551615\",\"-2\",\"0xffff\",\"0x8000\",\"255\"};"
-      "  const uint64_t want[]={0x7fc00001,1,2147483648ULL,UINT32_MAX,UINT64_MAX,UINT64_MAX,1,65535,32768,255};"
-      "  AlienArg a; uint64_t raw;"
-      "  for (int i=0;i<10;++i) { memset(&a,0xff,sizeof a); assert(rt_parse_scalar_val((RtDtype)i,tok[i],&a));"
-      "    memcpy(&raw,&a.val,8); assert(raw==want[i]); }"
-      "  assert(!rt_parse_scalar_val(DT_I32,\"-2147483649\",&a)); memcpy(&raw,&a.val,8); assert(!raw);"
-      "  /* Use real registry and plan structs: a new state in chunk two must not reset chunk one. */"
-      "  RtOptimCtx *cx = calloc(1, sizeof(*cx)); RtCompiledPlan *pl = calloc(1, sizeof(*pl)); assert(cx && pl);"
-      "  st->is_cuda = true; st->cu.optim_ctx = cx; RtPlanOptimTxn tx; RtPlanOp ops[66] = {0}; int idx[66];"
-      "  struct RtPlanAdamwMulti am[3] = {0}; pl->ops = ops; pl->optim_ops = idx; pl->n_optim_ops = 66;"
-      "  for (int i=0; i<3; ++i) am[i].state_ref = (RtPlanRef){REF_HANDLE, 0, 32769u+i};"
-      "  for (int i=0; i<2; ++i) { st->slots[1+i] = (RtSlot){.in_use=true,.is_cuda=true,.gen=1,.dtype=DT_F32,.numel=64};"
-      "    cx->states[63-i] = (RtOptimStateReg){.h=32769u+i,.step_ub=7,.step_exact=true}; }"
-      "  for (int i=0; i<66; ++i) { idx[i]=i; ops[i].kind=POP_ADAMW_MULTI; ops[i].adamw_multi=&am[i==64]; }"
-      "  assert(rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb)==1 && tx.nsh==2);"
-      "  assert(cx->states[63].step_ub==7); rt_plan_optim_rounds_apply(&tx);"
-      "  assert(cx->states[63].step_ub==72 && cx->states[62].step_ub==8);"
-      "  am[0].flags=RT_OPTIM_F_USE_NORM; ops[65].adamw_multi=&am[2];"
-      "  assert(!rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb) && !strcmp(ec,\"ERR_STALE_HANDLE\"));"
-      "  ops[65].adamw_multi=&am[0]; assert(!rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb));"
-      "  assert(!strcmp(eb,\"USE_NORM requires a fresh finalized GRAD_NORM_MULTI\"));"
-      "  /* A sync advances the epoch. A ceiling error on retry must not restamp chunk two. */"
-      "  st->cu.cuStreamSynchronize=plan_sync; st->cu.cuMemcpyDtoH_v2=plan_read; st->comp_epoch=17;"
-      "  cx->states[63].step_ub=16777216; cx->states[63].step_exact=false; am[0].flags=0;"
-      "  assert(!rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb));"
-      "  assert(!strcmp(eb,\"optimizer step counter reached 2^24 float32 ceiling\") && st->cuda_syncs==1);"
-      "  assert(st->slots[1].last_use_epoch==18 && st->slots[2].last_use_epoch==17);"
-      "  for (int i=0;i<64;++i) ops[i].kind=POP_GRAD_NORM_MULTI;"
-      "  am[0].flags=RT_OPTIM_F_USE_NORM; assert(rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb)==-1);"
-      "  ops[65].kind=POP_MUON_GNS_MULTI; assert(rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb)==1);"
-      "  assert(tx.states[0].nr==64 && tx.states[0].ar==64 && tx.states[0].step_ub==16777216);"
-      "  free(cx); free(pl); memset(st,0,sizeof(*st)); ec[0]=eb[0]=0;"
-      "  assert(rt_dist_init(st, 0, 0, 1, \"tcp\", \"127.0.0.1\", 0, \"w2h_tok\", 2000, ec, eb, sizeof(eb)));"
-      "  assert(rt_dist_destroy(st, 0, ec, eb, sizeof(eb)));"
-      "  free(st);"
-      "  printf(\"W2H_UBSAN_HOST_OK\\n\"); return 0;"
-      "}")
-    "\n"))
+;; Split leaf flags into -D defines or link inputs, preserving order.
+(def- split-leaf-flags ((xs (list str)) (want-defs bool)) -> (list str)
+  (cond ((null xs) nil)
+        ((eq (s/starts-with (car xs) "-D") want-defs) (cons (car xs) (split-leaf-flags (cdr xs) want-defs)))
+        (t (split-leaf-flags (cdr xs) want-defs))))
 
-;; Compiles and runs the Clang UBSan host-integration harness against fresh W2H + cached W2E/W2F leaves.
+;; Private runtime symbols and globals exposed via w103_ assembler aliases (zero embedded C).
+(def- w2h-rt-syms () -> (list str)
+  (list "rt_f16_to_f32" "rt_f32_to_f16" "rt_f64_to_f16" "rt_bf16_to_f32" "rt_f32_to_bf16" "rt_f64_to_bf16"
+        "rt_sha256_init" "rt_sha256_update" "rt_sha256_hex"
+        "rt_pool_gemv_workers" "rt_dg_can_batch_os" "rt_parse_scalar_val"
+        "rt_plan_optim_rounds_prepare" "rt_plan_optim_rounds_apply" "rt_dist_init" "rt_dist_destroy"
+        "g_dgraph" "g_os_gcolls" "g_dist_groups" "g_os" "g_dist_close_gen"))
+
+;; DWARF/macro queries required by w2h_host_driver.aln.
+(def- w2h-layout-queries () -> (list str)
+  (list "DT_F32" "DT_I32" "RT_OS_READY" "RT_OPTIM_F_USE_NORM" "POP_ADAMW_MULTI"
+        "POP_GRAD_NORM_MULTI" "POP_MUON_GNS_MULTI" "REF_HANDLE"
+        "sizeof DistShard" "sizeof DmaLanes" "sizeof RtSha256" "sizeof RtPool"
+        "sizeof RtDistGraph" "RtDistGraph.n" "RtDistGraph.used" "RtDistGraph.pg"
+        "RtDistGraph.has_replay_marks" "RtDistGraph.sparse_any" "RtDistGraph.sparse_tail"
+        "RtDistGraph.sparse_tail_pg" "RtDistGraph.sparse_tail_mask"
+        "RtDistGroup.pg_id" "RtOsChan.state" "RtOsChan.gen"
+        "sizeof DgWaitState" "DgWaitState.ci_pg" "DgWaitState.oe" "DgWaitState.oe_pg"
+        "DgWaitState.sparse_tail_pg" "DgWaitState.tail_live" "DgWaitState.os_exp"
+        "DgWaitState.out_watch_mask" "DgWaitState.out_err_mask" "DgWaitState.span_start"
+        "DgWaitState.span_mask" "DgWaitState.now" "DgWaitState.clk"
+        "DgWaitState.out_watch_pg" "DgWaitState.out_watch_tmo" "DgWaitState.out_expired"
+        "sizeof AlienArg" "AlienArg.val"
+        "sizeof RtOptimStateImg" "RtOptimStateImg.step"
+        "sizeof RtState" "RtState.is_cuda" "RtState.cu.optim_ctx"
+        "RtState.cu.cuStreamSynchronize" "RtState.cu.cuMemcpyDtoH_v2"
+        "RtState.comp_epoch" "RtState.cuda_syncs" "RtState.slots"
+        "sizeof RtSlot" "RtSlot.in_use" "RtSlot.is_cuda" "RtSlot.gen"
+        "RtSlot.dtype" "RtSlot.numel" "RtSlot.last_use_epoch"
+        "sizeof RtOptimCtx" "RtOptimCtx.states"
+        "sizeof RtOptimStateReg" "RtOptimStateReg.h" "RtOptimStateReg.step_ub" "RtOptimStateReg.step_exact"
+        "sizeof RtCompiledPlan" "RtCompiledPlan.ops" "RtCompiledPlan.optim_ops" "RtCompiledPlan.n_optim_ops"
+        "sizeof RtPlanOptimTxn" "RtPlanOptimTxn.nsh" "RtPlanOptimTxn.states"
+        "sizeof W6vOptimState" "W6vOptimState.nr" "W6vOptimState.ar" "W6vOptimState.step_ub"
+        "sizeof RtPlanOp" "RtPlanOp.kind" "RtPlanOp.adamw_multi"
+        "sizeof struct RtPlanAdamwMulti" "struct RtPlanAdamwMulti.state_ref" "struct RtPlanAdamwMulti.flags"
+        "RtPlanRef.kind" "RtPlanRef.handle"))
+
+;; Compiles and runs the pure-Alien host-integration driver against ext/ml/alien_ml_rt.c under trapping UBSan.
 (def- run-ubsan-host! ((tmp str) (w2h-objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let ((clang (sh/which "clang")))
     (if (null clang)
@@ -489,17 +401,51 @@
              (_ok (wa/chk! "emit w2e/w2f/w2b2/w5a/w3/w1b/w7a/w7b/w7c/w9b/w9a/w6-plan/w7-cpufused/w7-cuda-ops/w7rt/w7-tbe-ann/w9c/w8b/w8a/w8c/c9e/w9d/w8f/w8e/w7dl/w10/c7b/w8d/w11/w10a/w10b/w10c/w10d/c7a/c8b"
                            (and (eq (car w2e) 'ok) (eq (car w2f) 'ok) (eq (car w2b2) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7b) 'ok) (eq (car w7c) 'ok) (eq (car w9b) 'ok) (eq (car w9a) 'ok) (eq (car w6p) 'ok) (eq (car w7cf) 'ok) (eq (car w7co) 'ok) (eq (car w7rt) 'ok) (eq (car w7ta) 'ok) (eq (car w9c) 'ok) (eq (car w8b) 'ok) (eq (car w8a) 'ok) (eq (car w8c) 'ok) (eq (car c9e) 'ok) (eq (car w9d) 'ok) (eq (car w8f) 'ok) (eq (car w8e) 'ok) (eq (car w7dl) 'ok) (eq (car w10) 'ok) (eq (car c7b) 'ok) (eq (car w8d) 'ok) (eq (car w11) 'ok) (eq (car w10a) 'ok) (eq (car w10b) 'ok) (eq (car w10c) 'ok) (eq (car w10d) 'ok) (eq (car c7a) 'ok) (eq (car c8b) 'ok))))
              (extra (wa/dedup-strs (append w2h-objs (append (cdr w2e) (append (cdr w2f) (append (cdr w2b2) (append (cdr w5a) (append (cdr w3) (append (cdr w1b) (append (cdr w7a) (append (cdr w7b) (append (cdr w7c) (append (cdr w9b) (append (cdr w9a) (append (cdr w6p) (append (cdr w7cf) (append (cdr w7co) (append (cdr w7rt) (append (cdr w7ta) (append (cdr w9c) (append (cdr w8b) (append (cdr w8a) (append (cdr w8c) (cdr c9e) (append (cdr w9d) (append (cdr w8f) (append (cdr w8e) (append (cdr w7dl) (append (cdr w10) (append (cdr c7b) (append (cdr w8d) (cdr w11) (cdr w10a) (cdr w10b) (cdr w10c) (cdr w10d) (cdr c7a) (cdr c8b)))))))))))))))))))))))))))))))
-             (csrc (sh/path-join tmp "w2h_ubsan.c"))
+             (defs (cons "-DALIEN_ML_HAVE_W2H_LEAVES" (split-leaf-flags extra t)))
+             (objs (split-leaf-flags extra nil))
+             (rt-o (sh/path-join tmp "w2h_rt_ubsan.o"))
+             (crc-o (sh/path-join tmp "w2h_crc_ubsan.o"))
+             (drv-o (sh/path-join tmp "w2h_host_drv.o"))
+             (hooks-o (sh/path-join tmp "w103_hooks.o"))
+             (bits-o (sh/path-join tmp "w2h_fp_bits.o"))
+             (layout (sh/path-join tmp "w2h_host.layout"))
              (exe (sh/path-join tmp "w2h_ubsan"))
-             (_w (write-file csrc (ubsan-harness-src)))
-             (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                            "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                            "-DALIEN_ML_HAVE_W2H_LEAVES" "-I." "-Iext/ml" csrc)
-                                      (append extra (list "-o" exe "-pthread" "-ldl" "-lm"))) "")))
-        (wa/chk! (cat "clang UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0))
-        (let ((rr (sh/exec-cmd (list exe) "")))
+             (darwin (wa/darwin-p))
+             (cfl (append (list "-std=c11" "-O1" "-g" "-gdwarf-4" "-ffp-contract=off" "-fno-fast-math"
+                                "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                "-Dmain=rt_daemon_main" "-I." "-Iext/ml")
+                          defs)))
+        (cm/build-rt-alias-obj! (list (str clang)) cfl "ext/ml/alien_ml_rt.c" (w2h-rt-syms) "w103_" rt-o)
+        (cm/build-alias-obj! (list (str clang))
+                             (list "-std=c11" "-O1" "-ffp-contract=off" "-Wno-unused-function"
+                                   "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                   "-I." "-Iext/ml" "-DALIEN_ML_HAVE_W2H_LEAVES")
+                             (list "rt_common.h") (list "rt_ieee_crc32_update") "w103_" crc-o)
+        (cm/checked! "compile w2h_host_driver"
+          (list "build/alien" "--target" (wa/host-target) "-O2" "--verify-ir" "--lib-dir" "lib"
+                "--file" "tests/ml/ffi/host_leaves/w103_pure_drivers/w2h_host_driver.aln" "--out-obj" drv-o))
+        (cm/checked! "compile w103_hooks"
+          (list "build/alien" "--target" (wa/host-target) "--allow-static-mut" "-O2" "--verify-ir"
+                "--ir-verify-bin" "build/alien-ir-verify"
+                "--file" "tests/ml/ffi/host_leaves/w103_pure_drivers/w103_hooks.als" "--out-obj" hooks-o))
+        (cm/checked! "compile raw FP32 return-bit hooks"
+          (list "build/alien" "--target" (wa/host-target) "--allow-fp-simd" "-O2" "--verify-ir"
+                "--allow-extern-leaf" "w103_rt_f16_to_f32:1:fp:0,w103_rt_bf16_to_f32:1:fp:0,w103_rt_f32_to_bf16:0:gpr:1"
+                "--ir-verify-bin" "build/alien-ir-verify"
+                "--file" "tests/ml/ffi/host_leaves/w103_pure_drivers/w2h_fp_bits.als" "--out-obj" bits-o))
+        (cm/checked! "link w2h_ubsan"
+          (append (list (str clang) "-fsanitize=undefined" "-fsanitize-trap=undefined" drv-o hooks-o crc-o rt-o)
+                  (append (als/link-args (list bits-o) "")
+                          (append objs (list (if darwin "-Wl,-dead_strip" "-Wl,--gc-sections")
+                                     (if darwin "-Wl,-export_dynamic" "-Wl,--export-dynamic")
+                                     "-o" exe "-pthread" "-ldl" "-lm")))))
+        ;; Darwin keeps DWARF in the compilation object, not the linked executable.
+        (cm/query-layout! (if darwin rt-o exe) (w2h-layout-queries) nil layout "@elf"
+                          (append (list (str clang) "-I." "-Iext/ml") defs))
+        (let ((rr (sh/exec-cmd (list exe layout (if darwin "darwin" "linux")) "")))
           (wa/chk! (cat "clang UBSan run failed: " (at rr 1) (at rr 2))
                    (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2H_UBSAN_HOST_OK")))
+          (cm/run-with-memcheck! "w2h_ubsan" (list exe layout (if darwin "darwin" "linux")) "W2H_UBSAN_HOST_OK")
           (print "[OK] Clang trapping UBSan host-integration + exhaustive 131,072 FP16/BF16 + SHA-256 + pool NaN guard")
           t)))))
 

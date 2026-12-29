@@ -1,0 +1,115 @@
+;;; tests/ml/ffi/host_leaves/w103_pure_drivers/c8b_rt_table.aln
+;;; Pure-Alien replacement for c_table.aln's generated c8b_rt_at() C function.
+;;; Reads DWARF/macro layout rows from C8B_RT_LAYOUT and resolves w103_* aliased runtime
+;;; symbols via dlsym. Zero embedded C; stores table pointer in host_words slot 3.
+
+(module w103_pure_drivers.c8b_rt_table
+  (export rt-table-init! rt-table-free! rt-at)
+  (import str :as s)
+  (import w26_pure_drivers.c8b_rt_names :only (rt-names))
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-ptr)) -> c-ptr)
+  (extern-c c-getenv "getenv" ((name c-ptr)) -> c-ptr)
+  (extern-c word "drv_word" ((i i64)) -> i64)
+  (extern-c word-set "drv_word_set" ((i i64) (v i64)) -> i64)
+
+  ;; Writes s as a NUL-terminated C string into p.
+  (def- write-cstr! ((p int) (s str) (i i64)) -> i64 !ffi
+    (if (fx>= i (len s)) (progn (ffi-write-u8 p i 0) i)
+      (progn (ffi-write-u8 p i (byte s i)) (write-cstr! p s (fx+ i 1)))))
+
+  ;; Reads a NUL-terminated C string from p up to lim bytes.
+  (def- read-cstr ((p int) (i i64) (lim i64) (acc (list str))) -> str !ffi
+    (if (fx>= i lim) (bytes-concat (reverse acc))
+      (let ((b (ffi-read-u8 p i)))
+        (if (fx= b 0) (bytes-concat (reverse acc))
+          (read-cstr p (fx+ i 1) lim (cons (bytes-byte b) acc))))))
+
+  ;; Reads environment variable name via libc getenv, or "" if unset.
+  (def- get-env ((name str)) -> str !ffi
+    (let ((b (c-malloc (fx+ (len name) 1))))
+      (write-cstr! b name 0)
+      (let ((p (c-getenv b)))
+        (c-free b)
+        (if (= p 0) "" (read-cstr p 0 4096 nil)))))
+
+  ;; Resolves runtime symbol name via dlsym(RTLD_DEFAULT, "w103_" + name).
+  (def- resolve-sym! ((rtld int) (nm str)) -> int !ffi
+    (let* ((full (cat "w103_" nm))
+           (b (c-malloc (fx+ (len full) 1))))
+      (write-cstr! b full 0)
+      (let ((p (c-dlsym rtld b)))
+        (c-free b)
+        (if (= p 0) (error (cat "c8b_rt_table: dlsym missing " full)) p))))
+
+  ;; Parses "key|val[|width]" lines into a map from key to integer value.
+  (def- parse-lines ((ls (list str)) (acc (map str i64))) -> (map str i64)
+    (if (null ls) acc
+      (let* ((ln (s/trim (car ls)))
+             (ps (if (equal ln "") nil (s/split-char ln 124))))
+        (if (or (null ps) (fx< (length ps) 2))
+          (parse-lines (cdr ls) acc)
+          (let ((v (s/parse-int-strict (nth 1 ps))))
+            (if (null v) (error (cat "c8b_rt_table: bad integer in " ln))
+              (parse-lines (cdr ls) (put acc (nth 0 ps) v))))))))
+
+  ;; Looks up required key k in map m.
+  (def- need ((m (map str i64)) (k str)) -> i64
+    (let ((v (map-get-or m k nil)))
+      (if (null v) (error (cat "c8b_rt_table: missing layout entry " k)) v)))
+
+  ;; Converts one c8b_rt_names.aln entry into its DWARF query key.
+  (def- query-key ((e str)) -> str
+    (cond
+      ((equal e "sizeof(RtState)") "sizeof RtState")
+      ((equal e "sizeof(RtTtsState)") "sizeof RtTtsState")
+      ((equal e "sizeof(RtWhisperState)") "sizeof RtWhisperState")
+      ((equal e "sizeof(RtOmniState)") "sizeof RtOmniState")
+      ((equal e "sizeof(RtOtState)") "sizeof RtOtState")
+      ((equal e "sizeof(rt_st_dtypes[0])") "sizeof rt_st_dtypes[0]")
+      ((equal e "sizeof(((RtState *)0)->cu.c1d_fn)") "fieldsize RtState.cu.c1d_fn")
+      ((equal e "sizeof(((RtTtsState *)0)->fn)") "fieldsize RtTtsState.fn")
+      ((equal e "sizeof(((RtWhisperState *)0)->fn)") "fieldsize RtWhisperState.fn")
+      ((equal e "sizeof(((RtOmniState *)0)->fn)") "fieldsize RtOmniState.fn")
+      ((equal e "sizeof(((RtOtState *)0)->fn)") "fieldsize RtOtState.fn")
+      (t e)))
+
+  ;; Resolves one c8b_rt_names.aln entry to its 64-bit runtime value or address.
+  (def- eval-entry ((e str) (m (map str i64)) (rtld int)) -> int !ffi
+    (cond
+      ((s/starts-with e "&") (resolve-sym! rtld (sub e 1 (len e))))
+      ((equal e "MAP_PRIVATE | MAP_ANON")
+       (fxor (need m "MAP_PRIVATE") (need m "MAP_ANON")))
+      (t (need m (query-key e)))))
+
+  ;; Populates table arr[i] for every entry in es.
+  (def- fill-table! ((arr int) (es (list str)) (m (map str i64)) (rtld int) (i i64)) -> i64 !ffi
+    (if (null es) i
+      (progn
+        (ffi-write-u64 arr (fx* i 8) (eval-entry (car es) m rtld))
+        (fill-table! arr (cdr es) m rtld (fx+ i 1)))))
+
+  ;; Initializes the lookup table from C8B_RT_LAYOUT (call once at start of main).
+  (def rt-table-init! () -> i64 (!io !fs-ro !ffi)
+    (let* ((path (get-env "C8B_RT_LAYOUT"))
+           (darwin (equal (get-env "C8B_RT_DARWIN") "1"))
+           (_ok (if (equal path "") (error "c8b_rt_table: C8B_RT_LAYOUT not set") t))
+           (m (parse-lines (s/split-lines (read-file path)) (map)))
+           (es (rt-names))
+           (arr (c-calloc (length es) 8))
+           (rtld (if darwin 18446744073709551614 0)))
+      (fill-table! arr es m rtld 0)
+      (word-set 3 arr)
+      0))
+
+  ;; Frees the lookup table allocated by rt-table-init!.
+  (def rt-table-free! () -> i64 !ffi
+    (let ((p (word 3)))
+      (if (= p 0) 0 (progn (c-free p) (word-set 3 0) 0))))
+
+  ;; Returns entry i (same signature as legacy c8b_rt_at).
+  (def rt-at ((i i64)) -> i64 !ffi
+    (ffi-read-i64-fx (word 3) (fx* i 8))))

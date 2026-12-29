@@ -8,8 +8,10 @@
                                                  sto! stoi! stob!))
 (import str :as s)
 (import w26_pure_drivers.c8b_rt_names :only (rt))
+(import w103_pure_drivers.c8b_rt_table :as rt-tbl)
 
-(extern-c rt-at "c8b_rt_at" ((i i32)) -> i64)
+(def- rt-at ((i i64)) -> i64 !ffi (rt-tbl/rt-at i))
+
 (extern-c word "drv_word" ((i i64)) -> i64)
 (extern-c word-set "drv_word_set" ((i i64) (v i64)) -> i64)
 (extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
@@ -360,7 +362,8 @@
     (list ts ws os os2)))
 
 ;; Runs CPU checks before installing the fake driver and loading the mock modules.
-(def main () -> i64 (!io !ffi)
+(def main () -> i64 (!io !fs-ro !ffi)
+  (rt-tbl/rt-table-init!)
   (let ((c (make-ctx (zalloc (rt "sizeof(RtState)")) (zalloc 64) (zalloc 512) (zalloc 256))) (lr (zalloc (launch-bytes)))
         (hr (zalloc (copy-bytes))))
     (word-set 0 lr)
@@ -372,5 +375,6 @@
       (test-tts! c)
       (test-whisper-omni-talker! c)
       (release-all! (append mods (list lr hr (ctx-ec c) (ctx-eb c) (ctx-pl c) (ctx-st c)))))
+    (rt-tbl/rt-table-free!)
     (print "C8B_CALLER_OK")
     0))
