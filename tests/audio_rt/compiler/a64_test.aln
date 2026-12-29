@@ -21,6 +21,7 @@
 (import audio_rt.a64_audit :as au)
 (import audio_rt.a64_dec :as dec)
 (import audio_rt.manifest :as man)
+(import audio_rt.a64_enc :as enc)
 (import audio_rt_test_helpers :only (first-fail u32-at))
 (import audio_rt_lower_helpers :only (must-lower))
 (import compiler.check_helpers :only (bool-cases check-cases fields= must-ok))
@@ -394,9 +395,99 @@
           (505806880 (dec/AIFpToGpr 0 0 1))))
     0 (error "mutation pin: AArch64 decoder boundaries")))
 
+;; Read an unsigned 16-bit LE integer from `bs` at `off`.
+(def- u16-at ((bs str) (off i64)) -> i64
+  (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+;; True when every relocation in `rels` is one of the two AArch64 page pair types.
+(def- rels-page-p ((rels (list oe/ObjReloc))) -> bool
+  (cond ((null rels) t)
+        ((or (fx= (oe/objreloc-rtype (car rels)) (oe/R-AARCH64-ADR-PREL-PG-HI21))
+             (fx= (oe/objreloc-rtype (car rels)) (oe/R-AARCH64-ADD-ABS-LO12-NC)))
+         (rels-page-p (cdr rels)))
+        (t nil)))
+
+;; Pin encoder constants, forbidden scanner, and header bytes the base suite never checked.
+(def- t-a64-enc-pins () -> bool
+  (and (fields= ((enc/CC-EQ) 0) ((enc/CC-NE) 1) ((enc/CC-CS) 2) ((enc/CC-CC) 3) ((enc/CC-MI) 4)
+               ((enc/CC-PL) 5) ((enc/CC-VS) 6) ((enc/CC-VC) 7) ((enc/CC-HI) 8) ((enc/CC-LS) 9)
+               ((enc/CC-GE) 10) ((enc/CC-LT) 11) ((enc/CC-GT) 12) ((enc/CC-LE) 13) ((enc/CC-AL) 14)
+               ((enc/REG-FP) 29) ((enc/REG-LR) 30) ((enc/REG-ZR) 31) ((enc/REG-SP) 32)
+               ((oe/SEC-TEXT) 1) ((oe/SEC-RODATA) 2)
+               ((oe/R-AARCH64-ADR-PREL-PG-HI21) 275) ((oe/R-AARCH64-ADD-ABS-LO12-NC) 277)
+               ((om/PLAT-MACOS) 1) ((om/PLAT-IOS) 2) ((om/PLAT-IOSSIM) 7)
+               ((om/MINOS-MACOS-14) (om/encode-minos 14 0 0)) ((om/MINOS-IOS-17) (om/encode-minos 17 0 0)))
+       (null (enc/a64-insn-forbidden-err 3573751839))
+       (not (null (enc/a64-insn-forbidden-err 3556769793)))
+       (not (null (enc/a64-insn-forbidden-err 0)))
+       (not (null (enc/a64-insn-forbidden-err 505432064)))
+       (null (enc/a64-text-forbidden-err (strbuf-to-str (enc/emit-insns! (strbuf-new 4) (list 3573751839)))))))
+
+;; Header bytes every emitted ELF64 and Mach-O object must carry (machine, type, sizes, magic).
+(def- t-a64-obj-headers ((p sc/Program)) -> bool
+  (must-ok (ea/emit-a64-elf p)
+    (lambda ((eb str)) -> bool
+      (and (fx>= (len eb) 64)
+           (fields= ((u16-at eb 16) 1) ((u16-at eb 18) 183) ((u32-at eb 20) 1)
+                    ((u16-at eb 52) 64) ((u16-at eb 58) 64) ((u16-at eb 60) 8) ((u16-at eb 62) 7))
+           (must-ok (ea/emit-a64-macho p (om/PLAT-MACOS))
+             (lambda ((mb str)) -> bool
+               (and (fx>= (len mb) 392)
+                    (fields= ((u32-at mb 0) 4277009103) ((u32-at mb 4) 16777228)
+                             ((u32-at mb 8) 0) ((u32-at mb 12) 1) ((u32-at mb 16) 4)
+                             ((u32-at mb 20) 360) ((u32-at mb 24) 8192) ((u32-at mb 28) 0)
+                             ((u32-at mb 32) 25) ((u32-at mb 36) 232)))))))))
+
+;; Every certified kernel must audit clean on ELF and all three Mach-O platforms, with page-pair relocs.
+(def- t-a64-audit-all () -> bool
+  (t-a64-audit-all-loop (list (must-lower (kw1/w1-gain-mix-graph t)) (kw1/w1-biquad8 t) (kw1/w2-svf16 t)
+                              (must-lower (kw1/w1-delay-graph t)) (kw2/w3-synth64 t) (kw2/w6-comp-lim t))))
+
+;; Loop over `ps` requiring clean ELF and Mach-O audits plus page-pair relocations.
+(def- t-a64-audit-all-loop ((ps (list sc/Program))) -> bool
+  (cond ((null ps) t)
+        ((not (and (elf-audit-ok (car ps))
+                   (must-ok (ea/emit-a64-macho (car ps) (om/PLAT-MACOS))
+                     (lambda ((mb str)) -> bool (null (au/audit-a64-macho (car ps) (om/PLAT-MACOS) mb))))
+                   (must-ok (ea/emit-a64-macho (car ps) (om/PLAT-IOS))
+                     (lambda ((mb str)) -> bool (null (au/audit-a64-macho (car ps) (om/PLAT-IOS) mb))))
+                   (must-ok (ea/emit-a64-macho (car ps) (om/PLAT-IOSSIM))
+                     (lambda ((mb str)) -> bool (null (au/audit-a64-macho (car ps) (om/PLAT-IOSSIM) mb))))
+                   (must-ok (ea/emit-a64-parts (car ps))
+                     (lambda ((pt ea/A64Parts)) -> bool (rels-page-p (ea/a64parts-rels pt))))))
+         nil)
+        (t (t-a64-audit-all-loop (cdr ps)))))
+
+;; Symbol, span, alignment, and anchor validation must fail closed on hostile inputs.
+(def- t-a64-validation-negatives ((p sc/Program)) -> bool
+  (must-ok (ea/emit-a64-parts p)
+    (lambda ((pt ea/A64Parts)) -> bool
+      (let ((tx (ea/a64parts-text pt)) (ro (ea/a64parts-rodata pt)) (al (ea/a64parts-rodata-align pt))
+            (syms (ea/a64parts-syms pt)) (rels (ea/a64parts-rels pt)))
+        (and (res/err-p (oe/emit-elf64-reloc tx ro 8 syms rels))
+             (res/err-p (oe/emit-elf64-reloc tx ro 15 syms rels))
+             (res/err-p (oe/emit-elf64-reloc tx ro 8192 syms rels))
+             (res/err-p (oe/emit-elf64-reloc tx ro 0 syms rels))
+             (res/ok-p (oe/emit-elf64-reloc tx ro al syms rels))
+             (not (null (oe/check-object-symbol-names nil (list (oe/make-objsym "" 1 0 4 t)) (map))))
+             (not (null (oe/check-object-symbol-names nil (list (oe/make-objsym "$x" 1 0 4 nil)) (map))))
+             (not (null (oe/check-object-symbol-names nil (list (oe/make-objsym "$d" 2 0 4 nil)) (map))))
+             (not (null (oe/check-object-symbol-names nil (list (oe/make-objsym "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 1 0 4 t)) (map))))
+             (not (null (oe/check-object-symbol-names nil (list (oe/make-objsym "adsp bad" 1 0 4 t)) (map))))
+             (not (null (oe/check-object-symbol-names nil
+                        (list (oe/make-objsym "adsp_dup" 1 0 4 t) (oe/make-objsym "adsp_dup" 1 4 4 t)) (map))))
+             (not (null (oe/check-object-symbol-spans nil
+                        (list (oe/make-objsym "adsp_a" 1 0 16 t) (oe/make-objsym "adsp_b" 1 4 16 t))
+                        (len tx) (len ro))))
+             (res/err-p (om/emit-macho64-reloc-minos (om/PLAT-MACOS) (om/MINOS-MACOS-11) tx ro 16
+                        (list (oe/make-objsym "late_sym" 1 8 (fx- (len tx) 8) t)) nil))
+             (fx= (om/default-minos 0) -1) (fx= (om/default-minos 3) -1) (fx= (om/default-minos 6) -1))))))
+
 ;; Main entry point.
 (def main () -> i64
   (progn
     (test-decoder-boundaries)
     (first-fail (list (t-emit-certified) (t-reject-unfused) (t-regalloc-regressions)
-                    (t-a64-soundness) (t-minos-config) (t-r1-review-regressions)) 1)))
+                    (t-a64-soundness) (t-minos-config) (t-r1-review-regressions)
+                    (t-a64-enc-pins) (t-a64-obj-headers (kw1/w1-biquad8 t)) (t-a64-audit-all)
+                    (t-a64-validation-negatives (kw1/w1-biquad8 t))) 1)))
