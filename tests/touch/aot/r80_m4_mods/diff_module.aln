@@ -258,6 +258,16 @@
             (fe/MECall "nest" 11 (list x) nil nil)
             (fe/MECall "wide" 13 (list x (fe/MEBool t)) nil nil)
             (funcall pr "cons" (list (fe/MECall "skew" 14 (list x (funcall i 9) (funcall i 8)) nil nil) x))
+            ;; Permuted self-tail arguments, and equality of values that are single words.
+            (fe/MECall "spin" 16 (list (funcall b "bit-and" x (funcall i 7)) x (fe/MEBool t) inc (funcall i 4) (fe/MENil) (funcall i 6) x) nil nil)
+            (funcall pick (funcall b "=" lt9 gt0)) (funcall pick (fe/MENot (funcall b "=" inc x))) (funcall pick (funcall b "=" (fe/MEVar "x") lt9))
+            (funcall b "=" lt9 gt0) (funcall b "=" (funcall pr "car" (list (funcall pr "cons" (list x x)))) (fe/MENil)) (fe/MENot (fe/MENot x))
+            ;; The first literals past one MOVZ, and a type tag of 65536.
+            (funcall pr "cons" (list (funcall i 8191) (funcall i 8192))) (fe/MEMkStruct 0 0 (list x))
+            ;; A match on a variable whose value is no longer in x0.
+            (fe/MELet (list (fe/make-mirbind "m" (fe/MEMkStruct 2 0 (list x))))
+              (fe/MEProgn (list (m5-pair) (fe/MEMatch (fe/MEVar "m") (list (fe/make-mirmatcharm "c" 2 1 nil (funcall i 5))
+                                                                           (fe/make-mirmatcharm "c" 2 0 (list "u") (fe/MEVar "u")))))))
             ;; Array-form constructors, and vnodes on and off the fast path (kinds 6 and 9 need arguments).
             (fe/MEMkStruct 5 1 (list x inc x (funcall i 4) x (funcall i 6) x)) (fe/MEMkStruct 5 2 (list (funcall i 1) (fe/MENil) (funcall i 3)))
             ;; VNODE_OP in the native fixture is the first of them, five ops from the end.
@@ -302,7 +312,13 @@
             ;; a1 is never read, but the self-tail call still stores its home register.
             (helper-fn "skew" 14 3
               (fe/MEIf (fe/MEBinOp "<=" (funcall v "a0") (fe/MEInt 0)) (fe/MEPrim "vec" (list (funcall v "a2")))
-                (fe/MECall "skew" 14 (list (fe/MEInt 0) (fe/MEInt 77) (funcall v "a0")) t t))))))
+                (fe/MECall "skew" 14 (list (fe/MEInt 0) (fe/MEInt 77) (funcall v "a0")) t t)))
+            ;; A cycle of three homes, a swap of a home with a stack slot, a literal, and a copy out of the cycle.
+            (helper-fn "spin" 16 8
+              (fe/MEIf (fe/MEBinOp "<=" (funcall v "a0") (fe/MEInt 0))
+                (fe/MEPrim "vec" (list (funcall v "a1") (funcall v "a2") (funcall v "a3") (funcall v "a4") (funcall v "a5") (funcall v "a6") (funcall v "a7")))
+                (fe/MECall "spin" 16 (list (fe/MEBinOp "-" (funcall v "a0") (fe/MEInt 1)) (funcall v "a2") (funcall v "a3") (funcall v "a1")
+                                           (funcall v "a6") (fe/MEInt 0) (funcall v "a4") (funcall v "a2")) t t))))))
 
   ;; A row renderer with calls, a large callee frame, an allocation and a division that can trap.
   (def- compact-render () -> fe/MirFn
