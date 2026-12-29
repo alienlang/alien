@@ -1,0 +1,129 @@
+;;; tests/audio_rt/wasm_test_mods/wt_module_exec.aln -- whole-module interpreter execution checks for status codes, parameters, delays, loops, state, and branches.
+
+(module wasm_test_mods.wt_module_exec
+  (export module-status-ok module-steps-ok)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.wasm_layout :as wl)
+  (import audio_rt.emit_wasm :as ew)
+  (import wasm :as wm)
+  (import compiler.check_helpers :only (bool-cases must-ok))
+  (import wasm_test_mods.wt_kit :only (req))
+
+  ;; A one-node program: a frame step with this body, state and scratch regions regs, delay lines delays, and one f32
+  ;; parameter in [-1, 9] with default 2.
+  (def- node-prog ((regs (list ir/Region)) (delays (list sc/DelaySpec)) (body (list ir/Stmt))) -> sc/Program
+    (let ((k (ir/make-kernel "adsp_node" 64 1 1 (list 48000) 4 4 4 nil 8192
+                             (cons (ir/make-region "pr" (ir/EF32) 1 16 (ir/KParam) "") regs)
+                             (list (ir/make-step "n0" (ir/SKFrame) 1 1 body)))))
+      (sc/program-build k 0 (list (sc/make-paramspec 0 "p0" "pr" 0 -1.0 9.0 2.0 t 0.0)) nil nil delays
+                        (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+
+  ;; Append f32 values to a buffer.
+  (def- push-f32s! ((sb !strbuf) (xs (list f64))) -> !strbuf
+    (if (null xs) sb (push-f32s! (strbuf-push-f32! sb (car xs)) (cdr xs))))
+
+  ;; The little-endian bytes of f32 values.
+  (def- f32-bytes ((xs (list f64))) -> str (strbuf-to-str (push-f32s! (strbuf-new 64) xs)))
+
+  ;; An export name and its arguments.
+  (type Call (pair str (list wm/WasmVal)))
+
+  ;; Call exports in order on one instance and join their results with spaces.
+  (def- calls ((inst wm/WasmInstance) (cs (list Call)) (acc str)) -> (pair str wm/WasmInstance)
+    (if (null cs) (cons acc inst)
+      (bind ((out str) (i2 wm/WasmInstance)) (wm/wasm-invoke-state inst (car (car cs)) (cdr (car cs)))
+        (calls i2 (cdr cs) (if (equal acc "") out (cat acc " " out))))))
+
+  ;; Run the emitted module of p: make the first call of cs, write xs to the input channel, make the other calls, and
+  ;; check the call results against codes and the first output samples against ys.
+  (def- module-runs ((p sc/Program) (cs (list Call)) (xs (list f64)) (codes str) (ys (list f64))) -> bool
+    (let ((w (wl/wasm-layout-of p)) (want (f32-bytes ys)))
+      (must-ok (ew/emit-wasm p nil)
+        (lambda ((bs str)) -> bool
+          (must-ok (wm/wasm-decode bs)
+            (lambda ((m wm/WasmModule)) -> bool
+              (must-ok (wm/wasm-instantiate m (map))
+                (lambda ((i0 wm/WasmInstance)) -> bool
+                  (let ((first (calls i0 (list (car cs)) "")))
+                    (must-ok (wm/wasm-memory-write (cdr first) (wl/wasm-io-in-addr p w 0) (f32-bytes xs))
+                      (lambda ((i1 wm/WasmInstance)) -> bool
+                        (let ((rest (calls i1 (cdr cs) (car first))))
+                          (and (req (equal (car rest) codes) (cat "call results; got " (car rest)))
+                               (must-ok (wm/wasm-memory-read (cdr rest) (wl/wasm-io-out-addr p w 0) (len want))
+                                 (lambda ((got str)) -> bool (equal got want))))))))))))))))
+
+  ;; One call of init, process, or param_set.
+  (def- c-init ((rate i64)) -> Call (cons "init" (list (wm/wasm-i32 rate))))
+  (def- c-process ((n i64)) -> Call (cons "process" (list (wm/wasm-i32 n))))
+  (def- c-param ((id i64) (v f64)) -> Call (cons "param_set" (list (wm/wasm-i32 id) (wm/wasm-f64 v))))
+
+  ;; Whole modules, called in order: status 0 is success, -1 a slab that init has not prepared, and -2 a bad argument.
+  ;; Parameters clamp to [-1, 9], and NaN gives the default 2.
+  (def module-status-ok () -> bool
+    (let* ((f (ir/TF32)) (nan (f64- (f64/ 1.0 0.0) (f64/ 1.0 0.0)))
+           (gain (node-prog nil nil (list (ir/SOut 0 (ir/XFBin (ir/FMul) f (ir/XIn 0) (ir/XLoad f "pr" (ir/IConst 0)))))))
+           (go (lambda ((v f64) (g f64)) -> bool
+                 (module-runs gain (list (c-init 48000) (c-param 0 v) (c-process 2)) (list 1.0 -3.0) "i32:0 i32:0 i32:0"
+                              (list g (f64* -3.0 g))))))
+      (bool-cases req
+        ((funcall go 5.0 5.0) "a parameter inside its range")
+        ((funcall go -1.0 -1.0) "a parameter at its lower bound") ((funcall go -1.5 -1.0) "a parameter below its range")
+        ((funcall go 9.0 9.0) "a parameter at its upper bound") ((funcall go 9.5 9.0) "a parameter above its range")
+        ((funcall go nan 2.0) "a NaN parameter")
+        ((module-runs gain (list (c-init 48000) (c-param 1 5.0) (c-param -1 5.0) (c-process 2)) (list 1.0 -3.0)
+                      "i32:0 i32:-2 i32:-2 i32:0" (list 2.0 -6.0))
+         "parameter ids next to the only one")
+        ((module-runs gain (list (c-init 48000) (c-process 65) (c-process -1) (c-process 0) (c-process 64)) (list 1.0 -3.0)
+                      "i32:0 i32:-2 i32:-2 i32:0 i32:0" (list 2.0 -6.0 0.0))
+         "frame counts around 0 and 64")
+        ((module-runs gain (list (c-init 44100) (c-param 0 5.0) (c-process 2)) (list 1.0 -3.0) "i32:-2 i32:-1 i32:-1" (list 0.0 0.0))
+         "a rate outside the kernel's list"))))
+
+  ;; Step bodies: a delay line of 4 samples read before and after its write, loops, an early exit, and a branch. Before
+  ;; the write of a frame the newest sample is 1 frame old and the oldest 4; after it they are 0 and 3 frames old.
+  (def module-steps-ok () -> bool
+    (let* ((f (ir/TF32)) (i (ir/TI32)) (x (ir/XIn 0)) (acc (ir/XVar "acc")) (iv (ir/IVar "i"))
+           (p (ir/XLoad f "pr" (ir/IConst 0))) (amount (ir/XCvt (ir/CvtFI32) f i p))
+           (add (lambda ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) f a b)))
+           (w (ir/SDelayWrite "dl" x)) (rd (lambda ((d ir/Expr)) -> ir/Stmt (ir/SOut 0 (ir/XDelayRead "dl" d))))
+           (line (lambda ((body (list ir/Stmt)) (d f64) (ys (list f64))) -> bool
+                   (module-runs (node-prog (list (ir/make-region "dl" (ir/EF32) 4 16 (ir/KState) "n0")) (list (sc/make-delayspec "dl" "n0")) body)
+                                (list (c-init 48000) (c-param 0 d) (c-process 6)) (list 1.0 2.0 3.0 4.0 5.0 6.0) "i32:0 i32:0 i32:0" ys)))
+           (early (list (funcall rd amount) w)) (late (list w (funcall rd amount)))
+           (body-runs (lambda ((regs (list ir/Region)) (body (list ir/Stmt)) (v f64) (xs (list f64)) (ys (list f64))) -> bool
+                        (module-runs (node-prog regs nil body) (list (c-init 48000) (c-param 0 v) (c-process (len xs))) xs "i32:0 i32:0 i32:0" ys)))
+           ;; sc[k] = k * x for k in 0 .. 3, then acc = 10 * acc + sc[3 - k], so x = 1 gives 3210. 10.0 is 41200000 in hex.
+           (digits (list (ir/SFor "i" 4 (list (ir/SStore f "sc" iv (ir/XFBin (ir/FMul) f x (ir/XCvt (ir/CvtS) i f (ir/XIdx iv))))))
+                         (ir/SLet "acc" f (ir/XF32 0))
+                         (ir/SFor "i" 4 (list (ir/SSet "acc" (funcall add (ir/XFBin (ir/FMul) f acc (ir/XF32 1092616192))
+                                                                      (ir/XLoad f "sc" (ir/IAdd (ir/IConst 3) (ir/IMulc -1 iv)))))))
+                         (ir/SOut 0 acc)))
+           ;; The loop leaves when its counter equals the parameter, or after 8 trips.
+           (count (list (ir/SLet "acc" f (ir/XF32 0))
+                        (ir/SLoopExit "i" 8 (ir/XICmp (ir/IEqI) i (ir/XIdx iv) amount) (list (ir/SSet "acc" (funcall add acc x))))
+                        (ir/SOut 0 acc)))
+           (sum (list (ir/SLet "acc" f (ir/XGuard f (funcall add (ir/XLoad f "st" (ir/IConst 0)) x) (ir/XF32 0)))
+                      (ir/SStore f "st" (ir/IConst 0) acc) (ir/SOut 0 acc)))
+           (sign (list (ir/SIf (ir/XFCmp (ir/FLt) f x (ir/XF32 0)) (list (ir/SOut 0 (ir/XF32 3212836864))) (list (ir/SOut 0 (ir/XF32 1065353216)))))))
+      (bool-cases req
+        ((funcall line early 1.0 (list 0.0 1.0 2.0 3.0 4.0 5.0)) "a delay of 1 before the write")
+        ((funcall line early 0.0 (list 0.0 1.0 2.0 3.0 4.0 5.0)) "a delay of 0 before the write clamps to 1")
+        ((funcall line early 4.0 (list 0.0 0.0 0.0 0.0 1.0 2.0)) "a delay of 4 before the write")
+        ((funcall line early 5.0 (list 0.0 0.0 0.0 0.0 1.0 2.0)) "a delay of 5 before the write clamps to 4")
+        ((funcall line late 0.0 (list 1.0 2.0 3.0 4.0 5.0 6.0)) "a delay of 0 after the write")
+        ((funcall line late -1.0 (list 1.0 2.0 3.0 4.0 5.0 6.0)) "a delay of -1 after the write clamps to 0")
+        ((funcall line late 3.0 (list 0.0 0.0 0.0 1.0 2.0 3.0)) "a delay of 3 after the write")
+        ((funcall line late 4.0 (list 0.0 0.0 0.0 1.0 2.0 3.0)) "a delay of 4 after the write clamps to 3")
+        ((funcall line (list w (funcall rd (ir/XInt i 1))) 0.0 (list 0.0 1.0 2.0 3.0 4.0 5.0)) "a constant delay of 1")
+        ((funcall line (list w (funcall rd (ir/XInt i 3))) 0.0 (list 0.0 0.0 0.0 1.0 2.0 3.0)) "a constant delay of 3")
+        ((funcall line (list w (funcall rd (ir/XInt i 4))) 0.0 (list 0.0 0.0 0.0 1.0 2.0 3.0)) "a constant delay of 4 clamps to 3")
+        ((funcall body-runs (list (ir/make-region "sc" (ir/EF32) 4 16 (ir/KScratch) "n0")) digits 0.0 (list 1.0 2.0) (list 3210.0 6420.0))
+         "a scratch sweep read backward")
+        ((funcall body-runs nil count 3.0 (list 1.0 2.0) (list 3.0 6.0)) "an early exit after 3 trips")
+        ((funcall body-runs nil count 0.0 (list 1.0 2.0) (list 0.0 0.0)) "an early exit before the first trip")
+        ((funcall body-runs nil count 9.0 (list 1.0 2.0) (list 8.0 16.0)) "a loop that ends at its trip limit")
+        ((funcall body-runs (list (ir/make-region "st" (ir/EF32) 1 16 (ir/KState) "n0")) sum 0.0 (list 1.0 2.0 3.0 4.0) (list 1.0 3.0 6.0 10.0))
+         "a running sum in state")
+        ((funcall body-runs nil sign 0.0 (list -2.0 0.0 2.0) (list -1.0 1.0 1.0)) "a branch on the sign"))))
+)

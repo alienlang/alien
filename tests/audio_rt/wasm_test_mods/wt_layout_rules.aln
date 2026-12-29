@@ -1,0 +1,124 @@
+;;; tests/audio_rt/wasm_test_mods/wt_layout_rules.aln -- segment, placement, ceiling, and hostile layout rejection checks for tests/audio_rt/compiler/wasm_test.aln.
+
+(module wasm_test_mods.wt_layout_rules
+  (export segment-rules-ok placement-rules-ok t-wasm-layout-ceiling hostile-layouts-ok)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.wasm_enc :as we)
+  (import audio_rt.wasm_layout :as wl)
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt_test_helpers :only (has any-has))
+  (import audio_rt_lower_helpers :only (must-lower))
+  (import compiler.check_helpers :only (bool-cases))
+  (import wasm_test_mods.wt_kit :only (req push-copies! fixture-prog))
+  (import wasm_test_mods.wt_layout_map :only (rich-prog))
+
+  ;; Build a rehashed program with hostile `const-align`, `slab-align`, or `slab-bytes` and check violations.
+  (def- hostile-layout-rejected ((ca i64) (sa i64) (sbytes-add i64) (needle str)) -> bool
+    (let* ((p0 (fixture-prog "adsp_ca" (list (ir/make-region "c0" (ir/EF32) 4 16 (ir/KConst) ""))
+                 (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XLoad (ir/TF32) "c0" (ir/IConst 0))) nil
+                 (list (sc/make-constinit "c0" (list (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0) (ev/VF 4.0))))))
+           (l0 (sc/program-layout p0))
+           (bad-l (lay/layout-rehash
+                    (lay/make-layout (lay/layout-placed l0) (fx+ (lay/layout-slab-bytes l0) sbytes-add) sa
+                                     (lay/layout-const-bytes l0) ca 0)))
+           (p-bad (sc/make-program (sc/program-kernel p0) bad-l (sc/program-latency p0) (sc/program-params p0)
+                                   (sc/program-tables p0) (sc/program-banks p0) (sc/program-delays p0)
+                                   (sc/program-step-wires p0) (sc/program-out-wires p0) (sc/program-resets p0)
+                                   (sc/program-consts p0) (sc/program-custom-events p0)
+                                   (sc/program-io-in p0) (sc/program-io-out p0) (sc/program-ring p0)
+                                   (sc/program-event-stage p0) (sc/program-stats p0) (sc/program-sched p0)
+                                   (sc/program-block-bufs p0)))
+           (wvs (wl/wasm-layout-violations p-bad (wl/wasm-layout-of p-bad))))
+      ;; The car stays guarded by the non-empty check, and emission must reject the same program.
+      (and (not (null wvs)) (has (car wvs) needle) (res/err-p (ew/emit-wasm p-bad nil)))))
+
+  ;; Layout ceiling and guard: total at the ceiling, page count over, and guard below must all fail.
+  (def t-wasm-layout-ceiling ((w wl/WasmMemLayout) (cb i64) (cby i64) (aux i64) (sby i64) (tot i64) (pgs i64)) -> bool
+    ;; Byte ceiling is isolated with pages at max (2048 covers 2^27), so only `tot < MAX-ADDR` fails.
+    (and (any-has (wl/wasm-layout-violations (must-lower (kw1/w1-gain-mix-graph nil)) (wml-with w cb cby aux sby (wl/WASM-MAX-ADDR) (wl/WASM-MAX-PAGES))) "2^27")
+         (any-has (wl/wasm-layout-violations (must-lower (kw1/w1-gain-mix-graph nil)) (wml-with w cb cby aux sby tot (fx+ (wl/WASM-MAX-PAGES) 1))) "page limit")
+         (any-has (wl/wasm-layout-violations (must-lower (kw1/w1-gain-mix-graph nil)) (wml-with w 8 cby aux sby tot pgs)) "const_base")))
+
+  ;; Copy a layout while replacing only its const, aux, slab-size, total, and page fields.
+  (def- wml-with ((w wl/WasmMemLayout) (cbase i64) (cbytes i64) (aux i64) (sbytes i64) (tot i64) (pgs i64))
+      -> wl/WasmMemLayout
+    (wl/make-wasmmemlayout cbase cbytes aux (wl/wasmmemlayout-param-meta-off w) (wl/wasmmemlayout-bank-meta-off w)
+                           (wl/wasmmemlayout-slab-base w) sbytes (wl/wasmmemlayout-mailbox-off w)
+                           (wl/wasmmemlayout-mailbox-bytes w) (wl/wasmmemlayout-table-stages w)
+                           (wl/wasmmemlayout-bank-stages w) (wl/wasmmemlayout-bank-l2p w) tot pgs))
+
+  ;; Data segments must hold bytes, stay between the 16-byte guard and the slab, and share no byte with any other.
+  (def segment-rules-ok ((p sc/Program)) -> bool
+    (let* ((w (wl/wasm-layout-of p)) (sb (wl/wasmmemlayout-slab-base w))
+           (seg (lambda ((o i64) (n i64)) -> we/WasmData (we/make-wasmdata o (strbuf-to-str (push-copies! (strbuf-new 16) "z" n)))))
+           (ok (lambda ((ds (list we/WasmData))) -> bool (null (wl/wasm-layout-errors p w ds))))
+           (bad (lambda ((ds (list we/WasmData))) -> bool
+                  (equal (wl/wasm-layout-errors p w ds)
+                         (list "wasm32 active data segments overlap or extend outside [16, slab_base)")))))
+      (bool-cases req
+        ((funcall ok (list (funcall seg 16 1))) "a segment at the end of the guard")
+        ((funcall bad (list (funcall seg 15 1))) "a segment in the guard")
+        ((funcall ok (list (funcall seg (fx- sb 1) 1))) "a segment that ends at the slab")
+        ((funcall bad (list (funcall seg (fx- sb 1) 2))) "a segment that enters the slab")
+        ((funcall bad (list (funcall seg 16 0))) "an empty segment")
+        ((funcall ok (list (funcall seg 16 4) (funcall seg 20 4) (funcall seg 24 4))) "adjacent segments")
+        ((funcall ok (list (funcall seg 24 4) (funcall seg 20 4) (funcall seg 16 4))) "adjacent segments in reverse")
+        ((funcall bad (list (funcall seg 16 5) (funcall seg 20 4))) "one shared byte")
+        ((funcall bad (list (funcall seg 20 4) (funcall seg 16 5))) "one shared byte in reverse")
+        ((funcall bad (list (funcall seg 16 5) (funcall seg 40 4) (funcall seg 20 4))) "first and third segments overlap")
+        ((funcall bad (list (funcall seg 40 4) (funcall seg 16 5) (funcall seg 20 4))) "second and third segments overlap"))))
+
+  ;; Copy layout w with another slab base, mailbox offset, total size, and page count.
+  (def- wml-place ((w wl/WasmMemLayout) (sb i64) (mb i64) (tot i64) (pgs i64)) -> wl/WasmMemLayout
+    (wl/make-wasmmemlayout (wl/wasmmemlayout-const-base w) (wl/wasmmemlayout-const-bytes w) (wl/wasmmemlayout-aux-end w)
+                           (wl/wasmmemlayout-param-meta-off w) (wl/wasmmemlayout-bank-meta-off w) sb
+                           (wl/wasmmemlayout-slab-bytes w) mb (wl/wasmmemlayout-mailbox-bytes w) (wl/wasmmemlayout-table-stages w)
+                           (wl/wasmmemlayout-bank-stages w) (wl/wasmmemlayout-bank-l2p w) tot pgs))
+
+  ;; The size, mailbox, and slab placement rules on both sides of their limits, with exact messages.
+  (def placement-rules-ok () -> bool
+    (let* ((p (rich-prog)) (w (wl/wasm-layout-of p)) (s (wl/wasmmemlayout-slab-bytes w)) (mb (fx+ 256 s))
+           (says (lambda ((sb i64) (m i64) (tot i64) (pgs i64) (want (list str))) -> bool
+                   (equal (wl/wasm-layout-violations p (wml-place w sb m tot pgs)) want)))
+           (slab (list "wasm32 slab_base misaligned or overlaps constant/metadata area"))
+           (box (list "wasm32 mailbox or total_bytes layout inconsistent"))
+           (cap (list "wasm32 memory layout exceeds 2^27 byte address ceiling or page limit"))
+           (seg (list "wasm32 active data segments overlap or extend outside [16, slab_base)")))
+      (bool-cases req
+        ((funcall says 256 mb 65536 1 nil) "one full page")
+        ((funcall says 256 mb 65537 1 cap) "one byte more than one page")
+        ((funcall says 256 mb 65537 2 nil) "one byte on a second page")
+        ((funcall says 256 mb 65536 0 cap) "no pages")
+        ((funcall says 256 mb 134217727 2048 nil) "the last address below 2^27")
+        ((funcall says 256 mb 134217728 2048 cap) "2^27 bytes")
+        ((funcall says 256 mb (fx+ mb 96) 1 nil) "a total that ends with the mailbox")
+        ((funcall says 256 mb (fx+ mb 95) 1 box) "a total one byte short of the mailbox")
+        ((funcall says 256 (fx+ mb 16) (fx+ mb 256) 1 nil) "a mailbox 16 bytes later")
+        ((funcall says 256 (fx+ mb 8) (fx+ mb 256) 1 box) "a mailbox that is not 16-byte aligned")
+        ((funcall says 256 (fx- mb 16) (fx+ mb 256) 1 box) "a mailbox inside the slab")
+        ((funcall says 384 (fx+ mb 128) (fx+ mb 512) 1 nil) "a slab 128 bytes later")
+        ((funcall says 320 (fx+ mb 128) (fx+ mb 512) 1 slab) "a slab that is not 128-byte aligned")
+        ;; The bank records end at 224, so a slab at 128 overlaps both them and the data segments.
+        ((funcall says 128 mb (fx+ mb 256) 1 (append slab seg)) "a slab that starts inside the metadata"))))
+
+  ;; 6. Hostile layouts keep distinct const, aux, slab, and total-size failures.
+  (def hostile-layouts-ok ((gm-u sc/Program) (w wl/WasmMemLayout) (cb i64) (cby i64) (aux i64) (sby i64) (tot i64) (pgs i64)) -> bool
+    (let* ((wml-trunc (wml-with w cb cby aux sby -1 1))
+           (wml-neg-const (wml-with w cb -4 aux sby tot pgs))
+           (wml-bad-cbase (wml-with w 17 16 aux sby tot pgs))
+           (wml-bad-aux (wml-with w cb 64 cb sby tot pgs))
+           (wml-neg-slab (wml-with w cb cby aux -16 tot pgs)))
+      (and
+        (bool-cases hostile-layout-rejected
+          (4294967296 128 0 "const_align") (16 8192 0 "slab_align") (16 128 134217728 "2^27"))
+        (bool-cases (lambda ((x wl/WasmMemLayout) (needle str)) -> bool
+                      (any-has (wl/wasm-layout-violations gm-u x) needle))
+          (wml-trunc "mailbox or total_bytes") (wml-neg-const "const_base/const_bytes/aux_end")
+          (wml-bad-cbase "const_base/const_bytes/aux_end") (wml-bad-aux "const_base/const_bytes/aux_end")
+          (wml-neg-slab "slab_bytes")))))
+)

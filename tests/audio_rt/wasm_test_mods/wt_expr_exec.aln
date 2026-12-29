@@ -1,0 +1,165 @@
+;;; tests/audio_rt/wasm_test_mods/wt_expr_exec.aln -- interpreter execution checks for integer, comparison, float, conversion, and index expressions.
+
+(module wasm_test_mods.wt_expr_exec
+  (export integer-exec-ok compare-exec-ok float-exec-ok convert-exec-ok index-exec-ok)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.wasm_enc :as we)
+  (import audio_rt.wasm_layout :as wl)
+  (import audio_rt.emit_wasm_expr :as ex)
+  (import wasm :as wm)
+  (import compiler.check_helpers :only (bool-cases))
+  (import wasm_test_mods.wt_kit :only (code-str fixture-prog))
+
+  ;; Emit one expression of type rty over parameters "a" and "b" of type pty as a function, run it in the interpreter of
+  ;; module wasm, and return its result as text. The region "tab" of the fixture holds the f32 values 0 .. 7.
+  (def- run-expr ((pty ir/Ty) (rty ir/Ty) (e ir/Expr) (a wm/WasmVal) (b wm/WasmVal)) -> str
+    (let* ((p (fixture-prog "adsp_run" (list (ir/make-region "tab" (ir/EF32) 8 16 (ir/KConst) "")) (ir/XIn 0) nil
+                            (list (sc/make-constinit "tab" (list (ev/VF 0.0) (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0)
+                                                                 (ev/VF 4.0) (ev/VF 5.0) (ev/VF 6.0) (ev/VF 7.0))))))
+           (w (wl/wasm-layout-of p)) (vt (ex/ir-ty-to-wt pty))
+           (pl (ex/pool-bind (ex/pool-bind (ex/pool-new 2) "a" 0) "b" 1))
+           (body (code-str (ex/emit-expr! (ex/emit-pool-const-init! (strbuf-new 256) pl) p w pl e)))
+           (bs (we/encode-module (list (we/make-wasmtype (list vt vt) (list (ex/ir-ty-to-wt rty))))
+                                 (list (we/make-wasmfunc 0 (ex/pool-finish-locals pl) body)) (wl/wasmmemlayout-pages w) nil
+                                 (list (we/make-wasmexport "f" 0 0)) (wl/wasm-const-datas p w))))
+      (match (wm/wasm-decode bs)
+        ((res/Err m) m)
+        ((res/Ok m) (match (wm/wasm-instantiate m (map))
+                      ((res/Err e2) e2)
+                      ((res/Ok inst) (bind ((out str) (_i wm/WasmInstance)) (wm/wasm-invoke-state inst "f" (list a b)) out)))))))
+
+  ;; Run an i32 expression over i32 parameters.
+  (def- i32-run ((e ir/Expr) (a i64) (b i64)) -> str (run-expr (ir/TI32) (ir/TI32) e (wm/wasm-i32 a) (wm/wasm-i32 b)))
+
+  ;; Run an f32 expression over f32 parameters given and returned as IEEE 754 bits.
+  (def- f32-run ((e ir/Expr) (a i64) (b i64) (want str)) -> bool
+    (equal (run-expr (ir/TF32) (ir/TF32) e (wm/wasm-f32-bits a) (wm/wasm-f32-bits b)) (cat "f32:0x" want)))
+
+  ;; True when i32 operation op gives v on a and b.
+  (def- bin-is ((op ir/IBin) (a i64) (b i64) (v i64)) -> bool
+    (equal (i32-run (ir/XIBin op (ir/TI32) (ir/XVar "a") (ir/XVar "b")) a b) (cat "i32:" (str v))))
+
+  ;; Total division, saturation, and high products at their limits, computed from the exact integer results.
+  (def integer-exec-ok () -> bool
+    (let ((lo -2147483648) (hi 2147483647))
+      (and (bool-cases bin-is
+             ;; Quotients truncate toward zero; x / 0 and x % 0 are 0, and lo / -1 wraps to lo.
+             ((ir/IDivS) 7 -2 -3) ((ir/IDivS) -7 2 -3) ((ir/IDivS) 5 0 0) ((ir/IDivS) lo -1 lo) ((ir/IDivS) lo 1 lo)
+             ((ir/IDivS) hi -1 -2147483647) ((ir/IDivS) lo 2 -1073741824)
+             ((ir/IRemS) 7 -2 1) ((ir/IRemS) -7 2 -1) ((ir/IRemS) 5 0 0) ((ir/IRemS) lo -1 0) ((ir/IRemS) lo 3 -2)
+             ((ir/IAddSatS) 2147483646 1 hi) ((ir/IAddSatS) hi 1 hi) ((ir/IAddSatS) -2147483647 -1 lo) ((ir/IAddSatS) lo -1 lo)
+             ((ir/IAddSatS) hi lo -1)
+             ((ir/ISubSatS) -2147483647 1 lo) ((ir/ISubSatS) lo 1 lo) ((ir/ISubSatS) -1 lo hi) ((ir/ISubSatS) 0 lo hi) ((ir/ISubSatS) 5 7 -2)
+             ;; Signed: 2^62 / 2^32 = 2^30. Unsigned: (2^32 - 1)^2 / 2^32 = 2^32 - 2, which is -2 as i32.
+             ((ir/IMulhiS) lo lo 1073741824) ((ir/IMulhiS) -1 1 -1) ((ir/IMulhiS) -1 -1 0)
+             ((ir/IMulhiU) -1 1 0) ((ir/IMulhiU) -1 -1 -2)
+             ((ir/IShrS) -8 1 -4) ((ir/IShrU) -8 1 2147483644) ((ir/IShl) 3 30 -1073741824)
+             ((ir/IAnd) 12 10 8) ((ir/IOr) 12 10 14) ((ir/IXor) 12 10 6) ((ir/ISubW) lo 1 hi) ((ir/IMulW) 65536 65536 0))
+           (bool-cases (lambda ((op ir/IBin) (a i64) (b i64) (want str)) -> bool
+                         (equal (run-expr (ir/TI32) (ir/TI64) (ir/XIBin op (ir/TI32) (ir/XVar "a") (ir/XVar "b")) (wm/wasm-i32 a) (wm/wasm-i32 b)) want))
+             ;; (2^32 - 1)^2 = 2^64 - 2^33 + 1, which is 1 - 2^33 as i64.
+             ((ir/IMul64S) -1 -1 "i64:1") ((ir/IMul64U) -1 -1 "i64:-8589934591") ((ir/IMul64S) lo lo "i64:4611686018427387904")))))
+
+  ;; True when i32 comparison op holds on a and b exactly when want is 1.
+  (def- cmp-is ((op ir/ICmp) (a i64) (b i64) (want i64)) -> bool
+    (equal (run-expr (ir/TI32) (ir/TMask) (ir/XICmp op (ir/TI32) (ir/XVar "a") (ir/XVar "b")) (wm/wasm-i32 a) (wm/wasm-i32 b)) (cat "i32:" (str want))))
+
+  ;; Comparisons on both sides of equality and of the sign bit, and unary operations at their limits.
+  (def compare-exec-ok () -> bool
+    (let ((un (lambda ((op ir/IUn) (a i64)) -> str (i32-run (ir/XIUn op (ir/TI32) (ir/XVar "a")) a 0)))
+          (un64 (lambda ((op ir/IUn) (a i64)) -> str
+                  (run-expr (ir/TI64) (ir/TI64) (ir/XIUn op (ir/TI64) (ir/XVar "a")) (wm/wasm-i64 a) (wm/wasm-i64 0)))))
+      (and (bool-cases cmp-is
+             ((ir/ILtS) 3 4 1) ((ir/ILtS) 3 3 0) ((ir/ILtS) 4 3 0) ((ir/ILtS) -1 0 1) ((ir/ILtS) 0 -1 0)
+             ((ir/ILtU) 3 4 1) ((ir/ILtU) 3 3 0) ((ir/ILtU) 4 3 0) ((ir/ILtU) -1 0 0) ((ir/ILtU) 0 -1 1)
+             ((ir/ILeS) 3 4 1) ((ir/ILeS) 3 3 1) ((ir/ILeS) 4 3 0) ((ir/ILeS) -1 0 1) ((ir/ILeS) 0 -1 0)
+             ((ir/ILeU) 3 4 1) ((ir/ILeU) 3 3 1) ((ir/ILeU) 4 3 0) ((ir/ILeU) -1 0 0) ((ir/ILeU) 0 -1 1)
+             ((ir/IEqI) 3 4 0) ((ir/IEqI) 3 3 1) ((ir/IEqI) 4 3 0))
+           (bool-cases (lambda ((got str) (want str)) -> bool (equal got want))
+             ((funcall un (ir/ISat16) 32767) "i32:32767") ((funcall un (ir/ISat16) 32768) "i32:32767")
+             ((funcall un (ir/ISat16) -32768) "i32:-32768") ((funcall un (ir/ISat16) -32769) "i32:-32768")
+             ((funcall un (ir/IClz) 0) "i32:32") ((funcall un (ir/IClz) 1) "i32:31") ((funcall un (ir/IClz) -1) "i32:0")
+             ((funcall un (ir/INot) 5) "i32:-6")
+             ((funcall un64 (ir/IClz) 0) "i64:64") ((funcall un64 (ir/IClz) 1) "i64:63") ((funcall un64 (ir/INot) 5) "i64:-6")))))
+
+  ;; True when float operation op of f32 a and b gives the bits want, both when b is a variable and when it is computed.
+  (def- pick-is ((op ir/FBin) (a i64) (b i64) (want str)) -> bool
+    (let ((va (ir/XVar "a")) (vb (ir/XVar "b")) (neg (lambda ((e ir/Expr)) -> ir/Expr (ir/XFUn (ir/FNeg) (ir/TF32) e))))
+      (and (f32-run (ir/XFBin op (ir/TF32) va vb) a b want)
+           (f32-run (ir/XFBin op (ir/TF32) va (funcall neg (funcall neg vb))) a b want))))
+
+  ;; Float selection rules on IEEE 754 bits. pmin(a, b) is b < a ? b : a and pmax(a, b) is a < b ? b : a, so a NaN in
+  ;; either place and a tie of zeros both give a. 1.0 is 3f800000, 2.0 is 40000000, and 7fc00000 is the quiet NaN.
+  (def float-exec-ok () -> bool
+    (let* ((f (ir/TF32)) (va (ir/XVar "a")) (vb (ir/XVar "b")) (nan 2143289344) (one 1065353216) (two 1073741824) (nz 2147483648)
+           (canon (ir/XFUn (ir/FCanon) f va)) (flush (ir/XFUn (ir/FFlush) f va)) (guard (ir/XGuard f va vb))
+           (safe (ir/XFUn (ir/FFlush) f (ir/XGuard f va (ir/XF32 0))))
+           (denan (ir/XSelect f (ir/XFCmp (ir/FEq) f va va) va (ir/XF32 one)))
+           (floor1 (ir/XFBin (ir/FPmax) f denan (ir/XF32 one))) (ceil1 (ir/XFBin (ir/FPmin) f denan (ir/XF32 one))))
+      (and (bool-cases pick-is
+             ((ir/FPmin) one two "3f800000") ((ir/FPmin) two one "3f800000") ((ir/FPmin) one nan "3f800000") ((ir/FPmin) nan one "7fc00000")
+             ((ir/FPmin) 0 nz "00000000") ((ir/FPmin) nz 0 "80000000")
+             ((ir/FPmax) one two "40000000") ((ir/FPmax) two one "40000000") ((ir/FPmax) one nan "3f800000") ((ir/FPmax) nan one "7fc00000")
+             ((ir/FPmax) 0 nz "00000000") ((ir/FPmax) nz 0 "80000000"))
+           (bool-cases f32-run
+             ;; canon replaces every NaN and nothing else: ff800001 is a NaN and ff800000 is minus infinity.
+             (canon 4286578689 0 "7fc00000") (canon 4286578688 0 "ff800000") (canon nz 0 "80000000")
+             ;; flush clears magnitudes below 2^-100, whose bits are (127 - 100) * 2^23 = 0d800000.
+             (flush 226492416 0 "0d800000") (flush 226492415 0 "00000000") (flush 2373976064 0 "8d800000") (flush 2373976063 0 "00000000")
+             ;; guard keeps magnitudes up to the largest finite value 7f7fffff and otherwise gives the reset value.
+             (guard 2139095039 two "7f7fffff") (guard 2139095040 two "40000000") (guard 4286578687 two "ff7fffff")
+             (guard 4286578688 two "40000000") (guard nan two "40000000")
+             ;; flush of a zero-reset guard keeps exactly the magnitudes from 2^-100 to 7f7fffff.
+             (safe 226492416 0 "0d800000") (safe 226492415 0 "00000000") (safe 2139095039 0 "7f7fffff") (safe 2139095040 0 "00000000")
+             (safe 4286578687 0 "ff7fffff") (safe 4286578688 0 "00000000") (safe nan 0 "00000000") (safe nz 0 "00000000")
+             (denan nan 0 "3f800000") (denan two 0 "40000000")
+             ;; Clamping a NaN-free value at 1.0 from below and from above; 0.5 is 3f000000.
+             (floor1 nan 0 "3f800000") (floor1 1056964608 0 "3f800000") (floor1 two 0 "40000000")
+             (ceil1 nan 0 "3f800000") (ceil1 1056964608 0 "3f000000") (ceil1 two 0 "3f800000")
+             ;; 2 * 3 = 6 with the constant on either side; 3.0 is 40400000 and 6.0 is 40c00000.
+             ((ir/XFBin (ir/FMul) f (ir/XF32 two) va) 1077936128 0 "40c00000") ((ir/XFBin (ir/FMul) f va (ir/XF32 two)) 1077936128 0 "40c00000")
+             ((ir/XFBin (ir/FSub) f va vb) two one "3f800000") ((ir/XFBin (ir/FDiv) f va vb) one two "3f000000")))))
+
+
+  ;; Integer-to-float conversions of -1: signed gives -1.0, and unsigned gives 2^32 - 1 or 2^64 - 1, which rounds to the
+  ;; power of two except for 2^32 - 1 in f64 (0x41efffffffe00000). Float-to-i32 truncates and saturates, and NaN gives 0.
+  (def convert-exec-ok () -> bool
+    (let* ((i (ir/TI32)) (l (ir/TI64)) (f (ir/TF32)) (d (ir/TF64)) (m1 (wm/wasm-i32 -1)) (w1 (wm/wasm-i64 -1)) (va (ir/XVar "a"))
+           (from-int (lambda ((op ir/Cvt) (from ir/Ty) (to ir/Ty) (v wm/WasmVal)) -> str (run-expr from to (ir/XCvt op from to va) v v)))
+           (to-i32 (lambda ((bits i64)) -> str (run-expr f i (ir/XCvt (ir/CvtFI32) f i va) (wm/wasm-f32-bits bits) (wm/wasm-f32-bits 0)))))
+      (bool-cases (lambda ((got str) (want str)) -> bool (equal got want))
+        ((funcall from-int (ir/CvtS) i f m1) "f32:0xbf800000") ((funcall from-int (ir/CvtU) i f m1) "f32:0x4f800000")
+        ((funcall from-int (ir/CvtS) l f w1) "f32:0xbf800000") ((funcall from-int (ir/CvtU) l f w1) "f32:0x5f800000")
+        ((funcall from-int (ir/CvtS) i d m1) "f64:0xbff0000000000000") ((funcall from-int (ir/CvtU) i d m1) "f64:0x41efffffffe00000")
+        ((funcall from-int (ir/CvtS) l d w1) "f64:0xbff0000000000000") ((funcall from-int (ir/CvtU) l d w1) "f64:0x43f0000000000000")
+        ;; 1.75 is 3fe00000, 2^31 is 4f000000, and -2^31 is cf000000.
+        ((funcall to-i32 1071644672) "i32:1") ((funcall to-i32 3219128320) "i32:-1") ((funcall to-i32 2143289344) "i32:0")
+        ((funcall to-i32 1325400064) "i32:2147483647") ((funcall to-i32 3472883712) "i32:-2147483648")
+        ;; A float-to-integer bit cast gives the canonical NaN.
+        ((run-expr f i (ir/XCvt (ir/BitsFI) f i (ir/XFUn (ir/FCanon) f va)) (wm/wasm-f32-bits 4286578689) (wm/wasm-f32-bits 0))
+         "i32:2143289344"))))
+
+  ;; Index expressions compute c * a, a - b, mask, and clamp exactly, and a table load reads the element they name.
+  (def index-exec-ok () -> bool
+    (let* ((va (ir/IVar "a")) (vb (ir/IVar "b"))
+           (ix (lambda ((e ir/IExpr) (a i64) (b i64) (want i64)) -> bool (equal (i32-run (ir/XIdx e) a b) (cat "i32:" (str want)))))
+           (times (lambda ((c i64)) -> bool (funcall ix (ir/IMulc c va) 5 0 (fx* c 5))))
+           (elem (lambda ((e ir/IExpr) (a i64) (want str)) -> bool
+                   (equal (run-expr (ir/TI32) (ir/TF32) (ir/XLoad (ir/TF32) "tab" e) (wm/wasm-i32 a) (wm/wasm-i32 0)) (cat "f32:0x" want)))))
+      (and (bool-cases (lambda ((c i64)) -> bool (funcall times c))
+             (0) (1) (2) (3) (4) (8) (16) (32) (64) (128) (256) (512) (1024) (2048) (-1) (-4))
+           (funcall ix (ir/IAdd va (ir/IMulc -1 vb)) 5 3 2) (funcall ix (ir/IAdd (ir/IMulc -1 vb) va) 5 3 2)
+           (funcall ix (ir/IAdd va vb) 5 3 8) (funcall ix (ir/IAdd va (ir/IConst 0)) 5 3 5) (funcall ix (ir/IAdd (ir/IConst 1) va) 5 3 6)
+           (funcall ix (ir/IMask 3 va) -1 0 7) (funcall ix (ir/IMask 3 va) 8 0 0) (funcall ix (ir/IMask 0 va) -1 0 0)
+           (funcall ix (ir/IMask 30 va) -1 0 1073741823)
+           (funcall ix (ir/IClamp -4 9 va) -5 0 -4) (funcall ix (ir/IClamp -4 9 va) -4 0 -4)
+           (funcall ix (ir/IClamp -4 9 va) 9 0 9) (funcall ix (ir/IClamp -4 9 va) 10 0 9)
+           ;; Elements 0, 3, 5, 6, and 7 of the table hold 0.0, 3.0, 5.0, 6.0, and 7.0.
+           (funcall elem (ir/IConst 0) 0 "00000000") (funcall elem (ir/IConst 7) 0 "40e00000") (funcall elem va 3 "40400000")
+           (funcall elem (ir/IAdd va (ir/IConst 6)) -1 "40a00000") (funcall elem (ir/IMulc 2 va) 3 "40c00000")
+           (funcall elem (ir/IAdd (ir/IMulc 4 (ir/IMask 1 va)) (ir/IConst 3)) 1 "40e00000")
+           (funcall elem (ir/IAdd (ir/IConst 6) (ir/IMulc -1 va)) 1 "40a00000"))))
+)

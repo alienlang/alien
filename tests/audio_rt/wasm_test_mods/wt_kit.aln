@@ -1,0 +1,40 @@
+;;; tests/audio_rt/wasm_test_mods/wt_kit.aln -- shared byte, assertion, and fixture helpers for tests/audio_rt/compiler/wasm_test.aln.
+
+(module wasm_test_mods.wt_kit
+  (export bytes-are code-str req err-of push-copies! fixture-prog)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+
+  ;; Check exact byte sequence equality between string `s` and expected byte list `bs`.
+  (def- bytes-eq ((s str) (bs (list i64)) (i i64)) -> bool
+    (cond
+      ((null bs) (fx= i (len s)))
+      ((fx>= i (len s)) nil)
+      ((not (fx= (byte s i) (car bs))) nil)
+      (t (bytes-eq s (cdr bs) (fx+ i 1)))))
+
+  ;; True when `s` holds exactly the listed bytes.
+  (def bytes-are ((s str) (bs (list i64))) -> bool (bytes-eq s bs 0))
+
+  ;; Freeze a buffer of encoded instructions.
+  (def code-str ((sb !strbuf)) -> str (strbuf-to-str sb))
+
+  ;; True when every row holds; a failing row raises its name.
+  (def req ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "[FAIL] wasm_test: " msg))))
+
+  ;; The error of a result, or "" when it is Ok.
+  (def (err-of a) ((r (res/Result a str))) -> str (match r ((res/Ok _) "") ((res/Err m) m)))
+
+  ;; Append n copies of string s to a buffer.
+  (def push-copies! ((sb !strbuf) (s str) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-copies! (strbuf-push-str! sb s) s (fx- n 1))))
+
+  ;; Build an unfused one-input fixture; callers supply the parts that actually differ.
+  (def fixture-prog ((nm str) (regs (list ir/Region)) (e ir/Expr) (params (list sc/ParamSpec))
+                      (consts (list sc/ConstInit))) -> sc/Program
+    (let ((k (ir/make-kernel nm 64 1 1 (list 48000) 4 4 4 nil 4096 regs
+                             (list (ir/make-step "n0" (ir/SKFrame) 1 1 (list (ir/SOut 0 e)))))))
+      (sc/program-build k 0 params nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil consts nil)))
+)
