@@ -726,7 +726,7 @@
 
   ;; OP-PERSISTED body: [up-to-lsn]. Also drains any held out-of-order pending-flush-lsn <= lsn (section 6.4).
   (def- handle-persisted ((st CoreState) (body pr/Mv)) -> StepOut
-    (loc/handle-persisted-with st body finish-publish t))
+    (loc/handle-persisted-with st body finish-publish))
 
   ;; OP-FLUSHED body: [flushed-lsn]. Holds early flush reports arriving before OP-PERSISTED (section 6.4).
   (def- handle-flushed ((st CoreState) (body pr/Mv)) -> StepOut

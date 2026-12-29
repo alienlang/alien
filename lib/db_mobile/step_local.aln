@@ -1102,8 +1102,8 @@
 
   ;; Shared polymorphic OP-PERSISTED handler delegating publication completion to fin-fn.
   (def (handle-persisted-with r m) ((st (ss/CoreState r m)) (body pr/Mv)
-                                    (fin-fn (fn ((ss/CoreState r m) en/Engine i64) (ss/StepOut (ss/CoreState r m))))
-                                    (core? bool))
+                                    (fin-fn (fn ((ss/CoreState r m) en/Engine i64)
+                                                (ss/StepOut (ss/CoreState r m)))))
       -> (ss/StepOut (ss/CoreState r m))
     (let ((eng (ready-eng st)))
       (if (null eng)
@@ -1113,7 +1113,8 @@
             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
             (with-engine eng1 st (en/eng-on-append-ok eng lsn)
               (let ((pfl (ss/corestate-pending-flush-lsn st)))
-                (if (and (fx> pfl 0) (if core? (fx>= lsn pfl) (fx<= pfl (en/engine-published-lsn eng1))))
+                ;; The append frontier can reach the held flush before the write is published.
+                (if (and (fx> pfl 0) (fx>= lsn pfl))
                   (with-engine eng2 st (en/eng-on-flush-ok eng1 pfl)
                     (funcall fin-fn st eng2 0))
                   (funcall fin-fn st eng1 pfl)))))))))
@@ -1160,7 +1161,7 @@
 
   ;; Local OP-PERSISTED handler.
   (def- handle-local-persisted ((st LocalState) (body pr/Mv)) -> LocalStepOut
-    (handle-persisted-with st body finish-local-publish nil))
+    (handle-persisted-with st body finish-local-publish))
 
   ;; Local OP-FLUSHED handler.
   (def- handle-local-flushed ((st LocalState) (body pr/Mv)) -> LocalStepOut
