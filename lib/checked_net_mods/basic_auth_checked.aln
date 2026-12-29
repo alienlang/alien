@@ -1,0 +1,1219 @@
+;;; Pure, zero-import, zero-GC RFC 7617 HTTP Basic Authentication wire validator,
+;;; streaming Base64 + strict RFC 3629 UTF-8 `userid:password` splitter/decoder,
+;;; canonical `"Basic <base64>"` emitter, and `WWW-Authenticate: Basic` challenge
+;;; validator (`--caps none --strict-types --fail-on-opt-fallback`, fixnum-only
+;;; bounded arithmetic except unboxed `u64+`/`u64<` in metadata accessors,
+;;; strictly direct self-tail-recursive loops, Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Security Note (Timing Side Channels):
+;;;   Validation, Base64 decoding, UTF-8 scanning, encoding, and challenge
+;;;   parsing in this module use data-dependent branches and early exits for wire
+;;;   framing and DoS rejection; they are NOT constant-time with respect to secret
+;;;   credential bytes or lengths. Callers verifying decoded passwords or secret
+;;;   tokens MUST compare decoded credential bytes using a dedicated constant-time
+;;;   equality primitive (never short-circuiting byte/string equality) and avoid
+;;;   leaking detailed error codes or offsets to untrusted remote peers.
+;;;
+;;; Policy Flags (`0..63`, unknown bits fail closed with `-1`):
+;;;   0  = FLAG-NONE               (case-insensitive "Basic", 1+ SP, canonical Base64
+;;;                                 zero pad bits, non-empty user, non-empty pass,
+;;;                                 no CTLs 0x00..0x1F or 0x7F in user or pass)
+;;;   1  = FLAG-STRICT-SCHEME-CASE (require exact ASCII "Basic" casing)
+;;;   2  = FLAG-STRICT-SINGLE-SP   (require exactly one ASCII SP 0x20 after "Basic")
+;;;   4  = FLAG-ALLOW-NONCANON-B64 (permit non-zero trailing bits in `=`/`==` padding)
+;;;   8  = FLAG-ALLOW-EMPTY-USER   (permit empty user-id before first `:`; default rejects)
+;;;   16 = FLAG-ALLOW-EMPTY-PASS   (permit empty password after first `:`; default rejects)
+;;;   32 = FLAG-ALLOW-CTL-PASS     (permit ASCII CTLs 0x00..0x1F, 0x7F in password;
+;;;                                 CTLs in user-id are always rejected per RFC 7617)
+;;;
+;;; Exact Error Codes (`-1..-14`, phase-ordered precedence, absolute offsets):
+;;;   Authorization phase order: args (-1) -> max-len (-2) -> scheme (-3) -> space (-4)
+;;;     -> Base64 framing/chars/len (-5/-6) and final-quantum canonical pad (-7)
+;;;     -> streaming decoded bytes left-to-right (-8/-10/-11; -9 and -12 at `end`).
+;;;     In `basic-auth-decode-check`, `dlen < 0`/`wp < 0`/`wp > dlen` returns `-1` first,
+;;;     then prefix/max-len (`-1..-4`), then `b64-len <= 0` (`-5`), then the early room
+;;;     estimate (`-1` when `b64-len >= 4` and `est-dec > dlen - wp`) before Base64 scanning.
+;;;   Challenge phase order (this module's fail-closed single-challenge profile):
+;;;     args (-1) -> max-len (-2) -> scheme (-3) -> space (-4) -> `#auth-param` list
+;;;     (empty params, leading/trailing commas, empty comma elements, and trailing
+;;;     OWS rejected with -13; duplicate realm/charset rejected immediately at the
+;;;     duplicate key offset with -13 before scanning its value; a `charset` quoted
+;;;     value is scanned to its closing quote before comparing it to `"UTF-8"`).
+;;;   0   = ERR-OK               (valid wire input; `meta[0] = 0`, `meta[1] = -1`)
+;;;  -1   = ERR-ARGS             (bad slice bounds, unknown flags, `max-len < 0`,
+;;;                               short `meta < 12`, invalid `wp`/`dlen`, undersized
+;;;                               `dst`, or 61-bit wire-size overflow; `meta[1] = -1`)
+;;;  -2   = ERR-MAX-LEN          (`(fx- end start) > max-len`, checked in O(1) before
+;;;                               scanning; `meta[1] = start + max-len`)
+;;;  -3   = ERR-SCHEME           (empty input, wrong "Basic" byte/casing, or extra
+;;;                               token char immediately after "Basic")
+;;;  -4   = ERR-SPACE            (missing ASCII SP 0x20 after "Basic", or second SP
+;;;                               under FLAG-STRICT-SINGLE-SP)
+;;;  -5   = ERR-B64-LEN          (empty Base64 payload or length not a multiple of 4;
+;;;                               `meta[1] = end`)
+;;;  -6   = ERR-B64-CHAR         (illegal Base64 byte, misplaced `=`, or trailing byte
+;;;                               after `=`/`==` padding)
+;;;  -7   = ERR-B64-PAD          (non-zero trailing bits in `==` at `end - 3` or `=`
+;;;                               at `end - 2` without FLAG-ALLOW-NONCANON-B64)
+;;;  -8   = ERR-UTF8             (ill-formed RFC 3629 UTF-8: overlong, surrogate
+;;;                               U+D800..U+DFFF, > U+10FFFF, bad continuation, or
+;;;                               truncated multi-byte sequence)
+;;;  -9   = ERR-COLON            (missing `:` in decoded `user:pass` at `end`, or
+;;;                               forbidden `:` inside `user-id` on encode)
+;;;  -10  = ERR-CTL              (forbidden ASCII CTL 0x00..0x1F or 0x7F; HTAB 0x09
+;;;                               is allowed outside/inside quoted challenges)
+;;;  -11  = ERR-EMPTY-USER       (empty `user-id` without FLAG-ALLOW-EMPTY-USER;
+;;;                               `meta[1] = b64-off`)
+;;;  -12  = ERR-EMPTY-PASS       (empty `password` without FLAG-ALLOW-EMPTY-PASS;
+;;;                               `meta[1] = end`)
+;;;  -13  = ERR-CHALLENGE-SYNTAX (malformed `WWW-Authenticate: Basic` challenge syntax,
+;;;                               unquoted param value, bad/unterminated quoted-string,
+;;;                               empty param, leading/trailing comma, trailing OWS,
+;;;                               missing `realm`, or duplicate `realm`/`charset`)
+;;;  -14  = ERR-CHALLENGE-PARAM  (unknown challenge parameter or `charset` quoted value
+;;;                               not equal to unescaped ASCII `"UTF-8"` case-insensitively)
+;;;
+;;; Challenge Profile & Intentional Departures from RFC 7617 / RFC 9110 Section 11.6.2:
+;;;   - RFC 9110 tells recipients to ignore unknown `auth-param` parameters and empty
+;;;     comma-separated list elements; this codec intentionally fails closed with `-14`
+;;;     for unknown `auth-param` names and `-13` for empty elements, leading/trailing
+;;;     commas, or trailing OWS.
+;;;   - RFC 9110 allows unquoted `token` values and `quoted-pair` escapes in general
+;;;     `auth-param` values; this codec enforces quoted-string values for both `realm`
+;;;     and `charset` (unquoted `charset=UTF-8` fails `-13`) and requires `charset` to
+;;;     be unescaped ASCII `"UTF-8"` case-insensitively (escaped `"UTF\-8"` fails `-14`).
+;;;   - Multi-challenge `WWW-Authenticate` header fields (for example
+;;;     `Basic realm="a", Digest ...`) are NOT supported and fail closed (single
+;;;     `Basic` challenge only).
+;;;   - Scheme `"Basic"` is matched case-insensitively (exact under flag 1), followed by
+;;;     `1*SP` (ASCII 0x20 only; HTAB disallowed; single SP under flag 2).
+;;;   - Parameter names are RFC 9110 `tchar` tokens matched case-insensitively (`realm`,
+;;;     `charset`). Unknown `auth-param` extensions fail closed with `-14` at the param
+;;;     name start (missing/malformed value starts fail with `-13`/`-10`/`-8` at value).
+;;;   - Both `realm` (required, exactly one, `""` allowed) and `charset` (optional, at
+;;;     most one) require `quoted-string` values.
+;;;   - A `charset` quoted-string is scanned to its closing quote (reporting syntax,
+;;;     CTL, or UTF-8 errors inside it first) before comparing the raw body against
+;;;     unescaped ASCII `"UTF-8"` case-insensitively (variants like `"UTF\-8"`,
+;;;     `"UTF8"`, `"UTF_8"`, `"UTF-9"` fail `-14` at the opening quote offset).
+;;;   - Duplicate `realm` or `charset` (case-insensitive) fails immediately with `-13` at
+;;;     the duplicate key offset before scanning its value.
+;;;   - Quoted-string bodies accept HTAB (0x09), SP (0x20), printable ASCII 0x21..0x7E
+;;;     (except raw `"` and `\`), and strict RFC 3629 UTF-8 (non-UTF-8 obs-text fails
+;;;     `-8`). Backslash `quoted-pair` allows HTAB, SP, VCHAR, or valid UTF-8 and sets
+;;;     `SEEN-REALM-ESCAPED` (512). CTLs (0x00..0x08, 0x0A..0x1F, 0x7F) fail `-10`
+;;;     both raw and escaped. Flags 4/8/16/32 do not apply to challenges.
+;;;
+;;; Integer Domain & Unboxed `u64<` Accessor Exception:
+;;;   - All integer arguments (`start`, `end`, `flags`, `max-len`, `dlen`, `wp`,
+;;;     `ustart`, `uend`, `pstart`, `pend`, `rc`) are 61-bit signed Alien fixnums
+;;;     (`[-2^60 .. 2^60 - 1]`).
+;;;   - Metadata vector slots (`!i64-vec` / `&i64-vec`) may hold arbitrary full 64-bit
+;;;     words (e.g., caller-corrupted `INT64_MAX`, `INT64_MIN`, `2^60`, `-2^60 - 1`).
+;;;   - Exception to fixnum-only arithmetic: `basic-auth-meta-rc` and `meta-slot-ref`
+;;;     use unboxed `u64+` / `u64<` directly on `(i64-vec-ref meta slot)` so checking
+;;;     arbitrary 64-bit words never boxes a heap bignum and allocates `0 B` at `-O1`,
+;;;     `-O2`, and `-Os`.
+;;;
+;;; Writer Check Contract (`-check` vs `-into`):
+;;;   - The `-into` writers (`basic-auth-decode-into`, `basic-auth-encode-into`,
+;;;     `basic-auth-encode-into-flags`) return only `dst` with no error return code
+;;;     and leave `dst` untouched on refusal. Callers MUST call the matching `*-check`
+;;;     function (`basic-auth-decode-check`, `basic-auth-encode-check`, or
+;;;     `basic-auth-encode-check-flags`) with the exact same `wp` and `dlen`
+;;;     (`<= (u8-vec-len dst)`) and verify `rc >= 0` BEFORE calling `*-into`
+;;;     (otherwise stale bytes such as a previous user's credential remain in `dst`).
+;;;   - `-check` functions check caller-supplied `dlen` only (`0 <= wp <= dlen` and
+;;;     `needed <= dlen - wp`); they take no destination buffer and do not inspect
+;;;     `(u8-vec-len dst)`. `-into` functions pass actual `(u8-vec-len dst)` to `-check`.
+;;;   - `basic-auth-decode-check` early room-check edge cases and error precedence:
+;;;     (1) `skip-sp-loop` scans all leading ASCII SP (`0x20`) bytes after `"Basic "`
+;;;     before the payload offset is known (so 1 MiB of SP scans linearly before
+;;;     returning `-5` or checking room; `max-len` is checked in O(1) first);
+;;;     (2) `est-dec = (b64-len >> 2) * 3 - pad-est` uses `pad-est = 2` for unaligned
+;;;     lengths (`b64-len % 4 != 0`) or `==` suffix, `1` for single `=`, else `0`;
+;;;     for unaligned payloads whose lower bound fits `room` (e.g. `Basic YWJjZ` with
+;;;     `dlen = 2, wp = 0`), the Base64 scanner runs before returning `-5`/`-6`;
+;;;     (3) error precedence is `-1` for bad `dlen`/`wp`, `-1..-4` for prefix/`max-len`,
+;;;     `-5` for empty payload, `-1` when `b64-len >= 4` and `est-dec > room` (e.g.
+;;;     `Basic !!!!` with `room = 0` gives `-1`, not `-6`), else `-5`/`-6` (`b64-len < 4`)
+;;;     or `-5`/`-6`/`-7` for lower-bound-fitting bad Base64 (`Basic Yb==`, `dlen = 1` -> `-7`).
+;;;   - `basic-auth-validate-into` and `basic-challenge-validate-into` write status
+;;;     into `meta[0]` when `(i64-vec-len meta) >= 12`; on shorter `meta` they return
+;;;     `meta` untouched with no separate error return code.
+;;;
+;;; Reusable 12-Slot `!i64-vec` Metadata Layout (`0..11` reset on every valid-meta call;
+;;; tail slots `>= 12` untouched; short `meta < 12` untouched):
+;;;   [0]  rc          (`0` on ok, `-14..-1` on error)
+;;;   [1]  err-off     (`-1` on ok or `-1` args error; absolute wire offset on `-2..-14`)
+;;;   [2]  b64-off     (Authorization: Base64 start offset; Challenge: `realm` content start)
+;;;   [3]  b64-len     (Authorization: Base64 byte length; Challenge: `realm` raw byte length)
+;;;   [4]  decoded-len (Authorization: `user:pass` decoded length; Challenge: unescaped `realm` length)
+;;;   [5]  user-len    (Authorization: `user-id` byte length; Challenge/error: `-1`)
+;;;   [6]  pass-len    (Authorization: `password` byte length; Challenge/error: `-1`)
+;;;   [7]  colon-idx   (Authorization: 0-based `:` index `== user-len`; Challenge/error: `-1`)
+;;;   [8]  scheme-off  (`start` on ok; `-1` on error)
+;;;   [9]  scheme-len  (`5` on ok; `-1` on error)
+;;;   [10] flags-seen  (observed property bitmask `0..1023` on ok; `-1` on error)
+;;;   [11] pad-count   (Authorization: `0..2` `=` pad chars; Challenge: `0`; error: `-1`)
+;;;
+;;; Allocation Contract:
+;;;   All `-into`, `-check`, `-size`, predicate, error-message, and `meta` accessor
+;;;   functions allocate `0 B` at `-O1`, `-O2`, and `-Os`. Convenience wrappers
+;;;   `basic-auth-validate`, `basic-auth-valid?`, `basic-challenge-validate`, and
+;;;   `basic-challenge-valid?` allocate 1 fresh 12-slot `meta` vector per call.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module basic_auth_checked
+  (export FLAG-NONE FLAG-STRICT-SCHEME-CASE FLAG-STRICT-SINGLE-SP
+          FLAG-ALLOW-NONCANON-B64 FLAG-ALLOW-EMPTY-USER
+          FLAG-ALLOW-EMPTY-PASS FLAG-ALLOW-CTL-PASS
+          SEEN-NONCANON-SCHEME SEEN-MULTI-SP SEEN-NONCANON-B64
+          SEEN-EMPTY-USER SEEN-EMPTY-PASS SEEN-CTL-PASS
+          SEEN-COLON-IN-PASS SEEN-UTF8-MULTIBYTE
+          SEEN-CHARSET-UTF8 SEEN-REALM-ESCAPED
+          ERR-OK ERR-ARGS ERR-MAX-LEN ERR-SCHEME ERR-SPACE
+          ERR-B64-LEN ERR-B64-CHAR ERR-B64-PAD ERR-UTF8
+          ERR-COLON ERR-CTL ERR-EMPTY-USER ERR-EMPTY-PASS
+          ERR-CHALLENGE-SYNTAX ERR-CHALLENGE-PARAM
+          basic-auth-flags-valid? basic-auth-err-msg
+          basic-auth-meta-len basic-auth-meta-new basic-auth-meta-rc
+          basic-auth-meta-err-off basic-auth-meta-b64-off basic-auth-meta-b64-len
+          basic-auth-meta-decoded-len basic-auth-meta-user-len basic-auth-meta-pass-len
+          basic-auth-meta-colon-idx basic-auth-meta-scheme-off basic-auth-meta-scheme-len
+          basic-auth-meta-flags-seen basic-auth-meta-pad-count
+          basic-auth-utf8-valid-span?
+          basic-auth-validate-into basic-auth-validate basic-auth-valid?
+          basic-auth-decode-check basic-auth-decode-into
+          basic-auth-encode-size basic-auth-encode-check basic-auth-encode-check-flags
+          basic-auth-encode-into basic-auth-encode-into-flags
+          basic-challenge-validate-into basic-challenge-validate basic-challenge-valid?)
+
+  ;; ==========================================================================
+  ;; 1. Policy Flags, Seen-Flags, Error Constants & Fixnum Bounds Primitives
+  ;; ==========================================================================
+
+  ;; Default fail-closed policy mask (0) for this module's strict Basic Auth profile.
+  (def FLAG-NONE () -> i64 0)
+
+  ;; Require exact case-sensitive `"Basic"` scheme spelling.
+  (def FLAG-STRICT-SCHEME-CASE () -> i64 1)
+
+  ;; Require exactly one ASCII SP (0x20) after `"Basic"`.
+  (def FLAG-STRICT-SINGLE-SP () -> i64 2)
+
+  ;; Allow non-zero trailing padding bits in `=` or `==` Base64 final quantum.
+  (def FLAG-ALLOW-NONCANON-B64 () -> i64 4)
+
+  ;; Allow empty `user-id` before the first `:` separator.
+  (def FLAG-ALLOW-EMPTY-USER () -> i64 8)
+
+  ;; Allow empty `password` after the first `:` separator.
+  (def FLAG-ALLOW-EMPTY-PASS () -> i64 16)
+
+  ;; Allow ASCII control bytes (0x00..0x1F, 0x7F) inside `password`.
+  (def FLAG-ALLOW-CTL-PASS () -> i64 32)
+
+  ;; Observed bit 0: scheme matched `"Basic"` case-insensitively with non-canonical casing.
+  (def SEEN-NONCANON-SCHEME () -> i64 1)
+
+  ;; Observed bit 1: two or more ASCII SP bytes separated `"Basic"` and payload.
+  (def SEEN-MULTI-SP () -> i64 2)
+
+  ;; Observed bit 2: Base64 padding carried non-zero trailing bits.
+  (def SEEN-NONCANON-B64 () -> i64 4)
+
+  ;; Observed bit 3: decoded `user-id` was empty.
+  (def SEEN-EMPTY-USER () -> i64 8)
+
+  ;; Observed bit 4: decoded `password` was empty.
+  (def SEEN-EMPTY-PASS () -> i64 16)
+
+  ;; Observed bit 5: decoded `password` contained at least one ASCII CTL byte.
+  (def SEEN-CTL-PASS () -> i64 32)
+
+  ;; Observed bit 6: decoded `password` contained at least one `:` byte.
+  (def SEEN-COLON-IN-PASS () -> i64 64)
+
+  ;; Observed bit 7: decoded credentials or challenge `realm` contained multi-byte UTF-8.
+  (def SEEN-UTF8-MULTIBYTE () -> i64 128)
+
+  ;; Observed bit 8: challenge included `charset="UTF-8"`.
+  (def SEEN-CHARSET-UTF8 () -> i64 256)
+
+  ;; Observed bit 9: challenge `realm` quoted-string contained backslash quoted-pair escapes.
+  (def SEEN-REALM-ESCAPED () -> i64 512)
+
+  ;; Validation succeeded (`0`).
+  (def ERR-OK () -> i64 0)
+
+  ;; Invalid bounds, unknown flags, negative max-len, short meta, or bad dst room (`-1`).
+  (def ERR-ARGS () -> i64 -1)
+
+  ;; Input wire span exceeds caller `max-len` budget (`-2`).
+  (def ERR-MAX-LEN () -> i64 -2)
+
+  ;; Missing or invalid `"Basic"` scheme token (`-3`).
+  (def ERR-SCHEME () -> i64 -3)
+
+  ;; Missing ASCII SP after `"Basic"` or extra SP under `FLAG-STRICT-SINGLE-SP` (`-4`).
+  (def ERR-SPACE () -> i64 -4)
+
+  ;; Empty Base64 payload or length not a multiple of 4 (`-5`).
+  (def ERR-B64-LEN () -> i64 -5)
+
+  ;; Invalid Base64 character, misplaced `=`, or trailing byte after padding (`-6`).
+  (def ERR-B64-CHAR () -> i64 -6)
+
+  ;; Non-canonical non-zero trailing Base64 padding bits (`-7`).
+  (def ERR-B64-PAD () -> i64 -7)
+
+  ;; Ill-formed strict RFC 3629 UTF-8 sequence (`-8`).
+  (def ERR-UTF8 () -> i64 -8)
+
+  ;; Missing `:` separator in decoded `user:pass` or illegal `:` in `user-id` (`-9`).
+  (def ERR-COLON () -> i64 -9)
+
+  ;; Forbidden ASCII control byte 0x00..0x1F or 0x7F (`-10`).
+  (def ERR-CTL () -> i64 -10)
+
+  ;; Empty `user-id` rejected by policy (`-11`).
+  (def ERR-EMPTY-USER () -> i64 -11)
+
+  ;; Empty `password` rejected by policy (`-12`).
+  (def ERR-EMPTY-PASS () -> i64 -12)
+
+  ;; Malformed `WWW-Authenticate: Basic` challenge syntax, quoting, or missing/duplicate `realm` (`-13`).
+  (def ERR-CHALLENGE-SYNTAX () -> i64 -13)
+
+  ;; Unknown `WWW-Authenticate: Basic` parameter or non-UTF-8 `charset` value (`-14`).
+  (def ERR-CHALLENGE-PARAM () -> i64 -14)
+
+  ;; Maximum offset safely packable as `(off << 4) | code` in a 61-bit fixnum (`2^56 - 1`, `64 PiB`).
+  (def- max-pack-off () -> i64 72057594037927935)
+
+  ;; True iff `flags` sets only known policy bits `0..5` (`0 <= flags <= 63`).
+  (def basic-auth-flags-valid? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 63)))
+
+  ;; True iff single bit `bit` is set in non-negative fixnum `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (not (fx= (fxand flags bit) 0)))
+
+  ;; Static human-readable diagnostic string for return codes `0` and `-1..-14` (zero-GC).
+  (def basic-auth-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok")
+      (-1 "basic_auth_checked: invalid bounds, flags, meta, or destination capacity")
+      (-2 "basic_auth_checked: input span exceeds max-len")
+      (-3 "basic_auth_checked: missing or invalid Basic scheme")
+      (-4 "basic_auth_checked: missing or disallowed space after Basic scheme")
+      (-5 "basic_auth_checked: empty Base64 token68 or length not a multiple of 4")
+      (-6 "basic_auth_checked: invalid Base64 character or misplaced padding")
+      (-7 "basic_auth_checked: non-canonical Base64 trailing padding bits")
+      (-8 "basic_auth_checked: invalid strict RFC 3629 UTF-8 sequence")
+      (-9 "basic_auth_checked: missing colon separator or colon in user-id")
+      (-10 "basic_auth_checked: forbidden ASCII control character")
+      (-11 "basic_auth_checked: empty user-id not permitted")
+      (-12 "basic_auth_checked: empty password not permitted")
+      (-13 "basic_auth_checked: malformed WWW-Authenticate Basic challenge syntax")
+      (-14 "basic_auth_checked: unknown challenge parameter or unsupported charset")
+      (else "basic_auth_checked: unknown error code")))
+
+  ;; True iff `[start .. end)` is a valid subslice of `[0 .. blen)` without computing `end - start`.
+  (def- check-bounds ((blen i64) (start i64) (end i64)) -> bool
+    (and (fx>= blen 0) (fx>= start 0) (fx<= start end) (fx<= end blen)
+         (fx<= end (max-pack-off))))
+
+  ;; Safe single-byte read from `&u8-vec` returning `0` if out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` leaving `out` unchanged if out of bounds.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe `i64` store into affine `!i64-vec` leaving `m` unchanged if out of bounds.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Pack error `err` (`-14..-2`) and wire offset `off` (`>= 0`) into one negative fixnum (`-1` for `-1`).
+  (def- pack-err ((err i64) (off i64)) -> i64
+    (if (fx= err -1)
+      -1
+      (fx- 0 (fxor (fxshl off 4) (fx- 0 err)))))
+
+  ;; Unpack error code (`-14..-1`) from a negative packed error fixnum `pk`.
+  (def- unpack-err-code ((pk i64)) -> i64
+    (if (fx= pk -1) -1 (fx- 0 (fxand (fx- 0 pk) 15))))
+
+  ;; Unpack wire offset (`-1` for `-1`, else `>= 0`) from a negative packed error fixnum `pk`.
+  (def- unpack-err-off ((pk i64)) -> i64
+    (if (fx= pk -1) -1 (fxshr (fx- 0 pk) 4)))
+
+  ;; ==========================================================================
+  ;; 2. Reusable 12-Slot Metadata Constructor, Reset & Fixnum-Guarded Accessors
+  ;; ==========================================================================
+
+  ;; Required minimum slot count (`12`) for `meta` vectors.
+  (def basic-auth-meta-len () -> i64 12)
+
+  ;; Allocate a fresh 12-slot `!i64-vec` initialized to `-1` (allocates 1 vector).
+  (def basic-auth-meta-new () -> !i64-vec
+    (i64-vec-make 12 -1))
+
+  ;; Read status `rc` in `-14..0` from `meta[0]` via unboxed `u64<`, failing closed to `-1` (0 B even on corrupt 64-bit words).
+  (def basic-auth-meta-rc ((meta &i64-vec)) -> i64
+    (cond
+      ((fx< (i64-vec-len meta) 12) -1)
+      ((u64< (u64+ (i64-vec-ref meta 0) 14) 15) (i64-vec-ref meta 0))
+      (t -1)))
+
+  ;; Read slot `idx` (`1..11`) in `[-1, max-fixnum]` via unboxed `u64<`, failing closed to `-1` (0 B even on corrupt 64-bit words).
+  (def- meta-slot-ref ((meta &i64-vec) (idx i64)) -> i64
+    (cond
+      ((or (fx< (i64-vec-len meta) 12) (fx< idx 0) (fx>= idx 12)) -1)
+      ((u64< (u64+ (i64-vec-ref meta idx) 1) (u64 1152921504606846977))
+       (i64-vec-ref meta idx))
+      (t -1)))
+
+  ;; Absolute offending wire offset in `meta[1]` (`-1` on ok or `-1` error).
+  (def basic-auth-meta-err-off ((meta &i64-vec)) -> i64 (meta-slot-ref meta 1))
+
+  ;; Absolute Base64 start offset (or challenge `realm` content start) in `meta[2]`.
+  (def basic-auth-meta-b64-off ((meta &i64-vec)) -> i64 (meta-slot-ref meta 2))
+
+  ;; Base64 byte length (or challenge `realm` raw length) in `meta[3]`.
+  (def basic-auth-meta-b64-len ((meta &i64-vec)) -> i64 (meta-slot-ref meta 3))
+
+  ;; Decoded `user:pass` byte length (or challenge unescaped `realm` length) in `meta[4]`.
+  (def basic-auth-meta-decoded-len ((meta &i64-vec)) -> i64 (meta-slot-ref meta 4))
+
+  ;; Decoded `user-id` byte length before first `:` in `meta[5]` (`-1` on challenge/error).
+  (def basic-auth-meta-user-len ((meta &i64-vec)) -> i64 (meta-slot-ref meta 5))
+
+  ;; Decoded `password` byte length after first `:` in `meta[6]` (`-1` on challenge/error).
+  (def basic-auth-meta-pass-len ((meta &i64-vec)) -> i64 (meta-slot-ref meta 6))
+
+  ;; Zero-based index of first `:` inside decoded `user:pass` in `meta[7]` (`-1` on challenge/error).
+  (def basic-auth-meta-colon-idx ((meta &i64-vec)) -> i64 (meta-slot-ref meta 7))
+
+  ;; Absolute `"Basic"` scheme start offset in `meta[8]`.
+  (def basic-auth-meta-scheme-off ((meta &i64-vec)) -> i64 (meta-slot-ref meta 8))
+
+  ;; `"Basic"` scheme byte length (`5` on ok, `-1` on error) in `meta[9]`.
+  (def basic-auth-meta-scheme-len ((meta &i64-vec)) -> i64 (meta-slot-ref meta 9))
+
+  ;; Observed property bitmask in `meta[10]` (`-1` on error).
+  (def basic-auth-meta-flags-seen ((meta &i64-vec)) -> i64 (meta-slot-ref meta 10))
+
+  ;; Base64 `=` padding count (`0..2`, or `0` on challenge, `-1` on error) in `meta[11]`.
+  (def basic-auth-meta-pad-count ((meta &i64-vec)) -> i64 (meta-slot-ref meta 11))
+
+  ;; Reset and overwrite slots `0..11` of `meta`, leaving tail `>= 12` and short `meta < 12` untouched.
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                    (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)
+                    (s10 i64) (s11 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12)
+      meta
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1)
+          2 s2) 3 s3) 4 s4) 5 s5)
+        6 s6) 7 s7) 8 s8) 9 s9) 10 s10) 11 s11)))
+
+  ;; Record failure `err` at wire offset `off` in `meta[0..1]` and reset slots `2..11` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
+    (meta-write meta err off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Record packed negative error `pk` into `meta`.
+  (def- meta-fail-packed ((meta !i64-vec) (pk i64)) -> !i64-vec
+    (meta-fail meta (unpack-err-code pk) (unpack-err-off pk)))
+
+  ;; ==========================================================================
+  ;; 3. Character Classes, RFC 4648 Standard Base64 & RFC 3629 UTF-8 Automata
+  ;; ==========================================================================
+
+  ;; Fold uppercase ASCII `A..Z` (`65..90`) to lowercase `a..z` (`97..122`); other bytes unchanged.
+  (def- ascii-lower ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; True iff `b` is an ASCII control byte (`0x00..0x1F` or `0x7F`).
+  (def- ascii-ctl? ((b i64)) -> bool
+    (or (fx<= b 31) (fx= b 127)))
+
+  ;; True iff `b` is a forbidden CTL byte in HTTP challenge headers (all CTLs except HTAB `0x09`).
+  (def- challenge-ctl? ((b i64)) -> bool
+    (or (fx<= b 8) (and (fx>= b 10) (fx<= b 31)) (fx= b 127)))
+
+  ;; True iff `b` is HTTP optional/bad whitespace (`SP` `0x20` or `HTAB` `0x09`).
+  (def- http-ows? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; True iff `b` is an RFC 9110 Section 5.6.2 `tchar` token byte.
+  (def- tchar? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57))
+        (case b
+          (33 t) (35 t) (36 t) (37 t) (38 t) (39 t) (42 t) (43 t)
+          (45 t) (46 t) (94 t) (95 t) (96 t) (124 t) (126 t)
+          (else nil))))
+
+  ;; Map RFC 4648 Section 4 standard Base64 alphabet byte `[A-Za-z0-9+/]` to `0..63`, else `-1`.
+  (def- b64-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 65) (fx<= b 90)) (fx- b 65))
+      ((and (fx>= b 97) (fx<= b 122)) (fx- b 71))
+      ((and (fx>= b 48) (fx<= b 57)) (fx+ b 4))
+      ((fx= b 43) 62)
+      ((fx= b 47) 63)
+      (t -1)))
+
+  ;; Map 6-bit value `0..63` to canonical RFC 4648 Section 4 Base64 ASCII byte (`0` if out of range).
+  (def- b64-char ((v i64)) -> i64
+    (cond
+      ((and (fx>= v 0) (fx<= v 25)) (fx+ v 65))
+      ((and (fx>= v 26) (fx<= v 51)) (fx+ v 71))
+      ((and (fx>= v 52) (fx<= v 61)) (fx- v 4))
+      ((fx= v 62) 43)
+      ((fx= v 63) 47)
+      (t 0)))
+
+  ;; Next UTF-8 DFA state (`1..7`) for non-ASCII lead byte `b`, or `0` on illegal lead (`0x80..0xC1`, `0xF5..0xFF`).
+  (def- utf8-lead-state ((b i64)) -> i64
+    (cond
+      ((fx< b 194) 0)
+      ((fx<= b 223) 1)
+      ((fx= b 224) 2)
+      ((fx= b 237) 4)
+      ((fx<= b 239) 3)
+      ((fx= b 240) 5)
+      ((fx<= b 243) 6)
+      ((fx= b 244) 7)
+      (t 0)))
+
+  ;; Next UTF-8 DFA state (`0`, `1`, `3`) for continuation byte `b` from `ustate` (`1..7`), or `-1` on error.
+  (def- utf8-cont-state ((ustate i64) (b i64)) -> i64
+    (case ustate
+      (1 (if (and (fx>= b 128) (fx<= b 191)) 0 -1))
+      (2 (if (and (fx>= b 160) (fx<= b 191)) 1 -1))
+      (3 (if (and (fx>= b 128) (fx<= b 191)) 1 -1))
+      (4 (if (and (fx>= b 128) (fx<= b 159)) 1 -1))
+      (5 (if (and (fx>= b 144) (fx<= b 191)) 3 -1))
+      (6 (if (and (fx>= b 128) (fx<= b 191)) 3 -1))
+      (7 (if (and (fx>= b 128) (fx<= b 143)) 3 -1))
+      (else -1)))
+
+  ;; True when `buf[i]` lies inside `[0..end)` and `[lo..hi]`.
+  (def- utf8-byte-in? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (fx>= i 0) (fx< i end) (fx< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (fx>= b lo) (fx<= b hi)))
+      nil))
+
+  ;; RFC 3629 UTF-8 codepoint byte width (`1..4`) at `buf[i..end)`, or `0` on invalid/truncated UTF-8.
+  (def- utf8-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (fx< i 0) (fx>= i end) (fx>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i))
+            (avail (fx- end i)))
+        (cond
+          ((fx< b 128) 1)
+          ((fx< b 194) 0)
+          ((fx<= b 223)
+           (if (and (fx>= avail 2) (utf8-byte-in? buf (fx+ i 1) end 128 191)) 2 0))
+          ((fx<= b 239)
+           (if (and (fx>= avail 3)
+                    (utf8-byte-in? buf (fx+ i 1) end (if (fx= b 224) 160 128) (if (fx= b 237) 159 191))
+                    (utf8-byte-in? buf (fx+ i 2) end 128 191))
+             3
+             0))
+          ((fx<= b 244)
+           (if (and (fx>= avail 4)
+                    (utf8-byte-in? buf (fx+ i 1) end (if (fx= b 240) 144 128) (if (fx= b 244) 143 191))
+                    (utf8-byte-in? buf (fx+ i 2) end 128 191)
+                    (utf8-byte-in? buf (fx+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Tail-recursive strict RFC 3629 UTF-8 span loop over `buf[i..end)`.
+  (def- utf8-span-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) t)
+      ((fx<= rem 0) nil)
+      (t
+       (let ((w (utf8-step buf i end)))
+         (if (and (fx> w 0) (fx<= w (fx- end i)))
+           (utf8-span-loop buf (fx+ i w) end (fx- rem 1))
+           nil)))))
+
+  ;; True iff `buf[start..end)` is valid bounds and well-formed strict RFC 3629 UTF-8 (zero-GC).
+  (def basic-auth-utf8-valid-span? ((buf &u8-vec) (start i64) (end i64)) -> bool
+    (if (not (check-bounds (u8-vec-len buf) start end))
+      nil
+      (utf8-span-loop buf start end (fx- end start))))
+
+  ;; ==========================================================================
+  ;; 4. Shared `"Basic"` Scheme + SP Prefix Scanner & Base64 Wire Validator
+  ;; ==========================================================================
+
+  ;; Expected exact ASCII byte of `"Basic"` at index `k` (`0..4`).
+  (def- basic-scheme-byte ((k i64)) -> i64
+    (case k (0 66) (1 97) (2 115) (3 105) (else 99)))
+
+  ;; Scan `"Basic"` at `buf[start..start+5)`; returns `0` (exact), `1` (non-canonical case), or negative `pack-err`.
+  (def- scan-basic-scheme-loop ((buf &u8-vec) (start i64) (end i64) (strict-case bool)
+                                (k i64) (seen i64)) -> i64
+    (requires (and (fx>= k 0) (fx<= k 5)))
+    (decreases (fx- 5 k))
+    (if (fx>= k 5)
+      (let ((p5 (fx+ start 5)))
+        (if (and (fx< p5 end) (tchar? (get-u8 buf p5)))
+          (pack-err -3 p5)
+          seen))
+      (let ((pos (fx+ start k)))
+        (if (fx>= pos end)
+          (pack-err -3 end)
+          (let ((b (get-u8 buf pos))
+                (want (basic-scheme-byte k)))
+            (cond
+              ((fx= b want)
+               (scan-basic-scheme-loop buf start end strict-case (fx+ k 1) seen))
+              ((and (not strict-case) (fx= (ascii-lower b) (ascii-lower want)))
+               (scan-basic-scheme-loop buf start end strict-case (fx+ k 1) 1))
+              (t (pack-err -3 pos))))))))
+
+  ;; Advance past contiguous ASCII SP (`0x20`) bytes in `buf[i..end)`.
+  (def- skip-sp-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) end)
+      ((fx<= rem 0) i)
+      ((fx= (get-u8 buf i) 32) (skip-sp-loop buf (fx+ i 1) end (fx- rem 1)))
+      (t i)))
+
+  ;; Validate `"Basic"` + `1*SP` prefix; returns `(payload-off << 2) | seen-low2` (`>= 0`) or negative `pack-err`.
+  (def- scan-basic-prefix ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    (cond
+      ((or (not (check-bounds (u8-vec-len buf) start end))
+           (not (basic-auth-flags-valid? flags))
+           (fx< max-len 0))
+       -1)
+      ((fx> (fx- end start) max-len) (pack-err -2 (fx+ start max-len)))
+      (t
+       (let ((sch (scan-basic-scheme-loop buf start end (flag-set? flags 1) 0 0)))
+         (if (fx< sch 0)
+           sch
+           (let ((p5 (fx+ start 5)))
+             (if (or (fx>= p5 end) (not (fx= (get-u8 buf p5) 32)))
+               (pack-err -4 p5)
+               (let* ((pay-off (skip-sp-loop buf (fx+ p5 1) end (fx- end (fx+ p5 1))))
+                      (sp-cnt (fx- pay-off p5)))
+                 (if (and (flag-set? flags 2) (fx> sp-cnt 1))
+                   (pack-err -4 (fx+ p5 1))
+                   (fxor (fxshl pay-off 2) (fxor sch (if (fx> sp-cnt 1) 2 0))))))))))))
+
+  ;; Validate RFC 4648 Section 4 Base64 wire quanta in `buf[pos..end)`; returns `(seen-b64 << 2) | pad-count` or `pack-err`.
+  (def- scan-b64-quanta ((buf &u8-vec) (pos i64) (end i64) (allow-noncanon bool) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (if (fx<= rem 0)
+      0
+      (let ((v0 (b64-val (get-u8 buf pos))))
+        (cond
+          ((fx< v0 0) (pack-err -6 pos))
+          ((fx>= (fx+ pos 1) end) (pack-err -5 end))
+          (t
+           (let ((v1 (b64-val (get-u8 buf (fx+ pos 1)))))
+             (cond
+               ((fx< v1 0) (pack-err -6 (fx+ pos 1)))
+               ((fx>= (fx+ pos 2) end) (pack-err -5 end))
+               (t
+                (let ((c2 (get-u8 buf (fx+ pos 2))))
+                  (if (fx= c2 61)
+                    (cond
+                      ((fx>= (fx+ pos 3) end) (pack-err -5 end))
+                      ((not (fx= (get-u8 buf (fx+ pos 3)) 61)) (pack-err -6 (fx+ pos 3)))
+                      ((fx< (fx+ pos 4) end) (pack-err -6 (fx+ pos 4)))
+                      ((not (fx= (fxand v1 15) 0))
+                       (if allow-noncanon (fxor (fxshl 4 2) 2) (pack-err -7 (fx+ pos 1))))
+                      (t 2))
+                    (let ((v2 (b64-val c2)))
+                      (cond
+                        ((fx< v2 0) (pack-err -6 (fx+ pos 2)))
+                        ((fx>= (fx+ pos 3) end) (pack-err -5 end))
+                        (t
+                         (let ((c3 (get-u8 buf (fx+ pos 3))))
+                           (if (fx= c3 61)
+                             (cond
+                               ((fx< (fx+ pos 4) end) (pack-err -6 (fx+ pos 4)))
+                               ((not (fx= (fxand v2 3) 0))
+                                (if allow-noncanon (fxor (fxshl 4 2) 1) (pack-err -7 (fx+ pos 2))))
+                               (t 1))
+                             (let ((v3 (b64-val c3)))
+                               (cond
+                                 ((fx< v3 0) (pack-err -6 (fx+ pos 3)))
+                                 ((fx>= (fx+ pos 4) end) 0)
+                                 (t (scan-b64-quanta buf (fx+ pos 4) end allow-noncanon (fx- rem 4))))))))))))))))))))
+
+  ;; ==========================================================================
+  ;; 5. Zero-Alloc Streaming `userid:password` + UTF-8 Validator & Decoder
+  ;; ==========================================================================
+
+  ;; Map decoded byte index `di` (`>= 0`) to its exact starting wire byte offset in `buf[b64-off..)`.
+  (def- b64-wire-off ((b64-off i64) (di i64)) -> i64
+    (fx+ b64-off (fx+ (fxshl (fx/ di 3) 2) (fxmod di 3))))
+
+  ;; Advance streaming `userid:password` + UTF-8 state by one decoded byte `b` at index `di`.
+  ;; State packing when `>= 0`: `(cplus1 << 11) | (seen << 3) | ustate` (`cplus1 == 0` before first `:`).
+  (def- step-decoded-byte ((b i64) (di i64) (b64-off i64) (flags i64)
+                           (st i64) (ustart-di i64)) -> i64
+    (let ((ustate (fxand st 7))
+          (seen (fxand (fxshr st 3) 255))
+          (cplus1 (fxshr st 11)))
+      (if (fx= ustate 0)
+        (cond
+          ((fx< b 128)
+           (cond
+             ((fx= b 58)
+              (if (fx= cplus1 0)
+                (if (and (fx= di 0) (not (flag-set? flags 8)))
+                  (pack-err -11 b64-off)
+                  (let ((s2 (if (fx= di 0) (fxor seen 8) seen)))
+                    (fxor (fxshl (fx+ di 1) 11) (fxshl s2 3))))
+                (fxor (fxshl cplus1 11) (fxshl (fxor seen 64) 3))))
+             ((ascii-ctl? b)
+              (cond
+                ((fx= cplus1 0) (pack-err -10 (b64-wire-off b64-off di)))
+                ((flag-set? flags 32)
+                 (fxor (fxshl cplus1 11) (fxshl (fxor seen 32) 3)))
+                (t (pack-err -10 (b64-wire-off b64-off di)))))
+             (t st)))
+          (t
+           (let ((ns (utf8-lead-state b)))
+             (if (fx= ns 0)
+               (pack-err -8 (b64-wire-off b64-off di))
+               (fxor (fxshl cplus1 11) (fxor (fxshl (fxor seen 128) 3) ns))))))
+        (let ((ns (utf8-cont-state ustate b)))
+          (if (fx< ns 0)
+            (pack-err -8 (b64-wire-off b64-off ustart-di))
+            (fxor (fxshl cplus1 11) (fxor (fxshl seen 3) ns)))))))
+
+  ;; Stream-validate decoded bytes of valid Base64 `buf[sp..end)` with zero allocations.
+  (def- scan-decoded-quanta ((buf &u8-vec) (sp i64) (end i64) (b64-off i64) (flags i64)
+                             (di i64) (st i64) (ustart-di i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (if (or (fx>= sp end) (fx<= rem 0))
+      (let ((ustate (fxand st 7))
+            (seen (fxand (fxshr st 3) 255))
+            (cplus1 (fxshr st 11)))
+        (cond
+          ((not (fx= ustate 0)) (pack-err -8 (b64-wire-off b64-off ustart-di)))
+          ((fx= cplus1 0) (pack-err -9 end))
+          (t
+           (let* ((colon-idx (fx- cplus1 1))
+                  (pass-len (fx- (fx- di colon-idx) 1)))
+             (if (and (fx= pass-len 0) (not (flag-set? flags 16)))
+               (pack-err -12 end)
+               (let ((s2 (if (fx= pass-len 0) (fxor seen 16) seen)))
+                 (fxor (fxshl colon-idx 8) s2)))))))
+      (let* ((v0 (b64-val (get-u8 buf sp)))
+             (v1 (b64-val (get-u8 buf (fx+ sp 1))))
+             (c2 (get-u8 buf (fx+ sp 2)))
+             (c3 (get-u8 buf (fx+ sp 3)))
+             (b0 (fxor (fxshl v0 2) (fxshr v1 4)))
+             (u0 (if (fx= (fxand st 7) 0) di ustart-di))
+             (st1 (step-decoded-byte b0 di b64-off flags st u0)))
+        (cond
+          ((fx< st1 0) st1)
+          ((fx= c2 61)
+           (scan-decoded-quanta buf (fx+ sp 4) end b64-off flags (fx+ di 1) st1 u0 (fx- rem 4)))
+          (t
+           (let* ((v2 (b64-val c2))
+                  (b1 (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2)))
+                  (u1 (if (fx= (fxand st1 7) 0) (fx+ di 1) u0))
+                  (st2 (step-decoded-byte b1 (fx+ di 1) b64-off flags st1 u1)))
+             (cond
+               ((fx< st2 0) st2)
+               ((fx= c3 61)
+                (scan-decoded-quanta buf (fx+ sp 4) end b64-off flags (fx+ di 2) st2 u1 (fx- rem 4)))
+               (t
+                (let* ((v3 (b64-val c3))
+                       (b2 (fxor (fxshl (fxand v2 3) 6) v3))
+                       (u2 (if (fx= (fxand st2 7) 0) (fx+ di 2) u1))
+                       (st3 (step-decoded-byte b2 (fx+ di 2) b64-off flags st2 u2)))
+                  (if (fx< st3 0)
+                    st3
+                    (scan-decoded-quanta buf (fx+ sp 4) end b64-off flags (fx+ di 3) st3 u2 (fx- rem 4))))))))))))
+
+  ;; Validate `Authorization: Basic <token68>` in `buf[start..end)` and write all 12 slots of `meta` (zero-GC).
+  ;; Returns only `meta` (untouched if length < 12); callers MUST pass `meta` of length >= 12 and check `basic-auth-meta-rc`.
+  (def basic-auth-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                 (max-len i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12)
+      meta
+      (let ((pfx (scan-basic-prefix buf start end flags max-len)))
+        (if (fx< pfx 0)
+          (meta-fail-packed meta pfx)
+          (let* ((b64-off (fxshr pfx 2))
+                 (seen-pfx (fxand pfx 3))
+                 (b64-len (fx- end b64-off)))
+            (if (fx<= b64-len 0)
+              (meta-fail meta -5 end)
+              (let ((wres (scan-b64-quanta buf b64-off end (flag-set? flags 4) b64-len)))
+                (if (fx< wres 0)
+                  (meta-fail-packed meta wres)
+                  (let* ((pad-cnt (fxand wres 3))
+                         (seen-b64 (fxshr wres 2))
+                         (dec-len (fx- (fx* (fxshr b64-len 2) 3) pad-cnt))
+                         (dres (scan-decoded-quanta buf b64-off end b64-off flags 0 0 0 b64-len)))
+                    (if (fx< dres 0)
+                      (meta-fail-packed meta dres)
+                      (let* ((colon-idx (fxshr dres 8))
+                             (seen-pay (fxand dres 255))
+                             (user-len colon-idx)
+                             (pass-len (fx- (fx- dec-len colon-idx) 1))
+                             (flags-seen (fxor seen-pfx (fxor seen-b64 seen-pay))))
+                        (meta-write meta 0 -1 b64-off b64-len dec-len user-len pass-len
+                                    colon-idx start 5 flags-seen pad-cnt))))))))))))
+
+  ;; Convenience wrapper validating `Authorization: Basic <token68>`; returns `0` or `-1..-12` (allocates 1 meta vec).
+  (def basic-auth-validate ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    (basic-auth-meta-rc (basic-auth-validate-into buf start end flags max-len (basic-auth-meta-new))))
+
+  ;; Convenience predicate returning `t` iff `buf[start..end)` is a valid `Authorization: Basic` header (allocates 1 meta vec).
+  (def basic-auth-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> bool
+    (fx= (basic-auth-validate buf start end flags max-len) 0))
+
+  ;; Zero-GC check for `basic-auth-decode-into`: verifies caller-supplied `dlen` (`0 <= wp <= dlen`, not buffer length)
+  ;; and checks conservative `est-dec <= dlen - wp` before scanning Base64 (when `b64-len >= 4`, returning `-1` before
+  ;; `-5`/`-6`/`-7`); leading SP bytes after `"Basic "` are still scanned linearly first, and short (`< 4`) or unaligned
+  ;; lower-bound-fitting payloads run the Base64 scanner first. Returns `decoded-len >= 1` or `-1..-12`.
+  (def basic-auth-decode-check ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                (max-len i64) (dlen i64) (wp i64)) -> i64
+    (if (or (fx< dlen 0) (fx< wp 0) (fx> wp dlen))
+      -1
+      (let ((pfx (scan-basic-prefix buf start end flags max-len)))
+        (if (fx< pfx 0)
+          (unpack-err-code pfx)
+          (let* ((b64-off (fxshr pfx 2))
+                 (b64-len (fx- end b64-off))
+                 (room (fx- dlen wp)))
+            (if (fx<= b64-len 0)
+              -5
+              (let* ((aligned (fx= (fxand b64-len 3) 0))
+                     (pad-est (cond
+                                ((not aligned) 2)
+                                ((and (fx>= b64-len 2)
+                                      (fx= (get-u8 buf (fx- end 1)) 61)
+                                      (fx= (get-u8 buf (fx- end 2)) 61)) 2)
+                                ((and (fx>= b64-len 1)
+                                      (fx= (get-u8 buf (fx- end 1)) 61)) 1)
+                                (t 0)))
+                     (est-dec (fx- (fx* (fxshr b64-len 2) 3) pad-est)))
+                (if (and (fx>= b64-len 4) (fx> est-dec room))
+                  -1
+                  (let ((wres (scan-b64-quanta buf b64-off end (flag-set? flags 4) b64-len)))
+                    (if (fx< wres 0)
+                      (unpack-err-code wres)
+                      (let* ((pad-cnt (fxand wres 3))
+                             (dec-len (fx- (fx* (fxshr b64-len 2) 3) pad-cnt)))
+                        (if (fx> dec-len room)
+                          -1
+                          (let ((dres (scan-decoded-quanta buf b64-off end b64-off flags 0 0 0 b64-len)))
+                            (if (fx< dres 0) (unpack-err-code dres) dec-len))))))))))))))
+
+  ;; Tail-recursive Base64 payload writer into `dst[dp..)` for validated `buf[sp..end)`.
+  (def- decode-b64-into-loop ((buf &u8-vec) (sp i64) (end i64) (dst !u8-vec) (dp i64) (rem i64)) -> !u8-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (if (or (fx>= sp end) (fx<= rem 0))
+      dst
+      (let* ((v0 (b64-val (get-u8 buf sp)))
+             (v1 (b64-val (get-u8 buf (fx+ sp 1))))
+             (c2 (get-u8 buf (fx+ sp 2)))
+             (c3 (get-u8 buf (fx+ sp 3)))
+             (b0 (fxor (fxshl v0 2) (fxshr v1 4)))
+             ((d0 !u8-vec) (put-u8 dst dp b0)))
+        (if (fx= c2 61)
+          d0
+          (let* ((v2 (b64-val c2))
+                 (b1 (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2)))
+                 ((d1 !u8-vec) (put-u8 d0 (fx+ dp 1) b1)))
+            (if (fx= c3 61)
+              d1
+              (let* ((v3 (b64-val c3))
+                     (b2 (fxor (fxshl (fxand v2 3) 6) v3))
+                     ((d2 !u8-vec) (put-u8 d1 (fx+ dp 2) b2)))
+                (decode-b64-into-loop buf (fx+ sp 4) end d2 (fx+ dp 3) (fx- rem 4)))))))))
+
+  ;; Zero-GC decoder returning only `dst` with no error return code and leaving `dst` untouched on refusal.
+  ;; Callers MUST call `basic-auth-decode-check` with the exact same `buf`, `start`, `end`, `flags`, `max-len`,
+  ;; `wp`, and `dlen` (`<= (u8-vec-len dst)`) and verify `rc >= 0` BEFORE calling `basic-auth-decode-into`
+  ;; (otherwise stale bytes such as a previous user's credential remain in `dst`).
+  (def basic-auth-decode-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                               (max-len i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((dlen (basic-auth-decode-check buf start end flags max-len (u8-vec-len dst) wp)))
+      (if (fx< dlen 0)
+        dst
+        (let* ((p5 (fx+ start 5))
+               (b64-off (skip-sp-loop buf (fx+ p5 1) end (fx- end (fx+ p5 1)))))
+          (decode-b64-into-loop buf b64-off end dst wp (fx- end b64-off))))))
+
+  ;; ==========================================================================
+  ;; 6. Zero-GC Canonical Encoder (`"Basic <canonical-base64>"`)
+  ;; ==========================================================================
+
+  ;; Exact wire byte length (`>= 10`) of `"Basic <base64(user:pass)>"`, or `-1` on invalid bounds (O(1), zero-GC).
+  ;; Note: `check-bounds` caps `uend` and `pend` at `max-pack-off` (`2^56 - 1`), so `6 + 4 * ceil((ulen + 1 + plen) / 3) < 2^58`.
+  (def basic-auth-encode-size ((user-buf &u8-vec) (ustart i64) (uend i64)
+                               (pass-buf &u8-vec) (pstart i64) (pend i64)) -> i64
+    (if (or (not (check-bounds (u8-vec-len user-buf) ustart uend))
+            (not (check-bounds (u8-vec-len pass-buf) pstart pend)))
+      -1
+      (let* ((ulen (fx- uend ustart))
+             (plen (fx- pend pstart))
+             (raw-len (fx+ (fx+ ulen 1) plen))
+             (groups (fx/ (fx+ raw-len 2) 3)))
+        (fx+ 6 (fxshl groups 2)))))
+
+  ;; Scan encoder `user-id` span `buf[i..end)` for strict UTF-8 (`-8`), forbidden `:` (`-9`), and CTLs (`-10`).
+  (def- scan-enc-user-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) 0)
+      ((fx<= rem 0) -1)
+      (t
+       (let ((w (utf8-step buf i end)))
+         (cond
+           ((fx<= w 0) -8)
+           ((fx= w 1)
+            (let ((b (get-u8 buf i)))
+              (cond
+                ((fx= b 58) -9)
+                ((ascii-ctl? b) -10)
+                (t (scan-enc-user-loop buf (fx+ i 1) end (fx- rem 1))))))
+           (t (scan-enc-user-loop buf (fx+ i w) end (fx- rem 1))))))))
+
+  ;; Scan encoder `password` span `buf[i..end)` for strict UTF-8 (`-8`) and disallowed CTLs (`-10`).
+  (def- scan-enc-pass-loop ((buf &u8-vec) (i i64) (end i64) (allow-ctl bool) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) 0)
+      ((fx<= rem 0) -1)
+      (t
+       (let ((w (utf8-step buf i end)))
+         (cond
+           ((fx<= w 0) -8)
+           ((and (fx= w 1) (not allow-ctl) (ascii-ctl? (get-u8 buf i))) -10)
+           (t (scan-enc-pass-loop buf (fx+ i w) end allow-ctl (fx- rem 1))))))))
+
+  ;; Check caller-supplied `dlen` (`0 <= wp <= dlen`, not buffer length) and room BEFORE scanning credentials under `flags`.
+  (def basic-auth-encode-check-flags ((user-buf &u8-vec) (ustart i64) (uend i64)
+                                      (pass-buf &u8-vec) (pstart i64) (pend i64)
+                                      (flags i64) (dlen i64) (wp i64)) -> i64
+    (if (or (fx< dlen 0) (fx< wp 0) (fx> wp dlen) (not (basic-auth-flags-valid? flags)))
+      -1
+      (let ((wire-len (basic-auth-encode-size user-buf ustart uend pass-buf pstart pend)))
+        (cond
+          ((or (fx< wire-len 0) (fx> wire-len (fx- dlen wp))) -1)
+          ((and (fx= ustart uend) (not (flag-set? flags 8))) -11)
+          (t
+           (let ((urc (scan-enc-user-loop user-buf ustart uend (fx- uend ustart))))
+             (cond
+               ((fx< urc 0) urc)
+               ((and (fx= pstart pend) (not (flag-set? flags 16))) -12)
+               (t
+                (let ((prc (scan-enc-pass-loop pass-buf pstart pend (flag-set? flags 32) (fx- pend pstart))))
+                  (if (fx< prc 0) prc wire-len))))))))))
+
+  ;; Check caller-supplied `dlen` (`0 <= wp <= dlen`, not buffer length) and room BEFORE scanning under strict `FLAG-NONE`.
+  (def basic-auth-encode-check ((user-buf &u8-vec) (ustart i64) (uend i64)
+                                (pass-buf &u8-vec) (pstart i64) (pend i64)
+                                (dlen i64) (wp i64)) -> i64
+    (basic-auth-encode-check-flags user-buf ustart uend pass-buf pstart pend 0 dlen wp))
+
+  ;; Read byte `k` (`0 .. ulen + plen`) from virtual concatenation `user-buf[ustart..uend) ++ ":" ++ pass-buf[pstart..pend)`.
+  (def- cred-vbyte ((user-buf &u8-vec) (ustart i64) (ulen i64)
+                    (pass-buf &u8-vec) (pstart i64) (k i64)) -> i64
+    (cond
+      ((fx< k ulen) (get-u8 user-buf (fx+ ustart k)))
+      ((fx= k ulen) 58)
+      (t (get-u8 pass-buf (fx+ pstart (fx- (fx- k ulen) 1))))))
+
+  ;; Write `"Basic "` 6-byte prefix at `dst[wp..wp+6)`.
+  (def- write-basic-prefix ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 66)
+      (fx+ wp 1) 97) (fx+ wp 2) 115) (fx+ wp 3) 105) (fx+ wp 4) 99) (fx+ wp 5) 32))
+
+  ;; Encode virtual `user:pass` stream `0..raw-len` as canonical RFC 4648 Base64 into `dst[dp..)`.
+  (def- encode-cred-b64-loop ((user-buf &u8-vec) (ustart i64) (ulen i64)
+                              (pass-buf &u8-vec) (pstart i64)
+                              (k i64) (raw-len i64) (dst !u8-vec) (dp i64) (rem i64)) -> !u8-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (let ((left (fx- raw-len k)))
+      (cond
+        ((or (fx<= left 0) (fx<= rem 0)) dst)
+        ((fx>= left 3)
+         (let* ((b0 (cred-vbyte user-buf ustart ulen pass-buf pstart k))
+                (b1 (cred-vbyte user-buf ustart ulen pass-buf pstart (fx+ k 1)))
+                (b2 (cred-vbyte user-buf ustart ulen pass-buf pstart (fx+ k 2)))
+                (c0 (b64-char (fxshr b0 2)))
+                (c1 (b64-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
+                (c2 (b64-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))))
+                (c3 (b64-char (fxand b2 63)))
+                ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 dst dp c0)
+                                (fx+ dp 1) c1) (fx+ dp 2) c2) (fx+ dp 3) c3)))
+           (encode-cred-b64-loop user-buf ustart ulen pass-buf pstart
+                                 (fx+ k 3) raw-len d3 (fx+ dp 4) (fx- rem 1))))
+        ((fx= left 2)
+         (let* ((b0 (cred-vbyte user-buf ustart ulen pass-buf pstart k))
+                (b1 (cred-vbyte user-buf ustart ulen pass-buf pstart (fx+ k 1)))
+                (c0 (b64-char (fxshr b0 2)))
+                (c1 (b64-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
+                (c2 (b64-char (fxshl (fxand b1 15) 2))))
+           (put-u8 (put-u8 (put-u8 (put-u8 dst dp c0) (fx+ dp 1) c1) (fx+ dp 2) c2) (fx+ dp 3) 61)))
+        (t
+         (let* ((b0 (cred-vbyte user-buf ustart ulen pass-buf pstart k))
+                (c0 (b64-char (fxshr b0 2)))
+                (c1 (b64-char (fxshl (fxand b0 3) 4))))
+           (put-u8 (put-u8 (put-u8 (put-u8 dst dp c0) (fx+ dp 1) c1) (fx+ dp 2) 61) (fx+ dp 3) 61))))))
+
+  ;; Zero-GC canonical `"Basic <base64>"` encoder under `flags`, returning only `dst` with no error return code
+  ;; and leaving `dst` untouched on refusal. Callers MUST call `basic-auth-encode-check-flags` with the exact
+  ;; same `user-buf`, `ustart`, `uend`, `pass-buf`, `pstart`, `pend`, `flags`, `wp`, and `dlen`
+  ;; (`<= (u8-vec-len dst)`) and verify `rc >= 0` BEFORE calling `basic-auth-encode-into-flags`
+  ;; (otherwise stale bytes such as a previous user's credential remain in `dst`).
+  (def basic-auth-encode-into-flags ((user-buf &u8-vec) (ustart i64) (uend i64)
+                                     (pass-buf &u8-vec) (pstart i64) (pend i64)
+                                     (flags i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((wire-len (basic-auth-encode-check-flags user-buf ustart uend pass-buf pstart pend
+                                                   flags (u8-vec-len dst) wp)))
+      (if (fx< wire-len 0)
+        dst
+        (let* ((ulen (fx- uend ustart))
+               (plen (fx- pend pstart))
+               (raw-len (fx+ (fx+ ulen 1) plen))
+               (groups (fx/ (fx+ raw-len 2) 3))
+               ((d0 !u8-vec) (write-basic-prefix dst wp)))
+          (encode-cred-b64-loop user-buf ustart ulen pass-buf pstart
+                                0 raw-len d0 (fx+ wp 6) groups)))))
+
+  ;; Zero-GC canonical `"Basic <base64>"` encoder under `FLAG-NONE`, returning only `dst` with no error return code
+  ;; and leaving `dst` untouched on refusal. Callers MUST call `basic-auth-encode-check` with the exact same
+  ;; `user-buf`, `ustart`, `uend`, `pass-buf`, `pstart`, `pend`, `wp`, and `dlen` (`<= (u8-vec-len dst)`) and
+  ;; verify `rc >= 0` BEFORE calling `basic-auth-encode-into`
+  ;; (otherwise stale bytes such as a previous user's credential remain in `dst`).
+  (def basic-auth-encode-into ((user-buf &u8-vec) (ustart i64) (uend i64)
+                               (pass-buf &u8-vec) (pstart i64) (pend i64)
+                               (dst !u8-vec) (wp i64)) -> !u8-vec
+    (basic-auth-encode-into-flags user-buf ustart uend pass-buf pstart pend 0 dst wp))
+
+  ;; ==========================================================================
+  ;; 7. RFC 7617 `WWW-Authenticate: Basic` Challenge Validator
+  ;; ==========================================================================
+
+  ;; Advance past `tchar` bytes in `buf[i..end)`.
+  (def- scan-tchars-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) end)
+      ((fx<= rem 0) i)
+      ((tchar? (get-u8 buf i)) (scan-tchars-loop buf (fx+ i 1) end (fx- rem 1)))
+      (t i)))
+
+  ;; Advance past HTTP OWS (`SP` `0x20` or `HTAB` `0x09`) in `buf[i..end)`.
+  (def- skip-ows-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) end)
+      ((fx<= rem 0) i)
+      ((http-ows? (get-u8 buf i)) (skip-ows-loop buf (fx+ i 1) end (fx- rem 1)))
+      (t i)))
+
+  ;; Classify challenge param `buf[ns..ne)` case-insensitively: `1` = `realm`, `2` = `charset`, `0` = unknown.
+  (def- classify-challenge-param ((buf &u8-vec) (ns i64) (ne i64)) -> i64
+    (let ((n (fx- ne ns)))
+      (cond
+        ((and (fx= n 5)
+              (fx= (ascii-lower (get-u8 buf ns)) 114)
+              (fx= (ascii-lower (get-u8 buf (fx+ ns 1))) 101)
+              (fx= (ascii-lower (get-u8 buf (fx+ ns 2))) 97)
+              (fx= (ascii-lower (get-u8 buf (fx+ ns 3))) 108)
+              (fx= (ascii-lower (get-u8 buf (fx+ ns 4))) 109))
+         1)
+        ((and (fx= n 7)
+              (fx= (ascii-lower (get-u8 buf ns)) 99)
+              (fx= (ascii-lower (get-u8 buf (fx+ ns 1))) 104)
+              (fx= (ascii-lower (get-u8 buf (fx+ ns 2))) 97)
+              (fx= (ascii-lower (get-u8 buf (fx+ ns 3))) 114)
+              (fx= (ascii-lower (get-u8 buf (fx+ ns 4))) 115)
+              (fx= (ascii-lower (get-u8 buf (fx+ ns 5))) 101)
+              (fx= (ascii-lower (get-u8 buf (fx+ ns 6))) 116))
+         2)
+        (t 0))))
+
+  ;; True iff `buf[vs..ve)` is exact 5-byte case-insensitive ASCII `"UTF-8"`.
+  (def- is-utf8-token? ((buf &u8-vec) (vs i64) (ve i64)) -> bool
+    (and (fx= (fx- ve vs) 5)
+         (fx= (ascii-lower (get-u8 buf vs)) 117)
+         (fx= (ascii-lower (get-u8 buf (fx+ vs 1))) 116)
+         (fx= (ascii-lower (get-u8 buf (fx+ vs 2))) 102)
+         (fx= (get-u8 buf (fx+ vs 3)) 45)
+         (fx= (get-u8 buf (fx+ vs 4)) 56)))
+
+  ;; Scan RFC 9110 `quoted-string` body starting at `i = q-open + 1`.
+  ;; Returns `(q-close << 2) | qseen` (`bit 0` = multibyte UTF-8, `bit 1` = backslash escape) or `pack-err`.
+  (def- scan-quoted-body ((buf &u8-vec) (i i64) (end i64) (qseen i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (if (or (fx>= i end) (fx<= rem 0))
+      (pack-err -13 end)
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((fx= b 34) (fxor (fxshl i 2) qseen))
+          ((challenge-ctl? b) (pack-err -10 i))
+          ((fx= b 92)
+           (let ((p1 (fx+ i 1)))
+             (if (fx>= p1 end)
+               (pack-err -13 i)
+               (let ((eb (get-u8 buf p1)))
+                 (cond
+                   ((challenge-ctl? eb) (pack-err -10 p1))
+                   ((fx< eb 128)
+                    (scan-quoted-body buf (fx+ i 2) end (fxor qseen 2) (fx- rem 1)))
+                   (t
+                    (let ((w (utf8-step buf p1 end)))
+                      (if (fx<= w 0)
+                        (pack-err -8 p1)
+                        (scan-quoted-body buf (fx+ p1 w) end (fxor qseen 3) (fx- rem 1))))))))))
+          ((fx< b 128)
+           (scan-quoted-body buf (fx+ i 1) end qseen (fx- rem 1)))
+          (t
+           (let ((w (utf8-step buf i end)))
+             (if (fx<= w 0)
+               (pack-err -8 i)
+               (scan-quoted-body buf (fx+ i w) end (fxor qseen 1) (fx- rem 1)))))))))
+
+  ;; Count backslash escape prefixes inside a validated UTF-8 quoted body `buf[i..qe)`.
+  (def- count-quoted-escapes ((buf &u8-vec) (i i64) (qe i64) (acc i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (fx>= i qe) (fx<= rem 0)) acc)
+      ((fx= (get-u8 buf i) 92)
+       (count-quoted-escapes buf (fx+ i 2) qe (fx+ acc 1) (fx- rem 1)))
+      (t (count-quoted-escapes buf (fx+ i 1) qe acc (fx- rem 1)))))
+
+  ;; Reject byte at `pos` (`< end`) with CTL (`-10`), invalid UTF-8 (`-8`), or challenge syntax (`-13`).
+  (def- bad-challenge-byte ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (fx>= pos end)
+      (pack-err -13 end)
+      (let ((b (get-u8 buf pos)))
+        (cond
+          ((challenge-ctl? b) (pack-err -10 pos))
+          ((and (fx>= b 128) (fx<= (utf8-step buf pos end) 0)) (pack-err -8 pos))
+          (t (pack-err -13 pos))))))
+
+  ;; Parse `#auth-param` list in `WWW-Authenticate: Basic` challenge, refusing duplicate keys immediately left-to-right.
+  (def- scan-challenge-params ((buf &u8-vec) (pos i64) (end i64) (start i64)
+                               (seen-mask i64) (has-realm bool) (has-charset bool)
+                               (r-off i64) (r-raw i64) (r-unesc i64)
+                               (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (if (or (fx>= pos end) (fx<= rem 0))
+      (meta-fail meta -13 end)
+      (let ((ne (scan-tchars-loop buf pos end (fx- end pos))))
+        (if (fx= ne pos)
+          (meta-fail-packed meta (bad-challenge-byte buf pos end))
+          (let ((kind (classify-challenge-param buf pos ne)))
+            (if (or (and (fx= kind 1) has-realm)
+                    (and (fx= kind 2) has-charset))
+              (meta-fail meta -13 pos)
+              (let ((eq-pos (skip-ows-loop buf ne end (fx- end ne))))
+                (if (or (fx>= eq-pos end) (not (fx= (get-u8 buf eq-pos) 61)))
+                  (meta-fail-packed meta (bad-challenge-byte buf eq-pos end))
+                  (let ((val-pos (skip-ows-loop buf (fx+ eq-pos 1) end (fx- end (fx+ eq-pos 1)))))
+                    (cond
+                      ((fx>= val-pos end) (meta-fail meta -13 end))
+                      ((fx= kind 0)
+                       (let ((vb (get-u8 buf val-pos)))
+                         (cond
+                           ((challenge-ctl? vb) (meta-fail meta -10 val-pos))
+                           ((or (fx= vb 34) (tchar? vb)) (meta-fail meta -14 pos))
+                           (t (meta-fail-packed meta (bad-challenge-byte buf val-pos end))))))
+                      ((not (fx= (get-u8 buf val-pos) 34))
+                       (meta-fail-packed meta (bad-challenge-byte buf val-pos end)))
+                      (t
+                       (let ((qpack (scan-quoted-body buf (fx+ val-pos 1) end 0 (fx- end (fx+ val-pos 1)))))
+                         (if (fx< qpack 0)
+                           (meta-fail-packed meta qpack)
+                           (let ((q-close (fxshr qpack 2))
+                                 (qbits (fxand qpack 3)))
+                             (if (and (fx= kind 2) (not (is-utf8-token? buf (fx+ val-pos 1) q-close)))
+                               (meta-fail meta -14 val-pos)
+                               (let* ((qs (fx+ val-pos 1))
+                                      (raw-qlen (fx- q-close qs))
+                                      (esc-cnt (if (and (fx= kind 1) (fx= (fxand qbits 2) 2))
+                                                 (count-quoted-escapes buf qs q-close 0 raw-qlen)
+                                                 0))
+                                      (nr-off (if (fx= kind 1) qs r-off))
+                                      (nr-raw (if (fx= kind 1) raw-qlen r-raw))
+                                      (nr-unesc (if (fx= kind 1) (fx- raw-qlen esc-cnt) r-unesc))
+                                      (s1 (if (fx= (fxand qbits 1) 1) (fxor seen-mask 128) seen-mask))
+                                      (s2 (if (fx= (fxand qbits 2) 2) (fxor s1 512) s1))
+                                      (s3 (if (fx= kind 2) (fxor s2 256) s2))
+                                      (nh-realm (or has-realm (fx= kind 1)))
+                                      (nh-charset (or has-charset (fx= kind 2)))
+                                      (after-q (fx+ q-close 1)))
+                                 (if (fx>= after-q end)
+                                   (if nh-realm
+                                     (meta-write meta 0 -1 nr-off nr-raw nr-unesc -1 -1 -1 start 5 s3 0)
+                                     (meta-fail meta -13 end))
+                                   (let ((cpos (skip-ows-loop buf after-q end (fx- end after-q))))
+                                     (cond
+                                       ((fx>= cpos end) (meta-fail meta -13 after-q))
+                                       ((not (fx= (get-u8 buf cpos) 44))
+                                        (meta-fail-packed meta (bad-challenge-byte buf cpos end)))
+                                       (t
+                                        (let ((npos (skip-ows-loop buf (fx+ cpos 1) end (fx- end (fx+ cpos 1)))))
+                                          (if (fx>= npos end)
+                                            (meta-fail meta -13 end)
+                                            (scan-challenge-params buf npos end start s3 nh-realm nh-charset
+                                                                   nr-off nr-raw nr-unesc (fx- rem 1) meta)))))))))))))))))))))))
+
+  ;; Validate single `WWW-Authenticate: Basic realm="<quoted-string>"[, charset="UTF-8"]` challenge into `meta` (zero-GC).
+  ;; Returns only `meta` (untouched if length < 12); callers MUST pass `meta` of length >= 12 and check `basic-auth-meta-rc`.
+  (def basic-challenge-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                      (max-len i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12)
+      meta
+      (let ((pfx (scan-basic-prefix buf start end flags max-len)))
+        (if (fx< pfx 0)
+          (meta-fail-packed meta pfx)
+          (let ((pay-off (fxshr pfx 2))
+                (seen-pfx (fxand pfx 3)))
+            (scan-challenge-params buf pay-off end start seen-pfx nil nil -1 -1 -1
+                                   (fx+ (fx- end pay-off) 1) meta))))))
+
+  ;; Convenience wrapper validating `WWW-Authenticate: Basic` challenge; returns `0` or `-1..-4/-8/-10/-13/-14` (allocates 1 meta vec).
+  (def basic-challenge-validate ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    (basic-auth-meta-rc (basic-challenge-validate-into buf start end flags max-len (basic-auth-meta-new))))
+
+  ;; Convenience predicate returning `t` iff `buf[start..end)` is a valid `WWW-Authenticate: Basic` challenge (allocates 1 meta vec).
+  (def basic-challenge-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> bool
+    (fx= (basic-challenge-validate buf start end flags max-len) 0)))
