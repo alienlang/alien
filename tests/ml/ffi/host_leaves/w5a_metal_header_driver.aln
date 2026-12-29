@@ -1,0 +1,34 @@
+;;; The inline functions of ext/ml/rt_metal_ops.h that call the Wave 5A Metal leaves, for m18_w5a_small_headers_fs_test.aln.
+;;; The suite compiles the header with trapping UBSan and gives each function a second name, c_NAME. The header asserts the
+;;; layout and enumerators used here: statuses OK = 0 and ERR_OVERFLOW = -7, id kinds I32 = 1 and I64 = 2.
+
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c ids-ok "c_rt_metal_embed_ids_ok" ((ids c-ptr) (n u32) (vocab u32) (kind i32)) -> bool)
+(extern-c copy-check "c_rt_metal_copy3d_check" ((copy c-ptr) (src-elems u64) (dst-elems u64)) -> i32)
+(extern-c auto-split "c_rt_metal_sdpa_auto_split" ((rows-per-kv u64) (bh-kv u64)) -> u32)
+
+;; Whether one id of width bytes, at an odd address and at the very end of its block, is below vocab.
+(def- id-ok? ((id i64) (width i64) (vocab i64) (kind i64)) -> bool !ffi
+  (let ((p (k/zbuf (fx+ width 1))))
+    (if (fx= width 4) (ffi-write-i32 p 1 id) (ffi-write-i64 p 1 id))
+    (ids-ok (+ p 1) 1 vocab kind)))
+
+;; An RtMetalCopy3D of 2 by 3 by 4 elements: n0 and n1 share the first word, n2 and padding the second. The offset and two
+;; strides of the source follow, then those of the destination.
+(def- copy-of ((src-stride int)) -> int !ffi (k/i64s (list (fxor 2 (fxshl 3 32)) 4 0 src-stride 4 0 12 4)))
+
+(def main () -> i64 (!io !ffi)
+  (k/scope
+    (k/chk! "i64 id 7 of 8" (id-ok? 7 8 8 2))
+    (k/chk! "i64 id 7 of 7" (not (id-ok? 7 8 7 2)))
+    (k/chk! "i64 id -1" (not (id-ok? -1 8 8 2)))
+    (k/chk! "i32 id -1 with a vocabulary above 2^31" (not (id-ok? -1 4 3000000000 1)))
+    ;; The unsigned value of these bits, 2500000000, is in the vocabulary.
+    (k/chk! "i32 id -1794967296 with a vocabulary above 2^31" (not (id-ok? -1794967296 4 3000000000 1)))
+    (k/chk! "copy that fits" (fx= (copy-check (copy-of 12) 24 24) 0))
+    (k/chk! "source stride UINT64_MAX" (fx= (copy-check (copy-of (k/u64max)) 24 24) -7))
+    (k/chk! "split of UINT64_MAX rows for 1 head" (fx= (auto-split (k/u64max) 1) 1))
+    (k/chk! "split of UINT64_MAX rows for 0 heads" (fx= (auto-split (k/u64max) 0) 4)))
+  (print (cat "W5A_METAL_HEADER_PASSED checks=" (str (k/checks))))
+  0)

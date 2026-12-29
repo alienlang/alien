@@ -5,8 +5,6 @@
 ;;; names the dialect accepts, and reads every offset from that object's DWARF. The thread-local owner is the
 ;;; one variable both sides must share, so the driver defines it and the link takes this copy.
 
-(extern-leaf host_fe_all "w7a_fe_all" () -> i64)
-(extern-leaf host_fe_inexact "w7a_fe_inexact" () -> i64)
 (extern-leaf dyn_dispatch "w7a_dyn_dispatch" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64)
 (extern-leaf alloc_slot "w7a_alloc_slot" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)) -> i64)
 (extern-leaf lookup_handle "w7a_lookup_handle" ((a0 i64) (a1 i64)) -> i64)

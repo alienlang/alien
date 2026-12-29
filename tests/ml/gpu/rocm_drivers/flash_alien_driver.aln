@@ -1,0 +1,33 @@
+;;; FlashAttention for ragged batches through the Alien function behind the C ABI, on the HIP stand-in of libhip.als. Its
+;;; causal flag has 64 bits here, so 2^32 must not pass for 0. Also checks what the stand-in itself refuses.
+
+(import rocm_c_abi :as rocm)
+(import w18_pure_drivers.driver_kit :as k)
+(import rocm_drivers.standin :as hip)
+
+;; Address of device buffer n, 1 MiB each, with the top byte tag.
+(def- buffer ((tag i64) (n i64)) -> int (+ (* tag 72057594037927936) (* n 1048576)))
+;; 2 sequences and 8 tokens for 2 heads of 64 channels.
+(def- attend ((tag i64) (causal i64)) -> i64 !ffi
+  (rocm/rocm-embed-flash-varlen-bf16
+    (buffer tag 1) (buffer tag 2) (buffer tag 3) 1024 (buffer tag 4) 1024 (buffer tag 5) 16 (buffer tag 6)
+    2 2 8 8 64 0.125 causal 0))
+
+(def main () -> i64 (!io !ffi !try)
+  (k/each (tag (list 0 180))
+    (k/each (causal (list 4294967296 -1 2))
+      (let ((rc (attend tag causal)))
+        (k/chk! (cat "causal = " (str causal) ": " (str rc)) (and (fx= rc -1) (fx= (hip/launches) 0) (fx= (hip/rows) 0))))))
+  (hip/check-needs-init! 65536)
+  (hip/check-handles! 0)
+  (hip/check-handles! 180)
+  (hip/check-reset!)
+  ;; The ROCm layer cannot hold a handle of 2^60 or more. It must then stop before a launch, never launch by a cut handle.
+  ;; This comes last, because the error leaves its lock taken.
+  (hip/tag! 180)
+  (let* ((row (hip/rows)) (old (hip/launches)) (r (xa-try (lambda () (attend 0 1)))) (new (fx- (hip/launches) old)))
+    (k/chk! (cat "tagged handles: " (str r) "\n" (hip/trace row))
+      (fx= new (if (and (eq (at r 0) 'ok) (fx= (at r 1) 0)) 2 0))))
+  (k/chk! "all blocks freed" (fx= (k/live-blocks) 0))
+  (print (cat "FLASH_ALIEN_DRIVER_PASSED checks=" (str (k/checks))))
+  0)

@@ -155,32 +155,37 @@
       (progn (print "[PASS] Symbol hygiene: 0 UND, 53 GLOBAL HIDDEN exports (15+14+24) across host & AArch64 ELF64") t)
       nil)))
 
+;; What the preprocessor says about headers with the leaf guards defs, or "" when it accepts them. Clang stops at 20
+;; errors, so a full compile could end before it reaches the #error.
+(def- preprocess-errors ((cc (list str)) (defs (list str)) (headers (list str))) -> str !exec
+  (let ((r (sh/exec-cmd (append cc (list "-std=c11" "-E" "-Iext/ml") defs (includes headers)
+                                (list "-x" "c" "/dev/null" "-o" "/dev/null")) "")))
+    (if (fx= (at r 0) 0) "" (cat "rc=" (str (at r 0)) " " (at r 2)))))
+(def- includes ((headers (list str))) -> (list str)
+  (if (null headers) nil (cons "-include" (cons (car headers) (includes (cdr headers))))))
+(def- without ((x str) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) x) (cdr xs)) (t (cons (car xs) (without x (cdr xs))))))
+
+;; Whether headers preprocess with every leaf guard, but not without the Wave 7A one, which the #error must name.
+(def- guarded! ((cc (list str)) (headers (list str))) -> bool (!io !exec)
+  (let* ((defs (rb/cpu-leaf-defs)) (all (preprocess-errors cc defs headers))
+         (less (preprocess-errors cc (without "-DALIEN_ML_HAVE_W7A_LEAVES" defs) headers)) (nm (car (reverse headers))))
+    (and (chk! (cat nm " must preprocess with every leaf guard: " all) (equal all ""))
+         (chk! (cat nm " must #error without ALIEN_ML_HAVE_W7A_LEAVES: " less) (s/contains less "requires -DALIEN_ML_HAVE_W7A_LEAVES")))))
+
 ;; Verifies both rt_dyn_emb.h and rt_parquet_ops.h fail closed with #error without -DALIEN_ML_HAVE_W7A_LEAVES.
-(def- verify-fail-closed-guards! ((cc (list str)) (tmp str)) -> bool (!io !fs !exec)
-  (let* ((f1 (sh/path-join tmp "no_w7a_de.c"))
-         (f2 (sh/path-join tmp "no_w7a_pq.c"))
-         (_w1 (write-file f1 "#include \"rt_common.h\"\n#include \"rt_dyn_emb.h\"\n"))
-         (_w2 (write-file f2 "#include \"rt_common.h\"\n#include \"rt_featprep_ops.h\"\n#include \"rt_parquet_ops.h\"\n"))
-         (defs (list "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES"
-                     "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
-                     "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES"
-                     "-DALIEN_ML_HAVE_C8B_LEAVES"))
-         (r1 (sh/exec-cmd (append (append cc (list "-std=c11" "-fsyntax-only" "-Iext/ml")) defs (list f1)) ""))
-         (r2 (sh/exec-cmd (append (append cc (list "-std=c11" "-fsyntax-only" "-Iext/ml")) defs (list f2)) "")))
-    (if (and (chk! "rt_dyn_emb.h must #error without ALIEN_ML_HAVE_W7A_LEAVES"
-                   (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "ALIEN_ML_HAVE_W7A_LEAVES")))
-             (chk! "rt_parquet_ops.h must #error without ALIEN_ML_HAVE_W7A_LEAVES"
-                   (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "ALIEN_ML_HAVE_W7A_LEAVES"))))
-      (progn (print "[PASS] Fail-closed #error guards verified for rt_dyn_emb.h and rt_parquet_ops.h") t)
-      nil)))
+(def- verify-fail-closed-guards! ((cc (list str))) -> bool (!io !exec)
+  (if (and (guarded! cc (list "rt_common.h" "rt_dyn_emb.h"))
+           (guarded! cc (list "rt_common.h" "rt_featprep_ops.h" "rt_parquet_ops.h")))
+    (progn (print "[PASS] Fail-closed #error guards verified for rt_dyn_emb.h and rt_parquet_ops.h") t)
+    nil))
 
 ;; A driver build failure stops the leg, because later steps would only report it again.
 (def- dchk! ((msg str) (ok bool)) -> bool !io
   (if ok t (error (cat "FAIL: " msg))))
 
 ;; The drivers below are Typed Alien-S parts in w7a_pure_drivers/, joined into one module per gate
-;; because the dialect compiles one file. This suite holds no C driver or reference function in a string: the
-;; only C it compiles is the production runtime itself, plus the fail-closed header check in Gate 1.
+;; because the dialect compiles one file. The only C that this suite compiles is the production runtime itself.
 
 ;; Text of one driver part, ending in a blank line.
 (def- driver-part ((name str)) -> str !fs-ro
@@ -253,7 +258,7 @@
          (obj (sh/path-join tmp (cat stem ".o")))
          (exe (sh/path-join tmp stem))
          (_w (write-file src text))
-         (cr (sh/exec-cmd (list al "--alien-s" "--file" src opt "--allow-fp-simd" "--allow-static-mut" "--allow-tls"
+         (cr (sh/exec-cmd (list al "--alien-s" "--target" (ch/host-target) "--file" src opt "--allow-fp-simd" "--allow-static-mut" "--allow-tls"
                                 "--allow-extern-leaf" (string-join (extern-allow text 0 nil) ",")
                                 "--out-obj" obj) ""))
          (_ck (dchk! (cat "driver " stem " compile failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
@@ -272,124 +277,69 @@
     (dchk! (cat what " failed: " (at r 1) (at r 2))
           (and (fx= (at r 0) 0) (s/contains (at r 1) marker)))))
 
-;; The production legs drives production structures by byte offset, and it takes every offset, size and enum value from
-;; the DWARF of the production object the gate just compiled. A layout change therefore moves the driver with
-;; it, and a field that disappears fails the gate instead of leaving a stale number behind.
+;; The production legs drive production structures by byte offset. Every offset, size and enumerator comes from the DWARF
+;; of the production object that the gate just compiled, and host constants from the C headers. A layout change therefore
+;; moves the driver with it, and a field that disappears fails the gate instead of leaving a stale number behind.
 
-;; Decimal integer that follows marker at or after from, or -1 when the marker is absent.
-(def- dwarf-int ((dump str) (marker str) (from i64)) -> i64
-  (let ((k (string-find dump marker from)))
-    (if (fx< k 0) -1 (dwarf-int-at dump (fx+ k (len marker)) 0 0))))
+;; Each word that the drivers use, as its Alien-S name and the query of layout_table.aln that answers it.
+(def- layout-queries () -> (list (pair str str))
+  '(("sz_state" . "sizeof RtState") ("st_is_cuda" . "RtState.is_cuda") ("st_slots" . "RtState.slots")
+    ("st_active" . "RtState.active_handles") ("st_handle_seed" . "RtState.handle_seed")
+    ("st_free_head" . "RtState.free_slot_head") ("st_last_slot" . "RtState.last_new_slot")
+    ("st_arena_ptr" . "RtState.arena_bind_ptr") ("st_arena_n" . "RtState.arena_bind_nbytes") ("st_dir_fd" . "RtState.dir_fd")
+    ("sz_slot" . "sizeof RtSlot") ("sl_host" . "RtSlot.host_ptr") ("sl_nbytes" . "RtSlot.nbytes")
+    ("sz_dyn" . "sizeof RtDynEmb") ("dy_in_use" . "RtDynEmb.in_use") ("dy_gen" . "RtDynEmb.gen") ("dy_owner" . "RtDynEmb.owner")
+    ("dy_total" . "RtDynEmb.total_bytes") ("dy_max_rows" . "RtDynEmb.max_rows") ("dy_dim" . "RtDynEmb.dim")
+    ("dy_dtype" . "RtDynEmb.dtype") ("dy_policy" . "RtDynEmb.evict_policy") ("dy_w_bytes" . "RtDynEmb.w_bytes")
+    ("dy_ht_cap" . "RtDynEmb.ht_cap") ("dy_size" . "RtDynEmb.size") ("dy_tick" . "RtDynEmb.clock_tick") ("dy_hits" . "RtDynEmb.hits")
+    ("dy_weights" . "RtDynEmb.weights") ("dy_ht_slots" . "RtDynEmb.ht_slots") ("dy_exact" . "RtDynEmb.exact_bytes")
+    ("sz_reader" . "sizeof PqReader") ("rd_fd" . "PqReader.fd") ("rd_file_size" . "PqReader.file_size")
+    ("rd_cached" . "PqReader.cached") ("rd_buf" . "PqReader.buf") ("rd_data_end" . "PqReader.data_end")
+    ("sz_pqbuf" . "sizeof PqBuf") ("sz_work" . "sizeof PqWork") ("wk_buf" . "PqWork.buf") ("wk_n" . "PqWork.n")
+    ("wk_skip" . "PqWork.skip") ("wk_keep" . "PqWork.keep") ("wk_at" . "PqWork.at") ("sz_pathref" . "sizeof RtPathRef")
+    ("pj_mode" . "PqProject.mode") ("pj_buckets" . "PqProject.buckets")
+    ("pq_i32" . "PQ_I32") ("pq_i64" . "PQ_I64") ("pq_f64" . "PQ_F64") ("pp_dense" . "PP_DENSE") ("pp_prep" . "PP_PREP")
+    ("pq_ok" . "PQ_OK") ("pq_invalid" . "PQ_INVALID") ("pq_fill" . "PQ_FILL")
+    ("host_fe_all" . "FE_ALL_EXCEPT") ("host_fe_inexact" . "FE_INEXACT") ("host_o_directory" . "O_DIRECTORY")))
+(def- cdrs ((xs (list (pair str str)))) -> (list str) (if (null xs) nil (cons (cdr (car xs)) (cdrs (cdr xs)))))
 
-;; Integer at i, skipping the punctuation and spaces readelf puts before it. Readelf prints a large size or
-;; offset in hex and a small one in decimal, so both spellings count.
-(def- dwarf-int-at ((dump str) (i i64) (acc i64) (seen i64)) -> i64
-  (let ((c (at dump i)))
-    (cond
-      ((and (fx= seen 0) (fx= c 48) (fx= (at dump (fx+ i 1)) 120)) (dwarf-hex dump (fx+ i 2) 0))
-      ((and (fx>= c 48) (fx<= c 57))
-       (dwarf-int-at dump (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) 1))
-      ((fx= seen 1) acc)
-      ((fx= c 45) (fx- 0 (dwarf-int-at dump (fx+ i 1) 0 0)))
-      (t (dwarf-int-at dump (fx+ i 1) acc seen)))))
+;; Alien-S definitions of the words in qs from the answers, one line "query|value|size" each in the same order.
+(def- layout-defs ((qs (list (pair str str))) (lines (list str))) -> str
+  (if (and (null qs) (null lines)) ""
+    (let ((f (s/split-str (car lines) "|")))
+      (if (not (equal (nth 0 f) (cdr (car qs)))) (error (cat "production layout: no answer to " (cdr (car qs)))) nil)
+      (cat "(def- " (car (car qs)) " () -> i64 (return " (nth 1 f) "))\n" (layout-defs (cdr qs) (cdr lines))))))
 
-;; Hex integer at i.
-(def- dwarf-hex ((dump str) (i i64) (acc i64)) -> i64
-  (let ((c (at dump i)))
-    (cond
-      ((and (fx>= c 48) (fx<= c 57)) (dwarf-hex dump (fx+ i 1) (fx+ (fx* acc 16) (fx- c 48))))
-      ((and (fx>= c 97) (fx<= c 102)) (dwarf-hex dump (fx+ i 1) (fx+ (fx* acc 16) (fx- c 87))))
-      ((and (fx>= c 65) (fx<= c 70)) (dwarf-hex dump (fx+ i 1) (fx+ (fx* acc 16) (fx- c 55))))
-      (t acc))))
+;; Runs argv and returns its output; any status but 0 stops the leg.
+(def- must! ((what str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (dchk! (cat what " failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
 
-;; Where the structure behind a type name starts in the dump. A named structure carries its size next to its
-;; name, while a typedef points at an anonymous structure elsewhere.
-(def- dwarf-struct ((dump str) (name str)) -> i64
-  (let* ((k (string-find dump (cat ": " name "\n") 0))
-         (_k (if (fx< k 0) (error (cat "The production legs: DWARF has no type " name)) k))
-         (sz (string-find dump "DW_AT_byte_size" k))
-         (ty (string-find dump "DW_AT_type" k)))
-    (if (and (fx>= sz 0) (fx< sz ty)) k
-      (let* ((a (string-find dump "<0x" ty))
-             (b (string-find dump ">" a))
-             (die (string-find dump (cat "<" (sub dump (fx+ a 3) b) ">:") 0)))
-        (if (fx< die 0) (error (cat "The production legs: DWARF structure for " name " not found")) die)))))
+;; The production leaves, built by the same helper the daemon uses. The old leg globbed a build directory
+;; that a fresh worktree doesn't have, so it couldn't run there at all.
+(def- leaf-objs () -> (list str) (!fs !fs-ro !exec)
+  (rb/cpu-leaf-objs "."))
 
-;; End of a structure block: its sibling DIE when DWARF names one, else the next top-level DIE.
-(def- dwarf-end ((dump str) (blk i64)) -> i64
-  (let* ((nxt (string-find dump "\n <1><" (fx+ (string-find dump "DW_AT_byte_size" blk) 1)))
-         (sb (string-find dump "DW_AT_sibling" blk)))
-    (if (or (fx< sb 0) (and (fx>= nxt 0) (fx> sb nxt))) (if (fx< nxt 0) (len dump) nxt)
-      (let* ((a (string-find dump "<0x" sb))
-             (b (string-find dump ">" a))
-             (e (string-find dump (cat "<" (sub dump (fx+ a 3) b) ">:") blk)))
-        (if (fx< e 0) (len dump) e)))))
-
-;; Size of a structure, or the offset of one member when field names one. The member search stops at the
-;; end of this structure, so a same-named member of a later structure fails closed instead of answering.
-(def- dwarf-field ((dump str) (name str) (field str)) -> i64
-  (let ((blk (dwarf-struct dump name)))
-    (if (equal field "") (dwarf-int dump "DW_AT_byte_size" blk)
-      (let ((k (string-find dump (cat ": " field "\n") blk)))
-        (if (or (fx< k 0) (fx>= k (dwarf-end dump blk)))
-          (error (cat "The production legs: DWARF has no member " name "." field))
-          (dwarf-int dump "DW_AT_data_member_location" k))))))
-
-;; Value of one enumerator.
-(def- dwarf-enum ((dump str) (name str)) -> i64
-  (let ((k (string-find dump (cat ": " name "\n") 0)))
-    (if (fx< k 0) (error (cat "The production legs: DWARF has no enumerator " name))
-      (dwarf-int dump "DW_AT_const_value" k))))
-
-;; Alien-S definitions for the named layout words, each read from the dump.
-(def- layout-defs ((dump str) (rows (list (list str))) (acc str)) -> str
-  (if (null rows) acc
-    (let* ((r (car rows))
-           (v (if (equal (nth 1 r) "enum")
-                (dwarf-enum dump (nth 2 r))
-                (dwarf-field dump (nth 1 r) (nth 2 r)))))
-      (if (fx< v 0) (error (cat "The production legs: bad DWARF value for " (nth 0 r)))
-        (layout-defs dump (cdr rows)
-                     (cat acc "(def- " (nth 0 r) " () -> i64 (return " (str v) "))\n"))))))
-
-
-;; Every production layout word the probe and white-box drivers use, from this build's DWARF.
-(def- prod-layout ((dump str)) -> str
-  (cat ";;; Generated by the suite from the DWARF of the production object it just compiled.\n"
-       (layout-defs dump
-         (list (list "sz_state" "RtState" "") (list "st_is_cuda" "RtState" "is_cuda")
-               (list "st_slots" "RtState" "slots") (list "st_active" "RtState" "active_handles")
-               (list "st_handle_seed" "RtState" "handle_seed")
-               (list "st_free_head" "RtState" "free_slot_head")
-               (list "st_last_slot" "RtState" "last_new_slot")
-               (list "st_arena_ptr" "RtState" "arena_bind_ptr")
-               (list "st_arena_n" "RtState" "arena_bind_nbytes")
-               (list "st_dir_fd" "RtState" "dir_fd")
-               (list "sz_slot" "RtSlot" "") (list "sl_host" "RtSlot" "host_ptr")
-               (list "sl_nbytes" "RtSlot" "nbytes")
-               (list "sz_dyn" "RtDynEmb" "") (list "dy_in_use" "RtDynEmb" "in_use")
-               (list "dy_gen" "RtDynEmb" "gen") (list "dy_owner" "RtDynEmb" "owner")
-               (list "dy_total" "RtDynEmb" "total_bytes") (list "dy_max_rows" "RtDynEmb" "max_rows")
-               (list "dy_dim" "RtDynEmb" "dim") (list "dy_dtype" "RtDynEmb" "dtype")
-               (list "dy_policy" "RtDynEmb" "evict_policy") (list "dy_w_bytes" "RtDynEmb" "w_bytes")
-               (list "dy_ht_cap" "RtDynEmb" "ht_cap") (list "dy_size" "RtDynEmb" "size")
-               (list "dy_tick" "RtDynEmb" "clock_tick") (list "dy_hits" "RtDynEmb" "hits")
-               (list "dy_weights" "RtDynEmb" "weights") (list "dy_ht_slots" "RtDynEmb" "ht_slots")
-               (list "dy_exact" "RtDynEmb" "exact_bytes")
-               (list "sz_reader" "PqReader" "") (list "rd_fd" "PqReader" "fd")
-               (list "rd_file_size" "PqReader" "file_size") (list "rd_cached" "PqReader" "cached")
-               (list "rd_buf" "PqReader" "buf") (list "rd_data_end" "PqReader" "data_end")
-               (list "sz_pqbuf" "PqBuf" "") (list "sz_work" "PqWork" "")
-               (list "wk_buf" "PqWork" "buf") (list "wk_n" "PqWork" "n")
-               (list "wk_skip" "PqWork" "skip") (list "wk_keep" "PqWork" "keep")
-               (list "wk_at" "PqWork" "at") (list "sz_pathref" "RtPathRef" "")
-               (list "pj_mode" "PqProject" "mode") (list "pj_buckets" "PqProject" "buckets")
-               (list "pq_i32" "enum" "PQ_I32") (list "pq_i64" "enum" "PQ_I64")
-               (list "pq_f64" "enum" "PQ_F64") (list "pp_dense" "enum" "PP_DENSE")
-               (list "pp_prep" "enum" "PP_PREP") (list "pq_ok" "enum" "PQ_OK")
-               (list "pq_invalid" "enum" "PQ_INVALID") (list "pq_fill" "enum" "PQ_FILL"))
-         "")
-       "(def- max_slots () -> i64 (return 32768))\n"))
+;; Every layout word as Alien-S text, for the production object obj. The reader needs final DWARF, so on ELF the object is
+;; first linked with the leaves but no library; the image never runs. Mach-O objects have final DWARF. The production
+;; headers assert that RT_MAX_SLOTS is 32768 and that a PqView has 72 bytes.
+(def- prod-layout! ((cc (list str)) (obj str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((image (if (darwin-p) obj (cat obj ".image"))) (macros (cat obj ".macros")) (out (cat obj ".layout")))
+    (if (darwin-p) nil
+      (must! "production image link"
+        (append cc (list "-no-pie" "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-Wl,-e,0" obj) (leaf-objs)
+                    (list "-o" image))))
+    (write-file macros
+      (must! "host constants"
+        (append cc (list "-D_POSIX_C_SOURCE=200809L" "-E" "-dM" "-include" "fenv.h" "-include" "fcntl.h" "-x" "c" "/dev/null"))))
+    (must! "production layout"
+      (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                    "tests/ml/llm/cuda_abi_drivers/layout_table.aln" image macros out)
+              (cdrs (layout-queries))))
+    (cat ";;; Generated by the suite from the production object that it just compiled.\n"
+         (layout-defs (layout-queries) (s/split-lines (read-file out)))
+         "(def- max_slots () -> i64 (return 32768))\n")))
 
 ;; Symbols the drivers call, as production name and the name the dialect accepts.
 (def- prod-symbols () -> (list (list str))
@@ -405,38 +355,24 @@
         (list "rt_pg_resolve" "w7a_pg_resolve") (list "rt_pg_release" "w7a_pg_release")
         (list "main" "w7a_daemon_main")))
 
-;; Objcopy flags that expose and rename those symbols.
-(def- prod-flags ((rows (list (list str))) (acc (list str))) -> (list str)
-  (if (null rows) acc
-    (prod-flags (cdr rows)
-      (append acc (list (cat "--redefine-sym=" (nth 0 (car rows)) "=" (nth 1 (car rows)))
-                        (cat "--globalize-symbol=" (nth 1 (car rows))))))))
+;; Objcopy flags for each of rows: --redefine-sym=OLD=NEW, or --globalize-symbol=NEW.
+(def- redefine-flags ((rows (list (list str)))) -> (list str)
+  (if (null rows) nil (cons (cat "--redefine-sym=" (nth 0 (car rows)) "=" (nth 1 (car rows))) (redefine-flags (cdr rows)))))
+(def- globalize-flags ((rows (list (list str)))) -> (list str)
+  (if (null rows) nil (cons (cat "--globalize-symbol=" (nth 1 (car rows))) (globalize-flags (cdr rows)))))
 
 ;; Compile the production runtime as it ships, expose what the drivers need, and return its object and
 ;; layout. Clang at any level may specialize a static to its callers, so these legs stay at the -O0 the
 ;; white-box leg always used, where every static keeps its real interface.
 (def- build-prod! ((cc (list str)) (tmp str) (stem str) (extra (list str))) -> (list str) (!io !fs !fs-ro !exec)
-  (let* ((obj (sh/path-join tmp (cat stem ".o")))
-         (dump-f (sh/path-join tmp (cat stem ".dwarf")))
-         (oc (or (sh/which "objcopy") (sh/which "llvm-objcopy")))
-         (re (sh/which "readelf"))
-         (cr (sh/exec-cmd (append (append cc extra
-                                    (list "-std=c11" "-O0" "-g" "-w" "-I." "-I" (sh/abs-path "ext/ml")))
-                                  (rb/cpu-leaf-defs)
-                                  (list "-c" "ext/ml/alien_ml_rt.c" "-o" obj)) ""))
-         (_c (dchk! (cat "production build failed: " (at cr 2)) (fx= (at cr 0) 0)))
-         (gr (sh/exec-cmd (append (list (str oc)) (prod-flags (prod-symbols) nil) (list obj)) ""))
-         (_g (dchk! (cat "production objcopy failed: " (at gr 2)) (fx= (at gr 0) 0)))
-         (dr (sh/exec-cmd (list "/bin/sh" "-c" "\"$1\" --debug-dump=info \"$2\" > \"$3\" 2>/dev/null"
-                                "--" (str re) obj dump-f) ""))
-         (_d (dchk! (cat "production readelf failed: " (at dr 2)) (fx= (at dr 0) 0))))
-    (list obj (prod-layout (read-file dump-f)))))
-
-;; The production leaves, built by the same helper the daemon uses. The old leg globbed a build directory
-;; that a fresh worktree doesn't have, so it couldn't run there at all.
-(def- leaf-objs () -> (list str) (!fs !fs-ro !exec)
-  (rb/cpu-leaf-objs "."))
-
+  (let* ((obj (sh/path-join tmp (cat stem ".o"))) (oc (str (or (sh/which "objcopy") (sh/which "llvm-objcopy")))))
+    (must! "production build"
+      (append cc extra (list "-std=c11" "-O0" "-gdwarf-4" "-w" "-I." "-I" (sh/abs-path "ext/ml")) (rb/cpu-leaf-defs)
+              (list "-c" "ext/ml/alien_ml_rt.c" "-o" obj)))
+    ;; llvm-objcopy looks up the symbols to globalize by their old names, so that takes a run of its own.
+    (must! "production symbol names" (cons oc (append (redefine-flags (prod-symbols)) (list obj))))
+    (must! "production symbol visibility" (cons oc (append (globalize-flags (prod-symbols)) (list obj))))
+    (list obj (prod-layout! cc obj))))
 
 ;; Run one driver under Memcheck when Valgrind is there, keeping its argument.
 (def- memcheck! ((exe str) (arg str) (marker str) (what str) (leaks bool)) -> bool (!io !fs !fs-ro !exec)
@@ -451,8 +387,7 @@
               (and (fx= (at vr 0) 0) (s/contains (at vr 1) marker)))))))
 
 ;; Tools the production legs need.
-(def- prod-tools-p () -> bool (!fs-ro !exec)
-  (and (stringp (or (sh/which "objcopy") (sh/which "llvm-objcopy"))) (stringp (sh/which "readelf"))))
+(def- prod-tools-p () -> bool (!fs-ro !exec) (stringp (or (sh/which "objcopy") (sh/which "llvm-objcopy"))))
 
 ;; The direct leaf driver and the live header probe. No C file is instrumented in the leaf leg, so it claims
 ;; no sanitizer pass; the trapping UBSan build it replaces covered only its own C driver, because the leaves
@@ -472,45 +407,20 @@
 (memcheck! exe "" "W7A_ORACLE_OK" "leaf driver" t)))))
 
 
-;; The only C these legs compile: a by-value bridge for the 72-byte view Typed Alien-S can't pass, plus
-;; the host constants whose values differ by architecture and operating system.
-(def- bridge-obj! ((cc str) (tmp str)) -> str (!io !fs !exec)
-  (let* ((src (sh/path-join tmp "w7a_bridge.c"))
-         (obj (sh/path-join tmp "w7a_bridge.o"))
-         (_w (write-file src (cat
-           "#define _POSIX_C_SOURCE 200809L\n"
-           "#include <stdint.h>\n"
-           "#include <string.h>\n"
-           "#include <fenv.h>\n"
-           "#include <fcntl.h>\n"
-           "typedef struct { uint64_t w[9]; } W7aView;\n"
-           "_Bool w7a_pq_emit_dense(int t, W7aView v, const void *p,\n"
-           "                         uint64_t s, uint64_t n, float *o, uint64_t st);\n"
-           "int64_t w7a_emit_bridge(int64_t t, const void *v, const void *p,\n"
-           "                        int64_t s, int64_t n, void *o, int64_t st) {\n"
-           "    W7aView x;\n"
-           "    memcpy(&x, v, sizeof(x));\n"
-           "    return w7a_pq_emit_dense((int)t, x, p, (uint64_t)s,\n"
-           "                              (uint64_t)n, o, (uint64_t)st);\n"
-           "}\n"
-           "int64_t w7a_fe_all(void) { return FE_ALL_EXCEPT; }\n"
-           "int64_t w7a_fe_inexact(void) { return FE_INEXACT; }\n"
-           "int64_t w7a_o_directory(void) { return O_DIRECTORY; }\n")))
-         (r (sh/exec-cmd (list cc "-std=c11" "-O1" "-c" src "-o" obj) "")))
-    (dchk! (cat "ABI bridge failed: " (at r 2)) (fx= (at r 0) 0))
-    obj))
+;; Driver part that passes a PqView by value on this host.
+(def- view-part () -> str !exec (if (s/starts-with (ch/host-target) "x86-64") "view_x86_64" "view_aarch64"))
 
 ;; The probe against production code carrying trapping UBSan, then under Memcheck.
 (def- verify-probe! ((cc (list str)) (tmp str) (odir str) (al str)) -> bool (!io !fs !fs-ro !exec !try)
   (if (not (prod-tools-p))
-    (progn (print "[SKIP] rt_parquet_ops.h probe: objcopy or readelf not found, so production statics and DWARF layout are unavailable") t)
+    (progn (print "[SKIP] rt_parquet_ops.h probe: objcopy not found, so production statics are unavailable") t)
     (let* ((ub (ch/ubsan-cc-command))
            (use-ub (pairp ub))
            (prod (build-prod! (if use-ub ub cc) tmp "w7a_prod_probe"
                    (if use-ub (append (ch/ubsan-trap-flags) (list "-fstack-protector-all")) nil)))
-           (exe (build-driver! tmp al (car cc) "w7a_probe" (list "common" "leaves" "probe") (nth 1 prod)
+           (exe (build-driver! tmp al (car cc) "w7a_probe" (list "common" "leaves" (view-part) "probe") (nth 1 prod)
                   "probe_entry" "-O1"
-                  (append (list (nth 0 prod) (bridge-obj! (car cc) tmp) (sh/path-join odir "rt_dyn_emb_leaves.o")) (leaf-objs))
+                  (append (list (nth 0 prod) (sh/path-join odir "rt_dyn_emb_leaves.o")) (leaf-objs))
                   (list "-Wl,--allow-multiple-definition"))))
       (and (run-driver! exe "W7A_HDR_PROBE_OK" "header probe")
            (progn
@@ -522,12 +432,12 @@
 ;; The registry white-box leg, with the guarded allocation and a Memcheck run.
 (def- verify-whitebox! ((cc (list str)) (tmp str) (odir str)) -> bool (!io !fs !fs-ro !exec !try)
   (if (not (prod-tools-p))
-    (progn (print "[SKIP] rt_parquet_ops.h probe and rt_dyn_emb.h white-box: objcopy or readelf not found, so production statics and DWARF layout are unavailable") t)
+    (progn (print "[SKIP] rt_parquet_ops.h probe and rt_dyn_emb.h white-box: objcopy not found, so production statics are unavailable") t)
     (let* ((al (if (sh/file-p "build/alien") "build/alien" (str (sh/which "alien"))))
            (prod (build-prod! cc tmp "w7a_prod_wb" nil))
            (exe (build-driver! tmp al (car cc) "w7a_whitebox" (list "common" "leaves" "whitebox") (nth 1 prod)
                   "whitebox_entry" "-O1"
-                  (append (list (nth 0 prod) (bridge-obj! (car cc) tmp) (sh/path-join odir "rt_dyn_emb_leaves.o")) (leaf-objs))
+                  (append (list (nth 0 prod) (sh/path-join odir "rt_dyn_emb_leaves.o")) (leaf-objs))
                   (list "-Wl,--allow-multiple-definition"
                         "-Wl,--wrap=malloc" "-Wl,--wrap=free"
                         "-Wl,--defsym=__wrap_malloc=w7a_malloc_wrap"
@@ -880,7 +790,7 @@
              (_pb (if ok-b (print "[PASS] Built & --strict-unpriv verified host + AArch64 ELF64 + AArch64 Mach-O64 W7A leaves") nil))
              (ok (and ok-b
                       (verify-symbol-hygiene! od-host od-a64)
-                      (verify-fail-closed-guards! cc tmp)
+                      (verify-fail-closed-guards! cc)
                       (verify-oracle! cc tmp od-host)
                       (verify-live-daemon-e2e! tmp)
                       (verify-whitebox! cc tmp od-host))))

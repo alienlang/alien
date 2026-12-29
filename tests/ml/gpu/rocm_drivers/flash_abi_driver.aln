@@ -1,0 +1,65 @@
+;;; FlashAttention for ragged batches through the C ABI of libalien_rocm_rt.so, on the HIP stand-in of libhip.als. It
+;;; launches a validator and then the attention kernel, so a failure of the second launch must surface too.
+;;;
+;;; Memcheck cannot run this one. From its second call on, the ROCm layer passes its guard page to access(2) and expects
+;;; EFAULT, and Valgrind itself crashes when it reads the path there.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import rocm_drivers.standin :as hip)
+
+(extern-c flash "alien_embed_hip_flash_varlen_bf16"
+  ((q c-ptr) (key c-ptr) (v c-ptr) (qkv-cap i64) (o c-ptr) (out-cap i64) (cu-seqlens c-ptr) (cu-cap i64) (err-flag c-ptr)
+   (b i32) (h i32) (max-seqlen i32) (total-tokens i32) (d i32) (causal i32) (stream c-ptr)) -> i32)
+
+;; Address of device buffer n, 1 MiB each, with the top byte tag.
+(def- buffer ((tag i64) (n i64)) -> int (+ (* tag 72057594037927936) (* n 1048576)))
+;; 2 sequences and 8 tokens for 2 heads of 64 channels.
+(def- attend ((tag i64) (causal i64)) -> i64 !ffi
+  (flash (buffer tag 1) (buffer tag 2) (buffer tag 3) 1024 (buffer tag 4) 1024 (buffer tag 5) 16 (buffer tag 6)
+         2 2 8 8 64 causal 0))
+
+;; A call that must return want before it reaches HIP.
+(def- refused! ((what str) (tag i64) (causal i64) (want i64)) -> bool !ffi
+  (let* ((row (hip/rows)) (rc (attend tag causal)))
+    (k/chk! (cat what ": " (str rc)) (and (fx= rc want) (fx= (hip/launches) 0) (fx= (hip/rows) row)))))
+
+;; Fails unless the calls since row are exactly want.
+(def- traced! ((what str) (row i64) (want (list str))) -> bool !ffi
+  (let ((got (hip/trace row))) (k/chk! (cat what ":\n" got) (equal got (cat (string-join want "\n") "\n")))))
+
+;; What the first call does before its launches: start HIP, compile the module and look up its kernels in rows 14 to 20.
+(def- start-up () -> (list str)
+  (list "hipGetDevice" "hipStreamIsCapturing" "hipRuntimeGetVersion" "hiprtcVersion" "hipInit" "hipGetDeviceCount"
+        "hipGetDevicePropertiesR0600" "hiprtcCreateProgram" "hiprtcCompileProgram 7" "hiprtcGetCodeSize 7" "hiprtcGetCode 7"
+        "hiprtcDestroyProgram 7" "hipGetDevice" "hipModuleLoadData 7"
+        "hipModuleGetFunction 13" "hipFuncGetAttribute 14" "hipModuleGetFunction 13" "hipFuncGetAttribute 16"
+        "hipModuleGetFunction 13" "hipFuncGetAttribute 18" "hipModuleGetFunction 13" "hipFuncGetAttribute 20"))
+
+(def main () -> i64 (!io !ffi)
+  (k/each (tag (list 0 180))
+    (refused! "causal = 2" tag 2 -1)
+    (refused! "causal = -1" tag -1 -1))
+  ;; ROCM-ERR-OOB: the ROCm layer takes no address of 2^60 or more.
+  (refused! "tagged addresses" 180 1 -15)
+  (hip/fail! 2)
+  (let ((rc (attend 0 1))) (k/chk! (cat "second launch fails: " (str rc)) (and (fx= rc -2) (fx= (hip/launches) 2))))
+  (traced! "calls when the second launch fails" 0
+    (append (start-up) (list "hipModuleLaunchKernel 20" "hipGetDevice" "hipStreamIsCapturing" "hipModuleLaunchKernel 16=1")))
+  (k/chk! "kernels of the module"
+    (equal (hip/kernels (list 14 16 18 20))
+           (list "alien_embed_hip_rmsnorm_bf16" "alien_embed_hip_flash_varlen_bf16" "alien_embed_hip_pool_bf16"
+                 "alien_embed_hip_validate_cu_seqlens")))
+  (hip/fail! 0)
+  (let* ((row (hip/rows)) (rc (attend 0 1)))
+    (k/chk! (cat "recovery: " (str rc)) (and (fx= rc 0) (fx= (hip/launches) 4)))
+    (traced! "calls of the recovery" row
+      (list "hipGetDevice" "hipStreamIsCapturing" "hipModuleLaunchKernel 20" "hipGetDevice" "hipStreamIsCapturing"
+            "hipModuleLaunchKernel 16")))
+  ;; The scale is 1 / sqrt(64).
+  (k/chk! "launch of the attention kernel"
+    (hip/launched? 16 (list 1 2 2 256 1 1 0)
+      (list (list 64 (buffer 0 1)) (list 64 (buffer 0 2)) (list 64 (buffer 0 3)) (list 64 (buffer 0 4)) (list 64 (buffer 0 5))
+            (list 32 2) (list 32 2) (list 32 8) (list 32 8) (list 32 64) (list 32 (f64->f32-bits 0.125)) (list 32 1)
+            (list 64 (buffer 0 6)))))
+  (print (cat "FLASH_ABI_DRIVER_PASSED checks=" (str (k/checks))))
+  0)

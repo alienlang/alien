@@ -4,7 +4,7 @@
 ;;; These checks used to stub the runtime around rt_parquet_ops.h. They now call the real statics in the
 ;;; production object, and the dispatcher writes its reply to a socket this driver reads, which is stronger
 ;;; than capturing a stub's globals. One function takes a 72-byte view by value and Typed Alien-S has no
-;;; by-value record parameter, so that single call goes through the suite's small ABI bridge.
+;;; by-value record parameter, so view_x86_64.als or view_aarch64.als passes it the way the C ABI does there.
 
 (extern-leaf pq_dispatch_x "w7a_pq_dispatch" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64)
 (extern-leaf pq_error_x "w7a_pq_error" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64)
@@ -13,12 +13,6 @@
 (extern-leaf pq_destroy_x "w7a_pq_destroy" ((a0 i64)) -> i64)
 (extern-leaf pq_cleanup_x "w7a_pq_cleanup" () -> i64)
 (extern-leaf pq_cleanup_owner_x "w7a_pq_cleanup_owner" ((a0 i64)) -> i64)
-(extern-leaf emit_bridge "w7a_emit_bridge" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)) -> i64)
-(extern-leaf host_o_directory "w7a_o_directory" () -> i64)
-
-;; Call the dense emitter with its view by value, through the bridge.
-(def- emit_dense ((ty i64) (view i64) (proj i64) (start i64) (n i64) (out i64) (stride i64)) -> i64
-  (return (bit-and (call-leaf emit_bridge ty view proj start n out stride) 255)))
 
 ;; One view over a data span.
 (def- view_of ((data i64) (n i64) (count i64)) -> i64
@@ -51,6 +45,8 @@
       (call-leaf stof q (i64->f32 (call-leaf q i32v i)))
       (call-leaf ck (call-leaf eqw (call-leaf c_memcmp (+ fo (shl (* i 3) 2)) q 4) 0) 815)
       (set! i (+ i 1)))
+    ;; The data has 4 values but the view counts 3, so this also shows that the count is the word that the callee reads.
+    (call-leaf ck (call-leaf eqw (call-leaf emit_dense (call-leaf pq_i32) (call-leaf view_of i32v 16 3) dp 0 4 fo 3) 0) 818)
     (call-leaf ws i64v 0 -9223372036854775808)
     (call-leaf ws i64v 1 -1)
     (call-leaf ws i64v 2 16777217)
