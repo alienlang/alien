@@ -450,20 +450,19 @@
                 (fx= (i32-vec-ref lb (fx+ start 7)) (fx+ start 2)))
       desc)))
 
+;; Writes the numbers xs into a from index i on.
+(def- put-i32s ((a i32-vec) (i i64) (xs (list i64))) -> i32-vec
+  (if (null xs) a (put-i32s (i32-vec-set a i (car xs)) (fx+ i 1) (cdr xs))))
+
 ;; Verifies exact zero-drift tie breaking across the n=33,553,416 (sweep-u) -> n=33,553,417 (sweep-u-split) boundary.
-;; When use-ones is true, appends a 6-edge self-loop + multi-sweep component on vertices 516..520 inside the split fixture.
+;; When use-ones is true, appends a 6-edge self-loop + multi-sweep component on vertices 516..520 inside the split fixture,
+;; and the path 522-521-1024. The sweep has to pass the 501 isolated vertices before 1024 in one long step.
 (def- check-split-u-boundary ((n i64) (use-ones bool) (sweeps i64)) -> bool
-  (let* ((L 512) (D 500) (m0 (fx+ (fxshl L 1) (fxshl D 1))) (m (if use-ones (fx+ m0 6) m0))
+  (let* ((L 512) (D 500) (m0 (fx+ (fxshl L 1) (fxshl D 1))) (m (if use-ones (fx+ m0 8) m0))
          (lim (ok (g/graph-analytics-limits n (fxshl m 1) 33554432))))
     (bind ((u0 i32-vec) (v0 i32-vec)) (fill-tie-family 0 L D (i32-vec-make m 0) (i32-vec-make m 0))
-      (let* ((u (if use-ones
-                  (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set u0 m0 516)
-                                (fx+ m0 1) 516) (fx+ m0 2) 517) (fx+ m0 3) 518) (fx+ m0 4) 519) (fx+ m0 5) 519)
-                  u0))
-             (v (if use-ones
-                  (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v0 m0 517)
-                                (fx+ m0 1) 518) (fx+ m0 2) 518) (fx+ m0 3) 519) (fx+ m0 4) 519) (fx+ m0 5) 520)
-                  v0))
+      (let* ((u (if use-ones (put-i32s u0 m0 (list 516 516 517 518 519 519 521 521)) u0))
+             (v (if use-ones (put-i32s v0 m0 (list 517 518 518 519 519 520 522 1024)) v0))
              (w (if use-ones (f64-vec-make m 1.0) (f64-vec-make 0 0.0)))
              (gr (ok (g/graph-build n u v w t lim)))
              (co (ok (g/graph-louvain gr 8 sweeps nil)))
@@ -471,7 +470,11 @@
         (and (check (fx= (i32-vec-ref lb (fx+ L 3)) (i32-vec-ref lb (fx+ L 1))) "33M boundary exact tie keeps A")
              (if use-ones
                (and (check (fx= (i32-vec-ref lb 516) (i32-vec-ref lb 519)) "33M split self-loop joins K3")
-                    (check (fx= (i32-vec-ref lb 516) (i32-vec-ref lb 520)) "33M split tail joins K3 on multi-sweep"))
+                    (check (fx= (i32-vec-ref lb 516) (i32-vec-ref lb 520)) "33M split tail joins K3 on multi-sweep")
+                    ;; Labels count up in vertex order. The last one is too low when any vertex of 523..1023 or 1025 is not alone.
+                    (let ((c (i32-vec-ref lb 521)))
+                      (check (and (fx= (i32-vec-ref lb 522) c) (fx= (i32-vec-ref lb 1024) c) (fx= (i32-vec-ref lb 1025) (fx+ c 502)))
+                        "33M split long step over isolated vertices")))
                (check (= (f64->bits (g/community-modularity co)) 4597182667248828824) "33M boundary exact Q bits")))))))
 
 ;; Verifies exact-tie Louvain parity on regular cycles/circulants, 4xK4+bridge, drift/budget seeds, md=2048 gate, and self-loop sweep-u.
