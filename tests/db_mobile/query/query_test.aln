@@ -142,13 +142,18 @@
 
 ;; Cover every comparison, NULL rule, and compound 3VL branch with independent predicate constructors.
 (def- predicate-cases () -> (list PredicateCase)
-  (let ((a (dbt/DbText "a")) (b-or-null (list (dbt/DbText "b") (dbt/DbNull))) (ten (dbt/DbInt 10))
+  (let* ((a (dbt/DbText "a")) (b (list (dbt/DbText "b"))) (b-or-null (append b (list (dbt/DbNull))))
+         (null-or-b (cons (dbt/DbNull) b)) (ten (dbt/DbInt 10))
         (twenty (dbt/DbInt 20)) (ten-or-forty (list (dbt/DbInt 10) (dbt/DbInt 40))))
     (list
       (make-PredicateCase (qr/QPredEq 1 a) (aql/AqlEq 1 a) (list 1 3 6))
       (make-PredicateCase (qr/QPredNe 1 a) (aql/AqlNe 1 a) (list 2 5))
       (make-PredicateCase (qr/QPredNot (qr/QPredEq 1 a)) (aql/AqlNot (aql/AqlEq 1 a)) (list 2 5))
       (make-PredicateCase (qr/QPredNot (qr/QPredIn 1 b-or-null)) (aql/AqlNot (aql/AqlIn 1 b-or-null)) nil)
+      ;; A later nonmatch cannot clear the unknown comparison against NULL.
+      (make-PredicateCase (qr/QPredNot (qr/QPredIn 1 b)) (aql/AqlNot (aql/AqlIn 1 b)) (list 1 3 6))
+      (make-PredicateCase (qr/QPredNot (qr/QPredIn 1 null-or-b))
+                          (aql/AqlNot (aql/AqlIn 1 null-or-b)) nil)
       (make-PredicateCase
         (qr/QPredNot (qr/QPredAnd (qr/QPredEq 1 a) (qr/QPredEq 2 twenty)))
         (aql/AqlNot (aql/AqlAnd (aql/AqlEq 1 a) (aql/AqlEq 2 twenty)))
@@ -298,9 +303,24 @@
              (and (fx= (len rows) 1) (equal (dbt/dbrow-vals (car rows)) (vec (dbt/DbText "a") (dbt/DbInt 20))))))
          (with-ok ((p2 (scan (list asc-pk) nil (qr/PagePkCursor t 2 2))))
            (and (pks-are p2 (list 3 4))
-                (qr/qryresult-has-more p2) (fx= (qr/qryresult-next-pk p2) 4)))
-         (with-ok ((po (scan nil nil (qr/PageOffset sid1 2 2))))
-           (pks-are po (list 3 4))))))
+                (qr/qryresult-has-more p2) (fx= (qr/qryresult-next-pk p2) 4)
+                (code-is (scan (list asc-pk) nil (qr/PagePkCursor t 2 0)) 1)))
+         (with-ok ((first (scan nil nil (qr/PageOffset sid1 0 2)))
+                   (po (scan nil nil (qr/PageOffset sid1 2 2))))
+           (and (pks-are first (list 1 2)) (pks-are po (list 3 4)))))))
+
+;; Rows tied on a NULL sort key use the next key, then ascending PK.
+(def- null-sort-ties-p () -> bool
+  (let ((snap (items-snap (list (item 1 nil 10 nil nil) (item 2 "a" 20 nil nil)
+                               (item 3 nil 30 nil nil) (item 4 "a" 20 nil nil))))
+        (sid (qr/make-snapid 99 1))
+        (sorts (list (qr/make-sortkey 1 nil t) (qr/make-sortkey 2 t t))))
+    (and (not (null snap))
+         (let ((scan (lambda ((keys (list qr/SortKey))) -> (res/Result qr/QryResult qr/QryErr)
+                       (qr/qry-exec snap sid 1 (qr/AccScan) (qr/QPredTrue)
+                                    keys nil (qr/PageAll 0) (generous)))))
+           (with-ok ((control (scan (cdr sorts))) (r (scan sorts)))
+             (and (pks-are control (list 3 2 4 1)) (pks-are r (list 2 4 3 1))))))))
 
 ;; Verify each ordered group key and its integer sum in the second output column.
 (def- group-sums-p ((gs (list qr/GroupRow)) (want (list (pair dbt/DbVal i64)))) -> bool
@@ -497,6 +517,7 @@
       ;; Reversed bounds are QryBadArg (1) before the literal can exhaust the budget (5), as it does in order.
       ((not (and (literal-range-codes-p snap 2 1 1) (literal-range-codes-p snap 1 2 5))) 5)
       ((not (g-sort-proj-page snap)) 2)
+      ((not (null-sort-ties-p)) 12)
       ((not (g-aggregates-oracle-and-budgets snap)) 3)
       ((not (all-cases-p (list 1 20635 65536) (lambda ((w i64)) -> bool (range-width-ok w)))) 4)
       (t 0))))
