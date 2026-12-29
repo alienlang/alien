@@ -205,29 +205,28 @@
   ;; A decoded message: its code (operation or status) and its body.
   (struct Msg (code i64) (body Mv))
 
-  ;; Wire space left after xs[i..end), or the first error of mv-room.
+  ;; Wire space after xs[i..end), or the first validation error: -1 invalid scalar, -2 out of room,
+  ;; -3 too deep, -4 too many list items. Each visit consumes room even when subtrees share storage.
   (def- items-room ((xs (vec Mv)) (i i64) (end i64) (depth i64) (room i64)) -> i64
     (if (or (fx= i end) (fx< room 0))
       room
-      (items-room xs (fx+ i 1) end depth (mv-room (vec-ref xs i) depth room))))
-
-  ;; Wire space left after v, or an error: -1 invalid scalar, -2 out of room, -3 too deep, -4 too many list items.
-  ;; Each visit consumes room even when subtrees share storage, bounding traversal work.
-  (def- mv-room ((v Mv) (depth i64) (room i64)) -> i64
-    (match v
-      ((MvInt n) (if (fixnump n) (take-room room 9) -1))
-      ((MvReal r) (if (sc/dbm-f64-finite-p r) (take-room room 9) -1))
-      ((MvStr s)
-       (let ((left (take-room room (fx+ 5 (len s))))) (if (or (fx< left 0) (sc/dbm-utf8-valid-p s)) left -1)))
-      ((MvBytes b) (take-room room (fx+ 5 (len b))))
-      ((MvList xs)
-       (let ((count (vec-len xs)))
-         (cond
-           ((fx> count (ADMP-MAX-LIST-ITEMS)) -4)
-           ((fx< room 5) -2)
-           ((and (fx>= depth (ADMP-MAX-DEPTH)) (fx> count 0)) -3)
-           (t (items-room xs 0 count (fx+ depth 1) (fx- room 5))))))
-      (_ (take-room room 1))))
+      (let ((left
+             (match (vec-ref xs i)
+               ((MvInt n) (if (fixnump n) (take-room room 9) -1))
+               ((MvReal r) (if (sc/dbm-f64-finite-p r) (take-room room 9) -1))
+               ((MvStr s)
+                (let ((rem (take-room room (fx+ 5 (len s)))))
+                  (if (or (fx< rem 0) (sc/dbm-utf8-valid-p s)) rem -1)))
+               ((MvBytes b) (take-room room (fx+ 5 (len b))))
+               ((MvList items)
+                (let ((n (vec-len items)))
+                  (cond
+                    ((fx> n (ADMP-MAX-LIST-ITEMS)) -4)
+                    ((fx< room 5) -2)
+                    ((and (fx>= depth (ADMP-MAX-DEPTH)) (fx> n 0)) -3)
+                    (t (items-room items 0 n (fx+ depth 1) (fx- room 5))))))
+               (_ (take-room room 1)))))
+        (items-room xs (fx+ i 1) end depth left))))
 
   ;; Take n bytes from room, or report -2 when they do not fit.
   (def- take-room ((room i64) (n i64)) -> i64 (if (fx> n room) -2 (fx- room n)))
@@ -235,7 +234,7 @@
   ;; Encoded size of v as a message body: -1 if it cannot be encoded, -2 if it does not fit a request, -3 if it
   ;; nests deeper than 8 levels, -4 if a list holds more than 65,536 values.
   (def mv-encoded-size ((v Mv)) -> i64
-    (let* ((most (fx- (ADMQ-MAX-BYTES) 20)) (left (mv-room v 1 most)))
+    (let* ((most (fx- (ADMQ-MAX-BYTES) 20)) (left (items-room (vec v) 0 1 1 most)))
       (if (fx< left 0) left (fx- most left))))
 
   ;; Charge xs[i..] beyond the parent's reservations, stopping at the first negative balance.
@@ -280,35 +279,33 @@
                ((fx< cap 1152921504606846975) (fx+ cap 1))
                (t -1)))))))
 
-  ;; Append the values xs[i..end) to sb.
+  ;; Emit prevalidated values directly from their vector, recursing only for nested lists.
   (def- push-items! ((sb !strbuf) (xs (vec Mv)) (i i64) (end i64)) -> !strbuf
     (if (fx= i end)
       sb
-      (push-items! (push-mv! sb (vec-ref xs i)) xs (fx+ i 1) end)))
-
-  ;; Append the encoding of v (already validated by mv-room) to sb.
-  (def- push-mv! ((sb !strbuf) (v Mv)) -> !strbuf
-    (match v
-      ((MvBool b) (strbuf-push-byte! sb (if b 2 1)))
-      ((MvInt n) (strbuf-push-u64! (strbuf-push-byte! sb 3) n))
-      ((MvReal r) (strbuf-push-f64! (strbuf-push-byte! sb 4) r))
-      ((MvStr s) (push-blob! sb 5 s))
-      ((MvBytes b) (push-blob! sb 6 b))
-      ((MvList xs)
-       (let ((n (vec-len xs)))
-         (push-items! (strbuf-push-u32! (strbuf-push-byte! sb 7) n) xs 0 n)))
-      (_ (strbuf-push-byte! sb 0))))
+      (let (((out !strbuf)
+             (match (vec-ref xs i)
+               ((MvBool b) (strbuf-push-byte! sb (if b 2 1)))
+               ((MvInt n) (strbuf-push-u64! (strbuf-push-byte! sb 3) n))
+               ((MvReal r) (strbuf-push-f64! (strbuf-push-byte! sb 4) r))
+               ((MvStr s) (push-blob! sb 5 s))
+               ((MvBytes b) (push-blob! sb 6 b))
+               ((MvList items)
+                (let ((n (vec-len items)))
+                  (push-items! (strbuf-push-u32! (strbuf-push-byte! sb 7) n) items 0 n)))
+               (_ (strbuf-push-byte! sb 0)))))
+        (push-items! out xs (fx+ i 1) end))))
 
   ;; Append the CRC in place after one snapshot of the header and body (about 8 MiB total for a 4 MiB response).
   (def- encode-msg ((magic i64) (code i64) (body Mv) (limit i64)) -> (res/Result str ProtoErr)
-    (let ((left (mv-room body 1 (fx- limit 20))))
+    (let* ((items (vec body)) (left (items-room items 0 1 1 (fx- limit 20))))
       (if (fx< left 0)
         (res/Err (err-of-code (cond ((fx= left -2) 1) ((fx= left -3) 13) ((fx= left -4) 12) (t 16))))
         (let* ((total (fx- limit left))
                ((sb0 !strbuf) (strbuf-new total))
                ((sb1 !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb0 (fxor magic (fxshl (ADMP-VERSION) 32)))
                                 (fxor total (fxshl code 32))))
-               ((sb2 !strbuf) (push-mv! sb1 body))
+               ((sb2 !strbuf) (push-items! sb1 items 0 1))
                (crc (let ((unsealed (strbuf-to-str sb2))) (bytes-crc32c unsealed 0 (fx- total 4)))))
           (res/Ok (strbuf-to-str (strbuf-push-u32! sb2 crc)))))))
 
