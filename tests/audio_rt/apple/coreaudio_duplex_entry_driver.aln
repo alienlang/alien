@@ -1,0 +1,233 @@
+;;; Drive the three public functions of the CoreAudio duplex engine: init, the render callback and destroy. One recording
+;;; kernel and capture pull log every call beside the gate word they saw, so gate entry, call order, FIFO traffic, failed
+;;; chunks and teardown each have a check of their own. The suite compares every offset used here with the C headers.
+
+(import driver_common
+  :only (memory-api with-scratch write-fields! fields-match? ca-buffer! ca-buffer-list! bytes-are? kernel-vtable! slot!))
+
+(memory-api alloc release)
+(extern-c init "adsp_ca_duplex_ctx_init"
+  ((ctx c-ptr) (vt c-ptr) (slab c-ptr) (rate u32) (h-max u32) (cap u32) (far u32) (spk u32) (send u32)
+   (pull c-ptr) (user c-ptr) (far-fifo c-ptr) (send-fifo c-ptr) (stats c-ptr) (dstats c-ptr)) -> i32)
+(extern-c destroy "adsp_ca_duplex_ctx_destroy" ((ctx c-ptr)) -> void)
+(extern-c render "adsp_ca_duplex_render_callback" ((ctx c-ptr) (flags c-ptr) (ts c-ptr) (frames u32) (list c-ptr)) -> i32)
+(extern-c fifo-init "adsp_fifo_init" ((f c-ptr) (buf c-ptr) (cap u32) (chans u32)) -> i32)
+(extern-c fifo-push "adsp_fifo_push" ((f c-ptr) (src c-ptr) (n u32)) -> u32)
+(extern-c fifo-pop "adsp_fifo_pop" ((f c-ptr) (dst c-ptr) (n u32)) -> u32)
+(extern-c stats-init "adsp_shim_stats_init" ((st c-ptr)) -> void)
+(extern-c get-limit "getrlimit" ((what i32) (out c-ptr)) -> i32)
+(extern-c set-limit "setrlimit" ((what i32) (in c-ptr)) -> i32)
+
+;; One block holds everything: the context at 0, both counter records, the flags, the timestamp, the list with two
+;; descriptors, 16 frames of audio for each speaker, both FIFOs, the kernel table, their samples and the log, whose address
+;; is both the slab and the capture user.
+(def- stats-p ((p int)) -> int (+ p 384))
+(def- dstats-p ((p int)) -> int (+ p 512))
+(def- flags-p ((p int)) -> int (+ p 576))
+(def- time-p ((p int)) -> int (+ p 608))
+(def- list-p ((p int)) -> int (+ p 640))
+(def- audio-p ((p int) (c i64)) -> int (+ p 768 (fx* c 64)))
+(def- far-p ((p int)) -> int (+ p 1024))
+(def- send-p ((p int)) -> int (+ p 1408))
+(def- vt-p ((p int)) -> int (+ p 1792))
+(def- work-p ((p int)) -> int (+ p 2560))
+(def- log-p ((p int)) -> int (+ p 3072))
+
+;; The log's first words steer the callbacks: what the pull returns, which chunk fails, and which one sees a close
+;; request arrive. Then come the number of kernel calls, the number of entries, and the entries.
+(def- log! ((g int) (v i64)) -> i64 !ffi
+  (let ((n (ffi-read-u32 g 16)))
+    (ffi-write-i32 g (fx+ 20 (fx* n 4)) v)
+    (ffi-write-i32 g 16 (fx+ n 1))
+    0))
+(def- logged? ((g int) (i i64) (want (list i64))) -> bool !ffi
+  (if (null want) (= (ffi-read-u32 g 16) i)
+    (and (= (ffi-read-u32 g (fx+ 20 (fx* i 4))) (car want)) (logged? g (fx+ i 1) (cdr want)))))
+
+;; Fill n words at p from `base` on, or compare them.
+(def- number! ((p int) (i i64) (n i64) (base i64)) -> i64 !ffi
+  (if (= i n) 0 (progn (ffi-write-i32 p (fx* i 4) (fx+ base i)) (number! p (fx+ i 1) n base))))
+(def- words? ((p int) (i i64) (want (list i64))) -> bool !ffi
+  (or (null want) (and (= (ffi-read-u32 p (fx* i 4)) (car want)) (words? p (fx+ i 1) (cdr want)))))
+(def- copy-words! ((dst int) (src int) (n i64)) -> i64 !ffi (ffi-memcpy dst src (fx* n 4)) 0)
+
+;; The capture pull: number both planes, and log the frames, the channels, the timestamp and the gate word.
+(def- on-pull ((user int) (frames i64) (ts int) (planes int) (chans i64)) -> i64 !ffi
+  (log! user 1000) (log! user frames) (log! user chans)
+  (log! user (if (= ts (+ user -2464)) 1 0)) (log! user (ffi-read-u32 user -3072))
+  (number! (ffi-read-ptr planes 0) 0 frames 100)
+  (number! (ffi-read-ptr planes 8) 0 frames 200)
+  (ffi-read-i32 user 0))
+
+;; The kernel: copy capture 0, the far end and capture 1 to both speakers and the send bus, and log the frames, the gate
+;; word and the validity of the chunk's first frame.
+(def- on-process ((slab int) (in int) (out int) (frames i64)) -> i64 !ffi
+  (let ((call (ffi-read-u32 slab 12)))
+    (log! slab 2000) (log! slab frames) (log! slab (ffi-read-u32 slab -3072)) (log! slab (ffi-read-u32 (ffi-read-ptr in 24) 0))
+    (ffi-write-i32 slab 12 (fx+ call 1))
+    (if (= call (ffi-read-i32 slab 8)) (ffi-write-i32 slab -3072 3))
+    (copy-words! (ffi-read-ptr out 0) (ffi-read-ptr in 0) frames)
+    (copy-words! (ffi-read-ptr out 8) (ffi-read-ptr in 16) frames)
+    (copy-words! (ffi-read-ptr out 16) (ffi-read-ptr in 8) frames)
+    (if (= call (ffi-read-i32 slab 4)) -1 0)))
+
+;; Constants of a kernel with 4 inputs, 3 outputs and chunks of 3 frames. `wide` has 32 inputs.
+(def- one () -> i64 1)
+(def- hash () -> int 1)
+(def- three () -> i64 3)
+(def- four () -> i64 4)
+(def- wide () -> i64 32)
+(def- size () -> i64 256)
+(def- unused1 ((_a int)) -> i64 -1)
+(def- unused2 ((_a int) (_b int)) -> i64 -1)
+(def- unused-init ((_a int) (_b i64)) -> i64 -1)
+(def- unused-param ((_a int) (_b i64) (_c f64)) -> i64 -1)
+(def- unused-table ((_a int) (_b i64) (_c int) (_d i64)) -> i64 -1)
+(def- unused-ring ((_a int) (_b int) (_c i64)) -> i64 -1)
+(def- unused-mix ((_a int) (_b int) (_c int) (_d i64)) -> i64 -1)
+(def- build-kernel ((v int)) -> i64 !ffi
+  (kernel-vtable! v (one hash size size three four three one one)
+    (unused-init unused-param unused-table unused-table unused1 unused2 unused-ring on-process unused-mix)))
+(def- pull-fn () -> int !ffi (ffi-callback on-pull ((user c-ptr) (frames u32) (ts c-ptr) (planes c-ptr) (chans u32)) -> i32))
+
+;; A poisoned context over fresh FIFOs, counters and audio.
+(def- reset! ((p int)) -> i64 !ffi
+  (ffi-memset p 0 8192)
+  (ffi-memset p 77 336)
+  (stats-init (stats-p p))
+  (fifo-init (far-p p) (+ p 2048) 16 1)
+  (fifo-init (send-p p) (+ p 2304) 16 1)
+  (build-kernel (vt-p p))
+  (write-fields! ffi-write-i32 (log-p p) (4 -1) (8 -1))
+  (ca-buffer! (+ p 672) (audio-p p 0) 32) (ca-buffer! (+ p 688) (audio-p p 1) 32)
+  (ca-buffer-list! (list-p p) (+ p 672) 2)
+  (number! (audio-p p 0) 0 32 7000)
+  (ffi-write-f64 (time-p p) 0 1000.0) (ffi-write-i32 (time-p p) 8 1)
+  (number! (work-p p) 0 8 300))
+
+;; Init over the block, with the arguments that the refusals replace.
+(def- start ((p int) (ctx int) (vt int) (cap i64) (far i64) (h i64) (counters bool)) -> i64 !ffi
+  (init ctx vt (log-p p) 48000 h cap far 2 1 (pull-fn) (log-p p) (far-p p) (send-p p)
+        (if counters (stats-p p) 0) (if counters (dstats-p p) 0)))
+(def- start! ((p int) (counters bool)) -> i64 !ffi (reset! p) (start p p (vt-p p) 2 1 8 counters))
+
+;; Six live scratch buffers.
+(def- scratch? ((p int) (i i64)) -> bool !ffi
+  (or (= i 6) (and (not (= (ffi-read-ptr p (fx+ 232 (fx* i 8))) 0)) (scratch? p (fx+ i 1)))))
+
+;; Refusals, the last one of a kernel with another ABI version, leave the context alone. Success publishes a closed context that has its buffers.
+(def- init-ok? ((p int)) -> bool !ffi
+  (reset! p)
+  (and (= (start p 0 (vt-p p) 2 1 8 t) -1) (= (start p p 0 2 1 8 t) -1)
+       (= (start p p (vt-p p) 258 1 8 t) -1) (= (start p p (vt-p p) 1 1 8 t) -1) (= (start p p (vt-p p) 2 1 4097 t) -1)
+       (progn (slot! (vt-p p) 0 (ffi-callback three () -> u32)) t) (= (start p p (vt-p p) 2 1 8 t) -1)
+       (bytes-are? p 0 336 77)
+       (progn (slot! (vt-p p) 0 (ffi-callback one () -> u32)) t) (= (start p p (vt-p p) 2 1 8 t) 0)
+       (fields-match? = ffi-read-u32 p (0 2) (4 1) (8 0) (12 8) (16 2) (20 1) (24 2) (28 1) (32 48000) (192 3))
+       (= (ffi-read-ptr p 208) (log-p p)) (= (ffi-read-ptr p 304) (stats-p p)) (= (ffi-read-ptr p 312) (dstats-p p))
+       (scratch? p 0) (bytes-are? p 320 336 77)
+       (progn (destroy p) t)))
+
+;; Without address space, the 480 KiB far-end buffer can't exist, so init frees the capture buffer it already has and
+;; clears the context.
+(def- no-memory? ((p int)) -> bool !ffi
+  (let ((old (+ p 4096)) (none (+ p 4112)))
+    (reset! p)
+    (slot! (vt-p p) 5 (ffi-callback wide () -> u32))
+    (and (= (get-limit 9 old) 0)
+         (progn (ffi-write-i64 none 0 4096) (ffi-write-i64 none 8 (ffi-read-i64 old 8)) t)
+         (fifo-init (far-p p) (+ p 2048) 2 30)
+         (= (set-limit 9 none) 0)
+         (let ((rc (start p p (vt-p p) 1 30 4096 t)))
+           (and (= (set-limit 9 old) 0) (= rc -1) (bytes-are? p 0 320 0) (bytes-are? p 320 336 77))))))
+
+;; One block of `frames` with a fresh log and a gate word chosen by the caller.
+(def- block ((p int) (word i64) (frames i64)) -> i64 !ffi
+  (let ((g (log-p p)))
+    (ffi-write-i32 p 0 word)
+    (ffi-write-i32 g 12 0) (ffi-write-i32 g 16 0)
+    (ffi-write-i32 (flags-p p) 0 3)
+    (render p (flags-p p) (time-p p) frames (list-p p))))
+
+;; A callback that returned `want`, left `word` in the gate and called nothing.
+(def- quiet? ((p int) (rc i64) (want i64) (word i64)) -> bool !ffi
+  (and (= rc want) (= (ffi-read-u32 p 0) word) (= (ffi-read-u32 (log-p p) 16) 0)))
+
+;; Rejected callbacks never reach the pull. An unready context keeps its gate, a held one marks a gap for its owner unless
+;; a close or a gap is already there, and a closed one is silent.
+(def- gate-ok? ((p int)) -> bool !ffi
+  (and (= (render 0 (flags-p p) (time-p p) 8 (list-p p)) -10863)
+       (= (start! p t) 0)
+       (progn (ffi-write-i32 p 4 0) t)
+       (quiet? p (block p 4 8) -10863 4)
+       (progn (ffi-write-i32 p 4 1) t)
+       (quiet? p (block p 1 8) -10863 5) (quiet? p (block p 5 8) -10863 5)
+       (quiet? p (block p 3 8) -10863 3)
+       (words? (audio-p p 0) 0 (list 7000 7001))
+       (quiet? p (block p 2 8) 0 2)
+       (words? (audio-p p 0) 0 (list 0 0 0 0 0 0 0 0 7008)) (= (ffi-read-u32 (flags-p p) 0) 19)
+       (fields-match? = ffi-read-u64 (stats-p p) (0 0) (8 1) (16 1) (24 3) (72 0))
+       (= (ffi-read-u32 (stats-p p) 88) 4294967295)
+       (progn (destroy p) t)))
+
+;; An open gate renders in chunks of three while it's busy. The first block follows a gap, so frame zero is invalid. Capture
+;; and the far end reach the speakers and capture 1 the send FIFO. A close that arrives during a chunk outlives the callback.
+(def- render-ok? ((p int)) -> bool !ffi
+  (let ((one 1065353216))
+    (and (= (start! p t) 0)
+         (= (fifo-push (far-p p) (work-p p) 6) 6)
+         (= (block p 4 8) 0) (= (ffi-read-u32 p 0) 0) (= (ffi-read-u32 (flags-p p) 0) 3)
+         (logged? (log-p p) 0 (list 1000 8 2 1 1 2000 3 1 0 2000 3 1 one 2000 2 1 one))
+         (words? (audio-p p 0) 0 (list 100 101 102 103 104 105 106 107 7008))
+         (words? (audio-p p 1) 0 (list 300 301 302 303 304 305 0 0 7024))
+         (= (fifo-pop (send-p p) (work-p p) 16) 8) (words? (work-p p) 0 (list 200 201 202 203 204 205 206 207))
+         (fields-match? = ffi-read-u64 (stats-p p) (0 1) (48 0) (72 8)) (= (ffi-read-u32 (stats-p p) 88) 8)
+         (fields-match? = ffi-read-u64 (dstats-p p) (0 0) (8 2) (16 0) (24 0) (32 7) (40 1))
+         (progn (ffi-write-f64 (time-p p) 0 1008.0) (ffi-write-i32 (log-p p) 8 1) t)
+         (= (block p 0 2) 0) (= (ffi-read-u32 p 0) 0) (= (ffi-read-u32 p 296) 1) (= (ffi-read-u32 (stats-p p) 88) 2)
+         (progn (ffi-write-f64 (time-p p) 0 1010.0) t)
+         (= (block p 0 8) 0) (= (ffi-read-u32 p 0) 2)
+         (progn (destroy p) t))))
+
+;; The second chunk fails: three frames stay, the rest is silence, only three reach the send FIFO, and the gate keeps a
+;; gap. A failed pull silences capture and leaves a gap too. A bad list renders nothing but still leaves the gate.
+(def- failures-ok? ((p int)) -> bool !ffi
+  (let ((g (log-p p)))
+    (and (= (start! p t) 0)
+         (progn (ffi-write-i32 g 4 1) t)
+         (= (block p 0 8) 0) (= (ffi-read-u32 p 0) 4) (= (ffi-read-u32 g 12) 2)
+         (words? (audio-p p 0) 0 (list 100 101 102 0 0 0 0 0 7008))
+         (= (fifo-pop (send-p p) (work-p p) 16) 3)
+         (fields-match? = ffi-read-u64 (stats-p p) (0 1) (48 1) (72 3))
+         (progn (write-fields! ffi-write-i32 g (0 -5) (4 -1)) t)
+         (= (block p 0 8) 0) (= (ffi-read-u32 p 0) 4) (words? (audio-p p 0) 0 (list 0 0 0 0 0 0 0 0 7008))
+         (= (ffi-read-u64 (dstats-p p) 0) 1)
+         (progn (ffi-write-i32 (list-p p) 0 1) t)
+         (= (block p 0 8) -50) (= (ffi-read-u32 p 0) 4) (= (ffi-read-u32 g 16) 0)
+         (progn (destroy p) t))))
+
+;; Both counter records are optional, and their absence changes no sample. Destroy takes null, clears the whole context and
+;; nothing past it, and may run again.
+(def- bare-ok? ((p int)) -> bool !ffi
+  (and (= (start! p nil) 0)
+       (= (block p 4 8) 0) (= (ffi-read-u32 p 0) 0)
+       (words? (audio-p p 0) 0 (list 100 101 102 103 104 105 106 107 7008))
+       (= (block p 2 8) 0) (= (block p 1 8) -10863)
+       (fields-match? = ffi-read-u32 p (4 1) (12 8) (16 2) (20 1) (24 2) (28 1) (32 48000))
+       (fields-match? = ffi-read-u64 (stats-p p) (0 0) (16 0) (24 0) (72 0)) (bytes-are? (dstats-p p) 0 48 0)
+       (progn (destroy p) (destroy p) (destroy 0) t)
+       (bytes-are? p 0 320 0) (bytes-are? p 320 336 77)))
+
+;; Name the first part that disagreed, so a mutant can't pass as a kill somewhere else.
+(def main () -> i64 (!ffi !io)
+  (with-scratch (p (alloc 1 8192)) release 2
+    (let ((bad (cond ((not (init-ok? p)) "init")
+                     ((not (no-memory? p)) "memory")
+                     ((not (gate-ok? p)) "gate")
+                     ((not (render-ok? p)) "render")
+                     ((not (failures-ok? p)) "failures")
+                     ((not (bare-ok? p)) "bare")
+                     (t nil))))
+      (if (null bad)
+        (progn (print "entry cases matched") 0)
+        (progn (print (cat "mismatch " bad " entry")) 1)))))

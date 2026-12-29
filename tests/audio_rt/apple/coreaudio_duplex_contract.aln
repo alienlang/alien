@@ -1,0 +1,103 @@
+;;; tests/audio_rt/apple/coreaudio_duplex_contract.aln -- compile-time contract between the CoreAudio duplex leaf and the
+;;; public C headers. One compiler reads adsp_coreaudio_duplex.h beside the headers generated from the leaf and the shared
+;;; shim, so every record size, field offset, constant and prototype that the leaf assumes has to be the one C has.
+
+(module apple.coreaudio_duplex_contract
+  (export check-contract)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.leaf_suite_helpers :only (c-cmd need! plant!))
+
+  ;; Init takes its callback, FIFOs and counter records as plain addresses in the leaf, so its generated prototype gets
+  ;; another name and an exact check. The other two prototypes share a name with the header's and must agree with them.
+  (def- contract-src () -> str
+    (s/join-nonempty (list
+      "#include \"apple/adsp_coreaudio_duplex.h\""
+      "#define adsp_ca_duplex_ctx_init cad_leaf_init"
+      "#include \"adsp_coreaudio_duplex_leaf_s.h\""
+      "#undef adsp_ca_duplex_ctx_init"
+      "#include \"adsp_shim_leaf_s.h\""
+      "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__"
+      "#error \"adsp_coreaudio_duplex requires a little-endian target\""
+      "#endif"
+      "#define kernel_vtable_SIZEOF adsp_kernel_vtable_SIZEOF"
+      "#define SIZED(T, L) (ADSP_SIZED(ca_##T, adsp_ca_##T) && ADSP_SIZED(ca_##T, L))"
+      "#define SAME(T, L, f) (ADSP_SAME(ca_##T, adsp_ca_##T, f) && ADSP_SAME(ca_##T, L, f))"
+      "#define CTX4(a, b, c, d) (SAME(duplex_ctx, shimcaduplexctx, a) && SAME(duplex_ctx, shimcaduplexctx, b) && \\"
+      "  SAME(duplex_ctx, shimcaduplexctx, c) && SAME(duplex_ctx, shimcaduplexctx, d))"
+      "#define BUF(i, f) (ADSP_OFFSET(ca_duplex_ctx, f, adsp_ca_duplex_ctx_OFF_scratch + 8 * (i)) && \\"
+      "  ADSP_SAME(ca_duplex_ctx, shimcaduplexctx, f))"
+      "#define VT(f) ADSP_SAME(kernel_vtable, adsp_kernel_vtable, f)"
+      "_Static_assert(ADSP_SHIM_LAYOUT && ADSP_LEAF_LAYOUT && SIZED(duplex_ctx, shimcaduplexctx) &&"
+      "  CTX4(gate, h_max, cap_chans, far_chans) && CTX4(spk_chans, send_chans, sample_rate, vt) &&"
+      "  CTX4(slab, max_frames, pull_capture, pull_user) && CTX4(far_fifo, send_fifo, stats, dstats) &&"
+      "  CTX4(last_sample_time, last_frames, ts_baseline_valid, last_frame0_valid) &&"
+      "  BUF(0, cap_buf) && BUF(1, far_buf) && BUF(2, far_ilv_buf) && BUF(3, val_buf) && BUF(4, send_buf) && BUF(5, send_ilv_buf) &&"
+      "  SIZED(duplex_stats, shimcaduplexstats) && SAME(duplex_stats, shimcaduplexstats, capture_pull_errors) &&"
+      "  SAME(duplex_stats, shimcaduplexstats, far_end_underflows) && SAME(duplex_stats, shimcaduplexstats, send_drops) &&"
+      "  SAME(duplex_stats, shimcaduplexstats, ts_discontinuities) && SAME(duplex_stats, shimcaduplexstats, valid_frames) &&"
+      "  SAME(duplex_stats, shimcaduplexstats, invalid_frames) && SIZED(buffer, shimcabuffer) &&"
+      "  SAME(buffer, shimcabuffer, num_channels) && SAME(buffer, shimcabuffer, data_byte_size) && SAME(buffer, shimcabuffer, data) &&"
+      "  ADSP_SAME(ca_buffer_list, adsp_ca_buffer_list, num_buffers) && ADSP_SAME(ca_buffer_list, adsp_ca_buffer_list, buffers) &&"
+      "  ADSP_SAME(ca_timestamp, adsp_ca_timestamp, sample_time) && ADSP_SAME(ca_timestamp, adsp_ca_timestamp, flags) &&"
+      "  ADSP_SIZED(spsc_fifo, spsc_fifo) && ADSP_SAME(spsc_fifo, spsc_fifo, wr_idx) && ADSP_SAME(spsc_fifo, spsc_fifo, rd_idx) &&"
+      "  ADSP_SIZED(spsc_fifo, shimfifo) && ADSP_SAME4(spsc_fifo, shimfifo, buf, cap_frames, chans, mask),"
+      "  \"CoreAudio duplex leaf layout mismatch\");"
+      "_Static_assert(VT(abi_version) && VT(layout_hash) && VT(slab_bytes) && VT(slab_align) && VT(max_frames) && VT(channels_in) &&"
+      "  VT(channels_out) && VT(latency_frames) && VT(ring_capacity) && VT(init) && VT(param_set) && VT(table_set) && VT(bank_set) &&"
+      "  VT(prefault) && VT(position) && VT(ring_push_n) && VT(process) && VT(process_interleaved) &&"
+      "  ctx_bytes_SIZEOF == sizeof(struct adsp_ca_duplex_ctx) && stats_bytes_SIZEOF == sizeof(struct adsp_shim_stats) &&"
+      "  dstats_bytes_SIZEOF == sizeof(struct adsp_ca_duplex_stats), \"CoreAudio duplex kernel table mismatch\");"
+      "_Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 && ADSP_GATE_B == 1u && ADSP_GATE_C == 2u && ADSP_GATE_GAP == 4u &&"
+      "  ADSP_DEFAULT_H_MAX == 4096u && ADSP_CA_MAX_CHANS == 32u && ADSP_CA_OK == 0 && ADSP_CA_ERR_PARAM == -50 &&"
+      "  ADSP_CA_ERR_TOO_MANY_FRAMES == -10874 && ADSP_CA_ERR_CANNOT_DO == -10863 && ADSP_CA_ACTION_OUTPUT_IS_SILENCE == 16u &&"
+      "  ADSP_CA_TS_SAMPLE_TIME_VALID == 1u, \"CoreAudio duplex leaf constant mismatch\");"
+      "_Static_assert(_Generic(&cad_leaf_init, int32_t (*)(struct adsp_ca_duplex_ctx *, const struct adsp_kernel_vtable *, void *,"
+      "  uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void *, void *, void *, void *, void *, void *): 1, default: 0) &&"
+      "  _Generic(&adsp_ca_duplex_ctx_init, int (*)(struct adsp_ca_duplex_ctx *, const struct adsp_kernel_vtable *, void *,"
+      "  uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, adsp_ca_pull_capture_fn, void *, struct adsp_spsc_fifo *,"
+      "  struct adsp_spsc_fifo *, struct adsp_shim_stats *, struct adsp_ca_duplex_stats *): 1, default: 0) &&"
+      "  _Generic((adsp_ca_pull_capture_fn)0, int32_t (*)(void *, uint32_t, const struct adsp_ca_timestamp *, float *const *, uint32_t): 1, default: 0) &&"
+      "  _Generic(((struct adsp_kernel_vtable *)0)->process, int32_t (*)(void *, const float *const *, float *const *, uint32_t): 1, default: 0),"
+      "  \"CoreAudio duplex callback signature mismatch\");"
+      "_Static_assert(_Generic(&adsp_s_sh_ca_dup_ctx_init,"
+      "  int64_t (*)(uint8_t *, int64_t, const uint8_t *, int64_t, const uint64_t *, int64_t, int64_t, int64_t): 1, default: 0) &&"
+      "  _Generic(&adsp_s_sh_ca_dup_chunk_ptrs,"
+      "  int64_t (*)(const uint8_t *, int64_t, const uint8_t *, int64_t, uint64_t *, uint64_t *, int64_t): 1, default: 0) &&"
+      "  _Generic(&adsp_s_sh_fill_ptrs, int64_t (*)(uint64_t *, int64_t, int64_t, int64_t, int64_t): 1, default: 0) &&"
+      "  _Generic(&adsp_validate_kernel_vtable, int (*)(const struct adsp_kernel_vtable *, uint32_t): 1, default: 0) &&"
+      "  _Generic(&adsp_shim_stats_record_frames, void (*)(struct adsp_shim_stats *, uint32_t): 1, default: 0) &&"
+      "  _Generic(&adsp_fifo_pop, uint32_t (*)(struct adsp_spsc_fifo *, float *, uint32_t): 1, default: 0) &&"
+      "  _Generic(&adsp_fifo_push, uint32_t (*)(struct adsp_spsc_fifo *, const float *, uint32_t): 1, default: 0),"
+      "  \"CoreAudio duplex callee signature mismatch\");") "\n"))
+
+  ;; Read the contract from standard input without output.
+  (def- agrees? ((cc (list str)) (root str) (dir str) (src str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (c-cmd (car cc) (append (cdr cc) (list "-ffreestanding" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
+                                                        "-fsyntax-only" "-x" "c" "-"))) (cat src "\n")))
+
+  ;; Require the contract for one compiler and target.
+  (def- check-one ((cc (list str)) (root str) (dir str)) -> i64 !exec
+    (let ((r (agrees? cc root dir (contract-src))))
+      (need! (fx= (at r 0) 0) (cat "CoreAudio duplex header contract (" (s/join-nonempty cc " ") "):\n" (at r 2)))))
+
+  ;; Check each target that Clang can name.
+  (def- check-targets ((clang str) (root str) (dir str) (targets (list str))) -> i64 !exec
+    (if (null targets) 0
+      (progn (check-one (list clang (cat "--target=" (car targets))) root dir) (check-targets clang root dir (cdr targets)))))
+
+  ;; Check the host compiler, a planted wrong constant that it must refuse, and then the five shipped targets.
+  ;; `dir` holds both generated headers.
+  (def check-contract ((cc str) (root str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (check-one (list cc) root dir)
+    (let ((r (agrees? (list cc) root dir
+                      (plant! "contract fault" (contract-src) "adsp_ca_duplex_ctx_OFF_scratch + 8 *" "adsp_ca_duplex_ctx_OFF_scratch + 4 *"))))
+      (need! (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "layout mismatch")) "CoreAudio duplex header contract missed a wrong offset"))
+    (if-some (clang (sh/which "clang"))
+      (progn
+        (check-targets clang root dir (list "x86_64-linux-gnu" "aarch64-linux-gnu" "arm64-apple-macos14" "arm64-apple-ios17"
+                                            "arm64-apple-ios17-simulator"))
+        (print "[OK] CoreAudio duplex headers: every size, offset, constant and prototype agrees on five targets"))
+      (print "[SKIP] coreaudio_duplex_leaf_s_test (cross-target header contract): clang not found"))
+    0)
+)

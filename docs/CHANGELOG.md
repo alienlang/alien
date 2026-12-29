@@ -5,6 +5,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-28` (`27` complete days, `11,426` first-parent commits on `main`).
 
 ## Unreleased
+- **The CoreAudio duplex engine has no C file:** `adsp_coreaudio_duplex_leaf_s.als` now holds `adsp_ca_duplex_ctx_init`,
+  `adsp_ca_duplex_ctx_destroy` and `adsp_ca_duplex_render_callback` next to the policy leaves that already made their
+  decisions, and the 95 lines of `adsp_coreaudio_duplex.c` are gone. The header is unchanged. Builds drop the C file, add
+  `--allow-extern-c`, and no longer need the generated leaf header. A host that runs under the RT interposer now enters its
+  scope around the callback itself. With a trivial kernel, a 64-frame callback takes about 371 ns instead of 325 ns on
+  x86-64. The suite verifies all five targets, compares every layout and
+  prototype with the C headers, and drives the public functions with 21 new planted faults.
 - **Three audio C headers are gone:** The AlienOS media gate's header now comes from `--emit-header` with
   `--emit-struct-defs`, which also works in C++17. C embedders that included `adsp_os_media_gate.h` see six header-level
   API breaks (object ABI unchanged): no `ADSP_OS_MEDIA_*` constants, plain `uint64_t` instead of `_Atomic` fields,

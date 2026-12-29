@@ -2,7 +2,7 @@
 ;;; relocation audits on hosts without Apple tools (not a suite itself).
 
 (module apple.macho_audit
-  (export macho-undefined macho-exports macho-globals macho-leaf-audit macho-linked-leaf-audit macho-imports-audit)
+  (export macho-undefined macho-exports macho-globals macho-leaf-audit macho-linked-leaf-audit macho-public-audit macho-imports-audit)
 
   (import str :as s)
 
@@ -103,6 +103,14 @@
   (def macho-linked-leaf-audit ((path str) (want (list str)) (provider str)) -> str !fs-ro
     (audit-with path want (macho-exports provider)))
 
+  ;; The same audit for an engine without a C file. The names in `public` and their signature companions are its only
+  ;; default-visibility exports, and it may also import the C names in `externs`.
+  (def macho-public-audit ((path str) (public (list str)) (externs (list str)) (provider str)) -> str !fs-ro
+    (let* ((names (macho-exports path)) (rows (symbols (read-object path))) (shown (names-with rows 31 15 nil)))
+      (if (not (equal (s/sort-strings (own-names shown nil)) (s/sort-strings public)))
+        (cat "default-visibility exports are " (str (s/sort-strings shown)))
+        (audit-visible path names (append externs (macho-exports provider)) (len shown)))))
+
   ;; First of `names` missing from `known`, or nil.
   (def- first-unknown ((names (list str)) (known (list str))) -> (? str)
     (cond ((null names) nil) ((member (car names) known) (first-unknown (cdr names) known)) (t (car names))))
@@ -114,7 +122,10 @@
           (t (without (cdr names) skip (cons (car names) acc)))))
 
   ;; Audit the object at `path` with `imports` as the only undefined symbols it may have.
-  (def- audit-with ((path str) (want (list str)) (imports (list str))) -> str !fs-ro
+  (def- audit-with ((path str) (want (list str)) (imports (list str))) -> str !fs-ro (audit-visible path want imports 0))
+
+  ;; The same with `shown` exports that aren't private.
+  (def- audit-visible ((path str) (want (list str)) (imports (list str)) (shown i64)) -> str !fs-ro
     (let* ((b (read-object path))
            (rows (symbols b))
            (und (first-unknown (names-with rows 14 0 nil) imports))
@@ -123,7 +134,7 @@
            (seg (find-cmd b (LC-SEGMENT-64) 32 (u32-at b 16))))
       (cond (und (cat "undefined symbol " und))
             ((not (equal (s/sort-strings ext) (s/sort-strings want))) (cat "exports are " (str (s/sort-strings ext))))
-            ((not (= (len hidden) (len ext))) "export without private-external visibility")
+            ((not (= (+ (len hidden) shown) (len ext))) "export without private-external visibility")
             (t (section-faults b (+ seg 72) (u32-at b (+ seg 64)) rows imports 0)))))
 
   ;; `names` without `drop` and the signature companions that cross-module leaf calls bring along.

@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/plugin_shim/host_helpers_build.aln -- Driver and leaf compile helpers for audio_rt_host_helpers.aln.
 
 (module plugin_shim.host_helpers_build
-  (export compile-driver-object ca-duplex-leaf ca-duplex-flags aa-duplex-allow compile-sanitizer-main probe-sanitizer
+  (export compile-driver-object ca-duplex-leaf ca-duplex-flags ca-duplex-verify-flags aa-duplex-allow compile-sanitizer-main probe-sanitizer
           compile-aa-duplex-leaf aa-core-leaf-flags ca-core-leaf-flags c-callee-args)
   (import sh :as sh)
   (import str :as s)
@@ -17,16 +17,34 @@
           (if (fx= (at r 0) 0) obj
             (progn (print-err (cat "[FAIL] compile " obj ":\n" (at r 1) (at r 2))) nil))))))
 
-  ;; The CoreAudio duplex leaf, and the options every compile of it needs: its imports from the shared shim leaves,
-  ;; each with its word counts, and the FP opt-in for the sample time it passes to one of them.
+  ;; The CoreAudio duplex leaf, and the options every compile of it needs: its C calls, its imports from the shared shim
+  ;; leaves, each with its word counts, and the FP opt-in for the sample time it passes to one of them.
   (def ca-duplex-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.als")
   (def ca-duplex-flags () -> (list str)
-    (list "--allow-fp-simd" "--allow-extern-leaf"
+    (list "--allow-extern-c" "--allow-fp-simd" "--allow-extern-leaf"
           (s/join-nonempty
-            (list "adsp_s_sh_duplex_cfg_ok:5:gpr:0" "adsp_s_sh_fifo_ok:6:gpr:0" "adsp_s_sh_ca_dup_ctx_init:8:gpr:0"
-                  "adsp_s_sh_ca_bufs_check:6:gpr:0" "adsp_s_sh_ca_dup_cb_gate:4:gpr:0" "adsp_s_sh_ca_ts_step:5:gpr:1"
-                  "adsp_s_sh_val_fill:3:gpr:0" "adsp_s_sh_zero_u32:3:gpr:0" "adsp_s_sh_dup_far_finish:7:gpr:0"
-                  "adsp_s_sh_ca_dup_chunk_ptrs:7:gpr:0" "adsp_s_sh_ca_dup_send_acct:4:gpr:0" "adsp_s_sh_interleave:4:gpr:0") ",")))
+            (list "adsp_s_sh_duplex_cfg_ok:5:gpr:0" "adsp_s_sh_fifo_ok:6:gpr:0" "adsp_s_sh_ca_bufs_check:6:gpr:0"
+                  "adsp_s_sh_ca_dup_cb_gate:4:gpr:0" "adsp_s_sh_ca_ts_step:5:gpr:1" "adsp_s_sh_val_fill:3:gpr:0"
+                  "adsp_s_sh_zero_u32:3:gpr:0" "adsp_s_sh_dup_far_finish:7:gpr:0" "adsp_s_sh_ca_dup_send_acct:4:gpr:0"
+                  "adsp_s_sh_interleave:4:gpr:0") ",")))
+
+  ;; The signatures of its C calls and callbacks, which the standalone verifier won't take from the dump it checks. Each
+  ;; row gives FP registers, stack words and integer registers. x86-64 passes six words in registers and AArch64 eight.
+  ;; Both callback callers get an integer that is no pointer.
+  (def ca-duplex-verify-flags ((target str)) -> (list str)
+    (let ((x64 (equal target "x86-64-linux")))
+      (append (ca-duplex-flags)
+        (list "--extern-c-scalar"
+              (s/join-nonempty
+                (list "calloc" "free" "adsp_validate_kernel_vtable" "adsp_shim_stats_record_frames" "adsp_fifo_pop"
+                      "adsp_fifo_push" "adsp_s_sh_ca_dup_ctx_init" "adsp_s_sh_ca_dup_chunk_ptrs" "adsp_s_sh_fill_ptrs") ",")
+              "--extern-c-fp-args"
+              (s/join-nonempty
+                (list "calloc=0:0:2:i" "free=0:0:1:n" "adsp_validate_kernel_vtable=0:0:2:i"
+                      "adsp_shim_stats_record_frames=0:0:2:n" "adsp_fifo_pop=0:0:3:i" "adsp_fifo_push=0:0:3:i"
+                      (if x64 "adsp_s_sh_ca_dup_ctx_init=0:2:6:i" "adsp_s_sh_ca_dup_ctx_init=0:0:8:i")
+                      (if x64 "adsp_s_sh_ca_dup_chunk_ptrs=0:1:6:i" "adsp_s_sh_ca_dup_chunk_ptrs=0:0:7:i")
+                      "adsp_s_sh_fill_ptrs=0:0:5:i" "@adsp_ca_duplex_ctx_init=0:3:0" "@render-block=0:3:0") ",")))))
 
   ;; Build a pure Alien entry that returns zero without depending on the suite objects.
   (def compile-sanitizer-main ((root str) (target str) (obj str)) -> (? str) (!io !exec)

@@ -351,21 +351,22 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
   -framework AVFoundation -framework Foundation -o <out>/libadsp_auv3.dylib
 ```
 
-For the Apple Silicon macOS CoreAudio duplex shim, generate its additional
-header and object in the same output directory as the shared leaves.
+The CoreAudio duplex engine is one Typed Alien-S object without a C file. It calls libc and the two native C files, so it
+needs `--allow-extern-c`. Link it with `adsp_gate.c`, `adsp_fifo.c` and the shared leaves. This builds the Apple Silicon
+macOS object. For iOS use `aarch64-apple-ios` and for iOS Simulator use `aarch64-apple-ios-sim`, both with
+`--minos 17.0`.
 
 ```bash
 out=build/coreaudio-duplex
 mkdir -p "$out"
-ca_externs=adsp_s_sh_duplex_cfg_ok:5:gpr:0,adsp_s_sh_fifo_ok:6:gpr:0,adsp_s_sh_ca_dup_ctx_init:8:gpr:0
-ca_externs=$ca_externs,adsp_s_sh_ca_bufs_check:6:gpr:0,adsp_s_sh_ca_dup_cb_gate:4:gpr:0,adsp_s_sh_ca_ts_step:5:gpr:1
-ca_externs=$ca_externs,adsp_s_sh_val_fill:3:gpr:0,adsp_s_sh_zero_u32:3:gpr:0,adsp_s_sh_dup_far_finish:7:gpr:0
-ca_externs=$ca_externs,adsp_s_sh_ca_dup_chunk_ptrs:7:gpr:0,adsp_s_sh_ca_dup_send_acct:4:gpr:0,adsp_s_sh_interleave:4:gpr:0
-build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir \
+ca_externs=adsp_s_sh_duplex_cfg_ok:5:gpr:0,adsp_s_sh_fifo_ok:6:gpr:0,adsp_s_sh_ca_bufs_check:6:gpr:0
+ca_externs=$ca_externs,adsp_s_sh_ca_dup_cb_gate:4:gpr:0,adsp_s_sh_ca_ts_step:5:gpr:1,adsp_s_sh_val_fill:3:gpr:0
+ca_externs=$ca_externs,adsp_s_sh_zero_u32:3:gpr:0,adsp_s_sh_dup_far_finish:7:gpr:0
+ca_externs=$ca_externs,adsp_s_sh_ca_dup_send_acct:4:gpr:0,adsp_s_sh_interleave:4:gpr:0
+build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir \
   --target aarch64-apple-darwin --minos 14.0 --allow-extern-leaf "$ca_externs" \
   --file ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.als \
-  --out-obj "$out/adsp_coreaudio_duplex_leaf_s.o" \
-  --emit-header "$out/adsp_coreaudio_duplex_leaf_s.h"
+  --out-obj "$out/adsp_coreaudio_duplex_leaf_s.o"
 ```
 
 `--hidden` matters. Without it the generated header drops the hidden-visibility pragma, and a shared plugin
@@ -481,13 +482,16 @@ timings are development measurements of a test tool.
   inside eight to sixteen. They add 10 to 46 ns, which comes to as much as 5x for one frame across eight
   channels.
 - **CoreAudio (`ext/audio_rt/apple/adsp_coreaudio*.{h,c}`)** provides a HAL / RemoteIO render shim and a
-  full-duplex capture and render engine (`adsp_coreaudio_duplex.{h,c}`) that pulls element 1 capture on the
+  full-duplex capture and render engine (`adsp_coreaudio_duplex.h`) that pulls element 1 capture on the
   render clock, checks `mSampleTime` continuity, and drives the capture-validity bus into `W9`.
-  Build the duplex shim with the generated `adsp_coreaudio_duplex_leaf_s.h` on its include path and link
-  `adsp_coreaudio_duplex_leaf_s.o` alongside the shared leaves, with `--emit-leaf-sigs` on the shim leaf.
-  [`adsp_coreaudio_duplex_leaf_s.als`](../ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.als) owns setup checks,
-  admission, silencing and bus assembly. C keeps allocation, gate entry and exit, both FIFOs, and the capture
-  and kernel calls.
+  The duplex engine has no C file.
+  [`adsp_coreaudio_duplex_leaf_s.als`](../ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.als) exports the three
+  functions of that header with default visibility. It owns setup, allocation, gate entry and exit, admission, silencing,
+  bus assembly, and the capture and kernel calls, and it calls `adsp_fifo.c` and `adsp_gate.c` for the rest. Link its
+  object alongside the shared leaves, with `--emit-leaf-sigs` on the shim leaf. The channel tables are on the callback's
+  stack, so a callback allocates nothing. `ADSP_USE_RT_INTERPOSE` doesn't reach the engine, because a leaf can't
+  make a call conditional: a host that runs under the RT interposer calls `adsp_rt_enter_callback` and
+  `adsp_rt_leave_callback` around the render callback itself, as both test builds do.
 
   The Apple SDK adapter has no C file. It is
   [`adsp_coreaudio_host_leaf_s.als`](../ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.als), which calls the AudioToolbox
