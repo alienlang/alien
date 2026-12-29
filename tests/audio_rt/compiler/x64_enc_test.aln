@@ -4,9 +4,9 @@
 ;;; Pure (--caps none --strict-types); prints 0 on pass.
 ;;; Implementation lives by topic under tests/audio_rt/x64_enc_mods/; this file keeps the original entry point.
 
-(import x64_enc_mods.x64_enc_golden :only (t-enc-vex-extra t-gpr-golden t-rip-relocs t-vex-golden))
-(import x64_enc_mods.x64_enc_decode_obj :only (t-dec-rejects t-elf-roundtrip t-vex-mem-roundtrip))
-(import x64_enc_mods.x64_enc_limits :only (t-branches t-coff-limits t-elf-limits t-gpr-limits))
+(import x64_enc_mods.x64_enc_golden :only (t-enc-vex-extra t-gpr-extra t-gpr-golden t-rip-relocs t-vex-and-sse2-extra t-vex-golden))
+(import x64_enc_mods.x64_enc_decode_obj :only (t-dec-mode-and-bounds t-dec-rejects t-elf-roundtrip t-vex-mem-roundtrip))
+(import x64_enc_mods.x64_enc_limits :only (t-branches t-coff-limits t-elf-limits t-gpr-limits t-obj-and-unwind-bounds))
 (import x64_enc_mods.x64_enc_operands :only (t-dec-gpr-operands t-dec-memory-direction t-dec-vex-operands t-vex128-fields t-vex256-fields))
 
 ;; Entry point: returns 0 on full pass, or bitmask of failed tests.
@@ -27,5 +27,9 @@
                            (fxor (if (t-dec-vex-operands) 0 4096)
                                  (fxor (if (t-dec-memory-direction) 0 8192)
                                        (fxor (if (t-vex128-fields) 0 16384)
-                                             (if (t-vex256-fields) 0 32768))))))))
+                                             (fxor (if (t-vex256-fields) 0 32768)
+                                                   (fxor (if (t-gpr-extra) 0 65536)
+                                                         (fxor (if (t-vex-and-sse2-extra) 0 131072)
+                                                               (fxor (if (t-dec-mode-and-bounds) 0 262144)
+                                                                     (if (t-obj-and-unwind-bounds) 0 524288))))))))))))
     (fxor core extra)))

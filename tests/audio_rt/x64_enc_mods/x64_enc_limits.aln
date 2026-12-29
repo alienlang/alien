@@ -12,7 +12,7 @@
   (import audio_rt_test_helpers :only (u32-at))
   (import compiler.check_helpers :only (bool-cases bytes-of fields= must-ok patch-bytes patch-u32-le u16-at))
   (import x64_enc_mods.x64_enc_checks :only (check-insn check-mem with-dec-one))
-  (export t-gpr-limits t-branches t-elf-limits t-coff-limits)
+  (export t-gpr-limits t-branches t-elf-limits t-coff-limits t-obj-and-unwind-bounds)
 
   ;; 7. Encodings on both sides of each choice, taken from GNU as: imm8 or imm32, disp8 or disp32, a REX prefix for byte
   ;;    registers 4 to 7 and 8 up, and REX.X or VEX.X for index registers from r8.
@@ -156,4 +156,41 @@
           ((list 1 8 2 0 5 242 1 80) (list 5 2 15 0 1 0 5 0))            ;; small allocation, then push rbp
           ((list 1 8 2 0 8 17 0 0) nil) ((list 1 8 1 0 8 1 30 0) nil)    ;; allocations cut short by one slot
           ((list 1 8 3 0 8 17 0 0 1 0) nil) ((list 1 8 1 0 8 6 0 0) nil)))))  ;; missing pad slot, unknown operation
+  ;; ELF64 and COFF header/unwind edge refusals paired with accepted neighbors.
+  (def t-obj-and-unwind-bounds () -> bool
+    (let ((pt (obj-parts)))
+      (and
+        ;; ELF64 header shorter than 64 bytes and COFF header shorter than 20 bytes.
+        (res/err-p (od/decode-x64-elf64 (bytes-of (list 127 69 76 70))))
+        (res/err-p (cd/decode-x64-coff (bytes-of (list 100 134 1 0))))
+        ;; COFF bad Machine (i386 0x014C), non-zero SizeOfOptionalHeader, NRELOC_OVFL, strtab < 4, and overlap.
+        (must-ok (cw/emit-x64-coff-reloc (at pt 0) (at pt 2) 32 (at pt 3) (at pt 1)
+                                         (list (cw/make-coffunwind "fn_test" 0 9 240 nil)))
+          (lambda ((bs str)) -> bool
+            (let* ((sym (u32-at bs 8)) (nsyms (u32-at bs 12)) (st-off (fx+ sym (fx* nsyms 18)))
+                   (ok (lambda ((x str)) -> bool (res/ok-p (cd/decode-x64-coff x))))
+                   (secnum (lambda ((lo i64) (hi i64)) -> str (patch-bytes bs (fx+ sym 12) (bytes-of (list lo hi))))))
+              (and (not (funcall ok (patch-bytes bs 0 (bytes-of (list 76 1)))))           ;; Machine = 0x014C
+                   (not (funcall ok (patch-bytes bs 16 (bytes-of (list 1 0)))))          ;; SizeOfOptionalHeader = 1
+                   (not (funcall ok (patch-u32-le bs 56 16777216)))                      ;; NRELOC_OVFL on sec 1
+                   (not (funcall ok (patch-u32-le bs st-off 3)))                         ;; strtab size = 3 (< 4)
+                   (not (funcall ok (patch-u32-le bs 80 (u32-at bs 40))))                ;; sec 2 overlaps sec 1
+                   (funcall ok (funcall secnum 0 0))                                     ;; sym sec 0 (undef) accepted
+                   (funcall ok (funcall secnum 255 255))                                 ;; sym sec -1 (special) accepted
+                   (not (funcall ok (funcall secnum 5 0)))))))                           ;; sym sec 5 (> nsec) refused
+        ;; `decode-unwind-info` offset alignment/bounds and opcode truncation boundaries.
+        (bool-cases (lambda ((xs (list i64)) (off i64)) -> bool (res/err-p (cd/decode-unwind-info (bytes-of xs) off)))
+          ((list 1 0 0 0 0 0 0 0) 1) ((list 1 0 0 0 0 0 0 0) 2) ((list 1 0 0 0 0 0 0 0) 3)
+          ((list 1 0 0 0 0 0 0 0) -4) ((list 1 0 0 0 0 0 0 0) 8)
+          ((list 1 0 0 0 0) 4)                                                           ;; < 4 bytes remaining
+          ((list 1 4 1 0 1 80) 0)                                                        ;; odd 1-slot PUSH_NONVOL missing pad
+          ((list 1 4 1 0 4 4 0 0) 0)                                                     ;; SAVE_NONVOL rem=1
+          ((list 1 4 1 0 4 8 0 0) 0)                                                     ;; SAVE_XMM128 rem=1
+          ((list 1 4 2 0 4 5 0 0) 0)                                                     ;; SAVE_NONVOL_FAR rem=2
+          ((list 1 4 2 0 4 9 0 0) 0))                                                    ;; SAVE_XMM128_FAR rem=2
+        ;; Accepted 1-slot `SET_FPREG` (3) with FrameRegister=RBP(5), FrameOffset=1 (0x10) and `PUSH_MACHFRAME` (10).
+        (must-ok (cd/decode-unwind-info (bytes-of (list 1 4 2 21 4 3 2 10)) 0)
+          (lambda ((u cd/CoffUnwindInfo)) -> bool
+            (and (fields= ((cd/coffunwindinfo-frame-reg u) 5) ((cd/coffunwindinfo-frame-off u) 1))
+                 (equal (flat-ops (cd/coffunwindinfo-ops u)) (list 4 3 0 0 2 10 0 0))))))))
 )

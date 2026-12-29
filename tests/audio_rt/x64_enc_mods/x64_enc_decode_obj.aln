@@ -8,7 +8,7 @@
   (import audio_rt.x64_obj_dec :as od)
   (import compiler.check_helpers :only (bool-cases bytes-of fields= must-ok patch-bytes u16-at))
   (import x64_enc_mods.x64_enc_checks :only (check-dec-ok check-insn check-reject with-dec-one))
-  (export t-dec-rejects t-elf-roundtrip t-vex-mem-roundtrip)
+  (export t-dec-rejects t-elf-roundtrip t-vex-mem-roundtrip t-dec-mode-and-bounds)
 
   ;; 4. Closed decoder negative tests across direct AVX2/FMA and baseline SSE2 modes.
   (def t-dec-rejects () -> bool
@@ -136,4 +136,57 @@
       (check-insn (enc/x-vcvtdq2ps256-rr (enc/buf-new) 3 2) (list 197 252 91 218) (dec/OP-VCVT))
       ;; Reject `#UD` non-zero `vvvv` on 256-bit `vcvttps2dq` (`C5 F6 5B DA`, vvvv=1 != 0)
       (res/err-p (dec/decode-one (bytes-of (list 197 246 91 218)) 0 4 (dec/MODE-DIRECT)))))
+  ;; Both sides of decoder mode boundaries (`MODE-DIRECT` / `MODE-SSE2` / `MODE-DISP` / `MODE-WRAP`), red zone,
+  ;; 15-byte NOP limit, span bounds, and VEX memory-write decoding.
+  (def t-dec-mode-and-bounds () -> bool
+    (let ((d (dec/MODE-DIRECT)) (s (dec/MODE-SSE2)) (dp (dec/MODE-DISP)) (w (dec/MODE-WRAP)))
+      (and
+        ;; Red-zone boundary: `[rsp + 0]` accepted in DIRECT; `[rsp - 1]` rejected in DIRECT and accepted in SSE2.
+        (with-dec-one (list 72 137 4 36) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-mem-base ins) 4) ((dec/decinsn-mem-disp ins) 0))))
+        (check-reject (list 72 137 68 36 255) d)
+        (with-dec-one (list 72 137 68 36 255) s
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-mem-base ins) 4) ((dec/decinsn-mem-disp ins) -1))))
+        ;; `cpuid` and `xgetbv` accepted ONLY in `MODE-DISP`.
+        (with-dec-one (list 15 162) dp (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) (dec/OP-CPUID))))
+        (with-dec-one (list 15 1 208) dp (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) (dec/OP-XGETBV))))
+        (bool-cases check-reject
+          ((list 15 162) d) ((list 15 162) s) ((list 15 162) w)
+          ((list 15 1 208) d) ((list 15 1 208) s) ((list 15 1 208) w)
+          ;; SSE3, SSSE3 (`palignr mm0, mm1, 1`), SSE4.1, fences, and non-temporal stores rejected in `MODE-SSE2`.
+          ((list 242 15 18 193) s) ((list 243 15 18 193) s) ((list 243 15 22 193) s)
+          ((list 102 15 124 193) s) ((list 102 15 125 193) s) ((list 102 15 208 193) s)
+          ((list 15 56 0 193) s) ((list 15 58 15 193 1) s)
+          ((list 15 174 232) s) ((list 15 174 248) s) ((list 15 195 8) s)
+          ;; Direct-mode rejections: call, leave, cdqe (`48 98`), rel8 branches, dup prefix, F3 on non-0F, bad subops, reg lea.
+          ((list 232 0 0 0 0) d) ((list 201) d) ((list 72 152) d) ((list 235 0) d) ((list 116 0) d)
+          ((list 102 102 144) d) ((list 243 144) d) ((list 15 31 72 0) d)
+          ((list 199 200 0 0 0 0) d) ((list 247 224) d)
+          ((list 193 208 1) d) ((list 141 192) d))
+        ;; `F7 C8` (`sub=1`) rejects specifically on the disallowed F7 subop, not trailing bytes.
+        (equal (dec/decode-one (bytes-of (list 247 200)) 0 2 d) (res/Err "x64_dec: disallowed F7 subop 1 at 0"))
+        ;; Exact 15-byte GCC alignment NOP accepted in SSE2 (vs 16-byte rejected above).
+        (with-dec-one (list 102 102 102 102 102 102 46 15 31 132 0 0 0 0 0) s
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-NOP)) ((dec/decinsn-len ins) 15))))
+        ;; `vextractf128 [rsp+16], ymm0, 1` decodes as memory write with width 16.
+        (with-dec-one (list 196 227 125 25 68 36 16 1) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (and (dec/decinsn-has-mem ins) (dec/decinsn-mem-write ins)
+                 (fields= ((dec/decinsn-op ins) (dec/OP-VSHUF)) ((dec/decinsn-width ins) 16)
+                          ((dec/decinsn-mem-base ins) 4) ((dec/decinsn-mem-disp ins) 16) ((dec/decinsn-imm ins) 1)))))
+        ;; `vpextrd r9d, xmm9, 3` high register decode.
+        (with-dec-one (list 196 67 121 22 201 3) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-VSHUF)) ((dec/decinsn-dst ins) 9)
+                     ((dec/decinsn-width ins) 4) ((dec/decinsn-imm ins) 3))))
+        ;; `decode-span` bounds: empty span returns Ok nil; negative/inverted/past-end fail.
+        (must-ok (dec/decode-span (bytes-of (list 144)) 0 0 d) null)
+        (res/err-p (dec/decode-span (bytes-of (list 144)) -1 1 d))
+        (res/err-p (dec/decode-span (bytes-of (list 144 144)) 2 1 d))
+        (res/err-p (dec/decode-span (bytes-of (list 144)) 0 2 d))
+        (res/err-p (dec/decode-one (bytes-of (list 144)) -1 1 d))
+        (res/err-p (dec/decode-one (bytes-of (list 144)) 1 1 d)))))
 )
