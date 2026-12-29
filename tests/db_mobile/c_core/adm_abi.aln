@@ -216,7 +216,6 @@
       ("adm_s_vec_parse_commit" i64
        ((ptr const u8) i64 i64 (ptr const u8) i64 i64 (ptr i64)))
       ("adm_s_vec_export_cap" i64 ((ptr const u8) i64 (ptr const u8) i64 i64))
-      ("adm_s_mv_skip_one" i64 ((ptr const u8) i64 i64))
       ("adm_s_open_select_plan" i64 ((ptr const u8) i64 i64 (ptr i64)))
       ("adm_s_open_select_index" i64
        ((ptr const u8) i64 (ptr u8) i64 (ptr u32) (ptr const i64) (ptr i64)))
@@ -228,9 +227,13 @@
       ("adm_s_seal_build_man_salts" i64 ((ptr const u8) i64 (ptr const u64) (ptr const i64) (ptr u8) i64))
       ("adm_s_seal_pack_frame_req" i64 ((ptr const u8) i64 (ptr const i64) (ptr u8) i64))
       ("adm_s_seal_parse_open_man" i64 ((ptr const u8) i64 (ptr u8) i64 (ptr i64)))
-      ("adm_s_parse_vec_receipt" i64 ((ptr const u8) i64 i64 (ptr i64)))
       ("adm_s_seal_pack_req" i64 ((ptr u8) i64 i64 (ptr const i64) (ptr const u8) i64))
       ("adm_s_suspect_log_next_cand" i64 ((ptr const u8) i64 i64 (ptr i64)))))
+
+  ;; The same of adm_leaf_s.h: leaves with no production C caller, which only suites call.
+  (def- leaf-fns () -> (list any)
+    '(("adm_s_mv_skip_one" i64 ((ptr const u8) i64 i64))
+      ("adm_s_parse_vec_receipt" i64 ((ptr const u8) i64 i64 (ptr i64)))))
 
   ;; The row of xs named n.
   (def- row ((n any) (xs (list any))) -> any
@@ -245,10 +248,11 @@
   ;; Code for table number v. A triple becomes a vector, out of which host-pick of adm_test_ffi.aln takes this host's number.
   (def- num ((v any)) -> any (if (pairp v) (cons 'vec v) v))
 
-  ;; (abi-table): the struct, constant and function rows of the headers, then those of adm_core.c and those of adm_store_posix.c,
-  ;; as quoted data.
+  ;; (abi-table): the struct, constant and function rows of adm_core.h, then those of adm_core.c, of
+  ;; adm_store_posix.c and of adm_leaf_s.h, as quoted data.
   (defmacro abi-table ()
-    `'((,(struct-rows) ,(const-rows) ,(fn-rows)) (,(private-rows) ,(private-consts) ,(private-fns)) (,(store-rows) ,(store-consts) nil)))
+    `'((,(struct-rows) ,(const-rows) ,(fn-rows)) (,(private-rows) ,(private-consts) ,(private-fns))
+       (,(store-rows) ,(store-consts) nil) (nil nil ,(leaf-fns))))
 
   ;; (abi-off "struct" "member"): the offset of the member.
   (defmacro abi-off (s m) (num (nth 1 (member-row s m))))
@@ -301,7 +305,7 @@
 
   ;; The signature of function f as (parameters -> result), its parameters with names, or as types only.
   (def- fn-sig ((f any) (named any)) -> (list any)
-    (let* ((r (row f (append (fn-rows) (private-fns)))) (ts (ffi-types (nth 2 r))))
+    (let* ((r (row f (append (fn-rows) (append (private-fns) (leaf-fns))))) (ts (ffi-types (nth 2 r))))
       (list (if named (ffi-params ts '(a b c d e f g h i)) ts) '-> (ffi-type (nth 1 r)))))
 
   ;; (abi-callback "function" f): the C function pointer of the Alien function f, with that signature.

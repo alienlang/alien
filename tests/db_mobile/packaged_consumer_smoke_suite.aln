@@ -455,7 +455,7 @@
 
 ;; The checked-in headers that the declaration check reads. This suite writes no C: they are preprocessed where they live.
 (def- jni-headers () -> (list str)
-  (list "ext/db_mobile/android/adm_jni_leaf_s.h" "ext/db_mobile/core/adm_leaf_s.h" "ext/touch/android/am_jni_leaf_s.h"))
+  (list "ext/db_mobile/core/adm_leaf_s.h" "ext/touch/android/am_jni_leaf_s.h"))
 
 ;; Jobs that preprocess them, by path.
 (def- header-jobs ((b JniBuild) (rels (list str))) -> (list (vec any))

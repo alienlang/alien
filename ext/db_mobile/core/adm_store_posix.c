@@ -4,8 +4,46 @@
 #endif
 
 #include "adm_store.h"
-#include "adm_apple_hooks.h"
 #include "adm_leaf_s.h"
+
+/* Typed Alien-S leaf forward declarations (hidden, verbatim from adm_leaf_s.h callers). */
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(hidden)
+#endif
+int64_t adm_s_adme_log_hdr_valid(const uint8_t *hdr_base, int64_t hdr_len, int64_t calc_crc);
+int64_t adm_s_admn_fast_pair_decide(const uint8_t *g_hdr_base, int64_t g_hdr_len, const uint8_t *o_hdr_base, int64_t o_hdr_len, int64_t has_other);
+int64_t adm_s_adrs_prefetch_targets(const uint8_t *hbuf_base, int64_t hbuf_len, int64_t file_sz, uint64_t *out_blocks);
+int64_t adm_s_boot_id_op(uint8_t *dst_base, int64_t dst_len, const uint8_t *src_base, int64_t src_len, int64_t mode, int64_t flag);
+int64_t adm_s_check_io_span(int64_t off, int64_t n);
+int64_t adm_s_create_check_editions(const uint8_t *classes, int64_t clen, int64_t ed_cnt);
+int64_t adm_s_destroy_plan_editions(const uint8_t *classes_base, int64_t classes_len, int64_t ed_cnt, int64_t adp_cls, int64_t strong_cls, uint8_t *out_mc);
+int64_t adm_s_early_flush_op(uint8_t *tab_base, int64_t tab_len, const uint8_t *fname_base, int64_t fname_len, int64_t new_seq, int64_t mode);
+int64_t adm_s_ed_flow(int64_t q, int64_t rc);
+int64_t adm_s_ed_scan_classify_name(const uint8_t *dn_base, int64_t dn_len);
+int64_t adm_s_ed_scan_step(const uint8_t *dn_base, int64_t dn_len, uint8_t *eng_base, int64_t eng_len, int64_t *state);
+int64_t adm_s_file_step(uint8_t *h_base, int64_t h_len, const uint8_t *nm_base, int64_t nm_len, uint8_t *w_base, int64_t w_len, int64_t rc);
+int64_t adm_s_fmt_log_name(int64_t seq, uint8_t *dst_base, int64_t dst_len);
+int64_t adm_s_getdents64_next(const uint8_t *dbuf_base, int64_t dbuf_len, int64_t pos, int64_t *out);
+int64_t adm_s_hex16_encode(const uint8_t *rnd8_base, int64_t rnd8_len, uint8_t *out_base, int64_t out_len, int64_t with_prefix);
+int64_t adm_s_inproc_lock_op(uint8_t *locks_base, int64_t locks_len, const uint8_t *enc_name_base, int64_t enc_name_len, int64_t mode);
+int64_t adm_s_log_ledger_op(uint8_t *logs_base, int64_t logs_len, int64_t log_seq, int64_t active_seq, int64_t init_off, int64_t mode);
+int64_t adm_s_lru_cache_op(const uint8_t *cache_base, int64_t cache_len, const uint8_t *fname_base, int64_t fname_len, int64_t mode, int64_t *out);
+int64_t adm_s_open_adopt(uint8_t *h_base, int64_t h_len, const uint8_t *ed_base, int64_t ed_len, int64_t ro, int64_t need, int64_t probed, int64_t quar);
+int64_t adm_s_open_ed_eval(const uint8_t *ed_base, int64_t ed_len, int64_t mode, const int64_t *vals, int64_t *out);
+int64_t adm_s_path_norm_and_contain(uint8_t *root_base, int64_t root_len, int64_t rlen, uint8_t *cont_base, int64_t cont_len, int64_t clen);
+int64_t adm_s_path_split_parent(const uint8_t *path_base, int64_t path_len, int64_t leaf_cap, int64_t *out);
+int64_t adm_s_prepare_plan(const uint8_t *h_base, int64_t h_len, int64_t armed);
+int64_t adm_s_quar_has(const uint8_t *tab_base, int64_t tab_len, const uint8_t *enc_name_base, int64_t enc_name_len, const uint8_t *ed_id_base, int64_t ed_id_len);
+int64_t adm_s_quar_mark(uint8_t *tab_base, int64_t tab_len, const uint8_t *enc_name_base, int64_t enc_name_len, const uint8_t *ed_id_base, int64_t ed_id_len);
+int64_t adm_s_root_dir_plan(const uint8_t *root_base, int64_t root_len, const uint8_t *cont_base, int64_t cont_len, int64_t *out);
+int64_t adm_s_seg_prefetch_spans(int64_t ssz, int64_t *out);
+int64_t adm_s_statvfs_avail_bytes(int64_t bavail, int64_t frsize);
+int64_t adm_s_store_fmt_name(uint8_t *dst_base, int64_t dst_len, int64_t mode, const int64_t *vals, const uint8_t *avoid_base, int64_t avoid_len);
+int64_t adm_s_store_handle_guard(int64_t mode, const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len, const int64_t *vals);
+int64_t adm_s_store_policy(int64_t mode, const int64_t *vals, int64_t *out);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #include <dirent.h>
 #include <errno.h>
@@ -47,7 +85,7 @@
 #error "AlienDB Mobile POSIX target requires Linux/Android O_PATH or Apple F_GETPATH (vec parent ancestry check)"
 #endif
 
-/* Portable non-Apple stubs for adm_apple_hooks.h; Apple implementation below. */
+/* Portable non-Apple stubs for the private Apple hooks in adm_leaf_s.h; Apple implementation below. */
 #ifndef __APPLE__
 AdmStatus adm_apple_exclude_backup(const char *path) { (void)path; return ADM_OK; }
 AdmStatus adm_apple_set_protection(const char *path) { (void)path; return ADM_OK; }

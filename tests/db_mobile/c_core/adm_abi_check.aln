@@ -203,8 +203,10 @@
   (let ((av (cdr (sys-argv))))
     (cond
       ((or (null av) (null (cdr av))) (print-err "usage: adm_abi_check.aln <core-dir> <cc> ...") 2)
-      ((fx= (check-all (car av) "adm_store_posix.c" (cdr av) (nth 2 (abi-table))
-                       (check-all (car av) "adm_core.c" (cdr av) (nth 1 (abi-table)) (check-all (car av) "adm_core.h" (cdr av) (nth 0 (abi-table)) 0)))
+      ((fx= (check-all (car av) "adm_leaf_s.h" (cdr av) (nth 3 (abi-table))
+                       (check-all (car av) "adm_store_posix.c" (cdr av) (nth 2 (abi-table))
+                                  (check-all (car av) "adm_core.c" (cdr av) (nth 1 (abi-table))
+                                             (check-all (car av) "adm_core.h" (cdr av) (nth 0 (abi-table)) 0))))
             0)
        0)
       (t 1))))
