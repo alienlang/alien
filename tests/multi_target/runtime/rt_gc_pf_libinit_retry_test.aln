@@ -763,9 +763,65 @@
          "    _exit(0);\n  }\n"
          "  return wait_child(p, 98);\n}\n"))
 
+;; C helpers checking the exact permanent bytes an attached thread takes around failed module inits, for the x86-64 and
+;; AArch64 shared-rt hosts. `<pfx>_sym(k)` interns one 64-byte symbol. A thread's first 4 KiB come straight from the
+;; shared arena and later ones from a private 32 KiB slab (rt_perm_alloc_try). oom_init runs a module init that fails with
+;; OOM and returns 0 if it did; mem_low and mem_ok start and end a phase in which no new 8 MiB chunk can be mapped.
+;; perm_quota_retry checks that a failed init neither keeps nor overwrites permanent bytes on both sides of the 4 KiB
+;; limit; perm_quota_failed checks that failed requests do not use up the 4 KiB.
+(def- host-perm-quota-c ((pfx str)) -> str
+  (sjoin "static int64_t perm_used(int64_t syms) { return syms <= 64 ? syms * 64 : 4096 + 32768; }\n"
+         "static unsigned char g_pq_snap[65536];\n"
+         "static int perm_quota_retry(void) {\n"
+         "  if (" pfx "_alien_lib_init() != 0 || " pfx "_work(50) != 1280 || " pfx "_alien_lib_thread_detach() != 0) return 1;\n"
+         "  const int64_t base = rt_perm_ptr, end = rt_perm_end;\n"
+         "  if (end - base < 4096 + 32768 || " pfx "_sym(2000) != 1 || rt_perm_ptr - base != 64) return 2;\n"
+         "  const int64_t hd = rt_perm_chunk_head;\n"
+         "  const unsigned char *p = (const unsigned char *)(uintptr_t)base;\n"
+         "  for (int64_t n = 1; n < 80; ) {\n"
+         "    do { if (" pfx "_sym(2000 + n) != 1) return 3; } while (++n % 8 != 0);\n"
+         "    const int64_t used = rt_perm_ptr - base;\n"
+         "    if (used != perm_used(n)) return 4;\n"
+         "    for (int64_t b = 0; b < used; b++) g_pq_snap[b] = p[b];\n"
+         "    if (oom_init() != 0) return 5;\n"
+         "    if (rt_perm_ptr - base != used || rt_perm_end != end || rt_perm_chunk_head != hd) return 6;\n"
+         "    for (int64_t b = 0; b < used; b++) if (g_pq_snap[b] != p[b]) return 7;\n"
+         "  }\n"
+         "  return " pfx "_alien_lib_thread_detach() != 0 ? 8 : 0;\n}\n"
+         "static int perm_quota_failed(void) {\n"
+         "  int64_t k = 3000;\n"
+         "  while (rt_perm_end - rt_perm_ptr >= 64) {\n"
+         "    for (int i = 0; i < 60 && rt_perm_end - rt_perm_ptr >= 64; i++) if (" pfx "_sym(k++) != 1) return 11;\n"
+         "    if (" pfx "_alien_lib_thread_detach() != 0 || k > 5000) return 12;\n"
+         "  }\n"
+         "  if (" pfx "_work(50) != 1280 || " pfx "_sym(3000) != 1) return 13;\n"
+         "  const int64_t hd = rt_perm_chunk_head, pp = rt_perm_ptr;\n"
+         "  if (mem_low() != 0) return 14;\n"
+         "  int bad = 0;\n"
+         "  for (int i = 0; i < 70; i++) if (" pfx "_sym(k) != -77 || !has_sub(" pfx "_alien_last_error(), \"Out of memory\")) bad = 1;\n"
+         "  if (mem_ok() != 0 || bad) return 15;\n"
+         "  if (rt_perm_chunk_head != hd || rt_perm_ptr != pp) return 16;\n"
+         "  if (" pfx "_sym(k) != 1 || " pfx "_sym(k + 1) != 1 || rt_perm_chunk_head == hd) return 17;\n"
+         "  if (rt_perm_ptr - (rt_perm_chunk_head + 16) != 128) return 18;\n"
+         "  return " pfx "_alien_lib_thread_detach() != 0 ? 19 : 0;\n}\n"))
+
 ;; Shared-RT C host part 3b: intra-slab, multi-slab, and flake-free 1 MiB headroom concurrent perm-heap reclaim.
 (def- host-shared-rt-c-reclaim () -> str
-  (sjoin "static int g_conc_stop = 0;\nstatic int32_t g_conc_bad = 0;\nstatic int64_t g_conc_k = 0, g_conc_iters = 0, g_conc_hd0 = 0, g_conc_pp0 = 0;\n"
+  (sjoin "static int oom_init(void) {\n"
+         "  g_mt_arm = 1; int32_t rc = mt_alien_lib_init(); setrlimit(RLIMIT_AS, &g_mt_sv);\n"
+         "  return rc == -1 && has_sub(mt_alien_last_error(), \"Out of memory\") ? 0 : 1;\n}\n"
+         "static struct rlimit g_pq_sv;\n"
+         "static int mem_low(void) { return cap_as_kb(2048, &g_pq_sv); }\n"
+         "static int mem_ok(void) { return setrlimit(RLIMIT_AS, &g_pq_sv); }\n"
+         (host-perm-quota-c "ma")
+         "static int run_perm_quota(void) {\n"
+         "  pid_t p = fork();\n"
+         "  if (p == 0) {\n"
+         "    int r = perm_quota_retry(); if (r == 0) r = perm_quota_failed();\n"
+         "    if (r == 0 && mb_alien_lib_shutdown() != 0) r = 20;\n"
+         "    _exit(r);\n  }\n"
+         "  return wait_child(p, 95);\n}\n"
+         "static int g_conc_stop = 0;\nstatic int32_t g_conc_bad = 0;\nstatic int64_t g_conc_k = 0, g_conc_iters = 0, g_conc_hd0 = 0, g_conc_pp0 = 0;\n"
          "static pthread_barrier_t g_conc_bar;\n"
          "static void *srt_conc_ma_thr(void *p) {\n"
          "  (void)p;\n"
@@ -834,6 +890,7 @@
          "    if (rt_perm_end - rt_perm_ptr <= 0 || rt_perm_end - rt_perm_ptr >= 65536) _exit(2);\n"
          "    g_conc_stop = 0; g_conc_bad = 0; g_conc_k = 0; g_conc_iters = 0; g_conc_hd0 = 0; g_conc_pp0 = 0;\n"
          "    pthread_barrier_init(&g_conc_bar, NULL, 2);\n"
+         "    int64_t base = rt_perm_ptr;\n"
          "    pthread_t tw; if (pthread_create(&tw, NULL, srt_conc_ma_thr, NULL) != 0) _exit(4);\n"
          "    pthread_barrier_wait(&g_conc_bar);\n"
          "    int64_t hd0 = g_conc_hd0, pp0 = g_conc_pp0;\n"
@@ -849,8 +906,7 @@
          "    pthread_join(tw, NULL);\n"
          "    if (__atomic_load_n(&g_conc_bad, __ATOMIC_ACQUIRE) != 0) _exit(6);\n"
          "    if (g_conc_k <= 0) _exit(8);\n"
-         "    int64_t pd = rt_perm_ptr - pp0;\n"
-         "    if (rt_perm_chunk_head != hd0 || pd < 0 || (pd & 32767) != 0 || pd > 98304) _exit(7);\n"
+         "    if (rt_perm_chunk_head != hd0 || pp0 - base != 64 || rt_perm_ptr - base != perm_used(1 + g_conc_k)) _exit(7);\n"
          "    for (int64_t k = 0; k < g_conc_k; k++) if (ma_sym(1000 + k) != 1) _exit(11);\n"
          "    g_mt_arm = 2;\n"
          "    int32_t ok = mt_alien_lib_init(); setrlimit(RLIMIT_AS, &g_mt_sv);\n"
@@ -981,6 +1037,7 @@
          "  if ((r = run_srt_mt()) != 0) { printf(\"srtMT=%d\\n\", r); return r; }\n"
          "  if ((r = run_perm_reclaim(0)) != 0) { printf(\"srtPI=%d\\n\", r); return r; }\n"
          "  if ((r = run_perm_reclaim(1)) != 0) { printf(\"srtPM=%d\\n\", r); return r; }\n"
+         "  if ((r = run_perm_quota()) != 0) { printf(\"srtPQ=%d\\n\", r); return r; }\n"
          "  if ((r = run_perm_reclaim_concurrent(0)) != 0) { printf(\"srtPC=%d\\n\", r); return r; }\n"
          "  if ((r = run_l1_first_init_iso()) != 0) { printf(\"srtL1=%d\\n\", r); return r; }\n"
          "  if ((r = run_err_owner_iso()) != 0) { printf(\"srtEO=%d\\n\", r); return r; }\n"
@@ -1198,10 +1255,16 @@
          "int64_t a64_bump_eb(void) { return ++g_eb_c; }\n"
          "int64_t a64_mt_arm(void) { if (g_want_oom) exhaust_va(); return 0; }\n"
          (c-lib-externs
-           (:full "a64mt")
+           (:full "a64mt" "a64ma")
            (:init "a64md" "a64eb")
-           (:raw "int64_t a64mt_check(void), a64md_val(void)"
+           (:raw "int64_t a64mt_check(void), a64md_val(void), a64ma_work(int64_t), a64ma_sym(int64_t)"
                  "int64_t rt_perm_ptr, rt_perm_end, rt_perm_chunk_head, rt_lib_leaf_gate[]"))
+         "static int oom_init(void) {\n"
+         "  g_want_oom = 1; int32_t rc = a64mt_alien_lib_init(); free_ballast(); g_want_oom = 0;\n"
+         "  return rc == -1 && has_sub(a64mt_alien_last_error(), \"Out of memory\") ? 0 : 1;\n}\n"
+         "static int mem_low(void) { exhaust_va(); return 0; }\n"
+         "static int mem_ok(void) { free_ballast(); return 0; }\n"
+         (host-perm-quota-c "a64ma")
          "int main(void) {\n"
          "  if (a64eb_alien_lib_init() != -1 || g_eb_c != 1) return 10;\n"
          "  if (!has_sub(a64eb_alien_last_error(), \"host budget exceeded\")) return 11;\n"
@@ -1217,6 +1280,9 @@
          "    for (int b = 0; b < 256; b++) if (p[b] != 0) return 17;\n"
          "  }\n"
          "  g_want_oom = 0;\n"
+         "  int r = perm_quota_retry(); if (r == 0) r = perm_quota_failed();\n"
+         "  if (r != 0) return 40 + r;\n"
+         "  hd0 = rt_perm_chunk_head;\n"
          "  if (a64mt_alien_lib_init() != 0 || a64mt_alien_last_error() != 0 || rt_lib_leaf_gate[0] != 1) return 18;\n"
          "  if (rt_perm_chunk_head != hd0 || a64mt_check() != 11629 || a64md_val() != 99) return 19;\n"
          "  if (a64mt_alien_lib_thread_detach() != 0 || a64mt_alien_lib_shutdown() != 0) return 20;\n"
@@ -1595,7 +1661,7 @@
                   (vec 1 "" (cat (at c-rt 2) " " (at cm 2) " " (at oc-mw 2)))))
          (x-srt (exec-if-ok l-srt (list b-srt))))
     (chk (and (fx= (at x-srt 0) 0) (s/contains (at x-srt 1) "SHARED_RT_RETRY_OK"))
-      (cat "x86-64 --lib-shared-rt (" lbl ") OOM retry (12x intra/multi/conc reclaim + owning-desc err iso + white-box const/mut freeze)")
+      (cat "x86-64 --lib-shared-rt (" lbl ") OOM retry (12x intra/multi/conc reclaim + 4 KiB thread quota + owning-desc err iso + white-box const/mut freeze)")
       (cat (at l-srt 2) " " (at x-srt 1) " " (at x-srt 2)) fail)))
 
 ;; Part B1: x86-64 --lib (%gs:, --lib-tc=r15, --lib-shared-rt %gs: & r15 w/ reclaim, owning-desc err iso, & const/mut freeze).
@@ -1666,6 +1732,7 @@
       ((:write f-a64l "rtry_a64.aln" (src-rtry-a64-lib))
        (:write f-sp64 "sp64.aln" (src-spoof-err-lib "sp64_" "bump_sp64" "Out of memory: host budget exceeded"))
        (:write f-amt "a64_mt.aln" (src-tree-rtry-lib "a64mt_" "a64_mt_arm" nil))
+       (:write f-ama "a64_ma.aln" (src-rtry-lib "a64ma_" nil))
        (:write f-amd "a64_md.aln" (src-fresh-mod-lib "a64md_"))
        (:write f-aeb "a64_eb.aln" (src-spoof-err-lib "a64eb_" "a64_bump_eb" "Out of memory: host budget exceeded"))
        (:write f-aosl "rtry_aos.aln" (src-rtry-lib "aosr_" nil))
@@ -1687,7 +1754,7 @@
              (la64 (if (fx= (at ca-h 0) 0) (link-a64-static lld b-a64 (cons oh-a64 (at ca 1))) ca-h))
              (xa64 (exec-if-ok la64 (list qemu "-R" "512M" b-a64)))
              (cm (compile-lib-mods (append a64-f (list "--lib-shared-rt")) wd "srt"
-                   (list (cons "a64mt_" f-amt) (cons "a64md_" f-amd) (cons "a64eb_" f-aeb)) t nil nil))
+                   (list (cons "a64mt_" f-amt) (cons "a64ma_" f-ama) (cons "a64md_" f-amd) (cons "a64eb_" f-aeb)) t nil nil))
              (cm-r (if (at cm 0) (emit-lib-rt '("--target" "aarch64-linux") (at cm 1) o-art) (vec 1 "" (at cm 2))))
              (cm-p (if (fx= (at cm-r 0) 0)
                      (objcopy-globalize objcp '("rt_perm_ptr" "rt_perm_end" "rt_perm_chunk_head" "rt_lib_leaf_gate") nil o-art o-artp)
@@ -1704,7 +1771,7 @@
             "AArch64-linux --lib live qemu-aarch64 -R 512M real mmap -ENOMEM retry (static quotes + spoof latch)"
             (cat "rc=" (str (at xa64 0)) " " (at ca 2) " " (at ca-h 2) " " (at la64 2) " " (at xa64 1) " " (at xa64 2)))
           (:chk (and (fx= (at xasrt 0) 0) (s/contains (at xasrt 1) "A64_SHARED_RT_RECLAIM_OK"))
-            "AArch64-linux --lib-shared-rt live qemu-aarch64 -R 512M 12x perm-heap freeze reclaim + L1 first-init error isolation"
+            "AArch64-linux --lib-shared-rt live qemu-aarch64 -R 512M 12x perm-heap freeze reclaim + 4 KiB thread quota + L1 first-init error isolation"
             (cat "rc=" (str (at xasrt 0)) " " (at cm-r 2) " " (at cm-p 2) " " (at lasrt 2) " " (at xasrt 1) " " (at xasrt 2)))
           (:chk (and (fx= (at xaos 0) 0) (s/contains (at xaos 1) "A64_AOS_OOM_RETRY_OK"))
             "AArch64-alienos --lib live qemu-aarch64 real mmap -ENOMEM Stage A/B/C retry + exact 0-leak check"
