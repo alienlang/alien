@@ -1,0 +1,644 @@
+;;; Pure-Alien CSR ABI suite, discovered by the ML runner. Only the kernel object is linked into a DSO.
+;;; ALIEN_NO_SIMD=1 selects the caller-owned scalar policy. ALIEN_V128_GNN_OPT sets the kernel tier.
+;;; ALIEN_V128_GNN_FAULTS=1 runs the mutation matrix; ALIEN_V128_GNN_BENCH=1 times both policies.
+
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((p c-ptr) (bytes u64) (prot i32) (flags i32) (fd i32) (offset i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (bytes u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (bytes u64)) -> i32)
+(extern-c c-feclear "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-fetest "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-feenable "feenableexcept" ((mask i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+(extern-c c-exit "_exit" ((status i32)) -> void)
+(extern-c c-setrlimit "setrlimit" ((which i32) (p c-ptr)) -> i32)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+
+;; A negative policy denotes the named C ABI; 0 and 1 use the configurable ABI.
+(struct Entry (op i64) (address i64) (policy i64))
+;; Counts and buffers shared by the kernel and reference, with output kept separate.
+(struct Graph (rows i64) (srcs i64) (width i64) (edges i64) (rp i64) (ix i64) (w i64) (x i64))
+;; Host tools for compiling verified workers and linking their shared images.
+(struct Tools (alien str) (ld str) (target str))
+;; One exact numerical mutation at a unique site in a named leaf.
+(struct Fault (name str) (scope str) (from str) (to str) (op i64) (width i64) (mode i64))
+
+;; Stops at the first violated contract.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "v128_gnn: " label))))
+
+;; Iterates over the fixnums in [i, n) without allocating a list of indices.
+(def- (each-index! !e) ((i i64) (n i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i n) 0 (progn (f i) (each-index! (fx+ i 1) n f))))
+
+;; Runs a fixture body for each index.
+(defmacro times (binding &rest body)
+  `(each-index! 0 ,(cadr binding) (lambda ((,(car binding) i64)) -> i64 (progn ,@body 0))))
+
+;; Visits fixture values in list order.
+(def- (each-value! a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> i64 !e
+  (if (null xs) 0 (progn (f (car xs)) (each-value! (cdr xs) f))))
+
+;; Binds each item to the fixture body, retaining its type.
+(defmacro dolist (binding &rest body)
+  `(each-value! ,(cadr binding) (lambda (,(car binding)) -> i64 (progn ,@body 0))))
+
+;; Writes IEEE-754 bit patterns in hex while emitting ordinary Alien integer literals.
+(defmacro hex (digits) (hex-value digits 0 0))
+
+;; Decodes lowercase hex digits at macro expansion time.
+(def- hex-value ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc
+    (let ((c (byte s i)))
+      (hex-value s (fx+ i 1) (fx+ (fx* 16 acc) (fx- c (if (fx< c 58) 48 87)))))))
+
+;; Runs a build command and preserves its diagnostics on failure.
+(def- step! ((args (list str))) -> i64 (!exec !fs-ro)
+  (let ((r (sh/exec-timeout 60 nil args "")))
+    (must! (fx= (at r 0) 0) (cat (car args) ": " (at r 1) (at r 2)))))
+
+;; Resolves a required symbol rather than testing a preexisting process symbol.
+(def- sym! ((so i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym so name)))
+    (must! (not (= p 0)) (cat "missing " name))
+    p))
+
+;; Keeps unsigned high addresses intact in the synthetic wraparound cases.
+(def- invoke ((a Entry) (r i64) (n i64) (d i64) (e i64) (rp int) (ix int) (w int) (x int) (o int)) -> i64 !ffi
+  (let ((f (entry-address a)) (op (entry-op a)) (mode (entry-policy a)))
+    (cond ((fx>= mode 0)
+           (call-c-fn (c-fn (i64 i64 i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr i64 i64) -> i64) f r n d e rp ix w x o op mode))
+          ((fx= op 3) (call-c-fn (c-fn (i64 i64 i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr) -> i64) f r n d e rp ix w x o))
+          (t (call-c-fn (c-fn (i64 i64 i64 i64 c-ptr c-ptr c-ptr c-ptr) -> i64) f r n d e rp ix x o)))))
+
+;; Calls an entry with a live fixture.
+(def- run! ((a Entry) (g Graph) (o i64)) -> i64 !ffi
+  (invoke a (graph-rows g) (graph-srcs g) (graph-width g) (graph-edges g) (graph-rp g) (graph-ix g) (graph-w g) (graph-x g) o))
+
+;; Allocates exactly n words, reserving a non-null dummy for zero-length operands.
+(def- buf! ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (fx* 4 (if (fx= n 0) 1 n)))))
+    (must! (not (= p 0)) "malloc")
+    p))
+
+;; Releases buffers owned by a fixture.
+(def- free-all! ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Loads a raw CSR or f32 word without evaluating it as FP.
+(def- word ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+
+;; Stores raw bits, including signaling NaNs.
+(def- word! ((p i64) (i i64) (v i64)) -> i64 !ffi
+  (ffi-write-i32 p (fx* i 4) v)
+  0)
+
+;; Clears or poisons every word, including all rows of each benchmark arm.
+(def- fill! ((p i64) (n i64) (v i64)) -> i64 !ffi
+  (times (i n) (word! p i v))
+  0)
+
+;; Writes a small raw-word fixture.
+(def- words! ((p i64) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (word! p i (car xs)) (words! p (fx+ i 1) (cdr xs)))))
+
+;; Generates asymmetrical, non-dyadic finite data, with cancellations and negative lanes.
+(def- features! ((p i64) (n i64)) -> i64 !ffi
+  (times (i n)
+    (let ((v (fx- (fxmod (fx+ (fx* 73 i) (fx/ (fx* i i) 11)) 151) 100)))
+      (word! p i (f64->f32-bits (f64/ (f64 v) 37.0)))))
+  0)
+
+;; Models each f32 rounding point independently with f64 and bit conversions.
+(def- rounded ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+
+;; Folds one finite feature in CSR order; multiplication rounds before weighted addition.
+(def- reference-fold ((op i64) (g Graph) (j i64) (e i64) (end i64) (acc f64)) -> f64 !ffi
+  (if (fx= e end) acc
+    (let* ((x (f32-bits->f64 (word (graph-x g) (fx+ (fx* (word (graph-ix g) e) (graph-width g)) j))))
+           (w (if (fx= op 3) (f32-bits->f64 (word (graph-w g) e)) 1.0))
+           (next (cond ((fx= op 2) (if (f64> acc x) acc x))
+                       ((fx= op 3) (if (f64= w 0.0) acc (rounded (f64+ acc (rounded (f64* w x))))))
+                       (t (rounded (f64+ acc x))))))
+      (reference-fold op g j (fx+ e 1) end next))))
+
+;; Returns the exact expected word for a finite fixture output, or +0 on an empty row.
+(def- expected ((op i64) (g Graph) (i i64)) -> i64 !ffi
+  (let* ((d (graph-width g)) (row (fx/ i d)) (j (fxmod i d))
+         (begin (word (graph-rp g) row)) (end (word (graph-rp g) (fx+ row 1))))
+    (if (fx= begin end) 0
+      (let* ((seed (if (fx= op 2) (f32-bits->f64 (hex "ff800000")) 0.0))
+             (total (reference-fold op g j begin end seed)))
+        (f64->f32-bits (if (fx= op 1) (f64/ total (rounded (f64 (fx- end begin)))) total))))))
+
+;; A fault only counts if a successful call returns a numerically wrong word, not an error or a crash.
+(def- mismatch ((op i64) (g Graph) (o i64) (i i64)) -> i64 !ffi
+  (cond ((fx>= i (fx* (graph-rows g) (graph-width g))) -1)
+        ((not (fx= (word o i) (expected op g i))) i)
+        (t (mismatch op g o (fx+ i 1)))))
+
+;; Uses repeated sources, mixed degrees, and empty interior segments around every SIMD boundary.
+(def- finite-mismatch! ((a Entry) (d i64)) -> i64 !ffi
+  (let* ((rp (buf! 7)) (ix (buf! 13)) (w (buf! 13)) (x (buf! (fx* 7 d))) (size (fx* 6 d))
+         (o (buf! (fx+ size 2))) (out (ffi-ptr-add o 4)) (g (make-graph 6 7 d 13 rp ix w x)))
+    (words! rp 0 '(0 3 3 5 10 10 13))
+    (words! ix 0 '(0 4 0 6 1 5 2 0 5 1 2 0 6))
+    (words! w 0 '(1061158913 3205496835 2147483648 1067450368 0 1056964608 1052770304
+                  3212836864 1045779797 1067974656 3187671040 1065353216 3206545408))
+    (features! x (fx* 7 d))
+    (fill! o (fx+ size 2) (hex "7fc00001"))
+    (must! (fx= (run! a g out) 0) "finite fixture rejected")
+    (must! (and (fx= (word o 0) (hex "7fc00001")) (fx= (word o (fx+ size 1)) (hex "7fc00001"))) "output canaries changed")
+    (let ((bad (mismatch (entry-op a) g out 0)))
+      (free-all! (list rp ix w x o))
+      bad)))
+
+;; Rejects malformed input without invoking the fixture or the oracle on bogus addresses.
+(def- reject! ((a Entry) (r i64) (n i64) (d i64) (e i64) (rp int) (ix int) (w int) (x int) (o int) (label str)) -> i64 !ffi
+  (must! (fx= (invoke a r n d e rp ix w x o) -1) label))
+
+;; Covers graph invariants, unconditional validation, and each declared span's unsigned end.
+(def- invalid! ((a Entry)) -> i64 !ffi
+  (let ((rp (buf! 4)) (ix (buf! 3)) (w (buf! 3)) (x (buf! 4)) (o (buf! 4)) (top 18446744073709551612))
+    (words! rp 0 '(0 2 3))
+    (words! ix 0 '(1 0 1))
+    (words! w 0 '(1065353216 0 1065353216))
+    (words! x 0 '(1056964608 1065353216 1073741824 1082130432))
+    (fill! o 4 (hex "7fc00001"))
+    (reject! a -1 2 0 3 rp ix w x o "negative rows")
+    (reject! a 2 -1 0 3 rp ix w x o "negative source count")
+    (reject! a 2 2 -1 3 rp ix w x o "negative width")
+    (reject! a 2 2 0 -1 rp ix w x o "negative edge count")
+    (reject! a 1073741825 2 0 3 rp ix w x o "oversized rows")
+    (reject! a 2 1073741825 0 3 rp ix w x o "oversized source count")
+    (reject! a 0 2 1073741825 0 rp ix w x o "oversized width")
+    (reject! a 2 2 0 3 0 ix w x o "null rowptr")
+    (reject! a 2 2 0 3 rp 0 w x o "null indices")
+    (reject! a 2 2 0 3 rp ix w 0 o "null source")
+    (reject! a 2 2 0 3 rp ix w x 0 "null output")
+    (if (fx= (entry-op a) 3) (reject! a 2 2 0 3 rp ix 0 x o "null weights") 0)
+    (word! rp 1 0)
+    (reject! a 0 2 2 0 0 ix w x o "null rowptr at zero rows")
+    (reject! a 1 2 2 0 rp 0 w x o "null indices at zero edges")
+    (if (fx= (entry-op a) 3) (reject! a 1 2 2 0 rp ix 0 x o "null weights at zero edges") 0)
+    (word! rp 1 2)
+    (reject! a 0 0 0 0 top ix w x o "rowptr wraps before zero rows")
+    (reject! a 2 2 0 3 rp top w x o "indices wrap before zero width")
+    (if (fx= (entry-op a) 3) (reject! a 2 2 0 3 rp ix top x o "weights wrap before zero width") 0)
+    (reject! a 0 2 1 0 rp ix w 18446744073709551608 o "unused declared source wraps before zero rows")
+    (reject! a 2 2 1 3 rp ix w x 18446744073709551608 "declared output wraps")
+    (reject! a 0 1073741824 1073741824 0 rp ix w 13835058055282163712 o "maximal product, one-byte address wrap")
+    (word! rp 0 1)
+    (reject! a 0 0 0 0 rp ix w x o "nonzero CSR base at zero rows and width")
+    (word! rp 0 0)
+    (word! rp 1 (hex "ffffffff"))
+    (reject! a 2 2 0 3 rp ix w x o "bad offset")
+    (words! rp 0 '(0 2 1 3))
+    (reject! a 3 2 0 3 rp ix w x o "descending CSR with matching final offset")
+    (word! rp 2 3)
+    (reject! a 1 2 0 3 rp ix w x o "final offset is smaller than edge count")
+    (word! ix 2 2)
+    (reject! a 2 2 2 3 rp ix w x o "last index equals source count")
+    (reject! a 2 2 0 3 rp ix w x o "bad index with zero width")
+    (word! ix 2 (hex "ffffffff"))
+    (word! w 2 0)
+    (reject! a 2 2 2 3 rp ix w x o "bad index even at zero weight")
+    (times (i 4) (must! (fx= (word o i) (hex "7fc00001")) "rejected call wrote output"))
+    (word! ix 2 1)
+    (must! (fx= (invoke a 0 0 1073741824 0 rp ix w x o) 0) "valid zero rows at width cap")
+    (must! (fx= (invoke a 2 1073741824 0 3 rp ix w x o) 0) "valid zero width at source cap")
+    (must! (fx= (invoke a 0 1073741824 1073741824 0 rp ix w 13835058055282163711 o) 0) "non-wrapping source end at UINT64_MAX")
+    (if (and (fx= (entry-op a) 0) (fx>= (entry-policy a) 0))
+      (let ((f (entry-address a)))
+        (must! (fx= (invoke a 0 0 0 0 rp ix 0 x o) 0) "unweighted dispatch ignores weights")
+        (reject! (make-entry 4 f 1) 0 0 0 0 rp ix w x o "invalid op")
+        (reject! (make-entry 0 f 2) 0 0 0 0 rp ix w x o "invalid policy")) 0)
+    (free-all! (list rp ix w x o))))
+
+;; Distinguishes one-word overlap from exact adjacency at both ends of every input span.
+(def- aliases! ((a Entry)) -> i64 !ffi
+  (let* ((p (buf! 256)) (q (ffi-ptr-add p 512)) (snapshot (buf! 256)))
+    (times (which (if (fx= (entry-op a) 3) 4 3))
+      (let* ((rp (if (fx= which 0) q p)) (ix (if (fx= which 1) q (ffi-ptr-add p 128)))
+             (x (if (fx= which 2) q (ffi-ptr-add p 384))) (w (if (fx= which 3) q (ffi-ptr-add p 256)))
+             (n (cond ((fx= which 0) 4) ((fx= which 2) 8) (t 5))) (g (make-graph 3 4 2 5 rp ix w x)))
+        (times (side 4)
+          (let* ((delta (cond ((fx= side 0) (fx- n 1)) ((fx= side 1) -5) ((fx= side 2) n) (t -6)))
+                 (out (ffi-ptr-add q (fx* 4 delta))) (label (cat "alias input " (str which) " side " (str side))))
+            (fill! p 256 (hex "7fc00001"))
+            (words! rp 0 '(0 2 3 5))
+            ;; Source row 3 is unused; it still belongs to the declared source span.
+            (words! ix 0 '(0 2 1 2 0))
+            (fill! w 5 (hex "3f800000"))
+            (features! x 8)
+            (times (i 256) (word! snapshot i (word p i)))
+            (must! (fx= (run! a g out) (if (fx< side 2) -1 0)) label)
+            (if (fx< side 2)
+              (times (i 256) (must! (fx= (word p i) (word snapshot i)) "overlap rejection mutated arena"))
+              (must! (fx= (mismatch (entry-op a) g out 0) -1) "adjacent output mismatch"))))))
+    (free-all! (list p snapshot))))
+
+;; Passes raw u64s through the ABI rather than narrowing to fixnums.
+(def- over ((f i64) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) f a an b bn))
+
+;; Tests half-open intervals independently of CSR layout and signed address ordering.
+(def- overlap! ((f i64)) -> i64 !ffi
+  (must! (fx= (over f 16 8 24 3) 0) "adjacent ranges")
+  (must! (fx= (over f 24 3 16 8) 0) "adjacent ranges reversed")
+  (must! (fx= (over f 16 8 23 1) 1) "one-byte intersection")
+  (must! (fx= (over f 16 0 8 16) 0) "first empty")
+  (must! (fx= (over f 8 16 16 0) 0) "second empty")
+  (must! (fx= (over f 18446744073709551612 4 16 0) 1) "wrapping first with empty second")
+  (must! (fx= (over f 16 0 18446744073709551612 4) 1) "empty first with wrapping second")
+  (must! (fx= (over f 0 8 18446744073709551600 8) 0) "compare addresses as unsigned")
+  (must! (fx= (over f 9223372036854775806 5 9223372036854775808 1) 1) "intersection across sign bit")
+  (must! (fx= (over f 0 18446744073709551615 24 0) 0) "largest representable end"))
+
+;; Distinguishes all NaN payloads from infinities by their bits.
+(def- nan-word? ((x i64)) -> bool (fx> (fxand x (hex "7fffffff")) (hex "7f800000")))
+
+;; Pins separate multiply/add rounding and propagation of a NaN weight even on zero features.
+(def- weighted-specials! ((a Entry) (g Graph) (o i64) (poison i64)) -> i64 !ffi
+  (let* ((d (graph-width g)) (x (graph-x g)) (w (graph-w g)) (second (ffi-ptr-add x (fx* 4 d))))
+    (fill! x d (hex "3f800000"))
+    (fill! second d (hex "3f7ffffe"))
+    (words! w 0 (list (hex "bf800000") (hex "3f800001")))
+    (fill! o d poison)
+    (must! (fx= (run! a g o) 0) "FMA witness rejected")
+    (times (i d) (must! (fx= (word o i) 0) "weighted multiply and add must round separately"))
+    (fill! x d 0)
+    (fill! second d (hex "3f800000"))
+    (words! w 0 (list (hex "7fc00033") (hex "3f800000")))
+    (fill! o d poison)
+    (must! (fx= (run! a g o) 0) "NaN weight rejected")
+    (times (i d)
+      (let ((got (word o i)))
+        (must! (and (nan-word? got) (not (fx= got poison))) "NaN weight was skipped")))
+    0))
+
+;; Sweeps every packed lane and scalar position with ordered raw-word pairs.
+(def- specials! ((a Entry) (d i64) (a64 bool)) -> i64 !ffi
+  (let* ((op (entry-op a)) (n (fx* 2 d)) (rp (buf! 2)) (ix (buf! 2)) (w (buf! 2)) (x (buf! n)) (o (buf! d))
+         (g (make-graph 1 2 d 2 rp ix w x)))
+    (words! rp 0 '(0 2))
+    (words! ix 0 '(0 1))
+    (let* ((one (hex "3f800000")) (two (hex "40000000")) (pinf (hex "7f800000")) (ninf (hex "ff800000"))
+           (nz (hex "80000000")) (snan (hex "7f800001")) (largest (hex "7f7fffff")) (poison (hex "7fc0cafe")))
+      (fill! w 2 one)
+      ;; Each row is lhs, rhs, expected sum/weighted, mean, max. -1 means any NaN.
+      (dolist (case (list (list (hex "7fc00011") one -1 -1 one)
+                           (list one (hex "7fc00022") -1 -1 (hex "7fc00022"))
+                           (list (hex "7fc00011") (hex "ffc00022") -1 -1 (hex "ffc00022"))
+                           (list snan one -1 -1 one)
+                           (list one snan -1 -1 snan)
+                           (list pinf one pinf pinf pinf)
+                           (list one ninf ninf ninf one)
+                           (list ninf ninf ninf ninf ninf)
+                           (list pinf ninf -1 -1 pinf)
+                           (list 1 0 1 0 1)
+                           (list 2 4 6 3 4)
+                           (list (fx+ nz 4) (fx+ nz 2) (fx+ nz 6) (fx+ nz 3) (fx+ nz 2))
+                           (list largest largest pinf pinf largest)
+                           (list largest (hex "ff7fffff") 0 0 largest)
+                           (list 0 nz 0 0 nz)
+                           (list nz 0 0 0 0)))
+        (times (lane d)
+          (fill! x n one)
+          (word! x lane (at case 0))
+          (word! x (fx+ d lane) (at case 1))
+          (fill! o d poison)
+          (must! (fx= (run! a g o) 0) "special fixture rejected")
+          (times (i d)
+            (let* ((raw (if (fx= i lane) (at case (if (fx= op 3) 2 (fx+ op 2)))
+                          (if (or (fx= op 0) (fx= op 3)) two one)))
+                   (want (if (and a64 (fx= raw snan) (not (fx= (entry-policy a) 0)) (fx< i (fxand d -4)))
+                           (hex "7fc00001") raw))
+                   (got (word o i)))
+              (must! (if (fx= want -1) (and (nan-word? got) (not (fx= got poison))) (fx= want got))
+                (cat "special op " (str op) " width " (str d) " lane " (str lane) " output " (str i)
+                     " wanted " (str want) " got " (str got)))))))
+      (if (fx= op 3) (weighted-specials! a g o poison) 0))
+    (free-all! (list rp ix w x o))))
+
+;; Runs with the fault flags clear and checks them before any reference arithmetic.
+(def- clean! ((a Entry) (g Graph) (o i64) (mask i64)) -> i64 !ffi
+  (must! (fx= (c-feclear mask) 0) "feclearexcept")
+  (let* ((rc (run! a g o)) (flags (c-fetest mask)))
+    (must! (fx= rc 0) "clean fixture rejected")
+    (must! (fx= flags 0) (cat "unexpected FP flags " (str flags)))))
+
+;; Places an operand against the chosen end of its own writable page.
+(def- guard-span ((p i64) (pg i64) (slot i64) (bytes i64) (end i64)) -> i64 !ffi
+  (ffi-ptr-add p (fx- (fx* pg (fx+ (fx+ (fx* 2 slot) 1) end)) (fx* end bytes))))
+
+;; An unused weight pointer need not be live, non-null, non-wrapping, or disjoint from output.
+(def- ignored-weights! ((a Entry) (g Graph) (o i64) (guard i64)) -> i64 !ffi
+  (let ((d (graph-width g)) (op (entry-op a)))
+    (dolist (w (list 0 guard o 18446744073709551612))
+      (fill! o d (hex "7fc00001"))
+      (must! (fx= (invoke a 1 2 d 2 (graph-rp g) (graph-ix g) w (graph-x g) o) 0) "unweighted call rejected ignored weights")
+      (must! (fx= (mismatch op g o 0) -1) "ignored weights changed output"))
+    0))
+
+;; Alternates guard and writable pages so all five operands can abut a guard at either end.
+(def- guards! ((a Entry) (d i64) (mask i64)) -> i64 !ffi
+  (let* ((pg (c-sysconf 30)) (bytes (fx* pg 11)))
+    (must! (fx>= pg (fx* 8 d)) "sysconf(_SC_PAGESIZE)")
+    (let ((p (c-mmap 0 bytes 0 34 -1 0)) (op (entry-op a)))
+      (must! (not (or (= p 0) (= p 18446744073709551615))) "guard mmap")
+      (times (slot 5) (must! (fx= (c-mprotect (guard-span p pg slot 0 0) pg 3) 0) "operand mprotect"))
+      (dolist (end '(0 1))
+        (let* ((rp (guard-span p pg 0 8 end)) (ix (guard-span p pg 1 8 end)) (w (guard-span p pg 2 8 end))
+               (x (guard-span p pg 3 (fx* 8 d) end)) (o (guard-span p pg 4 (fx* 4 d) end))
+               (g (make-graph 1 2 d 2 rp ix w x)))
+          (words! rp 0 '(0 2))
+          (words! ix 0 '(1 0))
+          (words! w 0 (list (hex "3f000000") (hex "bf800000")))
+          (reject! a 1073741825 2 0 0 p ix w x o "row cap before reading protected CSR")
+          ;; An inconsistent live rowptr could mask a missing cap. Guard the first load instead.
+          (reject! a 1 2 0 1073741825 p ix w x o "edge cap before reading protected CSR")
+          (reject! a 1 2 d 2 p ix w x p "overlap before reading protected CSR")
+          (reject! a 0 2 d 0 p ix w 18446744073709551612 o "source wrap before reading protected CSR at zero rows")
+          (features! x (fx* d 2))
+          (fill! o d (hex "7fc00001"))
+          (clean! a g o mask)
+          (must! (fx= (mismatch op g o 0) -1) "guarded output mismatch")
+          (cond ((fx= op 3)
+                 (words! w 0 (list 0 (hex "80000000")))
+                 (fill! o d (hex "7fc00001"))
+                 (clean! a (make-graph 1 2 d 2 rp ix w p) o mask)
+                 (times (i d) (must! (fx= (word o i) 0) "zero weights did not write +0")))
+                ((fx>= (entry-policy a) 0) (ignored-weights! a g o p)))))
+      (must! (fx= (c-munmap p bytes) 0) "guard munmap"))))
+
+;; Reaps only the child just forked, retrying a wait interrupted by a signal.
+(def- wait-child ((pid i64) (st i64)) -> i64 !ffi
+  (let ((got (c-waitpid pid st 0)))
+    (if (and (fx= got -1) (fx= (ffi-read-i32 (c-errno) 0) 4)) (wait-child pid st) got)))
+
+;; Runs a real trap trial with RLIMIT_CORE=0 and PR_SET_DUMPABLE=0 (covers piped core handlers).
+(def- trap-status ((a Entry) (g Graph) (o i64) (mask i64)) -> i64 !ffi
+  (let ((st (buf! 4)))
+    (fill! st 4 0)
+    (let ((pid (c-fork)))
+      (must! (not (fx= pid -1)) "fork failed")
+      (if (fx= pid 0)
+        (progn
+          (if (or (not (fx= (c-setrlimit 4 st) 0)) (not (fx= (c-prctl 4 0 0 0 0) 0))) (c-exit 71) 0)
+          (if (or (not (fx= (c-feclear mask) 0)) (fx< (c-feenable mask) 0)) (c-exit 72) 0)
+          (c-exit (if (fx= (run! a g o) 0) 0 73)))
+        (must! (fx= (wait-child pid st) pid) "waitpid did not return the forked pid")))
+    (let ((status (word st 0))) (c-free st) status)))
+
+;; Verifies native trap delivery, then checks that skipped or inactive lanes do not raise traps.
+(def- traps! ((reduce i64) (mode i64) (mask i64) (overflow i64)) -> i64 !ffi
+  (let* ((rp (buf! 2)) (ix (buf! 1)) (w (buf! 1)) (x (buf! 69)) (o (buf! 65))
+         (a (make-entry 3 reduce mode)))
+    (words! rp 0 '(0 1))
+    (word! ix 0 0)
+    (dolist (d '(1 3 4 5 7 65))
+      (let ((g (make-graph 1 1 d 1 rp ix w x)))
+        (fill! x 69 (hex "7f800001")) ;; Real sNaN, also in the physically accessible padding.
+        (dolist (zero (list 0 (hex "80000000")))
+          (word! w 0 zero)
+          (must! (fx= (trap-status a g o mask) 0) "zero weight reached sNaN under live traps"))
+        (word! w 0 (hex "3f800000"))
+        (must! (fx= (trap-status a g o 1) 8) "0x7f800001 invalid control did not deliver SIGFPE")
+        (fill! x d (hex "3f800000"))
+        (word! w 0 (hex "7f800000"))
+        (must! (fx= (trap-status a g o mask) 0) "infinite weight evaluated an inactive lane")
+        (word! w 0 (hex "40000000"))
+        (word! x d (hex "7f7fffff"))
+        (must! (fx= (trap-status a g o mask) 0) "tail padding raised invalid or overflow")
+        (word! x (fx- d 1) (hex "7f7fffff"))
+        (must! (fx= (trap-status a g o overflow) 8) "overflow control did not deliver SIGFPE")
+        (let ((mean (make-entry 1 reduce mode)) (empty (make-graph 1 1 d 0 rp ix w x)))
+          (word! rp 1 0)
+          (must! (fx= (trap-status mean empty o mask) 0) "empty mean raised divide-by-zero")
+          (word! rp 1 1))))
+    (free-all! (list rp ix w x o))))
+
+;; Pins f32 rounding of the mean divisor at the first degree not exactly representable in f32.
+(def- large-degree! ((a Entry)) -> i64 !ffi
+  (let* ((degree 16777217) (bytes (fx* 4 degree)) (ix (c-mmap 0 bytes 3 34 -1 0))
+         (rp (buf! 2)) (x (buf! 10)) (o (buf! 5)) (g (make-graph 1 2 5 degree rp ix rp x)))
+    (must! (not (or (= ix 0) (= ix 18446744073709551615))) "large degree mmap")
+    (words! rp 0 (list 0 degree))
+    ;; The zero-initialized map repeats source 0 exactly 2^24 times. The last edge adds +0.
+    (word! ix (fx- degree 1) 1)
+    (fill! x 10 0)
+    (fill! x 5 (hex "3f800000"))
+    (fill! o 5 (hex "7fc00001"))
+    (must! (fx= (run! a g o) 0) "large degree mean rejected")
+    (times (i 5) (must! (fx= (word o i) (hex "3f800000")) "mean divisor must round to f32"))
+    (must! (fx= (c-munmap ix bytes) 0) "large degree munmap")
+    (free-all! (list rp x o))))
+
+;; Checks the full width set, aliases, raw words, and leading/trailing guards for each public operation.
+(def- check-entry! ((a Entry) (mask i64) (a64 bool)) -> i64 !ffi
+  (dolist (d '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 65))
+    (let ((bad (finite-mismatch! a d)))
+      (must! (fx= bad -1) (cat "numerical oracle op " (str (entry-op a)) " width " (str d) " index " (str bad)))))
+  (invalid! a)
+  (aliases! a)
+  (dolist (d '(3 4 7)) (specials! a d a64))
+  (dolist (d '(1 2 3 4 5 6 7 15 16 17 65)) (guards! a d mask))
+  0)
+
+;; C ABI names are kept in operation order, independent of the leaf's switch.
+(def- names () -> (list str)
+  '("v128_csr_segment_sum_f32" "v128_csr_segment_mean_f32" "v128_csr_segment_max_f32" "v128_csr_edge_weighted_agg_f32"))
+
+;; Valgrind VEX does not deliver guest FP traps, but still runs both paths and all guard fixtures.
+(def- valgrind? () -> bool !ffi
+  (let ((p (c-getenv "LD_PRELOAD")))
+    (and (not (= p 0)) (s/contains (or (ffi-read-cstr p 65536) "") "/vgpreload_"))))
+
+;; Benchmarks the same configurable ABI in both modes, using distinct cleared outputs.
+(def- timed! ((a Entry) (g Graph) (out i64) (rounds i64)) -> i64 (!ffi !io)
+  (fill! out (fx* (graph-rows g) (graph-width g)) 0)
+  (let ((t0 (sys-time-ns)))
+    (times (i rounds) (must! (fx= (run! a g out) 0) "benchmark call rejected"))
+    (fx- (sys-time-ns) t0)))
+
+;; Reports unpinned scalar/SIMD time ratios only after checking every output lane in both arms.
+(def- bench! ((f i64) (d i64)) -> i64 (!ffi !io)
+  (let* ((r 192) (n 257) (e (fx* r 11)) (size (fx* r d)) (rp (buf! (fx+ r 1))) (ix (buf! e))
+         (w (buf! e)) (x (buf! (fx* n d))) (sout (buf! size)) (vout (buf! size)) (g (make-graph r n d e rp ix w x)))
+    (times (i (fx+ r 1)) (word! rp i (fx* 11 i)))
+    (times (i e) (word! ix i (fxmod (fx+ (fx* i 137) (fx/ i 11)) n)))
+    (features! w e)
+    (features! x (fx* n d))
+    (times (op 4)
+      (let* ((scalar (make-entry op f 0)) (wide (make-entry op f 1)))
+        (timed! scalar g sout 3)
+        (timed! wide g vout 3)
+        (let* ((ns0 (timed! scalar g sout 120)) (ns1 (timed! wide g vout 120)))
+          (must! (and (fx> ns0 0) (fx> ns1 0)) "benchmark clock did not advance")
+          (must! (fx= (mismatch op g sout 0) -1) "scalar benchmark output mismatch")
+          (must! (fx= (mismatch op g vout 0) -1) "SIMD benchmark output mismatch")
+          (print (cat "[BENCH] unpinned D=" (str d) " op=" (at (names) op) " scalar_ns=" (str ns0)
+                      " simd_ns=" (str ns1) " scalar/simd=" (str (f64/ (f64 ns0) (f64 ns1))) "x")))))
+    (free-all! (list rp ix w x sout vout))))
+
+;; Compiles a freestanding object with the production verifier and no mutable globals enabled.
+(def- compile! ((tools Tools) (src str) (opt str) (obj str)) -> i64 (!fs-ro !exec)
+  (step! (list (tools-alien tools) "--file" src "--target" (tools-target tools) opt "--allow-fp-simd" "--verify-ir" "--out-obj" obj)))
+
+;; Links a verified Alien object into a loadable image with no undefined symbols.
+(def- link! ((tools Tools) (stem str)) -> str (!fs-ro !exec)
+  (let ((so (cat stem ".so")))
+    (step! (list (tools-ld tools) "-shared" "-z" "defs" "-z" "noexecstack" "-o" so (cat stem ".o")))
+    so))
+
+;; Loads the verified image and checks the named ABI and both configurable arms without changing the environment.
+(def- baseline! ((so str) (target str) (opt str)) -> i64 (!ffi !io !exec)
+  (let* ((h (c-dlopen so 2)) (off (equal (sh/getenv "ALIEN_NO_SIMD") "1"))
+         (a64 (equal target "aarch64-linux")) (overflow (if a64 4 8)) (mask (if a64 7 13)))
+    (must! (not (= h 0)) "baseline dlopen")
+    (let* ((f (sym! h "v128_gnn_reduce_f32")) (cap (sym! h "v128_gnn_has_simd")) (init (sym! h "v128_gnn_init"))
+           (mode (call-c-fn (c-fn (i64) -> i64) init (if off 1 0))))
+      (must! (fx= (call-c-fn (c-fn () -> i64) cap) 1) "platform baseline SIMD unavailable")
+      (must! (fx= mode (if off 0 1)) "wrong environment-derived policy")
+      (must! (fx= (call-c-fn (c-fn (i64) -> i64) init (if off 0 1)) (fx- 1 mode)) "init retained policy state")
+      (dolist (disabled '(2 -1))
+        (must! (fx= (call-c-fn (c-fn (i64) -> i64) init disabled) 0) (cat "init enabled SIMD for " (str disabled))))
+      (overlap! (sym! h "v128_gnn_check_overlap"))
+      (times (op 4)
+        (check-entry! (make-entry op f mode) mask a64)
+        (check-entry! (make-entry op (sym! h (at (names) op)) -1) mask a64)
+        (if off 0 (check-entry! (make-entry op f 0) mask a64))
+        (print (cat "[PASS] " (at (names) op) " " opt (if off " named SIMD and configurable scalar" " named, SIMD and scalar"))))
+      (large-degree! (make-entry 1 f mode))
+      (cond ((valgrind?) (print "[SKIP] live SIGFPE delivery: Valgrind VEX does not model guest FP traps"))
+            (a64 (print "[SKIP] live SIGFPE delivery: AArch64 FP trap support is optional"))
+            (t (traps! f mode mask overflow)
+               (if off 0 (traps! f 0 mask overflow))
+               (print "[PASS] live FE_INVALID and FE_OVERFLOW controls and clean lanes")))
+      (if (equal (sh/getenv "ALIEN_V128_GNN_BENCH") "1") (progn (bench! f 7) (bench! f 65)) 0))
+    (must! (fx= (c-dlclose h) 0) "baseline dlclose")))
+
+;; A packed sum of one positive input becomes negative only in the vector leaf.
+(def- packed-sum-fault () -> Fault
+  (make-fault "packed-sum" "gnn-vector" "(else (set! acc (v128-f32x4-add acc x)))" "(else (set! acc (v128-f32x4-sub acc x)))" 0 7 1))
+
+;; Sites are unique within their owning leaf. Every non-noop changes arithmetic or a live tail output.
+(def- faults () -> (list Fault)
+  (list
+    (packed-sum-fault)
+    (make-fault "packed-mean-lane" "gnn-vector" "(v128-extract-f32 acc 1)" "(v128-extract-f32 acc 0)" 1 7 1)
+    (make-fault "packed-max" "gnn-vector" "(v128-f32x4-max acc x)" "(v128-f32x4-min acc x)" 2 7 1)
+    (make-fault "packed-weight" "gnn-vector" "(v128-f32x4-mul (v128-splat-f32 (bits->f32 w)) x)" "(v128-f32x4-add (v128-splat-f32 (bits->f32 w)) x)" 3 7 1)
+    (make-fault "scalar-sum" "gnn-scalar" "(else (set! acc (f32+ acc x)))" "(else (set! acc (f32- acc x)))" 0 3 0)
+    (make-fault "scalar-mean" "gnn-scalar" "(i64->f32 (- end begin))" "(i64->f32 (+ 1 (- end begin)))" 1 3 0)
+    (make-fault "scalar-max" "gnn-scalar" "(f32-max acc x)" "(f32-min acc x)" 2 3 0)
+    (make-fault "scalar-weight" "gnn-scalar" "(f32* (bits->f32 w) x)" "(f32+ (bits->f32 w) x)" 3 3 0)
+    (make-fault "tail-start" "gnn-scalar" "(d i64 start)" "(d i64 (+ start (if (= start 0) 0 1)))" 0 5 1)
+    (make-fault "noop" "gnn-vector" "(d i64 0)" "(d i64 ; Noop control\n 0)" 0 7 1)))
+
+;; Rewrites exactly one site inside exactly one private function, never a matching token in another function.
+(def- plant! ((src str) (f Fault)) -> str
+  (let* ((header (cat "\n(def- " (fault-scope f) " ")) (parts (s/split-str src header)))
+    (must! (fx= (len parts) 2) (cat "non-unique function " (fault-scope f)))
+    (let* ((after (cadr parts)) (end (s/index-of after "\n;; ")))
+      (must! (fx> end 0) "could not delimit mutation scope")
+      (let* ((body (sub after 0 end)) (site (s/split-str body (fault-from f))))
+        (must! (fx= (len site) 2) (cat "non-unique fault site " (fault-name f)))
+        (cat (car parts) header (car site) (fault-to f) (cadr site) (sub after end (len after)))))))
+
+;; Requires a verified, successfully executing mutant; real faults must have distinct object bytes per tier.
+(def- fault! ((tools Tools) (src str) (dir str) (opt str) (f Fault) (base str) (seen (list str))) -> str (!ffi !fs !exec !io)
+  (let* ((stem (cat dir "/fault" opt "-" (fault-name f))) (path (cat stem ".als"))
+         (obj (cat stem ".o")) (mutant (plant! src f)) (noop (equal (fault-name f) "noop")))
+    (must! (not (equal src mutant)) "mutation did not change the source")
+    (write-file path mutant)
+    (compile! tools path opt obj)
+    (let ((code (read-file obj)))
+      (must! (if noop (equal code base) (and (not (equal code base)) (null (member code seen))))
+        (cat "unexpected object bytes: " opt " " (fault-name f)))
+      (let ((h (c-dlopen (link! tools stem) 2)))
+        (must! (not (= h 0)) "mutant dlopen")
+        (let* ((address (sym! h "v128_gnn_reduce_f32")) (a (make-entry (fault-op f) address (fault-mode f)))
+               (bad (finite-mismatch! a (fault-width f))))
+          (must! (if noop (fx= bad -1) (fx>= bad 0)) (cat "unexpected fault outcome: " opt " " (fault-name f)))
+          (print (cat "[PASS] " opt " " (fault-name f) (if noop " survived" (cat " caught at output " (str bad))))))
+        (must! (fx= (c-dlclose h) 0) "mutant dlclose"))
+      code)))
+
+;; Exercises every fault at one tier; a failed compile or ABI call never counts as caught.
+(def- fault-tier! ((tools Tools) (src str) (dir str) (opt str) (todo (list Fault)) (base str) (seen (list str))) -> i64 (!ffi !fs !exec !io)
+  (if (null todo) 0
+    (let ((code (fault! tools src dir opt (car todo) base seen)))
+      (fault-tier! tools src dir opt (cdr todo) base (cons code seen)))))
+
+;; A packed load negation flips positive inputs to negative for all four vector ops.
+(def- packed-load-witness-fault () -> Fault
+  (make-fault "packed-load-witness" "gnn-vector"
+    "(let ((x f32x4 (load-v128-f32 src (+ (* (load-u32 indices e) width) d))))"
+    "(let ((x f32x4 (v128-f32x4-sub (v128-splat-f32 0.0) (load-v128-f32 src (+ (* (load-u32 indices e) width) d)))))"
+    0 7 1))
+
+;; Observes live dispatch across all four operations and all four named SIMD entries.
+(def- dispatch-witness! ((tools Tools) (text str) (stem str) (opt str)) -> i64 (!ffi !fs !exec !io)
+  (let ((path (cat stem ".als")))
+    (write-file path (plant! text (packed-load-witness-fault)))
+    (compile! tools path opt (cat stem ".o")))
+  (let* ((h (c-dlopen (link! tools stem) 2)) (rp (buf! 2)) (ix (buf! 1)) (w (buf! 1)) (x (buf! 5)) (o (buf! 5)))
+    (must! (not (= h 0)) "dispatch witness dlopen")
+    (words! rp 0 '(0 1))
+    (word! ix 0 0)
+    (word! w 0 (hex "3f800000"))
+    (fill! x 5 (hex "3f800000"))
+    (let ((f (sym! h "v128_gnn_reduce_f32")))
+      (times (op 4)
+        (let ((named (sym! h (at (names) op))))
+          (dolist (a (list (make-entry op f 0) (make-entry op f 1) (make-entry op named -1)))
+            (dolist (d '(3 4 5))
+              (fill! o 5 (hex "7fc00001"))
+              (must! (fx= (run! a (make-graph 1 1 d 1 rp ix w x) o) 0) "dispatch witness rejected")
+              (times (i d)
+                (let ((want (if (and (not (fx= (entry-policy a) 0)) (fx>= d 4) (fx< i 4))
+                              (hex "bf800000") (hex "3f800000"))))
+                  (must! (fx= (word o i) want)
+                    (cat "dispatch witness op " (str op) " policy " (str (entry-policy a))
+                         " width " (str d) " lane " (str i))))))))))
+    (free-all! (list rp ix w x o))
+    (must! (fx= (c-dlclose h) 0) "dispatch witness dlclose"))
+  (print "[PASS] dispatch witness: all four ops and named entries take SIMD at width 4; scalar policy and tails do not")
+  0)
+
+;; Keeps all generated artifacts and mutations in a private, automatically removed directory.
+(def- suite! ((tools Tools) (dir str)) -> i64 (!ffi !fs !exec !io)
+  (let* ((src "ext/ml/rt_aln/cpu/simd/simd_v128_gnn.als") (opt (or (sh/getenv "ALIEN_V128_GNN_OPT") "-O2"))
+         (stem (cat dir "/gnn")) (text (read-file src)))
+    (compile! tools src opt (cat stem ".o"))
+    (baseline! (link! tools stem) (tools-target tools) opt)
+    (dispatch-witness! tools text (cat dir "/dispatch") opt)
+    (if (equal (sh/getenv "ALIEN_V128_GNN_FAULTS") "1")
+      (dolist (tier '("-O1" "-O2" "-Os"))
+        (let ((obj (cat stem tier ".o")))
+          (compile! tools src tier obj)
+          (fault-tier! tools text dir tier (faults) (read-file obj) nil))) 0)
+    (print "[PASS] v128_gnn CSR parity, range rejection and dual-end guard pages")
+    0))
+
+;; Entry point for the native Linux ML suite runner (link libm and libdl).
+(def main () -> i64 (!ffi !io !exec !fs !try)
+  (let ((target (ch/host-target)) (alien (or (sh/getenv "ALIEN") "build/alien")) (ld (sh/which "ld")))
+    (cond ((not (or (equal target "x86-64-linux") (equal target "aarch64-linux"))) (print "[SKIP-SUITE] v128_gnn: requires 64-bit Linux") 0)
+          ((null ld) (print "[SKIP-SUITE] v128_gnn: ld not found") 0)
+          ((not (sh/exec-p alien)) (print "[SKIP-SUITE] v128_gnn: alien not found") 0)
+          (t (sh/with-temp-dir "v128-gnn" (lambda ((dir str)) -> i64 (suite! (make-tools alien ld target) dir)))))))
