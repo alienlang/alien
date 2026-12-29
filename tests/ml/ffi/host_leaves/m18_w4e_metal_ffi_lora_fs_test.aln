@@ -234,7 +234,9 @@
                 (list "rt_mtl_exec_verb=mtl_exec_verb" "rt_make_handle=slot_handle" "rt_vulkan_run_job=hook_run_job"
                       "rt_vulkan_last_error=hook_last_error" "rt_vulkan_info=hook_vulkan_info" "rt_alloc_slot=hook_alloc_slot"
                       "rt_free_slot_idx=hook_free_slot")
-                (append (list "-O2" "-g" "-ffp-contract=off" "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_HAVE_W4E_LEAVES") (append san (car sp)))))
+                (append (list "-O2" "-g" "-ffp-contract=off" "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_HAVE_W4E_LEAVES"
+                              "-DALIEN_ML_NO_GEN_MSL")
+                        (append san (car sp)))))
          (dump (sh/path-join (nb/kit-tmp kit) (cat name ".dwarf")))
          (r (sh/exec-cmd (list "readelf" "-W" "--debug-dump=info" obj) "")))
     (write-file dump (if (fx= (at r 0) 0) (at r 1) (error (cat "readelf failed: " (at r 2)))))
