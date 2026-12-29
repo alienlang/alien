@@ -1,15 +1,17 @@
 #!/usr/bin/env alien-run
 ;;; ext/touch/ios/build_leaf_xcframework.aln -- Builds 2-slice Apple AlienTouchIosLeafS.xcframework.
-;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim (both with --alien-s --hidden -O2 --verify-ir; only the
-;;; FP am_uikit_leaf_s.aln and am_anim_abi.als add --allow-fp-simd, the integer-only leaves stay GPR-only).
+;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim, both with --alien-s --hidden --verify-ir and -O2. Only the codec
+;;; takes -Os, which is faster for it (opt-flag in lib/touch/layout_build.aln). Only the FP am_uikit_leaf_s.aln and
+;;; am_anim_abi.als add --allow-fp-simd, the integer-only leaves stay GPR-only.
 ;;; AlienTouchIosLeafS bundles the reconciler, UIKit projection and registry, and native-service leaves.
 ;;; Its single staged header is standalone, with no core header dependency.
 ;;; AlienTouchCoreLeafS also defines the C APIs of am_primitives.h (am_prim_*) and am_layout_v2.h (am_varlist_*).
 ;;; AlienTouchCoreLeafS bundles am_core_s_*, am_anim_s_*, am_layout_s_*, am_rec_s_*, am_reload_s_*
-;;; (AMDP validation), am_ambs_* (stream admission), am_vm_s_* (am_vm.c) and the am_codec.c AMEV admission and byte-grammar leaves
-;;; (am_codec_s_*).
+;;; (AMDP validation), am_ambs_* (stream admission), am_vm_s_* (am_vm.c) and the wire codec, whose names are those of
+;;; am_runtime.h. Its emitted prototypes use plain pointers, so don't include this header next to am_runtime.h.
 ;;; Prints [SKIP] and exits 0 when run off macOS or when Xcode tools are absent.
 
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import str :as s)
 
@@ -33,8 +35,8 @@
     objs
     (let* ((src (car xs))
            (s-obj (cat sdir "/" stem "_" (str idx) ".o"))
-           (r1 (sh/exec-cmd (append (list alien-bin "--alien-s" "--hidden" "--target" target "--minos" "17.0")
-                                    (append (fp-flags src) (list "-O2" "--verify-ir" "--file" src "--out-obj" s-obj)))
+           (r1 (sh/exec-cmd (layout-build/args "." (append (list alien-bin "--alien-s" "--hidden" "--target" target "--minos" "17.0")
+                                    (append (fp-flags src) (list (layout-build/opt-flag src) "--verify-ir" "--file" src "--out-obj" s-obj))))
                             "")))
       (if (= (at r1 0) 0)
         (compile-slice-objs alien-bin (cdr xs) sdir stem target slice-name (fx+ idx 1) (cons s-obj objs))
@@ -66,9 +68,9 @@
     (t (let* ((src (car xs))
            (o (cat tmp-dir "/hdr_probe_" (str idx) ".o"))
            (h (cat tmp-dir "/hdr_probe_" (str idx) ".h"))
-           (r (sh/exec-cmd (append (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios")
-                                   (append (list "--minos" "17.0" "-O2" "--verify-ir") (append (fp-flags src)
-                                           (list "--file" src "--out-obj" o "--emit-header" h))))
+           (r (sh/exec-cmd (layout-build/args "." (append (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios")
+                                   (append (list "--minos" "17.0" (layout-build/opt-flag src) "--verify-ir") (append (fp-flags src)
+                                           (list "--file" src "--out-obj" o "--emit-header" h)))))
                            "")))
       (if (= (at r 0) 0)
         (collect-emitted-hdrs alien-bin (cdr xs) tmp-dir (fx+ idx 1) (cat body (read-file h) "\n"))

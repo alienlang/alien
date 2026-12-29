@@ -2,6 +2,7 @@
 ;;; Consolidated AlienTouch Wave 1 and Wave 2 verification runner.
 ;;; Every generated artifact stays under the caller-provided scratch directory.
 
+(import touch.layout_build :as layout-build)
 (import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
@@ -80,7 +81,7 @@
 ;; Phase 0 links the same freestanding byte kernels as the full engine.
 (def- build-phase0-leaves ((opt str) (codec str) (reload str)) -> i64 (!io !exec)
   (let ((base (list "build/alien" "--hidden" "--target" (dbm-host-alien-target) opt "--verify-ir" "--file")))
-    (+ (run "Phase 0 codec leaf compile" (append base (list "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec)))
+    (+ (run "Phase 0 codec leaf compile" (layout-build/args "." (append base (list "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec))))
        (run "Phase 0 reload leaf compile" (append base (list "ext/touch/core/am_reload_leaf_s.als" "--out-obj" reload))))))
 
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
@@ -117,8 +118,13 @@
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
                (t 1)))
          (f5 (run "Phase 0 protocol codegen drift check"
-               (list "build/alien-run" "--no-cache" "lib/touch/gen_proto_ids.aln" "--check"))))
-    (+ f1 (+ f2 (+ f3 (+ f4 f5))))))
+               (list "build/alien-run" "--no-cache" "lib/touch/gen_proto_ids.aln" "--check")))
+         (f6 (run "Phase 0 engine struct offsets"
+               (append (list "build/alien-run" "--lib-dir" "lib" "tests/touch/unit/test_layout_offsets.aln")
+                       (if (null clang-opt) nil (list clang-opt)))))
+         (f7 (run "Phase 0 codec struct layouts"
+               (list "build/alien-run" "--lib-dir" "lib" "tests/touch/unit/test_codec_layouts.aln"))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 f7))))))))
 
 ;; Compile and exercise both iOS mock-host programs in dev and release modes.
 (def- ios-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
@@ -662,6 +668,8 @@
       "tests/touch/host_source_stubs.aln"
       "tests/touch/host_sources_test.aln"
       "tests/touch/unit/test_wave3_amev_validation.aln"
+      "tests/touch/unit/test_codec_layouts.aln"
+      "tests/touch/unit/test_layout_offsets.aln"
       "tests/touch/aot/test_aot_arm64_minimal.aln"
       "tests/touch/aot/arm64_min_mods/objects.aln"
       "tests/touch/aot/arm64_min_mods/regressions.aln"
@@ -738,6 +746,9 @@
       "ext/touch/core/am_reload_leaf_s.als"
       "ext/touch/core/am_anim_abi.als"
       "ext/touch/core/am_codec_leaf_s.als"
+      "ext/touch/core/am_layouts.als"
+      "ext/touch/core/compile_layout.aln"
+      "lib/touch/layout_build.aln"
       "ext/touch/core/am_layout_leaf_s.als"
       "ext/touch/core/am_reconcile_leaf_s.als"
       "ext/touch/core/am_runtime_leaf_s.als"
@@ -773,6 +784,8 @@
       "tests/touch/leaf_s/pure_drivers/android_track_cases.als"
       "tests/touch/leaf_s/pure_drivers/android_unit_driver.aln"
       "tests/touch/leaf_s/pure_drivers/codec_driver.aln"
+      "tests/touch/leaf_s/pure_drivers/codec_edges.als"
+      "tests/touch/leaf_s/pure_drivers/codec_edges_driver.aln"
       "tests/touch/leaf_s/pure_drivers/codec_probe.als"
       "tests/touch/leaf_s/pure_drivers/harness.aln"
       "tests/touch/leaf_s/pure_drivers/layout_driver.aln"
@@ -792,6 +805,8 @@
       "tests/touch/leaf_s/pure_drivers/native/a64_look.als"
       "tests/touch/leaf_s/pure_drivers/native/a64_pages.als"
       "tests/touch/leaf_s/pure_drivers/native/a64_process.als"
+      "tests/touch/leaf_s/pure_drivers/native/a64_tagged.als"
+      "tests/touch/leaf_s/pure_drivers/native/tagged_driver.aln"
       "tests/touch/leaf_s/pure_drivers/native/codec_host.aln"
       "tests/touch/leaf_s/pure_drivers/native/probe_host.aln"
       "tests/touch/leaf_s/pure_drivers/native/x64_look.als"
@@ -1850,10 +1865,10 @@
                      (append base (cons "-O2" (append core-ios (list aln-os abi-os "-lm" "-o" b-mx)))))
                 1))
          (r3 (if (= c3b 0) (run "Run mixed -O2/-Os AOT-only iOS host" (list b-mx)) c3b))
-         (fs-s (cat dir "/am_codec_fs.s"))
-         (c4 (run "Compile freestanding -Os -fno-builtin am_codec.c assembly"
+         (fs-s (cat dir "/am_vm_fs.s"))
+         (c4 (run "Compile freestanding -Os -fno-builtin am_vm.c assembly"
                   (append base (list "-Os" "-ffreestanding" "-fno-builtin" "-S"
-                                     "ext/touch/core/am_codec.c" "-o" fs-s))))
+                                     "ext/touch/core/am_vm.c" "-o" fs-s))))
          (neg-ok (and (asm-has-libc-mem? "\tcall\tmemcpy@PLT\n")
                       (asm-has-libc-mem? "\tbl _memcpy\n")
                       (asm-has-libc-mem? "\tb\t_memcmp\n")
@@ -1870,7 +1885,7 @@
              ((= c4 0)
               (if (asm-has-libc-mem? (read-file fs-s))
                 (progn
-                  (print "[FAIL] freestanding -Os am_codec.c referenced libc memcpy/memcmp/memmove")
+                  (print "[FAIL] freestanding -Os am_vm.c referenced libc memcpy/memcmp/memmove")
                   1)
                 0))
              (t c4))))
@@ -1891,8 +1906,7 @@
                         "-Iext/touch/core" "-Iext/touch/ios"))
              ;; Links am_vm.c under -DALIEN_TOUCH_AOT_ONLY (value constructors only; 0 VM verifier/interpreter)
              ;; and deliberately omits am_reload.c to certify zero-VM AOT-only linking!
-             (core-ios (append (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
-                                     "ext/touch/core/am_vm.c")
+             (core-ios (append (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")
                                (append (core-leaf-objs dir) (ios-adapter dir))))
              (srcs (append core-ios (list ambs-o "tests/touch/touch_test_abi.c")))
              (compile (if (= f0 0)
@@ -1968,7 +1982,6 @@
                   (aln-o (cat dir "/drv_aln.o"))
                   (c11-o (cat dir "/adv_c11.o"))
                   (vm-o (cat dir "/am_vm.o"))
-                  (cd-o (cat dir "/am_codec.o"))
                   (rt-o (cat dir "/am_runtime.o"))
                   (bin (cat dir "/test_arm64_struct_vec_parity"))
                   (prog (cat "(struct S1 (a i64))\n"
@@ -2052,11 +2065,7 @@
                         (run "Compile am_vm.c AOT helpers (AArch64)"
                           (append cflags (list "-c" "ext/touch/core/am_vm.c" "-o" vm-o)))
                         1))
-                  (c4 (if (= c3 0)
-                        (run "Compile am_codec.c (AArch64)"
-                          (append cflags (list "-c" "ext/touch/core/am_codec.c" "-o" cd-o)))
-                        1))
-                  (c5 (if (= c4 0)
+                  (c5 (if (= c3 0)
                         (run "Compile am_runtime.c (AArch64)"
                           (append cflags (list "-c" "ext/touch/core/am_runtime.c" "-o" rt-o)))
                         1))
@@ -2072,8 +2081,8 @@
                               (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-O2" "--verify-ir"
                                     "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" al-o))
                             (run "Compile am_codec_leaf_s.als (AArch64)"
-                              (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-Os" "--verify-ir"
-                                    "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o))
+                              (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-Os" "--verify-ir"
+                                    "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)))
                             (run "Compile am_runtime_leaf_s.als (AArch64)"
                               (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-O2" "--verify-ir"
                                     "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-o))
@@ -2086,13 +2095,13 @@
                   (lk (if (= c5b 0)
                         (run "Link test_arm64_struct_vec_parity (AArch64 static)"
                           (list lld "-static" "--gc-sections" "-e" "_start"
-                                ent-o drv-o aln-o a64-o c11-o vm-o cd-o rt-o cl-o al-o codec-o runtime-o "-o" bin))
+                                ent-o drv-o aln-o a64-o c11-o vm-o rt-o cl-o al-o codec-o runtime-o "-o" bin))
                         1))
                   (qr (if (= lk 0)
                         (run "Run test_arm64_struct_vec_parity under qemu-aarch64"
                           (list qemu bin))
                         1)))
-             (+ e1 (+ e2 (+ c1 (+ c2 (+ c3 (+ c4 (+ c5 (+ c5b (+ lk qr))))))))))))))))
+             (+ e1 (+ e2 (+ c1 (+ c2 (+ c3 (+ c5 (+ c5b (+ lk qr)))))))))))))))
 
 ;; Run the pure-Alien AM_PROFILE_UI_V1 desktop host verification suite (tests/touch/unit/test_desktop_host.aln).
 (def- desktop-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)

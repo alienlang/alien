@@ -1,0 +1,14 @@
+;;; Runs the families of codec_edges.als, one after the other. The exit code is 0, or 42 if the digest of one is not its
+;;; pin.
+(import probe_host :only (alloc fence report quit))
+(extern-c c-edges "am_codec_edges" ((b c-ptr) (n i64) (at i64) (end i64) (k i64)) -> i64)
+
+(def- families ((b i64) (end i64) (k i64)) -> i64 (!ffi !io)
+  (cond ((fx= k 11) 0)
+        ((fx= (c-edges b 3400000 b end k) 1) (families b end (fx+ k 1)))
+        (t (report "codec edge family" k b) 42)))
+
+;; Node calls run, and a native process main.
+(def run () -> i64 (!ffi !io) (families (alloc 3400000) (fence) 0))
+(export-c "run" run () -> i32)
+(def main () -> i64 (!ffi !io) (quit (run)))

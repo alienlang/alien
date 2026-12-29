@@ -1,4 +1,4 @@
-;;; Input bytes for the am_codec.c suites. Typed Alien-S lets the host, QEMU and Wasm32 runs share one generator. The
+;;; Input bytes for the wire codec suites. Typed Alien-S lets the host, QEMU and Wasm32 runs share one generator. The
 ;;; expected results come from each suite's C11 oracle or its own checks, never from here.
 
 ;; Write a one-record AMEV packet for `kind` that meets the UI profile's rules, and return its length.

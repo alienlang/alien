@@ -2,6 +2,7 @@
 ;;; Incremental compiler regression, AMDP wire, C VM parity and scaling checks,
 ;;; including multi-file module sessions and State schema edits.
 
+(import touch.layout_build :as layout-build)
 (import touch.inc_compile :as inc)
 (import touch.bc_emit :as bc)
 (import str :as s)
@@ -443,8 +444,8 @@
 (def- leaf-objs ((dir str) (htgt str) (opt str) (leaves (list str))) -> (list str) !exec
   (if (null leaves) nil
     (let* ((obj (cat dir "/" (sh/basename (car leaves)) ".o"))
-           (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt opt "--verify-ir"
-                                 "--file" (car leaves) "--out-obj" obj) "")))
+           (r (sh/exec-cmd (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" htgt opt "--verify-ir"
+                                 "--file" (car leaves) "--out-obj" obj)) "")))
       (require (at r 2) (= (at r 0) 0))
       (cons obj (leaf-objs dir htgt opt (cdr leaves))))))
 
@@ -464,7 +465,7 @@
          (_ (require (at oracle 2) (= (at oracle 0) 0)))
          (compile (sh/exec-cmd
                     (append cc (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" (cat dir "/oracle.o")
-                                      "tests/touch/touch_test_abi.c" "ext/touch/core/am_codec.c"
+                                      "tests/touch/touch_test_abi.c"
                                       "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
                                       "ext/touch/core/am_vm.c" "-o" bin)
                                     objs)) ""))

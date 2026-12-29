@@ -13,6 +13,7 @@
 ;;; functions, and tagged_probe.aln refuses one that never ran or never got a 0xb4 address. Planted edits of the driver, such
 ;;; as a call that never runs, must fail there.
 (import ml.cabi_harness :as ch)
+(import touch.layout_build :as layout-build)
 (import sh)
 (import str :as s)
 (import tagged_inventory :only (leaves c-files check-inventory! check-calls! functions))
@@ -56,7 +57,8 @@
 
 ;; The compiler of a Typed Alien-S file for arch.
 (def- leaf ((src str) (obj str) (arch str) (opt str) (flags (list str))) -> (list str)
-  (append (list "build/alien" "--alien-s" "--target" (cat arch "-linux") opt "--file" src "--out-obj" obj) flags))
+  (layout-build/args "."
+    (append (list "build/alien" "--alien-s" "--target" (cat arch "-linux") opt "--file" src "--out-obj" obj) flags)))
 
 ;; The objects of sources in dir. A name keeps the whole path, so two files with one name in two folders stay apart.
 (def- obj-of ((dir str) (src str)) -> str (cat dir "/" (s/replace-all src "/" "+") ".o"))
@@ -124,11 +126,13 @@
 (def- swap ((xs (list str)) (old str) (new str)) -> (list str)
   (if (null xs) nil (cons (if (equal (car xs) old) new (car xs)) (swap (cdr xs) old new))))
 
-;; Write copy n of each leaf with its fault in dir, and give the compilers of the copies.
-(def- fault-src ((dir str) (n i64)) -> str (cat dir "/fault-" (str n) ".als"))
+;; Write copy n of each leaf with its fault in a folder of its own, under the name of the leaf, and give the compilers of
+;; the copies.
+(def- fault-src ((dir str) (f fault) (n i64)) -> str (cat dir "/fault-src-" (str n) "/" (sh/basename (at f 0))))
 (def- plant ((dir str) (l leg) (xs (list fault)) (n i64)) -> (list (list str)) (!fs !fs-ro)
   (if (null xs) nil
-    (let ((f (car xs)) (src (fault-src dir n)))
+    (let ((f (car xs)) (src (fault-src dir (car xs) n)))
+      (if (not (sh/mkdir-p (sh/dirname src))) (error (cat "cannot create " src)) nil)
       (write-file src (edited (read-file (at f 0)) (at f 1) (at f 2)))
       (cons (leaf-cmd (at f 0) src (cat src ".o") l) (plant dir l (cdr xs) (fx+ n 1))))))
 
@@ -163,7 +167,7 @@
 ;; Build link commands and isolated run specs for all leaf faults.
 (def- fault-link-cmds ((dir str) (l leg) (objs (list str)) (xs (list fault)) (n i64)) -> (list (list str))
   (if (null xs) nil
-    (let* ((f (car xs)) (fault-objs (swap objs (obj-of dir (at f 0)) (cat (fault-src dir n) ".o")))
+    (let* ((f (car xs)) (fault-objs (swap objs (obj-of dir (at f 0)) (cat (fault-src dir f n) ".o")))
            (bin (cat dir "/fault-" (str n))))
       (cons (append (at l 4) (append fault-objs (list "-o" bin)))
             (fault-link-cmds dir l objs (cdr xs) (fx+ n 1))))))

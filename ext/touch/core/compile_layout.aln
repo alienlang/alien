@@ -1,0 +1,34 @@
+#!/usr/bin/env alien-run
+;;; Typed Alien-S has no module imports. Join the shared ABI declarations to one
+;;; translation unit that uses them, then forward the compiler's output and status.
+
+(import sh :as sh)
+
+;; Find the source operand of --file.
+(def- source ((args (list str))) -> str
+  (cond ((or (null args) (null (cdr args))) "")
+        ((equal (car args) "--file") (car (cdr args)))
+        (t (source (cdr args)))))
+
+;; Replace just the source operand, preserving every compiler flag.
+(def- with-source ((args (list str)) (path str)) -> (list str)
+  (if (equal (car args) "--file") (cons "--file" (cons path (cdr (cdr args))))
+    (cons (car args) (with-source (cdr args) path))))
+
+;; Compile in a private directory so devices, profiles and fault legs can build in parallel.
+(def- compile ((layouts str) (args (list str)) (src str) (dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((joined (cat dir "/" (sh/basename src)))
+         (_ (write-file joined (cat (read-file layouts) "\n" (read-file src))))
+         (r (sh/exec-cmd (with-source args joined) "")))
+    (progn
+      (if (not (equal (at r 1) "")) (print (at r 1)) nil)
+      (if (not (equal (at r 2) "")) (print-err (at r 2)) nil)
+      (at r 0))))
+
+;; Usage: compile_layout.aln LAYOUTS ALIEN --alien-s ... --file SOURCE --out-obj OBJECT
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((args (cdr (sys-argv))) (src (if (null args) "" (source (cdr args)))))
+    (if (equal src "")
+      (progn (print-err "compile_layout: expected LAYOUTS ALIEN ... --file SOURCE") 2)
+      (sh/with-temp-dir "touch-layout-src" (lambda ((dir str)) -> i64
+        (compile (car args) (cdr args) src dir))))))

@@ -4,6 +4,7 @@
 ;;; (Swift 6) and #6 (Kotlin) vs AMBC v1 and C11 AOT.
 ;;; Emits bench/touch/results_native_codegen.json with zero internal paths.
 
+(import touch.layout_build :as layout-build)
 (import touch.aot_native_common :as nc)
 (import touch.aot_c11 :as c11)
 (import touch.bc_emit :as bc)
@@ -223,8 +224,8 @@
                  (cat label " am_reconcile_leaf_s"))
     (time-cmd-us (append base (list "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm))
                  (cat label " am_vm_leaf_s"))
-    (time-cmd-us (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-Os" "--verify-ir"
-                       "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec)
+    (time-cmd-us (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-Os" "--verify-ir"
+                       "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec))
                  (cat label " am_codec_leaf_s"))
     (time-cmd-us (append base (list "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime))
                  (cat label " am_runtime_leaf_s"))
@@ -240,8 +241,7 @@
 
 ;; Core C11 sources for oracle compilation.
 (def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
 ;; Format (p50 p95 iqr) JSON object for one engine.

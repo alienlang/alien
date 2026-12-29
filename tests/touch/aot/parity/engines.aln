@@ -3,6 +3,7 @@
 ;;; and multi-unit coexistence in one Swift module and Kotlin package.
 
 (module parity.engines
+  (import touch.layout_build :as layout-build)
   (import touch.aot_native_common :as nc)
   (import touch.aot_c11 :as c11)
   (import touch.aot_arm64 :as arm64)
@@ -111,8 +112,7 @@
 
   ;; Core C11 runtime source files linked into every oracle binary.
   (def oracle-core-srcs () -> (list str)
-    (list "ext/touch/core/am_codec.c"
-          "ext/touch/core/am_reload.c"
+    (list "ext/touch/core/am_reload.c"
           "ext/touch/core/am_runtime.c"
           "ext/touch/core/am_vm.c"))
 
@@ -138,11 +138,11 @@
              (stem (at sp 0))
              (out (cat dir "/" stem "_" tgt ".o"))
              (j (sub-job (cat "compile " stem " (" tgt ")")
-                  (list "build/alien" "--alien-s" "--hidden" "--target" tgt (at sp 2) "--verify-ir"
-                        "--file" (at sp 1) "--out-obj" out))))
+                  (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt (at sp 2) "--verify-ir"
+                        "--file" (at sp 1) "--out-obj" out)))))
         (leaf-compile-jobs dir tgt (cdr specs) (cons j jobs) (cons out outs)))))
 
-  ;; Build (jobs . out-paths) for compiling the 4 invariant C11 runtime translation units once per target.
+  ;; Build (jobs . out-paths) for compiling the 3 invariant C11 runtime translation units once per target.
   (def- core-c-compile-jobs ((dir str) (tag str) (cc-base (list str)) (srcs (list str)) (idx i64)
                              (jobs (list SubJob)) (outs (list str))) -> (pair (list SubJob) (list str))
     (if (null srcs)
@@ -153,7 +153,7 @@
                   (append cc-base (list "-c" src "-o" out)))))
         (core-c-compile-jobs dir tag cc-base (cdr srcs) (fx+ idx 1) (cons j jobs) (cons out outs)))))
 
-  ;; Compile all 17 shared host oracle objects in one parallel pool, link oracle_ambc, and return (oracle_ambc . host-aot-objs).
+  ;; Compile all 16 shared host oracle objects in one parallel pool, link oracle_ambc, and return (oracle_ambc . host-aot-objs).
   (def build-host-oracles ((dir str)) -> (pair str (list str)) (!io !fs-ro !exec !actors !try)
     (let* ((tgt (core-host-target))
            (leaves (leaf-compile-jobs dir tgt (leaf-obj-specs) nil nil))
@@ -176,7 +176,7 @@
                       "compile AMBC oracle")))
       (cons oracle-ambc (cons oracle-o (cons abi-aot-o common-tail)))))
 
-  ;; Compile all 16 shared aarch64-linux oracle objects in one parallel pool when ARM64 AOT parity is active.
+  ;; Compile all 15 shared aarch64-linux oracle objects in one parallel pool when ARM64 AOT parity is active.
   (def build-arm64-aot-objs ((dir str) (acc str)) -> (list str) (!io !fs-ro !exec !actors !try)
     (let* ((tgt "aarch64-linux")
            (leaves (leaf-compile-jobs dir tgt (leaf-obj-specs) nil nil))

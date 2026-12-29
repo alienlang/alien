@@ -20,6 +20,7 @@
 ;;;       --mode linux|linux-perf|linux-gradle|macos-ios --out FILE \
 ;;;       [--work DIR] [--bin-dir DIR] [--workload ID] [--quick] [--skip-gradle]
 
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import clean_aot_kit :only (load-u32le validate-dex-bytes push-u32le-list push-zeros wrap-dex-hdr
                              make-dex-fixture-2str ins-sorted json-str join-sep split-byte split-lines
@@ -114,30 +115,26 @@
 
 ;; Core C11 sources of the debug app link (includes am_reload.c).
 (def- core-app-dbg-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_reload.c"
+  (list "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
 ;; Core C11 sources of the AOT-only release app link (omits am_reload.c;
 ;; am_vm.c compiled under -DALIEN_TOUCH_AOT_ONLY retains only value constructors, 0 VM symbols).
 (def- core-app-aot-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_runtime.c"
+  (list "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
 ;; Core C11 + iOS UIKit host sources for debug iphoneos ARM64 builds (includes am_reload.c).
 (def- core-ios-uikit-dbg-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_reload.c"
+  (list "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"
         "ext/touch/ios/am_ios_reconciler.c"))
 
 ;; Core C11 + iOS UIKit host sources for AOT-only release iphoneos ARM64 builds (omits am_reload.c).
 (def- core-ios-uikit-aot-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_runtime.c"
+  (list "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"
         "ext/touch/ios/am_ios_reconciler.c"))
 
@@ -808,8 +805,8 @@
 
 ;; Build argv to compile one freestanding Typed Alien-S leaf for a Linux target.
 (def- linux-leaf-cmd ((tgt str) (src str) (out str)) -> (list str)
-  (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-        "--file" src "--out-obj" out))
+  (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt (layout-build/opt-flag src) "--verify-ir"
+        "--file" src "--out-obj" out)))
 
 ;; Use the same integer leaf flags for prebuilt archives and timed full rebuilds.
 (def- kernel-cmd ((tgt str) (stem str) (out str)) -> (list str)
@@ -1682,8 +1679,8 @@
       (must-exec (kernel-cmd "aarch64-apple-ios" "layout" layout-o) "alien-s am_layout_leaf_s ios arm64")
       (must-exec (kernel-cmd "aarch64-apple-ios" "reconcile" rec-o) "alien-s am_reconcile_leaf_s ios arm64")
       (must-exec (kernel-cmd "aarch64-apple-ios" "vm" vm-o) "alien-s am_vm_leaf_s ios arm64")
-      (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                       "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)
+      (must-exec (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
+                       "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o))
                  "alien-s am_codec_leaf_s ios arm64")
       (must-exec (ios-scalar-leaf "ext/touch/core/am_runtime_leaf_s.als" runtime-o) "alien-s am_runtime_leaf_s ios arm64")
       (must-exec (ios-scalar-leaf "ext/touch/core/am_ambp_stream.als" stream-o) "alien-s AMBS stream ios arm64")
@@ -1759,8 +1756,8 @@
          (layout-cmd (kernel-cmd "aarch64-apple-ios" "layout" layout-o))
          (rec-cmd (kernel-cmd "aarch64-apple-ios" "reconcile" rec-o))
          (vm-cmd (kernel-cmd "aarch64-apple-ios" "vm" vm-o))
-         (codec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                          "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o))
+         (codec-cmd (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
+                          "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)))
          (rel-cmds (list leaf-cmd uk-cmd (ios-scalar-leaf "ext/touch/ios/am_uikit_node_index.als" node-o)
                          (ios-scalar-leaf "ext/touch/core/am_native_service.als" nsv-o)
                          (ios-scalar-leaf "ext/touch/core/am_runtime_leaf_s.als" runtime-o)

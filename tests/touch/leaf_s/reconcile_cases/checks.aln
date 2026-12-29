@@ -7,7 +7,7 @@
   (import valgrind_support :as vgs)
   (import str :as s)
   (import leaf_obj_audit :as oa)
-  (import reconcile_cases.support :only (source stream-source run flags records stream-pins engine split gc-flag objects stream skip linker))
+  (import reconcile_cases.support :only (source stream-source run flags records stream-pins codec gc-flag stream skip linker))
   (import reconcile_cases.abi :only (layouts drift fixture-abi))
   (export suite)
 
@@ -42,7 +42,7 @@
       (run (oa/fixture-driver "." target src obj) 0)
       obj))
 
-  ;; Link the AMBS fixtures with the production bridge and the audited object, and run them under QEMU or Node without
+  ;; Link the AMBS fixtures with the codec and the audited objects, and run them under QEMU or Node without
   ;; libc. Then replay the recorded cases, if there are any. The record is at 64 in Wasm32, below the data of the module.
   (def- cross-run ((cc (list str)) (opt str) (dir str) (wasm bool)) -> i64 (!io !exec !fs !fs-ro)
     (let* ((target (if wasm "wasm32-none" "aarch64-linux")) (out (cat dir "/cross-" target))
@@ -54,12 +54,9 @@
         ((null ld) (skip check tool))
         (t
          (if (not (sh/mkdir-p out)) (error "reconcile cross scratch creation failed"))
-         (let* ((cross (list (if wasm "--target=wasm32" "--target=aarch64-linux-gnu") (if wasm "-m32" "-m64")
-                             "-ffreestanding" "-fno-builtin"))
-                (support (cat out "/support.o")) (bin (cat out "/test")) (replay (cat out "/replay"))
-                (objs (append (list (ambs-driver cc dir target) support (cat dir "/am_reconcile_leaf_s_" target ".o")
-                                    (stream dir target))
-                              (objects (append (flags cc opt dir target) cross) (engine) out)))
+         (let* ((support (cat out "/support.o")) (bin (cat out "/test")) (replay (cat out "/replay"))
+                (objs (list (ambs-driver cc dir target) support (codec dir target t)
+                            (cat dir "/am_reconcile_leaf_s_" target ".o") (stream dir target)))
                 (cases (sh/file-p (cat dir "/corpus.als")))
                 (js "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));process.exit(Number("))
            (run (oa/fixture-support "." target support) 0)
@@ -165,18 +162,17 @@
     (run (vgs/valgrind-argv vg dir (list "--quiet" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all"
                                          "--error-exitcode=99" bin)) 0))
 
-  ;; Memcheck covers the Alien object and the allocated spans; ASan and UBSan instrument the production C callers.
+  ;; Memcheck covers the Alien objects and the allocated spans. No C is left to instrument, so the sanitizer build only
+  ;; checks the heap.
   (def- native ((cc (list str)) (san-cc (list str)) (clang (list str)) (opt str) (dir str) (obj str) (target str)) -> i64
         (!io !exec !fs !fs-ro)
     (let* ((fixture (ambs-driver clang dir target)) (bin (cat dir "/native")) (inst (cat dir "/san"))
            (asan (sanitizer-flags san-cc dir target)) (san (or asan (ch/ubsan-trap-flags)))
            (vg (sh/which "valgrind")))
-      (run (append cc (list (gc-flag target) fixture) (objects (flags cc opt dir target) (engine) dir)
-                   (list obj (stream dir target) "-o" bin)) 0)
+      (run (append cc (list (gc-flag target) fixture (codec dir target t) obj (stream dir target) "-o" bin)) 0)
       (run (list bin) 0)
       (print (cat "[PASS] reconcile " opt " native " target ": 30000 AMBS steps, 0xb4 pointer round trip"))
-      (run (append (flags san-cc opt dir target) san (split) (list (gc-flag target) fixture) (engine)
-                   (list obj (stream dir target) "-o" inst)) 0)
+      (run (append san-cc san (list (gc-flag target) fixture (codec dir target nil) obj (stream dir target) "-o" inst)) 0)
       (run (list inst) 0)
       (print (cat "[PASS] reconcile " opt (if asan " ASan/UBSan" " trapping UBSan")))
       (+ (if asan 0 (skip (cat "reconcile " opt " ASan") "working ASan runtime"))

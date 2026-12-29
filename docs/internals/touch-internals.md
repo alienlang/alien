@@ -22,7 +22,7 @@ Modern React Native (Fabric) solves edit-loop speed with Fast Refresh and moves 
 2. **Three Execution Modes Over One Checked Pure-Alien Profile (`MIR-Mob`)**:
    - **Native Alien Reference (`build/alien`, x86-64 and AArch64 via `qemu-aarch64`)**: Runs the `fe.aln`-normalized checked Alien module against pure Alien `lib/touch/runtime_mods/{ui,layout,codec,app}.aln` and `lib/touch/reconcile_mods/reconcile.aln` for headless testing, differential fuzzing, `--verify-native`, and Lean 4 (`0 sorry`, zero skipped proof steps inside Lean) verification.
    - **Dev Hot-Reload Bytecode VM (`bc_emit.aln` -> `ext/touch/core/am_vm.c`)**: Compiles `MIR-Mob` to verified **AMBC v1** fixed-frame register bytecode (zero W^X JIT) and hot-swaps code into a live host without rebuilding the host shell.
-     - App logic runs in `am_vm.c`, calling the shared native kernels (`am_layout_leaf_s.als`, `am_reconcile_leaf_s.als`, `am_codec.c`).
+     - App logic runs in `am_vm.c`, calling the shared native kernels (`am_layout_leaf_s.als`, `am_reconcile_leaf_s.als`, `am_codec_leaf_s.als`).
      - The loader checks section bounds, the digest, schema, and UTF-8. The hidden Typed Alien-S
        [`am_vm_leaf_s.als`](../../ext/touch/core/am_vm_leaf_s.als) checks constants, entry arities, frames,
        and instruction operands on the same byte views, then runs the verified code: moves, constants, i59
@@ -30,7 +30,7 @@ Modern React Native (Fabric) solves edit-loop speed with Fast Refresh and moves 
        primitives. It returns to `am_vm.c` for the opcodes that allocate or follow a pointer. AOT-only builds
        omit the leaf.
    - **Release Native AOT (`aot_c11.aln` -> freestanding C11)**: Lowers `MIR-Mob` to freestanding C11 (including only `am_aot_rt.h`, zero libc stdio/malloc inside frame loops, with mandatory function-entry + loop-backedge fuel/depth metering).
-     - Uses the identical `AmVal` runtime and shared C11 layout/reconcile/codec kernels, compilable to `arm64-apple-ios17.0` Mach-O `.o` and `aarch64-linux-android29` PIC `.o`.
+     - Uses the identical `AmVal` runtime and shared Typed Alien-S layout, reconcile and codec leaves, compilable to `arm64-apple-ios17.0` Mach-O `.o` and `aarch64-linux-android29` PIC `.o`.
    - **Two Explicit Differential Checks**:
      1. *Kernel equivalence check*: Differential fuzzing checks `layout.aln == am_layout_leaf_s.als` and `reconcile.aln == am_reconcile_leaf_s.als` byte-for-byte across random and boundary trees.
      2. *3-way app parity check*: On a named corpus and bounded generated event/measurement traces (within normal non-OOM/non-fuel-trap envelopes), `native_alien`, `am_vm`, and `aot_c11` produce identical status codes, canonical next state, ordered effects, `AMBP v1` bytes, and post-apply shadow-host state.
@@ -971,7 +971,7 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - Tree & LIS coverage: root replacement, dismiss-sheet + destroy-root, main/presentation swap, and exhaustive LIS permutations `0..5` (including `[A,B,C]->[C,B,A]`, `[C,D,A,B]->[A,B,D,C]`, and `[A,B]->[N0,B,N1,A]`).
   - Wire, limit & verifier coverage: two-record `AMEV` with nonzero `arg4`, embedded-NUL UTF-8, `u32 > INT32_MAX`, numeric shift/mul boundaries, high-offset and over-cap `LazyList` frames, oversized-incremental-to-`FULL_RESET` promotion at 65,537 ops, always-resettable boundaries, and AMBC verifier rejection cases.
 - **Reference Engines & Formal Proofs**:
-  - Pure Alien reference engine (`lib/touch/runtime_mods/{ui,layout,codec,app}.aln`, `lib/touch/reconcile_mods/reconcile.aln`), freestanding C11 core (`ext/touch/core/{am_arena.h,am_layout_leaf_s.als,am_reconcile_leaf_s.als,am_codec.c,am_vm.c,am_reload.c,am_runtime.h,am_runtime.c}`), and formal proofs (`lib/touch/runtime_mods/verify_touch.aln`, `lib/touch/verify_touch_theorems.lean`).
+  - Pure Alien reference engine (`lib/touch/runtime_mods/{ui,layout,codec,app}.aln`, `lib/touch/reconcile_mods/reconcile.aln`), freestanding C11 core (`ext/touch/core/{am_arena.h,am_layout_leaf_s.als,am_reconcile_leaf_s.als,am_codec_leaf_s.als,am_vm.c,am_reload.c,am_runtime.h,am_runtime.c}`), and formal proofs (`lib/touch/runtime_mods/verify_touch.aln`, `lib/touch/verify_touch_theorems.lean`).
   - Verified by kernel differential fuzzing (`layout.aln == am_layout_leaf_s.als`, `reconcile.aln == am_reconcile_leaf_s.als`), nested-reference old-gen compaction + abort/OOM-mid-compaction tests, direct snapshot recovery, ASan/UBSan, `--verify-native`, and Lean 4 machine-checked proofs with negative mutation tests.
 - **Shared Frontend, Dual Compilers & Platform Hosts**:
   - Checked frontend, dual compilers, and dev server (`lib/touch/{fe,fe_emit,bc_emit,aot_c11}.aln`, `lib/touch/host_mods/dev_server.aln`).

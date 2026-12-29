@@ -1,0 +1,98 @@
+;;; C ABI records of the engine, for the Typed Alien-S files that reach them by offset. compile_layout.aln puts this file
+;;; before one of those. Keep field names and order as in am_runtime.h and the headers it includes. test_layout_offsets.aln
+;;; checks the full field inventory, field offsets and field sizes on each supported ABI. C bool is u8, the busy atomic has
+;;; u32 layout (not atomic access), and the forward AmApp pointer in AmExecCtx is opaque to Alien-S. A C field named _pad
+;;; is abi_pad here, because an emitted header may not contain its macro name.
+
+(struct-layout AmArena (base (ptr u8 mut)) (cap usize) (used usize) (arena_id u8))
+
+(struct-layout AmExecCtx (app c-ptr) (arena (ptr AmArena mut)) (spaces (array (ptr AmArena) 8)) (nspaces u32)
+  (depth u32) (fuel i64) (work i64) (cap_mask u32) (trap i32) (code_slot c-ptr))
+
+(struct-layout AmAotVTable (abi_version u32) (cap_mask u32) (schema_hash u64) (schema_desc (ptr u8))
+  (schema_desc_len u32) (abi_pad u32) (fn_init (c-fn ((ctx (ptr AmExecCtx mut)) (out_state (ptr u64 mut))) -> i32))
+  (fn_update (c-fn ((ctx (ptr AmExecCtx mut)) (state u64) (ev u64) (out_pair (ptr u64 mut))) -> i32))
+  (fn_view (c-fn ((ctx (ptr AmExecCtx mut)) (state u64) (out_vnode (ptr u64 mut))) -> i32))
+  (fn_render_row (c-fn ((ctx (ptr AmExecCtx mut)) (state u64) (list_id i64) (row_idx i64) (out_vnode (ptr u64 mut))) -> i32))
+  (fn_migrate (c-fn ((ctx (ptr AmExecCtx mut)) (old_amst u64) (old_schema_hex u64) (out_state (ptr u64 mut))) -> i32)))
+
+(struct-layout AmEvRec (kind u8) (str_len u16) (target_node_id u32) (handler_id u32) (timestamp_ms u32) (arg0 i64)
+  (arg1 i32) (arg2 i32) (arg3 i32) (arg4 i32) (arg1_u u32) (arg3_u u32) (arg4_u u32) (aux_seq u32) (str (ptr u8)))
+
+(struct-layout AmAsyncReceipt (kind u8) (abi_pad (array u8 3)) (id u32))
+
+(struct-layout AmTextRevReceipt (field_id u32) (rev u32))
+
+(struct-layout AmScrollAckReceipt (list_id u32) (origin_scroll_gen u32) (sample_seq u32))
+
+(struct-layout AmSlabConfig (frame_arena_bytes u32) (state_nursery_bytes u32) (old_gen_bytes u32)
+  (layout_scratch_bytes u32) (patch_buf_bytes u32) (effect_buf_bytes u32) (tree_snapshot_bytes u32)
+  (mmq_buf_bytes u32) (mcache_slots u32) (mcache_max_entries u32) (mcache_pool_bytes u32) (reload_amst_bytes u32)
+  (bc_max_bytes u32) (bc_max_consts u32) (bc_max_strs u32) (code_str_arena_bytes u32) (bc_verify_scratch_bytes u32))
+
+(struct-layout AmMEntry (hash u64) (str_off u32) (str_len u16) (font_id u16) (font_weight u16) (max_lines u16)
+  (font_size_q4 i32) (max_w_q4 i32) (w_q4 i32) (h_q4 i32) (used u32))
+
+(struct-layout AmMReq (req_id u32) (font_id u16) (font_weight u16) (font_size_q4 i32) (max_w_q4 i32) (max_lines u16)
+  (text_len u16) (text_off u32) (hash u64) (answered u32))
+
+(struct-layout AmAsyncSlot (kind u8) (abi_pad (array u8 3)) (id u32))
+
+(struct-layout AmViewport (w i32) (h i32) (safe_top i32) (safe_bot i32) (scale i32) (safe_left i32) (safe_right i32)
+  (keyboard_bot i32))
+
+(struct-layout AmStagedScroll (list_id u32) (scroll_y i64) (velocity i32) (sample_seq u32) (origin_gen u32))
+
+(struct-layout AmStagedSv (old_node_id u32) (scroll_y i64))
+
+(struct-layout AmStagedEdit (field_id u32) (old_node_id u32) (rev u32) (text u64))
+
+(struct-layout AmTNode (key i64) (node_id u32) (parent u32) (first_child u32) (child_count u32) (extra_off u32)
+  (prop_count u16) (bind_count u16) (kind u8) (flags u8) (depth u16) (field_id u32) (list_id u32) (x i32) (y i32)
+  (w i32) (h i32) (text_rev u32) (last_host_rev u32) (total_items u32) (item_h i32) (base_ov u16) (max_ov u16)
+  (first_idx u32) (end_idx u32) (scroll_gen u32) (last_sample_seq u32) (jump_seq u32) (velocity i32) (eff_scroll i64)
+  (max_scroll i64) (content_h i64) (req_jump_target i64) (req_jump_seq u32) (match u32))
+
+(struct-layout AmEfWriter (buf (ptr u8 mut)) (cap u32) (len u32) (count u32))
+
+(struct-layout AmPw (buf (ptr u8 mut)) (cap u32) (len u32) (ops u32) (count_only u8) (overflow u8))
+
+(struct-layout AmBcHeader (magic u32) (version u16) (flags u16) (total_bytes u32) (cap_mask u32) (schema_hash u64)
+  (const_count u32) (str_count u32) (fn_count u16) (entry_init u16) (entry_update u16) (entry_view u16)
+  (entry_migrate u16) (entry_render_row u16) (code_words u32))
+
+(struct-layout AmCodeSlot (loaded u8) (is_aot u8) (aot_has_render_row u8) (aot (ptr AmAotVTable)) (cap_mask u32)
+  (schema_hash u64) (desc (ptr u8)) (desc_len u32) (bc (ptr u8 mut)) (bc_len u32) (hdr AmBcHeader)
+  (fn_table (ptr u8)) (code (ptr u8)) (consts (ptr u64 mut)) (strs (ptr u64 mut)) (str_arena AmArena))
+
+(struct-layout AmTurn (kind u32) (token u64) (is_full_reset u8) (want_full_reset u8) (state_changed u8)
+  (compacted u8) (tree_changed u8) (has_old_tree u8) (staged_view_epoch u32) (staged_frame_seq u32)
+  (staged_code_epoch u32) (staged_code_slot u32) (measure_env_gen u32) (vp AmViewport) (staged_state u64)
+  (view_root u64) (frame_mark usize) (fuel_mark i64) (work_mark i64) (old_watermark usize)
+  (staged_next_effect_id u32) (pending_async_count u32) (pending_async (array AmAsyncSlot 256)) (consumed_count u32)
+  (text_rev_count u32) (scroll_ack_count u32) (staged_scroll_count u32) (staged_sv_count u32) (staged_edit_count u32)
+  (effect_count u32) (measure_round u32) (measure_misses u32) (next_req_id u32) (mismatch_epoch u32)
+  (mismatch_seq u32) (record_mismatch u8) (is_reload u8) (mcache_evicted u8) (fast_scroll_state u8) (ef AmEfWriter))
+
+(struct-layout AmAppStats (state_bytes_copied u32) (tree_bytes_copied u32) (frame_arena_peak u32)
+  (last_patch_bytes u32) (last_patch_ops u32) (old_gen_used u32) (measure_cache_hits u32) (measure_cache_misses u32))
+
+(struct-layout AmApp (magic u32) (host_policy_mask u32) (owner_tid usize) (busy u32) (owns_slab u8)
+  (slab (ptr u8 mut)) (slab_free (c-fn ((p c-ptr)) -> void)) (gc_runs u32) (gc_compactions u32) (cfg AmSlabConfig)
+  (mcache_mask u32) (slab_bytes usize) (frame AmArena) (nursery (array AmArena 2)) (old_gen (array AmArena 2))
+  (scratch AmArena) (patch_buf (ptr u8 mut)) (effect_buf (ptr u8 mut)) (tree_buf (array (ptr u8 mut) 2))
+  (mmq_buf (ptr u8 mut)) (fwd_frame (ptr u32 mut)) (fwd_nursery (ptr u32 mut)) (fwd_old (ptr u32 mut))
+  (fwd_code (array (ptr u32 mut) 2)) (verify_scratch (ptr u8 mut)) (reload_buf (ptr u8 mut))
+  (mcache (ptr AmMEntry mut)) (mcache_pool (ptr u8 mut)) (mcache_pool_used u32) (mcache_count u32)
+  (mcache_env_gen u32) (mcache_seed u32)
+  (mreqs (array AmMReq 512)) (mreq_count u32) (mmq_len u32) (vm_regs (ptr u64 mut))
+  (vm_state (array i64 514)) (ev_recs (array AmEvRec 1024)) (consumed (array AmAsyncReceipt 1024))
+  (text_revs (array AmTextRevReceipt 1024)) (scroll_acks (array AmScrollAckReceipt 1024))
+  (staged_scroll (array AmStagedScroll 1024)) (staged_sv (array AmStagedSv 1024))
+  (staged_edit (array AmStagedEdit 1024)) (code (array AmCodeSlot 2)) (code_active u32) (state_active u32)
+  (old_active u32) (tree_active u32) (has_tree u8) (force_full_reset u8) (unacked_effects u8) (profile u8)
+  (committed_view_epoch u32) (next_view_epoch u32) (committed_code_epoch u32) (committed_frame_seq u32)
+  (committed_measure_env_gen u32) (committed_vp AmViewport) (committed_state u64) (next_effect_id u32)
+  (pending_async_count u32) (pending_async (array AmAsyncSlot 256)) (last_mismatch_epoch u32) (last_mismatch_seq u32)
+  (has_mismatch u8) (effect_len u32) (staged_effect_len u32) (next_token u64) (turn_state u32) (turn AmTurn)
+  (ctx AmExecCtx) (stats AmAppStats))

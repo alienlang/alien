@@ -171,7 +171,7 @@ public final class TouchKitAndroidAdapter {
     }
     public boolean notifyCodeEpochCommitted() { return notifyCodeEpochCommitted(capsNodeId, capsHandlerId); }
     public boolean notifyCodeEpochCommitted(long nodeId, long handlerId) { if (probingNow || !isHostActive()) return false; if (nodeId > 0L && handlerId > 0L && (nodeId != this.capsNodeId || handlerId != this.capsHandlerId)) { this.capsNodeId = nodeId; this.capsHandlerId = handlerId; resetCapsCache(); } try { long prev = lastProbedEpoch, ce = host.getActiveCodeEpoch(); if (ce <= prev || probeTerminalFailEpoch == ce) return false; int pr = tryStepCapsProbe(ce, null); handleProbeOutcome(ce, pr, false, activeEffectInner); return pr == PROBE_OK && lastProbedEpoch > prev; } catch (IllegalStateException e) { dispose(); return false; } }
-    /** Strict 0x0A payload split matching am_codec.c:87-96 (ASCII service ID + UTF-8 body, no NUL). */
+    /** Strict 0x0A payload split matching am_codec_leaf_s (ASCII service ID + UTF-8 body, no NUL). */
     public static String[] splitNativePayload(byte[] raw) {
         if (raw == null || raw.length == 0) return null; int lf = -1; for (int i = 0; i < raw.length; i++) if (raw[i] == 0x0A) { lf = i; break; }
         if (lf <= 0 || lf > AmProtocol.AM_NATIVE_EFF_SVC_MAX) return null; int blen = raw.length - lf - 1; if (blen > AmProtocol.AM_NATIVE_EFF_BODY_MAX) return null;

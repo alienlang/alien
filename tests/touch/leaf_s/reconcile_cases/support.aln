@@ -1,10 +1,11 @@
 ;;; Exact-status command runs, C11 build flags and shared paths for the reconciliation leaf suite.
 ;;; Every check builds on these helpers, so they stay in one place rather than in a check family.
 (module reconcile_cases.support
+  (import touch.layout_build :as layout-build)
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
-  (export source stream-source run flags triple records stream-pins engine split gc-flag object-paths objects stream skip linker)
+  (export source stream-source run flags triple records stream-pins codec gc-flag stream skip linker)
 
   ;; Production paths and object naming follow the shared audit's convention.
   (def source () -> str "ext/touch/core/am_reconcile_leaf_s.als")
@@ -49,26 +50,19 @@
                        "-ffreestanding" "-fsyntax-only" "-DAM_LAYOUT_PINS" (cat "-DAM_LAYOUT_FIELDS=" (str fields))
                        "-Iext/touch/core" "-include" h "-x" "c" "ext/touch/core/am_ambp_stream.h"))))
 
-  ;; Production C around the AMBS leaves. Section GC drops the codec entry points that need other leaves.
-  (def engine () -> (list str) (list "ext/touch/core/am_codec.c"))
-
   ;; Native and cross fixtures link the exact stream object already produced by the audit.
   (def stream ((dir str) (target str)) -> str (cat dir "/am_ambp_stream_" target ".o"))
 
-  (def split () -> (list str) (list "-ffunction-sections" "-fdata-sections"))
+  ;; Compile the wire codec, whose AMBP header reader the fixtures compare with the gate's, and return its object. `build`
+  ;; nil only names it. Section GC drops the entry points that need other leaves.
+  (def codec ((dir str) (tgt str) (build bool)) -> str !exec
+    (let ((obj (cat dir "/am_codec_leaf_s_" tgt ".o")))
+      (if build
+        (run (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                   "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" obj)) 0))
+      obj))
 
   (def gc-flag ((target str)) -> str (if (s/ends-with target "-darwin") "-Wl,-dead_strip" "-Wl,--gc-sections"))
-
-  ;; Object paths for `srcs`, one directory per target so a cross build never replaces native objects.
-  (def object-paths ((dir str) (srcs (list str))) -> (list str)
-    (if (null srcs) nil (cons (cat dir "/" (sh/basename (car srcs)) ".o") (object-paths dir (cdr srcs)))))
-
-  ;; Compile the production C once; every ordinary link in `dir` reuses these objects.
-  (def objects ((base (list str)) (srcs (list str)) (dir str)) -> (list str) !exec
-    (if (null srcs) nil
-      (let ((obj (object-paths dir (list (car srcs)))))
-        (run (append base (split) (list "-c" (car srcs) "-o") obj) 0)
-        (append obj (objects base (cdr srcs) dir)))))
 
   ;; Count one optional check that cannot run on this host.
   (def skip ((check str) (tool str)) -> i64 !io

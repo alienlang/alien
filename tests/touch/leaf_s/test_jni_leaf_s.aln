@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Audit the JNI leaf objects and their C header, then exercise the live leaf and bridge from Alien and the JVM.
 
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
@@ -42,8 +43,8 @@
 
 ;; Compile one leaf source for the host to `out`.
 (def- leaf! ((root str) (src str) (flags (list str)) (out str)) -> str (!io !exec)
-  (progn (run (append (list (cat root "/build/alien") "--alien-s" "--verify-ir" "--target" (host-target))
-                      (append flags (list "--file" src "--out-obj" out))) 0)
+  (progn (run (layout-build/args root (append (list (cat root "/build/alien") "--alien-s" "--verify-ir" "--target" (host-target))
+                                              (append flags (list "--file" src "--out-obj" out)))) 0)
          out))
 
 ;; Leaves that every development link needs beside the JNI leaf, with their source path, object stem and flags.
@@ -91,7 +92,7 @@
                     (extra (list str))) -> i64 (!io !exec)
   (let* ((so (cat wd "/libam_jni_" label ".so"))
          (rel (if (= kind 0) leaves (drop-suffix leaves "_reload_leaf_s_host.o")))
-         (srcs (core-srcs root (list "am_codec" "am_reload" "am_runtime" "am_vm"))))
+         (srcs (core-srcs root (list "am_reload" "am_runtime" "am_vm"))))
     (run (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-pthread" "-Wl,-z,nodelete"
                        "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" root "/ext/touch/android") (cat "-I" root "/ext/touch/core")
                        "-o" so obj (cat root "/ext/touch/android/am_jni_bridge.c"))

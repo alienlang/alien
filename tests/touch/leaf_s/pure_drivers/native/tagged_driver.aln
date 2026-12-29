@@ -1,0 +1,5 @@
+;;; Runs a64_tagged.als on a buffer from the heap. The exit code is 0, or 42 if a call depends on an address's tag.
+(import probe_host :only (alloc quit))
+(extern-c c-tagged "am_probe_tagged" ((b c-ptr) (n i64)) -> i64)
+
+(def main () -> i64 !ffi (quit (c-tagged (alloc 8192) 8192)))

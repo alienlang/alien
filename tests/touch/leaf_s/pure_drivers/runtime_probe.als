@@ -1,46 +1,6 @@
 ;;; Memory work of runtime_probe.aln: random inputs written into AmApp, its trees and wire packets, and the trace digest.
-;;; The layouts mirror am_runtime.h under the C field names. test_runtime_leaf_s.aln compares the header this file emits
-;;; with the layouts clang reports.
-
-(struct-layout AmViewport (w i32) (h i32) (safe_top i32) (safe_bot i32) (scale i32) (safe_left i32) (safe_right i32)
-  (keyboard_bot i32))
-(struct-layout AmArena (base c-ptr) (cap usize) (used usize) (arena_id u8))
-(struct-layout AmMReq (req_id u32) (font_id u16) (font_weight u16) (font_size_q4 i32) (max_w_q4 i32) (max_lines u16)
-  (text_len u16) (text_off u32) (hash u64) (answered u32))
-(struct-layout AmEvRec (kind u8) (str_len u16) (target_node_id u32) (handler_id u32) (timestamp_ms u32) (arg0 i64) (arg1 i32)
-  (arg2 i32) (arg3 i32) (arg4 i32) (arg1_u u32) (arg3_u u32) (arg4_u u32) (aux_seq u32) (str c-ptr))
-(struct-layout AmStagedScroll (list_id u32) (scroll_y i64) (velocity i32) (sample_seq u32) (origin_gen u32))
-(struct-layout AmStagedSv (old_node_id u32) (scroll_y i64))
-(struct-layout AmStagedEdit (field_id u32) (old_node_id u32) (rev u32) (text u64))
-(struct-layout AmTNode (key i64) (node_id u32) (parent u32) (first_child u32) (child_count u32) (extra_off u32)
-  (prop_count u16) (bind_count u16) (kind u8) (flags u8) (depth u16) (field_id u32) (list_id u32) (x i32) (y i32) (w i32)
-  (h i32) (text_rev u32) (last_host_rev u32) (total_items u32) (item_h i32) (base_ov u16) (max_ov u16) (first_idx u32)
-  (end_idx u32) (scroll_gen u32) (last_sample_seq u32) (jump_seq u32) (velocity i32) (eff_scroll i64) (max_scroll i64)
-  (content_h i64) (req_jump_target i64) (req_jump_seq u32) (match u32))
-(struct-layout AmTurn (kind u32) (token u64) (is_full_reset u8) (want_full_reset u8) (state_changed u8) (compacted u8)
-  (tree_changed u8) (has_old_tree u8) (staged_view_epoch u32) (staged_frame_seq u32) (staged_code_epoch u32)
-  (staged_code_slot u32) (measure_env_gen u32) (vp AmViewport) (staged_state u64) (view_root u64) (frame_mark usize)
-  (fuel_mark i64) (work_mark i64) (old_watermark usize) (staged_next_effect_id u32) (pending_async_count u32)
-  (pending_async (array u64 256)) (consumed_count u32) (text_rev_count u32) (scroll_ack_count u32) (staged_scroll_count u32)
-  (staged_sv_count u32) (staged_edit_count u32) (effect_count u32) (measure_round u32) (measure_misses u32)
-  (next_req_id u32) (mismatch_epoch u32) (mismatch_seq u32) (record_mismatch u8) (is_reload u8) (mcache_evicted u8)
-  (fast_scroll_state u8) (ef (array u64 3)))
-(struct-layout AmCodeSlot (loaded u8) (is_aot u8) (aot_has_render_row u8) (aot c-ptr) (cap_mask u32) (schema_hash (array u64 19)))
-(struct-layout AmExecCtx (app c-ptr) (arena c-ptr) (spaces (array c-ptr 8)) (nspaces u32) (depth u32) (fuel i64) (work i64)
-  (cap_mask u32) (trap i32) (code_slot c-ptr))
-;; Runs of fields that no case names are one array each.
-(struct-layout AmApp (magic u32) (host_policy_mask u32) (owner_tid usize) (busy u32) (owns_slab u8)
-  (slab (array u64 3)) (cfg (array u32 17)) (mcache_mask u32) (slab_bytes usize) (frame AmArena) (nursery (array AmArena 2))
-  (old_gen (array AmArena 2)) (scratch AmArena) (patch_buf c-ptr) (effect_buf c-ptr) (tree_buf (array c-ptr 2)) (mmq_buf c-ptr)
-  (fwd_frame (array u64 10)) (mcache_env_gen u32) (mreqs (array AmMReq 512)) (mreq_count u32) (mmq_len u32)
-  (vm_regs (array u64 515)) (ev_recs (array AmEvRec 1024)) (consumed (array u64 1024)) (text_revs (array u64 1024))
-  (scroll_acks (array u32 3072)) (staged_scroll (array AmStagedScroll 1024)) (staged_sv (array AmStagedSv 1024))
-  (staged_edit (array AmStagedEdit 1024)) (code (array AmCodeSlot 2)) (code_active u32) (state_active u32) (old_active u32)
-  (tree_active u32) (has_tree u8) (force_full_reset u8) (unacked_effects u8) (profile u8) (committed_view_epoch u32)
-  (next_view_epoch u32) (committed_code_epoch u32) (committed_frame_seq u32) (committed_measure_env_gen u32)
-  (committed_vp AmViewport) (committed_state u64) (next_effect_id u32) (pending_async_count u32)
-  (pending_async (array u64 256)) (last_mismatch_epoch u32) (last_mismatch_seq u32) (has_mismatch u8) (effect_len u32)
-  (staged_effect_len u32) (next_token u64) (turn_state u32) (turn AmTurn) (ctx AmExecCtx) (stats (array u64 4)))
+;;; The layouts are those of ext/touch/core/am_layouts.als, which test_runtime_leaf_s.aln joins to this file. It also
+;;; compares the header that the two emit with the layouts clang reports.
 
 (const-table BigCounts (array u32 13)
   ;; Counts whose tables no arena holds, then counts whose doubled value wraps at 32 bits.

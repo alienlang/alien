@@ -60,7 +60,7 @@
 (def- tk-nv-eq14? ((c str) (a str) (b str) (d str) (e str) (f str) (g str) (h str) (i str) (j str) (k str) (l str) (m str) (n str) (o str)) -> bool
   (cond ((str-eq c a) t) ((str-eq c b) t) ((str-eq c d) t) ((str-eq c e) t) ((str-eq c f) t) ((str-eq c g) t) ((str-eq c h) t)
         ((str-eq c i) t) ((str-eq c j) t) ((str-eq c k) t) ((str-eq c l) t) ((str-eq c m) t) ((str-eq c n) t) (t (str-eq c o))))
-;; Zero-allocation predicate for core am_codec.c route segment grammar [A-Za-z0-9_-].
+;; Zero-allocation predicate for core am_codec_leaf_s.als route segment grammar [A-Za-z0-9_-].
 (def- tk-nv-seg-ch? ((c str)) -> bool
   (cond ((tk-nv-eq14? c "e" "a" "t" "i" "o" "n" "s" "r" "l" "c" "d" "u" "h" "m") t)
         ((tk-nv-eq14? c "p" "b" "g" "f" "w" "y" "v" "k" "x" "j" "q" "z" "_" "-") t)
@@ -90,7 +90,7 @@
                (let* ((ps (tk-nv-sl pat pi pe)) (rs (tk-nv-sl path ri re)) (is-id (str-eq ps ":id")) (is-sl (str-eq ps ":slug")) (v (if is-id (tk-dl-parse-pos-id rs) pid)))
                  (if (cond (is-id (>= v 1)) (is-sl (<= (- re ri) 128)) (t (str-eq ps rs)))
                    (tk-match-seg-loop pat pn (if (< pe pn) (+ pe 1) pn) path rn (if (< re rn) (+ re 1) rn) tag v (if is-sl rs slug)) (tk-nv-no))))))))
-;; Length-first ASCII deep-link single-route matcher (<= 512 B) enforcing core am_codec.c grammar.
+;; Length-first ASCII deep-link single-route matcher (<= 512 B) enforcing core am_codec_leaf_s.als grammar.
 (def tk-match-route ((path str) (pattern str) (route-tag str)) -> TkRouteMatch
   (let ((rn (str-byte-len path)) (pn (str-byte-len pattern))) (if (and (tk-nv-hdr-ok? path rn) (tk-nv-hdr-ok? pattern pn)) (tk-match-seg-loop pattern pn 1 path rn 1 route-tag 0 "") (tk-nv-no))))
 ;; Reverse a segment list into left-to-right order in O(k).

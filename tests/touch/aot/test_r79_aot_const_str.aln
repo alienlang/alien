@@ -2,6 +2,7 @@
 ;;; tests/touch/aot/test_r79_aot_const_str.aln -- BugSwarm R79 AOT string-literal
 ;;; per-code-slot interning parity harness (VM == AOT on AM_SLAB_WIDGET).
 
+(import touch.layout_build :as layout-build)
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import valgrind_support :as vgs)
@@ -28,8 +29,7 @@
 
 ;; Core C11 sources linked into the probe.
 (def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_reload.c"
+  (list "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
 ;; Fixture: 20,000-iteration self-tail loop referencing a 64-byte string literal
@@ -133,9 +133,9 @@
                              (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)
                                    "-O2" "--verify-ir" "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-o)))
                        (fc (+ ft (run "am_codec_leaf_s compile"
-                             (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)
+                             (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)
                                    "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als"
-                                   "--out-obj" codec-o))))
+                                   "--out-obj" codec-o)))))
                        (srcs (append (list obj "tests/touch/touch_test_abi.c" c-path)
                                      (list core-o aot-o rl-o lay-o rec-o codec-o runtime-o vm-o) (core-srcs)))
                        (f1 (if (= (+ f0 fd fc) 0)

@@ -14,6 +14,7 @@
 (extern-c c-fork "fork" () -> i32)
 (extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
 (extern-c c-leave "_exit" ((status i32)) -> void)
+(extern-c c-schema-hash "am_schema_hash" ((desc c-ptr) (n u32)) -> u64)
 (extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
 (extern-c p0-ct-memeq "am_t_ct_memeq" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
 
@@ -201,14 +202,15 @@
     (c-free out) (c-free input)
     0))
 
-;; Calls that the wrappers must refuse: a length of 2^59, data at 0, or no output. An HMAC has five arguments. Address
-;; 4096 can't be read or written, so a wrapper that goes on, or that reads the key first, ends with SIGSEGV.
+;; Calls that the wrappers must refuse: a length of 2^59, data at 0, or no output. An HMAC has five arguments and the hash
+;; of a schema two. Address 4096 can't be read or written, so a wrapper that goes on, or that reads the key first, ends
+;; with SIGSEGV.
 (def- refused-calls () -> (list (vec i64))
   (let ((long (fxshl 1 59)))
     (list (vec 4096 long 4096) (vec 0 3 4096)
           (vec 4096 long 4096 8 4096) (vec 0 1 4096 8 4096) (vec 0 64 4096 8 4096) (vec 0 65 4096 8 4096)
           (vec 4096 32 4096 long 4096) (vec 4096 65 4096 long 4096) (vec 4096 32 0 1 4096) (vec 4096 65 0 1 4096)
-          (vec 4096 32 4096 8 0) (vec 4096 65 4096 8 0))))
+          (vec 4096 32 4096 8 0) (vec 4096 65 4096 8 0) (vec 0 3))))
 
 ;; End the process with the number of its signal, so that it leaves no core file.
 (def- on-signal ((sig i64)) -> i64 !ffi (progn (c-leave sig) 0))
@@ -220,8 +222,9 @@
       (if (= pid 0)
         (let ((stop (ffi-callback on-signal ((sig i32)) -> void)))
           (c-signal 4 stop) (c-signal 5 stop) (c-signal 11 stop)
-          (if (= (len c) 3) (p0-sha256 (at c 0) (at c 1) (at c 2))
-            (p0-hmac (at c 0) (at c 1) (at c 2) (at c 3) (at c 4)))
+          (cond ((= (len c) 2) (c-schema-hash (at c 0) (at c 1)))
+                ((= (len c) 3) (p0-sha256 (at c 0) (at c 1) (at c 2)))
+                (t (p0-hmac (at c 0) (at c 1) (at c 2) (at c 3) (at c 4))))
           (c-leave 0))
         nil)
       (c-waitpid pid status 0)

@@ -35,7 +35,7 @@
 
   ;; Every leaf that the test links: those of the core, then those of the Android hosts.
   (def leaves () -> (list str) !fs-ro
-    (append (keep (core-files) leaf?)
+    (append (keep (core-files) (lambda ((p str)) -> bool (and (leaf? p) (not (s/ends-with p "/am_layouts.als")))))
             (append (keep (walk "lib/touch/") (lambda ((p str)) -> bool (and (leaf? p) (s/starts-with p "lib/touch/am_core_"))))
                     (android-leaves))))
 
@@ -46,6 +46,9 @@
   ;; Native and Alien sources that this test does not link, by directory and reason.
   (def- untested () -> (list (pair str (list str)))
     (list
+      ;; The records of the engine and the script that puts them before a leaf. Every leaf that uses them is linked.
+      (cons "ext/touch/core/" (list "am_layouts.als" "compile_layout.aln"))
+      (cons "lib/touch/" (list "layout_build.aln"))
       ;; The JNI bridges need a JVM. tests/touch/leaf_s and tests/touch/unit/android_sdk run them on one and on a mock.
       (cons "ext/touch/android/"
         (list "am_jni_bridge.c" "am_touch_jni_abi.aln" "am_touch_jni_bridge.aln" "am_touch_jni_host.aln" "am_touch_jni_sdk.aln"))

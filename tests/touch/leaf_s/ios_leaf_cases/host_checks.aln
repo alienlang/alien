@@ -27,8 +27,7 @@
            (dev (equal label "dev"))
            (leaves (ensure-core-leaves root wd (not aot-only)))
            (core-os (if dev leaves (drop-reload-leaf leaves)))
-           (core (append (list "ext/touch/core/am_codec.c"
-                               "ext/touch/core/am_runtime.c"
+           (core (append (list "ext/touch/core/am_runtime.c"
                                "ext/touch/core/am_vm.c")
                          (if aot-only nil (list "ext/touch/core/am_reload.c"))))
            (cpaths (prefix-paths root core))

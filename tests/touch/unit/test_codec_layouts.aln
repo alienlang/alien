@@ -1,0 +1,112 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/unit/test_codec_layouts.aln -- The C structs whose fields am_codec_leaf_s.als and the AMBP reader in
+;;; am_core_leaf_s.aln load and store several at a time still have the layout those leaves were written for.
+;;;   A field of these that moved or changed its type would break a leaf, whatever its offset is called. clang prints each
+;;;   complete struct for a 64-bit target and for wasm32, and one with exactly the fields below must be among them. After a
+;;;   change here, fix the leaf first. test_layout_offsets.aln checks the records that the leaves reach field by field.
+;;; It also checks that native builds ship the codec at -Os, where it is up to twice as fast as at -O2.
+;;; Usage: build/alien-run --lib-dir lib tests/touch/unit/test_codec_layouts.aln
+
+(import str :as s)
+(import sh :as sh)
+(import touch.layout_build :as layout-build)
+
+;; Name, layout with 64-bit pointers, and layout on wasm32 if it differs: offset, type and name of each field, then the
+;; size.
+(def- layouts () -> (list (tuple str str str))
+  (list
+        (vec "AmEvHdr"
+          (cat "0 uint16_t flags, 4 uint32_t view_epoch, 8 uint32_t last_applied_frame_seq, "
+               "12 uint32_t event_count = 16")
+          "")
+        (vec "AmEvRec"
+          (cat "0 uint8_t kind, 2 uint16_t str_len, 4 uint32_t target_node_id, 8 uint32_t handler_id, "
+               "12 uint32_t timestamp_ms, 16 int64_t arg0, 24 int32_t arg1, 28 int32_t arg2, "
+               "32 int32_t arg3, 36 int32_t arg4, 40 uint32_t arg1_u, 44 uint32_t arg3_u, "
+               "48 uint32_t arg4_u, 52 uint32_t aux_seq, 56 const uint8_t * str = 64")
+          "")
+        (vec "AmPw"
+          (cat "0 uint8_t * buf, 8 uint32_t cap, 12 uint32_t len, 16 uint32_t ops, 20 _Bool count_only, "
+               "21 _Bool overflow = 24")
+          (cat "0 uint8_t * buf, 4 uint32_t cap, 8 uint32_t len, 12 uint32_t ops, 16 _Bool count_only, "
+               "17 _Bool overflow = 20"))
+        (vec "AmBpOp"
+          (cat "0 uint8_t op, 4 uint32_t node_id, 8 uint32_t a, 12 uint32_t b, 16 uint32_t c, "
+               "20 uint16_t prop_id, 24 int32_t i32, 28 int32_t x, 32 int32_t y, 36 int32_t w, "
+               "40 int32_t h, 48 const uint8_t * str, 56 uint32_t str_len, 60 uint32_t list_id, "
+               "64 uint32_t total, 68 uint32_t first, 72 uint32_t end, 76 uint32_t scroll_gen, "
+               "80 uint32_t jump_seq, 84 int32_t item_h, 88 int64_t content_h, 96 int64_t origin, "
+               "104 int64_t restore, 112 int64_t target, 120 const uint8_t * payload, "
+               "128 uint32_t payload_len = 136")
+          (cat "0 uint8_t op, 4 uint32_t node_id, 8 uint32_t a, 12 uint32_t b, 16 uint32_t c, "
+               "20 uint16_t prop_id, 24 int32_t i32, 28 int32_t x, 32 int32_t y, 36 int32_t w, "
+               "40 int32_t h, 44 const uint8_t * str, 48 uint32_t str_len, 52 uint32_t list_id, "
+               "56 uint32_t total, 60 uint32_t first, 64 uint32_t end, 68 uint32_t scroll_gen, "
+               "72 uint32_t jump_seq, 76 int32_t item_h, 80 int64_t content_h, 88 int64_t origin, "
+               "96 int64_t restore, 104 int64_t target, 112 const uint8_t * payload, "
+               "116 uint32_t payload_len = 120"))
+        (vec "AmObjHdr"
+          "0 uint8_t kind_tag, 1 uint8_t arena_id, 2 uint16_t flags, 4 uint32_t payload_len = 8"
+          "")
+        (vec "AmStructObj"
+          "0 AmObjHdr hdr, 8 uint32_t type_tag, 12 uint32_t field_count = 16"
+          "")
+        (vec "AmPairObj"
+          "0 AmObjHdr hdr, 8 AmVal car, 16 AmVal cdr = 24"
+          "")))
+
+;; Collect the layouts in a clang dump. A line of a struct's own field has 3 spaces after the bar, and one of a nested
+;; struct has more. `now` is the text of the struct so far.
+(def- dumped ((lines (list str)) (now str) (out (map str bool))) -> (map str bool)
+  (if (null lines) out
+    (let* ((line (car lines)) (bar (s/index-of line " |   ")) (size (s/index-of line "[sizeof=")))
+      (cond
+        ((s/starts-with line "*** Dumping") (dumped (cdr lines) "" out))
+        ((>= size 0)
+         (dumped (cdr lines) ""
+           (put out (cat now " = " (car (s/split-char (sub line (+ size 8) (len line)) 44))) t)))
+        ((or (< bar 0) (= (byte line (+ bar 5)) 32)) (dumped (cdr lines) now out))
+        (t (dumped (cdr lines)
+             (cat now (if (equal now "") "" ", ") (s/trim (sub line 0 bar)) " " (sub line (+ bar 5) (len line)))
+             out))))))
+
+;; Count the layouts that the dump of one target lacks.
+(def- missing ((rows (list (tuple str str str))) (wasm bool) (have (map str bool))) -> i64 !io
+  (if (null rows) 0
+    (let* ((row (car rows)) (want (if (and wasm (not (equal (at row 2) ""))) (at row 2) (at row 1)))
+           (ok (has have want)))
+      (print (cat (if ok "  [PASS] " "  [FAIL] ") (at row 0) (if wasm " on wasm32" " with 64-bit pointers")))
+      (+ (if ok 0 1) (missing (cdr rows) wasm have)))))
+
+;; Dump the structs that am_vm.c sees for one target, and check them.
+(def- check ((clang str) (target str) (wasm bool)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list clang (cat "--target=" target) "-ffreestanding" "-std=c11" "-fsyntax-only"
+                              "-Iext/touch/core" "-Xclang" "-fdump-record-layouts-complete"
+                              "ext/touch/core/am_vm.c") "")))
+    (if (not (= (at r 0) 0)) (error (cat "clang cannot dump the layouts for " target ": " (at r 2))))
+    (missing (layouts) wasm (dumped (s/split-lines (at r 1)) "" (map)))))
+
+;; Count the native builds that do not take the codec's optimization level from layout_build.aln, or in CMake's case repeat
+;; it. Each has the text that picks it.
+(def- unpicked ((rows (list (tuple str str)))) -> i64 (!io !fs-ro)
+  (if (null rows) 0
+    (let ((ok (s/contains (read-file (at (car rows) 0)) (at (car rows) 1))))
+      (print (cat (if ok "  [PASS] " "  [FAIL] ") (at (car rows) 0) " picks the codec's optimization level"))
+      (+ (if ok 0 1) (unpicked (cdr rows))))))
+(def- flags-check () -> i64 (!io !fs-ro)
+  (+ (if (and (equal (layout-build/opt-flag "ext/touch/core/am_codec_leaf_s.als") "-Os")
+              (equal (layout-build/opt-flag "ext/touch/core/am_vm_leaf_s.als") "-O2")) 0 1)
+     (unpicked
+       (list (vec "ext/touch/ios/build_leaf_xcframework.aln" "(append (fp-flags src) (list (layout-build/opt-flag src) ")
+             (vec "examples/touch/touch_cli.aln" "(layout-build/opt-flag (at spec 0))")
+             (vec "examples/alienpic/ios/build_ios_bundle.aln" "(layout-build/opt-flag src-rel)")
+             (vec "bench/touch/bench_clean_aot_compile.aln" "\"--target\" tgt (layout-build/opt-flag src)")
+             (vec "ext/touch/android/sdk/CMakeLists.txt" "if(stem MATCHES \"^am_(ambp_stream|codec_leaf_s)$\")")))))
+
+;; Entry point. CLANG names the compiler, and a host without one skips the layouts.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let ((clang (sh/which (sh/getenv-or "CLANG" "clang"))) (flags (flags-check)))
+    (if (null clang) (progn (print "[SKIP] codec layouts: clang not found") (if (= flags 0) 0 1))
+      (let ((bad (+ flags (check clang "x86_64-unknown-linux-gnu" nil) (check clang "wasm32" t))))
+        (print (cat "=== test_codec_layouts: FAIL=" (str bad) " ==="))
+        (if (= bad 0) 0 1)))))

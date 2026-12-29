@@ -4,6 +4,7 @@
 ;;; and the AMSD migration walkers are also compared with independent Alien oracles on random and corrupted inputs.
 ;;; State migration itself runs under the pure-Alien driver reload_migrate_cases.aln, and a corpus it records is
 ;;; replayed on AArch64 and in the Wasm interpreter.
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
@@ -573,8 +574,8 @@
 (def- build-codec ((target str) (opt str) (dir str)) -> str (!exec !fs-ro)
   (let ((obj (cat dir "/am_codec_leaf_s.o")))
     (oa/need-absent (list obj))
-    (checked (list "build/alien" "--hidden" "--target" target opt "--verify-ir"
-                   "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" obj))
+    (checked (layout-build/args "." (list "build/alien" "--hidden" "--target" target opt "--verify-ir"
+                   "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" obj)))
     (need-written (list obj)) obj))
 
 ;; Prefix and exact exports of one leaf.

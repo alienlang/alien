@@ -1,4 +1,5 @@
 #!/usr/bin/env alien-run
+(import touch.layout_build :as layout-build)
 (import android_so :as aso)
 (import touch.fe :as fe)
 (import touch.bc_emit :as bc)
@@ -68,8 +69,7 @@
 
 ;; Share the exact freestanding runtime source list between the host and APK.
 (def- core () -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_runtime.c"
+  (list "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
 ;; Keep warning and release settings identical across native targets.
@@ -1700,8 +1700,8 @@
   (if (null specs) t
     (let* ((spec (car specs)) (out (cat out-dir "/" (at spec 1) suffix))
            (opts (if (at spec 2) (list "--allow-fp-simd") nil)))
-      (and (run (append (list alien "--alien-s" "--hidden") opts platform
-                  (list "-O2" "--verify-ir" "--file" (at spec 0) "--out-obj" out)))
+      (and (run (layout-build/args "." (append (list alien "--alien-s" "--hidden") opts platform
+                  (list (layout-build/opt-flag (at spec 0)) "--verify-ir" "--file" (at spec 0) "--out-obj" out))))
            (pack-leaves alien out-dir suffix platform (cdr specs))))))
 
 ;; Use the same object naming in the linker and the leaf build.

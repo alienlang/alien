@@ -1,5 +1,6 @@
 ;;; Object, header and mutant checks shared by the reconciler and UIKit leaf suites.
 (module ios_leaf_s_common
+  (import touch.layout_build :as layout-build)
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
@@ -88,9 +89,9 @@
     (if (null specs) nil
       (let* ((spec (car specs)) (stem (at spec 0)) (obj (sh/path-join wd (cat stem "_host.o"))))
         (if (not (sh/file-p obj))
-          (let ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt)
+          (let ((r (sh/exec-cmd (layout-build/args root (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt)
                                         (at spec 2)
-                                        (list "--verify-ir" "--file" (sh/path-join root (at spec 1)) "--out-obj" obj)) "")))
+                                        (list "--verify-ir" "--file" (sh/path-join root (at spec 1)) "--out-obj" obj))) "")))
             (if (not (= (at r 0) 0)) (error (cat stem " build: " (at r 2))) nil)) nil)
         (cons obj (build-core-leaves root wd tgt (cdr specs))))))
 
@@ -125,8 +126,7 @@
 
   ;; The am_app_* runtime sources that am_ios_reconciler.c needs; callers add (or include) that file.
   (def mock-host-srcs () -> (list str)
-    (list "ext/touch/core/am_codec.c"
-          "ext/touch/core/am_reload.c"
+    (list "ext/touch/core/am_reload.c"
           "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
   ;; Prefix every relative path in `ps` with `root`.

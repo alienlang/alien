@@ -247,7 +247,7 @@
           par.items[par.idx] = if (par.kind == 6) { val pr = mkPair(ctx, par.curFname, built); par.curFname = AlienVal.NilVal; pr } else built
           par.idx += 1\n        }\n      }\n    }\n    if (cur.pos != buf.size) throw AlienTrap(AmStatus.ERR_INVALID)
     return rootRes ?: throw AlienTrap(AmStatus.ERR_INVALID)\n  }\n")
-  ;; Emit AMEV v1 structs, amDeepLinkRouteValid, and amValidImageUri; Emit exact amAmevDecodeProfile matching ext/touch/core/am_codec.c:105-290;
+  ;; Emit AMEV v1 structs, amDeepLinkRouteValid, and amValidImageUri; Emit exact amAmevDecodeProfile matching am_amev_decode_profile in ext/touch/core/am_codec_leaf_s.als;
   (def- kt-wire-amev () -> str
     "\n  public class AmEvHdr(public val flags: Int, public val viewEpoch: Long, public val lastAppliedFrameSeq: Long, public val eventCount: Int)
   public class AmEvRec(

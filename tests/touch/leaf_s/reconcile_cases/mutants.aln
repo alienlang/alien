@@ -6,7 +6,7 @@
   (import leaf_obj_audit :as oa)
   (import reconcile_cases.mutant_table :as mt)
   (import reconcile_cases.abi :only (layouts drift))
-  (import reconcile_cases.support :only (source stream-source run records stream-pins engine gc-flag object-paths skip))
+  (import reconcile_cases.support :only (source stream-source run records stream-pins codec gc-flag skip))
   (export fixtures mutants faults)
 
   ;; Minimal little-endian field of `n` bytes for the synthetic audit fixtures.
@@ -134,8 +134,7 @@
               (src (read-file (source))) (c (s/join-nonempty cc " "))
               (a (jobs c target (cat dir "/run") src runs 0 (cat dir "/run_cases.o")))
               (b (jobs (cat c " " (gc-flag target)) target (cat dir "/ambs")
-                       (read-file (stream-source)) ambs 0
-                       (s/join-nonempty (cons (cat dir "/driver-" target ".o") (object-paths dir (engine))) " ")))
+                       (read-file (stream-source)) ambs 0 (cat (codec dir target nil) " " dir "/driver-" target ".o")))
               (n (killed (sh/run-parallel 8 (append a b)) (append runs ambs) 0)))
          (if (not (= n (if clang 295 194))) (error (cat "mutant count: " (str n))))
          (print (if clang "[PASS] reconcile exact-exit mutants: 295/295 (194 reconciler + 95 AMBS + 6 AMBP header guards)"

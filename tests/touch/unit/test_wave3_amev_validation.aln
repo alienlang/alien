@@ -1,5 +1,5 @@
 ;;; tests/touch/unit/test_wave3_amev_validation.aln -- Wave 3 AMEV per-kind
-;;; validation parity between pure Alien `codec.aln` and C `am_codec.c`.
+;;; validation parity between pure Alien `codec.aln` and core `am_codec_leaf_s.als`.
 ;;;
 ;;; Builds raw AMEV v1 byte frames from untyped numeric slots and drives
 ;;; `decode-amev-profile` under both `AM_PROFILE_LEGACY_V1` and

@@ -18,7 +18,7 @@ extern "C" {
 #endif
 
 /* Under -DAM_WASM_OUTLINE_HELPERS (used by ext/touch/web/build_wasm.aln),
- * Wasm32 shared helpers are emitted once in am_codec.c (AM_WASM_OUTLINE_IMPL).
+ * Wasm32 shared helpers are emitted once in am_runtime.c (AM_WASM_OUTLINE_IMPL).
  * Under explicit -DAM_NATIVE_OUTLINE_HELPERS, selected large cold helpers are
  * emitted once in am_runtime.c (AM_NATIVE_OUTLINE_IMPL) while all hot per-node
  * and per-value accessors remain static inline. */

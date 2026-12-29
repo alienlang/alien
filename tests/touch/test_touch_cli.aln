@@ -3,6 +3,7 @@
 ;;; this file keeps the definitions that build other test files, so test hygiene can reach the
 ;;; paths they execute, plus the suite order and the entry point.
 
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import cli_mods.common)
 (import cli_mods.builds)
@@ -61,8 +62,8 @@
                df))
          (codec-o (cat out "_codec_leaf_s.o"))
          (cf (if (= (at vf 0) 0)
-               (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                  "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) "")
+               (sh/exec-cmd (layout-build/args "." (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                  "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)) "")
                vf))
          (runtime-o (cat out "_runtime_leaf_s.o"))
          (tf (if (= (at cf 0) 0)

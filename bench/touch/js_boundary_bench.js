@@ -11,7 +11,7 @@
  *      the Node-API boundary via addon.stepJsTree(app, event, treeBuf, rowFn).
  *   3. C11 deserializes the JS VNode buffer into AmVNodeObj structs via an
  *      AmAotVTable bridge (NO am_vm bytecode is loaded or executed), runs the
- *      EXACT SAME am_layout_leaf_s.als + am_reconcile_leaf_s.als + am_codec.c pipeline, and
+ *      EXACT SAME am_layout_leaf_s.als + am_reconcile_leaf_s.als + am_codec_leaf_s.als pipeline, and
  *      returns the exact AMBP patch bytes (byte-identical FNV-1a hashes vs
  *      Alien Release AOT, Alien Dev VM, and Alien Native!).
  *

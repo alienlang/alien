@@ -1,23 +1,25 @@
 ;;; The Wasm32 side of native/codec_host.aln: size_t has 32 bits, there is no effect parser, and the JavaScript caller
 ;;; passes the 64-bit extremes and takes the first word of a digest, which do not fit an Alien fixnum.
 (module codec_host
-  (export decode route? name? nul? parse-effects parse-replies parse-patch wide-record lowest-length digest?
-          address-end refuses-extremes? has-effect-parser)
+  (export decode route? name? nul? parse-effects parse-replies parse-patch wide-record bind-event narrow-arguments
+          digest? address-end refuses-extremes? has-effect-parser write-event next-op)
 
   (extern-c c-decode "am_amev_decode_profile"
     ((profile u32) (buf c-ptr) (n i32) (hdr c-ptr) (recs c-ptr) (max u32)) -> i32)
+  (extern-c c-next-op "am_ambp_next_op" ((buf c-ptr) (n i32) (pos c-ptr) (op c-ptr)) -> i32)
+  (extern-c c-write-event "am_amev_write_record" ((buf c-ptr) (cap i32) (rec c-ptr)) -> i32)
   (extern-c c-replies "am_ammr_parse_header"
     ((buf c-ptr) (n i32) (round c-ptr) (token c-ptr) (gen c-ptr) (count c-ptr)) -> i32)
   (extern-c c-patch "am_ambp_parse_header"
     ((buf c-ptr) (n i32) (flags c-ptr) (epoch c-ptr) (seq c-ptr) (count c-ptr)) -> i32)
   (extern-c c-wide "probe_wide_record" ((w c-ptr) (k i32)) -> i32)
-  (extern-c c-lowest "probe_lowest_length" ((w c-ptr) (r c-ptr)) -> i32)
   (extern-c c-digest "probe_digest"
     ((m c-ptr) (n i32) (p c-ptr) (out c-ptr) (room i32) (wipe i32) (want c-ptr)) -> i32)
   (extern-c c-extremes "probe_extremes" ((m c-ptr) (d c-ptr) (work c-ptr)) -> i32)
 
   (extern-c c-route "am_deep_link_route_valid" ((s c-ptr) (n u32)) -> i32)
   (extern-c c-name "am_ascii_id_valid" ((s c-ptr) (n u32) (max u32)) -> i32)
+  (extern-c c-bind "am_pw_bind" ((w c-ptr) (id u32) (kind u32) (handler u32)) -> void)
   (extern-c c-nul "am_bytes_have_nul" ((s c-ptr) (n u32)) -> i32)
 
   ;; Whether n bytes are a route, a name of at most `max` bytes, or hold a NUL.
@@ -27,14 +29,19 @@
 
   (def decode ((profile i64) (buf i64) (n i64) (hdr i64) (recs i64) (max i64)) -> i64 !ffi
     (c-decode profile buf n hdr recs max))
+  (def next-op ((buf i64) (n i64) (pos i64) (op i64)) -> i64 !ffi (c-next-op buf n pos op))
   (def has-effect-parser () -> bool nil)
+  (def write-event ((buf i64) (cap i64) (rec i64)) -> i64 !ffi (c-write-event buf cap rec))
   (def parse-effects ((buf i64) (n i64) (epoch i64) (count i64)) -> i64 -1)
   (def parse-replies ((buf i64) (n i64) (round i64) (token i64) (gen i64) (count i64)) -> i64 !ffi
     (c-replies buf n round token gen count))
   (def parse-patch ((buf i64) (n i64) (flags i64) (epoch i64) (seq i64) (count i64)) -> i64 !ffi
-    (c-patch buf n flags epoch seq count))
+    (c-patch buf (if (fx> n 2147483647) (fx- n 4294967296) n) flags epoch seq count))
   (def wide-record ((w i64) (k i64)) -> i64 !ffi (c-wide w k))
-  (def lowest-length ((w i64) (r i64)) -> i64 !ffi (c-lowest w r))
+  (def bind-event ((w i64) (id i64) (kind i64) (handler i64)) -> i64 !ffi (progn (c-bind w id kind handler) 0))
+
+  ;; Wasm types its arguments, so a narrow one has no other bits.
+  (def narrow-arguments ((w i64) (b i64)) -> bool t)
 
   ;; Hash with am_codec_s_digest. Whether it returns the 8 bytes at `want`.
   (def digest? ((m i64) (n i64) (p i64) (out i64) (room i64) (wipe i64) (want i64)) -> bool !ffi

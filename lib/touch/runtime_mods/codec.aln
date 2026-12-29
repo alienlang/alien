@@ -1335,7 +1335,7 @@
                (res/Ok (make-ammrpacket rnd tok gen rs)))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; AMSD v1 schema descriptor grammar check (mirrors am_codec.c am_schema_check)
+  ;; AMSD v1 schema descriptor grammar check (mirrors am_schema_check in am_codec_leaf_s.als)
   ;; ---------------------------------------------------------------------------
 
   ;; Validate an AMSD name (len:u16 in 1..255 + UTF-8) at pos; returns next pos or -1.
@@ -1420,7 +1420,7 @@
 
   ;; True iff d is a well-formed AMSD v1 descriptor: 3..65536 bytes, at most
   ;; 0x7000 named types, every name/texpr/count in range, and exact
-  ;; consumption; the same grammar am_codec.c enforces (R15 H-7). AMSD is
+  ;; consumption; the same grammar am_codec_leaf_s.als enforces (R15 H-7). AMSD is
   ;; binary, so it is never required to be UTF-8 as a whole.
   (def amsd-valid? ((d str)) -> bool
     (let ((n (len d)))
@@ -1561,7 +1561,7 @@
   ;; Encode an AmstPacket into a byte-exact AMST v1 buffer with bounded traversal.
   ;; The descriptor is binary AMSD: it must satisfy amsd-valid? and match the
   ;; packet's schema_hash, never "be UTF-8" (R15 H-7). The root value sits at
-  ;; depth 1 so the 64-level cap matches am_codec.c exactly (R15 M-3).
+  ;; depth 1 so the 64-level cap matches am_codec_leaf_s.als exactly (R15 M-3).
   (def encode-amst ((pkt AmstPacket)) -> (res/Result str i64)
     (let* ((desc (amstpacket-schema-desc pkt))
            (dlen (len desc))

@@ -9,6 +9,7 @@
 ;;; tests/web/touch_wasm32_aot_test.aln.
 ;;; Usage: build/alien-run --lib-dir lib tests/touch/str_prefix/test_str_prefix.aln SCRATCH_DIR
 
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
@@ -65,7 +66,7 @@
         (vec "reload" "lib/touch/am_core_reload_leaf_s.aln" "-O2") (vec "delta" "ext/touch/core/am_reload_leaf_s.als" "-Os")
         (vec "runtime" "ext/touch/core/am_runtime_leaf_s.als" "-O2")))
 (def- leaf-cmd ((tgt str) (tier str) (src str) (obj str)) -> (list str)
-  (list "build/alien" "--alien-s" "--hidden" "--target" tgt tier "--verify-ir" "--file" src "--out-obj" obj))
+  (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt tier "--verify-ir" "--file" src "--out-obj" obj)))
 (def- leaf-cmds ((dir str) (tgt str) (ls (list (vec str)))) -> (list (list str))
   (if (null ls) nil (cons (leaf-cmd tgt (at (car ls) 2) (at (car ls) 1) (cat dir "/leaf_" (at (car ls) 0) ".o")) (leaf-cmds dir tgt (cdr ls)))))
 (def- leaf-objs ((dir str) (ls (list (vec str)))) -> (list str)
@@ -76,7 +77,7 @@
         "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2" "--file" (cat "tests/touch/str_prefix/" name ".aln") "--out-obj" obj))
 
 ;; The core C sources other than am_vm.c, which the mutants replace.
-(def- core-names () -> (list str) (list "am_codec" "am_reload" "am_runtime"))
+(def- core-names () -> (list str) (list "am_reload" "am_runtime"))
 (def- paths ((pre str) (xs (list str)) (post str)) -> (list str) (if (null xs) nil (cons (cat pre (car xs) post) (paths pre (cdr xs) post))))
 (def- cc-base ((clang str)) -> (list str)
   (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-DAM_TEST_VTABLES=V(adv_c11)"))
@@ -204,7 +205,7 @@
                (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-mno-outline-atomics" "-fno-builtin"
                      "-Wall" "-Wextra" "-Werror" "-ffunction-sections" "-fdata-sections" "-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY"
                      "-Iext/touch/core" "-c" src "-o" (cat d "/" (s/replace-all (s/replace-all src "/" "_") dir "") ".o"))))
-         (srcs (list "ext/touch/core/am_vm.c" "ext/touch/core/am_codec.c" "ext/touch/core/am_runtime.c"))
+         (srcs (list "ext/touch/core/am_vm.c" "ext/touch/core/am_runtime.c"))
          (kernel (list (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
                              "tests/touch/c11/touch_abi_check.aln" clang)
                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"

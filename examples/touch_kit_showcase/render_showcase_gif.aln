@@ -6,6 +6,7 @@
 ;;; digest-verified AMDP v1 live reload on ext/touch/core (AM_PROFILE_UI_V1, AM_SLAB_FEED), and
 ;;; rasterizes every frame directly from the committed laid-out AmTreeHdr/AmTNode tree at 640x480.
 
+(import touch.layout_build :as layout-build)
 (import devtools.mod_path :as mp)
 (import result :as res)
 (import sh :as sh)
@@ -77,12 +78,12 @@
 
 ;; Single canonical manifest of compiled C11 core runtime sources under ext/touch/core/ (shared by cc build & freshness hash).
 (def- core-c-sources () -> (list str)
-  (list "am_codec.c" "am_reload.c" "am_runtime.c" "am_vm.c"))
+  (list "am_reload.c" "am_runtime.c" "am_vm.c"))
 
 ;; Remaining C/H headers and companion files under ext/touch/core/ hashed into the freshness signature.
 (def- core-extra-files () -> (list str)
   (list "am_ambp_stream.h" "am_ambp_stream.als" "am_anim_abi.als" "am_anim.h" "am_aot_rt.h" "am_arena.h"
-        "am_layout_leaf_s.als" "am_reconcile_leaf_s.als"
+        "am_codec_leaf_s.als" "am_layouts.als" "am_layout_leaf_s.als" "am_reconcile_leaf_s.als"
         "am_layout_v2.h" "am_mem.h"
         "am_primitives.h" "am_protocol.h" "am_runtime_leaf_s.als"
         "am_runtime.h" "am_vm_leaf_s.als"))
@@ -902,9 +903,9 @@
                                          "--out-obj" stream-o) ""))
              (_stream (need (= (at stream-r 0) 0) (cat "AMBS module compile failed:\n" (at stream-r 2))))
              (codec-o (cat tmp "/am_codec_leaf_s.o"))
-             (cf-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt
+             (cf-r (sh/exec-cmd (layout-build/args root (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt
                                       "-Os" "--verify-ir" "--file" (cat core "/am_codec_leaf_s.als")
-                                      "--out-obj" codec-o) ""))
+                                      "--out-obj" codec-o)) ""))
              (_cfok (need (= (at cf-r 0) 0) (cat "am_codec_leaf_s compile failed:\n" (at cf-r 2))))
              (runtime-o (cat tmp "/am_runtime_leaf_s.o"))
              (tf-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt
