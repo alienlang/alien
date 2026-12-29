@@ -366,10 +366,11 @@
   ;; Power of ten 10^k, 0 <= k <= 15, times acc.
   (def- pow10 ((k i64) (acc i64)) -> i64 (if (fx<= k 0) acc (pow10 (fx- k 1) (fx* acc 10))))
 
-  ;; Integer value of a cell of any integer, decimal or bool column with span x, by the general parser, or nil when bad.
+  ;; Integer value of a cell of any integer or decimal column with span x, by the general parser, or nil when bad.
+  ;; bool-cell handles every valid DwBool spelling directly, so DwValBool never arrives here.
   (def- slow-int ((cd s/DwColDef) (st str) (x i64)) -> (? i64)
     (match (parse-cell cd (span-str st x))
-      ((res/Ok (s/DwValI64 y)) y) ((res/Ok (s/DwValI32 y)) y) ((res/Ok (s/DwValDec64 y _)) y) ((res/Ok (s/DwValBool b)) (if b 1 0))
+      ((res/Ok (s/DwValI64 y)) y) ((res/Ok (s/DwValI32 y)) y) ((res/Ok (s/DwValDec64 y _)) y)
       (_ nil)))
 
   ;; Value of an integer cell (sc = -1) or decimal cell of scale sc >= 0 with span x, or nil when it is bad. Other types
@@ -378,13 +379,17 @@
     (let ((v (cond ((fx= sc -1) (int-fast st x)) ((fx>= sc 0) (dec64-fast st x sc)) (t (unsure)))))
       (if (fx= v (unsure)) (slow-int cd st x) v)))
 
-  ;; Value 1 or 0 of a bool cell with span x, or nil when it is bad.
+  ;; Value 1 or 0 of a bool cell with span x, or nil when it is bad. Must cover every spelling accepted by parse-cell.
   (def- bool-cell ((cd s/DwColDef) (st str) (x i64)) -> (? i64)
-    (let* ((a (span-start x)) (k (fx- (span-end x) a)) (w (if (fx>= k 4) (fxor (bytes-u32-at st a) 538976288) 0)))
-      (cond
-        ((and (fx= k 4) (fx= w 1702195828)) 1)
-        ((and (fx= k 5) (fx= w 1936482662) (fx= (fxor (byte st (fx+ a 4)) 32) 101)) 0)
-        (t (slow-int cd st x)))))
+    (let* ((a (span-start x)) (k (fx- (span-end x) a)))
+      (if (fx= k 1)
+        (let* ((b (byte st a)) (lo (fxor b 32)))
+          (cond ((or (fx= b 49) (fx= lo 116)) 1) ((or (fx= b 48) (fx= lo 102)) 0) (t (slow-int cd st x))))
+        (let ((w (if (fx>= k 4) (fxor (bytes-u32-at st a) 538976288) 0)))
+          (cond
+            ((and (fx= k 4) (fx= w 1702195828)) 1)
+            ((and (fx= k 5) (fx= w 1936482662) (fx= (fxor (byte st (fx+ a 4)) 32) 101)) 0)
+            (t (slow-int cd st x)))))))
 
   ;; Value of a float cell with span x, or NaN when it is bad. An exact mantissa below 2^53 over an exact power of ten
   ;; rounds once, as the general parser does.
