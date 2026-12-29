@@ -1,0 +1,2753 @@
+;;; engine_train_moe_test.aln -- Planner parity and engine policy checks.
+;;;
+;;; Training numbers come from the pinned arena suite and the layout probe,
+;;; and MoE workspace numbers come from an independent calculation of the
+;;; carve order. Driver failures run through the recording driver, which is
+;;; the only honest way to prove cleanup without a GPU in the loop.
+
+(import engine_train_moe_plan :as p)
+(import engine_train_moe_ops :as o)
+(import engine_train_moe :as e)
+(import engine_train_moe_train :as tr)
+(import engine_train_moe_moe :as mm)
+(import engine_train_moe_eng_moe :as me)
+(import train_ptx_all :as tptx)
+(import train_ptx_fa2_sm80_opt :as fa2o)
+
+;; Counts one failure and names it.
+(def- chk ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "[FAIL] " name "\n")) 1)))
+
+;; Exact integer check with both values in the failure message.
+(def- eqi ((tag str) (gotv i64) (expv i64)) -> i64 !io
+  (chk (cat tag " got=" (str gotv) " exp=" (str expv))
+       (fx= gotv expv)))
+
+;; Sum of check results.
+(def- sum ((xs (list i64))) -> i64 (sum-go xs 0))
+
+;; Check total accumulation.
+(def- sum-go ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-go (cdr xs) (fx+ acc (car xs)))))
+
+;; A driver that fails several named operation indices. One injected failure
+;; cannot express a drain that fails after a capture, or a join whose
+;; recovery fails too, and those are exactly the cases that decide whether
+;; memory is safe to free. Failed operations are not recorded, so the log
+;; holds what the device would really have accepted.
+(struct Flaky (inner o/RecordingDriver) (fails (list i64)) (count i64))
+
+;; A fresh multi-failure driver.
+(def- flaky ((fails (list i64))) -> Flaky (make-flaky (o/recording-driver -1) fails 0))
+
+;; True when an index is scheduled to fail.
+(def- flaky-has ((xs (list i64)) (v i64)) -> bool
+  (cond ((null xs) nil) ((fx= (car xs) v) t) (t (flaky-has (cdr xs) v))))
+
+;; Submits operations one at a time, failing the scheduled indices.
+(def- flaky-submit ((d Flaky) (owner str) (xs (list o/Op))) -> (pair i64 Flaky)
+  (cond
+    ((null xs) (cons 0 d))
+    ((flaky-has (flaky-fails d) (flaky-count d))
+     (cons -1 (make-flaky (flaky-inner d) (flaky-fails d) (fx+ (flaky-count d) 1))))
+    (t (let ((r (o/driver-submit (flaky-inner d) owner (list (car xs)))))
+         (if (fx= (car r) 0)
+           (flaky-submit (make-flaky (cdr r) (flaky-fails d)
+                                     (fx+ (flaky-count d) 1))
+                         owner (cdr xs))
+           (cons (car r)
+                 (make-flaky (cdr r) (flaky-fails d)
+                             (fx+ (flaky-count d) 1))))))))
+
+;; The multi-failure driver binds no capabilities.
+(impl (o/GpuDriver Flaky)
+  ;; Fails scheduled indices and records everything else.
+  (def driver-submit ((d Flaky) (owner str) (xs (list o/Op))) -> (pair i64 Flaky)
+    (flaky-submit d owner xs))
+  ;; Module pinning lives in the recording driver.
+  (def driver-has-module ((d Flaky) (n str)) -> bool
+    (o/driver-has-module (flaky-inner d) n))
+  ;; Live objects live there too.
+  (def driver-live-count ((d Flaky)) -> i64 (o/driver-live-count (flaky-inner d)))
+  ;; Readback values pass through.
+  (def driver-read ((d Flaky) (n str)) -> (map sym f64)
+    (o/driver-read (flaky-inner d) n))
+  ;; Addresses and handles pass through at full width.
+  (def driver-ptr ((d Flaky) (n str)) -> int (o/driver-ptr (flaky-inner d) n))
+  ;; Generation and size pass through as well.
+  (def driver-gen ((d Flaky) (n str)) -> i64 (o/driver-gen (flaky-inner d) n))
+  ;; Size passes through as well.
+  (def driver-size ((d Flaky) (n str)) -> i64 (o/driver-size (flaky-inner d) n)))
+
+;; A recording log in submission order.
+(def- chron ((d o/RecordingDriver)) -> (list o/Op)
+  (reverse (o/recordingdriver-log d)))
+
+;; Operations after the first n.
+(def- drop-ops ((xs (list o/Op)) (n i64)) -> (list o/Op)
+  (if (or (fx<= n 0) (null xs)) xs (drop-ops (cdr xs) (fx- n 1))))
+
+;; The first n operations.
+(def- take-ops ((xs (list o/Op)) (n i64)) -> (list o/Op) (take-ops-go xs n nil))
+
+;; Operation prefix, accumulated in reverse.
+(def- take-ops-go ((xs (list o/Op)) (n i64) (acc (list o/Op))) -> (list o/Op)
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (take-ops-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Kind and name of every operation, in order, as one comparable string.
+(def- op-names ((xs (list o/Op))) -> str (op-names-go xs ""))
+
+;; Operation name accumulation.
+(def- op-names-go ((xs (list o/Op)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (op-names-go (cdr xs)
+                 (cat acc (str (o/op-kind (car xs))) ":" (o/op-name (car xs)) ";"))))
+
+;; Kinds of every operation, in order.
+(def- op-kinds ((xs (list o/Op))) -> (list sym) (op-kinds-go xs nil))
+
+;; Operation kinds, accumulated in reverse.
+(def- op-kinds-go ((xs (list o/Op)) (acc (list sym))) -> (list sym)
+  (if (null xs) (reverse acc) (op-kinds-go (cdr xs) (cons (o/op-kind (car xs)) acc))))
+
+;; How many operations have a kind.
+(def- count-kind ((xs (list o/Op)) (k sym)) -> i64 (count-kind-go xs k 0))
+
+;; Kind count accumulation.
+(def- count-kind-go ((xs (list o/Op)) (k sym) (acc i64)) -> i64
+  (cond ((null xs) acc)
+        ((eq (o/op-kind (car xs)) k) (count-kind-go (cdr xs) k (fx+ acc 1)))
+        (t (count-kind-go (cdr xs) k acc))))
+
+;; How many operations have a name.
+(def- count-name ((xs (list o/Op)) (n str)) -> i64 (count-name-go xs n 0))
+
+;; Name count accumulation.
+(def- count-name-go ((xs (list o/Op)) (n str) (acc i64)) -> i64
+  (cond ((null xs) acc)
+        ((equal (o/op-name (car xs)) n) (count-name-go (cdr xs) n (fx+ acc 1)))
+        (t (count-name-go (cdr xs) n acc))))
+
+;; True when no operation retires an object.
+(def- no-deletes ((xs (list o/Op))) -> bool
+  (and (fx= (count-kind xs 'free) 0) (fx= (count-kind xs 'host-free) 0)
+       (fx= (count-kind xs 'stream-del) 0) (fx= (count-kind xs 'event-del) 0)
+       (fx= (count-kind xs 'graph-del) 0) (fx= (count-kind xs 'lt-del) 0)
+       (fx= (count-kind xs 'ctx-release) 0)))
+
+;; True when every opened capture is closed and none closes twice.
+(def- captures-closed ((xs (list o/Op))) -> bool (captures-go xs 0))
+
+;; Capture depth over a log. Depth may never go negative or above one here,
+;; because the engine captures its graphs one at a time.
+(def- captures-go ((xs (list o/Op)) (depth i64)) -> bool
+  (cond ((null xs) (fx= depth 0))
+        ((eq (o/op-kind (car xs)) 'capture-begin)
+         (and (fx= depth 0) (captures-go (cdr xs) 1)))
+        ((eq (o/op-kind (car xs)) 'capture-end)
+         (and (fx= depth 1) (captures-go (cdr xs) 0)))
+        (t (captures-go (cdr xs) depth))))
+
+;; Index of the first operation with a kind, name and stream, or -1.
+(def- op-index ((xs (list o/Op)) (k sym) (n str) (st sym)) -> i64
+  (op-index-go xs k n st 0))
+
+;; Operation index search.
+(def- op-index-go ((xs (list o/Op)) (k sym) (n str) (st sym) (i i64)) -> i64
+  (cond ((null xs) -1)
+        ((and (eq (o/op-kind (car xs)) k) (equal (o/op-name (car xs)) n)
+              (eq (o/op-stream (car xs)) st)) i)
+        (t (op-index-go (cdr xs) k n st (fx+ i 1)))))
+
+;; True when caller-stream work exists and all of it carries one handle.
+(def- caller-all ((xs (list o/Op)) (h int)) -> bool
+  (and (fx> (caller-count xs 0) 0) (caller-all-go xs h)))
+
+;; Caller-stream operation count.
+(def- caller-count ((xs (list o/Op)) (acc i64)) -> i64
+  (cond ((null xs) acc)
+        ((eq (o/op-stream (car xs)) 'caller) (caller-count (cdr xs) (fx+ acc 1)))
+        (t (caller-count (cdr xs) acc))))
+
+;; Caller handle check over a log.
+(def- caller-all-go ((xs (list o/Op)) (h int)) -> bool
+  (cond ((null xs) t)
+        ((and (eq (o/op-stream (car xs)) 'caller)
+              (not (= (o/op-stream-handle (car xs)) h))) nil)
+        ((eq (o/op-stream (car xs)) 'main) nil)
+        (t (caller-all-go (cdr xs) h))))
+
+;; One exact integer folded into a digest.
+(def- dig-int ((acc int) (v int)) -> int
+  (mod (+ (* acc 1000003) (mod v 1000000007)) 1000000000000000))
+
+;; A string folded into a digest, byte by byte with its length.
+(def- dig-str ((acc int) (s str)) -> int (dig-str-go (dig-int acc (len s)) s 0))
+
+;; String byte accumulation.
+(def- dig-str-go ((acc int) (s str) (i i64)) -> int
+  (if (fx>= i (len s)) acc (dig-str-go (dig-int acc (at s i)) s (fx+ i 1))))
+
+;; An integer list folded into a digest.
+(def- dig-ints ((acc int) (xs (list i64))) -> int
+  (if (null xs) acc (dig-ints (dig-int acc (car xs)) (cdr xs))))
+
+;; Exact words folded into a digest.
+(def- dig-words ((acc int) (xs (list int))) -> int
+  (if (null xs) acc (dig-words (dig-int acc (car xs)) (cdr xs))))
+
+;; Kernel arguments folded with type, base and exact value, so two pointers
+;; of the same type cannot trade places and a slab offset cannot pass as a
+;; scalar.
+(def- dig-args ((acc int) (xs (list o/Arg))) -> int
+  (if (null xs)
+    acc
+    (dig-args (dig-int (dig-str (dig-str acc (str (o/arg-ty (car xs))))
+                                (str (o/arg-base (car xs))))
+                       (o/arg-value (car xs)))
+              (cdr xs))))
+
+;; Operation integer fields folded by sorted key, which is where GEMM
+;; transposes, strides, byte counts and offsets all live. The fold sorts
+;; the keys itself, so it cannot pass by insertion order. The callers
+;; pass the map's own key list, which is already sorted, and the sort
+;; keeps that order stable.
+(def- dig-map ((acc int) (m (map sym i64)) (ks (list sym))) -> int
+  (if (null ks)
+    acc
+    (dig-map-in acc m (sym-sort ks))))
+
+;; True when one symbol name sorts before another, byte by byte.
+(def- sym-less ((a str) (b str)) -> bool
+  (sym-less-go a b 0))
+
+;; Lexicographic byte comparison from the current position.
+(def- sym-less-go ((a str) (b str) (i i64)) -> bool
+  (cond ((fx>= i (len a)) (fx< (len a) (len b)))
+        ((fx>= i (len b)) nil)
+        ((fx< (at a i) (at b i)) t)
+        ((fx> (at a i) (at b i)) nil)
+        (t (sym-less-go a b (fx+ i 1)))))
+
+;; Inserts a symbol into its sorted place among the rest.
+(def- sym-key-insert ((s sym) (ks (list sym))) -> (list sym)
+  (cond ((null ks) (list s))
+        ((sym-less (str s) (str (car ks))) (cons s ks))
+        (t (cons (car ks) (sym-key-insert s (cdr ks))))))
+
+;; Symbol keys in sorted order, built by successive insertion.
+(def- sym-sort ((ks (list sym))) -> (list sym) (sym-sort-go ks nil))
+
+;; Sorted keys accumulated by insertion.
+(def- sym-sort-go ((ks (list sym)) (acc (list sym))) -> (list sym)
+  (if (null ks) acc (sym-sort-go (cdr ks) (sym-key-insert (car ks) acc))))
+
+;; Fold over already sorted keys.
+(def- dig-map-in ((acc int) (m (map sym i64)) (ks (list sym))) -> int
+  (if (null ks)
+    acc
+    (dig-map-in (dig-int (dig-str acc (str (car ks))) (map-get-or m (car ks) 0))
+                m (cdr ks))))
+
+;; The fold must really sort: a scrambled key list folds the same digest
+;; as its sorted form, and matches a hand computed fold exactly.
+(def- dig-sorted-check () -> i64
+  (let ((m (map-put (map-put (map) 'alpha 7) 'beta 3)))
+    (if (and (= (dig-map 0 m '(alpha beta)) (dig-map 0 m '(beta alpha)))
+             (= (dig-map 0 m '(beta alpha)) 263845765334813))
+      0
+      1)))
+
+;; Weight-gradient GEMMs of a microbatch, attention and MLP both.
+(def- dw-gemms ((xs (list o/Op))) -> (list o/Op)
+  (cond ((null xs) nil)
+        ((and (eq (o/op-kind (car xs)) 'gemm)
+              (or (equal (o/op-name (car xs)) "qkv-dw")
+                  (equal (o/op-name (car xs)) "o-dw")
+                  (equal (o/op-name (car xs)) "gu-dw")
+                  (equal (o/op-name (car xs)) "down-dw")
+                  (equal (o/op-name (car xs)) "lm-head-dw")))
+         (cons (car xs) (dw-gemms (cdr xs))))
+        (t (dw-gemms (cdr xs)))))
+
+;; True when every weight-gradient GEMM carries exactly this beta, which is
+;; the gradient accumulation factor: zero only on the first microbatch.
+(def- betas-ok ((xs (list o/Op)) (b i64)) -> bool
+  (cond ((null xs) t)
+        ((fx= (o/op-int (car xs) 'beta) b) (betas-ok (cdr xs) b))
+        (t nil)))
+
+;; One operation folded whole: kind, names, dimensions, stream and handle,
+;; arguments, integer fields and host payload.
+(def- dig-op ((acc int) (x o/Op)) -> int
+  (dig-words
+    (dig-map
+      (dig-args
+        (dig-int
+          (dig-str (dig-ints (dig-ints (dig-int (dig-str (dig-str (dig-str acc
+            (str (o/op-kind x))) (o/op-name x)) (o/op-module x))
+            (o/op-smem x)) (o/op-grid x)) (o/op-block x))
+            (str (o/op-stream x)))
+          (o/op-stream-handle x))
+        (o/op-args x))
+      (o/op-ints x) (map-keys (o/op-ints x)))
+    (o/op-data x)))
+
+;; Digest of an operation sequence in order. A missing optimizer, a swapped
+;; pointer pair, a flipped transpose or a reordered launch all change it.
+(def- ops-digest ((xs (list o/Op))) -> i64
+  (o/narrow-int (ops-digest-go xs (dig-int 17 (len xs)))))
+
+;; Operation digest accumulation.
+(def- ops-digest-go ((xs (list o/Op)) (acc int)) -> int
+  (if (null xs) acc (ops-digest-go (cdr xs) (dig-op acc (car xs)))))
+
+;; A list of n copies of an integer, for large host inputs.
+(def- repeat-ints ((n i64) (v i64)) -> (list i64) (repeat-ints-go n v nil))
+
+;; Integer repetition, accumulated.
+(def- repeat-ints-go ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-ints-go (fx- n 1) v (cons v acc))))
+
+;; A list of n copies of a float, for weight loads.
+(def- repeat-floats ((n i64) (v f64)) -> (list f64)
+  (repeat-floats-go n v nil))
+
+;; Float repetition, accumulated.
+(def- repeat-floats-go ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (repeat-floats-go (fx- n 1) v (cons v acc))))
+
+;; A preset plan with one microbatch.
+(def- plan ((pid i64) (mode i64) (b i64) (t i64) (r i64) (ck i64) (fp8 i64)) -> p/TrainPlan
+  (p/at-compute-plan (cdr (p/train-preset-config pid mode b t 1 r ck 0 0 fp8))))
+
+;; Top-level plan field.
+(def- f ((x p/TrainPlan) (k sym)) -> i64 (p/train-plan-field x k))
+;; Sublayout field.
+(def- s ((x p/TrainPlan) (k sym)) -> i64 (p/train-sub-field x k))
+
+;; Training planner parity against the pinned slabs and offsets.
+(def- check-train-plan () -> i64 !io
+  (let* ((w1 (plan 1 0 4 2048 0 0 0)) (w1f (plan 1 0 4 2048 0 1 0))
+         (w2 (plan 2 0 2 2048 0 1 0)) (w3 (plan 3 1 4 2048 16 1 0))
+         (w4 (plan 3 2 32 512 16 1 0)) (w3s (plan 3 1 1 16 16 1 1))
+         (fp8 (plan 1 0 4 2048 0 1 1))
+         (cfg (cdr (p/train-preset-config 1 0 4 2048 1 0 0 0 0 0)))
+         (ga (p/at-compute-plan (p/train-config-with-int cfg 'grad-accum-steps 4))))
+    (sum
+      (list (eqi "w1 slab" (f w1 'total-slab-bytes) 23233829120)
+            (eqi "w1 admit" (f w1 'admission-bytes) 23267383552)
+            (eqi "w1 full" (f w1f 'total-slab-bytes) 20497635584)
+            (eqi "w2 slab" (f w2 'total-slab-bytes) 51850713344)
+            (eqi "w3 lora" (f w3 'total-slab-bytes) 19997964544)
+            (eqi "w4 grpo" (f w4 'total-slab-bytes) 23425333504)
+            (eqi "w4 layer work" (f w4 'layer-work-bytes) 2157051904)
+            (eqi "w4 head work" (f w4 'head-work-bytes) 394002432)
+            (eqi "w4 base" (f w4 'sz-w-base) 16060522496)
+            (eqi "w4 grad off" (f w4 'off-grad) 16563838976)
+            (eqi "w4 ckpt off" (f w4 'off-ckpt) 16569081856)
+            (eqi "w4 ckpt sz" (f w4 'sz-ckpt) 4294967296)
+            (eqi "w4 persist" (f w4 'off-persist) 20864049152)
+            (eqi "w4 in0" (f w4 'off-in0) 21267362560)
+            (eqi "w4 work" (f w4 'sz-work) 2157051904)
+            (eqi "w1 bf16" (f w1 'sz-w-bf16) 2471628800)
+            (eqi "w1 grad" (f w1 'off-grad) 14829772800)
+            (eqi "w1 ckpt" (f w1 'off-ckpt) 16123985920)
+            (eqi "w1 persist sz" (f w1 'sz-persist) 101356288)
+            (eqi "fp8 slab" (f fp8 'total-slab-bytes) 20887706624)
+            (eqi "fp8 weights" (f fp8 'sz-w-fp8) 60817408)
+            (eqi "fp8 scales" (f fp8 'sz-fp8-scales) 768)
+            (eqi "w3s work" (f w3s 'sz-work) 234881024)
+            (eqi "w3s fp8 off" (f w3s 'off-w-fp8) 3008388352)
+            (eqi "w3s total" (f w3s 'total-slab-bytes) 16967492096)
+            (eqi "layer bufs" (len (p/trainplan-layer-bufs w1)) 32)
+            (eqi "head bufs" (len (p/trainplan-head-bufs w4)) 2)
+            (eqi "alias 17 empty" (p/span-sz (at (p/trainplan-layer-bufs w1) 17)) 0)
+            (eqi "verify w1" (p/train-verify-arena-spans cfg w1) 0)
+            ;; Gradients and checkpoints share only for one microbatch.
+            (chk "ga4 does not share"
+                 (fx>= (f ga 'off-ckpt) (fx+ (f ga 'off-grad) (f ga 'sz-grad))))
+            (chk "ga1 shares" (fx< (f w1 'off-ckpt) (fx+ (f w1 'off-grad) (f w1 'sz-grad))))
+            (eqi "split fp32" (p/split-fp32-unpack (p/split-fp32-pack-bf16 1065353217)
+                                                    (p/split-fp32-pack-lo16 1065353217))
+                 1065353217)
+            (eqi "split fp32 sign" (p/split-fp32-unpack (p/split-fp32-pack-bf16 3212836911)
+                                                         (p/split-fp32-pack-lo16 3212836911))
+                 3212836911)))))
+
+;; The small layout probe, field by field, plus validation codes.
+(def- check-train-edges () -> i64 !io
+  (let* ((base (cdr (p/train-preset-config 0 0 1 1 1 0 0 0 0 0)))
+         (c (fold-ints base (list (cons 'num-layers 1) (cons 'hidden-size 64)
+                                  (cons 'intermediate-size 128) (cons 'num-heads 1)
+                                  (cons 'num-kv-heads 1) (cons 'head-dim 128)
+                                  (cons 'vocab-size 128) (cons 'has-qk-norm 1)
+                                  (cons 'tie-word-embeddings 0) (cons 'chunk-rows 1)
+                                  (cons 'rope-scale-type 1))))
+         (x (p/at-compute-plan c))
+         (lora (p/at-compute-plan
+                 (p/train-config-with-float
+                   (fold-ints c (list (cons 'mode 1) (cons 'lora-rank 8))) 'lora-alpha 16.0))))
+    (sum
+      (list (eqi "probe total" (f x 'total-slab-bytes) 1259776)
+            (eqi "probe work off" (f x 'off-work) 1202176)
+            (eqi "probe work sz" (f x 'sz-work) 57600)
+            (eqi "probe emb" (s x 'emb-off) 640)
+            (eqi "probe lm" (s x 'lm-off) 8832)
+            (eqi "probe decay stride" (s x 'layer-decay-stride) 57344)
+            (eqi "probe gamma" (s x 'gamma-f-off) 512)
+            (eqi "probe persist" (s x 'p-total-bytes) 6656)
+            (eqi "probe ckpt layer" (s x 'c-layer-bytes) 4096)
+            (eqi "probe input" (s x 'i-total-bytes) 512)
+            (eqi "probe n train" (f x 'n-train) 74368)
+            (eqi "lora stride" (s lora 'lora-layer-stride) 10752)
+            (eqi "lora base" (f lora 'n-base) 74368)
+            (eqi "bad rank" (p/trainplan-status
+                              (p/at-compute-plan (fold-ints c (list (cons 'mode 1)
+                                                                    (cons 'lora-rank 24)))))
+                 -6)
+            (eqi "bad head dim" (p/train-validate-config
+                                  (p/train-config-with-int c 'head-dim 32)) -6)
+            (eqi "bad abi" (p/train-validate-config
+                             (p/train-config-with-int c 'abi-version 1)) -2)
+            (eqi "fp8 alignment" (p/train-validate-config
+                                   (fold-ints c (list (cons 'use-fp8 1) (cons 'seq-len 15)))) -6)
+            (eqi "grpo grouping" (p/train-validate-config
+                                   (cdr (p/train-preset-config 3 2 30 512 1 16 1 0 0 0))) 0)
+            (eqi "preset overflow" (car (p/train-preset-config 1 0 1073741824 1073741824 1 0 0 0 0 0)) -5)))))
+
+;; Applies integer field updates.
+(def- fold-ints ((c p/TrainConfig) (rows (list (pair sym i64)))) -> p/TrainConfig
+  (if (null rows)
+    c
+    (fold-ints (p/train-config-with-int c (car (car rows)) (cdr (car rows))) (cdr rows))))
+
+;; A MoE configuration from compact arguments.
+(def- moe-cfg ((b i64) (n i64) (k i64) (d i64) (iw i64) (is i64)
+               (dt i64) (sm i64) (dsp i64)) -> p/MoeConfig
+  (p/moe-config
+    (fold-map (list (cons 'max-tokens b) (cons 'num-experts n) (cons 'top-k k)
+                    (cons 'hidden-dim d) (cons 'moe-inter-dim iw)
+                    (cons 'shared-inter-dim is) (cons 'dtype dt)
+                    (cons 'fp8-scale-mode sm) (cons 'dispatch-only dsp)
+                    (cons 'renorm 1))
+              (map))
+    (map-put (map-put (map) 'routed-scaling-factor 1.0) 'norm-eps 1e-5)))
+
+;; Folds integer pairs into a map.
+(def- fold-map ((rows (list (pair sym i64))) (acc (map sym i64))) -> (map sym i64)
+  (if (null rows) acc (fold-map (cdr rows) (map-put acc (car (car rows)) (cdr (car rows))))))
+
+;; MoE workspace parity and selector checks.
+(def- check-moe-plan () -> i64 !io
+  (let* ((a (p/moe-plan-workspace (moe-cfg 4096 128 8 4096 1536 0 0 0 0)))
+         (b (p/moe-plan-workspace (moe-cfg 4096 256 8 7168 2048 2048 1 1 0)))
+         (c (p/moe-plan-workspace (moe-cfg 32 8 2 4096 14336 0 3 0 0)))
+         (g (p/moe-plan-workspace (moe-cfg 1024 64 4 2048 0 0 0 0 1))))
+    (sum
+      (list (eqi "moe bf16 total" (p/moe-plan-field a 'total-bytes) 796496128)
+            (eqi "moe bf16 padded" (p/moe-plan-field a 'max-padded-rows) 40832)
+            (eqi "moe bf16 inter" (p/moe-plan-field a 'off-inter) 334495744)
+            (eqi "moe bf16 fault" (p/moe-plan-field a 'off-fault-flag) 796495872)
+            (eqi "moe fp8 total" (p/moe-plan-field b 'total-bytes) 1151031552)
+            (eqi "moe fp8 main end" (p/moe-plan-field b 'main-end-bytes) 1053382912)
+            (eqi "moe fp8 no bf16 inter" (p/moe-plan-field b 'sz-inter) 0)
+            (eqi "moe shared out" (p/moe-plan-field b 'off-shared-out) 1053382912)
+            (eqi "moe w4 decode" (p/moe-plan-field c 'total-bytes) 134256896)
+            (eqi "moe decode no perm" (p/moe-plan-field c 'sz-x-perm) 0)
+            (eqi "moe dispatch only" (p/moe-plan-field g 'total-bytes) 139008)
+            (eqi "moe tiles" (p/moe-plan-field g 'max-tiles) 320)
+            (eqi "tm decode" (p/moe-select-tm 32 8 128) 16)
+            (eqi "tm sparse" (p/moe-select-tm 64 2 128) 16)
+            (eqi "tm prefill" (p/moe-select-tm 4096 8 128) 64)
+            (eqi "split k prefill" (p/moe-select-split-k 4096 8 128 3072 128 4096 108) 1)
+            (chk "split k decode bounded"
+                 (let ((x (p/moe-select-split-k 1 2 8 28672 128 4096 108)))
+                   (and (fx>= x 1) (fx<= x 16))))
+            (eqi "w4t weights" (at (p/moe-w4t-bytes 8 4096 4096) 1) 67108864)
+            (eqi "w4t scales" (at (p/moe-w4t-bytes 8 4096 4096) 2) 4194304)
+            (eqi "w4 bad k" (at (p/moe-w4t-bytes 8 4096 4000) 0) 1)
+            (chk "tma legal" (p/moe-tma-legal (list 0 2 4096 1024 1 8192 0 64 64 2 1)))
+            (chk "tma swizzle" (not (p/moe-tma-legal (list 0 2 4096 1024 1 8192 0 32 64 2 1))))
+            (eqi "moe bad groups"
+                 (p/moe-validate-config
+                   (p/moe-config-with-int
+                     (p/moe-config-with-int
+                       (p/moe-config-with-int (moe-cfg 64 8 2 128 128 0 0 0 0)
+                                              'router-mode 1)
+                       'n-group 3)
+                     'topk-group 1))
+                 1)))))
+
+;; Router, dispatch and W4 host references.
+(def- check-routing () -> i64 !io
+  (let* ((c (moe-cfg 64 4 2 128 128 0 0 0 0))
+         (r (o/moe-route c (list 0.0 1.0 2.0 1.0 3.0 0.0 0.0 0.0) nil 2))
+         (d (o/moe-dispatch-plan c (o/route-idx r) 2))
+         (bad (o/moe-dispatch-plan c (list 0 9 1 -1) 2))
+         (sig (p/moe-config-with-int c 'router-mode 1))
+         (sr (o/moe-route sig (list 0.0 0.0 0.0 0.0) (list 0.0 1.0 0.5 0.0) 1))
+         (w (o/moe-pack-w4-host (w4-raw 0) (list 1.0 2.0 3.0 4.0) 1 2 256)))
+    (sum
+      (list (chk "topk ties lower expert" (equal (o/route-idx r) (list 2 1 0 1)))
+            (chk "softmax weights" (close (at (o/route-w r) 0) 0.7310585975646973))
+            (chk "renorm sums" (close (+ (at (o/route-w r) 0) (at (o/route-w r) 1)) 1.0000000298023224))
+            (chk "counts" (equal (o/dispatch-counts d) (list 1 2 1 0)))
+            (chk "offsets" (equal (o/dispatch-offsets d) (list 0 1 3 4 4)))
+            (chk "slot map token order" (equal (o/dispatch-slot-map d) (list 3 1 0 2)))
+            (chk "padded offsets" (equal (o/dispatch-padded d) (list 0 16 32 48 48)))
+            (eqi "inv padding" (at (o/dispatch-inv d) 1) -1)
+            (eqi "fault flagged" (o/dispatch-fault bad) 1)
+            (chk "fault slots" (equal (o/dispatch-slot-map bad) (list 0 -1 1 -1)))
+            (chk "sigmoid bias ranks" (equal (o/route-idx sr) (list 1 2)))
+            ;; The unbiased sigmoid renormalizes over its sum plus norm-eps.
+            (chk "sigmoid weights unbiased"
+                 (close (at (o/route-w sr) 0) 0.49999499320983887))
+            (chk "w4 every packed byte" (equal (car w) (w4-expected)))
+            (chk "w4 short raw refused"
+                 (null (car (o/moe-pack-w4-host (list 1 2 3) (list 1.0 2.0 3.0 4.0) 1 2 256))))
+            (chk "route short logits"
+                 (fx= (o/route-fault (o/moe-route c (list 1.0) nil 2)) 1))
+            (chk "dispatch negative tokens"
+                 (fx= (o/dispatch-fault (o/moe-dispatch-plan c nil -1)) 1))
+            (chk "w4 scales group major" (equal (cdr w) (list 1.0 3.0 2.0 4.0)))
+            (chk "aux loss zero tokens"
+                 (f64= (o/moe-aux-loss c nil (list 0 0 0 0) 0 0.01) 0.0))))))
+
+
+;; Deterministic raw W4 bytes, varied enough that zeroing any packed byte
+;; changes the expected output below.
+(def- w4-raw ((i i64)) -> (list i64)
+  (if (fx>= i 256) nil (cons (fxmod (fx+ (fx* i 37) 11) 256) (w4-raw (fx+ i 1)))))
+
+;; Every packed byte for that input, calculated independently of the
+;; implementation from the even-nibble and odd-nibble word layout.
+(def- w4-expected () -> (list i64)
+  (list 11 165 48 117 79 233 201 14 131 45 83 167 199 97 236 49 11 165 133 202 79 233 30 83 131 45 168 252 199 97 49 134
+        11 165 218 31 79 233 99 168 131 45 253 65 199 97 134 219 11 165 47 100 79 233 184 253 131 45 66 150 199 97 219 32
+        11 165 116 185 79 233 13 66 131 45 151 235 199 97 32 117 11 165 201 14 79 233 82 151 131 45 236 48 199 97 117 202
+        11 165 30 83 79 233 167 236 131 45 49 133 199 97 202 31 11 165 99 168 79 233 252 49 131 45 134 218 199 97 31 100
+        11 165 184 253 79 233 65 134 131 45 219 47 199 97 100 185 11 165 13 66 79 233 150 219 131 45 32 116 199 97 185 14
+        11 165 82 151 79 233 235 32 131 45 117 201 199 97 14 83 11 165 167 236 79 233 48 117 131 45 202 30 199 97 83 168
+        11 165 252 49 79 233 133 202 131 45 31 99 199 97 168 253 11 165 65 134 79 233 218 31 131 45 100 184 199 97 253 66
+        11 165 150 219 79 233 47 100 131 45 185 13 199 97 66 151 11 165 235 32 79 233 116 185 131 45 14 82 199 97 151 236))
+
+;; Float closeness for routing weights.
+(def- close ((a f64) (b f64)) -> bool
+  (let ((d (- a b))) (f64< (if (f64< d 0.0) (- 0.0 d) d) 1e-9)))
+
+;; A device with room for the tiny engines.
+(def- dev () -> o/Device (o/make-device 80 108 80000000000 80000000000 7 0))
+
+;; Training lifecycle, leases, probes and cleanup after injected failures.
+(def- check-train-engine () -> i64 !io
+  (let* ((cr (e/train-create-preset (o/recording-driver -1) (e/empty-registry)
+                                    (dev) 0 0 1 16 1 0 0 0 0))
+         (h (car cr)) (reg (car (cdr cr))) (d (cdr (cdr cr)))
+         (busy (e/train-window-acquire reg h))
+         (again (e/train-window-acquire (cdr busy) h))
+         (destroy-busy (e/train-registry-destroy d (cdr busy) h))
+         (aborted (e/train-window-abort (cdr busy) h (car busy)))
+         (step (e/train-step-synthetic d (cdr aborted) h 3 0.001 t))
+         (gone (e/train-registry-destroy (cdr (cdr step)) (car (cdr step)) h))
+         (stale (e/train-window-acquire (car (cdr gone)) h)))
+    (sum
+      (list (chk "handle positive" (fx> h 0))
+            (chk "lease token" (> (car busy) 0))
+            (chk "second lease refused" (= (car again) -1))
+            (eqi "destroy while leased" (car destroy-busy) -13)
+            (eqi "abort" (car aborted) 0)
+            (eqi "synthetic step" (car step) 0)
+            (chk "valid tokens" (f64= (e/train-registry-last-metric (car (cdr step)) h 10) 16.0))
+            (eqi "destroy" (car gone) 0)
+            (eqi "no leaked objects" (o/driver-live-count (cdr (cdr gone))) 0)
+            (chk "stale handle" (= (car stale) -11))
+            (check-probe)
+            (check-train-failures-all)))))
+
+;; Regression: a skipped step writes its real record (window, step,
+;; step-skipped, metrics-valid) into the slot, so train-sync reads that
+;; record verbatim instead of keeping a stale max.
+(def- check-r6-skip () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (cr (e/train-create (o/recording-driver -1) "r6sk" c (p/at-compute-plan c) (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (skip-data (e/make-windowdata (list 1 2 3 4 5 6 7 8) (repeat-ints 8 -100) nil nil))
+         (norm-data (e/make-windowdata (list 1 2 3 4 5 6 7 8) (list 2 3 4 5 6 7 8 9) nil nil))
+         (skipped (e/train-step-pretrain d eng skip-data 0.001 t))
+         (before (e/train-last-metrics (car (cdr skipped))))
+         (skip-reads (o/recording-driver-with-reads
+                       (cdr (cdr skipped))
+                       (map-put (map) 'optim-step 0.0)))
+         (synced (e/train-sync skip-reads (car (cdr skipped))))
+         (after (e/train-last-metrics (car (cdr synced))))
+         (cleared (o/recording-driver-with-reads (cdr (cdr synced)) (map)))
+         (normal (e/train-step-pretrain cleared (car (cdr synced)) norm-data 0.001 t))
+         (nbefore (e/metric-int (e/train-last-metrics (car (cdr normal))) 'step-skipped))
+         (norm-reads (o/recording-driver-with-reads
+                       (cdr (cdr normal))
+                       (map-put (map-put (map-put (map) 'step-skipped 0.0)
+                                        'valid-tokens 8.0) 'optim-step 1.0)))
+         (synced2 (e/train-sync norm-reads (car (cdr normal))))
+         (nafter (e/metric-int (e/train-last-metrics (car (cdr synced2))) 'step-skipped)))
+    (sum (list (eqi "skip step" (car skipped) 0)
+               (eqi "skip recorded before sync" (e/metric-int before 'step-skipped) 1)
+               (eqi "skip window before sync" (e/metric-int before 'window-id) 0)
+               (eqi "skip valid before sync" (e/metric-int before 'metrics-valid) 1)
+               (eqi "skip survives sync" (e/metric-int after 'step-skipped) 1)
+               (eqi "skip window after sync" (e/metric-int after 'window-id) 0)
+               (eqi "skip valid after sync" (e/metric-int after 'metrics-valid) 1)
+               (eqi "normal step" (car normal) 0)
+               (eqi "normal not skipped" nbefore 0)
+               (eqi "normal survives sync" nafter 0)
+               (chk "skip checks do not poison"
+                    (not (e/trainengine-poisoned (car (cdr synced2)))))))))
+
+;; Regression: a dump never takes another engine's slab or buffers.
+(def- check-r6-isolate () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (cr1 (e/train-create (o/recording-driver -1) "r6a" c x (dev)))
+         (e1 (car (cdr cr1))) (d1 (cdr (cdr cr1)))
+         (cr2 (e/train-create d1 "r6b" c x (dev)))
+         (e2 (car (cdr cr2))) (d2 (cdr (cdr cr2)))
+         (n (e/train-logical-elements (car (p/train-tensor-tables c x))))
+         (foreign (e/train-dump-weights-f32 d2 e1 "r6b/slab" n))
+         (own (e/train-dump-weights-f32 (cdr (cdr foreign)) (car (cdr foreign)) "r6a/slab" n))
+         (pin (e/train-dump-weights-f32 (cdr (cdr own)) (car (cdr own)) "r6b/pin-out0" n))
+         (data (e/make-windowdata (list 1 2 3 4 5 6 7 8) (list 2 3 4 5 6 7 8 9) nil nil))
+         (step2 (e/train-step-pretrain (cdr (cdr pin)) e2 data 0.001 t))
+         (ok (e/train-dump-weights-f32 (cdr (cdr step2)) (car (cdr pin)) "r6out" n)))
+    (sum (list (eqi "foreign slab dump refused" (car foreign) -1)
+               (eqi "own slab dump refused" (car own) -1)
+               (eqi "foreign pin dump refused" (car pin) -1)
+               (eqi "victim still steps" (car step2) 0)
+               (eqi "ordinary dump still works" (car ok) 0)
+               (chk "isolation does not poison"
+                    (and (not (e/trainengine-poisoned (car (cdr ok))))
+                         (not (e/trainengine-poisoned (car (cdr step2))))))))))
+
+;; Regression: a short dump target is a validation error, never a poison.
+(def- check-r6-short () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (cr (e/train-create (o/recording-driver -1) "r6sh" c x (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (n (e/train-logical-elements (car (p/train-tensor-tables c x))))
+         (short (e/train-dump-weights-f32 d eng "r6short" (fx- n 1)))
+         (tiny (o/driver-submit (cdr (cdr short)) "r6sh" (list (o/op-alloc "tiny" 16 t))))
+         (tinyok (car tiny))
+         (full (e/train-dump-weights-f32 (cdr tiny) (car (cdr short)) "tiny" n))
+         (data (e/make-windowdata (list 1 2 3 4 5 6 7 8) (list 2 3 4 5 6 7 8 9) nil nil))
+         (step (e/train-step-pretrain (cdr (cdr full)) (car (cdr short)) data 0.001 t)))
+    (sum (list (eqi "short count refused" (car short) -5)
+               (eqi "tiny buffer preallocated" tinyok 0)
+               (eqi "short buffer refused" (car full) -1)
+               (eqi "engine still steps" (car step) 0)
+               (chk "short dumps do not poison"
+                    (and (not (e/trainengine-poisoned (car (cdr short))))
+                         (not (e/trainengine-poisoned (car (cdr full))))
+                         (not (e/trainengine-poisoned (car (cdr step))))))))))
+
+;; Regression: the strict mock refuses slab overruns, freed-name use,
+;; and memsets that start at or run past the slab end. The exact end is
+;; the boundary: a copy or fill that lands on it fits, one past it does not.
+;; A raw pointer into a freed allocation is a write after free even when
+;; the operation names a live object, so arena owners cannot reach it either.
+(def- check-r6-strict () -> i64 !io
+  (let* ((d0 (strict-driver))
+         (setup (o/driver-submit d0 "m"
+                  (list (o/module-op "train-core" "")
+                        (o/op-alloc "m/slab" 1048576 nil)
+                        (o/op-alloc "m/foo" 1024 nil))))
+         (d (cdr setup))
+         (freed (o/driver-submit d "m" (list (o/op-simple 'free "m/foo" (map)))))
+         (d2 (cdr freed))
+         (mk (lambda ((off i64)) -> o/Op
+               (o/op-launch "train-core" "k_embed_fwd" (list 2 1 1) (list 256 1 1)
+                            0 'comp
+                            (list (o/arg-slab off) (o/arg-slab 64) (o/arg-slab 128)
+                                  (o/arg-s32 2) (o/arg-s32 64)) (map))))
+         (good (o/driver-submit d2 "m" (list (mk 0))))
+         (d3 (cdr good))
+         (oob (o/driver-submit d3 "m" (list (mk (+ 1048576 4096)))))
+         (atend (o/driver-submit d3 "m" (list (mk 1048576))))
+         (dead (o/driver-submit d3 "m"
+                (list (o/op-memset "m/foo" (o/arg-slab 0) 8 0 'comp))))
+         (fillok (o/driver-submit d3 "m"
+                   (list (o/op-memset "m/slab" (o/arg-slab (- 1048576 8)) 8 0 'comp))))
+         (fillbad (o/driver-submit d3 "m"
+                    (list (o/op-memset "m/slab" (o/arg-slab (- 1048576 7)) 8 0 'comp))))
+         (n0 (strict-driver))
+         (nsetup (o/driver-submit n0 "n"
+                   (list (o/op-alloc "n/arena" 4096 nil)
+                         (o/op-alloc "n/foo" 1024 nil))))
+         (nd (cdr nsetup))
+         (nbase (o/driver-ptr nd "n/foo"))
+         (nfreed (o/driver-submit nd "n" (list (o/op-simple 'free "n/foo" (map)))))
+         (nd2 (cdr nfreed))
+         (nraw (o/driver-submit nd2 "n"
+                 (list (o/op-memset "n/arena" (o/arg-ptr nbase) 8 0 'comp)))))
+    (sum (list (eqi "strict slab setup" (car setup) 0)
+               (eqi "strict free" (car freed) 0)
+               (eqi "strict good launch still passes" (car good) 0)
+               (eqi "slab end plus 4096 refused" (car oob) -2)
+               (eqi "slab base at end refused" (car atend) -2)
+               (eqi "freed name refused" (car dead) -2)
+               (eqi "fill landing on end fits" (car fillok) 0)
+               (eqi "fill past end refused" (car fillbad) -2)
+               (eqi "arena setup" (car nsetup) 0)
+               (eqi "arena free" (car nfreed) 0)
+               (eqi "raw pointer into freed refused" (car nraw) -2)))))
+
+;; Forward-only probe, then the two legal continuations.
+(def- check-probe () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (cr (e/train-create (o/recording-driver -1) "probe" c (p/at-compute-plan c) (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (data (e/make-windowdata (list 1 2 3 4 5 6 7 8) (list 2 3 -100 5 6 7 8 9) nil nil))
+         (probe (e/train-step-fwd-bwd-only d eng data))
+         (blocked (e/train-step-pretrain (cdr (cdr probe)) (car (cdr probe)) data 0.001 t))
+         (applied (e/train-apply-optim-only (cdr (cdr probe)) (car (cdr probe)) 0.001))
+         (again (e/train-discard-grads (cdr (cdr applied)) (car (cdr applied))))
+         (bad-lr (e/train-validate-lr eng 20.0))
+         (oob (e/train-validate-window eng
+                (e/make-windowdata (list 99999 2 3 4 5 6 7 8) (list 1 1 1 1 1 1 1 1) nil nil))))
+    (sum (list (eqi "probe" (car probe) 0)
+               (eqi "probe valid" (e/metric-int (e/train-last-metrics (car (cdr probe))) 'valid-tokens) 7)
+               (eqi "step blocked by probe" (car blocked) -1)
+               (eqi "apply optim" (car applied) 0)
+               (eqi "discard without probe" (car again) -1)
+               (eqi "lr decay bound" bad-lr -1)
+               (eqi "token bounds" (car oob) -5)))))
+
+;; A caller context matching the test device.
+(def- cc () -> me/CallCtx (me/make-callctx 0 7 3 7 nil))
+
+;; Address span shorthand.
+(def- sp ((ptr int) (bytes int)) -> me/AddrSpan (me/make-addrspan ptr bytes))
+
+;; MoE lifecycle, span policy, fault query and cleanup.
+(def- check-moe-engine () -> i64 !io
+  (let* ((c (moe-cfg 64 4 2 128 128 0 0 0 0))
+         (cr (me/moe-create (o/recording-driver -1) "moe" c (sp 0 0) (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (w (list (sp 65536 (me/moe-weight-bytes 4 256 128 0)) (sp 0 0)
+                  (sp 131072 (me/moe-weight-bytes 4 128 128 0)) (sp 0 0)
+                  (sp 0 0) (sp 0 0) (sp 0 0) (sp 0 0) (sp 0 0)))
+         (early (me/moe-forward d eng (sp 262144 16384) (sp 327680 1024) 0
+                               (sp 393216 16384) 64 (cc)))
+         (bound (me/moe-set-weights d eng w (cc)))
+         (fwd (me/moe-forward (cdr (cdr bound)) (car (cdr bound))
+                             (sp 262144 16384) (sp 327680 1024) 0
+                             (sp 393216 16384) 64 (cc)))
+         (alias (me/moe-forward (cdr (cdr fwd)) (car (cdr fwd))
+                               (sp 262144 16384) (sp 327680 1024) 0
+                               (sp 262144 16384) 64 (cc)))
+         (mis (me/moe-forward (cdr (cdr fwd)) (car (cdr fwd))
+                             (sp 262152 16384) (sp 327680 1024) 0
+                             (sp 393216 16384) 64 (cc)))
+         (wrong (me/moe-forward (cdr (cdr fwd)) (car (cdr fwd))
+                               (sp 262144 16384) (sp 327680 1024) 0
+                               (sp 393216 16384) 64 (me/make-callctx 0 9 3 9 nil)))
+         (cap (me/moe-query-fault (cdr (cdr fwd)) (car (cdr fwd))
+                                 (me/make-callctx 0 7 3 7 t)))
+         (zero (me/moe-forward (cdr (cdr fwd)) (car (cdr fwd))
+                              (sp 0 0) (sp 0 0) 0 (sp 0 0) 0 (cc)))
+         (gone (me/moe-destroy (cdr (cdr fwd)) (car (cdr fwd)))))
+    (sum
+      (list (eqi "moe create" (car cr) 0)
+            (eqi "forward before weights" (car early) 6)
+            (eqi "bind weights" (car bound) 0)
+            (eqi "forward" (car fwd) 0)
+            (eqi "output alias" (car alias) 1)
+            (eqi "misaligned" (car mis) 5)
+            (eqi "wrong context" (car wrong) 7)
+            (eqi "fault while capturing" (car cap) 1)
+            (eqi "zero tokens" (car zero) 0)
+            (eqi "moe no leaks" (o/driver-live-count (cdr (cdr gone))) 0)
+            (check-moe-failures-all)
+            (check-gate)))))
+
+;; Standalone gate dispatch and its output overlap checks.
+(def- check-gate () -> i64 !io
+  (let* ((c (moe-cfg 64 4 2 128 0 0 0 0 1))
+         (cr (me/moe-create (o/recording-driver -1) "gate" c (sp 0 0) (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (outs (list (sp 524288 512) (sp 589824 512) (sp 655360 256)
+                     (sp 720896 256) (sp 786432 512) (sp 851968 512)
+                     (sp 917504 32768) (sp 983040 4)))
+         (ok (me/moe-gate-dispatch d eng (sp 262144 16384) (sp 327680 1024) 0 64 0.01 outs (cc)))
+         (bad (me/moe-gate-dispatch d eng (sp 262144 16384) (sp 327680 1024) 0 64 10000.0 outs (cc))))
+    (sum (list (eqi "gate dispatch" (car ok) 0)
+               (eqi "gate alpha" (car bad) 1)))))
+
+;; Parameter types of one kernel in real emitted PTX, in order. The parser
+;; reads the entry declaration rather than trusting a hand-written table,
+;; and it stops at the closing parenthesis, because the two emitter
+;; families format what follows differently.
+(def ptx-kernel-params ((ptx str) (name str)) -> (list str)
+  (let ((at0 (string-find ptx (cat ".entry " name "(") 0)))
+    (if (fx< at0 0)
+      nil
+      (let* ((open (fx+ at0 (len (cat ".entry " name "("))))
+             (close (string-find ptx ")" open)))
+        (if (fx< close 0) nil (params-in (sub ptx open close) 0))))))
+
+;; The .param types inside an entry declaration.
+(def- params-in ((s str) (from i64)) -> (list str)
+  (let ((at0 (string-find s ".param ." from)))
+    (if (fx< at0 0)
+      nil
+      (let* ((raw (fx+ at0 8))
+             (start (if (and (fx>= (len s) (fx+ raw 6))
+                             (equal (sub s raw (fx+ raw 6)) "align "))
+                      (fx+ (string-find s "." (fx+ raw 6)) 1)
+                      raw))
+             (sp0 (string-find s " " start))
+             (nl (string-find s "\n" start))
+             (end (cond ((fx< sp0 0) nl) ((fx< nl 0) sp0) ((fx< sp0 nl) sp0) (t nl))))
+        (cons (sub s start end) (params-in s end))))))
+
+
+;; Live training PTX, straight from the emitters this test may import.
+(def- train-mods () -> (list (pair str str))
+  (list (cons "train-core" (tptx/train-core-ptx-str))
+        (cons "train-fa2" (cat (tptx/train-fa2-ptx-str)
+                               (fa2o/train-fa2-sm80-opt-ptx-str)))
+        (cons "train-fp8" (tptx/train-fp8-ptx-str))
+        (cons "train-fa3" (tptx/train-fa3-sm90-ptx-str))))
+
+;; Looks a name up in an association list.
+(def- assoc ((xs (list (pair str str))) (k str)) -> str
+  (cond ((null xs) "") ((equal (car (car xs)) k) (cdr (car xs)))
+        (t (assoc (cdr xs) k))))
+
+;; Looks a signature up by module and kernel.
+(def- sig-assoc ((xs (list (pair str (list str)))) (k str)) -> (list str)
+  (cond ((null xs) nil) ((equal (car (car xs)) k) (cdr (car xs)))
+        (t (sig-assoc (cdr xs) k))))
+
+;; Entry signature for a launch. Training signatures come from live PTX.
+;; The prescribed roots cannot import the MoE emitters, so that family uses
+;; the registry below, which was derived entry by entry from the live
+;; emitted PTX at this base and is rechecked against it in the audit.
+(def- signature-of ((mods (list (pair str str))) (m str) (n str)) -> (list str)
+  (let ((ptx (assoc mods m)))
+    (if (fx> (len ptx) 0)
+      (ptx-kernel-params ptx n)
+      (sig-assoc (moe-registry) (cat m "/" n)))))
+
+;; PTX types of launch arguments, in entry order.
+(def- arg-types ((xs (list o/Arg))) -> (list str)
+  (if (null xs) nil (cons (str (o/arg-ty (car xs))) (arg-types (cdr xs)))))
+
+;; A launch is exact only when its entry exists and every parameter type
+;; matches. Attribute operations must name a real kernel too.
+(def- op-exact ((mods (list (pair str str))) (x o/Op)) -> bool
+  (cond ((eq (o/op-kind x) 'launch)
+         (let ((want (signature-of mods (o/op-module x) (o/op-name x))))
+           (and (not (null want)) (equal want (arg-types (o/op-args x))))))
+        ((eq (o/op-kind x) 'set-attr)
+         (not (null (signature-of mods (o/op-module x) (o/op-name x)))))
+        (t t)))
+
+;; True when every operation is exact.
+(def- ops-exact ((mods (list (pair str str))) (xs (list o/Op))) -> bool
+  (cond ((null xs) t) ((op-exact mods (car xs)) (ops-exact mods (cdr xs))) (t nil)))
+
+;; The strict mock. The recording driver refuses unknown kinds, handle
+;; zero, missing objects and bad dimensions, and this layer adds the entry
+;; signatures it cannot know on its own.
+(struct Strict (inner o/RecordingDriver) (mods (list (pair str str))))
+
+;; A fresh strict mock.
+(def- strict-driver () -> Strict (make-strict (o/recording-driver -1) (train-mods)))
+
+;; The strict mock is pure.
+(impl (o/GpuDriver Strict)
+  ;; Refuses a batch before recording anything when a launch is inexact.
+  (def driver-submit ((d Strict) (owner str) (xs (list o/Op))) -> (pair i64 Strict)
+    (if (ops-exact (strict-mods d) xs)
+      (let ((r (o/driver-submit (strict-inner d) owner xs)))
+        (cons (car r) (make-strict (cdr r) (strict-mods d))))
+      (cons -2 d)))
+  ;; Module pinning lives in the recording driver.
+  (def driver-has-module ((d Strict) (n str)) -> bool
+    (o/driver-has-module (strict-inner d) n))
+  ;; Live objects live there too.
+  (def driver-live-count ((d Strict)) -> i64 (o/driver-live-count (strict-inner d)))
+  ;; Readback values pass through.
+  (def driver-read ((d Strict) (n str)) -> (map sym f64) (o/driver-read (strict-inner d) n))
+  ;; Addresses and handles pass through at full width.
+  (def driver-ptr ((d Strict) (n str)) -> int (o/driver-ptr (strict-inner d) n))
+  ;; Generation passes through as well.
+  (def driver-gen ((d Strict) (n str)) -> i64 (o/driver-gen (strict-inner d) n))
+  ;; Size passes through as well.
+  (def driver-size ((d Strict) (n str)) -> i64 (o/driver-size (strict-inner d) n)))
+
+;; A driver behind the FFI capability, as a hardware driver would be. Each
+;; call round-trips native memory, so the engine really does compile and
+;; run with !ffi bound through the trait rather than merely mentioning it.
+(struct FfiDriver (inner Strict) (calls i64))
+
+;; Touches native memory and returns the value it read back.
+(def- ffi-touch ((n i64)) -> i64 !ffi
+  (let* ((b (ffi-alloc-buf 16)) (_w (ffi-write-i64 b 0 n))
+         (v (ffi-read-i64 b 0)) (_f (ffi-free-buf b 16)))
+    v))
+
+;; The native driver binds the FFI capability.
+(impl (o/GpuDriver FfiDriver !ffi)
+  ;; Submits through the strict mock after a native round trip.
+  (def driver-submit ((d FfiDriver) (owner str) (xs (list o/Op)))
+    -> (pair i64 FfiDriver) !ffi
+    (let* ((n (ffi-touch (len xs))) (r (o/driver-submit (ffidriver-inner d) owner xs)))
+      (cons (car r) (make-ffidriver (cdr r) (fx+ (ffidriver-calls d) n)))))
+  ;; Module lookup behind the same capability.
+  (def driver-has-module ((d FfiDriver) (n str)) -> bool !ffi
+    (ffi-touch 1)
+    (o/driver-has-module (ffidriver-inner d) n))
+  ;; Live count behind the same capability.
+  (def driver-live-count ((d FfiDriver)) -> i64 !ffi
+    (ffi-touch 1)
+    (o/driver-live-count (ffidriver-inner d)))
+  ;; Readback behind the same capability.
+  (def driver-read ((d FfiDriver) (n str)) -> (map sym f64) !ffi
+    (ffi-touch 1)
+    (o/driver-read (ffidriver-inner d) n))
+  ;; Full-width address behind the same capability.
+  (def driver-ptr ((d FfiDriver) (n str)) -> int !ffi
+    (ffi-touch 1)
+    (o/driver-ptr (ffidriver-inner d) n))
+  ;; Generation behind the same capability.
+  (def driver-gen ((d FfiDriver) (n str)) -> i64 !ffi
+    (ffi-touch 1)
+    (o/driver-gen (ffidriver-inner d) n))
+  ;; Size behind the same capability.
+  (def driver-size ((d FfiDriver) (n str)) -> i64 !ffi
+    (ffi-touch 1)
+    (o/driver-size (ffidriver-inner d) n)))
+
+;; MoE entry signatures derived from live emitted PTX at this base. Every
+;; kernel the generators can name appears exactly once.
+(def- moe-registry () -> (list (pair str (list str)))
+  (list
+        (cons "moe-core/amoe_aux_loss_finalize_kernel" (list "u64" "u64" "u64" "s32" "s32" "s32" "s32" "f32"))
+        (cons "moe-core/amoe_aux_loss_part_kernel" (list "u64" "u64" "u64" "s32" "s32" "s32" "s32" "f32"))
+        (cons "moe-core/amoe_combine_bf16_kernel" (list "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_dispatch_c1_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_dispatch_s1_hist_kernel" (list "u64" "u64" "u64" "s32" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_dispatch_s2a_scan_kernel" (list "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_dispatch_s2b_merge_kernel" (list "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_dispatch_s2c_offsets_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_dispatch_s2d_tilemap_kernel" (list "u64" "u64" "u64" "u64" "u64" "s32"))
+        (cons "moe-core/amoe_dispatch_s3_rank_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_pack_w4_kernel" (list "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_permute_m40_kernel" (list "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_permute_prefill_kernel" (list "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_quant_dense_bf16_to_fp8_kernel" (list "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_quant_fp8_per_token_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_router_topk_kernel" (list "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32" "s32" "s32" "f32" "f32"))
+        (cons "moe-sm80-bf16/amoe_shared_bf16_dn_kernel" (list "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_shared_bf16_gu_kernel" (list "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_shared_down_tc_bm16_kernel" (list "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_shared_down_tc_bm64_kernel" (list "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_shared_gate_up_tc_bm16_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_shared_gate_up_tc_bm64_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_sm80_bf16_down_prefill64_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_sm80_bf16_down_tm16_p0_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_sm80_bf16_down_tm16_p1_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_sm80_bf16_gate_up_prefill64_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_sm80_bf16_gate_up_tm16_g0_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_sm80_bf16_gate_up_tm16_g1_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_sm80_gemv_b1_down_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-bf16/amoe_sm80_gemv_b1_gate_up_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_down_tm16_p0_dt1_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_down_tm16_p0_dt2_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_down_tm16_p0_dt3_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_down_tm16_p1_dt1_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_down_tm16_p1_dt2_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_down_tm16_p1_dt3_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_down_tm64_p0_dt1_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_down_tm64_p0_dt2_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_down_tm64_p0_dt3_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm16_g0_dt1_b0_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm16_g0_dt1_b1_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm16_g0_dt2_b0_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm16_g0_dt3_b0_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm16_g1_dt1_b0_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm16_g1_dt1_b1_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm16_g1_dt2_b0_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm16_g1_dt3_b0_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm64_g0_dt1_b0_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm64_g0_dt1_b1_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm64_g0_dt2_b0_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm80-quant/amoe_sm80_quant_gate_up_tm64_g0_dt3_b0_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-sm90/amoe_sm90_bf16_down_prefill64_1wg_kernel" (list "b8" "b8" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm90/amoe_sm90_bf16_down_prefill64_2wg_kernel" (list "b8" "b8" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm90/amoe_sm90_bf16_gate_up_prefill64_kernel" (list "b8" "b8" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm90/amoe_sm90_fp8_down_prefill64_1wg_b128_kernel" (list "b8" "b8" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm90/amoe_sm90_fp8_down_prefill64_1wg_pc_kernel" (list "b8" "b8" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm90/amoe_sm90_fp8_down_prefill64_2wg_b128_kernel" (list "b8" "b8" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm90/amoe_sm90_fp8_down_prefill64_2wg_pc_kernel" (list "b8" "b8" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm90/amoe_sm90_fp8_gate_up_prefill64_b128_kernel" (list "b8" "b8" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-sm90/amoe_sm90_fp8_gate_up_prefill64_pc_kernel" (list "b8" "b8" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_splitk_reduce_down_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32"))
+        (cons "moe-core/amoe_splitk_reduce_swiglu_kernel" (list "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32" "s32" "s32" "s32" "s32"))
+        ))
+
+;; Counts launches whose entry or parameter types do not match, naming each.
+(def- ptx-bad ((mods (list (pair str str))) (tag str) (xs (list o/Op))) -> i64 !io
+  (ptx-bad-go mods tag xs 0))
+
+;; Signature failures, accumulated.
+(def- ptx-bad-go ((mods (list (pair str str))) (tag str) (xs (list o/Op))
+                  (acc i64)) -> i64 !io
+  (if (null xs)
+    acc
+    (ptx-bad-go mods tag (cdr xs)
+                (fx+ acc (chk (cat tag " " (o/op-module (car xs)) " "
+                                   (o/op-name (car xs))
+                                   " want=" (str (signature-of mods
+                                                               (o/op-module (car xs))
+                                                               (o/op-name (car xs))))
+                                   " got=" (str (arg-types (o/op-args (car xs)))))
+                              (op-exact mods (car xs)))))))
+
+;; One matrix row, exactly. Signatures alone only prove the operations that
+;; exist, and same-typed pointers lose their roles in them. The count and
+;; the digest close both holes: deleting an optimizer pipeline changes the
+;; count, while swapping pointers, passing an offset as a scalar, or
+;; flipping a transpose changes the digest at the same count.
+(def- matrix-exact ((mods (list (pair str str))) (tag str) (xs (list o/Op))
+                    (n i64) (digest i64)) -> i64 !io
+  (sum (list (ptx-bad mods tag xs)
+             (eqi (cat tag " exact operation count") (len xs) n)
+             (eqi (cat tag " exact sequence digest") (ops-digest xs) digest)
+             (chk (cat tag " captures closed") (captures-closed xs)))))
+
+;; A training preset for the signature matrix.
+(def- tc ((pid i64) (mode i64) (b i64) (t i64) (r i64) (ck i64) (det i64)
+           (fp8 i64)) -> p/TrainConfig
+  (cdr (p/train-preset-config pid mode b t 1 r ck 0 det fp8)))
+
+;; Every generated training operation for one configuration.
+(def- train-matrix-one ((mods (list (pair str str))) (tag str) (c p/TrainConfig)
+                         (fa3 i64) (n i64) (digest i64)) -> i64 !io
+  (let ((x (p/at-compute-plan c)))
+    (if (not (fx= (p/trainplan-status x) 0))
+      (chk (cat tag " plan") nil)
+      (matrix-exact mods tag
+               (append (tr/train-microbatch-ops c x 0 1 fa3)
+                 (append (tr/train-optimizer-ops c x "m" 0)
+                   (append (tr/train-init-weights-ops c x 42)
+                     (append (tr/train-reset-state-ops c x)
+                             (tr/train-warmup-seed-ops c x)))))
+                    n digest))))
+
+;; Every generated MoE operation for one configuration.
+(def- moe-matrix-one ((mods (list (pair str str))) (tag str) (c p/MoeConfig)
+                       (b i64) (sm90 bool) (routed i64) (n i64) (digest i64))
+    -> i64 !io
+  (let* ((x (p/moe-plan-workspace c))
+         (call (mm/make-moecall "m" c x 1152921504606846976
+                                (list 65536 131072 196608 262144 327680 393216
+                                      458752 524288 589824)
+                                108 sm90 sm90))
+         (tm (p/moe-select-tm b (p/moe-int c 'top-k) (p/moe-int c 'num-experts)))
+         (outs (list 1048576 1114112 1179648 1245184 1310720 1376256 1441792 1507328)))
+    (if (not (fx= (p/moeplan-status x) 0))
+      (chk (cat tag " plan") nil)
+      (matrix-exact mods tag
+               (append (mm/moe-attr-ops nil)
+                 (append (mm/moe-attr-ops t)
+                   (append (mm/moe-router-ops call 2621440 2686976 2752512 b 0)
+                     (append (mm/moe-dispatch-ops call 2686976 b tm 0 0 0 0)
+                       (append (if (fx> (p/moe-int c 'shared-inter-dim) 0)
+                                 (mm/moe-shared-ops call 2818048 b) nil)
+                         (append (cdr (mm/moe-routed-ops call 2818048 b tm routed))
+                           (append (mm/moe-combine-ops call 2752512 0 2883584 b)
+                             (append (mm/moe-gate-ops call 2818048 2621440 0 b 0.01 outs)
+                                     (mm/moe-pack-ops 65536 131072 196608 262144
+                                                      8 4096 4096)))))))))
+                    n digest))))
+
+;; Both engine families across their dtype, shape and mode families.
+(def- check-ptx-matrix () -> i64 !io
+  (let* ((mods (train-mods))
+         (qkn (p/train-config-with-int (tc 0 0 2 64 0 0 1 0) 'has-qk-norm 1))
+         (qknf (p/train-config-with-int (tc 0 0 2 64 0 1 0 0) 'has-qk-norm 1)))
+    (sum
+      (list (train-matrix-one mods "pre64" (tc 0 0 2 64 0 0 0 0) 0 94 539476924261525)
+            (train-matrix-one mods "pre128ck" (tc 2 0 1 128 0 1 1 0) 0 1122 485181989916380)
+            (train-matrix-one mods "qkn" qkn 0 104 469966015687353)
+            (train-matrix-one mods "qknck" qknf 0 120 836470750833800)
+            (train-matrix-one mods "lora" (tc 0 1 2 64 16 1 0 0) 0 190 985836155025121)
+            (train-matrix-one mods "grpo" (tc 0 2 8 64 16 1 0 0) 0 213 346996245107111)
+            (train-matrix-one mods "fp8pre" (tc 1 0 1 128 0 1 0 1) 3 1406 44980367934268)
+            (train-matrix-one mods "fp8pre0" (tc 1 0 1 128 0 0 0 1) 0 1294 348080748260916)
+            (train-matrix-one mods "fp8lora" (tc 3 1 1 128 16 1 0 1) 3 3837 631952865036767)
+            (train-matrix-one mods "fa3" (tc 2 0 1 128 0 0 0 0) 3 898 277835041615004)
+            (moe-matrix-one mods "bf16pf" (moe-cfg 4096 128 8 4096 1536 0 0 0 0) 4096 nil 0 38 724181301881523)
+            (moe-matrix-one mods "bf1690" (moe-cfg 4096 128 8 4096 1536 2048 0 0 0) 4096 t 0 40 806703147627902)
+            (moe-matrix-one mods "bf1690s" (moe-cfg 4096 128 8 7168 2048 0 0 0 0) 4096 t 0 38 317615918040118)
+            (moe-matrix-one mods "dec" (moe-cfg 32 128 8 4096 1536 2048 0 0 0) 32 nil 0 32 162768527092862)
+            (moe-matrix-one mods "b1" (moe-cfg 32 128 8 4096 1536 2048 0 0 0) 1 nil 0 32 883601188230254)
+            (moe-matrix-one mods "b1r" (moe-cfg 32 128 8 4096 1536 0 0 0 0) 1 nil 1 30 652864532921920)
+            (moe-matrix-one mods "tm16" (moe-cfg 4096 512 2 4096 1536 0 0 0 0) 64 nil 0 30 144124582026923)
+            (moe-matrix-one mods "fp8pc" (moe-cfg 4096 256 8 7168 2048 2048 1 0 0) 4096 nil 0 43 773710849220248)
+            (moe-matrix-one mods "fp8b128" (moe-cfg 4096 256 8 7168 2048 2048 1 1 0) 4096 nil 0 41 673397277302955)
+            (moe-matrix-one mods "fp890" (moe-cfg 4096 256 8 7168 2048 2048 1 1 0) 4096 t 0 41 796645386936903)
+            (moe-matrix-one mods "fp890pc" (moe-cfg 4096 256 8 4096 2048 0 1 0 0) 4096 t 0 39 606235631622635)
+            (moe-matrix-one mods "fp8dec" (moe-cfg 32 256 8 7168 2048 2048 1 1 0) 16 nil 0 34 468736189187751)
+            (moe-matrix-one mods "w8a16" (moe-cfg 4096 128 8 4096 1536 2048 2 0 0) 4096 nil 0 40 66252968451155)
+            (moe-matrix-one mods "w8dec" (moe-cfg 32 128 8 4096 1536 2048 2 0 0) 1 nil 0 32 772647419306342)
+            (moe-matrix-one mods "w4" (moe-cfg 4096 128 8 4096 1536 2048 3 0 0) 4096 nil 0 40 213538956403161)
+            (moe-matrix-one mods "w4dec" (moe-cfg 32 128 8 4096 14336 0 3 0 0) 32 nil 0 30 846235683774751)
+            (moe-matrix-one mods "chunk" (moe-cfg 16384 512 16 4096 1536 0 0 0 0) 16384 nil 0 40 983086617713163)))))
+
+;; First operation with a kind and name, or an inert operation.
+(def- find-op ((xs (list o/Op)) (k sym) (n str)) -> o/Op
+  (cond ((null xs) (o/op-simple 'sync "missing" (map)))
+        ((and (eq (o/op-kind (car xs)) k) (equal (o/op-name (car xs)) n)) (car xs))
+        (t (find-op (cdr xs) k n))))
+
+;; First operation with a kind.
+(def- find-kind ((xs (list o/Op)) (k sym)) -> o/Op
+  (cond ((null xs) (o/op-simple 'sync "missing" (map)))
+        ((eq (o/op-kind (car xs)) k) (car xs))
+        (t (find-kind (cdr xs) k))))
+
+;; Argument values in order.
+(def- arg-vals ((xs (list o/Arg))) -> (list int)
+  (if (null xs) nil (cons (o/arg-value (car xs)) (arg-vals (cdr xs)))))
+
+;; Argument bases in order.
+(def- arg-bases ((xs (list o/Arg))) -> (list sym)
+  (if (null xs) nil (cons (o/arg-base (car xs)) (arg-bases (cdr xs)))))
+
+;; Distinct high caller addresses for a BF16 MoE engine with a shared expert.
+(def- high-weights ((b int)) -> (list me/AddrSpan)
+  (list (sp b (me/moe-weight-bytes 128 3072 4096 0)) (sp 0 0)
+        (sp (+ b 68719476736) (me/moe-weight-bytes 128 4096 1536 0)) (sp 0 0)
+        (sp (+ b 137438953472) (me/moe-weight-bytes 1 4096 4096 0)) (sp 0 0)
+        (sp (+ b 206158430208) (me/moe-weight-bytes 1 4096 2048 0)) (sp 0 0)
+        (sp 0 0)))
+
+;; A Hopper device.
+(def- dev90 () -> o/Device (o/make-device 90 108 160000000000 160000000000 7 3))
+
+;; Strict refusals, then both engines through the strict mock and through
+;; a driver that binds the FFI capability.
+(def- check-strict-and-ffi () -> i64 (!io !ffi)
+  (let* ((d0 (strict-driver))
+         (pin (o/driver-submit d0 "x" (list (o/module-op "train-core" ""))))
+         (d (cdr pin))
+         (good (o/op-launch "train-core" "k_embed_fwd" (list 2 1 1) (list 256 1 1)
+                            0 'comp
+                            (list (o/arg-slab 0) (o/arg-slab 64) (o/arg-slab 128)
+                                  (o/arg-s32 2) (o/arg-s32 64)) (map)))
+         (short (o/op-launch "train-core" "k_embed_fwd" (list 2 1 1) (list 256 1 1)
+                             0 'comp
+                             (list (o/arg-slab 0) (o/arg-slab 64) (o/arg-slab 128)
+                                   (o/arg-s32 2)) (map)))
+         (badty (o/op-launch "train-core" "k_embed_fwd" (list 2 1 1) (list 256 1 1)
+                             0 'comp
+                             (list (o/arg-slab 0) (o/arg-slab 64) (o/arg-slab 128)
+                                   (o/arg-u64 2) (o/arg-s32 64)) (map)))
+         (zero (o/op-launch "train-core" "k_embed_fwd" (list 2 1 1) (list 256 1 1)
+                            0 'comp
+                            (list (o/make-arg 'u64 'ptr 0) (o/arg-slab 64)
+                                  (o/arg-slab 128) (o/arg-s32 2) (o/arg-s32 64))
+                            (map)))
+         (c (cdr (p/train-preset-config 0 0 1 16 1 0 0 1 0 0)))
+         (cr (e/train-create (make-ffidriver (strict-driver) 0) "ffi-train" c
+                             (p/at-compute-plan c) (dev)))
+         (eng (car (cdr cr))) (fd (cdr (cdr cr)))
+         (data (e/train-synthetic-data 5 16 (p/train-int c 'vocab-size) nil))
+         (st (e/train-step-pretrain fd eng data 0.001 t))
+         (gone (e/train-destroy (cdr (cdr st)) (car (cdr st))))
+         (b 2305843009213693952)
+         (mc (moe-cfg 4096 128 8 4096 1536 2048 0 0 0))
+         (mr (me/moe-create (make-ffidriver (strict-driver) 0) "ffi-moe" mc
+                           (sp 0 0) (dev90)))
+         (me (car (cdr mr))) (md (cdr (cdr mr)))
+         (bd (me/moe-set-weights md me (high-weights b) (cc)))
+         (fw (me/moe-forward (cdr (cdr bd)) (car (cdr bd))
+                            (sp (+ b 274877906944) 33554432)
+                            (sp (+ b 343597383680) 2097152) 0
+                            (sp (+ b 412316860416) 33554432) 4096 (cc)))
+         (mgone (me/moe-destroy (cdr (cdr fw)) (car (cdr fw)))))
+    (sum
+      (list (eqi "strict good launch" (car (o/driver-submit d "x" (list good))) 0)
+            (eqi "strict wrong arg count" (car (o/driver-submit d "x" (list short))) -2)
+            (eqi "strict wrong arg type" (car (o/driver-submit d "x" (list badty))) -2)
+            (eqi "strict handle zero" (car (o/driver-submit d "x" (list zero))) -2)
+            (eqi "strict unknown op"
+                 (car (o/driver-submit d "x" (list (o/op-simple 'teleport "x/y" (map))))) -2)
+            (eqi "strict missing event"
+                 (car (o/driver-submit d "x"
+                        (list (o/make-op 'event-rec "x/nope" "" nil nil 0 'comp
+                                         nil (map) "" nil 0)))) -2)
+            (eqi "strict two dimensional block"
+                 (car (o/driver-submit d "x"
+                        (list (o/op-launch "train-core" "k_embed_fwd" (list 2 1 1)
+                                           (list 256 1) 0 'comp (o/op-args good)
+                                           (map))))) -2)
+            (eqi "strict truncated payload"
+                 (car (o/driver-submit d "x"
+                        (list (o/op-copy-h2d "in" (o/arg-slab 0) 64 (list 1 2)
+                                             'comp (map))))) -2)
+            (eqi "ffi train create" (car cr) 0)
+            (chk "ffi train slab above 2^60" (>= (e/trainengine-slab eng) 1152921504606846976))
+            (eqi "ffi train step" (car st) 0)
+            (eqi "ffi train no leaks" (o/driver-live-count (cdr (cdr gone))) 0)
+            (chk "ffi calls happened" (fx> (ffidriver-calls (cdr (cdr gone))) 100))
+            (eqi "ffi moe create" (car mr) 0)
+            (chk "ffi moe arena above 2^60" (>= (me/moeengine-arena me) 1152921504606846976))
+            (chk "ffi moe hopper armed" (me/moeengine-sm90 me))
+            (eqi "ffi moe bind high weights" (car bd) 0)
+            (eqi "ffi moe forward" (car fw) 0)
+            (eqi "ffi moe hopper flags" (me/moeengine-flags (car (cdr fw))) 7)
+            (eqi "ffi moe no leaks" (o/driver-live-count (cdr (cdr mgone))) 0)))))
+
+;; Exact values and order for representative launches, a GEMM, tensor maps
+;; and host payloads. Distinct pointers mean a swapped pair cannot pass.
+(def- check-exact-ops () -> i64 !io
+  (let* ((c (tc 0 0 2 64 0 0 0 0)) (x (p/at-compute-plan c))
+         (micro (tr/train-microbatch-ops c x 0 1 0))
+         (micro2 (tr/train-microbatch-ops c x 1 0 0))
+         (emb (find-op micro 'launch "k_embed_fwd"))
+         (gemm (find-kind micro 'gemm))
+         (in (p/train-plan-field x 'off-in0))
+         (words (tr/train-input-words c x (list 7 8 9) (list 10 -100 12) nil nil
+                                      0.001 8589934599 2 1))
+         (mc (moe-cfg 4096 128 8 4096 1536 2048 0 0 0))
+         (mp (p/moe-plan-workspace mc)) (arena 1152921504606846976) (b 2305843009213693952)
+         (call (mm/make-moecall "m" mc mp arena
+                                (list b 0 (+ b 68719476736) 0 (+ b 137438953472) 0
+                                      (+ b 206158430208) 0 0)
+                                108 t t))
+         (router (car (mm/moe-router-ops call (+ b 111) (+ b 222) (+ b 333) 4096 0)))
+         (tma (car (mm/moe-tma-act-ops call)))
+         (pack (car (mm/moe-pack-ops (+ b 16) (+ b 32) (+ b 48) (+ b 64) 8 4096 4096)))
+         (dc (moe-cfg 32 128 8 4096 1536 0 0 0 0)) (dp (p/moe-plan-workspace dc))
+         (dcall (mm/make-moecall "d" dc dp arena
+                                 (list b 0 (+ b 68719476736) 0 0 0 0 0 0) 108 nil nil))
+         (gemv (find-op (cdr (mm/moe-routed-ops dcall (+ b 444) 1 16 0))
+                        'launch "amoe_sm80_gemv_b1_gate_up_kernel"))
+         (shared (car (mm/moe-shared-ops call (+ b 555) 4096))))
+    (sum
+      (list (chk "embed grid" (equal (o/op-grid emb) (list 128 1 1)))
+            (chk "embed block" (equal (o/op-block emb) (list 256 1 1)))
+            (chk "embed args exact"
+                 (equal (arg-vals (o/op-args emb))
+                        (list (+ in (p/train-sub-field x 'i-input-ids))
+                              (+ (p/train-plan-field x 'off-w-bf16)
+                                 (* (p/train-sub-field x 'emb-off) 2))
+                              (+ (+ (p/train-plan-field x 'off-ckpt)
+                                    (* (fx- (p/train-int c 'num-layers) 1)
+                                       (p/train-sub-field x 'c-layer-bytes)))
+                                 (p/train-sub-field x 'c-x-in))
+                              128 (p/train-int c 'hidden-size))))
+            (chk "embed bases" (equal (arg-bases (o/op-args emb))
+                                      (list 'slab 'slab 'slab 'none 'none)))
+            (eqi "gemm rows" (o/op-int gemm 'm) 128)
+            (chk "gemm strides" (and (fx> (o/op-int gemm 'lda) 0)
+                                     (fx> (o/op-int gemm 'ldb) 0)
+                                     (fx> (o/op-int gemm 'ldc) 0)))
+            (chk "first microbatch dw beta is zero"
+                 (betas-ok (dw-gemms micro) 0))
+            (chk "later microbatch dw beta is one"
+                 (betas-ok (dw-gemms micro2) 1065353216))
+            (chk "gemm distinct matrices"
+                 (let ((v (arg-vals (o/op-args gemm))))
+                   (and (fx= (len v) 3) (not (= (at v 0) (at v 1)))
+                        (not (= (at v 1) (at v 2))))))
+            ;; Host tokens travel in the copy, including the ignore index as
+            ;; its two's complement word and a window id above 2^32.
+            (chk "input payload tokens"
+                 (equal (take-words words 6) (list 7 8 9 10 4294967196 12)))
+            (chk "input payload window id"
+                 (let ((i (fx/ (p/train-sub-field x 'i-scalars) 4)))
+                   (and (= (at words (fx+ i 2)) 7) (= (at words (fx+ i 3)) 2)
+                        (= (at words (fx+ i 4)) 2) (= (at words (fx+ i 6)) 1))))
+            (eqi "input payload bytes" (fx* 4 (len words))
+                 (p/train-sub-field x 'i-total-bytes))
+            (chk "router grid and block"
+                 (and (equal (o/op-grid router) (list 1024 1 1))
+                      (equal (o/op-block router) (list 128 1 1))))
+            (chk "router pointers in order"
+                 (equal (take-words (arg-vals (o/op-args router)) 4)
+                        (list (+ b 111) 0 (+ b 222) (+ b 333))))
+            (chk "router null is explicit"
+                 (eq (at (arg-bases (o/op-args router)) 1) 'null))
+            (chk "router scalars"
+                 (equal (drop-words (arg-vals (o/op-args router)) 4)
+                        (list 4096 128 8 0 0 1 0 0 1065353216
+                              (fxand (f64->f32-bits 1e-5) 4294967295))))
+            (chk "tma descriptor argument"
+                 (and (equal (arg-types (o/op-args tma)) (list "b8" "u64"))
+                      (eq (at (arg-bases (o/op-args tma)) 0) 'tmap-x64)
+                      (= (at (arg-vals (o/op-args tma)) 1)
+                         (+ arena (p/moe-plan-field mp 'off-x-perm)))))
+            (eqi "tma box" (o/op-int tma 'b0) 64)
+            (eqi "tma stride" (o/op-int tma 's0) 8192)
+            (chk "pack pointers in order"
+                 (equal (arg-vals (o/op-args pack))
+                        (list (+ b 16) (+ b 32) (+ b 48) (+ b 64) 8 4096 4096)))
+            (chk "gemv three dimensional grid"
+                 (and (fx= (len (o/op-grid gemv)) 3) (fx= (at (o/op-grid gemv) 1) 8)
+                      (fx> (at (o/op-grid gemv) 2) 0)))
+            (chk "shared exact dims"
+                 (and (equal (o/op-grid shared) (list 32 64 1))
+                      (equal (o/op-block shared) (list 128 1 1))
+                      (= (at (arg-vals (o/op-args shared)) 0) (+ b 555))
+                      (= (at (arg-vals (o/op-args shared)) 1) (+ b 137438953472))))))))
+
+;; Slot-zero synchronizations in submission order. Every record is
+;; followed by its wait, and the engine reads metrics only after the last
+;; wait, so the run must end with a sync rather than a record.
+(def- sf0-seq ((xs (list o/Op))) -> (list sym)
+  (sf0-seq-go xs nil))
+
+;; Slot-zero kinds onto a reversed accumulator.
+(def- sf0-seq-go ((xs (list o/Op)) (acc (list sym))) -> (list sym)
+  (cond ((null xs) (reverse acc))
+        ((and (equal (o/op-name (car xs)) "r0/sf0")
+              (or (eq (o/op-kind (car xs)) 'event-sync)
+                  (eq (o/op-kind (car xs)) 'event-rec)))
+         (sf0-seq-go (cdr xs) (cons (o/op-kind (car xs)) acc)))
+        (t (sf0-seq-go (cdr xs) acc))))
+
+;; Last operation, or an inert one.
+(def- last-op ((xs (list o/Op))) -> o/Op
+  (if (or (null xs) (null (cdr xs)))
+    (car xs)
+    (last-op (cdr xs))))
+
+;; Last n operations.
+(def- last-ops ((xs (list o/Op)) (n i64)) -> (list o/Op)
+  (drop-ops xs (fx- (len xs) n)))
+
+;; M1 order: two asynchronous steps on alternating slots, then a
+;; synchronous step on slot 0 again. Slot 0 waits exactly three
+;; times: one before the first stale read, one at the start of the
+;; synchronous step, and one at its end. The pre-fix code waited
+;; four times because the async step waited once before its stale
+;; read and again at the head of its own replay, and it did the
+;; synchronous step's readback before its submit.
+(def- check-m1-order () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (cr (e/train-create (o/recording-driver -1) "r0" c
+                             (p/at-compute-plan c) (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (data (e/make-windowdata (list 1 2 3 4 5 6 7 8)
+                                  (list 2 3 4 5 6 7 8 9) nil nil))
+         (a1 (e/train-step-pretrain d eng data 0.001 nil))
+         (a2 (e/train-step-pretrain (cdr (cdr a1)) (car (cdr a1)) data 0.001 nil))
+         (s3 (e/train-step-pretrain (cdr (cdr a2)) (car (cdr a2)) data 0.001 t))
+         (log (chron (cdr (cdr s3))))
+         (seq (sf0-seq log))
+         (tail (last-op log)))
+    (sum
+      (list (eqi "async one" (car a1) 0)
+            (eqi "async two" (car a2) 0)
+            (eqi "sync three" (car s3) 0)
+            (eqi "slot zero drains exactly three times"
+                 (count-ev log 'event-sync "r0/sf0") 3)
+            (eqi "slot zero records exactly three times"
+                 (count-ev log 'event-rec "r0/sf0") 3)
+            (chk "slot zero waits follow records"
+                 (equal seq (list 'event-rec 'event-sync 'event-rec 'event-sync
+                                  'event-rec 'event-sync)))
+            (chk "sync step ends with its wait"
+                 (and (eq (o/op-kind tail) 'event-sync)
+                      (equal (o/op-name tail) "r0/sf0")))))))
+
+
+;; How many events of one kind and name appear.
+(def- count-ev ((xs (list o/Op)) (k sym) (n str)) -> i64
+  (cond ((null xs) 0)
+        ((and (eq (o/op-kind (car xs)) k) (equal (o/op-name (car xs)) n))
+         (fx+ 1 (count-ev (cdr xs) k n)))
+        (t (count-ev (cdr xs) k n))))
+
+;; L2 validation: unknown kernels, impossible dimensions, overflowing
+;; slab copies, unregistered readback buffers and bogus tensor maps are
+;; all refused by the driver layer before hardware ever sees them.
+;; L2 validation: unknown kernels, impossible dimensions, overflowing
+;; slab copies, unregistered readback buffers and bogus tensor maps are
+;; all refused by the driver layer before hardware ever sees them.
+(def- check-l2-validations () -> i64 !io
+  (let ((live (list "r/slab" "r/comp" "t0" "pin-out0" "r0/pin-out0"))
+        (mods (list "train-core" "train-fa2"))
+        (tints (fold-map (list (cons 'rank 3) (cons 'g0 1024) (cons 'g1 128)
+                               (cons 'g2 64) (cons 'b0 16) (cons 'b1 16)
+                               (cons 's0 0) (cons 's1 1) (cons 'eb 2))
+                         (map)))
+        (tints2 (fold-map (list (cons 'rank 2) (cons 'g0 1024) (cons 'g1 128)
+                                (cons 'g2 0) (cons 'b0 16) (cons 'b1 16)
+                                (cons 's0 0) (cons 's1 1) (cons 'eb 2))
+                          (map))))
+    (sum
+      (list (chk "launch into unknown kernel refused"
+                 (not (o/op-valid
+                        (o/op-launch "train-core" "k_no_such_kernel"
+                                     (list 1 1 1) (list 256 1 1) 0 'comp nil
+                                     (map)) live mods)))
+            (chk "launch into unknown module refused"
+                 (not (o/op-valid
+                        (o/op-launch "no-such-module" "k_embed_fwd"
+                                     (list 1 1 1) (list 256 1 1) 0 'comp nil
+                                     (map)) live mods)))
+            (chk "launch with oversized z dimension refused"
+                 (not (o/op-valid
+                        (o/op-launch "train-core" "k_embed_fwd"
+                                     (list 1 1 100000) (list 256 1 1) 0 'comp nil
+                                     (map)) live mods)))
+            (chk "readback into unregistered buffer refused"
+                 (not (o/op-valid
+                        (o/op-copy-d2h "ghost/pin-out0"
+                                         (o/arg-slab (fx* 524288 2097152)) 104 'comp
+                                         (map)) live mods)))
+            (chk "slab copy with a negative offset is refused"
+                 (not (o/op-valid
+                        (o/op-memset "neg" (o/arg-slab -100)
+                                     1024 0 'comp) live mods)))
+            (chk "tensor map with a bogus slot refused"
+                 (not (o/op-valid
+                        (o/make-op 'tma-2d "t" "" nil nil 0 'comp
+                                   (list (o/arg-tmap 'bogus-slot) (o/arg-slab (fx* 524288 2097152)))
+                                   tints2
+                                   "" nil 0) live mods)))
+            (chk "tensor map with mismatched rank refused"
+                 (not (o/op-valid
+                        (o/make-op 'tma-3d "t" "" nil nil 0 'comp
+                                   (list (o/arg-tmap 'tmap-x64) (o/arg-slab (fx* 524288 2097152)))
+                                   (map-put tints 'rank 2)
+                                   "" nil 0) live mods)))
+            (chk "known kernel still passes"
+                 (o/op-valid
+                   (o/op-launch "train-core" "k_embed_fwd"
+                                (list 128 1 1) (list 256 1 1) 0 'comp nil
+                                (map)) live mods))))))
+
+;; L3 mode test: a fresh GRPO lease already promises the GRPO staging
+;; buffers, before any window data is written to them. A non-GRPO engine
+;; with leftover data in the slot still does not promise them.
+(def- check-l3-mode () -> i64 !io
+  (let* ((reg0 (e/empty-registry))
+         (cr (e/train-create-preset (o/recording-driver -1) reg0 (dev)
+                                    0 2 4 8 1 16 0 0 0))
+         (h (car cr)) (reg (car (cdr cr)))
+         (aq (e/train-window-acquire reg h)) (tok (car aq))
+         (regp (e/empty-registry))
+         (pr (e/train-create-preset (o/recording-driver -1) regp (dev)
+                                    0 0 1 16 1 0 0 0 0))
+         (ph (car pr)) (preg (car (cdr pr)))
+         (paq (e/train-window-acquire preg ph)) (ptok (car paq)))
+    (sum
+      (list (chk "fresh grpo lease names lp-old"
+                 (equal (e/train-window-buf-name (cdr aq) h tok 2) "lp-old"))
+            (chk "fresh grpo lease names advantages"
+                 (equal (e/train-window-buf-name (cdr aq) h tok 3) "advantages"))
+            (chk "fresh grpo lease sizes buffers"
+                 (and (fx> (e/train-window-buf-cap (cdr aq) h 2) 0)
+                      (fx> (e/train-window-buf-cap (cdr aq) h 3) 0)))
+            (chk "pretrained lease never names grpo buffers"
+                 (and (equal (e/train-window-buf-name (cdr paq) ph ptok 2) "")
+                      (equal (e/train-window-buf-name (cdr paq) ph ptok 3) "")))
+            (chk "pretrained buffer capacities are zero"
+                 (and (fx= (e/train-window-buf-cap (cdr paq) ph 2) 0)
+                      (fx= (e/train-window-buf-cap (cdr paq) ph 3) 0)))))))
+
+;; The first n exact integers.
+(def- take-words ((xs (list int)) (n i64)) -> (list int)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-words (cdr xs) (fx- n 1)))))
+
+;; Exact integers after the first n.
+(def- drop-words ((xs (list int)) (n i64)) -> (list int)
+  (if (or (fx<= n 0) (null xs)) xs (drop-words (cdr xs) (fx- n 1))))
+
+;; Every injected training creation failure. Only a failed drain may leave
+;; objects behind, because those allocations are quarantined on purpose.
+(def- check-train-failures-all () -> i64 !io
+  (let ((clean (e/train-create-preset (o/recording-driver -1) (e/empty-registry)
+                                      (dev) 0 0 1 8 1 0 0 1 0)))
+    (train-failures 0 (o/recordingdriver-count (cdr (cdr clean))))))
+
+;; One injected failure per creation operation.
+(def- train-failures ((i i64) (n i64)) -> i64 !io
+  (if (fx>= i n)
+    0
+    (let* ((cr (e/train-create-preset (o/recording-driver i) (e/empty-registry)
+                                      (dev) 0 0 1 8 1 0 0 1 0))
+           (d (cdr (cdr cr))) (live (o/driver-live-count d))
+           (last (car (o/recordingdriver-log d))))
+      (fx+ (chk (cat "train creation failure " (str i) " live=" (str live)
+                     " kind=" (str (o/op-kind last)))
+                (or (fx= live 0) (eq (o/op-kind last) 'sync)))
+           (train-failures (fx+ i 1) n)))))
+
+;; Every injected MoE creation failure, with the same quarantine rule.
+;; Optional Hopper setup failures fall back to SM80 and succeed instead.
+(def- moe-failures ((i i64) (n i64)) -> i64 !io
+  (if (fx>= i n)
+    0
+    (let* ((cr (me/moe-create (o/recording-driver i) "m"
+                             (moe-cfg 4096 128 8 4096 1536 2048 0 0 0)
+                             (sp 0 0) (dev90)))
+           (d (cdr (cdr cr))) (live (o/driver-live-count d))
+           (last (car (o/recordingdriver-log d))) (eng (car (cdr cr))))
+      (fx+ (if (fx= (car cr) 0)
+               (chk (cat "moe fallback " (str i) " live=" (str live)
+                         " kind=" (str (o/op-kind last)))
+                    (and (not (me/moeengine-sm90 eng))
+                         (not (me/moeengine-poisoned eng)) (fx> live 0)))
+               (chk (cat "moe creation failure " (str i) " live=" (str live)
+                         " kind=" (str (o/op-kind last)))
+                    (or (fx= live 0) (eq (o/op-kind last) 'sync))))
+           (moe-failures (fx+ i 1) n)))))
+(def- check-moe-failures-all () -> i64 !io
+  (let ((clean (me/moe-create (o/recording-driver -1) "m"
+                             (moe-cfg 4096 128 8 4096 1536 2048 0 0 0)
+                             (sp 0 0) (dev90))))
+    (moe-failures 0 (o/recordingdriver-count (cdr (cdr clean))))))
+
+;; R8 dump ownership, leak cleanup, range ends and mutant-killing orders.
+(def- check-r8 () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (n (e/train-logical-elements (car (p/train-tensor-tables c x))))
+         (cr1 (e/train-create (o/recording-driver -1) "r8a" c x (dev)))
+         (e1 (car (cdr cr1))) (d1 (cdr (cdr cr1)))
+         (cr2 (e/train-create d1 "r8b" c x (dev)))
+         (e2 (car (cdr cr2))) (d2 (cdr (cdr cr2)))
+         (a1 (e/train-dump-weights-f32 d2 e1 "r8shared" n))
+         (b1 (e/train-dump-weights-f32 (cdr (cdr a1)) e2 "r8shared" n))
+         (b2 (e/train-dump-weights-f32 (cdr (cdr b1)) e2 "r8b-out" n))
+         (own-data (e/make-windowdata (list 1 2 3 4 5 6 7 8)
+                                      (list 2 3 4 5 6 7 8 9) nil nil))
+         (step-own (e/train-step-pretrain (cdr (cdr b2)) e2 own-data 0.001 t))
+         (a-re (e/train-dump-weights-f32 (cdr (cdr step-own)) e1 "r8re" n))
+         (e1r (car (cdr a-re)))
+         (free-re (o/driver-submit (cdr (cdr a-re))
+                                   "r8a"
+                                   (list (o/op-simple 'host-free "r8re" (map)))))
+         (d-free (cdr free-re))
+         (b-re (e/train-dump-weights-f32 d-free e2 "r8re" n))
+         (a-re2 (e/train-dump-weights-f32 (cdr (cdr b-re)) e1r "r8re" n))
+         (clean (e/train-create (o/recording-driver -1) "r8c" c x (dev)))
+         (cn (o/recordingdriver-count (cdr (cdr clean))))
+         (fail-d (o/recording-driver (fx+ cn 2)))
+         (fcr (e/train-create fail-d "r8f" c x (dev)))
+         (fe (car (cdr fcr))) (fd (cdr (cdr fcr)))
+         (live0 (o/driver-live-count fd))
+         (fdump (e/train-dump-weights-f32 fd fe "r8leak" n))
+         (dd (cdr (cdr fdump)))
+         (live1 (o/driver-live-count dd))
+         (sd (strict-driver))
+         (ssetup (o/driver-submit sd "m"
+                                  (list (o/module-op "train-core" "")
+                                        (o/op-alloc "m/slab" 1048576 nil))))
+         (sd2 (cdr ssetup))
+         (exact (o/driver-submit sd2 "m"
+                                 (list (o/op-memset "m/slab"
+                                                    (o/arg-slab (- 1048576 8))
+                                                    8 0 'comp))))
+         (past (o/driver-submit sd2 "m"
+                                (list (o/op-memset "m/slab"
+                                                   (o/arg-slab (- 1048576 7))
+                                                   8 0 'comp))))
+         (huge (o/driver-submit sd2 "m"
+                                (list (o/op-memset "m/slab"
+                                                   (o/arg-slab (- 1048576 8))
+                                                   1152921504606846975 0 'comp))))
+         (hsetup (o/driver-submit sd2 "m" (list (o/op-alloc "r8host" 128 t))))
+         (hd (cdr hsetup))
+         (dfit (o/driver-submit hd "m"
+                                (list (o/op-copy-d2h "r8host"
+                                                     (o/arg-slab 0)
+                                                     80 'comp
+                                                     (map-put (map) 'dst-offset 48)))))
+         (dpast (o/driver-submit hd "m"
+                                 (list (o/op-copy-d2h "r8host"
+                                                      (o/arg-slab 0)
+                                                      80 'comp
+                                                      (map-put (map) 'dst-offset 49)))))
+         (dhuge (o/driver-submit hd "m"
+                                 (list (o/op-copy-d2h "r8host"
+                                                      (o/arg-slab 0)
+                                                      1152921504606846975 'comp
+                                                      (map-put (map) 'dst-offset 0)))))
+         (scr (e/train-create (o/recording-driver -1) "r8s" c x (dev)))
+         (se (car (cdr scr))) (sd3 (cdr (cdr scr)))
+         (s1 (e/train-step-pretrain sd3 se own-data 0.001 t))
+         (s1log (chron (cdr (cdr s1))))
+         (s1n (o/recordingdriver-count (cdr (cdr s1))))
+         (a-step (e/train-step-pretrain (cdr (cdr s1)) (car (cdr s1))
+                                         own-data 0.001 nil))
+         (alog (drop-ops (chron (cdr (cdr a-step))) s1n))
+         (a2-step (e/train-step-pretrain (cdr (cdr a-step))
+                                         (car (cdr a-step))
+                                         own-data 0.001 nil))
+         (a2log (drop-ops (chron (cdr (cdr a2-step)))
+                          (o/recordingdriver-count (cdr (cdr a-step)))))
+         (sig-cfg (p/moe-config-with-int (moe-cfg 64 2 1 128 128 0 0 0 0)
+                                         'router-mode 1))
+         (sig-r (o/moe-route sig-cfg (list 0.0 0.0) nil 1))
+         (sig-w (at (o/route-w sig-r) 0))
+         (eps-cfg (p/moe-config-with-float sig-cfg 'norm-eps 1.2345))
+         (eps-r (o/moe-route eps-cfg (list 0.0 0.0) nil 1))
+         (eps-w (at (o/route-w eps-r) 0)))
+    (sum (list (eqi "r8 owner dump" (car a1) 0)
+               (eqi "r8 cross-engine dump refused" (car b1) -1)
+               (chk "r8 cross-engine does not poison"
+                    (not (e/trainengine-poisoned (car (cdr b1)))))
+               (eqi "r8 other target still works" (car b2) 0)
+               (eqi "r8 victim still steps" (car step-own) 0)
+               (eqi "r8 re-alloc owner dump" (car a-re) 0)
+               (eqi "r8 external free" (car free-re) 0)
+               (eqi "r8 re-alloc by other engine" (car b-re) 0)
+               (eqi "r8 same-name identity refused" (car a-re2) -1)
+               (chk "r8 identity refusal does not poison"
+                    (not (e/trainengine-poisoned (car (cdr a-re2)))))
+               (eqi "r8 leak step fails" (car fdump) -7)
+               (chk "r8 leak step poisons"
+                    (e/trainengine-poisoned (car (cdr fdump))))
+               (eqi "r8 leak zero handles" live1 live0)
+               (chk "r8 leak ptr freed" (= (o/driver-ptr dd "r8leak") 0))
+               (eqi "r8 exact-fit range" (car exact) 0)
+               (eqi "r8 one-past range refused" (car past) -2)
+               (eqi "r8 overflow range refused" (car huge) -2)
+               (eqi "r8 host exact-fit" (car dfit) 0)
+               (eqi "r8 host one-past refused" (car dpast) -2)
+               (eqi "r8 host overflow refused" (car dhuge) -2)
+               (chk "r8 sync step waits before reading slot"
+                    (and (fx= (count-kind s1log 'event-sync) 2)
+                         (fx> (count-name s1log "r8s/pin-out0") 0)))
+               (chk "r8 slot1 async waits first"
+                    (eq (o/op-kind (car alog)) 'event-sync))
+               (chk "r8 slot1 wait names sf1"
+                    (equal (o/op-name (car alog)) "r8s/sf1"))
+               (chk "r8 slot0 async waits first"
+                    (eq (o/op-kind (car a2log)) 'event-sync))
+               (chk "r8 slot0 wait names sf0"
+                    (equal (o/op-name (car a2log)) "r8s/sf0"))
+               (chk "r8 norm eps exact f32 bits"
+                    (fx= (fxand (f64->f32-bits sig-w) 4294967295)
+                         1065352880))
+               (chk "r8 norm eps f32 rounding kept"
+                    (fx= (fxand (f64->f32-bits eps-w) 4294967295)
+                         1049860044))))))
+
+;; R9 exact reviewer triggers: dump ownership, skipped record, drain on
+;; dump failure, all caller drains, slab end checks and mutant orders.
+;; Dump ownership, skipped records and the drained dump failure.
+(def- check-r9-train () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (n (e/train-logical-elements (car (p/train-tensor-tables c x))))
+         (cr (e/train-create (o/recording-driver -1) "r9" c x (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (d1 (e/train-dump-weights-f32 d eng "swap" n))
+         (e1 (car (cdr d1))) (dd1 (cdr (cdr d1)))
+         (f1 (o/driver-submit dd1 "r9" (list (o/op-simple 'host-free "swap" (map)))))
+         (df1 (cdr f1))
+         (a1 (o/driver-submit df1 "r9" (list (o/op-alloc "swap" 16 t))))
+         (da1 (cdr a1))
+         (ptr1 (o/driver-ptr da1 "swap"))
+         (gen1 (o/driver-gen da1 "swap"))
+         (oldptr (e/dumpentry-ptr (car (e/trainengine-dumps e1))))
+         (oldgen (e/dumpentry-gen (car (e/trainengine-dumps e1))))
+         (d2 (e/train-dump-weights-f32 da1 e1 "swap" n))
+         (des1 (e/train-destroy (cdr (cdr d2)) (car (cdr d2))))
+         (ddes1 (cdr (cdr des1)))
+         (live-after-des1 (o/driver-ptr ddes1 "swap"))
+         (cr2 (e/train-create (o/recording-driver -1) "r9b" c x (dev)))
+         (eng2 (car (cdr cr2))) (d2x (cdr (cdr cr2)))
+         (dd1b (e/train-dump-weights-f32 d2x eng2 "swap2" n))
+         (e2b (car (cdr dd1b)))
+         (free2 (o/driver-submit (cdr (cdr dd1b)) "r9b" (list (o/op-simple 'host-free "swap2" (map)))))
+         (df2 (cdr free2))
+         (dd2b (e/train-dump-weights-f32 df2 e2b "swap2" n))
+         (e2c (car (cdr dd2b)))
+         (ndumps (len (e/trainengine-dumps e2c)))
+         (des2 (e/train-destroy (cdr (cdr dd2b)) e2c))
+         (ddes2 (cdr (cdr des2)))
+         (cr3 (e/train-create (o/recording-driver -1) "r9c" c x (dev)))
+         (eng3 (car (cdr cr3))) (d3x (cdr (cdr cr3)))
+         (exact-pre (o/driver-submit d3x "r9c" (list (o/op-alloc "r9exact" (fx* n 4) t))))
+         (dexact (cdr exact-pre))
+         (dexact-dump (e/train-dump-weights-f32 dexact eng3 "r9exact" n))
+         (des-exact (e/train-destroy (cdr (cdr dexact-dump)) (car (cdr dexact-dump))))
+         (dlex (cdr (cdr des-exact)))
+         (skip-data (e/make-windowdata (list 1 2 3 4 5 6 7 8) (repeat-ints 8 -100) nil nil))
+         (cr4 (e/train-create (o/recording-driver -1) "r9s" c x (dev)))
+         (eng4 (car (cdr cr4))) (d4 (cdr (cdr cr4)))
+         (skipped (e/train-step-pretrain d4 eng4 skip-data 0.001 t))
+         (slog (chron (cdr (cdr skipped))))
+         (sbytes (find-op-bytes slog "r9s/pin-osc0"))
+         (scopy (find-op slog 'copy-d2h "r9s/pin-osc0"))
+         (soff (o/arg-value (car (o/op-args scopy))))
+         (sopt (fx+ (p/train-plan-field x 'off-persist) (p/train-sub-field x 'p-optim-state)))
+         (skip-reads (o/recording-driver-with-reads (cdr (cdr skipped))
+                       (map-put (map) 'optim-step 0.0)))
+         (synced (e/train-sync skip-reads (car (cdr skipped))))
+         (after (e/train-last-metrics (car (cdr synced))))
+         (norm-data (e/make-windowdata (list 1 2 3 4 5 6 7 8) (list 2 3 4 5 6 7 8 9) nil nil))
+         (cr5 (e/train-create (o/recording-driver -1) "r9g" c x (dev)))
+         (eng5 (car (cdr cr5))) (d5 (cdr (cdr cr5)))
+         (good (e/train-step-pretrain d5 eng5 norm-data 0.001 t))
+         (gbefore (e/train-last-metrics (car (cdr good))))
+         (skip2 (e/train-step-pretrain (cdr (cdr good)) (car (cdr good)) skip-data 0.001 t))
+         (sbefore2 (e/train-last-metrics (car (cdr skip2))))
+         (skip2-reads (o/recording-driver-with-reads (cdr (cdr skip2))
+                       (map-put (map) 'optim-step 1.0)))
+         (synced2 (e/train-sync skip2-reads (car (cdr skip2))))
+         (after2 (e/train-last-metrics (car (cdr synced2))))
+         (cn (o/recordingdriver-count (cdr (cdr (e/train-create (o/recording-driver -1) "r9d" c x (dev))))))
+         (fail-d (o/recording-driver (fx+ cn 2)))
+         (fcr (e/train-create fail-d "r9f" c x (dev)))
+         (fe (car (cdr fcr))) (fd (cdr (cdr fcr)))
+         (live0 (o/driver-live-count fd))
+         (fdump (e/train-dump-weights-f32 fd fe "r9leak" n))
+         (fseg (drop-ops (chron (cdr (cdr fdump))) cn))
+         (sync-before-free (op-index-sync-before-free fseg "r9leak")))
+    (sum (list (eqi "r9 h1 first dump" (car d1) 0)
+               (eqi "r9 h1 free" (car f1) 0)
+               (eqi "r9 h1 caller alloc" (car a1) 0)
+               (chk "r9 h1 ptr differs after realloc"
+                    (not (= ptr1 oldptr)))
+               (chk "r9 h1 gen differs after realloc"
+                    (not (fx= gen1 oldgen)))
+               (eqi "r9 h1 same-addr refused" (car (e/train-dump-weights-f32 (same-addr-driver da1 "swap" oldptr) e1 "swap" n)) -1)
+               (eqi "r9 h1 second dump refused" (car d2) -1)
+               (chk "r9 h1 refusal does not poison"
+                    (not (e/trainengine-poisoned (car (cdr d2)))))
+               (eqi "r9 h1 destroy code" (car des1) 0)
+               (chk "r9 h1 destroy keeps caller buffer"
+                    (not (= live-after-des1 0)))
+               (eqi "r9 h1 second alloc works" (car dd2b) 0)
+               (eqi "r9 h1 one entry" ndumps 1)
+               (eqi "r9 h1 destroy once code" (car des2) 0)
+               (eqi "r9 h1 exact caller refused" (car dexact-dump) -1)
+               (chk "r9 h1 exact destroy keeps buffer"
+                    (not (= (o/driver-ptr dlex "r9exact") 0)))
+               (eqi "r9 h2 skipped step" (car skipped) 0)
+               (eqi "r9 h2 pin bytes 104" sbytes 104)
+               (chk "r9 h2 optim-state offset" (= soff sopt))
+               (chk "r9 h2 sync skip" (fx= (e/metric-int after 'step-skipped) 1))
+               (chk "r9 h2 sync valid" (fx= (e/metric-int after 'valid-tokens) 0))
+               (eqi "r9 h2 second good" (car good) 0)
+               (chk "r9 h2 good before valid" (fx= (e/metric-int gbefore 'valid-tokens) 8))
+               (chk "r9 h2 good before skip" (fx= (e/metric-int gbefore 'step-skipped) 0))
+               (eqi "r9 h2 second skip" (car skip2) 0)
+               (chk "r9 h2 second before valid" (fx= (e/metric-int sbefore2 'valid-tokens) 0))
+               (chk "r9 h2 second before skip" (fx= (e/metric-int sbefore2 'step-skipped) 1))
+               (chk "r9 h2 second sync valid" (fx= (e/metric-int after2 'valid-tokens) 0))
+               (chk "r9 h2 second sync skip" (fx= (e/metric-int after2 'step-skipped) 1))
+               (eqi "r9 h3 dump fails" (car fdump) -7)
+               (chk "r9 h3 poisons" (e/trainengine-poisoned (car (cdr fdump))))
+               (chk "r9 h3 sync before free" (and sync-before-free (fx= (count-kind fseg 'sync) 2)))
+               (chk "r9 h3 buffer freed after drain" (= (o/driver-ptr (cdr (cdr fdump)) "r9leak") 0))))))
+
+;; Caller-stream drains, slab-end ranges, epsilon and slot waits.
+(def- check-r9-moe () -> i64 !io
+  (let* ((mc (moe-cfg 64 4 2 128 128 0 0 0 0))
+         (mcr (me/moe-create (o/recording-driver -1) "r9m" mc (sp 0 0) (dev)))
+         (meng (car (cdr mcr))) (md (cdr (cdr mcr)))
+         (w (list (sp 65536 (me/moe-weight-bytes 4 256 128 0)) (sp 0 0)
+                  (sp 131072 (me/moe-weight-bytes 4 128 128 0)) (sp 0 0)
+                  (sp 0 0) (sp 0 0) (sp 0 0) (sp 0 0) (sp 0 0)))
+         (mbound (me/moe-set-weights md meng w (me/make-callctx 0 7 3 7 nil)))
+         (nf0 (o/recordingdriver-count (cdr (cdr mbound))))
+         (mf3 (me/moe-forward (cdr (cdr mbound)) (car (cdr mbound))
+                             (sp 262144 16384) (sp 327680 1024) 0
+                             (sp 393216 16384) 64 (me/make-callctx 0 7 3 7 nil)))
+         (nf1 (o/recordingdriver-count (cdr (cdr mf3))))
+         (mf4 (me/moe-forward (cdr (cdr mf3)) (car (cdr mf3))
+                             (sp 262144 16384) (sp 327680 1024) 0
+                             (sp 393216 16384) 64 (me/make-callctx 0 7 4 7 nil)))
+         (nf2 (o/recordingdriver-count (cdr (cdr mf4))))
+         (mstreams (me/moeengine-caller-streams (car (cdr mf4))))
+         (mdest (me/moe-destroy (cdr (cdr mf4)) (car (cdr mf4))))
+         (mlog (chron (cdr (cdr mdest))))
+         (mseg (drop-ops mlog nf2))
+         (m1 (o/driver-submit (o/recording-driver -1) "m"
+               (list (o/op-alloc "m/slab" 4096 nil))))
+         (md1 (cdr m1))
+         (base (o/driver-ptr md1 "m/slab"))
+         (m1a (o/driver-submit md1 "m"
+                (list (o/op-memset "m/x" (o/arg-ptr (+ base 4095)) 4 0 'comp))))
+         (m1b (o/driver-submit md1 "m"
+                (list (o/op-memset "m/x" (o/arg-ptr (+ base 4096)) 1 0 'comp))))
+         (m1c (o/driver-submit md1 "m"
+                (list (o/op-copy-h2d "m/x" (o/arg-ptr (+ base 4095)) 4 (list 0) 'comp (map)))))
+         (m1d (o/driver-submit md1 "m"
+                (list (o/op-copy-d2h "m/x" (o/arg-ptr (+ base 4096)) 1 'comp (map)))))
+         (m1e (o/driver-submit md1 "m"
+                (list (o/make-op 'copy-d2d "m/x" "" nil nil 0 'comp
+                                  (list (o/arg-ptr (+ base 4095)) (o/arg-ptr (+ base 4095)))
+                                  (map-put (map) 'bytes 4) "" nil 0))))
+         (sig-cfg (p/moe-config-with-int (moe-cfg 64 2 1 128 128 0 0 0 0) 'router-mode 1))
+         (eps-cfg (p/moe-config-with-float sig-cfg 'norm-eps 3.993788020348084))
+         (eps-r (o/moe-route eps-cfg (list 0.0 0.0) nil 1))
+         (eps-w (at (o/route-w eps-r) 0))
+         (k2c (cdr (p/train-preset-config 0 0 1 8 2 0 0 0 0 0)))
+         (k2x (p/at-compute-plan k2c))
+         (k2cr (e/train-create (o/recording-driver -1) "r9k" k2c k2x (dev)))
+         (k2e (car (cdr k2cr))) (k2d (cdr (cdr k2cr)))
+         (k2n (o/recordingdriver-count k2d))
+         (k2data (e/make-windowdata (repeat-ints 16 1) (repeat-ints 16 2) nil nil))
+         (k2step (e/train-step-pretrain k2d k2e k2data 0.001 nil))
+         (k2log (drop-ops (chron (cdr (cdr k2step))) k2n))
+         (k2first (car k2log)))
+    (sum (list (eqi "r9 h4 streams 3 and 4" (len mstreams) 2)
+               (eqi "r9 h4 destroy has no context drain"
+                    (count-kind mseg 'ctx-sync) 0)
+               (chk "r9 h4 destroy names no caller handle"
+                    (and (not (has-caller-handle mseg 3))
+                         (not (has-caller-handle mseg 4))))
+               (eqi "r9 h4 destroy code" (car mdest) 0)
+               (eqi "r9 m1 base plus 4095 four refused" (car m1a) -2)
+               (eqi "r9 m1 base plus 4096 one allowed" (car m1b) 0)
+               (eqi "r9 m1 h2d refused" (car m1c) -2)
+               (eqi "r9 m1 d2h refused" (car m1d) -2)
+               (eqi "r9 m1 d2d refused" (car m1e) -2)
+               (chk "r9 m2 eps exact f32 bits"
+                    (fx= (fxand (f64->f32-bits eps-w) 4294967295) 1038343873))
+               (chk "r9 m2 slot1 waits first"
+                    (eq (o/op-kind k2first) 'event-sync))
+               (chk "r9 m2 slot1 sf wait present"
+                    (fx> (count-name k2log "r9k/sf0") 0))
+               (chk "r9 m2 slot1 sf wait is sync"
+                    (has-sync-name k2log "r9k/sf0"))))))
+
+;; Both halves of check-r9, kept under the function length cap.
+(def- check-r9 () -> i64 !io
+  (sum (list (check-r9-train) (check-r9-moe))))
+
+;; True when some event-sync carries one name.
+(def- has-sync-name ((xs (list o/Op)) (n str)) -> bool
+  (has-sync-name-go xs n))
+
+;; Sync name scan over the remaining operations.
+(def- has-sync-name-go ((xs (list o/Op)) (n str)) -> bool
+  (cond ((null xs) nil)
+        ((and (eq (o/op-kind (car xs)) 'event-sync)
+              (equal (o/op-name (car xs)) n)) t)
+        (t (has-sync-name-go (cdr xs) n))))
+
+;; True when some caller sync carries one handle.
+(def- has-caller-handle ((xs (list o/Op)) (v int)) -> bool
+  (has-caller-handle-go xs v))
+
+;; Caller handle scan over the remaining operations.
+(def- has-caller-handle-go ((xs (list o/Op)) (v int)) -> bool
+  (cond ((null xs) nil)
+        ((and (eq (o/op-kind (car xs)) 'sync)
+              (eq (o/op-stream (car xs)) 'caller)
+              (= (o/op-stream-handle (car xs)) v)) t)
+        (t (has-caller-handle-go (cdr xs) v))))
+
+;; A driver where one live name keeps its generation but reuses an old
+;; pointer, proving ownership needs the generation too.
+(def- same-addr-driver ((d o/RecordingDriver) (n str) (ptr int)) -> o/RecordingDriver
+  (o/make-recordingdriver (o/recordingdriver-fail-at d) (o/recordingdriver-count d)
+                          (o/recordingdriver-live d) (o/recordingdriver-modules d)
+                          (o/recordingdriver-log d) (o/recordingdriver-reads d)
+                          (map-put (o/recordingdriver-allocs d) n ptr)
+                          (o/recordingdriver-next d) (o/recordingdriver-sizes d)
+                          (o/recordingdriver-dead d) (o/recordingdriver-gens d)
+                          (o/recordingdriver-next-gen d)
+                          (o/recordingdriver-timings d)))
+
+;; True when a sync for one stream precedes its host-free, in order.
+(def- op-index-sync-before-free ((xs (list o/Op)) (n str)) -> bool
+  (op-index-sync-before-free-go xs n nil))
+
+;; Sync-before-free scan over the remaining operations.
+(def- op-index-sync-before-free-go ((xs (list o/Op)) (n str) (seen bool)) -> bool
+  (cond ((null xs) nil)
+        ((and (eq (o/op-kind (car xs)) 'host-free) (equal (o/op-name (car xs)) n)) seen)
+        ((eq (o/op-kind (car xs)) 'sync) (op-index-sync-before-free-go (cdr xs) n t))
+        (t (op-index-sync-before-free-go (cdr xs) n seen))))
+
+;; Byte size of a copy to one buffer, or zero when absent.
+(def- find-op-bytes ((xs (list o/Op)) (n str)) -> i64
+  (find-op-bytes-go xs n))
+
+;; Byte size scan over the remaining operations.
+(def- find-op-bytes-go ((xs (list o/Op)) (n str)) -> i64
+  (find-op-bytes-go2 xs n 0))
+
+;; Byte size scan keeping the last match.
+(def- find-op-bytes-go2 ((xs (list o/Op)) (n str) (acc i64)) -> i64
+  (cond ((null xs) acc)
+        ((and (eq (o/op-kind (car xs)) 'copy-d2h)
+              (equal (o/op-name (car xs)) n))
+         (find-op-bytes-go2 (cdr xs) n (o/op-int (car xs) 'bytes)))
+        (t (find-op-bytes-go2 (cdr xs) n acc))))
+
+;; A driver whose readback completes on sync: before the sync it returns
+;; old values, after it returns the pending ones, like a device copy.
+(struct SyncReads (inner o/RecordingDriver) (reads (map sym f64)) (pending (map sym f64)))
+
+;; True when any operation is a stream sync.
+(def- has-sync-op ((xs (list o/Op))) -> bool
+  (cond ((null xs) nil)
+        ((eq (o/op-kind (car xs)) 'sync) t)
+        (t (has-sync-op (cdr xs)))))
+
+;; The sync-completing driver binds no capabilities.
+(impl (o/GpuDriver SyncReads)
+  (def driver-submit ((d SyncReads) (owner str) (xs (list o/Op))) -> (pair i64 SyncReads)
+    (let ((r (o/driver-submit (syncreads-inner d) owner xs)))
+      (cons (car r)
+            (make-syncreads (cdr r)
+                            (if (has-sync-op xs) (syncreads-pending d) (syncreads-reads d))
+                            (syncreads-pending d)))))
+  (def driver-has-module ((d SyncReads) (n str)) -> bool (o/driver-has-module (syncreads-inner d) n))
+  (def driver-live-count ((d SyncReads)) -> i64 (o/driver-live-count (syncreads-inner d)))
+  (def driver-read ((d SyncReads) (n str)) -> (map sym f64) (syncreads-reads d))
+  (def driver-ptr ((d SyncReads) (n str)) -> int (o/driver-ptr (syncreads-inner d) n))
+  (def driver-gen ((d SyncReads) (n str)) -> i64 (o/driver-gen (syncreads-inner d) n))
+  (def driver-size ((d SyncReads) (n str)) -> i64 (o/driver-size (syncreads-inner d) n)))
+
+;; A driver whose readback completes on event wait: before the wait it
+;; returns old values, after it returns the pending ones, like an async
+;; device copy the event proves finished.
+(struct EventReads (inner o/RecordingDriver) (reads (map sym f64)) (pending (map sym f64)))
+
+;; True when any operation waits on an event.
+(def- has-wait-op ((xs (list o/Op))) -> bool
+  (cond ((null xs) nil)
+        ((eq (o/op-kind (car xs)) 'event-sync) t)
+        (t (has-wait-op (cdr xs)))))
+
+;; The wait-completing driver binds no capabilities.
+(impl (o/GpuDriver EventReads)
+  (def driver-submit ((d EventReads) (owner str) (xs (list o/Op))) -> (pair i64 EventReads)
+    (let ((r (o/driver-submit (eventreads-inner d) owner xs)))
+      (cons (car r)
+            (make-eventreads (cdr r)
+                             (if (has-wait-op xs) (eventreads-pending d) (eventreads-reads d))
+                             (eventreads-pending d)))))
+  (def driver-has-module ((d EventReads) (n str)) -> bool (o/driver-has-module (eventreads-inner d) n))
+  (def driver-live-count ((d EventReads)) -> i64 (o/driver-live-count (eventreads-inner d)))
+  (def driver-read ((d EventReads) (n str)) -> (map sym f64) (eventreads-reads d))
+  (def driver-ptr ((d EventReads) (n str)) -> int (o/driver-ptr (eventreads-inner d) n))
+  (def driver-gen ((d EventReads) (n str)) -> i64 (o/driver-gen (eventreads-inner d) n))
+  (def driver-size ((d EventReads) (n str)) -> i64 (o/driver-size (eventreads-inner d) n)))
+
+;; R10 exact reviewer triggers: failed forwards still drain, caller
+;; buffers are legal, and the five previously uncaught mutants die.
+;; Sync readback, slot waits, auxiliary loss, dumps and zero gates.
+(def- check-r10-train () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (n (e/train-logical-elements (car (p/train-tensor-tables c x))))
+         (norm-data (e/make-windowdata (list 1 2 3 4 5 6 7 8) (list 2 3 4 5 6 7 8 9) nil nil))
+         (skip-data (e/make-windowdata (list 1 2 3 4 5 6 7 8) (repeat-ints 8 -100) nil nil))
+         (cr (e/train-create (o/recording-driver -1) "r10s" c x (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (step (e/train-step-pretrain d eng norm-data 0.001 t))
+         (old-reads (map-put (map-put (map-put (map) 'valid-tokens 8.0) 'optim-step 1.0) 'step-skipped 0.0))
+         (new-reads (map-put (map-put (map-put (map) 'valid-tokens 7.0) 'optim-step 2.0) 'step-skipped 0.0))
+         (sr (make-syncreads (cdr (cdr step)) old-reads new-reads))
+         (synced (e/train-sync sr (car (cdr step))))
+         (sm (e/train-last-metrics (car (cdr synced))))
+         (k2c (cdr (p/train-preset-config 0 0 1 8 2 0 0 0 0 0)))
+         (k2x (p/at-compute-plan k2c))
+         (k2cr (e/train-create (o/recording-driver -1) "r10k" k2c k2x (dev)))
+         (k2e (car (cdr k2cr))) (k2d (cdr (cdr k2cr)))
+         (k2n0 (o/recordingdriver-count k2d))
+         (k2d16 (e/make-windowdata (repeat-ints 16 1) (repeat-ints 16 2) nil nil))
+         (k2s1 (e/train-step-pretrain k2d k2e k2d16 0.001 nil))
+         (k2n1 (o/recordingdriver-count (cdr (cdr k2s1))))
+         (k2s2 (e/train-step-pretrain (cdr (cdr k2s1)) (car (cdr k2s1)) k2d16 0.001 nil))
+         (k2log2 (drop-ops (chron (cdr (cdr k2s2))) k2n1))
+         (k2first2 (car k2log2))
+         (sig-cfg (p/moe-config-with-int (moe-cfg 64 4 2 128 128 0 0 0 0) 'router-mode 1))
+         (aux-logits (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 2.0 2.0 2.0 2.0))
+         (aux-counts (list 1 2 1 0))
+         (eps1 3.993788020348084)
+         (eps2 3.993788021348084)
+         (cfg1 (p/moe-config-with-float sig-cfg 'norm-eps eps1))
+         (cfg2 (p/moe-config-with-float sig-cfg 'norm-eps eps2))
+         (aux1 (o/moe-aux-loss cfg1 aux-logits aux-counts 4 0.01))
+         (aux2 (o/moe-aux-loss cfg2 aux-logits aux-counts 4 0.01))
+         (crg (e/train-create (o/recording-driver -1) "r10g" c x (dev)))
+         (engg (car (cdr crg))) (dg (cdr (cdr crg)))
+         (d1g (e/train-dump-weights-f32 dg engg "r10swap" n))
+         (eg1 (car (cdr d1g))) (dd1g (cdr (cdr d1g)))
+         (oldp (e/dumpentry-ptr (car (e/trainengine-dumps eg1))))
+         (rel1 (o/driver-submit dd1g "r10g" (list (o/op-simple 'host-free "r10swap" (map)))))
+         (rel2 (o/driver-submit (cdr rel1) "r10g" (list (o/op-alloc "r10swap" 16 t))))
+         (same-d (same-addr-driver (cdr rel2) "r10swap" oldp))
+         (d2g (e/train-dump-weights-f32 same-d eg1 "r10swap" n))
+         (rel3 (same-addr-driver (cdr (cdr d2g)) "r10swap" oldp))
+         (desg (e/train-destroy rel3 (car (cdr d2g))))
+         (dleg (cdr (cdr desg)))
+         (cn (o/recordingdriver-count (cdr (cdr (e/train-create (o/recording-driver -1) "r10d" c x (dev))))))
+         (fail-d (o/recording-driver (fx+ cn 2)))
+         (fcr (e/train-create fail-d "r10f" c x (dev)))
+         (fe (car (cdr fcr))) (fd (cdr (cdr fcr)))
+         (fdump (e/train-dump-weights-f32 fd fe "r10leak" n))
+         (fseg (drop-ops (chron (cdr (cdr fdump))) cn))
+         (flast (last-ops fseg 2))
+         (gate-cfg (moe-cfg 64 4 2 128 0 0 0 0 1))
+         (gcr (me/moe-create (o/recording-driver -1) "r10gate" gate-cfg (sp 0 0) (dev)))
+         (geng (car (cdr gcr))) (gd (cdr (cdr gcr)))
+         (outs0 (list (sp 524288 0) (sp 589824 0) (sp 655360 256)
+                      (sp 720896 256) (sp 786432 0) (sp 851968 0)
+                      (sp 917504 0) (sp 0 0)))
+         (gate0 (me/moe-gate-dispatch gd geng (sp 262144 0) (sp 327680 0) 0 0 0.01 outs0 (cc))))
+    (sum (list (eqi "r10 sync code" (car synced) 0)
+               (chk "r10 sync reads after wait"
+                    (fx= (e/metric-int sm 'valid-tokens) 7))
+               (chk "r10 sync step after wait"
+                    (fx= (e/metric-int sm 'optim-step) 2))
+               (chk "r10 slot1 first is od1 wait"
+                    (and (eq (o/op-kind k2first2) 'event-sync)
+                         (equal (o/op-name k2first2) "r10k/od1")))
+               (chk "r10 slot1 sf1 present"
+                    (has-sync-name k2log2 "r10k/sf1"))
+               (chk "r10 k2 op70 is sf1 wait"
+                    (and (eq (o/op-kind (at k2log2 70)) 'event-sync)
+                         (equal (o/op-name (at k2log2 70)) "r10k/sf1")))
+               (chk "r10 aux eps f32 same bits"
+                    (fx= (fxand (f64->f32-bits eps1) 4294967295)
+                         (fxand (f64->f32-bits eps2) 4294967295)))
+               (chk "r10 aux loss f32 eps"
+                    (f64= aux1 aux2))
+               (chk "r10 aux loss nonzero" (not (f64= aux1 0.0)))
+               (chk "r10 aux loss exact" (f64= aux1 0.0019484414905309678))
+               (eqi "r10 same-addr dump refused" (car d2g) -1)
+               (eqi "r10 destroy after same-addr" (car desg) 0)
+               (chk "r10 destroy keeps same-addr buffer"
+                    (not (= (o/driver-ptr dleg "r10swap") 0)))
+               (eqi "r10 dump fails" (car fdump) -7)
+               (chk "r10 fresh sync before free"
+                    (and (eq (o/op-kind (at flast 0)) 'sync)
+                         (eq (o/op-kind (at flast 1)) 'host-free)))
+               (eqi "r10 gate zero tokens" (car gate0) 0)
+               (chk "r10 gate zero records stream"
+                    (not (null (me/moeengine-caller-streams (car (cdr gate0))))))))))
+
+;; Failed MoE forwards and gates, with the streams destroy drains.
+(def- check-r10-moe () -> i64 !io
+  (let* ((mc (moe-cfg 64 4 2 128 128 0 0 0 0))
+         (gate-cfg (moe-cfg 64 4 2 128 0 0 0 0 1))
+         (mcr (me/moe-create (o/recording-driver -1) "r10m" mc (sp 0 0) (dev)))
+         (meng (car (cdr mcr))) (md (cdr (cdr mcr)))
+         (w (list (sp 65536 (me/moe-weight-bytes 4 256 128 0)) (sp 0 0)
+                  (sp 131072 (me/moe-weight-bytes 4 128 128 0)) (sp 0 0)
+                  (sp 0 0) (sp 0 0) (sp 0 0) (sp 0 0) (sp 0 0)))
+         (mbound (me/moe-set-weights md meng w (me/make-callctx 0 7 3 7 nil)))
+         (nmb (o/recordingdriver-count (cdr (cdr mbound))))
+         (mbase (me/moe-forward (cdr (cdr mbound)) (car (cdr mbound))
+                                (sp 262144 16384) (sp 327680 1024) 0
+                                (sp 393216 16384) 64 (me/make-callctx 0 7 3 7 nil)))
+         (nmbase (o/recordingdriver-count (cdr (cdr mbase))))
+         (mlast (fx- nmbase 1))
+         (mcr2 (me/moe-create (o/recording-driver mlast) "r10c" mc (sp 0 0) (dev)))
+         (mceng (car (cdr mcr2))) (mcd (cdr (cdr mcr2)))
+         (mbound2 (me/moe-set-weights mcd mceng w (me/make-callctx 0 7 3 7 nil)))
+         (mf-comb (me/moe-forward (cdr (cdr mbound2)) (car (cdr mbound2))
+                                  (sp 262144 16384) (sp 327680 1024) 0
+                                  (sp 393216 16384) 64 (me/make-callctx 0 7 9 7 nil)))
+         (comb-streams (me/moeengine-caller-streams (car (cdr mf-comb))))
+         (ncomb (o/recordingdriver-count (cdr (cdr mf-comb))))
+         (mdest-comb (me/moe-destroy (cdr (cdr mf-comb)) (car (cdr mf-comb))))
+         (mlog-comb (chron (cdr (cdr mdest-comb))))
+         (mseg-comb (drop-ops mlog-comb ncomb))
+         (mcr3 (me/moe-create (o/recording-driver -1) "r10s1" mc (sp 0 0) (dev)))
+         (mct-eng (car (cdr mcr3))) (mct-d (cdr (cdr mcr3)))
+         (mbound3 (me/moe-set-weights mct-d mct-eng w (me/make-callctx 0 7 3 7 nil)))
+         (nmb3 (o/recordingdriver-count (cdr (cdr mbound3))))
+         (mcr4 (me/moe-create (o/recording-driver nmb3) "r10s2" mc (sp 0 0) (dev)))
+         (mct2-eng (car (cdr mcr4))) (mct2-d (cdr (cdr mcr4)))
+         (mbound4 (me/moe-set-weights mct2-d mct2-eng w (me/make-callctx 0 7 3 7 nil)))
+         (mf-first (me/moe-forward (cdr (cdr mbound4)) (car (cdr mbound4))
+                                    (sp 262144 16384) (sp 327680 1024) 0
+                                    (sp 393216 16384) 64 (me/make-callctx 0 7 11 7 nil)))
+         (first-streams (me/moeengine-caller-streams (car (cdr mf-first))))
+         (nfirst (o/recordingdriver-count (cdr (cdr mf-first))))
+         (mdest-first (me/moe-destroy (cdr (cdr mf-first)) (car (cdr mf-first))))
+         (mlog-first (chron (cdr (cdr mdest-first))))
+         (mseg-first (drop-ops mlog-first nfirst))
+         (mcr5 (me/moe-create (o/recording-driver -1) "r10g-fail" gate-cfg (sp 0 0) (dev)))
+         (mgf-eng (car (cdr mcr5))) (mgf-d (cdr (cdr mcr5)))
+         (nmgf (o/recordingdriver-count mgf-d))
+         (mcr6 (me/moe-create (o/recording-driver nmgf) "r10gf" gate-cfg (sp 0 0) (dev)))
+         (mgf2-eng (car (cdr mcr6))) (mgf2-d (cdr (cdr mcr6)))
+         (outs64 (list (sp 524288 512) (sp 589824 512) (sp 655360 256)
+                       (sp 720896 256) (sp 786432 512) (sp 851968 512)
+                       (sp 917504 32768) (sp 983040 4)))
+         (gate-fail (me/moe-gate-dispatch mgf2-d mgf2-eng (sp 262144 16384) (sp 327680 1024) 0 64 0.01 outs64 (me/make-callctx 0 7 12 7 nil)))
+         (gate-streams (me/moeengine-caller-streams (car (cdr gate-fail))))
+         (ngate (o/recordingdriver-count (cdr (cdr gate-fail))))
+         (mdest-gate (me/moe-destroy (cdr (cdr gate-fail)) (car (cdr gate-fail))))
+         (mlog-gate (chron (cdr (cdr mdest-gate))))
+         (mseg-gate (drop-ops mlog-gate ngate))
+         (mcsh (moe-cfg 64 4 2 128 128 128 0 0 0))
+         (wsh (list (sp 65536 (me/moe-weight-bytes 4 256 128 0)) (sp 0 0)
+                    (sp 131072 (me/moe-weight-bytes 4 128 128 0)) (sp 0 0)
+                    (sp 524288 (me/moe-weight-bytes 1 256 128 0)) (sp 0 0)
+                    (sp 655360 (me/moe-weight-bytes 1 128 128 0)) (sp 0 0) (sp 0 0)))
+         (mcr7 (me/moe-create (o/recording-driver -1) "r10sh" mcsh (sp 0 0) (dev)))
+         (msh-eng (car (cdr mcr7))) (msh-d (cdr (cdr mcr7)))
+         (mbound7 (me/moe-set-weights msh-d msh-eng wsh (me/make-callctx 0 7 3 7 nil)))
+         (nmb7 (o/recordingdriver-count (cdr (cdr mbound7))))
+         (mbase7 (me/moe-forward (cdr (cdr mbound7)) (car (cdr mbound7))
+                                 (sp 262144 16384) (sp 327680 1024) 0
+                                 (sp 393216 16384) 64 (me/make-callctx 0 7 3 7 nil)))
+         (nmbase7 (o/recordingdriver-count (cdr (cdr mbase7))))
+         (mcr8 (me/moe-create (o/recording-driver (fx+ nmb7 5)) "r10sh2" mcsh (sp 0 0) (dev)))
+         (msh2-eng (car (cdr mcr8))) (msh2-d (cdr (cdr mcr8)))
+         (mbound8 (me/moe-set-weights msh2-d msh2-eng wsh (me/make-callctx 0 7 3 7 nil)))
+         (mf-second (me/moe-forward (cdr (cdr mbound8)) (car (cdr mbound8))
+                                     (sp 262144 16384) (sp 327680 1024) 0
+                                     (sp 393216 16384) 64 (me/make-callctx 0 7 13 7 nil)))
+         (second-streams (me/moeengine-caller-streams (car (cdr mf-second))))
+         (nsecond (o/recordingdriver-count (cdr (cdr mf-second))))
+         (mdest-second (me/moe-destroy (cdr (cdr mf-second)) (car (cdr mf-second))))
+         (mlog-second (chron (cdr (cdr mdest-second))))
+         (mseg-second (drop-ops mlog-second nsecond))
+         (mcr9 (me/moe-create (o/recording-driver -1) "r10multi" mc (sp 0 0) (dev)))
+         (mm-eng (car (cdr mcr9))) (mm-d (cdr (cdr mcr9)))
+         (mbound9 (me/moe-set-weights mm-d mm-eng w (me/make-callctx 0 7 3 7 nil)))
+         (mf-a (me/moe-forward (cdr (cdr mbound9)) (car (cdr mbound9))
+                               (sp 262144 16384) (sp 327680 1024) 0
+                               (sp 393216 16384) 64 (me/make-callctx 0 7 3 7 nil)))
+         (mf-b (me/moe-forward (cdr (cdr mf-a)) (car (cdr mf-a))
+                               (sp 262144 16384) (sp 327680 1024) 0
+                               (sp 393216 16384) 64 (me/make-callctx 0 7 4 7 nil)))
+         (mf-c (me/moe-forward (cdr (cdr mf-b)) (car (cdr mf-b))
+                               (sp 262144 16384) (sp 327680 1024) 0
+                               (sp 393216 16384) 64 (me/make-callctx 0 7 5 7 nil)))
+         (nm-c (o/recordingdriver-count (cdr (cdr mf-c))))
+         (d-c (cdr (cdr mf-c)))
+         (fail-d6 (o/make-recordingdriver nm-c nm-c
+                     (o/recordingdriver-live d-c) (o/recordingdriver-modules d-c)
+                     (o/recordingdriver-log d-c) (o/recordingdriver-reads d-c)
+                     (o/recordingdriver-allocs d-c) (o/recordingdriver-next d-c)
+                     (o/recordingdriver-sizes d-c) (o/recordingdriver-dead d-c)
+                     (o/recordingdriver-gens d-c) (o/recordingdriver-next-gen d-c)
+                     (o/recordingdriver-timings d-c)))
+         (mf-d (me/moe-forward fail-d6 (car (cdr mf-c))
+                               (sp 262144 16384) (sp 327680 1024) 0
+                               (sp 393216 16384) 64 (me/make-callctx 0 7 6 7 nil)))
+         (multi-streams (me/moeengine-caller-streams (car (cdr mf-d))))
+         (nm-d (o/recordingdriver-count (cdr (cdr mf-d))))
+         (mdest-multi (me/moe-destroy (cdr (cdr mf-d)) (car (cdr mf-d))))
+         (mlog-multi (chron (cdr (cdr mdest-multi))))
+         (mseg-multi (drop-ops mlog-multi nm-d)))
+    (sum (list (chk "r10 combine fail code" (not (fx= (car mf-comb) 0)))
+               (chk "r10 combine stream remembered"
+                    (not (null comb-streams)))
+               (eqi "r10 combine destroy has no context drain"
+                    (count-kind mseg-comb 'ctx-sync) 0)
+               (chk "r10 combine destroy names no caller"
+                    (not (has-caller-handle mseg-comb 9)))
+               (chk "r10 first fail code" (not (fx= (car mf-first) 0)))
+               (chk "r10 first stream forgotten"
+                    (null first-streams))
+               (eqi "r10 first destroy code" (car mdest-first) 0)
+               (eqi "r10 first destroy clean"
+                    (o/driver-live-count (cdr (cdr mdest-first))) 0)
+               (chk "r10 first destroy skips refused"
+                    (not (has-caller-handle mseg-first 11)))
+               (chk "r10 gate fail code" (not (fx= (car gate-fail) 0)))
+               (chk "r10 gate stream forgotten"
+                    (null gate-streams))
+               (chk "r10 gate destroy skips refused"
+                    (not (has-caller-handle mseg-gate 12)))
+               (eqi "r10 gate destroy code" (car mdest-gate) 0)
+               (eqi "r10 gate destroy clean"
+                    (o/driver-live-count (cdr (cdr mdest-gate))) 0)
+               (eqi "r10 shared base" (car mbase7) 0)
+               (chk "r10 second fail code" (not (fx= (car mf-second) 0)))
+               (chk "r10 second stream remembered"
+                    (not (null second-streams)))
+               (eqi "r10 second destroy has no context drain"
+                    (count-kind mseg-second 'ctx-sync) 0)
+               (chk "r10 second destroy names no caller"
+                    (not (has-caller-handle mseg-second 13)))
+               (chk "r10 fourth fail code" (not (fx= (car mf-d) 0)))
+               (eqi "r10 three streams" (len multi-streams) 3)
+               (chk "r10 fourth destroy skips refused"
+                    (not (has-caller-handle mseg-multi 6)))
+               (eqi "r10 fourth destroy has no context drain"
+                    (count-kind mseg-multi 'ctx-sync) 0)
+               (chk "r10 fourth destroy names no caller"
+                    (not (has-caller-handle mseg-multi 3)))
+               (eqi "r10 fourth destroy code" (car mdest-multi) 0)
+               (eqi "r10 fourth destroy clean"
+                    (o/driver-live-count (cdr (cdr mdest-multi))) 0)))))
+
+;; Both halves of check-r10, kept under the function length cap.
+(def- check-r10 () -> i64 !io
+  (sum (list (check-r10-train) (check-r10-moe))))
+
+;; R11 H1 sequence 1: good, good, skipped slot0, good, async reads slot0.
+(def- check-r11-h1-seq1 () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (cr (e/train-create (o/recording-driver -1) "r11a" c x (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (good (e/make-windowdata (list 1 2 3 4 5 6 7 8) (list 2 3 4 5 6 7 8 9) nil nil))
+         (skip (e/make-windowdata (list 1 2 3 4 5 6 7 8) (repeat-ints 8 -100) nil nil))
+         (s0 (e/train-step-pretrain d eng good 0.001 t))
+         (s1 (e/train-step-pretrain (cdr (cdr s0)) (car (cdr s0)) good 0.001 t))
+         (s2 (e/train-step-pretrain (cdr (cdr s1)) (car (cdr s1)) skip 0.001 t))
+         (s3 (e/train-step-pretrain (cdr (cdr s2)) (car (cdr s2)) good 0.001 t))
+         (s4 (e/train-step-pretrain (cdr (cdr s3)) (car (cdr s3)) good 0.001 nil))
+         (m4 (e/train-last-metrics (car (cdr s4))))
+         (e4 (car (cdr s4)))
+         (b0 (e/slot-bytes (e/trainengine-slot0 e4)))
+         (b1 (e/slot-bytes (e/trainengine-slot1 e4))))
+    (sum (list (eqi "r11 h1 s1 step0" (car s0) 0)
+               (eqi "r11 h1 s1 step1" (car s1) 0)
+               (eqi "r11 h1 s1 step2 skip" (car s2) 0)
+               (eqi "r11 h1 s1 step3" (car s3) 0)
+               (eqi "r11 h1 s1 step4 async" (car s4) 0)
+               (eqi "r11 h1 s1 async tokens" (e/metric-int m4 'valid-tokens) 0)
+               (eqi "r11 h1 s1 async skip" (e/metric-int m4 'step-skipped) 1)
+               (eqi "r11 h1 s1 async window" (e/metric-int m4 'window-id) 2)
+               (eqi "r11 h1 s1 async valid" (e/metric-int m4 'metrics-valid) 1)
+               (eqi "r11 h1 s1 async found" (e/metric-int m4 'found-nonfinite) 0)
+               (chk "r11 h1 s1 async loss zero" (f64= (e/metric-float m4 'loss) 0.0))
+               (chk "r11 h1 s1 slot0 is skip" (e/slot-is-skip (e/trainengine-slot0 e4) 2))
+               (chk "r11 h1 s1 slot0 skip byte" (= (at b0 68) 1))
+               (chk "r11 h1 s1 slot0 valid byte" (= (at b0 72) 1))
+               (chk "r11 h1 s1 slot0 tokens zero" (and (= (at b0 56) 0) (= (at b0 57) 0)))
+               (chk "r11 h1 s1 slot1 good window" (fx= (e/slot-window-id (e/trainengine-slot1 e4)) 3))))))
+
+;; R11 H1 sequence 2: good slot0, skipped slot0 later, ignored, sync skip.
+(def- check-r11-h1-seq2 () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (cr (e/train-create (o/recording-driver -1) "r11b" c x (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (good (e/make-windowdata (list 1 2 3 4 5 6 7 8) (list 2 3 4 5 6 7 8 9) nil nil))
+         (skip (e/make-windowdata (list 1 2 3 4 5 6 7 8) (repeat-ints 8 -100) nil nil))
+         (s0 (e/train-step-pretrain d eng good 0.001 t))
+         (s1 (e/train-step-pretrain (cdr (cdr s0)) (car (cdr s0)) good 0.001 t))
+         (s2 (e/train-step-pretrain (cdr (cdr s1)) (car (cdr s1)) skip 0.001 t))
+         (s3 (e/train-step-pretrain (cdr (cdr s2)) (car (cdr s2)) skip 0.001 t))
+         (synced (e/train-sync (cdr (cdr s3)) (car (cdr s3))))
+         (m (e/train-last-metrics (car (cdr synced))))
+         (ef (car (cdr synced)))
+         (b0 (e/slot-bytes (e/trainengine-slot0 ef)))
+         (b1 (e/slot-bytes (e/trainengine-slot1 ef))))
+    (sum (list (eqi "r11 h1 s2 step0" (car s0) 0)
+               (eqi "r11 h1 s2 step1" (car s1) 0)
+               (eqi "r11 h1 s2 step2 skip" (car s2) 0)
+               (eqi "r11 h1 s2 step3 skip" (car s3) 0)
+               (eqi "r11 h1 s2 sync" (car synced) 0)
+               (eqi "r11 h1 s2 sync tokens" (e/metric-int m 'valid-tokens) 0)
+               (eqi "r11 h1 s2 sync skip" (e/metric-int m 'step-skipped) 1)
+               (eqi "r11 h1 s2 sync window" (e/metric-int m 'window-id) 3)
+               (eqi "r11 h1 s2 sync valid" (e/metric-int m 'metrics-valid) 1)
+               (chk "r11 h1 s2 slot0 is skip" (e/slot-is-skip (e/trainengine-slot0 ef) 2))
+               (chk "r11 h1 s2 slot1 is skip" (e/slot-is-skip (e/trainengine-slot1 ef) 3))
+               (chk "r11 h1 s2 slot1 skip byte" (= (at b1 68) 1))
+               (chk "r11 h1 s2 slot1 tokens zero" (= (at b1 56) 0))))))
+
+;; R11 H1 sequence 3: skip after nonfinite optimizer readback zeroes slot.
+(def- check-r11-h1-seq3 () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (cr (e/train-create (o/recording-driver -1) "r11c" c x (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (skip (e/make-windowdata (list 1 2 3 4 5 6 7 8) (repeat-ints 8 -100) nil nil))
+         (osc (map-put (map-put (map-put (map) 'found-nonfinite 1.0) 'loss 3.5) 'optim-step 5.0))
+         (d1 (o/recording-driver-with-reads d osc))
+         (s0 (e/train-step-pretrain d1 eng skip 0.001 t))
+         (m0 (e/train-last-metrics (car (cdr s0))))
+         (e0 (car (cdr s0)))
+         (b0 (e/slot-bytes (e/trainengine-slot0 e0)))
+         (b1 (e/slot-bytes (e/trainengine-slot1 e0))))
+    (sum (list (eqi "r11 h1 s3 step" (car s0) 0)
+               (eqi "r11 h1 s3 tokens" (e/metric-int m0 'valid-tokens) 0)
+               (eqi "r11 h1 s3 skip" (e/metric-int m0 'step-skipped) 1)
+               (eqi "r11 h1 s3 found" (e/metric-int m0 'found-nonfinite) 0)
+               (eqi "r11 h1 s3 optim" (e/metric-int m0 'optim-step) 5)
+               (eqi "r11 h1 s3 window" (e/metric-int m0 'window-id) 0)
+               (eqi "r11 h1 s3 valid" (e/metric-int m0 'metrics-valid) 1)
+               (chk "r11 h1 s3 loss zero" (f64= (e/metric-float m0 'loss) 0.0))
+               (chk "r11 h1 s3 slot0 is skip" (e/slot-is-skip (e/trainengine-slot0 e0) 0))
+               (chk "r11 h1 s3 loss bytes zero" (and (= (at b0 0) 0) (= (at b0 7) 0)))
+               (chk "r11 h1 s3 found bytes zero" (= (at b0 64) 0))
+               (chk "r11 h1 s3 optim bytes five" (= (at b0 48) 5))
+               (chk "r11 h1 s3 slot1 zeroed" (= (at b1 72) 0))))))
+
+;; R11 H1 sequence 4: skipped, load weights, sync reflects post-load.
+(def- check-r11-h1-seq4 () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (n (e/train-logical-elements (car (p/train-tensor-tables c x))))
+         (cr (e/train-create (o/recording-driver -1) "r11d" c x (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (skip (e/make-windowdata (list 1 2 3 4 5 6 7 8) (repeat-ints 8 -100) nil nil))
+         (s0 (e/train-step-pretrain d eng skip 0.001 t))
+         (lw (e/train-load-weights-f32 (cdr (cdr s0)) (car (cdr s0)) (repeat-floats n 0.0)))
+         (synced (e/train-sync (cdr (cdr lw)) (car (cdr lw))))
+         (m (e/train-last-metrics (car (cdr synced))))
+         (ef (car (cdr synced)))
+         (b0 (e/slot-bytes (e/trainengine-slot0 ef)))
+         (b1 (e/slot-bytes (e/trainengine-slot1 ef))))
+    (sum (list (eqi "r11 h1 s4 step skip" (car s0) 0)
+               (eqi "r11 h1 s4 load" (car lw) 0)
+               (eqi "r11 h1 s4 sync" (car synced) 0)
+               (eqi "r11 h1 s4 sync tokens" (e/metric-int m 'valid-tokens) 0)
+               (eqi "r11 h1 s4 sync skip" (e/metric-int m 'step-skipped) 0)
+               (eqi "r11 h1 s4 sync window" (e/metric-int m 'window-id) 0)
+               (eqi "r11 h1 s4 sync valid" (e/metric-int m 'metrics-valid) 0)
+               (chk "r11 h1 s4 slot0 not skip" (not (e/slot-is-skip (e/trainengine-slot0 ef) 0)))
+               (chk "r11 h1 s4 slot0 skip byte zero" (= (at b0 68) 0))
+               (chk "r11 h1 s4 slot1 still zero" (= (at b1 72) 0))))))
+
+;; R11 H1: per-slot skipped records with exact 80-byte contents.
+(def- check-r11-h1 () -> i64 !io
+  (sum (list (check-r11-h1-seq1) (check-r11-h1-seq2)
+             (check-r11-h1-seq3) (check-r11-h1-seq4))))
+
+;; R11 M1: wrap, underflow, adjacent, and second-pointer range checks.
+(def- check-r11-m1 () -> i64 !io
+  (let* ((d0 (o/recording-driver -1))
+         (setup (o/driver-submit d0 "m"
+                   (list (o/module-op "train-core" "")
+                         (o/op-alloc "m/slab" 4096 nil))))
+         (d (cdr setup))
+         (base (o/driver-ptr d "m/slab"))
+         (wrap (o/driver-submit d "m"
+                  (list (o/op-memset "m/x" (o/arg-ptr 18446744073709551612) 8 0 'comp))))
+         (under4 (o/driver-submit d "m"
+                    (list (o/op-memset "m/x" (o/arg-ptr (- base 1)) 4 0 'comp))))
+         (under16 (o/driver-submit d "m"
+                     (list (o/op-memset "m/x" (o/arg-ptr (- base 8)) 16 0 'comp))))
+         (setup2 (o/driver-submit d0 "m"
+                    (list (o/module-op "train-core" "")
+                          (o/op-alloc "m/slab" 4096 nil)
+                          (o/op-alloc "m/caller" 16 nil))))
+         (d2 (cdr setup2))
+         (base2 (o/driver-ptr d2 "m/slab"))
+         (adj (same-addr-driver d2 "m/caller" (+ base2 4096)))
+         (adjacent (o/driver-submit adj "m"
+                      (list (o/op-memset "m/x" (o/arg-ptr (+ base2 4096)) 8 0 'comp))))
+         (far (+ base2 1000000))
+         (d2d-bad2 (o/driver-submit d "m"
+                      (list (o/make-op 'copy-d2d "m/x" "" nil nil 0 'comp
+                                 (list (o/arg-ptr far) (o/arg-ptr (- base 1)))
+                                 (map-put (map) 'bytes 4) "" nil 0))))
+         (d2d-bad1 (o/driver-submit d "m"
+                      (list (o/make-op 'copy-d2d "m/x" "" nil nil 0 'comp
+                                 (list (o/arg-ptr (- base 1)) (o/arg-ptr far))
+                                 (map-put (map) 'bytes 4) "" nil 0))))
+         (d2d-good (o/driver-submit d "m"
+                      (list (o/make-op 'copy-d2d "m/x" "" nil nil 0 'comp
+                                 (list (o/arg-ptr far) (o/arg-ptr (+ far 4096)))
+                                 (map-put (map) 'bytes 4) "" nil 0))))
+         (other-end (o/driver-submit d "other"
+                     (list (o/op-memset "m/x" (o/arg-ptr (+ base 4095)) 4 0 'comp))))
+         (other-under (o/driver-submit d "other"
+                       (list (o/op-memset "m/x" (o/arg-ptr (- base 1)) 4 0 'comp))))
+         (other-wrap (o/driver-submit d "other"
+                      (list (o/op-memset "m/x" (o/arg-ptr 18446744073709551612) 8 0 'comp))))
+         (other-exact (o/driver-submit d "other"
+                       (list (o/op-memset "m/x" (o/arg-ptr 18446744073709551608) 8 0 'comp)))))
+    (sum (list (eqi "r11 m1 setup" (car setup) 0)
+               (eqi "r11 m1 wrap refused" (car wrap) -2)
+               (eqi "r11 m1 under4 refused" (car under4) -2)
+               (eqi "r11 m1 under16 refused" (car under16) -2)
+               (eqi "r11 m1 adjacent setup" (car setup2) 0)
+               (eqi "r11 m1 adjacent allowed" (car adjacent) 0)
+               (eqi "r11 m1 d2d second bad refused" (car d2d-bad2) -2)
+               (eqi "r11 m1 d2d first bad refused" (car d2d-bad1) -2)
+               (eqi "r11 m1 d2d both good allowed" (car d2d-good) 0)
+               (eqi "r12 m1 other end refused" (car other-end) -2)
+               (eqi "r12 m1 other under refused" (car other-under) -2)
+               (eqi "r12 m1 other wrap refused" (car other-wrap) -2)
+               (eqi "r12 m1 other exact refused" (car other-exact) -2)))))
+
+;; R11 M2 async: pin-out read waits first in the async step itself.
+(def- check-r11-m2-async () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (cr (e/train-create (o/recording-driver -1) "r11e" c x (dev)))
+         (eng (car (cdr cr))) (d (cdr (cdr cr)))
+         (good (e/make-windowdata (list 1 2 3 4 5 6 7 8) (list 2 3 4 5 6 7 8 9) nil nil))
+         (s0 (e/train-step-pretrain d eng good 0.001 t))
+         (s1 (e/train-step-pretrain (cdr (cdr s0)) (car (cdr s0)) good 0.001 t))
+         (old (map-put (map-put (map-put (map) 'valid-tokens 0.0) 'optim-step 0.0) 'loss 0.0))
+         (new (map-put (map-put (map-put (map-put (map) 'valid-tokens 8.0) 'optim-step 1.0) 'loss 1.5) 'step-skipped 0.0))
+         (er (make-eventreads (cdr (cdr s1)) old new))
+         (s2 (e/train-step-pretrain er (car (cdr s1)) good 0.001 nil))
+         (m2 (e/train-last-metrics (car (cdr s2)))))
+    (sum (list (eqi "r11 m2 async step0" (car s0) 0)
+               (eqi "r11 m2 async step1" (car s1) 0)
+               (eqi "r11 m2 async step2" (car s2) 0)
+               (eqi "r11 m2 async window" (e/metric-int m2 'window-id) 0)
+               (eqi "r11 m2 async tokens" (e/metric-int m2 'valid-tokens) 8)
+               (eqi "r11 m2 async optim" (e/metric-int m2 'optim-step) 1)
+               (eqi "r11 m2 async skip" (e/metric-int m2 'step-skipped) 0)
+               (eqi "r11 m2 async valid" (e/metric-int m2 'metrics-valid) 1)
+               (chk "r11 m2 async loss" (f64= (e/metric-float m2 'loss) 1.5))))))
+
+;; The fault query remembers a caller stream only when caller work
+;; may be running on it. The host fill rides no stream and the copy
+;; is the first caller operation, so refusing either one forgets the
+;; stream and destroy skips it while freeing everything live. Once
+;; the copy lands, a failed device clear still gets its drain, and
+;; that successful drain is exactly what lets the engine forget
+;; the stream again.
+(def- check-r11-l1-fault () -> i64 !io
+  (let* ((mc (moe-cfg 64 4 2 128 128 0 0 0 0))
+         (w (list (sp 65536 (me/moe-weight-bytes 4 256 128 0)) (sp 0 0)
+                  (sp 131072 (me/moe-weight-bytes 4 128 128 0)) (sp 0 0)
+                  (sp 0 0) (sp 0 0) (sp 0 0) (sp 0 0) (sp 0 0)))
+         (mcr (me/moe-create (o/recording-driver -1) "fq" mc (sp 0 0) (dev)))
+         (meng (car (cdr mcr))) (md (cdr (cdr mcr)))
+         (mbound (me/moe-set-weights md meng w (me/make-callctx 0 7 3 7 nil)))
+         (nmb (o/recordingdriver-count (cdr (cdr mbound))))
+         (mcr2 (me/moe-create (o/recording-driver nmb) "fq2" mc (sp 0 0) (dev)))
+         (eng2 (car (cdr mcr2))) (d2 (cdr (cdr mcr2)))
+         (bound2 (me/moe-set-weights d2 eng2 w (me/make-callctx 0 7 3 7 nil)))
+         (q1 (me/moe-query-fault (cdr (cdr bound2)) (car (cdr bound2))
+                                 (me/make-callctx 0 7 21 7 nil)))
+         (s1 (me/moeengine-caller-streams (car (cdr (cdr q1)))))
+         (n1 (o/recordingdriver-count (cdr (cdr (cdr q1)))))
+         (dest1 (me/moe-destroy (cdr (cdr (cdr q1))) (car (cdr (cdr q1)))))
+         (seg1 (drop-ops (chron (cdr (cdr dest1))) n1))
+         (mcr3 (me/moe-create (o/recording-driver (fx+ nmb 1)) "fq3" mc (sp 0 0) (dev)))
+         (eng3 (car (cdr mcr3))) (d3 (cdr (cdr mcr3)))
+         (bound3 (me/moe-set-weights d3 eng3 w (me/make-callctx 0 7 3 7 nil)))
+         (q2 (me/moe-query-fault (cdr (cdr bound3)) (car (cdr bound3))
+                                 (me/make-callctx 0 7 22 7 nil)))
+         (s2 (me/moeengine-caller-streams (car (cdr (cdr q2)))))
+         (n2 (o/recordingdriver-count (cdr (cdr (cdr q2)))))
+         (dest2 (me/moe-destroy (cdr (cdr (cdr q2))) (car (cdr (cdr q2)))))
+         (seg2 (drop-ops (chron (cdr (cdr dest2))) n2))
+         (mcr4 (me/moe-create (o/recording-driver (fx+ nmb 2)) "fq4" mc (sp 0 0) (dev)))
+         (eng4 (car (cdr mcr4))) (d4 (cdr (cdr mcr4)))
+         (bound4 (me/moe-set-weights d4 eng4 w (me/make-callctx 0 7 3 7 nil)))
+         (q3 (me/moe-query-fault (cdr (cdr bound4)) (car (cdr bound4))
+                                 (me/make-callctx 0 7 23 7 nil)))
+         (s3 (me/moeengine-caller-streams (car (cdr (cdr q3)))))
+         (n3 (o/recordingdriver-count (cdr (cdr (cdr q3)))))
+         (dest3 (me/moe-destroy (cdr (cdr (cdr q3))) (car (cdr (cdr q3)))))
+         (seg3 (drop-ops (chron (cdr (cdr dest3))) n3)))
+    (sum (list (eqi "fault host fill refused code" (car q1) 3)
+               (chk "fault host fill refused forgotten" (null s1))
+               (eqi "fault host fill refused destroy" (car dest1) 0)
+               (eqi "fault host fill refused clean"
+                    (o/driver-live-count (cdr (cdr dest1))) 0)
+               (chk "fault host fill refused skips stream"
+                    (not (has-caller-handle seg1 21)))
+               (eqi "fault copy refused code" (car q2) 3)
+               (chk "fault copy refused forgotten" (null s2))
+               (eqi "fault copy refused destroy" (car dest2) 0)
+               (eqi "fault copy refused clean"
+                    (o/driver-live-count (cdr (cdr dest2))) 0)
+               (chk "fault copy refused skips stream"
+                    (not (has-caller-handle seg2 22)))
+               (eqi "fault clear failed code" (car q3) 3)
+               (chk "fault clear failed drained and forgotten" (null s3))
+               (eqi "fault clear failed destroy" (car dest3) 0)
+               (eqi "fault clear failed clean"
+                    (o/driver-live-count (cdr (cdr dest3))) 0)
+               (chk "fault clear failed destroy skips drained stream"
+                    (not (has-caller-handle seg3 23)))))))
+
+;; R11: slot records, range checks, async order, and drain lists.
+(def- check-r11 () -> i64 !io
+  (sum (list (check-r11-h1) (check-r11-m1) (check-r11-m2-async) (check-r11-l1-fault))))
+
+;; Index of the last operation with a kind, name and stream, or -1.
+(def- last-op-index ((xs (list o/Op)) (k sym) (n str) (st sym)) -> i64
+  (last-op-index-go xs k n st 0 -1))
+
+;; Last-operation scan over the remaining operations.
+(def- last-op-index-go ((xs (list o/Op)) (k sym) (n str) (st sym)
+                        (i i64) (acc i64)) -> i64
+  (cond ((null xs) acc)
+        ((and (eq (o/op-kind (car xs)) k) (equal (o/op-name (car xs)) n)
+              (eq (o/op-stream (car xs)) st))
+         (last-op-index-go (cdr xs) k n st (fx+ i 1) i))
+        (t (last-op-index-go (cdr xs) k n st (fx+ i 1) acc))))
+
+;; A driver whose context owns its host memory, as CUDA does. Once the
+;; context is released, a host free simply fails, so a destroy that
+;; leaves one for after the release can never finish on any retry.
+(struct CtxHost (inner o/RecordingDriver) (released bool))
+
+;; Submits operations one at a time under the context-ownership rule.
+(def- ctxhost-submit ((d CtxHost) (owner str) (xs (list o/Op)))
+  -> (pair i64 CtxHost)
+  (cond
+    ((null xs) (cons 0 d))
+    ((and (ctxhost-released d) (eq (o/op-kind (car xs)) 'host-free))
+     (cons -1 d))
+    (t (let ((r (o/driver-submit (ctxhost-inner d) owner (list (car xs)))))
+         (if (fx= (car r) 0)
+           (ctxhost-submit
+             (make-ctxhost (cdr r)
+                           (or (ctxhost-released d)
+                               (eq (o/op-kind (car xs)) 'ctx-release)))
+             owner (cdr xs))
+           (cons (car r) (make-ctxhost (cdr r) (ctxhost-released d))))))))
+
+;; The context-owning driver binds no capabilities.
+(impl (o/GpuDriver CtxHost)
+  ;; Refuses host frees after the context release, records the rest.
+  (def driver-submit ((d CtxHost) (owner str) (xs (list o/Op)))
+    -> (pair i64 CtxHost)
+    (ctxhost-submit d owner xs))
+  ;; Module pinning lives in the recording driver.
+  (def driver-has-module ((d CtxHost) (n str)) -> bool
+    (o/driver-has-module (ctxhost-inner d) n))
+  ;; Live objects live there too.
+  (def driver-live-count ((d CtxHost)) -> i64 (o/driver-live-count (ctxhost-inner d)))
+  ;; Readback values pass through.
+  (def driver-read ((d CtxHost) (n str)) -> (map sym f64)
+    (o/driver-read (ctxhost-inner d) n))
+  ;; Addresses and handles pass through at full width.
+  (def driver-ptr ((d CtxHost) (n str)) -> int (o/driver-ptr (ctxhost-inner d) n))
+  ;; Generation passes through as well.
+  (def driver-gen ((d CtxHost) (n str)) -> i64 (o/driver-gen (ctxhost-inner d) n))
+  ;; Size passes through too.
+  (def driver-size ((d CtxHost) (n str)) -> i64 (o/driver-size (ctxhost-inner d) n)))
+
+;; A create whose first drain fails quarantines its seven objects, and
+;; the registry still has to recover. The attempt consumes the slot's
+;; generation, so the next create takes fresh names beside the
+;; quarantine instead of colliding with it on a healthy driver.
+(def- check-failed-create-generation () -> i64 !io
+  (let* ((bad (e/train-create-preset (o/recording-driver 8) (e/empty-registry)
+                                     (dev) 0 0 1 8 1 0 0 0 0))
+         (good (e/train-create-preset (cdr (cdr bad)) (car (cdr bad))
+                                      (dev) 0 0 1 8 1 0 0 0 0))
+         (gone (e/train-registry-destroy (cdr (cdr good)) (car (cdr good))
+                                         (car good)))
+         (rolled (e/train-create-preset (o/recording-driver 1) (e/empty-registry)
+                                        (dev) 0 0 1 8 1 0 0 0 0))
+         (retry (e/train-create-preset (cdr (cdr rolled)) (car (cdr rolled))
+                                       (dev) 0 0 1 8 1 0 0 0 0)))
+    (sum (list (eqi "first drain failure code" (car bad) -7)
+               (eqi "quarantine keeps seven objects"
+                    (o/driver-live-count (cdr (cdr bad))) 7)
+               (eqi "next create takes generation two" (car good) 131072)
+               (chk "quarantined context stays put"
+                    (not (= (o/driver-ptr (cdr (cdr good)) "train-0-1/ctx") 0)))
+               (chk "new engine has its own context"
+                    (not (= (o/driver-ptr (cdr (cdr good)) "train-0-2/ctx") 0)))
+               (eqi "new engine destroys cleanly" (car gone) 0)
+               (eqi "only the quarantine remains"
+                    (o/driver-live-count (cdr (cdr gone))) 7)
+               (eqi "slab failure code" (car rolled) -4)
+               (eqi "clean rollback also consumes its generation"
+                    (car retry) 131072)))))
+
+;; Destroy drains the host-to-device stream first, then frees every
+;; context-owned host buffer, dumped and pinned alike, before it
+;; releases the context that owns them.
+(def- check-destroy-host-before-ctx () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (n (e/train-logical-elements (car (p/train-tensor-tables c x))))
+         (cr (e/train-create (make-ctxhost (o/recording-driver -1) nil)
+                             "ctxown" c x (dev)))
+         (dumped (e/train-dump-weights-f32 (cdr (cdr cr)) (car (cdr cr)) "host" n))
+         (n0 (o/recordingdriver-count (ctxhost-inner (cdr (cdr dumped)))))
+         (gone (e/train-destroy (cdr (cdr dumped)) (car (cdr dumped))))
+         (seg (drop-ops (chron (ctxhost-inner (cdr (cdr gone)))) n0))
+         (ctx (op-index seg 'ctx-release "ctxown/ctx" 'none)))
+    (sum (list (eqi "context-owning create" (car cr) 0)
+               (eqi "context-owning dump" (car dumped) 0)
+               (chk "destroy drains h2d first"
+                    (and (eq (o/op-kind (at seg 0)) 'sync)
+                         (equal (o/op-name (at seg 0)) "ctxown/h2d")
+                         (eq (o/op-stream (at seg 0)) 'h2d)))
+               (chk "destroy drains compute second"
+                    (and (eq (o/op-kind (at seg 1)) 'sync)
+                         (equal (o/op-name (at seg 1)) "ctxown/comp")))
+               (chk "dumped host free precedes context release"
+                    (and (fx>= (op-index seg 'host-free "host" 'none) 0)
+                         (fx< (op-index seg 'host-free "host" 'none) ctx)))
+               (chk "last pinned host free precedes context release"
+                    (fx< (op-index seg 'host-free "ctxown/pin-osc1" 'none) ctx))
+               (eqi "context release ends destroy" ctx (fx- (len seg) 1))
+               (eqi "strict context destroy succeeds" (car gone) 0)
+               (chk "strict destroy does not close"
+                    (and (not (e/trainengine-closing (car (cdr gone))))
+                         (e/trainengine-destroyed (car (cdr gone)))))
+               (eqi "strict destroy leaks nothing"
+                    (o/driver-live-count (cdr (cdr gone))) 0)))))
+
+;; Readback values from an earlier nonfinite step, distinctive enough
+;; that any field an ignored window kept would show up at once.
+(def- stale-nonfinite-reads () -> (map sym f64)
+  (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put
+    (map) 'loss 2.5) 'z-loss 0.5) 'kl-mean 0.25) 'clip-frac 0.75)
+    'grad-norm 9.0) 'optim-step 3.0) 'valid-tokens 8.0)
+    'found-nonfinite 1.0) 'step-skipped 1.0))
+
+;; An all-ignored probe runs no work, so its metrics are the zeroed skip
+;; record for its own window. The earlier step's loss, floats and
+;; nonfinite flag must not leak through, and there is no probe to apply.
+(def- check-ignored-probe-metrics () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (cr (e/train-create (o/recording-driver -1) "ignored" c x (dev)))
+         (d (o/recording-driver-with-reads (cdr (cdr cr))
+                                           (stale-nonfinite-reads)))
+         (good (e/make-windowdata (list 1 2 3 4 5 6 7 8)
+                                  (list 2 3 4 5 6 7 8 9) nil nil))
+         (skip (e/make-windowdata (list 1 2 3 4 5 6 7 8)
+                                  (repeat-ints 8 -100) nil nil))
+         (step (e/train-step-pretrain d (car (cdr cr)) good 0.001 t))
+         (before (e/train-last-metrics (car (cdr step))))
+         (probe (e/train-step-fwd-bwd-only (cdr (cdr step)) (car (cdr step)) skip))
+         (m (e/train-last-metrics (car (cdr probe))))
+         (n0 (o/recordingdriver-count (cdr (cdr probe))))
+         (applied (e/train-apply-optim-only (cdr (cdr probe)) (car (cdr probe))
+                                            0.001)))
+    (sum (list (eqi "nonfinite step" (car step) 0)
+               (eqi "earlier step found nonfinite"
+                    (e/metric-int before 'found-nonfinite) 1)
+               (chk "earlier step carried a loss"
+                    (f64= (e/metric-float before 'loss) 2.5))
+               (eqi "ignored probe" (car probe) 0)
+               (chk "ignored loss is zero" (f64= (e/metric-float m 'loss) 0.0))
+               (chk "ignored floats are all zero"
+                    (and (f64= (e/metric-float m 'z-loss) 0.0)
+                         (f64= (e/metric-float m 'kl-mean) 0.0)
+                         (f64= (e/metric-float m 'clip-frac) 0.0)
+                         (f64= (e/metric-float m 'grad-norm) 0.0)))
+               (eqi "ignored found is zero" (e/metric-int m 'found-nonfinite) 0)
+               (eqi "ignored skip is one" (e/metric-int m 'step-skipped) 1)
+               (eqi "ignored valid is one" (e/metric-int m 'metrics-valid) 1)
+               (eqi "ignored tokens are zero" (e/metric-int m 'valid-tokens) 0)
+               (eqi "ignored window is its own" (e/metric-int m 'window-id) 1)
+               (eqi "ignored optim step survives" (e/metric-int m 'optim-step) 3)
+               (eqi "ignored probe holds no probe"
+                    (e/trainengine-pend-probe (car (cdr probe))) 0)
+               (eqi "apply with zero tokens refused" (car applied) -1)
+               (eqi "refused apply does no driver work"
+                    (o/recordingdriver-count (cdr (cdr applied))) n0)))))
+
+;; Probe microbatches share slot zero, so the second input copy waits
+;; for the first one's event. Discarding then clears the pending probe
+;; well enough for an ordinary step, with nothing left to discard.
+(def- check-probe-order-and-discard () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 0 0 1 8 2 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (cr (e/train-create (o/recording-driver -1) "pr" c x (dev)))
+         (n0 (o/recordingdriver-count (cdr (cdr cr))))
+         (data (e/make-windowdata (repeat-ints 16 1) (repeat-ints 16 2) nil nil))
+         (probe (e/train-step-fwd-bwd-only (cdr (cdr cr)) (car (cdr cr)) data))
+         (seg (drop-ops (chron (cdr (cdr probe))) n0))
+         (waits (count-kind seg 'event-sync))
+         (wait (op-index seg 'event-sync "pr/h2d0" 'comp))
+         (discarded (e/train-discard-grads (cdr (cdr probe)) (car (cdr probe))))
+         (n1 (o/recordingdriver-count (cdr (cdr discarded))))
+         (again (e/train-discard-grads (cdr (cdr discarded))
+                                       (car (cdr discarded))))
+         (step (e/train-step-pretrain (cdr (cdr discarded))
+                                      (car (cdr discarded)) data 0.001 t)))
+    (sum (list (eqi "two-microbatch probe" (car probe) 0)
+               (eqi "probe holds its probe"
+                    (e/trainengine-pend-probe (car (cdr probe))) 1)
+               (eqi "exactly one h2d0 wait between microbatches"
+                    waits 1)
+               (chk "h2d0 wait follows the first record"
+                    (fx< (op-index seg 'event-rec "pr/h2d0" 'comp) wait))
+               (chk "h2d0 wait precedes the second input"
+                    (and (fx< (op-index seg 'copy-h2d "input" 'comp) wait)
+                         (fx< wait (last-op-index seg 'copy-h2d "input" 'comp))))
+               (eqi "second input is microbatch one"
+                    (o/op-int (at seg (last-op-index seg 'copy-h2d "input" 'comp))
+                              'microbatch) 1)
+               (eqi "discard" (car discarded) 0)
+               (eqi "discard clears the pending probe"
+                    (e/trainengine-pend-probe (car (cdr discarded))) 0)
+               (eqi "second discard refused" (car again) -1)
+               (eqi "refused discard does no driver work"
+                    (o/recordingdriver-count (cdr (cdr again))) n1)
+               (eqi "ordinary step after discard" (car step) 0)))))
+
+;; Tuning a large model fills the slab, and creation restores it before
+;; training. The RoPE tables therefore upload twice, with the second
+;; pair landing after the slab was zeroed again.
+(def- check-rope-reload-after-tuning () -> i64 !io
+  (let* ((c (cdr (p/train-preset-config 1 0 1 8 1 0 0 0 0 0)))
+         (x (p/at-compute-plan c))
+         (cr (e/train-create (o/recording-driver -1) "tuned" c x (dev)))
+         (log (chron (cdr (cdr cr))))
+         (reset (last-op-index log 'memset "slab" 'comp)))
+    (sum (list (eqi "tuned create" (car cr) 0)
+               (chk "tuned slab really is large"
+                    (fx>= (p/train-plan-field x 'total-slab-bytes) 67108864))
+               (eqi "cosine table uploads twice" (count-name log "rope-cos") 2)
+               (eqi "sine table uploads twice" (count-name log "rope-sin") 2)
+               (chk "tuning seed ran" (fx> (count-name log "k_init_slice_bf16") 0))
+               (chk "first RoPE precedes the slab reset"
+                    (fx< (op-index log 'copy-h2d "rope-cos" 'comp) reset))
+               (chk "RoPE reload follows the slab reset"
+                    (and (fx< reset (last-op-index log 'copy-h2d "rope-cos" 'comp))
+                         (fx< (last-op-index log 'copy-h2d "rope-cos" 'comp)
+                              (last-op-index log 'copy-h2d "rope-sin" 'comp))))))))
+
+;; Two small recording-driver contracts. Zero valid tokens still encode
+;; an honest optimizer scalar block, and a raw range that crosses into
+;; one buffer stays refused even when later buffers are disjoint.
+(def- check-zero-scalars-and-overlap () -> i64 !io
+  (let* ((setup (o/driver-submit (o/recording-driver -1) "m"
+                  (list (o/op-alloc "m/first" 4096 nil)
+                        (o/op-alloc "m/second" 4096 nil))))
+         (d (cdr setup))
+         (base (o/driver-ptr d "m/second"))
+         (crossing (o/driver-submit d "m"
+                     (list (o/op-memset "m/x" (o/arg-ptr (- base 4)) 8 0 'comp))))
+         (adjacent (o/driver-submit d "m"
+                     (list (o/op-memset "m/x" (o/arg-ptr (- base 8)) 8 0 'comp)))))
+    (sum (list (chk "zero-token optimizer scalars exact"
+                    (equal (tr/train-opt-scalar-words 0.001 7 0)
+                           (list 981668463 0 7 0 0 0 0 0
+                                 0 0 0 0 0 0 0 0)))
+               (eqi "overlap setup" (car setup) 0)
+               (eqi "earlier overlap is remembered" (car crossing) -2)
+               (eqi "disjoint neighbour still fits" (car adjacent) 0)))))
+
+;; Failed creation, context ownership, ignored probes and the small
+;; ordering contracts around them.
+(def- check-recovery-contracts () -> i64 !io
+  (sum (list (check-failed-create-generation)
+             (check-destroy-host-before-ctx)
+             (check-ignored-probe-metrics)
+             (check-probe-order-and-discard)
+             (check-rope-reload-after-tuning)
+             (check-zero-scalars-and-overlap))))
+
+;; Runs the first half of the suite and fails the process on any mismatch.
+(def xa-cli-main () -> void (!io !ffi)
+  (let ((n (sum (list (dig-sorted-check) (check-m1-order)
+                      (check-l2-validations) (check-l3-mode)
+                      (check-train-plan) (check-train-edges) (check-moe-plan)
+                      (check-routing) (check-train-engine) (check-moe-engine)
+                      (check-strict-and-ffi) (check-ptx-matrix)
+                      (check-exact-ops) (check-r6-skip) (check-r6-isolate)
+                      (check-r6-short) (check-r6-strict) (check-r8) (check-r9) (check-r10)
+                      (check-r11) (check-recovery-contracts)))))
+    (if (fx= n 0)
+      (print "PASS engine_train_moe exact PTX launches, strict drivers, and engine policy (part 1)\n")
+      (error (cat "engine_train_moe_test failed: " (str n))))))

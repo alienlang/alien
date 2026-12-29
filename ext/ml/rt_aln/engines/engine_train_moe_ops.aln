@@ -1,0 +1,1486 @@
+;;; engine_train_moe_ops.aln -- Driver operations, strict recording driver, MoE routing.
+;;;
+;;; Engines never call a driver library and never store a closure. They build
+;;; ordinary operation records, and a driver that implements the
+;;; effect-polymorphic GpuDriver trait runs them in order. A pure recording
+;;; driver and a hardware driver behind !ffi therefore share one engine:
+;;; the effect parameter picks up whichever capabilities the driver needs,
+;;; and nothing in engine state holds a callback.
+;;;
+;;; A launch record is the launch itself, not a sketch of one. It carries
+;;; the module name, all three grid and block dimensions, shared memory,
+;;; the stream, and every kernel argument in entry order with its PTX type.
+;;; Copies toward the device carry their host words, so a driver never has
+;;; to guess where data came from. The launch generators live in
+;;; engine_train_moe_train.aln and engine_train_moe_moe.aln.
+
+(module engine_train_moe_ops
+  (import engine_train_moe_plan :as pl)
+  (import train_ptx_all :as tptx)
+  (import train_ptx_fa2_sm80_opt :as fa2o)
+  (export GpuDriver driver-status-unknown driver-submit
+          driver-has-module driver-live-count driver-read
+          driver-timing-mark driver-call-timings
+          driver-ptr driver-gen driver-size recording-driver-with-reads
+          recording-driver-with-timings
+          Arg make-arg arg-ty arg-base arg-value
+          arg-slab arg-ptr arg-null arg-tmap arg-s32 arg-u64 arg-f32 arg-f32-bits
+          Op make-op op-kind op-name op-module op-grid op-block op-smem
+          op-stream op-args op-ints op-text op-data op-stream-handle
+          op-int op-valid ops-on-caller-stream
+          op-simple op-launch op-gemm op-alloc op-copy-h2d op-copy-d2h
+          op-memset fold-ints recording-driver
+          RecordingDriver make-recordingdriver recordingdriver-fail-at
+          recordingdriver-count recordingdriver-live recordingdriver-modules
+          recordingdriver-log recordingdriver-allocs recordingdriver-sizes
+          recordingdriver-dead recordingdriver-gens recordingdriver-next
+          recordingdriver-next-gen recordingdriver-reads recordingdriver-timings
+          Device make-device device-arch device-sms device-total device-free
+          device-ctx device-fa3
+          train-module-ops module-op cdiv3 narrow-int host-memset
+          Route make-route route-idx route-w route-fault
+          Dispatch make-dispatch dispatch-counts dispatch-offsets
+          dispatch-padded dispatch-tile-offsets dispatch-tile-map
+          dispatch-slot-map dispatch-padded-slot-map dispatch-inv
+          dispatch-fault moe-route moe-dispatch-plan moe-aux-loss
+          moe-pack-w4-host)
+
+  ;; One kernel argument. A slab pointer carries a byte offset into the
+  ;; submitting engine's slab, a ptr carries a full-width absolute address,
+  ;; null is an explicit null pointer, and scalars use base none. The value
+  ;; is an exact int, because addresses and sizes above 2^60 are ordinary
+  ;; device addresses and must not narrow through a 61-bit fixnum.
+  (struct Arg (ty sym) (base sym) (value int))
+
+  ;; One driver operation. Launches name their module, grid, block, shared
+  ;; memory, stream and arguments. The stream symbol names the role, while
+  ;; stream-handle carries the caller's full-width handle when the role is
+  ;; caller (zero is a legal default-stream handle, so the role matters).
+  ;; Data holds little-endian 32-bit host words for copies toward the
+  ;; device, and text holds emitted PTX for a module the engine can emit.
+  (struct Op
+    (kind sym) (name str) (module str) (grid (list i64)) (block (list i64))
+    (smem i64) (stream sym) (args (list Arg)) (ints (map sym i64)) (text str)
+    (data (list int)) (stream-handle int))
+
+  ;; What the engine needs to know about a device before it admits a plan.
+  ;; Byte counts and the context handle are exact ints for the same reason
+  ;; argument values are. The fa3 field carries the generation bits the
+  ;; caller's device probe settled on.
+  (struct Device
+    (arch i64) (sms i64) (total int) (free int) (ctx int) (fa3 i64))
+
+  ;; The ambiguous submission status. The operation may already have
+  ;; been enqueued on its target stream even though the driver is
+  ;; reporting a failure, so callers have to drain that stream before
+  ;; they free anything the operation could touch.
+  (def driver-status-unknown () -> i64 2)
+
+  ;; A driver runs operations for one named engine in order and stops at the
+  ;; first failure. It resolves slab offsets, streams and named objects
+  ;; against that engine, and it pins a named PTX module from the carried
+  ;; text when the engine emitted it, or from its own emitters when the
+  ;; module sits outside the roots this engine may import. The effect
+  ;; parameter is the whole point: a hardware implementation binds !ffi,
+  ;; the recording driver binds nothing, and callers inherit exactly the
+  ;; capabilities of the driver they were handed.
+  ;;
+  ;; A submission status is a promise about enqueueing, not just a code.
+  ;; Zero means the driver accepted every operation it was given.
+  ;; Driver-status-unknown means the outcome is ambiguous, because the
+  ;; failing operation may already have been enqueued on its target
+  ;; stream. Any other non-zero status means the driver rejected the
+  ;; failing operation before enqueueing it, so that operation will
+  ;; never run. A hardware driver that cannot tell which of those
+  ;; happened must say driver-status-unknown, since forgetting a
+  ;; stream that may hold work could free memory underneath it.
+  ;;
+  ;; Host timings belong to one call, never to a device buffer, so
+  ;; they travel on their own channel beside driver-read. The engine
+  ;; marks wall-begin once its arguments validate, submit-begin after
+  ;; the wait that frees the slot it will reuse, and submit-end as
+  ;; soon as the work is enqueued and before any wait for that work.
+  ;; Driver-call-timings then answers for the call those marks
+  ;; bracketed: step-wall-ms runs from wall-begin to the question
+  ;; itself, host-submit-us covers only the two submit marks, and
+  ;; gpu-event-ms is the owner's t0-to-t1 event time when the call
+  ;; recorded and finished both events. A driver-read answer holds
+  ;; device data alone, because a pinned slot can describe a window
+  ;; from two calls ago while the call that just ran needs its own
+  ;; times. The defaults time nothing, which suits a driver with no
+  ;; clock, and a wrapper that wants its inner times forwards both
+  ;; methods.
+  (trait (GpuDriver a !e)
+    (driver-submit ((d a) (owner str) (ops (list Op))) -> (pair i64 a) !e)
+    (driver-has-module ((d a) (name str)) -> bool !e)
+    (driver-live-count ((d a)) -> i64 !e)
+    (driver-read ((d a) (name str)) -> (map sym f64) !e)
+    ;; One timing mark of the current call, as the trait note defines.
+    (def driver-timing-mark ((d a) (owner str) (phase sym)) -> a !e d)
+    ;; The bracketed call's own host timings, apart from any buffer.
+    (def driver-call-timings ((d a) (owner str)) -> (map sym f64) !e (map))
+    (driver-ptr ((d a) (name str)) -> int !e)
+    (driver-gen ((d a) (name str)) -> i64 !e)
+    (driver-size ((d a) (name str)) -> i64 !e))
+
+  ;; Folds integer pairs into a map.
+  (def fold-ints ((rows (list (pair sym i64))) (acc (map sym i64))) -> (map sym i64)
+    (if (null rows)
+      acc
+      (fold-ints (cdr rows) (map-put acc (car (car rows)) (cdr (car rows))))))
+
+  ;; Reads an integer field of an operation.
+  (def op-int ((o Op) (k sym)) -> i64 (map-get-or (op-ints o) k 0))
+
+  ;; Ceiling division for a positive divisor. A zero numerator stays zero,
+  ;; and callers keep negative shapes out long before a grid is built.
+  (def cdiv3 ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; A slab pointer argument at a byte offset.
+  (def arg-slab ((off i64)) -> Arg (make-arg 'u64 'slab off))
+  ;; An absolute pointer argument. Zero becomes an explicit null, so a
+  ;; missing optional pointer is visible instead of masquerading as one.
+  (def arg-ptr ((p int)) -> Arg (if (= p 0) (arg-null) (make-arg 'u64 'ptr p)))
+  ;; A null pointer argument.
+  (def arg-null () -> Arg (make-arg 'u64 'null 0))
+  ;; A 128-byte tensor-map descriptor passed by value, named by its slot.
+  (def arg-tmap ((slot sym)) -> Arg (make-arg 'b8 slot 128))
+  ;; A signed 32-bit scalar argument.
+  (def arg-s32 ((v i64)) -> Arg (make-arg 's32 'none v))
+  ;; An unsigned 64-bit scalar argument, for element counts above 2^31.
+  (def arg-u64 ((v int)) -> Arg (make-arg 'u64 'none v))
+  ;; An f32 scalar argument, rounded once from the f64 the caller holds.
+  (def arg-f32 ((x f64)) -> Arg (arg-f32-bits (fxand (f64->f32-bits x) 4294967295)))
+  ;; An f32 argument from its exact bit pattern.
+  (def arg-f32-bits ((u i64)) -> Arg (make-arg 'f32 'none (fxand u 4294967295)))
+
+  ;; A simple named operation with integer fields.
+  (def op-simple ((kind sym) (name str) (ints (map sym i64))) -> Op
+    (make-op kind name "" nil nil 0 'none nil ints "" nil 0))
+
+  ;; An allocation operation. Byte counts are checked positive by the
+  ;; driver, and the address comes back through driver-ptr.
+  (def op-alloc ((name str) (bytes i64) (host bool)) -> Op
+    (op-simple (if host 'host-alloc 'alloc) name (map-put (map) 'bytes bytes)))
+
+  ;; A kernel launch with its real grid, block, shared memory and arguments.
+  (def op-launch ((module str) (name str) (grid (list i64)) (block (list i64))
+                  (smem i64) (stream sym) (args (list Arg)) (ints (map sym i64))) -> Op
+    (make-op 'launch name module grid block smem stream args ints "" nil 0))
+
+  ;; A row-major GEMM, Y[M,N] = alpha * op(A) @ op(B) + beta * Y, where ta
+  ;; and tb say whether each operand is stored transposed. Strides are in
+  ;; elements, dtype 0 is BF16 and 1 is FP8 E4M3 with the two inverse-scale
+  ;; pointers after the matrices, and alpha and beta travel as f32 bits so
+  ;; they round exactly once.
+  (def op-gemm ((name str) (m i64) (n i64) (k i64) (ta i64) (tb i64)
+                (lda i64) (ldb i64) (ldc i64) (dtype i64) (alpha f64) (beta f64)
+                (args (list Arg)) (ints (map sym i64))) -> Op
+    (make-op 'gemm name "" nil nil 0 'comp args
+             (fold-ints (list (cons 'm m) (cons 'n n) (cons 'k k) (cons 'ta ta)
+                              (cons 'tb tb) (cons 'lda lda) (cons 'ldb ldb)
+                              (cons 'ldc ldc) (cons 'dtype dtype)
+                              (cons 'alpha (fxand (f64->f32-bits alpha) 4294967295))
+                              (cons 'beta (fxand (f64->f32-bits beta) 4294967295)))
+                        ints)
+             "" nil 0))
+
+  ;; A host-to-device copy. The words are the payload, little-endian, and
+  ;; the byte count may end mid-word for BF16 tensors.
+  (def op-copy-h2d ((name str) (dst Arg) (bytes i64) (words (list int))
+                    (stream sym) (ints (map sym i64))) -> Op
+    (make-op 'copy-h2d name "" nil nil 0 stream (list dst)
+             (map-put ints 'bytes bytes) "" words 0))
+
+  ;; A device-to-host copy into a named host buffer the driver owns.
+  (def op-copy-d2h ((name str) (src Arg) (bytes i64) (stream sym)
+                    (ints (map sym i64))) -> Op
+    (make-op 'copy-d2h name "" nil nil 0 stream (list src)
+             (map-put ints 'bytes bytes) "" nil 0))
+
+  ;; A byte fill of a device range.
+  (def op-memset ((name str) (dst Arg) (bytes i64) (value i64) (stream sym)) -> Op
+    (make-op 'memset name "" nil nil 0 stream (list dst)
+             (fold-ints (list (cons 'bytes bytes) (cons 'value value)) (map))
+             "" nil 0))
+
+  ;; Moves every operation the generators put on the main stream onto one
+  ;; caller stream, keeping its exact handle. Engine-owned streams such as
+  ;; shared stay where they are, because only the fork and join may touch
+  ;; them from the caller's side and those already ride the main role.
+  (def ops-on-caller-stream ((xs (list Op)) (handle int)) -> (list Op)
+    (ops-on-caller-stream-go xs handle nil))
+
+  ;; Caller-stream binding, accumulated in reverse.
+  (def- ops-on-caller-stream-go ((xs (list Op)) (handle int) (acc (list Op)))
+    -> (list Op)
+    (if (null xs)
+      (reverse acc)
+      (ops-on-caller-stream-go
+        (cdr xs) handle
+        (cons (if (eq (op-stream (car xs)) 'main)
+                (op-with-stream-handle (op-with-stream (car xs) 'caller) handle)
+                (car xs))
+              acc))))
+
+  ;; Operation kinds a driver understands. Anything else is a bug in the
+  ;; engine, so the recording driver refuses it instead of recording it.
+  (def- known-kind ((k sym)) -> bool
+    (or (eq k 'ctx) (eq k 'ctx-release) (eq k 'alloc) (eq k 'free)
+        (eq k 'host-alloc) (eq k 'host-free) (eq k 'lt) (eq k 'lt-del)
+        (eq k 'stream) (eq k 'stream-del) (eq k 'event) (eq k 'event-del)
+        (eq k 'event-rec) (eq k 'event-sync) (eq k 'stream-wait) (eq k 'sync)
+        (eq k 'module)
+        (eq k 'set-attr) (eq k 'launch) (eq k 'gemm) (eq k 'memset)
+        (eq k 'copy-h2d) (eq k 'copy-d2h) (eq k 'copy-d2d)
+        (eq k 'graph-del) (eq k 'graph-launch) (eq k 'capture-begin)
+        (eq k 'capture-end) (eq k 'host-memset) (eq k 'tma-2d) (eq k 'tma-3d)))
+
+  ;; Operation kinds that bring a driver object to life. A finished capture
+  ;; creates its graph, which is why capture-end belongs here.
+  (def- creates ((k sym)) -> bool
+    (or (eq k 'alloc) (eq k 'host-alloc) (eq k 'stream) (eq k 'event)
+        (eq k 'capture-end) (eq k 'lt) (eq k 'ctx)))
+
+  ;; Operation kinds that retire a driver object.
+  (def- destroys ((k sym)) -> bool
+    (or (eq k 'free) (eq k 'host-free) (eq k 'stream-del) (eq k 'event-del)
+        (eq k 'graph-del) (eq k 'lt-del) (eq k 'ctx-release)))
+
+  ;; True when one argument is well formed. Absolute pointers are never
+  ;; zero or negative, a null is explicit, and scalars fit their PTX type.
+  (def- arg-valid ((a Arg)) -> bool
+    (cond
+      ((eq (arg-base a) 'ptr)
+       (and (eq (arg-ty a) 'u64) (> (arg-value a) 0)
+            (<= (arg-value a) 18446744073709551615)))
+      ((eq (arg-base a) 'slab) (and (eq (arg-ty a) 'u64) (>= (arg-value a) 0)))
+      ((eq (arg-base a) 'null) (and (eq (arg-ty a) 'u64) (= (arg-value a) 0)))
+      ((eq (arg-ty a) 'b8) (= (arg-value a) 128))
+      ((not (eq (arg-base a) 'none)) nil)
+      ((eq (arg-ty a) 's32)
+       (and (>= (arg-value a) -2147483648) (<= (arg-value a) 2147483647)))
+      ((eq (arg-ty a) 'f32)
+       (and (>= (arg-value a) 0) (<= (arg-value a) 4294967295)))
+      ((eq (arg-ty a) 'u64)
+       (and (>= (arg-value a) 0) (<= (arg-value a) 18446744073709551615)))
+      (t nil)))
+
+  ;; True when every argument is well formed.
+  (def- args-valid ((xs (list Arg))) -> bool
+    (cond ((null xs) t) ((arg-valid (car xs)) (args-valid (cdr xs))) (t nil)))
+
+  ;; True for three positive dimensions within the device limits. A grid
+  ;; dimension and a block dimension are both checked here, so a generator
+  ;; that drops y or z cannot slip a two-element list past the driver.
+  (def- dims-valid ((xs (list i64)) (cap i64)) -> bool
+    (and (fx= (len xs) 3)
+         (fx> (at xs 0) 0) (fx> (at xs 1) 0) (fx> (at xs 2) 0)
+         (fx<= (at xs 0) cap) (fx<= (at xs 1) 65535) (fx<= (at xs 2) 65535)))
+
+  ;; True when the payload words exactly cover the byte count.
+  (def- data-valid ((o Op)) -> bool
+    (let ((n (len (op-data o))) (b (op-int o 'bytes)))
+      (and (fx> b 0) (fx<= b (fx* 4 n)) (fx> b (fx* 4 (fx- n 1))))))
+
+  ;; True when a (module, kernel) pair names a kernel the emitters
+  ;; actually emit. The table is kept in sync with the launch generators,
+  ;; and the test suite rechecks every training entry against the live
+  ;; emitted PTX, so a renamed entry fails immediately.
+  (def- kernel-known ((m str) (n str)) -> bool
+    (has-str (cond ((equal m "train-core")
+             (list "k_add_bf16" "k_add_rmsnorm_fwd" "k_chunked_grpo_fwd_bwd"
+                   "k_chunked_logprob_only" "k_chunked_xent_zloss_fwd_bwd"
+                   "k_embed_bwd_atomic" "k_embed_bwd_sorted" "k_embed_fwd"
+                   "k_flat_adamw_commit" "k_flat_adamw_validate"
+                   "k_flat_grad_norm_finish" "k_flat_grad_norm_part"
+                   "k_init_optim_state" "k_init_slice_bf16" "k_init_slice_f32"
+                   "k_invalidate_optim_bounds"
+                   "k_qknorm_fwd" "k_reduce_row_metrics" "k_reset_window_state"
+                   "k_rmsnorm_bwd_add" "k_rmsnorm_bwd_add_nogamma"
+                   "k_rmsnorm_bwd_reduce_gamma" "k_rmsnorm_fwd"
+                   "k_rope_bwd_pack_fast" "k_rope_bwd_qknorm_pack" "k_rope_inplace"
+                   "k_swiglu_bwd" "k_swiglu_fwd"))
+            ((equal m "train-fa2")
+             (list "k_fa2_bwd_dkv_d128" "k_fa2_bwd_dkv_d64_fast"
+                   "k_fa2_bwd_dkv_dq_d128" "k_fa2_bwd_dq_d128"
+                   "k_fa2_bwd_dq_d64_fast" "k_fa2_bwd_preprocess"
+                   "k_fa2_fwd_d128" "k_fa2_fwd_d64_fast"))
+            ((equal m "train-fa3")
+             (list "k_fa3_bwd_dkv_d128_sm90" "k_fa3_bwd_dkv_d64_sm90"
+                   "k_fa3_bwd_dkv_dq_d128_sm90" "k_fa3_bwd_dkv_dq_d64_sm90"
+                   "k_fa3_fwd_d128_sm90" "k_fa3_fwd_d64_sm90"))
+            ((equal m "train-fp8")
+             (list "k_fp8_add_rmsnorm_fwd_amax" "k_fp8_quant_1d_e4m3"
+                   "k_fp8_quant_1d_e5m2" "k_fp8_reduce_amax_bf16"
+                   "k_fp8_rmsnorm_fwd_amax" "k_fp8_swiglu_bwd_amax"
+                   "k_fp8_swiglu_fwd_amax" "k_fp8_transpose_quant_e4m3_rm0"
+                   "k_fp8_transpose_quant_e4m3_rm1" "k_fp8_transpose_quant_e5m2_rm1"
+                   "k_fp8_zero_f32"))
+            ((equal m "moe-core")
+             (list "amoe_aux_loss_finalize_kernel" "amoe_aux_loss_part_kernel"
+                   "amoe_combine_bf16_kernel" "amoe_dispatch_c1_kernel"
+                   "amoe_dispatch_s1_hist_kernel" "amoe_dispatch_s2a_scan_kernel"
+                   "amoe_dispatch_s2b_merge_kernel" "amoe_dispatch_s2c_offsets_kernel"
+                   "amoe_dispatch_s2d_tilemap_kernel" "amoe_dispatch_s3_rank_kernel"
+                   "amoe_pack_w4_kernel" "amoe_permute_m40_kernel"
+                   "amoe_permute_prefill_kernel" "amoe_quant_dense_bf16_to_fp8_kernel"
+                   "amoe_quant_fp8_per_token_kernel" "amoe_router_topk_kernel"
+                   "amoe_splitk_reduce_down_kernel" "amoe_splitk_reduce_swiglu_kernel"))
+            ((equal m "moe-sm80-bf16")
+             (list "amoe_shared_bf16_dn_kernel" "amoe_shared_bf16_gu_kernel"
+                   "amoe_shared_down_tc_bm16_kernel" "amoe_shared_down_tc_bm64_kernel"
+                   "amoe_shared_gate_up_tc_bm16_kernel" "amoe_shared_gate_up_tc_bm64_kernel"
+                   "amoe_sm80_bf16_down_prefill64_kernel" "amoe_sm80_bf16_down_tm16_p0_kernel"
+                   "amoe_sm80_bf16_down_tm16_p1_kernel" "amoe_sm80_bf16_gate_up_prefill64_kernel"
+                   "amoe_sm80_bf16_gate_up_tm16_g0_kernel" "amoe_sm80_bf16_gate_up_tm16_g1_kernel"
+                   "amoe_sm80_gemv_b1_down_kernel" "amoe_sm80_gemv_b1_gate_up_kernel"))
+            ((equal m "moe-sm80-quant")
+             (list "amoe_sm80_quant_down_tm16_p0_dt1_kernel" "amoe_sm80_quant_down_tm16_p0_dt2_kernel"
+                   "amoe_sm80_quant_down_tm16_p0_dt3_kernel" "amoe_sm80_quant_down_tm16_p1_dt1_kernel"
+                   "amoe_sm80_quant_down_tm16_p1_dt2_kernel" "amoe_sm80_quant_down_tm16_p1_dt3_kernel"
+                   "amoe_sm80_quant_down_tm64_p0_dt1_kernel" "amoe_sm80_quant_down_tm64_p0_dt2_kernel"
+                   "amoe_sm80_quant_down_tm64_p0_dt3_kernel"
+                   "amoe_sm80_quant_gate_up_tm16_g0_dt1_b0_kernel"
+                   "amoe_sm80_quant_gate_up_tm16_g0_dt1_b1_kernel"
+                   "amoe_sm80_quant_gate_up_tm16_g0_dt2_b0_kernel"
+                   "amoe_sm80_quant_gate_up_tm16_g0_dt3_b0_kernel"
+                   "amoe_sm80_quant_gate_up_tm16_g1_dt1_b0_kernel"
+                   "amoe_sm80_quant_gate_up_tm16_g1_dt1_b1_kernel"
+                   "amoe_sm80_quant_gate_up_tm16_g1_dt2_b0_kernel"
+                   "amoe_sm80_quant_gate_up_tm16_g1_dt3_b0_kernel"
+                   "amoe_sm80_quant_gate_up_tm64_g0_dt1_b0_kernel"
+                   "amoe_sm80_quant_gate_up_tm64_g0_dt1_b1_kernel"
+                   "amoe_sm80_quant_gate_up_tm64_g0_dt2_b0_kernel"
+                   "amoe_sm80_quant_gate_up_tm64_g0_dt3_b0_kernel"))
+            ((equal m "moe-sm90")
+             (list "amoe_sm90_bf16_down_prefill64_1wg_kernel"
+                   "amoe_sm90_bf16_down_prefill64_2wg_kernel"
+                   "amoe_sm90_bf16_gate_up_prefill64_kernel"
+                   "amoe_sm90_fp8_down_prefill64_1wg_b128_kernel"
+                   "amoe_sm90_fp8_down_prefill64_1wg_pc_kernel"
+                   "amoe_sm90_fp8_down_prefill64_2wg_b128_kernel"
+                   "amoe_sm90_fp8_down_prefill64_2wg_pc_kernel"
+                   "amoe_sm90_fp8_gate_up_prefill64_b128_kernel"
+                   "amoe_sm90_fp8_gate_up_prefill64_pc_kernel"))
+            (t nil))
+      n))
+
+  ;; True when no slab argument of the operation reaches past the
+  ;; address space with the operation's byte count added.
+  (def- slab-fits ((o Op)) -> bool
+    (slab-fits-go (op-args o) (op-int o 'bytes)))
+
+  ;; Slab bound check over the remaining arguments. Offsets and byte
+  ;; counts must be nonnegative, and their sum must not overflow the
+  ;; signed 64-bit address space, because device address arithmetic
+  ;; would wrap silently past it.
+  (def- slab-fits-go ((xs (list Arg)) (bytes i64)) -> bool
+    (cond ((null xs) t)
+          ((eq (arg-base (car xs)) 'slab)
+           (and (>= (arg-value (car xs)) 0)
+                (fx>= bytes 0)
+                (<= (+ (arg-value (car xs)) bytes) 9223372036854775807)
+                (slab-fits-go (cdr xs) bytes)))
+          (t (slab-fits-go (cdr xs) bytes))))
+
+  ;; True when a tensor-map operation names a real descriptor slot and
+  ;; carries legal fields: the rank matches the kind, global extents and
+  ;; box sizes are positive, and the element size is BF16 or FP8.
+  (def- tma-valid ((o Op)) -> bool
+    (and (has-str (list "tmap-x64" "tmap-inter64" "tmap-wgu" "tmap-wd")
+                  (str (arg-base (car (op-args o)))))
+         (fx= (op-int o 'rank) (if (eq (op-kind o) 'tma-2d) 2 3))
+         (fx> (op-int o 'g0) 0) (fx> (op-int o 'g1) 0) (fx> (op-int o 'g2) 0)
+         (fx> (op-int o 'b0) 0) (fx> (op-int o 'b1) 0)
+         (fx>= (op-int o 's0) 0) (fx>= (op-int o 's1) 0)
+         (or (fx= (op-int o 'eb) 1) (fx= (op-int o 'eb) 2))))
+
+  ;; Structural validation every driver applies before touching hardware.
+  ;; Entry-level argument counts belong to the module registry, because
+  ;; only the pinned PTX knows them; this layer catches unknown kinds,
+  ;; missing objects, handle zero, bad dimensions and truncated payloads.
+  (def op-valid ((o Op) (live (list str)) (modules (list str))) -> bool
+    (and (known-kind (op-kind o)) (fx> (len (op-name o)) 0)
+         ;; An engine must bind its main-stream work before submission. A
+         ;; leftover main role would lose which caller stream orders it.
+         (not (eq (op-stream o) 'main))
+         (if (eq (op-stream o) 'caller)
+           (and (>= (op-stream-handle o) 0)
+                (<= (op-stream-handle o) 18446744073709551615))
+           (= (op-stream-handle o) 0))
+         (args-valid (op-args o))
+         (cond
+           ((eq (op-kind o) 'launch)
+            (and (has-str modules (op-module o))
+                 (kernel-known (op-module o) (op-name o))
+                 (dims-valid (op-grid o) 2147483647)
+                 (dims-valid (op-block o) 1024)
+                 (fx<= (fx* (fx* (at (op-block o) 0) (at (op-block o) 1))
+                            (at (op-block o) 2)) 1024)
+                 (fx>= (op-smem o) 0) (fx<= (op-smem o) 232448)
+                 (not (eq (op-stream o) 'none))))
+           ((eq (op-kind o) 'gemm)
+            (and (fx> (op-int o 'm) 0) (fx> (op-int o 'n) 0) (fx> (op-int o 'k) 0)
+                 (fx> (op-int o 'lda) 0) (fx> (op-int o 'ldb) 0)
+                 (fx> (op-int o 'ldc) 0)
+                 (or (fx= (op-int o 'ta) 0) (fx= (op-int o 'ta) 1))
+                 (or (fx= (op-int o 'tb) 0) (fx= (op-int o 'tb) 1))
+                 (or (fx= (op-int o 'dtype) 0) (fx= (op-int o 'dtype) 1))
+                 (fx= (len (op-args o)) (if (fx= (op-int o 'dtype) 1) 5 3))
+                 (ptrs-only (op-args o))))
+           ((or (eq (op-kind o) 'alloc) (eq (op-kind o) 'host-alloc))
+            (and (fx> (op-int o 'bytes) 0) (not (has-str live (op-name o)))))
+           ((creates (op-kind o)) (not (has-str live (op-name o))))
+           ((destroys (op-kind o)) (has-str live (op-name o)))
+           ((eq (op-kind o) 'copy-h2d)
+            (and (fx= (len (op-args o)) 1) (ptrs-only (op-args o)) (data-valid o)
+                 (slab-fits o)))
+           ((eq (op-kind o) 'copy-d2h)
+            (and (fx= (len (op-args o)) 1) (ptrs-only (op-args o))
+                 (has-str live (op-name o))
+                 (fx> (op-int o 'bytes) 0) (fx>= (op-int o 'dst-offset) 0)
+                 (slab-fits o)))
+           ((eq (op-kind o) 'copy-d2d)
+            (and (fx= (len (op-args o)) 2) (ptrs-only (op-args o))
+                 (fx> (op-int o 'bytes) 0) (slab-fits o)))
+           ((eq (op-kind o) 'memset)
+            (and (fx= (len (op-args o)) 1) (ptrs-only (op-args o))
+                 (fx> (op-int o 'bytes) 0)
+                 (fx>= (op-int o 'value) 0) (fx<= (op-int o 'value) 255)
+                 (slab-fits o)))
+           ((eq (op-kind o) 'graph-launch) (has-str live (op-name o)))
+           ((eq (op-kind o) 'host-memset)
+            (and (has-str live (op-name o)) (fx> (op-int o 'bytes) 0)
+                 (fx>= (op-int o 'value) 0) (fx<= (op-int o 'value) 255)))
+           ((eq (op-kind o) 'sync)
+            (or (eq (op-stream o) 'caller) (has-str live (op-name o))))
+           ((or (eq (op-kind o) 'event-rec) (eq (op-kind o) 'event-sync)
+                (eq (op-kind o) 'stream-wait) (eq (op-kind o) 'capture-begin))
+            (has-str live (op-name o)))
+           ((eq (op-kind o) 'set-attr)
+            (and (has-str modules (op-module o))
+                 (kernel-known (op-module o) (op-name o)) (fx> (op-int o 'attr) 0)))
+           ((eq (op-kind o) 'module) t)
+           ((or (eq (op-kind o) 'tma-2d) (eq (op-kind o) 'tma-3d))
+            (and (fx= (len (op-args o)) 2) (eq (arg-ty (car (op-args o))) 'b8)
+                 (ptrs-only (cdr (op-args o))) (tma-valid o)))
+           (t t))))
+
+  ;; True when every argument is a real pointer rather than a scalar or null.
+  (def- ptrs-only ((xs (list Arg))) -> bool
+    (cond ((null xs) t)
+          ((or (eq (arg-base (car xs)) 'ptr) (eq (arg-base (car xs)) 'slab))
+           (ptrs-only (cdr xs)))
+          (t nil)))
+
+  ;; True when a name is present.
+  (def- has-str ((xs (list str)) (s str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) s) t) (t (has-str (cdr xs) s))))
+
+  ;; Removes a name that is present.
+  (def- drop-str ((xs (list str)) (s str)) -> (list str) (drop-str-go xs s nil))
+
+  ;; Name removal, accumulated in reverse.
+  (def- drop-str-go ((xs (list str)) (s str) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc))
+          ((equal (car xs) s) (drop-str-go (cdr xs) s acc))
+          (t (drop-str-go (cdr xs) s (cons (car xs) acc)))))
+
+  ;; Test and dry-run driver. Fail-at names the global operation index that
+  ;; should fail, or -1 for no failure. Allocations and handles come from a
+  ;; bump cursor above 2^60, because a test that only ever sees small
+  ;; addresses cannot catch a 61-bit narrowing. Modules stay pinned across
+  ;; engines, as they do in a real process.
+  (struct RecordingDriver
+    (fail-at i64) (count i64) (live (list str)) (modules (list str))
+    (log (list Op)) (reads (map sym f64)) (allocs (map str int)) (next int)
+    (sizes (map str i64)) (dead (list str)) (gens (map str i64)) (next-gen i64)
+    (timings (map sym f64)))
+
+  ;; A fresh recording driver, optionally failing one operation index.
+  (def recording-driver ((fail-at i64)) -> RecordingDriver
+    (make-recordingdriver fail-at 0 nil nil nil (map) (map) 1152921504606846976 (map) nil (map) 1 (map)))
+
+  ;; Bytes an object occupies in the bump cursor. Handles get a page, and
+  ;; allocations get their size rounded up plus a guard page.
+  (def- object-span ((o Op)) -> int
+    (if (or (eq (op-kind o) 'alloc) (eq (op-kind o) 'host-alloc))
+      (+ (* (/ (+ (op-int o 'bytes) 4095) 4096) 4096) 4096)
+      4096))
+
+  ;; Applies one validated operation to the recording driver's bookkeeping.
+  (def- record-one ((d RecordingDriver) (o Op)) -> RecordingDriver
+    (let ((made (creates (op-kind o))) (gone (destroys (op-kind o))))
+      (make-recordingdriver
+        (recordingdriver-fail-at d) (fx+ (recordingdriver-count d) 1)
+        (cond (made (cons (op-name o) (recordingdriver-live d)))
+              (gone (drop-str (recordingdriver-live d) (op-name o)))
+              (t (recordingdriver-live d)))
+        (if (and (eq (op-kind o) 'module)
+                 (not (has-str (recordingdriver-modules d) (op-name o))))
+          (cons (op-name o) (recordingdriver-modules d))
+          (recordingdriver-modules d))
+        (cons o (recordingdriver-log d)) (recordingdriver-reads d)
+        (cond (made (map-put (recordingdriver-allocs d) (op-name o)
+                             (recordingdriver-next d)))
+              (gone (recordingdriver-allocs d))
+              (t (recordingdriver-allocs d)))
+        (if made
+          (+ (recordingdriver-next d) (object-span o))
+          (recordingdriver-next d))
+        (if (or (eq (op-kind o) 'alloc) (eq (op-kind o) 'host-alloc))
+          (map-put (recordingdriver-sizes d) (op-name o) (op-int o 'bytes))
+          (recordingdriver-sizes d))
+        (cond (gone (cons (op-name o) (recordingdriver-dead d)))
+              (made (drop-str (recordingdriver-dead d) (op-name o)))
+              (t (recordingdriver-dead d)))
+        (if made
+          (map-put (recordingdriver-gens d) (op-name o) (recordingdriver-next-gen d))
+          (recordingdriver-gens d))
+        (if made (fx+ (recordingdriver-next-gen d) 1) (recordingdriver-next-gen d))
+        (recordingdriver-timings d))))
+
+  ;; Slab or arena byte size for an owner, when the driver knows it.
+  ;; Standalone checks with no slab in flight skip bounds by design.
+  (def- owner-slab-size ((d RecordingDriver) (owner str)) -> i64
+    (cond ((has-str (recordingdriver-live d) (cat owner "/slab"))
+           (map-get-or (recordingdriver-sizes d) (cat owner "/slab") 0))
+          ((has-str (recordingdriver-live d) (cat owner "/arena"))
+           (map-get-or (recordingdriver-sizes d) (cat owner "/arena") 0))
+          (t -1)))
+
+  ;; True when every slab argument fits the owner allocation with the
+  ;; operation byte count added, using exact arithmetic that cannot wrap.
+  (def- slab-args-fit ((d RecordingDriver) (owner str) (o Op)) -> bool
+    (let ((sz (owner-slab-size d owner)))
+      (if (fx< sz 0)
+        t
+        (slab-args-fit-go (op-args o) sz (op-int o 'bytes)))))
+
+  ;; Slab argument bound check over the remaining arguments.
+  ;; Range end is checked as bytes <= sz - start, which never forms
+  ;; start + bytes and therefore cannot wrap; this also rejects the
+  ;; 1-past-end case (start + bytes == sz + 1) as a refusal.
+  (def- slab-args-fit-go ((xs (list Arg)) (sz i64) (bytes i64)) -> bool
+    (cond ((null xs) t)
+          ((eq (arg-base (car xs)) 'slab)
+           (and (>= (arg-value (car xs)) 0)
+                (fx>= bytes 0)
+                (<= (arg-value (car xs)) sz)
+                (<= bytes (- sz (arg-value (car xs))))
+                (slab-args-fit-go (cdr xs) sz bytes)))
+          (t (slab-args-fit-go (cdr xs) sz bytes))))
+
+  ;; Raw range end check for absolute pointers. The check is
+  ;; unconditional: ptr-args-fit validates every ptr for every owner,
+  ;; even one with no slab or arena of its own, so owner identity never
+  ;; decides whether a live buffer is checked. The first live buffer
+  ;; whose half-open range holds the pointer decides, in exact
+  ;; arithmetic, and the full range must fit there to the byte
+  ;; (p + bytes <= base + size), so base + 4095 with 4 bytes refuses in
+  ;; a 4096-byte slab. Base + 4096 with 1 byte starts at that slab's
+  ;; end rather than inside it, though, and the slab doesn't refuse a
+  ;; range that is disjoint from it. When no live buffer contains the
+  ;; pointer, the range must be disjoint from every one of them, which
+  ;; catches a range that starts before a buffer and crosses into it
+  ;; while still allowing an external or adjacent caller buffer. The
+  ;; address space itself is capped: p above 2^64 - 1 and any
+  ;; p + bytes above 2^64 - 1 are refusals, so a range ending at
+  ;; exactly 2^64 refuses just like one past it.
+  (def- ptr-fits-any ((d RecordingDriver) (p int) (bytes i64)) -> bool
+    (cond ((fx< bytes 0) nil)
+          ((< p 0) nil)
+          ((> p 18446744073709551615) nil)
+          ((> (+ p bytes) 18446744073709551615) nil)
+          (t (ptr-fits-go d (recordingdriver-live d) p bytes t))))
+
+  ;; One pass over the live names for the raw range check. Disjoint
+  ;; carries whether the range has avoided every earlier buffer that
+  ;; didn't contain the pointer. A containing buffer settles the
+  ;; answer under its own fit rule, while reaching the end means that
+  ;; disjoint is the answer. Non-buffer objects impose no constraint.
+  (def- ptr-fits-go ((d RecordingDriver) (names (list str)) (p int)
+                      (bytes i64) (disjoint bool)) -> bool
+    (if (null names)
+      disjoint
+      (let ((sz (map-get-or (recordingdriver-sizes d) (car names) -1))
+            (base (map-get-or (recordingdriver-allocs d) (car names) 0)))
+        (cond ((or (fx< sz 0) (= base 0))
+               (ptr-fits-go d (cdr names) p bytes disjoint))
+              ((and (>= p base) (< p (+ base sz)))
+               (<= (+ p bytes) (+ base sz)))
+              (t (ptr-fits-go d (cdr names) p bytes
+                   (and disjoint
+                        (or (<= (+ p bytes) base)
+                            (>= p (+ base sz))))))))))
+
+  ;; True when every raw pointer fits its allocation range end. The
+  ;; check runs for every owner, even one with no slab or arena, so a
+  ;; overrun of another owner's live buffer is still refused.
+  (def- ptr-args-fit ((d RecordingDriver) (owner str) (o Op)) -> bool
+    (ptr-args-fit-go d (op-args o) (op-int o 'bytes)))
+
+  ;; Raw pointer bound check over the remaining arguments.
+  (def- ptr-args-fit-go ((d RecordingDriver) (xs (list Arg)) (bytes i64)) -> bool
+    (cond ((null xs) t)
+          ((eq (arg-base (car xs)) 'ptr)
+           (and (ptr-fits-any d (arg-value (car xs)) bytes)
+                (ptr-args-fit-go d (cdr xs) bytes)))
+          (t (ptr-args-fit-go d (cdr xs) bytes))))
+
+  ;; True when the owner addresses with slab offsets, the training engine
+  ;; style. MoE instead names the arena, and its operations carry absolute
+  ;; arena pointers, so a raw pointer there is ordinary addressing.
+  (def- slab-owned ((d RecordingDriver) (owner str)) -> bool
+    (has-str (recordingdriver-live d) (cat owner "/slab")))
+
+  ;; True when every raw pointer argument addresses device memory from a
+  ;; slab-offset owner. Slab-owned launches and GEMMs and tensor maps speak
+  ;; in offsets only, so any absolute pointer names the slab, its guard
+  ;; page, or another engine's allocation, and is refused. Arena-style
+  ;; owners (MoE) and standalone checks are unaffected.
+  (def- ptr-arena-ok ((d RecordingDriver) (owner str) (o Op)) -> bool
+    (if (slab-owned d owner)
+      (no-ptr (op-args o))
+      t))
+
+  ;; True when no raw pointer argument remains.
+  (def- no-ptr ((xs (list Arg))) -> bool
+    (cond ((null xs) t)
+          ((eq (arg-base (car xs)) 'ptr) nil)
+          (t (no-ptr (cdr xs)))))
+
+  ;; True when every slab argument of a launch or GEMM points inside
+  ;; the owner slab, which the copy paths already guarantee with
+  ;; slab-args-fit but launches and GEMMs previously skipped.
+  (def- slab-ptrs-fit ((d RecordingDriver) (owner str) (o Op)) -> bool
+    (let ((sz (owner-slab-size d owner)))
+      (if (fx< sz 0)
+        t
+        (slab-ptrs-fit-go (op-args o) sz))))
+
+  ;; Launch slab pointer check over the remaining arguments.
+  (def- slab-ptrs-fit-go ((xs (list Arg)) (sz i64)) -> bool
+    (cond ((null xs) t)
+          ((eq (arg-base (car xs)) 'slab)
+           (and (>= (arg-value (car xs)) 0) (< (arg-value (car xs)) sz)
+                (slab-ptrs-fit-go (cdr xs) sz)))
+          (t (slab-ptrs-fit-go (cdr xs) sz))))
+
+  ;; Buffer byte bounds: host targets and slab copies must fit their
+  ;; allocations, and offset plus length must stay inside the address
+  ;; space. A dump or copy that reaches past its buffer is -2, never a
+  ;; silent overrun.
+  (def- bounds-ok ((d RecordingDriver) (owner str) (o Op)) -> bool
+    (cond ((eq (op-kind o) 'copy-d2h)
+           (let ((sz (map-get-or (recordingdriver-sizes d) (op-name o) 0)))
+             (and (has-str (recordingdriver-live d) (op-name o))
+                  (fx> (op-int o 'bytes) 0)
+                  (>= (op-int o 'dst-offset) 0)
+                  (<= (op-int o 'dst-offset) sz)
+                  (<= (op-int o 'bytes) (- sz (op-int o 'dst-offset)))
+                  (slab-args-fit d owner o)
+                  (ptr-args-fit d owner o))))
+          ((eq (op-kind o) 'host-memset)
+           (<= (op-int o 'bytes)
+               (map-get-or (recordingdriver-sizes d) (op-name o) 0)))
+          ((or (eq (op-kind o) 'copy-h2d) (eq (op-kind o) 'copy-d2d)
+               (eq (op-kind o) 'memset))
+           (and (slab-args-fit d owner o) (ptr-args-fit d owner o)))
+          ((or (eq (op-kind o) 'launch) (eq (op-kind o) 'gemm))
+           (and (slab-ptrs-fit d owner o) (ptr-arena-ok d owner o)))
+          ((or (eq (op-kind o) 'tma-2d) (eq (op-kind o) 'tma-3d))
+           (ptr-arena-ok d owner o))
+          (t t)))
+
+  ;; True when a raw pointer hits a freed allocation, which is a
+  ;; write-after-free even when the operation names a live object.
+  (def- ptr-hits-dead ((d RecordingDriver) (o Op)) -> bool
+    (ptr-hits-dead-go d (recordingdriver-dead d) (op-args o)))
+
+  ;; Dead interval check over the remaining dead names.
+  (def- ptr-hits-dead-go ((d RecordingDriver) (dead (list str)) (xs (list Arg))) -> bool
+    (cond ((null dead) nil)
+          ((ptr-hits-one d (car dead) xs) t)
+          (t (ptr-hits-dead-go d (cdr dead) xs))))
+
+  ;; True when a raw pointer falls in one freed object's interval.
+  ;; The end is checked as (p - base) < size, never base + size, so a
+  ;; base near the top of the address space cannot wrap the end.
+  (def- ptr-hits-one ((d RecordingDriver) (name str) (xs (list Arg))) -> bool
+    (let ((base (map-get-or (recordingdriver-allocs d) name 0))
+          (sz (map-get-or (recordingdriver-sizes d) name 4096)))
+      (if (or (= base 0) (fx<= sz 0))
+        nil
+        (ptr-hits-in d xs base sz))))
+
+  ;; Raw pointer interval check over the remaining arguments.
+  (def- ptr-hits-in ((d RecordingDriver) (xs (list Arg)) (base int) (sz i64)) -> bool
+    (cond ((null xs) nil)
+          ((eq (arg-base (car xs)) 'ptr)
+           (let ((p (arg-value (car xs))))
+             (if (and (>= p base) (< (- p base) sz)) t (ptr-hits-in d (cdr xs) base sz))))
+          (t (ptr-hits-in d (cdr xs) base sz))))
+
+  ;; Live-allocation lifetimes: a freed object stays dead until it is
+  ;; created again, and no later operation may touch it. Creations revive
+  ;; a dead name; every other kind that names a dead object is refused,
+  ;; which is use-after-free.
+  (def- lifetime-ok ((d RecordingDriver) (owner str) (o Op)) -> bool
+    (cond ((creates (op-kind o)) t)
+          ((and (has-str (recordingdriver-dead d) (op-name o))
+                (not (has-str (recordingdriver-live d) (op-name o)))) nil)
+          ((ptr-hits-dead d o) nil)
+          ((or (eq (op-kind o) 'launch) (eq (op-kind o) 'gemm)
+               (eq (op-kind o) 'copy-h2d) (eq (op-kind o) 'copy-d2h)
+               (eq (op-kind o) 'copy-d2d) (eq (op-kind o) 'memset)
+               (eq (op-kind o) 'tma-2d) (eq (op-kind o) 'tma-3d))
+           (and (not (and (has-str (recordingdriver-dead d) (cat owner "/slab"))
+                          (not (has-str (recordingdriver-live d) (cat owner "/slab")))))
+                (not (and (has-str (recordingdriver-dead d) (cat owner "/arena"))
+                          (not (has-str (recordingdriver-live d) (cat owner "/arena")))))))
+          (t t)))
+
+  ;; Stream ordering: work on an engine stream whose object was deleted is
+  ;; refused. Caller and none ride no engine object, and a stream that was
+  ;; never created stays allowed so standalone checks keep passing.
+  (def- stream-order-ok ((d RecordingDriver) (owner str) (o Op)) -> bool
+    (let ((s (op-stream o)))
+      (if (or (eq s 'h2d) (eq s 'comp) (eq s 'shared))
+        (let ((obj (cat owner "/" (str s))))
+          (not (and (has-str (recordingdriver-dead d) obj)
+                    (not (has-str (recordingdriver-live d) obj)))))
+        t)))
+
+  ;; Runs operations until one is invalid or injected to fail. An invalid
+  ;; operation returns -2 and records nothing, so an engine cannot mistake
+  ;; its own bug for a device failure it should quarantine. Both -2 and
+  ;; the injected -1 reject the operation before enqueueing it.
+  (def- record-all ((d RecordingDriver) (owner str) (ops (list Op))) -> (pair i64 RecordingDriver)
+    (cond
+      ((null ops) (cons 0 d))
+      ((not (op-valid (car ops) (recordingdriver-live d) (recordingdriver-modules d)))
+       (cons -2 d))
+      ((not (bounds-ok d owner (car ops))) (cons -2 d))
+      ((not (lifetime-ok d owner (car ops))) (cons -2 d))
+      ((not (stream-order-ok d owner (car ops))) (cons -2 d))
+      ((fx= (recordingdriver-count d) (recordingdriver-fail-at d))
+       (cons -1 (make-recordingdriver
+                  (recordingdriver-fail-at d) (fx+ (recordingdriver-count d) 1)
+                  (recordingdriver-live d) (recordingdriver-modules d)
+                  (cons (car ops) (recordingdriver-log d))
+                  (recordingdriver-reads d) (recordingdriver-allocs d)
+                  (recordingdriver-next d) (recordingdriver-sizes d)
+                  (recordingdriver-dead d) (recordingdriver-gens d)
+                  (recordingdriver-next-gen d) (recordingdriver-timings d))))
+      (t (record-all (record-one d (car ops)) owner (cdr ops)))))
+
+  ;; The recording driver binds no capabilities.
+  (impl (GpuDriver RecordingDriver)
+    ;; Submits operations in order, stopping at an invalid or injected one.
+    (def driver-submit ((d RecordingDriver) (owner str) (ops (list Op)))
+      -> (pair i64 RecordingDriver)
+      (if (fx= (len owner) 0) (cons -2 d) (record-all d owner ops)))
+    ;; True when a PTX module is already pinned in this process.
+    (def driver-has-module ((d RecordingDriver) (name str)) -> bool
+      (has-str (recordingdriver-modules d) name))
+    ;; Objects that still need retiring.
+    (def driver-live-count ((d RecordingDriver)) -> i64
+      (len (recordingdriver-live d)))
+    ;; Values a test wants the next device readback to produce.
+    (def driver-read ((d RecordingDriver) (name str)) -> (map sym f64)
+      (recordingdriver-reads d))
+    ;; Scripted timings need no clock, so a mark changes nothing here.
+    ;; A hardware driver stamps its monotonic clock at each mark.
+    (def driver-timing-mark ((d RecordingDriver) (owner str) (phase sym))
+      -> RecordingDriver
+      d)
+    ;; The scripted timings of the current call. They live in their
+    ;; own field, so a test can give a stale slot and the call that
+    ;; reuses it plainly different numbers.
+    (def driver-call-timings ((d RecordingDriver) (owner str)) -> (map sym f64)
+      (recordingdriver-timings d))
+    ;; The address or handle of a live named object, or zero when there is
+    ;; none. Callers must test that zero explicitly, because zero is truthy.
+    (def driver-ptr ((d RecordingDriver) (name str)) -> int
+      (if (has-str (recordingdriver-live d) name)
+        (map-get-or (recordingdriver-allocs d) name 0)
+        0))
+    ;; The allocation generation of a live named object, or zero when there
+    ;; is none. A reallocated name gets the next generation even when a
+    ;; driver reuses the same address, so ownership needs both.
+    (def driver-gen ((d RecordingDriver) (name str)) -> i64
+      (if (has-str (recordingdriver-live d) name)
+        (map-get-or (recordingdriver-gens d) name 0)
+        0))
+    ;; The byte size of a live named allocation, or zero when there is none.
+    (def driver-size ((d RecordingDriver) (name str)) -> i64
+      (if (has-str (recordingdriver-live d) name)
+        (map-get-or (recordingdriver-sizes d) name 0)
+        0)))
+
+  ;; A recording driver whose readbacks produce the given values.
+  (def recording-driver-with-reads ((d RecordingDriver) (reads (map sym f64))) -> RecordingDriver
+    (make-recordingdriver (recordingdriver-fail-at d) (recordingdriver-count d)
+                          (recordingdriver-live d) (recordingdriver-modules d)
+                          (recordingdriver-log d) reads
+                          (recordingdriver-allocs d) (recordingdriver-next d)
+                          (recordingdriver-sizes d) (recordingdriver-dead d)
+                          (recordingdriver-gens d) (recordingdriver-next-gen d)
+                          (recordingdriver-timings d)))
+
+  ;; A recording driver whose current call carries the given timings.
+  (def recording-driver-with-timings ((d RecordingDriver) (timings (map sym f64))) -> RecordingDriver
+    (make-recordingdriver (recordingdriver-fail-at d) (recordingdriver-count d)
+                          (recordingdriver-live d) (recordingdriver-modules d)
+                          (recordingdriver-log d) (recordingdriver-reads d)
+                          (recordingdriver-allocs d) (recordingdriver-next d)
+                          (recordingdriver-sizes d) (recordingdriver-dead d)
+                          (recordingdriver-gens d) (recordingdriver-next-gen d)
+                          timings))
+
+  ;; A module operation. Pinned modules carry no PTX, so creating a second
+  ;; engine does not pay to emit the same megabytes again.
+  (def module-op ((name str) (ptx str)) -> Op
+    (make-op 'module name "" nil nil 0 'none nil (map) ptx nil 0))
+
+  ;; Training PTX modules, emitted directly by the pure emitters. The caller
+  ;; passes which names are already pinned.
+  (def train-module-ops ((pinned (list str)) (fp8 bool) (fa3 bool)) -> (list Op)
+    (append
+      (list (module-op "train-core"
+                       (if (has-str pinned "train-core") "" (tptx/train-core-ptx-str)))
+            (module-op "train-fa2"
+                       (if (has-str pinned "train-fa2") ""
+                         (cat (tptx/train-fa2-ptx-str) (fa2o/train-fa2-sm80-opt-ptx-str)))))
+      (append (if fp8
+                (list (module-op "train-fp8"
+                                 (if (has-str pinned "train-fp8") "" (tptx/train-fp8-ptx-str))))
+                nil)
+              (if fa3
+                (list (module-op "train-fa3"
+                                 (if (has-str pinned "train-fa3") "" (tptx/train-fa3-sm90-ptx-str))))
+                nil))))
+
+  ;; Lossless narrowing of a bounded exact integer. Callers bounds-check
+  ;; first; this never truncates a value that fits a fixnum.
+  (def narrow-int ((v int)) -> i64
+    (cond ((< v 0) (fx- 0 (narrow-int (- 0 v))))
+          ((< v 1073741824) (f64->int (f64 v)))
+          (t (let* ((lo (mod v 1073741824)) (hi (/ (- v lo) 1073741824)))
+               (fx+ (fx* (f64->int (f64 hi)) 1073741824) (f64->int (f64 lo)))))))
+
+  ;; A byte fill of a named host buffer.
+  (def host-memset ((name str) (bytes i64) (value i64)) -> Op
+    (op-simple 'host-memset name
+               (fold-ints (list (cons 'bytes bytes) (cons 'value value)) (map))))
+
+  ;; Ceiling division under the name the routing code below already uses.
+  (def- cdiv ((a i64) (b i64)) -> i64 (cdiv3 a b))
+
+  ;; Top-k indices and weights for every token, plus a fault flag.
+  (struct Route (idx (list i64)) (w (list f64)) (fault i64))
+
+  ;; Deterministic dispatch metadata in token order.
+  (struct Dispatch
+    (counts (list i64)) (offsets (list i64)) (padded (list i64))
+    (tile-offsets (list i64)) (tile-map (list i64)) (slot-map (list i64))
+    (padded-slot-map (list i64)) (inv (list i64)) (fault i64))
+
+  ;; True for a NaN. Comparisons alone cannot say so, because every one of
+  ;; them is false for a NaN.
+  (def- nan-p ((x f64)) -> bool (not (f64= x x)))
+
+  ;; True for positive infinity. A finite value minus itself is zero and
+  ;; an infinity minus itself is not, which separates the two cleanly.
+  (def- pos-inf-p ((x f64)) -> bool
+    (and (f64> x 0.0) (not (f64= (- x x) 0.0))))
+
+  ;; True for negative infinity.
+  (def- neg-inf-p ((x f64)) -> bool
+    (and (f64< x 0.0) (not (f64= (- x x) 0.0))))
+
+  ;; An f64 rounded once to the nearest f32, exactly as the device stores
+  ;; every router value.
+  (def- f32 ((x f64)) -> f64 (f32-bits->f64 (fxand (f64->f32-bits x) 4294967295)))
+
+  ;; Floor, cvt.rmi semantics, for expf range reduction. The device floor
+  ;; differs from round to nearest whenever the fraction is at least one
+  ;; half, so host and device disagree unless both floor.
+  (def- rmi ((y f64)) -> i64
+    (let ((n0 (int y)))
+      (if (and (f64< y 0.0) (not (f64= y (f64 n0)))) (fx- n0 1) n0)))
+
+  ;; Two to a power in the f32 range, from its exact bit pattern.
+  (def- pow2f ((k i64)) -> f64 (f32-bits->f64 (fxshl (fx+ k 127) 23)))
+
+  ;; The reduced polynomial of the device expf, in the device's own f32
+  ;; step and constant order, with every operation rounded to f32.
+  (def- expf-q ((r f64)) -> f64
+    (expf-q-go r (list 1.9841269841269841e-4 1.3888888888888889e-3
+                       8.3333333333333333e-3 4.1666666666666667e-2
+                       1.6666666666666667e-1)
+              (f32 2.4801587301587302e-5)))
+
+  ;; Polynomial accumulation, highest coefficient first.
+  (def- expf-q-go ((r f64) (cs (list f64)) (q f64)) -> f64
+    (if (null cs)
+      q
+      (expf-q-go r (cdr cs) (f32 (+ (f32 (* q r)) (f32 (car cs)))))))
+
+  ;; The device compensated expf, step for step in f32: an f32 input, the
+  ;; 88.7228 overflow limits, add 0.5 then floor (cvt.rmi) range
+  ;; reduction, the compensated remainder, and scaling by two to the
+  ;; range power.
+  (def- expf ((x f64)) -> f64
+    (let ((x3 (f32 x)))
+      (cond
+        ((nan-p x3) (f64 "nan"))
+        ((not (f64< x3 88.72283935546875)) (f64 "inf"))
+        ((not (f64> x3 -88.72283935546875)) 0.0)
+        (t (let* ((k (rmi (f32 (+ (f32 (* x3 (f32 1.4426950408889634))) 0.5))))
+                 (fk (f32 (f64 k)))
+                 (t1 (f32 (+ x3 (f32 (* (- 0.0 fk) (f32 0.693145751953125))))))
+                 (t2 (f32 (* (- 0.0 fk) (f32 1.428605173714459e-06))))
+                 (t3 (f32 (* (- 0.0 fk) (f32 8.232974848740304e-13))))
+                 (r (f32 (+ (f32 (+ t1 t2)) t3)))
+                 (rlo (f32 (+ (f32 (+ (f32 (+ t1 (- 0.0 r))) t2)) t3)))
+                 (r2 (f32 (* r r)))
+                 (r2lo (f32 (- (* r r) r2)))
+                 (q (expf-q r))
+                 (s (f32 (+ 1.0 r)))
+                 (e1 (f32 (+ (f32 (- 1.0 s)) r)))
+                 (h (f32 (* 0.5 r2)))
+                 (s2 (f32 (+ s h)))
+                 (e2 (f32 (+ (f32 (- s s2)) h)))
+                 (t3q (f32 (* (f32 (* r2 r)) q)))
+                 (s3 (f32 (+ s2 t3q)))
+                 (e3 (f32 (+ (f32 (- s2 s3)) t3q)))
+                 (corr (f32 (+ (f32 (+ (f32 (+ e1 e2)) e3))
+                               (f32 (+ (f32 (* 0.5 r2lo)) (f32 (* rlo s3)))))))
+                 (p (f32 (+ s3 corr))))
+             (if (and (fx>= k -126) (fx<= k 127))
+               (f32 (* p (pow2f k)))
+               (let* ((k1 (if (and (fx< k 0) (not (fx= (fx* (fx/ k 2) 2) k)))
+                              (fx- (fx/ k 2) 1)
+                              (fx/ k 2)))
+                      (k2 (fx- k k1)))
+                 (f32 (* (f32 (* p (pow2f k1))) (pow2f k2))))))))))
+
+  ;; The device order-preserving key of an f32: NaN below negative
+  ;; infinity, signed zeros together, everything else in value order.
+  (def- ord32 ((x f64)) -> i64
+    (let* ((b (fxand (f64->f32-bits (f32 x)) 4294967295))
+           (mag (fxand b 2147483647)))
+      (cond ((fx> mag 2139095040) 0)
+            ((fx= mag 0) 2147483648)
+            ((not (fx= (fxand b 2147483648) 0)) (fx- 4294967295 b))
+            (t (fxor b 2147483648)))))
+
+  ;; True when score x at expert i outranks the incumbent under the
+  ;; device key. Rank keys carry the inverted expert index below the
+  ;; score, so equal scores keep the lower expert.
+  (def- outranks ((x f64) (i i64) (best f64) (bi i64)) -> bool
+    (let ((ox (ord32 x)) (ob (ord32 best)))
+      (or (fx> ox ob) (and (fx= ox ob) (fx< i bi)))))
+
+  ;; The index of the best remaining eligible score, or -1 when none is.
+  ;; Used experts and masked-out experts are never chosen.
+  (def- best-of ((scores (list f64)) (elig (list bool)) (used (list i64))
+                 (i i64) (bi i64) (bv f64)) -> i64
+    (cond
+      ((null scores) bi)
+      ((or (null elig) (not (car elig)) (has-i used i))
+       (best-of (cdr scores) (cdr elig) used (fx+ i 1) bi bv))
+      ((or (fx< bi 0) (outranks (car scores) i bv bi))
+       (best-of (cdr scores) (cdr elig) used (fx+ i 1) i (car scores)))
+      (t (best-of (cdr scores) (cdr elig) used (fx+ i 1) bi bv))))
+
+  ;; True when a list holds a value.
+  (def- has-i ((xs (list i64)) (v i64)) -> bool
+    (cond ((null xs) nil) ((fx= (car xs) v) t) (t (has-i (cdr xs) v))))
+
+  ;; The k best eligible indices in rank order. Fewer eligible experts
+  ;; than k ends the list there, which validation keeps unreachable.
+  (def- topk ((scores (list f64)) (elig (list bool)) (k i64) (used (list i64)))
+    -> (list i64)
+    (if (fx<= k 0)
+      (reverse used)
+      (let ((b (best-of scores elig used 0 -1 0.0)))
+        (if (fx< b 0)
+          (reverse used)
+          (topk scores elig (fx- k 1) (cons b used))))))
+
+  ;; Eligibility by expert group. With no grouping every expert is
+  ;; eligible; otherwise only experts in the kept groups are, and the
+  ;; device leaves the rest with the lowest rank of all, below NaN.
+  (def- group-elig ((scores (list f64)) (e i64) (ng i64) (tkg i64)) -> (list bool)
+    (if (or (fx<= ng 1) (fx<= tkg 0))
+      (repeat-true e)
+      (let* ((gsz (fx/ e ng)) (gs (group-scores scores 0 ng gsz nil))
+             (keep (topk gs (repeat-true ng) tkg nil)))
+        (elig-from e gsz keep nil))))
+
+  ;; A list of n true values.
+  (def- repeat-true ((n i64)) -> (list bool) (repeat-true-go n nil))
+
+  ;; True values, accumulated in reverse.
+  (def- repeat-true-go ((n i64) (acc (list bool))) -> (list bool)
+    (if (fx<= n 0) (reverse acc) (repeat-true-go (fx- n 1) (cons t acc))))
+
+  ;; Eligibility flags in expert order for the kept groups. The loop
+  ;; walks experts from high to low, pushing each flag, so the
+  ;; accumulator is already in expert order when it finishes.
+  (def- elig-from ((e i64) (gsz i64) (keep (list i64)) (acc (list bool)))
+    -> (list bool)
+    (if (fx<= e 0)
+      acc
+      (elig-from (fx- e 1) gsz keep
+                 (cons (has-i keep (fx/ (fx- e 1) gsz)) acc))))
+
+  ;; One score per expert group, accumulated in reverse. A group scores
+  ;; the f32 sum of its two best biased sigmoids, as on device.
+  (def- group-scores ((scores (list f64)) (g i64) (ng i64) (gsz i64)
+                      (acc (list f64))) -> (list f64)
+    (if (fx>= g ng)
+      (reverse acc)
+      (let* ((row (slice-list scores (fx* g gsz) gsz))
+             (two (topk row (repeat-true gsz) 2 nil)))
+        (group-scores scores (fx+ g 1) ng gsz
+                      (cons (f32 (+ (at row (at two 0)) (at row (at two 1)))) acc)))))
+
+  ;; A slice of a float list.
+  (def- slice-list ((xs (list f64)) (from i64) (n i64)) -> (list f64)
+    (slice-go (drop-f xs from) n nil))
+
+  ;; Slice accumulation, in reverse.
+  (def- slice-go ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+    (if (or (fx<= n 0) (null xs))
+      (reverse acc)
+      (slice-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Max-shifted softmax exponentials under the device policy. Any NaN, or a
+  ;; row whose best score is negative infinity, poisons the whole row;
+  ;; positive infinities share the mass evenly and everything else is zero.
+  ;; The shift uses the row's own maximum, so four logits of -1e35 still
+  ;; give four ones instead of an all-zero denominator.
+  (def- softmax-ex ((row (list f64))) -> (pair bool (list f64))
+    (let* ((mx (fmax-all row (f64 "-inf")))
+           (bad (or (row-nan row) (neg-inf-p mx))))
+      (cons bad
+            (map-f (lambda ((x f64)) -> f64
+                     (cond (bad (f64 "nan"))
+                           ((pos-inf-p mx) (if (pos-inf-p x) 1.0 0.0))
+                           (t (expf (f32 (- x mx))))))
+                   row))))
+
+  ;; One sigmoid, in the device's f32 steps. Infinities land on zero and
+  ;; one exactly, as on device.
+  (def- sigmoid ((x f64)) -> f64
+    (f32 (/ 1.0 (f32 (+ 1.0 (expf (f32 (- 0.0 (f32 x)))))))))
+
+  ;; Routes one token. Softmax ranks raw logits; sigmoid ranks biased
+  ;; sigmoids but weights by the unbiased ones, which is the whole point of
+  ;; the bias. A poisoned row keeps deterministic indices (a NaN ranks
+  ;; last) and returns NaN weights, while infinities keep the finite
+  ;; weights the device kernels produce. Sigmoid renormalization divides by
+  ;; the selected sum plus norm-eps, exactly as the router kernel does.
+  (def- route-row ((c pl/MoeConfig) (row (list f64)) (bias (list f64))) -> (pair (list i64) (list f64))
+    (let* ((e (pl/moe-int c 'num-experts)) (k (pl/moe-int c 'top-k))
+           (scale (f32 (pl/moe-float c 'routed-scaling-factor)))
+           (renorm (fx= (pl/moe-int c 'renorm) 1))
+           (row3 (map-f f32 row)))
+      (if (fx= (pl/moe-int c 'router-mode) 0)
+        (let* ((se (softmax-ex row3)) (ex (cdr se))
+               (idx (topk row3 (repeat-true e) k nil))
+               (den (if renorm (sum-at ex idx) (warp-sum ex))))
+          (cons idx (weights ex idx den scale (car se))))
+        (let* ((sv (map-f sigmoid row3))
+               (bias3 (map-f f32 bias))
+               (gv (add-rows-f32 sv bias3))
+               (elig (group-elig gv e (pl/moe-int c 'n-group) (pl/moe-int c 'topk-group)))
+               (idx (topk gv elig k nil))
+               (den (if renorm (f32 (+ (sum-at sv idx) (f32 (pl/moe-float c 'norm-eps)))) 1.0))
+               (bad (or (row-nan row3) (row-bad bias3))))
+          (cons idx (weights sv idx den scale bad))))))
+
+  ;; True when any score is NaN.
+  (def- row-nan ((xs (list f64))) -> bool
+    (cond ((null xs) nil) ((nan-p (car xs)) t) (t (row-nan (cdr xs)))))
+
+  ;; True when any score is NaN or infinite. Router bias uses this stricter
+  ;; rule, because the device flags a nonfinite bias of either kind.
+  (def- row-bad ((xs (list f64))) -> bool
+    (cond ((null xs) nil)
+          ((not (and (f64= (car xs) (car xs)) (f64= (- (car xs) (car xs)) 0.0))) t)
+          (t (row-bad (cdr xs)))))
+
+  ;; Maps a float function over a list.
+  (def- map-f ((f (fn (f64) f64)) (xs (list f64))) -> (list f64) (map-f-go f xs nil))
+
+  ;; Float map, accumulated in reverse.
+  (def- map-f-go ((f (fn (f64) f64)) (xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (map-f-go f (cdr xs) (cons (f (car xs)) acc))))
+
+  ;; Adds two rows, treating a short bias row as zeros.
+  (def- add-rows ((xs (list f64)) (ys (list f64))) -> (list f64)
+    (add-rows-go xs ys nil))
+
+  ;; Row addition, accumulated in reverse.
+  (def- add-rows-go ((xs (list f64)) (ys (list f64)) (acc (list f64))) -> (list f64)
+    (cond ((null xs) (reverse acc))
+          ((null ys) (add-rows-go (cdr xs) nil (cons (car xs) acc)))
+          (t (add-rows-go (cdr xs) (cdr ys) (cons (+ (car xs) (car ys)) acc)))))
+
+  ;; The device's f32 row addition, for the biased sigmoid.
+  (def- add-rows-f32 ((xs (list f64)) (ys (list f64))) -> (list f64)
+    (add-rows-f32-go xs ys nil))
+
+  ;; f32 row addition, accumulated in reverse.
+  (def- add-rows-f32-go ((xs (list f64)) (ys (list f64)) (acc (list f64))) -> (list f64)
+    (cond ((null xs) (reverse acc))
+          ((null ys) (add-rows-f32-go (cdr xs) nil (cons (car xs) acc)))
+          (t (add-rows-f32-go (cdr xs) (cdr ys) (cons (f32 (+ (car xs) (car ys))) acc)))))
+
+  ;; Largest score in a row. A NaN never wins a comparison, so it cannot
+  ;; become the maximum either.
+  (def- fmax-all ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs) acc (fmax-all (cdr xs) (if (f64> (car xs) acc) (car xs) acc))))
+
+  ;; Sum of a row in f32, matching the device warp sums.
+  (def- sum-f ((xs (list f64))) -> f64 (sum-f-go xs 0.0))
+
+  ;; Float sum accumulation in f32.
+  (def- sum-f-go ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs) acc (sum-f-go (cdr xs) (f32 (+ acc (car xs))))))
+
+  ;; Sum at chosen indices.
+  (def- sum-at ((xs (list f64)) (idx (list i64))) -> f64 (sum-at-go xs idx 0.0))
+
+  ;; Indexed sum accumulation.
+  (def- sum-at-go ((xs (list f64)) (idx (list i64)) (acc f64)) -> f64
+    (if (null idx) acc (sum-at-go xs (cdr idx) (f32 (+ acc (at xs (car idx)))))))
+
+  ;; The device warp sum: lane partials over stride-32 positions in f32,
+  ;; then five butterfly rounds of 16, 8, 4, 2 and 1, like the kernel.
+  (def- warp-sum ((xs (list f64))) -> f64
+    (butterfly-all (lane-list (lanes-acc xs 0 (map)) 0 nil) (list 16 8 4 2 1)))
+
+  ;; Lane partials at f32, over positions striding by the warp size.
+  (def- lanes-acc ((xs (list f64)) (j i64) (acc (map i64 f64))) -> (map i64 f64)
+    (if (null xs)
+      acc
+      (let ((l (fxmod j 32)))
+        (lanes-acc (cdr xs) (fx+ j 1)
+                   (map-put acc l (f32 (+ (map-get-or acc l 0.0) (car xs))))))))
+
+  ;; Lane partials as a 32-wide list in lane order.
+  (def- lane-list ((m (map i64 f64)) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i 32)
+      (reverse acc)
+      (lane-list m (fx+ i 1) (cons (map-get-or m i 0.0) acc))))
+
+  ;; Butterfly rounds, after which every lane holds the total.
+  (def- butterfly-all ((v (list f64)) (offs (list i64))) -> f64
+    (if (null offs)
+      (at v 0)
+      (butterfly-all (butterfly v (car offs)) (cdr offs))))
+
+  ;; One butterfly round: each lane adds its partner's current value.
+  (def- butterfly ((v (list f64)) (off i64)) -> (list f64)
+    (butterfly-go v off 0 nil))
+
+  ;; Butterfly accumulation in lane order.
+  (def- butterfly-go ((v (list f64)) (off i64) (l i64) (acc (list f64))) -> (list f64)
+    (if (fx>= l 32)
+      (reverse acc)
+      (butterfly-go v off (fx+ l 1)
+                    (cons (f32 (+ (at v l) (at v (fxxor l off)))) acc))))
+
+  ;; Chosen weights, scaled, or NaN for a poisoned row.
+  (def- weights ((xs (list f64)) (idx (list i64)) (den f64) (scale f64) (bad bool)) -> (list f64)
+    (weights-go xs idx den scale bad nil))
+
+  ;; Weight accumulation, in reverse.
+  (def- weights-go ((xs (list f64)) (idx (list i64)) (den f64) (scale f64)
+                    (bad bool) (acc (list f64))) -> (list f64)
+    (if (null idx)
+      (reverse acc)
+      (weights-go xs (cdr idx) den scale bad
+                  (cons (if bad (f64 "nan") (f32 (* (f32 (/ (at xs (car idx)) den)) scale)))
+                        acc))))
+
+  ;; Routes every token from a flat logits list. This is the host reference
+  ;; the device router is checked against, not a second device path.
+  (def moe-route ((c pl/MoeConfig) (logits (list f64)) (bias (list f64)) (ntok i64)) -> Route
+    (let ((e (pl/moe-int c 'num-experts)) (k (pl/moe-int c 'top-k)))
+      (if (or (not (fx= (pl/moe-validate-config c) 0)) (fx< ntok 0)
+              (fx> ntok (pl/moe-int c 'max-tokens))
+              (not (fx= (len logits) (fx* ntok e)))
+              (and (fx= (pl/moe-int c 'router-mode) 1)
+                   (not (or (fx= (len bias) 0) (fx= (len bias) e)))))
+        (make-route nil nil 1)
+        (route-go c logits bias ntok nil nil))))
+
+  ;; Pushes a short integer row onto a reversed accumulator.
+  (def- push-rev-i ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (push-rev-i (cdr xs) (cons (car xs) acc))))
+
+  ;; Pushes a short float row onto a reversed accumulator.
+  (def- push-rev-f ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) acc (push-rev-f (cdr xs) (cons (car xs) acc))))
+
+  ;; Routing accumulation, one row at a time. Rows land on reversed
+  ;; accumulators, so the batch costs its own length rather than the square
+  ;; of it that a fresh append per token would copy.
+  (def- route-go ((c pl/MoeConfig) (xs (list f64)) (bias (list f64)) (n i64)
+                  (idx (list i64)) (w (list f64))) -> Route
+    (if (fx<= n 0)
+      (make-route (reverse idx) (reverse w) 0)
+      (let* ((e (pl/moe-int c 'num-experts)) (row (slice-list xs 0 e))
+             (r (route-row c row bias)))
+        (route-go c (drop-f xs e) bias (fx- n 1)
+                  (push-rev-i (car r) idx) (push-rev-f (cdr r) w)))))
+
+  ;; Drops the first n floats.
+  (def- drop-f ((xs (list f64)) (n i64)) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-f (cdr xs) (fx- n 1))))
+
+  ;; Counts assignments per expert in a map, flagging indices outside the
+  ;; expert range. A list bump would walk and rebuild the expert list for
+  ;; every token, which is the quadratic this reference must not have.
+  (def- count-all ((idx (list i64)) (counts (map i64 i64)) (e i64) (fault i64))
+    -> (pair (map i64 i64) i64)
+    (if (null idx)
+      (cons counts fault)
+      (let ((x (car idx)))
+        (if (and (fx>= x 0) (fx< x e))
+          (count-all (cdr idx)
+                     (map-put counts x (fx+ (map-get-or counts x 0) 1)) e fault)
+          (count-all (cdr idx) counts e 1)))))
+
+  ;; Values of a sparse integer map over [0, n), with a default.
+  (def- map-list ((m (map i64 i64)) (n i64) (dflt i64)) -> (list i64)
+    (map-list-go m 0 n dflt nil))
+
+  ;; Sparse map materialization, accumulated in reverse.
+  (def- map-list-go ((m (map i64 i64)) (i i64) (n i64) (dflt i64)
+                     (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (map-list-go m (fx+ i 1) n dflt (cons (map-get-or m i dflt) acc))))
+
+  ;; An integer list as a map from position to value, for O(1) cursors.
+  (def- list-map ((xs (list i64)) (i i64) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null xs) acc (list-map (cdr xs) (fx+ i 1) (map-put acc i (car xs)))))
+
+  ;; A list of n copies of a value.
+  (def- repeat-i ((n i64) (v i64)) -> (list i64) (repeat-i-go n v nil))
+
+  ;; Integer repetition, accumulated in reverse.
+  (def- repeat-i-go ((n i64) (v i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (repeat-i-go (fx- n 1) v (cons v acc))))
+
+  ;; Exclusive prefix sums with the total appended.
+  (def- prefix ((xs (list i64)) (acc i64)) -> (list i64) (prefix-go xs acc nil))
+
+  ;; Prefix sums, accumulated in reverse.
+  (def- prefix-go ((xs (list i64)) (acc i64) (out (list i64))) -> (list i64)
+    (if (null xs)
+      (reverse (cons acc out))
+      (prefix-go (cdr xs) (fx+ acc (car xs)) (cons acc out))))
+
+  ;; Assigns slots in token order. Bad indices get -1 in both maps, which is
+  ;; how the device ranking kernel leaves them for the fault query. Cursors
+  ;; and the inverse map are maps, so each assignment costs a lookup rather
+  ;; than rebuilding a list as long as the whole padded dispatch.
+  (def- assign ((idx (list i64)) (cur (map i64 i64)) (pcur (map i64 i64))
+                (e i64) (i i64) (k i64) (inv (map i64 i64))
+                (slots (list i64)) (pslots (list i64))) -> (list any)
+    (if (null idx)
+      (list (reverse slots) (reverse pslots) inv)
+      (let* ((x (car idx)) (ok (and (fx>= x 0) (fx< x e)))
+             (sl (if ok (map-get-or cur x 0) -1))
+             (ps (if ok (map-get-or pcur x 0) -1)))
+        (assign (cdr idx)
+                (if ok (map-put cur x (fx+ sl 1)) cur)
+                (if ok (map-put pcur x (fx+ ps 1)) pcur)
+                e (fx+ i 1) k
+                (if ok (map-put inv ps (fx/ i k)) inv)
+                (cons sl slots) (cons ps pslots)))))
+
+  ;; Tile map entries pack the expert above the tile's padded row offset.
+  (def- tiles ((counts (list i64)) (padded (list i64)) (e i64) (tm i64)) -> (list i64)
+    (tiles-go counts padded e tm nil))
+
+  ;; Tile accumulation over experts, in reverse.
+  (def- tiles-go ((counts (list i64)) (padded (list i64)) (e i64) (tm i64)
+                  (acc (list i64))) -> (list i64)
+    (if (null counts)
+      (reverse acc)
+      (tiles-go (cdr counts) (cdr padded) (fx+ e 1) tm
+                (expert-tiles e (car padded) (cdiv (car counts) tm) tm 0 acc))))
+
+  ;; Tiles for one expert, pushed onto a reversed accumulator.
+  (def- expert-tiles ((e i64) (base i64) (n i64) (tm i64) (i i64)
+                      (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      acc
+      (expert-tiles e base n tm (fx+ i 1)
+                    (cons (fx+ (fxshl e 32) (fx+ base (fx* i tm))) acc))))
+
+  ;; The whole deterministic dispatch plan for a routed batch.
+  (def moe-dispatch-plan ((c pl/MoeConfig) (idx (list i64)) (ntok i64)) -> Dispatch
+    (if (or (not (fx= (pl/moe-validate-config c) 0)) (fx< ntok 0)
+            (fx> ntok (pl/moe-int c 'max-tokens))
+            (not (fx= (len idx) (fx* ntok (pl/moe-int c 'top-k)))))
+      (make-dispatch nil nil nil nil nil nil nil nil 1)
+      (dispatch-plan-ok c idx ntok)))
+
+  ;; Dispatch plan for a validated shape. Counting, assignment and the
+  ;; inverse map are all linear in the batch, so 8,192 tokens to one expert
+  ;; stay in milliseconds instead of copying a growing list per token.
+  (def- dispatch-plan-ok ((c pl/MoeConfig) (idx (list i64)) (ntok i64)) -> Dispatch
+    (let* ((e (pl/moe-int c 'num-experts)) (k (pl/moe-int c 'top-k))
+           (tm (pl/moe-select-tm ntok k e))
+           (counted (count-all idx (map) e 0))
+           (counts (map-list (car counted) e 0))
+           (offsets (prefix counts 0))
+           (padded (prefix (map-i (lambda ((x i64)) -> i64 (fx* (cdiv x tm) tm)) counts) 0))
+           (tile-offs (prefix (map-i (lambda ((x i64)) -> i64 (cdiv x tm)) counts) 0))
+           (a (assign idx (list-map (take-i offsets e) 0 (map))
+                      (list-map (take-i padded e) 0 (map)) e 0 k (map) nil nil)))
+      (make-dispatch counts offsets padded tile-offs (tiles counts padded 0 tm)
+                     (at a 0) (at a 1) (map-list (at a 2) (at padded e) -1)
+                     (cdr counted))))
+
+  ;; Maps an integer function over a list.
+  (def- map-i ((f (fn (i64) i64)) (xs (list i64))) -> (list i64) (map-i-go f xs nil))
+
+  ;; Integer map, accumulated in reverse.
+  (def- map-i-go ((f (fn (i64) i64)) (xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (map-i-go f (cdr xs) (cons (f (car xs)) acc))))
+
+  ;; The first n integers.
+  (def- take-i ((xs (list i64)) (n i64)) -> (list i64) (take-i-go xs n nil))
+
+  ;; Integer prefix, accumulated in reverse.
+  (def- take-i-go ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs))
+      (reverse acc)
+      (take-i-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Load-balance auxiliary loss: alpha times E times the dot product of
+  ;; assignment fractions and mean router probabilities. The router mode
+  ;; decides what a probability is, exactly as it does in the aux kernel:
+  ;; a softmax, or a sigmoid over the sigmoid sum plus norm-eps.
+  (def moe-aux-loss ((c pl/MoeConfig) (logits (list f64)) (counts (list i64))
+                     (ntok i64) (alpha f64)) -> f64
+    (if (or (fx<= ntok 0) (not (fx= (pl/moe-validate-config c) 0))
+            (not (fx= (len logits) (fx* ntok (pl/moe-int c 'num-experts))))
+            (not (fx= (len counts) (pl/moe-int c 'num-experts)))
+            (not (pl/f32-finite alpha)))
+      0.0
+      (let* ((e (pl/moe-int c 'num-experts)) (k (pl/moe-int c 'top-k))
+             (probs (prob-sums c logits ntok e (repeat-f e 0.0))))
+        (* alpha (* (f64 e) (aux-dot counts probs (f64 (fx* ntok k)) (f64 ntok)))))))
+
+  ;; A list of n copies of a float.
+  (def- repeat-f ((n i64) (v f64)) -> (list f64) (repeat-f-go n v nil))
+
+  ;; Float repetition, accumulated in reverse.
+  (def- repeat-f-go ((n i64) (v f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (repeat-f-go (fx- n 1) v (cons v acc))))
+
+  ;; Router probabilities of one row under the configured mode. A poisoned
+  ;; row contributes NaNs, which is what makes the loss NaN instead of a
+  ;; crash or a quietly finite number.
+  (def- row-probs ((c pl/MoeConfig) (row (list f64))) -> (list f64)
+    (let ((r3 (map-f f32 row)))
+      (if (fx= (pl/moe-int c 'router-mode) 0)
+        (let* ((se (softmax-ex r3)) (s (sum-f (cdr se))))
+          (map-f (lambda ((x f64)) -> f64 (if (car se) (f64 "nan") (f32 (/ x s)))) (cdr se)))
+        (let* ((sv (map-f sigmoid r3))
+               (s (f32 (+ (sum-f sv) (f32 (pl/moe-float c 'norm-eps)))))
+               (bad (row-nan r3)))
+          (map-f (lambda ((x f64)) -> f64 (if bad (f64 "nan") (f32 (/ x s)))) sv)))))
+
+  ;; Probability sums per expert over the batch.
+  (def- prob-sums ((c pl/MoeConfig) (xs (list f64)) (n i64) (e i64)
+                   (acc (list f64))) -> (list f64)
+    (if (fx<= n 0)
+      acc
+      (prob-sums c (drop-f xs e) (fx- n 1) e
+                 (add-rows acc (row-probs c (slice-list xs 0 e))))))
+
+  ;; Dot product of fractions and mean probabilities.
+  (def- aux-dot ((counts (list i64)) (probs (list f64)) (m f64) (n f64)) -> f64
+    (aux-dot-go counts probs m n 0.0))
+
+  ;; Auxiliary dot accumulation.
+  (def- aux-dot-go ((counts (list i64)) (probs (list f64)) (m f64) (n f64)
+                    (acc f64)) -> f64
+    (if (or (null counts) (null probs))
+      acc
+      (aux-dot-go (cdr counts) (cdr probs) m n
+                  (+ acc (* (/ (f64 (car counts)) m) (/ (car probs) n))))))
+
+  ;; Host W4T repack, byte for byte with the device kernel: even nibbles in
+  ;; the low half of each word, odd nibbles above them, scales group-major.
+  (def moe-pack-w4-host ((raw (list i64)) (scales (list f64)) (e i64) (n i64) (k i64)) -> (pair (list i64) (list f64))
+    (let ((sizes (pl/moe-w4t-bytes e n k)))
+      (if (or (not (fx= (at sizes 0) 0))
+              (not (fx= (len raw) (at sizes 1)))
+              (not (fx= (len scales) (fx/ (at sizes 2) 4)))
+              (not (bytes-ok raw)) (row-bad scales))
+        (cons nil nil)
+        (cons (pack-words raw nil)
+              (group-scales (float-map scales 0 (map)) e n (fx/ k 128) 0 nil)))))
+
+  ;; True when every value is one byte.
+  (def- bytes-ok ((xs (list i64))) -> bool
+    (cond ((null xs) t)
+          ((and (fx>= (car xs) 0) (fx<= (car xs) 255)) (bytes-ok (cdr xs)))
+          (t nil)))
+
+  ;; Repacks four raw bytes at a time into one little-endian word, onto a
+  ;; reversed accumulator so a full weight matrix cannot overflow the stack.
+  (def- pack-words ((raw (list i64)) (acc (list i64))) -> (list i64)
+    (if (null raw)
+      (reverse acc)
+      (let* ((b0 (at raw 0)) (b1 (at raw 1)) (b2 (at raw 2)) (b3 (at raw 3))
+             (ev (fxor (fxand b0 15)
+                       (fxor (fxshl (fxand b1 15) 4)
+                             (fxor (fxshl (fxand b2 15) 8) (fxshl (fxand b3 15) 12)))))
+             (od (fxor (fxand (fxshr b0 4) 15)
+                       (fxor (fxshl (fxshr b1 4) 4)
+                             (fxor (fxshl (fxshr b2 4) 8) (fxshl (fxshr b3 4) 12)))))
+             (w (fxor ev (fxshl od 16))))
+        (pack-words (drop-i raw 4)
+                    (cons (fxand (fxshr w 24) 255)
+                          (cons (fxand (fxshr w 16) 255)
+                                (cons (fxand (fxshr w 8) 255)
+                                      (cons (fxand w 255) acc))))))))
+
+  ;; Drops the first n integers.
+  (def- drop-i ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-i (cdr xs) (fx- n 1))))
+
+  ;; A float list as a map from position to value, so the scale transpose
+  ;; below looks each scale up instead of walking the list to it.
+  (def- float-map ((xs (list f64)) (i i64) (acc (map i64 f64))) -> (map i64 f64)
+    (if (null xs) acc (float-map (cdr xs) (fx+ i 1) (map-put acc i (car xs)))))
+
+  ;; Scales in (expert, group, row) order from (expert, row, group) input,
+  ;; accumulated in reverse with each source scale read from the map.
+  (def- group-scales ((s (map i64 f64)) (e i64) (n i64) (g i64) (i i64)
+                      (acc (list f64))) -> (list f64)
+    (if (fx>= i (fx* (fx* e n) g))
+      (reverse acc)
+      (let* ((row (fxmod i n)) (rest (fx/ i n))
+             (grp (fxmod rest g)) (ex (fx/ rest g)))
+        (group-scales s e n g (fx+ i 1)
+                      (cons (map-get-or s (fx+ (fx* (fx+ (fx* ex n) row) g) grp) 0.0)
+                            acc)))))
+)

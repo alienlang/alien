@@ -1,0 +1,1095 @@
+;;; engine_train_moe_plan.aln -- Exact pure planners for training and MoE.
+;;;
+;;; This module keeps every layout in native Alien structs, maps and lists.
+;;; The training planner reproduces the static arena, its sublayouts and the
+;;; interval-graph packing of all layer buffers. The MoE planner reproduces
+;;; the 256-byte workspace carve, tile choice, split-K choice and TMA checks.
+;;; Neither planner knows about a C struct, a leaf object or a driver handle.
+
+(module engine_train_moe_plan
+  (export Span make-span span-off span-sz span-buf span-phase
+          TrainConfig make-trainconfig trainconfig-ints trainconfig-floats
+          train-config train-config-with-int train-config-with-float
+          train-config-with-budget trainconfig-vram-budget
+          train-int train-float
+          TrainPlan make-trainplan trainplan-status trainplan-fields
+          trainplan-layer-bufs trainplan-head-bufs trainplan-sub
+          train-plan-field train-sub-field at-compute-plan train-validate-config
+          train-preset-config train-tensor-tables train-verify-arena-spans
+          MoeConfig make-moeconfig moeconfig-ints moeconfig-floats
+          moe-config moe-config-with-int moe-config-with-float moe-int moe-float
+          MoePlan make-moeplan moeplan-status moeplan-fields moe-plan-field
+          moe-validate-config moe-plan-workspace moe-workspace-bytes
+          moe-w4t-bytes moe-validate-w4-dims moe-select-tm moe-select-split-k
+          moe-spans-overlap moe-tma-legal align-up-256 align-up-128
+          f32-finite f32-pos f32-nonneg split-fp32-pack-bf16
+          split-fp32-pack-lo16 split-fp32-unpack)
+
+  ;; One named region. Phase 0 is the layer phase and phase 1 is the head.
+  (struct Span (off i64) (sz i64) (buf i64) (phase i64))
+
+  ;; Training settings. Missing integer and float fields read as zero, which
+  ;; matches a zero-initialized configuration without copying its byte layout.
+  (struct TrainConfig (ints (map sym i64)) (floats (map sym f64))
+    (vram-budget int))
+
+  ;; A training plan plus the model, persistent, checkpoint and input offsets
+  ;; that launch generation needs. Status uses the public negative codes.
+  (struct TrainPlan
+    (status i64) (fields (map sym i64)) (layer-bufs (list Span))
+    (head-bufs (list Span)) (sub (map sym i64)))
+
+  ;; MoE settings, using the same zero-default native maps as training.
+  (struct MoeConfig (ints (map sym i64)) (floats (map sym f64)))
+
+  ;; A MoE workspace plan. Status uses the public nonnegative MoE codes.
+  (struct MoePlan (status i64) (fields (map sym i64)))
+
+  ;; Builds a training configuration from an ABI version and field maps.
+  (def train-config ((ints (map sym i64)) (floats (map sym f64))) -> TrainConfig
+    (make-trainconfig (map-put (map-put ints 'abi-version 2) 'struct-size 176) floats 0))
+
+  ;; Returns a training configuration with one integer field replaced.
+  (def train-config-with-int ((c TrainConfig) (k sym) (v i64)) -> TrainConfig
+    (make-trainconfig (map-put (trainconfig-ints c) k v) (trainconfig-floats c)
+                      (trainconfig-vram-budget c)))
+
+  ;; Returns a training configuration with one float field replaced.
+  (def train-config-with-float ((c TrainConfig) (k sym) (v f64)) -> TrainConfig
+    (make-trainconfig (trainconfig-ints c) (map-put (trainconfig-floats c) k v)
+                      (trainconfig-vram-budget c)))
+
+  ;; Returns a configuration with a full-width VRAM budget. Zero means the
+  ;; engine admits against free memory instead.
+  (def train-config-with-budget ((c TrainConfig) (bytes int)) -> TrainConfig
+    (make-trainconfig (trainconfig-ints c) (trainconfig-floats c) bytes))
+
+  ;; Reads an integer training field, defaulting an absent field to zero.
+  (def train-int ((c TrainConfig) (k sym)) -> i64
+    (map-get-or (trainconfig-ints c) k 0))
+
+  ;; Reads a float training field, defaulting an absent field to zero.
+  (def train-float ((c TrainConfig) (k sym)) -> f64
+    (map-get-or (trainconfig-floats c) k 0.0))
+
+  ;; Builds a MoE configuration and stamps the current ABI version.
+  (def moe-config ((ints (map sym i64)) (floats (map sym f64))) -> MoeConfig
+    (make-moeconfig (map-put (map-put ints 'struct-size 72) 'abi-version 1) floats))
+
+  ;; Returns a MoE configuration with one integer field replaced.
+  (def moe-config-with-int ((c MoeConfig) (k sym) (v i64)) -> MoeConfig
+    (make-moeconfig (map-put (moeconfig-ints c) k v) (moeconfig-floats c)))
+
+  ;; Returns a MoE configuration with one float field replaced.
+  (def moe-config-with-float ((c MoeConfig) (k sym) (v f64)) -> MoeConfig
+    (make-moeconfig (moeconfig-ints c) (map-put (moeconfig-floats c) k v)))
+
+  ;; Reads an integer MoE field, defaulting an absent field to zero.
+  (def moe-int ((c MoeConfig) (k sym)) -> i64 (map-get-or (moeconfig-ints c) k 0))
+
+  ;; Reads a float MoE field, defaulting an absent field to zero.
+  (def moe-float ((c MoeConfig) (k sym)) -> f64 (map-get-or (moeconfig-floats c) k 0.0))
+
+  ;; Reads a top-level training plan field.
+  (def train-plan-field ((p TrainPlan) (k sym)) -> i64 (map-get-or (trainplan-fields p) k 0))
+
+  ;; Reads a training sublayout field.
+  (def train-sub-field ((p TrainPlan) (k sym)) -> i64 (map-get-or (trainplan-sub p) k 0))
+
+  ;; Reads a MoE workspace field.
+  (def moe-plan-field ((p MoePlan) (k sym)) -> i64 (map-get-or (moeplan-fields p) k 0))
+
+  ;; Rounds a nonnegative size up to 256 bytes. Zero stays zero.
+  (def align-up-256 ((n i64)) -> i64
+    (if (fx<= n 0) 0 (fx* (fx/ (fx+ n 255) 256) 256)))
+
+  ;; Rounds a nonnegative element count up to 128 elements.
+  (def align-up-128 ((n i64)) -> i64
+    (if (fx<= n 0) 0 (fx* (fx/ (fx+ n 127) 128) 128)))
+
+  ;; Rounds up to 64 bytes for the input scalar block.
+  (def- align-up-64 ((n i64)) -> i64
+    (if (fx<= n 0) 0 (fx* (fx/ (fx+ n 63) 64) 64)))
+
+  ;; Returns the larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Returns the smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Raw f32 bits of a value, as an unsigned 32-bit pattern in a fixnum.
+  (def- f32-bits ((x f64)) -> i64 (fxand (f64->f32-bits x) 4294967295))
+
+  ;; True when a value stays finite after rounding to f32.
+  (def f32-finite ((x f64)) -> bool
+    (fx< (fxand (f32-bits x) 2147483647) 2139095040))
+
+  ;; True when a value is finite and strictly positive in f32.
+  (def f32-pos ((x f64)) -> bool
+    (let ((u (f32-bits x)))
+      (and (fx= (fxshr u 31) 0) (fx> (fxand u 2147483647) 0) (f32-finite x))))
+
+  ;; True when a value is finite and nonnegative in f32, signed zero included.
+  (def f32-nonneg ((x f64)) -> bool
+    (let ((u (f32-bits x)))
+      (or (fx= (fxand u 2147483647) 0)
+          (and (fx= (fxshr u 31) 0) (f32-finite x)))))
+
+  ;; True when a value lies in [0, 1) after rounding to f32.
+  (def- f32-unit-open ((x f64)) -> bool
+    (let ((u (f32-bits x)))
+      (or (fx= (fxand u 2147483647) 0)
+          (and (fx= (fxshr u 31) 0) (fx< (fxand u 2147483647) 1065353216)))))
+
+  ;; The split-fp32 master weight format: nearest-ties-away BF16 in one half
+  ;; and the low 16 bits in the other, so the pair rebuilds the f32 exactly.
+  (def split-fp32-pack-bf16 ((u i64)) -> i64
+    (fxand (fxshr (fx+ (fxand u 4294967295) 32768) 16) 65535))
+
+  ;; The low half of a split f32.
+  (def split-fp32-pack-lo16 ((u i64)) -> i64 (fxand u 65535))
+
+  ;; Rebuilds the exact f32 bit pattern from its BF16 and low halves.
+  (def split-fp32-unpack ((bf i64) (lo i64)) -> i64
+    (let* ((lo16 (fxand lo 65535))
+           (rs (fx- lo16 (fx* (fxand lo16 32768) 2))))
+      (fxand (fx+ (fx* (fxand bf 65535) 65536) rs) 4294967295)))
+
+  ;; True when a field could not have come from a signed 32-bit field.
+  (def- bad-i32 ((v i64)) -> bool (or (fx< v -2147483648) (fx> v 2147483647)))
+
+  ;; Validates training dimensions and floats with the public error codes:
+  ;; -1 invalid argument, -2 ABI mismatch, -5 bounds and -6 unsupported.
+  (def train-validate-config ((c TrainConfig)) -> i64
+    (let* ((mode (train-int c 'mode)) (l (train-int c 'num-layers))
+           (h (train-int c 'hidden-size)) (iw (train-int c 'intermediate-size))
+           (nh (train-int c 'num-heads)) (nkv (train-int c 'num-kv-heads))
+           (dh (train-int c 'head-dim)) (v (train-int c 'vocab-size))
+           (b (train-int c 'batch-size)) (t (train-int c 'seq-len))
+           (ga (train-int c 'grad-accum-steps)) (m (* b t)))
+      (cond
+        ((or (not (fx= (train-int c 'abi-version) 2))
+             (not (fx= (train-int c 'struct-size) 176))) -2)
+        ((or (< (trainconfig-vram-budget c) 0)
+             (> (trainconfig-vram-budget c) 18446744073709551615)
+             (bad-i32 (train-int c 'ignore-index))) -1)
+        ((or (fx< mode 0) (fx> mode 2) (fx< (train-int c 'device-id) 0)
+             (bad-i32 (train-int c 'device-id))) -1)
+        ((or (fx<= l 0) (fx> l 256)) -1)
+        ((or (fx< h 64) (fx> h 8192) (not (fx= (fxand h 7) 0))) -1)
+        ((or (fx< iw 8) (bad-i32 iw) (not (fx= (fxand iw 7) 0))) -1)
+        ((> (* iw 2) 2147483647) -5)
+        ((and (not (fx= dh 64)) (not (fx= dh 128))) -6)
+        ((or (fx<= nh 0) (bad-i32 nh) (fx<= nkv 0) (bad-i32 nkv)
+             (not (fx= (fxmod nh nkv) 0))) -1)
+        ((or (fx<= v 0) (bad-i32 v)) -1)
+        ;; The kernels take the padded vocabulary as a signed 32-bit value,
+        ;; so the padded size is what has to fit. A vocabulary from
+        ;; 2147483521 up pads to 2147483648, one past the ceiling, and an
+        ;; exact comparison catches it where bounding v itself cannot.
+        ((> (* (/ (+ v 127) 128) 128) 2147483647) -5)
+        ((or (fx< (train-int c 'has-qk-norm) 0) (fx> (train-int c 'has-qk-norm) 1)
+             (fx< (train-int c 'tie-word-embeddings) 0)
+             (fx> (train-int c 'tie-word-embeddings) 1)) -1)
+        ((or (fx<= b 0) (bad-i32 b) (fx<= t 0) (bad-i32 t)
+             (fx<= ga 0) (bad-i32 ga)) -1)
+        ;; Kernel grids and token counts are signed 32-bit on device, so the
+        ;; planner rejects shapes that would wrap a grid dimension.
+        ((or (> m 2147483647) (> (* m ga) 2147483647) (> (* m nh) 2147483647)
+             (> (+ (* nh dh) (* 2 (* nkv dh))) 2147483647)
+             (> (fx/ (fx+ t 63) 64) 65535)
+             (> (fx/ (fx+ (fx/ iw 8) 255) 256) 65535)
+             (> (* b nkv) 2147483647) (> (* m (+ nh nkv)) 2147483647)) -5)
+        ((or (fx< (train-int c 'ckpt-mode) 0) (fx> (train-int c 'ckpt-mode) 1)
+             (fx< (train-int c 'use-cuda-graph) 0) (fx> (train-int c 'use-cuda-graph) 1)
+             (fx< (train-int c 'deterministic) 0) (fx> (train-int c 'deterministic) 1)
+             (fx< (train-int c 'use-fp8) 0) (fx> (train-int c 'use-fp8) 1)) -1)
+        ((and (fx= (train-int c 'use-fp8) 1)
+              (or (not (fx= (fxand h 15) 0)) (not (fx= (fxand iw 15) 0))
+                  (not (= (mod m 16) 0)) (not (fx= (fxand (fx* nh dh) 15) 0))
+                  (not (fx= (fxand (fx* nkv dh) 15) 0)))) -6)
+        ((or (fx< (train-int c 'rope-scale-type) 0)
+             (fx> (train-int c 'rope-scale-type) 1)) -6)
+        ((and (fx= (train-int c 'rope-scale-type) 1)
+              (or (fx<= (train-int c 'rope-orig-max-pos) 0)
+                  (bad-i32 (train-int c 'rope-orig-max-pos))
+                  (not (f32-pos (train-float c 'rope-factor)))
+                  (not (f32-pos (train-float c 'rope-low-freq-fac)))
+                  (not (f32-pos (train-float c 'rope-high-freq-fac)))
+                  (fx<= (f32-bits (train-float c 'rope-high-freq-fac))
+                        (f32-bits (train-float c 'rope-low-freq-fac))))) -1)
+        ((or (not (f32-pos (train-float c 'rms-eps)))
+             (not (f32-pos (train-float c 'rope-theta)))
+             (not (f32-nonneg (train-float c 'z-loss-coef)))) -1)
+        ((not (fx= (train-mode-invalid c mode b) 0)) (train-mode-invalid c mode b))
+        ((or (not (f32-unit-open (train-float c 'adam-beta1)))
+             (not (f32-unit-open (train-float c 'adam-beta2)))
+             (not (f32-pos (train-float c 'adam-eps)))
+             (not (f32-nonneg (train-float c 'weight-decay)))
+             (not (f32-nonneg (train-float c 'max-grad-norm)))) -1)
+        ((or (fx< (train-int c 'chunk-rows) 0) (bad-i32 (train-int c 'chunk-rows))) -1)
+        ;; Fixnum guard. Shapes beyond this point cannot be represented in an
+        ;; i64 plan at all, and no device could hold them either.
+        ((> (* (+ (* l (* m (+ iw h))) (* l (* iw h)) (* v h) (* m v)) 64)
+            288230376151711744) -5)
+        (t 0))))
+
+  ;; The mode-specific half of training validation: LoRA rank for the adapter
+  ;; modes, and prompt grouping plus clip and KL settings for GRPO.
+  (def- train-mode-invalid ((c TrainConfig) (mode i64) (b i64)) -> i64
+    (let ((r (train-int c 'lora-rank)))
+      (cond
+        ((and (fx= mode 0) (not (fx= r 0))) -1)
+        ((and (not (fx= mode 0))
+              (not (or (fx= r 8) (fx= r 16) (fx= r 32) (fx= r 64)))) -6)
+        ((and (not (fx= mode 0)) (not (f32-nonneg (train-float c 'lora-alpha)))) -1)
+        ((and (fx= mode 2)
+              (let ((gp (train-int c 'grpo-prompts)) (gg (train-int c 'grpo-group-size)))
+                (or (fx<= gp 0) (bad-i32 gp) (fx< gg 2) (bad-i32 gg)
+                    (not (= (* gp gg) b))
+                    (not (f32-unit-open (train-float c 'grpo-clip-eps)))
+                    (not (f32-nonneg (train-float c 'grpo-beta-kl)))))) -1)
+        (t 0))))
+
+  ;; Carves one 256-byte aligned region and returns the new cursor.
+  (def- carve ((cur i64) (raw i64)) -> i64 (fx+ cur (align-up-256 raw)))
+
+  ;; Records a sequence of (name . raw-bytes) regions back to back, skipping
+  ;; a region's bytes but still naming its offset when the size is zero.
+  (def- carve-all ((rows (list (pair sym i64))) (cur i64) (acc (map sym i64))) -> (pair i64 (map sym i64))
+    (if (null rows)
+      (cons cur acc)
+      (let ((row (car rows)))
+        (carve-all (cdr rows) (carve cur (cdr row)) (map-put acc (car row) cur)))))
+
+  ;; Folds (key . value) pairs into a map.
+  (def- fold-map ((rows (list (pair sym i64))) (acc (map sym i64))) -> (map sym i64)
+    (if (null rows) acc (fold-map (cdr rows) (map-put acc (car (car rows)) (cdr (car rows))))))
+
+  ;; Element offsets of the projections and norms, in the physical order the
+  ;; sharing argument needs: 1D norms first, then embeddings, then layers.
+  (def- model-offsets ((c TrainConfig) (d (map sym i64))) -> (map sym i64)
+    (let* ((l (train-int c 'num-layers)) (h (train-int c 'hidden-size))
+           (iw (train-int c 'intermediate-size)) (v (train-int c 'vocab-size))
+           (dh (train-int c 'head-dim)) (eh (align-up-128 h)) (edh (align-up-128 dh))
+           (qk (fx= (train-int c 'has-qk-norm) 1))
+           (l1d (fx+ (fx* 2 eh) (if qk (fx* 2 edh) 0)))
+           (base1d (fx+ (fx* l l1d) eh))
+           (qkv (map-get-or d 'qkv-dim 0)) (qd (map-get-or d 'q-dim 0))
+           (s-qkv (align-up-128 (fx* qkv h))) (s-o (align-up-128 (fx* h qd)))
+           (s-gu (align-up-128 (fx* (fx* 2 iw) h))) (s-dn (align-up-128 (fx* h iw)))
+           (emb (align-up-128 (fx* v h)))
+           (tie (fx= (train-int c 'tie-word-embeddings) 1))
+           (ldb (fx+ base1d (if tie emb (fx* 2 emb)))))
+      (fold-map (list (cons 'nodecay-base 0) (cons 'layer-g1-off 0)
+                      (cons 'layer-g2-off eh)
+                      (cons 'layer-qn-off (if qk (fx* 2 eh) 0))
+                      (cons 'layer-kn-off (if qk (fx+ (fx* 2 eh) edh) 0))
+                      (cons 'layer-nodecay-stride l1d)
+                      (cons 'gamma-f-off (fx* l l1d))
+                      (cons 'layer-qkv-off 0) (cons 'layer-o-off s-qkv)
+                      (cons 'layer-gu-off (fx+ s-qkv s-o))
+                      (cons 'layer-down-off (fx+ (fx+ s-qkv s-o) s-gu))
+                      (cons 'layer-decay-stride (fx+ (fx+ s-qkv s-o) (fx+ s-gu s-dn)))
+                      (cons 'emb-off base1d)
+                      (cons 'lm-off (if tie base1d (fx+ base1d emb)))
+                      (cons 'layers-decay-base ldb))
+                d)))
+
+  ;; Places named blocks of the given sizes back to back.
+  (def- place-named ((names (list sym)) (sizes (list i64)) (cur i64) (acc (map sym i64))) -> (pair i64 (map sym i64))
+    (if (null names)
+      (cons cur acc)
+      (place-named (cdr names) (cdr sizes) (fx+ cur (car sizes))
+                   (map-put acc (car names) cur))))
+
+  ;; Trainable and base element counts, plus LoRA element offsets when the
+  ;; mode trains adapters. FP8 adapter modes drop the 2D base weights from
+  ;; the BF16 base, because the FP8 copies replace them.
+  (def- counts-and-lora ((c TrainConfig) (d (map sym i64))) -> (map sym i64)
+    (let* ((l (train-int c 'num-layers)) (h (train-int c 'hidden-size))
+           (iw (train-int c 'intermediate-size)) (r (train-int c 'lora-rank))
+           (base1d (map-get-or d 'emb-off 0)) (ldb (map-get-or d 'layers-decay-base 0))
+           (tot (fx+ ldb (fx* l (map-get-or d 'layer-decay-stride 0))))
+           (qd (map-get-or d 'q-dim 0)) (kvd (map-get-or d 'kv-dim 0)))
+      (if (fx= (train-int c 'mode) 0)
+        (fold-map (list (cons 'n-base 0) (cons 'n-decay (fx- tot base1d))
+                        (cons 'n-nodecay base1d) (cons 'n-train tot)) d)
+        (let* ((sizes (list (align-up-128 (fx* (fx* 3 r) h)) (align-up-128 (fx* qd r))
+                            (align-up-128 (fx* kvd r)) (align-up-128 (fx* kvd r))
+                            (align-up-128 (fx* r qd)) (align-up-128 (fx* h r))
+                            (align-up-128 (fx* (fx* 2 r) h)) (align-up-128 (fx* iw r))
+                            (align-up-128 (fx* iw r)) (align-up-128 (fx* r iw))
+                            (align-up-128 (fx* h r))))
+               (names (list 'lora-aqkv-off 'lora-bq-off 'lora-bk-off 'lora-bv-off
+                            'lora-ao-off 'lora-bo-off 'lora-agu-off 'lora-bg-off
+                            'lora-bu-off 'lora-adown-off 'lora-bdown-off))
+               (placed (place-named names sizes 0 d))
+               (stride (car placed)))
+          (fold-map (list (cons 'n-base (if (fx= (train-int c 'use-fp8) 1) ldb tot))
+                          (cons 'lora-layer-stride stride)
+                          (cons 'n-decay (fx* l stride)) (cons 'n-nodecay 0)
+                          (cons 'n-train (fx* l stride)))
+                    (cdr placed))))))
+
+  ;; Per-layer checkpoint layout. Full-layer checkpointing keeps only the
+  ;; layer input; the recompute then recreates everything else in work space.
+  (def- ckpt-layout ((c TrainConfig) (d (map sym i64))) -> (map sym i64)
+    (let* ((m (map-get-or d 'm-tok 0)) (h (train-int c 'hidden-size))
+           (iw (train-int c 'intermediate-size)) (nh (train-int c 'num-heads))
+           (nkv (train-int c 'num-kv-heads)) (r (train-int c 'lora-rank))
+           (qd (map-get-or d 'q-dim 0)) (kvd (map-get-or d 'kv-dim 0))
+           (qkv (map-get-or d 'qkv-dim 0)) (mh2 (fx* m (fx* h 2)))
+           (none (fx= (train-int c 'ckpt-mode) 0))
+           (qk (and none (fx= (train-int c 'has-qk-norm) 1)))
+           (rows (list (cons 'c-x-in mh2)
+                       (cons 'c-x-mid (if none mh2 0))
+                       (cons 'c-inv-rms1 (if none (fx* m 4) 0))
+                       (cons 'c-inv-rms2 (if none (fx* m 4) 0))
+                       (cons 'c-qkv (if none (fx* m (fx* qkv 2)) 0))
+                       (cons 'c-attn-o (if none (fx* m (fx* qd 2)) 0))
+                       (cons 'c-fa-m (if none (fx* m (fx* nh 4)) 0))
+                       (cons 'c-fa-logl (if none (fx* m (fx* nh 4)) 0))
+                       (cons 'c-gu (if none (fx* m (fx* iw 4)) 0))
+                       (cons 'c-q-raw (if qk (fx* m (fx* qd 2)) 0))
+                       (cons 'c-k-raw (if qk (fx* m (fx* kvd 2)) 0))
+                       (cons 'c-inv-q (if qk (fx* m (fx* nh 4)) 0))
+                       (cons 'c-inv-k (if qk (fx* m (fx* nkv 4)) 0))
+                       (cons 'c-u-qkv (if (and none (fx> r 0)) (fx* m (fx* r 6)) 0))
+                       (cons 'c-u-o (if (and none (fx> r 0)) (fx* m (fx* r 2)) 0))
+                       (cons 'c-u-gu (if (and none (fx> r 0)) (fx* m (fx* r 4)) 0))
+                       (cons 'c-u-down (if (and none (fx> r 0)) (fx* m (fx* r 2)) 0))))
+           (placed (carve-all rows 0 d)))
+      (map-put (cdr placed) 'c-layer-bytes (car placed))))
+
+  ;; Persistent and input-slot layouts. The two gradient buffers alias the
+  ;; final hidden states, whose lifetimes never overlap the backward pass.
+  (def- persist-and-input ((c TrainConfig) (d (map sym i64))) -> (map sym i64)
+    (let* ((m (map-get-or d 'm-tok 0)) (h (train-int c 'hidden-size))
+           (t (train-int c 'seq-len)) (dh (train-int c 'head-dim))
+           (grpo (fx= (train-int c 'mode) 2)) (mh2 (fx* m (fx* h 2)))
+           (tbl (fx* t (fx* (fx/ dh 2) 4)))
+           (rows (list (cons 'p-h-l mh2) (cons 'p-h-final mh2) (cons 'p-dh-final mh2)
+                       (cons 'p-inv-rms-f (fx* m 4))
+                       (cons 'p-lp-ref (if grpo (fx* m 4) 0))
+                       (cons 'p-row-metrics (fx* m 16))
+                       (cons 'p-cos-tbl tbl) (cons 'p-sin-tbl tbl)
+                       (cons 'p-window-accum 256) (cons 'p-optim-sc0 256)
+                       (cons 'p-optim-sc1 256) (cons 'p-optim-state 2048)
+                       (cons 'p-norm-partials 2048)))
+           (placed (carve-all rows 0 d)) (p (cdr placed))
+           (i0 (fx* m 4)) (i1 (fx* m 8))
+           (igrpo (if grpo (fx* m 8) 0)) (runs (fx+ i1 igrpo))
+           (scalars (align-up-64 (fx+ runs (fx* (fx+ (fx* 3 m) 2) 4)))))
+      (fold-map (list (cons 'p-dx-buf-a (map-get-or p 'p-h-final 0))
+                      (cons 'p-dx-buf-b (map-get-or p 'p-dh-final 0))
+                      (cons 'p-total-bytes (car placed))
+                      (cons 'i-input-ids 0) (cons 'i-targets i0)
+                      (cons 'i-lp-old (if grpo i1 0))
+                      (cons 'i-adv (if grpo (fx+ i1 i0) 0))
+                      (cons 'i-embed-runs runs) (cons 'i-scalars scalars)
+                      (cons 'i-total-bytes (align-up-256 (fx+ scalars 256))))
+                p)))
+
+  ;; FP8 per-layer byte offsets and the activation staging stride.
+  (def- fp8-layout ((c TrainConfig) (d (map sym i64))) -> (map sym i64)
+    (if (not (fx= (train-int c 'use-fp8) 1))
+      d
+      (let* ((h (train-int c 'hidden-size)) (iw (train-int c 'intermediate-size))
+             (qd (map-get-or d 'q-dim 0)) (qkv (map-get-or d 'qkv-dim 0))
+             (rows (list (cons 'fp8-qkv-off (fx* qkv h)) (cons 'fp8-o-off (fx* h qd))
+                         (cons 'fp8-gu-off (fx* (fx* 2 iw) h))
+                         (cons 'fp8-down-off (fx* h iw))))
+             (placed (carve-all rows 0 d))
+             (md (imax (imax h qkv) (fx* 2 iw))))
+        (fold-map (list (cons 'fp8-layer-stride (car placed))
+                        (cons 'fp8-act-buf-bytes
+                              (align-up-256 (fx* (map-get-or d 'm-tok 0) md))))
+                  (cdr placed)))))
+
+  ;; Lifetime interference masks for the 32 layer buffers. A set bit means
+  ;; the two buffers are live at the same time, so they may not overlap.
+  (def- lw-mask ((ckpt i64) (bid i64)) -> i64
+    (if (fx= ckpt 1)
+      (case bid
+        (0 4294311934) (1 4293201853) (2 4293201339) (3 4294311927)
+        (4 4293201327) (5 4294311327) (6 4175486985) (7 4294311231)
+        (8 4051700927) (9 67371019) (10 4294310335) (11 4294309311)
+        (12 4036029609) (13 4040219881) (14 4040211689) (15 4040195305)
+        (16 4293135551) (18 4286647999) (20 4185980073) (21 4223732991)
+        (22 4188138751) (23 4285922815) (24 4277472703) (25 4255452351)
+        (26 4219801279) (27 4160031999) (28 4025875967) (29 3757440511)
+        (30 3220569599) (31 2146827775) (else 0))
+      (case bid
+        (0 140509802) (1 328477) (2 140574994) (3 515)
+        (4 262) (5 4026535041) (6 140566529) (7 3360)
+        (8 150) (9 262155) (10 2208) (11 1184)
+        (12 1105920) (13 5296192) (14 5288000) (15 5271616)
+        (16 262150) (18 134283778) (20 134279168) (21 138412101)
+        (22 136372293) (27 7602245) (28 3758096416) (29 3489660960)
+        (30 2952790048) (31 1879048224) (else 0))))
+
+  ;; Largest-type-first placement order. Buffers 17 and 19 are aliases.
+  (def- lw-order () -> (list i64)
+    (list 16 18 5 6 13 7 20 14 15 28 29 0 1 2 8 9 21 23 27 25 24 26 10 11 12 30 31 3 4 22))
+
+  ;; One gap-scan pass: move the cursor past any interfering placed buffer
+  ;; it currently overlaps.
+  (def- lw-scan ((placed (list Span)) (mask i64) (sz i64) (cur i64)) -> i64
+    (if (null placed)
+      cur
+      (let* ((p (car placed)) (po (span-off p)) (psz (span-sz p)))
+        (lw-scan (cdr placed) mask sz
+                 (if (and (fx> psz 0)
+                          (not (fx= (fxand (fxshr mask (span-buf p)) 1) 0))
+                          (fx< cur (fx+ po psz)) (fx< po (fx+ cur sz)))
+                   (fx+ po psz)
+                   cur)))))
+
+  ;; Repeats the gap scan until the cursor settles. Each pass that moves the
+  ;; cursor clears at least one buffer, so the placed list bounds the fuel.
+  (def- lw-find ((fuel (list Span)) (placed (list Span)) (mask i64) (sz i64) (cur i64)) -> i64
+    (if (null fuel)
+      cur
+      (let ((nxt (lw-scan placed mask sz cur)))
+        (if (fx= nxt cur) cur (lw-find (cdr fuel) placed mask sz nxt)))))
+
+  ;; Places the layer buffers in packing order.
+  (def- lw-pack ((ord (list i64)) (sizes (list i64)) (ckpt i64) (placed (list Span))) -> (list Span)
+    (if (null ord)
+      placed
+      (let* ((bid (car ord)) (sz (at sizes bid)))
+        (lw-pack (cdr ord) sizes ckpt
+                 (if (fx= sz 0)
+                   placed
+                   (cons (make-span (lw-find placed placed (lw-mask ckpt bid) sz 0) sz bid 0)
+                         placed))))))
+
+  ;; Finds a placed buffer by index, or a zero span when it has no bytes.
+  (def- span-of ((placed (list Span)) (bid i64)) -> Span
+    (cond
+      ((null placed) (make-span 0 0 bid 0))
+      ((fx= (span-buf (car placed)) bid) (car placed))
+      (t (span-of (cdr placed) bid))))
+
+  ;; All layer spans in buffer-index order.
+  (def- spans-0-to ((placed (list Span)) (i i64) (n i64)) -> (list Span)
+    (spans-0-to-go placed i n nil))
+
+  ;; Layer spans, accumulated in reverse.
+  (def- spans-0-to-go ((placed (list Span)) (i i64) (n i64) (acc (list Span)))
+    -> (list Span)
+    (if (fx>= i n)
+      (reverse acc)
+      (spans-0-to-go placed (fx+ i 1) n (cons (span-of placed i) acc))))
+
+  ;; The end of the furthest span.
+  (def- spans-end ((xs (list Span)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (spans-end (cdr xs) (imax acc (fx+ (span-off (car xs)) (span-sz (car xs)))))))
+
+  ;; Aligns a list of raw sizes to 256 bytes.
+  (def- align-all ((xs (list i64))) -> (list i64) (align-all-go xs nil))
+
+  ;; Aligned sizes, accumulated in reverse.
+  (def- align-all-go ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs)
+      (reverse acc)
+      (align-all-go (cdr xs) (cons (align-up-256 (car xs)) acc))))
+
+  ;; Raw sizes of the 32 layer buffers. Buffers that only a recompute or a
+  ;; GRPO reference pass needs stay empty in the other configurations.
+  (def- lw-sizes ((c TrainConfig) (d (map sym i64))) -> (list i64)
+    (let* ((m (map-get-or d 'm-tok 0)) (h (train-int c 'hidden-size))
+           (iw (train-int c 'intermediate-size)) (nh (train-int c 'num-heads))
+           (nkv (train-int c 'num-kv-heads)) (dh (train-int c 'head-dim))
+           (r (train-int c 'lora-rank)) (qd (map-get-or d 'q-dim 0))
+           (kvd (map-get-or d 'kv-dim 0)) (qkv (map-get-or d 'qkv-dim 0))
+           (nfw (or (fx= (train-int c 'ckpt-mode) 1) (fx= (train-int c 'mode) 2)))
+           (ck (fx= (train-int c 'ckpt-mode) 1))
+           (qk (and nfw (fx= (train-int c 'has-qk-norm) 1)))
+           (mh2 (fx* m (fx* h 2))) (m4 (fx* m 4))
+           (mqkv2 (fx* m (fx* qkv 2))) (mq2 (fx* m (fx* qd 2)))
+           (mnh4 (fx* m (fx* nh 4))))
+      (align-all
+        (list mh2 (if nfw mh2 0) mh2 (if nfw m4 0) (if nfw m4 0)
+              (if nfw mqkv2 0) mqkv2 (if nfw mq2 0) mh2 mh2
+              (if nfw mnh4 0) (if nfw mnh4 0) mnh4
+              (fx* m (fx* qd 4)) (fx* m (fx* kvd 4)) (fx* m (fx* kvd 4))
+              (if nfw (fx* m (fx* iw 4)) 0) 0 (fx* m (fx* iw 2)) 0
+              mq2 mh2 (fx* 108 (fx* (imax h dh) 4))
+              (if (and (fx> r 0) ck) (fx* m (fx* r 6)) 0)
+              (if (and (fx> r 0) ck) (fx* m (fx* r 2)) 0)
+              (if (and (fx> r 0) ck) (fx* m (fx* r 4)) 0)
+              (if (and (fx> r 0) ck) (fx* m (fx* r 2)) 0)
+              (if (fx> r 0) (fx* m (fx* r 6)) 0)
+              (if qk mq2 0) (if qk (fx* m (fx* kvd 2)) 0)
+              (if qk mnh4 0) (if qk (fx* m (fx* nkv 4)) 0)))))
+
+  ;; Every derived offset the plan and the launch generator share.
+  (def- sublayouts ((c TrainConfig)) -> (map sym i64)
+    (let* ((b (train-int c 'batch-size)) (t (train-int c 'seq-len))
+           (m (fx* b t)) (dh (train-int c 'head-dim))
+           (qd (fx* (train-int c 'num-heads) dh))
+           (kvd (fx* (train-int c 'num-kv-heads) dh))
+           (cr0 (train-int c 'chunk-rows))
+           (cr (imin m (if (fx> cr0 0) cr0 (if (fx= (train-int c 'mode) 2) 512 1024))))
+           (d (fold-map (list (cons 'm-tok m) (cons 'q-dim qd) (cons 'kv-dim kvd)
+                              (cons 'qkv-dim (fx+ qd (fx* 2 kvd)))
+                              (cons 'v-pad (align-up-128 (train-int c 'vocab-size)))
+                              (cons 'chunk-rows cr))
+                        (map))))
+      (persist-and-input c (ckpt-layout c (counts-and-lora c (model-offsets c (fp8-layout c d)))))))
+
+  ;; Computes the complete static arena. Gradients and checkpoints share one
+  ;; region from opposite ends when a single microbatch and zero layer-grad
+  ;; padding make that safe; otherwise they sit back to back.
+  (def at-compute-plan ((c TrainConfig)) -> TrainPlan
+    (let ((rc (train-validate-config c)))
+      (if (not (fx= rc 0))
+        (make-trainplan rc (map) nil nil (map))
+        (let* ((d (sublayouts c)) (l (train-int c 'num-layers))
+               (h (train-int c 'hidden-size)) (iw (train-int c 'intermediate-size))
+               (r (train-int c 'lora-rank)) (mode (train-int c 'mode))
+               (ntr (map-get-or d 'n-train 0)) (nbs (map-get-or d 'n-base 0))
+               (clb (map-get-or d 'c-layer-bytes 0))
+               (sz-base (align-up-256 (fx* nbs 2)))
+               (sz-bf (align-up-256 (fx* ntr 2)))
+               (sz-g (align-up-256 (fx* ntr 4)))
+               (sz-c (align-up-256 (fx* l clb)))
+               (o-base 0) (o-bf sz-base) (o-mast (fx+ o-bf sz-bf))
+               (o-am (fx+ o-mast sz-bf)) (o-av (fx+ o-am sz-g))
+               (o-grad (fx+ o-av sz-g))
+               (zpad (if (fx= mode 0)
+                       (fx= (fxand (fx* h iw) 127) 0)
+                       (and (fx= (fxand (fx* h r) 127) 0)
+                            (fx= (fxand (fx* iw r) 127) 0))))
+               (share (and (fx= (train-int c 'grad-accum-steps) 1) zpad))
+               (ldb-b (if (fx= mode 0) (fx* (map-get-or d 'layers-decay-base 0) 4) 0))
+               (gl-b (fx* (map-get-or d (if (fx= mode 0) 'layer-decay-stride 'lora-layer-stride) 0) 4))
+               (bound (imax (fx+ (fx+ ldb-b gl-b) (fx* l clb))
+                            (fx+ (fx+ ldb-b (fx* l gl-b)) clb)))
+               (sh-b (if share (align-up-256 (imax (imax sz-g sz-c) bound)) 0))
+               (o-ckpt (if share (fx- (fx+ o-grad sh-b) sz-c) (fx+ o-grad sz-g)))
+               (o-pers (if share (fx+ o-grad sh-b) (fx+ o-ckpt sz-c))))
+          (finish-plan c d (fold-map
+                             (list (cons 'abi-version 2) (cons 'struct-size 1136)
+                                   (cons 'n-decay (map-get-or d 'n-decay 0))
+                                   (cons 'n-nodecay (map-get-or d 'n-nodecay 0))
+                                   (cons 'n-train ntr) (cons 'n-base nbs)
+                                   (cons 'off-w-base o-base) (cons 'sz-w-base sz-base)
+                                   (cons 'off-w-bf16 o-bf) (cons 'sz-w-bf16 sz-bf)
+                                   (cons 'off-w-master o-mast) (cons 'sz-w-master sz-bf)
+                                   (cons 'off-grad o-grad) (cons 'sz-grad sz-g)
+                                   (cons 'off-adam-m o-am) (cons 'sz-adam-m sz-g)
+                                   (cons 'off-adam-v o-av) (cons 'sz-adam-v sz-g)
+                                   (cons 'off-ckpt o-ckpt) (cons 'sz-ckpt sz-c))
+                             (map))
+                       o-pers)))))
+
+  ;; Carves persistent space, the two input and output slots, work space and
+  ;; the optional FP8 regions, then packs the layer and head buffers.
+  (def- finish-plan ((c TrainConfig) (d (map sym i64)) (f (map sym i64)) (o-pers i64)) -> TrainPlan
+    (let* ((l (train-int c 'num-layers)) (h (train-int c 'hidden-size))
+           (iw (train-int c 'intermediate-size)) (mode (train-int c 'mode))
+           (fp8 (fx= (train-int c 'use-fp8) 1))
+           (sz-p (align-up-256 (map-get-or d 'p-total-bytes 0)))
+           (sz-in (align-up-256 (map-get-or d 'i-total-bytes 0)))
+           (o-in0 (fx+ o-pers sz-p)) (o-in1 (fx+ o-in0 sz-in))
+           (o-out0 (fx+ o-in1 sz-in)) (o-out1 (fx+ o-out0 256))
+           (o-work (fx+ o-out1 256))
+           (placed (lw-pack (lw-order) (lw-sizes c d) (train-int c 'ckpt-mode) nil))
+           (layer (spans-0-to placed 0 32)) (lcur (spans-end placed 0))
+           (cr (map-get-or d 'chunk-rows 0)) (vpad (map-get-or d 'v-pad 0))
+           (lb (align-up-256 (fx* cr (fx* vpad (if (fx= mode 2) 4 2)))))
+           (dlb (if (fx= mode 2) (align-up-256 (fx* cr (fx* vpad 2))) 0))
+           (head (list (make-span 0 lb 0 1) (make-span lb dlb 1 1)))
+           (qd (map-get-or d 'q-dim 0)) (qkv (map-get-or d 'qkv-dim 0))
+           (pmax (imax (imax (fx* qkv h) (fx* h qd)) (imax (fx* (fx* 2 iw) h) (fx* h iw))))
+           (sz-work (align-up-256 (imax (imax lcur (fx+ lb dlb))
+                                        (if (and (not (fx= mode 0)) fp8) (fx* pmax 2) 0))))
+           (o-fp8 (fx+ o-work sz-work))
+           (ls (map-get-or d 'fp8-layer-stride 0))
+           (w-fp8 (if fp8 (align-up-256 (if (fx= mode 0) ls (fx* l ls))) 0))
+           (sz-sc (if fp8 (align-up-256 (fx* (fx+ (fx* 8 l) 64) 4)) 0))
+           (sz-fw (if fp8
+                    (align-up-256 (fx* (if (fx= mode 0) 2 1)
+                                       (map-get-or d 'fp8-act-buf-bytes 0)))
+                    0))
+           (o-fp8t (fx+ o-fp8 w-fp8)) (o-sc (fx+ o-fp8t w-fp8))
+           (o-fw (fx+ o-sc sz-sc)) (total (fx+ o-fw sz-fw)))
+      (make-trainplan
+        0
+        (fold-map (list (cons 'off-persist o-pers) (cons 'sz-persist sz-p)
+                        (cons 'off-in0 o-in0) (cons 'sz-in0 sz-in)
+                        (cons 'off-in1 o-in1) (cons 'sz-in1 sz-in)
+                        (cons 'off-out0 o-out0) (cons 'sz-out0 256)
+                        (cons 'off-out1 o-out1) (cons 'sz-out1 256)
+                        (cons 'off-work o-work) (cons 'sz-work sz-work)
+                        (cons 'layer-work-bytes lcur)
+                        (cons 'head-work-bytes (fx+ lb dlb))
+                        (cons 'off-w-fp8 o-fp8) (cons 'sz-w-fp8 w-fp8)
+                        (cons 'off-w-fp8-t o-fp8t) (cons 'sz-w-fp8-t w-fp8)
+                        (cons 'off-fp8-scales o-sc) (cons 'sz-fp8-scales sz-sc)
+                        (cons 'off-fp8-work o-fw) (cons 'sz-fp8-work sz-fw)
+                        (cons 'total-slab-bytes total)
+                        (cons 'admission-bytes (fx+ total 33554432)))
+                  f)
+        layer head d)))
+
+  ;; One preset's model dimensions.
+  (def- preset-dims ((pid i64)) -> (list i64)
+    (case pid
+      (0 (list 2 128 256 2 2 64 1024 1))
+      (1 (list 16 2048 8192 32 8 64 128256 1))
+      (2 (list 28 3072 8192 24 8 128 128256 1))
+      (3 (list 32 4096 14336 32 8 128 128256 0))
+      (else nil)))
+
+  ;; Folds float field pairs into a map.
+  (def- fold-floats ((rows (list (pair sym f64))) (acc (map sym f64))) -> (map sym f64)
+    (if (null rows) acc (fold-floats (cdr rows) (map-put acc (car (car rows)) (cdr (car rows))))))
+
+  ;; Builds a preset configuration. Returns status and configuration, where
+  ;; a nonzero status means the caller should not use the configuration.
+  (def train-preset-config ((pid i64) (mode i64) (b i64) (t i64) (k i64) (r i64)
+                            (ckpt i64) (graph i64) (det i64) (fp8 i64)) -> (pair i64 TrainConfig)
+    (let ((dims (preset-dims pid)) (empty (train-config (map) (map))))
+      (cond
+        ((or (null dims) (fx< mode 0) (fx< b 1) (fx< t 1) (fx< k 1) (fx< r 0)
+             (fx< ckpt 0) (fx< graph 0) (fx< det 0) (fx< fp8 0)
+             (bad-i32 mode) (bad-i32 b) (bad-i32 t) (bad-i32 k) (bad-i32 r)
+             (bad-i32 ckpt) (bad-i32 graph) (bad-i32 det) (bad-i32 fp8))
+         (cons -1 empty))
+        ((or (> (* b t) 2147483647) (> (* (* b t) k) 2147483647)) (cons -5 empty))
+        (t
+         (let* ((m (fx* b t))
+                (cr (imin m (if (fx= mode 2) 512 1024)))
+                (g (cond ((and (fx>= b 8) (fx= (fxmod b 8) 0)) 8)
+                         ((and (fx>= b 4) (fx= (fxmod b 4) 0)) 4)
+                         (t 2)))
+                (ints (fold-map
+                        (list (cons 'mode mode) (cons 'device-id 0)
+                              (cons 'num-layers (at dims 0)) (cons 'hidden-size (at dims 1))
+                              (cons 'intermediate-size (at dims 2))
+                              (cons 'num-heads (at dims 3)) (cons 'num-kv-heads (at dims 4))
+                              (cons 'head-dim (at dims 5)) (cons 'vocab-size (at dims 6))
+                              (cons 'has-qk-norm 0) (cons 'tie-word-embeddings (at dims 7))
+                              (cons 'ignore-index -100) (cons 'batch-size b)
+                              (cons 'seq-len t) (cons 'grad-accum-steps k)
+                              (cons 'chunk-rows cr)
+                              (cons 'grpo-prompts (if (fx= mode 2) (fx/ b g) 0))
+                              (cons 'grpo-group-size (if (fx= mode 2) g 0))
+                              (cons 'lora-rank r) (cons 'ckpt-mode ckpt)
+                              (cons 'use-cuda-graph graph) (cons 'deterministic det)
+                              (cons 'use-fp8 fp8)
+                              (cons 'rope-scale-type (if (fx= pid 0) 0 1))
+                              (cons 'rope-orig-max-pos 8192))
+                                         (map)))
+                (floats (fold-floats
+                          (list (cons 'lora-alpha (if (fx> r 0) (* 2.0 (f64 r)) 0.0))
+                                (cons 'rms-eps 1e-5) (cons 'rope-theta 500000.0)
+                                (cons 'rope-factor (if (or (fx= pid 1) (fx= pid 2)) 32.0 8.0))
+                                (cons 'rope-low-freq-fac 1.0) (cons 'rope-high-freq-fac 4.0)
+                                (cons 'z-loss-coef 0.0) (cons 'grpo-clip-eps 0.2)
+                                (cons 'grpo-beta-kl 0.04) (cons 'weight-decay 0.1)
+                                (cons 'adam-beta1 0.9) (cons 'adam-beta2 0.95)
+                                (cons 'adam-eps 1e-8) (cons 'max-grad-norm 1.0))
+                          (map))))
+           (cons 0 (train-config ints floats)))))))
+
+  ;; Pushes tensor rows onto a reversed accumulator.
+  (def- push-rows ((xs (list (pair i64 i64))) (acc (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (if (null xs) acc (push-rows (cdr xs) (cons (car xs) acc))))
+
+  ;; Decay tensor rows for logical layers from i onward.
+  (def- base-decay-rows ((c TrainConfig) (d (map sym i64)) (i i64) (l i64)) -> (list (pair i64 i64))
+    (base-decay-rows-go c d i l nil))
+
+  ;; Decay rows onto a reversed accumulator.
+  (def- base-decay-rows-go ((c TrainConfig) (d (map sym i64)) (i i64) (l i64)
+                            (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx>= i l)
+      (reverse acc)
+      (let* ((h (train-int c 'hidden-size)) (iw (train-int c 'intermediate-size))
+             (qd (map-get-or d 'q-dim 0)) (qkv (map-get-or d 'qkv-dim 0))
+             (lb (fx+ (map-get-or d 'layers-decay-base 0)
+                      (fx* (fx- (fx- l 1) i) (map-get-or d 'layer-decay-stride 0)))))
+        (base-decay-rows-go c d (fx+ i 1) l
+          (push-rows (list (cons (fx+ lb (map-get-or d 'layer-qkv-off 0)) (fx* qkv h))
+                      (cons (fx+ lb (map-get-or d 'layer-o-off 0)) (fx* h qd))
+                      (cons (fx+ lb (map-get-or d 'layer-gu-off 0)) (fx* (fx* 2 iw) h))
+                      (cons (fx+ lb (map-get-or d 'layer-down-off 0)) (fx* h iw)))
+                     acc)))))
+
+  ;; Norm tensor rows for logical layers from i onward.
+  (def- base-nodecay-rows ((c TrainConfig) (d (map sym i64)) (i i64) (l i64)) -> (list (pair i64 i64))
+    (base-nodecay-rows-go c d i l nil))
+
+  ;; Norm rows onto a reversed accumulator.
+  (def- base-nodecay-rows-go ((c TrainConfig) (d (map sym i64)) (i i64) (l i64)
+                              (acc (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (if (fx>= i l)
+      (reverse acc)
+      (let* ((h (train-int c 'hidden-size)) (dh (train-int c 'head-dim))
+             (nb (fx* i (map-get-or d 'layer-nodecay-stride 0)))
+             (rows (list (cons (fx+ nb (map-get-or d 'layer-g1-off 0)) h)
+                         (cons (fx+ nb (map-get-or d 'layer-g2-off 0)) h))))
+        (base-nodecay-rows-go c d (fx+ i 1) l
+          (push-rows (if (fx= (train-int c 'has-qk-norm) 1)
+                  (append rows (list (cons (fx+ nb (map-get-or d 'layer-qn-off 0)) dh)
+                                     (cons (fx+ nb (map-get-or d 'layer-kn-off 0)) dh)))
+                  rows)
+                     acc)))))
+
+  ;; Tensor rows from offset names and element counts.
+  (def- rows-at ((names (list sym)) (sizes (list i64)) (lb i64) (d (map sym i64))) -> (list (pair i64 i64))
+    (rows-at-go names sizes lb d nil))
+
+  ;; Named rows, accumulated in reverse.
+  (def- rows-at-go ((names (list sym)) (sizes (list i64)) (lb i64)
+                    (d (map sym i64)) (acc (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (if (null names)
+      (reverse acc)
+      (rows-at-go (cdr names) (cdr sizes) lb d
+                  (cons (cons (fx+ lb (map-get-or d (car names) 0)) (car sizes))
+                        acc))))
+
+  ;; LoRA tensor rows for logical layers from i onward.
+  (def- lora-rows ((c TrainConfig) (d (map sym i64)) (i i64) (l i64)) -> (list (pair i64 i64))
+    (lora-rows-go c d i l nil))
+
+  ;; LoRA rows onto a reversed accumulator.
+  (def- lora-rows-go ((c TrainConfig) (d (map sym i64)) (i i64) (l i64)
+                      (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx>= i l)
+      (reverse acc)
+      (let* ((h (train-int c 'hidden-size)) (iw (train-int c 'intermediate-size))
+             (r (train-int c 'lora-rank)) (qd (map-get-or d 'q-dim 0))
+             (kvd (map-get-or d 'kv-dim 0))
+             (lb (fx* (fx- (fx- l 1) i) (map-get-or d 'lora-layer-stride 0)))
+             (names (list 'lora-aqkv-off 'lora-bq-off 'lora-bk-off 'lora-bv-off
+                          'lora-ao-off 'lora-bo-off 'lora-agu-off 'lora-bg-off
+                          'lora-bu-off 'lora-adown-off 'lora-bdown-off))
+             (sizes (list (fx* (fx* 3 r) h) (fx* qd r) (fx* kvd r) (fx* kvd r)
+                          (fx* r qd) (fx* h r) (fx* (fx* 2 r) h) (fx* iw r)
+                          (fx* iw r) (fx* r iw) (fx* h r))))
+        (lora-rows-go c d (fx+ i 1) l (push-rows (rows-at names sizes lb d) acc)))))
+
+  ;; Base and LoRA tensor tables as lists of (padded-offset . elements), in
+  ;; logical order. Physical layers run in reverse for decay and LoRA weights,
+  ;; which is what lets gradients grow away from the checkpoints.
+  (def train-tensor-tables ((c TrainConfig) (p TrainPlan)) -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (let* ((d (trainplan-sub p)) (l (train-int c 'num-layers))
+           (h (train-int c 'hidden-size)) (v (train-int c 'vocab-size))
+           (tie (fx= (train-int c 'tie-word-embeddings) 1))
+           (head (if tie
+                   (list (cons (map-get-or d 'emb-off 0) (fx* v h)))
+                   (list (cons (map-get-or d 'emb-off 0) (fx* v h))
+                         (cons (map-get-or d 'lm-off 0) (fx* v h))))))
+      (cons (append head
+                    (append (base-decay-rows c d 0 l)
+                            (append (base-nodecay-rows c d 0 l)
+                                    (list (cons (map-get-or d 'gamma-f-off 0) h)))))
+            (if (fx> (train-int c 'lora-rank) 0) (lora-rows c d 0 l) nil))))
+
+  ;; True when a span is aligned and lies inside its parent region. The end
+  ;; is an exact sum, because an edited plan can name offsets whose fixnum
+  ;; sum would wrap back inside the slab.
+  (def- span-in ((off i64) (sz i64) (total i64)) -> bool
+    (and (fx= (fxand off 255) 0) (fx= (fxand sz 255) 0) (fx>= off 0)
+         (fx>= sz 0) (fx>= total 0) (<= off total) (<= (+ off sz) total)))
+
+  ;; True when two named regions share a byte. Empty regions never do, and
+  ;; the ends are exact for the same reason span-in computes them that way.
+  (def- regions-overlap ((p TrainPlan) (a (pair sym sym)) (b (pair sym sym))) -> bool
+    (let ((ao (train-plan-field p (car a))) (az (train-plan-field p (cdr a)))
+          (bo (train-plan-field p (car b))) (bz (train-plan-field p (cdr b))))
+      (and (> az 0) (> bz 0) (< ao (+ bo bz)) (< bo (+ ao az)))))
+
+  ;; True for the one pair that may share space. Gradients and checkpoints
+  ;; grow toward each other inside one region, but only a single microbatch
+  ;; makes that safe, so accumulation takes the exemption away.
+  (def- shared-pair ((a (pair sym sym)) (b (pair sym sym)) (ga i64)) -> bool
+    (and (fx= ga 1)
+         (or (and (eq (car a) 'off-grad) (eq (car b) 'off-ckpt))
+             (and (eq (car a) 'off-ckpt) (eq (car b) 'off-grad)))))
+
+  ;; True when one region avoids every region after it.
+  (def- region-disjoint ((p TrainPlan) (a (pair sym sym))
+                         (xs (list (pair sym sym))) (ga i64)) -> bool
+    (cond ((null xs) t)
+          ((and (regions-overlap p a (car xs)) (not (shared-pair a (car xs) ga))) nil)
+          (t (region-disjoint p a (cdr xs) ga))))
+
+  ;; True when the top-level regions are pairwise disjoint. Lying inside
+  ;; the slab is not enough on its own, because two regions can both fit
+  ;; and still sit on top of each other.
+  (def- regions-disjoint ((p TrainPlan) (xs (list (pair sym sym))) (ga i64)) -> bool
+    (cond ((null xs) t)
+          ((region-disjoint p (car xs) (cdr xs) ga)
+           (regions-disjoint p (cdr xs) ga))
+          (t nil)))
+
+  ;; Checks the named top-level regions.
+  (def- regions-ok ((p TrainPlan) (names (list (pair sym sym))) (tot i64)) -> bool
+    (cond ((null names) t)
+          ((span-in (train-plan-field p (car (car names)))
+                      (train-plan-field p (cdr (car names))) tot)
+             (regions-ok p (cdr names) tot))
+          (t nil)))
+
+  ;; True when one buffer avoids every interfering buffer with a higher index.
+  (def- lw-pair-ok ((a Span) (xs (list Span)) (mask i64)) -> bool
+    (or (null xs)
+        (let ((b (car xs)))
+          (and (not (and (fx> (span-buf b) (span-buf a)) (fx> (span-sz a) 0)
+                         (fx> (span-sz b) 0)
+                         (not (fx= (fxand (fxshr mask (span-buf b)) 1) 0))
+                         (fx< (span-off a) (fx+ (span-off b) (span-sz b)))
+                         (fx< (span-off b) (fx+ (span-off a) (span-sz a)))))
+               (lw-pair-ok a (cdr xs) mask)))))
+
+  ;; Checks each layer buffer against the buffers it interferes with.
+  (def- lw-ok ((xs (list Span)) (all (list Span)) (ckpt i64) (szw i64)) -> bool
+    (or (null xs)
+        (let ((a (car xs)))
+          (and (span-in (span-off a) (span-sz a) szw)
+               (lw-pair-ok a all (lw-mask ckpt (span-buf a)))
+               (lw-ok (cdr xs) all ckpt szw)))))
+
+  ;; Checks that head buffers run monotonically inside work space.
+  (def- head-ok ((xs (list Span)) (prev i64) (szw i64)) -> bool
+    (or (null xs)
+        (let ((a (car xs)))
+          (and (fx>= (span-off a) prev) (span-in (span-off a) (span-sz a) szw)
+               (head-ok (cdr xs) (fx+ (span-off a) (span-sz a)) szw)))))
+
+  ;; Checks every top-level span, layer interference and head disjointness.
+  (def train-verify-arena-spans ((c TrainConfig) (p TrainPlan)) -> i64
+    (let* ((tot (train-plan-field p 'total-slab-bytes))
+           (szw (train-plan-field p 'sz-work))
+           (names (list (cons 'off-w-base 'sz-w-base) (cons 'off-w-bf16 'sz-w-bf16)
+                        (cons 'off-w-master 'sz-w-master) (cons 'off-grad 'sz-grad)
+                        (cons 'off-adam-m 'sz-adam-m) (cons 'off-adam-v 'sz-adam-v)
+                        (cons 'off-ckpt 'sz-ckpt) (cons 'off-persist 'sz-persist)
+                        (cons 'off-in0 'sz-in0) (cons 'off-in1 'sz-in1)
+                        (cons 'off-out0 'sz-out0) (cons 'off-out1 'sz-out1)
+                        (cons 'off-work 'sz-work) (cons 'off-w-fp8 'sz-w-fp8)
+                        (cons 'off-w-fp8-t 'sz-w-fp8-t)
+                        (cons 'off-fp8-scales 'sz-fp8-scales)
+                        (cons 'off-fp8-work 'sz-fp8-work))))
+      (if (and (fx= (trainplan-status p) 0) (regions-ok p names tot)
+               (regions-disjoint p names (train-int c 'grad-accum-steps))
+               (lw-ok (trainplan-layer-bufs p) (trainplan-layer-bufs p)
+                      (train-int c 'ckpt-mode) szw)
+               (head-ok (trainplan-head-bufs p) 0 szw))
+        0
+        -3)))
+
+  ;; The expert-group half of MoE validation.
+  (def- moe-groups-invalid ((c MoeConfig) (e i64) (k i64) (rm i64)) -> bool
+    (let ((ng (moe-int c 'n-group)) (tkg (moe-int c 'topk-group)))
+      (if (fx= rm 0)
+        (or (not (fx= ng 0)) (not (fx= tkg 0)))
+        (and (not (and (fx= ng 0) (fx= tkg 0)))
+             (not (and (fx= ng 1) (fx= tkg 1)))
+             (or (fx< ng 2) (fx> ng 16) (not (fx= (fxmod e ng) 0))
+                 (fx< (fx/ e ng) 2) (fx< tkg 1) (fx> tkg ng)
+                 (fx< (fx* tkg (fx/ e ng)) k))))))
+
+  ;; Validates a MoE configuration. Group-limited routing gets the same
+  ;; special cases as the device planner: no groups, or one group, is plain
+  ;; sigmoid routing rather than an error.
+  (def moe-validate-config ((c MoeConfig)) -> i64
+    (let* ((b (moe-int c 'max-tokens)) (e (moe-int c 'num-experts))
+           (k (moe-int c 'top-k)) (d (moe-int c 'hidden-dim))
+           (iw (moe-int c 'moe-inter-dim)) (is (moe-int c 'shared-inter-dim))
+           (dt (moe-int c 'dtype)) (rm (moe-int c 'router-mode))
+           (sm (moe-int c 'fp8-scale-mode)) (dsp (moe-int c 'dispatch-only)))
+      (cond
+        ((or (not (fx= (moe-int c 'struct-size) 72))
+             (not (fx= (moe-int c 'abi-version) 1))) 1)
+        ((fx< (moe-int c 'device-id) 0) 1)
+        ((or (fx< b 1) (fx> b 16384) (fx< e 1) (fx> e 512)) 1)
+        ((or (fx< k 1) (fx> k 16) (fx> k e)) 1)
+        ((or (fx< d 128) (fx> d 16384) (not (fx= (fxand d 127) 0))) 1)
+        ((and (not (fx= dsp 0)) (not (fx= dsp 1))) 1)
+        ((if (fx= dsp 0)
+           (or (fx< iw 128) (fx> iw 16384) (not (fx= (fxand iw 127) 0)))
+           (and (not (fx= iw 0))
+                (or (fx< iw 128) (fx> iw 16384) (not (fx= (fxand iw 127) 0))))) 1)
+        ((and (not (fx= is 0))
+              (or (fx< is 128) (fx> is 16384) (not (fx= (fxand is 127) 0)))) 1)
+        ((or (fx< dt 0) (fx> dt 3)) 1)
+        ((and (not (fx= rm 0)) (not (fx= rm 1))) 1)
+        ((if (or (fx= dt 1) (fx= dt 2))
+           (and (not (fx= sm 0)) (not (fx= sm 1)))
+           (not (fx= sm 0))) 1)
+        ((and (not (fx= (moe-int c 'renorm) 0)) (not (fx= (moe-int c 'renorm) 1))) 1)
+        ((moe-groups-invalid c e k rm) 1)
+        ((or (not (f32-finite (moe-float c 'routed-scaling-factor)))
+             (not (f32-pos (moe-float c 'norm-eps)))) 1)
+        (t 0))))
+
+  ;; One MoE region to carve. A size name of none means the plan keeps only
+  ;; the offset, because the size follows from the configuration.
+  (struct Region (off-name sym) (sz-name sym) (raw i64))
+
+  ;; Carves named MoE regions back to back with 256-byte alignment.
+  (def- moe-carve ((rows (list Region)) (cur i64) (acc (map sym i64))) -> (pair i64 (map sym i64))
+    (if (null rows)
+      (cons cur acc)
+      (let* ((row (car rows)) (sz (align-up-256 (region-raw row)))
+             (a (map-put acc (region-off-name row) cur)))
+        (moe-carve (cdr rows) (fx+ cur sz)
+                   (if (eq (region-sz-name row) 'none) a
+                     (map-put a (region-sz-name row) sz))))))
+
+  ;; Computes the exact MoE workspace. Decode shapes skip the padded
+  ;; activation copies, dispatch-only engines skip every GEMM region, and
+  ;; block-128 FP8 keeps scales per 128 columns instead of per token.
+  (def moe-plan-workspace ((c MoeConfig)) -> MoePlan
+    (let ((rc (moe-validate-config c)))
+      (if (not (fx= rc 0))
+        (make-moeplan rc (map))
+        (let* ((b (moe-int c 'max-tokens)) (e (moe-int c 'num-experts))
+               (k (moe-int c 'top-k)) (d (moe-int c 'hidden-dim))
+               (iw (moe-int c 'moe-inter-dim)) (is (moe-int c 'shared-inter-dim))
+               (dt (moe-int c 'dtype)) (sm (moe-int c 'fp8-scale-mode))
+               (gemm (fx= (moe-int c 'dispatch-only) 0))
+               (m (fx* b k)) (bdec (imin b 32)) (mdec (fx* bdec k))
+               (p (fx+ m (fx* e 63))) (ct (fx/ 512 k))
+               (ch (fx/ (fx+ b (fx- ct 1)) ct)) (cblk (fx/ (fx+ ch 63) 64))
+               (mtil (fx+ (fx/ m 16) e)) (ablk (fx/ (fx+ b 31) 32))
+               (w8 (fx= dt 1)) (b128 (and w8 (fx= sm 1)))
+               (sxc (if b128 (fx/ d 128) 1)) (sic (if b128 (fx/ iw 128) 1))
+               (head (fold-map (list (cons 'max-padded-rows p) (cons 'chunk-tokens ct)
+                                     (cons 'max-chunks ch) (cons 'max-scan-blocks cblk)
+                                     (cons 'max-tiles mtil)) (map)))
+               (rows
+                 (list
+                   (make-region 'off-x-perm 'sz-x-perm (if (and gemm (fx> b 32)) (fx* (fx* p d) (if w8 1 2)) 0))
+                   (make-region 'off-x-fp8-tok 'sz-x-fp8-tok (if (and gemm w8) (fx* bdec d) 0))
+                   (make-region 'off-inter 'sz-inter (if (and gemm (not b128)) (fx* (fx* p iw) 2) 0))
+                   (make-region 'off-inter-fp8 'sz-inter-fp8 (if (and gemm w8) (fx* p iw) 0))
+                   (make-region 'off-y-perm 'sz-y-perm (if gemm (fx* (fx* m d) 2) 0))
+                   (make-region 'off-split-k 'sz-split-k (if gemm (fx* (fx* (fx* 16 mdec) (imax (fx* 2 iw) d)) 4) 0))
+                   (make-region 'off-topk-idx 'none (fx* m 4))
+                   (make-region 'off-topk-w 'none (fx* m 4))
+                   (make-region 'off-chunk-hist 'none (fx* (fx* ch e) 2))
+                   (make-region 'off-chunk-base 'none (fx* (fx* ch e) 4))
+                   (make-region 'off-scan-blk-sums 'none (fx* (fx* cblk e) 4))
+                   (make-region 'off-chunk-fault 'none (fx* ch 4))
+                   (make-region 'off-counts 'none (fx* e 4))
+                   (make-region 'off-offsets 'none (fx* (fx+ e 1) 4))
+                   (make-region 'off-padded-offsets 'none (fx* (fx+ e 1) 4))
+                   (make-region 'off-tile-offsets 'none (fx* (fx+ e 1) 4))
+                   (make-region 'off-tile-map 'none (fx* mtil 8))
+                   (make-region 'off-slot-map 'none (fx* m 4))
+                   (make-region 'off-padded-slot-map 'none (fx* m 4))
+                   (make-region 'off-inv-padded-tok 'none (fx* p 4))
+                   (make-region 'off-slot-exp 'none (fx* m 4))
+                   (make-region 'off-aux-part-p 'none (fx* (fx* ablk e) 8))
+                   (make-region 'off-fault-flag 'none 4)
+                   (make-region 'off-s-x 'sz-s-x (if (and gemm w8 (fx> b 32)) (fx* (fx* p sxc) 4) 0))
+                   (make-region 'off-s-x-tok 'sz-s-x-tok (if (and gemm w8) (fx* (fx* bdec sxc) 4) 0))
+                   (make-region 'off-s-inter 'sz-s-inter (if (and gemm w8) (fx* (fx* p sic) 4) 0))))
+               (main (moe-carve rows 0 head))
+               (mend (car main))
+               (shared-rows
+                 (if (and gemm (fx> is 0))
+                   (list
+                     (make-region 'off-shared-out 'sz-shared-out (fx* (fx* b d) 2))
+                     (make-region 'off-shared-inter 'sz-shared-inter (if b128 0 (fx* (fx* b is) 2)))
+                     (make-region 'off-shared-inter-fp8 'sz-shared-inter-fp8 (if w8 (fx* b is) 0))
+                     (make-region 'off-shared-x-fp8 'sz-shared-x-fp8 (if w8 (fx* b d) 0))
+                     (make-region 'off-shared-s-x 'sz-shared-s-x (if w8 (fx* (fx* b sxc) 4) 0))
+                     (make-region 'off-shared-s-inter 'sz-shared-s-inter
+                                  (if w8 (fx* (fx* b (if b128 (fx/ is 128) 1)) 4) 0)))
+                   nil))
+               (all (moe-carve shared-rows mend
+                               (fold-map (list (cons 'main-end-bytes mend)
+                                               (cons 'shared-begin-bytes mend))
+                                         (cdr main)))))
+          (make-moeplan 0 (fold-map (list (cons 'total-bytes (car all))
+                                          (cons 'shared-end-bytes (car all)))
+                                    (cdr all)))))))
+
+  ;; Exact workspace bytes, or the validation status in the first half.
+  (def moe-workspace-bytes ((c MoeConfig)) -> (pair i64 i64)
+    (let ((p (moe-plan-workspace c)))
+      (cons (moeplan-status p) (moe-plan-field p 'total-bytes))))
+
+  ;; Validates packed W4 dimensions.
+  (def moe-validate-w4-dims ((e i64) (n i64) (k i64)) -> i64
+    (if (or (fx< e 1) (fx> e 512) (fx< n 1) (fx> n 131072)
+            (fx< k 128) (fx> k 65536) (not (fx= (fxand k 127) 0)))
+      1
+      0))
+
+  ;; Packed W4 weight and group-major scale bytes as (status weights scales).
+  (def moe-w4t-bytes ((e i64) (n i64) (k i64)) -> (list i64)
+    (let ((rc (moe-validate-w4-dims e n k)))
+      (if (not (fx= rc 0))
+        (list rc 0 0)
+        (list 0 (fx* (fx* e n) (fx/ k 2)) (fx* (fx* (fx* e n) (fx/ k 128)) 4)))))
+
+  ;; Padded tile height: decode and sparse batches use 16, prefill uses 64.
+  (def moe-select-tm ((b i64) (k i64) (e i64)) -> i64
+    (if (or (fx<= b 32) (< (* b k) (* 16 e))) 16 64))
+
+  ;; Split-K factor for decode GEMMs, capped by K groups and by sixteen.
+  ;; Every product and quotient here is exact, and every dimension must be
+  ;; positive before one divides another. Hostile dimensions therefore get
+  ;; the safe factor one instead of a wrapped fixnum, a zero denominator,
+  ;; or a tile count that overflowed on its way through the ceiling divide.
+  (def moe-select-split-k ((b i64) (k i64) (e i64) (n i64) (bn i64) (kdim i64) (nsms i64)) -> i64
+    (cond
+      ((fx> b 32) 1)
+      ((or (fx<= b 0) (fx<= k 0) (fx<= e 0) (fx<= n 0) (fx<= bn 0)
+           (fx<= kdim 0) (fx<= nsms 0)) 1)
+      (t (let* ((est (imin-int (* b k) e))
+                (nt (/ (- (+ n bn) 1) bn))
+                (cap (imin (fx/ kdim 128) 16))
+                (sk (/ nsms (* est nt))))
+           ;; The divisors are positive exact integers, and the quotient
+           ;; cannot exceed the SM count, so narrowing it loses nothing.
+           (imin (imax 1 (narrow sk)) (imax 1 cap))))))
+
+  ;; Smaller of an exact product and a fixnum bound.
+  (def- imin-int ((a int) (b i64)) -> int (if (< a b) a b))
+
+  ;; Narrows a value a bound already proved small.
+  (def- narrow ((v int)) -> i64
+    (cond ((< v 0) (fx- 0 (narrow (- 0 v))))
+          ((< v 1073741824) (f64->int (f64 v)))
+          (t (let* ((lo (mod v 1073741824)) (hi (/ (- v lo) 1073741824)))
+               (fx+ (fx* (f64->int (f64 hi)) 1073741824) (f64->int (f64 lo)))))))
+
+  ;; True when two address ranges overlap. Empty ranges never overlap.
+  (def moe-spans-overlap ((ab int) (asz int) (bb int) (bs int)) -> bool
+    (and (> asz 0) (> bs 0) (< ab (+ bb bs)) (< bb (+ ab asz))))
+
+  ;; Hopper TMA descriptor legality for (addr rank g0 g1 g2 s0 s1 b0 b1 eb sw128).
+  (def moe-tma-legal ((x (list int))) -> bool
+    (and (fx= (len x) 11)
+         (>= (at x 0) 0) (<= (at x 0) 18446744073709551615)
+         (or (= (at x 1) 2) (= (at x 1) 3))
+         (> (at x 9) 0) (<= (at x 9) 16)
+         (or (= (at x 10) 0) (= (at x 10) 1))
+         (= (mod (at x 0) 16) 0)
+         (>= (at x 2) 1) (<= (at x 2) 4294967295)
+         (>= (at x 3) 1) (<= (at x 3) 4294967295)
+         (or (not (= (at x 1) 3)) (and (>= (at x 4) 1) (<= (at x 4) 4294967295)))
+         (>= (at x 7) 1) (<= (at x 7) 256)
+         (>= (at x 8) 1) (<= (at x 8) 256)
+         (or (= (at x 10) 0) (= (* (at x 7) (at x 9)) 128))
+         (> (at x 5) 0) (= (mod (at x 5) 16) 0) (< (at x 5) 1099511627776)
+         (or (not (= (at x 1) 3))
+             (and (> (at x 6) 0) (= (mod (at x 6) 16) 0)
+                  (< (at x 6) 1099511627776))))))

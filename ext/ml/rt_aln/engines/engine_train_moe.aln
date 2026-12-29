@@ -1,0 +1,2186 @@
+;;; engine_train_moe.aln -- Pure Alien training and mixture-of-experts policy.
+;;;
+;;; The planners decide where everything lives, and the launch generators
+;;; turn a step or a forward pass into exact driver operations. This module
+;;; owns the policy around them: admission, cleanup of only what a failed
+;;; creation actually made, poison quarantine, weight validation, the
+;;; window lease registry, and every span and overlap check.
+;;;
+;;; Engines take an effect-polymorphic driver as an argument and return its
+;;; new state. No field holds a callback, a poisoned engine refuses compute
+;;; without calling the driver at all, and destroying one clears local
+;;; records while its allocations stay quarantined on purpose.
+
+(module engine_train_moe
+  (import engine_train_moe_plan :as pl)
+  (import engine_train_moe_ops :as ops)
+  (import engine_train_moe_train :as tr)
+  (import engine_train_moe_moe :as mm)
+  (export Metrics make-metrics metrics-floats metrics-ints metric-float metric-int
+          WindowData make-windowdata windowdata-ids windowdata-targets
+          windowdata-lp-old windowdata-advantages
+          cat-ops push-ops when submit submit-caller sub-d sub-k sub-n nm
+          ev-op sync-op drain-ops cleanup-created still-live
+          TrainEngine make-trainengine trainengine-id trainengine-cfg trainengine-plan
+          trainengine-poisoned trainengine-pend-probe trainengine-win-ctr
+          trainengine-metrics trainengine-vram trainengine-graphs
+          trainengine-fa3 trainengine-destroyed trainengine-closing trainengine-slab
+          trainengine-dumps trainengine-slot0 trainengine-slot1
+          trainengine-slot-cleared
+          slot-zero slot-from-skip slot-from-reads slot-metrics slot-is-skip
+          slot-get slot-put slot-bytes slot-window-id
+          DumpEntry make-dumpentry dumpentry-name dumpentry-size
+          dumpentry-ptr dumpentry-gen
+          train-create train-destroy train-sync train-vram-stats
+          train-last-metrics train-init-weights train-load-weights-f32
+          train-dump-weights-f32 train-load-base-bf16 train-load-lora-f32
+          train-dump-lora-f32 train-dump-grads-f32 train-step-pretrain
+          train-step-lora-sft train-step-grpo train-step-fwd-bwd-only
+          train-apply-optim-only train-discard-grads train-validate-lr
+          train-validate-window train-logical-elements
+          Registry make-registry registry-slots registry-next-lease empty-registry
+          train-create-preset train-create-preset-fp8 train-registry-destroy
+          train-window-acquire train-window-abort train-window-buf-name
+          train-window-buf-cap train-window-write train-commit-window
+          train-registry-sync train-registry-last-metric train-registry-vram-stat
+          train-registry-init-weights train-step-synthetic train-synthetic-data)
+
+  ;; Step metrics. Floats and counters live in native maps keyed by name.
+  (struct Metrics (floats (map sym f64)) (ints (map sym i64)))
+
+  ;; One training window of host data.
+  (struct WindowData
+    (ids (list i64)) (targets (list i64)) (lp-old (list f64))
+    (advantages (list f64)))
+
+  ;; One caller dump buffer this engine allocated. Identity is the driver
+  ;; pointer plus the allocation generation, never the name or the pointer
+  ;; alone, so a same-name reallocation -- even at the same address --
+  ;; cannot hijack the target.
+  (struct DumpEntry (name str) (size i64) (ptr int) (gen i64))
+
+  ;; A training engine. The slab address is the one the driver returned,
+  ;; and the remaining objects belong to it under names derived from id.
+  ;; Closing marks a destroy that failed partway: the engine refuses all
+  ;; work, and only destroy may run, syncing what is still live.
+  ;; Slot0 and slot1 are the explicit 80-byte pin-out records (20
+  ;; little-endian u32 words each) matching the device layout, so a
+  ;; skipped step writes its record directly and both sync and async
+  ;; readback decode from the slot instead of trusting held metrics.
+  ;; Slot-cleared has one bit per slot, set when a reset zeroed that
+  ;; pinned buffer and no later step has written it. The record alone
+  ;; cannot say that, because an asynchronous step also leaves the
+  ;; local record at zero until somebody reads the finished buffer.
+  (struct TrainEngine
+    (id str) (cfg pl/TrainConfig) (plan pl/TrainPlan) (arch i64) (fa3 i64)
+    (poisoned bool) (pend-probe i64) (probe-slot i64) (probe-vt i64)
+    (win-ctr i64) (metrics Metrics) (vram (map sym i64)) (graphs bool)
+    (destroyed bool) (closing bool) (slab int)
+    (dumps (list DumpEntry)) (slot0 (list int)) (slot1 (list int))
+    (slot-cleared i64))
+
+  ;; Reads a float metric.
+  (def metric-float ((m Metrics) (k sym)) -> f64 (map-get-or (metrics-floats m) k 0.0))
+  ;; Reads an integer metric.
+  (def metric-int ((m Metrics) (k sym)) -> i64 (map-get-or (metrics-ints m) k 0))
+
+  ;; Folds integer pairs into a map.
+  (def- fold ((rows (list (pair sym i64))) (acc (map sym i64))) -> (map sym i64)
+    (ops/fold-ints rows acc))
+
+  ;; Flattens a list of operation lists.
+  (def- cat-ops ((xs (list (list ops/Op)))) -> (list ops/Op) (cat-ops-go xs nil))
+
+  ;; Operation flattening onto a reversed accumulator, so neither the cost
+  ;; nor the stack grows with the square or the length of the sequence.
+  (def- cat-ops-go ((xs (list (list ops/Op))) (acc (list ops/Op))) -> (list ops/Op)
+    (if (null xs) (reverse acc) (cat-ops-go (cdr xs) (push-ops (car xs) acc))))
+
+  ;; Pushes operations onto a reversed accumulator.
+  (def- push-ops ((xs (list ops/Op)) (acc (list ops/Op))) -> (list ops/Op)
+    (if (null xs) acc (push-ops (cdr xs) (cons (car xs) acc))))
+
+  ;; The operations when the flag holds.
+  (def- when ((b bool) (xs (list ops/Op))) -> (list ops/Op) (if b xs))
+
+  ;; Submits operations one at a time. The result is the status, the new
+  ;; driver, the failed kind, and how many operations succeeded, because
+  ;; cleanup may only retire objects that really came to life.
+  (def- (submit a !e :where (ops/GpuDriver a !e))
+    ((d a) (id str) (xs (list ops/Op))) -> (pair i64 (pair a (pair str i64))) !e
+    (submit-go d id xs 0))
+
+  ;; Submission with its success count.
+  (def- (submit-go a !e :where (ops/GpuDriver a !e))
+    ((d a) (id str) (xs (list ops/Op)) (n i64))
+    -> (pair i64 (pair a (pair str i64))) !e
+    (if (null xs)
+      (cons 0 (cons d (cons "" n)))
+      (let ((r (ops/driver-submit d id (list (car xs)))))
+        (if (fx= (car r) 0)
+          (submit-go (cdr r) id (cdr xs) (fx+ n 1))
+          (cons (car r) (cons (cdr r) (cons (str (ops/op-kind (car xs))) n)))))))
+
+  ;; Submits operations with their main-stream work bound to one caller
+  ;; stream. Every MoE entry point that takes a CallCtx goes through here,
+  ;; so launches, event ordering, drains and readbacks all carry the exact
+  ;; handle the caller supplied instead of a shared symbol.
+  (def- (submit-caller a !e :where (ops/GpuDriver a !e))
+    ((d a) (id str) (xs (list ops/Op)) (stream int))
+    -> (pair i64 (pair a (pair str i64))) !e
+    (submit d id (ops/ops-on-caller-stream xs stream)))
+
+  ;; Driver state from a submission.
+  (def- (sub-d a) ((r (pair i64 (pair a (pair str i64))))) -> a (car (cdr r)))
+  ;; Failed kind from a submission.
+  (def- (sub-k a) ((r (pair i64 (pair a (pair str i64))))) -> str (car (cdr (cdr r))))
+  ;; Success count from a submission.
+  (def- (sub-n a) ((r (pair i64 (pair a (pair str i64))))) -> i64 (cdr (cdr (cdr r))))
+
+  ;; A driver object name for one engine.
+  (def- nm ((id str) (what str)) -> str (cat id "/" what))
+
+  ;; Names of objects the first n operations created.
+  (def- created-names ((xs (list ops/Op)) (n i64)) -> (list str)
+    (created-names-go xs n nil))
+
+  ;; Created names, accumulated in reverse.
+  (def- created-names-go ((xs (list ops/Op)) (n i64) (acc (list str)))
+    -> (list str)
+    (if (or (null xs) (fx<= n 0))
+      (reverse acc)
+      (let ((k (ops/op-kind (car xs))))
+        (created-names-go
+          (cdr xs) (fx- n 1)
+          (if (or (eq k 'alloc) (eq k 'host-alloc) (eq k 'stream) (eq k 'event)
+                  (eq k 'capture-end) (eq k 'lt) (eq k 'ctx))
+            (cons (ops/op-name (car xs)) acc)
+            acc)))))
+
+  ;; True when a name is in a list.
+  (def- has ((xs (list str)) (s str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) s) t) (t (has (cdr xs) s))))
+
+  ;; Teardown operations for the objects that exist, in the given order.
+  (def- only-live ((xs (list ops/Op)) (live (list str))) -> (list ops/Op)
+    (only-live-go xs live nil))
+
+  ;; Live teardown operations, accumulated in reverse.
+  (def- only-live-go ((xs (list ops/Op)) (live (list str)) (acc (list ops/Op)))
+    -> (list ops/Op)
+    (cond ((null xs) (reverse acc))
+          ((has live (ops/op-name (car xs)))
+           (only-live-go (cdr xs) live (cons (car xs) acc)))
+          (t (only-live-go (cdr xs) live acc))))
+
+  ;; True when two plans agree on status, every field, sublayout and span.
+  (def- plan-same ((a pl/TrainPlan) (b pl/TrainPlan)) -> bool
+    (and (fx= (pl/trainplan-status a) (pl/trainplan-status b))
+         (equal (pl/trainplan-fields a) (pl/trainplan-fields b))
+         (equal (pl/trainplan-sub a) (pl/trainplan-sub b))
+         (equal (pl/trainplan-layer-bufs a) (pl/trainplan-layer-bufs b))
+         (equal (pl/trainplan-head-bufs a) (pl/trainplan-head-bufs b))))
+
+  ;; Graph names for a configuration, in capture order.
+  (def- graph-names ((k i64)) -> (list str)
+    (if (fx= k 1)
+      (list "g-step0" "g-step1")
+      (list "g-mf0" "g-mn0" "g-opt0" "g-mf1" "g-mn1" "g-opt1")))
+
+  ;; Deletion operations for named objects.
+  (def- dels ((id str) (kind sym) (names (list str))) -> (list ops/Op)
+    (dels-go id kind names nil))
+
+  ;; Deletion operations, accumulated in reverse.
+  (def- dels-go ((id str) (kind sym) (names (list str)) (acc (list ops/Op)))
+    -> (list ops/Op)
+    (if (null names)
+      (reverse acc)
+      (dels-go id kind (cdr names)
+               (cons (ops/op-simple kind (nm id (car names)) (map)) acc))))
+
+  ;; Training teardown in reverse dependency order. Extra holds host
+  ;; frees for dump buffers the engine owns, and they belong in the same
+  ;; host-free phase as the pinned buffers: the context owns that host
+  ;; memory, so every host free has to finish before the streams, the
+  ;; slab, and finally the context release at the end.
+  (def- train-teardown ((id str) (graph bool) (k i64) (extra (list ops/Op)))
+    -> (list ops/Op)
+    (cat-ops
+      (list (if graph (dels id 'graph-del (graph-names k)) nil)
+            (dels id 'event-del
+                  (list "h2d0" "h2d1" "sf0" "sf1" "od0" "od1" "t0" "t1"))
+            extra
+            (dels id 'host-free
+                  (list "pin-in0" "pin-in1" "pin-out0" "pin-out1"
+                        "pin-osc0" "pin-osc1"))
+            (dels id 'stream-del (list "h2d" "comp"))
+            (list (ops/op-simple 'lt-del (nm id "lt") (map))
+                  (ops/op-simple 'free (nm id "slab") (map))
+                  (ops/op-simple 'ctx-release (nm id "ctx") (map))))))
+
+  ;; One input slot's events and pinned buffers, cleared and recorded.
+  (def- slot-objects ((id str) (p pl/TrainPlan) (s i64)) -> (list ops/Op)
+    (let* ((sfx (str s)) (in (cat "pin-in" sfx)) (out (cat "pin-out" sfx))
+           (osc (cat "pin-osc" sfx)) (bytes (pl/train-sub-field p 'i-total-bytes))
+           (ev (lambda ((n str) (st sym)) -> ops/Op
+                 (ops/make-op 'event-rec (nm id (cat n sfx)) "" nil nil 0 st
+                              nil (map) "" nil 0))))
+      (list (ops/op-simple 'event (nm id (cat "h2d" sfx)) (map))
+            (ops/op-simple 'event (nm id (cat "sf" sfx)) (map))
+            (ops/op-simple 'event (nm id (cat "od" sfx)) (map))
+            (ops/op-alloc (nm id in) bytes t)
+            (ops/op-alloc (nm id out) 256 t)
+            (ops/op-alloc (nm id osc) 256 t)
+            (ops/host-memset (nm id in) bytes 0)
+            (ops/host-memset (nm id out) 256 0)
+            (ops/host-memset (nm id osc) 256 0)
+            (ev "h2d" 'h2d) (ev "sf" 'comp) (ev "od" 'comp))))
+
+  ;; A named event operation on a stream.
+  (def- ev-op ((id str) (kind sym) (n str) (st sym)) -> ops/Op
+    (ops/make-op kind (nm id n) "" nil nil 0 st nil (map) "" nil 0))
+
+  ;; A stream drain.
+  (def- sync-op ((id str) (st sym)) -> ops/Op
+    (ops/make-op 'sync (nm id (str st)) "" nil nil 0 st nil (map) "" nil 0))
+
+  ;; The capture the first n operations left open, as (open . operation).
+  ;; A begin without its end is the whole question, because freeing a buffer
+  ;; a stream is still capturing into is never safe.
+  (def- open-capture ((xs (list ops/Op)) (n i64)) -> (pair bool ops/Op)
+    (open-capture-go xs n (cons nil (ops/op-simple 'sync "none" (map)))))
+
+  ;; Capture state over the operations that actually succeeded.
+  (def- open-capture-go ((xs (list ops/Op)) (n i64) (acc (pair bool ops/Op)))
+    -> (pair bool ops/Op)
+    (cond ((or (null xs) (fx<= n 0)) acc)
+          ((eq (ops/op-kind (car xs)) 'capture-begin)
+           (open-capture-go (cdr xs) (fx- n 1) (cons t (car xs))))
+          ((eq (ops/op-kind (car xs)) 'capture-end)
+           (open-capture-go (cdr xs) (fx- n 1) (cons nil (cdr acc))))
+          (t (open-capture-go (cdr xs) (fx- n 1) acc))))
+
+  ;; Drains for the engine streams that came to life, in the given order.
+  (def- drain-ops ((id str) (streams (list sym)) (live (list str)))
+    -> (list ops/Op)
+    (drain-ops-go id streams live nil))
+
+  ;; Drain operations, accumulated in reverse.
+  (def- drain-ops-go ((id str) (streams (list sym)) (live (list str))
+                      (acc (list ops/Op))) -> (list ops/Op)
+    (cond ((null streams) (reverse acc))
+          ((has live (nm id (str (car streams))))
+           (drain-ops-go id (cdr streams) live
+                         (cons (sync-op id (car streams)) acc)))
+          (t (drain-ops-go id (cdr streams) live acc))))
+
+  ;; Retires what a failed creation made, or quarantines it. Async work may
+  ;; already be running and a capture may still be open, so the order is the
+  ;; safety argument here: end any open capture first, drain every engine
+  ;; stream, and free buffers only when that drain succeeds. A failed drain,
+  ;; including the one that failed creation in the first place, proves
+  ;; nothing about work still writing to the slab, so the allocations stay
+  ;; quarantined and the caller poisons its record. The result says whether
+  ;; the memory was quarantined, with the new driver.
+  (def- (cleanup-created a !e :where (ops/GpuDriver a !e))
+    ((d a) (id str) (xs (list ops/Op)) (r (pair i64 (pair a (pair str i64))))
+     (teardown (list ops/Op)) (streams (list sym))) -> (pair bool a) !e
+    (let* ((live (created-names xs (sub-n r)))
+           (open (open-capture xs (sub-n r)))
+           (abort (nm id "aborted-capture"))
+           (close (submit d id
+                          (when (car open)
+                            (list (ops/make-op 'capture-end abort "" nil nil 0
+                                               (ops/op-stream (cdr open)) nil
+                                               (map) "" nil 0))))))
+      (cond
+        ;; A capture nobody could close, or a drain that already failed,
+        ;; leaves no safe moment to free anything.
+        ((or (not (fx= (car close) 0)) (equal (sub-k r) "sync"))
+         (cons t (sub-d close)))
+        (t (let ((drained (submit (sub-d close) id (drain-ops id streams live))))
+             (if (not (fx= (car drained) 0))
+               (cons t (sub-d drained))
+               (let ((down (submit (sub-d drained) id
+                                   (cat-ops
+                                     (list (when (car open)
+                                             (list (ops/op-simple 'graph-del abort
+                                                                  (map))))
+                                           (only-live teardown live))))))
+                 (cons (not (fx= (car down) 0)) (sub-d down)))))))))
+
+  ;; Teardown operations for objects the driver still holds. A destroy whose
+  ;; delete failed partway leaves the rest live under their own names, so
+  ;; asking the driver is what makes a retry free exactly what remains
+  ;; rather than deleting the first objects twice.
+  (def- (still-live a !e :where (ops/GpuDriver a !e))
+    ((d a) (xs (list ops/Op))) -> (list ops/Op) !e
+    (still-live-go d xs nil))
+
+  ;; Live teardown operations, accumulated in reverse.
+  (def- (still-live-go a !e :where (ops/GpuDriver a !e))
+    ((d a) (xs (list ops/Op)) (acc (list ops/Op))) -> (list ops/Op) !e
+    (cond ((null xs) (reverse acc))
+          ((= (ops/driver-ptr d (ops/op-name (car xs))) 0)
+           (still-live-go d (cdr xs) acc))
+          (t (still-live-go d (cdr xs) (cons (car xs) acc)))))
+
+  ;; Reset with pinned outputs cleared and the stream drained.
+  (def- reset-ops ((id str) (c pl/TrainConfig) (p pl/TrainPlan)) -> (list ops/Op)
+    (cat-ops (list (tr/train-reset-state-ops c p)
+                   (list (ops/host-memset (nm id "pin-out0") 128 0)
+                         (ops/host-memset (nm id "pin-out1") 128 0)
+                         (sync-op id 'comp)))))
+
+  ;; Zeroes of one length. A microbatch decides that length, so warmup
+  ;; staging cannot spend a stack frame per token.
+  (def- zeros-i ((n i64)) -> (list i64) (zeros-i-go n nil))
+  ;; Zero integers, accumulated.
+  (def- zeros-i-go ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (zeros-i-go (fx- n 1) (cons 0 acc))))
+  ;; Zero floats of one length.
+  (def- zeros-f ((n i64)) -> (list f64) (zeros-f-go n nil))
+  ;; Zero floats, accumulated.
+  (def- zeros-f-go ((n i64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (zeros-f-go (fx- n 1) (cons 0.0 acc))))
+
+  ;; Warmup staging, tuning values, a full step and optional graph capture.
+  ;; Large models tune on realistic values and then restore the slab, so
+  ;; tuning never leaks into training.
+  (def- warmup-ops ((id str) (c pl/TrainConfig) (p pl/TrainPlan) (fa3 i64))
+    -> (list ops/Op)
+    (let* ((m (pl/train-sub-field p 'm-tok)) (k (pl/train-int c 'grad-accum-steps))
+           (slab (pl/train-plan-field p 'total-slab-bytes))
+           (tune (and (fx= (pl/train-int c 'deterministic) 0) (fx>= slab 67108864)))
+           (grpo (fx= (pl/train-int c 'mode) 2))
+           (words (tr/train-input-words c p (zeros-i m) (zeros-i m)
+                                        (if grpo (zeros-f m) nil)
+                                        (if grpo (zeros-f m) nil) 0.0 0 m 1))
+           (micro (lambda ((s i64) (r i64)) -> (list ops/Op)
+                    (tr/train-microbatch-ops c p s r fa3)))
+           (opt (lambda ((s i64)) -> (list ops/Op) (tr/train-optimizer-ops c p id s)))
+           (cap (lambda ((n str) (body (list ops/Op))) -> (list ops/Op)
+                  (cat-ops (list (list (ops/make-op 'capture-begin (nm id "comp")
+                                                    "" nil nil 0 'comp nil (map) "" nil 0))
+                                 body
+                                 (list (ops/make-op 'capture-end (nm id n)
+                                                    "" nil nil 0 'comp nil (map) "" nil 0))))))
+           (graphs (if (fx= (pl/train-int c 'use-cuda-graph) 0)
+                     nil
+                     (seq-graphs cap micro opt k))))
+      (cat-ops
+        (list (when tune (tr/train-warmup-seed-ops c p))
+              (list (ops/op-copy-h2d "warmup-input"
+                                     (ops/arg-slab (pl/train-plan-field p 'off-in0))
+                                     (pl/train-sub-field p 'i-total-bytes) words
+                                     'comp (map))
+                    (ops/op-copy-h2d "warmup-osc"
+                                     (ops/arg-slab
+                                       (fx+ (pl/train-plan-field p 'off-persist)
+                                            (pl/train-sub-field p 'p-optim-sc0)))
+                                     64 (tr/train-opt-scalar-words 0.0 0 m)
+                                     'comp (map)))
+              (micro 0 1)
+              (when (fx> k 1) (micro 0 0))
+              (opt 0)
+              (list (sync-op id 'comp))
+              (when tune
+                (cat-ops (list (list (ops/op-memset "slab" (ops/arg-slab 0) slab 0 'comp)
+                                     (sync-op id 'comp))
+                               (tr/train-rope-ops c p)
+                               (list (sync-op id 'comp))
+                               (when (and (fx= (pl/train-int c 'use-fp8) 1)
+                                          (not (fx= (pl/train-int c 'mode) 0)))
+                                 (cat-ops (list (tr/train-fp8-scales-one-ops c p)
+                                                (list (sync-op id 'comp))))))))
+              (reset-ops id c p)
+              graphs
+              (when (fx= (pl/train-int c 'use-cuda-graph) 1) (reset-ops id c p))))))
+
+  ;; Captures the graphs a step replays.
+  (def- seq-graphs ((cap (fn (str (list ops/Op)) (list ops/Op)))
+                     (micro (fn (i64 i64) (list ops/Op)))
+                     (opt (fn (i64) (list ops/Op))) (k i64)) -> (list ops/Op)
+    (if (fx= k 1)
+      (cat-ops (list (cap "g-step0" (append (micro 0 1) (opt 0)))
+                     (cap "g-step1" (append (micro 1 1) (opt 1)))))
+      (cat-ops (list (cap "g-mf0" (micro 0 1)) (cap "g-mn0" (micro 0 0))
+                     (cap "g-opt0" (opt 0)) (cap "g-mf1" (micro 1 1))
+                     (cap "g-mn1" (micro 1 0)) (cap "g-opt1" (opt 1))))))
+
+  ;; Creates a training engine from a canonical plan. An edited plan, a
+  ;; shape beyond the budget and FP8 off Hopper all fail before the driver
+  ;; sees an operation, and admission arithmetic stays exact.
+  (def (train-create a !e :where (ops/GpuDriver a !e))
+    ((d a) (id str) (c pl/TrainConfig) (p pl/TrainPlan) (dev ops/Device))
+    -> (pair i64 (pair TrainEngine a)) !e
+    (let* ((canon (pl/at-compute-plan c))
+           (dummy (make-trainengine id c canon (ops/device-arch dev) 0 nil 0 0 0 0
+                                    (make-metrics (map) (map)) (map) nil t nil 0 nil
+                                    (slot-zero) (slot-zero) 3))
+           (adm (pl/train-plan-field canon 'admission-bytes))
+           (budget (pl/trainconfig-vram-budget c)))
+      (cond
+        ((not (fx= (pl/trainplan-status canon) 0))
+         (cons (pl/trainplan-status canon) (cons dummy d)))
+        ((or (fx= (len id) 0) (fx< (ops/device-arch dev) 80)
+             (fx<= (ops/device-sms dev) 0) (= (ops/device-ctx dev) 0)
+             (< (ops/device-ctx dev) 0) (< (ops/device-total dev) 0)
+             (< (ops/device-free dev) 0)
+             (fx< (ops/device-fa3 dev) 0) (fx> (ops/device-fa3 dev) 3))
+         (cons -1 (cons dummy d)))
+        ((or (not (fx= (pl/train-plan-field p 'abi-version) 2))
+             (not (fx= (pl/train-plan-field p 'struct-size) 1136)))
+         (cons -2 (cons dummy d)))
+        ((not (plan-same p canon)) (cons -3 (cons dummy d)))
+        ((not (fx= (pl/train-verify-arena-spans c canon) 0)) (cons -3 (cons dummy d)))
+        ((and (fx= (pl/train-int c 'use-fp8) 1) (not (fx= (ops/device-arch dev) 90)))
+         (cons -6 (cons dummy d)))
+        ((or (and (> budget 0) (> adm budget))
+             (and (= budget 0) (> (* adm 100) (* (ops/device-free dev) 95))))
+         (cons -4 (cons dummy d)))
+        (t (train-create-live d id c canon dev dummy)))))
+
+  ;; Brings the engine to life in phases, checking the slab address the
+  ;; driver returned before anything depends on it. A failed drain
+  ;; quarantines the allocations; anything else retires exactly what was
+  ;; created, in reverse order.
+  (def- (train-create-live a !e :where (ops/GpuDriver a !e))
+    ((d a) (id str) (c pl/TrainConfig) (p pl/TrainPlan) (dev ops/Device)
+     (dummy TrainEngine)) -> (pair i64 (pair TrainEngine a)) !e
+    (let* ((graph (fx= (pl/train-int c 'use-cuda-graph) 1))
+           (k (pl/train-int c 'grad-accum-steps))
+           (fp8 (fx= (pl/train-int c 'use-fp8) 1))
+           (fa3 (if (fx= (ops/device-arch dev) 90) (ops/device-fa3 dev) 0))
+           (pinned (pinned-names d (list "train-core" "train-fa2" "train-fp8" "train-fa3")))
+           (first (list (ops/op-simple 'ctx (nm id "ctx")
+                                       (map-put (map) 'device (pl/train-int c 'device-id)))
+                        (ops/op-alloc (nm id "slab")
+                                      (pl/train-plan-field p 'total-slab-bytes) nil)
+                        (ops/op-simple 'lt (nm id "lt")
+                                       (fold (list (cons 'bytes 33554432)
+                                                   (cons 'deterministic
+                                                         (pl/train-int c 'deterministic)))
+                                             (map)))
+                        (ops/op-simple 'stream (nm id "h2d") (map))
+                        (ops/op-simple 'stream (nm id "comp") (map))
+                        (ops/op-simple 'event (nm id "t0") (map-put (map) 'timed 1))
+                        (ops/op-simple 'event (nm id "t1") (map-put (map) 'timed 1))
+                        (ops/op-memset "slab" (ops/arg-slab 0)
+                                       (pl/train-plan-field p 'total-slab-bytes) 0 'comp)
+                        (sync-op id 'comp)))
+           (rest (cat-ops
+                   (list (ops/train-module-ops pinned fp8 (fx> fa3 0))
+                         (slot-objects id p 0) (slot-objects id p 1)
+                         (tr/train-rope-ops c p)
+                         (list (sync-op id 'comp))
+                         (reset-ops id c p)
+                         (when (and fp8 (not (fx= (pl/train-int c 'mode) 0)))
+                           (cat-ops (list (tr/train-fp8-scales-one-ops c p)
+                                          (list (sync-op id 'comp)))))
+                         (warmup-ops id c p fa3))))
+           (r1 (submit d id first)))
+      (cond
+        ((not (fx= (car r1) 0))
+         (train-create-failed d id graph k dummy first r1))
+        ((= (ops/driver-ptr (sub-d r1) (nm id "slab")) 0)
+         (train-create-failed d id graph k dummy first
+                              (cons -1 (cons (sub-d r1) (cons "alloc" (len first))))))
+        (t (let ((r2 (submit (sub-d r1) id rest)))
+             (if (fx= (car r2) 0)
+               (cons 0 (cons (train-engine-made id c p dev fa3 graph
+                                                (ops/driver-ptr (sub-d r2) (nm id "slab")))
+                             (sub-d r2)))
+               (train-create-failed d id graph k dummy (append first rest)
+                                    (cons (car r2)
+                                          (cons (sub-d r2)
+                                                (cons (sub-k r2)
+                                                      (fx+ (len first) (sub-n r2)))))
+                                   )))))))
+
+  ;; The finished engine record, with exact byte counts narrowed only
+  ;; where the public map holds fixnums and admission already bounded them.
+  (def- train-engine-made ((id str) (c pl/TrainConfig) (p pl/TrainPlan)
+                            (dev ops/Device) (fa3 i64) (graph bool) (slab int))
+    -> TrainEngine
+    (make-trainengine
+      id c p (ops/device-arch dev) fa3 nil 0 0 0 0 (make-metrics (map) (map))
+      (fold (list (cons 'static-slab-bytes (pl/train-plan-field p 'total-slab-bytes))
+                  (cons 'cublaslt-workspace-bytes 33554432)
+                  (cons 'pinned-host-bytes
+                        (fx* 2 (fx+ (pl/train-sub-field p 'i-total-bytes) 512)))
+                  (cons 'device-total-bytes (bounded (ops/device-total dev)))
+                  (cons 'device-free-before-create (bounded (ops/device-free dev)))
+                  (cons 'device-free-after-create
+                        (bounded (- (ops/device-free dev)
+                                    (pl/train-plan-field p 'admission-bytes))))
+                  (cons 'driver-delta-bytes (pl/train-plan-field p 'admission-bytes)))
+            (map))
+      graph nil nil slab nil (slot-zero) (slot-zero) 3))
+
+  ;; Narrows a byte count for a fixnum map, saturating rather than wrapping.
+  (def- bounded ((v int)) -> i64
+    (cond ((< v 0) 0)
+          ((> v 576460752303423487) 576460752303423487)
+          (t (ops/narrow-int v))))
+
+  ;; Failed creation. Warmup and graph capture mean async work, and often
+  ;; an open capture, already exist by the time most operations can fail,
+  ;; so cleanup closes and drains before it frees anything. A drain that
+  ;; does not succeed quarantines the slab and poisons the record instead.
+  (def- (train-create-failed a !e :where (ops/GpuDriver a !e))
+    ((d a) (id str) (graph bool) (k i64) (dummy TrainEngine) (xs (list ops/Op))
+     (r (pair i64 (pair a (pair str i64)))))
+    -> (pair i64 (pair TrainEngine a)) !e
+    (let ((down (cleanup-created (sub-d r) id xs r (train-teardown id graph k nil)
+                                 (list 'h2d 'comp))))
+      (cons (cond ((equal (sub-k r) "alloc") -4)
+                  ((equal (sub-k r) "gemm") -8)
+                  ((equal (sub-k r) "lt") -8)
+                  (t -7))
+            (cons (if (car down) (trainengine-with-poisoned dummy t) dummy)
+                  (cdr down)))))
+
+  ;; Which of these module names the driver already pinned.
+  (def- (pinned-names a !e :where (ops/GpuDriver a !e))
+    ((d a) (names (list str))) -> (list str) !e
+    (pinned-names-go d names nil))
+
+  ;; Pinned names, accumulated in reverse.
+  (def- (pinned-names-go a !e :where (ops/GpuDriver a !e))
+    ((d a) (names (list str)) (acc (list str))) -> (list str) !e
+    (cond ((null names) (reverse acc))
+          ((ops/driver-has-module d (car names))
+           (pinned-names-go d (cdr names) (cons (car names) acc)))
+          (t (pinned-names-go d (cdr names) acc))))
+
+  ;; Destroys an engine. A poisoned engine is not touched at all, because
+  ;; freeing memory a hung stream may still write is worse than leaking it,
+  ;; and a failed drain quarantines it the same way, with the slab record
+  ;; cleared in both cases. A failed delete is different: the drain proved
+  ;; the streams quiet, so the engine closes instead of staying usable,
+  ;; keeps its live handles and slab, reports the failure, and a retry
+  ;; drains only the streams still live before freeing what remains. A
+  ;; closing engine refuses every operation except destroy. A poisoned
+  ;; destroy frees nothing, leaving 19 handles quarantined as in C.
+  (def (train-destroy a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine)) -> (pair i64 (pair TrainEngine a)) !e
+    (cond
+      ((trainengine-destroyed e) (cons -1 (cons e d)))
+      ((trainengine-poisoned e)
+       (cons 0 (cons (trainengine-with-destroyed (trainengine-with-slab e 0) t) d)))
+      ((trainengine-closing e)
+       (train-destroy-closing d e))
+      (t (let ((r (submit d (trainengine-id e)
+                          (list (sync-op (trainengine-id e) 'h2d)
+                                (sync-op (trainengine-id e) 'comp)))))
+           (if (not (fx= (car r) 0))
+             (cons 0 (cons (trainengine-with-destroyed
+                             (trainengine-with-slab
+                               (trainengine-with-poisoned e t) 0) t) (sub-d r)))
+             (train-destroy-live (sub-d r) e))))))
+
+  ;; Frees what remains after a destroy failed partway. Streams already
+  ;; deleted are not synced again, because syncing a dead handle would
+  ;; mistake a bug for a failed drain and leak the objects behind it.
+  ;; Dump frees are pointer plus generation checked, so a caller buffer
+  ;; that replaced a freed dump target is never freed here, and teardown
+  ;; runs them with the pinned host frees, well before the context goes.
+  (def- (train-destroy-live a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine)) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((down (submit d (trainengine-id e)
+                        (still-live d (train-teardown (trainengine-id e)
+                                                      (trainengine-graphs e)
+                                                      (pl/train-int (trainengine-cfg e)
+                                                                 'grad-accum-steps)
+                                                      (dump-owned-frees d e))))))
+      (if (fx= (car down) 0)
+        (cons 0 (cons (trainengine-with-destroyed
+                        (trainengine-with-slab e 0) t) (sub-d down)))
+        (cons -7 (cons (trainengine-with-closing e t) (sub-d down))))))
+
+  ;; Full names of the engine streams the driver still holds.
+  (def- (live-stream-names a !e :where (ops/GpuDriver a !e))
+    ((d a) (id str)) -> (list str) !e
+    (cond ((= (ops/driver-ptr d (nm id "h2d")) 0)
+           (if (= (ops/driver-ptr d (nm id "comp")) 0) nil (list (nm id "comp"))))
+          ((= (ops/driver-ptr d (nm id "comp")) 0) (list (nm id "h2d")))
+          (t (list (nm id "h2d") (nm id "comp")))))
+
+  ;; The retry half of destroy: drain only the streams the driver still
+  ;; holds, then free what remains. A drain that fails here quarantines
+  ;; the engine exactly like a first-attempt drain failure does.
+  (def- (train-destroy-closing a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine)) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((r (submit d (trainengine-id e)
+                     (drain-ops (trainengine-id e) (list 'h2d 'comp)
+                                (live-stream-names d (trainengine-id e))))))
+      (if (not (fx= (car r) 0))
+        (cons 0 (cons (trainengine-with-destroyed
+                        (trainengine-with-slab
+                          (trainengine-with-poisoned e t) 0) t) (sub-d r)))
+        (train-destroy-live (sub-d r) e))))
+
+  ;; VRAM statistics captured at creation.
+  (def train-vram-stats ((e TrainEngine)) -> (map sym i64) (trainengine-vram e))
+  ;; The most recent step metrics.
+  (def train-last-metrics ((e TrainEngine)) -> Metrics (trainengine-metrics e))
+
+  ;; Metrics for an all-ignored window. No forward or optimizer work ran,
+  ;; so the whole record starts zeroed, exactly as the device skip record
+  ;; does, and only the window plus the optimizer step the state readback
+  ;; carried survive. Keeping any other readback value would report an
+  ;; earlier step's loss and nonfinite flag as this window's own.
+  (def- skipped-metrics ((reads (map sym f64)) (w i64)) -> Metrics
+    (make-metrics (map)
+                  (fold (list (cons 'window-id w) (cons 'valid-tokens 0)
+                              (cons 'optim-step (count-of reads 'optim-step))
+                              (cons 'found-nonfinite 0)
+                              (cons 'step-skipped 1)
+                              (cons 'metrics-valid 1))
+                        (map))))
+
+  ;; A nonnegative counter from a readback float.
+  (def- count-of ((reads (map sym f64)) (k sym)) -> i64
+    (let ((v (map-get-or reads k 0.0)))
+      (if (and (pl/f32-finite v) (f64< v 1000000000000.0) (not (f64< v 0.0)))
+        (int v)
+        0)))
+
+  ;; A zeroed 80-byte slot record: 20 little-endian u32 words.
+  (def slot-zero () -> (list int)
+    (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+
+  ;; Splits a u64 into low and high u32 words.
+  (def- slot-split ((v int)) -> (pair int int)
+    (cons (mod v 4294967296) (/ v 4294967296)))
+
+  ;; Words for one f64, low then high.
+  (def- slot-f64-words ((x f64)) -> (pair int int)
+    (slot-split (f64->bits x)))
+
+  ;; Words for one nonnegative i64, low then high.
+  (def- slot-i64-words ((v i64)) -> (pair int int)
+    (if (fx< v 0)
+      (slot-split (+ v 18446744073709551616))
+      (cons (fxmod v 4294967296) (fx/ v 4294967296))))
+
+  ;; Encodes the device slot layout: 5 f64, 3 i64, 3 i32, pad.
+  (def- slot-encode ((loss f64) (zloss f64) (kl f64) (clip f64) (grad f64)
+                      (win i64) (optim i64) (vt i64)
+                      (found i64) (skip i64) (valid i64)) -> (list int)
+    (let ((a (slot-f64-words loss)) (b (slot-f64-words zloss))
+          (c (slot-f64-words kl)) (d (slot-f64-words clip))
+          (e (slot-f64-words grad)) (f (slot-i64-words win))
+          (g (slot-i64-words optim)) (h (slot-i64-words vt)))
+      (list (car a) (cdr a) (car b) (cdr b) (car c) (cdr c)
+            (car d) (cdr d) (car e) (cdr e) (car f) (cdr f)
+            (car g) (cdr g) (car h) (cdr h)
+            found skip valid 0)))
+
+  ;; A skipped-step record: zeros, window, optim step, skip and valid.
+  (def slot-from-skip ((win i64) (optim i64)) -> (list int)
+    (slot-encode 0.0 0.0 0.0 0.0 0.0 win optim 0 0 1 1))
+
+  ;; A normal record from a driver readback plus its window and tokens.
+  (def slot-from-reads ((reads (map sym f64)) (win i64) (vt i64)) -> (list int)
+    (slot-encode (map-get-or reads 'loss 0.0)
+                 (map-get-or reads 'z-loss 0.0)
+                 (map-get-or reads 'kl-mean 0.0)
+                 (map-get-or reads 'clip-frac 0.0)
+                 (map-get-or reads 'grad-norm 0.0)
+                 win (count-of reads 'optim-step) vt
+                 (count-of reads 'found-nonfinite)
+                 (count-of reads 'step-skipped) 1))
+
+  ;; Combines low and high u32 words into an i64.
+  (def- slot-combine ((lo int) (hi int)) -> i64
+    (ops/narrow-int (+ lo (* hi 4294967296))))
+
+  ;; Decodes one f64 from two words.
+  (def- slot-f64 ((lo int) (hi int)) -> f64
+    (bits->f64 (+ lo (* hi 4294967296))))
+
+  ;; Metrics decoded from a slot record, matching the device copy.
+  (def slot-metrics ((slot (list int))) -> Metrics
+    (make-metrics
+      (map-put (map-put (map-put (map-put (map-put (map)
+        'loss (slot-f64 (at slot 0) (at slot 1)))
+        'z-loss (slot-f64 (at slot 2) (at slot 3)))
+        'kl-mean (slot-f64 (at slot 4) (at slot 5)))
+        'clip-frac (slot-f64 (at slot 6) (at slot 7)))
+        'grad-norm (slot-f64 (at slot 8) (at slot 9)))
+      (fold (list (cons 'window-id (slot-combine (at slot 10) (at slot 11)))
+                  (cons 'optim-step (slot-combine (at slot 12) (at slot 13)))
+                  (cons 'valid-tokens (slot-combine (at slot 14) (at slot 15)))
+                  (cons 'found-nonfinite (ops/narrow-int (at slot 16)))
+                  (cons 'step-skipped (ops/narrow-int (at slot 17)))
+                  (cons 'metrics-valid (ops/narrow-int (at slot 18))))
+            (map))))
+
+  ;; Metrics carrying three host timings. The 80-byte device record
+  ;; has no room for them and stays exactly as it is, so they live
+  ;; only in the decoded floats, beside whichever window the record
+  ;; itself describes.
+  (def- put-timings ((m Metrics) (wall f64) (gpu f64) (submit f64)) -> Metrics
+    (make-metrics
+      (map-put (map-put (map-put (metrics-floats m)
+          'step-wall-ms wall)
+          'gpu-event-ms gpu)
+          'host-submit-us submit)
+      (metrics-ints m)))
+
+  ;; Metrics with the current call's own timings, which the driver
+  ;; measured between the marks this call set. A call that doesn't
+  ;; wait for its device work passes no GPU time, because no event
+  ;; pair has finished and an older pair would describe older work.
+  ;; A driver that times nothing supplies none of the keys, and they
+  ;; read as zero.
+  (def- with-call-timings ((m Metrics) (timings (map sym f64)) (gpu bool))
+    -> Metrics
+    (put-timings m (map-get-or timings 'step-wall-ms 0.0)
+                 (if gpu (map-get-or timings 'gpu-event-ms 0.0) 0.0)
+                 (map-get-or timings 'host-submit-us 0.0)))
+
+  ;; Metrics keeping the host timings the engine already held. A sync
+  ;; measures no step of its own: it refreshes the device record and
+  ;; leaves the last call's times where that call put them.
+  (def- with-kept-timings ((m Metrics) (old Metrics)) -> Metrics
+    (put-timings m (metric-float old 'step-wall-ms)
+                 (metric-float old 'gpu-event-ms)
+                 (metric-float old 'host-submit-us)))
+
+  ;; Window id held in a slot record.
+  (def slot-window-id ((slot (list int))) -> i64
+    (slot-combine (at slot 10) (at slot 11)))
+
+  ;; True when a slot holds the skipped record for one window.
+  (def slot-is-skip ((slot (list int)) (win i64)) -> bool
+    (and (fx= (len slot) 20)
+         (fx= (slot-window-id slot) win)
+         (fx= (slot-combine (at slot 14) (at slot 15)) 0)
+         (fx= (ops/narrow-int (at slot 16)) 0)
+         (fx= (ops/narrow-int (at slot 17)) 1)
+         (fx= (ops/narrow-int (at slot 18)) 1)
+         (= (at slot 0) 0) (= (at slot 1) 0)))
+
+  ;; One engine slot record by index.
+  (def slot-get ((e TrainEngine) (slot i64)) -> (list int)
+    (if (fx= slot 0) (trainengine-slot0 e) (trainengine-slot1 e)))
+
+  ;; An engine with one slot record replaced.
+  (def slot-put ((e TrainEngine) (slot i64) (rec (list int))) -> TrainEngine
+    (if (fx= slot 0)
+      (trainengine-with-slot0 e rec)
+      (trainengine-with-slot1 e rec)))
+
+  ;; True when a reset zeroed this slot and no step has written it since.
+  (def- slot-is-cleared ((e TrainEngine) (slot i64)) -> bool
+    (not (fx= (fxand (trainengine-slot-cleared e) (fxshl 1 slot)) 0)))
+
+  ;; An engine whose slot a step has written, whether or not anyone has
+  ;; read the finished buffer yet. Only the step that writes a slot may
+  ;; clear its bit, and it does so only after the driver accepts the work.
+  (def- slot-written ((e TrainEngine) (slot i64)) -> TrainEngine
+    (trainengine-with-slot-cleared
+      e (fxand (trainengine-slot-cleared e) (if (fx= slot 0) 2 1))))
+
+  ;; An engine with both slot records zeroed and both cleared bits set,
+  ;; matching the pinned fills in a state reset.
+  (def- slots-clear ((e TrainEngine)) -> TrainEngine
+    (trainengine-with-slot-cleared
+      (slot-put (slot-put e 0 (slot-zero)) 1 (slot-zero)) 3))
+
+  ;; One word as four little-endian bytes.
+  (def- slot-word-bytes ((w int) (acc (list int))) -> (list int)
+    (cons (mod (/ w 16777216) 256)
+      (cons (mod (/ w 65536) 256)
+        (cons (mod (/ w 256) 256)
+          (cons (mod w 256) acc)))))
+
+  ;; Exact 80 bytes of a slot record, little-endian.
+  (def slot-bytes ((slot (list int))) -> (list int)
+    (slot-bytes-go slot nil))
+
+  ;; Slot bytes onto a reversed accumulator, preserving word order.
+  (def- slot-bytes-go ((xs (list int)) (acc (list int))) -> (list int)
+    (if (null xs)
+      (reverse acc)
+      (slot-bytes-go (cdr xs) (slot-word-bytes (car xs) acc))))
+
+  ;; Synchronizes both streams and refreshes metrics from the last slot.
+  ;; Every counter comes from that slot, valid tokens included, because the
+  ;; metrics the engine held may describe an older asynchronous window.
+  ;; A skipped step writes its real record (window, step, 0 valid tokens,
+  ;; skipped 1, valid 1) directly into the slot, so both this sync and an
+  ;; async readback decode that same record instead of trusting held
+  ;; metrics. A normal window refreshes its slot from the post-sync
+  ;; readback first, then decodes, so the slot always mirrors pin-out.
+  ;; A weight load zeroes both slots and marks them cleared, so a sync
+  ;; before any newer step in the last slot decodes the zeroes and
+  ;; reports metrics invalid. The mark decides that case, never the
+  ;; record contents, because an asynchronous step nobody has read yet
+  ;; also leaves a zero local record and its buffer must be read here.
+  ;; Host timings don't come from that buffer at all. The sync keeps
+  ;; whichever times the last call published, in every case, because
+  ;; refreshing a record isn't running a step and there's no newer
+  ;; call whose times could honestly replace them.
+  (def (train-sync a !e :where (ops/GpuDriver a !e)) ((d a) (e TrainEngine)) -> (pair i64 (pair TrainEngine a)) !e
+    (cond
+      ((trainengine-destroyed e) (cons -1 (cons e d)))
+      ((trainengine-closing e) (cons -1 (cons e d)))
+      ((trainengine-poisoned e) (cons -10 (cons e d)))
+      (t
+       (let ((r (submit d (trainengine-id e)
+                        (list (sync-op (trainengine-id e) 'h2d)
+                              (sync-op (trainengine-id e) 'comp)))))
+         (if (fx= (car r) 0)
+           (cons 0
+             (cons
+               (if (fx> (trainengine-win-ctr e) 0)
+                 (let* ((last (fx- (trainengine-win-ctr e) 1))
+                        (slot (fxand last 1))
+                        (rec (slot-get e slot)))
+                   (cond
+                     ((slot-is-cleared e slot)
+                      (trainengine-with-metrics
+                        e (with-kept-timings (slot-metrics (slot-zero))
+                                             (trainengine-metrics e))))
+                     ((slot-is-skip rec last)
+                      (trainengine-with-metrics
+                        e (with-kept-timings (slot-metrics rec)
+                                             (trainengine-metrics e))))
+                     (t
+                      (let* ((reads (ops/driver-read
+                                      (sub-d r)
+                                      (nm (trainengine-id e)
+                                          (if (fx= slot 0)
+                                            "pin-out0" "pin-out1"))))
+                             (fresh (slot-from-reads reads last
+                                      (count-of reads 'valid-tokens))))
+                        (trainengine-with-metrics
+                          (slot-put e slot fresh)
+                          (with-kept-timings (slot-metrics fresh)
+                                             (trainengine-metrics e)))))))
+                 e)
+               (sub-d r)))
+           (cons -7 (cons (trainengine-with-poisoned e t) (sub-d r))))))))
+
+  ;; Logical elements in a tensor table.
+  (def train-logical-elements ((rows (list (pair i64 i64)))) -> i64
+    (logical-elements-go rows 0))
+
+  ;; Logical element accumulation.
+  (def- logical-elements-go ((rows (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null rows) acc (logical-elements-go (cdr rows) (fx+ acc (cdr (car rows))))))
+
+  ;; True when every host weight is finite in f32 and inside BF16 range.
+  ;; A value like 1e50 rounds to infinity, so it never reaches a copy.
+  (def- weights-ok ((xs (list f64))) -> bool
+    (cond ((null xs) t)
+          ((and (pl/f32-finite (car xs))
+                (not (f64> (if (f64< (car xs) 0.0) (- 0.0 (car xs)) (car xs))
+                           3.3895313892515355e38)))
+           (weights-ok (cdr xs)))
+          (t nil)))
+
+  ;; True when every value is one finite BF16 pattern.
+  (def- bf16-ok ((xs (list i64))) -> bool
+    (cond ((null xs) t)
+          ((and (fx>= (car xs) 0) (fx<= (car xs) 65535)
+                (not (fx= (fxand (car xs) 32640) 32640)))
+           (bf16-ok (cdr xs)))
+          (t nil)))
+
+  ;; Guard shared by engine operations: live, unpoisoned, not closing,
+  ;; and in the probe state the operation needs. Closing engines refuse
+  ;; everything except destroy, which has its own retry path below.
+  (def- guard ((e TrainEngine) (probe i64)) -> i64
+    (cond ((trainengine-destroyed e) -1)
+          ((trainengine-closing e) -1)
+          ((trainengine-poisoned e) -10)
+          ((and (fx= probe 0) (not (fx= (trainengine-pend-probe e) 0))) -1)
+          ((and (fx= probe 1) (fx= (trainengine-pend-probe e) 0)) -1)
+          (t 0)))
+
+  ;; Runs operations for an engine, poisoning it when the driver fails.
+  (def- (run-ops a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (xs (list ops/Op)) (e2 TrainEngine))
+    -> (pair i64 (pair TrainEngine a)) !e
+    (let ((r (submit d (trainengine-id e) xs)))
+      (if (fx= (car r) 0)
+        (cons 0 (cons e2 (sub-d r)))
+        (cons (if (equal (sub-k r) "gemm") -8 -7)
+              (cons (trainengine-with-poisoned e t) (sub-d r))))))
+
+  ;; Initializes weights from a seed and clears optimizer and window state.
+  (def (train-init-weights a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (seed int)) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((g (guard e 0)))
+      (if (not (fx= g 0))
+        (cons g (cons e d))
+        (run-ops d e
+                 (cat-ops (list (list (sync-op (trainengine-id e) 'comp))
+                                (tr/train-init-weights-ops (trainengine-cfg e)
+                                                           (trainengine-plan e) seed)
+                                (reset-ops (trainengine-id e) (trainengine-cfg e)
+                                           (trainengine-plan e))))
+                 (trainengine-with-win-ctr
+                   (slots-clear (trainengine-with-metrics
+                                  e (make-metrics (map) (map))))
+                   0)))))
+
+  ;; The first n floats. A tensor decides n, and preset zero alone has
+  ;; tensors with well over a hundred thousand elements, so every helper
+  ;; that walks host data accumulates in tail position.
+  (def- take-f ((xs (list f64)) (n i64)) -> (list f64) (take-f-go xs n nil))
+  ;; Float prefix, accumulated in reverse.
+  (def- take-f-go ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+    (if (or (fx<= n 0) (null xs))
+      (reverse acc)
+      (take-f-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Floats after the first n.
+  (def- drop-f ((xs (list f64)) (n i64)) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-f (cdr xs) (fx- n 1))))
+  ;; The first n integers.
+  (def- take-i ((xs (list i64)) (n i64)) -> (list i64) (take-i-go xs n nil))
+  ;; Integer prefix, accumulated in reverse.
+  (def- take-i-go ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs))
+      (reverse acc)
+      (take-i-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Integers after the first n.
+  (def- drop-i ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-i (cdr xs) (fx- n 1))))
+
+  ;; Packs 16-bit values two to a little-endian word.
+  (def- u16-words ((xs (list i64))) -> (list int) (u16-words-go xs nil))
+
+  ;; Packed words, accumulated in reverse.
+  (def- u16-words-go ((xs (list i64)) (acc (list int))) -> (list int)
+    (cond ((null xs) (reverse acc))
+          ((null (cdr xs)) (reverse (cons (fxand (car xs) 65535) acc)))
+          (t (u16-words-go (cdr (cdr xs))
+                           (cons (+ (fxand (car xs) 65535)
+                                    (* (fxand (car (cdr xs)) 65535) 65536))
+                                 acc)))))
+
+  ;; One split half of a float list: 0 is BF16, 1 is the low bits. The
+  ;; pair rebuilds every f32 exactly, which is the whole format.
+  (def- split-half ((xs (list f64)) (lo i64)) -> (list i64)
+    (split-half-go xs lo nil))
+
+  ;; One split half, accumulated in reverse.
+  (def- split-half-go ((xs (list f64)) (lo i64) (acc (list i64))) -> (list i64)
+    (if (null xs)
+      (reverse acc)
+      (let ((u (fxand (f64->f32-bits (car xs)) 4294967295)))
+        (split-half-go (cdr xs) lo
+                       (cons (if (fx= lo 0) (pl/split-fp32-pack-bf16 u)
+                               (pl/split-fp32-pack-lo16 u))
+                             acc)))))
+
+  ;; Split copies for every tensor, at its padded offset with its own data.
+  (def- split-copies ((e TrainEngine) (rows (list (pair i64 i64))) (xs (list f64)))
+    -> (list ops/Op)
+    (split-copies-go e rows xs nil))
+
+  ;; Split copies onto a reversed accumulator.
+  (def- split-copies-go ((e TrainEngine) (rows (list (pair i64 i64)))
+                         (xs (list f64)) (acc (list ops/Op))) -> (list ops/Op)
+    (if (null rows)
+      (reverse acc)
+      (let* ((off (car (car rows))) (nel (cdr (car rows))) (cur (take-f xs nel))
+             (p (trainengine-plan e)))
+        (split-copies-go e (cdr rows) (drop-f xs nel)
+          (push-ops (list (ops/op-copy-h2d "weights-bf16"
+                                       (ops/arg-slab (fx+ (pl/train-plan-field p 'off-w-bf16)
+                                                          (fx* off 2)))
+                                       (fx* nel 2) (u16-words (split-half cur 0))
+                                       'comp (map-put (map) 'elements nel))
+                      (ops/op-copy-h2d "weights-lo"
+                                       (ops/arg-slab (fx+ (pl/train-plan-field p 'off-w-master)
+                                                          (fx* off 2)))
+                                       (fx* nel 2) (u16-words (split-half cur 1))
+                                       'comp (map-put (map) 'elements nel)))
+                    acc)))))
+
+  ;; Loads flat f32 weights through a tensor table, then resets state.
+  (def- (load-f32 a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (xs (list f64)) (rows (list (pair i64 i64))))
+    -> (pair i64 (pair TrainEngine a)) !e
+    (cond
+      ((not (fx= (len xs) (train-logical-elements rows))) (cons -5 (cons e d)))
+      ((not (weights-ok xs)) (cons -9 (cons e d)))
+      (t (let ((p (trainengine-plan e)) (id (trainengine-id e)))
+           (run-ops d e
+                    (cat-ops
+                      (list (list (sync-op id 'comp)
+                                  (ops/op-memset "w-bf16"
+                                                 (ops/arg-slab (pl/train-plan-field p 'off-w-bf16))
+                                                 (pl/train-plan-field p 'sz-w-bf16) 0 'comp)
+                                  (ops/op-memset "w-master"
+                                                 (ops/arg-slab (pl/train-plan-field p 'off-w-master))
+                                                 (pl/train-plan-field p 'sz-w-master) 0 'comp))
+                            (split-copies e rows xs)
+                            (list (ops/op-launch
+                                    "train-core" "k_invalidate_optim_bounds"
+                                    (list 1 1 1) (list 32 1 1) 0 'comp
+                                    (list (ops/arg-slab
+                                            (fx+ (pl/train-plan-field p 'off-persist)
+                                                 (pl/train-sub-field p 'p-optim-state))))
+                                    (map))
+                                  (sync-op id 'comp))
+                            (reset-ops id (trainengine-cfg e) p)))
+                    (slots-clear e))))))
+
+  ;; Dump copies for every tensor. Format 0 is f32, 1 and 2 are the split
+  ;; halves, and pos says where each tensor lands in the host buffer.
+  (def- dump-copies ((e TrainEngine) (dst str) (rows (list (pair i64 i64)))
+                      (pos i64) (split bool)) -> (list ops/Op)
+    (dump-copies-go e dst rows pos split nil))
+
+  ;; Dump copies onto a reversed accumulator.
+  (def- dump-copies-go ((e TrainEngine) (dst str) (rows (list (pair i64 i64)))
+                         (pos i64) (split bool) (acc (list ops/Op)))
+    -> (list ops/Op)
+    (if (null rows)
+      (reverse acc)
+      (let* ((off (car (car rows))) (nel (cdr (car rows))) (p (trainengine-plan e))
+             (mk (lambda ((base i64) (es i64) (fmt i64)) -> ops/Op
+                   (ops/op-copy-d2h dst (ops/arg-slab (fx+ base (fx* off es)))
+                                    (fx* nel es) 'comp
+                                    (fold (list (cons 'pos pos) (cons 'elements nel)
+                                                (cons 'format fmt)) (map))))))
+        (dump-copies-go e dst (cdr rows) (fx+ pos nel) split
+          (push-ops (if split
+                      (list (mk (pl/train-plan-field p 'off-w-bf16) 2 1)
+                            (mk (pl/train-plan-field p 'off-w-master) 2 2))
+                      (list (mk (pl/train-plan-field p 'off-grad) 4 0)))
+                    acc)))))
+
+  ;; True when a dump name is namespaced. Engine objects always carry an
+  ;; owner slash, so only bare names may name caller dump buffers; a
+  ;; namespaced dump would free and reallocate another engine's slab or
+  ;; pinned buffer and corrupt it.
+  (def- namespaced ((s str)) -> bool
+    (not (fx< (string-find s "/" 0) 0)))
+
+  ;; Byte size a previous dump recorded for one target, or zero.
+  (def- dump-size ((e TrainEngine) (dst str)) -> i64
+    (dump-size-go (trainengine-dumps e) dst))
+
+  ;; Recorded dump size lookup over the remaining targets.
+  (def- dump-size-go ((xs (list DumpEntry)) (dst str)) -> i64
+    (cond ((null xs) 0)
+          ((equal (dumpentry-name (car xs)) dst) (dumpentry-size (car xs)))
+          (t (dump-size-go (cdr xs) dst))))
+
+  ;; Allocation identity a previous dump recorded for one target, or zero.
+  (def- dump-ptr ((e TrainEngine) (dst str)) -> int
+    (dump-ptr-go (trainengine-dumps e) dst))
+
+  ;; Recorded identity lookup over the remaining targets.
+  (def- dump-ptr-go ((xs (list DumpEntry)) (dst str)) -> int
+    (cond ((null xs) 0)
+          ((equal (dumpentry-name (car xs)) dst) (dumpentry-ptr (car xs)))
+          (t (dump-ptr-go (cdr xs) dst))))
+
+  ;; Recorded generation for one target, or zero.
+  (def- dump-gen ((e TrainEngine) (dst str)) -> i64
+    (dump-gen-go (trainengine-dumps e) dst))
+
+  ;; Recorded generation lookup over the remaining targets.
+  (def- dump-gen-go ((xs (list DumpEntry)) (dst str)) -> i64
+    (cond ((null xs) 0)
+          ((equal (dumpentry-name (car xs)) dst) (dumpentry-gen (car xs)))
+          (t (dump-gen-go (cdr xs) dst))))
+
+  ;; True when this engine previously allocated the dump target.
+  (def- dump-known ((e TrainEngine) (dst str)) -> bool
+    (not (fx= (dump-size e dst) 0)))
+
+  ;; True when the live allocation at dst is exactly the one this engine
+  ;; allocated, identified by both its driver pointer and its generation.
+  ;; A same-name target reallocated after a free -- even at the same
+  ;; address -- carries the next generation, so it is not owned here.
+  ;; Ownership therefore needs pointer plus generation, never pointer
+  ;; address alone, for both dump and destroy.
+  (def- dump-owned ((e TrainEngine) (dst str) (p int) (g i64)) -> bool
+    (and (dump-known e dst) (= (dump-ptr e dst) p)
+         (fx= (dump-gen e dst) g) (not (= p 0)) (fx> g 0)))
+
+  ;; True when one recorded entry is still the live allocation.
+  ;; True when one driver value still owns the entry.
+  (def- (entry-owned a !e :where (ops/GpuDriver a !e))
+    ((d a) (en DumpEntry)) -> bool !e
+    (let ((p (ops/driver-ptr d (dumpentry-name en)))
+          (g (ops/driver-gen d (dumpentry-name en))))
+      (and (not (= p 0)) (= p (dumpentry-ptr en)) (fx= g (dumpentry-gen en)))))
+
+  ;; Replaces the entry for one target, keeping at most one live entry per
+  ;; target so a second dump after a caller free never leaves two entries
+  ;; that destroy would free twice.
+  (def- dump-put ((xs (list DumpEntry)) (en DumpEntry)) -> (list DumpEntry)
+    (dump-put-go xs en nil))
+
+  ;; Entry replacement, accumulated in reverse.
+  (def- dump-put-go ((xs (list DumpEntry)) (en DumpEntry) (acc (list DumpEntry)))
+    -> (list DumpEntry)
+    (cond ((null xs) (reverse (cons en acc)))
+          ((equal (dumpentry-name (car xs)) (dumpentry-name en))
+           (dump-put-go (cdr xs) en acc))
+          (t (dump-put-go (cdr xs) en (cons (car xs) acc)))))
+
+  ;; All owned dump frees for destroy, skipping any entry whose live
+  ;; pointer plus generation no longer matches. A caller buffer that
+  ;; replaced a freed dump target is therefore never freed here.
+  (def- (dump-owned-frees a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine)) -> (list ops/Op) !e
+    (dump-owned-frees-go d (trainengine-dumps e) nil))
+
+  ;; Owned frees, accumulated in reverse.
+  (def- (dump-owned-frees-go a !e :where (ops/GpuDriver a !e))
+    ((d a) (xs (list DumpEntry)) (acc (list ops/Op))) -> (list ops/Op) !e
+    (cond ((null xs) (reverse acc))
+          ((entry-owned d (car xs))
+           (dump-owned-frees-go d (cdr xs)
+                                (cons (ops/op-simple 'host-free (dumpentry-name (car xs)) (map)) acc)))
+          (t (dump-owned-frees-go d (cdr xs) acc))))
+
+  ;; Dumps flat weights or gradients to a caller buffer, draining after
+  ;; the copies as well as before them. The caller reads that buffer as
+  ;; soon as this returns, so the copies have to be finished by then.
+  ;; Namespaced targets are refused with an error and no driver work.
+  ;; Ownership is by allocation identity (pointer plus generation), never
+  ;; by name or pointer alone, so dumping into a live target this engine
+  ;; did not allocate is refused even when the pointer matches or the
+  ;; size is exact, matching the C contract that the caller keeps the
+  ;; buffer. None of these refuse paths
+  ;; poisons the engine. A fresh target is allocated at exactly the dump
+  ;; size and remembered with its pointer plus generation, keeping at most
+  ;; one entry per target. If that fresh allocation succeeds and a later
+  ;; step fails, the stream drains first and the buffer is freed only when
+  ;; the drain succeeds; a failed drain quarantines it.
+  (def- (dump-rows a !e :where (ops/GpuDriver a !e)) ((d a) (e TrainEngine) (dst str) (n i64) (rows (list (pair i64 i64)))
+                                                      (split bool)) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((need (fx* n 4))
+          (livePtr (ops/driver-ptr d dst))
+          (liveGen (ops/driver-gen d dst))
+          (live (not (= (ops/driver-ptr d dst) 0))))
+      (cond
+        ((fx= (len dst) 0) (cons -1 (cons e d)))
+        ((namespaced dst) (cons -1 (cons e d)))
+        ((not (fx= n (train-logical-elements rows))) (cons -5 (cons e d)))
+        ((and live (not (dump-known e dst))) (cons -1 (cons e d)))
+        ((and live (not (dump-owned e dst livePtr liveGen))) (cons -1 (cons e d)))
+        ((and live (fx< (dump-size e dst) need)) (cons -5 (cons e d)))
+        (live (run-ops d e
+                       (cat-ops (list (list (sync-op (trainengine-id e) 'comp))
+                                      (dump-copies e dst rows 0 split)
+                                      (list (sync-op (trainengine-id e) 'comp))))
+                       e))
+        (t
+         (let ((r (submit d (trainengine-id e)
+                           (cat-ops (list (list (sync-op (trainengine-id e) 'comp))
+                                          (list (ops/op-alloc dst need t))
+                                          (dump-copies e dst rows 0 split)
+                                          (list (sync-op (trainengine-id e) 'comp)))))))
+           (cond
+             ((fx= (car r) 0)
+              (cons 0 (cons (trainengine-with-dumps e
+                                                    (dump-put (trainengine-dumps e)
+                                                              (make-dumpentry dst need (ops/driver-ptr (sub-d r) dst)
+                                                                          (ops/driver-gen (sub-d r) dst))))
+                            (sub-d r))))
+             ((fx> (sub-n r) 1)
+              (dump-failed d e (sub-d r) (sub-k r) dst))
+             (t
+              (cons (if (equal (sub-k r) "gemm") -8 -7)
+                    (cons (trainengine-with-poisoned e t) (sub-d r))))))))))
+
+  ;; Quarantines or frees a fresh dump target after a failed copy or sync.
+  ;; The stream drains first; only a successful drain may free, and a
+  ;; failed drain keeps the buffer so the GPU cannot still write into it.
+  ;; A failed free still reports the original code with a poisoned engine,
+  ;; leaving the buffer quarantined rather than leaking the handles behind
+  ;; it. Independent handles are untouched by the free, so they stay clean.
+  (def- (dump-failed a !e :where (ops/GpuDriver a !e))
+    ((_orig a) (e TrainEngine) (failed a) (kind str) (dst str))
+    -> (pair i64 (pair TrainEngine a)) !e
+    (let ((code (if (equal kind "gemm") -8 -7))
+          (poisoned (trainengine-with-poisoned e t))
+          (drained (submit failed (trainengine-id e)
+                           (list (sync-op (trainengine-id e) 'comp)))))
+      (if (not (fx= (car drained) 0))
+        (cons code (cons poisoned (sub-d drained)))
+        (let ((fr (submit (sub-d drained) (trainengine-id e)
+                         (list (ops/op-simple 'host-free dst (map))))))
+          (cons code (cons poisoned (sub-d fr)))))))
+
+  ;; Tensor tables for an engine.
+  (def- tables-of ((e TrainEngine)) -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (pl/train-tensor-tables (trainengine-cfg e) (trainengine-plan e)))
+
+  ;; Loads pretraining weights.
+  (def (train-load-weights-f32 a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (xs (list f64))) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((g (guard e 0)))
+      (cond ((not (fx= (pl/train-int (trainengine-cfg e) 'mode) 0)) (cons -1 (cons e d)))
+            ((not (fx= g 0)) (cons g (cons e d)))
+            (t (load-f32 d e xs (car (tables-of e)))))))
+
+  ;; Dumps pretraining weights.
+  (def (train-dump-weights-f32 a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (dst str) (n i64)) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((g (guard e -1)))
+      (cond ((not (fx= (pl/train-int (trainengine-cfg e) 'mode) 0)) (cons -1 (cons e d)))
+            ((not (fx= g 0)) (cons g (cons e d)))
+            (t (dump-rows d e dst n (car (tables-of e)) t)))))
+
+  ;; Base BF16 copies. FP8 engines stage each projection through the work
+  ;; buffer and quantize it, because no BF16 copy of those weights exists.
+  (def- base-copies ((e TrainEngine) (rows (list (pair i64 i64))) (xs (list i64))
+                      (i i64)) -> (list ops/Op)
+    (base-copies-go e rows xs i nil))
+
+  ;; Base copies onto a reversed accumulator.
+  (def- base-copies-go ((e TrainEngine) (rows (list (pair i64 i64)))
+                        (xs (list i64)) (i i64) (acc (list ops/Op)))
+    -> (list ops/Op)
+    (if (null rows)
+      (reverse acc)
+      (let* ((off (car (car rows))) (nel (cdr (car rows))) (cur (take-i xs nel))
+             (p (trainengine-plan e)) (c (trainengine-cfg e))
+             (fp8 (fx= (pl/train-int c 'use-fp8) 1))
+             (start2d (if (fx= (pl/train-int c 'tie-word-embeddings) 1) 1 2))
+             (proj (and fp8 (fx>= off (pl/train-sub-field p 'layers-decay-base)))))
+        (base-copies-go e (cdr rows) (drop-i xs nel) (fx+ i 1)
+          (push-ops (if proj
+                  (let ((k (fx- i start2d)))
+                    (cat-ops
+                      (list (list (ops/op-copy-h2d "base-proj"
+                                                   (ops/arg-slab (pl/train-plan-field p 'off-work))
+                                                   (fx* nel 2) (u16-words cur) 'comp
+                                                   (map-put (map) 'elements nel)))
+                            (tr/train-quant-staged-ops c p (fx/ k 4) (fxmod k 4))
+                            (list (sync-op (trainengine-id e) 'comp)))))
+                  (list (ops/op-copy-h2d "base-bf16"
+                                         (ops/arg-slab (fx+ (pl/train-plan-field p 'off-w-base)
+                                                            (fx* off 2)))
+                                         (fx* nel 2) (u16-words cur) 'comp
+                                         (map-put (map) 'elements nel))))
+                    acc)))))
+
+  ;; Loads the frozen BF16 base for an adapter mode.
+  (def (train-load-base-bf16 a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (xs (list i64))) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((g (guard e 0)) (rows (car (tables-of e))) (p (trainengine-plan e)))
+      (cond
+        ((fx= (pl/train-int (trainengine-cfg e) 'mode) 0) (cons -1 (cons e d)))
+        ((not (fx= g 0)) (cons g (cons e d)))
+        ((not (fx= (len xs) (train-logical-elements rows))) (cons -5 (cons e d)))
+        ((not (bf16-ok xs)) (cons -9 (cons e d)))
+        (t (run-ops d e
+                    (cat-ops (list (list (sync-op (trainengine-id e) 'comp)
+                                         (ops/op-memset "w-base"
+                                                        (ops/arg-slab (pl/train-plan-field p 'off-w-base))
+                                                        (pl/train-plan-field p 'sz-w-base)
+                                                        0 'comp))
+                                   (base-copies e rows xs 0)
+                                   (list (sync-op (trainengine-id e) 'comp))))
+                    e)))))
+
+  ;; Loads LoRA weights.
+  (def (train-load-lora-f32 a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (xs (list f64))) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((g (guard e 0)))
+      (cond ((fx= (pl/train-int (trainengine-cfg e) 'mode) 0) (cons -1 (cons e d)))
+            ((not (fx= g 0)) (cons g (cons e d)))
+            (t (load-f32 d e xs (cdr (tables-of e)))))))
+
+  ;; Dumps LoRA weights.
+  (def (train-dump-lora-f32 a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (dst str) (n i64)) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((g (guard e -1)))
+      (cond ((fx= (pl/train-int (trainengine-cfg e) 'mode) 0) (cons -1 (cons e d)))
+            ((not (fx= g 0)) (cons g (cons e d)))
+            (t (dump-rows d e dst n (cdr (tables-of e)) t)))))
+
+  ;; Dumps gradients for whichever parameters the mode trains.
+  (def (train-dump-grads-f32 a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (dst str) (n i64)) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((g (guard e -1)) (tables (tables-of e)))
+      (if (not (fx= g 0))
+        (cons g (cons e d))
+        (dump-rows d e dst n
+                   (if (fx= (pl/train-int (trainengine-cfg e) 'mode) 0)
+                     (car tables) (cdr tables))
+                   nil))))
+
+  ;; A learning rate must stay finite in f32, nonnegative, and small enough
+  ;; that the decay product cannot erase a weight. Both factors round to
+  ;; f32 before the product, which is the arithmetic the kernels see.
+  (def train-validate-lr ((e TrainEngine) (lr f64)) -> i64
+    (let* ((wd (tr/f32-of (pl/train-float (trainengine-cfg e) 'weight-decay)))
+           (prod (tr/f32-of (* (tr/f32-of lr) wd))))
+      (if (or (not (pl/f32-finite lr)) (f64< lr 0.0)
+              (not (pl/f32-finite prod)) (f64> prod 1.0))
+        -1
+        0)))
+
+  ;; Validates a window and counts valid tokens. Ignored targets skip the
+  ;; GRPO float checks too, matching the device loss kernels.
+  (def train-validate-window ((e TrainEngine) (w WindowData)) -> (pair i64 i64)
+    (let* ((c (trainengine-cfg e)) (p (trainengine-plan e))
+           (exp (fx* (pl/train-int c 'grad-accum-steps) (pl/train-sub-field p 'm-tok)))
+           (grpo (fx= (pl/train-int c 'mode) 2)))
+      (cond
+        ((or (not (fx= (len (windowdata-ids w)) exp))
+             (not (fx= (len (windowdata-targets w)) exp))) (cons -5 0))
+        ((and grpo (or (not (fx= (len (windowdata-lp-old w)) exp))
+                       (not (fx= (len (windowdata-advantages w)) exp)))) (cons -1 0))
+        (t (scan-window (windowdata-ids w) (windowdata-targets w)
+                        (windowdata-lp-old w) (windowdata-advantages w)
+                        (pl/train-int c 'vocab-size) (pl/train-int c 'ignore-index)
+                        grpo 0)))))
+
+  ;; Token scan behind window validation.
+  (def- scan-window ((ids (list i64)) (tg (list i64)) (lpo (list f64)) (adv (list f64))
+                     (v i64) (ign i64) (grpo bool) (acc i64)) -> (pair i64 i64)
+    (cond
+      ((null ids) (cons 0 acc))
+      ((or (fx< (car ids) 0) (fx>= (car ids) v)) (cons -5 0))
+      ((fx= (car tg) ign)
+       (scan-window (cdr ids) (cdr tg) (rest-f lpo) (rest-f adv) v ign grpo acc))
+      ((or (fx< (car tg) 0) (fx>= (car tg) v)) (cons -5 0))
+      ((and grpo (or (not (pl/f32-finite (car lpo))) (not (pl/f32-finite (car adv)))))
+       (cons -1 0))
+      (t (scan-window (cdr ids) (cdr tg) (rest-f lpo) (rest-f adv) v ign grpo (fx+ acc 1)))))
+
+  ;; Tail of a float list, or the empty list.
+  (def- rest-f ((xs (list f64))) -> (list f64) (if (null xs) nil (cdr xs)))
+
+  ;; The next microbatch of a window and what remains of it. Callers thread
+  ;; the remainder through, so staging a window walks its tokens once
+  ;; instead of dropping a growing prefix again for every microbatch.
+  (def- window-slice ((e TrainEngine) (w WindowData))
+    -> (pair WindowData WindowData)
+    (let* ((m (pl/train-sub-field (trainengine-plan e) 'm-tok))
+           (grpo (fx= (pl/train-int (trainengine-cfg e) 'mode) 2)))
+      (cons (make-windowdata (take-i (windowdata-ids w) m)
+                             (take-i (windowdata-targets w) m)
+                             (if grpo (take-f (windowdata-lp-old w) m) nil)
+                             (if grpo (take-f (windowdata-advantages w) m) nil))
+            (make-windowdata (drop-i (windowdata-ids w) m)
+                             (drop-i (windowdata-targets w) m)
+                             (if grpo (drop-f (windowdata-lp-old w) m) nil)
+                             (if grpo (drop-f (windowdata-advantages w) m) nil)))))
+
+  ;; The staged copy of one microbatch, whose data the caller already sliced.
+  (def- input-copy ((e TrainEngine) (w WindowData) (mb i64) (slot i64)
+                     (lr f64) (wid i64) (vt i64) (reset i64) (st sym))
+    -> (list ops/Op)
+    (let* ((c (trainengine-cfg e)) (p (trainengine-plan e))
+           (grpo (fx= (pl/train-int c 'mode) 2)))
+      (list (ops/op-copy-h2d "input"
+                             (ops/arg-slab (pl/train-plan-field
+                                             p (if (fx= slot 0) 'off-in0 'off-in1)))
+                             (pl/train-sub-field p 'i-total-bytes)
+                             (tr/train-input-words
+                               c p (windowdata-ids w) (windowdata-targets w)
+                               (if grpo (windowdata-lp-old w) nil)
+                               (if grpo (windowdata-advantages w) nil)
+                               lr wid vt reset)
+                             st (fold (list (cons 'slot slot) (cons 'microbatch mb))
+                                      (map))))))
+
+  ;; The optimizer scalar copy for one window.
+  (def- osc-copy ((e TrainEngine) (slot i64) (lr f64) (wid i64) (vt i64)
+                   (st sym)) -> (list ops/Op)
+    (let ((p (trainengine-plan e)))
+      (list (ops/op-copy-h2d "optim-scalars"
+                             (ops/arg-slab
+                               (fx+ (pl/train-plan-field p 'off-persist)
+                                    (pl/train-sub-field
+                                      p (if (fx= slot 0) 'p-optim-sc0 'p-optim-sc1))))
+                             64 (tr/train-opt-scalar-words lr wid vt) st (map)))))
+
+  ;; Microbatches of a multi-microbatch window, alternating slots with the
+  ;; event handshake that keeps staging off a slot still in use. A graph
+  ;; replay is inlined here instead of passing an eagerly built body, so a
+  ;; captured topology never rebuilds its operations per step.
+  (def- microbatches ((e TrainEngine) (w WindowData) (mb i64) (k i64)
+                       (lr f64) (wid i64) (vt i64)) -> (list ops/Op)
+    (microbatches-go e w mb k lr wid vt nil))
+
+  ;; Microbatches onto a reversed accumulator, threading the window
+  ;; remainder so the token lists are walked once in total.
+  (def- microbatches-go ((e TrainEngine) (w WindowData) (mb i64) (k i64)
+                          (lr f64) (wid i64) (vt i64) (acc (list ops/Op)))
+    -> (list ops/Op)
+    (if (fx>= mb k)
+      (reverse acc)
+      (let* ((slot (fxand mb 1)) (sfx (str slot)) (id (trainengine-id e))
+             (reset (if (fx= mb 0) 1 0)) (cut (window-slice e w)))
+        (microbatches-go
+          e (cdr cut) (fx+ mb 1) k lr wid vt
+          (push-ops
+            (cat-ops
+              (list (list (ev-op id 'event-sync (cat "sf" sfx) 'comp))
+                    (input-copy e (car cut) mb slot lr wid vt reset 'h2d)
+                    (list (ev-op id 'event-rec (cat "h2d" sfx) 'h2d)
+                          (ev-op id 'stream-wait (cat "h2d" sfx) 'comp))
+                    (if (trainengine-graphs e)
+                      (list (ops/make-op 'graph-launch
+                                         (nm id (cat (if (fx= mb 0) "g-mf" "g-mn") sfx))
+                                         "" nil nil 0 'comp nil (map) "" nil 0))
+                      (tr/train-microbatch-ops (trainengine-cfg e)
+                                               (trainengine-plan e) slot reset
+                                               (trainengine-fa3 e)))
+                    (list (ev-op id 'event-rec (cat "sf" sfx) 'comp))))
+            acc)))))
+
+  ;; Metrics after a step that did not synchronize. The slot holds the
+  ;; window from two steps ago, so early windows report no valid metrics.
+  (def- stale-metrics ((slot (list int)) (w i64) (vt i64))
+    -> Metrics
+    (if (fx< w 2)
+      (make-metrics (map)
+                    (fold (list (cons 'window-id w) (cons 'valid-tokens vt)
+                                (cons 'metrics-valid 0)) (map)))
+      (slot-metrics slot)))
+
+  ;; A full training step. An all-ignored window still advances the counter
+  ;; and reports a skipped step, rather than pretending it ran. The skip
+  ;; reads 104 bytes of optimizer state for its step counter, then writes
+  ;; its 80-byte record (window, step, 0 tokens, found 0, skip 1, valid 1
+  ;; with zeroed floats) directly into its slot, so both sync and async
+  ;; readback decode that same record. The skip is still a call the
+  ;; host spent time in, so it publishes its measured wall time with
+  ;; that same span as its submit time and no GPU time, rather than
+  ;; borrowing zeroes from the record it just wrote.
+  (def- (step-common a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (mode i64) (w WindowData) (lr f64) (sync-after bool))
+    -> (pair i64 (pair TrainEngine a)) !e
+    (let ((g (guard e 0)))
+      (cond
+        ((not (fx= (pl/train-int (trainengine-cfg e) 'mode) mode)) (cons -1 (cons e d)))
+        ((not (fx= g 0)) (cons g (cons e d)))
+        ((not (fx= (train-validate-lr e lr) 0)) (cons -1 (cons e d)))
+        (t (let* ((vr (train-validate-window e w)) (vt (cdr vr))
+                  (win (trainengine-win-ctr e)) (slot (fxand win 1))
+                  (k (pl/train-int (trainengine-cfg e) 'grad-accum-steps))
+                  (id (trainengine-id e)) (sfx (str slot)))
+             (cond
+               ((not (fx= (car vr) 0)) (cons (car vr) (cons e d)))
+               ((fx= vt 0)
+                (let ((r (submit (ops/driver-timing-mark d id 'wall-begin) id
+                                 (list (sync-op id 'comp)
+                                       (ops/op-copy-d2h
+                                         (nm id (cat "pin-osc" sfx))
+                                         (ops/arg-slab
+                                           (fx+ (pl/train-plan-field (trainengine-plan e) 'off-persist)
+                                                (pl/train-sub-field (trainengine-plan e) 'p-optim-state)))
+                                         104 'comp (map))
+                                       (sync-op id 'comp)))))
+                  (if (fx= (car r) 0)
+                    (let* ((osc (ops/driver-read (sub-d r) (nm id (cat "pin-osc" sfx))))
+                           (skip (slot-from-skip win (count-of osc 'optim-step)))
+                           (wall (map-get-or
+                                   (ops/driver-call-timings (sub-d r) id)
+                                   'step-wall-ms 0.0)))
+                      (cons 0 (cons (trainengine-with-win-ctr
+                                      (trainengine-with-metrics
+                                        (slot-written (slot-put e slot skip) slot)
+                                        (put-timings (slot-metrics skip) wall
+                                                     0.0 (* wall 1000.0)))
+                                      (fx+ win 1))
+                                    (sub-d r))))
+                    (cons -7 (cons (trainengine-with-poisoned e t) (sub-d r))))))
+               (t (step-run (ops/driver-timing-mark d id 'wall-begin)
+                             e w slot k lr win vt sync-after))))))))
+
+  ;; Submits one step and reads its metrics only when a sync proves them.
+  ;; Both shapes wait on the slot event first, because the call reuses
+  ;; that slot either way, and the submit clock starts only after that
+  ;; wait. A synchronizing step then ends with the same event, so its
+  ;; readback copy is finished, and its slot refreshes from that
+  ;; readback before decoding. An asynchronous step instead refreshes
+  ;; the stale slot from the post-wait readback unless it already
+  ;; holds the skipped record for that window, and it decodes from the
+  ;; slot before enqueueing new work, because the step it is about to
+  ;; queue will eventually overwrite the same pinned buffer it would
+  ;; otherwise race to read. A slot still marked cleared at that
+  ;; moment holds the reset zeroes, so the stale metrics stay invalid
+  ;; instead of gaining a window and a valid flag they never had.
+  ;; Once the driver accepts the new step, its optimizer copy will
+  ;; write that buffer, so the returned engine marks the slot written,
+  ;; and a later sync reads the new result.
+  ;;
+  ;; Host timings never come from either buffer. The submit clock
+  ;; stops as soon as the work is enqueued, before a synchronizing
+  ;; call waits for it, and the call then publishes its own wall and
+  ;; submit times beside whatever record it's reporting. Only the
+  ;; synchronizing shape adds a GPU time, since only it finished the
+  ;; event pair; every asynchronous return reports GPU time zero,
+  ;; including the ones whose record is stale, skipped or invalid.
+  (def- (step-run a !e :where (ops/GpuDriver a !e)) ((d a) (e TrainEngine) (w WindowData) (slot i64) (k i64) (lr f64)
+                                                     (win i64) (vt i64) (sync-after bool)) -> (pair i64 (pair TrainEngine a)) !e
+    (let* ((id (trainengine-id e))
+           (sfx (str slot))
+           (done (ev-op id 'event-sync
+                        (cat (if (fx= k 1) "sf" "od") sfx) 'comp))
+           (pre (submit d id (list done))))
+      (if (not (fx= (car pre) 0))
+        (cons -7 (cons (trainengine-with-poisoned e t) (sub-d pre)))
+        (step-run-timed (ops/driver-timing-mark (sub-d pre) id 'submit-begin)
+                        e w slot k lr win vt sync-after done))))
+
+  ;; One step past its slot wait, with the submit clock running. The
+  ;; slot event arrives as an operation, so the synchronizing shape
+  ;; waits on exactly the event the shared prologue already used.
+  (def- (step-run-timed a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (w WindowData) (slot i64) (k i64) (lr f64)
+     (win i64) (vt i64) (sync-after bool) (done ops/Op))
+    -> (pair i64 (pair TrainEngine a)) !e
+    (let ((id (trainengine-id e)) (sfx (str slot)))
+      (if sync-after
+        (let* ((xs (if (fx= k 1)
+                     (step-one e w slot lr win vt sync-after)
+                     (step-many e w slot k lr win vt sync-after)))
+               (r (submit d id xs)))
+          (cond
+            ((not (fx= (car r) 0))
+             (cons (if (equal (sub-k r) "gemm") -8 -7)
+                   (cons (trainengine-with-poisoned e t) (sub-d r))))
+            (t (let* ((timed (ops/driver-timing-mark (sub-d r) id 'submit-end))
+                      (r2 (submit timed id (list done))))
+                 (if (not (fx= (car r2) 0))
+                   (cons -7 (cons (trainengine-with-poisoned e t) (sub-d r2)))
+                   (let* ((reads (ops/driver-read (sub-d r2)
+                                                  (nm id (cat "pin-out" sfx))))
+                          (fresh (slot-from-reads reads win vt)))
+                     (cons 0 (cons (trainengine-with-win-ctr
+                                     (trainengine-with-metrics
+                                       (slot-written (slot-put e slot fresh) slot)
+                                       (with-call-timings
+                                         (slot-metrics fresh)
+                                         (ops/driver-call-timings (sub-d r2) id)
+                                         t))
+                                     (fx+ win 1))
+                                   (sub-d r2)))))))))
+        (let* ((rec (slot-get e slot))
+               (cleared (slot-is-cleared e slot))
+               (stale-blank (or (fx< win 2) cleared
+                                (slot-is-skip rec (fx- win 2))))
+               (stale-reads (if stale-blank
+                              (map)
+                              (ops/driver-read d (nm id (cat "pin-out" sfx)))))
+               (stale-rec (cond
+                            ((fx< win 2) (slot-zero))
+                            (cleared (slot-zero))
+                            ((slot-is-skip rec (fx- win 2)) rec)
+                            (t (slot-from-reads stale-reads (fx- win 2)
+                                 (count-of stale-reads 'valid-tokens)))))
+               (e1 (if stale-blank e (slot-put e slot stale-rec)))
+               (xs (if (fx= k 1)
+                     (step-one e1 w slot lr win vt sync-after)
+                     (step-many e1 w slot k lr win vt sync-after)))
+               (r (submit d id xs)))
+          (if (fx= (car r) 0)
+            (let ((timed (ops/driver-timing-mark (sub-d r) id 'submit-end)))
+              (cons 0 (cons (trainengine-with-win-ctr
+                              (trainengine-with-metrics
+                                (slot-written e1 slot)
+                                (with-call-timings
+                                  (stale-metrics stale-rec win vt)
+                                  (ops/driver-call-timings timed id) nil))
+                              (fx+ win 1))
+                            timed)))
+            (cons (if (equal (sub-k r) "gemm") -8 -7)
+                  (cons (trainengine-with-poisoned e t) (sub-d r))))))))
+
+  ;; One-microbatch step operations, timed when the caller synchronizes.
+  ;; The slot waits sit outside this list, because the submit clock
+  ;; has to start after the first one and stop before the last.
+  (def- step-one ((e TrainEngine) (w WindowData) (slot i64) (lr f64) (win i64)
+                   (vt i64) (sync-after bool)) -> (list ops/Op)
+    (let ((id (trainengine-id e)) (sfx (str slot)))
+      (cat-ops
+        (list (when sync-after (list (ev-op id 'event-rec "t0" 'comp)))
+              (input-copy e w 0 slot lr win vt 1 'h2d)
+              (osc-copy e slot lr win vt 'h2d)
+              (list (ev-op id 'event-rec (cat "h2d" sfx) 'h2d)
+                    (ev-op id 'stream-wait (cat "h2d" sfx) 'comp))
+              (if (trainengine-graphs e)
+                (list (ops/make-op 'graph-launch (nm id (cat "g-step" sfx)) "" nil nil 0
+                                   'comp nil (map) "" nil 0))
+                (append (tr/train-microbatch-ops (trainengine-cfg e)
+                                                 (trainengine-plan e) slot 1
+                                                 (trainengine-fa3 e))
+                        (tr/train-optimizer-ops (trainengine-cfg e)
+                                                (trainengine-plan e) id slot)))
+              (when sync-after (list (ev-op id 'event-rec "t1" 'comp)))
+              (list (ev-op id 'event-rec (cat "sf" sfx) 'comp))))))
+
+  ;; Multi-microbatch step operations, with the slot waits outside
+  ;; the list for the same reason the one-microbatch shape keeps
+  ;; them there.
+  (def- step-many ((e TrainEngine) (w WindowData) (slot i64) (k i64) (lr f64)
+                    (win i64) (vt i64) (sync-after bool)) -> (list ops/Op)
+    (let ((id (trainengine-id e)) (sfx (str slot)))
+      (cat-ops
+        (list (when sync-after (list (ev-op id 'event-rec "t0" 'comp)))
+              (microbatches e w 0 k lr win vt)
+              (osc-copy e slot lr win vt 'comp)
+              (if (trainengine-graphs e)
+                (list (ops/make-op 'graph-launch (nm id (cat "g-opt" sfx)) "" nil nil 0
+                                   'comp nil (map) "" nil 0))
+                (tr/train-optimizer-ops (trainengine-cfg e)
+                                        (trainengine-plan e) id slot))
+              (when sync-after (list (ev-op id 'event-rec "t1" 'comp)))
+              (list (ev-op id 'event-rec (cat "od" sfx) 'comp))))))
+
+  ;; Pretraining step.
+  (def (train-step-pretrain a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (w WindowData) (lr f64) (sync-after bool))
+    -> (pair i64 (pair TrainEngine a)) !e
+    (step-common d e 0 w lr sync-after))
+
+  ;; LoRA supervised fine-tuning step.
+  (def (train-step-lora-sft a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (w WindowData) (lr f64) (sync-after bool))
+    -> (pair i64 (pair TrainEngine a)) !e
+    (step-common d e 1 w lr sync-after))
+
+  ;; GRPO step, reference pass included in the microbatch operations.
+  (def (train-step-grpo a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (w WindowData) (lr f64) (sync-after bool))
+    -> (pair i64 (pair TrainEngine a)) !e
+    (step-common d e 2 w lr sync-after))
+
+  ;; Probe microbatches always run directly in slot zero, because a
+  ;; captured step graph would also run the optimizer.
+  (def- probe-microbatches ((e TrainEngine) (w WindowData) (mb i64)
+                             (win i64) (vt i64)) -> (list ops/Op)
+    (probe-microbatches-go e w mb win vt nil))
+
+  ;; Probe microbatches onto a reversed accumulator, threading the window
+  ;; remainder exactly as a normal step does.
+  (def- probe-microbatches-go ((e TrainEngine) (w WindowData) (mb i64)
+                                (win i64) (vt i64) (acc (list ops/Op)))
+    -> (list ops/Op)
+    (if (fx>= mb (pl/train-int (trainengine-cfg e) 'grad-accum-steps))
+      (reverse acc)
+      (let ((cut (window-slice e w)))
+        (probe-microbatches-go
+          e (cdr cut) (fx+ mb 1) win vt
+          (push-ops
+            (cat-ops
+              (list (when (fx> mb 0)
+                      (list (ev-op (trainengine-id e) 'event-sync "h2d0" 'comp)))
+                    (input-copy e (car cut) mb 0 0.0 win vt
+                                (if (fx= mb 0) 1 0) 'comp)
+                    (list (ev-op (trainengine-id e) 'event-rec "h2d0" 'comp))
+                    (tr/train-microbatch-ops (trainengine-cfg e)
+                                             (trainengine-plan e)
+                                             0 (if (fx= mb 0) 1 0)
+                                             (trainengine-fa3 e))))
+            acc)))))
+
+  ;; Metrics of a probe from the window accumulator readback. The driver
+  ;; returns the accumulator sums under loss, z-loss and clip keys, and the
+  ;; mode decides how they combine.
+  (def- probe-metrics ((e TrainEngine) (reads (map sym f64)) (win i64) (vt i64))
+    -> Metrics
+    (let* ((inv (/ 1.0 (f64 vt))) (a0 (map-get-or reads 'acc0 0.0))
+           (a1 (map-get-or reads 'acc1 0.0)) (a2 (map-get-or reads 'acc2 0.0))
+           (floats (if (fx= (pl/train-int (trainengine-cfg e) 'mode) 2)
+                     (map-put (map-put (map-put (map) 'loss (* a0 inv))
+                                       'kl-mean (* a1 inv)) 'clip-frac (* a2 inv))
+                     (map-put (map-put (map) 'loss (* (+ a0 a1) inv))
+                              'z-loss (* a1 inv)))))
+      (make-metrics floats
+                    (fold (list (cons 'window-id win) (cons 'valid-tokens vt)
+                                (cons 'optim-step (count-of reads 'optim-step))
+                                (cons 'found-nonfinite (count-of reads 'found-nonfinite))
+                                (cons 'step-skipped 0) (cons 'metrics-valid 1))
+                          (map)))))
+
+  ;; Forward and backward without the optimizer. The engine then holds a
+  ;; pending probe, and only apply or discard may run next. The probe
+  ;; scratch lives in pin-osc0, disjoint from the finished-metrics pin-out
+  ;; buffers, and holds the 32-byte window accumulator at offset zero and
+  ;; the 104-byte optimizer state at offset 128, so neither the two
+  ;; readbacks nor the finished metrics can overwrite each other, and a
+  ;; drain follows every copy the host reads. Device scratch is the persist
+  ;; window accumulator and optimizer state, disjoint from off-out.
+  (def (train-step-fwd-bwd-only a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (w WindowData)) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((g (guard e 0)) (vr (train-validate-window e w)) (id (trainengine-id e)))
+      (cond
+        ((not (fx= g 0)) (cons g (cons e d)))
+        ((not (fx= (car vr) 0)) (cons (car vr) (cons e d)))
+        (t (let* ((win (trainengine-win-ctr e)) (p (trainengine-plan e))
+                  (state (fx+ (pl/train-plan-field p 'off-persist)
+                              (pl/train-sub-field p 'p-optim-state)))
+                  (head (list (sync-op id 'h2d) (sync-op id 'comp)
+                              (ops/op-copy-d2h (nm id "pin-osc0")
+                                               (ops/arg-slab state) 104 'comp
+                                               (map-put (map) 'dst-offset 128))
+                              (sync-op id 'comp)))
+                  (r1 (submit d id head)))
+             (cond
+               ((not (fx= (car r1) 0))
+                (cons -7 (cons (trainengine-with-poisoned e t) (sub-d r1))))
+               ((fx= (cdr vr) 0)
+                (cons 0 (cons (trainengine-with-metrics
+                                e (skipped-metrics
+                                    (ops/driver-read (sub-d r1) (nm id "pin-osc0")) win))
+                              (sub-d r1))))
+               (t (let ((r (submit (sub-d r1) id
+                                   (cat-ops
+                                     (list (list (ops/op-memset
+                                                   "grad"
+                                                   (ops/arg-slab (pl/train-plan-field p 'off-grad))
+                                                   (pl/train-plan-field p 'sz-grad) 0 'comp))
+                                           (probe-microbatches e w 0 win (cdr vr))
+                                           (list (sync-op id 'comp)
+                                                 (ops/op-copy-d2h
+                                                   (nm id "pin-osc0")
+                                                   (ops/arg-slab
+                                                     (fx+ (pl/train-plan-field p 'off-persist)
+                                                          (pl/train-sub-field p 'p-window-accum)))
+                                                   32 'comp (map))
+                                                 (ops/op-copy-d2h (nm id "pin-osc0")
+                                                                  (ops/arg-slab state)
+                                                                  104 'comp
+                                                                  (map-put (map)
+                                                                           'dst-offset
+                                                                           128))
+                                                 (sync-op id 'comp)))))))
+                    (if (fx= (car r) 0)
+                      (cons 0 (cons (trainengine-with-probe-vt
+                                      (trainengine-with-probe-slot
+                                        (trainengine-with-pend-probe
+                                          (trainengine-with-metrics
+                                            e (probe-metrics e (ops/driver-read (sub-d r) (nm id "pin-osc0"))
+                                                             win (cdr vr)))
+                                          1)
+                                        (fxand win 1))
+                                      (cdr vr))
+                                    (sub-d r)))
+                      (cons (if (equal (sub-k r) "gemm") -8 -7)
+                            (cons (trainengine-with-poisoned e t) (sub-d r))))))))))))
+
+  ;; Applies the optimizer to a pending probe and advances the window.
+  ;; A probe isn't a timed step, so its metrics start from the device
+  ;; record alone and every host timing reads as zero. Borrowing the
+  ;; times of an earlier call, or of a buffer this apply just reused,
+  ;; would credit the probe with work it never measured.
+  (def (train-apply-optim-only a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine) (lr f64)) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((g (guard e 1)))
+      (cond
+        ((not (fx= g 0)) (cons g (cons e d)))
+        ((not (fx= (train-validate-lr e lr) 0)) (cons -1 (cons e d)))
+        (t (let* ((win (trainengine-win-ctr e)) (slot (trainengine-probe-slot e))
+                  (id (trainengine-id e))
+                  (r (submit d id
+                             (cat-ops (list (osc-copy e slot lr win
+                                                      (trainengine-probe-vt e) 'comp)
+                                            (tr/train-optimizer-ops (trainengine-cfg e)
+                                                                    (trainengine-plan e)
+                                                                    id slot)
+                                            (list (sync-op id 'comp)))))))
+             (if (fx= (car r) 0)
+               (let* ((reads (ops/driver-read (sub-d r)
+                               (nm id (cat "pin-out" (str slot)))))
+                      (fresh (slot-from-reads reads win (trainengine-probe-vt e))))
+                 (cons 0 (cons (trainengine-with-win-ctr
+                                 (trainengine-with-pend-probe
+                                   (trainengine-with-metrics
+                                     (slot-written (slot-put e slot fresh) slot)
+                                     (slot-metrics fresh))
+                                   0)
+                                 (fx+ win 1))
+                               (sub-d r))))
+               (cons -7 (cons (trainengine-with-poisoned e t) (sub-d r)))))))))
+
+  ;; Throws a pending probe's gradients away.
+  (def (train-discard-grads a !e :where (ops/GpuDriver a !e))
+    ((d a) (e TrainEngine)) -> (pair i64 (pair TrainEngine a)) !e
+    (let ((g (guard e 1)) (p (trainengine-plan e)))
+      (if (not (fx= g 0))
+        (cons g (cons e d))
+        (run-ops d e (list (ops/op-memset "grad"
+                                          (ops/arg-slab (pl/train-plan-field p 'off-grad))
+                                          (pl/train-plan-field p 'sz-grad) 0 'comp)
+                           (sync-op (trainengine-id e) 'comp))
+                 (trainengine-with-pend-probe e 0)))))
+
+  ;; One registry slot. Generation starts at one, and a slot whose 32-bit
+  ;; generation runs out retires at zero instead of wrapping, so a stale
+  ;; handle can never name a later engine in the same slot. The lease token
+  ;; is an exact integer for the same reason at a larger scale.
+  (struct Slot
+    (gen i64) (present bool) (engine TrainEngine) (lease int) (commit bool)
+    (data WindowData) (toks i64))
+
+  ;; The 64-slot window registry plus its exact lease counter, which only
+  ;; ever counts up and therefore never reissues a token.
+  (struct Registry (slots (list Slot)) (next-lease int))
+
+  ;; An empty slot needs an engine value, so it carries an inert dummy.
+  (def- dummy-engine () -> TrainEngine
+    (let ((c (pl/train-config (map) (map))))
+      (make-trainengine "" c (pl/at-compute-plan c) 0 0 nil 0 0 0 0
+                        (make-metrics (map) (map)) (map) nil t nil 0 nil
+                        (slot-zero) (slot-zero) 3)))
+
+  ;; Empty slots from i to 64.
+  (def- empty-slots ((i i64)) -> (list Slot) (empty-slots-go i nil))
+
+  ;; Empty slots, accumulated in reverse.
+  (def- empty-slots-go ((i i64) (acc (list Slot))) -> (list Slot)
+    (if (fx>= i 64)
+      (reverse acc)
+      (empty-slots-go (fx+ i 1)
+                      (cons (make-slot 1 nil (dummy-engine) 0 nil
+                                       (make-windowdata nil nil nil nil) 0)
+                            acc))))
+
+  ;; A fresh registry.
+  (def empty-registry () -> Registry (make-registry (empty-slots 0) 1))
+
+  ;; Handle encoding: generation above a 16-bit slot index.
+  (def- encode-handle ((idx i64) (gen i64)) -> i64
+    (fxor (fxshl (fxand gen 4294967295) 16) (fxand idx 65535)))
+
+  ;; Decodes a handle as (ok index generation).
+  (def- decode-handle ((h i64)) -> (list i64)
+    (cond
+      ((fx<= h 0) (list 0 0 0))
+      ((not (fx= (fxshr h 48) 0)) (list 0 0 0))
+      (t (let ((idx (fxand h 65535)) (gen (fxand (fxshr h 16) 4294967295)))
+           (if (or (fx>= idx 64) (fx= gen 0)) (list 0 0 0) (list 1 idx gen))))))
+
+  ;; The slot a handle names, when the generation still matches.
+  (def- slot-for ((r Registry) (h i64)) -> (pair i64 Slot)
+    (let ((dec (decode-handle h)))
+      (if (or (fx= (at dec 0) 0) (not (fx= (len (registry-slots r)) 64)))
+        (cons -1 (make-slot 1 nil (dummy-engine) 0 nil (make-windowdata nil nil nil nil) 0))
+        (let ((sl (at (registry-slots r) (at dec 1))))
+          (if (and (slot-present sl) (fx= (slot-gen sl) (at dec 2)))
+            (cons (at dec 1) sl)
+            (cons -1 sl))))))
+
+  ;; Replaces one slot.
+  (def- put-slot ((r Registry) (idx i64) (sl Slot)) -> Registry
+    (make-registry (set-slot (registry-slots r) idx sl) (registry-next-lease r)))
+
+  ;; List replacement by index.
+  (def- set-slot ((xs (list Slot)) (i i64) (v Slot)) -> (list Slot)
+    (set-slot-go xs i v nil))
+
+  ;; Slot replacement, accumulated in reverse.
+  (def- set-slot-go ((xs (list Slot)) (i i64) (v Slot) (acc (list Slot)))
+    -> (list Slot)
+    (cond ((null xs) (reverse acc))
+          ((fx= i 0) (set-slot-go (cdr xs) (fx- i 1) v (cons v acc)))
+          (t (set-slot-go (cdr xs) (fx- i 1) v (cons (car xs) acc)))))
+
+  ;; First free slot index, or -1. A retired slot has generation zero and
+  ;; is not free, because reusing it would reissue its old handles.
+  (def- free-slot ((xs (list Slot)) (i i64)) -> i64
+    (cond ((null xs) -1)
+          ((and (not (slot-present (car xs))) (fx> (slot-gen (car xs)) 0)) i)
+          (t (free-slot (cdr xs) (fx+ i 1)))))
+
+  ;; A list of n copies of an integer.
+  (def- repeat-i ((n i64) (v i64)) -> (list i64) (repeat-i-go n v nil))
+  ;; Integer repetition, accumulated.
+  (def- repeat-i-go ((n i64) (v i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (repeat-i-go (fx- n 1) v (cons v acc))))
+  ;; A list of n copies of a float.
+  (def- repeat-f ((n i64) (v f64)) -> (list f64) (repeat-f-go n v nil))
+  ;; Float repetition, accumulated.
+  (def- repeat-f-go ((n i64) (v f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (repeat-f-go (fx- n 1) v (cons v acc))))
+
+  ;; The next generation for a slot. The last 32-bit generation retires
+  ;; the slot at zero instead of wrapping, so old handles stay stale.
+  (def- next-gen ((gen i64)) -> i64
+    (if (fx>= gen 4294967295) 0 (fx+ gen 1)))
+
+  ;; An empty slot at one generation, carrying only the inert dummy.
+  (def- empty-slot-at ((gen i64)) -> Slot
+    (make-slot gen nil (dummy-engine) 0 nil (make-windowdata nil nil nil nil) 0))
+
+  ;; Creates a preset engine and registers its staging window. GRPO staging
+  ;; starts with old log-probabilities of -6, as the lease interface promises.
+  ;; A failed attempt still consumes the slot's generation. Cleanup that
+  ;; cannot drain quarantines objects under names derived from that
+  ;; generation, and a retry that reused those names would collide with
+  ;; the quarantine forever, even after the driver recovered.
+  (def (train-create-preset-fp8 a !e :where (ops/GpuDriver a !e))
+    ((d a) (r Registry) (dev ops/Device) (pid i64) (mode i64) (b i64) (t i64)
+     (k i64) (rank i64) (ckpt i64) (graph i64) (det i64) (fp8 i64))
+    -> (pair i64 (pair Registry a)) !e
+    (let ((pc (pl/train-preset-config pid mode b t k rank ckpt graph det fp8)))
+      (if (not (fx= (car pc) 0))
+        (cons (car pc) (cons r d))
+        (let* ((c (cdr pc)) (idx (free-slot (registry-slots r) 0))
+               (id (cat "train-" (str idx) "-" (str (slot-gen (at (registry-slots r) (if (fx< idx 0) 0 idx)))))))
+          (if (fx< idx 0)
+            (cons -11 (cons r d))
+            (let ((cr (train-create d id c (pl/at-compute-plan c) dev)))
+              (if (not (fx= (car cr) 0))
+                (cons (car cr)
+                      (cons (put-slot r idx
+                                      (empty-slot-at
+                                        (next-gen (slot-gen (at (registry-slots r) idx)))))
+                            (cdr (cdr cr))))
+                (let* ((wtoks (fx* k (fx* b t))) (grpo (fx= mode 2))
+                       (old (at (registry-slots r) idx))
+                       (sl (make-slot (slot-gen old) (fx= 1 1) (car (cdr cr)) 0 nil
+                                      (make-windowdata
+                                        (repeat-i wtoks 0) (repeat-i wtoks 0)
+                                        (if grpo (repeat-f wtoks -6.0) nil)
+                                        (if grpo (repeat-f wtoks 0.0) nil))
+                                      wtoks)))
+                  (cons (encode-handle idx (slot-gen old))
+                        (cons (put-slot r idx sl) (cdr (cdr cr))))))))))))
+
+  ;; Creates a preset engine without FP8.
+  (def (train-create-preset a !e :where (ops/GpuDriver a !e))
+    ((d a) (r Registry) (dev ops/Device) (pid i64) (mode i64) (b i64) (t i64)
+     (k i64) (rank i64) (ckpt i64) (graph i64) (det i64))
+    -> (pair i64 (pair Registry a)) !e
+    (train-create-preset-fp8 d r dev pid mode b t k rank ckpt graph det 0))
+
+  ;; Destroys a registered engine. An active lease makes it busy instead,
+  ;; and only a successful destroy retires the generation, because a failed
+  ;; delete leaves live objects a retry has to find through this slot. The
+  ;; last generation retires the slot itself rather than wrapping.
+  (def (train-registry-destroy a !e :where (ops/GpuDriver a !e)) ((d a) (r Registry) (h i64))
+    -> (pair i64 (pair Registry a)) !e
+    (let ((found (slot-for r h)))
+      (cond
+        ((fx< (car found) 0) (cons -11 (cons r d)))
+        ((or (not (= (slot-lease (cdr found)) 0)) (slot-commit (cdr found)))
+         (cons -13 (cons r d)))
+        (t (let* ((sl (cdr found)) (dr (train-destroy d (slot-engine sl)))
+                  (ng (next-gen (slot-gen sl))))
+             (cons (car dr)
+                   (cons (if (fx= (car dr) 0)
+                           (put-slot r (car found) (empty-slot-at ng))
+                           (put-slot r (car found)
+                                     (slot-with-engine sl (car (cdr dr)))))
+                         (cdr (cdr dr)))))))))
+
+  ;; Acquires the exclusive staging lease, returning its exact token. The
+  ;; counter never wraps, so a token from any earlier lease stays stale. A
+  ;; closing or destroyed engine refuses, so no window is handed out after
+  ;; close and no stale lease survives a failed destroy.
+  (def train-window-acquire ((r Registry) (h i64)) -> (pair int Registry)
+    (let ((found (slot-for r h)))
+      (cond
+        ((fx< (car found) 0) (cons -11 r))
+        ((or (not (= (slot-lease (cdr found)) 0)) (slot-commit (cdr found))
+             (trainengine-poisoned (slot-engine (cdr found)))
+             (trainengine-destroyed (slot-engine (cdr found)))
+             (trainengine-closing (slot-engine (cdr found)))
+             (not (fx= (trainengine-pend-probe (slot-engine (cdr found))) 0)))
+         (cons -1 r))
+        (t (let* ((tok (if (<= (registry-next-lease r) 0) 1 (registry-next-lease r)))
+                  (r2 (put-slot r (car found) (slot-with-lease (cdr found) tok))))
+             (cons tok (make-registry (registry-slots r2) (+ tok 1))))))))
+
+  ;; True when a token holds this slot's lease and no commit is running.
+  (def- lease-ok ((sl Slot) (tok int)) -> bool
+    (and (> tok 0) (= (slot-lease sl) tok) (not (slot-commit sl))))
+
+  ;; Aborts a lease without running a step. A stale handle reads as -11
+  ;; here exactly as it does everywhere else in the registry.
+  (def train-window-abort ((r Registry) (h i64) (tok int)) -> (pair i64 Registry)
+    (let ((found (slot-for r h)))
+      (cond
+        ((fx< (car found) 0) (cons -11 r))
+        ((not (lease-ok (cdr found) tok)) (cons -1 r))
+        (t (cons 0 (put-slot r (car found) (slot-with-lease (cdr found) 0)))))))
+
+  ;; Name of a staging buffer under a valid lease, or the empty string.
+  ;; The GRPO fields exist by mode, not by whether data was written yet:
+  ;; a fresh GRPO lease already promises them.
+  (def train-window-buf-name ((r Registry) (h i64) (tok int) (fid i64)) -> str
+    (let ((found (slot-for r h)))
+      (if (or (fx< (car found) 0) (not (lease-ok (cdr found) tok)))
+        ""
+        (case fid
+          (0 "input-ids") (1 "targets")
+          (2 (if (fx= (pl/train-int (trainengine-cfg (slot-engine (cdr found))) 'mode) 2)
+                 "lp-old" ""))
+          (3 (if (fx= (pl/train-int (trainengine-cfg (slot-engine (cdr found))) 'mode) 2)
+                 "advantages" ""))
+          (else "")))))
+
+  ;; Capacity in bytes of a staging field, by mode like the names.
+  (def train-window-buf-cap ((r Registry) (h i64) (fid i64)) -> i64
+    (let ((found (slot-for r h)))
+      (if (fx< (car found) 0)
+        -11
+        (let ((wt (slot-toks (cdr found)))
+              (grpo (fx= (pl/train-int (trainengine-cfg (slot-engine (cdr found))) 'mode) 2)))
+          (case fid
+            (0 (fx* wt 4)) (1 (fx* wt 4))
+            (2 (if grpo (fx* wt 4) 0))
+            (3 (if grpo (fx* wt 4) 0))
+            (else -1))))))
+
+  ;; Writes staging data under a valid lease. The shape has to match the
+  ;; mode exactly, and a refusal changes nothing: a GRPO window without its
+  ;; old log-probabilities or advantages would otherwise shrink the staging
+  ;; capacity the lease promised and fail only later, at commit.
+  (def train-window-write ((r Registry) (h i64) (tok int) (w WindowData)) -> (pair i64 Registry)
+    (let ((found (slot-for r h)))
+      (if (fx< (car found) 0)
+        (cons -1 r)
+        (let* ((sl (cdr found)) (wt (slot-toks sl))
+               (grpo (fx= (pl/train-int (trainengine-cfg (slot-engine sl)) 'mode) 2))
+               (floats (if grpo wt 0)))
+          (if (or (not (lease-ok sl tok))
+                  (not (fx= (len (windowdata-ids w)) wt))
+                  (not (fx= (len (windowdata-targets w)) wt))
+                  (not (fx= (len (windowdata-lp-old w)) floats))
+                  (not (fx= (len (windowdata-advantages w)) floats)))
+            (cons -1 r)
+            (cons 0 (put-slot r (car found) (slot-with-data sl w))))))))
+
+  ;; Commits a leased window as one step. The lease clears on every outcome,
+  ;; including validation failures, so a bad window cannot wedge the slot.
+  (def (train-commit-window a !e :where (ops/GpuDriver a !e))
+    ((d a) (r Registry) (h i64) (tok int) (nt i64) (lr f64) (sync-after bool))
+    -> (pair i64 (pair Registry a)) !e
+    (let ((found (slot-for r h)))
+      (cond
+        ((fx< (car found) 0) (cons -11 (cons r d)))
+        ((not (lease-ok (cdr found) tok)) (cons -1 (cons r d)))
+        (t (let* ((sl (cdr found)) (e (slot-engine sl))
+                  (mode (pl/train-int (trainengine-cfg e) 'mode))
+                  (cleared (slot-with-lease sl 0)))
+             (if (or (not (pl/f32-finite lr)) (f64< lr 0.0) (not (fx= nt (slot-toks sl))))
+               (cons -1 (cons (put-slot r (car found) cleared) d))
+               (let ((sr (cond ((fx= mode 0) (train-step-pretrain d e (slot-data sl) lr sync-after))
+                               ((fx= mode 1) (train-step-lora-sft d e (slot-data sl) lr sync-after))
+                               (t (train-step-grpo d e (slot-data sl) lr sync-after)))))
+                 (cons (car sr)
+                       (cons (put-slot r (car found)
+                                       (slot-with-engine cleared (car (cdr sr))))
+                             (cdr (cdr sr)))))))))))
+
+  ;; Runs a function-shaped engine update inside the registry. Alien code
+  ;; passes the already-computed result, which keeps closures out of state.
+  (def- registry-put-engine ((r Registry) (idx i64) (sl Slot) (e TrainEngine)) -> Registry
+    (put-slot r idx (slot-with-engine sl e)))
+
+  ;; Synchronizes a registered engine.
+  (def (train-registry-sync a !e :where (ops/GpuDriver a !e)) ((d a) (r Registry) (h i64))
+    -> (pair i64 (pair Registry a)) !e
+    (let ((found (slot-for r h)))
+      (if (fx< (car found) 0)
+        (cons -11 (cons r d))
+        (let ((sr (train-sync d (slot-engine (cdr found)))))
+          (cons (car sr)
+                (cons (registry-put-engine r (car found) (cdr found) (car (cdr sr)))
+                      (cdr (cdr sr))))))))
+
+  ;; Initializes a registered engine's weights.
+  (def (train-registry-init-weights a !e :where (ops/GpuDriver a !e)) ((d a) (r Registry) (h i64) (seed int))
+    -> (pair i64 (pair Registry a)) !e
+    (let ((found (slot-for r h)))
+      (if (fx< (car found) 0)
+        (cons -11 (cons r d))
+        (let ((sr (train-init-weights d (slot-engine (cdr found)) seed)))
+          (cons (car sr)
+                (cons (registry-put-engine r (car found) (cdr found) (car (cdr sr)))
+                      (cdr (cdr sr))))))))
+
+  ;; One metric field by its public field id. Unknown handles and fields
+  ;; read as zero, as the lease interface has always done.
+  (def train-registry-last-metric ((r Registry) (h i64) (fid i64)) -> f64
+    (let ((found (slot-for r h)))
+      (if (fx< (car found) 0)
+        0.0
+        (let ((m (trainengine-metrics (slot-engine (cdr found)))))
+          (case fid
+            (0 (metric-float m 'loss)) (1 (metric-float m 'z-loss))
+            (2 (metric-float m 'kl-mean)) (3 (metric-float m 'clip-frac))
+            (4 (metric-float m 'grad-norm)) (5 (metric-float m 'step-wall-ms))
+            (6 (metric-float m 'gpu-event-ms)) (7 (metric-float m 'host-submit-us))
+            (8 (f64 (metric-int m 'window-id))) (9 (f64 (metric-int m 'optim-step)))
+            (10 (f64 (metric-int m 'valid-tokens)))
+            (11 (f64 (metric-int m 'found-nonfinite)))
+            (12 (f64 (metric-int m 'step-skipped)))
+            (13 (f64 (metric-int m 'metrics-valid)))
+            (else 0.0))))))
+
+  ;; One VRAM statistic by its public field id.
+  (def train-registry-vram-stat ((r Registry) (h i64) (fid i64)) -> i64
+    (let ((found (slot-for r h)))
+      (if (fx< (car found) 0)
+        -11
+        (let ((v (trainengine-vram (slot-engine (cdr found)))))
+          (case fid
+            (0 (map-get-or v 'static-slab-bytes 0))
+            (1 (map-get-or v 'cublaslt-workspace-bytes 0))
+            (2 (map-get-or v 'pinned-host-bytes 0))
+            (3 (map-get-or v 'device-total-bytes 0))
+            (4 (map-get-or v 'device-free-before-create 0))
+            (5 (map-get-or v 'device-free-after-create 0))
+            (6 (map-get-or v 'driver-delta-bytes 0))
+            (else -1))))))
+
+  ;; Deterministic synthetic window from the Knuth MMIX generator. Each token
+  ;; draws an id and a target, and GRPO gets alternating advantages.
+  (def train-synthetic-data ((step int) (n i64) (v i64) (grpo bool)) -> WindowData
+    (if (or (fx< n 0) (fx<= v 0))
+      (make-windowdata nil nil nil nil)
+      (let ((s (mod (+ (* step 6364136223846793005) 1442695040888963407)
+                    18446744073709551616)))
+        (synth-go s 0 n v grpo nil nil nil nil))))
+
+  ;; One MMIX step modulo 2^64, in exact integer arithmetic.
+  (def- lcg ((s int)) -> int
+    (mod (+ (* s 6364136223846793005) 1442695040888963407) 18446744073709551616))
+
+  ;; Synthetic data accumulation.
+  (def- synth-go ((s int) (i i64) (n i64) (v i64) (grpo bool) (ids (list i64))
+                  (tg (list i64)) (lpo (list f64)) (adv (list f64))) -> WindowData
+    (if (fx>= i n)
+      (make-windowdata (reverse ids) (reverse tg)
+                       (if grpo (reverse lpo) nil) (if grpo (reverse adv) nil))
+      (let* ((a (lcg s)) (b (lcg a))
+             (id (int (mod (/ a 8589934592) v)))
+             (target (int (mod (/ b 8589934592) v))))
+        (synth-go b (fx+ i 1) n v grpo (cons id ids) (cons target tg)
+                  (cons -11.7 lpo) (cons (if (fx= (fxand i 1) 0) 0.5 -0.5) adv)))))
+
+  ;; Fills the staging window with synthetic data and commits it.
+  (def (train-step-synthetic a !e :where (ops/GpuDriver a !e))
+    ((d a) (r Registry) (h i64) (step int) (lr f64) (sync-after bool))
+    -> (pair i64 (pair Registry a)) !e
+    (if (or (not (pl/f32-finite lr)) (f64< lr 0.0))
+      (cons -1 (cons r d))
+      (let ((aq (train-window-acquire r h)))
+        (if (<= (car aq) 0)
+          (cons (ops/narrow-int (car aq)) (cons (cdr aq) d))
+          (let* ((found (slot-for (cdr aq) h)) (sl (cdr found))
+                 (c (trainengine-cfg (slot-engine sl)))
+                 (data (train-synthetic-data step (slot-toks sl)
+                                             (pl/train-int c 'vocab-size)
+                                             (fx= (pl/train-int c 'mode) 2)))
+                 (wr (train-window-write (cdr aq) h (car aq) data)))
+            (train-commit-window d (cdr wr) h (car aq) (slot-toks sl) lr sync-after)))))))

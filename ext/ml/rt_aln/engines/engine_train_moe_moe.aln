@@ -1,0 +1,603 @@
+;;; engine_train_moe_moe.aln -- Exact pure MoE launch generators.
+;;;
+;;; These functions turn a workspace plan and the caller's pointers into
+;;; the operations the device engine would submit: the same kernels,
+;;; modules, grids, blocks, shared memory and arguments, in the same order.
+;;; Caller pointers reach the driver as full-width absolute addresses, and
+;;; Hopper tensor maps travel as named 128-byte descriptors that tma-2d and
+;;; tma-3d operations build first.
+
+(module engine_train_moe_moe
+  (import engine_train_moe_plan :as pl)
+  (import engine_train_moe_ops :as ops)
+  (export MoeCall make-moecall moe-module-ops moe-attr-ops moe-tma-act-ops
+          moe-tma-weight-ops moe-tma-act-ok moe-tma-weight-ok moe-router-ops
+          moe-dispatch-ops moe-shared-ops moe-routed-ops moe-combine-ops
+          moe-gate-ops moe-pack-ops)
+
+  ;; Everything a launch generator needs about one engine. Weights are the
+  ;; nine bound pointers in public order, zero where a tensor is absent.
+  (struct MoeCall
+    (id str) (c pl/MoeConfig) (p pl/MoePlan) (arena int)
+    (weights (list int)) (sms i64) (sm90 bool) (tma bool))
+
+  ;; Integer configuration field.
+  (def- ci ((x MoeCall) (k sym)) -> i64 (pl/moe-int (moecall-c x) k))
+  ;; Float configuration field rounded to f32 once.
+  (def- cf ((x MoeCall) (k sym)) -> f64
+    (f32-bits->f64 (f64->f32-bits (pl/moe-float (moecall-c x) k))))
+  ;; Workspace plan field.
+  (def- pf ((x MoeCall) (k sym)) -> i64 (pl/moe-plan-field (moecall-p x) k))
+  ;; Absolute address of a workspace region.
+  (def- ap ((x MoeCall) (k sym)) -> int (+ (moecall-arena x) (pf x k)))
+  ;; Bound weight pointer by public index.
+  (def- wt ((x MoeCall) (i i64)) -> int (at (moecall-weights x) i))
+  ;; Pointer argument, explicit null for zero.
+  (def- pa ((p int)) -> ops/Arg (ops/arg-ptr p))
+  ;; Signed 32-bit scalar.
+  (def- s32 ((v i64)) -> ops/Arg (ops/arg-s32 v))
+  ;; F32 scalar.
+  (def- fa ((v f64)) -> ops/Arg (ops/arg-f32 v))
+  ;; One operation as a list.
+  (def- one ((o ops/Op)) -> (list ops/Op) (list o))
+  ;; The operations when the flag holds.
+  (def- when ((b bool) (xs (list ops/Op))) -> (list ops/Op) (if b xs nil))
+  ;; Flattens generated sequences.
+  (def- seq ((xs (list (list ops/Op)))) -> (list ops/Op) (seq-go xs nil))
+  ;; Sequence flattening onto a reversed accumulator, so its cost and its
+  ;; stack both stay linear in the operations it flattens.
+  (def- seq-go ((xs (list (list ops/Op))) (acc (list ops/Op))) -> (list ops/Op)
+    (if (null xs) (reverse acc) (seq-go (cdr xs) (push-ops (car xs) acc))))
+  ;; Pushes operations onto a reversed accumulator.
+  (def- push-ops ((xs (list ops/Op)) (acc (list ops/Op))) -> (list ops/Op)
+    (if (null xs) acc (push-ops (cdr xs) (cons (car xs) acc))))
+
+  ;; A launch with all three grid and block dimensions.
+  (def- ln ((m str) (n str) (g (list i64)) (bx i64) (smem i64) (st sym)
+             (args (list ops/Arg))) -> ops/Op
+    (ops/op-launch m n g (list bx 1 1) smem st args (map)))
+
+  ;; MoE PTX modules. Their emitters sit outside the roots this engine may
+  ;; import, so the driver pins each named module from its own emitters.
+  (def moe-module-ops ((sm90 bool)) -> (list ops/Op)
+    (append (list (ops/module-op "moe-core" "") (ops/module-op "moe-sm80-bf16" "")
+                  (ops/module-op "moe-sm80-quant" ""))
+            (if sm90 (list (ops/module-op "moe-sm90" "")) nil)))
+
+  ;; One kernel attribute: 8 is the dynamic shared-memory opt-in and 9 is
+  ;; the preferred carveout.
+  (def- attr ((m str) (n str) (a i64) (v i64)) -> ops/Op
+    (ops/make-op 'set-attr n m nil nil 0 'none nil
+                 (ops/fold-ints (list (cons 'attr a) (cons 'value v)) (map))
+                 "" nil 0))
+
+  ;; Shared-memory opt-ins for the kernels that exceed the default.
+  (def moe-attr-ops ((sm90 bool)) -> (list ops/Op)
+    (append
+      (if sm90
+        (list (attr "moe-sm90" "amoe_sm90_bf16_gate_up_prefill64_kernel" 8 180224)
+              (attr "moe-sm90" "amoe_sm90_bf16_down_prefill64_1wg_kernel" 8 131072)
+              (attr "moe-sm90" "amoe_sm90_bf16_down_prefill64_2wg_kernel" 8 180224)
+              (attr "moe-sm90" "amoe_sm90_fp8_gate_up_prefill64_pc_kernel" 8 180224)
+              (attr "moe-sm90" "amoe_sm90_fp8_gate_up_prefill64_b128_kernel" 8 180224)
+              (attr "moe-sm90" "amoe_sm90_fp8_down_prefill64_1wg_pc_kernel" 8 131072)
+              (attr "moe-sm90" "amoe_sm90_fp8_down_prefill64_1wg_b128_kernel" 8 131072)
+              (attr "moe-sm90" "amoe_sm90_fp8_down_prefill64_2wg_pc_kernel" 8 180224)
+              (attr "moe-sm90" "amoe_sm90_fp8_down_prefill64_2wg_b128_kernel" 8 180224))
+        (list (attr "moe-core" "amoe_aux_loss_part_kernel" 8 65536)
+              (attr "moe-sm80-bf16" "amoe_sm80_bf16_gate_up_tm16_g0_kernel" 8 55296)
+              (attr "moe-sm80-bf16" "amoe_sm80_bf16_gate_up_tm16_g1_kernel" 8 55296)
+              (attr "moe-sm80-bf16" "amoe_sm80_bf16_gate_up_tm16_g1_kernel" 9 100)
+              (attr "moe-sm80-bf16" "amoe_sm80_bf16_down_tm16_p0_kernel" 8 30720)
+              (attr "moe-sm80-bf16" "amoe_sm80_bf16_down_tm16_p1_kernel" 8 30720)
+              (attr "moe-sm80-bf16" "amoe_sm80_bf16_down_tm16_p1_kernel" 9 100)
+              (attr "moe-sm80-bf16" "amoe_sm80_bf16_gate_up_prefill64_kernel" 8 81920)
+              (attr "moe-sm80-bf16" "amoe_sm80_bf16_down_prefill64_kernel" 8 81920)
+              (attr "moe-sm80-quant" "amoe_sm80_quant_gate_up_tm64_g0_dt1_b1_kernel" 8 65536)))
+      nil))
+
+  ;; Tensor-map shape fields for an activation matrix.
+  (def- tma2-fields ((rows i64) (k i64) (bk i64) (bm i64) (cdt i64) (eb i64))
+    -> (map sym i64)
+    (ops/fold-ints (list (cons 'rank 2) (cons 'g0 k) (cons 'g1 rows)
+                         (cons 'g2 1) (cons 's0 (fx* k eb)) (cons 's1 0)
+                         (cons 'b0 bk) (cons 'b1 bm) (cons 'eb eb)
+                         (cons 'sw128 1) (cons 'dtype cdt) (cons 'l2 3)) (map)))
+
+  ;; Legality of one descriptor, in the planner's field order.
+  (def- tma-ok ((addr int) (rank i64) (g0 i64) (g1 i64) (g2 i64) (s0 i64)
+                 (s1 int) (b0 i64) (b1 i64) (eb i64)) -> bool
+    (pl/moe-tma-legal (list addr rank g0 g1 g2 s0 s1 b0 b1 eb 1)))
+
+  ;; FP8 shape choices shared by the tensor maps.
+  (def- tma-shape ((x MoeCall)) -> (list i64)
+    (if (fx= (ci x 'dtype) 1) (list 0 1 128) (list 9 2 64)))
+
+  ;; True when both activation tensor maps are legal for this arena.
+  (def moe-tma-act-ok ((x MoeCall)) -> bool
+    (let* ((sh (tma-shape x)) (eb (at sh 1)) (bk (at sh 2))
+           (rows (pf x 'max-padded-rows))
+           (ip (ap x (if (fx= (ci x 'dtype) 1) 'off-inter-fp8 'off-inter))))
+      (and (tma-ok (ap x 'off-x-perm) 2 (ci x 'hidden-dim) rows 1
+                   (fx* (ci x 'hidden-dim) eb) 0 bk 64 eb)
+           (tma-ok ip 2 (ci x 'moe-inter-dim) rows 1
+                   (fx* (ci x 'moe-inter-dim) eb) 0 bk 64 eb))))
+
+  ;; Builds the activation tensor maps for the permuted input and inter.
+  (def moe-tma-act-ops ((x MoeCall)) -> (list ops/Op)
+    (let* ((sh (tma-shape x)) (rows (pf x 'max-padded-rows))
+           (ip (ap x (if (fx= (ci x 'dtype) 1) 'off-inter-fp8 'off-inter))))
+      (list (ops/make-op 'tma-2d (cat (moecall-id x) "/tmap-x64") "" nil nil 0 'none
+                         (list (ops/arg-tmap 'tmap-x64) (pa (ap x 'off-x-perm)))
+                         (tma2-fields rows (ci x 'hidden-dim) (at sh 2) 64
+                                      (at sh 0) (at sh 1)) "" nil 0)
+            (ops/make-op 'tma-2d (cat (moecall-id x) "/tmap-inter64") "" nil nil 0 'none
+                         (list (ops/arg-tmap 'tmap-inter64) (pa ip))
+                         (tma2-fields rows (ci x 'moe-inter-dim) (at sh 2) 64
+                                      (at sh 0) (at sh 1)) "" nil 0))))
+
+  ;; True when both weight tensor maps are legal for the bound weights.
+  (def moe-tma-weight-ok ((x MoeCall)) -> bool
+    (let* ((sh (tma-shape x)) (eb (at sh 1)) (bk (at sh 2))
+           (e (ci x 'num-experts)) (d (ci x 'hidden-dim)) (iw (ci x 'moe-inter-dim))
+           (wgu-bn (if (fx= (ci x 'dtype) 1) 64 128)))
+      (and (tma-ok (wt x 0) 3 d (fx* 2 iw) e (fx* d eb)
+                   (* (* (fx* 2 iw) d) eb) bk wgu-bn eb)
+           (tma-ok (wt x 2) 3 iw d e (fx* iw eb) (* (* d iw) eb) bk 128 eb))))
+
+  ;; Builds the expert weight tensor maps.
+  (def moe-tma-weight-ops ((x MoeCall)) -> (list ops/Op)
+    (let* ((sh (tma-shape x)) (eb (at sh 1))
+           (e (ci x 'num-experts)) (d (ci x 'hidden-dim)) (iw (ci x 'moe-inter-dim))
+           (mk (lambda ((n str) (slot sym) (p int) (nn i64) (k i64) (bn i64)) -> ops/Op
+                 (ops/make-op 'tma-3d (cat (moecall-id x) n) "" nil nil 0 'none
+                              (list (ops/arg-tmap slot) (pa p))
+                              (ops/fold-ints
+                                (list (cons 'rank 3) (cons 'g0 k) (cons 'g1 nn)
+                                      (cons 'g2 e) (cons 's0 (fx* k eb))
+                                      (cons 's1 (ops/narrow-int (* (* nn k) eb)))
+                                      (cons 'b0 (at sh 2)) (cons 'b1 bn)
+                                      (cons 'eb eb) (cons 'sw128 1)
+                                      (cons 'dtype (at sh 0)) (cons 'l2 3)) (map))
+                              "" nil 0))))
+      (list (mk "/tmap-wgu" 'tmap-wgu (wt x 0) (fx* 2 iw) d
+                (if (fx= (ci x 'dtype) 1) 64 128))
+            (mk "/tmap-wd" 'tmap-wd (wt x 2) d iw 128))))
+
+  ;; The top-k router, softmax or biased sigmoid by configuration.
+  (def moe-router-ops ((x MoeCall) (logits int) (idx int) (w int) (b i64)
+                       (lbf16 i64)) -> (list ops/Op)
+    (let ((e (ci x 'num-experts)))
+      (one (ln "moe-core" "amoe_router_topk_kernel" (list (fx/ (fx+ b 3) 4) 1 1)
+               128 (fx* (fx* 4 (fxand (fx+ e 1) -2)) 20) 'main
+               (list (pa logits) (pa (wt x 8)) (pa idx) (pa w) (s32 b) (s32 e)
+                     (s32 (ci x 'top-k)) (s32 lbf16) (s32 (ci x 'router-mode))
+                     (s32 (ci x 'renorm)) (s32 (ci x 'n-group))
+                     (s32 (ci x 'topk-group)) (fa (cf x 'routed-scaling-factor))
+                     (fa (cf x 'norm-eps)))))))
+
+  ;; Zero-atomic dispatch metadata. External counts, offsets and slot map
+  ;; serve the standalone gate, and skip-tm drops the tile map there.
+  (def moe-dispatch-ops ((x MoeCall) (idx int) (b i64) (tm i64) (ext-cnt int)
+                         (ext-off int) (ext-smap int) (skip-tm i64))
+    -> (list ops/Op)
+    (let* ((e (ci x 'num-experts)) (k (ci x 'top-k)) (m (fx* b k))
+           (ct (fx/ 512 k)) (cs (fx* ct k)) (ch (fx/ (fx+ m (fx- cs 1)) cs))
+           (cnt (if (= ext-cnt 0) (ap x 'off-counts) ext-cnt))
+           (off (if (= ext-off 0) (ap x 'off-offsets) ext-off))
+           (poff (ap x 'off-padded-offsets)) (toff (ap x 'off-tile-offsets))
+           (tmap (ap x 'off-tile-map))
+           (smap (if (= ext-smap 0) (ap x 'off-slot-map) ext-smap))
+           (psmap (ap x 'off-padded-slot-map)) (inv (ap x 'off-inv-padded-tok))
+           (sexp (ap x 'off-slot-exp)) (ff (ap x 'off-fault-flag)))
+      (if (fx= ch 1)
+        (one (ln "moe-core" "amoe_dispatch_c1_kernel" (list 1 1 1) 128 0 'main
+                 (list (pa idx) (pa cnt) (pa off) (pa poff) (pa toff) (pa tmap)
+                       (pa smap) (pa psmap) (pa inv) (pa sexp) (pa ff)
+                       (s32 m) (s32 e) (s32 k) (s32 tm))))
+        (let ((cblk (fx/ (fx+ ch 63) 64)))
+          (seq
+            (list (one (ln "moe-core" "amoe_dispatch_s1_hist_kernel" (list ch 1 1) 32 0 'main
+                           (list (pa idx) (pa (ap x 'off-chunk-hist))
+                                 (pa (ap x 'off-chunk-fault)) (s32 m) (s32 e)
+                                 (s32 cs) (s32 ch))))
+                  (one (ln "moe-core" "amoe_dispatch_s2a_scan_kernel" (list e cblk 1) 64 0 'main
+                           (list (pa (ap x 'off-chunk-hist)) (pa (ap x 'off-chunk-base))
+                                 (pa (ap x 'off-scan-blk-sums)) (pa cnt) (s32 e)
+                                 (s32 ch) (s32 cblk))))
+                  (when (fx> cblk 1)
+                    (one (ln "moe-core" "amoe_dispatch_s2b_merge_kernel" (list e 1 1) 64 0 'main
+                             (list (pa (ap x 'off-chunk-base))
+                                   (pa (ap x 'off-scan-blk-sums)) (pa cnt)
+                                   (s32 e) (s32 ch) (s32 cblk)))))
+                  (one (ln "moe-core" "amoe_dispatch_s2c_offsets_kernel" (list 1 1 1) 128 0 'main
+                           (list (pa cnt) (pa (ap x 'off-chunk-fault)) (pa off)
+                                 (pa poff) (pa toff) (pa ff) (s32 e) (s32 ch)
+                                 (s32 tm))))
+                  (when (fx= skip-tm 0)
+                    (one (ln "moe-core" "amoe_dispatch_s2d_tilemap_kernel" (list e 1 1) 64 0 'main
+                             (list (pa cnt) (pa poff) (pa toff) (pa tmap)
+                                   (pa inv) (s32 e)))))
+                  (one (ln "moe-core" "amoe_dispatch_s3_rank_kernel" (list ch 1 1) 32 0 'main
+                           (list (pa idx) (pa (ap x 'off-chunk-base)) (pa off)
+                                 (pa poff) (pa smap) (pa psmap) (pa inv)
+                                 (pa sexp) (s32 m) (s32 e) (s32 k) (s32 cs)
+                                 (s32 ch))))))))))
+
+  ;; Dense BF16 to FP8 quantization of activation rows.
+  (def- quant-dense ((a int) (out int) (sc int) (rows i64) (cols i64)
+                      (b128 i64) (st sym)) -> (list ops/Op)
+    (one (ln "moe-core" "amoe_quant_dense_bf16_to_fp8_kernel"
+             (list (fx/ (fx+ rows 3) 4) 1 1) 128 0 st
+             (list (pa a) (pa out) (pa sc) (s32 rows) (s32 cols) (s32 b128)))))
+
+  ;; The shared-expert branch on its own stream.
+  (def moe-shared-ops ((x MoeCall) (a int) (b i64)) -> (list ops/Op)
+    (let* ((d (ci x 'hidden-dim)) (is (ci x 'shared-inter-dim))
+           (dt (ci x 'dtype)) (fmode (ci x 'fp8-scale-mode))
+           (out (ap x 'off-shared-out)) (inter (ap x 'off-shared-inter)))
+      (if (and (fx= dt 0) (fx> b 0))
+        (list (ln "moe-sm80-bf16" "amoe_shared_bf16_gu_kernel"
+                  (list (fxshr is 6) (fxshr (fx+ b 63) 6) 1) 128 0 'shared
+                  (list (pa a) (pa (wt x 4)) (pa inter) (s32 b) (s32 d) (s32 is)))
+              (ln "moe-sm80-bf16" "amoe_shared_bf16_dn_kernel"
+                  (list (fxshr d 6) (fxshr (fx+ b 63) 6) 1) 128 0 'shared
+                  (list (pa inter) (pa (wt x 6)) (pa out) (s32 b) (s32 d) (s32 is))))
+        (let* ((w8 (fx= dt 1)) (b128 (and w8 (fx= fmode 1)))
+               (xfp (ap x 'off-shared-x-fp8))
+               (sx (if w8 (ap x 'off-shared-s-x) 0))
+               (si-bf (if b128 0 inter))
+               (si-fp (if w8 (ap x 'off-shared-inter-fp8) 0))
+               (s-si (if w8 (ap x 'off-shared-s-inter) 0))
+               (bm16 (fx<= b 16)) (gy (if bm16 1 (fx/ (fx+ b 63) 64))))
+          (seq
+            (list (when w8 (quant-dense a xfp sx b d (if b128 1 0) 'shared))
+                  (one (ln "moe-sm80-bf16"
+                           (if bm16 "amoe_shared_gate_up_tc_bm16_kernel"
+                             "amoe_shared_gate_up_tc_bm64_kernel")
+                           (list (fx/ is 128) gy 1) 128 0 'shared
+                           (list (pa (if w8 xfp a)) (pa sx) (pa (wt x 4))
+                                 (pa (wt x 5)) (pa si-bf) (pa si-fp) (pa s-si)
+                                 (s32 b) (s32 d) (s32 is) (s32 dt) (s32 fmode))))
+                  (when (and w8 (not b128)) (quant-dense si-bf si-fp s-si b is 0 'shared))
+                  (one (ln "moe-sm80-bf16"
+                           (if bm16 "amoe_shared_down_tc_bm16_kernel"
+                             "amoe_shared_down_tc_bm64_kernel")
+                           (list (fx/ d 64) gy 1) 128 0 'shared
+                           (list (pa (if w8 si-fp si-bf)) (pa s-si) (pa (wt x 6))
+                                 (pa (wt x 7)) (pa out) (s32 b) (s32 d)
+                                 (s32 is) (s32 dt) (s32 fmode))))))))))
+
+  ;; Specialized quantized gate-up kernel name.
+  (def- q-gu-name ((dec bool) (tm i64) (dt i64) (b128 bool)) -> str
+    (let ((u (if dec 16 tm)))
+      (cond
+        ((and (fx= u 16) dec (fx= dt 3)) "amoe_sm80_quant_gate_up_tm16_g1_dt3_b0_kernel")
+        ((and (fx= u 16) (not dec) (fx= dt 3)) "amoe_sm80_quant_gate_up_tm16_g0_dt3_b0_kernel")
+        ((and (fx= u 64) (fx= dt 3)) "amoe_sm80_quant_gate_up_tm64_g0_dt3_b0_kernel")
+        ((and (fx= u 16) dec (fx= dt 2)) "amoe_sm80_quant_gate_up_tm16_g1_dt2_b0_kernel")
+        ((and (fx= u 16) (not dec) (fx= dt 2)) "amoe_sm80_quant_gate_up_tm16_g0_dt2_b0_kernel")
+        ((and (fx= u 64) (fx= dt 2)) "amoe_sm80_quant_gate_up_tm64_g0_dt2_b0_kernel")
+        ((and (fx= u 16) dec (not b128)) "amoe_sm80_quant_gate_up_tm16_g1_dt1_b0_kernel")
+        ((and (fx= u 16) (not dec) (not b128)) "amoe_sm80_quant_gate_up_tm16_g0_dt1_b0_kernel")
+        ((and (fx= u 64) (not b128)) "amoe_sm80_quant_gate_up_tm64_g0_dt1_b0_kernel")
+        ((and (fx= u 16) dec b128) "amoe_sm80_quant_gate_up_tm16_g1_dt1_b1_kernel")
+        ((and (fx= u 16) (not dec) b128) "amoe_sm80_quant_gate_up_tm16_g0_dt1_b1_kernel")
+        (t "amoe_sm80_quant_gate_up_tm64_g0_dt1_b1_kernel"))))
+
+  ;; Specialized quantized down kernel name.
+  (def- q-dn-name ((dec bool) (tm i64) (dt i64)) -> str
+    (let ((u (if dec 16 tm)))
+      (cond
+        ((and (fx= u 16) dec (fx= dt 3)) "amoe_sm80_quant_down_tm16_p1_dt3_kernel")
+        ((and (fx= u 16) (not dec) (fx= dt 3)) "amoe_sm80_quant_down_tm16_p0_dt3_kernel")
+        ((and (fx= u 64) (fx= dt 3)) "amoe_sm80_quant_down_tm64_p0_dt3_kernel")
+        ((and (fx= u 16) dec (fx= dt 2)) "amoe_sm80_quant_down_tm16_p1_dt2_kernel")
+        ((and (fx= u 16) (not dec) (fx= dt 2)) "amoe_sm80_quant_down_tm16_p0_dt2_kernel")
+        ((and (fx= u 64) (fx= dt 2)) "amoe_sm80_quant_down_tm64_p0_dt2_kernel")
+        ((and (fx= u 16) dec) "amoe_sm80_quant_down_tm16_p1_dt1_kernel")
+        ((and (fx= u 16) (not dec)) "amoe_sm80_quant_down_tm16_p0_dt1_kernel")
+        (t "amoe_sm80_quant_down_tm64_p0_dt1_kernel"))))
+
+  ;; Dispatch metadata pointers most grouped kernels share.
+  (def- meta ((x MoeCall) (ks (list sym))) -> (list ops/Arg) (meta-go x ks nil))
+
+  ;; Metadata pointers, accumulated in reverse.
+  (def- meta-go ((x MoeCall) (ks (list sym)) (acc (list ops/Arg))) -> (list ops/Arg)
+    (if (null ks) (reverse acc) (meta-go x (cdr ks) (cons (pa (ap x (car ks))) acc))))
+
+  ;; Quantized gate-up launch.
+  (def- q-gu ((x MoeCall) (dec bool) (tm i64) (dt i64) (b128 bool) (grid i64)
+               (dyn i64) (src int) (sx int) (ibf int) (ifp int) (si int)
+               (sk i64) (m i64)) -> (list ops/Op)
+    (one (ln "moe-sm80-quant" (q-gu-name dec tm dt b128) (list grid 1 1) 128 dyn 'main
+             (seq-a (list (list (pa src) (pa sx) (pa (wt x 0)) (pa (wt x 1)))
+                          (meta x (list 'off-counts 'off-offsets 'off-padded-offsets
+                                        'off-tile-offsets 'off-tile-map
+                                        'off-inv-padded-tok))
+                          (list (pa ibf) (pa ifp) (pa si) (pa (ap x 'off-split-k))
+                                (s32 (ci x 'num-experts)) (s32 (ci x 'hidden-dim))
+                                (s32 (ci x 'moe-inter-dim)) (s32 (if dec sk 1))
+                                (s32 m) (s32 (ci x 'fp8-scale-mode))))))))
+
+  ;; Flattens argument lists.
+  (def- seq-a ((xs (list (list ops/Arg)))) -> (list ops/Arg) (seq-a-go xs nil))
+
+  ;; Argument lists onto a reversed accumulator.
+  (def- seq-a-go ((xs (list (list ops/Arg))) (acc (list ops/Arg))) -> (list ops/Arg)
+    (if (null xs) (reverse acc) (seq-a-go (cdr xs) (push-args (car xs) acc))))
+
+  ;; Pushes arguments onto a reversed accumulator.
+  (def- push-args ((xs (list ops/Arg)) (acc (list ops/Arg))) -> (list ops/Arg)
+    (if (null xs) acc (push-args (cdr xs) (cons (car xs) acc))))
+
+  ;; Quantized down launch.
+  (def- q-dn ((x MoeCall) (dec bool) (tm i64) (dt i64) (grid i64) (inter int)
+               (si int) (sk i64) (m i64)) -> (list ops/Op)
+    (one (ln "moe-sm80-quant" (q-dn-name dec tm dt) (list grid 1 1) 128 0 'main
+             (seq-a (list (list (pa inter) (pa si) (pa (wt x 2)) (pa (wt x 3)))
+                          (meta x (list 'off-counts 'off-offsets 'off-padded-offsets
+                                        'off-tile-offsets 'off-tile-map 'off-y-perm
+                                        'off-split-k))
+                          (list (s32 (ci x 'num-experts)) (s32 (ci x 'hidden-dim))
+                                (s32 (ci x 'moe-inter-dim)) (s32 (if dec sk 1))
+                                (s32 m) (s32 (ci x 'fp8-scale-mode))))))))
+
+  ;; Hopper gate-up launch, persistent unless BF16 work fills the device.
+  (def- sm90-gu ((x MoeCall) (fp8 bool) (b128 bool) (sx int) (ibf int)
+                  (ifp int) (si int) (m i64)) -> (list ops/Op)
+    (let* ((e (ci x 'num-experts)) (d (ci x 'hidden-dim)) (iw (ci x 'moe-inter-dim))
+           (tasks (fx* (fx/ (fx+ m (fx* e 63)) 64) (fxshr iw 7)))
+           (g (if (and (not fp8) (fx> tasks 512)) tasks (moecall-sms x)))
+           (fn (cond ((not fp8) "amoe_sm90_bf16_gate_up_prefill64_kernel")
+                     (b128 "amoe_sm90_fp8_gate_up_prefill64_b128_kernel")
+                     (t "amoe_sm90_fp8_gate_up_prefill64_pc_kernel"))))
+      (one (ln "moe-sm90" fn (list g 1 1) 384 164864 'main
+               (seq-a (list (list (ops/arg-tmap 'tmap-x64) (ops/arg-tmap 'tmap-wgu))
+                            (if fp8 (list (pa sx) (pa (wt x 1))) nil)
+                            (meta x (list 'off-counts 'off-padded-offsets
+                                          'off-tile-offsets 'off-tile-map))
+                            (list (pa ibf))
+                            (if fp8 (list (pa ifp) (pa si)) nil)
+                            (list (s32 e) (s32 d) (s32 iw))))))))
+
+  ;; Hopper down launch. Two warpgroups when the hidden size allows them.
+  (def- sm90-dn ((x MoeCall) (fp8 bool) (b128 bool) (si int) (m i64))
+    -> (list ops/Op)
+    (let* ((e (ci x 'num-experts)) (d (ci x 'hidden-dim)) (iw (ci x 'moe-inter-dim))
+           (two (fx= (fxand d 255) 0))
+           (tasks (fx* (fx/ (fx+ m (fx* e 63)) 64) (if two (fxshr d 8) (fxshr d 7))))
+           (g (if (and (not fp8) (fx> tasks 512)) tasks (moecall-sms x)))
+           (fn (cond ((and (not fp8) two) "amoe_sm90_bf16_down_prefill64_2wg_kernel")
+                     ((not fp8) "amoe_sm90_bf16_down_prefill64_1wg_kernel")
+                     ((and two b128) "amoe_sm90_fp8_down_prefill64_2wg_b128_kernel")
+                     (two "amoe_sm90_fp8_down_prefill64_2wg_pc_kernel")
+                     (b128 "amoe_sm90_fp8_down_prefill64_1wg_b128_kernel")
+                     (t "amoe_sm90_fp8_down_prefill64_1wg_pc_kernel"))))
+      (one (ln "moe-sm90" fn (list g 1 1) (if two 384 256)
+               (if two 164864 99328) 'main
+               (seq-a (list (list (ops/arg-tmap 'tmap-inter64) (ops/arg-tmap 'tmap-wd))
+                            (if fp8 (list (pa si) (pa (wt x 3))) nil)
+                            (meta x (list 'off-counts 'off-offsets 'off-padded-offsets
+                                          'off-tile-offsets 'off-tile-map 'off-y-perm))
+                            (list (s32 e) (s32 d) (s32 iw))))))))
+
+  ;; True when the Hopper path can run for this call.
+  (def- sm90-ok ((x MoeCall)) -> bool (and (moecall-sm90 x) (moecall-tma x)))
+
+  ;; Routed gate-up stage across decode, prefill and Hopper.
+  (def- gu-stage ((x MoeCall) (src int) (sx int) (ibf int) (ifp int) (si int)
+                   (b i64) (tm i64) (m i64) (sk i64) (b1 bool) (gctas i64))
+    -> (list ops/Op)
+    (let* ((e (ci x 'num-experts)) (k (ci x 'top-k)) (d (ci x 'hidden-dim))
+           (iw (ci x 'moe-inter-dim)) (dt (ci x 'dtype)) (fmode (ci x 'fp8-scale-mode))
+           (dec (fx<= b 32)) (w8 (fx= dt 1)) (b128 (and w8 (fx= fmode 1))))
+      (cond
+        (b1
+         (one (ln "moe-sm80-bf16" "amoe_sm80_gemv_b1_gate_up_kernel"
+                  (list (fxshr iw 2) k sk) 128 (fx* d 2) 'main
+                  (seq-a (list (list (pa src) (pa sx) (pa (wt x 0)) (pa (wt x 1)))
+                               (meta x (list 'off-counts 'off-offsets 'off-padded-offsets
+                                             'off-tile-offsets 'off-tile-map))
+                               (list (pa ibf) (pa ifp) (pa si) (pa (ap x 'off-split-k))
+                                     (s32 e) (s32 d) (s32 iw) (s32 sk) (s32 m)
+                                     (s32 dt) (s32 fmode)))))))
+        ((fx= dt 0)
+         (cond
+           ((or dec (fx= tm 16))
+            (let* ((mt0 (fx/ (fx+ m (fx* e 15)) 16)) (mt (if (fx< m mt0) m mt0)))
+              (one (ln "moe-sm80-bf16" "amoe_sm80_bf16_gate_up_tm16_g1_kernel"
+                       (list (fx* (fx* mt (fxshr iw 6)) (if dec sk 1)) 1 1) 128 55296 'main
+                       (seq-a (list (list (pa src) (pa (wt x 0)))
+                                    (meta x (list 'off-counts 'off-offsets 'off-padded-offsets
+                                                  'off-tile-offsets 'off-tile-map
+                                                  'off-inv-padded-tok))
+                                    (list (pa ibf) (pa (ap x 'off-split-k))
+                                          (s32 e) (s32 d) (s32 iw)
+                                          (s32 (if dec sk 1)) (s32 m))))))))
+           ((sm90-ok x) (sm90-gu x nil nil 0 ibf 0 0 m))
+           (t (one (ln "moe-sm80-bf16" "amoe_sm80_bf16_gate_up_prefill64_kernel"
+                       (list (fx* (fx/ (fx+ m (fx* e 63)) 64) (fxshr iw 6)) 1 1)
+                       256 73728 'main
+                       (seq-a (list (list (pa src) (pa (wt x 0)))
+                                    (meta x (list 'off-counts 'off-padded-offsets
+                                                  'off-tile-offsets 'off-tile-map))
+                                    (list (pa ibf) (s32 e) (s32 d) (s32 iw)))))))))
+        ((and w8 (not dec) (fx= tm 64) (sm90-ok x))
+         (sm90-gu x t b128 sx ibf ifp si m))
+        (t (q-gu x dec tm dt b128 gctas (if b128 (fx* (fx* tm 128) 4) 0)
+                 src sx ibf ifp si sk m)))))
+
+  ;; Routed down stage, mirroring the gate-up choices.
+  (def- dn-stage ((x MoeCall) (inter int) (si int) (b i64) (tm i64) (m i64)
+                   (sk i64) (b1 bool) (gctas i64)) -> (list ops/Op)
+    (let* ((e (ci x 'num-experts)) (k (ci x 'top-k)) (d (ci x 'hidden-dim))
+           (iw (ci x 'moe-inter-dim)) (dt (ci x 'dtype)) (fmode (ci x 'fp8-scale-mode))
+           (dec (fx<= b 32)) (w8 (fx= dt 1)) (b128 (and w8 (fx= fmode 1))))
+      (cond
+        (b1
+         (one (ln "moe-sm80-bf16" "amoe_sm80_gemv_b1_down_kernel"
+                  (list (fxshr d 2) k sk) 128 (fx* iw 2) 'main
+                  (seq-a (list (list (pa inter) (pa si) (pa (wt x 2)) (pa (wt x 3)))
+                               (meta x (list 'off-counts 'off-offsets 'off-padded-offsets
+                                             'off-tile-offsets 'off-tile-map
+                                             'off-y-perm 'off-split-k))
+                               (list (s32 e) (s32 d) (s32 iw) (s32 sk) (s32 m)
+                                     (s32 dt) (s32 fmode)))))))
+        ((fx= dt 0)
+         (cond
+           ((or dec (fx= tm 16))
+            (let* ((mt0 (fx/ (fx+ m (fx* e 15)) 16)) (mt (if (fx< m mt0) m mt0)))
+              (one (ln "moe-sm80-bf16" "amoe_sm80_bf16_down_tm16_p1_kernel"
+                       (list (fx* (fx* mt (fxshr d 6)) (if dec sk 1)) 1 1) 128 30720 'main
+                       (seq-a (list (list (pa inter) (pa (wt x 2)))
+                                    (meta x (list 'off-counts 'off-offsets 'off-padded-offsets
+                                                  'off-tile-offsets 'off-tile-map
+                                                  'off-y-perm 'off-split-k))
+                                    (list (s32 e) (s32 d) (s32 iw)
+                                          (s32 (if dec sk 1)) (s32 m))))))))
+           ((sm90-ok x) (sm90-dn x nil nil 0 m))
+           (t (one (ln "moe-sm80-bf16" "amoe_sm80_bf16_down_prefill64_kernel"
+                       (list (fx* (fx/ (fx+ m (fx* e 63)) 64) (fxshr d 7)) 1 1)
+                       256 73728 'main
+                       (seq-a (list (list (pa inter) (pa (wt x 2)))
+                                    (meta x (list 'off-counts 'off-offsets 'off-padded-offsets
+                                                  'off-tile-offsets 'off-tile-map
+                                                  'off-y-perm))
+                                    (list (s32 e) (s32 d) (s32 iw)))))))))
+        ((and w8 (not dec) (fx= tm 64) (sm90-ok x)) (sm90-dn x t b128 si m))
+        (t (q-dn x dec tm dt gctas inter si sk m)))))
+
+  ;; Boosted split-K for one token, shared by the GEMV and its reduction.
+  (def- boost-b1 ((sk i64) (blks i64) (k i64) (kdim i64) (sms i64)) -> i64
+    (if (and (fx< (fx* blks k) (fx* sms 2)) (fx>= (fxshr kdim 7) 2) (fx< sk 4))
+      (if (fx< (fxshr kdim 7) 4) (fxshr kdim 7) 4)
+      sk))
+
+  ;; Dispatch flags the routed stages will set, decided before submission
+  ;; so a failed launch never leaves stale flags behind.
+  (def- routed-flags ((x MoeCall) (b i64) (tm i64) (b1-gu bool) (b1 bool)) -> i64
+    (let* ((dt (ci x 'dtype)) (dec (fx<= b 32))
+           (gu (and (not b1-gu) (sm90-ok x)
+                    (or (and (fx= dt 0) (not dec) (not (fx= tm 16)))
+                        (and (fx= dt 1) (not dec) (fx= tm 64)))))
+           (dn (and (not b1) (sm90-ok x)
+                    (or (and (fx= dt 0) (not dec) (not (fx= tm 16)))
+                        (and (fx= dt 1) (not dec) (fx= tm 64))))))
+      (fx+ (if gu 1 0)
+           (fx+ (if dn 2 0)
+                (if (and dn (fx= (fxand (ci x 'hidden-dim) 255) 0)) 4 0)))))
+
+  ;; The routed pipeline: preparation, gate-up, split-K reduction, FP8
+  ;; quantization, down and its reduction. Returns flags and operations.
+  (def moe-routed-ops ((x MoeCall) (a int) (b i64) (tm i64) (routed i64))
+    -> (pair i64 (list ops/Op))
+    (let* ((e (ci x 'num-experts)) (k (ci x 'top-k)) (d (ci x 'hidden-dim))
+           (iw (ci x 'moe-inter-dim)) (is (ci x 'shared-inter-dim))
+           (dt (ci x 'dtype)) (fmode (ci x 'fp8-scale-mode)) (m (fx* b k))
+           (dec (fx<= b 32)) (w8 (fx= dt 1)) (b128 (and w8 (fx= fmode 1)))
+           (sms (moecall-sms x)) (g0 (fx* sms 3))
+           (gctas (if (and (fx> is 0) (not dec) (fx> g0 32)) (fx- g0 16) g0))
+           (ibf (if b128 0 (ap x 'off-inter)))
+           (ifp (if w8 (ap x 'off-inter-fp8) 0))
+           (si (if w8 (ap x 'off-s-inter) 0))
+           (direct (and (fx= dt 0) (fx= tm 16)))
+           (src (if (or dec direct) (if w8 (ap x 'off-x-fp8-tok) a) (ap x 'off-x-perm)))
+           (sx (cond ((not w8) 0) ((or dec direct) (ap x 'off-s-x-tok)) (t (ap x 'off-s-x))))
+           (bn-gu (if (fx= dt 0) 64 128))
+           (bn-dn (if (and (fx= dt 0) (not (or dec (fx= tm 16)))) 128 64))
+           (sk-gu0 (pl/moe-select-split-k b k e iw bn-gu d sms))
+           (sk-dn0 (pl/moe-select-split-k b k e d bn-dn iw sms))
+           (b1 (and (fx= b 1) (fx= routed 0) (fx<= d 16384) (fx<= iw 16384)))
+           (b1-gu (and b1 (not (and b128 (fx= sk-gu0 1)))))
+           (sk-gu (if b1-gu (boost-b1 sk-gu0 (fxshr iw 2) k d sms) sk-gu0))
+           (sk-dn (if b1 (boost-b1 sk-dn0 (fxshr d 2) k iw sms) sk-dn0)))
+      (cons (routed-flags x b tm b1-gu b1)
+            (seq
+              (list
+                (if (or dec direct)
+                  (when w8 (quant-dense a src sx b d (if b128 1 0) 'main))
+                  (one (ln "moe-core" "amoe_permute_prefill_kernel"
+                           (list (fx* sms 8) 1 1) 256 0 'main
+                           (list (pa a) (pa (ap x 'off-inv-padded-tok))
+                                 (pa (ap x 'off-padded-offsets)) (pa src) (pa sx)
+                                 (s32 e) (s32 d) (s32 (if w8 1 0))
+                                 (s32 (if b128 1 0))))))
+                (gu-stage x src sx ibf ifp si b tm m sk-gu b1-gu gctas)
+                (when (fx> sk-gu 1)
+                  (let* ((rb1 (fx* m tm)) (rb2 (fx+ m (fx* e (fx- tm 1)))))
+                    (one (ln "moe-core" "amoe_splitk_reduce_swiglu_kernel"
+                             (list (fx/ iw 128) (if (fx< rb1 rb2) rb1 rb2) 1) 128 0 'main
+                             (seq-a (list (list (pa (ap x 'off-split-k)) (pa sx)
+                                                (pa (wt x 1)))
+                                          (meta x (list 'off-counts 'off-offsets
+                                                        'off-padded-offsets
+                                                        'off-tile-offsets 'off-tile-map
+                                                        'off-inv-padded-tok))
+                                          (list (pa ibf) (pa ifp) (pa si)
+                                                (s32 e) (s32 iw) (s32 tm)
+                                                (s32 sk-gu) (s32 m) (s32 dt)
+                                                (s32 fmode))))))))
+                (when (and w8 (not b128))
+                  (one (ln "moe-core" "amoe_quant_fp8_per_token_kernel"
+                           (list (fx* sms 2) 1 1) 128 0 'main
+                           (list (pa ibf) (pa (ap x 'off-counts))
+                                 (pa (ap x 'off-padded-offsets)) (pa (ap x 'off-tile-map))
+                                 (pa (ap x 'off-tile-offsets)) (pa ifp) (pa si)
+                                 (s32 e) (s32 iw) (s32 tm)))))
+                (dn-stage x (if w8 ifp ibf) si b tm m sk-dn b1 gctas)
+                (when (fx> sk-dn 1)
+                  (one (ln "moe-core" "amoe_splitk_reduce_down_kernel"
+                           (list (fx/ d 128) m 1) 128 0 'main
+                           (list (pa (ap x 'off-split-k)) (pa si) (pa (wt x 3))
+                                 (pa (ap x 'off-offsets)) (pa (ap x 'off-padded-offsets))
+                                 (pa (ap x 'off-slot-exp)) (pa (ap x 'off-y-perm))
+                                 (s32 e) (s32 d) (s32 sk-dn) (s32 m) (s32 dt)
+                                 (s32 fmode))))))))))
+
+  ;; Combines routed and shared outputs into the caller's buffer.
+  (def moe-combine-ops ((x MoeCall) (tw int) (sh-out int) (y int) (b i64))
+    -> (list ops/Op)
+    (one (ln "moe-core" "amoe_combine_bf16_kernel" (list b 1 1) 256 0 'main
+             (list (pa (ap x 'off-y-perm)) (pa (ap x 'off-slot-map)) (pa tw)
+                   (pa sh-out) (pa y) (s32 b) (s32 (ci x 'top-k))
+                   (s32 (ci x 'hidden-dim))))))
+
+  ;; Standalone gate dispatch: router, dispatch, unpadded permute and the
+  ;; optional auxiliary loss. Outputs keep public order.
+  (def moe-gate-ops ((x MoeCall) (a int) (logits int) (lbf16 i64) (b i64)
+                     (alpha f64) (outs (list int))) -> (list ops/Op)
+    (let* ((e (ci x 'num-experts)) (k (ci x 'top-k)) (d (ci x 'hidden-dim))
+           (tm (pl/moe-select-tm b k e)) (nblks (fx/ (fx+ b 31) 32)))
+      (seq
+        (list (moe-router-ops x logits (at outs 0) (at outs 1) b lbf16)
+              (moe-dispatch-ops x (at outs 0) b tm (at outs 2) (at outs 3)
+                                (at outs 4) 1)
+              (one (ln "moe-core" "amoe_permute_m40_kernel" (list b 1 1) 128 0 'main
+                       (list (pa a) (pa (at outs 1)) (pa (at outs 4))
+                             (pa (at outs 6)) (pa (at outs 5)) (s32 b)
+                             (s32 k) (s32 d))))
+              (when (not (= (at outs 7) 0))
+                (seq
+                  (list (one (ln "moe-core" "amoe_aux_loss_part_kernel"
+                                 (list nblks 1 1) 256
+                                 (fx* (fx* 8 (fxand (fx+ e 1) -2)) 16) 'main
+                                 (list (pa logits) (pa (wt x 8))
+                                       (pa (ap x 'off-aux-part-p)) (s32 b)
+                                       (s32 e) (s32 lbf16) (s32 (ci x 'router-mode))
+                                       (fa (cf x 'norm-eps)))))
+                        (one (ln "moe-core" "amoe_aux_loss_finalize_kernel"
+                                 (list 1 1 1) 512 0 'main
+                                 (list (pa (ap x 'off-aux-part-p)) (pa (at outs 2))
+                                       (pa (at outs 7)) (s32 b) (s32 e) (s32 k)
+                                       (s32 nblks)
+                                       (fa (f32-bits->f64 (f64->f32-bits alpha)))))))))))))
+
+  ;; The offline W4T repack, with every caller pointer present.
+  (def moe-pack-ops ((ri int) (rs int) (ow int) (os int) (e i64) (n i64)
+                     (k i64)) -> (list ops/Op)
+    (one (ln "moe-core" "amoe_pack_w4_kernel"
+             (list (fx/ (fx+ (fx* (fx* e n) (fxshr k 7)) 255) 256) 1 1)
+             256 0 'main
+             (list (pa ri) (pa rs) (pa ow) (pa os) (s32 e) (s32 n) (s32 k)))))
+)

@@ -1,0 +1,824 @@
+;;; engine_train_moe_eng_moe.aln -- Pure Alien mixture-of-experts engine policy.
+;;;
+;;; Engine admission, caller-span validation, weight binding, the phased
+;;; forward with its fork and join on the caller stream, the fault query,
+;;; standalone gate dispatch, and repeatable destroy. Shared helpers and
+;;; the engine records live in engine_train_moe.aln.
+
+(module engine_train_moe_eng_moe
+  (import engine_train_moe_plan :as pl)
+  (import engine_train_moe_ops :as ops)
+  (import engine_train_moe_moe :as mm)
+  (import engine_train_moe :as e)
+  (export AddrSpan make-addrspan addrspan-ptr addrspan-bytes
+          CallCtx make-callctx callctx-device callctx-ctx callctx-stream
+          callctx-stream-ctx callctx-capturing
+          MoeEngine make-moeengine moeengine-id moeengine-cfg moeengine-plan moeengine-arena
+          moeengine-arena-bytes moeengine-owns-arena moeengine-weights
+          moeengine-bound moeengine-poisoned moeengine-flags moeengine-sm90
+          moeengine-tma-ready moeengine-qf-pending moeengine-destroyed
+          moeengine-closing moeengine-caller-streams
+          GateArgs make-gateargs gateargs-x gateargs-logits gateargs-logits-bf16
+          gateargs-tokens gateargs-alpha gateargs-outs
+          moe-create moe-set-weights moe-last-dispatch-flags moe-forward
+          moe-forward-routed moe-query-fault moe-gate-dispatch
+          moe-gate-dispatch-args moe-pack-w4 moe-destroy moe-span-ok
+          moe-weight-bytes moe-scale-bytes)
+
+  ;; A caller-owned device span. Addresses and sizes stay exact integers,
+  ;; because a span above 2^60 is an ordinary device address.
+  (struct AddrSpan (ptr int) (bytes int))
+
+  ;; The caller's device, context and stream for one MoE call.
+  (struct CallCtx
+    (device i64) (ctx int) (stream int) (stream-ctx int) (capturing bool))
+
+  ;; A MoE engine. The arena address is the one the driver returned for an
+  ;; owned workspace, never a placeholder overlap checks would trust.
+  ;; The caller-stream set holds every stream that may still carry
+  ;; engine work, from the first submission that may have put work
+  ;; on it until a drain proves it finished. The set tells a caller
+  ;; which of their streams may need quiescing before destroy, while
+  ;; destroy itself synchronizes neither those streams nor the
+  ;; context, matching the C ABI: the caller manages those handles
+  ;; and may have retired one already. A hash set keeps recording
+  ;; and forgetting linear however many streams a caller uses.
+  (struct MoeEngine
+    (id str) (cfg pl/MoeConfig) (plan pl/MoePlan) (arch i64) (sms i64)
+    (ctx int) (arena int) (arena-bytes int) (owns-arena bool)
+    (weights (list AddrSpan)) (bound bool) (poisoned bool) (flags i64)
+    (sm90 bool) (tma-ready bool) (qf-pending bool) (destroyed bool)
+    (closing bool) (caller-stream-set (map int bool)))
+
+  ;; Arguments of the standalone gate dispatch, in one native record.
+  (struct GateArgs
+    (x AddrSpan) (logits AddrSpan) (logits-bf16 i64) (tokens i64)
+    (alpha f64) (outs (list AddrSpan)))
+
+  ;; Span validation with exact arithmetic. Negative addresses and sizes,
+  ;; handle zero, short spans and ranges past the address space are
+  ;; invalid, and alignment keeps its own code.
+  (def moe-span-ok ((s AddrSpan) (req int) (al i64)) -> i64
+    (cond
+      ((or (fx<= al 0) (< req 0) (< (addrspan-ptr s) 0) (< (addrspan-bytes s) 0)) 1)
+      ((and (= req 0) (= (addrspan-bytes s) 0) (= (addrspan-ptr s) 0)) 0)
+      ((or (= (addrspan-ptr s) 0) (< (addrspan-bytes s) req)) 1)
+      ((not (= (mod (addrspan-ptr s) al) 0)) 5)
+      ((> (+ (addrspan-ptr s) (addrspan-bytes s)) 18446744073709551615) 1)
+      (t 0)))
+
+  ;; True when two spans overlap.
+  (def- overlap ((a AddrSpan) (b AddrSpan)) -> bool
+    (pl/moe-spans-overlap (addrspan-ptr a) (addrspan-bytes a)
+                          (addrspan-ptr b) (addrspan-bytes b)))
+
+  ;; True for the empty span.
+  (def- null-span ((s AddrSpan)) -> bool
+    (and (= (addrspan-ptr s) 0) (= (addrspan-bytes s) 0)))
+
+  ;; Required weight bytes, computed exactly before any narrowing.
+  (def moe-weight-bytes ((e i64) (n i64) (k i64) (dt i64)) -> int
+    (cond
+      ((or (fx< e 0) (fx< n 0) (fx< k 0)) -1)
+      ((fx= dt 0) (* (* (* e n) k) 2))
+      ((fx= dt 3) (* (* e n) (fx/ k 2)))
+      (t (* (* e n) k))))
+
+  ;; Required scale bytes for the dtype and scale mode.
+  (def moe-scale-bytes ((e i64) (n i64) (k i64) (dt i64) (sm i64)) -> int
+    (cond
+      ((or (fx< e 0) (fx< n 0) (fx< k 0)) -1)
+      ((fx= dt 0) 0)
+      ((fx= dt 3) (* (* (* e n) (fx/ k 128)) 4))
+      ((fx= sm 1) (* (* (* e (fx/ n 128)) (fx/ k 128)) 4))
+      (t (* (* e n) 4))))
+
+  ;; One span requirement.
+  (struct Req (s AddrSpan) (bytes int) (al i64))
+
+  ;; Checks span requirements in order, keeping the first failure code.
+  (def- spans-ok ((rows (list Req))) -> i64
+    (if (null rows)
+      0
+      (let ((rc (moe-span-ok (req-s (car rows)) (req-bytes (car rows))
+                             (req-al (car rows)))))
+        (if (fx= rc 0) (spans-ok (cdr rows)) rc))))
+
+  ;; Device and stream checks shared by MoE entry points. A poisoned engine
+  ;; refuses here, before any operation could reach the driver.
+  (def- moe-check-ctx ((e MoeEngine) (cc CallCtx)) -> i64
+    (cond
+      ((moeengine-destroyed e) 1)
+      ((moeengine-closing e) 1)
+      ((moeengine-poisoned e) 8)
+      ((or (= (callctx-ctx cc) 0) (< (callctx-ctx cc) 0)
+           (< (callctx-stream cc) 0)) 7)
+      ((or (not (fx= (callctx-device cc) (pl/moe-int (moeengine-cfg e) 'device-id)))
+           (not (= (callctx-ctx cc) (moeengine-ctx e)))) 7)
+      ((and (> (callctx-stream cc) 2)
+            (not (= (callctx-stream-ctx cc) (moeengine-ctx e)))) 7)
+      (t 0)))
+
+  ;; Caller streams that may still carry engine work, in the map's
+  ;; canonical key order. Reading the set costs the size of the
+  ;; answer, and no engine path pays that on the way to teardown.
+  (def moeengine-caller-streams ((e MoeEngine)) -> (list int)
+    (map-keys (moeengine-caller-stream-set e)))
+
+  ;; Records one caller stream on an engine. The hash set makes a
+  ;; repeat stream and a brand-new one cost the same, so tracking
+  ;; doesn't slow down as a caller works through more streams.
+  (def- moe-seen ((e MoeEngine) (v int)) -> MoeEngine
+    (moeengine-with-caller-stream-set
+      e (map-put (moeengine-caller-stream-set e) v t)))
+
+  ;; Forgets one caller stream after a drain proved it finished.
+  ;; Everything the engine put on that stream ran before the drain,
+  ;; so the handle goes back to being the caller's alone: they may
+  ;; destroy it, and no later engine call may assume it still exists.
+  (def- moe-drained ((e MoeEngine) (v int)) -> MoeEngine
+    (moeengine-with-caller-stream-set
+      e (map-del (moeengine-caller-stream-set e) v)))
+
+  ;; True when a caller-stream submission may have left work running.
+  ;; Accepted operations certainly may, and so may an ambiguous failure,
+  ;; because the driver could not rule out enqueueing the failing one.
+  ;; A failure that rejected the first operation before enqueueing it
+  ;; is the remaining case, and that stream needs no drain.
+  (def- caller-may-run ((n i64) (rc i64)) -> bool
+    (or (fx> n 0) (fx= rc (ops/driver-status-unknown))))
+
+  ;; The launch context for an engine in its current bound state.
+  (def- moe-call ((e MoeEngine)) -> mm/MoeCall
+    (mm/make-moecall (moeengine-id e) (moeengine-cfg e) (moeengine-plan e)
+                     (moeengine-arena e) (span-ptrs (moeengine-weights e))
+                     (moeengine-sms e) (moeengine-sm90 e)
+                     (moeengine-tma-ready e)))
+
+  ;; Pointers of a span list, padded to nine for an unbound engine.
+  (def- span-ptrs ((xs (list AddrSpan))) -> (list int)
+    (if (null xs)
+      (list 0 0 0 0 0 0 0 0 0)
+      (ptrs-go xs)))
+
+  ;; Pointers in order.
+  (def- ptrs-go ((xs (list AddrSpan))) -> (list int) (ptrs-acc xs nil))
+
+  ;; Span pointers, accumulated in reverse.
+  (def- ptrs-acc ((xs (list AddrSpan)) (acc (list int))) -> (list int)
+    (if (null xs) (reverse acc) (ptrs-acc (cdr xs) (cons (addrspan-ptr (car xs)) acc))))
+
+  ;; MoE teardown. Caller-owned workspaces and weights stay untouched.
+  (def- moe-teardown ((id str) (owns bool)) -> (list ops/Op)
+    (e/cat-ops (list (list (ops/op-simple 'event-del (e/nm id "join") (map))
+                         (ops/op-simple 'event-del (e/nm id "fork") (map))
+                         (ops/op-simple 'stream-del (e/nm id "shared") (map))
+                         (ops/op-simple 'host-free (e/nm id "fault-host") (map)))
+                   (e/when owns (list (ops/op-simple 'free (e/nm id "arena") (map))))
+                   (list (ops/op-simple 'ctx-release (e/nm id "ctx") (map))))))
+
+  ;; Creates a MoE engine over an owned or caller-owned workspace. The
+  ;; arena address comes from the driver, Hopper only arms for large BF16
+  ;; or FP8 batches with legal tensor maps, and a failed drain quarantines.
+  (def (moe-create a !e :where (ops/GpuDriver a !e))
+    ((d a) (id str) (c pl/MoeConfig) (ext AddrSpan) (dev ops/Device))
+    -> (pair i64 (pair MoeEngine a)) !e
+    (let* ((p (pl/moe-plan-workspace c)) (tot (pl/moe-plan-field p 'total-bytes))
+           (dummy (make-moeengine id c p (ops/device-arch dev) (ops/device-sms dev)
+                                  (ops/device-ctx dev) 0 0 nil nil nil nil 0 nil
+                                  nil nil t nil (map))))
+      (cond
+        ((not (fx= (pl/moeplan-status p) 0)) (cons (pl/moeplan-status p) (cons dummy d)))
+        ((or (fx= (len id) 0) (= (ops/device-ctx dev) 0) (< (ops/device-ctx dev) 0)
+             (fx<= (ops/device-sms dev) 0)) (cons 1 (cons dummy d)))
+        ((fx< (ops/device-arch dev) 80) (cons 4 (cons dummy d)))
+        ((and (not (= (addrspan-ptr ext) 0))
+              (not (fx= (moe-span-ok ext tot 256) 0)))
+         (cons (moe-span-ok ext tot 256) (cons dummy d)))
+        ((and (= (addrspan-ptr ext) 0) (not (= (addrspan-bytes ext) 0)))
+         (cons 1 (cons dummy d)))
+        (t (moe-create-live d id c p ext dev dummy)))))
+
+  ;; The phased MoE creation, so the arena address is real before use.
+  (def- (moe-create-live a !e :where (ops/GpuDriver a !e)) ((d a) (id str) (c pl/MoeConfig) (p pl/MoePlan) (ext AddrSpan)
+                                                            (dev ops/Device) (dummy MoeEngine)) -> (pair i64 (pair MoeEngine a)) !e
+    (let* ((tot (pl/moe-plan-field p 'total-bytes))
+           (owns (= (addrspan-ptr ext) 0))
+           (eligible (and (fx= (ops/device-arch dev) 90)
+                          (fx= (pl/moe-int c 'dispatch-only) 0)
+                          (fx> (pl/moe-int c 'max-tokens) 32)
+                          (or (fx= (pl/moe-int c 'dtype) 0)
+                              (fx= (pl/moe-int c 'dtype) 1))))
+           (first (e/cat-ops
+                    (list (list (ops/op-simple 'ctx (e/nm id "ctx")
+                                               (map-put (map) 'device
+                                                        (pl/moe-int c 'device-id))))
+                          (e/when (and owns (fx> tot 0))
+                            (list (ops/op-alloc (e/nm id "arena") tot nil)))
+                          (list (ops/op-simple 'stream (e/nm id "shared") (map))
+                                (ops/op-simple 'event (e/nm id "fork") (map))
+                                (ops/op-simple 'event (e/nm id "join") (map))
+                                (ops/op-alloc (e/nm id "fault-host") 16 t)))))
+           (r1 (e/submit d id first)))
+      (cond
+        ((not (fx= (car r1) 0))
+         (moe-create-failed (e/sub-d r1) id owns dummy first r1))
+        ((and owns (fx> tot 0) (= (ops/driver-ptr (e/sub-d r1) (e/nm id "arena")) 0))
+         (moe-create-failed (e/sub-d r1) id owns dummy first
+                            (cons -1 (cons (e/sub-d r1) (cons "alloc" (len first))))))
+        (t
+         (let* ((arena (if owns
+                         (if (fx> tot 0) (ops/driver-ptr (e/sub-d r1) (e/nm id "arena")) 0)
+                         (addrspan-ptr ext)))
+                (base (make-moeengine
+                        id c p (ops/device-arch dev) (ops/device-sms dev)
+                        (ops/device-ctx dev) arena
+                        (if owns tot (addrspan-bytes ext)) owns nil nil nil 0
+                        nil nil nil nil nil (map)))
+                (call (moe-call base))
+                (sm90 (and eligible (mm/moe-tma-act-ok call)))
+                (clear (lambda ((n str) (k sym) (sz i64)) -> (list ops/Op)
+                         (e/when (fx> sz 0)
+                           (list (ops/op-memset n
+                                                (ops/arg-ptr (+ arena (pl/moe-plan-field p k)))
+                                                sz 0 'shared)))))
+                (rest-base (e/cat-ops
+                        (list (clear "fault" 'off-fault-flag 4)
+                              (clear "x-perm" 'off-x-perm (pl/moe-plan-field p 'sz-x-perm))
+                              (clear "inter" 'off-inter (pl/moe-plan-field p 'sz-inter))
+                              (list (e/sync-op id 'shared))
+                              (mm/moe-module-ops nil)
+                              (mm/moe-attr-ops nil))))
+                (rest-sm90 (e/when eligible
+                                (e/cat-ops (list (list (ops/module-op "moe-sm90" ""))
+                                               (mm/moe-attr-ops t)
+                                               (e/when sm90 (mm/moe-tma-act-ops call))))))
+                (r2 (e/submit (e/sub-d r1) id rest-base)))
+           (cond
+             ((not (fx= (car r2) 0))
+              (moe-create-failed (e/sub-d r2)
+                id owns dummy (append first rest-base)
+                (cons (car r2) (cons (e/sub-d r2)
+                                     (cons (e/sub-k r2) (fx+ (len first) (e/sub-n r2)))))))
+             ((not (fx= (len rest-sm90) 0))
+              (let ((r3 (e/submit (e/sub-d r2) id rest-sm90)))
+                (if (fx= (car r3) 0)
+                  (cons 0 (cons (moeengine-with-sm90 base sm90) (e/sub-d r3)))
+                  ;; Optional Hopper setup failed: fall back to SM80
+                  ;; without failing or poisoning the engine.
+                  (cons 0 (cons (moeengine-with-sm90 base nil) (e/sub-d r3))))))
+             (t (cons 0 (cons (moeengine-with-sm90 base sm90) (e/sub-d r2))))))))))
+
+  ;; Failed MoE creation, with the same rule as training. The workspace
+  ;; clears are already running on the shared stream when most operations
+  ;; can fail, so cleanup drains that stream before it frees the arena, and
+  ;; a drain that does not succeed quarantines it and poisons the record.
+  ;; Quarantined memory reports 8, because the caller must know the arena
+  ;; was retained rather than freed.
+  (def- (moe-create-failed a !e :where (ops/GpuDriver a !e))
+    ((d a) (id str) (owns bool) (dummy MoeEngine) (xs (list ops/Op))
+     (r (pair i64 (pair a (pair str i64))))) -> (pair i64 (pair MoeEngine a)) !e
+    (let ((down (e/cleanup-created d id xs r (moe-teardown id owns) (list 'shared))))
+      (cons (cond ((car down) 8)
+                  ((equal (e/sub-k r) "alloc") 2)
+                  (t 3))
+            (cons (if (car down) (moeengine-with-poisoned dummy t) dummy)
+                  (cdr down)))))
+
+  ;; True when every span in a list is empty.
+  (def- all-null ((xs (list AddrSpan))) -> bool
+    (cond ((null xs) t) ((null-span (car xs)) (all-null (cdr xs))) (t nil)))
+
+  ;; The first n spans.
+  (def- take-spans ((xs (list AddrSpan)) (n i64)) -> (list AddrSpan)
+    (take-spans-go xs n nil))
+
+  ;; Span prefix, accumulated in reverse.
+  (def- take-spans-go ((xs (list AddrSpan)) (n i64) (acc (list AddrSpan)))
+    -> (list AddrSpan)
+    (if (or (fx<= n 0) (null xs))
+      (reverse acc)
+      (take-spans-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Validates routed and shared weight tensors against the configuration.
+  (def- validate-moe-weights ((e MoeEngine) (w (list AddrSpan))) -> i64
+    (let* ((c (moeengine-cfg e)) (n (pl/moe-int c 'num-experts))
+           (d (pl/moe-int c 'hidden-dim)) (iw (pl/moe-int c 'moe-inter-dim))
+           (is (pl/moe-int c 'shared-inter-dim)) (dt (pl/moe-int c 'dtype))
+           (sm (pl/moe-int c 'fp8-scale-mode))
+           (wal (if (fx>= (moeengine-arch e) 90) 128 16))
+           (arena (make-addrspan (moeengine-arena e) (moeengine-arena-bytes e))))
+      (cond
+        ((not (fx= (len w) 9)) 1)
+        ((and (fx= (pl/moe-int c 'dispatch-only) 1)
+              (not (all-null (take-spans w 8)))) 1)
+        ((fx= (pl/moe-int c 'dispatch-only) 1) (validate-bias e w arena))
+        (t (let* ((rc (spans-ok
+                        (list (make-req (at w 0) (moe-weight-bytes n (fx* 2 iw) d dt) wal)
+                              (make-req (at w 2) (moe-weight-bytes n d iw dt) wal))))
+                  (scales (moe-scale-bytes n (fx* 2 iw) d dt sm))
+                  (rc2 (cond ((not (fx= rc 0)) rc)
+                             ((= scales 0)
+                              (if (and (null-span (at w 1)) (null-span (at w 3))) 0 1))
+                             (t (spans-ok (list (make-req (at w 1) scales 16)
+                                                (make-req (at w 3) (moe-scale-bytes n d iw dt sm) 16))))))
+                  (rc3 (cond
+                         ((not (fx= rc2 0)) rc2)
+                         ((fx> is 0)
+                          (let ((sr (spans-ok
+                                      (list (make-req (at w 4) (moe-weight-bytes 1 (fx* 2 is) d dt) wal)
+                                            (make-req (at w 6) (moe-weight-bytes 1 d is dt) wal)))))
+                            (cond ((not (fx= sr 0)) sr)
+                                  ((= (moe-scale-bytes 1 (fx* 2 is) d dt sm) 0)
+                                   (if (and (null-span (at w 5)) (null-span (at w 7))) 0 1))
+                                  (t (spans-ok
+                                       (list (make-req (at w 5) (moe-scale-bytes 1 (fx* 2 is) d dt sm) 16)
+                                             (make-req (at w 7) (moe-scale-bytes 1 d is dt sm) 16)))))))
+                         ((all-null (list (at w 4) (at w 5) (at w 6) (at w 7))) 0)
+                         (t 1))))
+             (if (fx= rc3 0) (validate-bias e w arena) rc3))))))
+
+  ;; Router bias and arena overlap, the tail of weight validation.
+  (def- validate-bias ((e MoeEngine) (w (list AddrSpan)) (arena AddrSpan)) -> i64
+    (let ((c (moeengine-cfg e)))
+      (cond
+        ((and (fx= (pl/moe-int c 'router-mode) 0) (not (null-span (at w 8)))) 1)
+        ((and (not (null-span (at w 8)))
+              (not (fx= (moe-span-ok (at w 8) (* (pl/moe-int c 'num-experts) 4) 16) 0)))
+         (moe-span-ok (at w 8) (* (pl/moe-int c 'num-experts) 4) 16))
+        ((any-overlap arena w) 1)
+        (t 0))))
+
+  ;; True when a span overlaps any span in a list.
+  (def- any-overlap ((s AddrSpan) (xs (list AddrSpan))) -> bool
+    (cond ((null xs) nil) ((overlap s (car xs)) t) (t (any-overlap s (cdr xs)))))
+
+  ;; Binds caller-owned weights. A Hopper engine rebuilds its weight tensor
+  ;; maps, and illegal descriptors simply leave that path off, as the
+  ;; device engine does. A driver failure partway through is worse than
+  ;; illegal: the first descriptor may already name the new weights while
+  ;; the second still names the old ones, so the engine comes back unbound
+  ;; and not TMA-ready. A forward refuses until a retry binds both.
+  (def (moe-set-weights a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine) (w (list AddrSpan)) (cc CallCtx))
+    -> (pair i64 (pair MoeEngine a)) !e
+    (let ((cs (moe-check-ctx e cc)) (vs (validate-moe-weights e w)))
+      (cond
+        ((not (fx= cs 0)) (cons cs (cons e d)))
+        ((not (fx= vs 0)) (cons vs (cons e d)))
+        (t (let* ((e2 (moeengine-with-tma-ready
+                        (moeengine-with-bound (moeengine-with-weights e w) t) nil))
+                  (call (moe-call e2))
+                  (want (and (moeengine-sm90 e)
+                             (fx= (pl/moe-int (moeengine-cfg e) 'dispatch-only) 0)
+                             (mm/moe-tma-weight-ok call)))
+                  (r (e/submit d (moeengine-id e)
+                             (if want (mm/moe-tma-weight-ops call) nil))))
+             (if (fx= (car r) 0)
+               (cons 0 (cons (moeengine-with-tma-ready e2 want) (e/sub-d r)))
+               (cons 3 (cons (moeengine-with-tma-ready
+                               (moeengine-with-bound e nil) nil)
+                             (e/sub-d r)))))))))
+
+  ;; Hopper kernels used by the last forward, as a bitmask. A closing or
+  ;; destroyed engine refuses, so no stale flags survive a failed destroy.
+  (def moe-last-dispatch-flags ((e MoeEngine)) -> (pair i64 i64)
+    (cond ((moeengine-destroyed e) (cons 1 0))
+          ((moeengine-closing e) (cons 1 0))
+          ((moeengine-poisoned e) (cons 8 0))
+          (t (cons 0 (moeengine-flags e)))))
+
+  ;; After a failure with the shared branch armed, a capturing stream gets
+  ;; a join and any other stream gets a drain. Either recovery can fail too,
+  ;; and then nothing has proved the shared work ordered or finished, so
+  ;; the engine poisons rather than letting a later forward race it. The
+  ;; join waits on the caller's own stream, handle and all.
+  (def- (moe-drain a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine) (armed bool) (capturing bool) (stream int))
+    -> (pair i64 (pair MoeEngine a)) !e
+    (cond
+      ((not armed) (cons 3 (cons e d)))
+      (capturing
+       (let ((r (e/submit-caller d (moeengine-id e)
+                               (list (e/ev-op (moeengine-id e) 'event-rec "join" 'shared)
+                                     (e/ev-op (moeengine-id e) 'stream-wait "join" 'main))
+                               stream)))
+         (if (fx= (car r) 0)
+           (cons 3 (cons e (e/sub-d r)))
+           (cons 8 (cons (moeengine-with-poisoned e t) (e/sub-d r))))))
+      (t (let ((r (e/submit d (moeengine-id e) (list (e/sync-op (moeengine-id e) 'shared)))))
+           (if (fx= (car r) 0)
+             (cons 3 (cons e (e/sub-d r)))
+             (cons 8 (cons (moeengine-with-poisoned e t) (e/sub-d r))))))))
+
+  ;; True when the shared branch may be armed after its opening
+  ;; submission. The fork record rides the caller stream and the
+  ;; shared stream's wait on it comes second, so two accepted
+  ;; operations certainly armed the branch, and an ambiguous answer
+  ;; to the wait itself may have. Capture makes that second case the
+  ;; dangerous one: an enqueued wait with no join behind it leaves
+  ;; the captured caller stream unordered against the shared one,
+  ;; while a wait the driver refused before enqueueing arms nothing.
+  (def- shared-armed ((shared bool) (n i64) (rc i64)) -> bool
+    (and shared
+         (or (fx>= n 2)
+             (and (fx= n 1) (fx= rc (ops/driver-status-unknown))))))
+
+  ;; Shared forward validation and execution, in the phases the drain
+  ;; policy needs: shared branch, main work, join, then combine.
+  (def- (moe-forward-impl a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine) (x AddrSpan) (srcs (list AddrSpan)) (y AddrSpan)
+     (ntok i64) (cc CallCtx) (routed bool) (lbf16 i64))
+    -> (pair i64 (pair MoeEngine a)) !e
+    (let* ((c (moeengine-cfg e)) (cs (moe-check-ctx e cc))
+           (n (pl/moe-int c 'num-experts)) (k (pl/moe-int c 'top-k))
+           (dim (pl/moe-int c 'hidden-dim))
+           (arena (make-addrspan (moeengine-arena e) (moeengine-arena-bytes e))))
+      (cond
+        ((not (fx= cs 0)) (cons cs (cons e d)))
+        ((or (not (fx= (pl/moe-int c 'dispatch-only) 0)) (not (moeengine-bound e)))
+         (cons 6 (cons e d)))
+        ((or (fx< ntok 0) (fx> ntok (pl/moe-int c 'max-tokens))) (cons 1 (cons e d)))
+        ((and (not routed) (not (fx= lbf16 0)) (not (fx= lbf16 1))) (cons 1 (cons e d)))
+        (t (let* ((req-x (* (* ntok dim) 2))
+                  (rows (append (list (make-req x req-x 16) (make-req y req-x 16))
+                                (if routed
+                                  (list (make-req (at srcs 0) (* (* ntok k) 4) 16)
+                                        (make-req (at srcs 1) (* (* ntok k) 4) 16))
+                                  (list (make-req (at srcs 0)
+                                                  (* (* ntok n)
+                                                     (if (fx= lbf16 1) 2 4)) 16)))))
+                  (rc (spans-ok rows)))
+             (cond
+               ((not (fx= rc 0)) (cons rc (cons e d)))
+               ((or (overlap arena x) (overlap arena y) (any-overlap arena srcs)
+                    (overlap y x) (any-overlap y srcs)
+                    (any-overlap y (moeengine-weights e)))
+                (cons 1 (cons e d)))
+               ((fx= ntok 0) (cons 0 (cons (moeengine-with-flags e 0) d)))
+               (t (moe-forward-run d (moeengine-with-flags e 0) x srcs y ntok
+                                   cc routed lbf16))))))))
+
+  ;; The phased forward itself. The shared branch runs on the engine's own
+  ;; stream, while the fork, the routed work, the join and the combine ride
+  ;; the caller's stream with its exact handle. The caller stream is
+  ;; remembered once work on it may be running, which covers accepted
+  ;; operations and an ambiguous failure alike. A forward whose first
+  ;; operation the driver rejected before enqueueing leaves no drain
+  ;; behind, while any later or ambiguous failure still drains.
+  (def- (moe-forward-run a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine) (x AddrSpan) (srcs (list AddrSpan)) (y AddrSpan)
+     (ntok i64) (cc CallCtx) (routed bool) (lbf16 i64))
+    -> (pair i64 (pair MoeEngine a)) !e
+    (let* ((c (moeengine-cfg e)) (id (moeengine-id e)) (call (moe-call e))
+           (stream (callctx-stream cc))
+           (e0 (moe-seen e stream))
+           (shared (fx> (pl/moe-int c 'shared-inter-dim) 0))
+           (tm (pl/moe-select-tm ntok (pl/moe-int c 'top-k)
+                                 (pl/moe-int c 'num-experts)))
+           (t-idx (if routed (addrspan-ptr (at srcs 0))
+                    (+ (moeengine-arena e) (pl/moe-plan-field (moeengine-plan e) 'off-topk-idx))))
+           (t-w (if routed (addrspan-ptr (at srcs 1))
+                  (+ (moeengine-arena e) (pl/moe-plan-field (moeengine-plan e) 'off-topk-w))))
+           (routed-ops (mm/moe-routed-ops call (addrspan-ptr x) ntok tm
+                                          (if routed 1 0)))
+           (r1 (e/submit-caller d id
+                              (e/when shared
+                                (e/cat-ops (list (list (e/ev-op id 'event-rec "fork" 'main)
+                                                     (e/ev-op id 'stream-wait "fork" 'shared))
+                                               (mm/moe-shared-ops call (addrspan-ptr x) ntok)
+                                               (list (e/ev-op id 'event-rec "join" 'shared)))))
+                              stream))
+           (e1 (if (caller-may-run (e/sub-n r1) (car r1)) e0 e)))
+      (if (not (fx= (car r1) 0))
+        (if (shared-armed shared (e/sub-n r1) (car r1))
+          (moe-drain (e/sub-d r1) e1 t (callctx-capturing cc) stream)
+          (cons 3 (cons e1 (e/sub-d r1))))
+        (let* ((r2 (e/submit-caller (e/sub-d r1) id
+                                   (e/cat-ops
+                                     (list (e/when (not routed)
+                                             (mm/moe-router-ops call (addrspan-ptr (at srcs 0))
+                                                                t-idx t-w ntok lbf16))
+                                           (mm/moe-dispatch-ops call t-idx ntok tm 0 0 0 0)
+                                           (cdr routed-ops)))
+                                   stream))
+               (e2 (if (caller-may-run (e/sub-n r2) (car r2)) e0 e1)))
+          (if (not (fx= (car r2) 0))
+            (moe-drain (e/sub-d r2) e2 shared (callctx-capturing cc) stream)
+            (let* ((r3 (e/submit-caller (e/sub-d r2) id
+                                       (e/when shared
+                                         (list (e/ev-op id 'stream-wait "join" 'main)))
+                                       stream))
+                   (e3 (if (caller-may-run (e/sub-n r3) (car r3)) e0 e2)))
+              (if (not (fx= (car r3) 0))
+                (moe-drain (e/sub-d r3) e3 shared (callctx-capturing cc) stream)
+                (let* ((r4 (e/submit-caller (e/sub-d r3) id
+                                           (mm/moe-combine-ops
+                                             call t-w
+                                             (if shared
+                                               (+ (moeengine-arena e)
+                                                  (pl/moe-plan-field (moeengine-plan e) 'off-shared-out))
+                                               0)
+                                             (addrspan-ptr y) ntok)
+                                           stream))
+                       (e4 (if (caller-may-run (e/sub-n r4) (car r4)) e0 e3)))
+                  (if (fx= (car r4) 0)
+                    (cons 0 (cons (moeengine-with-flags e4 (car routed-ops)) (e/sub-d r4)))
+                    (cons 3 (cons e4 (e/sub-d r4))))))))))))
+
+  ;; Full forward: router, dispatch, grouped GEMMs and combine.
+  (def (moe-forward a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine) (x AddrSpan) (logits AddrSpan) (lbf16 i64)
+     (y AddrSpan) (ntok i64) (cc CallCtx)) -> (pair i64 (pair MoeEngine a)) !e
+    (moe-forward-impl d e x (list logits) y ntok cc nil lbf16))
+
+  ;; Pre-routed forward. Bad expert indices set the sticky device fault.
+  (def (moe-forward-routed a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine) (x AddrSpan) (idx AddrSpan) (w AddrSpan)
+     (y AddrSpan) (ntok i64) (cc CallCtx)) -> (pair i64 (pair MoeEngine a)) !e
+    (moe-forward-impl d e x (list idx w) y ntok cc t 0))
+
+  ;; Reads and clears the sticky fault. The pinned fault buffer is
+  ;; reused in exactly one state, drained, and every path out of
+  ;; this call either proves that state or poisons the engine so no
+  ;; later call can touch the buffer again. The host fill runs on
+  ;; its own first, because it rides no stream at all and counting
+  ;; it with the caller work would remember a stream the copy never
+  ;; reached. A copy the driver refused before enqueueing never ran,
+  ;; so the buffer stays drained. A copy with an ambiguous answer
+  ;; may still be writing the buffer, so the call drains the caller
+  ;; stream before it returns anything, and the value it couldn't
+  ;; trust isn't read either way. An accepted copy gets the same
+  ;; drain after the device clear. A drain that succeeds also
+  ;; finished every earlier thing the engine put on that stream, so
+  ;; the stream is forgotten on the spot; a drain that fails proves
+  ;; nothing, and the pending flag remembers a readback nobody
+  ;; proved quiescent while destroy quarantines the arena.
+  (def (moe-query-fault a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine) (cc CallCtx))
+    -> (pair i64 (pair i64 (pair MoeEngine a))) !e
+    (let ((cs (moe-check-ctx e cc)) (id (moeengine-id e))
+          (e0 (moe-seen e (callctx-stream cc))))
+      (cond
+        ((not (fx= cs 0)) (cons cs (cons 0 (cons e d))))
+        ;; A pending readback means no drain ever proved the pinned
+        ;; buffer finished, so even the host fill is refused here.
+        ((moeengine-qf-pending e) (cons 8 (cons 0 (cons e d))))
+        ((callctx-capturing cc) (cons 1 (cons 0 (cons e d))))
+        (t (let* ((ff (+ (moeengine-arena e)
+                         (pl/moe-plan-field (moeengine-plan e) 'off-fault-flag)))
+                  (rh (e/submit d id
+                                (list (ops/host-memset (e/nm id "fault-host") 4 0)))))
+             (if (not (fx= (car rh) 0))
+               (cons 3 (cons 0 (cons e (e/sub-d rh))))
+               (let* ((r1 (e/submit-caller (e/sub-d rh) id
+                                     (list (ops/op-copy-d2h (e/nm id "fault-host")
+                                                            (ops/arg-ptr ff) 4 'main
+                                                            (map)))
+                                     (callctx-stream cc)))
+                      (e1 (if (caller-may-run (e/sub-n r1) (car r1)) e0 e)))
+                 (cond
+                   ((fx= (car r1) 0)
+                    (fault-clear (e/sub-d r1) e1 cc ff))
+                   ((caller-may-run (e/sub-n r1) (car r1))
+                    (fault-drain-ambiguous (e/sub-d r1) e1 cc))
+                   (t (cons 3 (cons 0 (cons e1 (e/sub-d r1)))))))))))))
+
+  ;; An engine whose fault readback nobody proved finished.
+  (def- fault-quarantined ((e MoeEngine)) -> MoeEngine
+    (moeengine-with-qf-pending (moeengine-with-poisoned e t) t))
+
+  ;; The drain behind a fault copy that may have been accepted. A
+  ;; successful drain returns the buffer to its one reusable state
+  ;; and forgets the stream, while the copy's own failure still
+  ;; reports 3, because the flag value never became trustworthy.
+  (def- (fault-drain-ambiguous a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine) (cc CallCtx))
+    -> (pair i64 (pair i64 (pair MoeEngine a))) !e
+    (let ((r (e/submit-caller d (moeengine-id e)
+                              (list (e/sync-op (moeengine-id e) 'main))
+                              (callctx-stream cc))))
+      (if (fx= (car r) 0)
+        (cons 3 (cons 0 (cons (moeengine-with-qf-pending
+                                (moe-drained e (callctx-stream cc)) nil)
+                              (e/sub-d r))))
+        (cons 8 (cons 0 (cons (fault-quarantined e) (e/sub-d r)))))))
+
+  ;; The device clear and drain behind an accepted fault copy. The
+  ;; drain runs even when the clear fails, because the copy landed
+  ;; either way, and only its success lets the buffer be reused or
+  ;; the stream be forgotten.
+  (def- (fault-clear a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine) (cc CallCtx) (ff int))
+    -> (pair i64 (pair i64 (pair MoeEngine a))) !e
+    (let* ((id (moeengine-id e))
+           (r2 (e/submit-caller d id
+                                (list (ops/op-memset "fault" (ops/arg-ptr ff)
+                                                     4 0 'main))
+                                (callctx-stream cc)))
+           (r3 (e/submit-caller (e/sub-d r2) id (list (e/sync-op id 'main))
+                                (callctx-stream cc))))
+      (cond
+        ((not (fx= (car r3) 0))
+         (cons 8 (cons 0 (cons (fault-quarantined e) (e/sub-d r3)))))
+        ((not (fx= (car r2) 0))
+         (cons 3 (cons 0 (cons (moeengine-with-qf-pending
+                                 (moe-drained e (callctx-stream cc)) nil)
+                               (e/sub-d r3)))))
+        (t (cons 0 (cons (if (f64= (map-get-or
+                                     (ops/driver-read (e/sub-d r3)
+                                                      (e/nm id "fault-host"))
+                                     'fault 0.0) 0.0) 0 1)
+                         (cons (moeengine-with-qf-pending
+                                 (moe-drained e (callctx-stream cc)) nil)
+                               (e/sub-d r3))))))))
+
+  ;; True when outputs overlap each other, the arena, weights or inputs.
+  (def- outs-overlap ((e MoeEngine) (x AddrSpan) (lg AddrSpan) (outs (list AddrSpan))) -> bool
+    (cond ((null outs) nil)
+          (t (let ((o (car outs))
+                   (arena (make-addrspan (moeengine-arena e)
+                                         (moeengine-arena-bytes e))))
+               (cond ((or (overlap arena o) (any-overlap o (moeengine-weights e))
+                          (overlap x o) (overlap lg o) (any-overlap o (cdr outs))) t)
+                     (t (outs-overlap e x lg (cdr outs))))))))
+
+  ;; Standalone gate dispatch from one argument record. Like the forward,
+  ;; it remembers the caller stream when its work may be running there.
+  (def (moe-gate-dispatch-args a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine) (g GateArgs) (cc CallCtx))
+    -> (pair i64 (pair MoeEngine a)) !e
+    (let* ((c (moeengine-cfg e)) (cs (moe-check-ctx e cc))
+           (ntok (gateargs-tokens g)) (n (pl/moe-int c 'num-experts))
+           (k (pl/moe-int c 'top-k)) (dim (pl/moe-int c 'hidden-dim))
+           (m (* ntok k)) (outs (gateargs-outs g))
+           (arena (make-addrspan (moeengine-arena e) (moeengine-arena-bytes e))))
+      (cond
+        ((not (fx= cs 0)) (cons cs (cons e d)))
+        ((not (fx= (len outs) 8)) (cons 1 (cons e d)))
+        ((or (fx< ntok 0) (fx> ntok (pl/moe-int c 'max-tokens))) (cons 1 (cons e d)))
+        ((and (not (fx= (gateargs-logits-bf16 g) 0))
+              (not (fx= (gateargs-logits-bf16 g) 1))) (cons 1 (cons e d)))
+        ((or (not (pl/f32-finite (gateargs-alpha g))) (f64< (gateargs-alpha g) 0.0)
+             (not (f64< (gateargs-alpha g) 10000.0))) (cons 1 (cons e d)))
+        (t (let* ((aux (at outs 7))
+                  (rows (list (make-req (at outs 2) (* n 4) 16)
+                              (make-req (at outs 3) (* (fx+ n 1) 4) 16)
+                              (make-req (gateargs-x g) (* (* ntok dim) 2) 16)
+                              (make-req (gateargs-logits g)
+                                        (* (* ntok n)
+                                           (if (fx= (gateargs-logits-bf16 g) 1) 2 4)) 16)
+                              (make-req (at outs 0) (* m 4) 16)
+                              (make-req (at outs 1) (* m 4) 16)
+                              (make-req (at outs 4) (* m 4) 16)
+                              (make-req (at outs 5) (* m 4) 16)
+                              (make-req (at outs 6) (* (* m dim) 2) 16)))
+                  (rc (spans-ok rows))
+                  (rc2 (cond ((not (fx= rc 0)) rc)
+                             ((not (= (addrspan-ptr aux) 0)) (moe-span-ok aux 4 4))
+                             ((= (addrspan-bytes aux) 0) 0)
+                             (t 1))))
+             (cond
+               ((not (fx= rc2 0)) (cons rc2 (cons e d)))
+               ((or (overlap arena (gateargs-x g)) (overlap arena (gateargs-logits g))
+                    (outs-overlap e (gateargs-x g) (gateargs-logits g) outs))
+                (cons 1 (cons e d)))
+               ((fx= ntok 0)
+                (let* ((e0 (moe-seen e (callctx-stream cc)))
+                       (r (e/submit-caller d (moeengine-id e)
+                                 (e/cat-ops
+                                   (list (list (ops/op-memset "counts"
+                                                              (ops/arg-ptr (addrspan-ptr (at outs 2)))
+                                                              (fx* n 4) 0 'main)
+                                               (ops/op-memset "offsets"
+                                                              (ops/arg-ptr (addrspan-ptr (at outs 3)))
+                                                              (fx* (fx+ n 1) 4) 0 'main))
+                                         (e/when (not (= (addrspan-ptr aux) 0))
+                                           (list (ops/op-memset "aux"
+                                                                (ops/arg-ptr (addrspan-ptr aux))
+                                                                4 0 'main)))))
+                                 (callctx-stream cc)))
+                       (e1 (if (caller-may-run (e/sub-n r) (car r)) e0 e)))
+                  (cons (if (fx= (car r) 0) 0 3) (cons e1 (e/sub-d r)))))
+               (t (let* ((e0 (moe-seen e (callctx-stream cc)))
+                         (r (e/submit-caller d (moeengine-id e)
+                                   (mm/moe-gate-ops (moe-call e)
+                                                    (addrspan-ptr (gateargs-x g))
+                                                    (addrspan-ptr (gateargs-logits g))
+                                                    (gateargs-logits-bf16 g) ntok
+                                                    (gateargs-alpha g)
+                                                    (ptrs-go outs))
+                                   (callctx-stream cc)))
+                         (e1 (if (caller-may-run (e/sub-n r) (car r)) e0 e)))
+                    (cons (if (fx= (car r) 0) 0 3) (cons e1 (e/sub-d r)))))))))))
+
+  ;; Gate dispatch with separate arguments, for callers that prefer them.
+  (def (moe-gate-dispatch a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine) (x AddrSpan) (logits AddrSpan) (lbf16 i64) (ntok i64)
+     (alpha f64) (outs (list AddrSpan)) (cc CallCtx))
+    -> (pair i64 (pair MoeEngine a)) !e
+    (moe-gate-dispatch-args d e (make-gateargs x logits lbf16 ntok alpha outs) cc))
+
+  ;; Offline W4T repack. The module is pinned before the launch, and the
+  ;; launch carries all four caller pointers on the caller's exact stream.
+  (def (moe-pack-w4 a !e :where (ops/GpuDriver a !e)) ((d a) (ri AddrSpan) (rs AddrSpan) (ow AddrSpan) (os AddrSpan)
+                                                       (e i64) (n i64) (k i64) (cc CallCtx)) -> (pair i64 a) !e
+    (let ((sizes (pl/moe-w4t-bytes e n k)))
+      (cond
+        ((< (callctx-stream cc) 0) (cons 7 d))
+        ((not (fx= (at sizes 0) 0)) (cons (at sizes 0) d))
+        (t
+         (let ((rc (spans-ok (list (make-req ri (at sizes 1) 16)
+                                   (make-req rs (at sizes 2) 16)
+                                   (make-req ow (at sizes 1) 16)
+                                   (make-req os (at sizes 2) 16)))))
+           (cond
+             ((not (fx= rc 0)) (cons rc d))
+             ((or (overlap ow os) (overlap ow ri) (overlap ow rs)
+                  (overlap os ri) (overlap os rs)) (cons 1 d))
+             (t (let ((r (e/submit-caller d "moe-pack"
+                                        (append (list (ops/module-op "moe-core" ""))
+                                                (mm/moe-pack-ops (addrspan-ptr ri)
+                                                                 (addrspan-ptr rs)
+                                                                 (addrspan-ptr ow)
+                                                                 (addrspan-ptr os)
+                                                                 e n k))
+                                        (callctx-stream cc))))
+                  (cons (if (fx= (car r) 0) 0 3) (e/sub-d r))))))))))
+
+  ;; Destroys a MoE engine. A poisoned engine is never touched again: local
+  ;; records clear, the allocations stay quarantined, and no sync is tried.
+  ;; A failed shared drain quarantines it the same way, clearing the
+  ;; same records. Caller work is the caller's to finish first: the
+  ;; C ABI requires buffers to stay live until the launch stream
+  ;; completes, and its destroy synchronizes neither caller streams
+  ;; nor the context. This one follows it exactly, clearing the
+  ;; caller-stream record and draining only the shared stream the
+  ;; engine owns, so a retired handle can't leak the arena. A failed
+  ;; delete leaves the engine closing with its arena and weights
+  ;; intact and reports the failure, and a retry frees what remains.
+  ;; A closing engine refuses every operation except destroy, so no
+  ;; forward can run while its join event is already gone.
+  (def (moe-destroy a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine)) -> (pair i64 (pair MoeEngine a)) !e
+    (cond
+      ((moeengine-destroyed e) (cons 0 (cons e d)))
+      ((or (moeengine-poisoned e) (moeengine-qf-pending e))
+       (cons 0 (cons (moeengine-with-destroyed
+                       (moeengine-with-arena (moeengine-with-weights e nil) 0) t) d)))
+      ((moeengine-closing e)
+       (moe-destroy-closing d e))
+      (t (moe-destroy-shared
+           d (moeengine-with-caller-stream-set e (map))))))
+
+  ;; Shared-stream drain of destroy, the one stream the engine owns.
+  (def- (moe-destroy-shared a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine)) -> (pair i64 (pair MoeEngine a)) !e
+    (let ((r (e/submit d (moeengine-id e)
+                         (list (e/sync-op (moeengine-id e) 'shared)))))
+      (if (not (fx= (car r) 0))
+        (cons 0 (cons (moeengine-with-destroyed
+                        (moeengine-with-arena
+                          (moeengine-with-weights
+                            (moeengine-with-poisoned e t) nil) 0) t)
+                      (e/sub-d r)))
+        (moe-destroy-live (e/sub-d r) e))))
+
+  ;; Frees what remains after a destroy failed partway.
+  (def- (moe-destroy-live a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine)) -> (pair i64 (pair MoeEngine a)) !e
+    (let ((down (e/submit d (moeengine-id e)
+                          (e/still-live d (moe-teardown (moeengine-id e)
+                                                        (moeengine-owns-arena e))))))
+      (if (fx= (car down) 0)
+        (cons 0 (cons (moeengine-with-destroyed
+                        (moeengine-with-arena
+                          (moeengine-with-weights e nil) 0) t)
+                      (e/sub-d down)))
+        (cons 3 (cons (moeengine-with-closing e t) (e/sub-d down))))))
+
+  ;; The retry half of MoE destroy: drain the shared stream only
+  ;; while the driver still holds it, then free what remains. The
+  ;; caller-stream record clears here too, for the same reason the
+  ;; first attempt clears it.
+  (def- (moe-destroy-closing a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine)) -> (pair i64 (pair MoeEngine a)) !e
+    (moe-destroy-closing-shared
+      d (moeengine-with-caller-stream-set e (map))))
+
+  ;; Shared-stream drain of the retry.
+  (def- (moe-destroy-closing-shared a !e :where (ops/GpuDriver a !e))
+    ((d a) (e MoeEngine)) -> (pair i64 (pair MoeEngine a)) !e
+    (let ((r (e/submit d (moeengine-id e)
+                       (e/drain-ops (moeengine-id e) (list 'shared)
+                                    (if (= (ops/driver-ptr d (e/nm (moeengine-id e) "shared")) 0)
+                                      nil
+                                      (list (e/nm (moeengine-id e) "shared")))))))
+      (if (not (fx= (car r) 0))
+        (cons 0 (cons (moeengine-with-destroyed
+                        (moeengine-with-closing
+                          (moeengine-with-arena
+                            (moeengine-with-weights
+                              (moeengine-with-poisoned e t) nil) 0) nil) t)
+                      (e/sub-d r)))
+        (moe-destroy-live (e/sub-d r) e)))))

@@ -1,0 +1,1253 @@
+;;; engine_train_moe_train.aln -- Exact pure training launch generators.
+;;;
+;;; Every function here turns a canonical plan into the operations the
+;;; device engine would submit: the same kernels, modules, grids, blocks,
+;;; shared memory and arguments, in the same order, with per-layer physical
+;;; weight offsets and real host payloads for copies. Nothing is sketched
+;;; or left for a driver to invent, because a driver that has to guess an
+;;; argument is a second engine hiding behind the trait.
+;;;
+;;; Slab pointers travel as byte offsets and -1 stands for a null pointer
+;;; inside this module, so an absent optional buffer stays distinct from
+;;; the slab base at offset zero.
+
+(module engine_train_moe_train
+  (import engine_train_moe_plan :as pl)
+  (import engine_train_moe_ops :as ops)
+  (export train-microbatch-ops train-optimizer-ops train-rope-ops
+          train-input-words train-opt-scalar-words train-init-weights-ops
+          train-reset-state-ops train-fp8-scales-one-ops train-warmup-seed-ops
+          train-quant-staged-ops f32-of)
+
+  ;; Generator context: the configuration, its canonical plan, and the
+  ;; flash-attention generation bits the device probe settled on.
+  (struct TC (c pl/TrainConfig) (p pl/TrainPlan) (fa3 i64))
+
+  ;; Integer configuration field.
+  (def- ci ((x TC) (k sym)) -> i64 (pl/train-int (tc-c x) k))
+  ;; Float configuration field rounded to f32 once, as the stored field is.
+  (def- cf ((x TC) (k sym)) -> f64 (f32-of (pl/train-float (tc-c x) k)))
+  ;; Top-level plan field.
+  (def- pf ((x TC) (k sym)) -> i64 (pl/train-plan-field (tc-p x) k))
+  ;; Sublayout field.
+  (def- sf ((x TC) (k sym)) -> i64 (pl/train-sub-field (tc-p x) k))
+
+  ;; Rounds a float to f32 and widens it back, exactly once.
+  (def f32-of ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+
+  ;; Slab pointer argument, or an explicit null for a negative offset.
+  (def- sp ((off i64)) -> ops/Arg (if (fx< off 0) (ops/arg-null) (ops/arg-slab off)))
+  ;; Signed 32-bit scalar.
+  (def- s32 ((v i64)) -> ops/Arg (ops/arg-s32 v))
+  ;; Unsigned 64-bit scalar.
+  (def- u64 ((v int)) -> ops/Arg (ops/arg-u64 v))
+  ;; F32 scalar.
+  (def- fa ((v f64)) -> ops/Arg (ops/arg-f32 v))
+
+  ;; A compute-stream launch. Training kernels are one- or two-dimensional,
+  ;; so z is one here and the record still carries all three dimensions.
+  (def- ln ((m str) (n str) (gx i64) (gy i64) (bx i64) (smem i64)
+             (args (list ops/Arg))) -> ops/Op
+    (ops/op-launch m n (list gx gy 1) (list bx 1 1) smem 'comp args (map)))
+
+  ;; One operation as a list, for appending generated sequences.
+  (def- one ((o ops/Op)) -> (list ops/Op) (list o))
+  ;; The operation list when the flag holds, else nothing.
+  (def- when ((b bool) (xs (list ops/Op))) -> (list ops/Op) (if b xs nil))
+  ;; Flattens generated sequences in order.
+  (def- seq ((xs (list (list ops/Op)))) -> (list ops/Op) (seq-go xs nil))
+  ;; Sequence flattening onto a reversed accumulator, so its cost and its
+  ;; stack both stay linear in the operations it flattens.
+  (def- seq-go ((xs (list (list ops/Op))) (acc (list ops/Op))) -> (list ops/Op)
+    (if (null xs) (reverse acc) (seq-go (cdr xs) (push-ops (car xs) acc))))
+  ;; Pushes operations onto a reversed accumulator.
+  (def- push-ops ((xs (list ops/Op)) (acc (list ops/Op))) -> (list ops/Op)
+    (if (null xs) acc (push-ops (cdr xs) (cons (car xs) acc))))
+
+  ;; Larger and smaller of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Row-major BF16 GEMM in the library convention the driver implements.
+  (def- gm ((n str) (m i64) (nn i64) (k i64) (ta i64) (a i64) (lda i64)
+             (tb i64) (b i64) (ldb i64) (c i64) (ldc i64) (of i64)
+             (al f64) (be f64)) -> (list ops/Op)
+    (one (ops/op-gemm n m nn k ta tb lda ldb ldc 0 al be
+                      (list (sp a) (sp b) (sp c)) (map-put (map) 'out-fp32 of))))
+
+  ;; Row-major FP8 TN GEMM: A is [M,K], B is [N,K], and the inverse scales
+  ;; follow the matrices. Fast accumulation and the A format ride along.
+  (def- gfp8 ((n str) (m i64) (nn i64) (k i64) (e5 i64) (a i64) (sa i64)
+               (b i64) (sb i64) (c i64) (of i64) (al f64) (be f64)
+               (fast i64)) -> (list ops/Op)
+    (one (ops/op-gemm n m nn k 0 1 k k nn 1 al be
+                      (list (sp a) (sp b) (sp c) (sp sa) (sp sb))
+                      (ops/fold-ints (list (cons 'out-fp32 of) (cons 'a-e5m2 e5)
+                                           (cons 'fast-acc fast)) (map)))))
+
+  ;; Model weight base: trainable weights in pretraining, frozen base else.
+  (def- wm ((x TC)) -> i64 (pf x (if (fx= (ci x 'mode) 0) 'off-w-bf16 'off-w-base)))
+  ;; Layer work buffer offset.
+  (def- lw ((x TC) (i i64)) -> i64
+    (fx+ (pf x 'off-work) (pl/span-off (at (pl/trainplan-layer-bufs (tc-p x)) i))))
+  ;; Head work buffer offset.
+  (def- hw ((x TC) (i i64)) -> i64
+    (fx+ (pf x 'off-work) (pl/span-off (at (pl/trainplan-head-bufs (tc-p x)) i))))
+  ;; Persistent buffer offset.
+  (def- pp ((x TC) (k sym)) -> i64 (fx+ (pf x 'off-persist) (sf x k)))
+  ;; Checkpoint base of a logical layer. Physical layers run in reverse,
+  ;; which is what lets gradients grow away from the checkpoints.
+  (def- cb ((x TC) (l i64)) -> i64
+    (fx+ (pf x 'off-ckpt)
+         (fx* (fx- (fx- (ci x 'num-layers) 1) l) (sf x 'c-layer-bytes))))
+  ;; Input slot base.
+  (def- inb ((x TC) (s i64)) -> i64 (pf x (if (fx= s 0) 'off-in0 'off-in1)))
+  ;; Optimizer scalar slot.
+  (def- osc ((x TC) (s i64)) -> i64 (pp x (if (fx= s 0) 'p-optim-sc0 'p-optim-sc1)))
+  ;; Optimizer state.
+  (def- stp ((x TC)) -> i64 (pp x 'p-optim-state))
+
+  ;; FP8 weight slot of a layer. Pretraining stages one layer at a time.
+  (def- fp8-slot ((x TC) (l i64)) -> i64 (if (fx= (ci x 'mode) 0) 0 l))
+  ;; FP8 row-major weight projection.
+  (def- wfp8 ((x TC) (l i64) (off i64)) -> i64
+    (fx+ (pf x 'off-w-fp8) (fx+ (fx* (fp8-slot x l) (sf x 'fp8-layer-stride)) off)))
+  ;; FP8 transposed weight projection.
+  (def- wfp8t ((x TC) (l i64) (off i64)) -> i64
+    (fx+ (pf x 'off-w-fp8-t) (fx+ (fx* (fp8-slot x l) (sf x 'fp8-layer-stride)) off)))
+  ;; Inverse scale of one weight projection.
+  (def- winv ((x TC) (l i64) (i i64)) -> i64
+    (fx+ (pf x 'off-fp8-scales) (fx* (fx+ (fx* l 4) i) 4)))
+  ;; Absolute maximum of one weight projection.
+  (def- wamax ((x TC) (l i64) (i i64)) -> i64
+    (fx+ (pf x 'off-fp8-scales)
+         (fx* (fx+ (fx* (ci x 'num-layers) 4) (fx+ (fx* l 4) i)) 4)))
+  ;; Scratch absolute maximum slot.
+  (def- samax ((x TC) (s i64)) -> i64
+    (fx+ (pf x 'off-fp8-scales) (fx* (fx+ (fx* (ci x 'num-layers) 8) s) 4)))
+  ;; Scratch inverse scale slot.
+  (def- sinv ((x TC) (s i64)) -> i64
+    (fx+ (pf x 'off-fp8-scales) (fx* (fx+ (fx+ (fx* (ci x 'num-layers) 8) 32) s) 4)))
+  ;; FP8 activation staging buffer.
+  (def- fbuf ((x TC) (i i64)) -> i64
+    (fx+ (pf x 'off-fp8-work) (fx* i (sf x 'fp8-act-buf-bytes))))
+
+  ;; Zeroes f32 scratch before an amax reduction accumulates into it.
+  (def- zero-f32 ((dst i64) (n i64)) -> (list ops/Op)
+    (one (ln "train-fp8" "k_fp8_zero_f32" 1 1 32 0 (list (sp dst) (s32 n)))))
+
+  ;; Amax reduction over BF16 elements, grid capped like the device code.
+  (def- red-amax ((src i64) (dst i64) (n i64)) -> (list ops/Op)
+    (seq (list (zero-f32 dst 1)
+               (one (ln "train-fp8" "k_fp8_reduce_amax_bf16"
+                        (imax 1 (imin (fx/ (fx+ (fxshr n 3) 255) 256) 528)) 1 256 0
+                        (list (sp src) (sp dst) (u64 n)))))))
+
+  ;; Amax reduction that keeps a pre-zeroed scale block.
+  (def- red-amax-nz ((src i64) (dst i64) (n i64)) -> (list ops/Op)
+    (one (ln "train-fp8" "k_fp8_reduce_amax_bf16"
+             (imax 1 (imin (fx/ (fx+ (fxshr n 3) 255) 256) 528)) 1 256 0
+             (list (sp src) (sp dst) (u64 n)))))
+
+  ;; One-dimensional FP8 quantization.
+  (def- quant1d ((e5 bool) (src i64) (dst i64) (am i64) (iv i64) (st i64)
+                  (n i64)) -> (list ops/Op)
+    (one (ln "train-fp8" (if e5 "k_fp8_quant_1d_e5m2" "k_fp8_quant_1d_e4m3")
+             (imax 1 (imin (fx/ (fx+ (fxshr n 3) 255) 256) 1056)) 1 256 0
+             (list (sp src) (sp dst) (sp am) (sp iv) (sp st) (u64 n)))))
+
+  ;; Transposing FP8 quantization, optionally keeping the row-major copy.
+  (def- tquant ((e5 bool) (rm bool) (src i64) (drm i64) (dt i64) (am i64)
+                 (iv i64) (st i64) (rows i64) (cols i64)) -> (list ops/Op)
+    (one (ln "train-fp8"
+             (cond ((and e5 rm) "k_fp8_transpose_quant_e5m2_rm1")
+                   (rm "k_fp8_transpose_quant_e4m3_rm1")
+                   (t "k_fp8_transpose_quant_e4m3_rm0"))
+             (imax 1 (imin (fx* (fx/ (fx+ cols 63) 64) (fx/ (fx+ rows 63) 64)) 1056))
+             1 256 0
+             (list (sp src) (sp drm) (sp dt) (sp am) (sp iv) (sp st)
+                   (s32 rows) (s32 cols)))))
+
+  ;; RMSNorm forward.
+  (def- rms-fwd ((a i64) (g i64) (y i64) (ir i64) (st i64) (m i64) (h i64)
+                  (eps f64) (cnf i64)) -> (list ops/Op)
+    (one (ln "train-core" "k_rmsnorm_fwd" m 1 256 0
+             (list (sp a) (sp g) (sp y) (sp ir) (sp st) (s32 m) (s32 h)
+                   (fa eps) (s32 cnf)))))
+
+  ;; RMSNorm forward that also reduces the FP8 activation amax.
+  (def- rms-fwd8 ((a i64) (g i64) (y i64) (ir i64) (am i64) (m i64) (h i64)
+                   (eps f64)) -> (list ops/Op)
+    (seq (list (zero-f32 am 1)
+               (one (ln "train-fp8" "k_fp8_rmsnorm_fwd_amax" m 1 256 0
+                        (list (sp a) (sp g) (sp y) (sp ir) (sp am) (s32 m)
+                              (s32 h) (fa eps)))))))
+
+  ;; Residual add plus RMSNorm.
+  (def- add-rms ((a i64) (b i64) (g i64) (xm i64) (xn i64) (ir i64) (m i64)
+                  (h i64) (eps f64)) -> (list ops/Op)
+    (one (ln "train-core" "k_add_rmsnorm_fwd" m 1 256 0
+             (list (sp a) (sp b) (sp g) (sp xm) (sp xn) (sp ir) (s32 m)
+                   (s32 h) (fa eps)))))
+
+  ;; Residual add plus RMSNorm with the FP8 amax.
+  (def- add-rms8 ((a i64) (b i64) (g i64) (xm i64) (xn i64) (ir i64) (am i64)
+                   (m i64) (h i64) (eps f64)) -> (list ops/Op)
+    (seq (list (zero-f32 am 1)
+               (one (ln "train-fp8" "k_fp8_add_rmsnorm_fwd_amax" m 1 256 0
+                        (list (sp a) (sp b) (sp g) (sp xm) (sp xn) (sp ir)
+                              (sp am) (s32 m) (s32 h) (fa eps)))))))
+
+  ;; Gamma gradient reduction from the per-CTA partials.
+  (def- red-gamma ((rp i64) (dg i64) (h i64) (first i64)) -> (list ops/Op)
+    (one (ln "train-core" "k_rmsnorm_bwd_reduce_gamma" (fx/ (fx+ h 255) 256) 1 256 0
+             (list (sp rp) (sp dg) (s32 108) (s32 h) (s32 first)))))
+
+  ;; RMSNorm backward. Pretraining reduces the gamma gradient as well,
+  ;; because adapters never train the norms.
+  (def- rms-bwd ((pre bool) (dy i64) (dres i64) (a i64) (ir i64) (g i64)
+                  (dx i64) (rp i64) (xno i64) (dg i64) (m i64) (h i64)
+                  (first i64)) -> (list ops/Op)
+    (if pre
+      (seq (list (one (ln "train-core" "k_rmsnorm_bwd_add" 108 1 512 0
+                          (list (sp dy) (sp dres) (sp a) (sp ir) (sp g) (sp dx)
+                                (sp rp) (sp xno) (s32 m) (s32 h))))
+                 (red-gamma rp dg h first)))
+      (one (ln "train-core" "k_rmsnorm_bwd_add_nogamma" m 1 256 0
+               (list (sp dy) (sp dres) (sp a) (sp ir) (sp g) (sp dx) (sp xno)
+                     (s32 m) (s32 h))))))
+
+  ;; RoPE backward with QK-norm gradients packed for the reduction.
+  (def- qkn-bwd ((x TC) (dq i64) (dk i64) (dv i64) (qr i64) (kr i64)
+                  (iq i64) (ik i64) (gq i64) (gk i64) (qp i64) (kp i64)
+                  (dqkv i64)) -> (list ops/Op)
+    (one (ln "train-core" "k_rope_bwd_qknorm_pack" 108 1 128 0
+             (list (sp dq) (sp dk) (sp dv) (sp (pp x 'p-cos-tbl))
+                   (sp (pp x 'p-sin-tbl)) (sp qr) (sp kr) (sp iq) (sp ik)
+                   (sp gq) (sp gk) (sp qp) (sp kp) (s32 (ci x 'has-qk-norm))
+                   (sp dqkv) (s32 (ci x 'batch-size)) (s32 (ci x 'seq-len))
+                   (s32 (ci x 'num-heads)) (s32 (ci x 'num-kv-heads))
+                   (s32 (ci x 'head-dim))))))
+
+  ;; Flash attention forward for the probed generation and head dimension.
+  (def- fa-fwd ((x TC) (qkv i64) (o i64) (fm i64) (fl i64)) -> (list ops/Op)
+    (let* ((b (ci x 'batch-size)) (tt (ci x 'seq-len)) (nh (ci x 'num-heads))
+           (nkv (ci x 'num-kv-heads)) (dh (ci x 'head-dim))
+           (fa3 (not (fx= (fxand (tc-fa3 x) 1) 0)))
+           (args (list (sp qkv) (sp o) (sp fm) (sp fl) (s32 tt) (s32 nh)
+                       (s32 nkv) (fa (/ 1.0 (f64sqrt (f64 dh)))))))
+      (one (cond
+             ((and fa3 (fx= dh 64))
+              (ln "train-fa3" "k_fa3_fwd_d64_sm90" (fx* b nh) (fx/ (fx+ tt 127) 128) 256 49152 args))
+             (fa3
+              (ln "train-fa3" "k_fa3_fwd_d128_sm90" (fx* b nh) (fx/ (fx+ tt 127) 128) 256 98304 args))
+             ((fx= dh 64)
+              (ln "train-fa2" "k_fa2_fwd_d64_fast" (fx* b nh) (fx/ (fx+ tt 127) 128) 256 32768 args))
+             (t
+              (ln "train-fa2" "k_fa2_fwd_d128" (fx* b nh) (fx/ (fx+ tt 63) 64) 128 81920 args))))))
+
+  ;; Flash attention backward: preprocess, then the fused or split kernels
+  ;; the determinism flag and head dimension call for.
+  (def- fa-bwd ((x TC) (qkv i64) (ao i64) (dao i64) (fm i64) (fl i64) (fd i64)
+                 (dq i64) (dk i64) (dv i64)) -> (list ops/Op)
+    (let* ((b (ci x 'batch-size)) (tt (ci x 'seq-len)) (nh (ci x 'num-heads))
+           (nkv (ci x 'num-kv-heads)) (dh (ci x 'head-dim))
+           (det (ci x 'deterministic))
+           (fa3 (not (fx= (fxand (tc-fa3 x) 2) 0)))
+           (split64 (and (not fa3) (fx= dh 64)))
+           (hpc (if (fx= dh 64) 16 8))
+           (scale (/ 1.0 (f64sqrt (f64 dh))))
+           (pre (one (ln "train-fa2" "k_fa2_bwd_preprocess"
+                         (fx/ (fx+ (fx* (fx* b nh) tt) (fx- hpc 1)) hpc) 1 128 0
+                         (list (sp ao) (sp dao) (sp fd)
+                               (sp (if (and (fx= det 0) (not split64)) dq -1))
+                               (s32 b) (s32 tt) (s32 nh) (s32 dh)))))
+           (kv (list (sp qkv) (sp dao) (sp fm) (sp fl) (sp fd) (sp dq) (sp dk)
+                     (sp dv) (s32 tt) (s32 nh) (s32 nkv) (fa scale)))
+           (gx (fx* b nkv)) (gy (fx/ (fx+ tt 127) 128)))
+      (seq
+        (list pre
+              (if (and (fx= det 0) (not split64))
+                (one (cond
+                       ((and fa3 (fx= dh 64))
+                        (ln "train-fa3" "k_fa3_bwd_dkv_dq_d64_sm90" gx gy 256 83456 kv))
+                       (fa3 (ln "train-fa3" "k_fa3_bwd_dkv_dq_d128_sm90" gx gy 256 148992 kv))
+                       (t (ln "train-fa2" "k_fa2_bwd_dkv_dq_d128" gx gy 256 133632 kv))))
+                (seq
+                  (list (one (cond
+                               ((and fa3 (fx= dh 64))
+                                (ln "train-fa3" "k_fa3_bwd_dkv_d64_sm90" gx gy 256 67072 kv))
+                               (fa3 (ln "train-fa3" "k_fa3_bwd_dkv_d128_sm90" gx gy 256 132608 kv))
+                               ((fx= dh 64)
+                                (ln "train-fa2" "k_fa2_bwd_dkv_d64_fast" gx gy 256 67072 kv))
+                               (t (ln "train-fa2" "k_fa2_bwd_dkv_d128" gx gy 256 133632 kv))))
+                        (one (ln "train-fa2"
+                                 (if (fx= dh 64) "k_fa2_bwd_dq_d64_fast" "k_fa2_bwd_dq_d128")
+                                 (fx* b nh) (fx/ (fx+ tt 63) 64) 128
+                                 (if (fx= dh 64) 49920 66304)
+                                 (list (sp qkv) (sp dao) (sp fm) (sp fl) (sp fd)
+                                       (sp dq) (s32 tt) (s32 nh) (s32 nkv)
+                                       (fa scale)))))))))))
+
+  ;; Forward linear. FP8 pretraining quantizes the weight on the fly when
+  ;; the caller asks, because only one layer of FP8 weights fits the slab.
+  (def- fwd-linear ((x TC) (n str) (need-wq bool) (l i64) (i i64) (foff i64)
+                     (slot i64) (red bool) (a i64) (w i64) (y i64) (m i64)
+                     (nn i64) (k i64)) -> (list ops/Op)
+    (if (fx= (ci x 'use-fp8) 0)
+      (gm n m nn k 0 a k 1 w k y nn 0 1.0 0.0)
+      (seq (list (when need-wq
+                   (seq (list (red-amax w (wamax x l i) (fx* nn k))
+                              (quant1d nil w (wfp8 x l foff) (wamax x l i)
+                                       (winv x l i) -1 (fx* nn k)))))
+                 (when red (red-amax a (samax x slot) (fx* m k)))
+                 (quant1d nil a (fbuf x 0) (samax x slot) (sinv x slot)
+                          (stp x) (fx* m k))
+                 (gfp8 n m nn k 0 (fbuf x 0) (sinv x slot) (wfp8 x l foff)
+                       (winv x l i) y 0 1.0 0.0 1)))))
+
+  ;; Backward input gradient of a linear.
+  (def- dx-linear ((x TC) (n str) (ckpt-f bool) (l i64) (i i64) (foff i64)
+                    (slot i64) (red bool) (dy i64) (w i64) (dx i64) (m i64)
+                    (nn i64) (k i64)) -> (list ops/Op)
+    (let ((pre (fx= (ci x 'mode) 0)))
+      (if (fx= (ci x 'use-fp8) 0)
+        (gm n m k nn 0 dy nn 0 w k dx k 0 1.0 0.0)
+        (seq (list (when (and pre (not ckpt-f))
+                     (tquant nil nil w -1 (wfp8t x l foff) (wamax x l i)
+                             (winv x l i) -1 nn k))
+                   (when red (red-amax dy (samax x slot) (fx* m nn)))
+                   (if pre
+                     (tquant t t dy (fbuf x 0) (fbuf x 1) (samax x slot)
+                             (sinv x slot) (stp x) m nn)
+                     (quant1d t dy (fbuf x 0) (samax x slot) (sinv x slot)
+                              (stp x) (fx* m nn)))
+                   (gfp8 n m k nn 1 (fbuf x 0) (sinv x slot) (wfp8t x l foff)
+                         (winv x l i) dx 0 1.0 0.0 0))))))
+
+  ;; Backward weight gradient of a pretraining linear, accumulating after
+  ;; the first microbatch.
+  (def- dw-linear ((x TC) (n str) (dys i64) (xs i64) (red bool) (dy i64)
+                    (a i64) (dw i64) (m i64) (nn i64) (k i64) (beta f64))
+    -> (list ops/Op)
+    (if (fx= (ci x 'use-fp8) 0)
+      (gm n nn k m 1 dy nn 0 a k dw k 1 1.0 beta)
+      (seq (list (when red (red-amax a (samax x xs) (fx* m k)))
+                 (tquant nil nil a -1 (fbuf x 0) (samax x xs) (sinv x xs)
+                         (stp x) m k)
+                 (gfp8 n nn k m 1 (fbuf x 1) (sinv x dys) (fbuf x 0)
+                       (sinv x xs) dw 1 1.0 beta 0)))))
+
+  ;; Per-layer weight and gradient bases. Decay weights and LoRA tensors
+  ;; sit in reverse physical order, while norms keep logical order.
+  (struct LW (l2b i64) (l1b i64) (llb i64) (wqkv i64) (wo i64) (wgu i64)
+             (wdown i64) (g1 i64) (g2 i64) (gqn i64) (gkn i64))
+
+  ;; Weight bases of one logical layer.
+  (def- layer-w ((x TC) (l i64)) -> LW
+    (let* ((phys (fx- (fx- (ci x 'num-layers) 1) l))
+           (l2b (fx+ (sf x 'layers-decay-base) (fx* phys (sf x 'layer-decay-stride))))
+           (l1b (fx+ (sf x 'nodecay-base) (fx* l (sf x 'layer-nodecay-stride))))
+           (qkn (fx= (ci x 'has-qk-norm) 1)))
+      (make-lw l2b l1b (fx* phys (sf x 'lora-layer-stride))
+               (fx+ (wm x) (fx* (fx+ l2b (sf x 'layer-qkv-off)) 2))
+               (fx+ (wm x) (fx* (fx+ l2b (sf x 'layer-o-off)) 2))
+               (fx+ (wm x) (fx* (fx+ l2b (sf x 'layer-gu-off)) 2))
+               (fx+ (wm x) (fx* (fx+ l2b (sf x 'layer-down-off)) 2))
+               (fx+ (wm x) (fx* (fx+ l1b (sf x 'layer-g1-off)) 2))
+               (fx+ (wm x) (fx* (fx+ l1b (sf x 'layer-g2-off)) 2))
+               (if qkn (fx+ (wm x) (fx* (fx+ l1b (sf x 'layer-qn-off)) 2)) -1)
+               (if qkn (fx+ (wm x) (fx* (fx+ l1b (sf x 'layer-kn-off)) 2)) -1))))
+
+  ;; LoRA weight tensor of a layer, in BF16 bytes.
+  (def- lot ((x TC) (w LW) (k sym)) -> i64
+    (fx+ (pf x 'off-w-bf16) (fx* (fx+ (lw-llb w) (sf x k)) 2)))
+  ;; LoRA gradient tensor of a layer, in f32 bytes.
+  (def- log ((x TC) (w LW) (k sym)) -> i64
+    (fx+ (pf x 'off-grad) (fx* (fx+ (lw-llb w) (sf x k)) 4)))
+  ;; LoRA scale, alpha over rank, or zero without adapters.
+  (def- lsc ((x TC)) -> f64
+    (if (fx> (ci x 'lora-rank) 0) (/ (cf x 'lora-alpha) (f64 (ci x 'lora-rank))) 0.0))
+
+  ;; One transformer layer forward. A negative output means a checkpoint
+  ;; recompute, which stops after the buffers backward needs, and a fused
+  ;; next-layer norm replaces the plain residual add when one follows.
+  (def- layer-fwd ((x TC) (l i64) (xin i64) (xout i64) (lora bool)
+                    (save-c bool) (skip-n1 bool) (ng1 i64) (nxn1 i64)
+                    (ninv1 i64)) -> (list ops/Op)
+    (let* ((m (sf x 'm-tok)) (h (ci x 'hidden-size)) (iw (ci x 'intermediate-size))
+           (nh (ci x 'num-heads)) (nkv (ci x 'num-kv-heads)) (dh (ci x 'head-dim))
+           (qd (sf x 'q-dim)) (kvd (sf x 'kv-dim)) (qkvd (sf x 'qkv-dim))
+           (r (ci x 'lora-rank)) (eps (cf x 'rms-eps))
+           (qkn (fx= (ci x 'has-qk-norm) 1)) (fp8 (fx= (ci x 'use-fp8) 1))
+           (pre (fx= (ci x 'mode) 0)) (need-wq (and pre (fx>= xout 0)))
+           (w (layer-w x l)) (c (cb x l)) (s (lsc x))
+           (at (lambda ((ck sym) (i i64)) -> i64 (if save-c (fx+ c (sf x ck)) (lw x i))))
+           (xn1 (lw x 0)) (xmid (at 'c-x-mid 1)) (xn2 (lw x 2))
+           (inv1 (at 'c-inv-rms1 3)) (inv2 (at 'c-inv-rms2 4))
+           (qkv (at 'c-qkv 5)) (ao (at 'c-attn-o 7)) (fam (at 'c-fa-m 10))
+           (fal (at 'c-fa-logl 11)) (gu (at 'c-gu 16)) (act (lw x 18))
+           (ap (lw x 8)) (mp (lw x 9))
+           (qraw (if qkn (at 'c-q-raw 28) -1)) (kraw (if qkn (at 'c-k-raw 29) -1))
+           (invq (if qkn (at 'c-inv-q 30) -1)) (invk (if qkn (at 'c-inv-k 31) -1))
+           (uqkv (if lora (at 'c-u-qkv 23) -1)) (uo (if lora (at 'c-u-o 24) -1))
+           (ugu (if lora (at 'c-u-gu 25) -1)) (udn (if lora (at 'c-u-down 26) -1))
+           (xn1-sl (fxand l 1)) (nxn1-sl (fxand (fx+ l 1) 1))
+           (sw-gy (fx/ (fx+ (fx/ iw 8) 255) 256)))
+      (seq
+        (list
+          (cond (skip-n1 nil)
+                (fp8 (rms-fwd8 xin (lw-g1 w) xn1 inv1 (samax x xn1-sl) m h eps))
+                (t (rms-fwd xin (lw-g1 w) xn1 inv1 -1 m h eps 0)))
+          (fwd-linear x "qkv" need-wq l 0 (sf x 'fp8-qkv-off) xn1-sl nil
+                      xn1 (lw-wqkv w) qkv m qkvd h)
+          (when lora
+            (seq (list (gm "lora-aqkv" m (fx* 3 r) h 0 xn1 h 1 (lot x w 'lora-aqkv-off) h uqkv (fx* 3 r) 0 1.0 0.0)
+                       (gm "lora-bq" m qd r 0 uqkv (fx* 3 r) 1 (lot x w 'lora-bq-off) r qkv qkvd 0 s 1.0)
+                       (gm "lora-bk" m kvd r 0 (fx+ uqkv (fx* r 2)) (fx* 3 r) 1 (lot x w 'lora-bk-off) r (fx+ qkv (fx* qd 2)) qkvd 0 s 1.0)
+                       (gm "lora-bv" m kvd r 0 (fx+ uqkv (fx* (fx* 2 r) 2)) (fx* 3 r) 1 (lot x w 'lora-bv-off) r (fx+ qkv (fx* (fx+ qd kvd) 2)) qkvd 0 s 1.0))))
+          (when qkn
+            (one (ln "train-core" "k_qknorm_fwd" (fx* m (fx+ nh nkv)) 1 128 0
+                     (list (sp qkv) (sp (lw-gqn w)) (sp (lw-gkn w)) (sp qraw)
+                           (sp kraw) (sp invq) (sp invk) (s32 m) (s32 nh)
+                           (s32 nkv) (s32 dh) (fa eps)))))
+          (one (ln "train-core" "k_rope_inplace" m 1 256 0
+                   (list (sp qkv) (sp (pp x 'p-cos-tbl)) (sp (pp x 'p-sin-tbl))
+                         (s32 (ci x 'batch-size)) (s32 (ci x 'seq-len))
+                         (s32 nh) (s32 nkv) (s32 dh))))
+          (fa-fwd x qkv ao fam fal)
+          (fwd-linear x "o" need-wq l 1 (sf x 'fp8-o-off) 2 t ao (lw-wo w) ap m h qd)
+          (when lora
+            (seq (list (gm "lora-ao" m r qd 0 ao qd 1 (lot x w 'lora-ao-off) qd uo r 0 1.0 0.0)
+                       (gm "lora-bo" m h r 0 uo r 1 (lot x w 'lora-bo-off) r ap h 0 s 1.0))))
+          (if fp8
+            (add-rms8 xin ap (lw-g2 w) xmid xn2 inv2 (samax x 3) m h eps)
+            (add-rms xin ap (lw-g2 w) xmid xn2 inv2 m h eps))
+          (fwd-linear x "gu" need-wq l 2 (sf x 'fp8-gu-off) 3 nil xn2 (lw-wgu w) gu m (fx* 2 iw) h)
+          (when lora
+            (seq (list (gm "lora-agu" m (fx* 2 r) h 0 xn2 h 1 (lot x w 'lora-agu-off) h ugu (fx* 2 r) 0 1.0 0.0)
+                       (gm "lora-bg" m iw r 0 ugu (fx* 2 r) 1 (lot x w 'lora-bg-off) r gu (fx* 2 iw) 0 s 1.0)
+                       (gm "lora-bu" m iw r 0 (fx+ ugu (fx* r 2)) (fx* 2 r) 1 (lot x w 'lora-bu-off) r (fx+ gu (fx* iw 2)) (fx* 2 iw) 0 s 1.0))))
+          (when (or (fx>= xout 0) lora)
+            (if (and fp8 (fx>= xout 0))
+              (seq (list (zero-f32 (samax x 4) 1)
+                         (one (ln "train-fp8" "k_fp8_swiglu_fwd_amax" m sw-gy 256 0
+                                  (list (sp gu) (sp act) (sp (samax x 4)) (s32 m) (s32 iw))))))
+              (one (ln "train-core" "k_swiglu_fwd" m sw-gy 256 0
+                       (list (sp gu) (sp act) (s32 m) (s32 iw))))))
+          (cond
+            ((fx>= xout 0)
+             (seq
+               (list (fwd-linear x "down" need-wq l 3 (sf x 'fp8-down-off) 4 nil
+                                 act (lw-wdown w) mp m h iw)
+                     (when lora
+                       (seq (list (gm "lora-adown" m r iw 0 act iw 1 (lot x w 'lora-adown-off) iw udn r 0 1.0 0.0)
+                                  (gm "lora-bdown" m h r 0 udn r 1 (lot x w 'lora-bdown-off) r mp h 0 s 1.0))))
+                     (cond
+                       ((fx>= ng1 0)
+                        (if fp8
+                          (add-rms8 xmid mp ng1 xout nxn1 ninv1 (samax x nxn1-sl) m h eps)
+                          (add-rms xmid mp ng1 xout nxn1 ninv1 m h eps)))
+                       (t (one (ln "train-core" "k_add_bf16"
+                                   (fx/ (fx+ (fx/ (fx+ (fx* m h) 7) 8) 255) 256) 1 256 0
+                                   (list (sp xmid) (sp mp) (sp xout)
+                                         (u64 (fx* m h))))))))))
+            (lora (gm "lora-adown" m r iw 0 act iw 1 (lot x w 'lora-adown-off) iw udn r 0 1.0 0.0))
+            (t nil))))))
+
+  ;; MLP half of one layer backward. SwiGLU runs in place, and adapter
+  ;; gradients replace the frozen weight gradients in the LoRA modes.
+  (def- layer-bwd-mlp ((x TC) (l i64) (first i64)) -> (list ops/Op)
+    (let* ((m (sf x 'm-tok)) (h (ci x 'hidden-size)) (iw (ci x 'intermediate-size))
+           (r (ci x 'lora-rank)) (s (lsc x)) (pre (fx= (ci x 'mode) 0))
+           (lora (not pre)) (ckf (fx= (ci x 'ckpt-mode) 1))
+           (fp8 (fx= (ci x 'use-fp8) 1)) (dwb (if (fx= first 0) 1.0 0.0))
+           (w (layer-w x l)) (c (cb x l)) (grad (pf x 'off-grad))
+           (at (lambda ((ck sym) (i i64)) -> i64 (if ckf (lw x i) (fx+ c (sf x ck)))))
+           (xmid (at 'c-x-mid 1)) (inv2 (at 'c-inv-rms2 4)) (gu (at 'c-gu 16))
+           (ugu (if lora (at 'c-u-gu 25) -1)) (udn (if lora (at 'c-u-down 26) -1))
+           (dxa (pp x 'p-dx-buf-a)) (dxb (pp x 'p-dx-buf-b)) (xn2 (lw x 2))
+           (act (lw x 18)) (dxn (lw x 21)) (ldu (if lora (lw x 27) -1))
+           (rp (lw x 22)) (sw-gy (fx/ (fx+ (fx/ iw 8) 255) 256)))
+      (seq
+        (list
+          (dx-linear x "down-dx" ckf l 3 (sf x 'fp8-down-off) 5 t dxa (lw-wdown w) act m h iw)
+          (when lora
+            (seq (list (gm "lora-bdown-dw" h r m 1 dxa h 0 udn r (log x w 'lora-bdown-off) r 1 s dwb)
+                       (gm "lora-down-du" m r h 0 dxa h 0 (lot x w 'lora-bdown-off) r ldu r 0 s 0.0)
+                       (gm "lora-down-dx" m iw r 0 ldu r 0 (lot x w 'lora-adown-off) iw act iw 0 1.0 1.0))))
+          (if fp8
+            (seq (list (zero-f32 (samax x 6) 1)
+                       (when pre (zero-f32 (samax x 4) 1))
+                       (one (ln "train-fp8" "k_fp8_swiglu_bwd_amax" m sw-gy 256 0
+                                (list (sp gu) (sp act) (sp gu) (sp act)
+                                      (sp (samax x 6))
+                                      (sp (if pre (samax x 4) -1))
+                                      (s32 m) (s32 iw))))))
+            (one (ln "train-core" "k_swiglu_bwd" m sw-gy 256 0
+                     (list (sp gu) (sp act) (sp gu) (sp act) (s32 m) (s32 iw)))))
+          (if pre
+            (dw-linear x "down-dw" 5 4 nil dxa act
+                       (fx+ grad (fx* (fx+ (lw-l2b w) (sf x 'layer-down-off)) 4)) m h iw dwb)
+            (gm "lora-adown-dw" r iw m 1 ldu r 0 act iw (log x w 'lora-adown-off) iw 1 1.0 dwb))
+          (dx-linear x "gu-dx" ckf l 2 (sf x 'fp8-gu-off) 6 nil gu (lw-wgu w) dxn m (fx* 2 iw) h)
+          (when lora
+            (seq (list (gm "lora-bg-dw" iw r m 1 gu (fx* 2 iw) 0 ugu (fx* 2 r) (log x w 'lora-bg-off) r 1 s dwb)
+                       (gm "lora-bu-dw" iw r m 1 (fx+ gu (fx* iw 2)) (fx* 2 iw) 0 (fx+ ugu (fx* r 2)) (fx* 2 r) (log x w 'lora-bu-off) r 1 s dwb)
+                       (gm "lora-g-du" m r iw 0 gu (fx* 2 iw) 0 (lot x w 'lora-bg-off) r ldu (fx* 2 r) 0 s 0.0)
+                       (gm "lora-u-du" m r iw 0 (fx+ gu (fx* iw 2)) (fx* 2 iw) 0 (lot x w 'lora-bu-off) r (fx+ ldu (fx* r 2)) (fx* 2 r) 0 s 0.0)
+                       (gm "lora-gu-dx" m h (fx* 2 r) 0 ldu (fx* 2 r) 0 (lot x w 'lora-agu-off) h dxn h 0 1.0 1.0))))
+          (rms-bwd pre dxn dxa xmid inv2 (lw-g2 w) dxb rp (if ckf -1 xn2)
+                   (fx+ grad (fx* (fx+ (lw-l1b w) (sf x 'layer-g2-off)) 4)) m h first)
+          (if pre
+            (dw-linear x "gu-dw" 6 3 (not ckf) gu xn2
+                       (fx+ grad (fx* (fx+ (lw-l2b w) (sf x 'layer-gu-off)) 4)) m (fx* 2 iw) h dwb)
+            (gm "lora-agu-dw" (fx* 2 r) h m 1 ldu (fx* 2 r) 0 xn2 h (log x w 'lora-agu-off) h 1 1.0 dwb))))))
+
+  ;; Attention half of one layer backward, including the QK-norm gamma
+  ;; reductions and the second pack pass when both partials do not fit.
+  (def- layer-bwd-attn ((x TC) (l i64) (first i64)) -> (list ops/Op)
+    (let* ((m (sf x 'm-tok)) (h (ci x 'hidden-size)) (nh (ci x 'num-heads))
+           (nkv (ci x 'num-kv-heads)) (dh (ci x 'head-dim)) (qd (sf x 'q-dim))
+           (kvd (sf x 'kv-dim)) (qkvd (sf x 'qkv-dim)) (r (ci x 'lora-rank))
+           (s (lsc x)) (pre (fx= (ci x 'mode) 0)) (lora (not pre))
+           (qkn (fx= (ci x 'has-qk-norm) 1)) (ckf (fx= (ci x 'ckpt-mode) 1))
+           (dwb (if (fx= first 0) 1.0 0.0)) (w (layer-w x l)) (c (cb x l))
+           (grad (pf x 'off-grad))
+           (at (lambda ((ck sym) (i i64)) -> i64 (if ckf (lw x i) (fx+ c (sf x ck)))))
+           (xin (fx+ c (sf x 'c-x-in))) (inv1 (at 'c-inv-rms1 3))
+           (qkv (at 'c-qkv 5)) (ao (at 'c-attn-o 7)) (fam (at 'c-fa-m 10))
+           (fal (at 'c-fa-logl 11))
+           (qraw (if qkn (at 'c-q-raw 28) -1)) (kraw (if qkn (at 'c-k-raw 29) -1))
+           (invq (if qkn (at 'c-inv-q 30) -1)) (invk (if qkn (at 'c-inv-k 31) -1))
+           (uqkv (if lora (at 'c-u-qkv 23) -1)) (uo (if lora (at 'c-u-o 24) -1))
+           (dxa (pp x 'p-dx-buf-a)) (dxb (pp x 'p-dx-buf-b)) (xn1 (lw x 0))
+           (dxn (lw x 21)) (dao (lw x 20)) (dqkv (lw x 6))
+           (ldu (if lora (lw x 27) -1)) (fad (lw x 12)) (dqa (lw x 13))
+           (dka (lw x 14)) (dva (lw x 15)) (rp (lw x 22))
+           (koff (fx* (fx* 108 dh) 4)) (fit (fx<= (fx* 2 dh) h)))
+      (seq
+        (list
+          (dx-linear x "o-dx" ckf l 1 (sf x 'fp8-o-off) 7 t dxb (lw-wo w) dao m h qd)
+          (if pre
+            (dw-linear x "o-dw" 7 2 (not ckf) dxb ao
+                       (fx+ grad (fx* (fx+ (lw-l2b w) (sf x 'layer-o-off)) 4)) m h qd dwb)
+            (seq (list (gm "lora-bo-dw" h r m 1 dxb h 0 uo r (log x w 'lora-bo-off) r 1 s dwb)
+                       (gm "lora-o-du" m r h 0 dxb h 0 (lot x w 'lora-bo-off) r ldu r 0 s 0.0)
+                       (gm "lora-ao-dw" r qd m 1 ldu r 0 ao qd (log x w 'lora-ao-off) qd 1 1.0 dwb)
+                       (gm "lora-o-dx" m qd r 0 ldu r 0 (lot x w 'lora-ao-off) qd dao qd 0 1.0 1.0))))
+          (fa-bwd x qkv ao dao fam fal fad dqa dka dva)
+          (if (not qkn)
+            (one (ln "train-core" "k_rope_bwd_pack_fast" m 1 256 0
+                     (list (sp dqa) (sp dka) (sp dva) (sp (pp x 'p-cos-tbl))
+                           (sp (pp x 'p-sin-tbl)) (sp dqkv)
+                           (s32 (ci x 'batch-size)) (s32 (ci x 'seq-len))
+                           (s32 nh) (s32 nkv) (s32 dh))))
+            (seq
+              (list (qkn-bwd x dqa dka dva qraw kraw invq invk (lw-gqn w) (lw-gkn w)
+                             (if pre rp -1) (if (and pre fit) (fx+ rp koff) -1) dqkv)
+                    (when pre
+                      (seq
+                        (list (red-gamma rp (fx+ grad (fx* (fx+ (lw-l1b w) (sf x 'layer-qn-off)) 4)) dh first)
+                              (if fit
+                                (red-gamma (fx+ rp koff)
+                                           (fx+ grad (fx* (fx+ (lw-l1b w) (sf x 'layer-kn-off)) 4)) dh first)
+                                (seq (list (qkn-bwd x dqa dka dva qraw kraw invq invk
+                                                    (lw-gqn w) (lw-gkn w) -1 rp dqkv)
+                                           (red-gamma rp (fx+ grad (fx* (fx+ (lw-l1b w) (sf x 'layer-kn-off)) 4)) dh first))))))))))
+          (dx-linear x "qkv-dx" ckf l 0 (sf x 'fp8-qkv-off) 8 t dqkv (lw-wqkv w) dxn m qkvd h)
+          (when lora
+            (seq (list (gm "lora-bq-dw" qd r m 1 dqkv qkvd 0 uqkv (fx* 3 r) (log x w 'lora-bq-off) r 1 s dwb)
+                       (gm "lora-bk-dw" kvd r m 1 (fx+ dqkv (fx* qd 2)) qkvd 0 (fx+ uqkv (fx* r 2)) (fx* 3 r) (log x w 'lora-bk-off) r 1 s dwb)
+                       (gm "lora-bv-dw" kvd r m 1 (fx+ dqkv (fx* (fx+ qd kvd) 2)) qkvd 0 (fx+ uqkv (fx* (fx* 2 r) 2)) (fx* 3 r) (log x w 'lora-bv-off) r 1 s dwb)
+                       (gm "lora-q-du" m r qd 0 dqkv qkvd 0 (lot x w 'lora-bq-off) r ldu (fx* 3 r) 0 s 0.0)
+                       (gm "lora-k-du" m r kvd 0 (fx+ dqkv (fx* qd 2)) qkvd 0 (lot x w 'lora-bk-off) r (fx+ ldu (fx* r 2)) (fx* 3 r) 0 s 0.0)
+                       (gm "lora-v-du" m r kvd 0 (fx+ dqkv (fx* (fx+ qd kvd) 2)) qkvd 0 (lot x w 'lora-bv-off) r (fx+ ldu (fx* (fx* 2 r) 2)) (fx* 3 r) 0 s 0.0)
+                       (gm "lora-qkv-dx" m h (fx* 3 r) 0 ldu (fx* 3 r) 0 (lot x w 'lora-aqkv-off) h dxn h 0 1.0 1.0))))
+          (rms-bwd pre dxn dxb xin inv1 (lw-g1 w) dxa rp (if ckf -1 xn1)
+                   (fx+ grad (fx* (fx+ (lw-l1b w) (sf x 'layer-g1-off)) 4)) m h first)
+          (if pre
+            (dw-linear x "qkv-dw" 8 (fxand l 1) (not ckf) dqkv xn1
+                       (fx+ grad (fx* (fx+ (lw-l2b w) (sf x 'layer-qkv-off)) 4)) m qkvd h dwb)
+            (gm "lora-aqkv-dw" (fx* 3 r) h m 1 ldu (fx* 3 r) 0 xn1 h (log x w 'lora-aqkv-off) h 1 1.0 dwb))))))
+
+  ;; Refreshes one layer of FP8 weights from the amax values forward found.
+  (def- fp8-refresh-layer ((x TC) (l i64) (rm bool)) -> (list ops/Op)
+    (let* ((h (ci x 'hidden-size)) (iw (ci x 'intermediate-size))
+           (qd (sf x 'q-dim)) (qkvd (sf x 'qkv-dim)) (w (layer-w x l))
+           (q (lambda ((i i64) (src i64) (off i64) (rows i64) (cols i64)) -> (list ops/Op)
+                (tquant nil rm src (if rm (wfp8 x l off) -1) (wfp8t x l off)
+                        (wamax x l i) (winv x l i) -1 rows cols))))
+      (seq (list (q 0 (lw-wqkv w) (sf x 'fp8-qkv-off) qkvd h)
+                 (q 1 (lw-wo w) (sf x 'fp8-o-off) h qd)
+                 (q 2 (lw-wgu w) (sf x 'fp8-gu-off) (fx* 2 iw) h)
+                 (q 3 (lw-wdown w) (sf x 'fp8-down-off) h iw)))))
+
+  ;; One layer backward, recomputing the forward first when the layer was
+  ;; checkpointed and refreshing its FP8 weights before that recompute.
+  (def- layer-bwd ((x TC) (l i64) (first i64)) -> (list ops/Op)
+    (let ((pre (fx= (ci x 'mode) 0)) (ckf (fx= (ci x 'ckpt-mode) 1)))
+      (seq (list (when (and ckf (fx= (ci x 'use-fp8) 1) pre)
+                   (fp8-refresh-layer x l t))
+                 (when ckf
+                   (layer-fwd x l (fx+ (cb x l) (sf x 'c-x-in)) -1 (not pre)
+                              nil nil -1 -1 -1))
+                 (layer-bwd-mlp x l first)
+                 (layer-bwd-attn x l first)))))
+
+  ;; Norm gamma of the next layer, or null after the last one.
+  (def- next-g1 ((x TC) (l i64)) -> i64
+    (if (fx< (fx+ l 1) (ci x 'num-layers)) (lw-g1 (layer-w x (fx+ l 1))) -1))
+
+  ;; Frozen reference layers for GRPO, ping-ponging the two gradient buffers.
+  (def- ref-layers ((x TC) (l i64)) -> (list ops/Op) (ref-layers-go x l nil))
+
+  ;; Reference layers onto a reversed accumulator.
+  (def- ref-layers-go ((x TC) (l i64) (acc (list ops/Op))) -> (list ops/Op)
+    (if (fx>= l (ci x 'num-layers))
+      (reverse acc)
+      (let* ((dxa (pp x 'p-dx-buf-a)) (dxb (pp x 'p-dx-buf-b))
+             (even (fx= (fxand l 1) 0)) (ng1 (next-g1 x l)))
+        (ref-layers-go x (fx+ l 1)
+          (push-ops (layer-fwd x l (if even dxa dxb)
+                           (cond ((fx= l (fx- (ci x 'num-layers) 1)) (pp x 'p-h-l))
+                                 (even dxb) (t dxa))
+                           nil nil (fx> l 0) ng1
+                           (if (fx< ng1 0) -1 (lw x 0))
+                           (if (fx< ng1 0) -1 (lw x 3)))
+                    acc)))))
+
+  ;; Reference log-probability chunks over the vocabulary.
+  (def- ref-chunks ((x TC) (r0 i64) (dtgts i64)) -> (list ops/Op)
+    (ref-chunks-go x r0 dtgts nil))
+
+  ;; Reference chunks onto a reversed accumulator. A one-row chunk over a
+  ;; large microbatch is many chunks, and none of them may cost a stack frame.
+  (def- ref-chunks-go ((x TC) (r0 i64) (dtgts i64) (acc (list ops/Op)))
+    -> (list ops/Op)
+    (let ((m (sf x 'm-tok)) (c (sf x 'chunk-rows)))
+      (if (fx>= r0 m)
+        (reverse acc)
+        (let* ((cur (imin c (fx- m r0))) (h (ci x 'hidden-size))
+               (v (ci x 'vocab-size)) (vpad (sf x 'v-pad)))
+          (ref-chunks-go x (fx+ r0 c) dtgts
+            (push-ops (seq (list (gm "ref-lm-head" cur v h 0
+                         (fx+ (pp x 'p-h-final) (fx* (fx* r0 h) 2)) h 1
+                         (fx+ (wm x) (fx* (sf x 'lm-off) 2)) h (hw x 0) vpad 1 1.0 0.0)
+                     (one (ln "train-core" "k_chunked_logprob_only" cur 1 512 0
+                              (list (sp (hw x 0)) (sp dtgts) (sp (pp x 'p-lp-ref))
+                                    (sp (stp x)) (s32 r0) (s32 cur) (s32 v)
+                                    (s32 vpad) (s32 (ci x 'ignore-index)))))))
+                      acc))))))
+
+  ;; Trainable layers forward, each writing the next layer's checkpoint input.
+  (def- fwd-layers ((x TC) (l i64) (lora bool) (save-c bool)) -> (list ops/Op)
+    (fwd-layers-go x l lora save-c nil))
+
+  ;; Forward layers onto a reversed accumulator.
+  (def- fwd-layers-go ((x TC) (l i64) (lora bool) (save-c bool)
+                       (acc (list ops/Op))) -> (list ops/Op)
+    (if (fx>= l (ci x 'num-layers))
+      (reverse acc)
+      (let ((ng1 (next-g1 x l)))
+        (fwd-layers-go x (fx+ l 1) lora save-c
+          (push-ops (layer-fwd x l (fx+ (cb x l) (sf x 'c-x-in))
+                           (if (fx= l (fx- (ci x 'num-layers) 1))
+                             (pp x 'p-h-l)
+                             (fx+ (cb x (fx+ l 1)) (sf x 'c-x-in)))
+                           lora save-c (fx> l 0) ng1
+                           (if (fx< ng1 0) -1 (lw x 0))
+                           (cond ((fx< ng1 0) -1)
+                                 (save-c (fx+ (cb x (fx+ l 1)) (sf x 'c-inv-rms1)))
+                                 (t (lw x 3))))
+                    acc)))))
+
+  ;; Chunked LM head, loss and head backward. The tied embedding gradient
+  ;; accumulates across chunks after the first one of a fresh window.
+  (def- loss-chunks ((x TC) (r0 i64) (dtgts i64) (dlpo i64) (dadv i64)
+                      (dinsc i64) (reset i64)) -> (list ops/Op)
+    (loss-chunks-go x r0 dtgts dlpo dadv dinsc reset nil))
+
+  ;; Loss chunks onto a reversed accumulator, for the same reason the
+  ;; reference chunks use one.
+  (def- loss-chunks-go ((x TC) (r0 i64) (dtgts i64) (dlpo i64) (dadv i64)
+                         (dinsc i64) (reset i64) (acc (list ops/Op)))
+    -> (list ops/Op)
+    (let ((m (sf x 'm-tok)) (c (sf x 'chunk-rows)))
+      (if (fx>= r0 m)
+        (reverse acc)
+        (let* ((cur (imin c (fx- m r0))) (h (ci x 'hidden-size))
+               (v (ci x 'vocab-size)) (vpad (sf x 'v-pad))
+               (pre (fx= (ci x 'mode) 0)) (grpo (fx= (ci x 'mode) 2))
+               (hf (fx+ (pp x 'p-h-final) (fx* (fx* r0 h) 2)))
+               (dhf (fx+ (pp x 'p-dh-final) (fx* (fx* r0 h) 2)))
+               (wlm (fx+ (wm x) (fx* (sf x 'lm-off) 2)))
+               (dlog (hw x (if grpo 1 0))))
+          (loss-chunks-go x (fx+ r0 c) dtgts dlpo dadv dinsc reset
+            (push-ops (seq
+            (list
+              (if grpo
+                (seq (list (gm "lm-head" cur v h 0 hf h 1 wlm h (hw x 0) vpad 1 1.0 0.0)
+                           (one (ln "train-core" "k_chunked_grpo_fwd_bwd" cur 1 512 0
+                                    (list (sp (hw x 0)) (sp dlog) (sp dtgts)
+                                          (sp dlpo) (sp dadv)
+                                          (sp (if (f64> (cf x 'grpo-beta-kl) 0.0)
+                                                (pp x 'p-lp-ref) -1))
+                                          (sp dinsc) (sp (pp x 'p-row-metrics))
+                                          (sp (stp x)) (s32 r0) (s32 cur) (s32 v)
+                                          (s32 vpad) (s32 (ci x 'ignore-index))
+                                          (fa (cf x 'grpo-clip-eps))
+                                          (fa (cf x 'grpo-beta-kl)))))))
+                (seq (list (gm "lm-head" cur v h 0 hf h 1 wlm h dlog vpad 0 1.0 0.0)
+                           (one (ln "train-core" "k_chunked_xent_zloss_fwd_bwd" cur 1 512 0
+                                    (list (sp dlog) (sp dtgts) (sp dinsc)
+                                          (sp (pp x 'p-row-metrics)) (sp (stp x))
+                                          (s32 r0) (s32 cur) (s32 v) (s32 vpad)
+                                          (s32 (ci x 'ignore-index))
+                                          (fa (cf x 'z-loss-coef))))))))
+              (gm "lm-head-dx" cur h v 0 dlog vpad 0 wlm h dhf h 0 1.0 0.0)
+              (when pre
+                (gm "lm-head-dw" v h cur 1 dlog vpad 0 hf h
+                    (fx+ (pf x 'off-grad) (fx* (sf x 'lm-off) 4)) h 1 1.0
+                    (if (and (not (fx= reset 0)) (fx= r0 0)) 0.0 1.0)))))
+                      acc))))))
+
+  ;; Layers backward from the top down.
+  (def- bwd-layers ((x TC) (l i64) (reset i64)) -> (list ops/Op)
+    (bwd-layers-go x l reset nil))
+
+  ;; Backward layers onto a reversed accumulator.
+  (def- bwd-layers-go ((x TC) (l i64) (reset i64) (acc (list ops/Op)))
+    -> (list ops/Op)
+    (if (fx< l 0)
+      (reverse acc)
+      (bwd-layers-go x (fx- l 1) reset (push-ops (layer-bwd x l reset) acc))))
+
+  ;; A whole microbatch: optional window reset, the GRPO reference pass when
+  ;; the KL term needs it, forward, chunked loss, metrics and backward.
+  (def train-microbatch-ops ((c pl/TrainConfig) (p pl/TrainPlan) (slot i64)
+                             (reset i64) (fa3 i64)) -> (list ops/Op)
+    (let* ((x (make-tc c p fa3)) (m (sf x 'm-tok)) (h (ci x 'hidden-size))
+           (v (ci x 'vocab-size)) (eps (cf x 'rms-eps))
+           (pre (fx= (ci x 'mode) 0)) (grpo (fx= (ci x 'mode) 2))
+           (save-c (fx= (ci x 'ckpt-mode) 0)) (in (inb x slot))
+           (dids (fx+ in (sf x 'i-input-ids))) (dtgts (fx+ in (sf x 'i-targets)))
+           (dlpo (if grpo (fx+ in (sf x 'i-lp-old)) -1))
+           (dadv (if grpo (fx+ in (sf x 'i-adv)) -1))
+           (druns (fx+ in (sf x 'i-embed-runs)))
+           (dinsc (fx+ in (sf x 'i-scalars)))
+           (wemb (fx+ (wm x) (fx* (sf x 'emb-off) 2)))
+           (gf (fx+ (wm x) (fx* (sf x 'gamma-f-off) 2)))
+           (embed (lambda ((dst i64)) -> (list ops/Op)
+                    (one (ln "train-core" "k_embed_fwd" m 1 256 0
+                             (list (sp dids) (sp wemb) (sp dst) (s32 m) (s32 h))))))
+           (final-n (rms-fwd (pp x 'p-h-l) gf (pp x 'p-h-final)
+                             (pp x 'p-inv-rms-f) (stp x) m h eps 1)))
+      (seq
+        (list
+          (when (not (fx= reset 0))
+            (seq (list (one (ln "train-core" "k_reset_window_state" 1 1 32 0
+                                (list (sp (pp x 'p-window-accum)) (sp (stp x)))))
+                       (when (and pre (fx= (ci x 'tie-word-embeddings) 0))
+                         (one (ops/op-memset "emb-grad"
+                                             (sp (fx+ (pf x 'off-grad)
+                                                      (fx* (sf x 'emb-off) 4)))
+                                             (fx* (fx* v h) 4) 0 'comp))))))
+          (when (and grpo (f64> (cf x 'grpo-beta-kl) 0.0))
+            (seq (list (embed (pp x 'p-dx-buf-a)) (ref-layers x 0) final-n
+                       (ref-chunks x 0 dtgts))))
+          (embed (fx+ (cb x 0) (sf x 'c-x-in)))
+          (fwd-layers x 0 (not pre) save-c)
+          final-n
+          (loss-chunks x 0 dtgts dlpo dadv dinsc reset)
+          (one (ln "train-core" "k_reduce_row_metrics" 1 1 256 0
+                   (list (sp (pp x 'p-row-metrics)) (sp (pp x 'p-window-accum))
+                         (s32 m))))
+          (rms-bwd pre (pp x 'p-dh-final) -1 (pp x 'p-h-l) (pp x 'p-inv-rms-f)
+                   gf (pp x 'p-dx-buf-a) (lw x 22) -1
+                   (fx+ (pf x 'off-grad) (fx* (sf x 'gamma-f-off) 4)) m h reset)
+          (bwd-layers x (fx- (ci x 'num-layers) 1) reset)
+          (when pre
+            (if (fx= (ci x 'deterministic) 1)
+              (one (ln "train-core" "k_embed_bwd_sorted" 256 1 256 0
+                       (list (sp druns) (sp (pp x 'p-dx-buf-a))
+                             (sp (fx+ (pf x 'off-grad) (fx* (sf x 'emb-off) 4)))
+                             (s32 h))))
+              (one (ln "train-core" "k_embed_bwd_atomic" m 1 256 0
+                       (list (sp dids) (sp (pp x 'p-dx-buf-a))
+                             (sp (fx+ (pf x 'off-grad) (fx* (sf x 'emb-off) 4)))
+                             (s32 m) (s32 h))))))))))
+
+  ;; The four-launch atomic optimizer plus its metrics readback copy. A
+  ;; nonfinite gradient makes validate refuse, so commit changes nothing.
+  (def train-optimizer-ops ((c pl/TrainConfig) (p pl/TrainPlan) (id str)
+                            (slot i64)) -> (list ops/Op)
+    (let* ((x (make-tc c p 0)) (nnd (pf x 'n-nodecay)) (ntr (pf x 'n-train))
+           (gn (imin (fx/ (fx+ (fxshr ntr 2) 255) 256) 4096))
+           (dout (pf x (if (fx= slot 0) 'off-out0 'off-out1)))
+           (sc (osc x slot))
+           (tail (list (fa (cf x 'weight-decay)) (fa (cf x 'adam-beta1))
+                       (fa (cf x 'adam-beta2)) (fa (cf x 'adam-eps)))))
+      (seq
+        (list (one (ln "train-core" "k_flat_grad_norm_part" 256 1 512 0
+                       (list (sp (pf x 'off-grad)) (sp (pp x 'p-norm-partials))
+                             (sp (stp x)) (u64 ntr))))
+              (one (ln "train-core" "k_flat_grad_norm_finish" 1 1 32 0
+                       (append (list (sp (pp x 'p-norm-partials))
+                                     (sp (pp x 'p-window-accum)) (sp sc)
+                                     (sp (stp x)) (sp dout) (s32 (ci x 'mode))
+                                     (fa (cf x 'max-grad-norm)))
+                               tail)))
+              (one (ln "train-core" "k_flat_adamw_validate" gn 1 256 0
+                       (append (list (sp (pf x 'off-w-bf16)) (sp (pf x 'off-w-master))
+                                     (sp (pf x 'off-grad)) (sp (pf x 'off-adam-m))
+                                     (sp (pf x 'off-adam-v)) (sp sc) (sp (stp x))
+                                     (u64 nnd) (u64 ntr))
+                               tail)))
+              (one (ln "train-core" "k_flat_adamw_commit" gn 1 256 0
+                       (append (list (sp (pf x 'off-w-bf16)) (sp (pf x 'off-w-master))
+                                     (sp (pf x 'off-grad)) (sp (pf x 'off-adam-m))
+                                     (sp (pf x 'off-adam-v)) (sp sc) (sp (stp x))
+                                     (sp dout) (u64 nnd) (u64 ntr))
+                               tail)))
+              (one (ops/op-copy-d2h (cat id (if (fx= slot 0) "/pin-out0" "/pin-out1"))
+                                    (sp dout) 80 'comp (map)))))))
+
+  ;; Clears gradients, Adam moments, accumulators and output slots, then
+  ;; initializes the optimizer state. The caller adds the pinned-host fills
+  ;; and the drain, because those name engine objects.
+  (def train-reset-state-ops ((c pl/TrainConfig) (p pl/TrainPlan)) -> (list ops/Op)
+    (let ((x (make-tc c p 0)))
+      (seq (list (one (ops/op-memset "grad" (sp (pf x 'off-grad)) (pf x 'sz-grad) 0 'comp))
+                 (one (ops/op-memset "adam-m" (sp (pf x 'off-adam-m)) (pf x 'sz-adam-m) 0 'comp))
+                 (one (ops/op-memset "adam-v" (sp (pf x 'off-adam-v)) (pf x 'sz-adam-v) 0 'comp))
+                 (one (ops/op-memset "window-accum" (sp (pp x 'p-window-accum)) 64 0 'comp))
+                 (one (ops/op-memset "out0" (sp (pf x 'off-out0)) 128 0 'comp))
+                 (one (ops/op-memset "out1" (sp (pf x 'off-out1)) 128 0 'comp))
+                 (one (ln "train-core" "k_init_optim_state" 1 1 32 0
+                          (list (sp (stp x)))))))))
+
+  ;; Horner evaluation, coefficients highest degree first.
+  (def- poly ((cs (list f64)) (v f64) (acc f64)) -> f64
+    (if (null cs) acc (poly (cdr cs) v (+ (* acc v) (car cs)))))
+
+  ;; Exponential by Cody-Waite reduction, accurate well past f32.
+  (def- fexp ((v f64)) -> f64
+    (let* ((k (int (+ (* v 1.4426950408889634) (if (f64< v 0.0) -0.5 0.5))))
+           (r (- (- v (* (f64 k) 0.6931471803691238))
+                 (* (f64 k) 1.9082149292705877e-10))))
+      (* (pow2i k)
+         (poly (list 2.7557319223985893e-6 2.48015873015873e-5
+                     0.0001984126984126984 0.001388888888888889
+                     0.008333333333333333 0.041666666666666664
+                     0.16666666666666666 0.5 1.0 1.0) r 0.0))))
+
+  ;; Two to an integer power by squaring.
+  (def- pow2i ((k i64)) -> f64
+    (cond ((fx= k 0) 1.0)
+          ((fx< k 0) (/ 1.0 (pow2i (fx- 0 k))))
+          ((fx= (fxand k 1) 0) (let ((h (pow2i (fx/ k 2)))) (* h h)))
+          (t (* 2.0 (pow2i (fx- k 1))))))
+
+  ;; Natural logarithm of a positive value.
+  (def- flog ((v f64)) -> f64
+    (let* ((pr (flog-red v 0)) (m (car pr)) (e (cdr pr))
+           (t1 (/ (- m 1.0) (+ m 1.0))))
+      (+ (* (f64 e) 0.6931471805599453)
+         (* (* 2.0 t1)
+            (poly (list 0.07692307692307693 0.09090909090909091
+                        0.1111111111111111 0.14285714285714285 0.2
+                        0.3333333333333333 1.0) (* t1 t1) 0.0)))))
+
+  ;; Range reduction for the logarithm.
+  (def- flog-red ((v f64) (e i64)) -> (pair f64 i64)
+    (cond ((f64> v 1.4142135623730951) (flog-red (* v 0.5) (fx+ e 1)))
+          ((f64< v 0.7071067811865476) (flog-red (* v 2.0) (fx- e 1)))
+          (t (cons v e))))
+
+  ;; Sine and cosine with an extended pi/2 reduction, because RoPE angles
+  ;; reach the sequence length and an f32 angle would lose them entirely.
+  (def- sincos ((v f64)) -> (pair f64 f64)
+    (let* ((k (int (+ (* v 0.6366197723675814) (if (f64< v 0.0) -0.5 0.5))))
+           (fk (f64 k))
+           (r (- (- (- v (* fk 1.5707963267341256)) (* fk 6.077100506506192e-11))
+                 (* fk 2.0222662487111665e-21)))
+           (r2 (* r r))
+           (sn (* r (poly (list -2.505210838544172e-8 2.7557319223985893e-6
+                                -0.0001984126984126984 0.008333333333333333
+                                -0.16666666666666666 1.0) r2 0.0)))
+           (cs (poly (list -2.755731922398589e-7 2.48015873015873e-5
+                           -0.001388888888888889 0.041666666666666664 -0.5 1.0)
+                     r2 0.0)))
+      (case (fxand k 3)
+        (0 (cons sn cs)) (1 (cons cs (- 0.0 sn)))
+        (2 (cons (- 0.0 sn) (- 0.0 cs))) (else (cons (- 0.0 cs) sn)))))
+
+  ;; Inverse RoPE frequencies, with the smooth scaling when configured.
+  (def- inv-freqs ((x TC) (j i64) (half i64)) -> (list f64)
+    (inv-freqs-go x j half nil))
+
+  ;; Inverse frequencies, accumulated in reverse.
+  (def- inv-freqs-go ((x TC) (j i64) (half i64) (acc (list f64))) -> (list f64)
+    (if (fx>= j half)
+      (reverse acc)
+      (let* ((dh (ci x 'head-dim))
+             (f0 (/ 1.0 (fexp (* (flog (cf x 'rope-theta))
+                                (/ (* 2.0 (f64 j)) (f64 dh))))))
+             (f1 (if (fx= (ci x 'rope-scale-type) 0)
+                   f0
+                   (let* ((omp (f64 (ci x 'rope-orig-max-pos)))
+                          (rfac (cf x 'rope-factor)) (lfac (cf x 'rope-low-freq-fac))
+                          (hfac (cf x 'rope-high-freq-fac))
+                          (wl (/ (* 2.0 3.141592653589793) f0)))
+                     (cond ((f64> wl (/ omp lfac)) (/ f0 rfac))
+                           ((not (f64< wl (/ omp hfac)))
+                            (let ((sm (/ (- (/ omp wl) lfac) (- hfac lfac))))
+                              (+ (* (- 1.0 sm) (/ f0 rfac)) (* sm f0))))
+                           (t f0))))))
+        (inv-freqs-go x (fx+ j 1) half (cons f1 acc)))))
+
+  ;; One table row as f32 words, cosine or sine.
+  (def- rope-row ((fr (list f64)) (t i64) (cos bool)) -> (list int)
+    (rope-row-go fr t cos nil))
+
+  ;; One RoPE row, accumulated in reverse.
+  (def- rope-row-go ((fr (list f64)) (t i64) (cos bool) (acc (list int)))
+    -> (list int)
+    (if (null fr)
+      (reverse acc)
+      (let ((sc (sincos (* (f64 t) (car fr)))))
+        (rope-row-go (cdr fr) t cos
+                     (cons (fxand (f64->f32-bits (if cos (cdr sc) (car sc)))
+                                  4294967295)
+                           acc)))))
+
+  ;; A whole RoPE table.
+  (def- rope-table ((fr (list f64)) (t i64) (n i64) (cos bool)) -> (list int)
+    (rope-table-go fr t n cos nil))
+
+  ;; RoPE rows onto a reversed accumulator. The sequence length decides how
+  ;; many rows there are, so the table cannot spend a stack frame per row.
+  (def- rope-table-go ((fr (list f64)) (t i64) (n i64) (cos bool)
+                       (acc (list int))) -> (list int)
+    (if (fx>= t n)
+      (reverse acc)
+      (rope-table-go fr (fx+ t 1) n cos (push-words (rope-row fr t cos) acc))))
+
+  ;; Pushes words onto a reversed accumulator.
+  (def- push-words ((xs (list int)) (acc (list int))) -> (list int)
+    (if (null xs) acc (push-words (cdr xs) (cons (car xs) acc))))
+
+  ;; Uploads the cosine and sine tables as host payloads. Evaluated at
+  ;; the same angle, the polynomial sine and cosine stay within 6e-8
+  ;; of libm, but that bound covers the polynomial alone and not the
+  ;; whole table: the inverse frequencies come from our own exponential
+  ;; and logarithm, the angle is a product with that frequency, and
+  ;; each entry then rounds to f32. These words therefore aren't
+  ;; claimed as bit-exact libm results, or as a table within 6e-8 of
+  ;; one built from libm frequencies.
+  (def train-rope-ops ((c pl/TrainConfig) (p pl/TrainPlan)) -> (list ops/Op)
+    (let* ((x (make-tc c p 0)) (n (ci x 'seq-len))
+           (half (fx/ (ci x 'head-dim) 2)) (fr (inv-freqs x 0 half))
+           (nb (fx* (fx* n half) 4)))
+      (list (ops/op-copy-h2d "rope-cos" (sp (pp x 'p-cos-tbl)) nb
+                             (rope-table fr 0 n t) 'comp (map))
+            (ops/op-copy-h2d "rope-sin" (sp (pp x 'p-sin-tbl)) nb
+                             (rope-table fr 0 n nil) 'comp (map)))))
+
+  ;; A 32-bit word for a signed value, little-endian in the payload.
+  (def- w32 ((v i64)) -> int (fxand v 4294967295))
+  ;; Words for signed values.
+  (def- words-i ((xs (list i64))) -> (list int) (words-i-go xs nil))
+  ;; Integer words, accumulated in reverse.
+  (def- words-i-go ((xs (list i64)) (acc (list int))) -> (list int)
+    (if (null xs) (reverse acc) (words-i-go (cdr xs) (cons (w32 (car xs)) acc))))
+  ;; Words for floats, each rounded to f32 once.
+  (def- words-f ((xs (list f64))) -> (list int) (words-f-go xs nil))
+  ;; Float words, accumulated in reverse.
+  (def- words-f-go ((xs (list f64)) (acc (list int))) -> (list int)
+    (if (null xs)
+      (reverse acc)
+      (words-f-go (cdr xs)
+                  (cons (fxand (f64->f32-bits (car xs)) 4294967295) acc))))
+  ;; Zero words.
+  (def- zeros ((n i64)) -> (list int) (zeros-go n nil))
+  ;; Zero words, accumulated.
+  (def- zeros-go ((n i64) (acc (list int))) -> (list int)
+    (if (fx<= n 0) acc (zeros-go (fx- n 1) (cons 0 acc))))
+  ;; A 64-bit value as two little-endian words.
+  (def- w64 ((v i64)) -> (list int)
+    (list (w32 v) (fxand (fxshr v 32) 4294967295)))
+
+  ;; Sorts (token . position) pairs by token with a stable 4-pass radix
+  ;; (counting) sort, which is linear in the microbatch and the order the
+  ;; deterministic embedding backward reads its runs in. Tokens are
+  ;; validated nonnegative, so radix order is numeric order and stable
+  ;; passes keep equal tokens in increasing position order.
+  (def- sort-pairs ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (radix-passes xs 0))
+
+  ;; One byte of a nonnegative token.
+  (def- tok-byte ((tok i64) (b i64)) -> i64
+    (fxand (fxshr tok (fx* b 8)) 255))
+
+  ;; Four least-significant-first radix passes.
+  (def- radix-passes ((xs (list (pair i64 i64))) (b i64)) -> (list (pair i64 i64))
+    (if (fx>= b 4)
+      xs
+      (radix-passes (radix-pass xs b) (fx+ b 1))))
+
+  ;; Counts bucket occurrences for one pass.
+  (def- bucket-counts ((xs (list (pair i64 i64))) (b i64) (m (map i64 i64)))
+    -> (map i64 i64)
+    (if (null xs)
+      m
+      (let ((k (tok-byte (car (car xs)) b)))
+        (bucket-counts (cdr xs) b
+                       (map-put m k (fx+ (map-get-or m k 0) 1))))))
+
+  ;; Exclusive offsets from bucket counts over 256 buckets.
+  (def- bucket-offsets ((m (map i64 i64)) (i i64) (acc i64) (o (map i64 i64)))
+    -> (map i64 i64)
+    (if (fx>= i 256)
+      o
+      (bucket-offsets m (fx+ i 1) (fx+ acc (map-get-or m i 0))
+                      (map-put o i acc))))
+
+  ;; Stable scatter of pairs into a map by output index.
+  (def- radix-scatter ((xs (list (pair i64 i64))) (b i64)
+                       (cur (map i64 i64)) (out (map i64 (pair i64 i64))))
+    -> (map i64 (pair i64 i64))
+    (if (null xs)
+      out
+      (let* ((k (tok-byte (car (car xs)) b)) (at (map-get-or cur k 0)))
+        (radix-scatter (cdr xs) b
+                       (map-put cur k (fx+ at 1))
+                       (map-put out at (car xs))))))
+
+  ;; One stable counting pass.
+  (def- radix-pass ((xs (list (pair i64 i64))) (b i64)) -> (list (pair i64 i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((off (bucket-offsets (bucket-counts xs b (map)) 0 0 (map))))
+        (pairs-from (radix-scatter xs b off (map)) 0 (len xs)))))
+
+  ;; Materializes a sparse index map as a list in index order.
+  (def- pairs-from ((m (map i64 (pair i64 i64))) (i i64) (n i64))
+    -> (list (pair i64 i64))
+    (pairs-from-go m i n nil))
+
+  ;; Pair materialization, accumulated in reverse.
+  (def- pairs-from-go ((m (map i64 (pair i64 i64))) (i i64) (n i64)
+                       (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx>= i n)
+      (reverse acc)
+      (pairs-from-go m (fx+ i 1) n (cons (map-get-or m i (cons 0 0)) acc))))
+
+  ;; Unique tokens, run offsets and sorted positions from sorted pairs.
+  (def- run-parts ((xs (list (pair i64 i64))) (i i64) (prev i64)
+                    (ut (list i64)) (ro (list i64)) (ps (list i64)))
+    -> (list (list i64))
+    (if (null xs)
+      (list (reverse ut) (reverse (cons i ro)) (reverse ps))
+      (let ((new (or (fx= i 0) (not (fx= (car (car xs)) prev)))))
+        (run-parts (cdr xs) (fx+ i 1) (car (car xs))
+                   (if new (cons (car (car xs)) ut) ut)
+                   (if new (cons i ro) ro)
+                   (cons (cdr (car xs)) ps)))))
+
+  ;; Embedding runs for one microbatch, in the device layout.
+  (def- embed-runs ((ids (list i64))) -> (list int)
+    (let* ((pairs (sort-pairs (index-pairs ids 0)))
+           (parts (run-parts pairs 0 -1 nil nil nil)))
+      (words-i (append (list (len (at parts 0)))
+                       (append (at parts 0) (append (at parts 1) (at parts 2)))))))
+
+  ;; Tokens paired with their positions.
+  (def- index-pairs ((xs (list i64)) (i i64)) -> (list (pair i64 i64))
+    (index-pairs-go xs i nil))
+
+  ;; Indexed tokens, accumulated in reverse.
+  (def- index-pairs-go ((xs (list i64)) (i i64) (acc (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (if (null xs)
+      (reverse acc)
+      (index-pairs-go (cdr xs) (fx+ i 1) (cons (cons (car xs) i) acc))))
+
+  ;; Pads a word list to a byte length with zeros.
+  (def- pad-words ((xs (list int)) (bytes i64)) -> (list int)
+    (append xs (zeros (fx- (fx/ bytes 4) (len xs)))))
+
+  ;; One staged input slot: ids, targets, GRPO floats, embedding runs and
+  ;; the scalar block, padded to the slot size the plan carved. Untouched
+  ;; regions stay zero, as the pinned buffer starts.
+  (def train-input-words ((c pl/TrainConfig) (p pl/TrainPlan) (ids (list i64))
+                          (tg (list i64)) (lpo (list f64)) (adv (list f64))
+                          (lr f64) (wid i64) (vtot i64) (reset i64)) -> (list int)
+    (let* ((x (make-tc c p 0)) (m (sf x 'm-tok)) (grpo (fx= (ci x 'mode) 2))
+           (head (append (words-i ids)
+                         (append (words-i tg)
+                                 (if grpo
+                                   (append (words-f lpo) (words-f adv))
+                                   nil))))
+           (runs (if (and (fx= (ci x 'mode) 0) (fx= (ci x 'deterministic) 1))
+                   (embed-runs ids)
+                   nil))
+           (body (pad-words (append head runs) (sf x 'i-scalars)))
+           (scalars (seq-w (list (list (fxand (f64->f32-bits lr) 4294967295)
+                                       (fxand (f64->f32-bits
+                                                (if (fx> vtot 0) (/ 1.0 (f64 vtot)) 0.0))
+                                              4294967295))
+                                 (w64 wid) (w64 vtot) (list (w32 reset) 0)))))
+      (pad-words (append body scalars) (sf x 'i-total-bytes))))
+
+  ;; Flattens word lists.
+  (def- seq-w ((xs (list (list int)))) -> (list int) (seq-w-go xs nil))
+
+  ;; Word lists onto a reversed accumulator.
+  (def- seq-w-go ((xs (list (list int))) (acc (list int))) -> (list int)
+    (if (null xs) (reverse acc) (seq-w-go (cdr xs) (push-words (car xs) acc))))
+
+  ;; Optimizer scalars for one window, in the 64-byte device block.
+  (def train-opt-scalar-words ((lr f64) (wid i64) (vtot i64)) -> (list int)
+    (pad-words (seq-w (list (list (fxand (f64->f32-bits lr) 4294967295) 0)
+                            (w64 wid) (w64 vtot)))
+               64))
+
+  ;; Lossless 64-bit xor of exact integers, for per-tensor seeds.
+  (def- xor64 ((a int) (b int)) -> int
+    (let* ((m 4294967296) (au (mod a 18446744073709551616))
+           (bu (mod b 18446744073709551616)))
+      (+ (* (fxxor (ops/narrow-int (/ au m)) (ops/narrow-int (/ bu m))) m)
+         (fxxor (ops/narrow-int (mod au m)) (ops/narrow-int (mod bu m))))))
+
+  ;; Quantizes one staged BF16 projection into both FP8 layouts.
+  (def train-quant-staged-ops ((c pl/TrainConfig) (p pl/TrainPlan) (l i64)
+                               (i i64)) -> (list ops/Op)
+    (let* ((x (make-tc c p 0)) (h (ci x 'hidden-size)) (iw (ci x 'intermediate-size))
+           (qd (sf x 'q-dim)) (qkvd (sf x 'qkv-dim))
+           (rows (cond ((fx= i 0) qkvd) ((fx= i 2) (fx* 2 iw)) (t h)))
+           (cols (cond ((fx= i 1) qd) ((fx= i 3) iw) (t h)))
+           (foff (sf x (cond ((fx= i 0) 'fp8-qkv-off) ((fx= i 1) 'fp8-o-off)
+                             ((fx= i 2) 'fp8-gu-off) (t 'fp8-down-off))))
+           (tmp (pf x 'off-work)))
+      (seq (list (red-amax tmp (wamax x l i) (fx* rows cols))
+                 (tquant nil t tmp (wfp8 x l foff) (wfp8t x l foff)
+                         (wamax x l i) (winv x l i) -1 rows cols)))))
+
+  ;; Base tensor initialization, streaming adapter-mode FP8 projections
+  ;; through the work buffer because no BF16 copy of them exists.
+  (def- init-base ((x TC) (rows (list (pair i64 i64))) (i i64) (seed int)
+                    (bf16 bool) (fp8-lora bool) (dst i64) (lo i64)
+                    (start2d i64)) -> (list ops/Op)
+    (init-base-go x rows i seed bf16 fp8-lora dst lo start2d nil))
+
+  ;; Base initialization onto a reversed accumulator.
+  (def- init-base-go ((x TC) (rows (list (pair i64 i64))) (i i64) (seed int)
+                      (bf16 bool) (fp8-lora bool) (dst i64) (lo i64)
+                      (start2d i64) (acc (list ops/Op))) -> (list ops/Op)
+    (if (null rows)
+      (reverse acc)
+      (let* ((off (car (car rows))) (nel (cdr (car rows)))
+             (is-n (if (fx< off (sf x 'emb-off)) 1 0))
+             (g (imin (fx/ (fx+ nel 255) 256) 4096))
+             (sd (xor64 seed (* (+ i 1) 11400714819323198485))))
+        (init-base-go x (cdr rows) (fx+ i 1) seed bf16 fp8-lora dst lo start2d
+          (push-ops
+          (cond
+            ((and fp8-lora (fx>= off (sf x 'layers-decay-base)))
+             (let ((k (fx- i start2d)))
+               (seq (list (one (ln "train-core" "k_init_slice_bf16" g 1 256 0
+                                   (list (sp (pf x 'off-work)) (u64 nel) (u64 sd)
+                                         (fa 0.02) (s32 0))))
+                          (train-quant-staged-ops (tc-c x) (tc-p x) (fx/ k 4)
+                                                  (fxmod k 4))))))
+            (bf16
+             (one (ln "train-core" "k_init_slice_bf16" g 1 256 0
+                      (list (sp (fx+ dst (fx* off 2))) (u64 nel) (u64 sd)
+                            (fa 0.02) (s32 is-n)))))
+            (t
+             (one (ln "train-core" "k_init_slice_f32" g 1 256 0
+                      (list (sp (fx+ dst (fx* off 2))) (sp (fx+ lo (fx* off 2)))
+                            (u64 nel) (u64 sd) (fa 0.02) (s32 is-n))))))
+            acc)))))
+
+  ;; LoRA A matrices get random values and B matrices stay zero, which is
+  ;; what makes a fresh adapter an identity.
+  (def- init-lora ((x TC) (rows (list (pair i64 i64))) (i i64) (seed int))
+    -> (list ops/Op)
+    (init-lora-go x rows i seed nil))
+
+  ;; LoRA initialization onto a reversed accumulator.
+  (def- init-lora-go ((x TC) (rows (list (pair i64 i64))) (i i64) (seed int)
+                      (acc (list ops/Op))) -> (list ops/Op)
+    (if (null rows)
+      (reverse acc)
+      (let ((sl (fxmod i 11)))
+        (init-lora-go x (cdr rows) (fx+ i 1) seed
+          (push-ops
+          (if (or (fx= sl 0) (fx= sl 4) (fx= sl 6) (fx= sl 9))
+            (let ((off (car (car rows))) (nel (cdr (car rows))))
+              (one (ln "train-core" "k_init_slice_f32"
+                       (imin (fx/ (fx+ nel 255) 256) 4096) 1 256 0
+                       (list (sp (fx+ (pf x 'off-w-bf16) (fx* off 2)))
+                             (sp (fx+ (pf x 'off-w-master) (fx* off 2)))
+                             (u64 nel)
+                             (u64 (xor64 seed (* (+ i 10001) 13787848793156543929)))
+                             (fa 0.02) (s32 0)))))
+            nil)
+            acc)))))
+
+  ;; Weight initialization from a seed, after zeroing every padded region.
+  (def train-init-weights-ops ((c pl/TrainConfig) (p pl/TrainPlan) (seed int))
+    -> (list ops/Op)
+    (let* ((x (make-tc c p 0)) (pre (fx= (ci x 'mode) 0))
+           (fp8-lora (and (not pre) (fx= (ci x 'use-fp8) 1)))
+           (tables (pl/train-tensor-tables c p))
+           (start2d (if (fx= (ci x 'tie-word-embeddings) 1) 1 2))
+           (zero (lambda ((n str) (k sym) (sz sym)) -> (list ops/Op)
+                   (when (fx> (pf x sz) 0)
+                     (one (ops/op-memset n (sp (pf x k)) (pf x sz) 0 'comp))))))
+      (if pre
+        (seq (list (zero "w-bf16" 'off-w-bf16 'sz-w-bf16)
+                   (zero "w-master" 'off-w-master 'sz-w-master)
+                   (init-base x (car tables) 0 seed nil nil (pf x 'off-w-bf16)
+                              (pf x 'off-w-master) start2d)))
+        (seq (list (zero "w-base" 'off-w-base 'sz-w-base)
+                   (zero "w-bf16" 'off-w-bf16 'sz-w-bf16)
+                   (zero "w-master" 'off-w-master 'sz-w-master)
+                   (init-base x (car tables) 0 seed t fp8-lora (wm x) -1 start2d)
+                   (init-lora x (cdr tables) 0 seed))))))
+
+  ;; Unit FP8 inverse scales for a fresh adapter engine, whose projections
+  ;; have not been loaded yet.
+  (def train-fp8-scales-one-ops ((c pl/TrainConfig) (p pl/TrainPlan))
+    -> (list ops/Op)
+    (let ((x (make-tc c p 0)))
+      (if (fx= (ci x 'use-fp8) 0)
+        nil
+        (one (ops/op-copy-h2d "fp8-scales-one" (sp (winv x 0 0))
+                              (fx* 16 (ci x 'num-layers))
+                              (ones (fx* 4 (ci x 'num-layers))) 'comp (map))))))
+
+  ;; F32 one, repeated.
+  (def- ones ((n i64)) -> (list int) (ones-go n nil))
+
+  ;; Unit scales, accumulated.
+  (def- ones-go ((n i64) (acc (list int))) -> (list int)
+    (if (fx<= n 0) acc (ones-go (fx- n 1) (cons 1065353216 acc))))
+
+  ;; Realistic values for library tuning on large models. The engine
+  ;; restores the slab afterwards, so tuning never leaks into training.
+  (def train-warmup-seed-ops ((c pl/TrainConfig) (p pl/TrainPlan))
+    -> (list ops/Op)
+    (let* ((x (make-tc c p 0))
+           (wn (fxshr (pf x (if (fx= (ci x 'mode) 0) 'sz-w-bf16 'sz-w-base)) 1))
+           (an (fxshr (pf x 'sz-work) 1))
+           (fill (lambda ((dst i64) (n i64) (sd i64)) -> (list ops/Op)
+                   (when (fx> n 0)
+                     (one (ln "train-core" "k_init_slice_bf16" 4096 1 256 0
+                              (list (sp dst) (u64 n) (u64 sd) (fa 0.02) (s32 0))))))))
+      (seq (list (fill (wm x) wn 1337) (fill (pf x 'off-work) an 7331)))))
+)
