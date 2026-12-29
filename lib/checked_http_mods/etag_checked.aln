@@ -1,0 +1,410 @@
+;;; Pure, zero-GC strict HTTP entity-tag validator, comparator, If-Match / If-None-Match matcher and emitter
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, no imports, self-tail loops only).
+;;;
+;;; Grammar (RFC 9110 sections 8.8.3, 13.1.1, 13.1.2 and 5.6.1):
+;;;   entity-tag = [ "W/" ] DQUOTE *etagc DQUOTE      ; "W/" is case sensitive
+;;;   etagc      = %x21 / %x23-7E / obs-text          ; obs-text = %x80-FF, refused without its flag
+;;;   list       = "*" / entity-tag *( OWS "," OWS entity-tag )
+;;; - A backslash is an ordinary etagc: an entity-tag has no escapes, so `"a\"` is complete.
+;;; - A list needs at least one tag or the `*`. Only with flag 16 (FLAG_ALLOW_EMPTY_ELEMENTS) is a list of only empty
+;;;   elements, such as `,` or `, ,`, -3; with flags 0 both are -13 at the first comma. With flag 16 a list that gives -3
+;;;   holds no tag at all and matches nothing; a recipient must treat it as "no match" (RFC 9110 section 5.6.1). Without
+;;;   that flag, -3 may also be a trailing comma, as in `"a",`.
+;;; - Space and tab may surround the commas of a list. At either end of the text they need FLAG_ALLOW_WS_TRIM.
+;;; Flags; any other bit is -1:
+;;;   1  FLAG_ALLOW_WEAK            accept the `W/` prefix
+;;;   2  FLAG_ALLOW_WS_TRIM         ignore spaces and tabs at both ends of the text
+;;;   4  FLAG_FORBID_EMPTY_TAG      refuse `""`
+;;;   8  FLAG_ALLOW_OBS_TEXT        accept the bytes 0x80..0xFF inside a tag
+;;;   16 FLAG_ALLOW_EMPTY_ELEMENTS  ignore empty list elements, as in `"a",,"b",`; no effect outside lists
+;;; Budgets, both >= 0: `max-len` bytes in `[start, end)`, trimmed bytes included, and `max-tags` tags in a list.
+;;; Empty elements and `*` are not counted.
+;;;
+;;; Error codes. The length budget comes first, then the scan goes left to right and the first failure wins.
+;;; Offsets are absolute.
+;;;   -1  bad bounds, budgets, flags, target, `is-weak`, `wp` or meta buffer (offset -1)
+;;;   -2  longer than `max-len` (offset `start + max-len`), whatever the bytes are
+;;;   -3  `end` reached where a tag is due (offset `end`), also when a list has only empty elements (flag 16)
+;;;   -4  `w`, or `W` without a `/` after it (offset of the letter)
+;;;   -5  other byte where a tag or, after `W/`, its opening quote is due; `end` directly after `W/`
+;;;   -6  space, control byte or DEL inside a tag; the emitter also reports `"` this way
+;;;   -7  byte 0x80..0xFF inside a tag without FLAG_ALLOW_OBS_TEXT
+;;;   -8  tag never closed (offset `end`)
+;;;   -9  `""` under FLAG_FORBID_EMPTY_TAG (offset of the closing quote)
+;;;   -10 `W/` without FLAG_ALLOW_WEAK (offset of the `W`)
+;;;   -11 byte after a complete tag or `*`, such as white space at the end without FLAG_ALLOW_WS_TRIM
+;;;   -12 `*` next to another element: offset of the comma after a leading `*`, or of a later `*`
+;;;   -13 empty list element (offset of the comma that ends it); a trailing comma is -3
+;;;   -14 more than `max-tags` tags (offset of the first one too many, before its text is looked at)
+;;;   -15 the tag does not fit (only from `etag-emit-check`)
+;;;
+;;; Meta buffer (one caller-owned `!i64-vec` of at least 10 slots, reusable without clearing):
+;;; [0] weak (0/1), [1] offset after the opening quote, [2] bytes between the quotes, [3] length without the trimmed
+;;; bytes, [4] some tag has a byte 0x80..0xFF (0/1), [5] tags, [6] `*` (0/1), [7] flags, [8] error code or 0,
+;;; [9] error offset, or -1 when there is none. In a list, slots 0..2 describe the first tag; for `*` they are
+;;; 0, -1, -1. `etag-list-matches-into` adds 32 to slot 7 when the target matches, which no validator does, so
+;;; `etag-meta-matched?` is never true for a buffer that was only validated. Every call rewrites these ten; on error
+;;; slots 0..7 are -1. Slots from 10 on are never touched. A buffer under 10 slots is left as it is, and
+;;; `etag-meta-rc` reports -1 for it.
+;;;
+;;; `etag-emit-into` needs distinct source and destination buffers. Encoding a buffer onto itself is not supported.
+;;; `etag-parse` and the list parser in lib/web/http_cond.aln (from line 266) read the same grammar from strings; a
+;;; change to the grammar here belongs there too.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module etag_checked
+  (export FLAG_ALLOW_WEAK FLAG_ALLOW_WS_TRIM FLAG_FORBID_EMPTY_TAG FLAG_ALLOW_OBS_TEXT FLAG_ALLOW_EMPTY_ELEMENTS
+          etag-meta-new etag-meta-rc etag-meta-matched? etag-err-msg
+          etag-validate-into etag-validate etag-valid?
+          etag-list-validate-into etag-strong-match? etag-weak-match? etag-list-matches-into
+          etag-wire-size etag-emit-check etag-emit-into)
+
+  ;; ============================================================================
+  ;; 1. Flags, bytes and the meta buffer
+  ;; ============================================================================
+
+  ;; Accept weak tags.
+  (def FLAG_ALLOW_WEAK () -> i64 1)
+  ;; Ignore spaces and tabs at both ends of the text.
+  (def FLAG_ALLOW_WS_TRIM () -> i64 2)
+  ;; Refuse the empty tag `""`.
+  (def FLAG_FORBID_EMPTY_TAG () -> i64 4)
+  ;; Accept the bytes 0x80..0xFF inside a tag.
+  (def FLAG_ALLOW_OBS_TEXT () -> i64 8)
+  ;; Ignore empty list elements.
+  (def FLAG_ALLOW_EMPTY_ELEMENTS () -> i64 16)
+
+  ;; True iff `flags` has `bit`.
+  (def- flag? ((flags i64) (bit i64)) -> bool
+    (not (fx= (fxand flags bit) 0)))
+
+  ;; Byte `i` of the text that stops at `end`, or -1 from `end` on, so no caller can look past its span.
+  (def- peek ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (fx< i end) (u8-vec-ref buf i) -1))
+
+  ;; Fresh meta buffer, all -1 (reads as an error until it is filled).
+  (def etag-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Result code held in `w`: 0 or a negative error (-1 for a short buffer or an impossible code). A foreign slot can
+  ;; hold a full 64-bit word: `fx` operations trap on it and binding it, even for `fixnump`, allocates, so the `u64`
+  ;; range check comes first.
+  (def etag-meta-rc ((w &i64-vec)) -> i64
+    (cond
+      ((fx< (i64-vec-len w) 10) -1)
+      ((u64< (u64+ (i64-vec-ref w 8) 14) 15) (i64-vec-ref w 8))
+      (t -1)))
+
+  ;; True iff `w` holds the result of an `etag-list-matches-into` whose target matched.
+  (def etag-meta-matched? ((w &i64-vec)) -> bool
+    (if (not (fx= (etag-meta-rc w) 0)) nil (and (u64< (i64-vec-ref w 7) 64) (fx>= (i64-vec-ref w 7) 32))))
+
+  ;; Store the tag in slots 0..2.
+  (def- put-tag ((w !i64-vec) (weak i64) (o i64) (n i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set w 0 weak) 1 o) 2 n))
+
+  ;; Store slots 3..7.
+  (def- put-rest ((w !i64-vec) (size i64) (obs i64) (tags i64) (star i64) (flags i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set w 3 size) 4 obs) 5 tags) 6 star) 7 flags))
+
+  ;; Store the result code and the error offset.
+  (def- put-rc ((w !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set w 8 rc) 9 off))
+
+  ;; Record error `rc` at offset `off`.
+  (def- fail ((w !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (put-rc (put-rest (put-tag w -1 -1 -1) -1 -1 -1 -1 -1) rc off))
+
+  ;; ============================================================================
+  ;; 2. One tag. The scanners return an offset, or `-(offset * 16 + n)` for error code `-n`; a scanned tag gives
+  ;;    twice the offset after its closing quote, plus 1 when it has a byte 0x80..0xFF.
+  ;; ============================================================================
+
+  ;; Pack error `-n` at `off` (buffer lengths keep this far below 2^60).
+  (def- fault ((off i64) (n i64)) -> i64
+    (fx- (fx+ (fx* off 16) n)))
+
+  ;; Record a packed error. Unusable arguments are packed at offset 0, which no other failure can produce.
+  (def- fail-packed ((w !i64-vec) (r i64)) -> !i64-vec
+    (if (fx= r -1) (fail w -1 -1)
+      (let ((x (fx- r))) (fail w (fx- (fxand x 15)) (fxshr x 4)))))
+
+  ;; Result code of a scan: 0, or the negative error.
+  (def- rc-of ((r i64)) -> i64
+    (if (fx< r 0) (fx- (fxand (fx- r) 15)) 0))
+
+  ;; First offset from `p` on that holds neither a space nor a tab, at most `end`.
+  (def- skip-ws ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (decreases (fx- end p))
+    (let ((b (peek buf p end)))
+      (if (or (fx= b 32) (fx= b 9)) (skip-ws buf (fx+ p 1) end) p)))
+
+  ;; `p`, or the first offset after white space when `flags` ignore it.
+  (def- trim ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (if (flag? flags 2) (skip-ws buf p end) p))
+
+  ;; Error number for byte `b` between the quotes, or 0 for an etagc that `flags` accept.
+  (def- etagc-error ((b i64) (flags i64)) -> i64
+    (cond
+      ((fx>= b 128) (if (flag? flags 8) 0 7))
+      ((or (fx<= b 32) (fx= b 34) (fx= b 127)) 6)
+      (t 0)))
+
+  ;; Scan the bytes of a tag from `p` on, up to and including the closing quote.
+  (def- body-loop ((buf &u8-vec) (p i64) (end i64) (flags i64) (obs i64)) -> i64
+    (decreases (fx- end p))
+    (let ((b (peek buf p end)))
+      (cond
+        ((fx= b 34) (fx+ (fx* 2 (fx+ p 1)) obs))
+        ((fx< b 0) (fault p 8))
+        (t
+         (let ((e (etagc-error b flags)))
+           (if (fx> e 0) (fault p e) (body-loop buf (fx+ p 1) end flags (if (fx>= b 128) 1 obs))))))))
+
+  ;; Offset after the opening quote of the tag due at `p`.
+  (def- open-tag ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (let ((b (peek buf p end)))
+      (cond
+        ((fx= b 34) (fx+ p 1))
+        ((fx< b 0) (fault p 3))
+        ((and (fx= b 87) (fx= (peek buf (fx+ p 1) end) 47))
+         (cond
+           ((not (flag? flags 1)) (fault p 10))
+           ((fx= (peek buf (fx+ p 2) end) 34) (fx+ p 3))
+           (t (fault (fx+ p 2) 5))))
+        ((or (fx= b 87) (fx= b 119)) (fault p 4))
+        (t (fault p 5)))))
+
+  ;; Scan the tag due at `p`.
+  (def- scan-tag ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (let ((o (open-tag buf p end flags)))
+      (cond
+        ((fx< o 0) o)
+        ((and (flag? flags 4) (fx= (peek buf o end) 34)) (fault o 9))
+        (t (body-loop buf o end flags 0)))))
+
+  ;; 1 when the valid tag at `p` is weak, else 0.
+  (def- weak-at ((buf &u8-vec) (p i64)) -> i64
+    (if (fx= (u8-vec-ref buf p) 87) 1 0))
+
+  ;; Offset after the opening quote of the valid tag at `p`.
+  (def- body-at ((buf &u8-vec) (p i64)) -> i64
+    (fx+ p (fx+ 1 (fx* 2 (weak-at buf p)))))
+
+  ;; Bytes between the quotes of the tag scanned as `r` whose first byte is at `o`.
+  (def- body-size ((r i64) (o i64)) -> i64
+    (fx- (fx- (fxshr r 1) 1) o))
+
+  ;; True iff `[start, end)` lies in a buffer of `blen` bytes.
+  (def- span-ok? ((blen i64) (start i64) (end i64)) -> bool
+    (and (fx>= start 0) (fx<= start end) (fx<= end blen)))
+
+  ;; True iff `flags` has only known bits.
+  (def- flags-ok? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 31)))
+
+  ;; Scan `buf[start..end)` as exactly one tag.
+  (def- scan-one ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)) -> i64
+    (cond
+      ((or (not (span-ok? (u8-vec-len buf) start end)) (fx< max-len 0) (not (flags-ok? flags))) -1)
+      ((fx> (fx- end start) max-len) (fault (fx+ start max-len) 2))
+      (t
+       (let ((r (scan-tag buf (trim buf start end flags) end flags)))
+         (if (fx< r 0) r
+           (let ((z (trim buf (fxshr r 1) end flags)))
+             (if (fx< z end) (fault z 11) r)))))))
+
+  ;; Validate `buf[start..end)` as one entity-tag and fill the first ten slots of `w`. Allocates nothing.
+  (def etag-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64) (w !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len w) 10) w
+      (let ((r (scan-one buf start end max-len flags)))
+        (if (fx< r 0) (fail-packed w r)
+          (let* ((p (trim buf start end flags)) (o (body-at buf p)))
+            (put-rc (put-rest (put-tag w (weak-at buf p) o (body-size r o)) (fx- (fxshr r 1) p) (fxand r 1) 1 0 flags)
+                    0 -1))))))
+
+  ;; Result code only: 0 or a negative error. Allocates nothing.
+  (def etag-validate ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)) -> i64
+    (rc-of (scan-one buf start end max-len flags)))
+
+  ;; True iff `etag-validate` returns 0.
+  (def etag-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)) -> bool
+    (fx>= (scan-one buf start end max-len flags) 0))
+
+  ;; ============================================================================
+  ;; 3. Comparison and lists
+  ;; ============================================================================
+
+  ;; True iff `a[i..i+n)` equals `b[j..j+n)`.
+  (def- same-bytes? ((a &u8-vec) (i i64) (b &u8-vec) (j i64) (n i64)) -> bool
+    (decreases n)
+    (cond
+      ((fx<= n 0) t)
+      ((fx= (u8-vec-ref a i) (u8-vec-ref b j)) (same-bytes? a (fx+ i 1) b (fx+ j 1) (fx- n 1)))
+      (t nil)))
+
+  ;; True iff both texts are one valid tag with equal bytes between the quotes and at most `max-weak` are weak.
+  (def- pair-match? ((a &u8-vec) (a-start i64) (a-end i64) (b &u8-vec) (b-start i64) (b-end i64) (max-len i64)
+                     (flags i64) (max-weak i64)) -> bool
+    (let ((ra (scan-one a a-start a-end max-len flags)) (rb (scan-one b b-start b-end max-len flags)))
+      (if (or (fx< ra 0) (fx< rb 0)) nil
+        (let* ((p (trim a a-start a-end flags)) (q (trim b b-start b-end flags)) (i (body-at a p)) (j (body-at b q))
+               (n (body-size ra i)))
+          (and (fx<= (fx+ (weak-at a p) (weak-at b q)) max-weak)
+               (fx= n (body-size rb j))
+               (same-bytes? a i b j n))))))
+
+  ;; Strong comparison (RFC 9110 section 8.8.3.2): equal and neither is weak. False when either text is not one valid
+  ;; tag under `max-len` and `flags`. Allocates nothing.
+  (def etag-strong-match? ((a &u8-vec) (a-start i64) (a-end i64) (b &u8-vec) (b-start i64) (b-end i64) (max-len i64)
+                           (flags i64)) -> bool
+    (pair-match? a a-start a-end b b-start b-end max-len flags 0))
+
+  ;; Weak comparison: equal, whether or not either is weak. False when either text is not one valid tag under
+  ;; `max-len` and `flags`. Allocates nothing.
+  (def etag-weak-match? ((a &u8-vec) (a-start i64) (a-end i64) (b &u8-vec) (b-start i64) (b-end i64) (max-len i64)
+                         (flags i64)) -> bool
+    (pair-match? a a-start a-end b b-start b-end max-len flags 2))
+
+  ;; Record the valid list tag at `p` that ends at `q`, the first one when `tags` is 0, and compare it with the `n`
+  ;; bytes `tb[j..)`. `strict` is 0 for weak comparison, 1 for strong comparison, and 2 when the target is weak too.
+  (def- note-tag ((w !i64-vec) (buf &u8-vec) (p i64) (q i64) (obs i64) (tags i64) (tb &u8-vec) (j i64) (n i64)
+                  (strict i64)) -> !i64-vec
+    (let* ((weak (weak-at buf p)) (o (body-at buf p)) (k (fx- (fx- q 1) o))
+           (hit (and (fx= k n) (fx<= (fx+ strict weak) 1) (same-bytes? buf o tb j n)))
+           ((w1 !i64-vec) (if (fx= tags 0) (put-tag w weak o k) w))
+           ((w2 !i64-vec) (if (fx= obs 1) (i64-vec-set w1 4 1) w1)))
+      (if hit (i64-vec-set w2 7 32) w2)))
+
+  ;; Scan list elements from `p` on, the offset after the previous comma or tag. `due` is 1 when an element is due
+  ;; and 0 after a tag; `s` is where the list starts. `tb`, `j`, `n` and `strict` are for `note-tag`.
+  (def- list-loop ((buf &u8-vec) (p i64) (end i64) (s i64) (due i64) (tags i64) (max-tags i64) (flags i64)
+                   (tb &u8-vec) (j i64) (n i64) (strict i64) (w !i64-vec)) -> !i64-vec
+    (decreases (fx- end p))
+    (let* ((q (skip-ws buf p end)) (b (peek buf q end)))
+      (cond
+        ((fx< b 0)
+         (cond
+           ((and (fx= due 1) (or (fx= tags 0) (not (flag? flags 16)))) (fail w -3 end))
+           ((and (fx< p end) (not (flag? flags 2))) (fail w -11 p))
+           (t (i64-vec-set (i64-vec-set w 3 (fx- p s)) 5 tags))))
+        ((fx= due 0)
+         (if (fx= b 44) (list-loop buf (fx+ q 1) end s 1 tags max-tags flags tb j n strict w) (fail w -11 q)))
+        ((fx= b 44)
+         (if (flag? flags 16) (list-loop buf (fx+ q 1) end s 1 tags max-tags flags tb j n strict w) (fail w -13 q)))
+        ((fx= b 42) (fail w -12 q))
+        ((fx>= tags max-tags) (fail w -14 q))
+        (t
+         (let ((r (scan-tag buf q end flags)))
+           (if (fx< r 0) (fail-packed w r)
+             (let ((e (fxshr r 1)))
+               (list-loop buf e end s 0 (fx+ tags 1) max-tags flags tb j n strict
+                          (note-tag w buf q e (fxand r 1) tags tb j n strict)))))))))
+
+  ;; Finish a list that starts with the `*` before `p`.
+  (def- star-list ((buf &u8-vec) (p i64) (end i64) (flags i64) (w !i64-vec)) -> !i64-vec
+    (let* ((q (skip-ws buf p end)) (b (peek buf q end)))
+      (cond
+        ((fx= b 44) (fail w -12 q))
+        ((fx>= b 0) (fail w -11 q))
+        ((and (fx< p end) (not (flag? flags 2))) (fail w -11 p))
+        (t (put-rc (put-rest (put-tag w 0 -1 -1) 1 0 0 1 32) 0 -1)))))
+
+  ;; Scan the list `buf[start..end)` against the target bytes. Slot 7 is 32 when they match, or 0.
+  (def- scan-list ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-tags i64) (flags i64)
+                   (tb &u8-vec) (j i64) (n i64) (strict i64) (w !i64-vec)) -> !i64-vec
+    (if (fx> (fx- end start) max-len) (fail w -2 (fx+ start max-len))
+      (let* ((s (trim buf start end flags)) (b (peek buf s end)))
+        (cond
+          ((fx= b 42) (star-list buf (fx+ s 1) end flags w))
+          ((or (fx= b 32) (fx= b 9)) (fail w -5 s))
+          (t (list-loop buf s end s 1 0 max-tags flags tb j n strict
+                        (put-rc (put-rest w 0 0 0 0 0) 0 -1)))))))
+
+  ;; True iff `w` holds a valid list.
+  (def- list-ok? ((w &i64-vec)) -> bool
+    (fx= (i64-vec-ref w 8) 0))
+
+  ;; Validate `buf[start..end)` as an If-Match or If-None-Match value and fill the first ten slots of `w`.
+  ;; Allocates nothing.
+  (def etag-list-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-tags i64) (flags i64)
+                                (w !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len w) 10) w)
+      ((or (not (span-ok? (u8-vec-len buf) start end)) (fx< max-len 0) (not (flags-ok? flags)) (fx< max-tags 0))
+       (fail w -1 -1))
+      (t
+       (let (((w1 !i64-vec) (scan-list buf start end max-len max-tags flags buf 0 -1 0 w)))
+         (if (list-ok? w1) (i64-vec-set w1 7 flags) w1)))))
+
+  ;; Validate the list `buf[start..end)` and look for the tag `target[t-start..t-end)` in it, by strong comparison
+  ;; for If-Match (`strong` true) or weak comparison for If-None-Match. `*` matches every target. The target must be
+  ;; one valid tag under the same `max-len` and `flags`, or the result is -1. The list is walked once, also after a
+  ;; match, so an invalid list never counts as one; the bytes of a tag as long as the target are read once more.
+  ;; Fills the first ten slots of `w`, to be read with `etag-meta-rc` and `etag-meta-matched?`. Allocates nothing.
+  (def etag-list-matches-into ((buf &u8-vec) (start i64) (end i64) (target &u8-vec) (t-start i64) (t-end i64)
+                               (strong bool) (max-len i64) (max-tags i64) (flags i64) (w !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len w) 10) w
+      (let ((r (scan-one target t-start t-end max-len flags)))
+        (if (or (fx< r 0) (not (span-ok? (u8-vec-len buf) start end)) (fx< max-tags 0)) (fail w -1 -1)
+          (let* ((p (trim target t-start t-end flags)) (j (body-at target p)) (n (body-size r j))
+                 ((w1 !i64-vec) (scan-list buf start end max-len max-tags flags target j n
+                                           (if strong (fx+ 1 (weak-at target p)) 0) w)))
+            (if (list-ok? w1) (let ((hit (i64-vec-ref w1 7))) (i64-vec-set w1 7 (fx+ flags hit))) w1))))))
+
+  ;; ============================================================================
+  ;; 4. Canonical emitter
+  ;; ============================================================================
+
+  ;; 0 when `flags` accept every byte of `src[p..end)` between quotes, or the negative error of the first other one.
+  (def- body-rc ((src &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (decreases (fx- end p))
+    (if (fx>= p end) 0
+      (let ((e (etagc-error (u8-vec-ref src p) flags)))
+        (if (fx> e 0) (fx- e) (body-rc src (fx+ p 1) end flags)))))
+
+  ;; Exact size of the tag with the bytes `opaque[sp..ep)` between its quotes, weak when `is-weak` is 1 and strong
+  ;; when it is 0, or the negative code of the reason why `etag-validate` would refuse it under `flags`.
+  (def etag-wire-size ((is-weak i64) (opaque &u8-vec) (sp i64) (ep i64) (flags i64)) -> i64
+    (cond
+      ((or (not (span-ok? (u8-vec-len opaque) sp ep)) (not (flags-ok? flags)) (fx< is-weak 0) (fx> is-weak 1)) -1)
+      ((and (fx= is-weak 1) (not (flag? flags 1))) -10)
+      ((and (fx= sp ep) (flag? flags 4)) -9)
+      (t
+       (let ((rc (body-rc opaque sp ep flags)))
+         (if (fx< rc 0) rc (fx+ (fx+ (fx- ep sp) 2) (fx* 2 is-weak)))))))
+
+  ;; Bytes that `etag-emit-into` would write at `wp` of a buffer of `dst-len` bytes, or a negative code. A `wp`
+  ;; outside `0..dst-len` is -1 before any byte is read; -15 means that the valid tag does not fit.
+  (def etag-emit-check ((is-weak i64) (opaque &u8-vec) (sp i64) (ep i64) (flags i64) (dst-len i64) (wp i64)) -> i64
+    (if (or (fx< wp 0) (fx> wp dst-len)) -1
+      (let ((n (etag-wire-size is-weak opaque sp ep flags)))
+        (if (fx> n (fx- dst-len wp)) -15 n))))
+
+  ;; Copy `src[p..end)` to `out[wp..)`.
+  (def- copy-loop ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64)) -> !u8-vec
+    (decreases (fx- end p))
+    (if (fx>= p end) out (copy-loop (u8-vec-set out wp (u8-vec-ref src p)) (fx+ wp 1) src (fx+ p 1) end)))
+
+  ;; Write the tag described at `etag-wire-size` at `dst[wp..)`, or leave `dst` untouched when `etag-emit-check`
+  ;; reports an error. Allocates nothing.
+  (def etag-emit-into ((is-weak i64) (opaque &u8-vec) (sp i64) (ep i64) (flags i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((n (etag-emit-check is-weak opaque sp ep flags (u8-vec-len dst) wp)))
+      (if (fx< n 0) dst
+        ;; A strong tag is written over the `W/`.
+        (let* ((o (fx+ wp (fx* 2 is-weak)))
+               ((d1 !u8-vec) (u8-vec-set (u8-vec-set dst wp 87) (fx+ wp 1) 47))
+               ((d2 !u8-vec) (u8-vec-set (u8-vec-set d1 o 34) (fx+ wp (fx- n 1)) 34)))
+          (copy-loop d2 (fx+ o 1) opaque sp ep)))))
+
+  ;; Short description of a result code.
+  (def etag-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "bad bounds, budgets, flags, target, weak marker, write offset or meta buffer")
+      (-2 "longer than max-len") (-3 "text ends where a tag is due") (-4 "malformed weak prefix")
+      (-5 "no quote where a tag must open") (-6 "byte not allowed inside a tag")
+      (-7 "byte above 0x7F refused by flags") (-8 "tag never closed") (-9 "empty tag refused by flags")
+      (-10 "weak tag refused by flags") (-11 "unexpected byte after a tag or *") (-12 "* mixed with other elements")
+      (-13 "empty list element") (-14 "more than max-tags tags") (-15 "tag does not fit")
+      (else "unknown etag_checked error"))))
