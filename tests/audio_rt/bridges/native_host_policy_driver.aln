@@ -3,7 +3,7 @@
 (extern-c request "adsp_s_aa_host_request_ok" ((ctx i64) (r i64) (c i64) (h i64) (max-chans i64)) -> i64)
 (extern-c buffer "adsp_s_aa_host_buffer_request" ((c i64) (b i64) (h i64)) -> i64)
 (extern-c retry "adsp_s_aa_host_retry_shared" ((status i64) (info i64) (a i64) (r i64)) -> i64)
-(extern-c dims "adsp_s_aa_duplex_dims" ((c i64) (f i64) (s i64) (d i64)) -> i64)
+(extern-c dims "adsp_s_aa_duplex_dims" ((c u32) (f u32) (s u32) (d u32)) -> i64)
 (extern-c format-ok "adsp_s_cah_format_ok" ((c i64) (b i64) (f i64) (e i64)) -> i64)
 (extern-c readback "adsp_s_cah_readback" ((c f64) (d f64) (status i64) (r i64) (n i64) (h i64) (out c-ptr) (slice c-ptr)) -> i64)
 
@@ -37,7 +37,7 @@
                (= (dims 0 0 256 0) -1) (= (dims 0 0 0 256) -1)
                (= (dims 255 0 0 0) 255) (= (dims 0 255 0 0) 65280)
                (= (dims 0 0 255 0) 16711680) (= (dims 0 0 0 255) 4278190080)
-               (= (dims 0 -1 0 0) -1)
+               (= (dims 0 4294967295 0 0) -1)
                (= (dims 1 256 3 4) -1) (= (dims 1 2 256 4) -1) (= (dims 1 2 3 256) -1))) 4)
     ((not (and (= (format-ok 2 32 41 2) 1) (= (format-ok 1 32 33 2) 0)
                (= (format-ok 3 32 33 2) 0) (= (format-ok 2 16 33 2) 0)

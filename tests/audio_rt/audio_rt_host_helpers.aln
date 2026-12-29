@@ -203,11 +203,14 @@
                     (list "adsp_s_sh_aa_dup_xrun_step:2:gpr:0"
                           "adsp_s_sh_copy_u32:5:gpr:0" "adsp_s_sh_aa_dup_cap_finish:8:gpr:0"
                           "adsp_s_sh_aa_dup_cap_disconn:5:gpr:0" "adsp_s_sh_deinterleave:4:gpr:0"
-                          "adsp_s_sh_aa_dup_chunk_ptrs:5:gpr:0" "adsp_s_sh_zero_u32:3:gpr:0") ","))
+                          "adsp_s_sh_aa_dup_chunk_ptrs:5:gpr:0" "adsp_s_sh_zero_u32:3:gpr:0"
+                          "adsp_s_sh_interleave:4:gpr:0" "adsp_s_sh_dup_far_finish:7:gpr:0" "adsp_s_sh_aa_validate_cb:3:gpr:0"
+                          "adsp_s_sh_aa_dup_cb_gate:6:gpr:0" "adsp_s_sh_duplex_cfg_ok:5:gpr:0"
+                          "adsp_s_sh_fifo_ok:6:gpr:0" "adsp_s_sh_aa_dup_ctx_init:11:gpr:0") ","))
            (obj (sh/path-join dir (cat name ".o")))
            (mir (sh/path-join dir (cat name ".mir")))
            (hdr (sh/path-join dir "adsp_aaudio_duplex_leaf_s.h"))
-           (opts (list "--target" target "--allow-extern-leaf" allow))
+           (opts (list "--target" target "--allow-fp-simd" "--allow-extern-leaf" allow))
            (build (sh/exec-cmd
                     (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
                             opts (list "--file" src "--out-obj" obj "--emit-header" hdr "--emit-mir" mir)) "")))

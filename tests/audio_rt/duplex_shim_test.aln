@@ -7,7 +7,7 @@
 ;;;   4. ASan+UBSan and TSan (where host sanitizer runtimes are installed, else named [SKIP]).
 ;;;      TSan instruments the C shims, bridge atomics and CoreAudio leaf atomics. The
 ;;;      AAudio leaf's counter adds are checked by the two-thread race in
-;;;      android/aaudio_duplex_leaf_s_test.aln;
+;;;      android/aaudio_duplex_leaf_s_test.aln, and its capture FIFO belongs to the callback thread alone;
 ;;;   5. Android NDK API-29 cross-compile check (`aarch64-linux-android29-clang -Wall -Wextra -Werror`).
 ;;; This runner holds no C source text of its own. Clang gets the real headers through `-include` on
 ;;; `/dev/null` for layout, signature and macro checks, and the linker gets the real C shims plus the
@@ -451,7 +451,7 @@
          (instrumented (instrumented-modes clang san-cc san))
          (_ (write-file (sh/path-join tmp "adsp_w9_aec.c") w9-source))
          (aa-leaf (compile-aa-duplex-leaf root tmp tgt
-                    (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln") "adsp_aaudio_duplex_leaf_s"))
+                    (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als") "adsp_aaudio_duplex_leaf_s"))
          ;; The sanitizer compiles of W9 take longest, so they go first.
          (jobs (append (w9-jobs root tmp instrumented)
                        (alien-jobs root tmp tgt (or driver-src "/dev/null"))

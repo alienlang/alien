@@ -322,8 +322,11 @@ build/alien --lib-dir lib --lib-dir ext/audio_rt/linux -O2 --strict-types --veri
 duplex_externs=adsp_s_sh_aa_dup_xrun_step:2:gpr:0,adsp_s_sh_copy_u32:5:gpr:0,adsp_s_sh_aa_dup_cap_finish:8:gpr:0
 duplex_externs=$duplex_externs,adsp_s_sh_aa_dup_cap_disconn:5:gpr:0,adsp_s_sh_deinterleave:4:gpr:0
 duplex_externs=$duplex_externs,adsp_s_sh_aa_dup_chunk_ptrs:5:gpr:0,adsp_s_sh_zero_u32:3:gpr:0
-build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-linux-android --android-api 29 \
-  --allow-extern-leaf "$duplex_externs" --file ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln \
+duplex_externs=$duplex_externs,adsp_s_sh_interleave:4:gpr:0,adsp_s_sh_dup_far_finish:7:gpr:0,adsp_s_sh_aa_validate_cb:3:gpr:0
+duplex_externs=$duplex_externs,adsp_s_sh_aa_dup_cb_gate:6:gpr:0,adsp_s_sh_duplex_cfg_ok:5:gpr:0
+duplex_externs=$duplex_externs,adsp_s_sh_fifo_ok:6:gpr:0,adsp_s_sh_aa_dup_ctx_init:11:gpr:0
+build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target aarch64-linux-android --android-api 29 \
+  --allow-extern-leaf "$duplex_externs" --file ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als \
   --out-obj <out>/adsp_aaudio_duplex_leaf_s.o --emit-header <out>/adsp_aaudio_duplex_leaf_s.h
 
 # Then compile the shim against those headers, for example the Android duplex core:
@@ -467,7 +470,7 @@ before (roughly 28% slower). These timings are development measurements.
   costs 4,568 B on x86-64 Linux, 4,600 B on AArch64 Linux and 4,120 B on Apple AArch64, with no data, no BSS
   and no undefined symbols. Its callback leaves allocate nothing, and the shell makes a fixed number of leaf
   calls per callback plus one chunk decision per kernel call.
-- **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation.
+- **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation. [`adsp_aaudio_duplex_leaf_s.als`](../ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als) owns admission, the callback-private capture FIFO, and bus assembly. C keeps the SDK and kernel calls, gate entry and exit, and the far-end and send FIFOs, whose other end is on another thread.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and
   link the object into the same executable or shared library as the adapter. The AAudio core has the same
