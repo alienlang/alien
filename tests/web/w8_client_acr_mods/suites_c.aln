@@ -1,0 +1,118 @@
+;;; w8_client_acr regression helpers: suites c.
+
+(module w8_client_acr_mods.suites_c
+  (export test-round1-regressions)
+  (import web.client_core :as cc)
+  (import web.client :as wc)
+  (import w8_client_acr_mods.common :only (chk mk-cfg must-start sleep-ms now-ms rep-str))
+  (import w8_client_acr_mods.log :only (LogMsg log-reset log-release wait-log-path wait-client-drained StaleCall2 StaleCall2Done))
+
+  ;; 5. Round-1 §10.2 & hardening regressions: cached-nil stop, retry-timer full, probe crash, late CgFree, dead-caller reap, stopping reserve.
+  (def test-round1-regressions ((ca str) (p1 i64) (log1 (pid LogMsg))) -> bool (!io !actors !fs-ro !try)
+    (let ((u1 (cat "http://127.0.0.1:" (str p1))))
+      ;; (a) Cached idempotent nil from client-stop on timeout (both immediately AND after gate exits!).
+      (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 4 4096 8 8 2 nil))
+             (c (must-start cfg ca (wc/client-test-hooks-none))))
+        (spawn (lambda () -> bool (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/slow350") nil "" nil "s1" nil)) t) nil)
+        (sleep-ms 60)
+        (chk "stop-timeout-1st-nil" (not (wc/client-stop c 50)))
+        (chk "stop-timeout-2nd-nil" (not (wc/client-stop c 50)))
+        ;; Wait past slow worker exit so gate-stopped-loop exits; sentinel MUST preserve nil permanently!
+        (sleep-ms 450)
+        (chk "stop-timeout-3rd-after-gate-exit-nil" (not (wc/client-stop c 50))))
+      ;; (b) CgReserve while stopping returns ClientErrStopped (not ClientErrBusy).
+      (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 4 4096 8 8 2 nil))
+             (c (must-start cfg ca (wc/client-test-hooks-none)))
+             ((me (pid bool)) (self)))
+        (spawn (lambda () -> bool (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/slow350") nil "" nil "s1" nil)) t) nil)
+        (sleep-ms 60)
+        (spawn (lambda () -> bool (send me (wc/client-stop c 1500)) t) nil)
+        (sleep-ms 50)
+        (chk "reserve-while-stopping-is-stopped"
+          (match (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil "body-stop" nil "s1" nil))
+            ((cc/ClientFail (cc/ClientErrStopped) 0) t) (_ nil)))
+        (chk "drain-stop-completed-cleanly" (recv-match (ok ok) ((:after 2000) nil))))
+      ;; (c) Retry-timer table full (queue = 0, max-retries = 2) returns received 503 response cleanly, NOT ClientErrBusy!
+      (let* ((cfg (mk-cfg p1 p1 p1 2 2 1500 4096 16384 5 1 0 4096 8 8 2 nil))
+             (c (must-start cfg ca (wc/client-test-hooks-none))))
+        (chk "retry-timer-full-returns-503"
+          (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/err503") nil "" nil "s1" nil))
+            ((cc/ClientOk 503 _ _ _ 1) t) (_ nil)))
+        (chk "stop-r1-c" (wc/client-stop c 2000)))
+      ;; (d) Half-open probe released after worker crash (breaker-threshold=1, cooldown=1000, probes=1).
+      (let* ((cfg (cc/make-clientcfg 2 0 60 600 2000 4096 16384 4096 (list p1) t nil nil 1 1000 1 1 4 4096 8 8 2 5000))
+             (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 0 nil 0 0 0 t nil nil))))
+        ;; Call 1 (gen=1) gets 503 -> trips breaker!
+        (chk "probe-trip-503" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/err503") nil "" nil "s1" nil))
+                                ((cc/ClientOk 503 _ _ _ 1) t) (_ nil)))
+        (chk "probe-open-rejects" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                    ((cc/ClientFail (cc/ClientErrCircuitOpen _) 0) t) (_ nil)))
+        (sleep-ms 1060)
+        ;; Call 2 (gen=2) acquires the sole half-open probe and crashes worker -> gate detects death & releases probe!
+        (chk "probe-crash-network" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                     ((cc/ClientFail (cc/ClientErrNetwork) 0) t) (_ nil)))
+        ;; Call 3 immediately admitted on fresh replacement worker -> 200 OK closes breaker!
+        (chk "probe-recovered-after-crash" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                             ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+        (chk "probe-closed-healthy" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                      ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+        (chk "stop-r1-d" (wc/client-stop c 2000)))
+      ;; (e) Late CgFree from earlier assignment ignored (both stale gen=0 and completed-ring gen=1 while gen=2 runs).
+      ;; Every step waits on an event instead of sleeping a fixed slice, because a contended runner can stall
+      ;; any actor for longer than this test used to allow. Each barrier gets at most 10 s, so they stay
+      ;; comfortably inside the runner's 120 s budget even if several of them run long.
+      (log-reset log1)
+      (let* ((cfg (mk-cfg p1 p1 p1 2 0 25000 4096 16384 5 1 0 4096 8 8 2 nil))
+             (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 0 nil 0 0 0 nil t nil)))
+             ((me (pid StaleCall2)) (self)) (t0 (now-ms)))
+        (chk "stale-free-call1" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                  ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+        ;; Call 1's result beat its CgFree to the caller by design, and the queue holds nothing, so call 2 must
+        ;; wait for gen=1 to land in the completed ring or the gate rightly answers it Busy. The drain deadline
+        ;; is capped 20 s after t0, well before the gate could wedge this 25 s call at its deadline plus 1 s, so
+        ;; a drained slot here can only come from gate-free writing the ring. It can't be a wedge and reap that
+        ;; slipped between two polls, and wait-client-drained fails outright if it ever sees a wedged worker.
+        (let* ((dl (fx+ (now-ms) 10000)) (cap (fx+ t0 20000)))
+          (chk "stale-free-call1-drained" (wait-client-drained c (if (fx< dl cap) dl cap))))
+        (let ((st1 (wc/client-stats c)))
+          (chk "stale-free-call1-completed-not-wedged"
+            (and (not (wc/clientstats-stopped st1)) (fx= (wc/clientstats-active-workers st1) 0)
+                 (fx= (wc/clientstats-active-permits st1) 0) (fx= (wc/clientstats-wedged-workers st1) 0))))
+        (spawn (lambda () -> bool
+                 (send me (StaleCall2Done
+                            (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/held") nil "" nil "s1" nil)))) t) nil)
+        ;; The worker sends both stale CgFree messages to the gate before it dials, so a recorded /held request
+        ;; proves they're already ahead of the stats query in the gate mailbox. The held response also proves
+        ;; gen=2 is still in flight, which a fixed sleep before a 350 ms response couldn't do either way.
+        (chk "stale-free-call2-in-flight" (wait-log-path log1 "/held" (fx+ (now-ms) 10000)))
+        ;; Despite late CgFree messages from gen=0 and gen=1, gen=2 remains busy with its permit held!
+        (let ((st (wc/client-stats c)))
+          (chk "stale-free-keeps-worker-busy" (and (fx= (wc/clientstats-active-workers st) 1)
+                                                   (fx= (wc/clientstats-active-permits st) 1)
+                                                   (fx= (wc/clientstats-wedged-workers st) 0))))
+        (chk "stale-free-concurrent-busy"
+          (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+            ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+        (chk "stale-free-release-held" (log-release log1))
+        ;; Only the tagged call 2 result can answer this receive, whatever log traffic is still queued.
+        (let ((r2 (recv-match ((StaleCall2Done r) r) ((:after 10000) (cc/ClientFail (cc/ClientErrTimeout) 0)))))
+          (chk "stale-free-call2-ok" (match r2 ((cc/ClientOk 200 _ b _ 1) (equal b "slow")) (_ nil))))
+        ;; Call 2's result also beats its CgFree, so wait for the gate to apply the free before checking counts.
+        (chk "stale-free-call2-drained" (wait-client-drained c (fx+ (now-ms) 10000)))
+        (let ((st2 (wc/client-stats c)))
+          (chk "stale-free-drained" (and (fx= (wc/clientstats-active-workers st2) 0)
+                                         (fx= (wc/clientstats-active-permits st2) 0)
+                                         (fx= (wc/clientstats-wedged-workers st2) 0))))
+        (chk "stop-r1-e" (wc/client-stop c 10000)))
+      ;; (f) Dead-caller reservation release via reap-dead-resvs + mailbox scan frees queued-bytes back to 0!
+      (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 4 4096 8 8 2 nil))
+             (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 120 nil 0 0 0 nil nil t))))
+        (spawn (lambda () -> bool
+                 (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil (rep-str "d" 100 nil) nil "s1" nil)) t) nil)
+        (sleep-ms 50)
+        (chk "dead-caller-resv-held" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 100))
+        (sleep-ms 250)
+        (chk "dead-caller-resv-reaped-to-zero" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 0))
+        (chk "stop-r1-f" (wc/client-stop c 2000)))
+      t))
+)

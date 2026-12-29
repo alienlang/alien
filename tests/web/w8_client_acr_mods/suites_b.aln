@@ -1,0 +1,191 @@
+;;; w8_client_acr regression helpers: suites b.
+
+(module w8_client_acr_mods.suites_b
+  (export test-retries-tls-and-backoff test-gate-protocol-faults)
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import web.otel :as otel)
+  (import web.client_core :as cc)
+  (import web.client :as wc)
+  (import w8_client_acr_mods.common :only (chk mk-cfg must-start closed-port extract-traceparent now-ms sleep-ms rep-str))
+  (import w8_client_acr_mods.log :only (LogMsg log-read log-reset req-path))
+
+  ;; 3. TLS non-retry (PoolErrTlsOrConnect) vs plaintext retry (PoolErrConnect), plus backoff outside worker slot.
+  (def test-retries-tls-and-backoff ((ca str) (p1 i64) (log1 (pid LogMsg))) -> bool (!io !actors !fs-ro !try)
+    (let* ((cp (closed-port))
+           ;; Start a TLS peer with a DIFFERENT self-signed cert than ca (causes cert verification failure!).
+           (cs-other (tls/acr-tls-self-signed-cert))
+           (tcfg (tls/acr-tls-server-cfg-opts (car cs-other) (cdr cs-other) (map 'alpn "http/1.1")))
+           (tlp (net/acr-tcp-listen-opt 0))
+           (tport (if (null tlp) (error "tls listen failed") (cdr tlp)))
+           (tlfd (if (null tlp) 0 (car tlp))))
+      (spawn (lambda () -> bool
+               (let ((fd (net/acr-tcp-accept-opt tlfd 2000)))
+                 (if (null fd) nil (progn (if (not (null tcfg)) (tls/acr-tls-accept-fd-opts fd tcfg 1000) nil) (net/acr-tcp-close fd))))) nil)
+      (let* ((cfg (mk-cfg p1 cp tport 2 2 3000 8192 65536 10 1 4 8192 8 8 2 nil))
+             (c (must-start cfg ca (wc/client-test-hooks-none))))
+        ;; Plaintext refused port retries GET (1 + 2 = 3 attempts), never retries POST (1 attempt).
+        (chk "plain-get-retries-3" (match (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str cp) "/x") nil "" nil "s1" nil))
+                                     ((cc/ClientFail (cc/ClientErrNetwork) 3) t) (_ nil)))
+        (chk "plain-post-no-retry" (match (wc/client-request c (cc/make-clientreq "POST" (cat "http://127.0.0.1:" (str cp) "/x") nil "a" nil "s1" nil))
+                                     ((cc/ClientFail (cc/ClientErrNetwork) 1) t) (_ nil)))
+        ;; TLS refused port, TLS-to-plaintext handshake failure and TLS cert refusal are all ClientErrTls with 1 attempt!
+        (chk "tls-refused-no-retry" (match (wc/client-request c (cc/make-clientreq "GET" (cat "https://127.0.0.1:" (str cp) "/x") nil "" nil "s1" nil))
+                                      ((cc/ClientFail (cc/ClientErrTls) 1) t) (_ nil)))
+        (chk "tls-plain-peer-no-retry" (match (wc/client-request c (cc/make-clientreq "GET" (cat "https://127.0.0.1:" (str p1) "/x") nil "" nil "s1" nil))
+                                         ((cc/ClientFail (cc/ClientErrTls) 1) t) (_ nil)))
+        (chk "tls-bad-cert-no-retry" (match (wc/client-request c (cc/make-clientreq "GET" (cat "https://127.0.0.1:" (str tport) "/x") nil "" nil "s1" nil))
+                                       ((cc/ClientFail (cc/ClientErrTls) 1) t) (_ nil)))
+        ;; Backoff runs outside worker slot (workers = 1): Call 1 backs off 600 ms while Call 2 finishes immediately!
+        (log-reset log1)
+        (let* (((me (pid cc/ClientResult)) (self))
+               (_ (spawn (lambda () -> bool
+                           (send me (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str p1) "/retry-once") nil "" nil "s1" nil))) t) nil)))
+          (sleep-ms 100)
+          (let* ((t0 (now-ms))
+                 (r2 (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str p1) "/ok") nil "" nil "s1" nil)))
+                 (dt2 (fx- (now-ms) t0)))
+            (chk "call2-ran-during-backoff" (and (match r2 ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)) (fx< dt2 300))))
+          (let ((r1 (recv-match (r r) ((:after 3000) (cc/ClientFail (cc/ClientErrTimeout) 0)))))
+            (chk "call1-retried-ok" (match r1 ((cc/ClientOk 200 _ b _ 2) (equal b "recovered")) (_ nil)))))
+        ;; Retry on hop k > 0 after redirect (302 -> /retry-once): 3 attempts, hop 1 retried (not hop 0)!
+        (log-reset log1)
+        (match (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str p1) "/redir-retry") nil "" nil "s1" nil))
+          ((cc/ClientOk st _ body _ att)
+           (chk "redir-retry-ok" (and (fx= st 200) (equal body "recovered") (fx= att 3)))
+           (let ((rs (log-read log1)))
+             (chk "redir-retry-3-reqs" (fx= (len rs) 3))
+             (chk "redir-retry-hop0-once" (equal (req-path (car rs)) "/redir-retry"))
+             (chk "redir-retry-hop1-first" (equal (req-path (car (cdr rs))) "/retry-once"))
+             (chk "redir-retry-hop1-second" (equal (req-path (car (cdr (cdr rs)))) "/retry-once"))))
+          (_ (error "redir-retry failed")))
+        ;; Fresh W3C traceparent span ID on EVERY traced call through the same 1-worker client!
+        (let ((tc (match (otel/otel-parse-traceparent "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+                    ((res/Ok t0) t0) (_ nil))))
+          (log-reset log1)
+          (chk "traced-call-1" (match (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str p1) "/ok") nil "" tc "s1" nil))
+                                 ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+          (chk "traced-call-2" (match (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str p1) "/ok") nil "" tc "s1" nil))
+                                 ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+          (let ((rs (log-read log1)))
+            (chk "traced-2-reqs" (fx= (len rs) 2))
+            (let ((tp1 (extract-traceparent (car rs)))
+                  (tp2 (extract-traceparent (car (cdr rs)))))
+              (chk "tp1-valid" (and (fx= (len tp1) 55) (string-eq-at tp1 0 "00-4bf92f3577b34da6a3ce929d0e0e4736-")))
+              (chk "tp2-valid" (and (fx= (len tp2) 55) (string-eq-at tp2 0 "00-4bf92f3577b34da6a3ce929d0e0e4736-")))
+              (chk "tp-not-parent" (and (not (equal (sub tp1 36 52) "00f067aa0ba902b7"))
+                                        (not (equal (sub tp2 36 52) "00f067aa0ba902b7"))))
+              (chk "tp-distinct-span-ids" (not (equal (sub tp1 36 52) (sub tp2 36 52)))))))
+        (net/acr-tcp-close tlfd)
+        (chk "stop-retry" (wc/client-stop c 3000)))))
+
+  ;; 4. Fault-injection protocol tests: dropped CgReserved, delayed CgCall, refused CgCall, dropped acks, wedged ring turnover!
+  (def test-gate-protocol-faults ((ca str) (p1 i64)) -> bool (!io !actors !fs-ro !try)
+    (let ((u1 (cat "http://127.0.0.1:" (str p1))))
+      ;; (a) Dropped CgReserved -> caller times out, sends CgCancel, queued-bytes returns to 0!
+      (let* ((cfg (mk-cfg p1 p1 p1 2 0 180 4096 16384 5 1 4 4096 8 8 2 nil))
+             (c (must-start cfg ca (wc/make-clienttesthooks (map) t nil nil nil 0 nil 0 0 0 nil nil nil))))
+        (chk "drop-resv-timeout"
+          (match (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil "body-bytes-123" nil "s1" nil))
+            ((cc/ClientFail (cc/ClientErrTimeout) 0) t) (_ nil)))
+        (chk "drop-resv-qb-zero" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 0))
+        (chk "stop-a" (wc/client-stop c 2000)))
+      ;; (b) Descheduled caller past deadline + 1 s before CgCall: live reservation stays held, then fails Timeout & releases!
+      (let* ((cfg (mk-cfg p1 p1 p1 2 0 150 4096 16384 5 1 4 4096 8 8 2 nil))
+             (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 1200 nil 0 0 0 nil nil nil)))
+             ((me (pid cc/ClientResult)) (self)))
+        (spawn (lambda () -> bool
+                 (send me (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil (rep-str "x" 100 nil) nil "s1" nil))) t) nil)
+        (sleep-ms 500)
+        (chk "delayed-caller-resv-held" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 100))
+        (let ((r (recv-match (x x) ((:after 3000) (cc/ClientFail (cc/ClientErrProtocol) 0)))))
+          (chk "delayed-caller-timeout" (match r ((cc/ClientFail (cc/ClientErrTimeout) 0) t) (_ nil))))
+        (chk "delayed-caller-qb-zero" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 0))
+        (chk "stop-b" (wc/client-stop c 2000)))
+      ;; (c) Refused body-bearing CgCall send routes through CgCancel retry handoff -> Busy, queued-bytes == 0!
+      (let* ((cfg (mk-cfg p1 p1 p1 2 0 500 4096 16384 5 1 4 4096 8 8 2 nil))
+             (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 0 t 0 0 0 nil nil nil))))
+        (chk "refused-call-busy"
+          (match (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil "body-refused" nil "s1" nil))
+            ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+        (chk "refused-call-qb-zero" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 0))
+        (chk "stop-c" (wc/client-stop c 2000)))
+      ;; (d) Dropped CgAck on CgHopDone and normal CgFree -> worker re-sends and completes both call 1 and call 2!
+      (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 4 4096 8 8 2 nil))
+             (c (must-start cfg ca (wc/make-clienttesthooks (map) nil t nil t 0 nil 0 60 0 nil nil nil))))
+        (chk "drop-ack-call1" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+        (chk "drop-ack-call2" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+        (let ((st (wc/client-stats c)))
+          (chk "drop-ack-clean" (and (fx= (wc/clientstats-queued-bytes st) 0) (fx= (wc/clientstats-active-permits st) 0))))
+        (chk "stop-d" (wc/client-stop c 2000)))
+      ;; (e) Wedged worker + dropped CgAckRetire + 2-lease ring turnover (v7.1!): pinned wedged entry replays CgAckRetire!
+      (let* ((cfg (mk-cfg p1 p1 p1 2 0 150 4096 16384 5 1 4 4096 8 8 2 nil))
+             (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil t nil 0 nil 200 350 650 nil nil nil))))
+        ;; Call 1 hangs 650 ms inside worker 1 (gen 1) with timeout 150 ms + wedge grace 200 ms -> wedges at ~350 ms!
+        (chk "wedged-call1-timeout"
+          (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+            ((cc/ClientFail (cc/ClientErrTimeout) 0) t) (_ nil)))
+        ;; Wait briefly so maintenance has wedged slot 1; wedged worker is still in /hang600 holding its permit.
+        (let ((st1 (wc/client-stats c)))
+          (chk "wedged-counted-and-permit-kept" (and (fx= (wc/clientstats-wedged-workers st1) 1)
+                                                     (fx= (wc/clientstats-active-permits st1) 1))))
+        ;; Wait until ~750 ms: wedged worker finishes /hang600, sends CgFree, gate DROPS 1st CgAckRetire!
+        (sleep-ms 420)
+        ;; Meanwhile, with K=1 wedged worker STILL alive, new call gets Busy (K cap held while retiring!).
+        (chk "wedged-cap-busy-while-retiring"
+          (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+            ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+        ;; Wait for wedged worker's 350 ms CgFree re-send -> receives pinned CgAckRetire -> exits -> reaped!
+        (sleep-ms 500)
+        (let ((st2 (wc/client-stats c)))
+          (chk "wedged-reaped-after-retire" (and (fx= (wc/clientstats-wedged-workers st2) 0)
+                                                 (fx= (wc/clientstats-active-permits st2) 0))))
+        ;; Now replacement worker is unblocked and serves normal calls cleanly.
+        (chk "post-reap-ok" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                              ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+        (chk "stop-e" (wc/client-stop c 2000)))
+      ;; (f) Wedged worker + dropped CgAckRetire + 2-lease ring turnover with workers = 2 (K=2 lets replacement run 2 leases!).
+      (let* ((cfg (mk-cfg p1 p1 p1 2 0 150 4096 16384 5 2 4 4096 8 8 4 nil))
+             (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil t nil 0 nil 200 400 650 nil nil nil))))
+        (chk "ring-wedge-timeout"
+          (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+            ((cc/ClientFail (cc/ClientErrTimeout) 0) t) (_ nil)))
+        (sleep-ms 420)
+        ;; Replacement worker in slot 1 completes 3 leases (turning over its 2-entry completed ring!).
+        (chk "ring-turn-1" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                             ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+        (chk "ring-turn-2" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                             ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+        (chk "ring-turn-3" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                             ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+        ;; Wait for wedged worker's 400 ms re-send -> STILL receives CgAckRetire from pinned entry and exits!
+        (sleep-ms 550)
+        (chk "ring-wedged-reaped" (fx= (wc/clientstats-wedged-workers (wc/client-stats c)) 0))
+        (chk "stop-f" (wc/client-stop c 2000)))
+      ;; (g) Queue cap (queue = 0) Busy, byte admission cap Busy, and idempotent client-stop.
+      (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 0 4096 8 8 2 nil))
+             (c (must-start cfg ca (wc/client-test-hooks-none))))
+        (spawn (lambda () -> bool (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/slow350") nil "" nil "s1" nil)) t) nil)
+        (sleep-ms 60)
+        (chk "queue-full-busy" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                 ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+        (sleep-ms 350)
+        (chk "stop-first" (wc/client-stop c 3000))
+        (chk "stop-second-idempotent" (wc/client-stop c 3000))
+        (chk "req-after-stop" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                ((cc/ClientFail (cc/ClientErrStopped) 0) t) (_ nil))))
+      ;; (h) Byte admission cap (max-queued-bytes = 128): second concurrent 100-byte body gets ClientErrBusy.
+      (let* ((cfg (cc/make-clientcfg 2 0 60 600 1500 4096 16384 128 (list p1) t nil nil 5 5000 1 1 4 128 8 8 2 5000))
+             (c (must-start cfg ca (wc/client-test-hooks-none))))
+        (spawn (lambda () -> bool (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/slow350") nil (rep-str "a" 100 nil) nil "s1" nil)) t) nil)
+        (sleep-ms 60)
+        (chk "byte-cap-busy" (match (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil (rep-str "b" 100 nil) nil "s1" nil))
+                               ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+        (sleep-ms 350)
+        (chk "byte-cap-drained" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 0))
+        (chk "stop-h" (wc/client-stop c 2000)))
+      t))
+)

@@ -1,0 +1,77 @@
+;;; fuzz_http_diff regression helpers: oracle.
+
+(module fuzz_http_diff_mods.oracle
+  (export go-oracle-src body-of exchange)
+  (import acr_net :as net)
+  (import web.types :as wt)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Go net/http oracle source & raw TCP exchange
+  ;; ---------------------------------------------------------------------------
+
+  ;; Source code of the tiny Go net/http echo oracle server.
+  (def go-oracle-src () -> str
+    (cat "package main\n\n"
+         "import (\n"
+         "\t\"encoding/hex\"\n"
+         "\t\"fmt\"\n"
+         "\t\"io\"\n"
+         "\t\"net\"\n"
+         "\t\"net/http\"\n"
+         "\t\"os\"\n"
+         "\t\"strconv\"\n"
+         "\t\"time\"\n"
+         ")\n\n"
+         "func main() {\n"
+         "\tln, err := net.Listen(\"tcp\", \"127.0.0.1:0\")\n"
+         "\tif err != nil {\n"
+         "\t\tfmt.Println(err)\n"
+         "\t\tos.Exit(1)\n"
+         "\t}\n"
+         "\th := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n"
+         "\t\tb, err := io.ReadAll(r.Body)\n"
+         "\t\tif err != nil {\n"
+         "\t\t\tw.Header().Set(\"Connection\", \"close\")\n"
+         "\t\t\thttp.Error(w, \"bad body\", 400)\n"
+         "\t\t\treturn\n"
+         "\t\t}\n"
+         "\t\tout := \"M=\" + r.Method + \" L=\" + strconv.Itoa(len(b)) + \" B=\" + hex.EncodeToString(b)\n"
+         "\t\tw.Header().Set(\"Content-Type\", \"text/plain; charset=utf-8\")\n"
+         "\t\tw.Header().Set(\"Content-Length\", strconv.Itoa(len(out)))\n"
+         "\t\tio.WriteString(w, out)\n"
+         "\t})\n"
+         "\tsrv := &http.Server{Handler: h, ReadHeaderTimeout: 200 * time.Millisecond, ReadTimeout: 300 * time.Millisecond, IdleTimeout: 80 * time.Millisecond, MaxHeaderBytes: 16384}\n"
+         "\tfmt.Printf(\"READY %d\\n\", ln.Addr().(*net.TCPAddr).Port)\n"
+         "\tsrv.Serve(ln)\n"
+         "}\n"))
+
+  ;; Extract body bytes from an AlienWeb WebReq.
+  (def body-of ((req wt/WebReq)) -> str
+    (match (wt/webreq-body req) ((wt/ReqBytes d) d) ((wt/ReqEmpty) "")))
+
+  ;; Read raw response bytes until EOF, idle gap after data, or absolute deadline.
+  (def- read-reply ((fd i64) (acc (list str)) (got-any bool) (dl-ns i64)) -> str !io
+    (let* ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000))
+           (wait-ms
+             (cond
+               (got-any (if (fx< rem-ms 140) rem-ms 140))
+               ((fx< rem-ms 450) rem-ms)
+               (t 450))))
+      (if (fx<= wait-ms 0)
+        (if (null acc) "" (bytes-concat (reverse acc)))
+        (let ((chunk (net/acr-tcp-read-opt fd 65536 wait-ms)))
+          (if (or (null chunk) (fx= (len chunk) 0))
+            (if (null acc) "" (bytes-concat (reverse acc)))
+            (read-reply fd (cons chunk acc) t dl-ns))))))
+
+  ;; Send wire bytes to loopback port and return all collected response bytes.
+  (def exchange ((port i64) (wire str)) -> str !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 1500)))
+      (if (null fd)
+        ""
+        (let* ((_w (net/acr-tcp-write-opt fd wire 1000))
+               (dl (fx+ (net/acr-monotonic-ns) 1500000000))
+               (out (read-reply fd nil nil dl)))
+          (net/acr-tcp-close fd)
+          out))))
+)

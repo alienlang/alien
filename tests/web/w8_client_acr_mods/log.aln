@@ -1,0 +1,109 @@
+;;; w8_client_acr regression helpers: log.
+
+(module w8_client_acr_mods.log
+  (export LogMsg LogMsg-p LogRec LogRec-p LogGet LogGet-p LogReset LogReset-p LogNextRetry LogNextRetry-p LogRelease LogRelease-p LogReleased LogReleased-p LogStop LogStop-p LogReply LogReply-p LogData LogData-p LogHeld LogHeld-p StaleCall2 StaleCall2-p StaleCall2Done StaleCall2Done-p log-loop log-read log-reset log-next-retry log-release req-path wait-release wait-log-path wait-client-drained)
+  (import acr_net :as net)
+  (import web.client_core :as cc)
+  (import web.client :as wc)
+  (import w8_client_acr_mods.common :only (sleep-ms))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Scripted Loopback HTTP Server (Records Raw Requests for Header/Body Checks)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Messages to the server's request log & counter actor. Every request that wants an answer carries a
+  ;; fresh ref, and the actor echoes it, so a reply that arrives after its caller timed out can't answer
+  ;; the next request either.
+  (data LogMsg (LogRec (raw str)) (LogGet (ref i64) (reply (pid LogReply)))
+               (LogReset (ref i64) (reply (pid LogReply))) (LogNextRetry (ref i64) (reply (pid LogReply)))
+               (LogRelease (ref i64) (reply (pid LogReply))) (LogReleased (ref i64) (reply (pid LogReply)))
+               (LogStop))
+
+  ;; Replies from the request log actor, each tagged with the ref of the request it answers. LogHeld also
+  ;; stays distinct, so log traffic can't be mistaken for a client's HTTP result.
+  (data LogReply (LogData (ref i64) (reqs (list str)) (cnt i64)) (LogHeld (ref i64) (released i64)))
+
+  ;; The stale-free test's second call, tagged so its selective receive takes that result and nothing else.
+  (data StaleCall2 (StaleCall2Done (result cc/ClientResult)))
+
+  ;; Server state actor recording raw requests, a 503-then-200 toggle counter and the /held release flag.
+  (def log-loop ((reqs (list str)) (rcnt i64) (released bool)) -> bool !actors
+    (recv-match
+      ((LogRec s) (log-loop (cons s reqs) rcnt released))
+      ((LogGet ref r) (send r (LogData ref (reverse reqs) rcnt)) (log-loop reqs rcnt released))
+      ((LogReset ref r) (send r (LogData ref nil 0)) (log-loop nil 0 nil))
+      ((LogNextRetry ref r) (send r (LogData ref nil rcnt)) (log-loop reqs (fx+ rcnt 1) released))
+      ((LogRelease ref r) (send r (LogHeld ref 1)) (log-loop reqs rcnt t))
+      ((LogReleased ref r) (send r (LogHeld ref (if released 1 0))) (log-loop reqs rcnt released))
+      ((LogStop) t)))
+
+  ;; Query recorded raw requests from the log actor.
+  (def log-read ((lp (pid LogMsg))) -> (list str) (!io !actors)
+    (let (((me (pid LogReply)) (self)) (ref (net/acr-monotonic-ns)))
+      (send lp (LogGet ref me))
+      (recv-match ((LogData r xs _) :when (fx= r ref) xs) ((:after 2000) nil))))
+
+  ;; Reset recorded requests and retry counter.
+  (def log-reset ((lp (pid LogMsg))) -> bool (!io !actors)
+    (let (((me (pid LogReply)) (self)) (ref (net/acr-monotonic-ns)))
+      (send lp (LogReset ref me))
+      (recv-match ((LogData r _ _) :when (fx= r ref) t) ((:after 2000) nil))))
+
+  ;; Atomically increment and read the retry counter.
+  (def log-next-retry ((lp (pid LogMsg))) -> i64 (!io !actors)
+    (let (((me (pid LogReply)) (self)) (ref (net/acr-monotonic-ns)))
+      (send lp (LogNextRetry ref me))
+      (recv-match ((LogData r _ n) :when (fx= r ref) n) ((:after 2000) 0))))
+
+  ;; Release a held /held response and wait until the log actor has recorded the release.
+  (def log-release ((lp (pid LogMsg))) -> bool (!io !actors)
+    (let (((me (pid LogReply)) (self)) (ref (net/acr-monotonic-ns)))
+      (send lp (LogRelease ref me))
+      (recv-match ((LogHeld r n) :when (fx= r ref) (fx= n 1)) ((:after 10000) nil))))
+
+  ;; True once the test has released a held /held response.
+  (def- log-released-p ((lp (pid LogMsg))) -> bool (!io !actors)
+    (let (((me (pid LogReply)) (self)) (ref (net/acr-monotonic-ns)))
+      (send lp (LogReleased ref me))
+      (recv-match ((LogHeld r n) :when (fx= r ref) (fx= n 1)) ((:after 5000) nil))))
+
+  ;; Extract request path from a raw HTTP/1.1 request line.
+  (def req-path ((raw str)) -> str
+    (let* ((a (string-find raw " " 0)) (b (if (fx< a 0) -1 (string-find raw " " (fx+ a 1)))))
+      (if (fx< b 0) "/" (sub raw (fx+ a 1) b))))
+
+  ;; True while dl-ms is still in the future. The polling helpers check this after each reply, because a
+  ;; pause can deliver a matching answer long after the deadline that was supposed to bound it.
+  (def- deadline-live-p ((dl-ms i64)) -> bool !io (fx<= (net/acr-monotonic-ns) (fx* dl-ms 1000000)))
+
+  ;; Wait until the test releases a held response, or give nil once dl-ms passes.
+  (def wait-release ((lp (pid LogMsg)) (dl-ms i64)) -> bool (!io !actors)
+    (let ((released (log-released-p lp)))
+      (cond ((not (deadline-live-p dl-ms)) nil) (released t)
+            (t (sleep-ms 10) (wait-release lp dl-ms)))))
+
+  ;; True iff one recorded raw request in rs has path.
+  (def- reqs-have-path-p ((rs (list str)) (path str)) -> bool
+    (and (not (null rs)) (or (equal (req-path (car rs)) path) (reqs-have-path-p (cdr rs) path))))
+
+  ;; Wait until the server has recorded a request for path, or give nil once dl-ms passes. Seeing the request is a
+  ;; causal barrier, not a timing guess: the client worker sends its gate messages for the hop before it dials.
+  (def wait-log-path ((lp (pid LogMsg)) (path str) (dl-ms i64)) -> bool (!io !actors)
+    (let ((seen (reqs-have-path-p (log-read lp) path)))
+      (cond ((not (deadline-live-p dl-ms)) nil) (seen t)
+            (t (sleep-ms 10) (wait-log-path lp path dl-ms)))))
+
+  ;; Wait until no worker or transport permit remains on c, or give nil once dl-ms passes. A result reaches its
+  ;; caller before the worker's closing CgFree reaches the gate, so a finished call does not mean a free slot yet.
+  ;; ClientStats has no completed-ring count, and wedged-workers is the field that tells a normal CgFree from a
+  ;; worker the gate moved to its wedged table. Seeing one fails at once instead of waiting for its reap, since
+  ;; a reaped worker never entered the ring. client-stats answers stopped on its own timeout, so that answer
+  ;; never counts as drained here either.
+  (def wait-client-drained ((c wc/Client) (dl-ms i64)) -> bool (!io !actors)
+    (let ((st (wc/client-stats c)))
+      (cond ((not (deadline-live-p dl-ms)) nil)
+            ((fx> (wc/clientstats-wedged-workers st) 0) nil)
+            ((and (not (wc/clientstats-stopped st)) (fx= (wc/clientstats-active-workers st) 0)
+                  (fx= (wc/clientstats-active-permits st) 0) (fx= (wc/clientstats-wedged-workers st) 0)) t)
+            (t (sleep-ms 10) (wait-client-drained c dl-ms)))))
+)

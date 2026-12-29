@@ -1,0 +1,93 @@
+;;; fuzz_http_diff regression helpers: parse.
+
+(module fuzz_http_diff_mods.parse
+  (export parse-responses-loop filter-2xx fmt-statuses check-echo-bodies)
+  (import fuzz_http_diff_mods.text :only (ascii-lower join-list str-starts-with))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. HTTP/1.x pipelined response parser & echo comparison
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse 3 ASCII digits at pos into status code, or -1 if non-digit.
+  (def- parse-status3 ((s str) (pos i64)) -> i64
+    (if (fx> (fx+ pos 3) (len s))
+      -1
+      (let ((a (fx- (byte s pos) 48))
+            (b (fx- (byte s (fx+ pos 1)) 48))
+            (c (fx- (byte s (fx+ pos 2)) 48)))
+        (if (and (fx>= a 0) (fx<= a 9) (fx>= b 0) (fx<= b 9) (fx>= c 0) (fx<= c 9))
+          (fx+ (fx* a 100) (fx+ (fx* b 10) c))
+          -1))))
+
+  ;; Parse decimal Content-Length digits starting at pos until non-digit.
+  (def- parse-dec ((s str) (pos i64) (n i64) (acc i64)) -> i64
+    (if (fx>= pos n)
+      acc
+      (let ((d (fx- (byte s pos) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (parse-dec s (fx+ pos 1) n (fx+ (fx* acc 10) d))
+          acc))))
+
+  ;; Skip leading spaces and horizontal tabs from pos.
+  (def- skip-ows ((s str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n) (or (fx= (byte s pos) 32) (fx= (byte s pos) 9)))
+      (skip-ows s (fx+ pos 1) n)
+      pos))
+
+  ;; Find case-insensitive Content-Length value in raw header block, defaulting to 0.
+  (def- find-cl ((head str)) -> i64
+    (let* ((lo (ascii-lower head))
+           (p (string-find lo "\r\ncontent-length:" 0)))
+      (if (fx< p 0)
+        0
+        (let ((vstart (skip-ows lo (fx+ p 17) (len lo))))
+          (parse-dec lo vstart (len lo) 0)))))
+
+  ;; Parse a pipelined HTTP/1.0 or HTTP/1.1 response stream into (status . body) pairs, skipping 1xx.
+  (def parse-responses-loop ((buf str) (off i64) (n i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (fx>= off n)
+      (reverse acc)
+      (let ((he (string-find buf "\r\n\r\n" off)))
+        (if (fx< he 0)
+          (reverse acc)
+          (let* ((head (sub buf off he))
+                 (ok-ver (and (fx>= (len head) 12)
+                              (or (string-eq-at head 0 "HTTP/1.1 ") (string-eq-at head 0 "HTTP/1.0 "))))
+                 (status (if ok-ver (parse-status3 head 9) -1)))
+            (if (fx< status 0)
+              (reverse acc)
+              (let* ((cl (find-cl head))
+                     (bstart (fx+ he 4))
+                     (bend (if (fx> (fx+ bstart cl) n) n (fx+ bstart cl)))
+                     (body (sub buf bstart bend))
+                     (next-acc (if (and (fx>= status 100) (fx< status 200))
+                                 acc
+                                 (cons (cons status body) acc))))
+                (parse-responses-loop buf bend n next-acc))))))))
+
+  ;; Filter parsed responses to 2xx entries.
+  (def filter-2xx ((rs (list (pair i64 str))) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null rs)
+      (reverse acc)
+      (let ((r (car rs)))
+        (if (and (fx>= (car r) 200) (fx< (car r) 300))
+          (filter-2xx (cdr rs) (cons r acc))
+          (filter-2xx (cdr rs) acc)))))
+
+  ;; Format response status list as compact string like "[200,400]".
+  (def fmt-statuses ((rs (list (pair i64 str))) (acc (list str))) -> str
+    (if (null rs)
+      (cat "[" (join-list "," (reverse acc)) "]")
+      (fmt-statuses (cdr rs) (cons (str (car (car rs))) acc))))
+
+  ;; Compare paired 2xx echo bodies; returns empty string on match or mismatch index info.
+  (def check-echo-bodies ((aok (list (pair i64 str))) (gok (list (pair i64 str))) (idx i64)) -> str
+    (if (or (null aok) (null gok))
+      ""
+      (let ((ab (cdr (car aok)))
+            (gb (cdr (car gok))))
+        (cond
+          ((str-starts-with ab "M=CONNECT ") (check-echo-bodies (cdr aok) (cdr gok) (fx+ idx 1)))
+          ((equal ab gb) (check-echo-bodies (cdr aok) (cdr gok) (fx+ idx 1)))
+          (t (cat "#" (str idx) " alien-echo=" ab " go-echo=" gb))))))
+)

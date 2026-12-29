@@ -1,0 +1,70 @@
+;;; w8_client_acr regression helpers: common.
+
+(module w8_client_acr_mods.common
+  (export chk sleep-ms now-ms rep-str has-p der->pem ca-fixture extract-traceparent mk-cfg must-start closed-port)
+  (import result :as res)
+  (import crypto :as crypto)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import web.client_core :as cc)
+  (import web.client :as wc)
+
+  ;; Assert ok is true, otherwise fail loudly with label.
+  (def chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+  ;; Sleep ms milliseconds without consuming mailbox messages.
+  (def sleep-ms ((ms i64)) -> bool !actors (if (fx<= ms 0) t (recv-match ((:after ms) t))))
+
+  ;; Current monotonic time in ms.
+  (def now-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
+
+  ;; Repeat s n times.
+  (def rep-str ((s str) (n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (rep-str s (fx- n 1) (cons s acc))))
+
+  ;; True iff needle occurs in s.
+  (def has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+  ;; Format a DER certificate as PEM for trust/load-ca-or-system.
+  (def der->pem ((der str)) -> str
+    (cat "-----BEGIN CERTIFICATE-----\n" (crypto/base64-encode der) "\n-----END CERTIFICATE-----\n"))
+
+  ;; Public loopback-only self-signed CA fixture (valid 2020..2049, SAN 127.0.0.1 and webhook-fixture.invalid).
+  (def ca-fixture () -> (pair str str)
+    (let* ((cert (crypto/base64-decode (cat
+                     "MIIBXzCCARGgAwIBAgIBATAFBgMrZXAwIjEgMB4GA1UEAwwXQWxpZW4gV2ViaG9v"
+                     "ayBUZXN0IE9ubHkwHhcNMjAwMTAxMDAwMDAwWhcNNDkwMTAxMDAwMDAwWjAiMSAw"
+                     "HgYDVQQDDBdBbGllbiBXZWJob29rIFRlc3QgT25seTAqMAUGAytlcAMhAKnYW7cs"
+                     "4EwMcyhytjHleJHbDJAhFguCImoVA+iPkvYAo2wwajAoBgNVHREEITAfghd3ZWJo"
+                     "b29rLWZpeHR1cmUuaW52YWxpZIcEfwAAATAPBgNVHRMBAf8EBTADAQH/MA4GA1Ud"
+                     "DwEB/wQEAwIChDAdBgNVHQ4EFgQUvzqVkjrjmGia1hRDJXuDPT+2qQ4wBQYDK2Vw"
+                     "A0EAoSGDEsaL1hvQ/JPmO8atsmdXNvU0/eOiuGUjHttGY9rql122mhshiv6WYsFZ"
+                     "kU2l8j7gix8qkpZ6nl3Je8RnDw==")))
+           (key (tls/acr-tls-parse-ec-key (cat "-----BEGIN PRIVATE KEY-----\n"
+                  "MC4CAQAwBQYDK2VwBCIEIDZSBveLjB1UOlCPUNHIDIoKVOdyLlix1S1KYIYWGljN\n-----END PRIVATE KEY-----\n"))))
+      (match cert
+        ((res/Ok der) (if (null key) (error "fixture key") (cons der (cdr key))))
+        (_ (error "fixture cert")))))
+
+  ;; Extract the raw traceparent header value from a recorded HTTP request, or "" if absent.
+  (def extract-traceparent ((raw str)) -> str
+    (let ((i (string-find raw "traceparent: " 0)))
+      (if (fx< i 0) ""
+        (let* ((st (fx+ i 13)) (en (string-find raw "\r\n" st)))
+          (if (fx< en 0) (sub raw st (len raw)) (sub raw st en))))))
+
+  ;; Build a test ClientCfg allowing HTTP on ports 80/443/p1/p2/p3 with configurable limits.
+  (def mk-cfg ((p1 i64) (p2 i64) (p3 i64) (max-red i64) (max-ret i64) (to-ms i64) (mh i64) (mb i64)
+                (b-thr i64) (wk i64) (qu i64) (mqb i64) (mo i64) (mos i64) (cpo i64) (sens (list str))) -> cc/ClientCfg
+    (cc/make-clientcfg max-red max-ret 60 600 to-ms mh mb 4096 (list 80 443 p1 p2 p3) t nil sens
+      b-thr 5000 1 wk qu mqb mo mos cpo 5000))
+
+  ;; Start a test client or fail loudly.
+  (def must-start ((cfg cc/ClientCfg) (ca str) (hooks wc/ClientTestHooks)) -> wc/Client (!io !actors !fs-ro !try)
+    (match (wc/client-start-with-hooks cfg ca hooks) ((res/Ok c) c) ((res/Err e) (error (cat "start failed: " e)))))
+
+  ;; Find a closed loopback port by binding and immediately closing a listener.
+  (def closed-port () -> i64 !io
+    (let ((lp (net/acr-tcp-listen-opt 0)))
+      (if (null lp) (error "listen failed") (progn (net/acr-tcp-close (car lp)) (cdr lp)))))
+)

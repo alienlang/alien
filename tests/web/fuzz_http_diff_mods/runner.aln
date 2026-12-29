@@ -1,0 +1,168 @@
+;;; fuzz_http_diff regression helpers: runner.
+
+(module fuzz_http_diff_mods.runner
+  (export run-diff)
+  (import result :as res)
+  (import crypto :as crypto)
+  (import web.types :as wt)
+  (import web.server :as srv)
+  (import sh :as sh)
+  (import fuzz_http_diff_mods.text :only (parse-int-or preview-bytes str-starts-with str-trim))
+  (import fuzz_http_diff_mods.oracle :only (body-of exchange go-oracle-src))
+  (import fuzz_http_diff_mods.parse :only (check-echo-bodies filter-2xx fmt-statuses parse-responses-loop))
+  (import fuzz_http_diff_mods.fuzzgen :only (build-all-cases))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Differential execution across concurrent ACR workers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluate one fuzz case against AlienWeb and Go, returning (kind . detail).
+  (def- run-one-case ((aport i64) (gport i64) (c (pair str str))) -> (pair sym str) !io
+    (let* ((label (car c))
+           (wire (cdr c))
+           (araw (exchange aport wire))
+           (graw (exchange gport wire))
+           (ar (parse-responses-loop araw 0 (len araw) nil))
+           (gr (parse-responses-loop graw 0 (len graw) nil))
+           (aok (filter-2xx ar nil))
+           (gok (filter-2xx gr nil))
+           (desc (cat label "\n    bytes=" (preview-bytes wire)
+                      "\n    alien=" (fmt-statuses ar nil) " go=" (fmt-statuses gr nil))))
+      (cond
+        ((fx> (len aok) (len gok)) (cons 'violation (cat "ACCEPTS-MORE " desc)))
+        (t
+         (let ((mm (check-echo-bodies aok gok 0)))
+           (cond
+             ((not (equal mm "")) (cons 'violation (cat "FRAMING-DIVERGENCE " mm " " desc)))
+             ((fx< (len aok) (len gok)) (cons 'stricter desc))
+             ((fx= (len aok) 0) (cons 'agree-reject ""))
+             (t (cons 'agree-accept ""))))))))
+
+  ;; Split cases into k interleaved shards for parallel ACR worker actors.
+  (def- shard-cases ((cs (list (pair str str))) (idx i64) (k i64) (want i64) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null cs)
+      (reverse acc)
+      (shard-cases (cdr cs) (fx+ idx 1) k want
+                   (if (fx= (fxmod idx k) want) (cons (car cs) acc) acc))))
+
+  ;; Worker completion tuple sent back to the coordinator actor.
+  (type WorkerMsg (tuple sym i64 i64 i64 (list str)))
+
+  ;; Run one worker shard and send accumulated (aa ar st violations) summary back to parent.
+  (def- run-shard ((parent (pid WorkerMsg)) (aport i64) (gport i64) (cs (list (pair str str)))
+                   (aa i64) (ar i64) (st i64) (viols (list str)) (verb bool)) -> i64 (!io !actors)
+    (if (null cs)
+      (progn (send parent (vec 'done aa ar st (reverse viols))) 0)
+      (let ((r (run-one-case aport gport (car cs))))
+        (cond
+          ((eq (car r) 'violation)
+           (run-shard parent aport gport (cdr cs) aa ar st (cons (cdr r) viols) verb))
+          ((eq (car r) 'stricter)
+           (if verb (print (cat "[INFO] alien stricter: " (cdr r))) 0)
+           (run-shard parent aport gport (cdr cs) aa ar (fx+ st 1) viols verb))
+          ((eq (car r) 'agree-reject)
+           (run-shard parent aport gport (cdr cs) aa (fx+ ar 1) st viols verb))
+          (t
+           (run-shard parent aport gport (cdr cs) (fx+ aa 1) ar st viols verb))))))
+
+  ;; Spawn k parallel worker actors covering all cases.
+  (def- spawn-workers ((parent (pid WorkerMsg)) (aport i64) (gport i64) (cs (list (pair str str)))
+                       (i i64) (k i64) (verb bool)) -> i64 (!io !actors)
+    (if (fx>= i k)
+      k
+      (let ((mine (shard-cases cs 0 k i nil)))
+        (spawn (lambda () -> i64 (run-shard parent aport gport mine 0 0 0 nil verb)) nil)
+        (spawn-workers parent aport gport cs (fx+ i 1) k verb))))
+
+  ;; Collect k worker result vectors into (aa ar st viols).
+  (def- collect-workers ((rem i64) (aa i64) (ar i64) (st i64) (viols (list str))) -> (pair (vec i64) (list str)) !actors
+    (if (fx<= rem 0)
+      (cons (vec aa ar st) viols)
+      (recv-match
+        ((vec 'done waa war wst wv)
+         (collect-workers (fx- rem 1) (fx+ aa waa) (fx+ ar war) (fx+ st wst) (append viols wv))))))
+
+  ;; Poll Go ready file until "READY <port>" appears or attempts exhaust.
+  (def- wait-go-port ((rfile str) (left i64)) -> i64 (!fs-ro !actors !try)
+    (if (fx<= left 0)
+      -1
+      (let ((txt (str-trim (sh/read-file-or rfile ""))))
+        (if (str-starts-with txt "READY ")
+          (parse-int-or (sub txt 6 (len txt)) -1)
+          (progn
+            (recv-match ((:after 50) 0))
+            (wait-go-port rfile (fx- left 1)))))))
+
+  ;; Print every violation line.
+  (def- print-violations ((vs (list str))) -> i64 !io
+    (if (null vs) 0 (progn (print (cat "[FAIL] " (car vs))) (print-violations (cdr vs)))))
+
+  ;; Run all structured and random cases against aport and gport and report violations.
+  (def- run-diff-suite ((aport i64) (gport i64) (seed i64) (nrand i64) (verb bool)) -> i64 (!io !actors)
+    (if (fx<= gport 0)
+      (progn (print-err "[FAIL] Go net/http oracle did not announce READY") 1)
+      (let* ((built (build-all-cases nrand seed))
+             (n-struct (car built))
+             (all-cs (cdr built))
+             (total (len all-cs))
+             (_ (print (cat "[INFO] alien :" (str aport) " go :" (str gport) "; "
+                            (str n-struct) " structured + " (str (fx- total n-struct))
+                            " random (seed " (str seed) ") = " (str total) " cases")))
+             (nworkers 24)
+             (_ (spawn-workers (self) aport gport all-cs 0 nworkers verb))
+             (done (collect-workers nworkers 0 0 0 nil))
+             (counts (car done))
+             (viols (cdr done)))
+        (print (cat "[INFO] agree-accept=" (str (at counts 0))
+                    " agree-reject=" (str (at counts 1))
+                    " alien-stricter=" (str (at counts 2))
+                    " safety-violations=" (str (len viols))))
+        (print-violations viols)
+        (cond
+          ((fx< total 500)
+           (print (cat "[FAIL] only " (str total) " cases (need >= 500)")) 1)
+          ((fx= (at counts 0) 0)
+           (print "[FAIL] fuzz_http_diff: 0 agreed-accept cases (baseline echo server did not answer 2xx)") 1)
+          ((not (null viols)) 1)
+          (t
+           (print (cat "[PASS] fuzz_http_diff: " (str total)
+                       " cases, 0 fail-closed safety regressions vs Go net/http"))
+           0)))))
+
+  ;; Build Go oracle, launch both servers, run all differential cases, and clean up unconditionally.
+  (def run-diff ((go-bin str) (tmp str) (seed i64) (nrand i64) (verb bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((go-src (cat tmp "/echo.go"))
+           (go-exe (cat tmp "/echo_go"))
+           (ready-file (cat tmp "/go.ready"))
+           (pid-file (cat tmp "/go.pid"))
+           (_ (write-file go-src (go-oracle-src)))
+           (home (sh/getenv-or "HOME" "/tmp"))
+           (gocache (sh/getenv-or "GOCACHE" (cat home "/.cache/go-build")))
+           (rb (sh/exec-env (list (cons "GOCACHE" gocache) (cons "GOFLAGS" "-mod=mod") (cons "GO111MODULE" "off"))
+                            (list go-bin "build" "-o" go-exe go-src) "")))
+      (if (not (fx= (at rb 0) 0))
+        (progn (print-err (cat "[FAIL] go build failed: " (at rb 2))) 1)
+        (match (srv/web-server-start 0
+                 (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                   (let ((b (body-of req)))
+                     (wt/resp-text 200 (cat "M=" (wt/webreq-method req) " L=" (str (len b)) " B=" (crypto/hex-encode b))))))
+          ((res/Err e) (progn (print-err (cat "[FAIL] web-server-start: " e)) 1))
+          ((res/Ok ws)
+           (let* ((aport (srv/web-server-port ws))
+                  (_launch (sh/exec-cmd (list "/bin/sh" "-c"
+                                              "\"$1\" > \"$2\" 2>&1 </dev/null & echo $! > \"$3\""
+                                              "go-srv" go-exe ready-file pid-file) ""))
+                  (gport (wait-go-port ready-file 200))
+                  (gpid (str-trim (sh/read-file-or pid-file "")))
+                  (res-run (xa-try (lambda () (run-diff-suite aport gport seed nrand verb)))))
+             (if (fx> (len gpid) 0)
+               (sh/exec-cmd (list "/bin/sh" "-c" "kill -9 \"$1\" 2>/dev/null || true" "kill-go" gpid) "")
+               (vec 0 "" ""))
+             (srv/web-server-stop ws)
+             (cond
+               ((not (eq (at res-run 0) 'ok))
+                (print-err (cat "[FAIL] fuzz_http_diff exception: " (str (at res-run 1))))
+                1)
+               ((equal (at res-run 1) 0) 0)
+               (t 1))))))))
+)
