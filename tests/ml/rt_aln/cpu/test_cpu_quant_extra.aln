@@ -32,6 +32,12 @@
     (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code) (fx> (len (rt/rterr-msg (cdr r))) 0))
            (cat verb " expected " code))))
 
+;; Same as reject but also checks the exact diagnostic text.
+(def- reject-msg ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str)) (code str) (msg str)) -> i64 (!ffi !dyn)
+  (let ((r (rt/verb-dispatch reg st verb args)))
+    (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code) (equal (rt/rterr-msg (cdr r)) msg))
+           (cat verb " expected " code ": " msg))))
+
 ;; Write a short f32 fixture in element order.
 (def- put-floats! ((ptr i64) (i i64) (xs (list f64))) -> i64 !ffi
   (if (null xs) 0
@@ -278,6 +284,7 @@
     (check-dense (p x) (p pruned) (p y) 3 2 12 0)
     (call reg st "QUANT_SPARSE24_COMPRESS" (list (h w) (h c) (h meta) "2" "12"))
     (check-bytes (p meta) 0 (list 132 12 217 14) "direct compression prunes")
+    (reject-msg reg st "QUANT_SPARSE24_PRUNE" (list (h w) (h w) "2" "12") "ERR_INVALID_ARG" "quantization output aliases another operand")
     (ffi-write-u8 (p meta) 0 130)
     (reject reg st "QUANT_SPARSE24_GEMM" gemm "ERR_INVALID_ARG")
     (ffi-write-u8 (p meta) 0 133)
@@ -288,7 +295,7 @@
     (ffi-write-u8 (p meta) 3 14)
     (ffi-write-i32 (p x) 0 2139095040)
     (reject reg st "QUANT_SPARSE24_GEMM" gemm "ERR_INVALID_ARG")
-    (reject reg st "QUANT_SPARSE24_PRUNE" (list (h w) (h w) "2" "12") "ERR_INVALID_ARG")))
+    (reject-msg reg st "QUANT_SPARSE24_PRUNE" (list (h w) (h w) "2" "12") "ERR_INVALID_ARG" "quantization output aliases another operand")))
 
 ;; Validate registry lookup, arity, integer parsing, stale handles, dtype, shape and divisibility.
 (def- test-errors ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
@@ -297,18 +304,19 @@
         (s (slot st (rt/DT-U8) (list 1 1))))
     (check (fx= (length (rt/verb-names reg)) 13) "13 exact registrations")
     (reject reg st "QUANT_NVFP4_MISSING" (list) "ERR_UNKNOWN_VERB")
-    (reject reg st "QUANT_MXFP4_ENCODE" (list (h w)) "ERR_INVALID_ARG")
+    (reject-msg reg st "QUANT_MXFP4_ENCODE" (list (h w)) "ERR_INVALID_ARG" "wrong number of quantization arguments")
     (reject reg st "QUANT_MXFP4_ENCODE" (list (h w) (h q) (h s) "1" "32" "extra") "ERR_INVALID_ARG")
     (reject reg st "QUANT_MXFP4_ENCODE" (list (h w) (h q) (h s) "1" "32x") "ERR_INVALID_ARG")
     (reject reg st "QUANT_MXFP4_ENCODE" (list (h w) (h q) (h s) "1152921504606846976" "32") "ERR_INVALID_ARG")
     (reject reg st "QUANT_MXFP4_ENCODE" (list "0" (h q) (h s) "1" "32") "ERR_NOT_FOUND")
-    (reject reg st "QUANT_MXFP4_ENCODE" (list (h u) (h q) (h s) "1" "32") "ERR_DTYPE")
-    (reject reg st "QUANT_MXFP4_ENCODE" (list (h flat) (h q) (h s) "1" "32") "ERR_SHAPE")
+    (reject-msg reg st "QUANT_MXFP4_ENCODE" (list (h u) (h q) (h s) "1" "32") "ERR_DTYPE" "wrong dtype for w")
+    (reject-msg reg st "QUANT_MXFP4_ENCODE" (list (h flat) (h q) (h s) "1" "32") "ERR_SHAPE" "wrong shape for w")
     (reject reg st "QUANT_MXFP4_ENCODE" (list (h w) (h q) (h s) "0" "32") "ERR_SHAPE")
-    (reject reg st "QUANT_MXFP4_ENCODE" (list (h w) (h q) (h s) "1" "16") "ERR_SHAPE")
-    (reject reg st "QUANT_INT4_PACK" (list (h u) (h q) "1" "32" "16") "ERR_INVALID_ARG")
+    (reject-msg reg st "QUANT_MXFP4_ENCODE" (list (h w) (h q) (h s) "1" "16") "ERR_SHAPE" "expected positive dimensions and K divisible by block size")
+    (reject-msg reg st "QUANT_INT4_PACK" (list (h u) (h q) "1" "32" "16") "ERR_INVALID_ARG" "G must be 32, 64 or 128")
+    (reject-msg reg st "QUANT_INT4_PACK" (list (h u) (h q) "1" "32" "256") "ERR_INVALID_ARG" "G must be 32, 64 or 128")
     (reject reg st "QUANT_INT4_PACK" (list (h u) (h q) "1" "32" "64") "ERR_SHAPE")
-    (reject reg st "QUANT_SPARSE24_COMPRESS" (list (h w) (h w) (h s) "1" "31") "ERR_SHAPE")
+    (reject-msg reg st "QUANT_SPARSE24_COMPRESS" (list (h w) (h w) (h s) "1" "31") "ERR_SHAPE" "expected positive dimensions and K divisible by block size")
     (rt/rt-tensor-free! st (rt/tensorslot-handle w))
     (reject reg st "QUANT_MXFP4_ENCODE" (list (h w) (h q) (h s) "1" "32") "ERR_NOT_FOUND")))
 
