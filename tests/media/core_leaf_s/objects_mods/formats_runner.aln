@@ -24,7 +24,7 @@
              (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
              (obj (sh/path-join wd (cat "amm_core_leaf_s_" tgt ".o")))
              (hargs (if emit-h (list "--emit-header" hdr) nil))
-             (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt opt "--verify-ir" "--caps" "none")
+             (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt opt "--allow-extern-c" "--verify-ir" "--caps" "none")
                           (append extra (append hargs (list "--file" src "--out-obj" obj)))))
              (rc (sh/exec-cmd cmd ""))
              (vr (if (fx= (at rc 0) 0)

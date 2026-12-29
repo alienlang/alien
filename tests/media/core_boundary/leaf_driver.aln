@@ -1,6 +1,7 @@
-;;; tests/media/core_boundary/leaf_driver.aln -- Checks the worker steps and the public leaves of amm_core_leaf_s.als.
+;;; tests/media/core_boundary/leaf_driver.aln -- Checks the worker steps, the public leaves and the requests of amm_core_leaf_s.als.
 ;;; core_boundary_test.aln builds this file as an object and links it with nothing but a leaf: first the shipped one, which must
 ;;; print LEAF_DRIVER_OK, then leaves with a planted fault, which must not. sdk_lifecycle_driver.aln covers the caller events.
+;;; The driver plays everything that the leaf calls: amm_run, the heap and the engine. The heap has the names that the suite gives it.
 
 (extern-c step "amm_s_step" ((state i64) (event i64)) -> i64)
 (extern-c abi-version "amm_abi_version" () -> i32)
@@ -9,8 +10,8 @@
 (extern-c meta-init "amm_meta_init" ((rec c-ptr)) -> void)
 
 ;; Fails the test with the values that disagree.
-(def- must-equal ((what str) (got i64) (want i64)) -> i64
-  (if (fx= got want) 1 (error (cat "leaf_driver: " what ": got " (str got) ", expected " (str want)))))
+(def- must-equal ((what str) (got int) (want int)) -> i64
+  (if (= got want) 1 (error (cat "leaf_driver: " what ": got " (str got) ", expected " (str want)))))
 
 ;; Effect word of a worker that goes on to its next command from this state, waking the variables in the mask. Without a
 ;; signal (128) it sleeps in operation 3. Otherwise it consumes the signal, then runs the command of a taken slot (64) in
@@ -57,9 +58,182 @@
     (init size (ffi-ptr-add buf at))
     (let ((n (check-bytes buf at size 0))) (ffi-free-buf buf 72) n)))
 
+;; Every public function that submits a command, and the two halves of a request.
+(extern-c exif "amm_exif_orientation" ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+(extern-c probe "amm_probe" ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+(extern-c extract-meta "amm_extract_meta" ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+(extern-c decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
+(extern-c decode-region "amm_decode_region" ((in c-ptr) (n u64) (x u32) (y u32) (w u32) (h u32) (lim c-ptr) (out c-ptr)) -> i32)
+(extern-c thumbnail "amm_decode_thumbnail" ((in c-ptr) (n u64) (w u32) (h u32) (lim c-ptr) (out c-ptr)) -> i32)
+(extern-c thumbnail-ex "amm_decode_thumbnail_ex" ((in c-ptr) (n u64) (w u32) (h u32) (preview u32) (lim c-ptr) (out c-ptr)) -> i32)
+(extern-c camera "amm_camera_nv21_grade" ((in c-ptr) (n u64) (sw u32) (sh u32) (ys u32) (us u32) (dw u32) (dh u32) (preset u32) (seed u32)
+                                          (rgba c-ptr) (cap u64)) -> i32)
+(extern-c buffer-free "amm_buffer_free" ((buf c-ptr)) -> void)
+(extern-c image-free "amm_image_free" ((rec c-ptr)) -> void)
+(extern-c meta-free "amm_meta_free" ((rec c-ptr)) -> void)
+(extern-c execute "amm_s_execute" ((r c-ptr) (engine c-ptr) (trap-text c-ptr)) -> i64)
+(extern-c close-request "amm_s_close" ((why i64) (out c-ptr) (n i64) (olen c-ptr) (on i64) (err c-ptr) (en i64) (r c-ptr)) -> i64)
+
+;; Words in the vector of a command.
+(def- vector-size ((kind i64)) -> i64
+  (cond ((fx= kind 4) 12) ((or (fx= kind 2) (fx= kind 7) (fx= kind 9)) 9) (t 3)))
+
+;; Copies words i to n - 1 of a C array.
+(def- copy-words ((to int) (from int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (ffi-write-i64 to (fx* i 8) (ffi-read-i64 from (fx* i 8))) (copy-words to from (fx+ i 1) n))))
+
+;; Plays amm_run: writes its arguments and then the vector to the input buffer, and returns a code that names the command.
+(export-c "amm_run" run ((kind i64) (args c-ptr) (lim c-ptr) (out c-ptr) (size i64) (olen c-ptr)) -> i32)
+(def run ((kind i64) (args int) (lim int) (out int) (size i64) (olen int)) -> i64 !ffi
+  (let ((seen (ffi-read-ptr args 0)))
+    (ffi-write-i64 seen 0 kind)
+    (ffi-write-ptr seen 8 lim)
+    (ffi-write-ptr seen 16 out)
+    (ffi-write-i64 seen 24 size)
+    (ffi-write-ptr seen 32 olen)
+    (copy-words (ffi-ptr-add seen 40) args 0 (vector-size kind))
+    (fx- 0 (fx+ kind 100))))
+
+;; Plays malloc. Nothing here allocates.
+(export-c "amm_track_malloc" no-malloc ((_n u64)) -> c-ptr)
+(def no-malloc ((_n int)) -> int (error "leaf_driver: unexpected malloc"))
+
+;; Plays free: counts the calls in the first word of the block. NULL is allowed, as in C.
+(export-c "amm_track_free" count-free ((p c-ptr)) -> void)
+(def count-free ((p int)) -> i64 !ffi
+  (if (= p 0) 0 (progn (ffi-write-i64 p 0 (fx+ (ffi-read-i64 p 0) 1)) 0)))
+
+;; Compares consecutive words of a C array with a list. Returns the number of words.
+(def- check-words ((what str) (p int) (want (list int)) (i i64)) -> i64 !ffi
+  (if (null want) i
+    (progn (must-equal (cat what " word " (str i)) (ffi-read-i64 p (fx* i 8)) (car want)) (check-words what p (cdr want) (fx+ i 1)))))
+
+;; A command reached amm_run with these arguments and this vector after the input address, and its code came back. Clears the buffer.
+(def- check-run ((what str) (in int) (rc i64) (kind i64) (rest (list int))) -> i64 !ffi
+  (progn (must-equal (cat what " result") rc (fx- 0 (fx+ kind 100)))
+         (must-equal (cat what " input") (ffi-read-i64 in 40) in)
+         (ffi-write-i64 in 40 0)
+         (check-words what in (cons kind rest) 0)
+         (ffi-memset in 0 256)
+         1))
+
+;; Every argument reaches its place in the vector, 32-bit ones without sign and lengths in full. Returns the number of commands.
+(def- check-vectors ((in int)) -> i64 !ffi
+  (let ((n 8589934597) (cap 12884901889) (big 4294967295) (lim 4096) (out 8192))
+    (fx+ (fx+ (fx+ (check-run "exif" in (exif in n out) 1 (list 0 out 1 0 0 n out))
+                   (check-run "probe" in (probe in n out) 6 (list 0 out 24 0 0 n out)))
+              (fx+ (check-run "meta" in (extract-meta in n out) 8 (list 0 out 56 0 0 n out))
+                   (check-run "decode" in (decode in n lim out) 2 (list lim out 48 0 0 n lim out 0 0 0 0 0))))
+         (fx+ (fx+ (check-run "region" in (decode-region in n 3 big 7 9 lim out) 7 (list lim out 48 0 0 n lim out 7 9 4 3 big))
+                   (check-run "thumbnail" in (thumbnail in n big 5 lim out) 9 (list lim out 48 0 0 n lim out big 5 0 0 0)))
+              (fx+ (check-run "thumbnail_ex" in (thumbnail-ex in n 5 big 6 lim out) 9 (list lim out 48 0 0 n lim out 5 big 6 0 0))
+                   (check-run "camera" in (camera in n 2 3 4 5 6 7 big 9 out cap) 4 (list 0 0 0 0 0 n 2 3 4 5 6 7 big 9 out cap)))))))
+
+;; Points the record's word at each offset to a block that was never freed.
+(def- fill-slots ((rec int) (blocks int) (slots (list i64))) -> i64 !ffi
+  (if (null slots) 0
+    (progn (ffi-write-i64 blocks (car slots) 0)
+           (ffi-write-ptr rec (car slots) (ffi-ptr-add blocks (car slots)))
+           (fill-slots rec blocks (cdr slots)))))
+
+;; Requires one free of each block. Returns their number.
+(def- check-slots ((blocks int) (slots (list i64)) (n i64)) -> i64 !ffi
+  (if (null slots) n
+    (progn (must-equal (cat "frees of the block at " (str (car slots))) (ffi-read-i64 blocks (car slots)) 1)
+           (check-slots blocks (cdr slots) (fx+ n 1)))))
+
+;; Freeing a record releases each of its blocks once and makes it fresh. The slots are the offsets of its pointers.
+(def- check-free ((size i64) (slots (list i64)) (blocks int)) -> i64 !ffi
+  (let* ((buf (ffi-alloc-buf 72)) (rec (ffi-ptr-add buf 8)))
+    (ffi-memset buf 170 72)
+    (fill-slots rec blocks slots)
+    (if (fx= size 48) (progn (image-free 0) (image-free rec)) (progn (meta-free 0) (meta-free rec)))
+    (check-bytes buf 8 size 0)
+    (ffi-free-buf buf 72)
+    (check-slots blocks slots 0)))
+
+;; Plays the engine for one image command: writes its arguments over the vector, whose first two words are the result and the
+;; length that it claims, and stores the block after the vector, of length 5, in the allocator context.
+(def engine ((kind i64) (args int) (extent i64) (limits int) (own int) (wire int) (err int) (cap i64)) -> i64 !ffi
+  (let ((raw (ffi-read-i64 args 0)))
+    (ffi-write-i32 wire 20 (ffi-read-i64 args 8))
+    (ffi-write-ptr own 0 (ffi-ptr-add args 64))
+    (ffi-write-i64 own 8 5)
+    (ffi-write-i64 args 0 kind)
+    (ffi-write-i64 args 8 extent)
+    (ffi-write-ptr args 16 limits)
+    (ffi-write-ptr args 24 own)
+    (ffi-write-ptr args 32 wire)
+    (ffi-write-ptr args 40 err)
+    (ffi-write-i64 args 48 cap)
+    raw))
+
+;; Plays amm_alien_last_error with no message, so the leaf supplies its own. The C harness covers a real message.
+(def trap-text () -> int 0)
+
+;; Fills the 688-byte request r with a decode of a vector of eight words and a block, which follow it.
+(def- new-request ((r int) (raw i64) (claimed i64)) -> i64 !ffi
+  (let ((args (ffi-ptr-add r 688)))
+    (ffi-memset r 0 768)
+    (ffi-write-i64 r 0 2)
+    (ffi-write-ptr r 8 args)
+    (ffi-write-i64 r 16 77)
+    (ffi-write-i64 args 0 raw)
+    (ffi-write-i64 args 8 claimed)
+    0))
+
+;; Runs one request and checks its state, code, raw result and text, and how often its block was freed.
+(def- check-execute ((r int) (raw i64) (claimed i64) (trapped i64) (rc i64) (text str) (frees i64)) -> i64 !ffi
+  (let ((what (cat "request " (str raw) "/" (str claimed))))
+    (new-request r raw claimed)
+    (must-equal (cat what " trapped")
+      (execute r (ffi-callback engine ((kind i64) (args c-ptr) (extent i64) (limits c-ptr) (own c-ptr) (wire c-ptr) (err c-ptr) (cap i64)) -> i64)
+               (ffi-callback trap-text () -> c-ptr)) trapped)
+    (check-words what (ffi-ptr-add r 688) (list 2 77 (+ r 40) (+ r 128) (+ r 96) (+ r 176) 512 0 frees) 0)
+    (check-words what (ffi-ptr-add r 24) (list raw rc) 0)
+    (must-equal (cat what " text") (if (equal (ffi-read-cstr (ffi-ptr-add r 176) 512) text) 1 0) 1)))
+
+;; Closes a finished decode into a fresh record with this lifecycle code. Checks the code, the text, the record's pointer and the frees.
+(def- check-close ((r int) (why i64) (claimed i64) (rc i64) (text str) (data int) (frees i64)) -> i64 !ffi
+  (let ((out (ffi-alloc-buf 560)) (what (cat "close " (str why) "/" (str claimed))))
+    (check-execute r 1 5 0 0 "" 0)
+    (ffi-write-i32 r 116 claimed)
+    (ffi-memset out 0 560)
+    (image-init out)
+    (must-equal what (close-request why out 48 0 8 (ffi-ptr-add out 48) 512 r) rc)
+    (must-equal (cat what " text") (if (equal (ffi-read-cstr (ffi-ptr-add out 48) 512) text) 1 0) 1)
+    (check-words what out (list 48 data) 0)
+    (check-words what (ffi-ptr-add r 752) (list frees) 0)
+    (ffi-free-buf out 560)
+    1))
+
+;; Runs every outcome of a request. Returns the number of cases.
+(def- check-requests ((r int)) -> i64 !ffi
+  (progn
+    (check-execute r 1 5 0 0 "" 0)
+    (check-execute r -4 5 0 4 "" 1)
+    (check-execute r 0 5 1 8 "amm: runtime trap" 1)
+    (check-execute r 1 6 1 8 "amm: runtime trap" 1)
+    (new-request r 1 5)
+    (must-equal "no engine" (execute r 0 (ffi-callback trap-text () -> c-ptr)) 1)
+    (check-words "no engine" (ffi-ptr-add r 688) (list 1 5) 0)
+    (check-words "no engine" (ffi-ptr-add r 24) (list 0 8) 0)
+    (check-close r 0 5 0 "" (+ r 752) 0)
+    (check-close r 0 6 -8 "amm: internal image output length mismatch" 0 1)
+    (check-close r 2 5 9 "amm: runtime is shut down" 0 0)
+    8))
+
 ;; Entry point. AmmProbe needs only 4-byte alignment, so its record starts off an 8-byte boundary.
 (def main () -> i64 (!io !ffi)
-  (let ((steps (check-steps 0 4 0)))
+  (let* ((steps (check-steps 0 4 0)) (buf (ffi-alloc-buf 768)) (_z (ffi-memset buf 0 768))
+         (commands (check-vectors buf))
+         (frees (fx+ (check-free 48 (list 8) buf) (check-free 56 (list 8 24 40) buf))))
     (must-equal "amm_abi_version" (abi-version) 1)
-    (print (cat "LEAF_DRIVER_OK steps=" (str steps) " records=" (str (fx+ (check-init 48 8) (fx+ (check-init 24 4) (check-init 56 8))))))
+    (ffi-write-i64 buf 0 0)
+    (buffer-free 0)
+    (buffer-free buf)
+    (must-equal "amm_buffer_free" (ffi-read-i64 buf 0) 1)
+    (print (cat "LEAF_DRIVER_OK steps=" (str steps) " records=" (str (fx+ (check-init 48 8) (fx+ (check-init 24 4) (check-init 56 8))))
+                " commands=" (str commands) " frees=" (str (fx+ frees 1)) " requests=" (str (check-requests buf))))
+    (ffi-free-buf buf 768)
     0))

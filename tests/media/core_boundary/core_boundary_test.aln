@@ -7,9 +7,9 @@
 ;;; and TIFF spans over randomized and edge inputs. A scripted amm_native_execute then records the
 ;;; exact argument vector, extent, and error capacity for every command while the suite drives the
 ;;; public C ABI in both profiles, including the shared EXIF, probe, and metadata read path and the
-;;; thumbnail preview option, its fallback, and the source it publishes. The wrapper's heap calls
-;;; are tracked throughout, so a leaked or extra free fails. leaf_driver.aln checks the worker steps in all 512 states and
-;;; the public leaves without any C. teardown_driver.aln checks that the SDK stays trapped after a failed teardown.
+;;; thumbnail preview option, its fallback, and the source it publishes. The leaf's heap calls
+;;; are tracked throughout, so a leaked or extra free fails. leaf_driver.aln checks the worker steps in all 512 states, the
+;;; public leaves, the vector of every command and the outcomes of a request without any C. teardown_driver.aln checks that the SDK stays trapped after a failed teardown.
 ;;; Each planted fault rebuilds the real leaf or the real C wrapper and must fail a scenario.
 ;;; core_leaf_s_test.aln still owns hidden visibility, undefined symbols, reserved registers,
 ;;; sanitizers, and every lifecycle schedule; this suite adds IR verification of the emitted MIR
@@ -23,7 +23,7 @@
 (import str :as s)
 (import mods.harness_model :only (harness-c-1 harness-c-2))
 (import mods.harness_scenarios :only (harness-c-3a harness-c-3 harness-c-4))
-(import entry_mods.builds :only (need targets compile-leaf check-targets build-bin run-modes emit-native-hdr build-driver run-leaf-driver
+(import entry_mods.builds :only (need targets compile-leaf tracked check-targets build-bin run-modes emit-native-hdr build-driver run-leaf-driver
                                    run-teardown-driver))
 (import entry_mods.mutants :only (modes leaf-mutants driver-mutants core-mutants run-mutants run-driver-mutants run-teardown-mutant))
 
@@ -40,10 +40,12 @@
          (_1 (write-file (cat tmp "/harness.c") (cat (harness-c-1) (harness-c-2) (harness-c-3a) (harness-c-3) (harness-c-4))))
          (_2 (check-targets root tmp leaf (targets)))
          (_3 (emit-native-hdr root tmp))
-         (leaf-o (compile-leaf root tmp leaf target nil "leaf-host" t))
+         (tracked-src (cat tmp "/tracked.als"))
+         (_8 (write-file tracked-src (tracked (read-file leaf))))
+         (leaf-o (compile-leaf root tmp tracked-src target nil "leaf-host" t))
          (driver (build-driver root tmp target "leaf_driver"))
          (steps (run-leaf-driver cc tmp driver leaf-o))
-         (_6 (need (and (fx= (at steps 0) 0) (equal (at steps 1) "LEAF_DRIVER_OK steps=3072 records=3\n")) (cat "leaf driver failed:\n" (at steps 1))))
+         (_6 (need (and (fx= (at steps 0) 0) (equal (at steps 1) "LEAF_DRIVER_OK steps=3072 records=3 commands=8 frees=5 requests=8\n")) (cat "leaf driver failed:\n" (at steps 1))))
          (full (run-modes (build-bin cc root tmp leaf-o core "1" "clean-full") (modes) ""))
          (_4 (need (fx= (at full 0) 0) (cat "full profile failed:\n" (at full 1))))
          (decode (run-modes (build-bin cc root tmp leaf-o core "0" "clean-decode") (list "direct" "wrap") ""))
@@ -52,9 +54,9 @@
          (teardown (run-teardown-driver cc root tmp teardown-o leaf-o core))
          (_7 (need (and (fx= (at teardown 0) 0) (equal (at teardown 1) "TEARDOWN_DRIVER_OK\n")) (cat "teardown driver failed:\n" (at teardown 1))))
          (k4 (run-teardown-mutant cc root tmp teardown-o leaf-o core))
-         (k1 (run-mutants cc root tmp target leaf core leaf-o t (leaf-mutants) 0))
-         (k3 (run-driver-mutants cc root tmp target leaf driver (driver-mutants) 0))
-         (k2 (run-mutants cc root tmp target leaf core leaf-o nil (core-mutants) 0)))
+         (k1 (run-mutants cc root tmp target tracked-src core leaf-o t (leaf-mutants) 0))
+         (k3 (run-driver-mutants cc root tmp target tracked-src driver (driver-mutants) 0))
+         (k2 (run-mutants cc root tmp target tracked-src core leaf-o nil (core-mutants) 0)))
     (print (cat (at steps 1) (at teardown 1) (s/trim (at full 1))))
     (print (cat "[PASS] core_boundary_test (both profiles, " (str (fx+ k1 k3)) " leaf and " (str (fx+ k2 k4))
                 " wrapper mutants killed, 5 targets IR-verified)"))

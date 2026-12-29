@@ -282,10 +282,11 @@
                 (h/same? (get-or refs (h/title b) "") (at r 1)))))
       (compare a (cdr bs) (cdr rs) refs))))
 
-;; The leaf without its three public record initializers. Their struct pointers cannot be compiled for Win64, and no row calls them.
-(def- without-initializers ((src str)) -> str
-  (let* ((from (string-find src "(def amm_image_init (" 0)) (to (if (fx< from 0) -1 (string-find src "\n\n" from))))
-    (if (fx< to 0) (error "media core leaf parity: the public initializers moved") (cat (sub src 0 from) (sub src to (len src))))))
+;; The leaf without its host boundary, whose struct pointers and C calls cannot be compiled for Win64. No row calls it. Both targets
+;; build this same source.
+(def- without-host ((src str)) -> str
+  (let ((at (string-find src "\n;;; Host boundary." 0)))
+    (if (fx< at 0) (error "media core leaf parity: the host boundary moved") (sub src 0 at))))
 
 ;; Build leaf and fixture objects, then link, one build at a time.
 (def- leaf-cmd ((win bool) (opt str) (src str) (out str)) -> (list str)
@@ -311,8 +312,8 @@
   (let* ((name (h/build-name b)) (opt (h/build-opt b)) (win (h/build-win b)) (dir (h/env-dir env))
          (leaf-base (cat dir "/" name opt (if win "-win" "-linux") "-leaf")) (fix-base (cat dir "/" name opt (if win "-win" "-linux") "-fix"))
          (exe (h/file-of env b ".exe")) (leaf-obj (cat leaf-base ".obj")) (fix-obj (cat fix-base ".obj"))
-         (shipped "ext/media_mobile/core/amm_core_leaf_s.als") (src (if win (cat leaf-base ".als") shipped))
-         (_ (if win (write-file src (without-initializers (read-file shipped))) nil))
+         (src (cat leaf-base ".als"))
+         (_ (write-file src (without-host (read-file "ext/media_mobile/core/amm_core_leaf_s.als"))))
          (r1 (h/run-file env nil 120 (cat leaf-base ".cc") (leaf-cmd win opt src leaf-obj)))
          (st1 (h/check-run st (cat (h/label b) " leaf compiles") r1))
          (r2 (h/run-file env nil 120 (cat fix-base ".cc") (fix-cmd win opt name fix-obj)))

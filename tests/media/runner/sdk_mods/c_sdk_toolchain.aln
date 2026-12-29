@@ -12,7 +12,7 @@
 
   ;; Build the standalone and packaged leaf variants, and the C header amm_core.c includes, with the mobile builds' checks.
   (def sdk-c-leaf ((alien str) (htgt str) (wdir str) (opt str) (name str)) -> (tuple i64 str str) (!fs-ro !exec)
-    (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt opt "--verify-ir" "--caps" "none"
+    (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt opt "--allow-extern-c" "--verify-ir" "--caps" "none"
                        "--emit-header" (sh/path-join wdir "amm_leaf_s.h")
                        "--file" "ext/media_mobile/core/amm_core_leaf_s.als" "--out-obj" (sh/path-join wdir name)) ""))
 
