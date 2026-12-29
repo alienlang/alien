@@ -1,6 +1,6 @@
 ;;; Round-2 surgical gaps in live, register, outbox and recover helpers.
-;;; This suite detects all 14 faults below. Twelve survived the covering-suite replay on
-;;; 2d1b238000. Two are also detected by older suites, as listed below.
+;;; This suite detects all 16 faults below. Twelve survived the covering-suite replay on
+;;; 2d1b238000, two (L1, L2) were added for L776, and two are also detected by older suites, as listed below.
 ;;; Fault table (fault | lib file:line | literal one-line mutation | failing check here):
 ;;; NEW fault 1 | lib/db_mobile/live.aln:217-218 | swap update-result clauses so
 ;;;   (not (has subs sub-id)) is tested before (not (dbm-u60-valid-p lsn)) | g-live-order-bounds:
