@@ -4,6 +4,7 @@
 (import sh :as sh)
 (import str :as s)
 (import bridges.leaf_abi_build :as probe)
+(import audio_rt_pool_helpers :only (SubJob SubRes Out out-of job job-in pool-run pool-check))
 
 ;; Fail on a missing or ambiguous source anchor so each run changes exactly one predicate.
 (def- plant ((source str) (before str) (after str)) -> str
@@ -41,6 +42,39 @@
   (let ((result (sh/exec-cmd args "")))
     (if (= (at result 0) 0) 0
       (error (cat (car args) "\n" (at result 1) (at result 2))))))
+
+;; Require one pooled subprocess to have succeeded, with `run!`'s exact error text.
+(def- check-run ((argv (list str)) (r Out)) -> i64
+  (if (= (at r 0) 0) 0
+    (error (cat (car argv) "\n" (at r 1) (at r 2)))))
+
+;; Deployment-target flags for `target`, as `compile-leaf` uses.
+(def- target-extra ((target str)) -> (list str)
+  (cond ((equal target "aarch64-apple-darwin") (list "--minos" "14.0"))
+        ((s/starts-with target "aarch64-apple-ios") (list "--minos" "17.0"))
+        (t nil)))
+
+;; Build argv that `compile-leaf` runs for `source` to `out-obj` on `target`.
+(def- build-argv ((root str) (source str) (target str) (out-obj str) (extra (list str))) -> (list str)
+  (append (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
+                "--ir-verify-bin" (sh/path-join root "build/alien-ir-verify") "--target" target
+                "--hidden" "--emit-struct-defs" "--emit-header" (sh/path-join (sh/dirname out-obj) "adsp_coreaudio_host_leaf_s.h")
+                "--emit-mir" (cat out-obj ".mir") "--file" source "--out-obj" out-obj)
+          extra))
+
+;; Verify argv that `compile-leaf` runs over the MIR and object of `out-obj` on `target`.
+(def- verify-argv ((root str) (target str) (out-obj str) (extra (list str))) -> (list str)
+  (append (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv" "--allow-fp-simd"
+                "--target" target "--air-file" (cat out-obj ".mir") "--obj-file" out-obj)
+          extra))
+
+;; Pooled build of `source` to `out-obj` on `target`.
+(def- build-job ((root str) (source str) (target str) (out-obj str)) -> SubJob
+  (job target (build-argv root source target out-obj (target-extra target)) nil))
+
+;; Pooled verification of `out-obj` on `target`.
+(def- verify-job ((root str) (target str) (out-obj str)) -> SubJob
+  (job target (verify-argv root target out-obj (target-extra target)) nil))
 
 ;; Compile the exact production or mutated source and audit its MIR against the object.
 (def- compile-leaf ((root str) (dir str) (source str) (target str)) -> str (!io !exec)
@@ -117,19 +151,44 @@
           ((not (= (at result 0) 0)) (error (cat "CoreAudio host header failed in cc\n" (at result 2))))
           (t 0))))
 
-;; Widen or move a field in the real header. cc must reject each one on a layout assertion.
-(def- kill-layouts ((dir str) (cc str) (rows (list (vec str))) (count i64)) -> i64 (!io !fs !fs-ro !exec)
-  (if (null rows)
+;; Indexes of `rows` with their layout files, so each fault checks in its own file.
+(def- indexed-rows ((rows (list (vec str))) (i i64) (acc (list (pair i64 (vec str))))) -> (list (pair i64 (vec str)))
+  (if (null rows) (reverse acc) (indexed-rows (cdr rows) (fx+ i 1) (cons (cons i (car rows)) acc))))
+
+;; Widen or move a field in the real header. cc must reject each one on a layout assertion, in one pool.
+(def- kill-layouts ((dir str) (cc str) (rows (list (vec str))) (count i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((indexed (indexed-rows rows 0 nil))
+         (_ (each-layout-file dir indexed))
+         (rs (pool-run (map-rows (lambda ((m (pair i64 (vec str)))) -> SubJob
+                                    (job (str (car m))
+                                         (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c"
+                                               (sh/path-join dir (cat "layout-" (str (car m)) ".h"))) nil))
+                                indexed))))
+    (count-layout-kills rows indexed rs count)))
+
+;; Write one layout fault file per row.
+(def- each-layout-file ((dir str) (indexed (list (pair i64 (vec str))))) -> i64 !fs
+  (if (null indexed)
+    0
+    (let ((m (car indexed)) (row (cdr (car indexed))))
+      (write-file (sh/path-join dir (cat "layout-" (str (car m)) ".h"))
+                  (plant (read-file (sh/path-join dir "adsp_coreaudio_host_leaf_s.h")) (at row 1) (at row 2)))
+      (each-layout-file dir (cdr indexed)))))
+
+;; Map `f` over `indexed` in order.
+(def- map-rows ((f (fn ((pair i64 (vec str))) SubJob)) (xs (list (pair i64 (vec str))))) -> (list SubJob)
+  (if (null xs) nil (cons (f (car xs)) (map-rows f (cdr xs)))))
+
+;; Require every pooled header check to have failed on its own assertion, printing each kill.
+(def- count-layout-kills ((rows (list (vec str))) (indexed (list (pair i64 (vec str))))
+                          (rs (list SubRes)) (count i64)) -> i64 (!io !try)
+  (if (null indexed)
     count
-    (let* ((row (car rows))
-           (path (sh/path-join dir "layout.h"))
-           (_ (write-file path (plant (read-file (sh/path-join dir "adsp_coreaudio_host_leaf_s.h"))
-                                      (at row 1) (at row 2))))
-           (result (cc-header cc path)))
-      (if (and (not (= (at result 0) 0)) (s/contains (at result 2) (at row 3)))
+    (let* ((row (cdr (car indexed))) (r (out-of (car rs))))
+      (if (and (not (= (at r 0) 0)) (s/contains (at r 2) (at row 3)))
         (progn (print (cat "[KILLED] " (at row 0) " (" (at row 3) ")"))
-               (kill-layouts dir cc (cdr rows) (+ count 1)))
-        (error (cat "Header layout fault survived " (at row 0) "\n" (at result 1) (at result 2)))))))
+               (count-layout-kills rows (cdr indexed) (cdr rs) (fx+ count 1)))
+        (error (cat "Header layout fault survived " (at row 0) "\n" (at r 1) (at r 2)))))))
 
 ;; Each fault names the assertion that has to catch it.
 (def- layout-faults () -> (list (vec str))
@@ -158,34 +217,117 @@
     (run! (append (list cc obj "-o" bin) driver))
     (sh/exec-cmd (list bin) "")))
 
-;; Rebuild a single source mutant per iteration in the private test directory.
+;; Indexes of `mutants` with their private directories, so each mutant builds on its own.
+(def- indexed-mutants ((mutants (list (vec str))) (i i64) (acc (list (pair i64 (vec str))))) -> (list (pair i64 (vec str)))
+  (if (null mutants) (reverse acc) (indexed-mutants (cdr mutants) (fx+ i 1) (cons (cons i (car mutants)) acc))))
+
+;; Directory of mutant `i`.
+(def- mut-dir ((dir str) (i i64)) -> str (sh/path-join dir (cat "mutant-" (str i))))
+
+;; Rebuild every mutant in pooled build, verify, link and run stages, in order.
 (def- kill-mutants ((root str) (dir str) (cc str) (target str) (source str) (driver (list str))
-                    (mutants (list (vec str))) (count i64)) -> i64 (!io !fs !fs-ro !exec)
-  (if (null mutants)
+                    (mutants (list (vec str))) (count i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((indexed (indexed-mutants mutants 0 nil))
+         (_ (each-mut-dir dir indexed))
+         (_ (each-mut-file dir indexed source))
+         (builds (map-mut (lambda ((m (pair i64 (vec str)))) -> SubJob
+                            (build-job root (sh/path-join (mut-dir dir (car m)) "mutant.aln") target
+                                       (sh/path-join (mut-dir dir (car m)) "leaf.o")))
+                           indexed))
+         (_ (pool-check (lambda ((j SubJob)) -> SubJob j)
+                        (lambda ((j SubJob) (r Out)) -> i64 (check-run (at j 1) r))
+                        builds))
+         (verifies (map-mut (lambda ((m (pair i64 (vec str)))) -> SubJob
+                              (verify-job root target (sh/path-join (mut-dir dir (car m)) "leaf.o")))
+                            indexed))
+         (_ (pool-check (lambda ((j SubJob)) -> SubJob j)
+                        (lambda ((j SubJob) (r Out)) -> i64 (check-run (at j 1) r))
+                        verifies))
+         (_ (each-mut-header cc dir indexed))
+         (links (map-mut (lambda ((m (pair i64 (vec str)))) -> SubJob
+                           (let ((i (car m)))
+                             (job (str i) (append (list cc (sh/path-join (mut-dir dir i) "leaf.o") "-o"
+                                                    (sh/path-join (mut-dir dir i) "oracle"))
+                                                  driver) nil)))
+                         indexed))
+         (_ (pool-check (lambda ((j SubJob)) -> SubJob j)
+                        (lambda ((j SubJob) (r Out)) -> i64 (check-run (at j 1) r))
+                        links))
+         (rs (pool-run (map-mut (lambda ((m (pair i64 (vec str)))) -> SubJob
+                                  (job (str (car m)) (list (sh/path-join (mut-dir dir (car m)) "oracle")) nil))
+                               indexed))))
+    (count-mut-kills indexed rs count)))
+
+;; Create one private directory per mutant.
+(def- each-mut-dir ((dir str) (indexed (list (pair i64 (vec str))))) -> i64 (!fs !fs-ro)
+  (if (null indexed)
+    0
+    (progn (sh/mkdir-p (mut-dir dir (car (car indexed))))
+           (each-mut-dir dir (cdr indexed)))))
+
+;; Write the planted source of one mutant per directory.
+(def- each-mut-file ((dir str) (indexed (list (pair i64 (vec str)))) (source str)) -> i64 !fs
+  (if (null indexed)
+    0
+    (let ((m (car indexed)) (mutant (cdr (car indexed))))
+      (write-file (sh/path-join (mut-dir dir (car m)) "mutant.aln")
+                  (plant source (at mutant 1) (at mutant 2)))
+      (each-mut-file dir (cdr indexed) source))))
+
+;; Map `f` over `indexed` in order.
+(def- map-mut ((f (fn ((pair i64 (vec str))) SubJob)) (xs (list (pair i64 (vec str))))) -> (list SubJob)
+  (if (null xs) nil (cons (f (car xs)) (map-mut f (cdr xs)))))
+
+;; Pin every mutant's header, in order, as `exercise` did before linking.
+(def- each-mut-header ((cc str) (dir str) (indexed (list (pair i64 (vec str))))) -> i64 (!io !fs-ro !exec)
+  (if (null indexed)
+    0
+    (let ((m (car indexed)))
+      (check-header cc (mut-dir dir (car m)) (equal (at (cdr m) 0) "stop reads unit"))
+      (each-mut-header cc dir (cdr indexed)))))
+
+;; Require every pooled run to have produced its semantic mismatch, printing each kill.
+(def- count-mut-kills ((indexed (list (pair i64 (vec str)))) (rs (list SubRes)) (count i64)) -> i64 (!io !try)
+  (if (null indexed)
     count
-    (let* ((mutant (car mutants))
-           (path (sh/path-join dir "mutant.aln"))
-           (_ (write-file path (plant source (at mutant 1) (at mutant 2))))
-           (result (exercise root dir cc target path driver (equal (at mutant 0) "stop reads unit"))))
-      (if (and (= (at result 0) 42) (s/starts-with (at result 1) "MISMATCH "))
+    (let* ((mutant (cdr (car indexed))) (r (out-of (car rs))))
+      (if (and (= (at r 0) 42) (s/starts-with (at r 1) "MISMATCH "))
         (progn
-          (print (cat "[KILLED] " (at mutant 0) " (" (s/trim (at result 1)) ")"))
-          (kill-mutants root dir cc target source driver (cdr mutants) (+ count 1)))
-        (error (cat "Mutant failed to produce a semantic mismatch " (at mutant 0) "\n" (at result 1) (at result 2)))))))
+          (print (cat "[KILLED] " (at mutant 0) " (" (s/trim (at r 1)) ")"))
+          (count-mut-kills (cdr indexed) (cdr rs) (fx+ count 1)))
+        (error (cat "Mutant failed to produce a semantic mismatch " (at mutant 0) "\n" (at r 1) (at r 2)))))))
+
+;; One target and its private object in `dir`.
+(def- target-obj ((dir str) (target str)) -> str (sh/path-join (sh/path-join dir target) "leaf.o"))
+
+;; Create one private directory per target.
+(def- each-target-dir ((dir str) (targets (list str))) -> i64 (!fs !fs-ro)
+  (if (null targets)
+    0
+    (progn (sh/mkdir-p (sh/path-join dir (car targets)))
+           (each-target-dir dir (cdr targets)))))
+
+;; Map `f` over `targets` in order.
+(def- map-targets ((f (fn (str) SubJob)) (xs (list str))) -> (list SubJob)
+  (if (null xs) nil (cons (f (car xs)) (map-targets f (cdr xs)))))
 
 ;; Audit both ELF architectures and each Apple platform, then run the native differential.
-(def- check-leaf ((root str) (dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-leaf ((root str) (dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((source (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln"))
          (driver (cons (compile-driver root dir target)
                        (probe/build-probe root dir cc "coreaudio_host_leaf"
                          (list "adsp_s_cah_pcm_format" "adsp_s_cah_format_ok" "adsp_s_cah_readback"
                                "adsp_s_cah_create_ok" "adsp_s_cah_init_ok" "adsp_s_cah_live"
                                "adsp_s_cah_stop_action" "adsp_s_cah_cleanup_error")))))
-    (compile-leaf root dir source "x86-64-linux")
-    (compile-leaf root dir source "aarch64-linux")
-    (compile-leaf root dir source "aarch64-apple-darwin")
-    (compile-leaf root dir source "aarch64-apple-ios")
-    (compile-leaf root dir source "aarch64-apple-ios-sim")
+    (each-target-dir dir (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"))
+    (pool-check (lambda ((j SubJob)) -> SubJob j)
+                (lambda ((j SubJob) (r Out)) -> i64 (check-run (at j 1) r))
+                (map-targets (lambda ((tgt str)) -> SubJob (build-job root source tgt (target-obj dir tgt)))
+                             (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim")))
+    (pool-check (lambda ((j SubJob)) -> SubJob j)
+                (lambda ((j SubJob) (r Out)) -> i64 (check-run (at j 1) r))
+                (map-targets (lambda ((tgt str)) -> SubJob (verify-job root tgt (target-obj dir tgt)))
+                             (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim")))
     (print "[OK] strict IR and object verification for both Linux and all three Apple targets")
     (let* ((result (exercise root dir cc target source driver nil))
            (output (s/trim (at result 1))))
@@ -199,7 +341,7 @@
         0))))
 
 ;; The audio runner supplies the checkout when running from a temporary directory.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((root (sh/getenv-or "ALIEN_AUDIO_RT_ROOT" (or (sh/cwd) ".")))
          (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
          (machine (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
