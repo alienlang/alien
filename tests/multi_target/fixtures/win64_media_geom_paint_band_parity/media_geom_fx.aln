@@ -1,0 +1,221 @@
+;;; Parity fixture for media_geom (lib/media_mods/media_geom.aln).
+;;; Prints strict LABEL=VALUE rows: every export is exercised with distinct
+;;; non-zero asymmetric values, full tuples, and isolated refusal rows that
+;;; break exactly one rule. Ends with complete.
+
+(import media_geom :as m)
+
+;; Print one LABEL=VALUE row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; Dims guards: valid packed/planar plus each -1..-7 rule isolated.
+(def- dims-row () -> str
+  (cat
+    (str (m/check-dims-code 37 53 3 8 100 100 100000 1000000)) ","
+    (str (m/check-dims-code 37 53 4 16 100 100 100000 1000000)) ","
+    (str (m/check-dims-bytes 37 53 3 8 100 100 100000 1000000)) ","
+    (str (m/check-frame-dims 37 53 100 100 100000)) "|"
+    (str (m/check-dims-code 0 53 3 8 100 100 100000 1000000)) ","
+    (str (m/check-dims-code 37 -7 3 8 100 100 100000 1000000)) ","
+    (str (m/check-frame-dims 0 53 100 100 100000)) "|"
+    (str (m/check-dims-code 37 53 0 8 100 100 100000 1000000)) ","
+    (str (m/check-dims-code 37 53 5 8 100 100 100000 1000000)) "|"
+    (str (m/check-dims-code 37 53 3 12 100 100 100000 1000000)) "|"
+    (str (m/check-dims-code 101 53 3 8 100 100 100000 1000000)) ","
+    (str (m/check-frame-dims 101 53 100 100 100000)) "|"
+    (str (m/check-dims-code 37 101 3 8 100 100 100000 1000000)) ","
+    (str (m/check-frame-dims 37 101 100 100 100000)) "|"
+    (str (m/check-dims-code 37 53 3 8 100 100 1000 10000000)) ","
+    (str (m/check-frame-dims 37 53 100 100 1000)) "|"
+    (str (m/check-dims-code 37 53 3 8 100 100 100000 1000)) ","
+    (str (m/check-dims-bytes 37 53 3 8 100 100 100000 1000)) ","
+    (str (m/check-dims-bytes 0 53 3 8 100 100 100000 1000000)) "|"
+    (str (m/check-dims-code 1048577 1 1 8 999999999 100 2000000 20000000)) ","
+    (str (m/check-dims-code 1048576 1 1 8 999999999 100 2000000 20000000)) ","
+    (str (m/check-dims-code 37 53 3 8 37 53 1961 5883)) ","
+    (str (m/check-dims-code 37 53 3 8 37 53 1960 5883)) ","
+    (str (m/check-dims-code 37 53 3 8 37 53 1961 5882)) ","
+    (str (m/check-dims-code 32768 32768 1 8 1048576 1048576 1073741824 8589934592)) ","
+    (str (m/check-dims-code 32768 32769 1 8 1048576 1048576 1073741824 8589934592)) ","
+    (str (m/check-dims-code 32768 32768 4 16 1048576 1048576 1073741824 8589934592)) ","
+    (str (m/check-dims-code 32768 32769 4 16 1048576 1048576 1073741824 8589934592)) "|"
+    (str (m/check-frame-dims 37 0 100 100 100000)) ","
+    (str (m/check-frame-dims 37 -1 100 100 100000))))
+
+;; Bilinear taps and weights: interior plus guarded edges.
+(def- bilinear-row () -> str
+  (cat
+    (str (m/bilinear-x0 0 4 2)) "," (str (m/bilinear-x1 0 4 2)) ","
+    (str (m/bilinear-w1 0 4 2)) "," (str (m/bilinear-w0 0 4 2)) "|"
+    (str (m/bilinear-x0 1 4 2)) "," (str (m/bilinear-x1 1 4 2)) ","
+    (str (m/bilinear-w1 1 4 2)) "," (str (m/bilinear-w0 1 4 2)) "|"
+    (str (m/bilinear-x0 3 7 4)) "," (str (m/bilinear-x1 3 7 4)) ","
+    (str (m/bilinear-w1 3 7 4)) "," (str (m/bilinear-w0 3 7 4)) "|"
+    (str (m/bilinear-x0 2 13 5)) "," (str (m/bilinear-x1 2 13 5)) ","
+    (str (m/bilinear-w1 2 13 5)) "," (str (m/bilinear-w0 2 13 5)) "|"
+    (str (m/bilinear-x0 0 1 4)) "," (str (m/bilinear-x1 0 1 4)) ","
+    (str (m/bilinear-w1 0 1 4)) "," (str (m/bilinear-w0 0 1 4)) "|"
+    (str (m/bilinear-x0 -1 4 2)) "," (str (m/bilinear-x1 5 4 0)) ","
+    (str (m/bilinear-w1 5 4 0)) "," (str (m/bilinear-w0 5 4 0)) "|"
+    (str (m/bilinear-h-q8 16384 200 8192 37)) ","
+    (str (m/bilinear-h-q8 4096 11 12288 250)) ","
+    (str (m/bilinear-v-u8 16384 33280 8192 65472)) ","
+    (str (m/bilinear-v-u8 8192 100 8192 200))))
+
+;; Area taps, exact overlaps, and Q8 accumulators.
+(def- area-row () -> str
+  (cat
+    (str (m/area-tap-start 0 13 5)) "," (str (m/area-tap-end 0 13 5)) ","
+    (str (m/area-tap-start 2 13 5)) "," (str (m/area-tap-end 2 13 5)) ","
+    (str (m/area-tap-start 4 13 5)) "," (str (m/area-tap-end 4 13 5)) "|"
+    (str (m/area-tap-start 0 1 4)) "," (str (m/area-tap-end 0 1 4)) ","
+    (str (m/area-tap-start -1 4 2)) "," (str (m/area-tap-end 3 4 0)) "|"
+    (str (m/area-overlap 0 0 13 5)) "," (str (m/area-overlap 0 1 13 5)) ","
+    (str (m/area-overlap 2 5 13 5)) "," (str (m/area-overlap 2 6 13 5)) ","
+    (str (m/area-overlap 4 12 13 5)) "," (str (m/area-overlap 4 10 13 5)) "|"
+    (str (m/area-h-q8 66560 13)) "," (str (m/area-h-q8 0 13)) ","
+    (str (m/area-h-q8 66560 0)) "," (str (m/area-v-u8 66560 13)) ","
+    (str (m/area-v-u8 0 13)) "," (str (m/area-v-u8 66560 0))))
+
+;; Plane spans, offsets, bounds, and disjointness.
+(def- plane-row () -> str
+  (cat
+    (str (m/plane-row-span 37 148 12)) "," (str (m/plane-row-span 5 20 4)) ","
+    (str (m/plane-total-span 53 148 12)) "," (str (m/plane-total-span 1 148 12)) ","
+    (str (m/plane-row-offset 1000 148 37)) "," (str (m/plane-row-offset 0 148 0)) "|"
+    (str (if (m/plane-in-bounds? 10000 100 5 148 140 1000000) "1" "0")) ","
+    (str (if (m/plane-in-bounds? 10000 100 0 148 140 1000000) "1" "0")) ","
+    (str (if (m/plane-in-bounds? 10000 100 1048577 148 140 1000000) "1" "0")) ","
+    (str (if (m/plane-in-bounds? 10000 100 5 148 0 1000000) "1" "0")) ","
+    (str (if (m/plane-in-bounds? 10000 100 5 148 149 1000000) "1" "0")) "|"
+    (str (if (m/plane-in-bounds? 10000 100 5 2000000 140 1000000) "1" "0")) ","
+    (str (if (m/plane-in-bounds? -1 100 5 148 140 1000000) "1" "0")) ","
+    (str (if (m/plane-in-bounds? 8589934593 100 5 148 140 1000000) "1" "0")) ","
+    (str (if (m/plane-in-bounds? 10000 -1 5 148 140 1000000) "1" "0")) ","
+    (str (if (m/plane-in-bounds? 10000 10001 5 148 140 1000000) "1" "0")) "|"
+    (str (if (m/plane-in-bounds? 500 100 5 148 140 1000000) "1" "0")) ","
+    (str (if (m/spans-disjoint? 0 100 100 200) "1" "0")) ","
+    (str (if (m/spans-disjoint? 0 100 50 150) "1" "0")) ","
+    (str (if (m/spans-disjoint? 200 300 0 100) "1" "0")) ","
+    (str (if (m/spans-disjoint? 0 200 50 100) "1" "0"))))
+
+;; Clamp plus YUV Q14 reference with asymmetric u and v.
+(def- yuv-row () -> str
+  (cat
+    (str (m/clamp-u8 -5)) "," (str (m/clamp-u8 0)) "," (str (m/clamp-u8 127)) ","
+    (str (m/clamp-u8 255)) "," (str (m/clamp-u8 300)) "|"
+    (str (m/yuv-ref-r 100 200 0)) "," (str (m/yuv-ref-g 100 90 200 0)) ","
+    (str (m/yuv-ref-b 100 90 0)) "," (str (m/yuv-ref-r 100 200 1)) ","
+    (str (m/yuv-ref-g 100 90 200 1)) "," (str (m/yuv-ref-b 100 90 1)) "|"
+    (str (m/yuv-ref-r 235 128 2)) "," (str (m/yuv-ref-g 235 128 128 2)) ","
+    (str (m/yuv-ref-b 235 128 2)) "," (str (m/yuv-ref-r 235 255 3)) ","
+    (str (m/yuv-ref-g 235 10 250 3)) "," (str (m/yuv-ref-b 235 10 3)) "|"
+    (str (m/yuv-ref-r 16 128 0)) "," (str (m/yuv-ref-g 16 128 128 0)) ","
+    (str (m/yuv-ref-b 16 128 0)) "," (str (m/yuv-ref-r 16 255 99)) ","
+    (str (m/yuv-ref-g 16 0 0 99)) "," (str (m/yuv-ref-b 16 255 99)) ","
+    (str (m/yuv-ref-r 100 200 -1)) "," (str (m/yuv-ref-g 100 90 200 -1)) ","
+    (str (m/yuv-ref-b 100 90 -1)) "," (str (m/yuv-ref-r 20000 -14448 0))))
+
+;; LUT lattice, tetra weights, interpolation, and premultiplication.
+(def- lut-row () -> str
+  (cat
+    (str (m/lut-pos 0 17)) "," (str (m/lut-pos 128 17)) "," (str (m/lut-pos 255 17)) ","
+    (str (m/lut-pos 255 65)) "," (str (m/lut-pos 1 2)) "|"
+    (str (m/lut-idx 0 17)) "," (str (m/lut-idx 4096 17)) "," (str (m/lut-idx 65535 17)) ","
+    (str (m/lut-idx 100000 17)) "," (str (m/lut-frac 4340 16)) "," (str (m/lut-frac 0 0)) "|"
+    (str (m/lut-tet-w0 200 50 10)) "," (str (m/lut-tet-w1 200 50 10)) ","
+    (str (m/lut-tet-w2 200 50 10)) "," (str (m/lut-tet-w3 200 50 10)) "|"
+    (str (m/lut-tet-w0 10 10 10)) "," (str (m/lut-tet-w1 10 10 10)) ","
+    (str (m/lut-tet-w2 10 10 10)) "," (str (m/lut-tet-w3 10 10 10)) "|"
+    (str (m/lut-tet-w0 0 256 128)) "," (str (m/lut-tet-w1 0 256 128)) ","
+    (str (m/lut-tet-w2 0 256 128)) "," (str (m/lut-tet-w3 0 256 128)) "|"
+    (str (m/lut-tet-interp 200 255 40 100 16 0 0 0)) ","
+    (str (m/lut-tet-interp 64 10 64 20 64 30 64 40)) ","
+    (str (m/premul-u8 255 255)) "," (str (m/premul-u8 200 128)) "," (str (m/premul-u8 1 255)) "," (str (m/premul-u8 0 255))))
+
+;; VP8 macroblocks, part stepping, and ANMF rect guards.
+(def- vp8-row () -> str
+  (cat
+    (str (m/vp8-mb-dims 37 53)) "," (str (m/vp8-mb-dims 1 1)) ","
+    (str (m/vp8-mb-dims 16383 16383)) "," (str (m/vp8-mb-dims 16 16)) "|"
+    (str (m/vp8-mb-dims 0 53)) "," (str (m/vp8-mb-dims 37 0)) ","
+    (str (m/vp8-mb-dims 16384 53)) "," (str (m/vp8-mb-dims 37 16384)) "|"
+    (str (m/vp8-next-part-end 100 37 1000)) "," (str (m/vp8-next-part-end 0 0 0)) ","
+    (str (m/vp8-next-part-end 963 37 1000)) "|"
+    (str (m/vp8-next-part-end -1 37 1000)) "," (str (m/vp8-next-part-end 100 -1 1000)) ","
+    (str (m/vp8-next-part-end 100 37 -1)) "," (str (m/vp8-next-part-end 100 37 8589934593)) ","
+    (str (m/vp8-next-part-end 1001 37 1000)) "," (str (m/vp8-next-part-end 100 901 1000)) "|"
+    (str (if (m/anmf-rect-in-canvas? 5 7 30 40 100 200) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 0 0 100 200 100 200) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 70 160 30 40 100 200) "1" "0")) "|"
+    (str (if (m/anmf-rect-in-canvas? -1 7 30 40 100 200) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 5 -1 30 40 100 200) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 5 7 0 40 100 200) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 5 7 30 0 100 200) "1" "0")) "|"
+    (str (if (m/anmf-rect-in-canvas? 5 7 30 40 0 200) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 5 7 30 40 65536 200) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 5 7 30 40 100 0) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 5 7 30 40 100 65536) "1" "0")) "|"
+    (str (if (m/anmf-rect-in-canvas? 5 7 101 40 100 200) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 5 7 30 201 100 200) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 71 7 30 40 100 200) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 5 161 30 40 100 200) "1" "0")) ","
+    (str (if (m/anmf-rect-in-canvas? 5 7 30 40 65535 200) "1" "0"))))
+
+;; JPEG MCU bounds, scan spec, and AC first-step guards.
+(def- jpeg-row () -> str
+  (cat
+    (str (if (m/jpeg-mcu-bounds-ok 640 480 3 2 2 1 1 1 1 0 0 nil 100000000) "1" "0")) ","
+    (str (if (m/jpeg-mcu-bounds-ok 640 480 3 2 2 1 1 1 1 0 0 t 500000000) "1" "0")) ","
+    (str (if (m/jpeg-mcu-bounds-ok 640 480 3 2 2 1 1 1 1 0 0 nil 460842) "1" "0")) "|"
+    (str (if (m/jpeg-mcu-bounds-ok 0 480 3 2 2 1 1 1 1 0 0 nil 100000000) "1" "0")) ","
+    (str (if (m/jpeg-mcu-bounds-ok 640 0 3 2 2 1 1 1 1 0 0 nil 100000000) "1" "0")) ","
+    (str (if (m/jpeg-mcu-bounds-ok 65536 480 3 2 2 1 1 1 1 0 0 nil 100000000) "1" "0")) ","
+    (str (if (m/jpeg-mcu-bounds-ok 640 65536 3 2 2 1 1 1 1 0 0 nil 100000000) "1" "0")) "|"
+    (str (if (m/jpeg-mcu-bounds-ok 640 480 0 0 0 0 0 0 0 0 0 nil 100000000) "1" "0")) ","
+    (str (if (m/jpeg-mcu-bounds-ok 640 480 5 2 2 1 1 1 1 0 0 nil 100000000) "1" "0")) ","
+    (str (if (m/jpeg-mcu-bounds-ok 640 480 3 2 2 1 1 1 1 0 0 nil 0) "1" "0")) ","
+    (str (if (m/jpeg-mcu-bounds-ok 640 480 3 5 2 1 1 1 1 0 0 nil 100000000) "1" "0")) "|"
+    (str (if (m/jpeg-mcu-bounds-ok 640 480 3 2 2 1 1 1 1 0 0 nil 1000) "1" "0")) ","
+    (str (if (m/jpeg-mcu-bounds-ok 640 480 1 2 2 0 0 0 0 0 0 nil 100000000) "1" "0")) ","
+    (str (if (m/jpeg-mcu-bounds-ok 65535 100 1 2 2 0 0 0 0 0 0 nil 100000000) "1" "0")) "|"
+    (str (if (m/jpeg-mcu-bounds-ok 640 480 3 2 5 1 1 1 1 0 0 nil 100000000) "1" "0")) ","
+    (str (if (m/jpeg-mcu-bounds-ok 640 480 1 2 2 1 1 0 0 0 0 nil 100000000) "1" "0")) "|"
+    (str (if (m/jpeg-scan-spec-ok nil 1 0 63 0 0 0) "1" "0")) ","
+    (str (if (m/jpeg-scan-spec-ok t 1 5 20 3 2 4) "1" "0")) ","
+    (str (if (m/jpeg-scan-spec-ok t 1 0 0 0 0 1) "1" "0")) "|"
+    (str (if (m/jpeg-scan-spec-ok nil 0 0 63 0 0 0) "1" "0")) ","
+    (str (if (m/jpeg-scan-spec-ok nil 5 0 63 0 0 0) "1" "0")) ","
+    (str (if (m/jpeg-scan-spec-ok t 3 5 20 3 2 11) "1" "0")) ","
+    (str (if (m/jpeg-scan-spec-ok t 1 21 20 3 2 4) "1" "0")) "|"
+    (str (if (m/jpeg-scan-spec-ok t 1 5 64 3 2 4) "1" "0")) ","
+    (str (if (m/jpeg-scan-spec-ok t 1 5 20 14 2 4) "1" "0")) ","
+    (str (if (m/jpeg-scan-spec-ok t 1 5 20 3 14 4) "1" "0")) ","
+    (str (if (m/jpeg-scan-spec-ok t 1 5 20 2 2 4) "1" "0")) "|"
+    (str (if (m/jpeg-scan-spec-ok t 2 5 20 3 2 4) "1" "0")) ","
+    (str (if (m/jpeg-scan-spec-ok nil 1 1 63 0 0 0) "1" "0")) "|"
+    (str (if (m/jpeg-ac-step-ok 5 10 20 nil) "1" "0")) ","
+    (str (if (m/jpeg-ac-step-ok 5 16 20 t) "1" "0")) ","
+    (str (if (m/jpeg-ac-step-ok 1 0 63 nil) "1" "0")) "|"
+    (str (if (m/jpeg-ac-step-ok 0 10 20 nil) "1" "0")) ","
+    (str (if (m/jpeg-ac-step-ok 21 10 20 nil) "1" "0")) ","
+    (str (if (m/jpeg-ac-step-ok 5 10 64 nil) "1" "0")) ","
+    (str (if (m/jpeg-ac-step-ok 5 15 20 t) "1" "0")) "|"
+    (str (if (m/jpeg-ac-step-ok 6 16 20 t) "1" "0")) ","
+    (str (if (m/jpeg-ac-step-ok 5 16 20 nil) "1" "0")) ","
+    (str (if (m/jpeg-ac-step-ok 5 -1 20 nil) "1" "0")) ","
+    (str (if (m/jpeg-ac-step-ok 12 10 20 nil) "1" "0"))))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit "m.dims" (dims-row))
+    (emit "m.bilinear" (bilinear-row))
+    (emit "m.area" (area-row))
+    (emit "m.plane" (plane-row))
+    (emit "m.clamp-yuv" (yuv-row))
+    (emit "m.lut" (lut-row))
+    (emit "m.vp8-anmf" (vp8-row))
+    (emit "m.jpeg" (jpeg-row))
+    (print "complete")
+    0))
