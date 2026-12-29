@@ -1,0 +1,79 @@
+;;; Wave 4 STFT overlap-add reconstruction and bit-exact stream checks.
+
+(module dsp.spectral_stft
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_spectral :as nsp)
+  (import audio_rt.kernels_w4 :as kw4)
+  (import audio_rt_ref_helpers :only (start channel mono))
+  (import audio_rt_test_helpers :only (take-n rep-f))
+  (import dsp.sample_helpers :only (drop-n sample-list lists-max-err-of-vec))
+  (import dsp.spectral_common :only (mk-sig check-all-backends run-mono-blocks))
+  (export t-stft-ola t-stft-stream-bits)
+
+  ;; 2. STFT 50% overlap-add perfect COLA reconstruction (`N = 128`) + `N = 512` 3-backend audits.
+  (def t-stft-ola () -> bool
+    (let* ((p (nsp/stft-ola-program 128 t))
+           (st0 (start p 48000))
+           (sig (mk-sig 512 0))
+           (ys (run-mono-blocks p st0 sig 0 8 64 nil))
+           ;; The first reconstructed sample is emitted after two 64-frame hops.
+           (y-chk (take-n (drop-n ys 128) 256 nil))
+           (err (lists-max-err-of-vec y-chk sig 0 0.0)))
+      (and (f64< err 1.0e-5)
+           (check-all-backends (kw4/w4-stft-ola t) (kw4/w4-stft-ola nil) 48000))))
+
+  ;; Mix finite samples with malformed floats and signed zeros at different offsets in each hop.
+  (def- stft-edge-input ((n i64)) -> (list f64)
+    (sample-list 0 n (lambda ((i i64)) -> f64
+      (case (fxmod i 29)
+        (0 (f32-bits->f64 2143289345))
+        (1 (f32-bits->f64 2139095040))
+        (2 (f32-bits->f64 4286578688))
+        (3 (f32-bits->f64 1))
+        (4 (f32-bits->f64 2155872255))
+        (5 (f32-bits->f64 2147483648))
+        (else (f64* (f64 (fx- (fxmod (fx* i 11) 31) 15)) 0.03125))))))
+
+  ;; Fold raw output bits, including signed zeros, so the test catches rounding-order changes.
+  (def- sample-bits-hash ((xs (list f64)) (h i64)) -> i64
+    (if (null xs)
+      h
+      (sample-bits-hash (cdr xs) (fxand (fxxor (fx* h 65599) (f64->f32-bits (car xs))) 4294967295))))
+
+  ;; Run fragmented and full hops while checking every call succeeds and consumes the same number of frames.
+  (def- stft-stream-hash ((p sc/Program) (st sc/SchedState) (xs (list f64)) (chunks (list i64)) (h i64)) -> i64
+    (if (null chunks)
+      h
+      (let* ((frames (car chunks))
+             (o (mono p st (take-n xs frames nil) frames))
+             (next (sc/schedout-state o)))
+        (if (and (fx= (sc/schedout-status o) (sc/ADSP-OK))
+                 (fx= (sc/schedstate-pos next) (fx+ (sc/schedstate-pos st) frames)))
+          (stft-stream-hash p next (drop-n xs frames) (cdr chunks)
+                            (sample-bits-hash (channel o 0) h))
+          -1))))
+
+  ;; Verify the sample stream across a hop boundary and rejection of truncated and oversized calls.
+  (def- stft-edge-hash ((n i64) (fused bool)) -> i64
+    (let* ((hop (fxshr n 1))
+           (p (nsp/stft-ola-program n fused))
+           (st (start p 48000))
+           (bad (sc/sched-process p st (list (list 1.0)) 2))
+           (large (sc/sched-process p st (list (rep-f (fx+ hop 1) 0.0 nil)) (fx+ hop 1)))
+           (xs (stft-edge-input (fx* hop 5)))
+           (whole (stft-stream-hash p st xs (list hop hop hop hop hop) 0))
+           (split (stft-stream-hash p st xs (list (fx- hop 1) 1 hop 1 (fx- hop 1) hop hop) 0)))
+      (if (and (fx= (sc/schedout-status bad) (sc/ADSP-ERR-ARG))
+               (fx= (sc/schedout-status large) (sc/ADSP-ERR-ARG))
+               (fx= (sc/schedstate-pos (sc/schedout-state bad)) 0)
+               (fx= (sc/schedstate-pos (sc/schedout-state large)) 0)
+               (fx= whole split))
+        whole
+        -1)))
+
+  ;; BASE output words folded by sample-bits-hash, for even and odd FFT exponents in both profiles.
+  (def t-stft-stream-bits () -> bool
+    (and (fx= (stft-edge-hash 64 nil) 2366638345)
+         (fx= (stft-edge-hash 64 t) 1250594574)
+         (fx= (stft-edge-hash 128 nil) 2999686987)
+         (fx= (stft-edge-hash 128 t) 2125719479))))

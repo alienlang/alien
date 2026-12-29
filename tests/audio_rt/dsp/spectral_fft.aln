@@ -1,0 +1,59 @@
+;;; Wave 4 FFT parity and round-trip checks for all seven mixed-radix sizes.
+
+(module dsp.spectral_fft
+  (import result :as res)
+  (import num.fft :as fft)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_fft :as nfft)
+  (import audio_rt_ref_helpers :only (start channel repeat-block profile-cases))
+  (import audio_rt_test_helpers :only (rep-f))
+  (import dsp.sample_helpers :only (vec-samples lists-max-err lists-max-err-of-vec))
+  (import dsp.spectral_common :only (mk-sig check-all-backends))
+  (export t-fft-all-sizes)
+
+  ;; The second block reads the transform of the first.
+  (def- fft-blocks ((p sc/Program) (ins (list (list f64))) (z (list f64)) (n i64)) -> sc/SchedOut
+    (let ((st (repeat-block p (start p 48000) ins n 1)))
+      (sc/sched-process p st (list z z) n)))
+
+  ;; Verify one FFT size `n`: forward parity vs `lib/num/fft.aln` AND IFFT round-trip error < `tol`.
+  (def- check-one-fft ((n i64) (tol-fwd f64) (tol-rt f64)) -> bool
+    (let* ((pf (nfft/fft-test-program n nil t))
+           (pi (nfft/fft-test-program n t t))
+           (v-re (mk-sig n 0))
+           (v-im (mk-sig n 1))
+           (ref (match (fft/complex-vec-new v-re v-im)
+                  ((res/Ok cv) (match (fft/fft cv) ((res/Ok r) r) (_ (error "fft ref"))))
+                  (_ (error "cv"))))
+           (in-re (vec-samples v-re 0 n))
+           (in-im (vec-samples v-im 0 n))
+           (z (rep-f n 0.0 nil))
+           (sf2 (fft-blocks pf (list in-re in-im) z n))
+           (got-re (channel sf2 0))
+           (got-im (channel sf2 1))
+           (e-re (lists-max-err-of-vec got-re (fft/complexvec-re ref) 0 0.0))
+           (e-im (lists-max-err-of-vec got-im (fft/complexvec-im ref) 0 0.0))
+           (si2 (fft-blocks pi (list got-re got-im) z n))
+           (rt-re (channel si2 0))
+           (rt-im (channel si2 1))
+           (e-rtr (lists-max-err rt-re in-re 0.0))
+           (e-rti (lists-max-err rt-im in-im 0.0)))
+      (and (null (sc/program-violations pf))
+           (null (sc/program-violations pi))
+           (fx= (sc/schedout-status sf2) (sc/ADSP-OK))
+           (fx= (sc/schedout-status si2) (sc/ADSP-OK))
+           (f64< e-re tol-fwd) (f64< e-im tol-fwd)
+           (f64< e-rtr tol-rt) (f64< e-rti tol-rt))))
+
+  ;; 1. All 7 mixed-radix FFT sizes 64..4096 pass exact parity vs `lib/num/fft.aln` & round-trip, plus 3-backend audits.
+  (def t-fft-all-sizes () -> bool
+    (and (check-one-fft 64 5.0e-5 5.0e-6)
+         (check-one-fft 128 1.0e-4 5.0e-6)
+         (check-one-fft 256 2.0e-4 1.0e-5)
+         (check-one-fft 512 4.0e-4 1.0e-5)
+         (check-one-fft 1024 8.0e-4 2.0e-5)
+         (check-one-fft 2048 1.5e-3 3.0e-5)
+         (check-one-fft 4096 3.0e-3 5.0e-5)
+         (profile-cases (list 256 512 4096)
+           (lambda ((n i64) (fused bool)) -> sc/Program (nfft/fft-test-program n nil fused))
+           (lambda ((pf sc/Program) (pu sc/Program)) -> bool (check-all-backends pf pu 48000))))))

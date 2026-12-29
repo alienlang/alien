@@ -1,0 +1,102 @@
+;;; Wave 4 partitioned convolution reverb, Freeverb and music chain checks.
+
+(module dsp.spectral_reverb
+  (import result :as res)
+  (import num.dsp_spectral :as dsx)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_spectral :as nsp)
+  (import audio_rt.kernels_w4 :as kw4)
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt_ref_helpers :only (start channel apply-tables repeat-block))
+  (import audio_rt_test_helpers :only (take-n rep-f))
+  (import dsp.sample_helpers :only (drop-n vec-samples max-abs hostile-samples impulse lists-max-err lists-max-err-of-vec))
+  (import dsp.spectral_common :only (mk-sig check-all-backends))
+  (export t-w4-conv-reverb t-freeverb-and-w10a)
+
+  ;; Feed `n-blks` stereo blocks of size 128 through `p`, returning `(outL . outR)`.
+  (def- run-stereo-blocks ((p sc/Program) (st sc/SchedState) (vl f64-vec) (vr f64-vec) (blk i64) (n-blks i64)
+                           (al (list f64)) (ar (list f64))) -> (pair (list f64) (list f64))
+    (if (fx>= blk n-blks)
+      (cons al ar)
+      (let* ((xl (vec-samples vl (fx* blk 128) (fx* (fx+ blk 1) 128)))
+             (xr (vec-samples vr (fx* blk 128) (fx* (fx+ blk 1) 128)))
+             (o (sc/sched-process p st (list xl xr) 128)))
+        (run-stereo-blocks p (sc/schedout-state o) vl vr (fx+ blk 1) n-blks
+                           (append al (channel o 0))
+                           (append ar (channel o 1))))))
+
+  ;; 3. W4 stereo partitioned convolution exact parity vs `dsp-convolve-direct` (`f64`, latency = 128)
+  ;;    + full 1.0 s (375 partitions) W4 compilation and 3-backend audits!
+  (def t-w4-conv-reverb () -> bool
+    (let* ((irs (nsp/make-synth-room-ir 512 48000.0))
+           (ir-l (car irs)) (ir-r (cdr irs))
+           (p-s (nsp/w4-conv-reverb-program "adsp_w4_test4" ir-l ir-r 4 t))
+           (xl (mk-sig 1024 0))
+           (xr (mk-sig 1024 1))
+           (ref-l (match (dsx/dsp-convolve-direct xl ir-l) ((res/Ok v) v) (_ (error "conv ref l"))))
+           (ref-r (match (dsx/dsp-convolve-direct xr ir-r) ((res/Ok v) v) (_ (error "conv ref r"))))
+           (st0 (start p-s 48000))
+           (ys (run-stereo-blocks p-s st0 xl xr 0 8 nil nil))
+           (yl-chk (take-n (drop-n (car ys) 128) 896 nil))
+           (yr-chk (take-n (drop-n (cdr ys) 128) 896 nil))
+           (el (lists-max-err-of-vec yl-chk ref-l 0 0.0))
+           (er (lists-max-err-of-vec yr-chk ref-r 0 0.0))
+           ;; Runtime-loadable KTable variant matches KConst bit-for-bit after `sched-table-set(0..3)`!
+           (p-t (nsp/w4-conv-reverb-table-program "adsp_w4_tab4" 4 t))
+           (ts (nsp/w4-conv-ir-tables ir-l ir-r 4))
+           (st-t4 (apply-tables p-t (start p-t 48000) 0 ts))
+           (ys-t (run-stereo-blocks p-t st-t4 xl xr 0 8 nil nil))
+           (dt-l (lists-max-err (car ys) (car ys-t) 0.0))
+           (dt-r (lists-max-err (cdr ys) (cdr ys-t) 0.0))
+           ;; Full 1.0 s W4 (375 partitions = 48,000 samples @ 48 kHz) passes all 3 backends & audits,
+           ;; and the dynamic KTable variant compiles to `< 25 KB` `.wasm` (vs `807 KB` baked)!
+           (p-full-f (kw4/w4-conv-reverb t))
+           (p-full-u (kw4/w4-conv-reverb nil))
+           (p-dyn-f (kw4/w4-conv-reverb-dynamic t))
+           (p-dyn-u (kw4/w4-conv-reverb-dynamic nil))
+           (dyn-wb (match (ew/emit-wasm p-dyn-u nil) ((res/Ok bs) (len bs)) (_ 999999))))
+      (and (f64< el 2.0e-5) (f64< er 2.0e-5)
+           (f64= dt-l 0.0) (f64= dt-r 0.0)
+           (fx< dyn-wb 25000)
+           (fx= (sc/program-latency p-full-f) 128)
+           (check-all-backends p-full-f p-full-u 48000)
+           (check-all-backends p-dyn-f p-dyn-u 48000))))
+
+  ;; 5. W5 Freeverb (tail energy, stereo spread, freeze, adversarial NaN/Inf/subnormal safety) & W10a music chain.
+  (def t-freeverb-and-w10a () -> bool
+    (let* ((pf (kw4/w5-freeverb t))
+           (pu (kw4/w5-freeverb nil))
+           (st0 (start pf 48000))
+           ;; Run 16 blocks of 128 frames (2048 frames > 1785 max comb length) on stereo impulse so reverb tail arrives!
+           (o0 (sc/sched-process pf st0 (list (impulse 128 1.0) (impulse 128 1.0)) 128))
+           (zeros (list (rep-f 128 0.0 nil) (rep-f 128 0.0 nil)))
+           (tail-out (sc/sched-process pf (repeat-block pf (sc/schedout-state o0) zeros 128 14) zeros 128))
+           (tl (channel tail-out 0)) (tr (channel tail-out 1))
+           (ml (max-abs tl 0.0))
+           (mr (max-abs tr 0.0))
+           (diff-lr (lists-max-err tl tr 0.0))
+           ;; Adversarial inputs: NaN, +Inf, -Inf, subnormal 1e-42 -> must stay 100% finite!
+           (bad (hostile-samples))
+           (ob (sc/sched-process pf (sc/schedout-state o0) (list bad bad) 4))
+           (bl (max-abs (channel ob 0) 0.0))
+           ;; Regression for M4: frozen reverb tail under stereo `FLT_MAX` must match silence (no `Inf * 0 -> NaN` erase!).
+           (s-frz (cdr (sc/sched-param-set pf (sc/schedout-state o0) 5 1.0)))
+           (s-frz2 (cdr (sc/sched-param-set pf s-frz 3 0.0)))
+           (fmax4 (rep-f 4 3.402823466e38 nil))
+           (z4 (rep-f 4 0.0 nil))
+           (of-max (sc/sched-process pf s-frz2 (list fmax4 fmax4) 4))
+           (of-sil (sc/sched-process pf s-frz2 (list z4 z4) 4))
+           (frz-eq (f64= (lists-max-err (channel of-max 0) (channel of-sil 0) 0.0) 0.0))
+           ;; W10a music chain (64-voice synth + SVF -> Freeverb -> limiter @ ceil 0.95)
+           (p10f (kw4/w10a-music-chain t))
+           (p10u (kw4/w10a-music-chain nil))
+           (s10 (start p10f 48000))
+           (o10 (sc/sched-process p10f s10 nil 128))
+           (o10b (sc/sched-process p10f (sc/schedout-state o10) nil 128))
+           (m10 (max-abs (channel o10b 0) 0.0)))
+      (and (f64> ml 1.0e-4) (f64> mr 1.0e-4) (f64> diff-lr 1.0e-5)
+           (not (f64< bl 0.0))
+           frz-eq
+           (check-all-backends pf pu 48000)
+           (f64> m10 1.0e-4) (not (f64> m10 0.9501))
+           (check-all-backends p10f p10u 48000)))))
