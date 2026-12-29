@@ -1,5 +1,7 @@
 ;;; Runner: alien-run
-;; Discovered by run_ml_tests.aln rt_aln. Only private fixture trees are mutated.
+;; Discovered by run_ml_tests.aln rt_aln. Only private fixture trees are mutated. The C, Objective-C and shader text here is
+;; input that the gate must refuse, or must accept outside production. Nothing compiles it, and each piece is the shortest one
+;; for its rule.
 (import check_rt_aln_hygiene :as gate)
 (import sh :as sh)
 (import str :as s)
@@ -64,8 +66,8 @@
     (lambda ((text str)) -> (list str) (list "c-emitter" aln (data-form text)))
     '("first line; not an Alien comment\n#include \"fixture.h\""
         "#import <Foundation/Foundation.h>"
-        "extern \"C\" {\nint entry(void);\n}"
-        "bool entry(void) { return true; }"
+        "extern \"C\" { }"
+        "bool entry(void) { }"
         "static const char *entry(void)\n{ }"
         "void entry(\n  int n,\n  void (*callback)(int)\n)\n{ }"
         "kernel void shader_main(uint id) { }"
@@ -294,9 +296,9 @@
     (assert! (and (sh/mkdir-p (cat root "/ext/ml"))
                   (sh/mkdir-p (cat root "/" test-deep))
                   (sh/mkdir-p (cat libs "/bridge/helpers_mods"))) "mkdir for fixture trees")
-    (write-file (cat root "/" tests "/native.c") "#include <stdint.h>\nint entry(void) { return 0; }\n")
+    (write-file (cat root "/" tests "/native.c") "int entry(void) { }\n")
     (write-file (cat root "/" tests "/submods_e2e_test.aln")
-      (cat (import-form "ml.safetensors") (data-form "#include <stdio.h>\nvoid entry(void) {}")))
+      (cat (import-form "ml.safetensors") (data-form "#include <stdio.h>")))
     (check-empty-trees root rt deep)
     (write-file (cat root "/" rt "/native.ALN") (clean-production))
     (write-file (cat root "/" rt "/typed.ALS") "; clean Alien-S\n")

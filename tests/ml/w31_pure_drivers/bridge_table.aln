@@ -16,7 +16,7 @@
 
 ;; Constants that a host or its CPU may lack, with the value a suite reads as "not available here".
 (def- optional ((k str)) -> (? int)
-  (cond ((member k (list "SYS_rt_tgsigqueueinfo" "SYS_gettid" "__AVX512VNNI__" "__AVX512BW__" "__AVX512F__")) 0)
+  (cond ((member k (list "SYS_rt_tgsigqueueinfo" "SYS_gettid" "__AVX512VNNI__" "__AVX512BW__" "__AVX512F__" "MAP_FIXED_NOREPLACE")) 0)
         ((equal k "BUS_MCEERR_AO") 5)
         (t nil)))
 

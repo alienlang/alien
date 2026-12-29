@@ -1,0 +1,210 @@
+;;; tests/ml/cuda_ctx_mock/ctx_shim_selftest.aln -- Checks every entry point of cuda_ctx_shim.als against a recording driver.
+;;;
+;;; cuda_ctx_mock_fixture.aln links this program with the shim and ctx_shim_recorder.als, and runs it before a suite may use
+;;; the mock. Contexts, device addresses and sizes include values with the top byte 0xb4 and with the sign bit, which must
+;;; reach the driver unchanged.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-create "pthread_create" ((id c-ptr) (attr c-ptr) (body c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((id u64) (out c-ptr)) -> i32)
+;; The driver's functions return a C int. Here the result is the whole register, because the shim is Alien-S and must sign-extend
+;; the status: the recording driver returns each one with other bits in the upper half.
+(extern-c cu-retain "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i64)
+(extern-c cu-release "cuDevicePrimaryCtxRelease" ((dev i32)) -> i64)
+(extern-c cu-release-v2 "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i64)
+(extern-c cu-state "cuDevicePrimaryCtxGetState" ((dev i32) (flags c-ptr) (active c-ptr)) -> i64)
+(extern-c cu-set "cuCtxSetCurrent" ((ctx c-ptr)) -> i64)
+(extern-c cu-get "cuCtxGetCurrent" ((out c-ptr)) -> i64)
+(extern-c cu-alloc "cuMemAlloc_v2" ((out c-ptr) (n u64)) -> i64)
+(extern-c cu-free "cuMemFree_v2" ((p u64)) -> i64)
+(extern-c cu-htod "cuMemcpyHtoD_v2" ((dst u64) (src c-ptr) (n u64)) -> i64)
+(extern-c cu-dtoh "cuMemcpyDtoH_v2" ((dst c-ptr) (src u64) (n u64)) -> i64)
+(extern-c cu-sync "cuStreamSynchronize" ((stream c-ptr)) -> i64)
+(extern-c cu-host-alloc "cuMemHostAlloc" ((out c-ptr) (n u64) (flags u32)) -> i64)
+(extern-c cu-host-free "cuMemFreeHost" ((p c-ptr)) -> i64)
+(extern-c unbound "alien_mock_unbound_calls" () -> i64)
+(extern-c foreign "alien_mock_foreign_calls" () -> i64)
+(extern-c fail-binds "alien_mock_fail_ctx_set" ((n i32)) -> void)
+(extern-c rec-set "rec_set" ((rc i64) (ctx c-ptr)) -> i64)
+(extern-c rec-calls "rec_calls" () -> i64)
+(extern-c rec-word "rec_word" ((i i64)) -> u64)
+(extern-c rec-thread "rec_thread" () -> c-ptr)
+
+(def- check! ((what str) (ok bool)) -> bool (if ok t (error (cat "context shim: " what))))
+
+;; Fills n bytes at p with b.
+(def- fill! ((p int) (n i64) (b i64)) -> bool !ffi
+  (if (fx= n 0) t (progn (ffi-write-u8 p (fx- n 1) b) (fill! p (fx- n 1) b))))
+
+;; low with the top byte 0xb4, as an AArch64 host may tag a pointer.
+(def- tagged ((low i64)) -> int (+ (u64-shl 180 56) low))
+;; An ordinary address, a tagged one, and one whose other bits are mixed (0xfedcba9876543210).
+(def- addresses () -> (list int) (list 16384 (tagged 65536) (u64-not 81985529216486895)))
+(def- primary-ctx () -> int (tagged 131072))
+
+;; The driver saw exactly one more call than before, with these four words.
+(def- seen! ((what str) (before i64) (words (list int))) -> bool !ffi
+  (check! (cat what " reaches the driver once") (fx= (rec-calls) (fx+ before 1)))
+  (check! (cat what " arguments") (equal (list (rec-word 0) (rec-word 1) (rec-word 2) (rec-word 3)) words)))
+
+;; Makes call i of the seven that need the primary context, for device address d and a size with other bits.
+(def- call! ((i i64) (cell int) (d int)) -> i64 !ffi
+  (let ((n (u64-not d)))
+    (cond ((fx= i 4) (cu-alloc cell n)) ((fx= i 5) (cu-free d)) ((fx= i 6) (cu-htod d cell n)) ((fx= i 7) (cu-dtoh cell d n))
+          ((fx= i 8) (cu-sync d)) ((fx= i 9) (cu-host-alloc cell n 2147483653)) (t (cu-host-free d)))))
+;; Its number and arguments as the driver sees them.
+(def- words ((i i64) (cell int) (d int)) -> (list int)
+  (let ((n (u64-not d)))
+    (cond ((fx= i 4) (list 4 cell n 0)) ((fx= i 6) (list 6 d cell n)) ((fx= i 7) (list 7 cell d n))
+          ((fx= i 9) (list 9 cell n 2147483653)) (t (list i d 0 0)))))
+(def- call-name ((i i64)) -> str
+  (nth (fx- i 4) (list "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuStreamSynchronize" "cuMemHostAlloc"
+                       "cuMemFreeHost")))
+
+;; Calls i to 10 are refused with 201, never reach the driver, and are counted. alien is 1 while a foreign context is bound.
+(def- refused-from! ((i i64) (cell int) (d int) (alien i64)) -> bool !ffi
+  (if (fx> i 10) t
+    (let* ((u (unbound)) (f (foreign)) (n (rec-calls)) (rc (call! i cell d)) (name (call-name i)))
+      (check! (cat name " without the primary context returns 201") (fx= rc 201))
+      (check! (cat name " without the primary context stays out of the driver") (fx= (rec-calls) n))
+      (check! (cat name " counts as unbound") (fx= (unbound) (fx+ u 1)))
+      (check! (cat name " counts a foreign context") (fx= (foreign) (fx+ f alien)))
+      (refused-from! (fx+ i 1) cell d alien))))
+(def- refused! ((cell int) (ds (list int)) (alien i64)) -> bool !ffi
+  (if (null ds) t (progn (refused-from! 4 cell (car ds) alien) (refused! cell (cdr ds) alien))))
+
+;; Calls i to 10 reach the driver, return its status rc, and are not counted.
+(def- forwarded-from! ((i i64) (cell int) (d int) (rc i64)) -> bool !ffi
+  (if (fx> i 10) t
+    (let* ((u (unbound)) (f (foreign)) (n (rec-calls)) (got (call! i cell d)) (name (call-name i)))
+      (check! (cat name " returns the driver's status") (fx= got rc))
+      (seen! name n (words i cell d))
+      (check! (cat name " is not counted") (and (fx= (unbound) u) (fx= (foreign) f)))
+      (forwarded-from! (fx+ i 1) cell d rc))))
+(def- forwarded! ((cell int) (ds (list int)) (rc i64)) -> bool !ffi
+  (rec-set rc (primary-ctx))
+  (if (null ds) (progn (rec-set 0 (primary-ctx)) t)
+    (progn (forwarded-from! 4 cell (car ds) rc) (forwarded! cell (cdr ds) rc))))
+
+;; The context bound on this thread, read into a cell that held the byte pat.
+(def- current! ((cell int) (pat i64)) -> int !ffi
+  (fill! cell 16 pat)
+  (check! "cuCtxGetCurrent returns 0" (fx= (cu-get cell) 0))
+  (check! "cuCtxGetCurrent writes 8 bytes" (fx= (ffi-read-u8 cell 8) pat))
+  (ffi-read-u64 cell 0))
+
+;; Binds ctx, which the driver must see too.
+(def- bind! ((ctx int)) -> bool !ffi
+  (let ((n (rec-calls)))
+    (check! "cuCtxSetCurrent returns the driver's status" (fx= (cu-set ctx) 0))
+    (seen! "cuCtxSetCurrent" n (list 3 ctx 0 0))))
+
+;; The primary context is active or not: flags and active are 4-byte outputs, and each may be NULL.
+(def- active! ((cell int) (pat i64) (want i64)) -> bool !ffi
+  (fill! cell 16 pat)
+  (let ((n (rec-calls)))
+    (check! "cuDevicePrimaryCtxGetState returns 0"
+      (and (fx= (cu-state 0 cell (+ cell 8)) 0) (fx= (cu-state 0 0 0) 0) (fx= (rec-calls) n)))
+    (check! "cuDevicePrimaryCtxGetState flags" (fx= (ffi-read-u32 cell 0) 0))
+    (check! (cat "cuDevicePrimaryCtxGetState active is " (str want)) (fx= (ffi-read-u32 cell 8) want))
+    (check! "cuDevicePrimaryCtxGetState writes 4 bytes each"
+      (and (fx= (ffi-read-u8 cell 4) pat) (fx= (ffi-read-u8 cell 12) pat)))))
+
+;; Retains the primary context while the driver returns rc.
+(def- retain! ((out int) (rc i64)) -> bool !ffi
+  (rec-set rc (primary-ctx))
+  (let ((n (rec-calls)))
+    (check! "cuDevicePrimaryCtxRetain returns the driver's status" (fx= (cu-retain out 3) rc))
+    (rec-set 0 (primary-ctx))
+    (seen! "cuDevicePrimaryCtxRetain" n (list 1 out 3 0))))
+(def- release! ((v2 bool)) -> bool !ffi
+  (rec-set 7 (primary-ctx))
+  (let ((n (rec-calls)))
+    (check! "cuDevicePrimaryCtxRelease returns the driver's status" (fx= (if v2 (cu-release-v2 3) (cu-release 3)) 7))
+    (rec-set 0 (primary-ctx))
+    (seen! "cuDevicePrimaryCtxRelease" n (list 2 3 0 0))))
+
+;; Only a successful retain with an output makes the context primary and counts. Releases without a retain don't.
+(def- retains! ((cell int) (pat i64)) -> bool !ffi
+  (retain! cell 999)
+  (retain! 0 0)
+  (active! cell pat 0)
+  (bind! (primary-ctx))
+  (refused! cell (addresses) 1)
+  (release! nil)
+  (retain! cell 0)
+  (check! "cuDevicePrimaryCtxRetain gives the primary context" (= (ffi-read-u64 cell 0) (primary-ctx)))
+  (active! cell pat 1)
+  (retain! cell 0)
+  (active! cell pat 1)
+  (release! t)
+  (active! cell pat 1)
+  (release! nil)
+  (active! cell pat 0))
+
+;; Binds each foreign context of cs and then the primary one, for which calls go through with statuses 0, 2 and -1.
+(def- binds! ((cell int) (pat i64) (cs (list int))) -> bool !ffi
+  (if (null cs) t
+    (progn
+      (bind! (car cs))
+      (check! "a foreign context is current" (= (current! cell pat) (car cs)))
+      (refused! cell (addresses) 1)
+      (bind! (primary-ctx))
+      (check! "the primary context is current" (= (current! cell pat) (primary-ctx)))
+      (forwarded! cell (addresses) 0)
+      (forwarded! cell (addresses) 2)
+      (forwarded! cell (addresses) -1)
+      (binds! cell pat (cdr cs)))))
+
+;; This bind fails without an effect.
+(def- refuse-bind! ((cell int) (pat i64) (was int)) -> bool !ffi
+  (let ((n (rec-calls)))
+    (check! "a failing cuCtxSetCurrent returns 201" (fx= (cu-set 16384) 201))
+    (check! "a failing cuCtxSetCurrent stays out of the driver" (fx= (rec-calls) n))
+    (check! "a failing cuCtxSetCurrent keeps the context" (= (current! cell pat) was))))
+;; The next two binds of a context fail. Unbinding neither fails nor uses one up. A negative count fails none.
+(def- failing-binds! ((cell int) (pat i64)) -> bool !ffi
+  (fail-binds 2)
+  (refuse-bind! cell pat (primary-ctx))
+  (bind! 0)
+  (check! "NULL unbinds the context" (= (current! cell pat) 0))
+  (refuse-bind! cell pat 0)
+  (bind! 16384)
+  (fail-binds -1)
+  (bind! 0))
+
+;; A new thread starts without a context, and what it binds stays its own.
+(def- threads! ((cell int) (pat i64)) -> bool !ffi
+  (fill! cell 40 pat)
+  (ffi-write-u64 cell 8 16384)
+  (bind! (primary-ctx))
+  (let ((f (foreign)))
+    (check! "pthread_create" (fx= (c-create (+ cell 32) 0 (rec-thread) cell) 0))
+    (check! "pthread_join" (fx= (c-join (ffi-read-u64 cell 32) 0) 0))
+    (check! "a new thread has no context" (= (ffi-read-u64 cell 0) 0))
+    (check! "a foreign context on another thread is refused" (= (ffi-read-u64 cell 16) 201))
+    (check! "a thread keeps its own context" (= (ffi-read-u64 cell 24) 16384))
+    (check! "another thread's refused call counts" (fx= (foreign) (fx+ f 1))))
+  (check! "this thread keeps its context" (= (current! cell pat) (primary-ctx))))
+
+;; All checks with output cells that held the byte pat. The primary context is unknown before the first retain.
+(def- round! ((cell int) (pat i64)) -> bool !ffi
+  (check! "cuCtxGetCurrent refuses NULL" (fx= (cu-get 0) 1))
+  (binds! cell pat (addresses))
+  (failing-binds! cell pat)
+  (refused! cell (addresses) 0)
+  (threads! cell pat))
+
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((cell (c-malloc 40)))
+    (check! "malloc" (not (= cell 0)))
+    (rec-set 0 (primary-ctx))
+    (check! "no context at first" (= (current! cell 165) 0))
+    (refused! cell (addresses) 0)
+    (retains! cell 165)
+    (round! cell 165)
+    (round! cell 218)
+    (c-free cell)
+    (print (cat "[PASS] CUDA context shim: driver calls=" (str (rec-calls)) " unbound=" (str (unbound)) " foreign=" (str (foreign))))
+    0))
