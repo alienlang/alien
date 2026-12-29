@@ -34,11 +34,11 @@
 ;; hosted check, which gates the leaf mutants, and those of the other three.
 (def- run-programs ((root str) (wd str) (cc str) (tgt str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((hosted (leaf/hosted-programs root wd tgt)) (a64 (leaf/a64-programs root wd))
-         (wb (whitebox/whitebox-programs root wd cc tgt)) (del (whitebox/delete-programs root wd cc))
-         (bad (support/build-runs wd (list (cdr hosted) (cdr a64) (cdr wb) del))))
+         (wb (whitebox/whitebox-programs root wd cc tgt)) (del (whitebox/delete-programs root wd cc tgt))
+         (bad (support/build-runs wd (list (cdr hosted) (cdr a64) (cdr wb) (cdr del)))))
     (cons (fx+ (prep-failure (car hosted)) (nth 0 bad))
           (fx+ (fx+ (prep-failure (car a64)) (nth 1 bad))
-               (fx+ (fx+ (prep-failure (car wb)) (nth 2 bad)) (nth 3 bad))))))
+               (fx+ (fx+ (prep-failure (car wb)) (nth 2 bad)) (fx+ (prep-failure (car del)) (nth 3 bad)))))))
 
 ;; Run all checks inside wd; returns the failure count.
 (def- run-all ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !actors !try)

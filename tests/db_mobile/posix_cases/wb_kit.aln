@@ -1,0 +1,393 @@
+;;; tests/db_mobile/posix_cases/wb_kit.aln -- What every part of the POSIX adapter whitebox shares: test rows, blocks, files, the
+;;; words of wb_hooks.als, and stores, handles, editions and codecs of ext/db_mobile/core. The parts call the static functions
+;;; of adm_store_posix.c, which the runner makes global. A part returns 0, or the code of its first check that fails.
+;;;
+;;; The end of this module exports the few helpers that the C fixtures in the same program still call.
+
+(module posix_cases.wb_kit
+  (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-const abi-get abi-is abi-off abi-set! abi-size))
+  (export expect steps with-blocks hget hset! dirty release zeros text text-is u64-at filled? fresh-bytes
+          oflags open-at open-path open-dir-at open-dir close-fd mk mkdir-at touch-at write-fd put-at make-dir exists-at link-at
+          symlink-at unlink-at fifo-at open? fd-errno
+          Meta meta-mode meta-nlink meta-size meta-ino meta-dev meta-sec meta-nsec stat-at stat-path stat-fd found? reg? dir? size-at
+          count-entries nfds
+          hook hook! hook-word name-block
+          store-init store-destroy new-store root-of reset-faults arm! disarm! class! boot! dir-flushes file-flushes dir-flushes!
+          handle-init handle-close drop-products new-handle edition-handle slot-at ledger-at ledger-of
+          new-flow run-flow open-and-run classify record-quarantine write-failed? open-reg pread-all read-bounded pwrite-hook!
+          engine-files read-small run-io latch encode-name encode-destroy decode-destroy edition-path edition-size
+          create-edition create-files destroy-name put-destroying zero-id)
+
+  (extern-c kit-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c kit-memchr "memchr" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c kit-close "close" ((fd i32)) -> i32)
+  (extern-c kit-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+  (extern-c kit-mkdirat "mkdirat" ((dir i32) (nm c-str) (mode u32)) -> i32)
+  (extern-c kit-faccessat "faccessat" ((dir i32) (nm c-str) (mode i32) (flags i32)) -> i32)
+  (extern-c kit-linkat "linkat" ((dir i32) (from c-str) (to-dir i32) (to c-str) (flags i32)) -> i32)
+  (extern-c kit-symlinkat "symlinkat" ((target c-str) (dir i32) (nm c-str)) -> i32)
+  (extern-c kit-mkfifoat "mkfifoat" ((dir i32) (nm c-str) (mode u32)) -> i32)
+  (extern-c kit-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c kit-fstatat "fstatat" ((dir i32) (nm c-str) (st c-ptr) (flags i32)) -> i32)
+  (extern-c kit-dup "dup" ((fd i32)) -> i32)
+  (extern-c kit-fdopendir "fdopendir" ((fd i32)) -> c-ptr)
+  (extern-c kit-rewinddir "rewinddir" ((dir c-ptr)) -> void)
+  (extern-c kit-readdir "readdir" ((dir c-ptr)) -> c-ptr)
+  (extern-c kit-closedir "closedir" ((dir c-ptr)) -> i32)
+  (extern-c kit-hook-word "wb_word" ((i i64)) -> c-ptr)
+
+  (extern-c kit-store-init "adm_store_init" ((st c-ptr) (root c-ptr) (container c-ptr)) -> i32)
+  (extern-c kit-store-destroy "adm_store_destroy" ((st c-ptr)) -> void)
+  (extern-c kit-reset-faults "adm_store_reset_faults" ((st c-ptr)) -> void)
+  (extern-c kit-handle-init "handle_init" ((h c-ptr) (st c-ptr)) -> void)
+  (extern-c kit-handle-close "adm_store_handle_close" ((h c-ptr)) -> void)
+  (extern-c kit-drop-products "handle_drop_products" ((h c-ptr)) -> void)
+  (extern-c kit-run-flow "run_flow" ((f c-ptr) (kind i64) (flags i64)) -> i32)
+  (extern-c kit-open-and-run "open_and_run" ((f c-ptr) (kind i64) (flags i64)) -> i32)
+  (extern-c kit-classify "classify_edition_internal"
+            ((st c-ptr) (dir i32) (enc c-str) (ed c-str) (out c-ptr) (out-fd c-ptr) (lazy bool) (rw bool) (h c-ptr) (saw c-ptr)) -> i32)
+  (extern-c kit-record-quarantine "record_data_quarantine" ((st c-ptr) (fd i32) (enc c-str) (id c-str)) -> void)
+  (extern-c kit-write-failed "check_disk_write_failed" ((st c-ptr) (fd i32) (enc c-str) (id c-str) (diff c-ptr)) -> bool)
+  (extern-c kit-open-reg "open_reg_in_ed" ((dir i32) (nm c-str) (acc i32) (site i32) (size c-ptr) (dirty c-ptr)) -> i32)
+  (extern-c kit-pread-all "pread_all" ((fd i32) (p c-ptr) (n u64) (off u64) (got c-ptr) (err c-ptr)) -> i32)
+  (extern-c kit-read-bounded "read_file_bounded" ((st c-ptr) (dir i32) (nm c-str) (p c-ptr) (cap u64) (got c-ptr)) -> i32)
+  (extern-c kit-engine-files "adm_store_handle_list_engine_files" ((h c-ptr) (names c-ptr) (cap u64) (count c-ptr)) -> i32)
+  (extern-c kit-read-small "adm_store_handle_read_small_ro"
+            ((h c-ptr) (nm c-str) (max u64) (p c-ptr) (cap u64) (size c-ptr) (got c-ptr)) -> i32)
+  (extern-c kit-run-io "run_io" ((h c-ptr) (nm c-str) (w c-ptr) (p c-ptr) (n u64) (off u64)) -> i32)
+  (extern-c kit-create "adm_store_create_edition"
+            ((st c-ptr) (nm c-str) (mode u32) (cls u32) (budget u64) (files c-ptr) (id c-ptr) (cap u64)) -> i32)
+  (extern-c kit-destroy-name "adm_store_destroy_name" ((st c-ptr) (nm c-str)) -> i32)
+  (extern-c kit-encode-name "adm_encode_name" ((raw c-ptr) (out c-ptr) (cap u64)) -> i32)
+  (extern-c kit-encode-destroy "adm_admd_encode" ((rec c-ptr) (out c-ptr) (cap u64) (n c-ptr)) -> i32)
+  (extern-c kit-decode-destroy "adm_admd_decode" ((p c-ptr) (n u64) (id c-str) (enc c-str) (out c-ptr)) -> i32)
+  (extern-c kit-latch "q_latch" () -> void)
+
+  ;; ---- Test rows and blocks ----
+
+  ;; Clauses of expect for rows (code test ...).
+  (def- clauses ((rows any)) -> any
+    (if (null rows) '((t 0)) (cons (list (list 'not (cons 'and (cdr (car rows)))) (car (car rows))) (clauses (cdr rows)))))
+  ;; (expect (code test ...) ...): the code of the first row with a test that fails, or 0. No later test runs.
+  (defmacro expect (&rest rows) (cons 'cond (clauses rows)))
+
+  ;; (steps call ...): the first result that is not 0, or 0. No later call runs.
+  (defmacro steps (&rest calls)
+    (if (null (cdr calls)) (car calls) `(let ((rc# ,(car calls))) (if (fx= rc# 0) (steps ,@(cdr calls)) rc#))))
+
+  ;; Bindings of with-blocks: (name bytes), a fresh dirty block, or (name own expression), a block that expression allocates.
+  (def- block-binds ((rows any)) -> any
+    (if (null rows) nil
+      (let ((r (car rows)))
+        (cons (list (car r) (if (null (cddr r)) (list 'posix_cases.wb_kit/dirty (cadr r)) (nth 2 r))) (block-binds (cdr rows))))))
+  ;; Calls that free those blocks.
+  (def- block-frees ((rows any)) -> any
+    (if (null rows) nil (cons (list 'posix_cases.wb_kit/release (car (car rows))) (block-frees (cdr rows)))))
+  ;; (with-blocks rows body ...): the last value of body, after which every block is freed.
+  (defmacro with-blocks (rows &rest body)
+    `(let* ,(block-binds rows) (let ((r# (progn ,@body))) ,@(block-frees rows) r#)))
+
+  ;; Fields of the AdmStoreHandle at h by their C names, as in (hget m0_fd h).
+  (defmacro hget (m h) (list 'abi-get "AdmStoreHandle" (str m) h))
+  (defmacro hset! (m h v) (list 'abi-set! "AdmStoreHandle" (str m) h v))
+
+  ;; An exact-size block of n bytes 5Ah for memory that the core fills. Memcheck treats them as uninitialized.
+  (def dirty ((n i64)) -> int !ffi (owned (tf/xalloc-filled n 90)))
+  ;; A block of n zeros, for input that must be zero.
+  (def zeros ((n i64)) -> int !ffi (owned (tf/xalloc n)))
+  ;; An exact-size block that holds the bytes of s.
+  (def fresh-bytes ((s str)) -> int !ffi (owned (tf/xalloc-bytes s)))
+  ;; Allocation p, which must have succeeded.
+  (def- owned ((p int)) -> int (if (= p 0) (error "whitebox allocation failed") p))
+  ;; Frees a block.
+  (def release ((p int)) -> i64 !ffi (tf/xfree p))
+
+  ;; The text at p, whose NUL must be among the first cap bytes; otherwise a text that equals no expected one.
+  (def text ((p int) (cap i64)) -> str !ffi (if (= (kit-memchr p 0 cap) 0) "(no NUL)" (or (ffi-read-cstr p cap) "")))
+  ;; True iff the cap bytes at p start with s and its NUL.
+  (def text-is ((p int) (cap i64) (s str)) -> bool !ffi (equal (text p cap) s))
+  ;; The unsigned 64-bit word i at p.
+  (def u64-at ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* 8 i)))
+  ;; True iff bytes [i, n) at p all are b.
+  (def filled? ((p int) (i i64) (n i64) (b i64)) -> bool !ffi
+    (or (fx>= i n) (and (fx= (ffi-read-u8 p i) b) (filled? p (fx+ i 1) n b))))
+
+  ;; ---- Files ----
+
+  ;; Value of an open(2) flag of this host.
+  (def- oflag ((f any)) -> i64 !ffi
+    (cond ((eq f 'rdonly) 0) ((eq f 'wronly) (abi-const "O_WRONLY")) ((eq f 'rdwr) (abi-const "O_RDWR"))
+          ((eq f 'creat) (tf/host-pick (abi-const "O_CREAT"))) ((eq f 'excl) (tf/host-pick (abi-const "O_EXCL")))
+          ((eq f 'trunc) (tf/host-pick (abi-const "O_TRUNC"))) ((eq f 'directory) (tf/host-pick (abi-const "O_DIRECTORY")))
+          ((eq f 'nofollow) (tf/host-pick (abi-const "O_NOFOLLOW"))) ((eq f 'nonblock) (tf/host-pick (abi-const "O_NONBLOCK")))
+          (t (error (cat "unknown open flag " (str f))))))
+  ;; The union of the open(2) flags fs, as in (oflags '(rdwr creat)).
+  (def oflags ((fs (list any))) -> i64 !ffi (if (null fs) 0 (fxor (oflag (car fs)) (oflags (cdr fs)))))
+  ;; Opens nm in dir with flags fs and O_CLOEXEC; a new file gets mode 0600.
+  (def open-at ((dir i64) (nm str) (fs (list any))) -> i64 !ffi
+    (tf/fd-openat dir nm (fxor (oflags fs) (tf/host-pick (abi-const "O_CLOEXEC"))) 384))
+  ;; Opens path in the same way.
+  (def open-path ((path str) (fs (list any))) -> i64 !ffi (open-at (tf/host-pick (abi-const "AT_FDCWD")) path fs))
+  ;; Opens a directory for reading, inside dir or by its path.
+  (def open-dir-at ((dir i64) (nm str)) -> i64 !ffi (open-at dir nm '(rdonly directory)))
+  (def open-dir ((path str)) -> i64 !ffi (open-path path '(rdonly directory)))
+  ;; Closes fd unless it is negative; true iff the close succeeded.
+  (def close-fd ((fd i64)) -> bool !ffi (and (fx>= fd 0) (fx= (kit-close fd) 0)))
+  ;; True iff fd is an open descriptor.
+  (def open? ((fd i64)) -> bool !ffi (fx>= (tf/fcntl-cmd fd (abi-const "F_GETFD")) 0))
+  ;; errno of the last call.
+  (def fd-errno () -> i64 !ffi (tf/errno))
+
+  ;; Creates directory path, which may exist.
+  (def mk ((path str)) -> bool !ffi (or (tf/mkdir-700 path) (fx= (tf/errno) (abi-const "EEXIST"))))
+  ;; Creates directory nm in dir.
+  (def mkdir-at ((dir i64) (nm str)) -> bool !ffi (fx= (kit-mkdirat dir nm 448) 0))
+  ;; Creates directory nm under the tree unless it exists, and opens it; -1 for a failure.
+  (def make-dir ((tree str) (nm str)) -> i64 !ffi (let ((p (cat tree "/" nm))) (if (mk p) (open-dir p) -1)))
+  ;; Creates nm in dir empty, or leaves the file that is there as it is.
+  (def touch-at ((dir i64) (nm str)) -> bool !ffi (close-fd (open-at dir nm '(wronly creat))))
+  ;; Writes s to fd with one call.
+  (def write-fd ((fd i64) (s str)) -> bool !ffi
+    (with-blocks ((p own (fresh-bytes s))) (fx= (kit-write fd p (len s)) (len s))))
+  ;; Makes s the contents of file nm in dir.
+  (def put-at ((dir i64) (nm str) (s str)) -> bool !ffi
+    (let* ((fd (open-at dir nm '(wronly creat trunc))) (ok (and (fx>= fd 0) (write-fd fd s)))) (close-fd fd) ok))
+  ;; True iff nm exists in dir, following a symlink.
+  (def exists-at ((dir i64) (nm str)) -> bool !ffi (fx= (kit-faccessat dir nm 0 0) 0))
+  ;; A second name for file nm in dir, a symlink nm to target, a FIFO.
+  (def link-at ((dir i64) (nm str) (to str)) -> bool !ffi (fx= (kit-linkat dir nm dir to 0) 0))
+  (def symlink-at ((target str) (dir i64) (nm str)) -> bool !ffi (fx= (kit-symlinkat target dir nm) 0))
+  (def fifo-at ((dir i64) (nm str)) -> bool !ffi (fx= (kit-mkfifoat dir nm 384) 0))
+  ;; Removes file nm from dir.
+  (def unlink-at ((dir i64) (nm str)) -> bool !ffi (fx= (tf/unlinkat-p dir nm nil) 0))
+
+  ;; Metadata of a file. A missing file has mode 0, which no file has, and size -1.
+  (struct Meta (mode i64) (nlink int) (size int) (ino int) (dev int) (sec int) (nsec int))
+
+  ;; The metadata in struct stat p after a call that returned rc.
+  (def- meta-of ((p int) (rc i64)) -> Meta !ffi
+    (if (fx= rc 0)
+      (let ((at-field (lambda ((off (vec (? i64)))) -> i64 (tf/host-pick off))) (mtim (tf/host-pick (abi-off "struct stat" "st_mtim"))))
+        (make-meta (ffi-read-i32 p (at-field (abi-off "struct stat" "st_mode")))
+                   (if (fx= (tf/host-pick (abi-off "struct stat" "st_nlink")) 16) (ffi-read-u64 p 16) (ffi-read-u32 p 20))
+                   (ffi-read-u64 p (at-field (abi-off "struct stat" "st_size"))) (ffi-read-u64 p (abi-off "struct stat" "st_ino"))
+                   (ffi-read-u64 p 0) (ffi-read-i64 p mtim) (ffi-read-i64 p (fx+ mtim 8))))
+      (make-meta 0 0 -1 0 0 0 0)))
+  ;; A block for struct stat, which is at most this large on Linux.
+  (def- stat-size () -> i64 144)
+  ;; Metadata of nm in dir itself.
+  (def stat-at ((dir i64) (nm str)) -> Meta !ffi
+    (with-blocks ((p (stat-size))) (meta-of p (kit-fstatat dir nm p (tf/host-pick (abi-const "AT_SYMLINK_NOFOLLOW"))))))
+  ;; Metadata of path, following a symlink.
+  (def stat-path ((path str)) -> Meta !ffi
+    (with-blocks ((p (stat-size))) (meta-of p (kit-fstatat (tf/host-pick (abi-const "AT_FDCWD")) path p 0))))
+  ;; Metadata of the open file fd.
+  (def stat-fd ((fd i64)) -> Meta !ffi (with-blocks ((p (stat-size))) (meta-of p (kit-fstat fd p))))
+  ;; True iff m is of a file at all, of a regular one, or of a directory.
+  (def found? ((m Meta)) -> bool (not (fx= (meta-mode m) 0)))
+  (def reg? ((m Meta)) -> bool (fx= (fxand (meta-mode m) (abi-const "S_IFMT")) (abi-const "S_IFREG")))
+  (def dir? ((m Meta)) -> bool (fx= (fxand (meta-mode m) (abi-const "S_IFMT")) (abi-const "S_IFDIR")))
+  ;; Size of nm in dir, or -1.
+  (def size-at ((dir i64) (nm str)) -> int !ffi (meta-size (stat-at dir nm)))
+
+  ;; Number of entries that readdir has left for d without "." and "..", plus n.
+  (def- count-names ((d int) (n i64)) -> i64 !ffi
+    (let ((e (kit-readdir d)))
+      (if (= e 0) n
+        (let ((nm (text (+ e (tf/dirent-name)) 256))) (count-names d (if (or (equal nm ".") (equal nm "..")) n (fx+ n 1)))))))
+  ;; Number of entries in the open directory dir, or -1. It lists from the start, so it also sees files made since dir was opened.
+  (def count-entries ((dir i64)) -> i64 !ffi
+    (let* ((fd (kit-dup dir)) (d (if (fx< fd 0) 0 (kit-fdopendir fd))))
+      (if (= d 0)
+        (progn (close-fd fd) -1)
+        (progn (kit-rewinddir d) (let ((n (count-names d 0))) (kit-closedir d) n)))))
+  ;; Number of open descriptors plus that of the listing itself, or -1.
+  (def nfds () -> i64 !ffi (let ((l (tf/read-dir-checked "/proc/self/fd"))) (if (car l) (len (cdr l)) -1)))
+
+  ;; ---- Hooks between the adapter and libc ----
+
+  ;; Names of the words in wb_hooks.als, in the order of its table.
+  (def- hook-names () -> (list any)
+    '(n-stats bad-closes fail-stat fail-read fail-close space-calls space-fail pick-ino pick-fault pick-stats negative-size track
+      sync-count sync-kinds sync-mode sync-fd sync-closed sync-file sync-dir fail-readdir delete-thread))
+  ;; Position of name n in xs.
+  (def- hook-index ((n any) (xs (list any)) (i i64)) -> i64
+    (cond ((null xs) (error (cat "no hook word " (str n)))) ((eq (car xs) n) i) (t (hook-index n (cdr xs) (fx+ i 1)))))
+  ;; Address of word i, or of the thread body.
+  (def hook-word ((i i64)) -> int !ffi (kit-hook-word i))
+  ;; (hook name): the word of that name. (hook! name v): stores v in it.
+  (defmacro hook (n) (list 'ffi-read-i64 (list 'posix_cases.wb_kit/hook-word (hook-index n (hook-names) 0)) 0))
+  (defmacro hook! (n v) (list 'ffi-write-i64 (list 'posix_cases.wb_kit/hook-word (hook-index n (hook-names) 0)) 0 v))
+
+  ;; Sends every store write to callback p, or with 0 to pwrite(2) again.
+  (def pwrite-hook! ((p int)) -> i64 !ffi (ffi-write-ptr (tf/c-symbol "g_adm_test_pwrite_hook") 0 p) 0)
+
+  ;; ---- Stores and faults ----
+
+  ;; adm_store_init over a dirty store at st; container "" is NULL.
+  (def store-init ((st int) (root str) (container str)) -> i64 !ffi
+    (with-blocks ((r own (owned (tf/xalloc-cstr root))) (c own (if (equal container "") 0 (owned (tf/xalloc-cstr container)))))
+      (kit-store-init st r c)))
+  ;; Releases what the store at st owns.
+  (def store-destroy ((st int)) -> i64 !ffi (kit-store-destroy st) 0)
+  ;; A dirty block for an AdmStore.
+  (def new-store () -> int !ffi (dirty (tf/sizeof-store)))
+  ;; Root directory of the store.
+  (def root-of ((st int)) -> str !ffi (text st 1024))
+  ;; Takes back every fault and override.
+  (def reset-faults ((st int)) -> i64 !ffi (kit-reset-faults st) 0)
+
+  ;; The block that keeps the name of an armed fault; the driver allocates it and stores it in process-wide word 1.
+  (def name-block () -> int !ffi (tf/word 1))
+  ;; Arms fault op of AdmFaultOp with errno e (0: EIO) for the files whose name contains nm ("": every file).
+  (def arm! ((st int) (op i64) (nm str) (e i64) (once bool)) -> i64 !ffi
+    (let ((f (tf/faults st)))
+      (tf/write-cstr-at (name-block) 0 nm)
+      (abi-set! "AdmFaultHooks" "fail_op" f op) (abi-set! "AdmFaultHooks" "fail_match_name" f (if (equal nm "") 0 (name-block)))
+      (abi-set! "AdmFaultHooks" "fail_errno" f e) (abi-set! "AdmFaultHooks" "fail_once" f (if once 1 0))
+      0))
+  ;; Takes back the armed fault only.
+  (def disarm! ((st int)) -> i64 !ffi (abi-set! "AdmFaultHooks" "fail_op" (tf/faults st) (abi-const "ADM_FAULT_NONE")) 0)
+  ;; Resets the faults and forces the durability class TERM.
+  (def class! ((st int)) -> i64 !ffi (reset-faults st) (tf/set-class! st (abi-const "ADM_DUR_CLASS_TERM")))
+  ;; Forces boot id b (mode 1), an unknown boot (mode 2) or neither (mode 0).
+  (def boot! ((st int) (mode i64) (b str)) -> i64 !ffi
+    (let ((f (tf/faults st)))
+      (abi-set! "AdmFaultHooks" "override_boot_mode" f mode)
+      (tf/write-cstr-at f (abi-off "AdmFaultHooks" "override_boot_id") b)))
+  ;; Flushes counted so far.
+  (def dir-flushes ((st int)) -> int !ffi (abi-get "AdmFaultHooks" "flush_dir_count" (tf/faults st)))
+  (def file-flushes ((st int)) -> int !ffi (abi-get "AdmFaultHooks" "flush_file_count" (tf/faults st)))
+  ;; Sets the number of directory flushes.
+  (def dir-flushes! ((st int) (n i64)) -> i64 !ffi (abi-set! "AdmFaultHooks" "flush_dir_count" (tf/faults st) n) 0)
+
+  ;; ---- Handles ----
+
+  ;; handle_init, adm_store_handle_close and handle_drop_products.
+  (def handle-init ((h int) (st int)) -> i64 !ffi (kit-handle-init h st) 0)
+  (def handle-close ((h int)) -> i64 !ffi (kit-handle-close h) 0)
+  (def drop-products ((h int)) -> i64 !ffi (kit-drop-products h) 0)
+  ;; A block with a fresh handle of the store.
+  (def new-handle ((st int)) -> int !ffi (let ((h (dirty (abi-size "AdmStoreHandle")))) (handle-init h st) h))
+  ;; A block with a writable handle of durability mode m whose edition is a duplicate of descriptor fd.
+  (def edition-handle ((st int) (fd i64) (m i64)) -> int !ffi
+    (let ((h (new-handle st))) (hset! writable h 1) (hset! dur_mode h m) (hset! ed_fd h (kit-dup fd)) h))
+  ;; Address of cache slot i and of log ledger i.
+  (def slot-at ((h int) (i i64)) -> int (+ h (abi-off "AdmStoreHandle" "cache") (fx* i (abi-size "AdmCacheSlot"))))
+  (def ledger-at ((h int) (i i64)) -> int (+ h (abi-off "AdmStoreHandle" "logs") (fx* i (abi-size "AdmLogLedger"))))
+  ;; Address of the active ledger of log seq, or 0.
+  (def ledger-of ((h int) (seq i64)) -> int !ffi (find-ledger h seq 0))
+  (def- find-ledger ((h int) (seq i64) (i i64)) -> int !ffi
+    (let ((g (ledger-at h i)))
+      (cond ((fx= i (abi-const "ADM_MAX_LOGS")) 0)
+            ((and (fx= (abi-get "AdmLogLedger" "active" g) 1) (= (abi-get "AdmLogLedger" "log_seq" g) seq)) g)
+            (t (find-ledger h seq (fx+ i 1))))))
+
+  ;; adm_store_handle_list_engine_files, adm_store_handle_read_small_ro and run_io.
+  (def engine-files ((h int) (names int) (cap i64) (count int)) -> i64 !ffi (kit-engine-files h names cap count))
+  (def read-small ((h int) (nm str) (max i64) (p int) (cap i64) (size int) (got int)) -> i64 !ffi (kit-read-small h nm max p cap size got))
+  ;; run_io of kind on file nm without data.
+  (def run-io ((h int) (nm str) (kind i64)) -> i64 !ffi
+    (with-blocks ((w own (zeros 56))) (ffi-write-i64 w 0 kind) (kit-run-io h nm w 0 0 0)))
+
+  ;; ---- Editions ----
+
+  ;; An edition id that several parts use.
+  (def zero-id () -> str "0123456789abcdef")
+
+  ;; A block with an EdFlow over edition directory ed of name nm, whose fds are those of the edition, name and root dir. The names
+  ;; follow the struct in the block. A fresh EdFlow owns no files.
+  (def new-flow ((st int) (nm str) (ed str) (fds (vec i64)) (mode i64) (cls i64) (budget i64)) -> int !ffi
+    (let* ((n (abi-size "EdFlow")) (f (zeros (fx+ n (fx+ (len nm) (fx+ (len ed) 2))))) (e (fx+ n (fx+ (len nm) 1))))
+      (tf/write-cstr-at f n nm) (tf/write-cstr-at f e ed)
+      (abi-set! "EdFlow" "s" f st) (abi-set! "EdFlow" "name" f (+ f n)) (abi-set! "EdFlow" "dir" f (+ f e))
+      (ffi-write-i32 f (abi-off "EdFlow" "fd") (at fds 0)) (ffi-write-i32 f (fx+ (abi-off "EdFlow" "fd") 4) (at fds 1))
+      (ffi-write-i32 f (fx+ (abi-off "EdFlow" "fd") 8) (at fds 2))
+      (abi-set! "EdFlow" "mode" f mode) (abi-set! "EdFlow" "cls" f cls) (abi-set! "EdFlow" "budget" f budget)
+      f))
+  ;; run_flow and open_and_run.
+  (def run-flow ((f int) (kind i64) (flags i64)) -> i64 !ffi (kit-run-flow f kind flags))
+  (def open-and-run ((f int) (kind i64) (flags i64)) -> i64 !ffi (kit-open-and-run f kind flags))
+
+  ;; classify_edition_internal without the lazy hint.
+  (def classify ((st int) (dir i64) (enc str) (ed str) (out int) (out-fd int) (rw bool) (h int) (saw int)) -> i64 !ffi
+    (kit-classify st dir enc ed out out-fd nil rw h saw))
+  ;; record_data_quarantine.
+  (def record-quarantine ((st int) (fd i64) (enc str) (id str)) -> i64 !ffi (kit-record-quarantine st fd enc id) 0)
+  ;; check_disk_write_failed as (quarantined . from another boot).
+  (def write-failed? ((st int) (fd i64) (enc str) (id str)) -> (pair bool bool) !ffi
+    (with-blocks ((diff 1)) (let ((q (kit-write-failed st fd enc id diff))) (cons q (not (fx= (ffi-read-u8 diff 0) 0))))))
+  ;; open_reg_in_ed with open flags fs; size and dirty may be 0.
+  (def open-reg ((dir i64) (nm str) (fs (list any)) (site i64) (size int) (dirty int)) -> i64 !ffi (kit-open-reg dir nm (oflags fs) site size dirty))
+  ;; pread_all and read_file_bounded.
+  (def pread-all ((fd i64) (p int) (n i64) (off int) (got int) (err int)) -> i64 !ffi (kit-pread-all fd p n off got err))
+  (def read-bounded ((st int) (dir i64) (nm str) (p int) (cap i64) (got int)) -> i64 !ffi (kit-read-bounded st dir nm p cap got))
+
+  ;; The result r of a call into the host codec, after its runtime's pending trap, if any, was reported.
+  (def latch ((r i64)) -> i64 !ffi (kit-latch) r)
+
+  ;; The encoded form of name raw, or "" when it has none.
+  (def encode-name ((raw str)) -> str !ffi
+    (with-blocks ((r own (owned (tf/xalloc-cstr raw))) (p 241)) (if (abi-is ok (latch (kit-encode-name r p 241))) (text p 241) "")))
+  ;; The bytes of a .destroying record, or "" when it does not encode.
+  (def encode-destroy ((mode i64) (cls i64) (id str) (enc str)) -> str !ffi
+    (with-blocks ((r own (zeros (abi-size "AdmDestroyRec"))) (p 512) (n 8))
+      (abi-set! "AdmDestroyRec" "mode" r mode) (abi-set! "AdmDestroyRec" "cls" r cls)
+      (tf/write-cstr-at r (abi-off "AdmDestroyRec" "ed_id") id) (tf/write-cstr-at r (abi-off "AdmDestroyRec" "enc_name") enc)
+      (if (abi-is ok (latch (kit-encode-destroy r p 512 n))) (ffi-read-str p (tf/read-size-bounded n 512)) "")))
+  ;; (mode . class) of the .destroying record s, or nil when it is not a valid one of edition id of enc.
+  (def decode-destroy ((s str) (id str) (enc str)) -> (? (pair i64 i64)) !ffi
+    (with-blocks ((p own (fresh-bytes s)) (r (abi-size "AdmDestroyRec")))
+      (if (abi-is ok (latch (kit-decode-destroy p (len s) id enc r)))
+        (cons (abi-get "AdmDestroyRec" "mode" r) (abi-get "AdmDestroyRec" "cls" r))
+        nil)))
+
+  ;; Path of edition id of name nm, or of leaf in it unless that is "". A name without an encoding gives "", which no
+  ;; file call accepts.
+  (def edition-path ((st int) (nm str) (id str) (leaf str)) -> str !ffi
+    (let ((enc (encode-name nm)))
+      (if (equal enc "") "" (cat (root-of st) "/" enc "/ed-" id (if (equal leaf "") "" (cat "/" leaf))))))
+  ;; Size of that edition or leaf itself, or -1.
+  (def edition-size ((st int) (nm str) (id str) (leaf str)) -> int !ffi
+    (size-at (tf/host-pick (abi-const "AT_FDCWD")) (edition-path st nm id leaf)))
+
+  ;; S4 creation of name nm with an 8-byte genesis, a 12-byte log header and a 64 KiB manifest.0; its id goes to the 17 bytes at id.
+  (def create-edition ((st int) (nm str) (id int)) -> i64 !ffi
+    (with-blocks ((g own (fresh-bytes (cat "genesis" (bytes-byte 0)))) (l own (fresh-bytes (cat "log1hdr" (tf/bytes-of '(0 1 2 3 4)))))
+                  (m own (zeros 65536)))
+      (ffi-write-u8 m 0 90)
+      (create-files st nm (vec g l m) id)))
+  ;; The same from the blocks fs: 8 bytes, 12 bytes and 64 KiB.
+  (def create-files ((st int) (nm str) (fs (vec int)) (id int)) -> i64 !ffi
+    (with-blocks ((f (abi-size "AdmCreateFiles")))
+      (abi-set! "AdmCreateFiles" "genesis" f (at fs 0)) (abi-set! "AdmCreateFiles" "genesis_len" f 8)
+      (abi-set! "AdmCreateFiles" "log1_hdr" f (at fs 1)) (abi-set! "AdmCreateFiles" "log1_hdr_len" f 12)
+      (abi-set! "AdmCreateFiles" "manifest0" f (at fs 2)) (abi-set! "AdmCreateFiles" "manifest0_len" f 65536)
+      (kit-create st nm (abi-const "ADM_DUR_MODE_NORMAL") (abi-const "ADM_DUR_CLASS_TERM") 1 f id 17)))
+  ;; adm_store_destroy_name.
+  (def destroy-name ((st int) (nm str)) -> i64 !ffi (kit-destroy-name st nm))
+  ;; Creates edition id of name nm with a .destroying record of mode NORMAL and class TERM and an .intent-failed-x marker.
+  (def put-destroying ((st int) (nm str) (id str)) -> bool !ffi
+    (let* ((rec (encode-destroy (abi-const "ADM_DUR_MODE_NORMAL") (abi-const "ADM_DUR_CLASS_TERM") id (encode-name nm)))
+           (p (edition-path st nm id "")) (fd (if (mk p) (open-dir p) -1))
+           (ok (and (fx>= fd 0) (not (equal rec "")) (put-at fd ".destroying" rec) (touch-at fd ".intent-failed-x"))))
+      (close-fd fd)
+      ok))
+
+  ;; ---- For the C fixtures in the same program ----
+
+  ;; 0 or -1 for a test, as the C callers expect.
+  (def- c-status ((ok bool)) -> i64 (if ok 0 -1))
+  (def- c-mk ((p str)) -> i64 !ffi (c-status (mk p)))
+  (def- c-touch-at ((dir i64) (nm str)) -> i64 !ffi (c-status (touch-at dir nm)))
+  ;; 1 iff s is one of the n 64-byte rows at p.
+  (def- c-has ((p int) (n int) (s str)) -> i64 !ffi
+    (cond ((<= n 0) 0) ((text-is p 64 s) 1) (t (c-has (+ p 64) (- n 1) s))))
+  (export-c "mk" c-mk ((p c-str)) -> i32 :on-error -1)
+  (export-c "touch_at" c-touch-at ((dir i32) (nm c-str)) -> i32 :on-error -1)
+  (export-c "open_dir_at" open-dir-at ((dir i32) (nm c-str)) -> i32 :on-error -1)
+  (export-c "count_entries" count-entries ((dir i32)) -> i32 :on-error -1)
+  (export-c "wb_has" c-has ((p c-ptr) (n u64) (s c-str)) -> i32 :on-error 0)
+  ;; The int in the low half of hook word i.
+  (export-c "wb_hook" hook-word ((i i32)) -> c-ptr :on-error 0))

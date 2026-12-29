@@ -1,0 +1,216 @@
+;;; tests/db_mobile/posix_cases/wb_lists.aln -- Adapter whitebox over whole directories: ancestry flushes, multi-batch deletes,
+;;; edition and engine listings, handle pins and the listing cache, log retirement, and the destruction of a name. Codes 10 to 77
+;;; and 89 to 116.
+
+(module posix_cases.wb_lists
+  (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-const abi-get abi-is abi-off abi-set! abi-size))
+  (import posix_cases.wb_kit :as k)
+  (import posix_cases.wb_kit :only (expect steps with-blocks hget hset!))
+  (export run-flushes run-ancestry run-batches run-lists run-destroy)
+
+  (extern-c dirs-ancestry "ancestry_flush" ((st c-ptr) (cls u32)) -> i32)
+  (extern-c dirs-delete-contents "delete_edition_contents_except_depth" ((st c-ptr) (fd i32) (keep c-ptr) (staging bool)) -> i32)
+  (extern-c dirs-list-editions "list_edition_dirs_opt" ((st c-ptr) (fd i32) (fresh bool) (dirs c-ptr) (cap u64) (count c-ptr)) -> i32)
+  (extern-c dirs-read-file "adm_store_handle_read_file" ((h c-ptr) (nm c-str) (off u64) (p c-ptr) (n u64) (got c-ptr)) -> i32)
+  (extern-c dirs-delete-file "adm_store_handle_delete_file" ((h c-ptr) (nm c-str)) -> i32)
+  (extern-c dirs-set-active-log "adm_store_handle_set_active_log" ((h c-ptr) (seq u64)) -> void)
+  (extern-c dirs-rows-copy "adm_sp_s_rows_copy" ((d c-ptr) (dn i64) (s c-ptr) (sn i64) (n i64) (w i64)) -> i64)
+
+  ;; ---- Ancestry flush ----
+
+  ;; One flush of class cls in a fresh store over root and container: status want after n directory flushes, and the class is
+  ;; cached exactly when it succeeded.
+  (def- flush-case ((root str) (container str) (cls i64) (want i64) (n i64) (code i64)) -> i64 (!io !ffi)
+    (with-blocks ((st own (k/new-store)))
+      (if (not (abi-is ok (k/store-init st root container)))
+        code
+        (let* ((_z (k/dir-flushes! st 0)) (got (dirs-ancestry st cls)) (flushed (k/dir-flushes st))
+               (cached (abi-get "AdmStore" "ancestry_flushed_class" st)))
+          (k/store-destroy st)
+          (cond ((not (and (fx= got want) (= flushed n)))
+                 (print (cat "flush-case " (str code) ": st=" (str got) " n=" (str flushed)))
+                 (fx+ code 1))
+                ((equal (fx= want 0) (fx= cached cls)) 0)
+                (t (fx+ code 2)))))))
+
+  ;; The five flushes: up to the container, without one, at the container itself, below a missing root, and of class NONE.
+  (def run-flushes ((root str) (container str) (missing str)) -> i64 (!io !ffi)
+    (let ((term (abi-const "ADM_DUR_CLASS_TERM")))
+      (steps (flush-case root container term 0 3 10)
+             (flush-case root "" term 0 1 13)
+             (flush-case container container (abi-const "ADM_DUR_CLASS_POWER") 0 0 16)
+             (flush-case missing container term (abi-const "ADM_ERR_PERSIST_FAILED") 0 19)
+             (flush-case root container (abi-const "ADM_DUR_CLASS_NONE") 0 0 22))))
+
+  ;; A second flush of a class is free, and a stronger class flushes again.
+  (def run-ancestry ((st int)) -> i64 !ffi
+    (let ((term (abi-const "ADM_DUR_CLASS_TERM")))
+      (k/dir-flushes! st 0)
+      (expect (27 (abi-is ok (dirs-ancestry st term)) (abi-is ok (dirs-ancestry st term)) (= (k/dir-flushes st) 3))
+              (28 (abi-is ok (dirs-ancestry st (abi-const "ADM_DUR_CLASS_POWER"))) (= (k/dir-flushes st) 6)))))
+
+  ;; ---- Multi-batch delete ----
+
+  ;; i in at least three digits.
+  (def- pad3 ((i i64)) -> str (cat (cond ((fx< i 10) "00") ((fx< i 100) "0") (t "")) (str i)))
+  ;; Creates files <prefix>000 to n - 1 in dir.
+  (def- touch-many ((dir i64) (prefix str) (i i64) (n i64)) -> bool !ffi
+    (or (fx>= i n) (and (k/touch-at dir (cat prefix (pad3 i))) (touch-many dir prefix (fx+ i 1) n))))
+
+  ;; 150 files, a vec_staging directory of 70, a 255-byte name, and .destroying.
+  (def- fill-edition ((efd i64)) -> i64 !ffi
+    (if (not (k/mkdir-at efd "vec_staging")) 30
+      (let* ((vfd (k/open-dir-at efd "vec_staging"))
+             (rc (expect (31 (fx>= vfd 0)) (32 (touch-many efd "f" 0 150)) (33 (touch-many vfd "v" 0 70)))))
+        (k/close-fd vfd)
+        (steps rc (expect (34 (k/touch-at efd (tf/repeat-byte 76 255)) (k/touch-at efd ".destroying")))))))
+
+  ;; The delete keeps .destroying across batches, refuses a directory or symlink as CORRUPT, and then empties the edition. On a
+  ;; regular file it fails.
+  (def run-batches ((st int) (efd i64)) -> i64 !ffi
+    (with-blocks ((keep own (tf/xalloc-cstr ".destroying")))
+      (let ((delete (lambda ((fd i64) (kept int)) -> i64 (dirs-delete-contents st fd kept t))))
+        (steps
+          (fill-edition efd)
+          (expect
+            (35 (fx= (k/count-entries efd) 153))
+            (36 (abi-is ok (delete efd keep)) (fx= (k/count-entries efd) 1))
+            (37 (k/mkdir-at efd "other"))
+            (38 (abi-is corrupt (delete efd keep)))
+            (39 (fx= (tf/unlinkat-p efd "other" t) 0) (k/symlink-at "/" efd "lnk"))
+            (40 (abi-is corrupt (delete efd keep)))
+            (41 (k/unlink-at efd "lnk"))
+            (42 (abi-is ok (delete efd 0)) (fx= (k/count-entries efd) 0))
+            (43 (k/touch-at efd "reg")))
+          (let* ((fd (k/open-at efd "reg" '(rdonly))) (rc (delete fd 0)))
+            (expect (44 (k/close-fd fd) (abi-is persist-failed rc))))))))
+
+  ;; ---- Listings ----
+
+  (def- editions () -> (list str) '("ed-0123456789abcdef" "ed-fedcba9876543210" "ed-00000000000000aa"))
+  (def- engines () -> (list str) '("manifest.0" "log-5.adml" "seg-3-0.adms" "genesis.adms"))
+
+  ;; True iff f holds for every element of xs.
+  (def- every ((f (fn (str) bool !ffi)) (xs (list str))) -> bool !ffi (or (null xs) (and (f (car xs)) (every f (cdr xs)))))
+  ;; True iff one of the first n rows of w bytes at p is s with its NUL.
+  (def- row-of? ((p int) (n i64) (w i64) (s str)) -> bool !ffi
+    (and (fx> n 0) (or (k/text-is p w s) (row-of? (+ p w) (fx- n 1) w s))))
+
+  ;; An edition listing takes only well-formed names, and a full table keeps its rows.
+  (def- list-editions ((st int) (nfd i64)) -> i64 (!io !ffi)
+    (with-blocks ((dirs 1280) (count 8))
+      (steps
+        (expect (50 (every (lambda ((nm str)) -> bool (k/mkdir-at nfd nm)) (editions)))
+                (51 (k/mkdir-at nfd "ed-0123456789abcdez") (k/touch-at nfd "ed-short") (k/touch-at nfd "other")))
+        (let* ((fd (k/open-dir-at nfd ".")) ; opened after the entries were made
+               (rc (if (fx< fd 0) (abi-const "ADM_ERR_IO") (dirs-list-editions st fd t dirs 64 count))))
+          (k/close-fd fd)
+          (if (and (abi-is ok rc) (= (k/u64-at count 0) 3)) 0
+            (progn (print (cat "list-editions: st=" (str rc) " count=" (str (k/u64-at count 0)))) 52)))
+        (expect (53 (every (lambda ((nm str)) -> bool (row-of? dirs 3 20 nm)) (editions)))
+                (54 (abi-is capacity-exceeded (dirs-list-editions st nfd nil dirs 2 count)) (= (k/u64-at count 0) 2))))))
+
+  ;; Number of used cache slots from i on that hold file nm.
+  (def- cached-slots ((h int) (nm str) (i i64)) -> i64 !ffi
+    (if (fx= i (abi-const "ADM_HANDLE_CACHE_CAP")) 0
+      (let ((s (k/slot-at h i)))
+        (fx+ (if (and (fx= (abi-get "AdmCacheSlot" "used" s) 1) (k/text-is (+ s (abi-off "AdmCacheSlot" "name")) 64 nm)) 1 0)
+             (cached-slots h nm (fx+ i 1))))))
+
+  ;; An engine listing at and below its capacity, and an empty read that still caches its file once.
+  (def- list-engines ((h int)) -> i64 !ffi
+    (with-blocks ((names 512) (count 8) (byte 4) (got 8))
+      (let ((counted (lambda ((n i64)) -> bool (= (k/u64-at count 0) n))))
+        (expect (58 (abi-is ok (k/engine-files h names 8 count)) (counted 4))
+                (59 (every (lambda ((nm str)) -> bool (row-of? names 4 64 nm)) (engines)))
+                (60 (abi-is capacity-exceeded (k/engine-files h names 3 count)) (counted 3))
+                (61 (abi-is capacity-exceeded (k/engine-files h 0 0 count)) (counted 0))
+                (62 (abi-is ok (dirs-read-file h "seg-3-0.adms" 0 byte 0 got)) (= (k/u64-at got 0) 0))
+                (63 (fx= (cached-slots h "seg-3-0.adms" 0) 1))))))
+
+  ;; A pinned file is served from its pin and another one is not. Rotation closes the pinned log.
+  (def- check-pins ((h int) (efd i64)) -> i64 !ffi
+    (let ((m0 (k/open-at efd "manifest.0" '(rdonly))) (log (k/open-at efd "log-5.adml" '(rdonly)))
+          (get (lambda ((nm str)) -> i64 (k/run-io h nm (abi-const "IO_GET")))))
+      (hset! m0_fd h m0) (hset! active_log_fd h log) (hset! active_log_seq h 5)
+      (steps
+        (expect (89 (fx>= m0 0) (fx>= log 0)) (93 (fx= (get "manifest.0") m0)) (94 (fx= (get "log-5.adml") log)))
+        (let ((fd (get "genesis.adms"))) (expect (108 (fx>= fd 0) (not (fx= fd m0)) (not (fx= fd log)))))
+        (progn (dirs-set-active-log h 9) (expect (112 (fx= (hget active_log_fd h) -1) (= (hget active_log_seq h) 9)))))))
+
+  ;; Marks n cached engine rows of h as valid.
+  (def- cache-rows! ((h int) (n i64)) -> i64 !ffi (hset! cached_eng_valid h 1) (hset! cached_eng_cnt h n) 0)
+
+  ;; The cached listing is handed out once. When it does not fit, or its count is corrupt, the directory is read again and no byte
+  ;; past the rows that count is written.
+  (def- check-cache ((h int)) -> i64 !ffi
+    (let ((files (+ h (abi-off "AdmStoreHandle" "cached_eng_files"))) (big-n 2560) (files-n 2048))
+      (with-blocks ((names 512) (count 8) (big 2560))
+        (tf/mem-set big 90 big-n)
+        (cache-rows! h 2) (tf/write-cstr-at files 0 "x0") (tf/write-cstr-at files 64 "x1")
+        (steps
+          (expect (109 (abi-is ok (k/engine-files h names 8 count)) (= (k/u64-at count 0) 2) (k/text-is (+ names 64) 64 "x1")
+                       (fx= (hget cached_eng_valid h) 0)))
+          (progn (hset! cached_eng_valid h 1)
+                 (expect (110 (abi-is capacity-exceeded (k/engine-files h names 1 count)) (= (k/u64-at count 0) 1))))
+          (progn (tf/mem-set files 120 files-n)
+                 (expect (111 (fx= (dirs-rows-copy big big-n files files-n 33 64) -2)) (113 (k/filled? big 0 big-n 90))))
+          (progn (cache-rows! h 33)
+                 (expect (114 (abi-is ok (k/engine-files h big 40 count)) (= (k/u64-at count 0) 4) (fx= (hget cached_eng_valid h) 0))
+                         (115 (every (lambda ((nm str)) -> bool (row-of? big 4 64 nm)) (engines)))
+                         (116 (k/filled? big 256 big-n 90))))))))
+
+  ;; Makes ledger i of h an active one of log seq.
+  (def- ledger! ((h int) (i i64) (seq i64)) -> i64 !ffi
+    (let ((g (k/ledger-at h i)))
+      (tf/mem-set g 0 (abi-size "AdmLogLedger")) (abi-set! "AdmLogLedger" "active" g 1) (abi-set! "AdmLogLedger" "log_seq" g seq) 0))
+
+  ;; A delete retires the ledger of its own log only. A name that is not canonical and the active log are refused.
+  (def- check-delete ((h int) (efd i64)) -> i64 !ffi
+    (let ((active (lambda ((i i64)) -> bool (fx= (abi-get "AdmLogLedger" "active" (k/ledger-at h i)) 1))))
+      (ledger! h 0 5) (ledger! h 1 7)
+      (steps
+        (expect (64 (abi-is bad-arg (dirs-delete-file h "log-05.adml")) (active 0)) (67 (k/touch-at efd "log-7.adml")))
+        (progn (hset! active_log_seq h 7)
+               (expect (68 (abi-is bad-arg (dirs-delete-file h "log-7.adml")) (active 1) (k/exists-at efd "log-7.adml"))
+                       (65 (abi-is ok (dirs-delete-file h "log-5.adml")) (not (active 0)) (active 1))
+                       (66 (not (k/exists-at efd "log-5.adml"))))))))
+
+  ;; Lists the editions of name directory nfd, then works on the first one through a handle, whose close releases every descriptor.
+  (def run-lists ((st int) (nfd i64)) -> i64 (!io !ffi)
+    (steps
+      (list-editions st nfd)
+      (let ((efd (k/open-dir-at nfd (car (editions)))))
+        (if (fx< efd 0) 55
+          (with-blocks ((h own (k/new-handle st)))
+            (hset! ed_fd h efd) (hset! writable h 1) (hset! mutation_prepared h 1)
+            (let ((rc (steps (expect (56 (every (lambda ((nm str)) -> bool (k/touch-at efd nm)) (engines)))
+                                     (57 (k/touch-at efd ".created") (k/touch-at efd "junk")))
+                             (list-engines h) (check-pins h efd) (check-cache h) (check-delete h efd))))
+              (k/handle-close h)
+              rc))))))
+
+  ;; ---- Destruction of a name ----
+
+  ;; In name directory nfd: a garbage edition, and one with an inherited .destroying record of mode NONE and one file.
+  (def- set-up-destroy ((nfd i64)) -> i64 !ffi
+    (if (not (and (k/mkdir-at nfd "ed-1111111111111111") (k/mkdir-at nfd "ed-2222222222222222"))) 72
+      (let* ((fd (k/open-dir-at nfd "ed-2222222222222222"))
+             (rec (k/encode-destroy (abi-const "ADM_DUR_MODE_NONE") (abi-const "ADM_DUR_CLASS_NONE") "2222222222222222" "wbname"))
+             (rc (expect (73 (fx>= fd 0)) (74 (not (equal rec ""))) (75 (k/put-at fd ".destroying" rec))
+                         (76 (k/touch-at fd "seg-9-0.adms")))))
+        (k/close-fd fd)
+        rc)))
+
+  ;; adm_store_destroy_name removes both editions and leaves the name directory empty.
+  (def run-destroy ((st int) (root str)) -> i64 (!io !ffi)
+    (if (not (k/mk (cat root "/wbname"))) 70
+      (let ((nfd (k/open-dir (cat root "/wbname"))))
+        (if (fx< nfd 0) 71
+          (let ((rc (set-up-destroy nfd)))
+            (if (not (fx= rc 0)) (progn (k/close-fd nfd) rc)
+              (let* ((got (k/destroy-name st "wbname")) (left (k/count-entries nfd)))
+                (k/close-fd nfd)
+                (if (and (abi-is ok got) (fx= left 0)) 0
+                  (progn (print (cat "run-destroy: st=" (str got) " left=" (str left))) 77))))))))))

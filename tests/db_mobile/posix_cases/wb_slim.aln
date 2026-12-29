@@ -1,0 +1,16 @@
+;;; tests/db_mobile/posix_cases/wb_slim.aln -- Main program that every adapter mutant runs: <program> <tree>. It holds the parts of
+;;; the whitebox from which those mutants take their codes, over a store of its own, and prints exactly one verdict.
+
+(import posix_cases.wb_kit :as k)
+(import posix_cases.wb_kit :only (expect steps))
+(import posix_cases.wb_main :as m)
+
+(def main () -> i64 (!io !ffi)
+  (let ((av (cdr (sys-argv))))
+    (if (null av) 2
+      (let* ((tree (car av)) (root (cat tree "/zroot"))
+             (rc (steps (expect (4 (k/mk tree) (k/mk root)))
+                        (m/with-store root tree 4 (lambda ((st int)) -> i64 (m/run-shared st tree))))))
+        (if (fx= rc 0)
+          (progn (print "[PASS] posix_leaf_s w12z..w16x whitebox") 0)
+          (progn (print (cat "[FAIL] posix_leaf_s w12z..w16x check " (str rc))) 1))))))

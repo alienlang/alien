@@ -1,0 +1,182 @@
+;;; tests/db_mobile/posix_cases/wb_names.aln -- Adapter whitebox for names and small files: the name classes against the retired
+;;; validators, locked name directories, exact copies, bounded reads, and quarantine markers with their sync order. Codes 90 to 107,
+;;; 117 to 123 and 140 to 142.
+
+(module posix_cases.wb_names
+  (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-const abi-get abi-is abi-off abi-set! abi-size))
+  (import posix_cases.wb_kit :as k)
+  (import posix_cases.wb_kit :only (expect steps with-blocks hook hook!))
+  (import posix_fixtures.leaf_rows :as rows)
+  (export run-names run-files run-marker open-manifest! new-pref)
+
+  (extern-c names-name-class "name_class" ((nm c-ptr)) -> i64)
+  (extern-c names-edition-dir? "adm_edition_dir_valid" ((nm c-str)) -> bool)
+  (extern-c names-engine-file? "adm_engine_file_name_valid" ((nm c-str)) -> bool)
+  (extern-c names-later-file? "adm_post_create_engine_file" ((nm c-str)) -> bool)
+  (extern-c names-open-name-dir "store_open_locked_name_dir" ((s c-ptr) (nm c-str) (mode i32)) -> i32)
+  (extern-c names-close-scope "name_dir_scope_close" ((s c-ptr)) -> void)
+  (extern-c names-errno-status "errno_status" ((site i64) (e i32)) -> i32)
+  (extern-c names-flock "flock" ((fd i32) (op i32)) -> i32)
+  (extern-c names-copy-exact "vec_copy_fd_exact" ((from i32) (to i32) (n u64) (buf c-ptr)) -> bool)
+  (extern-c names-open-pref "open_manifest_pref_fd" ((dir i32) (k i32) (rw bool) (p c-ptr)) -> void)
+  (extern-c names-geteuid "geteuid" () -> u32)
+  (extern-c names-fchmodat "fchmodat" ((dir i32) (nm c-str) (mode u32) (flags i32)) -> i32)
+  (extern-c names-pwrite "pwrite" ((fd i32) (p c-ptr) (n u64) (off i64)) -> i64)
+
+  ;; ---- Name classes ----
+
+  ;; Class of nm by the retired validators: 1 edition directory, 2 file of a fresh edition, 3 later engine file, 0 anything else.
+  (def- retired-class ((nm (? str))) -> i64 !ffi
+    (cond ((null nm) 0) ((names-edition-dir? nm) 1) ((not (names-engine-file? nm)) 0) ((names-later-file? nm) 3) (t 2)))
+
+  ;; name_class agrees with them, and both with the generated case #(name length class), on every case from i on.
+  (def- check-classes ((cases (list (vec any))) (i i64)) -> i64 (!io !ffi)
+    (if (null cases) 0
+      (let* ((nm (at (car cases) 0)) (want (retired-class nm))
+             (got (with-blocks ((p own (if (null nm) 0 (tf/xalloc-cstr nm)))) (names-name-class p))))
+        (if (and (fx= got want) (equal want (at (car cases) 2))) (check-classes (cdr cases) (fx+ i 1))
+          (progn (print (cat "[MISMATCH] posix_leaf_s whitebox name_class vs GC validators case " (str i))) 90)))))
+
+  ;; ---- Locked name directories ----
+
+  ;; Opens name nm in mode into a fresh scope and closes it: (status . whether it had a descriptor of the directory). The status is
+  ;; -100 when the open did not take the name lock, and -101 when the close left anything held.
+  (def- open-name-dir ((st int) (nm str) (mode i64)) -> (pair i64 bool) !ffi
+    (with-blocks ((enc 241) (s own (k/zeros (abi-size "AdmNameDirScope"))))
+      (abi-set! "AdmNameDirScope" "store" s st) (abi-set! "AdmNameDirScope" "enc_name" s enc)
+      (abi-set! "AdmNameDirScope" "root_fd" s -1) (abi-set! "AdmNameDirScope" "name_fd" s -1)
+      (let* ((rc (k/latch (names-open-name-dir s nm mode))) (locked (fx= (abi-get "AdmNameDirScope" "lock_held" s) 1))
+             (has-fd (fx>= (abi-get "AdmNameDirScope" "name_fd" s) 0)))
+        (names-close-scope s)
+        (cons (cond ((not (and (fx= (abi-get "AdmNameDirScope" "root_fd" s) -1) (fx= (abi-get "AdmNameDirScope" "name_fd" s) -1)
+                               (fx= (abi-get "AdmNameDirScope" "lock_held" s) 0))) -101)
+                    (locked rc)
+                    (t -100))
+              has-fd))))
+
+  ;; Rows (name mode status has-fd) over directory wbd, file wbf, symlink wbl and absent names, with mode 0 open, 1 create, 2 destroy
+  ;; and 7 invalid. Status -1 is BAD_ARG, -4 EXISTS and -6 CORRUPT; nil is the one of the errno that a plain open of the name gives.
+  (def- name-dir-rows () -> (list any)
+    '(("wbd" 0 0 t) ("wbd" 1 0 t) ("wbd" 2 0 t) ("wbf" 1 -4 nil) ("wbl" 1 -4 nil) ("wbf" 2 -6 nil) ("wbl" 2 -6 nil)
+      ("wbn2" 2 0 nil) ("wbn1" 1 0 t) ("wbd" 7 -1 nil) ("wbf" 0 nil nil) ("wbl" 0 nil nil) ("wbn0" 0 nil nil)))
+
+  ;; Checks the rows from number i on.
+  (def- check-name-dirs ((st int) (root-fd i64) (xs (list any)) (i i64)) -> i64 (!io !ffi)
+    (if (null xs) 0
+      (let* ((r (car xs)) (fd (k/open-at root-fd (car r) '(rdonly directory nofollow))) (e (k/fd-errno))
+             (want (if (null (nth 2 r)) (names-errno-status 0 e) (nth 2 r))) (_c (k/close-fd fd)) (got (open-name-dir st (car r) (cadr r))))
+        (if (and (fx= (car got) want) (equal (cdr got) (nth 3 r))) (check-name-dirs st root-fd (cdr xs) (fx+ i 1))
+          (progn (print (cat "name-dir case " (str i) ": st=" (str (car got)) " fd=" (str (cdr got)))) 92)))))
+
+  ;; While another open file description holds the flock, the name is LOCKED.
+  (def- check-flock ((st int) (root-fd i64)) -> i64 !ffi
+    (let* ((hold (k/open-dir-at root-fd "wbd"))
+           (rc (expect (140 (fx>= hold 0) (fx= (names-flock hold (abi-const (ior "LOCK_EX" "LOCK_NB"))) 0))
+                       (141 (abi-is locked (car (open-name-dir st "wbd" 0)))))))
+      (k/close-fd hold)
+      (steps rc (expect (142 (abi-is ok (car (open-name-dir st "wbd" 0))))))))
+
+  ;; Name classes, then the name directories in the root of the store.
+  (def run-names ((st int)) -> i64 (!io !ffi)
+    (steps
+      (check-classes (rows/w-cls-cases) 0)
+      (let* ((fd (k/open-dir (k/root-of st)))
+             (rc (steps (expect (91 (fx>= fd 0) (k/mkdir-at fd "wbd") (k/touch-at fd "wbf") (k/symlink-at "wbd" fd "wbl")))
+                        (check-name-dirs st fd (name-dir-rows) 0)
+                        (check-flock st fd))))
+        (k/close-fd fd)
+        rc)))
+
+  ;; ---- Copies and bounded reads ----
+
+  ;; Fills bytes [i, n) at p with a pattern that no page repeats.
+  (def- pattern! ((p int) (i i64) (n i64)) -> int !ffi
+    (if (fx>= i n) p (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 13) 5) 255)) (pattern! p (fx+ i 1) n))))
+
+  ;; True iff a copy of src into the new file nm, said to have n bytes, succeeds.
+  (def- copy-src ((dir i64) (nm str) (n i64) (buf int)) -> bool !ffi
+    (let* ((from (k/open-at dir "src" '(rdonly))) (to (k/open-at dir nm '(wronly creat excl)))
+           (ok (and (fx>= from 0) (fx>= to 0) (names-copy-exact from to n buf))))
+      (k/close-fd from) (k/close-fd to)
+      ok))
+
+  ;; A copy accepts only the exact length. A bounded read returns that file whole at its size, and with a smaller cap its true size.
+  (def- check-copy ((dir i64)) -> i64 !ffi
+    (let ((n 70000))
+      (with-blocks ((data own (pattern! (k/dirty n) 0 n)) (back n) (buf 65536) (got 8))
+        (expect (96 (k/put-at dir "src" (ffi-read-str data n)))
+                (98 (copy-src dir "dst0" n buf) (not (copy-src dir "dst1" (fx- n 1) buf)) (not (copy-src dir "dst2" (fx+ n 1) buf)))
+                (99 (fx= (k/read-bounded 0 dir "dst0" back n got) (abi-const "READ_OK")) (= (k/u64-at got 0) n) (tf/mem-eq back data n))
+                (100 (fx= (k/read-bounded 0 dir "dst0" back (fx- n 1) got) (abi-const "READ_OK")) (= (k/u64-at got 0) n))))))
+
+  ;; A block with an EdManPref whose descriptors are closed and whose rows start with flags fl.
+  (def new-pref ((fl i64)) -> int !ffi
+    (let ((p (k/zeros (abi-size "EdManPref"))) (m (abi-off "EdManPref" "m")))
+      (ffi-write-i32 p 0 -1) (ffi-write-i32 p 4 -1) (abi-set! "EdManPref" "idx_sfd" p -1)
+      (ffi-write-i64 p m fl) (ffi-write-i64 p (fx+ m 40) fl)
+      p))
+  ;; open_manifest_pref_fd: opens manifest.<i> of dir into slot i of p, for writing too when rw.
+  (def open-manifest! ((dir i64) (i i64) (rw bool) (p int)) -> i64 !ffi (names-open-pref dir i rw p) 0)
+
+  ;; Opening manifest.<i> sets only its own slot, with flags fl, and yields a descriptor exactly when open is true.
+  (def- check-pref ((dir i64) (i i64) (rw bool) (open bool) (fl i64) (code i64)) -> i64 !ffi
+    (with-blocks ((p own (new-pref -1)))
+      (open-manifest! dir i rw p)
+      (let* ((flags-of (lambda ((j i64)) -> int (ffi-read-i64 p (fx+ (abi-off "EdManPref" "m") (fx* 40 j))))) (fd (ffi-read-i32 p (fx* 4 i))))
+        (k/close-fd fd)
+        (expect (code (equal (fx>= fd 0) open) (= (flags-of i) fl) (fx= (ffi-read-i32 p (fx* 4 (fx- 1 i))) -1) (= (flags-of (fx- 1 i)) -1))))))
+
+  ;; A quarantine leaves a .write-failed file that the same boot honors. A manifest opens read-only when it cannot open for writing,
+  ;; which root cannot observe.
+  (def- check-quarantine ((st int) (dir i64)) -> i64 !ffi
+    (let ((efd (if (k/mkdir-at dir "ed") (k/open-dir-at dir "ed") -1)))
+      (if (fx< efd 0) 101
+        (let* ((_r (k/record-quarantine st efd "wbq" (k/zero-id))) (q (k/write-failed? st efd "wbq" (k/zero-id))) (m (k/stat-at efd ".write-failed")))
+          (k/close-fd efd)
+          (steps
+            (expect (102 (k/reg? m) (not (= (k/meta-size m) 0)) (or (fx= (abi-get "AdmStore" "boot_known" st) 0) (and (car q) (not (cdr q)))))
+                    (103 (k/touch-at dir "manifest.0")))
+            (check-pref dir 0 nil t 25 104) (check-pref dir 0 t t 29 105) (check-pref dir 1 t nil 2 106)
+            (if (or (fx= (names-geteuid) 0) (not (fx= (names-fchmodat dir "manifest.0" 256 0) 0))) 0 (check-pref dir 0 t t 25 107)))))))
+
+  ;; Copies and manifests in a fresh directory of the tree.
+  (def run-files ((st int) (tree str)) -> i64 !ffi
+    (let* ((dir (k/make-dir tree "w12f")) (rc (if (fx< dir 0) 95 (steps (check-copy dir) (check-quarantine st dir)))))
+      (k/close-fd dir)
+      rc))
+
+  ;; ---- Sync order of a torn marker ----
+
+  ;; Store write hook: the first write of .write-failed stores only five bytes, and every later one fails with EIO. Process-wide word
+  ;; 3 counts them.
+  (def- short-pwrite ((fd i64) (nm int) (p int) (n int) (off int) (err int)) -> i64 !ffi
+    (if (not (k/text-is nm 64 ".write-failed")) (names-pwrite fd p n off)
+      (let ((i (tf/i64-of (tf/word 3))))
+        (tf/set-word! 3 (fx+ i 1))
+        (if (fx= i 0) (names-pwrite fd p (if (< n 5) n 5) off) (progn (ffi-write-i32 err 0 (abi-const "EIO")) -1)))))
+  (def- short-pwrite-hook () -> int !ffi
+    (ffi-callback short-pwrite ((fd i32) (nm c-ptr) (p c-ptr) (n u64) (off u64) (err c-ptr)) -> i64))
+
+  ;; What the hooks recorded as struct stat of the synced file and of the synced directory. Of its 64-bit words, 0 is the device, 1
+  ;; the inode and 6 the size.
+  (def- file-stat () -> int !ffi (k/hook-word 17))
+  (def- dir-stat () -> int !ffi (k/hook-word 18))
+
+  ;; The marker is torn but still quarantines. It was synced through its own write-only descriptor, and the edition directory after
+  ;; that descriptor was closed.
+  (def run-marker ((st int) (tree str)) -> i64 (!io !ffi)
+    (let ((dir (k/make-dir tree "w12fq")))
+      (if (fx< dir 0) 117
+        (let* ((_h (progn (tf/set-word! 3 0) (k/pwrite-hook! (short-pwrite-hook)) (hook! track 1)
+                         (k/record-quarantine st dir "wbq" (k/zero-id)) (hook! track 0) (k/pwrite-hook! 0)))
+              (q (k/write-failed? st dir "wbq" (k/zero-id))) (m (k/stat-at dir ".write-failed")) (d (k/stat-fd dir)))
+          (k/close-fd dir)
+          (if (and (= (hook sync-count) 2) (= (hook sync-kinds) 513) (= (hook sync-mode) (abi-const "O_WRONLY"))) nil
+            (print (cat "run-marker: syncs=" (str (hook sync-count)) " kinds=" (str (hook sync-kinds)) " mode=" (str (hook sync-mode)))))
+          (expect (118 (= (tf/word 3) 2) (k/reg? m) (= (k/meta-size m) 5))
+                  (119 (= (hook sync-count) 2) (= (hook sync-kinds) 513) (= (hook sync-mode) (abi-const "O_WRONLY")))
+                  (120 (= (k/u64-at (file-stat) 1) (k/meta-ino m)) (= (k/u64-at (file-stat) 0) (k/meta-dev m)) (= (k/u64-at (file-stat) 6) 5))
+                  (122 (k/found? d) (= (k/u64-at (dir-stat) 1) (k/meta-ino d)) (= (k/u64-at (dir-stat) 0) (k/meta-dev d)))
+                  (123 (k/dir? d) (= (hook sync-closed) 1))
+                  (121 (car q) (not (cdr q)))))))))

@@ -1,0 +1,58 @@
+;;; tests/db_mobile/posix_cases/wb_full.aln -- Main program of the POSIX adapter whitebox: <program> <tree>. It runs every Alien
+;;; part and C fixture in one fixed order over one store and exits with the code of the first check that fails. The parts are in
+;;; this folder and in posix_fixtures_b/n_wb.aln.
+
+(import posix_cases.wb_kit :as k)
+(import posix_cases.wb_kit :only (expect steps))
+(import posix_cases.wb_main :as m)
+(import posix_cases.wb_lists :as lists)
+(import posix_cases.wb_names :as names)
+(import posix_cases.wb_paths :as paths)
+
+(extern-c fixture-fault-and-close "wb_fault_and_close" ((st c-ptr) (root c-str)) -> i32)
+(extern-c fixture-w12s "wb_w12s" ((st c-ptr) (tree c-str)) -> i32)
+
+;; Calls f with the new directory nm under the tree, or returns code.
+(def- in-dir ((tree str) (nm str) (code i64) (f (fn (i64) i64 (!io !ffi)))) -> i64 (!io !ffi)
+  (let* ((fd (k/make-dir tree nm)) (rc (if (fx< fd 0) code (f fd)))) (k/close-fd fd) rc))
+
+;; Every part over an initialized store at root.
+(def- run-all ((st int) (tree str) (root str)) -> i64 (!io !ffi)
+  (steps (fixture-fault-and-close st root)
+         (lists/run-ancestry st)
+         (in-dir tree "ed" 30 (lambda ((fd i64)) -> i64 (lists/run-batches st fd)))
+         (in-dir tree "nm" 46 (lambda ((fd i64)) -> i64 (lists/run-lists st fd)))
+         (lists/run-destroy st root)
+         (names/run-names st) (names/run-files st tree) (names/run-marker st tree)
+         (paths/run-errnos) (paths/run-walks tree) (paths/run-opens st tree) (paths/run-barriers st tree)
+         (fixture-w12s st tree)
+         (m/run-shared st tree)))
+
+;; The whole whitebox: container and root directories first, then the flushes of stores of their own, then every part.
+(def- run-full ((tree str)) -> i64 (!io !ffi)
+  (let* ((cont (cat tree "/cont")) (root (cat cont "/a/b/c")))
+    (steps (expect (3 (k/mk tree) (k/mk cont) (k/mk (cat cont "/a"))) (4 (k/mk (cat cont "/a/b")) (k/mk root)))
+           (lists/run-flushes root cont (cat cont "/x/y/z"))
+           (m/with-store root cont 26 (lambda ((st int)) -> i64 (run-all st tree root))))))
+
+;; Text of the pass line: what each wave of the adapter's rework added to the whitebox.
+(def- full-pass () -> str
+  (cat "[PASS] posix_leaf_s whitebox (W10F ancestry flush + batch delete; W11D listings, log "
+       "retire, S9 plan; W12F name_class, name-dir plan, pins, cache handoff, vec copy, EOF "
+       "probe, marker flush + dir sync order, manifest fallback; W12L errno sites, flock, walks, "
+       "opens, delete guard, barrier intent; W12S boot/marker leaves vs GC FFI, effective boot, marker "
+       "scan, created flag + post-openat dir_dirty, open selection + fd ownership, products in the "
+       "handle; W12Z borrowed boot, marker names, pins, vec ancestry, named flush, eviction, "
+       "ledger; W13C boot intake, cache reopen, name-dir scope, walks, listing cache, prefetch, "
+       "vec parents, active ledger, small-read size; W13H evidence + verdict vs the retired tail, "
+       ".write-failed check, S9 pass order, handle guard, garbage sweep, store-less scope, "
+       "create files, open-path different-boot flag; W13S manifest plan, slot pick + pins, log "
+       "ledger, nearest dir, batches, reads, premmap; W14F recovery; W14S logs; W14W S7, fds; "
+       "W15D bounded reads and parents; W16E scans, W16K/R file stats, W16X records)"))
+
+(def main () -> i64 (!io !ffi)
+  (let ((av (cdr (sys-argv))))
+    (if (null av) 2
+      (let ((rc (run-full (car av))))
+        (print (if (fx= rc 0) (full-pass) (cat "[FAIL] posix_leaf_s whitebox W11D to W16X check " (str rc))))
+        rc))))

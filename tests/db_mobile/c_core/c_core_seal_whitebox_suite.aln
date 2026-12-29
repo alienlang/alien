@@ -201,7 +201,7 @@
 ;; A checkpoint whose readback of seg-name comes 16 bytes short must fail before the seal engine sees it.
 (def- check-ckpt-short-rb ((e Env) (db int) (seg-name str) (lbl str)) -> i64 (!io !ffi)
   (hk-name! 136 seg-name) (wb! 12 0)
-  (c-ckpt-hook (abi-callback "typedef AdmCkptTestHookFn" on-flushed) 0)
+  (c-ckpt-hook (abi-callback (typedef "AdmCkptTestHookFn") on-flushed) 0)
   (let* ((st (c-db-ckpt db (Env-resp e) 262144 (Env-rlen e))) (captured (not (= (wb 10) 0))) (opens (wb 12)))
     (c-ckpt-hook 0 0) (real-reads)
     (tf/xfree (ffi-read-ptr (tf/word 1) 80)) (wb! 10 0)

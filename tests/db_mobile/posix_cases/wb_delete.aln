@@ -1,0 +1,51 @@
+;;; tests/db_mobile/posix_cases/wb_delete.aln -- Deletes a one-file edition on a thread with a 24 KiB stack above a page without
+;;; access: <program> <tree> [portable]. The portable build lists directories with readdir, which wb_hooks.als makes fail first; the
+;;; delete must then fail and keep the file. Exits with the number of the step that failed.
+
+(import adm_test_ffi :as tf)
+(import adm_abi :only (abi-const abi-is))
+(import posix_cases.wb_kit :only (expect steps with-blocks hook!))
+(import posix_cases.wb_kit :as k)
+
+(extern-c delete-edition "delete_edition_contents_except_depth" ((st c-ptr) (fd i32) (keep c-ptr) (staging bool)) -> i32)
+(extern-c delete-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c delete-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c delete-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c delete-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c delete-attr-init "pthread_attr_init" ((attr c-ptr)) -> i32)
+(extern-c delete-attr-stack "pthread_attr_setstack" ((attr c-ptr) (base c-ptr) (n u64)) -> i32)
+(extern-c delete-attr-destroy "pthread_attr_destroy" ((attr c-ptr)) -> i32)
+(extern-c delete-thread "pthread_create" ((th c-ptr) (attr c-ptr) (body c-ptr) (arg c-ptr)) -> i32)
+(extern-c delete-join "pthread_join" ((th u64) (result c-ptr)) -> i32)
+
+;; Runs the delete of wb_hooks.als on the stack of n bytes at base, for the store and descriptor at args.
+(def- on-thread ((base int) (n i64) (args int)) -> i64 !ffi
+  (with-blocks ((attr (tf/host-pick (abi-const (sizeof "pthread_attr_t")))) (th 8) (result 8))
+    (expect (6 (fx= (delete-attr-init attr) 0) (fx= (delete-attr-stack attr base n) 0))
+            (7 (fx= (delete-thread th attr (k/hook-word 20) args) 0) (fx= (delete-join (k/u64-at th 0) result) 0)
+               (= (ffi-read-ptr result 0) 0))
+            (8 (fx= (delete-attr-destroy attr) 0)))))
+
+;; The steps in directory fd of the store at st, which only its faults are read from.
+(def- run ((st int) (fd i64) (tree str) (portable bool)) -> i64 !ffi
+  (let ((page (delete-sysconf (tf/host-pick (abi-const "_SC_PAGESIZE")))) (n 24576))
+    (steps
+      (expect (2 (fx>= fd 0) (k/close-fd (k/open-at fd "log-1.adml" '(creat excl rdwr)))))
+      (if (not portable) 0
+        (let ((rc (progn (hook! fail-readdir 1) (delete-edition st fd 0 t))))
+          (hook! fail-readdir 0)
+          (expect (3 (abi-is persist-failed rc)) (4 (k/exists-at fd "log-1.adml")))))
+      (let ((base (delete-mmap 0 (fx+ page n) (abi-const "PROT_NONE") (tf/host-pick (abi-const (ior "MAP_PRIVATE" "MAP_ANONYMOUS"))) -1 0)))
+        (with-blocks ((args 16))
+          (ffi-write-ptr args 0 st) (ffi-write-i64 args 8 fd)
+          (steps (expect (5 (fx= (delete-mprotect (+ base page) n (abi-const (ior "PROT_READ" "PROT_WRITE"))) 0)))
+                 (on-thread (+ base page) n args)
+                 (expect (8 (fx= (delete-munmap base (fx+ page n)) 0) (k/close-fd fd) (tf/rmdir-p tree)))))))))
+
+(def main () -> i64 (!io !ffi)
+  (let ((av (cdr (sys-argv))))
+    (if (or (null av) (not (tf/mkdir-700 (car av)))) 1
+      (let ((rc (with-blocks ((st own (k/zeros (tf/sizeof-store))))
+                  (run st (k/open-dir (car av)) (car av) (not (null (cdr av)))))))
+        (if (fx= rc 0) (print "[PASS] posix_leaf_s guarded 24 KiB pthread delete") nil)
+        rc))))

@@ -3,7 +3,7 @@
 
 (module adm_test_ffi
   (import adm_abi :only (abi-off abi-width abi-get abi-set! abi-size abi-const))
-  (export xalloc xalloc-dirty xfree xalloc-cstr xalloc-bytes mem-copy mem-set mem-eq will-read will-write will-read-field will-write-field read-cstr write-cstr-at
+  (export xalloc xalloc-dirty xalloc-filled xfree xalloc-cstr xalloc-bytes mem-copy mem-set mem-eq will-read will-write will-read-field will-write-field read-cstr write-cstr-at
           str-contains str-starts-with str-ends-with bytes-of repeat-byte word set-word! i64-of c-symbol host-pick
           host-sysname is-darwin-p is-linux-p clock-monotonic f-fullfsync errno set-errno! linux-call eio enospc enoent eintr-p
           o-rdonly o-rdonly-dir o-rdonly-nofollow o-rdwr-nofollow o-wronly o-wronly-append o-create-trunc-rdwr o-create-trunc
@@ -96,12 +96,16 @@
   (def xalloc ((n i64)) -> int !ffi (c-calloc 1 (if (fx> n 0) n 1)))
 
   ;; An exact-size block of A5h bytes for memory that the engine, or a C library call, must initialize or fill: zeros would hide
-  ;; that it does not. So xalloc is only for blocks that the suite fills itself or that must start as zeros. The first byte is A5h xor x xor x, where x is read from the new block, so Memcheck treats all copies of it as uninitialized.
-  (def xalloc-dirty ((n i64)) -> int !ffi
+  ;; that it does not. So xalloc is only for blocks that the suite fills itself or that must start as zeros.
+  (def xalloc-dirty ((n i64)) -> int !ffi (xalloc-filled n 165))
+
+  ;; An exact-size block of n bytes b for the same purpose. The first byte is b xor x xor x, where x is read from the new block, so
+  ;; Memcheck treats all copies of it as uninitialized.
+  (def xalloc-filled ((n i64) (b i64)) -> int !ffi
     (let ((p (c-malloc (if (fx> n 0) n 1))))
       (if (= p 0)
         0
-        (progn (ffi-write-u8 p 0 (fxxor 165 (fxxor (ffi-read-u8 p 0) (ffi-read-u8 p 0)))) (repeat-block p 1 n)))))
+        (progn (ffi-write-u8 p 0 (fxxor b (fxxor (ffi-read-u8 p 0) (ffi-read-u8 p 0)))) (repeat-block p 1 n)))))
 
   ;; Repeats the first have bytes of the n-byte block p up to its end, doubling the copied part each time.
   (def- repeat-block ((p int) (have i64) (n i64)) -> int !ffi
@@ -199,14 +203,14 @@
 
   ;; The name at offset off of struct utsname, or "".
   (def- uname-field ((off i64)) -> str !ffi
-    (with-temporaries ((buf (xalloc (abi-const "sizeof(struct utsname)"))))
+    (with-temporaries ((buf (xalloc (abi-const (sizeof "struct utsname")))))
       (if (fx= (c-uname buf) 0) (read-cstr (ffi-ptr-add buf off) 256) "")))
 
   ;; The operating system, "Linux" or "Darwin".
-  (def host-sysname () -> str !ffi (uname-field (abi-const "offsetof(struct utsname, sysname)")))
+  (def host-sysname () -> str !ffi (uname-field (abi-const (offsetof "struct utsname" "sysname"))))
   ;; Position of this host in the triples of adm_abi.aln. The two Linux hosts share the machine offset.
   (def- host-kind () -> i64 !ffi
-    (cond ((is-darwin-p) 2) ((equal (uname-field (or (at (abi-const "offsetof(struct utsname, machine)") 0) 0)) "aarch64") 1) (t 0)))
+    (cond ((is-darwin-p) 2) ((equal (uname-field (or (at (abi-const (offsetof "struct utsname" "machine")) 0) 0)) "aarch64") 1) (t 0)))
 
   ;; True when running on macOS/Darwin.
   (def is-darwin-p () -> bool !ffi (equal (host-sysname) "Darwin"))
@@ -417,7 +421,7 @@
 
   ;; Try non-blocking exclusive flock(fd, LOCK_EX|LOCK_NB), storing captured errno into out-errno.
   (def flock-try-ex ((fd i64) (out-errno int)) -> i64 !ffi
-    (let* ((rc (c-flock fd (abi-const "LOCK_EX | LOCK_NB"))) (e (if (fx= rc 0) 0 (errno)))) (ffi-write-i32 out-errno 0 e) rc))
+    (let* ((rc (c-flock fd (abi-const (ior "LOCK_EX" "LOCK_NB")))) (e (if (fx= rc 0) 0 (errno)))) (ffi-write-i32 out-errno 0 e) rc))
 
   ;; Wait for child pid retrying on EINTR, storing status into out-st.
   (def waitpid-eintr ((pid i64) (out-st int)) -> i64 !ffi
@@ -432,7 +436,7 @@
   (def exited-ok-p ((st i64)) -> bool (fx= (fxand st 65535) 0))
 
   ;; Offset of the name in a directory entry.
-  (def dirent-name () -> i64 !ffi (host-pick (abi-const "offsetof(struct dirent, d_name)")))
+  (def dirent-name () -> i64 !ffi (host-pick (abi-const (offsetof "struct dirent" "d_name"))))
 
   ;; Loop reading directory entries; returns (ok . entries). A NULL entry is the end only if errno stays 0.
   (def- read-dir-loop ((dp int) (ep int) (acc (list str))) -> (pair bool (list str)) !ffi

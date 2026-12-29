@@ -1,10 +1,10 @@
 ;;; Wave 12F cases for the pure POSIX leaf driver.
 ;;; Every expectation comes from an Alien model or the retired GC validators, exactly as the generated C
-;;; tables did. The driver runs these cases in process, and the adapter whitebox still takes the name class
-;;; cases as a C table from here, so one generator feeds both and they can't drift.
+;;; tables did. The driver runs these cases in process, and the adapter whitebox runs the name class cases too,
+;;; so one generator feeds both and they can't drift.
 
 (module posix_fixtures.leaf_rows
-  (export w-ndp-cases w-pin-cases w-row-cases w-cls-cases w-cls-table)
+  (export w-ndp-cases w-pin-cases w-row-cases w-cls-cases)
   (import db_mobile.store :as st)
   (import db_mobile.segment :as sg)
 
@@ -13,13 +13,6 @@
 
   ;; One step of a 31-bit LCG so every generated table is deterministic.
   (def- w-lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-  ;; Concatenate xs in order through a single strbuf (O(total bytes)).
-  (def- w-join ((xs (list str)) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb) (w-join (cdr xs) (strbuf-push-str! sb (car xs)))))
-
-  ;; C literal for a generated name (the alphabets exclude quote and backslash), or NULL for nil.
-  (def- w-cstr ((s (? str))) -> str (if (null s) "NULL" (cat "\"" s "\"")))
 
   ;; Byte length of a generated name (0 for nil).
   (def- w-len ((s (? str))) -> i64 (if (null s) 0 (len s)))
@@ -203,20 +196,4 @@
   (def w-ndp-cases () -> (list (vec any)) (reverse (w-ndp-loop 0 nil)))
   (def w-pin-cases () -> (list (vec any)) (reverse (w-pin-loop 0 nil)))
   (def w-row-cases () -> (list (vec any)) (append (w-row-fixed) (reverse (w-row-loop 0 777 nil))))
-  (def w-cls-cases () -> (list (vec any)) (append (w-cls-fixed 0 nil) (reverse (w-cls-loop 0 12345 nil))))
-
-  ;; The name class cases as a C table for the adapter whitebox, which still shares a translation unit with
-  ;; the static adapter functions and so can't link the pure driver.
-  (def w-cls-table () -> str
-    (w-join (append (list "typedef struct WCls { const char *s; int64_t n, want; } WCls;\n"
-                          "static const WCls k_cls[] = {\n")
-                    (append (w-cls-c (w-cls-cases) nil) (list "};\n")))
-            (strbuf-new 262144)))
-
-  ;; Name class cases as C initializer lines. The alphabets exclude quote and backslash, so no escaping is needed.
-  (def- w-cls-c ((xs (list (vec any))) (acc (list str))) -> (list str)
-    (if (null xs)
-      (reverse acc)
-      (let ((c (car xs)))
-        (w-cls-c (cdr xs) (cons (cat "  { " (w-cstr (at c 0)) ", " (str (at c 1)) ", " (str (at c 2)) " },\n") acc)))))
-)
+  (def w-cls-cases () -> (list (vec any)) (append (w-cls-fixed 0 nil) (reverse (w-cls-loop 0 12345 nil)))))
