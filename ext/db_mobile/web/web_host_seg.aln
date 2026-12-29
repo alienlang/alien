@@ -144,13 +144,14 @@
 
   ;; Phase 6: validate one 24B directory entry, keep its (rows, pk-off, offs-off, end-off) plus the
   ;; derived data-start, reset the per-table flags to adrs-only, and start its PK batches.
+  ;; The validated directory fields fit in two words in the verifier's scratch.
   (def- step-adrs-dir ((st int) (buf int) (blen i64) (req int)) -> i64 !ffi
     (let ((tmp (+ st 4320)))
       (if (not (fx= (wc/web-verify-adrs-dir buf blen (read-i64 st 80) (read-u32 st 44) (read-u32 st 20) tmp 24) 0))
         -7
         (progn
           (write-i64 st 80 (read-i64 tmp 0))
-          (wc/copy-b! st 52 tmp 8 0 16)
+          (write-i64 st 52 (read-i64 tmp 8)) (write-i64 st 60 (read-i64 tmp 16))
           (let ((rows (read-u32 st 52)))
             (write-u32-le! st 68 (fx+ (read-u32 st 60) (fx* (fx+ rows 1) 4)))
             (write-u32-le! st 32 rows))

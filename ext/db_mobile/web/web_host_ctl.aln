@@ -1057,8 +1057,8 @@
   ;; the checkpoint with format override 0, act 2 starts a standalone rotation. The host supplies entropy.
   (def- wal-prefix ((in int) (n i64) (out int) (cap i64)) -> i64 !ffi
     (let ((act (arg-i64 in n 0)) (seq (arg-i64 in n 1)))
-      (if (or (fx< seq 1) (fx>= seq (dbt/DB-U60-MAX)) (not (between-p act 1 2))) -1
-        (mw-pair out cap (if (fx= act 1) 0 2) (fx+ seq 1)))))
+      (if (or (fx< seq 1) (fx>= seq (dbt/DB-U60-MAX)) (fx< act 1) (fx> act 2)) -1
+        (mw-pair out cap (fxshl (fx- act 1) 1) (fx+ seq 1)))))
 
   ;; Fast scalar dispatch: protocol queries, mutual ABI negotiation, and control I/O planning.
   (def web-ctl-i ((kind i64) (a i64) (b i64)) -> i64

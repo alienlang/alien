@@ -342,14 +342,28 @@
                     (ptr-bytes-eq-p fn-ptr 0 act-ptr 0 fn-len)))
            1)))
 
-  ;; Parse ASCII decimal digits s[i..end) known to fit in u60 into a non-negative i64.
-  (def- parse-dec-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end) acc (parse-dec-loop s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (char-code-at s i) 48)))))
+  ;; Accumulate at most 18 decimal digits, so every intermediate fits in i61.
+  (def- parse-dec-prefix ((ptr int) (i i64) (end i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i end)
+      acc
+      (let ((d (fxand (fx- (read-u8 ptr i) 48) 255)))
+        (if (fx> d 9) -1 (parse-dec-prefix ptr (fx+ i 1) end (fx+ (fx* acc 10) d))))))
 
-  ;; Parse canonical log-<u60>.adml filename in ptr[0..n) to positive sequence number, or -1 on invalid name.
+  ;; Parse canonical log-<u60>.adml directly from foreign memory. The two words check "log-" and ".adm".
+  ;; Bound the decimal prefix before multiplying by ten and adding the last digit.
   (def web-parse-log-seq ((ptr int) (n i64)) -> i64 !ffi
-    (let ((s (read-bytes-max ptr n 32)))
-      (if (and (not (null s)) (engine-name-p s n 10 "log-")) (parse-dec-loop s 4 (fx- n 5) 0) -1)))
+    (let ((last (fx- n 6)))
+      (if (or (not (between-p n 10 28)) (ffi-ptr-null? ptr)
+              (not (fx= (read-u32 ptr 0) 761753452))
+              (not (fx= (read-u32 ptr (fx+ last 1)) 1835295022))
+              (not (fx= (read-u8 ptr (fx- n 1)) 108)) (fx= (read-u8 ptr 4) 48))
+        -1
+        (let ((prefix (parse-dec-prefix ptr 4 last 0))
+              (digit (fxand (fx- (read-u8 ptr last) 48) 255)))
+          (if (or (fx< prefix 0) (fx> digit 9)
+                  (fx> prefix (fx- 115292150460684697 (bit (fx> digit 5) 1))))
+            -1
+            (fx+ (fx* prefix 10) digit))))))
 
   ;; Classify segment kind (1..6) from ADMS header bytes (is-bytes != 0) or filename prefix (is-bytes == 0).
   (def web-seg-kind ((is-bytes i64) (ptr int) (n i64) (fb i64)) -> i64 !ffi
@@ -470,7 +484,8 @@
     (write-u32-le! out 0 ver) (write-u32-le! out 4 nb) (write-u32-le! out 8 ft-len)
     (write-u64 out 16 pay-len))
 
-  ;; Validate 80B ADMS v1/v2 header against exp-len/exp-kind/exp-fmt; writes (0:ver, 4:nb, 8:ftLen, 16:payLen).
+  ;; Validate the ADMS header and write (0:ver, 4:nb, 8:ftLen, 16:payLen).
+  ;; The payload cap bounds v1's total. The expected-length cap bounds v2's total.
   (def web-verify-adms-hdr ((hdr int) (hdr-len i64) (exp-len i64) (exp-kind i64) (exp-fmt i64)
                             (out int) (out-cap i64)) -> i64 !ffi
     (if (or (ffi-ptr-null? hdr) (ffi-ptr-null? out) (fx< hdr-len 80) (fx< out-cap 24)
@@ -483,11 +498,11 @@
                (and (fx= exp-kind 2) (fx< pay-len 24)))
            -1)
           ((fx= ver 1)
-           (if (or (not (fx= exp-len (fx+ 84 pay-len))) (fx> exp-len (sg/ADMS-MAX-FILE-BYTES)))
+           (if (not (fx= exp-len (fx+ 84 pay-len)))
              -1 (adms-out out 1 0 0 pay-len)))
           ((and (fx= ver 2) (fx= exp-kind 2))
            (let ((nb (adms-blocks pay-len)))
-             (if (or (not (fx= exp-len (fx+ (fx+ 100 pay-len) (fx* 4 nb)))) (fx> exp-len 67113060))
+             (if (not (fx= exp-len (fx+ (fx+ 100 pay-len) (fx* 4 nb))))
                -1 (adms-out out 2 nb (fx+ 20 (fx* 4 nb)) pay-len))))
           (t -1)))))
 
@@ -517,17 +532,18 @@
           -1
           (copy-b! out 0 hdr 8 0 12)))))
 
-  ;; Validate one 24B ADRS v2 table directory entry; writes (0:tid, 8:nrows, 12:pk_off, 16:offs_off, 20:end_off).
+  ;; Validate a 24B ADRS v2 directory entry and write (tid, nrows, pk_off, offs_off, end_off).
+  ;; The span after the PKs needs four bytes per row offset, its sentinel, and at least two bytes per row.
   (def web-verify-adrs-dir ((de int) (de-len i64) (prev-tid int) (prev-end i64) (pay-len i64) (out int) (out-cap i64)) -> i64 !ffi
     (if (or (ffi-ptr-null? de) (ffi-ptr-null? out) (fx< de-len 24) (fx< out-cap 24)
             (not (fixnump prev-tid)) (not (canon-i61-ok-p de 0)))
       -1
       (let* ((tid (canon-i61-val de 0)) (nrows (read-u32 de 8)) (pk-off (read-u32 de 12))
              (offs-off (read-u32 de 16)) (end-off (read-u32 de 20))
-             (exp-offs (fx+ pk-off (fx* nrows 8))) (data-start (fx+ exp-offs (fx* (fx+ nrows 1) 4))))
+             (exp-offs (fx+ pk-off (fx* nrows 8))) (min-end (fx+ exp-offs (fx+ 4 (fx* nrows 6)))))
         (if (or (fx<= tid prev-tid) (fx> tid 2147483647) (fx> nrows 1000000)
                 (not (fx= pk-off prev-end)) (not (fx= offs-off exp-offs))
-                (fx> end-off pay-len) (fx< end-off (fx+ data-start (fx* nrows 2))))
+                (fx> end-off pay-len) (fx< end-off min-end))
           -1
           (progn (write-i64 out 0 tid) (copy-b! out 8 de 8 0 16))))))
 
@@ -607,4 +623,4 @@
                 (not (fixnump nlogs)) (not (within-p nlogs 16))
                 (not (fx= n (fx+ 65576 (fx* nlogs 48)))))
           -1
-          (progn (write-u32-le! out 0 sel) (write-u32-le! out 4 nlogs) (copy-b! out 8 buf 8 0 24)))))))
+          (progn (write-i64 out 0 (fxor sel (fxshl nlogs 32))) (copy-b! out 8 buf 8 0 24)))))))
