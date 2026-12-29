@@ -5,7 +5,7 @@
 (import apple.macho_audit :as ma)
 (import audio_rt_host_helpers :only (ca-duplex-leaf ca-duplex-flags))
 (import bridges.leaf_suite_helpers :only (host-target cmd-must alien-s-cmd verify-obj-cmd driver-cmd c-cmd plant! kill-count count-p each map-l need! in-dir))
-(import audio_rt_pool_helpers :only (SubJob SubRes Out out-of job job-in pool-run pool-check))
+(import audio_rt_pool_helpers :only (SubJob Out out-of job pool-run pool-check))
 
 ;; Stop at the failing build or link command, with both captured streams.
 (def- checked ((args (list str))) -> str (!io !exec)

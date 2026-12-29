@@ -391,8 +391,8 @@
                            (cons (ir/make-region rn (ir/EF32) b 16 (ir/KState) "_sched") rs)
                            (cons rn ns)))))
 
-  ;; A Program that passed `program-violations`. The constructor stays private to `check-program`, so an entry point that
-  ;; takes one cannot be reached with an unvalidated program.
+  ;; A Program that passed `program-violations`. The constructor is private, so normal typed callers get one only from
+  ;; `check-program`. An `any`-typed vector could still forge one, and entry points that take it still audit the object.
   (struct CheckedProgram (prog Program))
 
   ;; Validate `p`, returning it as checked or its first violation.
