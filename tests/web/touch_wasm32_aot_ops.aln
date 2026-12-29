@@ -87,7 +87,7 @@
       (b/s-let "runVm" (b/jafn (list "prefix" "prof" "tier") (list
         (b/s-wasm-inst "_vi" (b/r "vmBytes") (b/jmap nil))
         (b/s-let "ex" (b/rp (list "_vi" "exports"))) (b/s-let "mem" (b/rp (list "ex" "memory")))
-        (b/s-call "_ir" (list "ex" "am_wasm_init") (list (b/r "prof") 4294967295 (b/r "tier")))
+        (b/s-call "_ir" (list "ex" "am_wasm_init") (list (b/r "prof") 4294967295 (b/r "tier") 0.25))
         (b/s-if (b/jne (b/r "_ir") 0) (list (b/s-throw "vm init" "")))
         (b/s-read "bc" (b/jcat (list (b/r "prefix") ".ambc")) "bin")
         (b/s-call "_bp0" (list "ex" "am_wasm_buf_ptr") (list 0))
@@ -141,7 +141,7 @@
         (b/s-wasm-inst "_ai" (b/r "appBytes") (b/jmap (list (cons "env" (b/r "env")))))
         (b/s-mut "appExp" (b/rp (list "_ai" "exports")))
         (b/s-let "turn" (b/jfn nil (list
-          (b/s-call "_i1" (list "ex" "am_wasm_init") (list (b/r "prof") 4294967295 (b/r "tier")))
+          (b/s-call "_i1" (list "ex" "am_wasm_init") (list (b/r "prof") 4294967295 (b/r "tier") 0.25))
           (b/s-call "_i2" (list "ex" "am_wasm_register_aot") nil)
           (b/s-if (b/jor (list (b/jne (b/r "_i1") 0) (b/jne (b/r "_i2") 0))) (list (b/s-throw "aot init" "")))
           (b/s-call "_i3" (list "ex" "am_wasm_register_aot") nil)
@@ -178,6 +178,7 @@
         (b/s-each "_row" (b/jraw (vec (vec 0 0 0 0 0) (vec 65537 0 0 0 0) (vec 65536 1 0 0 0) (vec 0 65537 0 0 0)
                                       (vec 0 0 0 4294967296 0) (vec 0 0 0 0 2))) (list
           (b/s-mut "metaRow" (b/r "_row"))
+          ;; Intentionally exercise the 3-arg am_wasm_init fallback (omitted random seed).
           (b/s-call0 (list "rx" "am_wasm_init") (list 2 63 0))
           (b/s-call "_rc" (list "rx" "am_wasm_register_aot") nil)
           (b/s-call "_p" (list "rx" "am_wasm_buf_ptr") (list 0)) (b/s-call "_c" (list "rx" "am_wasm_buf_cap") (list 0))
@@ -234,7 +235,7 @@
             (cons "ts" 0) (cons "arg0" (b/bi (b/r "y"))) (cons "arg1" 1600) (cons "arg2" 0) (cons "arg3" (b/r "_ve"))
             (cons "arg4" (b/rp (list "_w" "scrollGen"))) (cons "aux" (b/r "seq"))))))))
           (b/s-call "_r" "stepRaw" (list (b/r "cbHost") (b/rp (list "cbx" "memory")) (b/r "_ev")))) (b/r "_r")))
-        (b/s-call0 (list "cbx" "am_wasm_init") (list 2 63 0)) (b/s-call "cbReg" (list "cbx" "am_wasm_register_aot") nil)
+        (b/s-call0 (list "cbx" "am_wasm_init") (list 2 63 0 0.25)) (b/s-call "cbReg" (list "cbx" "am_wasm_register_aot") nil)
         (b/s-call "_ev" "vpEv" (list (b/r "cbHost")))
         (b/s-call "_s1" "stepRaw" (list (b/r "cbHost") (b/rp (list "cbx" "memory")) (b/r "_ev")))
         ;; The initial viewport suspends for row measurements with an empty cache.
