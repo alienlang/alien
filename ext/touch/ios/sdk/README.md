@@ -23,7 +23,7 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
 
      Link both objects and set Other Linker Flags to `-Wl,-e,_am_touch_sdk_main`. For an embedded AOT module,
      build `app_aot.als` instead and emit the module with the symbol prefix `am_touch_aot`.
-   - `ext/touch/ios/AMUIKitHost.{h,m}`, `am_ios_reconciler.h`, and `am_ios_leaf_s.h`
+   - `ext/touch/ios/AMUIKitHost.{h,m}` and `am_ios_reconciler.h`
    - `uikit_host.o` and `uikit_host_symbols.o`, the methods of `AMUIKitViewController` in Typed Alien-S. A debug build also links
      `uikit_host_dev.o`, which has hot reload, gesture tapes and the error label:
 
@@ -83,7 +83,7 @@ core imports into the link. Link individual release objects instead when forced 
 - `#import "AMUIKitHost.h"` in your own target knows nothing of the package's defines. Set `ALIEN_TOUCH_RELEASE=1` in that target's Release
   configuration too, as `AMUIKitHost.m` reads it. Without it, a call to a reload method stops with an error that says so. In Debug leave it undefined and define `DEBUG=1`, as Xcode does, or
   `ALIEN_TOUCH_DEBUG=1`, for the debug-only methods. `DEBUG=0` is none.
-Rebuild the XCFrameworks after changes to `am_ios_leaf_s.h`, `ext/touch/ios/host`, TouchKit, or any iOS or core leaf module.
+Rebuild the XCFrameworks after changes to `ext/touch/ios/host`, TouchKit, or any iOS or core leaf module.
 
 ## TouchKit
 

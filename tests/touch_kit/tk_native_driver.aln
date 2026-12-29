@@ -4,7 +4,9 @@
 
 (import touch_ffi_core :as fc)
 
-(extern-c c-nsv-validate "am_validate_native_service_json" ((id c-ptr) (s c-ptr) (sl u64) (out c-ptr)) -> i32)
+(extern-c c-nsv-parse "am_nsv_parse"
+  ((id c-ptr) (id-len i64) (s c-ptr) (n i64) (title c-ptr) (title-cap i64) (text c-ptr) (text-cap i64)
+   (url c-ptr) (url-cap i64) (key c-ptr) (key-cap i64) (result c-ptr)) -> i64)
 (extern-c c-https-url-valid "am_https_url_valid" ((s c-ptr) (n i64)) -> i64)
 (extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
 
@@ -110,12 +112,28 @@
       (fc/require! ok msg))
     np))
 
-;; Call the production am_validate_native_service_json wrapper with poisoned output and exact-size JSON.
-(def- nsv-check ((svc str) (json str)) -> i64 (!io !ffi)
-  (let ((id (fc/alloc-bytes-from-str svc))) (defer (fc/xfree id))
+;; Offset of each output in the poisoned block of nsv-check: title, text, URL, scratch key and four result words, with the
+;; capacities that the iOS host passes. A poisoned gap follows each.
+(def- nsv-at ((i i64)) -> i64 (nth i '(0 128 7944 10008 10048)))
+
+;; A value has its flag, its length and its bytes, and the byte after it is still poison. An absent one ("") has no flag and length 0.
+(def- nsv-value-ok? ((out int) (slot i64) (want str)) -> bool (!io !ffi)
+  (let ((at (nsv-at slot)) (res (ffi-ptr-add out (nsv-at 4))) (n (len want)))
+    (and (fx= (ffi-read-i64-fx res (fx* 8 slot)) n)
+         (fx= (fxand (fxshr (ffi-read-i64-fx res 24) slot) 1) (if (fx= n 0) 0 1))
+         (span-eq? (ffi-ptr-add out at) n want) (fx= (fc/rd-u8 out (fx+ at n)) 165))))
+
+;; Call the shipped parser with poisoned output and exact-size input. A valid request must give exactly these three values.
+(def- nsv-check ((svc str) (json str) (title str) (text str) (url str)) -> i64 (!io !ffi)
+  (let ((id (exact-str svc))) (defer (fc/xfree id))
     (let ((jb (exact-str json))) (defer (fc/xfree jb))
-      (let ((out (alloc-poison 10016))) (defer (fc/xfree out))
-        (c-nsv-validate id jb (len json) out)))))
+      (let ((out (alloc-poison 10080))) (defer (fc/xfree out))
+        (let ((rc (c-nsv-parse id (len svc) jb (len json) out 124 (ffi-ptr-add out (nsv-at 1)) 7808
+                               (ffi-ptr-add out (nsv-at 2)) 2056 (ffi-ptr-add out (nsv-at 3)) 32 (ffi-ptr-add out (nsv-at 4)))))
+          (if (fx= rc 0)
+            (fc/require! (and (nsv-value-ok? out 0 title) (nsv-value-ok? out 1 text) (nsv-value-ok? out 2 url)
+                              (fx= (fxand (ffi-read-i64-fx out (fx+ (nsv-at 4) 24)) -8) 0)) (cat svc " values")) nil)
+          rc)))))
 
 ;; Read bytecode into an exact-size allocation, not the oversized shared slurp buffer.
 (def- read-bc ((path str)) -> (pair int i64) (!io !fs-ro !ffi)
@@ -127,14 +145,14 @@
     (let* ((u (car urls)) (p (exact-str u)) (ok (c-https-url-valid p (len u))))
       (fc/c-free p) (fc/require! (fx= ok 0) "reject url char") (reject-bad-urls (cdr urls)))))
 
-;; Check native-service leaf validation and exact-size URL rejections.
+;; Check the requests that test_device_caps.aln encodes, two rejected ones and exact-size URL rejections.
 (def- check-nsv-leaf ((j-sh str) (j-cb str) (j-ou str)) -> i64 (!io !ffi)
-  (fc/require! (fx= (nsv-check "native.share" j-sh) 0) "nsv share")
-  (fc/require! (fx= (nsv-check "native.clipboard" j-cb) 0) "nsv clip")
-  (fc/require! (fx= (nsv-check "native.open_url" j-ou) 0) "nsv url")
-  (fc/require! (fx= (nsv-check "native.clipboard" "{\"action\":\"write\",\"text\":\"hi\"}") -26)
+  (fc/require! (fx= (nsv-check "native.share" j-sh "Title" "Hello\nWorld" "") 0) "nsv share")
+  (fc/require! (fx= (nsv-check "native.clipboard" j-cb "" "Copied\t\"text\"" "") 0) "nsv clip")
+  (fc/require! (fx= (nsv-check "native.open_url" j-ou "" "" "https://alienlang.org/kit") 0) "nsv url")
+  (fc/require! (fx= (nsv-check "native.clipboard" "{\"action\":\"write\",\"text\":\"hi\"}" "" "" "") -26)
                "reject clipboard action")
-  (fc/require! (fx= (nsv-check "native.share" "{\"text\":\"hi\",\"url\":\"\"}") -26) "reject empty share url")
+  (fc/require! (fx= (nsv-check "native.share" "{\"text\":\"hi\",\"url\":\"\"}" "" "" "") -26) "reject empty share url")
   (reject-bad-urls (list "https://a.co/|" "https://a.co/[" "https://a.co/]" "https://a.co/^"
                          "https://a.co/{" "https://a.co/}" "https://a.co/`"))
   (let ((hi (exact-str "https://a.co/x"))) (defer (fc/xfree hi))

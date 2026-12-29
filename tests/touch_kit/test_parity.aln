@@ -34,7 +34,7 @@
                    "p=$(command -v clang) && [ -f \"$p\" ] && [ -x \"$p\" ] && printf '%s' \"$p\"") "")))
       (if (fx= (at r 0) 0) (at r 1) (sh/sys-which "clang")))))
 
-;; Nonempty CLANG fails closed; CC must be a Clang C driver because the parser uses -Xclang and LLVM IR.
+;; Nonempty CLANG fails closed; CC must be a Clang C driver because the C ABI check uses -Xclang and LLVM IR.
 (def- find-compiler () -> (? str) (!fs-ro !exec)
   (cond
     ((not (equal (s/trim (sh/getenv-or "CLANG" "")) "")) (nh/find-clang))

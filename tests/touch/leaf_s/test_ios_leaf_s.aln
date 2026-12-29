@@ -58,24 +58,28 @@
               (progn (print-err (cat "[FAIL] XCFramework co-include: core first:\n" (at core-first 2)
                                      "iOS first:\n" (at ios-first 2))) -1))))))))
 
-;; The staged header must carry all four verified declaration sets and the original source-build C boundary.
+;; The lines of a header without its include guards, which carry the probe's name, and without empty lines.
+(def- body-lines ((xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((or (equal (car xs) "") (s/contains (car xs) " ALIEN_S_")) (body-lines (cdr xs)))
+        (t (cons (car xs) (body-lines (cdr xs))))))
+(def- header-lines ((path str)) -> (list str) !fs-ro (body-lines (s/split-lines (read-file path))))
+
+;; The staged header must be the four audited compiler headers, in order and with nothing added by hand.
 (def- staged-header-check ((root str) (wd str)) -> i64 (!io !fs-ro !exec)
   (let* ((hdr (sh/path-join wd "am_ios_leaf_s.h"))
          (r (stage-header root "--ios-headers-only" hdr)))
     (if (not (= (at r 0) 0))
       (progn (print-err (cat "[FAIL] iOS XCFramework header build: " (at r 2))) -1)
-      (let* ((protos (lambda ((stem str)) -> (list str)
-                       (proto-lines (s/split-lines (read-file (sh/path-join wd (cat stem "_x86-64-linux.h")))) nil)))
-             (want (append (protos "am_ios_leaf_s") (protos "am_uikit_leaf_s")
-                           (protos "am_native_service_o2") (protos "am_uikit_node_index")))
-             (compat (read-file (sh/path-join root "ext/touch/ios/am_ios_leaf_s.h")))
-             (staged (read-file hdr)))
-        (if (and (s/ends-with staged compat) (= (len want) 99)
-                 (equal want (proto-lines (s/split-lines (sub staged 0 (- (len staged) (len compat)))) nil)))
+      (let ((want (append (header-lines (sh/path-join wd "am_ios_leaf_s_x86-64-linux.h"))
+                          (header-lines (sh/path-join wd "am_uikit_leaf_s_x86-64-linux.h"))
+                          (header-lines (sh/path-join wd "am_native_service_o2_x86-64-linux.h"))
+                          (header-lines (sh/path-join wd "am_uikit_node_index_x86-64-linux.h")))))
+        (if (and (= (len (proto-lines want nil)) 99) (equal want (header-lines hdr)))
           (let ((syntax (staged-header-syntax hdr)) (joint (staged-headers-together root wd hdr)))
-            (print "[OK] iOS XCFramework header preserves all 99 leaf declarations")
+            (print "[OK] iOS XCFramework header is exactly the 99 audited leaf declarations")
             (if (or (< syntax 0) (< joint 0)) -1 (+ syntax joint)))
-          (progn (print-err "[FAIL] iOS XCFramework header differs from audited declarations or source-build C boundary") -1))))))
+          (progn (print-err "[FAIL] iOS XCFramework header differs from the audited compiler headers") -1))))))
 
 ;; Compile the real UIKit host against the Apple SDK when available.
 (def- uikit-objc-check ((root str)) -> i64 (!io !exec)

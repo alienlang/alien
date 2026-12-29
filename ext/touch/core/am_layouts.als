@@ -1,7 +1,8 @@
 ;;; C ABI records of the engine, for the Typed Alien-S files that reach them by offset. compile_layout.aln puts this file
 ;;; before one of those. Keep field names and order as in am_runtime.h, am_runtime.c and the headers they include.
-;;; test_layout_offsets.aln checks the full field inventory, field offsets and field sizes on each supported ABI. C bool is
-;;; u8, the busy atomic has u32 layout (not atomic access), and the forward AmApp pointer in AmExecCtx is opaque to Alien-S.
+;;; test_layout_offsets.aln checks the full field inventory, field offsets and field sizes on each supported ABI, against C
+;;; or, for a record that C does not declare, against fixed numbers. C bool is u8, the busy atomic has u32 layout (not atomic
+;;; access), and the forward AmApp pointer in AmExecCtx is opaque to Alien-S.
 ;;; A C field named _pad or _pad1 is abi_pad or abi_pad1 here, because an emitted header may not contain its macro name.
 
 (struct-layout AmObjHdr (kind_tag u8) (arena_id u8) (flags u16) (payload_len u32))
@@ -31,6 +32,7 @@
 
 (struct-layout AmScrollAckReceipt (list_id u32) (origin_scroll_gen u32) (sample_seq u32))
 
+;; An entry of the open-addressed indexes in am_ios_leaf_s.aln: key 0 is empty, value 0 is missing. No C header declares it.
 (struct-layout AmIosIndexEntry (key u32) (value u32))
 
 (struct-layout AmPatchEnvelope (pending_token u64) (code_epoch u32) (measure_env_gen u32) (patch_bytes (ptr u8))
@@ -135,7 +137,7 @@
 (struct-layout AmVarListWindow (first_idx u32) (end_idx u32) (window_origin_y_q4 i64) (content_h_q4 i64)
   (max_scroll_q4 i64) (clamped_scroll_q4 i64))
 
-;; Public native-service output from am_ios_leaf_s.h; the iOS test ABI uses the shipped parser.
+;; Output of a checked native-service request in the iOS test ABI, which calls the shipped parser. No C header declares it.
 (struct-layout AmNativeServiceArgs (has_title u8) (has_text u8) (has_url u8)
   (title (array u8 124)) (title_len usize) (text (array u8 7808)) (text_len usize)
   (url (array u8 2056)) (url_len usize))

@@ -4,7 +4,7 @@
   (import abi_objs :as abi)
   (import sh :as sh)
   (import str :as s)
-  (import tk_parser_obj :as parser)
+  (import tk_c_abi :as c-abi)
   (export find-clang compile-and-run-driver)
 
   ;; Honor an explicit compiler path, including an empty override, without falling back.
@@ -73,7 +73,7 @@
     (let* ((leaves (build-touch-leaves dir))
            (bridge (abi/objects nil (host-target) dir))
            (obj (cat dir "/tk_native_driver.o"))
-           (parser (parser/build clang dir (cat dir "/am_native_service.h")))
+           (_abi (c-abi/check clang (cat dir "/am_native_service.h")))
            (bin (cat dir "/tk_native_driver"))
            (ar (sh/exec-cmd (list "build/alien" "--target" (host-target) "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
                                   "--strict-types" "--caps" "ffi,io,fs-ro" "-O2"
@@ -81,7 +81,7 @@
       (if (not (fx= (at ar 0) 0))
         (vec 1 "" (cat "alien compile tk_native_driver.aln failed:\n" (at ar 2)))
         (let ((cc (sh/exec-cmd (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"
-                                             parser obj)
+                                             obj)
                                        (append bridge (append (core-srcs) (append leaves (list "-o" bin))))) "")))
           (if (not (fx= (at cc 0) 0))
             (vec 1 "" (cat "clang link failed:\n" (at cc 2)))

@@ -5,9 +5,7 @@
 
   ;; Rows (struct condition size (member offset type) ...).
   (def pin-structs () -> (list any)
-    '(("AmIosIndexEntry" nil 8
-       ("key" 0 u32) ("value" 4 u32))
-      ("AmScrollAckReceipt" nil 12
+    '(("AmScrollAckReceipt" nil 12
        ("list_id" 0 u32) ("origin_scroll_gen" 4 u32) ("sample_seq" 8 u32))
       ("AmPrimSection" nil 24
        ("top" 8 i64) ("height" 16 i64))
