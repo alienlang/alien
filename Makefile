@@ -2781,9 +2781,11 @@ PURE_ALN_GPU_RUN_SH = _pg_flags="$(PURE_ALN_GPU_FLAGS)"; if [ -n "$(PURE_ALN_GPU
 test-ml-w6: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --strict-types --lib-dir lib --lib-dir bench/ml/w6 --lib-dir tests/ml/w6 tests/ml/w6/w6_vl_cases_test.aln
 
+# An ML_TEST_TAIL that the caller sets goes to the runner too, which fails unless 1 stands with its last cpu part and 0 with the
+# others. Without one, a part still runs by hand, with the trailing checks after it.
 test-ml-cpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify $(if $(filter 1,$(words $(ML_TEST_TAIL))),$(if $(filter 1,$(ML_TEST_TAIL)),test-ml-w6)) $(if $(filter 1,$(ML_CAN_BUILD_ML_RT_LIB)),ml-runtime)
 	@set -eu; case "$(if $(filter 1,$(words $(ML_TEST_TAIL))),$(if $(filter 0,$(ML_TEST_TAIL)),0,$(if $(filter 1,$(ML_TEST_TAIL)),1,invalid)),invalid)" in 0|1) ;; *) echo "ERROR: ML_TEST_TAIL must be 0 or 1" >&2; exit 2 ;; esac
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) $(ML_TEST_SUITE)
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln $(if $(filter file,$(origin ML_TEST_TAIL)),,--tail $(ML_TEST_TAIL) )--fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) $(ML_TEST_SUITE)
 	@set -eu; case "$(if $(filter 1,$(words $(ML_TEST_TAIL))),$(if $(filter 0,$(ML_TEST_TAIL)),0,$(if $(filter 1,$(ML_TEST_TAIL)),1,invalid)),invalid)" in \
 		0) echo "[INFO] test-ml-cpu: skipping trailing checks (ML_TEST_TAIL=0)" ;; \
 		1) \

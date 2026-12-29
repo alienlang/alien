@@ -1,0 +1,94 @@
+;;; tools/ci/ci_ml_parts.aln -- The parts of `make test-ml-cpu`, as tests/ml/run_ml_tests.aln defines them.
+;;; ci_coverage.aln requires each of them once in the workflow, so a number that is not the one of the runner would leave tests
+;;; unrun. It is read from the forms of the runner, before macros are expanded, so a comment or a string cannot give one.
+;;;
+;;; The name section-parts may stand in those forms only as `(def- section-parts () -> TYPE '(("cpu" . N) ...))`, once and at top
+;;; level, and in calls `(assoc KEY (section-parts))`. At any other place it could define or hide the name, so there is no list of
+;;; the ways to do that. A call `(section-parts)` elsewhere is refused too, because a parameter list looks the same.
+;;;
+;;; This finds mistakes before a push. What the forms do not show, like an `assoc` of the runner's own or a macro around such a call,
+;;; fails when the job runs: `make test-ml-cpu` hands ML_TEST_TAIL to the runner, which compares it with the parts that it has.
+
+(module ci_ml_parts
+  (export cpu-parts run-self-test)
+
+  ;; True when `x` is the one form in which the runner may define section-parts.
+  (def- definition-p (x) -> bool
+    (and (pairp x) (fx= (len-of x 0) 6) (equal (car x) 'def-) (equal (nth 1 x) 'section-parts) (null (nth 2 x)) (equal (nth 3 x) '->)))
+
+  ;; Number of elements of the proper list `x`, added to `n`, or -1 for anything else.
+  (def- len-of (x (n i64)) -> i64 (cond ((null x) n) ((pairp x) (len-of (cdr x) (fx+ n 1))) (t -1)))
+
+  ;; Places in `x` where the name section-parts stands, other than in `(assoc KEY (section-parts))`.
+  (def- odd-uses (x) -> i64
+    (cond ((equal x 'section-parts) 1)
+          ((and (fx= (len-of x 0) 3) (equal (car x) 'assoc) (equal (nth 2 x) '(section-parts))) (odd-uses (nth 1 x)))
+          ((pairp x) (odd-in-list x 0))
+          ((vecp x) (odd-in-vec x 0 0))
+          (t 0)))
+  (def- odd-in-list (xs (n i64)) -> i64 (if (pairp xs) (odd-in-list (cdr xs) (fx+ n (odd-uses (car xs)))) (fx+ n (odd-uses xs))))
+  (def- odd-in-vec (v (i i64) (n i64)) -> i64 (if (fx>= i (len v)) n (odd-in-vec v (fx+ i 1) (fx+ n (odd-uses (at v i))))))
+
+  ;; Add the definitions among the top-level forms `fs` to `acc`. Nil when section-parts stands at a place where it may not.
+  (def- definitions (fs acc)
+    (cond ((null fs) acc)
+          ((definition-p (car fs)) (if (fx= (fx+ (odd-uses (nth 4 (car fs))) (odd-uses (nth 5 (car fs)))) 0) (definitions (cdr fs) (cons (car fs) acc)) nil))
+          ((fx= (odd-uses (car fs)) 0) (definitions (cdr fs) acc))
+          (t nil)))
+
+  ;; Add the value of each entry "cpu" of the list `xs` of pairs to `acc`.
+  (def- cpu-values (xs acc)
+    (cond ((not (pairp xs)) acc)
+          ((and (pairp (car xs)) (equal (car (car xs)) "cpu")) (cpu-values (cdr xs) (cons (cdr (car xs)) acc)))
+          (t (cpu-values (cdr xs) acc))))
+
+  ;; The number of cpu parts in the value `q` of the definition, `'(("cpu" . N) ...)`, or 0 for another value.
+  (def- count-of (q) -> i64
+    (let* ((vs (if (and (fx= (len-of q 0) 2) (equal (car q) 'quote)) (cpu-values (nth 1 q) nil) nil)) (n (if (fx= (len-of vs 0) 1) (car vs) nil)))
+      (if (and (fixnump n) (fx>= n 2) (fx<= n 26)) n 0)))
+
+  ;; "cpu_a" up to the name of part `n`, before `acc`.
+  (def- names ((n i64) (acc (list str))) -> (list str)
+    (if (fx= n 0) acc (names (fx- n 1) (cons (cat "cpu_" (sub "abcdefghijklmnopqrstuvwxyz" (fx- n 1) n)) acc))))
+
+  ;; The parts of the runner with the text `runner`, in order. Nil when that text does not give one number for sure.
+  (def cpu-parts ((runner str)) -> (list str) !try
+    (let* ((r (xa-try (lambda () (parse-lisp runner)))) (ds (if (equal (at r 0) 'ok) (definitions (at r 1) nil) nil)))
+      (if (fx= (len-of ds 0) 1) (names (count-of (nth 5 (car ds))) nil) nil)))
+
+  ;; Texts of a runner that give no number: `six` is a sound definition with six parts.
+  (def- st-bad ((six str)) -> (list str)
+    (let ((five "(def- section-parts () -> (list (pair str i64)) '((\"cpu\" . 5)))\n") (typ "-> (list (pair str i64)) "))
+      (append
+        ;; More than one definition, or one that is made or hidden in another way.
+        (list (cat five six) (cat six five) (cat six six) (cat "(progn " five ")\n" six) (cat six "(def section-parts () 5)\n") (cat six "(defun-local section-parts () 7)\n")
+          (cat six "(def- (section-parts A) (x A) -> i64 7)\n") (cat six "(mk-sp section-parts 7)\n") (cat six "(mk-sp (section-parts) 7)\n") (cat "(defmacro mk () (quote " six "))\n(mk)\n")
+          (cat "(def- old () '" six ")\n(mk)\n") (cat "(progn " six ")\n") (cat "(module m " six ")\n") (cat six "(def- f () (let ((section-parts (lambda () nil))) (assoc \"cpu\" (section-parts))))\n")
+          (cat six "(def- f () (let ((section-parts 7)) section-parts))\n") (cat six "(def- f (g) (g (lambda (section-parts) (assoc \"cpu\" (section-parts)))))\n") (cat six "(def- f (section-parts) (assoc \"cpu\" (section-parts)))\n")
+          (cat six "(import other :only (section-parts))\n") (cat six "(def- f () #(1 section-parts))\n") (cat six "(def- f () '(a . section-parts))\n") (cat six "(def- f () (assoc section-parts (section-parts)))\n")
+          (cat six "(def- f () (SECTION-PARTS))\n") (cat six "(set! |section-parts| 7)\n") (cat six "(declare f (section-parts))\n")
+          (cat six "(def- f () (assoc \"cpu\" (section-parts) 7))\n") (cat six "(def- f () (assoc (section-parts)))\n") (cat six "(def- f () (assoc \"cpu\" (section-parts 1)))\n"))
+        ;; One definition of another form or with another value.
+        (list (cat "(def- section-parts (x) " typ "'((\"cpu\" . 6)))") (cat "(def- section-parts ((x i64)) " typ "'((\"cpu\" . 6)))") (cat "(def- section-parts () " typ "(parts-of 6)) ;; '((\"cpu\" . 6)\n")
+          (cat ";; '((\"cpu\" . 5)\n(def- section-parts () " typ "'((\"cpu\" . n)))") (cat "(def- section-parts () " typ "'((\"cpu\" . 5) (\"cpu\" . 6)))") (cat "(def- section-parts () " typ "'((\"m0\" . 26)))")
+          (cat "(def- section-parts () " typ "'((\"cpu\" . 1)))") (cat "(def- section-parts () " typ "'((\"cpu\" . 27)))") (cat "(def- section-parts () " typ "(list ((\"cpu\" . 6))))") (cat "(defmacro section-parts () " typ "'((\"cpu\" . 6)))")
+          (cat "(def- section-parts () " typ "'((\"cpu\" . 6)) 7)") "(def- section-parts () '((\"cpu\" . 6)))" (cat "(def- section-parts () -> section-parts '((\"cpu\" . 6)))") (cat "(def- section-parts () " typ "(quote ((\"cpu\" . 6)) 7))") (cat "(def- section-parts () => i64 '((\"cpu\" . 6)))")
+          (cat six "(") (cat ";; " six) (cat "(def- section-parts () " typ "'((\"cpu\" . 6) (\"x\" . section-parts)))") ""))))
+
+  ;; Texts of a runner that give six parts.
+  (def- st-good ((six str)) -> (list str)
+    (list six (cat "#!/usr/bin/env alien-run\n(import str :as s)\n" six) (cat ";; old example: '((\"cpu\" . 5)\n" six) (cat six ";; (def- section-parts () -> i64 '((\"cpu\" . 5)))\n")
+      (cat "(def- help () -> str \"section-parts '((\\\"cpu\\\" . 5)\")\n" six) (cat six "(def- hit ((b str)) (if (assoc b (section-parts)) #(1 (assoc (car b) (section-parts))) nil))\n")))
+
+  ;; Number of `texts` for which cpu-parts does not give `want`.
+  (def- st-loop ((texts (list str)) (want (list str)) (fails i64)) -> i64 (!io !try)
+    (if (null texts) fails
+      (let ((got (cpu-parts (car texts))))
+        (st-loop (cdr texts) want (if (equal got want) fails (progn (print (cat "[FAIL] ml parts: " (str (len got)) " parts, want " (str (len want)) ": " (car texts))) (fx+ fails 1)))))))
+
+  ;; Run the self-test and return the number of failures. check_pre_push.aln --self-test wants its last line with this number of cases.
+  (def run-self-test () -> i64 (!io !try)
+    (let* ((six "(def- section-parts () -> (list (pair str i64))\n  '((\"cpu\" . 6) (\"m0\" . 26)))\n") (n (fx+ (len (st-good six)) (len (st-bad six))))
+           (fails (st-loop (st-bad six) nil (st-loop (st-good six) (list "cpu_a" "cpu_b" "cpu_c" "cpu_d" "cpu_e" "cpu_f") 0))))
+      (print (cat (if (fx= fails 0) "[PASS]" "[FAIL]") " ML CPU parts self-test: " (str (fx- n fails)) "/" (str n) " cases passed"))
+      fails)))

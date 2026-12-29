@@ -3402,7 +3402,7 @@
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  (cat "usage: tests/ml/run_ml_tests.aln [--fast|--full] [--jobs N] [--section NAME "
+  (cat "usage: tests/ml/run_ml_tests.aln [--tail 0|1] [--fast|--full] [--jobs N] [--section NAME "
        "| NAME], where NAME is [all|cpu|cpu_fuzz|rt_aln|serve|train|pure_gpu|m68|m70|m71|m0|m1a|m1b|m2a"
        "|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli"
        "|verify [--cert <path>]|cuda|p1b_frontier|vlm_sm90a|multigpu]"))
@@ -3599,7 +3599,8 @@
 (def- print-help () -> i64 !io
   (print-lines
     (cons (usage-str)
-      '("  --fast / --full  Select 2-mode (-O2, GC64K) or full 3-mode (-O1, -O2, GC64K) matrix"
+      '("  --tail 0|1       First of all: fail unless 1 stands with the last part of cpu and 0 with the others"
+        "  --fast / --full  Select 2-mode (-O2, GC64K) or full 3-mode (-O1, -O2, GC64K) matrix"
         "  --jobs N         Most suites side by side in cpu (1..32, capped at 16 at runtime; default 8), pure_gpu (default one per"
         "                   four CPUs) and rt_aln (default min(4,nproc)); from 2 on and with 8 N CPUs, all of cpu runs up to 2 N"
         "                   suites of pure_gpu beside N - 1 others"
@@ -3657,6 +3658,18 @@
                       ((fx> s-cnt 0) (print (cat "All executed ML tests PASSED-WITH-SKIPS (" (str s-cnt) " skipped)")) 0)
                       (t (print "All executed ML tests PASSED!") 0))))))))))))
 
+;; Why the section must not run with ML_TEST_TAIL=tail, or "" when it may. `make test-ml-cpu` runs its trailing checks after the part
+;; that gets 1, which must be the last one that this runner has. A workflow with fewer parts than this runner fails here, however
+;; the runner came to its number: split-section also says which suites the part runs. tail is "" when nobody set it.
+(def- tail-problem ((section str) (tail str)) -> str
+  (let* ((sp (split-section section)) (n (at sp 2)) (want (if (fx= (fx+ (at sp 1) 1) n) "1" "0")))
+    (cond
+      ((equal tail "") "")
+      ((not (or (equal tail "0") (equal tail "1"))) "--tail comes first and wants 0 or 1")
+      ((or (not (equal (at sp 0) "cpu")) (fx= n 1) (equal tail want)) "")
+      (t (cat section " is part " (str (fx+ (at sp 1) 1)) " of the " (str n) " parts of cpu in this runner, so it needs ML_TEST_TAIL=" want ", not " tail
+              ". The trailing checks run once, after the last part, cpu_" (part-suffix (fx- n 1)) ". The workflow must start all " (str n) " parts")))))
+
 ;; Run section in a worker of its own, with a folder of its own in the home of from, and show what it printed at its end.
 (def- run-in-worker ((section str) (cert-path str) (jobs i64) (fast bool) (from session/Place)) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((dir (sh/path-join (at from 2) section))
@@ -3682,10 +3695,12 @@
           (progn (print-err (cat "Error: ML test runner aborted: " (str (at r 1)))) 1))))))
 
 ;; Entry point parsing CLI arguments, running selected ML suites (or parallel cpu suite), and returning 0 iff zero failures. A
-;; worker gets "--worker" and its folder first. The first step is to note the alien-run above.
+;; worker gets "--worker" and its folder first, any other run may get "--tail" and ML_TEST_TAIL there. The first step is to note the alien-run above.
 (def xa-cli-main () (!io !fs !fs-ro !exec !actors !try)
   (let* ((by (session/origin "run_ml_tests.aln"))
-         (args (cdr (sys-argv)))
+         (args0 (cdr (sys-argv))) (tailed (and (pairp args0) (equal (car args0) "--tail")))
+         (tail (cond ((not tailed) "") ((null (cdr args0)) "?") (t (cadr args0))))
+         (args (cond ((not tailed) args0) ((null (cdr args0)) nil) (t (cddr args0))))
          (worker (and (pairp args) (pairp (cdr args)) (equal (car args) "--worker")))
          (parsed (parse-cli-args (if worker (cddr args) args)))
          (kind (at parsed 0)) (section (at parsed 1)) (cert-path (at parsed 2))
@@ -3695,6 +3710,7 @@
     (cond
       ((eq kind 'help) (print-help))
       ((eq kind 'err) (print-err (usage-str)) 2)
+      ((not (equal (tail-problem section tail) "")) (print-err (cat "Error: " (tail-problem section tail))) 2)
       ((not (equal (session/env-problem) "")) (print-err (cat "Error: " (session/env-problem))) 2)
       (worker (run-cli-section section cert-path jobs (cadr args)))
       (t (run-outermost by section cert-path jobs want-fast)))))
