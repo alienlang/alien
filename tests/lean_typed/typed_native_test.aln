@@ -619,5 +619,5 @@
     (cond
       ((not ok) (progn (sh/rm-rf tdir) 1))
       ((null lean-bin)
-       (progn (sh/rm-rf tdir) (print "[SKIP] typed_native_test: lean not found (AST & CLI checks passed; Lean kernel checks skipped)") 0))
+       (progn (sh/rm-rf tdir) (print "[PASS] typed_native_test AST and CLI checks") (print "[SKIP] typed_native_test Lean kernel checks: lean not found") 0))
       (t (live-checks repo tdir lean-bin pos-lean mix-lean dec-lean pvec-lean)))))

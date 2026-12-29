@@ -13,6 +13,7 @@
 ;;;      HTTP://LOCALHOST, and pinned TLS 1.3 ALPN h2 + no-retry wrong-pin fail-closed (0 server calls).
 ;;;   3. Optional live otelcol smoke test (spawns real otelcol + exports batch when installed; [SKIP] when absent).
 
+(import sh :as sh)
 (import otel_test_kit :only (run-cmd check-st record-skip trim-ws which-path-ws compile-bin compile-run-zero))
 
 ;; Independent golden OTLP v1.3.2 ExportTraceServiceRequest (131 B) verified against opentelemetry-proto v1.3.2.
@@ -793,8 +794,7 @@
 
 ;; Main entrypoint executing all Wave 4 OTLP/gRPC tests in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((dir (cat "/tmp/alien-otel-w4-grpc-" (str (sys-time-ns))))
-         (_mk (sys-mkdir dir))
+  (let* ((dir (or (sh/mktemp-dir "alien-otel-w4-grpc") (error "cannot create a temp dir")))
          (s0 (cons 0 0))
          (s1 (test-unit-validation dir s0))
          (s2 (test-grpc-loopback dir s1))

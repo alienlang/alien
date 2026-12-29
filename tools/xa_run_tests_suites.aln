@@ -1,0 +1,359 @@
+;;; Suite jobs of alien-runner that each own a private temp root, and what counts as a failure or as a skipped suite.
+;;;
+;;; Every row is #(label script-path arguments), like the rows of tools/xa_run_tests_lib.aln. A suite may join when it
+;;; writes only below $TMPDIR. These stay out:
+;;;   tests/tv/ shares build/.tv_olean_cache and needs Lean; make test-tv runs it.
+;;;   dw_gpu_a builds the runtime daemon under ext/ml/build, which other suites share; make test-dw runs it.
+;;;   run_alien_s_s1_fuzz expects older compiler behavior and fails.
+;;;   Pillars such as tests/web/ and tests/ml/ are long matrices with their own test-* target and CI job.
+
+(module xa_run_tests_suites
+  (import sh :as sh)
+  (import str :as s)
+  (import testkit :as tk)
+  (export SuiteRow suite-rows section-rows program-rows quiet-rows without-lean-gate run-owned mount-problem clear-folder
+          reported-failures ran-nothing job-line strip-slashes)
+
+  ;; Label, repository-relative script and its arguments.
+  (type SuiteRow (tuple str str (list str)))
+
+  ;; Suites that run as scripts, in submission order. A missing C compiler or Lean skips only the suite that needs it.
+  (def suite-rows () -> (list SuiteRow)
+    (list
+      (vec "stage0-programs" "tests/stage0/run_stage0_tests.aln" nil)
+      (vec "bench-timer" "tests/core/bench_timer_test.aln" nil)
+      (vec "wire-codec-corpus" "tests/core/wire_diff_test.aln" nil)
+      (vec "surface-syntax" "tests/surface/run_surface_tests.aln" nil)
+      (vec "alien-s-os-selftest" "tests/alien_s/run_alien_s_os_selftest.aln" nil)
+      (vec "alien-s-s2-p1c-fuzz" "tests/alien_s/run_alien_s_s2_p1c_fuzz.aln" nil)
+      (vec "air-gc-fuzz" "tests/air/opus1_r5_air_gc_fuzz.aln" nil)
+      (vec "crypto-wireless-vectors" "tests/run_crypto_wl_test.aln" nil)
+      (vec "numeric-bytes-parity" "tests/run_numeric_bytes_parity.aln" nil)
+      (vec "runner-suites" "tests/tooling/runner/runner_suites_test.aln" nil)
+      (vec "tool-inputs" "tests/tooling/tool_inputs_test.aln" nil)
+      (vec "core-diff-pins" "tests/tooling/core_diff_test.aln" nil)
+      (vec "verify-lean-gate" "tests/tooling/verify_lean_gate_test.aln" nil)
+      (vec "verification-workload" "tests/tooling/verification_workload_test.aln" nil)
+      (vec "tutorial-examples" "tests/tooling/tutorial_examples_test.aln" nil)
+      (vec "otel-wave2-runtime" "tests/otel/otel_wave2_runtime_test.aln" nil)
+      (vec "otel-ring" "tests/otel/otel_ring_test.aln" nil)
+      (vec "otel-clock-pal" "tests/otel/clock_pal_test.aln" nil)
+      (vec "otel-lib-lifecycle" "tests/otel/lib_lifecycle_test.aln" nil)))
+
+  ;; Library sections that no other job selects. Short checked codecs share a job.
+  (def section-rows () -> (list SuiteRow)
+    (list
+      (vec "lib-dw-suite-test" "tests/run_pkg_test.aln" (list "dw_suite"))
+      (vec "lib-dw-hot-a-test" "tests/run_pkg_test.aln" (list "dw_hot_a"))
+      (vec "lib-dw-hot-b-test" "tests/run_pkg_test.aln" (list "dw_hot_b"))
+      (vec "lib-dw-core-a-test" "tests/run_pkg_test.aln" (list "dw_core_a"))
+      (vec "lib-dw-core-b-test" "tests/run_pkg_test.aln" (list "dw_core_b"))
+      (vec "lib-dw-regress-test" "tests/run_pkg_test.aln" (list "dw_regress"))
+      (vec "lib-dw-lake-a-test" "tests/run_pkg_test.aln" (list "dw_lake_a"))
+      (vec "lib-dw-lake-b-test" "tests/run_pkg_test.aln" (list "dw_lake_b"))
+      (vec "lib-dw-gpu-b-test" "tests/run_pkg_test.aln" (list "dw_gpu_b"))
+      (vec "lib-dw-codec-test" "tests/run_pkg_test.aln" (list "dw_codec"))
+      (vec "lib-base64-test" "tests/run_pkg_test.aln" (list "base64"))
+      (vec "lib-stack-depth-test" "tests/run_pkg_test.aln" (list "stack_depth"))
+      (vec "lib-ml-math-test" "tests/run_pkg_test.aln" (list "ml"))
+      (vec "lib-os-svc-test" "tests/run_pkg_test.aln" (list "os_svc"))
+      (vec "lib-os-ui-test" "tests/run_pkg_test.aln" (list "os_ui"))
+      (vec "lib-brotli-checked-test" "tests/run_pkg_test.aln" (list "brotli_checked"))
+      (vec "lib-columnar-checked-test" "tests/run_pkg_test.aln" (list "parquet_checked" "arrow_ipc_checked"))
+      (vec "lib-wire-checked-test" "tests/run_pkg_test.aln"
+        (list "quic" "tls13" "jwt" "ssh_checked" "cose_checked" "pgwire_checked" "mqtt_checked" "resp_checked" "mysql_checked"
+              "rtp_rtcp_checked" "net_pkt_checked" "pcap_checked" "multipart_checked"))
+      (vec "lib-container-checked-test" "tests/run_pkg_test.aln"
+        (list "elf_checked" "pe_checked" "macho_checked" "tar_checked" "zip_checked" "ogg_checked" "mp4_checked" "ebml_checked"
+              "tiff_checked" "bmp_checked" "pdf_checked"))))
+
+  ;; Pure programs: optimization level, and the line that main must print, because its exit status is 0 either way.
+  (def program-rows () -> (list SuiteRow)
+    (list
+      (vec "otel-core (-O1)" "tests/otel/otel_core_test.aln" (list "-O1" "0"))
+      (vec "otel-core (-O2)" "tests/otel/otel_core_test.aln" (list "-O2" "0"))
+      (vec "otel-domain (-O1)" "tests/otel/otel_domain_test.aln" (list "-O1" "0"))
+      (vec "otel-domain (-O2)" "tests/otel/otel_domain_test.aln" (list "-O2" "0"))
+      (vec "otel-raw-guard (-O1)" "tests/otel/raw_guard_boundary_test.aln" (list "-O1" "PASS raw_guard_boundary_test 1078 checks"))
+      (vec "otel-raw-guard (-O2)" "tests/otel/raw_guard_boundary_test.aln" (list "-O2" "PASS raw_guard_boundary_test 1078 checks"))))
+
+  ;; Suites with real-time deadlines or thread-count checks. They run one at a time after the waves.
+  (def quiet-rows () -> (list SuiteRow)
+    (list
+      (vec "u64-oracle-check" "tests/u64/oracle_check_test.aln" nil)
+      (vec "otel-wave1-compiler" "tests/otel/otel_wave1_compiler_test.aln" nil)
+      (vec "multicore-parity" "tests/multicore/run_multicore_tests.aln" nil)))
+
+  ;; Rows for make check, whose verify-fsm target runs the same test file with --require-lean.
+  (def without-lean-gate ((rows (list SuiteRow))) -> (list SuiteRow)
+    (cond
+      ((null rows) nil)
+      ((equal (at (car rows) 0) "verify-lean-gate") (without-lean-gate (cdr rows)))
+      (t (cons (car rows) (without-lean-gate (cdr rows))))))
+
+  ;; Path p without the slashes at its end, so that a checkout named with one gives the same job lines.
+  (def strip-slashes ((p str)) -> str
+    (if (and (fx> (len p) 1) (s/ends-with p "/")) (strip-slashes (sub p 0 (fx- (len p) 1))) p))
+
+  ;; argv with the running executable named build/alien-runner and root, the checkout with its slash, left out.
+  (def- stable-argv ((argv (list str)) (self str) (root str)) -> (list str)
+    (if (null argv) nil
+      (let ((x (car argv)))
+        (cons (cond
+                ((equal x self) "build/alien-runner")
+                ((s/starts-with x root) (sub x (len root) (len x)))
+                (t x))
+              (stable-argv (cdr argv) self root)))))
+
+  ;; Variables env of a job as words of the command env: NAME=value, or --unset=NAME. PATH and the config folder differ per host
+  ;; and the cookie per run, so these three stay out.
+  (def- env-words ((env (list (pair str any)))) -> (list str)
+    (cond
+      ((null env) nil)
+      ((member (caar env) (list "PATH" "XDG_CONFIG_HOME" "ALIEN_NODE_COOKIE")) (env-words (cdr env)))
+      (t (cons (if (null (cdar env)) (cat "--unset=" (caar env)) (cat (caar env) "=" (cdar env))) (env-words (cdr env))))))
+
+  ;; Command of a job for its line. A check inside the runner is builtin:KIND. The formatter check leaves out its files, because
+  ;; formatting a test does not run it.
+  (def- job-argv ((kind sym) (pay any)) -> (list str)
+    (cond
+      ((eq kind 'cmd) (at pay 0))
+      ((or (eq kind 'owned) (eq kind 'temp-cmd)) (at pay 3))
+      ((eq kind 'tcp-check) (list "builtin:tcp-check" (at pay 3) (at pay 4)))
+      (t (list (cat "builtin:" (str kind))))))
+
+  ;; The variables that a job of this kind gets on top of those that every job gets.
+  (def- job-vars ((kind sym) (pay any)) -> (list str)
+    (cond
+      ((or (eq kind 'cmd) (eq kind 'owned)) (env-words (at pay 1)))
+      ((eq kind 'temp-cmd) (env-words (at pay 4)))
+      (t nil)))
+
+  ;; Time limit of a job in seconds and the output line that it must print, each only when the job has one.
+  (def- job-limits ((kind sym) (pay any)) -> (list any)
+    (let ((secs (cond ((eq kind 'cmd) (at pay 3)) ((eq kind 'owned) (at pay 2)) (t nil)))
+          (want (if (eq kind 'owned) (at pay 4) "")))
+      (append (if (null secs) nil (list 'limit secs)) (if (equal want "") nil (list 'want want)))))
+
+  ;; The list-jobs line of a job: ("label" (wave N width N limit N want "line") "NAME=value" ... "argv0" ...). width is how many
+  ;; jobs of wave N run at once. Paths are relative to the checkout root, and the runner self is build/alien-runner even when it
+  ;; runs from a script cache, so the lines are the same on every run.
+  (def job-line ((job (tuple sym str str any)) (wave i64) (width i64) (self str) (root str)) -> str
+    (let ((kind (at job 0)) (pay (at job 3)))
+      (format-sexp (cons (at job 1)
+                     (cons (append (list 'wave wave 'width width) (job-limits kind pay))
+                       (append (job-vars kind pay) (stable-argv (job-argv kind pay) self root)))))))
+
+  ;; The temp root of one job: path, name in its parent, open folder of the parent and of the root itself. The two stay open
+  ;; until the end, so no other folder can take over their device and inode numbers.
+  (type Root (tuple str str i64 i64))
+
+  ;; True when a and b are what fd-fstat or fd-fstatat says about one and the same file: device and inode are equal.
+  (def- same-file-p ((a any) (b any)) -> bool
+    (and (vecp a) (vecp b) (= (at a 0) (at b 0)) (= (at a 1) (at b 1))))
+
+  ;; True when st describes a folder. For a symlink fd-fstatat gets flag 1 and so never describes its target.
+  (def- folder-p ((st any)) -> bool (and (vecp st) (fx= (fxand (at st 3) 61440) 16384)))
+
+  ;; True when a removal returned 0, or -2 because a process of the job was faster.
+  (def- gone-p ((rc i64)) -> bool (or (fx= rc 0) (fx= rc -2)))
+
+  ;; Mount point at or below path td in the lines ls of /proc/self/mountinfo, or nil. This also finds a bind mount from the same
+  ;; device, which no device number shows.
+  (def- mount-below ((ls (list str)) (td str)) -> (? str)
+    (if (null ls) nil
+      (let* ((f (s/split-char (car ls) " ")) (p (if (fx> (length f) 4) (nth 4 f) "")))
+        (if (or (equal p td) (s/starts-with p (cat td "/"))) p (mount-below (cdr ls) td)))))
+
+  ;; Path td as mountinfo spells it.
+  (def- mount-name ((td str)) -> str
+    (s/replace-all (s/replace-all (s/replace-all (s/replace-all td "\\" "\\134") " " "\\040") "\t" "\\011") "\n" "\\012"))
+
+  ;; First folder below the open folder d, called p, that is not on device dev or that cannot be checked, or nil. It changes
+  ;; nothing. The owner has locked a folder that gives -13: a mount in it shows in mountinfo, and drop-entry checks it again.
+  (def- foreign-below ((d i64) (p str) (names any) (dev any)) -> (? str) !fs
+    (cond
+      ((null names) nil)
+      ((not (pairp names)) (if (or (equal names -13) (equal names -2)) nil p))
+      (t (let* ((e (car names)) (q (cat p "/" e)) (st (fd-fstatat d e 1)))
+           (cond
+             ((not (folder-p st)) (foreign-below d p (cdr names) dev))
+             ((not (= (at st 0) dev)) q)
+             (t (let* ((fd (fd-openat d e 576 0))
+                       (far (if (fx< fd 0) (if (or (fx= fd -13) (fx= fd -2)) nil q) (foreign-below fd q (fd-readdir fd) dev))))
+                  (if (fx>= fd 0) (fd-close fd) nil)
+                  (if (null far) (foreign-below d p (cdr names) dev) far))))))))
+
+  ;; Why the temp root td, open as d on device dev, must stay as it is, or "". mounts is the text of /proc/self/mountinfo.
+  (def mount-problem ((td str) (d i64) (dev any) (mounts str)) -> str !fs
+    (let ((m (if (equal mounts "") nil (mount-below (s/split-lines mounts) (mount-name td)))) (far (foreign-below d td (fd-readdir d) dev)))
+      (cond
+        ((not (null m)) (cat ": mount point at " m))
+        ((not (null far)) (cat ": on another file system or impossible to check: " far))
+        (t ""))))
+
+  ;; Give the owner full access to folder e of the open folder d, when e is still the file st. Only chmod by name works on a
+  ;; folder that its owner cannot open, and chmod follows a symlink. So d is without write permission meanwhile: then no
+  ;; process can put a symlink in place of e. The path leads through the open d, whatever its name is now.
+  (def- unlock ((d i64) (e str) (st any)) -> bool (!fs !exec)
+    (let* ((self (sys-readlink "/proc/self"))
+           (held (and (fx= (fd-fchmod d 320) 0) (same-file-p (fd-fstatat d e 1) st) (not (null self))))
+           (rc (if held (car (sys-exec (list "chmod" "--" "700" (cat "/proc/" self "/fd/" (str d) "/" e)) "")) 1)))
+      (and (fx= (fd-fchmod d 448) 0) (fx= rc 0))))
+
+  ;; Open folder e of the open folder d with full access for its owner, or return a negative number. It must still be the file
+  ;; st. The open follows no symlink.
+  (def- open-folder ((d i64) (e str) (st any)) -> i64 (!fs !exec)
+    (let* ((a (fd-openat d e 576 0))
+           (fd (if (and (fx= a -13) (unlock d e st)) (fd-openat d e 576 0) a)))
+      (cond
+        ((fx< fd 0) fd)
+        ((and (same-file-p (fd-fstat fd) st) (fx= (fd-fchmod fd 448) 0)) fd)
+        (t (fd-close fd) -1))))
+
+  ;; Remove entry e of the open folder d, with all that is below a folder on device dev. A symlink goes, not its target.
+  (def- drop-entry ((d i64) (e str) (dev any)) -> bool (!fs !exec)
+    (let ((st (fd-fstatat d e 1)))
+      (cond
+        ((not (folder-p st)) (gone-p (fd-unlinkat d e 0)))
+        ((not (= (at st 0) dev)) nil)
+        (t (let ((fd (open-folder d e st)))
+             (if (fx< fd 0) (fx= fd -2)
+               (let ((ok (clear-folder fd dev))) (fd-close fd) (and ok (gone-p (fd-unlinkat d e 512))))))))))
+
+  (def- drop-entries ((d i64) (names (list str)) (dev any)) -> bool (!fs !exec)
+    (cond
+      ((null names) t)
+      ((drop-entry d (car names) dev) (drop-entries d (cdr names) dev))
+      (t nil)))
+
+  ;; Remove all that is in the open folder d, but nothing on another device than dev. It stops at the first failure.
+  (def clear-folder ((d i64) (dev any)) -> bool (!fs !exec)
+    (let ((names (fd-readdir d))) (and (or (null names) (pairp names)) (drop-entries d names dev))))
+
+  (def- close-root ((r Root)) -> i64 !fs (fd-close (at r 2)) (fd-close (at r 3)))
+
+  ;; True when the path of r still leads, without a symlink at its end or in place of its parent, to the two folders of r.
+  (def- in-place-p ((r Root)) -> bool !fs-ro
+    (let ((up (fd-fstatat -100 (sh/dirname (at r 0)) 1)) (st (fd-fstatat (at r 2) (at r 1) 1)))
+      (and (folder-p up) (folder-p st) (same-file-p up (fd-fstat (at r 2))) (same-file-p st (fd-fstat (at r 3))))))
+
+  ;; Make a temp root and open it, or return nil. Its path is the real one, so it holds no symlink now.
+  (def- make-root () -> (? Root) (!fs !exec)
+    (let* ((p (sh/mktemp-dir "suite")) (d (if (null p) -1 (fd-open p 576 0)))
+           (td (if (fx< d 0) nil (sys-readlink (cat "/proc/self/fd/" (str d)))))
+           (up (if (null td) -1 (fd-open (sh/dirname td) 576 0))))
+      (if (fx< up 0) (progn (if (fx>= d 0) (fd-close d) nil) nil)
+        (let ((r (vec td (sh/basename td) up d)))
+          (if (in-place-p r) r (progn (close-root r) nil))))))
+
+  ;; Remove temp root r and return "", or why it is still there. Only the folder that make-root opened is cleared, through its
+  ;; descriptor, so no name that a job changes leads elsewhere:
+  ;;   A root or a parent that is gone, renamed or replaced fails, and so does any mount point in the root, before any change.
+  ;;   Every folder is opened from the one above it without following a symlink, and must be the one that was listed.
+  ;;   A tree deeper than the limit of open files fails, too.
+  ;; Not covered: a process with the rights of the runner that undoes a chmod or mounts something while this runs, and one
+  ;; that outlives its job and makes the path again later than the last look, 20 ms after the removal.
+  (def- remove-root ((r Root)) -> str (!fs !fs-ro !exec !try)
+    (let* ((d (at r 3)) (dev (at (fd-fstat d) 0)) (mounts (sh/read-file-or "/proc/self/mountinfo" "")))
+      (cond
+        ((not (in-place-p r)) ": the job removed, renamed or replaced it or its parent")
+        ((equal mounts "") ": cannot read /proc/self/mountinfo")
+        (t (let ((why (mount-problem (at r 0) d dev mounts)))
+             (cond
+               ((not (equal why "")) why)
+               ((not (and (fx= (fd-fchmod d 448) 0) (clear-folder d dev) (in-place-p r) (fx= (fd-unlinkat (at r 2) (at r 1) 512) 0))) ": not empty or not writable")
+               (t (sys-exec (list "sleep" "0.02") "")
+                  (if (equal (fd-fstatat -100 (at r 0) 1) -2) "" ": a process of the job made it again"))))))))
+
+  ;; Run argv from repo with a temp root that it owns alone, and remove the root also when the job fails, runs out of time or
+  ;; locks a folder. A root that cannot be removed fails the job. want is a line that the output must hold, or "" when the exit
+  ;; status alone decides.
+  (def run-owned ((repo str) (env (list (pair str any))) (secs i64) (argv (list str)) (want str)) -> (tuple i64 str str) (!fs !fs-ro !exec !try)
+    (let ((root (make-root)))
+      (if (null root)
+        (vec 1 "" "cannot create a temp root\n")
+        (let* ((r (sh/exec-timeout secs (append env (list (cons "TMPDIR" (at root 0))))
+                    (append (list "/bin/sh" "-c" "cd -- \"$1\" && shift && exec \"$@\"" "_" repo) argv) ""))
+               (left (remove-root root))
+               (_ (close-root root))
+               (why (cond
+                      ((not (equal left "")) (cat "cannot remove the temp root " (at root 0) left))
+                      ((and (fx= (at r 0) 0) (not (equal want "")) (not (tk/has-output-line (at r 1) want))) (cat "no output line: " want))
+                      (t ""))))
+          (if (equal why "")
+            (vec (at r 0) (at r 1) (at r 2))
+            (vec (if (fx= (at r 0) 0) 1 (at r 0)) (at r 1) (cat (at r 2) "\n[FAIL] " why "\n")))))))
+
+  ;; Index after the escape sequence at i: ESC, "[", parameters and one letter.
+  (def- escape-end ((x str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((and (fx>= (at x i) 64) (not (fx= (at x i) 91))) (fx+ i 1))
+      (t (escape-end x (fx+ i 1) n))))
+
+  ;; Index after the title or link sequence whose "]" is at i. BEL or ESC and a backslash ends it.
+  (def- title-end ((x str) (i i64) (n i64)) -> i64
+    (let ((bel (bytes-find-byte x i 7)) (esc (bytes-find-byte x i 27)))
+      (cond
+        ((and (fx>= bel 0) (or (fx< esc 0) (fx< bel esc))) (fx+ bel 1))
+        ((fx>= esc 0) (if (fx< (fx+ esc 2) n) (fx+ esc 2) n))
+        (t (fx+ i 1)))))
+
+  ;; Line x without terminal colors, titles and links.
+  (def- plain ((x str) (from i64) (out !strbuf)) -> str
+    (let ((e (bytes-find-byte x from 27)))
+      (if (fx< e 0)
+        (strbuf-to-str (strbuf-push-str! out (sub x from (len x))))
+        (plain x (if (string-eq-at x (fx+ e 1) "]") (title-end x (fx+ e 1) (len x)) (escape-end x (fx+ e 1) (len x)))
+          (strbuf-push-str! out (sub x from e))))))
+
+  ;; Line x without the ==PID== that Valgrind puts first.
+  (def- without-pid ((x str)) -> str
+    (let ((e (if (s/starts-with x "==") (string-find x "== " 2) -1)))
+      (if (and (fx> e 2) (s/digits-p (sub x 2 e))) (s/trim (sub x (fx+ e 3) (len x))) x)))
+
+  ;; True for a count of no failures: "ERRORS: 0", "FAILED: 0" or either with " of N". Any other text after the zero may
+  ;; name failures, so it does not count as clean.
+  (def- zero-count-p ((x str)) -> bool
+    (if (or (s/starts-with x "ERRORS:") (s/starts-with x "FAILED:"))
+      (let ((n (s/trim (sub x 7 (len x)))))
+        (or (equal n "0") (and (s/starts-with n "0 of ") (s/digits-p (sub n 5 (len n))))))
+      nil))
+
+  ;; True when line x, without colors and outer blanks, reports a failure. Text such as ERRORS=0 or ERROR_LOG is none.
+  (def- failed-line-p ((line str)) -> bool
+    (let ((x (without-pid line)))
+      (and (not (or (s/starts-with x "ERROR SUMMARY: 0 errors") (zero-count-p x)))
+           (or (s/starts-with x "FAILED:") (pairp (tk/fail-lines x))))))
+
+  ;; Line raw without colors and outer blanks.
+  (def- clean ((raw str)) -> str
+    (s/trim (if (fx< (bytes-find-byte raw 0 27) 0) raw (plain raw 0 (strbuf-new (len raw))))))
+
+  (def- failed-lines ((ls (list str)) (acc (list str))) -> (list str)
+    (if (null ls)
+      (reverse acc)
+      (let ((x (clean (car ls))))
+        (failed-lines (cdr ls) (if (failed-line-p x) (cons x acc) acc)))))
+
+  ;; Lines of a step's output that report a failure, so that exit 0 alone never passes a step. Colors do not hide one, not
+  ;; even inside a word. The clean summary of Valgrind and a count of zero are none.
+  (def reported-failures ((text str)) -> (list str)
+    (if (or (fx>= (bytes-find-byte text 0 27) 0) (s/contains text "FAIL") (s/contains text "ERROR") (s/contains text "LispError"))
+      (failed-lines (s/split-lines text) nil)
+      nil))
+
+  (def- only-skips ((ls (list str)) (seen bool)) -> bool
+    (if (null ls)
+      seen
+      (let ((x (clean (car ls))))
+        (cond
+          ((or (equal x "") (s/starts-with x "[INFO]")) (only-skips (cdr ls) seen))
+          ((or (s/starts-with x "[SKIP]") (s/starts-with x "[SKIP-SUITE]")) (only-skips (cdr ls) t))
+          (t nil)))))
+
+  ;; True when a step's output holds [SKIP] lines and otherwise at most [INFO] lines. Any other line reports work, whether or
+  ;; not it says [PASS], so a suite that runs some checks must print something about them.
+  (def ran-nothing ((text str)) -> bool (only-skips (s/split-lines text) nil))
+)

@@ -1,0 +1,84 @@
+#!/usr/bin/env alien-run
+;;; tests/stage0/run_stage0_tests.aln -- Build the C Stage-0 VM in a private directory and run every program here on it
+;;; Usage: [CC=cc] build/alien-run --lib-dir lib tests/stage0/run_stage0_tests.aln [PROGRAM.aln ...]
+;;; Without arguments it runs every stage0_*.aln in tests/stage0/, so a new program needs no registration. Only the files
+;;; stage0_selftest_*.aln stay out, because stage0_vm --self-test loads them and they have no main. A program named
+;;; *_reject_* must exit nonzero with the text of its `;; Expected error:` line. Every other one must print its .expected
+;;; file or its `;; Expected output:` line. A program with a missing or blank expectation fails. Without a C compiler the suite is an
+;;; explicit [SKIP], and nothing else in `make test` depends on one.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; The rest of the first source line that starts with tag, unchanged, or "".
+(def- tagged ((lines (list str)) (tag str)) -> str
+  (cond
+    ((null lines) "")
+    ((s/starts-with (car lines) tag) (sub (car lines) (len tag) (len (car lines))))
+    (t (tagged (cdr lines) tag))))
+
+;; What program f must print, byte for byte, or for a negative program the error text it must report. "" when it says neither.
+(def- wanted ((f str) (reject bool)) -> str (!fs-ro !try)
+  (let ((exp (cat (sub f 0 (fx- (len f) 4)) ".expected"))
+        (lines (s/split-char (read-file f) "\n")))
+    (cond
+      (reject (tagged lines ";; Expected error: "))
+      ((sh/file-p exp) (read-file exp))
+      (t (let ((x (tagged lines ";; Expected output: "))) (if (equal x "") "" (cat x "\n")))))))
+
+;; Run argv under a time limit where the host has one. A stock Mac has neither timeout nor gtimeout, and runs without.
+(def- limited ((secs i64) (argv (list str))) -> (vec any) (!fs-ro !exec)
+  (if (null (sh/find-timeout)) (sh/exec-cmd argv "") (sh/exec-timeout secs nil argv "")))
+
+;; Run one program and return the number of failures.
+(def- check ((vm str) (f str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((reject (s/contains (sh/basename f) "_reject_"))
+         (want (wanted f reject))
+         (r (limited 60 (list vm f "(main)")))
+         (got (if reject (cat (at r 1) (at r 2)) (at r 1)))
+         (ok (cond
+               ((equal (s/trim want) "") nil)
+               (reject (and (fx> (at r 0) 0) (fx< (at r 0) 124) (s/contains got want)))
+               (t (and (fx= (at r 0) 0) (equal got want))))))
+    (print (cat (if ok "[PASS] stage0: " "[FAIL] stage0: ") f (if reject " (rejected)" "")
+                (if ok "" (cat " rc=" (str (at r 0)) "\n  want: " (if (equal (s/trim want) "") "(no expectation in the program)" (format-sexp want))
+                               "\n  got:  " (format-sexp got) " " (at r 2)))))
+    (if ok 0 1)))
+
+;; Run every program in order and count failures.
+(def- check-all ((vm str) (fs (list str)) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+  (if (null fs) fails (check-all vm (cdr fs) (fx+ fails (check vm (car fs))))))
+
+;; The Stage-0 programs among names, under dir.
+(def- programs ((names (list str)) (dir str) (acc (list str))) -> (list str)
+  (cond
+    ((null names) (s/sort-strings acc))
+    ((and (s/starts-with (car names) "stage0_") (not (s/starts-with (car names) "stage0_selftest_")) (s/ends-with (car names) ".aln"))
+     (programs (cdr names) dir (cons (sh/path-join dir (car names)) acc)))
+    (t (programs (cdr names) dir acc))))
+
+;; Build the VM in dir with compiler command cc, run the programs and count failures. A failed build fails them all.
+(def- build-and-run ((cc (list str)) (fs (list str)) (dir str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((vm (sh/path-join dir "stage0_vm"))
+         (r (limited 300
+              (append cc (list "-O3" "-std=c11" "-Wall" "-Wextra" "-Werror" "-o" vm "tools/bootstrap/stage0_vm.c" "-lm")))))
+    (if (not (fx= (at r 0) 0))
+      (progn (print (cat "[FAIL] stage0: cannot build stage0_vm.c (rc=" (str (at r 0)) ")\n" (at r 1) (at r 2))) (length fs))
+      (check-all vm fs 0))))
+
+;; Resolve the compiler, then run the named programs, or all of them.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (fs (if (null args) (programs (sys-readdir "tests/stage0") "tests/stage0" nil) args))
+         (cc0 (s/split-ws (or (sh/getenv "CC") "")))
+         (cc (if (null cc0) (list "cc") cc0))
+         (bin (if (s/contains (car cc) "/") (if (sh/exec-p (car cc)) (car cc) nil) (sh/which (car cc)))))
+    (cond
+      ((null fs) (progn (print "[FAIL] stage0: no program found") 1))
+      ((null bin) (progn (tk/skip-suite! "stage0" (cat (car cc) " not found")) 0))
+      (t
+       (let ((fails (sh/with-temp-dir "stage0" (lambda ((dir str)) (build-and-run (cons bin (cdr cc)) fs dir)))))
+         (print (cat (if (fx= fails 0) "[PASS]" "[FAIL]") " stage0: " (str (fx- (length fs) fails)) " of " (str (length fs))
+                     " programs"))
+         (if (fx= fails 0) 0 1))))))

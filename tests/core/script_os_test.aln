@@ -1647,7 +1647,8 @@
          (p-chmod (run-pinned-probe-env self-bin cc-chmod nil "helper-tk-probe-chmod"))
          (bad-kind (xa-try (lambda () (sp/probe-sanitizer-cc 'bogus nil))))
          (fl (tk/fail-lines (cat "ok\n  [FAIL] a\nM9_X_FAILED\nY_FAILED: why\nERROR: e\nnot FAILED\n"
-                                 "[SKIP] s\nLispError: l\nFAIL: f\nRT_FAILED_CODE is expected\nFAIL t_x: rc=1\nFAILOVER ok\n")))
+                                 "[SKIP] s\nLispError: l\nFAIL: f\nRT_FAILED_CODE is expected\nFAIL t_x: rc=1\nFAILOVER ok\n"
+                                 "ERROR_HANDLING is enabled\nLispErrorPolicy is enabled\nERRORS=0\nERROR HANDLING: all good\nERRORS: 2\n")))
          (_rm (sh/rm-rf td)))
     (run-checks acc
       (ok "fail! exits nonzero" (not (fx= (at r-fail 0) 0)))
@@ -1662,7 +1663,7 @@
       (ok "skip-suite! prints the sentinel" (tk/has-skip-suite (at r-skips 1)))
       (eq "has-skip-suite rejects a plain [SKIP]" (tk/has-skip-suite "[SKIP] x: y\n") nil)
       (eq "fail-lines finds [FAIL], *_FAILED banners, ERROR, LispError and FAIL:"
-          fl (list "[FAIL] a" "M9_X_FAILED" "Y_FAILED: why" "ERROR: e" "LispError: l" "FAIL: f" "FAIL t_x: rc=1"))
+          fl (list "[FAIL] a" "M9_X_FAILED" "Y_FAILED: why" "ERROR: e" "LispError: l" "FAIL: f" "FAIL t_x: rc=1" "ERRORS: 2"))
       (eq "fail-lines on clean output" (tk/fail-lines "[PASS] x\n[SKIP] y: z\nALL PASS\n") nil)
       (eq "fail-lines sees returned FAIL statuses"
           (tk/fail-lines "\"FAIL: test-x\"\n\"FAIL\"\n\"[FAIL] test-x\"\nFAIL\nFAIL\ttest-x\n")

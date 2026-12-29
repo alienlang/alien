@@ -5,7 +5,7 @@
 ;;; against independent JS ground-truth checksums on BOTH Node.js AND Bun!
 
 (import sh :as sh)
-(import dw_test_helpers :only (rtrim find-tool file-size-bytes gzip9n-size-bytes run-wasm-runtime))
+(import dw_test_helpers :only (find-tool file-size-bytes gzip9n-size-bytes run-wasm-runtime))
 
 (def- verify-js-src () -> str
   (cat
@@ -170,9 +170,8 @@
        (run-runtime "bun wasm32 compact-no-tc O(1)-stack" bun-bin (cat tdir "/o1_probe.js") (cat tdir "/o1_probe.wasm"))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alndw_w8d_wasm_XXXXXX") ""))
-         (tdir (rtrim (at mk 1))))
-    (if (or (not (fx= (at mk 0) 0)) (fx= (len tdir) 0))
+  (let* ((tdir (or (sh/mktemp-dir "alndw_w8d_wasm") "")))
+    (if (fx= (len tdir) 0)
       (progn (print "[FAIL] mktemp -d failed") 1)
       ;; The embed module and the O(1)-stack probe share no inputs or outputs, and each -O2 wasm32
       ;; compile takes about ten seconds, so compile them side by side with their exact flags and

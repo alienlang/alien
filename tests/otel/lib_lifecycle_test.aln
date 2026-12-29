@@ -1170,8 +1170,7 @@
 
 ;; Entry point running all Wave 2 --lib lifecycle and shared-rt ABI tests.
 (def xa-cli-main () (!io !fs !fs-ro !exec)
-  (let* ((dir (cat "/tmp/alien-otel-lib-" (str (sys-time-ns))))
-         (_mk (sys-mkdir dir))
+  (let* ((dir (or (sh/mktemp-dir "alien-otel-lib") (error "cannot create a temp dir")))
          (f0 (test-lib-c-host dir 0))
          (f1 (test-shared-rt-abi-gate dir f0))
          (f2 (test-lib-prefix-and-thunks dir f1))

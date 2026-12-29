@@ -14,7 +14,7 @@
 ;;;         PEAK_LIVE <= 96 MiB, -O1/-O2),
 ;;;         and the sse heap bound (tests/stdlib/net/sse_mem_test.aln: 8-21 MB of invalid UTF-8 and short data lines
 ;;;         through parse-events, sse-feed-chunk and sse-feed-line, each case in its own process, PEAK_LIVE <= 96 MiB)
-;;;   fs    fs_safe live suite and the round-18 sh/testkit fail-closed and env-order regressions
+;;;   fs    fs_safe live suite
 ;;;   pure  str/sjson/cli suite (--caps none), their raising-path regressions, the round-24
 ;;;         str/bench typed-surface regressions, the bench Williams run-order balance proofs (tests/tooling/bench_order_test.aln:
 ;;;         every mode with --caps none --verify-ir, AArch64 -O2 under qemu-aarch64 and Node WASI compact/no-tail-call),
@@ -26,7 +26,8 @@
 ;;;         json-decode and parse-profile-json, each case in its own process, PEAK_LIVE <= 96 MiB, -O1/-O2), with its
 ;;;         100,000 distinct folded stacks in a 29 MiB heap (-O1/-O2/-Os)
 ;;;   os    sh/bench/testkit live suite (built ELF run with --call main; GC64K via --gc-size 65536)
-;;;   fastpaths  cross-library regressions (tests/core/lib_fastpaths_test.aln), plus atomic writes with a 255-byte
+;;;   fastpaths  cross-library regressions (tests/core/lib_fastpaths_test.aln), the sh/testkit fail-closed and env-order
+;;;         regressions (tests/core/r18_audit_test.aln), plus atomic writes with a 255-byte
 ;;;         basename and the fs_safe contract when CWD has been removed (-O1 and -O1 GC64K binaries).
 ;;;   lsp   live JSON-RPC sessions of tools/scripts/alien-lsp.aln over piped stdio (tests/stdlib/text/lsp_e2e_test.aln, -O1/-O2)
 ;;;   mcp   live JSON-RPC MCP sessions of tools/scripts/alien-mcp.aln over piped stdio (tests/stdlib/text/mcp_e2e_test.aln, -O1/-O2)
@@ -7483,9 +7484,8 @@
       (rat run-pure-a64 "ecc_qr" "tests/stdlib/media/ecc_qr_test.aln")))
     ;; Section pkg: json/path/jsonl and sse/jsonrpc in every mode, Lean 4 path extraction, and heap bounds.
     (section-pkg-row)
-    ;; Section fs: fs_safe live suite and the round-18 sh/testkit regressions, in every mode.
-    (sec "fs" '((ra run-modes "fs_safe" "tests/core/fs_safe_test.aln" nil "ALL_TESTS_PASSED" all)
-      (ra run-modes "r18_audit" "tests/core/r18_audit_test.aln" nil "ALL_TESTS_PASSED" all)))
+    ;; Section fs: fs_safe live suite, in every mode.
+    (sec "fs" '((ra run-modes "fs_safe" "tests/core/fs_safe_test.aln" nil "ALL_TESTS_PASSED" all)))
     ;; Section pure: str/sjson/cli, prof and stdlib regression tests, in every mode, plus the str and
     ;; prof heap bounds (each case in its own process, PEAK_LIVE <= 96 MiB, folded stacks in a 29 MiB heap).
     (sec "pure" '((ra run-modes "cache_http_refusal --strict-types --caps none"
@@ -7519,6 +7519,8 @@
       (rat run-bench-order-xtarget)
       (ra run-modes "stdlib_result_recovery --caps none" "tests/core/stdlib_result_recovery_test.aln" ("--caps" "none") "(t t t t t t)" all)
       (ra run-modes "stdlib_macros --strict-types --caps none" "tests/core/stdlib_macros_strict_test.aln" strict "(t t t t t t t t t t)" all)
+      (ra run-modes "strict macro and scanner callers --strict-types --caps none" "tests/core/r6_strict_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "bench medians --caps none" "tests/core/r8_fastpaths_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
       (ra run-modes "prof --strict-types --caps none" "tests/prof_test.aln" strict "\"PROF_TESTS_PASSED " all)
       (rat run-shared-rows "lsp" "tests/stdlib/text/lsp_test.aln" strict
         ((call "lsp --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
@@ -7579,7 +7581,9 @@
     (sec "os" run-os)
     ;; Section fastpaths: cross-library fast-path checks, atomic replacement at NAME_MAX, and the deleted-cwd contract.
     (sec "fastpaths" '((ra run-modes "lib_fastpaths" "tests/core/lib_fastpaths_test.aln" nil "ALL_TESTS_PASSED" all)
+      (ra run-modes "r18_audit" "tests/core/r18_audit_test.aln" nil "ALL_TESTS_PASSED" all)
       (ra run-modes "bounded bytes" "tests/core/bounded_bytes_test.aln" ("--caps" "none" "--strict-types") "ALL_TESTS_PASSED" all)
+      (ra run-modes "strbuf inline fast paths --caps try" "tests/core/strbuf_fast_test.aln" ("--caps" "try") "ALL_TESTS_PASSED" all)
       (ra run-modes "strbuf" "tests/core/strbuf_test.aln" ("--caps" "none" "--strict-types") "ALL_TESTS_PASSED" all) (rat run-strbuf-guard nil nil "-O1")
       (rat run-strbuf-guard nil nil "-O2") (rat run-strbuf-parity) (rat run-bytes-a64) (ra build-fastpaths "-O1" ("-O1") (tmp "fastpaths_o1"))
       (rt run-atomic-long-basename "-O1" (tmp "fastpaths_o1") nil) (rt run-atomic-long-basename "-O1 GC64K" (tmp "fastpaths_o1") ("--gc-size" "65536"))
@@ -7752,6 +7756,8 @@
         ("--strict-types" "--caps" "fs-ro") "CRYPTO_MEM_OK" all)
       (ra run-modes "crypto Base64 small-to-medium latency (64 B..32 KiB)" "tests/stdlib/net/crypto_scale_test.aln" ("--strict-types" "--caps" "io")
         "CRYPTO_SCALE_OK" (o2))
+      (ra run-modes "ChaCha20-Poly1305 open size limit --strict-types --caps none" "tests/crypto/chacha_open_limit_test.aln" strict
+        "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "crypto" "tests/crypto_test.aln")
       (rat run-crypto-suites
         (("crypto_scalar25519" "tests/crypto/scalar25519_test.aln" "ALL_TESTS_PASSED")
@@ -8387,7 +8393,13 @@
     (ra run-modes "dw fast paths over the whole integer domain --strict-types" "tests/dw/dw_wide_domain_test.aln" ("--strict-types")
       "PASS dw_wide_domain_test 224 queries, 11629 answers at zone edges" all)
     (ra run-modes "dw optimizer and model rules --strict-types" "tests/dw/dw_model_rules_test.aln" ("--strict-types" "--lib-dir" "tests/dw")
-      "PASS dw_model_rules_test" all))))
+      "PASS dw_model_rules_test" all)
+    (r run-line-check "dw native UDF JIT (--jit-aln)"
+      (alien "--lib-dir" "lib" "--jit-aln" "tests/dw/dw_w7_jit_test.aln" "--run" "main") nil
+      "DW_W7_JIT_TEST|evil_rejected= t |arity= t |inj= t |mismatch= t |cmt= t |jit_live= t |pass= t")
+    (r run-line-check "dw native UDF JIT falls back without a compiler (-O2)"
+      (alien "-O2" "--lib-dir" "lib" "--file" "tests/dw/dw_w7_jit_test.aln" "--run" "main") nil
+      "DW_W7_JIT_TEST|evil_rejected= t |arity= t |inj= t |mismatch= t |cmt= t |jit_live= nil |pass= t"))))
 
 ;; Section rows, part 6 of 12, in `all` execution order (see section-table).
 (def- section-rows-6 () (!io !fs !exec !dyn !try)
@@ -8547,8 +8559,7 @@
     (sec "image" '((rat run-pdf-compiles ("image"))
       (ra run-modes "image --strict-types --caps none" "tests/stdlib/media/image_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "image" "tests/stdlib/media/image_test.aln")
-      (ra run-modes "image_scale resize, normalize, and PNM scale gate" "tests/stdlib/media/image_scale_test.aln"
-        ("--strict-types" "--caps" "io,fs" "--args" "(\"image\")") "IMAGE_SCALE_OK" (o2))))))
+      (ra run-modes "image_scale resize, normalize, and PNM scale gate" "tests/stdlib/media/image_scale_test.aln" ("--strict-types" "--caps" "io,fs" "--args" "(\"image\")") "IMAGE_SCALE_OK" (o2))))))
 
 ;; Section rows, part 6b, in `all` execution order (see section-table).
 (def- section-rows-6b () (!io !fs !exec !dyn !try)

@@ -112,6 +112,15 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make tools`:** Builds all 18 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`, `alien-surface`.
 - **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 280 modules in `COMPILER_MODULES` (`260` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
+  - A step that exits 0 but prints a failure line (`[FAIL]`, `FAILED:`, `ERROR:`, `LispError:` or a Valgrind summary with errors) fails. Colors do not hide one. A count of zero such as `ERRORS: 0` is none, and neither is a longer word or other text after the marker, such as `ERROR_HANDLING is enabled`, `ERROR HANDLING: all good` or `ERRORS=0`. A missing C compiler or Lean skips only the suites that need it. A step whose output is only `[SKIP]` lines counts as `[SKIP]`, and one that also ran checks as `[PASS-WITH-SKIPS]`.
+  - Every suite in [`tools/xa_run_tests_suites.aln`](../tools/xa_run_tests_suites.aln) that owns a job there gets a private `TMPDIR`. The header of that file says which suites stay out, and why. The runner removes the folder afterwards, also when the job locked a folder in it:
+    - It keeps the folder and its parent open from the start and works only through these descriptors. The path must still lead to the same two folders (device and inode, no symlink). If the job removed, renamed or replaced one of them, the job fails and nothing is touched.
+    - A mount point in the folder, also a bind mount from the same device, or a folder on another device fails the job before anything is changed or removed. In a folder that its owner cannot open, a folder on another device without a mount point, such as a btrfs subvolume, is found only when the removal gets there. It stays, and the job fails.
+    - No step follows a symlink, and only folders are unlocked, so a symlink or a hard link that a job leaves there never changes a file elsewhere.
+    - A folder that is still there, or there again 20 ms after its removal, fails the job. A process that outlives its job can make the path again later, and nothing reports that. Nor is this a sandbox: a process with the same rights can undo a `chmod` or mount something while the removal runs.
+  - Every job that runs a command or a script gets an empty `DEBUGINFOD_URLS`, so Valgrind never waits for a symbol server. That covers every line of `list-jobs` except `builtin:assemble-atomicity`, `builtin:dup-defs`, `builtin:fmt-check`, `builtin:stage0-map` and `builtin:stage0-vm`, which start no Valgrind. Outside the runner, `make test-dw-stream` and the suites that use [`valgrind_support`](../lib/audit_mods/valgrind_support.aln) clear it themselves. For any other suite, export an empty value.
+  - `build/alien-runner list-jobs` prints the jobs that `test` would run, one `("label" (wave N width N limit N want "line") "NAME=value" ... "argv0" ...)` line each with paths relative to the checkout, and starts none of them. `width` is how many jobs of that wave run at once: 1 for the suites that check real time. `limit` is the time limit in seconds and `want` the line that a pure program must print; a job without one leaves it out. The variables are those that set a job apart, such as `TARGET=aarch64`, and `--unset=NAME` is one that the job clears. `PATH`, `XDG_CONFIG_HOME` and `ALIEN_NODE_COOKIE` differ per host or run and are left out. The dependency preflight and the build of the selftest compiler are not jobs, so they are not listed. A check inside the runner is listed as `builtin:NAME`. [`tests/tooling/runner/jobs.sexp`](../tests/tooling/runner/jobs.sexp) holds these lines for `-j 8` in byte order, and a test compares every line, so a job that is lost, doubled, renamed or given another wave, width, limit, command or `TARGET` fails. After a change on purpose, update it with the command in its header. A line does not show the code of a `builtin:` check. The file is the plan of a host without `qemu-aarch64`: with it, or with `QEMU_AARCH64` set, `alienos-target` also gets `--require-live-a64`, and the test checks both. The `--jobs` value sets the widths and the worker counts of three tools.
+  - On an Apple Silicon host, `test` runs a shorter list of eight native jobs without the Stage-0 programs. `make check` runs `make stage0-smoke` there.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
   ([`tests/u64/oracle_check_test.aln`](../tests/u64/oracle_check_test.aln) and
   [`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering the Pure-Alien
@@ -277,7 +286,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - A timeout (240 seconds) or Ctrl-C stops every child process and removes the temporary files.
   - `MULTICORE_ARGS=--stress` runs five heavier waves (150 runs, about 2 minutes), and `MULTICORE_ARGS=--scaling-check` runs a CPU speedup check instead. `ALIEN_MC_SEED=<n>` selects other inputs. GNU `timeout` or `gtimeout` is required.
 - **`make bench-acr`:** Runs the head-to-head [ACR vs. stock OS-thread benchmarks](../bench/acr/run_acr_bench.aln). Requires GNU `/usr/bin/time` and a host that can create at least 1,001 OS threads for the stock fan-out arm.
-- **`make check`:** Runs the consolidated full verification gate (`test` + `examples` + `test-db-mobile` + full domain `verify` + `stage0-smoke` in one run, non-mutating with `UPDATE_BENCH_DOCS=0`, zero duplicate work).
+- **`make check`:** Runs the consolidated full verification gate (`test` + `examples` + `test-db-mobile` + full domain `verify` in one run, non-mutating with `UPDATE_BENCH_DOCS=0`, zero duplicate work).
 - **`make fuzz`:** Runs the pure-Alien differential fuzzer (`alien-fuzz`) with the live Lean 4 oracle.
 - **`make examples`:** Compiles and runs the six core showcase programs in [`examples/`](../examples/) (auto-generates `ALIEN_NODE_COOKIE` for TCP examples). The ML showcases under [`examples/ml/`](../examples/ml/) and mobile demos under [`examples/touch/`](../examples/touch/) run separately.
 - **`make test-tutorial`:** Runs all 7 [Beginner Tutorial](tutorial.md) lessons in [`examples/tutorial/`](../examples/tutorial/), `--caps none` isolation, `--verify-native`, and byte-exact parity against all 63 rendered views (also invoked by `make examples`).
@@ -1701,7 +1710,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   [`tools/scripts/bisect_perf_guard.aln`](../tools/scripts/bisect_perf_guard.aln) with staged out-of-tree
   step scripts. Details: [`bench/perf_guard/README.md`](../bench/perf_guard/README.md) and
   [`docs/designs/compiler/alien-perf-guard-v3-design.md`](designs/compiler/alien-perf-guard-v3-design.md).
-- **`make stage0-smoke`:** Builds [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c) in a temp dir with `$(CC)` and runs [`tests/stage0/stage0_t15_smoke.aln`](../tests/stage0/stage0_t15_smoke.aln) plus `tests/stage0/stage0_t18*_parse.aln` (`[SKIP]` when `cc` is absent; wired into `make check`).
+- **`make stage0-smoke`:** Builds [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c) in a temp dir with `$(CC)` and runs every program in [`tests/stage0/`](../tests/stage0/run_stage0_tests.aln) on it, comparing every output byte. It needs only a C compiler, so it works in a fresh checkout (`[SKIP]` when `cc` is absent; `make test` runs the same programs through the Alien suite). It fails when `STAGE0_PROGRAMS` is empty or matches no file, and when a program states no expected output or error.
 - **`make stage0-verify`:** On Linux x86-64 hosts, builds [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c) in a temp dir with `$(CC)` and runs `--verify-stage1 --bootstrap` to verify full typechecked `Stage-1 == Stage-2 == Stage-3` byte-for-byte fixed point (`[SKIP]` on non-Linux or non-x86-64 hosts).
 - **`make setup-deps`:** Runs [`./tools/scripts/setup-deps.sh`](../tools/scripts/setup-deps.sh) to install optional dev/test/verify/bench host dependencies (supports rootless `~/.local`).
 - **`make check-deps` / `make deps`:** Runs [`./tools/scripts/setup-deps.sh`](../tools/scripts/setup-deps.sh) `--check` or `build/alien-runner deps` dependency preflight.
@@ -1728,16 +1737,16 @@ make check        # full gate: test + examples + verify
 
 `make` itself ([`Makefile`](../Makefile)) is optional. Once `build/alien-compiler` exists, build each native tool with the command its Makefile rule runs: `build/alien-compiler --call <entry> --aln-file-arg tools/<source>.aln --out-elf build/<tool>`, where `<entry>` is the packed-ELF compiler entry named in that rule (`build/alien-eval` uses its own evaluator entry).
 
-The CLI builds `build/alien-runner` from [`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln), which imports [`tools/xa_run_tests_lib.aln`](../tools/xa_run_tests_lib.aln) for the library suite manifests. Its step `alien-fmt --check` finds every `.aln` and `.als` file below `tests/` and `ext/db_mobile/core` itself, so a new test needs no entry in a formatter list. Names that start with a dot are skipped, and a symlink is an error. Of `lib/game` it checks only `replay.aln`. Test files that must stay unformatted are named in `xrt-fmt-exceptions`. Every gate runs through `build/alien-runner` (or [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `build/alien-run`):
+The CLI builds `build/alien-runner` from [`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln), which imports [`tools/xa_run_tests_lib.aln`](../tools/xa_run_tests_lib.aln) and [`tools/xa_run_tests_suites.aln`](../tools/xa_run_tests_suites.aln) for the suite manifests. Its step `alien-fmt --check` finds every `.aln` and `.als` file below `tests/` and `ext/db_mobile/core` itself, so a new test needs no entry in a formatter list. Names that start with a dot are skipped, and a symlink is an error. Of `lib/game` it checks only `replay.aln`. Test files that must stay unformatted are named in `xrt-fmt-exceptions`. Every gate runs through `build/alien-runner` (or [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `build/alien-run`):
 
 ```sh
 # Build alien-runner (importing lib/*)
 build/alien --lib-dir lib --file tools/xa_run_tests.aln --bin build/alien-runner
 
 # Run gates without make (pure Alien, zero Python)
-build/alien-runner [-j N|--jobs N] [--fast|--full] [deps|test|quick|web|examples|verify|all|fuzz|summary-selftest]
+build/alien-runner [-j N|--jobs N] [--fast|--full] [deps|test|quick|web|examples|verify|all|fuzz|list-jobs|summary-selftest]
 # Or run the source script directly via alien-run:
-PATH="$PWD/build:$PATH" ./tools/xa_run_tests.aln [-j N|--jobs N] [--fast|--full] [deps|test|quick|web|examples|verify|all|fuzz|summary-selftest]
+PATH="$PWD/build:$PATH" ./tools/xa_run_tests.aln [-j N|--jobs N] [--fast|--full] [deps|test|quick|web|examples|verify|all|fuzz|list-jobs|summary-selftest]
 ```
 
 `quick` runs 21 fast checks of `test` that no other CI job runs; CI starts it as a gate of `core-and-mt`. The names stand in `xrt-quick-checks` in [`tools/xa_run_tests_lib.aln`](../tools/xa_run_tests_lib.aln). Each check may take 60 seconds. It also fails if it exits with 0 but prints a failure or a skip; only four parts that need Lean may skip. `build/alien-runner --only NAME test` runs one job of `test` by its full name.
@@ -1819,7 +1828,7 @@ Everything outside the core and the two exceptions above is optional and enables
   - **Behavior when missing:** `[SKIP]` in `make test`/`alien-lean --self-test`; **FAIL (exit 1)** in `make verify` (stated exception)
 - **`make`:**
   - **What it enables when present:** Convenience build/test targets
-  - **Behavior when missing:** Use `build/alien-runner [-j N\|--jobs N] [--fast\|--full] [deps\|test\|web\|examples\|verify\|all\|fuzz\|summary-selftest]` (or [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln); pure Alien, zero Python)
+  - **Behavior when missing:** Use `build/alien-runner [-j N\|--jobs N] [--fast\|--full] [deps\|test\|quick\|web\|examples\|verify\|all\|fuzz\|list-jobs\|summary-selftest]` (or [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln); pure Alien, zero Python)
 
 ### Dependency Setup Script (`tools/scripts/setup-deps.sh`)
 
@@ -3020,7 +3029,7 @@ All 18 native tools are written in pure-by-default Alien, compile to zero-libc s
     `--gc-size <N>`/`--gc-thresh <N>`, `--self-test`, `-h`/`--help`.
 - **`alien-runner`:**
   - **Source:** [`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln)
-  - **Purpose & Key Flags:** Native parallel test, web, examples, fuzz, and verify orchestrator: `[-j N\|--jobs N] [--gc-size <N>] [--gc-thresh <N>] [--fast\|--full] [deps\|test\|web\|examples\|verify\|all\|fuzz\|summary-selftest]` (`--fast`/`--full` apply to `web`). Also runnable as [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `alien-run`.
+  - **Purpose & Key Flags:** Native parallel test, web, examples, fuzz, and verify orchestrator: `[-j N\|--jobs N] [--gc-size <N>] [--gc-thresh <N>] [--fast\|--full] [deps\|test\|quick\|web\|examples\|verify\|all\|fuzz\|list-jobs\|summary-selftest]` (`--fast`/`--full` apply to `web`). Also runnable as [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `alien-run`.
 - **`alien-mvc`:**
   - **Source:** [`tools/mvc/alien_mvc.aln`](../tools/mvc/alien_mvc.aln)
   - **Purpose & Key Flags:** Native AlienMVC project, scaffold, route, and migration CLI:

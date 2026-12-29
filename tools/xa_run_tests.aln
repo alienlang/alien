@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/xa_run_tests.aln -- Zero-libc Alien test, examples and verify runner with OS-thread parallel waves
-;;; Run via: build/alien-run tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|quick|web|examples|verify|all|fuzz|summary-selftest]
+;;; Run via: build/alien-run tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|quick|web|examples|verify|all|fuzz|list-jobs|summary-selftest]
 ;;; Or compile standalone: build/alien --lib-dir lib --file tools/xa_run_tests.aln --bin build/alien-runner
 (import str :as s)
 (import cli :as cli)
@@ -8,6 +8,7 @@
 (import testkit :as tk)
 (import xa_run_tests_lib :as exp-manifest)
 (import runner.stage0_map :as stage0-map)
+(import xa_run_tests_suites :as suites)
 ;;; ---- Type Aliases ----
 ;; List of string tokens (argv, lines, file paths, tool names).
 (type xrt-str-list (list str))
@@ -21,6 +22,8 @@
 (type xrt-job (tuple sym str str any))
 ;; Indexed actor-wave work item #(idx job).
 (type xrt-idx-job (tuple i64 xrt-job))
+;; Jobs that run together, with the number of workers.
+(type xrt-wave (tuple i64 (list xrt-job)))
 ;; Map from string keys to boolean membership flags.
 (type xrt-str-set (map str bool))
 ;; Map from worker actor PID to boolean live-monitor membership.
@@ -214,7 +217,7 @@
          (self-exe (xrt-self-exe argv0 aug-path))
          (env-repo (if (has envm "ALIEN_REPO_ROOT") (get envm "ALIEN_REPO_ROOT") nil))
          (env-script (if (has envm "ALIEN_SCRIPT_PATH") (get envm "ALIEN_SCRIPT_PATH") nil))
-         (repo (xrt-detect-repo-root env-repo cur self-exe env-script))
+         (repo (suites/strip-slashes (xrt-detect-repo-root env-repo cur self-exe env-script)))
          (script-path (s/join-nonempty (list (sh/path-join repo "build") aug-path) ":"))
          (cc-val (if (has envm "CC") (get envm "CC") "cc"))
          (make-val (if (has envm "MAKE") (get envm "MAKE") "make"))
@@ -255,12 +258,13 @@
         (list "gc-thresh" 'str nil nil "Runtime GC threshold in bytes (ELF _start flag)")
         (list "fast" 'flag nil nil "Run the default AlienWeb suite (web only)")
         (list "full" 'flag nil nil "Include long fuzz and DST suites (web only)")
-        (list "only" 'str nil nil "Run the one job with this name (test only)")))
+        (list "only" 'str nil nil "Run the one job with this name (test only)")
+        (list "skip-verified-lean-gate" 'flag nil nil "Leave verify-lean-gate to make verify-fsm (test, all and list-jobs only)")))
 
 ;; Format the concise usage string plus cli option details.
 (def xrt-usage-text (prog)
   (let ((p (if (and (stringp prog) (fx> (len prog) 0)) prog "alien-runner")))
-    (cat "usage: " p " [-j N|--jobs N] [deps|test|quick|web|surface|examples|verify|all|fuzz|summary-selftest]\n\n"
+    (cat "usage: " p " [-j N|--jobs N] [deps|test|quick|web|surface|examples|verify|all|fuzz|list-jobs|summary-selftest]\n\n"
          (cli/format-usage p "Native Alien test, examples, and verification runner." (xrt-cli-specs)))))
 
 ;; Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
@@ -348,16 +352,7 @@
 
 ;; Recognize a supported subcommand before probing the toolchain.
 (def xrt-valid-cmd-p (cmd)
-  (or (equal cmd "deps")
-      (equal cmd "test")
-      (equal cmd "quick")
-      (equal cmd "web")
-      (equal cmd "surface")
-      (equal cmd "examples")
-      (equal cmd "verify")
-      (equal cmd "all")
-      (equal cmd "fuzz")
-      (equal cmd "summary-selftest")))
+  (pairp (member cmd (list "deps" "test" "quick" "web" "surface" "examples" "verify" "all" "fuzz" "list-jobs" "summary-selftest"))))
 
 ;;; ============================================================================
 ;;; Section 3: Dependency Preflight (`deps`)
@@ -375,7 +370,8 @@
 (def xrt-required-bins ()
   (list "alien-compiler" "alien" "alien-link" "alien-eval" "alien-air-eval"
         "alien-opt" "alien-test" "alien-lean" "alien-verify" "alien-render"
-        "alien-fuzz" "alien-ir-verify" "alien-fmt" "alien-run" "alien-runner"))
+        "alien-fuzz" "alien-ir-verify" "alien-fmt" "alien-run" "alien-runner"
+        "alien-surface" "alien-tv"))
 
 ;; Probe an optional tool along aug-path in PATH order (checking qemu-aarch64-static fallback for qemu-aarch64).
 (def xrt-probe-path-tool ((name str) (aug-path str)) -> (? str) !fs-ro
@@ -510,7 +506,7 @@
               nil)))))
     nil))
 
-;; Emit a step's header, output, and [PASS]/[PASS-WITH-SKIPS]/[FAIL] verdict, updating runner state.
+;; Emit a step's header, output, and [PASS]/[PASS-WITH-SKIPS]/[SKIP]/[FAIL] verdict, updating runner state.
 (def xrt-record-step ((st xrt-state) (label str) (combined str) (rc i64) (dur-str str) (log-save str)) -> xrt-state (!io !fs !try)
   (let* ((_sv (xrt-save-log log-save combined rc))
          (st1 (xrt-emit-line st (cat ">>> " label)))
@@ -521,19 +517,20 @@
                   (tk/skip-scan combined)
                   nil))
          (nsk (length skips))
-         (dur-sfx (if (fx> (len dur-str) 0)
-                    (cat " (" dur-str ")")
-                    "")))
+         ;; A step that exits 0 but prints a failure line has failed.
+         (bad (if (fx= rc 0) (suites/reported-failures combined) nil))
+         (dur-sfx (if (fx> (len dur-str) 0) (cat " (" dur-str ")") "")))
     (cond
-      ((not (fx= rc 0))
-       (let ((st3 (xrt-emit-line st2 (cat "[FAIL] " label " (rc=" (str rc) ")"))))
+      ((or (not (fx= rc 0)) (pairp bad))
+       (let ((st3 (xrt-emit-line st2 (cat "[FAIL] " label (if (fx= rc 0) (cat " (exit 0, but reported: " (car bad) ")") (cat " (rc=" (str rc) ")"))))))
          (vec (cons label (at st3 0)) (at st3 1) (at st3 2) (at st3 3) (at st3 4))))
       ((fx> nsk 0)
        (let* ((tools (tk/skip-tools skips))
               (tools-disp (if (fx> (len tools) 0) tools "see [SKIP] lines"))
               (tools-sum (if (fx> (len tools) 0) tools "unspecified"))
-              (verdict (cat "[PASS-WITH-SKIPS] " label " (" (str nsk) " skipped: "
-                            tools-disp "; skipped checks are NOT verified)" dur-sfx))
+              (none (suites/ran-nothing combined))
+              (verdict (cat (if none "[SKIP] " "[PASS-WITH-SKIPS] ") label " (" (str nsk) " skipped: "
+                            tools-disp (if none "; nothing ran, NOT verified)" "; skipped checks are NOT verified)") dur-sfx))
               (step-rec (cat "  " label ": " (str nsk) " skipped (" tools-sum ")"))
               (st3 (xrt-emit-line st2 verdict)))
          (vec (at st3 0)
@@ -1099,6 +1096,10 @@
   (cond
     ((s/starts-with aln-rel "tests/multi_target/") (list "--lib-dir" "lib" "--lib-dir" "tests/multi_target"))
     ((s/starts-with aln-rel "tests/compiler/") (list "--lib-dir" "lib" "--lib-dir" "tests/compiler"))
+    ((equal aln-rel "tests/u64/oracle_check_test.aln") (list "--lib-dir" "lib" "--lib-dir" "bench/u64" "--lib-dir" "tests/u64"))
+    ((equal aln-rel "tests/tooling/runner/runner_suites_test.aln") (list "--lib-dir" "lib" "--lib-dir" "tools"))
+    ((or (equal aln-rel "tests/tooling/core_diff_test.aln") (equal aln-rel "tests/tooling/verify_lean_gate_test.aln"))
+     (list "--lib-dir" "lib" "--lib-dir" "bench/verify"))
     ((equal aln-rel "tools/scripts/check-test-hygiene.aln") (list "--lib-dir" "lib" "--lib-dir" "tests/acr"))
     (t nil)))
 
@@ -1110,12 +1111,17 @@
 ;; Build argv invoking one of the kept POSIX shell scripts through /bin/sh.
 (def xrt-sh-script (sh-rel extra-args) (cons "/bin/sh" (cons sh-rel extra-args)))
 
+;; Environment of a command or script that a job runs. Valgrind must never wait for a debug-symbol server, whatever the
+;; caller exported.
+(def- xrt-job-env (env-pairs)
+  (cons (cons "DEBUGINFOD_URLS" "") env-pairs))
+
 ;; Execute argv inside repo-root with env-pairs, skipping the cd shell wrapper when already in repo-root.
 (def xrt-exec-in-repo ((repo-root str) (need-cd bool) env-pairs (argv xrt-str-list)) -> xrt-cmd-res !exec
   (xrt-as-cmd-res
     (if need-cd
-      (sh/exec-in-dir repo-root env-pairs argv "")
-      (sh/exec-env env-pairs argv ""))))
+      (sh/exec-in-dir repo-root (xrt-job-env env-pairs) argv "")
+      (sh/exec-env (xrt-job-env env-pairs) argv ""))))
 
 ;; Run bench/verify/run_verify.aln --summary-selftest directly via build/alien-run (zero bash dependency).
 (def xrt-verify-summary-selftest ((repo-root str) (need-cd bool) (script-path str)) -> xrt-cmd-res (!fs-ro !exec)
@@ -1138,10 +1144,9 @@
 
 ;; Build the pure-Alien raw-socket TCP wire/auth harness (tests/act_tcp_check.aln or tests/act_auth_check.aln) with
 ;; build/alien --acr into a private temp dir and run it for target be; the harness prints its own [SKIP] lines.
-(def xrt-tcp-check ((repo-root str) (need-cd bool) (script-path str) (kind str) (be str)) -> xrt-cmd-res (!fs-ro !exec)
-  (let* ((is-wire (equal kind "wire"))
+(def xrt-tcp-check ((repo-root str) (need-cd bool) (script-path str) (src-rel str) (be str)) -> xrt-cmd-res (!fs-ro !exec)
+  (let* ((is-wire (equal src-rel "tests/act_tcp_check.aln"))
          (label-base (if is-wire "tcp-wire-and-mailbox-cap" "tcp-handshake-negative-auth"))
-         (src-rel (if is-wire "tests/act_tcp_check.aln" "tests/act_auth_check.aln"))
          (pfx (if is-wire "acttcp" "actauth"))
          (td (sh/mktemp-dir pfx)))
     (if (null td)
@@ -1272,7 +1277,7 @@
          (res (cond
                 ((eq kind 'cmd)
                  (let ((argv (at pay 0))
-                       (envp (at pay 1))
+                       (envp (xrt-job-env (at pay 1)))
                        (dir (at pay 2))
                        (tsecs (at pay 3)))
                    (xrt-as-cmd-res
@@ -1286,6 +1291,7 @@
                                                    (cons "CDPATH=; case \"$1\" in -) cd ./-;; *) cd -- \"$1\";; esac && shift && [ \"$#\" -gt 0 ] && case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac"
                                                          (cons "_" (cons dir argv)))))))
                           (sh/exec-timeout tsecs envp sh-argv "")))))))
+                ((eq kind 'owned) (suites/run-owned (at pay 0) (xrt-job-env (at pay 1)) (at pay 2) (at pay 3) (at pay 4)))
                 ((eq kind 'temp-cmd)
                  (xrt-temp-cmd (at pay 0) (at pay 1) (at pay 2) (at pay 3) (at pay 4)))
                 ((eq kind 'dup-defs)
@@ -1349,7 +1355,7 @@
     (let* ((j (car jobs))
            (pay (at j 3)))
       (xrt-jobs-to-sh-specs (cdr jobs)
-        (cons (vec (at j 1) (at pay 0) (at pay 1) (at pay 2) (at pay 3)) acc)))))
+        (cons (vec (at j 1) (at pay 0) (xrt-job-env (at pay 1)) (at pay 2) (at pay 3)) acc)))))
 
 ;; Replay ordered subprocess results; missing or mismatched records must never turn into a passing wave.
 (def xrt-record-sh-results ((st xrt-state) (jobs (list xrt-job)) results) -> xrt-state (!io !fs !try)
@@ -1722,7 +1728,8 @@
       (xrt-cmd-job "lib-gc-sections" "" (xrt-aln-script repo "tests/multi_target/lib_objects/lib_gc_sections_test.aln" nil) env wd 180)
       (xrt-cmd-job "alienos-target" ""
         (xrt-aln-script repo "tests/multi_target/freestanding/alienos_target_test.aln"
-          (if (or (sh/getenv "QEMU_AARCH64") (xrt-probe-path-tool "qemu-aarch64" (get cfg "script-path"))) (list "--require-live-a64") nil))
+          ;; An empty QEMU_AARCH64 names no emulator, and the test ignores it, too.
+          (if (or (not (equal (sh/getenv-or "QEMU_AARCH64" "") "")) (xrt-probe-path-tool "qemu-aarch64" (get cfg "script-path"))) (list "--require-live-a64") nil))
         env wd 300)
       (xrt-cmd-job "wasm-embedded-gc-peak" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm_embedded_gc_peak_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-copy-gc-room" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_copy_gc_room_test.aln" nil) env wd 300)
@@ -1771,93 +1778,76 @@
 
 ;; Build Wave 1 DWARF debug-info and compiler-maturation jobs in deterministic order.
 (def- xrt-wave1-dwarf-jobs (repo need-cd env-s)
-  (list
-    (xrt-mk-job 'temp-cmd "dwarf-debuginfo (-g)" ""
-      (vec repo need-cd "dwarf" (xrt-aln-script repo "tests/tooling/dwarf_debuginfo_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p3-dwarf-a64-macho (-g)" ""
-      (vec repo need-cd "p3dwarf" (xrt-aln-script repo "tests/compiler/debug_info/p3_dwarf_a64_macho_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p4-dwarf-locals-inlined (-g)" ""
-      (vec repo need-cd "p4dwarf" (xrt-aln-script repo "tests/compiler/debug_info/p4_dwarf_locals_inlined_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p5-high-arity-leaf-inline" ""
-      (vec repo need-cd "p5arity" (xrt-aln-script repo "tests/compiler/inlining/p5_high_arity_leaf_inline_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p6-a64-x64-ovf-mv" ""
-      (vec repo need-cd "p6ovfmv" (xrt-aln-script repo "tests/compiler/codegen/p6_a64_x64_ovf_mv_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p5-dwarf-10target-structs (-g)" ""
-      (vec repo need-cd "p5dwarf" (xrt-aln-script repo "tests/compiler/debug_info/p5_dwarf_10target_structs_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p6-dwarf-param-ffi-cfi (-g)" ""
-      (vec repo need-cd "p6dwarf" (xrt-aln-script repo "tests/compiler/debug_info/p6_dwarf_param_ffi_cfi_test.aln" nil) env-s))))
+  (xrt-temp-aln-jobs
+    (list
+      #("dwarf-debuginfo (-g)" "dwarf" "tests/tooling/dwarf_debuginfo_test.aln")
+      #("p3-dwarf-a64-macho (-g)" "p3dwarf" "tests/compiler/debug_info/p3_dwarf_a64_macho_test.aln")
+      #("p4-dwarf-locals-inlined (-g)" "p4dwarf" "tests/compiler/debug_info/p4_dwarf_locals_inlined_test.aln")
+      #("p5-high-arity-leaf-inline" "p5arity" "tests/compiler/inlining/p5_high_arity_leaf_inline_test.aln")
+      #("p6-a64-x64-ovf-mv" "p6ovfmv" "tests/compiler/codegen/p6_a64_x64_ovf_mv_test.aln")
+      #("p5-dwarf-10target-structs (-g)" "p5dwarf" "tests/compiler/debug_info/p5_dwarf_10target_structs_test.aln")
+      #("p6-dwarf-param-ffi-cfi (-g)" "p6dwarf" "tests/compiler/debug_info/p6_dwarf_param_ffi_cfi_test.aln"))
+    repo need-cd env-s nil))
 
-;; Build Wave 1 core W13, size, P12, SROA, FBIP, and loop optimization jobs in deterministic order.
+;; Build Wave 1 Alien-S and AIR selftest, vectorization, inlining, code size, SROA, FBIP, and loop optimization jobs in deterministic order.
 (def- xrt-wave1-core-opt-jobs ((repo str) (need-cd bool) (env-s any)) -> (list xrt-job)
-  (list
-    (xrt-mk-job 'temp-cmd "w13c-wproof-airl" ""
-      (vec repo need-cd "w13cwp" (xrt-aln-script repo "tests/compiler/inlining/w13c_wproof_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13c-abi-entry" ""
-      (vec repo need-cd "w13cae" (xrt-aln-script repo "tests/compiler/codegen/w13c_abi_entry_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13d-sdot" ""
-      (vec repo need-cd "w13dsdot" (xrt-aln-script repo "tests/compiler/simd/w13d_sdot_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13d-builtins" ""
-      (vec repo need-cd "w13dbi" (xrt-aln-script repo "tests/compiler/codegen/w13d_builtins_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13d-contract" ""
-      (vec repo need-cd "w13dfpc" (xrt-aln-script repo "tests/compiler/codegen/w13d_contract_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13d-fpre-verify" ""
-      (vec repo need-cd "w13dfpre" (xrt-aln-script repo "tests/compiler/codegen/w13d_fpre_verify_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p2-rt-shake" ""
-      (vec repo need-cd "p2rtshake" (xrt-aln-script repo "tests/compiler/binary_size/p2_rt_shake_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "dead-twin-prune" "" (vec repo need-cd "deadtwin" (xrt-aln-script repo "tests/compiler/binary_size/dead_twin_prune_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p2-lazy-struct-tag-intern" "" (vec repo need-cd "p2lazysym" (xrt-aln-script repo "tests/compiler/binary_size/p2_lazy_struct_tag_intern_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p2b-compile-speed-quote" ""
-      (vec repo need-cd "p2bcsq" (xrt-aln-script repo "tests/compiler/binary_size/p2b_compile_speed_quote_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p2b-native-diet" ""
-      (vec repo need-cd "p2bdiet" (xrt-aln-script repo "tests/compiler/binary_size/p2b_native_diet_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "rodata-const-section" ""
-      (vec repo need-cd "rodata" (xrt-aln-script repo "tests/compiler/binary_size/rodata_const_section_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "os-size-opt" ""
-      (vec repo need-cd "ossize" (xrt-aln-script repo "tests/compiler/binary_size/os_size_opt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "wave-s6-size-opt" ""
-      (vec repo need-cd "waves6" (xrt-aln-script repo "tests/compiler/binary_size/wave_s6_size_opt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "wave-s7-size-opt" ""
-      (vec repo need-cd "waves7" (xrt-aln-script repo "tests/compiler/binary_size/wave_s7_size_opt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p3-a64-static-quote" ""
-      (vec repo need-cd "p3a64qs" (xrt-aln-script repo "tests/compiler/binary_size/p3_a64_static_quote_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13b-layout-sites" ""
-      (vec repo need-cd "w13bsite" (xrt-aln-script repo "tests/compiler/codegen/w13b_layout_sites_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13b-mv-f64-abi" ""
-      (vec repo need-cd "w13bmv" (xrt-aln-script repo "tests/multi_target/codegen/w13b_mv_f64_abi_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p12-typefacts" ""
-      (vec repo need-cd "p12tf" (xrt-aln-script repo "tests/compiler/debug_info/p12_typefacts_debug_compat_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p12-scalar-fp-los" ""
-      (vec repo need-cd "p12sfl" (xrt-aln-script repo "tests/compiler/codegen/p12_scalar_fp_los_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p12-compile-speed-inliner" ""
-      (vec repo need-cd "p12csi" (xrt-aln-script repo "tests/compiler/inlining/p12_compile_speed_inliner_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "mt6-licm-remat" ""
-      (vec repo need-cd "mt6lr" (xrt-aln-script repo "tests/compiler/loops/mt6_licm_remat_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p8-struct-inline" ""
-      (vec repo need-cd "p8si" (xrt-aln-script repo "tests/compiler/inlining/p8_struct_inline_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p9-sroa-inline" ""
-      (vec repo need-cd "p9si" (xrt-aln-script repo "tests/compiler/inlining/p9_sroa_inline_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "r16-fbip-if-join-airl" ""
-      (vec repo need-cd "r16fbip" (xrt-aln-script repo "tests/compiler/inlining/r16_fbip_if_join_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "t14-vecn-bce-airl" ""
-      (vec repo need-cd "t14bce" (xrt-aln-script repo "tests/compiler/loops/t14_vecn_bce_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "t18c-fbip-join-airl" ""
-      (vec repo need-cd "t18cfb" (xrt-aln-script repo "tests/compiler/inlining/t18c_fbip_join_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "t21c-bce-airl" ""
-      (vec repo need-cd "t21cbce" (xrt-aln-script repo "tests/compiler/loops/t21c_bce_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p8-loop-opt" ""
-      (vec repo need-cd "p8lo" (xrt-aln-script repo "tests/compiler/loops/p8_loop_opt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p9-loop-v2" ""
-      (vec repo need-cd "p9lv2" (xrt-aln-script repo "tests/compiler/loops/p9_loop_v2_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "r16-bce-window-airl" ""
-      (vec repo need-cd "r16bw" (xrt-aln-script repo "tests/compiler/loops/r16_bce_window_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "u8-vec-blit-2d" ""
-      (vec repo need-cd "u8blit2d" (xrt-aln-script repo "tests/compiler/simd/u8_vec_blit_2d_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "u8-vec-fbip-freeze-copy" ""
-      (vec repo need-cd "u8fbip" (xrt-aln-script repo "tests/compiler/inlining/u8_vec_fbip_freeze_copy_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "ipa-ub-bmi2-select" ""
-      (vec repo need-cd "w10snd" (xrt-aln-script repo "tests/compiler/inlining/ipa_ub_bmi2_select_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "f16c-licm-bce-ipa-f64" ""
-      (vec repo need-cd "f16cbce" (xrt-aln-script repo "tests/multi_target/optimizer/f16c_licm_bce_ipa_f64_test.aln" nil) env-s))))
+  (xrt-temp-aln-jobs
+    (list
+      #("tls-layout-sandbox" "tlschk" "tests/rt3_tls_check.aln") #("alien-s-selftest" "alien-s" "tests/alien_s/run_alien_s_selftest.aln")
+      #("alien-s-s2-mmio-test" "alien-s-mmio" "tests/alien_s/run_alien_s_s2_mmio_test.aln")
+      #("alien-s-s2-atomics-test" "alien-s-atomics" "tests/alien_s/run_alien_s_s2_atomics_test.aln")
+      #("air-selftest" "air-st" "tests/air/run_air_selftest.aln") #("air-m1-selftest" "air-m1" "tests/air/run_air_m1_selftest.aln")
+      #("air-m2-selftest" "air-m2" "tests/air/run_air_m2_selftest.aln") #("air-m3-selftest" "air-m3" "tests/air/run_air_m3_selftest.aln")
+      #("air-m4b-selftest" "air-m4b" "tests/run_air_m4b_selftest.aln") #("air-m4b-jit-selftest" "air-m4b-jit" "tests/air/run_air_m4b_jit_selftest.aln")
+      #("air-m5a-selftest" "air-m5a" "tests/air/run_air_m5a_selftest.aln") #("air-m6-features" "air-m6f" "tests/air/air_m6_features_test.aln")
+      #("air-m6-selfhost" "air-m6s" "tests/air/air_m6_selfhost.aln") #("p10-autovec-v3" "p10-autovec-v3" "tests/compiler/simd/p10_autovec_v3_test.aln")
+      #("p10-phi-clo-sroa" "p10pcs" "tests/compiler/inlining/p10_phi_clo_sroa_test.aln")
+      #("p11-ipa-ret-sroa" "p11ipa" "tests/compiler/inlining/p11_ipa_ret_sroa_test.aln")
+      #("p11-autovec-v4-wasm-simd" "p11-autovec-v4" "tests/compiler/simd/p11_autovec_v4_wasm_simd_test.aln")
+      #("p11-ra-loop-opt" "p11rlo" "tests/compiler/codegen/p11_ra_loop_opt_test.aln")
+      #("p13-slp-divsqrt" "p13sds" "tests/compiler/simd/p13_slp_divsqrt_test.aln")
+      #("r16-f64vec-raw-entries" "r16fre" "tests/compiler/inlining/r16_f64vec_raw_entries_airl_test.aln")
+      #("p13-simd-lane-emul" "p13sle" "tests/compiler/simd/p13_simd_lane_emul_test.aln")
+      #("x64-sib-vec" "x64sibvec" "tests/compiler/simd/x64_sib_vec_test.aln") #("avx2-v4f64" "avx2v4f64" "tests/compiler/simd/avx2_v4f64_test.aln")
+      #("w13-x64-edge-table" "w13edge" "tests/compiler/w13_x64_edge_table_test.aln")
+      #("avx2-wide-map" "avx2wide" "tests/compiler/simd/avx2_wide_map_test.aln")
+      #("w13a-a64-cold-call" "w13acsp" "tests/compiler/codegen/w13a_a64_cold_call_test.aln")
+      #("a64-ccsw-fused-anchor-irv" "a64ccswirv" "tests/compiler/codegen/a64_ccsw_fused_anchor_irv_test.aln")
+      #("w13c-wproof-airl" "w13cwp" "tests/compiler/inlining/w13c_wproof_airl_test.aln")
+      #("w13c-abi-entry" "w13cae" "tests/compiler/codegen/w13c_abi_entry_test.aln") #("w13d-sdot" "w13dsdot" "tests/compiler/simd/w13d_sdot_test.aln")
+      #("w13d-builtins" "w13dbi" "tests/compiler/codegen/w13d_builtins_test.aln")
+      #("w13d-contract" "w13dfpc" "tests/compiler/codegen/w13d_contract_test.aln")
+      #("w13d-fpre-verify" "w13dfpre" "tests/compiler/codegen/w13d_fpre_verify_test.aln")
+      #("p2-rt-shake" "p2rtshake" "tests/compiler/binary_size/p2_rt_shake_test.aln")
+      #("dead-twin-prune" "deadtwin" "tests/compiler/binary_size/dead_twin_prune_test.aln")
+      #("p2-lazy-struct-tag-intern" "p2lazysym" "tests/compiler/binary_size/p2_lazy_struct_tag_intern_test.aln")
+      #("p2b-compile-speed-quote" "p2bcsq" "tests/compiler/binary_size/p2b_compile_speed_quote_test.aln")
+      #("p2b-native-diet" "p2bdiet" "tests/compiler/binary_size/p2b_native_diet_test.aln")
+      #("rodata-const-section" "rodata" "tests/compiler/binary_size/rodata_const_section_test.aln")
+      #("os-size-opt" "ossize" "tests/compiler/binary_size/os_size_opt_test.aln")
+      #("wave-s6-size-opt" "waves6" "tests/compiler/binary_size/wave_s6_size_opt_test.aln")
+      #("wave-s7-size-opt" "waves7" "tests/compiler/binary_size/wave_s7_size_opt_test.aln")
+      #("p3-a64-static-quote" "p3a64qs" "tests/compiler/binary_size/p3_a64_static_quote_test.aln")
+      #("w13b-layout-sites" "w13bsite" "tests/compiler/codegen/w13b_layout_sites_test.aln")
+      #("w13b-mv-f64-abi" "w13bmv" "tests/multi_target/codegen/w13b_mv_f64_abi_test.aln")
+      #("p12-typefacts" "p12tf" "tests/compiler/debug_info/p12_typefacts_debug_compat_test.aln")
+      #("p12-scalar-fp-los" "p12sfl" "tests/compiler/codegen/p12_scalar_fp_los_test.aln")
+      #("p12-compile-speed-inliner" "p12csi" "tests/compiler/inlining/p12_compile_speed_inliner_test.aln")
+      #("mt6-licm-remat" "mt6lr" "tests/compiler/loops/mt6_licm_remat_test.aln")
+      #("p8-struct-inline" "p8si" "tests/compiler/inlining/p8_struct_inline_test.aln")
+      #("p9-sroa-inline" "p9si" "tests/compiler/inlining/p9_sroa_inline_test.aln")
+      #("r16-fbip-if-join-airl" "r16fbip" "tests/compiler/inlining/r16_fbip_if_join_airl_test.aln")
+      #("t14-vecn-bce-airl" "t14bce" "tests/compiler/loops/t14_vecn_bce_airl_test.aln")
+      #("t18c-fbip-join-airl" "t18cfb" "tests/compiler/inlining/t18c_fbip_join_airl_test.aln")
+      #("t21c-bce-airl" "t21cbce" "tests/compiler/loops/t21c_bce_airl_test.aln") #("p8-loop-opt" "p8lo" "tests/compiler/loops/p8_loop_opt_test.aln")
+      #("p9-loop-v2" "p9lv2" "tests/compiler/loops/p9_loop_v2_test.aln")
+      #("r16-bce-window-airl" "r16bw" "tests/compiler/loops/r16_bce_window_airl_test.aln")
+      #("u8-vec-blit-2d" "u8blit2d" "tests/compiler/simd/u8_vec_blit_2d_test.aln")
+      #("u8-vec-fbip-freeze-copy" "u8fbip" "tests/compiler/inlining/u8_vec_fbip_freeze_copy_test.aln")
+      #("ipa-ub-bmi2-select" "w10snd" "tests/compiler/inlining/ipa_ub_bmi2_select_test.aln")
+      #("f16c-licm-bce-ipa-f64" "f16cbce" "tests/multi_target/optimizer/f16c_licm_bce_ipa_f64_test.aln"))
+    repo need-cd env-s nil))
+
 ;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 (def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
   (append (xrt-wave1-dwarf-jobs repo need-cd env-s)
@@ -1879,77 +1869,23 @@
       (xrt-cmd-job "warm-cache" "" (xrt-aln-script repo "tests/tooling/warm_cache_test.aln" nil) env-s wd nil)
       (xrt-cmd-job "tool-perf" "" (xrt-aln-script repo "tests/tooling/t2_tool_perf.aln" nil) env-s wd nil)
       (xrt-cmd-job "xao-case-cache" "" (xrt-aln-script repo "tests/tooling/xao_case_cache_test.aln" nil) env-s wd nil)
-      (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap" "" (vec repo need-cd script-path "wire" "x86-64"))
-      (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap (aarch64)" "" (vec repo need-cd script-path "wire" "aarch64"))
-      (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth" "" (vec repo need-cd script-path "auth" "x86-64"))
-      (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth (aarch64)" "" (vec repo need-cd script-path "auth" "aarch64"))
+      (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap" "" (vec repo need-cd script-path "tests/act_tcp_check.aln" "x86-64"))
+      (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap (aarch64)" "" (vec repo need-cd script-path "tests/act_tcp_check.aln" "aarch64"))
+      (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth" "" (vec repo need-cd script-path "tests/act_auth_check.aln" "x86-64"))
+      (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth (aarch64)" "" (vec repo need-cd script-path "tests/act_auth_check.aln" "aarch64"))
       (xrt-mk-job 'temp-cmd "actor-oom-isolation" ""
         (vec repo need-cd "actoom" (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
              (list (cons "PATH" script-path) (cons "TARGET" "x86-64"))))
       (xrt-mk-job 'temp-cmd "actor-oom-isolation (aarch64)" ""
         (vec repo need-cd "actoom" (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
              (list (cons "PATH" script-path) (cons "TARGET" "aarch64"))))
-      (xrt-mk-job 'temp-cmd "tls-layout-sandbox" ""
-        (vec repo need-cd "tlschk" (xrt-aln-script repo "tests/rt3_tls_check.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "alien-s-selftest" ""
-      (vec repo need-cd "alien-s" (xrt-aln-script repo "tests/alien_s/run_alien_s_selftest.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "alien-s-s2-mmio-test" ""
-      (vec repo need-cd "alien-s-mmio" (xrt-aln-script repo "tests/alien_s/run_alien_s_s2_mmio_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "alien-s-s2-atomics-test" ""
-      (vec repo need-cd "alien-s-atomics" (xrt-aln-script repo "tests/alien_s/run_alien_s_s2_atomics_test.aln" nil) env-s))
     (xrt-cmd-job "alien-s-num-selftest" "" (xrt-aln-script repo "tests/alien_s/run_alien_s_num_selftest.aln" (list "--use-compiler" "build/alien-compiler"))
       env-s wd nil)
     (xrt-cmd-job "alien-s-lean-extract" "" (list (sh/path-join repo "build/alien-run") "--lib-dir" "lib" "--lib-dir" "bench/verify"
                                             "tests/alien_s/run_alien_s_lean_extract_test.aln")
       env-s wd 1200)
-    (xrt-mk-job 'temp-cmd "air-selftest" ""
-      (vec repo need-cd "air-st" (xrt-aln-script repo "tests/air/run_air_selftest.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "air-m1-selftest" ""
-      (vec repo need-cd "air-m1" (xrt-aln-script repo "tests/air/run_air_m1_selftest.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "air-m2-selftest" ""
-      (vec repo need-cd "air-m2" (xrt-aln-script repo "tests/air/run_air_m2_selftest.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "air-m3-selftest" ""
-      (vec repo need-cd "air-m3" (xrt-aln-script repo "tests/air/run_air_m3_selftest.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "air-m4b-selftest" ""
-      (vec repo need-cd "air-m4b" (xrt-aln-script repo "tests/run_air_m4b_selftest.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "air-m4b-jit-selftest" ""
-      (vec repo need-cd "air-m4b-jit" (xrt-aln-script repo "tests/air/run_air_m4b_jit_selftest.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "air-m5a-selftest" ""
-      (vec repo need-cd "air-m5a" (xrt-aln-script repo "tests/air/run_air_m5a_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m5b-selftest" ""
-      (vec repo need-cd "air-m5b" (xrt-aln-script repo "tests/air/run_air_m5b_selftest.aln" nil) env-m5b))
-    (xrt-mk-job 'temp-cmd "air-m6-features" ""
-      (vec repo need-cd "air-m6f" (xrt-aln-script repo "tests/air/air_m6_features_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "air-m6-selfhost" ""
-      (vec repo need-cd "air-m6s" (xrt-aln-script repo "tests/air/air_m6_selfhost.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p10-autovec-v3" ""
-      (vec repo need-cd "p10-autovec-v3" (xrt-aln-script repo "tests/compiler/simd/p10_autovec_v3_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p10-phi-clo-sroa" ""
-      (vec repo need-cd "p10pcs" (xrt-aln-script repo "tests/compiler/inlining/p10_phi_clo_sroa_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p11-ipa-ret-sroa" ""
-      (vec repo need-cd "p11ipa" (xrt-aln-script repo "tests/compiler/inlining/p11_ipa_ret_sroa_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p11-autovec-v4-wasm-simd" ""
-      (vec repo need-cd "p11-autovec-v4" (xrt-aln-script repo "tests/compiler/simd/p11_autovec_v4_wasm_simd_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p11-ra-loop-opt" ""
-      (vec repo need-cd "p11rlo" (xrt-aln-script repo "tests/compiler/codegen/p11_ra_loop_opt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p13-slp-divsqrt" ""
-      (vec repo need-cd "p13sds" (xrt-aln-script repo "tests/compiler/simd/p13_slp_divsqrt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "r16-f64vec-raw-entries" ""
-      (vec repo need-cd "r16fre" (xrt-aln-script repo "tests/compiler/inlining/r16_f64vec_raw_entries_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p13-simd-lane-emul" ""
-      (vec repo need-cd "p13sle" (xrt-aln-script repo "tests/compiler/simd/p13_simd_lane_emul_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "x64-sib-vec" ""
-      (vec repo need-cd "x64sibvec" (xrt-aln-script repo "tests/compiler/simd/x64_sib_vec_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "avx2-v4f64" ""
-      (vec repo need-cd "avx2v4f64" (xrt-aln-script repo "tests/compiler/simd/avx2_v4f64_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13-x64-edge-table" ""
-      (vec repo need-cd "w13edge" (xrt-aln-script repo "tests/compiler/w13_x64_edge_table_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "avx2-wide-map" ""
-      (vec repo need-cd "avx2wide" (xrt-aln-script repo "tests/compiler/simd/avx2_wide_map_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13a-a64-cold-call" ""
-      (vec repo need-cd "w13acsp" (xrt-aln-script repo "tests/compiler/codegen/w13a_a64_cold_call_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "a64-ccsw-fused-anchor-irv" ""
-      (vec repo need-cd "a64ccswirv" (xrt-aln-script repo "tests/compiler/codegen/a64_ccsw_fused_anchor_irv_test.aln" nil) env-s)))
+      (vec repo need-cd "air-m5b" (xrt-aln-script repo "tests/air/run_air_m5b_selftest.aln" nil) env-m5b)))
     (xrt-wave1-core-opt-jobs repo need-cd env-s))))
 
 ;; Build `'temp-cmd` runner jobs from `#(label prefix script-path)` specs in deterministic order.
@@ -2071,34 +2007,24 @@
     (xrt-cmd-job "alien-fmt --self-test" "" (list "build/alien-fmt" "--self-test") env-s wd nil)
     (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec fmt-files env-s wd (exp-manifest/xrt-fmt-exceptions)))
     (xrt-cmd-job "run_sanitizers_test" "" (xrt-aln-script repo "tests/tooling/run_sanitizers_test.aln" nil) env-s wd 600)
-    (xrt-cmd-job "fuzz_opt_parity (bounded)" ""
-      (xrt-aln-script repo "tests/air/fuzz_opt_parity.aln" (list "--per-area" "2" "--batch" "2")) env-s wd 300)
-    (xrt-cmd-job "with_arena_vec_make_pin_test" ""
-      (xrt-aln-script repo "tests/multi_target/runtime/with_arena_vec_make_pin_test.aln" nil) env-s wd 120)
-    (xrt-cmd-job "dom_prop_ovf_range_pin_test" ""
-      (xrt-aln-script repo "tests/multi_target/optimizer/dom_prop_ovf_range_pin_test.aln" nil) env-s wd 120)
-    (xrt-cmd-job "i32_vec_simd_pin_test" ""
-      (xrt-aln-script repo "tests/multi_target/runtime/i32_vec_simd_pin_test.aln" nil) env-s wd 120)
-    (xrt-cmd-job "awfy_opt_soundness_test" ""
-      (xrt-aln-script repo "tests/multi_target/optimizer/awfy_opt_soundness_test.aln" nil) env-s wd 180)
+    (xrt-cmd-job "fuzz_opt_parity (bounded)" "" (xrt-aln-script repo "tests/air/fuzz_opt_parity.aln" (list "--per-area" "2" "--batch" "2")) env-s wd 300)
+    (xrt-cmd-job "with_arena_vec_make_pin_test" "" (xrt-aln-script repo "tests/multi_target/runtime/with_arena_vec_make_pin_test.aln" nil) env-s wd 120)
+    (xrt-cmd-job "dom_prop_ovf_range_pin_test" "" (xrt-aln-script repo "tests/multi_target/optimizer/dom_prop_ovf_range_pin_test.aln" nil) env-s wd 120)
+    (xrt-cmd-job "i32_vec_simd_pin_test" "" (xrt-aln-script repo "tests/multi_target/runtime/i32_vec_simd_pin_test.aln" nil) env-s wd 120)
+    (xrt-cmd-job "awfy_opt_soundness_test" "" (xrt-aln-script repo "tests/multi_target/optimizer/awfy_opt_soundness_test.aln" nil) env-s wd 180)
     (xrt-cmd-job "otel-wave3-sdk" "" (xrt-aln-script repo "tests/otel/otel_wave3_sdk_test.aln" nil) env-s wd 180)
-    (xrt-cmd-job "otel-wave4-grpc" ""
-      (xrt-aln-script repo "tests/otel/otlp_grpc_test.aln" nil) env-s wd 180)
+    (xrt-cmd-job "otel-wave4-grpc" "" (xrt-aln-script repo "tests/otel/otlp_grpc_test.aln" nil) env-s wd 180)
     (xrt-cmd-job "otel-w6-loadgen" "" (xrt-aln-script repo "tests/otel/w6_loadgen_test.aln" nil) env-s wd 600)
-    (xrt-cmd-job "pgo-profile-suite" ""
-      (xrt-aln-script repo "tests/pgo/run_pgo_tests.aln" nil) env-s wd 300)
+    (xrt-cmd-job "pgo-profile-suite" "" (xrt-aln-script repo "tests/pgo/run_pgo_tests.aln" nil) env-s wd 300)
     (xrt-cmd-job "check-test-hygiene" "" (xrt-aln-script repo "tools/scripts/check-test-hygiene.aln" nil) env-s wd nil)
-    (xrt-cmd-job "test_lean_extraction_gate" ""
-      (xrt-aln-script repo "tests/tooling/test_lean_extraction_gate.aln" nil) env-s wd nil)
+    (xrt-cmd-job "test_lean_extraction_gate" "" (xrt-aln-script repo "tests/tooling/test_lean_extraction_gate.aln" nil) env-s wd nil)
     (xrt-cmd-job "loc_hygiene_test" "" (xrt-aln-script repo "tests/tooling/loc_hygiene_test.aln" nil) env-s wd 60)
     (xrt-cmd-job "rattle_bench_test" "" (xrt-aln-script repo "tests/tools/rattle_bench_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "rebench_wip_test" "" (xrt-aln-script repo "tests/tools/rebench_wip_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "check_ml_rt_size_test" "" (xrt-aln-script repo "tests/tools/check_ml_rt_size_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "repo_template_test" "" (xrt-aln-script repo "tests/repo_template/repo_template_test.aln" nil) env-s wd 120)
-    (xrt-cmd-job "validate_results_a64_test" ""
-      (xrt-aln-script repo "tests/multi_target/aarch64/validate_results_a64_test.aln" nil) env-s wd 300)
-    (xrt-cmd-job "render_iteration_gif --check" ""
-      (xrt-aln-script repo "bench/touch/render_iteration_gif.aln" (list "--check")) env-s wd nil)
+    (xrt-cmd-job "validate_results_a64_test" "" (xrt-aln-script repo "tests/multi_target/aarch64/validate_results_a64_test.aln" nil) env-s wd 300)
+    (xrt-cmd-job "render_iteration_gif --check" "" (xrt-aln-script repo "bench/touch/render_iteration_gif.aln" (list "--check")) env-s wd nil)
     (xrt-cmd-job "sync-doc-links --check" "" (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) env-s wd nil)
     (xrt-cmd-job "update-bench-docs --check" "" (xrt-aln-script repo "tools/scripts/update-bench-docs.aln" (list "--check")) env-s wd nil))))
 
@@ -2139,21 +2065,19 @@
         env-test wd nil)
       (xrt-cmd-job "alien-lean --self-test" lean-log
         (list "build/alien-lean" "--self-test" "--jobs" lj-str) env-s wd nil)
-      (xrt-cmd-job "alien-fuzz --self-test --ir-verify" ""
-        (list "build/alien-fuzz" "--self-test" "--ir-verify" "--jobs" fj-str) env-s wd nil))))
+      (xrt-cmd-job "alien-fuzz --self-test --ir-verify" "" (list "build/alien-fuzz" "--self-test" "--ir-verify" "--jobs" fj-str) env-s wd nil))))
 
 ;; Select native Mach-O tests only on the host for which the compiler and tools are built as Mach-O.
 (def- xrt-darwin-arm64-p () -> bool !exec
   (let ((r (sys-exec (list "/usr/bin/uname" "-sm") "")))
     (and (fx= (car r) 0) (equal (cadr r) "Darwin arm64\n"))))
 
-;; Run the native phases, the host-independent tool self-tests, and source hygiene instead of executing Linux ELF
-;; test drivers; the lean and ir-verify logs feed the same verified log reuse as the Linux suite.
-(def- xrt-darwin-test-body ((st xrt-state) cfg (lean-log str) (irv-log str)) -> xrt-state (!io !fs !exec !try)
+;; Native phases, host-independent tool self-tests and source hygiene that replace the Linux ELF test drivers; the lean and
+;; ir-verify logs feed the same verified log reuse as the Linux suite.
+(def- xrt-darwin-jobs (cfg (lean-log str) (irv-log str)) -> (list xrt-job) (!fs-ro !exec !try)
   (let* ((repo (get cfg "repo"))
          (wd (if (get cfg "need-cd") repo nil))
          (envp (list (cons "PATH" (get cfg "script-path")))))
-    (xrt-run-serial-list st
       (list
         (xrt-cmd-job "alien-test (native Mach-O phases)" "" (list "build/alien-test") envp wd nil)
         (xrt-cmd-job "alien-ir-verify --self-test" irv-log (list "build/alien-ir-verify" "--self-test" "--jobs" "4") envp wd nil)
@@ -2165,39 +2089,75 @@
         (xrt-cmd-job "sync-doc-links --check" ""
           (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) envp wd nil)
         (xrt-cmd-job "update-bench-docs --check" ""
-          (xrt-aln-script repo "tools/scripts/update-bench-docs.aln" (list "--check")) envp wd nil)))))
+          (xrt-aln-script repo "tools/scripts/update-bench-docs.aln" (list "--check")) envp wd nil))))
 
-;; Jobs of the first wave of `test`.
-(def- xrt-first-wave (cfg irv-log) (!io !fs-ro !exec !try)
-  (append (xrt-wave1-jobs cfg irv-log) (append (xrt-compression-jobs cfg) (xrt-mt-ml-jobs cfg))))
+;; Turn suite rows into jobs that each own a temp root. A program row holds its level and the line that it must print.
+(def- xrt-owned-jobs ((rows (list suites/SuiteRow)) (program bool) (cfg xrt-cfg) (acc (list xrt-job))) -> (list xrt-job)
+  (if (null rows) (reverse acc)
+    (let* ((r (car rows)) (repo (get cfg "repo")) (path (at r 1)) (args (at r 2))
+           (argv (if program
+                   (list "build/alien" "--lib-dir" "lib" "--caps" "none" "--strict-types" (car args) "--file" path "--run" "main")
+                   (xrt-aln-script repo path args))))
+      (xrt-owned-jobs (cdr rows) program cfg
+        (cons (xrt-mk-job 'owned (at r 0) ""
+                (vec repo (list (cons "PATH" (get cfg "script-path"))) 1800 argv (if program (cadr args) ""))) acc)))))
 
-;; Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
-(def xrt-do-linux-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
-  (let ((test-config (sh/mktemp-dir "alien-tcfg")))
-    (if (null test-config)
-      (xrt-record-step st "test-config" "failed to create temp XDG_CONFIG_HOME dir\n" 1 "" "")
-      (let* ((w1 (xrt-first-wave cfg irv-log))
-             (st1 (if (> jobs 1)
-                    (xrt-run-wave st jobs w1)
-                    (xrt-run-serial-list st w1)))
-             (st2 (cond
-                    ((>= jobs 6)
-                     (let* ((q (/ jobs 4))
-                            (lj (if (< q 2) 2 q))
-                            (fj lj)
-                            (r (- jobs (+ lj fj)))
-                            (tj (if (< r 2) 2 r)))
-                       (xrt-run-wave st1 3 (xrt-wave2-jobs cfg test-config tj lj fj lean-log))))
-                    ((>= jobs 4)
-                     (let ((sj (/ jobs 2)))
-                       (xrt-run-wave st1 2 (xrt-wave2-jobs cfg test-config sj sj sj lean-log))))
-                    ((>= jobs 2)
-                     (xrt-run-wave st1 1 (xrt-wave2-jobs cfg test-config jobs jobs jobs lean-log)))
-                    (t
-                     (xrt-run-serial-list st1 (xrt-wave2-jobs cfg test-config 1 1 1 lean-log))))))
-        (progn
-          (sh/rm-rf test-config)
-          st2)))))
+;; Jobs of the suite manifest that run in Wave 1.
+(def- xrt-suite-jobs ((cfg xrt-cfg)) -> (list xrt-job) !io
+  (let* ((rows (append (suites/section-rows) (suites/suite-rows)))
+         (_ (if (get cfg "skip-lean-gate")
+              (print-err "[NOT RUN HERE] verify-lean-gate (--skip-verified-lean-gate): make verify-fsm runs the same file")
+              nil)))
+    (append (xrt-owned-jobs (if (get cfg "skip-lean-gate") (suites/without-lean-gate rows) rows) nil cfg nil)
+            (xrt-owned-jobs (suites/program-rows) t cfg nil))))
+
+;; Every Linux job of `test` in submission order, as waves #(width jobs) in which width 0 runs one job at a time. Wave 2 splits
+;; the CPUs three ways when jobs >= 6. `--only` finds a job by its name here.
+(def- xrt-linux-plan (cfg (jobs i64) (test-config str) (lean-log str) (irv-log str)) -> (list xrt-wave) (!io !fs-ro !exec !try)
+  (let* ((q (if (< jobs 8) 2 (/ jobs 4)))
+         (half (/ jobs 2))
+         (w2 (lambda (tj lj) -> (list xrt-job) (xrt-wave2-jobs cfg test-config tj lj lj lean-log))))
+    (list
+      (vec (if (> jobs 1) jobs 0)
+        (append (xrt-wave1-jobs cfg irv-log)
+          (append (xrt-compression-jobs cfg) (append (xrt-mt-ml-jobs cfg) (xrt-suite-jobs cfg)))))
+      (cond
+        ((>= jobs 6) (vec 3 (w2 (- jobs (* 2 q)) q)))
+        ((>= jobs 4) (vec 2 (w2 half half)))
+        ((>= jobs 2) (vec 1 (w2 jobs jobs)))
+        (t (vec 0 (w2 1 1))))
+      (vec 0 (xrt-owned-jobs (suites/quiet-rows) nil cfg nil)))))
+
+;; Every job of `test` on this host. `test` runs this plan and `list-jobs` prints it.
+(def- xrt-test-plan (cfg (jobs i64) (test-config str) (lean-log str) (irv-log str)) -> (list xrt-wave) (!io !fs-ro !exec !try)
+  (if (xrt-darwin-arm64-p)
+    (list (vec 0 (xrt-darwin-jobs cfg lean-log irv-log)))
+    (xrt-linux-plan cfg jobs test-config lean-log irv-log)))
+
+;; The jobs of all waves of a plan.
+(def- xrt-plan-jobs ((plan (list xrt-wave))) -> (list xrt-job)
+  (if (null plan) nil (append (at (car plan) 1) (xrt-plan-jobs (cdr plan)))))
+
+;; Run the waves in order, threading runner state.
+(def- xrt-run-plan ((st xrt-state) (plan (list xrt-wave))) -> xrt-state (!io !fs !exec !actors !try)
+  (if (null plan)
+    st
+    (let ((w (car plan)))
+      (xrt-run-plan (if (fx= (at w 0) 0) (xrt-run-serial-list st (at w 1)) (xrt-run-wave st (at w 0) (at w 1))) (cdr plan)))))
+
+;; Print the list-jobs line of each job of a wave.
+(def- xrt-print-jobs ((jobs (list xrt-job)) (wave i64) (width i64) (cfg xrt-cfg)) -> i64 !io
+  (if (null jobs) 0
+    (progn
+      (print (suites/job-line (car jobs) wave width (get cfg "self-exe") (cat (get cfg "repo") "/")))
+      (xrt-print-jobs (cdr jobs) wave width cfg))))
+
+;; Print the jobs that `test` would submit from wave number wave on, without starting any of them.
+(def- xrt-list-plan ((plan (list xrt-wave)) (wave i64) (cfg xrt-cfg)) -> i64 !io
+  (if (null plan) 0
+    (let ((w (car plan)))
+      (xrt-print-jobs (at w 1) wave (if (fx= (at w 0) 0) 1 (at w 0)) cfg)
+      (xrt-list-plan (cdr plan) (fx+ wave 1) cfg))))
 
 ;; Ordered list of evicted compiler selftest modules matching Makefile COMPILER_SELFTEST_MODULES.
 (def- xrt-compiler-selftest-modules ()
@@ -2301,12 +2261,14 @@
                            (at cm 1) (at cm 2))
                       1 "" "")))))))))))
 
-;; Use the native phase dispatcher on Darwin and retain the full Linux suite elsewhere.
+;; Run every wave of the test plan with a private XDG_CONFIG_HOME, after building the selftest compiler that Linux needs.
 (def xrt-do-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
-  (let ((st0 (if (xrt-darwin-arm64-p) st (xrt-ensure-selftest-compiler st cfg))))
-    (if (xrt-darwin-arm64-p)
-      (xrt-darwin-test-body st0 cfg lean-log irv-log)
-      (xrt-do-linux-test-body st0 cfg jobs lean-log irv-log))))
+  (let ((st0 (if (xrt-darwin-arm64-p) st (xrt-ensure-selftest-compiler st cfg)))
+        (test-config (sh/mktemp-dir "alien-tcfg")))
+    (if (null test-config)
+      (xrt-record-step st0 "test-config" "failed to create temp XDG_CONFIG_HOME dir\n" 1 "" "")
+      (let ((st1 (xrt-run-plan st0 (xrt-test-plan cfg jobs test-config lean-log irv-log))))
+        (progn (sh/rm-rf test-config) st1)))))
 
 ;; Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 (def xrt-run-examples-work (st cfg work jobs) (!io !fs !exec !actors !try)
@@ -2423,7 +2385,7 @@
   (let ((tc (sh/mktemp-dir "alien-tcfg")))
     (if (null tc)
       (progn (print-err "alien-runner: failed to create temp XDG_CONFIG_HOME dir") 1)
-      (let* ((js (exp-manifest/xrt-jobs-named (append (xrt-first-wave cfg "") (xrt-wave2-jobs cfg tc 1 1 1 "")) label nil))
+      (let* ((js (exp-manifest/xrt-jobs-named (xrt-plan-jobs (xrt-linux-plan cfg 1 tc "" "")) label nil))
              (rc (car (xrt-summary (xrt-only-run (xrt-new-state nil) js label)))))
         (progn (sh/rm-rf tc) rc)))))
 
@@ -2488,8 +2450,8 @@
                        (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path")
                             (list "--alien-s-extract") nil)))
              (st2 (if (null (sh/find-lean))
-                    (xrt-record-step st1 "verify-alien-s-extract" "" 0
-                      "[SKIP] verify-alien-s-extract: lean not found\n" "")
+                    (xrt-record-step st1 "verify-alien-s-extract"
+                      "[SKIP] verify-alien-s-extract: lean not found\n" 0 "" "")
                     (xrt-run-serial-step st1 as-job))))
         (car (xrt-summary st2))))))
 
@@ -2522,8 +2484,8 @@
                            (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path")
                                 (list "--alien-s-extract") nil)))
                  (st4 (if (null (sh/find-lean))
-                        (xrt-record-step st3 "verify-alien-s-extract" "" 0
-                          "[SKIP] verify-alien-s-extract: lean not found\n" "")
+                        (xrt-record-step st3 "verify-alien-s-extract"
+                          "[SKIP] verify-alien-s-extract: lean not found\n" 0 "" "")
                         (xrt-run-serial-step st3 as-job))))
             (progn
               (sh/rm-rf vdir)
@@ -2650,7 +2612,7 @@
          (l2 (s/split-lines (xrt-captured-text (cdr r2))))
          (f3 (xrt-st-check (xrt-has-prefix-line-p l2 "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump") "case2 ir skip not PASS" f2))
          (f4 (xrt-st-check (not (xrt-has-prefix-line-p l2 "[PASS] fake-ir")) "case2 ir plain PASS absent" f3))
-         (f5 (xrt-st-check (xrt-has-prefix-line-p l2 "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node") "case2 count and tools" f4))
+         (f5 (xrt-st-check (xrt-has-prefix-line-p l2 "[SKIP] fake-skip (2 skipped: as, node; nothing ran") "case2 count and tools" f4))
          (f6 (xrt-st-check (xrt-has-prefix-line-p l2 "SKIPPED: 3 skipped check(s) in 2 step(s)") "case2 SKIPPED list" f5))
          (f7 (xrt-st-check (xrt-has-prefix-line-p l2 "PASSED-WITH-SKIPS: ") "case2 final headline" f6))
          (f8 (xrt-st-check (not (xrt-has-prefix-line-p l2 "all steps passed")) "case2 no plain all-passed" f7))
@@ -2748,7 +2710,7 @@
          (i4d (xrt-line-index l4 ">>> fake-p4" 0))
          (f15 (xrt-st-check (xrt-has-pass-dur-line-p l4 "fake-p1") "case4 wave clean PASS" f))
          (f16 (xrt-st-check (xrt-has-prefix-line-p l4 "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump") "case4 wave ir skip" f15))
-         (f17 (xrt-st-check (xrt-has-prefix-line-p l4 "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node") "case4 wave two skips" f16))
+         (f17 (xrt-st-check (xrt-has-prefix-line-p l4 "[SKIP] fake-p3 (2 skipped: as, node; nothing ran") "case4 wave two skips" f16))
          (f18 (xrt-st-check (xrt-has-pass-dur-line-p l4 "fake-p4") "case4 wave throttled 4th job" f17))
          (f19 (xrt-st-check (xrt-has-prefix-line-p l4 "SKIPPED: 3 skipped check(s) in 2 step(s)") "case4 wave SKIPPED list" f18))
          (f20 (xrt-st-check (xrt-has-prefix-line-p l4 "PASSED-WITH-SKIPS: ") "case4 wave final headline" f19))
@@ -2872,10 +2834,10 @@
 (def- xrt-st-quick-cases ((tdir str) (self-exe str) f) (!io !fs !exec !actors !try)
   (let* ((why (exp-manifest/xrt-quick-self-test)) (f1 (xrt-st-check (null why) (cat "case9 quick checks: " (str why)) f))
          (opt "alien-opt --self-test") (esc (bytes-byte 27)) (lean "[SKIP] opt-e2e-lean-kernel: lean not found") (none (xrt-only-run (xrt-new-state t) nil "x")) (twin (xrt-cmd-job "x" "" (list "true") nil nil nil))
-         (got (list (xrt-st-only opt "ok" "1" 0) (xrt-st-only opt lean "1" 0) (xrt-st-only "other" "[FAIL] x" "1" 0) (xrt-st-only opt "ok" "1" 3)
+         (got (list (xrt-st-only opt "ok" "1" 0) (xrt-st-only opt lean "1" 0) (xrt-st-only "other" "[SKIP] x" "1" 0) (xrt-st-only opt "ok" "1" 3) (xrt-st-only "other" "[FAIL] x" "1" 0)
                 (xrt-st-only opt "[FAIL] x" "1" 0) (xrt-st-only opt "[FAIL] x" "2" 0) (xrt-st-only opt (cat esc "[33m[SKIP]" esc "[0m x") "1" 0) (car (xrt-summary none)) (car (xrt-summary (xrt-only-run (xrt-new-state t) (list twin twin) "x")))
                 (at (sh/exec-cmd (list self-exe "-j" "1" "--only" "no such job" "test") "") 0)))
-         (f2 (xrt-st-check (equal got '(0 0 0 1 1 1 1 1 1 1)) (cat "case9 --only: exit codes " (str got)) f1))
+         (f2 (xrt-st-check (equal got '(0 0 0 1 1 1 1 1 1 1 1)) (cat "case9 --only: exit codes " (str got)) f1))
          (log (sh/path-join tdir "quick.log")) (names (exp-manifest/xrt-quick-checks))
          (rc1 (xrt-st-quick (exp-manifest/xrt-quick-stand-in tdir "good" (exp-manifest/xrt-quick-meet names tdir)) tdir))
          (f3 (xrt-st-check (and (fx= rc1 0) (equal (s/sort-strings (s/split-lines (s/trim (read-file log)))) (exp-manifest/xrt-quick-log names nil)))
@@ -2885,6 +2847,32 @@
          (f4 (xrt-st-check (and (fx= rc2 1) (null real)) (cat "case9 quick: exit code " (str rc2) " for a failed check; " (if (null real) "" real)) f3))
          (r2 (xrt-quick-run (xrt-new-state t) (exp-manifest/xrt-quick-stand-in tdir "bad" "pkg-selection) exit 3;; loc_hygiene_test) exec sleep 20;;") tdir 4 5)))
     (xrt-st-check (equal (s/sort-strings (at r2 0)) '("loc_hygiene_test" "pkg-selection")) (cat "case9 quick names the wrong failures: " (str (at r2 0))) f4)))
+
+;; Run one step that prints the printf text out and exits 0, and return its summary.
+(def- xrt-st-printed ((out str)) (!io !fs !exec !try)
+  (xrt-summary (xrt-run-serial-step (xrt-new-state t) (xrt-cmd-job "fake-print" "" (list "/bin/sh" "-c" (cat "printf '" out "'")) nil nil nil))))
+
+(def- xrt-st-fails-p ((out str)) (!io !fs !exec !try) (fx= (car (xrt-st-printed out)) 1))
+
+;; Case 11: exit 0 does not hide a reported failure. Case 12: a skipped suite is no pass. Case 13: every job
+;; that runs a command clears DEBUGINFOD_URLS, also in a wave. "unset" would mean that nobody cleared it.
+(def- xrt-st-report-cases (f) (!io !fs !exec !try)
+  (let* ((f1 (xrt-st-check (and (xrt-st-fails-p "[FAIL] a\\n") (xrt-st-fails-p "ok\\nLispError: a\\n") (xrt-st-fails-p "\\033[1;31m[FAIL]\\033[0m a\\n") (xrt-st-fails-p "FAILED: 3\\n"))
+               "case11 [FAIL], LispError, a colored [FAIL] and FAILED: must fail a step with exit 0" f))
+         (f2 (xrt-st-check (not (or (xrt-st-fails-p "ERROR SUMMARY: 0 errors from 0 contexts\\n") (xrt-st-fails-p "0 FAILED, no ERROR\\n")))
+               "case11 a clean Valgrind summary or a zero count must pass" f1))
+         (skip (xrt-st-printed "[SKIP] s: cc not found\\n[SKIP-SUITE] s: cc not found\\n"))
+         (ls (s/split-lines (xrt-captured-text (cdr skip))))
+         (f3 (xrt-st-check (and (fx= (car skip) 0) (xrt-has-prefix-line-p ls "[SKIP] fake-print (1 skipped: cc; nothing ran")
+                                (xrt-has-prefix-line-p ls "SKIPPED: 1 skipped check(s) in 1 step(s)"))
+               "case12 a suite that skipped everything must count as skipped" f2))
+         (argv (list "/bin/sh" "-c" "echo \"<${DEBUGINFOD_URLS-unset}>\""))
+         (cmd (xrt-cmd-job "url" "" argv nil nil nil))
+         (clear (lambda (job) (equal (at (xrt-exec-job-safe job) 1) "<>\n"))))
+    (xrt-st-check (and (clear cmd) (clear (xrt-mk-job 'owned "url" "" (vec "/" nil 20 argv "")))
+                       (clear (xrt-mk-job 'temp-cmd "url" "" (vec "/" t "url" argv nil)))
+                       (equal (at (car (xrt-jobs-to-sh-specs (list cmd) nil)) 2) (list (cons "DEBUGINFOD_URLS" ""))))
+      "case13 a child must get an empty DEBUGINFOD_URLS" f3)))
 
 ;; Comprehensive regression test of serial/parallel accounting, dup_defs, SIGKILL, LOG_SAVE_PATH, and CLI exit 2.
 (def xrt-cmd-summary-selftest (cfg) (!io !fs !exec !actors !try)
@@ -2902,7 +2890,7 @@
              (f2a (xrt-st-check (null (exp-manifest/xrt-fmt-self-test (sh/path-join dd-root "fmt"))) "formatter job, see above" (xrt-st-tool-files dd-root dd-tools f2)))
              (f3 (xrt-st-wave-cases tdir dd-root dd-src f2a))
              (f3a (xrt-st-quick-cases tdir self-exe f3))
-             (f4 (xrt-st-cli-and-accounting-cases self-exe f3a))
+             (f4 (xrt-st-report-cases (xrt-st-cli-and-accounting-cases self-exe f3a)))
              ;; Case 10: the Stage-0 job runs in the repo root, also when that is not the current directory
              (r10 (xrt-stage0-vm-selftest (exp-manifest/xrt-stage0-probe-root (sh/path-join tdir "s0")) (get cfg "cc") (get cfg "aug-path")))
              (_s10 (if (s/starts-with (at r10 1) "[SKIP]") (print (cat (s/trim (at r10 1)) " (case10)")) nil)) ; no C compiler
@@ -2911,7 +2899,7 @@
           (sh/rm-rf tdir)
           (if (fx= f5 0)
             (progn
-              (print "[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)")
+              (print "[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI/report accounting)")
               0)
             1))))))
 
@@ -2944,7 +2932,8 @@
                        (let ((cmd (if (null pos) "test" (car pos))))
                          (if (not (xrt-valid-cmd-p cmd))
                            (progn (print-err (cat "ERROR: unknown command '" cmd "'")) (print-err (xrt-usage-text prog)) 2)
-                           (let* ((cfg (xrt-build-config prog))
+                           (let* ((skip-gate (get opts "skip-verified-lean-gate"))
+                                  (cfg (put (xrt-build-config prog) "skip-lean-gate" skip-gate))
                                   (cli-jobs (get opts "jobs"))
                                   (jobs-res (cond
                                               ((not (null cli-jobs)) (xrt-validate-jobs cli-jobs))
@@ -2956,6 +2945,8 @@
                                  (cond
                                    ((and (not (null (get opts "only"))) (not (equal cmd "test")))
                                     (progn (print-err "ERROR: --only is only supported by test") 2))
+                                   ((and skip-gate (not (member cmd (list "test" "all" "list-jobs"))))
+                                    (progn (print-err "ERROR: --skip-verified-lean-gate is only supported by test, all and list-jobs") 2))
                                    ((equal cmd "web") (xrt-cmd-web cfg jobs opts))
                                    ((equal cmd "surface") (xrt-cmd-surface cfg))
                                    ((or (get opts "fast") (get opts "full"))
@@ -2964,6 +2955,7 @@
                                    ((equal cmd "summary-selftest") (xrt-cmd-summary-selftest cfg))
                                    ((equal cmd "test") (if (null (get opts "only")) (xrt-cmd-test cfg jobs) (xrt-cmd-only cfg (get opts "only"))))
                                    ((equal cmd "quick") (xrt-cmd-quick cfg jobs))
+                                   ((equal cmd "list-jobs") (xrt-list-plan (xrt-test-plan cfg jobs "" "" "") 1 cfg))
                                    ((equal cmd "examples") (xrt-cmd-examples cfg jobs))
                                    ((equal cmd "verify") (xrt-cmd-verify cfg))
                                    ((equal cmd "all") (xrt-cmd-all cfg jobs))
