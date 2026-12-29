@@ -1,6 +1,6 @@
 ;;; tests/ml/recsys_perf/m13_cr8_bf16_tensorcore_test.aln -- CR8-W3 native bf16 / f16 RecSys kernels on CUDA.
 ;;;
-;;; Gate 1 (cc + ptxas): the CR8 PTX entries (RT_CUDA_TBE_HALF_PTX_SRC: 16-bit TBE forward / update / long-run;
+;;; Gate 1 (header preprocessor + ptxas): the CR8 PTX entries (RT_CUDA_TBE_HALF_PTX_SRC: 16-bit TBE forward / update / long-run;
 ;;;   RT_CUDA_HSTU_TC_PTX_SRC: Tensor-Core bf16 HSTU forward, dQ and dK / dV) assemble with 0 stack frame, 0 spill
 ;;;   bytes and no warnings on sm_80, sm_86, sm_90 and sm_100 ([SKIP] when cc or ptxas is missing; sm_100 [SKIP]s
 ;;;   on a ptxas without it), the mma.sync m16n8k16 bf16 instruction is present, the f32 PTX of the CR5 / CR6 sets is
@@ -14,7 +14,7 @@
 ;;;   * bf16 / f16 warp LayerNorm launches against the reference;
 ;;;   * an end-to-end bf16 RecSys step (TBE + HSTU + LayerNorm + MLP) captured as one CUDA Graph.
 ;;;
-;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/m13_cr8_bf16_tensorcore_test.aln --bin /tmp/t
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --lib-dir tests/ml/w31_pure_drivers --file tests/ml/recsys_perf/m13_cr8_bf16_tensorcore_test.aln --bin /tmp/t
 ;;; then /tmp/t --call main (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one).
 
 (import ml.runtime :as rt)
@@ -29,6 +29,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ptx_source :as ps)
 (import ml_recsys_perf_common_pure_helpers :only (rnd rnd-lens))
 (import ml_recsys_perf_pure_helpers :only (f64-abs iv iv32 nans offs-of want))
 (import ml_recsys_perf_str_pure_helpers :only (field))
@@ -93,21 +94,14 @@
     (check (cat "emit hstu-fast overlay: " (at r2 2)) (fx= 0 (at r2 0)))
     gen))
 
-;; Extracts one PTX source macro of ext/ml with a libc-only C program (optionally after rt_common.h, the runtime's
-;; view) and returns its text.
-(def- extract! ((cc str) (dir str) (gen str) (tag str) (hdr str) (mac str) (rt bool)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join dir (cat tag ".c"))) (bin (sh/path-join dir tag))
-         (_w (sh/write-atomic src (cat (if rt "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n#include \"rt_common.h\"\n" "")
-                                       "#include <stdio.h>\n#include \"" hdr "\"\n"
-                                       "int main(void) { fputs(\".version 7.0\\n.target sm_80\\n.address_size 64\\n\", stdout);\n"
-                                       "  fputs(" mac ", stdout); return 0; }\n") 384))
-         (b (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
-                               "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
-                               (cat "-I" gen) "-Iext/ml" src "-lm" "-pthread" "-o" bin) ""))
-         (_b (check (cat "compile PTX extractor " tag ": " (at b 2)) (fx= 0 (at b 0))))
-         (r (sh/exec-cmd (list bin) "")))
-    (check (cat "run PTX extractor " tag) (fx= 0 (at r 0)))
-    (at r 1)))
+;; Reads PTX source macros in the standalone or actual rt_common.h include environment.
+(def- extract! ((cc (list str)) (gen str) (hdr str) (names (list str)) (rt bool)) -> str !exec
+  (let ((macros (ps/macros! cc
+                  (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                                "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES" (cat "-I" gen) "-Iext/ml")
+                          (append (if rt '("-DRT_CUDA_PLAN_OPS_PTX_ONLY=1" "-include" "rt_common.h") nil)
+                                  (list "-include" hdr))))))
+    (cat (ps/preamble) (ps/macro-texts macros names))))
 
 ;; Certifies one extracted PTX set on the four targets.
 (def- ptx-set! ((ptxas str) (dir str) (what str) (txt str) (n i64)) -> bool (!io !fs !exec !try)
@@ -121,18 +115,18 @@
 ;; The CR8 PTX: 10 16-bit TBE entries + the SiLU epilogue, 6 Tensor-Core HSTU entries (real m16n8k16 bf16 MMAs), and
 ;; the standalone CR5 / CR6 sets unchanged at 12 entries each while the runtime's view carries both.
 (def- ptx-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((cc (sh/which "cc"))
+  (let* ((cc (ps/compiler!))
          (pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
          (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas"))))
     (if (null cc)
       (print "[SKIP] CR8 ptxas gate: cc not found")
       (let* ((gen (emit-cr8-overlays! dir))
-             (tbe (extract! cc dir gen "tbe" "rt_cuda_tbe_fast.h" "RT_CUDA_TBE_HALF_PTX_SRC RT_CUDA_CR8_EW_PTX_SRC" nil))
-             (tc (extract! cc dir gen "htc" "rt_cuda_hstu_fast.h" "RT_CUDA_HSTU_TC_PTX_SRC" nil))
-             (t5 (extract! cc dir gen "t5" "rt_cuda_tbe_fast.h" "RT_CUDA_TBE_FAST_PTX_SRC" nil))
-             (h6 (extract! cc dir gen "h6" "rt_cuda_hstu_fast.h" "RT_CUDA_HSTU_FAST_PTX_SRC" nil))
-             (rt5 (extract! cc dir gen "rt5" "rt_cuda_tbe_fast.h" "RT_CUDA_TBE_FAST_PTX_SRC" t))
-             (rt6 (extract! cc dir gen "rt6" "rt_cuda_hstu_fast.h" "RT_CUDA_HSTU_FAST_PTX_SRC" t)))
+             (tbe (extract! cc gen "rt_cuda_tbe_fast.h" '("RT_CUDA_TBE_HALF_PTX_SRC" "RT_CUDA_CR8_EW_PTX_SRC") nil))
+             (tc (extract! cc gen "rt_cuda_hstu_fast.h" '("RT_CUDA_HSTU_TC_PTX_SRC") nil))
+             (t5 (extract! cc gen "rt_cuda_tbe_fast.h" '("RT_CUDA_TBE_FAST_PTX_SRC") nil))
+             (h6 (extract! cc gen "rt_cuda_hstu_fast.h" '("RT_CUDA_HSTU_FAST_PTX_SRC") nil))
+             (rt5 (extract! cc gen "rt_cuda_tbe_fast.h" '("RT_CUDA_TBE_FAST_PTX_SRC") t))
+             (rt6 (extract! cc gen "rt_cuda_hstu_fast.h" '("RT_CUDA_HSTU_FAST_PTX_SRC") t)))
         (check "standalone CR5 / CR6 sets keep 12 entries each"
                (and (fx= 12 (mh/count-sub t5 ".visible .entry" 0 0)) (fx= 12 (mh/count-sub h6 ".visible .entry" 0 0))))
         (check "runtime view carries the CR8 entries"

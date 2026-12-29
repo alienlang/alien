@@ -20,6 +20,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ptx_source :as ps)
 (import ml_recsys_perf_pure_helpers :only (u16-nan-p u16-ord))
 
 ;; Fails the test with a diagnostic message.
@@ -83,22 +84,15 @@
          (ptxas-arch! ptxas p dir "sm_90" n nil what)
          (ptxas-arch! ptxas p dir "sm_100" n t what))))
 
-;; Emits Pure-Alien PTX overlay for cublaslt-silu and extracts RT_CR9_SILU_GEMM_PTX via a tiny standalone C program.
-(def- extract-silu-ptx! ((cc str) (dir str)) -> str (!io !fs !fs-ro !exec !try)
+;; Emits Pure-Alien PTX overlay for cublaslt-silu and reads its exact preprocessed array initializer.
+(def- extract-silu-ptx! ((cc (list str)) (dir str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
          (pdir (sh/realpath dir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
                           (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                 "--out-dir" pdir "--only" "cublaslt-silu") ""))
-         (_ov (check (cat "emit cublaslt-silu PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
-         (src (sh/path-join pdir "extract_silu.c"))
-         (bin (sh/path-join pdir "extract_silu"))
-         (_w (sh/write-atomic src "#include <stdio.h>\n#include \"rt_cublaslt_silu_ptx.h\"\nint main(void){ fputs(RT_CR9_SILU_GEMM_PTX, stdout); return 0; }\n" 384))
-         (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" (cat "-I" pdir) src "-o" bin) ""))
-         (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
-         (r (sh/exec-cmd (list bin) "")))
-    (check "run PTX extractor" (fx= 0 (at r 0)))
-    (at r 1)))
+         (_ov (check (cat "emit cublaslt-silu PTX overlay: " (at ov 2)) (fx= 0 (at ov 0)))))
+    (ps/array! cc (list (cat "-I" pdir)) (sh/path-join pdir "rt_cublaslt_silu_ptx.h") "RT_CR9_SILU_GEMM_PTX")))
 
 ;; Gate 1: pure generator checks + ptxas 0-spill certification for LN (4 kernels) and GEMM+SiLU (12 kernels).
 (def- gate-ptx! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -114,17 +108,19 @@
              ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas")
               "/usr/local/cuda-12.8/bin/ptxas")
              (t "")))
-         (c0 (sh/which "cc"))
-         (cc (if (not (null c0)) c0 "gcc")))
-    (if (equal ptxas "")
-      (progn (print "[SKIP] ptxas not found") t)
-      (let* ((ln-ks (list (cons "ln_bf16" (lw/ln-warp-fwd-ast-dt nil 'bf16))
-                          (cons "ln_bf16_bias" (lw/ln-warp-fwd-ast-dt t 'bf16))
-                          (cons "ln_f16" (lw/ln-warp-fwd-ast-dt nil 'f16))
-                          (cons "ln_f16_bias" (lw/ln-warp-fwd-ast-dt t 'f16))))
-             (_ln (cert-ln-ks! ptxas dir ln-ks))
-             (silu-ptx (extract-silu-ptx! cc dir)))
-        (ptx-set! ptxas dir "cr9_silu_gemm" silu-ptx 12)))))
+         (cc (ps/compiler!)))
+    (cond
+      ((equal ptxas "") (print "[SKIP] ptxas not found") t)
+      (t (let* ((ln-ks (list (cons "ln_bf16" (lw/ln-warp-fwd-ast-dt nil 'bf16))
+                             (cons "ln_bf16_bias" (lw/ln-warp-fwd-ast-dt t 'bf16))
+                             (cons "ln_f16" (lw/ln-warp-fwd-ast-dt nil 'f16))
+                             (cons "ln_f16_bias" (lw/ln-warp-fwd-ast-dt t 'f16))))
+                (_ln (cert-ln-ks! ptxas dir ln-ks)))
+           (if (null cc)
+             (progn (print "[SKIP] SiLU PTX header-text checks: C compiler not found") t)
+             (let* ((silu-ptx (extract-silu-ptx! cc dir))
+                    (_s (check "SiLU PTX has 12 entries" (fx= 12 (mh/count-sub silu-ptx ".visible .entry" 0 0)))))
+               (ptx-set! ptxas dir "cr9_silu_gemm" silu-ptx 12))))))))
 
 ;; Certifies each LayerNorm kernel AST with ptxas across sm_80..100.
 (def- cert-ln-ks! ((ptxas str) (dir str) (ks (list any))) -> bool (!io !fs !exec !try)
@@ -378,10 +374,9 @@
                                       (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
     path))
 
-;; Main entrypoint.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((dir (sh/mktemp-dir "alien-cr9-bf16"))
-         (_p (gate-ptx! dir))
+;; Runs the gates inside an owned scratch directory.
+(def- run! ((dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((_p (gate-ptx! dir))
          (bin (mh/resolve-daemon!))
          (sess-r (rt/rt-start bin "cuda")))
     (if (and (pairp sess-r) (eq (car sess-r) 'ok))
@@ -398,14 +393,16 @@
              (_stop2 (rt/rt-stop gpu2)))
         (check (cat "handle leak (default): " (str base-h) " -> " (str end-h)) (fx= base-h end-h))
         (check (cat "handle leak (fused=2): " (str base-h2) " -> " (str end-h2)) (fx= base-h2 end-h2))
-        (sh/rm-rf dir)
         (print "M13_CR9_BF16_KERNELS_PASSED")
         0)
       (progn
-        (sh/rm-rf dir)
         (print (cat "[SKIP] CUDA daemon unavailable: " (format-sexp sess-r)))
         (print "M13_CR9_BF16_KERNELS_PASSED")
         0))))
+
+;; Always run compiler-independent gates and the daemon path; clean scratch on every outcome.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (sh/with-temp-dir "alien-cr9-bf16" (lambda ((dir str)) (run! dir))))
 
 ;; CLI entrypoint for alien-run.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)

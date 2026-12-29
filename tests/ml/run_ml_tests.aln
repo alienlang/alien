@@ -356,10 +356,11 @@
     (t (add-lib-root (cdr argv) root (cons (car argv) acc)))))
 
 ;; argv whose tests/ml suite also finds the shared helper modules kept one folder above it (tests/ml/llm/ml_llm_*.aln
-;; for tests/ml/llm/serving/*.aln); a command that names no suite below tests/ml/<area>/ is unchanged.
+;; for tests/ml/llm/serving/*.aln), plus the shared C metadata readers used by pure PTX extraction.
+;; A command that names no suite below tests/ml/<area>/ is unchanged.
 (def- with-helper-root ((argv (list str))) -> (list str)
   (let ((root (suite-helper-root argv)))
-    (if (null root) argv (add-lib-root argv root nil))))
+    (if (null root) argv (add-lib-root (add-lib-root argv root nil) "tests/ml/w31_pure_drivers" nil))))
 
 ;; Where this worker starts its suites: its folder is its second argument, after "--worker".
 (def- here () -> session/Place (!io !exec) (session/worker-place (nth 2 (sys-argv))))
