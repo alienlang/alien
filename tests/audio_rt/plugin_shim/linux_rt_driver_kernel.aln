@@ -1,0 +1,67 @@
+;;; tests/audio_rt/plugin_shim/linux_rt_driver_kernel.aln -- Parameter setup and vtable construction for linux_rt_driver.aln.
+
+(module plugin_shim.linux_rt_driver_kernel
+  (import adsp_linux_abi :as linux)
+  (import bridges.periodic_abi :as abi)
+  (export rep-gm fill-bq rep-bq rep-svf rep-dly rep-kind ev-off put-kernel build-kernel)
+
+  ;; The harness calls a setup on this thread after each `init`, so it sets the parameters that the warm-up and
+  ;; the timed run must both see. `ADSP_ERR_ARG` is -2, which the test checks.
+  (def rep-gm ((s int) (sr i64)) -> i64 !ffi
+    (if (and (fx= (c-gm-param s 0 0.75) 0) (fx= (c-gm-param s 1 0.5) 0))
+      0
+      -2))
+
+  ;; Fill the 8 identical biquad sections (5 f64 coefficients each) at `c`.
+  (def fill-bq ((c int) (i i64)) -> i64 !ffi
+    (if (fx>= i 8)
+      0
+      (let ((o (fx* i 40)))
+        (ffi-write-f64 c o 0.25) (ffi-write-f64 c (fx+ o 8) 0.5) (ffi-write-f64 c (fx+ o 16) 0.25)
+        (ffi-write-f64 c (fx+ o 24) -0.2) (ffi-write-f64 c (fx+ o 32) 0.05)
+        (fill-bq c (fx+ i 1)))))
+
+  ;; Install the biquad coefficient bank; an allocation failure reads as an argument error.
+  (def rep-bq ((s int) (sr i64)) -> i64 !ffi
+    (let ((c (c-calloc 40 8)))
+      (if (= c 0) -2 (progn (fill-bq c 0) (let ((rc (c-bq-bank s 0 c 40))) (c-free c) rc)))))
+
+  ;; Set the state-variable filter parameters, stopping at the first rejection.
+  (def rep-svf ((s int) (sr i64)) -> i64 !ffi
+    (if (and (fx= (c-svf-param s 0 0.2) 0) (fx= (c-svf-param s 1 0.7) 0))
+      0
+      -2))
+
+  ;; Set the delay parameters, stopping at the first rejection.
+  (def rep-dly ((s int) (sr i64)) -> i64 !ffi
+    (if (and (fx= (c-dly-param s 0 64.5) 0) (fx= (c-dly-param s 1 0.35) 0))
+      0
+      -2))
+
+  ;; Set kernel `kind` up. The bad and the failing callback use the gain_mix parameters.
+  (def rep-kind ((kind i64) (s int) (sr i64)) -> i64 !ffi
+    (cond ((fx= kind 1) (rep-bq s sr)) ((fx= kind 2) (rep-svf s sr)) ((fx= kind 3) (rep-dly s sr)) (t (rep-gm s sr))))
+
+  ;; Byte offset of `name` in a producer event.
+  (def ev-off ((name str)) -> i64 (abi/offset-of "adsp_event" name))
+
+  ;; Write the functions of `kind` into their vtable slots, from slot `i` on. Kinds past the last kernel are the first
+  ;; one with another `process`. Returns nil when an address is null.
+  (def put-kernel ((vt int) (kind i64) (slots (list str)) (i i64)) -> bool !ffi
+    (if (null slots)
+      t
+      (let* ((n (len (linux/vtable-slots))) (all (fx* n (len (abi/kernels)))) (extra (fx- kind (len (abi/kernels))))
+             (fn (kernel-address (cond ((fx< extra 0) (fx+ (fx* kind n) i))
+                                       ((equal (car slots) "process") (fx+ all extra))
+                                       (t i)))))
+        (if (= fn 0) nil
+          (progn (ffi-write-ptr vt (linux/vtable-offset (car slots)) fn) (put-kernel vt kind (cdr slots) (fx+ i 1)))))))
+
+  ;; Build the vtable of `kind`, or null for an unknown kind.
+  (def build-kernel ((kind i64)) -> int !ffi
+    (let ((vt (c-calloc 1 (linux/vtable-bytes))))
+      (if (and (not (= vt 0)) (fx>= kind 0) (fx<= kind (fx+ (len (abi/kernels)) 1)) (put-kernel vt kind (linux/vtable-slots) 0))
+        vt
+        (progn (c-free vt) 0))))
+
+)
