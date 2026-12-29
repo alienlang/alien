@@ -1,0 +1,352 @@
+;;; RFC 5321/5322 checked addr-spec conformance, hostile bytes, absolute offsets,
+;;; twelve-slot reuse/reset, exact-fit canonical emission, and allocation probes.
+;;; Pure tests: --caps none --strict-types; also --check-contracts at -O1/-O2.
+(import email_checked :as em)
+
+;; Fail loudly on an integer mismatch; error construction is off the hot path.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "EMAIL_ASSERT " name " got=" (str got) " want=" (str want)))))
+;; Fail loudly on a false invariant.
+(def- yes! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "EMAIL_ASSERT " name))))
+;; Convert raw string bytes into an owned vector without interpreting Unicode.
+(def- bytes-loop ((s str) (i i64) (v !u8-vec)) -> !u8-vec
+  (if (< i 0) v (bytes-loop s (- i 1) (u8-vec-set v i (byte s i)))))
+;; Allocate a test input once, outside production scans and hot probe loops.
+(def- bytes ((s str)) -> u8-vec
+  (bytes-loop s (- (len s) 1) (u8-vec-make (len s) 0)))
+;; Check every byte of a canary span, including prefix and suffix.
+(def- canary? ((v &u8-vec) (s i64) (e i64) (b i64)) -> bool
+  (if (>= s e) t (and (= (u8-vec-ref v s) b) (canary? v (+ s 1) e b))))
+;; Check every metadata slot of a cleared prefix or suffix.
+(def- slots? ((v &i64-vec) (s i64) (e i64) (b i64)) -> bool
+  (if (>= s e) t (and (= (i64-vec-ref v s) b) (slots? v (+ s 1) e b))))
+;; Compare emitted wire bytes against an independent expected string.
+(def- wire? ((v &u8-vec) (wp i64) (s str) (i i64)) -> bool
+  (if (>= i (len s)) t
+    (and (= (u8-vec-ref v (+ wp i)) (byte s i)) (wire? v wp s (+ i 1)))))
+;; Build bounded repeated ASCII strings for independent length-limit tests.
+(def- repeat-loop ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (<= n 0) (strbuf-to-str sb) (repeat-loop (- n 1) b (strbuf-push-byte! sb b))))
+;; Repeat a byte n times in a single test allocation.
+(def- repeated ((n i64) (b i64)) -> str
+  (repeat-loop n b (strbuf-new n)))
+
+;; Verify all twelve successful slots at nonzero source offset.
+(def- success-meta ((m &i64-vec) (n i64) (local i64) (labels i64) (flags i64)
+                    (quoted i64) (kind i64) (dot i64)) -> i64
+  (progn
+    (eq! "meta rc" (em/email-meta-rc m) 0)
+    (eq! "meta offset" (i64-vec-ref m 1) (+ 4 n))
+    (eq! "local start" (i64-vec-ref m 2) 4)
+    (eq! "local end" (i64-vec-ref m 3) (+ 4 local))
+    (eq! "domain start" (i64-vec-ref m 4) (+ 5 local))
+    (eq! "domain end" (i64-vec-ref m 5) (+ 4 n))
+    (eq! "label count" (i64-vec-ref m 6) labels)
+    (eq! "flags" (i64-vec-ref m 7) flags)
+    (eq! "local kind" (i64-vec-ref m 8) quoted)
+    (eq! "domain kind" (i64-vec-ref m 9) kind)
+    (eq! "wire length" (i64-vec-ref m 10) n)
+    (eq! "trailing dot" (i64-vec-ref m 11) dot)
+    (yes! "meta extension untouched" (slots? m 12 14 171))
+    0))
+
+;; Validate and emit a successful case with nonzero sp/wp and exact-fit output.
+(def- accept ((s str) (expected str) (flags i64) (local i64) (labels i64)
+              (quoted i64) (kind i64) (dot i64)) -> i64
+  (let* ((src (bytes (cat "ZZZZ" s "XX"))) (end (+ 4 (len s)))
+         ((m !i64-vec) (em/email-validate-into src 4 end flags (i64-vec-make 14 171)))
+         ((out !u8-vec) (em/email-emit-canonical-into (u8-vec-make (+ 3 (len s)) 170) 3 src 4 end flags)))
+    (progn
+      (eq! s (em/email-validate src 4 end flags) 0)
+      (yes! "valid predicate" (em/email-valid? src 4 end flags))
+      (eq! "canonical size" (em/email-canonical-wire-size src 4 end flags) (len expected))
+      (success-meta m (len s) local labels flags quoted kind dot)
+      (yes! "exact canonical bytes" (wire? out 3 expected 0))
+      (yes! "output prefix" (canary? out 0 3 170))
+      (yes! "source prefix" (wire? src 0 "ZZZZ" 0))
+      (yes! "source suffix" (wire? src end "XX" 0))
+      (let (((small !u8-vec) (em/email-emit-canonical-into (u8-vec-make (+ 2 (len s)) 170) 3 src 4 end flags)))
+        (yes! "one byte short untouched" (canary? small 0 (u8-vec-len small) 170)))
+      (let (((wide !u8-vec) (em/email-emit-canonical-into (u8-vec-make (+ 6 (len s)) 170) 3 src 4 end flags)))
+        (progn (yes! "wide bytes" (wire? wide 3 expected 0))
+               (yes! "wide suffix" (canary? wide (+ 3 (len s)) (u8-vec-len wide) 170))))
+      0)))
+
+;; Every error tests absolute offset, full reset after success, safe reuse back to
+;; success, input canaries, and completely untouched destination at nonzero wp.
+(def- refuse ((s str) (flags i64) (rc i64) (off i64)) -> i64
+  (let* ((src (bytes (cat "ZZZZ" s "XX"))) (end (+ 4 (len s)))
+         (good (bytes "ZZZZUser@EXAMPLE.COMXX"))
+         ((m0 !i64-vec) (em/email-validate-into good 4 20 0 (i64-vec-make 14 171)))
+         ((m !i64-vec) (em/email-validate-into src 4 end flags m0))
+         ((out !u8-vec) (em/email-emit-canonical-into (u8-vec-make 320 170) 7 src 4 end flags)))
+    (progn
+      (eq! s (em/email-validate src 4 end flags) rc)
+      (yes! "invalid predicate" (not (em/email-valid? src 4 end flags)))
+      (eq! "size refuses" (em/email-canonical-wire-size src 4 end flags) rc)
+      (eq! "refusal meta rc" (em/email-meta-rc m) rc)
+      (eq! (cat "absolute first failure: " s) (i64-vec-ref m 1) (+ 4 off))
+      (yes! "failure resets every span" (slots? m 2 12 -1))
+      (yes! "failure extension" (slots? m 12 14 171))
+      (yes! "failure output untouched" (canary? out 0 320 170))
+      (yes! "failure source prefix" (wire? src 0 "ZZZZ" 0))
+      (yes! "failure source suffix" (wire? src end "XX" 0))
+      (let (((again !i64-vec) (em/email-validate-into good 4 20 0 m)))
+        (success-meta again 16 4 2 0 0 0 0))
+      0)))
+
+;; Strict atoms, all atext punctuation, domain LDH and option combinations.
+(def test-atoms () -> i64
+  (progn
+    (accept "User.Name+TAG@EXAMPLE.COM" "User.Name+TAG@example.com" 0 13 2 0 0 0)
+    (accept "!#$%&'*+-/=?^_`{|}~@A.B" "!#$%&'*+-/=?^_`{|}~@a.b" 4 19 2 0 0 0)
+    (accept "a@B" "a@b" 0 1 1 0 0 0)
+    (accept "A@X-Y.123" "A@x-y.123" 4 1 2 0 0 0)
+    (accept "a@1.2.3.4" "a@1.2.3.4" 0 1 4 0 0 0)
+    (accept "a@123" "a@123" 0 1 1 0 0 0)
+    (accept "a@XN--BCHER-KVA.DE" "a@xn--bcher-kva.de" 4 1 2 0 0 0)
+    (accept "\"A\"@B.C." "\"A\"@b.c." 15 3 2 1 0 1)
+    (refuse "\"A\"@[IPv6:::1]" 15 -10 14)
+    (accept "a@EXAMPLE.COM." "a@example.com." 12 1 2 0 0 1)
+    (refuse "" 0 -2 0) (refuse "@a.b" 0 -2 0)
+    (refuse ".a@b.c" 0 -3 0) (refuse "a..b@c.d" 0 -3 2)
+    (refuse "a.@b.c" 0 -3 1) (refuse "a." 0 -3 1)
+    (refuse "abc" 0 -3 3) (refuse "a b@c.d" 0 -3 1)
+    (refuse "a@" 0 -7 2) (refuse "a@.b" 0 -7 2)
+    (refuse "a@b..c" 0 -7 4) (refuse "a@b." 0 -7 3)
+    (refuse "a@-b.c" 0 -7 2) (refuse "a@b-.c" 0 -7 3)
+    (refuse "a@b-" 0 -7 3) (refuse "a@b_c" 0 -7 3)
+    (refuse "a@b@c" 0 -7 3) (refuse "a@b/c" 0 -7 3)
+    (refuse "a@b" 4 -10 3) (refuse "a@b." 12 -10 3)
+    0))
+
+;; Printable qtext and quoted-pair only; no unescaped quotes or CTLs.
+(def test-quotes () -> i64
+  (progn
+    (accept "\"User Name\"@EXAMPLE.COM" "\"User Name\"@example.com" 1 11 2 1 0 0)
+    (accept "\"\"@B.C" "\"\"@b.c" 1 2 2 1 0 0)
+    (accept "\"a@b\"@C.D" "\"a@b\"@c.d" 1 5 2 1 0 0)
+    (accept "\"a\\\"b\\\\c\"@D.E" "\"a\\\"b\\\\c\"@d.e" 1 9 2 1 0 0)
+    (refuse "\"a\"@b.c" 0 -6 0) (refuse "\"a" 1 -6 2)
+    (refuse "\"a\\" 1 -6 3) (refuse "\"a\"x@b.c" 1 -6 3)
+    (refuse "\"a\"" 1 -3 3) (refuse "\"a\" \r\n@b.c" 1 -6 3)
+    (refuse "\"a\tb\"@c.d" 1 -6 2)
+    (refuse "\"a\\\tb\"@c.d" 1 -6 3)
+    (refuse "\"a\r\nb\"@c.d" 1 -6 2)
+    (refuse "\"a\\\r\nb\"@c.d" 1 -6 3)
+    0))
+
+;; Literal vectors cover compression, exact group count, embedded IPv4 and tags.
+(def test-literals () -> i64
+  (progn
+    (accept "A@[127.0.0.1]" "A@[127.0.0.1]" 2 1 0 0 1 0)
+    (accept "a@[255.100.10.0]" "a@[255.100.10.0]" 2 1 0 0 1 0)
+    (accept "a@[IPv6:::1]" "a@[ipv6:::1]" 2 1 0 0 2 0)
+    (accept "a@[IPv6:::]" "a@[ipv6:::]" 2 1 0 0 2 0)
+    (accept "a@[IPv6:2001:DB8::ABCD]" "a@[ipv6:2001:db8::abcd]" 2 1 0 0 2 0)
+    (accept "a@[iPv6:1:2:3:4:5:6:7:8]" "a@[ipv6:1:2:3:4:5:6:7:8]" 2 1 0 0 2 0)
+    (accept "a@[IPv6:::FFFF:192.0.2.1]" "a@[ipv6:::ffff:192.0.2.1]" 2 1 0 0 2 0)
+    (accept "a@[IPv6:1:2:3:4:5:6:192.0.2.1]" "a@[ipv6:1:2:3:4:5:6:192.0.2.1]" 2 1 0 0 2 0)
+    (accept "a@[IPv6:1:2:3:4:5::192.0.2.1]" "a@[ipv6:1:2:3:4:5::192.0.2.1]" 2 1 0 0 2 0)
+    (accept "a@[IPv6:1:2:3:4:5:6:7::]" "a@[ipv6:1:2:3:4:5:6:7::]" 2 1 0 0 2 0)
+    (accept "\"A\"@[IPv6:::1]" "\"A\"@[ipv6:::1]" 3 3 0 1 2 0)
+    (refuse "a@[127.0.0.1]" 0 -9 2)
+    (refuse "a@[127.0.0.1]" 6 -10 13)
+    (refuse "a@[256.0.0.1]" 2 -9 5)
+    (refuse "a@[01.2.3.4]" 2 -9 4)
+    (refuse "a@[1.2.3]" 2 -9 8)
+    (refuse "a@[1.2.3.4.5]" 2 -9 10)
+    (refuse "a@[1..2.3]" 2 -9 5)
+    (refuse "a@[1.2.3.4" 2 -9 10)
+    (refuse "a@[1.2.3.4]x" 2 -9 11)
+    (refuse "a@[IPv5:::1]" 2 -9 6)
+    (refuse "a@[IPv6:1:2:3]" 2 -9 13)
+    (refuse "a@[IPv6:1::2::3]" 2 -9 12)
+    (refuse "a@[IPv6:12345::]" 2 -9 12)
+    (refuse "a@[IPv6:1:2:3:4:5:6:7:8:9]" 2 -9 24)
+    (refuse "a@[IPv6:1:2:3:4:5:6:7:8::]" 2 -9 23)
+    (refuse "a@[IPv6:1:2:3:4:5:6:7:]" 2 -9 22)
+    (refuse "a@[IPv6:::1%lo]" 2 -9 11)
+    (refuse "a@[IPv6:::ffff:256.1.2.3]" 2 -9 17)
+    (refuse "a@[IPv6:::1]x" 2 -9 12)
+    (refuse "a@[IPv6:1::2:3:4:5:6:7:8]" 2 -9 24)
+    (refuse "a@[IPv6:1:2:3:4:5:6::192.0.2.1]" 2 -9 24)
+    (refuse "a@[IPv6:1:::2]" 2 -9 11)
+    (refuse "a@[IPv6:1:2::3:::4]" 2 -9 14)
+    (refuse "a@[IPv6::1:]" 2 -9 8)
+    (refuse "a@[IPv6:1:]" 2 -9 10)
+    (refuse "a@[IPv6:::1:]" 2 -9 12)
+    (refuse "a@[IPv6:::.1.2.3]" 2 -9 10)
+    (refuse "a@[.1.2.3]" 2 -9 3)
+    (refuse "a@[1.2.3.]" 2 -9 9)
+    0))
+
+;; Exact RFC wire boundaries and first-failure ordering across distant faults.
+(def test-boundaries () -> i64
+  (let* ((l64 (repeated 64 65)) (l65 (repeated 65 65))
+         (d63 (repeated 63 66)) (d64 (repeated 64 66))
+         (d189 (cat d63 "." d63 "." (repeated 61 67)))
+         (d190 (cat d63 "." d63 "." (repeated 62 67)))
+         (a254 (cat l64 "@" d189)))
+    (progn
+      (accept (cat l64 "@B.C") (cat l64 "@b.c") 0 64 2 0 0 0)
+      (refuse (cat l65 "@B.C") 0 -4 64)
+      (accept (cat "a@" d63 ".C") (cat "a@" (repeated 63 98) ".c") 0 1 2 0 0 0)
+      (refuse (cat "a@" d64 ".C") 0 -8 65)
+      (eq! "254 independent count" (len a254) 254)
+      (accept a254 (cat l64 "@" (repeated 63 98) "." (repeated 63 98) "." (repeated 61 99)) 0 64 3 0 0 0)
+      (refuse (cat l64 "@" d190) 0 -5 254)
+      (accept (cat "\"" (repeated 62 65) "\"@B.C") (cat "\"" (repeated 62 65) "\"@b.c") 1 64 2 1 0 0)
+      (refuse (cat "\"" (repeated 63 65) "\"@B.C") 1 -4 64)
+      (refuse (cat "." l65 "@" d190 "\r\n") 0 -3 0)
+      (refuse (cat l65 "@bad_domain\r\n") 0 -4 64)
+      (refuse (cat "a@-" d190 "\r\n") 0 -7 2)
+      (refuse (cat "a@" d64 "\r\n") 0 -8 65)
+      (refuse (cat "a@x_" (repeated 300 65)) 0 -7 3)
+      (refuse (cat l64 "@" d189 "x\r\n") 0 -5 254)
+      0)))
+
+;; Construct n single-byte hostname labels independently of scanner packing.
+(def- labels-loop ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (<= n 1) (strbuf-to-str (strbuf-push-byte! sb b))
+    (labels-loop (- n 1) b (strbuf-push-byte! (strbuf-push-byte! sb b) 46))))
+;; Allocate the full fixture once, retaining every possible label count.
+(def- labels ((n i64) (b i64)) -> str
+  (labels-loop n b (strbuf-new (* n 2))))
+;; Check counts 16..126, including the packed metadata nibble/byte boundaries.
+(def- label-count-loop ((n i64)) -> i64
+  (if (> n 126) 0
+    (progn
+      (accept (cat "a@" (labels n 65)) (cat "a@" (labels n 97)) 4 1 n 0 0 0)
+      (label-count-loop (+ n 1)))))
+;; Length at the current dot wins, but a preceding hyphen is an earlier fault.
+(def test-dotted-boundaries () -> i64
+  (let* ((host (labels 126 97)) (a253 (cat "a@" host)))
+    (progn
+      (label-count-loop 16)
+      (eq! "126 labels independent count" (len a253) 253)
+      (eq! "254 dotted independent count" (len (cat a253 ".")) 254)
+      (accept (cat a253 ".") (cat a253 ".") 8 1 126 0 0 1)
+      (refuse (cat a253 ".") 0 -7 253)
+      (eq! "255 double-dot independent count" (len (cat a253 "..")) 255)
+      (refuse (cat a253 "..") 8 -5 254)
+      (refuse (cat a253 "..") 0 -5 254)
+      (refuse (cat a253 "b.") 8 -5 254)
+      (refuse (cat a253 "-.") 8 -7 253)
+      (refuse (cat a253 "-.") 0 -7 253)
+      0)))
+
+;; All control bytes and every non-ASCII byte are hostile in each wire context.
+(def- hostile-byte-loop ((b i64)) -> i64
+  (if (> b 255) 0
+    (let ((bad (or (< b 32) (>= b 127))))
+      (progn
+        (if bad
+          (let ((s (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b))))
+            (progn
+              (refuse (cat "a" s "@b.c") 0 -3 1)
+              (refuse (cat "a@b" s ".c") 0 -7 3)
+              (refuse (cat "\"a" s "\"@b.c") 1 -6 2)
+              (refuse (cat "\"a\\" s "\"@b.c") 1 -6 3)))
+          0)
+        (hostile-byte-loop (+ b 1))))))
+;; Header injection, mailbox wrappers, comments and UTF-8 confusables are refused.
+(def test-hostile () -> i64
+  (progn
+    (refuse "a\r\nBcc:evil@b.c" 0 -3 1)
+    (refuse "a@b.c\r\nBcc:evil@d.e" 0 -7 5)
+    (refuse "<a@b.c>" 0 -3 0)
+    (refuse "a@b.c>" 0 -7 5)
+    (refuse "Name <a@b.c>" 0 -3 4)
+    (refuse "a(comment)@b.c" 0 -3 1)
+    (refuse "a@b.c(comment)" 0 -7 5)
+    (refuse "a@[1.2.3.4]\r\n" 2 -9 11)
+    ;; Raw UTF-8 fullwidth @, dot, Cyrillic a, and non-breaking space.
+    (refuse (cat "a" (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) 239) 188) 160)) "b.c") 0 -3 1)
+    (refuse (cat "a@b" (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) 239) 188) 142)) "c") 0 -7 3)
+    (refuse (cat (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 208) 176)) "@b.c") 0 -3 0)
+    (refuse (cat "a" (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 160)) "@b.c") 0 -3 1)
+    (hostile-byte-loop 0)
+    0))
+
+;; Bad bounds never enter scanners or stores, even with contracts and i64 extrema.
+(def- bad-bounds ((sp i64) (end i64) (flags i64) (wp i64)) -> i64
+  (let* ((src (bytes "ZZZZa@b.cXX"))
+         ((m !i64-vec) (em/email-validate-into src sp end flags (i64-vec-make 14 171)))
+         ((out !u8-vec) (em/email-emit-canonical-into (u8-vec-make 32 170) wp src sp end flags)))
+    (progn
+      (eq! "bad bounds scalar" (em/email-validate src sp end flags) -1)
+      (yes! "bad bounds predicate" (not (em/email-valid? src sp end flags)))
+      (eq! "bad bounds size" (em/email-canonical-wire-size src sp end flags) -1)
+      (eq! "bad bounds meta rc" (em/email-meta-rc m) -1)
+      (yes! "bad bounds reset" (slots? m 0 12 -1))
+      (yes! "bad bounds extension" (slots? m 12 14 171))
+      (yes! "bad bounds output" (canary? out 0 32 170))
+      0)))
+;; Test all short meta lengths and their unchanged destination contract.
+(def- short-meta-loop ((n i64)) -> i64
+  (if (>= n 12) 0
+    (let* ((src (bytes "a@b.c"))
+           ((m !i64-vec) (em/email-validate-into src 0 5 0 (i64-vec-make n 171))))
+      (progn (eq! "short rc" (em/email-meta-rc m) -1)
+             (yes! "short untouched" (slots? m 0 n 171))
+             (short-meta-loop (+ n 1))))))
+;; Test negative and extreme write offsets on valid nonzero source spans.
+(def- bad-wp ((wp i64)) -> i64
+  (let* ((src (bytes "ZZZZa@B.CXX"))
+         ((out !u8-vec) (em/email-emit-canonical-into (u8-vec-make 32 170) wp src 4 9 0)))
+    (yes! "write bounds untouched" (canary? out 0 32 170))))
+;; Exercise each public flag constant and overflow-free caller guard.
+(def test-caller-bounds () -> i64
+  (progn
+    (eq! "quoted flag" (em/FLAG_ALLOW_QUOTED_LOCAL) 1)
+    (eq! "literal flag" (em/FLAG_ALLOW_DOMAIN_LITERAL) 2)
+    (eq! "TLD flag" (em/FLAG_REQUIRE_TLD) 4)
+    (eq! "dot flag" (em/FLAG_ALLOW_TRAILING_DOT) 8)
+    (bad-bounds -1 9 0 7) (bad-bounds 4 12 0 7) (bad-bounds 9 4 0 7)
+    (bad-bounds 4 -1 0 7) (bad-bounds 4 9 -1 7) (bad-bounds 4 9 16 7)
+    (bad-bounds -1152921504606846976 9 0 7)
+    (bad-bounds 4 1152921504606846975 0 7)
+    (bad-bounds 1152921504606846975 1152921504606846975 0 7)
+    (bad-bounds 4 9 1152921504606846975 7)
+    (bad-wp -1) (bad-wp 33) (bad-wp 32)
+    (bad-wp -1152921504606846976) (bad-wp 1152921504606846975)
+    (short-meta-loop 0)
+    (let* ((src (bytes "a@B.C"))
+           ((out !u8-vec) (em/email-emit-canonical-into (u8-vec-make 5 170) 0 src 0 5 0)))
+      (yes! "zero offset exact fit" (wire? out 0 "a@b.c" 0)))
+    0))
+
+;; Reuse both affine buffers; scalar calls, failure reset and emit refusals share
+;; the hot loop. No test labels, strings, tuples or vectors are built inside it.
+(def- gc-spin ((src &u8-vec) (bad &u8-vec) (qsrc &u8-vec) (ip &u8-vec)
+               (m !i64-vec) (out !u8-vec) (n i64)) -> i64
+  (requires (>= n 0))
+  (decreases n)
+  (if (= n 0) (em/email-meta-rc m)
+    (let* ((r (em/email-validate src 4 20 0))
+           (q (em/email-canonical-wire-size qsrc 0 (u8-vec-len qsrc) 1))
+           (v (em/email-valid? ip 0 (u8-vec-len ip) 2))
+           ((m0 !i64-vec) (em/email-validate-into bad 4 21 0 m))
+           (br (em/email-meta-rc m0))
+           ((m1 !i64-vec) (em/email-validate-into src 4 20 0 m0))
+           ((o0 !u8-vec) (em/email-emit-canonical-into out 3 src 4 20 0))
+           ((o1 !u8-vec) (em/email-emit-canonical-into o0 3 bad 4 21 0)))
+      (if (and (= r 0) (> q 0) v (= br -7) (= (u8-vec-ref o1 3) 85)
+               (= (i64-vec-ref m1 3) 8) (= (u8-vec-ref o1 18) 109))
+        (gc-spin src bad qsrc ip m1 o1 (- n 1))
+        -99))))
+;; Compare --gc-stats ALLOC_BYTES at n=0 and n=10000 in fresh processes.
+(def gc-probe ((n i64)) -> i64
+  (let* ((src (bytes "ZZZZUser@EXAMPLE.COMXX"))
+         (bad (bytes "ZZZZUser@EXAMPLE..COMXX"))
+         (qsrc (bytes "\"A B\"@C.D")) (ip (bytes "a@[IPv6:::ffff:192.0.2.1]"))
+         ((m !i64-vec) (em/email-validate-into src 4 20 0 (em/email-meta-new)))
+         ((out !u8-vec) (u8-vec-make 32 170)))
+    (gc-spin src bad qsrc ip m out n)))
+;; Execute the independent boundary, syntax, hostile, meta and emitter oracles.
+(def main () -> str
+  (progn (test-atoms) (test-quotes) (test-literals) (test-boundaries)
+         (test-dotted-boundaries) (test-hostile) (test-caller-bounds) (eq! "reuse probe" (gc-probe 100) 0))
+  "EMAIL_CHECKED_OK ALL_TESTS_PASSED")
