@@ -103,8 +103,9 @@
            (members (map-get-or c 'members (vec 10 11 12)))
            (r (if remote (vec (if (= bad 0) 0 827544399) (if bad-rank (+ 1 i) i)
                             (if (= bad 2) 17 (at row 2)) (if (= bad 3) 42 (at row 3)) (not fail)
-                            (if (= bad 5) 99 (at members i)) (if (= bad 6) "truncated" (token))) row)))
-      (votes c w phase row (fx+ i 1) (vec-push xs r)))))
+                            (if (= bad 5) 99 (at members i)) (if (= bad 6) "truncated" (token))) row))
+           (r (if (= bad 7) (vec-push r 0) r)) (xs (vec-push xs r)))
+      (votes c w phase row (fx+ i 1) (if (and (= bad 8) (= (fx+ i 1) w)) (vec-push xs r) xs)))))
 
 ;; Each mock rank sees a uniform row set; the remote proposal may differ from its own.
 (def- collective-rows ((local vec) (peer vec) (w i64) (rank int) (i i64) (rows vec)) -> vec
@@ -239,7 +240,9 @@
       (collective-vote
         (let* ((w (at a 2)) (local (at a 4)) (peer (map-get-or c 'peer-proposal local)))
           (if (and (quiet? c) (stream? x) (kind? c (at a 1) 'comm) (> w 1) (> (at a 3) 0) (vecp local))
-            (s/make-DriverReply 0 (collective-rows local peer w (map-get-or c 'rank 0) 0 (vec)) c) (deny c))))
+            (s/make-DriverReply 0
+              (map-get-or c 'collective-rows (collective-rows local peer w (map-get-or c 'rank 0) 0 (vec))) c)
+            (deny c))))
       (transport-prepare
         (let ((n (at a 5)) (nonce (at a 6)))
           (if (and (not (active? c)) (or (= x 1) (= x 4)) (s/handle? n)
@@ -329,6 +332,91 @@
          (b (go a 'dist_allreduce (vec 0 17 101 102 'sum))))
     (go b 'cgraph_end (vec))))
 
+;; Group registration bounds and membership are checked before publishing a group.
+(def- registration-checks () -> i64 !io
+  (let* ((st (fixture 0 0 (make-map)))
+         (a (vec 15 (+ (comm) 1) 1 (vec 10 11) t 99 0 0 0 100))
+         (top (cmd st 'group_attach a))
+         (rank (cmd st 'group_attach (vec-set a 2 2)))
+         (member (cmd st 'group_attach (vec-set a 3 (vec 10 2147483648))))
+         (duplicate (cmd st 'group_attach (vec-set a 3 (vec 10 10))))
+         (handle (cmd st 'module_attach (vec 18446744073709551616))))
+    (count-checks
+      (check "group 15 accepts the last rank" (and (= 0 (s/step-rc top)) (= 15 (s/step-value top))))
+      (check "group attach rejects rank equal to world" (= (s/invalid) (s/step-rc rank)))
+      (check "group attach rejects member IDs above INT32_MAX" (= (s/invalid) (s/step-rc member)))
+      (check "group attach rejects duplicate member IDs" (= (s/invalid) (s/step-rc duplicate)))
+      (check "module attach rejects handles at two to the power of 64" (= (s/invalid) (s/step-rc handle))))))
+
+;; Each row is (command arguments result-code), sent to the same unchanged state.
+(def- answers ((st s/Engine) (label str) (rows list)) -> i64 !io
+  (if (null rows) 0
+    (let* ((row (car rows)) (got (s/step-rc (cmd st (car row) (cadr row)))))
+      (fx+ (check (cat label ": " (str row) " gave " (str got)) (= got (nth 2 row)))
+        (answers st label (cdr rows))))))
+
+;; Setup result after one group agreement with this eligibility and byte limit.
+(def- setup-after ((ok bool) (bytes int)) -> int
+  (s/step-rc (cmd (go (fixture 0 0 (make-map)) 'group_agree (vec 0 0 ok 99 bytes 1 0)) 'channel_setup (vec 0 0))))
+
+;; Both sides of every limit that a command checks before it calls the driver.
+(def- limit-checks () -> i64 !io
+  (let* ((st (fixture 0 0 (make-map))) (bad (s/invalid))
+         (loaded (go st 'module_attach (vec 7)))
+         (capture (go st 'cgraph_begin (vec (gid) 0)))
+         (owned (go st 'buffer_alloc (vec 103 128 0 32)))
+         (in-time (s/engine-with-cookie owned (map-put (map-put (s/engine-cookie owned) 'busy t) 'remaining-ms 10000)))
+         (long-poll (s/step-state (cmd st 'dist_graph_drain (vec 30000))))
+         (lost (cmd (fault st 'stream-drain 1 5) 'dist_graph_drain (vec 0)))
+         (top-dev (fixture 3 0 (map-put (make-map) 'ordinal 2147483647)))
+         (past-dev (fixture 3 0 (map-put (make-map) 'ordinal 2147483648)))
+         (first-dev (fixture 3 0 (map-put (make-map) 'ordinal 0)))
+         (no-dev (fixture 3 0 (map-put (make-map) 'ordinal -1))))
+    (count-checks
+      (answers st "limits" (list
+        (list 'group_attach (vec 1 (+ (comm) 1) 0 (vec 10 2147483647) t 99 0 0 0 100) 0)
+        (list 'group_attach (vec 1 (+ (comm) 1) 0 (vec 0 10) t 99 0 0 0 100) 0)
+        (list 'group_attach (vec 1 (+ (comm) 1) 0 (vec -1 10) t 99 0 0 0 100) bad)
+        (list 'group_attach (vec 1 (+ (comm) 1) -1 (vec 10 11) t 99 0 0 0 100) bad)
+        (list 'group_attach (vec -1 (+ (comm) 1) 0 (vec 10 11) t 99 0 0 0 100) bad)
+        (list 'group_attach (vec 16 (+ (comm) 1) 0 (vec 10 11) t 99 0 0 0 100) bad)
+        (list 'module_attach (vec 18446744073709551615) 0) (list 'module_attach (vec 0) bad)
+        (list 'dist_graph_marks (vec 0 0) bad) (list 'dist_graph_marks (vec 0 1) 0)
+        (list 'dist_graph_marks (vec 0 65536) 0) (list 'dist_graph_marks (vec 0 65537) bad)
+        (list 'dist_graph_enable (vec 0 -1) bad) (list 'dist_graph_enable (vec 0 0) 0)
+        (list 'dist_graph_enable (vec 0 1) 0) (list 'dist_graph_enable (vec 0 2) bad)
+        (list 'dist_oneshot (vec 0 -2) bad) (list 'dist_oneshot (vec 0 -1) 0)
+        (list 'dist_oneshot (vec 0 9223372036854775807) 0) (list 'dist_oneshot (vec 0 9223372036854775808) bad)
+        (list 'dist_ts_cap (vec -1) bad) (list 'dist_ts_cap (vec 0) 0)
+        (list 'dist_ts_cap (vec 32) 0) (list 'dist_ts_cap (vec 33) bad)
+        (list 'dist_graph_drain (vec -1) bad) (list 'dist_graph_drain (vec 0) 0)
+        (list 'dist_graph_drain (vec 2147483647) 0) (list 'dist_graph_drain (vec 2147483648) bad)
+        (list 'dist_allreduce (vec 0 9223372036854775808 101 102 'sum) bad)
+        (list 'dist_allreduce (vec 0 -1 101 102 'sum) bad)
+        ;; One byte short of two elements for each element size.
+        (list 'buffer_attach (vec 104 (src) 2 9 2) 0) (list 'buffer_attach (vec 104 (src) 1 9 2) bad)
+        (list 'buffer_attach (vec 104 (src) 8 3 2) 0) (list 'buffer_attach (vec 104 (src) 7 3 2) bad)
+        (list 'buffer_attach (vec 104 (src) 16 5 2) 0) (list 'buffer_attach (vec 104 (src) 15 5 2) bad)
+        (list 'buffer_attach (vec 104 (src) 4 7 2) 0) (list 'buffer_attach (vec 104 (src) 3 7 2) bad)))
+      (answers loaded "module attached twice" (list (list 'module_attach (vec 7) bad)))
+      (answers capture "module attached during capture" (list (list 'module_attach (vec 7) bad)))
+      (check "setup needs graph eligibility and at least one byte"
+        (and (= (s/unsupported) (setup-after nil 65536)) (= (s/unsupported) (setup-after t 0)) (= 0 (setup-after t 1))))
+      (check "a free that drains in exactly ten seconds succeeds" (= 0 (s/step-rc (cmd in-time 'buffer_free (vec 103)))))
+      (check "a public drain waits at most 25 seconds" (= 25000 (at (car (calls long-poll 'stream-drain)) 1)))
+      (check "a drain error other than busy is not reported as busy" (= (s/poisoned) (s/step-rc lost)))
+      (check "peer ordinals run from 0 to INT32_MAX"
+        (and (null (calls no-dev 'peer-capable)) (not (null (calls first-dev 'peer-capable)))
+          (not (null (calls top-dev 'peer-capable))) (null (calls past-dev 'peer-capable))))
+      (check "a vote with an extra field or an extra row is refused before anything is mapped"
+        (and (extra-vote-refused? 7) (extra-vote-refused? 8))))))
+
+;; True when setup stops at the first vote because the remote votes carry the given defect.
+(def- extra-vote-refused? ((field int)) -> bool
+  (let* ((st (fixture 0 0 (map-put (make-map) 'bad-field field)))
+         (r (cmd (go st 'group_agree (vec 0 0 t 99 65536 1 0)) 'channel_setup (vec 0 0))))
+    (and (= (s/unsupported) (s/step-rc r)) (null (calls (s/step-state r) 'transport-map)))))
+
 ;; Counts parity and teardown invariants on the NCCL path.
 (def- basic-checks () -> i64 !io
   (let* ((st (graph-fixture 0 0 (make-map)))
@@ -361,12 +449,20 @@
          (bc (go scat 'dist_broadcast (vec 0 3 101 102 2)))
          (raw (go bc 'dist_allgather_ptr (vec 0 4 (src) (dst) 32 0)))
          (multi (go raw 'dist_allreduce_multi (vec 0 5 101 102 'sum (vec 12 19))))
-         (v (calls multi 'nccl-collective)))
+         (v (calls multi 'nccl-collective))
+         (top-seq (cmd st 'dist_allreduce (vec 0 9223372036854775807 101 102 'sum)))
+         (i8 (cmd st 'dist_allreduce_ptr (vec 0 1 (src) (dst) 'sum 7 9)))
+         (i8-payload (car (calls (s/step-state i8) 'nccl-collective))))
     (count-checks (check "all five enqueue opcodes" (equal (project (lambda (x) (at x 2)) v) '(2 3 4 2 8)))
       (check "gather multiplies output and scatter divides count" (and (= (at (car v) 6) 384) (= (at (cadr v) 5) 384) (= (at (cadr v) 7) 32)))
       (check "uneven reduce scatter refused" (= (s/step-rc (cmd st 'dist_reducescatter (vec 0 0 101 105 'sum))) (s/invalid)))
       (check "wrong output shape refused" (= (s/step-rc (cmd st 'dist_allgather (vec 0 0 101 102))) (s/invalid)))
       (check "bad root refused" (= (s/step-rc (cmd st 'dist_broadcast (vec 0 0 101 102 3))) (s/invalid)))
+      (check "all-reduce votes with the full INT64_MAX sequence"
+        (and (= 0 (s/step-rc top-seq))
+          (= 9223372036854775807 (at (at (car (calls (s/step-state top-seq) 'collective-vote)) 4) 0))))
+      (check "raw i8 all-reduce uses one byte per element"
+        (and (= 0 (s/step-rc i8)) (= 7 (at i8-payload 5)) (= 7 (at i8-payload 6))))
       (check "bad reduction refused" (= (s/step-rc (cmd st 'dist_allreduce (vec 0 0 101 102 'min))) (s/invalid)))
       (check "bad multi padding refused" (= (s/step-rc (cmd st 'dist_allreduce_multi (vec 0 0 101 102 'sum (vec 12 21)))) (s/invalid)))
       (check "zero pointers and handles rejected" (and (not (s/open-engine 0 (make-map) nil 0))
@@ -626,10 +722,13 @@
          (os (fixture 2 0 (make-map)))
          (dead-peer (cmd (fixture 2 0 (map-put (make-map) 'os-word 2)) 'dist_allreduce a))
          (word (s/step-state dead-peer))
+         (max-word (cmd (fixture 2 0 (map-put (make-map) 'os-word 4294967295)) 'dist_allreduce a))
+         (past-word (cmd (fixture 2 0 (map-put (make-map) 'os-word 4294967296)) 'dist_allreduce a))
          (read-fail (cmd (fault os 'os-error 1 29) 'dist_allreduce a))
          (read-state (s/step-state read-fail))
          (fatal-read (cmd (fault os 'os-error 1 700) 'dist_allreduce a))
          (nk (cmd (fault nc 'nccl-collective 1 3000) 'dist_allreduce a))
+         (status704 (cmd (fault nc 'nccl-collective 1 704) 'dist_allreduce a))
          (nk-state (s/step-state nk))
          (other (go nk-state 'group_attach (vec 1 (+ (comm) 1) 0 (vec 10 11) t 99 0 0 0 100)))
          (other (go other 'dist_allreduce (vec 1 0 101 102 'sum)))
@@ -646,12 +745,17 @@
       (check "failed error-word read also aborts the group and channel"
         (and (= 29 (s/step-rc read-fail)) (equal (recent read-state 4) '(stream-drain group-abort os-abort os-error))
           (group-faulted? read-state)))
+      (check "UINT32_MAX is a device error word and is returned unchanged"
+        (and (= (s/device-error) (s/step-rc max-word)) (= 4294967295 (s/step-value max-word))))
+      (check "an error word above UINT32_MAX is a bad driver" (= (s/bad-driver) (s/step-rc past-word)))
       (check "invalid error-word value fails closed" (and (= (s/bad-driver) (s/step-rc bad-word)) (group-faulted? (s/step-state bad-word))))
       (check "fatal error-word read makes no later driver call" (and (= (s/poisoned) (s/step-rc fatal-read))
         (= 700 (s/engine-cause (s/step-state fatal-read))) (equal (recent (s/step-state fatal-read) 1) '(os-error))))
       (check "ordinary NCCL enqueue error aborts before draining and blocks reuse"
         (and (= 3000 (s/step-rc nk)) (group-faulted? nk-state)
           (equal (recent nk-state 3) '(stream-drain group-abort nccl-collective)) (= 2 (len (calls other 'nccl-collective)))))
+      (check "status 704 from collective enqueue remains an error"
+        (and (= 704 (s/step-rc status704)) (group-faulted? (s/step-state status704))))
       (check "NCCL completion timeout aborts and drains the affected group"
         (and (= 600 (s/step-rc timed)) (group-faulted? (s/step-state timed))
           (equal (recent (s/step-state timed) 4) '(stream-drain group-abort stream-drain nccl-collective))))
@@ -668,6 +772,11 @@
 (def- wait-checks () -> i64 !io
   (let* ((a (vec 0 8 101 102 'sum)) (d (vec))
          (plain (fixture 0 0 (make-map)))
+         (capture (go plain 'cgraph_begin (vec (gid) 0)))
+         (capture-poll (cmd capture 'dist_graph_drain d))
+         (owned (go plain 'buffer_alloc (vec 103 128 0 32)))
+         (late-free (s/engine-with-cookie owned (map-put (map-put (s/engine-cookie owned) 'busy t) 'remaining-ms 10001)))
+         (free-result (cmd late-free 'buffer_free (vec 103))) (after-free (s/step-state free-result))
          (busy (s/engine-with-cookie plain (map-put (s/engine-cookie plain) 'busy t)))
          (poll (cmd busy 'dist_graph_drain d)) (still (s/step-state poll))
          (join (cmd still 'dist_graph_drain (vec 1)))
@@ -689,6 +798,12 @@
           (= 0 (s/step-rc join)) (= 0 (s/step-value join)) (= 0 (s/step-rc then))))
       (check "fatal CUDA status is not a busy poll" (and (= (s/poisoned) (s/step-rc fatal)) (= 700 (s/engine-cause (s/step-state fatal)))))
       (check "positive wait expiry reports healthy work as draining" (and (= 0 (s/step-rc expired)) (= 1 (s/step-value expired)) (= 0 (s/engine-cause (s/step-state expired)))))
+      (check "public drain refuses during capture without calling the driver"
+        (and (= (s/capturing) (s/step-rc capture-poll))
+          (equal (s/engine-cookie capture) (s/engine-cookie (s/step-state capture-poll)))))
+      (check "busy destructive drain quarantines the buffer without freeing it"
+        (and (= (s/poisoned) (s/step-rc free-result)) (= 600 (s/engine-cause after-free))
+          (has (s/engine-buffers after-free) 103) (null (calls after-free 'free))))
       (check "simulated 15s-late NCCL peer succeeds with 60s timeout" (and (= 60000 (at (car (calls slow-nc 'stream-drain)) 1))
         (= 1 (len (calls slow-nc 'collective-vote))) (= 60000 (at (car (calls slow-nc 'collective-vote)) 3))))
       (check "simulated 15s-late one-shot peer succeeds with 60s timeout and device grace"
@@ -730,8 +845,12 @@
          (mismatch (cmd (peer-votes rank0 (proposal 2 1 2)) 'dist_allreduce_ptr aligned))
          (tr-split (cmd (peer-votes rank0 (proposal 1 1 4)) 'dist_allreduce_ptr aligned))
          (neg (cmd (peer-votes rank0 (vec)) 'dist_allreduce_ptr aligned))
-         (invalid (cmd rank0 'dist_allreduce_ptr (vec 0 1 0 (dst) 'sum 32 0)))
-         (malformed (cmd (fault rank0 'collective-vote 1 0) 'dist_allreduce_ptr aligned)))
+         (bad-args (vec 0 1 0 (dst) 'sum 32 0))
+         (invalid (cmd rank0 'dist_allreduce_ptr bad-args))
+         (vote-failure (cmd (fault rank0 'collective-vote 1 3000) 'dist_allreduce_ptr bad-args))
+         (malformed (cmd (fault rank0 'collective-vote 1 0) 'dist_allreduce_ptr aligned))
+         (extra (s/engine-with-cookie rank0 (map-put (s/engine-cookie rank0) 'collective-rows (vec peer-os peer-os peer-os))))
+         (too-many (cmd extra 'dist_allreduce_ptr aligned)))
     (count-checks
       (check "unaligned source or destination and aligned peer both reject transport mismatch"
         (and (refused-mode? short 1 2) (refused-mode? odd-in 0 0) (refused-mode? odd-out 0 0)))
@@ -745,6 +864,9 @@
       (check "local invalid plan votes no and remote invalid plan rejects before launch"
         (and (refused-mode? neg 1 2) (= (s/invalid) (s/step-rc invalid))
           (equal (at (car (calls (s/step-state invalid) 'collective-vote)) 4) (vec))))
+      (check "failed vote on a locally invalid plan retires the group and reports the exchange error"
+        (and (= 3000 (s/step-rc vote-failure)) (group-faulted? (s/step-state vote-failure))))
+      (check "an extra matching proposal still rejects the eager collective" (refused-mode? too-many 1 2))
       (check "malformed transport exchange does not authorize payload" (refused-mode? malformed 1 2)))))
 
 ;; Begin/abort before a group is selected must not create a peer rendezvous.
@@ -894,6 +1016,17 @@
          (large (fixture 0 0 (map-put (make-map) 'members (vec 10 11 12 13 14 15 16 17 18))))
          (large (go large 'group_agree (vec 0 0 t 99 65536 2 0)))
          (too-many (cmd large 'channel_setup (vec 0 1)))
+         (eight (fixture 0 0 (map-put (make-map) 'members (vec 10 11 12 13 14 15 16 17))))
+         (eight (go eight 'group_agree (vec 0 0 t 99 65536 1 0)))
+         (max-world (cmd eight 'channel_setup (vec 0 0)))
+         (one (fixture 0 0 (map-put (make-map) 'members (vec 10))))
+         (one (go one 'group_agree (vec 0 0 t 99 65536 1 0)))
+         (single (cmd one 'channel_setup (vec 0 0)))
+         (off-host (go (fixture 0 0 (make-map)) 'group_agree (vec 0 0 t 0 65536 1 0)))
+         (no-host (cmd off-host 'channel_setup (vec 0 0)))
+         (wrong-member (fixture 0 0 (map-put (make-map) 'bad-field 5)))
+         (wrong-member (go wrong-member 'group_agree (vec 0 0 t 99 65536 1 0)))
+         (bad-identity (cmd wrong-member 'channel_setup (vec 0 0)))
          (no-peer (fixture 3 0 (map-put (make-map) 'no-peer t)))
          (bad-ordinal (fixture 3 0 (map-put (make-map) 'ordinal -1)))
          (remap (fixture 2 0 (map-put (make-map) 'members (vec 129 545 858))))
@@ -906,6 +1039,14 @@
         (and (= 1 (at (ch/channel-info pref 0) 0)) (= 2 (at (ch/channel-info p 0) 0))))
       (check "one-shot setup refuses groups above eight without adapter calls"
         (and (= (s/unsupported) (s/step-rc too-many)) (null (calls (s/step-state too-many) 'alloc))))
+      (check "one-shot host setup accepts exactly eight ranks"
+        (and (= 0 (s/step-rc max-world)) (= 1 (s/step-value max-world))))
+      (check "one-shot setup refuses a single rank without calling the driver"
+        (and (= (s/unsupported) (s/step-rc single)) (null (trace (s/engine-cookie (s/step-state single))))))
+      (check "one-shot setup requires an agreed host without calling the driver"
+        (and (= (s/unsupported) (s/step-rc no-host)) (null (trace (s/engine-cookie (s/step-state no-host))))))
+      (check "host setup rejects a vote from the wrong member before mapping"
+        (and (= (s/unsupported) (s/step-rc bad-identity)) (null (calls (s/step-state bad-identity) 'transport-map))))
       (check "inaccessible or unmapped peer reliably vetoes P2P"
         (and (= 1 (at (ch/channel-info no-peer 0) 0)) (= 1 (at (ch/channel-info bad-ordinal 0) 0))
           (null (calls no-peer 'peer-enable)) (null (calls bad-ordinal 'peer-capable))))
@@ -1427,7 +1568,7 @@
 
 ;; Standalone discovery and direct ELF builds share the same check entry.
 (def xa-cli-main () !io
-  (let ((n (count-checks (basic-checks) (collective-checks) (oneshot-checks) (failure-checks)
+  (let ((n (count-checks (registration-checks) (limit-checks) (basic-checks) (collective-checks) (oneshot-checks) (failure-checks)
              (strict-checks) (group-checks) (boundary-checks) (ownership-checks)
              (eager-failure-checks) (wait-checks) (agreement-checks) (capture-recovery-checks)
              (retirement-checks) (geometry-checks) (eligibility-checks) (setup-checks) (schedule-checks)
