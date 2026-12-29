@@ -349,7 +349,7 @@
 (import audio_rt.fft_common :as fc)
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt_test_helpers :only (hex64))
-(import audio_rt_ref_helpers :only (region f64v))
+(import audio_rt_ref_helpers :only (region f64v start-ok setp poke poke-ints first-sample))
 (import audio_rt.nodes_reverb :as nrv)
 (import game.sfx_spatial :as gsp)
 
@@ -1277,9 +1277,43 @@
                      (f64= (f64-vec-ref (cdr (nth 33 os)) 97) 0.0))
                 "96 kHz chorus impulse must echo at frame 4320, not wrap or clamp at 4095"))))))
 
+;; Verify a seeded integer-delay tap, its stereo separation, and the cursor and write at the ring boundary.
+(def- ring-case ((sr i64) (fused bool) (chorus bool) (cursor i64)) -> bool
+  (let* ((p (if chorus (nst/chorus-program sr fused) (nst/flanger-program sr fused)))
+         (cap (if chorus (if (fx= sr 96000) 8192 4096) 2048))
+         (delay-ms (if (fx= sr 44100) 10.0 1.0))
+         (delay (case sr (44100 441) (48000 48) (else 96)))
+         (wp (case cursor (0 0) (1 (fx+ (fx/ cap 2) delay)) (else (fx- cap 1))))
+         (tap (fxand (fx- wp delay) (fx- cap 1)))
+         (st (poke-ints
+               (poke (poke (setp p (start-ok p sr)
+                             (list (cons 0 0.05) (cons 1 0.0) (cons 2 delay-ms) (cons 3 0.0) (cons 4 1.0)))
+                           "dl_l" tap (list 0.25))
+                     "dl_r" tap (list -0.5)) "mod_wp" 0 (list wp)))
+         (out (sc/sched-process p st (list (list 0.125) (list -0.25)) 1))
+         (next (sc/schedout-state out)))
+    (and
+      (null (sc/program-violations p))
+      (fx= (sc/schedout-status out) (sc/ADSP-OK))
+      (f64= (first-sample out 0) 0.25) (f64= (first-sample out 1) -0.5)
+      (fx= (len (region next "dl_l")) cap) (fx= (len (region next "dl_r")) cap)
+      (f64= (at (region next "mod_wp") 0) (f64 (fxand (fx+ wp 1) (fx- cap 1))))
+      (f64= (at (region next "dl_l") wp) 0.125) (f64= (at (region next "dl_r") wp) -0.25))))
+
+;; Exercise each supported sample rate and both arithmetic profiles at zero, half-ring and wraparound cursors.
+(def- ring-matrix ((rates (list i64))) -> bool
+  (or (null rates)
+      (and
+        (ring-case (car rates) nil t 0) (ring-case (car rates) nil t 1) (ring-case (car rates) nil t 2)
+        (ring-case (car rates) t t 0) (ring-case (car rates) t t 1) (ring-case (car rates) t t 2)
+        (ring-case (car rates) nil nil 0) (ring-case (car rates) nil nil 1) (ring-case (car rates) nil nil 2)
+        (ring-case (car rates) t nil 0) (ring-case (car rates) t nil 1) (ring-case (car rates) t nil 2)
+        (ring-matrix (cdr rates)))))
+
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((_rate (test-chorus-rate-capacity))
+  (let* ((_rings (need (ring-matrix (list 44100 48000 96000)) "stereo delay ring tap or cursor mismatch"))
+         (_rate (test-chorus-rate-capacity))
          (_m (test-spatial-math-ir))
          (_pc (test-pv-core-chans))
          (_h (test-hrir-and-game-bridge))

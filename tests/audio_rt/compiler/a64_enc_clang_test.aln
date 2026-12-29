@@ -265,7 +265,21 @@
 
 ;; Combined golden table covering every production encoder in `audio_rt.a64_enc`.
 (def- golden-cases () -> (list (pair str i64))
-  (append (golden-gpr) (append (golden-mem-fp) (golden-simd))))
+  (append (golden-gpr) (golden-mem-fp) (golden-simd) (golden-edges)))
+
+;; Clang independently checks legal extremes beside the invalid values exercised below.
+(def- golden-edges () -> (list (pair str i64))
+  (list
+    (gc "movz w30, #65535, lsl #16" (enc/enc-movz 0 30 65535 1))
+    (gc "movn x30, #65535, lsl #48" (enc/enc-movn 1 30 65535 3))
+    (gc "add w30, w0, w1, lsl #31" (enc/enc-add-lsl 0 30 0 1 31))
+    (gc "sub x30, x0, x1, lsl #63" (enc/enc-sub-lsl 1 30 0 1 63))
+    (gc "ubfm w0, w1, #31, #31" (enc/enc-ubfm 0 0 1 31 31))
+    (gc "sbfm x0, x1, #63, #63" (enc/enc-sbfm 1 0 1 63 63))
+    (gc "stp d30, d31, [sp, #-512]" (enc/enc-stp-d-off 30 31 (enc/REG-SP) -512))
+    (gc "ldp d30, d31, [sp, #504]" (enc/enc-ldp-d-off 30 31 (enc/REG-SP) 504))
+    (gc "fmov s31, #0.125" (enc/enc-fmov-s-imm 31 (enc/f32-to-imm8 1040187392)))
+    (gc "fmov v31.4s, #31.0" (enc/enc-vfmov-4s-imm 31 (enc/f32-to-imm8 1106771968)))))
 
 ;; Build assembly source text from `cases`.
 (def- build-asm ((cases (list (pair str i64))) (sb !strbuf)) -> str
@@ -390,9 +404,74 @@
 (def- bad5 ((f (fn (i64 i64 i64 i64 i64) i64)) (a i64) (b i64) (c i64) (d i64) (e i64)) -> bool !try
   (must-throw (lambda () -> i64 (funcall f a b c d e))))
 
+;; Out-of-range operands must fail before producing an instruction with overlapping fields.
+(def- run-edge-rejections () -> bool !try
+  (and
+    (must-throw (lambda () -> i64 (enc/enc-ret -1)))
+    (must-throw (lambda () -> i64 (enc/enc-ret 33)))
+    (bad3 enc/enc-vfadd-4s -1 0 1)
+    (bad4 enc/enc-add-reg 2 0 1 2)
+    (bad2 enc/enc-bcond -1 0)
+    (must-throw (lambda () -> i64 (enc/enc-b 33554432)))
+    (bad2 enc/enc-adrp 0 1048576)
+    (bad2 enc/enc-bcond 0 262144)
+    (bad4 enc/enc-stp-off 0 1 (enc/REG-SP) 512)
+    (bad4 enc/enc-movz 1 0 1 -1)
+    (bad5 enc/enc-add-imm 1 0 1 1 -1)
+    (bad5 enc/enc-add-imm 1 0 1 1 2)
+    (bad5 enc/enc-add-lsl 0 0 1 2 -1)
+    (bad5 enc/enc-add-lsl 0 0 1 2 32)
+    (bad5 enc/enc-sub-lsl 1 0 1 2 64)
+    (bad4 enc/enc-and-imm-mask 1 0 1 0)
+    (bad5 enc/enc-ubfm 0 0 1 -1 0)
+    (bad5 enc/enc-ubfm 0 0 1 32 0)
+    (bad5 enc/enc-sbfm 1 0 1 64 0)
+    (bad5 enc/enc-ubfm 0 0 1 0 -1)
+    (bad5 enc/enc-ubfm 0 0 1 0 32)
+    (bad5 enc/enc-sbfm 1 0 1 0 64)
+    (bad4 enc/enc-stp-d-off 0 1 (enc/REG-SP) 4)
+    (bad4 enc/enc-ldp-d-off 0 1 (enc/REG-SP) 4)))
+
+;; Binary32 exponent endpoints are representable; fractional low bits, zero and non-finite values are not.
+(def- run-fp-immediate-edges () -> bool
+  (and
+    (fx= (enc/f32-to-imm8 1040187392) 64)
+    (fx= (enc/f32-to-imm8 1098907648) 48)
+    (fx= (enc/f32-to-imm8 1106771968) 63)
+    (fx= (enc/f32-to-imm8 3187671040) 192)
+    (fx= (enc/f32-to-imm8 1065353217) -1)
+    (fx= (enc/f32-to-imm8 1031798784) -1)
+    (fx= (enc/f32-to-imm8 1107296256) -1)
+    (fx= (enc/f32-to-imm8 0) -1)
+    (fx= (enc/f32-to-imm8 2147483648) -1)
+    (fx= (enc/f32-to-imm8 2139095040) -1)
+    (fx= (enc/f32-to-imm8 2143289344) -1)))
+
+;; A malformed text buffer must return its diagnostic rather than reading past the last complete word.
+(def- text-error-is ((code str) (want str)) -> bool !try
+  (let ((r (xa-try (lambda () -> str (or (enc/a64-text-forbidden-err code) "")))))
+    (and (eq (at r 0) 'ok) (equal (at r 1) want))))
+
+;; Patching preserves surrounding words, refuses unaligned offsets, and scans the complete text.
+(def- run-text-edges () -> bool !try
+  (let* ((nop (enc/enc-nop))
+         (code (strbuf-to-str (enc/emit-insns! (strbuf-new 16) (list nop nop nop))))
+         (patched (enc/patch-u32 code 4 (enc/enc-ret 30))))
+    (and
+      (equal (sub patched 0 4) (sub code 0 4))
+      (fx= (u32-at patched 4) (enc/enc-ret 30))
+      (equal (sub patched 8 12) (sub code 8 12))
+      (must-throw (lambda () -> i64 (len (enc/patch-u32 code -4 nop))))
+      (must-throw (lambda () -> i64 (len (enc/patch-u32 code 1 nop))))
+      (must-throw (lambda () -> i64 (len (enc/patch-u32 code 12 nop))))
+      (null (enc/a64-text-forbidden-err code))
+      (text-error-is (cat code "x") "text length not 4-byte aligned")
+      (equal (enc/a64-text-forbidden-err (enc/patch-u32 code 8 (test-linux-svc0)))
+             "forbidden exception/trap instruction (svc/hvc/smc/brk/hlt) at .text+8"))))
+
 ;; Test 2: negative `!try` encoder checks (`x18`, SP/ZR role separation, `cset` AL/NV, UNPREDICTABLE pairs, bounds).
 (def- run-neg-enc () -> i64 (!io !try)
-  (let ((ok (and
+  (let ((ok (and (run-edge-rejections) (run-fp-immediate-edges) (run-text-edges)
                  ;; x18 forbidden
                  (bad4 enc/enc-add-reg 1 18 0 1) (bad4 enc/enc-add-reg 1 0 18 1) (bad4 enc/enc-ldr-imm 0 18 0 0)
                  ;; Distinct REG-SP (32) vs REG-ZR (31) role checks! (32-bit WSP forbidden)
@@ -581,8 +660,8 @@
   (sh/with-temp-dir "audio_rt_a64_enc"
     (lambda ((tdir str)) -> i64
       (let* ((od-bin (find-a64-objdump tdir))
-             (r1 (run-clang-golden tdir od-bin))
-             (r2 (if (fx= r1 0) (run-neg-enc) r1))
+             (r1 (run-neg-enc))
+             (r2 (if (fx= r1 0) (run-clang-golden tdir od-bin) r1))
              (r3 (if (fx= r2 0) (run-elf-tool-check tdir od-bin) r2))
              (r4 (if (fx= r3 0) (run-qemu-exec tdir) r3))
              (r5 (if (fx= r4 0) (run-macho-clang-check tdir) r4)))
