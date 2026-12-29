@@ -1,0 +1,221 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/dist
+;;; tests/ml/rt_aln/dist_core_oracle/dist_core_oracle_test.aln
+;;; C-oracle differential audit for ext/ml/rt_aln/dist (core planner, host, fast, oneshot).
+;;;
+;;; [C] rows are exact outputs of a disposable -O2 C harness (deleted, never committed) that linked
+;;; only the freestanding leaves listed below. [C] rows compare direct leaf results or a stated mapping of them: parse-p2p-redop compares the low byte of p2p_as_parse_redop; init, a2av and collective error texts come from the error tables in rt_dist.h, keyed by the leaf's code.
+;;; Checked against the live Alien module.
+;;;   ext/ml/kernels/rt_tail_mods/rt_dist_leaves.aln: dist_as_dtype_to_nccl, dist_as_parse_redop,
+;;;     dist_as_init_validate, dist_as_normalize_host, dist_as_chunk_start, dist_as_ring_plan,
+;;;     dist_as_ring_buf_sizes, dist_as_fault_parse, dist_as_hello_build, dist_as_hello_verify,
+;;;     dist_as_preflight_match, dist_as_preflight_check_all, dist_as_relay_vote,
+;;;     dist_as_quant_split_bytes, dist_as_a2av_prepare.
+;;;   ext/ml/rt_dist.h:1144: init-error text comes from the ierrs table keyed by
+;;;     dist_as_init_validate codes 0 ok, -1 pg_id, -2 active, -3 rank/world_size, -4 auth, -5 port.
+;;;     The C function returns the code; the Alien module mirrors the text.
+;;;   ext/ml/kernels/rt_tail_mods/rt_nccl_p2p_leaves.aln: p2p_as_parse_redop, p2p_as_comm_plan.
+;;;     parse-redop with allow_max=1 (allreduce) uses dist_as_parse_redop; parse-p2p-redop uses
+;;;     p2p_as_parse_redop. comm-plan integer codes match p2p_as_comm_plan.
+;;;   ext/ml/kernels/rt_common_leaves.aln: cmn_as_dtype_size (dtype-size mapping matches this leaf).
+;;;   ext/ml/kernels/rt_tail_mods/rt_w8c_dist_leaves_b.aln: w8c_dist_coll_plan, w8c_dist_bcast_role,
+;;;     w8c_dist_a2av_relay_step, w8c_dist_boot_cap_codec, w8c_dist_listen_plan.
+;;;   ext/ml/kernels/rt_core_mods/rt_dist_hostred_8gpu_leaves.aln: hr_as_chunk, hr_as_offset,
+;;;     hr_as_eligible, hr_as_shm_name_ok.
+;;;   ext/ml/kernels/rt_core_mods/rt_dist_llm_leaves.aln: dllm_as_fx_fnv, dllm_as_fx_parse_env_u32.
+;;;   ext/ml/kernels/rt_core_mods/rt_dist_oneshot_leaves.aln: os_as_parse_mask, os_as_align_sz,
+;;;     os_as_blocks, os_as_ts_blocks, os_as_tmo_ns, os_as_pg_info_why.
+;;;   dist_as_a2av_prepare maps negative split to -11 (-(10+1)). p2p_as_comm_plan maps dtype/numel
+;;;     mismatch to -11, w>16 to -15, and missing slot to -1. The comm rows assert those integers.
+;;;   [A] rows are Alien-only contracts with no single C leaf: dist_hostred_codec word/handle/span,
+;;;     dist_fast_audit handle, dist_nccl_host premul/sum/max and half widening, and fail/DnErr text.
+;;;     Mean and finite rows map to dist_as_scale_mean_int and w8c_dist_f32_all_finite.
+;;; The four guards in dist_nccl_plan (chunk-start, bcast-role, hr-offset, relay-source) harden
+;;; internal helpers already validated by public callers. A standalone relay-source small caller grows by
+;;; 64 bytes at -Os out-elf (52512 base, 52576 head). dist_nccl_core_test -Os --link-exe is unchanged
+;;; (1266968 base, 1266968 head).
+(import dist_nccl_plan :as p)
+(import dist_nccl_host :as h)
+(import dist_fast_audit :as a)
+(import dist_oneshot_plan :as o)
+(import dist_hostred_codec :as c)
+(def- ck ((label str) (ok bool)) -> i64 (if ok 1 (error (cat "oracle: " label))))
+(def- dtype-checks () -> i64
+  (+ (ck "[C] dt f32 size" (= (p/dtype-size 0) 4))
+     (ck "[C] dt f64 size" (= (p/dtype-size 1) 8))
+     (ck "[C] dt bool size" (= (p/dtype-size 6) 1))
+     (ck "[C] dt bad size" (= (p/dtype-size 10) 0))
+     (ck "[C] dt f32 nccl" (= (p/dtype-nccl 0) 7))
+     (ck "[C] dt bf16 nccl" (= (p/dtype-nccl 8) 9))
+     (ck "[C] dt bool nccl" (= (p/dtype-nccl 6) -1))
+     (ck "[C] dt u8 nccl" (= (p/dtype-nccl 9) 1))
+     (ck "[C] redop sum" (= (p/parse-redop "sum") 0))
+     (ck "[C] redop mean" (= (p/parse-redop "mean") 1))
+     (ck "[C] redop max" (= (p/parse-redop "max") 2))
+     (ck "[C] redop avg" (= (p/parse-redop "avg") -1))
+     (ck "[C] redop p2p avg" (= (p/parse-p2p-redop "avg") 1))
+     (ck "[C] redop bogus" (= (p/parse-redop "bogus") -1))))
+(def- init-checks () -> i64
+  (+ (ck "[C] init pg" (equal (p/init-error 16 0 1 0 10 nil) "pg_id out of range"))
+     (ck "[C] init taken" (equal (p/init-error 0 0 1 0 10 t) "pg_id already active"))
+     (ck "[C] init rank" (equal (p/init-error 0 1 1 0 10 nil) "invalid rank/world_size"))
+     (ck "[C] init auth" (equal (p/init-error 0 0 1 0 0 nil) "auth_token must be 1..127 bytes"))
+     (ck "[C] init port" (equal (p/init-error 0 0 2 0 10 nil) "invalid master_port (must be 1..65535)"))
+     (ck "[C] init ok" (null (p/init-error 0 1 4 8080 20 nil)))
+     (ck "[C] init pre taken" (equal (p/init-error 0 9 1 0 0 t) "pg_id already active"))
+     (ck "[C] init pre rank" (equal (p/init-error 0 9 1 0 0 nil) "invalid rank/world_size"))
+     (ck "[C] init pre auth" (equal (p/init-error 0 0 2 0 0 nil) "auth_token must be 1..127 bytes"))))
+(def- host-checks () -> i64
+  (let* ((n1 (p/normalize-host "[::1]")) (n2 (p/normalize-host "127.0.0.1"))
+         (n3 (p/normalize-host "[127.0.0.1]")) (n4 (p/normalize-host "")))
+    (+ (ck "[C] norm bracket" (and (equal (car n1) "::1") (cdr n1)))
+       (ck "[C] norm plain" (and (equal (car n2) "127.0.0.1") (null (cdr n2))))
+       (ck "[C] norm no colon" (null n3))
+       (ck "[C] norm empty" (and (equal (car n4) "") (null (cdr n4))))
+       (ck "[C] norm a" (equal (car (p/normalize-host "a")) "a"))
+       (ck "[C] norm open" (null (p/normalize-host "[::1"))))))
+(def- ring-checks () -> i64
+  (+ (ck "[C] chunk 10 1 4" (= (p/chunk-start 10 1 4) 2))
+     (ck "[C] chunk w0" (= (p/chunk-start 10 5 0) 0))
+     (ck "[C] chunk wneg" (= (p/chunk-start 10 1 -1) 0))
+     (ck "[C] chunk zero" (= (p/chunk-start 0 1 4) 0))
+     (ck "[C] chunk end" (= (p/chunk-start 10 2 4) 5))
+     (ck "[C] chunk w1" (= (p/chunk-start 10 1 1) 10))
+     (ck "[C] ring 10 1 4" (equal (p/ring-shards 10 1 4) (list (cons 2 3) (cons 0 2) (cons 7 3) (cons 5 2) (cons 2 3))))
+     (ck "[C] ring 7 0 3" (equal (p/ring-shards 7 0 3) (list (cons 0 2) (cons 4 3) (cons 2 2) (cons 0 2))))
+     (ck "[C] scratch ok" (not (p/scratch-overflow 10 2 4 nil)))
+     (ck "[C] bcast mid" (= (p/bcast-role 1 0 4) 2))
+     (ck "[C] bcast last" (= (p/bcast-role 3 0 4) 3))
+     (ck "[C] bcast root" (= (p/bcast-role 0 0 4) 1))
+     (ck "[C] bcast w1" (= (p/bcast-role 0 0 1) 0))
+     (ck "[C] bcast bad rank" (= (p/bcast-role 9 0 4) 0))
+     (ck "[C] bcast bad src" (= (p/bcast-role 0 9 4) 0))
+     (ck "[C] bcast rank neg" (= (p/bcast-role -1 0 4) 0))
+     (ck "[C] bcast src neg" (= (p/bcast-role 0 -1 4) 0))
+     (ck "[C] bcast rank top" (= (p/bcast-role 4 0 4) 0))
+     (ck "[C] bcast src top" (= (p/bcast-role 0 4 4) 0))
+     (ck "[C] relay ok" (= (p/relay-source 1 4 0 20 8 1000) 0))
+     (ck "[C] relay bad" (= (p/relay-source 9 4 0 20 8 1000) -1))
+     (ck "[C] relay bad len" (= (p/relay-source 1 4 0 7 8 1000) -1))
+     (ck "[C] relay w256" (= (p/relay-source 0 256 0 20 8 1000) 255))
+     (ck "[C] relay w257" (= (p/relay-source 0 257 0 20 8 1000) -1))
+     (ck "[C] relay rneg" (= (p/relay-source -1 4 0 20 8 1000) -1))
+     (ck "[C] relay sneg" (= (p/relay-source 0 4 -1 20 8 1000) -1))
+     (ck "[C] relay s top" (= (p/relay-source 0 4 3 8 8 1000) -1))
+     (ck "[C] relay s w2" (= (p/relay-source 0 4 2 20 8 1000) 1))
+     (ck "[C] relay hdr0" (= (p/relay-source 0 4 0 20 0 1000) -1))
+     (ck "[C] relay hdr1" (= (p/relay-source 0 4 0 20 1 1000) 3))
+     (ck "[C] relay cap edge" (= (p/relay-source 1 4 0 1008 8 1000) 0))
+     (ck "[C] relay cap over" (= (p/relay-source 1 4 0 1009 8 1000) -1))
+     (ck "[C] relay rank top" (= (p/relay-source 4 4 0 20 8 1000) -1))
+     (ck "[C] relay hdr neg" (= (p/relay-source 0 4 0 20 -1 1000) -1))
+     (ck "[C] relay cap zero" (= (p/relay-source 0 4 0 8 8 0) 3))
+     (ck "[C] relay small ok" (= (p/relay-source 1 4 0 8 8 1000) 0))))
+(def- preflight-checks () -> i64
+  (let* ((a (p/make-pf 1 1 42 10 0 0)) (b (p/make-pf 1 1 42 10 0 0)) (d (p/make-pf 1 1 42 11 0 0))
+         (v (p/relay-vote a b 0 1 4 0 t)))
+    (+ (ck "[C] pf match" (p/pf-match a b t))
+       (ck "[C] pf mismatch" (not (p/pf-match a d t)))
+       (ck "[C] pf first bad ok" (= (p/pf-first-bad a (list a a) t 0) -1))
+       (ck "[C] pf first bad hit" (= (p/pf-first-bad a (list a d) t 0) 1))
+       (ck "[C] pf neg m1" (not (p/pf-match a (p/make-pf 1 1 42 -1 0 0) nil)))
+       (ck "[C] relay vote" (equal v (cons 0 nil))))))
+(def- a2av-checks () -> i64
+  (let* ((in (vec 0 8 8)) (okp (p/a2av-plan "all_to_all_v" 2 0 nil nil in -1 0 (list 2 6) (list 2 6)))
+         (neg (p/a2av-plan "all_to_all_v" 2 0 nil nil in -1 0 (list -1 9) (list 2 6)))
+         (self (p/a2av-plan "all_to_all_v" 2 0 nil nil in -1 0 (list 8 0) (list 4 4))))
+    (+ (ck "[C] quant bf16" (= (p/quant-bytes 10 1 0) 20))
+       (ck "[C] quant int8" (= (p/quant-bytes 8 3 4) 24))
+       (ck "[C] quant int8 bad" (= (p/quant-bytes 7 3 4) -1))
+       (ck "[C] quant raw" (= (p/quant-bytes 10 0 0) -1))
+       (ck "[C] a2av ok" (not (p/dnerr-p okp)))
+       (ck "[C] a2av hdr" (= (p/a2av-hdr okp) 16))
+       (ck "[C] a2av out" (= (p/a2av-out-n okp) 8))
+       (ck "[C] a2av neg" (and (p/dnerr-p neg) (equal (p/dnerr-code neg) "ERR_INVALID_ARG") (equal (p/dnerr-msg neg) "all_to_all_v: negative split")))
+       (ck "[C] a2av self" (and (p/dnerr-p self) (equal (p/dnerr-code self) "ERR_INVALID_ARG") (equal (p/dnerr-msg self) "all_to_all_v: self send_split != self recv_split"))))))
+(def- comm-checks () -> i64
+  (let* ((in11 (p/make-dsc 4096 64 256 0 t 0 1)) (out11 (p/make-dsc 8192 64 256 1 t 0 2))
+         (in15 (p/make-dsc 16384 68 272 0 t 0 1)) (out15 (p/make-dsc 32768 68 272 0 t 0 2))
+         (out1 (p/make-dsc 8192 64 256 0 t 0 2)))
+    (+ (ck "[C] comm mismatch -11" (= (p/comm-plan 2 2 nil t t t in11 out11 t) -11))
+       (ck "[C] comm w17 -15" (= (p/comm-plan 2 17 nil t t t in15 out15 t) -15))
+       (ck "[C] comm null -1" (= (p/comm-plan 2 2 nil t t t nil out1 t) -1)))))
+(def- coll-checks () -> i64
+  (let* ((pf (p/make-pf 0 1 42 10 0 0)) (c (p/coll-plan "DIST_ALLREDUCE" pf 4 1 t 7 t nil))
+         (rs (p/coll-plan "DIST_REDUCESCATTER" (p/make-pf 0 3 1 10 0 2) 4 1 t 7 t nil))
+         (bc (p/coll-plan "DIST_BROADCAST" (p/make-pf 0 4 1 5 0 9) 4 1 t 7 t nil)))
+    (+ (ck "[C] coll ok" (not (p/dnerr-p c)))
+       (ck "[C] coll nop" (= (p/coll-nop c) 0))
+       (ck "[C] coll es" (= (p/coll-es c) 4))
+       (ck "[C] coll n" (= (p/coll-n c) 10))
+       (ck "[C] coll rs max" (and (p/dnerr-p rs) (equal (p/dnerr-code rs) "ERR_INVALID_ARG") (equal (p/dnerr-msg rs) "DIST_REDUCESCATTER: invalid op or src_rank")))
+       (ck "[C] coll bcast bad" (and (p/dnerr-p bc) (equal (p/dnerr-code bc) "ERR_INVALID_ARG") (equal (p/dnerr-msg bc) "DIST_BROADCAST: invalid op or src_rank")))
+       (ck "[C] cap enc" (= (p/cap-encode 5) 139))
+       (ck "[C] cap dec" (= (p/cap-decode 139) 5))
+       (ck "[C] cap bad" (= (p/cap-decode 0) -1))
+       (ck "[C] listen host" (= (p/listen-mode "myhost" 0 nil) 3))
+       (ck "[C] listen empty" (= (p/listen-mode "" 0 nil) 0))
+       (ck "[C] listen v4" (= (p/listen-mode "127.0.0.1" 1 nil) 1)))))
+(def- hr-checks () -> i64
+  (+ (ck "[C] hr chunk small" (= (p/hr-chunk 100000) 65536))
+     (ck "[C] hr chunk big" (= (p/hr-chunk 3000000) 393216))
+     (ck "[C] hr counter" (= (p/hr-offset 'counter 0 0) 0))
+     (ck "[C] hr slot" (= (p/hr-offset 'slot 0 0) 4096))
+     (ck "[C] hr slot nz" (= (p/hr-offset 'slot 2 3) 36704256))
+     (ck "[C] hr shard zero" (= (p/hr-offset 'shard 0 1) 0))
+     (ck "[C] hr shard neg" (= (p/hr-offset 'shard -1 1) 0))
+     (ck "[C] hr shard nz" (= (p/hr-offset 'shard 4 2) 524288))
+     (ck "[C] hr shardlen last" (= (p/hr-offset 'shard-len 4 3) 262144))
+     (ck "[C] hr shardlen first" (= (p/hr-offset 'shard-len 1 0) 1048576))
+     (ck "[C] hr shardlen nondiv" (= (p/hr-offset 'shard-len 3 2) 352256))
+     (ck "[C] hr elig" (p/hr-eligible 1000 t 4 0 0 t 4096 nil))
+     (ck "[C] hr inelig" (not (p/hr-eligible 1000 t 4 0 0 t 512 nil)))
+     (ck "[C] hr elig max" (not (p/hr-eligible 1000 t 4 2 0 t 4096 nil)))
+     (ck "[C] hr name ok" (p/hr-name-ok "/alien-hr-abc123"))
+     (ck "[C] fx width" (= (a/width 0) 4))
+     (ck "[C] fx fnv" (= (a/fnv "abc" 0 3 1469598103934665603) 16242233503745875709))
+     (ck "[C] fx env" (= (a/env-u32 "32768" 0 1048576) 32768))
+     (ck "[C] fx env neg" (= (a/env-u32 "-5" 32768 1048576) 32768))))
+(def- oneshot-checks () -> i64
+  (+ (ck "[C] os mask host" (= (o/plan-parse-mask "host") 1))
+     (ck "[C] os mask empty" (= (o/plan-parse-mask "") 7))
+     (ck "[C] os mask bogus" (= (o/plan-parse-mask "bogus") 0))
+     (ck "[C] os align" (= (o/plan-align-sz 100 256) 256))
+     (ck "[C] os blocks" (= (o/plan-blocks 1 1000) 1))
+     (ck "[C] os ts blocks" (= (o/plan-ts-blocks 1000 32) 1))
+     (ck "[C] os tmo" (= (o/plan-tmo-ns 1000 60000) 2000000000))
+     (ck "[C] os why" (= (o/plan-pg-info-why 0 0 0) 0))))
+(def- hostred-checks () -> i64
+  (+ (ck "[A] codec word zero" (c/word? 0))
+     (ck "[A] codec word max" (c/word? 18446744073709551615))
+     (ck "[A] codec handle zero" (not (c/handle? 0)))
+     (ck "[A] codec span hi" (c/span? 18446744073709551608 8))
+     (ck "[A] codec span over" (not (c/span? 18446744073709551608 9)))
+     (ck "[A] fx handle" (a/handle? 1))
+     (ck "[A] fx handle zero" (not (a/handle? 0)))))
+(def- reduce-checks () -> i64
+  (let* ((fx1 (bytes-u32 1065353216)) (fx2 (bytes-u32 0))
+         (s (h/reduce-bytes fx1 fx1 0 0)) (mx (h/reduce-bytes fx1 fx2 0 2)))
+    (+ (ck "[A] reduce sum" (equal s (bytes-u32 1073741824)))
+       (ck "[A] reduce max pos" (equal mx fx1))
+       (ck "[A] premul ident w1" (equal (h/premul-mean fx1 0 1) fx1))
+       (ck "[A] mean min" (equal (h/mean-ints (bytes-u64 -9223372036854775808) 4 2)
+                                  (bytes-u64 -4611686018427387904)))
+       (ck "[A] finite one" (h/all-finite fx1))
+       (ck "[A] finite nan" (not (h/all-finite (bytes-u32 2143289344))))
+       (ck "[A] widen bf16" (equal (h/widen-half (cat (bytes-byte 128) (bytes-byte 63)) t) (bytes-u32 1065353216)))
+       (ck "[A] narrow bf16" (equal (h/narrow-half fx1 t) (cat (bytes-byte 128) (bytes-byte 63)))))))
+(def- fault-checks () -> i64
+  (+ (ck "[C] fault uid" (equal (p/fault-parse "uid_drop:3") (cons 1 3)))
+     (ck "[C] fault empty" (equal (p/fault-parse "") (cons 0 -1)))
+     (ck "[C] fault bogus" (null (p/fault-parse "bogus")))
+     (ck "[C] hello len" (= (len (p/hello-build 0 1 1234 "k" nil)) 148))
+     (ck "[C] hello rtt" (equal (p/hello-verify (p/hello-build 2 3 1234 "tok" nil) "tok" 2 4 nil -1) (cons 3 1234)))
+     (ck "[C] hello caps" (equal (p/hello-verify (p/hello-build 2 1 133 "tok" t) "tok" 2 4 t -1) (cons 1 5)))))
+(def- precedence-checks () -> i64
+  (ck "[A] poison str" (equal (p/dnerr-code (p/fail "ERR_X" "m")) "ERR_X")))
+(def main () -> i64 !try
+  (+ (dtype-checks) (init-checks) (host-checks) (ring-checks) (preflight-checks)
+     (a2av-checks) (comm-checks) (coll-checks) (hr-checks) (oneshot-checks) (hostred-checks)
+     (reduce-checks) (fault-checks) (precedence-checks)))
+(def xa-cli-main () -> any (!io !try)
+  (print (cat "DIST_CORE_ORACLE_PASS checks=" (str (main)))))
