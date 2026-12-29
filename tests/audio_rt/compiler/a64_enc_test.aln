@@ -375,7 +375,42 @@
                       ((patch-u32-le bs reloff 2147483652))
                       ((patch-bytes bs sect (bytes-of (list 3)))) ((patch-bytes bs sect (bytes-of (list 0))))))))))))
 
+;; Exact encoder words for operand roles the golden core leaves thin. Distinct registers expose
+;; field swaps, and paired forms distinguish read from write, W from X, and FP zero from GPR zero.
+(def- t-enc-operands () -> bool
+  (fields= ((enc/enc-orn-reg 1 7 8 9) 2854813959) ((enc/enc-bic-reg 0 10 11 12) 170656106)
+           ((enc/enc-eor-reg 1 21 22 23) 3390505685) ((enc/enc-asrv 1 15 16 17) 2597399055)
+           ((enc/enc-lslv 1 5 6 7) 2596741317) ((enc/enc-mrs-fpcr 11) 3577431051)
+           ((enc/enc-msr-fpcr 17) 3575333905) ((enc/enc-mrs-fpsr 23) 3577431095)
+           ((enc/enc-msr-fpsr 29) 3575333949) ((enc/enc-fadd-s 21 22 23) 506931925)
+           ((enc/enc-fmul-s 10 11 12) 506202474) ((enc/enc-fsqrt-s 28 29) 505529276)
+           ((enc/enc-fmadd-s 21 22 23 24) 521626325) ((enc/enc-fmov-w-to-s 10 11) 505872746)
+           ((enc/enc-vfabd-4s 24 25 26) 1857738552) ((enc/enc-vfsub-4s 10 11 12) 1319949674)
+           ((enc/enc-vfsqrt-4s 28 29) 1856109500) ((enc/enc-vfaddp-2d 30 31 17) 1852954622)
+           ((enc/enc-vadd-4s 20 21 22) 1320584884) ((enc/enc-vsqsub-8h 29 28 27) 1316695965)
+           ((enc/enc-vuzp1-8h 10 11 12) 1313610090) ((enc/enc-vdup-4s-gpr 20 21) 1308888756)
+           ((enc/enc-fcsel-d 22 23 24 (enc/CC-LE)) 511237878)))
+
+;; Decode those same words into exact operand records, so a swapped decoder field cannot pass.
+(def- t-dec-operands () -> bool
+  (bool-cases (lambda ((word i64) (want ad/A64Insn)) -> bool (equal (ad/decode-a64-word word) want))
+    (3577431051 (ad/AISysFp nil nil 11)) (3577431095 (ad/AISysFp nil t 23))
+    (3575333905 (ad/AISysFp t nil 17)) (3575333949 (ad/AISysFp t t 29))
+    (1387624871 (ad/AIMovImm 0 0 7 43981 1)) (4075910569 (ad/AIMovImm 1 1 9 35757 3))
+    (2463236693 (ad/AIMovImm 2 1 21 36882 2)) (2854813959 (ad/AILogReg 1 1 1 7 8 9))
+    (170656106 (ad/AILogReg 0 0 1 10 11 12)) (3390505685 (ad/AILogReg 1 2 0 21 22 23))
+    (2597399055 (ad/AIDp2 1 10 15 16 17)) (449252549 (ad/AIDp2 0 3 5 6 7))
+    (2596741317 (ad/AIDp2 1 8 5 6 7)) (3670020753 (ad/AIClz 1 17 20))
+    (453617927 (ad/AIMulAcc 0 t 7 8 9 10)) (2605809167 (ad/AIMulHiLong 0 15 16 17))
+    (2611641640 (ad/AIMulHiLong 3 8 9 10)) (2592719111 (ad/AICsel 1 7 8 9 (enc/CC-GT)))
+    (2296381414 (ad/AIAtomic nil 6 (enc/REG-SP))) (2292186345 (ad/AIAtomic t 9 7))
+    (511386400 (ad/AIFcmp t 25 27)) (505422440 (ad/AIFcmp nil 19 -1))
+    (511237878 (ad/AIFcsel t 22 23 24 (enc/CC-LE))) (2657485451 (ad/AIFpToGpr 1 11 20))
+    (511181421 (ad/AIFpToGpr 0 13 19))))
+
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-enc-core) (t-elf-reloc) (t-elf-exec) (t-macho-reloc)
-                    (t-enc-limits) (t-dec-limits) (t-elf-limits) (t-macho-limits)) 1))
+  (if (and (t-enc-operands) (t-dec-operands))
+    (first-fail (list (t-enc-core) (t-elf-reloc) (t-elf-exec) (t-macho-reloc)
+                      (t-enc-limits) (t-dec-limits) (t-elf-limits) (t-macho-limits)) 1)
+    1))

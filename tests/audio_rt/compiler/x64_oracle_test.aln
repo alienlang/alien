@@ -1,11 +1,94 @@
 ;;; Run direct x86-64 AVX2/FMA kernels against the scheduler and C11 reference objects.
 ;;; Exercise the C ABI, dispatch and race probes, hostile MXCSR, and ELF audits.
-;;; Also cross-check encoder bytes with GNU as and time direct and C11 biquad objects.
-;;; Implementation lives by topic under tests/audio_rt/x64_oracle_test_mods/; this file keeps the original entry point.
+;;; Cross-check encoder bytes and a RIP-relative relocation with GNU as.
+;;; The live oracle implementation lives under tests/audio_rt/x64_oracle_test_mods/.
 
+(import result :as res)
 (import sh :as sh)
+(import str :as s)
+(import audio_rt.x64_enc :as enc)
+(import audio_rt.x64_obj_dec :as od)
+(import audio_rt.x64_obj_elf :as oe)
+(import compiler.check_helpers :only (bytes-of fields=))
+(import compiler.oracle_helpers :as oh)
 (import x64_oracle_test_mods.run_oracle_b :only (run-oracle))
 
-;; Entry point: runs full live x86-64 AVX2/FMA differential oracle suite; prints 0 on pass.
+;; Finalize each instruction separately so mismatches can be reported with its assembly spelling.
+(def- encoding ((asm str) (buf enc/X64Buf)) -> (pair str str)
+  (cons asm (car (enc/buf-finish buf 0))))
+
+;; Exercise high VEX registers, YMM lane selection, and SIB operands with disp8 and disp32.
+(def- x64-assembly-cases () -> (list (pair str str))
+  (let ((b (enc/buf-new)))
+    (list (encoding "vmovddup xmm13, xmm14" (enc/x-vmovddup b 13 14))
+          (encoding "vunpckhpd xmm9, xmm10, xmm11" (enc/x-vunpckhpd b 9 10 11))
+          (encoding "vshufpd xmm12, xmm13, xmm14, 2" (enc/x-vshufpd b 12 13 14 2))
+          (encoding "vshufps ymm9, ymm10, ymm11, 177" (enc/x-vshufps256 b 9 10 11 177))
+          (encoding "vblendvpd ymm10, ymm11, YMMWORD PTR [r12+r13*4-160], ymm15"
+                    (enc/x-vblendv256-rsib b t 10 11 12 13 4 -160 15))
+          (encoding "vblendvps xmm10, xmm11, XMMWORD PTR [r12+r13*4+32], xmm15"
+                    (enc/x-vblendv-rsib b nil 10 11 12 13 4 32 15))
+          (encoding "vinsertps xmm10, xmm11, DWORD PTR [r13+r12*4-32], 120"
+                    (enc/x-vinsertps-rsib b 10 11 13 12 4 -32 120))
+          (encoding "vsqrtpd xmm10, xmm13" (enc/x-vsqrt-rr b 1 10 0 13))
+          (encoding "vsqrtsd xmm10, xmm12, xmm13" (enc/x-vsqrt-rr b 3 10 12 13))
+          (encoding "stmxcsr DWORD PTR [r12-128]" (enc/x-sse-stmxcsr-m b 12 -128)))))
+
+;; Exact golden bytes for the same cases, so encoder faults fail even without GNU as.
+(def- x64-pure-ok () -> bool
+  (and (equal (car (enc/buf-finish (enc/x-vmovddup (enc/buf-new) 13 14) 0)) (bytes-of (list 196 65 123 18 238)))
+       (equal (car (enc/buf-finish (enc/x-vunpckhpd (enc/buf-new) 9 10 11) 0)) (bytes-of (list 196 65 41 21 203)))
+       (equal (car (enc/buf-finish (enc/x-vshufpd (enc/buf-new) 12 13 14 2) 0)) (bytes-of (list 196 65 17 198 230 2)))
+       (equal (car (enc/buf-finish (enc/x-vshufps256 (enc/buf-new) 9 10 11 177) 0)) (bytes-of (list 196 65 44 198 203 177)))
+       (equal (car (enc/buf-finish (enc/x-vsqrt-rr (enc/buf-new) 1 10 0 13) 0)) (bytes-of (list 196 65 121 81 213)))
+       (equal (car (enc/buf-finish (enc/x-vsqrt-rr (enc/buf-new) 3 10 12 13) 0)) (bytes-of (list 196 65 27 81 213)))
+       (equal (car (enc/buf-finish (enc/x-sse-stmxcsr-m (enc/buf-new) 12 -128) 0)) (bytes-of (list 65 15 174 92 36 128)))))
+
+;; Compare the assembly fixture at exact instruction offsets, including the final RIP-relative load.
+(def- compare-x64-text ((cases (list (pair str str))) (text str) (off i64)) -> str
+  (if (null cases) (if (fx= off (len text)) "" "extra bytes in GNU as .text")
+    (let* ((row (car cases)) (next (fx+ off (len (cdr row)))))
+      (if (and (fx<= next (len text)) (equal (sub text off next) (cdr row)))
+        (compare-x64-text (cdr cases) text next)
+        (cat "encoding differs from GNU as for " (car row))))))
+
+;; GNU as references an undefined symbol, leaving one PC32 relocation at the displacement field.
+(def- x64-reloc-matches ((o od/DecObj) (load (pair str (list oe/ObjReloc)))) -> bool
+  (let ((asm-rels (od/decobj-relocs o)) (enc-rels (cdr load)))
+    (and (fx= (len asm-rels) 1) (fx= (len enc-rels) 1)
+         (let ((a (car asm-rels)) (e (car enc-rels)))
+           (and (equal (od/decreloc-sym-name a) "oracle_mxcsr")
+                (equal (oe/objreloc-sym e) "oracle_mxcsr")
+                (fields= ((od/decreloc-rtype a) (oe/R-X86-64-PC32)) ((oe/objreloc-rtype e) (oe/R-X86-64-PC32))
+                         ((od/decreloc-addend a) -4) ((oe/objreloc-addend e) -4)
+                         ((od/decreloc-off a)
+                          (fx+ (fx- (len (od/decobj-text o)) (len (car load))) (oe/objreloc-offset e)))))))))
+
+;; Compare the production encoder against a single GNU as ELF object.
+(def- check-x64-assembly ((dir str)) -> str (!io !fs !exec)
+  (if-some (as-bin (sh/which "as"))
+    (let* ((load-asm "ldmxcsr DWORD PTR [rip+oracle_mxcsr]")
+           (load (enc/buf-finish (enc/x-sse-ldmxcsr-rip (enc/buf-new) "oracle_mxcsr") 0))
+           (cases (append (x64-assembly-cases) (list (cons load-asm (car load)))))
+           (source (sh/path-join dir "encoder_ops.s"))
+           (object (sh/path-join dir "encoder_ops.o"))
+           (_ (write-file source (cat ".intel_syntax noprefix\n.text\n" (s/join-nonempty (oh/list-map (lambda ((row (pair str str))) -> str (car row)) cases) "\n") "\n")))
+           (r (sh/exec-cmd (list as-bin "--64" source "-o" object) "")))
+      (if (not (fx= (at r 0) 0)) (cat "GNU as failed: " (at r 2))
+        (match (od/decode-x64-elf64 (read-file object))
+          ((res/Err m) (cat "decode GNU as object: " m))
+          ((res/Ok o)
+           (let ((m (compare-x64-text cases (od/decobj-text o) 0)))
+             (cond ((not (equal m "")) m)
+                   ((not (x64-reloc-matches o load)) "RIP-relative MXCSR relocation differs from GNU as")
+                   (t "")))))))
+    (progn (print "[SKIP] x64_oracle encoder assembly: GNU as not found") "")))
+
+;; Run the assembly check before the full live AVX2/FMA differential oracle.
 (def main () -> i64 (!io !fs !exec !actors !try)
-  (sh/with-temp-dir "adsp_x64_oracle_" (lambda ((dir str)) -> i64 (run-oracle dir))))
+  (sh/with-temp-dir "adsp_x64_oracle_"
+    (lambda ((dir str)) -> i64
+      (let ((m (check-x64-assembly dir)))
+        (if (and (x64-pure-ok) (equal m ""))
+          (run-oracle dir)
+          (progn (print-err (cat "[FAIL] x64_oracle encoder assembly: " m)) 1))))))

@@ -425,16 +425,127 @@
         ((list 1 8 2 0 8 17 0 0) nil) ((list 1 8 1 0 8 1 30 0) nil)    ;; allocations cut short by one slot
         ((list 1 8 3 0 8 17 0 0 1 0) nil) ((list 1 8 1 0 8 6 0 0) nil)))))  ;; missing pad slot, unknown operation
 
+;; Golden bytes for broadcast, unpack, shuffle and sqrt forms the core table leaves thin.
+(def- t-enc-vex-extra () -> bool
+  (and
+    (check-insn (enc/x-vmovddup (enc/buf-new) 13 14) (list 196 65 123 18 238) (dec/OP-VSHUF))
+    (check-insn (enc/x-vunpckhpd (enc/buf-new) 9 10 11) (list 196 65 41 21 203) (dec/OP-VSHUF))
+    (check-insn (enc/x-vshufpd (enc/buf-new) 12 13 14 2) (list 196 65 17 198 230 2) (dec/OP-VSHUF))
+    (check-insn (enc/x-vshufps256 (enc/buf-new) 9 10 11 177) (list 196 65 44 198 203 177) (dec/OP-VSHUF))
+    (check-insn (enc/x-vsqrt-rr (enc/buf-new) 1 10 0 13) (list 196 65 121 81 213) (dec/OP-VFP))
+    (check-insn (enc/x-vsqrt-rr (enc/buf-new) 3 10 12 13) (list 196 65 27 81 213) (dec/OP-VFP))))
+
+;; Decoder operand records for legacy and REX GPR forms assembled by GNU as.
+(def- t-dec-gpr-operands () -> bool
+  (let ((d (dec/MODE-DIRECT)))
+    (and
+      (with-dec-one (list 15 156 196) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-SETCC)) ((dec/decinsn-dst ins) 0)
+                   ((dec/decinsn-width ins) 1) ((dec/decinsn-cc ins) (enc/CC-L)))))
+      (with-dec-one (list 64 15 149 196) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-SETCC)) ((dec/decinsn-dst ins) 4)
+                   ((dec/decinsn-width ins) 1) ((dec/decinsn-cc ins) (enc/CC-NE)))))
+      (with-dec-one (list 77 15 79 211) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-CMOVCC)) ((dec/decinsn-dst ins) 10) ((dec/decinsn-src1 ins) 11)
+                   ((dec/decinsn-width ins) 8) ((dec/decinsn-cc ins) (enc/CC-G)))))
+      (with-dec-one (list 73 185 239 205 171 137 68 51 34 17) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-MOVABS)) ((dec/decinsn-dst ins) 9)
+                   ((dec/decinsn-width ins) 8) ((dec/decinsn-imm ins) 2309737967) ((dec/decinsn-imm-hi ins) 287454020))))
+      (bool-cases (lambda ((bs (list i64)) (width i64)) -> bool
+                    (with-dec-one bs d
+                      (lambda ((ins dec/DecInsn)) -> bool
+                        (fields= ((dec/decinsn-op ins) (dec/OP-CDQ)) ((dec/decinsn-width ins) width)))))
+        ((list 72 153) 8) ((list 153) 4))
+      (with-dec-one (list 77 107 211 143) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-IMUL)) ((dec/decinsn-dst ins) 10) ((dec/decinsn-src1 ins) 11)
+                   ((dec/decinsn-imm ins) -113))))
+      (with-dec-one (list 72 15 182 192) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-MOVZX)) ((dec/decinsn-dst ins) 0) ((dec/decinsn-src1 ins) 0)
+                   ((dec/decinsn-width ins) 1))))
+      (with-dec-one (list 77 15 175 211) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-IMUL)) ((dec/decinsn-dst ins) 10) ((dec/decinsn-src1 ins) 11)
+                   ((dec/decinsn-width ins) 8))))
+      (with-dec-one (list 77 15 189 211) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-BSR)) ((dec/decinsn-dst ins) 10) ((dec/decinsn-src1 ins) 11)
+                   ((dec/decinsn-width ins) 8))))
+      (with-dec-one (list 102 5 52 18) (dec/MODE-SSE2)
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-ALU)) ((dec/decinsn-dst ins) 0)
+                   ((dec/decinsn-width ins) 2) ((dec/decinsn-imm ins) 4660))))
+      (with-dec-one (list 78 139 12 165 128 254 255 255) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (and (dec/decinsn-has-mem ins) (not (dec/decinsn-mem-write ins))
+               (fields= ((dec/decinsn-dst ins) 9) ((dec/decinsn-mem-base ins) -1) ((dec/decinsn-mem-idx ins) 12)
+                        ((dec/decinsn-mem-scale ins) 4) ((dec/decinsn-mem-disp ins) -384) ((dec/decinsn-disp-off ins) 4))))))))
+
+;; Decoder operand records for VEX forms, including the merge operand and extraction semantics.
+(def- t-dec-vex-operands () -> bool
+  (let ((d (dec/MODE-DIRECT)))
+    (and
+      (with-dec-one (list 196 65 20 194 223 29) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (and (dec/decinsn-is-vex ins) (dec/decinsn-is-fp ins) (not (dec/decinsn-has-mem ins))
+               (fields= ((dec/decinsn-op ins) (dec/OP-VCMP)) ((dec/decinsn-width ins) 32) ((dec/decinsn-dst ins) 11)
+                        ((dec/decinsn-src1 ins) 13) ((dec/decinsn-src2 ins) 15) ((dec/decinsn-imm ins) 29)))))
+      (with-dec-one (list 196 67 125 25 241 1) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-VSHUF)) ((dec/decinsn-width ins) 16)
+                   ((dec/decinsn-dst ins) 9) ((dec/decinsn-imm ins) 1))))
+      (with-dec-one (list 196 193 33 114 230 27) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-VINT)) ((dec/decinsn-dst ins) 11)
+                   ((dec/decinsn-src2 ins) 14) ((dec/decinsn-imm ins) 27))))
+      (with-dec-one (list 196 67 249 22 243 1) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-VSHUF)) ((dec/decinsn-width ins) 8)
+                   ((dec/decinsn-dst ins) 11) ((dec/decinsn-imm ins) 1))))
+      (with-dec-one (list 196 65 121 46 236) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-VUCOMI)) ((dec/decinsn-width ins) 8)
+                   ((dec/decinsn-dst ins) 13) ((dec/decinsn-src2 ins) 12))))
+      (with-dec-one (list 196 65 17 198 230 2) d
+        (lambda ((ins dec/DecInsn)) -> bool
+          (fields= ((dec/decinsn-op ins) (dec/OP-VSHUF)) ((dec/decinsn-width ins) 16)
+                   ((dec/decinsn-dst ins) 12) ((dec/decinsn-src1 ins) 13) ((dec/decinsn-src2 ins) 14)
+                   ((dec/decinsn-imm ins) 2)))))))
+
+;; Memory-store direction for MXCSR transfers and a legacy SSE2 MOVQ store.
+(def- t-dec-memory-direction () -> bool
+  (let ((d (dec/MODE-DIRECT)) (s (dec/MODE-SSE2)))
+    (bool-cases (lambda ((bs (list i64)) (mode i64) (op i64) (write-p bool)) -> bool
+                  (with-dec-one bs mode
+                    (lambda ((ins dec/DecInsn)) -> bool
+                      (and (dec/decinsn-has-mem ins) (equal (dec/decinsn-mem-write ins) write-p)
+                           (fx= (dec/decinsn-op ins) op)))))
+      ((list 196 193 120 174 93 32) d (dec/OP-VSTMXCSR) t)
+      ((list 196 193 120 174 85 32) d (dec/OP-VLDMXCSR) nil)
+      ((list 65 15 174 92 36 16) s (dec/OP-STMXCSR) t)
+      ((list 65 15 174 84 36 16) s (dec/OP-LDMXCSR) nil)
+      ((list 102 69 15 214 76 36 16) s (dec/OP-SSE2-MOV) t))))
+
 ;; Entry point: returns 0 on full pass, or bitmask of failed tests.
 (def main () -> i64
-  (let ((r0 (if (t-gpr-golden) 0 1))
-        (r1 (if (t-vex-golden) 0 2))
-        (r2 (if (t-rip-relocs) 0 4))
-        (r3 (if (t-dec-rejects) 0 8))
-        (r4 (if (t-elf-roundtrip) 0 16))
-        (r5 (if (t-vex-mem-roundtrip) 0 32))
-        (r6 (if (t-gpr-limits) 0 64))
-        (r7 (if (t-branches) 0 128))
-        (r8 (if (t-elf-limits) 0 256))
-        (r9 (if (t-coff-limits) 0 512)))
-    (fxor r0 (fxor r1 (fxor r2 (fxor r3 (fxor r4 (fxor r5 (fxor r6 (fxor r7 (fxor r8 r9)))))))))))
+  (let ((core (let ((r0 (if (t-gpr-golden) 0 1))
+                    (r1 (if (t-vex-golden) 0 2))
+                    (r2 (if (t-rip-relocs) 0 4))
+                    (r3 (if (t-dec-rejects) 0 8))
+                    (r4 (if (t-elf-roundtrip) 0 16))
+                    (r5 (if (t-vex-mem-roundtrip) 0 32))
+                    (r6 (if (t-gpr-limits) 0 64))
+                    (r7 (if (t-branches) 0 128))
+                    (r8 (if (t-elf-limits) 0 256))
+                    (r9 (if (t-coff-limits) 0 512)))
+                (fxor r0 (fxor r1 (fxor r2 (fxor r3 (fxor r4 (fxor r5 (fxor r6 (fxor r7 (fxor r8 r9)))))))))))
+        (extra (fxor (if (t-enc-vex-extra) 0 1024)
+                     (fxor (if (t-dec-gpr-operands) 0 2048)
+                           (fxor (if (t-dec-vex-operands) 0 4096)
+                                 (if (t-dec-memory-direction) 0 8192))))))
+    (fxor core extra)))
