@@ -6,8 +6,9 @@
 ;;; and trailers, structured header helpers, and non-raising resource caps.
 
 (import http.http1 :as http)
+(import http.http1_lex :as lex)
 (import result :as res)
-(import net_test_helpers :as th)
+(import http1.http1_test_helpers :as th)
 
 ;; Test tally and assertion helpers
 
@@ -1222,6 +1223,49 @@
         (http/http-format-request "GET" (cat "/ab" (bytes-byte 127) "d") "HTTP/1.1" h-ok ""))
       (th/ck "frag: all positions across 1..25B targets (scalar, u32, u64, 16B SWAR)" (target-frag-len-ok? 1 25)))))
 
+;; Copies into a fresh builder so value-equality probes cannot rely on literal pointer identity.
+(def- fresh-string ((s str)) -> str
+  (strbuf-to-str (strbuf-push-str! (strbuf-new (len s)) s)))
+
+;; Known names, methods, versions and values must work without interning; mismatches stay rejected.
+(def- t-string-value-regressions ((tl th/Tally)) -> th/Tally
+  (let* ((host (fresh-string "Host")) (ct (fresh-string "Content-Type"))
+         (conn (fresh-string "Connection")) (ka (fresh-string "keep-alive"))
+         (get (fresh-string "GET")) (ver (fresh-string "HTTP/1.1"))
+         (json (fresh-string "application/json"))
+         (hdrs (list (cons host "a") (cons conn ka) (cons ct json)))
+         (want "GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive\r\nContent-Type: application/json\r\n\r\n"))
+    (->> tl
+      (th/ck "string-eq: fixtures have equal bytes but distinct pointers"
+        (and (not (eq host "Host")) (equal host "Host") (not (eq get "GET")) (equal get "GET")))
+      (th/ck "string-eq: ASCII exact and folded names, and a near miss"
+        (and (lex/ascii-ieq? host "Host") (lex/ascii-ieq? host (fresh-string "hOST"))
+             (not (lex/ascii-ieq? host (fresh-string "Hose")))))
+      (th/ck "string-eq: fresh standard and framing header kinds"
+        (and (fx= (lex/known-hdr-kind host) 1) (fx= (lex/known-hdr-kind ct) 0)
+             (fx= (lex/known-hdr-kind conn) 4) (fx= (lex/known-hdr-kind (fresh-string "Content-Length")) 2)
+             (fx= (lex/known-hdr-kind (fresh-string "Transfer-Encoding")) 3)
+             (fx= (lex/known-hdr-kind (fresh-string "Hose")) -1)))
+      (th/ck "string-eq: fresh HTTP versions accept only exact supported bytes"
+        (and (lex/valid-http-version? ver) (lex/valid-http-version? (fresh-string "HTTP/1.0"))
+             (not (lex/valid-http-version? (fresh-string "HTTP/1.2")))))
+      (th/ck "string-eq: fresh GET, HTTP/1.1 and header values format exactly"
+        (equal (http/http-format-request get "/" ver hdrs "") (res/Ok want)))
+      (th/ck "string-eq: fresh wire parses and re-formats exactly"
+        (match (http/http-parse-request (fresh-string want))
+          ((res/Ok (http/Complete r))
+           (and (http/httprequest-keep-alive? r) (hdrs-eq? (http/httprequest-headers r) hdrs)
+                (equal (http/http-format-request-obj r) (res/Ok want)))) (_ nil)))
+      (th/ck "string-eq: fresh HTTP/1.0 formats through the fallback"
+        (equal (http/http-format-request get "/" (fresh-string "HTTP/1.0") nil "")
+               (res/Ok "GET / HTTP/1.0\r\n\r\n")))
+      (th/ck "string-eq: fresh response version and reason format exactly"
+        (equal (http/http-format-response ver 200 (fresh-string "OK") (list (cons ct json)) "")
+               (res/Ok "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n")))
+      (th/ck "string-eq: fresh duplicate Host and invalid version remain rejected"
+        (and (res/err-p (http/http-format-request get "/" ver (cons (cons host "b") hdrs) ""))
+             (res/err-p (http/http-format-request get "/" (fresh-string "HTTP/1.2") hdrs "")))))))
+
 ;; Runs the complete pure HTTP/1.1 test suite and returns ALL_TESTS_PASSED or raises with failure details.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil)
@@ -1239,6 +1283,7 @@
               (t-fastpath-lex-and-format-regressions)
               (t-stack-and-cap-regressions)
               (t-target-fragment-regressions)
+              (t-string-value-regressions)
               (th/ck "SWAR16 0..33B VCHAR/ASCII/obs-text & control/DEL boundary regressions" (swar16-h1-len-ok? 0)))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (th/tally-n tl)) " checks)")

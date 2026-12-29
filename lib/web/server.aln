@@ -220,7 +220,7 @@
     (let* ((ka (and keep-alive (fx< (fx+ handled 1) (webserveropts-max-ka-reqs opts))))
            (mono-ms (fx/ (__acr_rt_monotonic_ns 0) 1000000))
            (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0)) (rm (wt/webreq-method req))
-           (head (if (eq rm "GET") nil (equal rm "HEAD")))
+           (head (if (or (eq rm "GET") (and (fx= (len rm) 3) (string-eq-at rm 0 "GET"))) nil (equal rm "HEAD")))
            (resp (funcall handler req (wt/make-reqenv now-u mono-ms "" nil "" ""))))
       (route-resp fd raw next resp head ka h11 handled wall-off-s opts handler sb rb hc mono-ms)))
   ;; Serve a manifest asset response after flushing earlier replies; unknown ids return 404 and close.

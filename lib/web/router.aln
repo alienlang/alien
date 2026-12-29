@@ -521,7 +521,7 @@
     (let ((allowed (collect-allowed-skip r (router-methods r) path skip-m nil)))
       (if (null allowed) (RouteNotFound) (RouteMethodNotAllowed (join-methods allowed t (strbuf-new 32))))))
 
-  ;; Inline 0-call check that m equals "GET" (pointer-eq fast path + 3-byte u16/u8 compare without rt_b_string_eq_at).
+  ;; Check GET with pointer identity or one exact 3-byte comparison across compilation units.
   (defmacro method-is-get-p (m)
     `(let ((mg--m ,m))
        (or (eq mg--m "GET")
@@ -741,6 +741,6 @@
 
   ;; Match (method, path) with automatic HEAD -> GET fallback when no explicit HEAD route exists.
   (def router-match-with-head ((r Router) (method str) (path str)) -> RouteOutcome
-    (cond ((eq method "GET") (match-get r path))
+    (cond ((method-is-get-p method) (match-get r path))
           ((and (fx= (len method) 4) (equal method "HEAD")) (match-head r path))
           (t (router-match r method path)))))

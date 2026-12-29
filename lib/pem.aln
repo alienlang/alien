@@ -146,7 +146,7 @@
 
   ;; Return true when label satisfies the RFC 7468 label grammar and length ceiling.
   (def pem-valid-label? ((label str)) -> bool
-    (if (eq label "CERTIFICATE")
+    (if (equal label "CERTIFICATE")
       t
       (let ((n (len label)))
         (and (fx>= n 1) (fx<= n (hard-label-cap)) (label-scan? label 0 n t)))))

@@ -5347,6 +5347,17 @@
     (ra run-modes "sql 500-term UNION, UNION ALL/UNION and UNION ALL/EXCEPT each in < 2.5 s, 16k aggregate calls rejected in < 1 s"
       "tests/stdlib/data/sql_dos_time.aln" ("--strict-types" "--caps" "io") "SQL_DOS_OK" (o1 o2)))))
 
+;; Recompile DER and PEM regressions across separate objects on cold and warm private caches.
+(def run-asn1-pem-xao (repo-dir alien tally) (!io !fs !exec !try)
+  (sh/with-temp-dir "asn1_pem_xao"
+    (lambda (tmp)
+      (let* ((af (list "--xao-cache" (sh/path-join tmp "asn1")))
+             (pf (list "--xao-cache" (sh/path-join tmp "pem")))
+             (a1 (run-modes repo-dir alien "asn1 --xao-cache cold" "tests/asn1_test.aln" af "ALL_TESTS_PASSED" (list 'o1) tally))
+             (a2 (run-modes repo-dir alien "asn1 --xao-cache warm" "tests/asn1_test.aln" af "ALL_TESTS_PASSED" (list 'o1) a1))
+             (p1 (run-modes repo-dir alien "pem --xao-cache cold" "tests/stdlib/codec/pem_regress_test.aln" pf "PEM_REGRESS_OK ALL_TESTS_PASSED" (list 'o1) a2)))
+        (run-modes repo-dir alien "pem --xao-cache warm" "tests/stdlib/codec/pem_regress_test.aln" pf "PEM_REGRESS_OK ALL_TESTS_PASSED" (list 'o1) p1)))))
+
 ;; Section http1: zero-caps compile check of http1, pure RFC 9110/9112 + Wave-8C suites, heap bounds, and http1_checked.
 (def- http1-section-row () (!io !fs !exec !dyn !try)
   (sec "http1" '((rat run-pdf-compiles ("http.http1"))
@@ -5673,6 +5684,8 @@
     ;; Section asn1: strict zero-capability conformance on x86-64, AArch64, and Wasm32 compact/no-tail-call,
     ;; native throughput and rejection budgets, traced refusal order, and the ExtendedKeyUsage heap bound (PEAK_LIVE <= 96 MiB).
     (sec "asn1" '((rat run-pdf-compiles ("asn1")) (ra run-modes "asn1 --strict-types --caps none" "tests/asn1_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "pem --strict-types --caps none" "tests/stdlib/codec/pem_regress_test.aln" strict "PEM_REGRESS_OK ALL_TESTS_PASSED" all)
+      (ra run-asn1-pem-xao)
       (rat run-pure-a64 "asn1" "tests/asn1_test.aln") (rat run-pure-wasm32-compact "asn1" "tests/asn1_test.aln")
       (ra run-modes "asn1 50k mixed rounds in <100 ms and each bomb in <1 ms" "tests/asn1_scale_test.aln" ("--strict-types" "--caps" "io")
         "ASN1_SCALE_OK" (o2))

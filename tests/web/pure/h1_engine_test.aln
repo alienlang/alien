@@ -1660,6 +1660,18 @@
       (and (ok "X-A: abcdefghijkl\r\n") (value-refused 1 12 0) (value-refused 31 12 0) (value-refused 127 12 0)
            (value-refused 1 3 0) (value-refused 127 3 0)))))
 
+;; GET literals belong to the caller's object under XAO; runtime-built methods must match too.
+(def- test-get-method-values ((r wr/Router)) -> bool
+  (let ((dyn-get (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 3) "GE") 84))))
+    (and (chk "cross-unit literal GET route"
+           (match (wr/router-match-with-head r "GET" "/kv/42") ((wr/RouteHit _) t) (_ nil)))
+         (chk "runtime GET route"
+           (match (wr/router-match-with-head r dyn-get "/kv/42") ((wr/RouteHit _) t) (_ nil)))
+         (chk "cross-unit GET method mismatch"
+           (match (wr/router-match-with-head r "GET" "/echo") ((wr/RouteMethodNotAllowed a) (equal a "POST")) (_ nil)))
+         (chk "cross-unit HEAD fallback"
+           (match (wr/router-match-with-head r "HEAD" "/kv/42") ((wr/RouteHit _) t) (_ nil))))))
+
 ;; Run all H1 engine parity, streaming, containment, and 768-slot credit-stress tests.
 (def main () -> str !try
   (let* ((r (make-test-router))
@@ -1682,5 +1694,5 @@
     (test-pinned-credit-admits-new-conns)
     (check-head-overlap 0) (check-head-overlap 1) (check-head-overlap 2) (check-head-overlap 3)
     (check-head-overlap-miss)
-    (test-length-and-value-rules)
+    (test-length-and-value-rules) (test-get-method-values r)
     "PASS h1_engine_test"))

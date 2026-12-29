@@ -435,7 +435,7 @@
        (ieq-span-loop a oa b ob (fx+ i 1) n))
       (t nil)))
 
-  ;; Returns t when strings a and b are equal ignoring ASCII letter case (eq + 8B SWAR fast path).
+  ;; Compares ASCII strings by value with a pointer shortcut and one case-folded 8B SWAR scan.
   (def- ascii-ieq? ((a str) (b str)) -> bool
     (if (eq a b) t
       (let ((n (string-length a)))
@@ -482,18 +482,47 @@
     (with-clamped-span raw off (string-length raw) lo hi
       (sub raw lo (cond ((fx< slen 0) lo) ((fx> slen (fx- hi lo)) hi) (t (fx+ lo slen))))))
 
-  ;; O(1) pointer-eq fast path for interned static RFC header names, by length: returns special-hdr-kind (0..4) if known
-  ;; valid tchars, else -1.
+  ;; Cold exact-name lookup: dispatch bytes before at most one specialized string comparison.
+  ;; The caller has checked the length; byte 7 separates the two 15-byte Accept names.
+  (def- known-hdr-value ((name str) (n i64)) -> i64
+    (case n
+      ((4) (case (byte name 0)
+             ((72) (if (string-eq-at name 0 "Host") 1 -1))
+             ((68) (if (string-eq-at name 0 "Date") 0 -1)) (else -1)))
+      ((6) (case (byte name 0)
+             ((65) (if (string-eq-at name 0 "Accept") 0 -1))
+             ((67) (if (string-eq-at name 0 "Cookie") 0 -1))
+             ((83) (if (string-eq-at name 0 "Server") 0 -1)) (else -1)))
+      ((10) (case (byte name 0)
+              ((67) (if (string-eq-at name 0 "Connection") 4 -1))
+              ((85) (if (string-eq-at name 0 "User-Agent") 0 -1)) (else -1)))
+      ((12) (case (byte name 0)
+              ((67) (if (string-eq-at name 0 "Content-Type") 0 -1))
+              ((88) (if (string-eq-at name 0 "X-Request-Id") 0 -1)) (else -1)))
+      ((13) (case (byte name 0)
+              ((67) (if (string-eq-at name 0 "Cache-Control") 0 -1))
+              ((65) (if (string-eq-at name 0 "Authorization") 0 -1)) (else -1)))
+      ((14) (if (string-eq-at name 0 "Content-Length") 2 -1))
+      ((15) (case (byte name 0)
+              ((65) (case (byte name 7)
+                      ((69) (if (string-eq-at name 0 "Accept-Encoding") 0 -1))
+                      ((76) (if (string-eq-at name 0 "Accept-Language") 0 -1)) (else -1)))
+              ((88) (if (string-eq-at name 0 "X-Forwarded-For") 0 -1)) (else -1)))
+      ((17) (if (string-eq-at name 0 "Transfer-Encoding") 3 -1))
+      (else -1)))
+
+  ;; Preserve the interned-name pointer paths; only a miss enters exact byte-dispatched lookup.
+  ;; Returns framing kind 0..4 for known valid tchars, else -1; names need not be interned.
   (def- known-hdr-kind ((name str)) -> i64
     (case (string-length name)
-      ((4) (cond ((eq name "Host") 1) ((eq name "Date") 0) (t -1)))
-      ((6) (if (or (eq name "Accept") (eq name "Cookie") (eq name "Server")) 0 -1))
-      ((10) (cond ((eq name "Connection") 4) ((eq name "User-Agent") 0) (t -1)))
-      ((12) (if (or (eq name "Content-Type") (eq name "X-Request-Id")) 0 -1))
-      ((13) (if (or (eq name "Cache-Control") (eq name "Authorization")) 0 -1))
-      ((14) (if (eq name "Content-Length") 2 -1))
-      ((15) (if (or (eq name "Accept-Encoding") (eq name "Accept-Language") (eq name "X-Forwarded-For")) 0 -1))
-      ((17) (if (eq name "Transfer-Encoding") 3 -1))
+      ((4) (cond ((eq name "Host") 1) ((eq name "Date") 0) (t (known-hdr-value name 4))))
+      ((6) (if (or (eq name "Accept") (eq name "Cookie") (eq name "Server")) 0 (known-hdr-value name 6)))
+      ((10) (cond ((eq name "Connection") 4) ((eq name "User-Agent") 0) (t (known-hdr-value name 10))))
+      ((12) (if (or (eq name "Content-Type") (eq name "X-Request-Id")) 0 (known-hdr-value name 12)))
+      ((13) (if (or (eq name "Cache-Control") (eq name "Authorization")) 0 (known-hdr-value name 13)))
+      ((14) (if (eq name "Content-Length") 2 (known-hdr-value name 14)))
+      ((15) (if (or (eq name "Accept-Encoding") (eq name "Accept-Language") (eq name "X-Forwarded-For")) 0 (known-hdr-value name 15)))
+      ((17) (if (eq name "Transfer-Encoding") 3 (known-hdr-value name 17)))
       (else -1)))
 
   ;; Unchecked forward OWS skip over validated s[i .. end).
@@ -898,9 +927,11 @@
                               (has-ka bool)) -> (res/Result (pair bool bool) str)
     (with-clamped-span s i n lo hi (scan-connection-raw s lo hi has-close has-ka)))
 
-  ;; Returns t when version string is strictly "HTTP/1.1" or "HTTP/1.0" (pointer-eq fast path for interned literals).
+  ;; Accepts exactly HTTP/1.1 or HTTP/1.0 by value, using pointer identity only as a shortcut.
   (def- valid-http-version? ((v str)) -> bool
-    (or (eq v "HTTP/1.1") (eq v "HTTP/1.0") (equal v "HTTP/1.1") (equal v "HTTP/1.0")))
+    (or (eq v "HTTP/1.1") (eq v "HTTP/1.0")
+        (and (fx= (string-length v) 8) (fx= (bytes-u56-at v 0) 13001928209617992)
+             (or (fx= (byte v 7) 49) (fx= (byte v 7) 48)))))
 
   ;; Parses a strict 3-digit HTTP status code in 100..599 at raw[pos .. pos+3) (bounds-checked entry).
   (def- parse-status-code ((raw str) (pos i64)) -> (res/Result i64 str)
@@ -1434,9 +1465,9 @@
       (else
        (let ((val (if (fx<= (fx- ve vs) 16) (intern-rfc-val raw vs ve) (sub raw vs ve))))
          (cond
-           ((and (fx= kd 4) (eq val "keep-alive")) (values 0 val (fxor (fx- st 4096) 256) cl-val nil))
-           ((and (fx= kd 4) (eq val "close")) (values 0 val (fxor (fx- st 4096) 128) cl-val nil))
-           ((and (fx= kd 3) (eq val "chunked"))
+           ((and (fx= kd 4) (or (eq val "keep-alive") (and (fx= (string-length val) 10) (string-eq-at val 0 "keep-alive")))) (values 0 val (fxor (fx- st 4096) 256) cl-val nil))
+           ((and (fx= kd 4) (or (eq val "close") (and (fx= (string-length val) 5) (string-eq-at val 0 "close")))) (values 0 val (fxor (fx- st 4096) 128) cl-val nil))
+           ((and (fx= kd 3) (or (eq val "chunked") (and (fx= (string-length val) 7) (string-eq-at val 0 "chunked"))))
             (cond ((not (fx= (fxand st 2) 0)) (values 2 "" 0 0 "http1: Transfer-Encoding not allowed in HTTP/1.0"))
                   ((not (fx= (fxand st 4) 0)) (values 2 "" 0 0 "http1: Transfer-Encoding not allowed in 1xx or 204 response"))
                   ((not (fx= (fxand st 64) 0)) (values 2 "" 0 0 "http1: conflicting Transfer-Encoding and Content-Length headers"))
@@ -1715,7 +1746,7 @@
         (or (fx= p n)
             (and (fx> p 0) (fx< (fx+ p 1) n) (fx= (byte s p) 58) (valid-port-loop s (fx+ p 1) n 0))))))
 
-  ;; Serializer kind of a header name: its framing kind 1..4 in any letter case, 0 for a known interned plain name, or 8
+  ;; Serializer kind: framing kind 1..4 in any letter case, 0 for a known exact plain name, or 8
   ;; for a name whose bytes still need checking.
   (def- ser-hdr-kind ((name str) (nlen i64)) -> i64
     (let ((kk (known-hdr-kind name)))
@@ -1740,7 +1771,8 @@
                 (fmt-emit-hdrs-slow (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! sb name) 8250) val) 2573)
                                     (cdr hdrs) st2 cl2 body trailers))))))))
 
-  ;; Compact L1-hot single-pass `__pwf` header validator + emitter (sb first, 100% NOGC fast loop, zero COW/barriers).
+  ;; Pointer-only emission shortcuts avoid scans on unrelated headers; the fallback validates by value.
+  ;; Fresh exact names use known-hdr-kind and the same framing checks, without restarting emission.
   (def- fmt-emit-hdrs-lex ((sb !strbuf) (hdrs (list (pair str str))) (st i64) (cl-val i64) (body str)
                           (trailers (list (pair str str)))) -> !strbuf
     (if (null hdrs)
@@ -1821,7 +1853,7 @@
        (bind ((_cc bool) (_ck bool) (ce (? str))) (scan-conn-mv val vlen nil nil)
          (if (not (null ce)) (values 0 0 ce) (values st-nb cl-val nil))))))
 
-  ;; Cold validator for rare / non-interned serializer headers: returns (values st2 cl2 err) without touching the
+  ;; Cold validator for headers outside the exact-name fast paths: returns (values st2 cl2 err) without touching the
   ;; buffer, so fmt-emit-hdrs-lex stays self-tail-recursive (O(1) Wasm32 stack under --wasm-no-tail-call).
   (def- fmt-hdr-slow-check ((name str) (nlen i64) (val str) (vlen i64)
                             (st i64) (st-nb i64) (cl-val i64)) -> (values i64 i64 (? str))
@@ -1844,14 +1876,14 @@
                (est (fx+ hsz (fx+ 28 (fx+ blen tr-est)))))
           (if (fx> est 67108864) 67108864 est)))))
 
-  ;; Single-pass RFC 9112 request formatter returning raw str (zero let-bool fast path for GET HTTP/1.1).
+  ;; Pointer-only GET shortcut with value-checked fallback; reserve 256 header bytes to avoid early growth.
   (def- fmt-request-str ((method str) (target str) (version str) (headers (list (pair str str)))
                          (body str) (trailers (list (pair str str)))) -> str
     (let ((tlen (string-length target)) (blen (string-length body)))
       (if (and (eq method "GET") (eq version "HTTP/1.1") (fx> tlen 0) (fx<= tlen 4080) (fx<= blen 16384) (null trailers)
                (all-vchar-raw target 0 tlen))
         (let* ((start-len (fx+ tlen 15))
-               ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u56! (strbuf-push-str! (strbuf-push-u32! (strbuf-new (fx+ start-len (fx+ blen 196))) 542393671) target) 13844295917520928) 168636718)))
+               ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u56! (strbuf-push-str! (strbuf-push-u32! (strbuf-new (fx+ start-len (fx+ blen 256))) 542393671) target) 13844295917520928) 168636718)))
           (strbuf-to-str (fmt-emit-hdrs-lex s1 headers (fxor 9 (fxshl start-len 12)) 0 body trailers)))
         (let ((mlen (string-length method)))
           (cond
@@ -1859,14 +1891,14 @@
                   (or (fx= mlen 0) (not (all-tchar-loop method 0 mlen))))
              (fmt-err "http1: invalid HTTP method token"))
             ((or (fx= tlen 0) (not (all-vchar-loop target 0 tlen))) (fmt-err "http1: invalid request target"))
-            ((and (not (eq version "HTTP/1.1")) (not (valid-http-version? version))) (fmt-err "http1: unsupported or malformed HTTP version"))
+            ((not (valid-http-version? version)) (fmt-err "http1: unsupported or malformed HTTP version"))
             (t
              (let* ((start-len (fx+ (fx+ (fx+ mlen tlen) (string-length version)) 4))
                     (cap (cond ((fx> start-len 67108864) -1)
                                ((and (fx<= blen 16384) (null trailers) (fx<= start-len 4096)) (fx+ start-len (fx+ blen 240)))
                                (t (fmt-init-cap-lex start-len headers blen trailers)))))
                (if (fx< cap 0) (fmt-err "http1: formatted output exceeds 64 MiB limit")
-                 (let* ((is-10 (and (not (eq version "HTTP/1.1")) (or (eq version "HTTP/1.0") (equal version "HTTP/1.0"))))
+                 (let* ((is-10 (or (eq version "HTTP/1.0") (and (fx= (string-length version) 8) (string-eq-at version 0 "HTTP/1.0"))))
                         (st0 (fxor 9 (fxor (if is-10 2 0) (fxshl start-len 12))))
                         ((s0 !strbuf) (strbuf-new cap))
                         ((s1 !strbuf) (if (eq method "GET") (strbuf-push-u32! s0 542393671)
@@ -1886,15 +1918,15 @@
         (res/Err (sub out 1 (string-length out)))
         (res/Ok out))))
 
-  ;; Single-pass RFC 9112 response formatter returning raw str (zero let-bool fast path for HTTP/1.1 200 OK).
+  ;; Pointer-only 200 OK shortcut with value-checked fallback; use the same 256-byte header reserve.
   (def- fmt-response-str ((version str) (status i64) (reason str) (headers (list (pair str str)))
                           (body str) (trailers (list (pair str str)))) -> str
     (let ((blen (string-length body)))
       (cond
         ((and (eq version "HTTP/1.1") (fx= status 200) (eq reason "OK") (fx<= blen 16384) (null trailers))
-         (let (((s1 !strbuf) (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new (fx+ blen 196)) (u64-or 3543824036068086856 0)) (u64-or 957946345412375072 0)) 10)))
+         (let (((s1 !strbuf) (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new (fx+ blen 256)) (u64-or 3543824036068086856 0)) (u64-or 957946345412375072 0)) 10)))
            (strbuf-to-str (fmt-emit-hdrs-lex s1 headers (fxor 24 (fxshl 17 12)) 0 body trailers))))
-        ((and (not (eq version "HTTP/1.1")) (not (valid-http-version? version))) (fmt-err "http1: unsupported or malformed HTTP version"))
+        ((not (valid-http-version? version)) (fmt-err "http1: unsupported or malformed HTTP version"))
         ((or (< status 100) (> status 599)) (fmt-err "http1: HTTP status code out of 100..599 range"))
         ((and (not (or (eq reason "OK") (fx= (string-length reason) 0))) (not (all-field-bytes-loop reason 0 (string-length reason))))
          (fmt-err "http1: invalid control character in reason phrase"))
@@ -1904,7 +1936,7 @@
                            ((and (fx<= blen 16384) (null trailers) (fx<= start-len 4096)) (fx+ start-len (fx+ blen 240)))
                            (t (fmt-init-cap-lex start-len headers blen trailers)))))
            (if (fx< cap 0) (fmt-err "http1: formatted output exceeds 64 MiB limit")
-             (let* ((is-10 (and (not (eq version "HTTP/1.1")) (or (eq version "HTTP/1.0") (equal version "HTTP/1.0"))))
+             (let* ((is-10 (or (eq version "HTTP/1.0") (and (fx= (string-length version) 8) (string-eq-at version 0 "HTTP/1.0"))))
                     (is-1xx-204 (or (and (fx>= status 100) (fx<= status 199)) (fx= status 204)))
                     (allow-body (not (or is-1xx-204 (fx= status 304))))
                     (st0 (fxor 16 (fxor (if is-10 2 0) (fxor (if is-1xx-204 4 0)

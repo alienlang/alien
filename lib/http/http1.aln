@@ -1102,7 +1102,7 @@
             ((fx= next -1) (res/Ok (Incomplete 1)))
             ((fx< next 0) (res/Err meth))
             (t (bind ((htag i64) (hdrs (list (pair str str))) (bstart i64) (hst i64) (cl i64) (herr (? str)))
-                     (parse-hdrs-fast raw next lim1 (pack-hdr-st t (eq ver "HTTP/1.0") nil t max-hdrs hdr-limit) 0 nil)
+                     (parse-hdrs-fast raw next lim1 (pack-hdr-st t (or (eq ver "HTTP/1.0") (equal ver "HTTP/1.0")) nil t max-hdrs hdr-limit) 0 nil)
                  (cond ((fx= htag 1) (res/Ok (Incomplete 1)))
                        ((fx= htag 2) (res/Err (if (null herr) "" herr)))
                        (t (ok-let ((head (build-request-head (fxshr lim1 27) meth targ ver hdrs bstart hst cl)))
@@ -1127,8 +1127,8 @@
           (has-cl (not (fx= (fxand st 64) 0)))
           (ka (compute-keep-alive ver (not (fx= (fxand st 128) 0)) (not (fx= (fxand st 256) 0)) nil)))
       (cond
-        ((and (eq ver "HTTP/1.1") (not has-host)) (res/Err "http1: missing Host header in HTTP/1.1 request"))
-        ((and has-te (eq ver "HTTP/1.0")) (res/Err "http1: Transfer-Encoding not allowed in HTTP/1.0"))
+        ((and (or (eq ver "HTTP/1.1") (equal ver "HTTP/1.1")) (not has-host)) (res/Err "http1: missing Host header in HTTP/1.1 request"))
+        ((and has-te (or (eq ver "HTTP/1.0") (equal ver "HTTP/1.0"))) (res/Err "http1: Transfer-Encoding not allowed in HTTP/1.0"))
         ((and has-te (not te-ok)) (res/Err "http1: chunked must be the final Transfer-Encoding"))
         (has-te
          (let ((hcnt (fx- max-hdrs (fxand (fxshr st 12) 262143)))
@@ -1159,7 +1159,7 @@
             ((fx< next 0) (res/Err meth))
             (t (bind ((htag i64) (hdrs (list (pair str str))) (bstart i64) (hst i64) (cl i64) (herr (? str)))
                      (parse-hdrs-fast raw next lim1
-                                      (pack-hdr-st t (eq ver "HTTP/1.0") nil t (fxand lim2 262143) hdr-limit) 0 nil)
+                                      (pack-hdr-st t (or (eq ver "HTTP/1.0") (equal ver "HTTP/1.0")) nil t (fxand lim2 262143) hdr-limit) 0 nil)
                  (cond ((fx= htag 1) (res/Ok (Incomplete 1)))
                        ((fx= htag 2) (res/Err (if (null herr) "" herr)))
                        (t (finish-request raw n hdr-limit lim1 lim2 meth targ ver hdrs bstart hst cl))))))))))
@@ -1178,15 +1178,15 @@
         (bind ((fnext i64) (fmeth str) (ftarg str) (fver str)) (parse-req-start-fast raw n 8192 65536)
           (if (fx>= fnext 0)
             (let ((lim1 (fxor 8192 (fxshl 16777216 27)))
-                  (st0 (fxor (if (eq fver "HTTP/1.1") 9 11) (fxor (fxshl 100 12) (fxshl 65536 32)))))
+                  (st0 (fxor (if (or (eq fver "HTTP/1.1") (equal fver "HTTP/1.1")) 9 11) (fxor (fxshl 100 12) (fxshl 65536 32)))))
               (bind ((htag i64) (hdrs (list (pair str str))) (bstart i64) (hst i64) (cl i64) (herr (? str)))
                     (if (fx<= (fx- n fnext) 400)
                       (parse-hdrs-from-bounded raw fnext n lim1 st0)
                       (parse-hdrs-fast raw fnext lim1 st0 0 nil))
                 (cond ((fx= htag 1) (res/Ok (Incomplete 1)))
                       ((fx= htag 2) (res/Err (if (null herr) "" herr)))
-                      ((and (fx= (fxand hst 80) 0) (or (not (fx= (fxand hst 1024) 0)) (not (eq fver "HTTP/1.1"))))
-                       (let ((ka (if (eq fver "HTTP/1.1") (fx= (fxand hst 128) 0)
+                      ((and (fx= (fxand hst 80) 0) (or (not (fx= (fxand hst 1024) 0)) (not (or (eq fver "HTTP/1.1") (equal fver "HTTP/1.1")))))
+                       (let ((ka (if (or (eq fver "HTTP/1.1") (equal fver "HTTP/1.1")) (fx= (fxand hst 128) 0)
                                    (and (fx= (fxand hst 128) 0) (not (fx= (fxand hst 256) 0))))))
                          (res/Ok (Complete (make-httprequest fmeth ftarg fver hdrs "" nil bstart ka)))))
                       (t (finish-request raw n 65536 lim1 (fxor 100 (fxshl 65536 18)) fmeth ftarg fver hdrs bstart hst cl)))))
@@ -1234,7 +1234,7 @@
 
   ;; Packed parse-hdrs-fast state for a response of status st; chk-cl enables the Content-Length body cap.
   (def- response-hdr-st ((ver str) (st i64) (chk-cl bool) (max-hdrs i64) (hdr-limit i64)) -> i64
-    (pack-hdr-st nil (eq ver "HTTP/1.0") (or (and (fx>= st 100) (fx<= st 199)) (fx= st 204))
+    (pack-hdr-st nil (or (eq ver "HTTP/1.0") (equal ver "HTTP/1.0")) (or (and (fx>= st 100) (fx<= st 199)) (fx= st 204))
                  (and chk-cl (not (no-body-status? st))) max-hdrs hdr-limit))
 
   ;; Internal response-head parser taking unpacked resource caps (zero HttpOpts alloc).
@@ -1337,9 +1337,9 @@
           (if (fx>= fnext 0)
             (let* ((lim1 (fxor 8192 (fxshl 16777216 27)))
                    (lim2 (fxor 100 (fxshl 65536 18)))
-                   (st0 (if (and (eq fver "HTTP/1.1") (fx= fst 200))
+                   (st0 (if (and (or (eq fver "HTTP/1.1") (equal fver "HTTP/1.1")) (fx= fst 200))
                           (fxor 8 (fxor (fxshl 100 12) (fxshl 65536 32)))
-                          (pack-hdr-st nil (eq fver "HTTP/1.0")
+                          (pack-hdr-st nil (or (eq fver "HTTP/1.0") (equal fver "HTTP/1.0"))
                                        (or (and (fx>= fst 100) (fx<= fst 199)) (fx= fst 204))
                                        (not (no-body-status? fst)) 100 65536))))
               (bind ((htag i64) (hdrs (list (pair str str))) (bstart i64) (hst i64) (cl i64) (herr (? str)))
@@ -1348,11 +1348,11 @@
                       (parse-hdrs-fast raw fnext lim1 st0 0 nil))
                 (cond ((fx= htag 1) (res/Ok (Incomplete 1)))
                       ((fx= htag 2) (res/Err (if (null herr) "" herr)))
-                      ((and (fx= (fxand hst 80) 64) (eq fver "HTTP/1.1") (fx= fst 200) (fx<= cl (fx- n bstart)))
+                      ((and (fx= (fxand hst 80) 64) (or (eq fver "HTTP/1.1") (equal fver "HTTP/1.1")) (fx= fst 200) (fx<= cl (fx- n bstart)))
                        (res/Ok (Complete (make-httpresponse fver 200 freason hdrs
                                                             (if (fx= cl 0) "" (sub raw bstart (fx+ bstart cl)))
                                                             nil (fx+ bstart cl) (fx= (fxand hst 128) 0)))))
-                      ((and (fx= (fxand hst 560) 560) (eq fver "HTTP/1.1")
+                      ((and (fx= (fxand hst 560) 560) (or (eq fver "HTTP/1.1") (equal fver "HTTP/1.1"))
                             (not (or (and (fx>= fst 100) (fx<= fst 199)) (fx= fst 204) (fx= fst 304))))
                        (let ((hcnt (fx- 100 (fxand (fxshr hst 12) 262143)))
                              (ka (fx= (fxand hst 128) 0)))
