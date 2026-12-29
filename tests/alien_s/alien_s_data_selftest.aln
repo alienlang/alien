@@ -54,12 +54,33 @@
 (def xa-data-s-native-forms (name target)
   (let* ((rs (xa-air-rt-w1d-routines))
          (form (xa-data-s-find-routine name rs)))
-    (if (and (equal target "x86-64") (equal name "rt_w1d_eq_bytes_raw"))
-      (list form
-            (xa-data-s-find-routine "rt_w1x_eq_bytes" rs)
-            (xa-data-s-find-routine "rt_w1x_eq_bytes_avx" rs)
-            (xa-data-s-find-routine "rt_w1x_eq_bytes_avx_val" rs))
-      (list form))))
+    (cons form
+      (cond
+        ((equal name "rt_w1d_eq_bytes_raw")
+         (append (if (equal target "x86-64") (list (xa-data-s-find-routine "rt_w1x_eq_bytes" rs)) nil)
+           (list (xa-data-s-find-routine "rt_w1x_eq_bytes_avx" rs)
+                 (xa-data-s-find-routine "rt_w1x_eq_bytes_avx_val" rs))))
+        ((and (equal target "x86-64") (equal name "rt_w1d_cmp_bytes"))
+         (list (xa-data-s-find-routine "rt_w1x_cmp_bytes_avx" rs)))
+        (t nil)))))
+
+;; Find only the named impl arm without silently falling back to another arm.
+(def xa-data-s-impl-body (arms arm)
+  (cond
+    ((null arms) nil)
+    ((eq (car (car arms)) arm) (cdr (car arms)))
+    (t (xa-data-s-impl-body (cdr arms) arm))))
+
+;; Isolate one shipped impl arm so the native backends can compare scalar lowering with the oracle.
+(def xa-data-s-only-arm (form arm)
+  (let* ((body (nth 4 (xa-air-rt-parse-routine-hdr form)))
+         (impl (car body))
+         (stmts (if (and (null (cdr body)) (pairp impl) (eq (car impl) 'impl))
+                  (xa-data-s-impl-body (cdr impl) arm)
+                  nil)))
+    (if (null stmts)
+      (error (cat "xa-data-s: missing impl arm " arm " for " (xa-air-rt-routine-name form)))
+      (append (xa-air-l-take-n form (- (len form) (len body)) nil) stmts))))
 
 ;; Map a numeric local label ID to its canonical order-of-first-appearance ID.
 (def xa-data-s-norm-lbl (id tbl next)
@@ -214,12 +235,12 @@
      (attrs noguard)
      (tailcall "rt_w1x_eq_bytes" ba la bb lb)))
 
-;; Return true if x86-64 IR instruction list `insns` contains an instruction with opcode id `op-id`.
-(def xa-data-s-x64-has-op-p (insns op-id)
+;; Return true if the instruction list contains the given x86-64 opcode ID or AArch64 opcode symbol.
+(def xa-data-s-has-op-p (insns op)
   (cond
     ((null insns) nil)
-    ((fx= (car (car insns)) op-id) t)
-    (t (xa-data-s-x64-has-op-p (cdr insns) op-id))))
+    ((eq (car (car insns)) op) t)
+    (t (xa-data-s-has-op-p (cdr insns) op))))
 
 ;; Return true if opcode id `op` requires non-baseline x86-64 CPU features (AVX/AVX2/FMA, SSSE3, SHA-NI, or POPCNT).
 (def xa-data-s-x64-nonbaseline-op-p (op)
@@ -248,25 +269,36 @@
         ((and (or (fx= op 11) (fx= op 12)) (fx= (nth 1 ins) 4)) t)
         (t (xa-data-s-x64-has-frame-op-p (cdr insns)))))))
 
-;; Verify AIR/leaf invariants and exact normalized instruction-list parity for one routine form against an oracle.
-(def xa-data-s-check-leaf-form (shipped name ref-form arity target)
-  (let* ((m (xa-air-rt-lower-mod name (list shipped) target))
-         (fn (car (xa-air-mod-funcs m)))
-         (v (xa-air-verify-mod-opts m t))
-         (hdr (xa-air-rt-parse-routine-hdr shipped))
-         (refs (xa-air-rt-raw-scan-body (nth 4 hdr) target (map) nil))
-         (got (xa-data-s-norm (xa-data-s-compile-form shipped target) target))
-         (want (xa-data-s-norm (xa-data-s-compile-form ref-form target) target)))
+;; Verify the closed module and the entry's raw ABI before comparing or executing it.
+(def xa-data-s-leaf-error (forms arity target allowed-effects)
+  (let* ((name (xa-air-rt-routine-name (car forms)))
+         (m (xa-air-rt-lower-mod name forms target))
+         (fn (xa-air-rt-find-fn (xa-air-mod-funcs m) name))
+         (v (xa-air-verify-mod-opts m t)))
     (cond
       ((null (car v)) (list 'err name target "verify-failed" (cdr v)))
       ((not (fx= (xa-list-len (xa-air-fn-params fn)) arity)) (list 'err name target "bad-arity"))
+      ((not (equal (xa-air-fn-rets fn) '("i64"))) (list 'err name target "bad-rets"))
       ((null (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard")) (list 'err name target "missing-noguard"))
-      ((not (fx= 0 (fxand (xa-air-fn-effects fn) 446))) (list 'err name target "effects-nonzero" (xa-air-fn-effects fn)))
+      ((not (fx= (fxand (xa-air-fn-effects fn) 958) allowed-effects))
+       (list 'err name target "unexpected-effects" (xa-air-fn-effects fn)))
       ((not (fx= (xa-air-fn-caps fn) 0)) (list 'err name target "caps-nonzero" (xa-air-fn-caps fn)))
       ((xa-data-s-boxed-p (xa-air-fn-valord fn) (xa-air-fn-valtbl fn)) (list 'err name target "boxed-val"))
-      ((not (null refs)) (list 'err name target "unexpected-refs" refs))
-      ((not (equal got want)) (list 'diff name target (len got) (len want) got want))
-      (t (list 'exact name target (len got))))))
+      (t nil))))
+
+;; Require an isolated scalar leaf to match its independent unchecked oracle instruction for instruction.
+(def xa-data-s-check-leaf-form (shipped name ref-form arity target)
+  (let* ((err (xa-data-s-leaf-error (list shipped) arity target 0))
+         (hdr (xa-air-rt-parse-routine-hdr shipped))
+         (refs (xa-air-rt-raw-scan-body (nth 4 hdr) target (map) nil)))
+    (cond
+      (err err)
+      (refs (list 'err name target "unexpected-refs" refs))
+      (t (let ((got (xa-data-s-norm (xa-data-s-compile-form shipped target) target))
+               (want (xa-data-s-norm (xa-data-s-compile-form ref-form target) target)))
+           (if (equal got want)
+             (list 'exact name target (len got))
+             (list 'diff name target (len got) (len want) got want)))))))
 
 ;; Verify AIR/leaf invariants and exact normalized instruction-list parity for a shipped routine against an oracle.
 (def xa-data-s-check-leaf (name ref-form arity target)
@@ -328,9 +360,9 @@
                        (xa-data-s-in-list-p "rt_has_avx2_fma" refs)
                        (xa-data-s-in-list-p "rt_w1x_eq_bytes_avx" refs)))
          (ir (car (xa-data-s-compile-forms-list (list w1x avx avxv) "x86-64")))
-         (has-sse2 (and (xa-data-s-x64-has-op-p ir (xa-op-id "movdqu-xm"))
-                        (xa-data-s-x64-has-op-p ir (xa-op-id "pcmpeqb-xx"))
-                        (xa-data-s-x64-has-op-p ir (xa-op-id "pmovmskb-rx")))))
+         (has-sse2 (and (xa-data-s-has-op-p ir (xa-op-id "movdqu-xm"))
+                        (xa-data-s-has-op-p ir (xa-op-id "pcmpeqb-xx"))
+                        (xa-data-s-has-op-p ir (xa-op-id "pmovmskb-rx")))))
     (cond
       ((null (car v)) (list 'err "rt_w1x_eq_bytes" "x86-64" "verify-failed" (cdr v)))
       ((not (fx= (xa-list-len (xa-air-fn-params fn)) 4))
@@ -368,15 +400,15 @@
     (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine name rs)))
     target (map) nil))
 
-;; Verify the wrapper routines reference their migrated typed Alien-S leaves (directly or via fast-path/full-path
-;; split wrappers) and keep sandbox fuel checks (`rt_w1d_sb_charge`) on all fuel-charged wrappers. The fast path
-;; rt_w1d_eq_bytes_val is a call-free SIMD compare on x86-64 (SSE2) and AArch64 (NEON).
+;; Verify the wrapper edges to the raw/boxed-result leaves and keep the sandbox fuel checks on the charged paths.
+;; The boxed-result equality helper uses a native long-span kernel on AArch64 and the raw leaf on portable targets.
 (def xa-data-s-check-callers ()
   (let* ((rs (xa-air-rt-w1d-routines))
          (c1 (xa-data-s-scan-refs "rt_w1d_slice_eq_range" rs "x86-64"))
          (c2 (xa-data-s-scan-refs "rt_b_slice_eq" rs "x86-64"))
          (c2-full (xa-data-s-scan-refs "rt_w1d_slice_eq_full" rs "x86-64"))
          (c2-val-a64 (xa-data-s-scan-refs "rt_w1d_eq_bytes_val" rs "aarch64"))
+         (c2-val-port (xa-data-s-scan-refs "rt_w1d_eq_bytes_val" rs "portable"))
          (c3 (xa-data-s-scan-refs "rt_str_range_eq" rs "x86-64"))
          (c4-x64 (xa-data-s-scan-refs "rt_b_string_eq_at" rs "x86-64"))
          (c4-a64 (xa-data-s-scan-refs "rt_b_string_eq_at" rs "aarch64"))
@@ -388,32 +420,100 @@
       (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c1) t)
       (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c2)
            (xa-data-s-in-list-p "rt_w1d_slice_eq_full" c2)
-           (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c2-full)
+           (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c2-full)
            (xa-data-s-in-list-p "rt_w1d_sb_charge" c2-full)
-           (null c2-val-a64) t)
-      (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c3)
+           (equal c2-val-a64 '("rt_w1x_eq_bytes_avx_val"))
+           (equal c2-val-port '("rt_w1d_eq_bytes_raw")) t)
+      (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c3)
            (xa-data-s-in-list-p "rt_w1d_sb_charge" c3) t)
-      (and (xa-data-s-in-list-p "rt_w1d_string_eq_at_full" c4-x64)
+      (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c4-x64)
+           (xa-data-s-in-list-p "rt_w1d_string_eq_at_full" c4-x64)
            (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c4-a64)
            (xa-data-s-in-list-p "rt_w1d_string_eq_at_full" c4-a64)
-           (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c4-full)
+           (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c4-full)
            (xa-data-s-in-list-p "rt_w1d_sb_charge" c4-full) t)
       (and (xa-data-s-in-list-p "rt_w1d_find_byte_words" c5)
            (xa-data-s-in-list-p "rt_w1d_u8_vec_find_full" c5)
            (xa-data-s-in-list-p "rt_w1d_find_byte_raw" c5-full)
            (xa-data-s-in-list-p "rt_w1d_sb_charge" c5-full) t)
-      (and (xa-data-s-in-list-p "rt_w1d_cmp_bytes" c6) t))))
+      (and (xa-data-s-in-list-p "rt_w1d_cmp_bytes" c6)
+           (xa-data-s-in-list-p "rt_w1d_sb_charge" c6) t))))
 
-;; Run normalized x86-64/AArch64 parity (all bounds checks elided), x86-64 SSE2 leaf checks, and caller-wiring checks.
+;; Find an emitted direct tail branch to the expected callee, not a call followed by a return.
+(def xa-data-s-tail-branch-p (insns op callee)
+  (cond
+    ((null insns) nil)
+    ((equal (car insns) (list op callee)) t)
+    (t (xa-data-s-tail-branch-p (cdr insns) op callee))))
+
+;; An unresolved raw-pointer tailcall must remain a P1 error even in a privileged runtime module.
+(def xa-data-s-cmp-open-p1-p (form)
+  (let* ((m (xa-air-rt-lower-mod "rt_w1d_cmp_bytes" (list form) "x86-64"))
+         (v (xa-air-verify-mod-opts m t)))
+    (and (null (car v))
+         (>= (string-find (str (cdr v)) "Rule P1 violation" 0) 0)
+         (>= (string-find (str (cdr v)) "passed to safepointing tailcall" 0) 0))))
+
+;; Keep the AArch64 -Os scalar oracle and separately verify the shipped native equality tailcall.
+(def xa-data-s-check-eq-bytes-a64 ()
+  (let* ((name "rt_w1d_eq_bytes_raw")
+         (target "aarch64")
+         (callee "rt_w1x_eq_bytes_avx")
+         (forms (xa-data-s-native-forms name target))
+         (form (car forms))
+         (size (xa-data-s-check-leaf-form (xa-data-s-only-arm form 'aarch64-os)
+                 name (xa-data-s-ref-eq-bytes-raw) 4 target))
+         ;; The equality adapter makes a non-tail call (bit 32), but no real trap (bit 512).
+         (err (xa-data-s-leaf-error forms 4 target 32))
+         (refs (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr form)) target (map) nil)))
+    (cond
+      ((not (eq (car size) 'exact)) size)
+      (err err)
+      ((not (equal refs (list callee))) (list 'err name target "unexpected-refs" refs))
+      (t (let ((ir (car (xa-data-s-compile-forms-list forms target))))
+           (if (xa-data-s-tail-branch-p ir 'b callee)
+             (list 'exact name target (nth 3 size) (len ir))
+             (list 'err name target "missing-tail-branch" callee)))))))
+
+;; Keep exact scalar bounds-elision parity, and verify the actual SIMD path as a closed native module.
+(def xa-data-s-check-cmp-bytes (target)
+  (let* ((name "rt_w1d_cmp_bytes")
+         (avx "rt_w1x_cmp_bytes_avx")
+         (x64 (equal target "x86-64"))
+         (forms (xa-data-s-native-forms name target))
+         (form (car forms))
+         (port (xa-data-s-check-leaf-form (xa-data-s-only-arm form 'portable)
+                 name (xa-data-s-ref-cmp-bytes) 4 target))
+         ;; The AVX2 kernel's vzeroupper propagates the sync bit (128) to its caller.
+         (err (xa-data-s-leaf-error forms 4 target (if x64 128 0)))
+         (refs (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr form)) target (map) nil)))
+    (cond
+      ((not (eq (car port) 'exact)) port)
+      (err err)
+      ((not (if x64
+               (and (fx= (len refs) 2) (xa-data-s-in-list-p avx refs) (xa-data-s-in-list-p "rt_has_avx2_fma" refs))
+               (null refs)))
+       (list 'err name target "unexpected-refs" refs))
+      ((and x64 (not (xa-data-s-cmp-open-p1-p form))) (list 'err name target "missing-open-tailcall-p1-error"))
+      (t (let ((ir (car (xa-data-s-compile-forms-list forms target))))
+           (if (if x64
+                 (and (xa-data-s-tail-branch-p ir 7 avx)
+                      (xa-data-s-has-op-p ir (xa-op-id "pcmpeqb-xx"))
+                      (not (xa-data-s-x64-has-nonbaseline-p ir)))
+                 (xa-data-s-has-op-p ir 'v-cmeq))
+             (list 'exact name target (nth 3 port) (len ir))
+             (list 'err name target "missing-or-invalid-simd-path")))))))
+
+;; Run scalar bounds-elision parity, native leaf and dispatch checks, and caller-wiring checks.
 (def xa-data-s-check-parity ()
   (list
     (xa-data-s-check-eq-bytes-x64)
     (xa-data-s-check-w1x-eq-bytes)
-    (xa-data-s-check-leaf "rt_w1d_eq_bytes_raw" (xa-data-s-ref-eq-bytes-raw) 4 "aarch64")
+    (xa-data-s-check-eq-bytes-a64)
     (xa-data-s-check-leaf "rt_w1d_find_byte_raw" (xa-data-s-ref-find-byte-raw) 4 "x86-64")
     (xa-data-s-check-leaf "rt_w1d_find_byte_raw" (xa-data-s-ref-find-byte-raw) 4 "aarch64")
-    (xa-data-s-check-leaf "rt_w1d_cmp_bytes" (xa-data-s-ref-cmp-bytes) 4 "x86-64")
-    (xa-data-s-check-leaf "rt_w1d_cmp_bytes" (xa-data-s-ref-cmp-bytes) 4 "aarch64")
+    (xa-data-s-check-cmp-bytes "x86-64")
+    (xa-data-s-check-cmp-bytes "aarch64")
     (xa-data-s-check-callers)))
 
 ;; Compile a single runtime routine from `full-mod` (using `full-mod`'s effect summaries) and return its IR list.
@@ -451,15 +551,20 @@
          (labels (xa-air-rt-full-fn-lbl-map)))
     (xa-data-s-probe-one fm labels name target)))
 
-;; Static byte-buffer fixtures (`buf_a`, `buf_b`, `buf_c`) and scratch thread context for native ELF tests.
+;; Bare ELF tests use baseline CPU paths; the hosted differential suite covers live hardware dispatch.
+(def xa-data-s-elf-state ()
+  '((50) (0 "rt_has_avx2_fma") (49 8)
+    (50) (0 "rt_has_avx512vl_dq") (49 8)
+    (50) (0 "rt_val_t") (49 8)
+    (50) (0 "test_tc") (49 512)))
+
+;; Static byte-buffer fixtures (`buf_a`, `buf_b`, `buf_c`) and scratch state for native ELF tests.
 (def xa-data-s-elf-data ()
-  (list
+  (append (list
     (list 0 "buf_a") (list 48 (bytes-concat (list (bytes-byte 1) (bytes-byte 127) (bytes-byte 128) (bytes-byte 255))))
     (list 0 "buf_b") (list 48 (bytes-concat (list (bytes-byte 1) (bytes-byte 127) (bytes-byte 128) (bytes-byte 255))))
-    (list 0 "buf_c") (list 48 (bytes-concat (list (bytes-byte 1) (bytes-byte 127) (bytes-byte 128) (bytes-byte 127))))
-    (list 50) (list 0 "rt_has_avx2_fma") (list 49 8)
-    (list 50) (list 0 "rt_val_t") (list 49 8)
-    (list 50) (list 0 "test_tc") (list 49 512)))
+    (list 0 "buf_c") (list 48 (bytes-concat (list (bytes-byte 1) (bytes-byte 127) (bytes-byte 128) (bytes-byte 127)))))
+    (xa-data-s-elf-state)))
 
 ;; Emit a standalone x86-64 or AArch64 ELF invoking `rt_w1d_eq_bytes_raw`, comparing all 64 bits against `want` (exit 0 on match).
 (def xa-data-s-emit-eq-native (target la bname lb want out) !fs-rw
@@ -538,13 +643,14 @@
   (if (fx>= i n) (reverse acc)
     (xa-data-s-seq-bytes (fx+ i 1) n (cons (fxand (fx+ (fx* i 13) 7) 255) acc))))
 
-;; 24-byte fixtures for 8-byte word paths (`buf_la`/`buf_lb` equal; `buf_lc` differs at 13, `buf_ld` at 23, `buf_le` at 0,
-;; `buf_lf` at 3, `buf_lg` at 5 and 6) plus 40-byte fixtures (`buf_xa`/`buf_xb` equal, `buf_xc` differs at 16, `buf_xd` at 39).
+;; 24-byte fixtures for word paths and 40-byte fixtures with differences across SIMD lanes.
+;; The 129-byte pair first differs at byte 128, after the AArch64 equality dispatch threshold.
 (def xa-data-s-long-data ()
   (let* ((la '(1 127 128 255 0 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 200 201 202 203))
          (lg (xa-data-s-set-nth (xa-data-s-set-nth la 5 1 0 nil) 6 255 0 nil))
-         (xa (xa-data-s-seq-bytes 0 40 nil)))
-    (list
+         (xa (xa-data-s-seq-bytes 0 40 nil))
+         (ya (xa-data-s-seq-bytes 0 129 nil)))
+    (append (list
       (list 0 "buf_la") (list 48 (xa-data-s-bytes la nil))
       (list 0 "buf_lb") (list 48 (xa-data-s-bytes la nil))
       (list 0 "buf_lc") (list 48 (xa-data-s-bytes (xa-data-s-set-nth la 13 250 0 nil) nil))
@@ -556,9 +662,9 @@
       (list 0 "buf_xb") (list 48 (xa-data-s-bytes xa nil))
       (list 0 "buf_xc") (list 48 (xa-data-s-bytes (xa-data-s-set-nth xa 16 214 0 nil) nil))
       (list 0 "buf_xd") (list 48 (xa-data-s-bytes (xa-data-s-set-nth xa 39 99 0 nil) nil))
-      (list 50) (list 0 "rt_has_avx2_fma") (list 49 8)
-      (list 50) (list 0 "rt_val_t") (list 49 8)
-      (list 50) (list 0 "test_tc") (list 49 512))))
+      (list 0 "buf_ya") (list 48 (xa-data-s-bytes ya nil))
+      (list 0 "buf_yb") (list 48 (xa-data-s-bytes (xa-data-s-set-nth ya 128 8 0 nil) nil)))
+      (xa-data-s-elf-state))))
 
 ;; x86-64 argument setup for one leaf argument: an integer, or (buffer-label byte-offset) as an address.
 (def xa-data-s-x64-arg (reg a acc)
@@ -575,7 +681,7 @@
     (xa-append-fast (xa-be-a64-emit-imm64-onto reg a nil) acc)))
 
 ;; Emit a standalone ELF calling the 4-argument data leaf `name` (args: integers or (label offset) addresses
-;; into the 24/40-byte fixtures) and comparing all 64 result bits with want (exit 0 on match, 1 on mismatch).
+;; into the byte fixtures) and comparing all 64 result bits with want (exit 0 on match, 1 on mismatch).
 (def xa-data-s-emit-call4-native (target name a0 a1 a2 a3 want out) !fs-rw
   (let* ((ir (xa-data-s-compile-forms (xa-data-s-native-forms name target) target))
          (data (xa-data-s-long-data))
