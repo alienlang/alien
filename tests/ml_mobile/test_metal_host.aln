@@ -378,7 +378,7 @@
       (progn (print "[PASS] metal host constants: all 22 C-header constants, MSL XXH64 and compile tag match rt_metal_host_abi.aln") 0)
       (progn (print-err "[FAIL] metal host constants: header/Alien constant drift detected") 1))))
 
-;; Run Valgrind Memcheck on the unified pure-Alien rt_metal_host binary (all 12 suites incl. white-box).
+;; Run Valgrind Memcheck on the unified pure-Alien rt_metal_host binary (all suites incl. white-box).
 (def- run-valgrind-check ((dir str) (rt-obj str) (pq str) (pf16 str) (pf32 str) (pvad str)) -> i64 (!io !fs-ro !exec)
   (let* ((is-mac (equal (car (tc/host-os-arch)) "Darwin"))
          (vg (sh/which "valgrind"))
@@ -393,7 +393,7 @@
               (ra (sh/exec-cmd (append vargs (list bin-al pq pf16 pf32 pvad)) "")))
          (if (and (fx= (at ra 0) 0) (s/contains (at ra 1) "[PASS]") (not (s/contains (at ra 1) "[FAIL]")))
            (progn
-             (print (cat "[PASS] metal host valgrind: rt_metal_host (all 12 suites incl. white-box & "
+             (print (cat "[PASS] metal host valgrind: rt_metal_host (all suites incl. white-box & "
                          "leaf boundaries) passed Memcheck (0 errors, 0 bytes leaked)"))
              0)
            (progn (print-err (cat "[FAIL] metal host valgrind: " (at ra 2))) 1)))))))
@@ -563,7 +563,7 @@
       (progn (print (s/trim (at r 1))) 0)
       (progn (print-err (cat "[FAIL] metal calls (exit " (str (at r 0)) "): " (at r 1) (at r 2))) 1))))
 
-;; Compile and run unified rt_metal_host (all 12 suites incl. white-box & Wave E3 Apple leaves) with one compiler,
+;; Compile and run unified rt_metal_host (all suites incl. white-box & Wave E3 Apple leaves) with one compiler,
 ;; then, when mutants is set, kill the C caller mutants with the same objects.
 (def- build-and-run ((cc str) (label str) (opt str) (extra (list str)) (dir str) (tag str)
                      (rt-obj str) (shared-dir str) (pq str) (pf16 str) (pf32 str) (pvad str) (mutants bool))
