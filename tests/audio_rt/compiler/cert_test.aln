@@ -2,7 +2,10 @@
 ;;; helper proof rules and the per-kernel section generator.
 ;;; Implementation lives by topic under tests/audio_rt/cert_test_mods/; this file keeps the original entry point.
 
+(import audio_rt.cert :as cert)
 (import audio_rt_test_helpers :only (first-fail))
+(import compiler.check_helpers :only (bool-cases))
+(import cert_test_mods.cert_fixtures :only (clean-model inside rejects-inside violations-n))
 (import cert_test_mods.cert_source :only (t-axioms t-names t-render t-violations))
 (import cert_test_mods.cert_spec :only (t-char-literals t-linear-code-scan t-paths t-spec t-spec-bindings t-utf8-bytes))
 (import cert_test_mods.cert_emit :only (t-emit t-emit-control t-emit-invalid t-helpers))

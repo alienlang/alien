@@ -22,12 +22,19 @@
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 ;;; Topic modules live in tests/audio_rt/regpool_test_mods/; this driver keeps the original main and group order.
 
+(import audio_rt.ir :as ir)
+(import audio_rt.regalloc_common :as rc)
+(import audio_rt.x64_regalloc :as x64)
 (import audio_rt_test_helpers :only (first-fail))
+(import compiler.check_helpers :only (bool-cases))
 (import regpool_test_mods.regpool_bits :only (t-bits))
 (import regpool_test_mods.regpool_histories :only (a64-histories x64-histories t-new))
-(import regpool_test_mods.regpool_last_use :only (t-helpers t-last-use))
+(import regpool_test_mods.regpool_last_use :only (t-helpers t-last-use dcl cnd))
 (import regpool_test_mods.regpool_peaks :only (t-top-k t-counters))
 (import regpool_test_mods.regpool_branches :only (t-a64-pool-branches t-x64-pool-branches t-pool-windows))
+
+;; A statement that uses the f32x4 constant with bits u once.
+(def- splat ((u i64)) -> ir/Stmt (ir/SLet "v" (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XF32 u))))
 
 ;; Group 12 (R18-166): boolean-map set algebra for BlockInfo free vars.
 (def- t-r166-maps () -> bool

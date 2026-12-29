@@ -164,12 +164,13 @@
       modes))
     (progn (print "[SKIP] CLAP MinGW symbol audit: x86_64-w64-mingw32-nm not found") t)))
 
-;; MinGW links the same policy and dependencies in both modes. The flag selects how the shared gate builds.
+;; MinGW links the policy in both modes, and the flag selects how the shared gate builds. By default
+;; adsp_gate.c defines in C the six functions that the core leaf exports, so only the COFF build links
+;; that object.
 (def- check-windows ((root str) (dir str) (adapter str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (if-some (cc (find-tool "x86_64-w64-mingw32-gcc"))
     (let* ((out (sh/path-join dir "win64"))
            (modes (list "default" "coff"))
-           (names (map-l (lambda ((row (vec str))) -> str (cat (at row 1) ".o")) (leaf-sources)))
            (policy (sh/path-join out "adsp_clap_adapter_s.o"))
            (jobs (cons (policy-job root "x86-64-windows" (adapter-source root) policy
                          (sh/path-join out "adsp_clap_adapter_s.h"))
@@ -180,7 +181,8 @@
             (c-cmd cc (append (list "-O2" "-I" out)
               (if (equal mode "coff") (list "-DADSP_USE_WIN64_COFF_OBJ") nil)
               (list adapter (sh/path-join root "ext/audio_rt/native/adsp_gate.c") policy)
-              (in-dir out names)
+              (in-dir out (append (if (equal mode "coff") (list "adsp_native_core_leaf_s.o") nil)
+                                  (list "adsp_native_leaf_s.o" "adsp_plugin_leaf_s.o" "adsp_clap_leaf_s.o")))
               (list "-shared" "-Wl,--no-undefined" "-o" (sh/path-join out (cat mode ".dll")))))))
           modes))
         (windows-symbols-ok out modes)
