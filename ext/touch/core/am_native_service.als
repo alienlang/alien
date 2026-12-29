@@ -5,11 +5,6 @@
 (def- nsv-at ((s (slice u8)) (i i64)) -> i64
   (return (at s i)))
 
-;; Write the low byte of b to out at index n and return the advanced length.
-(def- nsv-put ((out (slice u8 mut)) (n i64) (b i64)) -> i64
-  (put! out n (bit-and b 255))
-  (return (+ n 1)))
-
 ;; Parse k hex digits starting at p without looking past s, or return -1.
 (def- nsv-hexn ((s (slice u8)) (p i64) (k i64)) -> i64
   (if (or (< p 0) (> p (- (len s) k))) (return -1))
@@ -17,10 +12,11 @@
     (while (< p end)
       (let* ((c i64 (at s p))
              (d i64 (- c 48))
-             (q i64 (- (bit-or c 32) 97))
-             (h i64 (cond ((u<= d 9) d) ((u<= q 5) (+ q 10)) (t -1))))
-        (if (< h 0) (return -1))
-        (set! v (bit-or (shl v 4) h)))
+             (q i64 (- (bit-or c 32) 97)))
+        (cond
+          ((u<= d 9) (set! v (bit-or (shl v 4) d)))
+          ((u<= q 5) (set! v (bit-or (shl v 4) (+ q 10))))
+          (t (return -1))))
       (set! p (+ p 1)))
     (return v)))
 
@@ -65,14 +61,10 @@
           (progn
             (if (< (call-leaf nsv-hexn s (+ i 1) 2) 0) (return 0))
             (set! i (+ i 2)))
-          (let ((d i64 (- c 33)))
-            (if (=
-                  (cond
-                    ((u<= d 62) (bit-and (shr 0x43ffffffd7ffffed d) 1))
-                    ((or (u<= (- c 97) 25) (= c 126)) 1)
-                    (t 0))
-                  0)
-              (return 0)))))
+          (if (not (or (u<= (- c 97) 25) (= c 126)))
+            (let ((d i64 (- c 33)))
+              (if (or (u> d 62) (= (bit-and (shr 0x43ffffffd7ffffed d) 1) 0))
+                (return 0))))))
       (set! i (+ i 1)))
     (return 1)))
 
@@ -141,10 +133,15 @@
                  (set! more (cond ((< c 128) 0) ((< c 2048) 1) ((< c 65536) 2) (t 3))))
                 ((= (if (or (= c 34) (= c 92) (= c 47)) 1 0) 0) (return (values -1 0)))))))
         (if (>= more (- (len out) n)) (return (values -1 0)))
-        (set! n (call-leaf nsv-put out n (if (= more 0) c (bit-or (sar -128 more) (shr c (* more 6))))))
-        (while (> more 0)
-          (set! more (- more 1))
-          (set! n (call-leaf nsv-put out n (bit-or 128 (bit-and (shr c (* more 6)) 63)))))))
+        (if (= more 0)
+          (put! out n (bit-and c 255))
+          (progn
+            (put! out n (bit-and (bit-or (sar -128 more) (shr c (* more 6))) 255))
+            (while (> more 0)
+              (set! more (- more 1))
+              (set! n (+ n 1))
+              (put! out n (bit-and (bit-or 128 (bit-and (shr c (* more 6)) 63)) 255)))))
+        (set! n (+ n 1))))
     (return (values -1 0))))
 
 ;; Publish the two scalar cursor words on success only. An empty output may be NULL.
@@ -181,17 +178,15 @@
   (ptr-put-i64! result 3 0)
   (let* ((idn i64 (len id))
          (svc i64 (cond ((= idn 12) 1) ((= idn 16) 2) ((= idn 15) 3) (t 0))))
+    (if (or (= svc 0) (= (call-leaf nsv-eq id idn (- (shl svc 4) 8) idn) 0)) (return -26))
     (let-mv ((i0 i64) (open i64)) (call-leaf nsv-punct s 0)
-      (if (or (= svc 0) (!= open 123)
-              (= (call-leaf nsv-eq id idn (- (shl svc 4) 8) idn) 0))
-        (return -26))
+      (if (!= open 123) (return -26))
       (slice-sub key scratch 0 32)
-      (let ((i i64 i0))
+      (let ((i i64 i0) (seen i64 0))
         (while (< i (len s))
           (let-mv ((next i64) (klen i64)) (call-leaf nsv-string s i key)
             (let-mv ((vi i64) (colon i64)) (call-leaf nsv-punct s next)
-              (let ((slot i64 (- 5 klen))
-                    (seen i64 (ptr-load-i64 result 3)))
+              (let ((slot i64 (- 5 klen)))
                 (if (or (!= colon 58) (u> slot 2) (not (or (= svc 1) (= (+ slot 1) svc)))
                         (!= (bit-and seen (shl 1 slot)) 0)
                         (= (call-leaf nsv-eq key klen (+ 55 (* slot 5)) klen) 0))
@@ -208,14 +203,15 @@
                      (let-mv ((nx i64) (n i64)) (call-leaf nsv-dec s vi url 2048)
                        (set! i nx) (set! vlen n))))
                   (if (< i 0) (return -26))
-                  (ptr-put-i64! result (bit-and slot 3) vlen)
+                  (ptr-put-i64! result slot vlen)
                   (if (and (= svc 2) (= vlen 0)) (return -26))
                   (if (= slot 2)
                     (progn
                       (if (or (< vlen 0) (> vlen (len url))) (return -26))
                       (slice-sub u url 0 vlen)
                       (if (= (call-leaf am_https_url_valid u) 0) (return -26))))
-                  (ptr-put-i64! result 3 (bit-or seen (shl 1 slot)))))))
+                  (set! seen (bit-or seen (shl 1 slot)))
+                  (ptr-put-i64! result 3 seen)))))
           (let-mv ((after i64) (sep i64)) (call-leaf nsv-punct s i)
             (set! i after)
             (if (= sep 125)
