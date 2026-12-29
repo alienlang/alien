@@ -20,6 +20,34 @@
   (restarts u64) (min_callback_frames u32) (max_callback_frames u32))
 (struct-layout ProducerGate (word u32))
 
+;; Reset all telemetry words, with UINT32_MAX as the unobserved minimum. Null is a no-op.
+(def adsp_shim_stats_init ((st (ptr u32 mut))) -> void
+  (attrs (visibility default))
+  (if (ptr-null? st) (return))
+  (let ((i i64 0))
+    (while (< i (shr (sizeof ShimStats) 2))
+      (ptr-put-u32! st i 0)
+      (set! i (+ i 1))))
+  (ptr-put-u32! st (shr (offsetof ShimStats min_callback_frames) 2) 4294967295))
+
+;; Initialize the producer word relaxed while the control thread still owns it exclusively.
+(def adsp_producer_gate_init ((pg (ptr u32 mut))) -> void
+  (attrs (visibility default))
+  (if (ptr-null? pg) (return))
+  (atomic-store-u32! pg 0 0 :relaxed))
+
+;; Release producer writes before clearing ACTIVE, preserving PAUSE_REQ and unrelated bits.
+(def adsp_producer_leave ((pg (ptr u32 mut))) -> void
+  (attrs (visibility default))
+  (if (ptr-null? pg) (return))
+  (atomic-fetch-and-u32! pg 0 -2 :release))
+
+;; Publish completed setup before clearing PAUSE_REQ, preserving ACTIVE and unrelated bits.
+(def adsp_producer_resume ((pg (ptr u32 mut))) -> void
+  (attrs (visibility default))
+  (if (ptr-null? pg) (return))
+  (atomic-fetch-and-u32! pg 0 -3 :release))
+
 ;; The vtable takes up the first 18 pointer words of each slot.
 (struct-layout KernelVtable
   (abi_version u64) (layout_hash u64) (slab_bytes u64) (slab_align u64) (max_frames u64)
@@ -68,33 +96,28 @@
   (if (<= b 0) (return 0))
   (return (+ (* (udiv a b) 1000000000) (udiv (* (urem a b) 1000000000) b))))
 
-;; Fold one callback frame count into the relaxed min and max extremes of the shim
-;; stats (96 B). Each compare-and-swap loop retries from the word it actually observed, so
-;; concurrent callbacks can't lose a new extreme, and relaxed order is enough because the
-;; counters publish no other data.
-(def adsp_s_core_stats_record ((st (slice u8 mut)) (frames i64)) -> i64
-  (if (or (slice-null? st) (< (len st) (sizeof ShimStats))) (return 0))
-  (let* ((fr i64 (bit-and frames 4294967295)) (cur i64 (atomic-load-u32 st (offsetof ShimStats min_callback_frames) :relaxed)))
-    (while (< fr cur)
-      (let ((prev i64 (atomic-cas-u32! st (offsetof ShimStats min_callback_frames) cur fr :relaxed)))
+;; Record both extrema with relaxed CAS, retrying from the value the CAS observed.
+(def adsp_shim_stats_record_frames ((st (ptr u32 mut)) (frames u32)) -> void
+  (attrs (visibility default))
+  (if (ptr-null? st) (return))
+  (let ((cur i64 (atomic-load-u32 st (shr (offsetof ShimStats min_callback_frames) 2) :relaxed)))
+    (while (< frames cur)
+      (let ((prev i64 (atomic-cas-u32! st (shr (offsetof ShimStats min_callback_frames) 2) cur frames :relaxed)))
         (if (= prev cur) (break))
         (set! cur prev)))
-    (set! cur (atomic-load-u32 st (offsetof ShimStats max_callback_frames) :relaxed))
-    (while (> fr cur)
-      (let ((prev i64 (atomic-cas-u32! st (offsetof ShimStats max_callback_frames) cur fr :relaxed)))
+    (set! cur (atomic-load-u32 st (shr (offsetof ShimStats max_callback_frames) 2) :relaxed))
+    (while (> frames cur)
+      (let ((prev i64 (atomic-cas-u32! st (shr (offsetof ShimStats max_callback_frames) 2) cur frames :relaxed)))
         (if (= prev cur) (break))
-        (set! cur prev)))
-    (return 0)))
+        (set! cur prev)))))
 
-;; Admit the single event producer unless a pause is requested or a producer is already
-;; inside. The successful compare-and-swap acquires, which is what orders the producer's
-;; ring writes after the control thread's resume; a failed attempt retries from the word
-;; it observed, and unrelated bits in the word survive either way.
-(def adsp_s_core_producer_try_enter ((pg (slice u8 mut))) -> i64
-  (if (or (slice-null? pg) (< (len pg) (sizeof ProducerGate))) (return 0))
-  (let ((cur i64 (atomic-load-u32 pg (offsetof ProducerGate word) :relaxed)))
+;; Acquire admission unless paused or active, preserving unrelated bits.
+(def adsp_producer_try_enter ((pg (ptr u32 mut))) -> i32
+  (attrs (visibility default))
+  (if (ptr-null? pg) (return 0))
+  (let ((cur i64 (atomic-load-u32 pg 0 :relaxed)))
     (while (= (bit-and cur 3) 0)
-      (let ((prev i64 (atomic-cas-u32! pg (offsetof ProducerGate word) cur (bit-or cur 1) :acquire)))
+      (let ((prev i64 (atomic-cas-u32! pg 0 cur (bit-or cur 1) :acquire)))
         (if (= prev cur) (return 1))
         (set! cur prev)))
     (return 0)))
@@ -352,12 +375,6 @@
 ;; Publish only after C has copied or discarded both spans.
 (def adsp_s_core_fifo_commit ((owner (ptr u32 mut)) (next u32)) -> void
   (atomic-store-u32! owner 0 next :release))
-
-;; Initialize, leave or resume a producer without changing unrelated handshake bits.
-(def adsp_s_core_producer_update ((pg (slice u8 mut)) (op u32)) -> void
-  (if (or (slice-null? pg) (< (len pg) (sizeof ProducerGate))) (return))
-  (if (= op 0) (atomic-store-u32! pg (offsetof ProducerGate word) 0 :relaxed)
-      (atomic-fetch-and-u32! pg (offsetof ProducerGate word) (if (= op 1) -2 -3) :release)))
 
 ;; Set the close/pause request once, then acquire-poll the active bit on later steps.
 (def adsp_s_core_wait_step ((word (ptr u32 mut)) (set_bit u32) (wait_bit u32) (first u32)) -> i32

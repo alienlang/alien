@@ -1,0 +1,253 @@
+;;; Public gate ABI, symbol visibility, memory orders and direct-call faults for native_core_leaf_s_test.
+
+(module native.gate.native_core_leaf_s_gate
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import bridges.leaf_suite_helpers :only (all-p map-l plant! need!))
+  (import native.native_core_leaf_s_host :only (ok compile-leaf compile-driver run-driver))
+  (import native.native_core_leaf_s_driver_state :only (driver-common))
+  (import native.gate.native_core_leaf_s_fallback :only (check-fallback))
+  (import native.gate.native_core_leaf_s_contention :only (check-contention check-atomic-retries))
+  (export public-syms check-gate)
+
+  ;; Exactly these public C APIs belong to the core object, even when compiled with --hidden.
+  (def public-syms () -> (list str)
+    (list "adsp_producer_gate_init" "adsp_producer_leave" "adsp_producer_resume" "adsp_producer_try_enter"
+          "adsp_shim_stats_init" "adsp_shim_stats_record_frames"))
+
+  ;; Direct C ABI calls cover nulls, all gate bits, poisoned padding and unsigned frame extremes.
+  (def- driver () -> (list any)
+    (append (list (nth 0 (driver-common)) (nth 1 (driver-common)) (nth 6 (driver-common)))
+      '((extern-c init-stats "adsp_shim_stats_init" ((st c-ptr)) -> void)
+        (extern-c record-frames "adsp_shim_stats_record_frames" ((st c-ptr) (frames u32)) -> void)
+        (extern-c init-producer "adsp_producer_gate_init" ((pg c-ptr)) -> void)
+        (extern-c enter-producer "adsp_producer_try_enter" ((pg c-ptr)) -> i32)
+        (extern-c leave-producer "adsp_producer_leave" ((pg c-ptr)) -> void)
+        (extern-c resume-producer "adsp_producer_resume" ((pg c-ptr)) -> void)
+
+        ;; Each frame record is checked before later values can mask an incorrect update.
+        (def- frame-cases ((st int) (xs (list i64)) (mn i64) (mx i64)) -> i64 !ffi
+          (if (null xs) 0
+            (let* ((fr (car xs)) (lo (if (< fr mn) fr mn)) (hi (if (> fr mx) fr mx)))
+              (record-frames st fr)
+              (check (and (= (ffi-read-u32 st 88) lo) (= (ffi-read-u32 st 92) hi)) "public stats extrema" fr)
+              (frame-cases st (cdr xs) lo hi))))
+
+        ;; Guard words enclose both public records, including the initialized stats' last word.
+        (def main () -> i64 (!ffi !io)
+          (let* ((base (ffi-alloc-buf 128)) (st (+ base 8)) (pg (+ base 112)))
+            (init-stats 0) (record-frames 0 4294967295) (init-producer 0) (leave-producer 0) (resume-producer 0)
+            (check (= (enter-producer 0) 0) "public null producer" 0)
+            (ffi-memset base 165 128)
+            (init-stats st)
+            (dotimes (i 11) (check (= (ffi-read-u64 st (* i 8)) 0) "public stats init" i))
+            (check (and (= (ffi-read-u32 st 88) 4294967295) (= (ffi-read-u32 st 92) 0)) "public stats sentinel" 0)
+            (frame-cases st (list 480 960 1 2147483648 4294967295 0) 4294967295 0)
+            (dotimes (i 11) (check (= (ffi-read-u64 st (* i 8)) 0) "public stats counters" i))
+            (dotimes (i 512)
+              (let* ((word (+ (* (mod i 64) 67108864) (mod i 8))) (admit (if (= (fxand word 3) 0) 1 0)))
+                (ffi-write-i32 pg 0 word)
+                (check (= (enter-producer pg) admit) "public producer admission" i)
+                (check (= (ffi-read-u32 pg 0) (fxor word admit)) "public producer entered word" i)
+                (ffi-write-i32 pg 0 word) (leave-producer pg)
+                (check (= (ffi-read-u32 pg 0) (fxand word 4294967294)) "public producer leave" i)
+                (ffi-write-i32 pg 0 word) (resume-producer pg)
+                (check (= (ffi-read-u32 pg 0) (fxand word 4294967293)) "public producer resume" i)))
+            (init-producer pg)
+            (check (= (ffi-read-u32 pg 0) 0) "public producer init" 0)
+            (check (and (= (ffi-read-u64 base 0) 11936128518282651045)
+                        (= (ffi-read-u64 base 104) 11936128518282651045)
+                        (= (ffi-read-u32 base 116) 2779096485)
+                        (= (ffi-read-u64 base 120) 11936128518282651045)) "public record guards" 0)
+            (ffi-free-buf base 128) (print "native core parity ok") 0)))))
+
+  ;; Sorted defined global names of one ELF visibility; undefined and local rows don't count.
+  (def- vis-syms ((readelf str) (obj str) (vis str)) -> (list str) !exec
+    (s/split-ws (at (sh/exec-cmd
+      (list "sh" "-c" "\"$1\" -sW \"$2\" | awk -v v=\"$3\" '($5==\"GLOBAL\"||$5==\"WEAK\") && $6==v && $7!=\"UND\" {print $8}' | LC_ALL=C sort -u"
+            "_" readelf obj vis) "") 1)))
+
+  ;; Every default symbol is a public gate API; hidden names must be precisely the legacy core ABI.
+  (def- visibility-ok ((readelf str) (obj str)) -> bool !exec
+    (and (equal (vis-syms readelf obj "DEFAULT") (public-syms))
+         (equal (vis-syms readelf obj "HIDDEN")
+           (list "adsp_s_core_fifo_avail" "adsp_s_core_fifo_clear" "adsp_s_core_fifo_commit" "adsp_s_core_fifo_plan"
+                 "adsp_s_core_monotonic_ns" "adsp_s_core_swap_abort"
+                 "adsp_s_core_swap_blend" "adsp_s_core_swap_proc_begin" "adsp_s_core_swap_push_fanout"
+                 "adsp_s_core_swap_slot_begin" "adsp_s_core_swap_u32_move" "adsp_s_core_wait_step"))
+         (null (vis-syms readelf obj "PROTECTED"))))
+
+  ;; The producer acquire/release instructions and relaxed telemetry CAS in AArch64 address order.
+  (def- order-rows ((dump str) (obj str)) -> str !exec
+    (let ((r (sh/exec-cmd
+      (list "sh" "-c" "\"$1\" -d --no-show-raw-insn \"$2\" | awk '/^[0-9a-f]+ </{f=$2; sub(/^</,\"\",f); sub(/>:$/,\"\",f)} (f ~ /^adsp_producer_/||f==\"adsp_shim_stats_record_frames\") && ($2==\"ldxr\"||$2==\"ldaxr\"||$2==\"stxr\"||$2==\"stlxr\"||$2==\"ldar\"||$2==\"stlr\"||$2==\"dmb\"){o[f]=o[f] \" \" $2} END{for(k in o) print k o[k]}' | LC_ALL=C sort"
+            "_" dump obj) "")))
+      (need! (fx= (at r 0) 0) "gate disassembly command failed") (at r 1)))
+
+  ;; The two release RMWs and acquire admission CAS must not weaken; telemetry remains relaxed.
+  (def- orders () -> str
+    (cat "adsp_producer_leave ldxr stlxr\nadsp_producer_resume ldxr stlxr\n"
+         "adsp_producer_try_enter ldaxr stxr\nadsp_shim_stats_record_frames ldxr stxr ldxr stxr\n"))
+
+  ;; Single-site parity faults that the direct public API driver must reject by assertion.
+  (def- parity-mutants () -> (list (vec str))
+    (list
+      (vec "stats sentinel" "public stats sentinel" "(ptr-put-u32! st (shr (offsetof ShimStats min_callback_frames) 2) 4294967295)" "(ptr-put-u32! st (shr (offsetof ShimStats min_callback_frames) 2) 0)")
+      (vec "stats final word" "public stats sentinel" "(while (< i (shr (sizeof ShimStats) 2))" "(while (< i (- (shr (sizeof ShimStats) 2) 1))")
+      (vec "stats max value" "public stats extrema" "(offsetof ShimStats max_callback_frames) 2) cur frames :relaxed" "(offsetof ShimStats max_callback_frames) 2) cur 0 :relaxed")
+      (vec "producer init" "public producer init" "(atomic-store-u32! pg 0 0 :relaxed)" "(atomic-store-u32! pg 0 1 :relaxed)")
+      (vec "producer admission" "public producer admission" "(while (= (bit-and cur 3) 0)" "(while (= (bit-and cur 3) 3)")
+      (vec "leave mask" "public producer leave" "pg 0 -2 :release" "pg 0 -3 :release")
+      (vec "resume mask" "public producer resume" "pg 0 -3 :release" "pg 0 -2 :release")))
+
+  ;; These faults must change the ELF visibility contract, not the source text alone.
+  (def- visibility-mutants () -> (list (vec str))
+    (list
+      (vec "hide public" "(def adsp_shim_stats_init ((st (ptr u32 mut))) -> void\n  (attrs (visibility default))"
+                         "(def adsp_shim_stats_init ((st (ptr u32 mut))) -> void\n  (attrs (visibility hidden))")
+      (vec "drop visibility" "(def adsp_producer_gate_init ((pg (ptr u32 mut))) -> void\n  (attrs (visibility default))"
+                             "(def adsp_producer_gate_init ((pg (ptr u32 mut))) -> void")
+      (vec "export internal" "(def adsp_s_core_monotonic_ns ((a i64) (b i64) (is_qpc i64)) -> i64"
+                             "(def adsp_s_core_monotonic_ns ((a i64) (b i64) (is_qpc i64)) -> i64\n  (attrs (visibility default))")))
+
+  ;; AArch64 structural checks catch every weakened ordering and incorrectly strengthened telemetry CAS.
+  (def- order-mutants () -> (list (vec str))
+    (list
+      (vec "admission acquire" "(bit-or cur 1) :acquire" "(bit-or cur 1) :relaxed")
+      (vec "leave release" "pg 0 -2 :release" "pg 0 -2 :relaxed")
+      (vec "resume release" "pg 0 -3 :release" "pg 0 -3 :relaxed")
+      (vec "min relaxed" "(shr (offsetof ShimStats min_callback_frames) 2) cur frames :relaxed" "(shr (offsetof ShimStats min_callback_frames) 2) cur frames :acquire")
+      (vec "max relaxed" "(shr (offsetof ShimStats max_callback_frames) 2) cur frames :relaxed" "(shr (offsetof ShimStats max_callback_frames) 2) cur frames :release")
+      (vec "init relaxed" "(atomic-store-u32! pg 0 0 :relaxed)" "(atomic-store-u32! pg 0 0 :release)")
+      (vec "min load relaxed" "(atomic-load-u32 st (shr (offsetof ShimStats min_callback_frames) 2) :relaxed)" "(atomic-load-u32 st (shr (offsetof ShimStats min_callback_frames) 2) :acquire)")
+      (vec "max load relaxed" "(atomic-load-u32 st (shr (offsetof ShimStats max_callback_frames) 2) :relaxed)" "(atomic-load-u32 st (shr (offsetof ShimStats max_callback_frames) 2) :acquire)")))
+
+  ;; The real C boundary must reject scalar/pointer signature and legacy record layout drift.
+  (def- contract-mutants () -> (list (vec str))
+    (list
+      (vec "producer size" "(struct-layout ProducerGate (word u32))" "(struct-layout ProducerGate (word u64))")
+      (vec "stats size" "(restarts u64) (min_callback_frames u32)" "(restarts (array u64 2)) (min_callback_frames u32)")
+      (vec "frame width" "(frames u32)) -> void\n  (attrs" "(frames u64)) -> void\n  (attrs")
+      (vec "producer result" "(def adsp_producer_try_enter ((pg (ptr u32 mut))) -> i32" "(def adsp_producer_try_enter ((pg (ptr u32 mut))) -> i64")
+      (vec "stats field offset" "(restarts u64) (min_callback_frames u32) (max_callback_frames u32)" "(restarts u64) (max_callback_frames u32) (min_callback_frames u32)")))
+
+  ;; Write one isolated mutation, failing when its anchor no longer identifies exactly one site.
+  (def- plant ((src str) (path str) (m (vec str)) (ix i64)) -> str !fs
+    (write-file path (plant! (cat "gate mutation anchor drift: " (at m 0)) src (at m ix) (at m (fx+ ix 1)))) path)
+
+  ;; Compile the public C declarations into relocations and compare the raw names with the leaf.
+  (def- check-macho-caller ((clang str) (nm str) (root str) (dir str) (target str) (tag str)) -> bool (!io !exec)
+    (let* ((caller (cat dir "/caller_" tag ".o"))
+           (leaf (cat dir "/core_" tag ".o"))
+           (defs (sh/exec-cmd (list "sh" "-c"
+             "\"$1\" -m \"$2\" | awk '/ external / && !/private external/ {print $NF}' | LC_ALL=C sort"
+             "_" nm leaf) "")))
+      (and (ok (cat target " C caller")
+               (list clang (cat "--target=" target) "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                     "-I" dir "-include" (sh/path-join root "ext/audio_rt/native/adsp_gate.h")
+                     "-c" (cat dir "/gate_contract.c") "-o" caller))
+           (let* ((refs (sh/exec-cmd (list "sh" "-c" "\"$1\" -u -j \"$2\" | LC_ALL=C sort" "_" nm caller) ""))
+                  (names (s/split-ws (at refs 1))))
+             (need! (and (= (at defs 0) 0) (= (at refs 0) 0)
+                         (equal names (map-l (lambda ((sym str)) -> str (cat "_" sym)) (public-syms)))
+                         (equal (at refs 1) (at defs 1)))
+                    (cat target " caller/leaf symbol mismatch\nundefined:\n" (at refs 1) "defined:\n" (at defs 1)))
+             (print (cat "[OK] " target " caller/leaf symbols: " (s/join-nonempty names " "))) t))))
+
+  ;; COFF exposes the six public names; Mach-O also distinguishes private externals.
+  (def- check-cross-symbols ((root str) (dir str)) -> bool (!io !exec)
+    (if-some (nm (find-tool "llvm-nm"))
+      (and (let ((r (sh/exec-cmd (list nm "-g" "--defined-only" "-j" (cat dir "/core_win64.o")) "")))
+             (need! (and (fx= (at r 0) 0) (= (len (s/split-ws (at r 1))) 18)
+                         (all-p (lambda ((sym str)) -> bool (not (null (member sym (s/split-ws (at r 1)))))) (public-syms)))
+                    (cat "COFF gate symbols changed:\n" (at r 1) (at r 2))) t)
+           (if-some (clang (find-tool "clang"))
+             (and (check-macho-caller clang nm root dir "arm64-apple-macos14" "macos")
+                  (check-macho-caller clang nm root dir "arm64-apple-ios17" "ios"))
+             (progn (print "[SKIP] native_core_leaf_s_test Mach-O C caller: clang not found") t)))
+      (progn (print "[SKIP] native_core_leaf_s_test Mach-O/COFF symbols: llvm-nm not found") t)))
+
+  ;; Both headers and include orders keep the public struct-pointer signatures in C11 and C++17.
+  (def- check-includes ((cc str) (root str) (dir str)) -> bool (!io !fs !exec)
+    (let ((path (cat dir "/gate_contract.c")) (generated (cat dir "/adsp_native_core_leaf_s.h")))
+      (write-file path
+        (cat "void (*sinit)(struct adsp_shim_stats *) = adsp_shim_stats_init;\n"
+             "void (*srecord)(struct adsp_shim_stats *, uint32_t) = adsp_shim_stats_record_frames;\n"
+             "void (*pinit)(struct adsp_producer_gate *) = adsp_producer_gate_init;\n"
+             "int (*penter)(struct adsp_producer_gate *) = adsp_producer_try_enter;\n"
+             "void (*pleave)(struct adsp_producer_gate *) = adsp_producer_leave;\n"
+             "void (*presume)(struct adsp_producer_gate *) = adsp_producer_resume;\n"))
+      (and (all-p (lambda ((header str)) -> bool
+               (let ((public (sh/path-join root (cat "ext/audio_rt/native/" header))))
+                 (all-p (lambda ((dialect str)) -> bool
+                   (all-p (lambda ((first bool)) -> bool
+                     (ok "both include orders" (list cc (cat "-std=" dialect) "-Wall" "-Wextra" "-Werror"
+                       "-I" dir "-include" (if first generated public) "-include" (if first public generated)
+                       "-x" (if (equal dialect "c11") "c" "c++") "-fsyntax-only" path))) (list nil t)))
+                   (list "c11" "c++17")))) (list "adsp_gate.h" "adsp_swap_rack.h"))
+           (progn (print "[OK] native_core_leaf_s_test header contract: both include orders, C11/C++17, gate/rack (8/8)") t)
+           (ok "hidden plugin with public gate exports" (list cc "-shared" "-fPIC" "-fvisibility=hidden" "-I" dir
+             "-include" (sh/path-join root "ext/audio_rt/native/adsp_gate.h") path (cat dir "/core_host.o")
+             "-o" (cat dir "/gate_plugin.so")))
+           (let ((re (find-tool "readelf")))
+             (if re (need! (equal (vis-syms re (cat dir "/gate_plugin.so") "DEFAULT") (public-syms))
+                           "hidden plugin lost public gate visibility")
+               (print "[SKIP] native_core_leaf_s_test hidden plugin exports: readelf not found"))) t)))
+
+  ;; Test the ABI directly under qemu, not just by cross-compiling the leaf object.
+  (def- check-a64 ((root str) (dir str)) -> bool (!io !fs !exec)
+    (let ((cc (find-tool "aarch64-linux-gnu-gcc")) (qemu (find-tool "qemu-aarch64")) (bin (cat dir "/gate_a64")))
+      ;; Supply Linux entry arguments and exit without libc. This single-threaded driver reports stack
+      ;; introspection unavailable, exercising the runtime's normal fallback instead of requiring pthreads.
+      (write-file (cat dir "/gate_entry.S")
+        ".text\n.globl _start\n_start:\n  ldr x0, [sp]\n  add x1, sp, #8\n  add x2, x1, x0, lsl #3\n  add x2, x2, #8\n  bl main\n  mov x8, #94\n  svc #0\n.globl pthread_self\npthread_self:\n  mov x0, #0\n  ret\n.globl pthread_getattr_np\n.globl pthread_attr_getstack\npthread_getattr_np:\npthread_attr_getstack:\n  mov x0, #-1\n  ret\n.globl pthread_attr_destroy\npthread_attr_destroy:\n  mov x0, #0\n  ret\n.section .note.GNU-stack,\"\",%progbits\n")
+      (if (or (null cc) (null qemu))
+        (progn (print "[SKIP] native_core_leaf_s_test public gate AArch64 execution: cross linker or qemu-aarch64 not found") t)
+        (and (compile-driver root dir "aarch64-linux" "gate_a64" nil (driver))
+             (ok "compile AArch64 entry" (list cc "-c" (cat dir "/gate_entry.S") "-o" (cat dir "/gate_entry.o")))
+             (ok "link AArch64 gate" (list cc "-nostdlib" "-static" (cat dir "/gate_entry.o") (cat dir "/gate_a64.o") (cat dir "/core_a64.o") "-o" bin))
+             (let ((r (sh/exec-cmd (list qemu bin) "")))
+               (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "native core parity ok") (equal (at r 2) "")
+                    (progn (print "[OK] native_core_leaf_s_test public gate AArch64 execution under qemu-aarch64") t)))))))
+
+  ;; Reuse one public driver for host parity faults, and the emitted object/header for structural faults.
+  (def check-gate ((cc str) (root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((src (read-file leaf)) (path (cat dir "/gate_mutant.aln")) (obj (cat dir "/gate_mutant.o"))
+          (hdr (cat dir "/gate_mutant.h")) (re (find-tool "readelf")) (dump (find-tool "aarch64-linux-gnu-objdump")))
+      (and
+        (compile-driver root dir tgt "gate_driver" nil (driver))
+        (run-driver cc dir "public_gate" (list (cat dir "/gate_driver.o") (cat dir "/core_host.o")) "")
+        (check-includes cc root dir)
+        (check-fallback root dir)
+        (check-contention cc root dir tgt leaf)
+        (check-atomic-retries cc root dir tgt leaf)
+        (check-cross-symbols root dir)
+        (all-p (lambda ((m (vec str))) -> bool
+                 (and (compile-leaf root (plant src path m 2) tgt nil obj hdr)
+                      (run-driver cc dir (at m 0) (list (cat dir "/gate_driver.o") obj) (at m 1)))) (parity-mutants))
+        (if (null re) (progn (print "[SKIP] native_core_leaf_s_test public visibility: readelf not found") t)
+          (and (all-p (lambda ((name str)) -> bool (need! (visibility-ok re (cat dir "/" name)) (cat "gate visibility changed: " name)) t)
+                      (list "core_x64.o" "core_a64.o" "core_android.o"))
+               (all-p (lambda ((m (vec str))) -> bool
+                        (and (compile-leaf root (plant src path m 1) "x86-64-linux" nil obj hdr)
+                             (not (visibility-ok re obj)))) (visibility-mutants))
+               (progn (print "[OK] native_core_leaf_s_test 3 gate visibility mutants rejected") t)))
+        (if (null dump) (progn (print "[SKIP] native_core_leaf_s_test gate orders: aarch64-linux-gnu-objdump not found") t)
+          (and (progn (need! (equal (order-rows dump (cat dir "/core_a64.o")) (orders)) (cat "gate orders changed:\n" (order-rows dump (cat dir "/core_a64.o")))) t)
+               (all-p (lambda ((m (vec str))) -> bool
+                        (and (compile-leaf root (plant src path m 1) "aarch64-linux" nil obj hdr)
+                             (not (equal (order-rows dump obj) (orders))))) (order-mutants))
+               (progn (print "[OK] native_core_leaf_s_test 8 gate memory-order mutants rejected") t)))
+        (all-p (lambda ((m (vec str))) -> bool
+                 (let ((contract (cat dir "/contract")))
+                   (sh/mkdir-p contract)
+                   (and (compile-leaf root (plant src path m 1) "x86-64-linux" nil obj (cat contract "/adsp_native_core_leaf_s.h"))
+                     (let ((r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I" contract "-I" dir "-fsyntax-only"
+                                               (sh/path-join root "ext/audio_rt/native/adsp_gate.c")) "")))
+                       (need! (and (not (fx= (at r 0) 0))
+                                   (or (s/contains (at r 2) "adsp_gate ABI mismatch") (s/contains (at r 2) "conflicting types")))
+                              (cat "gate header mutant survived: " (at m 0) "\n" (at r 1) (at r 2))) t)))) (contract-mutants))
+        (progn (print "[OK] native_core_leaf_s_test 5 gate header-contract mutants rejected") t)
+        (check-a64 root dir)
+        (progn (print "[OK] native_core_leaf_s_test public gate checks completed (see individual PASS/SKIP results)") t)))))

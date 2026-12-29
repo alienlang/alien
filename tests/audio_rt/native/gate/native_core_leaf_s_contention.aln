@@ -1,0 +1,171 @@
+;;; Real producer contention and deterministic telemetry CAS interference.
+
+(module native.gate.native_core_leaf_s_contention
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import bridges.leaf_suite_helpers :only (all-p map-l plant! need!))
+  (import native.native_core_leaf_s_host :only (ok compile-leaf compile-driver run-driver))
+  (import native.native_core_leaf_s_driver_state :only (driver-common))
+  (export check-contention check-atomic-retries)
+
+  ;; The control thread repeatedly requests pause while the producer attempts its acquire CAS.
+  ;; An unrelated bit makes retrying with zero impossible even after pause is cleared.
+  (def- worker () -> (list any)
+    '((static-data PauseFn (array u64 1) ((leaf-addr adsp_test_pause)) :ro)
+      (def adsp_test_pause_address () -> u64 (return (table-ref PauseFn 0)))
+      (def adsp_test_pause ((ctx (ptr u32 mut))) -> c-ptr
+        (atomic-store-u32! ctx 1 1 :release)
+        (let ((i i64 0))
+          (while (< i 4000000)
+            (atomic-fetch-or-u32! ctx 0 2 :acq-rel)
+            (atomic-fetch-and-u32! ctx 0 -3 :release)
+            (set! i (+ i 1))))
+        (atomic-fetch-or-u32! ctx 0 2 :acq-rel)
+        (return 0))
+      (def adsp_test_started ((ctx (ptr u32))) -> i32
+        (return (atomic-load-u32 ctx 1 :acquire)))))
+
+  ;; The main thread is the producer; only the pause thread changes PAUSE_REQ.
+  ;; All shared accesses during contention are atomic, and memory survives until pthread_join.
+  (def- driver () -> (list any)
+    (append (list (nth 0 (driver-common)) (nth 1 (driver-common)) (nth 6 (driver-common)))
+      '((extern-c c-create "pthread_create" ((handle c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+        (extern-c c-join "pthread_join" ((handle u64) (out c-ptr)) -> i32)
+        (extern-c pause-address "adsp_test_pause_address" () -> c-ptr)
+        (extern-c started "adsp_test_started" ((ctx c-ptr)) -> i32)
+        (extern-c enter "adsp_producer_try_enter" ((ctx c-ptr)) -> i32)
+        (extern-c leave "adsp_producer_leave" ((ctx c-ptr)) -> void)
+
+        ;; A tail poll waits for the worker's acquire/release start signal without touching its gate.
+        (def- await-start ((ctx int)) -> i64 !ffi
+          (if (= (started ctx) 0) (await-start ctx) 0))
+
+        ;; Synchronize thread start, then exercise admission concurrently, with an external deadline.
+        (def main () -> i64 (!ffi !io)
+          (let ((ctx (ffi-alloc-buf 16)))
+            (ffi-memset ctx 0 16) (ffi-write-i32 ctx 0 8)
+            (check (= (c-create (+ ctx 8) 0 (pause-address) ctx) 0) "pause thread start" 0)
+            (await-start ctx)
+            (dotimes (i 400000) (let ((r (enter ctx)))
+              (check (or (= r 0) (= r 1)) "contention admission" i)
+              (if (= r 1) (leave ctx))))
+            (check (= (c-join (ffi-read-u64 ctx 8) 0) 0) "pause thread join" 0)
+            (check (and (= (enter ctx) 0) (= (ffi-read-u32 ctx 0) 10)) "contention final pause" 0)
+            (ffi-free-buf ctx 16) (print "native producer contention ok") 0)))))
+
+  ;; Serialize test-only Alien forms, never an embedded C implementation.
+  (def- source ((forms (list any))) -> str
+    (if (null forms) "" (cat (str (car forms)) "\n" (source (cdr forms)))))
+
+  ;; A hung CAS retry must be rejected within eight seconds; correct code must finish cleanly.
+  (def- run ((cc str) (timer str) (dir str) (obj str) (fault bool)) -> bool (!io !exec)
+    (let ((bin (cat dir "/gate_contention")))
+      (and (ok "link contention" (list cc (cat dir "/contention_driver.o") (cat dir "/pause_worker.o") obj "-pthread" "-o" bin))
+           (let ((r (sh/exec-cmd (list timer "--signal=KILL" "8s" bin) "")))
+             (need! (if fault (or (= (at r 0) 137) (= (at r 0) 124) (= (at r 0) 1))
+                        (and (= (at r 0) 0) (equal (s/trim (at r 1)) "native producer contention ok") (equal (at r 2) "")))
+                    (cat "producer contention " (if fault "fault survived" "failed") " rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
+             (print (cat "[OK] native_core_leaf_s_test two-thread CAS contention "
+                         (if fault "retry-with-0 rejected" "passed") " (8s hard limit, exit " (str (at r 0)) ")")) t))))
+
+  ;; Link both the production core and a single retry-state mutation to the identical two-thread test.
+  (def check-contention ((cc str) (root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((timer (or (find-tool "timeout") "")) (path (cat dir "/pause_worker.aln")) (mutant (cat dir "/retry_mutant.aln")))
+      (need! (not (equal timer "")) "contention deadline requires timeout")
+      (write-file path (source (worker)))
+      (write-file mutant (plant! "producer retry state" (read-file leaf)
+        "(if (= prev cur) (return 1))\n        (set! cur prev)"
+        "(if (= prev cur) (return 1))\n        (set! cur 0)"))
+      (and (compile-leaf root path tgt nil (cat dir "/pause_worker.o") (cat dir "/pause_worker.h"))
+           (compile-driver root dir tgt "contention_driver" nil (driver))
+           (run cc timer dir (cat dir "/core_host.o") nil)
+           (compile-leaf root mutant tgt nil (cat dir "/retry_mutant.o") (cat dir "/retry_mutant.h"))
+           (run cc timer dir (cat dir "/retry_mutant.o") t))))
+
+  ;; The compiler emits TSan hooks only for atomics. The load hook advances the initial
+  ;; word so a plain load fails the CAS probe even when hardware lowers both to mov/ldr.
+  (def- atomic-driver () -> (list any)
+    (cons (nth 6 (driver-common))
+      '((extern-c record "adsp_shim_stats_record_frames" ((st c-ptr) (frames u32)) -> void)
+        (extern-c enter "adsp_producer_try_enter" ((pg c-ptr)) -> i32)
+
+        (def- load-word ((p int) (order i64)) -> i64 !ffi
+          (let* ((v (ffi-read-u32 p 0)) (next (if (= order 0) (+ v 4) v)))
+            (ffi-write-i32 p 0 next)
+            next))
+
+        ;; Change each stats word during its first CAS. Any retry with zero either
+        ;; skips the second min CAS or gives the second max CAS the wrong expected word.
+        (def- compare-word ((p int) (old i64) (new i64) (success i64) (failure i64)) -> i64 !ffi
+          (let ((v (ffi-read-u32 p 0)))
+            ;; Quit the leaf's loop on a bad call. The driver checks the unwritten word.
+            (if (and (= old v) (= success (if (= v 12) 2 0)) (= failure success))
+                (case v
+                  (104 (ffi-write-i32 p 0 80) 80)
+                  (24 (ffi-write-i32 p 0 40) 40)
+                  (80 (ffi-write-i32 p 0 new) v)
+                  (40 (ffi-write-i32 p 0 new) v)
+                  (12 (ffi-write-i32 p 0 new) v)
+                  (t old))
+                old)))
+
+        ;; Other core leaves are linked but must never call their hooks during this probe.
+        (def- unexpected-hook () -> i64 (check nil "unexpected atomic hook" 0))
+        (export-c "adsp_test_atomic_load" load-word ((p c-ptr) (order i32)) -> u32)
+        (export-c "adsp_test_atomic_cas" compare-word
+          ((p c-ptr) (old u32) (new u32) (success i32) (failure i32)) -> u32)
+        (export-c "adsp_test_atomic_unexpected" unexpected-hook () -> void)
+
+        (def main () -> i64 (!io !ffi)
+          (let ((st (ffi-alloc-buf 96)))
+            (ffi-write-i32 st 88 100)
+            (ffi-write-i32 st 92 20)
+            (record st 50)
+            (check (= (ffi-read-u32 st 88) 50) "minimum CAS retries" 0)
+            (check (= (ffi-read-u32 st 92) 50) "maximum CAS retries" 0)
+            (ffi-write-i32 st 0 8)
+            (check (= (enter st) 1) "producer admission" 0)
+            (check (= (ffi-read-u32 st 0) 13) "producer relaxed load and acquire CAS" 0)
+            (ffi-free-buf st 96)
+            (print "native core parity ok")
+            0)))))
+
+  ;; Each min/max loop and each initial load gets its own executable fault.
+  (def- atomic-faults () -> (list (vec str))
+    (list
+      (vec "stats min retry zero" "minimum CAS retries" "(set! cur prev)))\n    (set! cur" "(set! cur 0)))\n    (set! cur")
+      (vec "stats max retry zero" "maximum CAS retries" "(set! cur prev)))))" "(set! cur 0)))))")
+      (vec "stats min plain load" "minimum CAS retries"
+        "(atomic-load-u32 st (shr (offsetof ShimStats min_callback_frames) 2) :relaxed)"
+        "(ptr-load-u32 st (shr (offsetof ShimStats min_callback_frames) 2))")
+      (vec "stats max plain load" "maximum CAS retries"
+        "(atomic-load-u32 st (shr (offsetof ShimStats max_callback_frames) 2) :relaxed)"
+        "(ptr-load-u32 st (shr (offsetof ShimStats max_callback_frames) 2))")
+      (vec "producer plain load" "producer relaxed load and acquire CAS" "(atomic-load-u32 pg 0 :relaxed)" "(ptr-load-u32 pg 0)")))
+
+  ;; Alias reserved TSan symbols to test-only C exports instead of linking the sanitizer runtime.
+  (def- hook-aliases ((tgt str)) -> (list str)
+    (map-l (lambda ((names (pair str str))) -> str
+           (let ((hook (cat "__tsan_atomic" (car names))) (stub (cat "adsp_test_atomic_" (cdr names))))
+             (if (equal tgt "aarch64-apple-darwin")
+                 (cat "-Wl,-alias,_" stub ",_" hook)
+                 (cat "-Wl,--defsym=" hook "=" stub))))
+         (list (cons "32_load" "load") (cons "32_compare_exchange_val" "cas")
+               (cons "32_store" "unexpected") (cons "32_fetch_and" "unexpected")
+               (cons "32_fetch_or" "unexpected") (cons "64_fetch_add" "unexpected"))))
+
+  ;; Link the same probe against the real instrumented leaf and every verified mutant.
+  (def check-atomic-retries ((cc str) (root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((src (read-file leaf)) (path (cat dir "/atomic_mutant.als"))
+          (obj (cat dir "/atomic_core.o")) (hdr (cat dir "/atomic_core.h"))
+          (args (append (list (cat dir "/atomic_driver.o") (cat dir "/atomic_core.o")) (hook-aliases tgt)))
+          (flags (list "--tsan-atomics")))
+      (and (compile-driver root dir tgt "atomic_driver" nil (atomic-driver))
+           (compile-leaf root leaf tgt flags obj hdr)
+           (run-driver cc dir "atomic_retries" args "")
+           (all-p (lambda ((fault (vec str))) -> bool
+                    (write-file path (plant! (at fault 0) src (at fault 2) (at fault 3)))
+                    (and (compile-leaf root path tgt flags obj hdr)
+                         (run-driver cc dir (at fault 0) args (at fault 1))))
+                  (atomic-faults))))))

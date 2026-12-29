@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
+#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES) && !defined(ADSP_USE_WIN64_COFF_OBJ)
 #include <string.h>
 #endif
 
@@ -48,7 +48,7 @@ uint32_t adsp_fifo_push(struct adsp_spsc_fifo *f, const float *src, uint32_t n_f
  * Returns number of frames actually popped. */
 uint32_t adsp_fifo_pop(struct adsp_spsc_fifo *f, float *dst, uint32_t n_frames);
 
-#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
+#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES) && !defined(ADSP_USE_WIN64_COFF_OBJ)
 /* Inline copies of the four Typed Alien-S FIFO leaves. Only adsp_fifo.c (and the tests that exercise
  * these copies) defines ADSP_WIN32_INLINE_LEAVES, because Windows links no leaf object unless
  * ADSP_USE_WIN64_COFF_OBJ is set. A plain include of this header stays self-contained C++17.

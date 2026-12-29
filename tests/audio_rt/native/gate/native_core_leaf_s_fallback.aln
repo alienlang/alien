@@ -1,0 +1,72 @@
+;;; Real non-COFF Windows gate compilation with a thin host OS shim and single-site faults.
+
+(module native.gate.native_core_leaf_s_fallback
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import bridges.leaf_suite_helpers :only (all-p plant! need!))
+  (import native.native_core_leaf_s_host :only (ok))
+  (export check-fallback compile-fallback)
+
+  ;; Only the unavailable Windows OS calls are adapted; all six APIs come from the real C unit.
+  (def- os-header () -> str
+    (cat "#include <stdint.h>\n#include <stdlib.h>\n#include <time.h>\n#include <sched.h>\n"
+         "typedef struct { int64_t QuadPart; } LARGE_INTEGER;\n"
+         "static inline int QueryPerformanceFrequency(LARGE_INTEGER *v) { v->QuadPart=1000000000; return 1; }\n"
+         "static inline int QueryPerformanceCounter(LARGE_INTEGER *v) { struct timespec t; timespec_get(&t,TIME_UTC); v->QuadPart=(int64_t)t.tv_sec*1000000000+t.tv_nsec; return 1; }\n"
+         "static inline int SwitchToThread(void) { return sched_yield(); }\n"
+         "static inline void Sleep(unsigned n) { (void)n; sched_yield(); }\n"
+         "static inline void *_aligned_malloc(size_t n,size_t a) { return aligned_alloc(a,(n+a-1)/a*a); }\n"
+         "static inline void _aligned_free(void *p) { free(p); }\n"))
+
+  ;; Build the real gate once for the Windows inline-header parity driver.
+  (def compile-fallback ((cc str) (root str) (dir str)) -> bool (!io !fs !exec)
+    (write-file (cat dir "/windows.h") (os-header))
+    (ok "compile Windows gate" (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-D_WIN32" "-I" dir
+      "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c") "-o" (cat dir "/fallback_gate.o"))))
+
+  ;; Exercise missing public definitions and weakened atomics independently.
+  (def- faults () -> (list (vec str))
+    (list
+      (vec "stats init missing" "void adsp_shim_stats_init(struct adsp_shim_stats *st) { if (st) { memset(st, 0, sizeof(*st)); st->min_callback_frames = UINT32_MAX; } }" "")
+      (vec "stats record missing" "void adsp_shim_stats_record_frames(struct adsp_shim_stats *st, uint32_t frames)" "static __attribute__((unused)) void missing_record(struct adsp_shim_stats *st, uint32_t frames)")
+      (vec "producer init missing" "void adsp_producer_gate_init(struct adsp_producer_gate *pg) { if (pg) __atomic_store_n(&pg->word, 0u, __ATOMIC_RELAXED); }" "")
+      (vec "producer init plain store" "__atomic_store_n(&pg->word, 0u, __ATOMIC_RELAXED)" "pg->word = 0u")
+      (vec "producer acquire" "cur | ADSP_PROD_ACTIVE, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED" "cur | ADSP_PROD_ACTIVE, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED")
+      (vec "leave release" "~ADSP_PROD_ACTIVE, __ATOMIC_RELEASE" "~ADSP_PROD_ACTIVE, __ATOMIC_RELAXED")
+      (vec "resume release" "~ADSP_PROD_PAUSE_REQ, __ATOMIC_RELEASE" "~ADSP_PROD_PAUSE_REQ, __ATOMIC_RELAXED")))
+
+  ;; The same fail-closed subprocess compiles, audits LLVM memory orders, links and runs each C input.
+  (def- command ((cc str) (root str) (dir str) (src str)) -> (list str)
+    (list "sh" "-c"
+      (cat "set -eu; cc=$1; root=$2; dir=$3; src=$4; "
+           "\"$cc\" -std=c11 -O2 -Wall -Wextra -Werror -D_WIN32 -DADSP_WIN32_INLINE_LEAVES -I\"$dir\" -I\"$root/ext/audio_rt/native\" -S -emit-llvm \"$src\" -o \"$dir/fallback.ll\" || exit 1; "
+           "for pair in 'adsp_producer_gate_init store.atomic monotonic' 'adsp_producer_try_enter cmpxchg acquire' 'adsp_producer_leave atomicrmw release' 'adsp_producer_resume atomicrmw release'; do "
+           "set -- $pair; awk -v f=\"$1\" '/^define /{on=index($0,\"@\" f \"(\")>0} on{print} /^}/{on=0}' \"$dir/fallback.ll\" | grep -Eq \"$2.* $3([, ]|$)\" || { echo \"missing $3 $2 in $1\" >&2; exit 1; }; done; "
+           "\"$cc\" -std=c11 -O2 -Wall -Wextra -Werror -D_WIN32 -DADSP_WIN32_INLINE_LEAVES -I\"$dir\" -I\"$root/ext/audio_rt/native\" \"$src\" \"$dir/gate_driver.o\" -o \"$dir/fallback\" || exit 1; "
+           "\"$dir/fallback\" || exit 1")
+      "_" cc root dir src))
+
+  ;; Every fault must fail with exit 1, not merely fail to execute or crash; scratch belongs to the suite.
+  (def- run-fallback ((cc str) (root str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((src-path (sh/path-join root "ext/audio_rt/native/adsp_gate.c")) (src (read-file src-path))
+           (path (cat dir "/fallback_mutant.c")))
+      (let ((r (sh/exec-cmd (command cc root dir src-path) "")))
+        (need! (and (= (at r 0) 0) (equal (s/trim (at r 1)) "native core parity ok") (equal (at r 2) ""))
+               (cat "real Windows fallback failed:\n" (at r 1) (at r 2))))
+      (and (all-p (lambda ((m (vec str))) -> bool
+                    (write-file path (plant! (at m 0) src (at m 1) (at m 2)))
+                    (let ((r (sh/exec-cmd (command cc root dir path) "")))
+                      (need! (and (= (at r 0) 1)
+                                  (or (not (equal (at m 0) "producer init plain store"))
+                                      (s/contains (at r 2) "missing monotonic store.atomic in adsp_producer_gate_init")))
+                             (cat "Windows fallback fault check failed: " (at m 0) "\n" (at r 1) (at r 2)))
+                      (print (cat "[OK] native_core_leaf_s_test real Windows fallback " (at m 0) " rejected (exit 1)")) t))
+                  (faults))
+           (progn (print "[OK] native_core_leaf_s_test real adsp_gate.c Windows fallback: 7/7 faults rejected (exit 1)") t))))
+
+  ;; The LLVM IR audit requires Clang even when the host linker driver is GCC.
+  (def check-fallback ((root str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+    (if-some (clang (find-tool "clang"))
+      (run-fallback clang root dir)
+      (progn (print "[SKIP] native_core_leaf_s_test Windows fallback: clang not found") t))))

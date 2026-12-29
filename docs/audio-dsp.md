@@ -424,9 +424,10 @@ timings are development measurements of a test tool.
   producer admission and updates, gate wait steps, slot reuse, abort, event fanout, the real-time
   entry state machine, and the smoothstep crossfade blend. C handles vtable calls, allocation and
   OS waits. On POSIX/mobile targets, link `adsp_native_leaf_s.o` and `adsp_native_core_leaf_s.o`
-  with their generated headers as shown above (0 UND, hidden visibility for 0 PLT `JUMP_SLOT`
-  entries in shared plugins). For ThreadSanitizer, build the core module with `--tsan-atomics`.
-  Windows uses the C fallback unless `ADSP_USE_WIN64_COFF_OBJ` is defined.
+  with their generated headers as shown above (0 UND). Six public stats and producer APIs use
+  default visibility in shared plugins. The internal leaves remain hidden. For ThreadSanitizer,
+  build the core module with `--tsan-atomics`. Windows uses the C fallback unless
+  `ADSP_USE_WIN64_COFF_OBJ` is defined.
 
   The whole rack is Typed Alien-S outside Windows. `adsp_swap_rack_leaf_s.o` exports the 11 functions
   of `adsp_swap_rack.h` with default visibility. It calls the kernels through their vtables, and
