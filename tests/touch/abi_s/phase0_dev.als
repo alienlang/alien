@@ -13,6 +13,8 @@
   (return))
 
 ;; Refuse impossible spans before reading them; free the test scratch before trapping.
+;; The pads stay on the stack and are not wiped after use, unlike the old header helper
+;; which wiped pad and inner; harmless with test keys.
 (def am_t_hmac_sha256 ((key (ptr u8)) (kn u64) (msg (ptr u8)) (mn u64) (out (ptr u8 mut))) -> void
   (local-buf pad 64) (local-buf inner 32)
   (let* ((work c-ptr (hmac_calloc 1 288))

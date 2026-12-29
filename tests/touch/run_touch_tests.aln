@@ -1387,13 +1387,15 @@
                        "--file" "tests/touch/c11/app_symbols.als" "--out-obj" app)))
            (f2 (build-aln-obj "Size-build helper contracts" "tests/touch/c11/test_phase0_c.aln" "ffi,io" p0-o))
            (objs (size-objs cc srcs pre 0 0 nil))
+           (helpers (if (= f2 0) (build-c-helpers cc dir nil) nil))
            (built (+ f1 f2 (build-phase0-auth "-Os" p0-auth p0-stub) (car objs))))
-      (if (> built 0)
-        built
-        (let* ((f4 (run "Archive the size build" (append (list "ar" "rcs" lib) (cdr objs))))
-               (f5 (run "Archive the Phase 0 bridge"
-                     (append (list "ar" "rcs" p0-lib p0-auth p0-stub)
-                       (abi/objects-opt '("phase0") (dbm-host-alien-target) dir "-Os"))))
+      (cond ((> built 0) built)
+            ((null helpers) 1)
+            (t
+             (let* ((f4 (run "Archive the size build" (append (list "ar" "rcs" lib) (cdr objs))))
+                    (f5 (run "Archive the Phase 0 bridge"
+                          (append (list "ar" "rcs" p0-lib p0-auth p0-stub helpers)
+                            (abi/objects-opt '("phase0") (dbm-host-alien-target) dir "-Os"))))
                (f6 (shared-names-missing
                      (list "am_val_obj" "am_profile_event_admitted"
                            "am_profile_event_bindable" "am_prop_i32_default")
@@ -1404,7 +1406,7 @@
                (f9 (run "Link the compact-slab suite into an app that owns the names"
                      (list cc slab-o app lib "-lm" "-o" slab-bin)))
                (f10 (if (= f9 0) (run "Compact-slab suite beside app-owned names" (cons slab-bin args)) 1)))
-          (+ f4 f5 f6 f7 f8 f9 f10))))))
+          (+ f4 f5 f6 f7 f8 f9 f10)))))))
 
 ;; R15 regression gate: the core suite, the iOS smoke suite and the R15 iOS
 ;; regressions under trapping UBSan and Valgrind, plus a release-mode R15 run.

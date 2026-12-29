@@ -21,10 +21,29 @@
     (must (list "build/alien" "--allow-extern-c" "--target" "x86-64-linux" "-O2" "--verify-ir" "--file" file "--out-obj" obj))
     obj))
 
+;; The contracts call the real C helpers too; build them from the headers alone
+;; next to the other objects, using the objcopy beside the Clang driver.
+(def- c-helpers ((dir str) (cc str)) -> str !exec
+  (let* ((raw (cat dir "/c-helpers-raw.o")) (pref (cat dir "/c-helpers-pref.o")) (out (cat dir "/c-helpers.o"))
+         (objcopy (cat (sh/dirname cc) "/llvm-objcopy")))
+    (must (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Dstatic=" "-Dinline=" "-Iext/touch/core"
+                   "-include" "am_aot_rt.h" "-include" "am_arena.h" "-include" "am_mem.h"
+                   "-x" "c" "-c" "/dev/null" "-o" raw))
+    (must (list objcopy "--prefix-symbols=c_" raw pref))
+    (must (list objcopy "--redefine-sym" "c_am_codec_s_sha256=am_codec_s_sha256"
+                          "--redefine-sym" "c_am_codec_s_utf8=am_codec_s_utf8"
+                          "--redefine-sym" "c_am_reload_s_hmac_pad=am_reload_s_hmac_pad"
+                          "--redefine-sym" "c_am_reload_s_hmac_wipe=am_reload_s_hmac_wipe"
+                          "--redefine-sym" "c_memcpy=memcpy"
+                          "--redefine-sym" "c_memmove=memmove"
+                          "--redefine-sym" "c_memset=memset"
+                          pref out))
+    out))
+
 ;; Every executable has the same contracts and dependencies; only one adapter object changes.
 (def- phase-codec-bin ((dir str) (cc str) (name str) (abi str) (dev str) (codec str)) -> str !exec
-  (let ((bin (cat dir "/" name)))
-    (must (append (list cc (cat dir "/test.o") (cat dir "/codec.o") codec abi)
+  (let ((bin (cat dir "/" name)) (helpers (c-helpers dir cc)))
+    (must (append (list cc (cat dir "/test.o") (cat dir "/codec.o") codec abi helpers)
                   (if (equal dev "") nil (list dev)) (list "-o" bin)))
     bin))
 
