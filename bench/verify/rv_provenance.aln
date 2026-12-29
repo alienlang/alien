@@ -2980,8 +2980,10 @@
           "e9bdfcd427c7a2f614b220a9aa54d31db895c9fe74276552307904d6184610f0"))
 
   ;; Accepted SHA-256 digests of the direct newest-green-ancestor + provenance ratchet + extraction-drift step of `lean-provenance-gate`.
+  ;; Remove the first entry once the workflow carries the second one, which tries each git fetch three times and ends a silent one.
   (def- ci-prov-gate-tail-digests () -> (list str)
-    (list "465e92c37ab70fc0fda76526cbbde4adbf7d7017ffc6d933c1832a57b96ac7cc"))
+    (list "465e92c37ab70fc0fda76526cbbde4adbf7d7017ffc6d933c1832a57b96ac7cc"
+          "1e7416108879619f39753a34b1b1eeb5aaeabea4d1f7964fdd2067a5894de8fb"))
 
   ;; Judge the body of `lean-provenance-gate:` strictly via exact header + pinned prefix/tail SHA-256 digests.
   (def- ci-prov-gate-ok-p ((body (list str))) -> bool
