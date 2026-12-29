@@ -284,6 +284,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `sys-fd-read-bytes` still runs as written. A forced exit interrupts a waiting read with `SIGURG`, for which such a program
   now installs a handler, or with a free real-time signal when the host program handles `SIGURG` itself. Each exit call
   returns only after the read has ended, so later input is never lost to a killed actor.
+- **`<pfx>alien_lib_shutdown()` of an `--acr --lib` library no longer crashes on macOS and iOS:** since the change above,
+  shutdown also resets the signal that ends such a read. On Apple targets the helpers for that cleared a field of the thread
+  context, which a host thread does not have there, so the first shutdown ended in SIGSEGV or overwrote 8 bytes of the host's
+  memory.
 - TouchKit C11 parity tests find Clang on `PATH` or use an explicit `CLANG` path. The flat-JSON harness is now
   Clang-only; the prior `gcc` fallback was dropped. Invalid overrides fail instead of skipping. The Alien drivers
   link the production iOS parsers without generating C source files, pin all four parser signatures and compare

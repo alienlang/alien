@@ -3,6 +3,7 @@
 ;;; during a read, the library must never send it again, and shutdown must leave no signal that points at the library.
 ;;; With the argument "blocked" the host blocks the signals 40 to 64 first, as one that reads them with signalfd does. A
 ;;; kill must still end a read when the host takes SIGURG over during it, and the host must still get its own signals.
+;;; With the argument "sigurg" it leaves SIGURG to the library, for qemu-aarch64, which can't send signal 64.
 
 (import lib_host_util :as u)
 
@@ -120,7 +121,24 @@
       (print (cat "FDSIG:blocked: host_signals=" (str own) " shutdown=" (str down) " all_default=" (str clean)))
       (and a b own down clean))))
 
+;; One read, one kill and shutdown with SIGURG alone.
+(def- check-sigurg () -> bool (!io !ffi !fs-ro)
+  (open-pipe 80 0)
+  (open-pipe 90 2048)
+  (let ((t0 (timers)))
+    (need (= (u/life (lib-init)) 0) "init")
+    (c-write 81 (u/cstr "x") 1)
+    (need (= (u/call1 (fs-read) 80) 1) "read")
+    (start)
+    (let* ((used (not (= (handler 23) 0)))
+           (a (kill-quick "SIGURG" t0))
+           (down (and (= (u/life (lib-detach)) 0) (= (u/life (lib-shutdown)) 0)))
+           (clean (plain-p 23)))
+      (print (cat "FDSIG:sigurg: used=" (str used) " shutdown=" (str down) " default=" (str clean)))
+      (and used a down clean))))
+
 ;; Linked as main.
 (def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
-  (u/run "FDSIG" (if (equal (u/arg argc argv 1 "") "blocked") (check-blocked) (check))))
+  (let ((mode (u/arg argc argv 1 "")))
+    (u/run "FDSIG" (cond ((equal mode "blocked") (check-blocked)) ((equal mode "sigurg") (check-sigurg)) (t (check))))))
 (export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
