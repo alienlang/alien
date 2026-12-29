@@ -2528,14 +2528,16 @@
         (cat fn-name "@" (str idx) ": forbidden store escaping static code/data label address to non-stack memory")
         ""))))
 
-;; Seed x86-64 initial non-escape summary map `z` with allowlisted `extern-leaf`s (`63` reg-only, `191` when `ngpr > 6` or omitted).
-(def xav-s-seed-ext-esc-x64 ((z xai-str-int-map) ext-m) -> xai-str-int-map
+;; Seed x86-64 initial non-escape summary map `z` with allowlisted `extern-leaf`s (`191` when `ngpr > 6` or omitted). With `exact-p` only the
+;; argument registers that the command line declares count, as on AArch64: the external leaf neither keeps nor returns an old value in another
+;; one. Without it all six do (`63`), so it may write through whatever a leaf puts in them.
+(def xav-s-seed-ext-esc-x64 ((z xai-str-int-map) ext-m (exact-p bool)) -> xai-str-int-map
   (if (or (not (mapp ext-m)) (fx= (map-len ext-m) 0))
     z
     (map-fold (lambda ((acc xai-str-int-map) (k str) (v i64)) -> xai-str-int-map
                 (if (has acc k) acc
                   (let ((ng (xav-ext-val-ngpr v)))
-                    (put acc k (if (or (fx< ng 0) (fx> ng 6)) 191 63)))))
+                    (put acc k (cond ((or (fx< ng 0) (fx> ng 6)) 191) (exact-p (fx- (fxshl 1 ng) 1)) (t 63))))))
       z ext-m)))
 
 ;; Seed AArch64 initial non-escape summary map `z` with allowlisted `extern-leaf`s (`x0..x7`, `fp-in` bit 10, per-slot `in-stk` bits 12..19).
