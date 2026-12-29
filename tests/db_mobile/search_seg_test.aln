@@ -6,7 +6,7 @@
 ;;; Group 18: row checkpoints of a database whose manifest lists search segments.
 ;;; Group 5: Hostile/adversarial post-CRC negative matrix covering every structural guard in ADMF, ADMD, & reopen.
 ;;; Group 6: Multi-block wasm32 scale stress (600 docs, >200 top200 cap + depletion, reopen, merge, determinism).
-;;; Groups 7 to 16: regressions, open-view and encoder parity, the Lean fixture, and posting slices.
+;;; Groups 7 to 17: regressions, encoder parity, the Lean fixture, posting slices, and bounds.
 
 (import step.search_seg_views)
 (import step.search_seg_checkpoint)
@@ -25,4 +25,4 @@
           g5a-hostile-admf g5b-hostile-admd-and-reopen g6-wasm32-scale-stress g7-round2-regressions
           g8-open-view-and-compact-encode-parity g9-hostile-view-and-multiblock-m3 g10-search-seg-err-reexports
           g11-lean-admf-fixture-parity g12-m5-fast-reopen-and-prefix g13-wasm-stack-safety g14-forged-struct-bounds
-          g15-delete-term-walk g16-materialize-posting-slices)))
+          g15-delete-term-walk g16-materialize-posting-slices g17-encode-and-reopen-bounds)))
