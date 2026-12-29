@@ -1,0 +1,182 @@
+;;; Pure admission, adapter and row-codec mutation-gap pairs.
+;;; Each refusal has an adjacent exact control; main returns the first failing group, or 0.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.admit :as ad)
+(import db_mobile.store :as st)
+(import db_mobile.codec :as cd)
+(import db_mobile.row_seg_view :as rv)
+(import db_mobile.verified_view :as vv)
+(import db_mobile.validate :as val)
+
+;; Compare successful values, including complete ledgers, without accepting an error.
+(def- (ok= a e) ((r (res/Result a e)) (want a)) -> bool
+  (match r ((res/Ok x) (equal x want)) ((res/Err _) nil)))
+
+;; Admission refusals use stable integer codes rather than diagnostic text.
+(def- (ad-err= a) ((r (res/Result a ad/AdmitErr)) (code i64)) -> bool
+  (match r ((res/Err e) (fx= (ad/admit-err-code e) code)) (_ nil)))
+
+;; Adapter refusals use stable integer codes rather than diagnostic text.
+(def- (st-err= a) ((r (res/Result a st/StoreErr)) (code i64)) -> bool
+  (match r ((res/Err e) (fx= (st/store-err-code e) code)) (_ nil)))
+
+;; Row-codec refusals use stable integer codes rather than diagnostic text.
+(def- (cd-err= a) ((r (res/Result a cd/CodecErr)) (code i64)) -> bool
+  (match r ((res/Err e) (fx= (cd/codec-err-code e) code)) (_ nil)))
+
+;; Change exactly one storage field from zero to n; checkpoint fields stay active.
+(def- ledger ((field i64) (n i64)) -> ad/StorageLedger
+  (let ((v (lambda ((i i64)) -> i64 (if (fx= field i) n 0))))
+    (ad/make-storageledger (v 0) (v 1) 0 (v 2) t (v 3) (v 4) (v 5)
+                          (v 6) 1 1 (v 7) nil (v 8) 0)))
+
+;; Reserve checks expose invalid commitments too, without relying on the commitment sum.
+(def- reserve-sign ((field i64)) -> bool
+  (and (fx= (ad/storage-reserve (ledger field 0) 0) 69632)
+       (fx= (ad/storage-reserve (ledger field -1) 0) -1)))
+
+;; Available space does not sum unwritten or settled checkpoint bytes, so validation owns their sign.
+(def- checkpoint-sign ((field i64)) -> bool
+  (and (fx= (ad/available-space (ledger field 0) 100) 100)
+       (fx= (ad/available-space (ledger field -1) 100) -1)))
+
+;; Staging needs each of its four counters to be nonnegative independently.
+(def- stage-sign ((field i64)) -> bool
+  (let* ((v
+           (lambda ((i i64) (n i64)) -> i64
+             (cond
+               ((fx= field i) n)
+               ((fx= (fxmod i 2) 0) 1)
+               (t 0))))
+         (mk (lambda ((n i64)) -> ad/StageState
+               (ad/make-stagestate (v 0 n) (v 1 n) (v 2 n) (v 3 n) nil)))
+         (control (mk 0)))
+    (and (ok= (ad/admit-stage-txn control 0)
+              (ad/make-stagestate (fx+ (ad/stagestate-staged-txns control) 1)
+                                  (ad/stagestate-staged-bytes control)
+                                  (ad/stagestate-unflushed-txns control)
+                                  (ad/stagestate-unflushed-bytes control) nil))
+         (ad-err= (ad/admit-stage-txn (mk -1) 0) 5))))
+
+;; A negative heap addition or freeable estimate is a bad input, even when the heap is empty.
+(def- heap-sign () -> bool
+  (let ((h (ad/make-heapledger 100 0 0 0 0 0 0 0)))
+    (and (ok= (ad/heap-admit-delta h 0 0) 100)
+         (ad-err= (ad/heap-admit-delta h -1 0) 5)
+         (ok= (ad/heap-admit-delta h 0 0) 100)
+         (ad-err= (ad/heap-admit-delta h 0 -1) 5))))
+
+;; Negative current and added row counts keep bad-input priority over arithmetic errors.
+(def- row-count-sign () -> bool
+  (and (ok= (ad/admit-table-rows 0 0) 0)
+       (ad-err= (ad/admit-table-rows -1 0) 5)
+       (ok= (ad/admit-table-rows 0 0) 0)
+       (ad-err= (ad/admit-table-rows 0 -1) 5)))
+
+;; Single-byte boot and encoded-name boundaries exercise the final allowed ASCII letters.
+(def- name-edges () -> bool
+  (and (st/boot-id-valid-p "Z") (not (st/boot-id-valid-p "["))
+       (st/boot-id-valid-p "z") (not (st/boot-id-valid-p "{"))
+       (st/enc-name-valid-p "+z") (not (st/enc-name-valid-p "+{"))))
+
+;; The minimum positive heap budget is valid creation metadata, with zero refused beside it.
+(def- creation-min () -> bool
+  (let* ((ed "0123456789abcdef")
+         (rec (st/make-creationrec 2 1 1 ed "notes")))
+    (match (st/admk-encode rec)
+      ((res/Err _) nil)
+      ((res/Ok raw)
+       (and (ok= (st/admk-decode raw ed "notes") rec)
+            (st-err= (st/admk-encode (st/make-creationrec 2 1 0 ed "notes")) 1))))))
+
+;; Multiplication rejects each negative operand and accepts the exact u60 product ceiling.
+(def- multiply-edges () -> bool
+  (and (fx= (cd/mul-u60 2 1) 2) (fx= (cd/mul-u60 -2 1) -1)
+       (fx= (cd/mul-u60 0 1) 0) (fx= (cd/mul-u60 0 -1) -1)
+       (fx= (cd/mul-u60 1152921504606846975 1) 1152921504606846975)
+       (fx= (cd/mul-u60 1152921504606846975 2) -1)))
+
+;; Fast validation binds the primary-key column name, not just its numeric slot.
+(def- fast-pk-name () -> bool
+  (let ((cs (list (dbt/make-coldef "id" 'i64 nil "")))
+        (ls (vec (val/col-limit-none))) (r (dbt/make-dbrow 7 (vec (dbt/DbInt 7)))))
+    (and (fx= (cd/fast-validate-row-enc-bytes cs ls 0 "id" 1 0 r) 9)
+         (fx= (cd/fast-validate-row-enc-bytes cs ls 0 "ix" 1 0 r) -1))))
+
+;; Each integer limit is inclusive; changing only the value across it must fail.
+(def- fast-int-range () -> bool
+  (let ((cs (list (dbt/make-coldef "v" 'i64 nil "")))
+        (ls (vec (val/col-limit-int-range -5 9)))
+        (r (lambda ((n i64)) -> dbt/DbRow (dbt/make-dbrow 0 (vec (dbt/DbInt n))))))
+    (and (fx= (cd/fast-validate-row-enc-bytes cs ls -1 "" 1 0 (r -5)) 9)
+         (fx= (cd/fast-validate-row-enc-bytes cs ls -1 "" 1 0 (r -6)) -1)
+         (fx= (cd/fast-validate-row-enc-bytes cs ls -1 "" 1 0 (r 9)) 9)
+         (fx= (cd/fast-validate-row-enc-bytes cs ls -1 "" 1 0 (r 10)) -1))))
+
+;; Boolean and byte values must match their column's type, independently of PK checks.
+(def- fast-types () -> bool
+  (let ((ls (vec (val/col-limit-none)))
+        (b (dbt/make-dbrow 0 (vec (dbt/DbBool t))))
+        (s (dbt/make-dbrow 0 (vec (dbt/DbBytes "x"))))
+        (cs (lambda ((ty sym)) -> (list dbt/ColDef) (list (dbt/make-coldef "v" ty nil "")))))
+    (and (fx= (cd/fast-validate-row-enc-bytes (cs 'bool) ls -1 "" 1 0 b) 2)
+         (fx= (cd/fast-validate-row-enc-bytes (cs 'i64) ls -1 "" 1 0 b) -1)
+         (fx= (cd/fast-validate-row-enc-bytes (cs 'bytes) ls -1 "" 1 0 s) 6)
+         (fx= (cd/fast-validate-row-enc-bytes (cs 'i64) ls -1 "" 1 0 s) -1))))
+
+;; Encode the empty schema at the requested valid version; a failed fixture cannot satisfy a control.
+(def- schema ((ver i64)) -> str
+  (match (cd/adsc-encode ver nil) ((res/Ok s) s) (_ "")))
+
+;; Use the embedded schema's actual fingerprint when encoding a tiny checkpoint.
+(def- fused ((adsc str) (ver i64) (cut i64) (id i64)) -> (res/Result str cd/CodecErr)
+  (match (cd/adsc-decode adsc)
+    ((res/Err e) (res/Err e))
+    ((res/Ok sc)
+     (vv/vblkresult-val
+       (rv/row-seg-encode-adms-merged-vcache adsc nil (cd/adscpayload-schema-fp sc)
+                                           ver cut id 1 (vv/vv-cache-new 0))))))
+
+;; Pin all framed bytes and reopen the valid control to check its schema/header agreement.
+(def- fused-ok ((adsc str) (ver i64) (cut i64) (id i64)) -> bool
+  (match (fused adsc ver cut id)
+    ((res/Err _) nil)
+    ((res/Ok s)
+     (match (rv/row-seg-open-adms s)
+       ((res/Err _) nil)
+       ((res/Ok pr)
+        (let* ((view (cdr pr)) (sc (rv/rowsegview-schema view))
+               (pay (match (rv/row-seg-encode-v2 adsc nil) ((res/Ok p) p) (_ ""))))
+          (and (fx= (cd/adscpayload-schema-version sc) ver)
+               (equal (sub s 0 12) (cat "ADMS" (bytes-u32 1) (bytes-u32 2)))
+               (equal (sub s 12 44) (cd/adscpayload-schema-fp sc))
+               (fx= (bytes-u32-at s 44) ver)
+               (equal (sub s 48 80) (cat (bytes-u64 0) (bytes-u64 cut) (bytes-u64 (len pay)) (bytes-u64 id)))
+               (equal (sub s 80 (fx- (len s) 4)) pay)
+               (fx= (bytes-u32-at s (fx- (len s) 4)) (bytes-crc32c s 0 (fx- (len s) 4))))))))))
+
+;; Keep the schema bytes fixed within each pair, changing only one ADMS header field.
+(def- fused-edges () -> bool
+  (let ((top (schema 4294967295)) (one (schema 1)))
+    (and (fused-ok top 4294967295 0 1) (cd-err= (fused top 4294967296 0 1) 1)
+         (fused-ok one 1 0 1) (cd-err= (fused one 1 -1 1) 1)
+         (fused-ok one 1 0 1) (cd-err= (fused one 1 0 0) 1))))
+
+;; Number check groups in order so a mutation fails cleanly with a stable positive value.
+(def- groups ((gs (list (fn () bool))) (n i64)) -> i64
+  (cond ((null gs) 0) (((car gs)) (groups (cdr gs) (fx+ n 1))) (t n)))
+
+;; Return zero only after every valid/refused pair passes.
+(def main () -> i64
+  (groups (list
+    ;; Commitment, checkpoint remainder/settlement, recovery, log, obsolete and reclamation fields.
+    (lambda () (reserve-sign 0)) (lambda () (reserve-sign 1)) (lambda () (reserve-sign 2))
+    (lambda () (checkpoint-sign 3)) (lambda () (checkpoint-sign 4))
+    (lambda () (reserve-sign 5)) (lambda () (reserve-sign 6))
+    (lambda () (reserve-sign 7)) (lambda () (reserve-sign 8))
+    (lambda () (stage-sign 0)) (lambda () (stage-sign 1))
+    (lambda () (stage-sign 2)) (lambda () (stage-sign 3))
+    heap-sign row-count-sign name-edges creation-min multiply-edges
+    fast-pk-name fast-int-range fast-types fused-edges) 1))
