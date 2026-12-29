@@ -1,0 +1,26 @@
+;;; tests/audio_rt/linux_periodic_driver_mods/periodic_ffi.aln -- C ABI declarations for the linked periodic leaves.
+
+(module linux_periodic_driver_mods.periodic_ffi
+  (import driver_common :only (memory-api))
+
+  ;; Extern bindings are never module-qualified, so there is nothing to export.
+  (memory-api c-alloc c-free)
+  (extern-c c-cfg "adsp_s_periodic_validate_cfg" ((rate u64) (frames u64) (periods u64)) -> i64)
+  (extern-c c-frames "adsp_s_periodic_validate_frames" ((frames u64) (limit u64)) -> i64)
+  (extern-c c-align "adsp_s_periodic_slab_align" ((size u64) (alignment u64)) -> i64)
+  (extern-c c-to-ns "adsp_s_periodic_to_ns" ((sec u64) (ns u64)) -> u64)
+  (extern-c c-fault-delta "adsp_s_periodic_fault_delta" ((before i64) (after i64)) -> i64)
+  (extern-c c-status "adsp_s_periodic_status" ((thread-err i64) (pos-ok i64) (producer-errs i64) (callback-errs i64)) -> i64)
+  (extern-c c-timespec "adsp_s_periodic_to_timespec" ((ns u64) (out c-ptr) (bytes i64)) -> i64)
+  (extern-c c-offset "adsp_s_sh_period_off" ((rate u64) (frames u64) (override u64) (index u64) (out c-ptr)) -> i64)
+  (extern-c c-base "adsp_s_sh_periodic_base_ns" ((rate u64) (frames u64) (periods u64) (override u64) (now u64) (out c-ptr)) -> i64)
+  (extern-c c-step "adsp_s_sh_periodic_step" ((sched c-ptr)) -> u64)
+  (extern-c c-record "adsp_s_periodic_record" ((sample c-ptr) (size i64) (clocks c-ptr) (len i64) (release u64) (deadline u64) (rc i64)) -> i64)
+  (extern-c c-stats "adsp_s_sh_periodic_stats" ((samples c-ptr) (size i64) (n i64) (execs c-ptr) (sum c-ptr) (scratch c-ptr)) -> i64)
+  (extern-c c-next "periodic_test_next" ((sched c-ptr) (target c-ptr) (bytes i64) (out c-ptr)) -> i64)
+  (extern-c c-faults "adsp_s_periodic_faults" ((audio c-ptr) (min-before i64) (min-after i64) (maj-before i64) (maj-after i64)) -> i64)
+  (extern-c c-push "adsp_s_periodic_push_result" ((counts c-ptr) (rc i64)) -> i64)
+  (extern-c c-publish "adsp_s_periodic_publish_pushes" ((out c-ptr) (counts c-ptr)) -> i64)
+  (extern-c c-clear "adsp_s_periodic_clear_outputs" ((outputs c-ptr) (bytes i64) (frames i64)) -> i64)
+  (extern-c c-finish "adsp_s_periodic_finish" ((out c-ptr) (sum c-ptr) (audio c-ptr) (pos-ok i64) (pos i64)) -> i64)
+  (extern-c c-hash "adsp_s_periodic_hash" ((h c-ptr) (buf c-ptr) (n i64) (peak c-ptr)) -> i64))

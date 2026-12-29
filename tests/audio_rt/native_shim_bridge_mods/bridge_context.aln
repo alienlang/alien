@@ -1,0 +1,170 @@
+;;; tests/audio_rt/native_shim_bridge_mods/bridge_context.aln -- the context block, instrumented kernels, and 19 kernel vtables.
+
+(module native_shim_bridge_mods.bridge_context
+  (export ctx)
+  (import driver_common :only
+    (mock-kernel-forwarders define-linked-vtable kernel-vtable! slot! signed-u32 def-c-fixture kernel-callback
+     call-cases))
+  (import native_shim_bridge_mods.bridge_ffi)
+
+  ;; The names these macros bind, such as ns-vt and w-64, are not module-qualified and cannot be exported.
+  ;; Modules that use them import this one whole.
+
+  ;; Bind the hidden gain_mix kernel entries through exact-signature C-ABI thunks.
+  (define-linked-vtable build-base "k-" "adsp_w1_gain_mix")
+  (mock-kernel-forwarders
+    (w-8 "atcb_u32_8" () i64)
+    (w-16 "atcb_u32_16" () i64)
+    (w-17 "atcb_u32_17" () i64)
+    (w-32 "atcb_u32_32" () i64)
+    (w-huge "atcb_u32_huge" () i64)
+    (w-hash "atcb_hash_dup" () i64 int)
+    (w-dmi-xrun "atcb_dmi_xrun" ((u c-ptr) (s c-ptr)) i64)
+    (w-aa-gstate "atcb_aa_gstate" ((u c-ptr) (s c-ptr)) i64)
+    (w-aa-start "atcb_aa_start" ((u c-ptr) (s c-ptr)) i64)
+    (w-aa-rstop "atcb_aa_rstop" ((u c-ptr) (s c-ptr)) i64)
+    (w-aa-close "atcb_aa_close" ((u c-ptr) (s c-ptr)) i64)
+    (w-err-pos4 "atcb_err_pos4" ((a c-ptr) (b c-ptr) (c c-ptr) (d i64)) i64)
+    (w-err-unst4 "atcb_err_unst4" ((a c-ptr) (b c-ptr) (c c-ptr) (d i64)) i64)
+    (w-err-unst2 "atcb_err_unst2" ((a c-ptr) (b i64)) i64)
+    (w-zero8 "atcb_zero_8" ((a c-ptr) (r i64)) i64)
+    (w-zero-ilv "atcb_zero_ilv2" ((a c-ptr) (b c-ptr) (o c-ptr) (n i64)) i64)
+    (w-dmi-read "atcb_dmi_read" ((u c-ptr) (s c-ptr) (d c-ptr) (n i64)) i64))
+
+  ;; Context block: control and spy words at 0 (`c[6]` then `spy[512]` floats at 24),
+  ;; then 19 kernel vtables at 2080 and a read-only one-millisecond timespec at 4816.
+  ;; build-ctx fills a fresh block before publishing it.
+  (def ctx () -> int !ffi
+    (let ((c (ab-ctx-get)))
+      (if (not (= c 0))
+        c
+        (let ((n (c-calloc 1 4832)))
+          (if (not (= n 0)) (build-ctx n))
+          n))))
+
+  ;; Next instrumented call index, from a relaxed fetch-add on c[1].
+  (def- next-call () -> i64 !ffi
+    (signed-u32 (ab-xadd32 (+ (ctx) 4) 1)))
+
+  ;; True when call c is the primed fault (c[0] >= 0 and equal to c).
+  (def- fault-p ((c i64)) -> bool !ffi
+    (let ((f (ffi-read-i32 (ctx) 0)))
+      (and (fx>= f 0) (fx= c f))))
+
+  ;; Dynamic channels_out from c[3].
+  (def- dyn-ch-out () -> i64 !ffi
+    (ffi-read-u32 (ctx) 12))
+
+  ;; Planar kernel with a primed ADSP_ERR_ARG fault and a 0.25f output marker.
+  (def- wrap-fault ((s int) (a int) (b int) (n i64)) -> i64 !ffi
+    (if (fault-p (next-call))
+      -2
+      (let ((rc (k-process s a b n)))
+        (if (and (fx= rc 0) (not (= b 0)) (fx> n 0))
+          (s-add-q2 (ffi-read-ptr b 0) (ffi-read-ptr b 8) n))
+        rc)))
+
+  ;; Interleaved twin of wrap-fault, marking all 2n floats.
+  (def- wrap-ilv-fault ((s int) (a int) (b int) (n i64)) -> i64 !ffi
+    (if (fault-p (next-call))
+      -2
+      (let ((rc (k-process_interleaved s a b n))
+            (m (fxand (fx* n 2) 4294967295)))
+        (if (and (fx= rc 0) (not (= b 0)) (fx> m 0)) (s-add-qn b m))
+        rc)))
+
+  ;; Validity spy over the real kernel. Channel 3 must exist before the leaf runs.
+  (def- wrap-val-spy ((s int) (a int) (b int) (n i64)) -> i64 !ffi
+    (let ((rc (k-process s a b n)))
+      (if (and (fx= rc 0) (not (= a 0)) (not (= (ffi-read-ptr a 24) 0)) (not (= b 0)) (fx> n 0))
+        (s-val-spy (+ (ctx) 24) (+ (ctx) 8) (ffi-read-ptr a 0) (ffi-read-ptr a 24)
+                   (ffi-read-ptr b 0) (ffi-read-ptr b 8) n))
+      rc))
+
+  ;; Extra-channel marker: output 1 gets 10.0f times the one-based call index. The
+  ;; counter advances even for zero frames, and the marker rounds through float.
+  (def- wrap-extra ((s int) (a int) (b int) (n i64)) -> i64 !ffi
+    (let ((rc (k-process s a b n)))
+      (if (and (fx= rc 0) (not (= b 0)) (not (= (ffi-read-ptr b 8) 0)))
+        (let ((c (fx+ (next-call) 1))
+              (o (ffi-read-ptr b 8)))
+          (if (fx> n 0)
+            (progn (ffi-write-f32 o 0 (f64 c))
+                   (s-fill1 o n (f64* (ffi-read-f32 o 0) 10.0))))))
+      rc))
+
+  ;; Stamp two output channels after a successful process.
+  (def- swap-fill ((s int) (a int) (b int) (n i64) (x f64) (y f64)) -> i64 !ffi
+    (let ((rc (k-process s a b n)))
+      (if (and (fx= rc 0) (not (= b 0)) (fx> n 0))
+        (s-fill2 (ffi-read-ptr b 0) (ffi-read-ptr b 8) n x y)
+        rc)))
+  (def- swap-ka ((s int) (a int) (b int) (n i64)) -> i64 !ffi (swap-fill s a b n 1.0 -1.0))
+  (def- swap-kb ((s int) (a int) (b int) (n i64)) -> i64 !ffi (swap-fill s a b n 3.0 5.0))
+
+  ;; Unpack channel arrays only when the in-place and duplex kernels have frames.
+  (def- swap-ip ((a int) (b int) (n i64) (gain i64)) -> i64 !ffi
+    (if (fx= n 0) 0 (s-swap-ip (ffi-read-ptr a 0) (ffi-read-ptr a 8) (ffi-read-ptr b 0) (ffi-read-ptr b 8) n gain)))
+  (def- swap-ip1 ((s int) (a int) (b int) (n i64)) -> i64 !ffi (swap-ip a b n 1))
+  (def- swap-ip3 ((s int) (a int) (b int) (n i64)) -> i64 !ffi (swap-ip a b n 3))
+  (def- ds-proc ((s int) (a int) (b int) (n i64)) -> i64 !ffi
+    (if (fx= n 0) 0 (s-ds s (ffi-read-ptr a 16) (ffi-read-ptr b 0) (ffi-read-ptr b 8) n)))
+
+  ;; Fan-out ring pushes count their events in c[4] and c[5] before the real push.
+  (def- swap-pa ((s int) (e int) (n i64)) -> i64 !ffi
+    (ffi-write-i32 (ctx) 16 (fx+ (ffi-read-i32 (ctx) 16) n))
+    (k-ring_push_n s e n))
+  (def- swap-pb ((s int) (e int) (n i64)) -> i64 !ffi
+    (ffi-write-i32 (ctx) 20 (fx+ (ffi-read-i32 (ctx) 20) n))
+    (k-ring_push_n s e n))
+
+  ;; Slot i of kernel table k in context c.
+  (def- kslot ((c int) (k i64) (i i64) (fn int)) -> i64 !ffi
+    (slot! (+ c (fx+ 2080 (fx* k 144))) i fn))
+
+  ;; Copy the base table into the remaining vtable variants.
+  (def- copy-base-slots ((base int) (index i64)) -> i64 !ffi
+    (if (fx>= index 19)
+      0
+      (progn (ffi-memcpy (+ base (fx* index 144)) base 144)
+             (copy-base-slots base (fx+ index 1)))))
+
+  ;; The all-mock duplex spy table (kind 7), in adsp_kernel_vtable field order.
+  (def- build-spy ((c int)) -> i64 !ffi
+    (kernel-vtable! (+ c 3088) (w-1 w-hash w-8 w-128 w-64 w-3 w-2 w-0 w-16)
+      (w-zero8 w-ok3 w-ok4 w-bs w-ok1 w-pos0 w-rp ds-proc w-zero-ilv)))
+
+  ;; Build the negative and instrumented variants of the base kernel.
+  (def- build-variants ((c int)) -> i64 !ffi
+    (call-cases kslot (c)
+      (1 4 (kernel-callback 4 w-0)) (2 16 (kernel-callback 16 wrap-val-spy))
+      (3 16 (kernel-callback 16 wrap-fault)) (3 17 (kernel-callback 17 wrap-ilv-fault))
+      (4 3 (kernel-callback 3 w-huge)) (5 16 (kernel-callback 16 wrap-extra))
+      (6 6 (kernel-callback 6 dyn-ch-out)) (6 16 (kernel-callback 16 w-err-pos4))
+      (8 16 (kernel-callback 16 swap-ka)) (8 7 (kernel-callback 7 w-17))
+      (9 16 (kernel-callback 16 swap-kb)) (10 16 (kernel-callback 16 w-err-unst4))
+      (11 9 (kernel-callback 9 w-err-unst2)) (12 16 (kernel-callback 16 swap-ip1))
+      (13 16 (kernel-callback 16 swap-ip3)) (14 16 (kernel-callback 16 swap-ka))
+      (14 15 (kernel-callback 15 swap-pa)) (15 16 (kernel-callback 16 swap-kb))
+      (15 15 (kernel-callback 15 swap-pb)) (16 4 (kernel-callback 4 w-32)) (17 5 (kernel-callback 5 w-1))
+      (18 6 (kernel-callback 6 w-1)))
+    0)
+
+  ;; Fill a fresh context: control defaults, all tables, then publish it. The
+  ;; driver thread does this before any callback can run.
+  (def- build-ctx ((c int)) -> i64 !ffi
+    (ffi-write-i32 c 0 -1) (ffi-write-i32 c 12 2)
+    (build-base (+ c 2080))
+    (copy-base-slots (+ c 2080) 1)
+    (build-spy c) (build-variants c)
+    (ffi-write-i64 c 4824 1000000)
+    (ab-ctx-set c)
+    0)
+
+  ;; The control and spy block the driver reads directly.
+  (def-c-fixture ns-ctrl-ptr "ns_ctrl_ptr" () c-ptr !ffi (ctx))
+
+  ;; Kernel table k of 19, or NULL outside that range.
+  (def-c-fixture ns-vt "ns_vt" ((k i32)) c-ptr !ffi
+    (let ((c (ctx)))
+      (if (or (= c 0) (fx< k 0) (fx> k 18)) 0 (+ c (fx+ 2080 (fx* k 144)))))))

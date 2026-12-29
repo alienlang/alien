@@ -1,0 +1,148 @@
+;;; tests/audio_rt/native_shim_bridge_mods/bridge_ca_manager.aln -- CoreAudio manager mocks with stale and racing render threads.
+
+(module native_shim_bridge_mods.bridge_ca_manager
+  (import driver_common :only
+    (signed-u32 fill-f32! start-thread join-thread write-fields! def-c-fixture))
+  (import native_shim_bridge_mods.bridge_ffi)
+  (import native_shim_bridge_mods.bridge_context :only (ctx))
+  (import native_shim_bridge_mods.bridge_worker_common :only (fixture-pause memcheck-run? fixture-next ca-outs))
+
+  ;; Wait for dispose to signal the stale worker.
+  (def- wait-go ((e int)) -> i64 !ffi
+    (if (fx= (ab-ld32-acq (+ e 268)) 0) (progn (fixture-pause) (wait-go e)) 0))
+
+  ;; Stale callback: arm, wait for dispose, then render into a retired context and
+  ;; record whether it came back as silence. Separate heap buffers keep ASan and
+  ;; valgrind redzones around each channel.
+  (def- stale-fn ((e int)) -> int !ffi
+    (ab-st32-rel (+ e 264) 1)
+    (wait-go e)
+    (let ((z0 (c-calloc 16 4)) (z1 (c-calloc 16 4)))
+      (if (and (not (= z0 0)) (not (= z1 0)))
+        (progn
+          (fill-f32! z0 0 16 4 1.0) (fill-f32! z1 0 16 4 1.0)
+          (let ((r (c-ca-render (ffi-read-ptr e 256) (+ e 1048) 0 16 0
+                                (ca-outs (+ e 1048) z0 z1 64))))
+            (ab-st32-rel (+ e 272)
+              (if (and (fx= r 0) (not (fx= (fxand (ffi-read-u32 e 1048) 16) 0))
+                       (f64= (ffi-read-f32 z0 0) 0.0))
+                1
+                0))))
+        (ab-st32-rel (+ e 272) 0))
+      (if (not (= z0 0)) (c-free z0))
+      (if (not (= z1 0)) (c-free z1))
+      0))
+
+  ;; Race audio loop: render the published context until stop. Each channel gets
+  ;; its own heap allocation so sanitizers preserve redzones between them.
+  (def- race-loop ((e int) (memcheck bool) (i i64)) -> int !ffi
+    (if (not (fx= (ab-ld32-acq (+ e 296)) 0))
+      0
+      (let ((c (ab-ld64-acq (ffi-read-ptr e 288))))
+        (if (not (= c 0))
+          (progn (ffi-write-i32 e 864 0)
+                 (c-ca-render c (+ e 864) 0 64 0 (+ e 904))
+                 (ab-xadd64 (+ e 304) 1)))
+        (race-loop e memcheck (fixture-next memcheck i)))))
+  (def- race-fn ((e int)) -> int !ffi
+    (let ((z0 (c-calloc 64 4)) (z1 (c-calloc 64 4)))
+      (if (and (not (= z0 0)) (not (= z1 0)))
+        (progn
+          (ca-outs (+ e 864) z0 z1 256)
+          (race-loop e (memcheck-run?) 0)))
+      (if (not (= z0 0)) (c-free z0))
+      (if (not (= z1 0)) (c-free z1))
+      0))
+
+  ;; Mock CoreAudio create. Mode 1 changes the rate; mode 2 reports an oversized slice.
+  ;; Race mode publishes the context and starts the audio thread before reporting success.
+  (def- mca-create ((e int) (c int) (sr i64) (hm i64) (es int) (eh int) (oh int)) -> i64 !ffi
+    (if (not (fx= (ffi-read-i32 e 8) 0))
+      (progn (ffi-write-ptr oh 0 0) -100)
+      (let ((mode (ffi-read-i32 e 0)))
+        (ffi-write-i32 es 0 (if (fx= mode 1) (fxand (fx+ sr 1000) 4294967295) sr))
+        (ffi-write-i32 eh 0 (if (fx= mode 2) (fx+ hm 1) hm))
+        (ffi-write-ptr oh 0 c)
+        (if (and (not (fx= (ffi-read-i32 e 24) 0)) (not (fx= (race-start e c) 0))) -1 0))))
+
+  ;; Publish c and start the race thread; 0 on success.
+  (def- race-start ((e int) (c int)) -> i64 !ffi
+    (ab-st64-rel (+ e 280) c)
+    (ffi-write-ptr e 288 (+ e 280))
+    (ab-st32-rel (+ e 296) 0)
+    (let ((rc (start-thread c-create e 248 race-fn)))
+      (if (fx= rc 0) (progn (ffi-write-i32 e 28 1) 0) -1)))
+
+  ;; Mock stop: count it, signal the race thread, and honor the primed failure.
+  (def- mca-stop ((e int) (h int)) -> i64 !ffi
+    (ffi-write-i32 e 12 (fx+ (ffi-read-i32 e 12) 1))
+    (if (and (not (fx= (ffi-read-i32 e 24) 0)) (not (fx= (ffi-read-i32 e 28) 0)))
+      (ab-st32-rel (+ e 296) 1))
+    (if (not (fx= (ffi-read-i32 e 4) 0)) -1 0))
+
+  ;; Join the stale thread after releasing it, when one is armed.
+  (def- stale-join ((e int)) -> i64 !ffi
+    (if (not (fx= (ffi-read-i32 e 20) 0))
+      (progn (ab-st32-rel (+ e 268) 1) (join-thread c-join e 240) (ffi-write-i32 e 20 0)))
+    0)
+
+  ;; Join the race thread and unpublish its context, when one is running.
+  (def- race-join ((e int)) -> i64 !ffi
+    (if (not (fx= (ffi-read-i32 e 28) 0))
+      (progn (join-thread c-join e 248) (ab-st64-rel (+ e 280) 0) (ffi-write-i32 e 28 0)))
+    0)
+
+  ;; Mock dispose: the stale callback fires here, inside dispose, on purpose.
+  (def- mca-dispose ((e int) (h int)) -> i64 !ffi
+    (ffi-write-i32 e 16 (fx+ (ffi-read-i32 e 16) 1))
+    (stale-join e)
+    (if (not (fx= (ffi-read-i32 e 24) 0)) (race-join e))
+    0)
+
+  ;; CoreAudio manager env: f[8] at 0, manager at 32, threads and args from 240,
+  ;; platform ops at 312, then thread scratch.
+  (def-c-fixture ns-ca-mgr-new "ns_ca_mgr_new" ((hm u32) (tmo u64) (race i32)) c-ptr !ffi
+    (let ((e (c-calloc 1 1104)))
+      (if (= e 0)
+        0
+        (progn
+          (ctx)
+          (ffi-write-i32 e 24 race)
+          (write-fields! ffi-write-ptr e (312 e)
+            (320 (ffi-callback mca-create ((u c-ptr) (c c-ptr) (r u32) (m u32) (a c-ptr) (b c-ptr) (d c-ptr)) -> i32))
+            (328 (ffi-callback mca-stop ((u c-ptr) (h c-ptr)) -> i32))
+            (336 (ffi-callback mca-dispose ((u c-ptr) (h c-ptr)) -> i32)))
+          (c-cam-init (+ e 32) (+ e 312) hm 2 0 tmo)
+          e))))
+
+  ;; Free a manager env after joining any thread the test left running.
+  (def-c-fixture ns-ca-mgr-free "ns_ca_mgr_free" ((e c-ptr)) void !ffi
+    (if (= e 0)
+      0
+      (progn
+        (stale-join e)
+        (if (not (fx= (ffi-read-i32 e 28) 0)) (ab-st32-rel (+ e 296) 1))
+        (race-join e)
+        (c-free e)
+        0)))
+
+  ;; Wait until the stale thread arms itself.
+  (def- wait-armed ((e int)) -> i64 !ffi
+    (if (fx= (ab-ld32-acq (+ e 264)) 0) (progn (fixture-pause) (wait-armed e)) 0))
+
+  ;; Arm a stale callback on the active context.
+  (def-c-fixture ns-ca-mgr-spawn-stale "ns_ca_mgr_spawn_stale" ((e c-ptr)) i32 !ffi
+    (if (= e 0)
+      -1
+      (progn
+        (ffi-write-ptr e 256 (ffi-read-ptr e 168))
+        (ffi-write-i32 e 264 0) (ffi-write-i32 e 268 0) (ffi-write-i32 e 272 0)
+        (if (not (fx= (start-thread c-create e 240 stale-fn) 0))
+          -1
+          (progn (wait-armed e) (ffi-write-i32 e 20 1) 0)))))
+
+  ;; Stale result and race call count, through atomic loads.
+  (def-c-fixture ns-ca-mgr-atomic-info "ns_ca_mgr_atomic_info" ((e c-ptr) (o c-ptr)) void !ffi
+    (ffi-write-u64 o 0 (signed-u32 (ab-ld32-acq (+ e 272))))
+    (ffi-write-u64 o 8 (ab-ld64-rlx (+ e 304)))
+    0))

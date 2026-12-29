@@ -1,0 +1,55 @@
+;;; tests/audio_rt/native_shim_bridge_mods/bridge_aa_manager.aln -- AAudio manager mocks and kernel selectors.
+
+(module native_shim_bridge_mods.bridge_aa_manager
+  (import driver_common :only (slot! write-fields! def-c-fixture))
+  (import native_shim_bridge_mods.bridge_ffi)
+  (import native_shim_bridge_mods.bridge_context)
+
+  (def- w-aa-wait ((u int) (s int) (c i64) (n int) (t int)) -> i64 !ffi (s-aa-wait u s c n t))
+
+  ;; Kernel selector that caps frames at 64 for a 96 kHz reopen.
+  (def- select-alt ((u int) (eff i64) (out int)) -> i64 !ffi
+    (ffi-memcpy out (ns-vt 0) 144)
+    (if (fx= eff 96000) (slot! out 4 (ffi-callback w-64 () -> u32)))
+    0)
+  (def- fail-sel ((u int) (eff i64) (out int)) -> i64 !ffi -1)
+
+  ;; Mock AAudio open. Mode 2 models the state-race stream at 0xAA44.
+  (def- maa-open ((e int) (c int) (rr i64) (ch i64) (hm i64) (info int) (os int)) -> i64 !ffi
+    (ffi-write-i32 e 36 (fx+ (ffi-read-i32 e 36) 1))
+    (if (fx= (ffi-read-i32 e 28) 2) (ffi-write-i32 e 8 2))
+    (write-fields! ffi-write-i32 info (0 2) (4 (if (fx= (ffi-read-i32 e 28) 2) rr (ffi-read-i32 e 4)))
+      (8 ch) (24 (ffi-read-i32 e 0)))
+    (ffi-write-ptr os 0 (if (fx= (ffi-read-i32 e 28) 2) 43620 c))
+    0)
+
+  ;; AAudio manager env: f[14] at 0, last wait timeout at 56, manager at 64, ops at 352.
+  (def-c-fixture ns-aa-mgr-new "ns_aa_mgr_new" ((m i32) (er u32) (gt u64) (st u64)) c-ptr !ffi
+    (let ((e (c-calloc 1 416)))
+      (if (= e 0)
+        0
+        (progn
+          (ctx)
+          (write-fields! ffi-write-i32 e (28 m) (4 er) (0 256) (8 (if (fx= m 1) 2 4)) (32 10))
+          (write-fields! ffi-write-ptr e (352 e)
+            (360 (ffi-callback maa-open ((u c-ptr) (c c-ptr) (r u32) (h u32) (m u32) (a c-ptr) (b c-ptr)) -> i32))
+            (368 (ffi-callback w-aa-start ((u c-ptr) (s c-ptr)) -> i32))
+            (376 (ffi-callback w-aa-gstate ((u c-ptr) (s c-ptr)) -> i32))
+            (384 (ffi-callback w-aa-rstop ((u c-ptr) (s c-ptr)) -> i32))
+            (392 (ffi-callback w-aa-wait ((u c-ptr) (s c-ptr) (c i32) (n c-ptr) (t i64)) -> i32))
+            (400 (ffi-callback w-aa-close ((u c-ptr) (s c-ptr)) -> i32)))
+          (c-aam-init (+ e 64) (+ e 352) 512 2 0 gt st)
+          e))))
+
+  ;; Selector pointer for sk: 1 alternate, 2 failing (start only), else none.
+  (def- selector ((sk i64) (poll bool)) -> int !ffi
+    (cond
+      ((fx= sk 1) (ffi-callback select-alt ((u c-ptr) (r u32) (o c-ptr)) -> i32))
+      ((and (fx= sk 2) (not poll)) (ffi-callback fail-sel ((u c-ptr) (r u32) (o c-ptr)) -> i32))
+      (t 0)))
+
+  ;; Start or restart the mock AAudio manager with the base kernel.
+  (def-c-fixture ns-aa-mgr-start "ns_aa_mgr_start" ((e c-ptr) (sr u32) (sk i32)) i32 !ffi
+    (c-aam-start (+ e 64) (ns-vt 0) sr (selector sk nil) 0 0 0))
+  (def-c-fixture ns-aa-mgr-poll "ns_aa_mgr_poll" ((e c-ptr) (sr u32) (sk i32)) i32 !ffi
+    (c-aam-poll (+ e 64) (ns-vt 0) sr (selector sk t) 0 0 0)))

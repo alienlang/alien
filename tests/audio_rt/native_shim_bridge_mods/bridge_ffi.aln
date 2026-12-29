@@ -1,0 +1,37 @@
+;;; tests/audio_rt/native_shim_bridge_mods/bridge_ffi.aln -- C ABI declarations for libc, the atomics, the native cores, and the spy leaves.
+
+(module native_shim_bridge_mods.bridge_ffi
+  (import driver_common :only (memory-api pthread-api atomic-context-api))
+
+  ;; Extern bindings are never module-qualified, so there is nothing to export.
+  (memory-api c-calloc c-free)
+  (pthread-api c-create c-join)
+  (extern-c c-nanosleep "nanosleep" ((q c-ptr) (r c-ptr)) -> i32)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-strcmp "strcmp" ((a c-ptr) (b c-str)) -> i32)
+  (atomic-context-api)
+  (extern-c ab-xadd32 "ab_xadd32_rlx" ((p c-ptr) (d i64)) -> i64)
+  (extern-c ab-ld64-acq "ab_ld64_acq" ((p c-ptr)) -> i64)
+  (extern-c ab-ld64-rlx "ab_ld64_rlx" ((p c-ptr)) -> i64)
+  (extern-c ab-st64-rel "ab_st64_rel" ((p c-ptr) (v i64)) -> i64)
+  (extern-c ab-xadd64 "ab_xadd64_rlx" ((p c-ptr) (d i64)) -> i64)
+  (extern-c c-ca-render "adsp_ca_render_callback" ((c c-ptr) (f c-ptr) (t c-ptr) (n u32) (a c-ptr) (b c-ptr)) -> i32)
+  (extern-c c-aa-cb "adsp_aa_data_callback" ((c c-ptr) (b c-ptr) (n i32)) -> i32)
+  (extern-c c-cam-init "adsp_ca_manager_init" ((m c-ptr) (o c-ptr) (h u32) (s u32) (v u32) (t u64)) -> void)
+  (extern-c c-aam-init "adsp_aa_manager_init" ((m c-ptr) (o c-ptr) (h u32) (s u32) (v u32) (g u64) (t u64)) -> void)
+  (extern-c c-aam-start "adsp_aa_manager_start_or_restart"
+            ((m c-ptr) (v c-ptr) (r u32) (s c-ptr) (u c-ptr) (p c-ptr) (q c-ptr)) -> i32)
+  (extern-c c-aam-poll "adsp_aa_manager_poll_teardown"
+            ((m c-ptr) (v c-ptr) (r u32) (s c-ptr) (u c-ptr) (p c-ptr) (q c-ptr)) -> i32)
+  (extern-c c-prod-try "adsp_producer_try_enter" ((g c-ptr)) -> i32)
+  (extern-c c-prod-leave "adsp_producer_leave" ((g c-ptr)) -> void)
+  (extern-c c-sr-proc "adsp_swap_rack_process" ((r c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32)
+  (extern-c c-sr-push "adsp_swap_rack_push_events" ((r c-ptr) (e c-ptr) (n u32)) -> i32)
+  (extern-c s-aa-wait "atcb_aa_wait" ((u c-ptr) (s c-ptr) (c i64) (n c-ptr) (t i64)) -> i64)
+  (extern-c s-fill2 "atcb_fill2" ((a c-ptr) (b c-ptr) (n i64) (x f32) (y f32)) -> i64)
+  (extern-c s-swap-ip "atcb_swap_ip" ((a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (n i64) (k i64)) -> i64)
+  (extern-c s-ds "atcb_ds_proc" ((s c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (n i64)) -> i64)
+  (extern-c s-add-q2 "atcb_add_q2" ((a c-ptr) (b c-ptr) (n i64)) -> i64)
+  (extern-c s-add-qn "atcb_add_qn" ((a c-ptr) (n i64)) -> i64)
+  (extern-c s-val-spy "atcb_val_spy" ((a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (e c-ptr) (f c-ptr) (n i64)) -> i64)
+  (extern-c s-fill1 "atcb_fill1" ((a c-ptr) (n i64) (v f32)) -> i64))

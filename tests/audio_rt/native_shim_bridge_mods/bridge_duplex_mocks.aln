@@ -1,0 +1,25 @@
+;;; tests/audio_rt/native_shim_bridge_mods/bridge_duplex_mocks.aln -- capture, AAudio read, and xrun mocks for direct duplex inits.
+
+(module native_shim_bridge_mods.bridge_duplex_mocks
+  (import driver_common :only (def-c-fixture))
+  (import native_shim_bridge_mods.bridge_context)
+
+  ;; Zero capture channels c..nc for nf frames.
+  (def- zero-chans ((cp int) (c i64) (nc i64) (nf i64)) -> i64 !ffi
+    (if (fx>= c nc)
+      0
+      (progn (ffi-memset (ffi-read-ptr cp (fx* c 8)) 0 (fx* nf 4))
+             (zero-chans cp (fx+ c 1) nc nf))))
+
+  ;; Silent CoreAudio duplex capture pull.
+  (def- dca-pull ((u int) (nf i64) (ts int) (cp int) (nc i64)) -> i64 !ffi
+    (zero-chans cp 0 nc nf)
+    0)
+
+  ;; Mock pointers for direct duplex inits: 0 capture pull, 1 AAudio read, else xrun.
+  (def-c-fixture ns-fn "ns_fn" ((k i32)) c-ptr !ffi
+    (ctx)
+    (cond
+      ((fx= k 0) (ffi-callback dca-pull ((u c-ptr) (n u32) (t c-ptr) (c c-ptr) (m u32)) -> i32))
+      ((fx= k 1) (ffi-callback w-dmi-read ((u c-ptr) (s c-ptr) (d c-ptr) (n i32)) -> i32))
+      (t (ffi-callback w-dmi-xrun ((u c-ptr) (s c-ptr)) -> i32)))))

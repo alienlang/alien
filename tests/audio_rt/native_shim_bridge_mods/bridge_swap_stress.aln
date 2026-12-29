@@ -1,0 +1,67 @@
+;;; tests/audio_rt/native_shim_bridge_mods/bridge_swap_stress.aln -- swap-rack render and producer stress threads.
+
+(module native_shim_bridge_mods.bridge_swap_stress
+  (import driver_common :only
+    (finite-f32-bits? start-thread join-thread write-fields! def-c-fixture))
+  (import native_shim_bridge_mods.bridge_ffi)
+  (import native_shim_bridge_mods.bridge_worker_common :only (memcheck-run? fixture-next))
+
+  ;; Swap-rack RT loop: render 32 frames and flag any error or non-finite sample.
+  (def- ss-rt-loop ((h int) (memcheck bool) (i i64)) -> int !ffi
+    (if (not (fx= (ab-ld32-acq (+ h 8)) 0))
+      0
+      (progn
+        (if (or (not (fx= (c-sr-proc (ffi-read-ptr h 0) (+ h 1056) (+ h 1088) 32) 0))
+                (not (finite-f32-bits? (ffi-read-u32 h 544))) (not (finite-f32-bits? (ffi-read-u32 h 924))))
+          (ab-st32-rel (+ h 12) 1))
+        (ss-rt-loop h memcheck (fixture-next memcheck i)))))
+
+  ;; Fill the stress inputs and channel arrays, then render until stop.
+  (def- ss-fill ((h int) (i i64)) -> i64 !ffi
+    (if (fx>= i 64)
+      0
+      (progn (ffi-write-f32 h (fx+ 32 (fx* i 4)) 0.25)
+             (ffi-write-f32 h (fx+ 288 (fx* i 4)) -0.25)
+             (ss-fill h (fx+ i 1)))))
+  (def- ss-rt ((h int)) -> int !ffi
+    (ss-fill h 0)
+    (write-fields! ffi-write-ptr h (1056 (+ h 32)) (1064 (+ h 288)) (1072 (+ h 32)) (1080 (+ h 288))
+      (1088 (+ h 544)) (1096 (+ h 800)))
+    (ss-rt-loop h (memcheck-run?) 0))
+
+  ;; Swap-rack producer loop: push one parameter event at a time until stop.
+  (def- ss-pr-loop ((h int) (memcheck bool) (i i64)) -> int !ffi
+    (if (not (fx= (ab-ld32-acq (+ h 8)) 0))
+      0
+      (progn
+        (c-sr-push (ffi-read-ptr h 0) (+ h 1104) 1)
+        (ss-pr-loop h memcheck (fixture-next memcheck i)))))
+  (def- ss-pr ((h int)) -> int !ffi
+    (ffi-write-u16 h 1104 1) (ffi-write-f64 h 1120 0.5)
+    (ss-pr-loop h (memcheck-run?) 0))
+
+  ;; Start the RT and producer stress threads over rack r.
+  (def-c-fixture ns-swap-stress-start "ns_swap_stress_start" ((r c-ptr)) c-ptr !ffi
+    (let ((h (c-calloc 1 1136)))
+      (if (= h 0)
+        0
+        (progn
+          (ffi-write-ptr h 0 r)
+          (cond
+            ((not (fx= (start-thread c-create h 16 ss-rt) 0))
+             (progn (c-free h) 0))
+            ((fx= (start-thread c-create h 24 ss-pr) 0)
+             h)
+            (t
+             (progn (ab-st32-rel (+ h 8) 1) (join-thread c-join h 16) (c-free h) 0)))))))
+
+  ;; Stop both stress threads and return the RT error flag (1 for a null handle).
+  (def-c-fixture ns-swap-stress-stop "ns_swap_stress_stop" ((h c-ptr)) i32 !ffi
+    (if (= h 0)
+      1
+      (progn
+        (ab-st32-rel (+ h 8) 1)
+        (join-thread c-join h 16) (join-thread c-join h 24)
+        (let ((err (ab-ld32-acq (+ h 12))))
+          (c-free h)
+          err)))))

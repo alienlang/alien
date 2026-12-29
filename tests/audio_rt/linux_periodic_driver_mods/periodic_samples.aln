@@ -1,0 +1,73 @@
+;;; tests/audio_rt/linux_periodic_driver_mods/periodic_samples.aln -- sample recording and full-sort summary oracles.
+
+(module linux_periodic_driver_mods.periodic_samples
+  (export sample-bytes check-stats)
+  (import driver_common :only (fields-match?))
+  (import str :as s)
+  (import linux_periodic_driver_mods.periodic_ffi)
+  (import linux_periodic_driver_mods.periodic_oracle :only (ns-per-second u32-max u64-modulus expect floor-div greater next-seed))
+
+  (defmacro sample-bytes () 48)
+
+  ;; Read a rank from a nonempty sorted list.
+  (def- list-at ((xs (list int)) (i i64)) -> int
+    (if (= i 0) (car xs) (list-at (cdr xs) (- i 1))))
+
+  ;; Write the words of one simulated clock_gettime result.
+  (def- put-clock ((clocks int) (word i64) (ns int)) -> i64 !ffi
+    (ffi-write-u64 clocks word (floor-div ns (ns-per-second)))
+    (ffi-write-u64 clocks (+ word 8) (mod ns (ns-per-second)))
+    0)
+
+  ;; Check the exact sample image before the reducer can obscure a recording error.
+  (def- check-record ((sample int) (clocks int) (release int) (start int) (finish int) (deadline int)
+                      (cpu-start int) (cpu-finish int) (rc i64)) -> i64 !ffi
+    (put-clock clocks 0 start)
+    (put-clock clocks 16 finish)
+    (put-clock clocks 32 cpu-start)
+    (put-clock clocks 48 cpu-finish)
+    (expect (= (c-record sample (sample-bytes) clocks 64 release deadline rc) 0) "record status")
+    (expect (and (fields-match? = ffi-read-u64 sample (0 release) (8 start) (16 finish) (24 deadline)
+                   (32 (greater 0 (- cpu-finish cpu-start))))
+                 (= (ffi-read-u32 sample 40) (mod rc (+ (u32-max) 1))))
+            "sample fields"))
+
+  ;; Mix backward clocks, deadline equality, duplicate durations and unsigned extremes.
+  (def- fill-samples ((samples int) (clocks int) (n i64) (i i64) (seed int) (execs (list int))
+                      (jitter int) (cpu int) (missed i64) (errors i64)) -> (vec int) !ffi
+    (if (= i n)
+      (if (= n 0)
+        (vec 0 0 0 0 0 0 0 0)
+        (let ((sorted (s/sort-ints execs)))
+          (vec (car sorted) (list-at sorted (fx/ n 2)) (list-at sorted (fx/ (fx* 99 n) 100))
+               (list-at sorted (fx- n 1)) jitter (mod cpu (u64-modulus)) missed errors)))
+      (let* ((x (next-seed seed))
+             (release (if (= (mod i 5) 0) x (mod x 101)))
+             (start (if (= (mod i 3) 0) 0 (mod x 99)))
+             (finish (cond ((= (mod i 4) 0) x) ((= (mod i 4) 1) 0) (t (+ start 17))))
+             (deadline (if (= (mod i 3) 0) finish (greater 0 (- finish 1))))
+             (cpu-start (if (= (mod i 2) 0) 0 x))
+             (cpu-finish (if (= (mod i 2) 0) x 0))
+             (rc (if (= (mod i 7) 0) -3 0)))
+        (check-record (ffi-ptr-add samples (* i (sample-bytes))) clocks release start finish deadline cpu-start cpu-finish rc)
+        (fill-samples samples clocks n (+ i 1) x (cons (greater 0 (- finish start)) execs)
+                      (greater jitter (- start release)) (+ cpu (greater 0 (- cpu-finish cpu-start)))
+                      (+ missed (if (> finish deadline) 1 0)) (+ errors (if (= rc 0) 0 1))))))
+
+  ;; Compare each summary word independently of the leaf's scratch permutation.
+  (def- check-summary ((sum int) (want (vec int)) (i i64)) -> i64 !ffi
+    (if (= i 8)
+      0
+      (let ((labels (vec "execution minimum" "p50 rank" "p99 rank" "execution maximum"
+                         "wake jitter" "total CPU" "missed deadlines" "callback errors")))
+        (expect (= (ffi-read-u64 sum (* i 8)) (at want i)) (at labels i))
+        (check-summary sum want (+ i 1)))))
+
+  ;; Check bounds before reduction, as well as all metrics on the exact-length sample prefix.
+  (def check-stats ((n i64) (seed int) (samples int) (clocks int) (execs int) (sum int) (scratch int)) -> i64 !ffi
+    (let ((want (fill-samples samples clocks n 0 seed nil 0 0 0 0))
+          (bytes (* n (sample-bytes))))
+      (ffi-memset sum 165 64)
+      (expect (= (c-stats samples bytes n execs sum scratch) 0) "stats status")
+      (check-summary sum want 0)
+      (expect (= (c-stats samples (- bytes 1) n execs sum scratch) -1) "short stats slice"))))

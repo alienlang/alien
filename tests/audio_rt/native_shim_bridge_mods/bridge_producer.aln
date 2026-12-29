@@ -1,0 +1,48 @@
+;;; tests/audio_rt/native_shim_bridge_mods/bridge_producer.aln -- the live event producer behind the manager gate.
+
+(module native_shim_bridge_mods.bridge_producer
+  (import driver_common :only
+    (start-owned-thread stop-owned-thread def-c-fixture))
+  (import native_shim_bridge_mods.bridge_ffi)
+  (import native_shim_bridge_mods.bridge_context)
+
+  ;; One producer step inside the producer gate: position, then push one event.
+  (def- prod-step ((p int)) -> i64 !ffi
+    (if (fx= (c-prod-try (ffi-read-ptr p 0)) 0)
+      0
+      (let ((sl (ab-ld64-rlx (ffi-read-ptr p 8))))
+        (ffi-write-i32 p 224 0)
+        (if (and (not (= sl 0))
+                 (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr p 128) sl (+ p 224)) 0))
+          (progn
+            (ffi-write-i32 p 192 (ffi-read-u32 p 224))
+            (if (fx= (call-c-fn (c-fn (c-ptr c-ptr u32) -> i32) (ffi-read-ptr p 136) sl (+ p 184) 1) 0)
+              (ab-xadd64 (+ p 168) 1))))
+        (c-prod-leave (ffi-read-ptr p 0))
+        0)))
+
+  ;; Live producer loop: one parameter event per millisecond until stop.
+  (def- prod-loop ((p int)) -> int !ffi
+    (if (not (fx= (ab-ld32-acq (+ p 160)) 0))
+      0
+      (progn (prod-step p) (c-nanosleep (+ p 208) 0) (prod-loop p))))
+  (def- prod-fn ((p int)) -> int !ffi
+    (ffi-write-u16 p 184 1) (ffi-write-f64 p 200 0.5)
+    (ffi-write-i64 p 208 0) (ffi-write-i64 p 216 1000000)
+    (prod-loop p))
+
+  ;; Start the live producer over the manager gate, slab slot, and base kernel.
+  (def-c-fixture ns-ca-mgr-start-prod "ns_ca_mgr_start_prod" ((e c-ptr)) c-ptr !ffi
+    (if (= e 0)
+      0
+      (start-owned-thread (p (c-calloc 1 232)) c-create c-free 176 prod-fn
+        (ffi-write-ptr p 0 (+ e 64)) (ffi-write-ptr p 8 (+ e 192))
+        (ffi-memcpy (+ p 16) (ns-vt 0) 144))))
+
+  ;; Relaxed count of successful producer pushes.
+  (def-c-fixture ns-prod-pushes "ns_prod_pushes" ((p c-ptr)) u64 !ffi
+    (if (= p 0) 0 (ab-ld64-rlx (+ p 168))))
+
+  ;; Stop, join, and free the producer.
+  (def-c-fixture ns-prod-stop "ns_prod_stop" ((p c-ptr)) void !ffi
+    (stop-owned-thread c-join c-free ab-st32-rel p 160 176)))
