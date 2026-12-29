@@ -5,6 +5,7 @@
   (import touch.ui :as ui)
   (import touch.codec :as cod)
   (import touch.layout :as lay)
+  (import touch.reconcile :as rec)
   (import touch.app :as app)
   (import result :as res)
   (import wave1a_mods.common)
@@ -107,6 +108,74 @@
       ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
       ((res/Ok pr) pr)))
 
+  ;; Find node-id bound to handler-id hid in BpOp list.
+  (def- find-tap-nid ((ops (list cod/BpOp)) (hid i64)) -> i64
+    (if (null ops)
+      0
+      (match (car ops)
+        ((cod/BpBindEvent nid _ h) (if (= h hid) nid (find-tap-nid (cdr ops) hid)))
+        (_ (find-tap-nid (cdr ops) hid)))))
+
+  ;; Verify D330 M-b: render-row returning (res/Err 0) on either root or presentation stack preserves Err 0
+  ;; without wiping the committed root or presentation stack.
+  (def- test-layout-err-zero-preserved () -> i64
+    (let* ((init0 (lambda () -> i64 0))
+           (upd0 (lambda ((st i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
+                   (if (= (cod/amevrecord-kind ev) (p/AM-EV-TAP))
+                     (res/Ok (cons (cod/amevrecord-handler-id ev) nil))
+                     (res/Ok (cons st nil)))))
+           (view0 (lambda ((_st i64)) -> ui/ViewTree
+                    (let ((b1 (ui/v-button 10 (ui/style-with-size (ui/default-style) 100 40) "FailRoot" 1))
+                          (b2 (ui/v-button 11 (ui/style-with-size (ui/default-style) 100 40) "FailPres" 2))
+                          (lr (ui/v-lazy-list 12 (ui/style-with-size (ui/default-style) 300 120) 1 4 40 1 1 0 0 0))
+                          (lp (ui/v-lazy-list 20 (ui/style-with-size (ui/default-style) 300 120) 2 4 40 1 1 0 0 0)))
+                      (ui/make-view-tree
+                        (res/Some (ui/v-vstack 1 (ui/style-with-size (ui/default-style) 320 480) (list b1 b2 lr)))
+                        (list (ui/make-presententry 1 (ui/v-vstack 2 (ui/style-with-size (ui/default-style) 320 480)
+                                                                   (list lp))
+                                                    (p/AM-PRES-NAV) "Modal"))))))
+           (rrow0 (lambda ((st i64) (lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+                    (cond
+                      ((and (= st 1) (= lid 1)) (res/Err 0))
+                      ((and (= st 2) (= lid 2)) (res/Err 0))
+                      (t (res/Ok (ui/v-text idx (ui/default-style) (cat "r-" (str idx))))))))
+           (sp (app/make-appspec init0 upd0 view0 (res/Some rrow0) lay/default-measure-text))
+           (rt0 (match (app/app-init-profile (p/AM-PROFILE-UI-V1) sp)
+                  ((res/Ok r) r)
+                  ((res/Err e) (error (cat "FAIL: UI_V1 init err=" (str e))))))
+           (vp (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 0 16 5120 7680 0 0 1 ""))
+           (b-vp (match (cod/encode-amev-profile (p/AM-PROFILE-UI-V1) (cod/make-amevpacket 0 0 0 (list vp)))
+                   ((res/Ok b) b)
+                   ((res/Err e) (error (str e)))))
+           (s0 (match (app/app-step rt0 b-vp) ((res/Ok pr) pr) ((res/Err e) (error (str e)))))
+           (ops0 (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr s0))))
+           (nid1 (find-tap-nid ops0 1))
+           (nid2 (find-tap-nid ops0 2))
+           (rt1 (match (app/app-commit (car s0) (app/patchenvelope-pending-token (cdr s0)))
+                  ((res/Ok r) r)
+                  ((res/Err e) (error (str e)))))
+           (vep (app/appruntime-committed-view-epoch rt1))
+           (fseq (app/appruntime-committed-frame-seq rt1))
+           (b-r (match (cod/encode-amev-profile (p/AM-PROFILE-UI-V1)
+                         (cod/make-amevpacket 0 vep fseq
+                           (list (cod/make-amevrecord (p/AM-EV-TAP) nid1 1 0 0 0 0 vep 0 0 ""))))
+                  ((res/Ok b) b) ((res/Err e) (error (str e)))))
+           (b-p (match (cod/encode-amev-profile (p/AM-PROFILE-UI-V1)
+                         (cod/make-amevpacket 0 vep fseq
+                           (list (cod/make-amevrecord (p/AM-EV-TAP) nid2 2 0 0 0 0 vep 0 0 ""))))
+                  ((res/Ok b) b) ((res/Err e) (error (str e)))))
+           (snap1 (app/appruntime-committed-snapshot rt1)))
+      (progn
+        (assert-true (res/some-p (rec/treesnapshot-root snap1)) "committed root mounted before Err 0")
+        (assert-eq (len (rec/treesnapshot-present-stack snap1)) 1 "committed pres mounted before Err 0")
+        (match (app/app-step rt1 b-r)
+          ((res/Ok _) (assert-true nil "root render-row Err 0 must not stage UI wipe"))
+          ((res/Err e) (assert-eq e 0 "root render-row Err 0 preserved")))
+        (match (app/app-step rt1 b-p)
+          ((res/Ok _) (assert-true nil "pres render-row Err 0 must not stage pres wipe"))
+          ((res/Err e) (assert-eq e 0 "pres render-row Err 0 preserved")))
+        0)))
+
   ;; Verify AppRuntime bootstrap, text-rev rejection/corrective emit, abort/recovery, scroll_gen, and quarantine.
   (def test-app-state-machine () -> i64
     (let* ((spec (app/make-appspec demo-init demo-update demo-view
@@ -171,4 +240,5 @@
         (assert-eq (app/appruntime-committed-frame-seq rt11) 2 "quarantine keeps frame_seq")
         (assert-eq (app/appruntime-committed-view-epoch rt12) 3 "req-reset bumped epoch==3")
         (assert-eq (app/appruntime-committed-frame-seq rt12) 1 "req-reset reset frame==1")
+        (test-layout-err-zero-preserved)
         0))))
