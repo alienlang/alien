@@ -1,7 +1,10 @@
 ;;; Exercise the large ADMV fallback in its own process so the snapshot fits in the Wasm32 heap.
+;;; Also check the largest row count and the largest finished graph that fit the ADMH lane limit.
 
 (import result :as res)
+(import db.vector :as dv)
 (import db_mobile.vector :as vc)
+(import db_mobile.vector_seg :as vs)
 
 ;; Bind successful results in order, failing the current check on the first error.
 (defmacro with-ok (bindings body)
@@ -35,6 +38,64 @@
                   (above (vc/vec-put below 4091 (vec-make 4096 0.25) (vc/make-vectoken 4091 1))))
           (check-admv-export-size above 4091 67125144))))))
 
-;; Return zero only when the over-limit snapshot has the expected wire bytes.
+;; Append header words, then the CRC of all of them.
+(def- seal-words ((words (list i64)) (sb !strbuf)) -> str
+  (if (null words)
+    (let ((body (strbuf-to-str sb))) (cat body (bytes-u32 (bytes-crc32c body 0 (len body)))))
+    (seal-words (cdr words) (strbuf-push-u32! sb (car words)))))
+
+;; Seal the ADMH header of n dim-1 rows on level 0, with the default M of 16.
+(def- level-zero-header ((n i64)) -> str
+  (seal-words (list 1 1 1 1 0 16 100 0 0 n n 80 0 0 0 0 0 0 0)
+              (strbuf-push-str! (strbuf-new 84) (vs/ADMH-MAGIC))))
+
+;; Readers count one upper block of 17 lanes even when no row has an upper level. With 33 lanes a
+;; row, that block takes 508400 rows over 2^24 lanes, so the export preflight must refuse them too.
+(def- admh-graph-lane-boundary-p () -> bool
+  (and (vs/admv-preflight-admh-p 508399 1 67108864)
+       (with-ok ((hdr (vs/admv-peek-header (level-zero-header 508399))))
+         (fx= (vs/admvheader-n-nodes hdr) 508399))
+       (not (vs/admv-preflight-admh-p 508400 1 67108864))
+       (match (vs/admv-peek-header (level-zero-header 508400))
+         ((res/Err e) (fx= (vc/vec-err-code e) (vc/vec-err-code (vc/VecBadSegment))))
+         ((res/Ok _) nil))))
+
+;; Number the rows from one.
+(def- ordinal-pks ((i i64) (n i64) (pks (!vec i64))) -> (vec i64)
+  (if (fx>= i n) pks (ordinal-pks (fx+ i 1) n (vec-set pks i (fx+ i 1)))))
+
+;; Give the first `tall` of n rows level 63 and the others level 62.
+(def- tall-levels ((i i64) (n i64) (tall i64) (levels !i32-vec)) -> i32-vec
+  (if (fx>= i n) levels
+    (tall-levels (fx+ i 1) n tall (i32-vec-set levels i (if (fx< i tall) 63 62)))))
+
+;; Encode a shard of 1024 dim-1 rows with M = 255 and utot upper blocks. It has the levels of a real build but no
+;; edges. A row takes 511 lanes and an upper block 256, so 63492 blocks bring the graph to exactly 2^24 lanes.
+(def- encode-tall-shard ((utot i64) (graph i32-vec)) -> (res/Result str vc/VecErr)
+  (let* ((levels (tall-levels 0 1024 (fx- utot 63488) (i32-vec-make 1024 62)))
+         (h (dv/make-hnswindex (dv/VecDistL2) 1 255 1 63 0 1024 1024 0 0 1.0 2.0 (f32-vec-make 8192 0.0)
+              (f64-vec-make 1024 0.0) levels (u8-vec-make 1024 0) (i32-vec-make 1024 0) utot utot graph 42
+              8 511 512 2048 5644 6673 (fx+ 523264 (fx* utot 256)) (u8-vec-make 0 0) (u8-vec-make 0 0))))
+    (vs/admv-encode-shard 1 1 (vc/MetricL2) 1 (vc/vec-shard-make 1 h (ordinal-pks 0 1024 (vec-make 1024 0)) (map) 1024)
+                          (map))))
+
+;; True iff the writer refused the graph as too large.
+(def- over-capacity-p ((r (res/Result str vc/VecErr))) -> bool
+  (match r
+    ((res/Err e) (fx= (vc/vec-err-code e) (vc/vec-err-code (vc/VecCapacityExceeded))))
+    ((res/Ok _) nil)))
+
+;; Writers must count the finished graph as readers do. The graph that fills the limit encodes and reopens, one more
+;; upper block is refused, and so is a block count whose lane total overflows. The slab has room for the extra block,
+;; so a writer that doesn't check returns a segment here instead of reading past the end.
+(def- finished-graph-boundary-p () -> bool
+  (let ((graph (i32-vec-make 16777472 0)))
+    (and (with-ok ((raw (encode-tall-shard 63492 graph)) (ix (vs/admv-decode raw)))
+           (and (fx= (bytes-u32-at raw 72) 63492) (fx= (vs/admv-index-live-count ix) 1024)))
+         (over-capacity-p (encode-tall-shard 63493 graph))
+         (over-capacity-p (encode-tall-shard 576460752303423488 graph)))))
+
+;; Return zero only when both graph limits hold and the over-limit snapshot has the expected wire bytes.
 (def main () -> i64
-  (if (admv-export-size-boundary-p) 0 1))
+  (cond ((not (admh-graph-lane-boundary-p)) 2) ((not (finished-graph-boundary-p)) 3)
+        ((admv-export-size-boundary-p) 0) (t 1)))
