@@ -2993,7 +2993,7 @@
   (list (cons "cpu" '(0 28 47 61 70))
         (cons "pure_gpu"
               '(0 3 23 27 30 32 40 42 43 46 47 48 50 51 52 53 54 55 56
-                57 59 61 63 64 66 67 69 71 76 78 81 82))))
+                57 59 61 63 64 66 67 69 71 76 78 81 83))))
 
 ;; Sections split into parts named <base>_a.._z, <base>_aa.._zz: (base . parts). Together the parts run every check once.
 (def- section-parts () -> (list (pair str i64))
@@ -3328,7 +3328,12 @@
               ("tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_test.aln" "--quick") "M18_FLASH_XFORM_TRACE_OK")
              ("Wave 8D NCCL/TP4/EP8/8GPU freestanding Typed Alien-S leaves (m18_w8d_nccl_tp_ep_fs_test)" "runtime_leaves" "m18_w8d_nccl_tp_ep_fs_test" ok)
              ("Wave 8D bounded teardown & no-ncclCommDestroy probes (m18_w8d_teardown_probes_test)" "runtime_leaves" "m18_w8d_teardown_probes_test" ok)
-             ("Wave C8B Conv1D/TTS/Whisper/Omni/Omni-Talker freestanding leaves (m18_c8b)" "ffi/host_leaves" "m18_c8b_audio_omni_tts_fs_test" ok)
+             ("Wave C8B Conv1D/TTS/Whisper/Omni/Omni-Talker freestanding leaves -- audit & non-PTX (m18_c8b)" raw
+              ("--lib-dir" "tests/ml/ffi" "tests/ml/ffi/host_leaves/m18_c8b_audio_omni_tts_fs_test.aln" "--part" "audit")
+              "M18_C8B_AUDIO_OMNI_TTS_FS_OK")
+             ("Wave C8B Conv1D/TTS/Whisper/Omni/Omni-Talker freestanding leaves -- caller & frame trace (m18_c8b)" raw
+              ("--lib-dir" "tests/ml/ffi" "tests/ml/ffi/host_leaves/m18_c8b_audio_omni_tts_fs_test.aln" "--part" "trace")
+              "M18_C8B_AUDIO_OMNI_TTS_FS_OK")
              ("MXFP4 quantizer PTX against the reference (m18_mxfp4_quant_ptx_exec_test)" raw
               ("--lib-dir" "ext/ml/kernels" "tests/ml/gpu/m18_mxfp4_quant_ptx_exec_test.aln") "M18_MXFP4_QUANT_PTX_EXEC_ALL_PASSED")
              ("How this runner plans a run, what it starts, and how it ends its suites (suite_runner_test)" raw

@@ -995,9 +995,31 @@
             (and (fx= (at rr 0) 0) (s/contains (at rr 1) marker)))
       t)))
 
-;; Run Gate 5a (non-PTX -Werror), Gate 5b (caller driver + Memcheck), PTX overlay emission, and
-;; Gate 5c (frame guards + plain/PTX call-frame traces) concurrently across a bounded monitored actor pool.
-(def- run-e2e-caller! ((ub (pair str (list str))) (al str) (vf str) (tmp str))
+;; Parse optional CLI `--part all|audit|trace` (default "all"); fail closed on unknown flags or values.
+(def- parse-part-arg ((args (list str))) -> str
+  (cond
+    ((null args) "all")
+    ((and (equal (car args) "--part") (not (null (cdr args))) (null (cdr (cdr args)))
+          (or (equal (car (cdr args)) "all") (equal (car (cdr args)) "audit") (equal (car (cdr args)) "trace")))
+     (car (cdr args)))
+    (t (error (cat "m18_c8b_audio_omni_tts_fs_test FAIL: invalid args: " (string-join args " ")
+                   " (expected [--part all|audit|trace])")))))
+
+;; Run Gate 5a alone (non-PTX gcc/clang -Werror with and without C8B) using rb/cpu-leaf-defs directly
+;; without building unused leaf .o files.
+(def- run-gate5a-nonptx! ((tmp str) (ub (pair str (list str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((defs (cons "-DALIEN_ML_NO_GEN_MSL=1" (rb/cpu-leaf-defs)))
+         (no-c8b (drop-c8b-flag defs nil))
+         (ccs (resolve-nonptx-ccs (list "gcc" "clang")))
+         (jobs (gate5-jobs))
+         (tasks (nonptx-tasks ccs tmp defs no-c8b)))
+    (run-gate5-pool! tasks (make-map) (make-map) 0 jobs nil nil ub tmp defs nil nil)
+    (print-nonptx-summary! ccs)))
+
+;; Run Gate 5 (optionally including Gate 5a non-PTX -Werror), Gate 5b (caller driver + Memcheck),
+;; PTX overlay emission, and Gate 5c (frame guards + plain/PTX call-frame traces) concurrently across
+;; a bounded monitored actor pool.
+(def- run-e2e-caller! ((ub (pair str (list str))) (al str) (vf str) (tmp str) (with-nonptx bool))
     -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((ldir (sh/path-join tmp "e2e_leaves"))
          (_mk (sh/mkdir-p ldir))
@@ -1007,7 +1029,7 @@
                   (list "-x" "c" "ext/ml/rt_metal_ops.m" "-x" "none") nil))
          (defs (only-defs rflags nil))
          (no-c8b (drop-c8b-flag defs nil))
-         (ccs (resolve-nonptx-ccs (list "gcc" "clang")))
+         (ccs (if with-nonptx (resolve-nonptx-ccs (list "gcc" "clang")) nil))
          (have-trace (or (not (null metal)) (not (null (sh/which "readelf")))))
          (trace-objs (if have-trace (trace-fixtures/build-shared-trace-objs! al vf tmp) nil))
          (jobs (gate5-jobs))
@@ -1018,19 +1040,52 @@
                           (list (G5FrameTrace "c8b_frame_trace" ub tmp rflags metal nil
                                               (str (car trace-objs)) (str (cdr trace-objs))))
                           nil)
-                        (nonptx-tasks ccs tmp defs no-c8b)
+                        (if with-nonptx (nonptx-tasks ccs tmp defs no-c8b) nil)
                         (list (G5FrameGuards "c8b_frame_guards" (car ub) al tmp rflags))))
          (vg (run-gate5-pool! tasks (make-map) (make-map) 0 jobs nil nil ub tmp rflags metal trace-objs)))
-    (print-nonptx-summary! ccs)
+    (if with-nonptx (print-nonptx-summary! ccs) t)
     (print (cat "[OK] Gate 5b: all 5 real C dispatchers passed launch, upload and error-precedence checks; trapping UBSan covers"
                 " the runtime" (if vg ", Memcheck covers the program" "")))
     (if have-trace
       (print "[OK] Gate 5c: the call-frame trace, capture repeats and generated-image load cleanup match their checks")
       (print "[SKIP] Gate 5c: readelf not found"))
     t))
+
+;; Run Gates 1-4 (3-target audit, binary/shlib leak audit, fail-closed headers, 27-leaf differential oracle).
+(def- run-gates-1-to-4! ((ar str) (al str) (vf str) (cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((o1 (build-and-audit-3targets! ar al vf tmp "rt_c8b_conv1d_leaves"
+                                        "ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln" (c1d-syms)))
+         (o2 (build-and-audit-3targets! ar al vf tmp "rt_c8b_tts_leaves"
+                                        "ext/ml/kernels/rt_core_mods/rt_c8b_tts_leaves.aln" (tts-syms)))
+         (o3 (build-and-audit-3targets! ar al vf tmp "rt_c8b_audio_omni_leaves"
+                                        "ext/ml/kernels/rt_core_mods/rt_c8b_audio_omni_leaves.aln" (ao-syms)))
+         (c1d-ref (build-and-audit-3targets! ar al vf tmp "m18_c8b_conv1d_ref_leaves"
+                                             "tests/ml/ffi/host_leaves/m18_c8b_conv1d_ref_leaves.aln"
+                                             (list "c8bt_c1d_case" "c8bt_c1d_check")))
+         (ao-ref (build-and-audit-3targets! ar al vf tmp "m18_c8b_audio_omni_ref_leaves"
+                                            "tests/ml/ffi/host_leaves/m18_c8b_audio_omni_ref_leaves.aln"
+                                            (list "c8bt_ao_case" "c8bt_ao_check" "c8bt_ao_mel")))
+         (objs (list o1 o2 o3))
+         (src-mt (max-mtime (list "ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln"
+                                  "ext/ml/kernels/rt_core_mods/rt_c8b_tts_leaves.aln"
+                                  "ext/ml/kernels/rt_core_mods/rt_c8b_audio_omni_leaves.aln"
+                                  "ext/ml/kernels/rt_w3_common_leaves.aln") 0)))
+    (print "[OK] Gate 1: All 3 C8B modules (30 exports) verified across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64")
+    (run-synth-binary-auditor-controls!)
+    (audit-fresh-shlib-probe! cc tmp objs)
+    (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+      (if (equal bin "") (print "[SKIP] Gate 2: no daemon selected via ALIEN_ML_RT_BIN")
+        (progn (chk! (cat "missing ALIEN_ML_RT_BIN: " bin) (sh/file-p bin))
+               (audit-built-artifact! bin "main" src-mt))))
+    (audit-built-artifact! "ext/ml/build/libalien_ml_rt.so" "alien_ml_ffi_abi_version" src-mt)
+    (audit-built-artifact! "ext/ml/build/libalien_ml_rt.dylib" "alien_ml_ffi_abi_version" src-mt)
+    (check-fail-closed-headers! cc tmp)
+    (run-diff-oracle! al cc tmp (append objs (list c1d-ref ao-ref (build-tts-oracle! al vf tmp))))))
+
 ;; Main certification entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((_j (gate5-jobs))
+  (let* ((part (parse-part-arg (cdr (sys-argv))))
+         (_j (gate5-jobs))
          (clean (null (sys-lstat "ext/ml/build")))
          (tmp (sh/mktemp-dir "m18_c8b_fs_"))
          (_t (chk! "mktemp-dir failed" (stringp tmp)))
@@ -1040,36 +1095,16 @@
                         (al (find-tool "alien"))
                         (vf (find-tool "alien-ir-verify"))
                         (ub (resolve-trapping-ubsan! tmp))
-                        (cc (car ub))
-                        (o1 (build-and-audit-3targets! ar al vf tmp "rt_c8b_conv1d_leaves"
-                                                       "ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln" (c1d-syms)))
-                        (o2 (build-and-audit-3targets! ar al vf tmp "rt_c8b_tts_leaves"
-                                                       "ext/ml/kernels/rt_core_mods/rt_c8b_tts_leaves.aln" (tts-syms)))
-                        (o3 (build-and-audit-3targets! ar al vf tmp "rt_c8b_audio_omni_leaves"
-                                                       "ext/ml/kernels/rt_core_mods/rt_c8b_audio_omni_leaves.aln" (ao-syms)))
-                        (c1d-ref (build-and-audit-3targets! ar al vf tmp "m18_c8b_conv1d_ref_leaves"
-                                                            "tests/ml/ffi/host_leaves/m18_c8b_conv1d_ref_leaves.aln"
-                                                            (list "c8bt_c1d_case" "c8bt_c1d_check")))
-                        (ao-ref (build-and-audit-3targets! ar al vf tmp "m18_c8b_audio_omni_ref_leaves"
-                                                           "tests/ml/ffi/host_leaves/m18_c8b_audio_omni_ref_leaves.aln"
-                                                           (list "c8bt_ao_case" "c8bt_ao_check" "c8bt_ao_mel")))
-                        (objs (list o1 o2 o3))
-                        (src-mt (max-mtime (list "ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln"
-                                                 "ext/ml/kernels/rt_core_mods/rt_c8b_tts_leaves.aln"
-                                                 "ext/ml/kernels/rt_core_mods/rt_c8b_audio_omni_leaves.aln"
-                                                 "ext/ml/kernels/rt_w3_common_leaves.aln") 0)))
-                   (print "[OK] Gate 1: All 3 C8B modules (30 exports) verified across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64")
-                   (run-synth-binary-auditor-controls!)
-                   (audit-fresh-shlib-probe! cc tmp objs)
-                   (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-                     (if (equal bin "") (print "[SKIP] Gate 2: no daemon selected via ALIEN_ML_RT_BIN")
-                       (progn (chk! (cat "missing ALIEN_ML_RT_BIN: " bin) (sh/file-p bin))
-                              (audit-built-artifact! bin "main" src-mt))))
-                   (audit-built-artifact! "ext/ml/build/libalien_ml_rt.so" "alien_ml_ffi_abi_version" src-mt)
-                   (audit-built-artifact! "ext/ml/build/libalien_ml_rt.dylib" "alien_ml_ffi_abi_version" src-mt)
-                   (check-fail-closed-headers! cc tmp)
-                   (run-diff-oracle! al cc tmp (append objs (list c1d-ref ao-ref (build-tts-oracle! al vf tmp))))
-                   (run-e2e-caller! ub al vf tmp)
+                        (cc (car ub)))
+                   (cond
+                     ((equal part "audit")
+                      (run-gates-1-to-4! ar al vf cc tmp)
+                      (run-gate5a-nonptx! tmp ub))
+                     ((equal part "trace")
+                      (run-e2e-caller! ub al vf tmp nil))
+                     (t
+                      (run-gates-1-to-4! ar al vf cc tmp)
+                      (run-e2e-caller! ub al vf tmp t)))
                    (chk! "a clean checkout must stay clean: this suite created ext/ml/build"
                          (or (not clean) (null (sys-lstat "ext/ml/build"))))
                    (print "M18_C8B_AUDIO_OMNI_TTS_FS_OK")
