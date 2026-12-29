@@ -1,0 +1,81 @@
+;;; tests/multi_target/freestanding/hosts_b/w129_guard_lib.aln
+;;; Wave-129 callee-saved guard SUT: Pure Alien leaves that keep sixteen
+;;; call results live across later calls, so the compiler really has to
+;;; save and restore callee-saved registers on both ISAs at every opt
+;;; level. Compiled with `alien --target <t> -O2 --allow-fp-simd --file
+;;; w129_guard_lib.aln --out-obj w129_guard.o --out-bin w129_guard.bin
+;;; --emit-symmap w129_guard.json --verify-ir`, then driven live by
+;;; w129_x64_guard_runner.aln (native x86-64) and w129_a64_guard_runner.aln
+;;; (AArch64 ELF for qemu-aarch64).
+;;;
+;;; Register pressure (asserted from the emitted MIR by the gt6 suite):
+;;; guard_target saves and restores rbx, rbp and r12-r15 on x86-64, and
+;;; x19-x25 on AArch64, where x26-x28 stay reserved heap/thread registers
+;;; that the leaves never touch. guard_fsum saves and restores d8-d15.
+;;;
+;;; Guard contract (checked by the runners, never by this file):
+;;; guard_target(60) == 15077, guard_fsum(2.0, 3.0) == 212.33740234375,
+;;; and every callee-saved register (x64: rbx rbp r12-r15; A64: x19-x28
+;;; d8-d15) plus SP survives the call bit-for-bit.
+
+;; Looping integer leaf whose result the caller can't rematerialize cheaply.
+(def guard_mix ((x i64) (k i64)) -> i64
+  (let ((i i64 0) (a i64 (+ x k)) (b i64 (* x 3)) (c i64 (bit-xor x k)) (d i64 (+ (* k 7) 1)))
+    (while (< i 3)
+      (set! a (+ a (* b 2))) (set! b (bit-xor b (+ c i))) (set! c (+ c (* d 3)))
+      (set! d (+ d a)) (set! i (+ i 1)))
+    (return (bit-and (+ a (+ b (+ c d))) 255))))
+
+;; Final integer call, made while all sixteen mix results are still live.
+(def guard_sink ((x i64)) -> i64 (return (+ (* x 2) 3)))
+
+;; Sixteen integer results stay live across later calls, which forces the
+;; allocator into every allocatable callee-saved integer register.
+(def guard_target ((x i64)) -> i64
+  (let* ((v0 i64 (call-leaf guard_mix x 1))
+         (v1 i64 (call-leaf guard_mix x 2))
+         (v2 i64 (call-leaf guard_mix x 3))
+         (v3 i64 (call-leaf guard_mix x 4))
+         (v4 i64 (call-leaf guard_mix x 5))
+         (v5 i64 (call-leaf guard_mix x 6))
+         (v6 i64 (call-leaf guard_mix x 7))
+         (v7 i64 (call-leaf guard_mix x 8))
+         (v8 i64 (call-leaf guard_mix x 9))
+         (v9 i64 (call-leaf guard_mix x 10))
+         (v10 i64 (call-leaf guard_mix x 11))
+         (v11 i64 (call-leaf guard_mix x 12))
+         (v12 i64 (call-leaf guard_mix x 13))
+         (v13 i64 (call-leaf guard_mix x 14))
+         (v14 i64 (call-leaf guard_mix x 15))
+         (v15 i64 (call-leaf guard_mix x 16))
+         (r i64 (call-leaf guard_sink x)))
+    (return (+ r (+ (* v0 1) (+ (* v1 2) (+ (* v2 3) (+ (* v3 4) (+ (* v4 5) (+ (* v5 6) (+ (* v6 7) (+ (* v7 8) (+ (* v8 9) (+ (* v9 10) (+ (* v10 11) (+ (* v11 12) (+ (* v12 13) (+ (* v13 14) (+ (* v14 15) v15)))))))))))))))))))
+
+;; Looping FP leaf whose result the caller can't rematerialize cheaply.
+(def guard_fmix ((a f64) (k i64)) -> f64
+  (let ((i i64 0) (x f64 (f64+ a (i64->f64 k))) (y f64 (f64* a 3.0)))
+    (while (< i 3)
+      (set! x (f64+ x (f64* y 0.25))) (set! y (f64- y (f64* x 0.125))) (set! i (+ i 1)))
+    (return x)))
+
+;; Sixteen FP results stay live across later calls, which forces the
+;; AArch64 allocator into d8-d15 with matching saves and restores.
+(def guard_fsum ((a f64) (b f64)) -> f64
+  (let* ((f0 f64 (call-leaf guard_fmix a 0))
+         (f1 f64 (call-leaf guard_fmix a 1))
+         (f2 f64 (call-leaf guard_fmix a 2))
+         (f3 f64 (call-leaf guard_fmix a 3))
+         (f4 f64 (call-leaf guard_fmix a 4))
+         (f5 f64 (call-leaf guard_fmix a 5))
+         (f6 f64 (call-leaf guard_fmix a 6))
+         (f7 f64 (call-leaf guard_fmix a 7))
+         (f8 f64 (call-leaf guard_fmix a 8))
+         (f9 f64 (call-leaf guard_fmix a 9))
+         (f10 f64 (call-leaf guard_fmix a 10))
+         (f11 f64 (call-leaf guard_fmix a 11))
+         (f12 f64 (call-leaf guard_fmix a 12))
+         (f13 f64 (call-leaf guard_fmix a 13))
+         (f14 f64 (call-leaf guard_fmix a 14))
+         (f15 f64 (call-leaf guard_fmix a 15))
+         (r f64 (call-leaf guard_fmix b 99)))
+    (return (f64+ r (f64+ (f64* f0 0.5) (f64+ (f64* f1 0.5) (f64+ (f64* f2 0.5) (f64+ (f64* f3 0.5) (f64+ (f64* f4 0.5) (f64+ (f64* f5 0.5) (f64+ (f64* f6 0.5) (f64+ (f64* f7 0.5) (f64+ (f64* f8 0.5) (f64+ (f64* f9 0.5) (f64+ (f64* f10 0.5) (f64+ (f64* f11 0.5) (f64+ (f64* f12 0.5) (f64+ (f64* f13 0.5) (f64+ (f64* f14 0.5) f15)))))))))))))))))))

@@ -6,6 +6,50 @@
 
 (import str :as s)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
+
+;; Strict mode: a missing required tool fails instead of skipping.
+(def- a7-strict? () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
+        (equal ci "1"))))
+
+;; Counted skip: fail closed under strict mode, else one [SKIP] line + 1.
+(def- a7-skip ((label str) (tool str)) -> i64 (!io !exec)
+  (if (a7-strict?)
+    (error (cat "required test dependency missing: " tool " (" label ")"))
+    (progn (print (cat "[SKIP] " label ": " tool " not found")) 1)))
+
+;; Honest host C toolchain: the resolved cc-command argv (multi-word CC
+;; honored); nil when CC is unset and no compiler sits on PATH, in which
+;; case C-dependent checks skip (counted). CC=/bin/false resolves and then
+;; fails loudly at the first real compile step.
+(def- a7-cc () -> (list str) (!fs-ro !exec !try) (ch/cc-command))
+
+;; Optional Clang argv for the freestanding AArch64 harness: $CLANG when set
+;; (loudly invalid when unresolvable), else clang on PATH, else nil.
+(def- a7-clang () -> (list str) (!fs-ro !exec !try)
+  (ch/compiler-command "CLANG" (list "clang")))
+
+;; True when `cc` answers --version as Clang (never by path substring), so a
+;; CC=clang.par toolchain can cover the AArch64 harness compiles.
+(def- a7-cc-is-clang ((cc (list str))) -> bool (!fs-ro !exec)
+  (if (null cc)
+    nil
+    (let ((r (sys-exec (list (car cc) "--version") "")))
+      (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) "clang")))))
+
+;; AArch64-capable objdump: $A64_OBJDUMP when set (loudly invalid when
+;; unresolvable), else aarch64-linux-gnu-objdump on PATH, else nil. The
+;; host x86 objdump cannot disassemble AArch64 objects, so it is never
+;; substituted here.
+(def- a7-a64-objdump () -> (? str) (!fs-ro !exec)
+  (let ((ev (sh/getenv "A64_OBJDUMP")))
+    (if (and (stringp ev) (fx> (len ev) 0))
+      (if (sh/exec-p ev) ev (error (cat "invalid A64_OBJDUMP: executable not found: " ev)))
+      (let ((w (sh/which "aarch64-linux-gnu-objdump")))
+        (if (and (stringp w) (sh/exec-p w)) w nil)))))
 
 ;; Locate tool via env override, PATH, or fallback path.
 (def- a7-tool ((env-k str) (bin str) (fb str)) -> (? str) (!fs-ro !exec)
@@ -346,35 +390,49 @@
     "console.log(shared ? 'S3-7-WASM-SHARED-OK' : 'S3-7-WASM-OK');\n")))
 
 ;; Section 1: Live x86-64 execution at -O1, -O2, -Os with --verify-ir + order-specific disassembly checks.
-(def- a7-run-x64 ((alien str) (cc str) (objdump (? str)) (wd str) (src str)) -> bool (!io !fs !exec)
+(def- a7-run-x64 ((alien str) (cc (list str)) (objdump (? str)) (wd str) (src str)) -> i64 (!io !fs !exec !try)
   (let ((csrc (a7-write wd "h_x64.c" (a7-x64-harness))))
     (a7-run-x64-opts alien cc objdump wd src csrc (list "-O1" "-O2" "-Os"))))
 
+;; -O2 objdump opcode audit (x64); returns 1 counted skip when objdump is missing.
+(def- a7-x64-disasm ((objdump (? str)) (obj str)) -> i64 (!io !exec !try)
+  (if (null objdump)
+    (a7-skip "x86-64 -O2 objdump" "objdump")
+    (let ((d (a7-ok "x86-64 -O2 objdump" (list objdump "-d" "-M" "intel" obj))))
+      (a7-chk "x64 :relaxed u8 store has no xchg/mfence" (and (not (s/contains (a7-fn-dis d "st_u8_rlx") "xchg")) (not (s/contains (a7-fn-dis d "st_u8_rlx") "mfence"))))
+      (a7-chk "x64 :release u8 store has no xchg/mfence" (and (not (s/contains (a7-fn-dis d "st_u8_rel") "xchg")) (not (s/contains (a7-fn-dis d "st_u8_rel") "mfence"))))
+      (a7-chk "x64 :seq-cst u8 store emits lock xchg BYTE" (s/contains (a7-fn-dis d "st_u8_sc") "lock xchg BYTE PTR"))
+      (a7-chk "x64 u8 cas emits native lock cmpxchg BYTE" (s/contains (a7-fn-dis d "cas_u8_rlx") "lock cmpxchg BYTE PTR"))
+      (a7-chk "x64 u8 xadd emits native lock xadd BYTE" (s/contains (a7-fn-dis d "xadd_u8_acq") "lock xadd BYTE PTR"))
+      (a7-chk "x64 u16 cas emits native lock cmpxchg WORD" (s/contains (a7-fn-dis d "cas_u16_sc") "lock cmpxchg WORD PTR"))
+      (a7-chk "x64 u16 xadd emits native lock xadd WORD" (s/contains (a7-fn-dis d "xadd_u16_ar") "lock xadd WORD PTR"))
+      (a7-chk "x64 u16 xchg emits native lock xchg WORD" (s/contains (a7-fn-dis d "xchg_u16_rlx") "lock xchg WORD PTR"))
+      (a7-chk "x64 atomic-fence :acquire/:release/:acq-rel emit no mfence"
+        (and (not (s/contains (a7-fn-dis d "fn_acq") "mfence")) (not (s/contains (a7-fn-dis d "fn_rel") "mfence")) (not (s/contains (a7-fn-dis d "fn_ar") "mfence"))))
+      (a7-chk "x64 atomic-fence :seq-cst emits lock xchg, not mfence"
+        (and (s/contains (a7-fn-dis d "fn_sc") "lock xchg") (not (s/contains (a7-fn-dis d "fn_sc") "mfence"))))
+      0)))
+
+;; One x86-64 opt level: compile (always) plus counted C-link/run and disasm skips.
+(def- a7-run-x64-one ((alien str) (cc (list str)) (objdump (? str)) (wd str) (src str) (csrc str) (opt str)) -> i64 (!io !fs !exec !try)
+  (let ((obj (cat wd "/x64_" opt ".o")) (exe (cat wd "/x64_" opt ".exe")))
+    (a7-ok (cat "x86-64 " opt " compile + --verify-ir")
+      (list alien "--target" "x86-64-none" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" obj))
+    (fx+ (if (null cc)
+             (a7-skip (cat "x86-64 " opt " C11 pthread harness") "CC")
+             (progn
+               (a7-ok (cat "x86-64 " opt " link C11 pthread harness") (append cc (list "-O2" "-pthread" csrc obj "-o" exe)))
+               (a7-chk (cat "x86-64 " opt " live execution (u8/u16/u32/u64 + traps + 4-thread spinlock)")
+                 (s/contains (a7-ok (cat "run x86-64 " opt) (list exe)) "S3-7-X64-OK"))
+               0))
+         (if (equal opt "-O2") (a7-x64-disasm objdump obj) 0))))
+
 ;; Helper running x86-64 compilation, --verify-ir, live pthread harness execution, and -O2 disassembly checks per opt level.
-(def- a7-run-x64-opts ((alien str) (cc str) (objdump (? str)) (wd str) (src str) (csrc str) (opts (list str))) -> bool (!io !fs !exec)
-  (if (null opts) t
-    (let* ((opt (car opts)) (obj (cat wd "/x64_" opt ".o")) (exe (cat wd "/x64_" opt ".exe")))
-      (a7-ok (cat "x86-64 " opt " compile + --verify-ir")
-        (list alien "--target" "x86-64-none" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" obj))
-      (a7-ok (cat "x86-64 " opt " link C11 pthread harness") (list cc "-O2" "-pthread" csrc obj "-o" exe))
-      (a7-chk (cat "x86-64 " opt " live execution (u8/u16/u32/u64 + traps + 4-thread spinlock)")
-        (s/contains (a7-ok (cat "run x86-64 " opt) (list exe)) "S3-7-X64-OK"))
-      (if (and (equal opt "-O2") (not (null objdump)))
-        (let ((d (a7-ok "x86-64 -O2 objdump" (list objdump "-d" "-M" "intel" obj))))
-          (a7-chk "x64 :relaxed u8 store has no xchg/mfence" (and (not (s/contains (a7-fn-dis d "st_u8_rlx") "xchg")) (not (s/contains (a7-fn-dis d "st_u8_rlx") "mfence"))))
-          (a7-chk "x64 :release u8 store has no xchg/mfence" (and (not (s/contains (a7-fn-dis d "st_u8_rel") "xchg")) (not (s/contains (a7-fn-dis d "st_u8_rel") "mfence"))))
-          (a7-chk "x64 :seq-cst u8 store emits lock xchg BYTE" (s/contains (a7-fn-dis d "st_u8_sc") "lock xchg BYTE PTR"))
-          (a7-chk "x64 u8 cas emits native lock cmpxchg BYTE" (s/contains (a7-fn-dis d "cas_u8_rlx") "lock cmpxchg BYTE PTR"))
-          (a7-chk "x64 u8 xadd emits native lock xadd BYTE" (s/contains (a7-fn-dis d "xadd_u8_acq") "lock xadd BYTE PTR"))
-          (a7-chk "x64 u16 cas emits native lock cmpxchg WORD" (s/contains (a7-fn-dis d "cas_u16_sc") "lock cmpxchg WORD PTR"))
-          (a7-chk "x64 u16 xadd emits native lock xadd WORD" (s/contains (a7-fn-dis d "xadd_u16_ar") "lock xadd WORD PTR"))
-          (a7-chk "x64 u16 xchg emits native lock xchg WORD" (s/contains (a7-fn-dis d "xchg_u16_rlx") "lock xchg WORD PTR"))
-          (a7-chk "x64 atomic-fence :acquire/:release/:acq-rel emit no mfence"
-            (and (not (s/contains (a7-fn-dis d "fn_acq") "mfence")) (not (s/contains (a7-fn-dis d "fn_rel") "mfence")) (not (s/contains (a7-fn-dis d "fn_ar") "mfence"))))
-          (a7-chk "x64 atomic-fence :seq-cst emits lock xchg, not mfence"
-            (and (s/contains (a7-fn-dis d "fn_sc") "lock xchg") (not (s/contains (a7-fn-dis d "fn_sc") "mfence")))))
-        t)
-      (a7-run-x64-opts alien cc objdump wd src csrc (cdr opts)))))
+(def- a7-run-x64-opts ((alien str) (cc (list str)) (objdump (? str)) (wd str) (src str) (csrc str) (opts (list str))) -> i64 (!io !fs !exec !try)
+  (if (null opts)
+    0
+    (fx+ (a7-run-x64-one alien cc objdump wd src csrc (car opts))
+         (a7-run-x64-opts alien cc objdump wd src csrc (cdr opts)))))
 
 ;; Freestanding AArch64 C harness for live qemu-aarch64 execution (zero external libc/sysroot).
 (def- a7-a64-harness () -> str
@@ -472,7 +530,57 @@
       (a7-chk "MIR LSE Mach-O :seq-cst sc_cas and sc_xchg each keep their own dmb-ish barrier" (a7-lse-sc-p m-sc-mac)))))
 
 ;; Section 2: AArch64 LSE + LL/SC + Mach-O64 --verify-ir, order-specific disassembly, and live qemu-aarch64 execution.
-(def- a7-run-a64 ((alien str) (objdump (? str)) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str) (src str)) -> bool (!io !fs !exec)
+;; AArch64 LSE/LL-SC disassembly audit; returns 1 counted skip when the
+;; AArch64 objdump is missing (the host x86 objdump is never substituted).
+(def- a7-a64-disasm ((objdump (? str)) (lse-o str) (llsc-o str)) -> i64 (!io !exec !try)
+  (if (null objdump)
+    (a7-skip "aarch64 LSE/LL-SC objdump" "aarch64-linux-gnu-objdump")
+    (let ((dl (a7-ok "aarch64 LSE objdump" (list objdump "-d" lse-o)))
+          (de (a7-ok "aarch64 LL/SC objdump" (list objdump "-d" llsc-o))))
+      (a7-chk "a64 LSE :relaxed u8 load uses ldrb/ldurb (no ldarb)" (and (or (s/contains (a7-fn-dis dl "ld_u8_rlx") "ldrb") (s/contains (a7-fn-dis dl "ld_u8_rlx") "ldurb")) (not (s/contains (a7-fn-dis dl "ld_u8_rlx") "ldarb"))))
+      (a7-chk "a64 LSE :acquire u8 load uses ldarb" (s/contains (a7-fn-dis dl "ld_u8_acq") "ldarb"))
+      (a7-chk "a64 LSE :relaxed u8 store uses strb/sturb (no stlrb)" (and (or (s/contains (a7-fn-dis dl "st_u8_rlx") "strb") (s/contains (a7-fn-dis dl "st_u8_rlx") "sturb")) (not (s/contains (a7-fn-dis dl "st_u8_rlx") "stlrb"))))
+      (a7-chk "a64 LSE :release u8 store uses stlrb" (s/contains (a7-fn-dis dl "st_u8_rel") "stlrb"))
+      (a7-chk "a64 LSE :relaxed u8 cas uses casb (no dmb)" (and (s/contains (a7-fn-dis dl "cas_u8_rlx") "casb") (not (s/contains (a7-fn-dis dl "cas_u8_rlx") "dmb"))))
+      (a7-chk "a64 LSE :acquire u8 xadd uses ldaddab (no dmb)" (and (s/contains (a7-fn-dis dl "xadd_u8_acq") "ldaddab") (not (s/contains (a7-fn-dis dl "xadd_u8_acq") "dmb"))))
+      (a7-chk "a64 LSE :release u8 xchg uses swplb (no dmb)" (and (s/contains (a7-fn-dis dl "xchg_u8_rel") "swplb") (not (s/contains (a7-fn-dis dl "xchg_u8_rel") "dmb"))))
+      (a7-chk "a64 LSE :seq-cst u16 cas uses casalh + dmb ish" (and (s/contains (a7-fn-dis dl "cas_u16_sc") "casalh") (s/contains (a7-fn-dis dl "cas_u16_sc") "dmb\tish")))
+      (a7-chk "a64 LSE :acq-rel u16 xadd uses ldaddalh with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "xadd_u16_ar") "ldaddalh") (not (s/contains (a7-fn-dis dl "xadd_u16_ar") "dmb"))))
+      (a7-chk "a64 LSE :acq-rel u16 cas uses casalh with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "cas_u16_ar") "casalh") (not (s/contains (a7-fn-dis dl "cas_u16_ar") "dmb"))))
+      (a7-chk "a64 LSE :acq-rel u32 xchg uses swpal with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "xchg_u32_ar") "swpal") (not (s/contains (a7-fn-dis dl "xchg_u32_ar") "dmb"))))
+      (a7-chk "a64 LSE :acq-rel u8 xadd wide uses ldaddalb with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "xadd_u8_wide") "ldaddalb") (not (s/contains (a7-fn-dis dl "xadd_u8_wide") "dmb"))))
+      (a7-chk "a64 LSE :seq-cst u64 xchg uses swpal + dmb ish" (and (s/contains (a7-fn-dis dl "xchg_u64_sc") "swpal") (s/contains (a7-fn-dis dl "xchg_u64_sc") "dmb\tish")))
+      (a7-chk "a64 LSE :relaxed u16 xchg uses swph (no dmb)" (and (s/contains (a7-fn-dis dl "xchg_u16_rlx") "swph") (not (s/contains (a7-fn-dis dl "xchg_u16_rlx") "dmb"))))
+      (a7-chk "a64 atomic-fence :acquire emits dmb ishld" (s/contains (a7-fn-dis dl "fn_acq") "dmb\tishld"))
+      (a7-chk "a64 atomic-fence :release/:seq-cst emit dmb ish" (and (s/contains (a7-fn-dis dl "fn_rel") "dmb\tish") (s/contains (a7-fn-dis dl "fn_sc") "dmb\tish")))
+      (a7-chk "a64 LL/SC :relaxed uses ldxrb+stxrb (no dmb)" (and (s/contains (a7-fn-dis de "cas_u8_rlx") "ldxrb") (s/contains (a7-fn-dis de "cas_u8_rlx") "stxrb") (not (s/contains (a7-fn-dis de "cas_u8_rlx") "dmb"))))
+      (a7-chk "a64 LL/SC :acquire uses ldaxrb+stxrb" (and (s/contains (a7-fn-dis de "xadd_u8_acq") "ldaxrb") (s/contains (a7-fn-dis de "xadd_u8_acq") "stxrb")))
+      (a7-chk "a64 LL/SC :release uses ldxrb+stlxrb" (and (s/contains (a7-fn-dis de "xchg_u8_rel") "ldxrb") (s/contains (a7-fn-dis de "xchg_u8_rel") "stlxrb")))
+      (a7-chk "a64 LL/SC :seq-cst u16 uses ldaxrh+stlxrh+dmb ish" (and (s/contains (a7-fn-dis de "cas_u16_sc") "ldaxrh") (s/contains (a7-fn-dis de "cas_u16_sc") "stlxrh") (s/contains (a7-fn-dis de "cas_u16_sc") "dmb\tish")))
+      (a7-chk "a64 LL/SC :acq-rel u16 xadd uses ldaxrh+stlxrh with zero trailing dmb ish" (and (s/contains (a7-fn-dis de "xadd_u16_ar") "ldaxrh") (s/contains (a7-fn-dis de "xadd_u16_ar") "stlxrh") (not (s/contains (a7-fn-dis de "xadd_u16_ar") "dmb"))))
+      (a7-chk "a64 LL/SC :acq-rel u16 cas uses ldaxrh+stlxrh with zero trailing dmb ish" (and (s/contains (a7-fn-dis de "cas_u16_ar") "ldaxrh") (s/contains (a7-fn-dis de "cas_u16_ar") "stlxrh") (not (s/contains (a7-fn-dis de "cas_u16_ar") "dmb"))))
+      0)))
+
+;; Live qemu-aarch64 run (clang/ld.lld/qemu all required); one counted skip naming the missing tool.
+;; Qemu gets `-cpu max`, because its default CPU has no LSE atomics.
+(def- a7-a64-live ((clang (list str)) (cc (list str)) (lld (? str)) (qemu (? str)) (wd str) (lse-o str) (llsc-o str)) -> i64 (!io !fs !exec !try)
+  (let ((cl (if (null clang) (if (a7-cc-is-clang cc) cc nil) clang))
+        (csrc (a7-write wd "h_a64.c" (a7-a64-harness)))
+        (cobj (cat wd "/h_a64.o")))
+    (cond
+      ((null cl) (a7-skip "live qemu-aarch64 run" "clang"))
+      ((null lld) (a7-skip "live qemu-aarch64 run" "ld.lld"))
+      ((null qemu) (a7-skip "live qemu-aarch64 run" "qemu-aarch64"))
+      (t
+       (a7-ok "aarch64 compile freestanding harness"
+         (append cl (list "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-fno-builtin" "-c" csrc "-o" cobj)))
+       (a7-ok "aarch64 LSE link with ld.lld" (list lld "-static" "-o" (cat wd "/a64_lse.exe") cobj lse-o))
+       (a7-ok "aarch64 LSE live qemu-aarch64 execution" (list qemu "-cpu" "max" (cat wd "/a64_lse.exe")))
+       (a7-ok "aarch64 LL/SC link with ld.lld" (list lld "-static" "-o" (cat wd "/a64_llsc.exe") cobj llsc-o))
+       (a7-ok "aarch64 LL/SC live qemu-aarch64 execution" (list qemu "-cpu" "max" (cat wd "/a64_llsc.exe")))
+       0))))
+
+(def- a7-run-a64 ((alien str) (cc (list str)) (objdump (? str)) (clang (list str)) (lld (? str)) (qemu (? str)) (wd str) (src str)) -> i64 (!io !fs !exec !try)
   (let ((lse-o (cat wd "/a64_lse.o")) (llsc-o (cat wd "/a64_llsc.o")) (mac-o (cat wd "/a64_mac.o")))
     (a7-ok "aarch64-none -O2 --a64-lse --verify-ir"
       (list alien "--target" "aarch64-none" "-O2" "--a64-lse" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" lse-o))
@@ -480,43 +588,9 @@
       (list alien "--target" "aarch64-none" "-O2" "--no-a64-lse" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" llsc-o))
     (a7-ok "aarch64-apple-none -O2 --a64-lse --verify-ir (Mach-O64)"
       (list alien "--target" "aarch64-apple-none" "-O2" "--a64-lse" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" mac-o))
-    (if (null objdump) t
-      (let ((dl (a7-ok "aarch64 LSE objdump" (list objdump "-d" lse-o)))
-            (de (a7-ok "aarch64 LL/SC objdump" (list objdump "-d" llsc-o))))
-        (a7-chk "a64 LSE :relaxed u8 load uses ldrb/ldurb (no ldarb)" (and (or (s/contains (a7-fn-dis dl "ld_u8_rlx") "ldrb") (s/contains (a7-fn-dis dl "ld_u8_rlx") "ldurb")) (not (s/contains (a7-fn-dis dl "ld_u8_rlx") "ldarb"))))
-        (a7-chk "a64 LSE :acquire u8 load uses ldarb" (s/contains (a7-fn-dis dl "ld_u8_acq") "ldarb"))
-        (a7-chk "a64 LSE :relaxed u8 store uses strb/sturb (no stlrb)" (and (or (s/contains (a7-fn-dis dl "st_u8_rlx") "strb") (s/contains (a7-fn-dis dl "st_u8_rlx") "sturb")) (not (s/contains (a7-fn-dis dl "st_u8_rlx") "stlrb"))))
-        (a7-chk "a64 LSE :release u8 store uses stlrb" (s/contains (a7-fn-dis dl "st_u8_rel") "stlrb"))
-        (a7-chk "a64 LSE :relaxed u8 cas uses casb (no dmb)" (and (s/contains (a7-fn-dis dl "cas_u8_rlx") "casb") (not (s/contains (a7-fn-dis dl "cas_u8_rlx") "dmb"))))
-        (a7-chk "a64 LSE :acquire u8 xadd uses ldaddab (no dmb)" (and (s/contains (a7-fn-dis dl "xadd_u8_acq") "ldaddab") (not (s/contains (a7-fn-dis dl "xadd_u8_acq") "dmb"))))
-        (a7-chk "a64 LSE :release u8 xchg uses swplb (no dmb)" (and (s/contains (a7-fn-dis dl "xchg_u8_rel") "swplb") (not (s/contains (a7-fn-dis dl "xchg_u8_rel") "dmb"))))
-        (a7-chk "a64 LSE :seq-cst u16 cas uses casalh + dmb ish" (and (s/contains (a7-fn-dis dl "cas_u16_sc") "casalh") (s/contains (a7-fn-dis dl "cas_u16_sc") "dmb\tish")))
-        (a7-chk "a64 LSE :acq-rel u16 xadd uses ldaddalh with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "xadd_u16_ar") "ldaddalh") (not (s/contains (a7-fn-dis dl "xadd_u16_ar") "dmb"))))
-        (a7-chk "a64 LSE :acq-rel u16 cas uses casalh with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "cas_u16_ar") "casalh") (not (s/contains (a7-fn-dis dl "cas_u16_ar") "dmb"))))
-        (a7-chk "a64 LSE :acq-rel u32 xchg uses swpal with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "xchg_u32_ar") "swpal") (not (s/contains (a7-fn-dis dl "xchg_u32_ar") "dmb"))))
-        (a7-chk "a64 LSE :acq-rel u8 xadd wide uses ldaddalb with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "xadd_u8_wide") "ldaddalb") (not (s/contains (a7-fn-dis dl "xadd_u8_wide") "dmb"))))
-        (a7-chk "a64 LSE :seq-cst u64 xchg uses swpal + dmb ish" (and (s/contains (a7-fn-dis dl "xchg_u64_sc") "swpal") (s/contains (a7-fn-dis dl "xchg_u64_sc") "dmb\tish")))
-        (a7-chk "a64 LSE :relaxed u16 xchg uses swph (no dmb)" (and (s/contains (a7-fn-dis dl "xchg_u16_rlx") "swph") (not (s/contains (a7-fn-dis dl "xchg_u16_rlx") "dmb"))))
-        (a7-chk "a64 atomic-fence :acquire emits dmb ishld" (s/contains (a7-fn-dis dl "fn_acq") "dmb\tishld"))
-        (a7-chk "a64 atomic-fence :release/:seq-cst emit dmb ish" (and (s/contains (a7-fn-dis dl "fn_rel") "dmb\tish") (s/contains (a7-fn-dis dl "fn_sc") "dmb\tish")))
-        (a7-chk "a64 LL/SC :relaxed uses ldxrb+stxrb (no dmb)" (and (s/contains (a7-fn-dis de "cas_u8_rlx") "ldxrb") (s/contains (a7-fn-dis de "cas_u8_rlx") "stxrb") (not (s/contains (a7-fn-dis de "cas_u8_rlx") "dmb"))))
-        (a7-chk "a64 LL/SC :acquire uses ldaxrb+stxrb" (and (s/contains (a7-fn-dis de "xadd_u8_acq") "ldaxrb") (s/contains (a7-fn-dis de "xadd_u8_acq") "stxrb")))
-        (a7-chk "a64 LL/SC :release uses ldxrb+stlxrb" (and (s/contains (a7-fn-dis de "xchg_u8_rel") "ldxrb") (s/contains (a7-fn-dis de "xchg_u8_rel") "stlxrb")))
-        (a7-chk "a64 LL/SC :seq-cst u16 uses ldaxrh+stlxrh+dmb ish" (and (s/contains (a7-fn-dis de "cas_u16_sc") "ldaxrh") (s/contains (a7-fn-dis de "cas_u16_sc") "stlxrh") (s/contains (a7-fn-dis de "cas_u16_sc") "dmb\tish")))
-        (a7-chk "a64 LL/SC :acq-rel u16 xadd uses ldaxrh+stlxrh with zero trailing dmb ish" (and (s/contains (a7-fn-dis de "xadd_u16_ar") "ldaxrh") (s/contains (a7-fn-dis de "xadd_u16_ar") "stlxrh") (not (s/contains (a7-fn-dis de "xadd_u16_ar") "dmb"))))
-        (a7-chk "a64 LL/SC :acq-rel u16 cas uses ldaxrh+stlxrh with zero trailing dmb ish" (and (s/contains (a7-fn-dis de "cas_u16_ar") "ldaxrh") (s/contains (a7-fn-dis de "cas_u16_ar") "stlxrh") (not (s/contains (a7-fn-dis de "cas_u16_ar") "dmb"))))))
     (a7-run-a64-mir alien wd)
-    (cond
-      ((or (null clang) (null lld) (null qemu)) (progn (print "[SKIP] live qemu-aarch64 run: clang/ld.lld/qemu-aarch64 not found") t))
-      (t
-       (let ((csrc (a7-write wd "h_a64.c" (a7-a64-harness))) (cobj (cat wd "/h_a64.o")))
-         (a7-ok "aarch64 compile freestanding harness"
-           (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-fno-builtin" "-c" csrc "-o" cobj))
-         (a7-ok "aarch64 LSE link with ld.lld" (list lld "-static" "-o" (cat wd "/a64_lse.exe") cobj lse-o))
-         (a7-ok "aarch64 LSE live qemu-aarch64 execution" (list qemu (cat wd "/a64_lse.exe")))
-         (a7-ok "aarch64 LL/SC link with ld.lld" (list lld "-static" "-o" (cat wd "/a64_llsc.exe") cobj llsc-o))
-         (a7-ok "aarch64 LL/SC live qemu-aarch64 execution" (list qemu (cat wd "/a64_llsc.exe")))
-         t)))))
+    (fx+ (a7-a64-disasm objdump lse-o llsc-o)
+         (a7-a64-live clang cc lld qemu wd lse-o llsc-o))))
 
 ;; A constant release store may use mov-mi64 on x86-64, but must still address a naturally aligned full word.
 (def- a7-release-imm ((alien str) (irv str) (wd str)) -> bool (!io !exec !fs)
@@ -554,7 +628,7 @@
       (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" mod "--wasm-kind" "linked" "--allow-static-mut" "--allow-wasm-atomics"))))
 
 ;; Section 3: Wasm32 non-shared fallback + native 0xFE (--allow-wasm-atomics) + shared-memory link/verify + live Node execution.
-(def- a7-run-wasm ((alien str) (irv str) (lld (? str)) (node (? str)) (wd str)) -> bool (!io !fs !exec)
+(def- a7-run-wasm ((alien str) (irv str) (lld (? str)) (node (? str)) (wd str)) -> i64 (!io !fs !exec !try)
   (let* ((wsrc (a7-write wd "w32.aln" (a7-src-wasm)))
          (ns-o (cat wd "/w32_ns.o")) (fe-o (cat wd "/w32_fe.o"))
          (js (a7-write wd "run.mjs" (a7-node-wasm))))
@@ -578,9 +652,12 @@
              (s/contains bfe (cat (bytes-byte 254) (bytes-byte 74)))
              (s/contains bfe (cat (bytes-byte 254) (bytes-byte 75)))
              (s/contains bfe (cat (bytes-byte 254) (bytes-byte 3) (bytes-byte 0))))))
-    (if (null lld) (print "[SKIP] shared initialized static: ld.lld not found") (a7-shared-start alien irv lld wd))
-    (cond
-      ((or (null lld) (null node)) (progn (print "[SKIP] wasm32 live Node run: ld.lld or node not found") t))
+    (fx+ (if (null lld)
+             (a7-skip "shared initialized static" "ld.lld")
+             (progn (a7-shared-start alien irv lld wd) 0))
+         (cond
+           ((null lld) (a7-skip "wasm32 live Node run" "ld.lld"))
+           ((null node) (a7-skip "wasm32 live Node run" "node"))
       (t
        (let ((exp (list "--no-entry" "--export=ld_u8" "--export=st_u8" "--export=cas_u8" "--export=xadd_u8" "--export=xchg_u8"
                         "--export=ld_u16" "--export=st_u16" "--export=cas_u16" "--export=xadd_u16" "--export=xchg_u16" "--export=fn_sc"))
@@ -597,7 +674,8 @@
          (a7-fail "IRV rejects shared-memory sh.wasm without --allow-wasm-atomics" "shared/atomic imported memory is forbidden"
            (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" sh-w "--wasm-kind" "linked"))
          (a7-chk "wasm32 Node live shared WebAssembly.Memory execution"
-           (s/contains (a7-ok "node sh.wasm (shared)" (list node js sh-w "shared")) "S3-7-WASM-SHARED-OK")))))))
+           (s/contains (a7-ok "node sh.wasm (shared)" (list node js sh-w "shared")) "S3-7-WASM-SHARED-OK"))
+         0))))))
 
 ;; Helper compiling `src` across `-O1`, `-O2`, `-Os` with `--tsan-atomics --verify-ir` for `tgt`.
 (def- a7-run-tsan-opts ((alien str) (tgt str) (wd str) (src str) (opts (list str))) -> bool (!io !fs !exec)
@@ -608,7 +686,7 @@
       (a7-run-tsan-opts alien tgt wd src (cdr opts)))))
 
 ;; Section 4: --tsan-atomics (+0 B / bit-identical when off, live C11 stub verification when on).
-(def- a7-run-tsan ((alien str) (cc str) (wd str) (src str)) -> bool (!io !fs !exec)
+(def- a7-run-tsan ((alien str) (cc (list str)) (wd str) (src str)) -> i64 (!io !fs !exec !try)
   (let* ((o-off1 (cat wd "/off1.o")) (o-off2 (cat wd "/off2.o"))
          (o-x64 (cat wd "/tsan_x86-64-none_-O2.o")) (o-mac (cat wd "/tsan_mac.o"))
          (tc (a7-write wd "h_tsan.c" (a7-tsan-harness))) (texe (cat wd "/tsan.exe")))
@@ -620,9 +698,13 @@
     (a7-run-tsan-opts alien "aarch64-none" wd src (list "-O1" "-O2" "-Os"))
     (a7-ok "aarch64-apple-none --tsan-atomics --verify-ir (Mach-O64)"
       (list alien "--target" "aarch64-apple-none" "-O2" "--allow-static-mut" "--tsan-atomics" "--verify-ir" "--file" src "--out-obj" o-mac))
-    (a7-ok "link x86-64 --tsan-atomics against C11 stub harness" (list cc "-O2" tc o-x64 "-o" texe))
-    (a7-chk "live --tsan-atomics stub verifies exact hooks, C11 mo codes 0/2/3/4/5, CAS fail_mo, u8/u16 masking, xadd 0x1FF mask, const-bytes load, and call-leaf"
-      (s/contains (a7-ok "run tsan stub" (list texe)) "S3-7-TSAN-OK"))))
+    (if (null cc)
+      (a7-skip "x86-64 --tsan-atomics C11 stub harness" "CC")
+      (progn
+        (a7-ok "link x86-64 --tsan-atomics against C11 stub harness" (append cc (list "-O2" tc o-x64 "-o" texe)))
+        (a7-chk "live --tsan-atomics stub verifies exact hooks, C11 mo codes 0/2/3/4/5, CAS fail_mo, u8/u16 masking, xadd 0x1FF mask, const-bytes load, and call-leaf"
+          (s/contains (a7-ok "run tsan stub" (list texe)) "S3-7-TSAN-OK"))
+        0))))
 
 ;; Compile-time negative helper for Section 5.
 (def- a7-neg ((alien str) (wd str) (lbl str) (code str) (want str)) -> bool (!io !fs !exec)
@@ -763,9 +845,10 @@
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien (or (a7-tool "ALIEN_BIN" "" "build/alien") "build/alien"))
          (irv (or (a7-tool "IR_VERIFY_BIN" "" "build/alien-ir-verify") "build/alien-ir-verify"))
-         (cc (or (a7-tool "CC" "gcc" "/usr/bin/gcc") (a7-tool "CC" "clang" "/usr/bin/clang") "cc"))
-         (clang (a7-tool "CLANG" "clang" "/usr/bin/clang"))
+         (cc (a7-cc))
+         (clang (a7-clang))
          (objdump (if (sh/exec-p "/usr/local/bin/objdump") "/usr/local/bin/objdump" (a7-tool "OBJDUMP" "objdump" "/usr/bin/objdump")))
+         (a64objdump (a7-a64-objdump))
          (lld (a7-find-lld))
          (qemu (a7-find-qemu))
          (node (a7-tool "NODE" "node" "/usr/local/bin/node")))
@@ -776,11 +859,14 @@
           (a7-read-span alien wd "atomic-load-acq-u32" "u32")
           (a7-read-span alien wd "atomic-load-u16" "u16")
           (a7-read-span alien wd "atomic-load-u8" "u8")
-          (a7-run-x64 alien cc objdump wd src)
-          (a7-run-a64 alien objdump clang lld qemu wd src)
-          (a7-release-imm alien irv wd)
-          (a7-run-wasm alien irv lld node wd)
-          (a7-run-tsan alien cc wd src)
-          (a7-run-negs alien irv wd src)
-          (print "[PASS] Typed Alien-S sub-word (u8/u16) atomics, C11 memory orders & --tsan-atomics: ALL CHECKS PASSED")
-          0)))))
+          (let* ((s1 (a7-run-x64 alien cc objdump wd src))
+                 (s2 (a7-run-a64 alien cc a64objdump clang lld qemu wd src))
+                 (_r (a7-release-imm alien irv wd))
+                 (s3 (a7-run-wasm alien irv lld node wd))
+                 (s4 (a7-run-tsan alien cc wd src)))
+            (a7-run-negs alien irv wd src)
+            (let ((sk (fx+ s1 (fx+ s2 (fx+ s3 s4)))))
+            (print (if (fx= sk 0)
+                     "[PASS] Typed Alien-S sub-word (u8/u16) atomics, C11 memory orders & --tsan-atomics: ALL CHECKS PASSED (0 skips)"
+                     (cat "[PASS] Typed Alien-S sub-word (u8/u16) atomics, C11 memory orders & --tsan-atomics: ALL CHECKS PASSED (" (str sk) " skips)")))
+            0)))))))

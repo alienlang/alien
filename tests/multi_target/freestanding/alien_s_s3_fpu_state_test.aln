@@ -11,6 +11,127 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
+
+;; Strict mode: a missing required tool fails instead of skipping.
+(def- s8d-strict? () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
+        (equal ci "1"))))
+
+;; Counted skip: fail closed under strict mode, else one [SKIP] line + 1.
+(def- s8d-skip ((label str) (tool str)) -> i64 (!io !exec)
+  (if (s8d-strict?)
+    (error (cat "required test dependency missing: " tool " (" label ")"))
+    (progn (print (cat "[SKIP] " label ": " tool " not found")) 1)))
+
+;; Honest host C toolchain: the resolved cc-command argv (multi-word CC
+;; honored); nil when CC is unset and no compiler sits on PATH, in which
+;; case C-dependent checks skip (counted). CC=/bin/false resolves and then
+;; fails loudly at the first real compile step.
+(def- s8d-cc () -> (list str) (!fs-ro !exec !try) (ch/cc-command))
+
+;; Optional Clang argv for freestanding AArch64 harnesses: $CLANG when set
+;; (loudly invalid when unresolvable), else clang on PATH, else nil.
+(def- s8d-find-clang () -> (list str) (!fs-ro !exec !try)
+  (ch/compiler-command "CLANG" (list "clang")))
+
+;; Effective AArch64 Clang: $CLANG when set, else clang on PATH, else the
+;; host CC when it actually is Clang, else nil (callers skip, counted).
+(def- s8d-a64-clang () -> (list str) (!io !fs-ro !exec !try)
+  (let ((raw (s8d-find-clang)))
+    (if (null raw)
+      (let ((c (s8d-cc))) (if (s8d-cc-is-clang c) c nil))
+      raw)))
+
+;; True when `cc` answers --version as Clang (never by path substring).
+(def- s8d-cc-is-clang ((cc (list str))) -> bool (!fs-ro !exec)
+  (if (null cc)
+    nil
+    (let ((r (sys-exec (list (car cc) "--version") "")))
+      (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) "clang")))))
+
+;; Path a cross gcc reports for `name`, or "" when it can't find the file.
+(def- s8d-gcc-file ((gcc (list str)) (name str)) -> str (!fs-ro !exec)
+  (let* ((r (sys-exec (append gcc (list (cat "-print-file-name=" name))) ""))
+         (v (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+    (if (and (fx> (len v) 0) (not (equal v name)) (sh/file-p v)) v "")))
+
+;; AArch64 glibc route for the live C drivers. An explicit sysroot keeps the
+;; clang/lld link, and otherwise the cross toolchain CI installs carries
+;; its own glibc, so the suite asks aarch64-linux-gnu-gcc for crt1.o rather
+;; than demanding a variable nobody sets. "" means this host has no
+;; AArch64 glibc at all, which isn't a missing tool and can't fail strict
+;; mode on its own. Static linking wins when libc.a exists, because the
+;; binary then needs no loader path under qemu.
+(def- s8d-a64-mode () -> str (!io !fs-ro !exec !try)
+  (let ((sr (sh/getenv "ALIEN_A64_SYSROOT")))
+    ;; An explicit CLANG still has to be Clang, even when the cross route runs.
+    (if (and (stringp (sh/getenv "CLANG")) (not (s8d-cc-is-clang (s8d-find-clang))))
+      (error (cat "CLANG is set but does not answer --version as Clang: " (sh/getenv-or "CLANG" ""))))
+    (cond
+      ((and (stringp sr) (fx> (len sr) 0))
+       (cond
+         ((not (sh/file-p (cat sr "/usr/lib64/libc.so.6")))
+          (error (cat "ALIEN_A64_SYSROOT is set but has no usr/lib64/libc.so.6: " sr)))
+         ;; Cross gcc knows its own headers and CRT layout, so it wins
+         ;; over a hand-assembled clang/lld link when it's installed.
+         ((null (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc"))) "sysroot")
+         (t "sysroot-gcc")))
+      (t (let ((gcc (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc"))))
+           (cond
+             ((or (null gcc) (equal (s8d-gcc-file gcc "crt1.o") "")) "")
+             ((fx> (len (s8d-gcc-file gcc "libc.a")) 0) "cross-static")
+             (t "cross")))))))
+
+;; Compiler argv for an AArch64 live link in `mode`, or nil.
+(def- s8d-a64-cc ((mode str)) -> (list str) (!io !fs-ro !exec !try)
+  (cond
+    ((equal mode "sysroot") (s8d-a64-clang))
+    ((equal mode "sysroot-gcc")
+     (append (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc"))
+             (list (cat "--sysroot=" (sh/getenv-or "ALIEN_A64_SYSROOT" "")))))
+    (t (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc")))))
+
+;; Counted skip for a host with no AArch64 glibc. Every tool the strict
+;; contract demands can still be present here, so strict mode keeps the
+;; visible skip instead of inventing a sysroot requirement.
+(def- s8d-glibc-skip ((label str)) -> i64 !io
+  (print (cat "[SKIP] " label ": AArch64 glibc not installed (no ALIEN_A64_SYSROOT, cross gcc has no crt1.o)")) 1)
+
+;; Link argv for C driver `cp` plus Alien object `obj` in `mode`.
+(def- s8d-a64-link ((mode str) (cc (list str)) (opt str) (cp str) (obj str) (bn str)) -> (list str) (!fs-ro !exec)
+  (cond
+    ((equal mode "sysroot")
+     (let ((sr (sh/getenv-or "ALIEN_A64_SYSROOT" "")))
+       (append cc (list "--target=aarch64-linux-gnu" (cat "--sysroot=" sr) "-fuse-ld=lld" opt
+                        "-nostartfiles" "-nodefaultlibs"
+                        (cat sr "/usr/lib64/crt1.o") (cat sr "/usr/lib64/crti.o") cp obj (cat sr "/usr/lib64/libc.so.6")
+                        (cat sr "/usr/lib64/libc_nonshared.a") (cat sr "/usr/lib/ld-linux-aarch64.so.1") (cat sr "/usr/lib64/crtn.o") "-o" bn))))
+    ((equal mode "sysroot-gcc")
+     (if (sh/file-p (cat (sh/getenv-or "ALIEN_A64_SYSROOT" "") "/usr/lib64/libc.a"))
+       (append cc (list opt "-static" cp obj "-o" bn))
+       (append cc (list opt cp obj "-o" bn))))
+    ((equal mode "cross-static") (append cc (list opt "-static" cp obj "-o" bn)))
+    (t (append cc (list opt cp obj "-o" bn)))))
+
+;; Qemu argv for `bn` in `mode`, adding a loader root only when one is known.
+(def- s8d-a64-run ((mode str) (qm str) (bn str)) -> (list str) (!fs-ro !exec !try)
+  (cond
+    ((equal mode "sysroot") (list qm "-L" (sh/getenv-or "ALIEN_A64_SYSROOT" "") bn))
+    ((equal mode "sysroot-gcc")
+     (if (sh/file-p (cat (sh/getenv-or "ALIEN_A64_SYSROOT" "") "/usr/lib64/libc.a")) (list qm bn)
+       (list qm "-L" (sh/getenv-or "ALIEN_A64_SYSROOT" "") bn)))
+    ((equal mode "cross")
+     (let* ((gcc (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc")))
+            (r (if (null gcc) nil (sys-exec (append gcc (list "-print-sysroot")) "")))
+            (root (if (and (not (null r)) (fx= (at r 0) 0)) (s/trim (at r 1)) "")))
+       (cond
+         ((and (fx> (len root) 1) (sh/file-p (cat root "/lib/ld-linux-aarch64.so.1"))) (list qm "-L" root bn))
+         ((sh/file-p "/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1") (list qm "-L" "/usr/aarch64-linux-gnu" bn))
+         (t (list qm bn)))))
+    (t (list qm bn))))
 
 (def- s8d-check ((ok bool) (msg str)) -> bool !io
   (if ok
@@ -180,13 +301,9 @@
   (s8d-hung-loop (s8d-hung-rows) (sh/run-parallel 4 (s8d-hung-specs (s8d-hung-rows)))))
 
 ;; Only run the native x86-64 ABI caller on a compatible host with its optional C compiler.
-(def- s8d-native-gcc () -> (? str) (!io !fs-ro !exec)
-  (let ((cc (sh/which "gcc")) (arch (sys-exec (list "uname" "-m") "")))
-    (cond
-      ((null cc) (progn (print "[SKIP] x64 live test: gcc not found") nil))
-      ((not (and (fx= (at arch 0) 0) (equal (at arch 1) "x86_64\n")))
-       (progn (print "[SKIP] x64 live test: host is not x86-64") nil))
-      (t cc))))
+(def- s8d-native-gcc () -> (list str) (!io !fs-ro !exec !try)
+  (let ((cc (ch/cc-command)) (arch (sys-exec (list "uname" "-m") "")))
+    (if (and (not (null cc)) (fx= (at arch 0) 0) (equal (at arch 1) "x86_64\n")) cc nil)))
 
 (def- s8d-compile-argv ((alien str) (args (list str)) (src str)) -> (list str)
   (cons alien (append args (list "--file" src))))
@@ -317,7 +434,7 @@
       "  __m128i v0 = _mm_set_epi32(0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00);"
       "  __m128i v1 = _mm_set_epi32(0x22334455, 0x66778899, 0xaabbccdd, 0xeeff0011);"
       "  __m128i zero = _mm_setzero_si128();"
-      "  __m128i got;"
+      "  __m128i got; double x87_a = 1.5, x87_b = -2.25, x87_g0 = 0, x87_g1 = 0;"
       "  __asm__ volatile(\"movdqa %0, %%xmm7\" : : \"x\"(v0) : \"xmm7\");"
       "  if (fx_save(fxbuf, 512) != 0) return 14;"
       "  __asm__ volatile(\"movdqa %0, %%xmm7\" : : \"x\"(zero) : \"xmm7\");"
@@ -338,9 +455,14 @@
       "    if ((m & ~xcr0) != 0) continue;"
       "    memset(xsbuf, 0xa5, xsn);"
       "    __asm__ volatile(\"movdqa %0, %%xmm6\" : : \"x\"(v0) : \"xmm6\");"
+      "    __asm__ volatile(\"fldl %0; fldl %1\" : : \"m\"(x87_a), \"m\"(x87_b));"
       "    if (xs_save(xsbuf, xsn, m) != 0) return 18;"
-      "    __asm__ volatile(\"movdqa %0, %%xmm6\" : : \"x\"(zero) : \"xmm6\");"
+      "    __asm__ volatile(\"movdqa %0, %%xmm6; fninit\" : : \"x\"(zero) : \"xmm6\");"
       "    if (xs_restore(xsbuf, xsn, m) != 0) return 19;"
+      "    if ((m & 1) != 0) {"
+      "      __asm__ volatile(\"fstpl %0; fstpl %1\" : \"=m\"(x87_g0), \"=m\"(x87_g1));"
+      "      if (x87_g0 != x87_b || x87_g1 != x87_a) { fprintf(stderr, \"FAIL: XSAVE mask 0x%llx x87 stack mismatch %g %g\\n\", (unsigned long long)m, x87_g0, x87_g1); return 41; }"
+      "    }"
       "    if ((m & 2) != 0) {"
       "      __asm__ volatile(\"movdqa %%xmm6, %0\" : \"=x\"(got));"
       "      if (memcmp(&got, &v0, 16) != 0) { fprintf(stderr, \"FAIL: 0xa5 XSAVE mask 0x%llx xmm6 mismatch\\n\", (unsigned long long)m); return 22; }"
@@ -447,7 +569,7 @@
     (bytes-write-file (s8d-x64-cached-src) src 420)
     (s8d-test-x64-cached-opts alien td src (list "-O1" "-O2" "-Os"))
     (let ((tool (sh/which "objdump")))
-      (if (null tool) (print "[SKIP] x64 cached FPU disassembly: objdump not found")
+      (if (null tool) (s8d-skip "x64 cached FPU disassembly" "objdump")
         (let* ((od (s8d-ok "x64 cached FPU objdump" (list (str tool) "-d" "-M" "intel" obj-o2)))
                (s-probe (s8d-sub-between od "<probe_fpu>:" "\n\n"))
                (s-fxs (s8d-sub-between od "<fx_save>:" "\n\n"))
@@ -466,10 +588,10 @@
           (s8d-check (and (not (s/contains s-xsr "cpuid")) (not (s/contains s-xsr "xgetbv")) (not (s/contains s-xsr "fxsave64")))
                      "xs_restore hot path has 0 cpuid, 0 xgetbv, 0 scratch fxsave64"))))
     (let ((cc (s8d-native-gcc)))
-      (if (null cc) nil
+      (if (null cc) (s8d-skip "x64 cached FPU live silicon" "CC")
         (let ((cpath (cat td "/x64_cached_driver.c")) (bin (cat td "/x64_cached_driver")))
           (bytes-write-file (s8d-x64-cached-c-harness) cpath 420)
-          (s8d-ok "x64 cached FPU C-ABI link" (list (str cc) "-O2" "-no-pie" cpath obj-o2 "-o" bin))
+          (s8d-ok "x64 cached FPU C-ABI link" (append cc (list "-O2" "-no-pie" cpath obj-o2 "-o" bin)))
           (let ((run (s8d-ok "x64 cached FPU live silicon (0xa5 XSAVE + 2-domain preempt)" (list bin))))
             (s8d-check (s/contains run "X64_CACHED_FPU_OK")
                        "x64 cached FPU live silicon reported X64_CACHED_FPU_OK")))))
@@ -492,7 +614,7 @@
               (list "x64 S3-6 without probe compiles cleanly to --out-obj" nil
                     (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "--verify-ir" "--out-obj" obj-ok) noprobe))))
       (let ((tool (sh/which "objdump")))
-        (if (null tool) (print "[SKIP] x64 legacy symbol table: objdump not found")
+        (if (null tool) (s8d-skip "x64 legacy symbol table" "objdump")
           (let ((syms (s8d-ok "x64 legacy object symbol table" (list (str tool) "-t" obj-ok))))
             (s8d-check (not (s/contains syms "xsd_xa_fpu_"))
                        "legacy object without x64-fpu-probe! emits zero xsd_xa_fpu_* static bytes")))))
@@ -576,23 +698,21 @@
       "}"
       "")))
 
-(def- s8d-test-a64-qemu ((td str) (obj str)) -> bool (!io !fs !exec)
-  (let ((cl (sh/which "clang")) (qm (sh/which "qemu-aarch64")) (sr (sh/getenv "ALIEN_A64_SYSROOT")))
+(def- s8d-test-a64-qemu ((td str) (obj str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((mode (s8d-a64-mode)) (cc (s8d-a64-cc mode)) (qm (sh/which "qemu-aarch64")))
     (cond
-      ((or (null cl) (null qm) (null sr) (not (sh/file-p (cat sr "/usr/lib64/libc.so.6"))))
-       (progn (print "[SKIP] a64 QEMU wrapper d8..d15 + 2-domain test: clang/qemu-aarch64/ALIEN_A64_SYSROOT not found") t))
+      ((null qm) (s8d-skip "a64 QEMU wrapper d8..d15 + 2-domain test" "qemu-aarch64"))
+      ((equal mode "") (s8d-glibc-skip "a64 QEMU wrapper d8..d15 + 2-domain test"))
+      ((null cc) (s8d-skip "a64 QEMU wrapper d8..d15 + 2-domain test" "clang"))
       (t
        (let ((cp (cat td "/a64_q_drv.c")) (bn (cat td "/a64_q_drv")))
          (bytes-write-file (s8d-a64-qemu-driver) cp 420)
-         (s8d-ok "a64 QEMU wrapper d8..d15 + 2-domain clang/lld link"
-           (list (str cl) "--target=aarch64-linux-gnu" (cat "--sysroot=" sr) "-fuse-ld=lld" "-O2"
-                 "-nostartfiles" "-nodefaultlibs"
-                 (cat sr "/usr/lib64/crt1.o") (cat sr "/usr/lib64/crti.o") cp obj
-                 (cat sr "/usr/lib64/libc.so.6") (cat sr "/usr/lib64/libc_nonshared.a")
-                 (cat sr "/usr/lib/ld-linux-aarch64.so.1") (cat sr "/usr/lib64/crtn.o") "-o" bn))
-         (let ((out (s8d-ok "a64 QEMU wrapper d8..d15 + 2-domain live run" (list (str qm) "-L" sr bn))))
+         (s8d-ok (cat "a64 QEMU wrapper d8..d15 + 2-domain link (" mode ")")
+           (s8d-a64-link mode cc "-O2" cp obj bn))
+         (let ((out (s8d-ok "a64 QEMU wrapper d8..d15 + 2-domain live run" (s8d-a64-run mode (str qm) bn))))
            (s8d-check (s/contains out "A64_QEMU_D8_D15_AND_2DOM_OK")
-                      "a64 QEMU reported A64_QEMU_D8_D15_AND_2DOM_OK")))))))
+                      "a64 QEMU reported A64_QEMU_D8_D15_AND_2DOM_OK")
+           0))))))
 
 ;; (label argv) jobs for a64 fpsimd compiles over opts, in original order.
 (def- s8d-a64-jobs ((alien str) (td str) (src str) (opts (list str)) (acc (list any))) -> (list any)
@@ -674,7 +794,7 @@
     (s8d-test-a64-qemu td cobj-o2)
     (let ((a64-od (sh/which "aarch64-linux-gnu-objdump")))
       (if (null a64-od)
-        (print "[SKIP] a64 fpsimd objdump: aarch64-linux-gnu-objdump not found")
+        (s8d-skip "a64 fpsimd objdump" "aarch64-linux-gnu-objdump")
         (let* ((od (s8d-ok "a64 fpsimd objdump" (list a64-od "-d" obj-o2)))
                (s-save (s8d-sub-between od "<a64_save>:" "\n\n"))
                (s-rest (s8d-sub-between od "<a64_restore>:" "\n\n")))
@@ -858,6 +978,34 @@
     (list "d2_a64_forge_fpe_isr_mode" (s8d-rep1 am "(\"fpe_enter_only\" 0 0 t\n" "(\"fpe_enter_only\" 0 0 isr\n") af "AArch64 FPCR/FPSR access forbidden inside (attrs isr)")))
     t))
 
+;; Per-function FPCR/FPSR rows: (name mrs-fpcr msr-fpcr msr-fpsr). Enter
+;; reads FPCR and writes the IEEE value, while leave restores both words.
+(def- s8d-fpenv-rows () -> (list any)
+  (list (list "fpe_compute" 1 2 1) (list "fpe_loop_barrier" 1 2 1)
+        (list "fpe_enter_only" 1 1 0) (list "fpe_leave_only" 0 1 1)
+        (list "fpe_after_i64" 1 2 1) (list "fpe_local" 1 2 1)))
+
+;; True when one function's disassembly has exactly its expected counts.
+(def- s8d-fpenv-fn-ok? ((od str) (row (list any))) -> bool
+  (let ((body (s8d-sub-between od (cat "<" (nth 0 row) ">:") "\n\n")))
+    (and (fx> (len body) 0)
+         (fx= (s8d-count-substr body ", fpcr") (nth 1 row))
+         (fx= (s8d-count-substr body "msr\tfpcr") (nth 2 row))
+         (fx= (s8d-count-substr body "msr\tfpsr") (nth 3 row)))))
+
+;; True when every fp-env function carries its own FPCR save and restore,
+;; so another function's restore can't cover for a missing one.
+(def- s8d-fpenv-fpcr-ok? ((od str) (rows (list any))) -> bool
+  (or (null rows) (and (s8d-fpenv-fn-ok? od (car rows)) (s8d-fpenv-fpcr-ok? od (cdr rows)))))
+
+;; Objdump text with fpe_local's last FPCR restore removed, for the fault check.
+(def- s8d-drop-local-fpcr ((od str)) -> str
+  (let* ((i (s/index-of od "<fpe_local>:"))
+         (pre (sub od 0 i)) (rest (sub od i (len od)))
+         (j (s/index-of rest "msr\tfpcr"))
+         (tail (sub rest (fx+ j 8) (len rest))))
+    (cat pre (sub rest 0 (fx+ j 8)) (s8d-rep1 tail "msr\tfpcr" "nop\t----"))))
+
 (def- s8d-test-fp-env ((alien str) (irv str) (td str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((src (cat td "/fpenv.aln"))
         (x64-o2-obj (cat td "/fpenv_x86_64_none_O2.o"))
@@ -867,7 +1015,7 @@
     (bytes-write-file (s8d-fpenv-src) src 420)
     (s8d-fpenv-compile-tgts alien td src (list "x86-64-none" "x86-64-linux" "aarch64-none" "aarch64-linux"))
     (let ((tool (sh/which "objdump")))
-      (if (null tool) (print "[SKIP] x64 fp-env disassembly: objdump not found")
+      (if (null tool) (s8d-skip "x64 fp-env disassembly" "objdump")
         (let* ((od (s8d-ok "x64 fp-env objdump" (list (str tool) "-d" "-M" "intel" x64-o2-obj)))
                (s-loop (s8d-sub-between od "<fpe_loop_barrier>:" "\n\n"))
                (p-stm (s/index-of s-loop "stmxcsr"))
@@ -878,15 +1026,18 @@
                      "x64 -O2 fp-env barrier: addsd NOT hoisted before stmxcsr"))))
     (let ((a64-od (sh/which "aarch64-linux-gnu-objdump")))
       (if (null a64-od)
-        (print "[SKIP] a64 fp-env objdump: aarch64-linux-gnu-objdump not found")
+        (s8d-skip "a64 fp-env objdump" "aarch64-linux-gnu-objdump")
         (let ((od (s8d-ok "a64 fp-env objdump" (list a64-od "-d" a64-o2-obj))))
           (s8d-check (not (s/contains od ".inst")) "a64 fp-env objdump zero undefined .inst")
-          (s8d-check (and (s/contains od "fpcr") (s/contains od "fpsr")) "a64 fp-env emits mrs/msr fpcr and fpsr"))))
+          (s8d-check (s8d-fpenv-fpcr-ok? od (s8d-fpenv-rows))
+                     "a64 fp-env per-function FPCR/FPSR save+restore counts (6 functions)")
+          (s8d-check (not (s8d-fpenv-fpcr-ok? (s8d-drop-local-fpcr od) (s8d-fpenv-rows)))
+                     "a64 fp-env fault: fpe_local without its FPCR restore fails the per-function check"))))
     (let ((cc (s8d-native-gcc)))
-      (if (null cc) nil
+      (if (null cc) (s8d-skip "x64 fp-env live silicon" "CC")
         (let ((cpath (cat td "/fpenv_driver.c")) (bin (cat td "/fpenv_driver")))
           (bytes-write-file (s8d-fpenv-c-harness) cpath 420)
-          (s8d-ok "x64 fp-env C-ABI link" (list (str cc) "-O2" "-no-pie" cpath x64-o2-obj "-o" bin))
+          (s8d-ok "x64 fp-env C-ABI link" (append cc (list "-O2" "-no-pie" cpath x64-o2-obj "-o" bin)))
           (let ((run (s8d-ok "x64 fp-env live silicon run" (list bin))))
             (s8d-check (s/contains run "X64_FP_ENV_OK") "x64 fp-env live silicon reported X64_FP_ENV_OK")
             (s8d-check (or (s/contains run "X64_DAZ_ROUNDTRIP_OK") (s/contains run "X64_DAZ_REJECTED_OK"))
@@ -1052,22 +1203,22 @@
       "")))
 
 ;; Link `obj` with C driver `drv` and run it on this x86-64 host or under qemu-aarch64; prints SKIP when a tool is missing.
-(def- s8d-live ((td str) (tag str) (a64 bool) (drv str) (obj str) (want str)) -> bool (!io !fs !exec)
-  (let* ((cp (cat td "/" tag ".c")) (bn (cat td "/" tag ".exe")) (sr0 (sh/getenv "ALIEN_A64_SYSROOT")) (sr (if (stringp sr0) sr0 ""))
-         (cc (if a64 (sh/which "clang") (s8d-native-gcc))) (qm (if a64 (sh/which "qemu-aarch64") "native")))
+(def- s8d-live ((td str) (tag str) (a64 bool) (drv str) (obj str) (want str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cp (cat td "/" tag ".c")) (bn (cat td "/" tag ".exe"))
+         (mode (if a64 (s8d-a64-mode) "native"))
+         (cc (if a64 (s8d-a64-cc mode) (s8d-native-gcc)))
+         (qm (if a64 (sh/which "qemu-aarch64") "native")))
     (cond
-      ;; Without a sysroot the paths below would name the libraries of this x86-64 host.
-      ((or (null cc) (null qm) (and a64 (or (equal sr "") (not (sh/file-p (cat sr "/usr/lib64/libc.so.6"))))))
-       (progn (print (cat "[SKIP] " tag " live run: " (if a64 "clang/qemu-aarch64/ALIEN_A64_SYSROOT" "native gcc") " not found")) t))
+      ((null qm) (s8d-skip (cat tag " live run") "qemu-aarch64"))
+      ((and a64 (equal mode "")) (s8d-glibc-skip (cat tag " live run")))
+      ((null cc) (s8d-skip (cat tag " live run") (if a64 "clang" "CC")))
       (t (progn
            (bytes-write-file drv cp 420)
            (s8d-ok (cat tag " link")
-             (if a64
-               (list (str cc) "--target=aarch64-linux-gnu" (cat "--sysroot=" sr) "-fuse-ld=lld" "-O1" "-nostartfiles" "-nodefaultlibs"
-                     (cat sr "/usr/lib64/crt1.o") (cat sr "/usr/lib64/crti.o") cp obj (cat sr "/usr/lib64/libc.so.6")
-                     (cat sr "/usr/lib64/libc_nonshared.a") (cat sr "/usr/lib/ld-linux-aarch64.so.1") (cat sr "/usr/lib64/crtn.o") "-o" bn)
-               (list (str cc) "-O1" "-no-pie" cp obj "-o" bn)))
-           (s8d-check (s/contains (s8d-ok (cat tag " live run") (if a64 (list (str qm) "-L" sr bn) (list bn))) want) (cat tag " reported " want)))))))
+             (if a64 (s8d-a64-link mode cc "-O1" cp obj bn)
+               (append cc (list "-O1" "-no-pie" cp obj "-o" bn))))
+           (s8d-check (s/contains (s8d-ok (cat tag " live run") (if a64 (s8d-a64-run mode (str qm) bn) (list bn))) want) (cat tag " reported " want))
+           0)))))
 
 ;; Per-opt (t1 opt sp obj cp bn) tuples for valid programs, in opts order.
 (def- s8d-valid-tuples ((td str) (tag str) (tgt str) (opts (list str)) (acc (list any))) -> (list any)
@@ -1095,25 +1246,22 @@
                       (s8d-compile-argv alien (append (list "--target" tgt "--allow-fp-simd" "--allow-static-mut" opt "--verify-ir" "--out-obj" obj) flags) sp))))
       (s8d-valid-compile-jobs alien tgt flags (cdr tups) (cons job acc)))))
 
-;; Link jobs for valid tuples.
-(def- s8d-valid-link-jobs ((tups (list any)) (a64 bool) (cc str) (sr str) (acc (list any))) -> (list any)
+;; Link jobs for valid tuples, where `mode` picks the AArch64 glibc route.
+(def- s8d-valid-link-jobs ((tups (list any)) (a64 bool) (cc (list str)) (mode str) (acc (list any))) -> (list any) (!fs-ro !exec)
   (if (null tups) (reverse acc)
     (let* ((tup (car tups)) (t1 (nth 0 tup)) (obj (nth 3 tup)) (cp (nth 4 tup)) (bn (nth 5 tup))
-           (argv (if a64
-                     (list (str cc) "--target=aarch64-linux-gnu" (cat "--sysroot=" sr) "-fuse-ld=lld" "-O1" "-nostartfiles" "-nodefaultlibs"
-                           (cat sr "/usr/lib64/crt1.o") (cat sr "/usr/lib64/crti.o") cp obj (cat sr "/usr/lib64/libc.so.6")
-                           (cat sr "/usr/lib64/libc_nonshared.a") (cat sr "/usr/lib/ld-linux-aarch64.so.1") (cat sr "/usr/lib64/crtn.o") "-o" bn)
-                     (list (str cc) "-O1" "-no-pie" cp obj "-o" bn)))
+           (argv (if a64 (s8d-a64-link mode cc "-O1" cp obj bn)
+                     (append cc (list "-O1" "-no-pie" cp obj "-o" bn))))
            (job (list (cat t1 " link") argv)))
-      (s8d-valid-link-jobs (cdr tups) a64 cc sr (cons job acc)))))
+      (s8d-valid-link-jobs (cdr tups) a64 cc mode (cons job acc)))))
 
 ;; Run jobs for valid tuples.
-(def- s8d-valid-run-jobs ((tups (list any)) (a64 bool) (qm str) (sr str) (acc (list any))) -> (list any)
+(def- s8d-valid-run-jobs ((tups (list any)) (a64 bool) (qm str) (mode str) (acc (list any))) -> (list any) (!fs-ro !exec !try)
   (if (null tups) (reverse acc)
     (let* ((tup (car tups)) (t1 (nth 0 tup)) (bn (nth 5 tup))
-           (argv (if a64 (list (str qm) "-L" sr bn) (list bn)))
+           (argv (if a64 (s8d-a64-run mode (str qm) bn) (list bn)))
            (job (list (cat t1 " live run") argv)))
-      (s8d-valid-run-jobs (cdr tups) a64 qm sr (cons job acc)))))
+      (s8d-valid-run-jobs (cdr tups) a64 qm mode (cons job acc)))))
 
 ;; Raw parallel run without printing; results in submission order.
 (def- s8d-collect ((jobs (list any))) -> (list any) (!io !fs-ro !exec !actors !try)
@@ -1129,31 +1277,30 @@
              (s8d-valid-check-loop (cdr tups) (cdr crs) (cdr lrs) (cdr rrs) want)))))
 
 ;; SKIP variant: per tup check compile then live (prints SKIP, spawns nothing).
-(def- s8d-valid-skip-loop ((td str) (tups (list any)) (crs (list any)) (a64 bool) (drv str) (want str)) -> bool (!io !fs !exec)
-  (if (null tups) t
+(def- s8d-valid-skip-loop ((td str) (tups (list any)) (crs (list any)) (a64 bool) (drv str) (want str)) -> i64 (!io !fs !exec !try)
+  (if (null tups) 0
     (progn (s8d-check-ok-res (cat "valid programs " (nth 0 (car tups)) " compile + --verify-ir") (car crs))
-           (s8d-live td (nth 0 (car tups)) a64 drv (nth 3 (car tups)) want)
-           (s8d-valid-skip-loop td (cdr tups) (cdr crs) a64 drv want))))
+           (fx+ (s8d-live td (nth 0 (car tups)) a64 drv (nth 3 (car tups)) want)
+                (s8d-valid-skip-loop td (cdr tups) (cdr crs) a64 drv want)))))
 
 ;; Compile, verify and run one valid-program source at every optimization level.
-(def- s8d-valid-opts ((alien str) (td str) (tag str) (tgt str) (src str) (flags (list str)) (drv str) (want str) (opts (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+(def- s8d-valid-opts ((alien str) (td str) (tag str) (tgt str) (src str) (flags (list str)) (drv str) (want str) (opts (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((tups (s8d-valid-tuples td tag tgt opts nil))
          (a64 (s/contains tgt "aarch64"))
-         (sr0 (sh/getenv "ALIEN_A64_SYSROOT")) (sr (if (stringp sr0) sr0 ""))
-         (cc (if a64 (sh/which "clang")
-                 (let ((w (sh/which "gcc")) (arch (sys-exec (list "uname" "-m") "")))
-                   (if (and (not (null w)) (fx= (at arch 0) 0) (equal (at arch 1) "x86_64\n")) w nil))))
+         (mode (if a64 (s8d-a64-mode) "native"))
+         (cc (if a64 (s8d-a64-cc mode) (s8d-native-gcc)))
          (qm (if a64 (sh/which "qemu-aarch64") "native")))
     (progn (s8d-valid-write-srcs tups src)
            (let ((crs (s8d-collect (s8d-valid-compile-jobs alien tgt flags tups nil))))
-             (if (or (null cc) (null qm) (and a64 (or (equal sr "") (not (sh/file-p (cat sr "/usr/lib64/libc.so.6"))))))
+             (if (or (null cc) (null qm) (and a64 (equal mode "")))
                (s8d-valid-skip-loop td tups crs a64 drv want)
                (progn (s8d-valid-write-drvs tups drv)
-                      (let* ((lrs (s8d-collect (s8d-valid-link-jobs tups a64 cc sr nil)))
-                             (rrs (s8d-collect (s8d-valid-run-jobs tups a64 qm sr nil))))
-                        (s8d-valid-check-loop tups crs lrs rrs want))))))))
+                      (let* ((lrs (s8d-collect (s8d-valid-link-jobs tups a64 cc mode nil)))
+                             (rrs (s8d-collect (s8d-valid-run-jobs tups a64 qm mode nil))))
+                        (s8d-valid-check-loop tups crs lrs rrs want)
+                        0)))))))
 
-(def- s8d-valid-fpenv ((alien str) (td str) (tgt str) (flags (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+(def- s8d-valid-fpenv ((alien str) (td str) (tgt str) (flags (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (s8d-valid-opts alien td "fpenv" tgt (s8d-ok-fpenv-src) flags (s8d-ok-fpenv-drv) "FPENV_VALID_OK 30" (list "-O1" "-O2" "-Os")))
 
 ;; The `n`-byte transfer image that the C driver's `image` builds, for embedding as a read-only blob.
@@ -1166,7 +1313,7 @@
           acc)))))
 
 ;; `forms` is `(save restore mask-text size alignment)`.
-(def- s8d-valid-xfer ((alien str) (td str) (tag str) (tgt str) (forms (list str)) (probe bool) (local bool)) -> bool (!io !fs !fs-ro !exec !actors !try)
+(def- s8d-valid-xfer ((alien str) (td str) (tag str) (tgt str) (forms (list str)) (probe bool) (local bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((n (at forms 3)) (bp (cat td "/" tag "_img.bin")))
     (if local (bytes-write-file (s8d-image (s/contains tgt "x86") (if (equal n "512") 512 528) 0 nil) bp 420) nil)
     (s8d-valid-opts alien td tag tgt (s8d-ok-xfer-src (at forms 0) (at forms 1) (at forms 2) n (at forms 4) probe local)
@@ -1174,22 +1321,23 @@
       (s8d-ok-xfer-drv n probe local) (if local "XFER_VALID_OK 15" "XFER_VALID_OK 12") (list "-O1" "-O2" "-Os"))))
 
 ;; Every valid program must compile, verify and compute the right result on both architectures.
-(def- s8d-test-valid ((alien str) (td str)) -> bool (!io !fs !fs-ro !exec !actors !try)
-  (let ((xl (cat td "/xs_local.aln"))
-        (nf (list "a64-fpsimd-save!" "a64-fpsimd-restore!" "" "528" "16"))
-        (fx (list "x64-fxsave64!" "x64-fxrstor64!" "" "512" "16"))
-        (xs (list "x64-xsave64!" "x64-xrstor64!" " 3" "11072" "64")))
-    (s8d-valid-fpenv alien td "x86-64-none" nil)
-    (s8d-valid-fpenv alien td "x86-64-linux" (list "--alien-s"))
-    (s8d-valid-fpenv alien td "aarch64-none" nil)
-    (s8d-valid-fpenv alien td "aarch64-linux" (list "--alien-s"))
-    (s8d-valid-xfer alien td "neon" "aarch64-none" nf nil t)
-    (s8d-valid-xfer alien td "fx" "x86-64-none" fx nil t)
-    (s8d-valid-xfer alien td "fxp" "x86-64-none" fx t t)
+(def- s8d-test-valid ((alien str) (td str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((xl (cat td "/xs_local.aln"))
+         (nf (list "a64-fpsimd-save!" "a64-fpsimd-restore!" "" "528" "16"))
+         (fx (list "x64-fxsave64!" "x64-fxrstor64!" "" "512" "16"))
+         (xs (list "x64-xsave64!" "x64-xrstor64!" " 3" "11072" "64"))
+         (s-live (fx+ (s8d-valid-fpenv alien td "x86-64-none" nil)
+                      (fx+ (s8d-valid-fpenv alien td "x86-64-linux" (list "--alien-s"))
+                           (fx+ (s8d-valid-fpenv alien td "aarch64-none" nil)
+                                (fx+ (s8d-valid-fpenv alien td "aarch64-linux" (list "--alien-s"))
+                                     (fx+ (s8d-valid-xfer alien td "neon" "aarch64-none" nf nil t)
+                                          (fx+ (s8d-valid-xfer alien td "fx" "x86-64-none" fx nil t)
+                                               (fx+ (s8d-valid-xfer alien td "fxp" "x86-64-none" fx t t)
+                                                    (fx+ (s8d-valid-xfer alien td "xs" "x86-64-none" xs nil nil)
+                                                         (s8d-valid-xfer alien td "xsp" "x86-64-none" xs t nil)))))))))))
     ;; XSAVE needs 64-byte alignment, which a local buffer does not promise, so its local forms are only compiled. The live
     ;; images are large enough for a host that enables AMX tile state.
-    (s8d-valid-xfer alien td "xs" "x86-64-none" xs nil nil)
-    (s8d-valid-xfer alien td "xsp" "x86-64-none" xs t nil)
+    ;; (xs/xsp live runs are counted in s-live above.)
     (bytes-write-file
       (cat "(def prb () -> i64 (x64-fpu-probe!) (return 0))\n"
            "(def xl ((m u64)) -> i64 (attrs fpu-state-transfer) (local-buf b 2752) (x64-xsave64! b m) (x64-xrstor64! b m) (return 0))\n"
@@ -1212,7 +1360,7 @@
       (s8d-check (and (s/contains (read-file fm) "(fmov-xd 0 0)") (s/contains (read-file fm) "(movz 0 0 0)")) "AArch64 f64 leaf that moves FP bits into x0 clears it"))
     (s8d-ok "cached XSAVE/XRSTOR on local buffers verify at -O2"
       (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "-O2" "--verify-ir" "--out-obj" (cat td "/xl.o")) xl))
-    t))
+    s-live))
 
 ;; ============================================================================
 ;; 5. Edited Machine Code: Each Case Changes One Verified Module
@@ -1232,7 +1380,7 @@
     (bm-sp "invalid logical bitmask operand (rd=31 writes sp)") (shape "IR-VERIFY FAIL")
     (no-table "indirect jump without a resolved jump table in a function that controls FP state") (unseen "FP-control or state-transfer instruction in code the analysis never reaches")
     (no-label "branch to unresolved label") (xgetbv "xgetbv missing dominating CPUID(1).ECX OSXSAVE check or XCR index 0")
-    (ext-br "forbidden external branch in call-free AArch64 (attrs fpu-state-transfer) leaf") (bad-op "unknown or disallowed AArch64 opcode") (else (error "[FAIL] unknown expected diagnostic"))))
+    (ext-br "forbidden external branch in call-free AArch64 (attrs fpu-state-transfer) leaf") (bad-op "unknown or disallowed AArch64 opcode") (raw-br "raw Alien-S forbids instruction (br 5)") (else (error "[FAIL] unknown expected diagnostic"))))
 
 (def- s8d-q-pairs ((op str) (k i64) (acc str)) -> str
   (if (fx>= k 32) acc (s8d-q-pairs op (fx+ k 2) (cat acc "(" op " " (str k) " " (str (fx+ k 1)) " 0 " (str k) ")"))))
@@ -1505,7 +1653,10 @@
     ("jump_missing" "lv" no-label "(28 6 0)(5 \"ne\" \"rt_prim_oob\")" "(28 6 0)(6 \"e\" 992)(7 \"xfn:nowhere\")(0 992)")))
 (def- s8d-cases-flow-a64 () -> any
   '(("arm_unchecked" "en" fpcr "(movz 0 0 0)(ret)\n) nil" "(movz 3 0 0)(cmp-i 3 1)(bcond \"hs\" \"rt_prim_oob\")(adr-lbl 4 \"xjtbl_1\")(ldr-rx 5 4 3 1)(br 5)(lbl 40)(movn 17 0 0)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) ((\"xjtbl_1\" 40))")
-    ("arm_checked" "en" pass "(movz 0 0 0)(ret)\n) nil" "(movz 3 0 0)(cmp-i 3 1)(bcond \"hs\" \"rt_prim_oob\")(adr-lbl 4 \"xjtbl_1\")(ldr-rx 5 4 3 1)(br 5)(lbl 40)(mrs-sysreg 17 23072)(movz 16 48903 0)(movk 16 1992 1)(bic-r 17 17 16)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) ((\"xjtbl_1\" 40))")
+    ;; Raw Alien-S forbids `br` outright (the compiler emits compare-branch
+    ;; chains, never `br` dispatch): the checked-guard jump-table arm is now
+    ;; pinned as a rejection rather than a verifying positive.
+    ("arm_checked" "en" raw-br "(movz 0 0 0)(ret)\n) nil" "(movz 3 0 0)(cmp-i 3 1)(bcond \"hs\" \"rt_prim_oob\")(adr-lbl 4 \"xjtbl_1\")(ldr-rx 5 4 3 1)(br 5)(lbl 40)(mrs-sysreg 17 23072)(movz 16 48903 0)(movk 16 1992 1)(bic-r 17 17 16)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) ((\"xjtbl_1\" 40))")
     ("arm_named" "en" fpcr "(movz 0 0 0)(ret)\n) nil" "(movz 3 0 0)(cmp-i 3 1)(bcond \"hs\" \"rt_prim_oob\")(adr-lbl 4 \"xjtbl_1\")(ldr-rx 5 4 3 1)(br 5)(lbl 40)(movn 17 0 0)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) ((\"xjtbl_1\" \".L#40\"))")
     ("second_arm" "en" fpcr "(movz 0 0 0)(ret)\n) nil" "(movz 3 0 0)(cmp-i 3 1)(bcond \"hs\" \"rt_prim_oob\")(adr-lbl 4 \"xjtbl_1\")(ldr-rx 5 4 3 1)(br 5)(lbl 40)(movz 0 0 0)(ret)(lbl 41)(movn 17 0 0)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) ((\"xjtbl_1\" 40 41))")
     ("no_table" "en" no-table "(movz 0 0 0)(ret)\n) nil" "(movz 3 0 0)(cmp-i 3 1)(bcond \"hs\" \"rt_prim_oob\")(adr-lbl 4 \"xjtbl_1\")(ldr-rx 5 4 3 1)(br 5)(lbl 40)(mrs-sysreg 17 23072)(movz 16 48903 0)(movk 16 1992 1)(bic-r 17 17 16)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) nil")
@@ -1771,7 +1922,7 @@
     (s8d-export-sigs alien td rs (s8d-leaf-sig ao "a64_restore")
       '(("aarch64-none" "(static-buf st 64 :mut)") ("aarch64-apple-none" "(static-buf st 64 :mut)") ("aarch64-none" "(const-ptr-table tb ((leaf-addr a64_restore)))")))
     (let ((ld (sh/which "ld.lld")) (args (lambda ((nm str)) -> (list str) (list "-shared" "-z" "defs" "--defsym" "rt_prim_oob=0" "-o" (cat td "/xm.so") ao (cat td "/xm_" nm ".o")))))
-      (if (null ld) (print "[SKIP] cross-module transfer leaf link: ld.lld not found")
+      (if (null ld) (s8d-skip "cross-module transfer leaf link" "ld.lld")
         (progn (s8d-fail "linking an ordinary import of a transfer leaf fails" "undefined symbol: xa_leafsig_a64_restore_" (cons (str ld) (funcall args "a64_restore")))
                (s8d-ok "linking an import of its wrapper succeeds" (cons (str ld) (funcall args "a64_wrap"))))))
     (let ((h (read-file hdr)))
@@ -1863,25 +2014,52 @@
                               (s8d-lean-job lean td (cons "lean_a64_save" "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"))
                               (s8d-lean-job lean td (cons "lean_fpenv_enter" "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (return 0))\n"))
                               (s8d-lean-job lean td (cons "lean_fpenv_leave" "(def f ((b (slice u8))) -> i64 (fp-env-leave! b) (return 0))\n")))))
-        (progn (s8d-mixed-batch jobs) (print "[SKIP] alien-lean --alien-s checks: build/alien-lean not found")))
+        (progn (s8d-mixed-batch jobs) (s8d-skip "alien-lean --alien-s checks" "build/alien-lean")))
       t)))
 
 (def- main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((alien (s8d-bin "ALIEN_BIN" "build/alien"))
-        (irv (s8d-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
-        (lean (s8d-bin "ALIEN_LEAN" "build/alien-lean"))
-        (td (sh/mktemp-dir "alien-s-s3-fpu-state")))
-    (s8d-test-hung-refusal)
-    (s8d-test-x64-cached alien irv td)
-    (s8d-test-a64-fpsimd alien irv td)
-    (s8d-test-fp-env alien irv td)
-    (s8d-test-edits alien irv td)
-    (s8d-test-compiler-audit (s8d-bin "ALIEN_COMPILER_BIN" "build/alien-compiler"))
-    (s8d-test-a64-import alien td)
-    (s8d-test-valid alien td)
-    (s8d-test-negatives alien lean td)
+  ;; Tool resolution comes first, because a wrong CC or CLANG throws here
+  ;; and shouldn't leave an empty temp folder behind.
+  (let* ((alien (s8d-bin "ALIEN_BIN" "build/alien"))
+         (irv (s8d-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
+         (lean (s8d-bin "ALIEN_LEAN" "build/alien-lean"))
+         (cc (s8d-native-gcc))
+         (od (sh/which "objdump"))
+         (aod (sh/which "aarch64-linux-gnu-objdump"))
+         (mode (s8d-a64-mode))
+         (cl (s8d-a64-cc mode))
+         (qm (sh/which "qemu-aarch64"))
+         (ld (sh/which "ld.lld"))
+         (td (sh/mktemp-dir "alien-s-s3-fpu-state"))
+         (res (xa-try (lambda ()
+                        (s8d-test-hung-refusal)
+                        (s8d-test-x64-cached alien irv td)
+                        (s8d-test-a64-fpsimd alien irv td)
+                        (s8d-test-fp-env alien irv td)
+                        (s8d-test-edits alien irv td)
+                        (s8d-test-compiler-audit (s8d-bin "ALIEN_COMPILER_BIN" "build/alien-compiler"))
+                        (s8d-test-a64-import alien td)
+                        (let ((s-valid (s8d-test-valid alien td)))
+                          (s8d-test-negatives alien lean td)
+                          s-valid)))))
     (sh/rm-rf td)
-    (print "ALL S3-8D FPU STATE & FP-ENV TESTS PASSED!")
-    0))
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (let* ((a64-ok (and (not (equal mode "")) (not (null cl)) (not (null qm))))
+             (sk (fx+ (if (null cc) 1 0)
+                      (fx+ (if (null od) 1 0)
+                           (fx+ (if (null od) 1 0)
+                                (fx+ (if a64-ok 0 1)
+                                     (fx+ (if (null aod) 1 0)
+                                          (fx+ (if (null cc) 1 0)
+                                               (fx+ (if (null od) 1 0)
+                                                    (fx+ (if (null aod) 1 0)
+                                                         (fx+ (if (null ld) 1 0)
+                                                              (fx+ (if (sh/exec-p lean) 0 1)
+                                                                   (at res 1)))))))))))))
+        (print (if (fx= sk 0)
+                 "ALL S3-8D FPU STATE & FP-ENV TESTS PASSED! (0 skips)"
+                 (cat "ALL S3-8D FPU STATE & FP-ENV TESTS PASSED! (" (str sk) " skips)")))
+        0)
+      (error (str (if (vecp res) (at res 1) res))))))
 
 (main)

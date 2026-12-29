@@ -1,0 +1,295 @@
+;;; tests/multi_target/freestanding/hosts_b/w129_a64_guard_runner.aln
+;;; Wave-129 AArch64 callee-saved canary guard: builds a static Linux AArch64
+;;; ELF that calls the real w129_guard_lib.aln bytes through an INDEPENDENT
+;;; hand-encoded guard (never compiler output). The caller passes --qemu
+;;; (empty --qemu is a loud error: the invoker skips qemu-less hosts itself).
+;;;
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   --lib-dir tests/multi_target/freestanding/hosts_b
+;;;   tests/multi_target/freestanding/hosts_b/w129_a64_guard_runner.aln
+;;;   --bin <guard.bin> --symmap <guard.json> --out <guard.elf>
+;;;   --mode <positive|clobber-x19|clobber-d8|clobber-sp> --qemu <qemu-aarch64>
+;;;
+;;; Guard sequence: sp16 check -> canary x19-x28, save x29+sp -> canary d8-d15
+;;; via BSS scratch -> x0=60 -> bl guard_target -> x0==15077 (exit 30) ->
+;;; d0=2.0 d1=3.0 -> bl guard_fsum -> d0==212.33740234375 bits (exit 31) ->
+;;; recheck x19-x28 (exit 11..20), x29 (exit 21), d8-d15 (exit 22..29),
+;;; sp (exit 40) -> exit 0. Hand-encoded mutants on the identical guard
+;;; path trap with their own codes: clobber-x19 11, clobber-d8 22, and a
+;;; callee that returns with sp moved by 16 bytes traps with exit 40.
+
+(import sh :as sh)
+(import str :as s)
+(import json :as json)
+(import mt_test_helpers :only (enc-u16 words-to-bytes zero-bytes a64-movz a64-movk))
+
+;; Print PASS or abort with a diagnostic.
+(def- h-check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Read argv value following `key`, or "" when absent.
+(def- h-arg ((key str)) -> str !io
+  (h-arg-loop (sys-argv) key))
+
+(def- h-arg-loop ((a list) (key str)) -> str !io
+  (cond
+    ((null a) "")
+    ((null (cdr a)) "")
+    ((equal (car a) key) (car (cdr a)))
+    (t (h-arg-loop (cdr a) key))))
+
+;; Offset of leaf `name` in the --emit-symmap manifest `sm`.
+(def- h-sym-off ((sm (map str any)) (name str)) -> i64
+  (let ((ls (get sm "leaves")))
+    (h-sym-loop ls 0 (vec-len ls) name)))
+
+(def- h-sym-loop ((ls (vec any)) (i i64) (n i64) (name str)) -> i64
+  (if (fx>= i n)
+    (error (cat "leaf missing in symmap: " name))
+    (let ((e (at ls i)))
+      (if (equal (get e "name") name)
+        (get e "offset")
+        (h-sym-loop ls (fx+ i 1) n name)))))
+
+;; AArch64 movz/movk come from battle-tested mt_test_helpers (aliased here).
+(def- h-movz ((rd i64) (imm i64) (hw i64)) -> i64 (a64-movz rd imm hw))
+
+(def- h-movk ((rd i64) (imm i64) (hw i64)) -> i64 (a64-movk rd imm hw))
+
+;; movz/movk sequence materializing 16-bit words w0..w3 in `rd`.
+(def- h-load-w ((rd i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> (list i64)
+  (let* ((ws (list (h-movz rd w0 0)))
+         (ws (if (fx= w1 0) ws (append ws (list (h-movk rd w1 1)))))
+         (ws (if (fx= w2 0) ws (append ws (list (h-movk rd w2 2)))))
+         (ws (if (fx= w3 0) ws (append ws (list (h-movk rd w3 3))))))
+    ws))
+
+;; movz/movk sequence materializing unsigned `val` (< 2^60) in `rd`.
+(def- h-load-imm ((rd i64) (val i64)) -> (list i64)
+  (h-load-w rd (fxand val 65535) (fxand (fxshr val 16) 65535)
+               (fxand (fxshr val 32) 65535) (fxand (fxshr val 48) 65535)))
+
+(def- h-cmp ((rn i64) (rm i64)) -> i64
+  (fxor 3942645791 (fxor (fxshl rm 16) (fxshl rn 5))))
+
+(def- h-beq ((nwords i64)) -> i64 (fxor 1409286144 (fxshl nwords 5)))
+
+(def- h-bl ((off-bytes i64)) -> i64
+  (fxor 2483027968 (fxand (fxshr off-bytes 2) 67108863)))
+
+(def- h-mov-rr ((rd i64) (rs i64)) -> i64
+  (fxor 2852126720 (fxor (fxshl rs 5) rd)))
+
+;; `add xN, sp, #0`: the only way to copy SP (ORR/MOV reads XZR for Rn=31).
+
+(def- h-add-sp ((rd i64)) -> i64
+  (fxor 2432697312 (fxand rd 31)))
+
+(def- h-str-x ((rt i64) (rn i64)) -> i64
+  (fxor 4177526784 (fxor (fxshl rn 5) rt)))
+
+(def- h-ldr-x ((rt i64) (rn i64)) -> i64
+  (fxor 4181721088 (fxor (fxshl rn 5) rt)))
+
+;; str/ldr with unsigned byte offset `off` (multiple of 8).
+(def- h-str-xo ((rt i64) (rn i64) (off i64)) -> i64
+  (fxor 4177526784 (fxor (fxshl (fxshr off 3) 10) (fxor (fxshl rn 5) rt))))
+
+(def- h-ldr-xo ((rt i64) (rn i64) (off i64)) -> i64
+  (fxor 4181721088 (fxor (fxshl (fxshr off 3) 10) (fxor (fxshl rn 5) rt))))
+
+(def- h-str-d ((rt i64) (rn i64)) -> i64
+  (fxor 4244635648 (fxor (fxshl rn 5) rt)))
+
+(def- h-ldr-d ((rt i64) (rn i64)) -> i64
+  (fxor 4248829952 (fxor (fxshl rn 5) rt)))
+
+(def- h-str-do ((rt i64) (rn i64) (off i64)) -> i64
+  (fxor 4244635648 (fxor (fxshl (fxshr off 3) 10) (fxor (fxshl rn 5) rt))))
+
+(def- h-ldr-do ((rt i64) (rn i64) (off i64)) -> i64
+  (fxor 4248829952 (fxor (fxshl (fxshr off 3) 10) (fxor (fxshl rn 5) rt))))
+
+;; `mov x0, <code>; mov x8, #93; svc #0` (3 words).
+(def- h-exit ((code i64)) -> (list i64)
+  (list (h-movz 0 code 0) (h-movz 8 93 0) 3556769793))
+
+;; `cmp rN, x11; b.eq +4; <exit words>` asserting xN == x11 (5 words). The
+;; branch has to skip over the three exit words when the values match, so
+;; falling through is what reaches the exit call.
+(def- h-assert-eq ((reg i64) (code i64)) -> (list i64)
+  (append (list (h-cmp reg 11) (h-beq 4)) (h-exit code)))
+
+;; Emitter state: (reversed-words . count). _start VA is 0x401000.
+(def- h-start-va () -> i64 4198400)
+
+(def- h-emit ((st (pair (list i64) i64)) (ws (list i64))) -> (pair (list i64) i64)
+  (cons (append (h-rev ws nil) (car st)) (fx+ (cdr st) (len ws))))
+
+(def- h-rev ((ws (list i64)) (acc (list i64))) -> (list i64)
+  (if (null ws) acc (h-rev (cdr ws) (cons (car ws) acc))))
+
+(def- h-words ((st (pair (list i64) i64))) -> (list i64)
+  (h-rev (car st) nil))
+
+;; bl to absolute `target-va` from the next emission site.
+(def- h-emit-bl ((st (pair (list i64) i64)) (target-va i64)) -> (pair (list i64) i64)
+  (let ((pc (fx+ (h-start-va) (fx* (cdr st) 4))))
+    (h-emit st (list (h-bl (fx- target-va pc))))))
+
+;; x19-x28 canaries 0x0101..0x0A0A (inside the 61-bit i64 range).
+(def- h-canaries () -> (list i64)
+  (list 72340172838076673 144680345676153346 217020518514230019
+        289360691352306692 361700864190383365 434041037028460038
+        506381209866536711 578721382704613384 651061555542690057 723401728380766730))
+
+;; d8-d15 canary bit patterns 0x0101..0x0808 (inside the 61-bit i64 range).
+(def- h-dcanaries () -> (list i64)
+  (list 72340172838076673 144680345676153346 217020518514230019
+        289360691352306692 361700864190383365 434041037028460038
+        506381209866536711 578721382704613384))
+
+;; BSS base (0x500000 RW page): +0 sp, +8 x29, +16 fp scratch.
+(def- h-bss () -> i64 5242880)
+
+;; Prolog: sp16 check, x19-x28 canaries, save x29@BSS+8 and sp@BSS+0. The
+;; alignment check leaves sp & 15 in x10, so the full sp is loaded again
+;; before the save that the epilog compares against.
+(def- h-prolog ((st (pair (list i64) i64))) -> (pair (list i64) i64)
+  (let* ((st (h-emit st (list 2432697322 2453671242)))
+         (st (h-emit st (append (h-load-imm 11 0) (h-assert-eq 10 90))))
+         (st (h-emit st (h-load-imm 11 (h-bss))))
+         (st (h-emit st (list (h-add-sp 10) (h-str-x 10 11) (h-mov-rr 10 29) (h-str-xo 10 11 8)))))
+    (h-xcanaries st (h-canaries) 19)))
+
+(def- h-xcanaries ((st (pair (list i64) i64)) (cans (list i64)) (reg i64)) -> (pair (list i64) i64)
+  (if (null cans)
+    st
+    (h-xcanaries (h-emit st (h-load-imm reg (car cans))) (cdr cans) (fx+ reg 1))))
+
+;; d8-d15 canaries via the BSS+16 scratch slot (BSS+0/+8 stay intact).
+(def- h-dsetup ((st (pair (list i64) i64))) -> (pair (list i64) i64)
+  (h-dsetup-loop st (h-dcanaries) 8))
+
+(def- h-dsetup-loop ((st (pair (list i64) i64)) (cans (list i64)) (reg i64)) -> (pair (list i64) i64)
+  (if (null cans)
+    st
+    (h-dsetup-loop
+      (h-emit st (append (h-load-imm 10 (car cans)) (list (h-str-xo 10 11 16) (h-ldr-do reg 11 16))))
+      (cdr cans) (fx+ reg 1))))
+
+;; ldr dN,[BSS+16] with double-bits (w0..w3) loaded through x10.
+(def- h-set-d ((st (pair (list i64) i64)) (reg i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> (pair (list i64) i64)
+  (h-emit st (append (h-load-imm 11 (h-bss))
+                      (append (h-load-w 10 w0 w1 w2 w3) (list (h-str-xo 10 11 16) (h-ldr-do reg 11 16))))))
+
+;; Recheck x19-x28 (exit 11..20), x29 (21), d8-d15 (22..29), sp (40).
+(def- h-checks ((st (pair (list i64) i64))) -> (pair (list i64) i64)
+  (let* ((st (h-emit st (h-load-imm 11 (h-bss))))
+         (st (h-xchecks st (h-canaries) 19 11))
+         (st (h-emit st (append (h-load-imm 11 (h-bss))
+                                (append (list (h-ldr-xo 10 11 8) (h-cmp 29 10) (h-beq 4)) (h-exit 21)))))
+         (st (h-dchecks st (h-dcanaries) 8 22)))
+    (h-emit st (append (h-load-imm 11 (h-bss))
+                       (append (list (h-ldr-x 10 11) (h-add-sp 12) (h-cmp 12 10) (h-beq 4)) (h-exit 40))))))
+
+(def- h-xchecks ((st (pair (list i64) i64)) (cans (list i64)) (reg i64) (code i64)) -> (pair (list i64) i64)
+  (if (null cans)
+    st
+    (h-xchecks (h-emit st (append (h-load-imm 11 (car cans)) (h-assert-eq reg code)))
+               (cdr cans) (fx+ reg 1) (fx+ code 1))))
+
+(def- h-dchecks ((st (pair (list i64) i64)) (cans (list i64)) (reg i64) (code i64)) -> (pair (list i64) i64)
+  (if (null cans)
+    st
+    (h-dchecks (h-emit st (append (h-load-imm 11 (h-bss))
+                                 (append (list (h-str-do reg 11 16) (h-ldr-xo 10 11 16))
+                                         (append (h-load-imm 11 (car cans))
+                                                 (h-assert-eq 10 code)))))
+               (cdr cans) (fx+ reg 1) (fx+ code 1))))
+
+;; d0=2.0 d1=3.0 -> bl guard_fsum -> d0==212.33740234375 bits (exit 31). Positive only.
+(def- h-fsum-block ((st (pair (list i64) i64)) (fsum i64)) -> (pair (list i64) i64)
+  (let* ((st (h-set-d st 0 0 0 0 16384))
+         (st (h-set-d st 1 0 0 0 16392))
+         (st (h-emit-bl st fsum))
+         (st (h-emit st (append (h-load-imm 11 (h-bss)) (list (h-str-do 0 11 16) (h-ldr-xo 10 11 16))))))
+    (h-emit st (append (h-load-w 11 0 0 35532 16490) (h-assert-eq 10 31)))))
+
+;; Full _start: guard_target(60)==15077, guard_fsum(2,3) bits, rechecks.
+;; In clobber modes the mutant sits at the payload base, so the call aims there
+;; and the fsum block is skipped (the mutant cannot satisfy the fsum bits).
+(def- h-body ((sm (map str any)) (mode str)) -> (list i64)
+  (let* ((bin-va 4206592)
+         (clobber
+           (or (equal mode "clobber-x19")
+             (equal mode "clobber-d8")
+             (equal mode "clobber-sp")))
+         (tgt (if clobber bin-va (fx+ bin-va (h-sym-off sm "guard_target"))))
+         (fsum (if clobber bin-va (fx+ bin-va (h-sym-off sm "guard_fsum"))))
+         (st (cons nil 0))
+         (st (h-prolog st))
+         (st (h-dsetup st))
+         (st (h-emit st (h-load-imm 0 60)))
+         (st (h-emit-bl st tgt))
+         (st (h-emit st (append (h-load-imm 11 15077) (h-assert-eq 0 30))))
+         (st (if clobber st (h-fsum-block st fsum)))
+         (st (h-checks st))
+         (st (h-emit st (h-exit 0))))
+    (h-words st)))
+
+;; Static AArch64 ELF: _start at 0x401000, .bin at 0x403000, BSS at 0x500000.
+(def- h-elf ((out-p str) (start-ws (list i64)) (bin-bytes str)) -> bool (!io !fs)
+  (let* ((sb (words-to-bytes start-ws nil)) (sn (len sb))
+         (_chk (if (fx> sn 8192) (error "AArch64 guard exceeds 8192 B") t))
+         (tot (fx+ 12288 (len bin-bytes)))
+         (hdr (bytes-concat (list
+                (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
+                (bytes-u64 0) (enc-u16 2) (enc-u16 183) (bytes-u32 1)
+                (bytes-u64 4198400) (bytes-u64 64) (bytes-u64 0) (bytes-u32 0)
+                (enc-u16 64) (enc-u16 56) (enc-u16 2) (enc-u16 0) (enc-u16 0) (enc-u16 0)
+                (bytes-u32 1) (bytes-u32 5) (bytes-u64 0) (bytes-u64 4194304) (bytes-u64 4194304)
+                (bytes-u64 tot) (bytes-u64 tot) (bytes-u64 65536)
+                (bytes-u32 1) (bytes-u32 6) (bytes-u64 0) (bytes-u64 5242880) (bytes-u64 5242880)
+                (bytes-u64 8) (bytes-u64 524288) (bytes-u64 65536)))))
+    (write-file out-p (bytes-concat (list hdr (zero-bytes (fx- 4096 (len hdr)))
+                                            sb (zero-bytes (fx- 8192 sn)) bin-bytes)))
+    (print (cat "[PASS] AArch64 guard ELF written (" (str (len sb)) " start bytes)"))
+    t))
+
+;; Hand-encoded mutants on the identical guard path. The sp mutant moves
+;; sp by 16 bytes before returning, which only the final sp check catches.
+(def- h-mutant ((mode str)) -> str
+  (cond
+    ((equal mode "clobber-x19")
+     (words-to-bytes (list (h-movz 19 0 0) (h-movz 0 15077 0) 3596551104) nil))
+    ((equal mode "clobber-sp")
+     (words-to-bytes (list 3506455551 (h-movz 0 15077 0) 3596551104) nil))
+    (t (words-to-bytes
+         (append (h-load-imm 11 (h-bss)) (list (h-ldr-d 8 11) (h-movz 0 15077 0) 3596551104))
+         nil))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((bin-p (h-arg "--bin")) (sm-p (h-arg "--symmap"))
+        (out-p (h-arg "--out")) (mode (h-arg "--mode")) (qemu (h-arg "--qemu")))
+    (if (or (fx= (len bin-p) 0) (fx= (len sm-p) 0) (fx= (len out-p) 0))
+      (error "usage: w129_a64_guard_runner.aln --bin <guard.bin> --symmap <guard.json> --out <elf> --mode <positive|clobber-x19|clobber-d8|clobber-sp> --qemu <qemu-aarch64>"))
+    (if (fx= (len qemu) 0)
+      (error "w129_a64_guard_runner: --qemu is required (the invoker skips qemu-less hosts itself)"))
+    (h-check "runner argv parsed"
+      (or (equal mode "positive") (equal mode "clobber-x19") (equal mode "clobber-d8") (equal mode "clobber-sp")))
+    (let* ((jp (json/parse (read-file sm-p)))
+           (sm (cdr jp))
+           (payload (if (equal mode "positive") (read-file bin-p) (h-mutant mode)))
+           (body (h-body sm mode)))
+      (h-elf out-p body payload)
+      (sys-exec (list "/bin/chmod" "+x" out-p) "")
+      (let* ((r (sys-exec (list qemu out-p) ""))
+             (rc (at r 0))
+             (want (cond ((equal mode "positive") 0)
+                         ((equal mode "clobber-x19") 11)
+                         ((equal mode "clobber-sp") 40)
+                         (t 22))))
+        (h-check (cat "AArch64 guard runner (" mode "): exit " (str rc) " == " (str want))
+          (fx= rc want))
+        0))))

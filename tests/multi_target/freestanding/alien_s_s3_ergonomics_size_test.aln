@@ -56,9 +56,21 @@
     t
     `(progn (s35-chk ,(car (car pairs)) ,(cadr (car pairs))) (checks! ,@(cdr pairs)))))
 
-;; Run `body` when optional host tool predicate holds, else print a standard `[SKIP]` line.
+;; Strict mode: a missing required tool fails instead of skipping.
+(def- s35-strict? () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
+        (equal ci "1"))))
+
+;; Run `body` when optional host tool predicate holds, else fail closed under
+;; strict mode or print a standard `[SKIP]` line (returning 1 for counters).
 (defmacro with-tool (label missing-msg pred &rest body)
-  `(if ,pred (progn ,@body) (print (cat "[SKIP] " ,label ": " ,missing-msg))))
+  `(if ,pred
+     (progn ,@body)
+     (if (s35-strict?)
+       (error (cat "required test dependency missing: " ,missing-msg " (" ,label ")"))
+       (progn (print (cat "[SKIP] " ,label ": " ,missing-msg)) 1))))
 
 ;; Evaluate `body` for each static item in `items`, binding `var` hygienically.
 (defmacro each-val! (var items &rest body)
@@ -120,6 +132,28 @@
     (if (and (not (fx= rc 0)) (or (fx= (len want) 0) (s/contains out want)))
       (s35-chk label t)
       (error (cat "[FAIL] " label " expected failure containing '" want "' (rc=" (str rc) "):\n" out)))))
+
+;; True when `cc` answers --version as Clang (never by path substring), so a
+;; CC=clang.par toolchain can cover the AArch64 harness compiles.
+(def- s35-cc-is-clang ((cc (list str))) -> bool (!fs-ro !exec)
+  (if (null cc)
+    nil
+    (let ((r (sys-exec (list (car cc) "--version") "")))
+      (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) "clang")))))
+
+;; Effective AArch64 Clang: $CLANG when set, else clang on PATH, else the
+;; host CC when it actually is Clang, else nil (callers skip, counted). An
+;; explicit $CLANG has to answer --version as Clang, so CLANG=/bin/false
+;; fails at once instead of hiding behind a later missing-tool skip.
+(def- s35-eff-clang ((cc (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (let ((clang (ch/compiler-command "CLANG" (list "clang"))))
+    (cond
+      ((stringp (sh/getenv "CLANG"))
+       (if (s35-cc-is-clang clang) clang
+         (error (cat "CLANG is set but does not answer --version as Clang: " (car clang)))))
+      ((fx> (len clang) 0) clang)
+      ((s35-cc-is-clang cc) cc)
+      (t nil))))
 
 ;; Resolve a repo-relative build binary, honoring an environment override.
 (def- s35-bin ((env str) (rel str)) -> str (!fs-ro !exec)
@@ -191,9 +225,9 @@
   "static void exit_group(int code) { register long x0 __asm__(\"x0\") = code; register long x8 __asm__(\"x8\") = 94; __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8)); for (;;) {} }\n")
 
 ;; Compile a freestanding AArch64 C driver to an object file via clang.
-(def- s35-a64-cc ((clang str) (lbl str) (extra (list str)) (c-path str) (o-path str) (code str)) -> str (!io !fs !exec)
+(def- s35-a64-cc ((clang (list str)) (lbl str) (extra (list str)) (c-path str) (o-path str) (code str)) -> str (!io !fs !exec)
   (write-file c-path code)
-  (s35-ok lbl (append (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-nostdlib")
+  (s35-ok lbl (append (append clang (list "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-nostdlib"))
                       (append extra (list "-c" c-path "-o" o-path)))))
 
 ;; Link an AArch64 driver object and Alien-S object with `ld.lld` and execute under `qemu-aarch64`.
@@ -378,10 +412,12 @@
     (s35-mir-fail irv dir "s1-neg-unframed-nonleaf-mir" "aarch64-none" nil "bad_unframed_call.mir"
       (s35-a64-mir (list (s35-a64-fn "leaf_ok" 0 "(add-r 0 0 1) (ret)" "" "i2->i")
                          (s35-a64-fn "bad_caller" 0 "(bl \"leaf_ok\") (ret)" "(1 (call \"leaf_ok\") 1)" "i2->i"))) "")
+    ;; Raw Alien-S now forbids indirect `call-r` (59) outright, before any
+    ;; frame-alignment audit runs: pin the rejection with its live diagnostic.
     (s35-mir-fail irv dir "s1-neg-unframed-x64-icall" "x86-64-none" nil "bad_x64_icall.mir"
       (s35-x64-mir (list (s35-x64-fn "leaf_ok" 0 "(4 0 1) (21)" "i0->i")
                          (s35-x64-fn "bad_icall" 0 "(18 5) (1 5 4) (20 0) (163 10 10) (15 7 \"xfn:leaf_ok\") (59 7) (1 4 5) (19 5) (21)" "i1->i")))
-      "16-byte aligned stack frame")
+      "indirect call")
     0))
 
 ;; ---------------------------------------------------------------------------
@@ -465,7 +501,7 @@
   0)
 
 ;; Suite 2 & 3: Multi-word scalar returns (x86-64, live qemu-aarch64 at -O1/-O2/-Os, Wasm32 +multivalue) & C99/C11/C++20 headers.
-(def- s35-suite-mv-headers ((alien str) (irv str) (dir str) (cc (list str)) (cxx (list str)) (clang str) (gxx (? str)) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+(def- s35-suite-mv-headers ((alien str) (irv str) (dir str) (cc (list str)) (cxx (list str)) (clang (list str)) (gxx (? str)) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
   (with-paths dir
     ((src-p "mv_hdr.aln") (x64-o "mv_x64.o") (x64-h "mv_x64.h") (a64-h "mv_a64.h")
      (a64-o1 "mv_a64_o1.o") (a64-o2 "mv_a64_o2.o") (a64-os "mv_a64_os.o")
@@ -487,10 +523,10 @@
         (s35-hdr-syntax cxx "s3-host-cpp20-pedantic" "-std=c++20" "c++" x64-h)
         (s35-cc-run cxx "s2-cpp20-link" "s2-cpp20-run" (list "-std=c++20" "-pedantic-errors")
           (sh/path-join dir "mv_drv.cpp") x64-o (sh/path-join dir "mv_drv_cpp20") drv)))
-    (cond
-      ((null gxx) (print "[SKIP] s3-gxx-cpp20-pedantic: g++ not found"))
-      ((not (equal cxx (list gxx)))
-       (s35-hdr-syntax (list gxx) "s3-gxx-cpp20-pedantic" "-std=c++20" "c++" x64-h)))
+    (with-tool "s3-gxx-cpp20-pedantic" "g++ not found" (not (null gxx))
+      (if (not (equal cxx (list gxx)))
+        (s35-hdr-syntax (list gxx) "s3-gxx-cpp20-pedantic" "-std=c++20" "c++" x64-h)
+        ""))
     ;; Live qemu-aarch64 execution at -O1, -O2, -Os testing (values y x), (values x x), (values i64 f64), (values f64 i64), (values f64 f64)!
     (with-tool "s2-a64-qemu" "clang, ld.lld, or qemu-aarch64 not found" (and (fx> (len clang) 0) (fx> (len lld) 0) (fx> (len qemu) 0))
       (let ((ao (sh/path-join dir "mv_a64_drv.o")))
@@ -669,7 +705,7 @@
     0))
 
 ;; Suite 5: Opt-in bounded recursion across native, qemu-aarch64, Wasm32 0-leak caught traps, depth shadowing & CFG mutants.
-(def- s35-suite-bounded-rec ((alien str) (irv str) (dir str) (cc (list str)) (clang str) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+(def- s35-suite-bounded-rec ((alien str) (irv str) (dir str) (cc (list str)) (clang (list str)) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
   (with-paths dir
     ((src-p "brec.aln") (x64-o "brec_x64.o") (x64-h "brec_x64.h") (x64-mir "brec_x64.mir")
      (a64-o "brec_a64.o") (a64-h "brec_a64.h") (w32-o "brec_w32.o")
@@ -796,7 +832,7 @@
     0))
 
 ;; Item 6 (signed/FP/nested struct-layout across x86-64/qemu-aarch64/Wasm32) + Item 7 (Wasm32 sp-unwind 300x wraparound & engine-trap stale root).
-(def- s35-suite-r2-structs-and-wasm-unwind ((alien str) (dir str) (cc (list str)) (clang str) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+(def- s35-suite-r2-structs-and-wasm-unwind ((alien str) (dir str) (cc (list str)) (clang (list str)) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
   (with-paths dir
     ((st-src "r2_sstruct.aln") (st-x64-o "r2_sstruct_x64.o") (st-x64-h "r2_sstruct_x64.h")
      (st-a64-o "r2_sstruct_a64.o") (st-a64-h "r2_sstruct_a64.h") (st-w32-o "r2_sstruct_w32.o") (st-w32-w "r2_sstruct_w32.wasm")
@@ -856,7 +892,7 @@
           "  if (js_call_rec_catch(10) != 1) return -1;"
           "  for (int i = 0; i < 32; i++) if (canary[i] != 0xCAFE0000ULL + (uint64_t)i) return -2;"
           "  return 42; }"))
-      (s35-ok "r2-i7-w32-cc" (list clang "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c" u7-c "-o" u7-co))
+      (s35-ok "r2-i7-w32-cc" (append clang (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c" u7-c "-o" u7-co)))
       (s35-w32-run wasm-ld node "r2-i7-w32-link" "r2-i7-w32-run" (list u7-o u7-co) u7-w t
         (cat "const fs=require('fs');const b=fs.readFileSync('" u7-w "');"
              "let ex;const imports={env:{js_call_rec_catch:(n)=>{try{ex.run_rec_d(n);return 0n;}catch(e){return 1n;}}}};"
@@ -918,12 +954,14 @@
         (:fail+ "r2-i9-neg-overalign-unk-sp" "m9_unk_sp.mir" (list "--max-stack-bytes" "4096")
           (s35-x64-mir (list (s35-x64-fn "unk_al" 24 "(18 5) (1 5 4) (31 4 -32) (24 4 7) (1 4 5) (19 5) (21)" "i1->i"))) "")
         ;; Item 12 mutant (x64): opaque indirect call `59` inside bounded-recursion SCC!
+        ;; Raw Alien-S forbids indirect `call-r` (59) outright, before any
+        ;; bounded-recursion CFG audit runs: pin the rejection with its live diagnostic.
         (:fail+ "r2-i12-neg-x64-icall-in-br" "m12_x64_icall.mir" (list "--allow-bounded-recursion")
           (s35-x64-mir (list
             (s35-x64-fn "hlp" 0 "(4 0 1) (21)" "i0->i")
             (s35-x64-framed "rec" 24 8 (s35-x64-trap-tail "(10 6 4) (6 \"a\" 99) (11 6 1) (9 \"xfn:rec\") (163 10 10) (15 7 \"xfn:hlp\") (59 7)") "i2->i")
             (s35-x64-ent "")))
-          "opaque foreign call edge"))
+          "indirect call"))
       ;; Item 12 mutant (AArch64): opaque indirect `blr` inside bounded-recursion SCC!
       (s35-mir-fail irv dir "r2-i12-neg-a64-blr-in-br" "aarch64-none" (list "--allow-bounded-recursion") "m12_a64_blr.mir"
         (s35-a64-br (s35-a64-trap-tail "(cmp-i 1 4) (bcond \"hi\" 99) (blr 0) (add-i 1 1 1) (bl \"rec\")") "(7 (call \"rec\") 1) (10 (rt trap) 0)" "") ""))
@@ -934,7 +972,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Compile and run R3 Finding 1 (signed narrow field-get traps) for one optimization level `opt`.
-(def- s35-r3-f1-one ((opt str) (alien str) (dir str) (f1-src str) (cc (list str)) (clang str) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+(def- s35-r3-f1-one ((opt str) (alien str) (dir str) (f1-src str) (cc (list str)) (clang (list str)) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
   (let ((xo (sh/path-join dir (cat "r3_f1_x64" opt ".o"))) (xh (sh/path-join dir (cat "r3_f1_x64" opt ".h")))
         (ao (sh/path-join dir (cat "r3_f1_a64" opt ".o"))) (ah (sh/path-join dir (cat "r3_f1_a64" opt ".h")))
         (wo (sh/path-join dir (cat "r3_f1_w32" opt ".o"))) (ww (sh/path-join dir (cat "r3_f1_w32" opt ".wasm"))))
@@ -942,24 +980,22 @@
       ((cat "r3-f1-x64" opt) "x86-64-none" opt f1-src xo (list "--trap-mode" "sym:f1_trap" "--emit-header" xh "--verify-ir"))
       ((cat "r3-f1-a64" opt) "aarch64-none" opt f1-src ao (list "--trap-mode" "sym:f1_trap" "--emit-header" ah "--verify-ir"))
       ((cat "r3-f1-w32" opt) "wasm32-none" opt f1-src wo nil))
-    (if (fx> (len cc) 0)
+    (with-tool (cat "r3-f1-x64" opt) "no C compiler found" (fx> (len cc) 0)
       (s35-cc-run cc (cat "r3-f1-x64-cc" opt) (cat "r3-f1-x64-run" opt) (list "-std=c11")
         (sh/path-join dir (cat "r3_f1_x64" opt ".c")) xo (sh/path-join dir (cat "r3_f1_x64" opt))
         (cat (s35-c-trap-hdr xh "f1_trap")
              "int main(void){uint8_t s[256]={0}; s[0]=5;"
              "if(f_idx(s,256)!=0||s[5]!=17)return 1; if(g_neg(s,256)!=0)return 2; if(h_val(s,256)!=5)return 3; s[0]=255;"
              "if(setjmp(jb)==0){f_idx(s,256);return 4;} if(setjmp(jb)==0){g_neg(s,256);return 5;} if(setjmp(jb)==0){h_val(s,256);return 6;}"
-             "uint8_t w[256]={0}; w[2]=255; w[3]=255; if(setjmp(jb)==0){k_wide(w,256);return 7;} return 0;}\n"))
-      nil)
-    (if (and (fx> (len clang) 0) (fx> (len lld) 0) (fx> (len qemu) 0))
+             "uint8_t w[256]={0}; w[2]=255; w[3]=255; if(setjmp(jb)==0){k_wide(w,256);return 7;} return 0;}\n")))
+    (with-tool (cat "r3-f1-a64" opt) "clang, ld.lld, or qemu-aarch64 not found" (and (fx> (len clang) 0) (fx> (len lld) 0) (fx> (len qemu) 0))
       (let ((aco (sh/path-join dir (cat "r3_f1_a64_c" opt ".o"))))
         (s35-a64-cc clang (cat "r3-f1-a64-cc" opt) nil (sh/path-join dir (cat "r3_f1_a64" opt ".c")) aco
           (cat "#include <stdint.h>\n#include \"" ah "\"\n" (s35-a64-exit-group-c)
                "void f1_trap(void){exit_group(0);}\n"
                "void _start(void){uint8_t s[256]={0}; s[0]=5; if(f_idx(s,256)!=0||s[5]!=17)exit_group(1); s[0]=255; f_idx(s,256); exit_group(2);}\n"))
-        (s35-a64-ld-run lld qemu (cat "r3-f1-a64-ld" opt) (cat "r3-f1-a64-qemu" opt) aco ao (sh/path-join dir (cat "r3_f1_a64" opt ".elf"))))
-      nil)
-    (if (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
+        (s35-a64-ld-run lld qemu (cat "r3-f1-a64-ld" opt) (cat "r3-f1-a64-qemu" opt) aco ao (sh/path-join dir (cat "r3_f1_a64" opt ".elf")))))
+    (with-tool (cat "r3-f1-w32" opt) "wasm-ld or node not found" (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
       (s35-w32-run wasm-ld node (cat "r3-f1-w32-ld" opt) (cat "r3-f1-w32-run" opt) (list wo) ww t
         (s35-w32-js ww
           (cat "const m=new Uint8Array(e.memory.buffer);m.fill(0,0,256);m[0]=5;"
@@ -971,7 +1007,7 @@
 
 ;; R3 Findings 1, 5, 7, 8, 10: signed narrow field-get traps across x64/a64/w32 x -O1/-O2/-Os, Wasm32 single-return
 ;; isize/i32 call-leaf stackification, ISA let-mv shadowing u32, user param named lb:q, hex --max-stack-bytes, native usize BCE.
-(def- s35-suite-r3-signed-wasm-misc ((alien str) (dir str) (cc (list str)) (clang str) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+(def- s35-suite-r3-signed-wasm-misc ((alien str) (dir str) (cc (list str)) (clang (list str)) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
   (with-paths dir
     ((f1-src "r3_f1_sfield.aln") (f5-src "r3_f5_w32_isize.aln") (f7-src "r3_f7_isa_mv.aln")
      (f8-src "r3_f8_lbq.aln") (f10-src "r3_f10_usize_hex.aln") (o7 "r3_f7.o") (h7 "r3_f7.h") (o8 "r3_f8.o"))
@@ -996,10 +1032,9 @@
     (each-val! opt ("-O1" "-O2" "-Os")
       (let ((wo (sh/path-join dir (cat "r3_f5_w32" opt ".o"))) (ww (sh/path-join dir (cat "r3_f5_w32" opt ".wasm"))))
         (s35-compile alien (cat "r3-f5-w32" opt) "wasm32-none" opt f5-src wo nil)
-        (if (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
+        (with-tool (cat "r3-f5-w32" opt) "wasm-ld or node not found" (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
           (s35-w32-run wasm-ld node (cat "r3-f5-w32-ld" opt) (cat "r3-f5-w32-run" opt) (list wo) ww t
-            (s35-w32-js ww "if(e.wrap_ret_isize(-5)!==-5)process.exit(1);if(e.wrap_add_isize(-5)!==10n)process.exit(2);if(e.wrap_pair_i32(-3)!==6n)process.exit(3);"))
-          nil)))
+            (s35-w32-js ww "if(e.wrap_ret_isize(-5)!==-5)process.exit(1);if(e.wrap_add_isize(-5)!==10n)process.exit(2);if(e.wrap_pair_i32(-3)!==6n)process.exit(3);")))))
     ;; Finding 7: ISA let-mv shadowing a u32 local MUST clear narrow type so (set! a (shl 1 40)) does not truncate to 0!
     (write-file f7-src
       (lines
@@ -1008,21 +1043,19 @@
         "  (let-mv ((a u32) (p i64)) (call-leaf mk_u32_pair x)"
         "    (let-mv ((a i64) (b i64) (c i64) (d i64)) (x64-cpuid 0 0) (set! a (shl 1 40)) (return (+ a p)))))"))
     (s35-compile alien "r3-f7-x64-compile" "x86-64-none" "-O2" f7-src o7 (list "--allow-priv-isa" "--emit-header" h7 "--verify-ir"))
-    (if (fx> (len cc) 0)
+    (with-tool "r3-f7-x64" "no C compiler found" (fx> (len cc) 0)
       (s35-cc-run cc "r3-f7-x64-cc" "r3-f7-x64-run" (list "-std=c11") (sh/path-join dir "r3_f7.c") o7 (sh/path-join dir "r3_f7")
-        (cat "#include <stdint.h>\n#include \"" h7 "\"\nint main(void){return f7_shadow(7)==(1LL<<40)?0:1;}\n"))
-      nil)
+        (cat "#include <stdint.h>\n#include \"" h7 "\"\nint main(void){return f7_shadow(7)==(1LL<<40)?0:1;}\n")))
     ;; Finding 8: parameter named `lb:q` MUST NOT be treated as a stack `local-buf` (must keep wrap/overlap checks)!
     (write-file f8-src "(def f8_lbq ((lb:q (slice u8 mut)) (src (slice u8)) (n i64)) -> i64 (slice-memcpy! lb:q 0 src 0 n) (return (at lb:q 0)))\n")
     (s35-compile alien "r3-f8-x64-compile" "x86-64-none" "-O2" f8-src o8 (list "--trap-mode" "sym:f8_trap" "--verify-ir"))
-    (if (fx> (len cc) 0)
+    (with-tool "r3-f8-x64" "no C compiler found" (fx> (len cc) 0)
       (s35-cc-run cc "r3-f8-x64-cc" "r3-f8-x64-run" (list "-std=c11") (sh/path-join dir "r3_f8.c") o8 (sh/path-join dir "r3_f8")
         (cat (s35-c-trap-hdr "" "f8_trap")
              "extern int64_t f8_lbq(uint8_t*, int64_t, const uint8_t*, int64_t, int64_t);\n"
              "int main(void){uint8_t b[16]={1,2,3,4}; uint8_t d[16]={0};"
              "if(f8_lbq(d,16,b,16,4)!=1)return 1; if(setjmp(jb)==0){f8_lbq(b,16,b,16,4);return 2;}"
-             "if(setjmp(jb)==0){f8_lbq((uint8_t*)(uintptr_t)0xFFFFFFFFFFFFFFF8ULL,16,b,16,12);return 3;} return 0;}\n"))
-      nil)
+             "if(setjmp(jb)==0){f8_lbq((uint8_t*)(uintptr_t)0xFFFFFFFFFFFFFFF8ULL,16,b,16,12);return 3;} return 0;}\n")))
     ;; Finding 10: hex --max-stack-bytes 0x1000 --verify-ir harmonized + native 64-bit usize loop BCE preservation
     (write-file f10-src
       (lines
@@ -1144,13 +1177,12 @@
       (each-val! opt ("-O1" "-O2" "-Os")
         (let ((wo (sh/path-join dir (cat "r4_f2_w32" opt ".o"))) (ww (sh/path-join dir (cat "r4_f2_w32" opt ".wasm"))))
           (s35-compile alien (cat "r4-f2-w32-compile" opt) "wasm32-none" opt f2-src wo (list "--verify-ir"))
-          (if (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
+          (with-tool (cat "r4-f2-w32" opt) "wasm-ld or node not found" (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
             (s35-w32-run wasm-ld node (cat "r4-f2-w32-link" opt) (cat "r4-f2-w32-run" opt) (list wo) ww nil
               (cat "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('" ww "'));"
                    "const i=new WebAssembly.Instance(m,{});const e=i.exports;"
                    "if(e.norm_p(4294967297n)!==1n)throw new Error('bad hi:'+e.norm_p(4294967297n));"
-                   "if(e.norm_p(-1n)!==4294967295n)throw new Error('bad neg:'+e.norm_p(-1n));"))
-            nil)))
+                   "if(e.norm_p(-1n)!==4294967295n)throw new Error('bad neg:'+e.norm_p(-1n));")))))
       ;; Finding 3: Typed (ptr T) let-mv bindings preserve pointer type (+ positive & negative tests)!
       (write-file f3-pos
         (lines "(def- pair ((p (ptr u8))) -> (values (ptr u8) i64) (return (values p 2)))"
@@ -1443,7 +1475,7 @@
 ;; Unified minimal stub header + concise state/clob-map builders for R9 & R10 direct `xa_irv_fs_p3.aln` unit tests.
 (def- s35-p3-unit-hdr () -> str
   (lines
-    "(type xai-str-int-map map) (type xai-int-int-map map) (type xai-fp-map map) (type xai-amir-st vec) (type xai-str-list list)"
+    "(type xai-str-int-map map) (type xai-int-int-map map) (type xai-fp-map map) (type xai-amir-st vec) (type xai-str-list list) (type xai-str-set map)"
     "(def xav-list-len (xs) (len xs)) (def xav-bit (n) (fxshl 1 n)) (def xav-lbl-key (k) (str k))"
     "(def xav-list-fold (f acc xs) (if (null xs) acc (xav-list-fold f (funcall f acc (car xs)) (cdr xs))))"
     "(def xav-i1 (ins) (nth 1 ins)) (def xav-i2 (ins) (nth 2 ins)) (def xav-i3 (ins) (nth 3 ins))"
@@ -1622,10 +1654,10 @@
 (def main () -> i64 (!io !fs !exec !try !fs-ro)
   (let* ((alien (s35-bin "ALIEN_BIN" "build/alien"))
          (irv (s35-bin "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
-         (clang (s35-which "clang"))
-         (gxx (ch/resolve-exe-path "g++"))
-         (cc (ch/compiler-command "CC" (list "clang" "gcc" "cc")))
+         (cc (ch/cc-command))
          (cxx (ch/compiler-command "CXX" (list "clang++" "g++" "c++")))
+         (clang (s35-eff-clang cc))
+         (gxx (ch/resolve-exe-path "g++"))
          (lld (s35-which "ld.lld"))
          (qemu (s35-which "qemu-aarch64"))
          (wasm-ld (s35-which "wasm-ld"))
@@ -1650,7 +1682,24 @@
           (s35-suite-r8-lbuf-sizes alien dir)
           (s35-suite-r9-astra-fixes dir)
           (s35-suite-r10-opus-fixes alien dir)
-          (print "=== ALL TYPED ALIEN-S ERGONOMICS & SIZE CHECKS PASSED ===")
-          0)))))
+          (let ((cc-ok (fx> (len cc) 0))
+                (cxx-ok (fx> (len cxx) 0))
+                (gxx-ok (not (null gxx)))
+                (aq-ok (and (fx> (len clang) 0) (fx> (len lld) 0) (fx> (len qemu) 0)))
+                (w-ok (and (fx> (len wasm-ld) 0) (fx> (len node) 0)))
+                (cw-ok (and (fx> (len clang) 0) (fx> (len wasm-ld) 0) (fx> (len node) 0))))
+            (let ((sk-hdr (fx+ (if cc-ok 0 1) (fx+ (if cxx-ok 0 1) (fx+ (if gxx-ok 0 1) (fx+ (if aq-ok 0 1) (if w-ok 0 1))))))
+                  (sk-bulk (fx+ (if cc-ok 0 1) (if w-ok 0 1)))
+                  (sk-brec (fx+ (if cc-ok 0 1) (fx+ (if aq-ok 0 1) (if w-ok 0 1))))
+                  (sk-sub (fx+ (if cc-ok 0 1) (if w-ok 0 1)))
+                  (sk-unw (fx+ (if cc-ok 0 1) (fx+ (if aq-ok 0 1) (fx+ (if w-ok 0 1) (if cw-ok 0 1)))))
+                  (sk-r3f1 (fx+ (if cc-ok 0 1) (fx+ (if aq-ok 0 1) (if w-ok 0 1))))
+                  (sk-r3misc (fx+ (if w-ok 0 1) (fx+ (if cc-ok 0 1) (if cc-ok 0 1))))
+                  (sk-r4 (fx+ (if w-ok 0 1) (fx+ (if w-ok 0 1) (if w-ok 0 1)))))
+              (let ((sk (fx+ sk-hdr (fx+ sk-bulk (fx+ sk-brec (fx+ sk-sub (fx+ sk-unw (fx+ (fx+ sk-r3f1 (fx+ sk-r3f1 sk-r3f1)) (fx+ sk-r3misc sk-r4)))))))))
+                (print (if (fx= sk 0)
+                         "=== ALL TYPED ALIEN-S ERGONOMICS & SIZE CHECKS PASSED (0 skips) ==="
+                         (cat "=== ALL TYPED ALIEN-S ERGONOMICS & SIZE CHECKS PASSED (" (str sk) " skips) ===")))
+                0))))))))
 
 (main)
