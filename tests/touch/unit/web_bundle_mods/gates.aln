@@ -8,7 +8,7 @@
   (import touch.web_bundle_lex :as wbl)
   (import web_bundle_mods.support)
   (export test-minifier-asi-and-edge-regressions test-hoist-lexer-boundary-pins
-         test-core-bundle-and-slim-gates test-proto-preserve-and-bounds)
+         test-core-bundle-and-slim-gates test-proto-preserve-and-bounds test-mangle-fail-closed-regressions)
 
   ;; Verify minifier ASI regressions: concise arrow fn/class bodies, Annex B --> HTML close comments, block-comment & U+2028 newlines.
   (def test-minifier-asi-and-edge-regressions () -> i64
@@ -209,4 +209,87 @@
       (:eq (wbl/safe-scan-regex-end "a/" 0 10) 2)
       (:not (wbl/asi-next-continues-at? "+x" -1 2))
       (:is (wbl/asi-next-continues-at? "in" 0 10)))
-    0))
+    0)
+
+  ;; Assert a slim bundle declined every rename (early candidates, public tail, no renamed function) plus pats.
+  (def- need-unmangled ((out str) (pats (list str)) (msg str)) -> bool
+    (need-subs out (append (list "function usedFn(x)" "function useCodec(v)" "AlienWebHost}=_h;" "TextMeasurer}=_m;") pats)
+               (list "function $") msg))
+
+  ;; Verify the slim mangler declines all renaming on a '/' its one-byte state cannot classify, or on eval, while ordinary bundles still mangle.
+  (def test-mangle-fail-closed-regressions () -> i64
+    (let ((host (mk-slim-host "return recOk(v);")) (ff (bytes-byte 12))
+          (rec-foo "import { useCodec } from \"./am_web_codec.mjs\";\nimport { gestOk } from \"./am_web_gestures.mjs\";\n/foo/;\nexport function recOk(v) { return useCodec(gestOk(v)); }\n"))
+      ;; Positive control: slashes inside comments (including right after '}') never decline renaming.
+      (need-subs (slim-with "const helperXyz = 1;\nexport function gestOk(v) {\n  function fdecl() {} /* /re/ */\n  return helperXyz + v; // }/\n}\n" (slim-rec) host)
+                 (list "function $0(x)") (list "usedFn" "helperXyz")
+                 "slim must still mangle when the only slashes after } are comments")
+      ;; The original function-expression division, statement regexes and quote-bearing classes all keep every name.
+      (need-unmangled (slim-with "const helperXyz = 1;\nconst xdiv = function() { return 6; } / 2;\nconst resultXyz = helperXyz + xdiv;\nexport function gestOk(v) { return resultXyz + v; }\n" (slim-rec) host)
+                      (list "const helperXyz=1;" "const xdiv=function(){return 6;}/2;" "return resultXyz+v;")
+                      "slim must not rename function-expression division one-sided")
+      (need-unmangled (slim-with "export function gestOk(v) {\n  if (v) { return 1; } /foo/.test(v);\n  function fdecl() {} /bar/.test(v);\n  while (v) { break; } /baz/.test(v);\n  return v;\n}\n" (slim-rec) host)
+                      (list "/foo/.test(v)" "/bar/.test(v)" "/baz/.test(v)" "function gestOk(v)")
+                      "slim must preserve regexes after block/function/while } without renaming")
+      (need-unmangled (slim-with "const helperXyz = 1;\nexport function gestOk(v) {\n  function fdecl() {} /[\"'`]/.test(\"a\");\n  return helperXyz + v;\n}\n" (slim-rec) host)
+                      (list "const helperXyz=1;" "/[\"'`]/.test(\"a\");" "helperXyz+v;")
+                      "slim must keep a quote-bearing regex after decl } fully unmangled")
+      (need-unmangled (slim-with "const helperXyz = 1;\nexport function gestOk(v) {\n  function fdecl() {} /helperXyz/.test(\"x\");\n  return helperXyz + v;\n}\n" (slim-rec) host)
+                      (list "const helperXyz=1;" "/helperXyz/.test(\"x\");" "helperXyz+v;")
+                      "slim must decline on a candidate-bearing regex after decl }")
+      (need-unmangled (slim-with "const helperXyz = 1;\nexport function gestOk(v) {\n  const q = { valueOf() { return 12; } } / 2, s = \"a/b\";\n  return helperXyz + q + s.length + v;\n}\n" (slim-rec) host)
+                      (list "const q={valueOf(){return 12;}}/2,s=\"a/b\";" "return helperXyz+q+s.length+v;")
+                      "slim must decline on object division whose next slash sits in a string")
+      ;; Scan-pass-only hazards: the joined raw bodies put rec's leading /foo/ right after gestures' final token,
+      ;; while the IIFE wrappers separate the modules in the minified text, so only the scan abort can decline.
+      (need-unmangled (slim-with "const helperXyz = 1;\nexport function gestOk(v) { return helperXyz + v; }\n" rec-foo host)
+                      (list "const helperXyz=1;" "const{gestOk}=_g;/foo/;" "function recOk(v)")
+                      "scan pass alone must decline on a module-boundary }/ the rename pass never sees")
+      (need-unmangled (slim-with "const helperXyz = 1;\nexport function gestOk(v) { return helperXyz + v; }\nlet n = 6;\nn++\n" rec-foo host)
+                      (list "const helperXyz=1;" "n++\nreturn{gestOk};" "const{gestOk}=_g;/foo/;")
+                      "scan pass alone must decline on a module-boundary ++/ the rename pass never sees")
+      (need-unmangled (slim-with "const helperXyz = 1;\nexport function gestOk(v) { return helperXyz + v; }\nlet n = 6;\nn--\n" rec-foo host)
+                      (list "const helperXyz=1;" "n--\nreturn{gestOk};" "const{gestOk}=_g;/foo/;")
+                      "scan pass alone must decline on a module-boundary --/ the rename pass never sees")
+      ;; Rename-pass-only hazards: form feed replaces the previous byte in the scan pass but is whitespace in the
+      ;; rename pass. usedFn/useCodec sit before the hazard, so keeping a partial or flushed buffer still fails.
+      (need-unmangled (slim-with (cat "const helperXyz = 1;\nexport function gestOk(v) {\n  function fdecl() {}" ff "/foo/.test(\"x\");\n  return helperXyz + v;\n}\n") (slim-rec) host)
+                      (list "const helperXyz=1;" (cat "function fdecl(){}" ff "/foo/.test(\"x\");") "helperXyz+v;")
+                      "rename pass alone must return the whole source on a form-feed }/ the scan pass never sees")
+      (need-unmangled (slim-with (cat "const helperXyz = 1;\nexport function gestOk(v) { let n = 6; return helperXyz + n++" ff "/ 2 + v; }\n") (slim-rec) host)
+                      (list "const helperXyz=1;" (cat "return helperXyz+n++" ff "/2+v;"))
+                      "rename pass alone must return the whole source on a form-feed ++/ the scan pass never sees")
+      (need-unmangled (slim-with (cat "const helperXyz = 1;\nexport function gestOk(v) { let n = 6; return helperXyz + n--" ff "/ 2 + v; }\n") (slim-rec) host)
+                      (list "const helperXyz=1;" (cat "return helperXyz+n--" ff "/2+v;"))
+                      "rename pass alone must return the whole source on a form-feed --/ the scan pass never sees")
+      ;; Eval can observe any binding by name, so plain and escaped spellings decline renaming even with no slash hazard.
+      (need-unmangled (slim-with "const hiddenScale = 4;\nexport function gestOk(v) { return eval(\"hiddenScale\") + v; }\n" (slim-rec) host)
+                      (list "const hiddenScale=4;" "eval(\"hiddenScale\")+v;")
+                      "direct eval must decline all renaming")
+      (need-unmangled (slim-with "const hiddenScale = 4;\nexport function gestOk(v) { return hiddenScale * 0 + e\\u0076al(\"hiddenScale\") + v; }\n" (slim-rec) host)
+                      (list "const hiddenScale=4;" "e\\u0076al(\"hiddenScale\")")
+                      "escaped eval must decline all renaming")
+      (need-unmangled (slim-with "const hiddenScale = 4;\nexport function gestOk(v) { return hiddenScale * 0 + \\u0065val(\"hiddenScale\") + v; }\n" (slim-rec) host)
+                      (list "const hiddenScale=4;" "\\u0065val(\"hiddenScale\")")
+                      "u006-escaped eval must decline all renaming")
+      (need-unmangled (slim-with "const hiddenScale = 4;\nexport function gestOk(v) { return hiddenScale * 0 + e\\u{76}al(\"hiddenScale\") + v; }\n" (slim-rec) host)
+                      (list "const hiddenScale=4;" "e\\u{76}al(\"hiddenScale\")")
+                      "brace-escaped eval must decline all renaming")
+      (need-unmangled (slim-with (slim-gest) (slim-rec)
+                                 "import { recOk } from \"./am_web_reconciler.mjs\";\nconst hiddenScale = 4;\nexport class AlienWebHost { run(v) { return recOk(v) + { valueOf() { return 12; } } / 2 + eval(\"hiddenScale\"); } }\nconst meta=(n)=>G.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\nexport async function boot(){ return new AlienWebHost(); }\nif(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));\n")
+                      (list "const hiddenScale=4;" "return recOk(v)+{valueOf(){return 12;}}/2+eval(\"hiddenScale\");")
+                      "object division next to direct eval must keep run, recOk and hiddenScale unmangled")
+      ;; Multiline templates survive verbatim: the lexer never stops a regex scan inside one, and the mangler declines.
+      (need-unmangled (slim-with "const helperXyz = 1;\nexport function gestOk(v) {\n  const q = new\nclass { valueOf() { return 12; } } / `2\n// comment\n`;\n  return q;\n}\n" (slim-rec) host)
+                      (list "const helperXyz=1;" "const q=new\nclass{valueOf(){return 12;}}/ `2\n// comment\n`;\nreturn q;")
+                      "new newline class divided by a multiline template must keep the template and every name")
+      (need-unmangled (slim-with "const helperXyz = 1;\nexport function gestOk(v) {\n  let n = 6;\n  const q = n++ / 2, s = `\n usedFn\n`;\n  return s + q + helperXyz;\n}\n" (slim-rec) host)
+                      (list "const q=n++/2,s=`\n usedFn\n`;return s+q+helperXyz;")
+                      "n++ division before a multiline template must keep its text verbatim and every name")
+      (need (= (wbl/safe-scan-regex-end "/a[/\n" 1 99) -1)
+            "safe-scan-regex-end must reject an unterminated character class at a newline")
+      ;; One 192 KiB single line of division by array literals: the first hazard declines at once, so every pass stays linear.
+      (need-unmangled (slim-with (cat "const helperXyz = 1;\nexport function gestOk(v) {\n  const a = [" (rep-sb "{} / [2]," 21845 (strbuf-new 196608)) "1];\n  return helperXyz + v + a.length;\n}\n") (slim-rec) host)
+                      (list "const helperXyz=1;" "const a=[{}/[2]," "return helperXyz+v+a.length;")
+                      "a 192 KiB single line of {}/[ must decline renaming")
+      0)))
