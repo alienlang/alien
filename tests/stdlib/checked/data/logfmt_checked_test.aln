@@ -1,0 +1,1195 @@
+;;; Comprehensive conformance, adversarial, boundary, streaming scanner, emitter,
+;;; round-trip, nonzero-offset canary, and zero-alloc tests for
+;;; `lib/checked_mods/logfmt_checked.aln` (`--caps none --strict-types`).
+(import logfmt_checked :as lf)
+
+;; Assert `got == want` for test `name`.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean predicate `ok` holds for test `name`.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Assert string equality for test `name`.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want)
+    0
+    (error (cat "FAIL " name ": got=[" got "] want=[" want "]"))))
+
+;; Copy bytes of `s` into `!u8-vec` `out` in reverse index order.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert byte string `s` into a fresh `u8-vec`.
+(def- str->u8 ((s str)) -> u8-vec
+  (let ((n (len s)))
+    (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Append `v[i..n)` into `!strbuf` `sb` and freeze to a string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert `v[p..n)` into an exact byte string.
+(def- u8->str ((v &u8-vec) (p i64) (n i64)) -> str
+  (u8->str-loop v p n (strbuf-new (fx- n p))))
+
+;; Fill `!u8-vec` `out[i..n)` with byte `b`.
+(def- fill-loop ((out !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (fx>= i n) out (fill-loop (u8-vec-set out i b) (fx+ i 1) n b)))
+
+;; Fill `!i64-vec` `out[i..n)` with integer `v`.
+(def- fill-i64-loop ((out !i64-vec) (i i64) (n i64) (v i64)) -> !i64-vec
+  (if (fx>= i n) out (fill-i64-loop (i64-vec-set out i v) (fx+ i 1) n v)))
+
+;; Copy `n` bytes from `src[soff..)` into `dst[doff..)`.
+(def- clone-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (clone-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; Build buffer with `plen` leading 0xFF bytes, `v[0..n)`, and `slen` trailing 0xFE bytes.
+(def- wrap-vec ((v &u8-vec) (plen i64) (slen i64)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         (total (fx+ plen (fx+ n slen)))
+         ((b0 !u8-vec) (fill-loop (u8-vec-make total 254) 0 plen 255))
+         ((b1 !u8-vec) (clone-loop v 0 b0 plen 0 n)))
+    b1))
+
+;; Wrap string `s` with `plen` leading 0xFF bytes and `slen` trailing 0xFE bytes.
+(def- wrap-str ((s str) (plen i64) (slen i64)) -> u8-vec
+  (wrap-vec (str->u8 s) plen slen))
+
+;; Overwrite byte at `idx` of `v` with `b` in a fresh copy.
+(def- vec-set-copy ((v &u8-vec) (idx i64) (b i64)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         ((out !u8-vec) (clone-loop v 0 (u8-vec-make n 0) 0 0 n)))
+    (u8-vec-set out idx b)))
+
+;; Overwrite byte at `idx` of string `s` with `b` in a fresh `u8-vec`.
+(def- str-set-b ((s str) (idx i64) (b i64)) -> u8-vec
+  (vec-set-copy (str->u8 s) idx b))
+
+;; Build a 2-byte `u8-vec`.
+(def- u8-2 ((b0 i64) (b1 i64)) -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 2 0))
+         ((v1 !u8-vec) (u8-vec-set v0 0 b0)))
+    (u8-vec-set v1 1 b1)))
+
+;; Build a 3-byte `u8-vec`.
+(def- u8-3 ((b0 i64) (b1 i64) (b2 i64)) -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 3 0))
+         ((v1 !u8-vec) (u8-vec-set v0 0 b0))
+         ((v2 !u8-vec) (u8-vec-set v1 1 b1)))
+    (u8-vec-set v2 2 b2)))
+
+;; Build a 4-byte `u8-vec`.
+(def- u8-4 ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 4 0))
+         ((v1 !u8-vec) (u8-vec-set v0 0 b0))
+         ((v2 !u8-vec) (u8-vec-set v1 1 b1))
+         ((v3 !u8-vec) (u8-vec-set v2 2 b2)))
+    (u8-vec-set v3 3 b3)))
+
+;; True iff every byte in `v[lo..hi)` equals `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; Validate `v[0..len)` with generous budgets and flags `fl`; return rc.
+(def- vrc ((v &u8-vec) (ml i64) (mp i64) (mk i64) (mv i64) (fl i64)) -> i64
+  (lf/logfmt-validate v 0 (u8-vec-len v) ml mp mk mv fl))
+
+;; Validate `v[0..len)` and return `(slot)` from fresh 10-slot meta.
+(def- vslot ((v &u8-vec) (slot i64) (ml i64) (mp i64) (mk i64) (mv i64) (fl i64)) -> i64
+  (let (((m !i64-vec) (lf/logfmt-validate-into v 0 (u8-vec-len v) ml mp mk mv fl (lf/logfmt-meta-new))))
+    (lf/logfmt-meta-get m slot)))
+
+;; Generous validate returning rc.
+(def- gok ((s str) (fl i64)) -> i64
+  (vrc (str->u8 s) 10000 1000 1000 1000 fl))
+
+;; Generous validate returning error offset (`meta[9]`).
+(def- goff ((s str) (fl i64)) -> i64
+  (vslot (str->u8 s) 9 10000 1000 1000 1000 fl))
+
+;; Generous validate on `u8-vec` returning rc.
+(def- gok-v ((v &u8-vec) (fl i64)) -> i64
+  (vrc v 10000 1000 1000 1000 fl))
+
+;; Generous validate on `u8-vec` returning error offset.
+(def- goff-v ((v &u8-vec) (fl i64)) -> i64
+  (vslot v 9 10000 1000 1000 1000 fl))
+
+;; Verify a meta buffer has all slots `[0..7]` equal to `-1`, `meta[8] == rc`, `meta[9] == off`.
+(def- check-meta-err ((name str) (m &i64-vec) (rc i64) (off i64)) -> i64
+  (progn
+    (check-eq (cat name "-s0") (lf/logfmt-meta-get m 0) -1)
+    (check-eq (cat name "-s1") (lf/logfmt-meta-get m 1) -1)
+    (check-eq (cat name "-s2") (lf/logfmt-meta-get m 2) -1)
+    (check-eq (cat name "-s3") (lf/logfmt-meta-get m 3) -1)
+    (check-eq (cat name "-s4") (lf/logfmt-meta-get m 4) -1)
+    (check-eq (cat name "-s5") (lf/logfmt-meta-get m 5) -1)
+    (check-eq (cat name "-s6") (lf/logfmt-meta-get m 6) -1)
+    (check-eq (cat name "-s7") (lf/logfmt-meta-get m 7) -1)
+    (check-eq (cat name "-rc") (lf/logfmt-meta-rc m) rc)
+    (check-eq (cat name "-off") (lf/logfmt-meta-err-offset m) off)
+    0))
+
+;; Verify a valid 10-slot meta buffer matches exact expected counters.
+(def- check-meta-ok ((name str) (m &i64-vec)
+                     (pairs i64) (bare i64) (quoted i64) (lines i64)
+                     (mk i64) (mv i64) (flags i64) (end i64)) -> i64
+  (progn
+    (check-eq (cat name "-pairs") (lf/logfmt-meta-get m 0) pairs)
+    (check-eq (cat name "-bare") (lf/logfmt-meta-get m 1) bare)
+    (check-eq (cat name "-quoted") (lf/logfmt-meta-get m 2) quoted)
+    (check-eq (cat name "-lines") (lf/logfmt-meta-get m 3) lines)
+    (check-eq (cat name "-maxk") (lf/logfmt-meta-get m 4) mk)
+    (check-eq (cat name "-maxv") (lf/logfmt-meta-get m 5) mv)
+    (check-eq (cat name "-flags") (lf/logfmt-meta-get m 6) flags)
+    (check-eq (cat name "-rsv") (lf/logfmt-meta-get m 7) 0)
+    (check-eq (cat name "-rc") (lf/logfmt-meta-rc m) 0)
+    (check-eq (cat name "-off") (lf/logfmt-meta-err-offset m) end)
+    0))
+
+;; Verify streaming pair output slots `[0..5]`.
+(def- check-pair ((name str) (p &i64-vec)
+                  (ks i64) (ke i64) (vs i64) (ve i64) (quoted i64) (nxt i64)) -> i64
+  (progn
+    (check-eq (cat name "-ks") (i64-vec-ref p 0) ks)
+    (check-eq (cat name "-ke") (i64-vec-ref p 1) ke)
+    (check-eq (cat name "-vs") (i64-vec-ref p 2) vs)
+    (check-eq (cat name "-ve") (i64-vec-ref p 3) ve)
+    (check-eq (cat name "-q") (i64-vec-ref p 4) quoted)
+    (check-eq (cat name "-nxt") (i64-vec-ref p 5) nxt)
+    0))
+
+;; 1. Valid grammar, counts, constants, wrappers, and error messages.
+(def test-valid-grammar () -> i64
+  (let* ((fb (lf/LOGFMT_FLAG_ALLOW_BARE_KEYS))
+         (fm (lf/LOGFMT_FLAG_ALLOW_MULTILINE))
+         (fd (lf/LOGFMT_FLAG_FORBID_DUPLICATE_KEYS))
+         (fa (lf/LOGFMT_FLAG_STRICT_ASCII_KEYS))
+         (s1 (str->u8 "level=info msg=\"hello world\" count=42 empty= qempty=\"\""))
+         ((m1 !i64-vec) (lf/logfmt-validate-into s1 0 (u8-vec-len s1) 1000 100 100 100 0 (lf/logfmt-meta-new)))
+         (s2 (str->u8 "debug level=warn \"x\"=y"))
+         ((m2 !i64-vec) (lf/logfmt-validate-into s2 0 (u8-vec-len s2) 1000 100 100 100 fb (lf/logfmt-meta-new))))
+    (progn
+      (check-eq "flag-bare" fb 1)
+      (check-eq "flag-ml" fm 2)
+      (check-eq "flag-dup" fd 4)
+      (check-eq "flag-ascii" fa 8)
+      (check-eq "meta-len" (lf/LOGFMT_META_LEN) 10)
+      (check-eq "empty" (gok "" 0) 0)
+      (check-meta-ok "empty-meta"
+        (lf/logfmt-validate-into (str->u8 "") 0 0 0 0 0 0 0 (lf/logfmt-meta-new))
+        0 0 0 0 0 0 0 0)
+      (check-eq "spaces-only" (gok "   " 0) 0)
+      (check-meta-ok "spaces-meta"
+        (lf/logfmt-validate-into (str->u8 "   ") 0 3 10 0 0 0 0 (lf/logfmt-meta-new))
+        0 0 0 1 0 0 0 3)
+      (check-meta-ok "m1" m1 5 0 2 1 6 11 0 (u8-vec-len s1))
+      (check-eq "bad-quote-key" (lf/logfmt-meta-rc m2) -8)
+      (check-eq "bad-quote-key-off" (lf/logfmt-meta-err-offset m2) 17)
+      (check-meta-ok "bare+kv"
+        (lf/logfmt-validate-into (str->u8 "flag level=warn ok") 0 18 100 10 10 10 fb (lf/logfmt-meta-new))
+        3 2 0 1 5 4 fb 18)
+      (check-eq "bare-disallowed" (gok "flag" 0) -8)
+      (check-eq "bare-disallowed-off" (goff "flag" 0) 4)
+      (check-eq "bare-disallowed-sp" (gok "flag a=1" 0) -8)
+      (check-eq "bare-disallowed-sp-off" (goff "flag a=1" 0) 4)
+      (check-eq "multi-space" (gok "  a=1   b=2  " 0) 0)
+      (check-eq "empty-val" (gok "k=" 0) 0)
+      (check-eq "empty-val-mid" (gok "a= b=1" 0) 0)
+      (check-eq "empty-qval" (gok "k=\"\"" 0) 0)
+      (check-eq "esc-all" (gok "m=\"a\\\"b\\\\c\\nd\\re\\tf\\u0041\\uAbCd\\u00ff\"" 0) 0)
+      (check-eq "strict-ascii-ok" (gok "a_Z.0-9=ok" fa) 0)
+      (check-eq "strict-ascii-bad-slash" (gok "a/b=1" fa) -8)
+      (check-eq "strict-ascii-bad-slash-off" (goff "a/b=1" fa) 1)
+      (check-eq "strict-ascii-bad-colon" (gok "a:b=1" fa) -8)
+      (check-eq "strict-ascii-bad-at" (gok "a@b=1" fa) -8)
+      (check-eq "non-strict-key-ok" (gok "a/b:c@d=1" 0) 0)
+      (check-eq "multiline-lf" (gok "a=1\nb=2\n" fm) 0)
+      (check-meta-ok "multiline-lf-meta"
+        (lf/logfmt-validate-into (str->u8 "a=1\nb=2\n") 0 8 100 10 10 10 fm (lf/logfmt-meta-new))
+        2 0 0 2 1 1 fm 8)
+      (check-eq "multiline-crlf" (gok "a=1\r\nb=2\r\n" fm) 0)
+      (check-meta-ok "multiline-crlf-meta"
+        (lf/logfmt-validate-into (str->u8 "a=1\r\nb=2\r\n") 0 10 100 10 10 10 fm (lf/logfmt-meta-new))
+        2 0 0 2 1 1 fm 10)
+      (check-eq "multiline-blank-line" (gok "a=1\n  \nb=2" fm) 0)
+      (check-meta-ok "multiline-blank-meta"
+        (lf/logfmt-validate-into (str->u8 "a=1\n  \nb=2") 0 10 100 10 10 10 fm (lf/logfmt-meta-new))
+        2 0 0 3 1 1 fm 10)
+      (check-eq "multiline-only-lf" (gok "\n" fm) 0)
+      (check-meta-ok "multiline-only-lf-meta"
+        (lf/logfmt-validate-into (str->u8 "\n") 0 1 100 10 10 10 fm (lf/logfmt-meta-new))
+        0 0 0 1 0 0 fm 1)
+      (check-true "valid?-ok" (lf/logfmt-valid? (str->u8 "a=1") 0 3 100 10 10 10 0))
+      (check-true "valid?-bad" (not (lf/logfmt-valid? (str->u8 "=1") 0 2 100 10 10 10 0)))
+      (check-str "err-msg-0" (lf/logfmt-err-msg 0) "ok")
+      (check-str "err-msg-1" (lf/logfmt-err-msg -1) "bad arguments, bounds, flags, budgets, or short buffer")
+      (check-str "err-msg-2" (lf/logfmt-err-msg -2) "max-len budget exceeded")
+      (check-str "err-msg-3" (lf/logfmt-err-msg -3) "max-pairs budget exceeded")
+      (check-str "err-msg-4" (lf/logfmt-err-msg -4) "max-key-len budget exceeded")
+      (check-str "err-msg-5" (lf/logfmt-err-msg -5) "max-val-len budget exceeded")
+      (check-str "err-msg-6" (lf/logfmt-err-msg -6) "raw CR/LF forbidden")
+      (check-str "err-msg-7" (lf/logfmt-err-msg -7) "forbidden control character")
+      (check-str "err-msg-8" (lf/logfmt-err-msg -8) "invalid key")
+      (check-str "err-msg-9" (lf/logfmt-err-msg -9) "invalid unquoted value")
+      (check-str "err-msg-10" (lf/logfmt-err-msg -10) "invalid quoted value or bad escape")
+      (check-str "err-msg-11" (lf/logfmt-err-msg -11) "duplicate key on line")
+      (check-str "err-msg-12" (lf/logfmt-err-msg -12) "invalid UTF-8 sequence")
+      (check-str "err-msg-13-unk" (lf/logfmt-err-msg -13) "unknown logfmt_checked error")
+      (check-str "err-msg-unk" (lf/logfmt-err-msg 42) "unknown logfmt_checked error")
+      0)))
+
+;; 2. Bad caller args, short buffers, unknown flags, extreme i64 budgets.
+(def test-bad-args-and-bounds () -> i64
+  (let* ((s (str->u8 "a=1"))
+         (imax 1152921504606846975)
+         (imin -1152921504606846976)
+         ((sm !i64-vec) (fill-i64-loop (i64-vec-make 9 7) 0 9 7))
+         ((sm2 !i64-vec) (lf/logfmt-validate-into s 0 3 10 10 10 10 0 sm))
+         ((sp !i64-vec) (fill-i64-loop (i64-vec-make 5 9) 0 5 9))
+         ((sp2 !i64-vec) (lf/logfmt-next-pair-into s 0 3 0 sp)))
+    (progn
+      (check-eq "short-meta-rc" (lf/logfmt-meta-rc sm2) -1)
+      (check-eq "short-meta-off" (lf/logfmt-meta-err-offset sm2) -1)
+      (check-eq "short-meta-get" (lf/logfmt-meta-get sm2 0) -1)
+      (check-eq "short-meta-slot0" (i64-vec-ref sm2 0) -1)
+      (check-eq "short-meta-slot8" (i64-vec-ref sm2 8) -1)
+      (check-eq "short-pair-slot0" (i64-vec-ref sp2 0) -1)
+      (check-eq "short-pair-slot4" (i64-vec-ref sp2 4) -1)
+      (check-eq "neg-start" (lf/logfmt-validate s -1 3 10 10 10 10 0) -1)
+      (check-eq "end-gt-len" (lf/logfmt-validate s 0 4 10 10 10 10 0) -1)
+      (check-eq "start-gt-end" (lf/logfmt-validate s 2 1 10 10 10 10 0) -1)
+      (check-eq "imax-start" (lf/logfmt-validate s imax imax 10 10 10 10 0) -1)
+      (check-eq "imin-start" (lf/logfmt-validate s imin 0 10 10 10 10 0) -1)
+      (check-eq "neg-flags" (vrc s 10 10 10 10 -1) -1)
+      (check-eq "bad-flags-16" (vrc s 10 10 10 10 16) -1)
+      (check-eq "bad-flags-255" (vrc s 10 10 10 10 255) -1)
+      (check-eq "neg-maxlen" (vrc s -1 10 10 10 0) -1)
+      (check-eq "neg-maxpairs" (vrc s 10 -1 10 10 0) -1)
+      (check-eq "neg-maxk" (vrc s 10 10 -1 10 0) -1)
+      (check-eq "neg-maxv" (vrc s 10 10 10 -1 0) -1)
+      (check-eq "imax-budgets" (vrc s imax imax imax imax 0) 0)
+      (check-eq "scan-bad-flags"
+        (i64-vec-ref (lf/logfmt-next-pair-into s 0 3 16 (lf/logfmt-pair-new)) 5) -1)
+      (check-eq "scan-bad-bounds"
+        (i64-vec-ref (lf/logfmt-next-pair-into s 2 1 0 (lf/logfmt-pair-new)) 5) -1)
+      (check-eq "scan-neg-pos"
+        (i64-vec-ref (lf/logfmt-next-pair-into s -1 3 0 (lf/logfmt-pair-new)) 5) -1)
+      (check-eq "key-valid-bad-flags"
+        (if (lf/logfmt-key-valid? s 0 1 16) -1 0) 0)
+      (check-eq "meta-get-neg-slot" (lf/logfmt-meta-get (lf/logfmt-meta-new) -1) -1)
+      (check-eq "meta-get-10-slot" (lf/logfmt-meta-get (lf/logfmt-meta-new) 10) -1)
+      (let ((m9 (fill-i64-loop (i64-vec-make 9 7) 0 9 7)))
+        (progn
+          (check-eq "meta-rc-direct-9" (lf/logfmt-meta-rc m9) -1)
+          (check-eq "meta-off-direct-9" (lf/logfmt-meta-err-offset m9) -1)
+          (check-eq "meta-get-direct-9" (lf/logfmt-meta-get m9 0) -1)))
+      (check-eq "all-flags-15-ok" (gok "flag a=1\nb=2" 15) 0)
+      (check-eq "all-flags-15-dup" (gok "a=1\nb=2 b=3" 15) -11)
+      0)))
+
+;; 3. DoS budgets, exact boundaries, and max-len priority over syntax errors.
+(def test-budgets-and-priority () -> i64
+  (let ((garbage (str-set-b "!@#\"==\n\t\r\n" 8 0)))
+    (progn
+      ;; max-len MUST win (-2) over syntax, quotes, CRLF, NUL, and bad UTF-8.
+      (check-eq "maxlen-priority-rc" (vrc garbage 5 100 100 100 0) -2)
+      (check-eq "maxlen-priority-off" (vslot garbage 9 5 100 100 100 0) 5)
+      (check-eq "maxlen-0-nonempty-rc" (vrc (str->u8 "a") 0 10 10 10 0) -2)
+      (check-eq "maxlen-0-nonempty-off" (vslot (str->u8 "a") 9 0 10 10 10 0) 0)
+      (check-eq "maxlen-exact-ok" (vrc (str->u8 "a=1") 3 10 10 10 0) 0)
+      (check-eq "maxlen-under-1" (vrc (str->u8 "a=1") 2 10 10 10 0) -2)
+      (check-eq "maxlen-bad-utf8-priority" (vrc (u8-4 255 255 255 255) 2 10 10 10 0) -2)
+      ;; max-pairs
+      (check-eq "maxpairs-0-empty" (vrc (str->u8 "") 10 0 10 10 0) 0)
+      (check-eq "maxpairs-0-one" (vrc (str->u8 "a=1") 10 0 10 10 0) -3)
+      (check-eq "maxpairs-0-off" (vslot (str->u8 "a=1") 9 10 0 10 10 0) 0)
+      (check-eq "maxpairs-1-ok" (vrc (str->u8 "a=1") 10 1 10 10 0) 0)
+      (check-eq "maxpairs-1-two" (vrc (str->u8 "a=1 b=2") 10 1 10 10 0) -3)
+      (check-eq "maxpairs-1-two-off" (vslot (str->u8 "a=1 b=2") 9 10 1 10 10 0) 4)
+      ;; max-key-len
+      (check-eq "maxkey-0-key" (vrc (str->u8 "a=1") 10 10 0 10 0) -4)
+      (check-eq "maxkey-0-key-off" (vslot (str->u8 "a=1") 9 10 10 0 10 0) 0)
+      (check-eq "maxkey-0-eq-grammar-wins" (vrc (str->u8 "=1") 10 10 0 10 0) -8)
+      (check-eq "maxkey-2-ok" (vrc (str->u8 "ab=1") 10 10 2 10 0) 0)
+      (check-eq "maxkey-2-over" (vrc (str->u8 "abc=1") 10 10 2 10 0) -4)
+      (check-eq "maxkey-2-over-off" (vslot (str->u8 "abc=1") 9 10 10 2 10 0) 2)
+      (check-eq "maxkey-2-strict-ok" (vrc (str->u8 "ab=1") 10 10 2 10 (lf/LOGFMT_FLAG_STRICT_ASCII_KEYS)) 0)
+      (check-eq "maxkey-2-strict-over" (vrc (str->u8 "abc=1") 10 10 2 10 (lf/LOGFMT_FLAG_STRICT_ASCII_KEYS)) -4)
+      (check-eq "maxkey-2-strict-off" (vslot (str->u8 "abc=1") 9 10 10 2 10 (lf/LOGFMT_FLAG_STRICT_ASCII_KEYS)) 2)
+      ;; max-val-len (unquoted and quoted)
+      (check-eq "maxval-0-empty-ok" (vrc (str->u8 "k=") 10 10 10 0 0) 0)
+      (check-eq "maxval-0-qempty-ok" (vrc (str->u8 "k=\"\"") 10 10 10 0 0) 0)
+      (check-eq "maxval-0-uval" (vrc (str->u8 "k=x") 10 10 10 0 0) -5)
+      (check-eq "maxval-0-uval-off" (vslot (str->u8 "k=x") 9 10 10 10 0 0) 2)
+      (check-eq "maxval-2-uval-ok" (vrc (str->u8 "k=ab") 10 10 10 2 0) 0)
+      (check-eq "maxval-2-uval-over" (vrc (str->u8 "k=abc") 10 10 10 2 0) -5)
+      (check-eq "maxval-2-uval-off" (vslot (str->u8 "k=abc") 9 10 10 10 2 0) 4)
+      (check-eq "maxval-2-qval-ok" (vrc (str->u8 "k=\"ab\"") 10 10 10 2 0) 0)
+      (check-eq "maxval-2-qval-over" (vrc (str->u8 "k=\"abc\"") 10 10 10 2 0) -5)
+      (check-eq "maxval-2-qval-off" (vslot (str->u8 "k=\"abc\"") 9 10 10 10 2 0) 5)
+      (check-eq "maxval-esc-2-ok" (vrc (str->u8 "k=\"\\n\"") 10 10 10 2 0) 0)
+      (check-eq "maxval-esc-1-over" (vrc (str->u8 "k=\"\\n\"") 10 10 10 1 0) -5)
+      (check-eq "maxval-esc-1-over-off" (vslot (str->u8 "k=\"\\n\"") 9 10 10 10 1 0) 3)
+      (let ((w (wrap-str "k=\"\\n\"" 4 2)))
+        (check-eq "maxval-esc-1-over-off-nz"
+          (lf/logfmt-meta-err-offset (lf/logfmt-validate-into w 4 10 10 10 10 1 0 (lf/logfmt-meta-new))) 7))
+      (check-eq "maxval-esc-bad-wins" (vrc (str->u8 "k=\"\\q\"") 10 10 10 1 0) -10)
+      (check-eq "maxval-u4-6-ok" (vrc (str->u8 "k=\"\\u0041\"") 10 10 10 6 0) 0)
+      (check-eq "maxval-u4-5-over" (vrc (str->u8 "k=\"\\u0041\"") 10 10 10 5 0) -5)
+      (check-eq "maxval-u4-bad-wins" (vrc (str->u8 "k=\"\\u004g\"") 10 10 10 2 0) -10)
+      0)))
+
+;; 4. CRLF log-injection attacks, CTLs, quotes, escapes, and left-to-right priority.
+(def test-injection-and-syntax-errors () -> i64
+  (let ((fm (lf/LOGFMT_FLAG_ALLOW_MULTILINE))
+        (fb (lf/LOGFMT_FLAG_ALLOW_BARE_KEYS)))
+    (progn
+      ;; CRLF / LF log-injection attacks in single-line mode
+      (check-eq "lf-inject-uval" (gok "msg=ok\nlevel=error" 0) -6)
+      (check-eq "lf-inject-uval-off" (goff "msg=ok\nlevel=error" 0) 6)
+      (check-eq "crlf-inject-uval" (gok "msg=ok\r\nlevel=error" 0) -6)
+      (check-eq "crlf-inject-uval-off" (goff "msg=ok\r\nlevel=error" 0) 6)
+      (check-eq "lf-trailing-single" (gok "msg=ok\n" 0) -6)
+      (check-eq "lf-leading-single" (gok "\nmsg=ok" 0) -6)
+      (check-eq "lf-in-key-single" (gok "a\nb=1" 0) -6)
+      (check-eq "cr-in-key-ml" (gok "a\rb=1" fm) -6)
+      (check-eq "cr-in-key-ml-off" (goff "a\rb=1" fm) 1)
+      (check-eq "cr-eof-ml" (gok "a=1\r" fm) -6)
+      (check-eq "cr-in-uval-ml" (gok "a=1\rb=2" fm) -6)
+      (check-eq "lf-in-qval-single" (gok "msg=\"ok\nlevel=error\"" 0) -6)
+      (check-eq "lf-in-qval-ml" (gok "msg=\"ok\nlevel=error\"" fm) -6)
+      (check-eq "cr-in-qval-ml" (gok "msg=\"ok\rlevel=error\"" fm) -6)
+      (check-eq "lf-after-qval-single" (gok "msg=\"ok\"\n" 0) -6)
+      (check-eq "lf-after-qval-single-off" (goff "msg=\"ok\"\n" 0) 8)
+      (check-eq "cr-after-qval-ml" (gok "msg=\"ok\"\rx" fm) -6)
+      ;; Control bytes: NUL, BEL, TAB, DEL
+      (check-eq "nul-key" (gok-v (str-set-b "a_b=1" 1 0) 0) -7)
+      (check-eq "nul-key-off" (goff-v (str-set-b "a_b=1" 1 0) 0) 1)
+      (check-eq "nul-uval" (gok-v (str-set-b "a=1x2" 3 0) 0) -7)
+      (check-eq "nul-qval" (gok-v (str-set-b "a=\"x\"" 3 0) 0) -7)
+      (check-eq "tab-sep" (gok-v (str-set-b "a=1 b=2" 3 9) 0) -7)
+      (check-eq "tab-sep-off" (goff-v (str-set-b "a=1 b=2" 3 9) 0) 3)
+      (check-eq "del-uval" (gok-v (str-set-b "a=1x" 3 127) 0) -7)
+      (check-eq "bel-after-qval" (gok-v (str-set-b "a=\"x\" " 5 7) 0) -7)
+      ;; Key errors (-8)
+      (check-eq "leading-eq" (gok "=val" 0) -8)
+      (check-eq "leading-eq-off" (goff "=val" 0) 0)
+      (check-eq "quote-in-key" (gok "a\"b=1" 0) -8)
+      (check-eq "quote-in-key-off" (goff "a\"b=1" 0) 1)
+      (check-eq "bare-key-no-flag" (gok "abc" 0) -8)
+      (check-eq "bare-key-ok-flag" (gok "abc" fb) 0)
+      ;; Unquoted value errors (-9)
+      (check-eq "quote-in-uval" (gok "k=a\"b" 0) -9)
+      (check-eq "quote-in-uval-off" (goff "k=a\"b" 0) 3)
+      (check-eq "eq-in-uval" (gok "k=a=b" 0) -9)
+      (check-eq "eq-in-uval-off" (goff "k=a=b" 0) 3)
+      ;; Quoted value errors (-10)
+      (check-eq "unclosed-qval" (gok "k=\"abc" 0) -10)
+      (check-eq "unclosed-qval-off" (goff "k=\"abc" 0) 2)
+      (check-eq "dangling-bs" (gok "k=\"abc\\" 0) -10)
+      (check-eq "dangling-bs-off" (goff "k=\"abc\\" 0) 6)
+      (check-eq "unknown-esc-q" (gok "k=\"\\q\"" 0) -10)
+      (check-eq "unknown-esc-q-off" (goff "k=\"\\q\"" 0) 4)
+      (check-eq "unknown-esc-x" (gok "k=\"\\x20\"" 0) -10)
+      (check-eq "u4-trunc-0" (gok "k=\"\\u\"" 0) -10)
+      (check-eq "u4-trunc-lf" (gok "k=\"\\u\n" 0) -10)
+      (check-eq "u4-trunc-lf-off" (goff "k=\"\\u\n" 0) 5)
+      (check-eq "u4-trunc-cr" (gok "k=\"\\u\r" 0) -10)
+      (check-eq "u4-trunc-cr-off" (goff "k=\"\\u\r" 0) 5)
+      (check-eq "u4-trunc-3" (gok "k=\"\\u123\"" 0) -10)
+      (check-eq "u4-trunc-3-off" (goff "k=\"\\u123\"" 0) 8)
+      (check-eq "u4-bad-hex" (gok "k=\"\\u12g4\"" 0) -10)
+      (check-eq "u4-bad-hex-off" (goff "k=\"\\u12g4\"" 0) 7)
+      (check-eq "trailing-junk" (gok "k=\"a\"b" 0) -10)
+      (check-eq "trailing-junk-off" (goff "k=\"a\"b" 0) 5)
+      (check-eq "trailing-quote" (gok "k=\"a\"\"b\"" 0) -10)
+      (check-eq "trailing-eq" (gok "k=\"a\"=1" 0) -10)
+      ;; Invalid UTF-8 (-12) and valid UTF-8
+      (check-eq "utf8-2b-ok" (gok-v (u8-4 107 61 195 169) 0) 0)
+      (check-eq "utf8-bad-ff-val" (gok-v (u8-3 107 61 255) 0) -12)
+      (check-eq "utf8-bad-ff-val-off" (goff-v (u8-3 107 61 255) 0) 2)
+      (check-eq "utf8-bad-key" (gok-v (u8-3 255 61 49) 0) -12)
+      (check-eq "utf8-bad-key-off" (goff-v (u8-3 255 61 49) 0) 0)
+      (check-eq "utf8-overlong" (gok-v (u8-4 107 61 192 128) 0) -12)
+      (check-eq "utf8-cont-192" (gok-v (u8-4 107 61 194 192) 0) -12)
+      (check-eq "utf8-surrogate-d800" (gok-v (wrap-vec (u8-3 237 160 128) 0 0) 0) -12)
+      (check-eq "utf8-surrogate-val"
+        (gok-v (let* (((b0 !u8-vec) (u8-vec-make 5 107))
+                      ((b1 !u8-vec) (u8-vec-set b0 1 61))
+                      ((b2 !u8-vec) (u8-vec-set b1 2 237))
+                      ((b3 !u8-vec) (u8-vec-set b2 3 160)))
+                 (u8-vec-set b3 4 128)) 0) -12)
+      (check-eq "utf8-above-10ffff"
+        (gok-v (let* (((b0 !u8-vec) (u8-vec-make 6 107))
+                      ((b1 !u8-vec) (u8-vec-set b0 1 61))
+                      ((b2 !u8-vec) (u8-vec-set b1 2 244))
+                      ((b3 !u8-vec) (u8-vec-set b2 3 144))
+                      ((b4 !u8-vec) (u8-vec-set b3 4 128)))
+                 (u8-vec-set b4 5 128)) 0) -12)
+      (check-eq "utf8-surrogate" (gok-v (str-set-b "k=aaa" 2 237) 0) -12)
+      (check-eq "utf8-span-ok"
+        (if (lf/logfmt-utf8-valid-span? (u8-4 195 169 65 66) 0 4) 0 -1) 0)
+      (check-eq "utf8-span-bad"
+        (if (lf/logfmt-utf8-valid-span? (u8-2 195 40) 0 2) -1 0) 0)
+      (check-eq "utf8-span-oob"
+        (if (lf/logfmt-utf8-valid-span? (u8-2 65 66) 0 5) -1 0) 0)
+      ;; Left-to-right first failure wins!
+      (check-eq "l2r-key-before-ctl" (gok-v (str-set-b "bad\"key=1x" 9 1) 0) -8)
+      (check-eq "l2r-esc-before-ctl" (gok-v (str-set-b "k=\"a\\qb\"x" 8 1) 0) -10)
+      (check-eq "l2r-lf-before-junk" (gok "k=\"a\nb\"junk" 0) -6)
+      (check-eq "l2r-lf-before-junk-off" (goff "k=\"a\nb\"junk" 0) 4)
+      0)))
+
+;; 5. Duplicate-key detection (same line, bare+kv, quoted values, multiline).
+(def test-duplicates () -> i64
+  (let* ((fd (lf/LOGFMT_FLAG_FORBID_DUPLICATE_KEYS))
+         (fdb (fx+ fd (lf/LOGFMT_FLAG_ALLOW_BARE_KEYS)))
+         (fdm (fx+ fd (lf/LOGFMT_FLAG_ALLOW_MULTILINE))))
+    (progn
+      (check-eq "dup-allowed-default" (gok "a=1 a=2" 0) 0)
+      (check-eq "dup-forbidden" (gok "a=1 a=2" fd) -11)
+      (check-eq "dup-forbidden-off" (goff "a=1 a=2" fd) 4)
+      (check-eq "dup-later" (gok "a=1 b=2 c=3 a=4" fd) -11)
+      (check-eq "dup-later-off" (goff "a=1 b=2 c=3 a=4" fd) 12)
+      (check-eq "dup-bare-then-kv" (gok "flag flag=1" fdb) -11)
+      (check-eq "dup-kv-then-bare" (gok "flag=1 flag" fdb) -11)
+      (check-eq "dup-bare-bare" (gok "flag flag" fdb) -11)
+      (check-eq "dup-not-in-qval" (gok "x=\"a=1\" a=2" fd) 0)
+      (check-eq "dup-not-after-esc-quote" (gok "x=\"\\\"a=1\" a=2" fd) 0)
+      (check-eq "dup-not-after-u0022" (gok "x=\"a\\u0022\" a=2" fd) 0)
+      (check-eq "dup-prefix-distinct" (gok "a=1 ab=2 ba=3" fd) 0)
+      (check-eq "dup-prefix-long-first" (gok "ab=1 a=2" fd) 0)
+      (check-eq "dup-different-lines-ok" (gok "a=1\na=2\r\na=3" fdm) 0)
+      (check-eq "dup-second-line-err" (gok "a=1\nb=2 b=3" fdm) -11)
+      (check-eq "dup-second-line-off" (goff "a=1\nb=2 b=3" fdm) 8)
+      (check-eq "dup-before-bad-val" (gok "a=1 a=\"bad" fd) -11)
+      (check-eq "dup-before-bad-val-off" (goff "a=1 a=\"bad" fd) 4)
+      0)))
+
+;; 6. Nonzero `start` absolute offsets and full 10-slot meta reset for every error code.
+(def test-nonzero-start-and-meta-reuse () -> i64
+  (let* ((fm (lf/LOGFMT_FLAG_ALLOW_MULTILINE))
+         (fd (lf/LOGFMT_FLAG_FORBID_DUPLICATE_KEYS))
+         (p 5)
+         (wok (wrap-str "a=1 b=\"hi\"" p 4))
+         ((m0 !i64-vec) (lf/logfmt-meta-new))
+         ((m1 !i64-vec) (lf/logfmt-validate-into wok p (fx- (u8-vec-len wok) 4) 100 10 10 10 0 m0)))
+    (check-meta-ok "nz-ok" m1 2 0 1 1 1 2 0 (fx+ p 10))
+    (let* ((w2 (wrap-str "abcde" p 2))
+           ((m2 !i64-vec) (lf/logfmt-validate-into w2 p (fx+ p 5) 3 10 10 10 0 m1)))
+      (check-meta-err "nz-e2" m2 -2 (fx+ p 3))
+      (let* ((w3 (wrap-str "a=1 b=2" p 2))
+             ((m3 !i64-vec) (lf/logfmt-validate-into w3 p (fx+ p 7) 100 1 10 10 0 m2)))
+        (check-meta-err "nz-e3" m3 -3 (fx+ p 4))
+        (let* ((w4 (wrap-str "abcd=1" p 2))
+               ((m4 !i64-vec) (lf/logfmt-validate-into w4 p (fx+ p 6) 100 10 2 10 0 m3)))
+          (check-meta-err "nz-e4" m4 -4 (fx+ p 2))
+          (let* ((w5 (wrap-str "k=abcd" p 2))
+                 ((m5 !i64-vec) (lf/logfmt-validate-into w5 p (fx+ p 6) 100 10 10 2 0 m4)))
+            (check-meta-err "nz-e5" m5 -5 (fx+ p 4))
+            (let* ((w6 (wrap-str "a=1\nb=2" p 2))
+                   ((m6 !i64-vec) (lf/logfmt-validate-into w6 p (fx+ p 7) 100 10 10 10 0 m5)))
+              (check-meta-err "nz-e6" m6 -6 (fx+ p 3))
+              (let* ((w7 (wrap-vec (str-set-b "a=x" 2 1) p 2))
+                     ((m7 !i64-vec) (lf/logfmt-validate-into w7 p (fx+ p 3) 100 10 10 10 0 m6)))
+                (check-meta-err "nz-e7" m7 -7 (fx+ p 2))
+                (let* ((w8 (wrap-str "a=1 =2" p 2))
+                       ((m8 !i64-vec) (lf/logfmt-validate-into w8 p (fx+ p 6) 100 10 10 10 0 m7)))
+                  (check-meta-err "nz-e8" m8 -8 (fx+ p 4))
+                  (let* ((w9 (wrap-str "a=x\"y" p 2))
+                         ((m9 !i64-vec) (lf/logfmt-validate-into w9 p (fx+ p 5) 100 10 10 10 0 m8)))
+                    (check-meta-err "nz-e9" m9 -9 (fx+ p 3))
+                    (let* ((w10 (wrap-str "a=\"xy\"z" p 2))
+                           ((m10 !i64-vec) (lf/logfmt-validate-into w10 p (fx+ p 7) 100 10 10 10 0 m9)))
+                      (check-meta-err "nz-e10" m10 -10 (fx+ p 6))
+                      (let* ((w11 (wrap-str "a=1 a=2" p 2))
+                             ((m11 !i64-vec) (lf/logfmt-validate-into w11 p (fx+ p 7) 100 10 10 10 fd m10)))
+                        (check-meta-err "nz-e11" m11 -11 (fx+ p 4))
+                        (let* ((w12 (wrap-vec (u8-3 107 61 255) p 2))
+                               ((m12 !i64-vec) (lf/logfmt-validate-into w12 p (fx+ p 3) 100 10 10 10 0 m11)))
+                          (check-meta-err "nz-e12" m12 -12 (fx+ p 2))
+                          (let (((m13 !i64-vec) (lf/logfmt-validate-into w12 p (fx+ p 3) -1 10 10 10 0 m12)))
+                            (check-meta-err "nz-e1" m13 -1 -1)
+                            (let (((m14 !i64-vec) (lf/logfmt-validate-into wok p (fx- (u8-vec-len wok) 4) 100 10 10 10 fm m13)))
+                              (check-meta-ok "nz-recover" m14 2 0 1 1 1 2 fm (fx+ p 10)))))))))))))))))
+
+;; 7. Zero-GC streaming pair scanner (`logfmt-next-pair-into`).
+(def test-streaming-scanner () -> i64
+  (let* ((fbm (fx+ (lf/LOGFMT_FLAG_ALLOW_BARE_KEYS) (lf/LOGFMT_FLAG_ALLOW_MULTILINE)))
+         (doc (wrap-str "k1=v1 bare k2= k3=\"\" k4=\"a\\\"b\" \r\nk5=ok  " 3 2))
+         (s 3)
+         (e (fx- (u8-vec-len doc) 2))
+         ((p0 !i64-vec) (lf/logfmt-pair-new))
+         ((p1 !i64-vec) (lf/logfmt-next-pair-into doc s e fbm p0)))
+    (progn
+      (check-pair "sp1" p1 3 5 6 8 0 8)
+      (let (((p2 !i64-vec) (lf/logfmt-next-pair-into doc (i64-vec-ref p1 5) e fbm p1)))
+        (check-pair "sp2-bare" p2 9 13 13 13 0 13)
+        (let (((p3 !i64-vec) (lf/logfmt-next-pair-into doc (i64-vec-ref p2 5) e fbm p2)))
+          (check-pair "sp3-empty" p3 14 16 17 17 0 17)
+          (let (((p4 !i64-vec) (lf/logfmt-next-pair-into doc (i64-vec-ref p3 5) e fbm p3)))
+            (check-pair "sp4-qempty" p4 18 20 22 22 1 23)
+            (let (((p5 !i64-vec) (lf/logfmt-next-pair-into doc (i64-vec-ref p4 5) e fbm p4)))
+              (check-pair "sp5-qesc" p5 24 26 28 32 1 33)
+              (let (((p6 !i64-vec) (lf/logfmt-next-pair-into doc (i64-vec-ref p5 5) e fbm p5)))
+                (check-pair "sp6-nextline" p6 36 38 39 41 0 41)
+                (let (((p7 !i64-vec) (lf/logfmt-next-pair-into doc (i64-vec-ref p6 5) e fbm p6)))
+                  (check-pair "sp7-eof" p7 -1 -1 -1 -1 -1 0)
+                  (let* ((bad (str->u8 "k=\"a\"junk"))
+                         ((pe !i64-vec) (lf/logfmt-next-pair-into bad 0 (u8-vec-len bad) 0 p7)))
+                    (check-pair "sp-err-10" pe -1 -1 -1 -1 -1 -10)))))))))))
+
+;; 8. Canonical emitter, exact-fit checks, canaries, injection safety, and round-trip.
+(def test-emitter-and-roundtrip () -> i64
+  (let* ((fa (lf/LOGFMT_FLAG_STRICT_ASCII_KEYS))
+         (k (wrap-str "msg" 2 2))
+         (v-plain (wrap-str "hello" 3 1))
+         (v-empty (str->u8 ""))
+         (v-space (str->u8 "a b"))
+         (v-esc (str->u8 "a\"b\\c\nd\re\tf"))
+         (v-ctl (let* (((t0 !u8-vec) (u8-vec-make 4 0))
+                       ((t1 !u8-vec) (u8-vec-set t0 1 7))
+                       ((t2 !u8-vec) (u8-vec-set t1 2 27)))
+                  (u8-vec-set t2 3 127)))
+         (v-eq (str->u8 "x=y")))
+    (progn
+      ;; Bare plain value with nonzero ksp, vsp, wp + 0xAA canaries
+      (let* ((sz (lf/logfmt-pair-wire-size k 2 3 v-plain 3 5 0))
+             ((dst0 !u8-vec) (fill-loop (u8-vec-make 20 170) 0 20 170))
+             ((dst1 !u8-vec) (lf/logfmt-emit-pair-into dst0 4 k 2 3 v-plain 3 5 0)))
+        (progn
+          (check-eq "emit-plain-sz" sz 9)
+          (check-str "emit-plain-bytes" (u8->str dst1 4 13) "msg=hello")
+          (check-true "emit-plain-head" (all-byte? dst1 0 4 170))
+          (check-true "emit-plain-tail" (all-byte? dst1 13 20 170))
+          (check-eq "emit-plain-rt" (lf/logfmt-validate dst1 4 13 100 10 10 10 fa) 0)))
+      ;; Exact-fit check (len == sz passes, len == sz - 1 untouched)
+      (let* (((fit !u8-vec) (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 9 170) 0 9 170) 0 k 2 3 v-plain 3 5 0))
+             ((short !u8-vec) (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 8 170) 0 8 170) 0 k 2 3 v-plain 3 5 0)))
+        (progn
+          (check-str "emit-exact-fit" (u8->str fit 0 9) "msg=hello")
+          (check-true "emit-short-untouched" (all-byte? short 0 8 170))))
+      ;; Empty value
+      (let* ((sz (lf/logfmt-pair-wire-size k 2 3 v-empty 0 0 0))
+             ((d !u8-vec) (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 10 170) 0 10 170) 1 k 2 3 v-empty 0 0 0)))
+        (progn
+          (check-eq "emit-empty-sz" sz 4)
+          (check-str "emit-empty-bytes" (u8->str d 1 5) "msg=")
+          (check-eq "emit-empty-rt" (lf/logfmt-validate d 1 5 100 10 10 10 fa) 0)))
+      ;; Space and `=` force quoting
+      (let* ((sz1 (lf/logfmt-pair-wire-size k 2 3 v-space 0 3 0))
+             ((d1 !u8-vec) (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 k 2 3 v-space 0 3 0))
+             (sz2 (lf/logfmt-pair-wire-size k 2 3 v-eq 0 3 0))
+             ((d2 !u8-vec) (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 k 2 3 v-eq 0 3 0)))
+        (progn
+          (check-eq "emit-sp-sz" sz1 9)
+          (check-str "emit-sp-bytes" (u8->str d1 0 9) "msg=\"a b\"")
+          (check-eq "emit-sp-rt" (lf/logfmt-validate d1 0 9 100 10 10 10 fa) 0)
+          (check-eq "emit-eq-sz" sz2 9)
+          (check-str "emit-eq-bytes" (u8->str d2 0 9) "msg=\"x=y\"")
+          (check-eq "emit-eq-rt" (lf/logfmt-validate d2 0 9 100 10 10 10 fa) 0)))
+      ;; Log-injection escapes: \", \\, \n, \r, \t
+      (let* ((sz (lf/logfmt-pair-wire-size k 2 3 v-esc 0 (u8-vec-len v-esc) 0))
+             ((d !u8-vec) (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 32 170) 0 32 170) 2 k 2 3 v-esc 0 (u8-vec-len v-esc) 0))
+             ((pr !i64-vec) (lf/logfmt-next-pair-into d 2 (fx+ 2 sz) 0 (lf/logfmt-pair-new))))
+        (progn
+          (check-eq "emit-esc-sz" sz 22)
+          (check-str "emit-esc-bytes" (u8->str d 2 24) "msg=\"a\\\"b\\\\c\\nd\\re\\tf\"")
+          (check-eq "emit-esc-rt" (lf/logfmt-validate d 2 24 100 10 10 100 fa) 0)
+          (check-pair "emit-esc-scan" pr 2 5 7 23 1 24)))
+      ;; Remaining CTLs (NUL, BEL, ESC, DEL) escaped as lowercase \u00xx
+      (let* ((sz (lf/logfmt-pair-wire-size k 2 3 v-ctl 0 4 0))
+             ((d !u8-vec) (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 40 170) 0 40 170) 0 k 2 3 v-ctl 0 4 0)))
+        (progn
+          (check-eq "emit-ctl-sz" sz 30)
+          (check-str "emit-ctl-bytes" (u8->str d 0 30) "msg=\"\\u0000\\u0007\\u001b\\u007f\"")
+          (check-eq "emit-ctl-rt" (lf/logfmt-validate d 0 30 100 10 10 100 fa) 0)))
+      ;; Strict key & UTF-8 & bounds refusals leave destination completely untouched
+      (check-eq "emit-sz-bad-key-sp" (lf/logfmt-pair-wire-size (str->u8 "a b") 0 3 v-empty 0 0 0) -1)
+      (check-eq "emit-sz-bad-key-eq" (lf/logfmt-pair-wire-size (str->u8 "a=b") 0 3 v-empty 0 0 0) -1)
+      (check-eq "emit-sz-bad-key-nl" (lf/logfmt-pair-wire-size (str->u8 "a\nb") 0 3 v-empty 0 0 0) -1)
+      (check-eq "emit-sz-bad-key-strict" (lf/logfmt-pair-wire-size (str->u8 "a/b") 0 3 v-empty 0 0 fa) -1)
+      (check-eq "emit-sz-bad-key-empty" (lf/logfmt-pair-wire-size (str->u8 "") 0 0 v-empty 0 0 0) -1)
+      (check-eq "emit-sz-bad-flags" (lf/logfmt-pair-wire-size k 2 3 v-empty 0 0 16) -1)
+      (check-eq "emit-sz-bad-utf8-val" (lf/logfmt-pair-wire-size k 2 3 (u8-2 255 65) 0 2 0) -1)
+      (check-eq "emit-sz-oob-vsp-neg" (lf/logfmt-pair-wire-size k 2 3 v-eq -1 1 0) -1)
+      (check-eq "emit-sz-oob-vsp-past" (lf/logfmt-pair-wire-size k 2 3 v-eq 10 1 0) -1)
+      (check-eq "emit-sz-oob-vlen-past" (lf/logfmt-pair-wire-size k 2 3 v-eq 1 3 0) -1)
+      ;; M1: bad key with literal LF at the last byte of nonzero ksp MUST be refused by writer & leave dst untouched
+      (let ((lfkey (str->u8 "__ab\n_")))
+        (progn
+          (check-true "emit-nz-lfkey-valid-loose" (not (lf/logfmt-key-valid? lfkey 2 3 0)))
+          (check-true "emit-nz-lfkey-valid-strict" (not (lf/logfmt-key-valid? lfkey 2 3 fa)))
+          (check-eq "emit-nz-lfkey-sz-loose" (lf/logfmt-pair-wire-size lfkey 2 3 v-empty 0 0 0) -1)
+          (check-eq "emit-nz-lfkey-sz-strict" (lf/logfmt-pair-wire-size lfkey 2 3 v-empty 0 0 fa) -1)
+          (check-true "emit-nz-lfkey-untouched-loose"
+            (all-byte? (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 lfkey 2 3 v-empty 0 0 0) 0 16 170))
+          (check-true "emit-nz-lfkey-untouched-strict"
+            (all-byte? (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 lfkey 2 3 v-empty 0 0 fa) 0 16 170))))
+      (check-true "emit-neg-wp-untouched"
+        (all-byte? (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 16 170) 0 16 170) -1 k 2 3 v-plain 3 5 0) 0 16 170))
+      (check-true "emit-badkey-untouched"
+        (all-byte? (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 (str->u8 "a\nb") 0 3 v-empty 0 0 0) 0 16 170))
+      (check-true "emit-badutf8-untouched"
+        (all-byte? (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 k 2 3 (u8-2 195 40) 0 2 0) 0 16 170))
+      (check-true "emit-oob-src-untouched"
+        (all-byte? (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 k 10 3 v-empty 0 0 0) 0 16 170))
+      ;; Valid UTF-8 value with space passes through verbatim inside quotes
+      (let* ((uval (u8-4 195 169 32 120))
+             (sz (lf/logfmt-pair-wire-size k 2 3 uval 0 4 0))
+             ((d !u8-vec) (lf/logfmt-emit-pair-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 k 2 3 uval 0 4 0)))
+        (progn
+          (check-eq "emit-utf8-sz" sz 10)
+          (check-eq "emit-utf8-rt" (lf/logfmt-validate d 0 10 100 10 10 10 fa) 0)
+          (check-eq "emit-utf8-b5" (u8-vec-ref d 5) 195)
+          (check-eq "emit-utf8-b6" (u8-vec-ref d 6) 169)))
+      0)))
+
+;; Build a `k=` prefix concatenated with `v` bytes for UTF-8/CTL/length tests.
+(def- kv-u8 ((v &u8-vec)) -> u8-vec
+  (let* ((vn (u8-vec-len v))
+         ((out !u8-vec) (u8-vec-make (fx+ 2 vn) 107))
+         ((o1 !u8-vec) (u8-vec-set out 1 61)))
+    (clone-loop v 0 o1 2 0 vn)))
+
+;; Build a `k="..."` buffer wrapping `v` bytes in quotes.
+(def- kqv-u8 ((v &u8-vec)) -> u8-vec
+  (let* ((vn (u8-vec-len v))
+         ((out !u8-vec) (u8-vec-make (fx+ 4 vn) 34))
+         ((o1 !u8-vec) (u8-vec-set out 0 107))
+         ((o2 !u8-vec) (u8-vec-set o1 1 61)))
+    (clone-loop v 0 o2 3 0 vn)))
+
+;; Build a `<k>=1` buffer wrapping key bytes `k`.
+(def- kv-key ((k &u8-vec)) -> u8-vec
+  (let* ((kn (u8-vec-len k))
+         ((out !u8-vec) (u8-vec-make (fx+ kn 2) 49))
+         ((o1 !u8-vec) (clone-loop k 0 out 0 0 kn)))
+    (u8-vec-set o1 kn 61)))
+
+;; Build a 1-byte `u8-vec`.
+(def- u8-1 ((b0 i64)) -> u8-vec
+  (u8-vec-make 1 b0))
+
+;; Assert `logfmt-utf8-valid-span?`, validator (key, uval, qval), and emitter agree on `v` validity.
+(def- check-utf8-case ((name str) (v &u8-vec) (want-ok bool)) -> i64
+  (let* ((vn (u8-vec-len v))
+         (want-rc (if want-ok 0 -12))
+         (want-sz (if want-ok (fx+ 2 vn) -1))
+         (k (str->u8 "k")))
+    (progn
+      (check-true (cat name "-span") (equal (lf/logfmt-utf8-valid-span? v 0 vn) want-ok))
+      (check-eq (cat name "-val-u") (gok-v (kv-u8 v) 0) want-rc)
+      (check-eq (cat name "-val-q") (gok-v (kqv-u8 v) 0) want-rc)
+      (check-eq (cat name "-val-k") (gok-v (kv-key v) 0) want-rc)
+      (check-eq (cat name "-emit-sz") (lf/logfmt-pair-wire-size k 0 1 v 0 vn 0) want-sz)
+      (check-true (cat name "-key-valid") (equal (lf/logfmt-key-valid? v 0 vn 0) want-ok))
+      0)))
+
+;; 9. Strict RFC 3629 UTF-8 boundary bytes, Unicode line separators, and lone surrogate escapes.
+(def test-utf8-edge-boundaries () -> i64
+  (let* ((fb (lf/LOGFMT_FLAG_ALLOW_BARE_KEYS))
+         (k (str->u8 "k"))
+         (pad (wrap-vec (u8-3 226 128 168) 4 3)))
+    (progn
+      ;; 1-byte / DEL (-7, quoted \u007f by emitter) / bare continuation / overlong 2-byte lead edges
+      (check-true "u8-span-7e" (lf/logfmt-utf8-valid-span? (u8-1 126) 0 1))
+      (check-true "u8-span-7f" (lf/logfmt-utf8-valid-span? (u8-1 127) 0 1))
+      (check-eq "u8-7f-uval" (gok-v (kv-u8 (u8-1 127)) 0) -7)
+      (check-eq "u8-7f-qval" (gok-v (kqv-u8 (u8-1 127)) 0) -7)
+      (check-eq "u8-7f-key" (gok-v (kv-key (u8-1 127)) 0) -7)
+      (check-eq "u8-7f-emit-sz" (lf/logfmt-pair-wire-size k 0 1 (u8-1 127) 0 1 0) 10)
+      (check-true "u8-span-80" (not (lf/logfmt-utf8-valid-span? (u8-1 128) 0 1)))
+      (check-utf8-case "u8-80" (u8-1 128) nil)
+      (check-utf8-case "u8-bf" (u8-1 191) nil)
+      (check-utf8-case "u8-c0-80" (u8-2 192 128) nil)
+      (check-utf8-case "u8-c1-bf" (u8-2 193 191) nil)
+      ;; 2-byte boundaries
+      (check-utf8-case "u8-c2-7f" (u8-2 194 127) nil)
+      (check-utf8-case "u8-c2-80" (u8-2 194 128) t)
+      (check-utf8-case "u8-c2-bf" (u8-2 194 191) t)
+      (check-utf8-case "u8-c2-c0" (u8-2 194 192) nil)
+      (check-utf8-case "u8-df-bf" (u8-2 223 191) t)
+      ;; 3-byte E0/E1/ED/EE/EF and 2nd/3rd continuation byte boundaries
+      (check-utf8-case "u8-e0-9f-bf" (u8-3 224 159 191) nil)
+      (check-utf8-case "u8-e0-a0-80" (u8-3 224 160 128) t)
+      (check-utf8-case "u8-e0-a0-7f" (u8-3 224 160 127) nil)
+      (check-utf8-case "u8-e0-a0-bf" (u8-3 224 160 191) t)
+      (check-utf8-case "u8-e0-a0-c0" (u8-3 224 160 192) nil)
+      (check-utf8-case "u8-e1-80-80" (u8-3 225 128 128) t)
+      (check-utf8-case "u8-ed-9f-bf" (u8-3 237 159 191) t)
+      (check-utf8-case "u8-ed-a0-80" (u8-3 237 160 128) nil)
+      (check-utf8-case "u8-ed-bf-bf" (u8-3 237 191 191) nil)
+      (check-utf8-case "u8-ee-80-80" (u8-3 238 128 128) t)
+      (check-utf8-case "u8-ef-bf-bf" (u8-3 239 191 191) t)
+      ;; 4-byte F0/F1/F3/F4/F5 and 2nd/3rd/4th continuation byte boundaries
+      (check-utf8-case "u8-f0-8f-bf-bf" (u8-4 240 143 191 191) nil)
+      (check-utf8-case "u8-f0-90-80-80" (u8-4 240 144 128 128) t)
+      (check-utf8-case "u8-f0-90-7f-80" (u8-4 240 144 127 128) nil)
+      (check-utf8-case "u8-f0-90-c0-80" (u8-4 240 144 192 128) nil)
+      (check-utf8-case "u8-f0-90-80-7f" (u8-4 240 144 128 127) nil)
+      (check-utf8-case "u8-f0-90-bf-bf" (u8-4 240 144 191 191) t)
+      (check-utf8-case "u8-f0-90-80-c0" (u8-4 240 144 128 192) nil)
+      (check-utf8-case "u8-f1-80-80-80" (u8-4 241 128 128 128) t)
+      (check-utf8-case "u8-f3-b0-80-80" (u8-4 243 176 128 128) t)
+      (check-utf8-case "u8-f4-8f-bf-bf" (u8-4 244 143 191 191) t)
+      (check-utf8-case "u8-f4-90-80-80" (u8-4 244 144 128 128) nil)
+      (check-utf8-case "u8-f5-80-80-80" (u8-4 245 128 128 128) nil)
+      (check-utf8-case "u8-fe" (u8-1 254) nil)
+      (check-utf8-case "u8-ff" (u8-1 255) nil)
+      ;; Nonzero pos/end span checks
+      (check-true "u8-span-nz-ok" (lf/logfmt-utf8-valid-span? pad 4 7))
+      (check-true "u8-span-nz-trunc" (not (lf/logfmt-utf8-valid-span? pad 4 6)))
+      (check-true "u8-span-nz-neg" (not (lf/logfmt-utf8-valid-span? pad -1 7)))
+      (check-true "u8-span-nz-gt" (not (lf/logfmt-utf8-valid-span? pad 7 4)))
+      (check-true "u8-span-nz-empty" (lf/logfmt-utf8-valid-span? pad 4 4))
+      ;; Truncated UTF-8 inside longer buffer with valid continuation bytes right after `end`
+      (let ((t2 (u8-2 195 169))
+            (t3 (u8-3 226 130 172))
+            (t4 (u8-4 240 159 152 128)))
+        (progn
+          (check-true "u8-cut-2" (not (lf/logfmt-utf8-valid-span? t2 0 1)))
+          (check-true "u8-cut-3" (not (lf/logfmt-utf8-valid-span? t3 0 2)))
+          (check-true "u8-cut-4" (not (lf/logfmt-utf8-valid-span? t4 0 3)))
+          (check-eq "u8-cut-2-val" (lf/logfmt-validate (kv-u8 t2) 0 3 100 10 10 10 0) -12)
+          (check-eq "u8-cut-3-val" (lf/logfmt-validate (kv-u8 t3) 0 4 100 10 10 10 0) -12)
+          (check-eq "u8-cut-4-val" (lf/logfmt-validate (kv-u8 t4) 0 5 100 10 10 10 0) -12)
+          (check-eq "u8-cut-3-key" (lf/logfmt-validate t3 0 2 100 10 10 10 fb) -12)
+          (check-eq "u8-cut-4-qval" (lf/logfmt-validate (kqv-u8 t4) 0 6 100 10 10 10 0) -12)
+          (check-true "u8-cut-3-kv" (not (lf/logfmt-key-valid? t3 0 2 0)))
+          (check-eq "u8-cut-3-emit-sz" (lf/logfmt-pair-wire-size k 0 1 t3 0 2 0) -1)))
+      ;; Unicode line separators U+0085, U+2028, U+2029 are valid UTF-8 and copied verbatim
+      (let* ((u85 (u8-2 194 133))
+             (u2028 (u8-3 226 128 168))
+             (u2029 (u8-3 226 128 169))
+             ((d85 !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 8 170) 0 k 0 1 u85 0 2 0))
+             ((d28 !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 8 170) 0 k 0 1 u2028 0 3 0))
+             ((d29 !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 8 170) 0 k 0 1 u2029 0 3 0)))
+        (progn
+          (check-eq "u85-bytes" (u8-vec-ref d85 2) 194)
+          (check-eq "u85-b3" (u8-vec-ref d85 3) 133)
+          (check-eq "u2028-b2" (u8-vec-ref d28 2) 226)
+          (check-eq "u2028-b3" (u8-vec-ref d28 3) 128)
+          (check-eq "u2028-b4" (u8-vec-ref d28 4) 168)
+          (check-eq "u2029-b2" (u8-vec-ref d29 2) 226)
+          (check-eq "u2029-b3" (u8-vec-ref d29 3) 128)
+          (check-eq "u2029-b4" (u8-vec-ref d29 4) 169)
+          (check-eq "u2028-rt" (lf/logfmt-validate d28 0 5 100 10 10 10 0) 0)
+          (check-eq "u2029-rt" (lf/logfmt-validate d29 0 5 100 10 10 10 0) 0)))
+      ;; Lone UTF-16 surrogate escapes accepted in quoted values (documented behavior)
+      (check-eq "lone-surr-d800" (gok "k=\"\\uD800\"" 0) 0)
+      (check-eq "lone-surr-dfff" (gok "k=\"\\uDFFF\"" 0) 0)
+      (check-eq "lone-surr-lower" (gok "k=\"\\ud83d\"" 0) 0)
+      0)))
+
+;; 10. Cut spans inside longer buffers with non-NUL sentinel bytes right after `end`.
+(def test-cut-spans-no-read-past-end () -> i64
+  (let* ((fb (lf/LOGFMT_FLAG_ALLOW_BARE_KEYS))
+         (fm (lf/LOGFMT_FLAG_ALLOW_MULTILINE))
+         (fbd (fx+ fb (lf/LOGFMT_FLAG_FORBID_DUPLICATE_KEYS)))
+         ((p0 !i64-vec) (lf/logfmt-pair-new))
+         ((m0 !i64-vec) (lf/logfmt-meta-new)))
+    (progn
+      ;; `k=` followed immediately by `X`, `"`, or `1` past `end`
+      (let* ((b1 (str->u8 "k=X"))
+             (b2 (str->u8 "k=\"x\""))
+             ((m1 !i64-vec) (lf/logfmt-validate-into b1 0 2 100 10 10 10 0 m0))
+             ((p1 !i64-vec) (lf/logfmt-next-pair-into b1 0 2 0 p0))
+             ((m2 !i64-vec) (lf/logfmt-validate-into b2 0 2 100 10 10 10 0 (lf/logfmt-meta-new)))
+             ((p2 !i64-vec) (lf/logfmt-next-pair-into b2 0 2 0 (lf/logfmt-pair-new))))
+        (progn
+          (check-meta-ok "cut-eq-x" m1 1 0 0 1 1 0 0 2)
+          (check-meta-ok "cut-eq-q" m2 1 0 0 1 1 0 0 2)
+          (check-pair "cut-eq-scan-x" p1 0 1 2 2 0 2)
+          (check-pair "cut-eq-scan-q" p2 0 1 2 2 0 2)))
+      ;; bare key `k` followed immediately by `=1` past `end`
+      (let* ((b (str->u8 "k=1"))
+             ((m1 !i64-vec) (lf/logfmt-validate-into b 0 1 100 10 10 10 fb (lf/logfmt-meta-new)))
+             ((p1 !i64-vec) (lf/logfmt-next-pair-into b 0 1 fb (lf/logfmt-pair-new))))
+        (progn
+          (check-meta-ok "cut-bare-ok" m1 1 1 0 1 1 0 fb 1)
+          (check-eq "cut-bare-noflag" (lf/logfmt-validate b 0 1 100 10 10 10 0) -8)
+          (check-pair "cut-bare-scan" p1 0 1 1 1 0 1)))
+      ;; CR right before LF cut before LF in multiline mode (MUST return -6, never read LF past end)
+      (let* ((b-uval (str->u8 "a=1\r\nb=2"))
+             (b-key (str->u8 "a\r\nb=2"))
+             (b-aq (str->u8 "a=\"x\"\r\nb=2"))
+             ((m1 !i64-vec) (lf/logfmt-validate-into b-uval 0 4 100 10 10 10 fm (lf/logfmt-meta-new)))
+             ((m2 !i64-vec) (lf/logfmt-validate-into b-key 0 2 100 10 10 10 (fx+ fb fm) (lf/logfmt-meta-new)))
+             ((m3 !i64-vec) (lf/logfmt-validate-into b-aq 0 6 100 10 10 10 fm (lf/logfmt-meta-new))))
+        (progn
+          (check-meta-err "cut-cr-uval" m1 -6 3)
+          (check-meta-err "cut-cr-key" m2 -6 1)
+          (check-meta-err "cut-cr-aq" m3 -6 5)
+          (check-eq "cut-cr-scan" (i64-vec-ref (lf/logfmt-next-pair-into b-uval 0 4 fm (lf/logfmt-pair-new)) 5) -6)
+          (check-eq "cut-cr-sep-scan" (i64-vec-ref (lf/logfmt-next-pair-into (str->u8 "\r\na=1") 0 1 fm (lf/logfmt-pair-new)) 5) -6)))
+      ;; `\u` / `\u1` / `\u12` / `\u123` cut before valid hex digits `1234"` past `end`
+      (let ((bu (str->u8 "k=\"\\u1234\"")))
+        (progn
+          (check-eq "cut-u0-rc" (lf/logfmt-validate bu 0 5 100 10 10 100 0) -10)
+          (check-eq "cut-u0-off" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into bu 0 5 100 10 10 100 0 (lf/logfmt-meta-new))) 5)
+          (check-eq "cut-u1-off" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into bu 0 6 100 10 10 100 0 (lf/logfmt-meta-new))) 6)
+          (check-eq "cut-u2-off" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into bu 0 7 100 10 10 100 0 (lf/logfmt-meta-new))) 7)
+          (check-eq "cut-u3-off" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into bu 0 8 100 10 10 100 0 (lf/logfmt-meta-new))) 8)
+          (check-eq "cut-u3-scan" (i64-vec-ref (lf/logfmt-next-pair-into bu 0 8 0 (lf/logfmt-pair-new)) 5) -10)))
+      ;; Dangling `\` before `"` past `end`, unclosed quote before `"` past `end`, trailing sentinel past closing `"`
+      (let ((bbs (str->u8 "k=\"a\\\"\""))
+            (bq (str->u8 "k=\"a\"x"))
+            (bdup (str->u8 "a=1 ab=2")))
+        (progn
+          (check-eq "cut-bs-off" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into bbs 0 5 100 10 10 100 0 (lf/logfmt-meta-new))) 4)
+          (check-eq "cut-q-off" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into bq 0 4 100 10 10 100 0 (lf/logfmt-meta-new))) 2)
+          (check-eq "cut-after-q-ok" (lf/logfmt-validate bq 0 5 100 10 10 100 0) 0)
+          (check-eq "cut-dup-ok-at-5" (lf/logfmt-validate bdup 0 5 100 10 10 10 fbd) -11)))
+      0)))
+
+;; 11. Escapes (incl. M4 `\`+CR/LF), hex/key/CTL boundaries, second-line offsets, and non-ASCII limits.
+(def test-ranges-escapes-and-ctl-boundaries () -> i64
+  (let* ((fm (lf/LOGFMT_FLAG_ALLOW_MULTILINE))
+         (fa (lf/LOGFMT_FLAG_STRICT_ASCII_KEYS))
+         (fd (lf/LOGFMT_FLAG_FORBID_DUPLICATE_KEYS))
+         (fmd (fx+ fm fd))
+         (p 4)
+         (k (str->u8 "k")))
+    (progn
+      ;; M4: `k="\` followed by raw LF or raw CR reports -6 at the LF/CR offset (single & multiline, start=0 & start>0)
+      (check-eq "bs-lf-single" (gok "k=\"\\\n\"" 0) -6)
+      (check-eq "bs-lf-single-off" (goff "k=\"\\\n\"" 0) 4)
+      (check-eq "bs-lf-ml" (gok "k=\"\\\n\"" fm) -6)
+      (check-eq "bs-lf-ml-off" (goff "k=\"\\\n\"" fm) 4)
+      (check-eq "bs-cr-ml" (gok "k=\"\\\r\"" fm) -6)
+      (check-eq "bs-cr-ml-off" (goff "k=\"\\\r\"" fm) 4)
+      (check-eq "bs-lf-nz-off" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into (wrap-str "k=\"\\\n\"" p 2) p (fx+ p 6) 100 10 10 10 fm (lf/logfmt-meta-new))) (fx+ p 4))
+      (check-eq "bs-lf-scan" (i64-vec-ref (lf/logfmt-next-pair-into (str->u8 "k=\"\\\n\"") 0 6 fm (lf/logfmt-pair-new)) 5) -6)
+      ;; Non-CR/LF CTL after `\` reports -10 as bad escape
+      (check-eq "bs-nul-rc" (gok-v (str-set-b "k=\"\\x\"" 4 0) 0) -10)
+      (check-eq "bs-nul-off" (goff-v (str-set-b "k=\"\\x\"" 4 0) 0) 4)
+      ;; Non-logfmt JSON escapes rejected as -10
+      (check-eq "esc-slash" (gok "k=\"\\/\"" 0) -10)
+      (check-eq "esc-slash-off" (goff "k=\"\\/\"" 0) 4)
+      (check-eq "esc-b" (gok "k=\"\\b\"" 0) -10)
+      (check-eq "esc-b-off" (goff "k=\"\\b\"" 0) 4)
+      (check-eq "esc-f" (gok "k=\"\\f\"" 0) -10)
+      ;; Every valid short escape individually + max-val-len 2 vs 1
+      (check-eq "esc-q-ok" (vrc (str->u8 "k=\"\\\"\"") 10 10 10 2 0) 0)
+      (check-eq "esc-q-short" (vrc (str->u8 "k=\"\\\"\"") 10 10 10 1 0) -5)
+      (check-eq "esc-bs-ok" (vrc (str->u8 "k=\"\\\\\"") 10 10 10 2 0) 0)
+      (check-eq "esc-n-ok" (vrc (str->u8 "k=\"\\n\"") 10 10 10 2 0) 0)
+      (check-eq "esc-r-ok" (vrc (str->u8 "k=\"\\r\"") 10 10 10 2 0) 0)
+      (check-eq "esc-t-ok" (vrc (str->u8 "k=\"\\t\"") 10 10 10 2 0) 0)
+      ;; Backslash in bare unquoted value is literal
+      (check-eq "uval-bs-literal" (gok "k=a\\nb" 0) 0)
+      (check-eq "uval-bs-only" (gok "k=\\" 0) 0)
+      ;; 0x1F (CTL -7) vs 0x20 (space) and 0x7E (ok) vs 0x7F (DEL -7) vs 0x80 (bad UTF-8 -12)
+      (check-eq "ctl-1f-key" (gok-v (str-set-b "a_b=1" 1 31) 0) -7)
+      (check-eq "ctl-1f-uval" (gok-v (str-set-b "k=x" 2 31) 0) -7)
+      (check-eq "ctl-1f-qval" (gok-v (str-set-b "k=\"x\"" 3 31) 0) -7)
+      (check-eq "ctl-1f-sep" (gok-v (str-set-b "a=1 b=2" 3 31) 0) -7)
+      (check-eq "ctl-1f-aq" (gok-v (str-set-b "k=\"x\" " 5 31) 0) -7)
+      (check-eq "ok-7e-uval" (gok-v (str-set-b "k=x" 2 126) 0) 0)
+      (check-eq "ctl-7f-key" (gok-v (str-set-b "a_b=1" 1 127) 0) -7)
+      (check-eq "ctl-7f-qval" (gok-v (str-set-b "k=\"x\"" 3 127) 0) -7)
+      (check-eq "ctl-7f-aq" (gok-v (str-set-b "k=\"x\" " 5 127) 0) -7)
+      (check-eq "u8-80-qval" (gok-v (str-set-b "k=\"x\"" 3 128) 0) -12)
+      ;; Hex range boundaries in all 4 positions of `\uXXXX`
+      (check-eq "hex-min-ok" (gok "k=\"\\u09AF\"" 0) 0)
+      (check-eq "hex-low-ok" (gok "k=\"\\uaf09\"" 0) 0)
+      (check-eq "hex-p0-47" (gok-v (str-set-b "k=\"\\u0000\"" 5 47) 0) -10)
+      (check-eq "hex-p0-58" (gok-v (str-set-b "k=\"\\u0000\"" 5 58) 0) -10)
+      (check-eq "hex-colon-off" (goff-v (str-set-b "k=\"\\u0000\"" 6 58) 0) 6)
+      (check-eq "hex-p1-64" (gok-v (str-set-b "k=\"\\u0000\"" 6 64) 0) -10)
+      (check-eq "hex-p1-71" (gok-v (str-set-b "k=\"\\u0000\"" 6 71) 0) -10)
+      (check-eq "hex-p2-96" (gok-v (str-set-b "k=\"\\u0000\"" 7 96) 0) -10)
+      (check-eq "hex-p2-103" (gok-v (str-set-b "k=\"\\u0000\"" 7 103) 0) -10)
+      (check-eq "hex-p3-103" (gok-v (str-set-b "k=\"\\u0000\"" 8 103) 0) -10)
+      (check-eq "hex-p1-off" (goff-v (str-set-b "k=\"\\u0000\"" 6 71) 0) 6)
+      (check-eq "hex-p2-off" (goff-v (str-set-b "k=\"\\u0000\"" 7 96) 0) 7)
+      (check-eq "hex-p3-off" (goff-v (str-set-b "k=\"\\u0000\"" 8 58) 0) 8)
+      ;; Strict ASCII key byte range boundaries (validator + logfmt-key-valid?)
+      (check-eq "skey-ok-all" (gok "09AZaz_.-=1" fa) 0)
+      (check-eq "skey-bad-44" (gok-v (str-set-b "a=1" 0 44) fa) -8)
+      (check-eq "skey-bad-47" (gok-v (str-set-b "a=1" 0 47) fa) -8)
+      (check-eq "skey-bad-58" (gok-v (str-set-b "a=1" 0 58) fa) -8)
+      (check-eq "skey-bad-64" (gok-v (str-set-b "a=1" 0 64) fa) -8)
+      (check-eq "skey-bad-91" (gok-v (str-set-b "a=1" 0 91) fa) -8)
+      (check-eq "skey-bad-94" (gok-v (str-set-b "a=1" 0 94) fa) -8)
+      (check-eq "skey-bad-96" (gok-v (str-set-b "a=1" 0 96) fa) -8)
+      (check-eq "skey-bad-123" (gok-v (str-set-b "a=1" 0 123) fa) -8)
+      ;; max-len with start > 0
+      (let ((w (wrap-str "a=1 b=2" p 2)))
+        (progn
+          (check-eq "maxlen-nz-fit" (lf/logfmt-validate w p (fx+ p 7) 7 10 10 10 0) 0)
+          (check-eq "maxlen-nz-over-rc" (lf/logfmt-validate w p (fx+ p 7) 6 10 10 10 0) -2)
+          (check-eq "maxlen-nz-over-off" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into w p (fx+ p 7) 6 10 10 10 0 (lf/logfmt-meta-new))) (fx+ p 6))
+          (check-eq "maxlen-nz-0-off" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into w p (fx+ p 7) 0 10 10 10 0 (lf/logfmt-meta-new))) p)))
+      ;; Non-ASCII length limits for keys, unquoted values, and quoted values
+      (let ((u2 (u8-2 195 169))
+            (u3 (u8-3 226 130 172))
+            (u4 (u8-4 240 159 152 128)))
+        (progn
+          (check-eq "mk-u2-ok" (vrc (kv-key u2) 100 10 2 10 0) 0)
+          (check-eq "mk-u2-over" (vrc (kv-key u2) 100 10 1 10 0) -4)
+          (check-eq "mk-u3-ok" (vrc (kv-key u3) 100 10 3 10 0) 0)
+          (check-eq "mk-u3-over" (vrc (kv-key u3) 100 10 2 10 0) -4)
+          (check-eq "mk-u4-ok" (vrc (kv-key u4) 100 10 4 10 0) 0)
+          (check-eq "mk-u4-over" (vrc (kv-key u4) 100 10 3 10 0) -4)
+          (check-eq "mvu-u2-ok" (vrc (kv-u8 u2) 100 10 10 2 0) 0)
+          (check-eq "mvu-u2-over" (vrc (kv-u8 u2) 100 10 10 1 0) -5)
+          (check-eq "mvu-u3-ok" (vrc (kv-u8 u3) 100 10 10 3 0) 0)
+          (check-eq "mvu-u3-over" (vrc (kv-u8 u3) 100 10 10 2 0) -5)
+          (check-eq "mvq-u3-ok" (vrc (kqv-u8 u3) 100 10 10 3 0) 0)
+          (check-eq "mvq-u3-over" (vrc (kqv-u8 u3) 100 10 10 2 0) -5)
+          (check-eq "mvq-u4-ok" (vrc (kqv-u8 u4) 100 10 10 4 0) 0)
+          (check-eq "mvq-u4-over" (vrc (kqv-u8 u4) 100 10 10 3 0) -5)))
+      ;; Exact offsets of -5, -7, -12 inside quotes at start=0 AND start>0
+      (let* ((q5 (str->u8 "k=\"abcd\""))
+             (q7 (str-set-b "k=\"axb\"" 4 7))
+             (q12 (str-set-b "k=\"axb\"" 4 255))
+             (w5 (wrap-vec q5 p 2))
+             (w7 (wrap-vec q7 p 2))
+             (w12 (wrap-vec q12 p 2)))
+        (progn
+          (check-eq "q5-off-0" (vslot q5 9 100 10 10 2 0) 5)
+          (check-eq "q5-off-nz" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into w5 p (fx+ p 8) 100 10 10 2 0 (lf/logfmt-meta-new))) (fx+ p 5))
+          (check-eq "q7-off-0" (vslot q7 9 100 10 10 10 0) 4)
+          (check-eq "q7-off-nz" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into w7 p (fx+ p 7) 100 10 10 10 0 (lf/logfmt-meta-new))) (fx+ p 4))
+          (check-eq "q12-off-0" (vslot q12 9 100 10 10 10 0) 4)
+          (check-eq "q12-off-nz" (lf/logfmt-meta-err-offset (lf/logfmt-validate-into w12 p (fx+ p 7) 100 10 10 10 0 (lf/logfmt-meta-new))) (fx+ p 4))))
+      ;; Second-line exact offsets after LF and CRLF
+      (check-eq "l2-mp-lf" (vslot (str->u8 "a=1\nb=2") 9 100 1 10 10 fm) 4)
+      (check-eq "l2-mp-crlf" (vslot (str->u8 "a=1\r\nb=2") 9 100 1 10 10 fm) 5)
+      (check-eq "l2-mk-crlf" (vslot (str->u8 "a=1\r\nabc=2") 9 100 10 2 10 fm) 7)
+      (check-eq "l2-mv-lf" (vslot (str->u8 "a=1\nb=xyz") 9 100 10 10 2 fm) 8)
+      (check-eq "l2-cr-crlf-rc" (vrc (str->u8 "a=1\r\nb\r") 100 10 10 10 fm) -6)
+      (check-eq "l2-cr-crlf" (vslot (str->u8 "a=1\r\nb\r") 9 100 10 10 10 fm) 6)
+      (check-eq "l2-ctl-lf-rc" (vrc (str-set-b "a=1\nb=x" 6 1) 100 10 10 10 fm) -7)
+      (check-eq "l2-ctl-lf" (vslot (str-set-b "a=1\nb=x" 6 1) 9 100 10 10 10 fm) 6)
+      (check-eq "l2-key-lf" (vslot (str->u8 "a=1\n=2") 9 100 10 10 10 fm) 4)
+      (check-eq "l2-uval-lf" (vslot (str->u8 "a=1\nb=x=y") 9 100 10 10 10 fm) 7)
+      (check-eq "l2-qval-crlf" (vslot (str->u8 "a=1\r\nb=\"x\"z") 9 100 10 10 10 fm) 10)
+      (check-eq "l2-dup-crlf" (vslot (str->u8 "a=1\r\na=2 a=3") 9 100 10 10 10 fmd) 9)
+      (check-eq "l2-u8-lf" (vslot (str-set-b "a=1\nb=x" 6 255) 9 100 10 10 10 fm) 6)
+      (check-eq "l2-key-valid-ok" (if (lf/logfmt-key-valid? k 0 1 fa) 0 -1) 0)
+      0)))
+
+;; 12. Key validation with start > 0, writer quoting/bounds/UTF-8 gaps, and read-then-write semantics.
+(def test-key-valid-and-writer-gaps () -> i64
+  (let* ((fa (lf/LOGFMT_FLAG_STRICT_ASCII_KEYS))
+         (p 4)
+         (k (wrap-str "msg" p 2)))
+    (progn
+      ;; logfmt-key-valid? with sp > 0 (including LF, CR, CTL, space, =, ", bad UTF-8, valid UTF-8, strict)
+      (check-true "kv-nz-strict-ok" (lf/logfmt-key-valid? (wrap-str "a_Z.0-9" p 2) p 7 fa))
+      (check-true "kv-nz-strict-bad" (not (lf/logfmt-key-valid? (wrap-str "a/b" p 2) p 3 fa)))
+      (check-true "kv-nz-loose-ok" (lf/logfmt-key-valid? (wrap-str "a/b:c" p 2) p 5 0))
+      (check-true "kv-nz-lf" (not (lf/logfmt-key-valid? (wrap-str "a\nb" p 2) p 3 0)))
+      (check-true "kv-nz-cr" (not (lf/logfmt-key-valid? (wrap-str "a\rb" p 2) p 3 0)))
+      (check-true "kv-nz-tab" (not (lf/logfmt-key-valid? (wrap-str "a\tb" p 2) p 3 0)))
+      (check-true "kv-nz-1f" (not (lf/logfmt-key-valid? (wrap-vec (str-set-b "ab" 1 31) p 2) p 2 0)))
+      (check-true "kv-nz-7f" (not (lf/logfmt-key-valid? (wrap-vec (str-set-b "ab" 1 127) p 2) p 2 0)))
+      (check-true "kv-nz-sp" (not (lf/logfmt-key-valid? (wrap-str "a b" p 2) p 3 0)))
+      (check-true "kv-nz-eq" (not (lf/logfmt-key-valid? (wrap-str "a=b" p 2) p 3 0)))
+      (check-true "kv-nz-q" (not (lf/logfmt-key-valid? (wrap-str "a\"b" p 2) p 3 0)))
+      (check-true "kv-nz-bad-u8" (not (lf/logfmt-key-valid? (wrap-vec (u8-3 97 255 98) p 2) p 3 0)))
+      (check-true "kv-nz-bad-surr" (not (lf/logfmt-key-valid? (wrap-vec (u8-3 237 160 128) p 2) p 3 0)))
+      (check-true "kv-nz-good-u8" (lf/logfmt-key-valid? (wrap-vec (u8-3 226 130 172) p 2) p 3 0))
+      (check-true "kv-nz-zero-len" (not (lf/logfmt-key-valid? k p 0 0)))
+      (check-true "kv-nz-neg-sp" (not (lf/logfmt-key-valid? k -1 3 0)))
+      (check-true "kv-nz-oob" (not (lf/logfmt-key-valid? k p 10 0)))
+      ;; Bad UTF-8 in loose key rejected by writer size & emit leaves dst untouched
+      (let ((bk (wrap-vec (u8-2 195 40) p 2)))
+        (progn
+          (check-eq "emit-bad-loose-key-sz" (lf/logfmt-pair-wire-size bk p 2 (str->u8 "v") 0 1 0) -1)
+          (check-true "emit-bad-loose-key-untouched"
+            (all-byte? (lf/logfmt-emit-pair-into (u8-vec-make 12 170) 0 bk p 2 (str->u8 "v") 0 1 0) 0 12 170))))
+      ;; Standalone `"` and `\` quoting tests
+      (let* ((vq (wrap-str "\"" 2 2))
+             (vbs (wrap-str "\\" 2 2))
+             (szq (lf/logfmt-pair-wire-size k p 3 vq 2 1 fa))
+             (szbs (lf/logfmt-pair-wire-size k p 3 vbs 2 1 fa))
+             ((dq !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 16 170) 1 k p 3 vq 2 1 fa))
+             ((dbs !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 16 170) 1 k p 3 vbs 2 1 fa)))
+        (progn
+          (check-eq "emit-quote-sz" szq 8)
+          (check-str "emit-quote-bytes" (u8->str dq 1 9) "msg=\"\\\"\"")
+          (check-eq "emit-quote-rt" (lf/logfmt-validate dq 1 9 100 10 10 100 fa) 0)
+          (check-eq "emit-bs-sz" szbs 8)
+          (check-str "emit-bs-bytes" (u8->str dbs 1 9) "msg=\"\\\\\"")
+          (check-eq "emit-bs-rt" (lf/logfmt-validate dbs 1 9 100 10 10 100 fa) 0)))
+      ;; Room checked against nonzero `wp`: exact fit succeeds, 1-byte-short leaves ENTIRE dst untouched
+      (let* ((v (str->u8 "hi"))
+             (sz (lf/logfmt-pair-wire-size k p 3 v 0 2 fa))
+             ((fit !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 9 170) 3 k p 3 v 0 2 fa))
+             ((short !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 8 170) 3 k p 3 v 0 2 fa)))
+        (progn
+          (check-eq "emit-wp-sz" sz 6)
+          (check-true "emit-wp-fit-head" (all-byte? fit 0 3 170))
+          (check-str "emit-wp-fit-body" (u8->str fit 3 9) "msg=hi")
+          (check-true "emit-wp-short-all-untouched" (all-byte? short 0 8 170))))
+      ;; 3-byte UTF-8 and 4-byte UTF-8 fully copied (all bytes asserted!) in both bare and quoted emission
+      (let* ((u3 (u8-3 226 130 172))
+             (u3s (u8-4 226 130 172 32))
+             (u4 (u8-4 240 159 152 128))
+             (u4s (let* (((b !u8-vec) (u8-vec-make 5 32))) (clone-loop u4 0 b 0 0 4)))
+             ((d3 !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 16 170) 0 k p 3 u3 0 3 fa))
+             ((d3q !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 16 170) 0 k p 3 u3s 0 4 fa))
+             ((d4 !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 16 170) 0 k p 3 u4 0 4 fa))
+             ((d4q !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 16 170) 0 k p 3 u4s 0 5 fa)))
+        (progn
+          (check-eq "emit-u3-b4" (u8-vec-ref d3 4) 226)
+          (check-eq "emit-u3-b5" (u8-vec-ref d3 5) 130)
+          (check-eq "emit-u3-b6" (u8-vec-ref d3 6) 172)
+          (check-eq "emit-u3q-b5" (u8-vec-ref d3q 5) 226)
+          (check-eq "emit-u3q-b6" (u8-vec-ref d3q 6) 130)
+          (check-eq "emit-u3q-b7" (u8-vec-ref d3q 7) 172)
+          (check-eq "emit-u3q-b8" (u8-vec-ref d3q 8) 32)
+          (check-eq "emit-u4-b4" (u8-vec-ref d4 4) 240)
+          (check-eq "emit-u4-b5" (u8-vec-ref d4 5) 159)
+          (check-eq "emit-u4-b6" (u8-vec-ref d4 6) 152)
+          (check-eq "emit-u4-b7" (u8-vec-ref d4 7) 128)
+          (check-eq "emit-u4q-sz" (lf/logfmt-pair-wire-size k p 3 u4s 0 5 fa) 11)
+          (check-eq "emit-u4q-rt" (lf/logfmt-validate d4q 0 11 100 10 10 100 fa) 0)
+          (check-eq "emit-u4q-b5" (u8-vec-ref d4q 5) 240)
+          (check-eq "emit-u4q-b6" (u8-vec-ref d4q 6) 159)
+          (check-eq "emit-u4q-b7" (u8-vec-ref d4q 7) 152)
+          (check-eq "emit-u4q-b8" (u8-vec-ref d4q 8) 128)
+          (check-eq "emit-u4q-b9" (u8-vec-ref d4q 9) 32)))
+      ;; L3 extra duplicate-key and quoted-count-before-bare rows
+      (let ((fd (lf/LOGFMT_FLAG_FORBID_DUPLICATE_KEYS))
+            (fb (lf/LOGFMT_FLAG_ALLOW_BARE_KEYS))
+            (s-dup (str->u8 "a=1 b=2 b=3"))
+            (s-qskip (str->u8 "x=\"p a\" a=1"))
+            (s-qbare (str->u8 "a=\"x\" flag")))
+        (progn
+          (check-eq "l3-dup-abb-rc" (vrc s-dup 100 10 10 10 fd) -11)
+          (check-eq "l3-dup-abb-off" (vslot s-dup 9 100 10 10 10 fd) 8)
+          (check-eq "l3-dup-qskip-ok" (vrc s-qskip 100 10 10 10 fd) 0)
+          (check-meta-ok "l3-q-then-bare"
+            (lf/logfmt-validate-into s-qbare 0 10 100 10 10 10 fb (lf/logfmt-meta-new))
+            2 1 1 1 4 1 fb 10)))
+      ;; M1 read-then-write: scanner returns raw escaped wire span; passing it back to writer double-escapes
+      (let* ((decoded (str->u8 "a\nb"))
+             ((wire !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 16 170) 0 k p 3 decoded 0 3 fa))
+             (wsz (lf/logfmt-pair-wire-size k p 3 decoded 0 3 fa))
+             ((pr !i64-vec) (lf/logfmt-next-pair-into wire 0 wsz fa (lf/logfmt-pair-new)))
+             (vs (i64-vec-ref pr 2))
+             (ve (i64-vec-ref pr 3))
+             (rsz (lf/logfmt-pair-wire-size k p 3 wire vs (fx- ve vs) fa))
+             ((rewired !u8-vec) (lf/logfmt-emit-pair-into (u8-vec-make 20 170) 0 k p 3 wire vs (fx- ve vs) fa)))
+        (progn
+          (check-str "rtw-wire" (u8->str wire 0 wsz) "msg=\"a\\nb\"")
+          (check-str "rtw-scanned-raw" (u8->str wire vs ve) "a\\nb")
+          (check-str "rtw-double-esc" (u8->str rewired 0 rsz) "msg=\"a\\\\nb\"")))
+      0)))
+
+;; 13. Scanner flag combinations (bare, ascii, multiline, dup) and error paths.
+(def test-scanner-flags-and-errors () -> i64
+  (let* ((fb (lf/LOGFMT_FLAG_ALLOW_BARE_KEYS))
+         (fm (lf/LOGFMT_FLAG_ALLOW_MULTILINE))
+         (fd (lf/LOGFMT_FLAG_FORBID_DUPLICATE_KEYS))
+         (fa (lf/LOGFMT_FLAG_STRICT_ASCII_KEYS))
+         ((p0 !i64-vec) (lf/logfmt-pair-new)))
+    (progn
+      ;; Bare flag active vs inactive
+      (check-pair "sc-bare-on" (lf/logfmt-next-pair-into (str->u8 "flag") 0 4 fb p0) 0 4 4 4 0 4)
+      (check-pair "sc-bare-off" (lf/logfmt-next-pair-into (str->u8 "flag") 0 4 0 (lf/logfmt-pair-new)) -1 -1 -1 -1 -1 -8)
+      ;; ASCII flag active vs inactive
+      (check-pair "sc-ascii-on-bad" (lf/logfmt-next-pair-into (str->u8 "a/b=1") 0 5 fa (lf/logfmt-pair-new)) -1 -1 -1 -1 -1 -8)
+      (check-pair "sc-ascii-off-ok" (lf/logfmt-next-pair-into (str->u8 "a/b=1") 0 5 0 (lf/logfmt-pair-new)) 0 3 4 5 0 5)
+      (check-pair "sc-ascii-on-ok" (lf/logfmt-next-pair-into (str->u8 "a_Z.0-9=1") 0 9 fa (lf/logfmt-pair-new)) 0 7 8 9 0 9)
+      ;; Multiline flag active vs inactive
+      (check-pair "sc-ml-off" (lf/logfmt-next-pair-into (str->u8 "\na=1") 0 4 0 (lf/logfmt-pair-new)) -1 -1 -1 -1 -1 -6)
+      (check-pair "sc-ml-on" (lf/logfmt-next-pair-into (str->u8 "\na=1") 0 4 fm (lf/logfmt-pair-new)) 1 2 3 4 0 4)
+      (check-pair "sc-ml-cr" (lf/logfmt-next-pair-into (str->u8 "\ra=1") 0 4 fm (lf/logfmt-pair-new)) -1 -1 -1 -1 -1 -6)
+      ;; Dup flag bit accepted by scanner without error
+      (check-pair "sc-dup-ok" (lf/logfmt-next-pair-into (str->u8 "a=1 a=2") 0 7 fd (lf/logfmt-pair-new)) 0 1 2 3 0 3)
+      ;; Additional scanner error codes (-7, -8, -9, -10, -12)
+      (check-eq "sc-err-ctl-sep" (i64-vec-ref (lf/logfmt-next-pair-into (str-set-b " a=1" 0 7) 0 4 0 (lf/logfmt-pair-new)) 5) -7)
+      (check-eq "sc-err-ctl-key" (i64-vec-ref (lf/logfmt-next-pair-into (str-set-b "ab=1" 1 1) 0 4 0 (lf/logfmt-pair-new)) 5) -7)
+      (check-eq "sc-err-ctl-uval" (i64-vec-ref (lf/logfmt-next-pair-into (str-set-b "a=1x" 2 1) 0 4 0 (lf/logfmt-pair-new)) 5) -7)
+      (check-eq "sc-err-ctl-qval" (i64-vec-ref (lf/logfmt-next-pair-into (str-set-b "a=\"x\"" 3 1) 0 5 0 (lf/logfmt-pair-new)) 5) -7)
+      (check-eq "sc-err-lead-eq" (i64-vec-ref (lf/logfmt-next-pair-into (str->u8 "=1") 0 2 0 (lf/logfmt-pair-new)) 5) -8)
+      (check-eq "sc-err-uval-q" (i64-vec-ref (lf/logfmt-next-pair-into (str->u8 "a=1\"2") 0 5 0 (lf/logfmt-pair-new)) 5) -9)
+      (check-eq "sc-err-uval-eq" (i64-vec-ref (lf/logfmt-next-pair-into (str->u8 "a=1=2") 0 5 0 (lf/logfmt-pair-new)) 5) -9)
+      (check-eq "sc-err-q-unclosed" (i64-vec-ref (lf/logfmt-next-pair-into (str->u8 "a=\"1") 0 4 0 (lf/logfmt-pair-new)) 5) -10)
+      (check-eq "sc-err-q-esc" (i64-vec-ref (lf/logfmt-next-pair-into (str->u8 "a=\"\\b\"") 0 6 0 (lf/logfmt-pair-new)) 5) -10)
+      (check-eq "sc-err-aq-lf" (i64-vec-ref (lf/logfmt-next-pair-into (str->u8 "a=\"x\"\n") 0 6 0 (lf/logfmt-pair-new)) 5) -6)
+      (check-eq "sc-err-aq-cr-ml" (i64-vec-ref (lf/logfmt-next-pair-into (str->u8 "a=\"x\"\r") 0 6 fm (lf/logfmt-pair-new)) 5) -6)
+      (check-eq "sc-err-aq-ctl" (i64-vec-ref (lf/logfmt-next-pair-into (str-set-b "a=\"x\" " 5 7) 0 6 0 (lf/logfmt-pair-new)) 5) -7)
+      (check-eq "sc-err-aq-junk" (i64-vec-ref (lf/logfmt-next-pair-into (str->u8 "a=\"x\"z") 0 6 0 (lf/logfmt-pair-new)) 5) -10)
+      (check-eq "sc-err-u8-key" (i64-vec-ref (lf/logfmt-next-pair-into (u8-3 255 61 49) 0 3 0 (lf/logfmt-pair-new)) 5) -12)
+      (check-eq "sc-err-u8-uval" (i64-vec-ref (lf/logfmt-next-pair-into (u8-3 97 61 255) 0 3 0 (lf/logfmt-pair-new)) 5) -12)
+      (check-eq "sc-err-u8-qval" (i64-vec-ref (lf/logfmt-next-pair-into (kqv-u8 (u8-1 255)) 0 5 0 (lf/logfmt-pair-new)) 5) -12)
+      ;; Nonzero pos EOF over spaces and newlines
+      (check-pair "sc-nz-eof" (lf/logfmt-next-pair-into (str->u8 "a=1  \r\n ") 3 8 fm (lf/logfmt-pair-new)) -1 -1 -1 -1 -1 0)
+      0)))
+
+;; Reusable steady-state zero-alloc spin across emit + validate + scan.
+;; Validates a 2-pair line under `STRICT_ASCII_KEYS | FORBID_DUPLICATE_KEYS` so
+;; `dup-key-loop`, `scan-qval-loop`, `logfmt-emit-pair-into`, and `logfmt-next-pair-into`
+;; all execute on every iteration with zero allocation.
+(def- spin-zero-alloc ((i i64) (n i64) (k &u8-vec) (v &u8-vec) (k2 &u8-vec) (v2 &u8-vec)
+                       (out !u8-vec) (meta !i64-vec) (pair !i64-vec)) -> i64
+  (if (fx>= i n)
+    (lf/logfmt-meta-get meta 0)
+    (let* (((o1 !u8-vec) (lf/logfmt-emit-pair-into out 0 k 0 3 v 0 11 12))
+           ((o2 !u8-vec) (u8-vec-set o1 17 32))
+           ((o3 !u8-vec) (lf/logfmt-emit-pair-into o2 18 k2 0 1 v2 0 1 12))
+           ((m1 !i64-vec) (lf/logfmt-validate-into o3 0 21 64 8 16 32 12 meta))
+           ((p1 !i64-vec) (lf/logfmt-next-pair-into o3 0 21 12 pair))
+           ((p2 !i64-vec) (lf/logfmt-next-pair-into o3 (i64-vec-ref p1 5) 21 12 p1)))
+      (spin-zero-alloc (fx+ i 1) n k v k2 v2 o3 m1 p2))))
+
+;; 1-iteration warm baseline for `--gc-stats` exact 0 B steady-state GC delta proof.
+(def gc-probe-0 () -> str
+  (let* ((k (str->u8 "msg"))
+         (v (str->u8 "hello world"))
+         (k2 (str->u8 "n"))
+         (v2 (str->u8 "1"))
+         ((out !u8-vec) (u8-vec-make 21 0))
+         ((meta !i64-vec) (lf/logfmt-meta-new))
+         ((pair !i64-vec) (lf/logfmt-pair-new))
+         (rc (spin-zero-alloc 0 1 k v k2 v2 out meta pair)))
+    (if (fx= rc 2) "LOGFMT_GC_PROBE_OK" (error (cat "FAIL gc-probe-0: " (str rc))))))
+
+;; 10,001-iteration zero-alloc spin probe (exact +10,000 calls vs `gc-probe-0`, 0 B delta).
+(def gc-probe-10k () -> str
+  (let* ((k (str->u8 "msg"))
+         (v (str->u8 "hello world"))
+         (k2 (str->u8 "n"))
+         (v2 (str->u8 "1"))
+         ((out !u8-vec) (u8-vec-make 21 0))
+         ((meta !i64-vec) (lf/logfmt-meta-new))
+         ((pair !i64-vec) (lf/logfmt-pair-new))
+         (rc (spin-zero-alloc 0 10001 k v k2 v2 out meta pair)))
+    (if (fx= rc 2) "LOGFMT_GC_PROBE_OK" (error (cat "FAIL gc-probe-10k: " (str rc))))))
+
+;; Run every logfmt_checked conformance, security, scanner, emitter, and zero-alloc test.
+(def main () -> str
+  (progn
+    (test-valid-grammar)
+    (test-bad-args-and-bounds)
+    (test-budgets-and-priority)
+    (test-injection-and-syntax-errors)
+    (test-duplicates)
+    (test-nonzero-start-and-meta-reuse)
+    (test-streaming-scanner)
+    (test-emitter-and-roundtrip)
+    (test-utf8-edge-boundaries)
+    (test-cut-spans-no-read-past-end)
+    (test-ranges-escapes-and-ctl-boundaries)
+    (test-key-valid-and-writer-gaps)
+    (test-scanner-flags-and-errors)
+    (check-str "gc-probe-10k" (gc-probe-10k) "LOGFMT_GC_PROBE_OK"))
+  "LOGFMT_CHECKED_OK ALL_TESTS_PASSED")
