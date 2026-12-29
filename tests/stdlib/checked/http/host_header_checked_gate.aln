@@ -1,0 +1,33 @@
+;;; Thin timing adapter; the runner gates throughput and repeated size admission.
+;;; Preallocated 254-byte and 1 MiB spans isolate O(1) refusal from fixture setup.
+(import host_header_checked :as h)
+
+;; A valid 253-byte name with four maximum/near-maximum LDH labels.
+(def- fixture ((v !u8-vec) (i i64)) -> !u8-vec
+  (if (fx= i 253) v
+    (fixture (u8-vec-set v i (if (or (fx= i 63) (fx= i 127) (fx= i 191)) 46 65)) (fx+ i 1))))
+;; Reuse one metadata vector while validating the whole span per iteration.
+(def- spin ((v &u8-vec) (n i64) (m !i64-vec)) -> !i64-vec
+  (if (fx= n 0) m (spin v (fx- n 1) (h/host-validate-into v 0 253 0 4096 m))))
+;; Repeat size admission so a prescan cannot hide in single-call timer noise.
+(def- early ((v &u8-vec) (n i64) (m !i64-vec)) -> !i64-vec
+  (if (fx= n 0) m
+    (early v (fx- n 1) (h/host-validate-into v 0 (u8-vec-len v) 0 253 m))))
+;; Return exact integer nanoseconds and consumed bytes; no formatting in timer.
+(def main () -> str !io
+  (let* ((v (fixture (u8-vec-make 253 0) 0)) (small (u8-vec-make 254 65))
+         (bomb (u8-vec-make 1048576 65))
+         ((warm !i64-vec) (spin v 2000 (h/host-meta-new)))
+         ((em !i64-vec) (early small 2000 (h/host-meta-new)))
+         ((bm !i64-vec) (early bomb 2000 (h/host-meta-new)))
+         (t0 (sys-time-ns)) ((m !i64-vec) (spin v 200000 warm)) (t1 (sys-time-ns))
+         (s0 (sys-time-ns)) ((sm !i64-vec) (early small 20000 em)) (s1 (sys-time-ns))
+         (e0 (sys-time-ns)) ((r !i64-vec) (early bomb 20000 bm)) (e1 (sys-time-ns))
+         (ns (fx- t1 t0)) (small-ns (fx- s1 s0)) (early-ns (fx- e1 e0)))
+    (if (and (fx= (h/host-meta-rc m) 0) (fx= (h/host-meta-host-len m) 253)
+          (fx= (h/host-meta-rc sm) -14) (fx= (h/host-meta-err-off sm) 253)
+          (fx= (h/host-meta-rc r) -14) (fx= (h/host-meta-err-off r) 253)
+          (fx> ns 0) (fx> small-ns 0) (fx> early-ns 0))
+      (cat "HOST_TIMING_OK ns=" (str ns) " bytes=50600000 small-ns=" (str small-ns)
+        " early-ns=" (str early-ns) " early-calls=20000")
+      (error (cat "Host timing results: ns=" (str ns) " early-ns=" (str early-ns))))))
