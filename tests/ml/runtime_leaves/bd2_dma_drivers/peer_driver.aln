@@ -1,0 +1,153 @@
+;;; A scripted CUDA and NCCL driver for the setup of peer-to-peer memory. Its device memory is host memory under a device address that has
+;;; the tag of the run. The other ranks exist only in the gathers, which answer for them.
+
+(module peer_driver
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (import dma_state :as d)
+  (import events :as events)
+  (export install! install-peers! kernel-names)
+
+  ;; ---- Memory ----
+
+  ;; Host address behind device address p.
+  (def- host ((p int)) -> int !ffi (let ((h (d/plain p))) (k/hook-chk! "device address" (not (= h 0))) h))
+  (def- on-alloc ((out int) (n int)) -> i64 !ffi (ffi-write-u64 out 0 (d/tagged (k/given (if (= n 0) 16 (k/low32 n))))) 0)
+  (def- on-free ((p int)) -> i64 !ffi
+    (if (= p 0) nil (progn (if (= p (d/cell 'exported)) (d/cell! 'freed p) nil) (k/take-back! (host p))))
+    0)
+  (def- on-host-alloc ((out int) (n int) (_flags i64)) -> i64 !ffi (ffi-write-u64 out 0 (k/given (if (= n 0) 16 (k/low32 n)))) 0)
+  (def- on-host-free ((p int)) -> i64 !ffi (k/take-back! p))
+  (def- on-write ((p int) (h int) (n int) (_s int)) -> i64 !ffi (k/copy! (host p) h (k/low32 n)) 0)
+  (def- on-read ((h int) (p int) (n int)) -> i64 !ffi (k/copy! h (host p) (k/low32 n)) 0)
+  (def- on-read-async ((h int) (p int) (n int) (_s int)) -> i64 !ffi (on-read h p n))
+  (def- on-fill ((p int) (v i64) (n int) (_s int)) -> i64 !ffi (let ((h (host p))) (k/times (i 0 (k/low32 n)) (k/w32! h i v))) 0)
+
+  ;; ---- Streams, events, devices and modules ----
+
+  ;; Anything about a stream or event works, but its handle must have the tag.
+  (def- on-handle ((h int)) -> i64 !ffi (d/plain h) 0)
+  (def- on-create ((out int) (_flags i64)) -> i64 !ffi (ffi-write-u64 out 0 (d/tagged 65)) 0)
+  (def- on-count ((out int)) -> i64 !ffi (ffi-write-i32 out 0 2) 0)
+  (def- on-device ((out int) (i i64)) -> i64 !ffi (ffi-write-i32 out 0 i) 0)
+  ;; The attributes that the setup asks for: concurrent copy engines (75), PCI bus (33) and PCI device (34).
+  (def- on-attribute ((out int) (what i64) (_dev i64)) -> i64 !ffi (ffi-write-i32 out 0 (case what ((75) 8) ((33) 1) ((34) 2) (else 0))) 0)
+  (def- on-can-access ((out int) (_a i64) (_b i64)) -> i64 !ffi (ffi-write-i32 out 0 1) 0)
+  ;; The runtime looks these two up in the program.
+  (def- on-uuid ((out int) (dev i64)) -> i64 !ffi (k/fill-byte! out 0 16) (ffi-write-u8 out 0 90) (ffi-write-u8 out 1 dev) 0)
+  (export-c "cuDeviceGetUuid" on-uuid ((out c-ptr) (dev i32)) -> i32)
+  (def- on-peer-attribute ((out int) (_what i64) (_a i64) (_b i64)) -> i64 !ffi (ffi-write-i32 out 0 (d/cell 'p2p-attribute)) 0)
+  (export-c "cuDeviceGetP2PAttribute" on-peer-attribute ((out c-ptr) (what i32) (a i32) (b i32)) -> i32)
+
+  ;; Kernels of the capture module in the order in which the runtime keeps them. Kernel i has the handle i + 1, and any other has 153.
+  (def kernel-names () -> (list str)
+    '("alien_dma_wait_slot_free" "alien_dma_signal_up" "alien_dma_wait_all_up" "alien_dma_signal_dn" "alien_dma_red_bf16_v8" "alien_dma_red_f32_v4"
+      "alien_dma_copy_v4" "alien_dma_zc_ag_v4" "alien_dma_zc_red_bf16_v8" "alien_dma_zc_red_f32_v4" "alien_dma_zc_ar_rmsnorm_bf16"))
+  (def- kernel-number ((nm str) (ks (list str)) (i i64)) -> i64
+    (cond ((null ks) 153) ((equal (car ks) nm) i) (t (kernel-number nm (cdr ks) (fx+ i 1)))))
+  (def- on-load ((out int) (_image int) (_n i64) (_opts int) (_vals int)) -> i64 !ffi (ffi-write-u64 out 0 (d/tagged 97)) 0)
+  (def- on-function ((out int) (m int) (nm int)) -> i64 !ffi
+    (k/hook-chk! "kernel of the loaded module" (= (d/plain m) 97))
+    (ffi-write-u64 out 0 (d/tagged (kernel-number (k/cstr-at nm 64) (kernel-names) 1)))
+    0)
+
+  ;; ---- Shared host memory and device memory of other processes ----
+
+  (def- count! ((nm sym)) -> int !ffi (d/cell! nm (+ (d/cell nm) 1)))
+  (def- on-register ((_p int) (_n int) (_flags i64)) -> i64 !ffi (count! 'registered) 0)
+  (def- on-device-pointer ((out int) (p int) (_flags i64)) -> i64 !ffi (ffi-write-u64 out 0 (d/tagged p)) 0)
+  (def- on-unregister ((p int)) -> i64 !ffi
+    (d/cell! 'last-unregistered p)
+    (if (d/on? (d/cell 'refuse-unregister)) 700 (progn (count! 'unregistered) 0)))
+  ;; A handle of 64 bytes starts with the address, and byte 8 is the rank that a gather wrote into it.
+  (def- on-export ((handle int) (p int)) -> i64 !ffi
+    (k/fill-byte! handle 0 64)
+    (ffi-write-u64 handle 0 p)
+    (d/cell! 'exported p)
+    0)
+  ;; Opens the memory of a peer. Cell refuse-open has 1 more than the rank whose memory cannot be opened.
+  (def- open-peer! ((out int) (peer i64)) -> i64 !ffi
+    (let ((refused? (= (d/cell 'refuse-open) (fx+ peer 1))))
+      (ffi-write-u64 out 0 (if refused? 0 (d/tagged (fx+ 1431633920 peer))))
+      (if refused? 700 0)))
+  ;; The handle comes by value. On x86-64 its words are on the stack, behind the six registers for arguments, and on AArch64 the second
+  ;; argument is the address of a copy.
+  (def- on-open-x86 ((out int) (_flags i64) (_r2 int) (_r3 int) (_r4 int) (_r5 int) (_w0 int) (w1 int)) -> i64 !ffi (open-peer! out (k/low8 w1)))
+  (def- on-open-arm ((out int) (handle int) (_flags i64)) -> i64 !ffi (open-peer! out (ffi-read-u8 handle 8)))
+  (def- on-close ((p int)) -> i64 !ffi
+    (let ((n (k/low32 (d/cell 'closes)))) (k/hook-chk! "room for closed addresses" (fx< n 8))
+         (ffi-write-u64 (d/cell-at 'closed n) 0 p) (count! 'closes) 0))
+
+  ;; ---- Gathers ----
+
+  (def- word ((p int)) -> i64 !ffi (ffi-read-i32 p 0))
+  (def- word! ((p int) (i i64) (v int)) -> any !ffi (ffi-write-i32 p (fx* 4 i) v))
+  ;; Which group answers. Cell peers has 1 for rank 0 of 2, whose name is kept and whose peer votes peer-vote; 2 for rank 1 of 2, which
+  ;; gets peer-name from rank 0; 3 for rank 1 of 3 and 4 for rank 0 of 3 with device memory; and 5 for rank 0 of 2 in the capture setup.
+  (def- on-gather ((from-at int) (to-at int) (n int) (type i64) (_comm int) (_s int)) -> i64 !ffi
+    (let* ((from (host from-at)) (to (host to-at)) (step (k/low32 (d/cell 'gathers))) (size (k/low32 n)) (peers (d/cell 'peers))
+           (name? (and (fx= type (c/const "ncclUint8")) (fx= size 68))))
+      (count! 'gathers)
+      (cond
+        ((= peers 1) (if name? (keep-name! from to) (progn (word! to 1 (d/cell 'peer-vote)) (word! to 0 (word from)))))
+        ((= peers 2) (if name? (send-name! from to) (progn (d/cell! 'my-vote (word from)) (word! to 1 (word from)) (word! to 0 (d/cell 'peer-vote)))))
+        ((= peers 5) (gather-records! from to size step))
+        (t (gather-memory! from to size step (if (= peers 3) 1 0))))
+      0))
+  ;; A name record is a flag and 64 bytes.
+  (def- keep-name! ((from int) (to int)) -> any !ffi
+    (k/copy! (d/cell-at 'my-name 0) (+ from 4) 64)
+    (k/copy! (+ to 68) (k/copy! to from 68) 68))
+  (def- send-name! ((from int) (to int)) -> any !ffi
+    (k/copy! (+ to 68) from 68)
+    (word! to 0 1)
+    (k/copy! (+ to 4) (d/cell-at 'peer-name 0) 64))
+  ;; Four gathers of rank me of 3: geometry, whose third word is the rank, PCI places, exported memory and the vote. As rank 0, the last
+  ;; rank votes no.
+  (def- gather-memory! ((from int) (to int) (size i64) (step i64) (me i64)) -> any !ffi
+    (k/times (p 0 3)
+      (case step
+        ((0) (ffi-write-u64 (k/copy! (+ to (fx* 32 p)) from 32) 16 p))
+        ((1) (k/copy! (+ to (fx* 12 p)) from 12))
+        ((2) (let ((record (k/copy! (+ to (fx* size p)) from size)))
+               (if (fx= p me) nil (ffi-write-u8 (k/fill-byte! (+ record 8) 0 64) 8 p))))
+        (else (word! to p (cond ((fx= p me) (word from)) ((and (fx= me 0) (fx= p 2)) 0) (t 1)))))))
+  ;; Records of the capture setup, one per phase. The peer has another GPU in another PCI place.
+  (def- gather-records! ((from int) (to int) (size i64) (step i64)) -> any !ffi
+    (k/hook-chk! "capture record" (and (fx= size (c/size-of "RtDmaCapRec")) (= (c/get from "RtDmaCapRec.magic") 859917636)
+                                       (= (c/get from "RtDmaCapRec.ok") 1) (= (c/get from "RtDmaCapRec.phase") (fx+ step 1))))
+    (if (fx< step 4) (ffi-write-u64 (d/cell-at 'seen step) 0 (c/get from "RtDmaCapRec.phase")) nil)
+    (k/copy! to from size)
+    (let ((peer (k/copy! (+ to size) from size)))
+      (c/put! peer "RtDmaCapRec" "rank" 1 "gpu_uuid_lo" (u64-xor (c/get from "RtDmaCapRec.gpu_uuid_lo") 256)
+              "pci_bdf" (u64-xor (c/get from "RtDmaCapRec.pci_bdf") 1))))
+
+  ;; ---- Installation ----
+
+  ;; Puts the CUDA functions into session st, whose current stream is 146. library is this program, where the runtime looks up the rest.
+  (def install! ((st int) (library int)) -> int !ffi
+    (c/put! (d/session! st 146) "RtState"
+      "cu.dl_handle" library
+      "cu.cuMemAlloc_v2" (c/hook on-alloc u64 u64) "cu.cuMemFree_v2" (c/hook on-free u64) "cu.cuMemcpyHtoDAsync_v2" (c/hook on-write u64 u64 u64 u64)
+      "cu.cuMemcpyDtoH_v2" (c/hook on-read u64 u64 u64) "cu.cuMemcpyDtoHAsync_v2" (c/hook on-read-async u64 u64 u64 u64)
+      "cu.cuMemcpyDtoDAsync_v2" (c/global "dma_copy") "cu.cuMemsetD32Async" (c/hook on-fill u64 u32 u64 u64)
+      "cu.cuStreamSynchronize" (c/hook on-handle u64) "cu.cuStreamCreate" (c/hook on-create u64 u32) "cu.cuStreamDestroy_v2" (c/hook on-handle u64)
+      "cu.cuEventCreate" (c/hook on-create u64 u32) "cu.cuEventDestroy_v2" (c/hook on-handle u64) "cu.cuEventRecord" (events/record-event)
+      "cu.cuEventSynchronize" (c/hook on-handle u64) "cu.cuStreamWaitEvent" (events/wait-event) "cu.cuDeviceGetCount" (c/hook on-count u64)
+      "cu.cuDeviceGet" (c/hook on-device u64 i32) "cu.cuDeviceGetAttribute" (c/hook on-attribute u64 i32 i32)
+      "cu.cuModuleLoadDataEx" (c/hook on-load u64 u64 u32 u64 u64) "cu.cuModuleGetFunction" (c/hook on-function u64 u64 u64)
+      "cu.cuModuleUnload" (c/hook on-handle u64) "cu.cuLaunchKernel" (c/global "dma_launch")))
+  ;; Puts the rest into the runtime's tables of optional functions.
+  (def install-peers! ((library int)) -> int !ffi
+    (let ((register (c/hook on-register u64 u64 u32)) (pointer (c/hook on-device-pointer u64 u64 u32)) (unregister (c/hook on-unregister u64))
+          (p2p (c/global "prod_g_nccl_p2p")))
+      (c/put! (k/fill-byte! p2p 0 (c/size-of "RtNcclP2pApi")) "RtNcclP2pApi"
+        "tried" 1 "cu_tried" 1 "cu_dl_handle" library "cuStreamQuery" (c/hook on-handle u64) "cuEventQuery" (c/hook on-handle u64)
+        "cuDeviceCanAccessPeer" (c/hook on-can-access u64 i32 i32) "cuDeviceGetP2PAttribute" (c/global "cuDeviceGetP2PAttribute")
+        "cuIpcGetMemHandle" (c/hook on-export u64 u64)
+        "cuIpcOpenMemHandle" (if (= (c/const "HOST_AARCH64") 1) (c/hook on-open-arm u64 u64 u32) (c/hook on-open-x86 u64 u32 u64 u64 u64 u64 u64 u64))
+        "cuIpcCloseMemHandle" (c/hook on-close u64) "cuMemHostRegister" register "cuMemHostGetDevicePointer" pointer "cuMemHostUnregister" unregister
+        "cuMemHostAlloc" (c/hook on-host-alloc u64 u64 u32) "cuMemFreeHost" (c/hook on-host-free u64))
+      (c/put! (c/global "prod_g_osg") "RtOsState" "tried" 1 "cuMemHostRegister" register "cuMemHostGetDevicePointer" pointer
+              "cuMemHostUnregister" unregister)
+      (c/put! (c/global "prod_g_nccl") "RtNcclApi" "loaded" 1 "ncclAllGather" (c/hook on-gather u64 u64 u64 i32 u64 u64)))))

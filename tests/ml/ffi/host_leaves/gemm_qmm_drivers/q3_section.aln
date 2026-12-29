@@ -1,0 +1,93 @@
+;;; The Q3 BF16 MoE verbs with changed words, tensors and driver calls.
+
+(module q3_section
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (import qmm_trace :as q)
+  (import qmm_session :as ss)
+  (export trace-q3)
+
+  (extern-c c-dispatch "prod_rt_cuda_qwen3_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (words c-ptr) (n i32) (reply c-ptr) (room u64) (code c-ptr) (msg c-ptr) (msg-room u64)) -> i32)
+  (extern-c c-make-handle "prod_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+
+  ;; Requests. A word such as b256 is the handle of a tensor of 256 elements: b for bfloat16, i for int32 and f for float.
+  (def- requests () -> (list str)
+    '("Q3_MOE_BF16_GATE_UP_SILU b256 i8 b32768 b512 4 2 8 32 64" "Q3_MOE_BF16_GATE_UP_SILU b8 i16 b4096 b1048576 1 16 256 65536 8"
+      "Q3_MOE_BF16_GATE_UP_SILU b524280 i65535 b128 b524280 65535 1 1 8 8" "Q3_MOE_BF16_GATE_UP_SILU b524280 i131070 b128 b1048560 65535 2 1 8 8"
+      "Q3_MOE_BF16_DOWN_ACC b256 i8 f8 b16384 b256 4 2 8 32 64" "Q3_MOE_BF16_DOWN_ACC b524280 i65535 f65535 b524288 b4294901760 65535 1 1 8 65536"
+      "Q3_PREPARE"))
+  (def- hostile-words () -> (list str)
+    '("0" "1" "-1" "7" "8" "9" "16" "17" "256" "257" "65535" "65536" "65537" "2147483647" "2147483648" "x" "" "1x" "999"))
+
+  ;; A request line has room for 24 words of 40 bytes, which follow their 24 addresses.
+  (def- new-line () -> int !ffi
+    (let ((p (k/zbuf 1152))) (k/times (i 0 24) (ffi-write-u64 p (fx* 8 i) (word p i))) p))
+  (def- word ((line int) (i i64)) -> int (+ line (fx+ 192 (fx* 40 i))))
+  (def- write-word! ((line int) (i i64) (text str)) -> any !ffi
+    (c/write-text! (word line i) 40 text))
+
+  ;; Writes the words ws from word i on, making tensors from number made on. Returns how many tensors the line has.
+  (def- write-line! ((se ss/Session) (line int) (ws (list str)) (i i64) (made i64)) -> i64 !ffi
+    (if (null ws) made
+      (let* ((w (car ws)) (dtype (if (fx= i 2) -1 (case (byte w 0) ((98) (c/const "DT_BF16")) ((105) (c/const "DT_I32"))
+                                                        ((102) (c/const "DT_F32")) (else -1)))))
+        (if (fx< dtype 0) (write-word! line i w)
+          (progn
+            (ss/tensor! se made dtype (or (s/parse-uint (sub w 1 (len w))) 0))
+            (write-word! line i (str (c-make-handle (fx+ (ss/first-slot) made) 1)))))
+        (write-line! se line (cdr ws) (fx+ i 1) (if (fx< dtype 0) made (fx+ made 1))))))
+  ;; Changes a tensor or a word at random. The line has n words and made tensors.
+  (def- spoil! ((se ss/Session) (line int) (n i64) (made i64)) -> any !ffi
+    (let ((x (ss/slot se (q/random made))))
+      (case (q/random 7)
+        ((0) (c/put! x "RtSlot" "numel" (- (c/get x "RtSlot.numel") 1)))
+        ((1) (c/put! x "RtSlot" "dtype" (nth (q/random 4) (ss/dtypes))))
+        ((2) (c/put! x "RtSlot" "dev_ptr" (c/get (ss/slot se (q/random made)) "RtSlot.dev_ptr")))
+        ((3) (c/put! x "RtSlot" "is_cuda" 0))
+        ((4) (c/put! x "RtSlot" "nbytes" (- (c/get x "RtSlot.nbytes") 1)))
+        (else (let ((i (fx+ 3 (q/random (fx- n 3))))) (write-word! line i (str (nth (q/random 19) (hostile-words)))))))))
+
+  ;; Loads the module without a trace, so that the request finds it.
+  (def- prepare! ((st int)) -> any !ffi
+    (q/silently
+      (lambda () -> any
+        (k/scope
+          (let ((ws (k/i64s (list (k/cstr "V1") (k/cstr "1") (k/cstr "Q3_PREPARE")))))
+            (c-dispatch st (ffi-read-ptr ws 16) ws 3 (k/buf 64) 64 (k/buf 64) (k/buf 256) 256))))))
+  ;; Notes the graph's tensor handles and frees their list.
+  (def- drain-graph! ((graph int)) -> any !ffi
+    (let ((hs (c/get graph "RtCudaGraph.flash_handles")) (n (c/get graph "RtCudaGraph.n_flash_handles")))
+      (k/chk! "no more handles than tensors" (<= n 5))
+      (k/times (i 0 (k/low32 n)) (q/note! (cat " h" (str (ffi-read-u64 hs (fx* 8 i))))))
+      (k/take-back! hs)
+      (c/put! graph "RtCudaGraph" "flash_handles" 0 "n_flash_handles" 0)))
+
+  ;; Round i of a request. Some rounds load the module first, change the request, capture it or have a driver call fail.
+  (def- trace-round ((se ss/Session) (line int) (request str) (i i64)) -> any !ffi
+    (ss/fresh! se t)
+    (let* ((st (ss/session-st se)) (ws (s/split-ws request)) (n (fx+ 2 (len ws))) (made (write-line! se line ws 2 0))
+           (graph (c/item st "RtState.cgraphs[0]" 1)) (capture (q/yes (and (fx> i 1) (fx= (fxmod i 5) 4)))))
+      (if (fx= (fxmod i 3) 0) nil (prepare! st))
+      (if (and (fx> i 2) (fx> made 0)) (k/times (_j 0 (q/random 3)) (spoil! se line n made)) nil)
+      (c/put! st "RtState" "cu.is_capturing" capture "cu.capturing_gid" 1)
+      (c/put! graph "RtCudaGraph" "in_use" capture)
+      (q/cell! 'calls 0)
+      (q/cell! 'fail (if (and (fx> i 1) (fx= (fxmod i 4) 0)) (fx+ 1 (q/random (if (fx= made 0) 40 4))) 0))
+      (q/note! (cat request " i" (str i) " f" (str (q/cell 'fail)) " c" (str capture) " ->"))
+      (k/scope
+        (let* ((reply (c/write-text! (k/dirty 64 90) 64 "P")) (errno (k/buf 4))
+               (r (ss/with-messages 512 "KEEP"
+                    (lambda ((code int) (msg int)) -> any
+                      (ss/errno-set! se 5)
+                      (let ((rc (c-dispatch st (word line 2) line n reply 64 code msg 512))) (ffi-write-i32 errno 0 (ss/errno se)) rc)))))
+          (k/chk! "the reply has an end" (fx>= (ffi-find-byte reply 0 64 0) 0))
+          (q/note! (cat " => " (str (car r)) " " (nth 1 r) " e" (str (ffi-read-i32 errno 0)) " n=" (str (c/get st "RtState.cuda_launches"))
+                        " F" (str (c/get graph "RtCudaGraph.failed_capture")) " m" (str (q/yes (not (= (c/get st "RtState.cu.q3_bf16_mod") 0))))))))
+      (drain-graph! graph)
+      (q/note! "\n")
+      (c/put! st "RtState" "cu.is_capturing" 0)))
+  (def trace-q3 ((se ss/Session)) -> any (!io !ffi)
+    (k/scope (let ((line (new-line))) (k/each (request (requests)) (k/times (i 0 700) (trace-round se line request i)))))
+    (q/report-digest! "q3")))

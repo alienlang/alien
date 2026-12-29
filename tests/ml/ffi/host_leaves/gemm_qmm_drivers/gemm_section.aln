@@ -1,0 +1,134 @@
+;;; Packed CPU GEMM engines against the references of gemm_reference.als. Every operand and result ends at an unreadable page.
+;;; A runtime that was built without AVX-512 has none of these engines, and then there is nothing to check.
+
+(module gemm_section
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (import guarded :as g)
+  (import qmm_trace :as q)
+  (export check-engines)
+
+  (extern-c c-setenv "setenv" ((nm c-str) (v c-str) (replace i32)) -> i32)
+  (extern-c c-pool-init "prod_rt_pool_init" ((pool c-ptr)) -> void)
+  (extern-c c-pool-destroy "prod_rt_pool_destroy" ((pool c-ptr)) -> void)
+  (extern-c c-pool-drain "prod_rt_host_pool_drain" ((st c-ptr)) -> void)
+  (extern-c c-workspace-free "prod_rt_bf16_ws_free" ((st c-ptr)) -> void)
+  (extern-c c-plan-f32 "gemm_as_wp_plan" ((m i64) (n i64) (k i64) (threads i64) (plan c-ptr) (size i64)) -> i64)
+  (extern-c c-plan-bf16 "bf16ffi_as_wpb_gemm_plan" ((m i64) (n i64) (k i64) (threads i64) (plan c-ptr) (size i64)) -> i64)
+
+  ;; (call "name" (type ...) -> type argument ...): calls an engine or a reference by name.
+  (defmacro call (nm types arrow result &rest args) `(call-c-fn (c-fn ,types ,arrow ,result) (c/global ,nm) ,@args))
+  (def- engines? () -> bool !ffi (not (= (c/symbol "prod_rt_wp_f32_gemm_epi") 0)))
+  (def- bf16? () -> bool !ffi (and (engines?) (call "prod_rt_wpack_bf16_supported" () -> bool)))
+
+  ;; Fills n floats at p, or n bfloat16 numbers, which are small whole numbers so that all sums are exact.
+  (def- fill! ((p int) (n i64) (whole? bool)) -> any !ffi
+    (q/seed! (call "gemm_fill" (c-ptr i64 i64 i64) -> i64 p n (q/yes whole?) (q/random-state))))
+  (def- fill-bf16! ((p int) (n i64)) -> any !ffi (q/seed! (call "gemm_fill_bf16" (c-ptr i64 i64) -> i64 p n (q/random-state))))
+
+  ;; A packed product of M by K and N by K floats. The f32 engine must keep the reference's chain of rounded steps bit for bit, and its
+  ;; epilogue must see every element once, after its last K block.
+  (def- check-packed ((st int) (bf? bool) (m i64) (n i64) (k i64)) -> any !ffi
+    (k/scope
+      (let* ((name (cat "packed " (if bf? "bf16" "f32") " M=" (str m) " N=" (str n) " K=" (str k))) (size (k/i64s '(-1)))
+             (sized? (if bf? (call "prod_rt_wpack_bf16_bytes" (i64 i64 c-ptr) -> bool n k size)
+                         (call "prod_rt_wpack_f32_bytes" (i64 i64 c-ptr) -> bool n k size)))
+             (_s (k/chk! (cat "size of " name) (and sized? (> (ffi-read-u64 size 0) 0) (< (ffi-read-u64 size 0) 4294967296))))
+             (bytes (k/low32 (ffi-read-u64 size 0))) (an (fx* 4 (fx* m k))) (wn (fx* 4 (fx* n k))) (cn (fx* 4 (fx* m n)))
+             (a (g/guarded an)) (w (g/guarded wn)) (x (g/guarded cn)) (pack (g/guarded bytes)) (want (k/buf cn)) (times (k/zbuf cn))
+             (wrong (k/zbuf 4))
+             (seen (k/i64s (list n x want times wrong))) (epilogue (c/global "gemm_seen")))
+        (fill! a (fx* m k) bf?)
+        (fill! w (fx* n k) bf?)
+        (call "gemm_products" (c-ptr c-ptr c-ptr i64 i64 i64) -> i64 a w want m n k)
+        (k/chk! (cat "packing for " name)
+                (if bf? (call "prod_rt_wpack_build_bf16" (c-ptr c-ptr c-ptr i64 i64) -> bool st w pack n k)
+                        (call "prod_rt_wpack_build_f32" (c-ptr c-ptr c-ptr i64 i64) -> bool st w pack n k)))
+        (k/fill-byte! x 90 cn)
+        (if bf?
+          (k/chk! name (call "prod_rt_wp_bf16_gemm_epi" (c-ptr c-ptr c-ptr c-ptr i64 i64 i64 c-ptr c-ptr) -> bool st a pack x m n k epilogue seen))
+          (call "prod_rt_wp_f32_gemm_epi" (c-ptr c-ptr c-ptr c-ptr i64 i64 i64 c-ptr c-ptr) -> void st a pack x m n k epilogue seen))
+        (k/chk! (cat name ": the epilogue saw final elements") (fx= (k/w32 wrong 0) 0))
+        (k/chk! (cat name ": the epilogue saw each element once") (all-ones? times 0 (fx* m n)))
+        (k/chk! (cat name ": result") (k/same-bytes? x want cn))
+        (g/unguard! a an) (g/unguard! w wn) (g/unguard! x cn) (g/unguard! pack bytes))))
+  (def- all-ones? ((p int) (i i64) (n i64)) -> bool !ffi (or (fx= i n) (and (fx= (k/w32 p i) 1) (all-ones? p (fx+ i 1) n))))
+
+  ;; A shape with several K blocks: the plan must really split K. The runtime has its type RtWpPlan only with AVX-512, and pins it to nine
+  ;; words, with K rounded up in word 0 and the size of a block in word 2.
+  (def- check-split ((st int) (bf? bool) (m i64) (n i64) (k i64)) -> any !ffi
+    (k/scope
+      (let* ((plan (k/dirty 72 90)) (rc (if bf? (c-plan-bf16 m n k 1 plan 72) (c-plan-f32 m n k 1 plan 72))) (block (ffi-read-u64 plan 16)))
+        (k/chk! (cat "plan of several K blocks for K=" (str k)) (and (fx= rc 0) (> block 0) (< block (ffi-read-u64 plan 0))))))
+    (check-packed st bf? m n k))
+
+  ;; The unpacked bf16 engine as one tile, as two, and with both ways to share a packed operand between threads. It may decline the
+  ;; last two.
+  (def- check-bf16 ((st int) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> any !ffi
+    (k/scope
+      (let* ((name (cat "bf16 M=" (str m) " N=" (str n) " K=" (str k) " ta=" (str (q/yes ta)) " tb=" (str (q/yes tb)))) (an (fx* 2 (fx* m k)))
+             (bn (fx* 2 (fx* n k))) (cn (fx* 2 (fx* m n))) (a (g/guarded an)) (b (g/guarded bn)) (x (g/guarded cn)) (want (k/buf cn)) (own (k/buf 1))
+             (ws (call "prod_rt_bf16_acquire_gemm_scratch" (c-ptr i32 c-ptr) -> c-ptr st 1 own)))
+        (k/chk! "bf16 workspace" (not (= ws 0)))
+        (fill-bf16! a (fx* m k))
+        (fill-bf16! b (fx* n k))
+        (call "gemm_products_bf16" (c-ptr c-ptr c-ptr i64 i64 i64 i64 i64) -> i64 a b want m n k (q/yes ta) (q/yes tb))
+        (k/times (way 0 4)
+          (k/fill-byte! x 90 cn)
+          (let ((ran? (case way
+                        ((0) (tile! a b x m n k ta tb 0 m ws))
+                        ((1) (tile! a b x m n k ta tb 0 (fx/ m 2) ws) (tile! a b x m n k ta tb (fx/ m 2) m ws))
+                        (else (not (fx= 0 (call "prod_rt_cpu_bf16_gemm_prepacked" (c-ptr c-ptr c-ptr c-ptr i64 i64 i64 bool bool bool i32) -> i32
+                                                st a b x m n k ta tb (fx= way 3) 16)))))))
+            (if ran? (k/chk! (cat name " way=" (str way)) (k/same-bytes? x want cn)) nil)))
+        (call "prod_rt_bf16_ws_release" (c-ptr c-ptr bool) -> void st ws (not (fx= (ffi-read-u8 own 0) 0)))
+        (g/unguard! a an) (g/unguard! b bn) (g/unguard! x cn))))
+  ;; Rows r0 to r1 - 1 as one tile of all columns.
+  (def- tile! ((a int) (b int) (x int) (m i64) (n i64) (k i64) (ta bool) (tb bool) (r0 i64) (r1 i64) (ws int)) -> bool !ffi
+    (call "prod_rt_cpu_bf16_gemm_tile" (c-ptr c-ptr c-ptr i64 i64 i64 bool bool i64 i64 i64 i64 c-ptr) -> void a b x m n k ta tb r0 r1 0 n ws)
+    t)
+
+  ;; ---- Shapes ----
+
+  ;; Rows with M, N and K, and for a bf16 engine 1 in front.
+  (def- split-shapes () -> (list (list i64)) '((0 13 97 2049) (0 25 33 4100) (1 64 17 4097) (1 200 33 1400) (1 67 100 4100)))
+  ;; Counts a case under the tally of its type.
+  (def- count! ((bf? bool)) -> any !ffi (k/tally! (if bf? 21 20) (+ (k/tally (if bf? 21 20)) 1)))
+
+  ;; Every shape of the packed engines whose reference is quick enough.
+  (def- sweep-packed ((st int)) -> any !ffi
+    (k/each (m '(1 2 3 4 5 6 7 8 9 10 11 12 13 25))
+      (k/each (n '(1 15 16 17 31 32 33 63 64 65 96 97 130 700))
+        (k/each (k '(1 2 9 16 17 19 20 100 2049 4097))
+          (if (or (fx> (fx* m (fx* n k)) 1200000) (and (fx> k 2000) (fx> n 97))) nil
+            (progn
+              (check-packed st nil m n k) (count! nil)
+              (if (bf16?) (progn (check-packed st t m n k) (count! t)) nil))))))
+    (k/each (row (split-shapes))
+      (let ((bf? (fx= (car row) 1)))
+        (if (and bf? (not (bf16?))) nil (progn (check-split st bf? (nth 1 row) (nth 2 row) (nth 3 row)) (count! bf?))))))
+  ;; Shapes of the unpacked bf16 engine. A small K gets all four combinations of swapped operands, and the others one in turn.
+  (def- sweep-bf16 ((st int)) -> any !ffi
+    (let ((ms '(2 7 12 31 97 265)) (ns '(1 32 33 257)) (ks '(1 2 7 511 513 1025)))
+      (k/times (x 0 6)
+        (k/times (y 0 4)
+          (k/times (z 0 6)
+            (k/times (swapped 0 4)
+              (let ((m (nth x ms)) (n (nth y ns)) (k (nth z ks)))
+                (if (and (fx<= (fx* m (fx* n k)) 9000000) (or (fx= swapped (fxand (fx+ x (fx+ y z)) 3)) (fx< k 9)))
+                  (progn (check-bf16 st m n k (fx= (fxand swapped 1) 1) (fx= (fxand swapped 2) 2)) (count! t))
+                  nil))))))))
+
+  ;; Runs all shapes with one thread and with four, and prints how many there were.
+  (def check-engines () -> any (!io !ffi)
+    (k/each (threads '("1" "4"))
+      (k/scope
+        (let ((st (k/zbuf (c/size-of "RtState"))))
+          (k/chk! "thread count" (fx= (c-setenv "ALIEN_ML_THREADS" threads 1) 0))
+          (c-pool-init (c/item st "RtState.pool"))
+          (if (engines?) (sweep-packed st) nil)
+          (if (bf16?) (sweep-bf16 st) nil)
+          (c-workspace-free st)
+          (c-pool-destroy (c/item st "RtState.pool"))
+          (c-pool-drain st))))
+    (print (cat "gemm f32=" (str (k/tally 20)) " bf16=" (str (k/tally 21))))))

@@ -1,0 +1,61 @@
+;;; The trace of driver calls and results, the random numbers and the counters that driver callbacks share.
+
+(module qmm_trace
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (export cell cell! note! report-digest! silently seed! random random-state hex pointer-text tagged plain address yes)
+
+  (extern-c c-cell "qmm_cell" ((i i64)) -> u64)
+  (extern-c c-cell-set "qmm_cell_set" ((i i64) (v u64)) -> i64)
+  (extern-c c-note "qmm_note" ((text c-str) (n i64)) -> i64)
+  (extern-c c-digest "qmm_digest" () -> u64)
+  (extern-c c-keep "qmm_keep" () -> i64)
+  (extern-c c-go-back "qmm_go_back" () -> i64)
+  (extern-c c-seed "qmm_seed" ((v i64)) -> i64)
+  (extern-c c-random-state "qmm_random_state" () -> i64)
+  (extern-c c-random "qmm_random" ((n i64)) -> i64)
+  (extern-c c-write "write" ((fd i32) (text c-str) (n u64)) -> i64)
+
+  ;; Named counters and switches: whether to print the trace and to tag addresses, driver calls that can fail and the one that must,
+  ;; allocations, layouts, whether the stream is in capture (1), has a fault (2) or neither, the kernels seen and their table, and the PTX text.
+  (def- place ((nm sym)) -> i64
+    (case nm
+      ((print) 0) ((tags) 1) ((calls) 2) ((fail) 3) ((allocs) 4) ((layouts) 5) ((capture) 6) ((kernels) 7) ((table) 8) ((ptx) 9)
+      (else (error "no such cell"))))
+  (def cell ((nm sym)) -> int !ffi (c-cell (place nm)))
+  (def cell! ((nm sym) (v int)) -> int !ffi (c-cell-set (place nm) v) v)
+
+  ;; Adds text to the trace.
+  (def note! ((text str)) -> i64 !ffi
+    (if (= (cell 'print) 0) nil (c-write 1 text (len text)))
+    (c-note text (len text)))
+  ;; Prints the digest of a section under its name and starts the next one.
+  (def report-digest! ((name str)) -> any (!io !ffi)
+    (print (cat (if (= (cell 'tags) 0) "" "tagged-") name " " (s/pad-left (hex (c-digest)) 16 "0"))))
+  ;; Runs f without a trace.
+  (def silently ((f (fn () any !ffi))) -> bool !ffi
+    (let ((print? (cell 'print)))
+      (c-keep) (cell! 'print 0) (f) (cell! 'print print?) (c-go-back) t))
+
+  ;; Starts the random numbers. (random n) is the next one below n.
+  (def seed! ((v i64)) -> i64 !ffi (c-seed v))
+  (def random ((n i64)) -> i64 !ffi (c-random n))
+  (def random-state () -> i64 !ffi (c-random-state))
+
+  ;; v in hexadecimal, and as printf writes a pointer.
+  (def hex ((v int)) -> str
+    (let ((d (k/low32 (mod v 16)))) (cat (if (< v 16) "" (hex (/ v 16))) (sub "0123456789abcdef" d (fx+ d 1)))))
+  (def pointer-text ((v int)) -> str (if (= v 0) "(nil)" (cat "0x" (hex v))))
+  ;; 1 or 0 for a condition.
+  (def yes ((x any)) -> i64 (if (null x) 0 1))
+
+  ;; Top byte 0xb4, which AArch64 and Android put on addresses. In a tagged run every handle and device address has it.
+  (def- tag () -> int 12970366926827028480)
+  (def tagged ((v int)) -> int !ffi (if (= (cell 'tags) 0) v (+ v (tag))))
+  ;; Handle v without its tag, which must be exactly the one of this run.
+  (def plain ((what str) (v int)) -> int !ffi
+    (let ((low (- v (tagged 0))))
+      (k/hook-chk! (cat what " " (hex v)) (and (> low 0) (< low 72057594037927936)))
+      low))
+  ;; The same for an address that may be null.
+  (def address ((what str) (v int)) -> int !ffi (if (= v 0) 0 (plain what v))))

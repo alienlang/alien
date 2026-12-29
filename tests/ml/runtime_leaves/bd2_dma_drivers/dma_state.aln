@@ -1,0 +1,83 @@
+;;; What all parts of the DMA driver share: the call hash, tagged handles, named cells that callbacks can reach, and parts of the C
+;;; runtime's state that every scenario sets up.
+
+(module dma_state
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (export note! tagged plain tag-bytes! make-cells! cell cell-at cell! yes on? handle-of tensor! group! errors code-of with-owner session!
+          Errors errors-code errors-msg failed-with! u64-at)
+
+  (extern-c c-cells "dma_cells" () -> c-ptr)
+  (extern-c c-cells-set "dma_cells_set" ((p c-ptr)) -> i64)
+  (extern-c c-note "dma_note" ((v u64)) -> i64)
+  (extern-c c-make-handle "prod_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+
+  ;; Adds a value to the hash of driver calls.
+  (def note! ((v int)) -> i64 !ffi (c-note v))
+  ;; 1 or 0 for a condition, and whether a C bool or an address is set.
+  (def yes ((x any)) -> i64 (if (null x) 0 1))
+  (def on? ((v int)) -> bool (not (= v 0)))
+  ;; 64-bit word i of p, unsigned.
+  (def u64-at ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* 8 i)))
+
+  ;; ---- Cells ----
+
+  ;; Named 64-bit cells for callbacks, which get no context. seen and closed are arrays, and the names are C strings of 64 bytes.
+  (def- place ((nm sym)) -> i64
+    (case nm
+      ((top) 0) ((event-count) 1) ((p2p-attribute) 2) ((registered) 3) ((unregistered) 4) ((refuse-unregister) 5) ((gathers) 6) ((peers) 7)
+      ((peer-vote) 8) ((my-vote) 9) ((refuse-open) 10) ((closes) 11) ((exported) 12) ((freed) 13) ((last-unregistered) 14) ((seen) 16) ((closed) 24)
+      ((my-name) 32) ((peer-name) 40) ((events) 48) (else (error (cat "no cell " (str nm))))))
+  (def make-cells! () -> i64 !ffi (c-cells-set (k/zbuf 2048)))
+  ;; Address of element i of a cell.
+  (def cell-at ((nm sym) (i i64)) -> int !ffi (+ (c-cells) (fx* 8 (fx+ (place nm) i))))
+  (def cell ((nm sym)) -> int !ffi (ffi-read-u64 (cell-at nm 0) 0))
+  (def cell! ((nm sym) (v int)) -> int !ffi (ffi-write-u64 (cell-at nm 0) 0 v) v)
+
+  ;; ---- Handles and device addresses ----
+
+  ;; Sets the top byte of all handles and device addresses, 0 or 0xb4. AArch64 and Android put the second one on addresses.
+  (def tag-bytes! ((v i64)) -> int !ffi (cell! 'top (* v 72057594037927936)))
+  (def tagged ((v int)) -> int !ffi (+ (cell 'top) v))
+  ;; v without its top byte, which must be exactly the one of this run.
+  (def plain ((v int)) -> int !ffi
+    (let ((low (- v (cell 'top)))) (k/hook-chk! (cat "top byte of " (str v)) (and (>= low 0) (< low 72057594037927936))) low))
+
+  ;; ---- Session, tensors and groups ----
+
+  ;; Gives session st a CUDA device whose current stream is s.
+  (def session! ((st int) (s int)) -> int !ffi (c/put! st "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.stream" (tagged s)))
+  ;; Runs f while the calling thread belongs to session st.
+  (def with-owner ((st int) (f (fn () any !ffi))) -> any !ffi
+    (let* ((owner (c/global "prod_g_rt_reg_owner")) (before (ffi-read-ptr owner 0)))
+      (ffi-write-u64 owner 0 st)
+      (f)
+      (ffi-write-u64 owner 0 before)))
+  (def handle-of ((slot i64)) -> int !ffi (c-make-handle slot 1))
+  ;; Makes slot i of st a tensor of n elements of this size at device address p, and returns its handle.
+  (def tensor! ((st int) (i i64) (dtype i64) (n int) (size i64) (p int)) -> int !ffi
+    (c/put! (k/fill-byte! (c/item st "RtState.slots[0]" i) 0 (c/size-of "RtSlot")) "RtSlot"
+      "in_use" 1 "is_cuda" 1 "dtype" dtype "numel" n "nbytes" (* n size) "dev_ptr" (tagged p) "gen" 1)
+    (handle-of i))
+  ;; Makes NCCL group i of session st with this rank and size, and returns it.
+  (def group! ((st int) (i i64) (rank i64) (size i64)) -> int !ffi
+    (let ((pg (+ (c/global "prod_g_dist_groups") (fx* i (c/size-of "RtDistGroup")))))
+      (c/put! (k/fill-byte! pg 0 (c/size-of "RtDistGroup")) "RtDistGroup"
+        "active" 1 "is_nccl" 1 "pg_id" i "rank" rank "world_size" size "owner" st "nccl_comm" (tagged 1) "send_fd" -1 "recv_fd" -1)))
+
+  ;; ---- Errors ----
+
+  ;; Buffers for an error code of 64 bytes and a message of 256. Behind the empty string they are not zero, so a text without an end shows.
+  (struct Errors (code int) (msg int))
+  (def errors () -> Errors !ffi (make-errors (c/write-text! (k/dirty 64 90) 64 "") (c/write-text! (k/dirty 256 90) 256 "")))
+  (def- text ((what str) (p int) (n i64)) -> str !ffi
+    (k/chk! (cat what " has an end") (fx>= (ffi-find-byte p 0 n 0) 0))
+    (k/cstr-at p n))
+  (def code-of ((e Errors)) -> str !ffi (text "error code" (errors-code e) 64))
+  (def- message-of ((e Errors)) -> str !ffi (text "error message" (errors-msg e) 256))
+  ;; A call that returned ok must have failed with this code and a message. The buffers are empty again afterwards.
+  (def failed-with! ((what str) (e Errors) (ok bool) (code str)) -> bool !ffi
+    (k/chk! (cat what " fails with " code ", got " (code-of e)) (and (not ok) (equal (code-of e) code) (not (equal (message-of e) ""))))
+    (c/write-text! (errors-code e) 64 "")
+    (c/write-text! (errors-msg e) 256 "")
+    t))

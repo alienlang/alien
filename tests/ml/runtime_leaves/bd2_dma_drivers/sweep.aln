@@ -1,0 +1,161 @@
+;;; Every eager, graph-safe and context-parallel request of worlds of 2 to 8 ranks on the hashing driver, with or without one failing
+;;; driver call per request.
+
+(module sweep
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (import dma_state :as d)
+  (export Sweep sweep-st make-session! sweep-worlds)
+
+  (extern-c c-arm "dma_arm" ((on i64)) -> i64)
+  (extern-c c-answer "dma_answer" ((yes i64) (code c-ptr) (n i64)) -> i64)
+  (extern-c c-expect "dma_expect" ((top i64) (map c-ptr) (n i64)) -> i64)
+  (extern-c c-offset "dma_as_offset" ((kind i64) (w i64) (a i64) (b i64) (x i64)) -> i64)
+  (extern-c c-mutex-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-cond-init "pthread_cond_init" ((x c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-gather "prod_rt_dma_ag_async"
+    ((st c-ptr) (pg i32) (in u64) (out u64) (wait i32) (done i32) (code c-ptr) (msg c-ptr) (room u64)) -> bool)
+  (extern-c c-reduce "prod_rt_dma_reduce_async"
+    ((st c-ptr) (pg i32) (in u64) (out u64) (op c-ptr) (slice bool) (off i64) (n i64) (wait i32) (done i32) (code c-ptr) (msg c-ptr) (room u64))
+    -> bool)
+  (extern-c c-all-reduce "prod_rt_dma_ar_async"
+    ((st c-ptr) (pg i32) (in u64) (out u64) (op c-ptr) (slice bool) (off i64) (n i64) (wait i32) (done i32) (code c-ptr) (msg c-ptr) (room u64))
+    -> bool)
+  (extern-c c-collective "prod_rt_dma_cap_coll"
+    ((st c-ptr) (pg c-ptr) (kind i32) (in c-ptr) (out c-ptr) (op i32) (stream c-ptr) (code c-ptr) (msg c-ptr) (room u64)) -> i32)
+  (extern-c c-norm "prod_rt_dma_cap_ar_rmsnorm"
+    ((st c-ptr) (pg c-ptr) (in c-ptr) (residual c-ptr) (weight c-ptr) (out c-ptr) (rows u64) (cols u64) (eps f32) (stream c-ptr) (code c-ptr)
+     (msg c-ptr) (room u64)) -> i32)
+  (extern-c c-norm-fallback "prod_rt_dma_cap_launch_rmsnorm_fb"
+    ((st c-ptr) (pg i32) (path c-ptr) (in u64) (residual u64) (weight u64) (out u64) (rows u64) (cols u64) (eps f32) (stream c-ptr)) -> bool)
+  (extern-c c-context "prod_rt_dma_cp_xfer"
+    ((st c-ptr) (op i32) (pg i32) (a0 i32) (a1 i32) (wait i32) (done i32) (n i32) (tensors c-ptr) (verb c-ptr) (code c-ptr) (msg c-ptr) (room u64))
+    -> bool)
+
+  ;; The session, the shared mapping, group 0 with its DMA channel and capture state, buffers for errors and handles, C
+  ;; strings, and whether one driver call per request fails.
+  (struct Sweep (st int) (map int) (pg int) (chan int) (cap int) (code int) (msg int) (hs int) (sum int) (mean int) (verb int)
+          (path-dma int) (path-nccl int) (fail i64))
+
+  (def- larger ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; A session for worlds of up to w ranks whose handles have this top byte.
+  (def make-session! ((w i64) (top i64) (fail i64)) -> Sweep !ffi
+    (let* ((st (k/zbuf (c/size-of "RtState"))) (streams (k/zbuf (c/size-of "RtCudaStreamsState"))) (chan (c/global "prod_g_dma"))
+           (bytes (larger (larger (c-offset 5 w 0 0 0) (c-offset 12 w 0 0 0)) (fx* w 524288))) (map (k/zbuf bytes)) (e (d/errors)))
+      (d/tag-bytes! top)
+      (c-expect top map bytes)
+      (c/put! (d/session! st 153) "RtState" "streams_state" streams "has_user_streams" 1
+        "cu.cuMemcpyDtoHAsync_v2" (c/global "dma_to_host") "cu.cuMemcpyHtoDAsync_v2" (c/global "dma_to_device")
+        "cu.cuMemcpyDtoDAsync_v2" (c/global "dma_copy") "cu.cuEventRecord" (c/global "dma_record")
+        "cu.cuStreamWaitEvent" (c/global "dma_wait_event") "cu.cuLaunchKernel" (c/global "dma_launch"))
+      (c/put! (c/global "prod_g_hrg") "g_hrg" "tried" 1 "wait64" (c/global "dma_wait") "write64" (c/global "dma_store"))
+      (c/put! (c/global "prod_g_nccl") "g_nccl" "loaded" 1)
+      (k/chk! "queue locks"
+        (fx= 0 (fx+ (c-mutex-init (c/item chan "RtDmaChan.rsq.mu") 0)
+                    (fx+ (c-cond-init (c/item chan "RtDmaChan.rsq.cv") 0) (c-cond-init (c/item chan "RtDmaChan.rsq.space_cv") 0)))))
+      (make-sweep st map (c/global "prod_g_dist_groups") chan (c/global "prod_g_dma_cap") (d/errors-code e) (d/errors-msg e) (k/buf 40)
+                  (k/cstr "sum") (k/cstr "mean") (k/cstr "T") (k/cstr "shm_dma") (k/cstr "nccl") fail)))
+
+  ;; ---- One request ----
+
+  ;; Clears what an earlier request may have left, and picks the call that fails.
+  (def- arm! ((x Sweep)) -> int !ffi
+    (let ((c (sweep-chan x)))
+      (c/put! (sweep-pg x) "RtDistGroup" "aborted" 0 "nccl_comm" (d/tagged 1))
+      (c/put! (sweep-st x) "RtState" "poisoned" 0)
+      (c/put! c "RtDmaChan" "ag_fault" 0 "rs_fault" 0 "cp_fault" 0 "rsq.head" (c/get c "RtDmaChan.rsq.tail"))
+      (k/fill-byte! (sweep-map x) 0 65536)
+      (c-arm (sweep-fail x))
+      (sweep-st x)))
+  ;; Hashes an answer and, when it is no, the error code.
+  (def- answer! ((x Sweep) (v i64)) -> i64 !ffi (c-answer v (sweep-code x) 64))
+  ;; (request! x f argument ...) arms the driver, calls f on the session, the arguments and the error buffers, and hashes its answer:
+  ;; a bool, or with (code f) an int from -1 up.
+  (defmacro request! (x f &rest args)
+    (let ((int? (and (pairp f) (eq (car f) 'code))))
+      (list 'answer! x
+            (list (if int? 'plus-1 'd/yes)
+                  (append (list (if int? (nth 1 f) f) (list 'arm! x)) (append args (list (list 'sweep-code x) (list 'sweep-msg x) 256)))))))
+  (def- plus-1 ((v i64)) -> i64 (fx+ v 1))
+
+  ;; ---- Collectives ----
+
+  ;; Bytes of a rank's tensor.
+  (def- sizes () -> (list i64) '(16 4096 262144 524288 1049088 4194304 4194336 20971584))
+  ;; Eager and graph-safe collectives of rank r of w on tensors of this many bytes.
+  (def- collectives ((x Sweep) (w i64) (r i64) (bytes i64) (bf16? bool)) -> any !ffi
+    (let* ((st (sweep-st x)) (pg (sweep-pg x)) (c (sweep-chan x)) (size (if bf16? 2 4)) (dtype (if bf16? (c/const "DT_BF16") (c/const "DT_F32")))
+           (n (fx/ bytes size)) (h1 (d/tensor! st 1 dtype n size 1099511627776)) (h2 (d/tensor! st 2 dtype (fx* n w) size 2199023255552))
+           (h3 (d/tensor! st 3 dtype n size 3298534883328)) (s1 (c/item st "RtState.slots[0]" 1)) (s2 (c/item st "RtState.slots[0]" 2))
+           (s3 (c/item st "RtState.slots[0]" 3)) (stream (d/tagged 153)))
+      (request! x c-gather 0 h1 h2 0 0)
+      (d/note! (c/get c "RtDmaChan.ag_gseq"))
+      (request! x c-reduce 0 h2 h1 0 nil 0 0 0 0)
+      (d/note! (c/get c "RtDmaChan.rs_gseq"))
+      (if (fx< bytes 524288) nil
+        (progn
+          (request! x c-all-reduce 0 h1 h3 (sweep-sum x) nil 0 0 0 0)
+          (request! x c-all-reduce 0 h1 h1 (sweep-mean x) t 64 (fx- n 128) 0 0)
+          (d/note! (c/get c "RtDmaChan.rs_gseq"))))
+      (k/times (op 0 3)
+        (request! x (code c-collective) pg 1 s1 s3 op stream)
+        (request! x (code c-collective) pg 1 s1 s1 op stream)
+        (request! x (code c-collective) pg 3 s2 s1 op stream))
+      (request! x (code c-collective) pg 2 s1 s2 0 stream)
+      (k/scope ; this rank's part of the output as the input
+        (let ((part (k/copy! (k/buf (c/size-of "RtSlot")) s1 (c/size-of "RtSlot"))))
+          (c/put! part "RtSlot" "dev_ptr" (+ (c/get s2 "RtSlot.dev_ptr") (fx* r bytes)))
+          (request! x (code c-collective) pg 2 part s2 0 stream)))
+      (if (and bf16? (fx<= bytes 1048576)) (k/each (residual? '(nil t)) (norms x s1 (if residual? s2 0) s3 n (fx= bytes 16) stream)) nil)))
+  ;; A reduction with a root mean square norm, and the kernel that does the norm alone.
+  (def- norms ((x Sweep) (in int) (residual int) (out int) (n i64) (empty? bool) (stream int)) -> any !ffi
+    (request! x (code c-norm) (sweep-pg x) in residual out out (fx/ n 8) 8 1e-6 stream)
+    (c/put! (sweep-st x) "RtState" "cu.dma_rmsnorm_fn" (d/tagged 12))
+    (answer! x (d/yes (c-norm-fallback (arm! x) 0 (if (= residual 0) (sweep-path-nccl x) (sweep-path-dma x)) (d/tagged 5) (d/tagged 6) (d/tagged 7)
+                                       (d/tagged 8) (if empty? 0 n) 8 1e-5 stream))))
+
+  ;; ---- Context-parallel transfers ----
+
+  ;; Transfer op with n tensors, and for some also with a stale handle, a wrong type and a tensor that is too long.
+  (def- transfer ((x Sweep) (op i64) (a0 i64) (a1 i64) (n i64)) -> any !ffi
+    (let ((st (sweep-st x)) (c (sweep-chan x)) (hs (sweep-hs x)) (f32 (c/const "DT_F32")))
+      (k/times (i 0 5) (ffi-write-u64 hs (fx* 8 i) (d/tensor! st (fx+ 10 i) f32 (fx+ 1000 (fx* 4 i)) 4 (fx+ 4398046511104 (fx* 1048576 i)))))
+      (request! x c-context op 0 a0 a1 0 0 n hs (sweep-verb x))
+      (d/note! (c/get c "RtDmaChan.cp_kv_gen[0]"))
+      (d/note! (c/get c "RtDmaChan.cp_kv_gen[1]"))
+      (d/note! (c/get c "RtDmaChan.cp_dkv_seq"))
+      (if (or (fx= n 3) (fx= n 4))
+        (k/times (kind 0 3)
+          (ffi-write-u64 hs 8 (case kind ((0) 3735928559) ((1) (d/tensor! st 11 (c/const "DT_BF16") 1000 2 5))
+                                    (else (d/tensor! st 11 f32 40000 4 5))))
+          (request! x c-context op 0 a0 a1 0 0 n hs (sweep-verb x)))
+        nil)))
+  ;; All transfers of a world of w after g earlier ones, with arguments from one below the range to one above.
+  (def- transfers ((x Sweep) (w i64) (g i64)) -> any !ffi
+    (c/put! (sweep-chan x) "RtDmaChan" "cp_kv_gen[0]" g "cp_kv_gen[1]" (if (fx= g 0) 0 (fx+ g 1)) "cp_dkv_seq" g "cp_dkv_job_gen" g)
+    (k/times (op 0 5) (k/times (a0 -1 (fx+ w 1)) (k/times (a1 -1 (fx+ w 1)) (k/times (n 0 6) (transfer x op a0 a1 n))))))
+
+  ;; ---- Worlds ----
+
+  ;; Makes the session rank r of a world of w ranks.
+  (def- join! ((x Sweep) (w i64) (r i64)) -> any !ffi
+    (let ((st (sweep-st x)) (map (sweep-map x)) (c (sweep-chan x)) (a (sweep-cap x)) (gen (ffi-read-u64 (c/global "prod_g_dist_close_gen") 0))
+          (ready (c/const "RT_DMA_READY")))
+      (c/put! (sweep-pg x) "RtDistGroup" "active" 1 "is_nccl" 1 "rank" r "world_size" w "owner" st "nccl_comm" (d/tagged 1) "send_fd" -1 "recv_fd" -1
+              "timeout_ms" (fx* 5000 (fxand r 1)))
+      (c/put! c "RtDmaChan" "state" ready "cp_state" ready "gen" gen "st" st "W" w "rank" r "dev" (d/tagged 481036337152) "map" map "cp_map" map
+              "s_ag_up" (d/tagged 1) "s_ag_dn" (d/tagged 2) "s_rs_up" (d/tagged 3) "s_rs_dn" (d/tagged 4) "s_cp_up" (d/tagged 5)
+              "s_cp_dn" (d/tagged 6)
+              "rsq.started" 1 "ag_gseq" (fx* 3 r) "rs_gseq" (fx* 5 r) "cp_kv_stride" 65536 "cp_dkv_stride" 131072)
+      (c/put! a "RtDmaCap" "state" ready "tried" 1 "gen" gen "dma_gen" 1 "st" st "W" w "rank" r "map" map "dev" (d/tagged 485331304448)
+              "dev_stage" (d/tagged 489626271744) "dev_seq" (d/tagged 493921239040) "s_up" (d/tagged 7) "s_dn" (d/tagged 8) "ev_fork" (d/tagged 1)
+              "ev_up" (d/tagged 2) "ev_dn" (d/tagged 3) "ev_done" (d/tagged 4) "ev_cap_order" (d/tagged 5) "has_ev_done" (fxand r 1)
+              "cfg_zc_ctas" (fx+ 1 (fx* 3 r)) "cfg_has_min_bytes" 1 "cfg_min_bytes" 0 "cfg_chunk_bytes" (fx* 65536 (fxmod r 3)))
+      (k/times (i 0 11) (ffi-write-u64 (c/item a "RtDmaCap.fn[0]" i) 0 (d/tagged (fx+ i 1))))))
+  ;; Every rank of the worlds of lo to hi ranks.
+  (def sweep-worlds ((x Sweep) (lo i64) (hi i64)) -> any !ffi
+    (k/times (w lo (fx+ hi 1))
+      (k/times (r 0 w)
+        (join! x w r)
+        (k/each (bytes (sizes)) (collectives x w r bytes nil) (collectives x w r bytes t))
+        (k/times (g 0 4) (transfers x w g))))))

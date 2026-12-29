@@ -1,0 +1,172 @@
+;;; The QUANT_MATMUL sections of the trace: launches with every failing driver call, eviction, capture, refused requests and the CPU
+;;; reference path.
+
+(module qmm_sections
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (import guarded :as g)
+  (import qmm_trace :as q)
+  (import qmm_driver :as driver)
+  (import qmm_session :as s)
+  (export trace-launches trace-evictions trace-capture trace-refusals trace-cpu)
+
+  (extern-c c-prepare-capture "prod_rt_quant_matmul_prepare_capture" ((st c-ptr)) -> void)
+  (extern-c c-to-f16 "cmn_as_f32_to_f16_bits" ((bits i64)) -> i64)
+  (extern-c c-to-bf16 "cmn_as_f32_to_bf16_bits" ((bits i64)) -> i64)
+
+  ;; (set-state! se "member" value ...) changes the session's state.
+  (defmacro set-state! (se &rest xs) `(c/put! (s/session-st ,se) "RtState" ,@xs))
+  ;; Whether v has the bit b.
+  (def- bit? ((v i64) (b i64)) -> bool (not (fx= (fxand v b) 0)))
+  (def- f32 () -> i64 (c/const "DT_F32"))
+
+  ;; ---- Launches ----
+
+  ;; M, N and K.
+  (def- launch-shapes () -> (list (list int))
+    '((1 1 1) (4 8 16) (15 8 16) (16 8 16) (16 6 16) (16 8 18) (33 260 64) (1048560 1048560 4) (600000 1048560 4)))
+
+  ;; What a case asks for: the mode, M, N and K, the data type of A, whether a_scale has one element, and whether there is a bias.
+  (struct Case (mode i64) (dims (list int)) (dtype i64) (one-scale? bool) (bias? bool))
+  ;; A new session on a CUDA device with the operands of a case.
+  (def- start! ((se s/Session) (x Case)) -> (list int) !ffi
+    (s/fresh! se t)
+    (s/operands se (case-mode x) (case-dims x) (case-dtype x) (case-one-scale? x) (case-bias? x)))
+  ;; One request with operands xs, in which driver call number fail fails.
+  (def- ask! ((se s/Session) (x Case) (xs (list int)) (fail i64) (out i64)) -> any !ffi
+    (q/cell! 'fail fail)
+    (s/quant-matmul! se (case-mode x) xs (case-dims x) out))
+
+  ;; Variant v of a shape has its own data types, a_scale and bias. Some variants use a mock driver, a misaligned W or the per-thread
+  ;; stream. The first six run again with each driver call failing, in a first and in a second request.
+  (def- trace-variant ((se s/Session) (mode i64) (dims (list int)) (v i64)) -> any !ffi
+    (let* ((x (make-case mode dims (nth (fxmod v 3) (s/dtypes)) (bit? v 1) (bit? v 2))) (out (nth (fxmod (fx/ v 3) 4) (s/dtypes)))
+           (xs (start! se x)) (w (nth 1 xs)))
+      (set-state! se "cu.is_mock" (q/yes (fx= (fxmod v 5) 4)))
+      (if (fx= (fxmod v 7) 6) (c/put! w "RtSlot" "dev_ptr" (+ (c/get w "RtSlot.dev_ptr") 4)) nil)
+      (if (fx= (fxmod v 11) 10) (set-state! se "cu.stream" (driver/per-thread-stream)) nil)
+      (ask! se x xs 0 out)
+      (ask! se x xs 0 out)
+      (if (fx>= v 6) nil
+        (progn
+          (k/times (fail 1 34)
+            (let ((xs (start! se x))) (ask! se x xs fail (if (fx= out (c/const "DT_U8")) (f32) out)) (ask! se x xs 0 (f32))))
+          (k/times (fail 1 24)
+            (let ((xs (start! se x))) (ask! se x xs 0 (f32)) (ask! se x xs fail (f32))))))))
+  (def trace-launches ((se s/Session)) -> any (!io !ffi)
+    (k/times (mode 0 3) (k/each (dims (launch-shapes)) (k/times (v 0 24) (trace-variant se mode dims v))))
+    (q/report-digest! "cuda"))
+
+  ;; Requests on random streams, whose records and descriptors go in the order of their last use.
+  (def trace-evictions ((se s/Session)) -> any (!io !ffi)
+    (s/fresh! se t)
+    (k/times (i 0 60)
+      (let* ((mode (fx+ 1 (q/random 2))) (m (fx+ 16 (q/random 20))) (dims (list m (fx* 4 (fx+ 1 (q/random 5))) 32)) (bf16 (c/const "DT_BF16")))
+        (set-state! se "cu.stream" (q/tagged (fx+ 256 (fx* 16 (q/random 20)))))
+        (s/quant-matmul! se mode (s/operands se mode dims bf16 (bit? i 1) (bit? i 2)) dims bf16)))
+    (s/fresh! se t)
+    (q/report-digest! "lru"))
+
+  (def- capture-case ((mode i64)) -> Case (make-case mode '(16 8 16) (f32) nil t))
+  ;; A request during a capture that the caller (1) or the runtime (2) started, that is stuck (3), or on a stream with a fault (-1). Then one
+  ;; after it.
+  (def- trace-captured ((se s/Session) (mode i64) (kind i64) (warm? bool)) -> any !ffi
+    (let* ((x (capture-case mode)) (xs (start! se x)))
+      (if warm? (ask! se x xs 0 (f32)) nil)
+      (q/cell! 'capture (cond ((fx= kind -1) 2) ((fx= kind 1) 1) (t 0)))
+      (set-state! se "cu.is_capturing" (q/yes (fx> kind 1)) "cu.capture_stuck" (q/yes (fx= kind 3)))
+      (ask! se x xs 0 (f32))
+      (set-state! se "cu.is_capturing" 0)
+      (q/cell! 'capture 0)
+      (ask! se x xs 0 (f32))))
+  ;; Then a module loaded ahead of capture, and sessions that lack a driver function, the cuBLASLt state or one of its functions.
+  (def trace-capture ((se s/Session)) -> any (!io !ffi)
+    (k/times (mode 0 3) (k/times (kind -1 4) (trace-captured se mode kind nil) (trace-captured se mode kind t)))
+    (let ((xs (start! se (capture-case 0))))
+      (c-prepare-capture (s/session-st se))
+      (ask! se (capture-case 0) xs 0 (f32)))
+    (k/times (lack 0 3)
+      (let ((xs (start! se (capture-case 1))) (st (s/session-st se)))
+        (case lack
+          ((0) (set-state! se "cu.cuLaunchKernel" 0))
+          ((1) (set-state! se "cublaslt" 0))
+          (else (c/put! (c/get st "RtState.cublaslt") "RtCublasLt" "heuristic" 0)))
+        (ask! se (capture-case 1) xs 0 (f32))))
+    (q/report-digest! "capture"))
+
+  ;; ---- Refused requests ----
+
+  (def- hostile-dims () -> (list int) (list 0 -1 (k/imin) (k/imax) 1048561 1048577 131072 4294967296))
+  ;; xs with x at place i.
+  (def- replace ((xs (list int)) (i i64) (x int)) -> (list int) (if (fx= i 0) (cons x (cdr xs)) (cons (car xs) (replace (cdr xs) (fx- i 1) x))))
+  ;; Mode, dimensions and operands of a request, and the same after n random changes.
+  (struct Request (mode i64) (dims (list int)) (xs (list int)))
+  (def- spoil ((r Request) (cuda? bool) (n i64)) -> Request !ffi
+    (if (fx= n 0) r
+      (let ((x (nth (q/random 5) (request-xs r))) (kind (q/random 9)) (mode (request-mode r)) (dims (request-dims r)) (xs (request-xs r)))
+        (spoil
+          (case kind
+            ((0) (make-request (fx+ 3 (q/random 9)) dims xs))
+            ((1) (let ((i (q/random 3))) (make-request mode (replace dims i (nth (q/random 8) (hostile-dims))) xs)))
+            ((2) (make-request mode dims (replace xs (q/random 5) 0)))
+            (else (if (= x 0) nil (spoil-tensor! x kind cuda?)) r))
+          cuda? (fx- n 1)))))
+  (def- spoil-tensor! ((x int) (kind i64) (cuda? bool)) -> any !ffi
+    (case kind
+      ((3) (c/put! x "RtSlot" "is_mmap" 1))
+      ((4) (c/put! x "RtSlot" "is_kv_pool" 1))
+      ((5) (c/put! x "RtSlot" "is_metal" 1))
+      ((6) (c/put! x "RtSlot" "is_cuda" (q/yes (not cuda?))))
+      ((7) (c/put! x "RtSlot" "numel" (+ (c/get x "RtSlot.numel") (if (fx= (q/random 2) 1) 1 -1))))
+      (else (c/put! x "RtSlot" "dtype" (nth (q/random 4) (s/dtypes))))))
+
+  ;; A small request with one or two changes. Some are still valid.
+  (def- trace-spoiled ((se s/Session) (i i64) (host int)) -> any !ffi
+    (let ((cuda? (bit? i 1)))
+      (s/fresh! se cuda?)
+      (let* ((mode (q/random 3)) (d0 (fx+ 1 (q/random 4))) (d1 (fx+ 1 (q/random 4))) (d2 (fx+ 1 (q/random 4))) (dims (list d0 d1 d2))
+             (dtype (nth (q/random 3) (s/dtypes))) (out (nth (q/random 4) (s/dtypes)))
+             (xs (s/operands se mode dims dtype (bit? i 2) (bit? i 4))))
+        (k/each (x xs) (if (= x 0) nil (c/put! x "RtSlot" "is_cuda" (q/yes cuda?) "host_ptr" host)))
+        (let ((r (spoil (make-request mode dims xs) cuda? (fx+ 1 (q/random 2)))))
+          (s/quant-matmul! se (request-mode r) (request-xs r) (request-dims r) out)))))
+  ;; A request without operands. st, the session, and h, the place for the result, may be null.
+  (def- ask-nothing ((st int) (h int)) -> str !ffi
+    (str (nth 1 (s/with-messages 64 "" (lambda ((code int) (msg int)) -> any
+                  (s/call-quant-matmul st 0 '(0 0 0 0 0) '(1 1 1) (f32) h code msg 64))))))
+  (def trace-refusals ((se s/Session)) -> any (!io !ffi)
+    (k/scope
+      (let ((host (k/zbuf 256)) (h (k/i64s '(7))))
+        (k/times (i 0 4000) (trace-spoiled se i host))
+        (q/note! (cat (ask-nothing 0 h) " " (str (ffi-read-u64 h 0))))
+        (q/note! (ask-nothing (s/session-st se) 0))))
+    (q/report-digest! "reject"))
+
+  ;; ---- The CPU reference path ----
+
+  (def- cpu-shapes () -> (list (list int)) '((1 1 1) (1 3 7) (2 2 33) (5 4 16) (3 9 40) (8 8 65)))
+  ;; Bits of a random float. One in 40 is special: an infinity, a NaN, a subnormal, a zero, the largest one or a half.
+  (def- float-bits () -> i64 !ffi
+    (if (fx= (q/random 40) 0)
+      (nth (q/random 10) '(2139095040 4286578688 2143289344 1 2147483649 8388607 2139095039 0 2147483648 1056964608))
+      (f64->f32-bits (f64/ (f64 (fx- (q/random 1048576) 524288)) 65536.0))))
+  ;; Fills tensor x with random values in host memory that ends at an unreadable page.
+  (def- fill-tensor! ((x int)) -> any !ffi
+    (let* ((bytes (k/low32 (c/get x "RtSlot.nbytes"))) (p (g/guarded bytes)) (dtype (c/get-int x "RtSlot.dtype")))
+      (c/put! x "RtSlot" "is_cuda" 0 "host_ptr" p)
+      (k/times (i 0 (k/low32 (c/get x "RtSlot.numel")))
+        (cond
+          ((fx= dtype (c/const "DT_U8")) (ffi-write-u8 p i (q/random 256)))
+          ((fx= dtype (f32)) (k/w32! p i (float-bits)))
+          ((fx= dtype (c/const "DT_F16")) (ffi-write-u16 p (fx* 2 i) (c-to-f16 (float-bits))))
+          (t (ffi-write-u16 p (fx* 2 i) (c-to-bf16 (float-bits))))))))
+  (def trace-cpu ((se s/Session)) -> any (!io !ffi)
+    (s/fresh! se nil)
+    (k/times (mode 0 3)
+      (k/each (dims (cpu-shapes))
+        (k/times (v 0 24)
+          (let ((xs (s/operands se mode dims (nth (fxmod v 3) (s/dtypes)) (bit? v 1) (bit? v 2))))
+            (k/each (x xs) (if (= x 0) nil (fill-tensor! x)))
+            (s/quant-matmul! se mode xs dims (nth (fxmod (fx/ v 3) 4) (s/dtypes)))
+            (k/each (x xs) (if (= x 0) nil (g/unguard! (c/get x "RtSlot.host_ptr") (k/low32 (c/get x "RtSlot.nbytes")))))))))
+    (q/report-digest! "cpu")))

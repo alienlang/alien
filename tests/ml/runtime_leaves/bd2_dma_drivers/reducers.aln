@@ -1,0 +1,134 @@
+;;; The RS / AR and dKV worker threads of every rank over one shared mapping, and what they do about bad jobs and silent peers.
+
+(module reducers
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (import dma_state :as d)
+  (export run-workers check-worker-faults)
+
+  (extern-c c-fill "dma_fill" ((p c-ptr) (n i64) (seed i64)) -> i64)
+  (extern-c c-soften "dma_soften" ((p c-ptr) (from i64) (n i64)) -> i64)
+  (extern-c c-note-words "dma_note_words" ((p c-ptr) (n i64)) -> i64)
+  (extern-c c-acquire "dma_acquire" ((p c-ptr)) -> u64)
+  (extern-c c-offset "dma_as_offset" ((kind i64) (w i64) (a i64) (b i64) (x i64)) -> i64)
+  (extern-c c-start-rs "prod_rt_dma_ensure_rs_thread" ((chan c-ptr)) -> bool)
+  (extern-c c-start-cp "prod_rt_dma_ensure_cp_thread" ((chan c-ptr)) -> bool)
+  (extern-c c-enqueue "prod_rt_dma_rs_enqueue"
+    ((pg c-ptr) (chan c-ptr) (chunks u64) (bytes u64) (chunk u64) (mode i32) (bf16 bool) (timeout i64) (verb c-ptr) (first c-ptr) (code c-ptr)
+     (msg c-ptr) (room u64)) -> bool)
+  (extern-c c-wait-slot "prod_rt_dma_q_wait_slot"
+    ((queue c-ptr) (fault c-ptr) (jobs u32) (pg c-ptr) (verb c-ptr) (code c-ptr) (msg c-ptr) (room u64)) -> bool)
+  (extern-c c-commit "prod_rt_dma_q_commit" ((queue c-ptr)) -> void)
+  (extern-c c-drain "prod_rt_dma_q_drain" ((queue c-ptr)) -> void)
+  (extern-c c-stop "prod_rt_dma_q_stop" ((queue c-ptr)) -> void)
+
+  ;; The ranks of a world: the RS and AR mapping with its size, the context-parallel mapping, a channel for each rank, a group and a verb
+  ;; for messages, and buffers for errors.
+  (struct Team (map int) (bytes i64) (cp-map int) (chans int) (group int) (verb int) (errors d/Errors))
+  ;; Bytes of the context-parallel mapping, where each rank has two KV areas and three gradient areas.
+  (def- cp-bytes ((w i64) (kv i64) (dkv i64)) -> i64 (fx* w (fx+ (fx* 2 kv) (fx* 3 dkv))))
+  (def- chan ((x Team) (q i64)) -> int !ffi (+ (team-chans x) (fx* q (c/size-of "RtDmaChan"))))
+  (def- rsq ((c int)) -> int !ffi (c/item c "RtDmaChan.rsq"))
+  (def- cpq ((c int)) -> int !ffi (c/item c "RtDmaChan.cpq"))
+  ;; Channels of ranks 0 to n - 1 of a world of w over zeroed mappings.
+  (def- team! ((w i64) (n i64) (kv i64) (dkv i64)) -> Team !ffi
+    (let* ((bytes (c-offset 5 w 0 0 0)) (chans (k/zbuf (fx* n (c/size-of "RtDmaChan")))) (group (k/zbuf (c/size-of "RtDistGroup")))
+           (x (make-team (k/zbuf bytes) bytes (k/zbuf (cp-bytes w kv dkv)) chans group (k/cstr "x") (d/errors))))
+      (k/times (q 0 n)
+        (let ((c (c/put! (chan x q) "RtDmaChan" "W" w "rank" q "node" -1 "map" (team-map x) "cp_map" (team-cp-map x) "cp_kv_stride" kv
+                         "cp_dkv_stride" dkv)))
+          (k/times (j 0 8) (ffi-write-u64 (c/item c "RtDmaChan.rs_slot_last[0]" j) 0 (k/u64max)))))
+      x))
+  (def- start! ((x Team) (n i64)) -> any !ffi
+    (k/times (q 0 n) (k/chk! "worker threads" (and (c-start-rs (chan x q)) (c-start-cp (chan x q))))))
+  ;; The slot that the next job of a queue goes to, once there is one.
+  (def- free-slot ((x Team) (queue int) (fault int) (jobs i64)) -> i64 !ffi
+    (k/chk! "room in the queue" (c-wait-slot queue fault jobs (team-group x) (team-verb x) (d/errors-code (team-errors x))
+                                             (d/errors-msg (team-errors x)) 256))
+    (fxmod (k/low32 (c/get queue "RtDmaQueue.tail")) jobs))
+  (def- run-job! ((queue int)) -> any !ffi (c-commit queue) (c-drain queue))
+  ;; Jobs that a queue has room for.
+  (def- rs-jobs () -> i64 (fx/ (c/width-of "RtDmaChan.rs_q") (c/size-of "RtDmaRsJob")))
+  (def- cp-jobs () -> i64 (fx/ (c/width-of "RtDmaChan.cp_q") (c/size-of "RtDmaCpJob")))
+  (def- cp-job! ((x Team) (c int) (gen i64) (steps i64) (unit i64) (base i64) (timeout i64)) -> any !ffi
+    (let ((i (free-slot x (cpq c) (c/item c "RtDmaChan.cp_fault") (cp-jobs))))
+      (c/put! (c/item c "RtDmaChan.cp_q[0]" i) "RtDmaCpJob" "gen" gen "n_steps" steps "unit_elems" unit "base_step_seq" base "timeout_ms" timeout)
+      (run-job! (cpq c))))
+
+  ;; Marks a counter as already far ahead.
+  (def- ahead! ((counter int)) -> any !ffi (ffi-write-u64 counter 0 1099511627776))
+  (def- workers-done! ((x Team) (q i64)) -> any !ffi
+    (let ((c (chan x q)))
+      (k/chk! "no worker fault" (and (= (c/get c "RtDmaChan.rs_fault") 0) (= (c/get c "RtDmaChan.cp_fault") 0)))
+      (c-stop (rsq c))
+      (c-stop (cpq c))
+      (k/times (j 0 8)
+        (d/note! (ffi-read-u64 (c/item c "RtDmaChan.rs_slot_last[0]" j) 0))
+        (d/note! (ffi-read-u8 (c/item c "RtDmaChan.rs_slot_ar[0]" j) 0)))))
+
+  ;; Runs jobs of every mode, type and size on all ranks of a world of w, and hashes every byte of the shared memory afterwards.
+  (def run-workers ((w i64)) -> any !ffi
+    (k/scope
+      (let* ((kv 8192) (dkv 1048576) (x (team! w w kv dkv)) (map (team-map x)) (bytes (team-bytes x)) (e (team-errors x)) (first (k/buf 8)))
+        (c-fill (+ map 8192) (fx/ (fx- bytes 8192) 4) (fx+ 99 w))
+        (c-soften map 4096 (fx/ bytes 2))
+        (c-fill (+ (team-cp-map x) (fx* 2 (fx* w kv))) (fx/ (fx* 2 (fx* w dkv)) 4) (fx* 7 w))
+        (k/times (q 0 w)
+          (ahead! (c/item map "RtDmaCtl.rs_up[0]" q))
+          (ahead! (c/item map "RtDmaCtl.rs_dn[0]" q))
+          (ahead! (c/item map "RtDmaCtl.cp_dkv_up[0][0]" q))
+          (ahead! (c/item map "RtDmaCtl.cp_dkv_up[1][0]" q))
+          (ahead! (c/item map "RtDmaCtl.cp_dkv_get_dn[0]" q)))
+        (start! x w)
+        (k/times (mode 0 3)
+          (k/each (bf16? '(nil t))
+            (k/each (size '(16 4144 1048576 1179712))
+              (k/times (q 0 w)
+                (let ((chunk (if (fx= mode 0) 1048576 131072)))
+                  (k/chk! "enqueued job"
+                    (c-enqueue (team-group x) (chan x q) (fx/ (fx- (fx+ size chunk) 1) chunk) size chunk mode bf16? 20000 (team-verb x) first
+                               (d/errors-code e) (d/errors-msg e) 256))
+                  (d/note! (ffi-read-u64 first 0)))))))
+        (k/times (i 0 6)
+          (k/times (q 0 w) (cp-job! x (chan x q) (fx+ i 1) (fx+ 1 (fxmod i (fx- w 1))) (fx+ 1000 (fx* 7000 i)) (fx* 5 i) 20000)))
+        (k/times (q 0 w) (c-drain (rsq (chan x q))))
+        (k/times (q 0 w) (workers-done! x q))
+        (c-note-words map (fx/ bytes 8))
+        (c-note-words (team-cp-map x) (fx/ (cp-bytes w kv dkv) 8)))))
+
+  ;; ---- Faults ----
+
+  ;; A failed job must set the fault flag and move the counters that the GPU waits for beyond every generation.
+  (def- released? ((fault int) (counters (list int))) -> bool !ffi
+    (and (= fault 1) (all-far? counters)))
+  (def- all-far? ((counters (list int))) -> bool !ffi
+    (or (null counters) (and (= (c-acquire (car counters)) 9223372036854775807) (all-far? (cdr counters)))))
+
+  ;; Job and timeout in milliseconds. The first job of each queue has generation 0, which is invalid, and the second waits in vain.
+  (def- rs-fails! ((x Team) (gen i64) (timeout i64)) -> any !ffi
+    (let* ((c (chan x 0)) (i (free-slot x (rsq c) (c/item c "RtDmaChan.rs_fault") (rs-jobs))))
+      (c/put! (c/item c "RtDmaChan.rs_q[0]" i) "RtDmaRsJob" "g0" gen "n_chunks" 1 "sh_bytes" 64 "chunk_bytes" 1048576 "ar_mode" 0
+              "bf16" 0 "timeout_ms" timeout)
+      (run-job! (rsq c))
+      (k/chk! (cat "RS job of generation " (str gen) " releases the GPU")
+              (released? (c/get c "RtDmaChan.rs_fault") (list (c/item (team-map x) "RtDmaCtl.rs_go_up[0]")
+                                                              (c/item (team-map x) "RtDmaCtl.rs_go_dn[0]"))))))
+  (def- cp-fails! ((x Team) (gen i64) (timeout i64)) -> any !ffi
+    (let ((c (chan x 0)))
+      (cp-job! x c gen 1 16 0 timeout)
+      (k/chk! (cat "dKV job of generation " (str gen) " releases the GPU")
+              (released? (c/get c "RtDmaChan.cp_fault") (list (c/item (team-map x) "RtDmaCtl.cp_dkv_rdy[0]"))))))
+  (def check-worker-faults () -> any !ffi
+    (k/scope
+      (let* ((x (team! 2 1 4096 4096)) (c (chan x 0)) (ctl (team-map x)))
+        (start! x 1)
+        (rs-fails! x 0 50)
+        (c/put! c "RtDmaChan" "rs_fault" 0)
+        (c/put! ctl "RtDmaCtl" "rs_go_up[0]" 0 "rs_go_dn[0]" 0)
+        (rs-fails! x 1 5)
+        (cp-fails! x 0 50)
+        (c/put! c "RtDmaChan" "cp_fault" 0)
+        (c/put! ctl "RtDmaCtl" "cp_dkv_rdy[0]" 0)
+        (cp-fails! x 1 5)
+        (c-stop (rsq c))
+        (c-stop (cpq c))))))

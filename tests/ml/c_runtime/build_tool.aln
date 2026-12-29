@@ -1,0 +1,158 @@
+;;; tests/ml/c_runtime/build_tool.aln
+;;; Builds Alien programs that call private functions of the C runtime ext/ml/alien_ml_rt.c. A program is a directory with a main.aln,
+;;; its modules and Typed Alien-S files. No C text and no list describes the runtime: this tool finds the C names in the
+;;; string literals of the program and takes their meaning from the debug information of the compiled runtime.
+;;;   build_tool.aln runtime <object> <program> <cc> <argument>...
+;;;     compiles the runtime with the given command and gives each function or variable that the program calls prod_NAME
+;;;     that name in the object, where the program can link to it
+;;;   build_tool.aln program <dir> <program> <cc> <runtime object> <link input>...
+;;;     writes <dir>/c_facts.aln (see c_access.aln), compiles the program into dir and prints its link inputs
+;;; Run it with --lib-dir lib --lib-dir tests/ml/w31_pure_drivers.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+(import dwarf_reader :as d)
+
+;; Runs argv and returns its output. Any status but 0 is an error.
+(def- must-run! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (str (at r 1)) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; The compiler's name for this host. A host without one is refused.
+(def- target () -> str !exec
+  (let ((host (s/trim (must-run! "uname" (list "uname" "-sm")))))
+    (if (null (member host '("Linux x86_64" "Linux aarch64" "Darwin arm64"))) (error (cat "no Alien object target for " host))
+      (ch/host-target))))
+;; Whether this host is a Mac.
+(def- darwin? () -> bool !exec (s/ends-with (target) "-darwin"))
+
+;; A tool from build/ or PATH.
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (cat "build/" name))) (if (sh/exec-p local) local (or (sh/which name) (error (cat "no " name))))))
+
+;; ---- Names in the program ----
+
+;; Files of the program that end with ext, in order.
+(def- files ((dir str) (ext str)) -> (list str) !exec
+  (keep-ending ext (s/split-lines (s/trim (must-run! "ls" (list "sh" "-c" "ls -d \"$1\"/*" "sh" dir))))))
+;; Those of xs that end with ext.
+(def- keep-ending ((ext str) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((s/ends-with (car xs) ext) (cons (car xs) (keep-ending ext (cdr xs)))) (t (keep-ending ext (cdr xs)))))
+
+;; End of the string literal that starts before byte i of t.
+(def- literal-end ((t str) (i i64)) -> i64
+  (case (byte t i) ((34) i) ((92) (literal-end t (fx+ i 2))) (else (literal-end t (fx+ i 1)))))
+;; Adds the string literals of t from byte i on to acc, last first.
+(def- literals ((t str) (i i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i (len t)) acc)
+    ((fx= (byte t i) 59) (let ((e (string-find t "\n" i))) (literals t (if (fx< e 0) (len t) e) acc)))
+    ((fx= (byte t i) 34) (let ((e (literal-end t (fx+ i 1)))) (literals t (fx+ e 1) (cons (sub t (fx+ i 1) e) acc))))
+    (t (literals t (fx+ i 1) acc))))
+;; Those of all fs, in order of appearance.
+(def- words ((fs (list str))) -> (list str) !fs-ro
+  (if (null fs) nil (append (reverse (literals (read-file (car fs)) 0 nil)) (words (cdr fs)))))
+
+;; The names behind the prefix prod_ among ws, each once.
+(def- imports ((ws (list str)) (seen (map str bool))) -> (list str)
+  (if (null ws) (map-keys seen)
+    (imports (cdr ws) (if (s/starts-with (car ws) "prod_") (put seen (sub (car ws) 5 (len (car ws))) t) seen))))
+
+;; ---- The runtime ----
+
+;; Compiles the runtime with argv. Then one objcopy renames the symbols and another makes them global, because the GNU tool and
+;; LLVM's disagree on which name counts when both happen at once.
+(def- build-runtime! ((obj str) (program str) (argv (list str))) -> bool (!fs-ro !exec)
+  (let ((objcopy (str (or (sh/which "objcopy") (sh/which "llvm-objcopy") (error "no objcopy"))))
+        (ns (imports (words (append (files program ".aln") (files program ".als"))) (map))) (us (if (darwin?) "_" "")))
+    (must-run! "compile the C runtime" (append argv (list "-o" obj)))
+    (must-run! "rename" (cons objcopy (append (options "--redefine-sym=" us ns t) (list obj))))
+    (must-run! "export" (cons objcopy (append (options "--globalize-symbol=" us ns nil) (list obj))))
+    t))
+;; An objcopy option for each name: old=new, or only new.
+(def- options ((flag str) (us str) (ns (list str)) (both bool)) -> (list str)
+  (if (null ns) nil
+    (cons (cat flag (if both (cat us (car ns) "=") "") us "prod_" (car ns)) (options flag us (cdr ns) both))))
+
+;; ---- Facts about C types ----
+
+;; Whether w can be a C name, or a path of members when dots is true.
+(def- c-name? ((w str) (i i64) (dots bool)) -> bool
+  (if (fx>= i (len w)) (fx> i 0)
+    (let ((c (byte w i)))
+      (and (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (and (fx> i 0) (fx>= c 48) (fx<= c 57))
+               (and dots (or (fx= c 46) (fx= c 91) (fx= c 93))))
+           (c-name? w (fx+ i 1) dots)))))
+;; Size of type nm, and offset and size of the member path in it, where a type may be a struct tag. A path that is none in this type, such
+;; as an index into a number, has no fact, and then a program that asks for it does not compile.
+(def- size-in ((x d/Dwarf) (nm str)) -> (? i64) (or (d/size-of x nm) (d/size-of x (cat "struct " nm))))
+(def- field-in ((x d/Dwarf) (nm str) (path str)) -> (? (pair i64 i64)) !try
+  (let ((r (xa-try (lambda () -> any (or (d/field-of x nm path) (d/field-of x (cat "struct " nm) path)))))) (if (eq (at r 0) 'ok) (at r 1) nil)))
+;; Adds the sizes and values of the words of ws that name a type or an enumerator to acc.
+(def- plain-facts ((x d/Dwarf) (ws (list str)) (acc (map str str))) -> (map str str)
+  (if (null ws) acc
+    (let* ((w (car ws)) (v (if (c-name? w 0 nil) (or (size-in x w) (d/const-of x w)) nil)))
+      (plain-facts x (cdr ws) (if (null v) acc (put acc w (str v)))))))
+;; Adds the offsets and sizes of the members in ws to acc. A word is a path in one of types, or starts with a type.
+(def- member-facts ((x d/Dwarf) (ws (list str)) (types (list str)) (acc (map str str))) -> (map str str) !try
+  (if (null ws) acc
+    (let* ((w (car ws)) (dot (string-find w "." 0)) (path? (c-name? w 0 t))
+           (whole (if (and path? (fx> dot 0)) (field-in x (sub w 0 dot) (sub w (fx+ dot 1) (len w))) nil)))
+      (member-facts x (cdr ws) types
+        (cond (whole (put acc w (cat (str (car whole)) " " (str (cdr whole))))) (path? (put-members x w types acc)) (t acc))))))
+(def- put-members ((x d/Dwarf) (path str) (types (list str)) (acc (map str str))) -> (map str str) !try
+  (if (null types) acc
+    (let ((f (field-in x (car types) path)))
+      (put-members x path (cdr types)
+        (if (null f) acc (put acc (cat (car types) "." path) (cat (str (car f)) " " (str (cdr f)))))))))
+;; The facts as rows of an Alien list. HOST_AARCH64 is 1 or 0, as arm says, for functions with structs by value.
+(def- rows ((ks (list str)) (m (map str str))) -> (list str)
+  (if (null ks) nil (cons (cat "(\"" (car ks) "\" " (get m (car ks)) ")") (rows (cdr ks) m))))
+(def- facts ((x d/Dwarf) (ws (list str)) (arm str)) -> (list str) !try
+  (let* ((plain (plain-facts x ws (map "HOST_AARCH64" arm))) (m (member-facts x ws (map-keys plain) plain))) (rows (map-keys m) m)))
+
+;; The image with the debug information of runtime object obj. ELF needs a link first; Darwin keeps it in the object.
+(def- image! ((dir str) (cc str) (obj str) (link (list str))) -> str !exec
+  (if (darwin?) obj
+    (let ((exe (sh/path-join dir "runtime.image")))
+      (must-run! "link the C runtime"
+        (append (cons cc (cons obj link)) (list "-Wl,--defsym=main=0" "-o" exe "-pthread" "-ldl" "-lm")))
+      exe)))
+
+;; ---- The program ----
+
+;; The words after key on the line of text t that starts with it, or nil.
+(def- header ((t str) (key str)) -> (list str)
+  (let ((i (string-find t key 0)))
+    (if (fx< i 0) nil (s/split-ws (sub t (fx+ i (len key)) (string-find t "\n" i))))))
+;; Compiles the Typed Alien-S files fs with their machine code verified. A file may say ";; Target: x86-64" and is then left out on
+;; other hosts.
+(def- leaves! ((dir str) (fs (list str))) -> (list str) (!fs-ro !exec)
+  (if (null fs) nil
+    (let* ((obj (sh/path-join dir (cat (sh/basename (car fs)) ".o"))) (only (header (read-file (car fs)) ";; Target: ")))
+      (if (and only (not (s/starts-with (target) (car only)))) (leaves! dir (cdr fs))
+        (progn
+          (must-run! (cat "compile " (car fs))
+            (list (tool "alien") "--target" (target) "-O2" "--verify-ir" "--allow-static-mut" "--allow-fp-simd" "--file" (car fs) "--out-obj" obj))
+          (cons obj (leaves! dir (cdr fs))))))))
+
+;; Writes the facts, compiles the program and prints what to link.
+(def- build-program! ((dir str) (program str) (cc str) (obj str) (link (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((x (d/dwarf-new (d/load-image (image! dir cc obj link)))) (main (sh/path-join dir "main.o"))
+         (facts (facts x (words (files program ".aln")) (if (s/starts-with (target) "aarch64") "1" "0"))))
+    (write-file (sh/path-join dir "c_facts.aln")
+      (cat "(module c_facts\n  (export c-facts)\n  (def c-facts () -> (list any)\n    '(" (string-join facts "\n      ") ")))\n"))
+    (must-run! (cat "compile " program)
+      (list (tool "alien") "--target" (target) "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml" "--lib-dir" "tests/ml/runtime_leaves"
+            "--lib-dir" dir "--lib-dir" program "--file" (sh/path-join program "main.aln") "--out-obj" main))
+    (print (string-join (cons main (leaves! dir (cons "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" (files program ".als")))) "\n"))
+    (print (if (darwin?) "-Wl,-export_dynamic" "-Wl,--export-dynamic"))
+    t))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv))) (what (if (fx< (len av) 5) "" (car av))))
+    (cond
+      ((equal what "runtime") (build-runtime! (nth 1 av) (nth 2 av) (cdr (cdr (cdr av)))) 0)
+      ((equal what "program") (build-program! (nth 1 av) (nth 2 av) (nth 3 av) (nth 4 av) (cdr (cdr (cdr (cdr (cdr av)))))) 0)
+      (t (print-err "usage: see the head of this file") 2))))
