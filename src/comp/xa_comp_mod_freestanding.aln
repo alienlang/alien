@@ -2511,11 +2511,17 @@
 ;; `-Os` also stamps `opt-size` on module and function attrs so size-expanding passes and loop pads stay off). Loop versioning
 ;; runs last and cleans up after itself: `xa-air-opt-l-mod` must not see its slow loops again. The result has no `vzeroupper` yet.
 (def- xa-fs-opt-lmod-raw (m00 o2-p opt-size is-x64 is-wasm)
-  (let* ((m0 (if is-x64 (xa-s3-v256-pre-mod m00) m00)) (ma0 (xa-air-mod-attrs m0))
+  (let* ((m0 (if is-x64 (xa-s3-v256-pre-mod m00) m00))
+         (ma0 (xa-air-mod-attrs m0))
          (ma1 (if (and opt-size (not (xa-air-v-has-attr-p ma0 "opt-size"))) (cons "opt-size" ma0) ma0))
          (m1 (if o2-p (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-fs-tag-o2-fns (xa-air-mod-funcs m0) opt-size nil) ma1) m0))
          (opt (xa-air-opt-l-mod m1))
-         (lmod0 (if (xa-air-err-p opt) (error (cat "freestanding AIR-L opt failed: " (str (cdr opt)))) (cdr opt)))
+         (lmod0
+           (cond
+             ((xa-air-err-p opt)
+              (error (cat "freestanding AIR-L opt failed: " (str (cdr opt)))))
+             (o2-p (xa-fs-s3-wasm-hoist-mod (cdr opt) is-wasm opt-size))
+             (t (cdr opt))))
          (lmod1 (if (and o2-p (not opt-size)) (xa-fs-s3-loop-mod lmod0 (not (or is-x64 is-wasm)) is-wasm) lmod0)))
     (if (and o2-p (not is-wasm))
       (xa-air-mk-mod (xa-air-mod-name lmod1) (xa-air-mod-data lmod1) (xa-fs-hoist-imm64-fns (xa-air-mod-funcs lmod1) is-x64 nil) (xa-air-mod-attrs lmod1))
@@ -2574,7 +2580,7 @@
          (m0 (xa-fs-s3-mark-fpu-xfer-mod (xa-air-rt-lower-mod "freestanding" routines (if is-wasm td isa))))
          (_brv (if allow-br (xa-fs-p3-verify-airl-scc-depth m0 cg-info) t))
          (inl0 (if (and o2-p (not opt-size)) (xa-fs-p3-inline-o2 m0 leaves (xa-fs-p3-collect-leaf-addrs forms) (cond (is-wasm 'wasm) (is-x64 'x64) (t 'a64)) ext-leaves) (cons m0 leaves)))
-         (leaves (cdr inl0)) (lmodr (xa-fs-opt-lmod-raw (car inl0) o2-p opt-size is-x64 is-wasm)) (lmod0 (xa-s3-v256-post-if is-x64 lmodr))
+         (leaves (cdr inl0)) (lmodr (xa-fs-opt-lmod-raw (car inl0) o2-p opt-size is-x64 (xa-fs-s3-wasm-cfg is-wasm leaves cfg))) (lmod0 (xa-s3-v256-post-if is-x64 lmodr))
          (vr (xa-air-verify-mod-driver-opts lmod0 t nil (cdr hw)))
          (_vchk (if (car vr) t (error (cat "freestanding AIR verify failed: " (xa-air-drv-join-errs (nth 1 vr) "")))))
          (priv-m (xa-fs-audit-lmod lmod0 isa (xa-fs-tsan-seed-set (xa-fs-add-ext-leaf-set ext-leaves (xa-air-sroa-defs-dsts leaves (map))) (vec-ref cfg 42)) (nth 3 ro-pack)

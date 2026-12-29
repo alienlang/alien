@@ -952,6 +952,7 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build
 		120s tests/multi_target/wasm32/wasm32_leaf_size_test.aln \
 		120s tests/multi_target/wasm32/wasm32_wave4uc_opt_test.aln \
 		120s tests/multi_target/wasm32/wasm32_leaf_body_test.aln \
+		120s tests/multi_target/wasm32/wasm32_simd_loop_speed_test.aln \
 		120s tests/multi_target/wasm32/wasm32_wave4ub_opt_test.aln \
 		120s tests/multi_target/wasm32/wasm_embedded_example_test.aln \
 		120s tests/multi_target/wasm32/wasm32_unwind_protect_mv_gc_test.aln \
@@ -1134,6 +1135,7 @@ test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-r
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_wave4ub_opt_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_wave4uc_opt_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_leaf_body_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_simd_loop_speed_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/wasm32/wasm_embedded_example_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_strip_embedded_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/wasm32/embedded_maturity_security_test.aln

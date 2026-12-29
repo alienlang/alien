@@ -33,6 +33,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added [checked XML 1.0 validation](../lib/checked_mods/xml_checked.aln): well-formedness with depth, attribute, node and
   name limits, fail-closed DOCTYPE and ENTITY rejection, and a canonical escaping encoder, all allocation-free with a reused
   work vector. Tests check parity with `data.xml`. It has no Lean proofs yet.
+- **Wasm32 SIMD loops in Typed Alien-S run about 1.75 times as fast:** at `-O2` and `-Os` a counted loop that only reads memory
+  now checks its pointers and its last address once, before it starts, instead of in every iteration. An `f32` dot product
+  over 4,096 values takes about 11.4 ms instead of 20 ms for 20,000 calls in Node 22. That is within 3% of Clang's C at `-O2`
+  and at least 5% less at `-Os`. The pass that shortens `-Os` bodies now also handles SIMD and runs at `-O2`, so the function
+  shrinks by 21% at both levels. The repository's 94 leaf modules that build for `wasm32-none` shrink by 7.7% at `-O2` and 1.6%
+  at `-Os`, and none grows. A bad pointer still traps, but it may trap before the loop, with the message `unreachable`.
 - `alien-ir-verify` rejects oversized ELF function extents and tests longest-alias, nested-function and bounded Mach-O entry checks.
 
 - **AArch64 `--lib-shared-rt` survives a C++ exception followed by a collection:** an exception thrown from a C callback

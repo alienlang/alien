@@ -323,19 +323,21 @@
 
 ;; Verify `body` contains the exact `xa-fs-wasm-emit-addrx` lowering for `-O2` `l.loadx`/`l.storex` on f32/f64
 ;; with scale shift `sh` (2=f32, 3=f64), disp 16, u32 anti-wraparound upper bound `max-lo` (252=2^32-4, 248=2^32-8),
-;; `br_if 1` from the loop to the shared SP-restoring trap, and `f32|f64.load|store 0 0`.
+;; `br_if 1` from the loop to the shared SP-restoring trap, and `f32|f64.load|store 0 0`. A load feeds the sum directly, so
+;; the accumulator is pushed between the check and the address.
 (def- body-has-fp-addrx-p ((body str) (sh i64) (max-lo i64) (is-st bool) (memop i64)) -> bool
   (let* ((pfx (bytes-concat (list (bytes-byte 66) (bytes-byte sh) (bytes-byte 134) (bytes-byte 124)
                                   (bytes-byte 66) (bytes-byte 16) (bytes-byte 124) (bytes-byte 34))))
          (i (find-bytes body pfx 0)))
-    (if (or (fx< i 0) (fx> (fx+ i 26) (len body)))
+    (if (or (fx< i 0) (fx> (fx+ i 28) (len body)))
       nil
       (let* ((ta (byte body (fx+ i 8)))
              (chk (bytes-concat (list (bytes-byte 66) (bytes-byte max-lo) (bytes-byte 255) (bytes-byte 255)
                                       (bytes-byte 255) (bytes-byte 15) (bytes-byte 86) (bytes-byte 13) (bytes-byte 1))))
-             (p-post (fx+ i 18)))
+             (p-post (fx+ i (if is-st 18 20))))
         (and (body-shares-sp-trap-p body)
-             (equal (sub body (fx+ i 9) p-post) chk)
+             (equal (sub body (fx+ i 9) (fx+ i 18)) chk)
+             (or is-st (fx= (byte body (fx+ i 18)) 32))
              (fx= (byte body p-post) 32)
              (fx= (byte body (fx+ p-post 1)) ta)
              (fx= (byte body (fx+ p-post 2)) 167)
