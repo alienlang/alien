@@ -1,0 +1,88 @@
+;;; Independent coverage contract for the packed-layout records replayed by every supported tier.
+(module kernels_bitexact.coverage
+  (export check)
+  (import str :as s)
+
+  ;; These requirements must not come from the vector generator or its reported total record count.
+  (def- tags () -> (list str) (list "DL18" "DL14" "DL28" "DL24"))
+
+  ;; Collect only packed-layout records, retaining their order within each family in one pass.
+  (def- collect ((lines (list str)) (groups (map str (list str)))) -> (map str (list str))
+    (if (null lines) groups
+      (let* ((ln (car lines)) (tag (if (fx>= (len ln) 5) (sub ln 0 4) "")))
+        (collect (cdr lines)
+          (if (and (member tag (tags)) (equal (sub ln 4 5) " "))
+            (put groups tag (cons ln (get-or groups tag nil))) groups)))))
+
+  ;; Every byte and binary32 word is written as canonical lowercase hex, without accepting a short payload.
+  (def- hex-p ((x str) (n i64) (i i64)) -> bool
+    (and (fx= (len x) n)
+      (or (fx>= i n)
+        (let ((b (byte x i)))
+          (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+               (hex-p x n (fx+ i 1)))))))
+
+  ;; Check the activation buffers followed by every expected result, including all rows of a token tail.
+  (def- payload-p ((fs (list str)) (m i64) (nb i64) (outputs i64) (cancel bool)) -> bool
+    (cond
+      ((fx> m 0) (and (pairp fs) (hex-p (car fs) (fx* nb 72) 0)
+                     (payload-p (cdr fs) (fx- m 1) nb outputs cancel)))
+      ((fx> outputs 0) (and (pairp fs) (hex-p (car fs) 8 0) (or (not cancel) (equal (car fs) "40000000"))
+                           (payload-p (cdr fs) 0 nb (fx- outputs 1) cancel)))
+      (t (null fs))))
+
+  ;; Fixed dimensions cover odd/even block counts, complete tiles and 1..9 token tails, then cancellation.
+  (def- dimensions ((l2 bool)) -> (list (pair i64 i64))
+    (if l2
+      (list (cons 1 2) (cons 2 3) (cons 3 4) (cons 4 1) (cons 5 2) (cons 6 3)
+            (cons 7 4) (cons 8 1) (cons 9 2) (cons 5 4))
+      (list (cons 1 1) (cons 1 2) (cons 1 3) (cons 1 4) (cons 1 5) (cons 1 4))))
+
+  ;; Drop the bounded header fields before checking activation and output words.
+  (def- drop-fields ((n i64) (fs (list str))) -> (list str)
+    (if (or (fx<= n 0) (null fs)) fs (drop-fields (fx- n 1) (cdr fs))))
+
+  ;; Validate the wire shape independently of kernels_pack, including packed weight/scale byte lengths.
+  (def- record-p ((ln str) (tag str) (dim (pair i64 i64)) (cancel bool)) -> bool
+    (let* ((l2 (s/starts-with tag "DL2")) (q4 (s/ends-with tag "4")) (fs (s/split-ws ln))
+           (m (car dim)) (nb (cdr dim)) (head (if l2 3 2)) (rows (if l2 8 4))
+           (outs (fx* rows m)))
+      (and (fx= (len fs) (fx+ head (fx+ 2 (fx+ m outs)))) (equal (car fs) tag)
+           (equal (nth 1 fs) (str (if l2 m nb))) (or (not l2) (equal (nth 2 fs) (str nb)))
+           (hex-p (nth head fs) (fx* 2 (fx* rows (fx* nb (if q4 16 32)))) 0)
+           (hex-p (nth (fx+ head 1) fs) (fx* 4 (fx* rows nb)) 0)
+           (payload-p (drop-fields (fx+ head 2) fs) m nb outs cancel))))
+
+  ;; A missing, reordered, duplicated, malformed or non-cancelling record yields its family's named error.
+  (def- family-error ((lines (list str)) (tag str) (dims (list (pair i64 i64))) (i i64)) -> str
+    (cond
+      ((not (fx= (len lines) (len dims))) (cat "expected " (str (len dims)) " records, got " (str (len lines))))
+      ((null dims) "")
+      ((not (record-p (car lines) tag (car dims) (null (cdr dims))))
+       (cat "record " (str (fx+ i 1)) " has wrong dimensions, hex payload or cancellation bits"))
+      (t (family-error (cdr lines) tag (cdr dims) (fx+ i 1)))))
+
+  ;; Test the coverage validator itself with each real family's deletion, truncation, duplication and bad result.
+  (def- controls-p ((lines (list str)) (tag str) (dims (list (pair i64 i64)))) -> bool
+    (and (equal (family-error lines tag dims 0) "")
+         (not (equal (family-error nil tag dims 0) ""))
+         (not (equal (family-error (cdr lines) tag dims 0) ""))
+         (not (equal (family-error (cons (car lines) lines) tag dims 0) ""))
+         (let* ((last (car (reverse lines))) (bad (cat (sub last 0 (fx- (len last) 8)) "3f800000")))
+           (not (equal (family-error (append (reverse (cdr (reverse lines))) (list bad)) tag dims 0) "")))))
+
+  ;; Report each family independently so a dropped group cannot hide behind an updated global record count.
+  (def- check-families ((ts (list str)) (groups (map str (list str)))) -> i64 !io
+    (if (null ts) 0
+      (let* ((tag (car ts)) (ls (reverse (get-or groups tag nil)))
+             (dims (dimensions (s/starts-with tag "DL2"))) (e (family-error ls tag dims 0))
+             (controls (and (equal e "") (controls-p ls tag dims))))
+        (cond
+          ((not (equal e "")) (print-err (cat "[FAIL] kernel record coverage " tag ": " e)))
+          ((not controls) (print-err (cat "[FAIL] kernel record coverage " tag ": negative controls survived")))
+          (t (print (cat "[PASS] kernel record coverage " tag ": " (str (len dims))
+                         " shaped records, independent 2.0 cancellation and four negative controls"))))
+        (fx+ (if controls 0 1) (check-families (cdr ts) groups)))))
+
+  ;; This is an input-coverage check, not a claim that an unavailable AArch64 runtime executed the records.
+  (def check ((lines (list str))) -> i64 !io (check-families (tags) (collect lines (map)))))

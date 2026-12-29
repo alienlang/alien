@@ -140,7 +140,12 @@
       (cond
         ((equal kind "layouts") (layouts dir))
         ((equal kind "reference")
-         (append (passes (reference-checks)) (list (pass "ref_numerics & ref_layout hostile guards: ") (pass "kernels_pack self-test: "))))
+         (append (passes (reference-checks))
+                 (list (pass "kernel record coverage DL18: 6 shaped records, independent 2.0 cancellation and four negative controls")
+                       (pass "kernel record coverage DL14: 6 shaped records, independent 2.0 cancellation and four negative controls")
+                       (pass "kernel record coverage DL28: 10 shaped records, independent 2.0 cancellation and four negative controls")
+                       (pass "kernel record coverage DL24: 10 shaped records, independent 2.0 cancellation and four negative controls")
+                       (pass "ref_numerics & ref_layout hostile guards: ") (pass "kernels_pack self-test: "))))
         ((equal kind "archive")
          (or-skip "bit-exact kernels through libampk.a" (if skipped (kh/archive-skip) "") (runs n "through libampk.a" tiers nil (arm-p tiers))))
         ((equal kind "native") (native x n (cadr check) (nth 2 check) skipped))

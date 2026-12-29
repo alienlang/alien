@@ -1,7 +1,7 @@
 ;; Decode compiler assembly for the mobile kernel instruction audits.
 (module test_kernel_asm
   (export a64-banned count-insns count-raw-in-text count-x64-fma has-prefix-in has-word split-asm-semi starts-with-any
-      strip-arch strip-asm-comment count-asm-stack-bad stack-call-canary)
+      strip-arch strip-asm-comment count-asm-stack-bad stack-call-canary instruction-boundaries)
 
   (import str :as s)
 
@@ -440,6 +440,38 @@
   (def a64-banned () -> (list str)
     (list "fmadd" "fmsub" "fnmadd" "fnmsub" "fmla" "fmls" "fmlal" "fmlal2" "fmlsl" "fmlsl2" "bfmlalb" "bfmlalt"
           "frecpe" "frsqrte" "frecps" "frsqrts" "frecpx"))
+
+  ;; Keep this independent of a64-banned: deleting a prohibition must not delete its witness too.
+  (def- forbidden-witnesses () -> (list str)
+    (list "fmadd" "fmsub" "fnmadd" "fnmsub" "fmla" "fmls" "fmlal" "fmlal2" "fmlsl" "fmlsl2" "bfmlalb" "bfmlalt"
+          "frecpe" "frsqrte" "frecps" "frsqrts" "frecpx"))
+
+  ;; Each mnemonic must match alone, with Apple arrangement suffixes, labels and semicolon separators.
+  ;; Comments and longer unrelated words are negative controls, not additional instructions.
+  (def- instruction-boundary ((m str)) -> i64 !io
+    (let* ((bad (list (cat m " s0, s1, s2, s3")
+                      (cat "probe: " m " s0, s1, s2, s3 // ignored")
+                      (cat "nop; local: " m ".4s v0, v1, v2")
+                      (cat "nop // " m " s0, s1, s2, s3")
+                      (cat ".ascii \"" m "\"") (cat m "_not_an_instruction")))
+           (n (count-insns bad (a64-banned))))
+      (if (fx= n 3) 0
+        (progn (print-err (cat "[FAIL] NEON instruction boundary " m ": counted " (str n) ", want 3")) 1))))
+
+  ;; Report a named failure per missing prohibition, even without clang or an AArch64 disassembler.
+  (def- instruction-boundary-loop ((ms (list str))) -> i64 !io
+    (if (null ms) 0 (fx+ (instruction-boundary (car ms)) (instruction-boundary-loop (cdr ms)))))
+
+  ;; Baseline arithmetic and integer NEON must remain legal. These fast parser checks never claim object execution.
+  (def instruction-boundaries () -> i64 !io
+    (let* ((f (instruction-boundary-loop (forbidden-witnesses)))
+           (good (list "fmul s0, s1, s2" "fadd v0.4s, v1.4s, v2.4s" "smull v0.8h, v1.8b, v2.8b"
+                       "sadalp v0.4s, v1.8h" "fcvt h0, s1" "fcvtn v0.4h, v1.4s"))
+           (g (count-insns good (a64-banned))))
+      (cond
+        ((fx> g 0) (print-err "[FAIL] NEON instruction boundary: legal baseline arithmetic rejected") (fx+ f 1))
+        ((fx= f 0) (print "[PASS] NEON instruction boundaries: 17 independent prohibitions and legal baseline controls") 0)
+        (t f))))
 
   ;; True when any statement on an x86-64 assembly line is an FMA3 or FMA4 mnemonic.
   (def- x64-fma-p ((ln str)) -> bool
