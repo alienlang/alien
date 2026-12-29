@@ -1,0 +1,59 @@
+;;; tests/audio_rt/native_leaf_s_mods/disasm_audit.aln -- x86-64 and AArch64 disassembly audits.
+
+(module native_leaf_s_mods.disasm_audit
+  (export audit-disasm)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Return true iff `text` contains register name `reg` not preceded or followed by an identifier/hex char.
+  (def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
+    (let ((i (string-find text reg pos)))
+      (if (fx< i 0)
+        nil
+        (let* ((prev (if (fx> i 0) (byte text (fx- i 1)) 32))
+               (next-i (fx+ i (len reg)))
+               (nxt (if (fx< next-i (len text)) (byte text next-i) 32))
+               (is-alnum (lambda ((c i64)) -> bool
+                           (or (and (fx>= c 48) (fx<= c 57))
+                               (and (fx>= c 65) (fx<= c 90))
+                               (and (fx>= c 97) (fx<= c 122))
+                               (fx= c 95)))))
+          (if (and (not (is-alnum prev)) (not (is-alnum nxt)))
+            t
+            (has-reg-token-p text reg (fx+ i 1)))))))
+
+  ;; Probe an AArch64-capable disassembler (`llvm-objdump`, `aarch64-linux-gnu-objdump`, or AArch64-enabled `objdump`).
+  (def- find-a64-objdump () -> (? str) !exec
+    (if-some (lo (find-tool "llvm-objdump"))
+      lo
+      (if-some (ao (find-tool "aarch64-linux-gnu-objdump"))
+        ao
+        (if-some (od (find-tool "objdump"))
+          (let ((ir (sh/exec-cmd (list od "--info") "")))
+            (if (and (fx= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil))
+          nil))))
+
+  ;; Audit x86-64 and AArch64 disassembly for lock-free 64-bit atomics and 0 AArch64 x18/x28 touches; returns -1 or skips.
+  (def audit-disasm ((wd str)) -> i64 (!io !exec)
+    (let* ((x64-r (if-some (od (or (find-tool "objdump") (find-tool "llvm-objdump")))
+                    (let* ((rx (sh/exec-cmd (list od "-d" (sh/path-join wd "adsp_leaf_x86-64-linux.o")) ""))
+                           (ox (at rx 1)))
+                      (if (and (fx= (at rx 0) 0) (s/contains ox "lock xadd"))
+                        (progn (print "[OK] native_leaf_s_test (x86-64 disasm: lock xadd)") 0)
+                        (progn (print-err "[FAIL] native_leaf_s_test: x86-64 missing lock xadd") -1)))
+                    (progn (print "[SKIP] native_leaf_s_test (x86-64 disasm): objdump/llvm-objdump not found") 1)))
+           (a64-r (if (fx< x64-r 0)
+                    -1
+                    (if-some (aod (find-a64-objdump))
+                      (let* ((ra (sh/exec-cmd (list aod "-d" (sh/path-join wd "adsp_leaf_aarch64-linux.o")) ""))
+                             (oa (at ra 1))
+                             (ok (and (fx= (at ra 0) 0) (s/contains oa "ldaxr") (s/contains oa "stlxr")
+                                      (not (has-reg-token-p oa "x18" 0)) (not (has-reg-token-p oa "w18" 0))
+                                      (not (has-reg-token-p oa "x28" 0)) (not (has-reg-token-p oa "w28" 0)))))
+                        (if ok
+                          (progn (print "[OK] native_leaf_s_test (AArch64 disasm: ldaxr/stlxr, 0 x18/x28)") 0)
+                          (progn (print-err "[FAIL] native_leaf_s_test: AArch64 missing ldaxr/stlxr or touches x18/x28") -1)))
+                      (progn (print "[SKIP] native_leaf_s_test (AArch64 disasm): no AArch64-capable objdump found") 1)))))
+      (if (or (fx< x64-r 0) (fx< a64-r 0)) -1 (fx+ x64-r a64-r))))
+)

@@ -1,0 +1,88 @@
+;;; tests/audio_rt/native_leaf_s_mods/host_unit.aln -- driver objects and host-unit orchestration.
+
+(module native_leaf_s_mods.host_unit
+  (export run-host-unit)
+  (import audio_rt_host_helpers :only (find-tool compile-sanitizer-main))
+  (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
+  (import sh :as sh)
+  (import str :as s)
+  (import native_leaf_s_mods.header_abi :only (check-header-abi))
+  (import native_leaf_s_mods.win32_checks :only (run-win32-alias-smoke run-win32-fallback-check))
+  (import native_leaf_s_mods.cxx_coff :only (run-cxx-header-check run-coff-switch-check))
+  (import native_leaf_s_mods.leaf_units :only (build-unit-leaves run-linked-unit run-mobile-leaf-check))
+
+  ;; One pooled spec for the callback-context object build (exact serial argv), id is "ctx".
+  (def- ctx-spec ((root str) (target str) (obj str)) -> SubJob !exec
+    (vec "ctx"
+         (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-static-mut"
+               "-O2" "--verify-ir" "--target" target "--file"
+               (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln") "--out-obj" obj)
+         nil nil nil))
+
+  ;; One pooled spec for the pthread worker driver build (exact compile-driver-object argv), id is "worker".
+  (def- worker-spec ((root str) (target str) (obj str)) -> SubJob !exec
+    (vec "worker"
+         (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+               "--lib" "--lib-dir" (sh/path-join root "tests/audio_rt")
+               "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" target
+               "--file" (sh/path-join root "tests/audio_rt/native/native_leaf_thread_worker.aln")
+               "--out-obj" obj)
+         nil nil nil))
+
+  ;; One pooled spec for one Alien C-ABI driver build (exact compile-driver-object argv), id is `name`.
+  (def- unit-spec ((root str) (target str) (name str) (obj str)) -> SubJob !exec
+    (vec name
+         (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+               "--lib-dir" (sh/path-join root "tests/audio_rt") "--lib-dir" (sh/path-join root "tests/audio_rt/bridges")
+               "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" target
+               "--file" (sh/path-join root (cat "tests/audio_rt/native/native_leaf_" name "_driver.aln"))
+               "--out-obj" obj)
+         nil nil nil))
+
+  ;; Report one failed driver build like compile-driver-object did, returning its raise text.
+  (def- driver-fail ((obj str) (tail str) (r SubRes)) -> str !io
+    (progn (print-err (cat "[FAIL] compile " obj ":\n" (at r 2) (at r 3))) tail))
+
+  ;; Build the callback-context and both Alien C-ABI drivers in one pool, checking each in the serial order.
+  (def- build-driver-objs ((root str) (wd str) (target str)) -> (list str) (!io !exec !actors !try)
+    (let* ((ctx (cat wd "/callback-context.o")) (worker (cat wd "/thread-worker.o"))
+           (rdir (cat wd "/leaf_posix.o")) (rwin (cat wd "/leaf_win.o"))
+           (rs (pool-results (list (ctx-spec root target ctx) (worker-spec root target worker)
+                               (unit-spec root target "posix" rdir) (unit-spec root target "win" rwin)))))
+      (cond
+        ((null rs) (error "native_leaf_s_test: driver build pool failed"))
+        ((not (fx= (at (car rs) 1) 0)) (error (cat "callback context object:\n" (at (car rs) 2) (at (car rs) 3))))
+        ((not (fx= (at (nth 1 rs) 1) 0)) (error (driver-fail worker "compile native pthread worker" (nth 1 rs))))
+        ((not (fx= (at (nth 2 rs) 1) 0)) (error (driver-fail rdir "compile native posix driver" (nth 2 rs))))
+        ((not (fx= (at (nth 3 rs) 1) 0)) (error (driver-fail rwin "compile native win driver" (nth 3 rs))))
+        (t (list ctx worker rdir rwin)))))
+
+  ;; Build and exercise the native and Win32 inline variants, preserving every independent check.
+  (def run-host-unit ((root str) (wd str) (hdr str) (target str) (cc str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((inc (sh/path-join root "ext/audio_rt"))
+           (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) ""))
+           (_c (if (not (fx= (at c99 0) 0)) (error (cat "--emit-header C99:\n" (at c99 2)))))
+           (leaf-objs (build-unit-leaves root wd target
+                       (list (vec "adsp_native_core_leaf_s" "ext/audio_rt/native/adsp_native_core_leaf_s.als")
+                             (vec "adsp_plugin_leaf_s" "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
+                             (vec "adsp_clap_leaf_s" "ext/audio_rt/clap/adsp_clap_leaf_s.aln"))))
+           (drv (build-driver-objs root wd target))
+           (ctx (car drv)) (worker (nth 1 drv)) (native (nth 2 drv)) (win (nth 3 drv))
+           (probe (or (compile-sanitizer-main root target (cat wd "/san_probe_main.o")) (error "sanitizer probe main")))
+           (rc-abi (cond ((not (s/contains target "-linux")) (print "[SKIP] native_leaf_s_test (header ABI): non-ELF host") 1)
+                         ((null (find-tool "readelf")) (print "[SKIP] native_leaf_s_test (header ABI): readelf not found") 1)
+                         ((and (check-header-abi cc inc wd nil) (check-header-abi cc inc wd t))
+                          (print "[OK] native_leaf_s_test (native/Win32 DWARF signatures and layout)") 0)
+                         (t -1)))
+           (inputs (append (list native worker ctx (cat wd "/adsp_leaf_" target ".o")
+                                 (sh/path-join inc "native/adsp_fifo.c") (sh/path-join inc "native/adsp_gate.c")
+                                 (sh/path-join inc "native/adsp_swap_rack.c") (sh/path-join inc "clap/adsp_clap_adapter.c")) leaf-objs))
+           (rc-posix (run-linked-unit cc inc wd inputs probe))
+           (rc-win (run-win32-fallback-check cc inc wd win probe))
+           (rc-alias (run-win32-alias-smoke inc wd))
+           (rc-cxx (run-cxx-header-check inc)) (rc-mobile (run-mobile-leaf-check root cc wd target))
+           (rc-coff (run-coff-switch-check root cc inc wd)))
+      (if (or (fx< rc-abi 0) (fx< rc-posix 0) (fx< rc-win 0) (fx< rc-alias 0) (fx< rc-cxx 0)
+              (fx< rc-mobile 0) (fx< rc-coff 0)) -1
+        (+ rc-abi rc-posix rc-win rc-alias rc-cxx rc-mobile rc-coff))))
+)

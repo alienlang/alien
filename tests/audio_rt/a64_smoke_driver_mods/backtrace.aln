@@ -1,0 +1,164 @@
+;;; tests/audio_rt/a64_smoke_driver_mods/backtrace.aln -- backtrace sampler reference checks.
+
+(module a64_smoke_driver_mods.backtrace
+  (export check-backtrace)
+  (import a64_smoke_driver_mods.common :only (each each-word with-buf chk put-words rnd))
+  (import a64_smoke_driver_mods.leaf_calls :only (bt-arm bt-sample bt-more bt-ok))
+  (import a64_smoke_driver_mods.verdict_args :only (bump))
+
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+
+  ;; Word `i` of a backtrace state: kernel start and end, caller, hits, good chains, bad chains.
+  (def- bt ((r int) (i i64)) -> int !ffi (ffi-read-u64 r (fx* i 8)))
+
+  ;; Whether the original handler counted a sample at `pc`, with exact body margins.
+  (def- in-body ((r int) (pc int)) -> bool !ffi (and (>= pc (+ (bt r 0) 80)) (< (+ pc 80) (bt r 1))))
+
+  ;; Whether it went on to read the frame record at `fp`.
+  (def- readable ((r int) (pc int) (fp int)) -> bool !ffi
+    (let ((caller (bt r 2)))
+      (and (in-body r pc) (> caller 65536) (>= fp (- caller 65536)) (< fp caller) (= (mod fp 16) 0))))
+
+  ;; The original signal handler on the reference state `r`, with the record passed as two words.
+  (def- ref-sample ((r int) (pc int) (fp int) (prev int) (lr int)) -> i64 !ffi
+    (if (not (in-body r pc)) 0
+      (let ((good (and (readable r pc fp) (= prev (bt r 2)) (not (= lr 0)))))
+        (bump r 3 1)
+        (bump r (if good 4 5) 1)
+        (if good 2 1))))
+
+  ;; Buffers of the backtrace checks: the leaf's state, the reference state, and one frame record. Both states have
+  ;; 16 guard bytes on each side.
+  (struct Bt (st int) (ref int) (rec int))
+
+  ;; Whether both states and their guard bytes match.
+  (def- same-state ((b Bt)) -> bool !ffi (= (c-memcmp (- (Bt-st b) 16) (- (Bt-ref b) 16) 80) 0))
+
+  ;; Give SIGSEGV (11) and this host's SIGBUS the handler `h`, or the default action when `h` is 0.
+  (def- on-faults ((c int) (h int)) -> i64 !ffi
+    (progn (c-signal 11 h) (c-signal (ffi-read-i64 c 32) h) 0))
+
+  ;; Sample with an unmapped frame record. Only this call may turn a fault into a failed check, because a crash
+  ;; anywhere else is not an early read of the record.
+  (def- sample-unmapped ((c int) (b Bt) (pc int) (fp int)) -> int !ffi
+    (on-faults c (ffi-read-ptr c 24))
+    (let ((got (bt-sample c (Bt-st b) 48 pc fp 16 16)))
+      (on-faults c 0)
+      got))
+
+  ;; Sample both sides; unless the original would read the record, the leaf gets an unmapped one.
+  (def- sample ((c int) (b Bt) (pc int) (fp int) (prev int) (lr int)) -> i64 (!ffi !io)
+    (put-words (Bt-rec b) 0 (list prev lr))
+    (let ((got (if (readable (Bt-ref b) pc fp) (bt-sample c (Bt-st b) 48 pc fp (Bt-rec b) 16)
+                 (sample-unmapped c b pc fp))))
+      (chk c (= got (ref-sample (Bt-ref b) pc fp prev lr)) "backtrace: sample")
+      (chk c (same-state b) "backtrace: state")))
+
+  ;; Arm both sides for the `size`-byte body at `lo`, with the caller's frame at `caller`.
+  (def- arm-both ((c int) (b Bt) (lo int) (size i64) (caller int)) -> i64 (!ffi !io)
+    (chk c (= (bt-arm c (Bt-st b) 48 lo size) 1) "backtrace: arm")
+    (put-words (Bt-st b) 16 (list caller))
+    (put-words (Bt-ref b) 0 (list lo (u64+ lo size) caller 0 0 0)))
+
+  ;; Which kernel sizes arm, and that arming clears every word.
+  (def- check-bt-arm ((c int) (b Bt)) -> i64 (!ffi !io)
+    (let ((st (Bt-st b)))
+      (each 0 600
+        (lambda ((size i64)) -> i64
+          (progn
+            (ffi-memset st 90 48)
+            (chk c (= (bt-arm c st 48 4096 size) (if (>= size 256) 1 0)) "backtrace: armed size")
+            (put-words (Bt-ref b) 0 (list 4096 (fx+ 4096 size) 0 0 0 0))
+            (chk c (same-state b) "backtrace: armed state"))))
+      (chk c (and (= (bt-arm c st 48 4096 4294967295) 1) (= (bt-arm c st 48 4096 -1) 0)) "backtrace: extreme size")
+      (chk c (= (bt-arm c st 47 0 256) -1) "backtrace: short state")))
+
+  ;; Random samples in and around random bodies, with a new body every 50 samples.
+  (def- check-bt-random ((c int) (b Bt)) -> i64 (!ffi !io)
+    (each 0 20000
+      (lambda ((trial i64)) -> i64
+        (progn
+          (if (= (mod trial 50) 0)
+            (let* ((lo (fx+ 4294967296 (fxand (rnd c) 16777200))) (size (fx+ 256 (mod (rnd c) 8192)))
+                   (word (rnd c)))
+              (arm-both c b lo size (if (= (mod trial 1000) 0) (mod word 140000) (fx+ 6157238272 (fxand word 16777200)))))
+            0)
+          (let* ((lo (bt (Bt-ref b) 0)) (caller (bt (Bt-ref b) 2))
+                 (r1 (rnd c)) (pc (if (= (mod trial 2) 0) (* r1 65536) (+ (- lo 200) (mod r1 9000))))
+                 (r2 (rnd c)) (near (u64+ (u64- caller 70000) (mod r2 140000)))
+                 (fp0 (if (= (mod trial 3) 0) (* r2 4096) near))
+                 (fp (if (= (mod trial 5) 0) fp0 (- fp0 (mod fp0 16))))
+                 (prev (if (= (mod trial 7) 0) (u64- (+ caller (mod (rnd c) 3)) 1) caller)))
+            (sample c b pc fp prev (if (= (mod trial 11) 0) 0 pc)))))))
+
+  ;; Program counters at each edge of the body [lo, hi) and at both ends of the address space.
+  (def- edge-pcs ((lo int) (hi int)) -> (list int)
+    (list lo (u64+ lo 79) (u64+ lo 80) (u64+ lo 81) (u64- hi 82) (u64- hi 81) (u64- hi 80) (u64- hi 79) (u64- hi 1) hi
+          0 79 (u64- 0 1) (u64- 0 2) (u64- 0 80) (u64- 0 81) (u64- 0 82)))
+
+  ;; Frame pointers at each edge of the stack window below `caller`, misaligned ones, and null.
+  (def- edge-fps ((caller int)) -> (list int)
+    (list (u64- caller 65552) (u64- caller 65536) (u64- caller 65535) (u64- caller 16) (u64- caller 8) (u64- caller 1)
+          caller (u64+ caller 16) 0 16))
+
+  ;; Each edge of the body, the stack window, the alignment, and the frame record, low and high half.
+  (def- check-bt-edges ((c int) (b Bt)) -> i64 (!ffi !io)
+    (each-word (list 4294967296 9223372036854775808 (u64- 0 4097) (u64- 0 4176) (u64- 0 4177))
+      (lambda ((lo int)) -> i64
+        (each-word (list 8589934592 9223372041149743104 65536)
+          (lambda ((caller int)) -> i64
+            (progn
+              (arm-both c b lo 4096 caller)
+              (each-word (edge-pcs lo (u64+ lo 4096))
+                (lambda ((pc int)) -> i64
+                  (each-word (edge-fps caller)
+                    (lambda ((fp int)) -> i64
+                      (each 0 6
+                        (lambda ((k i64)) -> i64
+                          (sample c b pc fp (- (+ caller (mod k 3)) 1) (if (< k 3) lo 0))))))))))))))
+
+  ;; Bodies that end at or past the top of memory: no sample below them, or wrapped to 0, may count.
+  (def- check-bt-wrap ((c int) (b Bt)) -> i64 (!ffi !io)
+    (each 1 4097
+      (lambda ((back i64)) -> i64
+        (let ((lo (u64- 0 back)) (caller 8589934592))
+          (arm-both c b lo 4096 caller)
+          (each-word (list 0 1 79 80 81 (- lo 1) lo (u64+ lo 79) (u64+ lo 80) (u64- 0 81) (u64- 0 80) (u64- 0 1))
+            (lambda ((pc int)) -> i64 (sample c b pc (- caller 16) caller 1)))
+          (chk c (= (bt (Bt-ref b) 3) 0) "backtrace: body at the top of memory")))))
+
+  ;; The loop condition and the pass condition over every small count, then short buffers.
+  (def- check-bt-counts ((c int) (b Bt)) -> i64 (!ffi !io)
+    (let ((st (Bt-st b)))
+      (chk c (and (= (bt-sample c st 47 0 0 st 16) -1) (= (bt-sample c st 48 0 0 st 15) -1)) "backtrace: short sample")
+      (chk c (same-state b) "backtrace: short sample state")
+      (each 0 16
+        (lambda ((hits i64)) -> i64
+          (progn
+            (put-words st 24 (list hits))
+            (each 0 210
+              (lambda ((tries i64)) -> i64
+                (chk c (= (bt-more c st 48 tries) (if (and (< tries 200) (< hits 10)) 1 0)) "backtrace: more")))
+            (each 0 64
+              (lambda ((i i64)) -> i64
+                (let ((good (fx/ i 4)) (bad (mod i 4)))
+                  (put-words st 32 (list good bad))
+                  (chk c (= (bt-ok c st 48) (if (and (>= hits 5) (= good hits) (= bad 0)) 1 0)) "backtrace: pass"))))
+            ;; The chain counts that the next round of `more` calls must ignore, as the C loops left them.
+            (put-words st 32 (list 16 4)))))
+      (put-words st 24 (list 5 5 0))
+      (chk c (and (= (bt-more c st 47 0) 0) (= (bt-ok c st 47) 0) (= (bt-ok c st 48) 1)) "backtrace: short counts")))
+
+  ;; The SIGPROF sampler and its loop and pass conditions.
+  (def check-backtrace ((c int)) -> i64 (!ffi !io)
+    (with-buf 176
+      (lambda ((p int)) -> i64
+        (let ((b (make-Bt (+ p 16) (+ p 96) (+ p 160))))
+          (ffi-memset p 165 160)
+          (check-bt-arm c b)
+          (check-bt-random c b)
+          (check-bt-edges c b)
+          (check-bt-wrap c b)
+          (check-bt-counts c b)))))
+)

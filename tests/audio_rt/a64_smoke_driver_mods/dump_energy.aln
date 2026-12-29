@@ -1,0 +1,115 @@
+;;; tests/audio_rt/a64_smoke_driver_mods/dump_energy.aln -- dump, energy and hostile checks.
+
+(module a64_smoke_driver_mods.dump_energy
+  (export check-dump check-energy check-hostile)
+  (import a64_smoke_driver_mods.common :only (each each-word with-buf chk put-u32 rnd))
+  (import a64_smoke_driver_mods.leaf_calls :only (dump energy1 energy2 hostile-fpcr hostile-fpsr))
+
+  ;; Single-precision sum: a binary64 sum of two binary32 values rounds to the same binary32 value.
+  (def- f32-add ((a f64) (b f64)) -> f64 (f32-bits->f64 (f64->f32-bits (f64+ a b))))
+
+  ;; Exact bits, except NaN payloads: they follow the add operand each compiler picks, and the harnesses
+  ;; only observe an ordered comparison and the printed energy, which treat every NaN the same.
+  (def- same-f32 ((x f64) (y f64)) -> bool
+    (or (= (f64->f32-bits x) (f64->f32-bits y)) (not (or (f64= x x) (f64= y y)))))
+
+  ;; Append the hexadecimal digits of `u` from bit `shift` down to a dump line, in lowercase.
+  (def- push-hex ((sb !strbuf) (u i64) (shift i64)) -> !strbuf
+    (if (fx< shift 0) sb
+      (push-hex (strbuf-push-byte! sb (byte "0123456789abcdef" (fxand (fxshr u shift) 15))) u (fx- shift 4))))
+
+  ;; `TAG_k` of dump slot `i`: stereo kernels alternate L and R, and mono W2 has one line per block.
+  (def- dump-tag ((i i64)) -> str
+    (let ((stereo (lambda ((w str) (n i64)) -> str (cat w (if (= (mod n 2) 0) "_L_" "_R_") (str (fx/ n 2))))))
+      (cond ((< i 8) (stereo "W1" i)) ((< i 12) (cat "W2_O_" (str (fx- i 8))))
+            ((< i 20) (stereo "W3" (fx- i 12))) (t (stereo "W6" (fx- i 20))))))
+
+  ;; Append the 128 words at `p` from word `i` on to a dump line, in linear time.
+  (def- dump-words ((p int) (i i64) (sb !strbuf)) -> str !ffi
+    (if (fx= i 128) (strbuf-to-str (strbuf-push-byte! sb 10))
+      (dump-words p (fx+ i 1) (push-hex (strbuf-push-byte! sb 32) (ffi-read-u32 p (fx* i 4)) 28))))
+
+  ;; Edge patterns at both ends of the dump area: zeros, all ones, NaN, infinity, and subnormals.
+  (def- edge-words () -> (list i64)
+    (list 0 2147483648 4294967295 2143289344 2139095040 1 8388607 3735928559))
+
+  ;; Store 32-bit words from byte `off` on.
+  (def- put-u32s ((p int) (off i64) (xs (list i64))) -> i64 !ffi
+    (if (null xs) 0 (progn (put-u32 p off (car xs)) (put-u32s p (fx+ off 4) (cdr xs)))))
+
+  ;; Every dump line byte for byte, then each rejected slot and length.
+  (def check-dump ((c int)) -> i64 (!ffi !io)
+    (with-buf 15496
+      (lambda ((dumps int)) -> i64
+        (let ((line (+ dumps 14336)))
+          (each 0 3584 (lambda ((i i64)) -> i64 (progn (put-u32 dumps (fx* i 4) (rnd c)) 0)))
+          (put-u32s dumps 0 (edge-words))
+          (put-u32s dumps 14304 (edge-words))
+          (each 0 28
+            (lambda ((i i64)) -> i64
+              (let* ((want (dump-words (+ dumps (fx* i 512)) 0 (strbuf-push-str! (strbuf-new 1160) (dump-tag i))))
+                     (n (dump c dumps 14336 i line 1160)))
+                (chk c (and (= n (len want)) (equal (ffi-read-str line (len want)) want)) "dump: line"))))
+          (chk c (= (dump c dumps 14336 -1 line 1160) -1) "dump: slot -1")
+          (chk c (= (dump c dumps 14336 28 line 1160) -1) "dump: slot 28")
+          (chk c (= (dump c dumps 14336 0 line 1158) -1) "dump: short line")
+          (chk c (= (dump c dumps 14335 0 line 1160) -1) "dump: short blocks")
+          (chk c (= (dump c dumps -1 0 line 1160) -1) "dump: negative length")))))
+
+  ;; Absolute value of binary32 sample `i`, with its sign bit cleared.
+  (def- magnitude ((p int) (i i64)) -> f64 !ffi (f32-bits->f64 (fxand (ffi-read-u32 p (fx* i 4)) 2147483647)))
+
+  ;; Reference energies in frame order. `b` is 0 for the one-channel sum.
+  (def- ref-energy ((a int) (b int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i n) acc
+      (let ((x (magnitude a i)))
+        (ref-energy a b (fx+ i 1) n (f32-add acc (if (= b 0) x (f32-add x (magnitude b i))))))))
+
+  ;; Keep the sign and fraction of `w` and draw a moderate exponent.
+  (def- rescale ((c int) (w i64)) -> i64 !ffi
+    (fx+ (fxand w 2155872255) (fxshl (fx+ 100 (mod (rnd c) 60)) 23)))
+
+  ;; Fill frame `i` of both channels for `trial`: raw bits, moderate exponents, NaN, infinity, or subnormals.
+  (def- energy-frame ((c int) (a int) (b int) (trial i64) (i i64)) -> i64 !ffi
+    (let* ((x (rnd c)) (y (rnd c)) (mild (= (mod trial 3) 0))
+           (x1 (if mild (rescale c x) x)) (y1 (if mild (rescale c y) y))
+           (x2 (if (and (= (mod trial 37) 0) (= i 3)) 2143289344 x1))
+           (y2 (if (and (= (mod trial 41) 0) (= i 5)) 2139095040 y1))
+           (tiny (and (= (mod trial 43) 0) (< i 8))))
+      (put-u32 a (fx* i 4) (if tiny i x2))
+      (put-u32 b (fx* i 4) (if tiny (fx+ 2147483648 i) y2))
+      0))
+
+  ;; Both energy sums over random blocks, then every length they must refuse. Each block has 16 bytes of 0xFF on both
+  ;; sides, so a sum that reads one byte past a block takes in a NaN or a huge value.
+  (def check-energy ((c int)) -> i64 (!ffi !io)
+    (with-buf 2096
+      (lambda ((buf int)) -> i64
+        (let* ((a (+ buf 16)) (b (+ buf 1056)) (_pad (ffi-memset buf 255 2096)) (counts (list -1 257 4611686018427387904 2305843009213693952)))
+          (each 0 400
+            (lambda ((trial i64)) -> i64
+              (let ((n (mod (rnd c) 257)))
+                (each 0 256 (lambda ((i i64)) -> i64 (energy-frame c a b trial i)))
+                (chk c (same-f32 (energy1 c a 1024 n) (ref-energy a 0 0 n 0.0)) "energy1: sum")
+                (chk c (same-f32 (energy2 c a 1024 b 1024 n) (ref-energy a b 0 n 0.0)) "energy2: sum"))))
+          (each-word counts
+            (lambda ((n int)) -> i64 (chk c (same-f32 (energy1 c a 1024 n) 0.0) "energy1: bad count")))
+          (chk c (and (same-f32 (energy1 c a -4 0) 0.0) (same-f32 (energy1 c a 1023 256) 0.0)) "energy1: negative or short length")
+          (each-word counts
+            (lambda ((n int)) -> i64 (chk c (same-f32 (energy2 c a 1024 b 1024 n) 0.0) "energy2: bad count")))
+          (chk c (and (same-f32 (energy2 c a -4 b 1024 0) 0.0) (same-f32 (energy2 c a 1023 b 1024 256) 0.0)
+                      (same-f32 (energy2 c a 1024 b 1023 256) 0.0))
+               "energy2: negative or short length")))))
+
+  ;; The hostile FPCR and FPSR words, for every single bit and then for random words.
+  (def check-hostile ((c int)) -> i64 (!ffi !io)
+    (each 0 1000
+      (lambda ((trial i64)) -> i64
+        (let* ((hi (rnd c)) (lo (rnd c))
+               (v (if (< trial 64) (u64-shl 1 trial) (+ (* hi 4294967296) lo)))
+               (rmode (u64-shl 3 22))
+               (fpcr (u64-or (u64-or (u64-and v (u64-xor rmode 18446744073709551615)) rmode)
+                             (u64-or (u64-shl 1 24) (u64-shl 1 25)))))
+          (chk c (= (hostile-fpcr c v) fpcr) "hostile FPCR")
+          (chk c (= (hostile-fpsr c v) (u64-or v 17)) "hostile FPSR")))))
+)

@@ -1,0 +1,105 @@
+;;; tests/audio_rt/native_leaf_s_mods/leaf_units.aln -- mobile leaf, unit leaf and linked-unit checks.
+
+(module native_leaf_s_mods.leaf_units
+  (export run-mobile-leaf-check build-unit-leaves run-linked-unit)
+  (import audio_rt_host_helpers :only (probe-sanitizer))
+  (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+
+  ;; One pooled spec for the mobile shim-leaf compile (exact serial argv), id is "leaf".
+  (def- mobile-leaf-spec ((alien str) (root str) (tgt str) (leaf str)) -> SubJob !exec
+    (vec "leaf" (list alien "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                      "--target" tgt "--file" (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
+                      "--out-obj" leaf) nil nil nil))
+
+  ;; One pooled spec for the mobile driver compile (exact serial argv), id is "driver".
+  (def- mobile-driver-spec ((alien str) (root str) (tgt str) (driver str)) -> SubJob !exec
+    (vec "driver" (list alien "--lib-dir" (sh/path-join root "lib") "-O2"
+                        "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" tgt
+                        "--file" (sh/path-join root "tests/audio_rt/bridges/native_mobile_leaf_driver.aln")
+                        "--out-obj" driver) nil nil nil))
+
+  ;; Run the mobile driver against the same compiled shim leaf object used by native builds.
+  (def run-mobile-leaf-check ((root str) (cc str) (wd str) (tgt str)) -> i64 (!io !exec !actors !try)
+    (let* ((alien (sh/path-join root "build/alien"))
+           (leaf (sh/path-join wd "adsp_shim_leaf_s.o"))
+           (driver (sh/path-join wd "mobile_leaf_driver.o"))
+           (bin (sh/path-join wd "mobile_leaf_unit"))
+           (rs (pool-results (list (mobile-leaf-spec alien root tgt leaf) (mobile-driver-spec alien root tgt driver))))
+           (result (cond
+                     ((null rs) (vec 1 "" "native_leaf_s_test: mobile build pool failed"))
+                     ((not (fx= (at (car rs) 1) 0)) (vec (at (car rs) 1) (at (car rs) 2) (at (car rs) 3)))
+                     ((not (fx= (at (nth 1 rs) 1) 0)) (vec (at (nth 1 rs) 1) (at (nth 1 rs) 2) (at (nth 1 rs) 3)))
+                     (t (let ((link (sh/exec-cmd (list cc driver leaf "-o" bin) "")))
+                          (if (fx= (at link 0) 0) (sh/exec-cmd (list bin) "") link))))))
+      (if (and (fx= (at result 0) 0) (equal (s/trim (at result 1)) "[OK] mobile shim leaf ABI and behavior"))
+        (progn (print (s/trim (at result 1))) 0)
+        (progn (print-err (cat "[FAIL] mobile shim leaf ABI:\n" (at result 1) (at result 2))) -1))))
+
+  ;; One pooled spec for one unit-leaf object (exact serial argv), headers distinct per leaf.
+  (def- leaf-spec ((root str) (wd str) (target str) (f (vec str))) -> SubJob !exec
+    (let* ((name (at f 0)) (obj (cat wd "/" name ".o")))
+      (vec name
+           (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd"
+                 "-O2" "--verify-ir" "--target" target "--file" (sh/path-join root (at f 1))
+                 "--out-obj" obj "--emit-header" (cat wd "/" name ".h"))
+           nil nil nil)))
+
+  ;; Pool specs for every leaf file, ids in order.
+  (def- leaf-specs ((root str) (wd str) (target str) (files (list (vec str)))) -> (list SubJob) !exec
+    (if (null files) nil
+      (cons (leaf-spec root wd target (car files)) (leaf-specs root wd target (cdr files)))))
+
+  ;; Object paths of every leaf file, in input order.
+  (def- leaf-objs ((wd str) (files (list (vec str)))) -> (list str)
+    (if (null files) nil (cons (cat wd "/" (at (car files) 0) ".o") (leaf-objs wd (cdr files)))))
+
+  ;; Report the first leaf build failure with the serial message, or "" when every build passed.
+  (def- leaf-build-error ((files (list (vec str))) (rs (list SubRes))) -> str
+    (cond ((null files) "")
+          ((fx= (at (car rs) 1) 0) (leaf-build-error (cdr files) (cdr rs)))
+          (t (cat "compile " (at (car files) 0) ":\n" (at (car rs) 2) (at (car rs) 3)))))
+
+  ;; Build the existing leaf objects and their C-facing headers in one pool, failing before attempting the link.
+  (def build-unit-leaves ((root str) (wd str) (target str) (files (list (vec str)))) -> (list str) (!io !exec !actors !try)
+    (let ((rs (pool-results (leaf-specs root wd target files))))
+      (if (and (null rs) (not (null files)))
+        (error "native_leaf_s_test: leaf build pool failed")
+        (let ((e (leaf-build-error files rs)))
+          (if (equal e "") (leaf-objs wd files) (error e))))))
+
+  ;; Build and execute the POSIX driver. Sanitizers instrument the real C translation units.
+  (def- run-posix-check ((cmd (list str)) (inputs (list str)) (flags (list str)) (bin str) (label str)) -> i64 (!io !exec)
+    (let* ((r (sh/exec-cmd (append cmd flags inputs (list "-pthread" "-lm" "-o" bin)) ""))
+           (env (list (cons "ADSP_NATIVE_LEAF_EXACT_FIXTURES" (if (null flags) "0" "1"))))
+           (e (if (fx= (at r 0) 0) (sh/exec-env env (list bin) "") r)))
+      (if (and (fx= (at e 0) 0) (equal (s/trim (at e 1)) "NATIVE_LEAF_OK"))
+        (progn (print (cat "[OK] native_leaf_s_test (" label ")")) 0)
+        (progn (print-err (cat "[FAIL] native_leaf_s_test " label " rc=" (str (at e 0)) ":\n" (at e 1) (at e 2))) -1))))
+
+  ;; Keep Memcheck local; it must report zero errors and no native fixture leaks.
+  (def- run-memcheck ((bin str) (wd str)) -> i64 (!io !fs-ro !exec)
+    (if-some (vg (sh/which "valgrind"))
+      (let ((r (sh/exec-env (list (cons "DEBUGINFOD_URLS" "") (cons "ADSP_NATIVE_LEAF_EXACT_FIXTURES" "1"))
+                            (vgs/valgrind-argv vg wd
+                              (list "--error-exitcode=42" "--track-origins=yes" "--leak-check=full"
+                                    "--errors-for-leak-kinds=definite,indirect,possible" bin)) "")))
+        (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "NATIVE_LEAF_OK"))
+          (progn (print "[OK] native_leaf_s_test (Valgrind 0 errors, 0 leaks)") 0)
+          (progn (print-err (cat "[FAIL] native_leaf_s_test Valgrind:\n" (at r 1) (at r 2))) -1)))
+      (progn (print "[SKIP] native_leaf_s_test (Valgrind): valgrind not found") 1)))
+
+  ;; Run the host C compiler's plain and sanitizer builds with the same Alien driver and wrappers.
+  (def run-linked-unit ((cc str) (inc str) (wd str) (inputs (list str)) (probe str)) -> i64 (!io !fs-ro !exec)
+    (let* ((bin (cat wd "/leaf_unit_o2"))
+           (opts (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" wd)))
+           (san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer")))
+      (if (fx< (run-posix-check opts inputs nil bin "unit, CLAP 23 leaves, M1/M2/M3, 128 MIDI notes, four-thread atomics") 0) -1
+        (let ((vg (run-memcheck bin wd))
+              (asan (if (probe-sanitizer cc wd "native_leaf" san probe)
+                      (run-posix-check opts inputs san (cat wd "/leaf_unit_asan") "ASan + UBSan")
+                      (progn (print "[SKIP] native_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1))))
+          (if (or (fx< vg 0) (fx< asan 0)) -1 (fx+ vg asan))))))
+)

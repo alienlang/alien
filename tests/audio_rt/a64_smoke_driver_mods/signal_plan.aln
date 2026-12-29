@@ -1,0 +1,56 @@
+;;; tests/audio_rt/a64_smoke_driver_mods/signal_plan.aln -- signal and plan reference checks.
+
+(module a64_smoke_driver_mods.signal_plan
+  (export check-signal check-plan)
+  (import a64_smoke_driver_mods.common :only (each with-buf chk put-words))
+  (import a64_smoke_driver_mods.leaf_calls :only (smoke-fill plan-fill))
+
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+  ;; Binary32 bits of input frame `i` for channel step `mul` and phase `add`.
+  (def- signal-bits ((i i64) (mul i64) (add i64)) -> i64
+    (f64->f32-bits (* (- (f64 (mod (fx+ (fx* i mul) add) 16)) 7.5) 0.1)))
+
+  ;; The deterministic input signal, and its short-buffer rejection.
+  (def check-signal ((c int)) -> i64 (!ffi !io)
+    (with-buf 1024
+      (lambda ((ins int)) -> i64
+        (progn
+          (chk c (= (smoke-fill c ins 1023) -1) "signal: short buffer")
+          (chk c (= (smoke-fill c ins 1024) 0) "signal: fill")
+          (each 0 128
+            (lambda ((i i64)) -> i64
+              (progn
+                (chk c (= (ffi-read-u32 ins (fx* i 4)) (signal-bits i 5 1)) "signal: channel 0")
+                (chk c (= (ffi-read-u32 ins (fx+ 512 (fx* i 4))) (signal-bits i 7 3)) "signal: channel 1"))))))))
+
+  ;; Kernels in plan order: input count, output count, and first dump slot.
+  (def- kernels () -> (vec (vec i64)) (vec (vec 2 2 0) (vec 1 1 8) (vec 0 2 12) (vec 2 2 20)))
+
+  ;; Plan rows of kernel `ki` from block `t` on: kind, kernel, argument, return code, message, dump slots, zero.
+  (def- block-rows ((ki i64) (t0 i64)) -> (list (list i64))
+    (if (fx= t0 4) nil
+      (let* ((k (at (kernels) ki)) (nd (fx+ (at k 2) (fx* t0 (at k 1)))))
+        (cons (list (if (fx> (at k 0) 0) 1 2) ki 128 0 2 nd (if (fx= (at k 1) 2) (fx+ nd 1) -1) 0)
+              (block-rows ki (fx+ t0 1))))))
+
+  ;; Every plan row from kernel `ki` on. The first kernel also gets the 999-frame error call.
+  (def- plan-rows ((ki i64)) -> (list (list i64))
+    (if (fx= ki 4) nil
+      (append (list (list 0 ki 48000 0 0 -1 -1 0))
+              (append (if (fx= ki 0) (list (list 3 0 999 -2 1 -1 -1 0)) nil)
+                      (append (block-rows ki 0) (plan-rows (fx+ ki 1)))))))
+
+  ;; Store 64-byte plan rows.
+  (def- put-rows ((p int) (off i64) (rows (list (list i64)))) -> i64 !ffi
+    (if (null rows) off (progn (put-words p off (car rows)) (put-rows p (fx+ off 64) (cdr rows)))))
+
+  ;; The 21-call plan, word for word.
+  (def check-plan ((c int)) -> i64 (!ffi !io)
+    (with-buf 2688
+      (lambda ((plan int)) -> i64
+        (let* ((want (+ plan 1344)) (end (put-rows want 0 (plan-rows 0))))
+          (chk c (= (plan-fill c plan 1343) -1) "plan: short buffer")
+          (chk c (and (= (plan-fill c plan 1344) 21) (= end 1344)) "plan: length")
+          (chk c (= (c-memcmp plan want 1344) 0) "plan: rows")))))
+)

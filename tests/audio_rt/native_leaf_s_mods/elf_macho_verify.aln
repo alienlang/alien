@@ -1,0 +1,105 @@
+;;; tests/audio_rt/native_leaf_s_mods/elf_macho_verify.aln -- ELF and Mach-O object verification helpers.
+
+(module native_leaf_s_mods.elf_macho_verify
+  (export verify-elf-obj verify-macho-obj)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
+  (def- rd-u16 ((bs str) (off i64)) -> i64
+    (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+  ;; Read little-endian unsigned 32-bit integer from byte string `bs` at offset `off`.
+  (def- rd-u32 ((bs str) (off i64)) -> i64
+    (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
+
+  ;; Return true iff every `adsp_s_` symbol in `readelf -sW` carries `HIDDEN` visibility with exact counts (39 total, 23 CLAP).
+  (def- elf-syms-hidden-p ((lines (list str)) (seen i64) (clap i64)) -> bool
+    (cond
+      ((null lines) (and (fx= seen 39) (fx= clap 23)))
+      ((s/contains (car lines) "adsp_s_")
+       (if (and (s/contains (car lines) "HIDDEN") (not (s/contains (car lines) "DEFAULT")))
+         (elf-syms-hidden-p (cdr lines) (fx+ seen 1)
+                            (if (s/contains (car lines) "adsp_s_clap_") (fx+ clap 1) clap))
+         nil))
+      (t (elf-syms-hidden-p (cdr lines) seen clap))))
+
+  ;; Verify ELF64 relocatable object magic, e_machine, STV_HIDDEN on exact 39/23 adsp_s_* symbols, and 0 UND via `nm -u`.
+  (def verify-elf-obj ((obj str) (want-mach i64) (nm (? str)) (re (? str))) -> i64 (!io !fs-ro !exec)
+    (let ((bs (read-file obj)))
+      (cond
+        ((fx< (len bs) 64) -1)
+        ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
+        ((not (and (fx= (byte bs 4) 2) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
+        (t
+         (let ((re-res (if (null re)
+                         1
+                         (let ((rs (sh/exec-cmd (list re "-sW" obj) "")))
+                           (if (and (fx= (at rs 0) 0) (elf-syms-hidden-p (s/split-lines (at rs 1)) 0 0)) 0 -1))))
+               (nm-res (if (null nm)
+                         1
+                         (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+                           (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))
+           (if (or (fx< re-res 0) (fx< nm-res 0)) -1 (fx+ re-res nm-res)))))))
+
+  ;; Return true iff `bs` starting at byte offset `off` begins with ASCII prefix `pat`.
+  (def- bytes-prefix-at-p ((bs str) (off i64) (pat str)) -> bool
+    (and (fx>= off 0) (fx<= (fx+ off (len pat)) (len bs)) (equal (sub bs off (fx+ off (len pat))) pat)))
+
+  ;; Check all `nlist_64` entries in Mach-O64 LC_SYMTAB: every defined external symbol (N_SECT|N_EXT) must set N_PEXT (0x10)
+  ;; with exact counts (39 total `_adsp_s_*`, 23 `_adsp_s_clap_*`).
+  (def- macho-nlist-pext-p ((bs str) (off i64) (left i64) (stroff i64) (seen i64) (clap i64)) -> bool
+    (cond
+      ((fx<= left 0) (and (fx= seen 39) (fx= clap 23)))
+      ((fx> (fx+ off 16) (len bs)) nil)
+      (t (let ((nt (byte bs (fx+ off 4)))
+               (soff (fx+ stroff (rd-u32 bs off))))
+           (cond
+             ;; A non-debug external N_UNDF or N_PBUD is an undefined symbol.
+             ((or (fx= (fxand nt 239) 1) (fx= (fxand nt 239) 13)) nil)
+             ((fx= (fxand nt 15) 15)
+              (and (fx= (fxand nt 16) 16)
+                   (macho-nlist-pext-p bs (fx+ off 16) (fx- left 1) stroff
+                     (if (bytes-prefix-at-p bs soff "_adsp_s_") (fx+ seen 1) seen)
+                     (if (bytes-prefix-at-p bs soff "_adsp_s_clap_") (fx+ clap 1) clap))))
+             (t (macho-nlist-pext-p bs (fx+ off 16) (fx- left 1) stroff seen clap)))))))
+
+  ;; Walk Mach-O64 load commands checking LC_SYMTAB `nlist_64` entries for N_PEXT (0x10) on exact 39/23 defined symbols.
+  (def- macho-symtab-pext-p ((bs str) (off i64) (left i64)) -> bool
+    (cond
+      ((or (fx<= left 0) (fx> (fx+ off 8) (len bs))) nil)
+      (t (let ((cmd (rd-u32 bs off))
+               (sz (rd-u32 bs (fx+ off 4))))
+           (cond
+             ((fx< sz 8) nil)
+             ((and (fx= cmd 2) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
+              (macho-nlist-pext-p bs (rd-u32 bs (fx+ off 8)) (rd-u32 bs (fx+ off 12)) (rd-u32 bs (fx+ off 16)) 0 0))
+             (t (macho-symtab-pext-p bs (fx+ off sz) (fx- left 1))))))))
+
+  ;; Walk Mach-O64 load commands checking LC_BUILD_VERSION platform and minos.
+  (def- find-build-ver ((bs str) (off i64) (left i64) (want-plat i64) (want-minos i64)) -> bool
+    (cond
+      ((or (fx<= left 0) (fx> (fx+ off 8) (len bs))) nil)
+      (t (let ((cmd (rd-u32 bs off))
+               (sz (rd-u32 bs (fx+ off 4))))
+           (cond
+             ((fx< sz 8) nil)
+             ((and (fx= cmd 50) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
+              (and (fx= (rd-u32 bs (fx+ off 8)) want-plat) (fx= (rd-u32 bs (fx+ off 12)) want-minos)))
+             (t (find-build-ver bs (fx+ off sz) (fx- left 1) want-plat want-minos)))))))
+
+  ;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, N_PEXT, and zero undefined symbols.
+  ;; Also cross-check the nlist scan with llvm-nm when installed.
+  (def verify-macho-obj ((obj str) (want-plat i64) (want-minos i64) (lnm (? str))) -> i64 (!fs-ro !exec)
+    (let ((bs (read-file obj)))
+      (cond
+        ((or (fx< (len bs) 32)
+             (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228)
+                       (fx= (rd-u32 bs 12) 1) (find-build-ver bs 32 (rd-u32 bs 16) want-plat want-minos)
+                       (macho-symtab-pext-p bs 32 (rd-u32 bs 16)))))
+         -1)
+        ((null lnm) 0)
+        (t
+         (let ((r (sh/exec-cmd (list lnm "-u" obj) "")))
+           (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
+)

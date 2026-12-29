@@ -1,0 +1,85 @@
+;;; tests/audio_rt/native_leaf_s_mods/win32_checks.aln -- Win32 inline fallback and strict-aliasing checks.
+
+(module native_leaf_s_mods.win32_checks
+  (export run-win32-alias-smoke run-win32-fallback-check)
+  (import audio_rt_host_helpers :only (find-tool probe-sanitizer expose-i64-inlines))
+  (import sh :as sh)
+  (import str :as s)
+  (import native_leaf_s_mods.header_abi :only (header-flags inline-names signature-pins))
+
+  ;; GCC must optimize the fallback with both C pointer types visible in the same translation unit.
+  (def- win32-alias-source () -> str
+    "#include \"native/adsp_swap_rack.h\"
+#include \"clap/adsp_clap_adapter.h\"
+
+/* Hide the alias from IPA so GCC has to honor the bytewise stores. */
+__attribute__((noipa))
+static int check(float **planes, uint64_t *words, float *samples)
+{
+  struct adsp_swap_rack rack = {0};
+  int64_t dims = 2 | (INT64_C(2) << 32);
+
+  planes[0] = NULL;
+  planes[1] = NULL;
+  if (adsp_s_swap_finish_init((uint8_t *)&rack, sizeof rack, words, dims,
+                              (intptr_t)samples, (intptr_t)planes) != 0 ||
+      planes[0] != samples || planes[1] != samples + 2)
+    return 1;
+
+  planes[0] = NULL;
+  planes[1] = NULL;
+  if (adsp_s_clap_init_scratch(words, (intptr_t)samples, 2, 4) != 1)
+    return 2;
+  return (planes[0] != samples || planes[1] != samples + 4) ? 2 : 0;
+}
+
+int main(void)
+{
+  float samples[8] = {0};
+  float *planes[2];
+  return check(planes, (uint64_t *)(void *)planes, samples);
+}
+")
+
+  ;; Compile the typed float-pointer caller and real inline fallback as one GCC translation unit.
+  (def run-win32-alias-smoke ((inc str) (wd str)) -> i64 (!io !fs !exec)
+    (if-some (gcc (find-tool "gcc"))
+      (let* ((macros (sh/exec-cmd (list gcc "-E" "-dM" "-x" "c" "/dev/null") ""))
+             (src (sh/path-join wd "win32_alias_smoke.c"))
+             (bin (sh/path-join wd "win32_alias_smoke")))
+        (cond ((not (fx= (at macros 0) 0))
+               (print-err (cat "[FAIL] _WIN32 strict-aliasing GCC probe:\n" (at macros 2))) -1)
+              ((s/contains (at macros 1) "#define __clang__ ")
+               (print "[SKIP] native_leaf_s_test (_WIN32 strict-aliasing smoke): gcc is Clang") 1)
+              (t (write-file src (win32-alias-source))
+                 (let ((build (sh/exec-cmd (list gcc "-std=c11" "-O2" "-fstrict-aliasing"
+                                                "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error"
+                                                "-Wall" "-Wextra" "-Werror" "-D_WIN32" "-DADSP_WIN32_INLINE_LEAVES=1"
+                                                (cat "-I" inc) src "-o" bin) "")))
+                   (if (not (fx= (at build 0) 0))
+                     (progn (print-err (cat "[FAIL] _WIN32 strict-aliasing smoke build:\n" (at build 2))) -1)
+                     (let ((run (sh/exec-cmd (list bin) "")))
+                       (if (fx= (at run 0) 0)
+                         (progn (print "[OK] native_leaf_s_test (_WIN32 same-TU GCC strict-aliasing + UBSan)") 0)
+                         (progn (print-err (cat "[FAIL] _WIN32 strict-aliasing smoke: exit " (str (at run 0)) "\n" (at run 2))) -1))))))))
+      (progn (print "[SKIP] native_leaf_s_test (_WIN32 strict-aliasing smoke): gcc not found") 1)))
+
+  ;; Link the real _WIN32 inline bodies at -O2 with UBSan when available; only linkage changes.
+  (def run-win32-fallback-check ((cc str) (inc str) (wd str) (driver str) (probe str)) -> i64 (!io !exec)
+    (let* ((bin (sh/path-join wd "win32_fallback_unit"))
+           (ub-fl (list "-g" "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+           (has-ub (probe-sanitizer cc wd "win32" ub-fl probe))
+           (flags (if has-ub ub-fl nil))
+           (opts (list cc "-std=c11" "-O2" "-fstrict-aliasing" "-Wall" "-Wextra" "-Werror"))
+           (pp (sh/exec-cmd (append (list cc) (header-flags inc wd t) (list "-E" "-x" "c" "/dev/null")) ""))
+           (source (if (fx= (at pp 0) 0) (expose-i64-inlines (at pp 1) (inline-names (signature-pins))) nil))
+           (cr (if (null source) (list 1 "" (cat "cannot expose Win32 header functions: " (at pp 2)))
+                   (sh/exec-cmd (append opts flags (list "-x" "cpp-output" "-" "-x" "none" driver "-lm" "-o" bin)) source))))
+      (cond ((not (fx= (at cr 0) 0)) (print-err (cat "[FAIL] _WIN32 fallback build:\n" (at cr 2))) -1)
+            (t (let ((r (sh/exec-env (list (cons "ADSP_NATIVE_LEAF_EXACT_FIXTURES" "0")) (list bin) "")))
+                 (cond ((or (not (fx= (at r 0) 0)) (not (equal (s/trim (at r 1)) "WIN32_LEAF_OK")))
+                        (print-err (cat "[FAIL] _WIN32 fallback run:\n" (at r 1) (at r 2))) -1)
+                       (has-ub (print "[OK] native_leaf_s_test (_WIN32 fallback wraparound + UBSan)") 0)
+                       (t (print "[OK] native_leaf_s_test (_WIN32 fallback wraparound)")
+                          (print "[SKIP] native_leaf_s_test (_WIN32 fallback UBSan): sanitizer runtime unavailable") 1)))))))
+)

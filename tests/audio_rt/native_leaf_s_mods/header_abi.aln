@@ -1,0 +1,147 @@
+;;; tests/audio_rt/native_leaf_s_mods/header_abi.aln -- public header signatures, macros and DWARF checks.
+
+(module native_leaf_s_mods.header_abi
+  (export signature-pins inline-names header-flags check-header-macros check-header-abi)
+  (import native.native_leaf_layout :only (records))
+  (import bridges.c_header_layout :as abi)
+  (import bridges.leaf_suite_helpers :only (each))
+  (import str :as s)
+
+  ;; Verify exact C signatures, which distinguish signed longs from uint64_t bit patterns,
+  ;; and const/mutable pointers from machine words. The last column marks Win32 inline symbols.
+  (def signature-pins () -> (list any)
+    '(
+      ("adsp_s_clap_ctz64" "long (*)(long)" t)
+      ("adsp_s_clap_clamp_bits" "long (*)(long, long, long, long)" t)
+      ("adsp_s_clap_midi_hz_bits" "long (*)(long)" t)
+      ("adsp_s_clap_param_lut_build" "long (*)(const unsigned char *, long, unsigned char *, long)" t)
+      ("adsp_s_clap_find_param_slot" "long (*)(const unsigned char *, long, long)" t)
+      ("adsp_s_clap_param_store_slot" "long (*)(const unsigned char *, long, unsigned char *, long, long, long)" t)
+      ("adsp_s_clap_state_pack" "long (*)(unsigned char *, long, const unsigned char *, long, const unsigned char *, long)" t)
+      ("adsp_s_clap_state_hdr_ok" "long (*)(long, long, long, long)" t)
+      ("adsp_s_clap_state_apply" "long (*)(const unsigned char *, long, const unsigned char *, long, unsigned char *, long)" t)
+      ("adsp_s_clap_voices_reset" "long (*)(unsigned char *, long)" t)
+      ("adsp_s_clap_alloc_voice" "long (*)(const unsigned char *, long, long)" t)
+      ("adsp_s_clap_voice_commit_on" "long (*)(unsigned char *, long, long, long, long)" t)
+      ("adsp_s_clap_match_note" "long (*)(const unsigned char *, long, long, long, long)" t)
+      ("adsp_s_clap_suffix_note_off" "long (*)(unsigned char *, long, long, long, long)" t)
+      ("adsp_s_clap_note_on_evs" "long (*)(const unsigned char *, long, unsigned char *, long, const unsigned long *, long)" t)
+      ("adsp_s_clap_note_mask_evs" "long (*)(const unsigned char *, long, unsigned char *, long, unsigned long *, long)" t)
+      ("adsp_s_clap_validate_create" "long (*)(long, long, long, long, long)" t)
+      ("adsp_s_fifo_init" "long (*)(unsigned char *, long, long, long, long)" t)
+      ("adsp_s_fifo_plan" "long (*)(const unsigned char *, long, long, long, long, long *)" t)
+      ("adsp_s_swap_proc_validate" "long (*)(unsigned char *, long, const unsigned long *, const unsigned long *, long)" t)
+      ("adsp_s_swap_proc_xfade_step" "long (*)(unsigned char *, long, long, long, long)" t)
+      ("adsp_s_swap_proc_xfade_done" "long (*)(unsigned char *, long, long)" t)
+      ("adsp_clap_plugin_create" "const struct clap_plugin *(*)(const struct adsp_kernel_vtable *, const struct adsp_plugin_desc *, const struct clap_plugin_descriptor *, const struct clap_host *, unsigned long)" nil)
+      ("adsp_clap_set_param_offthread" "int (*)(const struct clap_plugin *, unsigned int, double)" nil)
+      ("adsp_fifo_avail_read" "unsigned int (*)(const struct adsp_spsc_fifo *)" nil)
+      ("adsp_fifo_avail_write" "unsigned int (*)(const struct adsp_spsc_fifo *)" nil)
+      ("adsp_fifo_init" "int (*)(struct adsp_spsc_fifo *, float *, unsigned int, unsigned int)" nil)
+      ("adsp_fifo_pop" "unsigned int (*)(struct adsp_spsc_fifo *, float *, unsigned int)" nil)
+      ("adsp_fifo_push" "unsigned int (*)(struct adsp_spsc_fifo *, const float *, unsigned int)" nil)
+      ("adsp_fifo_reset" "void (*)(struct adsp_spsc_fifo *)" nil)
+      ("adsp_producer_leave" "void (*)(struct adsp_producer_gate *)" nil)
+      ("adsp_producer_try_enter" "int (*)(struct adsp_producer_gate *)" nil)
+      ("adsp_s_clap_init_scratch" "long (*)(unsigned long *, long, long, long)" t)
+      ("adsp_s_clap_pack_audio_port" "long (*)(unsigned char *, long, long, long, long, long)" t)
+      ("adsp_s_clap_pack_note_port" "long (*)(unsigned char *, long)" t)
+      ("adsp_s_clap_pack_param_info" "long (*)(unsigned char *, long, const unsigned char *, long, const unsigned char *, long)" t)
+      ("adsp_s_clap_validate_io_buf" "long (*)(const unsigned long *, long, long)" t)
+      ("adsp_s_prefault" "long (*)(unsigned char *, long, long)" nil)
+      ("adsp_s_slab_metrics_ok" "long (*)(long, long, long)" nil)
+      ("adsp_s_swap_commit_prep" "long (*)(unsigned char *, long, long, long, long, long)" t)
+      ("adsp_s_swap_ctrl_standby" "long (*)(const unsigned char *, long, long, long, long)" t)
+      ("adsp_s_swap_finish_init" "long (*)(unsigned char *, long, unsigned long *, long, long, long)" t)
+      ("adsp_s_swap_init_check" "long (*)(long, long, long, long, long)" nil)
+      ("adsp_s_swap_telemetry_inc" "long (*)(unsigned char *, long, long)" nil)
+      ("adsp_s_wait_backoff_ns" "long (*)(long, long, long, long)" nil)
+      ("adsp_shim_stats_init" "void (*)(struct adsp_shim_stats *)" nil)
+      ("adsp_shim_stats_record_frames" "void (*)(struct adsp_shim_stats *, unsigned int)" nil)
+      ("adsp_swap_rack_abort" "int (*)(struct adsp_swap_rack *)" nil)
+      ("adsp_swap_rack_commit" "int (*)(struct adsp_swap_rack *, unsigned int)" nil)
+      ("adsp_swap_rack_commit_warm" "int (*)(struct adsp_swap_rack *, unsigned int)" nil)
+      ("adsp_swap_rack_destroy" "int (*)(struct adsp_swap_rack *)" nil)
+      ("adsp_swap_rack_free_standby" "int (*)(struct adsp_swap_rack *)" nil)
+      ("adsp_swap_rack_init" "int (*)(struct adsp_swap_rack *, const struct adsp_kernel_vtable *, unsigned int, unsigned int)" nil)
+      ("adsp_swap_rack_prepare" "int (*)(struct adsp_swap_rack *, const struct adsp_kernel_vtable *, unsigned int)" nil)
+      ("adsp_swap_rack_prepare_param" "int (*)(struct adsp_swap_rack *, unsigned int, double)" nil)
+      ("adsp_swap_rack_process" "int (*)(struct adsp_swap_rack *, const float *const *, float *const *, unsigned int)" nil)
+      ("adsp_validate_kernel_vtable" "int (*)(const struct adsp_kernel_vtable *, unsigned int)" nil)))
+
+  ;; Get the C symbols that must be exposed from the original preprocessed inline bodies.
+  (def inline-names ((pins (list any))) -> (list str)
+    (cond ((null pins) nil) ((nth 2 (car pins)) (cons (car (car pins)) (inline-names (cdr pins))))
+          (t (inline-names (cdr pins)))))
+
+  ;; Keep the symbol order from the ABI contract.
+  (def- pin-names ((pins (list any))) -> (list str)
+    (if (null pins) nil (cons (car (car pins)) (pin-names (cdr pins)))))
+
+  ;; Convert the Alien field and record names back into their pinned C spelling.
+  (def- c-name ((name sym)) -> str (string-join (s/split-char (str name) "-") "_"))
+
+  ;; Verify every byte access in the Alien fixture against C, not against the emitted leaf layouts.
+  (def- check-records ((obj any) (pins (list any))) -> bool
+    (each (lambda (p) -> bool
+            (let ((name (c-name (at p 0))))
+              (abi/assert-struct-size obj name (at p 1))
+              (each (lambda (f) -> bool
+                      (let ((field (c-name (at f 0))))
+                        (and (abi/assert-field-offset obj name field (at f 1))
+                             (abi/assert-field-type obj name field (at f 2))))) (at p 2)))) pins))
+
+  ;; Require preprocessor values as well as numeric observations in the runtime tests.
+  (def- check-macros ((defines (map str str))) -> bool
+    (each (lambda ((pin (pair str str))) -> bool
+            (let ((actual (map-get-or defines (car pin) "")))
+              (or (equal actual (cdr pin)) (error (cat "native macro " (car pin) " expected " (cdr pin) ", got " actual)))))
+          '(
+            ("ADSP_ABI_VERSION_V1" . "1u")
+            ("ADSP_DEFAULT_H_MAX" . "4096u")
+            ("ADSP_ERR_ARG" . "-2")
+            ("ADSP_ERR_FULL" . "-3")
+            ("ADSP_ERR_RATE" . "(-6)")
+            ("ADSP_MAX_PARAMS" . "64u")
+            ("ADSP_OK" . "0")
+            ("ADSP_PARAM_NONE" . "UINT32_MAX")
+            ("ADSP_PITCH_HZ" . "0u")
+            ("ADSP_PROD_PAUSE_REQ" . "(1u << 1)")
+            ("ADSP_SWAP_CROSSFADING" . "2u")
+            ("ADSP_SWAP_DONE" . "3u")
+            ("ADSP_SWAP_ERR_TIMEOUT" . "(-7)")
+            ("ADSP_SWAP_IDLE" . "0u")
+            ("ADSP_SWAP_PENDING" . "1u")
+            ("CLAP_CORE_EVENT_SPACE_ID" . "0u")
+            ("CLAP_INVALID_ID" . "UINT32_MAX")
+            ("CLAP_PORT_STEREO" . "\"stereo\"")
+            ("CLAP_NOTE_DIALECT_CLAP" . "(1u << 0)")
+            ("CLAP_PARAM_IS_AUTOMATABLE" . "(1u << 5)"))))
+
+  ;; Probe both public header modes without a C main. The separate <=30-line GCC -O2
+  ;; -fstrict-aliasing C caller checks adsp_s_swap_finish_init and adsp_s_clap_init_scratch.
+  (def header-flags ((inc str) (wd str) (inline bool)) -> (list str)
+    (let ((includes (list "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" wd)
+                         "-include" "native/adsp_fifo.h" "-include" "native/adsp_swap_rack.h"
+                         "-include" "clap/adsp_clap_adapter.h")))
+      (append (if inline (list "-D_WIN32" "-DADSP_WIN32_INLINE_LEAVES=1")
+                  (list "-include" (cat wd "/adsp_native_leaf_s.h"))) includes)))
+
+  ;; Pin native and inline preprocessor constants even when the host cannot provide ELF DWARF.
+  (def check-header-macros ((cc str) (inc str) (wd str)) -> bool (!io !exec)
+    (and (check-macros (abi/read-defines cc "/dev/null" "" (header-flags inc wd nil)))
+         (check-macros (abi/read-defines cc "/dev/null" "" (header-flags inc wd t)))
+         (progn (print "[OK] native_leaf_s_test (native/Win32 preprocessor constants)") t)))
+
+  ;; Check header records and prototypes separately for both link modes.
+  (def check-header-abi ((cc str) (inc str) (wd str) (inline bool)) -> bool !exec
+    (let* ((flags (header-flags inc wd inline)) (pin (signature-pins))
+           (names (if inline (inline-names pin) (pin-names pin)))
+           (obj (abi/probe-declarations cc (cat wd (if inline "/abi-win.o" "/abi-native.o")) flags names)))
+      (abi/assert-enumerator obj "clap_process_status" "CLAP_PROCESS_CONTINUE" 1)
+      (abi/assert-enumerator obj "clap_event_type" "CLAP_EVENT_PARAM_VALUE" 5)
+      (check-records obj (records))
+      (each (lambda (p) -> bool
+              (or (and inline (not (nth 2 p)))
+                  (abi/assert-variable-type obj (cat "abi_probe_" (car p)) (cadr p)))) pin)))
+)
