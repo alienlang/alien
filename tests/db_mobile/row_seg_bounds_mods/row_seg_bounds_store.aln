@@ -1,0 +1,82 @@
+;;; Order of simulated editions, the destroy gate, unknown boots and a grown first log (groups 6 to 9
+;;; of row_seg_store_bounds_test.aln).
+(module row_seg_bounds_mods.row_seg_bounds_store
+  (import db_mobile.log :as lg)
+  (import db_mobile.store :as st)
+  (import step_cases.store_kit :only (steps ed1 mk-slot created stable native-fs create seed drop))
+  (export g-edition-order g-mixed-gate g-unknown-boot g-grown-first-log)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Storage adapter
+  ;; ---------------------------------------------------------------------------
+
+  ;; An edition id from its first four digits and its last one.
+  (def- ed ((head str) (tail str)) -> str (cat head "00000000000" tail))
+
+  ;; Put one file into each listed edition of "notes".
+  (def- with-files ((fs st/SimFs) (eds (list str))) -> st/SimFs
+    (if (null eds) fs (with-files (seed fs "notes" (car eds) "genesis.adms" "x") (cdr eds))))
+
+  ;; Make the listing of each listed edition of "notes" unreadable.
+  (def- with-unreadable ((fs st/SimFs) (eds (list str))) -> st/SimFs
+    (if (null eds) fs
+      (with-unreadable (st/sim-set-unreadable fs "notes" (car eds) "." t) (cdr eds))))
+
+  ;; Group 6: editions with files come first, then those known only from an unreadable entry, each
+  ;; part ascending. The ids interleave, two of them are in both sets, one pair differs only in its
+  ;; last digit, and 1001 and 2000 would swap if their bytes were compared from the last one.
+  (def g-edition-order () -> bool
+    (let* ((files (list (ed "0002" "0") (ed "1001" "0") (ed "1001" "2") (ed "3000" "0")))
+           (hidden (list (ed "0000" "0") (ed "0001" "0") (ed "0003" "0") (ed "1001" "1")
+                         (ed "2000" "0")))
+           (fs (with-files (native-fs 2 "boot-1") files))
+           (both (cons (ed "1001" "0") (cons (ed "3000" "0") hidden))))
+      (and (equal (st/sim-editions-for-name fs "notes") files)
+           (equal (st/sim-editions-for-name (with-unreadable (native-fs 2 "boot-1") hidden) "notes")
+                  hidden)
+           (equal (st/sim-editions-for-name (with-unreadable fs both) "notes")
+                  (append files hidden)))))
+
+  ;; True iff a term-safe adapter on a power-safe device destroys the edition at (mode . cls).
+  (def- gate-p ((cre st/ReadVal) (stb st/ReadVal) (slot0 st/ReadVal) (slot1 st/ReadVal)
+                (mode i64) (cls i64)) -> bool
+    (steps ((g (st/destroy-gate-class (ed1) "db1" 1 2 (st/ReadAbsent) cre stb slot0 slot1)))
+      (and (fx= (st/gatespec-mode g) mode) (fx= (st/gatespec-cls g) cls))))
+
+  ;; Group 7: the gate takes the strongest of the records and the slots. A power-safe record isn't
+  ;; weakened by a term-safe slot, the stable record counts alone, and the stronger mode wins within
+  ;; one class. An unreadable slot leaves the gate of the record as it is.
+  (def g-mixed-gate () -> bool
+    (let* ((a (st/ReadAbsent)) (u (st/ReadUnreadable))
+           (cre (lambda ((m i64) (c i64)) -> st/ReadVal (st/ReadOk (created "db1" (ed1) m c))))
+           (stb (st/ReadOk (stable "db1" (ed1) 2 2)))
+           (slot (lambda ((m i64) (c i64)) -> st/ReadVal (st/ReadOk (mk-slot 1 m c 1048576)))))
+      (and (gate-p a a (slot 1 1) a 1 1) (gate-p (cre 2 2) a (slot 1 1) a 2 2)
+           (gate-p (cre 1 1) a (slot 2 2) a 2 2) (gate-p a stb (slot 1 1) a 2 2)
+           (gate-p (cre 1 1) a (slot 2 1) a 2 1) (gate-p (cre 2 1) a (slot 1 1) a 2 1)
+           ;; Without a readable slot, a record that isn't mode none asks for the adapter's own class.
+           (gate-p (cre 2 2) a a a 2 1)
+           (gate-p (cre 2 2) a u a 2 2) (gate-p (cre 2 2) a a u 2 2)
+           (gate-p (cre 1 1) a u a 1 1) (gate-p (cre 1 1) a a u 1 1)
+           (gate-p a a u a 2 2) (gate-p a a a u 2 2))))
+
+  ;; Group 8: a marker of boot 1 is stale in boot 2 only if the adapter knows that this is boot 2.
+  (def g-unknown-boot () -> bool
+    (steps ((raw (st/admf-encode (st/make-writefailedrec t "boot-1" (ed1) "notes")))
+            (:let intent (lambda ((known bool)) -> bool
+                           (st/intent-failed-active-p ".intent-failed-boot-1" known "boot-2")))
+            (:let failed (lambda ((known bool)) -> bool
+                           (st/write-failed-quarantined-p (st/ReadOk raw) (ed1) "notes" known
+                                                          "boot-2"))))
+      (and (not (intent t)) (intent nil) (not (failed t)) (failed nil))))
+
+  ;; Group 9: without .stable, a first log longer than its header is evidence of use, so the edition
+  ;; is corrupt (5). A log of only the header leaves it unstable (4).
+  (def g-grown-first-log () -> bool
+    (steps ((live (create (native-fs 2 "boot-1") "notes" (ed1) 2 2))
+            (:let fs (drop live "notes" (ed1) ".stable"))
+            (hdr (lg/adml-header-encode 1 "SALT0001" 1))
+            (:let state (lambda ((log str)) -> i64
+                          (let ((grown (seed fs "notes" (ed1) "log-1.adml" log)))
+                            (st/ed-state-code (st/sim-classify grown "notes" (ed1)))))))
+      (and (fx= (state hdr) 4) (fx= (state (cat hdr "x")) 5)))))

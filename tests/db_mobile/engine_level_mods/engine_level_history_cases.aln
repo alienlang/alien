@@ -1,0 +1,141 @@
+;;; Random histories of healthy databases across profile, simulated and direct sessions (group 6 of
+;;; sync/engine_level_test.aln).
+(module engine_level_mods.engine_level_history_cases
+  (import result :as res)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.engine :as en)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.sim :as sm)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_search :as srch)
+  (import sync_fixtures :as f)
+  (import engine_level_device :only (Dev make-dev dev-fs dev-n DB ED FREE num with-fs bump salt log-name file put-file
+                                     drop-files eng man ckpt open row put-row local-dev tables-text zeros))
+  (import engine_level_sessions :only (ready eput ecode scan direct))
+  (import engine_level_direct :only (writable claim))
+  (export healthy-cases)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Group 6: random histories of healthy databases
+  ;; ---------------------------------------------------------------------------
+
+  ;; A closed device, the rows that its local table 5 must hold, the state of the random numbers, and how many logs without
+  ;; a frame it has listed before another log.
+  (struct Hist (d Dev) (rows (map i64 str)) (seed i64) (empty i64))
+  ;; The next state of the random numbers, and a number below n from a state.
+  (def- next-seed ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+  (def- pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 12) n))
+
+  ;; Text of the expected rows, as tables-text writes it, and of the rows of an engine.
+  (def- want-text ((ks (list i64)) (m (map i64 str)) (acc str)) -> str
+    (if (null ks) acc (want-text (cdr ks) m (cat acc ";,I:" (num (car ks)) ",T:" (get m (car ks))))))
+  (def- have-text ((e en/Engine)) -> str (tables-text (list 5) (en/dbsnap-tables (en/engine-pub-snap e)) ""))
+
+  ;; Every way to open d succeeds and gives exactly these rows: both direct openers (writable, and read-only with and
+  ;; without log sizes, promoted), db_mobile.sim read-only and writable, and the profile.
+  (def- healthy ((name str) (d Dev) (rows (map i64 str))) -> bool
+    (let* ((want (want-text (map-keys rows) rows "|5")) (m (man (dev-fs d))) (sc1 (scan d)) (fs (rc/replayresult-frames sc1))
+           (bare (en/eng-open-for-recovery m sc1 (file d "genesis.adms") 0 (map) 0 (dev-n d) (sg/manifest-active-log-seq m) t))
+           (ro (sm/sim-db-reopen (dev-fs d) (DB) (FREE) (dev-n d) (salt (dev-n d)) 1048576 t nil)))
+      (and (f/chk (cat name ": writable") (fx= (ecode (direct d 0 sc1)) 0))
+           (f/chk (cat name ": read-only") (fx= (ecode (direct d 1 sc1)) 0))
+           (f/chk (cat name ": read-only without log sizes") (fx= (ecode bare) 0))
+           (f/chk (cat name ": db_mobile.sim read-only")
+                  (match ro ((res/Ok ses) (equal (have-text (sm/simdb-engine ses)) want)) ((res/Err _) nil)))
+           (f/chk (cat name ": rows")
+                  (and (equal (have-text (writable d 0)) want) (equal (have-text (writable d 1)) want)
+                       (equal (have-text (writable d 2)) want)
+                       (equal (have-text (sm/simdb-engine (ready d))) want) (equal (have-text (eng (open d))) want))))))
+
+  ;; Number of listed logs in which the scan of d found no frame and that another log follows.
+  (def- empty-logs ((ls (list sg/LogEntry)) (n i64)) -> i64
+    (if (or (null ls) (null (cdr ls))) n
+      (empty-logs (cdr ls) (if (fx= (sg/logentry-first-lsn (car ls)) (sg/logentry-first-lsn (car (cdr ls)))) (fx+ n 1) n))))
+
+  ;; A checkpoint that also starts log n, in row format fmt.
+  (def- rot-ckpt ((ses sm/SimDb) (n i64) (fmt i64)) -> sm/SimDb
+    (let* ((c (f/must "rotating checkpoint"
+                      (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot (sm/simdb-engine ses) n (FREE) fmt n (salt n) nil nil))))
+           (d (make-dev (sm/simdb-fs ses) (srch/search-state-new (sc/PROFILE-CORE) 65536) (sc/PROFILE-CORE) n))
+           (d1 (put-file d (en/ckptstartresult-seg-name c) (en/ckptstartresult-seg-bytes c)))
+           (ln (en/ckptstartresult-new-log-name c))
+           (d2 (if (equal ln "") d1 (put-file d1 ln (en/ckptstartresult-new-log-header c))))
+           (d3 (put-file d2 (cat "manifest." (num (en/ckptstartresult-target-slot c))) (en/ckptstartresult-manifest-bytes c)))
+           (e (f/must "segment written" (en/eng-ckpt-seg-written (en/ckptstartresult-engine c))))
+           (p (f/must "published" (en/eng-on-manifest-published e (en/ckptstartresult-manifest-gen c)))))
+      (sm/make-simdb (dev-fs (drop-files d3 (en/manifestpubresult-obsolete-files p))) (DB) (ED) (en/manifestpubresult-engine p)
+                     (FREE) nil)))
+
+  ;; Up to k actions of an engine-level session, then its end. An append that breaks off ends it at once: a part of a frame,
+  ;; a whole frame nobody acknowledged, or zeros behind the log.
+  (def- act ((h Hist) (ses sm/SimDb) (k i64)) -> Hist
+    (let* ((s (next-seed (hist-seed h))) (n (dev-n (hist-d h))) (d1 (bump (hist-d h))) (pk (fx+ 1 (pick (next-seed s) 6)))
+           (txt (cat "v" (num n)))
+           (rows (hist-rows h)) (e (sm/simdb-engine ses)) (a (pick s 9)) (logs (len (en/engine-listed-logs e)))
+           (op (list (cd/OpPut 5 (row (en/engine-pub-snap e) 5 pk txt))))
+           (go (lambda ((x sm/SimDb) (r (map i64 str))) -> Hist
+                 (act (make-hist (with-fs d1 (sm/simdb-fs x)) r s (hist-empty h)) x (fx- k 1))))
+           (stop (lambda ((x sm/SimDb) (r (map i64 str))) -> Hist (make-hist (with-fs d1 (sm/simdb-fs x)) r s (hist-empty h)))))
+      (cond
+        ((fx<= k 0) (stop ses rows))
+        ((fx< a 3) (go (f/must "write" (sm/sim-db-commit ses op t t -1)) (put rows pk txt)))
+        ((fx= a 3) (stop (f/must "torn write" (sm/sim-db-commit ses op nil t (fx+ 1 (pick (next-seed s) 40)))) rows))
+        ((fx= a 4) (stop (f/must "whole write" (sm/sim-db-commit ses op nil t 1000)) (put rows pk txt)))
+        ((fx= a 5) (let ((ln (log-name (en/engine-active-log-seq e))))
+                     (make-hist (put-file d1 ln
+                                          (cat (file (with-fs d1 (sm/simdb-fs ses)) ln) (zeros (fx+ 1 (pick (next-seed s) 40)))))
+                                          rows s (hist-empty h))))
+        ((and (fx= a 6) (fx< logs 11)) (go (f/must "rotate" (sm/sim-db-rotate ses n (salt n) nil)) rows))
+        ((fx= a 7) (go (f/must "checkpoint" (sm/sim-db-checkpoint ses n nil nil)) rows))
+        (t (go (rot-ckpt ses n (fx+ 1 (pick (next-seed s) 2))) rows)))))
+
+  ;; One session of a random kind: the profile, db_mobile.sim, or code that opens the files itself. The last one keeps the
+  ;; active log, so it rotates away from a torn tail before it writes.
+  (def- session ((h Hist)) -> Hist
+    (let* ((s (next-seed (hist-seed h))) (d (hist-d h)) (k (fx+ 1 (pick (next-seed s) 4))) (kind (pick s 6)) (n (dev-n d)))
+      (cond
+        ((fx= kind 0) (let ((o (put-row (open d) 5 1 "p")))
+                        (make-hist (if (fx= k 1) (ckpt o) o) (put (hist-rows h) 1 "p") s (hist-empty h))))
+        ((fx= kind 1) (act (make-hist (bump d) (hist-rows h) s (hist-empty h)) (ready d) k))
+        (t (let ((ses (sm/make-simdb (dev-fs d) (DB) (ED) (writable d 0) (FREE) nil)))
+             (act (make-hist (bump (bump d)) (hist-rows h) s (hist-empty h))
+                  (if (rc/replayresult-any-tail-ended (scan d))
+                      (f/must "rotate away" (sm/sim-db-rotate ses (fx+ n 1) (salt (fx+ n 1)) nil)) ses) k))))))
+
+  ;; Run `left` sessions and check the database after each. Returns how often a log without a frame was listed before another.
+  (def- history ((h Hist) (left i64) (first i64)) -> i64
+    (if (fx<= left 0) (hist-empty h)
+      (let* ((h1 (session h)) (d (hist-d h1)))
+        (healthy (cat "history " (num first) ", " (num left) " sessions left") d (hist-rows h1))
+        (history (make-hist d (hist-rows h1) (next-seed (hist-seed h1))
+                            (fx+ (hist-empty h1) (empty-logs (sg/manifest-logs (man (dev-fs d))) 0))) (fx- left 1) first))))
+  (def- histories ((i i64) (n i64) (empty i64)) -> i64
+    (if (fx>= i n) empty
+      (histories (fx+ i 1) n
+        (fx+ empty (history (make-hist (local-dev) (map) (fx+ 1 (fx* i 7919)) 0) 8 i)))))
+
+  ;; A first append that broke off after ten bytes, and what follows from it: the engine recovers on the same log,
+  ;; rotates away from it, and writes one row. The old log stays listed with bytes that no scan reports.
+  (def- torn-first () -> bool
+    (let* ((d (local-dev)) (o (ready d)) (op (lambda ((e en/Engine)) -> (list cd/WriteOp)
+                                               (list (cd/OpPut 5 (row (en/engine-pub-snap e) 5 1 "a")))))
+           (t1 (bump (with-fs d (sm/simdb-fs (f/must "torn" (sm/sim-db-commit o (op (sm/simdb-engine o)) nil t 10))))))
+           (sc1 (scan t1))
+           (r (f/must "rotate" (sm/sim-db-rotate (sm/make-simdb (dev-fs t1) (DB) (ED) (writable t1 0) (FREE) nil) 3 (salt 3) nil)))
+           (w (bump (with-fs t1 (sm/simdb-fs (f/must "write" (eput r 5 1 "a")))))) (m (man (dev-fs w))) (ls (sg/manifest-logs m))
+           (a (car ls)) (b (car (cdr ls)))
+           (sc2 (scan w)) (rows (put (map) 1 "a")) (none (rc/make-replayresult nil 0 (claim ls) nil)))
+      (and (f/chk "torn first append: the scan sees it while the log is the last one" (rc/replayresult-any-tail-ended sc1))
+           (f/chk "torn first append: two logs start at LSN 1"
+                  (and (fx= (len ls) 2) (fx= (sg/logentry-first-lsn a) 1) (fx= (sg/logentry-first-lsn b) 1)
+                       (fx= (sg/logentry-replay-end-lsn a) 0)
+                       (fx= (len (file w (sg/logentry-name a))) 46) (not (rc/replayresult-any-tail-ended sc2))
+                       (fx= (rc/replayresult-final-lsn sc2) 1)))
+           (healthy "torn first append" w rows)
+           (f/chk "torn first append: an empty scan of the last log is still refused" (fx= (ecode (direct w 0 none)) 1)))))
+
+  ;; The sequence above, and random histories. They must list a log without a frame before another often enough to matter.
+  (def healthy-cases () -> bool
+    (and (torn-first) (f/chk "histories: many list an empty log before another" (fx> (histories 0 24 0) 20)))))
