@@ -509,6 +509,8 @@
     (check "bad handle" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list "999999" "1" "softmax" "0")) "ERR_NOT_FOUND" "handle"))
     (check "bad dtype" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list is "1" "softmax" "0")) "ERR_DTYPE" "f32"))
     (check "bad k" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list xs "2" "softmax" "0")) "ERR_SHAPE" "top-k"))
+    ;; Renormalization is a boolean flag independent of gate mode.
+    (check "bad renorm" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list xs "1" "softmax" "2")) "ERR_INVALID_ARG" "renorm"))
     (check "bad mode" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list xs "1" "other" "0")) "ERR_INVALID_ARG" "gate"))
     (check "nonfinite gate" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list (str nan) "1" "softmax" "0")) "ERR_INVALID_ARG" "finite"))
     ;; The largest finite double is still finite, so it passes the gate check.

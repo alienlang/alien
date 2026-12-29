@@ -259,6 +259,8 @@
          (mag (tensor st dt (list 2) (list 3.0 (f64/ 0.0 0.0))))
          (p (list (h x) (h a) (h b))))
     (expect-error (rt/verb-dispatch reg st "LORA_FWD" p) "ERR_INVALID_ARG" "arity")
+    ;; An exponent sign without digits is not a complete decimal.
+    (expect-error (rt/verb-dispatch reg st "LORA_FWD" (append p (list (h y) "3e+"))) "ERR_INVALID_ARG" "empty exponent")
     (expect-error (rt/verb-dispatch reg st "LORA_FWD" (append p (list (h y) "3oops"))) "ERR_INVALID_ARG" "partial alpha")
     (expect-error (rt/verb-dispatch reg st "LORA_FWD" (append p (list (h y) "1e400"))) "ERR_INVALID_ARG" "nonfinite alpha")
     (let ((big-alpha (slot st dt (list 2 2))))

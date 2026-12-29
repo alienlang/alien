@@ -343,6 +343,8 @@
     ;; 1 + 2^-11 + 2^-40 and 1 + 2^-8 + 2^-40 are just above ties that f32 cannot see.
     (cast-case r 1 (list 1.0004882812509095 1.00048828125 1.00146484375) 7 '(15361 15360 15362))
     (cast-case r 1 (list 1.0039062500009095 1.00390625 1.01171875) 8 '(16257 16256 16258))
+    ;; [C] The even midpoint rounds down; an unconditional half-ulp rounds up.
+    (cast-case r 0 (list (f32-bits->f64 1065385984)) 8 '(16256))
     (cast-case r 1 (list -0.0 6e-8 2.9e-8 65520.0 -65519.9 6.097e-5 inf ninf) 7
                '(32768 1 0 31744 64511 1023 31744 64512))
     (cast-case r 1 (list 1e-40 4.6e-41 4.5e-41 3.4e38 3.39e38) 8 '(1 1 0 32640 32639))

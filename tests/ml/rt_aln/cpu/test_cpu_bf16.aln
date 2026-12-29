@@ -114,6 +114,8 @@
   (progn
     (check-bounds '(0 1 32768 2147483648 2139062272 2139095039 2139095040 2139095041
                     2143359540 2147483647 4286578687 4286578688 4288741377 4294967295))
+    ;; [C] The scalar API keeps only the binary32 word.
+    (check-eq "binary32 word mask" 16256 (bf/f32-bits-to-bf16 5360320512))
     (check-eq "max finite rounds to +inf" 32640 (bf/f32-bits-to-bf16 2139095039))
     (check-eq "negative max finite rounds to -inf" 65408 (bf/f32-bits-to-bf16 4286578687))
     (check-eq "positive NaN payload stays at 32767" 32767 (bf/f32-bits-to-bf16 2147483647))

@@ -569,6 +569,10 @@
               (call st reg "HASH_IDS" (list "xxh64" "0" "h:99999999999999999999999999")))
     (err-code "quantile buckets past the cap" "ERR_INVALID_ARG"
               (call st reg "QUANTILE_BOUNDARIES" (list col "2147483648")))
+    ;; Finite min/max fields can still overflow their normalization span.
+    (err-code "overflowed config span" "ERR_INVALID_ARG"
+              (call st reg "DENSE_TRANSFORM"
+                    (list (f64-tensor st (list 0.0 -9.0 9.0 0.0 2.0 -1e308 1e308 1.0)) col)))
     (err-code "infinite config field" "ERR_INVALID_ARG"
               (call st reg "DENSE_TRANSFORM"
                     (list (f64-tensor st (list 0.0 -9.0 (inf) 0.0 0.0 0.0 0.0 1.0)) col)))
