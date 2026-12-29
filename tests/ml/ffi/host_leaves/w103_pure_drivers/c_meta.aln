@@ -8,7 +8,8 @@
   (import ml.cabi_harness :as ch)
   (export includes checked! cc-is-clang? keep-static-flags query-layout!
           query-const! parse-layout-map build-alias-obj! build-rt-alias-obj!
-          resolve-rt-cc! elf-has-trap-insn? run-with-memcheck! host-target)
+          resolve-rt-cc! elf-has-trap-insn? flags-trap-ub? obj-has-trapping-ubsan?
+          run-with-memcheck! host-target)
 
   ;; Expands header names into (-include h1 -include h2 ...) flags.
   (def includes ((headers (list str))) -> (list str)
@@ -92,18 +93,105 @@
       (checked! (cat "assemble " obj) (append cc (list "-c" asm "-o" obj)))
       obj))
 
-  ;; Compiles a C translation unit with -fno-inline -S and appends global aliases without loading asm into Alien.
+  ;; objcopy --redefine-sym arguments renaming each private symbol X to <alias-pfx>X.
+  (def- redefine-args ((names (list str)) (alias-pfx str)) -> (list str)
+    (if (null names) nil
+      (append (list "--redefine-sym" (cat (car names) "=" alias-pfx (car names)))
+              (redefine-args (cdr names) alias-pfx))))
+
+  ;; objcopy --globalize-symbol arguments exposing each renamed <alias-pfx>X symbol.
+  (def- globalize-args ((names (list str)) (alias-pfx str)) -> (list str)
+    (if (null names) nil
+      (cons (cat "--globalize-symbol=" alias-pfx (car names))
+            (globalize-args (cdr names) alias-pfx))))
+
+  ;; Locate nm or llvm-nm, raising an explicit error naming the missing tools if neither is installed.
+  (def- require-nm! ((what str)) -> str (!exec)
+    (let ((nm (or (sh/which "nm") (sh/which "llvm-nm"))))
+      (if (stringp nm) (str nm)
+        (error (cat "c_meta: " what " requires nm or llvm-nm in PATH")))))
+
+  ;; Locate objdump or llvm-objdump, raising an explicit error naming the missing tools if neither is installed.
+  (def- require-objdump! ((what str)) -> str (!exec)
+    (let ((od (or (sh/which "objdump") (sh/which "llvm-objdump"))))
+      (if (stringp od) (str od)
+        (error (cat "c_meta: " what " requires objdump or llvm-objdump in PATH")))))
+
+  ;; True when an nm -P line defines sym (any non-U type letter, local or global).
+  (def- nm-defined? ((lines (list str)) (prefix str)) -> bool
+    (if (null lines) nil
+      (let ((ln (car lines)))
+        (if (and (s/starts-with ln prefix) (fx> (len ln) (len prefix)))
+          (let ((ty (byte ln (len prefix))))
+            (if (not (or (fx= ty 85) (fx= ty 117))) t
+              (nm-defined? (cdr lines) prefix)))
+          (nm-defined? (cdr lines) prefix)))))
+
+  ;; True when an nm -P line defines sym as a global (uppercase non-U type letter).
+  (def- nm-global-def? ((lines (list str)) (prefix str)) -> bool
+    (if (null lines) nil
+      (let ((ln (car lines)))
+        (if (and (s/starts-with ln prefix) (fx> (len ln) (len prefix)))
+          (let ((ty (byte ln (len prefix))))
+            (if (and (fx>= ty 65) (fx<= ty 90) (not (fx= ty 85))) t
+              (nm-global-def? (cdr lines) prefix)))
+          (nm-global-def? (cdr lines) prefix)))))
+
+  ;; Verify before renaming that every source symbol exists and no target alias already exists in obj.
+  (def- verify-pre-rename! ((nm-lines (list str)) (names (list str)) (alias-pfx str) (obj str)) -> bool
+    (if (null names) t
+      (let* ((src (car names))
+             (dst (cat alias-pfx src)))
+        (cond
+          ((nm-defined? nm-lines (cat dst " "))
+           (error (cat "c_meta: build-rt-alias-obj! target alias " dst " already defined in " obj)))
+          ((not (nm-defined? nm-lines (cat src " ")))
+           (error (cat "c_meta: build-rt-alias-obj! source symbol " src " not defined in " obj)))
+          (t (verify-pre-rename! nm-lines (cdr names) alias-pfx obj))))))
+
+  ;; Verify every requested alias was actually exposed as a defined global symbol in obj.
+  (def- verify-exposed-syms! ((nm-lines (list str)) (names (list str)) (alias-pfx str) (obj str)) -> bool
+    (if (null names) t
+      (let ((sym (cat alias-pfx (car names))))
+        (if (nm-global-def? nm-lines (cat sym " "))
+          (verify-exposed-syms! nm-lines (cdr names) alias-pfx obj)
+          (error (cat "c_meta: build-rt-alias-obj! failed to expose symbol " sym " in " obj))))))
+
+  ;; Compiles a C translation unit with -fno-inline and exposes static symbols under alias-pfx.
+  ;; On ELF with objcopy/llvm-objcopy, compiles directly with -c to .o and publishes symbols in two objcopy passes,
+  ;; avoiding a ~200 MB .s text round-trip whose integrated-assembler pass stalls Clang 18; on macOS or without
+  ;; objcopy, falls back to -S + .globl/.set aliases + assemble.
   (def build-rt-alias-obj! ((cc (list str)) (flags (list str)) (c-file str)
                             (names (list str)) (alias-pfx str) (obj str)) -> str (!fs !fs-ro !exec)
     (let* ((darwin (equal (s/trim (checked! "uname -s" (list "uname" "-s"))) "Darwin"))
-           (asm (cat obj ".s"))
-           (sym-pfx (if darwin "_" "")))
-      (checked! (cat "compile " c-file " for " obj)
-        (append cc (append flags (list "-fno-inline" "-S" c-file "-o" asm))))
-      (checked! (cat "append aliases to " asm)
-        (list "sh" "-c" "printf %s \"$1\" >> \"$2\"" "sh" (alias-lines names alias-pfx sym-pfx) asm))
-      (checked! (cat "assemble " obj) (append cc (list "-c" asm "-o" obj)))
-      obj))
+           (oc (if darwin nil (or (sh/which "objcopy") (sh/which "llvm-objcopy")))))
+      (if (stringp oc)
+        (progn
+          (sh/rm-rf (cat obj ".s"))
+          (checked! (cat "compile " c-file " for " obj)
+            (append cc (append flags (list "-fno-inline" "-c" c-file "-o" obj))))
+          (if (not (null names))
+            (let ((nm (require-nm! (cat "verify exposed symbols in " obj))))
+              (verify-pre-rename!
+                (s/split-lines (checked! (cat "nm -P " obj) (list nm "-P" obj)))
+                names alias-pfx obj)
+              (checked! (cat "rename symbols in " obj)
+                (cons (str oc) (append (redefine-args names alias-pfx) (list obj))))
+              (checked! (cat "globalize symbols in " obj)
+                (cons (str oc) (append (globalize-args names alias-pfx) (list obj))))
+              (verify-exposed-syms!
+                (s/split-lines (checked! (cat "nm -P " obj) (list nm "-P" obj)))
+                names alias-pfx obj))
+            nil)
+          obj)
+        (let ((asm (cat obj ".s"))
+              (sym-pfx (if darwin "_" "")))
+          (checked! (cat "compile " c-file " for " obj)
+            (append cc (append flags (list "-fno-inline" "-S" c-file "-o" asm))))
+          (checked! (cat "append aliases to " asm)
+            (list "sh" "-c" "printf %s \"$1\" >> \"$2\"" "sh" (alias-lines names alias-pfx sym-pfx) asm))
+          (checked! (cat "assemble " obj) (append cc (list "-c" asm "-o" obj)))
+          obj))))
 
   ;; True when assembly has a trapping UBSan instruction and no calls to the sanitizer runtime.
   ;; Clang 21 emits ud1l with a reason code, GCC emits ud2, and AArch64 emits brk with an immediate.
@@ -111,6 +199,52 @@
     (and (or (s/contains asm-text "\tud1") (s/contains asm-text "\tud2")
              (s/contains asm-text "\tbrk\t#") (s/contains asm-text "\tbrk #"))
          (not (s/contains asm-text "__ubsan_handle_"))))
+
+  ;; Drop -fsanitize* flags to build an unsanitized baseline for flags-trap-ub?.
+  (def- strip-sanitize-flags ((flags (list str))) -> (list str)
+    (cond
+      ((null flags) nil)
+      ((s/starts-with (car flags) "-fsanitize")
+       (strip-sanitize-flags (cdr flags)))
+      (t (cons (car flags) (strip-sanitize-flags (cdr flags))))))
+
+  ;; True when cc + flags turns real rt_common.h arithmetic into runtime-free trap instructions
+  ;; while the same flags without -fsanitize* emit no trap instruction (zero embedded C source).
+  (def flags-trap-ub? ((cc (list str)) (flags (list str)) (tmp str)) -> bool (!fs !fs-ro !exec)
+    (let* ((base-s (sh/path-join tmp "ub_trap_probe_base.s"))
+           (san-s (sh/path-join tmp "ub_trap_probe_san.s"))
+           (base-fl (strip-sanitize-flags flags))
+           (base-kf (keep-static-flags cc base-fl))
+           (san-kf (keep-static-flags cc flags))
+           (tail (list "-DALIEN_ML_HAVE_W2H_LEAVES" "-I." "-Iext/ml" "-include" "rt_common.h" "-S" "-x" "c" "/dev/null" "-o")))
+      (checked! "compile unsanitized rt_common.h probe"
+        (append cc (append base-fl (append base-kf (append tail (list base-s))))))
+      (checked! "compile sanitized rt_common.h probe"
+        (append cc (append flags (append san-kf (append tail (list san-s))))))
+      (let ((ok (and (not (elf-has-trap-insn? (read-file base-s)))
+                     (elf-has-trap-insn? (read-file san-s)))))
+        (sh/rm-rf base-s)
+        (sh/rm-rf san-s)
+        ok)))
+
+  ;; True when obj itself contains trapping UBSan instructions and zero __ubsan_handle_ symbols (defined or undefined).
+  ;; Uses obj.s when build-rt-alias-obj! took the assembly fallback; otherwise inspects obj via nm -P and objdump -d.
+  (def obj-has-trapping-ubsan? ((obj str)) -> bool (!fs !fs-ro !exec)
+    (let ((asm (cat obj ".s")))
+      (if (sh/file-p asm)
+        (elf-has-trap-insn? (read-file asm))
+        (let* ((nm (require-nm! (cat "inspect " obj " for __ubsan_handle_")))
+               (od (require-objdump! (cat "disassemble " obj " for trap instructions")))
+               (syms (checked! (cat "nm -P " obj) (list nm "-P" obj))))
+          (if (s/contains syms "__ubsan_handle_")
+            nil
+            (let* ((dis (cat obj ".dis"))
+                   (r (sh/exec-env (list (cons "DEBUGINFOD_URLS" ""))
+                        (list "sh" "-c"
+                              "set -e; trap 'rm -f \"$2\"' EXIT; \"$1\" -d --no-show-raw-insn \"$3\" > \"$2\"; grep -Eq '^[[:space:]]*[0-9a-fA-F]+:[[:space:]]+(ud1|ud2|brk[[:space:]]+#)' \"$2\""
+                              "sh" od dis obj)
+                        "")))
+              (fx= (at r 0) 0)))))))
 
   ;; Instrument the real runtime header separately for signed overflow and oversized shifts.
   ;; Empty-source flag acceptance alone is not evidence: each category must emit runtime-free traps.

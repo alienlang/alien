@@ -17,7 +17,7 @@
 (extern-c rt-f16-bits "w103_f16_f32_bits" ((h i64)) -> i64)
 (extern-c rt-bf16-bits "w103_bf16_f32_bits" ((h i64)) -> i64)
 
-;; Runtime functions exposed via w103_ assembler aliases from alien_ml_rt.c.
+;; Runtime functions exposed via w103_ symbol aliases from alien_ml_rt.c.
 (extern-c rt-f16-f32 "w103_rt_f16_to_f32" ((h u32)) -> f32)
 (extern-c rt-f32-f16 "w103_rt_f32_to_f16" ((f f32)) -> u32)
 (extern-c rt-f64-f16 "w103_rt_f64_to_f16" ((d f64)) -> u32)
