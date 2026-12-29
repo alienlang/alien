@@ -276,7 +276,7 @@
   (let* ((listing (tt/suites (sh/path-join root "tests/audio_rt") (lambda ((p str)) -> bool (s/ends-with p "_test.aln"))
                                                         ;; Helper module folders imported by audio_rt suites and drivers (no *_test.aln allowed).
                             (list "a64_audit_mods" "bench_wasm_runner_mods" "bridges" "c11_oracle_test_mods" "cert_test_mods" "native_shim_mods" "opt_p21" "opus_test_mods"
-                                  "native_gate_mods" "plugin_shim" "plugin_shim_test_mods" "rack_scope_mods" "runner_mods" "spatial_studio_mods" "web" "a64_smoke_driver_mods" "clap_host_driver_mods" "native_leaf_s_mods" "wasm_oracle_mods" "x64_audit_mods" "x64_enc_mods" "x64_oracle_test_mods" "linux_rt_mods" "manifest_test_mods" "regpool_test_mods" "eval_test_mods") nil))
+                                  "native_gate_mods" "plugin_shim" "plugin_shim_test_mods" "rack_scope_mods" "runner_mods" "spatial_studio_mods" "web" "a64_smoke_driver_mods" "clap_host_driver_mods" "native_leaf_s_mods" "wasm_oracle_mods" "x64_audit_mods" "x64_enc_mods" "x64_oracle_test_mods" "linux_rt_mods" "manifest_test_mods" "regpool_test_mods" "eval_test_mods" "sched_test_mods") nil))
          (orphans (unlisted (car listing) nil))
          (gone (missing root (append (suites) (support-files)) nil)))
     (cond

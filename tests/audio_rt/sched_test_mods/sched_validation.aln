@@ -1,0 +1,105 @@
+;;; tests/audio_rt/sched_test_mods/sched_validation.aln -- validation and entry checks for sched_test.aln.
+
+(module sched_test_mods.sched_validation
+  (export t-validation t-entries)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.gain_kernel :as gk)
+  (import sched_test_mods.sched_fixtures :only (rich-program variant-of badp same32))
+
+  ;; Group 1: program-violations accepts valid programs and catches invalid declarations.
+  (def t-validation () -> bool
+    (let* ((gm-f (gk/gain-mix-program "gm_f" t))
+           (gm-u (gk/gain-mix-program "gm_u" nil))
+           (rp (rich-program t))
+           (k0 (sc/program-kernel rp))
+           ;; Parameter whose endpoint 1 - 2^-26 rounds to 1.0f and fails stab-limit 1.0 (section 5.5).
+           (bad-stab-p (variant-of rp k0 (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t 0.0)
+                               (sc/make-paramspec 1 "pole" "pr" 1 -0.5 (f64- 1.0 1.4901161193847656e-8) 0.0 t 1.0)) (sc/program-banks rp) (sc/program-step-wires rp)))
+           ;; Unstable default bank (a2 = 1.0 fails |a2| < 1 - margin).
+           (bad-bank (variant-of rp k0 (sc/program-params rp) (list (sc/make-bankspec 0 "eq" "ba" "bt" "bp" "bs" 5 5 t 100.0 0.001 t
+                                               (list 4 3 2 1 0) (list 1.0 0.0 0.0 0.0 1.0) (list "st0") 0 0)) (sc/program-step-wires rp)))
+           ;; Non-topological wire (step 0 reading step 0's output).
+           (bad-wire (variant-of rp k0 (sc/program-params rp) (sc/program-banks rp) (list (list (sc/WireOut 0 0)) (list (sc/WireOut 0 0)) nil)))
+           ;; Negative and +Inf stab-limit must be rejected by param-violations.
+           (bad-negsl (variant-of rp k0 (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t -1.0)
+                              (sc/make-paramspec 1 "pole" "pr" 1 -0.99 0.99 0.5 t 1.0)) (sc/program-banks rp) (sc/program-step-wires rp)))
+           (bad-infsl (variant-of rp k0 (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t (f64/ 1.0 0.0))
+                              (sc/make-paramspec 1 "pole" "pr" 1 -0.99 0.99 0.5 t 1.0)) (sc/program-banks rp) (sc/program-step-wires rp)))
+           ;; Zero max_frames (negative fixture of section 8.2).
+           (bad-mf (variant-of rp (ir/make-kernel "bad" 0 1 1 (list 48000) 4 8 4 nil 1000
+                                                    (ir/kernel-regions k0) (ir/kernel-steps k0)) (sc/program-params rp) (sc/program-banks rp) (sc/program-step-wires rp))))
+      (and (null (sc/program-violations gm-f))
+           (null (sc/program-violations gm-u))
+           (null (sc/program-violations rp))
+           (badp bad-stab-p)
+           (badp bad-negsl)
+           (badp bad-infsl)
+           (badp bad-bank)
+           (badp bad-wire)
+           (badp bad-mf))))
+
+  ;; Group 2: init (incl. rejected re-init preserving prior state), param_set, table_set, bank_set, position,
+  ;; frames=0, and atomic rejections.
+  (def t-entries () -> bool
+    (let* ((rp (rich-program nil))
+           (uninit (sc/sched-empty rp))
+           (bad-rate (sc/sched-init rp uninit 12345))
+           (ok-init (sc/sched-init rp uninit 48000))
+           (st0 (cdr ok-init))
+           ;; Rejected re-init on an initialized slab leaves it initialized and untouched.
+           (bad-reinit (sc/sched-init rp st0 12345))
+           ;; Uninitialized slab refused everywhere.
+           (u-par (sc/sched-param-set rp uninit 0 1.0))
+           (u-pos (sc/sched-position uninit))
+           (u-proc (sc/sched-process rp uninit (list (list 1.0)) 1))
+           ;; Parameter clamping + NaN -> default.
+           (p-nan (sc/sched-param-set rp st0 0 (f64/ 0.0 0.0)))
+           (p-hi (sc/sched-param-set rp (cdr p-nan) 0 99.0))
+           (p-bad (sc/sched-param-set rp (cdr p-hi) 9 1.0))
+           ;; Table mirror check (length 4 + mirror 2).
+           (t-bad (sc/sched-table-set rp (cdr p-hi) 0 (list 1.0 2.0)))
+           (t-ok (sc/sched-table-set rp (cdr p-hi) 0 (list 2.0 3.0 4.0 5.0)))
+           (tb-v (ev/slab-get (sc/schedstate-slab (cdr t-ok)) "tb"))
+           ;; Bank set: rejects FLT_MAX magnitude & unstable triangle without mutating state; valid resets st0.
+           (st-dirty (sc/schedstate-with-slab (cdr t-ok)
+                       (ev/slab-put (sc/schedstate-slab (cdr t-ok)) "st0" (vec (ev/VF 9.0) (ev/VF 9.0)))))
+           (b-fltmax (sc/sched-bank-set rp st-dirty 0 (list 3.4028234663852886e38 0.0 0.0 0.0 0.0)))
+           (b-unstab (sc/sched-bank-set rp st-dirty 0 (list 1.0 0.0 0.0 1.8 0.5)))
+           (b-ok (sc/sched-bank-set rp st-dirty 0 (list 0.5 0.25 0.0 0.1 -0.2)))
+           (ba-v (ev/slab-get (sc/schedstate-slab (cdr b-ok)) "ba"))
+           (st0-after (ev/slab-get (sc/schedstate-slab (cdr b-ok)) "st0"))
+           ;; frames = 0 succeeds without advancing pos or draining; frames > max_frames increments STAT-REJECTED-CALLS.
+           (z0 (sc/sched-process rp (cdr b-ok) nil 0))
+           (ov (sc/sched-process rp (sc/schedout-state z0) nil 65)))
+      (and (fx= (car bad-rate) (sc/ADSP-ERR-ARG))
+           (not (sc/schedstate-init (cdr bad-rate)))
+           (fx= (car ok-init) (sc/ADSP-OK))
+           (fx= (car bad-reinit) (sc/ADSP-ERR-ARG))
+           (sc/schedstate-init (cdr bad-reinit))
+           (equal (sc/schedstate-slab (cdr bad-reinit)) (sc/schedstate-slab st0))
+           (fx= (car u-par) (sc/ADSP-ERR-SLAB))
+           (fx= (car u-pos) (sc/ADSP-ERR-SLAB))
+           (fx= (sc/schedout-status u-proc) (sc/ADSP-ERR-SLAB))
+           (fx= (car p-nan) (sc/ADSP-OK))
+           (fx= (car p-hi) (sc/ADSP-OK))
+           (fx= (car p-bad) (sc/ADSP-ERR-ARG))
+           (fx= (car t-bad) (sc/ADSP-ERR-ARG))
+           (fx= (car t-ok) (sc/ADSP-OK))
+           (not (null tb-v))
+           (same32 (match (vec-ref tb-v 4) ((ev/VF x) x) (_ 0.0)) 2.0)
+           (same32 (match (vec-ref tb-v 5) ((ev/VF x) x) (_ 0.0)) 3.0)
+           (fx= (car b-fltmax) (sc/ADSP-ERR-UNSTABLE))
+           (fx= (car b-unstab) (sc/ADSP-ERR-UNSTABLE))
+           (equal (ev/slab-get (sc/schedstate-slab (cdr b-unstab)) "st0") (vec (ev/VF 9.0) (ev/VF 9.0)))
+           (fx= (car b-ok) (sc/ADSP-OK))
+           (not (null ba-v))
+           (same32 (match (vec-ref ba-v 4) ((ev/VF x) x) (_ 0.0)) 0.5)
+           (same32 (match (vec-ref ba-v 0) ((ev/VF x) x) (_ 0.0)) -0.2)
+           (not (null st0-after))
+           (same32 (match (vec-ref st0-after 0) ((ev/VF x) x) (_ 0.0)) 0.125)
+           (fx= (sc/schedout-status z0) (sc/ADSP-OK))
+           (fx= (sc/schedout-status ov) (sc/ADSP-ERR-ARG))
+           (= (vec-ref (sc/schedstate-stats (sc/schedout-state ov)) (sc/STAT-REJECTED-CALLS)) 1))))
+)
