@@ -1,0 +1,413 @@
+;;; RFC 9110 Range checked profile: slice errors, metadata, iteration, resolution,
+;;; canonical output, and allocation probes for every non-allocating entry point.
+(import range_header_checked :as r)
+
+;; Fail with a distinguishable diagnostic at the first bad assertion.
+(def- need ((ok bool) (name str)) -> i64
+  (if ok 0 (error name)))
+
+;; Copy bytes without assuming NUL termination or reading outside the string.
+(def- wire-loop ((s str) (p i64) (v !u8-vec)) -> !u8-vec
+  (if (fx< p 0) v
+    (let (((next !u8-vec) (u8-vec-set v p (byte s p)))) (wire-loop s (fx- p 1) next))))
+
+;; Make a fresh byte vector for a wire fixture.
+(def- wire ((s str)) -> u8-vec
+  (wire-loop s (fx- (len s) 1) (u8-vec-make (len s) 0)))
+
+;; Compare the entire destination, including its before/after canaries.
+(def- bytes-match? ((v &u8-vec) (s str) (p i64)) -> bool
+  (or (fx= p (len s))
+      (and (fx= (u8-vec-ref v p) (byte s p)) (bytes-match? v s (fx+ p 1)))))
+
+;; Portable byte position limit (one below the first unrepresentable fixnum).
+(def- limit () -> i64 1152921504606846975)
+
+;; Check error precedence, complete metadata reset, and adjacent non-NUL bytes.
+(def- bad-at ((text str) (p i64) (flags i64) (ml i64) (mr i64) (cap i64) (rc i64) (off i64)) -> i64
+  (let* ((v (wire (cat (if (fx= p 0) "" "Q!#") (cat text "X"))))
+         (end (fx+ p (len text)))
+         ((m !i64-vec) (r/range-validate-into v p end flags ml mr cap (i64-vec-make 14 123))))
+    (need (and (fx= (r/range-meta-rc m) rc)
+               (fx= (r/range-meta-err-off m) (if (fx< off 0) off (fx+ p off)))
+               (fx= (r/range-validate-check v p end flags ml mr cap) rc)
+               (fx= (r/range-meta-unit-off m) -1) (fx= (r/range-meta-unit-len m) 0)
+               (fx= (r/range-meta-is-bytes m) 0) (fx= (r/range-meta-range-count m) 0)
+               (fx= (r/range-meta-closed-count m) 0) (fx= (r/range-meta-open-count m) 0)
+               (fx= (r/range-meta-suffix-count m) 0) (fx= (r/range-meta-first-range-off m) -1)
+               (fx= (r/range-meta-min-start m) -1) (fx= (r/range-meta-max-end m) -1)
+               (fx= (i64-vec-ref m 12) 123) (fx= (i64-vec-ref m 13) 123))
+      (cat "error/reset " (cat text (cat " wanted " (str rc)))))))
+
+;; Exercise each error at zero and a nonzero absolute offset.
+(def- bad ((text str) (flags i64) (ml i64) (mr i64) (cap i64) (rc i64) (off i64)) -> i64
+  (bad-at text 0 flags ml mr cap rc off)
+  (bad-at text 3 flags ml mr cap rc off))
+
+;; Exact first errors including preflight, cap boundaries, and malformed delimiters.
+(def- errors () -> i64
+  (bad "bytes=0-" 128 0 2 (limit) -1 -1)
+  (bad "bytes=0-" 0 0 0 (limit) -1 -1)
+  (bad "bytes=0-" -1 99 2 (limit) -1 -1)
+  (bad "bytes=0-" 0 -1 2 (limit) -1 -1)
+  (bad "bytes=0-" 0 99 2 -1 -1 -1)
+  (bad "?what" 0 3 2 (limit) -2 3)
+  (bad "=0-" 0 99 2 (limit) -3 0)
+  (bad " bytes=0-" 0 99 2 (limit) -3 0)
+  (bad "bytes =0-" 1 99 2 (limit) -4 5)
+  (bad "bytes" 0 99 2 (limit) -4 5)
+  (bad "other=0-" 0 99 2 (limit) -5 0)
+  (bad "bytes=" 0 99 2 (limit) -6 6)
+  (bad "bytes=,0-" 0 99 2 (limit) -6 6)
+  (bad "bytes=0-," 0 99 2 (limit) -6 9)
+  (bad "bytes=0-, \t" 1 99 2 (limit) -6 11)
+  (bad "bytes=0-4, " 0 99 2 (limit) -7 10)
+  (bad "bytes=0-4, " 4 99 2 (limit) -7 10)
+  (bad "bytes=, ," 4 99 2 (limit) -6 9)
+  (bad "bytes=-" 0 99 2 (limit) -7 7)
+  (bad "bytes= 0-" 1 99 2 (limit) -7 6)
+  (bad "bytes= ,0-4" 5 99 2 (limit) -7 6)
+  (bad "bytes=/-9" 0 99 2 (limit) -7 6)
+  (bad "bytes=:-9" 0 99 2 (limit) -7 6)
+  (bad "bytes=0- 1" 1 99 2 (limit) -7 8)
+  (bad "bytes=0-1 " 0 99 2 (limit) -7 9)
+  (bad "bytes=0--1" 0 99 2 (limit) -7 8)
+  (bad "bytes=1-2;" 0 99 2 (limit) -7 9)
+  (bad "bytes=1-2\r" 1 99 2 (limit) -7 9)
+  (bad "Bytes=1" 0 99 2 (limit) -8 7)
+  (bad "bytes=1 -2" 1 99 2 (limit) -8 7)
+  (bad "bytes=00-" 0 99 2 (limit) -9 7)
+  (bad "bytes=0-01" 0 99 2 (limit) -9 9)
+  (bad "bytes=-01" 0 99 2 (limit) -9 8)
+  (bad "bytes=1152921504606846976-" 0 99 2 (limit) -10 24)
+  (bad "bytes=1152921504606846980-" 0 99 2 (limit) -10 24)
+  (bad "bytes=100-" 0 99 2 99 -10 8)
+  (bad "bytes=0-0,0-1x" 16 99 2 (limit) -7 13)
+  (bad "bytes=4-3,?," 0 99 2 (limit) -11 8)
+  (bad "bytes=4-3x" 0 99 2 (limit) -11 8)
+  (bad "bytes=-0" 0 99 2 (limit) -12 7)
+  (bad "bytes=-000" 8 99 2 (limit) -12 7)
+  (bad "bytes=0-0, ?" 0 99 1 (limit) -13 11)
+  (bad "bytes=0-0,,2-" 4 99 1 (limit) -13 11)
+  (bad "bytes=0-2,2-" 16 99 2 (limit) -14 10)
+  (bad "bytes=3-,5-6" 16 99 2 (limit) -14 9)
+  (bad "bytes=-1,-2" 64 99 2 (limit) -14 9)
+  (bad "bytes=3-4,1-2" 64 99 2 (limit) -14 10))
+
+;; Exercise invalid spans before loads, and measure the byte budget relative to start.
+(def- span-bounds () -> i64
+  (let ((v (wire "bytes=0-4")))
+    (need (fx= (r/range-validate-check v 0 10 0 99 1 (limit)) -1) "end one past buffer")
+    (need (fx= (r/range-validate-check v 9 8 0 99 1 (limit)) -1) "start exceeds end")
+    (need (fx= (r/range-validate-check v -1 9 0 99 1 (limit)) -1) "negative start")
+    (let (((m !i64-vec) (r/range-validate-into v 0 10 0 99 1 (limit) (r/range-meta-new))))
+      (need (and (fx= (r/range-meta-rc m) -1) (fx= (r/range-meta-err-off m) -1)) "invalid span metadata"))
+    (mv-let (k a b p rc) (r/range-next-spec-into v 6 10 0 (limit) t t)
+      (need (and (fx= k 0) (fx= a 0) (fx= b 0) (fx= p -1) (fx= rc -1)) "iterator invalid end"))
+    (mv-let (k a b p rc) (r/range-next-spec-into v 9 8 0 (limit) t t)
+      (need (and (fx= k 0) (fx= a 0) (fx= b 0) (fx= p -1) (fx= rc -1)) "iterator reversed span")))
+  (let ((v (wire "Q!#bytes=0-4X")))
+    (need (fx= (r/range-validate-check v 3 12 0 9 1 (limit)) 0) "relative exact max-len")
+    (need (fx= (r/range-canonical-size v 3 12 0 9 1 (limit)) 9) "relative size budget")
+    (let (((m !i64-vec) (r/range-validate-into v 3 12 0 8 1 (limit) (r/range-meta-new))))
+      (need (and (fx= (r/range-meta-rc m) -2) (fx= (r/range-meta-err-off m) 11)) "relative max-len minus one"))))
+
+;; Search a fixed, explicitly enumerated ASCII alphabet without interval predicates.
+(def- alphabet? ((s str) (p i64) (b i64)) -> bool
+  (and (fx< p (len s)) (or (fx= (byte s p) b) (alphabet? s (fx+ p 1) b))))
+
+;; Independently enumerate HTTP tchar, rather than copying the production predicates.
+(def- tchar? ((b i64)) -> bool
+  (alphabet? "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" 0 b))
+
+;; Exhaust every byte at numeric, unit-token and opaque-cell boundaries, including comma.
+(def- byte-classes ((b i64)) -> i64
+  (decreases (fx- 256 b))
+  (if (fx= b 256) 0
+    (let* ((cell (bytes-byte b))
+           (digit (and (fx>= b 48) (fx<= b 57)))
+           (first (cat "bytes=" cell "-9")) (last (cat "bytes=0-" cell))
+           (unit (cat cell "=a")) (opaque (cat "other=" cell "!"))
+           (middle (cat "other=a" cell "a"))
+           (visible (and (fx>= b 33) (fx<= b 126) (not (fx= b 44)))))
+      (need (equal (fx= (r/range-validate-check (wire first) 0 (len first) 0 99 3 (limit)) 0) digit)
+        (cat "digit first byte " (str b)))
+      (need (equal (fx= (r/range-validate-check (wire last) 0 (len last) 0 99 3 (limit)) 0) digit)
+        (cat "digit last byte " (str b)))
+      (if digit
+        (let (((m !i64-vec) (r/range-validate-into (wire first) 0 (len first) 0 99 3 (limit) (r/range-meta-new))))
+          (need (and (fx= (r/range-meta-min-start m) (fx- b 48)) (fx= (r/range-meta-max-end m) 9)) "digit value"))
+        (progn
+          (bad first 0 99 3 (limit) (if (fx= b 44) -6 -7) (if (fx= b 45) 7 6))
+          (bad last 0 99 3 (limit) (if (fx= b 44) -6 -7) (if (fx= b 44) 9 8))))
+      (need (equal (fx= (r/range-validate-check (wire unit) 0 (len unit) 2 99 3 (limit)) 0) (tchar? b))
+        (cat "token byte " (str b)))
+      (need (equal (fx= (r/range-validate-check (wire opaque) 0 (len opaque) 2 99 3 (limit)) 0) visible)
+        (cat "opaque first byte " (str b)))
+      (let (((m !i64-vec) (r/range-validate-into (wire middle) 0 (len middle) 2 99 3 (limit) (r/range-meta-new))))
+        (need (and (equal (fx= (r/range-meta-rc m) 0) (or visible (fx= b 44)))
+                   (fx= (r/range-meta-range-count m) (cond (visible 1) ((fx= b 44) 2) (t 0))))
+          (cat "opaque interior byte " (str b))))
+      (byte-classes (fx+ b 1)))))
+
+;; Each permission must open only its own syntax, and policies must remain independent.
+(def- isolated-flag ((flags i64)) -> i64
+  (need (fx= (r/range-validate-check (wire " bytes=0-4 ") 0 11 flags 99 3 (limit))
+            (if (fx= flags 1) 0 -3)) "isolated outer blanks")
+  (need (fx= (r/range-validate-check (wire "bytes=0-4 ") 0 10 flags 99 3 (limit))
+            (if (fx= flags 1) 0 -7)) "isolated trailing blank")
+  (need (fx= (r/range-validate-check (wire "other=a") 0 7 flags 99 3 (limit))
+            (if (fx= flags 2) 0 -5)) "isolated other unit")
+  (need (fx= (r/range-validate-check (wire "bytes=,0-4") 0 10 flags 99 3 (limit))
+            (if (fx= flags 4) 0 -6)) "isolated empty member")
+  (need (fx= (r/range-validate-check (wire "bytes=05-9") 0 10 flags 99 3 (limit))
+            (if (fx= flags 8) 0 -9)) "isolated leading zero")
+  (need (fx= (r/range-validate-check (wire "bytes=-0") 0 8 flags 99 3 (limit))
+            (if (fx= flags 32) 0 -12)) "isolated zero suffix")
+  (need (fx= (r/range-validate-check (wire "bytes=3-4,1-2") 0 13 flags 99 3 (limit))
+            (if (or (fx= flags 16) (fx= flags 64)) -14 0)) "isolated ascending policy")
+  (need (fx= (r/range-validate-check (wire "bytes=-1,-2") 0 11 flags 99 3 (limit))
+            (if (fx= flags 64) -14 0)) "isolated suffix overlap"))
+
+;; Pin every exported flag by name and exercise each bit alone, plus the strict default.
+(def- flags () -> i64
+  (need (and (fx= (r/FLAG-NONE) 0) (fx= (r/FLAG-ALLOW-OWS) 1)
+             (fx= (r/FLAG-ALLOW-OTHER-UNIT) 2) (fx= (r/FLAG-ALLOW-EMPTY-ELEMENTS) 4)
+             (fx= (r/FLAG-ALLOW-LEADING-ZEROS) 8) (fx= (r/FLAG-REQUIRE-ASCENDING) 16)
+             (fx= (r/FLAG-ALLOW-ZERO-SUFFIX) 32) (fx= (r/FLAG-REJECT-OVERLAP) 64)) "exported flag values")
+  (isolated-flag 0)
+  (isolated-flag 1)
+  (isolated-flag 2)
+  (isolated-flag 4)
+  (isolated-flag 8)
+  (isolated-flag 16)
+  (isolated-flag 32)
+  (isolated-flag 64)
+  (need (fx= (r/range-validate-check (wire "bytes=0-4") 0 9 127 99 3 (limit)) 0) "all seven flags accepted"))
+
+;; Metadata for mixed forms, success-to-failure reuse, and short meta canaries.
+(def- metadata () -> i64
+  (let* ((s "? \tByTeS=0-499 , -500, 9500- \t!") (v (wire s)) (end (fx- (len s) 1))
+         ((fresh !i64-vec) (r/range-meta-new))
+         ((m !i64-vec) (r/range-validate-into v 1 end 1 99 3 9999 fresh)))
+    (need (and (fx= (r/range-meta-len) 12) (fx= (r/range-meta-rc m) 0)
+               (fx= (r/range-meta-err-off m) -1) (fx= (r/range-meta-unit-off m) 3)
+               (fx= (r/range-meta-unit-len m) 5) (fx= (r/range-meta-is-bytes m) 1)
+               (fx= (r/range-meta-range-count m) 3) (fx= (r/range-meta-closed-count m) 1)
+               (fx= (r/range-meta-open-count m) 1) (fx= (r/range-meta-suffix-count m) 1)
+               (fx= (r/range-meta-first-range-off m) 9) (fx= (r/range-meta-min-start m) 0)
+               (fx= (r/range-meta-max-end m) 9999) (r/range-valid? v 1 end 1 99 3 9999)) "mixed metadata")
+    (let (((reset !i64-vec) (r/range-validate-into v -1152921504606846976 end 1 99 3 9999 m)))
+      (need (and (fx= (r/range-meta-rc reset) -1) (fx= (r/range-meta-range-count reset) 0)
+                 (fx= (r/range-meta-max-end reset) -1)) "reuse reset"))
+    (let (((short !i64-vec) (r/range-validate-into v 1 end 1 99 3 9999 (i64-vec-make 11 42))))
+      (need (and (fx= (r/range-meta-rc short) -1) (fx= (i64-vec-ref short 0) 42)
+                 (fx= (i64-vec-ref short 10) 42)) "short untouched")))
+  (let* ((s "bytes=50-60,10-20,30-40")
+         ((m !i64-vec) (r/range-validate-into (wire s) 0 (len s) 0 99 3 (limit) (r/range-meta-new))))
+    (need (and (fx= (r/range-meta-rc m) 0) (fx= (r/range-meta-range-count m) 3)
+               (fx= (r/range-meta-min-start m) 10) (fx= (r/range-meta-max-end m) 60)) "unordered extrema"))
+  (let (((m !i64-vec) (r/range-validate-into (wire "bytes=-7") 0 8 0 8 1 7 (r/range-meta-new))))
+    (need (and (fx= (r/range-meta-rc m) 0) (fx= (r/range-meta-range-count m) 1)
+               (fx= (r/range-meta-open-count m) 0) (fx= (r/range-meta-suffix-count m) 1)
+               (fx= (r/range-meta-min-start m) -1) (fx= (r/range-meta-max-end m) -1)) "suffix-only metadata")))
+
+;; Check all three fields returned by a concrete spec, including invalid input.
+(def- resolved ((kind i64) (a i64) (b i64) (len1 i64) (lo i64) (hi i64) (status i64)) -> i64
+  (mv-let (x y ok) (r/range-resolve-spec-into kind a b len1)
+    (need (and (fx= x lo) (fx= y hi) (fx= ok status)) "resolve-spec")))
+
+;; Check full-set status, exact error position and satisfiable member count.
+(def- resolve-set ((s str) (flags i64) (length i64) (status i64) (off i64) (count i64)) -> i64
+  (mv-let (rc at n) (r/range-resolve-set-into (wire s) 0 (len s) flags 99 9 (limit) length)
+    (need (and (fx= rc status) (fx= at off) (fx= n count)) (cat "resolve-set " s))))
+
+;; Check resolved clipping, ordered absolute intervals and deferred suffix overlap.
+(def- resolution () -> i64
+  (resolved 1 0 499 100 0 99 1)
+  (resolved 1 100 499 100 -1 -1 0)
+  (resolved 1 99 99 100 99 99 1)
+  (resolved 1 3 10 10 3 9 1)
+  (resolved 1 2 1 100 -1 -1 -1)
+  (resolved 2 10 0 100 10 99 1)
+  (resolved 2 10 1 100 -1 -1 -1)
+  (resolved 2 10 0 10 -1 -1 0)
+  (resolved 3 500 0 100 0 99 1)
+  (resolved 3 100 0 100 0 99 1)
+  (resolved 3 1 0 100 99 99 1)
+  (resolved 3 0 0 100 -1 -1 0)
+  (resolved 3 1 0 0 -1 -1 1)
+  (resolved 3 0 0 0 -1 -1 0)
+  (resolved 2 0 0 0 -1 -1 0)
+  (resolved 4 1 0 5 -1 -1 -1)
+  (resolved 3 1 0 -1 -1 -1 -1)
+  (resolve-set "bytes=100-200,700-,-0" 32 100 416 -1 0)
+  (resolve-set "bytes=100-200,700-,-1" 0 100 206 -1 1)
+  (resolve-set "bytes=0-4,-5" 64 10 206 -1 2)
+  (resolve-set "bytes=-5,0-4" 64 10 206 -1 2)
+  (resolve-set "bytes=0-4,-5" 64 9 -14 10 0)
+  (resolve-set "bytes=-5,0-4" 64 9 -14 9 0)
+  (resolve-set "bytes=0-4,20-,-3" 64 10 206 -1 2)
+  (resolve-set "bytes=0-,-1" 64 10 -14 9 0)
+  (resolve-set "bytes=0-,-1" 16 10 206 -1 2)
+  (resolve-set "bytes=-1,-2" 64 0 200 -1 2)
+  (resolve-set "bytes=0-,-0" 32 0 416 -1 0)
+  (resolve-set "bytes=-1,-2" 64 1 -14 9 0)
+  (resolve-set "bytes=-0,-1" 96 1 206 -1 1)
+  (resolve-set "foo=a" 2 10 -5 0 0)
+  (mv-let (rc at n) (r/range-resolve-set-into (wire "bytes=1-,-1") 0 11 64 99 4 3 10)
+    (need (and (fx= rc -14) (fx= at 9) (fx= n 0)) "an open range resolves beyond position cap")))
+
+;; Check each yielded spec/cursor and error using the public iterator.
+(def- step ((v &u8-vec) (p i64) (flags i64) (bytes? bool) (first? bool)
+            (kind i64) (a i64) (b i64) (next i64) (rc i64)) -> i64
+  (mv-let (k x y q status) (r/range-next-spec-into v p (u8-vec-len v) flags (limit) bytes? first?)
+    (need (and (fx= k kind) (fx= x a) (fx= y b) (fx= q next) (fx= status rc)) "iterator mismatch") q))
+
+;; Iterate a mixed field and exercise terminal comma in strict/permissive modes.
+(def- iteration () -> i64
+  (let* ((v (wire "bytes=1-2, -5, 9-"))
+         (q (step v 6 0 t t 1 1 2 10 0))
+         (s (step v q 0 t nil 3 5 0 14 0))
+         (end (step v s 0 t nil 2 9 0 -1 0)))
+    (step v end 0 t nil 0 0 0 -1 0))
+  (let* ((v (wire "0-,")) (p (step v 0 0 t t 2 0 0 3 0)))
+    (step v p 0 t nil 0 0 0 3 -6)
+    (step v p 4 t nil 0 0 0 -1 0)
+    (step v -1 128 t nil 0 0 0 -1 -1)
+    (step v -1 0 t t 0 0 0 -1 -1))
+  (let ((v (wire "x!=,,ab! , ~")))
+    (step v 3 1 nil t 0 0 0 -1 -1)
+    (step v 3 6 nil t 4 5 8 10 0)
+    (step v 10 6 nil nil 4 11 12 -1 0)))
+
+;; Single-spec room checks and exact bytes, including the maximum decimal value.
+(def- spec-output () -> i64
+  (need (fx= (r/range-spec-size 1 (limit) (limit)) 39) "max decimal width")
+  (need (fx= (r/range-spec-size 3 0 0) 2) "zero suffix emit size")
+  (need (fx= (r/range-emit-spec-check -1 4 1 0 1) -1) "negative wp")
+  (need (fx= (r/range-emit-spec-check 5 4 1 0 1) -1) "oversized wp")
+  (need (fx= (r/range-emit-spec-check 4 4 1 0 1) -2) "wp at end is not out of bounds")
+  (need (fx= (r/range-emit-spec-check 2 4 1 0 1) -2) "room minus one")
+  (need (fx= (r/range-emit-spec-check 1 4 1 0 1) 4) "exact room")
+  (let* (((sentinel !u8-vec) (u8-vec-make 4 35))
+         ((a !u8-vec) (r/range-emit-spec-into sentinel -1 1 0 1))
+         ((b !u8-vec) (r/range-emit-spec-into a 5 1 0 1))
+         ((c !u8-vec) (r/range-emit-spec-into b 2 1 0 1))
+         ((d !u8-vec) (r/range-emit-spec-into c 1 1 2 1)))
+    (need (bytes-match? d "####" 0) "spec failures touched dst")
+    (let (((out !u8-vec) (r/range-emit-spec-into d 1 1 0 1)))
+      (need (bytes-match? out "#0-1" 0) "exact fit spec")))
+  (let (((out !u8-vec) (r/range-emit-spec-into (u8-vec-make 20 35) 0 3 (limit) 0)))
+    (need (bytes-match? out "-1152921504606846975" 0) "max decimal output")))
+
+;; Check widths and literal ASCII at every decimal boundary in all three spec forms.
+(def- decimal-output ((n i64) (digits str)) -> i64
+  (let* ((closed (cat "#" digits "-" digits "#")) (size (fx- (len closed) 2))
+         ((out !u8-vec) (r/range-emit-spec-into (u8-vec-make (len closed) 35) 1 1 n n)))
+    (need (fx= (r/range-spec-size 1 n n) size) (cat "decimal closed size " digits))
+    (need (fx= (r/range-emit-spec-check 1 (fx+ size 1) 1 n n) (fx+ size 1)) "decimal exact room")
+    (need (bytes-match? out closed 0) (cat "decimal closed ASCII " digits)))
+  (let* ((open (cat "#" digits "-#"))
+         ((out !u8-vec) (r/range-emit-spec-into (u8-vec-make (len open) 35) 1 2 n 0)))
+    (need (fx= (r/range-spec-size 2 n 0) (fx+ (len digits) 1)) "decimal open size")
+    (need (bytes-match? out open 0) (cat "decimal open ASCII " digits)))
+  (let* ((suffix (cat "#-" digits "#"))
+         ((out !u8-vec) (r/range-emit-spec-into (u8-vec-make (len suffix) 35) 1 3 n 0)))
+    (need (fx= (r/range-spec-size 3 n 0) (fx+ (len digits) 1)) "decimal suffix size")
+    (need (bytes-match? out suffix 0) (cat "decimal suffix ASCII " digits))))
+
+;; Check whole-field canonical output and status with the exact caller-provided size.
+(def- canonical ((source str) (flags i64) (expected str)) -> i64
+  (let* ((v (wire source)) (end (len source)) (width (len expected)) (dlen (fx+ width 1))
+         (size (r/range-canonical-size v 0 end flags 99 20 (limit))))
+    (need (fx= size width) "canonical size")
+    (need (fx= (r/range-emit-canonical-check v 0 end flags 99 20 (limit) 1 dlen size) dlen) "exact fit canonical")
+    (need (fx= (r/range-emit-canonical-check v 0 end flags 99 20 (limit) 2 dlen size) -2) "canonical short room")
+    (need (fx= (r/range-emit-canonical-check v 0 end flags 99 20 (limit) -1 dlen size) -1) "canonical negative wp")
+    (need (fx= (r/range-emit-canonical-check v 0 end flags 99 20 (limit) (fx+ dlen 1) dlen size) -1) "canonical wp > len")
+    (need (fx= (r/range-emit-canonical-check v 0 end flags 99 20 (limit) 0 dlen (fx- size 1)) -1) "claimed size minus one")
+    (need (fx= (r/range-emit-canonical-check v 0 end flags 99 20 (limit) 0 dlen (fx+ size 1)) -1) "claimed size plus one")
+    (let* (((dst !u8-vec) (u8-vec-make dlen 35))
+           ((a !u8-vec) (r/range-emit-canonical-into v 0 end flags 99 20 (limit) dst -1 size))
+           ((b !u8-vec) (r/range-emit-canonical-into v 0 end flags 99 20 (limit) a (fx+ dlen 1) size))
+           ((c !u8-vec) (r/range-emit-canonical-into v 0 end flags 99 20 (limit) b 2 size))
+           ((d !u8-vec) (r/range-emit-canonical-into v 0 end flags 99 20 (limit) c 0 (fx- size 1)))
+           ((too-large !u8-vec) (r/range-emit-canonical-into v 0 end flags 99 20 (limit) d 0 (fx+ size 1)))
+           ((e !u8-vec) (r/range-emit-canonical-into v 0 end flags 0 20 (limit) too-large 0 size)))
+      (need (fx= (u8-vec-sum e) (fx* 35 dlen)) "canonical failure touched dst")
+      (let (((out !u8-vec) (r/range-emit-canonical-into v 0 end flags 99 20 (limit) e 1 size)))
+        (need (bytes-match? out (cat "#" expected) 0) "canonical output")))))
+
+;; Detect any foreign i64 boxing, or loss of a slot's distinct accessor value.
+(def- sum-slots ((m &i64-vec)) -> i64
+  (fx+ (fx+ (fx+ (r/range-meta-rc m) (r/range-meta-err-off m))
+            (fx+ (r/range-meta-unit-off m) (r/range-meta-unit-len m)))
+       (fx+ (fx+ (fx+ (r/range-meta-is-bytes m) (r/range-meta-range-count m))
+                 (fx+ (r/range-meta-closed-count m) (r/range-meta-open-count m)))
+            (fx+ (fx+ (r/range-meta-suffix-count m) (r/range-meta-first-range-off m))
+                 (fx+ (r/range-meta-min-start m) (r/range-meta-max-end m))))))
+
+;; Exercise all accessor entry points and all allocation-free API families per iteration.
+(def- gc-loop ((n i64) (v &u8-vec) (foreign-hi &i64-vec) (foreign-lo &i64-vec)
+               (m !i64-vec) (dst !u8-vec) (sum i64)) -> i64
+  (if (fx= n 0) sum
+    (let* (((bad !i64-vec) (r/range-validate-into v -1152921504606846976 11 0 99 2 (limit) m))
+           (fail (r/range-meta-rc bad))
+           ((good !i64-vec) (r/range-validate-into v 0 11 0 99 2 (limit) bad))
+           (status (r/range-validate-check v 0 11 0 99 2 (limit)))
+           (sz (r/range-canonical-size v 0 11 0 99 2 (limit)))
+           (ss (r/range-spec-size 3 1 0))
+           (sc (r/range-emit-spec-check 0 11 3 1 0))
+           (cc (r/range-emit-canonical-check v 0 11 0 99 2 (limit) 0 11 sz))
+           ((out !u8-vec) (r/range-emit-spec-into dst 0 3 1 0))
+           (d0 (u8-vec-ref out 0))
+           ((out1 !u8-vec) (r/range-emit-canonical-into v 0 11 0 99 2 (limit) out 0 sz)))
+      (mv-let (kind a b next rc) (r/range-next-spec-into v 6 11 0 (limit) t t)
+        (mv-let (lo hi sat) (r/range-resolve-spec-into kind a b 10)
+          (mv-let (response off count) (r/range-resolve-set-into v 0 11 0 99 2 (limit) 10)
+            (if (and (fx= fail -1) (fx= status 0) (fx= sz 11) (fx= ss 2) (fx= sc 2) (fx= cc 11)
+                     (fx= d0 45) (fx= (u8-vec-ref out1 0) 98) (fx= rc 0) (fx= next -1)
+                     (fx= lo 0) (fx= hi 9) (fx= sat 1) (fx= response 206) (fx= off -1) (fx= count 1)
+                     (fx= (sum-slots foreign-hi) -12) (fx= (sum-slots foreign-lo) -12)
+                     (fx= (sum-slots good) 1012))
+              (gc-loop (fx- n 1) v foreign-hi foreign-lo good out1 (fx+ sum 1)) -1)))))))
+
+;; Same setup at zero and nonzero iterations; the runner compares ALLOC_BYTES.
+(def gc-probe ((n i64)) -> i64
+  (gc-loop n (wire "bytes=0-999") (i64-vec-make 12 9223372036854775807)
+    (i64-vec-make 12 -9223372036854775808) (r/range-meta-new) (u8-vec-make 11 0) 0))
+
+;; Use the same stdout as the long probe: formatting different integers can allocate.
+(def gc-probe-0 () -> i64 (fx+ 1000 (gc-probe 0)))
+
+;; Run the same fixture setup plus 1000 complete API iterations.
+(def gc-probe-1000 () -> i64 (gc-probe 1000))
+
+;; A pure root for native and cross-target package checks.
+(def main () -> str
+  (errors)
+  (span-bounds)
+  (byte-classes 0)
+  (flags)
+  (metadata)
+  (resolution)
+  (iteration)
+  (spec-output)
+  (decimal-output 9 "9")
+  (decimal-output 10 "10")
+  (decimal-output 99 "99")
+  (decimal-output 100 "100")
+  (decimal-output 999 "999")
+  (decimal-output 1000 "1000")
+  (decimal-output 9999 "9999")
+  (decimal-output 10000 "10000")
+  (decimal-output 10000000 "10000000")
+  (decimal-output 10000000000 "10000000000")
+  (canonical "bytes=0-10,100-1000" 0 "bytes=0-10,100-1000")
+  (canonical " \tByTeS=,,000-0009 , -005, 018-,\t" 13 "bytes=0-9,-5,18-")
+  (canonical "X-Foo=a=?! , zz" 2 "X-Foo=a=?!,zz")
+  (need (fx= (r/range-validate (wire "bytes=1152921504606846975-") 0 26 0 26 1 (limit)) 0) "fixnum max accepted")
+  (need (fx= (r/range-validate (wire "bytes=0-0") 0 9 0 9 1 0) 0) "zero cap accepts position zero")
+  (need (fx= (gc-probe 1) 1) "allocation-probe correctness")
+  "RANGE_HEADER_CHECKED_OK ALL_TESTS_PASSED")

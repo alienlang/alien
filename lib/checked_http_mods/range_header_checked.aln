@@ -1,0 +1,542 @@
+;;; RFC 9110 sections 14.1.1-14.1.2, checked Range field VALUE (not a header line).
+;;; Strict profile: bytes is case-insensitive. Unlike RFC 9110 section 5.6.1.2,
+;;; empty list members are refused by default; flag 4 ignores them but requires
+;;; a nonempty set. Leading zeros are valid RFC decimal syntax but require flag 8.
+;;; The valid RFC syntax '-0' is unsatisfiable and requires flag 32 here.
+;;; Outer SP/HTAB requires flag 1. SP/HTAB around commas is accepted after a
+;;; nonempty member or a comma, not directly after '=' or inside a byte spec.
+;;; Thus 'bytes= ,0-4' returns -7 at offset 6 even with flags 1 and 4 combined.
+;;; Compared with http1, http_cond, and static_bundle, which accept 'bytes=-0',
+;;; 'bytes=05-9', outer blanks, and 'bytes= 0-4', these defaults are stricter.
+;;; A custom token unit opts into opaque, nonempty VCHAR cells excluding comma;
+;;; byte-range policy and resolution do not apply to custom units.
+;;;
+;;; Errors: -1 invalid arguments/flags/short meta; -2 byte or destination budget;
+;;; -3 expected token unit; -4 expected '='; -5 unsupported unit; -6 empty list
+;;; cell or set; -7 expected byte position or list separator (also invalid opaque
+;;; byte); -8 expected '-'; -9 leading zero; -10 position limit; -11 reversed
+;;; closed interval; -12 zero suffix; -13 range count limit; -14 order/overlap.
+;;; Offsets are absolute, including one-past-end for missing input; -1 has no
+;;; offset. -2 points at start+max-len for a source budget (destination room has
+;;; no source offset). -3 points at the first expected token byte; -4 at the
+;;; expected '='; -5 at the unit start. -6 points at the empty cell's comma/EOF
+;;; (at EOF for an entirely ignored empty set). -7 points at the expected digit,
+;;; the invalid opaque byte, the first byte after a member before OWS skipping,
+;;; or the first blank after a final comma when trailing OWS lacks flag 1.
+;;; -8 points at the expected '-'; -9 at the second digit of a leading-zero run;
+;;; -10 at the first digit exceeding the cap; -11 at the last-position start,
+;;; not its terminator: 'bytes=4-3x' returns -11 at offset 8 before the bad 'x'.
+;;; -12 points at the suffix digit start; -13 at the nonempty cell start after
+;;; comma OWS; -14 at the offending member start. The byte budget precedes syntax,
+;;; the count budget precedes member syntax, and order/overlap follows grammar.
+;;; Reversed closed intervals are checked before their following separator.
+;;;
+;;; Validation scans once with scalar accumulators and commits meta only at exit.
+;;; A short meta is untouched; slots 12+ are untouched. Failures clear all
+;;; projections (offsets/extrema -1, lengths/counts 0). On success min-start
+;;; and max-end describe only closed/open ranges; open ends use max-byte-pos.
+;;; The ascending and overlap policies both require ordered, disjoint closed/open
+;;; intervals. The overlap policy also rejects multiple positive suffixes on the
+;;; wire. With a concrete length it checks suffix intersections exactly for this
+;;; ordered profile, without sorting or retaining ranges. Custom units are not
+;;; candidates for 206; callers must ignore unsupported Range fields as required
+;;; by RFC 9110. The concrete classifier returns 206/416, or 200 (ignore Range)
+;;; for a positive suffix on an empty representation, which RFC 9110 calls
+;;; satisfiable even though no concrete interval can be emitted here. It
+;;; does not evaluate request method, preconditions, or other response policy.
+(module range_header_checked
+  (export FLAG-NONE FLAG-ALLOW-OWS FLAG-ALLOW-OTHER-UNIT FLAG-ALLOW-EMPTY-ELEMENTS
+          FLAG-ALLOW-LEADING-ZEROS FLAG-REQUIRE-ASCENDING FLAG-ALLOW-ZERO-SUFFIX FLAG-REJECT-OVERLAP
+          range-meta-len range-meta-new range-meta-rc range-meta-err-off
+          range-meta-unit-off range-meta-unit-len range-meta-is-bytes range-meta-range-count
+          range-meta-closed-count range-meta-open-count range-meta-suffix-count
+          range-meta-first-range-off range-meta-min-start range-meta-max-end
+          range-validate-into range-validate-check range-validate range-valid?
+          range-next-spec-into range-resolve-spec-into range-resolve-set-into
+          range-spec-size range-emit-spec-check range-emit-spec-into
+          range-canonical-size range-emit-canonical-check range-emit-canonical-into)
+
+  ;; Strict bytes profile, without an ordering requirement.
+  (def FLAG-NONE () -> i64 0)
+
+  ;; Accept leading and trailing SP/HTAB around the whole field value.
+  (def FLAG-ALLOW-OWS () -> i64 1)
+
+  ;; Accept opaque cells for a non-bytes token unit.
+  (def FLAG-ALLOW-OTHER-UNIT () -> i64 2)
+
+  ;; Ignore empty comma-list cells, but still require a nonempty set.
+  (def FLAG-ALLOW-EMPTY-ELEMENTS () -> i64 4)
+
+  ;; Accept decimal runs with redundant leading zeros.
+  (def FLAG-ALLOW-LEADING-ZEROS () -> i64 8)
+
+  ;; Require closed/open intervals in strictly disjoint increasing order.
+  (def FLAG-REQUIRE-ASCENDING () -> i64 16)
+
+  ;; Accept zero suffixes as unsatisfiable, not as empty concrete intervals.
+  (def FLAG-ALLOW-ZERO-SUFFIX () -> i64 32)
+
+  ;; Require ascending absolute intervals and reject suffix overlap.
+  (def FLAG-REJECT-OVERLAP () -> i64 64)
+
+  ;; Largest portable signed fixnum.
+  (def- max-pos () -> i64 1152921504606846975)
+
+  ;; Check the header span and configuration before any offset subtraction or byte load.
+  (def- bounds? ((n i64) (start i64) (end i64) (flags i64) (cap i64)) -> bool
+    (and (fixnump start) (fixnump end) (fixnump flags) (fixnump cap)
+         (fx>= start 0) (fx<= start end) (fx<= end n)
+         (fx>= flags 0) (fx<= flags 127) (fx>= cap 0)))
+
+  ;; Test a bit in a validated flag word.
+  (def- allows? ((flags i64) (mask i64)) -> bool
+    (not (fx= (fxand flags mask) 0)))
+
+  ;; ASCII OWS is exactly SP or HTAB, not general whitespace.
+  (def- ows? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; ASCII decimal digit; the sentinel used at end of input is never a digit.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; HTTP tchar (RFC 9110 section 5.6.2).
+  (def- token? ((b i64)) -> bool
+    (let ((lower (fxor b 32)))
+      (or (digit? b) (and (fx>= lower 97) (fx<= lower 122))
+          (fx= b 33) (and (fx>= b 35) (fx<= b 39)) (fx= b 42) (fx= b 43)
+          (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96)
+          (fx= b 124) (fx= b 126))))
+
+  ;; Read a byte from a preflighted span; use 0 at EOF without touching a sentinel.
+  (def- peek ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (fx< p end) (u8-vec-ref buf p) 0))
+
+  ;; Skip only SP/HTAB and return the already loaded next byte.
+  (def- skip-ows ((buf &u8-vec) (p i64) (end i64) (b i64)) -> (values i64 i64)
+    (decreases (fx- end p))
+    (if (ows? b)
+      (let ((q (fx+ p 1))) (skip-ows buf q end (peek buf q end)))
+      (values p b)))
+
+  ;; Read the token and '=' without revisiting it for the bytes comparison.
+  (def- scan-unit ((buf &u8-vec) (p i64) (end i64) (b i64) (start i64) (prefix? bool)) -> (values i64 i64)
+    (decreases (fx- end p))
+    (let ((n (fx- p start)))
+      (cond
+        ((and (fx= b 61) (fx> n 0)) (values p (if (and prefix? (fx= n 5)) 1 0)))
+        ((not (token? b)) (values p (if (fx= n 0) -3 -4)))
+        (t (let ((q (fx+ p 1)))
+            (scan-unit buf q end (peek buf q end) start
+              (and prefix? (fx< n 5) (fx= (fxor b 32) (byte "bytes" n)))))))))
+
+  ;; Check the bounded decimal before multiplying, retaining the canonical width
+  ;; (all-zero runs have width one) and the already loaded terminator.
+  (def- decimal-rest ((buf &u8-vec) (p i64) (end i64) (b i64) (cap i64) (n i64) (width i64))
+    -> (values i64 i64 i64 i64)
+    (decreases (fx- end p))
+    (if (not (digit? b)) (values n p b width)
+      (let ((d (fx- b 48)))
+        (if (or (fx> n 115292150460684697)
+                (and (fx= n 115292150460684697) (fx> d 5))) (values -10 p b 0)
+          (let ((n1 (fx+ (fx* n 10) d)))
+            (if (fx> n1 cap) (values -10 p b 0)
+              (let ((q (fx+ p 1)))
+                (decimal-rest buf q end (peek buf q end) cap n1 (if (fx= n 0) 1 (fx+ width 1))))))))))
+
+  ;; Peel the first digit to reject leading zeros outside the numeric hot loop.
+  (def- scan-decimal ((buf &u8-vec) (p i64) (end i64) (b i64) (flags i64) (cap i64))
+    -> (values i64 i64 i64 i64)
+    (if (not (digit? b)) (values -7 p b 0)
+      (let ((d (fx- b 48)))
+        (if (fx> d cap) (values -10 p b 0)
+          (let* ((q (fx+ p 1)) (c (peek buf q end)))
+            (if (and (fx= d 0) (digit? c) (not (allows? flags 8))) (values -9 q c 0)
+              (decimal-rest buf q end c cap d 1)))))))
+
+  ;; Scan a custom cell without interpreting its unit-specific grammar.
+  (def- scan-opaque ((buf &u8-vec) (p i64) (end i64) (b i64)) -> (values i64 i64)
+    (decreases (fx- end p))
+    (if (and (fx>= b 33) (fx<= b 126) (not (fx= b 44)))
+      (let ((q (fx+ p 1))) (scan-opaque buf q end (peek buf q end)))
+      (values p b)))
+
+  ;; Accept only comma or end after a complete cell. Interior OWS is not a separator.
+  (def- member-end ((buf &u8-vec) (p i64) (end i64) (b i64) (flags i64)) -> (values i64 i64 i64)
+    (mv-let (q c) (skip-ows buf p end b)
+      (cond
+        ((fx= c 44) (values (fx+ q 1) 0 -1))
+        ((and (fx= q end) (or (fx= q p) (allows? flags 1))) (values -1 0 -1))
+        (t (values -1 -7 p)))))
+
+  ;; Publish one parsed cell only after accepting its following separator.
+  (def- member-done ((buf &u8-vec) (p i64) (end i64) (b i64) (flags i64) (at i64)
+                    (kind i64) (a i64) (v i64) (width i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (mv-let (next rc off) (member-end buf p end b flags)
+      (if (fx= rc 0) (values kind a v next at width 0) (values 0 0 0 -1 off 0 rc))))
+
+  ;; Parse the three byte-range forms, retaining no digit or member buffers.
+  (def- byte-member ((buf &u8-vec) (p i64) (end i64) (b i64) (flags i64) (cap i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64)
+    (if (fx= b 45)
+      (let ((q (fx+ p 1)))
+        (mv-let (n stop c w) (scan-decimal buf q end (peek buf q end) flags cap)
+          (cond
+            ((fx< n 0) (values 0 0 0 -1 stop 0 n))
+            ((and (fx= n 0) (not (allows? flags 32))) (values 0 0 0 -1 q 0 -12))
+            (t (member-done buf stop end c flags p 3 n 0 (fx+ w 1))))))
+      (mv-let (a dash c wa) (scan-decimal buf p end b flags cap)
+        (cond
+          ((fx< a 0) (values 0 0 0 -1 dash 0 a))
+          ((not (fx= c 45)) (values 0 0 0 -1 dash 0 -8))
+          (t (let* ((q (fx+ dash 1)) (d (peek buf q end)))
+               (if (or (fx= q end) (fx= d 44) (ows? d))
+                 (member-done buf q end d flags p 2 a 0 (fx+ wa 1))
+                 (mv-let (v stop e wv) (scan-decimal buf q end d flags cap)
+                   (cond
+                     ((fx< v 0) (values 0 0 0 -1 stop 0 v))
+                     ((fx< v a) (values 0 0 0 -1 q 0 -11))
+                     (t (member-done buf stop end e flags p 1 a v (fx+ (fx+ wa wv) 1))))))))))))
+
+  ;; Parse a list cell (including empties). A budget failure wins at the start of
+  ;; a nonempty cell, and ignored cells never consume the range budget.
+  (def- scan-member ((buf &u8-vec) (p i64) (end i64) (flags i64) (cap i64)
+                     (bytes? bool) (after-comma? bool) (room? bool)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (let ((b (peek buf p end)))
+      (mv-let (q c) (if after-comma? (skip-ows buf p end b) (values p b))
+        (cond
+          ((or (fx= c 44) (fx= q end))
+           (cond
+             ((and (fx= q end) (fx> q p) (not (allows? flags 1))) (values 0 0 0 -1 p 0 -7))
+             ((not (allows? flags 4)) (values 0 0 0 -1 q 0 -6))
+             (t (values 0 0 0 (if (fx= q end) -1 (fx+ q 1)) q 0 0))))
+          ((not room?) (values 0 0 0 -1 q 0 -13))
+          (bytes? (byte-member buf q end c flags cap))
+          (t (mv-let (stop b1) (scan-opaque buf q end c)
+               (if (fx= q stop) (values 0 0 0 -1 q 0 -7)
+                 (member-done buf stop end b1 flags q 4 q stop (fx- stop q)))))))))
+
+  ;; Validate one field prefix and report (unit-offset, '=' offset, is-bytes, rc).
+  (def- header ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-ranges i64) (cap i64))
+    -> (values i64 i64 i64 i64)
+    (cond
+      ((not (and (bounds? (u8-vec-len buf) start end flags cap)
+                 (fixnump max-len) (fx>= max-len 0) (fixnump max-ranges) (fx> max-ranges 0)))
+       (values -1 -1 0 -1))
+      ((fx> (fx- end start) max-len) (values -1 (fx+ start max-len) 0 -2))
+      (t (let ((b (peek buf start end)))
+           (mv-let (u c) (if (allows? flags 1) (skip-ows buf start end b) (values start b))
+             (mv-let (eqp k) (scan-unit buf u end c u t)
+               (cond
+                 ((fx< k 0) (values u eqp 0 k))
+                 ((and (fx= k 0) (not (allows? flags 2))) (values u u 0 -5))
+                 (t (values u eqp k 0)))))))))
+
+  ;; A concrete inclusive end, or -1 if this absolute interval is unsatisfiable.
+  (def- concrete-end ((a i64) (b i64) (length i64)) -> i64
+    (cond
+      ((fx>= a length) -1)
+      ((fx>= b length) (fx- length 1))
+      (t b)))
+
+  ;; Resolve a positive suffix by clamping its start to zero.
+  (def- suffix-start ((n i64) (length i64)) -> i64
+    (if (fx>= n length) 0 (fx- length n)))
+
+  ;; Validate/size/resolve in one forward walk. length=-1 means no representation
+  ;; is known. Track the greatest satisfiable absolute end and least suffix start.
+  (def- scan-set ((buf &u8-vec) (p i64) (end i64) (flags i64) (cap i64) (max-ranges i64)
+                  (bytes? bool) (after-comma? bool) (length i64) (first i64) (count i64)
+                  (closed i64) (open i64) (suffix i64) (lo i64) (hi i64) (size i64)
+                  (found i64) (real-hi i64) (suffix-lo i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (decreases (if (fx< p 0) 0 (fx+ (fx- end p) 1)))
+    (if (fx< p 0)
+      (if (fx= count 0) (values -6 end 0 0 0 -1 -1 0)
+        (values 0 first (if bytes? closed count) open suffix lo hi (if (fx< length 0) size found)))
+      (mv-let (kind a b next at width rc) (scan-member buf p end flags cap bytes? after-comma? (fx< count max-ranges))
+        (cond
+          ((fx< rc 0) (values rc at 0 0 0 -1 -1 0))
+          ((fx= kind 0) (scan-set buf next end flags cap max-ranges bytes? t length first count
+                          closed open suffix lo hi size found real-hi suffix-lo))
+          (t (let* ((abs? (fx<= kind 2))
+                    (upper (if (fx= kind 2) cap b))
+                    (positive-suffix? (and (fx= kind 3) (fx> a 0)))
+                    (live-suffix? (and positive-suffix? (not (fx= length 0))))
+                    (new-slo (if live-suffix? (if (fx< length 0) 0 (suffix-start a length)) -1))
+                    (new-hi (if (and abs? (fx>= length 0))
+                              (concrete-end a (if (fx= kind 2) (max-pos) b) length) -1)))
+               (if (or (and abs? (allows? flags 80) (fx<= a hi))
+                       (and (allows? flags 64)
+                            (or (and live-suffix? (or (fx>= suffix-lo 0) (fx>= real-hi new-slo)))
+                                (and (fx>= suffix-lo 0) (fx>= new-hi suffix-lo)))))
+                 (values -14 at 0 0 0 -1 -1 0)
+                 (scan-set buf next end flags cap max-ranges bytes? t length
+                   (if (fx= count 0) at first) (fx+ count 1)
+                   (if (fx= kind 1) (fx+ closed 1) closed) (if (fx= kind 2) (fx+ open 1) open)
+                   (if (fx= kind 3) (fx+ suffix 1) suffix)
+                   (if (and abs? (or (fx< lo 0) (fx< a lo))) a lo)
+                   (if (and abs? (fx> upper hi)) upper hi)
+                   (fx+ size (fx+ width (if (fx= count 0) 0 1)))
+                   (if (or (fx>= new-hi 0) (and positive-suffix? (fx>= length 0))) (fx+ found 1) found)
+                   (if (fx> new-hi real-hi) new-hi real-hi)
+                   (if (and live-suffix? (or (fx< suffix-lo 0) (fx< new-slo suffix-lo))) new-slo suffix-lo)))))))))
+
+  ;; Required metadata length; larger vectors reserve their tail for the caller.
+  (def range-meta-len () -> i64 12)
+
+  ;; Allocate a reusable metadata vector in the same state as a failed preflight.
+  (def range-meta-new () -> !i64-vec
+    (meta-write (i64-vec-make 12 0) -1 -1 -1 0 0 0 0 0 0 -1 -1 -1))
+
+  ;; Filter the raw signed word BEFORE boxing. Bias by the fixnum lower bound
+  ;; and compare unsigned, so both foreign positive and negative i64s fail closed.
+  (def- meta-get ((meta &i64-vec) (slot i64)) -> i64
+    (if (and (fx>= (i64-vec-len meta) 12)
+             (u64<= (u64- (i64-vec-ref meta slot) -1152921504606846976) 2305843009213693951))
+      (let ((v (i64-vec-ref meta slot))) (if (fixnump v) v -1))
+      -1))
+
+  ;; Validation status; -1 on a short vector or foreign non-fixnum word.
+  (def range-meta-rc ((meta &i64-vec)) -> i64 (meta-get meta 0))
+  ;; Absolute error offset, or -1 when unavailable.
+  (def range-meta-err-off ((meta &i64-vec)) -> i64 (meta-get meta 1))
+  ;; Absolute start of the unit token.
+  (def range-meta-unit-off ((meta &i64-vec)) -> i64 (meta-get meta 2))
+  ;; Length of the unit token.
+  (def range-meta-unit-len ((meta &i64-vec)) -> i64 (meta-get meta 3))
+  ;; 1 for bytes, 0 for an opaque unit or a failed parse.
+  (def range-meta-is-bytes ((meta &i64-vec)) -> i64 (meta-get meta 4))
+  ;; Count of nonempty cells, including opaque members.
+  (def range-meta-range-count ((meta &i64-vec)) -> i64 (meta-get meta 5))
+  ;; Count of closed byte ranges.
+  (def range-meta-closed-count ((meta &i64-vec)) -> i64 (meta-get meta 6))
+  ;; Count of open-ended byte ranges.
+  (def range-meta-open-count ((meta &i64-vec)) -> i64 (meta-get meta 7))
+  ;; Count of suffix byte ranges, including an explicitly allowed zero suffix.
+  (def range-meta-suffix-count ((meta &i64-vec)) -> i64 (meta-get meta 8))
+  ;; Absolute start of the first nonempty range cell.
+  (def range-meta-first-range-off ((meta &i64-vec)) -> i64 (meta-get meta 9))
+  ;; Minimum closed/open start, or -1 if absent.
+  (def range-meta-min-start ((meta &i64-vec)) -> i64 (meta-get meta 10))
+  ;; Maximum closed/open end, treating open ends as the configured cap.
+  (def range-meta-max-end ((meta &i64-vec)) -> i64 (meta-get meta 11))
+
+  ;; The sole metadata commit point. Its caller has proved at least 12 slots.
+  (def- meta-write ((m !i64-vec) (rc i64) (err i64) (u i64) (ul i64) (bytes-i i64) (n i64)
+                    (nc i64) (no i64) (ns i64) (first i64) (lo i64) (hi i64)) -> !i64-vec
+    (requires (fx>= (i64-vec-len m) 12))
+    (let* (((m0 !i64-vec) (i64-vec-set m 0 rc))
+           ((m1 !i64-vec) (i64-vec-set m0 1 err))
+           ((m2 !i64-vec) (i64-vec-set m1 2 u))
+           ((m3 !i64-vec) (i64-vec-set m2 3 ul))
+           ((m4 !i64-vec) (i64-vec-set m3 4 bytes-i))
+           ((m5 !i64-vec) (i64-vec-set m4 5 n))
+           ((m6 !i64-vec) (i64-vec-set m5 6 nc))
+           ((m7 !i64-vec) (i64-vec-set m6 7 no))
+           ((m8 !i64-vec) (i64-vec-set m7 8 ns))
+           ((m9 !i64-vec) (i64-vec-set m8 9 first))
+           ((m10 !i64-vec) (i64-vec-set m9 10 lo)))
+      (i64-vec-set m10 11 hi)))
+
+  ;; Start the list scan with the unit already counted in the canonical size.
+  (def- scan-ranges ((buf &u8-vec) (u i64) (eqp i64) (end i64) (flags i64) (max-ranges i64)
+                     (cap i64) (bytes-i i64) (length i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let ((p (fx+ eqp 1)))
+      (scan-set buf p end flags cap max-ranges (fx= bytes-i 1) nil length -1 0 0 0 0 -1 -1 (fx- p u) 0 -1 -1)))
+
+  ;; Parse once and return the header and either canonical size or resolved count.
+  (def- field ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-ranges i64)
+               (cap i64) (length i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (mv-let (u eqp bytes-i hrc) (header buf start end flags max-len max-ranges cap)
+      (if (fx< hrc 0) (values hrc eqp -1 0 0 0)
+        (mv-let (rc at _nc _no _ns _lo _hi result) (scan-ranges buf u eqp end flags max-ranges cap bytes-i length)
+          (if (fx< rc 0) (values rc at -1 0 0 0)
+            (values 0 -1 u (fx- eqp u) bytes-i result))))))
+
+  ;; Clear stale projections when either the prefix or a range fails.
+  (def- meta-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta-write meta rc off -1 0 0 0 0 0 0 -1 -1 -1))
+
+  ;; Validate [start,end), overwriting exactly slots 0..11 if they exist.
+  (def range-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-ranges i64)
+                           (cap i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12) meta
+      (mv-let (u eqp bytes-i hrc) (header buf start end flags max-len max-ranges cap)
+        (if (fx< hrc 0) (meta-fail meta hrc eqp)
+          (mv-let (rc at nc no ns lo hi _size) (scan-ranges buf u eqp end flags max-ranges cap bytes-i -1)
+            (if (fx< rc 0) (meta-fail meta rc at)
+              (meta-write meta 0 -1 u (fx- eqp u) bytes-i (fx+ (fx+ nc no) ns)
+                (if (fx= bytes-i 1) nc 0) no ns at lo hi)))))))
+
+  ;; Return just the status, without allocating or writing metadata.
+  (def range-validate-check ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-ranges i64) (cap i64)) -> i64
+    (mv-let (rc _off _u _ul _bytes _size) (field buf start end flags max-len max-ranges cap -1) rc))
+
+  ;; Convenience validator: allocates one metadata vector; use -into to reuse it.
+  (def range-validate ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-ranges i64) (cap i64)) -> i64
+    (let (((meta !i64-vec) (range-validate-into buf start end flags max-len max-ranges cap (range-meta-new))))
+      (range-meta-rc meta)))
+
+  ;; Convenience predicate: allocates one metadata vector, like range-validate.
+  (def range-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-ranges i64) (cap i64)) -> bool
+    (fx= (range-validate buf start end flags max-len max-ranges cap) 0))
+
+  ;; Skip allowed empty cells and return one spec, EOF, or the validator's error.
+  (def- next-spec ((buf &u8-vec) (p i64) (end i64) (flags i64) (cap i64) (bytes? bool) (first? bool))
+    -> (values i64 i64 i64 i64 i64)
+    (decreases (if (fx< p 0) 0 (fx+ (fx- end p) 1)))
+    (if (fx< p 0) (values 0 0 0 -1 0)
+      (mv-let (kind a b next at _width rc) (scan-member buf p end flags cap bytes? (not first?) t)
+        (cond
+          ((fx< rc 0) (values 0 0 0 at rc))
+          ((fx> kind 0) (values kind a b next 0))
+          (t (next-spec buf next end flags cap bytes? nil))))))
+
+  ;; (kind,a,b,next-pos,rc): closed=1, open=2, suffix=3, opaque [a,b)=4,
+  ;; EOF=0. Open/suffix b=0. Start directly after '=' with first?=t; subsequent
+  ;; calls use first?=nil. On failure next-pos is the error offset. A trailing
+  ;; comma is diagnosed on the next call, even when it advances exactly to end.
+  ;; For whole-set caps, ordering and the nonempty-set rule, validate first.
+  (def range-next-spec-into ((buf &u8-vec) (p i64) (end i64) (flags i64) (cap i64) (bytes? bool) (first? bool))
+    -> (values i64 i64 i64 i64 i64)
+    (if (and (bounds? (u8-vec-len buf) (if (and (fixnump p) (fx= p -1) (not first?)) 0 p) end flags cap)
+             (or bytes? (allows? flags 2)))
+      (next-spec buf p end flags cap bytes? first?)
+      (values 0 0 0 -1 -1)))
+
+  ;; Valid numeric arguments; b is an unused zero for open and suffix forms.
+  (def- spec? ((kind i64) (a i64) (b i64)) -> bool
+    (and (fixnump kind) (fixnump a) (fixnump b) (fx>= a 0)
+         (or (and (fx= kind 1) (fx>= b a))
+             (and (or (fx= kind 2) (fx= kind 3)) (fx= b 0)))))
+
+  ;; Resolve one byte spec to inclusive [start,end]. Satisfiable=1, unsatisfiable=0,
+  ;; bad arguments=-1. An RFC-satisfiable positive suffix on an empty resource
+  ;; yields (-1,-1,1): it has no expressible interval for a 206 response.
+  (def range-resolve-spec-into ((kind i64) (a i64) (b i64) (length i64)) -> (values i64 i64 i64)
+    (cond
+      ((not (and (spec? kind a b) (fixnump length) (fx>= length 0))) (values -1 -1 -1))
+      ((fx= kind 3)
+       (cond ((fx= a 0) (values -1 -1 0))
+             ((fx= length 0) (values -1 -1 1))
+             (t (values (suffix-start a length) (fx- length 1) 1))))
+      (t (let ((hi (concrete-end a (if (fx= kind 2) (max-pos) b) length)))
+           (if (fx< hi 0) (values -1 -1 0) (values a hi 1))))))
+
+  ;; Resolve a full byte field and enforce enabled policies in the same walk.
+  ;; Returns (206, 416, 200 to ignore Range, or negative rc; error offset or -1;
+  ;; satisfiable count). A positive empty-resource suffix is not a 416.
+  (def range-resolve-set-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                              (max-ranges i64) (cap i64) (length i64)) -> (values i64 i64 i64)
+    (if (not (and (fixnump length) (fx>= length 0))) (values -1 -1 0)
+      (mv-let (rc off u _ul bytes-i found) (field buf start end flags max-len max-ranges cap length)
+        (cond ((fx< rc 0) (values rc off 0))
+              ((fx= bytes-i 0) (values -5 u 0))
+              ((fx= found 0) (values 416 -1 0))
+              (t (values (if (fx= length 0) 200 206) -1 found))))))
+
+  ;; Return the digit width using increasing powers that never exceed 10^18.
+  (def- decimal-width ((n i64) (power i64) (width i64)) -> i64
+    (if (or (fx= width 19) (fx< n (fx* power 10))) width
+      (decimal-width n (fx* power 10) (fx+ width 1))))
+
+  ;; Exact canonical byte spec size, or -1 for invalid scalar arguments.
+  (def range-spec-size ((kind i64) (a i64) (b i64)) -> i64
+    (if (spec? kind a b)
+      (fx+ (fx+ 1 (decimal-width a 1 1)) (if (fx= kind 1) (decimal-width b 1 1) 0)) -1))
+
+  ;; Check cursor and room without adding an untrusted offset and length.
+  (def- room ((wp i64) (dlen i64) (n i64)) -> i64
+    (cond ((not (and (fixnump wp) (fixnump dlen) (fixnump n) (fx>= wp 0) (fx<= wp dlen) (fx>= n 0))) -1)
+          ((fx> n (fx- dlen wp)) -2)
+          (t (fx+ wp n))))
+
+  ;; Return the next write cursor or a negative error without writing anything.
+  (def range-emit-spec-check ((wp i64) (dlen i64) (kind i64) (a i64) (b i64)) -> i64
+    (let ((cursor (room wp dlen 0)))
+      (if (fx< cursor 0) cursor (room wp dlen (range-spec-size kind a b)))))
+
+  ;; Powers for decimal output without wide or general-purpose arithmetic.
+  (def- place-value ((places i64)) -> i64
+    (case places
+      (19 1000000000000000000) (18 100000000000000000) (17 10000000000000000)
+      (16 1000000000000000) (15 100000000000000) (14 10000000000000)
+      (13 1000000000000) (12 100000000000) (11 10000000000) (10 1000000000)
+      (9 100000000) (8 10000000) (7 1000000) (6 100000) (5 10000) (4 1000)
+      (3 100) (2 10) (else 1)))
+
+  ;; Split a single digit (at most nine subtractions) without overflowing scale*10.
+  (def- split-digit ((n i64) (scale i64) (digit i64)) -> (values i64 i64)
+    (decreases n)
+    (if (fx< n scale) (values digit n) (split-digit (fx- n scale) scale (fx+ digit 1))))
+
+  ;; Write a decimal from most significant to least significant digit.
+  (def- emit-decimal ((dst !u8-vec) (wp i64) (n i64) (places i64)) -> !u8-vec
+    (decreases places)
+    (if (fx= places 0) dst
+      (mv-let (d remainder) (split-digit n (place-value places) 0)
+        (let (((out !u8-vec) (u8-vec-set dst wp (fx+ 48 d))))
+          (emit-decimal out (fx+ wp 1) remainder (fx- places 1))))))
+
+  ;; Emit an already checked numeric spec at a position with enough room.
+  (def- emit-spec ((dst !u8-vec) (wp i64) (kind i64) (a i64) (b i64)) -> !u8-vec
+    (let ((wa (decimal-width a 1 1)))
+      (if (fx= kind 3)
+        (let (((out !u8-vec) (u8-vec-set dst wp 45))) (emit-decimal out (fx+ wp 1) a wa))
+        (let* ((dash (fx+ wp wa))
+               ((digits !u8-vec) (emit-decimal dst wp a wa))
+               ((out !u8-vec) (u8-vec-set digits dash 45)))
+          (if (fx= kind 1) (emit-decimal out (fx+ dash 1) b (decimal-width b 1 1)) out)))))
+
+  ;; Check before writing; return the original destination on every error.
+  (def range-emit-spec-into ((dst !u8-vec) (wp i64) (kind i64) (a i64) (b i64)) -> !u8-vec
+    (if (fx< (range-emit-spec-check wp (u8-vec-len dst) kind a b) 0) dst (emit-spec dst wp kind a b)))
+
+  ;; Exact normalized size or a validator error; use this size for emitter preflight.
+  (def range-canonical-size ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-ranges i64) (cap i64)) -> i64
+    (mv-let (rc _off _u _ul _bytes size) (field buf start end flags max-len max-ranges cap -1)
+      (if (fx< rc 0) rc size)))
+
+  ;; Preflight room for claimed size before touching src; then verify the claim.
+  (def range-emit-canonical-check ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-ranges i64)
+                                   (cap i64) (wp i64) (dlen i64) (size i64)) -> i64
+    (let ((next (room wp dlen size)))
+      (if (fx< next 0) next
+        (let ((actual (range-canonical-size buf start end flags max-len max-ranges cap)))
+          (cond ((fx< actual 0) actual) ((not (fx= actual size)) -1) (t next))))))
+
+  ;; Copy a checked source span, normalizing only the known bytes unit token.
+  (def- emit-span ((buf &u8-vec) (p i64) (end i64) (dst !u8-vec) (wp i64) (lower? bool)) -> !u8-vec
+    (decreases (fx- end p))
+    (if (fx= p end)
+      dst
+      (let* ((c (u8-vec-ref buf p))
+             ((out !u8-vec) (u8-vec-set dst wp (if lower? (fxor c 32) c))))
+        (emit-span buf (fx+ p 1) end out (fx+ wp 1) lower?))))
+
+  ;; Replay the validated list for output only; never write in the validator.
+  (def- emit-set ((buf &u8-vec) (p i64) (end i64) (flags i64) (cap i64) (bytes? bool)
+                  (after-comma? bool) (dst !u8-vec) (wp i64) (written? bool)) -> !u8-vec
+    (decreases (if (fx< p 0) 0 (fx+ (fx- end p) 1)))
+    (if (fx< p 0) dst
+      (mv-let (kind a b next _at width _rc) (scan-member buf p end flags cap bytes? after-comma? t)
+        (if (fx= kind 0) (emit-set buf next end flags cap bytes? t dst wp written?)
+          (let* ((q (if written? (fx+ wp 1) wp))
+                 ((out !u8-vec) (if written? (u8-vec-set dst wp 44) dst))
+                 ((out1 !u8-vec) (if (fx= kind 4) (emit-span buf a b out q nil) (emit-spec out q kind a b))))
+            (emit-set buf next end flags cap bytes? t out1 (fx+ q width) t))))))
+
+  ;; Normalize a whole field. Claimed size must be exact (from -size); room is
+  ;; checked before scanning and the entire source before any destination write.
+  ;; The source and affine destination must not alias.
+  (def range-emit-canonical-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-ranges i64)
+                                  (cap i64) (dst !u8-vec) (wp i64) (size i64)) -> !u8-vec
+    (if (fx< (room wp (u8-vec-len dst) size) 0) dst
+      (mv-let (rc _off u ul bytes-i actual) (field buf start end flags max-len max-ranges cap -1)
+        (if (or (fx< rc 0) (not (fx= actual size))) dst
+          (let* ((eqp (fx+ u ul)) (q (fx+ wp ul)) (bytes? (fx= bytes-i 1))
+                 ((unit !u8-vec) (emit-span buf u eqp dst wp bytes?))
+                 ((out !u8-vec) (u8-vec-set unit q 61)))
+            (emit-set buf (fx+ eqp 1) end flags cap bytes? nil out (fx+ q 1) nil)))))))
