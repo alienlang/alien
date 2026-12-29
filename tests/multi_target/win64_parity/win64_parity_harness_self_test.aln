@@ -466,6 +466,13 @@
     (list (cons "WIN64_RUN" "solo/wine") (cons "WIN64_LINK" "bin/link") (cons "WINEPREFIX" "./new")) (list "--child" "probe") 0
     (list (cat "runner=" (site env) "/solo/wine\n") "missing=\n" "PASS=1 FAIL=0 SKIP=0")))
 
+;; Bare names are looked up in the absolute directories of PATH, in their order. Every host has an `rm` in /usr/bin or /bin, but `order` comes
+;; first here. The only Wine server is in `bin`, which is on PATH as a relative directory and does not count, nor does one of the host.
+(def- check-path ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (check-copy st env "a bare tool name counts from PATH alone"
+    (list (cons "WIN64_RUN" "rm") (cons "WIN64_LINK" "bin/link") (cons "PATH" (cat (site env) "/order:bin::" (site env) "/plain"))) (list "--child" "probe") 0
+    (list (cat "runner=" (site env) "/order/rm\nserver=\n") "missing=wineserver beside the runner or on PATH\n")))
+
 ;; Check the command lines of compilers and linker, and that a bad object, a bad program and an old program are seen.
 (def- check-line-texts ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
   (check-copy st env "compilers and linker get every option, and a bad object, a bad program and an old program are seen"
@@ -493,7 +500,7 @@
          (st2 (check-copy st1d env "a private prefix is beside the scratch directory, and the server beside the runner is found"
                 (list (cons "ALIEN_WINE" "bin/wine") (cons "LLD_LINK" "bin/lld-link") (cons "WIN64_LIBS" "sdk") (cons "WINEPREFIX" "")) probe 0
                 (list (cat "server=" here "/bin/wineserver\n") "libs=sdk/kernel32.lib " "-wine||0|" "[PASS] the private Wine server stops")))
-         (st3 (check-wrong (check-lone (check-line-texts st2 env) env) env
+         (st3 (check-wrong (check-path (check-lone (check-line-texts st2 env) env) env) env
                 (list (vec "WIN64_RUN" "./none" ", which is not a program") (vec "ALIEN_WINE" "./file" ", which is not a program") (vec "WINE" "no-such-wine" ", which is not a program")
                   (vec "WINESERVER" "./none" ", which is not a program") (vec "WIN64_LINK" "./empty" ", which is not a program") (vec "LLD_LINK" "./none" ", which is not a program")
                   (vec "WIN64_IMPORT_LIBS" "./none.a" ", which is not a file") (vec "WIN64_LIBS" "./none" ", which is not a directory")
