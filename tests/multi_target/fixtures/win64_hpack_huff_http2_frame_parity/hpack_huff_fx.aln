@@ -1,0 +1,162 @@
+;;; Parity fixture for http.hpack_huff (lib/http/hpack_huff.aln).
+;;; Prints distinct LABEL=VALUE rows with exact hex and isolated limits.
+(import http.hpack_huff :as huff)
+
+(def- hex-dig ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+(def- hex2 ((b i64) (sb !strbuf)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (hex-dig (fxshr b 4))) (hex-dig (fxand b 15))))
+
+(def- hex-loop ((x str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (hex-loop x (fx+ i 1) n (hex2 (byte x i) sb))))
+
+(def- hex-of ((x str)) -> str
+  (hex-loop x 0 (len x) (strbuf-new (fx+ (fx* 2 (len x)) 4))))
+
+(def- emit ((l str) (v str)) -> i64 !io
+  (progn (print (cat l "=" v)) 0))
+
+(def- s1 () -> str
+  "Zq9*aK7x")
+
+(def- s2 () -> str
+  "m3B!nQ8r")
+
+(def- s3 () -> str
+  (cat (bytes-byte 7) (bytes-byte 19) (bytes-byte 61) (bytes-byte 131) (bytes-byte 211) (bytes-byte 251)))
+
+(def- s4 () -> str
+  "Xy7kQ2mB9pL5nR4t")
+
+(def- codes-row () -> str
+  (let* ((codes (huff/huff-codes))
+         (n (len codes)))
+    (cat (str n) "|" (str (vec-ref codes 7)) "," (str (vec-ref codes 32)) "," (str (vec-ref codes 65)) ","
+         (str (vec-ref codes 97)) "," (str (vec-ref codes 122)) "," (str (vec-ref codes 200)) ","
+         (str (vec-ref codes 255)) "," (str (vec-ref codes 256)) "|"
+         (str (i32-vec-len (huff/huff-enc-table-new))) "," (str (i32-vec-len (huff/huff-enc32-table-new))) ","
+         (str (i32-vec-len (huff/huff-enc32-pair-new (huff/huff-enc32-table-new)))) "|"
+         (str (i64-vec-len (huff/huff-lut-new))) "," (str (i32-vec-len (huff/huff-lut32-new))))))
+
+(def- enc-row () -> str
+  (let* ((a (huff/huff-encode (s1)))
+         (b (huff/huff-encode (s2)))
+         (c (huff/huff-encode (s3)))
+         (d (huff/huff-encode (s4))))
+    (cat (hex-of a) "|" (hex-of b) "|" (hex-of c) "|" (hex-of d))))
+
+(def- len-row () -> str
+  (let* ((a (s1)) (b (s2)) (c (s3)) (d (s4)))
+    (cat (str (huff/huff-encoded-len a 0 (len a))) "," (str (huff/huff-encoded-len b 0 (len b))) ","
+         (str (huff/huff-encoded-len c 0 (len c))) "," (str (huff/huff-encoded-len d 0 (len d))) "|"
+         (str (huff/huff-encoded-len a 1 (len a))) "," (str (huff/huff-encoded-len a 0 4)) "|"
+         (hex-of (strbuf-to-str (huff/huff-encode-into (strbuf-new 64) a 0 (len a)))) "|"
+         (hex-of (huff/huff-encode (sub a 1 (len a)))))))
+
+(def- tbl-row () -> str
+  (let* ((txt (s1))
+         (codes (huff/huff-enc-table-new))
+         (tbl32 (huff/huff-enc32-table-new))
+         (pair (huff/huff-enc32-pair-new tbl32))
+         (via-tbl (strbuf-to-str (huff/huff-encode-into-tbl codes (strbuf-new 64) txt 0 (len txt))))
+         (via-32 (strbuf-to-str (huff/huff-encode-into-tbl32 tbl32 (strbuf-new 64) txt 0 (len txt))))
+         (via-full (strbuf-to-str (huff/huff-encode-full (strbuf-new 64) pair txt))))
+    (cat (hex-of via-tbl) "|" (hex-of via-32) "|" (hex-of via-full))))
+
+(def- push-row () -> str
+  (let* ((txt (s2))
+         (tbl32 (huff/huff-enc32-table-new))
+         (pair (huff/huff-enc32-pair-new tbl32))
+         (raw (strbuf-to-str (huff/huff-push-str (strbuf-new 64) pair txt 0)))
+         (huf (strbuf-to-str (huff/huff-push-str (strbuf-new 64) pair txt 1)))
+         (pfx (strbuf-to-str (huff/huff-push-prefixed-str (strbuf-new 64) pair 90 txt 1))))
+    (cat (hex-of raw) "|" (hex-of huf) "|" (hex-of pfx))))
+
+(def- dec-one ((wire str)) -> str
+  (bind ((out str) (code i64)) (huff/huff-decode-once wire)
+    (cat (str code) ":" (hex-of out))))
+
+(def- dec-lut ((wire str)) -> str
+  (bind ((out str) (code i64)) (huff/huff-decode (huff/huff-lut-new) wire 0 (len wire))
+    (cat (str code) ":" (hex-of out))))
+
+(def- dec-fast ((wire str)) -> str
+  (bind ((out str) (code i64)) (huff/huff-decode-fast32 (huff/huff-lut32-new) wire 0 (len wire))
+    (cat (str code) ":" (hex-of out))))
+
+(def- dec-fast-s ((wire str)) -> str
+  (hex-of (huff/huff-decode-fast32-s (huff/huff-lut32-new) wire 0 (len wire))))
+
+(def- dec-trusted ((wire str)) -> str
+  (hex-of (huff/huff-decode-fast32-s-trusted (huff/huff-lut32-new) wire 0 (len wire))))
+
+(def- dec-row () -> str
+  (let* ((w1 (huff/huff-encode (s1)))
+         (w3 (huff/huff-encode (s3)))
+         (w4 (huff/huff-encode (s4))))
+    (cat (dec-one w1) "|" (dec-one w3) "|" (dec-one w4) "|"
+         (dec-lut w1) "|" (dec-lut w3) "|" (dec-fast w1) "|" (dec-fast w4) "|"
+         (dec-fast-s w1) "|" (dec-trusted w4))))
+
+(def- lim-row () -> str
+  (let* ((txt "Zq9*aK7")
+         (wire (huff/huff-encode txt))
+         (lut32 (huff/huff-lut32-new))
+         (lut64 (huff/huff-lut-new)))
+    (cat
+      (bind ((out str) (code i64)) (huff/huff-decode-limit32 lut32 wire 0 (len wire) 7)
+        (cat (str code) ":" (hex-of out))) "|"
+      (bind ((out str) (code i64)) (huff/huff-decode-limit32 lut32 wire 0 (len wire) 6)
+        (cat (str code) ":" (hex-of out))) "|"
+      (bind ((out str) (code i64)) (huff/huff-decode-limit lut64 wire 0 (len wire) 7)
+        (cat (str code) ":" (hex-of out))) "|"
+      (bind ((out str) (code i64)) (huff/huff-decode-limit lut64 wire 0 (len wire) 6)
+        (cat (str code) ":" (hex-of out))) "|"
+      (bind ((out str) (code i64)) (huff/huff-decode-limit32 lut32 wire 0 (len wire) 8)
+        (cat (str code) ":" (hex-of out))))))
+
+(def- bounds-row () -> str
+  (let* ((wire (huff/huff-encode (s1)))
+         (lut32 (huff/huff-lut32-new)))
+    (cat
+      (bind ((out str) (code i64)) (huff/huff-decode-limit32 lut32 wire 0 (len wire) 64)
+        (cat (str code) ":" (hex-of out))) "|"
+      (bind ((out str) (code i64)) (huff/huff-decode-limit32 lut32 wire 0 (fx+ (len wire) 1) 64)
+        (cat (str code) ":" (hex-of out))) "|"
+      (bind ((out str) (code i64)) (huff/huff-decode-limit32 lut32 wire 1 (len wire) 64)
+        (cat (str code) ":" (hex-of out))) "|"
+      (bind ((out str) (code i64)) (huff/huff-decode-fast32 lut32 wire 0 (fx+ (len wire) 1))
+        (cat (str code) ":" (hex-of out))))))
+
+(def- err-row () -> str
+  (cat (hex-of (huff/huff-err-text 1)) "|" (hex-of (huff/huff-err-text 2)) "|"
+       (hex-of (huff/huff-err-text 3)) "|" (hex-of (huff/huff-err-text 4)) "|"
+       (hex-of (huff/huff-err-text 99))))
+
+(def- len2-row () -> str
+  (let* ((txt "0000a"))
+    (cat (str (huff/huff-encoded-len txt 0 (len txt))) "|" (hex-of (huff/huff-encode txt)))))
+
+(def- slice-row () -> str
+  (let* ((ea (huff/huff-encode "a"))
+         (wire (cat (sub ea 0 1) "abc"))
+         (lut (huff/huff-lut32-new)))
+    (hex-of (huff/huff-decode-fast32-s lut wire 0 1))))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit "h.codes" (codes-row))
+    (emit "h.enc" (enc-row))
+    (emit "h.len" (len-row))
+    (emit "h.tbl" (tbl-row))
+    (emit "h.push" (push-row))
+    (emit "h.dec" (dec-row))
+    (emit "h.lim" (lim-row))
+    (emit "h.bounds" (bounds-row))
+    (emit "h.err" (err-row))
+    (emit "h.len2" (len2-row))
+    (emit "h.slice" (slice-row))
+    (print "complete")
+    0))
