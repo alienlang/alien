@@ -85,17 +85,18 @@
     (chk (cat "a pipe and a folder: " (show b)) (and (says-part (show b) "The bytes are in x.log.cut-4-3") (equal (text-of (cat p ".cut-4-3")) (kept-text 4 "tail")) (null (sys-readdir (cat p ".cut-4-2")))))))
 ;; The name of the log is one word.
 (def- odd-name ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
-  (let* ((_f (fresh dir "tail")) (p (cat dir "/a b\n%c.log")) (_w (write-file p "headtail")) (r (cut-at p 4 8)) (k (text-of (cat p ".cut-4"))))
-    (chk (cat "an odd name: " (show r)) (and (says-part (show r) "4 bytes at 4 of a%20b%0A%25c.log. No") (says-part (show r) "The bytes are in a%20b%0A%25c.log.cut-4") (says-part k "ADBX1 a%20b%0A%25c.log 4 4 ")))))
+  (let* ((_f (fresh dir "tail")) (p (cat dir "/a b\n%c" (bytes-byte 127) ".log")) (_w (write-file p "headtail")) (r (cut-at p 4 8)) (k (text-of (cat p ".cut-4"))))
+    (chk (cat "an odd name: " (show r)) (and (says-part (show r) "4 bytes at 4 of a%20b%0A%25c%7F.log. No") (says-part (show r) "The bytes are in a%20b%0A%25c%7F.log.cut-4") (says-part k "ADBX1 a%20b%0A%25c%7F.log 4 4 ")))))
 
 ;; Two mounts, in namespaces of their own. cover: the log is in the lower layer of an overlay whose upper layer is on another file system,
 ;; as in a container: its device differs from that of a new file beside it, but it is the same mount, and the end is kept and cut.
 ;; alone: the log alone is mounted into the folder from another file system: nothing is kept there. blind: also without /proc, which
-;; tells the mounts.
-(def- MOUNT-SCRIPT () -> str "set -e; p=$1; far=$2; how=$3; exe=$4; mkdir -p \"$far/low\" \"$p/up\" \"$p/work\" \"$p/at\"; printf headtail > \"$far/low/x.log\"
+;; tells the mounts. near: alone, from the same file system, which its device doesn't tell. Only mounts that fail are a skip.
+(def- MOUNT-SCRIPT () -> str "set -e; p=$1; far=$2; how=$3; exe=$4; if [ $how = near ]; then far=$p/far; fi; mkdir -p \"$far/low\" \"$p/up\" \"$p/work\" \"$p/at\"; printf headtail > \"$far/low/x.log\"
 if [ $how = cover ]; then mount -t overlay overlay -o \"lowerdir=$far/low,upperdir=$p/up,workdir=$p/work,userxattr\" \"$p/at\"
 else : > \"$p/at/x.log\"; mount --bind \"$far/low/x.log\" \"$p/at/x.log\"; fi
 if [ $how = blind ]; then mount -t tmpfs none /proc; fi
+echo MOUNTED
 \"$exe\" --call child-cut --args \"(\\\"$p/at/x.log\\\")\"; stat -c %s \"$p/at/x.log\"; ls \"$p/at\"")
 (def- unshared ((script str) (dir str) (far str) (how str)) -> (pair i64 str) (!fs-ro !exec !io)
   (let ((r (sys-exec (list "unshare" "-rm" "/bin/sh" "-c" script "sh" dir (cat far ".d") how (car (sys-argv))) ""))) (cons (car r) (cat (nth 1 r) (nth 2 r)))))
@@ -103,19 +104,23 @@ if [ $how = blind ]; then mount -t tmpfs none /proc; fi
   (let* ((_f (fresh dir "tail")) (far (far-file dir (list "/dev/shm" "/tmp" "/var/tmp" "."))) (can (match (res/from-try (xa-try (lambda () -> i64 (car (unshared "true" dir far how))))) ((res/Ok rc) (fx= rc 0)) ((res/Err _) nil))))
     (if (or (equal far "") (not can)) (progn (if (equal far "") nil (sys-unlink far)) (print (cat "[SKIP] log_tail_test, mount " how ": no user namespace, or no other file system")) t)
       (let* ((r (unshared (MOUNT-SCRIPT) dir far how)) (out (cdr r)) (_d (sh/rm-rf (cat far ".d"))) (_u (sys-unlink far)))
-        (if (and (not (fx= (car r) 0)) (not (says-part out "says "))) (progn (print (cat "[SKIP] log_tail_test, mount " how ": " out)) t)
+        (if (not (says-part out "MOUNTED\n")) (progn (print (cat "[SKIP] log_tail_test, mount " how ": " out)) t)
           (chk (cat "mount " how ": " out)
             (if (equal how "cover") (and (says-part out "says cut 4 bytes at 4 of x.log. ") (says-part out "\n4\nx.log\nx.log.cut-4\n"))
-              (and (says-part out "did not cut, 4 bytes at 4 of x.log: its folder is on another file system. ") (says-part out "\n8\nx.log\n") (not (says-part out "x.log.cut-4"))))))))))
+              (and (says-part out "did not cut, 4 bytes at 4 of x.log: it is mounted by itself, or its folder is on another file system. ") (says-part out "\n8\nx.log\n") (not (says-part out "x.log.cut-4"))))))))))
 ;; A log name of 255 bytes has no room for that of a copy; one of 249 has, for the first.
 (def- long-name ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
   (let* ((_f (fresh dir "tail")) (p (cat dir "/" (bytes-from-tvec (u8-vec-make 255 97) 0 255))) (q (cat dir "/" (bytes-from-tvec (u8-vec-make 249 98) 0 249))) (_w (write-file p "headtail")) (_v (write-file q "headtail")) (r (show (cut-at p 4 8))) (r2 (cut-at q 4 8)))
     (chk (cat "a long name: " r " " (show r2)) (and (says-part r ": its name is too long for that of a copy. ") (equal (text-of p) "headtail") (res/ok-p r2) (equal (text-of q) "head")))))
 (def- names-of ((r (res/Result (list str) str))) -> (list str) (match r ((res/Ok x) (s/sort-strings x)) ((res/Err e) (list e))))
-;; The copies that lie in a folder, whole or not, and no other files.
+;; The copies that lie in a folder, whole or not, of all logs that begin with the prefix, and no other files.
 (def- listed ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
-  (let* ((p (fresh dir "tail")) (a (names-of (lt/tail-copies dir "x."))) (_1 (cut-at p 4 8)) (_2 (write-file (cat dir "/x.log.cut-2") "")) (_3 (write-file (cat dir "/y.log.cut-2") "")) (_4 (write-file (cat dir "/x.cutter") "")) (b (names-of (lt/tail-copies dir "x."))) (c (names-of (lt/tail-copies dir ""))) (d (names-of (lt/tail-copies (cat dir "/none") "x."))))
-    (chk (cat "the copies: " (str (list a b c d))) (and (null a) (equal b (list "x.log.cut-2" "x.log.cut-4")) (equal c (list "x.log.cut-2" "x.log.cut-4" "y.log.cut-2")) (equal d (list "can't list the folder: errno=2")) (null (names-of (lt/tail-copies dir "x.log.cut-4-and-more")))))))
+  (let* ((p (fresh dir "tail")) (a (names-of (lt/tail-copies dir "x."))) (_1 (cut-at p 4 8)) (ours (list "x.2.log.cut-0" "x.log.cut-10-999" "x.log.cut-2" "x.log.cut-4" "x.log.cut-4-1000" "x.log.cut-4-2" "x.old.cut-5.cut-6")) (_2 (make-all dir ours))
+         (_3 (make-all dir (list "y.log.cut-2" "x.cutter" "x.log.cut-" "x.log.cut-abc" "x.log.cut-4.tmp" "x.log.cut-4-" "x.log.cut-4-1" "x.log.cut-4-0" "x.log.cut-4-02" "x.log.cut-4-1001" "x.log.cut-4-2000" "x.log.cut-04" "x.log.cut-4-2-3" "x.log.cut-4-x" "x.log.cut-4.2" "x.log.cut--2")))
+         (_4 (sys-mkdir (cat dir "/x.log.cut-7"))) (_5 (sys-exec (list "ln" "-s" "x.log" (cat dir "/x.log.cut-8")) "")) (_6 (sys-exec (list "mkfifo" (cat dir "/x.log.cut-9")) ""))
+         (b (names-of (lt/tail-copies dir "x."))) (c (names-of (lt/tail-copies dir ""))) (d (names-of (lt/tail-copies (cat dir "/none") "x."))) (e (append (names-of (lt/tail-copies dir "x.log.cut-4-and-more")) (names-of (lt/tail-copies dir "x.log.cut-4")))))
+    (chk (cat "the copies: " (str (list a b c d e))) (and (null a) (equal b ours) (equal c (append ours (list "y.log.cut-2"))) (equal d (list "can't list the folder: errno=2")) (null e)))))
+(def- make-all ((dir str) (xs (list str))) -> bool (!fs !fs-ro) (if (null xs) t (progn (if (null (sys-lstat (cat dir "/" (car xs)))) (write-file (cat dir "/" (car xs)) "") nil) (make-all dir (cdr xs)))))
 
 ;; The mode doesn't depend on the umask of the process, also when that takes the file from its own user.
 (def- umask-case ((dir str) (mask str)) -> bool (!io !fs !fs-ro !try !exec)
@@ -135,7 +140,7 @@ if [ $how = blind ]; then mount -t tmpfs none /proc; fi
     (if (equal far "") (progn (print "[SKIP] log_tail_test, another file system: none found") t)
       (let* ((_w (write-file far "headtail")) (fd (fd-open far 2 0)) (rs (list (lt/tail-cut fd p 4 8 (lt/TailSynced)) (lt/tail-keep fd p 4 8 (lt/TailUnsynced)))) (_c (fd-close fd)) (log (text-of far)) (_u (sys-unlink far)))
         (chk (cat "the folder is on another file system: " (show (car rs)) " " (show (nth 1 rs)))
-          (and (says-part (show (car rs)) "error: could not keep, and so did not cut, 4 bytes at 4 of x.log: its folder is on another file system. ") (equal (show (nth 1 rs)) "error: its folder is on another file system") (equal log "headtail") (equal (sys-readdir dir) (list "x.log"))))))))
+          (and (says-part (show (car rs)) "error: could not keep, and so did not cut, 4 bytes at 4 of x.log: it is mounted by itself, or its folder is on another file system. ") (equal (show (nth 1 rs)) "error: it is mounted by itself, or its folder is on another file system") (equal log "headtail") (equal (sys-readdir dir) (list "x.log"))))))))
 
 ;; 3.
 (def- stuck ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
@@ -147,6 +152,7 @@ if [ $how = blind ]; then mount -t tmpfs none /proc; fi
 ;; 4. Strace children.
 (def child-cut ((p str)) -> str (!fs !fs-ro !try) (cat "says " (show (cut-at p 4 8))))
 (def child-keep ((p str)) -> str (!fs !fs-ro !try) (cat "says " (show (keep-at p 4 8 nil))))
+(def child-keep-power ((p str)) -> str (!fs !fs-ro !try) (cat "says " (show (with-log p nil 4 8 (lt/TailPowerSafe)))))
 (def child-power ((p str)) -> str (!fs !fs-ro !try) (cat "says " (show (with-log p nil 4 8 (lt/TailPowerSafe))) " and " (show (keep-at p 4 8 t))))
 ;; Only calls on the log, its file and the folder are traced and can fail, not what the child prints.
 (def- traced ((strace str) (args (list str)) (child str) (p str)) -> str (!io !exec)
@@ -187,19 +193,27 @@ if [ $how = blind ]; then mount -t tmpfs none /proc; fi
   (let* ((p (fresh dir "tail")) (o (traced strace (list "-e" (cat "inject=" inj)) child p))) (cat o (if (null (sys-lstat (cat p ".cut-4"))) " none" " file") " " (text-of p))))
 ;; A call on the new file alone fails: why, and nothing is left or cut.
 (def- only-file ((strace str) (dir str) (inj str) (why str)) -> bool (!io !fs !fs-ro !try !exec) (failing strace dir (list "-P" (cat dir "/x.log.cut-4")) inj why))
+;; fchmod says 0 and does nothing, under a umask that takes the file from its own user.
+(def- deaf-mode ((strace str) (dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail")) (r (sys-exec (list "/bin/sh" "-c" "umask 0777; exec \"$@\"" "sh" strace "-f" "-o" "/dev/null" "-e" "inject=fchmod:retval=0" (car (sys-argv)) "--call" "child-cut" "--args" (cat "(\"" p "\")")) "")))
+    (chk (cat "a mode that is not set: " (nth 1 r)) (and (says-part (nth 1 r) "did not cut, 4 bytes at 4 of x.log: nobody could read x.log.cut-4. ") (equal (text-of p) "headtail") (equal (sys-readdir dir) (list "x.log"))))))
 ;; Look k at the log or the new file fails.
 (def- look ((strace str) (dir str) (sc str) (k i64) (why str)) -> bool (!io !fs !fs-ro !try !exec)
   (failing strace dir (list "-P" (cat dir "/x.log.cut-4") "-P" (cat dir "/x.log")) (cat sc ":error=EIO:when=" (str k)) why))
 (def- failing ((strace str) (dir str) (paths (list str)) (inj str) (why str)) -> bool (!io !fs !fs-ro !try !exec)
   (let* ((p (fresh dir "tail")) (r (sys-exec (append (append (list strace "-f" "-o" "/dev/null") paths) (list "-e" (cat "inject=" inj) (car (sys-argv)) "--call" "child-cut" "--args" (cat "(\"" p "\")"))) "")))
     (chk (cat inj ": " (nth 1 r)) (and (says-part (nth 1 r) (cat "says error: could not keep, and so did not cut, 4 bytes at 4 of x.log: " why ". ")) (equal (text-of p) "headtail") (equal (sys-readdir dir) (list "x.log"))))))
+;; A copy that has to survive a power failure is synced three times, and each failure is said.
+(def- all-synced ((strace str) (dir str) (ks (list str))) -> bool (!io !fs !fs-ro !try !exec)
+  (or (null ks) (let ((x (one-call strace dir (cat "fsync:error=EIO:when=" (car ks)) "child-keep-power"))) (and (chk (cat "safe from a power failure, sync " (car ks) " fails: " x) (and (says-part x "says error: can't sync ") (says-part x " none headtail"))) (all-synced strace dir (cdr ks))))))
 ;; Any error of a read or a write ends it, also one that says there is no such call, and the file is gone then. No sync at all without TailSynced.
 (def- calls ((strace str) (dir str)) -> bool (!io !fs !fs-ro !try !exec)
   (let* ((a (one-call strace dir "pread64:error=ENOSYS" "child-cut")) (b (one-call strace dir "pread64:retval=0:when=1" "child-cut")) (c (one-call strace dir "pwrite64:error=ENOSYS:when=2" "child-cut")) (d (one-call strace dir "pwrite64:error=ENOSYS:when=3" "child-cut")) (e (one-call strace dir "fsync:error=ENOSYS" "child-cut")) (f (one-call strace dir "fsync:error=EIO" "child-keep"))
          (sees (list (system-of strace dir "/System/Library" "retval=0") (system-of strace dir "/private/var" "retval=0") (system-of strace dir "/System/Library" "error=EACCES") (system-of strace dir "/private/var" "error=EPERM") (system-of strace dir "/proc/self" "error=ENOENT"))) (linux (system-of strace dir "/nothing" "error=EIO")))
-    (and (only-file strace dir "close:error=EIO" "can't close x.log.cut-4: errno=5") (only-file strace dir "fchmod:error=EPERM" "can't set the mode of x.log.cut-4: errno=1") (look strace dir "fstat" 1 "can't look at it: errno=5") (look strace dir "fstat" 2 "can't look at it and x.log.cut-4") (look strace dir "fstat" 3 "can't look at it and x.log.cut-4") (look strace dir "statx" 1 "can't look at its length: errno=5")
+    (and (deaf-mode strace dir) (only-file strace dir "close:error=EIO" "can't close x.log.cut-4: errno=5") (only-file strace dir "fchmod:error=EPERM" "can't set the mode of x.log.cut-4: errno=1") (look strace dir "fstat" 1 "can't look at it: errno=5") (look strace dir "fstat" 2 "can't look at it and x.log.cut-4") (look strace dir "fstat" 3 "can't look at it and x.log.cut-4") (look strace dir "statx" 1 "can't look at its length: errno=5")
          (chk (cat "no positional read: " a) (and (says-part a "can't read the end of it") (says-part a " none headtail"))) (chk (cat "a read finds the end of the file: " b) (and (says-part b "can't read the end of it") (says-part b " none headtail"))) (chk (cat "no positional write, the second time: " c) (and (says-part c "can't write x.log.cut-4") (says-part c " none headtail"))) (chk (cat "and the third: " d) (and (says-part d "can't write x.log.cut-4") (says-part d " none headtail")))
          (chk (cat "no sync in the system: " e) (and (says-part e "can't sync x.log.cut-4: errno=38") (says-part e " none headtail"))) (chk (cat "without sync nothing is synced: " f) (and (not (says-part f "error")) (says-part f " file headtail")))
+         (all-synced strace dir (list "1" "2" "3"))
          (chk (cat "on Linux: " linux) (not (says-part linux "error"))) (chk (cat "on Apple, or where it can't tell: " (str sees)) (all-refuse sees)))))
 ;; What another program does while call k of sc waits, which then has the result extra ("" for its own).
 (def- meanwhile ((strace str) (dir str) (k i64) (what str)) -> str (!io !fs !fs-ro !try !exec) (meanwhile-at strace dir "fsync" k "" what))
@@ -231,5 +245,5 @@ if [ $how = blind ]; then mount -t tmpfs none /proc; fi
 (def main () -> str (!io !fs !fs-ro !try !exec)
   (let ((ok (sh/with-temp-dir "alien_log_tail"
               (lambda ((root str)) -> bool
-                (let ((dir (cat root "/d"))) (and (sizes dir (list 1 2 4095 1048575 1048576 1048577 3000000)) (wrong-args dir) (names dir) (odd-name dir) (umask-case dir "077") (umask-case dir "0400") (umask-case dir "0777") (elsewhere dir) (mounts dir "cover") (mounts dir "alone") (mounts dir "blind") (long-name dir) (listed dir) (modes dir (list "600" "640" "644" "666" "755")) (strange dir) (stuck dir) (faults dir)))))))
+                (let ((dir (cat root "/d"))) (and (sizes dir (list 1 2 4095 1048575 1048576 1048577 3000000)) (wrong-args dir) (names dir) (odd-name dir) (umask-case dir "077") (umask-case dir "0400") (umask-case dir "0777") (elsewhere dir) (mounts dir "cover") (mounts dir "alone") (mounts dir "blind") (mounts dir "near") (long-name dir) (listed dir) (modes dir (list "600" "640" "644" "666" "755")) (strange dir) (stuck dir) (faults dir)))))))
     (if ok "LOG_TAIL_OK" (error "log_tail_test: FAILED (see the [FAIL] line above)"))))

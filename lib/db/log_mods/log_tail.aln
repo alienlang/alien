@@ -3,44 +3,54 @@
 ;;; bytes are safe in a file, and the caller gets a text that says what was cut and where it is.
 ;;;
 ;;; THE CONTRACT. This module is for the stores of this library. It can't see any of this, so each caller says at its call why it holds:
-;;; 1. The caller took the exclusive lock of its store before it read the log, and holds it until this call has returned; after
-;;;    tail-keep until the new log is the current one.
+;;; 1. The caller took the exclusive lock of its store before it read the log, and holds it until this call has returned. After tail-keep it
+;;;    holds it on: until its new log is the current one, or, when it cuts this log itself, until that cut is synced.
 ;;; 2. fd is the open file through which it read the log. No other thread or process uses it, or writes the log, meanwhile.
 ;;; 3. path names that file, and is no link: the copy goes into the folder of path. The folder is on the file system of the log, so that both
-;;;    last equally long. A log that is mounted by itself into another folder breaks this. The call refuses a copy that is neither on the device
-;;;    of the log nor in its mount.
+;;;    last equally long. A log that is mounted by itself into another folder breaks this. The call refuses a copy in another mount than the
+;;;    log, or, where the system doesn't tell the mounts (not Linux, no /proc), on another device. That is no proof: in a container a log can lie in the image and the copy in the layer above it, which is
+;;;    gone when the container is made anew.
 ;;; 4. off is the end of the last whole commit that it read, and end the length of the log at that time.
-;;; 5. After an error it only reads: it doesn't write or remove the log, starts no new one, makes no other one current, and shows no
-;;;    more than it has read. After an error of tail-cut it doesn't read the log again either: the cut may be done.
+;;; 5. After an error of a call here it only reads: it doesn't write or remove the log, starts no new one, makes no other one current, and
+;;;    shows no more than it has read. After an error of tail-cut it doesn't read the log again either: the cut may be done.
+;;;    An error of what the caller itself does after tail-keep gave Ok is another matter, for the bytes are safe then. It may start a new
+;;;    log from what it has read. It writes to this log again only when its cut is done and synced.
 ;;; 6. Copies are renamed, removed or put back only by somebody who holds the same lock. A job that cleans the folder without it can take the
 ;;;    copy away just before the cut, or put another file at its name, which this call then removes after an error.
 ;;;
-;;; THE TEXT CAN BE LOST. An open that is killed after the cut, before its caller has the text, leaves a clean log and a whole copy, and no
-;;; later open would say a word. So the open of the caller also reports the copies that lie beside its log (tail-copies).
+;;; 7. Each open of the store asks tail-copies for the copies of all its logs, of earlier generations too, under the lock and before it
+;;;    removes any, and reports them; when the folder can't be listed, it reports that. For the text can be lost: an open that is killed
+;;;    after the cut, or after its new log is current, leaves a clean log and a copy that nobody has heard of. It can be one of wal.1 when
+;;;    wal.2 is current, so the prefix is what the names of all logs begin with, not the name of one.
 ;;;
 ;;; THE FILE of the bytes from off on of the log wal.1.adbw is wal.1.adbw.cut-<off>, or with -2, -3 .. behind that when the name is taken. Its
 ;;; first line is "ADBX1 <log> <off> <bytes> <crc32c>" and blanks, with the checksum of the bytes in decimal; blanks, control characters
 ;;; and "%" in the name of the log are %20 and so on. The bytes follow, to the end of the file. The line is written last, once the bytes
 ;;; and the name of the file are on the disk. A copy is whole only when all of this holds, for any part of the line can be missing:
 ;;; the line has exactly this form, its log and offset are those in the name of the file, as many bytes follow as it says, and they have
-;;; this checksum. Else it is from an open that was killed, or that could not write it and not remove it either. With TailUnsynced
-;;; nothing orders the line and the bytes on the disk.
+;;; this checksum. Else it proves nothing: its open was killed or failed, or the power did, or somebody changed it. With TailUnsynced
+;;; nothing orders the line and the bytes on the disk. After an error the new file is removed, without a sync: a power failure can bring
+;;; it back, and then the next open reports it.
 ;;; The file is new each time, with mode 0600 whatever the log and the umask have: only the user of this process may read it. A file that
 ;;; is there is never read, used, changed or removed here. So an open that is killed in the middle, or whose cut or new log fails after
 ;;; the copy, leaves one more each time. There can be 1,000 for one place of a log. Then there is an error, and the caller only reads,
 ;;; until somebody removes some, under that lock.
 ;;;
-;;; WHAT A SYNC MEANS. The file and its folder are synced, not the folder above it: whoever makes a folder syncs its parent. No call can
-;;; tell whether the file system keeps anything: in one in memory, such as /dev/shm, also a TailPowerSafe copy ends with the system, like the log.
+;;; WHAT A SYNC MEANS. The file and its folder are synced, not the folder above it: whoever makes a folder syncs its parent. All promises
+;;; here are for storage where a successful fsync means written, and no program can see whether it does. It doesn't on an overlay that
+;;; is mounted volatile, on a drive with a write cache that loses its content with the power, and in memory (/dev/shm), where also a
+;;; TailPowerSafe copy ends with the system, like the log.
 ;;; On macOS and iOS fsync leaves data in the cache of the drive, which may write the cut before the copy. There a synced copy is
-;;; safe when the process or the system ends, not when the power fails. TailPowerSafe is refused unless the system is known to be Linux.
+;;; safe when the process or the system ends, not when the power fails. So TailPowerSafe is refused where the system isn't known to be
+;;; Linux. On Linux it promises no more than its storage does.
 
 (module db.log_tail
   (export TailSafety TailUnsynced TailSynced TailPowerSafe tail-keep tail-cut tail-copies tail-note tail-left-note tail-stuck-note)
   (import result :as res)
 
   ;; What the copy has to survive. TailUnsynced: the end of the process, for a log that is never synced. TailSynced: also the end of
-  ;; the system, and a power failure except on macOS and iOS. TailPowerSafe: a power failure where the disk keeps what it has synced, or nothing is done.
+  ;; the system, and a power failure except on macOS and iOS. TailPowerSafe: a power failure, on storage where a successful
+  ;; fsync means written, or nothing is done.
   (data TailSafety (TailUnsynced) (TailSynced) (TailPowerSafe))
 
   ;; Bind each name to what its step gives, up to the first error, which is the result then.
@@ -87,14 +97,16 @@
               (_ (done "can't sync the folder" (if sync (fd-fsync-dir (dir-of path)) 0))) (h (res/Ok (line path off end crc))) (_ (need (fx= (fd-pwrite out h 0) (len h)) cant)))
         (done unsynced (if sync (fd-fsync out) 0)))))
 
-  ;; Before the new file out gets the bytes: it is where the log fd is, and its user can read it whatever the umask is.
+  ;; Before the new file out gets the bytes: it is where the log fd is, and its user can read it whatever the umask is. A file system can
+  ;; take the mode without an error and not set it (CIFS), so the mode is looked at.
   (def- usable ((fd i64) (out i64) (name str)) -> (res/Result i64 str) (!fs !fs-ro !try)
     (let* ((m (fd-fchmod out 384)) (a (fd-fstat fd)) (b (fd-fstat out)))
       (steps ((_ (done (cat "can't set the mode of " name) m)) (_ (need (and (vecp a) (vecp b)) (cat "can't look at it and " name))))
-        (need (or (equal (at a 0) (at b 0)) (same-mount? fd out)) "its folder is on another file system"))))
-  ;; True when Linux says that both are open in the same mount. In a container (overlayfs) a log that came with the image can have
-  ;; another device than a new file beside it. nil when there is no such answer.
-  (def- same-mount? ((a i64) (b i64)) -> bool (!fs-ro !try) (let ((x (mount-of a))) (and (not (equal x "")) (equal x (mount-of b)))))
+        (steps ((_ (need (fx= (fxand (at b 3) 256) 256) (cat "nobody could read " name)))) (need (same-place? (mount-of fd) (mount-of out) (equal (at a 0) (at b 0))) "it is mounted by itself, or its folder is on another file system")))))
+  ;; True when the files with the mounts x and y are in one place. The mounts decide when both are known: in a container (overlayfs) a log
+  ;; that came with the image can have another device than a new file beside it, and a log that is mounted by itself can have the
+  ;; same one. Else same-device decides.
+  (def- same-place? ((x str) (y str) (same-device bool)) -> bool (if (or (equal x "") (equal y "")) same-device (equal x y)))
   (def- mount-of ((fd i64)) -> str (!fs-ro !try)
     (match (res/from-try (xa-try (lambda () -> str (read-file (cat "/proc/self/fdinfo/" (str fd))))))
       ((res/Err _) "")
@@ -135,12 +147,30 @@
            ((res/Ok _) (res/Ok (tail-note path off end kept)))
            ((res/Err e) (res/Err (cat (if whole "did not cut " "may have cut ") (place path off end) ": " e ". " (SEEN) ". The bytes are in " (name-of kept)))))))))
 
-  ;; Names of the copies in the folder dir for logs whose names begin with prefix, in any order; whole or not, of this open or of earlier ones.
+  ;; Names of the copies in the folder dir for logs whose names begin with prefix, in any order; whole or not, of this open or of earlier
+  ;; ones. Only names that new-file makes, and no folder, link or the like. One that can't be looked at is named too. prefix is just
+  ;; how a name begins: wal.1 also finds the copies of wal.10.
   (def tail-copies ((dir str) (prefix str)) -> (res/Result (list str) str) !fs-ro
-    (let ((x (sys-readdir-result dir))) (if (fixnump x) (steps ((_ (done "can't list the folder" x))) (res/Ok nil)) (res/Ok (copies-in x prefix nil)))))
-  (def- copies-in ((names (list str)) (prefix str) (acc (list str))) -> (list str)
+    (let ((x (sys-readdir-result dir))) (if (fixnump x) (steps ((_ (done "can't list the folder" x))) (res/Ok nil)) (res/Ok (copies-in dir x prefix nil)))))
+  (def- copies-in ((dir str) (names (list str)) (prefix str) (acc (list str))) -> (list str) !fs-ro
     (if (null names) acc
-      (copies-in (cdr names) prefix (if (and (fx>= (len (car names)) (len prefix)) (string-eq-at (car names) 0 prefix) (fx>= (string-find (car names) ".cut-" (len prefix)) 0)) (cons (car names) acc) acc))))
+      (let ((x (car names)))
+        (copies-in dir (cdr names) prefix
+          (if (and (fx>= (len x) (len prefix)) (string-eq-at x 0 prefix) (copy-name? x (len prefix)) (not (other-kind? (cat dir "/" x)))) (cons x acc) acc)))))
+  (def- other-kind? ((path str)) -> bool !fs-ro (let ((x (fd-fstatat -100 path 1))) (and (vecp x) (not (fx= (fxand (at x 3) 61440) 32768)))))
+  ;; True when x ends, somewhere from i on, with .cut-<off> or .cut-<off>-<2 .. 1000>.
+  (def- copy-name? ((x str) (i i64)) -> bool
+    (let ((p (string-find x ".cut-" i)))
+      (and (fx>= p 0)
+        (or (let* ((a (fx+ p 5)) (b (digits x a)))
+              (and (number? x a b)
+                (or (fx= b (len x))
+                  (let* ((c (fx+ b 1)) (d (digits x c)) (n (fx- d c)))
+                    (and (fx= (byte x b) 45) (fx= d (len x)) (number? x c d) (or (fx< n 4) (string-eq-at x c "1000")) (not (and (fx= n 1) (fx< (byte x c) 50))))))))
+          (copy-name? x (fx+ p 1))))))
+  ;; End of the digits of x from i on. A number has no 0 in front.
+  (def- digits ((x str) (i i64)) -> i64 (if (or (fx>= i (len x)) (fx< (byte x i) 48) (fx> (byte x i) 57)) i (digits x (fx+ i 1))))
+  (def- number? ((x str) (a i64) (b i64)) -> bool (or (fx= b (fx+ a 1)) (and (fx> b a) (not (fx= (byte x a) 48)))))
 
   ;; What the caller of an open is told: the bytes off..end of log were cut and are in the file kept.
   (def tail-note ((log str) (off i64) (end i64) (kept str)) -> str
