@@ -753,7 +753,9 @@
         (cat (sub key 0 63) "/")
         (cat (sub key 0 32) "/" (sub key 33 64))
         (cat (sub key 0 63) (bytes-byte 0))
-        (cat ".." (bytes-byte 47) key)))
+        (cat ".." (bytes-byte 47) key)
+        (cat "A" (sub key 1 64))
+        (cat "g" (sub key 1 64))))
 
 ;; One check per traversal key, for both directions, from i on.
 (def- chk-traversal ((st0 i64) (cache dc/PtxDiskCache) (bad (list str)) (i i64)) -> i64 (!io !ffi !fs-ro !try)
