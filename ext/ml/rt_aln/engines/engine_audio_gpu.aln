@@ -38,7 +38,7 @@
   (def- (bad w) ((rt (AgRt w)) (rc i64) (msg str)) -> (AgRt w)
     (say rt rc (p/ag-error rc 1 0 1 0 0 msg) nil))
   ;; Aliased-error reply that an adapter must not write.
-  (def- (bad-unwritable w) ((rt (AgRt w))) -> (AgRt w) (say rt -1 (p/ag-error-unwritable -1) nil))
+  (def- (bad-unwritable w) ((rt (AgRt w))) -> (AgRt w) (say rt (p/ag-err-invalid-arg) (p/ag-error-unwritable (p/ag-err-invalid-arg)) nil))
   ;; Slot index for a generation-tagged handle, or negative one.
   (def- (slot-of w) ((rt (AgRt w)) (h int)) -> i64
     (let ((i (p/ag-fix (mod h 256))))
@@ -70,7 +70,7 @@
     (let ((spans (list (p/make-agspan desc 64) (p/make-agspan out 256))))
       (cond
         ((not (p/ag-err-safe err spans)) (bad-unwritable rt))
-        ((not (p/ag-spans-disjoint spans)) (bad rt -1 "null, invalid or overlapping cfg/out_plan"))
+        ((not (p/ag-spans-disjoint spans)) (bad rt (p/ag-err-invalid-arg) "null, invalid or overlapping cfg/out_plan"))
         (t (let ((rc (p/ag-validate-cfg cfg)))
              (if (not (fx= rc 0)) (bad rt rc "invalid AgConfig")
                (say rt 0 (p/ag-no-error) (p/ag-compute-plan cfg))))))))
@@ -182,7 +182,7 @@
               (b (o/ag-eng! a (o/ageng-with-fns (o/agcx-eng a) (put (o/ageng-fns (o/agcx-eng a)) i fn))))
               (d (o/ag-drv (o/CuFuncGetAttr 3 fn) b)))
          (if (and (fx= (o/agcx-st d) 0) (not (= (o/ag-vint d) 0)))
-           (o/agcx-with-st d -4) (resolve-kernels (fx+ i 1) d))))))
+           (o/agcx-with-st d (p/ag-err-unsupported)) (resolve-kernels (fx+ i 1) d))))))
   ;; Loads the Pure-Alien PTX bundle and configures Hopper attention.
   (def- (load-ptx w !e :where (o/AgDriver w !e)) ((c (o/AgCx w))) -> (o/AgCx w) !e
     (let* ((a (o/ag-drv (o/CuModLoad (ptx/emit-full-ptx-for-arch (o/ageng-arch (o/agcx-eng c)))) c))
@@ -192,7 +192,7 @@
         (let* ((fn (at (o/ageng-fns (o/agcx-eng d)) 17)) (e (o/ag-drv (o/CuFuncGetAttr 4 fn) d))
                (regs (p/ag-fix (o/ag-vint e))) (pool (fxand (fx+ regs 7) -8)))
           (if (and (fx= (o/agcx-st e) 0) (not (and (fx>= pool 168) (fx<= pool 170))))
-            (o/agcx-with-st e -4) (o/ag-drv (o/CuFuncSetAttr fn 8 114752) e))))))
+            (o/agcx-with-st e (p/ag-err-unsupported)) (o/ag-drv (o/CuFuncSetAttr fn 8 114752) e))))))
   ;; Finds a retained graph record.
   (def- find-graph ((xs (list o/AgGraphRec)) (b i64) (bm i64)) -> (? o/AgGraphRec)
     (cond ((null xs) nil)
@@ -292,12 +292,12 @@
     (let ((d (p/agcfg-device (o/ageng-cfg (o/agcx-eng c)))))
       (cond
         ((or (o/ag-latched (o/agcx-global c) d)
-             (fx= (o/ageng-dma (o/agcx-eng c)) (p/ag-dma-quarantine))) -200)
-        ((fx< (o/agcx-st c) 0) (if (fx= (o/agcx-st c) -1) -90 (o/agcx-st c)))
-        (t -90))))
+             (fx= (o/ageng-dma (o/agcx-eng c)) (p/ag-dma-quarantine))) (p/ag-err-context-lost))
+        ((fx< (o/agcx-st c) 0) (if (fx= (o/agcx-st c) -1) (p/ag-err-cuda) (o/agcx-st c)))
+        (t (p/ag-err-cuda)))))
   ;; Diagnostic for a driver failure.
   (def- (driver-error w) ((c (o/AgCx w)) (code i64) (msg str)) -> p/AgError
-    (p/ag-error code (cond ((fx= code -200) 4) ((fx= code -4) 1) (t 3)) (o/ageng-dma (o/agcx-eng c))
+    (p/ag-error code (cond ((fx= code (p/ag-err-context-lost)) 4) ((fx= code (p/ag-err-unsupported)) 1) (t 3)) (o/ageng-dma (o/agcx-eng c))
                 (if (or (o/agcx-inside c)
                         (o/ag-latched (o/agcx-global c) (p/agcfg-device (o/ageng-cfg (o/agcx-eng c))))) 0 1)
                 (o/agcx-worst c) 0 msg))
@@ -306,8 +306,8 @@
     (let* ((d (p/agcfg-device (o/ageng-cfg (o/agcx-eng c)))) (dev (o/ag-dev-state (o/agcx-global c) d))
            (cap (if (= (o/agdev-cap dev) 0) want (o/agdev-cap dev))))
       (cond
-        ((o/ag-latched (o/agcx-global c) d) (o/agcx-with-st c -200))
-        ((> need (- cap (o/agdev-admitted dev))) (o/agcx-with-st c -10))
+        ((o/ag-latched (o/agcx-global c) d) (o/agcx-with-st c (p/ag-err-context-lost)))
+        ((> need (- cap (o/agdev-admitted dev))) (o/agcx-with-st c (p/ag-err-quarantine-exhausted)))
         (t (o/ag-eng! (o/agcx-with-global c (o/ag-with-dev (o/agcx-global c) d
                                                            (o/agdev-with-admitted (o/agdev-with-cap dev cap)
                                                                                   (+ (o/agdev-admitted dev) need))))
@@ -340,14 +340,14 @@
     (let ((spans (list (p/make-agspan desc 64) (p/make-agspan plan-addr 256) (p/make-agspan out 8))))
       (cond
         ((not (p/ag-err-safe err spans)) (bad-unwritable rt))
-        ((not (p/ag-spans-disjoint spans)) (bad rt -1 "null, invalid or overlapping create buffers"))
+        ((not (p/ag-spans-disjoint spans)) (bad rt (p/ag-err-invalid-arg) "null, invalid or overlapping create buffers"))
         ((not (fx= (p/ag-validate-cfg cfg) 0)) (bad rt (p/ag-validate-cfg cfg) "invalid AgConfig"))
-        ((not (p/ag-plan-equal expected (p/ag-compute-plan cfg))) (bad rt -12 "expected_plan mismatch"))
-        ((not (fx= (fxand (p/agcfg-opts cfg) 1) 0)) (bad rt -4 "FP8 linear pipeline not enabled"))
-        ((not (fx= (fxand (p/agcfg-opts cfg) 2) 0)) (bad rt -4 "fast FP32 logits not enabled"))
+        ((not (p/ag-plan-equal expected (p/ag-compute-plan cfg))) (bad rt (p/ag-err-plan-mismatch) "expected_plan mismatch"))
+        ((not (fx= (fxand (p/agcfg-opts cfg) 1) 0)) (bad rt (p/ag-err-unsupported) "FP8 linear pipeline not enabled"))
+        ((not (fx= (fxand (p/agcfg-opts cfg) 2) 0)) (bad rt (p/ag-err-unsupported) "fast FP32 logits not enabled"))
         ((o/agglobal-proc-fatal (agrt-global rt))
-         (say rt -200 (p/ag-error -200 4 0 0 0 0 "process CUDA fatal latch active") nil))
-        ((fx< (empty-slot (agrt-slots rt) 0) 0) (bad rt -4 "engine table full"))
+         (say rt (p/ag-err-context-lost) (p/ag-error (p/ag-err-context-lost) 4 0 0 0 0 "process CUDA fatal latch active") nil))
+        ((fx< (empty-slot (agrt-slots rt) 0) 0) (bad rt (p/ag-err-unsupported) "engine table full"))
         (t
          (let* ((plan (p/ag-compute-plan cfg)) (c0 (o/ag-cx (agrt-world rt) (agrt-global rt) (o/ag-eng-blank cfg plan)))
                 (a (o/ag-drv (o/CuInit) c0)) (b (o/ag-drv (o/CuDevCount) a)) (count (o/ag-vint b))
@@ -358,10 +358,10 @@
                 (say (agrt-with-global (agrt-with-world rt (o/agcx-world b)) (o/agcx-global b)) code
                      (driver-error b code "CUDA initialization failed") nil)))
              ((or (fx< d 0) (>= d count) (fx>= d 16))
-              (bad (agrt-with-world rt (o/agcx-world b)) -1 "invalid CUDA device_id"))
+              (bad (agrt-with-world rt (o/agcx-world b)) (p/ag-err-invalid-arg) "invalid CUDA device_id"))
              ((o/ag-latched (o/agcx-global b) d)
-              (say (agrt-with-world rt (o/agcx-world b)) -200
-                   (p/ag-error -200 4 0 0 0 0 "CUDA fatal latch active") nil))
+              (say (agrt-with-world rt (o/agcx-world b)) (p/ag-err-context-lost)
+                   (p/ag-error (p/ag-err-context-lost) 4 0 0 0 0 "CUDA fatal latch active") nil))
              (t
               (let* ((g (o/ag-drv (o/CuDevGet d) b)) (cudev (p/ag-fix (o/ag-vint g)))
                      (h (o/ag-eng! g (o/ageng-with-cudev (o/agcx-eng g) cudev)))
@@ -381,23 +381,23 @@
                      (say (agrt-with-global (agrt-with-world rt (o/agcx-world m)) (o/agcx-global m)) code
                           (driver-error m code "device query failed") nil)))
                   ((not (or (fx= arch 80) (fx= arch 90)))
-                   (say (agrt-with-world rt (o/agcx-world m)) -11
-                        (p/ag-error -11 1 0 1 0 arch "only sm_80 and sm_90a supported") nil))
+                   (say (agrt-with-world rt (o/agcx-world m)) (p/ag-err-arch-unsupported)
+                        (p/ag-error (p/ag-err-arch-unsupported) 1 0 1 0 arch "only sm_80 and sm_90a supported") nil))
                   ((and (not (= (o/agdev-cap dev) 0)) (> req 0) (not (= (o/agdev-cap dev) req)))
-                   (bad (agrt-with-world rt (o/agcx-world m)) -1 "conflicting quarantine cap"))
+                   (bad (agrt-with-world rt (o/agcx-world m)) (p/ag-err-invalid-arg) "conflicting quarantine cap"))
                   (t
                    (let ((adm (admit m need want)))
                      (if (not (fx= (o/agcx-st adm) 0))
                        (say (agrt-with-global (agrt-with-world rt (o/agcx-world adm)) (o/agcx-global adm))
                             (o/agcx-st adm)
-                            (p/ag-error (o/agcx-st adm) (if (fx= (o/agcx-st adm) -200) 4 1) 0
-                                        (if (fx= (o/agcx-st adm) -200) 0 1) 0 0
+                            (p/ag-error (o/agcx-st adm) (if (fx= (o/agcx-st adm) (p/ag-err-context-lost)) 4 1) 0
+                                        (if (fx= (o/agcx-st adm) (p/ag-err-context-lost)) 0 1) 0 0
                                         "quarantine budget exhausted or context lost") nil)
                        (let* ((built (create-gpu adm)) (st (o/agcx-st built)))
                          (if (fx= st 0)
                            (let ((done (o/ag-leave built)))
                              (if (not (fx= (o/agcx-st done) 0))
-                               (let* ((uw (unwind done nil)) (code -200))
+                               (let* ((uw (unwind done nil)) (code (p/ag-err-context-lost)))
                                  (say (agrt-with-global (agrt-with-world rt (o/agcx-world uw)) (o/agcx-global uw))
                                       code (driver-error uw code "context restoration failed") nil))
                                (let ((i (empty-slot (agrt-slots rt) 0)) (gen (agrt-next-gen rt)))
@@ -417,12 +417,12 @@
       (t
        (let ((i (slot-of rt h)))
          (if (fx< i 0)
-           (bad rt -1 "stale engine handle")
+           (bad rt (p/ag-err-invalid-arg) "stale engine handle")
            (let ((s (at (agrt-slots rt) i)))
              (cond
-               ((null s) (bad rt -1 "stale engine handle"))
+               ((null s) (bad rt (p/ag-err-invalid-arg) "stale engine handle"))
                ((o/ageng-busy (agslot-eng s))
-                (bad rt -5 "engine busy during destroy"))
+                (bad rt (p/ag-err-busy) "engine busy during destroy"))
                (t
                 (let* ((c0 (o/ag-cx (agrt-world rt) (agrt-global rt) (agslot-eng s)))
                        (a (o/ag-enter c0)) (uw (unwind a (o/agcx-inside a)))
@@ -432,8 +432,8 @@
                                                (p/agcfg-device (o/ageng-cfg (o/agcx-eng left))))
                                  (not (fx= (o/agcx-st left) 0)))))
                   (if lost
-                    (say (store rt i s left) -200
-                         (driver-error left -200 "destroy quarantined unproven resources") nil)
+                    (say (store rt i s left) (p/ag-err-context-lost)
+                         (driver-error left (p/ag-err-context-lost) "destroy quarantined unproven resources") nil)
                     (say (make-agrt (o/agcx-world left) (o/agcx-global left) (put (agrt-slots rt) i nil)
                                     (agrt-next-gen rt) 0 (p/ag-no-error) nil)
                          0 (p/ag-no-error) nil)))))))))))
@@ -445,15 +445,15 @@
   ;; Preflight status for busy, fatal, poisoned and loaded state.
   (def- state-status ((g o/AgGlobal) (e o/AgEng) (need-loaded bool)) -> i64
     (cond
-      ((o/ageng-busy e) -5)
-      ((o/ag-latched g (p/agcfg-device (o/ageng-cfg e))) -200)
-      ((o/ageng-poisoned e) -100)
-      ((and need-loaded (not (o/ageng-loaded e))) -6)
+      ((o/ageng-busy e) (p/ag-err-busy))
+      ((o/ag-latched g (p/agcfg-device (o/ageng-cfg e))) (p/ag-err-context-lost))
+      ((o/ageng-poisoned e) (p/ag-err-poisoned))
+      ((and need-loaded (not (o/ageng-loaded e))) (p/ag-err-not-loaded))
       (t 0)))
   ;; Diagnostic class for a preflight status.
-  (def- state-class ((rc i64)) -> i64 (cond ((fx= rc -200) 4) ((fx= rc -100) 3) (t 1)))
+  (def- state-class ((rc i64)) -> i64 (cond ((fx= rc (p/ag-err-context-lost)) 4) ((fx= rc (p/ag-err-poisoned)) 3) (t 1)))
   ;; Restored flag for a preflight status. One rule everywhere: lost never reports restored.
-  (def- state-restored ((rc i64)) -> i64 (if (fx= rc -200) 0 1))
+  (def- state-restored ((rc i64)) -> i64 (if (fx= rc (p/ag-err-context-lost)) 0 1))
   ;; Probes one nonfatal failure and escalates an unexpected query error.
   (def- (probe w !e :where (o/AgDriver w !e)) ((st i64) (d i64) (c (o/AgCx w))) -> (o/AgCx w) !e
     (if (or (fx= st 0) (not (o/agcx-inside c)) (o/ag-latched (o/agcx-global c) d)) c
@@ -537,9 +537,9 @@
         (if (not (fx= (o/agcx-st a) 0))
           ;; Every FileRead failure is IO. Short reads surface as -1 from reply checks and
           ;; EINTR as -4; both must read AG_ERR_IO (-7), never leak the inner status.
-          (agload-with-rc (agload-with-cx x a) -7)
+          (agload-with-rc (agload-with-cx x a) (p/ag-err-io))
           (let* ((data (o/agcx-val a)) (sha (sha-feed (agload-sha x) data do)))
-            (if (null sha) (agload-with-rc (agload-with-cx x a) -7)
+            (if (null sha) (agload-with-rc (agload-with-cx x a) (p/ag-err-io))
               (let* ((b (if (agload-wrote x) a
                           (o/ag-eng! a (o/ageng-with-verified (o/ageng-with-loaded (o/agcx-eng a) nil) nil))))
                      (d (o/ag-sync (o/ag-htod dst 33554432 data b))))
@@ -581,7 +581,7 @@
            (caller (sha-present (p/agloadreq-sha req) 0))
            (do (or pinned caller))
            ((a (o/AgCx w)) (o/ag-run (o/FileOpen (p/agloadreq-path req)) c0))
-           (x0 (make-agload a (cs/sha256-stream-init) nil (if (fx= (o/agcx-st a) 0) 0 -7)
+           (x0 (make-agload a (cs/sha256-stream-init) nil (if (fx= (o/agcx-st a) 0) 0 (p/ag-err-io))
                             (if (fx= (o/agcx-st a) 0) (o/ag-vint a) -1))))
       (if (not (fx= (agload-rc x0) 0))
         x0
@@ -592,21 +592,21 @@
                (hlen (le64 prefix 7 0)))
           (cond
             ((or (not (fx= (o/agcx-st d) 0)) (< size 16))
-             (close-load (make-agload d (agload-sha x0) nil -7 (agload-fd x0))))
+             (close-load (make-agload d (agload-sha x0) nil (p/ag-err-io) (agload-fd x0))))
             ((or (<= hlen 0) (> hlen 16777216) (> (+ 8 hlen) size))
-             (close-load (make-agload d (agload-sha x0) nil -8 (agload-fd x0))))
+             (close-load (make-agload d (agload-sha x0) nil (p/ag-err-safetensors) (agload-fd x0))))
             (t
              (let* (((e (o/AgCx w)) (o/ag-run (o/FileRead (agload-fd x0) 8 (p/ag-fix hlen)) d))
                     (header (if (fx= (o/agcx-st e) 0) (o/agcx-val e) (u8-vec-make 0 0)))
                     (xs (if (fx= (o/agcx-st e) 0) (parse-header (bc/u8-vec-to-bytes header) (- size (+ 8 hlen))) nil)))
                (cond
-                 ((not (fx= (o/agcx-st e) 0)) (close-load (make-agload e (agload-sha x0) nil -7 (agload-fd x0))))
-                 ((null xs) (close-load (make-agload e (agload-sha x0) nil -8 (agload-fd x0))))
+                 ((not (fx= (o/agcx-st e) 0)) (close-load (make-agload e (agload-sha x0) nil (p/ag-err-io) (agload-fd x0))))
+                 ((null xs) (close-load (make-agload e (agload-sha x0) nil (p/ag-err-safetensors) (agload-fd x0))))
                  (t
                   (let* ((s1 (sha-feed (agload-sha x0) prefix do))
                          (s2 (if (null s1) nil (sha-feed s1 header do))))
                     (if (null s2)
-                      (close-load (make-agload e (agload-sha x0) nil -7 (agload-fd x0)))
+                      (close-load (make-agload e (agload-sha x0) nil (p/ag-err-io) (agload-fd x0)))
                       (let* ((streamed (stream-all xs (+ 8 hlen) do (make-agload e s2 nil 0 (agload-fd x0))))
                              (closed (close-load streamed)))
                         (if (not (fx= (agload-rc closed) 0)) closed
@@ -614,7 +614,7 @@
                                  (pin-ok (and do (equal (p/ag-hex dig) (p/ag-pinned-sha256 "model.safetensors"))))
                                  (caller-ok (if caller (equal dig (bc/u8-vec-to-bytes (p/agloadreq-sha req))) t)))
                             (if (or (not caller-ok) (and pinned (not pin-ok)))
-                              (agload-with-rc closed -9)
+                              (agload-with-rc closed (p/ag-err-digest-mismatch))
                               (let* ((c (o/agcx-eng (agload-cx closed)))
                                      (a1 (zero-kbias 0 (agload-cx closed)))
                                      (a2 (o/ag-memset (+ (o/ag-w a1 7) 132776960) 261120 a1))
@@ -631,16 +631,16 @@
                        (p/agloadreq-suppress-span req))) (i (slot-of rt h)))
       (cond
         ((not (p/ag-err-safe (p/agloadreq-err req) spans)) (bad-unwritable rt))
-        ((fx< i 0) (bad rt -1 "stale engine handle"))
+        ((fx< i 0) (bad rt (p/ag-err-invalid-arg) "stale engine handle"))
         (t
          (let ((s (at (agrt-slots rt) i)))
-           (if (null s) (bad rt -1 "stale engine handle")
+           (if (null s) (bad rt (p/ag-err-invalid-arg) "stale engine handle")
              (let* ((e (agslot-eng s)) (state (state-status (agrt-global rt) e nil)))
                (cond
-                 ((not (p/ag-spans-disjoint spans)) (bad rt -1 "invalid or overlapping load spans"))
+                 ((not (p/ag-spans-disjoint spans)) (bad rt (p/ag-err-invalid-arg) "invalid or overlapping load spans"))
                  ((not (fx= state 0))
                   (say rt state (p/ag-error state (state-class state) (o/ageng-dma e) (state-restored state) 0 0 "engine unavailable") nil))
-                 ((not (fx= (p/agloadreq-abi req) 1)) (bad rt -2 "load abi_version mismatch"))
+                 ((not (fx= (p/agloadreq-abi req) 1)) (bad rt (p/ag-err-abi-mismatch) "load abi_version mismatch"))
                  ((or (not (= (p/agloadreq-reserved req) 0))
                       (not (or (fx= (p/agloadreq-flags req) 0) (fx= (p/agloadreq-flags req) 1)
                                (fx= (p/agloadreq-flags req) 2)))
@@ -652,9 +652,9 @@
                       (fx<= (len (p/agloadreq-path req)) 0) (fx>= (len (p/agloadreq-path req)) 4096)
                       (not (path-ok (p/agloadreq-path req) 0))
                       (> (p/agspan-bytes (p/agloadreq-suppress-span req)) 262144))
-                  (bad rt -1 "invalid load request"))
+                  (bad rt (p/ag-err-invalid-arg) "invalid load request"))
                  ((and (fx= (p/agloadreq-flags req) 1) (not (p/ag-pinned-mask-ok (p/agloadreq-suppress req))))
-                  (say rt -9 (p/ag-error -9 1 (o/ageng-dma e) 1 0 0 "pinned suppress mask mismatch") nil))
+                  (say rt (p/ag-err-digest-mismatch) (p/ag-error (p/ag-err-digest-mismatch) 1 (o/ageng-dma e) 1 0 0 "pinned suppress mask mismatch") nil))
                  (t
                   (let* ((a (o/ag-enter (o/ag-cx (agrt-world rt) (agrt-global rt) e)))
                          (x (if (fx= (o/agcx-st a) 0) (load-inner req a)
@@ -692,19 +692,19 @@
                        (p/agmelreq-pcm-span req))) (i (slot-of rt h)))
       (cond
         ((not (p/ag-err-safe (p/agmelreq-err req) spans)) (bad-unwritable rt))
-        ((fx< i 0) (bad rt -1 "stale engine handle"))
+        ((fx< i 0) (bad rt (p/ag-err-invalid-arg) "stale engine handle"))
         (t
          (let ((s (at (agrt-slots rt) i)))
-           (if (null s) (bad rt -1 "stale engine handle")
+           (if (null s) (bad rt (p/ag-err-invalid-arg) "stale engine handle")
              (let* ((e (agslot-eng s)) (cfg (o/ageng-cfg e)) (state (state-status (agrt-global rt) e nil))
                     (total (p/agmelreq-total req)) (org (p/agmelreq-origin req))
                     (cs (p/agmelreq-samples req)) (lh (p/agmelreq-left-halo req))
                     (rh (p/agmelreq-right-halo req)) (want (* (+ lh (+ cs rh)) 4)))
                (cond
-                 ((not (p/ag-spans-disjoint spans)) (bad rt -1 "null or overlapping mel spans"))
+                 ((not (p/ag-spans-disjoint spans)) (bad rt (p/ag-err-invalid-arg) "null or overlapping mel spans"))
                  ((not (fx= state 0))
                   (say rt state (p/ag-error state (state-class state) (o/ageng-dma e) (state-restored state) 0 0 "engine unavailable") nil))
-                 ((not (fx= (p/agmelreq-abi req) 1)) (bad rt -2 "mel abi_version mismatch"))
+                 ((not (fx= (p/agmelreq-abi req) 1)) (bad rt (p/ag-err-abi-mismatch) "mel abi_version mismatch"))
                  ((or (not (fx= (p/agmelreq-reserved req) 0)) (not (= (p/agmelreq-reserved1 req) 0))
                       (< total 201) (fx<= cs 0) (fx> cs 480000) (< org 0) (not (= (mod org 160) 0))
                       (>= org total) (> cs (- total org))
@@ -715,7 +715,7 @@
                       (not (= want (len (p/agmelreq-pcm req))))
                       (> want (+ (* (p/agcfg-max-batch cfg) 1920000) 1600))
                       (not (p/ag-f32-finite (p/agmelreq-running-bits req))))
-                  (bad rt -1 "invalid mel span or halo geometry"))
+                  (bad rt (p/ag-err-invalid-arg) "invalid mel span or halo geometry"))
                  (t
                   (let* ((f0 (/ org 160)) (f1 (p/ag-min-int (/ (+ org cs) 160) (/ total 160)))
                          (nf (p/ag-fix (- f1 f0))))
@@ -736,8 +736,8 @@
                            (let ((code (failure-code done)))
                              (say (store rt i s done) code (driver-error done code "mel execution failed") nil)))
                           ((or (not (fx= (i32-at bytes 4) 0)) (not (p/ag-f32-finite (u8-vec-u32-at bytes 0))))
-                           (say (store rt i s done) -50
-                                (p/ag-error -50 2 (p/ag-dma-drained) 1 0 0 "non-finite PCM") nil))
+                           (say (store rt i s done) (p/ag-err-nonfinite)
+                                (p/ag-error (p/ag-err-nonfinite) 2 (p/ag-dma-drained) 1 0 0 "non-finite PCM") nil))
                           (t (say (store rt i s done) 0 (p/ag-no-error) (u8-vec-u32-at bytes 0))))))))))))))))
 
   ;; True when prompt tokens are in vocabulary.
@@ -748,17 +748,17 @@
     (let* ((cfg (o/ageng-cfg e)) (b (p/agdecode-batch d)) (bm (p/agdecode-beams d))
            (pl (p/agdecode-prompt-len d)) (mn (p/agdecode-max-new d)))
       (cond
-        ((or (not (fx= abi 1)) (not (fx= (p/agoutspec-abi out) 1))) -2)
+        ((or (not (fx= abi 1)) (not (fx= (p/agoutspec-abi out) 1))) (p/ag-err-abi-mismatch))
         ((or (fx<= b 0) (fx> b (p/agcfg-max-batch cfg)) (fx<= bm 0) (fx> bm (p/agcfg-max-beams cfg))
              (fx<= pl 0) (fx> pl (p/agcfg-max-prompt cfg)) (fx> pl 224) (fx<= mn 0)
              (fx> mn (p/agcfg-max-new cfg)) (fx> (fx+ pl mn) 448)
              (not (fx= (fxand (p/agdecode-flags d) -16) 0))
              (fx< (p/agdecode-early d) 0) (fx> (p/agdecode-early d) 2)
              (fx< (p/agdecode-max-ts d) 0) (fx> (p/agdecode-max-ts d) 1500)
-             (not (p/ag-length-penalty-ok (p/agdecode-length-penalty-bits d)))) -1)
+             (not (p/ag-length-penalty-ok (p/agdecode-length-penalty-bits d)))) (p/ag-err-invalid-arg))
         ((or (not (= (p/agspan-bytes (p/agdecode-prompt-span d)) (* (fx* b pl) 4)))
              (not (fx= (len (p/agdecode-prompts d)) (fx* b pl)))
-             (not (prompts-ok (p/agdecode-prompts d) 0))) -1)
+             (not (prompts-ok (p/agdecode-prompts d) 0))) (p/ag-err-invalid-arg))
         ((or (not (p/ag-span-valid (p/agoutspec-tokens out))) (= (p/agspan-ptr (p/agoutspec-tokens out)) 0)
              (< (p/agspan-bytes (p/agoutspec-tokens out)) (* (fx* b mn) 4))
              (not (p/ag-span-valid (p/agoutspec-lengths out))) (= (p/agspan-ptr (p/agoutspec-lengths out)) 0)
@@ -767,8 +767,8 @@
              (< (p/agspan-bytes (p/agoutspec-statuses out)) (* b 4))
              (not (p/ag-span-valid (p/agoutspec-scores out)))
              (and (not (= (p/agspan-ptr (p/agoutspec-scores out)) 0))
-                  (< (p/agspan-bytes (p/agoutspec-scores out)) (* b 4)))) -3)
-        ((not (p/ag-spans-disjoint spans)) -1)
+                  (< (p/agspan-bytes (p/agoutspec-scores out)) (* b 4)))) (p/ag-err-bounds))
+        ((not (p/ag-spans-disjoint spans)) (p/ag-err-invalid-arg))
         (t 0))))
   ;; All spans for a transcription call.
   (def- trans-spans ((desc int) (size int) (inputs (list p/AgSpan)) (d p/AgDecode) (out p/AgOutSpec))
@@ -801,7 +801,7 @@
            (enc (if (fx= br b) (find-graph (o/ageng-enc-graphs (o/agcx-eng c0)) b 0) nil))
            (a (cond
                 ((fx= br b)
-                 (if (null enc) (o/agcx-with-st c0 -90)
+                 (if (null enc) (o/agcx-with-st c0 (p/ag-err-cuda))
                    (o/ag-drv (o/CuGraphLaunch (o/aggraphrec-exec enc) (o/ageng-stream (o/agcx-eng c0)))
                              (o/ag-in-flight c0))))
                 (t (o/ag-run-encoder br b c0))))
@@ -861,7 +861,7 @@
                      (p/agtransout-with-flags (car r) (if (o/ageng-verified (o/agcx-eng done)) 1 0))
                      (o/ageng-gen (o/agcx-eng done)))))
           (if (cdr r)
-            (say (store rt i s done) -50 (p/ag-error -50 2 (p/ag-dma-drained) 1 0 0 "non-finite row") out)
+            (say (store rt i s done) (p/ag-err-nonfinite) (p/ag-error (p/ag-err-nonfinite) 2 (p/ag-dma-drained) 1 0 0 "non-finite row") out)
             (say (store rt i s done) 0 (p/ag-no-error) out))))))
 
   ;; Copies packed rows into zero-padded microbatch PCM.
@@ -917,17 +917,17 @@
            (i (slot-of rt h)))
       (cond
         ((not (p/ag-err-safe (p/agtransreq-err req) spans)) (bad-unwritable rt))
-        ((fx< i 0) (bad rt -1 "stale engine handle"))
+        ((fx< i 0) (bad rt (p/ag-err-invalid-arg) "stale engine handle"))
         (t
          (let ((s (at (agrt-slots rt) i)))
-           (if (null s) (bad rt -1 "stale engine handle")
+           (if (null s) (bad rt (p/ag-err-invalid-arg) "stale engine handle")
              (let* ((e (agslot-eng s)) (state (state-status (agrt-global rt) e t))
                     (lf (not (fx= (fxand (p/agdecode-flags d) 8) 0))) (br (p/agdecode-batch d))
                     (pcm-b (p/agspan-bytes (p/agtransreq-pcm-span req))))
                (cond
                  ((not (fx= state 0))
                   (say rt state (p/ag-error state (state-class state) (o/ageng-dma e) (state-restored state) 0 0 "engine unavailable") nil))
-                 ((not (fx= (p/agtransreq-reserved req) 0)) (bad rt -1 "reserved field"))
+                 ((not (fx= (p/agtransreq-reserved req) 0)) (bad rt (p/ag-err-invalid-arg) "reserved field"))
                  ((not (fx= (validate-decode e (p/agtransreq-abi req) d out spans) 0))
                   (bad rt (validate-decode e (p/agtransreq-abi req) d out spans) "invalid transcription"))
                  ((not (if lf
@@ -948,7 +948,7 @@
                               (= (p/agspan-bytes (p/agtransreq-lens-span req)) (* br 4))
                               (fx= (len (p/agtransreq-lens req)) br)
                               (lens-ok (p/agtransreq-lens req) 0 0 (/ pcm-b 4)))))
-                  (bad rt -1 "invalid PCM or long-form geometry"))
+                  (bad rt (p/ag-err-invalid-arg) "invalid PCM or long-form geometry"))
                  (t
                   (let* ((a (o/ag-enter (o/ag-cx (agrt-world rt) (agrt-global rt) e)))
                          (b (o/ag-memset (o/ag-p a 5) 128 a))
@@ -963,21 +963,21 @@
            (i (slot-of rt h)))
       (cond
         ((not (p/ag-err-safe (p/agfeatreq-err req) spans)) (bad-unwritable rt))
-        ((fx< i 0) (bad rt -1 "stale engine handle"))
+        ((fx< i 0) (bad rt (p/ag-err-invalid-arg) "stale engine handle"))
         (t
          (let ((s (at (agrt-slots rt) i)))
-           (if (null s) (bad rt -1 "stale engine handle")
+           (if (null s) (bad rt (p/ag-err-invalid-arg) "stale engine handle")
              (let* ((e (agslot-eng s)) (state (state-status (agrt-global rt) e t)) (br (p/agdecode-batch d)))
                (cond
                  ((not (fx= state 0))
                   (say rt state (p/ag-error state (state-class state) (o/ageng-dma e) (state-restored state) 0 0 "engine unavailable") nil))
                  ((or (not (fx= (p/agfeatreq-reserved req) 0)) (not (= (p/agfeatreq-reserved1 req) 0)))
-                  (bad rt -1 "reserved field"))
+                  (bad rt (p/ag-err-invalid-arg) "reserved field"))
                  ((not (fx= (validate-decode e (p/agfeatreq-abi req) d out spans) 0))
                   (bad rt (validate-decode e (p/agfeatreq-abi req) d out spans) "invalid transcription"))
                  ((or (not (= (p/agspan-bytes (p/agfeatreq-features-span req)) (* br 768000)))
                       (not (= (len (p/agfeatreq-features req)) (* br 768000))))
-                  (bad rt -1 "invalid feature span"))
+                  (bad rt (p/ag-err-invalid-arg) "invalid feature span"))
                  (t
                   (let* ((a (o/ag-enter (o/ag-cx (agrt-world rt) (agrt-global rt) e)))
                          (b (o/ag-memset (o/ag-p a 5) 128 a))
