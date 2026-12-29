@@ -366,17 +366,71 @@
                  (cond ((fx< rb 0) (res/None))
                        ((fx= (cbor-cmp v key t) 0) (if (shape? (prest e)) (res/Some (narrow (prest e))) (res/None)))
                        (t (map-get-loop (prest es) (fx- n 1) key rb rk))))))))
-  ;; Direct text-key tree scan; -2 falls back when an inspected key is not a well-shaped text record.
-  (def- (map-get-text a) ((es a) (n i64) (ks str) (b i64)) -> (values (? CborVal) i64)
+  ;; @opt-hot Fast int-key scan for homogeneous CUInt/CNegInt maps; falls back to map-get-loop on any other key.
+  ;; Int keys cost head-size bytes and one item under prepare, and equal iff same constructor and limbs,
+  ;; because cbor-cmp orders different majors apart even in semantic mode.
+  (def- (map-get-int a) ((es a) (n i64) (key CborVal) (neg bool) (hi i64) (lo i64) (b i64) (k i64)) -> (res/Option CborVal)
+    (cond
+      ((or (fx= n 0) (null es)) (res/None))
+      ((not (and (pairp es) (pairp (pfirst es)))) (res/None))
+      (t
+       (let* ((e (pfirst es))
+              (ek (pfirst e))
+              ((ek1 CborVal) (narrow ek)))
+         (cond ((not (and (vecp ek1) (fx= (vec-len ek1) 4) (eq (vec-ref ek1 1) 'cbor-record) (fixnump (vec-ref ek1 2)) (fixnump (vec-ref ek1 3)))) (map-get-loop es n key b k))
+               (t (match ek1
+         ((CUInt _ h l)
+          (if (not (and (fx>= h 0) (fx<= h 4294967295) (fx>= l 0) (fx<= l 4294967295)))
+            (map-get-loop es n key b k)
+            (let ((cost (cond ((fx> h 0) 9) ((fx< l 24) 1) ((fx< l 256) 2) ((fx< l 65536) 3) (t 5))))
+              (cond ((fx<= k 0) (res/None))
+                    ((fx< b cost) (res/None))
+                    ((and (not neg) (fx= h hi) (fx= l lo)) (if (shape? (prest e)) (res/Some (narrow (prest e))) (res/None)))
+                    (t (map-get-int (prest es) (fx- n 1) key neg hi lo (fx- b cost) (fx- k 1)))))))
+         (_ (match ek1
+              ((CNegInt _ h l)
+               (if (not (and (fx>= h 0) (fx<= h 4294967295) (fx>= l 0) (fx<= l 4294967295)))
+                 (map-get-loop es n key b k)
+                 (let ((cost (cond ((fx> h 0) 9) ((fx< l 24) 1) ((fx< l 256) 2) ((fx< l 65536) 3) (t 5))))
+                   (cond ((fx<= k 0) (res/None))
+                         ((fx< b cost) (res/None))
+                         ((and neg (fx= h hi) (fx= l lo)) (if (shape? (prest e)) (res/Some (narrow (prest e))) (res/None)))
+                         (t (map-get-int (prest es) (fx- n 1) key neg hi lo (fx- b cost) (fx- k 1)))))))
+              (_ (map-get-loop es n key b k)))))))))))
+  ;; @opt-hot Direct text-key tree scan; -2 falls back when an inspected key is not a well-shaped text record.
+  ;; kn is the search key length and kw packs its first/last words for a single-load word compare;
+  ;; an equal key needs no UTF-8 recheck because the search key was already validated by prepare.
+  (def- (map-get-text a) ((es a) (n i64) (ks str) (kn i64) (kw0 i64) (kw1 i64) (sh bool) (b i64)) -> (values (? CborVal) i64)
     (cond ((or (fx= n 0) (null es)) (values nil -1))
           ((not (and (pairp es) (pairp (pfirst es)))) (values nil -1))
-          (t (let* ((e (pfirst es)) (s (text-key (pfirst e))))
-               (if (null s) (values nil -2)
-                 (let ((cost (fx+ (head-size 0 (len s)) (len s))))
-                   (cond ((fx< b cost) (values nil -1))
-                         ((not (cbor-utf8? s)) (values nil -1))
-                         ((equal s ks) (if (shape? (prest e)) (values (narrow (prest e)) 0) (values nil -1)))
-                         (t (map-get-text (prest es) (fx- n 1) ks (fx- b cost))))))))))
+          (t
+       (let* ((e (pfirst es))
+              (s (text-key (pfirst e))))
+         (if (null s)
+           (values nil -2)
+           (let* ((ls (len s))
+                  (cost (fx+ ls (cond ((fx< ls 24) 1) ((fx< ls 256) 2) ((fx< ls 65536) 3) (t 5)))))
+             (cond
+               ((fx< b cost) (values nil -1))
+               ((and (fx= ls kn)
+                     (cond ((fx= kn 0) t)
+                           (sh (and (fx= (bytes-u32-at s 0) kw0)
+                                      (fx= (bytes-u32-at s (fx- ls 4)) kw1)))
+                           (t (equal s ks))))
+                (if (shape? (prest e)) (values (narrow (prest e)) 0) (values nil -1)))
+               ((not
+                  (or (fx= ls 0)
+                    (and sh (fx>= ls 4)
+                      (fx<= ls 8)
+                      (fx= (fxand (bytes-u32-at s 0) 2155905152) 0)
+                      (fx= (fxand (bytes-u32-at s (fx- ls 4)) 2155905152) 0))
+                    (and (fx< (fx- ls 1) 3)
+                      (fx< (byte s 0) 128)
+                      (or (fx< ls 2) (fx< (byte s 1) 128))
+                      (or (fx< ls 3) (fx< (byte s 2) 128)))
+                    (cbor-utf8? s)))
+                (values nil -1))
+               (t (map-get-text (prest es) (fx- n 1) ks kn kw0 kw1 sh (fx- b cost))))))))))
   ;; Direct tape scan for a text key (a map CTape holds no other kind); returns -2 to fall back to full unroll.
   (def- (tape-text-lookup a) ((m CborVal) (key a)) -> (values (? CborVal) i64)
     (match m
@@ -406,11 +460,19 @@
             (bind ((kn CborVal) (rb i64) (_rk i64) (_fl i64)) (prepare key 0 512 67108864 67108864 3)
               (if (fx< rb 0) (res/None)
                 (match kn
-                  ((CText _ ks) (bind ((fv (? CborVal)) (st i64)) (map-get-text es n ks 67108864)
+                  ((CText _ ks) (bind ((fv (? CborVal)) (st i64)) (map-get-text es n ks (len ks)
+                                  (if (fx>= (len ks) 4) (bytes-u32-at ks 0) 0)
+                                  (if (fx>= (len ks) 4) (bytes-u32-at ks (fx- (len ks) 4)) 0)
+                                  (and (fx>= (len ks) 4) (fx<= (len ks) 8))
+                                  67108864)
                                   (cond ((fx= st 0) (if (null fv) (res/None) (res/Some fv)))
                                         ((fx= st -1) (res/None))
                                         (t (map-get-loop es n kn 67108864 67108864)))))
-                  (_ (map-get-loop es n kn 67108864 67108864))))))
+                  (_ (match kn
+                       ((CUInt _ h l) (map-get-int es n kn nil h l 67108864 67108864))
+                       (_ (match kn
+                            ((CNegInt _ h l) (map-get-int es n kn t h l 67108864 67108864))
+                            (_ (map-get-loop es n kn 67108864 67108864))))))))))
            (_ (res/None))))))
 
   ;; ---------------------------------------------------------------------------

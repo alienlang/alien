@@ -7634,6 +7634,12 @@
       (rat run-pure-a64 "cbor" "tests/stdlib/codec/cbor_test.aln") (rat run-pure-wasm32 "cbor" "tests/stdlib/codec/cbor_test.aln")
       (ra run-modes "cbor 100k round trips, bridge budgets and resource caps" "tests/stdlib/codec/cbor_scale_test.aln"
         ("--strict-types" "--caps" "io,exec,fs-ro") "CBOR_SCALE_OK" (o1 o2))
+      (ra run-modes "cbor map-get fast scans" "tests/stdlib/codec/cbor/cbor_mapget_regress_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "cbor map-get forged scans" "tests/stdlib/codec/cbor/cbor_mapget_forged_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "cbor_mapget" "tests/stdlib/codec/cbor/cbor_mapget_regress_test.aln")
+      (rat run-pure-wasm32-compact "cbor_mapget" "tests/stdlib/codec/cbor/cbor_mapget_regress_test.aln")
+      (rat run-pure-a64 "cbor_mapget_forged" "tests/stdlib/codec/cbor/cbor_mapget_forged_test.aln")
+      (rat run-pure-wasm32-compact "cbor_mapget_forged" "tests/stdlib/codec/cbor/cbor_mapget_forged_test.aln")
       (ra run-modes "cbor legacy wide, nested, diagnostic and hex guards" "tests/stdlib/codec/cbor_bomb_time.aln" ("--strict-types" "--caps" "io")
         "CBOR_BOMB_OK" (o1 o2))
       (rat run-checked-codec "cbor_checked" "tests/stdlib/codec/cbor_checked_test.aln" "CBOR_CHECKED_OK rfc8949+det+diff ALL_TESTS_PASSED")))

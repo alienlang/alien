@@ -1,0 +1,81 @@
+;;; Dedicated forged-key and improper-list regressions for the direct cbor-map-get fast scans.
+(import data.cbor :as c)
+(import result :as res)
+
+(def- unwrap ((r (res/Result c/CborVal str))) -> c/CborVal
+  (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+(def- tv ((s str)) -> c/CborVal (unwrap (c/cbor-text s)))
+(def- iv ((n i64)) -> c/CborVal (unwrap (c/cbor-int n)))
+
+(def- (raw-tag a b) ((v a)) -> b
+  (vec-ref (let ((k 1)) (vec-ref (vec 0 v) k)) 0))
+
+(def- (as-cbor a) ((x a)) -> c/CborVal (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+(def- (read-forged a) ((v c/CborVal) (fields str)) -> a
+  (let ((k 1)) (vec-ref (vec 0 (car (parse-lisp (cat "#(" (format-sexp (raw-tag v)) " cbor-record " fields ")")))) k)))
+
+(def- (cmap-forged a) ((entries a) (n i64)) -> c/CborVal
+  (as-cbor (vec (raw-tag (unwrap (c/cbor-map nil))) 'cbor-record entries n 1 1)))
+
+(def- get-eq? ((m c/CborVal) (k c/CborVal) (want c/CborVal)) -> bool
+  (match (c/cbor-map-get m k) ((res/Some v) (c/cbor-equal? v want)) ((res/None) nil)))
+
+(def- get-none? ((m c/CborVal) (k c/CborVal)) -> bool
+  (match (c/cbor-map-get m k) ((res/Some _) nil) ((res/None) t)))
+
+(def- ck ((who str) (ok bool)) -> bool
+  (if ok t (error (cat "cbor_mapget_forged: " who))))
+
+;; A one-entry forged map (index 0) with the given key and value 7.
+(def- one ((k c/CborVal)) -> c/CborVal
+  (cmap-forged (list (cons k (iv 7))) 1))
+
+;; A two-entry forged map with the given first key and a valid second int entry.
+(def- two ((k c/CborVal)) -> c/CborVal
+  (cmap-forged (list (cons k (iv 7)) (cons (iv 2) (iv 2))) 2))
+
+(def main () -> str
+  (let* ((bad-int (as-cbor (vec (raw-tag (iv 1)) 'bogus 0 0)))
+         (bad-text (as-cbor (vec (raw-tag (tv "a")) 'bogus "a")))
+         (checks (list
+         (ck "marker int earlier" (get-none? (two bad-int) (iv 2)))
+         (ck "marker int hit pos" (get-none? (one bad-int) (iv 1)))
+         (ck "marker text" (get-none? (one bad-text) (tv "a")))
+         (ck "short arity int" (get-none? (one (as-cbor (vec (raw-tag (iv 1)) 'cbor-record 0))) (iv 1)))
+         (ck "long arity int" (get-none? (one (as-cbor (vec (raw-tag (iv 1)) 'cbor-record 0 1 9))) (iv 1)))
+         (ck "short arity text" (get-none? (one (as-cbor (vec (raw-tag (tv "a")) 'cbor-record))) (tv "a")))
+         (ck "long arity text" (get-none? (one (as-cbor (vec (raw-tag (tv "a")) 'cbor-record "a" 9))) (tv "a")))
+         (ck "float limb" (get-none? (one (read-forged (iv 0) "1.0 0")) (iv 1)))
+         (ck "string limb" (get-none? (one (read-forged (iv 0) "\"x\" 0")) (iv 1)))
+         (ck "nil limb" (get-none? (one (read-forged (iv 0) "nil 0")) (iv 1)))
+         (ck "neg float limb" (get-none? (one (read-forged (iv -1) "1.0 0")) (iv -1)))
+         (ck "dotted int miss" (get-none? (cmap-forged (cons (cons (iv 1) (iv 1)) 'dotted) 1) (iv 2)))
+         (ck "dotted int hit" (get-eq? (cmap-forged (cons (cons (iv 1) (iv 7)) 'dotted) 1) (iv 1) (iv 7)))
+         (ck "dotted text hit" (get-eq? (cmap-forged (cons (cons (tv "a") (iv 7)) 'dotted) 1) (tv "a") (iv 7)))
+         (ck "dotted text miss" (get-none? (cmap-forged (cons (cons (tv "a") (iv 7)) 'dotted) 1) (tv "b")))
+         (ck "fixnum tail" (get-none? (cmap-forged (cons (cons (tv "a") (iv 7)) 42) 2) (tv "b")))
+         (ck "string tail" (get-none? (cmap-forged (cons (cons (iv 1) (iv 7)) "tail") 2) (iv 2)))
+         (ck "vector tail" (get-none? (cmap-forged (cons (cons (iv 1) (iv 7)) (vec 1 2)) 2) (iv 2)))
+         (ck "high limb hit" (get-eq? (one (unwrap (c/cbor-uint64 1 1))) (unwrap (c/cbor-uint64 1 1)) (iv 7)))
+         (ck "high limb miss" (get-none? (one (unwrap (c/cbor-uint64 1 1))) (unwrap (c/cbor-uint64 0 1))))
+         (ck "first word mismatch" (get-none? (one (tv "abcd")) (tv "abce")))
+         (ck "last word mismatch" (get-none? (one (tv "abcdefgh")) (tv "abcdeffg")))
+         (ck "non-ascii third" (get-none? (one (tv "abcdef")) (tv "abédef")))
+         (ck "non-ascii last" (get-none? (one (tv "abcdefgh")) (tv "abcdeégh")))
+         (ck "bad value int" (get-none? (cmap-forged (list (cons (iv 1) (read-forged (iv 0) "1.0 0"))) 1) (iv 1)))
+         (ck "bad value text" (get-none? (cmap-forged (list (cons (tv "a") (read-forged (iv 0) "1.0 0"))) 1) (tv "a")))
+         (ck "long hit" (get-eq? (one (tv "abcdefghijklmnop")) (tv "abcdefghijklmnop") (iv 7)))
+         (ck "long miss" (get-none? (one (tv "abcdefghijklmnop")) (tv "abcdefghijklmnoq")))
+         (ck "pos zero vs neg entry" (get-none? (one (iv -1)) (iv 0)))
+         (ck "neg vs pos entry" (get-none? (one (iv 0)) (iv -1)))
+         (ck "first word len8" (get-none? (one (tv "abcdefgh")) (tv "abceefgh")))
+         (ck "len8 entry vs len4 search" (get-none? (one (tv "abcdabcd")) (tv "abcd")))
+         (ck "len4 entry vs len8 search" (get-none? (one (tv "abcd")) (tv "abcdabcd")))
+         (ck "long middle mismatch" (get-none? (one (tv "abcd00000000wxyz")) (tv "abcd11111111wxyz")))
+         (ck "bad utf8 before match" (get-none? (cmap-forged (list (cons (as-cbor (vec (raw-tag (tv "a")) 'cbor-record (cat (bytes-byte 255) (bytes-byte 254)))) (iv 11)) (cons (tv "good") (iv 22))) 2) (tv "good")))
+         (ck "bad utf8 alone" (get-none? (one (as-cbor (vec (raw-tag (tv "a")) 'cbor-record (bytes-byte 255)))) (tv "a"))))))
+    (if (not (and (car checks) (car (cdr checks)) (car (cdr (cdr checks)))))
+      (error "cbor_mapget_forged: check list truncated")
+      (cat "ALL_TESTS_PASSED (" (str (len checks)) " checks)"))))
