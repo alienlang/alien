@@ -1,6 +1,7 @@
 ;;; Standalone native CPU fused test; all calls go through the runtime registry.
 (import cpu.rt_iface :as rt)
 (import cpu.cpu_fused :as fused)
+(import ml.math_pure :as math)
 
 ;; Each dtype runs against a fresh table and the same public wire inventory.
 (struct Fixture (st rt/RtState) (reg rt/VerbRegistry) (dt i64))
@@ -268,6 +269,106 @@
     (check (fx= (rt/tensorslot-handle (tensor f (list 1) (list 0.0))) (fx+ (rt/tensorslot-handle z) 1))
            "invalid AdamW controls allocate no output")))
 
+;; Independent scalar SDPA oracle applied per query cell, never the kernel loops.
+;; The oracle shares ml.math_pure/exp with the kernel, so the check validates offsets, masks, and mixing, not exp itself.
+(def- sdpa-ninf () -> f64 (bits->f64 18442240474082181120))
+
+(def- sdpa-dot ((xs (list f64)) (xo i64) (ys (list f64)) (yo i64) (d i64) (i i64) (acc f64)) -> f64
+  (if (fx= i d) acc
+    (sdpa-dot xs xo ys yo d (fx+ i 1)
+              (f64+ acc (f64* (nth (fx+ xo i) xs) (nth (fx+ yo i) ys))))))
+
+(def- sdpa-end ((causal i64) (sq i64) (sk i64) (i i64)) -> i64
+  (if (fx= causal 1) (let ((lim (fx+ (fx- sk sq) (fx+ i 1)))) (if (fx< lim 0) 0 lim)) sk))
+
+(def- sdpa-bias ((m (list f64)) (h i64) (i i64) (sq i64) (sk i64) (j i64)) -> f64
+  (nth (if (fx= (length m) (fx* sq sk))
+           (fx+ (fx* i sk) j)
+           (fx+ (fx* (fx+ (fx* h sq) i) sk) j)) m))
+
+(def- sdpa-masked ((m (list f64)) (h i64) (i i64) (sq i64) (sk i64) (j i64)) -> bool
+  (f64= (sdpa-bias m h i sq sk j) (sdpa-ninf)))
+
+(def- sdpa-score ((q (list f64)) (k (list f64)) (m (list f64)) (h i64) (i i64) (j i64)
+                  (d i64) (sq i64) (sk i64) (scale f64)) -> f64
+  (f64+ (sdpa-bias m h i sq sk j)
+        (f64* scale (sdpa-dot q (fx* (fx+ (fx* h sq) i) d) k (fx* (fx+ (fx* h sk) j) d) d 0 0.0))))
+
+(def- sdpa-best ((q (list f64)) (k (list f64)) (m (list f64)) (h i64) (i i64) (end i64)
+                 (d i64) (sq i64) (sk i64) (scale f64) (j i64) (best f64) (count i64)) -> (pair f64 i64)
+  (cond
+    ((fx= j end) (cons best count))
+    ((sdpa-masked m h i sq sk j)
+     (sdpa-best q k m h i end d sq sk scale (fx+ j 1) best count))
+    (t
+     (let ((s (sdpa-score q k m h i j d sq sk scale)))
+       (sdpa-best q k m h i end d sq sk scale (fx+ j 1)
+                  (if (f64= s s) (if (f64= best best) (if (f64> s best) s best) best) s)
+                  (fx+ count 1))))))
+
+(def- sdpa-exp-sum ((q (list f64)) (k (list f64)) (m (list f64)) (h i64) (i i64) (end i64)
+                    (d i64) (sq i64) (sk i64) (scale f64) (best f64) (j i64) (sum f64)) -> f64
+  (if (fx= j end) sum
+    (sdpa-exp-sum q k m h i end d sq sk scale best (fx+ j 1)
+                  (if (sdpa-masked m h i sq sk j) sum
+                    (f64+ sum (math/exp (f64- (sdpa-score q k m h i j d sq sk scale) best)))))))
+
+;; A hard-masked key contributes nothing, so Inf or NaN V behind the mask cannot poison the sum.
+(def- sdpa-mix ((v (list f64)) (q (list f64)) (k (list f64)) (m (list f64)) (h i64) (i i64) (end i64)
+                (d i64) (sq i64) (sk i64) (scale f64) (best f64) (den f64) (c i64) (j i64) (acc f64)) -> f64
+  (cond
+    ((fx= j end) acc)
+    ((sdpa-masked m h i sq sk j)
+     (sdpa-mix v q k m h i end d sq sk scale best den c (fx+ j 1) acc))
+    (t
+     (let ((w (f64/ (math/exp (f64- (sdpa-score q k m h i j d sq sk scale) best)) den)))
+       (sdpa-mix v q k m h i end d sq sk scale best den c (fx+ j 1)
+                 (f64+ acc (f64* w (nth (fx+ (fx* (fx+ (fx* h sk) j) d) c) v))))))))
+
+(def- sdpa-cell ((q (list f64)) (k (list f64)) (v (list f64)) (m (list f64)) (h i64) (i i64) (c i64)
+                 (d i64) (sq i64) (sk i64) (causal i64) (scale f64)) -> f64
+  (let* ((end (sdpa-end causal sq sk i)) (stats (sdpa-best q k m h i end d sq sk scale 0 (sdpa-ninf) 0))
+         (best (car stats)) (count (cdr stats)))
+    (if (fx= count 0) 0.0
+      (sdpa-mix v q k m h i end d sq sk scale best
+                (sdpa-exp-sum q k m h i end d sq sk scale best 0 0.0) c 0 0.0))))
+
+(def- sdpa-ref ((q (list f64)) (k (list f64)) (v (list f64)) (m (list f64)) (bh i64) (sq i64) (sk i64) (d i64)
+                (causal i64) (scale f64) (n i64)) -> (list f64)
+  (if (fx= n (fx* (fx* bh sq) d)) nil
+    (let* ((hd (fx* sq d)) (hh (fx/ n hd)) (rem (fx- n (fx* hh hd))) (i (fx/ rem d)) (c (fx- rem (fx* i d))))
+      (cons (sdpa-cell q k v m hh i c d sq sk causal scale)
+            (sdpa-ref q k v m bh sq sk d causal scale (fx+ n 1))))))
+
+;; Multi-head causal and additive-masked SDPA against the scalar oracle above.
+(def- test-sdpa-reference ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((ql (list 1.0 0.0 0.5 0.0 1.0 -0.5 0.5 -0.5 1.0 -0.5 1.0 0.0 1.0 0.5 -1.0 0.0 -1.0 0.5))
+         (kl (list 1.0 0.5 0.0 0.0 1.0 0.5 -0.5 0.0 1.0 0.0 -1.0 0.5 1.0 0.0 -0.5 0.5 1.0 0.0))
+         (vl (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 9.0 8.0 7.0 6.0 5.0 4.0 3.0 2.0 1.0))
+         (ml (list 0.0 -3.0 0.5 -1.0 0.0 (sdpa-ninf) 0.25 -0.5 0.0))
+         (zl (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+         (q (tensor f (list 2 3 3) ql)) (k (tensor f (list 2 3 3) kl)) (v (tensor f (list 2 3 3) vl))
+         (mask (tensor f (list 3 3) ml)) (tol (value-tol f))
+         (causal-args (list (h q) (h k) (h v) "2" "3" "3" "3" "1" "0.5"))
+         (masked-args (list (h q) (h k) (h v) "2" "3" "3" "3" "0" "2.0" (h mask))))
+    (expected (call f "CPU_SDPA_FWD" causal-args) 0 (sdpa-ref ql kl vl zl 2 3 3 3 1 0.5 0) tol "oracle causal GQA")
+    (expected (call f "CPU_SDPA_FWD" masked-args) 0 (sdpa-ref ql kl vl ml 2 3 3 3 0 2.0 0) tol "oracle additive-mask GQA")
+    (rejects f "CPU_SDPA_FWD" (list (h q) (h k) (h v) "2" "3" "3" "3" "1" "0x7ff8000000000000") "ERR_INVALID_ARG")
+    (rejects f "CPU_SDPA_FWD" (list (h q) (h k) (h v) "2" "3" "3" "3" "1" "0x7ff0000000000000") "ERR_INVALID_ARG")
+    (rejects f "CPU_SDPA_FWD" (list (h q) (h k) (h v) "2" "3" "3" "3" "1" "0xfff0000000000000") "ERR_INVALID_ARG")))
+
+;; +Inf and NaN V behind a hard mask must reach neither the kernel nor the oracle mix.
+(def- test-sdpa-masked-values ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((ql (list 1.0 0.0 0.5 0.0 1.0 -0.5 0.5 -0.5 1.0 -0.5 1.0 0.0 1.0 0.5 -1.0 0.0 -1.0 0.5))
+         (kl (list 1.0 0.5 0.0 0.0 1.0 0.5 -0.5 0.0 1.0 0.0 -1.0 0.5))
+         (pinf (bits->f64 9218868437227405312)) (nan (bits->f64 9221120237041090560))
+         (vl (list pinf 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 nan 12.0))
+         (ml (list (sdpa-ninf) 0.0 (sdpa-ninf) 0.0 (sdpa-ninf) 0.0 0.0 (sdpa-ninf) 0.0 (sdpa-ninf) 0.0 (sdpa-ninf)))
+         (q (tensor f (list 2 3 3) ql)) (k (tensor f (list 2 2 3) kl)) (v (tensor f (list 2 2 3) vl))
+         (mask (tensor f (list 12) ml)) (tol (value-tol f)))
+    (expected (call f "CPU_SDPA_FWD" (list (h q) (h k) (h v) "2" "3" "2" "3" "0" "1.5" (h mask)))
+              0 (sdpa-ref ql kl vl ml 2 3 2 3 0 1.5 0) tol "masked Inf and NaN V")))
+
 ;; Rectangular causal attention has a keyless row; a mask may also remove a whole row.
 (def- test-attention ((f Fixture)) -> i64 (!ffi !dyn)
   (let* ((q (tensor f (list 1 3 3) (list 0.2 0.5 0.3 -0.2 0.6 0.9 0.7 -0.8 0.1)))
@@ -319,6 +420,63 @@
               (value-tol f) "Llama GQA block full reference")
     (check (equal (rt/tensorslot-shape out) (list 3 4)) "Llama block shape")
     (rejects f "CPU_LLAMA_BLOCK_FWD" (append weights (list "3" "4" "4" "1" "3" "1" "0.015" "10000")) "ERR_INVALID_ARG")))
+
+;; Four query heads share two KV heads with distinct K and V, so the group mapping is observable.
+(def- test-llama-groups ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((x (tensor f (list 3 8) (list 0.15 -0.1 0.25 0.05 0.3 -0.2 0.1 0.35
+                                   -0.25 0.4 0.05 -0.15 0.2 0.1 -0.3 0.25
+                                   0.45 -0.35 0.1 -0.25 0.05 0.4 -0.15 0.2)))
+         (pre (tensor f (list 8) (list 0.55 0.35 0.65 0.45 0.4 0.6 0.3 0.5)))
+         (post (tensor f (list 8) (list 0.45 0.6 0.35 0.55 0.5 0.4 0.65 0.35)))
+         (id (tensor f (list 8 8) (list 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0
+                                       0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0
+                                       0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0)))
+         (k (tensor f (list 8 4) (list 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 0.5 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 -1.5 0.0 0.0 0.0 0.0)))
+         (v (tensor f (list 8 4) (list 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 -1.0 0.0 0.0 0.0 0.0)))
+         (g (tensor f (list 6 8) (list 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0)))
+         (u (tensor f (list 6 8) (list 0.5 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.5 0.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 0.5 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 0.5 0.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 0.0 0.5 0.0 0.0 0.0
+                                       0.0 0.0 0.0 0.0 0.0 0.5 0.0 0.0)))
+         (d (tensor f (list 8 6) (list 1.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 1.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 1.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 1.0 0.0 0.0
+                                       0.0 0.0 0.0 0.0 1.0 0.0
+                                       0.0 0.0 0.0 0.0 0.0 1.0
+                                       0.0 0.0 0.0 0.0 0.0 0.0
+                                       0.0 0.0 0.0 0.0 0.0 0.0)))
+         (weights (list (h x) (h pre) (h id) (h k) (h v) (h id) (h post) (h g) (h u) (h d)))
+         (args (append weights (list "3" "8" "4" "2" "6" "0" "0.015" "10000")))
+         (out (call f "CPU_LLAMA_BLOCK_FWD" args)))
+    (expected out 0 (list 0.5340135602102571 -0.2277145851974723 0.6278864131495031
+                          -0.09083966280516616 1.23269094604087 -0.28182892224039424
+                          0.7634034720037775 0.2581441346456308 -0.40273888357900467
+                          1.0589250624956943 0.004972802904571177 0.006251401062933268
+                          0.7518215007182429 0.20042815884673465 0.05980196445470504
+                          0.3513727714063395 0.9993783744657282 -0.3988870020253741
+                          0.4191081335767456 -0.2897194497633494 0.3866145020951329
+                          0.6891959624602233 0.17503036371799233 0.3869865778627266)
+              (value-tol f) "Llama 4Q 2KV group reference")
+    (check (equal (rt/tensorslot-shape out) (list 3 8)) "grouped Llama block shape")))
 
 ;; Extreme rows check the behaviors that ordinary finite differences cannot certify.
 (def- test-stability ((f Fixture)) -> i64 (!ffi !dyn)
@@ -385,7 +543,10 @@
     (test-adam f)
     (if (fx= dt (rt/DT-F32)) (test-adam-narrowing f) 0)
     (test-attention f)
+    (test-sdpa-reference f)
+    (test-sdpa-masked-values f)
     (test-llama f)
+    (test-llama-groups f)
     (test-stability f)
     (test-errors f)
     (rt/rt-state-destroy! st)
