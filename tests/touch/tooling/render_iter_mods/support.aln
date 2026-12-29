@@ -413,10 +413,21 @@
     (let ((r (sh/exec-cmd (list "sh" "-c" (cat "ulimit -f 1; " cmd)) "")))
       (check (fx= (at r 0) 1) (cat "plain ulimit -f 1 " label " exited cleanly rc=" (str (at r 0))))))
 
-  ;; Verify directory `dir` contains zero orphan `.tmp.*` or `.spool.*` files.
-  (def check-no-orphans ((dir str) (msg str)) -> i64 (!io !exec)
-    (let ((r (sh/exec-cmd (list "sh" "-c" (cat "ls -A \"" dir "\" | grep -E '\\.(tmp|spool)\\.' || true")) "")))
-      (check (fx= (len (s/trim (at r 1))) 0) msg)))
+  ;; Return true if any filename line contains ".tmp." or ".spool.".
+  (def- has-orphan-line? ((lines (list str))) -> bool
+    (cond
+      ((null lines) nil)
+      ((or (s/contains (car lines) ".tmp.") (s/contains (car lines) ".spool.")) t)
+      (t (has-orphan-line? (cdr lines)))))
+
+  ;; Verify directory `dir` exists, lists cleanly, and contains zero orphan `.tmp.*` or `.spool.*` files.
+  (def check-no-orphans ((dir str) (msg str)) -> i64 (!io !fs-ro !exec)
+    (if (not (sh/dir-p dir))
+      (check nil (cat msg " (missing dir: " dir ")"))
+      (let ((r (sh/exec-cmd (list "ls" "-A" dir) "")))
+        (if (not (fx= (at r 0) 0))
+          (check nil (cat msg " (ls -A failed rc=" (str (at r 0)) ")"))
+          (check (not (has-orphan-line? (s/split-lines (at r 1)))) msg)))))
 
   ;; Run a command and assert it exits with a specific non-zero code (negative CLI test).
   (def expect-fail ((label str) (argv (list str)) (exp-rc i64)) -> i64 (!io !exec)

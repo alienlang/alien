@@ -35,12 +35,14 @@
     (if (< hit 0)
       count
       (let* ((vstart (+ hit (len needle)))
-             (vend (find-from svg "\"" vstart))
-             (val-str (sub svg vstart vend))
-             (fs-x10 (parse-dec10 val-str 0 (len val-str) 0 nil)))
-        (if (< (* fs-x10 358) (* 120 386))
+             (vend (find-from svg "\"" vstart)))
+        (if (< vend 0)
           -1
-          (check-fonts-loop svg (+ vend 1) (+ count 1)))))))
+          (let* ((val-str (sub svg vstart vend))
+                 (fs-x10 (parse-dec10 val-str 0 (len val-str) 0 nil)))
+            (if (< (* fs-x10 358) (* 120 386))
+              -1
+              (check-fonts-loop svg (+ vend 1) (+ count 1)))))))))
 
 ;; Verify every SVG uses a 386-wide viewBox and meets the >=12.0px iPhone 13 font floor.
 (def- check-svg-list ((paths (list str))) -> bool !fs-ro
@@ -54,13 +56,98 @@
         (check-svg-list (cdr paths))
         nil))))
 
-;; Shared JSON-scoped validator checking formal_verification_lean4.theorems_verified == 475.
+;; Shared JSON-scoped validator checking formal_verification_lean4.theorems_verified == 475 with unique keys.
 (def- report-theorems-475? ((txt str)) -> bool
-  (let ((pr (j/parse txt)))
+  (let ((pr (j/parse-unique txt)))
     (if (not (car pr)) nil
-      (let* ((root (cdr pr))
-             (fv (get root "formal_verification_lean4")))
-        (= (j/get-int fv "theorems_verified" -1) 475)))))
+      (let ((root (cdr pr)))
+        (if (not (has root "formal_verification_lean4")) nil
+          (= (j/get-int (get root "formal_verification_lean4") "theorems_verified" -1) 475))))))
+
+;; Return the final path component after the last `/`, or the whole string if none.
+(def- last-slash ((p str) (i i64)) -> i64
+  (cond
+    ((< i 0) -1)
+    ((= (byte p i) 47) i)
+    (t (last-slash p (- i 1)))))
+
+(def- path-basename ((p str)) -> str
+  (let ((idx (last-slash p (- (len p) 1))))
+    (if (< idx 0) p (sub p (+ idx 1) (len p)))))
+
+;; Return true if s[i..n) consists solely of ASCII digits and single dots, ending on a digit.
+(def- ver-suffix-ok? ((s str) (i i64) (n i64) (prev-dot bool)) -> bool
+  (if (>= i n)
+    (not prev-dot)
+    (let ((b (byte s i)))
+      (cond
+        ((and (>= b 48) (<= b 57)) (ver-suffix-ok? s (+ i 1) n nil))
+        ((and (= b 46) (not prev-dot)) (ver-suffix-ok? s (+ i 1) n t))
+        (t nil)))))
+
+;; Accept only Clang C driver basenames: `clang` or `clang-<digits/dots>` (reject clang++, clang-format, etc.).
+(def- clang-driver-name-p ((bin str)) -> bool
+  (let* ((base (path-basename bin))
+         (n (len base)))
+    (cond
+      ((equal base "clang") t)
+      ((and (> n 6) (equal (sub base 0 6) "clang-"))
+       (let ((b6 (byte base 6)))
+         (and (>= b6 48) (<= b6 57) (ver-suffix-ok? base 6 n nil))))
+      (t nil))))
+
+;; Return true if txt contains target as an exact newline-delimited line.
+(def- has-exact-line-at? ((txt str) (pos i64) (n i64) (target str) (tlen i64)) -> bool
+  (if (> (+ pos tlen) n)
+    nil
+    (let* ((next-nl (bytes-find-byte txt pos 10))
+           (end (if (< next-nl 0) n next-nl)))
+      (cond
+        ((and (= (- end pos) tlen) (equal (sub txt pos end) target)) t)
+        ((< next-nl 0) nil)
+        (t (has-exact-line-at? txt (+ next-nl 1) n target tlen))))))
+
+;; Probe exe with `-dM -E -x c -` and require exit 0 plus exact `#define __clang__ 1`.
+(def- clang-c-macro-p ((exe str)) -> bool (!exec)
+  (let* ((r (sh/exec-cmd (list exe "-dM" "-E" "-x" "c" "-") ""))
+         (out (at r 1))
+         (target "#define __clang__ 1"))
+    (and (= (at r 0) 0)
+         (has-exact-line-at? out 0 (len out) target (len target)))))
+
+;; Resolve candidate to a validated absolute Clang C driver path, or nil.
+(def- resolve-clang-c-driver ((bin str)) -> (? str) (!fs-ro !exec)
+  (if (or (= (len bin) 0) (not (clang-driver-name-p bin)))
+    nil
+    (let ((resolved (if (>= (find-from bin "/" 0) 0)
+                      (if (sh/safe-exe-p bin) bin nil)
+                      (sh/which bin))))
+      (if (and (not (null resolved)) (clang-c-macro-p resolved))
+        resolved
+        nil))))
+
+;; Resolve live verifier compiler: explicit $CLANG (fail closed if set) -> Clang C driver $CC -> PATH clang.
+(def- live-verifier-env () -> (list (pair str (? str))) (!fs-ro !exec)
+  (let* ((env-clang (sh/getenv-or "CLANG" ""))
+         (env-cc (sh/getenv-or "CC" "")))
+    (if (> (len env-clang) 0)
+      nil
+      (let ((cc-bin (if (> (len env-cc) 0) (resolve-clang-c-driver env-cc) nil)))
+        (if (not (null cc-bin))
+          (list (cons "CLANG" cc-bin))
+          (let ((p-bin (resolve-clang-c-driver "clang")))
+            (if (not (null p-bin))
+              (list (cons "CLANG" p-bin))
+              nil)))))))
+
+;; Print stdout and stderr of a failing sub-command to aid diagnosis.
+(def- log-if-fail ((label str) (res (tuple i64 str str))) -> bool !io
+  (if (= (at res 0) 0) t
+    (progn
+      (print-err (cat "[FAIL] " label " rc=" (str (at res 0))))
+      (if (> (len (at res 1)) 0) (print-err (at res 1)) nil)
+      (if (> (len (at res 2)) 0) (print-err (at res 2)) nil)
+      nil)))
 
 ;; Verify one mode's parsed runner serializer JSON methodology matches the merger's canonical string.
 (def- mode-methodology-matches? ((runner-root (map str sym)) (merger-root (map str sym))
@@ -116,10 +203,17 @@
                                       "bench/touch/merge_clean_aot_compile.aln" "--self-check") ""))
          (edit-fx (sh/exec-cmd (list "./build/alien-run" "--no-cache" "--lib-dir" "lib" "--strict-types"
                                      "bench/touch/bench_clean_aot_edit.aln" "--self-check") ""))
-         (live-fx (sh/exec-cmd (list "timeout" "--kill-after=5" "180" "./build/alien-run" "--no-cache" "--lib-dir" "lib" "--strict-types"
+         (live-env (live-verifier-env))
+         (live-fx (sh/exec-env live-env
+                               (list "timeout" "--kill-after=5" "180" "./build/alien-run" "--no-cache" "--lib-dir" "lib" "--strict-types"
                                      "bench/touch/bench_clean_aot_edit.aln" "--self-check-live") ""))
          (_ (if (> (len (at live-fx 1)) 0) (print (at live-fx 1)) nil))
          (_ (if (> (len (at live-fx 2)) 0) (print-err (at live-fx 2)) nil))
+         (_ (log-if-fail "gen_bench_charts --check" chk-r))
+         (_ (log-if-fail "gen_clean_aot_chart --check" clean-r))
+         (_ (log-if-fail "bench_clean_aot_compile --self-check" fixtures))
+         (_ (log-if-fail "merge_clean_aot_compile --self-check" merge-fx))
+         (_ (log-if-fail "bench_clean_aot_edit --self-check" edit-fx))
          (live-skipped (>= (string-find (at live-fx 1) "[SKIP] live edit verifier: clang not found" 0) 0)))
     (if (and ok-svgs ok-canon ok-no-stale ok-th ok-fp (= (at chk-r 0) 0) (= (at clean-r 0) 0)
              (= (at fixtures 0) 0) (= (at merge-fx 0) 0) (= (at edit-fx 0) 0) (= (at live-fx 0) 0)

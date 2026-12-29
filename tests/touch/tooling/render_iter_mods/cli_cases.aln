@@ -93,18 +93,26 @@
            (big-file (sh/path-join tmp "oversize_70m.bin"))
            (fifo-p (sh/path-join tmp "nonblock.fifo"))
            (big-json (sh/path-join tmp "oversize_1m.json"))
-           (_ (sh/exec-cmd (list "ln" "-s" araw asym) ""))
-           (_ (sh/hardlink araw ahl))
-           (_ (sh/hardlink araw adash))
-           (_ (sh/hardlink araw alone))
-           (_ (sh/exec-cmd (list "truncate" "-s" "73400320" big-file) ""))
-           (_ (sh/exec-cmd (list "mkfifo" fifo-p) ""))
-           (_ (sh/exec-cmd (list "sh" "-c"
+           (r-ln (sh/exec-cmd (list "ln" "-s" araw asym) ""))
+           (ok-hl (and (sh/hardlink araw ahl) (sh/hardlink araw adash) (sh/hardlink araw alone)))
+           (r-tr (sh/exec-cmd (list "truncate" "-s" "73400320" big-file) ""))
+           (r-fi (sh/exec-cmd (list "mkfifo" fifo-p) ""))
+           (r-bj (sh/exec-cmd (list "sh" "-c"
                  (cat "printf '{\"alien\":{\"edit_to_patch_ms\":1,\"gesture_p50_us\":2,\"scroll_p50_us\":3},\"pad\":\"' > \""
                       big-json "\" && dd if=/dev/zero bs=1048576 count=1 2>/dev/null | tr '\\0' 'a' >> \""
                       big-json "\" && printf '\"}' >> \"" big-json "\"")) ""))
+           (f-setup
+             (sum-checks!
+               (check (fx= (at r-ln 0) 0) "setup symlink alias for negative test")
+               (check ok-hl "setup hardlink aliases for negative tests")
+               (check (and (fx= (at r-tr 0) 0) (fx= (sh/file-size big-file) 73400320))
+                      "setup 70 MiB oversize probe file")
+               (check (fx= (at r-fi 0) 0) "setup FIFO probe for nonblocking reject test")
+               (check (and (fx= (at r-bj 0) 0) (fx> (sh/file-size big-json) 1048576))
+                      "setup >1 MiB oversize timing JSON probe")))
            (f-alias
              (sum-checks!
+               f-setup
                (fail-cases! (gif-bin vid-bin araw nraw nr-png na-png)
                  (vid "video --out matching input alien.rgb" 2 "ios" "5.0" "1.5" "--max-frames" "1" "--out" araw)
                  (vid-dir "video --out ./alien.rgb alias" 2 tmp "./alien.rgb")
