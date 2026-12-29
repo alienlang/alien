@@ -709,6 +709,24 @@
 (def xa-fs-s3-array-elem-ok-p (ety)
   (or (xa-fs-s3-scalar-field-ok-p ety) (eq ety 'f32) (eq ety 'f64)))
 
+;; Typed value type of array element `ety` when it is a typed pointer or `(c-fn ...)`, else nil. Such an element
+;; reads back as its own value through a struct pointer -- except that `(ptr void mut)`, like `c-ptr`, also yields
+;; an `i64` number where one is expected, while a typed non-void pointer never does (`ptr-addr` / `ptr-null?` say so
+;; explicitly) -- and `field-at-put!` stores such a value with the usual mutability and stack-escape checks.
+(def xa-fs-s3-typed-elem-vty (ety)
+  (if (or (not (null (xa-fs-p3-field-ptr-ty-info ety))) (xa-air-rt-s-cfn-ty-p ety))
+    (xa-fs-p3-field-val-ty ety)
+    nil))
+
+;; Value stored into a typed-pointer/`c-fn` array element of value type `evty`: the constant `0` stores null and a
+;; c-ptr-like `(ptr void mut)` element also takes any `i64` address word, mirroring single-field `field-put!`
+;; (`xa-fs-p3-cptr-or-val`); every other typed element takes only its own values, so raw `i64` never forges one.
+(def- xa-fs-s3-array-elem-val (val-src evty env fs)
+  (let ((typed (if (xa-fs-p3-cptr-ty-p evty) (xa-air-rt-s-expr-type val-src env fs) nil)))
+    (if (and (pairp typed) (eq (car typed) 'i64))
+      (xa-fs-p3-norm-scalar-expr 'c-ptr (cdr typed) (xa-fs-p3-opt-wasm-p (xa-sb-get-val "xa-s-opt-size" env)))
+      (xa-air-rt-s-expr-val val-src evty env fs))))
+
 ;; True when field/element type `ty` of byte width `w` requires signed narrow sign-extension / range checking.
 (def- xa-fs-s3-signed-narrow-p (ty w)
   (and (fx< w 8) (or (eq ty 'i8) (eq ty 'i16) (eq ty 'i32) (eq ty 'isize))))
@@ -772,6 +790,11 @@
 ;; True when resolved slice `sl` lies in a `local-buf`.
 (def- xa-fs-s3-lbuf-slice-p (sl) (and (fx>= (xa-list-len sl) 9) (stringp (nth 5 sl)) (string-eq-at (nth 5 sl) 0 "xa-s-lb:")))
 ;; Expand `(field-at S f src off idx)` (6-arg byte slice) or `(field-at S f p idx)` (5-arg `(ptr S [mut])`).
+;; A typed-pointer or `(c-fn ...)` array element reads back as its typed value through a struct pointer (so it can be
+;; dereferenced or called without an `i64` cast), and a `(ptr void mut)` or `c-ptr` element also yields an `i64` number.
+;; A bare `(array c-fn N)` element is intentionally stricter than a single bare `c-fn` field: this accessor refuses it in
+;; both forms, whereas the single field reads as a number and takes an `i64` through raw bytes. Through byte slices a
+;; `(c-fn ...)` or non-void pointer stays rejected; a `(ptr void mut)` element reads as an opaque `i64` address word.
 (def xa-fs-s3-expand-field-at (x env fs)
   (let* ((n (xa-list-len x))
          (_ar (if (or (fx= n 5) (fx= n 6)) t
@@ -780,6 +803,14 @@
          (foff (nth 0 af)) (cnt (nth 1 af)) (stride (nth 2 af)) (ety (nth 3 af))
          (_eok (if (xa-fs-s3-array-elem-ok-p ety) t
                  (error (cat "Alien-S: field-at cannot load struct element whole (use elem-sizeof + inner accessor): " (format-sexp ety)))))
+         (_bare (if (eq ety 'c-fn)
+                    (error "Alien-S: a bare c-fn field is an opaque address; declare its signature to load or store a callback")
+                    t))
+         (evty (xa-fs-s3-typed-elem-vty ety))
+         (void-word-p (and (not (null evty)) (xa-fs-p3-cptr-ty-p evty)))
+         (_tok (if (and (not (null evty)) (not void-word-p) (fx= n 6))
+                 (error "Alien-S: slice/local-buf field-at cannot read pointer or c-fn array element (forbids pointer forging from raw bytes)")
+                 t))
          (idx-src (if (fx= n 6) (nth 5 x) (nth 4 x)))
          (ck (xa-fs-s3-const-idx idx-src env))
          (_cok (if (and (not (null ck)) (or (< ck 0) (>= ck cnt)))
@@ -798,17 +829,29 @@
                      (car sl) (nth 1 sl) off idx))))
          (sn (xa-fs-s3-signed-narrow-p ety stride))
          (sh (if sn (fx- 64 (fx* stride 8)) 0)))
-    (cons 'i64 (if sn (list 'sar (list 'shl raw sh) sh) raw))))
+    (cons (if (or (null evty) (and void-word-p (fx= n 6))) 'i64 evty) (if sn (list 'sar (list 'shl raw sh) sh) raw))))
 
 ;; Expand `(field-at-put! S f dst off idx val)` (7-arg mutable byte slice) or `(field-at-put! S f p idx val)` (6-arg `(ptr S mut)`).
+;; A typed-pointer or `(c-fn ...)` array element stores a value of that type (the constant `0` stores null; a `(ptr void mut)`
+;; element also takes any `i64` word), with the usual mutability and stack-escape checks. A bare `(array c-fn N)` element is
+;; intentionally stricter than a single bare `c-fn` field: this accessor refuses it in both forms, whereas the single field
+;; reads as a number and takes an `i64` through raw bytes. A `c-ptr` element through a struct pointer refuses `(ptr u8 mut)`,
+;; just like a single `c-ptr` field; only raw bytes take any pointer value, by address word, and a typed non-void pointer value through raw bytes is rejected (a `(ptr void mut)` or `c-ptr` element takes pointer values by address word there, exactly like single-field `field-put!`).
 (def xa-fs-s3-expand-field-at-put (x env fs brk)
   (let* ((n (xa-list-len x))
          (_ar (if (or (fx= n 6) (fx= n 7)) t
                 (error "Alien-S: expected (field-at-put! S f dst off idx val) or (field-at-put! S f p idx val)")))
          (af (xa-fs-s3-lookup-array-field (nth 1 x) (nth 2 x) env "field-at-put!"))
-         (foff (nth 0 af)) (cnt (nth 1 af)) (stride (nth 2 af)) (ety (nth 3 af))
+         (foff (nth 0 af))
+         (cnt (nth 1 af))
+         (stride (nth 2 af))
+         (ety (nth 3 af))
          (_eok (if (xa-fs-s3-array-elem-ok-p ety) t
                  (error (cat "Alien-S: field-at-put! cannot store struct element whole (use elem-sizeof + inner accessor): " (format-sexp ety)))))
+         (_bare (if (eq ety 'c-fn)
+                    (error "Alien-S: a bare c-fn field is an opaque address; declare its signature to load or store a callback")
+                    t))
+         (evty (xa-fs-s3-typed-elem-vty ety))
          (idx-src (if (fx= n 7) (nth 5 x) (nth 4 x)))
          (val-src (if (fx= n 7) (nth 6 x) (nth 5 x)))
          (ck (xa-fs-s3-const-idx idx-src env))
@@ -822,7 +865,14 @@
       (let* ((pb (xa-fs-s3-check-struct-ptr (nth 3 x) (nth 1 x) env t "field-at-put!"))
              (idx (xa-air-rt-s-expr idx-src 'i64 env fs))
              (fs1 (xa-air-rt-s-after-read-pub idx-src env fs fs))
-             (val (xa-air-rt-s-expr val-src 'i64 env fs1))
+             (val
+               (cond
+                 ((and (null evty) (eq ety 'c-ptr))
+                  ;; Like a single `c-ptr` field through a struct pointer: an `i64` or `c-ptr` value, never `(ptr u8 mut)`.
+                  (xa-fs-p3-cptr-or-val val-src '(ptr void t) env fs1))
+                 ((null evty) (xa-air-rt-s-expr val-src 'i64 env fs1))
+                 ((equal val-src 0) 0)
+                 (t (xa-fs-s3-array-elem-val val-src evty env fs1))))
              (fs2 (xa-air-rt-s-after-read-pub val-src env fs1 fs1))
              (stmt
                (if sn
@@ -836,7 +886,14 @@
              (fs1 (xa-air-rt-s-after-read-pub (nth 4 x) env fs fs))
              (idx (xa-air-rt-s-expr idx-src 'i64 env fs1))
              (fs2 (xa-air-rt-s-after-read-pub idx-src env fs1 fs1))
-             (val (xa-air-rt-s-expr val-src 'i64 env fs2))
+             (_tok (if (and (not (null evty)) (not (xa-fs-p3-cptr-ty-p evty))
+                            (not (eq (car (xa-air-rt-s-expr-type val-src env fs2)) 'i64)))
+                     (error "Alien-S: slice/local-buf field-put! cannot write pointer or c-fn field (use a typed struct pointer)")
+                     t))
+             (val (if (or (and (not (null evty)) (xa-fs-p3-cptr-ty-p evty)) (eq ety 'c-ptr))
+                    ;; Only raw bytes take any pointer value here, by its address word (as single-field `field-put!` does).
+                    (xa-fs-p3-addr-word val-src env fs2)
+                    (xa-air-rt-s-expr val-src 'i64 env fs2)))
              (fs3 (xa-air-rt-s-after-read-pub val-src env fs2 fs2))
              (ext (+ foff (* cnt stride)))
              (mode (xa-air-rt-s-check-mode (nth 4 x) sl ext env fs1))

@@ -156,6 +156,21 @@ Rules:
 - **No wraparound:** `idx` is below `N` before it is scaled, and `N * stride` is at most `16 MiB`.
 - **Value rules** match `field-get` and `field-put!`: sub-word loads extend by signedness, and out-of-range narrow
   stores trap. Direct access to an `f32` or `f64` element uses its IEEE bits, as S3-1 does for scalar fields.
+- **Typed pointer and callback elements** (`(array (ptr T [mut]) N)`, `(array (c-fn ...) N)`) read back as their
+  own typed value through a `(ptr S [mut])` (no `i64` cast; `(call-fn-ptr (field-at S f p i) ...)` infers its
+  callback signature like a plain `c-fn` `field-get`) and store a value of that type (the constant `0` stores
+  null; a `(ptr void mut)` element also takes any `i64` address word, like a single `(ptr void mut)` field; a
+  `c-ptr` element through a struct pointer takes an `i64` word or a `c-ptr` / `(ptr void mut)` value and
+  refuses a typed pointer such as `(ptr u8 mut)`, just like a single `c-ptr` field -- only raw bytes take any
+  pointer value, by its address word). Bare `(array c-fn N)` is intentionally stricter than a single bare
+  `c-fn` field: every accessor refuses a bare array element (`field-at` and `field-at-put!`, in both
+  struct-pointer and raw-bytes forms, with the opaque-address diagnostic), whereas a single bare `c-fn` field
+  reads as a number where an `i64` is expected and takes an `i64` through raw bytes.
+  Through raw bytes an `i64` address word stores into any signature-bearing or typed element, exactly like single-field
+  `field-put!`; a typed non-void or callback value through raw bytes is rejected (a `(ptr void mut)` or `c-ptr` element takes pointer values by address word there, exactly like single-field `field-put!`). Slice reads of signature-bearing `c-fn`,
+  non-void pointer, and read-only `(ptr void)` elements stay rejected (raw bytes cannot forge them).
+  `(field-at ...)` does yield an `i64` number for `(ptr void mut)` and `c-ptr` elements; a typed non-void
+  pointer never yields a number directly, so take `ptr-addr` explicitly for an address word (or test for null with `ptr-null?`, which yields `bool`, not a number).
 - **Struct elements** cannot be loaded or stored whole. Combine `(elem-sizeof S f)` with an accessor of the inner
   layout.
 - **Constant indices** out of range are compile errors.
