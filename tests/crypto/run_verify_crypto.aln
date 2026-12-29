@@ -127,7 +127,7 @@
         "tls_handshake_order_test.aln" "tls_sansio_openssl_test.aln" "tls_socket_leak_test.aln" "verify_crypto_cli_test.aln" "wasm32_crypto_test.aln" "x25519_ladder_state_test.aln" "x509_crl_test.aln" "zc_runtime_test.aln" "constant_time/aes_ct_test.aln"
         "constant_time/crypto_ct_audit_test.aln" "constant_time/slhdsa_ct_taint_test.aln" "constant_time/x509_rsa_ct_test.aln"
         "constant_time/user_ct_ergonomics_test.aln" "constant_time/ct_trace_test.aln" "constant_time/rt_ct_taint_test.aln"
-        "constant_time/secret_codec_ct_test.aln" "constant_time/secret_text_ct_test.aln" "constant_time/ct_eq_callers_test.aln" "constant_time/pq_range_gate_test.aln" "x64_aead_leaf_test.aln" "pqc/mldsa65_leaf_test.aln"
+        "constant_time/secret_codec_ct_test.aln" "constant_time/secret_text_ct_test.aln" "constant_time/ct_eq_callers_test.aln" "constant_time/pq_range_gate_test.aln" "x64_aead_leaf_test.aln" "pqc/mldsa65_leaf_test.aln" "constant_time/noise_hpke_ct_test.aln"
         "pqc/pqc_x509_ssh_test.aln" "pqc/slhdsa_test.aln"))
 
 ;; Every *_suite.aln: step 3 runs the first, `tests/run_pkg_test.aln crypto` the others. The *_test.aln sweep never finds
@@ -186,20 +186,24 @@
   (progn (print ln) (add-skip g ln)))
 
 ;; Runs one step: argv must exit 0, print no [FAIL] line and, when marker is non-empty, print it; its skips are recorded. A run that exits
-;; 0 without its marker but printed a [SKIP] anywhere and no [FAIL] is recorded as a step-level skip.
+;; 0 without its marker but printed a [SKIP] anywhere and no [FAIL] is recorded as a step-level skip. A final
+;; line ending in -WITH-SKIPS (for example "NOISE_HPKE_CT_PASSED 13 checks-WITH-SKIPS" when AArch64 runs are
+;; skipped) still contains the expected marker and passes here, but it also records a [SKIP] line, so --strict
+;; fails it via the skip count as it must.
 (def- step ((g Gate) (label str) (argv (list str)) (marker str)) -> Gate (!io !exec)
   (let* ((_ (print (cat "[verify-crypto] " label)))
          (r (stream argv))
          (lines (run-lines r))
          (rc0 (fx= (run-rc r) 0))
-         (g2 (add-skips g lines)))
+         (g2 (add-skips g lines))
+         (g3 (if (has-marker lines "-WITH-SKIPS") (add-skip g2 (cat "[SKIP] " label ": driver reported -WITH-SKIPS")) g2)))
     (cond
-      ((and rc0 (has-fail-line lines)) (verdict g2 nil (cat label " (exit 0 with a [FAIL] line)")))
-      ((and rc0 (or (equal marker "") (has-marker lines marker))) (verdict g2 t label))
+      ((and rc0 (has-fail-line lines)) (verdict g3 nil (cat label " (exit 0 with a [FAIL] line)")))
+      ((and rc0 (or (equal marker "") (has-marker lines marker))) (verdict g3 t label))
       ((and rc0 (has-marker lines "[SKIP]") (not (has-marker lines "[FAIL]")))
-       (skip g2 (cat "[SKIP] " label ": skipped by the driver (see its [SKIP] lines)")))
-      (rc0 (verdict g2 nil (cat label " (missing " marker ")")))
-      (t (verdict g2 nil (cat label " (exit " (str (run-rc r)) ")"))))))
+       (skip g3 (cat "[SKIP] " label ": skipped by the driver (see its [SKIP] lines)")))
+      (rc0 (verdict g3 nil (cat label " (missing " marker ")")))
+      (t (verdict g3 nil (cat label " (exit " (str (run-rc r)) ")"))))))
 
 ;; Return the last non-empty trimmed line of lines, or "" if none.
 (def- last-nonempty-line ((lines (list str)) (last str)) -> str
@@ -651,6 +655,8 @@
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SECRET_TEXT_CT_PASSED"))
       ((equal name "constant_time/ct_eq_callers_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "CT_EQ_CALLERS_PASSED"))
+      ((equal name "constant_time/noise_hpke_ct_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "NOISE_HPKE_CT_PASSED"))
       ((equal name "constant_time/slhdsa_ct_taint_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SLHDSA_CT_TAINT_PASSED"))
       ((equal name "constant_time/x509_rsa_ct_test.aln")
