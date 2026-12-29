@@ -1,0 +1,443 @@
+;;; Linux host adapter. Cache objects are trusted native code, not a sandbox.
+;;; Every cache path is relative to a pinned, private directory descriptor. Hashing uses
+;;; the verified descriptor, then dlopen loads a unique private copy so each handle is independent.
+;;; Join all launch threads and call kernel-host-thread-detach on each before final free.
+(module submods_kernel_load_host
+  (import submods_kernel_load :as k)
+  (import str :as s)
+  (import sh :as sh)
+  (import crypto_stream :as cs)
+  (import result :as res)
+  (export HostKernelDriver host-kernel-driver host-kernel-driver-add-blob
+          hostkerneldriver-open hostkerneldriver-pinned hostkerneldriver-pinned-sha hostkerneldriver-dir-fd hostkerneldriver-arities
+          kernel-host-stable-isa kernel-host-isa-for
+          kernel-load-host-config kernel-host-thread-detach kernel-host-fingerprint
+          kernel-host-read-regular kernel-host-binary-fingerprint kernel-host-toolchain-fingerprint kernel-host-private-stat kernel-host-last-error kernel-host-final-rc)
+  ;; Live fds and handles are explicit ownership, never silently discarded on busy shutdown.
+  (struct HostKernelDriver
+    (blobs (map int str)) (dir-fd i64) (lock-fd i64) (dir str) (pinned i64)
+    (pinned-sha str) (open (map int (list i64))) (fingerprints (map str (pair any str))) (arities (map int int)))
+  ;; Loader and identity calls stay in this adapter, allowing the engine to run as ELF or script.
+  (extern-c native-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c native-symbol "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c native-close "dlclose" ((handle c-ptr)) -> i32)
+  (extern-c native-euid "geteuid" () -> u32)
+  (extern-c native-pid "getpid" () -> i32)
+  (extern-c native-chmod "fchmod" ((fd i32) (mode u32)) -> i32)
+  (extern-c native-clock "clock_gettime" ((clock i32) (out c-ptr)) -> i32)
+  ;; Monotonic clock at the native boundary, without adding an IO capability to the engine.
+  (def- clock-ns () -> i64 !ffi
+    (let* ((buf (ffi-alloc-buf 16)) (rc (native-clock 1 buf))
+           (sec (ffi-read-i64 buf 0)) (ns (ffi-read-i64 buf 8)))
+      (ffi-free-buf buf 16)
+      (if (and (fx= rc 0) (fixnump sec) (fixnump ns)) (fx+ (fx* sec 1000000000) ns) 0)))
+  ;; Empty host state, with -1 for every absent fd (zero is valid).
+  (def host-kernel-driver () -> HostKernelDriver
+    (make-hostkerneldriver (map) -1 -1 "" -1 "" (map) (map) (map)))
+  ;; Registers exact blob ids once.
+  (def host-kernel-driver-add-blob ((d HostKernelDriver) (id int) (path str)) -> HostKernelDriver
+    (if (or (<= id 0) (has (hostkerneldriver-blobs d) id) (fx>= (bytes-find-byte path 0 0) 0)) d
+      (hostkerneldriver-with-blobs d (put (hostkerneldriver-blobs d) id path))))
+  ;; Smaller positive bound for file I/O chunks.
+  (def- less ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Checks metadata from the opened fd, including special bits and exact permissions.
+  (def- private-stat ((st any) (type i64)) -> bool !ffi
+    (and (vecp st) (fx= (len st) 6) (= (at st 2) (native-euid))
+         (fx= (fxand (at st 3) 61440) type) (fx= (fxand (at st 3) 4095) 448)))
+  ;; Policy is independently testable against synthetic foreign-owner metadata without chown privileges.
+  (def kernel-host-private-stat ((st any) (type i64)) -> bool !ffi (private-stat st type))
+  ;; Bounded chunk reader. No single pread exceeds 64 KiB, including the EOF check.
+  (def- read-chunks ((fd i64) (n i64) (off i64) (acc (list str))) -> (? str) !fs-ro
+    (if (fx= off n)
+      (let ((end (fd-pread fd 1 n)))
+        (if (and (stringp end) (fx= (len end) 0)) (string-join (reverse acc) "") nil))
+      (let* ((want (less 65536 (fx- n off))) (chunk (fd-pread fd want off)))
+        (if (or (not (stringp chunk)) (fx= (len chunk) 0)) nil
+          (read-chunks fd n (fx+ off (len chunk)) (cons chunk acc))))))
+  ;; Metadata and content come from one fd; changed/truncated/growing files are refused.
+  (def- read-fd ((fd i64) (cap i64)) -> (? str) !fs-ro
+    (let ((st (fd-fstat fd)))
+      (if (or (not (vecp st)) (not (fx= (fxand (at st 3) 61440) 32768))
+              (fx< (at st 4) 0) (fx> (at st 4) cap)) nil
+        (let ((bytes (read-chunks fd (at st 4) 0 nil)))
+          (if (equal st (fd-fstat fd)) bytes nil)))))
+  ;; try encloses every operation after open; close executes for success and every raised error.
+  (def kernel-host-read-regular ((path str) (cap i64)) -> (? str) (!fs !fs-ro !try)
+    (let ((fd (if (fx>= (bytes-find-byte path 0 0) 0) -1 (fd-open path 448 0))))
+      (if (fx< fd 0) nil
+        (let ((r (xa-try (lambda () -> any (read-fd fd (less cap 16777216))))))
+          (fd-close fd)
+          (if (eq (at r 0) 'ok) (at r 1) nil)))))
+  ;; Streams a tool binary up to 256 MiB. Source and object limits remain 16 MiB.
+  (def- hash-chunks ((fd i64) (n i64) (off i64) (state cs/Sha256Stream)) -> str !fs-ro
+    (if (fx= off n)
+      (let ((end (fd-pread fd 1 n)))
+        (if (and (stringp end) (fx= (len end) 0)) (s/bytes-to-hex (cs/sha256-stream-final state)) ""))
+      (let ((chunk (fd-pread fd (less 65536 (fx- n off)) off)))
+        (if (or (not (stringp chunk)) (fx= (len chunk) 0)) ""
+          (match (cs/sha256-stream-update state chunk)
+            ((res/Err _) "")
+            ((res/Ok next) (hash-chunks fd n (fx+ off (len chunk)) next)))))))
+  ;; Full binary size, nanosecond mtime and SHA-256, from one regular nonblocking fd.
+  ;; Rehash on every request: an in-place upgrade may preserve size/inode/mtime.
+  (def kernel-host-binary-fingerprint ((d HostKernelDriver) (path str)) -> (pair str HostKernelDriver) (!fs !fs-ro !try)
+    (let ((fd (if (fx>= (bytes-find-byte path 0 0) 0) -1 (fd-open path 448 0))))
+      (if (fx< fd 0) (cons "" d)
+        (let ((r (xa-try (lambda () -> any
+          (let ((st (fd-fstat fd)))
+            (if (or (not (vecp st)) (fx< (at st 4) 1) (fx> (at st 4) 268435456)) (cons "" d)
+              (let* ((hash (hash-chunks fd (at st 4) 0 (cs/sha256-stream-init)))
+                       (fp (if (and (fx= (len hash) 64) (equal st (fd-fstat fd)))
+                             (cat (str (at st 4)) ":" (str (at st 5)) ":" hash) "")))
+                  (cons fp (hostkerneldriver-with-fingerprints d
+                    (put (hostkerneldriver-fingerprints d) path (cons st fp)))))))))))
+          (fd-close fd)
+          (if (eq (at r 0) 'ok) (at r 1) (cons "" d))))))
+  ;; Content hash recomputed on every request; never reuse a stale driver value.
+  ;; Engine verifies this before and after compilation, keying cache entries only by the hash that ran.
+  (def kernel-host-fingerprint ((d HostKernelDriver) (c k/KernelLoadConfig)) -> (pair str HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+    (let* ((cc (sh/sys-which "cc"))
+           (ld-run (if (null cc) (vec 127 "" "") (sh/exec-timeout 2 nil (list cc "-print-prog-name=ld") "")))
+           (ld-name (s/trim (at ld-run 1)))
+           (ld (if (s/starts-with ld-name "/") ld-name (sh/sys-which ld-name))))
+      (if (or (null cc) (null ld) (not (fx= (at ld-run 0) 0))) (cons "" d)
+        (kernel-host-toolchain-fingerprint d c (sh/realpath cc) (sh/realpath ld)))))
+  ;; Explicit resolved tool paths make toolchain invalidation independently testable.
+  (def kernel-host-toolchain-fingerprint ((d HostKernelDriver) (c k/KernelLoadConfig) (cc str) (ld str)) -> (pair str HostKernelDriver) (!fs !fs-ro !exec !try)
+    (let* ((cc0 (k/kernelloadconfig-compiler c))
+           (nc0 (k/kernelloadconfig-native-compiler c))
+           (cc1 (or (sh/realpath-existing cc0) ""))
+           (nc1 (or (sh/realpath-existing nc0) ""))
+           (a (kernel-host-binary-fingerprint d cc1))
+           (b (kernel-host-binary-fingerprint (cdr a) nc1))
+           (x (kernel-host-binary-fingerprint (cdr b) cc))
+           (y (kernel-host-binary-fingerprint (cdr x) ld)))
+      (cons (if (or (equal (car a) "") (equal (car b) "") (equal (car x) "") (equal (car y) "")) ""
+              (s/bytes-to-hex (sha256 (string-join (list (car a) (car b) (car x) (car y)) "\n")))) (cdr y))))
+  ;; True when a cpuinfo key is stable ISA identity, never volatile frequency.
+  (def- stable-key ((k str)) -> bool
+    (or (equal k "vendor_id") (equal k "cpu family") (equal k "model") (equal k "model name")
+        (equal k "stepping") (equal k "microcode") (equal k "flags") (equal k "Features")
+        (equal k "CPU implementer") (equal k "CPU architecture") (equal k "CPU variant")
+        (equal k "CPU part") (equal k "CPU revision")))
+  ;; Flags normalized to sorted deduplicated tokens so token order never matters.
+  (def- norm-flags ((v str)) -> str
+    (string-join (s/uniq-sorted (s/sort-strings (s/split-ws v))) " "))
+  ;; One cpuinfo line as stable key=value, or nil when volatile or malformed.
+  (def- stable-line ((line str)) -> (? str)
+    (let ((t (s/trim line)))
+      (if (or (equal t "") (fx< (string-find t ":" 0) 0)) nil
+        (let* ((at (string-find t ":" 0)) (k (s/trim (sub t 0 at))) (v (s/trim (sub t (fx+ at 1) (len t)))))
+          (if (not (stable-key k)) nil
+            (cat k "=" (if (equal k "flags") (norm-flags v) v)))))))
+  ;; Stable fields only, in file order; volatile cpu MHz is never hashed.
+  (def- stable-lines ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let ((sv (stable-line (car xs))))
+        (stable-lines (cdr xs) (if (null sv) acc (cons sv acc))))))
+  ;; Stable ISA string for tests and host configuration.
+  (def kernel-host-stable-isa ((cpuinfo str)) -> str
+    (string-join (stable-lines (s/split-lines cpuinfo) nil) "\n"))
+  ;; Host ISA combines architecture with stable CPU identity only.
+  (def kernel-host-isa-for ((arch str) (cpuinfo str)) -> str
+    (s/bytes-to-hex (sha256 (cat (s/trim arch) "\n" (kernel-host-stable-isa cpuinfo)))))
+  ;; Host configuration pins stable ISA, never dynamic frequency.
+  (def kernel-load-host-config ((dir str) (compiler str)) -> (? k/KernelLoadConfig) (!fs !fs-ro !exec !ffi !try)
+    (if (or (fx>= (bytes-find-byte dir 0 0) 0) (fx>= (bytes-find-byte compiler 0 0) 0)) nil
+      (let* ((c (k/kernel-load-config dir compiler "pending" "host"))
+             (fp (kernel-host-fingerprint (host-kernel-driver) c))
+             (cpu (xa-try (lambda () -> str (read-file "/proc/cpuinfo"))))
+             (arch-run (sh/exec-timeout 2 nil (list "uname" "-m") ""))
+             (arch (if (and (fx= (at arch-run 0) 0) (not (equal (s/trim (at arch-run 1)) ""))) (s/trim (at arch-run 1)) "unknown")))
+        (if (equal (car fp) "") nil
+          (k/kernelloadconfig-with-host-isa (k/kernelloadconfig-with-compiler-fingerprint c (car fp))
+            (if (eq (at cpu 0) 'ok) (kernel-host-isa-for arch (at cpu 1)) "unknown"))))))
+  ;; Walks every directory component without following links. Final owner/mode is strict.
+  (def- open-directory ((path str)) -> i64 (!fs !fs-ro !ffi)
+    (let ((root (fd-open "/" 704 0)))
+      (if (fx< root 0) -1 (walk-directory root (s/split-char path "/")))))
+  ;; Intermediate descriptors are closed immediately, even when the next open fails.
+  (def- walk-directory ((fd i64) (parts (list str))) -> i64 (!fs !fs-ro !ffi)
+    (cond
+      ((null parts) (if (private-stat (fd-fstat fd) 16384) fd (progn (fd-close fd) -1)))
+      ((equal (car parts) "") (walk-directory fd (cdr parts)))
+      ((or (equal (car parts) ".") (equal (car parts) "..")) (fd-close fd) -1)
+      (t (let ((next (fd-openat fd (car parts) 704 0)))
+        (fd-close fd) (if (fx< next 0) -1 (walk-directory next (cdr parts)))))))
+  ;; Accept only one filename directly under the pinned cache directory.
+  (def- relative ((d HostKernelDriver) (path str)) -> (? str)
+    (let ((prefix (cat (hostkerneldriver-dir d) "/")))
+      (if (not (s/starts-with path prefix)) nil
+        (let ((name (sub path (len prefix) (len path))))
+          (if (or (equal name "") (equal name ".") (equal name "..")
+                  (fx>= (string-find name "/" 0) 0) (fx>= (bytes-find-byte name 0 0) 0)) nil name)))))
+  ;; Linux proc path references the parent's fd even in compiler children with CLOEXEC fds.
+  (def- pinned-path ((d HostKernelDriver) (path str)) -> str !ffi
+    (let ((name (relative d path)))
+      (if (null name) path (cat "/proc/" (str (native-pid)) "/fd/" (str (hostkerneldriver-dir-fd d)) "/" name))))
+  ;; File opens are nonblocking, no-follow, regular-only and owner/mode checked on that fd.
+  (def- open-private ((d HostKernelDriver) (path str)) -> i64 (!fs !fs-ro !ffi)
+    (let ((name (relative d path)))
+      (if (or (null name) (fx< (hostkerneldriver-dir-fd d) 0))
+        -1
+        (let ((fd (fd-openat (hostkerneldriver-dir-fd d) name 448 0)))
+          (cond
+            ((fx< fd 0) fd)
+            ((private-stat (fd-fstat fd) 32768) fd)
+            (t (progn (fd-close fd) -1)))))))
+  ;; Reject insecure existing entries, including dangling symlinks, rather than overwriting them.
+  (def- path-status ((d HostKernelDriver) (path str)) -> i64 (!fs-ro !ffi)
+    (let ((name (relative d path)))
+      (if (null name) -1
+        (let ((st (fd-fstatat (hostkerneldriver-dir-fd d) name 1)))
+          (cond ((equal st -2) 0) ((private-stat st 32768) 1) (t -1))))))
+  ;; Detach must be called on every host worker thread that invoked a loaded export.
+  (def kernel-host-thread-detach ((handle int)) -> bool !ffi
+    (let ((fn (if (= handle 0) 0 (native-symbol handle "alien_lib_thread_detach"))))
+      (and (not (= fn 0)) (fx= (call-c-fn (c-fn () -> i32) fn) 0))))
+  ;; Final shutdown may refuse active threads. Never dlclose such a module.
+  (def- shutdown ((handle int)) -> bool !ffi
+    (let ((fn (native-symbol handle "alien_lib_shutdown")))
+      (and (not (= fn 0)) (kernel-host-thread-detach handle)
+           (fx= (call-c-fn (c-fn () -> i32) fn) 0))))
+  ;; A void C export can return after an Alien error. Every launch caller must check
+  ;; this thread-local channel before accepting success, and before detach/free.
+  (def kernel-host-last-error ((d HostKernelDriver) (handle int)) -> (? str) !ffi
+    (if (not (has (hostkerneldriver-open d) handle)) "unowned kernel library"
+      (let ((fn (native-symbol handle "alien_last_error")))
+        (if (= fn 0) "kernel library has no error channel"
+          (let ((p (call-c-fn (c-fn () -> c-ptr) fn)))
+            (if (= p 0) nil
+              (let ((msg (ffi-read-cstr p 512))) (if (null msg) "kernel error exceeds 512 bytes" msg))))))))
+  ;; Shared-handle close removes arity ownership only at the final driver reference.
+  (def- closed-state ((d HostKernelDriver) (h int) (fds (list i64)) (entry int)) -> HostKernelDriver
+    (hostkerneldriver-with-arities
+      (hostkerneldriver-with-open d
+        (if (null (cdr fds)) (del (hostkerneldriver-open d) h) (put (hostkerneldriver-open d) h (cdr fds))))
+      (if (null (cdr fds)) (del (hostkerneldriver-arities d) entry) (hostkerneldriver-arities d))))
+  ;; The host binds all native effects through the same engine trait.
+  (impl (k/KernelLoadDriver HostKernelDriver (!fs !fs-ro !exec !ffi !try))
+    ;; Consume and unlink a blob on every outcome, including oversize/special-file refusal.
+    (def kld-blob ((d HostKernelDriver) (id int)) -> (pair k/KernelBlob HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((path (get (hostkerneldriver-blobs d) id)))
+        (if (null path) (cons (k/make-kernelblob 1 "") d)
+          (let* ((bytes (kernel-host-read-regular path 16777216)) (_ (fd-unlinkat -100 path 0)))
+            (cons (if (null bytes) (k/make-kernelblob 2 "") (k/make-kernelblob 0 bytes))
+              (hostkerneldriver-with-blobs d (del (hostkerneldriver-blobs d) id)))))))
+    ;; Refresh all executable fingerprints before any dedup or cache hit.
+    (def kld-fingerprint ((d HostKernelDriver) (c k/KernelLoadConfig)) -> (pair str HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (kernel-host-fingerprint d c))
+    ;; Blocking flock waits for concurrent writers, matching the native cache.
+    (def kld-lock ((d HostKernelDriver) (path str)) -> (pair int HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (if (fx>= (hostkerneldriver-dir-fd d) 0)
+        (cons 0 d)
+        (let ((dirfd (open-directory (sh/dirname path))))
+          (if (fx< dirfd 0)
+            (cons 0 d)
+            (let ((fd (fd-openat dirfd ".compile.lock" 454 448)))
+              (cond
+                ((fx< fd 0) (progn (fd-close dirfd) (cons 0 d)))
+                ((or (not (private-stat (fd-fstat fd) 32768)) (not (fx= (fd-flock fd 2) 0)))
+                 (progn (fd-close fd) (fd-close dirfd) (cons 0 d)))
+                (t
+                 (cons (fx+ fd 1) (hostkerneldriver-with-dir
+                   (hostkerneldriver-with-lock-fd (hostkerneldriver-with-dir-fd d dirfd) fd) (sh/dirname path))))))))))
+    ;; Releases all attempt fds, including a verified object not consumed by dlopen.
+    (def kld-unlock ((d HostKernelDriver) (token int)) -> (pair bool HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (if (or (fx< (hostkerneldriver-lock-fd d) 0) (not (= token (fx+ (hostkerneldriver-lock-fd d) 1)))) (cons nil d)
+        (progn
+          (if (fx>= (hostkerneldriver-pinned d) 0) (fd-close (hostkerneldriver-pinned d)) nil)
+          (fd-close (hostkerneldriver-lock-fd d)) (fd-close (hostkerneldriver-dir-fd d))
+          (cons t (hostkerneldriver-with-pinned-sha (hostkerneldriver-with-dir-fd (hostkerneldriver-with-lock-fd
+            (hostkerneldriver-with-pinned d -1) -1) -1) "")))))
+    ;; Same fd is hashed, retained and passed to dlopen. Insecure files are never rebuilt.
+    ;; The verified digest is kept beside the pinned fd, so dlopen compares the copied
+    ;; bytes against the hash that was verified, never a sidecar re-read from the path.
+    (def kld-cache-verified ((d HostKernelDriver) (so str) (sha str)) -> (pair i64 HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((a (path-status d so)) (b (path-status d sha)))
+        (cond
+          ((or (fx< a 0) (fx< b 0)) (cons -1 d))
+          ((or (fx= a 0) (fx= b 0)) (cons 0 d))
+          (t (let ((fd (open-private d so)) (sf (open-private d sha)))
+            (let ((r (xa-try (lambda () -> any
+              (let ((bytes (if (fx< fd 0) nil (read-fd fd 16777216)))
+                    (side (if (fx< sf 0) nil (read-fd sf 65))))
+                (if (and (not (null bytes)) (fx> (len bytes) 0) (not (null side))
+                     (equal side (cat (s/bytes-to-hex (sha256 bytes)) "\n")))
+                  (s/bytes-to-hex (sha256 bytes)) nil))))))
+              (if (fx>= sf 0) (fd-close sf) nil)
+              (if (and (eq (at r 0) 'ok) (not (null (at r 1))))
+                (cons 1 (hostkerneldriver-with-pinned-sha (hostkerneldriver-with-pinned d fd) (at r 1)))
+                (let ((status (if (or (fx< fd 0) (fx< sf 0)
+                                     (> (fd-size fd) 16777216)) -1 0)))
+                  (if (fx>= fd 0) (fd-close fd) nil) (cons status d)))))))))
+    ;; Random token avoids collisions between independent sessions and processes.
+    (def kld-temp-token ((d HostKernelDriver)) -> (pair str HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (cons (s/bytes-to-hex (sys-random-bytes 16)) d))
+    ;; Any existing temp entry, including a dangling link, is unavailable.
+    (def kld-path-exists ((d HostKernelDriver) (path str)) -> (pair bool HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((name (relative d path)))
+        (cons (or (null name) (not (equal (fd-fstatat (hostkerneldriver-dir-fd d) name 1) -2))) d)))
+    ;; Writes may be partial; all bytes are handled and a failed exclusive file is removed.
+    (def kld-write-exclusive ((d HostKernelDriver) (path str) (bytes str)) -> (pair bool HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((name (relative d path)))
+        (if (null name) (cons nil d)
+          (let ((fd (fd-openat (hostkerneldriver-dir-fd d) name 461 448)))
+            (if (fx< fd 0) (cons nil d)
+              (let ((r (xa-try (lambda () -> any (write-chunks fd bytes 0)))))
+                (fd-close fd)
+                (let ((ok (and (eq (at r 0) 'ok) (at r 1))))
+                  (if (not ok) (fd-unlinkat (hostkerneldriver-dir-fd d) name 0) nil)
+                  (cons ok d))))))))
+    ;; The frontend refuses proc-fd output paths. Invoke its native compiler directly,
+    ;; then the fingerprinted host linker driver, preserving the pinned directory throughout.
+    ;; Both subprocesses share one wall deadline and have mandatory process-group timeouts.
+    (def kld-run ((d HostKernelDriver) (argv (list str)) (seconds i64)) -> (pair i64 HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((r (xa-try (lambda () -> any (compile-and-link d argv seconds)))))
+        (cons (if (eq (at r 0) 'ok) (at r 1) 127) d)))
+    ;; Compiler-created objects are regular/owned, made strict 0700 before publication.
+    (def kld-file-sha ((d HostKernelDriver) (path str)) -> (pair str HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let* ((name (relative d path)) (fd (if (null name) -1 (fd-openat (hostkerneldriver-dir-fd d) name 448 0))))
+        (if (fx< fd 0) (cons "" d)
+          (let ((r (xa-try (lambda () -> any
+            (let ((st (fd-fstat fd)))
+              (if (and (vecp st) (= (at st 2) (native-euid)) (fx= (fxand (at st 3) 18) 0)
+                       (fx= (native-chmod fd 448) 0))
+                (let ((bytes (read-fd fd 16777216)))
+                  (if (or (null bytes) (fx= (len bytes) 0)) "" (s/bytes-to-hex (sha256 bytes)))) ""))))))
+            (fd-close fd) (cons (if (eq (at r 0) 'ok) (at r 1) "") d)))))
+    ;; Relative atomic publication never follows an attacker-swapped directory pathname.
+    (def kld-rename ((d HostKernelDriver) (old str) (new str)) -> (pair bool HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((a (relative d old)) (b (relative d new)))
+        (cons (and (not (null a)) (not (null b)) (fx>= (path-status d new) 0)
+                   (fx= (fd-renameat2 (hostkerneldriver-dir-fd d) a (hostkerneldriver-dir-fd d) b 0) 0)) d)))
+    ;; Missing owned temp files are harmless.
+    (def kld-unlink ((d HostKernelDriver) (path str)) -> (pair bool HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((name (relative d path)))
+        (cons (and (not (null name)) (fx= (fd-unlinkat (hostkerneldriver-dir-fd d) name 0) 0)) d)))
+    ;; Unique private copies give each load its own object, so descriptor reuse never returns stale code.
+    (def kld-dlopen ((d HostKernelDriver) (path str)) -> (pair int HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((fd (hostkerneldriver-pinned d)))
+        (if (fx< fd 0)
+          (cons 0 d)
+          (let ((r (xa-try (lambda () -> any (read-fd fd 16777216)))))
+            (if (or (not (eq (at r 0) 'ok)) (null (at r 1)))
+              (cons 0 d)
+              (let* ((bytes (at r 1))
+                     (token (s/bytes-to-hex (sys-random-bytes 16)))
+                     (name (cat ".load_" (str (native-pid)) "_" token ".so"))
+                     (copy-path (cat (hostkerneldriver-dir d) "/" name))
+                     (copy-fd (fd-openat (hostkerneldriver-dir-fd d) name 461 448)))
+                (if (fx< copy-fd 0)
+                  (cons 0 d)
+                  (let ((wrote (xa-try (lambda () -> any (write-chunks copy-fd bytes 0)))))
+                    (cond
+                      ((not (and (eq (at wrote 0) 'ok) (at wrote 1)))
+                       (progn (fd-unlinkat (hostkerneldriver-dir-fd d) name 0) (fd-close copy-fd) (cons 0 d)))
+                      ;; Hash the exact copied bytes against the digest verified beside the
+                      ;; pinned descriptor before dlopen, so a swapped-in cache file is never
+                      ;; loaded under the verified key even when both files were replaced.
+                      ((not (equal (hostkerneldriver-pinned-sha d) (s/bytes-to-hex (sha256 bytes))))
+                       (progn (fd-unlinkat (hostkerneldriver-dir-fd d) name 0) (fd-close copy-fd) (cons 0 d)))
+                      (t
+                       (let ((h (native-open (pinned-path d copy-path) 2)))
+                         (if (= h 0)
+                           (progn (fd-unlinkat (hostkerneldriver-dir-fd d) name 0) (fd-close copy-fd) (cons 0 d))
+                           (progn (fd-unlinkat (hostkerneldriver-dir-fd d) name 0) (fd-close fd) (fd-close copy-fd)
+                             (cons h (hostkerneldriver-with-pinned-sha (hostkerneldriver-with-pinned (hostkerneldriver-with-open d
+                               (put (hostkerneldriver-open d) h (cons -1 (get-or (hostkerneldriver-open d) h nil)))) -1) "")))))))))))))))
+    ;; Zero handle lookup is never allowed to search the process globally.
+    (def kld-dlsym ((d HostKernelDriver) (handle int) (name str)) -> (pair int HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((entry (if (has (hostkerneldriver-open d) handle) (native-symbol handle name) 0)))
+        (cons entry (if (and (not (= entry 0)) (equal name "alien_kernel_nparams"))
+          (hostkerneldriver-with-arities d (put (hostkerneldriver-arities d) entry handle)) d))))
+    ;; A shared dlopen handle is shut down only on its last reference, after worker detach.
+    (def kld-dlclose ((d HostKernelDriver) (handle int)) -> (pair bool HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((fds (get (hostkerneldriver-open d) handle)))
+        (cond
+          ((null fds) (cons nil d))
+          ((not (null (cdr fds)))
+           (progn (if (fx>= (car fds) 0) (fd-close (car fds)) nil)
+             (cons t (hostkerneldriver-with-open d (put (hostkerneldriver-open d) handle (cdr fds))))))
+          ((not (shutdown handle)) (cons nil d))
+          (t (let ((entry (native-symbol handle "alien_kernel_nparams")))
+            (if (not (fx= (native-close handle) 0)) (cons nil d)
+              (progn (if (fx>= (car fds) 0) (fd-close (car fds)) nil) (cons t (closed-state d handle fds entry)))))))))
+    ;; Exact zero-argument i32 export, whose declaration was checked by the engine.
+    (def kld-call-arity ((d HostKernelDriver) (entry int)) -> (pair i64 HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((handle (get (hostkerneldriver-arities d) entry)))
+        (cons (if (or (= entry 0) (null handle)) -1
+          (let ((np (call-c-fn (c-fn () -> i32) entry)))
+            (if (null (kernel-host-last-error d handle)) np -1))) d)))
+    ;; CUDA sessions provide a different driver rather than inventing mock GPU success.
+    (def kld-ptx-load ((d HostKernelDriver) (name str) (bytes str) (dyn i64)) -> (pair k/PtxModule HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (cons (k/make-ptxmodule 0 0 -1 "CPU host driver has no CUDA context") d))
+    ;; No GPU preparation is available here.
+    (def kld-ptx-prepare-smem ((d HostKernelDriver) (entry int) (dyn i64)) -> (pair bool HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (cons nil d))
+    ;; No CUDA module is owned by this driver.
+    (def kld-ptx-unload ((d HostKernelDriver) (handle int)) -> (pair bool HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (cons nil d)))
+  ;; Bounded partial-write loop, accepting only forward progress.
+  (def- write-chunks ((fd i64) (bytes str) (off i64)) -> bool !fs
+    (if (fx= off (len bytes)) t
+      (let* ((end (fx+ off (less 65536 (fx- (len bytes) off)))) (n (fd-pwrite fd (sub bytes off end) off)))
+        (and (fx> n 0) (write-chunks fd bytes (fx+ off n))))))
+  ;; Final compile plus link exit code as a pure decision, tested without timers.
+  ;; Compile failure wins, then the shared budget, then missing cc, then link result.
+  (def kernel-host-final-rc ((cc-present bool) (compile-rc i64) (link-rc i64)
+      (elapsed-ns i64) (total-ns i64) (span-ns i64)) -> i64
+    (cond ((not (fx= compile-rc 0)) compile-rc)
+      ((or (fx< elapsed-ns 0) (fx>= elapsed-ns total-ns)) 124)
+      ((not cc-present) 127)
+      ((or (fx< span-ns 0) (fx>= span-ns total-ns)) 124)
+      (t link-rc)))
+  ;; Supervisor runs each phase in its own session, handing status through rcf.
+  ;; rcf is the caller owned out plus .rc beside the object, passed as data in $1
+  ;; and removed by Alien after exec returns even on SIGKILL, so TMPDIR is data.
+  ;; The shell runs with SHELLOPTS/BASHOPTS cleared so inherited job control or
+  ;; noclobber cannot abort a valid compile. The outer trap ignores TERM/INT first
+  ;; and falls back to the last background pid, so TERM between fork and pid
+  ;; assignment still kills the leader. The inner TERM handler ignores TERM first
+  ;; and reads its status path when it runs, so hostile names stay data. All
+  ;; paths reach the inner shell as positional arguments, never interpolated.
+  ;; Empty or non-numeric status reports 125, not 124. There is no mktemp call.
+  (def- run-grouped ((argv (list str)) (seconds i64) (rcf str)) -> (tuple i64 str str) (!fs-ro !exec)
+    (let ((script (cat "command -v setsid >/dev/null 2>&1 || exit 127; "
+                        "pid=\"\"; rcf=\"$1\"; shift; rm -f \"$rcf\" 2>/dev/null; "
+                        "trap 'trap \"\" TERM INT; pid=${pid:-$!}; if [ -n \"$pid\" ]; then kill -TERM $pid 2>/dev/null; sleep 1; kill -KILL -- -$pid $pid 2>/dev/null; wait $pid 2>/dev/null; fi; exit 124' TERM INT; "
+                        "setsid --wait /bin/sh -c 'rcf=\"$1\"; shift; trap \"trap \\\"\\\" TERM; echo 124 >| \\\"\\$rcf\\\"; kill -TERM 0 2>/dev/null; sleep 0.2; kill -KILL 0; exit 124\" TERM INT; \"$@\" >/dev/null 2>&1 & child=$!; wait $child; rc=$?; echo $rc >| \"$rcf\"; kill -KILL 0; exit $rc' _ \"$rcf\" \"$@\" & pid=$!; "
+                        "wait $pid; rc=$(cat \"$rcf\" 2>/dev/null); case \"$rc\" in ''|*[!0-9]*) exit 125;; *) exit \"$rc\";; esac")))
+      (sh/exec-timeout seconds nil (append (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_") (cons rcf argv)) "")))
+  ;; Direct native compilation avoids the frontend's pathname-only output staging.
+  ;; The native object is another engine-owned temp, removed even on deadline expiry.
+  (def- compile-and-link ((d HostKernelDriver) (argv (list str)) (seconds i64)) -> i64 (!fs !fs-ro !exec !ffi)
+    (let* ((cc (sh/sys-which "cc"))
+           (src (pinned-path d (nth 10 argv)))
+           (out (pinned-path d (nth 12 argv)))
+           (obj (cat out ".o"))
+           (rcf-c (cat out ".c.rc"))
+           (rcf-l (cat out ".l.rc"))
+           (start (clock-ns))
+           (compiled (if (fx<= start 0) (vec 127 "" "monotonic clock unavailable")
+             (run-grouped (list (nth 3 argv) "--call" "xa-compile-air-obj-cli" "--"
+               (nth 1 argv) "--lib" "--caps" "ffi" "--strict-c-abi" "--file" src "--out-obj" obj) seconds rcf-c)))
+           (stop (clock-ns))
+           (elapsed-ns (if (fx< stop start) -1 (fx- stop start)))
+           (total-ns (fx* seconds 1000000000))
+           (remaining (if (fx< elapsed-ns 0) 0
+             (fx/ (fx+ (fx- total-ns elapsed-ns) 999999999) 1000000000)))
+           (linked
+             (if (or (not (fx= (at compiled 0) 0))
+                   (fx< elapsed-ns 0)
+                   (fx>= elapsed-ns total-ns)
+                   (null cc))
+               (vec 127 "" "")
+               (run-grouped (list cc "-shared" obj "-pthread" "-lm" "-ldl" "-o" out) remaining rcf-l)))
+           (end (clock-ns))
+           (rc (kernel-host-final-rc (not (null cc)) (at compiled 0) (at linked 0)
+             elapsed-ns total-ns (fx- end start))))
+      (fd-unlinkat (hostkerneldriver-dir-fd d) (cat (sh/basename (nth 12 argv)) ".o") 0)
+      (fd-unlinkat (hostkerneldriver-dir-fd d) (cat (sh/basename (nth 12 argv)) ".c.rc") 0)
+      (fd-unlinkat (hostkerneldriver-dir-fd d) (cat (sh/basename (nth 12 argv)) ".l.rc") 0)
+      rc)))

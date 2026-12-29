@@ -5,11 +5,16 @@
 ;; and shared-library builds are intentional violations. Only the exact repo
 ;; path ext/ml/rt_aln/builder/runtime_build_pure.aln may use the strict link
 ;; shape (append (list cc "-shared" <flags>) extra (list "-o" tmp <flags>)),
-;; where each flag is one of "-shared", "-o", "-Wl,-z,nodelete", "-Wl,-z,defs",
-;; "-Wl,-soname,libalien_ml_rt.so", "-Wl,--undefined-version", "-Xlinker",
-;; "--version-script", "-pthread", "-ldl" or "-lm" and symbols are only cc,
-;; obj, exports, extra or tmp. No other variable, pair, dotted tail or string
-;; is allowed there. The only leaf exclusion is the exact form
+;; where each flag is one of "-shared", "-o", "-Wl,-z,nodelete",
+;; "-Wl,-z,defs", "-Wl,-soname,libalien_ml_rt.so",
+;; "-Wl,--undefined-version", "-Xlinker", "--version-script", "-pthread",
+;; "-ldl" or "-lm" and symbols are only cc, obj, exports, extra or tmp.
+;; No other variable, pair, dotted tail or string is allowed there.
+;; Only ext/ml/rt_aln/submods/submods_kernel_load_host.aln may use the exact
+;; run-grouped call (run-grouped (list cc "-shared" obj "-pthread" "-lm"
+;; "-ldl" "-o" out) remaining rcf-l), once. A quoted copy of the call counts
+;; as the one use; what cc, obj and run-grouped are bound to is not checked.
+;; The only leaf exclusion is the exact form
 ;; (not (s/ends-with <ident> "_leaves.aln")) or
 ;; (not (or (s/ends-with <ident> "_leaves.aln") (s/ends-with <ident> "_leaves.als")))
 ;; in that same exact file. This gate inspects source forms and imports, not
@@ -284,6 +289,10 @@
                     (sym-named? (cadr rest) "extra")
                     (builder-second-list? (car (cddr rest))))))))
 
+  ;; Match the whole exact kernel host link call; symbols and order are fixed to that file.
+  (def- kernel-shared-call? ((form any)) -> bool
+    (equal form '(run-grouped (list cc "-shared" obj "-pthread" "-lm" "-ldl" "-o" out) remaining rcf-l)))
+
   ;; Check a vector holds a shared flag for the strict link rule.
   (def- vec-shared? ((v any) (i i64)) -> bool
     (if (fx>= i (len v)) nil
@@ -295,22 +304,24 @@
     (and (pairp form) (sym-named? (car form) "not") (not (leaf-denylist-form? form))))
 
   ;; Accumulate the rule bits across the parsed source, scoping bad not to its subtree.
-  (def- ast-flags ((todo (list any)) (scopes (list bool)) (flags i64) (allow-shared bool)) -> i64
+  (def- ast-flags ((todo (list any)) (scopes (list bool)) (flags i64) (allow-shared bool) (allow-kernel i64)) -> i64
     (if (null todo)
       flags
       (let* ((v (car todo)) (rest (cdr todo)) (in-bad-not (car scopes)) (rest-scopes (cdr scopes)))
         (cond
           ((and allow-shared (pairp v) (leaf-denylist-form? v) (not in-bad-not))
-           (ast-flags rest rest-scopes flags allow-shared))
+           (ast-flags rest rest-scopes flags allow-shared allow-kernel))
           ((and allow-shared (pairp v) (builder-shared-append? v))
-           (ast-flags rest rest-scopes flags allow-shared))
+           (ast-flags rest rest-scopes flags allow-shared allow-kernel))
+          ((and (= allow-kernel 1) (pairp v) (kernel-shared-call? (car v)))
+           (ast-flags (cons (cdr v) rest) (cons in-bad-not rest-scopes) flags allow-shared 2))
           ((pairp v)
            (let* ((item (car v)) (next (or in-bad-not (bad-not-form? v))))
              (ast-flags (cons item (cons (cdr v) rest)) (cons next (cons next rest-scopes))
-               (if (and (stringp item) (shared-arg? item)) (fxor flags 4) flags) allow-shared)))
+               (if (and (stringp item) (shared-arg? item)) (fxor flags 4) flags) allow-shared allow-kernel)))
           ((vecp v) (ast-flags (queue-vector v (fx- (len v) 1) rest) (queue-scopes (fx- (len v) 1) rest-scopes in-bad-not)
-                        (if (vec-shared? v 0) (fxor flags 4) flags) allow-shared))
-          (t (ast-flags rest rest-scopes (fxor flags (atom-flags v allow-shared)) allow-shared))))))
+                        (if (vec-shared? v 0) (fxor flags 4) flags) allow-shared allow-kernel))
+          (t (ast-flags rest rest-scopes (fxor flags (atom-flags v (or allow-shared (> allow-kernel 0)))) allow-shared allow-kernel))))))
 
   ;; Remove only a leading script shebang before calling the shared reader.
   (def- source-forms ((text str)) -> any
@@ -438,7 +449,8 @@
         (cons (list "scan-error" path "cannot read or parse source") issues)
         (let* ((forms (at (at r 1) 1))
                (allow-shared (equal path "ext/ml/rt_aln/builder/runtime_build_pure.aln"))
-               (flags (ast-flags (list forms) (list nil) 0 allow-shared))
+               (allow-kernel (if (equal path "ext/ml/rt_aln/submods/submods_kernel_load_host.aln") 1 0))
+               (flags (ast-flags (list forms) (list nil) 0 allow-shared allow-kernel))
                (next (flag-issues path flags '("leaf-reference" "leaf-builder" "c-emitter") 1 issues))
                (info (dependency-info forms path)) (names (car info))
                (issue (or (cdr info) (and (not (null names))
