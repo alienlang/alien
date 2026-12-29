@@ -38,8 +38,4 @@ static inline __attribute__((always_inline)) void ampk_wasm_f16x8_from_v128(v128
     *o0 = wasm_i32x4_add(t0, bias); *o1 = wasm_i32x4_add(t1, bias);
 }
 static inline __attribute__((always_inline)) void ampk_wasm_f16x8_to_f32x4x2(const uint8_t *p, v128_t *o0, v128_t *o1) { ampk_wasm_f16x8_from_v128(wasm_v128_load(p), o0, o1); }
-
-/* ampk_wasm_fp_s.als: narrow n values to packed binary16, stopping with AMPK_ERR_NONFINITE at the first that is not
- * finite there. The src and dst rows must not overlap. */
-size_t ampk_wasm_store_f16_row(const float *restrict src, uint8_t *restrict dst, size_t n);
 #endif /* AMPK_WASM_F16_H */
