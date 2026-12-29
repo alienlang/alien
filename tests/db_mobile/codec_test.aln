@@ -424,7 +424,52 @@
            (lambda (p) (cd/mt-exact-eq-p mt (car (cd/adscpayload-tables p)))))
          (err= (cd/adsc-decode (set-b adsc (fx- (len adsc) 5) 2)) 3))))
 
+;; Group 8: ten surviving single-site faults of codec.aln and proto.aln split by file;
+;; each pair pins a valid control at the exact boundary and a damaged case beside it.
+(def- g-l435-mutation-gaps () -> bool
+  (let* ((t1 (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell))
+         (adsc (ok-str (cd/adsc-encode 2 (list t1))))
+         (row (mk-row2 7 "x")) (ops1 (list (cd/OpPut 1 row)))
+         (s8150 (rep-str "a" 8150 (strbuf-new 8150)))
+         (s8151 (rep-str "a" 8151 (strbuf-new 8151)))
+         (r8150 (dbt/make-dbrow 10
+                  (vec (dbt/DbInt 10) (dbt/DbText s8150) (dbt/DbReal 0.0))))
+         (r8151 (dbt/make-dbrow 10
+                  (vec (dbt/DbInt 10) (dbt/DbText s8151) (dbt/DbReal 0.0))))
+         (mk-cv (lambda ((r dbt/DbRow)) -> (vec (? dbt/DbRow))
+                  (let* ((v (vec-make 64 nil)) (v (vec-set v 0 r))
+                         (v (vec-set v 1 r)) (v (vec-set v 2 r))
+                         (v (vec-set v 3 r)) (v (vec-set v 4 r))
+                         (v (vec-set v 5 r)) (v (vec-set v 6 r)))
+                    (vec-set v 7 r))))
+         (cv0 (mk-cv r8150)) (cv1 (mk-cv r8151))
+         (pc0 (cd/pack-chunk-mv cv0)) (pc1 (cd/pack-chunk-mv cv1))
+         (r0 (mk-row2 0 "zero")) (cvz (let ((v (vec-make 64 nil))) (vec-set v 0 r0)))
+         (chunks (put (map) 0 cvz)) (delta (map))
+         ((cv0 (!vec (? dbt/DbRow))) (vec-make 64 nil))
+         ((cvf (!vec (? dbt/DbRow))) (vec-set cv0 0 r0)))
+    (and (err= (cd/adsc-encode 4294967295 (list t1)) 0)
+         (err= (cd/adsc-encode 4294967296 (list t1)) 1)
+         (err= (cd/admw-encode (mk-dels 10000 nil)) 0)
+         (err= (cd/admw-encode (mk-dels 10001 nil)) 1)
+         (err= (cd/adml-write-frame-encode "SALT0001" 1 ops1 1048576) 0)
+         (err= (cd/adml-write-frame-encode "SALT0001" 0 ops1 1048576) 1)
+         (err= (cd/admm-encode t 2147483647 adsc) 0)
+         (err= (cd/admm-encode t 2147483648 adsc) 1)
+         (not (null pc0)) (fx= (len (cd/packedchunk-data pc0)) 65536)
+         (null pc1)
+         (cd/adsm-v2-chunks-valid-p "abcdefgh" 8 8 0)
+         (not (cd/adsm-v2-chunks-valid-p "abcdefgh" 0 8 0))
+         (cd/adsm-v2-chunks-valid-p (cat (bytes-u32 2) "ab") 0 6 1)
+         (not (cd/adsm-v2-chunks-valid-p (cat (bytes-u32 2) "ab") 0 6 2))
+         (equal (cd/delta-lookup delta chunks 0) r0)
+         (null (cd/delta-lookup delta chunks 1))
+         (cd/delta-has delta chunks 0)
+         (not (cd/delta-has delta chunks 1))
+         (bind (d2 c2 y2) (cd/flush-open-cid 0 cvf t 1 1 (map) (map) nil)
+           (and (has c2 0) (equal y2 (list (cons 0 1))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-adsc g-admw g-admm-adrs g-fast-val-and-chunks g-bounds-wrap-guards
-                    g-admm-header-boundaries g-mutation-gaps) 1))
+                    g-admm-header-boundaries g-mutation-gaps g-l435-mutation-gaps) 1))

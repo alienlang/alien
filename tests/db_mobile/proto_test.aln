@@ -379,8 +379,17 @@
     (and (scan-utf8-prefix-slice tmp slen 5000000)
          (scan-utf8-prefix-slice tmp slen 20000000))))
 
+
+;; Group 17: two surviving single-site faults of proto.aln at their exact boundaries.
+(def- g-l435-mutation-gaps () -> bool
+  (let ((n9 (nest 9 (p/MvNull))))
+    (and (fx= (p/admq-wasm-budget 0 500) 500)
+         (fx= (p/admq-wasm-budget -1000 500) 0)
+         (fx= (p/mv-heap-charge n9 1152921504606846974) 1152921504606846975)
+         (fx= (p/mv-heap-charge n9 1152921504606846975) -1))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-golden g-roundtrip g-envelope g-damage g-values g-limits g-request-size g-response-size g-bits
                     g-shared g-ceilings g-utf8-range g-blob-budget-and-sibling-reservation g-smallest-and-u60
-                    g-mutation-gaps g-ascii-scaling) 1))
+                    g-mutation-gaps g-ascii-scaling g-l435-mutation-gaps) 1))
