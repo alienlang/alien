@@ -9,7 +9,7 @@
 (import linux.rt_interpose_leaf_s_run :only (run-in-tmp))
 
 ;; Suite entry point: skips cleanly off Linux or without a C compiler, and otherwise runs everything.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((target (host-target nil))
          (cc (or (sh/which "clang") (sh/which "gcc") (sh/which "cc"))))
     (cond

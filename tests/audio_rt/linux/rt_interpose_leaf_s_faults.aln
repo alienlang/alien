@@ -2,8 +2,9 @@
 (module linux.rt_interpose_leaf_s_faults
   (export check-preload run-mutants)
   (import sh :as sh)
-  (import bridges.leaf_suite_helpers :only (plant! kill-count c-cmd))
-  (import linux.rt_interpose_leaf_s_core :only (assert-true check-run compile-leaf run-oracle-obj))
+  (import audio_rt_pool_helpers :only (SubJob Out job pool-check))
+  (import bridges.leaf_suite_helpers :only (plant! kill-count c-cmd each alien-s-cmd))
+  (import linux.rt_interpose_leaf_s_core :only (assert-true check-run))
 
   ;; One-site mutants as (label anchor replacement want-exit), each still valid enough to pass --verify-ir.
   (def- mutants () -> (list (vec str))
@@ -25,18 +26,30 @@
       (vec "clock" "(return (if (!= err 0) err enosys))" "(return (if (!= err 0) enosys err))" "20")))
 
   ;; Compile and run every mutant, requiring each one to fail with its own leaf's exit code.
-  (def run-mutants ((root str) (cc str) (tdir str) (target str) (driver str) (src-txt str)) -> i64 (!io !fs !exec)
-    (kill-count
-      (lambda ((row (vec str))) -> bool
-        (let ((msrc (sh/path-join tdir (cat "mutant_" (at row 0) ".aln")))
-              (mobj (sh/path-join tdir (cat "mutant_" (at row 0) ".o"))))
-          (write-file msrc (plant! (cat "[FAIL] rt_interpose_leaf_s_test: mutant " (at row 0) " anchor doesn't match exactly once")
-                                   src-txt (at row 1) (at row 2)))
-          (check-run (compile-leaf root msrc mobj target "") (cat "mutant " (at row 0) " compile"))
-          (let ((rr (run-oracle-obj cc tdir driver (cat "oracle_mutant_" (at row 0)) mobj)))
-            (assert-true (equal (str (at rr 0)) (at row 3))
-                         (cat "mutant " (at row 0) " must fail with rc=" (at row 3) ", got rc=" (str (at rr 0))))
-            t))) (mutants)))
+  (def run-mutants ((root str) (cc str) (tdir str) (target str) (driver str) (src-txt str)) -> i64 (!io !fs !exec !actors !try)
+    (let ((rows (mutants))
+          (stem (lambda ((row (vec str))) -> str (sh/path-join tdir (cat "mutant_" (at row 0)))))
+          (bin (lambda ((row (vec str))) -> str (sh/path-join tdir (cat "oracle_mutant_" (at row 0))))))
+      ;; Each source and output is private to its row; complete builds before links and oracle runs.
+      (each (lambda ((row (vec str))) -> bool
+              (progn (write-file (cat (stem row) ".aln")
+                        (plant! (cat "[FAIL] rt_interpose_leaf_s_test: mutant " (at row 0) " anchor doesn't match exactly once")
+                                src-txt (at row 1) (at row 2))) t)) rows)
+      (pool-check
+        (lambda ((row (vec str))) -> SubJob
+          (job (at row 0) (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir") target
+                                      (cat (stem row) ".aln") (cat (stem row) ".o") nil) nil))
+        (lambda ((row (vec str)) (r Out)) -> i64 (check-run r (cat "mutant " (at row 0) " compile"))) rows)
+      (pool-check
+        (lambda ((row (vec str))) -> SubJob
+          (job (at row 0) (list cc "-Wl,-z,defs" driver (cat (stem row) ".o") "-ldl" "-pthread" "-o" (bin row)) nil))
+        (lambda ((row (vec str)) (r Out)) -> i64 (check-run r (cat "link oracle oracle_mutant_" (at row 0)))) rows)
+      (pool-check
+        (lambda ((row (vec str))) -> SubJob (job (at row 0) (list (bin row)) (list (cons "ADSP_TEST_PROBE" nil))))
+        (lambda ((row (vec str)) (rr Out)) -> i64
+          (assert-true (equal (str (at rr 0)) (at row 3))
+                       (cat "mutant " (at row 0) " must fail with rc=" (at row 3) ", got rc=" (str (at rr 0))))) rows)
+      (len rows)))
 
   ;; Mutate C call sites only. Each row names its probe and exact exit status.
   (def- wrapper-faults () -> (list (vec str))
@@ -72,17 +85,23 @@
                         ", got exit " (str (at r 0)) ":\n" (at r 1) (at r 2)))))
 
   ;; Run one fault per library build, so a compile failure or another crash cannot count as a kill.
-  (def- run-wrapper-faults ((base (list str)) (tdir str) (bin str) (body str)) -> i64 (!fs !fs-ro !exec)
-    (kill-count
-      (lambda ((row (vec str))) -> bool
-        (let ((tag (cat "wrapper_" (at row 0))) (mut (sh/path-join tdir (cat "wrapper_" (at row 0) ".c"))))
-          (write-file mut (plant! (cat "[FAIL] rt_interpose_leaf_s_test: " tag " anchor must match once")
-                                  body (at row 1) (at row 2)))
-          (check-wrapper bin (build-preload base tdir tag mut) (at row 3) t (at row 4) "")
-          t)) (wrapper-faults)))
+  (def- run-wrapper-faults ((base (list str)) (tdir str) (bin str) (body str)) -> i64 (!fs !fs-ro !exec !io !actors !try)
+    (let ((rows (wrapper-faults))
+          (stem (lambda ((row (vec str))) -> str (sh/path-join tdir (cat "wrapper_" (at row 0))))))
+      (each (lambda ((row (vec str))) -> bool
+              (progn (write-file (cat (stem row) ".c")
+                        (plant! (cat "[FAIL] rt_interpose_leaf_s_test: wrapper_" (at row 0) " anchor must match once")
+                                body (at row 1) (at row 2))) t)) rows)
+      (pool-check
+        (lambda ((row (vec str))) -> SubJob
+          (job (at row 0) (append base (list (cat (stem row) ".c") (sh/path-join tdir "lookup.o")
+                                            "-ldl" "-pthread" "-o" (cat (stem row) ".so"))) nil))
+        (lambda ((row (vec str)) (r Out)) -> i64 (check-run r (cat "build preload wrapper_" (at row 0)))) rows)
+      (kill-count (lambda ((row (vec str))) -> bool
+                    (progn (check-wrapper bin (cat (stem row) ".so") (at row 3) t (at row 4) "") t)) rows)))
 
   ;; Build the preload library and replay its probes against each fault, keeping exported calls in the PLT.
-  (def check-preload ((cc str) (tdir str) (src str) (leaf-args (list str))) -> i64 (!fs !fs-ro !exec)
+  (def check-preload ((cc str) (tdir str) (src str) (leaf-args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((bin (sh/path-join tdir "wrapper_probe"))
            (base (append (c-cmd cc (list "-O2" "-fPIC"
                                "-fsemantic-interposition" "-shared"

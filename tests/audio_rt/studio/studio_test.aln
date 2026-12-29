@@ -3,6 +3,7 @@
 ;;; [SKIP] when those tools aren't present.
 
 (import sh :as sh)
+(import audio_rt_pool_helpers :only (SubJob Out job-in pool-check))
 (import str :as s)
 (import result :as res)
 (import audio_pcm :as pcm)
@@ -16,19 +17,20 @@
 (def- assert-true ((ok bool) (msg str)) -> i64 (need! ok (cat "[FAIL] studio_test: " msg)))
 
 ;; Run an executable Alien script inside `root` via `build/alien-run --lib-dir lib`.
-(def- run-script ((root str) (script-rel str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
-  (sh/exec-in-dir root nil
-                  (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                                (sh/path-join root script-rel))
-                          args)
-                  ""))
+(def- run-script ((root str) (script-rel str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec !try)
+  ;; Browser subprocesses may leave sibling scratch directories; keep all child scratch under a cleaned owner.
+  (sh/with-temp-dir "studio-child"
+    (lambda ((tmp str)) -> (tuple i64 str str)
+      (sh/exec-in-dir root (list (cons "TMPDIR" tmp))
+        (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                      (sh/path-join root script-rel)) args) ""))))
 
 ;; Replace an anchor that must occur exactly once, so a mutation can't drift to another site.
 (def- replace-once ((hay str) (old str) (rep str)) -> str
   (plant! (cat "studio_test: replace-once target must occur once: " old) hay old rep))
 
 ;; One script invocation with its exact expected exit code.
-(def- expect-rc ((root str) (script str) (args (list str)) (rc i64) (label str)) -> (tuple i64 str str) (!fs-ro !exec)
+(def- expect-rc ((root str) (script str) (args (list str)) (rc i64) (label str)) -> (tuple i64 str str) (!fs-ro !exec !try)
   (let ((r (run-script root script args)))
     (assert-true (fx= (at r 0) rc) (cat label " must exit " (str rc) ", got " (str (at r 0)) ":\n" (at r 1) (at r 2)))
     r))
@@ -47,7 +49,7 @@
   (assert-true (sh/copy-tree src dst) (cat "copy-tree failed: " src " -> " dst)))
 
 ;; Assert that `publish_pages.aln --check-only --out-dir dir` fails (rc != 0) with stderr containing `needle`.
-(def- expect-publish-fail ((root str) (dir str) (needle str) (label str)) -> i64 (!fs-ro !exec)
+(def- expect-publish-fail ((root str) (dir str) (needle str) (label str)) -> i64 (!fs-ro !exec !try)
   (let* ((r (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--check-only" "--out-dir" dir)))
          (rc (at r 0))
          (comb (cat (at r 1) "\n" (at r 2))))
@@ -56,8 +58,8 @@
     0))
 
 ;; Mutate and re-pin a copied page so the publish check exercises the HTML policy.
-(def- check-html-mutation ((root str) (tdir str) (sdir str) (name str)
-                           (old str) (new str) (needle str) (label str)) -> i64 (!fs !fs-ro !exec)
+(def- prepare-html-mutation ((root str) (tdir str) (sdir str) (name str)
+                           (old str) (new str) (needle str) (label str)) -> i64 (!fs !fs-ro !exec !try)
   (let* ((dir (sh/path-join tdir name))
          (_copy (clone-dir sdir dir))
          (page (sh/path-join dir "index.html"))
@@ -65,15 +67,35 @@
          (after (replace-once before old new)))
     (write-file page after)
     (repin-asset-manifest dir "index.html" before after)
-    (expect-publish-fail root dir needle label)))
+    0))
+
+
+;; Retain individual adversarial calls alongside the independent batch rows.
+(def- check-html-mutation ((root str) (tdir str) (sdir str) (name str)
+                           (old str) (new str) (needle str) (label str)) -> i64 (!fs !fs-ro !exec !try)
+  (prepare-html-mutation root tdir sdir name old new needle label)
+  (expect-publish-fail root (sh/path-join tdir name) needle label))
 
 ;; Every HTML mutation row as (name old new needle label).
-(def- check-html-mutations ((root str) (tdir str) (sdir str) (rows (list (vec str)))) -> bool (!fs !fs-ro !exec)
+(def- check-html-mutations ((root str) (tdir str) (sdir str) (rows (list (vec str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  ;; Each negative page has its own cloned, re-pinned manifest before any publish check starts.
   (each (lambda ((d (vec str))) -> bool
-          (progn (check-html-mutation root tdir sdir (at d 0) (at d 1) (at d 2) (at d 3) (at d 4)) t)) rows))
+          (progn (prepare-html-mutation root tdir sdir (at d 0) (at d 1) (at d 2) (at d 3) (at d 4)) t)) rows)
+  (pool-check
+    (lambda ((d (vec str))) -> SubJob
+      (job-in (at d 0) root
+        (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+              (sh/path-join root "examples/audio_rt/studio/publish_pages.aln")
+              "--check-only" "--out-dir" (sh/path-join tdir (at d 0)))))
+    (lambda ((d (vec str)) (r Out)) -> i64
+      (let ((comb (cat (at r 1) "\n" (at r 2))))
+        (assert-true (not (fx= (at r 0) 0)) (cat (at d 4) ": expected publish_pages failure, got rc=0"))
+        (assert-true (s/contains comb (at d 3))
+                     (cat (at d 4) ": expected diagnostic '" (at d 3) "', got:\n" comb)))) rows)
+  t)
 
 ;; The positive build and publish gates, then the security and CLI negative controls.
-(def- test-studio-build-and-publish ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- test-studio-build-and-publish ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (expect-rc root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir" sdir) 0 "build_studio")
   (expect-rc root "examples/audio_rt/studio/publish_pages.aln" (list "--check-only" "--out-dir" sdir) 0
              "publish_pages --check-only")
@@ -123,7 +145,7 @@
   0)
 
 ;; Adversarial HTML5, CSP and CLI controls for publish_pages.aln and emit_kernel.aln.
-(def- test-studio-adversarial-controls ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- test-studio-adversarial-controls ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (check-html-mutations
     root tdir sdir
     (list (vec "neg_slash_on" "id=\"btn-start\"" "id=\"btn-start\" / onclick=\"x()\"" "event handler"
@@ -158,12 +180,8 @@
   0)
 
 ;; Verify emit_kernel output, including ELF magic and the manifest for the x64 target.
-(def- check-emit-target ((root str) (tdir str) (kname str) (tgt str) (named-p bool)) -> i64 (!fs-ro !exec)
-  (let* ((od (sh/path-join tdir (cat "ek_" kname "_" tgt (if named-p "_n" "_p"))))
-         (r (expect-rc root "examples/audio_rt/emit_kernel.aln"
-                       (if named-p (list "--kernel" kname "--target" tgt "--out" od) (list kname od tgt)) 0
-                       (cat "emit_kernel " kname " (" tgt ")"))))
-    (assert-true (s/contains (at r 1) "[OK] emitted ") (cat "emit_kernel " kname " (" tgt ") missing [OK]"))
+(def- check-emit-files ((tdir str) (kname str) (tgt str) (named-p bool)) -> i64 !fs-ro
+  (let ((od (sh/path-join tdir (cat "ek_" kname "_" tgt (if named-p "_n" "_p")))))
     (if (equal tgt "x64")
       (let* ((ents (sys-readdir od))
              (ends (lambda ((sfx str)) -> str
@@ -176,8 +194,26 @@
                        (cat "emit_kernel x64 invalid ELF magic for " kname))))
       0)))
 
+
+;; Emit independent bundles in one bounded stage and check each result in the documented order.
+(def- check-emit-targets ((root str) (tdir str) (rows (list (vec str))) (named-p bool)) -> i64 (!io !fs-ro !exec !actors !try)
+  (pool-check
+    (lambda ((d (vec str))) -> SubJob
+      (let ((k (at d 0)) (tgt (at d 1))
+            (od (sh/path-join tdir (cat "ek_" (at d 0) "_" (at d 1) (if named-p "_n" "_p")))))
+        (job-in (cat k " " tgt) root
+          (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                        (sh/path-join root "examples/audio_rt/emit_kernel.aln"))
+                  (if named-p (list "--kernel" k "--target" tgt "--out" od) (list k od tgt))))))
+    (lambda ((d (vec str)) (r Out)) -> i64
+      (let ((kname (at d 0)) (tgt (at d 1)))
+        (assert-true (fx= (at r 0) 0) (cat "emit_kernel " kname " (" tgt ") must exit 0, got " (str (at r 0)) ":\n" (at r 1) (at r 2)))
+        (assert-true (s/contains (at r 1) "[OK] emitted ") (cat "emit_kernel " kname " (" tgt ") missing [OK]")))) rows)
+  (each (lambda ((d (vec str))) -> bool (progn (check-emit-files tdir (at d 0) (at d 1) named-p) t)) rows)
+  0)
+
 ;; Emit every documented, Phase 2 and Phase 3 case in its named or positional form.
-(def- test-emit-kernel ((root str) (tdir str)) -> i64 (!io !fs-ro !exec)
+(def- test-emit-kernel ((root str) (tdir str)) -> i64 (!io !fs-ro !exec !actors !try)
   (let ((lo (at (expect-rc root "examples/audio_rt/emit_kernel.aln" (list "--list") 0 "emit_kernel --list") 1)))
     (assert-true (all-p (lambda ((k str)) -> bool (s/contains lo k))
                         (list "w7_rnn_vad" "w10b_full" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus" "flanger"))
@@ -186,13 +222,13 @@
           (progn (expect-rc root "examples/audio_rt/emit_kernel.aln" (list (at d 0)) 2 (at d 1)) t))
         (list (vec "--bogus" "emit_kernel --bogus") (vec "--kernel" "emit_kernel dangling --kernel")))
   (progn
-    (each (lambda ((d (vec str))) -> bool (progn (check-emit-target root tdir (at d 0) (at d 1) t) t))
+    (check-emit-targets root tdir
           (list (vec "w1_biquad8" "a64") (vec "w3_synth64" "wasm") (vec "w6_comp_lim" "c11")
-                (vec "fm4_synth" "coff") (vec "tape_sat" "wasm") (vec "w8b_neural_ns" "wasm")))
-    (each (lambda ((d (vec str))) -> bool (progn (check-emit-target root tdir (at d 0) (at d 1) nil) t))
-          (list (vec "chorus" "c11") (vec "chorus_unfused" "wasm") (vec "chorus" "a64") (vec "chorus" "x64")))
+                (vec "fm4_synth" "coff") (vec "tape_sat" "wasm") (vec "w8b_neural_ns" "wasm")) t)
+    (check-emit-targets root tdir
+          (list (vec "chorus" "c11") (vec "chorus_unfused" "wasm") (vec "chorus" "a64") (vec "chorus" "x64")) nil)
     (each (lambda ((k str)) -> bool
-            (each (lambda ((tgt str)) -> bool (progn (check-emit-target root tdir k tgt t) t)) (list "c11" "wasm" "a64" "x64")))
+            (progn (check-emit-targets root tdir (list (vec k "c11") (vec k "wasm") (vec k "a64") (vec k "x64")) t) t))
           (list "binaural_hrtf" "w7_rnn_vad" "pitch_shift" "multiband_comp3")))
   (print "[OK] studio_test: emit_kernel.aln verified (--list, docs/AUDIO-DSP.md flags, Phase 2 & 3 kernels + Win64 COFF)")
   0)
@@ -338,7 +374,7 @@
     "console.log('[OK] studio_node_harness: all 19 built Studio wasm32 modules verified in shared & unshared modes');\n"))
 
 ;; Exercise the built Studio on loopback and require both transports when Chromium is available.
-(def- test-studio-node-and-browser ((node str) (root str) (sdir str)) -> i64 (!io !fs-ro !exec)
+(def- test-studio-node-and-browser ((node str) (root str) (sdir str)) -> i64 (!io !fs-ro !exec !try)
   (let* ((shim (sh/path-join root "tests/audio_rt/web_worklet_shim.mjs"))
          (node-out (run-node-check node "studio_node_harness" (list sdir shim) (studio-node-harness-src)))
          (br "tests/audio_rt/web_worklet_browser.aln"))
@@ -741,7 +777,7 @@
   0)
 
 ;; Run all Studio and CLI test suites inside an isolated temporary directory.
-(def- run-all ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-all ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((sdir (sh/path-join tdir "studio_pages"))
         (node (or (sh/which "node") "")))
     (test-studio-build-and-publish root tdir sdir)
@@ -762,7 +798,7 @@
     0))
 
 ;; Suite entry point (for `alien --run main`).
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((root (repo-root)))
     (sh/with-temp-dir "audio_rt_studio"
       (lambda ((tdir str)) -> i64 (run-all root tdir)))))
