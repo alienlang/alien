@@ -1781,6 +1781,38 @@
       (ck "change past the last level is an error"
           (equal (jpt/json-merge-diff (under 1024 nil (pj "{'a':1}")) (under 1024 nil (pj "{'a':2}"))) (res/Err "jsonpatch: merge diff nesting exceeds 1024 levels"))))))
 
+;; ---------------------------------------------------------------------------
+;; Array inserts
+;; ---------------------------------------------------------------------------
+
+;; The array [a, a + 1 .. b - 1] in front of acc.
+(def- ints ((a i64) (b i64) (acc (list jp/JVal))) -> (list jp/JVal)
+  (if (fx>= a b) acc (ints a (fx- b 1) (cons (jp/JInt (fx- b 1)) acc))))
+
+;; True when both patch engines and vec-insert-at put -7 before index i of [0 .. n-1] and leave that array as it was.
+(def- insert-ok? ((n i64) (i i64)) -> bool
+  (let* ((xs (apply vec (ints 0 n nil)))
+         (want (jp/JArr (apply vec (ints 0 i (cons (jp/JInt -7) (ints i n nil))))))
+         (in-obj (lambda ((a jp/JVal)) -> jp/JVal (jp/JObj (map "a" a))))
+         (ops (list (jp/PAdd (cat "/a/" (str i)) (jp/JInt -7))))
+         (same? (lambda ((r (res/Result jp/JVal str))) -> bool
+                  (match r ((res/Ok v) (jp/jval-equal? v (funcall in-obj want))) ((res/Err _) nil)))))
+    (and (jp/jval-equal? (jp/JArr (jptxt/vec-insert-at xs i (jp/JInt -7))) want)
+         (funcall same? (jp/jpatch-apply (funcall in-obj (jp/JArr xs)) ops))
+         (funcall same? (jpt/json-patch-apply-ops (funcall in-obj (jp/JArr xs)) ops (jpt/default-patch-opts)))
+         (jp/jval-equal? (jp/JArr xs) (jp/JArr (apply vec (ints 0 n nil)))))))
+
+;; Checks every index of the arrays of n, n - 1 .. 0 items.
+(def- ck-inserts ((n i64) (i i64) (tl Tally)) -> Tally
+  (cond
+    ((fx< n 0) tl)
+    ((fx< i 0) (ck-inserts (fx- n 1) (fx- n 1) tl))
+    (t (ck-inserts n (fx- i 1) (ck (cat "insert before " (str i) " of " (str n)) (insert-ok? n i) tl)))))
+
+;; Inserts at every index of short arrays, which are filled item by item, and of longer ones, which are copied as a block.
+(def- t-array-insert ((tl Tally)) -> Tally
+  (ck-inserts 20 20 tl))
+
 ;; Runs the suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1815,7 +1847,8 @@
               (t-pointer-walk)
               (t-compiled-filters)
               (t-diff-loop)
-              (t-merge-deep))))
+              (t-merge-deep)
+              (t-array-insert))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "jsonpath_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

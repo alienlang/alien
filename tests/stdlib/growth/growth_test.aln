@@ -71,7 +71,15 @@
   (make-suite "jpeg" "tests/stdlib/media" "growth.jpeg_cost" (list (cons "multiscan" 2))
     (list (make-case "scans of a baseline image" (call "multiscan" 8418997 7168 (list 10)) 504228684 2821800 (call "multiscan" 8418997 25088 (list 80)) 118 123))))
 
-(def- suites () -> (list Suite) (list (csv) (xlsx) (arrow) (jpeg)))
+;; An insert into an array of 1,000 and 10,000 items. The items move as a block, which costs hardly any fuel, and only those
+;; between the new item and the nearer end move one by one.
+(def- jsonpatch () -> Suite
+  (make-suite "jsonpatch" "tests/stdlib/formats" "growth.jsonpatch_cost" (list (cons "insert" 3))
+    (list (make-case "insert at the front" (call "insert" 1001 1 (list 1000 0)) 5520 8256 (call "insert" 10001 1 (list 10000 0)) 132 1070)
+          (make-case "insert near the end" (call "insert" 1001 1 (list 1000 99)) 7664 8256 (call "insert" 10001 1 (list 10000 99)) 367 1070)
+          (make-case "insert at the end" (call "insert" 1001 1 (list 1000 100)) 5733 8256 (call "insert" 10001 1 (list 10000 100)) 127 1070))))
+
+(def- suites () -> (list Suite) (list (csv) (xlsx) (arrow) (jpeg) (jsonpatch)))
 
 (def- find ((name str) (xs (list Suite))) -> Suite
   (cond ((null xs) (error (cat "no growth suite " name))) ((equal (suite-name (car xs)) name) (car xs)) (t (find name (cdr xs)))))
