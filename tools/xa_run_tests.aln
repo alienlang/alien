@@ -901,7 +901,8 @@
     ((s/contains bin "/") (if (and (sh/file-p bin) (sh/exec-p bin)) bin nil))
     (t (xrt-which-in-path bin search-path))))
 
-;; Compile tools/bootstrap/stage0_vm.c with CC into a private temp dir and run --self-test ([SKIP] if CC absent).
+;; Compile tools/bootstrap/stage0_vm.c with CC into a private temp dir and run --self-test ([SKIP] if CC absent). It runs in
+;; repo-root, wherever the runner was started, because the VM loads its test programs from tests/stage0/ by relative path.
 (def xrt-stage0-vm-selftest ((repo-root str) cc-cmd (aug-path str)) -> xrt-cmd-res (!fs !exec)
   (let* ((parts0 (s/split-ws (if (stringp cc-cmd) cc-cmd "")))
          (parts (if (null parts0) (list "cc") parts0))
@@ -912,7 +913,7 @@
       (let ((s0d (sh/mktemp-dir "alien-s0vm")))
         (if (null s0d)
           (vec 1 "" "stage0_vm_selftest: failed to create temp dir\n")
-          (let* ((out-bin (sh/path-join s0d "stage0_vm"))
+          (let* ((out-bin (sh/path-join (or (sh/realpath-existing s0d) s0d) "stage0_vm")) ; absolute, also with a relative TMPDIR
                  (src-c (sh/path-join repo-root "tools/bootstrap/stage0_vm.c"))
                  (envp (list (cons "PATH" aug-path)))
                  (compile-argv (append (cons resolved (cdr parts))
@@ -923,7 +924,7 @@
               (progn
                 (sh/rm-rf s0d)
                 cr)
-              (let ((rr (xrt-as-cmd-res (sh/exec-env envp (list out-bin "--self-test") ""))))
+              (let ((rr (xrt-as-cmd-res (sh/exec-in-dir repo-root envp (list out-bin "--self-test") ""))))
                 (progn
                   (sh/rm-rf s0d)
                   (vec (at rr 0)
@@ -2917,10 +2918,14 @@
              (f2a (xrt-st-check (null (exp-manifest/xrt-fmt-self-test (sh/path-join dd-root "fmt"))) "formatter job, see above" (xrt-st-tool-files dd-root dd-tools f2)))
              (f3 (xrt-st-wave-cases tdir dd-root dd-src f2a))
              (f3a (xrt-st-quick-cases tdir self-exe f3))
-             (f4 (xrt-st-cli-and-accounting-cases self-exe f3a)))
+             (f4 (xrt-st-cli-and-accounting-cases self-exe f3a))
+             ;; Case 10: the Stage-0 job runs in the repo root, also when that is not the current directory
+             (r10 (xrt-stage0-vm-selftest (exp-manifest/xrt-stage0-probe-root (sh/path-join tdir "s0")) (get cfg "cc") (get cfg "aug-path")))
+             (_s10 (if (s/starts-with (at r10 1) "[SKIP]") (print (cat (s/trim (at r10 1)) " (case10)")) nil)) ; no C compiler
+             (f5 (xrt-st-check (fx= (at r10 0) 0) (cat "case10 the Stage-0 job did not run in the repo root: " (at r10 1) (at r10 2)) f4)))
         (progn
           (sh/rm-rf tdir)
-          (if (fx= f4 0)
+          (if (fx= f5 0)
             (progn
               (print "[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)")
               0)

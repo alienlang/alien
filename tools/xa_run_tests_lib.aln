@@ -10,7 +10,7 @@
   (export XrtLibJobSpec xrt-sfx-p xrt-entry-kind xrt-lstat-kind-p xrt-resolve-regress-fixture
           xrt-safe-home-p xrt-augment-path xrt-detect-affinity-cpus
           xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files xrt-fmt-exceptions
-          xrt-fmt-job xrt-fmt-self-test
+          xrt-fmt-job xrt-fmt-self-test xrt-stage0-probe-root
           xrt-quick-checks xrt-quick-problem xrt-quick-limit xrt-quick-jobs xrt-quick-gap xrt-jobs-named xrt-quick-self-test
           xrt-quick-stand-in xrt-quick-log xrt-quick-meet xrt-quick-empty-repo xrt-quick-failed
           xrt-wave1-lib-jobs xrt-compression-manifest xrt-a64-mt-manifest xrt-topic-sources)
@@ -350,6 +350,16 @@
            (e8 (st (st-raises odd nil (cat "cannot lstat entry: " odd "/tests")) "a tree without tests/ did not raise" e7))
            (_w (write-file (sh/path-join odd "tests") "ok")))
       (st (st-raises odd nil "not a directory: tests") "a file in place of tests/ did not raise" e8)))
+
+  ;; Makes a scratch repo root for the self-test of the Stage-0 job and returns it. The stage0_vm.c in it succeeds only when it
+  ;; finds a file of this root by relative path.
+  (def xrt-stage0-probe-root ((root str)) -> str (!fs !exec)
+    (sh/mkdir-p (sh/path-join root "tools/bootstrap"))
+    (sh/mkdir-p (sh/path-join root "tests/stage0"))
+    (write-file (sh/path-join root "tests/stage0/only_in_this_root") "")
+    (write-file (sh/path-join root "tools/bootstrap/stage0_vm.c")
+      "#include <stdio.h>\nint main(void) { return fopen(\"tests/stage0/only_in_this_root\", \"r\") ? 0 : 1; }\n")
+    root)
 
   ;; Prints and returns what the walk, the exceptions and the job get wrong in a new tree at `root`.
   (def xrt-fmt-self-test ((root str)) -> (list str) (!io !fs !fs-ro !exec !try)
