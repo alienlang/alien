@@ -1,0 +1,59 @@
+;;; tests/audio_rt/linux_periodic_leaf_s_test_mods/periodic_leaf_suite.aln -- the two-target suite body for linux_periodic_leaf_s_test.aln.
+
+(module linux_periodic_leaf_s_test_mods.periodic_leaf_suite
+  (export run-suite)
+  (import sh :as sh)
+  (import audio_rt_pool_helpers :only (SubJob Out pool-check))
+  (import linux_periodic_leaf_s_test_mods.periodic_leaf_build :only (checked stage-check leaf-compile-argv leaf-verify-argv driver-compile-argv build-job verify-job compile-unit compile-driver run-parity cross-link-flags))
+  (import linux_periodic_leaf_s_test_mods.periodic_leaf_mutants :only (run-mutants))
+
+  ;; Build both targets unconditionally on Linux and run AArch64 parity under QEMU when available.
+  (def run-suite ((root str) (tmp str) (cc str) (arch str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln"))
+           (host (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
+           (other (if (equal arch "aarch64") "x86-64-linux" "aarch64-linux"))
+           (obj (sh/path-join tmp "periodic.o"))
+           (cross (sh/path-join tmp "periodic-cross.o"))
+           (source (read-file src))
+           (bridge (read-file (sh/path-join root "tests/audio_rt/bridges/linux_periodic_pair_s.aln")))
+           (unit (sh/path-join tmp "periodic-unit.o"))
+           (driver (sh/path-join tmp "driver.o"))
+           (bin (sh/path-join tmp "parity"))
+           (qemu (sh/which "qemu-aarch64"))
+           (cross-cc (sh/which "aarch64-linux-gnu-gcc"))
+           (flags (cross-link-flags cross-cc)))
+      ;; The unit source joins the leaf text and the unpacker before any compile is queued.
+      (write-file (cat unit ".aln") (cat source bridge))
+      ;; The three leaf compiles and the driver compile are independent: build them in one pool.
+      (pool-check
+        (lambda ((spec (pair str (list str)))) -> SubJob (build-job spec))
+        (lambda ((spec (pair str (list str))) (r Out)) -> i64
+          (stage-check (if (equal (car spec) "driver") "compile periodic test driver" "compile periodic leaf") r))
+        (list (cons "leaf-host" (leaf-compile-argv root host src obj))
+              (cons "leaf-cross" (leaf-compile-argv root other src cross))
+              (cons "leaf-unit" (leaf-compile-argv root host (cat unit ".aln") unit))
+              (cons "driver" (driver-compile-argv root host driver))))
+      ;; Verify the three leaf objects side by side in one pool, in the same order.
+      (pool-check
+        (lambda ((spec (pair str (list str)))) -> SubJob (verify-job spec))
+        (lambda ((spec (pair str (list str))) (r Out)) -> i64
+          (stage-check "strict periodic MIR/object verification" r))
+        (list (cons "leaf-host" (leaf-verify-argv root host obj))
+              (cons "leaf-cross" (leaf-verify-argv root other cross))
+              (cons "leaf-unit" (leaf-verify-argv root host unit))))
+      (print "[OK] periodic leaf strict MIR/object verification: x86-64 and AArch64")
+      (checked "link periodic parity" (list cc driver unit "-o" bin))
+      (run-parity (list bin) host)
+      (if (equal other "aarch64-linux")
+        (if (and qemu cross-cc flags)
+          (let ((cross-driver (sh/path-join tmp "driver-cross.o"))
+                (cross-unit (sh/path-join tmp "periodic-unit-cross.o"))
+                (cross-bin (sh/path-join tmp "parity-cross")))
+            (compile-unit root other source bridge cross-unit)
+            (compile-driver root other cross-driver)
+            (checked "link AArch64 periodic parity" (append (list cross-cc) flags (list cross-driver cross-unit "-o" cross-bin)))
+            (run-parity (list qemu cross-bin) other))
+          (print "[SKIP] periodic leaf AArch64 execution: QEMU or static AArch64 toolchain not found"))
+        (print "[SKIP] periodic leaf x86-64 execution: AArch64 host"))
+      (run-mutants root tmp host cc driver source bridge)))
+)

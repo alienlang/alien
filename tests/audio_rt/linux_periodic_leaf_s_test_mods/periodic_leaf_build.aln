@@ -1,0 +1,79 @@
+;;; tests/audio_rt/linux_periodic_leaf_s_test_mods/periodic_leaf_build.aln -- build, verification, and parity helpers for linux_periodic_leaf_s_test.aln.
+
+(module linux_periodic_leaf_s_test_mods.periodic_leaf_build
+  (export checked stage-check leaf-compile-argv leaf-verify-argv driver-compile-argv build-job verify-job compile-unit compile-driver run-parity cross-link-flags)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (SubJob Out job))
+
+  ;; Surface a compiler, verifier or linker failure before trying to run its output.
+  (def checked ((label str) (cmd (list str))) -> (vec any) !exec
+    (let ((r (sh/exec-cmd cmd "")))
+      (if (= (at r 0) 0) r (error (cat "[FAIL] " label "\n" (at r 1) (at r 2))))))
+
+  ;; Raise the same diagnostic `checked` raises on failure, for one pooled result.
+  (def stage-check ((label str) (r Out)) -> i64
+    (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] " label "\n" (at r 1) (at r 2)))))
+
+  ;; Argv that compiles one leaf source to `obj` under strict verification.
+  (def leaf-compile-argv ((root str) (target str) (src str) (obj str)) -> (list str)
+    (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+          "--target" target "--file" src "--out-obj" obj "--emit-mir" (cat obj ".mir")))
+
+  ;; Argv that runs the independent strict MIR/object verifier over one leaf object.
+  (def leaf-verify-argv ((root str) (target str) (obj str)) -> (list str)
+    (list (sh/path-join root "build/alien-ir-verify") "--target" target "--strict-unpriv"
+          "--air-file" (cat obj ".mir") "--obj-file" obj))
+
+  ;; Argv that compiles the differential oracle test driver to `obj`.
+  (def driver-compile-argv ((root str) (target str) (obj str)) -> (list str)
+    (list (sh/path-join root "build/alien") "-O2" "--verify-ir" "--caps" "ffi,io" "--target" target
+          "--lib-dir" (sh/path-join root "lib") "--file"
+          (sh/path-join root "tests/audio_rt/bridges/linux_periodic_leaf_driver.aln") "--out-obj" obj))
+
+  ;; Pool job that compiles one leaf (or driver) build of a tagged (tag, argv) spec.
+  (def build-job ((spec (pair str (list str)))) -> SubJob
+    (job (car spec) (cdr spec) nil))
+
+  ;; Pool job that verifies one tagged (tag, argv) spec, with the same argv as the serial verifier.
+  (def verify-job ((spec (pair str (list str)))) -> SubJob
+    (job (car spec) (cdr spec) nil))
+
+  ;; Run both the integrated verifier and the independent strict MIR/object verifier.
+  (def- compile-leaf ((root str) (target str) (src str) (obj str)) -> i64 !exec
+    (checked "compile periodic leaf" (leaf-compile-argv root target src obj))
+    (checked "strict periodic MIR/object verification" (leaf-verify-argv root target obj))
+    0)
+
+  ;; Append the test-only pair unpacker to a leaf source, because neither extern-c nor
+  ;; extern-leaf can declare a two-word return. Pristine production objects stay separate.
+  (def compile-unit ((root str) (target str) (text str) (bridge str) (obj str)) -> i64 (!fs !exec)
+    (let ((file (cat obj ".aln")))
+      (write-file file (cat text bridge))
+      (compile-leaf root target file obj)))
+
+  ;; Build the differential oracle with verified IR and link it to the exact leaf source plus the unpacker.
+  (def compile-driver ((root str) (target str) (obj str)) -> i64 !exec
+    (checked "compile periodic test driver" (driver-compile-argv root target obj))
+    0)
+
+  ;; Require a clean exit and the full case count from the linked oracle.
+  (def run-parity ((cmd (list str)) (target str)) -> i64 (!io !exec)
+    (let ((r (checked (cat "periodic parity " target) cmd)))
+      (if (equal (s/trim (at r 1)) "[OK] periodic leaf parity: 2048 fuzz cases plus boundaries")
+        (progn (print (cat (s/trim (at r 1)) " (" target ")")) 0)
+        (error (cat "[FAIL] periodic parity output: " (at r 1) (at r 2))))))
+
+  ;; Prefer the toolchain's static libc, or use the configured AArch64 sysroot when supplied.
+  (def cross-link-flags ((cc (? str))) -> (? (list str)) (!fs-ro !exec)
+    (if (null cc)
+      nil
+      (let* ((r (checked "locate AArch64 libc" (list cc "-print-file-name=libc.a")))
+             (libc (s/trim (at r 1)))
+             (root (sh/getenv "ALIEN_A64_SYSROOT")))
+        (cond
+          ((and (not (equal libc "libc.a")) (sh/file-p libc)) (list "-static"))
+          ((and root (sh/file-p (sh/path-join root "usr/lib64/libc.a")))
+           (list "-static" (cat "--sysroot=" root) (cat "-B" (sh/path-join root "usr/lib64/"))))
+          (t nil)))))
+)
