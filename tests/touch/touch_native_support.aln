@@ -487,7 +487,7 @@
       (if (sh/file-p o) o
         (progn
           (run (cat "Compile Typed Alien-S " stem)
-            (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
+            (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) (layout-build/opt-flag (cat "ext/touch/core/" stem ".als")) "--verify-ir"
                   "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" o)))
           o))))
 
@@ -500,7 +500,7 @@
                 "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" auth)))
       (if (sh/file-p delta) nil
         (run "Compile AMDP Typed Alien-S leaf"
-          (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
+          (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "--verify-ir"
                 "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta)))
       (list auth delta (reload-host-obj dir "am_reload_s") (reload-host-obj dir "am_reload_auth_s"))))
 

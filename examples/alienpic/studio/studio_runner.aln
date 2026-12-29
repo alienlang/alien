@@ -54,7 +54,7 @@
 (def- reload-host-build ((stem str) (obj str)) -> i64 (!io !exec !fs-ro)
   (if (sh/file-p obj) 0
     (run (cat "Compile Typed Alien-S " stem)
-      (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
+      (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) (layout-build/opt-flag (cat "ext/touch/core/" stem ".als")) "--verify-ir"
             "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" obj)))))
 
 ;; Compile the iOS host, its leaf, the core runtime and VM leaves once per scratch directory.
@@ -94,7 +94,7 @@
               "--file" "ext/touch/core/am_layout_leaf_s.als" "--out-obj" lo)))
     (if (sh/file-p delta) nil
       (run "Compile AMDP Typed Alien-S leaf"
-        (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
+        (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "--verify-ir"
               "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta)))
     (reload-host-build "am_reload_s" host)
     (reload-host-build "am_reload_auth_s" auth)

@@ -74,7 +74,8 @@
 ;; Compile one of the two reload leaves that call the C runtime, for a debug build.
 (def- sim-reload-leaf ((ctx Tools) (alien str) (name str) (obj str)) -> str (!exec !fs-ro)
   (checked (timed-command (Tools-timeout-bin ctx) "60"
-             (layout-build/args "." (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "-O2"
+             (layout-build/args "." (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
+                                          (layout-build/opt-flag (cat "ext/touch/core/" name ".als"))
                                           "--verify-ir" "--file" (cat "ext/touch/core/" name ".als") "--out-obj" obj)))))
 
 ;; Link the real SDK host, never the Linux stub. Exercise the release link too.
@@ -193,7 +194,7 @@
          (_ (if release nil
               (checked (timed-command (Tools-timeout-bin ctx) "60"
                          (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
-                               "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als"
+                               (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als"
                                "--out-obj" delta-o)))))
          (_ (if release nil
               (progn (sim-reload-leaf ctx alien "am_reload_s" reload-o) (sim-reload-leaf ctx alien "am_reload_auth_s" auth-o))))

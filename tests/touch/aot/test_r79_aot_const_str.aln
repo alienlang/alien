@@ -35,7 +35,7 @@
 ;; Compile a dev-only reload object that calls the C runtime.
 (def- build-reload-host ((stem str) (obj str)) -> i64 (!io !exec)
   (run (cat stem " compile")
-    (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
+    (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) (layout-build/opt-flag (cat "ext/touch/core/" stem ".als")) "--verify-ir"
           "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" obj))))
 
 ;; Fixture: 20,000-iteration self-tail loop referencing a 64-byte string literal
@@ -136,7 +136,7 @@
                                                  "--out-obj" lay-o))))))))
                        (fd (run "am_reload_leaf_s compile"
                              (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)
-                                   "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als"
+                                   (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als"
                                    "--out-obj" delta-o)))
                        (ft (run "am_runtime_leaf_s compile"
                              (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)

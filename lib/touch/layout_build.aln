@@ -25,9 +25,12 @@
 
   ;; The faster or smaller optimization level for a leaf that ships in native code. At -O2 the compiler inlines a helper only into code
   ;; with vectors, so the codec would make a call for each of its typed views, which takes up to twice as long as -Os.
-  ;; The value runtime is the largest leaf and is built for size everywhere.
+  ;; The value runtime is the largest leaf and is built for size everywhere. The reload is a development tool, so size counts
+  ;; more than speed: its three objects build at -Os too, about 2.6 KiB less x86-64 text.
   (def opt-flag ((src str)) -> str
-    (if (or (names? src "am_codec_leaf_s.als") (names? src "am_rt_leaf_s.als")) "-Os" "-O2"))
+    (if (or (names? src "am_codec_leaf_s.als") (names? src "am_rt_leaf_s.als")
+            (names? src "am_reload_s.als") (names? src "am_reload_leaf_s.als")
+            (names? src "am_reload_auth_s.als")) "-Os" "-O2"))
 
   ;; Find the --file operand, not a similarly named output or unrelated option.
   (def- source ((args (list str))) -> str

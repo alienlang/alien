@@ -387,8 +387,8 @@
   (let ((probe (cat out "/probe.o")) (look (cat out "/look.o")) (reload (cat out "/reload.o"))
         (auth (cat out "/auth.o")) (stub (cat out "/stub.o")))
     (leaf (cat (drivers) "/codec_probe.als") probe target "-Os" nil)
-    (leaf "ext/touch/core/am_reload_leaf_s.als" reload target "-Os" nil)
-    (leaf "ext/touch/core/am_reload_auth_s.als" auth target "-O2" nil)
+    (leaf "ext/touch/core/am_reload_leaf_s.als" reload target (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") nil)
+    (leaf "ext/touch/core/am_reload_auth_s.als" auth target (layout-build/opt-flag "ext/touch/core/am_reload_auth_s.als") nil)
     ;; The handshake can start a reload, which no case here does.
     (leaf "tests/touch/c11/reload/reload_stub.als" stub target "-Os" nil)
     (oa/need-absent (list look))
