@@ -17,6 +17,7 @@
   (import crypto_sha3 :as sha3)
   (import crypto_mlkem :as mlkem)
   (import crypto_aes_ct :as aesct)
+  (import secret_slots :as ssl)
   (export HpkeSuite hpkest-kem hpkest-kdf hpkest-aead
           HpkeKeyPair hpkekp-sk hpkekp-pk
           HpkeContext hpkectx-role hpkectx-suite hpkectx-key hpkectx-base-nonce hpkectx-seq hpkectx-max-seq hpkectx-exporter-secret
@@ -1045,17 +1046,23 @@
                                  ((sb !strbuf) (strbuf-push-str! sb psk-id-hash))
                                  ((sb !strbuf) (strbuf-push-str! sb info-hash)))
                             (strbuf-to-str sb)))
-                  (sec-sl (secret-slot-from-bytes (hpke-labeled-extract sid ss "secret" psk)))
-                  (exp-sl (secret-slot-hkdf-expand 1 sec-sl (labeled-expand-info sid "exp" ks-ctx 32) 32)))
-             (if (fx= nk 0)
-               (let ((_w (secret-slot-wipe! sec-sl)))
-                 (res/Ok (make-hpkeslotcontext role s 0 "" 0 (default-max-seq) exp-sl nil)))
-               (let* ((key-sl (secret-slot-hkdf-expand 1 sec-sl (labeled-expand-info sid "key" ks-ctx nk) nk))
-                      (bn (secret-slot-hkdf-iv12 1 sec-sl (labeled-expand-info sid "base_nonce" ks-ctx 12)))
-                      (_w (secret-slot-wipe! sec-sl)))
-                 (res/Ok (make-hpkeslotcontext role s key-sl bn 0 (default-max-seq) exp-sl nil))))))))))
+                  (sec-bytes (hpke-labeled-extract sid ss "secret" psk)))
+             (ssl/with-temp-slots ((sec-sl (secret-slot-from-bytes sec-bytes)))
+               (if (fx= nk 0)
+                 (ssl/fresh-slots-until sec-sl
+                   ((exp-sl (secret-slot-hkdf-expand 1 sec-sl (labeled-expand-info sid "exp" ks-ctx 32) 32)))
+                   (let ((_w (secret-slot-wipe! sec-sl)))
+                     (res/Ok (make-hpkeslotcontext role s 0 "" 0 (default-max-seq) exp-sl nil))))
+                 (let ((bn (secret-slot-hkdf-iv12 1 sec-sl (labeled-expand-info sid "base_nonce" ks-ctx 12))))
+                   (ssl/fresh-slots-until sec-sl
+                     ((exp-sl (secret-slot-hkdf-expand 1 sec-sl (labeled-expand-info sid "exp" ks-ctx 32) 32))
+                      (key-sl (secret-slot-hkdf-expand 1 sec-sl (labeled-expand-info sid "key" ks-ctx nk) nk)))
+                     (let ((_w (secret-slot-wipe! sec-sl)))
+                       (res/Ok (make-hpkeslotcontext role s key-sl bn 0 (default-max-seq) exp-sl nil)))))))))))))
 
   ;; Move an existing HpkeContext's key and exporter_secret into non-moving wipeable SecretSlots.
+  ;; Export-only contexts create one slot and need 1 free slot (direct, no guard). Other suites take the key
+  ;; and the exporter in fresh-slots (guard plus both), so they need 3 free slots while they run.
   (def hpke-ctx-into-slot ((ctx HpkeContext)) -> (res/Result HpkeSlotContext str)
     (let* ((s (hpkecontext-suite ctx))
            (nk (suite-nk s))
@@ -1065,9 +1072,13 @@
         ((or (fx< nk 0) (not (fx= (hpkesuite-kdf s) 1)) (not (fx= (len es) 32)))
          (res/Err "hpke: invalid context suite/key/exporter length"))
         ((and (fx> nk 0) (not (fx= (len k) nk))) (res/Err "hpke: invalid context AEAD key length"))
+        ((fx= nk 0)
+         (let ((esl (secret-slot-from-bytes es)))
+           (res/Ok (make-hpkeslotcontext (hpkecontext-role ctx) s 0 (hpkecontext-base-nonce ctx)
+                     (hpkecontext-seq ctx) (hpkecontext-max-seq ctx) esl nil))))
         (t
-         (let ((ksl (if (fx> nk 0) (secret-slot-from-bytes k) 0))
-               (esl (secret-slot-from-bytes es)))
+         (ssl/fresh-slots ((ksl (secret-slot-from-bytes k))
+                            (esl (secret-slot-from-bytes es)))
            (res/Ok (make-hpkeslotcontext (hpkecontext-role ctx) s ksl (hpkecontext-base-nonce ctx)
                      (hpkecontext-seq ctx) (hpkecontext-max-seq ctx) esl nil)))))))
 

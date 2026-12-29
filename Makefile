@@ -795,7 +795,7 @@ PKG_CLI_SRCS := tools/scripts/alien-pkg.aln tools/scripts/alien_pkg_m5.aln lib/s
 	lib/argon2.aln lib/crypto.aln lib/crypto_safe.aln lib/crypto_aes_ct.aln lib/crypto_hash.aln \
 	lib/crypto_field25519.aln lib/crypto_scalar25519.aln lib/crypto_sha3.aln lib/crypto_ecc_vm.aln \
 	lib/crypto_hpke.aln lib/crypto_mldsa.aln lib/crypto_mldsa_ntt.aln lib/crypto_mlkem.aln lib/crypto_mlkem_ntt.aln \
-	lib/os/sys.aln lib/os/access.aln lib/os/access_profiles.aln lib/os/access_cert.aln \
+	lib/secret_mods/secret_slots.aln lib/os/sys.aln lib/os/access.aln lib/os/access_profiles.aln lib/os/access_cert.aln \
 	lib/os/boot_mods/boot_access.aln lib/os/boot_mods/boot_sm.aln lib/os/boot_mods/boot_m5_sm.aln lib/os/boot_mods/boot_codec.aln lib/os/boot_mods/boot_blob.aln \
 	lib/os/boot_mods/boot_sig.aln lib/os/boot_mods/boot_kdf.aln lib/os/boot_mods/boot_ctl.aln lib/os/boot_mods/boot_policy.aln lib/os/boot_mods/boot_policy_wire.aln \
 	lib/os/keystore_mods/keystore_be.aln lib/os/keystore.aln lib/os/keystore_mods/keystore_user.aln lib/os/pkg_install.aln lib/os/boot_mods/boot_ops_v2.aln \

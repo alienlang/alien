@@ -286,6 +286,8 @@
         (noise-hash alg (cat (symmetricstate-h ss) data)) alg)))
 
   ;; EncryptAndHash(plaintext): encrypt with AD = h, then MixHash(ciphertext).
+  ;; On the ss of a finished (stripped) state the cipher key is empty, so this
+  ;; returns the plain text; that ss serves only for the transcript hash h.
   (def sym-encrypt-and-hash ((ss SymmetricState) (plaintext str)) -> (res/Result (pair SymmetricState str) str)
     (match (cipher-encrypt-with-ad (symmetricstate-cs ss) (symmetricstate-h ss) plaintext)
       ((res/Err e) (res/Err e))
@@ -302,15 +304,18 @@
          (res/Ok (cons (sym-mix-hash ss1 ciphertext) (cdr pr)))))))
 
   ;; Split(): derive transport CipherState pair (c1 . c2) from chaining key ck preserving cipher-alg.
+  ;; A stripped (finished) SymmetricState has an empty ck; splitting it would derive public keys, so it raises.
   (def sym-split ((ss SymmetricState)) -> (pair CipherState CipherState)
-    (let* ((alg (symmetricstate-hash-alg ss))
-           (calg (symmetricstate-cipher-alg ss))
-           (pr (noise-hkdf2 alg (symmetricstate-ck ss) ""))
-           (k1 (car pr))
-           (k2 (cdr pr))
-           (k1-32 (if (fx= (len k1) 32) k1 (sub k1 0 32)))
-           (k2-32 (if (fx= (len k2) 32) k2 (sub k2 0 32))))
-      (cons (make-cipherstate k1-32 0 0 calg) (make-cipherstate k2-32 0 0 calg))))
+    (if (equal (symmetricstate-ck ss) "")
+      (error "noise: cannot split a SymmetricState with an empty chaining key")
+      (let* ((alg (symmetricstate-hash-alg ss))
+             (calg (symmetricstate-cipher-alg ss))
+             (pr (noise-hkdf2 alg (symmetricstate-ck ss) ""))
+             (k1 (car pr))
+             (k2 (cdr pr))
+             (k1-32 (if (fx= (len k1) 32) k1 (sub k1 0 32)))
+             (k2-32 (if (fx= (len k2) 32) k2 (sub k2 0 32))))
+        (cons (make-cipherstate k1-32 0 0 calg) (make-cipherstate k2-32 0 0 calg)))))
 
   ;; 4. HandshakeState & TransportState (XX, IK, NK)
 
@@ -480,6 +485,17 @@
            (recv-cs (if init (cdr pair-cs) (car pair-cs))))
       (make-transportstate send-cs recv-cs (symmetricstate-h ss) (handshakestate-rs hs) init)))
 
+  ;; Strip chaining key and handshake cipher key from a completed SymmetricState, keeping only transcript hash h.
+  (def- strip-done-ss ((ss SymmetricState)) -> SymmetricState
+    (make-symmetricstate (make-cipherstate nil 0 0 (symmetricstate-cipher-alg ss))
+      "" (symmetricstate-h ss) (symmetricstate-hash-alg ss)))
+
+  ;; Strip finished HandshakeState secrets, keeping public fields (pattern, initiator, transcript hash h, remote keys).
+  (def- strip-finished-hs ((hs HandshakeState)) -> HandshakeState
+    (make-handshakestate (strip-done-ss (handshakestate-ss hs))
+      (handshakestate-pattern hs) (handshakestate-initiator hs) (handshakestate-msg-idx hs)
+      nil nil (handshakestate-rs hs) (handshakestate-re hs) (handshakestate-done hs)))
+
   ;; Process outgoing handshake tokens in order, appending wire bytes into acc, then encrypt payload.
   (def- write-tokens-loop ((hs HandshakeState) (toks (list sym)) (eph-priv (? str)) (payload str)
                            (acc (list str))) -> (res/Result HandshakeWriteResult str)
@@ -490,10 +506,11 @@
          (let* ((wire (bytes-concat (reverse (cons (cdr pr) acc))))
                 (nidx (fx+ (handshakestate-msg-idx hs) 1))
                 (done (fx>= nidx (pattern-msg-count (handshakestate-pattern hs))))
-                (hs1 (make-handshakestate (car pr) (handshakestate-pattern hs) (handshakestate-initiator hs)
+                (hs-pre (make-handshakestate (car pr) (handshakestate-pattern hs) (handshakestate-initiator hs)
                        nidx (handshakestate-s hs) (handshakestate-e hs)
                        (handshakestate-rs hs) (handshakestate-re hs) done))
-                (tr (if done (build-transport hs1) nil)))
+                (tr (if done (build-transport hs-pre) nil))
+                (hs1 (if done (strip-finished-hs hs-pre) hs-pre)))
            (if (fx> (len wire) (noise-max-message-len))
              (res/Err "noise: handshake message exceeds 65535 bytes")
              (res/Ok (make-handshakewriteresult hs1 wire tr))))))
@@ -552,10 +569,11 @@
         ((res/Ok pr)
          (let* ((nidx (fx+ (handshakestate-msg-idx hs) 1))
                 (done (fx>= nidx (pattern-msg-count (handshakestate-pattern hs))))
-                (hs1 (make-handshakestate (car pr) (handshakestate-pattern hs) (handshakestate-initiator hs)
+                (hs-pre (make-handshakestate (car pr) (handshakestate-pattern hs) (handshakestate-initiator hs)
                        nidx (handshakestate-s hs) (handshakestate-e hs)
                        (handshakestate-rs hs) (handshakestate-re hs) done))
-                (tr (if done (build-transport hs1) nil)))
+                (tr (if done (build-transport hs-pre) nil))
+                (hs1 (if done (strip-finished-hs hs-pre) hs-pre)))
            (res/Ok (make-handshakereadresult hs1 (cdr pr) tr)))))
       (let ((tk (car toks))
             (rem (fx- end pos)))
