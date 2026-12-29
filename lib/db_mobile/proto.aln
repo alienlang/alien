@@ -326,12 +326,12 @@
   ;; reserved per later sibling and charging each list's vector and elements before allocation.
   ;; Return packed `(next << 26) | left` or `-err` (7..14) without boxing.
   (def- scan-mvs ((raw str) (lim i64) (off i64) (depth i64) (count i64) (left i64)) -> i64
-    (let* ((rest (fx- count 1)) (end (fx- lim rest)) (p (fx+ off 1)))
-      (cond
-        ((fx< rest 0) (fxor (fxshl off 26) left))
-        ((fx>= off end) -7)
-        (t
-         (let ((tag (byte raw off)))
+    (if (fx<= count 0)
+      (fxor (fxshl off 26) left)
+      (let* ((rest (fx- count 1)) (end (fx- lim rest)) (p (fx+ off 1)))
+        (if (fx>= off end)
+          -7
+          (let ((tag (byte raw off)))
            (cond
              ((fx<= tag 2) (scan-mvs raw lim p depth rest left))
              ((fx<= tag 4)
@@ -392,24 +392,29 @@
 
   ;; Decode one message with the given magic and size limit; request? selects the operation or status check.
   (def- decode-msg ((raw str) (magic i64) (limit i64) (request? bool) (budget i64)) -> (res/Result Msg ProtoErr)
-    (let* ((n (len raw)) (end (fx- n 4)) (joint (fx- (ADMP-MAX-TOTAL-BYTES) n))
-           (cap (if (fx> (ADMP-MAX-HEAP-BYTES) joint) joint (ADMP-MAX-HEAP-BYTES)))
-           (eff (if (fx> budget cap) cap budget))
-           (code (if (fx< n 16) 0 (u32-at raw 12)))
-           (sr (cond
-                 ((fx> n limit) -1)
-                 ((or (fx< n (ADMP-MIN-BYTES)) (not (fx= (u32-at raw 8) n))) -2)
-                 ((not (fx= (u32-at raw 0) magic)) -3)
-                 ((not (fx= (u32-at raw 4) (ADMP-VERSION))) -4)
-                 ((not (fx= (bytes-crc32c raw 0 end) (u32-at raw end))) -5)
-                 ((not (if request? (admq-op-valid-p code) (admr-status-valid-p code))) -6)
-                 ((fx< eff (ADMP-VALUE-CHARGE)) -14)
-                 (t (scan-mvs raw end (ADMP-HEADER-BYTES) 1 1 (fx- eff (ADMP-VALUE-CHARGE)))))))
-      (cond
-        ((fx< sr 0) (res/Err (err-of-code (fx- 0 sr))))
-        ((not (fx= (fxshr sr 26) end)) (res/Err (ProtoTrailing)))
-        (t (bind (item _) (dec-mv-ok raw (ADMP-HEADER-BYTES) (MvBool nil) (MvBool t))
-             (res/Ok (make-msg code item)))))))
+    (let* ((n (len raw)) (end (fx- n 4))
+           (herr (cond
+                   ((fx> n limit) 1)
+                   ((or (fx< n (ADMP-MIN-BYTES)) (not (fx= (u32-at raw 8) n))) 2)
+                   ((not (fx= (u32-at raw 0) magic)) 3)
+                   ((not (fx= (u32-at raw 4) (ADMP-VERSION))) 4)
+                   ((not (fx= (bytes-crc32c raw 0 end) (u32-at raw end))) 5)
+                   (t 0))))
+      (if (not (fx= herr 0))
+        (res/Err (err-of-code herr))
+        (let* ((code (u32-at raw 12))
+               (joint (fx- (ADMP-MAX-TOTAL-BYTES) n))
+               (cap (if (fx> (ADMP-MAX-HEAP-BYTES) joint) joint (ADMP-MAX-HEAP-BYTES)))
+               (eff (if (fx> budget cap) cap budget))
+               (sr (cond
+                     ((not (if request? (admq-op-valid-p code) (admr-status-valid-p code))) -6)
+                     ((fx< eff (ADMP-VALUE-CHARGE)) -14)
+                     (t (scan-mvs raw end (ADMP-HEADER-BYTES) 1 1 (fx- eff (ADMP-VALUE-CHARGE)))))))
+          (cond
+            ((fx< sr 0) (res/Err (err-of-code (fx- 0 sr))))
+            ((not (fx= (fxshr sr 26) end)) (res/Err (ProtoTrailing)))
+            (t (bind (item _) (dec-mv-ok raw (ADMP-HEADER-BYTES) (MvBool nil) (MvBool t))
+                 (res/Ok (make-msg code item)))))))))
 
   ;; Decode a request; budget bounds, in bytes, the heap its body may materialize (the caller's admitted budget).
   (def admq-decode ((raw str) (budget i64)) -> (res/Result Msg ProtoErr)

@@ -382,10 +382,10 @@
              (extra (mobiletable-extra-local-structs tbl))
              (rem (fx- (MAX-LOCAL-STRUCTS) nstructs)))
         (cond
-          ((fx>= ntables (MAX-TABLES)) (res/Err (ValTooManyTables)))
-          ((id-seen-p tid lo hi seen-ids) (res/Err (ValDupTableId)))
-          ((sl/dbm-str-mem-p tnm seen-names) (res/Err (ValDupTableName)))
-          ((or (fx< extra 0) (fx> extra rem) (fx> nidx (fx- rem extra))) (res/Err (ValTooManyLocalStructs)))
+          ((fx>= ntables (MAX-TABLES)) (val-err (ValTooManyTables)))
+          ((id-seen-p tid lo hi seen-ids) (val-err (ValDupTableId)))
+          ((sl/dbm-str-mem-p tnm seen-names) (val-err (ValDupTableName)))
+          ((or (fx< extra 0) (fx> extra rem) (fx> nidx (fx- rem extra))) (val-err (ValTooManyLocalStructs)))
           (t (let ((checked (validate-table tbl)))
                (match checked
                  ((res/Err _) checked)
