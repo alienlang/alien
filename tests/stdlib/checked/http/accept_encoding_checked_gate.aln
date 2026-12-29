@@ -1,0 +1,45 @@
+;;; Thin timing adapter for the trailing-whitespace iterator regression.
+;;; The buffer is built before the clock starts, so the runner measures
+;;; the walk itself rather than process startup or fixture setup.
+(import accept_encoding_checked :as aenc)
+
+;; Repeated final calls, which have to stay O(1) once the walk is done.
+(def- final-calls ((b &u8-vec) (end i64) (pos i64) (n i64)
+                   (out !i64-vec)) -> bool
+  (if (fx<= n 0)
+    t
+    (let (((o !i64-vec) (aenc/aenc-next-item-into b 0 end pos 0 out)))
+      (and (fx= (i64-vec-ref o 5) 1) (fx= (i64-vec-ref o 4) pos)
+           (final-calls b end pos (fx- n 1) o)))))
+
+;; One strict walk over 200,000 spaces and a thousand final calls.
+(def- walk ((b &u8-vec) (out !i64-vec)) -> bool
+  (let* (((o !i64-vec) (aenc/aenc-next-item-into b 0 200004 0 0 out))
+         (next (i64-vec-ref o 4)))
+    (and (fx= (i64-vec-ref o 5) 0) (fx= next 200005)
+         (final-calls b 200004 next 1000 o))))
+
+;; Best of several in-process walks, so one scheduling hiccup is noise
+;; rather than a failed linear-time claim.
+(def- best ((b &u8-vec) (n i64) (seen i64)) -> i64 !io
+  (if (fx<= n 0)
+    seen
+    (let* ((t0 (sys-time-ns))
+           (ok (walk b (i64-vec-make 6 -99)))
+           (ns (fx- (sys-time-ns) t0)))
+      (if (not ok)
+        (error "accept-encoding trailing walk returned the wrong record")
+        (best b (fx- n 1) (if (or (fx= seen 0) (fx< ns seen)) ns seen))))))
+
+;; Report exact nanoseconds; the package runner owns the ceiling.
+(def main () -> str !io
+  (let* (((b0 !u8-vec) (u8-vec-make 200004 32))
+         ((b1 !u8-vec) (u8-vec-set b0 0 103))
+         ((b2 !u8-vec) (u8-vec-set b1 1 122))
+         ((b3 !u8-vec) (u8-vec-set b2 2 105))
+         ((b !u8-vec) (u8-vec-set b3 3 112))
+         (warm (walk b (i64-vec-make 6 -99)))
+         (ns (best b 9 0)))
+    (if (and warm (fx> ns 0))
+      (cat "AENC_TRAILING_OK ns=" (str ns) " next=200005 final-calls=1000")
+      (error "accept-encoding trailing walk did not complete"))))
