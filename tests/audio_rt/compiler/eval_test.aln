@@ -1,15 +1,70 @@
-;;; tests/audio_rt/compiler/eval_test.aln -- audio_rt.eval tests (pure: passes --caps none --strict-types)
-;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/compiler/eval_test.aln --run main -O2 --caps none --strict-types
-;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+;;; tests/audio_rt/compiler/eval_test.aln -- pure tests of lib/audio_rt/eval.aln.
+;;; Run: alien --file tests/audio_rt/compiler/eval_test.aln --run main --lib-dir lib --lib-dir tests/audio_rt --caps none --strict-types
+;;; Prints 0 on pass, or the first failing group number.
 ;;; Topic modules live in tests/audio_rt/eval_test_mods/; this driver keeps the original main and group order.
 
+(import audio_rt.ir :as ir)
+(import audio_rt.f32_exact :as fe)
 (import audio_rt_test_helpers :only (first-fail))
+(import compiler.check_helpers :only (check-cases))
+(import eval_test_mods.eval_support :only (run slab0 out0 same f32 c32 ival))
 (import eval_test_mods.eval_ops :only (t-gain t-int t-misc t-vec))
 (import eval_test_mods.eval_control :only (t-control t-delay t-more t-block))
 (import eval_test_mods.eval_rules :only (t-rules t-refusals))
 (import eval_test_mods.eval_edges :only (t-edges t-mutation t-fdiv32))
 
+;; The value of f32 expression e with a zero input.
+(def- fval ((e ir/Expr)) -> f64 (out0 (run (slab0) (list (ir/SOut 0 e)) 0.0)))
+
+;; Evaluate a packed min/max on scalar f32 operands, including bit-sensitive ties.
+(def- extrema ((op ir/FBin) (a f64) (b f64)) -> f64
+  (fval (ir/XFBin op (f32) (c32 a) (c32 b))))
+
+;; Use a bit cast to distinguish a returned NaN from a rejected evaluation.
+(def- extrema-nan-first-p ((op ir/FBin) (nan f64)) -> bool
+  (= (ival (ir/XCvt (ir/BitsFI) (f32) (ir/TI32)
+             (ir/XFBin op (f32) (c32 nan) (c32 7.0))) (ir/TI32))
+     2143289344))
+
+;; Packed min/max return their first operand for unordered comparisons and signed-zero ties.
+(def- t-extrema () -> bool
+  (let ((nan (fe/f32-of-bits 2143289344)))
+    (and (check-cases same extrema
+           ((ir/FPmin) -3.0 7.0 -3.0)
+           ((ir/FPmin) 7.0 -3.0 -3.0)
+           ((ir/FPmax) -3.0 7.0 7.0)
+           ((ir/FPmax) 7.0 -3.0 7.0)
+           ((ir/FPmin) 0.0 -0.0 0.0)
+           ((ir/FPmax) -0.0 0.0 -0.0)
+           ((ir/FPmax) 0.0 -0.0 0.0)
+           ((ir/FPmin) 7.0 nan 7.0))
+         (extrema-nan-first-p (ir/FPmin) nan)
+         (extrema-nan-first-p (ir/FPmax) nan))))
+
+;; Return a float comparison as a numeric result so it takes the evaluator's select path.
+(def- float-eq ((a f64) (b f64)) -> f64
+  (fval (ir/XSelect (f32) (ir/XFCmp (ir/FEq) (f32) (c32 a) (c32 b)) (c32 1.0) (c32 0.0))))
+
+;; Read raw binary64 result bits, preserving differences that binary32 would round away.
+(def- f64-bin-bits ((op ir/FBin) (a f64) (b f64)) -> int
+  (ival (ir/XCvt (ir/BitsFI) (ir/TF64) (ir/TI64)
+          (ir/XFBin op (ir/TF64) (ir/XF64 a) (ir/XF64 b))) (ir/TI64)))
+
+;; Check the f64 subtraction, multiply and divide paths with exactly representable dyadic inputs.
+(def- t-f64-operators () -> bool
+  (check-cases = f64-bin-bits
+    ((ir/FSub) 1.0 9.31322574615478515625e-10 4607182418791628800)
+    ((ir/FMul) 1.000000000931322574615478515625 2.0 4611686018431582208)
+    ((ir/FDiv) 1.000000000931322574615478515625 2.0 4602678819176841216)))
+
+;; Distinguish ordered equality from ordering and bit equality. Pin sqrt rounding at the f32 boundary.
+(def- t-float-operators () -> bool
+  (let ((nan (fe/f32-of-bits 2143289344)))
+    (and (check-cases same float-eq
+           (1.0 2.0 0.0) (2.0 1.0 0.0) (-0.0 0.0 1.0) (nan nan 0.0))
+         (same (fval (ir/XFUn (ir/FSqrt) (f32) (c32 2.0))) 1.4142135381698608))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-gain) (t-int) (t-misc) (t-vec) (t-control) (t-delay) (t-more) (t-block) (t-rules) (t-edges)
-                    (t-refusals) (t-mutation) (t-fdiv32)) 1))
+                    (t-refusals) (t-mutation) (t-fdiv32) (t-extrema) (t-f64-operators) (t-float-operators)) 1))
