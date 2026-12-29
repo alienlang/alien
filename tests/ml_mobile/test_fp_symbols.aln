@@ -226,6 +226,58 @@
   (def header-worker ((path str) (kind str) (tool str)) -> i64 (!io !fs-ro !exec)
     (if (audit-fp-objs tool tool (list path) kind) 0 1))
 
+  ;; W180 adversarial hardening: pure audit rules must reject every forbidden symbol, reloc,
+  ;; visibility and header variant. Several cases pin weakenings that previously survived
+  ;; because no canary exercised them; the rest lock in controls already refused on main
+  ;; (for example elf-x64-a64-bad, names-evil-after-good and unauthorized *UND*) so regressions fail closed.
+  ;; Each canary names itself on failure so a single failing line identifies the weakened rule.
+  (def- canary ((name str) (ok bool)) -> bool !io
+    (if ok t (progn (print-err (cat "[FAIL] FP adversarial canary: " name "\n")) nil)))
+
+  ;; One named assertion per weakening; stop at the first failure to keep the report short.
+  (def- adversarial-ok-p () -> bool !io
+    (and (canary "names-evil-after-good" (not (names-ok (list "ampk_ok" "evil_symbol") "ampk_" nil)))
+         (canary "names-evil-after-good2" (not (names-ok (list "ampk_ok" "ampk_ok2" "evil_symbol") "ampk_" nil)))
+         (canary "names-evil-first" (not (names-ok (list "evil_symbol" "ampk_ok") "ampk_" nil)))
+         (canary "names-bad-prefix" (not (names-ok (list "ampkXevil") "ampk_" nil)))
+         (canary "names-case-upper" (not (names-ok (list "AMPK_ok") "ampk_" nil)))
+         (canary "names-empty" (not (names-ok nil "ampk_" nil)))
+         (canary "names-good-pair" (names-ok (list "ampk_ok" "ampk_ok2") "ampk_" nil))
+         (canary "names-single-good" (names-ok (list "ampk_ok") "ampk_" nil))
+         (canary "reloc-x64-pc32-ok" (reloc-line-ok "0000000000000010 R_X86_64_PC32 .rodata" "elf-x64"))
+         (canary "reloc-x64-abs64-bad" (not (reloc-line-ok "0000000000000010 R_X86_64_64 .rodata" "elf-x64")))
+         (canary "reloc-x64-got-bad" (not (reloc-line-ok "0000000000000010 R_X86_64_GOTPCREL .rodata" "elf-x64")))
+         (canary "reloc-a64-adr-ok" (reloc-line-ok "0000000000000010 R_AARCH64_ADR_PREL_PG_HI21 .rodata" "elf-a64"))
+         (canary "reloc-a64-abs-bad" (not (reloc-line-ok "0000000000000010 R_AARCH64_ABS64 .rodata" "elf-a64")))
+         (canary "reloc-macho-branch-ok" (reloc-line-ok "0000000000000010 ARM64_RELOC_BRANCH26 _ampk_foo" "macho"))
+         (canary "reloc-macho-page-ampk-bad" (not (reloc-line-ok "0000000000000010 ARM64_RELOC_PAGE21 _ampk_foo" "macho")))
+         (canary "reloc-macho-page-rodata-bad" (not (reloc-line-ok "0000000000000010 ARM64_RELOC_PAGE21 .rodata" "macho")))
+         (canary "reloc-wasm-func-ok" (reloc-line-ok "0000000000000010 R_WASM_FUNCTION_INDEX_LEB 0" "wasm"))
+         (canary "reloc-wasm-global-bad" (not (reloc-line-ok "0000000000000010 R_WASM_GLOBAL_INDEX_LEB 0" "wasm")))
+         (canary "elf-x64-good" (elf-machine-ok (s/hex-to-bytes "7f454c4602010000000000000000000001003e00") "elf-x64"))
+         (canary "elf-x64-class-bad" (not (elf-machine-ok (s/hex-to-bytes "7f454c4601010000000000000000000001003e00") "elf-x64")))
+         (canary "elf-x64-data-bad" (not (elf-machine-ok (s/hex-to-bytes "7f454c4602020000000000000000000001003e00") "elf-x64")))
+         (canary "elf-x64-a64-bad" (not (elf-machine-ok (s/hex-to-bytes "7f454c460201000000000000000000000100b700") "elf-x64")))
+         (canary "macho-good" (macho-arch-ok (s/hex-to-bytes "cffaedfe0c000001000000000100000000000000000000000000000000000000")))
+         (canary "macho-type-bad" (not (macho-arch-ok (s/hex-to-bytes "cffaedfe0c000001000000000200000000000000000000000000000000000000"))))
+         (canary "macho-magic-bad" (not (macho-arch-ok (s/hex-to-bytes "000000000c000001000000000100000000000000000000000000000000000000"))))
+         (canary "wasm-good" (wasm-magic-ok (s/hex-to-bytes "0061736d01000000")))
+         (canary "wasm-ver-bad" (not (wasm-magic-ok (s/hex-to-bytes "0061736d02000000"))))
+         (canary "wasm-byte5-bad" (not (wasm-magic-ok (s/hex-to-bytes "0061736d01010000"))))
+         (canary "wasm-byte6-bad" (not (wasm-magic-ok (s/hex-to-bytes "0061736d01000100"))))
+         (canary "wasm-byte7-bad" (not (wasm-magic-ok (s/hex-to-bytes "0061736d01000001"))))
+         (canary "symtab-hidden-good" (symtab-hidden-loop (list "0000000000000000 g F .text 00000001 .hidden ampk_foo") "ampk_" nil nil))
+         (canary "symtab-exposed-bad" (not (symtab-hidden-loop (list "0000000000000000 g F .text 00000001 .hidden ampk_ok"
+                                                                     "0000000000000000 g F .text 00000001 ampk_foo") "ampk_" nil nil)))
+         (canary "symtab-default-bad" (not (symtab-hidden-loop (list "0000000000000000 g F .text 00000001 .hidden ampk_ok"
+                                                                     "0000000000000000 g F .text 00000001 .default ampk_foo") "ampk_" nil nil)))
+         (canary "symtab-protected-bad" (not (symtab-hidden-loop (list "0000000000000000 g F .text 00000001 .hidden ampk_ok"
+                                                                       "0000000000000000 g F .text 00000001 .protected ampk_foo") "ampk_" nil nil)))
+         (canary "symtab-evil-name-bad" (not (symtab-hidden-loop (list "0000000000000000 g F .text 00000001 .hidden ampk_ok"
+                                                                       "0000000000000000 g F .text 00000001 .hidden evil_foo") "ampk_" nil nil)))
+         (canary "symtab-und-bad" (not (symtab-hidden-loop (list "0000000000000000 g F .text 00000001 .hidden ampk_ok"
+                                                                 "0000000000000000 u F *UND* 00000001 .hidden ampk_foo") "ampk_" nil nil)))))
+
   ;; Smallest header that each kind accepts.
   (def- good-header ((kind str)) -> str
     (cond ((equal kind "elf-x64") "7f454c4602010000000000000000000001003e00")
@@ -401,7 +453,9 @@
   ;; Use one compiled driver and a deliberately blind nm/objdump test double. It prints the file named by the object and
   ;; the option when there is one. Every fixture is regenerated under a private cleaned-up tree, independent of shipped objects.
   (def- header-canaries-in ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((driver (cat dir "/header-worker.aln")) (tool (cat dir "/header-tool")) (cases (header-cases))
+    (let* ((driver (cat dir "/header-worker.aln"))
+           (tool (cat dir "/header-tool"))
+           (cases (header-cases))
            (_ (write-file driver (cat "(import test_fp_symbols :as fp)\n"
                   "(def xa-cli-main () -> i64 (!io !fs-ro !exec)\n"
                   "  (let ((a (cdr (sys-argv)))) (fp/header-worker (car a) (cadr a) (nth 2 a))))\n")))
@@ -412,10 +466,16 @@
            (_ (sh/chmod "700" tool))
            (built (sh/exec-cmd (append (list "build/alien-run" "--build-only") (cdr (runner-argv driver))) ""))
            (bin (s/trim (at built 1))) (good (control-count cases 0)))
-      (if (and (fx= (at built 0) 0) (not (equal bin "")) (header-cases-loop cases dir bin tool) (link-canaries dir tool))
-        (progn (print (cat "[PASS] FP header canaries: " (str good) " valid controls, " (str (fx- (len cases) good))
-                           " malformed objects and 3 bad links refused")) (bare-cpu-symbol dir))
-        (progn (print-err (cat "[FAIL] FP header canaries\n" (at built 2))) 1))))
+      (cond
+        ((not (adversarial-ok-p))
+         (progn (if (not (fx= (at built 0) 0)) (print-err (cat "[FAIL] FP header driver build\n" (at built 2)))) 1))
+        ((and (fx= (at built 0) 0) (not (equal bin "")) (header-cases-loop cases dir bin tool) (link-canaries dir tool))
+         (progn (print (cat "[PASS] FP header canaries: " (str good) " valid controls, " (str (fx- (len cases) good))
+                           " malformed objects and 3 bad links refused"))
+                (print "[PASS] FP adversarial canaries: symbol, reloc, header and visibility mutants rejected")
+                (bare-cpu-symbol dir)))
+        (t
+         (progn (print-err (cat "[FAIL] FP header canaries\n" (at built 2))) 1)))))
 
   ;; Import-set and symbol-table canaries complement the relocation checks, including the zero-import default.
   (def- cpu-import-canaries () -> i64 !io
