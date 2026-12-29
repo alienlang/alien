@@ -2,6 +2,7 @@
 ;;; Verify production objects on both Linux targets, then run parity and isolated semantic mutations.
 (import sh :as sh)
 (import str :as s)
+(import audio_rt_pool_helpers :only (SubJob SubRes Out job pool-results pool-check))
 
 ;; Locate the checkout when running from the suite runner's isolated temporary directory.
 (def- find-root ((dir (? str))) -> str !fs-ro
@@ -16,16 +17,39 @@
   (let ((r (sh/exec-cmd cmd "")))
     (if (= (at r 0) 0) r (error (cat "[FAIL] " label "\n" (at r 1) (at r 2))))))
 
+;; Raise the same diagnostic `checked` raises on failure, for one pooled result.
+(def- stage-check ((label str) (r Out)) -> i64
+  (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] " label "\n" (at r 1) (at r 2)))))
+
+;; Argv that compiles one leaf source to `obj` under strict verification.
+(def- leaf-compile-argv ((root str) (target str) (src str) (obj str)) -> (list str)
+  (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+        "--target" target "--file" src "--out-obj" obj "--emit-mir" (cat obj ".mir")))
+
+;; Argv that runs the independent strict MIR/object verifier over one leaf object.
+(def- leaf-verify-argv ((root str) (target str) (obj str)) -> (list str)
+  (list (sh/path-join root "build/alien-ir-verify") "--target" target "--strict-unpriv"
+        "--air-file" (cat obj ".mir") "--obj-file" obj))
+
+;; Argv that compiles the differential oracle test driver to `obj`.
+(def- driver-compile-argv ((root str) (target str) (obj str)) -> (list str)
+  (list (sh/path-join root "build/alien") "-O2" "--verify-ir" "--caps" "ffi,io" "--target" target
+        "--lib-dir" (sh/path-join root "lib") "--file"
+        (sh/path-join root "tests/audio_rt/bridges/linux_periodic_leaf_driver.aln") "--out-obj" obj))
+
+;; Pool job that compiles one leaf (or driver) build of a tagged (tag, argv) spec.
+(def- build-job ((spec (pair str (list str)))) -> SubJob
+  (job (car spec) (cdr spec) nil))
+
+;; Pool job that verifies one tagged (tag, argv) spec, with the same argv as the serial verifier.
+(def- verify-job ((spec (pair str (list str)))) -> SubJob
+  (job (car spec) (cdr spec) nil))
+
 ;; Run both the integrated verifier and the independent strict MIR/object verifier.
 (def- compile-leaf ((root str) (target str) (src str) (obj str)) -> i64 !exec
-  (let ((mir (cat obj ".mir")))
-    (checked "compile periodic leaf"
-             (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
-                   "--target" target "--file" src "--out-obj" obj "--emit-mir" mir))
-    (checked "strict periodic MIR/object verification"
-             (list (sh/path-join root "build/alien-ir-verify") "--target" target "--strict-unpriv"
-                   "--air-file" mir "--obj-file" obj))
-    0))
+  (checked "compile periodic leaf" (leaf-compile-argv root target src obj))
+  (checked "strict periodic MIR/object verification" (leaf-verify-argv root target obj))
+  0)
 
 ;; Append the test-only pair unpacker to a leaf source, because neither extern-c nor
 ;; extern-leaf can declare a two-word return. Pristine production objects stay separate.
@@ -36,10 +60,7 @@
 
 ;; Build the differential oracle with verified IR and link it to the exact leaf source plus the unpacker.
 (def- compile-driver ((root str) (target str) (obj str)) -> i64 !exec
-  (checked "compile periodic test driver"
-           (list (sh/path-join root "build/alien") "-O2" "--verify-ir" "--caps" "ffi,io" "--target" target
-                 "--lib-dir" (sh/path-join root "lib") "--file"
-                 (sh/path-join root "tests/audio_rt/bridges/linux_periodic_leaf_driver.aln") "--out-obj" obj))
+  (checked "compile periodic test driver" (driver-compile-argv root target obj))
   0)
 
 ;; Require a clean exit and the full case count from the linked oracle.
@@ -88,25 +109,65 @@
         "(field-put! periodic_report max_abs_output out (field-get periodic_audio periods_completed audio))" "finished report")
    (vec "(field-get periodic_report producer_errors out)" "0" "finished report")))
 
-;; Build one mutant at a time. Only a matching oracle failure after a successful build counts.
-(def- run-mutants ((root str) (tmp str) (target str) (cc str) (driver str) (src str) (bridge str)
-                   (pending (list (vec str))) (count i64)) -> i64 (!io !fs !exec)
-  (if (null pending)
-    (progn (print (cat "[OK] periodic leaf mutation kills: " (str count))) 0)
-    (let* ((mutation (car pending))
+;; Numbered one mutation with its index, so each pooled build owns distinct output paths.
+(def- mutant-rows ((pending (list (vec str))) (i i64)) -> (list (pair i64 (vec str)))
+  (if (null pending) nil
+    (cons (cons i (car pending)) (mutant-rows (cdr pending) (fx+ i 1)))))
+
+;; Source path of the mutant numbered `i`.
+(def- mutant-file ((tmp str) (i i64)) -> str (sh/path-join tmp (cat "mutant-" (str i) ".aln")))
+
+;; Object path of the mutant numbered `i`.
+(def- mutant-obj ((tmp str) (i i64)) -> str (sh/path-join tmp (cat "mutant-" (str i) ".o")))
+
+;; Binary path of the mutant numbered `i`.
+(def- mutant-bin ((tmp str) (i i64)) -> str (sh/path-join tmp (cat "mutant-" (str i))))
+
+;; Write every mutant source up front, rejecting a mutant whose anchor is not one place.
+(def- write-mutant-sources ((tmp str) (src str) (bridge str)
+                            (rows (list (pair i64 (vec str))))) -> i64 (!fs !fs-ro)
+  (if (null rows) 0
+    (let* ((i (car (car rows))) (mutation (cdr (car rows)))
            (before (at mutation 0)) (after (at mutation 1)) (label (at mutation 2))
-           (parts (s/split-str src before))
-           (file (sh/path-join tmp "mutant.aln"))
-           (obj (sh/path-join tmp "mutant.o"))
-           (bin (sh/path-join tmp "mutant")))
+           (parts (s/split-str src before)))
       (if (not (= (len parts) 2)) (error (cat "[FAIL] expected one mutation site for " label)))
-      (write-file file (cat (s/replace-all src before after) bridge))
-      (compile-leaf root target file obj)
-      (checked "link periodic mutant" (list cc driver obj "-o" bin))
-      (let ((r (sh/exec-cmd (list bin) "")))
-        (if (not (and (= (at r 0) 1) (s/contains (at r 2) (cat "[MISMATCH] " label))))
-          (error (cat "[FAIL] mutation did not produce " label ": " (str (at r 0)) "\n" (at r 1) (at r 2)))))
-      (run-mutants root tmp target cc driver src bridge (cdr pending) (+ count 1)))))
+      (write-file (mutant-file tmp i) (cat (s/replace-all src before after) bridge))
+      (write-mutant-sources tmp src bridge (cdr rows)))))
+
+;; Build one mutant at a time. Only a matching oracle failure after a successful build counts.
+(def- run-mutants ((root str) (tmp str) (target str) (cc str) (driver str) (src str) (bridge str))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((rows (mutant-rows (mutations) 0)))
+    (write-mutant-sources tmp src bridge rows)
+    ;; One compile stage over distinct per-mutant paths, then verify, link and run stages in the same order.
+    (pool-check (lambda ((row (pair i64 (vec str)))) -> SubJob
+                  (let ((i (car row)))
+                    (job (cat "mut-compile-" (str i))
+                         (leaf-compile-argv root target (mutant-file tmp i) (mutant-obj tmp i)) nil)))
+                (lambda ((row (pair i64 (vec str))) (r Out)) -> i64 (stage-check "compile periodic leaf" r))
+                rows)
+    (pool-check (lambda ((row (pair i64 (vec str)))) -> SubJob
+                  (let ((i (car row)))
+                    (job (cat "mut-verify-" (str i)) (leaf-verify-argv root target (mutant-obj tmp i)) nil)))
+                (lambda ((row (pair i64 (vec str))) (r Out)) -> i64
+                  (stage-check "strict periodic MIR/object verification" r))
+                rows)
+    (pool-check (lambda ((row (pair i64 (vec str)))) -> SubJob
+                  (let ((i (car row)))
+                    (job (cat "mut-link-" (str i))
+                         (list cc driver (mutant-obj tmp i) "-o" (mutant-bin tmp i)) nil)))
+                (lambda ((row (pair i64 (vec str))) (r Out)) -> i64 (stage-check "link periodic mutant" r))
+                rows)
+    (pool-check (lambda ((row (pair i64 (vec str)))) -> SubJob
+                  (job (cat "mut-run-" (str (car row))) (list (mutant-bin tmp (car row))) nil))
+                (lambda ((row (pair i64 (vec str))) (r Out)) -> i64
+                  (let ((label (at (cdr row) 2)))
+                    (if (not (and (= (at r 0) 1) (s/contains (at r 2) (cat "[MISMATCH] " label))))
+                      (error (cat "[FAIL] mutation did not produce " label ": " (str (at r 0)) "\n" (at r 1) (at r 2))))
+                    0))
+                rows)
+    (print (cat "[OK] periodic leaf mutation kills: " (str (len rows))))
+    0))
 
 ;; Prefer the toolchain's static libc, or use the configured AArch64 sysroot when supplied.
 (def- cross-link-flags ((cc (? str))) -> (? (list str)) (!fs-ro !exec)
@@ -122,7 +183,7 @@
         (t nil)))))
 
 ;; Build both targets unconditionally on Linux and run AArch64 parity under QEMU when available.
-(def- run-suite ((root str) (tmp str) (cc str) (arch str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-suite ((root str) (tmp str) (cc str) (arch str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln"))
          (host (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
          (other (if (equal arch "aarch64") "x86-64-linux" "aarch64-linux"))
@@ -136,11 +197,26 @@
          (qemu (sh/which "qemu-aarch64"))
          (cross-cc (sh/which "aarch64-linux-gnu-gcc"))
          (flags (cross-link-flags cross-cc)))
-    (compile-leaf root host src obj)
-    (compile-leaf root other src cross)
+    ;; The unit source joins the leaf text and the unpacker before any compile is queued.
+    (write-file (cat unit ".aln") (cat source bridge))
+    ;; The three leaf compiles and the driver compile are independent: build them in one pool.
+    (pool-check
+      (lambda ((spec (pair str (list str)))) -> SubJob (build-job spec))
+      (lambda ((spec (pair str (list str))) (r Out)) -> i64
+        (stage-check (if (equal (car spec) "driver") "compile periodic test driver" "compile periodic leaf") r))
+      (list (cons "leaf-host" (leaf-compile-argv root host src obj))
+            (cons "leaf-cross" (leaf-compile-argv root other src cross))
+            (cons "leaf-unit" (leaf-compile-argv root host (cat unit ".aln") unit))
+            (cons "driver" (driver-compile-argv root host driver))))
+    ;; Verify the three leaf objects side by side in one pool, in the same order.
+    (pool-check
+      (lambda ((spec (pair str (list str)))) -> SubJob (verify-job spec))
+      (lambda ((spec (pair str (list str))) (r Out)) -> i64
+        (stage-check "strict periodic MIR/object verification" r))
+      (list (cons "leaf-host" (leaf-verify-argv root host obj))
+            (cons "leaf-cross" (leaf-verify-argv root other cross))
+            (cons "leaf-unit" (leaf-verify-argv root host unit))))
     (print "[OK] periodic leaf strict MIR/object verification: x86-64 and AArch64")
-    (compile-unit root host source bridge unit)
-    (compile-driver root host driver)
     (checked "link periodic parity" (list cc driver unit "-o" bin))
     (run-parity (list bin) host)
     (if (equal other "aarch64-linux")
@@ -154,10 +230,10 @@
           (run-parity (list qemu cross-bin) other))
         (print "[SKIP] periodic leaf AArch64 execution: QEMU or static AArch64 toolchain not found"))
       (print "[SKIP] periodic leaf x86-64 execution: AArch64 host"))
-    (run-mutants root tmp host cc driver source bridge (mutations) 0)))
+    (run-mutants root tmp host cc driver source bridge)))
 
 ;; Standalone entry point and audio_rt suite manifest target.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((os (s/trim (at (checked "uname" (list "uname" "-s")) 1)))
          (arch (s/trim (at (checked "uname" (list "uname" "-m")) 1)))
          (cc (sh/which "cc"))
