@@ -2,10 +2,6 @@
 ;;; container-element refinements (`(list R)`, `(vec R)`, `(pvec R)`, `(map K R)`),
 ;;; sound refined record field boundaries (`aIsRecRef_<h>`), and open records (`&open`).
 
-;;; ============================================================================
-;;; Section 1: Lean 4 Prelude Additions (universal element quantifiers + lemmas)
-;;; ============================================================================
-
 ;; Emits core unboxing helpers, typed AVal element predicates, and checked write wrappers.
 (def- xal-emit-prelude-t18-core () -> str
   (bytes-concat (list
@@ -772,10 +768,6 @@
        "(grind [" (xal-t18-grind-args tenv) "]) | "
        "(simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega)"))
 
-;;; ============================================================================
-;;; Section 2: Refinement Predicate -> Lean `AVal -> Bool` Translation
-;;; ============================================================================
-
 ;; True when a record shape info `#(sname closed fields)` carries at least one field refinement predicate.
 (def xal-t18-rinfo-refined-p (ri) -> bool
   (if (null ri) nil (xal-t18-fields-refined-p (at ri 2))))
@@ -878,10 +870,6 @@
 (def xal-t18-rec-field-ref-lean (base preds (rd str))
   (let ((lp (xal-t18-elem-pred-lean base '__xal_fld preds)))
     (if (null lp) 'bad (cat "(" lp " " rd ")"))))
-
-;;; ============================================================================
-;;; Section 3: Container-Element Refinements (Desugaring & Fail-Closed Gates)
-;;; ============================================================================
 
 ;; Recognizes the internal refined-container type marker `(__xal_t18_ctr ...)`.
 (def xal-t18-ctr-type-p (ty) -> bool
@@ -1080,10 +1068,6 @@
               (pfx (if (xal-t18-rinfo-refined-p ri) "aIsRecRef_" "aIsRec_")))
           (cat "(" pfx h " " (cdr rs) " = true)"))))))
 
-;;; ============================================================================
-;;; Section 4: `vt` Tracking for Non-Null Lists & Known Present Keys
-;;; ============================================================================
-
 ;; Marks `sym` as a known non-null refined list in `vt` (key 17).
 (def xal-t18-vt-mark-nonnull (vt sym)
   (if (symbolp sym)
@@ -1128,10 +1112,6 @@
     (let ((p (car xs)))
       (xal-t18-drop-has (cdr xs) sym
         (if (or (eq (car p) sym) (eq (cdr p) sym)) acc (cons p acc))))))
-
-;;; ============================================================================
-;;; Section 5: Record Boundary Hypothesis Helpers & Return-Invariant Lemmas
-;;; ============================================================================
 
 ;; True when any parameter type in `ptypes` is a refined `(map sym R)` container.
 (def- xal-t18-has-sym-rmap-p (ptypes) -> bool
@@ -1293,10 +1273,6 @@
   (cond ((not (pairp tys)) nil)
         ((xal-t18-ty-refined-p (car tys) rmap) t)
         (t (xal-t18-any-refined-p (cdr tys) rmap))))
-
-;;; ============================================================================
-;;; Section 6: Boxing / Unboxing & Typed / Contract Expression Lowering
-;;; ============================================================================
 
 ;; Boxes a typed Lean expression `s` of kind `k` into an `AVal` term, or nil if unboxable.
 (def xal-t18-box (k (s str)) -> (? str)

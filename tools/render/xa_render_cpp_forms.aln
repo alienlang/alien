@@ -1,5 +1,3 @@
-;;; xa_render_cpp_forms.aln -- C++20 patterns, statements and declaration ordering
-
 ;; Compile a `(vec ...)` match pattern into a C++20 `al_is_vec` + length check conjoined with element predicates.
 (def xar-cpp-pat-vec (pats idx n scrut env stbl acc)
   (if (not (pairp pats))
@@ -438,8 +436,6 @@
       (cat (xar-cpp-indent lvl) "bool " dv " = false;\n"
         (xar-cpp-render-match-clauses-loop scrut clauses mode lvl env2 stbl is-adt multi-ret dv nil)))
     (xar-cpp-render-match-clauses-loop scrut clauses mode lvl env stbl is-adt multi-ret nil nil)))
-
-;; ---- C++20 Statements (let, let*, par-let, mv-let, if, cond, case, match, recv-match) ----
 
 ;; Pre-scan an AST body once to collect every `(setq sym ...)` target symbol string into a HAMT map for O(1) mutability checks.
 (def xar-cpp-collect-muts (forms acc)
@@ -898,8 +894,6 @@
 ;; Render a sequence of Alien body forms into C++20 statements in `ret`, `ret-typed`, or `void` mode.
 (def xar-cpp-render-stmts (stmts mode lvl env stbl multi-ret acc)
   (xar-gc-render-stmts stmts mode lvl env stbl multi-ret t acc))
-
-;; ---- C++20 Top-Level Forms (def/defun/defmacro, struct/defstruct, data/deftype, type, module, import) ----
 
 ;; Extract raw parameter name strings matching `xar-cpp-bind-params-loop` order (its `&rest` tail binds one name, macro or not) for unused-parameter detection.
 (def xar-cpp-raw-param-names-loop (ps is-macro acc)

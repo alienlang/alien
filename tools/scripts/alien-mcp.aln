@@ -1,10 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/alien-mcp.aln -- Zero-dependency Alien MCP server (JSON-RPC 2.0 over stdio)
-;;;
 ;;; Token-saving 2-tool surface over Alien's compiler and verification toolchain:
 ;;;   alien_search   discover supported compiler/toolchain operations and compact schemas
 ;;;   alien_execute  run one operation by name with structured JSON args (argv-only, no shell)
-;;;
 ;;; Reuses lib/jtools/jsonrpc.aln (strict RFC 8259 duplicate-key rejection, error codes) and enforces
 ;;; canonical path containment (repository root plus optional absolute ALIEN_MCP_ALLOWED_ROOTS),
 ;;; build-output protection (blocks repo root files, .git/, .githooks/, .github/, build/, tools/,
@@ -15,7 +12,6 @@
 ;;; Note: alien-run gives interpreted scripts an empty stdin and buffers stdout; MCP clients
 ;;; should invoke the compiled binary printed by:
 ;;;   build/alien-run --build-only tools/scripts/alien-mcp.aln
-;;;
 ;;; CLI modes:
 ;;;   alien-mcp.aln [--stdio]               serve MCP over newline-delimited JSON-RPC stdio
 ;;;   alien-mcp.aln --search [QUERY]        print compact catalog matches as JSON
@@ -60,9 +56,7 @@
 (def- static-internal-err () -> str
   "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal encoding error\"}}")
 
-;; ---------------------------------------------------------------------------
 ;; Pure String, UTF-8 & Collection Helpers
-;; ---------------------------------------------------------------------------
 
 ;; Returns true when needle occurs anywhere inside hay.
 (def- has-sub ((hay str) (needle str)) -> bool
@@ -134,9 +128,7 @@
     ((not (has-nul-p (car xs))) (all-no-nul-p (cdr xs)))
     (t nil)))
 
-;; ---------------------------------------------------------------------------
 ;; Strict JSON Field Readers (Zero Silent Type Coercion, Reject Explicit Null)
-;; ---------------------------------------------------------------------------
 
 ;; Reads an optional non-nullable string field; returns (t . str) or (nil . error-msg).
 (def- opt-str ((m any) (k str) (default str)) -> (pair bool str)
@@ -198,9 +190,7 @@
         (vec-to-str-list v (+ i 1) n k (cons (str el) acc))
         (cons nil (cat "field '" k "' elements must be strings"))))))
 
-;; ---------------------------------------------------------------------------
 ;; Pure Domain Validators
-;; ---------------------------------------------------------------------------
 
 ;; Validates comma-separated --caps tokens matching CLI grammar (case-insensitive; none/all/* standalone only).
 (def- valid-caps-p ((caps str)) -> bool
@@ -258,9 +248,7 @@
         (target-chars-p tstr (+ i 1) n)
         nil))))
 
-;; ---------------------------------------------------------------------------
 ;; Pure Operation Catalog (19 Compiler & Toolchain Ops Behind 2 MCP Tools)
-;; ---------------------------------------------------------------------------
 
 ;; Returns the full static catalog of Alien compiler and toolchain operations.
 (def- op-catalog () -> (list OpSpec)
@@ -422,9 +410,7 @@
   (let ((r (rpc/try-encode-error id code msg)))
     (if (car r) (str (cdr r)) (static-internal-err))))
 
-;; ---------------------------------------------------------------------------
 ;; Path Containment, Output Protection & Argv Builders
-;; ---------------------------------------------------------------------------
 
 ;; True when candidate path equals root or sits strictly inside root/ directory prefix.
 (def- path-under-root-p ((cand str) (root str)) -> bool
@@ -1281,9 +1267,7 @@
     ((s/starts-with msg "SKIPPED_NO_BIN") "SKIPPED_NO_BIN")
     (t "INVALID_INPUT")))
 
-;; ---------------------------------------------------------------------------
 ;; Environment Discovery & Imperative Execution Shell
-;; ---------------------------------------------------------------------------
 
 ;; Checks whether path passes sh/safe-exe-p (owned, not group/other writable, executable).
 (def- vetted-exe-ok ((p str)) -> bool (!fs-ro !exec !try)
@@ -1623,9 +1607,7 @@
                        (t "FAIL"))))
             (cons ok (exec-json op st ok launched rc out-s err-s))))))))
 
-;; ---------------------------------------------------------------------------
 ;; MCP JSON-RPC 2.0 Handler & Stdio Loop
-;; ---------------------------------------------------------------------------
 
 ;; Negotiates an MCP protocolVersion against the server's explicit supported allowlist.
 (def- negotiate-proto ((req-ver str)) -> str
@@ -1825,9 +1807,7 @@
 (def- serve-stdio ((env Env)) -> i64 (!io !fs !exec !try)
   (stdio-read-loop env (strbuf-new 256) nil))
 
-;; ---------------------------------------------------------------------------
 ;; Self-Test & CLI Entrypoint
-;; ---------------------------------------------------------------------------
 
 ;; Records one self-test check as (pass . fail).
 (def- check ((tally (pair i64 i64)) (ok bool) (label str) (detail str)) -> (pair i64 i64) !io

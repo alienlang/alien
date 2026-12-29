@@ -1,4 +1,3 @@
-;;; xa_verify.aln -- alien-verify CLI driver: the self-test runner, argument parsing and the exported xa-cli-main.
 ;;; Concatenated last, after the tools/verify/ shards, into build/xa_verify_all.aln (Makefile VERIFY_MODULES).
 
 ;; Execute all 29 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,

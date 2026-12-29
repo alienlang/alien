@@ -1084,7 +1084,6 @@
     (t (xar-t18-static-expr e env stbl lang))))
 
 ;;; static.aln -- Wave-T18 marker emitters for static targets (Rust, Go, C++20, Swift, Kotlin)
-;;;
 ;;; Combines into `tools/render/xa_render_t18.aln`. Requires from shared front-end:
 ;;;   (def xar-t18-render-operand (expr env stbl (lang str)) -> str)
 ;;;   (def xar-t18-unsupported ((construct str) (lang str)) -> any)
@@ -1143,9 +1142,7 @@
            ((equal nm "u8-vec") "Vec<u8>") (t nil)))
     (t nil)))
 
-;;; ============================================================================
 ;;; Go Backend (`lang = "go"`)
-;;; ============================================================================
 
 ;; Look up the static Go local type recorded in `stbl` when `op-expr` is a tracked variable.
 (def- xar-t18-st-go-ltype (op-expr env stbl)
@@ -1326,9 +1323,7 @@
                 "default: return -1 } }(" m ")"))))
       (t (xar-t18-unsupported (cat "marker " (format-sexp h)) "go")))))
 
-;;; ============================================================================
 ;;; C++20 Backend (`lang = "cpp"`)
-;;; ============================================================================
 
 ;; Emit a C++20 host-bool kind guard handling `AlVal`, `std::optional`, and concrete types cleanly.
 (def- xar-t18-st-cpp-kind (ty0 (v str) env stbl) -> str
@@ -1450,9 +1445,7 @@
               "else return -1; } else { (void)_m; return -1; } }(" m "))")))
       (t (xar-t18-unsupported (cat "marker " (format-sexp h)) "cpp")))))
 
-;;; ============================================================================
 ;;; Swift Backend (`lang = "swift"`)
-;;; ============================================================================
 
 ;; Emit a Swift host-Bool kind guard; fails closed on `sym` since Swift erases symbols to `String`.
 (def- xar-t18-st-sw-kind (ty0 (v str) env stbl) -> str
@@ -1554,9 +1547,7 @@
               "return Int64(d.count) }(" m "))")))
       (t (xar-t18-unsupported (cat "marker " (format-sexp h)) "swift")))))
 
-;;; ============================================================================
 ;;; Kotlin Backend (`lang = "kotlin"`)
-;;; ============================================================================
 
 ;; Emit a Kotlin host-Boolean kind guard; fails closed on `sym` since Kotlin erases symbols to `String`.
 (def- xar-t18-st-kt-kind (ty0 (v str) env stbl) -> str
@@ -1639,9 +1630,7 @@
          (cat "((" m " as Any?).let { _m -> if (_m is Map<*, *>) _m.size.toLong() else -1L })")))
       (t (xar-t18-unsupported (cat "marker " (format-sexp h)) "kotlin")))))
 
-;;; ============================================================================
 ;;; Rust Backend (`lang = "rust"`)
-;;; ============================================================================
 
 ;; True when every alternative of a flattened `(or ...)` union resolves to a structural record.
 (def- xar-t18-st-rs-all-records-p (ms env stbl) -> bool
@@ -1928,9 +1917,7 @@
                          (t lookup))))))))))
       (t (xar-t18-unsupported (cat "marker " (format-sexp h)) "rust")))))
 
-;;; ============================================================================
 ;;; Public Static-Target Dispatch
-;;; ============================================================================
 
 ;; Render a Wave-T18 internal marker expression for Rust, Go, C++20, Swift, or Kotlin.
 (def xar-t18-static-expr (expr env stbl (lang str)) -> str

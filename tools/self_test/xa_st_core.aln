@@ -1,9 +1,4 @@
-;;; xa_self_test.aln -- 100% Pure Native Lisp Zero-Python Verification & Benchmark Suite
 ;;; Disjoint xat-* namespace for all helpers + exported (defun xa-cli-main () ...).
-
-;;; ============================================================================
-;;; Section 1: Pure Tail-Recursive String, List, Path & Parsing Utilities
-;;; ============================================================================
 
 ;; Discovered pure test-assertion macros (via alien-fmt --discover-macros)
 ;; Invoke a compiled binary's `--call` entrypoint and assert exact trimmed stdout.
@@ -231,10 +226,6 @@
 (def xat-stat-exists (path) !fs-ro
   (not (null (sys-stat path))))
 
-;;; ============================================================================
-;;; Section 2: Subprocess, Toolchain Verification & Oracle Helpers
-;;; ============================================================================
-
 ;;; ---- Optional-tool preflight & [SKIP] accounting (Dependency Preflight Rule) ----
 ;;; sys-exec resolves bare names only in /usr/bin:/bin:/usr/local/bin; probe those
 ;;; directories plus $HOME/.local/bin (only when the dir and the file are owned by the current uid and not
@@ -435,7 +426,6 @@
     (xat-exec-check (list comp "--call" entry "--aln-file-arg" src-path "--out-elf" out-bin) "" label)
     (if ok nil out)))
 
-;;; ---- Warm Compiler Daemon Pool Helpers ----
 ;;; Handle layout: nil (cold fallback) or #(sock-path pid-str fp cwd pid-file).
 ;;; Used only for exact -O1 and -O2 single-file builds (shaken, pure: the `xa-compile-air-m4b-elf-packed` /
 ;;; `xa-compile-air-m4b-elf-o2` flags); any transport/protocol glitch transparently falls back to cold `comp`.
@@ -636,10 +626,8 @@
     ((null (car errs)) (xat-first-err (cdr errs)))
     (t (car errs))))
 
-;;; ============================================================================
 ;;; Section 3: Phase 0 -- Modular Assembly, Static Audit, Tail-Rec, Namespace &
 ;;;            tools/ vs src/ Name Collision Audit (100% Native Lisp + Persistent HAMT!)
-;;; ============================================================================
 
 ;; Return the canonical compiler module concatenation order for assembling `build/xa_compiler_all.aln`.
 (def xat-compiler-modules ()

@@ -1,7 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/verify_hw_leaves.aln -- Unified Dual-Body Verified Hardware-Leaf
 ;;; Registry, Manifest Auditor, and Live Multi-Tier A/B Parity Harness.
-;;;
 ;;; Verifies Alien's Dual-Body Verified Hardware-Leaf convention
 ;;; (docs/VERIFIED-HARDWARE-LEAVES.md) across all 5 hardware-leaf domains:
 ;;;   1. crypto       (AES-GCM/SIV/ChaCha, CBC/streaming, SHA-256, SHA-512, ECC, PQC)
@@ -9,11 +7,9 @@
 ;;;   3. media_mobile (SIMD color/YUV, VP8/JPEG codec, PNG/DEFLATE lossless leaves)
 ;;;   4. ml           (mobile AMP-K 4-tier QGEMM + CPU AVX-512/AVX2/scalar GGML QGEMM)
 ;;;   5. alien_s      (Typed Alien-S extracted portable runtime leaves + SIMD arms)
-;;;
 ;;; Design inspiration credit: https://github.com/anthropics/rattle (Anthropic PBC,
 ;;; Apache-2.0) for the dual-body verified hardware-leaf pattern; implemented 100%
 ;;; clean-room in pure Alien (.aln) and Lean 4 with zero verbatim copying.
-;;;
 ;;; Usage:
 ;;;   ./tools/scripts/verify_hw_leaves.aln [--full | --quick | --list | --check-manifest | --self-test]
 ;;;                                        [--pillar <crypto|audio_rt|media_mobile|ml|alien_s>]
@@ -320,9 +316,7 @@
            (t (parse-args (cdr rest) (make-CliOpts (CliOpts-mode opts) (CliOpts-mode-set opts) (car rest) (CliOpts-with-lean opts) (CliOpts-jobs opts))))))
         (t (res/Err (cat "unknown argument: " a)))))))
 
-;; ===========================================================================
 ;; Section 1: Lexical Comment/String-Aware Scanners (Linear O(N))
-;; ===========================================================================
 
 ;; Return UTF-8 byte length of scalar starting at `txt[i]`, or 0 on invalid encoding.
 (def- utf8-char-len ((txt str) (i i64) (n i64)) -> i64
@@ -850,9 +844,7 @@
         ((res/Err _) nil)
         ((res/Ok code) (has-sym-word-loop code tok 0 (len code) (len tok)))))))
 
-;; ===========================================================================
 ;; Section 2: Fail-Closed Manifest Auditor (with Canonical run_verify Scan)
-;; ===========================================================================
 
 ;; Check that every path in `paths` exists on disk under `root`; accumulate errors.
 (def- audit-paths-loop ((root str) (id str) (kind str) (paths (list str)) (errs (list str))) -> (list str) !fs-ro
@@ -1031,9 +1023,7 @@
       ((not (valid-audio-timing-p comb)) "fail:missing valid positive TIMING_W1_BIQUAD8_128FR record")
       (t "pass"))))
 
-;; ===========================================================================
 ;; Section 3: Host CPU Capability Probing & Planted-Fault Self-Tests
-;; ===========================================================================
 
 ;; Read Linux `/proc/cpuinfo` `flags`/`Features` line padded with spaces for exact token checks,
 ;; or `""` when `/proc/cpuinfo` is unavailable.
@@ -1419,9 +1409,7 @@
         ((res/Err msg) (progn (print (cat "[FAIL] self-test: " msg)) nil))
         ((res/Ok rv-bin) (run-self-test-in-tmp root rv-bin tmp))))))
 
-;; ===========================================================================
 ;; Section 4: Clean-Env Subprocess Execution & Strict A/B Parity Helpers
-;; ===========================================================================
 
 ;; Build `/usr/bin/env -u <var>... <overrides>... <cmd>...` clearing all inherited opt-out/override vars.
 (def- build-clean-env-argv ((overrides (list str)) (argv (list str))) -> (list str)
@@ -1525,9 +1513,7 @@
     ((equal v "skip") (make-Tally (Tally-passed tl) (Tally-failed tl) (fx+ (Tally-skipped tl) 1)))
     (t (make-Tally (Tally-passed tl) (fx+ (Tally-failed tl) 1) (Tally-skipped tl)))))
 
-;; ===========================================================================
 ;; Section 5: Live Multi-Tier A/B Parity Runners (Single-Source Dispatch)
-;; ===========================================================================
 
 ;; Exact 774-digit IEEE-754 decimal midpoint `(2^53 - 1) / 2^1075` (subnormal/normal tie).
 (def- f64-exact-subnormal-tie () -> str

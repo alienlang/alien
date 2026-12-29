@@ -1,13 +1,8 @@
 ;;; alien-ir-verify (tools/ir_verify/ shards + tools/xa_ir_verify.aln) -- Pure Native Alien Live AIR/MIR CFG Verifier
 ;;;                      + Exhaustive 0..179 (177-Opcode) x86-64 Encoder Cross-Checker
-;;;
 ;;; Strictly pure-by-default: ZERO defvar, ZERO setq, ZERO while, ZERO Python.
 ;;; Disjoint xav-* namespace + exported (xa-cli-main) returning 0 on pass / 1 on fail.
 ;;; IR_VERIFY_MODULES concatenates the shards in order (this one first) and then the CLI driver.
-
-;;; ============================================================================
-;;; Section 1: Type Aliases, Pure Macros, I/O, String, List, Map & Process Utils
-;;; ============================================================================
 
 ;; Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
 (type xai-str-list (list str))
@@ -689,10 +684,6 @@
 (def xav-nfx-put ((nfx i64) (r i64) flag) -> i64
   (if flag (xav-nfx-set nfx r) (xav-nfx-clr nfx r)))
 
-;;; ============================================================================
-;;; Section 2: Runtime Tables, Register Names & Opcode Classification
-;;; ============================================================================
-
 ;; Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.
 (def xav-reg-name ((r i64)) -> str
   (case r
@@ -1073,10 +1064,6 @@
        ;; FAIL-CLOSED DEFAULT: any unaudited/higher-order rt_* helper clobbers ALL xmm0..15!
        (values 4038 1 65535 0)))))
 
-;;; ============================================================================
-;;; Section 3: Analysis 1 -- x86-64 IR Opcode Structural & Encoding Bounds Check
-;;; ============================================================================
-
 ;; Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15 (an exact fixnum, never an f64).
 (def xav-reg-ok-p (x) -> bool
   (and (fixnump x) (fx>= x 0) (fx<= x 15)))
@@ -1356,10 +1343,6 @@
     (else
      (cat fn-name "@" (str idx) ": unhandled opcode " (str op)))))
 
-;;; ============================================================================
-;;; Section 4: Function Splitting & Basic-Block CFG Construction
-;;; ============================================================================
-
 ;; Recognize param-type-guard sublabel "<fn>_tg<digits>"
 (def xav-is-tg-sublabel-p ((lbl str)) -> bool
   (let ((pos (string-find lbl "_tg" 0)))
@@ -1541,9 +1524,6 @@
                               ": control falls off end of function without ret/jmp/trap"))
          (values fall nil nil))))))
 
-;;; ============================================================================
-;;; Section 15: x86-64 Lowering Edge Table (W13-0; consumed by the W13-D `fpre` verifier)
-;;; ============================================================================
 ;;; The verifier's own model of the inter-routine edges the x86-64 lowering adds to or removes from an AIR-L occurrence
 ;;; (Section 8.2 of docs/AIR-PARETO-W13-DESIGN.md): edges(o) = (E(o) \ R(o)) U Syn(o), A(f) = U edges(o) U FnEdges(f).
 ;;; An edge is `(KIND CALLEE)` with KIND `call`, `tail`, `cjmp` or `addr`; the callee "F" names the occurrence's own
@@ -1640,8 +1620,6 @@
     (append acc (xav-x64-lower-edge-non-edges) (xav-x64-lower-edge-data-syms))
     (xav-x64-lower-edge-names (cdr rows)
       (xav-x64-edge-names (cdr (nth 2 (car rows))) (xav-x64-edge-names (cdr (nth 3 (car rows))) acc)))))
-
-;;; ---- MIR-verified inter-procedural formal `(fix)` param & fixnum-return GFP ----
 
 ;; Update `om[128]` (incoming `expfix`) and `om[133]` (outgoing TCB extra-arg `pfix` bits `0..51`) on a store to `[x28 + lo..hi)`.
 (def xav-a64-gc-om-tc-store ((ins list) (base i64) (lo i64) (hi i64) (pfix i64) (om xai-int-int-map)) -> xai-int-int-map
@@ -2526,8 +2504,6 @@
                            rp1 noret)))
                 (values ap1 rp2 cf1)))))))))
 
-;;; ---- Pure-MIR A-CSP copy-identity tag-3 tracking (`tmap`) and GC helpers ----
-
 ;; Fixnum-proven register bitmask for `cmp-i`/`cmn-i` against a tag-0 immediate or `cmp-r` against a proven fixnum GPR, or 0.
 (def xav-a64-gc-cmp-fxm ((op sym) (ins list) (pf i64)) -> i64
   (let ((a (xav-i1 ins)) (b (xav-i2 ins)))
@@ -2946,8 +2922,6 @@
       (xav-a64-csp-fv-apfix-a8 (cdr ps) (if fpv g (fx+ g 1)) (if fpv (fx+ f 1) f)
         (if (or fpv (fx< g 8)) e (fx+ e 1)) vsp1 epg epe eqv
         (if ok (put acc (xav-a64-csp-root eqv (car (car ps)) 16) t) acc)))))
-
-;;; ---- Pure-MIR A-CSP 8-byte alignment (`a8`) lattice & ALU transfer ----
 
 ;; True when GPR `r` (0..30; never 31/SP) is MIR-proven 8-byte aligned in `st = (vec gm fp-ok tc-ok fm fam tam)`.
 (def xav-a64-csp-mir-a8-reg-p ((st vec) r) -> bool

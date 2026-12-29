@@ -11,9 +11,7 @@
 ;;;      It adds moves and recomputes known addresses at their use, so an uninitialized or static-derived value stays
 ;;;      visible to those passes.
 
-;;; ============================================================================
 ;;; 1. Policy and signatures
-;;; ============================================================================
 
 ;; True for a Windows x64 target triple.
 (def xaw-target-p ((tv any)) -> bool
@@ -122,9 +120,7 @@
 (def- xaw-letters ((s str) (i i64) (acc list)) -> list
   (if (fx>= i (len s)) (reverse acc) (xaw-letters s (fx+ i 1) (cons (case (byte s i) (115 's) (100 'd) (else 'i)) acc))))
 
-;;; ============================================================================
 ;;; 2. Canonical shape
-;;; ============================================================================
 ;;; Function record: 0 name  1 instruction vector  2 pushed registers  3 frame-sub  4 `(xmm . offset)` saves
 ;;;   5 first body index  6 helper-probe-p  7 slots  8 return lanes  9 `(offset . end)` objects  10 label -> index
 ;;;   11 `(kind end-offset a b)` unwind operations  12 prologue bytes  13 epilogue start -> t  14 emitted symbol
@@ -338,9 +334,7 @@
                   ((not (fx= (fxand (cdr wm) 65472) xsv)) (cat nm ": xmm6..xmm15 written without a canonical prologue save"))
                   (t r))))))))))
 
-;;; ============================================================================
 ;;; 3. W1-W5 dataflow
-;;; ============================================================================
 ;;; Abstract register value: nil undefined, 1 defined word, 2 defined low byte only, 4 defined low 32 bits only, `#(k N)` constant, `#(sp OFF)` stack
 ;;; address at body-`rsp` offset OFF, `#(pp I)` address derived from stack object I, `#(ro LABEL N)` address N bytes past
 ;;; read-only table LABEL, `#(m A)` multiple of A (2..16), `#(u N)` unsigned word at most N (-1: only known not to be
@@ -778,9 +772,7 @@
 (def- xaw-flow-map ((r vec) (sigs map)) -> any
   (let ((cx (vec r sigs))) (xaw-drain cx (xaw-run cx (at r 5) (xaw-start r) (map) nil) (fx+ 256 (fx* 64 (vec-len (at r 1)))))))
 
-;;; ============================================================================
 ;;; 4. Module checks and native frame sizes
-;;; ============================================================================
 
 ;; Parse every dump entry; returns the ordered records or an error string.
 (def- xaw-fns ((fes any) (ext bool) (seen map) (acc list)) -> any
@@ -853,9 +845,7 @@
 (def- xaw-native-stk ((rs list)) -> map
   (xav-list-fold (lambda ((m map) r) -> map (if (equal (at r 0) "xa_fs_chkstk") m (put m (at r 0) (fx+ (xaw-frame-bytes r) (xaw-trap-bytes (at r 1) 0))))) (map) rs))
 
-;;; ============================================================================
 ;;; 5. Static addresses left in volatile registers
-;;; ============================================================================
 ;;; The bridge clears argument registers at exits, so the generic passes cannot see what a Win64 callee really leaves
 ;;; there: whatever it did not write still belongs to its caller. This pass follows origins through the native code. An
 ;;; origin mask has bit R for the entry value of register R, bit 16+K for the entry value of stack argument K, and bit 40
@@ -963,9 +953,7 @@
         ((and (pairp (car xs)) (equal (xav-air-id (car (car xs))) "sdata-table")) (xav-list-fold (lambda ((a map) q) -> map (if (pairp q) (put a (car q) t) a)) m (cdr (car xs))))
         (t (xaw-static-lbls (cdr xs) m))))
 
-;;; ============================================================================
 ;;; 6. ABI bridge to the generic passes
-;;; ============================================================================
 
 ;; SysV location of each slot: `(g N)`, `(f N)`, `(m J)` for stack word J, or `(x)` for a floating-point slot past the eighth,
 ;; which the synthetic signature leaves out: raw SysV leaves have at most eight. Section 3 has checked it, and in the bridged

@@ -1,4 +1,3 @@
-;;; xa_fmt_t21a.aln -- Wave-T21 Pillar A (compiler-native newtype) formatting and tests for alien-fmt.
 ;;; Formats `(newtype Hdr Base [field])` on one line when it fits within 88 columns,
 ;;; otherwise keeping header and base together followed by the field (or breaking base when needed).
 

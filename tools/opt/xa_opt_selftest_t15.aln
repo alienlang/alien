@@ -1,4 +1,3 @@
-;;; xa_opt_selftest_t15.aln -- the Wave-T15 self-test suite for alien-opt.
 ;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): positive, taint-safety and totality-safety cases for record types, `:where`
 ;;; headers, N-ary and associated-type traits, the whole-program guard and the literal-get law with its certifying
 ;;; mode switches.
@@ -36,9 +35,7 @@
 ;; A sibling def that always folds, so a kept-verbatim def is told apart from a program kept whole.
 (def- xao-st-t15-sib () -> str "(def sib ((x i64)) -> i64 (fx+ 3 4))\n")
 
-;;; ============================================================================
 ;;; Feature A: multi-parameter traits, associated types and :where headers
-;;; ============================================================================
 
 ;; Source of the accepted trait program: an N-ary trait and impls, a parameterized impl binding an associated type,
 ;; `:where` constraints including an equality, and impl members that still fold.
@@ -119,9 +116,7 @@
            "(def h () (car (cons 1 2)))\n" (xao-st-t15-sib))
       (list "(def h nil (car (cons 1 2)))" "(def sib ((x i64)) -> i64 7)") nil 1 laws)))
 
-;;; ============================================================================
 ;;; Feature B: record types
-;;; ============================================================================
 
 ;; Wave-T15 record grammar at the type-expression level.
 (def- xao-st-t15-rec-grammar () -> bool !io
@@ -183,9 +178,7 @@
     (xao-st-t15-chk "t15-type-named-record-program-kept"
       (cat "(type record i64)\n" (xao-st-t15-sib)) (list "(fx+ 3 4)") nil 0 laws)))
 
-;;; ============================================================================
 ;;; Taint safety: int/num through record fields and associated types
-;;; ============================================================================
 
 ;; Source of the taint program: every `t*` def reads a value that may be a BigInt or float through a record field or
 ;; an associated type projection, every `u*` def reads only fixnum-or-untyped values.
@@ -244,9 +237,7 @@
            (eq (xao-decl-result-taint-kind-al '(record (:v int)) al) 'ret-num))
       "records reaching int/num and every projection fail closed; fixnum-only records do not")))
 
-;;; ============================================================================
 ;;; Totality safety: the literal-get law
-;;; ============================================================================
 
 ;; Wave-T15 literal-get positives: map literals, make-map and put chains and map-get fold when every discarded value
 ;; is pure and total; an impure selected value is kept (its effect still runs).

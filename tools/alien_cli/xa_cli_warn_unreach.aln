@@ -1,4 +1,3 @@
-;;; tools/alien_cli/xa_cli_warn_unreach.aln -- Spanned One-Reader S-expression parser & --warn=unreachable analyzer
 ;;; Shard of tools/xa_cli.aln (concatenated via Makefile CLI_MODULES right after xa_cli_core.aln).
 
 ;; True when byte `c` is a Lisp delimiter matching `xa-std-is-delim` in `src/stdlib/xa_stdlib.aln`.

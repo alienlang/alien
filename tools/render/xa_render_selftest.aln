@@ -1,10 +1,4 @@
-;;; xa_render_selftest.aln -- Shared self-test macros, validation and initial cases
-;;;
 ;;; The renderer suite checks eight targets, skipping external validations only when their tools are absent.
-
-;;; ============================================================================
-;;; Section 9: Built-in Self-Test (--self-test)
-;;; ============================================================================
 
 ;; Assert that none of `needles` appear in pre-bound haystack `h`.
 (defmacro xar-st-m-has-none-in (h &rest needles)
@@ -997,27 +991,20 @@
                      (m-py (xar-has-all py "def foo_bar(x)" "def foo_bar_2(x)" "foo_bar_2(1)" "def a_p_2(x)" "def class__2(x)"))
                      (m-js (xar-has-all js "function fooBar(x)" "function foo_bar(x)" "function aP(x)" "function aP_2(x)"))
                      (m-rs (xar-has-all rs "fn foo_bar(x" "fn foo_bar_2(x" "fn a_p_2(x"))
-                     ;; 2. floored division / modulo
                      (d-py (xar-has-all py "al_div(a, b)" "def al_div(a, b):" "(a % b)" "al_wrap((a // b))"))
                      (d-js (xar-st-m-chk js (:has "al_div(a, b)" "al_mod(a, b)" "function al_div(a, b)" "function al_mod(a, b)") (:no "(a / b)" "(a % b)")))
                      (d-ts (xar-has-all ts "al_div(a, b)" "function al_mod(a: any, b: any)"))
                      (d-rs (xar-st-m-chk rs (:has "al_div(a, b)" "al_mod(a, b)" "fn al_div(a: i64, b: i64)" "(if (a == 1) { 42 } else { None })") (:no "(a / b)")))
-                     ;; 3. parallel let (no sequential capture) + closure capture
                      (l-rs (xar-has-all rs "let x_2 = y;" "let y_2 = x;"))
                      (l-py (xar-has-all py "x_2 = y" "y_2 = x" "x_2 = 2"))
-                     ;; 4. truthiness
                      (t-py (xar-st-m-chk py (:has "if al_truthy(x):" "def al_truthy(x)" "al_truthy(a)" "al_or(" "((a < 1) and al_truthy(g(b)))") (:no "if x:")))
                      (t-js (xar-st-m-chk js (:has "if (al_truthy(x))" "const al_truthy =") (:no "if (x)")))
                      (t-ts (xar-str-contains-p ts "al_truthy(x)"))
-                     ;; 5. equality
                      (e-js (xar-has-all js "al_equal(a, b)" "al_eq(a, b)" "function al_equal(a, b)"))
                      (e-py (xar-has-all py "al_eq(a, b)" "def al_eq(a, b)"))
-                     ;; 6. indexing
                      (i-all (and (xar-str-contains-p py "al_at(v, -1)") (xar-str-contains-p js "al_at(v, -1n)") (xar-str-contains-p rs "al_vec_ref(v, -2)") (xar-str-contains-p js "al_vec_ref(v, 1n)") (xar-str-contains-p py "v[1]") ))
-                     ;; 7. fixnum wrap
                      (w-all (and (xar-has-all py "al_wrap((a + 1))" "def al_wrap(x)")
                                  (xar-str-contains-p js "al_wrap((a * a))") (xar-str-contains-p rs "al_wrap((a << 3))") (xar-str-contains-p ts "al_wrap((-a))") ))
-                     ;; 9. bigint literal
                      (b-all (and (xar-str-contains-p js "100000000000000000000n") (xar-str-contains-p py "return 100000000000000000000") (xar-str-contains-p rs "100000000000000000000i128") ))
                      (ok (and py-ok js-ok m-py m-js m-rs d-py d-js d-ts d-rs l-rs l-py
                               t-py t-js t-ts e-js e-py i-all w-all b-all)))

@@ -1,4 +1,3 @@
-;;; ============================================================================
 ;;; Static macro-pass validation (compiler parity). The compiler's macro pass (xa-mac-rw-eval) expands every `match`
 ;;; and `recv-match` and checks typed `let` binders across the whole program, so a malformed form fails compilation
 ;;; even in dead or uncalled code. Before evaluation alien-eval repeats those checks with the compiler's rules and
@@ -6,7 +5,6 @@
 ;;; consistency, ADT arm validation, matrix-proved exhaustiveness over declared field domains (instantiated with the
 ;;; scrutinee's declared type arguments), and pattern-lowering errors in the sequential arm order. The run-time match
 ;;; checks of the evaluator remain for forms built at run time.
-;;; ============================================================================
 
 ;; Builds the struct/ADT table the compiler's xa-mac-collect-structs gives match expansion, from top-level forms only:
 ;; "s:<name>" -> struct field count, "v:<variant>" -> #(type nfields), "d:<type>" -> #(type variants tparams) with

@@ -1,4 +1,3 @@
-;;; tools/scripts/pre_push/playground.aln -- What check_pre_push.aln watches to say that the OSS Playground needs a refresh.
 (module pre_push.playground
   (import sh :as sh)
   (import str :as s)

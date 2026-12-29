@@ -1,5 +1,3 @@
-;;; tools/tv/tv_witness_s2.aln -- Untrusted-Data Stage 2 Witness Synthesizer (O(N) line scanner!)
-
 (module tv_witness_s2
   (import str :as s)
   (export synth-stage2-witness)

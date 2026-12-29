@@ -1,9 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib
-;;; tools/scripts/prepare_windows_host.aln -- cross-build the native Windows x64 toolchain
 ;;; Builds alien.exe, alien-compiler.exe, alien-run.exe and alien-fmt.exe on Linux from the assembled tool sources in
 ;;; build/ and the Windows parts in tools/cli/xa_windows_*.aln. Without --linker it stops at the COFF objects, which any
 ;;; x64 Windows linker can finish. With one it also lays out the installed tree that install.ps1 expects.
-;;;
 ;;; The Windows runtime has no in-process sandbox, no subprocess builtins and no directory listing. Each tool source is
 ;;; therefore adapted before compilation, by checked edits that fail when the shared source no longer matches:
 ;;;   - a definition listed as pinned, closed or detached in a Windows file replaces the one shared definition of that name.
@@ -15,7 +13,6 @@
 ;;;   - TEMPORARY(win64-readdir): it also lists directories there;
 ;;;   - TEMPORARY(win64-pool): the compiler maps in order on one thread;
 ;;;   - the compiler object is built by a temporary compiler that optimizes in parts (xa_windows_builder.aln).
-;;;
 ;;; Usage: make windows-host, or
 ;;;   build/alien-run --lib-dir lib tools/scripts/prepare_windows_host.aln --out <new-dir> [options]
 ;;;     --tag <vX.Y.Z>       Release tag for VERSION (default: v0.0.0-rc.0, a local build)
@@ -30,7 +27,6 @@
 ;;;     --check-package      Verify that the linked package at <new-dir> is intact and that its compiler, sources, library, linker
 ;;;                          and import libraries are unchanged. ALIEN_LLD_LINK and ALIEN_WIN_LIBS (a directory) name the current
 ;;;                          linker and libraries. Without them the recorded paths are read again
-;;;
 ;;; Everything is built in a private directory `.alien-windows.*` beside <new-dir>. It is removed at the end, also after an
 ;;; error, but a signal (Ctrl+C) leaves it behind. Such a directory can be deleted when no build is running.
 

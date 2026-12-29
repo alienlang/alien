@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/render-src.aln -- Incremental native source renderer for Alien
 ;;; By default (--examples-only), renders the curated examples/*.aln and examples/tutorial/*.aln into docs/rendered/.
 ;;; Pass --all --out-dir <dir> (outside docs/rendered/) to render the legacy modular source selection
 ;;; (src/**/*.aln except xa_compiler_all.aln, tools/xa_*.aln, registered tool shards, lib/{acr_*,macros*,result*}, examples/*.aln) into
@@ -15,9 +14,7 @@
 (import path :as path)
 (import cli :as cli)
 
-;; ---------------------------------------------------------------------------
 ;; Diagnostics, Usage & Language Mapping
-;; ---------------------------------------------------------------------------
 
 ;; Returns the full CLI help banner printed for -h and --help.
 (def rs-usage-text ()
@@ -129,9 +126,7 @@
   (let ((toks (rs-split-langs-loop raw 0 (len raw) nil)))
     (rs-parse-langs-loop toks (make-map) nil)))
 
-;; ---------------------------------------------------------------------------
 ;; Environment & CLI Option Parsing
-;; ---------------------------------------------------------------------------
 
 ;; Reads an environment value from a fetched map, falling back when absent or empty (POSIX :- semantics).
 (def rs-env-or (env-map key default)
@@ -219,9 +214,7 @@
       (equal (path/strip-trailing-slash p) "/")
       (equal (path/normalize-lexical p) "/")))
 
-;; ---------------------------------------------------------------------------
 ;; Filesystem Safety, Source Discovery & Pure Alien SHA-256
-;; ---------------------------------------------------------------------------
 
 ;; Probes sys-lstat under xa-try so EACCES/ELOOP/ENOTDIR return nil instead of raising an uncaught trap.
 (def- rs-lstat-safe (p) (!fs-ro !try)
@@ -515,9 +508,7 @@
 (def rs-ensure-stamp-dir (raw stripped) (!fs !exec !try)
   (rs-ensure-0700-dir raw stripped "stamp directory"))
 
-;; ---------------------------------------------------------------------------
 ;; Shared Content-Addressable Derived Cache
-;; ---------------------------------------------------------------------------
 
 ;; Resolves the git common directory shared by every worktree by reading .git directly (zero git forks); nil when absent.
 (def- rs-git-common-dir () (!fs-ro !try)
@@ -928,9 +919,7 @@
         (put src-set src t)
         (put key-set skey t)))))
 
-;; ---------------------------------------------------------------------------
 ;; Incremental Stamp Partitioning & LPT Merge Sort
-;; ---------------------------------------------------------------------------
 
 ;; Verifies that every target language output for a source file exists as a regular non-symlink file.
 (def rs-all-outputs-present-p (out-dir rel langs) (!fs-ro !try)
@@ -1229,9 +1218,7 @@
 (def rs-sort-jobs-lpt (jobs)
   (rs-sort-by jobs rs-job-lpt-le-p))
 
-;; ---------------------------------------------------------------------------
 ;; Preflight Symlink Checks, Bounded LPT Waves & Atomic Writes
-;; ---------------------------------------------------------------------------
 
 ;; Checks all target output paths of one job for symlinks before dispatching render work.
 (def rs-find-symlink-output (out-dir rel langs) (!fs-ro !try)
@@ -1476,9 +1463,7 @@
     (bind (rest active) (rs-dispatch-initial pids tasks failed (make-map))
       (rs-run-pool-loop rest nw active lang-count job-info (make-map) failed 0))))
 
-;; ---------------------------------------------------------------------------
 ;; Stale Output & Stamp Pruning
-;; ---------------------------------------------------------------------------
 
 ;; Unlinks stale regular non-symlink rendered files inside one <out-dir>/<lang>/<sub-dir> directory.
 (def rs-prune-subdir-loop (sdir sub-dir suffix nsuf entries sources-set) (!fs !try)
@@ -1554,9 +1539,7 @@
       nil)
     nil))
 
-;; ---------------------------------------------------------------------------
 ;; Main Execution Pipeline & CLI Entrypoint
-;; ---------------------------------------------------------------------------
 
 ;; Executes the validated render pipeline: directory setup, racy-git-safe stat hashing, bounded LPT rendering, pruning, and summary.
 (def rs-run-pipeline (jobs langs sources out-dir-raw stamp-dir-raw render-bin force prune quiet derived-root all-p) (!io !fs !exec !actors !try)

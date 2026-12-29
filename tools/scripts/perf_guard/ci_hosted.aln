@@ -1,5 +1,3 @@
-;;; tools/scripts/perf_guard/ci_hosted.aln -- Hosted CI times for Perf-Guard, from finished GitHub Actions runs.
-;;;
 ;;; Turns the GitHub API answers for one run into a ledger line, and takes the median of the newest five usable runs with
 ;;; the same set of jobs. A run is usable only when it is a first attempt on main and every job that the workflow file
 ;;; declares succeeded. Fewer than five usable runs give no value. These numbers warn, they never fail a change.
@@ -23,9 +21,7 @@
   ;; Runs that one value needs.
   (def- window () -> i64 5)
 
-  ;; ===========================================================================
   ;; Declared jobs
-  ;; ===========================================================================
   ;; Joins xs with sep.
   (def- join ((xs (list str)) (sep str) (acc str)) -> str
     (if (null xs) acc (join (cdr xs) sep (if (equal acc "") (car xs) (cat acc sep (car xs))))))
@@ -54,9 +50,7 @@
   ;; Every job that workflow text declares, matrix expanded, as #(id name os needs).
   (def declared-jobs ((text str)) -> (list (vec any)) (decl-loop (cip/job-rows (cip/flatten text)) nil))
 
-  ;; ===========================================================================
   ;; Times and the critical path
-  ;; ===========================================================================
   ;; Number at digits i..j of x, or an error.
   (def- num ((x str) (i i64) (j i64)) -> i64
     (let ((d (sub x i j))) (if (s/digits-p d) (s/parse-uint d) (error (cat "unreadable time " x)))))
@@ -110,9 +104,7 @@
   ;; Digest of the set of jobs. Only runs with the same digest are compared.
   (def- jobset ((jobs (list (vec any)))) -> str (s/bytes-to-hex (sha256 (join (s/sort-strings (job-lines jobs nil)) "\n" ""))))
 
-  ;; ===========================================================================
   ;; Is a run usable?
-  ;; ===========================================================================
   ;; Result that a job must have: docs-fast runs only for pushes that skip the rest.
   (def- want-result ((id str)) -> str (if (equal id "docs-fast") "skipped" "success"))
   ;; First job of ran with a bad result, as "job failed: name", or "". ids maps names to job ids.
@@ -153,9 +145,7 @@
            (r2 (if (and (equal r1 "") (not (equal c "success"))) (cat "run " c) r1)))
       (if (not (equal r2 "")) (vec r2 nil) (let ((p (pair-up decl (by-name ran (make-map)) nil))) (vec (at p 1) (at p 0))))))
 
-  ;; ===========================================================================
   ;; Ledger lines
-  ;; ===========================================================================
   ;; JSON string literal.
   (def- q ((x str)) -> str (cat "\"" (js/json-escape x) "\""))
   ;; Quoted elements of xs.
@@ -214,9 +204,7 @@
   (def- decode-all ((ps (list str)) (acc (list any))) -> (list any)
     (if (null ps) acc (decode-all (cdr ps) (cons (decode (car ps) "the jobs") acc))))
 
-  ;; ===========================================================================
   ;; Reading the ledger
-  ;; ===========================================================================
   ;; String elements of a JSON array.
   (def- strs ((xs (list any)) (acc (list str))) -> (list str)
     (cond ((null xs) (reverse acc)) ((stringp (car xs)) (strs (cdr xs) (cons (car xs) acc))) (t (error "expected strings"))))
@@ -315,9 +303,7 @@
       (if (and (pairp rs) (not (has (car rs) (at sp 2)))) "no value: the runs have no job macos-arm64"
         (cat "no value: " (str (len rs)) " of " (str (window)) " usable runs"))))
 
-  ;; ===========================================================================
   ;; Baselines
-  ;; ===========================================================================
   ;; Run ids of rs.
   (def- ids-of ((rs (list any)) (acc (list str))) -> (list str)
     (if (null rs) (reverse acc) (ids-of (cdr rs) (cons (str (js/jget-int (car rs) "run_id" 0)) acc))))

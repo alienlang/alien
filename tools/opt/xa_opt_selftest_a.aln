@@ -1,9 +1,4 @@
-;;; xa_opt_selftest_a.aln -- alien-opt shard 7: the first half of the --self-test suite.
 ;;; Concatenated after xa_opt_lean.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
-
-;;; ============================================================================
-;;; Section 9: Comprehensive Self-Test Suite (--self-test)
-;;; ============================================================================
 
 ;; Print a [PASS]/[FAIL] line for one self-test check and return its boolean outcome.
 (def xao-st-report (name ok detail) !io

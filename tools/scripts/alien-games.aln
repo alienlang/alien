@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/alien-games.aln -- AlienGames dev & hot-reload CLI.
 ;;; Usage:
 ;;;   ./tools/scripts/alien-games.aln build [saucer_breaker|livec|site] [--opt O1|O2]
 ;;;   ./tools/scripts/alien-games.aln check-reload

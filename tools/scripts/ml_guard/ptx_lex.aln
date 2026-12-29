@@ -1,5 +1,3 @@
-;;; tools/scripts/ml_guard/ptx_lex.aln -- Lexical, UCN/UTF-8 identifier, C11 trigraph, and PTX frontier primitives.
-;;;
 ;;; Pure, zero-I/O lexer module imported by tools/scripts/ml_guard/ptx_scan.aln.
 
 (module ml_guard.ptx_lex

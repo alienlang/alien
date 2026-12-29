@@ -1,4 +1,3 @@
-;;; tools/link/xa_xao_xu.aln -- alien-link Wave-T18E transport records: parameterized impls and trait default methods.
 ;;; Concatenated ahead of the linker shards by the Makefile `XAO_LINKER_MODULES` rule (after xa_xao_t15.aln), so it
 ;;; shares the linker's single compilation unit and type aliases. The compiler side is src/comp/traits/xa_comp_traits_xu.aln.
 ;;; Records (docs/WAVE-T15-DESIGN.md Section 3.5):
@@ -229,8 +228,6 @@
       ((or (equal h "__xa_pimpl_meta") (equal h "__xa_pimpl_none")) (cons "pimpl" (cat (nth 1 f) (cat " at " (nth 2 f)))))
       (t (cons "tdef" (cat (nth 1 f) (cat " method " (nth 2 f))))))))
 
-;;; ---- manifest-wide consistency ------------------------------------------------------------
-
 ;; Mangled method names of the impl records of one trait in one unit's metadata texts.
 (def xal-xu-impl-names ((ms xal-StrList) (tlow str) (acc xal-StrSet)) -> xal-StrSet
   (if (null ms)
@@ -438,8 +435,6 @@
 (def xal-xu-coherence ((n i64) (imap xal-IdxVecMap) (paths xal-StrList))
   (let ((e (xal-t15-overlap-check 0 n imap paths nil)))
     (if e e (xal-xu-check 0 n imap paths (xal-xu-all-targets 0 n imap nil) (xal-xu-trait-map 0 n imap (map))))))
-
-;;; ---- self-test ------------------------------------------------------------------------------------
 
 ;; Wave-T18E linker checks: well-formed transport and refusal records accepted and forged ones rejected (slot counts,
 ;; components, template names of another impl or trait, private links outside the owning module, a mismatched owner,

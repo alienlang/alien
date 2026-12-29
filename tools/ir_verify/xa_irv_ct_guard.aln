@@ -1,5 +1,3 @@
-;;; tools/ir_verify/xa_irv_ct_guard.aln -- Guards that keep a passing `--ct-check` meaningful
-;;;
 ;;; 1. An `i64-vec-ecc` call on secret lanes runs a small program. The call summary covers its memory addresses only, so
 ;;;    the opcodes are checked here: variable-time ones are for public scalars.
 ;;; 2. A spec must name a function that uses each of its secret parameters. Otherwise it checks no code that depends on it,

@@ -1,7 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/oss_hygiene/gate_ip_test.aln -- Proves that check_pre_push.aln itself bars
 ;;; corporate addresses and hostnames, in the index and in every commit a push introduces.
-;;;
 ;;; The cases run the whole gate on a small scratch repository, because wiring is the thing
 ;;; under test here and a unit call couldn't show that either mode reaches the shared check.
 ;;; Fixtures come from byte codes, since spelling one out would fail the check being proved.

@@ -1,11 +1,8 @@
-;;; tools/alien_cli/xa_cli_opt_notes.aln -- Structured optimization-bailout diagnostics (--opt-notes, Layer 2)
 ;;; Shard of tools/xa_cli.aln (concatenated via Makefile CLI_MODULES right after xa_cli_warn_unreach.aln).
 ;;; Design inspiration credit: anthropics/rattle (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 ;;; 100% clean-room pure Alien implementation.
 
-;;; ============================================================================
 ;;; 1. CLI Flag Parsing, Normalization & Pre-Dispatch Conflict Validation
-;;; ============================================================================
 
 ;; Print `--opt-notes*` and `--fail-on-opt-fallback` usage lines (called by `xac-print-help`).
 (def xac-on-print-help () !io
@@ -175,9 +172,7 @@
          "--opt-notes requires --file <path> or --aln-manifest <path>")
         (t nil)))))
 
-;;; ============================================================================
 ;;; 2. Comment-Span `;; @opt-hot` Annotation Scanner
-;;; ============================================================================
 
 ;; True when comment text `txt` (starting at `;`, CR stripped at CRLF) matches `^[ \t]*;+[ \t]*@opt-hot([ \t]+.*)?$`.
 (def- xac-on-hot-cmt-p ((txt str)) -> bool
@@ -326,9 +321,7 @@
           ar
           (cons t (cons (cdr ar) (xac-on-collect-scanned-defs tops nil defs-acc))))))))
 
-;;; ============================================================================
 ;;; 3. Wire-Frame Parser & Strict Validator (M .. E)
-;;; ============================================================================
 
 ;; Decode one ASCII hex digit byte into `0..15`, or `-1` if invalid.
 (def- xac-on-hex-val ((c i64)) -> i64
@@ -663,9 +656,7 @@
                (t (let ((br (xac-on-parse-body (cdr lines) m nil nil nil nil nil nil nil nil 0 0 0 0 0 0 0 0)))
                     (if (null (car br)) br (xac-on-validate-frame (cdr br)))))))))))))
 
-;;; ============================================================================
 ;;; 4. Actionable Cause Catalog, Raw-Byte Merge Sort & UTF-8-Aware JSON Encoder
-;;; ============================================================================
 
 ;; Map every closed pass reason_code to a concise, actionable cause string.
 (def xac-on-cause-for ((code str)) -> str
@@ -857,9 +848,7 @@
 (def xac-on-json-str ((s str)) -> str
   (xac-on-json-esc-loop s 0 (len s) (xac-on-valid-utf8-p s) nil))
 
-;;; ============================================================================
 ;;; 5. Incarnation-Exact Epoch Graph, Source-Reserved Seeding & Sink-Split Shards
-;;; ============================================================================
 
 ;; Node key string `"<inc_id>@<epoch>"`.
 (def- xac-on-nk ((id i64) (ep i64)) -> str (cat (str id) "@" (str ep)))
@@ -1440,9 +1429,7 @@
     (let ((e (car is)))
       (xac-on-rev-real-m (cdr is) (put m (cat (xac-on-nk (at e 2) (at e 3)) ">" (xac-on-nk (at e 0) (at e 1))) t)))))
 
-;;; ============================================================================
 ;;; 6. Complete Report Builder (Rules 1-3, Linear O(S+R) Bucket Ordering & Rendering)
-;;; ============================================================================
 
 ;; True two-pass O(S + R) counting-bucket ordering over canonical dense symbol IDs `0..S-1`:
 ;; Pass 1 distributes pairs into `b-by-r[rid]` and `b-by-l[lid]`, Pass 2 scans `S-1..0` once for `by-left` and once for `by-right`
@@ -1814,9 +1801,7 @@
       (xac-on-build-tstatus (cdr ps) sym-id by-t svec
         (cons (vec tnm tid (cdr p) (xac-on-ids-to-names iids svec nil) iids) acc)))))
 
-;;; ============================================================================
 ;;; 7. Deterministic Schema-v1 JSON & Human-Readable Renderers
-;;; ============================================================================
 
 ;; Serialize a string list as a JSON array of escaped string literals.
 (def- xac-on-json-str-arr ((xs xac-StrList) (first bool) (acc xac-StrList)) -> str
@@ -1941,9 +1926,7 @@
           (t
            (progn (xac-safe-unlink tmp) (cons nil (cat "could not publish --opt-notes-out: " out-p)))))))))
 
-;;; ============================================================================
 ;;; 8. Phase A/B Authoritative Protection, Thin-Archive Expansion & Symlink Walk
-;;; ============================================================================
 
 ;; Validate Apple `<out>.dSYM` bundle path: allows clean pre-existing directory while rejecting regular-file/unsafe paths.
 (def xac-validate-dsym-path ((p str)) -> any (!fs-ro !try)
@@ -2505,9 +2488,7 @@
         (if (null (get opts "json")) (xac-write-stderr rhum) nil)
         (cons t rjson)))))
 
-;;; ============================================================================
 ;;; 9. Compile-Time Context Setup, Sidecar Staging & Post-Compile/Link Gate
-;;; ============================================================================
 
 ;; Read manifest member paths splitting on CR (13) or LF (10); `dir-fb-p` enables descriptor-dir fallback (dup/DWARF) vs CWD-only (compiler).
 (def- xac-on-manifest-members-ex ((man-p str) (literal-p bool) (dir-fb-p bool)) -> xac-StrList (!fs-ro !try)

@@ -1,11 +1,8 @@
-;;; tools/ci/ci_ml_parts.aln -- The parts of `make test-ml-cpu`, as tests/ml/run_ml_tests.aln defines them.
 ;;; ci_coverage.aln requires each of them once in the workflow, so a number that is not the one of the runner would leave tests
 ;;; unrun. It is read from the forms of the runner, before macros are expanded, so a comment or a string cannot give one.
-;;;
 ;;; The name section-parts may stand in those forms only as `(def- section-parts () -> TYPE '(("cpu" . N) ...))`, once and at top
 ;;; level, and in calls `(assoc KEY (section-parts))`. At any other place it could define or hide the name, so there is no list of
 ;;; the ways to do that. A call `(section-parts)` elsewhere is refused too, because a parameter list looks the same.
-;;;
 ;;; This finds mistakes before a push. What the forms do not show, like an `assoc` of the runner's own or a macro around such a call,
 ;;; fails when the job runs: `make test-ml-cpu` hands ML_TEST_TAIL to the runner, which compares it with the parts that it has.
 

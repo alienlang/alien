@@ -1,11 +1,5 @@
-;;; xa_fuzz_t18.aln -- Wave-T18 Pillar A Opt-In Fuzz Family (Records, Type Patterns, Typed Matches)
-;;;
 ;;; Pure deterministic generator, grammar/parser validator, curated suite, and AArch64 differential
 ;;; helper for the opt-in `t18a` fuzz family. Concatenated before tools/xa_fuzz.aln via FUZZ_MODULES.
-
-;;; ============================================================================
-;;; Section 1: Family Registry & Pools
-;;; ============================================================================
 
 ;; Check whether a CLI `--family` argument names a supported opt-in fuzz family (`t18a`, `t21c`, or `a64`).
 (def- xaf-t18-valid-family-p ((fam str)) -> bool
@@ -40,10 +34,6 @@
   (if (and (fx> (len kw) 1) (fx= (at kw 0) 58))
     (sub kw 1 (len kw))
     "k"))
-
-;;; ============================================================================
-;;; Section 2: Sub-Generator A -- Random Closed & Open Records (With/Without Defaults)
-;;; ============================================================================
 
 ;; Emit the match-rec-dflt function exercising closed record patterns with defaults, puns, and optional guard.
 (def- xaf-t18a-emit-rec-dflt ((ka str) (kb str) (kc str) (lit-a str) (d1 str) (d2 str) (d3 str) (w1 str) (use-guard bool)) -> str
@@ -139,10 +129,6 @@
                                         "\n")))
                                 (values s14 src)))))))))))))))))
 
-;;; ============================================================================
-;;; Section 3: Sub-Generator B -- Random Unions with Type & Record Patterns
-;;; ============================================================================
-
 ;; Build the union member list, typed match arms, and probe expressions for a randomized union mask.
 ;; Ordering enforces static admissibility and reachability: i64 before int, SPt before (vec i64),
 ;; distinct singleton-discriminated records, and optional residual binder on trailing str.
@@ -236,10 +222,6 @@
                                   "\n")))
                       (values s8 src))))))))))))
 
-;;; ============================================================================
-;;; Section 4: Sub-Generator C -- Multi-ADT + nil + Records + Binding Forms
-;;; ============================================================================
-
 ;; Synthesize a randomized T18A program mixing two ADTs, nil, records, type patterns, and if-some/when-some/if-match/when-match.
 (def- xaf-t18a-gen-adt-bind ((seed i64)) -> (values i64 str)
   (bind (s1 w1) (xaf-rng-pick-or seed (xaf-t18a-int-pool) "2")
@@ -304,10 +286,6 @@
         (0 (xaf-t18a-gen-records s1))
         (1 (xaf-t18a-gen-union-match s1))
         (else (xaf-t18a-gen-adt-bind s1))))))
-
-;;; ============================================================================
-;;; Section 5: Curated Wave-T18A Regression Cases
-;;; ============================================================================
 
 ;; Return the deterministic curated T18A cases covering T18A-CONTRACT worked examples and edge semantics.
 (def xaf-t18a-curated-cases () -> (list (tuple i64 str str))
@@ -392,10 +370,6 @@
           "        (err-p (xa-try (lambda () (describe-any 'q))))"
           "        (err-p (xa-try (lambda () (describe-any (* 1152921504606846976 4)))))))")
         "\n"))))
-
-;;; ============================================================================
-;;; Section 6: Pure T18A Parser & Grammar Validator (With Feature Coverage Counters)
-;;; ============================================================================
 
 ;; Check whether a parsed datum is a keyword symbol (symbol whose name starts with ':').
 (def- xaf-t18a-kw-sym-p ((x any)) -> bool
@@ -795,10 +769,6 @@
                              " pun=" (str (get-or st2 "pun" 0))))
                  0)))))))))
 
-;;; ============================================================================
-;;; Section 7: Optional AArch64 Differential Verification (Mode 6 / t18a)
-;;; ============================================================================
-
 ;; Locate an executable qemu-aarch64 (or qemu-aarch64-static) via owner-verified $HOME dirs or PATH, or nil if absent.
 (def xaf-t18a-resolve-qemu () -> (? str) (!fs-ro !exec !try)
   (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for n in qemu-aarch64 qemu-aarch64-static; do for d in \"$HOME/.local/bin\" \"$HOME/bin\"; do c=\"$d/$n\"; if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"$d\" && chk \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done; done ;; esac ;; esac; for n in qemu-aarch64 qemu-aarch64-static; do p=$(command -v \"$n\" 2>/dev/null || true); case \"$p\" in /*) if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi ;; esac; done")
@@ -855,10 +825,6 @@
                          ((not (equal (xaf-trim out2) expected))
                           (cat case-id " AArch64 -O2 mismatch: O1=" expected " A64_O2=" (xaf-trim out2)))
                          (t nil))))))))))))))
-
-;;; ============================================================================
-;;; Section 8: Self-Contained Opt-In CLI Selector & Differential Runner
-;;; ============================================================================
 
 ;; True when `a` is an alien-fuzz CLI option that consumes the immediately following token as its value.
 (def- xaf-t18-val-flag-p ((a str)) -> bool

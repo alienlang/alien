@@ -1,4 +1,3 @@
-;;; tools/ir_verify/xa_ir_verify_r2_03.aln -- R2-03 Address Provenance Tracking & Negative MIR Cases
 ;;; Concatenated before tools/xa_ir_verify.aln into build/xa_ir_verify_all.aln (Makefile IR_VERIFY_MODULES).
 
 ;; Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts)))
@@ -906,8 +905,6 @@
       (if (and (fx>= hb 0) (not (has in-m hb)))
         (xav-t2-seed-x64-addr-blks imap (fx+ i 1) n l2b (put in-m hb (vec 0 (map) 1)) (cons hb wl))
         (xav-t2-seed-x64-addr-blks imap (fx+ i 1) n l2b in-m wl)))))
-
-;;; ---- Incoming MIR-verified fixnum TC extra-arg tracking (fpm key 43), gc-lo, and x86-64 fxpar analysis ----
 
 ;; Incoming proven-fixnum TC extra-arg bitmask `fpm[43]` (bits `0..31` = `gs:[512+8*k]`).
 (def xav-fpm-efx ((fpm xai-fp-map)) -> i64
@@ -2218,8 +2215,6 @@
                        nil mir-fns)))
             (values kord cyc callers im)))))))
 
-;;; ---- Sound CFG-Based `cb-ret` + `cb-req` Interprocedural Analysis ----
-
 ;; Build label->block-index map & block ranges `bmap` (`vec` of `(start . end)`) for a MIR instruction vector `iv`.
 (def- xav-s-cfg-split-loop ((iv vec) (i i64) (n i64) (is-x64 bool) (bs i64) (bacc list) (l2b xai-str-int-map))
   -> (values vec xai-str-int-map)
@@ -2832,8 +2827,6 @@
          (let* ((v (get m0 (get rsl d))) (f1 (put f 49 (fxor (get-or f 49 0) (xav-bitm d)))) (lb (get-or f1 61 nil)))
            (if (fx< v 2) f1 (put f1 61 (put (if (mapp lb) lb (map)) d (fx- v 1))))))
         (t f)))))
-
-;;; ---- Pure-MIR A-CSP 8-byte alignment (`a8`) step & memory transfer ----
 
 ;; True when `ins` produces an 8-byte-aligned result into GPR `d` (0..30) from pre-state `gm0` (zero AIR trust).
 (def- xav-a64-csp-mir-a8-alu-p ((ins list) (gm0 i64) (d i64)) -> bool

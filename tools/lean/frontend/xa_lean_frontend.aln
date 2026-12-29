@@ -1,8 +1,5 @@
-;;; xa_lean.aln -- 100% Pure-by-Default Native Alien -> Lean 4 Mechanized AST Extractor
-;;;
 ;;; Pure by default: ZERO defvar, ZERO setq, ZERO while, 100% tail-recursive loops.
 ;;; Disjoint xal-* helper namespace + exported (xa-cli-main) returning 0 on ok / 1 on error.
-;;;
 ;;; SOUNDNESS POLICY (model fidelity vs the compiled runtime)
 ;;;   The Lean prelude models Alien values as the inductive `AVal`.  A theorem proved about the model is a
 ;;;   statement about the shipped binary only if every modelled builtin computes the SAME value as the
@@ -66,10 +63,6 @@
 ;;;      Module-scoped `(trait ...)` and `(impl ...)` are fully modelled, never failed closed.
 ;;;   7. Reader.  The extractor reads source with the builtin `parse-lisp` -- the compiler's own reader -- never a
 ;;;      private re-implementation (`|...|` escaped symbols, string escapes, case folding all agree by construction).
-
-;;; ============================================================================
-;;; Section 1: Pure Macros, I/O, String, Integer, Path & List Utilities
-;;; ============================================================================
 
 ;; Hygienic Result short-circuiting binders for (cons t val) / (cons nil err)
 (defmacro xal-let-ok (bnds &rest body)
@@ -310,10 +303,6 @@
 (def (xal-vec-to-list a) ((v (vec a))) -> (list a)
   (xal-vec-to-list-loop v (fx- (len v) 1) nil))
 
-;;; ============================================================================
-;;; Section 2: Pure Tail-Recursive S-Expression Parser (with #(...) & quote)
-;;; ============================================================================
-
 ;; Source reader.  The extractor MUST read a program exactly as the compiler does, so it uses the builtin `parse-lisp`
 ;; (the compiler's own reader: `|...|` escaped symbols, string escapes, `#(..)`, quote/quasiquote chains, dotted tails,
 ;; ASCII case folding of symbols) instead of a private re-implementation; a re-implementation drifted (it did not know
@@ -459,10 +448,6 @@
        (cons nil "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"))
       ((xal-has-non-utf8-p (list (at r 1))) (cons nil (xal-non-utf8-msg)))
       (t (cons t (at r 1))))))
-
-;;; ============================================================================
-;;; Section 3: Static Purity Verifier (Refuses defvar / setq Everywhere)
-;;; ============================================================================
 
 ;; Pushes right-hand-side expressions of let-style bindings onto a traversal worklist.
 (def xal-push-bind-vals (binds stk)
@@ -1208,10 +1193,6 @@
         (t
          (let ((hd (car expr)))
            (xal-check-pure-call-head hd expr bnd rem ctx allowed effects vmap tmap epset)))))))
-
-;;; ============================================================================
-;;; Section 3b: Typed Signature, Defstruct & Data ADT Parsers
-;;; ============================================================================
 
 ;; Lists collection type names that permit Alien's linear-ownership '!' prefix (e.g. !map, !vec).
 (def xal-bang-base-p (s)

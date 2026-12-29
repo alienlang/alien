@@ -642,10 +642,8 @@
                    "deep-match(:when/nested-O1-jtbl/OR+5 rejects)+module/import(single+multi+util.math+diamond+--lib-dir+--auto-xao+14 rejects)+"
                    "parse-lisp(AOT/JIT/sandbox fuel+mem+AST bounds)+dup-param/let/case/stdlib-redef rejects(AOT/JIT/sandbox/--eval-fast) OK")))))))
 
-;;; ============================================================================
 ;;; Section 14h: Phase 19 -- runtime/compiler parity fixes (vector literals, JIT stdlib, dynamic f64,
 ;;; tail-position apply, f32-vec accumulation, raw i64 struct errors, malformed special forms)
-;;; ============================================================================
 
 ;; Generate a space-separated `i .. n-1` integer sequence for large literal/call fixtures.
 (def xat-p19-nums (i n acc)
@@ -1082,11 +1080,9 @@
                "tail-position apply(1M iterations)+f32-vec f64 accumulation(len 0..300)+raw-i64 struct errors+"
                "malformed special forms(AOT/JIT/sandbox/--eval-fast) OK")))))
 
-;;; ============================================================================
 ;;; Section 14i: Phase 20 -- adversarial-review runtime fixes: dynamic boxed-f64 comparison/arithmetic register contract
 ;;; (-O1 branch codegen keeps operands in r8..r11), per-thread error-message buffers, sandbox FIFO opens, procfs reads,
 ;;; --gc-size mapping failures, and xa-try stack-overflow labelling
-;;; ============================================================================
 
 ;; Generate space-separated `a1 a2 ...` parameter names for the 200-arg TLS error-buffer test.
 (def xat-p20-params (i n acc)
@@ -1237,9 +1233,7 @@
       "(def p21-deep-map () (len (map-keys (map (p21-nestm 20000 2) 1 (p21-nestm 3 1) 2 (p21-nestm 4 7) 3 (put (map) \"a\" 2) 4))))")
     "\n"))
 
-;;; ============================================================================
 ;;; Phase 21: canonical, deterministic (map-keys m) order (HashDoS seed stays random per process)
-;;; ============================================================================
 
 ;; Return the 14 `(entry-fn expected-output)` pairs for Phase 21 canonical `map-keys` verification.
 (def xat-p21-calls ()
@@ -2162,13 +2156,10 @@
           (cat "canonical map-keys order (mixed/nested/map keys, 200000-deep lists, 20000-deep maps)+builtin-shadowing immunity+slice/f64 key speed+3 repeated runs+-O1/-O2/GC64K/JIT/evaluator parity+"
                "sandbox order/fuel/memory metering+100k keys+per-process random hash seed OK")))))
 
-;;; ============================================================================
-;;; Section 14b: Regression corpus (tests/regress/**/NAME.aln, found recursively, each with NAME.expected beside it)
 ;;;   First line of NAME.aln:  ;; regress: modes=o1,o2,gc64k,eval   (any subset)
 ;;;   (`notc` reruns a value case with --no-typecheck at x86-64 and AArch64 -O1/-O2; see xat-rg-exec-notc)
 ;;;   NAME.expected: exact first output line of `bin --call main`, or
 ;;;   `COMPILE-ERROR: <substring>` (compilation must fail with that substring).
-;;; ============================================================================
 
 ;; Return the first line of a string with trailing LF/CR stripped.
 (def xat-first-line (s)
@@ -2255,7 +2246,6 @@
         (xat-rg-collect-loop (cdr rs) errs logs)
         (xat-rg-collect-loop (cdr rs) (cons (car r) errs) (cons (cdr r) logs))))))
 
-;;; ---- AArch64 parity mode (a64) ----
 ;;; A case header naming any x86-64 compiled mode (o1, o2, gc64k) and not a64 also runs a64 (cross-target parity is
 ;;; the point); the pseudo-token `noa64` opts a case out. The a64 unit mirrors the header's o2 and gc64k modes.
 
@@ -2970,10 +2960,6 @@
                     (bind (rem pend active) (xat-rg-dispatch-init pids units 0 (map))
                       (xat-rg-pool-loop rem pend nw (map) active)))))))
         (xat-rg-aggregate prep res-map td t0 (fx> (xat-skip-count td) sk0))))))
-
-;;; ============================================================================
-;;; Section 15: CLI Argument Parser & Exported Standalone Entry Point
-;;; ============================================================================
 
 ;; Construct the default test-runner configuration map (paths, jobs=16, all 24 phases).
 (def xat-default-cfg ()

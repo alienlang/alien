@@ -1,4 +1,3 @@
-;;; tools/scripts/make_cache_macros.aln -- Definitions of the cache macros in the Makefile, for check-test-hygiene.aln
 ;;; Usage: (import make_cache_macros :as mcm)   ; with --lib-dir tools/scripts
 ;;; SCRIPT_CACHE_SH, CACHE_SH, CACHE_PORTABLE_SH and CACHE_OS_SH each need exactly one definition that is active on a given
 ;;; host. This reads the Makefile as text and starts no process.

@@ -1,5 +1,3 @@
-;;; xa_render_py_js_ts_rust_forms.aln -- Python / JS / TS / Rust statement and top-level renderer
-;;;
 ;;; Shared tail-recursive statement rendering, runtime helpers, and emission of functions and structs.
 
 ;; Emit the Python float bridge. FastTwoSum and round-to-odd leave only one binary32 rounding.
@@ -162,10 +160,6 @@
     ((equal lang "py") (xar-py-fpx-prelude used))
     ((equal lang "rust") (xar-rust-fpx-prelude used))
     (t (xar-js-fpx-prelude used (equal lang "ts")))))
-
-;;; ============================================================================
-;;; Section 7: Tail-Recursive Statement & Top-Level Form Renderer
-;;; ============================================================================
 
 ;; Format paired `(name, optional-type)` lists as `<pfx><name>: <ty|dflt><sfx>` joined by `jsep`.
 (def- xar-pjtr-m-fmt-fields (fs ts (dflt str) (pfx str) (sfx str) (jsep str) (acc xar-StrList)) -> str
@@ -1290,10 +1284,6 @@
          (let ((estr (xar-render-expr cur env stbl lang)))
            (bytes-concat (reverse (cons (xar-emit-ret-str estr mode lvl lang) acc)))))))))
 
-;;; ============================================================================
-;;; Section 8: Top-Level Form Renderer (defun, defstruct, defvar, export)
-;;; ============================================================================
-
 ;; Unwrap a typed `&rest` annotation to the per-element type every target's variadic syntax expects:
 ;; a bare type alias is expanded first (so `(type Ids (list i64))` yields `i64`, never `Vec<Ids>`),
 ;; `(list T)`, `(vec T)`, and `(pvec T)` yield `T`, and a bare or empty sequence annotation yields
@@ -1825,8 +1815,6 @@
       (cat "pub fn " (xar-sanitize-ident make-raw "rust" kw) tgen
         "(" (xar-pjtr-m-fmt-fields fnames ftypes "Val" "" "" ", " nil) ") -> " cname tgen " {\n"
         "    " cname " {" (if (null fnames) "" (cat " " (string-join fnames ", ") " ")) "}\n}\n\n"))))
-
-;; ---- Wave-T9C lightweight traits, impls & monomorphic forwarders (Python / JS / TS / Rust) ----
 
 ;; Scoped symbol table and rendered spelling of a trait's type variable: inside a Rust trait it is
 ;; `Self`, every other target binds it to a PascalCase type parameter. Keep top-level `(fn ...)`

@@ -1,5 +1,3 @@
-;;; tools/tv/tv_witness_s1.aln -- Untrusted-Data Stage 1 Witness Synthesizer (O(F) hash-set lookup!)
-
 (module tv_witness_s1
   (import str :as s)
   (export synth-stage1-witness)

@@ -1,10 +1,7 @@
-;;; xa_fmt_t18.aln -- Wave-T18 Pillar A formatting, binder discovery, and self-tests for alien-fmt:
 ;;; `(record ...)` patterns (one line when <= 88 cols, else one field per line), `(: p T)` on one line,
 ;;; `if-some`, `when-some`, `if-match`, `when-match`, and Section 2.5.7 binder/default discovery.
 
-;;; ============================================================================
 ;;; T18.1 Pattern Classification & Binder Extraction
-;;; ============================================================================
 
 ;; True when CST node `nd` is the keyword symbol `:opt`.
 (def- xaf-t18-opt-kw-p (nd) -> bool
@@ -81,9 +78,7 @@
     bound
     (xaf-t18-copy-specials (cdr names) pv (if (has pv (car names)) (put bound (car names) t) bound))))
 
-;;; ============================================================================
 ;;; T18.2 Pattern & Binding-Form Transforms and Emitters
-;;; ============================================================================
 
 ;; Construct a rebuilt record pattern CST node tagged `'type-rec` (reuses the 88-col inline/per-field emitter).
 (def- xaf-t18-mk-rec-pat-node (items trail)
@@ -369,9 +364,7 @@
            (t
             (xaf-emit-close (cat "(" hd-s "\n" (xaf-emit-lines-loop src args (fx+ col 2) nil)) trail (fx+ col 2)))))))))
 
-;;; ============================================================================
 ;;; T18.3 Macro Discovery Walkers (Defaults as Expressions & New Binders)
-;;; ============================================================================
 
 ;; Alpha-normalizes record default expressions inside `pat` under enclosing `rmap`, stripping non-default spans.
 (def xaf-t18-disc-alpha-pat (pat rmap used-orig gcnt)
@@ -627,9 +620,7 @@
                   (xaf-disc-extract-items (cdr (cddr tits)) (cdr (cddr nits)) gs-map b2 hm1))))))))
       (t (xaf-disc-extract-items tits nits gs-map cur-b hmap)))))
 
-;;; ============================================================================
 ;;; T18.4 Wave-T18 Self-Test Suite (Formatting, Idempotence, Discovery, Bad Heads)
-;;; ============================================================================
 
 ;; Self-test part 1: record patterns (inline when <= 88 cols, wrapped one field per line when long),
 ;; `(: p T)` kept on one line, and idempotence on Contract Section 7 examples.

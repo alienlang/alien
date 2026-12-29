@@ -1,9 +1,4 @@
-;;; xa_fmt_emit.aln -- alien-fmt shard 3: comment-preserving span-reindenting emitter.
 ;;; Concatenated after xa_fmt_fold.aln into build/xa_fmt_all.aln (Makefile FMT_MODULES).
-
-;;; ============================================================================
-;;; Section 5: Comment-Preserving Span-Reindenting Emitter
-;;; ============================================================================
 
 ;; Scan string literal state across [i, end)
 ;; Tail-recursive counter for leading ASCII spaces on a line.
@@ -1201,9 +1196,6 @@
        (values nil "internal error: rewritten output altered byte-0 shebang prefix" nil))
       (t (values t t out)))))
 
-;;; ============================================================================
-;;; Section 5c: Structural Indentation Canonicalization
-;;; ============================================================================
 ;;; The flattening passes copy untouched forms byte for byte, so on their own they never repair indentation and a
 ;;; mis-indented definition passed `--check`. This pass moves a fixed set of structural positions to the columns the
 ;;; emitter itself writes: a line-leading top-level form or comment starts at column 0; a line-leading item or comment

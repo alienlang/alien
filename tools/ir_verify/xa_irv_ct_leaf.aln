@@ -1,6 +1,3 @@
-;;; ============================================================================
-;;; Section 13c: Machine-Code Constant-Time Leaf Auditor (alien-ir-verify --ct-leaf)
-;;; ============================================================================
 ;;; The hand-emitted hardware crypto leaves (src/xa_comp_aead_x64.aln, src/comp/xa_comp_aead_a64.aln, the SHA-256 leaves
 ;;; of src/xa_comp_mod_tramp.aln and src/be/a64/xa_be_a64_prog_a.aln) bypass the MIR CT-taint levels, so this auditor
 ;;; decodes their actual machine code (the bytes of each leaf's STT_FUNC symbol in a `-g` ELF, or a raw hex stream)
@@ -123,9 +120,7 @@
         ((or (fx= v 0) (fx= (xcl-k v) 3)) 0)
         (t 1)))
 
-;;; ---------------------------------------------------------------------------
 ;;; Machine state
-;;; ---------------------------------------------------------------------------
 
 ;; Value of register key k.
 (def xcl-rv (st (k i64)) -> i64 (i64-vec-ref (at st 0) k))
@@ -234,9 +229,7 @@
              (and (fx= (map-len ma) (map-len mb))
                   (map-fold (lambda ((ok bool) (k i64) (va i64)) -> bool (and ok (has mb k) (fx= va (get mb k)))) t ma))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Memory model
-;;; ---------------------------------------------------------------------------
 
 ;; Classify the address of mem: (vec kind lo hi) with kind 0 = stack bytes [lo, hi], 1 = stack at unknown offset,
 ;; 2 = context field lo, 3 = public pointer, 4 = pc-relative global, 5 = secret/verdict address, 7 = clobbered address.
@@ -268,10 +261,6 @@
 (def xcl-call-join (st ks (acc i64)) -> i64
   (if (null ks) acc (xcl-call-join st (cdr ks) (xcl-join acc (xcl-cget st (car ks))))))
 
-;; Value loaded from address class ea with width w; exact 8-byte spills survive only with their cell-only sentinel.
-;; Other reloads normalize via `xcl-norm` (195 -> 131, 54 -> 22, 62 -> 15, 7 -> 4; partial SP loads become X).
-(def xcl-load (st ea (w i64) (pubm bool)) -> i64
-  (xcl-load-ex st ea w pubm 0))
 
 ;; Closed-world TCB load allowlist (`sub == 11`, `TCB_HI`, or `%gs:`) at byte offset `off` with width `w`.
 ;; Only exact 8-byte aligned allowlisted scalar slots return `1` and exact 8-byte aligned pointer slots return their
@@ -345,7 +334,7 @@
      (if (fx= (xcl-buf-load-val d w pk) 131) "load from unlisted or misaligned TC_SAVE_BUF offset forbidden" nil))
     (t nil)))
 
-;; Policy-aware variant of `xcl-load`: enforces exact provenance subkinds for slow trampolines (`pk == 6`) and
+;; Policy-aware load variant: enforces exact provenance subkinds for slow trampolines (`pk == 6`) and
 ;; AArch64 TC save/restore helpers (`pk == 7`) without changing HW leaf (`pk 0..3`) behavior (`sub == 3`).
 (def xcl-load-ex (st ea (w i64) (pubm bool) (pk i64)) -> i64
   (let ((k (at ea 0)))
@@ -449,11 +438,8 @@
          (cm (at st1 1)))
     (vec (at st1 0) (map-fold (lambda (acc (c i64) (cv i64)) (put acc c (xcl-join cv v))) cm cm))))
 
-;; Store v of width w at address class ea: (pair state error-or-nil).
-(def xcl-store (st ea (w i64) (v i64) (sp i64))
-  (xcl-store-ex st ea w v sp 0))
 
-;; Policy-kind variant of `xcl-store`.
+;; Policy-kind store variant.
 (def xcl-store-ex (st ea (w i64) (v i64) (sp i64) (pk i64))
   (xcl-store-pol st ea w v sp (vec pk 0)))
 
@@ -561,7 +547,7 @@
           (if pub-sc (cons st nil) (cons st "pointer/SP value stored to scalar TCB slot"))
           (cons st "store to protected or unlisted TCB offset forbidden")))))))
 
-;; Policy-aware `xcl-store`: strict TCB/TCB_HI/CATCH_REC/GLOBAL/TC_SAVE_BUF/CALLER_FP/ChaCha20/outp separation.
+;; Policy-aware store: strict TCB/TCB_HI/CATCH_REC/GLOBAL/TC_SAVE_BUF/CALLER_FP/ChaCha20/outp separation.
 ;; Clears stale trap FP/SP and save-buffer tokens and enforces the pk == 8 buf[136]/TCB[360] pairing.
 (def xcl-store-pol (st ea (w i64) (v i64) (sp i64) pol)
   (let ((k (at ea 0))
@@ -672,9 +658,7 @@
        (cons st "context/global pointer stored into public-read memory"))
       (t (cons st nil)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Transfer functions
-;;; ---------------------------------------------------------------------------
 
 ;; Join of the values of register keys ks starting from acc (-1 = no value yet).
 (def xcl-jkeys (st ks (acc i64)) -> i64
@@ -719,14 +703,8 @@
        (let* ((c0 (xcl-ckey (at ea 1))) (v0 (xcl-cget st c0)))
          (and (xcl-cs-p v0) (fx= (xcl-cget st (fx+ c0 1)) 62)))))
 
-;; Value read through the load operand of ins (or `none` when it has none), failing closed on secret-indexed
-;; addresses and (for secret-bearing leaves, pubm=nil) stack loads at or above the entry stack pointer
-;; (except exact incoming caller stack-arg slots on 12-arg AEAD C-ABI shims). Probes (pk 0) recover only exact
-;; callee-saved frame slots via `xcl-load-ex` while every other load stays public.
-(def xcl-mload (st ins (pubm bool)) -> (pair i64 any)
-  (xcl-mload-ex st ins pubm nil ""))
 
-;; Policy-aware variant of `xcl-mload`.
+;; Policy-aware masked-load variant.
 (def xcl-mload-ex (st ins (pubm bool) pol (arch str)) -> (pair i64 any)
   (let ((mem (at ins 4)))
     (if (or (null mem) (fx= (at mem 4) 2)) (cons -1 nil)
@@ -788,12 +766,8 @@
               (t nil)))
       nil)))
 
-;; Value of an add-immediate: stack offsets shift, context/global pointers downgrade to M (0) for HW leaves
-;; (or stay C for slow trampolines/TC helpers `pk >= 6` so TCB+imm accesses remain classified as TCB).
-(def xcl-addi-v ((v i64) (imm i64)) -> i64
-  (xcl-addi-v-ex v imm 0))
 
-;; Policy-aware variant of `xcl-addi-v` with strict provenance transitions for TCB/CATCH_REC/GLOBAL/TCB_HI.
+;; Policy-aware add-immediate variant with strict provenance transitions for TCB/CATCH_REC/GLOBAL/TCB_HI.
 (def xcl-addi-v-ex ((v i64) (imm i64) (pk i64)) -> i64
   (cond
     ((fx= (xcl-k v) 5) (xcl-spv (fx+ (xcl-splo v) imm) (fx+ (xcl-sphi v) imm)))
@@ -835,13 +809,8 @@
     ((and (fx>= (xcl-ub a) 0) (fx>= (xcl-ub b) 0)) (xcl-pv (fx+ (xcl-ub a) (xcl-ub b))))
     (t (xcl-norm (xcl-join a b)))))
 
-;; Value of `lea` of mem (materialized RIP-relative or context-derived addresses become M = 0 via xcl-norm/join;
-;; for shims `pk >= 4`, RIP-relative becomes GLOBAL (27), `[TCB + 0x2200/0x10440]` becomes CATCH_REC (19), and
-;; `[CATCH_REC + 32]` becomes unguarded CATCH_REC_NEXT (99) requiring exact bounds guards to promote back to 19).
-(def xcl-lea-v (st mem) -> i64
-  (xcl-lea-v-ex st mem 0))
 
-;; Policy-aware variant of `xcl-lea-v`.
+;; Policy-aware effective-address variant.
 (def xcl-lea-v-ex (st mem (pk i64)) -> i64
   (let* ((b (at mem 0)) (x (at mem 1)) (d (at mem 2))
          (bv (if (fx>= b 0) (xcl-rv st b) 1))
@@ -1065,9 +1034,7 @@
               (nb (if lt (fx- bound 1) bound)) (ua (xcl-ub (xcl-rv st a))))
          (if (fx< bound 0) st (xcl-set st a (xcl-pv (if (fx< ua 0) (xcl-max nb 0) (xcl-min ua (xcl-max nb 0)))))))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Fixpoint over the decoded leaf
-;;; ---------------------------------------------------------------------------
 
 ;; Record error msg at instruction i under category key k: a later message of the same instruction and category
 ;; (from a larger fixpoint state) replaces the earlier one.
@@ -1358,9 +1325,7 @@
       (t (let ((cx1 (put cx "wl" (cdr wl))))
            (xcl-fix (xcl-walk cx1 (fxshr (car wl) 3) (get (get cx1 "st") (car wl)) nil) (fx- fuel 1)))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Decoding pass, leader computation and policies
-;;; ---------------------------------------------------------------------------
 
 ;; Instruction record constructor.
 (def xcl-ins ((n i64) (op i64) dsts srcs mem (tgt i64) (txt str))
@@ -1387,10 +1352,6 @@
       (if (or (fx<= n 0) (fx> (fx+ p n) end)) (vec im om i (cons e errs))
         (xcl-dec-loop code (fx+ p n) end base addr arch (fx+ i 1) (put im i ins) (put om off i) (if (null e) errs (cons e errs)))))))
 
-;; Resolve branch targets (absolute addresses -> instruction indices) and the leader set: (vec im lead errs).
-;; For C-ABI shims (`pk >= 4`), also validates exact-allowlisted external branches and direct `call`/`bl` targets.
-(def xcl-resolve (im om (n i64) (addr i64) (i i64) lead errs)
-  (xcl-resolve-ex im om n addr i lead errs "" (vec 2 0) nil))
 
 ;; Where a composite AArch64 op (slot 10 lists its parts) is modeled in a leaf of `size` bytes and policy kind pk: a
 ;; post-index pair load (25) in HW leaves; a literal load (26) only in probes, only from the runtime's envp slot (the
@@ -1672,9 +1633,7 @@
                    nil)))
     (vec (null errs3) errs3 n nv need-h cx)))
 
-;;; ---------------------------------------------------------------------------
 ;;; x86-64 decoder
-;;; ---------------------------------------------------------------------------
 
 ;; Signed 8-bit and 32-bit immediates at byte q.
 (def xcl-s8 ((code str) (q i64)) -> i64 (let ((b (at code q))) (if (fx>= b 128) (fx- b 256) b)))
@@ -2298,9 +2257,7 @@
             (if (or (and (fx= mm 3) (fx= o 37)) (and (fx= mm 2) (or (fx= o 180) (fx= o 181))))
               (vec-set ins1 3 (xav-append-fast (xcl-vk g l) (at ins1 3))) ins1)))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; ELF symbol extraction, hex utilities and drivers
-;;; ---------------------------------------------------------------------------
 
 ;; Lowercase hexadecimal rendering of a non-negative integer.
 (def xcl-hex ((n i64)) -> str
@@ -2557,9 +2514,7 @@
         (let ((r (xct-zext (xct-or (xcb-reg st (nth 1 ins)) av) 32)))
           (values c2 (xcb-set-flags (xcb-set st (nth 1 ins) r) (xct-s r) nil) 0 nil))))))
 
-;;; ============================================================================
 ;;; Raw Typed Alien-S Tier-2 Incoming / Outgoing / Tailcall Verification
-;;; ============================================================================
 
 ;; True when alist `xs` of `(slot . dst)` contains `(j . dst)`.
 (def- xav-raw-s-pair-in-p (xs (j i64) (dst i64)) -> bool

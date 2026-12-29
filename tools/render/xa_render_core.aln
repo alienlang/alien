@@ -1,13 +1,7 @@
-;;; xa_render_core.aln -- Shared macros, I/O, parser and identifier mangling
-;;;
 ;;; First in `RENDER_MODULES`, so the common macros are available to all later shards.
 
 (import surface.sexpr :as sx)
 (import surface.alien_h :as ah)
-
-;;; ============================================================================
-;;; Section 1: Pure Macros, I/O, String, List, Path & Formatting Utilities
-;;; ============================================================================
 
 ;; Hygienic 3-way language dispatch (evaluates lang once): py | js/ts | rust.
 (defmacro xar-lang-case (lang py-expr js-expr rs-expr)
@@ -589,7 +583,6 @@
 (def xar-escape-str ((s str)) -> str
   (xar-escape-str-loop s 0 (len s) 0 nil))
 
-;; ---- non-UTF-8 string bytes -------------------------------------------------------------------------------------
 ;; Alien strings are byte strings. Python/JS/TS/Rust source must be valid UTF-8, so every byte of the rendered text that
 ;; is not part of a well-formed UTF-8 sequence is written as an escape: Python/JS/TS use the surrogateescape convention
 ;; the views' al_* helpers already assume (byte 0xB -> U+DC<B>, `\udcXX`); Rust (str literals cannot hold raw bytes)
@@ -852,10 +845,6 @@
     ((equal nm "al-num-ge") ">=")
     (t nil)))
 
-;;; ============================================================================
-;;; Section 2: Fast SSE2 Pure Tail-Recursive S-Expression Parser
-;;; ============================================================================
-
 ;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
 (def xar-skip-shebang (s n)
   (if (and (fx>= n 2) (fx= (at s 0) 35) (fx= (at s 1) 33))
@@ -1044,10 +1033,6 @@
                     ast
                     (xar-vl ast)))))
       (cons nil (xar-lc-first (at r 1))))))
-
-;;; ============================================================================
-;;; Section 3: Identifier Sanitization, Keywords & Scope Shadowing
-;;; ============================================================================
 
 ;; Reserved Python 3 keywords (including soft keywords `match`/`case`/`type`) that cannot be emitted
 ;; as bare identifiers.
@@ -1597,7 +1582,6 @@
 (def xar-env-lookup-str (raw env lang)
   (xar-env-lookup-in raw env nil lang))
 
-;;; ---------------------------------------------------------------------------
 ;;; Injective identifier mangling.  Sanitizing alone is not injective (`foo-bar` and
 ;;; `foo_bar` both become foo_bar; `a?` and `a-p` both become a_p; `class` and `class_`
 ;;; both become class_), which would let two different callees look identical in a
@@ -1606,7 +1590,6 @@
 ;;; name a deterministic `_2`, `_3`, ... suffix.  The result is stored as "mg: <raw>"
 ;;; entries in the keyword map (so every sanitize call sees it) and "out: <name>"
 ;;; marks for every final name (so fresh local names never reuse one).
-;;; ---------------------------------------------------------------------------
 
 ;; Exclude the reader's two distinguished constants from identifier mangling.
 (def- xar-mangle-symbol-p (x) -> bool
@@ -1905,10 +1888,6 @@
       (let ((final (xar-pascal-assign lows bases (map) (map))))
         (xar-pascal-apply ks stbl final)))))
 
-;;; ============================================================================
-;;; Section 4: Gradual Type Hint Parsing & Translation + Pure Pre-Scan
-;;; ============================================================================
-
 ;; Strip a leading `!` uniqueness sigil from a type-name string, returning `(values had-bang
 ;; base-name)`.
 (def xar-strip-bang (s)
@@ -1952,9 +1931,7 @@
          (fx= (at s (fx- n 1)) close)
          (xar-balanced-wrap-loop s 1 (fx- n 1) 1 open close nil nil))))
 
-;; ============================================================================
 ;; Deep-Nesting O(N) / O(1)-Stack Rendering Helpers (Quotes, Vecs, Cons, And/Or)
-;; ============================================================================
 
 ;; Split a quoted list into leading elements, improper-tail flag, and tail datum (stopping before `__xa_vec_lit`).
 (def- xar-quote-split-list (xs acc)

@@ -251,9 +251,6 @@
                   "expected exactly one MIR dump form"))))))
     (if (eq (at r 0) 'ok) (at r 1) (cat "ELF binding error: " (str (at r 1))))))
 
-;; Parse a single dump snapshot and bind it to a single candidate snapshot under default strict unprivileged policy.
-(def xav-elf-bind-files ((elf-path str) (mir-path str) (comp str) (td str)) -> str (!fs !exec !try)
-  (xav-elf-bind-files-rt elf-path mir-path comp td (xav-make-rt-tables-opts t)))
 
 ;; Build a map of `.Ltm_*` tail-merge label -> machine index over `v[i, n)` in one O(n) pass (duplicates -> -1).
 (def xav-a64-csp-tm-lmap ((v vec) (i i64) (n i64) (m map)) -> map
@@ -1316,9 +1313,7 @@
 (def xav-a64-sa-staged-prov (tgt (imap vec) (s i64) (i i64) (m10 i64) sp-sa (sp-unk i64) sp-off) -> i64
   (fxand (xav-a64-sa-staged-prov-raw tgt imap s i m10 sp-sa sp-unk sp-off) 4095))
 
-;;; ============================================================================
 ;;; AArch64 SA Indirect-Call OC, MIR-Proven Entry Param Bounds, & Spilled Disc
-;;; ============================================================================
 
 ;; Check whether any staged argument `j` in `0..narg-1` at `[boff + (skip + j)*8]` carries static-label taint (`eslots`
 ;; bit 2, or bit 16 when `cstin-n` or `xtry` bit 32 hits) into `cstin`.

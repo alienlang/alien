@@ -1,5 +1,3 @@
-;;; tools/scripts/sync_doc_checks/hygiene.aln -- Pure-Alien doc discovery and hygiene guards for sync-doc-links
-;;;
 ;;; Discovers all non-rendered Markdown docs and benchmark result JSONs across the
 ;;; repository, enforces docs/README.md index coverage and one home per guide, rejects prose em dashes,
 ;;; enforces the repo-wide No-Table Policy ([README-TABLE]
@@ -28,9 +26,7 @@
   (import sync_doc_checks.lean :as sdl)
   (import sync_doc_checks.extra :as sde)
 
-  ;; ===========================================================================
   ;; Pure Core: Case-Insensitive & Byte-Level Scanning Helpers
-  ;; ===========================================================================
 
   ;; Converts an ASCII uppercase letter byte to lowercase, leaving other bytes unchanged.
   (def- sdh-lower-byte ((b i64)) -> i64
@@ -158,9 +154,7 @@
          (vec t nil nil))
         (t (vec t state (at state 2))))))
 
-  ;; ===========================================================================
   ;; Pure Core: Em-Dash, OSS IP, Stale Path & Orphan Doc Guards
-  ;; ===========================================================================
 
   ;; Finds the closing backtick run of exact length run-len starting at i, returning end offset or -1.
   (def- sdh-find-closing-backticks ((line str) (i i64) (n i64) (run-len i64)) -> i64
@@ -1308,9 +1302,7 @@
       nil
       (sdh-orphan-docs-loop docs indexed (sdh-dup-guides-loop docs (map) nil))))
 
-  ;; ===========================================================================
   ;; Imperative Shell: Safe Recursive Doc & Bench-JSON Discovery
-  ;; ===========================================================================
 
   ;; Checks whether a directory entry name should be pruned during recursive repo walks.
   (def- sdh-skip-dir-name-p ((name str)) -> bool
@@ -1590,9 +1582,7 @@
   (def sdh-check-bench-jsons ((root str)) -> (list str) (!fs-ro !try)
     (sdh-check-bench-jsons-with root nil))
 
-  ;; ===========================================================================
   ;; Makefile verify: Target Documentation Coverage Guard
-  ;; ===========================================================================
 
   ;; Returns t when byte b is valid inside a Makefile verify-* target name.
   (def- sdh-target-char-p ((b i64)) -> bool
@@ -1864,9 +1854,7 @@
                      (append (sdh-check-one-verify-doc root "docs/cli-and-tooling.md" toks)
                              (sdh-check-one-verify-doc root "docs/verification-and-security.md" toks))))))))))))
 
-  ;; ===========================================================================
   ;; Makefile test-* Target Documentation Coverage Guard
-  ;; ===========================================================================
 
   ;; Returns t when rhs[i..n) contains a top-level '=' (outside $(...) / ${...} expansions), indicating a target-specific assignment.
   (def- sdh-rhs-has-tsv-assign-p ((rhs str) (i i64) (n i64) (depth i64)) -> bool
@@ -2001,9 +1989,7 @@
                      nil
                      (sdh-check-one-test-doc root "docs/cli-and-tooling.md" toks)))))))))))
 
-  ;; ===========================================================================
   ;; Repository Layout Subdirectory Documentation Guard (lib/* and ext/*)
-  ;; ===========================================================================
 
   ;; Returns t when byte b can precede a relative path token without a separator ([A-Za-z0-9_./-]).
   (def- sdh-path-prefix-char-p ((b i64)) -> bool
@@ -2124,9 +2110,7 @@
                      (append dir-errs (list "[ERROR] README.md: failed to read doc file"))
                      (append dir-errs
                        (sdh-check-doc-layout-dirs "README.md" (sdh-doc-visible-text txt) dirs nil))))))))))))
-  ;; ===========================================================================
   ;; Rendered Language Subdirectory Documentation Guard (docs/rendered/*)
-  ;; ===========================================================================
 
   ;; Probes sys-lstat under xa-try so EACCES/ELOOP/etc. return nil instead of throwing.
   (def- sdh-try-lstat ((p str)) -> (? (list any)) (!fs-ro !try)
@@ -2431,9 +2415,7 @@
           (append (sdh-check-one-rendered-doc root "docs/rendered/README.md" langs)
                   (sdh-check-one-rendered-doc root "docs/README.md" langs))))))
 
-  ;; ===========================================================================
   ;; Compiler Module Count Documentation Guard ([COMPILER-MOD-COUNT])
-  ;; ===========================================================================
 
   ;; Returns t when byte c is an ASCII decimal digit ('0'..'9').
   (def- sdh-cmc-digit-p ((c i64)) -> bool
@@ -2684,9 +2666,7 @@
                                   "docs/cli-and-tooling.md" "docs/internals.md" "docs/language-intro.md")
                             tot core acr nil))))))))))))))
 
-  ;; ===========================================================================
   ;; Subsystem Module Count Documentation Guard ([SUBSYS-MOD-COUNT])
-  ;; ===========================================================================
 
   ;; Tests whether c is an ASCII letter (A-Z or a-z).
   (def- sdh-smc-alpha-p ((c i64)) -> bool

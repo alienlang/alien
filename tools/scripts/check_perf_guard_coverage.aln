@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/check_perf_guard_coverage.aln -- Fail-closed coverage gate for `bench/<suite>/` directories.
 ;;; Every benchmark directory must be bound in bench/perf_guard/coverage_manifest.sexp to a budgeted Perf-Guard
 ;;; workload, a recorded history suite or the stdlib rollup, and each binding must resolve in the checked tree. The
 ;;; engine and its frozen exceptions (deferrals, hardware suites) are in tools/scripts/perf_guard/coverage.aln.

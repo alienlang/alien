@@ -1,4 +1,3 @@
-;;; tools/ir_verify/xa_irv_a64_hof.aln -- AArch64 HOF/CFG Closure/CRC32C Guards, x86-64 MIR Feature Guards, and Patricia Spill-Map/Min-Heap Helpers
 ;;; Concatenated right after tools/ir_verify/xa_irv_a64_frame_b.aln in Makefile IR_VERIFY_MODULES.
 
 ;; Return the unmasked arity-scoped word from `(clo, amap)` for call-site arity `ar` (`< 0`: fail-closed union `clo`,

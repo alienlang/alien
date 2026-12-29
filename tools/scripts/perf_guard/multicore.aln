@@ -1,5 +1,3 @@
-;;; tools/scripts/perf_guard/multicore.aln -- Multicore scaling suite for Perf-Guard --full.
-;;;
 ;;; Runs bench/multicore/run_multicore_bench.aln --mode perf-guard alone on up to 12 pinned cores, absorbs its
 ;;; T1/T4/T8 medians and scaling ratios, and measures a failing workload again before the guard reports it.
 (module perf_guard.multicore

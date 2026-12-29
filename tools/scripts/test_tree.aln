@@ -1,4 +1,3 @@
-;;; tools/scripts/test_tree.aln -- Fail-closed listing of a test directory and its subject folders
 ;;; Usage: (import test_tree :as tt)   ; with --lib-dir tools/scripts
 ;;; A runner that skips what it cannot list still passes, so every listing here is a pair (paths . errors), and a caller
 ;;; must fail when errors is not nil. Paths are relative to the listed directory and sorted. Nothing is followed or

@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/check_perf_guard.aln -- Alien Perf-Guard v3.0 CLI entrypoint and orchestrator.
-;;;
 ;;; Modularized across tools/scripts/perf_guard/{catalog,formats,bloat,measure,multicore,verdict,report,selftest,tradeoff,tradeoff_score,tradeoff_selftest}.aln.
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln [--quick | --full [--heavy]]
@@ -12,7 +10,6 @@
 ;;;     [--strict-new] [--strict-profile | --require-profile] [--allow-unbudgeted]
 ;;;     [--cpus <list>] [--jobs <n>] [--only <substr>] [--no-perf] [--no-valgrind] [--keep-work]
 ;;;   ./build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln --self-test
-;;;
 ;;; Exit status: 0 pass (warnings allowed), 1 regression/policy violation, 2 harness or config error.
 (import sh :as sh)
 (import str :as s)
@@ -31,9 +28,7 @@
 (import perf_guard_tradeoff :as pgt)
 (import perf_guard.tradeoff_score :as pgts)
 (import perf_guard.tradeoff_selftest :as pgtst)
-;; ===========================================================================
 ;; CLI options and validation
-;; ===========================================================================
 ;; Default CLI option map.
 (def- default-opts () -> any (map "mode" "quick" "budgets" "bench/perf_guard/budgets.json" "ratchet" nil "json-out" ""
        "baseline" "" "check-budget-diff" "" "compare-base" "" "compare-head" "" "awfy-dir" "" "mini-file" ""
@@ -109,9 +104,7 @@
   (or (equal jo "") (and (not (aliases-any-p jo (cons bpath extra-b) t))
                          (not (aliases-any-p jo (cons "bench/multicore/floors.json" (cons mpath extra-m)) nil))
                          (not (s/ends-with jo ".lock")) (not (s/contains (sh/basename jo) ".ratchet.")))))
-;; ===========================================================================
 ;; Selection and configuration
-;; ===========================================================================
 ;; Filters catalog entries by tier and --only.
 (def- select-cat ((xs (list any)) (mode str) (only str) (acc (list any))) -> (list any) (cond
     ((null xs) (reverse acc)) ((and (pgc/tier-on-p (at (car xs) 1) mode) (pgc/only-p only (at (car xs) 0)))
@@ -199,9 +192,7 @@
          "rss-helper" rss-h "p1-par-rss" p1-par "p1-nonrss-reps" nil "compiles" compiles "reuse-ids" reuse-ids
          "runs" runs "mc" mc "ci-samples" (if is-darwin nil (cis/select sm only)) "mc-cpus" (mc-cores (get o "cpus") sampled-cpus) "rss-runs" rsss "cg-runs" cgs "devloop-runs" devs "builds" (needed-builds runs rsss cgs only reuse-ids (pgc/runtime-builds) nil)
          "leaf-bin" nil "lib-trim-bin" nil "lib-rss-bin" nil)))
-;; ===========================================================================
 ;; Task builders (compile, build, runtime, RSS, devloop, cachegrind)
-;; ===========================================================================
 ;; Compiler argv for one compile entry (remapping vendored AWFY/mini_alien when read-only bisect flags are set).
 (def- compile-argv ((cfg any) (src str) (opt str) (target str) (kind str) (extra (list str)) (out str)) -> (list str)
   (let ((src1 (pgm/remap-mini-path (get cfg "mini-file") (pgm/remap-awfy-path (get cfg "awfy-dir") src))))
@@ -348,9 +339,7 @@
               (and (equal bk "lib_rss_host") (null (get cfg "lib-rss-bin")))) (rss-tasks cfg (cdr rs) acc)
         (rss-tasks cfg (cdr rs) (cons (make-task cfg 500000 (cat "r:rss_" id) (cons (run-bin cfg bk nil) (at r 3))
                                     (at r 4) (get cfg "work") nil pin nil) acc))))))
-;; ===========================================================================
 ;; Result absorption (PMU, GC, RSS, Cachegrind, DevLoop, Sizes, Formats, Invariants)
-;; ===========================================================================
 ;; True when path exists as a non-empty regular file.
 (def- nonempty-p ((path str)) -> bool (!fs-ro !try) (and (sh/file-p path) (fx> (sh/file-size path) 0)))
 ;; Reads file or returns "".
@@ -481,9 +470,7 @@
                        (pgm/add-err st (cat "devloop " id " warm build failed: " (pgm/tail-text (at r1 3))))) ((not (equal (pgf/file-sha256 out) h0))
                        (pgm/add-err st (cat "devloop " id " warm build ELF SHA-256 differs from seed build")))
                       (t (absorb-pmu cfg st tid (cat "compile." id) r1 t nil))))) (run-and-absorb-devloop cfg st1 (cdr ds)))))))
-;; ===========================================================================
 ;; Format inspection, size matrix, and invariants
-;; ===========================================================================
 ;; Adds ELF 4-bucket + rela + dirty_pages breakdown for one file (include-rela nil for compiler).
 (def- absorb-elf-bd ((st any) (name str) (path str) (include-rela bool)) -> any (!fs-ro !try) (let ((bd (pgf/elf-breakdown (read-or-empty path)))) (if (null bd)
       (pgm/add-err st (cat "size." name ": " path " is not a readable ELF64 file")) (let* ((sm0 (get st "samples"))
@@ -619,9 +606,7 @@
       (put st3 "samples" (pgm/add-sample (get st3 "samples") "invariant.stage2_fixed_point" (if (sh/files-equal-p s2o (get cfg "compiler")) 0 1))) st3)))
 ;; Maps compile ids to their repetition-1 output paths.
 (def- map-out1 ((cfg any) (ids (list str))) -> (list str) (if (null ids) nil (cons (out1 cfg (car ids)) (map-out1 cfg (cdr ids)))))
-;; ===========================================================================
 ;; 3-Phase Dynamic Measurement Driver
-;; ===========================================================================
 ;; Compiles that repeat in repetitions 2..reps (all except full1 and heavy1).
 (def- rep-compiles ((cs (list any)) (acc (list any))) -> (list any) (cond ((null cs) (reverse acc))
     ((pgc/member-str (at (car cs) 1) (list "full1" "heavy1")) (rep-compiles (cdr cs) acc)) (t (rep-compiles (cdr cs) (cons (car cs) acc)))))
@@ -721,9 +706,7 @@
          (st6 (run-and-absorb-devloop cfg st5b (get cfg "devloop-runs"))) (st7 (run-and-absorb-stage2 cfg (cis/measure cfg (pgmc/measure cfg st6)))))
     ;; Phase 3: sizes, multi-target format validation, and invariants.
     (vec cfg (absorb-sizes-and-invariants cfg st7))))
-;; ===========================================================================
 ;; Coverage, stability, orphans, wall confirmation, and finalization
-;; ===========================================================================
 ;; Verifies every expected metric has samples and instruction counts spread <= 10%.
 (def- check-coverage ((st any) (ids (list str))) -> any (cond ((null ids) st)
     ((has (get st "samples") (car ids)) (check-coverage (check-stable st (car ids)) (cdr ids)))

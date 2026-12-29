@@ -1,6 +1,3 @@
-;;; ============================================================================
-;;; Section 9c: AArch64 MIR Verifier (Layer-2 SIP Readiness)
-;;; ============================================================================
 ;;; Independent symbolic AArch64 MIR verifier checking five core safety invariants
 ;;; over compiled AArch64 functions (including Layer-0 Alien-S leaves and Layer-1
 ;;; --caps none AlienOS modules):
@@ -16,7 +13,6 @@
 ;;;      capability-free & closed-module policy mirroring x86-64).
 ;;;   5. Jump-table & branch target validation (local labels & verified function
 ;;;      entries only, ordered jump-table manifest + unsigned index bounds).
-;;;
 ;;; Encoder & trust-model notes:
 ;;;   - Every mnemonic used in bounds, frame, and heap-limit proofs (cmp-i, cmp-r,
 ;;;     add-i/i12, sub-i/i12, add-r/sub-r, add-ext/sub-ext, movz/movk) is a fixed
@@ -69,8 +65,6 @@
 ;;;     a heap/global load is trusted to be a well-typed Alien value (the AIR-level
 ;;;     invariant, as on x86-64). A word that MIR code stores into the heap and
 ;;;     loads back, or passes to another function, is outside this local model.
-
-;;; ---- A1: Opcode Classification, Register/Immediate Bounds & Privileged Gate ----
 
 ;; Return true when `x` is a fixnum integer (not a float or BigInt).
 (def- xav-a64-fx-p (x) -> bool
@@ -393,8 +387,6 @@
      (cat fn-name "@" (str idx) ": forbidden standalone brk instruction outside trap stub"))
     (t (xav-a64-chk-inst-g1 ins fn-name idx (car ins)))))
 
-;;; ---- A2: Label Classification, Runtime Policy & GPR Write Superset ----
-
 ;; Return true when `lbl` names an intra-function local block or trampoline label.
 (def xav-a64-local-lbl-p (lbl) -> bool
   (cond
@@ -639,8 +631,6 @@
                   ((xav-a64-lse-rmw-p op) (xav-a64-reg-bit (xav-i1 ins) nil))
                   (t 0))))))
 
-;;; ---- A3: Abstract State (Stack, Callee-Saved, Heap/TC, Bounds, Closure/Catch Provenance) ----
-
 ;; Construct a 32-slot AArch64 abstract state vector:
 ;;   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty (bits 0..6 x19..x25, 7..14 d8..d15)
 ;;   5:cs-saves (keys 19..25 GPR, 108..115 d8..d15) 6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
@@ -874,8 +864,6 @@
                      (fxor (at a 28) (at b 28)) (fxand (at a 29) (at b 29)) (fxand (at a 30) (at b 30))
                      (xav-a64-hdlv-merge a b) (xav-a64-us-union (at a 32) (at b 32)) (fxor (at a 33) (at b 33)) (fxor (at a 34) (at b 34)))
                    ""))))))))))
-
-;;; ---- A4: Stack/Frame, Callee-Saved, Heap/TC & Indirect-Branch Transfer ----
 
 ;; Return true when byte span `[elo, ehi)` is completely contained within audited public writable Thread-Context
 ;; (`x28`) slots (Appendix B of docs/AIR.md: 200=extra-argc, 208=catch-top, 216=mv-count, 224=mv-marker,
@@ -1545,8 +1533,6 @@
       hp-pre
       (xav-a64-hp-pre-step ins hp-pre consts ubnds um wmask))))
 
-;;; ---- A4b: Closure Provenance (Eligibility, Stack/TC Word Tracking & Indirect-Transfer Sinks) ----
-
 ;; True when `lbl` names a static closure object (`rt_clo_*` excluding code routines `rt_clo_name` and
 ;; `rt_clo_name_in_table`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an object prefix, xav-sclo-lbl-p),
 ;; whose tagged address `+ 4` is a real closure value.
@@ -2114,8 +2100,6 @@
                                           nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre hp-cand nhp-rem clo-m clofn-m
                                           nconsts1 ntc nstk (if (eq op 'adr-str-x) (fxor nunk wmask) nunk) nctop nccand ncrec f2 nx9s nelig neslots ntcf nus ncd)))))))))))))))))))
 
-;;; ---- A5: CFG Construction, Edge Refinements, Jump-Table Validation & Worklist Solver ----
-
 ;; Return true when AArch64 opcode `op` terminates a basic block.
 (def- xav-a64-term-op-p (op) -> bool
   (case op
@@ -2329,8 +2313,6 @@
         (values nil nil
           (cat fn-name "@" (str idx) ": jump-table " tlbl " target " (str t0) " is not a local label"))
         (xav-a64-jtbl-targets (cdr slots) l2b st tlbl fn-name idx (cons (cons (get l2b tk) st) acc))))))
-
-;;; ---- A5b: Catch Handlers (Catch-Enter Sequence, Handler Stack & Unwind-Entry Edges) ----
 
 ;; (`xav-a64-catch-enter-at-p`, `xav-a64-catch-enter-5-at-p`, and `xav-a64-catch-enter-k` live in `xa_irv_encoder.aln`.)
 
@@ -2725,8 +2707,6 @@
                        (values nil ep in-map)
                        (xav-a64-wl-loop nwl nim bmap imap l2b llbls jtbl-m fn-entries strict-p
                          fn-name (fx+ steps 1) max-steps t2-in-b ctx)))))))))))))))
-
-;;; ---- A6: Module-Level Verification & CLI / File Entrypoints ----
 
 ;; Build a map `xjtbl-lbl -> ordered slot target list` from a function's 6th-element jump-table manifest.
 (def- xav-a64-build-jtbl-map (jtbls (acc (map str list))) -> (map str list)

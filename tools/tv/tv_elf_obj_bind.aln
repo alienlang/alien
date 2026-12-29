@@ -1,4 +1,3 @@
-;;; tools/tv/tv_elf_obj_bind.aln -- ELF64 ET_REL (.o) Parser, GAS/Leaf-Clone Binder & Lean Spec Emitter
 ;;; Fail-closed O(N)/O(N log N) verification for `--verify-compile --lib --out-obj` on x86-64 & AArch64.
 
 (module tv_elf_obj_bind
@@ -17,10 +16,6 @@
           emit-obj-manifest-sexp
           verify-obj-cert
           emit-x64-mir-to-gas)
-
-  ;; ============================================================================
-  ;; 1. Low-Level Little-Endian Binary & Lean Formatting Primitives
-  ;; ============================================================================
 
   ;; Read unsigned 16-bit little-endian integer at byte offset `off`.
   (def- u16-le ((bs str) (off i64)) -> i64
@@ -73,10 +68,6 @@
   ;; Insert all strings from `xs` into map `m`.
   (def- put-all-set ((xs (list str)) (m (map str bool))) -> (map str bool)
     (if (null xs) m (put-all-set (cdr xs) (put m (car xs) t))))
-
-  ;; ============================================================================
-  ;; 2. Fast O(B) 256-Byte-Leaf Balanced ByteTree Emitter for Lean 4
-  ;; ============================================================================
 
   ;; Pack `lo..hi` (`hi - lo <= 7` bytes) into a little-endian 56-bit fixnum limb.
   (def- pack-limb7 ((bs str) (lo i64) (i i64) (acc i64)) -> i64
@@ -135,10 +126,6 @@
   (def bytes-to-bytetree-256-lean ((bs str)) -> str
     (if (fx= (len bs) 0) "(ByteTree.leaf 0 0)"
       (flatten-bt-loop (list (merge-bt-tree (split-bt256-leaves bs 0 (len bs) nil))) nil)))
-
-  ;; ============================================================================
-  ;; 3. Strict Fail-Closed ELF64 ET_REL (.o) Binary Parser (`parse-elf64-rel`)
-  ;; ============================================================================
 
   ;; Verify ELF name byte is safe printable ASCII without quotes, backslash, or braces.
   (def- safe-elf-name-byte-p ((c i64)) -> bool
@@ -566,10 +553,6 @@
                             (cons t (vec em secs smap tx-bs da-bs ro-bs bss-sz syms-v globs undefs def-m
                                       (car (cdr rp)) (cdr (cdr rp)) bs (cr/sha256-hex bs)))))))))))))))))
 
-  ;; ============================================================================
-  ;; 4. Global Symbol & Pure `--caps none` External PAL Allowlist Policy
-  ;; ============================================================================
-
   ;; Return the exact 19 authorized POSIX native `--lib` lifecycle C symbol names for `lib-pfx`.
   (def- authorized-lifecycle-syms ((pfx str)) -> (list str)
     (list (cat pfx "alien_abi_version") (cat pfx "alien_lib_init")
@@ -657,10 +640,6 @@
            (r3 (if (car r2b) (check-undefs-allowed (at elf 9) ext-m) r2b))
            (r4 (if (car r3) (check-reloc-externs (at elf 11) (at elf 7) ext-m) r3)))
       (if (car r4) (check-reloc-externs (at elf 12) (at elf 7) ext-m) r4)))
-
-  ;; ============================================================================
-  ;; 5. x86-64 GNU `as`/`objdump` Exact Instruction, Symbol & Relocation Binder
-  ;; ============================================================================
 
   ;; Parse hex offset to fixnum-safe i64 (-1 on invalid/overflow).
   (def- parse-hex-off ((s0 str)) -> i64
@@ -1251,10 +1230,6 @@
           (verify-preparsed-gas-range-idx tag gas-elf g-idx 0 (len (at gas-elf 3))
             cand-elf c-idx lo hi t)))))
 
-  ;; ============================================================================
-  ;; 7. Static Data (`.data` / `.rodata` / `.rela.data`) Verifier for ET_REL `.o`
-  ;; ============================================================================
-
   ;; Check all bytes in `bs[lo..hi)` are strictly 0x00.
   (def- all-zero-range ((bs str) (i i64) (hi i64)) -> bool
     (cond ((fx>= i hi) t) ((fx= (byte bs i) 0) (all-zero-range bs (fx+ i 1) hi)) (t nil)))
@@ -1503,10 +1478,6 @@
               (if (not (car c2)) c2
                 (check-all-data-rels-used (at elf 12) udr))))))))
 
-  ;; ============================================================================
-  ;; 8. Master x86-64 & AArch64 ET_REL Object Verifiers
-  ;; ============================================================================
-
   ;; Extract integer field `(key N)` from an object metadata S-expression.
   (def- obj-meta-int ((sx any) (k any) (dflt i64)) -> i64
     (let ((c (assoc-cl k (cdr sx)))) (if (and (pairp c) (numberp (nth 1 c))) (nth 1 c) dflt)))
@@ -1684,9 +1655,7 @@
           t
           (symtab-has-tmpl-rt-p sv (fx+ i 1) n rt-base)))))
 
-  ;; ============================================================================
   ;; TCB-Owned x86-64 MIR -> Intel-Syntax GNU GAS Printer
-  ;; ============================================================================
 
   (def- x64-r64 ((r i64)) -> str
     (case r
@@ -2121,10 +2090,6 @@
                                     ((not (fx= (at r-irv 0) 0)) (cons 'reject (cat "alien-ir-verify --arch aarch64 failed: " (at r-irv 2) (at r-irv 1))))
                                     (t (cons 'ok (cons "AArch64 ELF64 ET_REL + 32-bit word-exact MIR/.text + data/reloc + alien-ir-verify verified"
                                                        (cons elf exps)))))))))))))))))))))
-
-  ;; ============================================================================
-  ;; 9. Lean 4 `Elf64ObjSpec` Emitter, Manifest Emitter & `--check-obj-cert`
-  ;; ============================================================================
 
   ;; Format one ELF symbol tuple as a Lean `Elf64SymSpec` record literal.
   (def- fmt-sym-lean ((sym any)) -> str

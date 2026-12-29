@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/split-file.aln -- Deterministic mechanical Alien file splitter
-;;;
 ;;; Splits a monolithic .aln file into ordered shards driven by an s-exp manifest,
 ;;; verifies 100% lossless top-level form round-trip, optionally re-keys matching
 ;;; entries in tools/size_ratchet.sexp, and emits a --move-map for sync-doc-links.aln.

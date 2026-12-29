@@ -463,7 +463,7 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
     `def-` guard elision and the unboxed `f64` internal calling convention (dual entries included), while
     keeping syntax, arity, `!T` uniqueness, `--caps`, and all runtime guards enabled.
   - `--strict-types` ([`xa-cmod-strict-types-p`](../src/xa_comp_mod.aln#L245)) enables `xa-strict-check-mod` (forbidding unannotated user defs, explicit `any`/`t`, bare containers/generics/`fn`/`future`/`tuple`/`pid`, and unconstrained untyped lambdas). Only the compiler-tagged, capability-free scratch compile for macro expansion drops the strict flag. Strict checking still runs on the resulting program after expansion, including macro-generated definitions.
-- **Cross-module `XIF1` effect-polymorphic stubs & `XSG8` cache**: [`tools/xa_xao_linker.aln`](../tools/xa_xao_linker.aln) validates and serializes effect-polymorphic `def` stubs (`(def (name a b !e) ... !e)`) and 3-arg `(fn (A ...) R eff)` types in `XIF1` ([`xal-xif-valid-stub-p`](../tools/xao_linker/xa_xao_interfaces_b.aln#L38), header-fingerprint invalidation on effect changes while skipping body-only edits), backed by the 11-slot HMAC-authenticated `XSG8` signature cache.
+- **Cross-module `XIF1` effect-polymorphic stubs & `XSG8` cache**: [`tools/xa_xao_linker.aln`](../tools/xa_xao_linker.aln) validates and serializes effect-polymorphic `def` stubs (`(def (name a b !e) ... !e)`) and 3-arg `(fn (A ...) R eff)` types in `XIF1` ([`xal-xif-valid-stub-p`](../tools/xao_linker/xa_xao_interfaces_b.aln#L36), header-fingerprint invalidation on effect changes while skipping body-only edits), backed by the 11-slot HMAC-authenticated `XSG8` signature cache.
 - **Lightweight traits & static monomorphization (`trait`, `impl`)**: The frontend checks `trait`
   declarations (one type variable, body-free method headers alongside `def` members that supply default
   bodies, and an optional `:super` clause naming already-declared supertraits with no cycles), `impl` blocks
@@ -855,7 +855,7 @@ It stays resident in every process, setting the startup time and memory floor of
 - **Prefault helpers**: only a compiler-sized x86-64 DAG (64Ki unpacked cells or more, [`xa-qs-prefault-p`](../src/xa_comp_mod_m4b.aln#L19)) starts the background helpers that prefault the `.bss` cell buffer and first nursery. Smaller tools and AArch64/Mach-O builds unpack lazily without starting a helper process.
 - **Budget**: `alien-test` Phase 0 runs the allocation-free
   `build/alien-compiler --gc-stats --call xa-qs-min-cells` and fails when its `ALLOC_BYTES` exceeds
-  [`xat-phase0-init-prefix-budget`](../tools/self_test/xa_st_phase0.aln#L1577) (1.5 MiB) on Linux x86-64 and
+  [`xat-phase0-init-prefix-budget`](../tools/self_test/xa_st_phase0.aln#L1573) (1.5 MiB) on Linux x86-64 and
   Linux AArch64 hosts (Mach-O 64 compiler builds pack static quote DAGs the same way, while Phase 0's ELF
   `_start` `--gc-stats` probe runs on Linux ELF hosts). Measure trivial-run memory with
   `ALIEN_NO_PREFAULT=1`, which keeps the background prefault helpers out of the peak RSS.
@@ -1377,7 +1377,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   any name an imported template calls, so every instance of one specialization calls the same functions.
   Instances keep the template's deterministic `<fn>__xat_<types>` name, and the linker folds two units'
   definitions of one instance when their exports agree
-  ([`xal-check-dup-syms`](../tools/xao_linker/xa_xao_build_b.aln#L1158)), while any other `xfn:`/`xclo:`
+  ([`xal-check-dup-syms`](../tools/xao_linker/xa_xao_build_b.aln#L1152)), while any other `xfn:`/`xclo:`
   symbol two user units define is a link error. A template whose closure calls a private top-level
   (unqualified) helper, or a variadic or effect-polymorphic helper, is not published: its unit publishes an
   `__xa_tgen_none` record instead, and a sibling that calls it gets a compile-time error naming the helper
@@ -1395,9 +1395,9 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   A template that cannot be published yields a `__xa_pimpl_none` / `__xa_tdef_none` refusal whose reason the
   sibling's diagnostic names. The compiler
   ([`xa-trxu-valid-meta-p`](../src/comp/traits/xa_comp_traits_xu.aln#L571)) and the linker
-  ([`xal-xu-valid-p`](../tools/link/xa_xao_xu.aln#L186)) validate every record, and the linker also checks
+  ([`xal-xu-valid-p`](../tools/link/xa_xao_xu.aln#L185)) validate every record, and the linker also checks
   each transport against its own unit's impl record and runs the manifest-wide overlap pass over concrete
-  and parameterized impls ([`xal-xu-coherence`](../tools/link/xa_xao_xu.aln#L438)). Members of a self- or
+  and parameterized impls ([`xal-xu-coherence`](../tools/link/xa_xao_xu.aln#L435)). Members of a self- or
   mutually recursive group of generated functions record one group identity
   ([`xa-trxu-gid-ctx`](../src/comp/traits/xa_comp_traits_xu.aln#L776)), so two units' groups fold only when every
   member agrees. Two limits remain: a caller annotates a value whose type comes from a sibling's generic
@@ -2050,9 +2050,9 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   registers a call clobbers (but `x16`/`x17`, which come back dead) come back untracked, so a frame address
   can still cross a call or return in a register.
 - **`alien-ir-verify` compiler<->verifier parity, AArch64 `raw-mv` `cd-m`, and Wasm32 `--verify-ir`**:
-  - Helper-table parity ([`xat-phase0-irv-parity`](../tools/self_test/xa_st_phase0.aln#L1456)): `build/alien-test --only 0` checks bidirectional equality between `src/` (`xa-be-a64-rt-nogc-p`, `xa-air-ffi-nogc-p`, `xa-word-rt-*`, `xa-be-x64-fpx-soft-nogc-p`, `xa-air-rt-bclo-table-*`) and [`tools/ir_verify/`](../tools/ir_verify/).
+  - Helper-table parity ([`xat-phase0-irv-parity`](../tools/self_test/xa_st_phase0.aln#L1452)): `build/alien-test --only 0` checks bidirectional equality between `src/` (`xa-be-a64-rt-nogc-p`, `xa-air-ffi-nogc-p`, `xa-word-rt-*`, `xa-be-x64-fpx-soft-nogc-p`, `xa-air-rt-bclo-table-*`) and [`tools/ir_verify/`](../tools/ir_verify/).
   - Covered `tools/ir_verify/` tables: `xav-a64-csp-rt-nogc-names`, `xav-rt-strict-noalloc-set`, and `xav-air-builtin-clo-names`.
   - Builtin-table audit ([`irv_regress_test.aln`](../tests/multi_target/toolchain/irv_regress_test.aln), `make test-mt`): builds one program from the table functions of `src/` and the verifier and compares them for every closure target: the closure list (`--otel` closures included), runtime and ACR arities, the AArch64 list of routines that return a `val`, and the evaluator's capability table. After you add a builtin, run it; each missing entry prints one `DRIFT` line.
-  - AArch64 `raw-mv`: [`xav-a64-exit-ptr-err`](../tools/ir_verify/xa_irv_a64_frame.aln#L914) rejects call-clobbered dead registers (`cd-m`) on every returned lane including `raw-mv` `x1..x7`, alongside inter-procedural callee live-in argument masks (`xav-a64-arg-masks`) on direct calls and tail branches.
+  - AArch64 `raw-mv`: [`xav-a64-exit-ptr-err`](../tools/ir_verify/xa_irv_a64_frame.aln#L910) rejects call-clobbered dead registers (`cd-m`) on every returned lane including `raw-mv` `x1..x7`, alongside inter-procedural callee live-in argument masks (`xav-a64-arg-masks`) on direct calls and tail branches.
   - Wasm32 `--verify-ir` (`wasm32-wasi`, `wasm32-web`): runs user AIR checks plus [`xa-be-wasm-verify-ir-mod`](../src/be/wasm/xa_be_wasm_vec_b.aln#L2509) for target-sized shadow-stack frame caps over compacted interference-graph slots and independent binary section/function/code-framing/import/memory/data validation.
 - `rt2_symbol_intern_hash_pattern` is skipped on AArch64 (a timing-based self-check under `qemu`), while its deterministic companion `rt2_symbol_intern_hash_safety` runs in every mode.

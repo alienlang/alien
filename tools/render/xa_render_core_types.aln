@@ -1,5 +1,3 @@
-;;; xa_render_core_types.aln -- Shared numeric support, type translation and declaration pre-scan
-
 ;; Walk every form for an `int`, `num` or `number` symbol outside call-head and quoted positions,
 ;; returning `(values uses-int uses-num)` straight from the AST (comments and strings never count).
 (def xar-num-type-uses (forms)
@@ -235,8 +233,6 @@
 (def xar-num-impls-last (xs label-of)
   (xar-append-fast (xar-filter xs (lambda (x) (not (xar-str-eq2 (funcall label-of x) "num" "number"))))
     (xar-filter xs (lambda (x) (xar-str-eq2 (funcall label-of x) "num" "number")))))
-
-;; ---- Wave-T11 pipeline glue: desugaring, numeric pass, collision-free synthesized names ----
 
 ;; Collect only this scope's export clauses. Nil means no clause; an empty map means `(export)`.
 ;; Export names are literal, and nested modules never contribute to their parent.
@@ -1578,8 +1574,6 @@
     (map)
     (let ((n (len src)))
       (xar-scan-decl-cases-loop src (xar-skip-shebang src n) n 0 0 nil nil (map)))))
-
-;; ---- Source Docblock Scanner (depth 0 top-level + depth 1 inside top-level modules) ----
 
 ;; Advance past leading `;` comment delimiters so extracted docblock text begins at the comment body.
 (def xar-doc-strip-semi (s i end)

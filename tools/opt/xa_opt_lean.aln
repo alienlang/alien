@@ -1,9 +1,4 @@
-;;; xa_opt_lean.aln -- alien-opt shard 6: the proof-carrying Lean 4 optimization certificate emitter.
 ;;; Concatenated after xa_opt_rewrite.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
-
-;;; ============================================================================
-;;; Section 8b: Proof-Carrying Lean 4 Optimization Certificate Emitter
-;;; ============================================================================
 
 ;; Search byte strings with the native scanner rather than walking candidate offsets in Alien.
 (def xao-str-contains-p ((hay str) (needle str)) -> bool

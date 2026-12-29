@@ -1,6 +1,4 @@
-;;; ---------------------------------------------------------------------------
 ;;; Cross-file .xao manifest defmacro prelude & authenticated .xme unit cache
-;;; ---------------------------------------------------------------------------
 ;; Fold an ASCII uppercase byte to lowercase during fast defmacro prescanning.
 (def xal-mac-tolower ((c i64)) -> i64
   (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
@@ -109,9 +107,6 @@
         (xal-package-unit-srcs-loop-with (cdr fstats) src-map
           (cons h16 shas-rev) (cons src srcs-rev))))))
 
-;; Read every manifest unit source (verified against its scan-time SHA-256), returning the digests and sources in order.
-(def xal-package-unit-srcs-loop ((fstats xal-VecList) (shas-rev xal-StrList) (srcs-rev xal-StrList)) (!fs-ro !try)
-  (xal-package-unit-srcs-loop-with fstats nil shas-rev srcs-rev))
 
 ;; Extract all lowercase macro names defined inside parsed XAO macro prelude items, returning nil on non-standard items.
 (def xal-prelude-macro-names-loop (items acc)
@@ -412,11 +407,6 @@
                           jobs-rev)))
             (xal-xme-collect-loop-ex (cdr fstats) (cdr src-shas) (cdr srcs) pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret queued2 jobs2 (cons (cons t xp) entries-rev) (or need-hdr (and need use-hdr)))))))))
 
-;; Probe HMAC-authenticated .xme expanded units (compatibility wrapper without header-only prelude fast path).
-(def xal-xme-collect-loop ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) pmset (pre-path str) (pre-sha str) (pre-parts vec) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list)) (!fs-ro !try)
-  (bind (jobs entries _nh)
-      (xal-xme-collect-loop-ex fstats src-shas srcs pmset pre-path pre-sha pre-parts nil comp-key cache-dir compiler-bin secret queued jobs-rev entries-rev nil)
-    (values jobs entries)))
 
 ;; Authenticate and hash cached .xme expanded units while collecting per-unit wave-defined macro and unqualified
 ;; import owners from each authenticated `.xme` header and passing skipped no-op unit fstats through directly.
@@ -1137,12 +1127,6 @@
             (if (and (eq (at mw 0) 'ok) (at mw 1)) nil (xal-cleanup-atomic-tmps memo-path "xmq" ts))
             (xal-macro-fstats-from-prelude pre-txt user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)))))))
 
-;; When any manifest file has a defmacro, extract (or reuse per-unit slices) shared macro prelude (.xmp) and expand only
-;; affected units in parallel (.xme).
-(def xal-prepare-macro-fstats ((user-paths xal-StrList) (fstats xal-VecList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64)) (!io !fs !exec !actors !try)
-  (bind (eff-p eff-f _sm pre-txt xme-m xme-i err)
-      (xal-prepare-macro-fstats-with user-paths fstats nil comp-key cache-dir compiler-bin secret nw)
-    (values eff-p eff-f pre-txt xme-m xme-i err)))
 
 ;; Compute each unit's obj-id, externs + XIF1 slice, and content cache key, keeping authenticated hit .xao2 bytes in raws-map and queuing parallel 'user' compile jobs for misses.
 (def xal-plan-user-objs (orig-paths paths hashes sizes sums idx compiler-bin compiler-key cache-dir secret gmap umap cmap mod-sig-map global-decls-h16 ictx tgt-tag used-ids x2paths-rev jobs-rev uhits umisses raws-map) (!fs-ro !try)
@@ -1652,9 +1636,7 @@
 (def xal-prepare-cache-dir (path) (!fs-ro !exec !try) (xal-prepare-cache-dir-ex path nil))
 (def xal-prepare-cache-dir-ro (path) (!fs-ro !exec !try) (xal-prepare-cache-dir-ex path t))
 
-;;; ---------------------------------------------------------------------------
 ;;; Native POSIX Path Canonicalization & Zero-Fork Alias Verification
-;;; ---------------------------------------------------------------------------
 
 ;; Strip trailing '/' bytes from a non-root path.
 (def xal-strip-trail-slashes-loop (p hi)
@@ -1983,9 +1965,7 @@
      "x86_64-pc-windows-msvc")
     (t nil)))
 
-;;; ============================================================================
 ;;; Component C3: Opt-In Linux FD-Anchored HMAC Store (ALNXSTD1) & Layer-2 Gate
-;;; ============================================================================
 
 ;; True iff `target` is a supported Linux ELF64 target for `--stdlib-cache` (`x86_64-linux` / `aarch64-linux`).
 (def xal-sc-linux-target-p ((tgt str)) -> bool
@@ -2271,9 +2251,7 @@
                                               (vec 'bad "existing pinned compiler snapshot is not an EUID-owned 0500 regular file with the compiler's SHA-256"))
                              (xal-sc-fail strict (cat "Cannot materialize a verified pinned executable snapshot (no-clobber publication status " (str rc) ")")))))))))
 
-;; ============================================================================
 ;; Layer-2 Scope-Aware 5-Predicate Independence Gate Helpers
-;; ============================================================================
 
 ;; Collect all lowercase symbols inside S-expression list `stk` (tail-recursive worklist); a qualified `mod/name`
 ;; symbol also contributes its bare suffix so `mod/Trait` and bare `Trait` references normalize to the same key.

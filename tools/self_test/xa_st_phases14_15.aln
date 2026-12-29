@@ -1,4 +1,3 @@
-
 ;; Run the JIT sandbox capability-integrity, compile-cost, stack-budget, and warm-daemon survival security suite.
 (def xat-sec-sandbox-run (cfg td) (!io !fs !exec)
   (let* ((t0 (sys-time-ns))
@@ -54,10 +53,8 @@
   (or (xat-sec-sandbox-run cfg td)
       (xat-run-phase13-core cfg td)))
 
-;;; ============================================================================
 ;;; Section 14b: Security regression tests -- toolchain command execution, path
 ;;; hygiene, mmap-file snapshot semantics, script hygiene (xat-sec-toolchain-*)
-;;; ============================================================================
 
 ;; Write an executable canary script at a path to test that tools never execute planted CWD or sibling binaries.
 (def xat-sec-toolchain-planted (path body) (!fs !exec)
@@ -626,10 +623,8 @@
                       " ms): sys-exec-no-CWD-exec+CLI-absolute-tool-resolution+git-textconv-abs+mmap-file-snapshot+script-hygiene OK"))
           nil))))
 
-;;; ============================================================================
 ;;; Section 14d: Phase 14 -- L1-LUT Byte Scanners, Fast HAMT Lookup/FBIP,
 ;;;              4x AVX2+FMA3 axpy, -O2 Loop Inversion/4x Unroll & pmap Arena
-;;; ============================================================================
 
 ;; Build `lp` at -O1/-O2 into `bp1`/`bp2`, require static sane ELF64s, and check `--call entry-fn` output against
 ;; `exp-out` (when non-nil) with -O1 == -O2 == GC64K parity; returns `(values err o2-gc64k-collections)`.
@@ -1702,10 +1697,8 @@
                                     (str gc-a) "," (str gc-b) "," (str gc-c1) "," (str gc-c2) "," (str gc-c3) ","
                                     (str gc-d1) "," (str gc-d2) "," (str gc-d3) "," (str gc-d4) "," (str gc-d5) "," (str gc-e) ") OK")))))))))))))))))
 
-;;; ============================================================================
 ;;; Section 14b: Phase 15 -- Untrusted JIT Security (Tier 1 E1-M1) &
 ;;;              OS-Isolated seccomp-bpf Safe Mode (Tier 2) + CLI Safe JIT
-;;; ============================================================================
 
 ;; Helper string list for the Phase 15 Tier-1 fixture: shared p15 helpers and the p15-tier1-part1 body.
 (def- xat-p15-tier1-src-a ()
@@ -2344,10 +2337,8 @@
                "Tier2(seccomp-bpf Seccomp:2+NoNewPrivs:1/BigInt/map/timeout/OOM/caps/6arg/raw/big-reply/E1-H1) + "
                "CLI(--safe-jit/--sandbox/--json/--file-arg/B-H1/B-L1) + F1(sandbox type budgets) OK")))))
 
-;;; ============================================================================
 ;;; Section 14e: Phase 16 -- Sprint 1 & 2 Compiler Optimizations + 8/32-Wide
 ;;;              AVX2 Packed Vectors (f32-vec, i32-vec, u8-vec)
-;;; ============================================================================
 
 ;; Write and compile a list of negative `.aln` cases via the CLI, asserting each fails with its required diagnostic tokens.
 (def xat-check-cli-rejects-loop (cli-bin comp td cases) (!fs !exec)

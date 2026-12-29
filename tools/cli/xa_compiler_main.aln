@@ -1,4 +1,3 @@
-;;; tools/cli/xa_compiler_main.aln -- `--call <fn>` CLI dispatcher for object-built Alien compilers
 ;;; Linux `build/alien-compiler` is a packed ELF whose runtime `_start` parses `--call <fn>`, `--aln-file-arg`,
 ;;; `--aln-manifest`, `--arg`, `--out`, `--out-elf`, `--raw`, ... and looks the entry up in `xa_exports_table`.
 ;;; Relocatable `--out-obj` builds (the native macOS Apple Silicon compiler: Mach-O + clang) have no such runtime

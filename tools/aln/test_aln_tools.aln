@@ -1,10 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tools/aln/test_aln_tools.aln -- End-to-end native smoke and failure-gate suite for tools/aln/*.aln
-;;;
 ;;; Exercises aln_ckpt_tool, aln_scorecard_report, aln_recsys_runner, aln_serve_daemon,
 ;;; aln_serve_engine, and the pure/FFI RecSys/ML suites against literal wire fixtures and
 ;;; exact POSIX exit statuses.
-;;;
 ;;; Usage:
 ;;;   ./tools/aln/test_aln_tools.aln [bins] [engine] [rtlib] [compiler]
 
@@ -415,9 +412,7 @@
   (expect-http cfg srv code (sh/path-join (cfg-tmp cfg) "http.out")
                (list "--method" "POST" "--path" (cat "/predict/" model) "--body" body)))
 
-;; ---------------------------------------------------------------------------
 ;; Section 1: Checkpoint tool (aln_ckpt_tool)
-;; ---------------------------------------------------------------------------
 
 ;; Build 4,096 empty tensor manifest rows in O(n) time to test large manifest handling.
 (def- build-many-manifest ((i i64) (n i64) (acc (list str))) -> str
@@ -691,9 +686,7 @@
   (print "[PASS] checkpoint round trip, independent frame, and rejection cases")
   t)
 
-;; ---------------------------------------------------------------------------
 ;; Section 2: Scorecard tool (aln_scorecard_report)
-;; ---------------------------------------------------------------------------
 
 ;; Run scorecard multi-file aggregation, gate enforcement, explicit-false, conflict, bigint, underflow, and escaping tests.
 (def- run-scorecard-suite ((cfg Cfg)) -> bool (!io !fs !fs-ro !exec)
@@ -780,9 +773,7 @@
       (assert! (not (has-unescaped-scan mt "](javascript" 0)) "live link in Markdown report")
       (assert! (not (s/contains mt "a` <img")) "row id escaped its code span"))))
 
-;; ---------------------------------------------------------------------------
 ;; Section 3: Recommender runner (aln_recsys_runner)
-;; ---------------------------------------------------------------------------
 
 ;; Run real native engine CPU self-test plus fake-engine sweep, thresholds, child status, and nesting depth guard.
 (def- run-recsys-runner-suite ((cfg Cfg)) -> bool (!io !fs !fs-ro !exec)
@@ -833,9 +824,7 @@
     (print "[PASS] recommender sweep, threshold gate, and child exit status")
     t))
 
-;; ---------------------------------------------------------------------------
 ;; Section 4: Model server (aln_serve_daemon + aln_serve_engine)
-;; ---------------------------------------------------------------------------
 
 ;; Assert every invalid predict payload returns HTTP 400 with an error JSON field.
 (def- check-bad-predicts ((cfg Cfg) (srv Srv) (bads (list str))) -> bool (!io !fs !fs-ro !exec)
@@ -1169,9 +1158,7 @@
     (print "[PASS] model server startup validation")
     t))
 
-;; ---------------------------------------------------------------------------
 ;; Section 5: Pure RecSys/ML and FFI driver suites
-;; ---------------------------------------------------------------------------
 
 ;; Run one pure (--caps none) or FFI compiler test file and assert its expected output marker.
 (def- run-ml-test ((secs i64) (env (list (pair str (? str)))) (compiler str) (path str)
@@ -1204,9 +1191,7 @@
                  "M18_FP8_LT_FFI_OK" "cublaslt fp8 gemm FFI (CPU + Mock CUDA/cuBLASLt/capture + Alien driver)")
     t))
 
-;; ---------------------------------------------------------------------------
 ;; Preflight and main entrypoint
-;; ---------------------------------------------------------------------------
 
 ;; Verify every required executable binary path exists and is executable.
 (def- check-exec-paths ((paths (list str))) -> bool !fs-ro

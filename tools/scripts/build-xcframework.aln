@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/build-xcframework.aln -- Build an Apple XCFramework (macOS + iOS + iOS Simulator) from one Alien source.
 ;;; For each of aarch64-apple-darwin, aarch64-apple-ios and aarch64-apple-ios-sim it runs alien-cli
 ;;; (--out-obj --lib --emit-header --emit-modulemap), archives the object into lib<Name>.a deterministically,
 ;;; then runs `xcodebuild -create-xcframework` when xcodebuild exists; otherwise it writes a deterministic

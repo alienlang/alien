@@ -1910,8 +1910,6 @@
   (let ((ty (xat9-type e env (put sigs '__xat9_strict_unk t))))
     (and (not (null ty)) (not (xat9-budget-err-p ty)) (not (xat9-has-unk-p ty)) (xat9-compatible-p decl ty))))
 
-;;; ---- Wave-T15 multi-parameter and associated-type trait helpers for T9C audit ----
-
 ;; Encodes one byte as two lowercase hex characters for collision-free Skolem identifiers.
 (def- xat9-t15-hex2 ((b i64)) -> str
   (let ((digits "0123456789abcdef")

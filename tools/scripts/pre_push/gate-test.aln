@@ -1077,8 +1077,6 @@
       (vec "and exit code 1" (swap "Tested: no" "$three") (cons "launch" (to-main "m0")) 1 "missing git Reviewed-By")
       (vec "and exit code 2" "true" (list "launch" "--bogus") 2 "unknown or incomplete argument: --bogus"))))
 
-;; ---- Groups ----
-
 ;; One group: #(name number-of-cases cases). The number is written down, so that a case cannot disappear unnoticed. Cases of a
 ;; group may use what earlier ones left behind. The slowest groups come first, which keeps the end of the run short.
 (def- groups ((root str)) -> (list any) !fs-ro
@@ -1127,8 +1125,6 @@
 (def- count-errors ((what str) (xs (list any)) (want i64)) -> (list str)
   (if (fx= (len xs) want) nil (list (cat "there are " (str (len xs)) " " what ", expected " (str want)))))
 
-;; ---- Jobs ----
-
 ;; Directory of a job below the scratch directory, with its empty HOME and TMPDIR.
 (def- job-dir ((pool any) (name str)) -> str !fs
   (let ((d (cat (gp/pool-scratch pool) "/" name))) (progn (sh/mkdir-p (cat d "/home")) (sh/mkdir-p (cat d "/tmp")) d)))
@@ -1176,8 +1172,6 @@
       ((null g) (print (cat "| no such group: " name)) 1)
       ((not (fx= (at r 0) 0)) (print-text (s/split-lines (at r 2))) 1)
       (t (if (fx= 0 (run-cases (child-env (car a) (nth 1 a) (nth 2 a) dir) td (cat dir "/gate") (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) (at g 2) 0)) 0 1)))))
-
-;; ---- Report ----
 
 (def- print-all ((tag str) (ls (list str))) -> bool !io (or (null ls) (progn (print (cat tag (car ls))) (print-all tag (cdr ls)))))
 
@@ -1229,8 +1223,6 @@
     (progn (print (cat word " pre-push " what ": " passed)) 0)
     (progn (print (cat "[FAIL] pre-push " what ": " (str (len errs)) " problem(s)")) (print-all "  " errs) 1)))
 
-;; ---- Guard ----
-
 (def- count-cases ((gs (list any)) (n i64)) -> i64 (if (null gs) n (count-cases (cdr gs) (fx+ n (len (at (car gs) 2))))))
 
 ;; Run the helpers alone.
@@ -1256,8 +1248,6 @@
 
 ;; Jobs at once: one for each processor, at most four. More would only slow down whatever else runs beside this test.
 (def- width () -> i64 (!fs-ro !exec) (let ((n (sh/nproc))) (if (fx> n 4) 4 n)))
-
-;; ---- Command line ----
 
 ;; Path below the repository root for a relative one. A program without a slash is looked up in PATH.
 (def- from-root ((p str)) -> str !fs-ro (if (s/starts-with p "/") p (cat (or (sh/cwd) ".") "/" p)))

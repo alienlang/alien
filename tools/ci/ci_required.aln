@@ -1,4 +1,3 @@
-;;; tools/ci/ci_required.aln -- Commands that no `test-*` target covers and that a job of multi-target.yml must keep.
 ;;; tools/ci/check_ci_coverage.aln runs this beside ci_coverage.aln, whose YAML and shell scanners it uses. Each command in
 ;;; `required-commands` must run where its failure fails the job. Each target in `required-recipes` has a recipe in the Makefile,
 ;;; and everything there that decides what the recipe does matches a SHA-256 pin. Without a rule, but still in `.PHONY`, make says
@@ -256,10 +255,6 @@
   ;; Problems with the commands that jobs of multi-target.yml must keep.
   (def check-required-commands ((yml str)) -> (list str) (required-errs yml (required-commands)))
 
-  ;; ===========================================================================
-  ;; 2. Recipes in the Makefile
-  ;; ===========================================================================
-
   ;; Each required target with the accepted SHA-256 digests of its `rule-text`. The coverage gate runs from the trusted ref,
   ;; so first land the digest of a new recipe beside the old one, then the recipe.
   (def- required-recipes () -> (list (list str))
@@ -327,7 +322,6 @@
   ;; Problems with the required commands in the workflow yml and with their recipes in the Makefile text mk.
   (def check-required ((mk str) (yml str)) -> (list str)
     (append (check-required-commands yml) (append (append (start-errs yml (start-pins)) (mt-errs yml (mt-job-pins))) (recipe-errs (required-recipes) (cov/join-mk-cont-loop (s/split-lines mk) nil nil nil) nil))))
-
 
   ;; Number of rows (label from to want) whose verdict on the workflow with `from` replaced by `to` is not want.
   (def- required-cases ((rows (list any)) (yml str) (fails i64)) -> i64 !io

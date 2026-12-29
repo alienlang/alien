@@ -1,6 +1,5 @@
 ;;; xa_verify_t18a.aln -- alien-verify Wave-T18 Pillar A: record patterns, type patterns, typed `match` and the
 ;;; optional binding forms (`if-some`, `when-some`, `if-match`, `when-match`).
-;;;
 ;;; A source pre-pass (run first by xan-prepare-forms) repeats the expander's diagnostics, lowers the binding
 ;;; forms to `let` / `if` / `match` and re-encodes every record and type pattern under reserved `__xt18a_` heads
 ;;; whose keys, modes and types sit inside `quote`, so every later pass walks them as ordinary patterns. Defaults
@@ -9,10 +8,6 @@
 ;;; test is the explicit range [-2^60, 2^60-1], defaults run only after every structural test of the arm, and a
 ;;; typed match that can fall through every arm fails with `Match failure`.
 ;;; Concatenated after xa_verify_t15.aln into build/xa_verify_all.aln (Makefile VERIFY_MODULES).
-
-;;; ============================================================================
-;;; Section 1: source pre-pass (validation and lowering)
-;;; ============================================================================
 
 ;; Lowercased name of a non-nil symbol, or "" for anything else.
 (def- xan-t18a-nm (x) -> str
@@ -105,9 +100,7 @@
     ((or (xan-t18a-bform-p (car steps)) (and (pairp (car steps)) (xan-t18a-bform-p (car (car steps))))) (car steps))
     (t (xan-t18a-bad-step (cdr steps)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Binding forms (contract section 5)
-;;; ---------------------------------------------------------------------------
 
 ;; Gensym `__xt18a_g<d>_<i>`: depth-indexed so a nested form never captures an outer one's temporaries.
 (def- xan-t18a-gs ((d i64) (i i64))
@@ -198,9 +191,7 @@
          (cons nil "when-match: expected (when-match pattern expr body ...)")
          (cons t (list 'match (nth 2 e) (list (nth 1 e) (xan-t18a-progn (cdr (cddr e)))) (list '_ nil))))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Record and type patterns (contract sections 1, 2 and 6)
-;;; ---------------------------------------------------------------------------
 
 ;; Pattern rewrite result: `(vec t pattern defaults)` with defaults in written order, or `(vec nil msg nil)`.
 (def- xan-t18a-pr (p ds) (vec t p ds))
@@ -458,10 +449,6 @@
 (def- xan-t18a-lower-top (cl)
   (if (and (pairp cl) (not (eq (car cl) '__xt18a_end))) (cons (xan-t18a-lit-lower (car cl)) (cdr cl)) cl))
 
-;;; ============================================================================
-;;; Section 2: type pattern classes
-;;; ============================================================================
-
 ;; Class of a type pattern's type: `fix` (i64 / fixnum), `int`, `num`, `float`, `str`, `sym`, `bool`, `nilc`,
 ;; `any`, `list`, `vec`, `map`, `(pk pred kind)` for packed vectors, `(symlit "s")`, `(nom kind)` for a declared
 ;; 0-arity struct or data type, `(rec kind)` for a structural record, `(opt C)` and `(or C ...)`. Returns
@@ -550,9 +537,7 @@
     (xan-let-ok ((c (xan-t18a-ty-class (car tys) genv)))
       (xan-t18a-ty-class-list (cdr tys) genv (cons c acc)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Kind-level decisions
-;;; ---------------------------------------------------------------------------
 
 ;; Can a value of atomic member kind `m` pass class `c`'s runtime test: `yes` (always), `no` (never) or `maybe`?
 (def xan-t18a-cm (c m0)
@@ -642,10 +627,6 @@
          (fix 'int) (int 'exint) (num 'num) (float 'float) (str 'str) (sym 'sym) (bool 'bool)
          (nilc 'null) (list 'list) (vec 'vec) (map 'map)
          (else nil)))))
-
-;;; ============================================================================
-;;; Section 3: runtime splits (path facts) and narrowed binders
-;;; ============================================================================
 
 ;; Atomic member kinds of a scrutinee kind with refinement views stripped to their runtime base.
 (def- xan-t18a-members (k)
@@ -868,10 +849,6 @@
          (cons (vec (at b 0) 'int (xan-st-add-eq-int (at b 2) (xan-lin-add (xan-lin-var (at b 0)) (xan-lin-var-c sv -1)))) acc))))
     (t (xan-t18a-same-int sv base (cdr brs) (cons (car brs) acc)))))
 
-;;; ============================================================================
-;;; Section 4: record patterns over map values
-;;; ============================================================================
-
 ;; Value kind of a map kind (`any` for a bare `map`).
 (def- xan-t18a-map-vk (k)
   (if (and (pairp k) (eq (car k) 'map) (pairp (cdr k))) (cddr k) 'any))
@@ -1024,10 +1001,6 @@
     (xan-let-ok ((r (xan-t18a-rec-row closed fs (car mvs) env genv)))
       (xan-t18a-rec-views closed fs (cdr mvs) env genv (xan-append-fast macc (at r 0)) (xan-append-fast facc (at r 1))))))
 
-;;; ============================================================================
-;;; Section 5: VC entry points (delegated from xa_verify_vc.aln)
-;;; ============================================================================
-
 ;; True for a pattern this shard models (`__xt18a_end` is the typed-match fallthrough marker).
 (def xan-t18a-pat-p (pat) -> bool
   (or (eq pat '__xt18a_end) (xan-t18a-new-pat-p pat) (and (pairp pat) (eq (car pat) '__xt18a_srec))))
@@ -1153,10 +1126,6 @@
 ;; Expression heads of the synthetic default carrier.
 (def xan-t18a-expr-head-p (hd) -> bool
   (or (eq hd '__xt18a_dg) (eq hd '__xt18a_ds)))
-
-;;; ============================================================================
-;;; Section 6: record patterns over structural records (Wave-T15 struct encoding)
-;;; ============================================================================
 
 ;; True when every arm of a match can run on a structural record scrutinee: record, type, wildcard and
 ;; fallthrough-marker patterns only.

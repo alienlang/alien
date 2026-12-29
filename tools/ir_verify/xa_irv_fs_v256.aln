@@ -1,4 +1,3 @@
-;;; tools/ir_verify/xa_irv_fs_v256.aln -- Independent audit of Typed Alien-S 256-bit SIMD (`"x64-alien-s"` MIR dumps).
 ;;; Proves six rules on the final instructions, before static labels are rewritten:
 ;;;   V1  every AVX2 / FMA3 / F16C instruction, and every call, jump or conditional jump to a `(cpu-pre ...)` leaf, is
 ;;;       dominated by a taken test of the startup flag word, unless the function itself is listed in `(cpu-pre ...)`;
@@ -342,8 +341,6 @@
       (t
        (let ((e (xav-y-fns (nth 4 f1) pre reqs (xav-rt-allow-fp-simd-p rt-tbls) (fxor 4 (if (xav-rt-allow-crc32-p rt-tbls) 32 0)))))
          (if (null e) (vec (xav-y-set-nth f1 4 (xav-y-plain-fns (nth 4 f1) nil) nil) nil (append rt-tbls (list 'v256-ok))) (vec nil (cat "[x64-alien-s MIR] " e) rt-tbls)))))))
-
-;;; ---- Both audits ----
 
 ;; `ins` as the AVX-512 rules see it once this audit has proved its leaf: the same memory writes and GPR results without an AVX
 ;; instruction, consed onto reversed `acc`.

@@ -1,10 +1,6 @@
-;;; ============================================================================
-;;; xa_st_t21a.aln -- Wave-T21 Pillar A self-test: the zero-cost newtype gate.
-;;;
 ;;; Each newtype program and its hand-written base-type twin (newtypes replaced by their bases, helper calls by
 ;;; their arguments) must emit byte-identical AIR-L at -O1 and -O2: no wrapper function, no allocation, no guard
 ;;; and the unboxed `f64` calling convention wherever the twin has it.
-;;; ============================================================================
 
 ;; The `(name newtype-source twin-source)` pairs of the AIR identity gate.
 (def xat-t21a-air-pairs () -> (list (list str))

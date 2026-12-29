@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/os_whole_audit.aln -- Whole-OS composed access: build-time zero-Lean AOSW1 auditor and certificate emitter
-;;;
 ;;; Evaluates the 20 composed roots of lib/os/whole_mods/whole_access.aln over the canonical profile tables of the five tiers
 ;;; (repository tables, not release-authenticated) or over an AOSW1 manifest (consistency mode), rejects every
 ;;; violation fail-closed with a stable ERR_WOS_* code, and emits the deterministic Lean 4 certificate
@@ -29,10 +27,6 @@
 (import os.dev_profiles :as dprof)
 (import os.dev_cert :as dcert)
 
-;; ---------------------------------------------------------------------------
-;; 1. Manifest model
-;; ---------------------------------------------------------------------------
-
 ;; One AlienNet row: the integer fields in grammar order, then the host pattern and flow path strings.
 (struct NetRow (v (list i64)) (host str) (path str))
 
@@ -55,10 +49,6 @@
 ;; A finding for app a.
 (def- fnd ((a App) (check i64) (row i64) (code str) (detail str)) -> Finding
   (make-finding (app-dom a) check row code (app-name a) detail))
-
-;; ---------------------------------------------------------------------------
-;; 2. Small list and range helpers
-;; ---------------------------------------------------------------------------
 
 ;; x in [lo, hi].
 (def- in-p ((x i64) (lo i64) (hi i64)) -> bool (and (fx>= x lo) (fx<= x hi)))
@@ -155,10 +145,6 @@
 ;; Every byte of h from i on is 0-9 or a-f.
 (def- hex-loop ((h str) (i i64)) -> bool (or (fx>= i (len h)) (let ((c (byte h i)))
         (and (or (in-p c 48 57) (in-p c 97 102)) (hex-loop h (fx+ i 1))))))
-
-;; ---------------------------------------------------------------------------
-;; 3. AOSW1 reader (parse-lisp; unknown or duplicate keys and non-literal values are ERR_WOS_ARG)
-;; ---------------------------------------------------------------------------
 
 ;; Collect the keyed entries of items: single keys map to the entry's values, multi keys to a list of them.
 (def- entries ((items any) (single (list str)) (multi (list str)) (m (map str any))) -> (res/Result (map str any) str)
@@ -343,10 +329,6 @@
       (t (let ((h (res/ok-val hd)) (l (car (res/ok-val lv))))
            (res/Ok (make-man (at h 0) 1 (at h 1) (at l 0) (at l 1) (at l 2) (res/ok-val bd) (res/ok-val ps) (res/ok-val as) (res/ok-val vs) (res/ok-val v3s))))))))
 
-;; ---------------------------------------------------------------------------
-;; 4. Item 1: closed per-field ranges (ERR_WOS_ARG)
-;; ---------------------------------------------------------------------------
-
 ;; Ranges of one FS ceiling row.
 (def- fs-ceil-ok ((r (list i64))) -> bool
   (and (id-p (wa-nth r 0)) (in-p (wa-nth r 1) 1 7) (acc/os-acc-valid-masks-p (wa-nth r 2) (wa-nth r 3) (wa-nth r 4) (wa-nth r 5) 0 (wa-nth r 6) 0 0)
@@ -484,10 +466,6 @@
                               (prin-caps p)) (all-rows (lambda (r) (in-p (wa-nth r 0) 0 63)) (prin-ceils p)))))
       (prin-arg-findings (cdr ps) (if ok acc (cons (make-finding (prin-dom p) 1 0 "ERR_WOS_ARG" "principal" "principal row out of range") acc))))))
 
-;; ---------------------------------------------------------------------------
-;; 5. Items 2 to 5: bind, domain identity, launch and untrusted confinement
-;; ---------------------------------------------------------------------------
-
 ;; Item 2 in consistency mode: every present bind value is 64 lowercase hex characters.
 (def- bind-findings ((m Man)) -> (list Finding) (bind-loop (man-binds m) (list "aosp1" "aosn1" "aosd1" "aosh1") nil))
 
@@ -554,10 +532,6 @@
 (def- untr-net-ok ((rs (list NetRow))) -> bool (or (null rs) (let ((v (netrow-v (car rs))))
         (and (fx= (fxand (wa-nth v 8) 4) 4) (fx= (wa-nth v 7) 0) (fx= (wa-nth v 2) 1) (fx= (wa-nth v 4) 4) (fx= (wa-nth v 3) 16)
              (fx>= (wa-nth v 6) 1) (url/os-net-host-pattern-exact-p (netrow-host (car rs))) (untr-net-ok (cdr rs))))))
-
-;; ---------------------------------------------------------------------------
-;; 6. Held authority (Section 4.6) and items 6, 7: ceilings and containment
-;; ---------------------------------------------------------------------------
 
 ;; Held bit of a device cap kind (0 MMIO, 2 IRQ, 3 DMA, 4 CLASS).
 (def- dev-kind-held ((k i64)) -> i64 (cond ((fx= k 0) 4096) ((fx= k 2) 8192) ((fx= k 3) 16384) ((fx= k 4) 32768) (t 0)))
@@ -679,10 +653,6 @@
             (if sod (list (fnd a 7 0 "ERR_WOS_CONTAIN" "NET or UI authority combined with device authority")) nil)
             (if gate (list (fnd a 7 0 "ERR_WOS_CONTAIN" "a privileged gate class admits the app")) nil))))
 
-;; ---------------------------------------------------------------------------
-;; 7. Item 8: declared flows and the automatic sweep (Roots 2 and 3 with the Section 6.2 defaults)
-;; ---------------------------------------------------------------------------
-
 ;; The 33 Root 2/3 read arguments for read cap r and object fields o (space id type cls sinks foreign owner sealed).
 (def- read-args ((m Man) (a App) (r (list i64)) (o (list i64))) -> (list i64)
   (let* ((b (man-boot m)) (d (app-dom a)) (scoped (fx= (fxand (wa-nth r 8) 2) 2)))
@@ -729,10 +699,6 @@
            (bad (and (fx>= (wa-nth c 7) 2)
                      (or (eval-transfer m a 3 c c o (list 0 0 63)) (eval-transfer m a 4 c c o (list 0 0 63))))))
       (sweep-loop m a (cdr cs) (if bad (cons (fnd a 8 (car c) "ERR_WOS_FLOW" "class >= 2 cap admits paths 3 or 4") acc) acc)))))
-
-;; ---------------------------------------------------------------------------
-;; 8. Item 9: AOSWS1 snapshot and step verdicts (Roots 6 and 7)
-;; ---------------------------------------------------------------------------
 
 ;; Exactly n integer literals (optionally signed) and nothing after them.
 (def- ints-n ((xs any) (n i64)) -> bool
@@ -810,10 +776,6 @@
 (def- epoch-loop ((cs (list i64)) (kind str) (i i64) (acc (list Finding))) -> (list Finding) (cond
     ((null cs) (reverse acc)) ((fx= (fxand (car cs) 1) 1) (epoch-loop (cdr cs) kind (fx+ i 1) acc))
     (t (epoch-loop (cdr cs) kind (fx+ i 1) (cons (make-finding 0 9 i "ERR_WOS_EPOCH" "-" (cat kind " verdict differs")) acc)))))
-
-;; ---------------------------------------------------------------------------
-;; 9. Canonical mode: the repository tables of one tier (not release-authenticated)
-;; ---------------------------------------------------------------------------
 
 ;; The AlienFS Spaces of a tier.
 (def- tier-spaces ((tier i64)) -> (list aprof/SpacePolicy)
@@ -1079,10 +1041,6 @@
 (def- canonical-apps ((tier i64) (ds (list i64)) (fscaps (list (list i64))) (acc (list App))) -> (list App)
   (if (null ds) (reverse acc) (canonical-apps tier (cdr ds) fscaps (cons (canonical-app tier (car ds) fscaps) acc))))
 
-;; ---------------------------------------------------------------------------
-;; 10. Canonical AOSW1 bytes and digest (little-endian, u32-length-prefixed strings)
-;; ---------------------------------------------------------------------------
-
 ;; Push the low n bytes of v little-endian (two's complement through arithmetic shifts).
 (def- push-le ((sb !strbuf) (v i64) (n i64) (i i64)) -> !strbuf
   (if (fx>= i n) sb (push-le (strbuf-push-byte! sb (fxand (fxshr v (fx* 8 i)) 255)) v n (fx+ i 1))))
@@ -1171,10 +1129,6 @@
 ;; aosw1_digest = hex(sha256(bytes)).
 (def- aosw1-digest ((m Man)) -> str (s/bytes-to-hex (sha256 (aosw1-bytes m))))
 
-;; ---------------------------------------------------------------------------
-;; 11. Pipeline (routing rule: any item 1 failure stops after item 1)
-;; ---------------------------------------------------------------------------
-
 ;; Every app finding of items 3 to 8.
 (def- app-findings ((m Man) (as (list App)) (acc (list Finding))) -> (list Finding) (if (null as) acc
     (let ((a (car as)))
@@ -1244,10 +1198,6 @@
 (def- print-findings ((fs (list Finding)) (app str)) -> i64 !io (if (null fs) 0 (let ((f (car fs)))
       (progn (if (or (equal app "") (equal (finding-app f) app) (member-s (finding-app f) (list "-" "aosw2" "aosw3"))) (print (finding-line f)) nil)
              (fx+ 1 (print-findings (cdr fs) app))))))
-
-;; ---------------------------------------------------------------------------
-;; 12. Certificate emission (deterministic Lean 4, ASCII, "\n" line endings)
-;; ---------------------------------------------------------------------------
 
 ;; A Lean integer literal (negative values parenthesized).
 (def- lint ((x i64)) -> str (if (fx< x 0) (cat "(" (str x) ")") (str x)))
@@ -1402,10 +1352,6 @@
 ;; Principal doms.
 (def- prin-doms ((ps (list Prin)) (acc (list i64))) -> (list i64)
   (if (null ps) (reverse acc) (prin-doms (cdr ps) (cons (prin-dom (car ps)) acc))))
-
-;; ---------------------------------------------------------------------------
-;; 13. Certificate theorems
-;; ---------------------------------------------------------------------------
 
 ;; Lean binder names of the 49 Root 2 arguments.
 (def- t2-names () -> (list str)
@@ -1653,10 +1599,6 @@
            "  cases hs with\n  | inl hs =>\n    " (t2-call-in "transfer_denied_of_rsinks" ns hn (cat ms " (by decide) (by decide) (by decide) hs") "      ")
            "  | inr hs =>\n    " (t2-call-in "transfer_denied_of_osinks" ns hn (cat ms " (by decide) (by decide) (by decide) hs") "      ")))))
 
-;; ---------------------------------------------------------------------------
-;; 14. Certificate assembly and the runtime agreement of every decided fact
-;; ---------------------------------------------------------------------------
-
 ;; The held value of dom d (-1 when absent).
 (def- held-dom ((as (list App)) (d i64)) -> i64 (let ((a (app-of as d))) (if (null a) -1 (held-of a))))
 
@@ -1801,10 +1743,6 @@
 (def- cert-sections ((top str) (ms (list Man)) (app str) (whole-d3 str) (txt (list str)) (names (list str))) -> (pair str (list str))
   (if (null ms) (cons (string-join (reverse txt) "") names) (let ((s0 (cert-section top (car ms) app whole-d3)))
       (cert-sections top (cdr ms) app whole-d3 (cons (car s0) txt) (append names (cdr s0))))))
-
-;; ---------------------------------------------------------------------------
-;; 15. CLI
-;; ---------------------------------------------------------------------------
 
 ;; The arity of a known option (-1 for an unknown one).
 (def- opt-arity ((o str)) -> i64 (cond ((member-s o (list "--canonical" "--require-v2" "--require-v3" "--require-v4")) 0)

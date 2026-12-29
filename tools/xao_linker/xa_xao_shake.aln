@@ -2,10 +2,6 @@
 ;;; linker: Phase 1 symbolic plan & Section-27 validation -> Phase 2 O(V+E) reachability BFS & compaction
 ;;; -> Phase 3 VA layout, AArch64 veneers, BTBL & XREL2 patching.
 
-;; ============================================================================
-;; 1. XAOA Detection, Checked Decoding & Encoding
-;; ============================================================================
-
 ;; True when raw bytes carry `"XAOA"` magic, or an object vector carries XAOA sections 30..33.
 (def xal-xaoa-p ((raw str)) -> bool (and (fx>= (len raw) 124) (string-eq-at raw 0 "XAOA")))
 (def xal-obj-xaoa-p ((obj vec)) -> bool (fx>= (len obj) 34))
@@ -67,10 +63,6 @@
                              (xal-slice-opt raw (at pv 26) (at pv 27)) (xal-slice-opt raw (at pv 27) (at pv 28))
                              (xal-xaoa-cdata-max-aln raw (at pv 25) (at pv 26) 8) (fxand flags 960)))))))
              nil)))))))
-
-;; ============================================================================
-;; 2. Parsed Span Tables & O(log S) Atom Lookup
-;; ============================================================================
 
 ;; Shared non-provider metadata sentinel for `fspan` records with `has_xis_provider_meta == 0` (zero per-span alloc).
 (def- xal-no-prov-meta () -> vec #(nil))
@@ -186,10 +178,6 @@
          (fx+ hint 1))
         (t (xal-xaoa-bsearch offs lens off 0 k))))))
 (def- xal-sp-count ((sp any)) -> i64 (if (null sp) 0 (i64-vec-len (at sp 0))))
-
-;; ============================================================================
-;; 3. Phase 1: Pure Symbolic Plan, Full Structural XREL2, EXPORT/BTBL & Section-27 Validation
-;; ============================================================================
 
 ;; True when `sym` is one of the 5 permitted address-only symbolic end-marker sentinels (fast tail-byte prefilter).
 (def- xal-xaoa-end-sentinel-p ((sym str)) -> bool
@@ -462,10 +450,6 @@
   (if (null iobjs) (reverse acc) (let ((obj (cdr (car iobjs))) (oi (car (car iobjs)))) (xal-apply-pins (cdr iobjs) pins
         (cons (if (fx= (len pins) 0) obj (xal-pin-tbl (xal-pin-tbl (xal-pin-tbl (xal-pin-tbl (xal-pin-tbl obj 7 oi 0 pins) 8 oi 2 pins) 9 oi 3 pins) 10 oi 1 pins) 15 oi 1 pins))
               acc)))))
-
-;; ============================================================================
-;; 4. Phase 2: O(V + E) Reachability BFS (Flat !u8-vec State, Zero-Alloc Queue) & Deterministic Span Compaction
-;; ============================================================================
 
 ;; Collision-free dense atom ids: `bs[4*oi + sec]` is the prefix sum of every earlier `(object, section)` span count.
 (def- xal-bfs-bases ((metas vec) (oi i64) (n i64) (cur i64) (acc xal-IntList)) -> i64-vec
@@ -1130,10 +1114,6 @@
               (t (xal-compact-all-loop iobjs metas lts bs vis-fin rt-am nil 0 0 0 0)))))))
 (def- xal-copy-vec ((src vec) (i i64) (n i64) (dst !vec)) -> !vec
   (if (fx>= i n) dst (xal-copy-vec src (fx+ i 1) n (vec-set dst i (at src i)))))
-
-;; ============================================================================
-;; 5. Phase 3: VA Layout, AArch64 Veneers, XREL2 Patching & ELF64 Emission
-;; ============================================================================
 
 ;; Convert an XAOA object's Section-28 `xrel2` records into legacy-compatible `.text` / `.cdata` / `.gdata` / `.mdata`
 ;; patched byte buffers given exact section base VAs `#(tva cva gva mva)` and resolved external `vas-bin`.

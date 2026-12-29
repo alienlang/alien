@@ -1,11 +1,8 @@
-;;; xa_opt_t18.aln -- Wave-T18 Pillar A support for alien-opt:
 ;;; Section 2.5.7 pattern walkers for `(record ...)` and `(: p T)`, default-expression
 ;;; optimization and congruence verification, and scoping/shadowing/taint for
 ;;; `if-some`, `when-some`, `if-match`, and `when-match`.
 
-;;; ============================================================================
 ;;; T18.1 Pattern Predicates, Binder Extraction, and Binding-Form Parsers
-;;; ============================================================================
 
 ;; True when `pat` is a `(record ...)` pattern form.
 (def xao-t18-rec-pat-p (pat) -> bool
@@ -172,9 +169,7 @@
         (is-if (vec (car args) (cadr args) (list (nth 2 args)) (fx= n 4) (if (fx= n 4) (nth 3 args) nil)))
         (t (vec (car args) (cadr args) (cddr args) nil nil))))))
 
-;;; ============================================================================
 ;;; T18.2 Core Reader (->> and dotted-code) & Purity Helpers
-;;; ============================================================================
 
 ;; Pushes record default expressions from `pat` onto `xao-improper-loop`'s worklist at depth 0.
 (def xao-t18-improper-push-pat (pat stk)
@@ -233,9 +228,7 @@
           (cons (cons (at sp 1) sh))
           (cons t))))))
 
-;;; ============================================================================
 ;;; T18.3 Taint, Non-Int, and Static-Fact Walkers
-;;; ============================================================================
 
 ;; Walks a `(record ...)` pattern in `xao-pat-walk`: puns and default binders taint as `'num`; sub-patterns walk with
 ;; unknown field type (fail-closed); keys and default expressions are never binders.
@@ -332,9 +325,7 @@
              (civ (xao-match-clause-iv pat scrut scrut-k sh iv0 tctx)))
         (cons t (cons (vec then-e csh civ) (cons (vec else-e sh iv0) rem)))))))
 
-;;; ============================================================================
 ;;; T18.4 Pattern Default Rewriting & Binding-Form Optimization
-;;; ============================================================================
 
 ;; Depth-bounded pattern default optimizer (capped at depth 256 so hostile deep patterns stay untouched without stack overflow).
 (def xao-t18-opt-pat-d (pat laws (max-iters i64) (node-cap i64) impure-fns shadow int-vars (has-setq bool) epset (depth i64))
@@ -472,9 +463,7 @@
                         anyc
                         (if anyc (vec 'opaque certs) nil)))))))))))))
 
-;;; ============================================================================
 ;;; T18.5 Independent Congruence Verifier Steps (Defaults & Binding Forms)
-;;; ============================================================================
 
 ;; Verifies that two patterns `p1` and `p2` differ ONLY in one record default expression, justified in enclosing `shadow`/`int-vars`.
 (def xao-t18-vstep-pat (p1 p2 rule-name dir law-map impure-fns shadow int-vars tctx) -> bool

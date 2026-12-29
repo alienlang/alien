@@ -3,7 +3,6 @@
 ;;; `let` / `lambda` refinement predicates. Pure S-expression transforms with no tool dependency, concatenated into
 ;;; both build/xa_verify_all.aln (VERIFY_MODULES) and build/xa_lean_all.aln (LEAN_MODULES), so `alien-verify` and
 ;;; `alien-lean` read one closed-world model. Names use the neutral `xat21-` prefix; `xan-t21-` entries delegate.
-;;;
 ;;; Model: every `(dyn T)` (keyed by trait and associated-type bindings) becomes a generated ADT whose variants are
 ;;; exactly the concrete types packed anywhere in the input (dead code included), every `pack-dyn` becomes the
 ;;; variant constructor of its statically determined type, and the ADT implements `T` and its supertraits with one
@@ -11,10 +10,6 @@
 ;;; then an independent symbolic ADT value, so two values never share a tag, and recursion through a dispatcher is
 ;;; an ordinary call-graph cycle. Opacity (Wave-T18 B11) and refusing `--no-typecheck` (O-M8) make the variant
 ;;; encoding observationally equal to the runtime inline vtable for every typechecked program.
-
-;;; ============================================================================
-;;; Section 1: Small helpers
-;;; ============================================================================
 
 ;; Short-circuiting Result binder `(cons ok val)` local to this shard, so it depends on no tool's macro.
 (defmacro xat21-let-ok (bnds &rest body)
@@ -177,10 +172,6 @@
 (def xat21-fresh ((base str) used (k i64)) -> str
   (let ((s (cat base (str k))))
     (if (has used s) (xat21-fresh base used (fx+ k 1)) s)))
-
-;;; ============================================================================
-;;; Section 2: Declaration tables (traits, impls, types, defs)
-;;; ============================================================================
 
 ;; Method record of a trait signature item `(m params -> R [effects] contracts...)`:
 ;; `(vec name params ret effects contracts default-p)`.
@@ -370,10 +361,6 @@
 ;; their own type key (never expanded to the base) and count as ground, so dispatch matches the compiler's.
 (def xat21-collect-nt (forms nts) (xat21-collect-b forms (xat21-collect-a forms (put (xat21-empty-st) 9 nts))))
 
-;;; ============================================================================
-;;; Section 3: Types (aliases, keys, type variables, D5 contents)
-;;; ============================================================================
-
 ;; Base of an inline-refined spelling: `(T pred)` and `(T b pred ...)` read as `T`; anything else unchanged.
 (def xat21-unrefine (ty)
   (cond
@@ -555,9 +542,6 @@
 (def xat21-gkey (sp st) -> str
   (cat (at sp 0) "|" (xat21-akey (xat21-closure-assocs (xat21-closure (list (at sp 0)) st nil) st nil) (at sp 2) st "")))
 
-;;; ============================================================================
-;;; Section 4: Lexically scoped walk (pack sites, dispatch factors, rewriting)
-;;; ============================================================================
 ;;; One walker serves collection and rewriting. `cx` is `(vec st ctx tvs table)`: the declaration table, the
 ;;; context label for diagnostics, the type variables in scope and the rewrite table (empty while collecting,
 ;;; so every `pack-dyn` is kept). `acc` is `(vec sites factors)`. Variable types follow the compiler's lexical
@@ -867,10 +851,6 @@
     ((xat21-is (car ty) "dyn") t)
     (t (or (xat21-ty-bad-dyn (car ty)) (xat21-ty-bad-dyn (cdr ty))))))
 
-;;; ============================================================================
-;;; Section 5: Fail-closed diagnostics D1 to D9 (exact text, Section 5.2)
-;;; ============================================================================
-
 ;; D1: the packed operand's concrete type is not statically determined.
 (def xat21-msg-d1 ((txt str) (ctx str)) -> str
   (cat "Unmodelled dyn pack site: cannot determine the concrete type packed at " txt " in " ctx))
@@ -910,10 +890,6 @@
 ;; Closed-world budgets: case splits per context (D9) and packed types per trait (instance fixpoint cap).
 (def xat21-split-cap () -> i64 256)
 (def xat21-inst-cap () -> i64 64)
-
-;;; ============================================================================
-;;; Section 6: Closedness inputs (whole program, exports, precompiled units)
-;;; ============================================================================
 
 ;; Module information of the pre-flattening program: `(vec exported-traits module-names imports meta-forms)`,
 ;; exported traits as qualified lowercase `m/t` names.
@@ -1009,10 +985,6 @@
       ((and exported (not (null (xat21-ext-import (at mi 2) (at mi 1)))))
        (xat21-msg-d7 tn (xat21-ext-import (at mi 2) (at mi 1))))
       (t nil))))
-
-;;; ============================================================================
-;;; Section 7: Whole-input walk (every function, impl, trait default, law and top-level form)
-;;; ============================================================================
 
 ;; Occurrences `(vec group trait ctx effects assoc-map)` of every `(dyn spec)` and `(pack-dyn spec ...)` in a tree.
 (def xat21-occ (stk (ctx str) st acc)
@@ -1133,10 +1105,6 @@
 ;; `xat21-rw-dyn` over a list.
 (def xat21-rw-dyn-list (xs st table acc)
   (if (null xs) (reverse acc) (xat21-rw-dyn-list (cdr xs) st table (cons (xat21-rw-dyn (car xs) st table) acc))))
-
-;;; ============================================================================
-;;; Section 8: Closed sets Pack(T), filters and checks
-;;; ============================================================================
 
 ;; Groups of reached occurrences: group key -> `(vec trait first-ctx effect-lists assoc-map)`.
 (def xat21-groups (occs acc)
@@ -1320,9 +1288,6 @@
             ((not (null (xat21-variant-err tn vs st))) (cons nil (xat21-variant-err tn vs st)))
             (t (cons t vr))))))))
 
-;;; ============================================================================
-;;; Section 9: Generated model (variant ADT, dispatchers, receiver wrappers, type-parameter packer)
-;;; ============================================================================
 ;;; The generated names use the reserved `__xa_` prefix, which no user binder or definition may use (the compiler
 ;;; refuses it and both tools refuse user binders spelled with it), so they never collide with user names. The
 ;;; packer method a type-parameter pack needs is a trait method, and trait method names may not start with `__`,
@@ -1468,10 +1433,6 @@
     (let ((r (xat21-gen-trait-impl gk vs (car tls) gam dsym (if (equal (car tls) tn) pk nil) st)))
       (xat21-gen-closure gk vs (cdr tls) gam dsym pk tn st
         (vec (at acc 0) (cons (car r) (at acc 1)) (xat21-app (cdr r) (at acc 2)))))))
-
-;;; ============================================================================
-;;; Section 10: Table, packer wiring, recursion (D8) and case-split budget (D9)
-;;; ============================================================================
 
 ;; True when a trait has a type-parameter pack site.
 (def xat21-tparam-site-p ((tn str) sites)
@@ -1657,10 +1618,6 @@
             (cons nil (xat21-msg-d9 (at f 1) (at f 0) p))
             (xat21-chk-d9 (cdr fs) table st (put prods (at f 0) p))))))))
 
-;;; ============================================================================
-;;; Section 11: Entry point
-;;; ============================================================================
-
 ;; True when any `dyn` or `pack-dyn` form occurs outside quoted data.
 (def xat21-has-dyn-p (stk) -> bool
   (cond
@@ -1706,9 +1663,6 @@
 ;; newtypes over a scalar, which `alien-verify` models as 0-arity aliases but packs as their own nominal types.
 (def xan-t21-dyn-desugar (forms pre reach nts) (xat21-dyn-desugar-nt forms pre reach nts))
 
-;;; ============================================================================
-;;; Section 12: Anonymous inline refinements and `let` / `lambda` predicates (Sections 5.4 and 5.5)
-;;; ============================================================================
 ;;; Runs first in each front end. A parameter `(x (T b p ...))` becomes the binder form `(x T q)`, a nullable
 ;;; `(x (? (T b p ...)))` becomes `(x (? T) (or (null x) q))` and a return `-> (T r p ...)` becomes `-> (T q)`,
 ;;; `q` the conjunction with the binder substituted capture-avoidingly. Every predicate-local name (`let` / `let*`
@@ -2330,10 +2284,6 @@
     (t (let ((p (xat21-param (car ps))))
          (xat21-param-types-map (cdr ps)
            (if (and (xat21-name-p (car p)) (xat21-name-p (cdr p))) (put acc (xat21-lc (car p)) (xat21-lc (cdr p))) acc))))))
-
-;;; ============================================================================
-;;; Section 13: Shared self-test corpus (alien-verify and alien-lean run the same programs)
-;;; ============================================================================
 
 ;; Closed-world dyn and refinement programs that must verify: `(vec name source)`.
 (def xat21-st-good ()

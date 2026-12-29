@@ -1,4 +1,3 @@
-;;; tools/eval/xa_eval_scope.aln -- alien-eval module-scope trait-capture checks and module privacy helpers.
 ;;; Split out of tools/xa_eval_ext.aln (Wave R0 size ratchet): the call-head scanner, the merged module-scope bind
 ;;; map behind the evaluator's trait-capture diagnostics, and the privacy lookups its module checks share. The
 ;;; evaluator never reads a `(__xa_mod_priv_meta ...)` record: only the compiler's `.xme` entry points do, and

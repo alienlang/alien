@@ -1,5 +1,4 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
-;;; tools/scripts/check_mutations.aln -- Generic Lean 4 extracted-proof mutation testing CLI
 ;;; Usage:
 ;;;   check_mutations.aln --manifest <spec.sexp> [--jobs N] [--json] [--only <id1,id2>] [--lean <path>]
 ;;;   check_mutations.aln --self-test [--lean <path>] [--jobs N]

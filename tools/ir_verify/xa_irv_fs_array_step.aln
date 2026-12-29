@@ -1,7 +1,6 @@
 ;;; tools/ir_verify/xa_irv_fs_array_step.aln -- Transfer functions of the S3-8a MIR verifier over the domain of
 ;;; tools/ir_verify/xa_irv_fs_array_dom.aln: memory checks, x86-64 and AArch64 instructions, and the per-function
 ;;; worklist. Calls are in tools/ir_verify/xa_irv_fs_array_call.aln.
-;;;
 ;;; Module environment `m`:  `#(functions x64 ext-leaves meta static-rows live-in-masks extern-signatures)`.
 ;;; Function record `fe`:    `#(insts labels count ptr-rows slice-rows array-rows row-index thresholds loop-heads name)`.
 ;;; Environment `e`:         `#(m fe strict lax pass)`; a `pass` that is a multiple of 8 runs the worklist, any other
@@ -27,8 +26,6 @@
 ;; Provenance of a value once its exact form is lost: a frame address then counts as hard.
 (def xas-loose (v) -> i64 (if (xad-frame-p v) 2 (xad-taint v)))
 (def xas-loose-why (v) -> str (if (xad-ptr-p v) (if (xad-frame-p v) "frame-address" "pointer-arith") (xad-why v)))
-
-;;; ---- Stack Slots ----
 
 ;; Lowest and highest stack offset that address form `f` may name. A form that can leave the signed range wraps around the
 ;; address space and may name any slot.
@@ -57,8 +54,6 @@
   (if (null vals) slots (xas-put-slots (put slots c (car vals)) (+ c 8) (cdr vals))))
 (def- xas-max-taint (vals (t0 i64)) -> i64 (if (null vals) t0 (xas-max-taint (cdr vals) (xad-imax t0 (xad-taint (car vals))))))
 (def- xas-any-frame-p (vals) -> bool (cond ((null vals) nil) ((xad-frame-p (car vals)) t) (t (xas-any-frame-p (cdr vals)))))
-
-;;; ---- Array Rows and Bounds ----
 
 (def- xas-sel-terms (ts (mask i64) acc) -> any
   (if (null ts) (reverse acc) (xas-sel-terms (cdr ts) (fxshr mask 1) (if (fx= (fxand mask 1) 1) (cons (car ts) acc) acc))))
@@ -121,8 +116,6 @@
       (deny (cat wh ": A4/A5 write to read-only " (at o 1)))
       ((not in) (cat wh ": A4/A5 out-of-bounds access on " (at o 1) " at [" (str lo) ", +" (str wd) ") vs size " (str (at o 3))))
       (t ""))))
-
-;;; ---- Memory Accesses ----
 
 ;; Set each of `dsts` to a loaded number in `[lo, hi]`.
 (def- xas-load-regs ((st vec) (e vec) (i i64) dsts lo hi (tn i64) (why str)) -> vec
@@ -194,8 +187,6 @@
            (if (vecp hit) (xad-set s6 (car dsts) hit)
              (xas-load-regs s6 e i dsts lo hi tn (cond ((fx= tn 0) (if mf "frame-ret" "")) ((fx= rt 2) "slot-ld-part") (t "ext-call-ret"))))
            w))))))
-
-;;; ---- Arithmetic ----
 
 ;; Object of pointer `p` plus number `v`. Stack offsets are not bounds-checked, so a stack address moved by a tainted number
 ;; is marked `fp!`, and an access through it needs a proven range.
@@ -440,8 +431,6 @@
          (o (lambda (sz (mu bool)) -> vec (xad-ptr (vec 3 lbl lbl sz nil mu) (xad-fk 0)))))
     (cond ((vecp pt) (funcall o (fx* (at pt 4) 8) nil)) ((vecp eo) (funcall o (at eo 2) (at eo 4))) ((vecp sd) (funcall o (at sd 2) t)) (t (xad-clean nil)))))
 
-;;; ---- x86-64 ----
-
 (def- xas-range-of ((op i64)) -> any
   (case op ((38 40) (cons 0 255)) ((245 246) (cons 0 65535)) ((135 42 247) (cons 0 4294967295)) (143 (cons -32768 32767))
     ((120 261) (cons -2147483648 2147483647)) (else (cons (xad-min) (xad-max)))))
@@ -629,8 +618,6 @@
            (let* ((v (xad-get st 0)) (tn (if (fx= op 229) 0 (xas-loose v)))) (xas-ok (xad-cc (xad-fresh st i 0 (xad-min) (xad-max) tn (cond ((fx> tn 0) (xas-loose-why v)) ((xad-flag-p st 8192) "frame-ret") (t (xad-why0 v)))) nil) w)))
           (t (xas-generic e w st i rm wm (not (fx= xr 0)) (not (fx= xw 0)) (or (xav-fpx-keep-flags-p op) (fx= op 75) (fx= op 186)) wh)))))))
 
-;;; ---- AArch64 ----
-
 (def- xas-a64-pair ((e vec) (w vec) (st vec) op a b base d (i i64) (wh str)) -> vec
   (let* ((s (str op)) (wr (xav-str-starts-with-p s "stp")) (pre (or (eq op 'stp-pre) (eq op 'ldp-pre))) (post (or (eq op 'stp-post) (eq op 'ldp-post)))
          (bv (xad-get st base)) (nb (xas-lin bv (xad-k 0) 1 d)) (s0 (if pre (xad-set st base nb) st)) (av (if pre nb bv)) (off (if (or pre post) 0 d))
@@ -752,8 +739,6 @@
       (else (xas-a64-gen e w st ins i wh)))))
 ;; `orr d, n, xzr` is accepted as a copy of a number; a pointer combined by a bit operation is no longer a pointer.
 (def- xas-orr0 (v) -> any (if (and (xad-ptr-p v) (not (xad-frame-p v))) (xad-hard "a64-orr-r") v))
-
-;;; ---- Control Flow ----
 
 ;; Decode a control transfer as `#(kind target cond)`: kind 0 none, 1 return, 2 jump, 3 call, 4 trap or no return.
 (def xas-ctl ((ins list) (x64 bool)) -> vec

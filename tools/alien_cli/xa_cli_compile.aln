@@ -1,6 +1,4 @@
-;; ---------------------------------------------------------------------------
 ;; Mode 4: Compile (ELF64 / XAO / Daemon Fast-Path) + Optional Run
-;; ---------------------------------------------------------------------------
 
 ;; Build the compiler CLI input flags for either --aln-manifest or --aln-file-arg.
 (def xac-input-flags ((opts xac-Opts)) -> xac-StrList

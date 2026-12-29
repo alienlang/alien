@@ -1,12 +1,9 @@
-;;; xa_lean_record_traits.aln -- Wave-T15 type-feature support for alien-lean.
 ;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): multi-parameter traits, associated types and typed structural record maps.
 ;;; Records keep the AVal association-list map model and gain one Lean predicate per canonical record shape
 ;;; (`aIsRec_<h>`, with `aMapNoDup` and exact presence/length conjuncts) guarding every record boundary; Wave-T15
 ;;; traits use the same monomorphizing desugar as alien-verify, so the Lean kernel checks every instance.
 
-;;; ============================================================================
 ;;; Shared helpers
-;;; ============================================================================
 
 ;; Case-folded name test, the reader's symbol identity.
 (def- xal-t15-is (x (name str)) -> bool
@@ -56,9 +53,7 @@
      (car stk))
     (t (xal-t15-find-sym (cdr stk) needle))))
 
-;;; ============================================================================
 ;;; Feature B: structural records -> canonical shapes
-;;; ============================================================================
 
 ;; Recognize a `(record ...)` / `(!record ...)` type form.
 (def xal-t15-rec-form-p (x) -> bool
@@ -398,9 +393,7 @@
 ;; The list after its first `n` elements.
 (def xal-t15-dropn (xs (n i64)) (if (or (fx<= n 0) (not (pairp xs))) xs (xal-t15-dropn (cdr xs) (fx- n 1))))
 
-;;; ============================================================================
 ;;; Wave-T15 pass driver
-;;; ============================================================================
 
 ;; First space-led symbol anywhere in a declaration header (names, type parameters, impl targets, assoc names).
 (def- xal-t15-space-in (stk)
@@ -433,9 +426,7 @@
         ((and (pairp (car ms)) (xal-t15-is (car (car ms)) ":type") (pairp (cdr (car ms)))) (cons (cadr (car ms)) (xal-t15-assoc-names (cdr ms))))
         (t (xal-t15-assoc-names (cdr ms)))))
 
-;;; ============================================================================
 ;;; Feature A: multi-parameter traits and associated types -> monomorphic defs
-;;; ============================================================================
 
 ;; Canonical key of a type expression (the reader already case-folds symbols).
 (def- xal-t15-tkey (ty) -> str (format-sexp ty))
@@ -611,9 +602,7 @@
 (def- xal-t15-reg-assocs (ks (tn str) amap)
   (if (null ks) amap (xal-t15-reg-assocs (cdr ks) tn (put amap (car ks) tn))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Types: substitution, matching and projection normalization
-;;; ---------------------------------------------------------------------------
 
 ;; Substitute type variables (a string-keyed map to types) in a type.
 (def xal-t15-tsubst (ty bm)
@@ -706,9 +695,7 @@
 (def- xal-t15-find-inst-loop (is (k str))
   (cond ((null is) nil) ((equal (xal-t15-tkey (at (car is) 1)) k) (car is)) (t (xal-t15-find-inst-loop (cdr is) k))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Impls: concrete tuples, parameterized patterns, bindings and coherence
-;;; ---------------------------------------------------------------------------
 
 ;; Split impl members into `(vec defs bindings)` (method name -> def form, associated type -> bound type).
 (def- xal-t15-impl-members (ms defs binds (tn str))
@@ -1035,9 +1022,7 @@
          (cons nil (cat "Type error: associated type " a " = " (xal-t15-tkey (cdr n)) " does not meet its bounds")))
         (t (xal-t15-chk-inst-binds (cdr as) tr inst gt))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Constrained generics: `:where` headers, closed-world instances, equality constraints
-;;; ---------------------------------------------------------------------------
 
 ;; Split a generic header tail at `:where` into `(cons pre post)`; `post` is `'none` without `:where`.
 (def- xal-t15-split-where (xs acc)
@@ -1264,9 +1249,7 @@
 (def- xal-t15-sol-member ((k str) sols cvars) -> bool
   (cond ((null sols) nil) ((equal (xal-t15-sol-key (car sols) cvars) k) t) (t (xal-t15-sol-member k (cdr sols) cvars))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Call resolution and rewriting
-;;; ---------------------------------------------------------------------------
 
 ;; Lowered name of a method at an instance (design 2.7 naming contract; components are z-encoded type keys).
 (def xal-t15-impl-name ((tn str) tuple (m str))
@@ -1611,9 +1594,7 @@
       (if (null (at r 0)) r
         (xal-t15-wok (xal-append-fast (list (car d) (cadr d) (nth 2 d)) (xal-append-fast (car sp) (at r 1))) nil)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Trait pass driver: collection, instance universe, emission rounds
-;;; ---------------------------------------------------------------------------
 
 ;; Normalize every annotation of a def; an unresolvable projection becomes a marker the caller rejects.
 (def- xal-t15-norm-def (d gt)
@@ -2026,9 +2007,7 @@
      (xal-t15-hexish-p s (fx+ i 1)))
     (t nil)))
 
-;;; ============================================================================
 ;;; alien-lean shims (this tool's own copies of the small helpers the shared desugar reads)
-;;; ============================================================================
 
 ;; Definition heads.
 (def xal-t15c-def-head-p (hd) -> bool
@@ -2101,9 +2080,7 @@
       (string-eq-at (string-downcase (str nm)) 0 "__")
       (not (null (member (string-downcase (str nm)) '("type" "trait" "impl" "result" "t" "nil" "_" "record"))))))
 
-;;; ============================================================================
 ;;; Feature B (alien-lean): record boundaries, Lean shape predicates, fail-closed operation checks
-;;; ============================================================================
 
 ;; Literal record key `(quote :k)`, case-folded, or nil.
 (def- xal-t15-lit-key (k)

@@ -1,13 +1,7 @@
-;;; xa_render_py_js_ts_rust_expr.aln -- Python / JS / TS / Rust expression and pattern renderer
-;;;
 ;;; The four targets share an expression renderer that dispatches per language.
 ;;; This shard emits single expressions, the `al_*` Alien-fidelity prelude, and patterns
 ;;; using Python `match`, JS/TS if-chains, or Rust `match`.
 ;;; Statement and declaration rendering follow in separate shards.
-
-;;; ============================================================================
-;;; Section 5: Idiomatic Expression Renderer (100% Syntax-Valid Single Exprs)
-;;; ============================================================================
 
 ;; Return true when `x` equals any of the given string literals (evaluating `x` once).
 (defmacro xar-pjtr-m-str-in (x &rest strs)
@@ -80,12 +74,10 @@
        (t (str q))))
     (t (str q))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Fidelity helpers: Alien truthiness (only nil is false), floored `/` + `mod`,
 ;;; structural `equal`, negative `at`, 61-bit fixnum wrap.  The renderer emits calls
 ;;; to `al_*` helpers and (see xar-render-prelude) their definitions, so a reviewer
 ;;; reads the real Alien semantics instead of the host language's look-alike.
-;;; ---------------------------------------------------------------------------
 
 ;; Identify Alien primitive heads guaranteed to yield booleans (`t`/`nil`) so `and`/`or` rendering can emit native boolean operators safely.
 (def xar-bool-head-p (hn)
@@ -1776,10 +1768,6 @@
            (xar-fmt-delim (cat fn "(") ")" vals (xar-lang-unit lang) nil 100)))))
     (t (xar-lit-nil lang))))
 
-;;; ============================================================================
-;;; Section 6: Pattern Matching (Python match + JS/TS if-chain + Rust match)
-;;; ============================================================================
-
 ;; Expression-mode helper for (match ...) in Python
 ;; Compile an Alien match pattern into an inline Python boolean test expression for expression-mode
 ;; `(match ...)`.
@@ -2963,4 +2951,3 @@
                      (endb (cat pad "}\n")))
                 (xar-render-rust-match-clauses rem mode lvl env stbl is-adt has-g
                   (cons endb (cons bstr (cons hdr acc))))))))))))
-

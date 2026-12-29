@@ -3,8 +3,6 @@
 ;;; live
 ;;; in xa_render_swift_forms.aln.
 
-;; ---- Kotlin Statements & `when` Control Flow ----
-
 ;; Remove one layer of wrapping parentheses around a Kotlin condition string when safe (string-aware balanced check).
 (def xar-kt-strip-outer-parens ((s str)) -> str
   (if (xar-balanced-wrap-p s 40 41)
@@ -54,8 +52,6 @@
     (cat pad "when (" kstr ") {\n"
       (xar-kt-render-case-clauses clauses mode (fx+ lvl 1) env stbl nil nil)
       pad "}\n")))
-
-;; ---- Kotlin Pattern Matching (`when (expr)` for simple ADTs + `when { ... }` for guarded/complex) ----
 
 ;; Test whether a pattern symbol is a plain variable/wildcard binder (not `nil`, `t`, or an ADT constructor).
 (def- xar-kt-plain-var-pat-p (p env stbl) -> bool
@@ -280,8 +276,6 @@
             pad "when {\n"
             (xar-kt-render-match-when-clauses mv clauses mode (fx+ lvl 1) env2 stbl is-adt nil nil)
             pad "}\n"))))))
-
-;; ---- Kotlin Data Classes, Sealed Interfaces, Parameter Tracking & Trait Forwarders ----
 
 ;; Remove `key` from nested prescan table `stbl[tbl]` when present.
 (def- xar-kt-del-in (stbl (tbl str) (key str))
@@ -606,8 +600,6 @@
     (xar-kt-render-impl-bodies (cdr ds) tps lvl env stbl
       (cons (xar-sw-render-defun-env (xar-kt-impl-add-tparams (car ds) tps) "pub" lvl nil env
               stbl) acc))))
-
-;; ---- Kotlin Prescan (Struct Constructors/Accessors/Updaters & ADT Variants) ----
 
 ;; Collect rendered Kotlin property names from a struct or ADT variant field list.
 (def xar-kt-collect-field-names (fields kw acc)

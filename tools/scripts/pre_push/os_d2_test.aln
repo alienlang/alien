@@ -1,4 +1,3 @@
-;;; tools/scripts/pre_push/os_d2_test.aln -- Runs check-os-d2.aln on a real Git repository in a temp folder.
 ;;; The repository carries a small D2 manifest with the same shape as the real one: a library
 ;;; entry module and the module it imports, the flash-journal design, the normalized runner, a
 ;;; normative design body and an outer pin. Every case states the exit code and a phrase the output must contain, so a failure for

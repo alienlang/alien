@@ -1,9 +1,4 @@
-;;; xa_opt_rewrite.aln -- alien-opt shard 5: the expression and whole-program AST optimizer.
 ;;; Concatenated after xa_opt_egraph.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
-
-;;; ============================================================================
-;;; Section 8: Expression & Whole-Program AST Optimizer
-;;; ============================================================================
 
 ;; Iterative pre-scan checking whether an expression calls any unshadowed law-indexed or constant-foldable operator so irrelevant expressions bypass e-graph building.
 (def xao-expr-has-relevant-op-loop (stk rel-ops shadow)

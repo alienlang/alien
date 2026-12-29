@@ -1,5 +1,3 @@
-;;; xa_fuzz_a64.aln -- Opt-in AArch64 (-O1/-O2/-Os) & GC64K Differential Fuzz Family (`--family a64`)
-;;;
 ;;; Generates programs targeting thin AArch64 codegen and GC64K surfaces:
 ;;;   0: 32-bit vs 64-bit ops, sign/zero extension, u64 arithmetic/rotates/bswap, byte loads
 ;;;   1: large stack frames (>504 B crossing ldp/stp limits), AArch64 boundary immediates, -Os outlining

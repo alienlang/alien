@@ -1,5 +1,3 @@
-;;; tools/alien_cli/xa_cli_compile_b.aln -- Contiguous companion shard split from tools/alien_cli/xa_cli_compile.aln.
-
 (import diag_json :as dj)
 
 ;; Return true iff source text src contains none of the conservative actor/import/socket needles.
@@ -1054,9 +1052,7 @@
       (t
        (xac-do-compile-with opts compiler self-dir t0)))))
 
-;; ---------------------------------------------------------------------------
 ;; Mode 4b: --eval-fast <code-str> (Warm AF_UNIX Sandbox Evaluation)
-;; ---------------------------------------------------------------------------
 
 ;; The limits are spliced unquoted into the daemon request: digits only, positive, no bignums.
 (def xac-eval-limit-ok-p ((s any)) -> bool
@@ -1146,9 +1142,7 @@
                    (t
                     (xac-err-opts opts "eval-fast" (cat "unexpected daemon reply: " rep) 1 t0))))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Mode 5: --verify --file <path> [--opt] [--lean-bin <p>] [--json]
-;; ---------------------------------------------------------------------------
 
 ;; Locate a trusted Lean 4 executable in PATH or owner-verified ~/.local/~/.elan directories.
 (def xac-probe-lean-exe () -> any (!fs-ro !exec !try)
@@ -1655,9 +1649,7 @@
          (xac-parse-args-loop rest (put opts "pgo-anchor" (sub a 13 (len a)))))))
     (t nil)))
 
-;; ---------------------------------------------------------------------------
 ;; Structured Diagnostic JSON (--error-format json) -- backed by lib/devtools_mods/diag_json.aln
-;; ---------------------------------------------------------------------------
 
 ;; Validate and store `--error-format=text|json` into opts.
 (def xac-set-error-format ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)

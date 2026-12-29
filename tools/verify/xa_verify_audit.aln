@@ -2,10 +2,6 @@
 ;;; auditors, struct/ADT checks and the call graph.
 ;;; Concatenated after xa_verify_parse.aln into build/xa_verify_all.aln (Makefile VERIFY_MODULES).
 
-;;; ============================================================================
-;;; Section 2b: Declarations, Type/Purity/Cap/Match Auditors & Call Graph
-;;; ============================================================================
-
 ;; Reject invalid uniqueness prefixes like !i64 (only vec/map/typed-vecs allowed)
 (def xan-valid-bang-type-p (sym)
   (let ((s (string-downcase (str sym))))
@@ -760,7 +756,6 @@
     ((xan-t18-container-widen-compat-p actual expected) t)
     (t nil)))
 
-;; ---- Unvalidated value kinds (soundness fixes V-01/V-02/V-04/V-05) ----
 ;; Runtime guards (params, returns, accessors, constructors) check only a value's top-level shape: container
 ;; elements, ADT payloads, generic struct fields and every `bool` are never checked, and boxed structs/ADTs can
 ;; be forged with vec-set. A value read from such a position gets kind (utd . K). Arithmetic and comparisons

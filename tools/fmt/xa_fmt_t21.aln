@@ -1,9 +1,6 @@
-;;; xa_fmt_t21.aln -- Wave-T21 Pillar C linear length formatting and self-tests for alien-fmt.
 ;;; Concatenated after xa_fmt_t18b.aln into build/xa_fmt_all.aln (Makefile FMT_MODULES).
 
-;;; ============================================================================
 ;;; T21C.1 Vector-Family Head Classification and Builtin Registry
-;;; ============================================================================
 
 ;; Recognize the six Pillar C vector builtins as core symbols safe under opaque imports (not pure-duplicable).
 (def xaf-t21-vec-builtin-p ((s str)) -> bool
@@ -30,9 +27,7 @@
 (def- xaf-t21-len-op-p ((hn str)) -> bool
   (or (equal hn "+") (equal hn "-") (equal hn "*")))
 
-;;; ============================================================================
 ;;; T21C.2 One-Line Compound Length Normalization and Emission
-;;; ============================================================================
 
 ;; Check whether a CST node is a syntactically well-shaped compound length expression (`+`, `-`, `*` tree).
 (def xaf-t21-len-expr-node-p ((nd vec)) -> bool
@@ -146,9 +141,7 @@
            (xaf-ret-list-if echg (list hd-it (xaf-item-with-node e-it e2)) (at nd 2) nd))))
       (t (values nil nd)))))
 
-;;; ============================================================================
 ;;; T21C.3 Wave-T21 Pillar C Formatter Self-Tests
-;;; ============================================================================
 
 ;; Exercise one-line compound length reflow, idempotence, comment preservation, refinement disambiguation, and builtin safety.
 (def xaf-run-wave-t21-self-tests () (!io !fs !exec)

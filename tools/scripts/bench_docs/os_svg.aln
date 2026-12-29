@@ -1,5 +1,3 @@
-;;; tools/scripts/bench_docs/os_svg.aln -- Responsive Light/Dark AlienOS benchmark panel SVGs
-
 (module bench_docs.os_svg
   (export build-os-responsive-svgs)
   (import str :as s)
@@ -7,9 +5,7 @@
   (import bench_docs.common)
   (import bench_docs.resp_svg :as bresp)
 
-  ;; ===========================================================================
   ;; JSON Lookup & Unit Formatting Helpers
-  ;; ===========================================================================
 
   ;; Finds the first map in a JSON array where key equals target, or nil if absent.
   (def- find-entry-loop (xs key target i n)
@@ -220,9 +216,7 @@
           (cat "Ring: " (fmt-latency-gap ring) sep "Frame: " (fmt-latency-gap frame)
                sep "CapSlot: " (fmt-latency-gap cap))))
 
-  ;; ===========================================================================
   ;; Grid 1: AlienOS IPC, Fan-Out, Crash Recovery & Layer-0 Primitives (os-1..4)
-  ;; ===========================================================================
 
   ;; Builds the core panels, skipping absent optional data but rejecting partial results.
   (def- build-os-core-panels (bench-dir os-map)
@@ -305,9 +299,7 @@
               "Alien-S latency relative to same-work C -O3 controls. Parity means within 0.3%."
               r4 nil fmt-ns b4))))))
 
-  ;; ===========================================================================
   ;; Grid 2: AlienOS /dev/kvm Hardware-MMU Microkernel vs C & Linux (os-kvm-1..4)
-  ;; ===========================================================================
 
   ;; Builds the 4 responsive Light/Dark /dev/kvm hardware-MMU panels from bench/alien_os/results/kvm_md_results.json.
   (def- build-os-kvm-panels (bench-dir kvm)
@@ -394,9 +386,7 @@
                  "AlienOS Ring 0 2-core polling IPC vs bare-metal C -O3 and Linux."
                  r4 nil fmt-ns b4))))))
 
-  ;; ===========================================================================
   ;; Grid 3: AlienOS 1,000-Domain Density, 4-Stage RPC & Fault Storm (os-den-1..4)
-  ;; ===========================================================================
 
   ;; Builds the 4 responsive Light/Dark density panels from bench/alien_os/results/density_results.json.
   (def- build-os-density-panels (bench-dir den)

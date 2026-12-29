@@ -1,13 +1,7 @@
-;;; xa_opt_core.aln -- alien-opt shard 1 (100% Pure Native Alien HAMT-Accelerated Proof-Carrying
 ;;; E-Graph Equality Saturation AST Optimizer): macros, I/O, string/path/list utilities, core type
 ;;; aliases, f64 literal encoding and the program parser.
-;;;
 ;;; Pure-by-default compliant: ZERO defvar, ZERO setq, ZERO while, 100% tail-recursive loops.
 ;;; Disjoint xao-* namespace + exported (xa-cli-main) returning 0 on ok / 1 on error.
-
-;;; ============================================================================
-;;; Section 1: Pure Macros, I/O, String, Integer, Path & List Utilities
-;;; ============================================================================
 
 (import devtools.mod_path :as mp)
 
@@ -68,10 +62,6 @@
 ;; Check that a form is a proper list of an exact length.
 (defmacro xao-list-len-eq (xs n)
   `(fx= (xao-proper-list-len ,xs) ,n))
-
-;;; ============================================================================
-;;; Section 1b: Core Container & Domain Type Aliases
-;;; ============================================================================
 
 ;; List of strings.
 (type xao-str-list (list str))
@@ -497,7 +487,6 @@
 (def xao-prog-ast-size (forms)
   (xao-prog-ast-size-loop forms 0))
 
-;;; ============================================================================
 ;; f64 literals. The e-graph hash-conses leaves with `equal`, which identifies 0.0 with -0.0 (and never matches NaN), so
 ;; a raw f64 atom would let two different literals share one e-class. Literals are therefore carried through the
 ;; optimizer as the pure private call (%f64 "<canonical text>") -- distinct text, distinct leaf -- and turned back into
@@ -619,7 +608,6 @@
 ;; Decode an optimizer AST back into compiler-equivalent S-expressions with real f64 atoms.
 (def xao-fl-dec (x) (xao-fl-dec-m x 1))
 
-;; ---- print-back: format-program on the print-mode tree, then a string/|sym|-aware token rewrite ----
 ;; Return true if a byte delimits S-expression atoms during print-back token fixup.
 (def xao-tok-delim-p (c)
   (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)

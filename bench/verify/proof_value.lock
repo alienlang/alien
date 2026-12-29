@@ -512,5 +512,5 @@ lib/touch/verify_touch_theorems.pins contract:domain @surface 151bc56c08889396d1
 tests/ml/pure_aln_gpu_sm90a_bridge_test.aln contract:domain @surface ed3a389c2d56161312a520b2e3837d7908680aceccbe33669a075691adcf7943
 tests/run_os_formal_test.aln contract:domain @surface 24e7f361dbfb896b0b1d0f3b6c5c5e4be51699b69d8cb44f06624b34e61507d6
 tests/touch/test_wave1c_verify.aln contract:domain @surface 2bcd0eb44de664e4894752389b5cc2c8bbda1b97d8bf438439d7d5ce8318674c
-tools/scripts/gen-w7-vectors.aln contract:domain @surface ef51ee78a43071173dabc3fb540fd745423f987ec51ff1060564ceb0c61377a0
-tools/scripts/gen-w8-vectors.aln contract:domain @surface 6b570dc354de794e1fab1624128ab5d88ff33a31587135cb14bd4846252dfef5
+tools/scripts/gen-w7-vectors.aln contract:domain @surface 57f87340cf916f7c9cd2fde9b880390974c18d255d7e0ed1b2eb73dd332322ca
+tools/scripts/gen-w8-vectors.aln contract:domain @surface 92e44fb2a6496ba992de5cb953a1f3982c4af5f6a4f07ee9d47bb0268639c4fe

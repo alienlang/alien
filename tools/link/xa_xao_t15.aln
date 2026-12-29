@@ -1,4 +1,3 @@
-;;; tools/link/xa_xao_t15.aln -- alien-link Wave-T15 trait metadata: meta2 validation, members and manifest-wide overlap.
 ;;; Concatenated ahead of the linker shards by the Makefile `XAO_LINKER_MODULES` rule (after xa_xao_scope.aln), so it
 ;;; shares the linker's single compilation unit and type aliases. The compiler side is src/comp/traits/xa_comp_traits_mp.aln.
 ;;; Records (docs/WAVE-T15-DESIGN.md Section 3.5):
@@ -210,8 +209,6 @@
     (xal-t15-assoc-names (cdr as) tname
       (if (and (pairp (car as)) (stringp (car (car as)))) (cons (cons (car (car as)) tname) acc) acc))))
 
-;;; ---- manifest-wide overlap (Section 2.5) ---------------------------------------------------
-
 ;; One impl target of a unit: `(vec trait patterns display unit-index)`, or nil for a record that names none.
 ;; A Wave-T11 record contributes its single type (concrete) or constructor (a constructor pattern).
 (def xal-t15-impl-target ((m str) (idx i64))
@@ -283,8 +280,6 @@
     (let ((r (xal-t15-overlap-unit (at (get imap i) 1) i prev paths)))
       (if (car r) (car r) (xal-t15-overlap-check (fx+ i 1) n imap paths (cdr r))))))
 
-;;; ---- self-test ------------------------------------------------------------------------------------
-
 ;; Wave-T15 linker checks: well-formed meta2 records and the feature marker accepted, malformed ones (wrong slot
 ;; counts, a non-linear or unanchored pattern, an out-of-range supertrait index, an undeclared variable, a bad
 ;; binding, a capitalized head) rejected; exact head matching; associated types counted as trait members; and the
@@ -330,8 +325,6 @@
            (xal-t15-where-p (list (list '= (list 'elem 'c) (list 'f64-vec 1.5)))))
        "Self-test failed: XIF1 accepted a negative or floating-point literal in a :where constraint")
       (t nil))))
-
-;;; ---- published template headers ----------------------------------------------------------
 
 ;; A `:where` constraint tail of a published template header (Wave-T15): at least one constraint, each a proper
 ;; list `(Trait T ...)` or `(= (Assoc T ...) T)` of type expressions (mirrors `xa-trmp-tgx-where-p`).

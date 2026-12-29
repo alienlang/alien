@@ -1,9 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/history/bench_history.aln -- Longitudinal benchmark history ledger & regression detector.
 ;;; Pure-Alien CLI (using lib/{sjson,sh}) maintaining append-only JSONL time series under
 ;;; bench/history/{core_compile,suites_summary,perf_guard}.jsonl and detecting P0/P1 regressions
 ;;; against both immediate predecessors and all-time historical bests within matching host profiles.
-;;;
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib tools/scripts/history/bench_history.aln --backfill [--root <dir>] [--force]
 ;;;   ./build/alien-run --lib-dir lib tools/scripts/history/bench_history.aln --record [--root <dir>] [--allow-dirty] [--perf-guard-json <path>] [--cohort-bridge]
@@ -17,9 +15,7 @@
 (import bench_history_mc :as mc)
 (import bench_history_win64 :as w64)
 
-;; ===========================================================================
 ;; Local strict-typed string & formatting helpers (zero lib/str, lib/cli deps)
-;; ===========================================================================
 
 ;; True iff byte b is ASCII whitespace (space, tab, LF, CR).
 (def- bh-ws-p ((b i64)) -> bool
@@ -157,9 +153,7 @@
                (fstr (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
           (cat (if (and neg (fx> c 0)) "-" "") (str whole) "." fstr))))))
 
-;; ===========================================================================
 ;; Pure numeric, rounding, geometric-mean, and JSON extraction helpers
-;; ===========================================================================
 
 ;; Tests whether an f64 value is finite (neither NaN nor +/-infinity).
 (def- f64-finite-p ((x f64)) -> bool
@@ -282,9 +276,7 @@
          ((f64> cur ref) 1.0e300)
          (t -1.0e300))))))
 
-;; ===========================================================================
 ;; Subject sanitization & host-profile normalization
-;; ===========================================================================
 
 ;; Replaces UTF-8 em/en dashes with "--" and normalizes control whitespace in one O(N) pass.
 (def- sanitize-subject-loop ((src str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -326,9 +318,7 @@
       ((stringp (jstr-nonempty doc "arch")) (j/jget-str doc "arch" fallback))
       (t fallback))))
 
-;; ===========================================================================
 ;; Git history & batched blob reading (one cat-file --batch subprocess per file)
-;; ===========================================================================
 
 ;; Runs git -C root with TZ=UTC so commit timestamps are formatted as exact UTC ISO-8601.
 (def- git-exec ((root str) (args (list str)) (stdin str)) -> (tuple i64 str str) !exec
@@ -426,9 +416,7 @@
   -> (pair sym (map str str)) !exec
   (git-cat-blobs-batch-opt root rel-path commits nil))
 
-;; ===========================================================================
 ;; Extractors for all 6 benchmark JSON sources (handles all schema versions)
-;; ===========================================================================
 
 ;; Reads med_ms from nested map parent[arm].med_ms (falling back to ms/median_ms), or nil.
 (def- (get-arm-ms v) ((parent v) (arm str)) -> (? f64)
@@ -1046,9 +1034,7 @@
                             base)))
               (if is-live (attach-v2-debt-meta doc base1 (equal source "cohort_bridge")) base1))))))))
 
-;; ===========================================================================
 ;; Concrete strict-typed record tuples
-;; ===========================================================================
 
 ;; Headline tracking tuple #(out-key section field higher-better is-int) for Schema v1 running stats.
 (type HeadlineSpec (tuple str str str bool bool))
@@ -1072,9 +1058,7 @@
       (policy-reset-set-loop rv 0 (len rv) (map)))
     (map)))
 
-;; ===========================================================================
 ;; Running headline annotation (Schema v1 best / delta_vs_prev_pct / delta_vs_best_pct maps)
-;; ===========================================================================
 
 ;; Returns headline tracking tuples #(out-key section field higher-better is-int) for a record.
 (def- (headline-specs-for v) ((rec (map str v))) -> (list HeadlineSpec)
@@ -1286,9 +1270,7 @@
     (let ((sp (split-halves xs nil nil)))
       (merge-recs (sort-suite-recs (car sp)) (sort-suite-recs (cdr sp)) nil))))
 
-;; ===========================================================================
 ;; Metric catalog & regression detection engine (prev + all-time best + host)
-;; ===========================================================================
 
 ;; Metric spec tuple: #(metric_id section key higher_better kind host_independent)
 ;; Kinds: 'headline-ratio | 'ratio | 'headline-o01 | 'perf | 'strict-size | 'compiler-size | 'volatile.
@@ -1662,9 +1644,7 @@
 (def- (get-suite-list v) ((parts (map str (list (map str v)))) (su str)) -> (list (map str v))
   (reverse (get parts su)))
 
-;; ===========================================================================
 ;; Backfill & idempotent record operations
-;; ===========================================================================
 
 ;; Appends raw JSONL lines to path using O_RDWR|O_CREAT|O_APPEND|O_NOFOLLOW (102), prepending LF if needed.
 (def- (append-jsonl-lines v) ((root str) (name str) (recs (list (map str v)))) -> bool (!fs !try)
@@ -2562,9 +2542,7 @@
                            (_ul (release-lock lock-path)))
                       (if (eq (at res 0) 'ok) (at res 1) 1))))))))))))
 
-;; ===========================================================================
 ;; Reporting for --check and --summary
-;; ===========================================================================
 
 ;; Counts findings matching a severity string ("P0", "P1", or "INFO").
 (def- (count-sev v) ((fs (list (map str v))) (sev str) (acc i64)) -> i64
@@ -2851,9 +2829,7 @@
           (print-findings-section "Historical Step Regressions Surfaced Across Git History" hist)
           0))))))))
 
-;; ===========================================================================
 ;; CLI entry point (strict-typed local argv parser)
-;; ===========================================================================
 
 ;; Returns concise CLI usage help text.
 (def- bh-usage () -> str

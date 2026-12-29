@@ -1,5 +1,3 @@
-;;; xa_render_go_forms.aln -- Go statements, declarations and selective runtime prelude
-
 ;; Emit a rendered Go expression as a `return` statement in return mode or a bare call / `_ =` statement in void mode.
 (def xar-go-emit-ret-str (s mode lvl _multi-ret)
   (let* ((pad (xar-go-indent lvl))
@@ -569,8 +567,6 @@
 ;; Render a sequence of Alien body forms into Go statements in either `ret` or `void` mode.
 (def xar-go-render-stmts (stmts mode lvl env stbl multi-ret acc)
   (xar-gc-render-stmts stmts mode lvl env stbl multi-ret nil acc))
-
-;; ---- Go Top-Level Forms (def/defun/defmacro, struct/defstruct, data, module, import, export) ----
 
 (xar-cge-m-twin
   ;; Bind function or lambda parameters into Go/C++20 scope, collecting parameter types, `&rest`/dotted
@@ -1313,7 +1309,6 @@
           (xar-go-render-top-loop (cdr forms) stbl annotate env2 docmap doc-pfx (fx+ idx 1)
             (cons code (cons doc (cons ann acc)))))))))
 
-;; ---- Selective Zero-Import Go Prelude ----
 ;; Emit Go value types, truthiness, equality and fixnum helpers.
 (def- xar-go-prelude-values ((used map)) -> str
   (xar-cge-m-prelude used
@@ -1865,4 +1860,3 @@
 ;; Render an Alien file to Go using raw source text to preserve declaration casing and `;;` docblocks.
 (def xar-render-go-program-src (src forms annotate)
   (xar-render-go-program-full forms annotate (xar-scan-decl-cases src) (xar-scan-docblocks src)))
-

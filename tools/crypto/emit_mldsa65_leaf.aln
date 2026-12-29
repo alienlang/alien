@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/crypto/emit_mldsa65_leaf.aln -- Standalone emitter and strict-unpriv MIR gate for `cap_mldsa65_verify`.
 ;;; Usage: ./tools/crypto/emit_mldsa65_leaf.aln --out-dir <dir> [--arch x64|a64|both] [--keep-tmp]
 ;;; Builds the self-contained Typed Alien-S emitter (`build/xa_compiler_all.aln` + `tools/crypto/mldsa65_leaf.aln`),
 ;;; emits freestanding x86-64 and/or AArch64 ELF blobs, `.elf.map`, sized `.S` wrappers, `cap_mldsa65_verify.h`,

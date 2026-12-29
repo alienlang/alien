@@ -1,4 +1,3 @@
-;;; xa_fmt.aln -- Pure-Alien Comment-Preserving AST Flattener & Transformer
 ;;; Zero Python, zero gcc, zero libc.
 ;;; Flattens:
 ;;;   1. Nested sequential (let ...) chains -> (let* ...)
@@ -9,10 +8,6 @@
 ;;;   6. Opt-in (--discover-macros) deterministic Plotkin anti-unification + MDL discovery
 ;;; Preserves all comments, string literals, quotes, #(...) vectors, and untouched spans; only the structural indentation of
 ;;; top-level forms, module bodies and definition bodies is canonicalized (Section 5c, xa_fmt_emit.aln).
-
-;;; ============================================================================
-;;; Section 1: Pure Macros & Low-level Byte / String / List Utilities
-;;; ============================================================================
 
 ;; Rebuild CST item replacing its node while preserving lead-triv & eol-cmt (single-eval).
 (defmacro xaf-item-with-node (it nd)
@@ -211,9 +206,6 @@
     ((fx= (byte s i) 10) i)
     (t (xaf-find-last-nl s (fx- i 1)))))
 
-;;; ============================================================================
-;;; Section 2: CST Data Model & Trivia-Preserving Explicit-Stack Parser
-;;; ============================================================================
 ;;; Item: #(item lead-triv node eol-cmt)
 ;;;   lead-triv: list of (cons 'blank 1) | (cons 'cmt ";...")
 ;;;   eol-cmt: "" or ";..."
@@ -571,10 +563,6 @@
                   (fx- sb-end 1)
                   sb-end)))
     (xaf-parse-loop src start n sb-end nil nil nil)))
-
-;;; ============================================================================
-;;; Section 3: AST Analysis Helpers (Free Symbols, Purity, Structural Equality)
-;;; ============================================================================
 
 ;; Reject special forms and control constructs that cannot be safely rewritten into `->>` steps.
 (def xaf-thread-bad-head-p (hn)
@@ -1542,9 +1530,6 @@
 (def xaf-mk-type-or-node (items trail)
   (vec 'list items trail -1 -1 -1 'type-or))
 
-;;; ============================================================================
-;;; Section 4: Semantics-Preserving AST Flattening Transforms
-;;; ============================================================================
 ;;; Flags vector: #(do-letstar do-thread do-cond do-and do-fold-macros)
 
 ;; Split a non-empty list into its leading prefix elements and its final element.

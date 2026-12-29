@@ -1,4 +1,3 @@
-;;; xa_opt_t21a.aln -- Wave-T21 Pillar A (compiler-native newtype) support for alien-opt.
 ;;; Keeps newtype declarations verbatim, registers nominal types and helper shadows so helper
 ;;; calls remain opaque, and taints accessors whose base resolves to int/num.
 

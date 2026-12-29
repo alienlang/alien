@@ -1,4 +1,3 @@
-;;; tools/alien_cli/xa_cli_run_cache.aln -- Cache of finished executables for `alien --file <src> --run <fn>`.
 ;;; Shard of tools/xa_cli.aln (concatenated via Makefile CLI_MODULES right after xa_cli_compile_b.aln).
 ;;; An entry `run_<key>.rc2` holds the executable of one program. The key covers the exact bundled source, every option that
 ;;; can change the program, and the identity of `alien` and its compiler: by default the file stamps that one stat(1) call

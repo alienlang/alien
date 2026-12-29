@@ -3,9 +3,7 @@
 ;;; object-safe (dyn Trait) existentials, pack-dyn inline vtable vectors,
 ;;; dyn method dispatch, and static object-safety / pack-dyn / :where audits.
 
-;;; ============================================================================
 ;;; T18B.1 Effect normalization, header partitioning, and shared predicates
-;;; ============================================================================
 
 ;; True when `texpr` is a `(dyn ...)` proper list form.
 (def xae-t18b-dyn-form-p (texpr) -> bool
@@ -198,9 +196,7 @@
 (def- xae-t18b-repeat-pure ((n i64) acc)
   (if (fx<= n 0) acc (xae-t18b-repeat-pure (fx- n 1) (cons '!pure acc))))
 
-;;; ============================================================================
 ;;; T18B.2 Trait effect parameters, method effect validation, and variance
-;;; ============================================================================
 
 ;; True when a raw `(trait (Name ...) ...)` header includes any `!`-prefixed effect parameter or `(!e ...)` form.
 (def xae-t18b-trait-has-eff-p (args) -> bool
@@ -542,9 +538,7 @@
                      (_dc (if (null (cdr tps)) (xae-trait-chk-defaults ms tname (car tps) sups (xae-genv-structs g2)) t)))
                 (values (sym tname) g2)))))))))
 
-;;; ============================================================================
 ;;; T18B.3 Impl effect arguments, parameterized :where, and shorthand ban
-;;; ============================================================================
 
 ;; Rejects shorthand `(a Tr ...)` constraints on an effect-parameterized trait in a `def` or `impl` header.
 (def xae-t18b-chk-hdr-shorthand (hdr (ctx str) smap) -> bool
@@ -885,9 +879,7 @@
                                        '__xat_t15_pending (cons pend (get-or sm0 '__xat_t15_pending nil)))))
                         (values (sym (cat tname ":" key)) (xae-genv-with-structs g2 sm1))))))))))))))
 
-;;; ============================================================================
 ;;; T18B.4 dyn types, Object Safety, Canonical DFS Slots, pack-dyn, dyn Dispatch
-;;; ============================================================================
 
 ;; Rejects `!dyn` anywhere inside a `dyn` effect argument with the Section 4.2 diagnostic.
 (def- xae-t18b-chk-no-dyn-eff (e (tname str)) -> bool
@@ -1613,9 +1605,7 @@
                  (tag (sym (cat "__struct_ dyn:" (xae-t18b-dyn-nom tname)))))
             (values (apply vec (cons tag (cons self-val thunks))) ng1)))))))
 
-;;; ============================================================================
 ;;; T18B.5 Static Audit: Object Safety, pack-dyn Types/Effects/Assocs, :where
-;;; ============================================================================
 
 ;; Checks impl effect list `got-nfs` against required `req-es` per effect parameter and variance for `pack-dyn`.
 (def- xae-t18b-chk-pack-effs-loop (eps vars got-nfs req-es (tname str) (cstr str) (spec-str str)) -> bool
@@ -2777,8 +2767,6 @@
   (if (not (xae-t18b-prog-needs-audit-p forms smap))
     t
     (xae-t18b-audit-forms forms (xae-t18b-collect-ctx forms smap))))
-
-;;; ---- runtime capabilities of :where-determined effect variables ---------------------------
 
 ;; Constraint entries `#(trait param-index)` of a definition's `:where` clause that determine an effect variable
 ;; of its capability clause: the constraint's first type argument must be the declared type of a parameter

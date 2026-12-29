@@ -1,5 +1,3 @@
-;;; tools/scripts/sync_doc_checks/mk.aln -- Module wrapper for tools/common/xa_make_scan.aln
-;;;
 ;;; Mechanically parity-checked against `tools/common/xa_make_scan.aln` in Phase 0
 ;;; (`xat-phase0-mk-parity`). Keep the body between BEGIN-SMK-BODY and END-SMK-BODY
 ;;; identical to `tools/common/xa_make_scan.aln` (`xamk-` -> `smk-`).

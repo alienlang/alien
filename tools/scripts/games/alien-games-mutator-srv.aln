@@ -1,5 +1,3 @@
-;;; tools/scripts/games/alien-games-mutator-srv.aln -- Pure-Alien Ed25519 Signed AGMP1 Live Mutator & Streamer CLI.
-;;;
 ;;; Generates canonical Ed25519-signed AGMP1 mutation envelopes (single JSON or SSE/NDJSON multi-frame stream)
 ;;; for all 7 AlienGames including Flagship 2D (plasma_rift) and Flagship 3D (hyperion_3d).
 ;;; Signing key seed is read from ALIEN_GAMES_ED25519_SEED (32-byte ASCII); `--dev-fixture` uses a deterministic

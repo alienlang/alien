@@ -1,4 +1,3 @@
-;;; xa_eval_t12s.aln -- Wave-T12 static singleton-symbol and length-variable checks for alien-eval.
 ;;; The compiler rejects these flows in its type inference passes; this whole-program audit mirrors the
 ;;; subset it can decide with certainty, so a program the compiler refuses statically is refused here too
 ;;; before anything runs:
@@ -11,9 +10,7 @@
 ;;; precisely is unknown and never rejected, so the audit cannot refuse a program the compiler accepts.
 ;;; Concatenated after xa_eval_t12.aln into build/xa_eval_all.aln; the T12 driver calls `xae-t12s-program`.
 
-;;; ============================================================================
 ;;; Static types: construction, display and flow tests
-;;; ============================================================================
 
 ;; Lowercase name of a non-nil symbol, or nil for every other value.
 (def xae-t12s-nm (x)
@@ -190,13 +187,6 @@
                (xae-t12s-fmt-push-rev (reverse t0) (cons (cons 0 ")") rem))
                (cons "(" acc)))))))))
 
-;; Space-separated display of a list of type expressions.
-(def xae-t12s-fmt-list (xs (acc str)) -> str
-  (let ((joined (xae-t12s-fmt-work (xae-t12s-fmt-push-rev (reverse xs) nil) nil)))
-    (cond
-      ((equal acc "") joined)
-      ((equal joined "") acc)
-      (t (cat acc " " joined)))))
 
 ;; True for an effect clause that constrains nothing (`!pure` or `()`), which the compiler's display omits.
 (def xae-t12s-pure-eff-p (x) -> bool
@@ -337,9 +327,7 @@
        (cat "expected " (xae-t12s-disp r) ", got " (xae-t12s-disp s)))
       (t nil))))
 
-;;; ============================================================================
 ;;; Function signatures
-;;; ============================================================================
 
 ;; True when a parameter list is not a fixed positional list (an `&rest`-style marker or a dotted tail), so
 ;; positional argument checks are skipped for it.
@@ -443,9 +431,7 @@
              (put acc nm (if (fx> (get-or counts nm 0) 1) 'dup (xae-t12s-sig f smap))))))
         (t (xae-t12s-collect (cdr forms) smap counts acc))))))
 
-;;; ============================================================================
 ;;; Expression typing
-;;; ============================================================================
 
 ;; Context record: #(enclosing-function-name-or-nil tpset fsigs smap def-counts effmap). A nil name (top-level code) disables checks.
 (def xae-t12s-cx-fn (cx) (at cx 0))
@@ -631,9 +617,7 @@
      (let ((hn (xae-t12s-hd e)))
        (if (or (null hn) (has env hn)) nil (xae-t12s-sty-form hn (cdr e) env cx))))))
 
-;;; ============================================================================
 ;;; Flow-sensitive narrowing
-;;; ============================================================================
 
 ;; Forgets the static type of every scoped name an expression mentions (names it never binds are left alone),
 ;; the conservative fallback for a test this audit does not model: the compiler may narrow those names there.
@@ -749,9 +733,7 @@
 (def xae-t12s-narrow (c (pol bool) env cx)
   (if (xae-t12s-dead-p env) env (xae-t12s-narrow-work (list (cons c pol)) env cx)))
 
-;;; ============================================================================
 ;;; Scopes
-;;; ============================================================================
 
 ;; Binds one parameter or typed binder: a bare name is unknown, `(x T ...)` takes its declared type.
 (def xae-t12s-bind-param (p env cx)
@@ -827,9 +809,7 @@
         ((vecp x) (xae-t12s-bind-all-syms (append (xae-vec-to-list x 0 (len x) nil) rem) env))
         (t (xae-t12s-bind-all-syms rem env))))))
 
-;;; ============================================================================
 ;;; Checks
-;;; ============================================================================
 
 ;; Raises the compiler's `Type error in <fn>: <what>` diagnostic.
 (def xae-t12s-fail (cx (what str))
@@ -945,9 +925,7 @@
         ((not (null ebad)) (xae-t12s-fail cx (cat "return " ebad)))
         (t t)))))
 
-;;; ============================================================================
 ;;; Signature role check
-;;; ============================================================================
 
 ;; Parses a length-indexed vector type `(vec T L)` / `(!vec T L)` / `(f64-vec L)` into #(kind elem len), mirroring
 ;; the compiler's `xa-vecn-parse` (the length still unvalidated), or nil.
@@ -1043,9 +1021,7 @@
           (xae-raise (cat "Type error in " fname ": parameter " bad
                           " is used both as a vector length and as a value type; use two separate parameters")))))))
 
-;;; ============================================================================
 ;;; The walker
-;;; ============================================================================
 
 ;; Walks a list of expressions.
 (def xae-t12s-walk-list (xs env cx)

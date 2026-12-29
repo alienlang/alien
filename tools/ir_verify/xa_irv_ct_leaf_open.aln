@@ -1,6 +1,3 @@
-;;; ============================================================================
-;;; Section 13c.3: what an x86-64 AEAD open leaf does on every path (alien-ir-verify --ct-leaf ... --open-paths)
-;;; ============================================================================
 ;;; An aid for the review of a large leaf, and a check that a build has not changed what the review found. It stands beside the pins
 ;;; of `xcl-reviewed`, which tie the audit to the exact machine code that was read. It does not replace them, and it proves nothing
 ;;; about the values that a leaf computes. It accepts only the instruction forms that the two leaves pinned with it have, listed in
@@ -27,7 +24,6 @@
 ;;;   - that every path ends: a loop that never returns is no error here.
 ;;; The leaf audit must pass first. Its bounds on the frame offsets of an access through a computed address are used here
 ;;; (`xol-ranges`). Such a store clears every saved context pointer that it may touch, and one without bounds is an error.
-;;;
 ;;; Origins (i64, 0 = not known): 1 context, 3 frame address, 5 flags of the tag check, 6 / 7 / 8 flags of a compare that came out
 ;;; below / equal / above, 2000 + k field k of the context (k a multiple of 8 below 200), 4000 + k that pointer moved, 4999 one of
 ;;; several pointers of the context other than the tag, 8000 + c the constant c in 0..255, and with the frame offset d of
@@ -426,9 +422,7 @@
               (cat "is_decrypt=" (str mode) ": one tag check at " at-s ", output stores before it " (str (num "pre")) ", after a match " (str (num "post"))
                    ", wiped on a mismatch " (if (fx> (num "wipe") 0) "yes" "no") ", program " (sub (xcl-hex-bytes (sha256 (xol-program (at r 0) n code p 0 nil)) 0 nil) 0 16))))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Self-test
-;;; ---------------------------------------------------------------------------
 
 ;; A small open leaf that decrypts first unless is_decrypt = 2 passes in both modes, and the same code with near jumps is the
 ;; same program. Each edit breaks one rule and must fail with its message; removing the wipe is no fault when nothing was written.
@@ -577,9 +571,7 @@
            ;; The summary errors name the leaf like the others do.
            (equal (at (run "c3c4" 1) 0) '(": code that the leaf audit rejects")) (equal (at (run "ebfe" 1) 0) '(": 0 tag checks, not one")))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Command line
-;;; ---------------------------------------------------------------------------
 
 ;; Print the path report of leaf sym for is_decrypt = 1 and 2; true when both hold.
 (def xcl-report-open ((code str) (p i64) (size i64) (sym str)) -> bool !io

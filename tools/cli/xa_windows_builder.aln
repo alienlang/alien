@@ -1,4 +1,3 @@
-;;; tools/cli/xa_windows_builder.aln -- optimize a very large module in parts
 ;;; The whole-module passes keep several versions of every function alive. For the Windows compiler (about 46000 functions
 ;;; in one object) that exceeds the 8 GiB heap limit. tools/scripts/prepare_windows_host.aln therefore builds one temporary
 ;;; Linux compiler: a copy of build/xa_compiler_all.aln with this file appended and its single call of

@@ -1,6 +1,3 @@
-;;; ============================================================================
-;;; Section 13d: AArch64 decoder for the machine-code constant-time leaf auditor (--ct-leaf)
-;;; ============================================================================
 ;;; Decodes one 32-bit A64 word into the instruction record of Section 13c. Keys: 0..30 x0..x30, 31 sp (register
 ;;; field 31 reads as xzr wherever the encoding selects the zero register, which contributes nothing), 32 + n v n,
 ;;; 80 flags. Only the integer, load/store (no writeback), branch, Advanced SIMD, AES, SHA-2/SHA-512 and SHA-3
@@ -326,9 +323,7 @@
       (xcl-a4 (list rd) (list rd) "orr/bic imm")
       (xcl-pub 4 (list rd) (if (and (fx= imm 0) (or (fx= op 0) (fx= cm 14))) 0 -1) "movi"))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Built-in --self-test units for the leaf auditor (pure: no compiler or ELF needed)
-;;; ---------------------------------------------------------------------------
 
 ;; Synthetic machine-code units (arch hex expect-pass needle): secret branches, secret addresses, divides, missing
 ;; register / stack zeroization, unknown opcodes, calls, literal pools, partial-width writes, verdict loops and their
@@ -886,10 +881,6 @@
       ((not (xcl-open-paths-selftest-ok-p)) (cons nil "xcl open path regression"))
       ((not (xcl-envp-selftest-ok-p)) (cons nil "xcl envp slot / probe literal load regression"))
       (t (xcl-selftest-loop (xcl-unit-cases) 0 emap smap)))))
-
-;;; ============================================================================
-;;; Section 13e: AArch64 verified-fixvec R1 bounds/mask helpers and fixtures
-;;; ============================================================================
 
 ;; Record sound strict unsigned upper bound `u` (`0 < u < 2^31`) for GPR `rd` in `om[1100+rd]`.
 (def xav-a64-gc-set-ub ((st vec) (rd i64) (ub i64)) -> vec
@@ -2369,8 +2360,6 @@
                   (vec pem im pwm prm cbrm nil reqm ecbm
                        (if allow-ext (map) (xav-s-compute-pure-leaves mir-fns nil)) mc-m
                        pal pwf prf fpr rcm (if (mapp def-m) def-m (map)))))))))))))
-
-;;; ---- Per-Parameter Write-Safety (`pw`) Inter-Procedural Summary (x86-64 & AArch64 Alien-S) ----
 
 ;; Join two per-parameter write-safety requirements (`0`='ro, `1..1048576`=const M, `2097152`='slice-next, `-1`='unbounded).
 (def- xav-pw-join ((a i64) (b i64)) -> i64

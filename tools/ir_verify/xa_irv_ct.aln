@@ -1,6 +1,3 @@
-;;; ============================================================================
-;;; Section 13: Level B Constant-Time Taint Verifier (post-RA x86-64 MIR) & CT Driver
-;;; ============================================================================
 ;;; Machine state (vec regs flags slots loc): regs maps 0..15 (rax..r15) and 16..31 (xmm0..15) to abstract values
 ;;; (xct-mk); flags is (vec s src) where src describes the last flag writer precisely enough to decide some
 ;;; conditions; slots maps stack offsets (relative to the function's entry rsp) to abstract values; loc is the
@@ -271,9 +268,6 @@
 (def xcb-ser-map ((m xct-amap)) -> str
   (if (fx= (map-len m) 0) "" (xcb-ser-map-push (map-keys m) m (strbuf-new (fx* 24 (map-len m))))))
 
-;; Canonical string of a state.
-(def xcb-ser (st) -> str
-  (if (null st) "_" (cat (xcb-ser-map (at st 0)) "|" (str (at (at st 1) 0)) (str (at (at st 1) 1)) "|" (xcb-ser-map (at st 2)))))
 
 ;; Location string for violation messages.
 (def xcb-where ((c xai-cfg-map) (idx i64)) -> str
@@ -281,9 +275,7 @@
     (cat "[B] " (get c "fnname") " (" (get c "fn") "): inst " (str idx)
          (if (and (vecp iv) (fx>= idx 0) (fx< idx (len iv))) (cat " " (str (at iv idx))) ""))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Flags: condition codes and decisions
-;;; ---------------------------------------------------------------------------
 
 ;; True when cc is one of the 14 canonical x86-64 condition-code mnemonics accepted by xa-cc-code.
 (def xcb-cc-ok-p (cc) -> bool
@@ -350,9 +342,7 @@
     ((not (fx= (xct-ko r) 0)) (list "zf" 0))
     (t nil)))
 
-;;; ---------------------------------------------------------------------------
 ;;; Memory operands
-;;; ---------------------------------------------------------------------------
 
 ;; Sink checks for a memory operand [base + idx*scale + disp]: secret base or index registers leak the address.
 (def xcb-addr-check ((c xai-cfg-map) st (b i64) (ix i64) (idx i64)) -> xai-cfg-map
@@ -645,9 +635,7 @@
 (def xcb-idx-disp ((ins list))
   (if (fx> (xav-list-len ins) 4) (nth 4 ins) 0))
 
-;;; ---------------------------------------------------------------------------
 ;;; Instruction transfer functions
-;;; ---------------------------------------------------------------------------
 
 ;; Fresh dynamic value number for the value defined at instruction idx.
 (def xcb-fresh ((idx i64)) -> str (cat "v" (str idx)))
@@ -1593,9 +1581,7 @@
       (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
                       (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 195 199 204 205 206 217 218 219 220 221 222 224 239 240 241 242 253 254 255 256 258 259 260 265 271 272 274 275 293 295 305 308 328 337 338 341 343 345 354 355 356 357 360 361 362 363 364 365 371 372 379 380 381 382 383 396 397 401 402 403 404 411 412 447 448 449 450 451 452 453 454))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Calls, control transfers and the per-instruction dispatcher
-;;; ---------------------------------------------------------------------------
 
 ;; Argument registers of the runtime helper ABI (rdi, rsi, rdx, rcx, r8, r9).
 (def xcb-arg-avs (st) -> list
@@ -2173,9 +2159,7 @@
       ((xcb-simd-op-p op) (xcb-step-simd c st ins idx))
       (t (values (xct-viol c (cat (xcb-where c idx) ": unmodeled MIR opcode " (str op) " (fail closed)")) st 3 nil)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Level B per-function fixpoint and interprocedural driver
-;;; ---------------------------------------------------------------------------
 
 ;; Extract canonical cross-label GPR equality map from loc (mapping r -> smallest equal GPR rep < r), skipping sp and hp.
 (def xcb-loc-eq ((loc xct-amap) (n i64) (sp i64) (hp i64)) -> xct-amap
@@ -2730,10 +2714,6 @@
     (values nil "malformed MIR function list" (map))
     (xcb-admit-mir-loop mir arch rt-mode (map) (map))))
 
-;; Structural-verifier-aligned MIR label admission pre-pass over all functions in mir: rejects rt_*, reserved,
-;; non-local secondary, and duplicate label definitions anywhere in the module, returning (values ok-p err mlbls).
-(def xcb-admit-mir-labels (mir (arch str))
-  (xcb-admit-mir-labels-opts mir arch nil))
 
 ;; Level B entry point using pre-indexed module tables from `xcb-prep-dump` (O(1) per spec name/label binding).
 (def xcb-check-mir-pre ((okf bool) (fns xai-cfg-map) (lnames list) (mlbls xai-str-set) (mfns xai-cfg-map) (mnames xai-cfg-map)
@@ -2842,9 +2822,7 @@
 (def xcb-raw-kinds-loop ((n i64) (acc xai-str-list)) -> xai-str-list
   (if (fx<= n 0) acc (xcb-raw-kinds-loop (fx- n 1) (cons "raw" acc))))
 
-;;; ---------------------------------------------------------------------------
 ;;; CT driver: run both levels over a dump file or a source file at -O1 and -O2
-;;; ---------------------------------------------------------------------------
 
 ;; Read and parse a dump file into its single top-level form: (values ok form err).
 (def xcb-read-dump ((path str)) (!fs-ro !try)
@@ -2876,9 +2854,6 @@
            (values nil nil nil ee (nth 0 ri)))))
       (t (values nil nil nil "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)" "x64")))))
 
-;; Check one spec against one parsed dump at the requested levels: (values ok-p report-lines).
-(def xcb-check-form (form spec (tag str) (level str) (declass list) (rt-tbls list))
-  (xcb-check-pre (xcb-prep-dump form level nil) spec tag level declass rt-tbls nil nil))
 
 ;; Check one spec against a pre-indexed dump vector `pre` from `xcb-prep-dump`.
 (def xcb-check-pre ((pre vec) spec0 (tag str) (level str) (declass list) (rt-tbls list) (rt-mode bool) (hand bool))

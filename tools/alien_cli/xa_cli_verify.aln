@@ -613,7 +613,6 @@
              (fx+ laws (cdr projected)) seen)))
         (t (xac-verify-project-forms rem (cons f acc) laws seen))))))
 
-;; ---- V-10: prune unreferenced, contract-free helper defs inside module forms before extraction ----
 ;; Extractors fail closed on whole files, so an imported library's unmodellable helpers (higher-order
 ;; combinators, `error` paths) would reject every importer. Pruning only removes module defs that carry no
 ;; syntactic contract and are unreachable (by base name, conservatively) from the rest of the program.
@@ -677,8 +676,6 @@
 ;; Is a module-body form a prunable candidate (a contract-free def)?
 (def xac-prune-candidate-p ((f any)) -> bool
   (and (not (null (xac-prune-def-name f))) (not (xac-prune-maybe-contract-p f))))
-
-;; ---- Derived Wave-T12 obligations: which entry-module defs may never be pruned ----
 
 ;; Gather every def form of a program: top level, module bodies, and impl and trait method clauses.
 (def xac-prune-all-defs ((forms any) (acc (list any))) -> (list any)
@@ -944,8 +941,6 @@
          (pa (xac-prune-pa-fix (car td) (cdr td) (map)))
          (tn (xac-prune-obl-tnames (map-keys (car td)) pa (cdr td))))
     (xac-prune-obl-fix (xac-prune-def-infos (xac-prune-all-defs forms nil) pa tn nil) (map))))
-
-;; ---- Refined-alias awareness for the anti-skip contract counters ----
 
 ;; Is an alias body a refinement `(base binder pred)` over a scalar base or a refined alias in `ra` (with a
 ;; comparison/logical predicate head), or a plain rename of a refined alias?
@@ -2122,10 +2117,8 @@
                     (xac-verify-file opts compiler lean-bin lean-exe source libs orig-label dir contracts-cnt opt-thms t0 t)
                     rc))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Mode 5b: --verify-native (or --verify --native) --file <path> [--opt] [--verify-bin <p>] [--json]
 ;; Zero-Lean native certifying verifier pipeline (pure --caps none compile + optional alien-opt + alien-verify)
-;; ---------------------------------------------------------------------------
 
 ;; Run alien-opt for --verify-native --opt and independently prove equivalence via alien-verify --equiv-orig.
 (def xac-run-opt-for-verify-native ((opts xac-Opts) (self-dir str) (verify-bin str) (src-path str)) -> (xac-Result any) (!io !fs !exec !try)
@@ -2398,10 +2391,8 @@
                      (xac-cleanup-bundle bpair)
                      rc))))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Non-regular inputs (pipes, /dev/stdin, /dev/fd/N, FIFOs): read once, snapshot
 ;; into a private 0700 temp dir, then proceed exactly as for a regular file.
-;; ---------------------------------------------------------------------------
 
 ;; Return the 16 MiB cap enforced when snapshotting non-regular stream inputs (pipes, FIFOs, /dev/fd).
 (def xac-input-cap () -> i64 16777216)

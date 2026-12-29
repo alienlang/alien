@@ -2,10 +2,6 @@
 ;;; context, the AIR s-expression parser, and the state accessors and runtime value helpers.
 ;;; Concatenated after xa_air_eval_core.aln into build/xa_air_eval_all.aln (Makefile AIR_EVAL_MODULES).
 
-;;; ============================================================================
-;;; Section 4: Virtual Memory, Heap Allocator & Thread Context
-;;; ============================================================================
-
 ;; Initial virtual heap bump pointer (0x10000000) above the raw data segment.
 (def xaire-hp-init () -> i64 268435456)
 
@@ -264,10 +260,6 @@
   (if (>= i n)
     mem
     (xaire-memset-loop (xaire-write-byte mem (+ dst i) bytev) dst bytev (+ i 1) n)))
-
-;;; ============================================================================
-;;; Section 5: AIR S-Expression Parser (via try-parse-lisp)
-;;; ============================================================================
 
 ;; Wraps a successful parser result as (t . value).
 (def xaire-ok ((v any)) -> xaae-parse-res (cons t v))
@@ -1334,10 +1326,6 @@
                      (let ((info (cdr ir)))
                        (xaire-ok (list 'mod (xaire-ident-str (nth 1 m))
                                        (nth 0 info) (nth 1 info) (nth 2 info)))))))))))))))
-
-;;; ============================================================================
-;;; Section 6: Execution Engine (AIR-H, AIR-L, Regions, O(1) TCO, Fact Checks)
-;;; ============================================================================
 
 ;; Fixed-width engine state record, indexed in constant time on every instruction:
 ;;  0: fn          current fn record

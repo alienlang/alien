@@ -1,13 +1,9 @@
-;;; xa_render_t12.aln -- Wave-T12 surface types shared by every render target
-;;;
 ;;; Three features whose recognition must be identical in all eight views:
 ;;;   #4 singleton symbol literal types   'ok, (or 'get 'post 'put 'delete)
 ;;;   #5 polymorphic length-indexed vecs  (def (dot N) ((a (f64-vec N)) ...) ...)
 ;;;   #6 refinement types                 (type Port (i64 p (and (>= p 1) (<= p 65535))))
 
-;;; ============================================================================
 ;;; Wave-T12 #4: singleton symbol literal types
-;;; ============================================================================
 
 ;; Recognize a singleton symbol literal in type position (the reader delivers `'ok` as `(quote ok)`),
 ;; the type whose only inhabitant is that symbol; `'nil` and `'t` stay literals, never types.
@@ -77,9 +73,7 @@
     (string-join (reverse acc) " | ")
     (xar-t12-sym-union-erl (cdr names) kw (cons (xar-erl-atom-ident (car names) kw) acc))))
 
-;;; ============================================================================
 ;;; Wave-T12 #5: polymorphic length-indexed vectors
-;;; ============================================================================
 
 ;; Recognize a declared header length variable in a vector annotation's length slot: a bare symbol
 ;; the enclosing generic header introduced, as opposed to today's integer literal length.
@@ -210,9 +204,7 @@
     tpset
     (xar-t12-tpset-lens-loop lens (if (null tpset) (map) tpset))))
 
-;;; ============================================================================
 ;;; Wave-T12 #6: refinement type aliases and struct/ADT field invariants
-;;; ============================================================================
 
 ;; Atomic bases a refinement may constrain: the primitive types that take no type arguments.
 (def xar-t12-atomic-base-p ((nm str)) -> bool
@@ -290,9 +282,7 @@
     ((or (equal lang "js") (equal lang "erl")) base)
     (t (cat base " /* " (xar-cpp-sanitize-comment note t) " */"))))
 
-;;; ============================================================================
 ;;; Wave-T12 shared union rendering and typing-import pre-scan
-;;; ============================================================================
 
 ;; Render a closed union for Python, JavaScript, TypeScript or Rust: an all-singleton union becomes
 ;; the target's own literal union, anything else keeps the existing member-by-member spelling.

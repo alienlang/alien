@@ -1,7 +1,3 @@
-;;; xa_render_swift_forms.aln -- Swift statements, pattern matching, declarations, and driver
-
-;; ---- Swift Statements & Control Flow ----
-
 ;; Emit a rendered expression as `return`, a tail expression (`expr` mode), or a statement.
 (def xar-sk-emit-ret-str ((s str) (mode str) (lvl i64) (kt bool)) -> str
   (let* ((pad (xar-indent lvl))
@@ -300,8 +296,6 @@
     (cat pad "switch " kstr " {\n"
       (xar-sw-render-case-clauses clauses mode lvl env stbl nil nil)
       pad "}\n")))
-
-;; ---- Swift Pattern Matching (`switch` for ADTs/literals + `if` fallback) ----
 
 ;; Check whether a single pattern is valid inside a Swift `switch` `case` (`allow-or` permits top-level `or` only).
 (def- xar-sw-switch-pat-p (pat env stbl (allow-or bool)) -> bool
@@ -951,8 +945,6 @@
           (xar-sw-render-stmts rem mode lvl env stbl (cons s1 acc)))
         (xar-sw-render-one-stmt cur mode lvl env stbl acc)))))
 
-;; ---- Swift/Kotlin Top-Level Declarations ----
-
 ;; Allocate a parameter name (`_` is kept in Swift and renamed to `_unused` in Kotlin).
 (def- xar-sk-alloc-fn-param (sym env (kt bool))
   (if kt
@@ -1421,8 +1413,6 @@
                       pad)))
           (xar-sw-render-top-loop (cdr forms) stbl annotate env2 docmap doc-pfx lvl in-mod (fx+ idx 1)
             (cons code (cons doc (cons ann acc)))))))))
-
-;; ---- Swift Prescan (Struct Constructors/Accessors/Updaters & ADT Variants) ----
 
 ;; Insert `key -> val` into nested prescan table `stbl[tbl]`.
 (def xar-sw-put-in (stbl (tbl str) (key str) val)

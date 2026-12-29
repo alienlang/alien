@@ -1,11 +1,5 @@
-;;; xa_render_compact.aln -- Compact Alien backend (--lang compact / alien)
-;;;
 ;;; Mechanical Alien-to-Alien rerenderer that reflows source into the compact dialect
 ;;; while preserving comments and semantics.
-
-;;; ============================================================================
-;;; Section 8b: Compact Alien Mechanical Rerenderer (--lang compact / alien)
-;;; ============================================================================
 
 ;; Return true when symbol `x` equals any of the listed quoted symbols (evaluating `x` once).
 (defmacro xar-cs-m-sym-in (x &rest syms)
@@ -2321,4 +2315,3 @@
   (if (equal lang "alien-h")
     (error "alien-h renderer requires raw source text (use xar-render-program-src)")
     (xar-render-program-with-cases forms lang annotate (map) (map))))
-

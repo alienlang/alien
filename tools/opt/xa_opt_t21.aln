@@ -1,9 +1,6 @@
-;;; xa_opt_t21.aln -- Wave-T21 Pillar C linear length arithmetic and vector-builtin parity for alien-opt.
 ;;; Concatenated after xa_opt_t18b.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
 
-;;; ============================================================================
 ;;; T21C.1 Borrowed Typed-Vector Heads and Linear Length Budgets
-;;; ============================================================================
 
 ;; Recognize borrowed (&-prefixed) specialized typed-vector constructors eligible for a length slot.
 (def xao-t21-bor-typed-vec-ctor-p ((s str)) -> bool
@@ -32,9 +29,7 @@
        (let ((s (string-downcase (str hd))))
          (or (equal s "+") (equal s "-") (equal s "*")))))
 
-;;; ============================================================================
 ;;; T21C.2 Linear Length Term Algebra (Parse, Normalize, Budget Checks)
-;;; ============================================================================
 
 ;; Combine two canonical variable-coefficient maps with sign `sgn` (+1 or -1), enforcing the intermediate
 ;; coefficient bound and the 16-term work cap; returns `(ok . map)`.
@@ -199,9 +194,7 @@
                 (or (fx> (map-len tm) 0) (>= c0 0)))))))
     (t nil)))
 
-;;; ============================================================================
 ;;; T21C.3 Position Rules, Clash Detection, and Predicate Disambiguation
-;;; ============================================================================
 
 ;; Position legality for a length slot: top-level, direct `(? ...)`, and `fn` slots allow compound lengths;
 ;; record fields (`'field`) allow only atomic lengths (C9); other nested containers allow literals only.

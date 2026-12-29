@@ -1,12 +1,6 @@
-;;; xa_render_selftest_t15.aln -- Wave-T15 renderer self-tests (multi-param traits, associated types, records)
-;;;
 ;;; Verifies all 10 targets (py, js, ts, rust, go, erl, cpp, swift, kotlin, compact),
 ;;; live host execution, optional strict tsc/swiftc/kotlinc checks with explicit [SKIP],
 ;;; and fail-closed collision/ambiguity diagnostics.
-
-;;; ============================================================================
-;;; Section 1: Shared Wave-T15 Self-Test Helpers
-;;; ============================================================================
 
 ;; Render Alien source to one target, returning the rendered text or empty string on parse error.
 (def- xar-t15-test-render ((src str) (lang str)) -> str
@@ -158,10 +152,6 @@
          (xar-t15-test-has-list cs src-needles)
          (xar-t15-test-has-list ca ast-needles))))
 
-;;; ============================================================================
-;;; Section 2: Two-Result Multi-Parameter Traits (Convert i64 -> str / f64 / bool)
-;;; ============================================================================
-
 ;; Core two-result Convert fixture with three concrete impls (including def-) and return-only resolution contexts.
 (def- xar-t15-test-conv-src () -> str
   (cat
@@ -267,10 +257,6 @@
             (cat (xar-st-m-flags ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("rs" ok-rs) ("go" ok-go) ("erl" ok-erl) ("cpp" ok-cpp) ("txt" txt) ("cmp" cmp))
                  " tsc=" (xar-okstr ok-tsc tsc-err) (at sk 1))))))))
 
-;;; ============================================================================
-;;; Section 3: Associated Types (Seq / Elem) and :where Constraints
-;;; ============================================================================
-
 ;; Associated-type Seq/Elem fixture with two concrete impls, :where projection, and equality constraint.
 (def- xar-t15-test-seq-src () -> str
   (cat
@@ -349,10 +335,6 @@
             (cat (xar-st-m-flags ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("rs" ok-rs) ("go" ok-go) ("erl" ok-erl) ("cpp" ok-cpp) ("txt" txt) ("cmp" cmp))
                  " tsc=" (xar-okstr ok-tsc tsc-err) (at sk 1))))))))
 
-;;; ============================================================================
-;;; Section 4: Parameterized Multi-Param Impl, :where Generic, and Constructor Want
-;;; ============================================================================
-
 ;; Parameterized multi-parameter impl and constructor expected-type fixture kept separate for attribution.
 (def- xar-t15-test-param-src () -> str
   (cat
@@ -416,10 +398,6 @@
                    ("rs" ok-rs) ("erl-live" ok-erl-live) ("cmp" cmp))
                  " " (xar-st-m-okstrs ("go" go-ok go-err) ("erl" erl-ok erl-err) ("cpp" cpp-ok cpp-err))
                  (at sk 1))))))))
-
-;;; ============================================================================
-;;; Section 5: Typed Structural Records (Optional, Nil, Open Numeric, get-or, !record)
-;;; ============================================================================
 
 ;; Full typed structural record fixture exercising unsorted keys, optional absent, present nil, open numeric key, and !record.
 (def- xar-t15-test-rec-src () -> str
@@ -593,10 +571,6 @@
         "records (optional absent/present nil, get-or presence, open numeric key, &open r, !record) across all 10 targets + live py/js/ts/erl/go/cpp/rust ok"
         (cat (at dyn 1) (xar-st-m-flags ("go" ok-go) ("cpp" ok-cpp) ("rs" ok-rs) ("txt" txt) ("cmp" cmp)) (at sk 1))))))
 
-;;; ============================================================================
-;;; Section 6: Fail-Closed Diagnostics (Erasure Collision, Return-Only Ambiguity, Duplicate Key)
-;;; ============================================================================
-
 ;; Assert that rendering `src` fails closed with an error containing `needle` for every language in `langs`.
 (def- xar-t15-test-diag-raises-all ((src str) langs (needle str)) -> bool !try
   (if (null langs)
@@ -646,10 +620,6 @@
         "erasure collision (label + native alias), return-only ambiguity (9 targets, compact kept), and duplicate record key fail closed"
         (cat "diag:" (xar-st-m-flags ("col-lbl" ok-col-lbl) ("col-nat" ok-col-nat)
                                      ("ambig" ok-ambig) ("ambig-cmp" ok-ambig-cmp) ("dup" ok-dup)))))))
-
-;;; ============================================================================
-;;; Section 7: Merge Review Regressions
-;;; ============================================================================
 
 ;; Render both record-call fixtures on every target so row and refinement metadata reach their type printers.
 (def- xar-t15-test-record-calls () -> bool !io

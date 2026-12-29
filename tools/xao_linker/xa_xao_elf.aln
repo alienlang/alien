@@ -1,6 +1,4 @@
-;;; ============================================================================
 ;;; 5. Native Single-Pass Lisp Signature Scanner + Packed Binary Sig Cache (_sigs_v8.bin)
-;;; ============================================================================
 
 ;; Check whether a byte is Lisp whitespace recognized by the signature scanner (matches parse-lisp).
 (def xal-is-lisp-ws ((c i64)) -> bool
@@ -768,9 +766,7 @@
     "()\n"
     (bytes-concat (list "(" (string-join (xal-fmt-extern-items externs nil) " ") ")\n"))))
 
-;;; ============================================================================
 ;;; 6. Manifest Reader (matching xa_xao_builder.read_manifest)
-;;; ============================================================================
 
 ;; Parse non-comment manifest lines, resolving each entry relative to CWD or the manifest directory.
 (def xal-read-manifest-loop ((text str) (pos i64) (n i64) (man-dir str) (acc xal-StrList)) (!fs-ro !try)
@@ -1040,9 +1036,7 @@
       (values nil (cat "Manifest file not found or unreadable: " manifest-path))
       (xal-read-manifest-loop text 0 (len text) (xal-path-dirname manifest-path) nil))))
 
-;;; ============================================================================
 ;;; 7. Multicore Two-Pass Streaming Immutable ELF64 Linker
-;;; ============================================================================
 
 ;; Construct the 64-byte ELF64 ET_EXEC header for x86-64 (EM_X86_64) or AArch64 (EM_AARCH64).
 (def xal-pack-ehdr-arch ((entry-va i64) (is-a64 bool)) -> str
@@ -2609,7 +2603,6 @@
           (sym-va0 (put sv5c "xa_bss_base" (fx+ datavaddr (fx+ datasz bsspad))))
           (dmemsz (fx+ datasz (fx+ bsspad bss-size)))
           (start-va (get sym-va0 "_start"))
-          ;; 3. Validate _start, resolve external reloc syms (+ lazy xclo:*), finalize exports + BTBL
           (fail-when (null start-va) "Missing entry symbol '_start'")
           (bind (vas-vec0 mm1 mr1 miss-iobjs) (xal-resolve-all-objs iobjs n-objs sym-va0))
           (bind (mm1e0 mr1e0)
@@ -2789,9 +2782,7 @@
       (t
        (values nil (cat "Failed to write ELF64 atomically to " out-elf))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Linux ELF64 `-g` `--bss-size` PT_LOAD + `.bss` Elf64_Shdr Synchronization
-;;; ---------------------------------------------------------------------------
 
 ;; Read a little-endian unsigned 16-bit integer from `bs` at byte offset `off`.
 (def- xal-elf-u16le ((bs str) (off i64)) -> i64

@@ -1,6 +1,4 @@
-;; ---------------------------------------------------------------------------
 ;; Mode-0700 Atomic Binary Cache (Local and Portable Keys, Verified Warm Hit Path)
-;; ---------------------------------------------------------------------------
 
 ;; Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership
 ;; sentinel enforcer. The sentinel's CONTENT counts as well as its metadata: a cache restored under another uid keeps
@@ -471,9 +469,7 @@
                 (xar-rm-temp-dir stage-dir)
                 (vec 'ok entry))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Execution Modes (Cached, --build-only, --no-cache)
-;; ---------------------------------------------------------------------------
 
 ;; Shield an executable path containing '=' from env's NAME=VALUE argument parser.
 (def- xar-equals-safe-argv ((exe str) (args xar-StrList)) -> xar-StrList (!fs-ro !try)
@@ -776,9 +772,7 @@
                                            1))
                                  (t (xar-err (vec-get-or sres 1 "cache compile error") 1)))))))))))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; CLI Option Parsing, Capability Validation & Help Text
-;; ---------------------------------------------------------------------------
 
 ;; Check whether a single capability token is one of the 11 supported static capability names.
 (def xar-caps-name-ok-p (s)
@@ -921,9 +915,7 @@
         (t
          (cons t (put (put opts "script" a) "script-args" rest)))))))
 
-;; ---------------------------------------------------------------------------
 ;; Built-In Self-Test Suite (--self-test)
-;; ---------------------------------------------------------------------------
 
 ;; Number each check from both counters so adding a check cannot duplicate or skip a diagnostic ID.
 (def xar-st-record ((ok bool) (name str) (detail str) (st (vec i64))) -> (vec i64) !io

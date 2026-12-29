@@ -1,6 +1,4 @@
-;; ---------------------------------------------------------------------------
 ;; Compiler Module List & Dispatch / Exported Standalone Entry Point
-;; ---------------------------------------------------------------------------
 
 ;; Return the compiler module names in Makefile COMPILER_MODULES order for --assemble.
 (def xac-compiler-modules () -> xac-StrList
@@ -301,10 +299,8 @@
     (t
      (xac-do-compile-st opts self-dir t0 file-st))))
 
-;; ---------------------------------------------------------------------------
 ;; Reader-parity self-test (--reader-self-test): every reader this CLI uses for source must agree with the compiler's
 ;; own reader (builtin parse-lisp) on tests/tooling/reader_corpus.aln and the embedded snippets below.
-;; ---------------------------------------------------------------------------
 
 ;; Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, shebang, malformed forms) for --reader-self-test.
 (def xac-rc-snippets () -> xac-StrList

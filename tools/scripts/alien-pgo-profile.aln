@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/alien-pgo-profile.aln -- Pure-Alien PGO profile converter, merger, validator, and mark emitter.
 ;;; Clean-room tool inspired by anthropics/rattle (https://github.com/anthropics/rattle,
 ;;; Anthropic PBC, Apache-2.0) and Pettis & Hansen (PLDI 1990). Zero verbatim code copying.
 

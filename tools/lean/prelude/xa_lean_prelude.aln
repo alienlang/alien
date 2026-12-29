@@ -612,10 +612,6 @@
   (let ((r (xal-verify-purity-and-parse forms)))
     (if (null (car r)) r (cons t nil))))
 
-;;; ============================================================================
-;;; Section 4: Call Graph, Recursion / Fuel Analysis & Pure-Int Detection
-;;; ============================================================================
-
 ;; Inserts each variant of a `data` declaration into the extractor's variant metadata map.
 (def xal-reg-variants-loop ((tname sym) (vs (list any)) (tparams xal-SymList) (vmap xal-SymAnyUMap)) -> xal-SymAnyUMap
   (if (null vs)
@@ -1221,10 +1217,6 @@
         (body (at d 2)))
     (and (fx= (xal-proper-list-len body) 1)
          (xal-pure-int-expr-p (car body) params))))
-
-;;; ============================================================================
-;;; Section 5: Lean 4 Identifier Sanitizer, String Escaper & Formal Core Prelude
-;;; ============================================================================
 
 ;; Identifies Lean 4 reserved words, tactics, and kernel axioms that must be suffixed when sanitizing names.
 (def xal-lean-keyword-p (s)
@@ -2647,10 +2639,6 @@
       "end AVal\n\n"
       "set_option linter.unusedSectionVars false\n"
       "variable [AValModel]\n\n")))
-
-;;; ============================================================================
-;;; Section 6: AST -> Lean 4 Mechanical Translator (AVal + Unboxed Int + Laws)
-;;; ============================================================================
 
 ;; Extracts the struct-declaration map from the translator's 4-slot type environment vector.
 (def xal-tenv-smap (tenv) (if (null tenv) nil (at tenv 0)))

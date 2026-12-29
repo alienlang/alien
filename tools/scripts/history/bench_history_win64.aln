@@ -1,4 +1,3 @@
-;;; tools/scripts/history/bench_history_win64.aln -- The win64 suite rows for bench_history.aln.
 ;;; Somebody measures bench/win64 by hand, so no results file in git can rebuild a row: --backfill keeps the
 ;;; recorded ones byte for byte, and this module says what a row must carry to be traceable. commit is the tree whose
 ;;; compiler and libraries were measured, and source_sha256 names the benchmark sources that ran on it,

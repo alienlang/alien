@@ -1,10 +1,4 @@
-;;; xa_render_erl.aln -- Erlang backend (--lang erl / erlang)
-;;;
 ;;; Erlang names, types, expressions and patterns.
-
-;;; ============================================================================
-;;; Section 8d: Erlang Renderer (--lang erl / erlang)
-;;; ============================================================================
 
 ;; Erlang reserved keywords (OTP 27+, including maybe/else)
 (def xar-erl-kw () -> map
@@ -439,8 +433,6 @@
            (cmp (xar-compact-str-loop raw 0 (len raw) 0 nil nil)))
       (cat "% Alien: " cmp "\n"))))
 
-;; ---- Single-module detection & module-name selection ----
-
 ;; Verify whether a file contains exactly one top-level `(module ...)` form and no sibling top-level forms.
 (def xar-erl-detect-single-mod-loop (forms found)
   (if (null forms)
@@ -469,8 +461,6 @@
     (if (or (null curmod) (xar-erl-is-single-mod-p curmod stbl))
       base
       (xar-erl-fix-atom-head (cat (xar-erl-mod-atom curmod kw) "__" base) kw))))
-
-;; ---- Parameter arity & binding (supports typed params, refinements, macro-only &rest/dotted) ----
 
 ;; Compute a function's Erlang arity from its parameter list, skipping the `&rest` marker itself so a
 ;; variadic tail counts as the single list argument callers pack it into.
@@ -520,8 +510,6 @@
        (values (reverse (cons nm acc-n)) (reverse (cons nil acc-t)) (reverse acc-p) (reverse acc-u) env2)))
     (t
      (values (reverse acc-n) (reverse acc-t) (reverse acc-p) (reverse acc-u) env))))
-
-;; ---- Type renderer for Erlang -type / -spec comments ----
 
 ;; Render a list of Alien type expressions into Erlang `-type`/`-spec` syntax strings.
 (def xar-erl-render-type-list (tys env stbl tpset acc)
@@ -661,8 +649,6 @@
                   (cat tatom "(" (string-join ts ", ") ")"))))))))
       (t "any()"))))
 
-;; ---- Prescan functions, exports, defvars ----
-
 ;; Return the declared parameter count of a `(fn (T1 ... Tk) R)` or `(function ...)` type, or -1 otherwise.
 (def- xar-erl-fn-type-arity (ty) -> i64
   (let ((t0 (xar-t21-bor-erase ty)))
@@ -765,8 +751,6 @@
 ;; Insert a list of exported `name/arity` keys into the export deduplication map.
 (def xar-erl-add-seen-list (xs m)
   (if (null xs) m (xar-erl-add-seen-list (cdr xs) (put m (car xs) t))))
-
-;; ---- Module symbol & call target resolution ----
 
 ;; Resolve a symbol call target to an Erlang local function, flattened inline-module function, or remote `mod:fn` call.
 (def xar-erl-resolve-call-target (raw env stbl)
@@ -884,8 +868,6 @@
             (xar-erl-flat-fn-name mem tm kw stbl))
           (xar-erl-atom-ident (if (equal (string-downcase raw) key) raw key) kw))))))
 
-;; ---- Quoted data & quasiquote rendering ----
-
 ;; Render a quoted list as an Erlang `[...]` list literal, using `[... | Tail]` syntax on improper/dotted tails.
 (def xar-erl-quote-list (xs kw acc)
   (cond
@@ -994,8 +976,6 @@
 ;; Render a top-level quasiquoted template (starting at nesting depth 1) into Erlang expressions.
 (def xar-erl-render-qq (q env stbl)
   (xar-erl-render-qq-depth q env stbl 1))
-
-;; ---- Static boolean & Erlang guard-safety analysis ----
 
 ;; Zero-allocation check whether an Alien head name is guaranteed to evaluate to an Erlang boolean.
 (def- xar-erl-bool-head-p ((hn str)) -> bool
@@ -1168,8 +1148,6 @@
            (values s u1)
            (values (cat "((" s " =/= nil) andalso (" s " =/= false))") u1)))))))
 
-;; ---- Pattern expansion (for or-patterns) & Erlang pattern rendering ----
-
 ;; Compute the Cartesian expansion of a pattern argument list so nested `(or ...)` patterns flatten into separate Erlang clauses.
 (def xar-erl-pat-expand-list (pats acc)
   (if (not (pairp pats))
@@ -1285,8 +1263,6 @@
                 (values (cat "#" rname "{" (string-join fls ", ") "}") env1 pv1))))
            (t (values "_" env pvars)))))
       (t (values "_" env pvars)))))
-
-;; ---- Infix, arithmetic, comparisons, and expressions ----
 
 ;; Render a list of argument expressions into Erlang expression strings while threading the used-variable set.
 (def xar-erl-expr-list (xs env stbl acc)
@@ -1855,8 +1831,6 @@
                 (bind (astr u3) (xar-erl-render-body abody (xar-erl-env-with-used env1 u2) stbl t (fx+ lvl 1))
                   (values (cat "receive" pstr "\n" pad "after " tstr " ->\n" cpad astr "\n" pad "end") u3))))))))))
 
-;; ---- Map literal & spawn ----
-
 ;; Pair alternating key/value expressions into `K => V` entries for an Erlang `#{...}` map literal.
 (def xar-erl-map-pairs ((vals xar-StrList) (acc xar-StrList)) -> xar-StrList
   (if (null vals)
@@ -1892,8 +1866,6 @@
            (bind (fs u1) (xar-erl-expr fn-e env stbl nil 0)
              (bind (as u2) (xar-erl-expr alst (xar-erl-env-with-used env u1) stbl nil 0)
                (values (cat "spawn(fun() -> al_apply(" fs ", " as ") end)") u2)))))))))
-
-;; ---- Main Erlang expression renderer (returns (values str new-used)) ----
 
 ;; True when `raw` is shadowed in Erlang `env`/`stbl` by a local, def, defvar, or unqualified import.
 (def- xar-erl-fpx-shadowed-p ((raw str) env stbl) -> bool
@@ -2365,8 +2337,6 @@
          (values "nil" u)
          (xar-erl-render-match (car args) (cdr args) env stbl lvl)))
       (t (xar-erl-render-control-call hn args n env stbl lvl kw u)))))
-
-;; ---- Top-level declaration renderers (records, data types, defuns, macros, defvars) ----
 
 ;; Render `requires` or `ensures` contract predicates as indented `al_assert(..., kind)` Erlang expressions.
 (def xar-erl-render-asserts (exprs kind env stbl acc)

@@ -1,8 +1,3 @@
-
-;;; ============================================================================
-;;; Section 7: CLI Entrypoint
-;;; ============================================================================
-
 ;; Write formatted source bytes directly to stdout (fd 1) without appending an extraneous trailing newline.
 (def xaf-write-stdout ((s str)) !io
   (if (fx= (len s) 0) nil (write-stdout s)))

@@ -1,5 +1,4 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/acr
-;;; tools/scripts/check-test-hygiene.aln -- Fast (<1s) repo-wide test & formal-verification wiring audit (v2)
 ;;; Enforces: zero orphaned compiler/web/browser/touch (recursive, exact paths)/ml_mobile/mvc/audio_rt/multi_target tests,
 ;;; ACR registry wiring (every entry of the registry's fixture folders a regular, wired .aln, every registered stem
 ;;; resolvable), zero unwired Lean proofs recursively across all of bench/verify/** and lib/**, and complete

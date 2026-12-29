@@ -1,4 +1,3 @@
-;;; tools/scripts/history/bench_history_a64.aln -- Real-hardware aarch64_* suites for bench_history.aln.
 ;;; Rows live in suites_summary.jsonl: --record ingests real-hardware AArch64 JSON files
 ;;; idempotently (failing closed on qemu != false, non-aarch64 arch, non-empty/unknown skips,
 ;;; emulated CPUs, unresolved commit_sha, or same-SHA payload conflicts), while --backfill
@@ -418,9 +417,7 @@
     -> i64 !io
     (summary-loop (group recs (map) nil) eval))
 
-  ;; ===========================================================================
   ;; Live real-hardware AArch64 JSON ingestion for --record (fail-closed on qemu)
-  ;; ===========================================================================
 
   ;; True iff every byte from i onward is lowercase ASCII hex [0-9a-f].
   (def- hex-from-p ((s str) (i i64) (n i64)) -> bool

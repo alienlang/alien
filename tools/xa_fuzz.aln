@@ -1,11 +1,7 @@
-;;; xa_fuzz.aln -- 100% Pure Native Alien Differential Fuzzer & Lean 4 Oracle
-;;;
 ;;; Strictly pure-by-default compliant: ZERO defvar, ZERO setq, ZERO while, ZERO Python.
 ;;; Disjoint xaf-* namespace + exported (xa-cli-main) returning 0 on pass / 1 on fail.
 
-;;; ============================================================================
 ;;; Type Aliases
-;;; ============================================================================
 
 ;; List of string tokens (argument vectors, generator pools, variable names, lines).
 (type xafz-str-list (list str))
@@ -64,10 +60,6 @@
 ;; Pure predicate over an ASCII byte code for string scanning helpers.
 (type xafz-byte-pred (fn (i64) bool ()))
 
-;;; ============================================================================
-;;; Section 0b: Pure Generator Macros
-;;; ============================================================================
-
 ;; Thread the (seed vid) pair SV through one `xaf-gen-int-expr` call per name in NAMES (each at DEPTH over
 ;; VARS with FIX), binding every generated subexpression in order, then bind OUT to the final pair for BODY.
 (defmacro xafz-m-gen-chain (sv depth vars fix names out &rest body)
@@ -75,10 +67,6 @@
     `(let ((,(car out) ,(car sv)) (,(cadr out) ,(cadr sv))) ,@body)
     `(bind (s# v# ,(car names)) (xaf-gen-int-expr ,(car sv) ,depth ,vars ,(cadr sv) ,fix)
        (xafz-m-gen-chain (s# v#) ,depth ,vars ,fix ,(cdr names) ,out ,@body))))
-
-;;; ============================================================================
-;;; Section 1: Pure Utilities, Formatting & String/File Helpers
-;;; ============================================================================
 
 ;; Check whether a byte code is ASCII whitespace (space, tab, LF, CR).
 (def xaf-is-ws ((cc i64)) -> bool
@@ -201,10 +189,6 @@
         (xaf-filter-fix-vars (cdr vars) (cons nm seen)
           (if (cdr ent) (cons ent acc) acc))))))
 
-;;; ============================================================================
-;;; Section 2: Pure Functional Deterministic PRNG (Xorshift32)
-;;; ============================================================================
-
 ;; Step the deterministic 32-bit Xorshift PRNG (seeding 0 to a nonzero default) and return state + 31-bit value.
 (def xaf-rng-next ((seed i64)) -> (values i64 i64)
   (let* ((s0 (fxand seed 4294967295))
@@ -230,10 +214,6 @@
   (let ((n (xaf-list-len xs)))
     (bind ((s2 i64) (idx i64)) (xaf-rng-range seed n)
       (values s2 (xaf-nth-list xs idx)))))
-
-;;; ============================================================================
-;;; Section 3: Generator 1 -- Typed Integer & Boundary Generator
-;;; ============================================================================
 
 ;; Pool of integer literals emphasizing zero, small values, and signed 61-bit fixnum extremes.
 (def xaf-int-boundary-pool () -> xafz-str-list
@@ -414,10 +394,6 @@
                                 "\n")))
                     (values s7 src)))))))))))
 
-;;; ============================================================================
-;;; Section 4: Generator 2 -- ADT / Struct / Match Generator
-;;; ============================================================================
-
 ;; Recursively synthesize a random FTree ADT literal up to the requested nesting depth.
 (def xaf-gen-ftree ((seed i64) (depth i64)) -> (values i64 str)
   (if (fx<= depth 0)
@@ -477,10 +453,6 @@
                                   "    (+ (eval-ft tr1) (+ (nested-chk tr2) (mix-fp fp (eval-ft tr2))))))")
                                 "\n")))
                     (values s9 src)))))))))))
-
-;;; ============================================================================
-;;; Section 5: Generator 3 -- -O2 Stress Generator (Shadow/Closure/FBIP/LICM)
-;;; ============================================================================
 
 ;; Synthesize a -O2 stress program covering lexical shadowing, closure capture, FBIP vector loops, aliasing, real XMM/GPR LICM hoisting, and LICM hygiene bailout.
 ;; Avoids reserved __xa_licm_0 naming when generating programs destined for the JIT batch harness.
@@ -551,10 +523,6 @@
 (def xaf-gen-o2-stress-prog ((seed i64)) -> (values i64 str)
   (xaf-gen-o2-stress-prog-ex seed nil))
 
-;;; ============================================================================
-;;; Section 6: Generator 4 -- Adversarial Safety Generator (xa-try + Stack)
-;;; ============================================================================
-
 ;; Pool of out-of-bounds and fixnum-extreme indices for adversarial bounds-check fuzzing.
 (def xaf-adv-oob-pool () -> xafz-str-list
   (list "1000" "-1000" "99" "-99" "1152921504606846975" "-1152921504606846976"))
@@ -609,10 +577,6 @@
                     (cat "  (list " (string-join all-chks " ") "))"))
                   "\n")))
       (values s2 src))))
-
-;;; ============================================================================
-;;; Section 6b: Generator 5 -- Closure/Shadow/HAMT/MV/f64->int/GC64K-TCO Stress
-;;; ============================================================================
 
 ;; Pool of large f64 factors whose product overflows fixnum into BigInt during f64->int conversion.
 (def xaf-big-f64-mul-pool () -> xafz-str-list
@@ -728,10 +692,6 @@
                                                 "\n")))
                                     (values s16 src)))))))))))))))))))
 
-;;; ============================================================================
-;;; Section 6c: Generator 6 -- Wave-2 Feature Generator
-;;; ============================================================================
-
 ;; Synthesize a randomized Wave-2 fuzz program covering module/import, generic data/struct, !unique, contracts, match :when/or, defmacro, packed vectors, f64 NaN/Inf, catch-return, and !actors.
 (def xaf-gen-wave2-prog ((seed i64)) -> (values i64 str)
   (bind (s1 k1-raw) (xaf-rng-range seed 25)
@@ -815,10 +775,6 @@
                                         "          (i32-vec-dot iv32 iv32) (u8-vec-sum uv8) fp-chk cr ar)))")
                                       "\n")))
                           (values s11 src))))))))))))))
-
-;;; ============================================================================
-;;; Section 7: Curated Regression Cases for --self-test
-;;; ============================================================================
 
 ;; Return curated regression cases 0-3 covering fixnum/BigInt boundaries, ADTs/structs, -O2 stress, and safety traps.
 (def- xaf-curated-cases-core () -> xafz-curated-list
@@ -1027,10 +983,6 @@
   (append (xaf-curated-cases-core)
           (append (xaf-curated-cases-jit)
                   (xaf-curated-cases-wave2))))
-
-;;; ============================================================================
-;;; Section 8: Subprocess, Lean 4 Oracle & Differential Execution Engine
-;;; ============================================================================
 
 ;; Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
 (def xaf-resolve-lean ((explicit (? str))) -> (? str) (!fs-ro !exec !try)
@@ -1718,10 +1670,6 @@
             (bind (nlean nir nair) (xaf-m-bump-counts (get-or cfg "lean-oracle" nil) (get-or cfg "ir-verify" nil) mode lean-cnt ir-cnt air-cnt)
               (xaf-run-fuzz-loop cfg td (fx+ i 1) total s2 nlean nir nair (fx+ ir-sk-cnt ir-sk)))))))))
 
-;;; ============================================================================
-;;; Section 8b: Fast Batch JIT + GC64K (Tier-1 & Tier-2 seccomp-bpf) + Full Eval Oracle
-;;; ============================================================================
-
 ;; Deterministic sampling predicate selecting 25% of JIT-batch cases evenly across all 4 generator modes for Tier-2 seccomp-bpf.
 (def xaf-jit-t2-sample-p ((idx i64)) -> bool
   (fx= (fxmod idx 4) (fxmod (fxshr idx 2) 4)))
@@ -2081,10 +2029,6 @@
         (xaf-gen-jit-batch-loop 0 jit-n (fxxor seed 1659781337) nil nil nil)
         (write-file drv-lp (xaf-jit-batch-driver-src))
         (xaf-run-jit-shard cfg td drv-lp 0 0 jit-n data-src eval-cases t2-cases)))))
-
-;;; ============================================================================
-;;; Section 8c: Bounded Pure !actors Parallel Pool
-;;; ============================================================================
 
 ;; Return the smaller of two fixnum integers.
 (def xaf-min2 ((a i64) (b i64)) -> i64
@@ -2483,10 +2427,6 @@
                                   lean-c1 ir-c1 air-c1 0 0 ir-sk))
                          (t (values nil lean-c1 ir-c1 air-c1 t2-n je-n ir-sk)))))))))))))))
 
-;;; ============================================================================
-;;; Section 9: CLI Parser & Exported Standalone Entrypoint (xa-cli-main)
-;;; ============================================================================
-
 ;; Print CLI usage, flags, and default sibling-binary paths for alien-fuzz.
 (def xaf-print-help () -> i64 !io
   (progn
@@ -2696,9 +2636,6 @@
           nil)
         1))))
 
-;; Default workspace cleanup/exit honoring ALIEN_FUZZ_KEEP_WORK=1 on failure (zero leak by default).
-(def xaf-cleanup-and-exit ((td (? str)) (t0 any) (ok-p any) (msg str)) -> i64 (!io !fs-ro !exec !try)
-  (xaf-cleanup-and-exit-opt td t0 ok-p msg (equal (xaf-getenv "ALIEN_FUZZ_KEEP_WORK") "1")))
 
 ;; Finalize a completed fuzz run: fail closed when explicit --lean-oracle executed 0 checks, surface IR skips, and print summary.
 (def- xaf-finish-run ((td str) (t0 any) (cfg xafz-cfg) (self-test bool) (count i64) (jit-n i64)

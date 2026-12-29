@@ -1,8 +1,3 @@
-
-;;; ============================================================================
-;;; Section 6: Verification & Self-Test Suite (--self-test)
-;;; ============================================================================
-
 ;; Extract every `;` comment outside literals, skipping whole whitespace and atom runs.
 (def- xaf-collect-cmts-loop ((s str) (i i64) (n i64) (acc xaf-StrList)) -> xaf-StrList
   (let ((p (bytes-skip-ws s i)))
@@ -243,19 +238,15 @@
         (dcfg-low (vec t "auto-mac-" 1 15 nil))
         (higher (vec t "auto-mac-" 1 1 t)))
     (xaf-all-pass
-      ;; 1. Repeated pure pattern -> discovered + exact matches + folds cleanly + idempotent
       (xaf-st-disc-roundtrip "discover-pure-pattern-and-fold"
         "(def f (a b c d)\n  ;; keep-fn-cmt\n  (list\n    (if (null a) 0 (+ (len a) 1))\n    (if (null b) 0 (+ (len b) 1))\n    (if (null c) 0 (+ (len c) 1))\n    (if (null d) 0 (+ (len d) 1))))\n"
         dcfg1 4 1 "(defmacro auto-mac-1 (p0)")
-      ;; 2. Auto-gensym let pattern (different local binder names a, b, c, d) -> v0# + folds cleanly
       (xaf-st-disc-roundtrip "discover-auto-gensym-let-and-fold"
         "(def g (x y z w)\n  ;; keep-let-cmt\n  (list\n    (let ((a (f1 x))) (if (null a) 0 (+ a 1)))\n    (let ((b (f2 y))) (if (null b) 0 (+ b 1)))\n    (let ((c (f3 z))) (if (null c) 0 (+ c 1)))\n    (let ((d (f4 w))) (if (null d) 0 (+ d 1)))))\n"
         dcfg1 4 1 "v0#")
-      ;; 3. Impure repeated sub-expression -> MUST NOT merge into a single duplicated param (arity=2!)
       (xaf-st-disc-roundtrip "discover-impure-no-merge"
         "(def h (x y z w)\n  (list\n    (if (eq (tick1 x) 0) (+ (tick1 x) 1) -1)\n    (if (eq (tick2 y) 0) (+ (tick2 y) 1) -1)\n    (if (eq (tick3 z) 0) (+ (tick3 z) 1) -1)\n    (if (eq (tick4 w) 0) (+ (tick4 w) 1) -1)))\n"
         dcfg1 4 2 "(defmacro auto-mac-1 (p0 p1)")
-      ;; 4. Pure repeated sub-expression -> DOES merge into single param (arity=1!)
       (xaf-st-disc-roundtrip "discover-pure-repeated-param-merge"
         "(def p (x y z w)\n  (list\n    (if (eq (+ x 1) 0) (* (+ x 1) 2) -1)\n    (if (eq (- y 2) 0) (* (- y 2) 2) -1)\n    (if (eq (* z 3) 0) (* (* z 3) 2) -1)\n    (if (eq (fx+ w 4) 0) (* (fx+ w 4) 2) -1)))\n"
         dcfg1 4 1 "(defmacro auto-mac-1 (p0)")
@@ -280,14 +271,12 @@
           (if (and ok (null top))
             (xaf-st-unchanged "discover-blocks-opaque-import-collision" (cat macro src) (vec nil nil nil nil t t))
             (progn (print (cat "[FAIL] discover-blocks-opaque-import-collision:\n" out)) nil))))
-      ;; 5. Skip quotes, vectors, defmacro, contracts, and wrapper-comment phantom matches
       (let ((src-skip
               "(defmacro m (x) `(if (null ,x) 0 ,x))\n(def f ((a int) (b int)) -> int\n  (requires (if (null a) 0 a))\n  (ensures (if (null b) 0 b))\n  (list\n    '(if (null a) 0 a)\n    #((if (null a) 0 a) (if (null b) 0 b))\n    (if (null a) 0 a)\n    (if (null b) 0 b)\n    (if (null a) ; wrapper-cmt-1\n      0 a)\n    (if (null b) ; wrapper-cmt-2\n      0 b)))\n"))
         (bind (ok out top) (xaf-discover-sources (list (cons "skip.aln" src-skip)) dcfg-low)
           (if (and ok (null top))
             (progn (print "  [PASS] discover-skip-nonexpr-and-wrapper-cmt") t)
             (progn (print (cat "[FAIL] discover-skip-nonexpr-and-wrapper-cmt: expected 0 cands\n" out)) nil))))
-      ;; 6. Determinism + multi-file + custom prefix + max cap
       (let* ((s1 "(def f1 (a b)\n  (list\n    (if (null a) 0 (+ (len a) 1))\n    (if (null b) 0 (+ (len b) 1))\n    (+ (* a 2) 3)\n    (+ (* b 2) 3)))\n")
              (s2 "(def f2 (c d)\n  (list\n    (if (null c) 0 (+ (len c) 1))\n    (if (null d) 0 (+ (len d) 1))\n    (+ (* c 2) 3)\n    (+ (* d 2) 3)))\n")
              (pairs (list (cons "a.aln" s1) (cons "b.aln" s2)))
@@ -301,7 +290,6 @@
                      (fx>= (string-find out1 "files=2" 0) 0))
               (progn (print "  [PASS] discover-deterministic-multifile-prefix-max") t)
               (progn (print (cat "[FAIL] discover-deterministic-multifile-prefix-max:\n" out1)) nil)))))
-      ;; 7. Deterministic lexicographic tie-breaking (identical gain & matches) + non-overlapping count
       (let ((src-tie
               "(def t1 (a b c d)\n  (list\n    (zb (+ a 1) 2) (zb (+ b 1) 2) (zb (+ c 1) 2) (zb (+ d 1) 2)\n    (za (+ a 1) 2) (za (+ b 1) 2) (za (+ c 1) 2) (za (+ d 1) 2)))\n"))
         (bind (ok out top) (xaf-discover-sources (list (cons "tie.aln" src-tie)) dcfg-low)
@@ -1154,7 +1142,6 @@
         ("(def f-router ((r (Router !io))) -> (Router !io)" "r" "a" "b" nil)
         ("(def f-alias ((r (RouteOf str !io))) -> (RouteOf str !io)" "r" "a" "b" nil)
         ("(def f-uniq ((v (!vec i64))) -> (!vec i64)" "v" "a" "b" t)))))
-
 
 ;; Self-test suite covering Wave-T9B typing features: effect-parameterized `struct`/`data`/`type`
 ;; headers and their `!io` applications, plus length-indexed vectors `(vec T N)` and

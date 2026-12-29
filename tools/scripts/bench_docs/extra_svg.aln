@@ -1,5 +1,3 @@
-;;; tools/scripts/bench_docs/extra_svg.aln -- Mobile-first responsive Light/Dark SVGs for concurrency, ML-inf, verif, tokens, code/bin, TechEmpower & MVC
-
 (module bench_docs.extra_svg
   (export build-extra-responsive-svgs)
   (import str :as s)
@@ -9,9 +7,7 @@
   (import bench_docs.svg :as bsvg)
   (import bench_docs.resp_svg :as bresp)
 
-  ;; ===========================================================================
   ;; Helper Primitives
-  ;; ===========================================================================
 
   ;; Wraps an auto-sized mobile-first card emitter into a Light/Dark responsive pair under bench-dir.
   (def- resp-custom-pair (bench-dir stem title desc body-fn)
@@ -66,10 +62,6 @@
                      (text-secondary) "\">" (xesc (cadr nlines)) "</text>"))
               (cdr bstep)))))))
 
-  ;; ===========================================================================
-  ;; 1. Concurrency (conc-1..4) -- Uses Mobile-First bresp/stack-panel-pair
-  ;; ===========================================================================
-
   ;; Builds all 4 responsive Light/Dark ACR concurrency panels from bench/acr/conc_bench/results.json.
   (def- build-conc-panels (bench-dir conc)
     (let* ((mdot-sep (cat " " (u-mdot) " "))
@@ -116,10 +108,6 @@
                "6-language actor spawn/reply/exit latency."
                ch-rows nil conc-fmt-us
                (bsvg/conc-wl-lower-badge conc "churn" "us_per_actor"))))))
-
-  ;; ===========================================================================
-  ;; 2. Alien-ML Quantized Inference (ml-inf-1..2) -- Mobile-First Cards
-  ;; ===========================================================================
 
   ;; Formats quantized decode tok/s with optional % of FP32 suffix.
   (def- ml-inf-decode-str (tps fp32 show-pct)
@@ -300,10 +288,6 @@
                    (lstep (emit-ml-inf-lat-rows lat-rows (f64+ ly 38.0) sep-acc)))
               (bresp/resp-emit-badge p4-badge (car lstep) (cdr lstep))))))))
 
-  ;; ===========================================================================
-  ;; 3. Formal Verifiability with Lean 4 (verif-1..3) -- Mobile-First Cards
-  ;; ===========================================================================
-
   ;; Builds all 3 responsive Light/Dark Lean 4 formal verifiability panels from verif_results.json.
   (def- build-verif-panels (bench-dir verif)
     (let* ((mdot-sep (cat " " (u-mdot) " "))
@@ -408,10 +392,6 @@
                      (hstep (bresp/resp-emit-header "Static Verification Hazards" sub acc))
                      (rstep (emit-preformatted-rows haz-rows (car hstep) win (car part) "more than" "fewer than" (cdr hstep))))
                 (bresp/resp-emit-badge haz-badge (car rstep) (cdr rstep)))))))))
-
-  ;; ===========================================================================
-  ;; 4. Agent Token Efficiency (tokens-1..2) & Code/Binary Footprint (code-1..2)
-  ;; ===========================================================================
 
   ;; Converts a token/LOC metric row (key, lbl, int-val, col, bold) into a stack-panel-pair f64 row.
   (def- metric-rows->stack (rows acc)
@@ -586,10 +566,6 @@
                    (vstep (emit-vm-runtime-rows vm-rows (f64+ sy 37.0) sep-acc)))
               (bresp/resp-emit-badge p2-b (car vstep) (cdr vstep))))))))
 
-  ;; ===========================================================================
-  ;; 5. TechEmpower HTTP + AlienDB (te-1..6) from bench/web/techempower/results.json
-  ;; ===========================================================================
-
   ;; Extracts a numeric metric from a workloads.<wk>.<arm>.<field> entry in Web/MVC JSON.
   (def- web-wl-f64 (doc wk arm fld)
     (let* ((wls (j/jget-map doc "workloads" (map)))
@@ -674,10 +650,6 @@
                  (cat "Median latency (us)" mdot-sep "Lower is better")
                  "Median p50 latency on /json across all 5 stacks."
                  (te-rows te "json" "median_p50_us") nil fmt-us-lat p50-b))))))
-
-  ;; ===========================================================================
-  ;; 6. AlienMVC Suite (mvc-1..6) from bench/web/mvc/results.json
-  ;; ===========================================================================
 
   ;; Collects 6-stack throughput rows for one AlienMVC workload (m1..m4).
   (def- mvc-rps-rows (mvc wk)
@@ -786,10 +758,6 @@
                  (cat "Max of M1/M2/M4 (MB)" mdot-sep "Lower is better")
                  "Peak read-workload resident memory across all 6 stacks."
                  rss-rows nil fmt-mb1 rss-b))))))
-
-  ;; ===========================================================================
-  ;; 7. Classical + Post-Quantum Crypto (crypto-1..2) from bench/crypto/results.json
-  ;; ===========================================================================
 
   ;; Extracts a strictly positive finite float from crypto.workloads.<wk>.<arm>, or nil.
   (def- crypto-wl-f64 (crypto wk arm)

@@ -1,4 +1,3 @@
-;;; tools/tv/tv_elf_obj_a64_abi.aln -- TCB-Owned AArch64 `export-c` C-ABI Wrapper & `xa_lf_fast_*` Leaf-Clone Verifier
 ;;; Modular companion to `tools/tv/tv_elf_obj_arch.aln` (ZERO `src/` imports; pinned in the 44-file strict TCB closure).
 ;;; Provides:
 ;;; 1. Hardened AArch64 hybrid trampoline CFG dataflow verifier (`a64-check-tramp-cfg`):
@@ -18,9 +17,7 @@
   (import str :as s)
   (export a64-pure-leaf-slow-p a64-check-tramp-cfg a64-split-user-cfg verify-a64-leaf-sym verify-a64-leaf-sym-cfg)
 
-  ;; ============================================================================
   ;; Shared AArch64 Register, Map & Merge-Sort Helpers
-  ;; ============================================================================
 
   ;; Convert a symbol, string, or integer token into a canonical string name.
   (def- sym-name ((x any)) -> str
@@ -176,9 +173,7 @@
   (def a64-pure-leaf-slow-p ((xs (list any))) -> bool
     (a64-pure-leaf-slow-loop xs nil nil))
 
-  ;; ============================================================================
   ;; Part 1: Hardened AArch64 Hybrid Trampoline CFG Verifier (Physical-Label Acyclic DFS)
-  ;; ============================================================================
 
   ;; Split an AArch64 instruction slice into basic blocks `(list t blk-map next-map)`, failing closed on duplicate labels!
   (def- a64t-split-blks ((xs (list any)) (cur-l str) (cur-acc (list any))
@@ -737,9 +732,7 @@
                  (cons nil (cat "AArch64 trampoline missing entry label " entry-lbl))
                  (a64t-dfs (list (cons entry-lbl st0)) (map) (map) blk-m next-m want-tgt ptys rty (a64a-s64 on-err) nil 4096))))))))
 
-  ;; ============================================================================
   ;; Part 2: Bounded Symbolic AArch64 Leaf-Clone & Pure-Leaf Slow-Path Verifier
-  ;; ============================================================================
 
   ;; Count AST nodes of symbolic expression `e` up to `lim + 1`.
   (def- a64s-term-sz ((e any) (lim i64)) -> i64

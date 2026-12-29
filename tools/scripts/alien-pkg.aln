@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/alien-pkg.aln -- AlienOS boot-pkg tool: anchors, build, sign, verify, inspect, release, install-verify, rotate-pub, ota-stage, board-qual
-;;;
 ;;; Usage (exit 0 ok, 1 a refused or failed artifact, 2 usage error):
 ;;;   alien-pkg.aln anchors --epoch N --device-class N --thr P,R,S,V --pin HEX --key KEY:ROLE ... --out FILE
 ;;;   alien-pkg.aln build --spec FILE --out FILE         system bundle (SysBundle) from a manifest spec
@@ -17,12 +15,10 @@
 ;;;   alien-pkg.aln ota-stage --ota FILE --anchors FILE --device-class N --tier N --stage1-version N --svn-floor N --rec-floor N --max-svn N --run-seq N --run-svn N --run-schema N --aosh1 HEX [--retained-rec-svn N]
 ;;;                           (offline preflight: sets net_prereqs_ok=1 and binds --device-class to AOST1)
 ;;;   alien-pkg.aln board-qual --spec FILE              full 25-field Section 11.1 BoardQualReport evaluation
-;;;
 ;;; KEY is demo:1..8 (public test seeds sha256("AOST1-DEMO-ED25519-k") and sha256("AOST1-DEMO-MLDSA65-k"), never for
 ;;; devices; 1..4 are the Appendix C anchors of docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md, 5..8 a second set; the
 ;;; roles cycle PLATFORM, RELEASE, STORE, RECOVERY) or a key file holding two lowercase hex lines, the Ed25519 seed
 ;;; and the ML-DSA-65 seed xi. Signatures are deterministic (ML-DSA-65 with rnd = 32 x 0x00).
-;;;
 ;;; Specs are text files of `key value...` lines (`#` starts a comment; paths are relative to the spec):
 ;;;   manifest: app_id, version MAJ MIN PATCH, app_svn, min_os_svn, chunk_size, tier_mask, isolation,
 ;;;     dom_sinks_cap, data_schema, display_name TEXT, and repeated `entry KIND FILE SYMBOL`,
@@ -38,7 +34,6 @@
 ;;;     board keys `ui_tier 0|1`, `ui_refresh_hz 1..1000`, `ui_takeover_credits 0..2`, `ui_resident_max 1..2^52-1`,
 ;;;     `net_prereqs_ok 0|1`, `arch_abi 1|2`, `ram_base`, `ram_len`), and for a rotating release `trust_package FILE`
 ;;;     with `next_recovery HEX`.
-;;;
 ;;; `release` is the release builder of Sections 5.2, 5.3 and 6.4: every bundle passes the manifest-only stage,
 ;;; its blobs recompute, AOSI1 passes Section 9.1 validation and policy joins, companion policies (AOSP1/AOSN1/AOSH1/
 ;;; AOSD1) are decoded and cross-checked unconditionally when provided (including dom=2 trusted, V6 trust agreement,
@@ -65,9 +60,7 @@
 (import os.boot_ops_v2 :as ops2)
 (import alien_pkg_m5 :as m5cli)
 
-;; ---------------------------------------------------------------------------
 ;; Arguments, files and specs
-;; ---------------------------------------------------------------------------
 
 ;; The options that take a value: their value token is never read as an option or a switch.
 (def- value-opts () -> (list str)
@@ -261,9 +254,7 @@
 (def- usage () -> i64 !io
   (progn (print-err "usage: alien-pkg.aln anchors|build|sign|verify|inspect|release|install-verify|rotate-pub|ota-stage|board-qual ... (see header)") 2))
 
-;; ---------------------------------------------------------------------------
 ;; Signing keys
-;; ---------------------------------------------------------------------------
 
 ;; A signing key: Ed25519 seed, ML-DSA-65 seed, public keys and key id.
 (struct Key (ed-seed str) (xi str) (ed-pk str) (ml-pk str) (id str))
@@ -321,9 +312,7 @@
 (def- sign-all ((keys (list Key)) (stmt str) (acc (list bc/SigEntry))) -> (list bc/SigEntry)
   (if (null keys) acc (sign-all (cdr keys) stmt (ins-entry (sign-entry (car keys) stmt) acc))))
 
-;; ---------------------------------------------------------------------------
 ;; anchors, sign and build
-;; ---------------------------------------------------------------------------
 
 ;; Insert a trust key by key id.
 (def- ins-tkey ((k bc/TrustKey) (ks (list bc/TrustKey))) -> (list bc/TrustKey)
@@ -635,9 +624,7 @@
     ((fx> (len (car ls)) k) (nth-paths sp (cdr ls) k (cons (spath sp (at (car ls) k)) acc)))
     (t (nth-paths sp (cdr ls) k acc))))
 
-;; ---------------------------------------------------------------------------
 ;; verify: a slot image against an anchor set (Section 4.4 order, Appendix B.11)
-;; ---------------------------------------------------------------------------
 
 ;; The device facts a host verification judges a release against (on a device they are board constants and
 ;; hardware records): the slot partition size, the device tier (which fixes the pinned chunk size), the Stage 1
@@ -904,9 +891,7 @@
                                         (str (len (bc/releasemanifest-apps (res/ok-val r))))))
                             0)))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; inspect
-;; ---------------------------------------------------------------------------
 
 ;; Print a decoded anchor set.
 (def- show-aost1 ((a bc/TrustAnchorSet)) -> i64 !io
@@ -1028,9 +1013,7 @@
           (let ((r (bc/bpk-aosu1-decode (bc/slotframe-aosu1-wire f) nil)))
             (if (res/err-p r) (fail (res/err-err r)) (show-aosu1 (res/ok-val r)))))))))
 
-;; ---------------------------------------------------------------------------
 ;; release: the release builder
-;; ---------------------------------------------------------------------------
 
 ;; The certified AlienFS profile rows of a named AOSP1 profile, or nil.
 (def- profile-rows ((name str)) -> (? (pair (list prof/SpacePolicy) (list prof/AppGrantSpec)))
@@ -1639,9 +1622,7 @@
     ((equal (s/trim (car ls)) "") (nonblank (cdr ls) acc))
     (t (nonblank (cdr ls) (cons (s/trim (car ls)) acc)))))
 
-;; ---------------------------------------------------------------------------
 ;; Post-v1 CLI subcommands: install-verify, rotate-pub, ota-stage, board-qual
-;; ---------------------------------------------------------------------------
 
 ;; Convert CLI Key structs into TrustKey entries tagged with role.
 (def- keys-to-trust ((ks (list Key)) (role i64) (acc (list bc/TrustKey))) -> (list bc/TrustKey)
@@ -1910,9 +1891,7 @@
                       (if (ops2/boardqualeval-pass ev) 0
                         (progn (m5cli/bq-print-failures (ops2/boardqualeval-failures ev)) 1))))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Main
-;; ---------------------------------------------------------------------------
 
 ;; Dispatch the subcommand; an option the subcommand does not define, a value option without its value, a stray
 ;; operand (inspect takes exactly one) or a repeated value option other than repeatable key/entry flags is a usage error.
@@ -1982,4 +1961,3 @@
     ((equal cmd "release") (list "--first-release" "--strict-runtime"))
     ((equal cmd "install-verify") (list "--manifest-only"))
     (t nil)))
-

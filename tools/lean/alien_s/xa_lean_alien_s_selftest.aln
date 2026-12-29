@@ -1,4 +1,3 @@
-;;; xa_lean_alien_s_selftest.aln -- Self-test suite for Typed Alien-S Lean 4 extraction & verification
 ;;; Wired into build/alien-lean --self-test (every def <= 150 LOC).
 
 ;; Helper that parses `src` via canonical try-parse-lisp and runs Typed Alien-S analysis + emission.

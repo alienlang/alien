@@ -1,4 +1,3 @@
-;;; tools/scripts/pre_push/gate_pool.aln -- Runs named jobs side by side under a guard, for gate-test.aln and its own test.
 ;;; Three kinds of process take part, all of them the same program:
 ;;;   caller   runs `call`. It starts the guard and passes on what the guard prints. It is what Ctrl-C reaches.
 ;;;   guard    runs `guarded`. It has a process group of its own, so Ctrl-C spares it. It starts the jobs, keeps their time
@@ -49,8 +48,6 @@
   (def run-variable () -> str "ALIEN_GATE_POOL_RUN")
 
   (def- now-ms () -> i64 !io (fx/ (sys-time-ns) 1000000))
-
-  ;; ---- Processes ----
 
   ;; Text of a file, or "" when it cannot be read, as when its process has ended.
   (def- slurp ((path str)) -> str (!fs-ro !try)
@@ -135,8 +132,6 @@
            (sys-exec (list "/bin/sh" "-c" "sleep 0.02") "")
            (sweep id (fx- tries 1)))))))
 
-  ;; ---- Jobs ----
-
   ;; Shell text that turns into the job "$@" with both outputs in one pipe. The shell beside it reads from the guard until the
   ;; pipe ends, and then kills the group that it is in itself, which needs no number.
   (def- tether () -> str
@@ -215,8 +210,6 @@
            (t (pump pool queue (del live n) out (put done n (finish (get live n) (get-or out n nil))) looked)))))))
   (def- stop ((live (map str Live))) -> (? (map str End)) !exec (progn (kill-all (map-keys live) live) nil))
 
-  ;; ---- Caller and guard ----
-
   ;; Remove the scratch directory and return true when it is gone.
   (def- remove-scratch ((dir str)) -> bool (!fs-ro !exec)
     (or (null (sys-lstat dir))
@@ -251,8 +244,6 @@
            (left (clean-up id scratch)))
       (if (fx> rc 128) (print (cat "[FAIL] the guard was ended by signal " (str (fx- rc 128)))) nil)
       (if (equal left "") rc (progn (print (cat "[FAIL] " left)) 1))))
-
-  ;; ---- Results of a group of cases ----
 
   ;; Labels of the `ok LABEL` and `no LABEL` lines when `tag` is "", or only of those that start with `tag`.
   (def- labels-of ((tag str) (ls (list str)) (acc (list str))) -> (list str)

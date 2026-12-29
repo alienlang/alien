@@ -1,4 +1,3 @@
-;;; tools/ir_verify/cstruct/xa_irv_air_cstruct.aln -- Independent checks for outbound C struct-by-value calls
 ;;; A struct parameter or result appears in a call signature as `s:<field>.<field>...`. This
 ;;; shard recomputes the widest supported layout without compiler code, so malformed fields,
 ;;; oversized structs, duplicate attributes and mismatched raw operands fail closed. A struct

@@ -45,9 +45,7 @@
        (not (xav-arr-pfx-p s "m4b_")) (not (xav-arr-pfx-p s "acr_")) (not (xav-arr-pfx-p s "alien_"))
        (not (equal s "main")) (not (equal s "rt_prim_oob"))))
 
-;;; ============================================================================
 ;;; 1. CLI `--allow-extern-object` Parser (`<sym:size:align[:mut][:linker],...>`)
-;;; ============================================================================
 
 ;; Split `s` on byte `sep` rejecting empty segments.
 (def- xav-arr-split-b ((s str) (i i64) (st i64) (n i64) (sep i64) (acc list)) -> any
@@ -142,9 +140,7 @@
         (cons nil (cat "invalid --allow-extern-object value: " spec))
         (xav-arr-parse-eo-toks toks (if (mapp cur) cur (map)))))))
 
-;;; ============================================================================
 ;;; 2. `(s3-8a-meta ...)` Splitting and Fail-Closed Policy Validation (A4 & A5)
-;;; ============================================================================
 ;;; Decoded meta vector (12 slots):
 ;;;   0 ptr-params-map  1 arr-acc-map  2 ptr-tables-map  3 ext-objs-map  4 ext-bor-map
 ;;;   5 ptr-tables-list 6 ext-objs-list 7 slice-params-map 8 mir-cnt8-map 9 mir-seq8-list
@@ -378,9 +374,7 @@
               (if (null (car r)) r (xav-arr-parse-meta-loop (cdr secs) fs-p allow-eo ext-m pp aa ptm ptl eom eol (car r) spm))))
            (t (cons nil (cat "unknown s3-8a-meta section: " hd))))))))
 
-;;; ============================================================================
 ;;; 3. Array Rows and Function Headers (A1 to A3)
-;;; ============================================================================
 ;;; Accesses are proven in tools/ir_verify/xa_irv_fs_array_step.aln; this section holds the row index they match against.
 
 ;; True for `2^k - 1`.
@@ -645,9 +639,7 @@
     (if (or (not (equal (at c 3) "")) (not (xav-arr-any-8a-p fents x64 meta))) c
       (vec (at c 0) (at c 1) (at c 2) (car (xav-arr-verify-mod fents x64 meta sd-rows ext-m (at c 5) xs)) (at c 4) (at c 5)))))
 
-;;; ============================================================================
 ;;; 4. Staged ELF64 Object Audit (A4 Payload + Relocs & A5 `.rela.text` + `xa_dsig_*`)
-;;; ============================================================================
 
 ;; Little-endian unsigned read of `n` bytes at `off` in `s`.
 (def- xav-arr-rd ((s str) (off i64) (n i64)) -> any
@@ -974,9 +966,7 @@
                  (xav-arr-union-keys nil (cdr b) (put seen (car b) t) (cons (car b) acc))))
     (t acc)))
 
-;;; ============================================================================
 ;;; 5. Public Audit Entrypoint (called from `xav-sd-audit`)
-;;; ============================================================================
 
 ;; True when any function needs the S3-8a pass (header or metadata rows, or a tracked data label), so dumps without
 ;; S3-8a forms never pay for call summaries.

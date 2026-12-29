@@ -1,5 +1,3 @@
-;;; xa_lean_prelude_bytes.aln -- Byte-exact string, word-load and builder model for alien-lean (Phase 1B)
-;;;
 ;;; Alien has ONE runtime string tag: a string is an immutable byte sequence, and `(equal "abc" (bytes-concat ...))`
 ;;; compares bytes.  The Lean model therefore carries `AVal.str (bs : List UInt8)`; source text enters as its UTF-8
 ;;; bytes (`aUtf8`, or a literal byte list emitted by `xal-lean-bytes`), and only the operations that need a UTF-8

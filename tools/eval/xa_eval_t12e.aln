@@ -1,4 +1,3 @@
-;;; xa_eval_t12e.aln -- Wave-T12 effect-claim flows for the alien-eval static audit (xa_eval_t12s.aln).
 ;;; Effects are erased at run time, so the evaluator cannot see that a `(Router !pure)` holds an `!io` handler; the
 ;;; compiler refuses such values statically. This module mirrors the part of that refusal it can decide with
 ;;; certainty: a value whose effect is DEFINITELY non-empty (a constructor fed an effectful top-level function, a
@@ -8,9 +7,7 @@
 ;;; positive effect claim. Inferred effects are lower bounds: a value is never assumed pure, so a missed effect can
 ;;; only leave a program accepted, never refuse one the compiler accepts.
 
-;;; ============================================================================
 ;;; Effect sets
-;;; ============================================================================
 
 ;; Capability names a definite effect clause may carry (`!dyn` admits every effect, so it is never definite).
 (def xae-t12e-cap-name-p (s) -> bool
@@ -59,9 +56,7 @@
       ((equal joined "") acc)
       (t (cat acc " " joined)))))
 
-;;; ============================================================================
 ;;; Declared structs
-;;; ============================================================================
 
 ;; Key under which the audit stores its struct table in its private copy of the declaration map.
 (def xae-t12e-skey () '__xa_t12s_structs)
@@ -117,9 +112,7 @@
     (car (at st 0))
     nil))
 
-;;; ============================================================================
 ;;; Static types with effects
-;;; ============================================================================
 
 ;; Static type of an annotation the T12 table does not cover: `(S E)` on a struct whose only parameter is an effect
 ;; parameter, with a definite effect argument, is `#(nom s effs)`; a `fn` type with a definite effect clause is
@@ -210,9 +203,7 @@
       ((equal hn "vec") (vec 'vlit j (xae-proper-list-len-loop args 0)))
       (t (vec 'llit j)))))
 
-;;; ============================================================================
 ;;; Effect inference (lower bounds)
-;;; ============================================================================
 
 ;; Effects every call of a builtin performs, from the capability table the runtime check uses (`xae-bi-cap-name`,
 ;; mirroring the compiler's `xa-op-required-cap`): `!io`, `!fs-rw`, ... or the parts of a composite such as `io+fs-ro`.
@@ -350,9 +341,7 @@
     (bind (m2 changed) (xae-t12e-effs-round defs cx effmap nil)
       (if changed (xae-t12e-effmap defs cx m2 (fx- rounds 1)) m2))))
 
-;;; ============================================================================
 ;;; Positive effect claims
-;;; ============================================================================
 
 ;; True when an annotation makes a definite POSITIVE effect claim that the compiler's `xa-gtyp-eff-claim-p` also
 ;; sees: a definite effect argument of a declared struct, a `fn` type with a definite effect clause (or a claiming
@@ -456,9 +445,7 @@
     ((xae-t12e-claim-p (car ftys) tps cx depth) t)
     (t (xae-t12e-fields-claim-p (cdr ftys) tps cx depth))))
 
-;;; ============================================================================
 ;;; Flow checks
-;;; ============================================================================
 
 ;; True when nominal source `s` (`#(nom n effs)`) with a non-empty effect lower bound meets a target that resolves
 ;; to the same struct applied to `!pure`.
@@ -581,9 +568,7 @@
 (def xae-t12e-pseudo-params (ftys acc)
   (if (not (pairp ftys)) (reverse acc) (xae-t12e-pseudo-params (cdr ftys) (cons (list 'f (car ftys)) acc))))
 
-;;; ============================================================================
 ;;; Higher-order calls of known callees
-;;; ============================================================================
 
 ;; Raw parameter annotations and type-parameter set of a callee form whose signature is certain: an unshadowed
 ;; top-level definition (or generated constructor) name, or a `lambda` literal with a positional parameter list.
@@ -625,9 +610,7 @@
 (def xae-t12e-butlast (xs acc)
   (if (not (pairp (cdr xs))) (reverse acc) (xae-t12e-butlast (cdr xs) (cons (car xs) acc))))
 
-;;; ============================================================================
 ;;; Wave-T18D: Lambda refinement guards, container-element refinements, and write checks
-;;; ============================================================================
 
 ;; Validates type annotations inside any 3-element `(x T pred)` inline predicate of a `lambda` parameter list.
 (def xae-t12e-validate-lam-preds (ps smap tpset effset) -> bool

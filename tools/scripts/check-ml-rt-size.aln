@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/check-ml-rt-size.aln -- alien-ml-rt binary-size and embedded-PTX footprint ratchet
 ;;; Scans ext/ml/** inside git worktrees using two fail-closed git index queries -- `git ls-files -z -s -- ext/ml`
 ;;; (rejecting unmerged index stages != 0 and any tracked/indexed file missing from the worktree such as sparse or
 ;;; incomplete checkouts) plus `git ls-files -z --others --exclude-standard -- ext/ml` (so gitignored local build

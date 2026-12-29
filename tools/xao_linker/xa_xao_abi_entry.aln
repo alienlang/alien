@@ -1,4 +1,3 @@
-;;; tools/xao_linker/xa_xao_abi_entry.aln -- XIF1 `abi-entry` link checks for guard-eliding workers (W13-C shard).
 ;;; Implements the Section 7.4 rules of docs/AIR-PARETO-W13-DESIGN.md over the final consumed relocation stream of
 ;;; every linked object (fresh or decoded from packed XAO7 / XAO8): each `__air_w_<h16>_<name>` alias is pinned to one
 ;;; defining object, and a relocation against one is accepted only as a checked direct call or jump. On x86-64 the shard
@@ -10,9 +9,7 @@
 ;;; reference whose provider carries no emitter `abi-desc` for the alias (none exists before W13-Z), so the check fails
 ;;; closed. The check reads objects and writes nothing.
 
-;;; ----------------------------------------------------------------------------
 ;;; x86-64 linear length decoder
-;;; ----------------------------------------------------------------------------
 ;;; An instruction is `(vec start len disp-off disp-len imm-off imm-len op)` (offsets absolute, -1 when absent);
 ;;; `op` is the primary opcode byte (256 + byte for `0F`, 768 / 1024 + byte for `0F38` / `0F3A`, 512 + byte for VEX,
 ;;; 1280 + byte for EVEX), so a direct call is `op` 232 or 233 with no prefix and length 5.
@@ -249,9 +246,7 @@
          (let ((ins (at iv k)))
            (and (fx= (at ins 0) (fx- off 1)) (fx= (at ins 1) 5) (or (fx= (at ins 6) 232) (fx= (at ins 6) 233)))))))
 
-;;; ----------------------------------------------------------------------------
 ;;; Per-object checks over the final consumed relocation tables
-;;; ----------------------------------------------------------------------------
 
 ;; Index of `sym` in the packed external symbol table `bin` (`[u32 slen, bytes]*`) from position `pos`, else -1.
 (def xa-xao-ae-sym-idx ((bin str) (pos i64) (n i64) (k i64) (sym str)) -> i64
@@ -409,9 +404,7 @@
     ((fx= (car (car iobjs)) oi) (cdr (car iobjs)))
     (t (xa-xao-ae-obj-at (cdr iobjs) oi))))
 
-;;; ----------------------------------------------------------------------------
 ;;; Link pass entry points (called through the W13-0 hooks)
-;;; ----------------------------------------------------------------------------
 
 ;; True when every `M` line of the XIF1 interface `text` from position `pos` that holds an `abi-entry` form (head in
 ;; any case, any spacing) is exactly one well-formed current record (xa-xao-abi-entry-form-ok-p); other lines are left
@@ -622,10 +615,8 @@
   (let ((ow (xa-xao-abi-entry-owners iobjs (map))))
     (if (at ow 1) (at ow 1) (xa-xao-abi-entry-rels-loop iobjs (vec iobjs is-a64 (at ow 0)) (map)))))
 
-;;; ============================================================================
 ;;; Layer A OTel XAO9 Sections (`csrcdep` / `pgraph`), `--otel` ABI Check, and
 ;;; Standalone COMDAT-Bound O(V + E) `CAP_SOURCE_DEP` + Transitive Purity Pass
-;;; ============================================================================
 
 ;; True when raw XAO bytes carry the `XAO9` magic (24 sections = 22 XAO8 + `csrcdep` + `pgraph`, 108-byte header).
 (def xal-xao9-p ((raw str)) -> bool

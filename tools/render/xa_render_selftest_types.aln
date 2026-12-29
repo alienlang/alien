@@ -1,5 +1,3 @@
-;;; xa_render_selftest_types.aln -- Type and trait regressions and parallel self-test driver
-
 ;; Type-only Wave-T9B source whose Rust view is self-contained, so `rustc` type-checks the erased
 ;; effect parameters and the `[T; N]` length-indexed arrays for real.
 (def xar-st-t9b-rs-src ()

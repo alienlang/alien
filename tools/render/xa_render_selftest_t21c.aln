@@ -1,9 +1,4 @@
-;;; xa_render_selftest_t21.aln -- Wave-T21 Pillar C renderer self-tests (linear lengths & six-family builtins).
 ;;; Concatenated after xa_render_selftest_t18b.aln into build/xa_render_all.aln (Makefile RENDER_MODULES).
-
-;;; ============================================================================
-;;; Section 1: Pillar C Self-Test Helpers and Fixtures
-;;; ============================================================================
 
 ;; Check that no internal `__xar_t21_vecop` marker leaked into rendered output.
 (def- xar-t21-st-clean-p ((out str)) -> bool
@@ -38,10 +33,6 @@
     "  (vec-tail v))\n"
     "(def (bor-join M N) ((a (&f64-vec M)) (b (&f64-vec N))) -> (f64-vec (+ M N))\n"
     "  (vec-append a b))\n"))
-
-;;; ============================================================================
-;;; Section 2: Multi-Target Syntax & Length-Annotation Verification
-;;; ============================================================================
 
 ;; Verify all 10 targets render compound linear lengths and six-family checked helpers with zero marker leaks.
 (def- xar-t21-st-all-targets () -> bool !try
@@ -105,10 +96,6 @@
                                                        "(vec-append a b)" "(vec-push v x)"
                                                        "(vec-sub v lo hi)" "(vec-take v k)"
                                                        "(vec-drop v k)" "(vec-tail v)")))))))))))))))
-
-;;; ============================================================================
-;;; Section 3: Live Execution & Checked-Error Parity (Python, JS, Go, C++20)
-;;; ============================================================================
 
 ;; Execute rendered Python fixture and verify all six families, fresh results, and checked range/bounds/type traps.
 (def- xar-t21-st-run-py (td) -> bool (!io !fs !exec !try)
@@ -251,10 +238,6 @@
                   t
                   (progn (print (cat "  t21c cpp run: got=" (xar-trim (cadr rr)) " want=" want)) nil))))))))))
 
-;;; ============================================================================
-;;; Section 4: Fail-Closed Diagnostics & Shadowing Preservation
-;;; ============================================================================
-
 ;; Verify every non-compact target fails closed with exact `render: <op> on <fam> is not supported in <target>`.
 (def- xar-t21-st-fail-closed-one ((src str) (expect-pfx str) langs) -> bool (!io !try)
   (if (null langs)
@@ -287,10 +270,6 @@
                ok-sh-py (xar-t21-st-clean-p sh-py) (not (xar-str-contains-p sh-py "al_vec_push("))
                ok-sh-go (xar-t21-st-clean-p sh-go) (not (xar-str-contains-p sh-go "alVecPush("))
                ok-cmp-unk (xar-str-contains-p cmp-unk "(vec-push v 1)")))))))
-
-;;; ============================================================================
-;;; Section 5: Master Wave-T21 Pillar C Self-Test Entrypoint
-;;; ============================================================================
 
 ;; Run optional `tsc --noEmit --strict` and `rustc` checks on rendered TS/Rust views (`[SKIP]` when absent).
 (def- xar-t21-st-run-opt-tools (td) -> bool (!io !fs !exec !try)

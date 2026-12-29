@@ -1,4 +1,3 @@
-;;; tools/scripts/pre_push/dir_density.aln -- Pure rule and exception list of the directory density check.
 ;;; The limit for a directory is the larger of 50 and its number of direct tracked files on the comparison commit.
 
 (module dir_density

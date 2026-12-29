@@ -1,11 +1,8 @@
-;;; xa_verify_t21a.aln -- Wave-T21 Pillar A (zero-cost nominal newtypes) model for alien-verify.
 ;;; Accepts both raw `(newtype ...)` source declarations and the compiler's `--macroexpand` carrier
 ;;; `(struct Name (field (__xa_ntbase Base)))` (top-level and inside `(module ...)` bodies).
 ;;; Models each newtype as its erased base value via a `(type ...)` alias (preserving all Wave-T12
 ;;; refinement obligations on parameters, returns, and struct/ADT fields) and synthesizes
 ;;; `make-<n>`, `<n>-<field>`, `<n>-with-<field>`, and `<n>-p` directly from the carrier.
-
-;;; ---- Recognition and validation
 
 ;; True when `f` is a raw `(newtype ...)` or `(macros/newtype ...)` declaration (or `<alias>/newtype`).
 (def- xan-t21a-raw-head-p (f aliases) -> bool
@@ -189,8 +186,6 @@
                      (_l (xan-t21a-chk-no-len-param (list base) (xan-t21a-sym-set (cdr hp) (map)))))
           (cons t (vec (car hp) (cdr hp) hdr base fld)))))))
 
-;;; ---- Cycle detection, affine classification, and erased representation predicates
-
 ;; Extracts the unrefined base type head from `base` (stripping `(Base binder pred ...)` if refined).
 (def- xan-t21a-unrefine (base)
   (if (xan-t12-refine-shape-p base nil) (car base) base))
@@ -280,8 +275,6 @@
          (t (cons nil (cat "Unmodelled newtype predicate for base type " (str rb)))))))
     (t (cons nil (cat "Unmodelled newtype predicate for base type " (str rb))))))
 
-;;; ---- Nominal struct/ADT predicate evaluation for alien-verify
-
 ;; Recognizes a declared struct predicate `<S>-p` or ADT predicate `<D>-p`, returning `(cons 'struct S)` / `(cons 'data D)` or nil.
 (def xan-t21a-nom-pred-target (hd smap dmap)
   (if (not (and (symbolp hd) (not (null hd))))
@@ -351,8 +344,6 @@
 (def xan-t21a-eval-nom-pred (target hd args env st genv) -> xan-ResPair
   (xan-let-ok ((brs (xan-vc-eval (car args) env st genv nil)))
     (xan-t21a-eval-nom-loop target hd brs nil)))
-
-;;; ---- Helper synthesis
 
 ;; True when symbol `s` (case-insensitively) occurs anywhere in type expression `ty`.
 (def- xan-t21a-mentions-sym-p (stk (target str)) -> bool
@@ -439,8 +430,6 @@
                                (list (list val-s p-tvar)) '-> 'bool pexpr)))
               (cons t (list type-form mk-form acc-form with-form pred-form)))))))))
 
-;;; ---- Erasing `&N` and `!N` annotations for declared newtypes
-
 ;; Strips leading `&` or `!` from a symbol naming a declared newtype in `ntmap` (or application `(&N ...)` / `(!N ...)`).
 (def- xan-t21a-erase-nt-type (ty ntmap)
   (cond
@@ -497,8 +486,6 @@
           (cons (car f) (cons (cadr f) (cons (xan-t21a-erase-params (nth 2 f) ntmap nil)
                                          (xan-t21a-erase-ret (cdr (cddr f)) ntmap)))))
          (t f))))))
-
-;;; ---- Scope-level collector and desugar pass
 
 ;; Collects declared `struct`/`defstruct`/`data` names into `sdmap` (`low -> sym`) and 0-arity `type` aliases into `amap` (`low -> target`) for one scope.
 (def- xan-t21a-collect-type-env (forms aliases sdmap amap)
@@ -590,8 +577,6 @@
       (if (not (xan-t21a-present-p forms aliases))
         (cons t forms)
         (xan-t21a-desugar-scope forms aliases)))))
-
-;;; ---- Nominal trait receivers
 
 ;; Lowercase names (module-qualified `mod/name` inside a module body) of the non-generic newtypes over a scalar the
 ;; trait desugar models exactly (`i64`, `int`, `bool`, `str`, refined or not). Wave-T9C admits these as impl types:

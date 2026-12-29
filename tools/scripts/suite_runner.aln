@@ -1,4 +1,3 @@
-;;; tools/scripts/suite_runner.aln -- Opt-in parallel, fail-closed runner for a directory of test suites
 ;;; Usage:
 ;;;   (import suite_runner :as sr)   ; with --lib-dir tools/scripts
 ;;;   (sr/run-suite-dir root "tests/db_mobile" "AlienDB Mobile" filter jobs

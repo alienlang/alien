@@ -1,12 +1,9 @@
-;;; xa_eval_t12.aln -- Wave-T12 surface features for the reference evaluator (alien-eval).
 ;;; Singleton symbol literal types ('ok), polymorphic length-indexed vectors ((f64-vec N)) and
 ;;; refinement type aliases / struct & ADT field invariants, plus the static `case` exhaustiveness
 ;;; and `vec-set` struct audits.  Concatenated after tools/xa_eval_ext.aln into
 ;;; build/xa_eval_all.aln, so every helper here may be referenced from the driver above it.
 
-;;; ============================================================================
 ;;; T12.1 Singleton symbol literal types ('ok, (or 'get 'post ...))
-;;; ============================================================================
 
 ;; Recognizes the reader's spelling of a singleton symbol literal type: `'ok` arrives as `(quote ok)`.
 (def xae-t12-quote-type-p (texpr) -> bool
@@ -44,9 +41,7 @@
        (not (null v))
        (equal (string-downcase (str v)) (sub pt 4 (len pt)))))
 
-;;; ============================================================================
 ;;; T12.2 Length-indexed vectors with a header length variable
-;;; ============================================================================
 
 ;; Recognizes a length-variable vector descriptor `xlen:<head>:<var>`, built for `(f64-vec N)` with a symbolic N.
 (def xae-t12-lenvar-pt-p (pt) -> bool
@@ -142,9 +137,7 @@
           (l (xae-t12-lookup-lenvar (xae-t12-lenvar-var rt) pts vals)))
       (if (fx< l 0) hd (cat (xae-t12-len-pfx hd) (str l))))))
 
-;;; ============================================================================
 ;;; T12.3 Refinement type expressions, aliases and field invariants
-;;; ============================================================================
 
 ;; Heads that already spell a parameterized constructor or a quoted singleton, so they never base a refinement.
 (def xae-t12-refine-bad-head-p ((s str)) -> bool
@@ -500,8 +493,6 @@
 (def xae-t12-tscope (tpset)
   (if (fx= (len tpset) 0) nil (list (cons '__xa_tscope (cons tpset (map))))))
 
-;;; ---- refinements on trait method signatures (mirrors the compiler's `xa-ref-rw-trait`) ----
-
 ;; Base type of a refined annotation: its alias-expanded form with every refinement stripped, a `(struct X)` read as `X`.
 (def xae-t12-base-type (texpr smap tpset)
   (xae-type-unstruct (xae-t12-unrefine (xae-expand-type texpr smap tpset (map) (map)) smap)))
@@ -560,9 +551,7 @@
       (and (eq p0 'result) (not (has tpset "result"))
            (let ((ar (xae-lookup-tdecl-arity "result" smap))) (or (null ar) (not (fx= ar 0)))))))
 
-;;; ============================================================================
 ;;; T12.4 Static audits: `case` exhaustiveness and `vec-set` on struct/ADT values
-;;; ============================================================================
 
 ;; True when a lowercase name is one of a closed union's singleton members.
 (def xae-t12-mem-p ((s str) mems) -> bool
@@ -884,8 +873,6 @@
       (xae-t12-raw-param-tys (cdr ps)
         (cons (if (and (pairp p) (pairp (cdr p))) (cadr p) nil) acc)))))
 
-;;; ---- the static walker ----
-
 ;; Walks a list of expressions for the T12 static audits.
 (def xae-t12-walk-list (xs env noms smap fsigs)
   (cond
@@ -1112,8 +1099,6 @@
           t)
          (t (xae-t12-walk-list args env noms smap fsigs)))))))
 
-;;; ---- declaration collection and the program entry point ----
-
 ;; Collects the lowercase names of every declared struct and ADT: the Wave-T12 struct-write seal is
 ;; unconditional, so a `vec-set` into any value whose static type is a declared `struct` or `data` type is
 ;; rejected here exactly as the compiler, `alien-verify` and `alien-lean` reject it, whether or not the
@@ -1142,8 +1127,6 @@
     ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))))
      (put acc (string-downcase (str (car hdr))) t))
     (t acc)))
-
-;;; ---- refinement-alias free-variable (capture) check ----
 
 ;; Node budget of the free-variable scan of an alias predicate; a predicate past the budget is accepted, so
 ;; the check never turns a pathological but legal predicate into an evaluation error.  Mirrors
@@ -1818,8 +1801,6 @@
           t)
         (xae-t12-chk-aliases (cdr forms) smap bans mode)))))
 
-;;; ---- use-site hygiene of synthesized contracts (mirrors the compiler's `xa-ref-hy-*`) ----
-
 ;; Free call heads of a predicate list: the function names its calls reach from the declaration site.
 (def xae-t12-hy-heads (ps smap hs)
   (if (not (pairp ps))
@@ -2122,8 +2103,6 @@
               (t t)))
           t)
         (xae-t12-hy-program (cdr forms) smap ctps)))))
-
-;;; ---- declaration-scope audits over every node (mirrors the compiler's `xa-ref-hy-walk` and `xa-ref-spec-kind`) ----
 
 ;; Rejects a written type annotation the compiler reads as an ill-formed type application of a refinement's 0-arity base
 ;; (`xa-ref-spec-kind`), with its arity diagnostic. `mode` names where the annotation sits (`xae-t12-tp-chk-loop`).
@@ -2680,8 +2659,6 @@
      (progn (xae-t12-sc-chk-bnd (car vs) hs locals smap tps) (xae-t12-sc-chk-vars (cdr vs) hs locals smap tps)))
     (t (xae-t12-sc-chk-vars (cdr vs) hs locals smap tps))))
 
-;;; ---- exported refined aliases (mirrors the compiler's `xa-ref-chk-exported`) ----
-
 ;; First symbol of a tree that the module privacy map marks private, as its `(name . module)` hit, or nil. A vector, the
 ;; reader's `#(...)` (a quasiquote's vector template holes included), is searched element by element.
 (def xae-t12-priv-hit (stk privmap)
@@ -2803,8 +2780,6 @@
           ((and (symbolp u) (not (null u)))
            (xae-t12-ctral-rhs (string-downcase (str u)) smap (fx+ n 1)))
           (t nil))))))
-
-;;; ---- module rewriting of refinement specs (mirrors the compiler's `xa-mod-rw-rtype`) ----
 
 ;; Qualifies a refinement spec annotation written inside lexical scope `lex`: the base as a type, and every predicate
 ;; as an expression with `lex` and the binder in scope, so a predicate calling a module helper names it qualified

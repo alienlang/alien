@@ -1,4 +1,3 @@
-;;; xa_opt_selftest_t21.aln -- Wave-T21 Pillar C regression tests for alien-opt.
 ;;; Concatenated after xa_opt_selftest_t18b.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
 
 ;; Build a depth-9 nested linear length expression `(+ 1 (+ 1 ...))` to verify the depth-8 parse budget.

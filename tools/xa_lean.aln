@@ -52,10 +52,6 @@
           ((eq (at result 0) 'ok) (at result 1))
           (t (xal-err (cat "Lean self-test failed: " (format-sexp (at result 1))))))))))
 
-;;; ============================================================================
-;;; Section 8: CLI Argument Parsing & Exported Entrypoint (xa-cli-main)
-;;; ============================================================================
-
 ;; Prints the `alien-lean` CLI usage summary and flags to stdout and returns exit code 0.
 (def xal-print-help () !io
   (progn

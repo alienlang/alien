@@ -1,4 +1,3 @@
-;;; tools/alien_cli/xa_cli_batch.aln -- `alien --batch <manifest> [--jobs N]`: compile many programs in one bounded pool.
 ;;; Shard of tools/xa_cli.aln (concatenated via Makefile CLI_MODULES right after xa_cli_verify.aln).
 ;;; Each `src TAB out` line is an ordinary single-file `alien` child, so every output is byte-identical to a sequential
 ;;; build with the same flags. The summed compiler threads of all running children never exceed `--jobs`.

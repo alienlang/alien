@@ -1,10 +1,6 @@
-;;; tools/ir_verify/xa_irv_a64_csp_bind.aln -- AArch64 cold-safepoint evidence: the AIR binding checks (W13-A shard).
-;;;
 ;;; Split from tools/ir_verify/xa_irv_a64_csp.aln (which holds the evidence overview, the frame, token and site checks
 ;;; and the entry point): the A-CSP-0 imap binding (hot, cold and duplicate ranges tiling the machine vector) and the
 ;;; A-CSP-1 call inventory. Concatenated right after it in IR_VERIFY_MODULES.
-
-;;; ---- A-CSP-0: the imap binding ----
 
 ;; Key of AIR position `(bid, idx)`.
 (def- xav-a64-csp-pk ((bid i64) (idx i64)) -> i64 (fx+ (fx* (fx+ bid 1) 65536) (fx+ idx 1)))
@@ -423,8 +419,6 @@
     ((member (car (at v s)) '(bl blr)) (cat "@" (str s) ": call in a duplicate range"))
     (t (xav-a64-csp-dup-call-err v (fx+ s 1) e))))
 
-;;; ---- A-CSP-1: call inventory ----
-
 ;; Index after the stage-slot scrub that follows `bl rt_b_error` at `k - 1`: `movz x16, #7`, X stores of x16 to frame
 ;; words (single, pair, or the far-offset `sub x17, x29, #k` address and its store).
 (def- xav-a64-csp-scrub-end ((v vec) (k i64) (n i64)) -> i64
@@ -595,8 +589,6 @@
 ;; Bijection rest of A-CSP-1 (implemented in `xa_irv_elf_bind.aln` with `.Ltm_*` tail-merge support).
 (def- xav-a64-csp-missing-calls ((prep vec) (af vec) (v vec) (hm map) (cm-cold map) (bound map) (bi i64)) -> (? str)
   (xav-a64-csp-missing-calls-l prep af v hm cm-cold bound bi nil))
-
-;;; ---- Sound path-sensitive refinement, entry fixnum guards and multi-path edge renames ----
 
 ;; True when `x` is a proven tag-000 word (`tag0`, `(f0 . ns)`, fixnum constant with low 3 bits clear, `csel` of two
 ;; tag-000 words, or a value token whose names all map to `tag0` in `gcs`).

@@ -1,4 +1,3 @@
-;;; tools/scripts/perf_guard/report.aln -- Human reports, JSON v2 provenance, error reports and report diffing.
 (module perf_guard.report
   (export fmt-ratio-2 fmt-bp row-line format-o2-pareto-lines print-rows print-msgs count-verdict count-ratchetable unit-of jstr emit-str-vec
           collect-provenance report-json-v2 write-error-report compare-reports-diff compare-reports
@@ -8,9 +7,7 @@
   (import sjson :as js)
   (import perf_guard.catalog :as pgc)
   (import perf_guard_verdict :as pgv)
-  ;; ===========================================================================
   ;; Formatting and unit helpers
-  ;; ===========================================================================
   ;; Computes overflow-safe half-up rounded (a * b) / c for a >= 0 and 0 <= b <= 20000.
   (def- mul-div-round ((a i64) (b i64) (c i64)) -> i64 (let* ((q (fx/ a c)) (r (fxmod a c)) (rb (fx* r b)) (rem (fxmod rb c)) (base (fx+ (fx* q b) (fx/ rb c))))
       (if (fx>= (fx* rem 2) c) (fx+ base 1) base)))
@@ -110,9 +107,7 @@
              (noisy (or (equal c "wall") (equal c "cycles") (equal c "branch_misses") (equal c "rss"))))
         (count-ratchetable (cdr rows) (if (and (equal (at r 5) "IMPROVED") (not (equal c "scale")) (not (pgv/advisory-p (at r 0))) (not (pgv/mt-par-rss-p (at r 0))) (or (not noisy) (fx>= (at r 7) 3))) (fx+ acc 1)
                              acc)))))
-  ;; ===========================================================================
   ;; Provenance collection and JSON v2 report emission
-  ;; ===========================================================================
   ;; Returns the first non-empty trimmed line of s, or fallback when empty.
   (def- first-line-or ((t0 str) (fallback str)) -> str (first-line-loop (s/split-lines t0) fallback))
   ;; Line loop of first-line-or.
@@ -242,9 +237,7 @@
   ;; Atomically writes an ERROR v2 JSON report to json-out so exit 2 never leaves a stale PASS report.
   (def write-error-report ((json-out str) (prov any) (mode str) (perf-ok bool) (errs (list str)) (rows (list any)) (app-row-fn any)) -> bool (!fs-ro !fs !try)
     (if (equal json-out "") t (sh/write-atomic json-out (report-json-v2 prov mode perf-ok "ERROR" errs rows app-row-fn) nil)))
-  ;; ===========================================================================
   ;; Report comparison (--compare <base.json> <head.json>)
-  ;; ===========================================================================
   ;; Converts a vector to a list preserving element order.
   (def- vec-to-list ((v any)) -> (list any) (vec-to-list-at v (fx- (len v) 1) nil))
   ;; Backward index loop of vec-to-list.

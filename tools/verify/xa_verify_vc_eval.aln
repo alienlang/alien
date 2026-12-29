@@ -1854,7 +1854,6 @@
                                (cons t st-a0)
                                (xan-t12-prove-symset-args aids aks pkinds st-a0 g-call fname))))
             (let ((cenv (xan-vc-bind-call-env pnames aids aks pkinds gs (map))))
-              ;; 1. ALWAYS prove callee preconditions at call site! (a proof, never executed: no trap events)
               (xan-let-ok ((st1r (xan-vc-prove-preds-on-st reqs cenv (xan-st-ev-off st-a) g-call (cat "requires of " (str fname)))))
                 (let ((st1 (xan-st-ev-restore st1r st-a)))
                   (cond
@@ -2525,10 +2524,8 @@
          (lvars (nth 2 law-form))
          (lhs (nth 3 law-form))
          (rhs (nth 4 law-form)))
-    ;; 1. Fast path: Exact Kernel Polynomial Identity over Z
     (if (xan-k-check-poly-law lvars lhs rhs)
       (cons t (cons 1 1))
-      ;; 2. General path: Certifying LIA + CC VC for (= lhs rhs) over unbounded Z vars
       (let* ((pkinds (xan-repeat-kind (xan-proper-list-len lvars) 'int nil))
              (st0 (xan-st-init))
              (pv (xan-vc-alloc-params lvars pkinds 0 st0 (map) nil nil nil))

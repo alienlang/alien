@@ -1,8 +1,6 @@
 ;;; AArch64 and x86-64 stack and bounds verifier helpers.
 ;;; Companion shard concatenated right after tools/ir_verify/fs/xa_irv_fs_p3_b.aln in Makefile IR_VERIFY_MODULES.
 
-;;; ---- AArch64 Raw Alien-S Helpers (O(1) Spill Bookkeeping, Overlap Invalidation, Copy-Aware NZ, Slice BC) ----
-
 ;; Seed AArch64 raw-s entry state (`cb=255` in `15032`, `sbase=255` in `15034`, every lane of `v0..v31` tainted in `15189`, `15031=1`).
 (def xav-a64-est-s-seed ((est vec) (ctx vec)) -> vec
   (if (and (fx> (vec-len ctx) 13) (vecp (at ctx 13)))
@@ -1819,8 +1817,6 @@
                f4)))
     (xav-x64-own-args (xav-amir-s-ext-call (xav-x64-s3-stray-kill f5 wcall) pre-fpm wcall rets tgt rt-tbls rsp framed fn-name idx) tgt rt-tbls rsp framed fn-name idx))))
 
-;;; ---- x86-64 raw-s interval lane (`fpm[62]`: reg/slot -> exclusive unsigned upper bound in `1..2^50`; `fpm[76]`: `a -> mask` of `b` with `a >=s b`) ----
-
 (def xav-s-ub-get ((fpm xai-fp-map) r) -> i64
   (let ((m (get-or fpm 62 nil)))
     (if (and (mapp m) (fixnump r) (has m r))
@@ -2482,9 +2478,6 @@
                     (if (and allow-ext v2-p) (xav-extc-undecl-fns arch mir-fns extc-set ext-m fn-set) nil))))
       (cons err (at dl 0)))))
 
-;; Verify extern-c/callback FP clobbers, returning the first error message or nil.
-(def xav-extc-check-mod-fns ((arch str) (mir-fns list) (fents list) (extc-set xai-str-int-map) (allow-fp bool) (allow-ext bool) (v2-p bool) (rt-tbls any)) -> (? str)
-  (car (xav-extc-check-mod-fns-ex arch mir-fns fents extc-set allow-fp allow-ext v2-p rt-tbls)))
 
 ;; Validated `(ext-cb-ret ...)` evidence of a dump, with what `xav-s-c-code-call-p` and `xav-s-own-words` need to know about a callee.
 (def xav-s-raw-evidence (form (is-x64 bool) (fn-entries xai-str-set) ec (is-raw-s bool) (allow-ext bool) (rt-tbls any)) -> (values (? str) map)
@@ -2520,7 +2513,6 @@
     (bind (e rt) (xav-rt-with-cb-sigs (if (and (pairp f) (fx>= (xav-list-len f) 5) (pairp (nth 4 f))) (nth 4 f) nil) nil rt-tbls)
       (if (null e) (xav-a64-verify-form-rt-1 f rt) (values nil (cat "[" (str (nth 1 f)) " A64-MIR] " e) 0 0 0)))))
 
-;;; ---- Spilled-parameter forwarding for the write-bound and escape summaries ----
 ;; A parameter saved once at entry and only ever reloaded whole is still that parameter. The summaries keep one taint mask for
 ;; the whole frame, so without this a leaf with enough live values to spill a `:borrowed` pointer looked as if it escaped or
 ;; wrote without bound. Only leaves that never form a frame address qualify, and no slot a callee may read as a stack argument.
@@ -2702,7 +2694,6 @@
   (cond ((or (fx= m 0) (fx>= r (vec-len t0))) t0)
         (t (xav-fwd-or-mask (if (fx= (fxand m 1) 0) t0 (put t0 r (fxor (at t0 r) v))) (fxshr m 1) v (fx+ r 1)))))
 
-;;; ---- Zero index on entry to a stack zeroing loop ----
 ;; A zeroing loop initializes its whole buffer only if the index is zero on every entry. The compiler sets it to zero, or reuses
 ;; a register that a branch has just proven zero. `cfg` is `(vec x64 insts blocks lbl->blk preds reach)`, with `blocks` one
 ;; vector of `(start . end)` on x86-64 and `(starts . ends)` on AArch64.

@@ -1,7 +1,5 @@
-;;; ============================================================================
 ;;; Wave-T12 surface grammar: singleton symbol literal types (#4), polymorphic
 ;;; length-indexed vectors (#5) and refinement type aliases / field invariants (#6).
-;;; ============================================================================
 ;;; All three features are modelled as a FRONTEND DESUGARING into the existing,
 ;;; already-verified `requires` / `ensures` contract pipeline (see
 ;;; `xa_lean_refine_desugar.aln`).  This shard holds only the pure grammar recognizers,
@@ -249,9 +247,7 @@
     ((xal-t12-nested-symlit-p (car xs) nil) t)
     (t (xal-t12-nested-symlit-list (cdr xs)))))
 
-;;; ============================================================================
 ;;; Feature #6: refinement type expressions `(<Base> <binder> <pred> ...)`
-;;; ============================================================================
 
 ;; A binder must be a real symbol that is not a builtin type name.  It deliberately does NOT have
 ;; to differ from a declared type name: Alien folds symbol case, so `(type P (i64 p ...))` reads as
@@ -380,9 +376,7 @@
     ((null (cdr preds)) (car preds))
     (t (cons 'and preds))))
 
-;;; ============================================================================
 ;;; Feature #5: length-indexed vector families
-;;; ============================================================================
 
 ;; The six Wave-T9B length-indexed families and nothing else: `(vec T N)` plus the five packed
 ;; lanes.  Returns the canonical family name for a type head, or nil.

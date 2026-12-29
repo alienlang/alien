@@ -1,4 +1,3 @@
-;;; tools/link/xa_xao_t21a.aln -- Wave-T21 Pillar A linker support: newtype XIF1 records, per-producer validation, and grouping.
 ;;; Concatenated in `XAO_LINKER_MODULES` right after `xa_xao_t21.aln` (Pillar C). Implements Section 7.1 of docs/WAVE-T21-DESIGN.md:
 ;;;   - 7-element `(__xa_newtype_meta name ntparams tparams base-raw field preds)` validation
 ;;;   - Full-payload duplicate comparison (identical merge; mismatch -> `cross-unit newtype mismatch: <n>`)
@@ -6,8 +5,6 @@
 ;;;   - Per-producer `(xif-unit <idx> <t21-p>)` grouping in `xal-xif-text-of` and `xal-xif-meta-text-for`
 ;;;     (active only when at least one selected producer carries Wave-T21 records or the `t21` marker;
 ;;;      `(xif-ustd ...)` and ADT tag pins stay outside every group).
-
-;;; ---- Record validation
 
 ;; True when every entry of a `__xa_newtype_meta` type-parameter list is a non-empty lowercase string.
 (def- xal-t21a-tparams-p (xs) -> bool
@@ -57,8 +54,6 @@
               (or (null preds)
                   (and (pairp preds) (xal-xif-proper-list-p preds) (xal-t21a-clean-p (list preds) 0)))))))
 
-;;; ---- Duplicate detection with full-payload merge for newtypes
-
 ;; Duplicate-detection key `(cons "nt" <name>)` for a `__xa_newtype_meta` record, or nil if unparseable.
 (def xal-t21a-dup-key ((m str))
   (let ((nm (xal-xif-meta-name m)))
@@ -99,8 +94,6 @@
        (cons (cat (xal-xif-dup-kind-msg kind) nm " defined in both " (nth prev paths) " and " (nth idx paths)) seen))
       (t
        (cons nil (put seen key idx))))))
-
-;;; ---- Wave-T21 record detection and per-producer marker validation
 
 ;; Strips a single leading `!` or `&` sigil from a lowercased type name token.
 (def- xal-t21a-strip-sigil ((s str)) -> str
@@ -288,8 +281,6 @@
         t
         (xal-t21a-any-t21-producer-p (cdr pids) ictx)))))
 
-;;; ---- Interface phase-2 refinement trigger for newtypes
-
 ;; True when a `__xa_newtype_meta` record's base type mentions a sibling trigger outside its own type parameters.
 (def- xal-t21a-nt-meta-needs-p ((m str) (self i64) (tmap (map str xal-IntList))) -> bool
   (let ((r (try-parse-lisp m)))
@@ -325,8 +316,6 @@
         (tmap (at ictx 1)))
     (or (xal-t21a-nt-metas-refine-p (at rec 1) self tmap)
         (and (fx> (len nt-names) 0) (xal-t21a-sigs-refine-p (at rec 2) self nt-names tmap)))))
-
-;;; ---- Per-producer grouping for xal-xif-text-of and xal-xif-meta-text-for
 
 ;; Adds every signature's producer index `(at (get smap nm) 0)` to producer set `acc`.
 (def- xal-t21a-sig-prods ((snames xal-StrList) (smap xal-VecMap) (acc xal-IdxSet)) -> xal-IdxSet
@@ -396,8 +385,6 @@
         (if (and (null m-items) (null s-items) (null u-items))
           ""
           (bytes-concat (cons "(" (append (reverse m-items) (append (reverse s-items) (append (reverse u-items) (list ")\n")))))))))))
-
-;;; ---- Self-tests
 
 ;; Runs a thunk under `xa-try` and verifies it traps with a message containing `needle`; returns nil on match or failure text.
 (def- xal-t21a-st-expect-err ((label str) (needle str) (thunk (fn () any))) -> (? str) !try

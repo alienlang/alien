@@ -1,5 +1,3 @@
-;;; tools/scripts/alien_pkg_m5.aln -- Post-v1 CLI helpers & artifact inspectors for tools/scripts/alien-pkg.aln
-;;;
 ;;; Houses exclusive no-clobber AOSPR1 rotation bundle publication & rollback, board-qual spec schema/reporting,
 ;;; and post-v1 `inspect` decoders (AOSPR1, AOSUPD1, AOSUF1, AOSKW1) so tools/scripts/alien-pkg.aln stays cleanly
 ;;; under the 2,000-LOC Wave R0 cap.

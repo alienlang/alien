@@ -1,4 +1,3 @@
-
 ;; Return 4 negative type-checker cases (arg mismatch, struct mismatch, bad return type, bad builtin arg).
 (def xat-p9-err-cases ()
   (list
@@ -73,10 +72,8 @@
                                                      "-O1 == -O2 == GC64K(" (str gc-n) ") + 4x Type error OK"))
                                nil))))))))))))))
 
-;;; ============================================================================
 ;;; Security regression tests (types): D1 string-builtin tag/bounds checks, D2 unbound
 ;;; variables (compile-time error + runtime sentinel guard + xao link), D3 -O1 == -O2 slice bounds
-;;; ============================================================================
 
 ;; Return an opaque `(def hide (x) ...)` helper that defeats constant folding so runtime tag/bounds checks execute.
 (def xat-sec-hide () "(def hide (x) (car (cdr (list 0 x))))\n")
@@ -970,10 +967,8 @@
     (xat-sec-cap-evil cli td)
     (xat-sec-cap-daemon cli comp td)))
 
-;;; ============================================================================
 ;;; Runtime numerics / apply / error-message regressions (i32-vec-dot exactness, long apply,
 ;;; arity + type error text). Each check fails on the pre-fix runtime.
-;;; ============================================================================
 
 ;; Return the `i32-vec-dot` exactness fixture sweeping lengths 0..1025 and extreme INT32_MIN/MAX BigInt products.
 (def xat-rtfix-dot-src ()
@@ -1269,11 +1264,9 @@
       (at tr 1)
       (cat "Phase9 exception: " (str (at tr 1))))))
 
-;;; ============================================================================
 ;;; Section 13: Phase 10 -- Proposals 1-5 + -O2 TCO Register-Reclaim Fix
 ;;;             (10A Perf & TCO Fix, 10B Contracts, 10C Caps, 10D W^X Sandbox,
 ;;;              10E Agent DX: --json / --setup-git-diff / Warm Daemon)
-;;; ============================================================================
 
 ;; Return the Phase 10A performance fixture testing `f64`-struct/XMM TCO, `i64-vec`/`f64-vec`, HAMT, tokenization, and swap-TCO register reclaim.
 (def xat-p10-perf-src ()
@@ -1795,10 +1788,8 @@
               (cat "f64-struct+xmm-TCO + i64/f64-vec + HAMT + TCO-reclaim(-O1==-O2==GC64K(" (str gc-n) ")) + "
                    "contracts + caps + W^X sandbox(6) + DX(--json/git-diff/daemon) OK")))))))
 
-;;; ============================================================================
 ;;; Section 14: Phase 11 -- SSE2 SIMD, RAW_I64_STRUCT, mmap-file, ADT/match,
 ;;;             decreases, --verify, AF_UNIX Daemon & Agent Telemetry
-;;; ============================================================================
 
 ;; Return the Phase 11A fixture testing `RAW_I64_STRUCT` (incl. BigInt fields), `mmap-file` parity, and SSE2 `f64-vec` ops across lengths 0..17.
 (def xat-p11-simd-i64-src ()
@@ -2109,10 +2100,6 @@
               (cat "SSE2(axpy/0..17)+RAW_I64_STRUCT+mmap(-O1==-O2==GC64K(" (str gc-n) ")) + "
                    "ADT/match(3x err)+decreases + --verify(sorry=0) + AF_UNIX daemon(--fast/--eval-fast) + "
                    "sandbox-stats/--profile-json/--trace OK")))))))
-
-;;; ============================================================================
-;;; Section 14b: Phase 12 -- Security, Soundness & Hardening Guards
-;;; ============================================================================
 
 ;; Return the Phase 12 58-check runtime hardening fixture (tag/bounds traps, NaN/Inf, forged ADTs/raw structs, FBIP/LICM shadowing, stack overflow).
 (def xat-p12-rt-src ()
@@ -2426,10 +2413,8 @@
                    (xat-pass t0 "Phase 12"
                      "58x RT(-O1/-O2/GC64K)+19x SB(stack-guard/actor/jit-cap/fs-ro/list300/map/spawn/evac)+self-TCO/FBIP/LICM/verify-opt/daemon OK")))))))))
 
-;;; ============================================================================
 ;;; Section 14c: Phase 13 -- 256-bit AVX2+FMA3, Flat-Vector FBIP, Self-TCO LICM,
 ;;;              Call-Free GPR Regalloc & Adversarial Counterexample Guards
-;;; ============================================================================
 
 ;; Return the Phase 13A AVX2+FMA3 fixture sweeping `f64-vec` lengths 0..33, self-aliasing ops, negative indexing, and BigInt-to-f64 sets.
 (def xat-p13a-src ()
@@ -2623,11 +2608,9 @@
          (exp-out "(0 320000 1300 1500 225 930 42 (\"fact\" \"on\") nil nil)"))
     (xat-parity-bins comp lp bp1 bp2 "p13c-run" exp-out "Phase13C")))
 
-;;; ============================================================================
 ;;; Section 14d: Security regression -- JIT sandbox capability integrity & host-crash resistance
 ;;;   (no `jit` escalation via xa-jit-call / nested xa-jit-sandbox, `try` is its own capability,
 ;;;    deterministic sandbox stack budget, source-nesting guard, warm daemon survives)
-;;; ============================================================================
 
 ;; Return the 33-check JIT sandbox capability/nesting/cost/stack fixture (blocks `jit` escalation, `xa-try` nesting, deep ASTs, and compile-time DoS).
 (def xat-sec-sandbox-src ()

@@ -2,10 +2,6 @@
 ;;; (monomorphizing desugar) and the top-level form preparation and verification entrypoints.
 ;;; Concatenated after xa_verify_vc_eval.aln into build/xa_verify_all.aln (Makefile VERIFY_MODULES).
 
-;;; ============================================================================
-;;; Section 2c: Wave-T9C Traits, Impls & Constrained Generics (Monomorphizing Desugar)
-;;; ============================================================================
-
 ;; Canonical lowercase spelling of a trait, type, method, or binder symbol, used as the key of every T9C table.
 (def xan-t9c-lc (x) (string-downcase (str x)))
 

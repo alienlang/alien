@@ -473,6 +473,20 @@
 (def- image-rows ((tgts (list str)) (tys (list str)) (opts (list str))) -> (list (list str))
   (cond ((null tgts) nil) ((null tys) (image-rows (cdr tgts) '("i32" "u32" "i64") '("-O1" "-O2" "-Os"))) ((null opts) (image-rows tgts (cdr tys) '("-O1" "-O2" "-Os")))
         (t (cons (list (car tgts) (car tys) (car opts)) (image-rows tgts tys (cdr opts))))))
+;; `--verify-elf-mir --arch` end to end: a mismatched `--arch` must fail the CLI in both directions, and a matching
+;; one must pass. Pins the `xav-rt-with-cli-arch` wiring in `xav-run-elf-mir-mode`: commenting that call out lets
+;; both mismatched runs pass, so the two negative rows below go red (the `xav-s3-selftest-cli-arch` unit check
+;; alone stays green without the wiring).
+(def- arch-suite ((al str) (irv str) (comp str) (d str)) -> bool (!io !fs !exec)
+  (let* ((f (cat d "/ca.aln")) (ex (cat d "/ca-x64.elf")) (ea (cat d "/ca-a64.elf")) (mx (cat d "/ca-x64.mir")) (ma (cat d "/ca-a64.mir"))
+         (v (lambda ((e str) (m str) (a str)) -> (list str) (list irv "--strict-unpriv" "--verify-elf-mir" e "--air-file" m "--compiler" comp "--arch" a))))
+    (write-file f "(def helper ((x i64)) -> i64 (return (+ x 1)))\n(def entry () -> i64 (return (call-leaf helper 5)))\n")
+    (t-ok "cli-arch x86-64 image, --verify-ir" (list al "--alien-s" "--target" "x86-64-none" "-O1" "--file" f "--entry" "entry" "--verify-ir" "--out-elf" ex "--emit-mir" mx))
+    (t-ok "cli-arch aarch64 image, --verify-ir" (list al "--alien-s" "--target" "aarch64-none" "-O1" "--file" f "--entry" "entry" "--verify-ir" "--out-elf" ea "--emit-mir" ma))
+    (t-ok "cli-arch x86-64 image with matching --arch" (funcall v ex mx "x86-64"))
+    (t-ok "cli-arch aarch64 image with matching --arch" (funcall v ea ma "aarch64"))
+    (t-fail "cli-arch x86-64 image with --arch aarch64" "CLI --arch aarch64 disagrees with MIR/ELF architecture x86-64" (funcall v ex mx "aarch64"))
+    (t-fail "cli-arch aarch64 image with --arch x86-64" "CLI --arch x86-64 disagrees with MIR/ELF architecture aarch64" (funcall v ea ma "x86-64"))))
 
 ;;; ============================================================================
 ;;; 3. Windows x64
@@ -857,6 +871,6 @@
                (s4 (macho-suite al clang lld qemu d opts)) (s5 (ios-link-suite al lld ar d)) (_w (win-suite al d opts)) (s6 (wasm-suite al wld node d opts)))
           (wasm-neg-suite al irv d) (neg-suite al d (src-negs)) (link-suite al d (link-rows)) (v512-suite al irv d opts)
           (names-suite al irv d '("x86-64-none" "x86_64-linux" "aarch64-none" "aarch64-apple-ios" "x86-64-pc-windows-msvc" "wasm32-none"))
-          (strip-suite al irv d (strip-rows)) (loop-suite al irv d '("x86-64-none" "aarch64-none" "x86-64-pc-windows-msvc") opts) (macho-forge-suite al irv d) (image-suite al irv (t-bin "ALIEN_COMPILER" "build/alien-compiler") d (image-rows '("x86-64-none" "aarch64-none") '("i32" "u32" "i64") opts)) (mut-suite irv d t (rows-x64)) (mut-suite irv d nil (rows-a64))
+          (strip-suite al irv d (strip-rows)) (loop-suite al irv d '("x86-64-none" "aarch64-none" "x86-64-pc-windows-msvc") opts) (macho-forge-suite al irv d) (image-suite al irv (t-bin "ALIEN_COMPILER" "build/alien-compiler") d (image-rows '("x86-64-none" "aarch64-none") '("i32" "u32" "i64") opts)) (arch-suite al irv (t-bin "ALIEN_COMPILER" "build/alien-compiler") d) (mut-suite irv d t (rows-x64)) (mut-suite irv d nil (rows-a64))
           (let ((n (fx+ (v256-suite al irv cc d opts) (fx+ (fx+ (fx+ s1 s2) (fx+ s3 s4)) (fx+ s5 s6)))))
             (print (cat "als_s3_1b_interop_test: " (if (fx= n 0) "ALL PASSED" (cat "PASSED-WITH-SKIPS (" (str n) ")")))) 0))))))

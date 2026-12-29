@@ -1,4 +1,3 @@
-;;; tools/tv/tv_elf_obj_abi.aln -- TCB-Owned x86-64 `export-c` C-ABI Wrapper & `xa_lf_fast_*` Leaf-Clone Verifier
 ;;; Sibling of `tv_elf_obj_bind.aln`: GAS token helpers, per-function GAS block splitter, leaf-entry guard
 ;;; checker, bijective leaf-clone CFG matcher, and per-export ABI dispatch. ZERO src/ imports (TCB-closure clean).
 
@@ -19,10 +18,6 @@
           x64-indirect-opnd-p
           split-gas-fn-blocks
           verify-all-x64-exports)
-
-  ;; ============================================================================
-  ;; 1. Shared x86-64 GAS Token & Immediate Helpers
-  ;; ============================================================================
 
   ;; Extract mnemonic token from a normalized Intel instruction string.
   (def- insn-mnem ((s0 str)) -> str
@@ -92,10 +87,6 @@
   ;; Extract string name from symbol or string atom.
   (def- sym-name ((x any)) -> str
     (cond ((stringp x) x) ((symbolp x) (symbol-to-string x)) (t "")))
-
-  ;; ============================================================================
-  ;; 2. Independent `export-c` + `xa_lf_fast_*` Leaf-Clone Verifier (Zero Unverified Fast-Path!)
-  ;; ============================================================================
 
   ;; True when GAS line is a label definition (`foo:`).
   (def- gas-label-line-p ((ln str)) -> bool
@@ -629,9 +620,6 @@
     (if (null blks) m
       (collect-shifted-params-blks (cdr blks) (collect-shifted-params (cdr (car blks)) m))))
 
-  ;; ============================================================================
-  ;; 3. Symbolic Leaf-Clone Equivalence Engine (Mixed raw/tagged/bool/f64/stack-arg C-ABI Leaves)
-  ;; ============================================================================
   ;; Terms are canonical unsigned 64-bit integers, string atoms (`c<k>` raw C integer arg, `f<k>` C f64
   ;; bits, `cs:<r>` callee-saved entry value, `j:<r>`/`j2:<r>` arbitrary junk, `gate`, `tval`, `stklim`),
   ;; or `(op args...)` lists. Every rewrite is exact modulo 2^64 or guarded by a proven path range fact,
@@ -814,9 +802,7 @@
              (if (pairp r) (cons (/ (car r) p) (/ (cdr r) p)) nil)))
           (t nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Operand parsing (canonical Intel syntax from `canon-gas-ins`)
-  ;; ---------------------------------------------------------------------------
 
   ;; Insert `name -> (parent . width)` entries.
   (def- sx-reg-tab ((names (list str)) (pars (list str)) (w i64) (m (map str any))) -> (map str any)
@@ -929,11 +915,9 @@
       (let ((o (sx-parse-opnd (car ps) rm)))
         (if (null o) (cons nil (car ps)) (sx-parse-list (cdr ps) rm (cons o acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Path state: `(regs flags stk dec fm side tc called meta)`
   ;; `called`: nil or `(cons fret-atom fxret-atom)` (fresh per dynamic call).
   ;; `meta`: `(list lse-atom ovf-p oor-p)` tracking exact `rt_leaf_slow_enter`, `rt_pl_set_ovf_err`, and proven out-of-range!
-  ;; ---------------------------------------------------------------------------
 
   ;; Path-state field accessors.
   (def- sx-regs ((st any)) -> (map str any) (nth 0 st))
@@ -1040,9 +1024,7 @@
       (if (null ua) nil
         (list (car ua) nil (put (map) 0 "retaddr") (sx-dec fst) (sx-fm fst) "user" (cdr ua) nil (list "" nil nil)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Flags & condition evaluation
-  ;; ---------------------------------------------------------------------------
 
   ;; Canonical condition code (`e ne l ge le g b ae be a s ns o no`), or "" when unsupported.
   (def- sx-cc ((c str)) -> str
@@ -1248,9 +1230,7 @@
                    8 (list (sx-lse st) (sx-ovf st) oor1))))
       (if pos (cons s-bt s-bf) (cons s-bf s-bt))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Memory, register read/write
-  ;; ---------------------------------------------------------------------------
 
   ;; Drop all red-zone stack slots strictly below `sp-off` (mandatory across every `call`!).
   (def- sx-drop-stk-below ((m (map i64 any)) (ks (list i64)) (sp-off i64) (acc (map i64 any))) -> (map i64 any)
@@ -1356,9 +1336,7 @@
   ;; Next-state result helper from a `(t . st)` / `(nil . err)` pair.
   (def- sx-nx ((r any)) -> any (if (car r) (list "next" (cdr r)) (list "bad" (cdr r))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Instruction semantics
-  ;; ---------------------------------------------------------------------------
 
   ;; Effective address term of a `lea` memory operand (frame-relative addresses stay `("sp" off)`).
   (def- sx-lea-val ((o any) (st any)) -> any
@@ -1646,9 +1624,7 @@
           ((equal (car r) "fork") (list "fork" (nth 1 r) (nth 2 r) seq))
           (t (list (car r) (nth 1 r) seq))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bounded DFS path explorer (single global monotonic `(fuel, seq)` budget!)
-  ;; ---------------------------------------------------------------------------
 
   ;; Explore all paths from `work` items `(insns ft st)`; returns `(list t outs fuel1 seq1)` or `(cons nil err)`.
   ;; Carries an O(1) `nout` counter (zero O(256) `(length outs)` rescans per step!) and fails closed on exhaustion.
@@ -1687,9 +1663,7 @@
         ((equal k "bad") (cons nil (nth 1 r)))
         (t (sx-run rest cfg cx mode (cons (list k (nth 1 r) xs ft) outs) (fx+ nout 1) fuel (nth 2 r))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Outcome obligations (return-address protection, lifecycle gate, slow-enter protocol)
-  ;; ---------------------------------------------------------------------------
 
   ;; Every listed callee-saved register still holds its `cs:` atom.
   (def- sx-cs-ok ((rs (list str)) (m (map str any))) -> bool
@@ -1937,10 +1911,6 @@
                     (if (not (car sr)) sr
                       (let ((sv (sx-check-slow-outs (nth 1 sr) cx scfg fcfg ucfg flbl on-err 0 (nth 2 sr) (nth 3 sr))))
                         (if (car sv) (cons t "ok") sv)))))))))))
-
-  ;; ============================================================================
-  ;; 4. Per-Export x86-64 C-ABI Dispatch
-  ;; ============================================================================
 
   ;; True iff every parameter in `ptys` is signed 64-bit `i64`/`int` (structural leaf-entry guard only checks signed 61-bit).
   (def- all-i64-ptys-p ((ptys (list str))) -> bool

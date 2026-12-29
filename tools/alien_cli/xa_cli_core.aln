@@ -1,11 +1,8 @@
-;;; xa_cli.aln -- 100% Pure-by-Default Native Alien Zero-Python Compiler CLI
 ;;; Replaces run_x86_compiler.py with zero Python, zero gcc, zero libc.
 ;;; Pure-by-default v2 compliant: ZERO defvar, ZERO setq, ZERO while, 100% tail-recursive.
 ;;; Disjoint xac-* helper prefix + exported (xa-cli-main) standalone entrypoint.
 
-;; ---------------------------------------------------------------------------
 ;; Pure Hygienic Result & Error-Chain Macros
-;; ---------------------------------------------------------------------------
 
 ;; Short-circuiting Result binder: (cons t val) binds val, (cons nil err) returns early.
 (defmacro xac-let-ok (bnds &rest body)
@@ -61,9 +58,7 @@
                 (,pair-var (if hit# (cdr res#) nil)))
            ,@bforms)))))
 
-;; ---------------------------------------------------------------------------
 ;; Type Aliases
-;; ---------------------------------------------------------------------------
 
 ;; List of string tokens, paths, or lines.
 (type xac-StrList (list str))
@@ -98,9 +93,7 @@
 ;; Tagged (tag . payload) result pair (e.g., 'ok/'err/'sec/'direct/'bundled/'expanded).
 (type (xac-Tagged a) (pair sym a))
 
-;; ---------------------------------------------------------------------------
 ;; Output & Error Helpers
-;; ---------------------------------------------------------------------------
 
 ;; Write non-empty text to stdout without duplicating a trailing newline.
 (def xac-write-stdout ((s str)) !io
@@ -145,9 +138,7 @@
     (xac-write-stderr err)
     nil))
 
-;; ---------------------------------------------------------------------------
 ;; JSON & Error Diagnostics Helpers (100% tail-recursive)
-;; ---------------------------------------------------------------------------
 
 ;; Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte.
 (def xac-hex-nibble ((v i64)) -> str
@@ -535,9 +526,7 @@
         (xac-find-line-with full 0 (len full) ": warning:")
         (xac-pick-err-msg out err fallback))))
 
-;; ---------------------------------------------------------------------------
 ;; String, Integer & Path Helpers (100% tail-recursive)
-;; ---------------------------------------------------------------------------
 
 ;; Format a nanosecond duration as milliseconds rounded to one decimal place.
 (def xac-format-ms ((dt-ns i64)) -> str
@@ -1124,9 +1113,7 @@
     (sys-unlink path)
     nil))
 
-;; ---------------------------------------------------------------------------
 ;; Help Text
-;; ---------------------------------------------------------------------------
 
 ;; Print complete CLI usage, mode flags, backend options, and execution flags.
 (def xac-print-help () -> i64 !io
@@ -1327,9 +1314,7 @@
     (print "  --gc-max-heap <bytes>     Hard old-gen heap cap for native ELFs (1..4294967296 bytes; env ALIEN_MAX_HEAP)")
     0))
 
-;; ---------------------------------------------------------------------------
 ;; CLI Argument Parsing (Pure HAMT, 100% tail-recursive)
-;; ---------------------------------------------------------------------------
 
 ;; Construct the initial (empty) CLI options map.
 (def xac-default-opts () -> xac-Opts
@@ -2077,9 +2062,7 @@
              (let ((onr (xac-on-try-parse-flag a rest opts)))
                (if (not (null onr)) (cdr onr) (cons nil (cat "unknown argument: " a)))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Run-Flags Builder
-;; ---------------------------------------------------------------------------
 
 ;; Return true when a numeric option string parses to a strictly positive integer.
 (def xac-pos-uint-str ((s any)) -> bool
@@ -2119,9 +2102,7 @@
                (t r8))))
     (reverse r9)))
 
-;; ---------------------------------------------------------------------------
 ;; Opt-In Static Compiler Warnings (--warn=unused, --warn=shadow, --warn=all)
-;; ---------------------------------------------------------------------------
 
 ;; True when identifier name should be ignored by unused/shadow warnings (_-prefixed or keywords).
 (def- xac-warn-ignored-p ((s str)) -> bool

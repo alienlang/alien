@@ -1,5 +1,3 @@
-;;; tools/scripts/sync_doc_checks/lean.aln -- Live Lean 4 verification inventory guard ([LEAN-INVENTORY])
-;;;
 ;;; Verifies that docs/verification-and-security.md (Complete Lean 4 Verification
 ;;; Inventory rows, Total row, prose summary, and per-file bullets) and
 ;;; cross-doc Lean theorem counts in README.md, docs/designs/os/alien-os-formal-extract.md,
@@ -13,9 +11,7 @@
   (import fs_safe :as fs)
   (import path :as path)
 
-  ;; ===========================================================================
   ;; Pure Core: String, Integer & Lean 4 Theorem Counting Helpers
-  ;; ===========================================================================
 
   ;; Tests whether byte c is an ASCII decimal digit (0..9).
   (def- sdl-digit-p ((c i64)) -> bool
@@ -184,9 +180,7 @@
            (cnt (sdl-count-lean-lines (s/split-lines clean) 0 0)))
       (vec (car cnt) (cdr cnt) clean)))
 
-  ;; ===========================================================================
   ;; Filesystem Helpers: Symlink-Safe Traversal of bench/verify/ & lib/
-  ;; ===========================================================================
 
   ;; Runs sys-lstat safely, returning the stat list on success or nil if absent/inaccessible.
   (def- sdl-try-lstat ((p str)) -> (? (list i64)) (!fs-ro !try)
@@ -313,9 +307,7 @@
               (if is-ex (fx+ ex-tot tot) ex-tot)
               (fx+ tf 1) (fx+ tp pub) (fx+ tt tot) errs))))))
 
-  ;; ===========================================================================
   ;; Markdown Parsing: Verification Inventory & Library-Local Proof Counts
-  ;; ===========================================================================
 
   ;; Advances fence state on one Markdown line, returning #(in-fence-now next-fence-char).
   (def- sdl-step-fence ((line str) (fence (? i64))) -> (vec any)
@@ -627,9 +619,7 @@
            (keys (sdl-union-keys (map-keys dmap) (map-keys lmap) (map) nil)))
       (reverse (sdl-compare-buckets keys dmap lmap e3))))
 
-  ;; ===========================================================================
   ;; Cross-Doc Lean Proof Count Verification (CLI, README, OS Extract)
-  ;; ===========================================================================
 
   ;; Strips Markdown bold "**" and inline-code "`" markers from s[i..n), keeping single "*" for glob detection.
   (def- sdl-strip-md-loop ((s str) (i i64) (n i64) (acc (list str))) -> str

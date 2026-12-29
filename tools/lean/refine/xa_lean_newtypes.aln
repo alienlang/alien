@@ -1,4 +1,3 @@
-;;; xa_lean_newtypes.aln -- Wave-T21 Pillar A (zero-cost nominal newtypes) support for alien-lean.
 ;;; Accepts both raw `(newtype ...)` source forms and the compiler `--macroexpand` carrier
 ;;; `(struct Name (field (__xa_ntbase Base)))` at top level and inside `(module ...)` bodies.
 ;;; - Typed Lean path: emits `structure <Name> where <field> : <Base>` WITHOUT any proof field;
@@ -7,8 +6,6 @@
 ;;; - Untyped `AVal` path: erased to the base value; `make_<n>`, `<n>_<field>`, `<n>_with_<field>`
 ;;;   are guarded identities, `<n>_p` is the base representation test, and entry/return guards test
 ;;;   the erased base representation (never `AVal.rawStruct` or `AVal.vec`).
-
-;;; ---- Recognition and validation
 
 ;; True when `f` is a raw `(newtype ...)` or `(macros/newtype ...)` declaration (or `<alias>/newtype`).
 (def- xal-t21a-raw-head-p (f aliases) -> bool
@@ -237,8 +234,6 @@
                (_l (xal-t21a-chk-no-len-param (list base) (xal-t21a-sym-set (cdr hp) (map)))))
     (cons t (vec (car hp) (cdr hp) hdr (xal-t21a-strip-affine-base base) fld))))
 
-;;; ---- Cycle detection and scope-level normalization
-
 ;; Strips refinement wrapper `(Base binder pred ...)` to inspect the head type symbol.
 (def- xal-t21a-unrefine (base)
   (if (xal-t12-refine-form-p base nil) (car base) base))
@@ -363,8 +358,6 @@
       (cons t forms)
       (xal-t21a-desugar-scope forms aliases))))
 
-;;; ---- Wave-T12 integration: carrier unwrapping and nested struct/ADT field invariant propagation
-
 ;; Extracts `(vec acc-sym binder preds)` from a refined newtype carrier `(struct Name (fld (__xa_ntbase (Base b p ...))))`.
 (def- xal-t21a-collect-nt-refs-loop (forms amap tmap acc)
   (if (not (pairp forms))
@@ -414,8 +407,6 @@
               (ps (xal-t12-subst-list (at ent 2) (at ent 1) (list (at ent 0) b) nil)))
          (vec 'ok ty b (list (list 'if (list 'null b) t (xal-t12-conj ps))))))
       (t nil))))
-
-;;; ---- Struct record parsing, erased base resolution, and erased AVal codegen
 
 ;; Parses a 1-field newtype carrier `(struct sn (fld (__xa_ntbase base)))` into an 8-slot `srec` whose slot 7
 ;; marks it as a newtype holding `(cons base nil)` (resolved to `(cons erased-base guard-pred)` once `smap` is built).
@@ -533,8 +524,6 @@
          (a-def (cat "@[simp] def " a-lname " (v : AVal) : AVal := " acc-body "\n"))
          (u-def (cat "@[simp] def " u-lname " " v-param " (nv : AVal) : AVal := " u-body "\n")))
     (cat mk-def p-def a-def u-def "\n")))
-
-;;; ---- Typed-path newtype comparisons, predicates and nullable scalar newtypes (Wave-T24 paper cut A)
 
 ;; True when `k` is the kind of a non-generic newtype `(struct N nil)` declared in `smap`.
 (def- xal-t21a-nt-mono-kind-p (k smap) -> bool

@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/deploy_oss_playground.aln -- Idempotent Pure-Alien OSS Playground rebuild & gh-pages deploy.
 ;;; Fingerprints every git-tracked playground build input (Git's NUL-delimited `git ls-tree -r -z` traversal hashed
 ;;; directly with lib/crypto SHA-256), compares it with `playground/BUILD_SHA.txt` on `<remote>/<branch>` (default
 ;;; `origin/gh-pages`), and when stale builds the bundle from an isolated `git archive` snapshot of the exact
@@ -24,9 +23,7 @@
 (import sh :as sh)
 (import str :as s)
 (import crypto :as crypto)
-;; ===========================================================================
 ;; Pure core: watched inputs, fail-closed argument validation, fingerprint, BUILD_SHA.txt
-;; ===========================================================================
 ;; The 14 brand SVGs copied verbatim by examples/alienpic/playground/build_playground.aln.
 (def- pg-brand-svgs () -> (list str)
   (list "docs/assets/alien-lockup-dark.svg" "docs/assets/alien-lockup-light.svg"
@@ -150,9 +147,7 @@
 ;; Returns the OID of the single exact `refs/heads/main` line in `git ls-remote` output, or "" (none or ambiguous).
 (def- ls-remote-oid ((out str)) -> str
   (let ((xs (main-oid-lines (s/split-lines out) nil))) (if (and (pairp xs) (null (cdr xs))) (car xs) "")))
-;; ===========================================================================
 ;; CLI parsing into an option map (fail-closed validation)
-;; ===========================================================================
 ;; Default option map.
 (def- default-opts () -> (map str any)
   (map "ok" t "mode" "deploy" "force" nil "remote" "origin" "branch" "gh-pages" "ref" "HEAD" "fetch" t "wait" ""
@@ -213,9 +208,7 @@
        "         [--wait-for-main SHA [--wait-timeout SEC]] [--write-deployed-sha PATH]"))
 ;; Remote-tracking ref holding the deployed pages tree (`refs/remotes/<remote>/<branch>`).
 (def- pages-ref ((o (map str any))) -> str (cat "refs/remotes/" (get o "remote") "/" (get o "branch")))
-;; ===========================================================================
 ;; Pure-core self-test (`--self-test`)
-;; ===========================================================================
 ;; Records one self-test assertion and returns the updated failure count.
 (def- st ((ok bool) (msg str) (fails i64)) -> i64 !io
   (if ok (progn (print (cat "  [PASS] " msg)) fails) (progn (print (cat "  [FAIL] " msg)) (fx+ fails 1))))
@@ -376,9 +369,7 @@
              "module paths: leading /, //, trailing /, `.` and `..` segments, and empty paths are rejected")
          (st (equal (uncovered-module (list "tools/run/./xa_run_core.aln")) "tools/run/./xa_run_core.aln")
              "module coverage: a `.` segment fails closed")))
-;; ===========================================================================
 ;; Imperative shell: scrubbed git, fetch, wait, snapshot, build, gate, stage, publish
-;; ===========================================================================
 ;; Raises a deploy failure carrying msg unless ok.
 (def- need ((ok bool) (msg str)) -> bool (if ok t (error msg)))
 ;; Env overrides clearing inherited hook-scoped GIT_* selectors and marking child pushes as deploy-originated.

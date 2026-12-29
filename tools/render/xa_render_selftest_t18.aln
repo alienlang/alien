@@ -1,12 +1,6 @@
-;;; xa_render_selftest_t18.aln -- Wave-T18 Pillar A renderer self-tests (record/type patterns, binding forms)
-;;;
 ;;; Verifies Contract Section 7 examples, defaults-phase ordering, absent/present nil, strict bool,
 ;;; fix61 boundaries, mixed ADT/nil typed matches, compact round-trip, and fail-closed diagnostics
 ;;; across all 10 targets with live execution on installed toolchains and explicit [SKIP] otherwise.
-
-;;; ============================================================================
-;;; Section 1: Shared Wave-T18 Self-Test Helpers
-;;; ============================================================================
 
 ;; Render Alien source inside `xa-try`, returning `(values ok output-or-error)`.
 (def- xar-t18-st-try-render ((src str) (lang str)) !try
@@ -164,10 +158,6 @@
                 (print (cat "  " stem " rust run: rc=" (str (car rr)) " out=" (xar-trim (cadr rr)) " err=" (xar-trim (nth 2 rr))))
                 nil))))))))
 
-;;; ============================================================================
-;;; Section 2: Contract Section 7 Worked Examples (Py / JS / TS / Erlang)
-;;; ============================================================================
-
 ;; Verbatim Contract Section 7 worked examples fixture (`route`, `describe`, `f`, `g`, `h`).
 (def- xar-t18-st-sec7-src () -> str
   (cat
@@ -300,10 +290,6 @@
               (cat (xar-st-m-flags ("nom" nom) ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("erl" ok-erl) ("erl-fc" erl-fc))
                    " tsc=" (xar-okstr tsc-ok tsc-err)
                    (if erl-fc "" (cat " erl-msg=" ef-msg))))))))))
-
-;;; ============================================================================
-;;; Section 3: Semantics Edge Battery (Phases, Nil, Strict Bool, Fix61, ADTs)
-;;; ============================================================================
 
 ;; Shared edge-case fixture avoiding `(: s str)` and PEP 634 ADT match so it executes on `/usr/bin/python3`, js, ts, and erl.
 (def- xar-t18-st-sem-src () -> str
@@ -582,10 +568,6 @@
         "defaults-phase ordering (2-phase, nested, scope, guard, once), absent/present nil, strict bool, fix61, puns, when-*/if-*, mixed ADT live across py/js/ts/erl ok"
         (xar-st-m-flags ("nom" nom) ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("erl" ok-erl) ("adt" ok-adt))))))
 
-;;; ============================================================================
-;;; Section 4: Static Views (Go, C++20, Rust, Swift, Kotlin)
-;;; ============================================================================
-
 ;; Go-compilable T18 fixture using typed arithmetic operands (Go `+` does not accept `any` operands).
 (def- xar-t18-st-go-src () -> str
   (cat
@@ -858,10 +840,6 @@
                 (cat (xar-st-m-flags ("rs-run" r-run) ("rs7" r7-ok) ("rs-mix-fc" rm-fc))
                      " " (at sw 1) " " (at kt 1))))))))))
 
-;;; ============================================================================
-;;; Section 5: Compact Round-Trip and Fail-Closed Diagnostics
-;;; ============================================================================
-
 ;; Assert that rendering `src` fails closed with `needle` for every language in `langs`.
 (def- xar-t18-st-diag-all ((src str) langs (needle str)) -> bool !try
   (if (null langs)
@@ -1107,9 +1085,7 @@
               "Swift/Kotlin str-disjoint sym pattern (EventPayload, i64 newtype, non-binder 't/or) renders cleanly; str/bool/shadowed/tvar/impl fail closed"
               (xar-st-m-flags ("sw" sw-shape) ("kt" kt-shape) ("lit" lit-ok) ("sw-run" sw-run) ("kt-run" kt-run) ("fc" fc-ok)))))))))
 
-;;; ==========================================================================
 ;;; Public Entrypoint for `xar-st-run-one`
-;;; ==========================================================================
 
 ;; Run all Wave-T18 Pillar A renderer self-tests across all 10 targets (hook into `xar-st-run-one`).
 (def xar-st-t18 (td) -> bool (!io !fs !exec !try)

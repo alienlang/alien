@@ -1,4 +1,3 @@
-;;; tools/scripts/pre_push/dir_density_test.aln -- Runs check-dir-density.aln on real Git repositories in a temp folder.
 ;;; Every case states the exit code and a phrase the output must contain, so a pass for the wrong reason is caught.
 
 (module dir_density_test

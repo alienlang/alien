@@ -1,12 +1,9 @@
-;;; xa_run.aln -- Standalone Zero-Libc Native Alien Script Runner (build/alien-run)
 ;;; Compiles and executes Alien scripts with zero-fork warm SHA-256 caching and verbatim arg forwarding.
 ;;; Self-contained (the Makefile bundles its one import), pure-by-default v2 compliant, 100% tail-recursive.
 ;;; Disjoint xar-* helper prefix + exported (def xa-cli-main () ...) standalone entrypoint.
 (import devtools.mod_path :as mp)
 
-;; ---------------------------------------------------------------------------
 ;; Pure Hygienic Result-Chaining Macros
-;; ---------------------------------------------------------------------------
 
 ;; Short-circuiting Result binder: (t . val) binds val; (nil . err) returns early.
 (defmacro xar-let-ok (bnds &rest body)
@@ -47,9 +44,7 @@
            (let ((,(car b) (cdr res#)))
              (xar-let-err-with ,err-spec ,(cdr bnds) ,@body)))))))
 
-;; ---------------------------------------------------------------------------
 ;; Self-Test Assertion Macros over #(rc out err elapsed-ns) child results
-;; ---------------------------------------------------------------------------
 
 ;; Run a child alien-run with the shared BASE command prefix followed by the given arguments.
 (defmacro xar-m-st-run (base &rest args)
@@ -85,9 +80,7 @@
 (defmacro xar-m-rc-str (r)
   `(str (vec-get-or ,r 0 -1)))
 
-;; ---------------------------------------------------------------------------
 ;; Type Aliases
-;; ---------------------------------------------------------------------------
 
 ;; List of strings (CLI arguments, path segments, module names).
 (type xar-StrList (list str))
@@ -107,9 +100,7 @@
 ;; Tagged tuple vector returned by compilation or self-test helpers.
 (type xar-VecRes (vec any))
 
-;; ---------------------------------------------------------------------------
 ;; Output, Exit Code & Diagnostic Helpers
-;; ---------------------------------------------------------------------------
 
 ;; Build an internal shell command without inherited Bash options.
 (def xar-shell-argv ((args xar-StrList)) -> xar-StrList
@@ -219,9 +210,7 @@
     (xar-write-stderr (cat "alien-run: error: " msg "\n"))
     code))
 
-;; ---------------------------------------------------------------------------
 ;; String, Hex, SHA-256 & Path Helpers (100% tail-recursive)
-;; ---------------------------------------------------------------------------
 
 ;; Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte.
 (def xar-hex-nibble ((v i64)) -> str
@@ -436,9 +425,7 @@
     ((or (equal (car segs) ".") (equal (car segs) "..")) t)
     (t (xar-has-dot-seg-p (cdr segs)))))
 
-;; ---------------------------------------------------------------------------
 ;; Zero-Fork /proc/self Environment & Identity Readers
-;; ---------------------------------------------------------------------------
 
 ;; Safely read a file under xa-try, converting runtime I/O errors into (nil . msg).
 (def xar-try-read-file ((path str)) -> xar-Result (!fs-ro !try)
@@ -754,9 +741,7 @@
         (and (not (xar-mount-has-opt-loop opts 0 (len opts) "noexec" 6))
              (not (xar-mount-has-opt-loop sb-opts 0 (len sb-opts) "noexec" 6)))))))
 
-;; ---------------------------------------------------------------------------
 ;; Zero-Fork Filesystem, Symlink Security & Tool Discovery Helpers
-;; ---------------------------------------------------------------------------
 
 ;; Check whether a sys-stat or sys-lstat tuple represents a regular file (S_IFREG).
 (def xar-reg-stat-p (st)
@@ -1625,9 +1610,7 @@
     (and (car sr) (not (null stamps))
          (equal (list (at (nth 0 (cdr sr)) 3) (at (nth 1 (cdr sr)) 3)) stamps))))
 
-;; ---------------------------------------------------------------------------
 ;; Transitive (import ...) Scanner & Deterministic Cache Key Builder
-;; ---------------------------------------------------------------------------
 
 ;; Parse Alien source via pure try-parse-lisp, normalizing errors to (nil . msg).
 (def xar-parse-lisp ((src str)) -> xar-Result
@@ -2163,9 +2146,7 @@
               (xar-let-ok ((mods (xar-resolve-dfs-loop init-st (map) nil (map) 0 nil entry-dir lib-dirs)))
                 (cons t (vec src mods))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Script Entrypoint Diagnostics (fail closed instead of a silent exit 0)
-;; ---------------------------------------------------------------------------
 
 ;; Classify a top-level definition head as 'pub (def/defun), 'priv (def-/defun-local), or nil for any other head.
 (def- xar-def-kind ((hd any)) -> any

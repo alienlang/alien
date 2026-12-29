@@ -1,5 +1,3 @@
-;;; tools/aln/aln_serve_engine.aln -- In-process inference engine behind aln_serve_daemon.
-;;;
 ;;; The daemon's HTTP front runs under --acr, which cannot link `extern-c`, so batched inference runs
 ;;; in this separate native process through lib/ml/runtime_ffi.aln. It loads dense MLP models from the
 ;;; paths named on its own command line, then answers one request line per response line on
@@ -10,7 +8,6 @@
 ;;;                                          null for a row whose outputs are not finite)
 ;;;   RELOAD <seq> <model>                -> OK <seq> <json model info>           (re-reads the registered path)
 ;;; Any failure answers ERR <seq> <http-status> <message>. EOF on stdin shuts the runtime down.
-;;;
 ;;; Build (see tools/aln/README.md):
 ;;;   build/alien -O2 --lib-dir lib --file tools/aln/aln_serve_engine.aln \
 ;;;     --link-exe build/aln/aln_serve_engine --link-lib alien_ml_rt --link-dir ext/ml/build
@@ -20,9 +17,7 @@
 (import cli :as cli)
 (import str :as s)
 
-;; ---------------------------------------------------------------------------
 ;; Limits and model representation
-;; ---------------------------------------------------------------------------
 
 ;; Largest accepted model file; bounds parse memory well below the runtime string limit.
 (def- max-model-bytes () -> i64 67108864)
@@ -71,9 +66,7 @@
   (max-rows i64)
   (models (map str Model)))
 
-;; ---------------------------------------------------------------------------
 ;; Pure validation helpers
-;; ---------------------------------------------------------------------------
 
 ;; Replaces CR and LF with spaces so an error message always fits on one protocol line.
 (def- one-line ((msg str)) -> str
@@ -206,9 +199,7 @@
            (let ((r (parse-layers ls 0 in-dim 0 nil)))
              (if (eq (car r) 'err) r (cons 'ok (vec in-dim (car (cdr r)) (cdr (cdr r))))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Runtime residency
-;; ---------------------------------------------------------------------------
 
 ;; Frees each layer's device tensors, ignoring already-freed handles.
 (def- free-layers ((sess rf/RtFfiSession) (ls (list Layer))) -> bool !ffi
@@ -284,9 +275,7 @@
 (def- map-list ((f (fn (str) str)) (xs (list str))) -> (list str)
   (map-list-loop f xs nil))
 
-;; ---------------------------------------------------------------------------
 ;; Batched forward pass
-;; ---------------------------------------------------------------------------
 
 ;; Runs GEMM_EPI(act, x, W, b) per layer on a rows-row batch, freeing every intermediate; returns (ok . handle).
 (def- forward ((sess rf/RtFfiSession) (x i64) (rows i64) (ls (list Layer))) -> (pair sym any) !ffi
@@ -343,9 +332,7 @@
               (t
                (cat "OK " (str (model-version m)) " " (format-rows (cdr out) 0 rows (model-out-dim m) nil))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Protocol loop
-;; ---------------------------------------------------------------------------
 
 ;; Splits a line into its first space-delimited word and the remainder (or "").
 (def- split-word ((line str)) -> (pair str str)
@@ -404,9 +391,7 @@
         (print (cat (car reply) " " (if (and seq (>= seq 0)) (car sq) "0") " " (cdr reply)))
         (serve-loop (car r))))))
 
-;; ---------------------------------------------------------------------------
 ;; Startup
-;; ---------------------------------------------------------------------------
 
 ;; Returns this process id from /proc/self/stat (0 when unavailable), so the daemon can stop a hung engine.
 (def- self-pid () -> i64 (!fs-ro !try)

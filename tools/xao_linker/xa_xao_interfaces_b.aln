@@ -1,5 +1,3 @@
-;;; tools/xao_linker/xa_xao_interfaces_b.aln -- Contiguous companion shard split from tools/xao_linker/xa_xao_interfaces.aln.
-
 ;; True when string `s` is in list `xs`.
 (def xal-xif-rec-seen-p ((s str) xs) -> bool
   (cond
@@ -584,7 +582,6 @@
 (def xal-xif-sd-needs-refine-p ((self i64) (rec vec) (ictx vec)) -> bool
   (xal-xif-sd-needs-refine-loop (at rec 1) (at rec 2) self (at ictx 1)))
 
-;;; ---------------------------------------------------------------------------
 ;;; Whole-program ADT tag bases. A unit's interface and object compiles allocate
 ;;; its own `data` tag bases (xa-data-alloc-base-tag: slot 1000 + 64 * name hash,
 ;;; probing past slots taken by types the compile already knows) without seeing
@@ -594,7 +591,6 @@
 ;;; allocation over every unit's data metas in manifest order and pins each unit
 ;;; whose interface bases differ (`(__xa_data_base "name" base)` items), so all
 ;;; units agree with a whole-program build of the same manifest.
-;;; ---------------------------------------------------------------------------
 ;; Polynomial ADT name hash mod 100000 seeded with 7, mirroring the compiler's xa-data-str-hash over the name bytes.
 (def xal-dbase-hash ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
@@ -800,9 +796,6 @@
           (xal-xif-refine-fp-ex 0 max-rounds pins imap1 (xal-xif-context imap1 n (map)) sums orig-paths paths hashes sizes
             comp-key cache-dir compiler-bin secret src-map (vec-make n "") nw otel-p))))))
 
-;; Backward-compatible `--no-otel` wrapper for `xal-xif-refine-otel`.
-(def xal-xif-refine (imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw) (!io !fs !exec !actors !try)
-  (xal-xif-refine-otel imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw nil))
 
 ;;; A struct/data type name may be defined by exactly one module: two modules
 ;;; defining the same name with different layouts would silently share the type

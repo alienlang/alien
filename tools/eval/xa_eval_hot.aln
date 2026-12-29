@@ -1275,7 +1275,6 @@
            "")
          (xae-eval-nt expr nil genv))))))
 
-;;; ---- Wave-T18 Pillar C: `&` borrow parameter types
 ;;; A borrow qualifier is static (the compiler checks its rules and erases it); alien-eval enforces no affine rules
 ;;; (as for `!`), so it validates the base type and erases `&` from every top-level and module `def` / `def-` parameter
 ;;; before the pipeline runs. A borrow type anywhere else stays and is rejected as an unknown type.

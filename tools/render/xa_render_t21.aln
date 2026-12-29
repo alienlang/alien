@@ -1,9 +1,3 @@
-;;; xa_render_t21.aln -- Wave-T21 Pillar B: idiomatic `&T` read-only borrow views in alien-render
-
-;;; ============================================================================
-;;; Section 1: Borrow Type Predicates & Erasure
-;;; ============================================================================
-
 ;; True for any `&`-prefixed borrow head (built-in or user type), excluding `&rest` and `&open`.
 (def xar-t21-bor-head-p ((s str)) -> bool
   (and (stringp s) (fx> (len s) 1) (fx= (at s 0) 38)
@@ -30,10 +24,6 @@
     ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (xar-t21-bor-head-p (string-downcase (str (car ty)))))
      (let ((s (str (car ty)))) (cons (sym (sub s 1 (len s))) (cdr ty))))
     (t ty)))
-
-;;; ============================================================================
-;;; Section 2: Per-Target Idiomatic Borrow Views (Section 3.5)
-;;; ============================================================================
 
 ;; Wrap a Python borrowed sequence type with `Annotated[..., N]` when a vector length annotation is present.
 (def- xar-t21-py-sized ((base str) (vlen i64) (slen str)) -> str
@@ -150,10 +140,6 @@
       (cat "const " (sub b 0 cpos) "&" (sub b cpos (len b)))
       (cat "const " b "&"))))
 
-;;; ============================================================================
-;;; Section 3: Python Imports & Go/Erlang Borrow Comments
-;;; ============================================================================
-
 ;; Emit Python `from collections.abc import ...` line when rendered output uses `Sequence[` or `Mapping[`.
 (def xar-t21-py-bor-imports ((body str)) -> str
   (let ((has-seq (xar-str-contains-p body "Sequence["))
@@ -183,10 +169,6 @@
     (if (null notes)
       ""
       (cat pfx (xar-sanitize-comment (string-join notes ", ") nil) "\n"))))
-
-;;; ============================================================================
-;;; Section 4: Rust Call-Site `&arg` Borrowing & Slice Indexing
-;;; ============================================================================
 
 ;; Build the per-parameter boolean list indicating which parameter positions of a `def` are `&` borrows.
 (def- xar-t21-param-bor-flags (ps acc)

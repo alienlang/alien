@@ -1,4 +1,3 @@
-;;; tools/ir_verify/fs/xa_irv_fs_abi.aln -- Independent audit of 32-bit C values in Alien-S MIR.
 ;;; No native C ABI defines the upper half of the register or stack slot that carries an `i32` or `u32`. The compiler
 ;;; appends `(abi-table ("fn" "WORDS" RET) ...)` to the dump of a module that uses such a type: WORDS has one letter per
 ;;; integer parameter word (`w` for a lone 32-bit value, `x` for a fully defined word), and RET is "i32", "u32" or nil. An
@@ -24,7 +23,6 @@
 ;; True when every value of `v` is a canonical value of `ty`.
 (def- xab-canon-p (v ty) -> bool
   (let ((r (xab-range ty))) (and (xav-sd-int-p v) (>= (at v 1) (at r 1)) (<= (at v 2) (at r 2)))))
-;;; ---- Table ----
 
 ;; Split a trailing `(abi-table ...)` from dump root `form`: `(core . rows)`, with nil rows when it is absent and `empty` when it has
 ;; none. An ELF dump with an instruction that `xab-ops-err` refuses gives `(nil . error)`: no pass may read such an instruction, and
@@ -51,8 +49,6 @@
 (def- xab-words-ok-p ((s str) (i i64)) -> bool
   (cond ((fx>= i (len s)) t) ((or (fx= (byte s i) 119) (fx= (byte s i) 120)) (xab-words-ok-p s (fx+ i 1))) (t nil)))
 
-;;; ---- Operands ----
-
 ;; True when elements `i..n` of `ins` are fixnums.
 (def- xab-fx-ops-p ((ins list) (i i64) (n i64)) -> bool (or (fx> i n) (and (fx< i (xav-list-len ins)) (fixnump (nth i ins)) (xab-fx-ops-p ins (fx+ i 1) n))))
 ;; True when `ins` has the operands that the passes before the Tier-B operand check read: two registers for a mask or register pair on
@@ -70,8 +66,6 @@
   (let ((rk (xav-dump-root-isa-kind form)))
     (if (not (and (pairp rk) (equal (cdr rk) "mir") (xav-sd-plist-p form) (fx>= (xav-list-len form) 5) (xav-sd-plist-p (nth 4 form)))) nil
       (xav-list-fold (lambda (e fe) -> any (if (or (not (null e)) (not (xav-sd-fe-p fe))) e (xab-ops-loop (nth 4 fe) 0 (nth 0 fe) (equal (car rk) "x86-64")))) nil (nth 4 form)))))
-
-;;; ---- Transfer ----
 
 ;; Registers of read mask `m` that hold an undefined upper half, as a mask.
 (def- xab-garb-mask ((st vec) (m i64) (i i64) (acc i64)) -> i64
@@ -153,7 +147,6 @@
       (stp-w-off (if (and (eq (xab-store-out st i1 i3 nil 32) 'ok) (fx>= b 32)) 'ok 'bad))
       (else 'bad))))
 
-;;; ---- Stack slots ----
 ;;; Only an exact 8-byte store tracks a slot, so a partly defined slot is always a spilled register. Every other access that
 ;;; overlaps one is checked here byte by byte, before the shared transfer runs, which knows nothing about undefined bytes.
 
@@ -217,7 +210,6 @@
 (def- xab-any-frame-p ((st vec) (m i64) (i i64)) -> bool
   (cond ((fx>= i 32) nil) ((and (not (fx= (fxand m (xav-bit i)) 0)) (xav-sd-fr-p (xav-sd-get st i))) t) (t (xab-any-frame-p st m (fx+ i 1)))))
 
-;;; ---- x86-64 flags ----
 ;;; A flag computed from an undefined bit may not be read. The compare record carries the set of such flags as a mask of CF 1, PF 2,
 ;;; ZF 4, SF 8 and OF 16: as `#(-1 abi-undefined MASK)`, or as a third element of a `sign` or `abi-scan` record. Only an instruction
 ;;; that `xab-flag-defs` lists takes flags out of the set, so an unknown one leaves it alone. On AArch64 the set stays empty, because
@@ -683,7 +675,6 @@
       (t (xab-fns (nth 4 core) rows
            (if (mapp exts) (map-fold (lambda ((m map) k v) -> map (put m k (xav-ext-val-ngpr v))) (map) exts) (map)) x64 objm (xav-extc-cli-sigs (nth 4 core) x64 rt))))))
 
-;;; ---- Leaf visibility ----
 ;;; The compiler ends the dump of a module with `(attrs (visibility V))` leaves with `(leaf-vis ("mir name" "default"|"hidden") ...)`,
 ;;; one row per exported leaf, with the symbol as a third string when `(link-name ...)` chose it. Each row must then name a strong function
 ;;; in the code section, under its exact symbol name and with that visibility, and any other global definition must be hidden. A

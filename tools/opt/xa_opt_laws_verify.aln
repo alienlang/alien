@@ -2,15 +2,10 @@
 ;;; zero-trust equational proof verifier.
 ;;; Concatenated after xa_opt_pure.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
 
-;;; ============================================================================
-;;; Section 4: Law Representation, Built-In Suite & Custom Law File Parser
-;;; ============================================================================
-;;;
 ;;; Compiled pattern representation:
 ;;;   (pvar . sym)            -- pattern variable
 ;;;   (plit . val)            -- literal atom or quoted sexp
 ;;;   (papp op-sym args-list) -- exact op-sym call with compiled arg patterns
-;;;
 ;;; Compiled law vector (vec 11):
 ;;;   0: name          (symbol)
 ;;;   1: is-bidi       (t / nil)
@@ -485,10 +480,6 @@
       (xao-def-law car-cons nil (a b) (car (cons a b)) a (b) nil rab-total)
       (xao-def-law cdr-cons nil (a b) (cdr (cons a b)) b (a) nil rab-total))
 
-;;; ============================================================================
-;;; Section 5: Independent Zero-Trust Equational Proof Verifier
-;;; ============================================================================
-
 ;; Return true if an operator supports constant folding in the e-graph and proof verifier: fixnum ops only, since the
 ;; compiler types generic + - * results as `any` and a folded i64 literal could expose a static type error.
 (def xao-const-fold-op-p (op)
@@ -864,9 +855,6 @@
     ((eq kind 'total) (xao-total-expr-ctx-p e shadow int-vars tctx))
     (t nil)))
 
-;; Dispatch a law's type/totality guard kind (int, fix, total-int, total-fix, list, total) on an expression.
-(def xao-expr-satisfies-req-p (e kind shadow int-vars)
-  (xao-expr-satisfies-req-ctx-p e kind shadow int-vars nil))
 
 ;; Return true if any pattern in a list references a lexically shadowed operator or literal symbol.
 (def xao-pat-uses-shadow-list-p (pats shadow)
@@ -2263,9 +2251,7 @@
 (def xao-verify-rewrite (orig-expr opt-expr proof-steps laws)
   (xao-verify-rewrite-ctx orig-expr opt-expr proof-steps laws nil (map) (map)))
 
-;;; ============================================================================
 ;;; Wave-T15 literal-get law verifier
-;;; ============================================================================
 
 ;; Independently re-check a literal-get rewrite of one expression (`o` rewritten to `n`) by a parallel walk: equal
 ;; subtrees pass, a node the law fires on must map to the rewrite of its selected value, opaque forms must be

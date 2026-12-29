@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/ptx/pack-ptx.aln -- Build-time PTX packer for alien-ml-rt and libalien_ml_rt.so
-;;;
 ;;; `make ml-runtime` preprocesses the runtime translation units (`cc -E`) and runs this script, which:
 ;;;   1. reads every `static const char NAME[] = "...";` declaration of the preprocessed output (macros already
 ;;;      expanded) and keeps the PTX images (a `.version` directive and at least --min-bytes bytes);
@@ -28,9 +26,7 @@
 (import compress.codec_limits :as lim)
 (import result :as res)
 
-;; ---------------------------------------------------------------------------
 ;; Arguments
-;; ---------------------------------------------------------------------------
 
 ;; Usage text.
 (def- usage () -> str
@@ -63,9 +59,7 @@
 (def- int-or-neg ((v str)) -> i64
   (let ((x (s/parse-int-strict v))) (if (and (not (null x)) (fixnump x) (fx>= x 0)) x -1)))
 
-;; ---------------------------------------------------------------------------
 ;; C string-literal decoding (preprocessed initializers)
-;; ---------------------------------------------------------------------------
 
 ;; Value of an ASCII hex digit, or -1.
 (def- hexv ((c i64)) -> i64
@@ -134,9 +128,7 @@
         ((fx= c 59) (cons (fx+ i 1) (strbuf-to-str out)))
         (t (cons -1 ""))))))
 
-;; ---------------------------------------------------------------------------
 ;; Windowed scan of preprocessed translation units (they can approach the 64 MiB string limit)
-;; ---------------------------------------------------------------------------
 
 ;; Window size for positional reads of a preprocessed file.
 (def- win-bytes () -> i64 16777216)
@@ -236,9 +228,7 @@
                        ((or (null v) (null (get acc k)) (not (equal v (get acc k)))) (put acc k nil))
                        (t acc))))))
 
-;; ---------------------------------------------------------------------------
 ;; Source-side checks: self-contained declaration region and safe uses
-;; ---------------------------------------------------------------------------
 
 ;; Index just past a C string or char literal whose opening quote q sits at i.
 (def- skip-quoted ((t0 str) (i i64) (end i64) (q i64)) -> i64
@@ -427,9 +417,7 @@
 ;; Minimum of two integers.
 (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
-;; ---------------------------------------------------------------------------
 ;; Use scan: identifiers outside comments, literals and `#if 0` blocks
-;; ---------------------------------------------------------------------------
 
 ;; Index of the line end at or after i.
 (def- line-end ((t0 str) (i i64)) -> i64
@@ -472,9 +460,7 @@
 (def- decl-site-p ((t0 str) (i i64)) -> bool
   (and (fx>= i 18) (equal (sub t0 (fx- i 18) i) "static const char ")))
 
-;; ---------------------------------------------------------------------------
 ;; Blob encoding and overlay emission
-;; ---------------------------------------------------------------------------
 
 ;; Packed blob magic (must match RT_PTXZ_MAGIC in ext/ml/rt_ptx_codec.h).
 (def- magic () -> str (cat (bytes-byte 127) "APTXZ1" (bytes-byte 10)))
@@ -550,9 +536,7 @@
 (def- ins-edit ((e any) (es (list any))) -> (list any)
   (cond ((null es) (list e)) ((fx< (nth 0 e) (nth 0 (car es))) (cons e es)) (t (cons (car es) (ins-edit e (cdr es))))))
 
-;; ---------------------------------------------------------------------------
 ;; Driver
-;; ---------------------------------------------------------------------------
 
 ;; Source files mirrored into the overlay (headers, C and Objective-C sources).
 (def- overlay-file-p ((nm str)) -> bool

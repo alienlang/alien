@@ -1,4 +1,3 @@
-;;; tools/ir_verify/xa_irv_a64_tier2.aln -- Shared & AArch64/x86-64 Tier-2 raw f64 + raw-mv MIR verifier (W13-B).
 ;;; Implements Sections 6.1 and 6.2 of docs/AIR-PARETO-W13-DESIGN.md: fail-closed AIR-L<->MIR binding, untrusted
 ;;; evidence rejection, independent layout recomputation from bound AIR-L headers, AIR call-vs-callee `(abi ...)`
 ;;; verification, derived Tier-2 call & entry-copy inventories, value-token dataflow for out-slot stores and
@@ -2920,7 +2919,6 @@
 (def xav-a64-tier2-verify-mod (fents lmod (v2-p bool)) -> (values bool str)
   (xav-tier2-verify-mod "a64" fents lmod v2-p))
 
-;;; ---- Size-compact raw-word stores: transfers, select provenance and def-anchor facts ----
 ;;; These live here rather than beside the A-CSP check that reads them, since that file and the frame
 ;;; file are both at the 3,000-line cap.
 

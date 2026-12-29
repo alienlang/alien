@@ -1,12 +1,9 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/check-ml-phase3-cutover.aln -- Readiness gate for deleting the legacy ML runtime.
-;;;
 ;;; The Pure Alien runtime in ext/ml/rt_aln/ replaces the C sources of ext/ml/ and the
 ;;; quoted-AST *_leaves.aln files that go with them. Before the bulk deletion, this gate puts
 ;;; every file under ext/ml/ in one class and proves that the deletion spares the GPU kernel
 ;;; emitters and that the new runtime does not need what is deleted. After it, the strict mode
 ;;; proves that the deletion is complete and took nothing else.
-;;;
 ;;; What the build needs is answered by the real tools, not by scanning text. Strict mode copies the
 ;;; checkout, without any deletion candidate, to a private temporary folder and there parses every ML
 ;;; Makefile with make, checks every kept Alien source with the compiler, and builds the SDK adapters with
@@ -17,13 +14,11 @@
 ;;; Strict mode needs alien, alien-run, cc, make, nm and tar: a missing one is a violation, never a skip.
 ;;; Off macOS no compiler can type-check the Apple branch of rt_metal_ops.m, so there it gets a check
 ;;; of its declarations and delimiters only, and the verdict says so.
-;;;
 ;;; The checkout is only read. The programs of build/ are copied into the scratch copy, not linked, so a
 ;;; Makefile that runs ../../../build/alien-run while make parses it works there, and one that writes to such
 ;;; a path changes only the copy. $ALIEN_RUN_BIN, when set, becomes the build/alien-run of the copy and is
 ;;; there under its own file name too. This is no sandbox: a Makefile that writes to a fixed absolute path, or
 ;;; to a relative one that leads out of the copy, still writes there.
-;;;
 ;;; What a [PASS] of strict mode does NOT prove, and the commands that do:
 ;;;   1. That emitters and tests succeed when they run. Kept sources are compiled, but only the shader emitter
 ;;;      runs. The PTX of the kernels and the results of the tests are not checked. Proof:
@@ -53,7 +48,6 @@
 ;;;      nothing calls, so add each new public function to sdk-contract: then its definition must exist. The
 ;;;      compiler does find a public function that has a definition but no declaration. Proof: a program that
 ;;;      calls the function and links with the library.
-;;;
 ;;; The manifest of ext/ml/rt_aln/ (rt-aln-groups) has one contract before the deletion and a stricter one after it:
 ;;;   --check-rt-aln         one direction: every listed file exists and is not empty. A file that is not listed is only
 ;;;                          a note, because work on the runtime goes on and each new file would fail this check on main.
@@ -62,22 +56,18 @@
 ;;;                          a file that is not listed fails as [RT-ALN-UNEXPECTED]. Add new files to the list before the
 ;;;                          deletion. Of other files only *.md notes may be there.
 ;;; The lists of the emitters and of the SDK adapters are exact in strict mode too.
-;;;
 ;;; Some tests write a leaf module when they run and import it, such as w50_leaves in tests/ml/ffi/cuda_leaves/. That
 ;;; import is not dangling if a source in the same folder of tests/ml/ as the importer, or in one above it, calls
 ;;; write-file or write-atomic with a path that ends in the literal name MODULE.aln, directly or through a let binding.
 ;;; To name the file without writing it is not enough, and nothing excuses the import of a module that the deletion takes.
 ;;; Limitation: let-bound written paths are resolved by a whole-source name lookup rather than per-function scope, so an
 ;;; unrelated binding with the same variable name elsewhere in the same source file can hide a missing module.
-;;;
 ;;; Names that a source builds from literals with cat or path-join count as references in tests/ as everywhere else. Only
 ;;; the eight fixture names that built-name-fixtures lists are exempt, and only in tests/ml/rt_aln/core/p3_cutover_gate_test.aln,
 ;;; which plants them in a scratch tree. Limitation: those eight names are exempt everywhere in that one test file,
 ;;; including if anything in that file genuinely reads one of them.
-;;;
 ;;; Scope of a [PASS]: a PASS from this gate is only a first static check, not proof that the cutover is complete.
 ;;; The cutover is complete only after every affected test suite (not just the fast CPU subset) has run and passed.
-;;;
 ;;; Classes:
 ;;;   legacy_c           deleted: *.c *.h *.m *.mm *.cpp, except the SDK adapters and generated overlays
 ;;;   legacy_leaves      deleted: *_leaves.aln (with build_rt_lib_leaves.aln) and *_leaves_* / *_leaves<N>
@@ -87,7 +77,6 @@
 ;;;   pure_alien_rt      kept: ext/ml/rt_aln/**/*.{aln,als}
 ;;;   rt_aln_other       any other file in ext/ml/rt_aln/
 ;;;   other              the rest (tests, Makefiles, generators, build artifacts)
-;;;
 ;;; Usage: tools/scripts/check-ml-phase3-cutover.aln [--root DIR] [--alien BIN] [--dry-run] MODE...
 ;;;   --report              print file and byte counts of each class, SDK leaf deps, and whole-checkout refs
 ;;;   --check-rt-aln        verify ext/ml/rt_aln/ has every listed file, stands alone and passes real checks when
@@ -550,9 +539,7 @@
 (def- required-build-files () -> (list str)
   (list "Makefile" "ext/ml/Makefile" (leaf-builder)))
 
-;; ===========================================================================
 ;; Pure classification by path
-;; ===========================================================================
 
 ;; True when s ends with any suffix in exts.
 (def- any-suffix-p ((s str) (exts (list str))) -> bool
@@ -673,9 +660,7 @@
            (and (alien-src-p rel) (not (leaves-file-p rel)) (not (emitter-p rel)))))
       (t nil))))
 
-;; ===========================================================================
 ;; Directory walk
-;; ===========================================================================
 
 ;; Reads the file type bits of a path without following links: 0 when missing, -1 on an error.
 (def- entry-stat ((p str)) -> (pair i64 i64) (!fs-ro !try)
@@ -743,9 +728,7 @@
     (walk root (list "ext/ml") nil nil)
     (vec nil (list (cat "[IO] no directory ext/ml under " root)))))
 
-;; ===========================================================================
 ;; Uses of leaf files in the runtime
-;; ===========================================================================
 
 ;; Last part of a module name (a.b.c) or path (a/b/c), without the source suffix.
 (def- module-stem ((nm str)) -> str
@@ -800,9 +783,7 @@
           (leaf-uses (list (at pr 1)) rel nil)
           (list (cat "[RT-ALN-PARSE] " rel ": " (str (at pr 1)))))))))
 
-;; ===========================================================================
 ;; File reading, comment stripping, binary & URL helpers
-;; ===========================================================================
 
 ;; Reads a file, or gives nil when it cannot be read.
 (def- read-or-nil ((root str) (rel str)) -> (? str) (!fs-ro !try)
@@ -905,9 +886,7 @@
     i
     (skip-url s (fx+ i 1) n)))
 
-;; ===========================================================================
 ;; What the SDK adapters need
-;; ===========================================================================
 
 ;; Parses an #include / #import line into (raw-target . quoted-p), or nil.
 (def- parse-include ((line str)) -> (? (pair str bool))
@@ -991,9 +970,7 @@
            (cons (cat "note: deletion candidate defines " (str n) " functions of the SDK adapters: " rel) acc)
            acc))))))
 
-;; ===========================================================================
 ;; Real tool verification (alien, cc, make, sync-doc-links)
-;; ===========================================================================
 
 ;; Finds the checkout root holding a prebuilt build/alien relative to dir.
 (def- find-tool-root ((dir (? str))) -> (? str) !fs-ro
@@ -1145,8 +1122,6 @@
 (def- build-env () -> (list (pair str str))
   (list (cons "MAKEFLAGS" "") (cons "MFLAGS" "") (cons "MAKEFILES" "") (cons "MAKELEVEL" "") (cons "LC_ALL" "C")))
 
-;; ---- Scratch copy without the deletion candidates ----
-
 ;; True for a file that the scratch copy leaves out: a deletion candidate or an old build output.
 (def- scratch-skip-p ((rel str)) -> bool
   (or (s/starts-with rel "ext/ml/build/") (s/contains rel "\n")
@@ -1203,8 +1178,6 @@
                                   (foldl (lambda ((acc (list str)) (c (tuple str str))) -> (list str) (cons (at c 0) (cons (at c 1) acc)))
                                          nil (tool-copies root tl))) "")))
       (if (fx= (at r 0) 0) nil (list (cat "[SCRATCH] cannot copy the tools of build/: " (first-line (at r 2))))))))
-
-;; ---- Makefiles ----
 
 ;; The goal that a real make reaches: it has no prerequisite and no recipe. make -q and make -n still run
 ;; recipe lines that start with + or name $(MAKE), so a goal of the Makefile itself would run commands.
@@ -1280,8 +1253,6 @@
 (def- make-errs ((tree str) (make-bin str) (probe str) (mks (list str)) (acc (list str))) -> (list str) (!fs-ro !exec !try)
   (if (null mks) acc
     (make-errs tree make-bin probe (cdr mks) (append (make-one tree make-bin probe (car mks)) acc))))
-
-;; ---- Alien sources ----
 
 ;; Name of the module that a source declares, or "" for a program without one.
 (def- module-name ((forms any)) -> str
@@ -1421,8 +1392,6 @@
                                                   (sh/path-join tmp (cat (s/replace-all rel "/" "_") ".o")))
                                             (if (alien-s-aln-p rel) (list "--allow-static-mut") nil)) nil tree nil) acc)))
                  nil rels))))))
-
-;; ---- SDK adapters ----
 
 ;; Words that may stand before another word in C or Objective-C, apart from type names.
 (def- c-words () -> (list str)
@@ -1603,8 +1572,6 @@
                                             (append proto (append objc (list "ext/ml/rt_metal_ops.m")))))))))
         (if (or mac (not (null errs))) errs (apple-branch-errs tree tmp cc flags))))))
 
-;; ---- All real builds ----
-
 ;; Drops a text, such as the path of the scratch copy, from each line.
 (def- drop-text ((text str) (lines (list str))) -> (list str)
   (foldl (lambda ((acc (list str)) (l str)) -> (list str) (cons (s/replace-all l text "") acc)) nil lines))
@@ -1648,9 +1615,7 @@
           (list (cat "[DOC-LINK] sync-doc-links.aln --check: "
                      (cause-line (cat (at r 2) "\n" (at r 1)) (list "FAIL" "rror")))))))))
 
-;; ===========================================================================
 ;; Tests that need deletion candidates
-;; ===========================================================================
 
 ;; Suffixes of the test sources that the deletion can take along.
 (def- test-src-p ((rel str)) -> bool
@@ -2008,9 +1973,7 @@
                   (if (equal cls "independent") lines (cons (cat cls " " (at r 0)) lines))
                   (at ul 0) (at ul 1)))))
 
-;; ===========================================================================
 ;; Reports
-;; ===========================================================================
 
 ;; Overlaps between emitters and the deletion rules.
 (def- overlap-errs ((files (list (pair str i64))) (acc (list str))) -> (list str)
@@ -2176,9 +2139,7 @@
     (print-lines (s/sort-strings (at r 2)))
     (verdict "--check-tests" (append (count-errs errs nil) (at r 3)) "every test has one class")))
 
-;; ===========================================================================
 ;; O(N) Markdown / HTML link checker (accepts directory links)
-;; ===========================================================================
 
 ;; Index of the first byte at or after i that ends a link target.
 (def- target-end ((s str) (i i64) (n i64)) -> i64
@@ -2316,9 +2277,7 @@
                 (html-attr-errs root doc src low "href" 0
                   (html-attr-errs root doc src low "src" 0 acc))))))))))
 
-;; ===========================================================================
 ;; State after the deletion
-;; ===========================================================================
 
 ;; Paths of the files that the deletion should have removed: C-family files, or leaf files.
 (def- left-files ((files (list (pair str i64))) (c bool) (acc (list str))) -> (list str)
@@ -2406,8 +2365,6 @@
                    ((equal v "M") (map-put m k (cat "R" k ".aln")))
                    (t m)))) names (map-keys names)))
 
-;; ---- Paths in Makefiles and scripts ----
-
 ;; True for the suffix of a source that a build reads.
 (def- source-ext-p ((p str)) -> bool
   (or (alien-src-p p) (c-family-p p) (any-suffix-p p (list ".py" ".sh" ".lean" ".mk"))))
@@ -2493,8 +2450,6 @@
         (path-refs rel dir s (if url (skip-url s to n) to) n ix
                    (if (equal need "") acc (map-put acc (cat "[CHECKOUT-REFERENCE] " rel need) t)))))))
 
-;; ---- Make variables with a plain value ----
-
 ;; The name that a Makefile line assigns, or "".
 (def- assigned-name ((lhs str)) -> str
   (let* ((t0 (s/trim (if (any-suffix-p lhs (list ":" "?")) (sub lhs 0 (fx- (len lhs) 1)) lhs)))
@@ -2522,8 +2477,6 @@
            (v (expand-vars raw 0 (len raw) vars (strbuf-new (len raw)))))
       (make-vars (cdr lines)
         (if (or (equal v "") (fx> (length (s/split-ws v)) 1) (s/contains v "$")) vars (map-put vars nm v))))))
-
-;; ---- Names built from parts ----
 
 ;; Joins string literals that a script puts together: "a""b" and "a" + "b".
 (def- join-quotes ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -2768,9 +2721,7 @@
                     (if (mac-p) "" " (Apple branch of rt_metal_ops.m: declarations and delimiters only, its symbols not checked)")
                     (if (sh/file-p (sh/path-join root "tools/scripts/sync-doc-links.aln")) ", sync-doc-links.aln passed" ""))))))
 
-;; ===========================================================================
 ;; Command line
-;; ===========================================================================
 
 ;; Finds the checkout that contains dir: the nearest folder with a Makefile and ext/ml/.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro

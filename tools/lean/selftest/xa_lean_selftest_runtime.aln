@@ -1,7 +1,3 @@
-;;; ============================================================================
-;;; Section 7: Lean 4 Binary Resolution & Live Kernel Self-Test (--self-test)
-;;; ============================================================================
-
 ;; Locates a trusted Lean 4 binary (explicit path, user-owned ~/.local|~/.elan dirs, PATH, or system bin).
 ;; Fails closed (returns nil) when an explicit path is provided and does not exist or is not executable.
 (def xal-resolve-lean (explicit) (!fs-ro !exec !try)

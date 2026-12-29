@@ -1,12 +1,9 @@
-;;; xa_verify_t12.aln -- Wave-T12 type-feature support for alien-verify.
 ;;; Singleton symbol literal types and closed symbol unions (#4), polymorphic length-indexed vectors (#5) and
 ;;; refinement type aliases with struct/ADT field invariants (#6). Every feature desugars its surface annotation
 ;;; into implicit requires/ensures facts the existing sound kernel discharges, or fails closed with a clear
 ;;; message, so no annotation this shard admits can ever pass vacuously.
 
-;;; ============================================================================
 ;;; Feature #4: singleton symbol literal types and closed symbol unions
-;;; ============================================================================
 
 ;; Recognize any one-argument (quote X) form in type position so a non-symbol datum such as '3 or '(a b) is
 ;; diagnosed as a bad singleton symbol type instead of falling through to the generic invalid-type message.
@@ -201,8 +198,6 @@
   (let ((f (xan-t12-symset-type-fact ty 'result)))
     (if (null f) nil (list f))))
 
-;;; ---- Exhaustive case over a closed singleton symbol union ----
-
 ;; True for a case clause head that is the catch-all marker t or else, which always satisfies coverage.
 (def xan-t12-case-default-p (keys)
   (or (eq keys 'else) (eq keys t)))
@@ -340,9 +335,7 @@
           (xan-t12-narrow-sym-eq-loop v nm polarity (cdr ests)
             (cons (cons (put env v (cons (car bk) nk)) st) acc)))))))
 
-;;; ============================================================================
 ;;; Shared implicit-contract entry points
-;;; ============================================================================
 
 ;; Every implicit entry assumption a pure function's parameter types contribute, in declaration order: the
 ;; Wave-T9B literal length indexes first, then the Wave-T12 singleton symbol memberships.
@@ -364,9 +357,7 @@
     ((not (pairp k)) k)
     (t (cons (xan-t12-term-kind-view (car k)) (xan-t12-term-kind-view (cdr k))))))
 
-;;; ============================================================================
 ;;; Feature #5: polymorphic length-indexed vectors
-;;; ============================================================================
 
 ;; A length slot the verifier admits in a validated type: today's literal index, or a Wave-T12 length VARIABLE
 ;; bound by the enclosing generic def/def- header. A free symbol is rejected, so no length is ever unanchored.
@@ -539,8 +530,6 @@
     (xan-t12-bind-len-loop (cdr lvs)
       (if (has bind (car lvs)) bind (put bind (car lvs) 'int)))))
 
-;;; ---- Static call-site length agreement (feature #5) ----
-
 ;; Static length descriptor of one caller parameter: a literal length taken from its declared type, or a rigid
 ;; length variable the caller's own header binds. Anything else stays UNKNOWN and is simply left to the ordinary
 ;; proof obligation, so an unknown never makes a call pass vacuously.
@@ -679,9 +668,7 @@
       (xan-let-ok ((_b (xan-t12-walk-calls (at d 9) fnmap denv)))
         (xan-t12-check-call-vlens (cdr defuns) fnmap)))))
 
-;;; ============================================================================
 ;;; Feature #6: refinement type aliases and field invariants
-;;; ============================================================================
 
 ;; Type heads that build a container, function or union type: a refinement's Base is never one of them, so this
 ;; list is what keeps `(pair i64 (vec i64))` from being mistaken for `(Base binder pred)`.
@@ -1017,8 +1004,6 @@
 (def xan-t12-struct-valued-p (a env smap dmap)
   (and (symbolp a) (not (null env)) (has env a)
        (xan-t12-kind-has-inv-p (cdr (get env a)) smap dmap)))
-
-;;; ---- Struct and ADT field invariants (feature #6) ----
 
 ;; Validate a refined field's base type and build its canonical internal form `(__xan_ref base binder pred ...)`.
 ;; The distinguished head keeps a refined field unambiguous everywhere a field type is inspected.

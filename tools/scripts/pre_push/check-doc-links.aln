@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/pre_push/check-doc-links.aln -- Rejects a change that breaks a documentation link.
 ;;; A code edit that shifts a line breaks every `file#L<line>` link that points past it, and no doc file changes to show it.
 ;;; check_pre_push.aln runs this from the trusted ref on every change, because documentation may link to any file.
 ;;; It runs the sync-doc-links.aln beside it, so the candidate's copy is only ever read as data.

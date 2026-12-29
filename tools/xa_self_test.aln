@@ -380,8 +380,6 @@
     ((fx= n 22) (values (xat-run-sec-toolchain cfg td) pexp))
     (t (values (xat-run-regress cfg td) pexp))))
 
-;; Return the total number of self-test phases (24: Phases 0..23).
-(def xat-total-phases () 24)
 
 ;; Return the ordered list of all phase numbers `0..23`.
 (def xat-all-phase-nums ()

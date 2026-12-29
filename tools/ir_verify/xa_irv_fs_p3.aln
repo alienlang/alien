@@ -1,4 +1,3 @@
-;;; tools/ir_verify/xa_irv_fs_p3.aln -- Typed Alien-S ergonomics & `-Os` independent IR verifier rules.
 ;;;   1. Raw Alien-S multi-value return-class tables (`xav-fs-p3-raw-s-ret-cls-map`, call clobbers, return & tail-jmp checks)
 ;;;   2. AArch64 2-word `raw-mv` return-lane MUST-def verification (`x0`/`x1` and `d0`/`d1` initialized before every `ret`)
 ;;;   3. Frameless/framed call discipline (rejecting unframed/unknown SP on direct and indirect call sites)
@@ -16,9 +15,6 @@
   (if (not (mapp ext-m)) rmv-m
     (map-fold (lambda ((acc xai-str-int-map) (sym str) (v i64)) -> xai-str-int-map (if (or (xav-ext-val-void-p v) (xav-ext-val-fp-ret-p v)) (put acc sym 0) acc)) rmv-m ext-m)))
 
-;; Extend AArch64 escape summaries with the independently parsed local return-class table.
-(def xav-a64-s-esc-ret-classes ((sm vec) (fents list) (fp bool)) -> vec
-  (put sm 14 (xav-fs-p3-raw-s-ret-cls-map fents fp)))
 
 ;; Raw AArch64 result class, including class 5 (void), from verified local signatures or the extern allowlist.
 (def xav-a64-raw-s-ret-cls ((ctx vec) tgt) -> i64
@@ -388,9 +384,7 @@
                 (d1 (fx+ base-d step-extra)))
            (xav-fs-p3-cfg-fb-loop arch fn-name imap sp-at (fx+ i 1) n (if (fx> d1 mx) d1 mx) pad1 strict-stk)))))))
 
-;; ============================================================================
 ;; Independent CFG Bounded-Recursion Verifier (x86-64 & AArch64)
-;; ============================================================================
 
 ;; Map x86-64 SysV GPR parameter slot `0..5` to physical register ID `(7=rdi, 6=rsi, 2=rdx, 1=rcx, 8=r8, 9=r9)`.
 (def- xav-fs-p3-x64-arg-reg ((slot i64)) -> i64
@@ -1699,9 +1693,7 @@
            (bind (ok-b err-b) (xav-fs-p3-chk-cyc-bounds cyc-sids max-n-m)
              (values ok-b err-b max-n-m))))))))
 
-;; ============================================================================
 ;; Symmetric Return-Lane MUST-Def & Sibling Tail-Jump Verification (AArch64 & x86-64)
-;; ============================================================================
 
 ;; True when branch target `tgt` is a non-trap sibling function symbol (not a local label in `lm`).
 (def- xav-fs-p3-sibling-tail-p (tgt lm) -> bool
@@ -1943,9 +1935,7 @@
         (if (stringp fn) (put gm fn gmask) gm)
         (if (stringp fn) (put fm fn fmask) fm)))))
 
-;; ============================================================================
 ;; Iterative Tarjan SCC + Whole-Entry Stack-Budget Certification
-;; ============================================================================
 
 ;; Pop one Tarjan SCC up to `v`, returning `(list comp tstk' on-stk')`.
 (def- xav-fs-p3-tarjan-pop ((v str) tstk on-stk acc) -> list
@@ -2204,13 +2194,8 @@
                         (xav-fs-p3-verify-sccs sccs 0 scc-of edges fb-m ext-m max-n-m
                           allow-br max-stk chk-stk (map) (map) (map))))))))))))))
 
-;; True when any frame word in AArch64 `eslots` has bit `b` set (O(|eslots|)).
-(def xav-fs-p3-eslots-has-bit-p ((eslots xai-int-int-map) (b i64)) -> bool
-  (map-fold (lambda ((hit bool) (_k i64) (v i64)) -> bool (or hit (not (fx= (fxand v b) 0)))) nil eslots))
 
-;; ============================================================================
 ;; Exact Callee-Saved Spill Disjointness Helpers (`css` = `(vec fl m fpo ub sp-rel)`)
-;; ============================================================================
 
 ;; Construct empty `css` summary `(vec 0 (map) (map) (map) 1)` (`sp-rel == 1` = unknown `rsp/sp - fp`).
 (def xav-p3-css-init () -> vec (vec 0 (map) (map) (map) 1))
@@ -2542,9 +2527,7 @@
            (vec (at css 0) (at css 1) (xav-fs-p3-rm-clr-mask fpo wm 0 31) (xav-fs-p3-rm-clr-mask ub wm 0 31)
                 (if (or sp-w (not (fx= (fxand wm (xav-bit 29)) 0))) 1 sr))))))))
 
-;; ============================================================================
 ;; Shared Non-Escape Summary Vector/Mask Helpers (used by `xa_irv_ct_leaf_a64`)
-;; ============================================================================
 
 ;; Bitwise OR of `t0[r]` for all set bits `r` in 16-bit mask `m`.
 (def xav-amir-s-sum-or-mask ((t0 vec) (m i64) (r i64) (acc i64)) -> i64
@@ -2688,8 +2671,6 @@
 (def xav-s-ostk-window (ostk (mc i64)) -> i64
   (xav-s-ostk-mask-window ostk 1023 mc))
 
-;;; ---- x86-64 own-frame slot facts: write spans, anchored slots and shifted spill slots ----
-
 ;; Own-frame byte range `[lo, hi)` that x86-64 `ins` may overwrite: `lo == hi` for none, `[-2^40, 2^40)` for an unknown offset.
 ;; Slot facts exist only for exact `rbp` slots, so an `rbp` store ends the ones under its own bytes, and a store through any
 ;; other frame pointer ends every one within the unknown realignment padding as well.
@@ -2727,7 +2708,6 @@
         ((fx<= (fx- hi lo) 1024) (xav-s-slot-del-loop m (fxand lo -8) (if (fx< hi 0) hi 0)))
         (t (map-fold (lambda (ac (k i64) _v) -> any (if (and (fx< k 0) (fx< k hi) (fx> (fx+ k 8) lo)) (del ac k) ac)) m m))))
 
-;;; ---- "Is this value known non-negative?": one rule for x86-64 and AArch64 ----
 ;;; Each target looks its facts up in its own state and asks these two functions. A check of `v + k` never proves that `v` is
 ;;; non-negative (`-1 + 5` passes it), and an offset copy of `v` is non-negative only when `v` is and the offset fits.
 
@@ -2877,8 +2857,6 @@
                            (if (and (fx< ea 0) (mapp sm0) (has sm0 (xav-i3 ins))) (xav-x64-s-shslot-put m1 ea (get sm0 (xav-i3 ins))) m1))))))
          (f1 (cond ((or (not (mapp sm2)) (fx= (map-len sm2) 0)) (if (has f 74) (del f 74) f)) ((eq sm2 (get-or f 74 nil)) f) (t (put f 74 sm2)))))
     (cond ((or (not (mapp sl2)) (fx= (map-len sl2) 0)) (if (has f1 79) (del f1 79) f1)) ((eq sl2 (get-or f1 79 nil)) f1) (t (put f1 79 sl2)))))
-
-;;; ---- AArch64 abstract-state `consts` (`st[13]`) key map ----
 
 ;; Every inclusive key range that AArch64 `consts` uses, as `(name lo hi)`. One map holds all of these facts, so two ranges
 ;; that touched would let one fact be read as another. A new fact takes a free range and a row here; the self-test checks that

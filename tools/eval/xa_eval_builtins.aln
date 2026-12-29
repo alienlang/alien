@@ -1,6 +1,4 @@
-;;; ============================================================================
 ;;; 8. All 115 Builtin Handlers (113 Native Pass-6 + parse-lisp + print-err)
-;;; ============================================================================
 
 ;; Wraps a generated builtin argument expression in the matching xae-expect-* runtime type guard.
 (def xae-bmac-wrap-arg (expr kind bname)

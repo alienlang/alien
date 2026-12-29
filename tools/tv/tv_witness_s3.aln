@@ -1,4 +1,3 @@
-;;; tools/tv/tv_witness_s3.aln -- Stage 3 Untrusted-Data Witness Synthesizer (Wasm32 Binary)
 ;;; Emits strictly bounded `(tv-wit-v1 (stage 3) ...)` S-expression hints from `tv_wasm_meta.sexp`.
 ;;; Witness data is UNTRUSTED for soundness: verified independently by Lean 4.36.0 `TvStage3Wasm`.
 

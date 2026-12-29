@@ -1,6 +1,5 @@
 ;;; xa_lean_record_patterns.aln -- alien-lean Wave-T18 Pillar A: record patterns, type patterns, typed `match` and the optional
 ;;; binding forms (`if-some`, `when-some`, `if-match`, `when-match`).
-;;;
 ;;; The same source pre-pass as alien-verify (run first by xal-translate-program-roots) repeats the expander's
 ;;; diagnostics, lowers the binding forms to `let` / `if` / `match` and re-encodes record and type patterns under
 ;;; reserved `__xt18a_` heads (keys, modes and types quoted, so every later pass walks them as ordinary patterns);
@@ -13,10 +12,6 @@
 ;; A bindable name: a symbol other than nil and t.
 (def- xal-t18a-name-sym-p (x) -> bool
   (and (symbolp x) (not (null x)) (not (eq x t))))
-
-;;; ============================================================================
-;;; Section 1: source pre-pass (validation and lowering)
-;;; ============================================================================
 
 ;; Lowercased name of a non-nil symbol, or "" for anything else.
 (def- xal-t18a-nm (x) -> str
@@ -109,9 +104,7 @@
     ((or (xal-t18a-bform-p (car steps)) (and (pairp (car steps)) (xal-t18a-bform-p (car (car steps))))) (car steps))
     (t (xal-t18a-bad-step (cdr steps)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Binding forms (contract section 5)
-;;; ---------------------------------------------------------------------------
 
 ;; Gensym `__xt18a_g<d>_<i>`: depth-indexed so a nested form never captures an outer one's temporaries.
 (def- xal-t18a-gs ((d i64) (i i64))
@@ -202,9 +195,7 @@
          (cons nil "when-match: expected (when-match pattern expr body ...)")
          (cons t (list 'match (nth 2 e) (list (nth 1 e) (xal-t18a-progn (cdr (cddr e)))) (list '_ nil))))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Record and type patterns (contract sections 1, 2 and 6)
-;;; ---------------------------------------------------------------------------
 
 ;; Pattern rewrite result: `(vec t pattern defaults)` with defaults in written order, or `(vec nil msg nil)`.
 (def- xal-t18a-pr (p ds) (vec t p ds))
@@ -458,9 +449,7 @@
 (def- xal-t18a-lower-top (cl)
   (if (and (pairp cl) (not (eq (car cl) '__xt18a_end))) (cons (xal-t18a-lit-lower (car cl)) (cdr cl)) cl))
 
-;;; ---------------------------------------------------------------------------
 ;;; Type pattern types: alias expansion and fail-closed classes (alien-lean has no type context at emission)
-;;; ---------------------------------------------------------------------------
 
 ;; Type context of the pre-pass: `(vec aliases nominals)` over every declaration in the program (modules included):
 ;; plain aliases map a name to its body, nominals map a struct or data name to its type-parameter count.
@@ -571,10 +560,6 @@
        (cons t (list '__xt18a_ty (list 'quote ty) p))))
     ((xal-t15c-def-head-p (car e)) (xal-t18a-ty-pass e ctx (xal-append-fast (xal-t18a-def-tps e) tps) nil))
     (t (xal-t18a-ty-pass e ctx tps nil))))
-
-;;; ============================================================================
-;;; Section 2: Lean emission of record and type patterns (untyped AVal path)
-;;; ============================================================================
 
 ;; True for a pattern encoding this shard emits.
 (def xal-t18a-pat-p (pat) -> bool
@@ -723,9 +708,7 @@
           (xal-append-fast acc (list (cons (nth 2 f) (xal-t18a-has sv (nth 0 f)))))
           (xal-t18a-dflt-presence (nth 3 f) (xal-t18a-get sv (nth 0 f)) vmap smap acc))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Arms with defaults and the typed fallthrough
-;;; ---------------------------------------------------------------------------
 
 ;; Synthetic guard carrying an arm's defaults: `(__xt18a_dg (__xt18a_ds d ...) guard)`.
 (def xal-t18a-dg-p (g) -> bool

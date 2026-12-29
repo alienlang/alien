@@ -1,10 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-w7-vectors.aln -- Regenerate or drift-check Wave 7 Lean 4 conformance vectors
-;;;
 ;;; Delegates to the single shared pure renderer (`bench/verify/rv_w7_vectors.aln`) via
 ;;; `bench/verify/run_verify.aln --gen-w7-vectors [--check]` so regeneration, `--check`, and
 ;;; `make verify-wave7` share one identical byte-for-byte rendering of `tests/web/w7_vectors.sexp`.
-;;;
 ;;; Usage:
 ;;;   ./tools/scripts/gen-w7-vectors.aln [--check] [--root <repo>]
 

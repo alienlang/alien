@@ -1,4 +1,3 @@
-;;; tools/scripts/perf_guard/selftest.aln -- Pure unit and contract self-tests for Perf-Guard v3.0.
 (module perf_guard.selftest
   (export self-test)
   (import sh :as sh)
@@ -1060,7 +1059,6 @@
   ;; Verifies fail-closed directory & file-caps scans against symlinked ext/ ancestor, nested dir symlinks, and symlinks/FIFOs.
   (def- test-repo-bloat-fail-closed-trees ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
     (let* ((td (sh/mktemp-dir "pg-st-bloat-fct-")) (_o1 (st-write-rel td "outside/leak.h" "int secret = 42;\n"))
-           ;; 5. Directory scan must fail closed on source-shaped symlink, broken symlink, and FIFO (not hide via -type f)
            (_w8 (st-write-rel td "t8/ext/ok.c" "int ok = 1;\n")) (_l8 (sh/exec-cmd (list "ln" "-s" (cat td "/outside/leak.h") (cat td "/t8/ext/link.h")) ""))
            (d-sym (pgb/scan-dir-source-stats (cat td "/t8/ext") nil)) (_w9 (st-write-rel td "t9/ext/ok.c" "int ok = 1;\n"))
            (_f9 (sh/exec-cmd (list "mkfifo" (cat td "/t9/ext/pipe.mjs")) "")) (d-fifo (pgb/scan-dir-source-stats (cat td "/t9/ext") nil))
@@ -1073,12 +1071,10 @@
            (ex-fifo (pgb/scan-examples-non-aln-loc (cat td "/t10f")))
            (_w10n (st-write-rel td "t10n/examples/ok.aln" "(def f () 1)\n")) (_l10n (sh/exec-cmd (list "ln" "-s" (cat td "/outside") (cat td "/t10n/examples/node_modules")) ""))
            (ex-nmsym (pgb/scan-examples-non-aln-loc (cat td "/t10n")))
-           ;; 6. Symlinked ext/ parent must abort all ext/* metrics before descending outside checkout
            (_w12 (st-write-rel td "t12/tests/ok.aln" "(def f () 1)\n")) (_w12e (st-write-rel td "t12/examples/ok.aln" "(def f () 1)\n")) (_o12 (st-write-rel td "ext_out/ml/alien_ml_rt.c" "int x = 1;\n"))
            (_o12b (st-write-rel td "ext_out/touch/a.swift" "let a = 1\n")) (_l12 (sh/exec-cmd (list "ln" "-s" (cat td "/ext_out") (cat td "/t12/ext")) ""))
            (r-ext-sym (pgb/collect-repo-bloat (cat td "/t12") 42 (st-all-lib-recs)))
            (ext-sym-ok (and (pairp (at r-ext-sym 1)) (null (get (at r-ext-sym 0) "size.ext_touch.loc")) (null (get (at r-ext-sym 0) "info.ext_ml.loc"))))
-           ;; 7. Source-shaped .aln symlink/FIFO in lib/ or tools/ must fail check-file-caps (not hide via -type f)
            (_w13a (st-write-rel td "t13/src/a.aln" "(def a () 1)\n")) (_w13b (st-write-rel td "t13/lib/ml/b.aln" "(def b () 1)\n"))
            (_l13b (sh/exec-cmd (list "ln" "-s" "missing.aln" (cat td "/t13/lib/ml/bad.aln")) "")) (_w13c (st-write-rel td "t13/tools/c.aln" "(def c () 1)\n"))
            (fc-lib-sym (pgf/check-file-caps (cat td "/t13"))) (_w14a (st-write-rel td "t14/src/a.aln" "(def a () 1)\n"))
@@ -1115,10 +1111,8 @@
   ;; Verifies fail-closed TU scanning against symlink dirs, ENOTDIR/spoofed parents, EACCES, ELOOP, missing headers, and FIFOs.
   (def- test-repo-bloat-fail-closed ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
     (let* ((td (sh/mktemp-dir "pg-st-bloat-fc-")) (_o1 (st-write-rel td "outside/leak.h" "int secret = 42;\n"))
-           ;; 1. Intermediate symlinked directory escape
            (_w1 (st-write-rel td "t1/ext/ml/alien_ml_rt.c" "#include \"sub/leak.h\"\n"))
            (_l1 (sh/exec-cmd (list "ln" "-s" (cat td "/outside") (cat td "/t1/ext/ml/sub")) "")) (r-symdir (pgb/scan-ext-ml-tu-bytes (cat td "/t1")))
-           ;; 2. Broken intermediate symlink directory
            (_w2 (st-write-rel td "t2/ext/ml/alien_ml_rt.c" "#include \"broken/a.h\"\n"))
            (_l2 (sh/exec-cmd (list "ln" "-s" "/nonexistent_alien_xyz" (cat td "/t2/ext/ml/broken")) "")) (r-brkdir (pgb/scan-ext-ml-tu-bytes (cat td "/t2")))
            ;; 2b. Broken self-canceling symlink (sub/x -> absent/../x) and ENOTDIR regular-file parent fallback must fail closed
@@ -1132,10 +1126,8 @@
            (_w2d3 (st-write-rel td "t2d/ext/ml/No such file or directory/y/b.h" "int fb = 1;\n"))
            (_w2d4 (st-write-rel td "t2d/ext/ml/sub/No such file or directory" "regular file, not dir\n"))
            (r-enotdir-spoof (pgb/scan-ext-ml-tu-bytes (cat td "/t2d")))
-           ;; 3. Symlink loop directory (ELOOP)
            (_w3 (st-write-rel td "t3/ext/ml/alien_ml_rt.c" "#include \"loop/a.h\"\n")) (_l3 (sh/exec-cmd (list "ln" "-s" "loop" (cat td "/t3/ext/ml/loop")) ""))
            (r-loop (pgb/scan-ext-ml-tu-bytes (cat td "/t3")))
-           ;; 4. Missing non-SDK local header, computed #include MACRO, ../ escape, symlink target, and FIFO target
            (_w4 (st-write-rel td "t4/ext/ml/alien_ml_rt.c" "#include \"typo_missing.h\"\n")) (r-miss-hdr (pgb/scan-ext-ml-tu-bytes (cat td "/t4")))
            (_w4b (st-write-rel td "t4b/ext/ml/local.h" "int hidden = 1;\n"))
            (_w4b2 (st-write-rel td "t4b/ext/ml/alien_ml_rt.c" "#define LOCAL \"local.h\"\n#include LOCAL\n")) (r-computed (pgb/scan-ext-ml-tu-bytes (cat td "/t4b")))
@@ -1147,7 +1139,6 @@
            (tu-sym-ok (and (fx= (at _l6 0) 0) (not (at r-symf 0)) (s/contains (at r-symf 2) "not a regular file")))
            (tu-fifo-ok (and (fx= (at _f7 0) 0) (not (at r-fifo 0)) (s/contains (at r-fifo 2) "not a regular file")))
            (tu-comp-ok (and (not (at r-computed 0)) (s/contains (at r-computed 2) "computed")))
-           ;; 8. Unreadable subdir EACCES in TU scan (verify both fixtures exist; assert error; [SKIP] only on uid bypass)
            (_w11 (st-write-rel td "t11/ext/ml/priv/big.h" "int hidden = 1;\n")) (_w11b (st-write-rel td "t11/ext/ml/alien_ml_rt.c" "#include \"priv/big.h\"\n"))
            (p11 (cat td "/t11/ext/ml/priv/big.h")) (p11-tu (cat td "/t11/ext/ml/alien_ml_rt.c")) (pre11 (xa-try (lambda () -> any (sys-lstat p11))))
            (pre11-tu (xa-try (lambda () -> any (sys-lstat p11-tu)))) (setup11-ok (and (eq (at pre11 0) 'ok) (pgf/lstat-reg-p (at pre11 1))

@@ -3,10 +3,6 @@
 ;;; rt_b_vecx_drop, and rt_b_vecx_tail, wired for direct call.rt/tailcall.rt and first-class closures.
 ;;; Concatenated in AIR_EVAL_MODULES before xa_air_eval_selftest.aln.
 
-;;; ============================================================================
-;;; Section T21.1: Family Classification, Limits, and In-Place Copy Helpers
-;;; ============================================================================
-
 ;; Classifies a dereferenced value into one of the six supported vector families, or nil otherwise.
 (def- xaire-vecx-fam ((v any)) -> (? sym)
   (cond
@@ -124,10 +120,6 @@
     (f32 (xaire-vecx-copy-f32 (f32-vec-make cnt 0.0) v lo 0 cnt))
     (i32 (xaire-vecx-copy-i32 (i32-vec-make cnt 0) v lo 0 cnt))
     (else (xaire-vecx-copy-u8 (u8-vec-make cnt 0) v lo 0 cnt))))
-
-;;; ============================================================================
-;;; Section T21.2: Element Conversion, Fixnum Index Checks, and Runtime Dispatch
-;;; ============================================================================
 
 ;; Validates an element for `vec-push` according to the family's exact `<k>-set` conversion rules.
 (def- xaire-vecx-chk-elem ((fam sym) (raw-x any) (dgen xaae-gen-set) (agen xaae-int-map) (mem xaae-mem-map))
@@ -256,10 +248,6 @@
     ("rt_b_vecx_drop" (xaire-rt-vecx-take-drop nil rname vals st))
     ("rt_b_vecx_tail" (xaire-rt-vecx-tail vals st))
     (else (xaire-trap "user" (cat "unknown runtime routine: " rname)))))
-
-;;; ============================================================================
-;;; Section T21.3: AIR-Eval Self-Test Suite (Part 20: Pillar C Six-Family Parity)
-;;; ============================================================================
 
 ;; Self-test group 20a: six-family value parity, fresh empty results, tailcall.rt, and first-class closures.
 (def- xaire-tests-20a-values ((acc xaae-st-list)) -> xaae-st-list (!io !try)

@@ -1,10 +1,7 @@
-;;; xa_fmt_t15.aln -- Wave-T15 formatting helpers and self-tests for alien-fmt.
 ;;; Multi-parameter traits, `:where` generic constraints, associated types `(:type ...)` / `(Elem c)`,
 ;;; N-ary concrete and parameterized impls, and typed structural records `(record ...)` / `(!record ...)`.
 
-;;; ============================================================================
 ;;; Shared Wave-T15 CST classification predicates
-;;; ============================================================================
 
 ;; True when `hn` names a structural record type head (`record` or `!record`).
 (def xaf-t15-record-head-p (hn) -> bool
@@ -75,9 +72,7 @@
 (def xaf-t15-flags-no-fold ((flags vec)) -> vec
   (vec (at flags 0) (at flags 1) (at flags 2) (at flags 3) nil nil))
 
-;;; ============================================================================
 ;;; Record type and `:where` header transforms
-;;; ============================================================================
 
 ;; Construct a rebuilt record type CST list node tagged `'type-rec` so the emitter formats it with record layout.
 (def- xaf-t15-mk-rec-node (items trail)
@@ -153,9 +148,7 @@
         (values t (xaf-t15-mk-where-hdr-node (at hdr-nd 1) (at hdr-nd 2)))
         (values nil hdr-nd)))))
 
-;;; ============================================================================
 ;;; Record type and `:where` header emitters
-;;; ============================================================================
 
 ;; Emit record field lines at `fcol`, keeping `&open` and an optional row variable `r` together on the final line.
 (def- xaf-t15-emit-rec-lines (src args fcol acc)
@@ -242,9 +235,7 @@
                        (rest-s (xaf-t15-emit-where-ctrs src (cdr ctrs) ccol nil)))
                   (xaf-emit-close (cat open-p pre-s "\n" wtr (xaf-spaces wcol) w-s " " c0-s rest-s) trail ccol)))))))))))
 
-;;; ============================================================================
 ;;; Wave-T15 self-test suite
-;;; ============================================================================
 
 ;; Self-test part 1: multi-parameter traits, N-ary concrete and parameterized impls, `(def- ...)` concrete impl,
 ;; and `:where` constraints (both short inline and long wrapped) stay clean and idempotent.

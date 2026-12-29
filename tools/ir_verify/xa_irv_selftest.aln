@@ -1,5 +1,3 @@
-;;; ---- Section 10 (continued): positive MIR fixtures, expected rejection reasons and the self-test runner ----
-
 ;; Two dump forms in one file: the first verifies, the second (never checked before) violates Rule P1.
 (def xav-air-trailing-form-case () -> list
   '((air-module ok

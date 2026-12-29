@@ -1,9 +1,6 @@
-;;; xa_verify.aln -- 100% Pure-by-Default Native Certifying Verifier for Alien
-;;;
 ;;; Zero Lean 4, zero Python, zero C, zero libc, zero external dependencies.
 ;;; Pure by default: ZERO defvar, ZERO setq, ZERO while, tail-recursive loops.
 ;;; Disjoint xan-* namespace + exported (xa-cli-main) returning 0 on pass / 1 on fail.
-;;;
 ;;; ARCHITECTURE (Two-Layer Certifying Design):
 ;;;   1. Frontend Static Audits (fail-closed):
 ;;;      - Exact S-expr parser (exact BigInts, floats tagged distinctly, vectors, quotes)
@@ -23,10 +20,6 @@
 ;;;        certificate using exact BigInt arithmetic before ANY VC is accepted.
 ;;;      - Fail-closed policy: ANY unmodeled form, missing type on contract, unprovable
 ;;;        obligation, budget exhaustion, or kernel rejection fails verification.
-
-;;; ============================================================================
-;;; Section 1: Pure Macros, I/O, Exact BigInt Math, List/String & S-Expr Parser
-;;; ============================================================================
 
 ;; Hygienic Result short-circuiting binder: (cons t val) continues, (cons nil err) returns early.
 (defmacro xan-let-ok (bnds &rest body)
@@ -303,10 +296,6 @@
       ((xan-has-f64-p (list (at r 1)))
        (cons nil "float literal is not modelled by the native verifier (f64 values are unmodelled; verification fails closed)"))
       (t (cons t (at r 1))))))
-
-;;; ============================================================================
-;;; Section 2: Module Flattener, Declarations, Purity, Caps & Exhaustiveness
-;;; ============================================================================
 
 ;; Recognize mutable/linear container base types that permit a leading '!' uniqueness sigil.
 (def xan-bang-base-p (s)

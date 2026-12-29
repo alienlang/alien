@@ -1,12 +1,6 @@
-;;; xa_render_selftest_t18b.aln -- Wave-T18B renderer self-tests (effect-polymorphic traits & `dyn` existentials)
-;;;
 ;;; Verifies all 10 targets (py, js, ts, rust, go, erl, cpp, swift, kotlin, compact),
 ;;; live host execution across available toolchains, and fail-closed diagnostics for
 ;;; non-object-safe traits, unbound associated types, `!dyn`, and unlowerable `pack-dyn`.
-
-;;; ============================================================================
-;;; Section 1: Shared Wave-T18B Self-Test Helpers
-;;; ============================================================================
 
 ;; Check that no internal T18B markers or leaked `BangE` effect-parameter tokens appear in rendered code.
 (def- xar-t18b-test-clean-p ((out str)) -> bool
@@ -60,10 +54,6 @@
     (and (not (null (car p1))) (not (null (car p2)))
          (xar-t15-test-has-list csrc src-needles)
          (xar-t15-test-has-list cast ast-needles))))
-
-;;; ============================================================================
-;;; Section 2: Effect-Polymorphic Traits, Impls & `:where` Constraints (10 Views)
-;;; ============================================================================
 
 ;; Executable effect-polymorphic trait fixture covering pure, `!io`, `(!io !fs)`, parameterized `:where`, and default methods.
 (def- xar-t18b-test-eff-src () -> str
@@ -172,10 +162,6 @@
         "effect-polymorphic traits (pure/!io/(!io !fs)/param :where/defaults) across all 10 targets + live py/js/ts/erl/rs/go/cpp ok"
         (xar-st-m-flags ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("erl" ok-erl) ("rs" ok-rs) ("go" ok-go) ("cpp" ok-cpp) ("tsc" ok-tsc) ("sk" ok-sk) ("txt" txt) ("cmp" cmp))))))
 
-;;; ============================================================================
-;;; Section 3: Object-Safe `dyn` Existentials, Supertraits & Assoc Types (10 Views)
-;;; ============================================================================
-
 ;; Executable `dyn` fixture covering unary effect-polymorphic `dyn`, supertraits, defaults, and assoc types.
 (def- xar-t18b-test-dyn-src () -> str
   (cat
@@ -279,10 +265,6 @@
       (if ok
         "dyn existentials (unary/supertraits/defaults/assoc types) across all 10 targets + live py/js/ts/erl/rs/go/cpp ok"
         (xar-st-m-flags ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("erl" ok-erl) ("rs" ok-rs) ("go" ok-go) ("cpp" ok-cpp) ("tsc" ok-tsc) ("sk" ok-sk) ("txt" txt) ("cmp" cmp))))))
-
-;;; ============================================================================
-;;; Section 4: Fail-Closed Diagnostics (Object Safety, Assoc, `!dyn`, Unlowerable)
-;;; ============================================================================
 
 ;; Assert that rendering `src` fails closed with an error containing `needle` for every language in `langs`.
 (def- xar-t18b-test-raises-all ((src str) langs (needle str)) -> bool !try

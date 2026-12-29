@@ -1,6 +1,4 @@
-;; ---------------------------------------------------------------------------
 ;; Mode 1: --assemble <dir> (40 modular .aln files -> xa_compiler_all.aln)
-;; ---------------------------------------------------------------------------
 
 ;; Resolve one compiler module path under dir, honoring either .aln or .als and failing closed if both exist.
 (def- xac-resolve-mod-path ((dir str) (mfile str)) -> (xac-Result str) (!fs-ro !try)
@@ -81,9 +79,7 @@
             nil)
           0)))))
 
-;; ---------------------------------------------------------------------------
 ;; Mode 2: --compile-daemon & Persistent Background Daemon
-;; ---------------------------------------------------------------------------
 
 ;; Resolve and ownership/mode-verify (0700, non-symlink) the background compile daemon directory.
 (def xac-resolve-daemon-dir ((opts xac-Opts) (create-p bool)) -> (xac-Result str) (!fs-ro !exec !try)
@@ -540,9 +536,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
               (t (print (cat "Daemon stopped (dir=" ddir ")"))))
             0))))))
 
-;; ---------------------------------------------------------------------------
 ;; Mode 2b: --setup-git-diff <py|js|ts|rust|go|erl> [--dry-run]
-;; ---------------------------------------------------------------------------
 
 ;; True when .gitattributes exists via lstat but is a symlink or not a regular file.
 (def xac-gitattributes-unsafe-p () -> bool (!fs-ro !try)
@@ -639,9 +633,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
                        (print (cat "Ensured .gitattributes contains: " attr-als))))
                    0))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Mode 3: --jit-aln <path> [--sandbox | --safe-jit]
-;; ---------------------------------------------------------------------------
 
 ;; Reject --caps and --check-contracts when invoked in a mode that does not enforce them.
 (def xac-unsupported-sec-flags-err ((opts xac-Opts) (mode str)) -> any

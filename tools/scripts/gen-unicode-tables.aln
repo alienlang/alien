@@ -1,9 +1,6 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-unicode-tables.aln -- Generates the unicode data modules and trimmed conformance files
-;;;
 ;;; Usage:
 ;;;   tools/scripts/gen-unicode-tables.aln --ucd <dir> [--root <repo>] [--check]
-;;;
 ;;; <dir> holds the Unicode 16.0.0 UCD files under their unicode.org names, as fetched by
 ;;;   for f in UnicodeData.txt DerivedNormalizationProps.txt NormalizationTest.txt SpecialCasing.txt \
 ;;;            CaseFolding.txt DerivedCoreProperties.txt EastAsianWidth.txt Scripts.txt PropertyValueAliases.txt \
@@ -13,7 +10,6 @@
 ;;;     mkdir -p "$dir/$(dirname "$f")" && curl -fsS -o "$dir/$f" "https://www.unicode.org/Public/16.0.0/ucd/$f"
 ;;;   done
 ;;; Every input must match the SHA-256 pinned in ucd-inputs below, so the output is reproducible byte for byte.
-;;;
 ;;; Writes lib/unicode_mods/unicode_data_{norm,case,seg,prop}.aln (compact base-91 string tables, see unicode) and the
 ;;; comment-free conformance files tests/data/unicode/*.txt. --check regenerates in memory and exits 1 when any
 ;;; output differs from the file on disk. The UCD is (c) Unicode, Inc., used under the Unicode License v3, whose
@@ -23,9 +19,7 @@
 (import str :as s)
 (import sh :as sh)
 
-;; ---------------------------------------------------------------------------
 ;; Pinned inputs
-;; ---------------------------------------------------------------------------
 
 ;; The Unicode version every table and conformance file is generated from.
 (def- ucd-version () -> str "16.0.0")
@@ -75,9 +69,7 @@
          (cat path ": SHA-256 " (s/bytes-to-hex (sha256 text)) " does not match the pinned " want))
         (t (load-inputs dir (cdr xs) (put acc rel text)))))))
 
-;; ---------------------------------------------------------------------------
 ;; UCD text parsing
-;; ---------------------------------------------------------------------------
 
 ;; Number of code points, U+0000..U+10FFFF.
 (def- ncp () -> i64 1114112)
@@ -143,9 +135,7 @@
 (def- field ((row (list str)) (k i64)) -> str
   (cond ((null row) "") ((fx= k 0) (car row)) (t (field (cdr row) (fx- k 1)))))
 
-;; ---------------------------------------------------------------------------
 ;; Per-code-point arrays
-;; ---------------------------------------------------------------------------
 
 ;; Writes x into v[a..b].
 (def- fill-range ((v !i64-vec) (a i64) (b i64) (x i64)) -> !i64-vec
@@ -189,9 +179,7 @@
 (def- flag-array ((rows (list (list str))) (prop str)) -> i64-vec
   (fill-flag (i64-vec-make (ncp) 0) rows prop))
 
-;; ---------------------------------------------------------------------------
 ;; UnicodeData.txt
-;; ---------------------------------------------------------------------------
 
 ;; General_Category abbreviations in table order; unassigned code points (Cn) are 0.
 (def- gc-names () -> (list str)
@@ -239,9 +227,7 @@
 (def- parse-ud ((text str)) -> Ud
   (ud-loop (data-rows text) (i64-vec-make (ncp) 0) (i64-vec-make (ncp) 0) (map) (map) (map) (map) -1))
 
-;; ---------------------------------------------------------------------------
 ;; Base-91 string tables
-;; ---------------------------------------------------------------------------
 
 ;; Character code of base-91 digit d: 0..56 -> '#'..'[', 57..90 -> ']'..'~' (never '"' or backslash).
 (def- b91-code ((d i64)) -> i64
@@ -296,9 +282,7 @@
 (def- enc-list-loop ((xs (list i64)) (w i64) (sb !strbuf)) -> !strbuf
   (if (null xs) sb (enc-list-loop (cdr xs) w (push-b91 sb (car xs) w))))
 
-;; ---------------------------------------------------------------------------
 ;; Two-stage BMP / three-stage supplementary tries
-;; ---------------------------------------------------------------------------
 
 ;; A trie over U+0000..U+10FFFF. Leaf blocks hold 2^b values of vw digits and are shared by both halves; bmp
 ;; indexes them by cp >> b (iw digits each); the supplementary half maps (cp - 0x10000) >> (b + s) through top
@@ -378,9 +362,7 @@
   (let ((vw (b91-width (vec-max vals 0 (ncp) 0))))
     (trie-verify (best-b vals vw 4 nil) vals 0)))
 
-;; ---------------------------------------------------------------------------
 ;; Class tables read straight from UTF-8
-;; ---------------------------------------------------------------------------
 ;; A class k is stored as its code (b91-code k), which readers use as it is, and the code after the last class marks
 ;; ill-formed text. t2 holds the code of a two-byte sequence at (c & 63) << 5 | b & 31 for lead b and continuation c;
 ;; i3 names the 64-entry leaf block in l3 of each 64 code points of the BMP and of U+1F000..U+1FFFF by two
@@ -527,9 +509,7 @@
         "                             (fxand (fxshr w# 24) 63)))))"
         ""))
 
-;; ---------------------------------------------------------------------------
 ;; Normalization data (UAX #15)
-;; ---------------------------------------------------------------------------
 
 ;; Quick-check values in table order.
 (def- qc-names () -> (list str) (list "Y" "M" "N"))
@@ -695,9 +675,7 @@
               (aux-loop dec comps (fx+ cp 1) (i64-vec-set arr cp off) (put seen rec off) (strbuf-push-str! sb rec)))
             (aux-loop dec comps (fx+ cp 1) (i64-vec-set arr cp hit) seen sb)))))))
 
-;; ---------------------------------------------------------------------------
 ;; NFD fast path data
-;; ---------------------------------------------------------------------------
 
 ;; Appends the UTF-8 encoding of the scalar cp.
 (def- push-utf8 ((sb !strbuf) (cp i64)) -> !strbuf
@@ -779,9 +757,7 @@
                                          (hangul-t 0 (strbuf-new 84)))
                             (list "")))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Case data (Unicode 16.0 section 3.13, SpecialCasing.txt, CaseFolding.txt)
-;; ---------------------------------------------------------------------------
 
 ;; Full mappings of one code point: lower, upper, title and case folding.
 (struct Full (lower (list i64)) (upper (list i64)) (title (list i64)) (fold (list i64)))
@@ -929,9 +905,7 @@
 (def- build-case ((cp-props Cprops)) -> Case
   (case-loop cp-props 0 (i64-vec-make (ncp) 0) (map) (strbuf-new 16384) 0 (push-b91 (strbuf-new 8192) 0 4)))
 
-;; ---------------------------------------------------------------------------
 ;; Segmentation data (UAX #29)
-;; ---------------------------------------------------------------------------
 
 ;; Grapheme_Cluster_Break values in table order (Other = 0).
 (def- gcb-names () -> (list str)
@@ -1010,9 +984,7 @@
 (def- key-field ((keys (list i64)) (div i64) (modulus i64) (acc (list i64))) -> (list i64)
   (if (null keys) (reverse acc) (key-field (cdr keys) div modulus (cons (fxmod (fx/ (car keys) div) modulus) acc))))
 
-;; ---------------------------------------------------------------------------
 ;; Property data: General_Category, Script, East_Asian_Width, widths and flags
-;; ---------------------------------------------------------------------------
 
 ;; East_Asian_Width values in table order (N = 0, the default).
 (def- eaw-names () -> (list str) (list "N" "A" "F" "H" "Na" "W"))
@@ -1111,9 +1083,7 @@
 (def- map-shorts ((aliases (list (pair str str))) (names (list str)) (acc (list str))) -> (list str)
   (if (null names) (reverse acc) (map-shorts aliases (cdr names) (cons (short-of aliases (car names)) acc))))
 
-;; ---------------------------------------------------------------------------
 ;; Module emission
-;; ---------------------------------------------------------------------------
 
 ;; Appends the lines of xs, each followed by a newline.
 (def- push-lines ((sb !strbuf) (xs (list str))) -> !strbuf
@@ -1658,9 +1628,7 @@
         (misc-classes misc eaw (fx+ cp 1) (i64-vec-set arr cp k) (put seen key k) (cons key keys) (fx+ k 1))
         (misc-classes misc eaw (fx+ cp 1) (i64-vec-set arr cp hit) seen keys k)))))
 
-;; ---------------------------------------------------------------------------
 ;; Trimmed conformance files
-;; ---------------------------------------------------------------------------
 
 ;; The comment-free data lines of a UCD file (a NormalizationTest.txt "@PartN" line keeps only its part name).
 (def- trim-lines ((lines (list str)) (acc (list str))) -> (list str)
@@ -1676,9 +1644,7 @@
                              "; (c) Unicode, Inc., Unicode License v3 (text in tests/data/unicode/LICENSE)."))
                   (trim-lines (s/split-lines (get m rel)) nil))))
 
-;; ---------------------------------------------------------------------------
 ;; Driver
-;; ---------------------------------------------------------------------------
 
 ;; Every generated output as (repo-relative path . contents).
 (def- outputs ((m (map str str))) -> (list (pair str str))
@@ -1761,9 +1727,7 @@
                   (if (fx= stale 0) (progn (print "unicode tables are up to date") 0) 1))
                 (write-outputs root outs))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Quick bits
-;; ---------------------------------------------------------------------------
 ;; Per-code-point flag bits for the BMP, as a two-level table: one index digit (or two) per 32-code-point block,
 ;; 0 for a block whose code points all have every bit set, else 1 + a leaf block of 32 one-digit values. A hot loop
 ;; decides most characters with one or two byte reads through the exported <name> macro.
@@ -1822,9 +1786,7 @@
                                 (cat "       (if (fx= k# 0) " (num full) " (d1 (" nm "-leaf) (fxor (fxshl (fx- k# 1) 5) (fxand cp# 31))))))")
                                 ""))))))))
 
-;; ---------------------------------------------------------------------------
 ;; UTF-8 word bit sets
-;; ---------------------------------------------------------------------------
 ;; One predicate over the two- and three-byte UTF-8 sequences, tested straight from a little-endian word w that
 ;; holds the sequence in its low bytes (the caller checks the lead and continuation bit patterns). Two-byte
 ;; sequences index a 2048-entry table by ((w >> 3) & 0x7E0) | (w & 31); three-byte sequences a transposed index of
@@ -2048,9 +2010,7 @@
 (def- push-digits-n ((sb !strbuf) (v i64) (k i64)) -> !strbuf
   (if (fx= k 0) sb (push-digits-n (push-b91 sb v 1) v (fx- k 1))))
 
-;; ---------------------------------------------------------------------------
 ;; 3-state normalization word tables, starter-w4, ccc-0300 and comp-tbl
-;; ---------------------------------------------------------------------------
 
 ;; Raises unless every composition pair (a, b) -> c satisfies the fast-path bounds relied on by unicode_norm:
 ;; every second scalar b has NFD_QC = Yes, every BMP pair fits a < 16384, 768 <= b < 16384, 128 <= c < 16384
@@ -2437,4 +2397,3 @@
          (verify-greek8 cp-props 7984 7991)
          (verify-greek8 cp-props 8000 8005)
          (verify-greek8 cp-props 8032 8039))))
-

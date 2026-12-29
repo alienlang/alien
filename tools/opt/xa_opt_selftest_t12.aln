@@ -2,11 +2,9 @@
 ;;; literal types, polymorphic length-indexed vectors and refinement types. Concatenated after xa_opt_selftest_b.aln
 ;;; into build/xa_opt_all.aln (Makefile OPT_MODULES).
 
-;;; ============================================================================
 ;;; Section 12: Wave-T12 surface-form preservation (features #4, #5, #6)
 ;;; alien-opt proves nothing about these forms; it must accept them, keep
 ;;; optimizing everything else, and emit them back byte for byte.
-;;; ============================================================================
 
 ;; Byte-exact round-trip assertion: optimize `src` and require both the emitted program text to equal
 ;; `expected-text` exactly and exactly `rc` verified def rewrites, so preservation and a fired optimization

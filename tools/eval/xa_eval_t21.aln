@@ -4,10 +4,6 @@
 ;;; grammar, canonicalization, budgets, anchoring, three-phase entry guards, and return guards.
 ;;; Concatenated in EVAL_MODULES after tools/eval/xa_eval_t18b.aln.
 
-;;; ============================================================================
-;;; Section T21.1: Six-Family Vector Builtins
-;;; ============================================================================
-
 ;; Classifies a value into one of the six vector families (excluding raw structs and nan-maps), or nil.
 (def- xae-t21-vecx-fam (v) -> (? sym)
   (cond
@@ -214,10 +210,6 @@
     (vec-take (xae-b-vec-take-drop t "vec-take" arg-vals))
     (vec-drop (xae-b-vec-take-drop nil "vec-drop" arg-vals))
     (else (xae-b-vec-tail arg-vals))))
-
-;;; ============================================================================
-;;; Section T21.2: Linear Length Grammar, Canonicalization, and Descriptors
-;;; ============================================================================
 
 ;; Recognizes a canonical compound linear length slot `("lin" c0 ((v1 . c1) ...))`.
 (def xae-t21-vlin-p (x) -> bool
@@ -611,10 +603,6 @@
            (equal h "f64-vec-len") (equal h "i64-vec-len") (equal h "f32-vec-len")
            (equal h "i32-vec-len") (equal h "u8-vec-len"))))
     (t nil)))
-
-;;; ============================================================================
-;;; Section T21.3: Anchoring, Three-Phase Entry Guards, and Return Guards
-;;; ============================================================================
 
 ;; True when every coefficient and the constant of a canonical linear slot are non-negative.
 (def- xae-t21-terms-nonneg-p (ts) -> bool

@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/os_unified_extract.aln -- Direct Typed Alien-S -> Init-only Lean 4 extractor for AlienOS unified_x64.
-;;;
 ;;; Reads examples/alien_os/unified_x64/{kernel_emit,virtio_gpu_input,capstone*_leaves}.aln and
 ;;; unified_a64/a64_platform_leaves.aln directly from source (plus shared S1 layouts/helpers and
 ;;; K-* scheduler constants), expands K-* layout constants, and delegates shallow Lean 4 embedding
@@ -263,9 +261,6 @@
            (string-join (at w 2) "\n")
            "\nend OsNetFreestandingExtract\n"))))
 
-;; Pure core wrapper preserving the 1-arg signature for callers expecting the flat default path.
-(def extract-os-net-freestanding-lean ((fs-src str)) -> str
-  (extract-os-net-freestanding-lean-from fs-src (default-os-net-fs-src)))
 
 ;;; --- CLI drivers (the only effectful code) ---
 
