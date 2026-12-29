@@ -13,7 +13,7 @@
   (import json :as j)
   (import ml.num :as num)
   (export RtErr make-rterr rterr-code rterr-msg rterr-p okv errv bad ok-p
-          arg-i64 arg-u64 arg-f64 arg-str arg-dtype arg-shape arg-tensor args-u64
+          arg-i64 arg-u64 arg-str arg-dtype arg-shape arg-tensor args-u64
           dtype-width float-dtype-p ints-str strs-of pct-encode drop take
           PathRef pathref-full pathref-root pathref-dirs pathref-leaf path-plan path-deny-dir path-reserved-leaf-p
           msg-walk msg-deny msg-replace
@@ -61,11 +61,6 @@
   (def arg-i64 ((tok str)) -> any
     (let ((v (if (fx> (len tok) 63) nil (s/parse-int-strict tok))))
       (if (or (null v) (> v 9223372036854775807) (< v -9223372036854775808)) nil v)))
-
-  ;; Decimal number as f64, or nil when any byte of the token is not part of it.
-  (def arg-f64 ((tok str)) -> any
-    (let* ((p (j/parse tok)) (v (if (car p) (cdr p) nil)))
-      (cond ((f64p v) v) ((integerp v) (f64 v)) (t nil))))
 
   ;; Name or path with percent escapes decoded, or nil for a bad escape or an encoded NUL.
   (def arg-str ((tok str)) -> any (pct-loop tok 0 (len tok) (strbuf-new (len tok))))

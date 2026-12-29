@@ -1454,7 +1454,11 @@
         (teardown -600 t abort-this-group) (teardown -601 t abort-this-group))))))
 ;; The suite count is printed identically in alien-run and every native ELF optimization mode.
 (def xa-cli-main () -> i64 !io
-  (let* ((tally (review-cases (round-four (compute-waits-on-lane 0)))) (tally (address-checks tally)) (tally (pre-gates tally))
+  (let* ((tally (review-cases (round-four (compute-waits-on-lane 0)))) (tally (refused tally "poison precedes closed"
+                   (fx/submit! (make-Mock t) (put (put (rank-state (fixture 2) 0) 'closed t) 'cause 700)
+                     0 (request 1 0 8 0 1 0))
+                   (put (put (rank-state (fixture 2) 0) 'closed t) 'cause 700) -105))
+         (tally (address-checks tally)) (tally (pre-gates tally))
          (tally (fatal-cases '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999 704 713) tally))
          (tally (fatal-explicit-cases tally)) (tally (audit-direct-cases tally))
          (tally (reduction-cases '(2 4 8) '(0 1 7 8 2 4) '(0 1 2) tally))

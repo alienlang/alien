@@ -18,7 +18,7 @@
           tensorslot-dev-ptr tensorslot-pinned
           RtOps make-rtops RtState make-rtstate rtstate-ops
           DT-F32 DT-F64 DT-I32 DT-U32 DT-I64 DT-U64 DT-BOOL DT-F16 DT-BF16 DT-U8
-          arg-i64 arg-u64 arg-f64 arg-str arg-dtype arg-shape arg-tensor
+          arg-i64 arg-u64 arg-str arg-dtype arg-shape arg-tensor
           dist-io-verb-names dist-io-verb-owner dist-io-register-tags! dist-io-try-dispatch
           dist-io-resolve-path dist-io-mlb1-parse dist-io-mlb1-frame
           dist-io-qd-quantize dist-io-qd-pack dist-io-qd-gather dist-io-qd-qgemm
@@ -135,8 +135,6 @@
   (def arg-i64 ((tok str)) -> any (d/arg-i64 tok))
   ;; Unsigned 64-bit decimal, or nil.
   (def arg-u64 ((tok str)) -> any (d/arg-u64 tok))
-  ;; Decimal float, or nil.
-  (def arg-f64 ((tok str)) -> any (d/arg-f64 tok))
   ;; Percent-decoded text, or nil for a bad escape.
   (def arg-str ((tok str)) -> any (d/arg-str tok))
   ;; Dtype code, or nil.
