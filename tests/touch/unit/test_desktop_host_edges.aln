@@ -1,0 +1,124 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/unit/test_desktop_host_edges.aln -- PPM block remainders, large clears and edit runs of touch.desktop_host.
+;;; Kept apart from test_desktop_host.aln, whose files are frozen Perf-Guard workloads.
+
+(import touch.proto_ids :as p)
+(import touch.codec :as cod)
+(import touch.desktop_host :as dh)
+(import result :as res)
+(import desktop_host_mods.support)
+(import desktop_host_mods.hardening)
+
+;; Check the RGBA channels of pixel (x, y) in a w pixel wide framebuffer.
+(def- need-rgba-px ((bs str) (w i64) (x i64) (y i64) (r i64) (g i64) (b i64) (a i64) (msg str)) -> i64
+  (let ((off (fx* (fx+ (fx* y w) x) 4)))
+    (need (and (= (byte bs off) r) (= (byte bs (fx+ off 1)) g)
+               (= (byte bs (fx+ off 2)) b) (= (byte bs (fx+ off 3)) a))
+          msg)))
+
+;; Build n bytes b(i) = (37 i + 11) mod 256 so that every PPM channel has a position-dependent value.
+(def- ramp ((n i64) (acc (list str))) -> str
+  (if (= n 0) (bytes-concat acc) (ramp (fx- n 1) (cons (bytes-byte (fxand (fx+ (fx* 37 (fx- n 1)) 11) 255)) acc))))
+
+;; Reference PPM payload: drop every fourth byte of the first npix RGBA pixels.
+(def- ref-rgb ((rgba str) (npix i64) (acc (list str))) -> str
+  (if (= npix 0) (bytes-concat acc)
+    (ref-rgb rgba (fx- npix 1) (cons (sub rgba (fx* (fx- npix 1) 4) (fx+ (fx* (fx- npix 1) 4) 3)) acc))))
+
+;; Compare desktop-rgba->ppm with the reference for widths w..1 at heights 1 and 3, with and without spare input.
+(def- check-ppm-widths ((w i64)) -> i64
+  (if (= w 0) 0
+    (let* ((rgba (ramp (fx* w 12) nil))
+           (want1 (cat "P6\n" (str w) " 1\n255\n" (ref-rgb rgba w nil)))
+           (want3 (cat "P6\n" (str w) " 3\n255\n" (ref-rgb rgba (fx* w 3) nil))))
+      (need (match (dh/desktop-rgba->ppm w 1 rgba) ((res/Ok p1) (equal p1 want1)) ((res/Err _) nil))
+            (cat "ppm " (str w) "x1 matches reference with spare input"))
+      (need (match (dh/desktop-rgba->ppm w 3 rgba) ((res/Ok p3) (equal p3 want3)) ((res/Err _) nil))
+            (cat "ppm " (str w) "x3 matches reference"))
+      (check-ppm-widths (fx- w 1)))))
+
+;; True iff every pixel of bs repeats the 4-byte pattern px.
+(def- all-px? ((bs str) (px str) (off i64)) -> bool
+  (or (>= off (len bs)) (and (string-eq-at bs off px) (all-px? bs px (fx+ off 4)))))
+
+;; Verify PPM packing at every block remainder, large clears, and truncation (not floor) of negative q4 text origins.
+(def- test-ppm-raster-edges () -> i64
+  (check-ppm-widths 21)
+  (let* ((white (match (dh/desktop-render-rgba (dh/empty-desktop-tree) 131 97 305419896) ((res/Ok bs) bs) ((res/Err _) "")))
+         (h0 (must-init (counter-spec) (dh/default-desktop-callbacks) 0 "edge init"))
+         (h1 (must-patch-ok h0
+               (enc-bp (p/AMBP-FLAG-FULL-RESET) 1 1
+                       (list (cod/BpCreate 1 (p/AM-VIEW-TEXT)) (cod/BpSetRoot 1) (cod/BpSetFrame 1 -24 -24 320 320)
+                             (cod/BpSetPropStr 1 (p/AM-PROP-TEXT) "x")))
+               "negative origin text patch ok"))
+         (bar (match (dh/desktop-render-rgba (dh/desktophost-shadow h1) 12 16 255) ((res/Ok bs) bs) ((res/Err _) ""))))
+    (need (= (len white) 50828) "131x97 clear has exact length")
+    (need (all-px? white (sub white 0 4) 0) "131x97 clear repeats one pixel past the 16 KiB copy chunk")
+    (need-rgba-px white 131 130 96 18 52 86 120 "131x97 clear last pixel")
+    ;; Origin -24/16 truncates to -1, so the 6 px bar spans x 3..8 and y 3..12.
+    (need-rgba-px bar 12 2 3 0 0 0 255 "bar starts after x=2")
+    (need-rgba-px bar 12 3 3 255 255 255 255 "bar top-left at (3,3)")
+    (need-rgba-px bar 12 8 12 255 255 255 255 "bar bottom-right at (8,12)")
+    (need-rgba-px bar 12 9 12 0 0 0 255 "bar ends before x=9")
+    (need-rgba-px bar 12 3 2 0 0 0 255 "bar starts below y=2")
+    0))
+
+;; True iff desktop-validate-patch rejects the ops with AM-ERR-INVALID.
+(def- ops-invalid? ((h (dh/DesktopHost CounterState i64)) (flags i64) (ops (list cod/BpOp))) -> bool
+  (match (dh/desktop-validate-patch h (enc-bp flags 1 2 ops)) ((res/Err e) (= e (p/AM-ERR-INVALID))) ((res/Ok _) nil)))
+
+;; Commit 1 -> (2 3) where node 3 aliases node 2, so that both list node 4 as a child.
+(def- shared-child-host ((h0 (dh/DesktopHost CounterState i64))) -> (dh/DesktopHost CounterState i64)
+  (let* ((vs (p/AM-VIEW-VSTACK))
+         (h1 (must-patch-ok h0
+               (enc-bp (p/AMBP-FLAG-FULL-RESET) 1 1
+                       (list (cod/BpCreate 1 vs) (cod/BpCreate 2 vs) (cod/BpCreate 3 vs) (cod/BpCreate 4 vs) (cod/BpInsertChild 1 2 0)
+                             (cod/BpInsertChild 1 3 1) (cod/BpInsertChild 2 4 0) (cod/BpSetRoot 1)))
+               "shared child base tree ok"))
+         (ns (dh/desktoptree-nodes (dh/desktophost-shadow h1))) (n2 (get ns 2)))
+    (dh/desktop-host-set-committed h1 (dh/make-desktoptree (if (null n2) ns (put ns 3 n2)) 1 t 1 1))))
+
+;; Verify runs of edits to one node: last write wins, structural ops inside a run see earlier edits, bad edits reject.
+(def- test-patch-edit-runs () -> i64
+  (let* ((h0 (must-init (counter-spec) (dh/default-desktop-callbacks) 0 "run init"))
+         (fr (p/AMBP-FLAG-FULL-RESET)) (tx (p/AM-PROP-TEXT)) (nk (p/AM-PROP-NATIVE-KIND)) (bg (p/AM-PROP-BG-RGBA))
+         (h1 (must-patch-ok h0
+               (enc-bp fr 1 1 (list (cod/BpCreate 1 (p/AM-VIEW-VSTACK)) (cod/BpSetPropStr 1 tx "a") (cod/BpSetPropI32 1 bg -1)
+                                    (cod/BpCreate 2 (p/AM-VIEW-NATIVE)) (cod/BpSetFrame 2 1 2 3 4) (cod/BpSetPropStr 2 nk "k")
+                                    (cod/BpSetPropI32 2 bg 7) (cod/BpSetFrame 1 0 0 64 64) (cod/BpInsertChild 1 2 0)
+                                    (cod/BpSetPropStr 1 tx "b") (cod/BpUnsetProp 1 bg) (cod/BpBindEvent 1 (p/AM-EV-TAP) 9)
+                                    (cod/BpSetRoot 1) (cod/BpSetFrame 1 5 6 70 80)))
+               "interleaved runs ok"))
+         (tr (dh/desktophost-shadow h1))
+         (h2 (dh/desktop-host-set-committed h1 tr))
+         (cut (dh/desktop-host-set-committed h1 (dh/make-desktoptree (del (dh/desktoptree-nodes tr) 2) 1 t 1 1))))
+    (match (dh/desktop-find-node tr 1)
+      ((res/None) (need nil "node 1 missing"))
+      ((res/Some n)
+       (need (and (equal (dh/desktopnode-text n) "b") (= (dh/desktopnode-bg-rgba n) 0) (= (dh/desktopnode-tap-handler n) 9)
+                  (= (dh/desktopnode-x-q4 n) 5) (= (dh/desktopnode-h-q4 n) 80) (equal (dh/desktopnode-children n) (list 2)))
+             "node 1 keeps the last edit of every run and its child")))
+    (match (dh/desktop-find-node tr 2)
+      ((res/None) (need nil "node 2 missing"))
+      ((res/Some n)
+       (need (and (equal (dh/desktopnode-native-kind n) "k") (= (dh/desktopnode-bg-rgba n) 7) (= (dh/desktopnode-w-q4 n) 3)
+                  (= (dh/desktopnode-parent-id n) 1))
+             "node 2 keeps edits on both sides of NATIVE_KIND")))
+    (need (ops-invalid? h2 0 (list (cod/BpSetFrame 1 0 0 1 1) (cod/BpUnsetProp 1 nk) (cod/BpSetFrame 1 0 0 2 2)))
+          "bad edit inside a run rejects the patch")
+    (need (ops-invalid? h2 0 (list (cod/BpSetFrame 1 0 0 1 1) (cod/BpSetFrame 3 0 0 1 1))) "edit of a missing node rejects the patch")
+    (need (ops-invalid? h2 0 (list (cod/BpSetPropStr 1 nk "k"))) "NATIVE_KIND on a non-native node rejects the patch")
+    (need (ops-invalid? h2 0 (list (cod/BpSetFrame 2 0 0 1 1) (cod/BpDestroy 2) (cod/BpSetFrame 2 0 0 1 1)))
+          "edit after destroy rejects the patch")
+    (need (ops-invalid? cut 0 (list (cod/BpSetRoot 1))) "structural op revalidates a tree with a dangling child")
+    (need (ops-invalid? h0 fr (list (cod/BpCreate 1 (p/AM-VIEW-NATIVE)) (cod/BpSetRoot 1))) "native node without a kind rejects the patch")
+    (need (ops-invalid? (shared-child-host h0) 0 (list (cod/BpSetRoot 1))) "structural op rejects a child shared by two parents")
+    (must-patch-ok cut (enc-bp 0 1 2 (list (cod/BpSetPropStr 1 tx "c") (cod/BpScrollTo 2 5 1))) "non-structural ops skip the tree walk")
+    0))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 !io
+  (test-ppm-raster-edges)
+  (test-patch-edit-runs)
+  (print "[PASS] test_desktop_host_edges: PPM block remainders, large clears, negative origins, edit runs, shared children")
+  0)
