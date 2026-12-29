@@ -1150,7 +1150,11 @@
       (bin-cmd d "--lib-dir lib -O2 --strict-types " "tests/browser/test_browser_render_math.aln" "trm" "--call main" "")))
     (job-timed tmp 3 "g04-w12a-full-w12a" (lambda ((d str)) -> str (w10-full-cmd d 0)))
     (job-timed tmp 3 "g04-w12a-full-full" (lambda ((d str)) -> str (w10-full-cmd d 1)))
-    (job-in tmp 3 "g04-js-web-apis" (lambda ((d str)) -> str (js-web-apis-cmd d)))))
+    (job-in tmp 3 "g04-js-web-apis" (lambda ((d str)) -> str (js-web-apis-cmd d)))
+    (job-in tmp 4 "g04-js-collections" (lambda ((d str)) -> str
+      (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/js/test_js_collections.aln --bin "
+           d "/tjc && out=$(" d "/tjc) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qxF 'PASS browser.js_collections assertions=95' || exit 1; done && "
+           "./build/alien --check-only --caps none --strict-types --lib-dir lib --file lib/browser/js_mods/js_collections.aln")))))
 
 ;; The Wasm32 bundles more than one gate reads, each built once in the first phase. The image decoder used to be
 ;; built again, byte for byte, inside gate 23, and the demo race used to compile the shell bundle for itself part
