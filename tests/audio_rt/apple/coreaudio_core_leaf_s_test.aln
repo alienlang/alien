@@ -77,23 +77,24 @@
 (def- leaf-mutations () -> (list (list str))
   (list (list "closed valid block stays audible" "(or (= err -50) (= act 4))" "(= err -50)")
         (list "bad list keeps its valid channels" "(or (= err -50) (= act 4))" "(= act 4)")
-        (list "closed valid block isn't flagged silent" "(if (= act 4) (call-leaf ca-silence flags 1))" "")
+        (list "closed valid block isn't flagged silent" "(ptr-put-u32! flags 0 (bit-or (ptr-load-u32 flags 0) 16))" "(return err)")
         (list "held context reports success" "(if (= err 0) -10863 err)" "err")
-        (list "unready callback isn't counted" "(progn (call-leaf ca-stat-add ctx (offsetof shim_stats callbacks_rejected_unready) 1) (return -10863))"
+        (list "unready callback isn't counted" "(progn (call-leaf ca-count st (offsetof shim_stats callbacks_rejected_unready)) (return -10863))"
               "(return -10863)")
-        (list "full-size callback is oversized" "(> frames (field-get adsp_ca_ctx h_max ctx))" "(>= frames (field-get adsp_ca_ctx h_max ctx))")
-        (list "oversized block counts as bad buffers" "(if (!= oversized 0) (offsetof shim_stats callbacks_oversized)"
-              "(if (= oversized 2) (offsetof shim_stats callbacks_oversized)")
-        (list "invalid callback leaves no gap" "callbacks_bad_buffers)) 1)\n          (call-leaf ca-mark-gap ctx)" "callbacks_bad_buffers)) 1)")
+        (list "full-size callback is oversized" "(<= frames h_max)" "(< frames h_max)")
+        (list "oversized block counts as bad buffers" "(if (= err -10874) (offsetof shim_stats callbacks_oversized)"
+              "(if (= err 2) (offsetof shim_stats callbacks_oversized)")
+        (list "invalid callback leaves no gap" "callbacks_bad_buffers)))\n        (call-leaf ca-mark-gap ctx)" "callbacks_bad_buffers)))")
         (list "invalid timestamp counts" "(!= (bit-and (field-get adsp_ca_timestamp flags rec 0) 1) 0)" "(!= (field-get adsp_ca_timestamp flags rec 0) 0)")
         (list "timestamp jump counts as a chunk error" "(offsetof shim_stats ts_discontinuities)" "(offsetof shim_stats chunk_errors)")
         (list "failed callback renders" "(if (!= status 0) (return -1))" "")
         (list "empty callback invents a gap" "(if (!= gap 0) (call-leaf ca-mark-gap ctx))" "(call-leaf ca-mark-gap ctx)")
         (list "empty callback drops its gap" "(if (!= gap 0) (call-leaf ca-mark-gap ctx))" "")
-        (list "capture gap isn't marked" "(if (= cap 0) (call-leaf ca-mark-gap ctx))" "")
-        (list "partial capture counts as usable" "(= mask all)" "(!= mask 0)")
+        (list "capture gap isn't marked" "(set! mask 0) (call-leaf ca-mark-gap ctx)" "(set! mask 0)")
+        (list "partial capture counts as usable" "(!= mask (- (shl 1 chans) 1))" "(= mask 0)")
+        (list "validity bus works without a list" "(or (= addr 0) (!= mask" "(or (= addr 1) (!= mask")
         (list "gap doesn't reach the validity bus" "(if (!= gap 0) 4 0)" "0")
-        (list "unusable capture reaches the kernel" "(return (if (!= cap 0) mask 0))" "(return mask)")
+        (list "unusable capture reaches the kernel" "(set! cap 0) (set! mask 0)" "(set! cap 0)")
         (list "validity bus counts as audio" "(bit-and (- ci 1) 4294967295)" "ci")
         (list "chunk ignores the kernel limit" "(if (> rem limit) limit rem)" "rem")
         (list "chunk tables stay at the first frame" "(bit-or done (shl mask 32))" "(shl mask 32)")
@@ -101,7 +102,7 @@
         (list "masked silencing writes nothing" "(while (< i frames) (ptr-put-u32! p i 0)" "(while (< i start) (ptr-put-u32! p i 0)")
         (list "failed chunk erases rendered frames" "ctx)) 1) done frames)" "ctx)) 1) 0 frames)")
         (list "failed chunk leaves no gap" "done frames)\n      (call-leaf ca-mark-gap ctx)" "done frames)")
-        (list "rendered frames aren't counted" "(call-leaf ca-stat-add ctx (offsetof shim_stats frames_rendered) done)" "")
+        (list "rendered frames aren't counted" "(atomic-xadd-u64! st (offsetof shim_stats frames_rendered) done :relaxed)" "(return)")
         (list "context has no room for the extra outputs" "(* (- co spk) (* h_max 4))" "0")
         (list "scratch spans overlap" "(+ zero (* span 2))" "(+ zero span)")
         (list "teardown drops the retired context" "(field-put! adsp_ca_manager retired_ctx mgr old)" "")
@@ -117,10 +118,11 @@
         (list "missing stop operation gets called" "(= (field-get adsp_ca_manager stop_unit mgr) 0)" "(= 0 1)")
         (list "destruction keeps the slab" "(t 8)))))" "(t 0)))))")
         (list "failed manager restarts" "(if (!= (field-get adsp_ca_manager failed mgr) 0) (return -1))" "")
-        (list "stray word after the action flags" "(if (ptr-null? flags) (return))"
-              "(if (ptr-null? flags) (return)) (ptr-put-u32! flags 1 2779096485)" ": guard after action flags at ")
-        (list "stray count after the stats" "(atomic-xadd-u64! st (shr off 3) d :relaxed)"
-              "(atomic-xadd-u64! st (shr off 3) d :relaxed) (atomic-xadd-u64! st 12 1 :relaxed)" ": guard after stats at ")
+        (list "stray word after the action flags" "(if (not (ptr-null? flags))\n"
+              "(if (not (ptr-null? flags)) (ptr-put-u32! flags 1 2779096485))\n  (if (not (ptr-null? flags))\n" ": guard after action flags at ")
+        (list "stray count after the stats" "(atomic-xadd-u64! st (offsetof shim_stats frames_rendered) done :relaxed)"
+              "(let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf ca-as-u32 (+ (field-get adsp_ca_ctx stats ctx) 96)) (atomic-xadd-u64! st (offsetof shim_stats frames_rendered) done :relaxed) (ptr-put-u32! p 0 1))"
+              ": guard after stats at ")
         (list "stray word after the last channel" "(let ((i i64 start))" "(let ((i i64 start)) (if (= c 31) (ptr-put-u32! p 16 1))"
               ": guard after audio at ")))
 

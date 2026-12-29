@@ -16,7 +16,8 @@
   ((ctx c-ptr) (st c-ptr) (sn i64) (ts c-ptr) (in c-ptr) (frames u32) (status i32) (gap i32)) -> i64)
 (extern-c chunk "guard_adsp_s_cac_chunk"
   ((ctx c-ptr) (in c-ptr) (io c-ptr) (ins c-ptr) (outs c-ptr) (mask u32) (done u32) (frames u32)) -> u32)
-(extern-c finish "guard_adsp_s_cac_finish" ((ctx c-ptr) (io c-ptr) (flags c-ptr) (done u32) (frames u32)) -> void)
+(extern-c finish "guard_adsp_s_cac_finish"
+  ((ctx c-ptr) (st c-ptr) (sn i64) (io c-ptr) (flags c-ptr) (done u32) (frames u32)) -> void)
 (extern-c mgr-next "guard_adsp_s_cac_mgr_next" ((mgr c-ptr) (run c-ptr) (step i32) (rc i32)) -> i32)
 
 ;; The objects the leaves receive: a context, its counters, the action flags, a buffer list with 32 descriptors
@@ -145,7 +146,7 @@
   (let* ((ctx (ctx-p p)) (st (stats-p p)) (ts (time-p p)) (bus (valid-p p))
          (time (mod i 6)) (has (mod (fx/ i 6) 2)) (gap (mod (fx/ i 12) 2)) (kind (mod (fx/ i 24) 4))
          (frames (at (vec 8 0 1 5) (mod (fx/ i 96) 4))) (status (at (vec 0 0 -50 0 -10874) (mod (fx/ i 5) 5)))
-         (in (mod (fx* i 5) (if (= has 1) 32 33))) (odd (if (and (= kind 1) (> in 0)) (mod i in) -1))
+         (in (mod (fx* (fx+ i (fx/ i 96)) 5) (if (= has 1) 32 33))) (odd (if (and (= kind 1) (> in 0)) (mod i in) -1))
          (present (not (= (mod i 7) 0))) (word (mod (fx/ i 3) 4))
          (jump (bit (= time 4))) (lost (or (= gap 1) (= jump 1)))
          (run (and (= status 0) (> frames 0)))
@@ -181,19 +182,21 @@
   (or (= c 32)
       (and (= (ffi-read-i64 tab (fx* c 8)) (if (< c n) (want c) 6510615555426900570)) (table-ok? tab n want (fx+ c 1)))))
 
-;; One chunk's length and channel tables. Inputs outside the mask read zeros, the validity bus comes last, and outputs
-;; past the speakers go to their own spans of the scratch buffer.
+;; One chunk's length and channel tables. The input list may be missing or have no descriptors. Inputs outside the mask
+;; read zeros, the validity bus comes last, and outputs past the speakers go to their own spans of the scratch buffer.
 (def- chunk-case? ((p int) (i i64)) -> bool !ffi
   (let* ((ctx (ctx-p p)) (has (mod i 2)) (in (mod (fx* i 5) (if (= has 1) 32 33)))
          (spk (fx+ 1 (mod (fx* i 3) 32))) (co (fx+ spk (mod (fx/ i 3) (fx- 33 spk))))
          (limit (at (vec 1 3 4096) (mod i 3))) (frames (at (vec 8 0 1 5) (mod (fx/ i 3) 4))) (done (mod (fx/ i 5) 9))
          (mask (mod (fx* i 40503) (fxshl 1 in))) (off (fx* done 4)) (none (= (mod i 5) 0))
+         (list-in (cond ((not none) (list-p p)) ((= (mod i 2) 0) 0) (t (time-p p))))
          (left (fx- frames done)) (idle (<= left 0)))
     (ffi-memset ctx 90 280) (ffi-memset (ins-p p) 90 256) (ffi-memset (outs-p p) 90 256)
     (fill-list p 32 frames -1 0)
     (write-fields! ffi-write-i32 ctx (12 8) (16 spk) (20 (fx+ in has)) (24 co) (28 has) (192 limit))
     (write-fields! ffi-write-i64 ctx (200 11000) (208 12000) (216 13000))
-    (and (= (chunk ctx (if none 0 (list-p p)) (list-p p) (ins-p p) (outs-p p) (if none 0 mask) done frames)
+    (write-fields! ffi-write-i64 (time-p p) (0 32) (8 0))
+    (and (= (chunk ctx list-in (list-p p) (ins-p p) (outs-p p) (if none 0 mask) done frames)
             (cond (idle 0) ((> left limit) limit) (t left)))
          (table-ok? (ins-p p) (if idle 0 (fx+ in has))
            (lambda ((c i64)) -> int
@@ -218,7 +221,7 @@
     (fill-list p spk frames odd 1)
     (write-fields! ffi-write-i32 ctx (0 word) (16 spk))
     (ffi-write-i64 ctx 256 (if present st 0)) (ffi-write-i32 flags 0 flags0)
-    (finish ctx (list-p p) fp done frames)
+    (finish ctx (if present st 0) (if present 96 0) (list-p p) fp done frames)
     (and (= (ffi-read-u32 ctx 0) (with-gap word short))
          (= (ffi-read-u32 flags 0)
             (cond ((= fp 0) flags0) ((= (fxand flags0 16) (if (= done 0) 16 0)) flags0) (t (fxxor flags0 16))))
