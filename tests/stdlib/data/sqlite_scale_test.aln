@@ -11,9 +11,9 @@
 ;;; (40 KiB WITHOUT ROWID, 20,000 nested parentheses, a 100,000-digit DEFAULT, 40,000 columns) each open within
 ;;; 50 ms. (3) The head-to-head benchmark: a 100,000-row table (INTEGER
 ;;; PRIMARY KEY, int, real, text) built by Python's sqlite3, timed for a full scan (materialized rows and cursor
-;;; folds) and 10,000 random rowid lookups against C SQLite through a C harness (gcc, sqlite3.h, -lsqlite3) and
-;;; Python's sqlite3; both sides must produce identical checksums. Missing python3, gcc or SQLite headers print
-;;; [SKIP] for that part only.
+;;; folds) and 10,000 random rowid lookups against C SQLite through a native Alien-S host (sqlite_bench.als, linked by
+;;; a C compiler with -lsqlite3) and Python's sqlite3; both sides must produce identical checksums. Missing python3, C
+;;; compiler or SQLite headers print [SKIP] for that part only.
 ;;; Run (binary): alien -O2 --strict-types --lib-dir lib --file tests/stdlib/data/sqlite_scale_test.aln --bin T; T --call main
 ;;;   --file-arg tests/data/sqlite/fixture.db --file-arg tests/data/sqlite/wal.db --file-arg tests/data/sqlite/wal.db-wal
 ;;;   --file-arg tests/data/sqlite/utf16be.db --file-arg tests/data/sqlite/regress.db
@@ -345,32 +345,7 @@
                      "")
                "\n"))
 
-;; C harness timing SELECT rowid, a, b, c FROM t and 10,000 prepared rowid lookups (best of the given runs),
-;; with process CPU time and peak RSS.
-(def- c-bench () -> str
-  (string-join
-    (list "#include <sqlite3.h>" "#include <stdio.h>" "#include <stdlib.h>" "#include <time.h>" "#include <sys/resource.h>"
-          "static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }"
-          "int main(int argc, char **argv) {"
-          "  sqlite3 *db; sqlite3_stmt *st; int reps = atoi(argv[2]); long long acc = 0, lacc = 0; double bs = 1e9, bl = 1e9;"
-          "  if (sqlite3_open_v2(argv[1], &db, SQLITE_OPEN_READONLY, 0) != SQLITE_OK) return 2;"
-          "  for (int r = 0; r < reps; r++) {"
-          "    double t0 = now(); acc = 0;"
-          "    sqlite3_prepare_v2(db, \"SELECT rowid, a, b, c FROM t\", -1, &st, 0);"
-          "    while (sqlite3_step(st) == SQLITE_ROW) { long long a = sqlite3_column_int64(st, 1); double b = sqlite3_column_double(st, 2);"
-          "      (void)sqlite3_column_text(st, 3); acc += a + sqlite3_column_bytes(st, 3) + (b > 0.0 ? 2 : 1); }"
-          "    sqlite3_finalize(st); double t1 = now(); if (t1 - t0 < bs) bs = t1 - t0;"
-          "    unsigned long long x = 12345; lacc = 0; double t2 = now();"
-          "    sqlite3_prepare_v2(db, \"SELECT rowid, a, b, c FROM t WHERE rowid = ?\", -1, &st, 0);"
-          "    for (int i = 0; i < 10000; i++) { x = (x * 25214903917ULL + 11ULL) & 281474976710655ULL;"
-          "      sqlite3_bind_int64(st, 1, (long long)((x >> 16) % 100000) + 1);"
-          "      if (sqlite3_step(st) == SQLITE_ROW) lacc += sqlite3_column_int64(st, 1) + sqlite3_column_bytes(st, 3); sqlite3_reset(st); }"
-          "    sqlite3_finalize(st); double t3 = now(); if (t3 - t2 < bl) bl = t3 - t2; }"
-          "  struct rusage ru; getrusage(RUSAGE_SELF, &ru);"
-          "  printf(\"C acc=%lld scan_ms=%.3f lacc=%lld lookup_ms=%.3f cpu_ms=%.1f rss_kb=%ld\\n\", acc, bs * 1e3, lacc, bl * 1e3,"
-          "         (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1e3 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e3, ru.ru_maxrss);"
-          "  sqlite3_close(db); return 0; }" "")
-    "\n"))
+;; The timed native SQLite reference lives in sqlite_bench.als. Its executable entry only formats the results.
 
 ;; Value of "key=" in a line of key=value fields ("" when absent).
 (def- field ((s str) (key str)) -> str
@@ -394,7 +369,7 @@
   (let ((a (sq/sqlite-cursor-int cu 1 0)))
     (fx+ acc (fx+ (if (fixnump a) a 0) (fx+ (sq/sqlite-cursor-bytes cu 3) (if (f64> (sq/sqlite-cursor-real cu 2 0.0) 0.0) 2 1))))))
 
-;; 10,000 lookups with the C harness's generator; returns the checksum.
+;; 10,000 lookups with the native SQLite host's generator; returns the checksum.
 (def- lookups ((db sq/SqliteDb) (i i64) (x i64) (acc i64)) -> i64
   (if (fx>= i 10000) acc
     (let* ((x2 (th/lcg48 x)) (key (fx+ (fxmod (fxshr x2 16) 100000) 1)))
@@ -447,30 +422,32 @@
                (print (cat "  | engine | full scan ms | 10k lookups ms | notes |"))
                (print (cat "  | sqlite cursor fold | " (ms2 cs) " | " (ms2 ls) " | open " (ms2 (fx- t2 t1)) " ms after a " (ms2 (fx- t1 t0)) " ms mmap; peak RSS " (str (vmhwm)) " KiB |"))
                (print (cat "  | sqlite materialized rows | " (ms2 rs) " | " (ms2 ls) " | every value allocated |"))
-               (if (equal c-line "") (print "  | C SQLite | [SKIP] | [SKIP] | gcc or sqlite3.h not available |")
+               (if (equal c-line "") (print "  | C SQLite | [SKIP] | [SKIP] | C compiler or SQLite not available |")
                  (print (cat "  | C SQLite (sqlite3_step/column) | " (field c-line "scan_ms") " | " (field c-line "lookup_ms") " | cpu " (field c-line "cpu_ms") " ms, peak RSS " (field c-line "rss_kb") " KiB |")))
                (if (equal py-line "") (print "  | Python sqlite3 | [SKIP] | [SKIP] | |")
                  (print (cat "  | Python sqlite3 | " (field py-line "scan_ms") " | " (field py-line "lookup_ms") " | |")))
                (print (cat "  checksums " (if same "identical" "DIFFER") ": scan " (str ra) " lookups " (str la)))
                (and same (fx< cs 500000000) (fx< rs 500000000) (fx< ls 500000000))))))))))
 
-;; Builds the benchmark database with Python, compiles the C harness, and runs the comparison.
+;; Builds the database with Python and the verified native oracle, then preserves the exact checksum comparison.
 (def- bench-gate () -> bool (!io !fs !exec)
   (let ((py (find-python)) (dir (sh/mktemp-dir "sqlite_bench")))
     (cond ((null dir) (progn (print "[FAIL] sqlite bench: no temporary directory") nil))
           ((or (null py) (not (fx= (at (sh/exec-cmd (list py "-c" "import sqlite3") "") 0) 0)))
            (progn (print "[SKIP] sqlite head-to-head benchmark: python3 with sqlite3 not found") (sh/rm-rf dir) t))
-          (t (let* ((dbp (cat dir "/bench.db")) (script (cat dir "/build.py")) (csrc (cat dir "/bench.c")) (cbin (cat dir "/bench_c")))
+          (t (let* ((dbp (cat dir "/bench.db")) (script (cat dir "/build.py")) (cbin (cat dir "/bench_native")))
                (write-file script (py-build))
-               (write-file csrc (c-bench))
                (let* ((pr (sh/exec-cmd (list py script dbp) ""))
-                      (gcc (sh/which "gcc"))
-                      (built (and (not (null gcc)) (fx= (at (sh/exec-cmd (list gcc "-O2" "-o" cbin csrc "-lsqlite3") "") 0) 0)))
+                      (build (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/otel"
+                                               "tests/stdlib/data/sqlite_bench_build.aln" cbin) ""))
+                      (built (fx= (at build 0) 0))
+                      (skipped (fx= (at build 0) 77))
                       (cr (if built (sh/exec-cmd (list cbin dbp "7") "") (vec 1 "" "")))
                       (c-line (if (and built (fx= (at cr 0) 0)) (cat " " (at cr 1)) ""))
                       (py-line (if (fx= (at pr 0) 0) (cat " " (at pr 1)) "")))
-                 (if built nil (print "[SKIP] sqlite C harness: gcc, sqlite3.h or libsqlite3 not available"))
-                 (let ((ok (and (sh/file-p dbp) (alien-bench dbp c-line py-line))))
+                 (if skipped (print (at build 1)) nil)
+                 (if (and (not built) (not skipped)) (print-err (cat "[FAIL] sqlite oracle build: " (at build 2))) nil)
+                 (let ((ok (and (or skipped (and built (fx= (at cr 0) 0))) (sh/file-p dbp) (alien-bench dbp c-line py-line))))
                    (sh/rm-rf dir)
                    ok)))))))
 

@@ -1,0 +1,21 @@
+;;; Executable entry for the timed no-GC SQLite oracle. Output preserves the benchmark's key=value interface.
+(extern-c alloc "malloc" ((n u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c run-bench "sqlite_bench_run" ((path c-str) (scan c-str) (lookup c-str) (reps i64) (out c-ptr)) -> i64)
+
+;; Milliseconds rendered without changing checksums or rounding the timing gate.
+(def- ms ((ns int)) -> str
+  (let* ((us (/ ns 1000)) (fraction (str (mod us 1000))))
+    (cat (str (/ us 1000)) "." (cond ((fx= (len fraction) 1) "00") ((fx= (len fraction) 2) "0") (t "")) fraction)))
+;; Output is uninitialized and exactly 48 bytes, so Memcheck catches any unwritten result.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv))) (out (alloc 48)))
+    (if (or (not (fx= (length args) 2)) (= out 0)) (error "sqlite benchmark: expected DB REPS and output storage") nil)
+    (let ((rc (run-bench (car args) "SELECT rowid, a, b, c FROM t"
+                         "SELECT rowid, a, b, c FROM t WHERE rowid = ?" (car (parse-lisp (nth 1 args))) out)))
+      (if (fx= rc 0)
+        (print (cat "C acc=" (str (ffi-read-i64 out 0)) " scan_ms=" (ms (ffi-read-i64 out 16))
+                    " lacc=" (str (ffi-read-i64 out 8)) " lookup_ms=" (ms (ffi-read-i64 out 24))
+                    " cpu_ms=" (ms (* (ffi-read-i64 out 32) 1000)) " rss_kb=" (str (ffi-read-i64 out 40)))) nil)
+      (release out)
+      rc)))

@@ -1,0 +1,59 @@
+;;; Builds no-GC native hosts for the exported library ABI. Compiler overrides are validated by cabi_harness.
+(module lib_host_build
+  (import ml.cabi_harness :as ch)
+  (import sh :as sh)
+  (import str :as s)
+  (export cc cc-fault target compile-host link-host)
+
+  ;; Preserve shell quoting and flags. Explicit cc also works on a host that installs only gcc.
+  (def cc () -> (list str) (!fs-ro !exec !try)
+    (let ((raw (sh/getenv "CC")))
+      (if (not (stringp raw)) (ch/cc-command)
+        (match (ch/split-shell-words raw)
+          ((ch/WordsErr msg) (error (cat "invalid CC: " msg)))
+          ((ch/WordsOk words)
+           (if (null words) (error "invalid CC: empty compiler command")
+             (let ((exe (or (ch/resolve-exe-path (car words))
+                            (if (equal (car words) "cc") (ch/resolve-exe-path "gcc") nil))))
+               (if (null exe) (error (cat "CC executable not found: " (car words)))
+                 (cons exe (cdr words))))))))))
+  ;; "" when the compiler builds and links an empty program, else its diagnostics. A probe for an optional header or
+  ;; library runs this first, so a broken compiler is a failure and not a missing dependency. No C source is needed.
+  (def cc-fault ((cmd (list str)) (bin str)) -> str !exec
+    (let ((r (sh/exec-cmd (append cmd (list "-x" "c" "/dev/null" "-Wl,--defsym=main=0" "-o" bin)) "")))
+      (if (fx= (at r 0) 0) "" (cat "C compiler does not work: " (string-join cmd " ") " (rc=" (str (at r 0)) ") " (at r 2)))))
+  ;; Select the native object target explicitly.
+  (def target () -> str !exec (ch/host-target))
+  ;; External ABI contracts are supplied by this integrator, not inferred by the verifier.
+  (def compile-host ((src str) (obj str) (contracts str)) -> (vec any) (!fs-ro !exec)
+    (sh/exec-cmd (list "build/alien" "--file" src "--target" (target) "-O1" "--out-obj" obj
+                       "--allow-static-mut" "--allow-extern-leaf" contracts "--verify-ir") ""))
+  ;; Find all leaf signature dependencies in the ELF bytes without an optional symbol tool.
+  (def- name-end ((txt str) (i i64)) -> i64
+    (if (fx>= i (len txt)) i
+      (let ((c (byte txt i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                (and (fx>= c 97) (fx<= c 122)) (fx= c 95)) (name-end txt (fx+ i 1)) i))))
+  ;; Host modules call each other through host_* leaves. Their signature companions stay with the linker, which rejects
+  ;; a caller whose declaration differs from the definition.
+  (def- internal? ((sig str)) -> bool (fx= (string-find sig "xa_leafsig_host_" 0) 0))
+  ;; Each other companion stands for a C ABI outside the host modules (libc, the library exports or their guards).
+  (def- sigs ((txt str) (i i64) (acc (map str bool))) -> (map str bool)
+    (let ((p (string-find txt "xa_leafsig_" i)))
+      (if (fx< p 0) acc
+        (let* ((e (name-end txt p)) (sig (sub txt p e)))
+          (sigs txt e (if (internal? sig) acc (put acc sig t)))))))
+  ;; Combine imported signatures from all host modules.
+  (def- all-sigs ((objs (list str)) (acc (map str bool))) -> (map str bool) !fs-ro
+    (if (null objs) acc (all-sigs (cdr objs) (sigs (read-file (car objs)) 0 acc))))
+  ;; HIDDEN assignments cannot leak into a shared object's public exports.
+  (def- assignments ((xs (list str))) -> str
+    (if (null xs) "" (cat "HIDDEN(" (car xs) " = 0);\n" (assignments (cdr xs)))))
+  ;; Link native hosts, with explicit reserved ABI aliases and no C entry shim.
+  (def link-host ((cmd (list str)) (hosts (list str)) (inputs (list str)) (bin str) (aliases (list str)))
+      -> (vec any) (!fs !fs-ro !exec)
+    (let* ((script (cat bin ".ld"))
+           (_w (write-file script (cat "SECTIONS {\n" (assignments (map-keys (all-sigs hosts (map))))
+                                      "}\nINSERT AFTER .text;\n"))))
+      (sh/exec-cmd (append cmd (append hosts (append inputs
+        (append aliases (list (cat "-Wl,-T," script) "-lpthread" "-o" bin))))) ""))))
