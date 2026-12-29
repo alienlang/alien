@@ -7707,6 +7707,7 @@
         nil
         "ALL_TESTS_PASSED")
       (ra run-modes "jsonpath_wasi --strict-types --caps none" "tests/stdlib/formats/jsonpath_wasi_test.aln" strict "ALL_TESTS_PASSED" all)
+      (r run-marker-check "jsonpath bounded sibling-name hint work" ("build/alien-run" "--lib-dir" "lib" "tests/stdlib/formats/json/jsonpath_hint_work_test.aln" "--" alien) nil "JPATH_HINT_WORK_OK")
       (rat run-pure-wasm32-compact "jsonpath_wasi" "tests/stdlib/formats/jsonpath_wasi_test.aln") (rat run-pure-a64 "jsonpath" "tests/stdlib/formats/jsonpath_test.aln")
       (ra run-modes "jsonpath_dos query, copy and equality bombs within budget" "tests/stdlib/formats/jsonpath_dos_time.aln"
         ("--strict-types" "--caps" "io") "JPATH_DOS_OK" (o1 o2))
