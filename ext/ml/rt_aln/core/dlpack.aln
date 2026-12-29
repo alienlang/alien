@@ -1,0 +1,470 @@
+;;; ext/ml/rt_aln/core/dlpack.aln -- DLPack C-ABI export and import for the pure Alien ML runtime.
+;;;
+;;; This module builds the real DLPack descriptor structs in C memory, so a foreign consumer in
+;;; the same process sees exactly the bytes its own headers describe. It speaks both dialects
+;;; that matter: the unversioned DLManagedTensor (DLPack v0.8, the layout in
+;;; ext/ml/rt_ffi_api.h) and DLManagedTensorVersioned (DLPack v1.0, with its version word and
+;;; flags). core.dlpack_own documents both LP64 layouts and owns the descriptor reader and the
+;;; checks, so what this module exports and what the runtime imports follow the same rules.
+;;;
+;;; Exported buffers are pinned in a DlPinTable. It lives in C memory, because a deleter is a
+;;; static function that can only reach state through manager_ctx. Each exported buffer holds an
+;;; owner reference plus one reference per live descriptor. Releasing the owner while
+;;; descriptors are still out leaves a zombie pin: the buffer stays alive, new exports of that
+;;; key are refused, and the last descriptor's deleter runs the release callback. The table lock
+;;; and a claim word per descriptor make that callback run exactly once, even when the owner
+;;; release races a deleter or a deleter re-enters itself. Every table operation takes constant
+;;; time on average, because entries are found through a hash of their key.
+;;;
+;;; Limits. An ffi-callback trampoline in a standalone program returns without running on a
+;;; foreign thread it cannot attach to, so a consumer has to call the deleter from the main
+;;; thread, an Alien thread, or a thread attached to the library; elsewhere the pin and the
+;;; descriptor leak. Pins carry no fork stamp, so a deleter called in a forked child runs the
+;;; release callback there too. The freestanding core/dlpack_deleter.als planned in
+;;; docs/designs/ml/ext-ml-pure-alien-rt.md has to lift both limits before the runtime can use
+;;; this module. The tensor table does not know the pins either: its caller has to release the
+;;; owner reference instead of freeing the buffer. And this module does no CUDA IPC: a CUDA
+;;; export carries the device pointer and device id the caller hands it.
+;;;
+;;; Callers pass descriptors as raw pointers, so mappedness and lifetime stay caller
+;;; preconditions, as they are for every ffi-* builtin.
+
+(module core.dlpack
+  (export DlPinTable make-dlpintable dlpintable-ptr
+          DlPinStats dlpinstats-live-entries dlpinstats-live-exports dlpinstats-live-bytes
+          dlpinstats-zombies dlpinstats-total-exports dlpinstats-total-releases
+          dl-pin-table-make dl-pin-table-free! dl-pin-table-stats dl-pin-owner-release!
+          dlpack-export-tensor! dlpack-export-pinned! dlpack-export-versioned!
+          dlpack-import-tensor! dlpack-import-versioned!
+          dlpack-invoke-deleter! dlpack-invoke-versioned-deleter! dlpack-release-imported!)
+
+  (import core.error :only (rt-ok rt-err rt-ok?))
+  (import core.dlpack_own :as own)
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-sched-yield "sched_yield" () -> i32)
+
+  ;; A pin table handle: the address of its C block. The runtime owns one table and threads it
+  ;; through exports, which is also what keeps two runtimes from sharing pins. A release callback
+  ;; gets no table, so it can rebuild a handle from an address the runtime left for it.
+  (struct DlPinTable (ptr int))
+
+  ;; A snapshot of one pin table, read under its lock so the counters agree with each other.
+  (struct DlPinStats
+    (live-entries int)
+    (live-exports int)
+    (live-bytes int)
+    (zombies int)
+    (total-exports int)
+    (total-releases int))
+
+  ;; Bytes of the legacy DLManagedTensor: a 48-byte tensor, manager_ctx and deleter.
+  (def- managed-size () -> i64 64)
+
+  ;; Bytes of DLManagedTensorVersioned: version, manager_ctx, deleter and flags before the tensor.
+  (def- versioned-size () -> i64 80)
+
+  ;; One past the last address, the bound of every pointer a caller hands in.
+  (def- addr-space () -> int 18446744073709551616)
+
+  ;; Tag of export contexts, so a deleter can tell its own block from a foreign or corrupted
+  ;; manager_ctx and refuses to free what it does not own.
+  (def- dl-magic () -> int 1095787825)
+
+  ;; Turns a wire code and message in one text, the form the checks use, into (err . RtErr).
+  (def- fail ((text str)) -> (pair sym any)
+    (let ((i (string-find text " " 0)))
+      (rt-err (sub text 0 i) (sub text (fx+ i 1) (len text)))))
+
+  ;; The DLDataType triple (code bits lanes) for runtime dtype dt, which the export checks have
+  ;; already accepted. Bool travels as whole bytes, which is what the C runtime emits too.
+  (def- dl-dtype ((dt i64)) -> (list i64)
+    (case dt
+      (0 (list 2 32 1))
+      (1 (list 2 64 1))
+      (2 (list 0 32 1))
+      (3 (list 1 32 1))
+      (4 (list 0 64 1))
+      (5 (list 1 64 1))
+      (6 (list 6 8 1))
+      (7 (list 2 16 1))
+      (8 (list 4 16 1))
+      (else (list 1 8 1))))
+
+  ;; ---- The pin table ---------------------------------------------------------
+  ;; Header (88 B): +0 cap, +8 lock u32, +16 live entries, +24 live exports, +32 live bytes,
+  ;; +40 zombies, +48 total exports, +56 total releases, +64 releases in flight, +72 first free
+  ;; entry, +80 entries used so far.
+  ;; Entry (56 B): +0 key, +8 data, +16 release callback, +24 bytes, +32 owner live,
+  ;; +40 live exports, +48 next entry of its chain or of the free list.
+  ;; After the entries, one chain head (8 B) per entry, picked by a hash of the key. Links hold an
+  ;; entry index plus one, so 0 ends a list. A live descriptor keeps its entry in place, so the
+  ;; index in its context cannot come to name another buffer.
+
+  ;; Byte offset of entry i in a pin table block.
+  (def- entry-off ((i i64)) -> i64
+    (fx+ 88 (fx* i 56)))
+
+  ;; A 34-bit hash of the low 60 bits of key. Keys that differ in a few places only, such as the generations of one
+  ;; tensor handle or aligned addresses, still spread over all chains. The products stay below 2^60.
+  (def- key-hash ((key int)) -> i64
+    (let* (((k i64) (mod key 1152921504606846976))
+           (x (fx+ (fx* (fxand k 1073741823) 506952113) (fx* (fxshr k 30) 374761393))))
+      (fxshr (fx* (fxand (fxxor x (fxshr x 30)) 1073741823) 374761393) 25)))
+
+  ;; Byte offset of the chain head for key.
+  (def- head-off ((tbl int) (key int)) -> i64 !ffi
+    (let ((cap (ffi-read-i64-fx tbl 0)))
+      (fx+ (entry-off cap) (fx* (fxmod (key-hash key) cap) 8))))
+
+  ;; Takes the table lock. Critical sections are short and never call foreign code, so a yielding
+  ;; spin is plenty and keeps the block free of libc lock layout.
+  (def- table-lock ((tbl int)) -> i64 !ffi
+    (if (fx= (ffi-atomic-cas-u32! tbl 8 0 1) 0)
+      0
+      (progn (c-sched-yield) (table-lock tbl))))
+
+  ;; Releases the table lock with release ordering, publishing the edits made under it.
+  (def- table-unlock ((tbl int)) -> i64 !ffi
+    (ffi-atomic-store-rel-u32! tbl 8 0)
+    0)
+
+  ;; Adds delta to the word at offset off of a locked table.
+  (def- word-add ((tbl int) (off i64) (delta int)) -> i64 !ffi
+    (ffi-write-i64 tbl off (+ (ffi-read-i64 tbl off) delta))
+    0)
+
+  ;; The offset of the link that names the entry for key, starting from the link at off, or the
+  ;; offset of the empty link that ends the chain.
+  (def- find-link ((tbl int) (off i64) (key int)) -> i64 !ffi
+    (let ((i (fx- (ffi-read-i64-fx tbl off) 1)))
+      (if (or (fx< i 0) (= (ffi-read-i64 tbl (entry-off i)) key))
+        off
+        (find-link tbl (fx+ (entry-off i) 48) key))))
+
+  ;; Index of the entry for key in a locked table, or -1 when the key is not pinned.
+  (def- find-entry ((tbl int) (key int)) -> i64 !ffi
+    (fx- (ffi-read-i64-fx tbl (find-link tbl (head-off tbl key) key)) 1))
+
+  ;; Takes an entry off the free list, or the next one never used, or -1 when the table is full.
+  (def- take-entry ((tbl int)) -> i64 !ffi
+    (let ((free (fx- (ffi-read-i64-fx tbl 72) 1))
+          (used (ffi-read-i64-fx tbl 80)))
+      (cond
+        ((fx>= free 0) (ffi-write-i64 tbl 72 (ffi-read-i64 tbl (fx+ (entry-off free) 48))) free)
+        ((fx< used (ffi-read-i64-fx tbl 0)) (ffi-write-i64 tbl 80 (fx+ used 1)) used)
+        (t -1))))
+
+  ;; A pin table with room for cap distinct buffers: (ok . DlPinTable). Capacity is fixed so the
+  ;; block never moves under a descriptor that points into it through manager_ctx.
+  (def dl-pin-table-make ((cap i64)) -> (pair sym any) !ffi
+    (if (or (fx< cap 1) (fx> cap 32768))
+      (fail "ERR_INVALID_ARG pin table capacity must be 1..32768")
+      (let ((p (c-calloc 1 (fx+ (entry-off cap) (fx* cap 8)))))
+        (if (= p 0)
+          (fail "ERR_OOM pin table allocation failed")
+          (progn (ffi-write-i64 p 0 cap) (rt-ok (make-dlpintable p)))))))
+
+  ;; Frees an empty pin table; the handle must not be used afterwards. A table with live entries
+  ;; or zombies is refused, because outstanding descriptors still point into it, and so is one
+  ;; with a release callback in flight, because whoever called it touches the table again.
+  (def dl-pin-table-free! ((tbl DlPinTable)) -> (pair sym any) !ffi
+    (let ((p (dlpintable-ptr tbl)))
+      (table-lock p)
+      (let ((live (ffi-read-i64 p 16))
+            (flying (ffi-read-i64 p 64)))
+        (table-unlock p)
+        (cond
+          ((> flying 0) (fail "ERR_BUSY pin table has releases in flight"))
+          ((> live 0) (fail "ERR_BUSY pin table still holds live or zombie pins"))
+          (t (c-free p) (rt-ok nil))))))
+
+  ;; Counters of one table.
+  (def dl-pin-table-stats ((tbl DlPinTable)) -> DlPinStats !ffi
+    (let ((p (dlpintable-ptr tbl)))
+      (table-lock p)
+      (let ((s (make-dlpinstats (ffi-read-i64 p 16) (ffi-read-i64 p 24) (ffi-read-i64 p 32)
+                                (ffi-read-i64 p 40) (ffi-read-i64 p 48) (ffi-read-i64 p 56))))
+        (table-unlock p)
+        s)))
+
+  ;; Calls release(data, key), a void (*)(void*, int64_t). NULL means the caller keeps the buffer.
+  (def- call-release ((release int) (data int) (key int)) -> i64 !ffi
+    (if (not (= release 0)) (call-c-fn (c-fn (ptr i64) -> void) release data key))
+    0)
+
+  ;; Empties locked entry i, whose owner and exports are both gone, then unlocks the table and
+  ;; runs the release callback. Emptying it first means no second path can claim the buffer, and
+  ;; the in-flight count keeps the table alive until the callback has returned.
+  (def- release-entry! ((tbl int) (i i64)) -> i64 !ffi
+    (let* ((o (entry-off i))
+           (key (ffi-read-i64 tbl o))
+           (data (ffi-read-ptr tbl (fx+ o 8)))
+           (release (ffi-read-ptr tbl (fx+ o 16)))
+           (link (find-link tbl (head-off tbl key) key)))
+      (ffi-write-i64 tbl link (ffi-read-i64 tbl (fx+ o 48)))
+      (ffi-write-i64 tbl (fx+ o 48) (ffi-read-i64 tbl 72))
+      (ffi-write-i64 tbl 72 (fx+ i 1))
+      (word-add tbl 16 -1)
+      (word-add tbl 32 (- 0 (ffi-read-i64 tbl (fx+ o 24))))
+      (word-add tbl 56 1)
+      (word-add tbl 64 1)
+      (table-unlock tbl)
+      (call-release release data key)
+      (table-lock tbl)
+      (word-add tbl 64 -1)
+      (table-unlock tbl)))
+
+  ;; Drops the owner's reference to key. With descriptors still out this leaves a zombie and
+  ;; answers 'zombie; with none out it runs the release callback and answers 'released. A key
+  ;; the table does not hold is not an error the caller can fix, so it says 'absent.
+  (def dl-pin-owner-release! ((tbl DlPinTable) (key int)) -> (pair sym any) !ffi
+    (let ((p (dlpintable-ptr tbl)))
+      (table-lock p)
+      (let* ((i (find-entry p key))
+             (o (entry-off i)))
+        (cond
+          ((fx< i 0) (table-unlock p) (rt-ok 'absent))
+          ((= (ffi-read-i64 p (fx+ o 32)) 0)
+           (table-unlock p)
+           (fail "ERR_INVALID_ARG owner reference already released"))
+          ((> (ffi-read-i64 p (fx+ o 40)) 0)
+           (ffi-write-i64 p (fx+ o 32) 0)
+           (word-add p 40 1)
+           (table-unlock p)
+           (rt-ok 'zombie))
+          (t (release-entry! p i) (rt-ok 'released))))))
+
+  ;; Takes a free entry of a locked table for key, owner reference included, or answers -1. A free
+  ;; entry has no live exports, whether it is new or was released.
+  (def- new-entry ((tbl int) (key int) (data int) (on-delete int)) -> i64 !ffi
+    (let ((i (take-entry tbl))
+          (head (head-off tbl key)))
+      (if (fx< i 0)
+        -1
+        (let ((o (entry-off i)))
+          (ffi-write-i64 tbl o key)
+          (ffi-write-ptr tbl (fx+ o 8) data)
+          (ffi-write-ptr tbl (fx+ o 16) on-delete)
+          (ffi-write-i64 tbl (fx+ o 24) 0)
+          (ffi-write-i64 tbl (fx+ o 32) 1)
+          (ffi-write-i64 tbl (fx+ o 48) (ffi-read-i64 tbl head))
+          (ffi-write-i64 tbl head (fx+ i 1))
+          (word-add tbl 16 1)
+          i))))
+
+  ;; Adds one export reference for key to a locked table: (ok . entry index), or an error when
+  ;; the table is full, the key is a zombie, or the key already pins another buffer or callback.
+  ;; A later export may cover more of the buffer, so the entry keeps the largest byte count.
+  (def- pin-export ((tbl int) (key int) (data int) (on-delete int) (nbytes int)) -> (pair sym any) !ffi
+    (let* ((found (find-entry tbl key))
+           (i (if (fx>= found 0) found (new-entry tbl key data on-delete)))
+           (o (entry-off i)))
+      (cond
+        ((fx< i 0) (fail "ERR_TOO_LARGE pin table is full"))
+        ((= (ffi-read-i64 tbl (fx+ o 32)) 0)
+         (fail "ERR_INVALID_ARG buffer is a zombie pin and cannot be exported again"))
+        ((not (and (= (ffi-read-ptr tbl (fx+ o 8)) data) (= (ffi-read-ptr tbl (fx+ o 16)) on-delete)))
+         (fail "ERR_INVALID_ARG pin key already holds a different buffer"))
+        (t (let ((more (- nbytes (ffi-read-i64 tbl (fx+ o 24)))))
+             (if (> more 0) (progn (word-add tbl (fx+ o 24) more) (word-add tbl 32 more)))
+             (word-add tbl (fx+ o 40) 1)
+             (word-add tbl 24 1)
+             (word-add tbl 48 1)
+             (rt-ok i))))))
+
+  ;; ---- Export ---------------------------------------------------------------
+  ;; One allocation per descriptor holds the descriptor, its context, and room for eight shape
+  ;; and eight stride values, so the deleter has a single block to free.
+  ;; Context (48 B, right after the descriptor): +0 magic, +8 claimed u32, +16 table or NULL,
+  ;; +24 entry index, +32 data, +40 release callback. A pinned descriptor leaves the last two to
+  ;; its entry.
+
+  ;; Drops one export reference to entry i, and runs the release callback when this descriptor
+  ;; was the last thing that kept a zombie buffer alive.
+  (def- unpin-export ((tbl int) (i i64)) -> i64 !ffi
+    (table-lock tbl)
+    (let ((o (entry-off i)))
+      (word-add tbl (fx+ o 40) -1)
+      (word-add tbl 24 -1)
+      (cond
+        ((or (> (ffi-read-i64 tbl (fx+ o 40)) 0) (= (ffi-read-i64 tbl (fx+ o 32)) 1)) (table-unlock tbl))
+        (t (word-add tbl 40 -1) (release-entry! tbl i)))))
+
+  ;; The shared body of both deleters. The claim word makes a second call from inside the release
+  ;; callback a no-op, and the block is freed last, after that callback has had its chance to look
+  ;; at the buffer. The word lives in the block, so it cannot help a second call from another
+  ;; thread: as DLPack asks, a consumer calls the deleter once. A NULL descriptor or context is
+  ;; harmless: the first read of it raises, and the callback trampoline turns that into a plain
+  ;; return.
+  (def- deleter-body ((p int) (ctx int)) -> i64 !ffi
+    (cond
+      ((not (= (ffi-read-i64 ctx 0) (dl-magic))) 0)
+      ((not (fx= (ffi-atomic-cas-u32! ctx 8 0 1) 0)) 0)
+      (t (let ((tbl (ffi-read-ptr ctx 16)))
+           (if (= tbl 0)
+             (call-release (ffi-read-ptr ctx 40) (ffi-read-ptr ctx 32) 0)
+             (unpin-export tbl (ffi-read-i64-fx ctx 24)))
+           (c-free p)
+           0))))
+
+  ;; DLManagedTensor.deleter: the context pointer sits at +48 in the legacy layout.
+  (def- legacy-deleter ((p int)) -> i64 !ffi
+    (deleter-body p (ffi-read-ptr p 48)))
+
+  ;; DLManagedTensorVersioned.deleter: the context pointer sits at +8 in the v1.0 layout.
+  (def- versioned-deleter ((p int)) -> i64 !ffi
+    (deleter-body p (ffi-read-ptr p 8)))
+
+  ;; Writes xs as int64 values from offset off on.
+  (def- write-i64s ((base int) (off i64) (xs (list int))) -> i64 !ffi
+    (if (null xs)
+      0
+      (progn (ffi-write-i64 base off (car xs)) (write-i64s base (fx+ off 8) (cdr xs)))))
+
+  ;; Fills the DLTensor at base + off, with its shape at shape-off and its strides 64 bytes
+  ;; later. A scalar gets a NULL shape and nil strides stay NULL, which consumers read as
+  ;; compact. The block starts zeroed, so byte_offset and the padding are already 0.
+  (def- fill-tensor ((base int) (off i64) (shape-off i64) (data int) (dt i64) (shape (list int))
+                     (strides (list int)) (device-type i64) (device-id i64)) -> i64 !ffi
+    (let ((d (dl-dtype dt)))
+      (ffi-write-ptr base off data)
+      (ffi-write-i32 base (fx+ off 8) device-type)
+      (ffi-write-i32 base (fx+ off 12) device-id)
+      (ffi-write-i32 base (fx+ off 16) (len shape))
+      (ffi-write-u8 base (fx+ off 20) (nth 0 d))
+      (ffi-write-u8 base (fx+ off 21) (nth 1 d))
+      (ffi-write-u16 base (fx+ off 22) (nth 2 d))
+      (if (not (null shape)) (ffi-write-ptr base (fx+ off 24) (+ base shape-off)))
+      (if (not (null strides)) (ffi-write-ptr base (fx+ off 32) (+ base (fx+ shape-off 64))))
+      (write-i64s base shape-off shape)
+      (write-i64s base (fx+ shape-off 64) strides)))
+
+  ;; Allocates and fills one descriptor block, or answers 0. Flags are nil for the legacy layout.
+  ;; The entry index of the context stays 0 until the pin has stuck.
+  (def- build-descriptor ((tbl int) (flags (? int)) (data int) (dt i64) (shape (list int))
+                          (strides (list int)) (device-type i64) (device-id i64) (on-delete int))
+    -> int !ffi
+    (let* ((ctx (if (null flags) (managed-size) (versioned-size)))
+           (p (c-calloc 1 (fx+ ctx 176))))
+      (if (= p 0)
+        0
+        (progn
+          (fill-tensor p (if (null flags) 0 32) (fx+ ctx 48) data dt shape strides device-type device-id)
+          (ffi-write-i64 p ctx (dl-magic))
+          (ffi-write-ptr p (fx+ ctx 16) tbl)
+          (ffi-write-ptr p (fx+ ctx 32) data)
+          (ffi-write-ptr p (fx+ ctx 40) on-delete)
+          (cond
+            ((null flags)
+             (ffi-write-ptr p 48 (+ p ctx))
+             (ffi-write-ptr p 56 (ffi-callback legacy-deleter ((q c-ptr)) -> void)))
+            (t
+             (ffi-write-i32 p 0 1)
+             (ffi-write-ptr p 8 (+ p ctx))
+             (ffi-write-ptr p 16 (ffi-callback versioned-deleter ((q c-ptr)) -> void))
+             (ffi-write-u64 p 24 flags)))
+          p))))
+
+  ;; Pins descriptor p, whose context sits at offset ctx, in tbl. A refused pin frees the block.
+  (def- pin-descriptor! ((tbl int) (p int) (ctx i64) (key int) (data int) (on-delete int) (nbytes int))
+    -> (pair sym any) !ffi
+    (table-lock tbl)
+    (let ((r (pin-export tbl key data on-delete nbytes)))
+      (cond
+        ((rt-ok? r)
+         (ffi-write-i64 p (fx+ ctx 24) (cdr r))
+         (table-unlock tbl)
+         (rt-ok p))
+        (t (table-unlock tbl) (c-free p) r))))
+
+  ;; The export core. Checks and allocation come before the pin, so a refused export leaves
+  ;; neither a table entry nor a block behind. A tbl of 0 exports without a pin.
+  (def- export-core ((tbl int) (key int) (flags (? int)) (data int) (dt i64) (shape (list int))
+                     (strides (list int)) (device-type i64) (device-id i64) (on-delete int))
+    -> (pair sym any) !ffi
+    (let ((e (own/dl-export-err data dt shape strides device-type device-id)))
+      (cond
+        ((not (equal e "")) (fail e))
+        ((or (< on-delete 0) (>= on-delete (addr-space)))
+         (fail "ERR_INVALID_ARG release callback is not a pointer"))
+        ((and (not (= tbl 0)) (or (<= key 0) (> key 9223372036854775807)))
+         (fail "ERR_INVALID_ARG pin key must be a positive int64"))
+        (t (let ((p (build-descriptor tbl flags data dt shape strides device-type device-id on-delete)))
+             (cond
+               ((= p 0) (fail "ERR_OOM DLPack descriptor allocation failed"))
+               ((= tbl 0) (rt-ok p))
+               (t (pin-descriptor! tbl p (if (null flags) (managed-size) (versioned-size)) key data
+                                   on-delete (own/dl-tensor-nbytes shape dt)))))))))
+
+  ;; Exports one buffer as a legacy DLManagedTensor without a pin table: (ok . descriptor). Its
+  ;; deleter runs on-delete-fn, a void (*)(void* data, int64_t key) C pointer or 0, exactly once,
+  ;; with key 0. Runtime tensors want dlpack-export-pinned! instead, since only the table knows
+  ;; when the last descriptor of a freed slot is gone.
+  (def dlpack-export-tensor! ((data-ptr int) (dtype i64) (shape (list int)) (strides (list int))
+                              (device-type i64) (device-id i64) (on-delete-fn int))
+    -> (pair sym any) !ffi
+    (export-core 0 0 nil data-ptr dtype shape strides device-type device-id on-delete-fn))
+
+  ;; Exports one buffer as a legacy DLManagedTensor pinned under key: (ok . descriptor). The first
+  ;; export of a key creates its entry, owner reference included; later exports of the same buffer
+  ;; add references, and dl-pin-owner-release! is how the runtime says its own use is over.
+  (def dlpack-export-pinned! ((tbl DlPinTable) (key int) (data-ptr int) (dtype i64)
+                              (shape (list int)) (strides (list int)) (device-type i64)
+                              (device-id i64) (on-delete-fn int)) -> (pair sym any) !ffi
+    (export-core (dlpintable-ptr tbl) key nil data-ptr dtype shape strides device-type device-id
+                 on-delete-fn))
+
+  ;; Exports one buffer as a DLPack v1.0 DLManagedTensorVersioned pinned under key. Flags carry
+  ;; the v1.0 bits a compact byte-addressed tensor can honestly set: 1 read-only, 2 copied.
+  (def dlpack-export-versioned! ((tbl DlPinTable) (key int) (data-ptr int) (dtype i64)
+                                 (shape (list int)) (strides (list int)) (device-type i64)
+                                 (device-id i64) (flags int) (on-delete-fn int))
+    -> (pair sym any) !ffi
+    (if (or (< flags 0) (> flags 3))
+      (fail "ERR_INVALID_ARG DLPack flags outside read-only and copied")
+      (export-core (dlpintable-ptr tbl) key flags data-ptr dtype shape strides device-type device-id
+                   on-delete-fn)))
+
+  ;; ---- Import ---------------------------------------------------------------
+
+  ;; Reads a descriptor through core.dlpack_own, whose error record is its own, and moves a refusal
+  ;; to core.error.
+  (def- read-descriptor ((managed int) (versioned bool)) -> (pair sym any) !ffi
+    (let ((r (own/dl-read-descriptor managed versioned)))
+      (if (own/rt-ok? r) r (rt-err (own/rt-err-code r) (own/rt-err-msg r)))))
+
+  ;; Reads and validates a legacy DLManagedTensor someone else built: (ok . own/DlImportedTensor).
+  ;; This takes no ownership: the record names the descriptor, and whoever drops the tensor later
+  ;; calls dlpack-release-imported! exactly once.
+  (def dlpack-import-tensor! ((dl-managed-ptr int)) -> (pair sym any) !ffi
+    (read-descriptor dl-managed-ptr nil))
+
+  ;; Reads and validates a DLPack v1.0 DLManagedTensorVersioned, on the same terms.
+  (def dlpack-import-versioned! ((dl-versioned-ptr int)) -> (pair sym any) !ffi
+    (read-descriptor dl-versioned-ptr t))
+
+  ;; Calls the deleter stored at base + off. The descriptor belongs to its producer and may live
+  ;; in read-only memory, so nothing is written to it and exactly-once is the caller's contract.
+  (def- invoke-at ((base int) (off i64)) -> (pair sym any) !ffi
+    (if (or (<= base 0) (>= base (addr-space)))
+      (fail "ERR_INVALID_ARG NULL DLPack descriptor")
+      (let ((deleter (ffi-read-ptr base off)))
+        (if (= deleter 0)
+          (fail "ERR_INVALID_ARG DLPack descriptor has no deleter")
+          (progn (call-c-fn (c-fn (ptr) -> void) deleter base) (rt-ok nil))))))
+
+  ;; Invokes the deleter of a legacy descriptor. The pointer must not be used afterward.
+  (def dlpack-invoke-deleter! ((dl-managed-ptr int)) -> (pair sym any) !ffi
+    (invoke-at dl-managed-ptr 56))
+
+  ;; Invokes the deleter of a v1.0 descriptor. The pointer must not be used afterward.
+  (def dlpack-invoke-versioned-deleter! ((dl-versioned-ptr int)) -> (pair sym any) !ffi
+    (invoke-at dl-versioned-ptr 16))
+
+  ;; Releases an imported tensor through the deleter of its descriptor dialect.
+  (def dlpack-release-imported! ((tensor own/DlImportedTensor)) -> (pair sym any) !ffi
+    (if (own/dlimportedtensor-versioned tensor)
+      (dlpack-invoke-versioned-deleter! (own/dlimportedtensor-managed-ptr tensor))
+      (dlpack-invoke-deleter! (own/dlimportedtensor-managed-ptr tensor)))))

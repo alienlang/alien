@@ -1,0 +1,857 @@
+;;; tests/ml/rt_aln/wire/p1_core_verbs_test.aln -- Native test of the core tensor, memory and session verbs.
+;;; Every check reads the bytes back as hex, so a dtype, a shape or a rounding rule cannot be right by
+;;; accident. The expected bytes were worked out from IEEE-754 and two's complement, not by running the
+;;; verbs. No GPU is needed: the one device tensor here has a made-up address the verbs must never touch.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --link-exe /tmp/p1_core_verbs \
+;;;          --link-lib dl --link-lib pthread --link-lib m --file tests/ml/rt_aln/wire/p1_core_verbs_test.aln \
+;;;          && /tmp/p1_core_verbs
+
+(import str :as s)
+(import core.error :as e)
+(import core.mem_pool :as mp)
+(import core.tensor_table :as tt)
+(import wire.verb_registry :as vr)
+(import wire.core_verbs :as cv)
+(import wire.elem_verbs :as ev)
+
+;;; Harness: C word 0 counts passed checks and word 1 failed ones
+
+;; Counts a check and prints it when it failed.
+(def- chk ((c i64) (ok bool) (label str)) -> nil (!io !ffi)
+  (let ((off (if ok 0 8)))
+    (ffi-write-i64 c off (fx+ (ffi-read-i64-fx c off) 1))
+    (if ok nil (print (cat "[FAIL] " label)))))
+
+;; A fresh CPU session with its own table, so counters in one group mean what they look like.
+(def- fresh ((seed i64)) -> cv/CoreSession !ffi
+  (let (((tbl tt/TensorTable) (cdr (tt/tensor-table-new seed))))
+    (cv/core-session-cpu tbl)))
+
+;; Frees every tensor of a session and its table.
+(def- close! ((c i64) (sess cv/CoreSession)) -> nil (!io !ffi)
+  (let ((tbl (cv/coresession-table sess)))
+    (chk c (e/rt-ok? (tt/tensor-free-all! tbl mp/host-mem-free)) "every tensor frees")
+    (chk c (e/rt-ok? (tt/tensor-table-destroy! tbl)) "the session table closes")))
+
+;; Runs a wire verb.
+(def- run ((sess cv/CoreSession) (verb str) (toks (list str))) -> (pair sym any) !ffi
+  (cv/core-verb-run sess verb toks))
+
+;; The handle a verb made, or -1 when it failed. A later check on the handle then fails too, rather than
+;; the test stopping at the first problem.
+(def- handle-of ((r (pair sym any))) -> i64
+  (if (e/rt-ok? r) (let (((v i64) (cdr r))) v) -1))
+
+;; The string a verb answered, or the error it gave instead.
+(def- text-of ((r (pair sym any))) -> str
+  (if (e/rt-ok? r)
+    (let (((v str) (cdr r))) v)
+    (cat "<" (e/rt-err-code r) ": " (e/rt-err-msg r) ">")))
+
+;; Hex bytes of a tensor, through the verb a client would use.
+(def- hex-of ((sess cv/CoreSession) (h i64)) -> str !ffi
+  (text-of (run sess "DOWNLOAD_HEX" (list (str h)))))
+
+;; Shape and dtype of a live tensor, as one string a check can compare.
+(def- meta-of ((sess cv/CoreSession) (h i64)) -> str !ffi
+  (let ((r (tt/tensor-get (cv/coresession-table sess) h)))
+    (if (e/rt-ok? r)
+      (let (((slot tt/TensorSlot) (cdr r)))
+        (cat (tt/dtype-to-str (tt/tensorslot-dtype slot)) " " (str (tt/tensorslot-shape slot))))
+      (cat "<" (e/rt-err-code r) ">"))))
+
+;; Checks that a result is a tensor with exactly these bytes.
+(def- chk-hex ((c i64) (sess cv/CoreSession) (r (pair sym any)) (want str) (label str)) -> nil (!io !ffi)
+  (let ((got (if (e/rt-ok? r) (hex-of sess (handle-of r)) (text-of r))))
+    (chk c (equal got want) (cat label ": got " got ", want " want))))
+
+;; Checks that a result is an error with this code.
+(def- chk-err ((c i64) (r (pair sym any)) (code str) (label str)) -> nil (!io !ffi)
+  (chk c (and (not (e/rt-ok? r)) (equal (e/rt-err-code r) code))
+       (cat label ": got " (if (e/rt-ok? r) "ok" (cat (e/rt-err-code r) " " (e/rt-err-msg r)))
+            ", want " code)))
+
+;; Checks that a result is an error whose message holds want, where the code alone cannot tell two refusals apart.
+(def- chk-msg ((c i64) (r (pair sym any)) (want str) (label str)) -> nil (!io !ffi)
+  (chk c (and (not (e/rt-ok? r)) (s/contains (e/rt-err-msg r) want)) (cat label ": got " (text-of r) ", want " want)))
+
+;; How many tensors a session holds.
+(def- live-of ((sess cv/CoreSession)) -> i64 !ffi
+  (let (((st tt/TensorStats) (cdr (tt/tensor-stats (cv/coresession-table sess)))))
+    (tt/tensorstats-live st)))
+
+;;; Creation
+
+;; One row per dtype: name, fill text, bytes of two filled elements, bytes of two ones, bytes of two zeros
+;; come from the width. The fill values sit at the ends of their ranges where a range has ends.
+(def- dtype-rows () -> (list (list str))
+  (list (list "f32" "1.5" "0000c03f0000c03f" "0000803f0000803f")
+        (list "f64" "-2.5" "00000000000004c000000000000004c0" "000000000000f03f000000000000f03f")
+        (list "i32" "-2147483648" "0000008000000080" "0100000001000000")
+        (list "u32" "4294967295" "ffffffffffffffff" "0100000001000000")
+        (list "i64" "-9223372036854775808" "00000000000000800000000000000080" "01000000000000000100000000000000")
+        (list "u64" "18446744073709551615" "ffffffffffffffffffffffffffffffff" "01000000000000000100000000000000")
+        (list "bool" "true" "0101" "0101")
+        (list "f16" "1.5" "003e003e" "003c003c")
+        (list "bf16" "1.5" "c03fc03f" "803f803f")
+        (list "u8" "255" "ffff" "0101")))
+
+;; Checks FILL, ZERO and ONES for one dtype, and that its code names the same dtype as its name.
+(def- check-dtype-row ((c i64) (sess cv/CoreSession) (row (list str)) (code i64)) -> nil (!io !ffi)
+  (let* ((dt (car row))
+        (filled (run sess "FILL" (list dt "2" (cadr row)))))
+    (chk-hex c sess filled (nth 2 row) (cat "FILL " dt))
+    (chk-hex c sess (run sess "ONES" (list dt "2")) (nth 3 row) (cat "ONES " dt))
+    (chk c (equal (hex-of sess (handle-of (run sess "ZERO" (list dt "2"))))
+                  (zeros-hex (len (nth 2 row)) nil))
+         (cat "ZERO " dt))
+    (chk c (equal (meta-of sess (handle-of (run sess "ZERO" (list (str code) "2"))))
+                  (meta-of sess (handle-of filled)))
+         (cat "dtype code " (str code) " is " dt))
+    (chk-hex c sess (run sess "COPY" (list (str (handle-of filled)))) (nth 2 row) (cat "COPY " dt))
+    (chk-hex c sess (run sess "CAST" (list (str (handle-of filled)) dt)) (nth 2 row)
+             (cat "CAST " dt " to itself keeps the bytes"))))
+
+;; A string of n zero hex digits.
+(def- zeros-hex ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (string-join acc "") (zeros-hex (fx- n 1) (cons "0" acc))))
+
+;; Walks the dtype rows with their DT_* codes.
+(def- check-dtype-rows ((c i64) (sess cv/CoreSession) (rows (list (list str))) (code i64)) -> nil (!io !ffi)
+  (if (null rows)
+    nil
+    (progn (check-dtype-row c sess (car rows) code)
+           (check-dtype-rows c sess (cdr rows) (fx+ code 1)))))
+
+;; Shapes, raw constants and the scalars that are not plain numbers.
+(def- test-fill ((c i64)) -> nil (!io !ffi)
+  (let ((sess (fresh 101)))
+    (check-dtype-rows c sess (dtype-rows) 0)
+    (chk c (equal (meta-of sess (handle-of (run sess "FILL" (list "f32" "2x3x4" "0")))) "f32 (2 3 4)")
+         "a rank 3 shape")
+    (chk c (equal (meta-of sess (handle-of (run sess "FILL" (list "i32" "scalar" "7")))) "i32 nil")
+         "a scalar has no dimensions")
+    (chk-hex c sess (run sess "FILL" (list "i32" "scalar" "7")) "07000000" "a scalar has one element")
+    (chk-hex c sess (run sess "FILL" (list "f64" "0x3" "1")) "" "an empty dimension makes an empty tensor")
+    (chk c (equal (meta-of sess (handle-of (run sess "FILL" (list "f64" "0x3" "1")))) "f64 (0 3)")
+         "an empty tensor keeps its shape")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "0x3f800000")) "0000803f"
+             "raw bits are how clients send an exact constant")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "0x7fc00001")) "0100c07f" "raw NaN payload")
+    (chk-hex c sess (run sess "FILL" (list "i64" "1" "0xffffffffffffffff")) "ffffffffffffffff"
+             "raw bits of a full width")
+    (chk-hex c sess (run sess "FILL" (list "f64" "1" "-0.0")) "0000000000000080" "negative zero")
+    (chk-hex c sess (run sess "FILL" (list "f64" "1" "inf")) "000000000000f07f" "infinity")
+    (chk-hex c sess (run sess "FILL" (list "f64" "1" "-INF")) "000000000000f0ff" "negative infinity")
+    (chk-hex c sess (run sess "FILL" (list "f16" "1" "nan")) "007e" "a quiet NaN")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "NaN")) "0000c07f" "NaN in mixed case")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "-NaN")) "0000c0ff" "a negative NaN keeps its sign")
+    (chk-hex c sess (run sess "FILL" (list "f64" "1" "-nan")) "000000000000f8ff" "also in f64")
+    (chk-hex c sess (run sess "FILL" (list "bf16" "1" "+nan")) "c07f" "a NaN with a plus sign")
+    (chk-hex c sess (run sess "FILL" (list "f64" "1" "-Infinity")) "000000000000f0ff" "infinity in full")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "+Inf")) "0000807f" "infinity in mixed case")
+    (chk-hex c sess (run sess "ZERO" (list "u8" (cat (s/repeat "00000001x" 15) "00000001"))) "00"
+             "zero-padded dimensions in a token of 143 bytes")
+    (chk-hex c sess (run sess "ZERO" (list "u8" (cat (s/repeat (cat (s/repeat "0" 30) "1x") 15) (s/repeat "0" 31) "1"))) "00"
+             "a shape token of 512 bytes, the longest")
+    (chk-err c (run sess "ZERO" (list "u8" (cat (s/repeat (cat (s/repeat "0" 30) "1x") 14) (s/repeat "0" 31) "1x"
+                                                (s/repeat "0" 31) "1")))
+             "ERR_PARSE" "and one of 513")
+    (chk-hex c sess (run sess "FILL" (list "u8" "1" (cat (s/repeat "0" 31) "7"))) "07" "an integer token of 32 bytes")
+    (chk-err c (run sess "FILL" (list "u8" "1" (cat (s/repeat "0" 32) "7"))) "ERR_PARSE" "and one of 33")
+    (chk-hex c sess (run sess "FILL" (list "f64" "1" (cat "1." (s/repeat "0" 510)))) "000000000000f03f"
+             "a decimal token of 512 bytes")
+    (chk-err c (run sess "FILL" (list "f64" "1" (cat "1." (s/repeat "0" 511)))) "ERR_PARSE" "and one of 513")
+    (chk-hex c sess (run sess "FILL" (list "f64" "1" ".5e2")) "0000000000004940" "a leading point")
+    (chk-hex c sess (run sess "FILL" (list "f64" "1" "5e-324")) "0100000000000000"
+             "the smallest subnormal is not underflow")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "16777217")) "0000804b"
+             "a big integer constant rounds once, to even")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "18014399583223809")) "0100805a"
+             "a constant an f64 detour would round twice")
+    (chk-hex c sess (run sess "FILL" (list "bool" "2" "false")) "0000" "false")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "-0")) "00000080" "an integer token keeps the sign of zero")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "1.00000005960464477539062500001")) "0100803f"
+             "a decimal just above a tie of f32, which an f64 detour would round down")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "+2.5e-1")) "0000803e" "a signed exponent")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "0X3F800000")) "0000803f" "raw bits in upper case")
+    (chk-hex c sess (run sess "FILL" (list "i32" "1" "+7")) "07000000" "an integer with a plus sign")
+    (chk-hex c sess (run sess "FILL" (list "f64" "1" "0e5")) "0000000000000000" "a zero with an exponent is no underflow")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "0e5")) "00000000" "nor is it one in f32")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "16777219")) "0200804b" "a tie rounds up to an even significand")
+    (chk-hex c sess (run sess "FILL" (list "f64" "2" "9007199254740993")) "00000000000040430000000000004043"
+             "an integer past 53 bits rounds to even in f64")
+    (chk-hex c sess (run sess "FILL" (list "f16" "1" "65519")) "ff7b" "the last integer that rounds to a finite f16")
+    (chk-hex c sess (run sess "FILL" (list "f16" "1" "65520")) "007c" "a carry out of the largest f16")
+    (chk-hex c sess (run sess "FILL" (list "f16" "1" "100000")) "007c" "an exponent just past f16")
+    (chk-hex c sess (run sess "FILL" (list "f32" "1" "-inf")) "000080ff" "an f32 infinity by name")
+    (chk c (fx= (len (hex-of sess (handle-of (run sess "FILL" (list "u8" "100000" "7"))))) 200000)
+         "a fill is not limited to small tensors")
+    (close! c sess)))
+
+;;; ARANGE
+
+;; Exact integer ranges, float ranges, and the ranges that have no elements or no answer.
+(def- test-arange ((c i64)) -> nil (!io !ffi)
+  (let ((sess (fresh 202)))
+    (chk-hex c sess (run sess "ARANGE" (list "i32" "0" "10" "3")) "00000000030000000600000009000000"
+             "a step that does not land on the stop")
+    (chk-hex c sess (run sess "ARANGE" (list "i32" "10" "0" "-3")) "0a000000070000000400000001000000"
+             "a range running down")
+    (chk-hex c sess (run sess "ARANGE" (list "i32" "0" "10" "-1")) "" "a range running the wrong way")
+    (chk-hex c sess (run sess "ARANGE" (list "i32" "5" "5" "1")) "" "an empty range")
+    (chk-hex c sess (run sess "ARANGE" (list "u8" "250" "260" "100")) "fa"
+             "a stop outside the dtype is fine when no value is")
+    (chk-hex c sess (run sess "ARANGE" (list "u64" "18446744073709551613" "18446744073709551615" "1"))
+             "fdfffffffffffffffeffffffffffffff" "the top of the u64 range")
+    (chk-hex c sess (run sess "ARANGE" (list "i64" "-9223372036854775808" "-9223372036854775806" "1"))
+             "00000000000000800100000000000080" "the bottom of the i64 range")
+    (chk-hex c sess (run sess "ARANGE" (list "bool" "0" "2" "1")) "0001" "a bool range")
+    (chk-hex c sess (run sess "ARANGE" (list "f32" "0" "1" "0.25")) "000000000000803e0000003f0000403f"
+             "a float range")
+    (chk-hex c sess (run sess "ARANGE" (list "f64" "0" "0.3" "0.1"))
+             "00000000000000009a9999999999b93f9a9999999999c93f" "ceil of an inexact quotient")
+    (chk-hex c sess (run sess "ARANGE" (list "f64" "1" "0" "-0.5")) "000000000000f03f000000000000e03f"
+             "a float range running down")
+    (chk-hex c sess (run sess "ARANGE" (list "f16" "0" "2" "0.5")) "00000038003c003e" "an f16 range")
+    (chk-hex c sess (run sess "ARANGE" (list "bf16" "0" "2" "1")) "0000803f" "a bf16 range")
+    (chk c (equal (meta-of sess (handle-of (run sess "ARANGE" (list "i32" "0" "4" "1")))) "i32 (4)")
+         "ARANGE makes a rank 1 tensor")
+    (chk-hex c sess (run sess "ARANGE" (list "f32" "3")) "000000000000803f00000040" "the short form counts up from 0")
+    (chk-hex c sess (run sess "ARANGE" (list "u8" "3")) "000102" "the short form of an integer dtype")
+    (chk-err c (run sess "ARANGE" (list "f32" "-5")) "ERR_INVALID_ARG" "a negative count")
+    (chk-err c (run sess "ARANGE" (list "i32" "-5")) "ERR_INVALID_ARG" "a negative integer count")
+    (chk-err c (run sess "ARANGE" (list "i32" "0" "10" "0")) "ERR_INVALID_ARG" "a zero step")
+    (chk-err c (run sess "ARANGE" (list "f64" "0" "1" "0.0")) "ERR_INVALID_ARG" "a zero float step")
+    (chk-err c (run sess "ARANGE" (list "f64" "0" "inf" "1")) "ERR_INVALID_ARG" "a range to infinity")
+    (chk-err c (run sess "ARANGE" (list "f64" "nan" "1" "1")) "ERR_INVALID_ARG" "a range from NaN")
+    (chk-err c (run sess "ARANGE" (list "f64" "0" "1" "inf")) "ERR_INVALID_ARG" "a range of infinite steps")
+    (chk-err c (run sess "ARANGE" (list "u8" "250" "300" "10")) "ERR_INVALID_ARG"
+             "a value outside the dtype does not wrap")
+    (chk-err c (run sess "ARANGE" (list "i32" "0" "9223372036854775807" "1")) "ERR_OOM"
+             "a range past the slot cap")
+    (chk-err c (run sess "ARANGE" (list "f64" "-1e308" "1e308" "1")) "ERR_OOM"
+             "finite ends whose difference overflows")
+    (chk-err c (run sess "ARANGE" (list "i32" "0" "1.5" "1")) "ERR_PARSE"
+             "an integer range does not take a decimal")
+    (close! c sess)))
+
+;;; Shape verbs, on u8 tensors whose bytes say which element they are
+
+;; A u8 tensor of shape holding hex.
+(def- up ((sess cv/CoreSession) (shape str) (hex str)) -> i64 !ffi
+  (handle-of (run sess "UPLOAD_HEX" (list "u8" shape hex))))
+
+;; COPY, RESHAPE, SLICE, CONCAT and TRANSPOSE_2D, including every axis and the empty cases.
+(def- test-shapes ((c i64)) -> nil (!io !ffi)
+  (let* ((sess (fresh 303))
+         (m (up sess "2x3" "000102030405"))
+         (cube (up sess "2x2x3" "000102030405060708090a0b")))
+    (chk-hex c sess (run sess "TRANSPOSE_2D" (list (str m))) "000301040205" "transpose 2x3")
+    (chk c (equal (meta-of sess (handle-of (run sess "TRANSPOSE_2D" (list (str m))))) "u8 (3 2)")
+         "transpose shape")
+    (chk-hex c sess (run sess "TRANSPOSE_2D" (list (str (up sess "1x4" "01020304")))) "01020304"
+             "transpose a row")
+    (chk c (equal (meta-of sess (handle-of (run sess "TRANSPOSE_2D"
+                                                  (list (str (handle-of (run sess "ZERO" (list "u8" "0x3"))))))))
+                  "u8 (3 0)")
+         "transpose an empty matrix")
+    (chk-hex c sess (run sess "SLICE" (list (str cube) "1" "1" "2")) "030405090a0b"
+             "slice the middle axis of a cube")
+    (chk-hex c sess (run sess "SLICE" (list (str cube) "0" "1" "2")) "060708090a0b" "slice the first axis")
+    (chk-hex c sess (run sess "SLICE" (list (str cube) "-1" "1" "3")) "0102040507080a0b"
+             "slice the last axis by its negative name")
+    (chk-hex c sess (run sess "SLICE" (list (str cube) "2" "3" "3")) "" "an empty slice at the end")
+    (chk c (equal (meta-of sess (handle-of (run sess "SLICE" (list (str cube) "2" "1" "3")))) "u8 (2 2 2)")
+         "slice shape")
+    (chk-hex c sess (run sess "RESHAPE" (list (str cube) "12")) "000102030405060708090a0b" "flatten")
+    (chk-hex c sess (run sess "RESHAPE" (list (str cube) "3x4")) "000102030405060708090a0b"
+             "reshape keeps memory order")
+    (chk-hex c sess (run sess "RESHAPE" (list (str (up sess "1" "09")) "scalar")) "09" "reshape to a scalar")
+    (chk-hex c sess (run sess "RESHAPE" (list (str (handle-of (run sess "ZERO" (list "u8" "0x3")))) "3x0")) ""
+             "reshape an empty tensor")
+    (let ((a (up sess "2x2" "00010203"))
+          (b (up sess "2x1" "0a0b"))
+          (d (up sess "1x2" "1415")))
+      (chk-hex c sess (run sess "CONCAT" (list "1" (str a) (str b))) "00010a02030b" "concat columns")
+      (chk-hex c sess (run sess "CONCAT" (list "0" (str a) (str d) (str d))) "0001020314151415"
+               "concat three tensors of rows")
+      (chk-hex c sess (run sess "CONCAT" (list "-1" (str a) (str b))) "00010a02030b"
+               "concat by a negative axis")
+      (chk-hex c sess (run sess "CONCAT" (list "0" (str a))) "00010203" "concat of one tensor")
+      (chk-hex c sess (run sess "CONCAT"
+                           (list "0" (str (handle-of (run sess "ZERO" (list "u8" "0x2")))) (str a)))
+               "00010203" "an empty source adds nothing")
+      (chk c (equal (meta-of sess (handle-of (run sess "CONCAT" (list "1" (str a) (str b) (str b)))))
+                    "u8 (2 4)")
+             "concat shape"))
+    (let* ((src (up sess "3" "aabbcc"))
+           (cp (handle-of (run sess "COPY" (list (str src)))))
+           (rs (handle-of (run sess "RESHAPE" (list (str src) "3x1")))))
+      (run sess "FREE" (list (str src)))
+      (chk c (and (equal (hex-of sess cp) "aabbcc") (equal (hex-of sess rs) "aabbcc")
+                  (not (fx= cp src)))
+           "COPY and RESHAPE own their memory"))
+    (chk-hex c sess (run sess "TRANSPOSE_2D"
+                         (list (str (handle-of (run sess "FILL" (list "f64" "1x2" "0x7ff8000000000001"))))))
+             "010000000000f87f010000000000f87f" "a transpose cannot lose a NaN payload")
+    (close! c sess)))
+
+;; Empty tensors with 2^40 blocks, rows or columns. A loop over them would run for hours.
+(def- test-huge-empty ((c i64)) -> nil (!io !ffi)
+  (let* ((sess (fresh 405))
+         (wide (str (handle-of (run sess "ZERO" (list "u8" "1099511627776x0")))))
+         (tall (str (handle-of (run sess "ZERO" (list "u8" "0x1099511627776"))))))
+    (chk-hex c sess (run sess "SLICE" (list wide "1" "0" "0")) "" "an empty slice of 2^40 blocks")
+    (chk-hex c sess (run sess "CONCAT" (list "1" wide wide)) "" "an empty concatenation of 2^40 blocks")
+    (chk-hex c sess (run sess "TRANSPOSE_2D" (list tall)) "" "an empty transpose of 2^40 rows")
+    (close! c sess)))
+
+;; Shape arguments that do not fit, and proof that none of them allocated anything.
+(def- test-shape-errors ((c i64)) -> nil (!io !ffi)
+  (let* ((sess (fresh 404))
+         (m (up sess "2x3" "000102030405"))
+         (n (up sess "2x2" "06070809"))
+         (f (handle-of (run sess "ZERO" (list "f32" "2x3"))))
+         (before (live-of sess)))
+    (chk-err c (run sess "SLICE" (list (str m) "2" "0" "1")) "ERR_SHAPE" "an axis past the rank")
+    (chk-err c (run sess "SLICE" (list (str m) "-3" "0" "1")) "ERR_SHAPE" "a negative axis past the rank")
+    (chk-err c (run sess "SLICE" (list (str m) "1" "0" "4")) "ERR_SHAPE" "a slice past the end")
+    (chk-err c (run sess "SLICE" (list (str m) "1" "-1" "2")) "ERR_SHAPE" "a slice before the start")
+    (chk-err c (run sess "SLICE" (list (str m) "1" "2" "1")) "ERR_SHAPE" "a reversed slice")
+    (chk-msg c (run sess "SLICE" (list (str m) "1" "2" "1")) "SLICE 2..1 is outside" "a reversed slice says so")
+    (chk-err c (run sess "SLICE" (list (str m) "1152921504606846976" "0" "1")) "ERR_INVALID_ARG" "an axis past i64")
+    (chk-err c (run sess "SLICE" (list (str (up sess "scalar" "01")) "0" "0" "1")) "ERR_SHAPE"
+             "slicing a scalar")
+    (chk-err c (run sess "RESHAPE" (list (str m) "5")) "ERR_SHAPE" "reshape to fewer elements")
+    (chk-err c (run sess "RESHAPE" (list (str m) "2x3x2")) "ERR_SHAPE" "reshape to more elements")
+    (chk-err c (run sess "RESHAPE" (list (str m) "-1")) "ERR_SHAPE" "no inferred dimension")
+    (chk-err c (run sess "CONCAT" (list "0" (str m) (str n))) "ERR_SHAPE"
+             "concat with a dimension that does not match")
+    (chk-err c (run sess "CONCAT" (list "1" (str m) (str f))) "ERR_DTYPE" "concat mixed dtypes")
+    (chk-err c (run sess "CONCAT" (list "0" (str m) (str (up sess "3" "010203")))) "ERR_SHAPE"
+             "concat mixed ranks")
+    (chk-err c (run sess "CONCAT" (list "5" (str m))) "ERR_SHAPE" "concat axis outside")
+    (let ((wide (str (handle-of (run sess "ZERO" (list "u8" "1152921504606846975x0"))))))
+      (chk-err c (run sess "CONCAT" (list "0" wide wide)) "ERR_SHAPE" "empty tensors whose dimensions add up past i64")
+      (chk-err c (run sess "CONCAT" (list "0" wide wide wide)) "ERR_SHAPE" "a sum that wraps back to a positive one")
+      (run sess "FREE" (list wide)))
+    (chk-err c (run sess "CONCAT" (list "0")) "ERR_PARSE" "concat with no tensors")
+    (chk-err c (run sess "CONCAT" (list "0" (str m) "999999")) "ERR_STALE_HANDLE"
+             "a bad last source of a concat")
+    (chk-err c (run sess "TRANSPOSE_2D" (list (str (up sess "3" "010203")))) "ERR_SHAPE" "transpose rank 1")
+    (chk-err c (run sess "TRANSPOSE_2D" (list (str (up sess "scalar" "01")))) "ERR_SHAPE"
+             "transpose a scalar")
+    (chk-err c (run sess "CAST" (list (str m) "f8")) "ERR_DTYPE" "cast to a dtype that does not exist")
+    (chk c (fx= (live-of sess) (fx+ before 4))
+         "only the four tensors this group uploaded for its checks are new")
+    (close! c sess)))
+
+;;; CAST
+
+;; The f64 values every float cast has to get right: both NaNs, both infinities, both zeros, 1.5 and
+;; -1.5, a subnormal, and the largest finite value.
+(def- specials () -> str
+  (cat "000000000000f87f000000000000f8ff000000000000f07f000000000000f0ff0000000000000080"
+       "0000000000000000000000000000f83f000000000000f8bf0100000000000000ffffffffffffef7f"))
+
+;; Casts of the specials, where NaN, infinity, signed zero and saturation all show up at once.
+(def- test-cast-specials ((c i64)) -> nil (!io !ffi)
+  (let* ((sess (fresh 505))
+         (src (handle-of (run sess "UPLOAD_HEX" (list "f64" "10" (specials))))))
+    (chk-hex c sess (run sess "CAST" (list (str src) "f32"))
+             "0000c07f0000c0ff0000807f000080ff00000080000000000000c03f0000c0bf000000000000807f"
+             "f64 specials to f32, NaN signs kept")
+    (chk-hex c sess (run sess "CAST" (list (str src) "f16")) "007e00fe007c00fc00800000003e00be0000007c"
+             "f64 specials to f16")
+    (chk-hex c sess (run sess "CAST" (list (str src) "bf16")) "c07fc0ff807f80ff00800000c03fc0bf0000807f"
+             "f64 specials to bf16")
+    (chk-hex c sess (run sess "CAST" (list (str src) "bool")) "01010101000001010101"
+             "a NaN is true and a subnormal is not zero")
+    (chk-hex c sess (run sess "CAST" (list (str src) "u8")) "0000ff000000010000ff"
+             "float to u8 saturates")
+    (chk-hex c sess (run sess "CAST" (list (str src) "i32"))
+             "0000000000000000ffffff7f00000080000000000000000001000000ffffffff00000000ffffff7f"
+             "float to i32 truncates and saturates")
+    (chk-hex c sess (run sess "CAST" (list (str src) "i64"))
+             (cat "00000000000000000000000000000000ffffffffffffff7f0000000000000080"
+                  "000000000000000000000000000000000100000000000000ffffffffffffffff"
+                  "0000000000000000ffffffffffffff7f")
+             "float to i64 saturates at both ends")
+    (chk-hex c sess (run sess "CAST" (list (str src) "u64"))
+             (cat "00000000000000000000000000000000ffffffffffffffff0000000000000000"
+                  "0000000000000000000000000000000001000000000000000000000000000000"
+                  "0000000000000000ffffffffffffffff")
+             "float to u64, including the half above i64")
+    (chk-hex c sess (run sess "CAST" (list (str src) "u32"))
+             "0000000000000000ffffffff000000000000000000000000010000000000000000000000ffffffff"
+             "float to u32")
+    (close! c sess)))
+
+;; Rounding at the edges of the narrow formats, and integer casts that wrap or normalize.
+(def- test-cast-edges ((c i64)) -> nil (!io !ffi)
+  (let ((sess (fresh 606)))
+    (let ((src (handle-of (run sess "UPLOAD_HEX"
+                               (list "f64" "4" "0000000000fcef400000000000feef40000000000000603e000000000000783e")))))
+      (chk-hex c sess (run sess "CAST" (list (str src) "f16")) "ff7b007c00000200"
+               "the largest f16, the tie above it, and both subnormal ties"))
+    (let ((src (handle-of (run sess "UPLOAD_HEX" (list "f16" "3" "0100008000fc")))))
+      (chk-hex c sess (run sess "CAST" (list (str src) "f32")) "0000803300000080000080ff"
+               "an f16 subnormal, negative zero and negative infinity widen exactly"))
+    (let ((src (handle-of (run sess "UPLOAD_HEX" (list "f32" "2" "0100c07f0100a07f")))))
+      (chk-hex c sess (run sess "CAST" (list (str src) "f32")) "0100c07f0100a07f"
+               "the same dtype copies NaN payloads")
+      (chk-hex c sess (run sess "CAST" (list (str src) "f64")) "000000000000f87f000000000000f87f"
+               "another dtype gives the canonical quiet NaN"))
+    (let ((src (handle-of (run sess "FILL" (list "i64" "1" "18014399583223809")))))
+      (chk-hex c sess (run sess "CAST" (list (str src) "f32")) "0100805a"
+               "an i64 an f64 detour would round twice"))
+    (let ((src (handle-of (run sess "UPLOAD_HEX"
+                               (list "i64" "3" "ffffffffffffff7f0000000000000080ffffffffffffffff")))))
+      (chk-hex c sess (run sess "CAST" (list (str src) "f64"))
+               "000000000000e043000000000000e0c3000000000000f0bf" "the i64 ends as f64")
+      (chk-hex c sess (run sess "CAST" (list (str src) "f32")) "0000005f000000df000080bf"
+               "the i64 ends as f32")
+      (chk-hex c sess (run sess "CAST" (list (str src) "f16")) "007c00fc00bc" "the i64 ends overflow f16")
+      (chk-hex c sess (run sess "CAST" (list (str src) "bf16")) "005f00df80bf" "the i64 ends as bf16")
+      (chk-hex c sess (run sess "CAST" (list (str src) "u64"))
+               "ffffffffffffff7f0000000000000080ffffffffffffffff" "i64 bits as u64")
+      (chk-hex c sess (run sess "CAST" (list (str src) "i32")) "ffffffff00000000ffffffff"
+               "i64 wraps into i32")
+      (chk-hex c sess (run sess "CAST" (list (str src) "u8")) "ff00ff" "i64 wraps into u8")
+      (chk-hex c sess (run sess "CAST" (list (str src) "bool")) "010101" "nonzero integers are true"))
+    (let ((src (handle-of (run sess "FILL" (list "u64" "1" "18446744073709551615")))))
+      (chk-hex c sess (run sess "CAST" (list (str src) "f64")) "000000000000f043" "u64 max as f64")
+      (chk-hex c sess (run sess "CAST" (list (str src) "f32")) "0000805f" "u64 max as f32")
+      (chk-hex c sess (run sess "CAST" (list (str src) "i64")) "ffffffffffffffff" "u64 max is i64 -1"))
+    (let ((src (up sess "3" "0002ff")))
+      (chk-hex c sess (run sess "CAST"
+                           (list (str (handle-of (run sess "UPLOAD_HEX" (list "bool" "3" "0002ff")))) "i32"))
+               "000000000100000001000000" "a stray bool byte is one, not two")
+      (chk-hex c sess (run sess "CAST" (list (str src) "i32")) "0000000002000000ff000000"
+               "u8 keeps its value")
+      (chk-hex c sess (run sess "CAST" (list (str src) "f16")) "00000040f85b" "u8 to f16"))
+    (let ((src (handle-of (run sess "UPLOAD_HEX" (list "i32" "3" "ffffffff00000080ffffff7f")))))
+      (chk-hex c sess (run sess "CAST" (list (str src) "i64"))
+               "ffffffffffffffff00000080ffffffffffffff7f00000000" "i32 sign extends")
+      (chk-hex c sess (run sess "CAST" (list (str src) "u32")) "ffffffff00000080ffffff7f"
+               "i32 bits as u32")
+      (chk-hex c sess (run sess "CAST" (list (str src) "u8")) "ff00ff" "i32 wraps into u8"))
+    (let ((src (handle-of (run sess "UPLOAD_HEX" (list "u32" "1" "ffffffff")))))
+      (chk-hex c sess (run sess "CAST" (list (str src) "i64")) "ffffffff00000000"
+               "u32 max is not a negative i64"))
+    (chk-hex c sess (run sess "CAST" (list (str (handle-of (run sess "FILL" (list "f64" "1" "-1.9")))) "i32"))
+             "ffffffff" "truncation goes toward zero")
+    (chk-hex c sess (run sess "CAST"
+                         (list (str (handle-of (run sess "FILL" (list "f64" "1" "1.8e19")))) "u64"))
+             "000008c5a1d8ccf9" "above the i64 end, where f64->int cannot go")
+    (close! c sess)))
+
+;; Casts one source into every dtype and checks the shape and width of each result.
+(def- cast-everywhere ((c i64) (sess cv/CoreSession) (h i64) (codes (list i64))) -> nil (!io !ffi)
+  (if (null codes)
+    nil
+    (let* ((r (run sess "CAST" (list (str h) (str (car codes)))))
+           (want (cat (tt/dtype-to-str (car codes)) " (2 2)")))
+      (chk c (and (e/rt-ok? r) (equal (meta-of sess (handle-of r)) want)
+                  (fx= (len (hex-of sess (handle-of r))) (fx* 8 (tt/dtype-size (car codes)))))
+           (cat "cast into " want))
+      (cast-everywhere c sess h (cdr codes)))))
+
+;; Casts a tensor of every dtype into every dtype: all 100 pairs have to work.
+(def- cast-pairs ((c i64) (sess cv/CoreSession) (rows (list (list str)))) -> nil (!io !ffi)
+  (if (null rows)
+    nil
+    (progn (cast-everywhere c sess
+                            (handle-of (run sess "FILL" (list (car (car rows)) "2x2" (cadr (car rows)))))
+                            (list 0 1 2 3 4 5 6 7 8 9))
+           (cast-pairs c sess (cdr rows)))))
+
+;; The whole cast matrix.
+(def- test-cast-matrix ((c i64)) -> nil (!io !ffi)
+  (let ((sess (fresh 707)))
+    (cast-pairs c sess (dtype-rows))
+    (close! c sess)))
+
+;;; Hex transfer, freeing and the session verbs
+
+;; Round trips, exact counters, and what FREE does to a handle.
+(def- test-session ((c i64)) -> nil (!io !ffi)
+  (let ((sess (fresh 808)))
+    (chk c (equal (text-of (run sess "PING" nil)) "PONG") "PING")
+    (chk c (equal (text-of (run sess "DEVICE" nil)) "cpu") "DEVICE")
+    (chk c (e/rt-ok? (run sess "SYNC" nil)) "SYNC on the CPU")
+    (chk c (equal (text-of (run sess "STATS" nil)) "live=0 allocs=0 pinned=0 device=cpu") "empty STATS")
+    (chk c (equal (text-of (run sess "MEM_STATS" nil)) "live=0 host_bytes=0 dev_bytes=0 peak_bytes=0")
+         "empty MEM_STATS")
+    (let ((a (handle-of (run sess "UPLOAD_HEX" (list "f32" "2" "0000C03f0000803F"))))
+          (b (handle-of (run sess "FILL" (list "u8" "3" "1")))))
+      (chk c (equal (hex-of sess a) "0000c03f0000803f") "hex comes back lower case and exact")
+      (chk c (equal (text-of (run sess "STATS" nil)) "live=2 allocs=2 pinned=0 device=cpu") "STATS")
+      (chk c (equal (text-of (run sess "MEM_STATS" nil))
+                    "live=2 host_bytes=11 dev_bytes=0 peak_bytes=11")
+           "MEM_STATS counts exact tensor bytes")
+      (tt/tensor-pin! (cv/coresession-table sess) b)
+      (chk c (s/contains (text-of (run sess "STATS" nil)) "pinned=1") "STATS counts pins")
+      (chk-err c (run sess "FREE" (list (str b))) "ERR_INVALID_ARG" "a pinned tensor cannot be freed")
+      (tt/tensor-unpin! (cv/coresession-table sess) b)
+      (chk c (e/rt-ok? (run sess "FREE" (list (str a)))) "FREE")
+      (chk-err c (run sess "FREE" (list (str a))) "ERR_STALE_HANDLE" "freeing twice")
+      (chk-err c (run sess "COPY" (list (str a))) "ERR_STALE_HANDLE" "a freed handle stays dead")
+      (chk c (equal (text-of (run sess "MEM_STATS" nil))
+                    "live=1 host_bytes=3 dev_bytes=0 peak_bytes=11")
+           "the peak remembers what the live count forgot"))
+    (chk-hex c sess (run sess "UPLOAD_HEX" (list "f64" "0" "-")) "" "an empty upload")
+    (chk-hex c sess (run sess "UPLOAD_HEX" (list "i64" "scalar" "ffffffffffffffff"))
+             "ffffffffffffffff" "a scalar upload")
+    (chk-err c (run sess "UPLOAD_HEX" (list "u8" "2" "abc")) "ERR_PARSE" "odd hex")
+    (chk-err c (run sess "UPLOAD_HEX" (list "u8" "2" "abzz")) "ERR_PARSE" "hex that is not hex")
+    (chk-err c (run sess "UPLOAD_HEX" (list "u8" "1" "g0")) "ERR_PARSE" "a bad high digit")
+    (chk-err c (run sess "UPLOAD_HEX" (list "u8" "1" "0g")) "ERR_PARSE" "a bad low digit")
+    (chk-err c (run sess "UPLOAD_HEX" (list "u8" "2" "ab")) "ERR_INVALID_ARG" "too few bytes")
+    (chk-err c (run sess "UPLOAD_HEX" (list "u8" "2" "aabbcc")) "ERR_INVALID_ARG" "too many bytes")
+    (chk-err c (run sess "UPLOAD_HEX" (list "u8" "8388608" (s/repeat "zz" 8388608))) "ERR_PARSE"
+             "a payload at the hex cap, refused for its text only")
+    (chk-msg c (run sess "UPLOAD_HEX" (list "u8" "8388608" "ab")) "has 1 bytes, expected 8388608"
+             "a tensor at the hex cap, refused for its short payload only")
+    (chk c (fx= (len (hex-of sess (handle-of (run sess "ZERO" (list "u8" "8388608"))))) 16777216)
+         "a download at the hex cap")
+    (chk-msg c (run sess "UPLOAD_HEX" (list "u8" "8388609" "-")) "tensor is larger than 8 MiB"
+             "an upload past the hex cap, refused on its shape")
+    (chk-msg c (run sess "UPLOAD_HEX" (list "u8" "1" (string-join (repeat-str "00000000000000000" 986896 nil) "")))
+             "payload is larger than 8 MiB" "a payload past the hex cap, refused before it is decoded")
+    (chk-err c (run sess "DOWNLOAD_HEX" (list (str (handle-of (run sess "ZERO" (list "u8" "8388609"))))))
+             "ERR_INVALID_ARG" "a download past the hex cap")
+    (chk-err c (run sess "UPLOAD_HEX" (list "u8" "2" "")) "ERR_INVALID_ARG" "an empty payload for two bytes")
+    (close! c sess)))
+
+;; A session on a device reports itself, and the host verbs refuse device memory.
+(def- test-device ((c i64)) -> nil (!io !ffi)
+  (let* ((tbl (let (((v tt/TensorTable) (cdr (tt/tensor-table-new 909)))) v))
+         (sess (cv/make-coresession tbl "cuda:0"))
+         (dev (handle-of (tt/tensor-alloc! tbl (tt/DT-F32) (list 4) t (lambda (n) (e/rt-ok 70368744177664))))))
+    (chk c (equal (text-of (run sess "DEVICE" nil)) "cuda:0") "DEVICE names the session device")
+    (chk-err c (run sess "SYNC" nil) "ERR_INVALID_ARG" "SYNC does not pretend to reach a device")
+    (chk-err c (run sess "COPY" (list (str dev))) "ERR_INVALID_ARG" "COPY refuses device memory")
+    (chk-err c (run sess "CAST" (list (str dev) "f64")) "ERR_INVALID_ARG" "CAST refuses device memory")
+    (chk-err c (run sess "SLICE" (list (str dev) "0" "0" "1")) "ERR_INVALID_ARG" "SLICE refuses it too")
+    (chk-err c (run sess "DOWNLOAD_HEX" (list (str dev))) "ERR_INVALID_ARG" "so does DOWNLOAD_HEX")
+    (chk-err c (run sess "FREE" (list (str dev))) "ERR_INVALID_ARG"
+             "FREE does not hand a device address to the host allocator")
+    (chk c (s/contains (text-of (run sess "MEM_STATS" nil)) "dev_bytes=16") "MEM_STATS still counts it")
+    (chk c (fx= (live-of sess) 1) "and the tensor is still there")
+    (tt/tensor-free! tbl dev (lambda ((p i64)) (e/rt-ok nil)))
+    (close! c sess)))
+
+;; A mapped tensor is a readable source. A host allocation stands in for the mapping, because the table
+;; records the same ownership either way and the test owns the bytes.
+(def- test-mapped ((c i64)) -> nil (!io !ffi)
+  (let* ((sess (fresh 1212))
+         (p (let (((v i64) (cdr (mp/host-mem-alloc 4)))) v)))
+    (ffi-write-u8 p 0 222)
+    (ffi-write-u8 p 1 173)
+    (ffi-write-u8 p 2 190)
+    (ffi-write-u8 p 3 239)
+    (let* ((h (handle-of (tt/tensor-adopt-mmap! (cv/coresession-table sess) (tt/DT-U8) (list 4) p)))
+           (copy (handle-of (run sess "COPY" (list (str h))))))
+      (chk c (tt/tensorslot-is-mmap (slot-of sess h)) "an adopted tensor carries is-mmap")
+      (chk c (equal (hex-of sess h) "deadbeef") "DOWNLOAD_HEX reads a mapped tensor")
+      (chk c (equal (hex-of sess copy) "deadbeef") "COPY reads a mapped tensor")
+      (chk c (not (tt/tensorslot-is-mmap (slot-of sess copy))) "the copy is ordinary host memory")
+      (chk c (e/rt-ok? (run sess "FREE" (list (str h)))) "FREE drops a mapped handle")
+      (chk c (equal (hex-of sess copy) "deadbeef") "the copy survives freeing the mapped tensor")
+      (mp/host-mem-free p)
+      (close! c sess))))
+
+;;; Hostile arguments
+
+;; One bad request per line, as (verb code tokens...). Nothing here may allocate, trap or be accepted.
+(def- hostile-rows () -> (list (list str))
+  (list (list "NOPE" "ERR_PARSE")
+        (list "fill" "ERR_PARSE" "f32" "1" "1")
+        (list "FILL" "ERR_PARSE" "f32" "1")
+        (list "FILL" "ERR_PARSE" "f32" "1" "1" "extra")
+        (list "PING" "ERR_PARSE" "x")
+        (list "FILL" "ERR_DTYPE" "f8" "1" "1")
+        (list "FILL" "ERR_DTYPE" "10" "1" "1")
+        (list "FILL" "ERR_DTYPE" "-1" "1" "1")
+        (list "FILL" "ERR_DTYPE" "99999999999999999999" "1" "1")
+        (list "FILL" "ERR_DTYPE" "F32" "1" "1")
+        (list "FILL" "ERR_SHAPE" "f32" "-1" "1")
+        (list "FILL" "ERR_PARSE" "f32" "2x" "1")
+        (list "FILL" "ERR_PARSE" "f32" "x2" "1")
+        (list "FILL" "ERR_PARSE" "f32" "2xx3" "1")
+        (list "FILL" "ERR_PARSE" "f32" "" "1")
+        (list "FILL" "ERR_PARSE" "f32" "2,3" "1")
+        (list "FILL" "ERR_SHAPE" "f32" "1x1x1x1x1x1x1x1x1x1x1x1x1x1x1x1x1" "1")
+        (list "FILL" "ERR_SHAPE" "f32" "1152921504606846976" "1")
+        (list "FILL" "ERR_SHAPE" "f32" "2000000000x2000000000" "1")
+        (list "FILL" "ERR_OOM" "u8" "68719476737" "1")
+        (list "FILL" "ERR_PARSE" "f32" "1" "1.2.3")
+        (list "FILL" "ERR_PARSE" "f32" "1" "1e")
+        (list "FILL" "ERR_PARSE" "f32" "1" "1e+")
+        (list "FILL" "ERR_PARSE" "f32" "1" ".")
+        (list "FILL" "ERR_PARSE" "f32" "1" "+")
+        (list "FILL" "ERR_PARSE" "f32" "1" "")
+        (list "FILL" "ERR_PARSE" "f32" "1" "12a")
+        (list "FILL" "ERR_PARSE" "f32" "1" "nan(1)")
+        (list "FILL" "ERR_PARSE" "f32" "1" "infinit")
+        (list "FILL" "ERR_PARSE" "f32" "1" "+-inf")
+        (list "FILL" "ERR_PARSE" "f64" "1" "++infinity")
+        (list "FILL" "ERR_PARSE" "f64" "1" ".")
+        (list "FILL" "ERR_PARSE" "f64" "1" "+")
+        (list "FILL" "ERR_PARSE" "f64" "1" "1e")
+        (list "FILL" "ERR_PARSE" "f64" "1" "1e+")
+        (list "FILL" "ERR_PARSE" "f64" "1" "1e5x")
+        (list "FILL" "ERR_INVALID_ARG" "f64" "1" "1e999")
+        (list "FILL" "ERR_INVALID_ARG" "f64" "1" "1e-999")
+        (list "FILL" "ERR_PARSE" "f32" "1" "0x")
+        (list "FILL" "ERR_PARSE" "f32" "1" "0xg")
+        (list "FILL" "ERR_PARSE" "f32" "1" "0x1g")
+        (list "FILL" "ERR_INVALID_ARG" "f32" "1" "0x1ffffffff")
+        (list "FILL" "ERR_PARSE" "u64" "1" "0x00000000000000001")
+        (list "FILL" "ERR_INVALID_ARG" "f32" "1" "-1e39")
+        (list "FILL" "ERR_INVALID_ARG" "f32" "1" "1e-60")
+        (list "FILL" "ERR_INVALID_ARG" "bool" "1" "0x2")
+        (list "FILL" "ERR_INVALID_ARG" "i32" "1" "2147483648")
+        (list "FILL" "ERR_INVALID_ARG" "u8" "1" "-1")
+        (list "FILL" "ERR_INVALID_ARG" "bool" "1" "2")
+        (list "FILL" "ERR_INVALID_ARG" "u64" "1" "18446744073709551616")
+        (list "FILL" "ERR_PARSE" "i64" "1" "123456789012345678901234567890123")
+        (list "FILL" "ERR_PARSE" "i64" "1" "1.0")
+        (list "COPY" "ERR_INVALID_ARG" "-1")
+        (list "COPY" "ERR_STALE_HANDLE" "0")
+        (list "COPY" "ERR_STALE_HANDLE" "999999")
+        (list "COPY" "ERR_PARSE" "1.5")
+        (list "COPY" "ERR_PARSE" "abc")
+        (list "COPY" "ERR_INVALID_ARG" "1152921504606846976")
+        (list "FREE" "ERR_STALE_HANDLE" "12345")
+        (list "ARANGE" "ERR_PARSE" "i32" "0" "1")
+        (list "UPLOAD_HEX" "ERR_DTYPE" "zz" "1" "00")
+        (list "SLICE" "ERR_PARSE" "1" "0" "0")
+        (list "CONCAT" "ERR_PARSE" "x" "1")
+        (list "STATS" "ERR_PARSE" "now")))
+
+;; Runs the hostile table and checks the code of each refusal.
+(def- check-hostile ((c i64) (sess cv/CoreSession) (rows (list (list str)))) -> nil (!io !ffi)
+  (if (null rows)
+    nil
+    (progn (chk-err c (run sess (car (car rows)) (cdr (cdr (car rows)))) (cadr (car rows))
+                    (cat "hostile " (str (car rows))))
+           (check-hostile c sess (cdr rows)))))
+
+;; Raw bits far longer than any dtype are refused by their length. Folding them into a BigInt first costs time
+;; quadratic in the token, which is several seconds here.
+(def- check-long-hex ((c i64) (sess cv/CoreSession)) -> nil (!io !ffi)
+  (let* ((tok (cat "0x" (string-join (repeat-str "ffffffffff" 30000 nil) "")))
+         (start (sys-time-ns))
+         (r (run sess "FILL" (list "u64" "1" tok))))
+    (chk c (and (not (e/rt-ok? r)) (equal (e/rt-err-code r) "ERR_PARSE") (< (- (sys-time-ns) start) 2000000000))
+         "300000 digits of raw bits are refused at once")))
+
+;; Every refusal in the table, a handle from another session, and a long token.
+(def- test-hostile ((c i64)) -> nil (!io !ffi)
+  (let* ((sess (fresh 1111))
+         (other (fresh 2222))
+         (foreign (handle-of (run other "ZERO" (list "u8" "1"))))
+         (mine (handle-of (run sess "ZERO" (list "u8" "1"))))
+         (before (live-of sess)))
+    (check-hostile c sess (hostile-rows))
+    (chk-err c (run sess "COPY" (list (str foreign))) "ERR_STALE_HANDLE"
+             "a handle from another session")
+    (chk-err c (run sess "FILL" (list "f64" "1" (string-join (repeat-str "1" 600 nil) ""))) "ERR_PARSE"
+             "a float token longer than any literal needs")
+    (check-long-hex c sess)
+    (chk-err c (run sess "CONCAT" (cons "0" (repeat-str (str mine) 1025 nil))) "ERR_INVALID_ARG"
+             "a concat wider than the cap")
+    (chk-err c (cv/core-tag-dispatch! sess 1016
+                 (vr/make-verbargs (repeat-slot (slot-of sess mine) 1025 nil) (list 0) nil))
+             "ERR_INVALID_ARG" "a registry concat wider than the cap")
+    (let ((widest (run sess "CONCAT" (cons "0" (repeat-str (str mine) 1024 nil)))))
+      (chk c (fx= (len (hex-of sess (handle-of widest))) 2048) "a concat of exactly the cap")
+      (run sess "FREE" (list (str (handle-of widest)))))
+    (chk c (fx= (live-of sess) before) "no hostile request allocated anything")
+    (close! c sess)
+    (close! c other)))
+
+;; n copies of a slot.
+(def- repeat-slot ((s tt/TensorSlot) (n i64) (acc (list tt/TensorSlot))) -> (list tt/TensorSlot)
+  (if (fx<= n 0) acc (repeat-slot s (fx- n 1) (cons s acc))))
+
+;; n copies of s.
+(def- repeat-str ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (repeat-str s (fx- n 1) (cons s acc))))
+
+;;; The verb registry
+
+;; Dispatches a registered verb by its exact name, through its tag and the static match.
+(def- dispatch ((sess cv/CoreSession) (reg vr/VerbRegistry) (verb str) (ts (list tt/TensorSlot))
+                (ints (list i64)) (floats (list f64))) -> (pair sym any) !ffi
+  (cv/core-verb-dispatch! sess reg verb (vr/make-verbargs ts ints floats)))
+
+;; The slot a transport would have resolved for a handle.
+(def- slot-of ((sess cv/CoreSession) (h i64)) -> tt/TensorSlot !ffi
+  (let (((v tt/TensorSlot) (cdr (tt/tensor-get (cv/coresession-table sess) h)))) v))
+
+;; The tags of names, in order.
+(def- tags-of ((reg vr/VerbRegistry) (names (list str))) -> (list (? i64))
+  (if (null names) nil (cons (vr/verb-tag-lookup reg (car names)) (tags-of reg (cdr names)))))
+
+;; The tag map itself: exact lookup, refused duplicates, all-or-nothing families, and one registry that
+;; holds both families without either match claiming a tag of the other.
+(def- test-tag-registry ((c i64) (sess cv/CoreSession) (reg vr/VerbRegistry)) -> nil (!io !ffi)
+  (chk c (equal (tags-of reg
+                  (list "PING" "STATS" "MEM_STATS" "FREE" "SYNC" "FILL" "ARANGE" "ZERO" "ONES" "COPY" "RESHAPE" "CAST"
+                        "SLICE" "CONCAT" "TRANSPOSE_2D" "UPLOAD_HEX" "DOWNLOAD_HEX" "DEVICE"))
+                (list 1001 1003 1004 1005 1006 1008 1009 1010 1011 1012 1013 1014 1015 1016 1017 1018 1019 1020))
+       "every core verb keeps its tag")
+  (chk c (null (vr/verb-tag-lookup reg "PIN")) "a prefix of a verb means nothing")
+  (chk c (null (vr/verb-tag-lookup reg "PINGX")) "a name extending a verb means nothing")
+  (chk-err c (dispatch sess reg "PINGX" nil nil nil) "ERR_UNKNOWN_VERB" "no prefix dispatch")
+  (chk-err c (vr/verb-tag-register! reg "PING" 9999) "ERR_INVALID_ARG" "a duplicate name")
+  (chk-err c (vr/verb-tag-register! reg "PONG" 1001) "ERR_INVALID_ARG" "a duplicate tag")
+  (chk-err c (vr/verb-tag-register! reg "PONG" 0) "ERR_INVALID_ARG" "a tag that is not positive")
+  (chk-err c (vr/verb-tag-register! reg "pong" 9999) "ERR_INVALID_ARG" "a lower case name")
+  (chk-err c (vr/verb-tag-register! reg "" 9999) "ERR_INVALID_ARG" "an empty name")
+  (chk-err c (vr/verb-tag-register! reg "9PONG" 9999) "ERR_INVALID_ARG" "a name that starts with a digit")
+  (chk-err c (vr/verb-tag-register! reg "PONG 1" 9999) "ERR_INVALID_ARG" "a name with a space")
+  (chk-err c (vr/verb-tag-register! reg (string-join (repeat-str "P" 65 nil) "") 9999) "ERR_INVALID_ARG"
+           "a name of 65 bytes")
+  (chk c (e/rt-ok? (vr/verb-tag-register! reg (string-join (repeat-str "P" 64 nil) "") 9999)) "a name of 64 bytes")
+  (chk c (e/rt-ok? (vr/verb-tag-register! reg "P_2" 9999)) "a digit and an underscore after the first letter")
+  (chk c (fx= (len (vr/verb-names reg)) 18) "refused registrations changed nothing")
+  (chk c (equal (text-of (cv/core-tag-dispatch! sess 1001 (vr/make-verbargs nil nil nil))) "PONG")
+         "dispatch by tag alone")
+  (chk-err c (cv/core-tag-dispatch! sess 9999 (vr/make-verbargs nil nil nil)) "ERR_UNKNOWN_VERB"
+           "a tag of no verb")
+  (let* ((blocked (let (((v vr/VerbRegistry) (cdr (vr/verb-tag-register! (vr/verb-registry-new) "FOREIGN" 1001)))) v))
+         (both-r (ev/register-elem-verbs! reg))
+         (both (let (((v vr/VerbRegistry) (cdr both-r))) v)))
+    (chk-err c (cv/register-core-tensor-verbs! blocked) "ERR_INVALID_ARG"
+             "a family whose tag another verb owns registers nothing")
+    (chk c (equal (vr/verb-names blocked) (list "FOREIGN")) "the blocked registry kept only its own verb")
+    (chk c (and (e/rt-ok? both-r) (fx= (len (vr/verb-names both)) 45))
+         "one registry holds both families, so their tags never collide")
+    (chk c (equal (vr/verb-tag-lookup both "ADD") 2001) "ADD keeps its elementwise tag")
+    (chk c (equal (text-of (dispatch sess both "PING" nil nil nil)) "PONG") "a core verb in a shared registry")
+    (chk-err c (dispatch sess both "ADD" nil nil nil) "ERR_UNKNOWN_VERB"
+             "the core match refuses a tag of the other family")
+    (chk-err c (ev/elem-verb-dispatch! both "PING" (vr/make-verbargs nil nil nil)) "ERR_UNKNOWN_VERB"
+             "the elementwise match refuses a core tag")))
+
+;; Registration, every verb through tag dispatch, and arguments a transport should never send.
+(def- test-registry ((c i64)) -> nil (!io !ffi)
+  (let* ((sess (fresh 3333))
+         (made (cv/register-core-tensor-verbs! (vr/verb-registry-new)))
+         (reg (let (((v vr/VerbRegistry) (cdr made))) v)))
+    (chk c (equal (vr/verb-names reg)
+                  (list "ARANGE" "CAST" "CONCAT" "COPY" "DEVICE" "DOWNLOAD_HEX" "FILL" "FREE" "MEM_STATS"
+                        "ONES" "PING" "RESHAPE" "SLICE" "STATS" "SYNC" "TRANSPOSE_2D" "UPLOAD_HEX" "ZERO"))
+         "the registered surface")
+    (chk-err c (cv/register-core-tensor-verbs! reg) "ERR_INVALID_ARG"
+             "registering the family twice is a build error, not a replacement")
+    (chk-err c (dispatch sess reg "GEMM" nil nil nil) "ERR_UNKNOWN_VERB" "a verb this family does not own")
+    (test-tag-registry c sess reg)
+    (chk c (equal (text-of (dispatch sess reg "PING" nil nil nil)) "PONG") "registry PING")
+    (chk c (equal (text-of (dispatch sess reg "DEVICE" nil nil nil)) "cpu") "registry DEVICE")
+    (chk c (e/rt-ok? (dispatch sess reg "SYNC" nil nil nil)) "registry SYNC")
+    (chk-hex c sess (dispatch sess reg "FILL" nil (list 5 1 1 4294967295 4294967295) nil)
+             "ffffffffffffffff" "registry FILL of a u64 no fixnum could hold")
+    (chk-hex c sess (dispatch sess reg "FILL" nil (list 0 2 1 2 1065353216 0) nil) "0000803f0000803f"
+             "registry FILL from raw limbs")
+    (chk-hex c sess (dispatch sess reg "ZERO" nil (list 7 0) nil) "0000" "registry scalar ZERO")
+    (chk-hex c sess (dispatch sess reg "ONES" nil (list 8 1 2) nil) "803f803f" "registry ONES")
+    (chk-hex c sess (dispatch sess reg "ARANGE" nil (list 2 0 0 10 0 3 0) nil)
+             "00000000030000000600000009000000" "registry integer ARANGE")
+    (chk-hex c sess (dispatch sess reg "ARANGE" nil (list 4 4294967295 4294967295 2 0 1 0) nil)
+             "ffffffffffffffff00000000000000000100000000000000"
+             "registry ARANGE across zero, from two's complement limbs")
+    (chk-hex c sess (dispatch sess reg "ARANGE" nil (list 5 4294967293 4294967295 4294967295 4294967295 1 0) nil)
+             "fdfffffffffffffffeffffffffffffff" "registry ARANGE at the top of u64")
+    (chk-hex c sess (dispatch sess reg "ARANGE" nil (list 0) (list 0.0 1.0 0.25)) "000000000000803e0000003f0000403f"
+             "registry float ARANGE")
+    (let* ((up-r (dispatch sess reg "UPLOAD_HEX" nil (list 9 2 2 3 0 1 2 3 4 5) nil))
+           (m (slot-of sess (handle-of up-r))))
+      (chk c (equal (hex-of sess (tt/tensorslot-handle m)) "000102030405") "registry UPLOAD_HEX bytes")
+      (chk-hex c sess (dispatch sess reg "COPY" (list m) nil nil) "000102030405" "registry COPY")
+      (chk-hex c sess (dispatch sess reg "TRANSPOSE_2D" (list m) nil nil) "000301040205" "registry TRANSPOSE_2D")
+      (chk-hex c sess (dispatch sess reg "SLICE" (list m) (list 1 1 3) nil) "01020405" "registry SLICE")
+      (chk-hex c sess (dispatch sess reg "CONCAT" (list m m) (list 0) nil) "000102030405000102030405"
+               "registry CONCAT")
+      (chk c (equal (meta-of sess (handle-of (dispatch sess reg "RESHAPE" (list m) (list 1 6) nil))) "u8 (6)")
+             "registry RESHAPE")
+      (chk-hex c sess (dispatch sess reg "CAST" (list m) (list 2) nil)
+               "000000000100000002000000030000000400000005000000" "registry CAST")
+      (chk c (equal (text-of (dispatch sess reg "DOWNLOAD_HEX" (list m) nil nil)) "000102030405")
+             "registry DOWNLOAD_HEX")
+      (chk c (s/contains (text-of (dispatch sess reg "STATS" nil nil nil)) "device=cpu") "registry STATS")
+      (chk c (s/contains (text-of (dispatch sess reg "MEM_STATS" nil nil nil)) "host_bytes=") "registry MEM_STATS")
+      (chk c (e/rt-ok? (dispatch sess reg "FREE" (list m) nil nil)) "registry FREE")
+      (chk-err c (dispatch sess reg "COPY" (list m) nil nil) "ERR_STALE_HANDLE"
+               "a slot the transport resolved before the free"))
+    (test-registry-bad c sess reg)
+    (close! c sess)))
+
+;; VerbArgs that do not match the encoding, including a slot with a forged pointer.
+(def- test-registry-bad ((c i64) (sess cv/CoreSession) (reg vr/VerbRegistry)) -> nil (!io !ffi)
+  (let* ((real (slot-of sess (up sess "2" "0102")))
+         (forged (tt/make-tensorslot 424242 9 2 2 (list 2) nil 4096 0 nil nil))
+         (before (live-of sess)))
+    (chk-err c (dispatch sess reg "COPY" (list forged) nil nil) "ERR_STALE_HANDLE"
+             "a forged slot is looked up by handle, so its pointer is never read")
+    (chk-err c (dispatch sess reg "FILL" nil (list 99 1 1 0 0) nil) "ERR_INVALID_ARG" "a dtype code past the table")
+    (chk-err c (dispatch sess reg "FILL" nil (list 9 17 1) nil) "ERR_INVALID_ARG" "a rank past the cap")
+    (chk-err c (dispatch sess reg "FILL" nil (list 9 2 2) nil) "ERR_INVALID_ARG" "a shape shorter than its rank")
+    (chk-err c (dispatch sess reg "FILL" nil (list 9 1 1 256 0) nil) "ERR_INVALID_ARG" "raw bits wider than a u8")
+    (chk-err c (dispatch sess reg "FILL" nil (list 5 1 1 -1 0) nil) "ERR_INVALID_ARG" "a negative limb")
+    (chk-err c (dispatch sess reg "FILL" nil (list 5 1 1 4294967296 0) nil) "ERR_INVALID_ARG" "a limb past 32 bits")
+    (chk-err c (dispatch sess reg "FILL" nil (list 6 1 1 2 0) nil) "ERR_INVALID_ARG" "a bool that is neither 0 nor 1")
+    (chk-err c (dispatch sess reg "FILL" nil (list 9 -1 1 0) nil) "ERR_INVALID_ARG" "a negative rank")
+    (chk-err c (dispatch sess reg "ZERO" nil (list 9 2 2) nil) "ERR_INVALID_ARG" "a ZERO shape shorter than its rank")
+    (chk-err c (dispatch sess reg "ZERO" nil (list 9 1 1 5) nil) "ERR_INVALID_ARG" "ints after the shape of a ZERO")
+    (chk-err c (dispatch sess reg "RESHAPE" (list real) (list 1 2 9) nil) "ERR_INVALID_ARG" "ints after a new shape")
+    (chk-err c (dispatch sess reg "CAST" (list real) (list 2 2) nil) "ERR_INVALID_ARG" "a cast to two dtypes")
+    (chk-err c (dispatch sess reg "FILL" (list real) (list 9 1 1 1 0) nil) "ERR_INVALID_ARG"
+             "a tensor where the encoding has none")
+    (chk-err c (dispatch sess reg "ZERO" nil (list 9 1 1) (list 1.0)) "ERR_INVALID_ARG" "a stray float")
+    (chk-err c (dispatch sess reg "ARANGE" nil (list 0) (list 0.0 1.0)) "ERR_INVALID_ARG" "a missing step")
+    (chk-err c (dispatch sess reg "ARANGE" nil (list 2 0 0 1 0) nil) "ERR_INVALID_ARG" "a missing limb pair")
+    (chk-err c (dispatch sess reg "ARANGE" nil (list 2 0 0 1 0 -1 0) nil) "ERR_INVALID_ARG" "a negative ARANGE limb")
+    (chk-err c (dispatch sess reg "ARANGE" nil (list 2 0 0 1 0 1 0) (list 1.0)) "ERR_INVALID_ARG" "an integer ARANGE with a float")
+    (chk-err c (dispatch sess reg "ARANGE" nil (list 0 1) (list 0.0 1.0 0.5)) "ERR_INVALID_ARG" "a float ARANGE with an extra int")
+    (chk-err c (dispatch sess reg "ARANGE" nil nil nil) "ERR_INVALID_ARG" "an ARANGE without a dtype")
+    (chk-err c (dispatch sess reg "FILL" nil nil nil) "ERR_INVALID_ARG" "a FILL without ints")
+    (chk-err c (dispatch sess reg "UPLOAD_HEX" nil nil nil) "ERR_INVALID_ARG" "an UPLOAD_HEX without ints")
+    (chk-err c (dispatch sess reg "COPY" (list real real) nil nil) "ERR_INVALID_ARG" "a copy of two tensors")
+    (chk-err c (dispatch sess reg "SLICE" (list real) (list 0 0 1 1) nil) "ERR_INVALID_ARG" "a long slice")
+    (chk-err c (dispatch sess reg "UPLOAD_HEX" nil (list 9 1 1 256) nil) "ERR_INVALID_ARG" "a byte past 255")
+    (chk-err c (run sess "CAST" (list (str (tt/tensorslot-handle real)) "u8" "x")) "ERR_PARSE" "trailing text")
+    (chk-err c (dispatch sess reg "SLICE" (list real) (list 0 0) nil) "ERR_INVALID_ARG" "a short slice")
+    (chk-err c (dispatch sess reg "CONCAT" nil (list 0) nil) "ERR_INVALID_ARG" "concat with no tensors")
+    (chk-err c (dispatch sess reg "PING" nil (list 1) nil) "ERR_INVALID_ARG" "PING with an argument")
+    (chk-err c (dispatch sess reg "CAST" (list real) (list 42) nil) "ERR_DTYPE" "cast to a code past the table")
+    (chk c (fx= (live-of sess) before) "no bad VerbArgs allocated anything")))
+
+;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
+(def main () -> i64 (!io !ffi)
+  (let ((c (let (((v i64) (cdr (mp/host-mem-alloc 16)))) v)))
+    (mp/host-mem-zero! c 16)
+    (test-fill c)
+    (test-arange c)
+    (test-shapes c)
+    (test-huge-empty c)
+    (test-shape-errors c)
+    (test-cast-specials c)
+    (test-cast-edges c)
+    (test-cast-matrix c)
+    (test-session c)
+    (test-device c)
+    (test-mapped c)
+    (test-hostile c)
+    (test-registry c)
+    (let ((passed (ffi-read-i64-fx c 0))
+          (failed (ffi-read-i64-fx c 8)))
+      (mp/host-mem-free c)
+      (print (cat (if (fx= failed 0) "P1_CORE_VERBS_TEST_PASSED" "P1_CORE_VERBS_TEST_FAILED")
+                  " checks=" (str passed) " failures=" (str failed)))
+      (if (fx= failed 0) 0 1))))

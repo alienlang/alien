@@ -22,6 +22,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Touch's Android JNI bridge asks Typed Alien-S for AMBS gate storage and the chunk header size. The reconcile suite
   compares the remaining C audit records field for field against the leaf on 64-bit targets and Wasm32.
 
+- **Pure Alien host verbs and DLPack export:** The ML runtime has its 18 core tensor verbs
+  ([`core_verbs`](../ext/ml/rt_aln/wire/core_verbs.aln)) and 27 elementwise, reduction, norm and matmul verbs
+  ([`elem_verbs`](../ext/ml/rt_aln/wire/elem_verbs.aln)) as host reference kernels, dispatched by integer tag from
+  [`verb_registry`](../ext/ml/rt_aln/wire/verb_registry.aln). [`core.dlpack`](../ext/ml/rt_aln/core/dlpack.aln) exports
+  DLPack v0.8 and v1.0 descriptors from a pin table that keeps a buffer alive until its last consumer is done.
+  The daemon does not call them yet; it still runs the verbs of `cpu.ops` and `cpu.gemm` and the exporter of `io.dlpack`.
 - **AlienTouch primitive ABI:** Android and the iOS reconciler call the Typed Alien-S leaves directly. The core test
   checks compiler-emitted signatures on Clang 17, 21 and 23; only UIKit, Wasm and the C ABI fixture include the old header.
   Public header break: `ext/touch/ios/am_ios_reconciler.h` dropped the transitive `#include "../core/am_primitives.h"`.
