@@ -20,6 +20,8 @@
     ("CPU_BF16_TRANSPOSE" bf) ("CPU_BF16_ATTN" bf bf bf "1")
     ("CPU_BF16_GEMM_FAST" bf bf) ("FP8_GEMM_CPU_FAST" fp fp scale scale "2" "2" "2")
     ("QUANT_W8A8_GEMM_FAST" fp fp scale2 scale2 out2 "2" "2" "2")
+    ("QUANT_Q4_0_GEMM_FAST" x q4w out2 "2" "2" "2") ("QUANT_Q8_0_GEMM_FAST" x q8w out2 "2" "2" "2")
+    ("QUANT_Q4_0_GEMV_FAST" q4w scale2 gout "2" "2") ("QUANT_Q8_0_GEMV_FAST" q8w scale2 gout "2" "2")
     ("FP8_QUANTIZE_E4M3" x) ("FP8_DEQUANTIZE_E4M3" fp) ("FP8_QUANTIZE_E5M2" x) ("FP8_DEQUANTIZE_E5M2" fp)
     ("FP8_AMAX_SCALE" x "e4m3" "row") ("FP8_GEMM_CPU" fp fp scale scale "2" "2" "2" "NT" "bf16")
     ("CPU_MT_GEMM_F32" x y) ("CPU_MT_BF16_GEMM" bf bf "0" "1")
@@ -83,7 +85,11 @@
     (x16 0 (1 16) -1.0 2.0 4.0) (q16 9 (1 8) 33 49) (nvscale 9 (1 1) 56)
     (intcodes 9 (1 32) 1 2 3 15) (intzero 9 (1 1) 1) (intscale 0 (1 1) 0.5) (out1 0 (1 1))
     (sparse 0 (1 4) 1.0 0.0 2.0 0.0) (sparse-out 0 (1 4))
-    (sparse-pair 0 (1 2) 1.0 2.0) (sparse-meta 9 (1 1) 8)))
+    (sparse-pair 0 (1 2) 1.0 2.0) (sparse-meta 9 (1 1) 8)
+    ;; Two rows of one GGML block: a binary16 scale (1.0, then 2.0) and the weights 1 2 and 3 -4.
+    (q4w 9 (2 18) 0 60 9 10 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 64 11 4) (gout 0 (2))
+    (q8w 9 (2 34) 0 60 1 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+                  0 64 3 252)))
 
 ;; Raise with the exact code and message if the named success fixture fails.
 (def- require-ok ((verb str) (r (pair sym any))) -> any
@@ -231,8 +237,8 @@
   (let* ((pool (tp/cpu-pool-create 1)) (reg (registry pool)) (rows (cases))
          (st (rt/rt-state-new 1)) (unknown '("" "NO_SUCH_VERB" "CPU_BF16_GEMM_" "add" "SHUTDOWN")))
     (check "CPU" "legacy wire set" (s/sort-strings (rt/verb-names reg)) (s/sort-strings (case-names rows nil)))
-    (check "CPU" "verb count" (length rows) 126)
-    (check "CPU" "unique tag count" (map-len (check-cases reg rows (map))) 126)
+    (check "CPU" "verb count" (length rows) 130)
+    (check "CPU" "unique tag count" (map-len (check-cases reg rows (map))) 130)
     (check-unknown reg st unknown)
     (check "CPU" "unknown numeric tag" (result st 0 "" (cpu/cpu-dispatch-tag st 767 nil)) '(err "ERR_UNKNOWN_VERB" "767"))
     (rt/rt-set-poisoned! st)
@@ -240,5 +246,5 @@
     (rt/rt-state-destroy! st)
     (tp/cpu-pool-destroy! pool)
     (check-ptx)
-    (print "[PASS] CPU static dispatch: 126/126 success, error and poison parity; CAST PTX co-linked")
+    (print "[PASS] CPU static dispatch: 130/130 success, error and poison parity; CAST PTX co-linked")
     0))

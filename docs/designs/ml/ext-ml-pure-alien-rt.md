@@ -636,11 +636,17 @@ Planned files: `verb_registry`, `wire_protocol`, `plan_exec`, `transport`, `core
 Dispatch maps a verb name to an integer tag and matches on it statically, so handlers stay ordinary
 definitions with their own effects and the dispatcher needs no `!dyn`.
 
-`cpu/static_dispatch.aln` has landed that shape for `126` CPU verbs in eight modules (`bf16`,
+`cpu/static_dispatch.aln` has landed that shape for `130` CPU verbs in eight modules (`bf16`,
 `fast_lowbit_gemm`, `fp8`, `mt_accel`, `ops`, `quant_extra`, `tbe`, and `thread_pool`). It stores no handler
-closures, and its differential test matches the registry on `126/126` verbs for success, errors, and poison. The
+closures, and its differential test matches the registry on `130/130` verbs for success, errors, and poison. The
 other CPU verb modules still register closures through `cpu/rt_iface.aln` and have to move to tags before that
 adapter goes away.
+
+The Q4_0 and Q8_0 verbs of `fast_lowbit_gemm` run the SIMD leaves of `cpu/q4_simd_fast.als` when
+`ALIEN_ML_QSIMD_LIB` holds the absolute path of a shared object linked from them, and a portable path otherwise.
+The library must report the module's ABI number and define the leaves itself: those of a library that it needs do not
+count. A session looks for it once, even when several threads ask first, and the process keeps it open. Opening a file
+runs its constructors before it can be refused, so the path needs the same trust as `LD_LIBRARY_PATH`.
 
 - A request is `V1 <req_id> <VERB>` plus arguments, LF terminated, and the `V1` isn't optional. Replies are
   `OK <req_id>` with an optional payload, or `ERR` with request id, operation index, code, and message.

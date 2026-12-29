@@ -1,7 +1,13 @@
 ;;; Standalone suite for cpu.fast_lowbit_gemm: parity with the reference verbs, then a single-thread timing report.
 ;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/cpu/test_cpu_fast_lowbit_gemm.aln \
 ;;;   --link-exe <test-bin> --link-lib dl --link-lib pthread --link-lib m
-;;; Timings are printed, never asserted: the host is shared and the process is not pinned.
+;;; Timings are printed, never asserted: the host is shared and the process is not pinned. --serial starts no worker
+;;; threads, whose state the C library and cpu.thread_pool keep for the life of the process. It is the mode for Valgrind.
+;;;
+;;; The GGML verbs are checked here for their contract: which calls they refuse, and what a refused call may touch. It
+;;; holds on the portable path and on the leaves of ext/ml/rt_aln/cpu/q4_simd_fast.als, which the suite compiles with
+;;; the compiler under test (ALIEN_BIN, or build/alien) and maps. Their numerics are checked in
+;;; parity/test_fast_lowbit_q4_perf.aln.
 
 (import cpu.fast_lowbit_gemm :as fast)
 (import cpu.rt_iface :as rt)
@@ -9,7 +15,20 @@
 (import cpu.bf16 :as bf)
 (import cpu.fp8 :as fp8)
 (import cpu.quant_extra :as qx)
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
 (import str :as s)
+
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-feclear "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-fetest "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-feenable "feenableexcept" ((flags i32)) -> i32)
+(extern-c c-fedisable "fedisableexcept" ((flags i32)) -> i32)
 
 ;; Stops the executable on the first mismatch.
 (def- check ((ok bool) (label str)) -> i64
@@ -480,8 +499,545 @@
     (print (cat "[PASS] " label))
     0))
 
+;; ---- GGML contract ----
+
+;; One way to run the GGML verbs: a registry, the leaves it holds, and the address of qsimd_check_overlap, or 0 without
+;; leaves.
+(struct Path (label str) (reg rt/VerbRegistry) (leaves fast/GgmlLeaves) (overlap i64))
+
+;; Error code of a result, or "ok".
+(def- code-of ((r (pair sym any))) -> str (if (eq (car r) 'ok) "ok" (rt/rterr-code (cdr r))))
+
+;; Verb name of a product.
+(def- ggml-verb ((q4 bool) (gemv bool)) -> str (cat (if q4 "QUANT_Q4_0_" "QUANT_Q8_0_") (if gemv "GEMV_FAST" "GEMM_FAST")))
+
+;; Bytes of a weight row of k values whose block scales take `sb` bytes.
+(def- row-bytes ((q4 bool) (sb i64) (k i64)) -> i64 (fx* (fx/ (fx+ k 31) 32) (fx+ sb (if q4 16 32))))
+
+;; Fills bytes [i, n) of p with a pattern that has no zero byte.
+(def- stamp! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fx+ 1 (fxmod (fx* i 37) 251))) (stamp! p (fx+ i 1) n))))
+;; True when bytes [i, n) of p still hold that pattern.
+(def- stamped? ((p i64) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 p i) (fx+ 1 (fxmod (fx* i 37) 251))) (stamped? p (fx+ i 1) n))))
+
+;; Fills n weight rows. Weights before k are 1 and later ones are the most negative code, so a result that includes them
+;; is wrong. Every scale has these bits.
+(def- fill-ones! ((w i64) (q4 bool) (sb i64) (bits i64) (n i64) (k i64) (j i64)) -> i64 !ffi
+  (if (fx= j (fx* n (fx* 32 (fx/ (fx+ k 31) 32)))) 0
+    (let* ((i (fxmod j 32)) (b (fx+ w (fx* (fx/ j 32) (fx+ sb (if q4 16 32))))) (one (fx< (fxmod j (fx* 32 (fx/ (fx+ k 31) 32))) k)))
+      (cond ((not (fx= i 0)) 0)
+        ((fx= sb 2) (ffi-write-u16 b 0 bits))
+        (t (progn (ffi-write-u16 b 0 (fxand bits 65535)) (ffi-write-u16 b 2 (fxshr bits 16)))))
+      (cond
+        ((not q4) (ffi-write-u8 b (fx+ sb i) (if one 1 128)))
+        ((fx< i 16) (ffi-write-u8 b (fx+ sb i) (if one 9 0)))
+        (one (ffi-write-u8 b (fx+ sb (fx- i 16)) (fx+ 144 (fxand (ffi-read-u8 b (fx+ sb (fx- i 16))) 15))))
+        (t (ffi-write-u8 b (fx+ sb (fx- i 16)) (fxand (ffi-read-u8 b (fx+ sb (fx- i 16))) 15))))
+      (fill-ones! w q4 sb bits n k (fx+ j 1)))))
+
+;; One product over raw addresses: a (or x) is m x k f32, w holds n rows and y is m x n. A GEMV has m = 1.
+(struct Raw (q4 bool) (gemv bool) (m i64) (n i64) (k i64) (a int) (w int) (y int))
+
+;; Runs a product with the leaves of a path.
+(def- run-raw ((st rt/RtState) (x Path) (r Raw)) -> (pair sym any) !ffi
+  (if (raw-gemv r) (fast/fast-ggml-gemv! st (path-leaves x) (raw-q4 r) (raw-n r) (raw-k r) (raw-w r) (raw-a r) (raw-y r))
+    (fast/fast-ggml-gemm! st (path-leaves x) (raw-q4 r) (raw-m r) (raw-n r) (raw-k r) (raw-a r) (raw-w r) (raw-y r))))
+
+;; Address and capacity of the current workspace, from the runtime state header.
+(def- ws-ptr ((st rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw st) 48))
+(def- ws-cap ((st rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw st) 56))
+
+;; Runs one layout inside a stamped arena. `ok` says whether it is legal. A refused call leaves every byte of the arena
+;; and of the workspace alone, and keeps the workspace where it is. With leaves, qsimd_check_overlap must agree.
+(def- layout-case ((st rt/RtState) (x Path) (arena rt/TensorSlot) (r Raw) (ok bool) (label str)) -> i64 !ffi
+  (let* ((at (cat (path-label x) (if (raw-q4 r) " Q4_0" " Q8_0") (if (raw-gemv r) " GEMV " " GEMM ") label))
+         (ws (ws-ptr st)) (cap (ws-cap st))
+         (al (fx* (fx* (raw-m r) (raw-k r)) 4)) (wl (fx* (raw-n r) (row-bytes (raw-q4 r) 2 (raw-k r)))) (yl (fx* (fx* (raw-m r) (raw-n r)) 4)))
+    (stamp! (p arena) 0 (rt/tensorslot-nbytes arena))
+    (stamp! ws 0 cap)
+    (if (fx= (path-overlap x) 0) 0
+      (check (fx= (if ok 0 -1) (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64) (path-overlap x)
+                                 (raw-a r) al (raw-w r) wl (raw-y r) yl ws cap)) (cat at ": qsimd_check_overlap disagrees")))
+    (let ((got (code-of (run-raw st x r))))
+      (check (equal got (if ok "ok" "ERR_INVALID_ARG")) (cat at " gave " got))
+      (if ok 0
+        (check (and (stamped? (p arena) 0 (rt/tensorslot-nbytes arena)) (fx= (ws-ptr st) ws) (fx= (ws-cap st) cap) (stamped? ws 0 cap))
+               (cat at " wrote memory"))))))
+
+;; Puts y on the bl-byte operand at b: by one byte at each end, on its first byte and inside it. Next to it is legal.
+(def- around ((st rt/RtState) (x Path) (arena rt/TensorSlot) (r Raw) (b i64) (bl i64) (name str)) -> i64 !ffi
+  (let* ((yl (fx* (fx* (raw-m r) (raw-n r)) 4))
+         (go (lambda ((off i64) (ok bool) (how str))
+               (layout-case st x arena (make-raw (raw-q4 r) (raw-gemv r) (raw-m r) (raw-n r) (raw-k r) (raw-a r) (raw-w r) (fx+ b off)) ok
+                            (cat "y " how " " name)))))
+    (go (fx- 1 yl) nil "ends one byte into") (go (fx- bl 1) nil "starts one byte before the end of") (go 0 nil "starts with")
+    (go 8 nil "lies inside") (go (fx- 0 yl) t "ends at") (go bl t "starts at the end of")))
+
+;; Overlaps for one format and product. The state starts without a workspace, so the first products also cover one that
+;; would have to grow while an operand lies in it. Seven columns are more terms than the portable path keeps for itself.
+(def- overlap-case ((x Path) (q4 bool) (gemv bool)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (arena (tensor st (rt/DT-U8) (list 4096))) (m (if gemv 1 2)) (n 7) (k 40) (b (p arena))
+         (al (fx* (fx* m k) 4)) (wl (fx* n (row-bytes q4 2 k))) (yl (fx* (fx* m n) 4)) (a (fx+ b 512)) (w (fx+ b 1536)) (y (fx+ b 2560))
+         (in-ws (lambda ((how str))
+                  (let* ((ws (ws-ptr st)) (end (fx+ ws (fx- (ws-cap st) 1))) (at (lambda ((a i64) (w i64) (y i64)) (make-raw q4 gemv m n k a w y))))
+                    (layout-case st x arena (at a w ws) nil (cat "y on the " how)) (layout-case st x arena (at ws w y) nil (cat "a on the " how))
+                    (layout-case st x arena (at a ws y) nil (cat "w on the " how))
+                    (layout-case st x arena (at a w end) nil (cat "y at the end of the " how))
+                    (layout-case st x arena (at a w (fx- ws (fx- yl 1))) nil (cat "y one byte into the " how))
+                    ;; Without depth only y has bytes.
+                    (layout-case st x arena (make-raw q4 gemv m n 0 0 0 ws) nil (cat "y without depth on the " how)))))
+         (r (make-raw q4 gemv m n k a w y)))
+    (need (rt/rt-host-ws! st 64) "small workspace")
+    (in-ws "small workspace")
+    (layout-case st x arena r t "separate buffers")
+    (in-ws "workspace")
+    (around st x arena r a al "a")
+    (around st x arena r w wl "w")
+    ;; Operands are only read, so they may share bytes.
+    (layout-case st x arena (make-raw q4 gemv m n k a a y) t "a and w share bytes")
+    (rt/rt-state-destroy! st)))
+
+;; Bad arguments of products that also have an empty dimension, a missing buffer, and legal empty products.
+(def- empty-args ((st rt/RtState) (x Path) (q4 bool)) -> i64 !ffi
+  (let* ((y (tensor st (rt/DT-F32) (list 8))) (over 1073741825)
+         (want (lambda ((code str) (gemv bool) (m i64) (n i64) (k i64) (a i64) (w i64) (at i64))
+                 (progn
+                   (stamp! (p y) 0 32)
+                   (let ((got (code-of (run-raw st x (make-raw q4 gemv m n k a w at)))))
+                     (check (equal got code) (cat (path-label x) " empty product " (str (list m n k a w (fx= at 0))) " gave " got)))
+                   (check (stamped? (p y) 0 32) (cat (path-label x) " empty product wrote y")))))
+         (bad "ERR_INVALID_ARG") (out (p y)))
+    (want bad nil 0 -1 1 0 0 out) (want bad nil 0 1 -1 0 0 out) (want bad nil -1 0 1 0 0 out)
+    (want bad nil 1 -1 0 0 0 out) (want bad nil -1 1 0 0 0 out)
+    (want bad nil over 0 1 0 0 out) (want bad nil 0 over 1 0 0 out) (want bad nil 0 0 over 0 0 out) (want bad nil 1 over 0 0 0 out)
+    (want bad t 1 0 -1 0 0 out) (want bad t 1 -1 0 0 0 out) (want bad t 1 0 over 0 0 out) (want bad t 1 over 0 0 0 out)
+    ;; Operands that are not empty need an address, even when y is empty; empty ones do not.
+    (want bad nil 0 2 4 0 0 out) (want bad nil 2 0 4 0 0 out) (want bad nil 2 2 0 0 0 0) (want bad nil 2 2 4 0 out out)
+    (want "ok" nil 0 2 4 0 out 0) (want "ok" nil 2 0 4 out 0 0) (want "ok" nil 0 0 1073741824 0 0 0) (want "ok" t 1 0 0 0 0 0)
+    0))
+
+;; Requires a verb call to give `code`. When it is an error, the nb bytes at mem must still hold the stamp.
+(def- verb-case ((st rt/RtState) (x Path) (verb str) (args (list str)) (code str) (mem i64) (nb i64) (label str)) -> i64 (!ffi !dyn)
+  (progn
+    (if (equal code "ok") 0 (stamp! mem 0 nb))
+    (let ((got (code-of (rt/verb-dispatch (path-reg x) st verb args))))
+      (check (equal got code) (cat (path-label x) " " verb " " label " gave " got))
+      (check (or (equal code "ok") (stamped? mem 0 nb)) (cat (path-label x) " " verb " " label " wrote memory")))))
+
+;; A tensor over memory that it does not own.
+(def- view ((st rt/RtState) (dt i64) (shape (list i64)) (at i64)) -> rt/TensorSlot !ffi
+  (need (rt/rt-tensor-alloc-borrowed! st dt shape at) "view"))
+
+;; Borrowed tensors in one verb. y is refused when it is borrowed and when a borrowed operand overlaps it. Borrowed
+;; operands elsewhere work: 40 products of 1, 1 and the scale 2^0 give 40.
+(def- borrow-case ((x Path) (q4 bool) (gemv bool)) -> i64 (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 1)) (f32 (rt/DT-F32)) (u8 (rt/DT-U8)) (m (if gemv 1 2)) (n 7) (k 40) (verb (ggml-verb q4 gemv))
+         (rb (row-bytes q4 2 k)) (wl (fx* n rb)) (ash (if gemv (list k) (list m k))) (ysh (if gemv (list n) (list m n))) (yn (fx* m n))
+         (dims (if gemv (list "7" "40") (list "2" "7" "40")))
+         (args (lambda ((a rt/TensorSlot) (w rt/TensorSlot) (y rt/TensorSlot))
+         (append (if gemv (list (h w) (h a) (h y)) (list (h a) (h w) (h y))) dims)))
+         (big (tensor st u8 (list 4096))) (b (p big)) (a (tensor st f32 ash)) (w (tensor st u8 (list wl))) (y (tensor st f32 ysh))
+         (go (lambda ((a rt/TensorSlot) (w rt/TensorSlot) (y rt/TensorSlot) (label str))
+               (verb-case st x verb (args a w y) "ERR_INVALID_ARG" b 4096 label))))
+    (go a w (view st f32 ysh b) "borrowed y")
+    (go a w (view st f32 ysh (fx+ b 1000)) "borrowed y inside a buffer")
+    (check (rt/rt-tensor-mark-borrowed! st (rt/tensorslot-handle y)) "lend y")
+    (verb-case st x verb (args a w y) "ERR_INVALID_ARG" (p y) (fx* yn 4) "lent y")
+    ;; The state no longer owns the storage of the lent tensor.
+    (rt/rt-host-free! st (p y))
+    ;; An owned y, and operands that are views reaching into it.
+    (let ((own (tensor st f32 ysh)))
+      (verb-case st x verb (args (view st f32 ash (p own)) w own) "ERR_INVALID_ARG" (p own) (fx* yn 4) "a starts with y")
+      (verb-case st x verb (args (view st f32 ash (fx+ (p own) (fx- (fx* yn 4) 1))) w own) "ERR_INVALID_ARG" (p own) (fx* yn 4) "a starts in y")
+      (verb-case st x verb (args a (view st u8 (list wl) (fx- (p own) (fx- wl 1))) own) "ERR_INVALID_ARG" (p own) (fx* yn 4) "w ends in y")
+      (verb-case st x verb (args a (view st u8 (list n rb) (fx+ (p own) 5)) own) "ERR_INVALID_ARG" (p own) (fx* yn 4) "w starts in y")
+      ;; Borrowed operands that touch nothing are the normal case of mapped weights.
+      (sk/simd-fill-f32 b 1.0 (fx* m k))
+      (fill-ones! (fx+ b 1024) q4 2 15360 n k 0)
+      (verb-case st x verb (args (view st f32 ash b) (view st u8 (list n rb) (fx+ b 1024)) own) "ok" 0 0 "borrowed operands")
+      (all-equal! own 40.0 0 yn "borrowed operands")
+      ;; The call above left a workspace; a view of it is no operand either.
+      (verb-case st x verb (args (view st f32 ash (ws-ptr st)) w own) "ERR_INVALID_ARG" (p own) (fx* yn 4) "a in the workspace")
+      (verb-case st x verb (args a (view st u8 (list wl) (ws-ptr st)) own) "ERR_INVALID_ARG" (p own) (fx* yn 4) "w in the workspace"))
+    (rt/rt-state-destroy! st)))
+
+;; Requires f32 elements [i, e) of x to equal v.
+(def- all-equal! ((x rt/TensorSlot) (v f64) (i i64) (e i64) (label str)) -> i64 !ffi
+  (if (fx>= i e) 0
+    (progn
+      (check (f64= (f32-at x i) v) (cat label " element " (str i) ": got " (f64->str (f32-at x i)) ", want " (f64->str v)))
+      (all-equal! x v (fx+ i 1) e label))))
+
+;; Three rows of ones times weights of 1, where row 1 of a is NaN. The value after the last one of row 0 is a NaN of row
+;; 1, and weights past k have the largest magnitude. Rows 0 and 2 must be exactly k times the scale. Scales go from the
+;; smallest binary16 subnormal to the largest finite value.
+(def- past-k ((x Path) (q4 bool) (scales (list i64)) (ks (list i64))) -> i64 (!ffi !dyn)
+  (cond
+    ((null scales) 0)
+    ((null ks) (past-k x q4 (cdr scales) '(1 2 3 5 31 32 33 35 63)))
+    (t
+     (let* ((st (rt/rt-state-new 1)) (k (car ks)) (a (tensor st (rt/DT-F32) (list 3 k)))
+            (w (tensor st (rt/DT-U8) (list 5 (row-bytes q4 2 k))))
+            (y (tensor st (rt/DT-F32) (list 3 5))) (one (tensor st (rt/DT-F32) (list k))) (v (tensor st (rt/DT-F32) (list 5)))
+            (want (f64* (f64 k) (f16-bits->f32 (car scales))))
+            (at (cat (path-label x) (if q4 " Q4_0" " Q8_0") " k=" (str k) " scale bits " (str (car scales)))))
+       (sk/simd-fill-f32 (p a) 1.0 (fx* 3 k))
+       (rt/rt-memset (fx+ (p a) (fx* k 4)) 255 (fx* k 4))
+       (sk/simd-fill-f32 (p one) 1.0 k)
+       (fill-ones! (p w) q4 2 (car scales) 5 k 0)
+       (need (rt/verb-dispatch (path-reg x) st (ggml-verb q4 nil) (list (h a) (h w) (h y) "3" "5" (str k))) at)
+       (check (f64> want 0.0) "tiny scales do not vanish")
+       (all-equal! y want 0 5 at)
+       (all-equal! y want 10 15 at)
+       (check (not (f64= (f32-at y 7) (f32-at y 7))) (cat at ": the NaN row stays NaN"))
+       (need (rt/verb-dispatch (path-reg x) st (ggml-verb q4 t) (list (h w) (h one) (h v) "5" (str k))) at)
+       (all-equal! v want 0 5 (cat at " GEMV"))
+       (rt/rt-state-destroy! st)
+       (past-k x q4 scales (cdr ks))))))
+
+;; The leaf with binary32 scales, which GGML files do not have, so no verb reaches it: k ones times weights of 1 give k
+;; times the scale. Subnormal scales keep their value. The last scale is finite, but times a weight past k it is
+;; infinite, and must not turn the sum into NaN.
+(def- wide-scales ((st rt/RtState) (x Path) (q4 bool) (scales (list i64)) (ks (list i64))) -> i64 !ffi
+  (cond
+    ((null scales) 0)
+    ((null ks) (wide-scales st x q4 (cdr scales) '(1 2 3 5 6 7)))
+    (t
+     (let* ((k (car ks)) (n 5) (a (tensor st (rt/DT-F32) (list 2 k))) (wl (fx* n (row-bytes q4 4 k)))
+            (w (tensor st (rt/DT-U8) (list wl))) (y (tensor st (rt/DT-F32) (list 2 n)))
+            (ws (tensor st (rt/DT-U8) (list 21824))) (l (path-leaves x)) (scale (f32-bits->f64 (car scales))))
+       (sk/simd-fill-f32 (p a) 1.0 (fx* 2 k))
+       (fill-ones! (p w) q4 4 (car scales) n k 0)
+       (check (fx= 0 (call-c-fn (c-fn (i64 i64 i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64) -> i64)
+                       (if q4 (fast/ggmlleaves-gemm4 l) (fast/ggmlleaves-gemm8 l)) 2 n k (p a) (fx* 8 k) k (p w) wl 1 (p y) (fx* 8 n) n (p ws) 21824))
+              "binary32 scale status")
+       (check (f64> scale 0.0) "binary32 scale")
+       (all-equal! y (f64* (f64 k) scale) 0 (fx* 2 n) (cat (if q4 "Q4_0" "Q8_0") " k=" (str k) " binary32 scale bits " (str (car scales))))
+       (wide-scales st x q4 scales (cdr ks))))))
+
+;; A poisoned session refuses every GGML product: verbs before they read an argument, kernels before they check one.
+(def- poison-case ((x Path) (q4 bool) (gemv bool)) -> i64 (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 1)) (verb (ggml-verb q4 gemv)) (a (tensor st (rt/DT-F32) (if gemv (list 4) (list 1 4))))
+         (w (tensor st (rt/DT-U8) (list (row-bytes q4 2 4)))) (y (tensor st (rt/DT-F32) (if gemv (list 1) (list 1 1))))
+         (ops (if gemv (list (h w) (h a) (h y)) (list (h a) (h w) (h y)))) (dims (if gemv (list "1" "4") (list "1" "1" "4")))
+         (code "ERR_SESSION_POISONED")
+         (kernel (lambda ((n i64)) (check (equal code (code-of (run-raw st x (make-raw q4 gemv 1 n 4 (p a) (p w) (p y)))))
+                                          (cat (path-label x) " poisoned kernel, n = " (str n))))))
+    (verb-case st x verb (append ops dims) "ok" 0 0 "before poisoning")
+    (rt/rt-set-poisoned! st)
+    (verb-case st x verb (append ops dims) code (p y) 4 "valid call")
+    (verb-case st x verb (append ops (list "x" "y" "z")) code (p y) 4 "unreadable dimensions")
+    (verb-case st x verb (list "999999") code (p y) 4 "unknown tensor")
+    (kernel 1) (kernel 0) (kernel -1)
+    (check (stamped? (p y) 0 4) "poisoned kernels leave y alone")
+    (rt/rt-state-destroy! st)))
+
+;; K = 0 through one verb: y becomes zero, and nothing else changes. w is [N, 0] or [0], and an operand may also be an empty
+;; view without storage. Shapes, the ownership of y and the range of K are checked as for any other K.
+(def- no-depth ((x Path) (q4 bool) (gemv bool)) -> i64 (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 1)) (f32 (rt/DT-F32)) (u8 (rt/DT-U8)) (verb (ggml-verb q4 gemv)) (ash (if gemv (list 0) (list 2 0))) (ysh (if gemv (list 3) (list 2 3)))
+         (nb (if gemv 12 24)) (a (tensor st f32 ash)) (rows (tensor st u8 (list 3 0))) (flat (tensor st u8 (list 0))) (y (tensor st f32 ysh))
+         (args (lambda ((a rt/TensorSlot) (w rt/TensorSlot) (y rt/TensorSlot) (k str))
+                 (if gemv (list (h w) (h a) (h y) "3" k) (list (h a) (h w) (h y) "2" "3" k))))
+         (zero (lambda ((a rt/TensorSlot) (w rt/TensorSlot) (label str))
+                 (stamp! (p y) 0 nb)
+                 (verb-case st x verb (args a w y "0") "ok" 0 0 label)
+                 (all-equal! y 0.0 0 (fx/ nb 4) label)))
+         (bad (lambda ((a rt/TensorSlot) (w rt/TensorSlot) (y rt/TensorSlot) (k str) (code str) (label str))
+                (verb-case st x verb (args a w y k) code (p y) nb label))))
+    (zero a rows "K = 0, w [N, 0]")
+    (zero a flat "K = 0, w [0]")
+    (zero (view st f32 ash 0) (view st u8 (list 0) 0) "K = 0, empty views without storage")
+    (bad a (tensor st u8 (list 2 0)) y "0" "ERR_SHAPE" "K = 0, one row too few")
+    (bad a (tensor st u8 (list 0 3)) y "0" "ERR_SHAPE" "K = 0, w transposed")
+    (bad a (tensor st u8 (list (row-bytes q4 2 1))) y "0" "ERR_SHAPE" "K = 0, w with a block")
+    (bad (tensor st f32 (if gemv (list 1) (list 2 1))) rows y "0" "ERR_SHAPE" "K = 0, a with depth")
+    (bad a rows (tensor st f32 (if gemv (list 4) (list 3 2))) "0" "ERR_SHAPE" "K = 0, wrong y")
+    (bad a rows y "-1" "ERR_SHAPE" "K = -1") (bad a rows y "1" "ERR_SHAPE" "K = 1 of empty operands")
+    ;; Views of the right shapes for K = 2^30 + 1, so that only the range of K refuses them. Nothing reads them.
+    (let ((over 1073741825))
+      (bad (view st f32 (if gemv (list over) (list 2 over)) 4096) (view st u8 (list 3 (row-bytes q4 2 over)) 4096) y (str over) "ERR_SHAPE" "K = 2^30 + 1"))
+    (let ((mem (tensor st u8 (list nb)))) (bad a rows (view st f32 ysh (p mem)) "0" "ERR_INVALID_ARG" "K = 0, borrowed y"))
+    (rt/rt-state-destroy! st)))
+
+;; ---- Exception flags ----
+
+;; FE_INVALID, FE_DIVBYZERO and FE_OVERFLOW: 1, 4 and 8 on x86-64, and 1, 2 and 4 on AArch64.
+(def- FE-FLAGS () -> i64 !exec (if (s/starts-with (ch/host-target) "aarch64") 7 13))
+
+;; Whether this host keeps the flags. Valgrind does not. Storing 2^1000 as f32 overflows.
+(def- keeps-flags? ((flags i64)) -> bool !ffi
+  (let ((x (ffi-alloc-buf 8)))
+    (c-feclear flags)
+    (ffi-write-f32 x 0 (f64 (pow2 1000)))
+    (let ((got (c-fetest flags))) (c-feclear flags) (ffi-free-buf x 8) (not (fx= got 0)))))
+
+;; Nine rows of 128 weights of 2 with the scale 2^-24 (0x0001), times FLT_MAX and -FLT_MAX at depths i and j and 0
+;; elsewhere. The absolute terms add up to about 2^106 and the result is 0, but FLT_MAX * 2 is not an f32. The kernel and
+;; the verb raise no flag, and the kernel finishes where each of them traps, which would kill the process.
+(def- opposite-case ((st rt/RtState) (x Path) (q4 bool) (gemv bool) (flags i64) (i i64) (j i64)) -> i64 (!ffi !dyn)
+  (let* ((n 9) (k 128) (a (tensor st (rt/DT-F32) (if gemv (list k) (list 1 k)))) (rb (row-bytes q4 2 k)) (w (tensor st (rt/DT-U8) (list n rb)))
+         (y (tensor st (rt/DT-F32) (if gemv (list n) (list 1 n)))) (r (make-raw q4 gemv 1 n k (p a) (p w) (p y)))
+         (at (cat (path-label x) (if q4 " Q4_0" " Q8_0") (if gemv " GEMV" " GEMM") " of FLT_MAX at " (str i) " and -FLT_MAX at " (str j)))
+         (quiet (lambda ((how str)) (let ((got (c-fetest flags))) (c-feclear flags) (check (fx= got 0) (cat at " raised flags " (str got) how)))))
+         (dims (if gemv (list "9" "128") (list "1" "9" "128"))))
+    (fill-twos! (p w) q4 (fx* n 4))
+    (ffi-write-f32 (p a) (fx* i 4) 340282346638528859811704183484516925440.0)
+    (ffi-write-f32 (p a) (fx* j 4) -340282346638528859811704183484516925440.0)
+    (stamp! (p y) 0 (fx* n 4))
+    (c-feclear flags)
+    (need (run-raw st x r) at)
+    (quiet "")
+    (all-equal! y 0.0 0 n at)
+    (c-feenable flags)
+    (let ((code (code-of (run-raw st x r))))
+      (c-fedisable flags)
+      (check (equal code "ok") (cat at " with traps")))
+    (need (rt/verb-dispatch (path-reg x) st (ggml-verb q4 gemv) (append (if gemv (list (h w) (h a) (h y)) (list (h a) (h w) (h y))) dims)) at)
+    (quiet " through its verb")
+    (all-equal! y 0.0 0 n at)))
+;; Fills n blocks with weights of 2 under the smallest binary16 scale.
+(def- fill-twos! ((d i64) (q4 bool) (n i64)) -> i64 !ffi
+  (if (fx= n 0) 0
+    (let ((bb (if q4 18 34)))
+      (rt/rt-memset d (if q4 170 2) bb)
+      (ffi-write-u16 d 0 1)
+      (fill-twos! (fx+ d bb) q4 (fx- n 1)))))
+
+;; Both signs in one lane, in two lanes, in two blocks, and at both ends.
+(def- flags-case ((x Path) (q4 bool) (gemv bool)) -> i64 (!ffi !dyn !exec)
+  (let ((st (rt/rt-state-new 1)) (flags (FE-FLAGS)))
+    (opposite-case st x q4 gemv flags 0 1) (opposite-case st x q4 gemv flags 0 8) (opposite-case st x q4 gemv flags 40 3)
+    (opposite-case st x q4 gemv flags 5 101) (opposite-case st x q4 gemv flags 127 0)
+    (rt/rt-state-destroy! st)))
+
+;; ---- Leaves that only report ----
+
+;; Stand-in for a GEMM leaf. It touches no operand: it writes the addresses and sizes of its tile to its scratch area.
+(def- report-gemm ((m i64) (n i64) (_k i64) (a int) (_al i64) (_lda i64) (w int) (_wl i64) (_wide i64) (y int) (_yl i64) (_ldc i64) (ws int) (_sl i64)) -> i64 !ffi
+  (report! ws m n a w y))
+;; Stand-in for a GEMV leaf.
+(def- report-gemv ((n i64) (_k i64) (w int) (_wl i64) (_wide i64) (x int) (_xl i64) (y int) (_yl i64) (ws int) (_sl i64)) -> i64 !ffi
+  (report! ws 1 n x w y))
+;; Writes one report. Returns 0, the status of success.
+(def- report! ((ws int) (m i64) (n i64) (a int) (w int) (y int)) -> i64 !ffi
+  (progn (ffi-write-i64 ws 0 m) (ffi-write-i64 ws 8 n) (ffi-write-ptr ws 16 a) (ffi-write-ptr ws 24 w) (ffi-write-ptr ws 32 y) 0))
+
+;; Stand-in for a leaf that refuses every call.
+(def- refuse-tile ((_m i64)) -> i64 -1)
+
+;; Leaves that report, or that refuse.
+(def- stand-in-leaves ((refuse bool)) -> fast/GgmlLeaves !ffi
+  (let ((gemm (ffi-callback report-gemm ((m i64) (n i64) (k i64) (a c-ptr) (al i64) (lda i64) (w c-ptr) (wl i64) (wide i64) (y c-ptr) (yl i64) (ldc i64) (ws c-ptr) (sl i64)) -> i64))
+        (gemv (ffi-callback report-gemv ((n i64) (k i64) (w c-ptr) (wl i64) (wide i64) (x c-ptr) (xl i64) (y c-ptr) (yl i64) (ws c-ptr) (sl i64)) -> i64))
+        (none (ffi-callback refuse-tile ((m i64)) -> i64)))
+    (if refuse (fast/make-ggmlleaves none none none none) (fast/make-ggmlleaves gemm gemm gemv gemv))))
+
+;; Address of the report of chunk c: the scratch areas of 21824 bytes follow 128 bytes of words in the workspace.
+(def- report-at ((st rt/RtState) (c i64)) -> int !ffi (+ (ffi-read-ptr (rt/rtstate-raw st) 48) (fx+ 128 (fx* c 21824))))
+
+;; ---- Tagged addresses ----
+
+;; Addresses as Android's allocator returns them, with 0xb4 in the top byte, so above 2^63.
+(def- TAG () -> int 12970366926827028480)
+(def- tagged ((low i64)) -> int (+ (TAG) low))
+
+;; Tagged operands reach a leaf unchanged on one thread and on a pool, and the chunks start where they should. Bad tagged
+;; layouts give error codes, not exceptions. Nothing here reads an operand: this memory does not exist.
+(def- tagged-case ((pool tp/CpuPool) (q4 bool) (gemv bool)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 8)) (l (stand-in-leaves nil)) (m (if gemv 1 64)) (n (if gemv 4096 256)) (k 1024) (a (tagged 545766244352))
+         (w (tagged 546303115264)) (y (tagged 546839986176)) (al (fx* (fx* m k) 4)) (rb (row-bytes q4 2 k)) (yl (fx* (fx* m n) 4))
+         (one (lambda ((a int) (w int) (y int)) (if gemv (fast/fast-ggml-gemv! st l q4 n k w a y) (fast/fast-ggml-gemm! st l q4 m n k a w y))))
+         (same (lambda ((c i64) (a int) (w int) (y int))
+                 (let ((r (report-at st c)))
+                   (check (and (= (ffi-read-ptr r 16) a) (= (ffi-read-ptr r 24) w) (= (ffi-read-ptr r 32) y)) (cat "tagged addresses of chunk " (str c) " changed")))))
+         (bad (lambda ((a int) (w int) (y int) (label str)) (check (equal (code-of (one a w y)) "ERR_INVALID_ARG") (cat "tagged operands: " label)))))
+    (check (and (= a 12970367472593272832) (> a 9223372036854775807)) "a tagged address has bit 63 set")
+    (need (one a w y) "tagged operands")
+    (same 0 a w y)
+    (need (if gemv (fast/mt-ggml-gemv! st pool l q4 n k w a y) (fast/mt-ggml-gemm! st pool l q4 m n k a w y)) "tagged operands on a pool")
+    (same 0 a w y)
+    (let ((cols (ffi-read-i64-fx (report-at st 0) 8)))
+      (if (fx= (tp/cpu-pool-threads pool) 1) 0
+        (progn (check (fx< cols n) "the pool splits the product")
+               (same 1 a (+ w (fx* cols rb)) (+ y (fx* cols 4))))))
+    (bad a w a "y on a") (bad a w (+ a (fx- al 1)) "y on the last byte of a") (bad a w (- a (fx- yl 1)) "y ends in a") (bad a w w "y on w")
+    ;; The tag does not make it other memory.
+    (bad a w 545766244352 "y on a without its tag") (bad a 546303115264 w "y on w, whose tag is missing")
+    ;; Tags that differ in one bit, for each bit of the top byte: y on a, w on y, and the last byte of a.
+    (each-count '(56 57 58 59 60 61 62 63)
+      (lambda ((bit i64)) -> i64
+        (let* ((flip (lambda ((x int)) -> int (if (= (mod (/ x (pow2 bit)) 2) 1) (- x (pow2 bit)) (+ x (pow2 bit))))) (at (cat " with bit " (str bit) " of the tag flipped")))
+          (check (not (= (flip a) a)) "the flipped tag is another address")
+          (bad a w (flip a) (cat "y on a" at)) (bad (flip a) w a (cat "y on a" at " in a")) (bad a w (flip w) (cat "y on w" at))
+          (bad a w (flip (+ a (fx- al 1))) (cat "y on the last byte of a" at))
+          (need (one a w (flip (- a yl))) (cat "y next to a" at)))))
+    (need (one a w (- a yl)) "tagged y next to a")
+    (bad (TAG) w y "a tag without an address") (bad -1 w y "a negative address") (bad a w (- 18446744073709551616 4) "y past the end")
+    (bad a w 18446744073709551616 "an address of 65 bits")
+    ;; The portable dot products take them too. Without terms they read nothing.
+    (check (f64= 0.0 (if q4 (sk/simd-q4-0-dot-f32 w a 0) (sk/simd-q8-0-dot-f32 w a 0))) "the portable path refuses tagged addresses")
+    ;; Leaves at tagged addresses are kept as they are. A tiny product does not call them, and a refused one does not either.
+    (let ((far (fast/make-ggmlleaves a w y (TAG))) (t1 (tensor st (rt/DT-F32) (list 1 1))) (t2 (tensor st (rt/DT-U8) (list 34))))
+      (check (and (= (fast/ggmlleaves-gemm4 far) a) (= (fast/ggmlleaves-gemm8 far) w) (= (fast/ggmlleaves-gemv4 far) y) (= (fast/ggmlleaves-gemv8 far) (TAG)))
+             "tagged leaf addresses changed")
+      (need (fast/fast-ggml-gemm! st far q4 1 1 1 (p t1) (p t2) (p (tensor st (rt/DT-F32) (list 1 1)))) "a tiny product with tagged leaves")
+      (check (equal (code-of (fast/fast-ggml-gemm! st far q4 m n k a w a)) "ERR_INVALID_ARG") "a refused product with tagged leaves"))
+    (rt/rt-state-destroy! st)))
+;; 2^e.
+(def- pow2 ((e i64)) -> int (if (fx= e 0) 1 (* 2 (pow2 (fx- e 1)))))
+
+;; The session's own words also hold tagged addresses: the workspace in word 6 and the found leaves in words 18 to 21. Here
+;; they are planted, and nothing reads that memory. An operand on the workspace is refused whatever the two tags are.
+(def- tagged-header () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (raw (rt/rtstate-raw st)) (l (stand-in-leaves nil)) (ws (tagged 547376857088)) (far (tagged 549755813888)) (y (tagged 551903297536))
+         (_grow (need (rt/rt-host-ws! st 4096) "workspace")) (own (ffi-read-ptr raw 48)) (cap (ws-cap st))
+         (refused (lambda ((a int) (w int) (y int) (label str))
+                    (check (equal (code-of (fast/fast-ggml-gemm! st l t 2 7 40 a w y)) "ERR_INVALID_ARG") (cat "tagged workspace: " label)))))
+    (ffi-write-ptr raw 48 ws)
+    (refused far (+ far 4096) ws "y on it") (refused far (+ far 4096) 547376857088 "y on it without the tag")
+    (refused ws far y "a on it") (refused far (+ ws (fx- cap 1)) y "w on its last byte")
+    (ffi-write-ptr raw 48 own)
+    (put-leaves! raw (list (tagged 4096) (tagged 8192) (tagged 12288) (TAG)))
+    (let ((kept (fast/session-ggml-leaves st)))
+      (check (and (= (fast/ggmlleaves-gemm4 kept) (tagged 4096)) (= (fast/ggmlleaves-gemm8 kept) (tagged 8192)) (= (fast/ggmlleaves-gemv4 kept) (tagged 12288))
+                  (= (fast/ggmlleaves-gemv8 kept) (TAG))) "a session changed the tagged addresses of its leaves"))
+    (rt/rt-state-destroy! st)))
+;; Makes these the leaves that a session has found.
+(def- put-leaves! ((raw int) (xs (list int))) -> i64 !ffi
+  (progn (ffi-write-ptr raw 144 (nth 0 xs)) (ffi-write-ptr raw 152 (nth 1 xs)) (ffi-write-ptr raw 160 (nth 2 xs)) (ffi-write-ptr raw 168 (nth 3 xs))
+         (ffi-write-i64 raw 136 1) 0))
+
+;; The same products over real memory through tagged addresses, on every path. Only AArch64 ignores the top byte of an
+;; address in user space.
+(def- tagged-memory ((x Path) (q4 bool) (gemv bool)) -> i64 (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 1)) (n 7) (k 40) (m (if gemv 1 2)) (a (tensor st (rt/DT-F32) (list m k))) (w (tensor st (rt/DT-U8) (list n (row-bytes q4 2 k))))
+         (y (tensor st (rt/DT-F32) (list m n))))
+    (sk/simd-fill-f32 (p a) 1.0 (fx* m k))
+    (fill-ones! (p w) q4 2 15360 n k 0)
+    (need (run-raw st x (make-raw q4 gemv m n k (tagged (p a)) (tagged (p w)) (tagged (p y)))) "tagged memory")
+    (all-equal! y 40.0 0 (fx* m n) (cat (path-label x) " tagged memory"))
+    (need (run-raw st x (make-raw q4 gemv m n 0 0 0 (tagged (p y)))) "tagged memory without depth")
+    (all-equal! y 0.0 0 (fx* m n) (cat (path-label x) " tagged memory without depth"))
+    (rt/rt-state-destroy! st)))
+
+;; ---- Choice of the path and of the chunks ----
+
+;; Products of at most 96 terms in whole blocks, or 256 in partial ones, never reach a leaf, and larger ones do. The leaf
+;; refuses, so only the portable path succeeds.
+(def- tiny-products ((q4 bool)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (l (stand-in-leaves t)) (a (p (tensor st (rt/DT-F32) (list 2048)))) (w (p (tensor st (rt/DT-U8) (list 16384)))) (y (p (tensor st (rt/DT-F32) (list 512))))
+         (want (lambda ((code str) (m i64) (n i64) (k i64))
+                 (check (equal (code-of (fast/fast-ggml-gemm! st l q4 m n k a w y)) code) (cat "path of GEMM " (str (list m n k))))
+                 (if (fx= m 1) (check (equal (code-of (fast/fast-ggml-gemv! st l q4 n k w a y)) code) (cat "path of GEMV " (str (list n k)))) 0))))
+    (want "ok" 1 1 1) (want "ok" 1 3 32) (want "ok" 3 1 32) (want "ok" 1 1 96) (want "ok" 1 8 31) (want "ok" 2 4 31) (want "ok" 1 256 1) (want "ok" 1 1 255)
+    (want "ERR_WORKER" 1 4 32) (want "ERR_WORKER" 2 2 32) (want "ERR_WORKER" 1 1 128) (want "ERR_WORKER" 1 9 31) (want "ERR_WORKER" 1 257 1) (want "ERR_WORKER" 1 1 257)
+    (rt/rt-state-destroy! st)))
+
+;; Sum of the rows times columns that chunks [c, e) reported.
+(def- reported ((st rt/RtState) (c i64) (e i64) (acc i64)) -> i64 !ffi
+  (if (fx= c e) acc (reported st (fx+ c 1) e (fx+ acc (fx* (ffi-read-i64-fx (report-at st c) 0) (ffi-read-i64-fx (report-at st c) 8))))))
+
+;; A product with work for eight threads on a pool of eight gives each thread of the session one chunk. The chunks cover
+;; every cell once, and their scratch areas are the whole workspace. A single chunk would leave the pool idle.
+(def- pooled-chunks ((pool tp/CpuPool) (gemv bool) (m i64) (n i64)) -> i64 (!actors !ffi !try !dyn)
+  (let ((l (stand-in-leaves nil)))
+    (each-count '(1 2 7 8)
+      (lambda ((threads i64))
+        (let ((st (rt/rt-state-new threads)) (at (cat (if gemv "GEMV" "GEMM") " on " (str threads) " threads")))
+          (need (if gemv (fast/mt-ggml-gemv! st pool l t n 1024 (tagged 4096) (tagged 1099511627776) (tagged 2199023255552))
+                  (fast/mt-ggml-gemm! st pool l t m n 1024 (tagged 4096) (tagged 1099511627776) (tagged 2199023255552))) at)
+          (check (fx= (ws-cap st) (fx+ 128 (fx* threads 21824))) (cat at ": wrong number of chunks"))
+          (check (fx= (reported st 0 threads 0) (fx* m n)) (cat at ": the chunks do not cover y"))
+          (rt/rt-state-destroy! st))))))
+;; Applies f to each count.
+(def- (each-count !e) ((xs (list i64)) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (null xs) 0 (progn (f (car xs)) (each-count (cdr xs) f))))
+
+;; The AArch64 gate reads bit 20 of a 64-bit word and nothing else.
+(def- dotprod-bit () -> i64
+  (progn
+    (check (and (fast/a64-hwcap-dotprod? 1048576) (fast/a64-hwcap-dotprod? 18446744073709551615) (fast/a64-hwcap-dotprod? (+ 9223372036854775808 1048576)))
+           "DotProd is bit 20")
+    (check (not (or (fast/a64-hwcap-dotprod? 0) (fast/a64-hwcap-dotprod? 524288) (fast/a64-hwcap-dotprod? 2097152) (fast/a64-hwcap-dotprod? 18446744073708503039)))
+           "only bit 20 is DotProd")))
+
+;; Checks that need no real leaf. A pool of one thread, for Valgrind, leaves out the chunks.
+(def- stand-ins ((serial bool)) -> i64 (!actors !io !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create (if serial 1 8))))
+    (tagged-case pool t nil) (tagged-case pool t t) (tagged-case pool nil nil) (tagged-case pool nil t)
+    (tagged-header)
+    (print "[PASS] GGML: addresses with 0xb4 in the top byte reach the leaves unchanged, and overlap whatever their tags")
+    (tiny-products t) (tiny-products nil)
+    (dotprod-bit)
+    (print "[PASS] GGML: tiny products stay off the leaves, and AArch64 needs DotProd")
+    (if serial 0
+      (progn (pooled-chunks pool nil 64 256) (pooled-chunks pool nil 512 8) (pooled-chunks pool t 1 4096)
+             (print "[PASS] GGML: a pool gets one chunk per thread, and the chunks cover y")))
+    (tp/cpu-pool-destroy! pool)))
+
+;; Both formats and both products on every path.
+(def- (each-product !e) ((paths (list Path)) (f (fn (Path bool bool) i64 !e))) -> i64 !e
+  (if (null paths) 0
+    (let ((x (car paths))) (f x t nil) (f x t t) (f x nil nil) (f x nil t) (each-product (cdr paths) f))))
+
+;; Address of an exported leaf in a mapped image, whose offset follows its name in the symbol map.
+(def- symbol! ((code i64) (symmap str) (name str)) -> i64
+  (let* ((tag (cat "\"symbol\": \"" name "\", \"offset\": ")) (i (s/index-of symmap tag)))
+    (check (fx>= i 0) (cat "missing symbol " name))
+    (fx+ code (digits symmap (fx+ i (len tag)) 0))))
+(def- digits ((s str) (i i64) (acc i64)) -> i64
+  (let ((d (fx- (byte s i) 48))) (if (or (fx< d 0) (fx> d 9)) acc (digits s (fx+ i 1) (fx+ (fx* acc 10) d)))))
+
+;; Compiles the v128 leaves for this host to a flat image, maps it executable and calls f with a path that runs them.
+(def- with-leaves ((f (fn (Path) i64 (!io !ffi !dyn !exec)))) -> i64 (!actors !io !ffi !try !dyn !exec !fs-ro)
+  (let* ((d (sh/mktemp-dir "ggml_contract_")) (_ (check (stringp d) "temporary directory")) (bin (cat d "/q.bin")) (sym (cat d "/q.json"))
+         (r (sh/exec-cmd (list (sh/getenv-or "ALIEN_BIN" "build/alien") "--file" "ext/ml/rt_aln/cpu/q4_simd_fast.als" "--target"
+                               (if (s/starts-with (ch/host-target) "aarch64") "aarch64-none" "x86-64-none") "-O2" "--allow-fp-simd"
+                               "--out-bin" bin "--emit-symmap" sym) ""))
+         (_built (check (fx= (at r 0) 0) (cat "compile the leaves: " (at r 1) (at r 2)))) (size (sh/file-size bin)) (fd (c-open bin 0))
+         (code (c-mmap 0 size 5 2 fd 0)) (m (read-file sym)) (_mapped (check (fx> code 0) "map the leaves"))
+         (leaves (fast/make-ggmlleaves (symbol! code m "qsimd_q4_0_gemm") (symbol! code m "qsimd_q8_0_gemm") (symbol! code m "qsimd_q4_0_gemv")
+                                       (symbol! code m "qsimd_q8_0_gemv"))) (pool (tp/cpu-pool-create 1)))
+    (c-close fd)
+    (sh/rm-rf d)
+    (f (make-path "v128" (fast/register-fast-lowbit-gemm-verbs-on! (rt/verb-registry-new) pool leaves) leaves (symbol! code m "qsimd_check_overlap")))
+    (tp/cpu-pool-destroy! pool)
+    (check (fx= (c-munmap code size) 0) "unmap the leaves")))
+
+;; The contract of the GGML verbs and kernels, on the portable path and on the v128 leaves, if this CPU runs them.
+(def- ggml-contract ((v128 (? Path))) -> i64 (!io !ffi !dyn !exec)
+  (let* ((portable (list (make-path "portable" (fast/register-fast-lowbit-gemm-verbs! (rt/verb-registry-new)) (fast/portable-ggml-leaves) 0)))
+         (paths (if (null v128) portable (append portable (list v128)))) (half '(1 3 1023 1024 15360 31743)))
+    (each-product paths overlap-case)
+    (print "[PASS] GGML: y, a or w that overlaps y or the workspace is refused and no byte changes")
+    (each-product paths borrow-case)
+    (print "[PASS] GGML: a borrowed y is refused; borrowed operands work unless they overlap")
+    (group "GGML: empty products hide no bad argument"
+      (lambda (st) (each-product paths (lambda ((x Path) (q4 bool) (gemv bool)) (if gemv 0 (empty-args st x q4))))))
+    (each-product paths (lambda ((x Path) (q4 bool) (gemv bool)) (if gemv 0 (past-k x q4 half '(1 2 3 5 31 32 33 35 63)))))
+    (print "[PASS] GGML: NaN and weights past K never reach a result; binary16 scales down to 2^-24 are exact")
+    (if (keeps-flags? (FE-FLAGS))
+      (progn (each-product paths flags-case) (print "[PASS] GGML: FLT_MAX and -FLT_MAX that cancel in range raise no flag and trap nowhere"))
+      (print "[SKIP] exception flags: this host does not keep them, as under Valgrind"))
+    (if (null v128) (print "[SKIP] v128 GGML leaves: no SSSE3 or DotProd, or no CPUID table in the C library")
+      (group "GGML leaves: binary32 scales down to 2^-149 are exact, and overflow past K stays out"
+        (lambda (st)
+          (let ((scales '(1 3 8388096 8388608 2114977792)) (ks '(1 2 3 5 6 7)))
+            (wide-scales st v128 t scales ks)
+            (wide-scales st v128 nil scales ks)))))
+    (each-product paths no-depth)
+    (print "[PASS] GGML: K = 0 clears y through every verb")
+    (if (s/starts-with (ch/host-target) "aarch64") (each-product paths tagged-memory) (print "[SKIP] GGML products over tagged memory: not an AArch64 host"))
+    (each-product paths poison-case)
+    (print "[PASS] GGML: a poisoned session refuses verbs and kernels before it reads an argument")
+    0))
+
 ;; Parity first, timings last.
-(def main () -> i64 (!io !ffi !dyn)
+(def main () -> i64 (!actors !io !ffi !try !dyn !exec !fs-ro)
+  ;; The default registration is the portable path here, whatever the caller installed.
+  (c-unsetenv "ALIEN_ML_QSIMD_LIB")
   (let ((reg (fast/register-fast-lowbit-gemm-verbs!
                (qx/register-quant-extra-verbs! (fp8/register-fp8-verbs! (bf/register-bf16-verbs! (rt/verb-registry-new)))))))
     (group "BF16: 13 shapes x 4 layouts, exact and random operands"
@@ -503,6 +1059,8 @@
     (group "error codes match the reference verbs" (lambda (st) (error-cases reg st)))
     (group "sizes beyond the address range" (lambda (st) (huge-cases st)))
     (group "poisoned sessions" (lambda (_st) (test-poisoned reg)))
+    (stand-ins (if (member "--serial" (sys-argv)) t nil))
+    (if (fast/ggml-leaf-cpu?) (with-leaves ggml-contract) (ggml-contract nil))
     (print "[BENCH] one thread, unpinned shared host, medians of 11 interleaved calls")
     (bench reg 128)
     (bench reg 256))

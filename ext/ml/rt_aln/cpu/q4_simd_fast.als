@@ -6,11 +6,13 @@
 ;;;   x86-64   SSSE3, for the pshufb that expands Q4_0 weights. Baseline x86-64 has only SSE2: test CPUID leaf 1, ECX
 ;;;            bit 9, or the ssse3 flag in /proc/cpuinfo.
 ;;;   AArch64  baseline NEON. An object built with --a64-dotprod uses SDOT and needs DotProd: bit 20 of AT_HWCAP on
-;;;            Linux.
+;;;            Linux. Nothing in an object tells how it was built, so require the bit for one that you did not build.
 ;;;
 ;;;   qsimd_q4_0_gemm       C[m,n] = A[m,k] * W[n,k]^T, f32 A. qsimd_q8_0_gemm is the same for Q8_0 weights.
 ;;;   qsimd_q4_0_gemv       y[n] = W[n,k] * x[k], f32 x. qsimd_q8_0_gemv is the same for Q8_0 weights.
 ;;;   qsimd_q4_0_gemm_q8a   C[m,n] = A[m,k] * W[n,k]^T with Q8_0 rows in A. qsimd_q8_0_gemm_q8a takes Q8_0 weights.
+;;;
+;;;   qsimd_q4_simd_fast_abi  the ABI number. A loader compares it before it trusts any other symbol of a shared object.
 ;;;
 ;;; Weight rows are contiguous runs of ceil(k / 32) blocks, each a scale and 32 weights:
 ;;;   Q4_0  16 bytes; byte i holds weight i in its low nibble and weight 16 + i in its high nibble, both biased by 8.
@@ -44,8 +46,9 @@
 ;;;             A finite scale of 2^121 or more can overflow when it meets its weight, which gives infinity.
 ;;;   GEMV      sums x * weight over each block in four f32 lanes, then multiplies the lanes by the scale. A row whose
 ;;;             largest |x|, largest scale and k allow a sum near the f32 limit runs as a scalar f64 sum of
-;;;             x * (scale * weight) instead, rounded once. The choice reads only exponents, never a rounded sum, so it
-;;;             is the same on every target. A row with an infinity or a NaN also takes the f64 sum.
+;;;             x * (scale * weight) instead, rounded once. The choice reads only exponent bits, before any arithmetic
+;;;             on the values they belong to, so it is the same on every target. A row with an infinity or a NaN also
+;;;             takes the f64 sum.
 ;;;   q8a GEMM  multiplies each block's exact integer dot product by the exact product of its two scales. Two binary16
 ;;;             scales need only f32. When either is binary32, the products and their sum over all k are f64, rounded
 ;;;             once at the end.
@@ -53,6 +56,16 @@
 ;;; scales keep their value. Infinities and NaNs in A, x or a scale follow IEEE 754 through these formulas, and 0 times
 ;;; infinity is NaN. So an infinite scale gives NaN in a GEMM or GEMV if a weight or an operand of its block is 0, and
 ;;; in a q8a GEMM if the block's dot product is 0. Weights past k never matter, whatever their scale.
+;;;
+;;; Exception flags: no kernel raises FE_INVALID, FE_OVERFLOW or FE_DIVBYZERO, and none traps where those are enabled, if
+;;; the operands are finite, the absolute terms of each result add up to at most 2^127 and, in a GEMM with f32
+;;; activations, every scale is below 2^121. What ws holds on entry does not matter. Inexact, underflow and denormal
+;;; flags mean nothing.
+
+;; "QSIMD" in ASCII above a 20-bit version. Raise the version when an exported signature, the size of ws or the meaning
+;; of an argument changes. cpu/fast_lowbit_gemm.aln expects the same number.
+(def qsimd_q4_simd_fast_abi () -> i64
+  (return 0x5153494D4400001))
 
 ;; ---- Argument checks ----
 
@@ -252,6 +265,18 @@
         (set! s (+ s 4)) (set! d (+ d ldc)) (set! i (+ i 1)))))
   (return 0))
 
+;; Copies column `cols` - 1 of the f32 panel over kc depths to the columns after it. The tile always multiplies four, and
+;; whatever an older call left in ws could overflow there, or trap.
+(def- repeat_column ((ws (ptr u8 mut)) (kc i64) (cols i64)) -> i64
+  (let ((d i64 1088) (end i64 (+ 1088 (* (shr (+ kc 3) 2) 64))))
+    (while (< d end)
+      (let ((v v128 (load-v128-f32 ws (+ d (* (- cols 1) 16)))) (j i64 cols))
+        (while (< j 4)
+          (put-v128-f32! ws (+ d (* j 16)) v)
+          (set! j (+ j 1))))
+      (set! d (+ d 64))))
+  (return 0))
+
 ;; Decodes up to four weight rows, from byte wo and rb bytes apart, into a panel over kc depths. The rest of the last
 ;; group of four depths becomes 0, because a decoded weight past kc can be infinite and would turn its lane into NaN.
 (def- panel_f32 ((ws (ptr u8 mut)) (w (ptr u8)) (wo i64) (rb i64) (bb i64) (kc i64) (cols i64) (q4 i64) (wide i64)) -> i64
@@ -267,7 +292,7 @@
             (ptr-put-f32! f (+ last p) 0.0)
             (set! p (+ p 1))))
         (set! o (+ o rb)) (set! j (+ j 1)))))
-  (return 0))
+  (return (if (< cols 4) (call-leaf repeat_column ws kc cols) 0)))
 
 ;; Checked product over depth slabs of 512 and row blocks of 128, which keep a panel in L1 and a block of A in L2.
 (def- gemm_f32 ((m i64) (n i64) (k i64) (a (ptr f32)) (lda i64) (w (ptr u8)) (q4 i64) (wide i64)
@@ -366,18 +391,25 @@
       (set! o (+ o bb)) (set! i (+ i 32)) (set! b (+ b 1)))
     (return (v128-reduce-add-f32 sum))))
 
-;; Largest binary32 exponent field among the n values at x. A NaN may hide other values.
+;; Largest binary32 exponent field among the n values at x, which is 255 for an infinity or a NaN. It masks and compares
+;; bits as integers, because even a comparison of floats raises FE_INVALID for a NaN.
 (def- peak ((x (ptr f32)) (n i64)) -> i64
-  (let ((i i64 0) (hi v128 (v128-splat-f32 0.0)) (lo v128 (v128-splat-f32 0.0)) (top f32 0.0))
+  (let ((i i64 0) (hi v128 (v128-splat-i16 0)) (top i64 0)
+        ;; 0x7f800000 in each lane.
+        (field v128 (v128-unpacklo-u8 (v128-splat-i16 0x8000) (v128-splat-i16 0x7f00))))
     (while (<= (+ i 4) n)
-      (let ((v v128 (load-v128-f32 x i)))
-        (set! hi (v128-f32x4-max hi v)) (set! lo (v128-f32x4-min lo v)))
+      ;; The low half of each lane is 0, so a signed 16-bit maximum orders the lanes.
+      (set! hi (v128-i16x8-max hi (v128-u8x16-and (load-v128-u8 x i) field)))
       (set! i (+ i 4)))
-    (set! top (f32-max (v128-reduce-max-f32 hi) (f32-abs (v128-reduce-min-f32 lo))))
+    ;; Lanes 2 and 3 onto 0 and 1.
+    (set! hi (v128-i16x8-max hi (v128-unpackhi-f64 hi hi)))
+    (set! top (v128-extract-i32 hi 0))
+    (if (> (v128-extract-i32 hi 1) top) (set! top (v128-extract-i32 hi 1)))
     (while (< i n)
-      (set! top (f32-max top (f32-abs (ptr-load-f32 x i))))
+      (let ((e i64 (bit-and (f32->bits (ptr-load-f32 x i)) 0x7f800000)))
+        (if (> e top) (set! top e)))
       (set! i (+ i 1)))
-    (return (bit-and (shr (f32->bits top) 23) 255))))
+    (return (shr top 23))))
 
 ;; Largest exponent field that a row's scales may have for f32 sums to be safe, or -1 when none is. With exponent fields
 ;; ex and es, |x| < 2^(ex - 126) and |scale| < 2^(es - 126), and a weight is at most 2^wb. A lane adds 8 products per
@@ -404,33 +436,32 @@
     (return (f64->f32 sum))))
 
 ;; Checked matrix-vector product. The last partial block reads x through a zero-padded copy at byte 576 of ws, element
-;; 128 past the scales. A row whose largest scale exceeds scale_room runs in f64. So does one whose f32 sum is not
-;; finite, which then has an infinity or a NaN among its inputs. No binary16 scale has an exponent field above 142.
+;; 128 past the scales. No scale or x enters an f32 sum before its exponent is known to fit scale_room. The first scale
+;; that does not, or an infinity or a NaN, sends the whole row to f64, so no f32 sum here overflows or is invalid. When x
+;; alone is too large, room is -1 and no scale fits.
 (def- gemv_rows ((n i64) (k i64) (w (ptr u8)) (q4 i64) (wide i64) (x (ptr f32)) (y (ptr f32 mut)) (ws (ptr u8 mut))) -> i64
   (let-mv ((s (ptr f32 mut)) (u (ptr u32 mut))) (call-leaf f32_view (+ (ptr-addr ws) 64))
-    (let* ((bb i64 (call-leaf block_bytes q4 wide)) (full i64 (shr k 5)) (o i64 0) (j i64 0) (r i64 (bit-and k 31))
-           (room i64 (call-leaf scale_room x k q4)) (i i64 0))
+    (let* ((bb i64 (call-leaf block_bytes q4 wide)) (rb i64 (* (call-leaf block_count k) bb)) (full i64 (shr k 5))
+           (row i64 0) (j i64 0) (r i64 (bit-and k 31)) (room i64 (call-leaf scale_room x k q4)) (i i64 0))
       (while (< i 32)
         (ptr-put-f32! s (+ 128 i) (if (< i r) (ptr-load-f32 x (+ (* full 32) i)) 0.0))
         (set! i (+ i 1)))
       (while (< j n)
-        (let ((b i64 0) (sum f32 0.0) (row i64 o) (top i64 (if (= wide 1) 0 142)))
-          (while (< b full)
-            (let ((nb i64 (if (< (- full b) 128) (- full b) 128)))
+        (let ((b i64 0) (sum f32 0.0) (safe i64 1))
+          (while (and (= safe 1) (< b full))
+            (let ((nb i64 (if (< (- full b) 128) (- full b) 128)) (o i64 (+ row (* b bb))))
               (call-leaf read_scales ws w o bb nb wide)
-              (if (= wide 1) (let ((e i64 (call-leaf peak s nb))) (if (> e top) (set! top e))))
-              (set! sum (f32+ sum (if (= q4 1) (call-leaf dot_q4 s x w o bb nb (* b 32))
-                                    (call-leaf dot_q8 s x w o bb nb (* b 32)))))
-              (set! o (+ o (* nb bb))) (set! b (+ b nb))))
-          (if (> r 0)
-            (progn
+              (if (> (call-leaf peak s nb) room) (set! safe 0)
+                (set! sum (f32+ sum (if (= q4 1) (call-leaf dot_q4 s x w o bb nb (* b 32))
+                                      (call-leaf dot_q8 s x w o bb nb (* b 32))))))
+              (set! b (+ b nb))))
+          (if (and (= safe 1) (> r 0))
+            (let ((o i64 (+ row (* full bb))))
               (call-leaf read_scales ws w o bb 1 wide)
-              (if (= wide 1) (let ((e i64 (call-leaf peak s 1))) (if (> e top) (set! top e))))
-              (set! sum (f32+ sum (if (= q4 1) (call-leaf dot_q4 s s w o bb 1 128) (call-leaf dot_q8 s s w o bb 1 128))))
-              (set! o (+ o bb))))
-          (ptr-put-f32! y j (if (and (<= top room) (= (f32-eq (f32- sum sum) 0.0) 1)) sum
-                              (call-leaf row_f64 ws s x w row k q4 wide))))
-        (set! j (+ j 1)))))
+              (if (> (call-leaf peak s 1) room) (set! safe 0)
+                (set! sum (f32+ sum (if (= q4 1) (call-leaf dot_q4 s s w o bb 1 128) (call-leaf dot_q8 s s w o bb 1 128)))))))
+          (ptr-put-f32! y j (if (= safe 1) sum (call-leaf row_f64 ws s x w row k q4 wide))))
+        (set! row (+ row rb)) (set! j (+ j 1)))))
   (return 0))
 
 ;; Validates a matrix-vector product, then runs it.
@@ -469,7 +500,7 @@
   (return 0))
 
 ;; Unpacks up to four block rows into interleaved bytes from po and f32 scales, four per block, from so. Bytes past kc
-;; become 0.
+;; become 0. The last row fills the lanes of missing ones, as in repeat_column.
 (def- panel_i8 ((ws (ptr u8 mut)) (w (ptr u8)) (wo i64) (rb i64) (bb i64) (kc i64) (rows i64) (q4 i64) (wide i64)
                 (po i64) (so i64)) -> i64
   (let ((j i64 0) (o i64 wo) (nb i64 (call-leaf block_count kc)))
@@ -481,7 +512,10 @@
           (ptr-put-u8! ws (+ 576 p) 0)
           (set! p (+ p 1))))
       (call-leaf interleave ws nb (+ po (* j 4)) (+ so (* j 4)))
-      (set! o (+ o rb)) (set! j (+ j 1))))
+      (set! o (+ o rb)) (set! j (+ j 1)))
+    (while (< j 4)
+      (call-leaf interleave ws nb (+ po (* j 4)) (+ so (* j 4)))
+      (set! j (+ j 1))))
   (return 0))
 
 ;; Register tile: four activation rows times four weight rows over nb blocks. Lane j of a sum is the integer dot product

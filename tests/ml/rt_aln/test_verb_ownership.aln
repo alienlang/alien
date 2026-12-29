@@ -77,7 +77,7 @@
     ("cpu.compat_tensor_quant" . "ALLOC ARGSORT BMM_EX BUCKETIZE EW_CHAIN FILE_READ GEMM_EPI GEMV_ROWS LAYERNORM_BWD LAYERNORM_FWD QD_PACK_S QD_PACK_W QD_QUANTIZE QGATHER QGEMM QUANT_MATMUL QUANT_PACK_S QUANT_PACK_W TOPK_F32 UNIQUE_CONSECUTIVE")
     ("cpu.cpu_fused" . "CPU_ADAMW_STEP CPU_BIAS_ADD CPU_CE_BWD CPU_CE_FWD CPU_CROSS_ENTROPY_BWD CPU_CROSS_ENTROPY_FWD CPU_ELEMWISE_CHAIN CPU_GELU_BWD CPU_GELU_FWD CPU_GELU_TANH_FWD CPU_LAYERNORM_BWD CPU_LAYERNORM_BWD_DX CPU_LAYERNORM_FWD CPU_LLAMA_BLOCK_FWD CPU_RELU_BWD CPU_RMSNORM_BWD CPU_RMSNORM_BWD_DW CPU_RMSNORM_BWD_DX CPU_RMSNORM_FWD CPU_SDPA_BWD CPU_SDPA_BWD_KV CPU_SDPA_BWD_Q CPU_SDPA_FWD CPU_SILU_BWD CPU_SILU_FWD CPU_SOFTMAX_BWD CPU_SOFTMAX_FWD CPU_STRIDED_GATHER CPU_SWIGLU_BWD CPU_SWIGLU_BWD_GATE CPU_SWIGLU_BWD_UP CPU_SWIGLU_FWD")
     ("cpu.dyn_emb" . "DYN_EMB_BWD_ADAGRAD DYN_EMB_CREATE DYN_EMB_DESTROY DYN_EMB_EVICT DYN_EMB_EXPORT DYN_EMB_FREE DYN_EMB_IMPORT DYN_EMB_INSERT DYN_EMB_LOOKUP DYN_EMB_STATS DYN_EMB_TEARDOWN_ALL DYN_EMB_UPDATE_ADAGRAD")
-    ("cpu.fast_lowbit_gemm" . "CPU_BF16_GEMM_FAST FP8_GEMM_CPU_FAST QUANT_W8A8_GEMM_FAST")
+    ("cpu.fast_lowbit_gemm" . "CPU_BF16_GEMM_FAST FP8_GEMM_CPU_FAST QUANT_Q4_0_GEMM_FAST QUANT_Q4_0_GEMV_FAST QUANT_Q8_0_GEMM_FAST QUANT_Q8_0_GEMV_FAST QUANT_W8A8_GEMM_FAST")
     ("cpu.featprep" . "DENSE_STATS DENSE_TRANSFORM HASHED_CROSS HASH_BUCKET HASH_BYTES HASH_IDS LIST_SLICE LOAD_FEATURE QUANTILE_BOUNDARIES VOCAB_BUILD VOCAB_LOOKUP VOCAB_REMAP")
     ("cpu.fp8" . "FP8_AMAX_SCALE FP8_DEQUANTIZE_E4M3 FP8_DEQUANTIZE_E5M2 FP8_GEMM_CPU FP8_QUANTIZE_E4M3 FP8_QUANTIZE_E5M2")
     ("cpu.gemm" . "BMM CPU_GEMM_F32 CPU_GEMM_F64 CPU_GEMM_PACK CPU_GEMM_PACKED GEMM GEMV MATMUL TRANSPOSE_2D")
@@ -273,8 +273,8 @@
 (def- check-ownership! ((reg rt/VerbRegistry) (pool tp/CpuPool)) -> bool (!ffi !dyn !try !actors)
   (let* ((rows (OWNERS)) (cpu (owned rows "cpu." nil)) (all (owned rows "" nil)) (expected (s/sort-strings all)))
     (no-prefixes! reg "CPU+IO registry")
-    (check! (and (fx= (length rows) 41) (fx= (length cpu) 388) (fx= (length all) 495))
-            "expected 41 modules with 388 CPU and 107 IO names")
+    (check! (and (fx= (length rows) 41) (fx= (length cpu) 392) (fx= (length all) 499))
+            "expected 41 modules with 392 CPU and 107 IO names")
     (check! (equal (s/sort-strings (rt/verb-names reg)) expected) "combined registry differs from the owners")
     (check-swapped! rows pool expected)
     (check-owners! rows pool)
@@ -476,7 +476,7 @@
     (unwind-protect
       (progn
         (check-ownership! reg pool)
-        (print "[PASS] verb ownership: 41 modules, 388 CPU + 107 IO = 495 exact verbs, no prefixes, and 495 duplicate names refused")
+        (print "[PASS] verb ownership: 41 modules, 392 CPU + 107 IO = 499 exact verbs, no prefixes, and 499 duplicate names refused")
         (shared-dispatch! reg st)
         (print (cat "[PASS] DLPack shapes: " (str (dlpack! reg st)) " cases over both ABIs, bad ranks and empty exports"))
         (shm-names! reg st (sub dir (fx- (len dir) 6) (len dir)))

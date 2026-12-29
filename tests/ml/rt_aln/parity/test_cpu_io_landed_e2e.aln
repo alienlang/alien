@@ -496,7 +496,7 @@
 ;; against the multithreaded single-table kernel and both quantized table formats.
 (def- parity-f32-tbe ((r Rig) (st rt/RtState) (m (list str)) (a Act)) -> i64
   (!ffi !dyn !actors !try !fs-ro)
-  (check-eq! r "combined landed registry" 198 (length (rt/verb-names (rig-reg r))))
+  (check-eq! r "combined landed registry" 202 (length (rt/verb-names (rig-reg r))))
   (check-eq! r "configured thread count" (rig-threads r) (call r st "CPU_GET_THREADS" nil))
   (check! r "pool info names the width"
           (s/contains (call r st "CPU_POOL_INFO" nil) (cat "threads=" (str (rig-threads r)) " ")))
@@ -1376,7 +1376,7 @@
         (tp/cpu-pool-destroy! pool)
         (c-free (rig-cnt r))
         (print (cat "CPU_IO_LANDED_E2E_PASS checks=" (str n) " threads=" (str actual)
-                    " verbs=198 loss=" (f64->str first) "->" (f64->str last)))
+                    " verbs=202 loss=" (f64->str first) "->" (f64->str last)))
         0))))
 
 ;; Normal runs use four workers; --serial pins the pool to one thread for Valgrind.

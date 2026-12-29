@@ -1355,8 +1355,8 @@
         ;; The IO root must be absolute and free of symlinks, which $TMPDIR may not be.
         (check! e (and (fx= (t-chdir root) 0) (fx= (t-setenv "ALIEN_ML_IO_ROOT" (sys-getcwd) 1) 0))
                 "enter the private directory")
-        ;; 72 IO verbs, then 82 ops, 6 TBE, 8 bf16, 6 FP8, 13 quantization, 3 fast low-bit, 3 thread and 5 CPU_MT verbs.
-        (equal! e "landed CPU and IO verbs" 198 (length (rt/verb-names reg)))
+        ;; 72 IO verbs, then 82 ops, 6 TBE, 8 bf16, 6 FP8, 13 quantization, 7 fast low-bit, 3 thread and 5 CPU_MT verbs.
+        (equal! e "landed CPU and IO verbs" 202 (length (rt/verb-names reg)))
         (gguf-suite! e)
         (report! e "GGUF: 12 quantized types through F32, bf16, W8A8, INT4 and FP4 products and four file formats")
         (w4-suite! e)
