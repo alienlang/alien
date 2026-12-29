@@ -1,0 +1,657 @@
+;;; Comprehensive boundary, error-precedence, calendar, emitter, zero-alloc,
+;;; and hostile-input conformance tests for `lib/checked_http_mods/retry_after_checked.aln`
+;;; (`--strict-types --caps none --fail-on-opt-fallback`).
+(import retry_after_checked :as ra)
+
+;; Assert `got == want` for test `name`, failing loudly on mismatch.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert `ok` is true for test `name`.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Assert byte string equality for test `name`.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want)
+    0
+    (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy bytes of `s` into `out` starting from index `i` down to `0`.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0)
+    out
+    (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert byte string `s` into a fresh `!u8-vec`.
+(def- str->u8 ((s str)) -> !u8-vec
+  (let ((n (len s)))
+    (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Append `v[i..n)` into `!strbuf` `sb` and freeze to a byte string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert slice `v[off..off+n)` into an exact byte string.
+(def- u8-slice->str ((v &u8-vec) (off i64) (n i64)) -> str
+  (u8->str-loop v off (fx+ off n) (strbuf-new n)))
+
+;; Check every byte in `v[i..end)` equals `b`.
+(def- all-byte? ((v &u8-vec) (i i64) (end i64) (b i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref v i) b)) nil)
+    (t (all-byte? v (fx+ i 1) end b))))
+
+;; Copy `src[0..n)` into `dst[off..off+n)`.
+(def- copy-into ((dst !u8-vec) (off i64) (src &u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-into (u8-vec-set dst (fx+ off i) (u8-vec-ref src i)) off src (fx+ i 1) n)))
+
+;; Wrap `s` with non-NUL prefix and suffix sentinel bytes (`'9'` / `0xFF` / `'S'`).
+(def- wrap-sentinels ((s str) (pre i64) (suf i64) (pb i64) (sb i64)) -> !u8-vec
+  (let* ((raw (str->u8 s))
+         (n (u8-vec-len raw))
+         (total (fx+ (fx+ pre n) suf))
+         ((d0 !u8-vec) (u8-vec-make total sb))
+         ((d1 !u8-vec) (fill-range d0 0 pre pb)))
+    (copy-into d1 pre raw 0 n)))
+
+;; Fill `dst[i..end)` with byte `b`.
+(def- fill-range ((dst !u8-vec) (i i64) (end i64) (b i64)) -> !u8-vec
+  (if (fx>= i end)
+    dst
+    (fill-range (u8-vec-set dst i b) (fx+ i 1) end b)))
+
+;; Validate `s` at both `start = 0` and `start = 5` (wrapped in non-NUL sentinels).
+(def- expect-err-both ((name str) (s str) (flags i64) (max-d i64) (want-rc i64) (want-off i64)) -> i64
+  (let* ((b0 (str->u8 s))
+         (b5 (wrap-sentinels s 5 4 57 83))
+         ((m0 !i64-vec) (ra/retry-after-validate-into b0 0 (u8-vec-len b0) flags max-d (ra/retry-after-meta-new)))
+         ((m5 !i64-vec) (ra/retry-after-validate-into b5 5 (fx+ 5 (len s)) flags max-d (ra/retry-after-meta-new)))
+         (exp-off5 (if (fx= want-rc -1) -1 (fx+ want-off 5))))
+    (progn
+      (check-eq (cat name "-0-rc") (ra/retry-after-meta-rc m0) want-rc)
+      (check-eq (cat name "-0-off") (ra/retry-after-meta-err-off m0) want-off)
+      (check-eq (cat name "-0-kind") (ra/retry-after-meta-kind m0) -1)
+      (check-eq (cat name "-0-delay") (ra/retry-after-meta-delay-sec m0) -1)
+      (check-eq (cat name "-0-unix") (ra/retry-after-meta-unix-sec m0) -1)
+      (check-eq (cat name "-5-rc") (ra/retry-after-meta-rc m5) want-rc)
+      (check-eq (cat name "-5-off") (ra/retry-after-meta-err-off m5) exp-off5)
+      (check-eq (cat name "-wrap") (ra/retry-after-validate b0 0 (u8-vec-len b0) flags max-d) want-rc)
+      (check-true (cat name "-validp") (not (ra/retry-after-valid? b0 0 (u8-vec-len b0) flags max-d)))
+      0)))
+
+;; Validate valid delay string `s` at `start = 0` and `start = 7` with sentinels.
+(def- expect-delay ((name str) (s str) (flags i64) (max-d i64) (want i64)) -> i64
+  (let* ((b0 (str->u8 s))
+         (b7 (wrap-sentinels s 7 5 48 65))
+         ((m0 !i64-vec) (ra/retry-after-validate-into b0 0 (u8-vec-len b0) flags max-d (ra/retry-after-meta-new)))
+         ((m7 !i64-vec) (ra/retry-after-validate-into b7 7 (fx+ 7 (len s)) flags max-d (ra/retry-after-meta-new))))
+    (progn
+      (check-eq (cat name "-0-rc") (ra/retry-after-meta-rc m0) 0)
+      (check-eq (cat name "-0-off") (ra/retry-after-meta-err-off m0) -1)
+      (check-eq (cat name "-0-kind") (ra/retry-after-meta-kind m0) (ra/KIND-DELAY))
+      (check-eq (cat name "-0-val") (ra/retry-after-meta-delay-sec m0) want)
+      (check-eq (cat name "-0-unix") (ra/retry-after-meta-unix-sec m0) -1)
+      (check-eq (cat name "-0-year") (ra/retry-after-meta-year m0) -1)
+      (check-eq (cat name "-0-wday") (ra/retry-after-meta-weekday m0) -1)
+      (check-eq (cat name "-7-rc") (ra/retry-after-meta-rc m7) 0)
+      (check-eq (cat name "-7-val") (ra/retry-after-meta-delay-sec m7) want)
+      (check-true (cat name "-validp") (ra/retry-after-valid? b0 0 (u8-vec-len b0) flags max-d))
+      0)))
+
+;; Validate valid IMF-fixdate string `s` and assert all 12 metadata fields.
+(def- expect-date ((name str) (s str) (flags i64) (unix i64) (yr i64) (mo i64)
+                   (da i64) (hr i64) (mi i64) (sc i64) (wd i64)) -> i64
+  (let* ((b0 (str->u8 s))
+         (b6 (wrap-sentinels s 6 6 255 254))
+         ((m0 !i64-vec) (ra/retry-after-validate-into b0 0 (u8-vec-len b0) flags 100 (ra/retry-after-meta-new)))
+         ((m6 !i64-vec) (ra/retry-after-validate-into b6 6 (fx+ 6 (len s)) flags 100 (ra/retry-after-meta-new))))
+    (progn
+      (check-eq (cat name "-rc") (ra/retry-after-meta-rc m0) 0)
+      (check-eq (cat name "-off") (ra/retry-after-meta-err-off m0) -1)
+      (check-eq (cat name "-kind") (ra/retry-after-meta-kind m0) (ra/KIND-DATE))
+      (check-eq (cat name "-delay") (ra/retry-after-meta-delay-sec m0) -1)
+      (check-eq (cat name "-unix") (ra/retry-after-meta-unix-sec m0) unix)
+      (check-eq (cat name "-year") (ra/retry-after-meta-year m0) yr)
+      (check-eq (cat name "-month") (ra/retry-after-meta-month m0) mo)
+      (check-eq (cat name "-day") (ra/retry-after-meta-day m0) da)
+      (check-eq (cat name "-hour") (ra/retry-after-meta-hour m0) hr)
+      (check-eq (cat name "-min") (ra/retry-after-meta-minute m0) mi)
+      (check-eq (cat name "-sec") (ra/retry-after-meta-second m0) sc)
+      (check-eq (cat name "-wday") (ra/retry-after-meta-weekday m0) wd)
+      (check-eq (cat name "-6-rc") (ra/retry-after-meta-rc m6) 0)
+      (check-eq (cat name "-6-unix") (ra/retry-after-meta-unix-sec m6) unix)
+      (check-eq (cat name "-6-wday") (ra/retry-after-meta-weekday m6) wd)
+      0)))
+
+;; Verify constants, bounds/span/flags predicates, and diagnostic messages.
+(def- test-constants-and-predicates () -> i64
+  (let ((max-n 72057594037927934)
+        (min-fx -1152921504606846976)
+        (max-fx 1152921504606846975))
+    (progn
+      (check-eq "flag-none" (ra/FLAG-NONE) 0)
+      (check-eq "flag-ows" (ra/FLAG-ALLOW-OWS) 1)
+      (check-eq "flag-lz" (ra/FLAG-ALLOW-LEADING-ZEROS) 2)
+      (check-eq "flag-skip-wd" (ra/FLAG-SKIP-WEEKDAY-CHECK) 4)
+      (check-eq "flag-delay-only" (ra/FLAG-DELAY-ONLY) 8)
+      (check-eq "flag-date-only" (ra/FLAG-DATE-ONLY) 16)
+      (check-eq "kind-delay" (ra/KIND-DELAY) 1)
+      (check-eq "kind-date" (ra/KIND-DATE) 2)
+      (check-eq "max-delay" (ra/MAX-DELAY-SEC) 576460752303423487)
+      (check-eq "max-unix" (ra/MAX-UNIX-SEC) 253402300799)
+      (check-eq "fixdate-len" (ra/IMF-FIXDATE-LEN) 29)
+      (check-true "bounds-ok" (ra/retry-after-bounds-ok? 10 0 10))
+      (check-true "bounds-empty" (ra/retry-after-bounds-ok? 0 0 0))
+      (check-true "bounds-max-n" (ra/retry-after-bounds-ok? max-n max-n max-n))
+      (check-true "bounds-over-n" (not (ra/retry-after-bounds-ok? (fx+ max-n 1) 0 0)))
+      (check-true "bounds-neg-start" (not (ra/retry-after-bounds-ok? 10 -1 5)))
+      (check-true "bounds-min-fx" (not (ra/retry-after-bounds-ok? 10 min-fx 5)))
+      (check-true "bounds-max-fx" (not (ra/retry-after-bounds-ok? max-fx 0 1)))
+      (check-true "bounds-rev" (not (ra/retry-after-bounds-ok? 10 6 5)))
+      (check-true "bounds-end-gt-n" (not (ra/retry-after-bounds-ok? 10 0 11)))
+      (check-true "span-ok" (ra/retry-after-span-ok? 10 7 3))
+      (check-true "span-exact-0" (ra/retry-after-span-ok? 10 10 0))
+      (check-true "span-room-minus-1" (not (ra/retry-after-span-ok? 10 8 3)))
+      (check-true "span-neg-wp" (not (ra/retry-after-span-ok? 10 -1 1)))
+      (check-true "span-neg-len" (not (ra/retry-after-span-ok? 10 0 -1)))
+      (check-true "span-min-fx" (not (ra/retry-after-span-ok? 10 min-fx 1)))
+      (check-true "flags-0" (ra/retry-after-flags-valid? 0))
+      (check-true "flags-15" (ra/retry-after-flags-valid? 15))
+      (check-true "flags-23" (ra/retry-after-flags-valid? 23))
+      (check-true "flags-neg" (not (ra/retry-after-flags-valid? -1)))
+      (check-true "flags-32" (not (ra/retry-after-flags-valid? 32)))
+      (check-true "flags-24-conflict" (not (ra/retry-after-flags-valid? 24)))
+      (check-true "flags-25-conflict" (not (ra/retry-after-flags-valid? 25)))
+      (check-true "flags-31-conflict" (not (ra/retry-after-flags-valid? 31)))
+      (check-true "err-msg-0" (equal (ra/retry-after-err-msg 0) "ok"))
+      (check-true "err-msg-unknown" (equal (ra/retry-after-err-msg -99) "unknown error"))
+      (check-err-msgs -14)
+      0)))
+
+;; Verify every error code `-14..0` has a distinct non-empty message.
+(def- check-err-msgs ((rc i64)) -> i64
+  (if (fx> rc 0)
+    0
+    (let ((msg (ra/retry-after-err-msg rc)))
+      (progn
+        (check-true (cat "msg-" (str rc)) (and (fx> (len msg) 0) (not (equal msg "unknown error"))))
+        (check-err-msgs (fx+ rc 1))))))
+
+;; Verify metadata sizing, tail preservation, full reset on reuse, and 64-bit trash guards.
+(def- test-meta-hygiene () -> i64
+  (let* ((d-ok (str->u8 "120"))
+         (dt-ok (str->u8 "Sun, 06 Nov 1994 08:49:37 GMT"))
+         ((short-m !i64-vec) (i64-vec-make 11 0))
+         ((s1 !i64-vec) (ra/retry-after-validate-into d-ok 0 3 0 500 short-m))
+         ((s2 !i64-vec) (ra/retry-after-validate-into d-ok 0 3 99 500 s1))
+         ((trash !i64-vec) (i64-vec-make 12 9223372036854775807))
+         ((trash-min !i64-vec) (i64-vec-make 12 -9223372036854775808))
+         ((trash-rc1 !i64-vec) (i64-vec-set (i64-vec-make 12 0) 0 1))
+         ((trash-rc15 !i64-vec) (i64-vec-set (i64-vec-make 12 0) 0 -15))
+         ((trash-e1-off !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 -1) 1 5))
+         ((trash-kind0 !i64-vec) (i64-vec-set (i64-vec-make 12 0) 2 0))
+         ((trash-d !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 0) 2 1) 3 576460752303423488))
+         ((trash-u !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 0) 2 2) 4 253402300800))
+         ((wide !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 14 -1) 12 111) 13 222))
+         ((w1 !i64-vec) (ra/retry-after-validate-into dt-ok 0 29 0 500 wide)))
+    (progn
+      (check-eq "short-rc" (ra/retry-after-meta-rc s2) -1)
+      (check-eq "short-0-untouched" (i64-vec-ref s2 0) 0)
+      (check-eq "short-10-untouched" (i64-vec-ref s2 10) 0)
+      (check-eq "wide-date-rc" (ra/retry-after-meta-rc w1) 0)
+      (check-eq "wide-date-tail12" (i64-vec-ref w1 12) 111)
+      (check-eq "wide-date-tail13" (i64-vec-ref w1 13) 222)
+      (let (((w2 !i64-vec) (ra/retry-after-validate-into d-ok 0 3 0 500 w1)))
+        (progn
+          (check-eq "wide-delay-rc" (ra/retry-after-meta-rc w2) 0)
+          (check-eq "wide-delay-val" (ra/retry-after-meta-delay-sec w2) 120)
+          (check-eq "wide-delay-reset4" (i64-vec-ref w2 4) -1)
+          (check-eq "wide-delay-reset11" (i64-vec-ref w2 11) -1)
+          (check-eq "wide-delay-tail12" (i64-vec-ref w2 12) 111)
+          (let (((w3 !i64-vec) (ra/retry-after-validate-into (str->u8 "bad") 0 3 0 500 w2)))
+            (progn
+              (check-eq "wide-err-rc" (ra/retry-after-meta-rc w3) -8)
+              (check-eq "wide-err-reset2" (i64-vec-ref w3 2) -1)
+              (check-eq "wide-err-reset3" (i64-vec-ref w3 3) -1)
+              (check-eq "wide-err-tail13" (i64-vec-ref w3 13) 222)
+              (let (((w4 !i64-vec) (ra/retry-after-validate-into dt-ok 0 29 0 500 w3)))
+                (progn
+                  (check-eq "wide-date2-rc" (ra/retry-after-meta-rc w4) 0)
+                  (check-eq "wide-date2-reset3" (i64-vec-ref w4 3) -1)
+                  (check-eq "wide-date2-unix" (ra/retry-after-meta-unix-sec w4) 784111777)
+                  0))))))
+      (check-eq "trash-max-rc" (ra/retry-after-meta-rc trash) -1)
+      (check-eq "trash-max-off" (ra/retry-after-meta-err-off trash) -1)
+      (check-eq "trash-max-kind" (ra/retry-after-meta-kind trash) -1)
+      (check-eq "trash-min-rc" (ra/retry-after-meta-rc trash-min) -1)
+      (check-eq "trash-rc1" (ra/retry-after-meta-rc trash-rc1) -1)
+      (check-eq "trash-rc15" (ra/retry-after-meta-rc trash-rc15) -1)
+      (check-eq "trash-e1-off" (ra/retry-after-meta-err-off trash-e1-off) -1)
+      (check-eq "trash-kind0" (ra/retry-after-meta-kind trash-kind0) -1)
+      (check-eq "trash-delay-over" (ra/retry-after-meta-delay-sec trash-d) -1)
+      (check-eq "trash-unix-over" (ra/retry-after-meta-unix-sec trash-u) -1)
+      0)))
+
+;; Verify `-1` bounds/flags/max-delay-sec failures (incl. `start = -2^60`).
+(def- test-err-1-args () -> i64
+  (let* ((buf (str->u8 "120"))
+         (min-fx -1152921504606846976)
+         (over-d 576460752303423488)
+         ((m !i64-vec) (ra/retry-after-meta-new))
+         ((m1 !i64-vec) (ra/retry-after-validate-into buf min-fx 3 0 500 m))
+         ((m2 !i64-vec) (ra/retry-after-validate-into buf -1 3 0 500 m1))
+         ((m3 !i64-vec) (ra/retry-after-validate-into buf 2 1 0 500 m2))
+         ((m4 !i64-vec) (ra/retry-after-validate-into buf 0 4 0 500 m3))
+         ((m5 !i64-vec) (ra/retry-after-validate-into buf 0 3 24 500 m4))
+         ((m6 !i64-vec) (ra/retry-after-validate-into buf 0 3 32 500 m5))
+         ((m7 !i64-vec) (ra/retry-after-validate-into buf 0 3 -1 500 m6))
+         ((m8 !i64-vec) (ra/retry-after-validate-into buf 0 3 0 -1 m7))
+         ((m9 !i64-vec) (ra/retry-after-validate-into buf 0 3 0 over-d m8)))
+    (progn
+      (check-eq "e1-minfx" (ra/retry-after-validate buf min-fx 3 0 500) -1)
+      (check-eq "e1-neg-start" (ra/retry-after-validate buf -1 3 0 500) -1)
+      (check-eq "e1-rev" (ra/retry-after-validate buf 2 1 0 500) -1)
+      (check-eq "e1-end-gt" (ra/retry-after-validate buf 0 4 0 500) -1)
+      (check-eq "e1-conflict" (ra/retry-after-validate buf 0 3 24 500) -1)
+      (check-eq "e1-flags32" (ra/retry-after-validate buf 0 3 32 500) -1)
+      (check-eq "e1-flagsneg" (ra/retry-after-validate buf 0 3 -1 500) -1)
+      (check-eq "e1-maxneg" (ra/retry-after-validate buf 0 3 0 -1) -1)
+      (check-eq "e1-maxover" (ra/retry-after-validate buf 0 3 0 over-d) -1)
+      (check-eq "e1-final-rc" (ra/retry-after-meta-rc m9) -1)
+      (check-eq "e1-final-off" (ra/retry-after-meta-err-off m9) -1)
+      0)))
+
+;; Verify delay-seconds parsing, OWS, leading zeros, policy flags, and overflow edges.
+(def- test-delay-and-policy () -> i64
+  (let ((max-d (ra/MAX-DELAY-SEC)))
+    (progn
+      (expect-delay "d-zero" "0" 0 0 0)
+      (expect-delay "d-zero-big" "0" 0 max-d 0)
+      (expect-delay "d-120" "120" 0 120 120)
+      (expect-delay "d-120-only" "120" 8 120 120)
+      (expect-delay "d-max" "576460752303423487" 0 max-d max-d)
+      (expect-delay "d-ows" " \t 42\t " 1 100 42)
+      (expect-delay "d-lz" "00042" 2 100 42)
+      (expect-delay "d-lz-zero" "0000" 2 0 0)
+      (expect-delay "d-lz-long" "000000000000000000000005" 2 10 5)
+      (expect-delay "d-ows-lz" "\t007 " 3 10 7)
+      (expect-err-both "e2-empty" "" 0 100 -2 0)
+      (expect-err-both "e2-ows-empty" " \t " 1 100 -2 3)
+      (expect-err-both "e3-lead-sp" " 5" 0 100 -3 0)
+      (expect-err-both "e3-lead-htab" "\t5" 0 100 -3 0)
+      (expect-err-both "e3-trail-sp" "5 " 0 100 -3 1)
+      (expect-err-both "e3-trail-htab" "5\t" 0 100 -3 1)
+      (expect-err-both "e4-delay-under-date" "120" 16 1000 -4 0)
+      (expect-err-both "e4-lz-under-date" "05" 18 1000 -4 0)
+      (expect-err-both "e4-ows-delay-under-date" "  120" 17 1000 -4 2)
+      (expect-err-both "e4-date-under-delay" "Sun, 06 Nov 1994 08:49:37 GMT" 8 1000 -4 0)
+      (expect-err-both "e4-x-under-delay" "x" 8 1000 -4 0)
+      (expect-err-both "e5-00" "00" 0 100 -5 0)
+      (expect-err-both "e5-05" "05" 0 100 -5 0)
+      (expect-err-both "e5-05-sp" "05 " 0 100 -5 0)
+      (expect-err-both "e5-05-x" "05x" 0 100 -5 0)
+      (expect-err-both "e6-1-max0" "1" 0 0 -6 0)
+      (expect-err-both "e6-10-max9" "10" 0 9 -6 1)
+      (expect-err-both "e6-124-max123" "124" 0 123 -6 2)
+      (expect-err-both "e6-max-plus1" "576460752303423488" 0 max-d -6 17)
+      (expect-err-both "e6-19digits" "9999999999999999999" 0 max-d -6 17)
+      (expect-err-both "e14-delay-x" "5x" 0 100 -14 1)
+      (expect-err-both "e14-delay-0x" "0x" 0 100 -14 1)
+      (expect-err-both "e14-delay-lz-x" "05a" 2 100 -14 2)
+      (expect-err-both "e14-delay-ows-x" "5  x " 1 100 -14 3)
+      (expect-err-both "e8-slash-not-digit" "/5" 0 100 -8 0)
+      (expect-err-both "e8-colon-not-digit" ":5" 0 100 -8 0)
+      0)))
+
+;; Verify every truncation length `1..28` produces `-7` at exact `end`.
+(def- test-truncations ((sample str) (n i64)) -> i64
+  (if (fx>= n 29)
+    0
+    (let ((pfx (u8-slice->str (str->u8 sample) 0 n)))
+      (progn
+        (expect-err-both (cat "trunc-" (str n)) pfx 0 100 -7 n)
+        (test-truncations sample (fx+ n 1))))))
+
+;; Verify IMF-fixdate error codes `-7..-14`, obsolete formats, and error precedence.
+(def- test-date-errors () -> i64
+  (progn
+    (test-truncations "Sun, 06 Nov 1994 08:49:37 GMT" 1)
+    (expect-err-both "e8-b0" "Xun, 06 Nov 1994 08:49:37 GMT" 0 100 -8 0)
+    (expect-err-both "e8-lower" "sun, 06 Nov 1994 08:49:37 GMT" 0 100 -8 0)
+    (expect-err-both "e8-b1" "Sxn, 06 Nov 1994 08:49:37 GMT" 0 100 -8 1)
+    (expect-err-both "e8-b2-sun" "Sux, 06 Nov 1994 08:49:37 GMT" 0 100 -8 2)
+    (expect-err-both "e8-b2-mon" "Mox, 06 Nov 1994 08:49:37 GMT" 0 100 -8 2)
+    (expect-err-both "e8-b2-tue" "Tux, 06 Nov 1994 08:49:37 GMT" 0 100 -8 2)
+    (expect-err-both "e8-b2-wed" "Wex, 06 Nov 1994 08:49:37 GMT" 0 100 -8 2)
+    (expect-err-both "e8-b2-thu" "Thx, 06 Nov 1994 08:49:37 GMT" 0 100 -8 2)
+    (expect-err-both "e8-b2-fri" "Frx, 06 Nov 1994 08:49:37 GMT" 0 100 -8 2)
+    (expect-err-both "e8-b2-sat" "Sax, 06 Nov 1994 08:49:37 GMT" 0 100 -8 2)
+    (expect-err-both "e8-rfc850" "Sunday, 06-Nov-94 08:49:37 GMT" 0 100 -9 3)
+    (expect-err-both "e8-asctime" "Sun Nov  6 08:49:37 1994" 0 100 -9 3)
+    (expect-err-both "e9-d3" "Sun; 06 Nov 1994 08:49:37 GMT" 0 100 -9 3)
+    (expect-err-both "e9-d4-htab" "Sun,\t06 Nov 1994 08:49:37 GMT" 0 100 -9 4)
+    (expect-err-both "e9-d7" "Sun, 06-Nov 1994 08:49:37 GMT" 0 100 -9 7)
+    (expect-err-both "e9-d11" "Sun, 06 Nov-1994 08:49:37 GMT" 0 100 -9 11)
+    (expect-err-both "e9-d16" "Sun, 06 Nov 1994\t08:49:37 GMT" 0 100 -9 16)
+    (expect-err-both "e9-d19" "Sun, 06 Nov 1994 08-49:37 GMT" 0 100 -9 19)
+    (expect-err-both "e9-d22" "Sun, 06 Nov 1994 08:49-37 GMT" 0 100 -9 22)
+    (expect-err-both "e9-d25" "Sun, 06 Nov 1994 08:49:37\tGMT" 0 100 -9 25)
+    (expect-err-both "e10-day00" "Sun, 00 Nov 1994 08:49:37 GMT" 0 100 -10 5)
+    (expect-err-both "e10-day32" "Sun, 32 Nov 1994 08:49:37 GMT" 0 100 -10 5)
+    (expect-err-both "e10-day32-early" "Sun, 32" 0 100 -10 5)
+    (expect-err-both "e10-day-x0" "Sun, x6 Nov 1994 08:49:37 GMT" 0 100 -10 5)
+    (expect-err-both "e10-day-0x" "Sun, 0x Nov 1994 08:49:37 GMT" 0 100 -10 6)
+    (expect-err-both "e10-apr31" "Thu, 31 Apr 1970 00:00:00 GMT" 0 100 -10 5)
+    (expect-err-both "e10-feb29-2100" "Sun, 29 Feb 2100 00:00:00 GMT" 0 100 -10 5)
+    (expect-err-both "e10-feb29-2023" "Wed, 29 Feb 2023 00:00:00 GMT" 0 100 -10 5)
+    (expect-err-both "e10-feb30-2000" "Wed, 30 Feb 2000 00:00:00 GMT" 0 100 -10 5)
+    (expect-err-both "e10-mon-b0" "Sun, 06 Xov 1994 08:49:37 GMT" 0 100 -10 8)
+    (expect-err-both "e10-mon-lower" "Sun, 06 nov 1994 08:49:37 GMT" 0 100 -10 8)
+    (expect-err-both "e10-mon-b1" "Sun, 06 Nxv 1994 08:49:37 GMT" 0 100 -10 9)
+    (expect-err-both "e10-mon-b2-jux" "Sun, 06 Jux 1994 08:49:37 GMT" 0 100 -10 10)
+    (expect-err-both "e10-mon-b2-max" "Sun, 06 Max 1994 08:49:37 GMT" 0 100 -10 10)
+    (expect-err-both "e10-year-1969" "Wed, 31 Dec 1969 23:59:59 GMT" 0 100 -10 12)
+    (expect-err-both "e10-year-1900" "Mon, 29 Feb 1900 00:00:00 GMT" 0 100 -10 12)
+    (expect-err-both "e10-year-d0" "Sun, 06 Nov X994 08:49:37 GMT" 0 100 -10 12)
+    (expect-err-both "e10-year-d1" "Sun, 06 Nov 1X94 08:49:37 GMT" 0 100 -10 13)
+    (expect-err-both "e10-year-d2" "Sun, 06 Nov 19X4 08:49:37 GMT" 0 100 -10 14)
+    (expect-err-both "e10-year-d3" "Sun, 06 Nov 199X 08:49:37 GMT" 0 100 -10 15)
+    (expect-err-both "e11-hr24" "Sun, 06 Nov 1994 24:00:00 GMT" 0 100 -11 17)
+    (expect-err-both "e11-hr-x" "Sun, 06 Nov 1994 0x:00:00 GMT" 0 100 -11 18)
+    (expect-err-both "e11-min60" "Sun, 06 Nov 1994 08:60:00 GMT" 0 100 -11 20)
+    (expect-err-both "e11-min-x" "Sun, 06 Nov 1994 08:x0:00 GMT" 0 100 -11 20)
+    (expect-err-both "e11-sec60" "Sun, 06 Nov 1994 08:49:60 GMT" 0 100 -11 23)
+    (expect-err-both "e11-sec-x" "Sun, 06 Nov 1994 08:49:5x GMT" 0 100 -11 24)
+    (expect-err-both "e12-utc" "Sun, 06 Nov 1994 08:49:37 UTC" 0 100 -12 26)
+    (expect-err-both "e12-lower" "Sun, 06 Nov 1994 08:49:37 gmt" 0 100 -12 26)
+    (expect-err-both "e12-gxt" "Sun, 06 Nov 1994 08:49:37 GXT" 0 100 -12 27)
+    (expect-err-both "e12-gmx" "Sun, 06 Nov 1994 08:49:37 GMX" 0 100 -12 28)
+    (expect-err-both "e13-mon" "Mon, 06 Nov 1994 08:49:37 GMT" 0 100 -13 0)
+    (expect-err-both "e13-tue" "Tue, 06 Nov 1994 08:49:37 GMT" 0 100 -13 0)
+    (expect-err-both "e13-wed" "Wed, 06 Nov 1994 08:49:37 GMT" 0 100 -13 0)
+    (expect-err-both "e13-thu" "Thu, 06 Nov 1994 08:49:37 GMT" 0 100 -13 0)
+    (expect-err-both "e13-fri" "Fri, 06 Nov 1994 08:49:37 GMT" 0 100 -13 0)
+    (expect-err-both "e13-sat" "Sat, 06 Nov 1994 08:49:37 GMT" 0 100 -13 0)
+    (expect-err-both "e13-before-e14" "Mon, 06 Nov 1994 08:49:37 GMTx" 0 100 -13 0)
+    (expect-err-both "e3-date-trail" "Sun, 06 Nov 1994 08:49:37 GMT " 0 100 -3 29)
+    (expect-err-both "e14-date-x" "Sun, 06 Nov 1994 08:49:37 GMTx" 0 100 -14 29)
+    (expect-err-both "e14-date-ows-x" "Sun, 06 Nov 1994 08:49:37 GMT  !" 1 100 -14 31)
+    0))
+
+;; Verify Gregorian leap years, days-in-month, all 12 months, all 7 weekdays, and epoch..9999.
+(def- test-calendar-and-dates () -> i64
+  (progn
+    (check-true "leap-0" (not (ra/retry-after-leap-year? 0)))
+    (check-true "leap-1900" (not (ra/retry-after-leap-year? 1900)))
+    (check-true "leap-2000" (ra/retry-after-leap-year? 2000))
+    (check-true "leap-2022" (not (ra/retry-after-leap-year? 2022)))
+    (check-true "leap-2023" (not (ra/retry-after-leap-year? 2023)))
+    (check-true "leap-2024" (ra/retry-after-leap-year? 2024))
+    (check-true "leap-2100" (not (ra/retry-after-leap-year? 2100)))
+    (check-true "leap-2400" (ra/retry-after-leap-year? 2400))
+    (check-true "leap-9999" (not (ra/retry-after-leap-year? 9999)))
+    (check-true "leap-10000" (not (ra/retry-after-leap-year? 10000)))
+    (check-eq "dim-bad-yr" (ra/retry-after-days-in-month 0 1) -1)
+    (check-eq "dim-bad-mo0" (ra/retry-after-days-in-month 2024 0) -1)
+    (check-eq "dim-bad-mo13" (ra/retry-after-days-in-month 2024 13) -1)
+    (check-eq "dim-feb-2024" (ra/retry-after-days-in-month 2024 2) 29)
+    (check-eq "dim-feb-2100" (ra/retry-after-days-in-month 2100 2) 28)
+    (check-eq "dim-feb-2000" (ra/retry-after-days-in-month 2000 2) 29)
+    (check-eq "dim-apr" (ra/retry-after-days-in-month 2024 4) 30)
+    (check-eq "dim-jun" (ra/retry-after-days-in-month 2024 6) 30)
+    (check-eq "dim-sep" (ra/retry-after-days-in-month 2024 9) 30)
+    (check-eq "dim-nov" (ra/retry-after-days-in-month 2024 11) 30)
+    (check-eq "dim-dec" (ra/retry-after-days-in-month 2024 12) 31)
+    (expect-date "epoch" "Thu, 01 Jan 1970 00:00:00 GMT" 0 0 1970 1 1 0 0 0 4)
+    (expect-date "rfc-ex" "Sun, 06 Nov 1994 08:49:37 GMT" 0 784111777 1994 11 6 8 49 37 0)
+    (expect-date "rfc-ex-date-only" "Sun, 06 Nov 1994 08:49:37 GMT" 16 784111777 1994 11 6 8 49 37 0)
+    (expect-date "rfc-ex-ows" " \tSun, 06 Nov 1994 08:49:37 GMT\t " 1 784111777 1994 11 6 8 49 37 0)
+    (expect-date "skip-wd" "Mon, 06 Nov 1994 08:49:37 GMT" 4 784111777 1994 11 6 8 49 37 0)
+    (expect-date "leap-2000" "Tue, 29 Feb 2000 12:34:56 GMT" 0 951827696 2000 2 29 12 34 56 2)
+    (expect-date "leap-2024" "Thu, 29 Feb 2024 23:59:59 GMT" 0 1709251199 2024 2 29 23 59 59 4)
+    (expect-date "nonleap-2100-end" "Sun, 28 Feb 2100 00:00:00 GMT" 0 4107456000 2100 2 28 0 0 0 0)
+    (expect-date "nonleap-2100-mar" "Mon, 01 Mar 2100 00:00:00 GMT" 0 4107542400 2100 3 1 0 0 0 1)
+    (expect-date "leap-2400" "Tue, 29 Feb 2400 00:00:00 GMT" 0 13574563200 2400 2 29 0 0 0 2)
+    (expect-date "max-9999" "Fri, 31 Dec 9999 23:59:59 GMT" 0 253402300799 9999 12 31 23 59 59 5)
+    (expect-date "m-mar" "Wed, 01 Mar 2023 01:02:03 GMT" 0 1677632523 2023 3 1 1 2 3 3)
+    (expect-date "m-apr" "Sat, 01 Apr 2023 00:00:00 GMT" 0 1680307200 2023 4 1 0 0 0 6)
+    (expect-date "m-may" "Mon, 01 May 2023 00:00:00 GMT" 0 1682899200 2023 5 1 0 0 0 1)
+    (expect-date "m-jun" "Thu, 01 Jun 2023 00:00:00 GMT" 0 1685577600 2023 6 1 0 0 0 4)
+    (expect-date "m-jul" "Sat, 01 Jul 2023 00:00:00 GMT" 0 1688169600 2023 7 1 0 0 0 6)
+    (expect-date "m-aug" "Tue, 01 Aug 2023 00:00:00 GMT" 0 1690848000 2023 8 1 0 0 0 2)
+    (expect-date "m-sep" "Fri, 01 Sep 2023 00:00:00 GMT" 0 1693526400 2023 9 1 0 0 0 5)
+    (expect-date "m-oct" "Sun, 01 Oct 2023 00:00:00 GMT" 0 1696118400 2023 10 1 0 0 0 0)
+    (expect-date "m-dec" "Fri, 01 Dec 2023 00:00:00 GMT" 0 1701388800 2023 12 1 0 0 0 5)
+    0))
+
+;; Verify delay, date, and canonical emitters with exact-fit, room-1, bad wp, and canary checks.
+(def- test-emitters () -> i64
+  (let* ((max-d (ra/MAX-DELAY-SEC))
+         (max-u (ra/MAX-UNIX-SEC))
+         ((d0 !u8-vec) (u8-vec-make 24 170))
+         ((d1 !u8-vec) (ra/retry-after-emit-delay-into d0 3 120))
+         ((d2 !u8-vec) (ra/retry-after-emit-delay-into (u8-vec-make 20 170) 1 max-d))
+         ((d3 !u8-vec) (ra/retry-after-emit-delay-into (u8-vec-make 5 170) 3 120))
+         ((d4 !u8-vec) (ra/retry-after-emit-delay-into (u8-vec-make 5 170) -1 1))
+         ((d5 !u8-vec) (ra/retry-after-emit-delay-into (u8-vec-make 5 170) 6 1))
+         ((dt0 !u8-vec) (ra/retry-after-emit-date-into (u8-vec-make 35 170) 3 784111777))
+         ((dt1 !u8-vec) (ra/retry-after-emit-date-into (u8-vec-make 29 170) 0 max-u))
+         ((dt2 !u8-vec) (ra/retry-after-emit-date-into (u8-vec-make 28 170) 0 0))
+         ((dt3 !u8-vec) (ra/retry-after-emit-date-into (u8-vec-make 35 170) -1 0))
+         ((dt4 !u8-vec) (ra/retry-after-emit-date-into (u8-vec-make 35 170) 36 0))
+         (src-lz (str->u8 " \t00005\t "))
+         (src-wd (str->u8 " Mon, 06 Nov 1994 08:49:37 GMT "))
+         ((c0 !u8-vec) (ra/retry-after-emit-canonical-into (u8-vec-make 8 170) 2 src-lz 0 (u8-vec-len src-lz) 3 100))
+         ((c1 !u8-vec) (ra/retry-after-emit-canonical-into (u8-vec-make 35 170) 3 src-wd 0 (u8-vec-len src-wd) 5 100))
+         ((c2 !u8-vec) (ra/retry-after-emit-canonical-into (u8-vec-make 28 170) 0 src-wd 0 (u8-vec-len src-wd) 21 100))
+         ((c3 !u8-vec) (ra/retry-after-emit-canonical-into (u8-vec-make 28 170) 0 src-wd 0 (u8-vec-len src-wd) 5 100))
+         ((c4 !u8-vec) (ra/retry-after-emit-canonical-into (u8-vec-make 8 170) 0 (str->u8 "bad") 0 3 0 100)))
+    (progn
+      (check-eq "ed-sz-0" (ra/retry-after-emit-delay-size 0) 1)
+      (check-eq "ed-sz-9" (ra/retry-after-emit-delay-size 9) 1)
+      (check-eq "ed-sz-10" (ra/retry-after-emit-delay-size 10) 2)
+      (check-eq "ed-sz-max" (ra/retry-after-emit-delay-size max-d) 18)
+      (check-eq "ed-sz-neg" (ra/retry-after-emit-delay-size -1) -1)
+      (check-eq "ed-sz-over" (ra/retry-after-emit-delay-size (fx+ max-d 1)) -1)
+      (check-eq "ed-chk-exact" (ra/retry-after-emit-delay-check 120 5 2) 3)
+      (check-eq "ed-chk-room1" (ra/retry-after-emit-delay-check 120 5 3) -1)
+      (check-eq "ed-chk-negwp" (ra/retry-after-emit-delay-check 1 -1 0) -1)
+      (check-str "ed-120" (u8-slice->str d1 3 3) "120")
+      (check-true "ed-120-pre" (all-byte? d1 0 3 170))
+      (check-true "ed-120-post" (all-byte? d1 6 24 170))
+      (check-str "ed-max" (u8-slice->str d2 1 18) "576460752303423487")
+      (check-true "ed-room1-untouched" (all-byte? d3 0 5 170))
+      (check-true "ed-negwp-untouched" (all-byte? d4 0 5 170))
+      (check-true "ed-gtwp-untouched" (all-byte? d5 0 5 170))
+      (check-eq "et-sz-0" (ra/retry-after-emit-date-size 0) 29)
+      (check-eq "et-sz-max" (ra/retry-after-emit-date-size max-u) 29)
+      (check-eq "et-sz-neg" (ra/retry-after-emit-date-size -1) -1)
+      (check-eq "et-sz-over" (ra/retry-after-emit-date-size (fx+ max-u 1)) -1)
+      (check-eq "et-chk-exact" (ra/retry-after-emit-date-check 0 29 0) 29)
+      (check-eq "et-chk-room1" (ra/retry-after-emit-date-check 0 28 0) -1)
+      (check-str "et-rfc" (u8-slice->str dt0 3 29) "Sun, 06 Nov 1994 08:49:37 GMT")
+      (check-true "et-rfc-pre" (all-byte? dt0 0 3 170))
+      (check-true "et-rfc-post" (all-byte? dt0 32 35 170))
+      (check-str "et-max" (u8-slice->str dt1 0 29) "Fri, 31 Dec 9999 23:59:59 GMT")
+      (check-true "et-room1-untouched" (all-byte? dt2 0 28 170))
+      (check-true "et-negwp-untouched" (all-byte? dt3 0 35 170))
+      (check-true "et-gtwp-untouched" (all-byte? dt4 0 35 170))
+      (check-eq "ec-sz-lz" (ra/retry-after-emit-canonical-size src-lz 0 (u8-vec-len src-lz) 3 100) 1)
+      (check-eq "ec-sz-wd" (ra/retry-after-emit-canonical-size src-wd 0 (u8-vec-len src-wd) 5 100) 29)
+      (check-eq "ec-sz-err" (ra/retry-after-emit-canonical-size (str->u8 "05") 0 2 0 100) -5)
+      (check-eq "ec-chk-dateonly-28" (ra/retry-after-emit-canonical-check src-wd 0 (u8-vec-len src-wd) 21 100 28 0) -1)
+      (check-eq "ec-chk-dateonly-precheck" (ra/retry-after-emit-canonical-check (str->u8 "bad") 0 3 16 100 28 0) -1)
+      (check-eq "ec-chk-delay-room-minus1" (ra/retry-after-emit-canonical-check (str->u8 "120") 0 3 0 1000 2 0) -1)
+      (check-eq "ec-chk-negwp" (ra/retry-after-emit-canonical-check src-lz 0 8 3 100 8 -1) -1)
+      (check-eq "ec-chk-minfx" (ra/retry-after-emit-canonical-check src-lz -1152921504606846976 8 3 100 8 0) -1)
+      (check-eq "ec-chk-err" (ra/retry-after-emit-canonical-check (str->u8 "05") 0 2 0 100 8 0) -5)
+      (check-str "ec-lz-bytes" (u8-slice->str c0 2 1) "5")
+      (check-true "ec-lz-pre" (all-byte? c0 0 2 170))
+      (check-true "ec-lz-post" (all-byte? c0 3 8 170))
+      (check-str "ec-wd-bytes" (u8-slice->str c1 3 29) "Sun, 06 Nov 1994 08:49:37 GMT")
+      (check-true "ec-wd-pre" (all-byte? c1 0 3 170))
+      (check-true "ec-wd-post" (all-byte? c1 32 35 170))
+      (check-true "ec-room28-dateonly" (all-byte? c2 0 28 170))
+      (check-true "ec-room28-any" (all-byte? c3 0 28 170))
+      (check-true "ec-err-untouched" (all-byte? c4 0 8 170))
+      0)))
+
+;; Inner zero-alloc steady-state loop exercising validate-into, all 12 meta accessors, and emitters.
+(def- gc-loop ((delay-b &u8-vec) (date-b &u8-vec) (meta !i64-vec) (dst !u8-vec)
+               (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m1 !i64-vec) (ra/retry-after-validate-into delay-b 0 (u8-vec-len delay-b) 0 1000 meta))
+           (d-rc (ra/retry-after-meta-rc m1))
+           (d-off (ra/retry-after-meta-err-off m1))
+           (d-kind (ra/retry-after-meta-kind m1))
+           (v1 (ra/retry-after-meta-delay-sec m1))
+           ((m2 !i64-vec) (ra/retry-after-validate-into date-b 0 (u8-vec-len date-b) 0 1000 m1))
+           (v2 (ra/retry-after-meta-unix-sec m2))
+           (yr (ra/retry-after-meta-year m2))
+           (mo (ra/retry-after-meta-month m2))
+           (da (ra/retry-after-meta-day m2))
+           (hr (ra/retry-after-meta-hour m2))
+           (mi (ra/retry-after-meta-minute m2))
+           (sc (ra/retry-after-meta-second m2))
+           (wd (ra/retry-after-meta-weekday m2))
+           ((m3 !i64-vec) (ra/retry-after-validate-into delay-b -1152921504606846976 3 0 1000 m2))
+           (v3 (ra/retry-after-meta-rc m3))
+           ((d1 !u8-vec) (ra/retry-after-emit-delay-into dst 0 v1))
+           ((d2 !u8-vec) (ra/retry-after-emit-date-into d1 0 v2))
+           ((d3 !u8-vec) (ra/retry-after-emit-canonical-into d2 0 date-b 0 (u8-vec-len date-b) 0 1000))
+           (b0 (u8-vec-ref d3 0))
+           (meta-sum (fx+ (fx+ (fx+ d-rc d-off) (fx+ d-kind v1))
+                          (fx+ (fx+ (fx+ yr mo) (fx+ da hr))
+                               (fx+ (fx+ mi sc) (fx+ wd v3))))))
+      (gc-loop delay-b date-b m3 d3 (fx- n 1) (fx+ acc (fx+ meta-sum b0))))))
+
+;; Warm zero-alloc probe with 100 iterations (must match `gc-probe-2000` `ALLOC_BYTES`).
+(def gc-probe-100 () -> i64
+  (gc-loop (str->u8 "120") (str->u8 "Sun, 06 Nov 1994 08:49:37 GMT")
+           (ra/retry-after-meta-new) (u8-vec-make 32 0) 100 0))
+
+;; Warm zero-alloc probe with 2000 iterations (must match `gc-probe-0` `ALLOC_BYTES`).
+(def gc-probe-2000 () -> i64
+  (gc-loop (str->u8 "120") (str->u8 "Sun, 06 Nov 1994 08:49:37 GMT")
+           (ra/retry-after-meta-new) (u8-vec-make 32 0) 2000 0))
+
+;; Zero-alloc loop reading `INT64_MAX`-filled metadata via all 12 exported meta slot accessors.
+(def- gc-max-loop ((m &i64-vec) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let ((s (fx+ (fx+ (fx+ (ra/retry-after-meta-rc m)
+                            (ra/retry-after-meta-err-off m))
+                       (fx+ (ra/retry-after-meta-kind m)
+                            (ra/retry-after-meta-delay-sec m)))
+                  (fx+ (fx+ (fx+ (ra/retry-after-meta-unix-sec m)
+                                 (ra/retry-after-meta-year m))
+                            (fx+ (ra/retry-after-meta-month m)
+                                 (ra/retry-after-meta-day m)))
+                       (fx+ (fx+ (ra/retry-after-meta-hour m)
+                                 (ra/retry-after-meta-minute m))
+                            (fx+ (ra/retry-after-meta-second m)
+                                 (ra/retry-after-meta-weekday m)))))))
+      (gc-max-loop m (fx- n 1) (fx+ acc s)))))
+
+;; Read metadata `slot` (`0..11`) through its own exported accessor.
+(def- read-slot ((m &i64-vec) (slot i64)) -> i64
+  (case slot
+    (0 (ra/retry-after-meta-rc m))
+    (1 (ra/retry-after-meta-err-off m))
+    (2 (ra/retry-after-meta-kind m))
+    (3 (ra/retry-after-meta-delay-sec m))
+    (4 (ra/retry-after-meta-unix-sec m))
+    (5 (ra/retry-after-meta-year m))
+    (6 (ra/retry-after-meta-month m))
+    (7 (ra/retry-after-meta-day m))
+    (8 (ra/retry-after-meta-hour m))
+    (9 (ra/retry-after-meta-minute m))
+    (10 (ra/retry-after-meta-second m))
+    (else (ra/retry-after-meta-weekday m))))
+
+;; Good value of `slot` in the metadata built by `good-meta`; never the refusal value `-1`.
+(def- good-slot-value ((slot i64)) -> i64
+  (case slot
+    (0 0) (1 5) (2 2) (3 120) (4 784111777) (5 1994)
+    (6 11) (7 6) (8 8) (9 49) (10 37) (else 0)))
+
+;; Real validator metadata whose `rc` and `kind` let the accessor of `slot` reach its own slot:
+;; a refused date for `err-off`, a delay for `delay-sec`, and an accepted date for the rest.
+(def- good-meta ((slot i64)) -> !i64-vec
+  (let ((src (str->u8 (case slot
+                        (1 "Sun, 32")
+                        (3 "120")
+                        (else "Sun, 06 Nov 1994 08:49:37 GMT")))))
+    (ra/retry-after-validate-into src 0 (u8-vec-len src) 0 1000 (ra/retry-after-meta-new))))
+
+;; `good-meta` with `INT64_MAX` (`max?`) or `INT64_MIN` in `slot` only, so no earlier gate hides that read.
+(def- one-bad-slot-meta ((slot i64) (max? bool)) -> !i64-vec
+  (if max?
+    (i64-vec-set (good-meta slot) slot 9223372036854775807)
+    (i64-vec-set (good-meta slot) slot -9223372036854775808)))
+
+;; For each accessor, assert the good value first, then exact `-1` for each extreme in that slot alone.
+(def- test-one-bad-slot ((slot i64)) -> i64
+  (if (fx> slot 11)
+    0
+    (let ((name (cat "one-bad-slot-" (str slot)))
+          (good (good-meta slot))
+          (hi (one-bad-slot-meta slot t))
+          (lo (one-bad-slot-meta slot nil)))
+      (progn
+        (check-eq (cat name "-good") (read-slot good slot) (good-slot-value slot))
+        (check-true (cat name "-max-stored") (= (i64-vec-ref hi slot) 9223372036854775807))
+        (check-true (cat name "-min-stored") (= (i64-vec-ref lo slot) -9223372036854775808))
+        (check-eq (cat name "-max") (read-slot hi slot) -1)
+        (check-eq (cat name "-min") (read-slot lo slot) -1)
+        (test-one-bad-slot (fx+ slot 1))))))
+
+;; Read one bad `slot` `n` times, counting exact `-1` refusals into `acc`.
+(def- gc-one-slot-loop ((m &i64-vec) (slot i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (gc-one-slot-loop m slot (fx- n 1) (if (fx= (read-slot m slot) -1) (fx+ acc 1) acc))))
+
+;; Run `gc-one-slot-loop` for `INT64_MAX` and `INT64_MIN` in every slot, `n` reads each.
+(def- gc-bad-slots ((slot i64) (n i64) (acc i64)) -> i64
+  (if (fx> slot 11)
+    acc
+    (gc-bad-slots (fx+ slot 1) n
+      (gc-one-slot-loop (one-bad-slot-meta slot nil) slot n
+        (gc-one-slot-loop (one-bad-slot-meta slot t) slot n acc)))))
+
+;; `24 * n` when every one-bad-slot read refuses with `-1`, less `12 * n` for the all-`INT64_MAX` reads.
+(def- gc-extremes ((n i64)) -> i64
+  (fx+ (gc-bad-slots 0 n 0) (gc-max-loop (i64-vec-make 12 9223372036854775807) n 0)))
+
+;; Warm `INT64_MAX`/`INT64_MIN` probe with 100 reads per slot and extreme.
+(def gc-probe-max-100 () -> i64
+  (gc-extremes 100))
+
+;; Same probe with 2000 reads (must match `gc-probe-max-100` `ALLOC_BYTES`).
+(def gc-probe-max-2000 () -> i64
+  (gc-extremes 2000))
+
+;; Run all `retry_after_checked` conformance tests and return the runner marker.
+(def main () -> str
+  (progn
+    (test-constants-and-predicates)
+    (test-meta-hygiene)
+    (test-err-1-args)
+    (test-delay-and-policy)
+    (test-date-errors)
+    (test-calendar-and-dates)
+    (test-emitters)
+    (test-one-bad-slot 0)
+    (check-eq "gc-max-100" (gc-probe-max-100) 1200)
+    (check-eq "gc-max-2000" (gc-probe-max-2000) 24000)
+    "RETRY_AFTER_CHECKED_OK ALL_TESTS_PASSED"))
