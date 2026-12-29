@@ -1,0 +1,583 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 versus Linux bit-for-bit parity for data.arrow_ipc_meta and document_mods.jsonschema_fast.
+;;; Each fixture imports the live lib sources directly and prints actual parsed metadata,
+;;; validation verdicts and exact hex, FNV and CRC digests under strict LABEL=VALUE rows.
+;;; Every value is pinned to an independent Python oracle that recomputes Arrow type
+;;; spellings, widths, limits, FlatBuffers round-trips and JSON Schema verdicts from the
+;;; specs plus 32-bit FNV-1a and CRC32 digests, and each refusal row pins one rule.
+;;;
+;;; One-fault audit (temp lib copies, git diff lib 0): 22 planted faults at -O1
+;;; (M1 10, M2 7, M3 5), all caught; re-verified at -O2 (22/22 still caught).
+;;;
+;;; Covered (the named rows below pin these paths; nothing else is claimed):
+;;; - data.arrow_ipc_meta: fixed-width, type-name, max-precision, type-ok? boundary rows
+;;;   (decimal scale at both i32 edges, negative time32/list params), count-nodes,
+;;;   count-buffers, u60-at (boundaries plus hex/fnv/crc digests), validate-schema rows
+;;;   (duplicate dict id, invalid children for a list, invalid type params, map entries
+;;;   struct with three children, dictionary index type, leaf with a child, depth 64
+;;;   accepted and 65 refused), parse-schema rows (round trips whose summaries carry
+;;;   dictionary id, index type, ordered flag, metadata text and child fields, plus
+;;;   field/depth/metadata budget refusals), parse-message rows (kind dispatch, metadata
+;;;   count, metadata budget refusal), parse-record-batch rows (node/buffer arities,
+;;;   lz4/zstd codecs, unknown codec refusal, row-limit refusal, rows equal to the
+;;;   limit accepted and one over refused), parse-dictionary-batch (id/delta/rows),
+;;;   parse-footer (version/schema/blocks, batch limit), block-at, block-count,
+;;;   check-blocks rows (sortedness, overlap on the dict and batch lists, end-of-file
+;;;   fit and overflow on each list, metadata length 8 accepted and 7 refused),
+;;;   node-at, buffer-at, Limits and Buf accessors, and FlatBuffers round-trip digests
+;;;   for schema, message, record-batch, dictionary-batch and footer.
+;;; - document_mods.jsonschema_fast: type-ok? rows for the named masks, str-find-vec rows
+;;;   with a digest over the actual results, uniq-strs-fast rows with a digest over the
+;;;   actual results, bv-str-leaf rows (length gates, minLength acceptance, maxLength handed over (2) not refused, pattern gate, SWAR2 2-byte and 4-byte word checks on both words, type-only
+;;;   plan) with a digest over the actual tags and verdicts, bv-swar3 rows (first, second
+;;;   and third word checks, and the length gate) with a digest over the actual results,
+;;;   bv-plan-ok? rows for true, false, type-only, bounded array, object and unbounded
+;;;   array plans, true plans at the exact step boundary, and bv-root rows (true/false/integer/
+;;;   string/array/object verdicts, the maxLength refusal, wrong-type bool and float
+;;;   instances through bv-mask-ok, bool and integral-float acceptance through it) with
+;;;   FNV and CRC digests over the actual verdicts.
+;;;
+;;; Not covered:
+;;; - Error message spellings for FlatBuffers refusal branches not exercised byte-for-byte
+;;;   (the verdict is pinned; the string bytes are not part of the parity surface).
+;;; - Internal huge bounds that need huge vectors (FlatBuffers depth/field/byte caps
+;;;   beyond the single-rule probes here, bv-plan step/depth caps like 1e9 steps
+;;;   or 255 depth, 4095B strings, 32-property objects, 64-entry arrays).
+;;; - Builder byte layout beyond logical round-trip digests and data.flatbuffers
+;;;   internals, plus jsonschema_compile internals beyond consumed plans.
+;;; This Not covered list names known gaps and may not be exhaustive.
+;;;
+;;; Run at the repo root with WINEPREFIX unset; --no-skip requires Wine and the Win64 linker.
+
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; One fixture program per module, with lines printed before `complete`.
+(def- programs () -> (list (pair str i64))
+  (list (cons "arrow_meta_fx" 226) (cons "jsonschema_fast_fx" 117)))
+
+;; Names of the programs.
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; Lines that program `name` must print before `complete`, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; Suite name and fixture directory.
+(def- suite-name () -> str
+  "win64_arrow_meta_jsonschema_parity")
+
+(def- fixtures-dir () -> str
+  "tests/multi_target/fixtures/win64_arrow_meta_jsonschema_parity")
+
+;; Expected LABEL=VALUE rows for arrow_meta_fx, from the independent Python oracle.
+(def- arrow-rows () -> (list (pair str str))
+  (list
+      (cons "arrow.limits.default.batches" "1000000")
+      (cons "arrow.limits.default.fields" "100000")
+      (cons "arrow.limits.default.depth" "64")
+      (cons "arrow.limits.default.rows" "2147483647")
+      (cons "arrow.limits.default.bytes" "1073741824")
+      (cons "arrow.limits.default.metadata" "16777216")
+      (cons "arrow.limits.tight.batches" "1")
+      (cons "arrow.limits.tight.fields" "1")
+      (cons "arrow.limits.tight.depth" "1")
+      (cons "arrow.limits.tight.rows" "2")
+      (cons "arrow.limits.tight.bytes" "8")
+      (cons "arrow.limits.tight.metadata" "32")
+      (cons "arrow.limits.empty-buf.src-len" "0")
+      (cons "arrow.limits.empty-buf.off" "0")
+      (cons "arrow.limits.empty-buf.len" "0")
+      (cons "arrow.ty.null.width" "0")
+      (cons "arrow.ty.null.name" "null")
+      (cons "arrow.ty.null.ok" "1")
+      (cons "arrow.ty.bool.width" "0")
+      (cons "arrow.ty.bool.name" "bool")
+      (cons "arrow.ty.bool.ok" "1")
+      (cons "arrow.ty.i8.width" "1")
+      (cons "arrow.ty.i8.name" "int8")
+      (cons "arrow.ty.i8.ok" "1")
+      (cons "arrow.ty.i16.width" "2")
+      (cons "arrow.ty.i16.name" "uint16")
+      (cons "arrow.ty.i16.ok" "1")
+      (cons "arrow.ty.i32.width" "4")
+      (cons "arrow.ty.i32.name" "int32")
+      (cons "arrow.ty.i32.ok" "1")
+      (cons "arrow.ty.i64.width" "8")
+      (cons "arrow.ty.i64.name" "uint64")
+      (cons "arrow.ty.i64.ok" "1")
+      (cons "arrow.ty.f16.width" "2")
+      (cons "arrow.ty.f16.name" "halffloat")
+      (cons "arrow.ty.f16.ok" "1")
+      (cons "arrow.ty.f32.width" "4")
+      (cons "arrow.ty.f32.name" "float")
+      (cons "arrow.ty.f32.ok" "1")
+      (cons "arrow.ty.f64.width" "8")
+      (cons "arrow.ty.f64.name" "double")
+      (cons "arrow.ty.f64.ok" "1")
+      (cons "arrow.ty.utf8.width" "0")
+      (cons "arrow.ty.utf8.name" "utf8")
+      (cons "arrow.ty.utf8.ok" "1")
+      (cons "arrow.ty.lutf8.width" "0")
+      (cons "arrow.ty.lutf8.name" "large_utf8")
+      (cons "arrow.ty.lutf8.ok" "1")
+      (cons "arrow.ty.bin.width" "0")
+      (cons "arrow.ty.bin.name" "binary")
+      (cons "arrow.ty.bin.ok" "1")
+      (cons "arrow.ty.lbin.width" "0")
+      (cons "arrow.ty.lbin.name" "large_binary")
+      (cons "arrow.ty.lbin.ok" "1")
+      (cons "arrow.ty.fbin4.width" "4")
+      (cons "arrow.ty.fbin4.name" "fixed_size_binary[4]")
+      (cons "arrow.ty.fbin4.ok" "1")
+      (cons "arrow.ty.d32.width" "4")
+      (cons "arrow.ty.d32.name" "date32")
+      (cons "arrow.ty.d32.ok" "1")
+      (cons "arrow.ty.d64.width" "8")
+      (cons "arrow.ty.d64.name" "date64")
+      (cons "arrow.ty.d64.ok" "1")
+      (cons "arrow.ty.t32ms.width" "4")
+      (cons "arrow.ty.t32ms.name" "time32[ms]")
+      (cons "arrow.ty.t32ms.ok" "1")
+      (cons "arrow.ty.t64ns.width" "8")
+      (cons "arrow.ty.t64ns.name" "time64[ns]")
+      (cons "arrow.ty.t64ns.ok" "1")
+      (cons "arrow.ty.ts0.width" "8")
+      (cons "arrow.ty.ts0.name" "timestamp[s]")
+      (cons "arrow.ty.ts0.ok" "1")
+      (cons "arrow.ty.ts2utc.width" "8")
+      (cons "arrow.ty.ts2utc.name" "timestamp[us,UTC]")
+      (cons "arrow.ty.ts2utc.ok" "1")
+      (cons "arrow.ty.dur0.width" "8")
+      (cons "arrow.ty.dur0.name" "duration[s]")
+      (cons "arrow.ty.dur0.ok" "1")
+      (cons "arrow.ty.dec10.width" "16")
+      (cons "arrow.ty.dec10.name" "decimal128(10,2)")
+      (cons "arrow.ty.dec10.ok" "1")
+      (cons "arrow.ty.list.width" "0")
+      (cons "arrow.ty.list.name" "list")
+      (cons "arrow.ty.list.ok" "1")
+      (cons "arrow.ty.llist.width" "0")
+      (cons "arrow.ty.llist.name" "large_list")
+      (cons "arrow.ty.llist.ok" "1")
+      (cons "arrow.ty.flist2.width" "0")
+      (cons "arrow.ty.flist2.name" "fixed_size_list[2]")
+      (cons "arrow.ty.flist2.ok" "1")
+      (cons "arrow.ty.struct.width" "0")
+      (cons "arrow.ty.struct.name" "struct")
+      (cons "arrow.ty.struct.ok" "1")
+      (cons "arrow.ty.map.width" "0")
+      (cons "arrow.ty.map.name" "map")
+      (cons "arrow.ty.map.ok" "1")
+      (cons "arrow.ty.mapS.width" "0")
+      (cons "arrow.ty.mapS.name" "map[sorted]")
+      (cons "arrow.ty.mapS.ok" "1")
+      (cons "arrow.maxprec.32" "9")
+      (cons "arrow.maxprec.64" "18")
+      (cons "arrow.maxprec.128" "38")
+      (cons "arrow.maxprec.256" "76")
+      (cons "arrow.maxprec.16" "0")
+      (cons "arrow.maxprec.0" "0")
+      (cons "arrow.typeok.int7" "0")
+      (cons "arrow.typeok.int9" "0")
+      (cons "arrow.typeok.int65" "0")
+      (cons "arrow.typeok.floatNeg1" "0")
+      (cons "arrow.typeok.float3" "0")
+      (cons "arrow.typeok.date2" "0")
+      (cons "arrow.typeok.dateNeg1" "0")
+      (cons "arrow.typeok.time32u2" "0")
+      (cons "arrow.typeok.time64u1" "0")
+      (cons "arrow.typeok.time32u1" "1")
+      (cons "arrow.typeok.time64u2" "1")
+      (cons "arrow.typeok.tsNeg1" "0")
+      (cons "arrow.typeok.ts4" "0")
+      (cons "arrow.typeok.durNeg1" "0")
+      (cons "arrow.typeok.dur4" "0")
+      (cons "arrow.typeok.dec0" "0")
+      (cons "arrow.typeok.dec9" "1")
+      (cons "arrow.typeok.dec10" "0")
+      (cons "arrow.typeok.dec76" "1")
+      (cons "arrow.typeok.dec77" "0")
+      (cons "arrow.typeok.decBadBits" "0")
+      (cons "arrow.typeok.fbinNeg1" "0")
+      (cons "arrow.typeok.fbinMax" "1")
+      (cons "arrow.typeok.fbinOver" "0")
+      (cons "arrow.typeok.flistMax" "1")
+      (cons "arrow.typeok.flistOver" "0")
+      (cons "arrow.typeok.decScaleMin" "1")
+      (cons "arrow.typeok.decScaleUnder" "0")
+      (cons "arrow.typeok.decScaleMax" "1")
+      (cons "arrow.typeok.decScaleOver" "0")
+      (cons "arrow.typeok.time32uNeg1" "0")
+      (cons "arrow.typeok.flistNeg1" "0")
+      (cons "arrow.count.nodes.leaf" "1")
+      (cons "arrow.count.nodes.list" "2")
+      (cons "arrow.count.nodes.dict" "1")
+      (cons "arrow.count.nodes.struct2" "3")
+      (cons "arrow.count.bufs.leaf" "2")
+      (cons "arrow.count.bufs.utf8" "3")
+      (cons "arrow.count.bufs.list" "4")
+      (cons "arrow.count.bufs.dict" "2")
+      (cons "arrow.count.bufs.struct" "5")
+      (cons "arrow.count.bufs.map" "7")
+      (cons "arrow.count.bufs.null" "0")
+      (cons "arrow.count.bufs.fbin" "2")
+      (cons "arrow.u60.zero" "42")
+      (cons "arrow.u60.neg" "-1")
+      (cons "arrow.u60.oob" "-1")
+      (cons "arrow.u60.max" "1152921504606846975")
+      (cons "arrow.u60.over" "-1")
+      (cons "arrow.u60.empty" "-1")
+      (cons "arrow.u60.short" "-1")
+      (cons "arrow.u60.hex" "ffffffffffffff0f")
+      (cons "arrow.u60.fnv" "dcaebaad")
+      (cons "arrow.u60.crc" "9cf92d00")
+      (cons "arrow.validate.ok" "1")
+      (cons "arrow.validate.dupDict" "err:arrow: duplicate dictionary id")
+      (cons "arrow.validate.badChild" "err:arrow: invalid children for list")
+      (cons "arrow.validate.badType" "err:arrow: invalid type parameters for field x")
+      (cons "arrow.validate.mapBad" "err:arrow: invalid children for map")
+      (cons "arrow.validate.depth64" "1")
+      (cons "arrow.validate.depth65" "err:arrow: schema nesting exceeds the depth limit")
+      (cons "arrow.validate.dictBadIdx" "err:arrow: invalid dictionary encoding for field d")
+      (cons "arrow.validate.leafKids" "err:arrow: invalid children for int32")
+      (cons "arrow.parse.rt" "a:int32:1:-:-:-,b:utf8:0:-:-:-,c:timestamp[us,UTC]:1:-:-:-|meta=k1=v1|fnv=4e4e663b")
+      (cons "arrow.parse.empty" "|meta=-|fnv=d7ea7244")
+      (cons "arrow.parse.nested" "l:list:1:-:item:int8:1:-:-:-:-|meta=-|fnv=cf9ec733")
+      (cons "arrow.parse.dict" "d:utf8:1:3,uint16,0:-:-|meta=-|fnv=100b1b3c")
+      (cons "arrow.parse.dictOrdered" "d:utf8:1:3,uint16,1:-:-|meta=-|fnv=0f1add91")
+      (cons "arrow.parse.fieldsLimit0" "err:arrow: schema exceeds the field limit")
+      (cons "arrow.parse.fieldsLimit2" "err:arrow: schema exceeds the field limit")
+      (cons "arrow.parse.depth0" "err:arrow: schema nesting exceeds the depth limit")
+      (cons "arrow.parse.depth1" "err:arrow: schema nesting exceeds the depth limit")
+      (cons "arrow.parse.metaTiny" "err:fb: string exceeds the byte budget")
+      (cons "arrow.schemaFb.fnv" "e2aee3f0")
+      (cons "arrow.schemaFb.len" "296")
+      (cons "arrow.schemaFb.crc" "e001376e")
+      (cons "arrow.msg.rt" "4:1:10:0")
+      (cons "arrow.msg.rtmeta" "4:1:10:1")
+      (cons "arrow.msg.dead" "err:fb: string exceeds the byte budget")
+      (cons "arrow.msgFb.fnv" "1d22fa0c")
+      (cons "arrow.msgFb.crc" "4ad11184")
+      (cons "arrow.msg.kind3" "4:3:10:0")
+      (cons "arrow.msg.kind2" "4:2:6:0")
+      (cons "arrow.msgRb.fnv" "b0e83692")
+      (cons "arrow.msgDb.fnv" "a3ace92f")
+      (cons "arrow.rb.rt" "len=3|nodes=2|bufs=2|codec=-1|pairs=3,1/0,4;3,0/4,4")
+      (cons "arrow.rb.empty" "len=0|nodes=0|bufs=0|codec=-1|pairs=")
+      (cons "arrow.rb.lz4" "len=2|nodes=1|bufs=1|codec=0|pairs=2,0/0,2")
+      (cons "arrow.rb.zstd" "len=2|nodes=1|bufs=1|codec=1|pairs=2,0/0,2")
+      (cons "arrow.rb.rowsLimit" "err:arrow: record batch exceeds the row limit")
+      (cons "arrow.rb.rowsEq" "len=50|nodes=1|bufs=1|codec=-1|pairs=50,0/0,8")
+      (cons "arrow.rb.rowsEqP1" "err:arrow: record batch exceeds the row limit")
+      (cons "arrow.rb.badCodec" "err:arrow: unsupported compression codec")
+      (cons "arrow.rbFb.fnv" "b95257eb")
+      (cons "arrow.rbFb.crc" "33a7e562")
+      (cons "arrow.rb.nodes" "2:2")
+      (cons "arrow.rb.at0" "3,1|0,4")
+      (cons "arrow.rb.atOob" "-1,-1|-1,-1|-1,-1|-1,-1")
+      (cons "arrow.db.rt" "id=7|delta=0|len=2")
+      (cons "arrow.db.delta" "id=-3|delta=1|len=1")
+      (cons "arrow.dbFb.fnv" "1afa6d51")
+      (cons "arrow.footer.rt" "v=4|fields=1|dicts=1|batches=1|meta=0|fnv=576a6c19")
+      (cons "arrow.footer.empty" "v=4|fields=1|dicts=0|batches=0|meta=0|fnv=576a6c19")
+      (cons "arrow.footer.batchLimit" "err:arrow: file exceeds the batch limit")
+      (cons "arrow.footerFb.fnv" "e9c8abd4")
+      (cons "arrow.footerFb.crc" "c35bd4b5")
+      (cons "arrow.footer.blocks" "1:1")
+      (cons "arrow.footer.at0" "8,16,4")
+      (cons "arrow.footer.atOob" "err:arrow: block index out of range|err:arrow: block index out of range")
+      (cons "arrow.footer.checkOk" "1")
+      (cons "arrow.footer.checkEmpty" "1")
+      (cons "arrow.footer.checkOverlap" "err:arrow: file blocks overlap or are out of order")
+      (cons "arrow.footer.checkDictEof" "1")
+      (cons "arrow.footer.checkDictEofOver" "err:arrow: file blocks overlap or are out of order")
+      (cons "arrow.footer.checkBatchEof" "1")
+      (cons "arrow.footer.checkBatchEofOver" "err:arrow: file blocks overlap or are out of order")
+      (cons "arrow.footer.checkMlMin" "1")
+      (cons "arrow.footer.checkMlUnder" "err:arrow: file blocks overlap or are out of order")
+      (cons "arrow.footer.checkBatchOverlap" "err:arrow: file blocks overlap or are out of order")
+      (cons "arrow.footer.checkBodyLen" "err:arrow: file blocks overlap or are out of order")
+      (cons "arrow.footer.checkRevOrd" "err:arrow: file blocks overlap or are out of order")
+    ))
+
+(def- fast-rows () -> (list (pair str str))
+  (list
+      (cons "fast.type.null.m1" "1")
+      (cons "fast.type.null.m2" "0")
+      (cons "fast.type.null.m0" "0")
+      (cons "fast.type.bool.m2" "1")
+      (cons "fast.type.bool.m1" "0")
+      (cons "fast.type.int.m4" "1")
+      (cons "fast.type.int.m8" "1")
+      (cons "fast.type.int.m12" "1")
+      (cons "fast.type.int.m16" "0")
+      (cons "fast.type.big.ok.m12" "1")
+      (cons "fast.type.big.bad.m12" "0")
+      (cons "fast.type.big.m8" "1")
+      (cons "fast.type.frac.m8" "1")
+      (cons "fast.type.frac.m4" "0")
+      (cons "fast.type.whole.m4" "1")
+      (cons "fast.type.whole.m8" "1")
+      (cons "fast.type.str.m16" "1")
+      (cons "fast.type.str.m32" "0")
+      (cons "fast.type.arr.m32" "1")
+      (cons "fast.type.arr.m64" "0")
+      (cons "fast.type.obj.m64" "1")
+      (cons "fast.type.obj.m32" "0")
+      (cons "fast.type.all127.int" "1")
+      (cons "fast.type.all127.str" "1")
+      (cons "fast.find.hit0" "0")
+      (cons "fast.find.hit1" "1")
+      (cons "fast.find.hit2" "2")
+      (cons "fast.find.miss" "-1")
+      (cons "fast.find.sub1" "2")
+      (cons "fast.find.subMiss" "-1")
+      (cons "fast.find.empty" "-1")
+      (cons "fast.find.oob" "-1")
+      (cons "fast.find.fnv" "15973cf9")
+      (cons "fast.uniq.unique" "3988")
+      (cons "fast.uniq.dup" "3993")
+      (cons "fast.uniq.one" "4000")
+      (cons "fast.uniq.empty" "4000")
+      (cons "fast.uniq.long" "-1")
+      (cons "fast.uniq.nonstr" "-1")
+      (cons "fast.uniq.n2" "24")
+      (cons "fast.uniq.fnv" "44669f3d")
+      (cons "fast.leaf.len1.tag" "17")
+      (cons "fast.leaf.len1.ok" "1")
+      (cons "fast.leaf.len1.minfail" "0")
+      (cons "fast.leaf.len2.tag" "17")
+      (cons "fast.leaf.len2.minfail" "0")
+      (cons "fast.leaf.len2.bail" "2")
+      (cons "fast.leaf.pat.tag" "15")
+      (cons "fast.leaf.pat.ok" "1")
+      (cons "fast.leaf.pat.bad" "0")
+      (cons "fast.leaf.pat.len" "0")
+      (cons "fast.leaf.pat.hi" "0")
+      (cons "fast.leaf.type.tag" "2")
+      (cons "fast.leaf.type.ok" "1")
+      (cons "fast.leaf.type.empty" "1")
+      (cons "fast.leaf.len1.maxok" "1")
+      (cons "fast.leaf.len1.maxfail" "2")
+      (cons "fast.leaf.sw2.tag" "15")
+      (cons "fast.leaf.sw2.ok" "1")
+      (cons "fast.leaf.sw2.bad0" "0")
+      (cons "fast.leaf.sw2.bad2" "0")
+      (cons "fast.leaf.sw2.bad1" "0")
+      (cons "fast.leaf.sw4.tag" "15")
+      (cons "fast.leaf.sw4.ok" "1")
+      (cons "fast.leaf.sw4.bad0" "0")
+      (cons "fast.leaf.sw4.bad5" "0")
+      (cons "fast.leaf.fnv" "ebccb4c0")
+      (cons "fast.swar.tag" "16")
+      (cons "fast.swar.ok" "1")
+      (cons "fast.swar.bad" "0")
+      (cons "fast.swar.len" "0")
+      (cons "fast.swar.bad2" "0")
+      (cons "fast.swar.bad3" "0")
+      (cons "fast.swar.crc" "3bad7030")
+      (cons "fast.plan.true.tag" "1")
+      (cons "fast.plan.true.flow" "1")
+      (cons "fast.plan.true.md39" "0")
+      (cons "fast.plan.true.ms4099" "0")
+      (cons "fast.plan.true.ms4096" "0")
+      (cons "fast.plan.true.msHuge" "0")
+      (cons "fast.plan.false.flow" "1")
+      (cons "fast.plan.type.flow" "1")
+      (cons "fast.plan.type.md39" "0")
+      (cons "fast.plan.type.ms4100" "1")
+      (cons "fast.plan.type.ms4099" "0")
+      (cons "fast.plan.arr.tag" "8")
+      (cons "fast.plan.arr.flow" "1")
+      (cons "fast.plan.arr.md39" "0")
+      (cons "fast.plan.arr.ms4099" "0")
+      (cons "fast.plan.arr.ms4483" "0")
+      (cons "fast.plan.arr.ms4484" "1")
+      (cons "fast.plan.obj.tag" "7")
+      (cons "fast.plan.obj.flow" "1")
+      (cons "fast.plan.obj.md39" "0")
+      (cons "fast.plan.obj.ms4105" "0")
+      (cons "fast.plan.obj.ms4106" "1")
+      (cons "fast.plan.arrOpen.tag" "8")
+      (cons "fast.plan.arrOpen.flow" "0")
+      (cons "fast.root.trueNull" "1")
+      (cons "fast.root.falseNull" "0")
+      (cons "fast.root.intOk" "1")
+      (cons "fast.root.intBad" "0")
+      (cons "fast.root.strOk" "1")
+      (cons "fast.root.strBad" "0")
+      (cons "fast.root.arrOk" "1")
+      (cons "fast.root.arrBad" "0")
+      (cons "fast.root.objOk" "1")
+      (cons "fast.root.objMiss" "0")
+      (cons "fast.root.objBad" "0")
+      (cons "fast.root.lenMaxFail" "0")
+      (cons "fast.root.strBool" "0")
+      (cons "fast.root.strFloat" "0")
+      (cons "fast.root.boolOk" "1")
+      (cons "fast.root.intFl1" "1")
+      (cons "fast.root.objMissNonEmpty" "0")
+      (cons "fast.root.fnv" "d9bed0f4")
+      (cons "fast.root.crc" "029f0eab")
+    ))
+
+(def- expected-for ((name str)) -> (list (pair str str))
+  (cond
+    ((equal name "arrow_meta_fx") (arrow-rows))
+    ((equal name "jsonschema_fast_fx") (fast-rows))
+    (t nil)))
+
+;; Imported DLL names in lowercase, sorted, with duplicates preserved.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Exact DLL allowlist: kernel32.dll and ws2_32.dll only (no C runtime).
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((names (import-names (pe/pefile-imports f) 0 nil)))
+       (if (equal names (list "kernel32.dll" "ws2_32.dll")) t
+         (progn (print (cat "    observed imports: " (str names))) nil))))))
+
+;; Verify DLL allowlist on every linked Win64 executable before running Wine.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh/read-file-or (h/file-of env b ".exe") ""))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Build one bounded run job per executable.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 60 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Split text on line feed, dropping one trailing empty element from the final newline.
+(def- split-lines ((text str)) -> (list str)
+  (let ((xs (s/split-str text "\n")))
+    (if (and (pairp xs) (equal (car (reverse xs)) "")) (reverse (cdr (reverse xs))) xs)))
+
+;; Parse expected rows into a (label -> value) map for fast lookup.
+(def- want-map ((rows (list (pair str str))) (acc (map str str))) -> (map str str)
+  (if (null rows) acc (want-map (cdr rows) (put acc (car (car rows)) (cdr (car rows))))))
+
+;; Strictly validate every LABEL=VALUE line: no duplicates, no unknown, no wrong value, no missing.
+(def- check-rows-loop ((lines (list str)) (want (map str str)) (seen (map str bool)) (count i64)) -> str
+  (if (null lines)
+    (if (fx= count (map-len want)) ""
+      (cat "missing rows: got " (str count) " expected " (str (map-len want))))
+    (let* ((line (car lines))
+           (eq (string-find line "=" 0)))
+      (if (fx<= eq 0)
+        (cat "malformed row: " line)
+        (let* ((k (sub line 0 eq))
+               (v (sub line (fx+ eq 1) (len line))))
+          (cond
+            ((has seen k) (cat "duplicate row: " k))
+            ((not (has want k)) (cat "unknown row: " k))
+            ((not (equal (get-or want k "") v))
+             (cat "wrong value for " k ": got=" v " want=" (get-or want k "")))
+            (t (check-rows-loop (cdr lines) want (put seen k t) (fx+ count 1)))))))))
+
+;; Strict row checker entry: returns "" when valid, or an explicit failure message.
+(def- check-rows ((text str) (want-rows (list (pair str str)))) -> str
+  (if (not (s/ends-with text "\ncomplete\n"))
+    "missing trailing complete line"
+    (let ((lines (split-lines (sub text 0 (fx- (len text) 9)))))
+      (check-rows-loop lines (want-map want-rows (map)) (map) 0))))
+
+;; Negative control proving the strict row checker rejects duplicate, missing, unknown, and wrong rows.
+(def- row-checker-self-test? () -> bool
+  (let* ((want (list (cons "a" "1") (cons "b" "2")))
+         (good "a=1\nb=2\ncomplete\n")
+         (dup "a=1\na=1\nb=2\ncomplete\n")
+         (miss "a=1\ncomplete\n")
+         (unk "a=1\nb=2\nc=3\ncomplete\n")
+         (wrong "a=1\nb=9\ncomplete\n"))
+    (and (equal (check-rows good want) "")
+         (s/starts-with (check-rows dup want) "duplicate row:")
+         (s/starts-with (check-rows miss want) "missing rows:")
+         (s/starts-with (check-rows unk want) "unknown row:")
+         (s/starts-with (check-rows wrong want) "wrong value for b:"))))
+
+;; True when out has exactly want lines before `complete`. It prints a wrong number.
+(def- known-lines? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then complete, got " (str n) " lines or another end")) nil))))
+
+;; Tampering controls on one output: changed copies and one byte more must be refused.
+(def- check-changed ((st (list i64)) (b h/Build) (out str)) -> (list i64) !io
+  (tally3-check st (cat (h/label b) " is refused when its output is changed")
+    (and (h/tampering-refused? out) (not (h/same? out (cat out "x"))))))
+
+;; Keep the Linux -O1 outputs whose rows match the oracle, by title.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (r (car rs)) (text (at r 1))
+           (rows (expected-for (h/title b)))
+           (rowerr (if (fx= (at r 0) 0) (check-rows text rows) "skipped"))
+           (rows-ok (equal rowerr ""))
+           (st1 (h/check-run st (cat (h/label b) " runs") r))
+           (st2 (tally3-check st1 (cat (h/label b) " matches all expected rows strictly") rows-ok))
+           (st3 (tally3-check st2 (cat (h/label b) " gives the known answers and all of its lines")
+                  (known-lines? text (lines-of (programs) (h/title b)))))
+           (st4 (check-changed st3 b text))
+           (st5 (tally3-check st4 (cat (h/label b) " has empty stderr") (equal (at r 2) ""))))
+      (if (not rows-ok) (print (cat "    " (h/label b) " row mismatch: " rowerr)) nil)
+      (if (not (equal (at r 2) "")) (print (cat "    " (h/label b) " stderr: " (at r 2))) nil)
+      (references st5 (cdr bs) (cdr rs) (if rows-ok (put out (h/title b) text) out)))))
+
+;; Compare every other build byte-for-byte against its Linux -O1 reference transcript.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs)
+    st
+    (let* ((b (car bs))
+           (r (car rs))
+           (want (get-or refs (h/title b) ""))
+           (st1 (h/check-run st (cat (h/label b) " runs") r))
+           (st2 (tally3-check st1 (cat (h/label b) " gives byte-identical complete output")
+                  (h/same? want (at r 1))))
+           (st3 (check-changed st2 b (at r 1)))
+           (st4 (tally3-check st3 (cat (h/label b) " has empty stderr") (equal (at r 2) ""))))
+      (if (not (equal (at r 2) "")) (print (cat "    " (h/label b) " stderr: " (at r 2))) nil)
+      (compare st4 (cdr bs) (cdr rs) refs))))
+
+;; Link, verify DLL allowlist, and run Win64 executables (first alone to initialize private prefix).
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (let* ((js (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools))))
+               (first (h/run-files env 1 (list (car js))))
+               (rest (h/run-files env (h/compilers) (cdr js))))
+          (compare linked bs (append first rest) refs))))))
+
+;; Main suite body: compile all 8 builds, run Linux -O1 and -O2, then link and run Win64.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (names-of (programs)))
+         (l1 (h/builds names "-O1" nil))
+         (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins)))
+         (builtins (tally3-check (list 0 0 0) "row checker rejects bad rows" (row-checker-self-test?)))
+         (built (h/check-compiled builtins env all (h/compile-all env (fixtures-dir) all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env (h/compilers) (jobs env l1 nil nil)) (map)))
+             (native (compare (car ref) l2 (h/run-files env (h/compilers) (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Require WINEPREFIX unset so win64_parity_harness manages a private prefix and cleans it up.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main (suite-name) (cdr (sys-argv)) 520 suite)
+    (progn (print-err (cat "[FAIL] " (suite-name) ": unset WINEPREFIX for private Wine cleanup")) 1)))

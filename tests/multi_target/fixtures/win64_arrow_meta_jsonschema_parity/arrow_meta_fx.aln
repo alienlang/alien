@@ -1,0 +1,604 @@
+;;; Parity fixture for data.arrow_ipc_meta (lib/data/arrow_ipc_meta.aln).
+;;; Prints actual parsed metadata and exact digests under strict LABEL=VALUE rows.
+;;; Expected values come independently from the Arrow IPC spec and Python arithmetic.
+
+(import data.arrow_ipc_meta :as m)
+(import data.flatbuffers :as fb)
+(import result :as r)
+(import str :as s)
+
+;; Print one strict LABEL=VALUE row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (print (cat label "=" val))
+  0)
+
+;; Render boolean as 1/0.
+(def- b2s ((b bool)) -> str (if b "1" "0"))
+
+;; Lowercase hex digits.
+(def- hd ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Hex of raw bytes.
+(def- hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           ((sb1 !strbuf) (strbuf-push-byte! sb (hd (fxshr b 4)))))
+      (hex-loop s (fx+ i 1) n (strbuf-push-byte! sb1 (hd (fxand b 15)))))))
+
+(def- hex-of ((s str)) -> str (hex-loop s 0 (len s) (strbuf-new (fx+ 1 (fx* 2 (len s))))))
+
+;; FNV-1a 32 hex digest of s, 32-bit with prime < 2^28 to avoid 61-bit overflow.
+(def- fnv-step ((s str) (i i64) (n i64) (h i64) (prime i64)) -> i64
+  (if (fx>= i n)
+    h
+    (fnv-step s (fx+ i 1) n (fxand (fx* (fxand (fxxor h (byte s i)) 4294967295) prime) 4294967295) prime)))
+
+(def- fnv-hex ((s str)) -> str
+  (let* ((h (fnv-step s 0 (len s) 2166136261 16777619))
+         (d0 (fxand h 15))
+         (c1 (fxshr h 4))
+         (d1 (fxand c1 15))
+         (c2 (fxshr c1 4))
+         (d2 (fxand c2 15))
+         (c3 (fxshr c2 4))
+         (d3 (fxand c3 15))
+         (c4 (fxshr c3 4))
+         (d4 (fxand c4 15))
+         (c5 (fxshr c4 4))
+         (d5 (fxand c5 15))
+         (c6 (fxshr c5 4))
+         (d6 (fxand c6 15))
+         (c7 (fxshr c6 4))
+         (d7 (fxand c7 15)))
+    (cat
+      (bytes-byte (hd d7))
+      (bytes-byte (hd d6))
+      (bytes-byte (hd d5))
+      (bytes-byte (hd d4))
+      (bytes-byte (hd d3))
+      (bytes-byte (hd d2))
+      (bytes-byte (hd d1))
+      (bytes-byte (hd d0)))))
+
+;; CRC32 (IEEE) hex digest of s.
+(def- crc-bit ((c i64) (k i64)) -> i64
+  (if (fx= k 0)
+    c
+    (crc-bit (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)) (fx- k 1))))
+
+(def- crc-loop ((s str) (i i64) (n i64) (c i64)) -> i64
+  (if (fx>= i n)
+    c
+    (crc-loop s (fx+ i 1) n (crc-bit (fxxor c (byte s i)) 8))))
+
+(def- crc-hex ((s str)) -> str
+  (let* ((c (fxxor (crc-loop s 0 (len s) 4294967295) 4294967295))
+         (d0 (fxand c 15))
+         (c1 (fxshr c 4))
+         (d1 (fxand c1 15))
+         (c2 (fxshr c1 4))
+         (d2 (fxand c2 15))
+         (c3 (fxshr c2 4))
+         (d3 (fxand c3 15))
+         (c4 (fxshr c3 4))
+         (d4 (fxand c4 15))
+         (c5 (fxshr c4 4))
+         (d5 (fxand c5 15))
+         (c6 (fxshr c5 4))
+         (d6 (fxand c6 15))
+         (c7 (fxshr c6 4))
+         (d7 (fxand c7 15)))
+    (cat
+      (bytes-byte (hd d7))
+      (bytes-byte (hd d6))
+      (bytes-byte (hd d5))
+      (bytes-byte (hd d4))
+      (bytes-byte (hd d3))
+      (bytes-byte (hd d2))
+      (bytes-byte (hd d1))
+      (bytes-byte (hd d0)))))
+
+;; Pack list of byte values into a byte string.
+(def- bs-loop ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bs-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+(def- bs ((xs (list i64))) -> str (bs-loop xs (strbuf-new (fx+ 1 (len xs)))))
+
+;; Pack little-endian u64 from exact int.
+(def- u64le-loop ((u int) (k i64) (acc (list str))) -> str
+  (if (fx<= k 0)
+    (bytes-concat (reverse acc))
+    (let ((b (mod u 256)))
+      (u64le-loop (/ u 256) (fx- k 1) (cons (bytes-byte (if (fixnump b) b 0)) acc)))))
+
+(def- u64le ((u int)) -> str (u64le-loop u 8 nil))
+
+;; Exact 2^k.
+(def- pow2 ((k i64) (acc int)) -> int
+  (if (fx<= k 0) acc (pow2 (fx- k 1) (* acc 2))))
+
+;; One field summary term: name:type:null:dict:children:meta. A dict term is
+;; dictionary id, index type and ordered flag; children terms are joined by /.
+(def- field-term ((f m/Field)) -> str
+  (let* ((tn (m/type-name (m/field-type f)))
+         (nul (b2s (m/field-nullable f)))
+         (d (m/field-dict f))
+         (dp (if (null d) "-" (cat (str (m/dictenc-id d)) "," (m/type-name (m/dictenc-index d)) "," (b2s (m/dictenc-ordered d)))))
+         (cs (m/field-children f))
+         (cp (if (fx= (len cs) 0) "-" (string-join (terms-list cs 0 (len cs) nil) "/")))
+         (mp (meta-text (m/field-meta f))))
+    (cat (m/field-name f) ":" tn ":" nul ":" dp ":" cp ":" mp)))
+
+(def- terms-list ((fs (vec m/Field)) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (terms-list fs (fx+ i 1) n (cons (field-term (at fs i)) acc))))
+
+;; Custom metadata pairs as key=value joined by &, or - when there is none.
+(def- meta-text ((xs (list (pair str str)))) -> str
+  (if (null xs) "-" (string-join (meta-pairs xs nil) "&")))
+
+(def- meta-pairs ((xs (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (meta-pairs (cdr xs) (cons (cat (car (car xs)) "=" (cdr (car xs))) acc))))
+
+;; Format a parse-schema Result as field summary.
+(def- schema-sum ((sc m/Schema)) -> str
+  (let* ((fs (m/schema-fields sc))
+         (joined (string-join (terms-list fs 0 (len fs) nil) ","))
+         (meta (meta-text (m/schema-meta sc)))
+         (s (cat joined "|meta=" meta)))
+    (cat s "|fnv=" (fnv-hex s))))
+
+;; Build FB bytes for a Schema and return Result str.
+(def- schema-bytes ((sc m/Schema)) -> (r/Result str str)
+  (fb/finish (m/schema-fb sc)))
+
+;; Build FB bytes for a Message and return Result str.
+(def- msg-bytes ((kind i64) (hdr fb/Fb) (body i64) (meta (list (pair str str)))) -> (r/Result str str)
+  (fb/finish (m/message-fb kind hdr body meta)))
+
+;; Build FB bytes for RecordBatch and return Result str.
+(def- rb-bytes ((rows i64) (nodes (list (pair i64 i64))) (bufs (list (pair i64 i64))) (codec i64)) -> (r/Result str str)
+  (fb/finish (m/record-batch-fb rows nodes bufs codec)))
+
+;; Build FB bytes for DictionaryBatch and return Result str.
+(def- db-bytes ((id int) (rb fb/Fb) (delta bool)) -> (r/Result str str)
+  (fb/finish (m/dictionary-batch-fb id rb delta)))
+
+;; Build FB bytes for Footer and return Result str.
+(def- footer-bytes ((sc m/Schema) (dicts (list m/Block)) (batches (list m/Block)) (meta (list (pair str str)))) -> (r/Result str str)
+  (fb/finish (m/footer-fb sc dicts batches meta)))
+
+;; Decode Schema FB bytes to Table for parse-schema.
+(def- schema-table ((b str)) -> (r/Result fb/Table str)
+  (fb/root b 0 (len b)))
+
+;; Decode RecordBatch FB bytes to Table for parse-record-batch.
+(def- rb-table ((b str)) -> (r/Result fb/Table str)
+  (fb/root b 0 (len b)))
+
+;; Format RbHeader node/buffer pairs as comma list.
+(def- pairs-str ((h m/RbHeader) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((nd (m/node-at h i))
+           (bf (m/buffer-at h i))
+           (one (cat (str (car nd)) "," (str (cdr nd)) "/" (str (car bf)) "," (str (cdr bf)))))
+      (pairs-str h (fx+ i 1) n (cons one acc)))))
+
+;; Format Block Result.
+(def- block-str ((x (r/Result m/Block str))) -> str
+  (match x ((r/Ok b) (cat (str (m/block-offset b)) "," (str (m/block-meta b)) "," (str (m/block-body b)))) ((r/Err e) (cat "err:" e))))
+
+;; Format validate-schema Result.
+(def- valid-str ((x (r/Result bool str))) -> str
+  (match x ((r/Ok b) (b2s b)) ((r/Err e) (cat "err:" e))))
+
+;; Format parse-schema Result summary.
+(def- ps-str ((x (r/Result m/Schema str))) -> str
+  (match x ((r/Ok sc) (schema-sum sc)) ((r/Err e) (cat "err:" e))))
+
+;; Format parse-message Result summary.
+(def- pm-str ((x (r/Result m/Message str))) -> str
+  (match x
+    ((r/Ok msg) (cat (str (m/message-version msg)) ":" (str (m/message-kind msg)) ":" (str (m/message-body msg)) ":" (str (len (m/message-meta msg)))))
+    ((r/Err e) (cat "err:" e))))
+
+;; Format parse-record-batch Result summary.
+(def- prb-str ((x (r/Result m/RbHeader str))) -> str
+  (match x
+    ((r/Ok h)
+     (let* ((n (m/rbheader-node-count h))
+            (nb (m/rbheader-buffer-count h))
+            (pairs (pairs-str h 0 (if (fx< n nb) n nb) nil))
+            (joined (string-join pairs ";")))
+       (cat "len=" (str (m/rbheader-length h)) "|nodes=" (str n) "|bufs=" (str nb) "|codec=" (str (m/rbheader-codec h)) "|pairs=" joined)))
+    ((r/Err e) (cat "err:" e))))
+
+;; Format parse-dictionary-batch Result summary.
+(def- pdb-str ((x (r/Result m/DbHeader str))) -> str
+  (match x
+    ((r/Ok dh) (cat "id=" (str (m/dbheader-id dh)) "|delta=" (b2s (m/dbheader-delta dh)) "|len=" (str (m/rbheader-length (m/dbheader-data dh)))) )
+    ((r/Err e) (cat "err:" e))))
+
+;; Format parse-footer Result summary.
+(def- pf-str ((x (r/Result m/Footer str))) -> str
+  (match x
+    ((r/Ok ft)
+     (cat "v=" (str (m/footer-version ft)) "|fields=" (str (len (m/schema-fields (m/footer-schema ft)))) "|dicts=" (str (m/block-count (m/footer-dicts ft))) "|batches=" (str (m/block-count (m/footer-batches ft))) "|meta=" (str (len (m/footer-meta ft))) "|fnv=" (fnv-hex (schema-sum (m/footer-schema ft)))) )
+    ((r/Err e) (cat "err:" e))))
+
+;; Format check-blocks Result.
+(def- cb-str ((x (r/Result bool str))) -> str
+  (match x ((r/Ok b) (b2s b)) ((r/Err e) (cat "err:" e))))
+
+;; Print Limits values.
+(def- emit-limits ((lim m/Limits) (pfx str)) -> i64 !io
+  (progn
+    (emit (cat pfx ".batches") (str (m/limits-batches lim)))
+    (emit (cat pfx ".fields") (str (m/limits-fields lim)))
+    (emit (cat pfx ".depth") (str (m/limits-depth lim)))
+    (emit (cat pfx ".rows") (str (m/limits-rows lim)))
+    (emit (cat pfx ".bytes") (str (m/limits-bytes lim)))
+    (emit (cat pfx ".metadata") (str (m/limits-metadata lim)))
+    0))
+
+;; Print fixed-width and type-name for one type.
+(def- emit-type ((pfx str) (ty m/DType)) -> i64 !io
+  (progn
+    (emit (cat pfx ".width") (str (m/fixed-width ty)))
+    (emit (cat pfx ".name") (m/type-name ty))
+    (emit (cat pfx ".ok") (b2s (m/type-ok? ty)))
+    0))
+
+;; Parse a Schema FB and emit the summary under label.
+(def- emit-ps ((label str) (sc m/Schema) (lim m/Limits)) -> i64 !io
+  (let* ((br (schema-bytes sc))
+         (out (match br
+                ((r/Ok b)
+                 (let* ((tr (schema-table b)))
+                   (match tr
+                     ((r/Ok t0) (ps-str (m/parse-schema t0 lim)))
+                     ((r/Err e) (cat "err:" e)))))
+                ((r/Err e) (cat "err:" e)))))
+    (emit label out)
+    0))
+
+;; Parse a Message FB and emit summary under label.
+(def- emit-pm ((label str) (b str) (lim m/Limits)) -> i64 !io
+  (emit label (pm-str (m/parse-message b 0 (len b) lim)))
+  0)
+
+;; Parse a RecordBatch FB and emit summary under label.
+(def- emit-prb ((label str) (b str) (lim m/Limits)) -> i64 !io
+  (let* ((tr (rb-table b)))
+    (emit label (match tr ((r/Ok t0) (prb-str (m/parse-record-batch t0 lim))) ((r/Err e) (cat "err:" e))))
+    0))
+
+;; Parse a DictionaryBatch FB and emit summary under label.
+(def- emit-pdb ((label str) (b str) (lim m/Limits)) -> i64 !io
+  (let* ((tr (rb-table b)))
+    (emit label (match tr ((r/Ok t0) (pdb-str (m/parse-dictionary-batch t0 lim))) ((r/Err e) (cat "err:" e))))
+    0))
+
+;; Parse a Footer FB and emit summary under label.
+(def- emit-pf ((label str) (b str) (lim m/Limits)) -> i64 !io
+  (emit label (pf-str (m/parse-footer b 0 (len b) lim)))
+  0)
+
+;; A field nested through w single-child lists, ending in one leaf field.
+(def- pack-n ((w i64)) -> m/Field
+  (if (fx<= w 1)
+    (m/make-field "x" t (m/TInt 32 t) nil (vec) nil)
+    (m/make-field "x" t (m/TList) nil (vec (pack-n (fx- w 1))) nil)))
+
+;; Main entry.
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((dl (m/default-limits))
+         (lim-tight (m/make-limits 1 1 1 2 8 32))
+         (lim-loose (m/make-limits 100 100 64 1000 1000000 1000000)))
+    ;; Limits values and accessors.
+    (emit-limits dl "arrow.limits.default")
+    (emit-limits lim-tight "arrow.limits.tight")
+    (emit "arrow.limits.empty-buf.src-len" (str (len (m/buf-src (m/empty-buf)))))
+    (emit "arrow.limits.empty-buf.off" (str (m/buf-off (m/empty-buf))))
+    (emit "arrow.limits.empty-buf.len" (str (m/buf-len (m/empty-buf))))
+    ;; fixed-width, type-name, type-ok for every DType variant with unequal dims.
+    (emit-type "arrow.ty.null" (m/TNull))
+    (emit-type "arrow.ty.bool" (m/TBool))
+    (emit-type "arrow.ty.i8" (m/TInt 8 t))
+    (emit-type "arrow.ty.i16" (m/TInt 16 nil))
+    (emit-type "arrow.ty.i32" (m/TInt 32 t))
+    (emit-type "arrow.ty.i64" (m/TInt 64 nil))
+    (emit-type "arrow.ty.f16" (m/TFloat 0))
+    (emit-type "arrow.ty.f32" (m/TFloat 1))
+    (emit-type "arrow.ty.f64" (m/TFloat 2))
+    (emit-type "arrow.ty.utf8" (m/TUtf8))
+    (emit-type "arrow.ty.lutf8" (m/TLargeUtf8))
+    (emit-type "arrow.ty.bin" (m/TBinary))
+    (emit-type "arrow.ty.lbin" (m/TLargeBinary))
+    (emit-type "arrow.ty.fbin4" (m/TFixedBinary 4))
+    (emit-type "arrow.ty.d32" (m/TDate 0))
+    (emit-type "arrow.ty.d64" (m/TDate 1))
+    (emit-type "arrow.ty.t32ms" (m/TTime 1 32))
+    (emit-type "arrow.ty.t64ns" (m/TTime 3 64))
+    (emit-type "arrow.ty.ts0" (m/TTimestamp 0 nil))
+    (emit-type "arrow.ty.ts2utc" (m/TTimestamp 2 "UTC"))
+    (emit-type "arrow.ty.dur0" (m/TDuration 0))
+    (emit-type "arrow.ty.dec10" (m/TDecimal 10 2 128))
+    (emit-type "arrow.ty.list" (m/TList))
+    (emit-type "arrow.ty.llist" (m/TLargeList))
+    (emit-type "arrow.ty.flist2" (m/TFixedList 2))
+    (emit-type "arrow.ty.struct" (m/TStruct))
+    (emit-type "arrow.ty.map" (m/TMap nil))
+    (emit-type "arrow.ty.mapS" (m/TMap t))
+    ;; max-precision both sides.
+    (emit "arrow.maxprec.32" (str (m/max-precision 32)))
+    (emit "arrow.maxprec.64" (str (m/max-precision 64)))
+    (emit "arrow.maxprec.128" (str (m/max-precision 128)))
+    (emit "arrow.maxprec.256" (str (m/max-precision 256)))
+    (emit "arrow.maxprec.16" (str (m/max-precision 16)))
+    (emit "arrow.maxprec.0" (str (m/max-precision 0)))
+    ;; type-ok both sides single-rule.
+    (emit "arrow.typeok.int7" (b2s (m/type-ok? (m/TInt 7 t))))
+    (emit "arrow.typeok.int9" (b2s (m/type-ok? (m/TInt 9 t))))
+    (emit "arrow.typeok.int65" (b2s (m/type-ok? (m/TInt 65 t))))
+    (emit "arrow.typeok.floatNeg1" (b2s (m/type-ok? (m/TFloat -1))))
+    (emit "arrow.typeok.float3" (b2s (m/type-ok? (m/TFloat 3))))
+    (emit "arrow.typeok.date2" (b2s (m/type-ok? (m/TDate 2))))
+    (emit "arrow.typeok.dateNeg1" (b2s (m/type-ok? (m/TDate -1))))
+    (emit "arrow.typeok.time32u2" (b2s (m/type-ok? (m/TTime 2 32))))
+    (emit "arrow.typeok.time64u1" (b2s (m/type-ok? (m/TTime 1 64))))
+    (emit "arrow.typeok.time32u1" (b2s (m/type-ok? (m/TTime 1 32))))
+    (emit "arrow.typeok.time64u2" (b2s (m/type-ok? (m/TTime 2 64))))
+    (emit "arrow.typeok.tsNeg1" (b2s (m/type-ok? (m/TTimestamp -1 nil))))
+    (emit "arrow.typeok.ts4" (b2s (m/type-ok? (m/TTimestamp 4 nil))))
+    (emit "arrow.typeok.durNeg1" (b2s (m/type-ok? (m/TDuration -1))))
+    (emit "arrow.typeok.dur4" (b2s (m/type-ok? (m/TDuration 4))))
+    (emit "arrow.typeok.dec0" (b2s (m/type-ok? (m/TDecimal 0 0 32))))
+    (emit "arrow.typeok.dec9" (b2s (m/type-ok? (m/TDecimal 9 0 32))))
+    (emit "arrow.typeok.dec10" (b2s (m/type-ok? (m/TDecimal 10 0 32))))
+    (emit "arrow.typeok.dec76" (b2s (m/type-ok? (m/TDecimal 76 0 256))))
+    (emit "arrow.typeok.dec77" (b2s (m/type-ok? (m/TDecimal 77 0 256))))
+    (emit "arrow.typeok.decBadBits" (b2s (m/type-ok? (m/TDecimal 5 0 16))))
+    (emit "arrow.typeok.fbinNeg1" (b2s (m/type-ok? (m/TFixedBinary -1))))
+    (emit "arrow.typeok.fbinMax" (b2s (m/type-ok? (m/TFixedBinary 2147483647))))
+    (emit "arrow.typeok.fbinOver" (b2s (m/type-ok? (m/TFixedBinary 2147483648))))
+    (emit "arrow.typeok.flistMax" (b2s (m/type-ok? (m/TFixedList 2147483647))))
+    (emit "arrow.typeok.flistOver" (b2s (m/type-ok? (m/TFixedList 2147483648))))
+    ;; Decimal scale bound at both i32 edges, plus negative time/list params.
+    (emit "arrow.typeok.decScaleMin" (b2s (m/type-ok? (m/TDecimal 1 -2147483648 128))))
+    (emit "arrow.typeok.decScaleUnder" (b2s (m/type-ok? (m/TDecimal 1 -2147483649 128))))
+    (emit "arrow.typeok.decScaleMax" (b2s (m/type-ok? (m/TDecimal 38 2147483647 128))))
+    (emit "arrow.typeok.decScaleOver" (b2s (m/type-ok? (m/TDecimal 38 2147483648 128))))
+    (emit "arrow.typeok.time32uNeg1" (b2s (m/type-ok? (m/TTime -1 32))))
+    (emit "arrow.typeok.flistNeg1" (b2s (m/type-ok? (m/TFixedList -1))))
+    ;; count-nodes / count-buffers with unequal indices.
+    (let* ((f-leaf (m/make-field "a" t (m/TInt 32 t) nil (vec) nil))
+           (f-child (m/make-field "c" t (m/TInt 8 t) nil (vec) nil))
+           (f-list (m/make-field "l" t (m/TList) nil (vec f-child) nil))
+           (f-dict (m/make-field "d" t (m/TUtf8) (m/make-dictenc 7 (m/TInt 8 t) t) (vec) nil))
+           (f-struct (m/make-field "s" t (m/TStruct) nil (vec f-child f-leaf) nil))
+           (f-k (m/make-field "k" t (m/TInt 8 t) nil (vec) nil))
+           (f-v (m/make-field "v" t (m/TInt 16 t) nil (vec) nil))
+           (f-e (m/make-field "e" nil (m/TStruct) nil (vec f-k f-v) nil))
+           (f-map (m/make-field "mp" t (m/TMap nil) nil (vec f-e) nil)))
+      (emit "arrow.count.nodes.leaf" (str (m/count-nodes f-leaf)))
+      (emit "arrow.count.nodes.list" (str (m/count-nodes f-list)))
+      (emit "arrow.count.nodes.dict" (str (m/count-nodes f-dict)))
+      (emit "arrow.count.nodes.struct2" (str (m/count-nodes f-struct)))
+      (emit "arrow.count.bufs.leaf" (str (m/count-buffers f-leaf)))
+      (emit "arrow.count.bufs.utf8" (str (m/count-buffers (m/make-field "u" t (m/TUtf8) nil (vec) nil))))
+      (emit "arrow.count.bufs.list" (str (m/count-buffers f-list)))
+      (emit "arrow.count.bufs.dict" (str (m/count-buffers f-dict)))
+      (emit "arrow.count.bufs.struct" (str (m/count-buffers f-struct)))
+      (emit "arrow.count.bufs.map" (str (m/count-buffers f-map)))
+      (emit "arrow.count.bufs.null" (str (m/count-buffers (m/make-field "n" t (m/TNull) nil (vec) nil))))
+      (emit "arrow.count.bufs.fbin" (str (m/count-buffers (m/make-field "b" t (m/TFixedBinary 3) nil (vec) nil)))))
+    ;; u60-at boundaries with exact hex digests.
+    (let* ((b8 (u64le 42))
+           (bMax (u64le (- (pow2 60 1) 1)))
+           (bOver (u64le (pow2 60 1))))
+      (emit "arrow.u60.zero" (str (m/u60-at b8 0)))
+      (emit "arrow.u60.neg" (str (m/u60-at b8 -1)))
+      (emit "arrow.u60.oob" (str (m/u60-at b8 1)))
+      (emit "arrow.u60.max" (str (m/u60-at bMax 0)))
+      (emit "arrow.u60.over" (str (m/u60-at bOver 0)))
+      (emit "arrow.u60.empty" (str (m/u60-at "" 0)))
+      (emit "arrow.u60.short" (str (m/u60-at (bs (list 1 2 3)) 0)))
+      (emit "arrow.u60.hex" (hex-of bMax))
+      (emit "arrow.u60.fnv" (fnv-hex bMax))
+      (emit "arrow.u60.crc" (crc-hex bMax)))
+    ;; validate-schema: valid plus single-rule invalids.
+    (let* ((ok-sc (m/make-schema (vec (m/make-field "a" t (m/TInt 32 t) nil (vec) nil) (m/make-field "b" nil (m/TUtf8) nil (vec) nil)) (list (cons "k" "v"))))
+           (dup-dict (m/make-schema (vec (m/make-field "a" t (m/TUtf8) (m/make-dictenc 7 (m/TInt 8 t) t) (vec) nil) (m/make-field "b" t (m/TUtf8) (m/make-dictenc 7 (m/TInt 16 t) nil) (vec) nil)) nil))
+           (bad-child (m/make-schema (vec (m/make-field "l" t (m/TList) nil (vec) nil)) nil))
+           (bad-type (m/make-schema (vec (m/make-field "x" t (m/TInt 7 t) nil (vec) nil)) nil))
+           (map-bad (m/make-schema (vec (m/make-field "mp" t (m/TMap nil) nil (vec (m/make-field "e" nil (m/TStruct) nil (vec (m/make-field "k1" t (m/TInt 8 t) nil (vec) nil) (m/make-field "k2" t (m/TInt 16 t) nil (vec) nil) (m/make-field "k3" t (m/TInt 32 t) nil (vec) nil)) nil)) nil)) nil))
+           (dict-bad-idx (m/make-schema (vec (m/make-field "d" t (m/TUtf8) (m/make-dictenc 9 (m/TInt 7 t) nil) (vec) nil)) nil))
+           (leaf-kids (m/make-schema (vec (m/make-field "x" t (m/TInt 32 t) nil (vec (m/make-field "c" t (m/TInt 8 t) nil (vec) nil)) nil)) nil)))
+      (emit "arrow.validate.ok" (valid-str (m/validate-schema ok-sc)))
+      (emit "arrow.validate.dupDict" (valid-str (m/validate-schema dup-dict)))
+      (emit "arrow.validate.badChild" (valid-str (m/validate-schema bad-child)))
+      (emit "arrow.validate.badType" (valid-str (m/validate-schema bad-type)))
+      (emit "arrow.validate.mapBad" (valid-str (m/validate-schema map-bad)))
+      (emit "arrow.validate.depth64" (valid-str (m/validate-schema (m/make-schema (vec (pack-n 64)) nil))))
+      (emit "arrow.validate.depth65" (valid-str (m/validate-schema (m/make-schema (vec (pack-n 65)) nil))))
+      (emit "arrow.validate.dictBadIdx" (valid-str (m/validate-schema dict-bad-idx)))
+      (emit "arrow.validate.leafKids" (valid-str (m/validate-schema leaf-kids))))
+    ;; parse-schema round-trips and refusals.
+    (let* ((rt-fa (m/make-field "a" t (m/TInt 32 t) nil (vec) nil))
+           (rt-fb (m/make-field "b" nil (m/TUtf8) nil (vec) nil))
+           (rt-fc (m/make-field "c" t (m/TTimestamp 2 "UTC") nil (vec) nil))
+           (rt-sc (m/make-schema (vec rt-fa rt-fb rt-fc) (list (cons "k1" "v1"))))
+           (empty-sc (m/make-schema (vec) nil))
+           (nested-item (m/make-field "item" t (m/TInt 8 t) nil (vec) nil))
+           (nested-l (m/make-field "l" t (m/TList) nil (vec nested-item) nil))
+           (nested-sc (m/make-schema (vec nested-l) nil))
+           (dict-d (m/make-field "d" t (m/TUtf8) (m/make-dictenc 3 (m/TInt 16 nil) nil) (vec) nil))
+           (dict-sc (m/make-schema (vec dict-d) nil))
+           (dict-d2 (m/make-field "d" t (m/TUtf8) (m/make-dictenc 3 (m/TInt 16 nil) t) (vec) nil))
+           (dict-sc2 (m/make-schema (vec dict-d2) nil)))
+      (emit-ps "arrow.parse.rt" rt-sc dl)
+      (emit-ps "arrow.parse.empty" empty-sc dl)
+      (emit-ps "arrow.parse.nested" nested-sc dl)
+      (emit-ps "arrow.parse.dict" dict-sc dl)
+      (emit-ps "arrow.parse.dictOrdered" dict-sc2 dl)
+      (emit-ps "arrow.parse.fieldsLimit0" rt-sc (m/make-limits 1000000 0 64 2147483647 1073741824 16777216))
+      (emit-ps "arrow.parse.fieldsLimit2" rt-sc (m/make-limits 1000000 2 64 2147483647 1073741824 16777216))
+      (emit-ps "arrow.parse.depth0" nested-sc (m/make-limits 1000000 100000 0 2147483647 1073741824 16777216))
+      (emit-ps "arrow.parse.depth1" nested-sc (m/make-limits 1000000 100000 1 2147483647 1073741824 16777216))
+      (emit-ps "arrow.parse.metaTiny" rt-sc (m/make-limits 1000000 100000 64 2147483647 1073741824 16))
+      (emit "arrow.schemaFb.fnv" (let* ((br (schema-bytes rt-sc)))
+                                  (match br ((r/Ok b) (fnv-hex b)) ((r/Err e) (cat "err:" e)))))
+      (emit "arrow.schemaFb.len" (let* ((br (schema-bytes rt-sc)))
+                                    (match br ((r/Ok b) (str (len b))) ((r/Err e) (cat "err:" e)))))
+      (emit "arrow.schemaFb.crc" (let* ((br (schema-bytes rt-sc)))
+                                    (match br ((r/Ok b) (crc-hex b)) ((r/Err e) (cat "err:" e))))))
+    ;; parse-message round-trips and refusals.
+    (let* ((hdr (m/schema-fb (m/make-schema (vec (m/make-field "a" t (m/TInt 32 t) nil (vec) nil)) nil)))
+           (good (msg-bytes 1 hdr 10 nil))
+           (goodStr (match good ((r/Ok b) b) ((r/Err e) ""))))
+      (emit-pm "arrow.msg.rt" goodStr dl)
+      (let* ((m1 (msg-bytes 1 hdr 10 (list (cons "k" "v"))))
+             (m1s (match m1 ((r/Ok b) b) ((r/Err e) ""))))
+        (emit-pm "arrow.msg.rtmeta" m1s dl)
+        (emit-pm "arrow.msg.dead" m1s (m/make-limits 1000000 100000 64 2147483647 1073741824 16)))
+      (emit "arrow.msgFb.fnv" (match good ((r/Ok b) (fnv-hex b)) ((r/Err e) (cat "err:" e))))
+      (emit "arrow.msgFb.crc" (match good ((r/Ok b) (crc-hex b)) ((r/Err e) (cat "err:" e))))
+      ;; kind 2 and 3 headers.
+      (let* ((rb (m/record-batch-fb 3 (list (cons 3 0)) (list (cons 0 4) (cons 4 4)) -1))
+             (m2 (msg-bytes 3 rb 10 nil))
+             (m2s (match m2 ((r/Ok b) b) ((r/Err e) "")))
+             (db (m/dictionary-batch-fb 5 (m/record-batch-fb 2 (list (cons 2 0)) (list (cons 0 2)) -1) t))
+             (m3 (msg-bytes 2 db 6 nil))
+             (m3s (match m3 ((r/Ok b) b) ((r/Err e) ""))))
+        (emit-pm "arrow.msg.kind3" m2s dl)
+        (emit-pm "arrow.msg.kind2" m3s dl)
+        (emit "arrow.msgRb.fnv" (match m2 ((r/Ok b) (fnv-hex b)) ((r/Err e) (cat "err:" e))))
+        (emit "arrow.msgDb.fnv" (match m3 ((r/Ok b) (fnv-hex b)) ((r/Err e) (cat "err:" e))))))
+    ;; parse-record-batch: valid plus row-limit and codec refusals.
+    (let* ((rb1 (rb-bytes 3 (list (cons 3 1) (cons 3 0)) (list (cons 0 4) (cons 4 4)) -1))
+           (rb1s (match rb1 ((r/Ok b) b) ((r/Err e) "")))
+           (rbC0 (rb-bytes 0 nil nil -1))
+           (rbC0s (match rbC0 ((r/Ok b) b) ((r/Err e) "")))
+           (rbLz (rb-bytes 2 (list (cons 2 0)) (list (cons 0 2)) 0))
+           (rbLzs (match rbLz ((r/Ok b) b) ((r/Err e) "")))
+           (rbZs (rb-bytes 2 (list (cons 2 0)) (list (cons 0 2)) 1))
+           (rbZss (match rbZs ((r/Ok b) b) ((r/Err e) "")))
+           (rbBig (rb-bytes 100 (list (cons 100 0)) (list (cons 0 8)) -1))
+           (rbBigS (match rbBig ((r/Ok b) b) ((r/Err e) "")))
+           (rbEq (rb-bytes 50 (list (cons 50 0)) (list (cons 0 8)) -1))
+           (rbEqS (match rbEq ((r/Ok b) b) ((r/Err e) "")))
+           (rbP1 (rb-bytes 51 (list (cons 51 0)) (list (cons 0 8)) -1))
+           (rbP1S (match rbP1 ((r/Ok b) b) ((r/Err e) "")))
+           (rbBC (rb-bytes 2 (list (cons 2 0)) (list (cons 0 2)) 2))
+           (rbBCS (match rbBC ((r/Ok b) b) ((r/Err e) ""))))
+      (emit-prb "arrow.rb.rt" rb1s dl)
+      (emit-prb "arrow.rb.empty" rbC0s dl)
+      (emit-prb "arrow.rb.lz4" rbLzs dl)
+      (emit-prb "arrow.rb.zstd" rbZss dl)
+      (emit-prb "arrow.rb.rowsLimit" rbBigS (m/make-limits 1000000 100000 64 50 1073741824 16777216))
+      (emit-prb "arrow.rb.rowsEq" rbEqS (m/make-limits 1000000 100000 64 50 1073741824 16777216))
+      (emit-prb "arrow.rb.rowsEqP1" rbP1S (m/make-limits 1000000 100000 64 50 1073741824 16777216))
+      (emit-prb "arrow.rb.badCodec" rbBCS dl)
+      (emit "arrow.rbFb.fnv" (match rb1 ((r/Ok b) (fnv-hex b)) ((r/Err e) (cat "err:" e))))
+      (emit "arrow.rbFb.crc" (match rb1 ((r/Ok b) (crc-hex b)) ((r/Err e) (cat "err:" e))))
+      ;; node-at / buffer-at OOB.
+      (let* ((tr (rb-table rb1s)))
+        (emit "arrow.rb.nodes" (match tr ((r/Ok t0)
+                                          (let* ((hr (m/parse-record-batch t0 dl)))
+                                            (match hr
+                                              ((r/Ok h) (cat (str (m/rbheader-node-count h)) ":" (str (m/rbheader-buffer-count h))))
+                                              ((r/Err e) (cat "err:" e)))))
+                                        ((r/Err e) (cat "err:" e))))
+        (emit "arrow.rb.at0" (match tr ((r/Ok t0)
+                                        (let* ((hr (m/parse-record-batch t0 dl)))
+                                          (match hr
+                                            ((r/Ok h)
+                                             (let* ((n0 (m/node-at h 0))
+                                                    (b0 (m/buffer-at h 0)))
+                                               (cat (str (car n0)) "," (str (cdr n0)) "|" (str (car b0)) "," (str (cdr b0)))))
+                                            ((r/Err e) (cat "err:" e)))))
+                                      ((r/Err e) (cat "err:" e))))
+        (emit "arrow.rb.atOob" (match tr ((r/Ok t0)
+                                          (let* ((hr (m/parse-record-batch t0 dl)))
+                                            (match hr
+                                              ((r/Ok h)
+                                               (let* ((nX (m/node-at h -1))
+                                                      (nY (m/node-at h 99))
+                                                      (bX (m/buffer-at h -1))
+                                                      (bY (m/buffer-at h 99)))
+                                                 (cat (str (car nX)) "," (str (cdr nX)) "|" (str (car nY)) "," (str (cdr nY)) "|" (str (car bX)) "," (str (cdr bX)) "|" (str (car bY)) "," (str (cdr bY)))))
+                                              ((r/Err e) (cat "err:" e)))))
+                                      ((r/Err e) (cat "err:" e))))))
+    ;; parse-dictionary-batch valid plus missing-data refusal via empty FB is avoided (need malformed bytes).
+    (let* ((db1 (db-bytes 7 (m/record-batch-fb 2 (list (cons 2 0)) (list (cons 0 2)) -1) nil))
+           (db1s (match db1 ((r/Ok b) b) ((r/Err e) "")))
+           (db2 (db-bytes -3 (m/record-batch-fb 1 (list (cons 1 0)) (list (cons 0 1)) -1) t))
+           (db2s (match db2 ((r/Ok b) b) ((r/Err e) ""))))
+      (emit-pdb "arrow.db.rt" db1s dl)
+      (emit-pdb "arrow.db.delta" db2s dl)
+      (emit "arrow.dbFb.fnv" (match db1 ((r/Ok b) (fnv-hex b)) ((r/Err e) (cat "err:" e)))))
+    ;; parse-footer, block-at/count, check-blocks.
+    (let* ((sc (m/make-schema (vec (m/make-field "a" t (m/TInt 32 t) nil (vec) nil)) nil))
+           (ft1 (footer-bytes sc (list (m/make-block 8 16 4)) (list (m/make-block 24 16 8)) nil))
+           (ft1s (match ft1 ((r/Ok b) b) ((r/Err e) "")))
+           (ft0 (footer-bytes sc nil nil nil))
+           (ft0s (match ft0 ((r/Ok b) b) ((r/Err e) "")))
+           (ftBig (footer-bytes sc nil (list (m/make-block 8 16 0) (m/make-block 24 16 0)) nil))
+           (ftBigS (match ftBig ((r/Ok b) b) ((r/Err e) ""))))
+      (emit-pf "arrow.footer.rt" ft1s dl)
+      (emit-pf "arrow.footer.empty" ft0s dl)
+      (emit-pf "arrow.footer.batchLimit" ftBigS (m/make-limits 1 100000 64 2147483647 1073741824 16777216))
+      (emit "arrow.footerFb.fnv" (match ft1 ((r/Ok b) (fnv-hex b)) ((r/Err e) (cat "err:" e))))
+      (emit "arrow.footerFb.crc" (match ft1 ((r/Ok b) (crc-hex b)) ((r/Err e) (cat "err:" e))))
+      ;; block-at / block-count / check-blocks via parsed footer.
+      (let* ((pr (m/parse-footer ft1s 0 (len ft1s) dl)))
+        (emit "arrow.footer.blocks" (match pr
+                                      ((r/Ok ft) (cat (str (m/block-count (m/footer-dicts ft))) ":" (str (m/block-count (m/footer-batches ft)))))
+                                      ((r/Err e) (cat "err:" e))))
+        (emit "arrow.footer.at0" (match pr
+                                    ((r/Ok ft) (block-str (m/block-at (m/footer-dicts ft) 0)))
+                                    ((r/Err e) (cat "err:" e))))
+        (emit "arrow.footer.atOob" (match pr
+                                      ((r/Ok ft)
+                                       (cat (block-str (m/block-at (m/footer-dicts ft) -1)) "|" (block-str (m/block-at (m/footer-dicts ft) 99))))
+                                      ((r/Err e) (cat "err:" e))))
+        (emit "arrow.footer.checkOk" (match pr ((r/Ok ft) (cb-str (m/check-blocks ft (len ft1s)))) ((r/Err e) (cat "err:" e))))
+        (let* ((pr0 (m/parse-footer ft0s 0 (len ft0s) dl)))
+          (emit "arrow.footer.checkEmpty" (match pr0 ((r/Ok ft) (cb-str (m/check-blocks ft (len ft0s)))) ((r/Err e) (cat "err:" e))))))
+      ;; Overlapping blocks must refuse: two dict blocks sharing bytes.
+      (let* ((bad (footer-bytes sc (list (m/make-block 8 16 4) (m/make-block 10 16 0)) nil nil))
+             (badS (match bad ((r/Ok b) b) ((r/Err e) "")))
+             (prBad (m/parse-footer badS 0 (len badS) dl)))
+        (emit "arrow.footer.checkOverlap" (match prBad ((r/Ok ft) (cb-str (m/check-blocks ft (len badS)))) ((r/Err e) (cat "err:" e)))))
+      ;; check-blocks boundaries: end-of-file fit and overflow on each block
+      ;; list, the minimum metadata length of 8, and a batch-list overlap.
+      ;; Two ordering faults: body length matters for overlap, and file order matters.
+      (let* ((eD (footer-bytes sc (list (m/make-block 8 16 4)) nil nil))
+             (eDs (match eD ((r/Ok b) b) ((r/Err e) "")))
+             (eB (footer-bytes sc nil (list (m/make-block 8 16 4)) nil))
+             (eBs (match eB ((r/Ok b) b) ((r/Err e) "")))
+             (m8 (footer-bytes sc (list (m/make-block 8 8 4)) nil nil))
+             (m8s (match m8 ((r/Ok b) b) ((r/Err e) "")))
+             (m7 (footer-bytes sc (list (m/make-block 8 7 4)) nil nil))
+             (m7s (match m7 ((r/Ok b) b) ((r/Err e) "")))
+             (bO (footer-bytes sc nil (list (m/make-block 8 16 4) (m/make-block 10 16 0)) nil))
+             (bOs (match bO ((r/Ok b) b) ((r/Err e) "")))
+             (bodyLen (footer-bytes sc (list (m/make-block 8 16 4) (m/make-block 24 16 0)) nil nil))
+             (bodyLens (match bodyLen ((r/Ok b) b) ((r/Err e) "")))
+             (revOrd (footer-bytes sc (list (m/make-block 40 8 0) (m/make-block 8 8 0)) nil nil))
+             (revOrds (match revOrd ((r/Ok b) b) ((r/Err e) ""))))
+        (emit "arrow.footer.checkDictEof" (match (m/parse-footer eDs 0 (len eDs) dl) ((r/Ok ft) (cb-str (m/check-blocks ft 28))) ((r/Err e) (cat "err:" e))))
+        (emit "arrow.footer.checkDictEofOver" (match (m/parse-footer eDs 0 (len eDs) dl) ((r/Ok ft) (cb-str (m/check-blocks ft 27))) ((r/Err e) (cat "err:" e))))
+        (emit "arrow.footer.checkBatchEof" (match (m/parse-footer eBs 0 (len eBs) dl) ((r/Ok ft) (cb-str (m/check-blocks ft 28))) ((r/Err e) (cat "err:" e))))
+        (emit "arrow.footer.checkBatchEofOver" (match (m/parse-footer eBs 0 (len eBs) dl) ((r/Ok ft) (cb-str (m/check-blocks ft 27))) ((r/Err e) (cat "err:" e))))
+        (emit "arrow.footer.checkMlMin" (match (m/parse-footer m8s 0 (len m8s) dl) ((r/Ok ft) (cb-str (m/check-blocks ft 100))) ((r/Err e) (cat "err:" e))))
+        (emit "arrow.footer.checkMlUnder" (match (m/parse-footer m7s 0 (len m7s) dl) ((r/Ok ft) (cb-str (m/check-blocks ft 100))) ((r/Err e) (cat "err:" e))))
+        (emit "arrow.footer.checkBatchOverlap" (match (m/parse-footer bOs 0 (len bOs) dl) ((r/Ok ft) (cb-str (m/check-blocks ft 100))) ((r/Err e) (cat "err:" e))))
+        (emit "arrow.footer.checkBodyLen" (match (m/parse-footer bodyLens 0 (len bodyLens) dl) ((r/Ok ft) (cb-str (m/check-blocks ft 100))) ((r/Err e) (cat "err:" e))))
+        (emit "arrow.footer.checkRevOrd" (match (m/parse-footer revOrds 0 (len revOrds) dl) ((r/Ok ft) (cb-str (m/check-blocks ft 100))) ((r/Err e) (cat "err:" e))))))
+    (print "complete")
+    0))
