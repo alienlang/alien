@@ -73,17 +73,11 @@ public enum AlienDBWriteOp: Sendable, Equatable {
 
     public func toValue() -> AlienDBValue {
         switch self {
-        case let .insert(tableId, row):
-            return Self.put(1, tableId, row)
-        case let .upsert(tableId, row):
-            return Self.put(2, tableId, row)
+        case let .insert(tableId, row): Self.put(1, tableId, row)
+        case let .upsert(tableId, row): Self.put(2, tableId, row)
         case let .update(tableId, pk, patches):
-            let pList: [AlienDBValue] = patches.map { p in
-                .list([.int(p.colIndex), p.value])
-            }
-            return .list([.int(3), .int(tableId), .int(pk), .list(pList)])
-        case let .delete(tableId, pk):
-            return .list([.int(4), .int(tableId), .int(pk)])
+            .list([.int(3), .int(tableId), .int(pk), .list(patches.map { .list([.int($0.colIndex), $0.value]) })])
+        case let .delete(tableId, pk): .list([.int(4), .int(tableId), .int(pk)])
         }
     }
 
@@ -247,9 +241,7 @@ public struct AlienDBSearchDef: Sendable, Equatable, Hashable {
         }
         var seenCols: Set<Int64> = []
         seenCols.reserveCapacity(fields.count)
-        var fieldVals: [AlienDBValue] = []
-        fieldVals.reserveCapacity(fields.count)
-        for field in fields {
+        let fieldVals: [AlienDBValue] = try fields.map { field in
             _ = try AlienDBIntegerLimits.validate(field.colIndex)
             guard field.colIndex >= 0,
                   field.weight.isFinite,
@@ -258,7 +250,7 @@ public struct AlienDBSearchDef: Sendable, Equatable, Hashable {
                   seenCols.insert(field.colIndex).inserted else {
                 throw AlienDBError.badArg
             }
-            fieldVals.append(.list([.int(field.colIndex), .real(field.weight)]))
+            return .list([.int(field.colIndex), .real(field.weight)])
         }
         return .list([
             .int(tableId),
@@ -272,21 +264,13 @@ public struct AlienDBSearchDef: Sendable, Equatable, Hashable {
 
     /// Encode a list of SearchDefs into raw ADMP MvList bytes for AdmOpenOpts.open_defs_mv.
     public static func encodeOpenDefs(_ defs: [AlienDBSearchDef]) throws -> Data {
-        guard !defs.isEmpty else {
-            return Data()
-        }
-        guard defs.count <= AlienDBCodec.maxListItems else {
-            throw AlienDBError.badArg
-        }
+        guard !defs.isEmpty else { return Data() }
+        guard defs.count <= AlienDBCodec.maxListItems else { throw AlienDBError.badArg }
         var seenTables: Set<Int64> = []
         seenTables.reserveCapacity(defs.count)
-        var encodedDefs: [AlienDBValue] = []
-        encodedDefs.reserveCapacity(defs.count)
-        for sd in defs {
-            guard seenTables.insert(sd.tableId).inserted else {
-                throw AlienDBError.badArg
-            }
-            encodedDefs.append(try sd.toValue())
+        let encodedDefs = try defs.map { sd in
+            guard seenTables.insert(sd.tableId).inserted else { throw AlienDBError.badArg }
+            return try sd.toValue()
         }
         return try AlienDBCodec.encodeValue(.list(encodedDefs))
     }
@@ -564,12 +548,8 @@ public enum AlienDBCodec {
     }
 
     internal static func decodeRow(_ val: AlienDBValue) throws -> AlienDBRow {
-        guard let pair = val.asList, pair.count == 2,
-              let pk = pair[0].asInt,
-              let vals = pair[1].asList else {
-            throw AlienDBError.badRecord
-        }
-        return AlienDBRow(pk: pk, values: vals)
+        guard let pair = val.asList, pair.count == 2 else { throw AlienDBError.badRecord }
+        return AlienDBRow(pk: try pair.field(0, \.asInt), values: try pair.field(1, \.asList))
     }
 
     /// Decode a list whose items `get` can all read.
@@ -625,6 +605,12 @@ public enum AlienDBCodec {
             remaining = room - size - (reserveOnly ? 0 : payload)
         }
 
+        private mutating func appendLength(_ tag: ADMPTag, _ count: Int) throws {
+            try charge(5, payload: count, reserveOnly: tag == .list)
+            out.append(tag.rawValue)
+            out.appendLE(UInt32(count))
+        }
+
         mutating func append<V: EncodableValue>(_ value: V, depth: Int) throws {
             guard depth <= maxDepth else { throw AlienDBError.nestingTooDeep }
             switch value.wireValue {
@@ -645,21 +631,14 @@ public enum AlienDBCodec {
                 out.append(ADMPTag.real.rawValue)
                 out.appendLE(dbl == 0 ? UInt64(0) : dbl.bitPattern)
             case let .string(str):
-                let count = str.utf8.count
-                try charge(5, payload: count)
-                out.append(ADMPTag.string.rawValue)
-                out.appendLE(UInt32(count))
+                try appendLength(.string, str.utf8.count)
                 out.append(contentsOf: str.utf8)
             case let .bytes(bytes):
-                try charge(5, payload: bytes.count)
-                out.append(ADMPTag.bytes.rawValue)
-                out.appendLE(UInt32(bytes.count))
+                try appendLength(.bytes, bytes.count)
                 out.append(bytes)
             case let .list(items):
                 guard items.count <= maxListItems else { throw AlienDBError.badArg }
-                try charge(5, payload: items.count, reserveOnly: true)
-                out.append(ADMPTag.list.rawValue)
-                out.appendLE(UInt32(items.count))
+                try appendLength(.list, items.count)
                 for item in items {
                     try append(item, depth: depth + 1)
                 }
@@ -679,6 +658,13 @@ public enum AlienDBCodec {
             return start
         }
 
+        private mutating func readCount() throws -> Int { Int(adm_get_le32(try take(4))) }
+
+        private mutating func readData() throws -> Data {
+            let count = try readCount()
+            return Data(bytes: try take(count), count: count)
+        }
+
         mutating func read(depth: Int) throws -> AlienDBValue {
             guard depth <= maxDepth else { throw AlienDBError.nestingTooDeep }
             switch ADMPTag(rawValue: try take(1).pointee) {
@@ -692,15 +678,12 @@ public enum AlienDBCodec {
                 guard number.isFinite else { throw AlienDBError.nonFiniteDouble }
                 return .real(number)
             case .string:
-                let count = Int(adm_get_le32(try take(4)))
-                let data = Data(bytes: try take(count), count: count)
-                guard let value = String(data: data, encoding: .utf8) else { throw AlienDBError.invalidUtf8 }
+                guard let value = String(data: try readData(), encoding: .utf8) else { throw AlienDBError.invalidUtf8 }
                 return .string(value)
             case .bytes:
-                let count = Int(adm_get_le32(try take(4)))
-                return .bytes(Data(bytes: try take(count), count: count))
+                return .bytes(try readData())
             case .list:
-                let count = Int(adm_get_le32(try take(4)))
+                let count = try readCount()
                 guard count <= maxListItems, count <= bytes.count - pos else { throw AlienDBError.badRecord }
                 var items: [AlienDBValue] = []
                 items.reserveCapacity(count)

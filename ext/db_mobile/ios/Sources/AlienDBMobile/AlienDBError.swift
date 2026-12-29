@@ -94,50 +94,29 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
     /// Map a negative C AdmStatus code to a typed Swift error.
     public static func fromStatus(_ code: Int32) -> AlienDBError {
         switch code {
-        case Int32(ADM_ERR_BAD_ARG):
-            return .badArg
-        case Int32(ADM_ERR_BAD_RECORD):
-            return .badRecord
-        case Int32(ADM_ERR_NOT_FOUND):
-            return .notFound
-        case Int32(ADM_ERR_EXISTS):
-            return .exists
-        case Int32(ADM_ERR_LOCKED):
-            return .locked
-        case Int32(ADM_ERR_CORRUPT):
-            return .corrupt
-        case Int32(ADM_ERR_PERSIST_FAILED):
-            return .persistFailed
-        case Int32(ADM_ERR_DURABILITY_UNAVAILABLE):
-            return .durabilityUnavailable
-        case Int32(ADM_ERR_DURABILITY_DEGRADED):
-            return .durabilityDegraded
-        case Int32(ADM_ERR_QUOTA_FULL):
-            return .quotaFull
-        case Int32(ADM_ERR_CAPACITY_EXCEEDED):
-            return .capacityExceeded
-        case Int32(ADM_ERR_UNSUPPORTED_PLATFORM):
-            return .unsupportedPlatform
-        case Int32(ADM_ERR_POISONED):
-            return .poisoned
-        case Int32(ADM_ERR_UNKNOWN_OUTCOME):
-            return .unknownOutcome
-        case Int32(ADM_ERR_DURABILITY_LOST):
-            return .durabilityLost(fromLsn: 0, toLsn: 0)
-        case Int32(ADM_ERR_IO):
-            return .io
+        case Int32(ADM_ERR_BAD_ARG): return .badArg
+        case Int32(ADM_ERR_BAD_RECORD): return .badRecord
+        case Int32(ADM_ERR_NOT_FOUND): return .notFound
+        case Int32(ADM_ERR_EXISTS): return .exists
+        case Int32(ADM_ERR_LOCKED): return .locked
+        case Int32(ADM_ERR_CORRUPT): return .corrupt
+        case Int32(ADM_ERR_PERSIST_FAILED): return .persistFailed
+        case Int32(ADM_ERR_DURABILITY_UNAVAILABLE): return .durabilityUnavailable
+        case Int32(ADM_ERR_DURABILITY_DEGRADED): return .durabilityDegraded
+        case Int32(ADM_ERR_QUOTA_FULL): return .quotaFull
+        case Int32(ADM_ERR_CAPACITY_EXCEEDED): return .capacityExceeded
+        case Int32(ADM_ERR_UNSUPPORTED_PLATFORM): return .unsupportedPlatform
+        case Int32(ADM_ERR_POISONED): return .poisoned
+        case Int32(ADM_ERR_UNKNOWN_OUTCOME): return .unknownOutcome
+        case Int32(ADM_ERR_DURABILITY_LOST): return .durabilityLost(fromLsn: 0, toLsn: 0)
+        case Int32(ADM_ERR_IO): return .io
         case Int32(ADM_ERR_UNSUPPORTED_PROFILE):
             return .unsupportedProfile
-        case Int32(ADM_ERR_AUTH_FAILED):
-            return .authFailed
-        case Int32(ADM_ERR_WRONG_KEY):
-            return .wrongKey
-        case Int32(ADM_ERR_BUSY):
-            return .busy
-        case Int32(ADM_ERR_UNMAP_FAILED):
-            return .unmapFailed
-        default:
-            return .unknownStatus(code)
+        case Int32(ADM_ERR_AUTH_FAILED): return .authFailed
+        case Int32(ADM_ERR_WRONG_KEY): return .wrongKey
+        case Int32(ADM_ERR_BUSY): return .busy
+        case Int32(ADM_ERR_UNMAP_FAILED): return .unmapFailed
+        default: return .unknownStatus(code)
         }
     }
 
@@ -150,70 +129,38 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
 
     public var description: String {
         switch self {
-        case .badArg:
-            return "AlienDBError.badArg: invalid argument"
-        case .badRecord:
-            return "AlienDBError.badRecord: invalid adapter or protocol record"
-        case .notFound:
-            return "AlienDBError.notFound: database or record not found"
-        case .exists:
-            return "AlienDBError.exists: database already exists"
-        case .locked:
-            return "AlienDBError.locked: database is locked by another handle or process"
-        case .corrupt:
-            return "AlienDBError.corrupt: database storage corruption detected"
-        case .persistFailed:
-            return "AlienDBError.persistFailed: storage persistence failed"
-        case .durabilityUnavailable:
-            return "AlienDBError.durabilityUnavailable: required durability class unavailable"
-        case .durabilityDegraded:
-            return "AlienDBError.durabilityDegraded: opened read-only due to degraded durability"
-        case .quotaFull:
-            return "AlienDBError.quotaFull: storage quota or disk space exhausted"
-        case .capacityExceeded:
-            return "AlienDBError.capacityExceeded: memory or slot capacity budget exceeded"
-        case .unsupportedPlatform:
-            return "AlienDBError.unsupportedPlatform: required platform storage primitive unsupported"
-        case .poisoned:
-            return "AlienDBError.poisoned: database handle is poisoned; close and reopen"
-        case .unknownOutcome:
-            return "AlienDBError.unknownOutcome: engine trapped with unknown commit outcome"
-        case let .durabilityLost(fromLsn, toLsn):
-            return "AlienDBError.durabilityLost: flush failed for LSN range \(fromLsn)...\(toLsn)"
-        case .io:
-            return "AlienDBError.io: platform I/O error"
-        case .sealedProfileRequired:
-            return "AlienDBError.sealedProfileRequired: another profile, or a sealed one and its key, is required"
-        case .authFailed:
-            return "AlienDBError.authFailed: ADME v1 AEAD authentication failed"
-        case .wrongKey:
-            return "AlienDBError.wrongKey: invalid or wrong ADME v1 encryption key"
-        case .busy:
-            return "AlienDBError.busy: operation busy or checkpoint cancelled"
-        case .unmapFailed:
-            return "AlienDBError.unmapFailed: memory-mapped segment unmap failed"
-        case .indexUnavailable:
-            return "AlienDBError.indexUnavailable: requested search or vector index is unavailable"
-        case let .integerOutOfRange(val):
-            return "AlienDBError.integerOutOfRange: \(val) outside signed 61-bit range"
-        case let .invalidBridgeStoreId(id):
-            return "AlienDBError.invalidBridgeStoreId: '\(id)' violates touch.bridge.db.v1 64-byte ASCII rules"
-        case .notOpen:
-            return "AlienDBError.notOpen: no database handle is currently open"
-        case .alreadyOpen:
-            return "AlienDBError.alreadyOpen: database handle is already open"
-        case let .requestTooLarge(size):
-            return "AlienDBError.requestTooLarge: \(size) bytes exceeds 16 MiB ADMQ limit"
-        case let .responseTooLarge(size):
-            return "AlienDBError.responseTooLarge: \(size) bytes exceeds 4 MiB ADMR limit"
-        case .invalidUtf8:
-            return "AlienDBError.invalidUtf8: string is not valid UTF-8"
-        case .nonFiniteDouble:
-            return "AlienDBError.nonFiniteDouble: ADMQ requires finite IEEE-754 f64 values"
-        case .nestingTooDeep:
-            return "AlienDBError.nestingTooDeep: ADMQ value nesting exceeds maximum depth 8"
-        case let .unknownStatus(code):
-            return "AlienDBError.unknownStatus(\(code))"
+        case .badArg: "AlienDBError.badArg: invalid argument"
+        case .badRecord: "AlienDBError.badRecord: invalid adapter or protocol record"
+        case .notFound: "AlienDBError.notFound: database or record not found"
+        case .exists: "AlienDBError.exists: database already exists"
+        case .locked: "AlienDBError.locked: database is locked by another handle or process"
+        case .corrupt: "AlienDBError.corrupt: database storage corruption detected"
+        case .persistFailed: "AlienDBError.persistFailed: storage persistence failed"
+        case .durabilityUnavailable: "AlienDBError.durabilityUnavailable: required durability class unavailable"
+        case .durabilityDegraded: "AlienDBError.durabilityDegraded: opened read-only due to degraded durability"
+        case .quotaFull: "AlienDBError.quotaFull: storage quota or disk space exhausted"
+        case .capacityExceeded: "AlienDBError.capacityExceeded: memory or slot capacity budget exceeded"
+        case .unsupportedPlatform: "AlienDBError.unsupportedPlatform: required platform storage primitive unsupported"
+        case .poisoned: "AlienDBError.poisoned: database handle is poisoned; close and reopen"
+        case .unknownOutcome: "AlienDBError.unknownOutcome: engine trapped with unknown commit outcome"
+        case let .durabilityLost(fromLsn, toLsn): "AlienDBError.durabilityLost: flush failed for LSN range \(fromLsn)...\(toLsn)"
+        case .io: "AlienDBError.io: platform I/O error"
+        case .sealedProfileRequired: "AlienDBError.sealedProfileRequired: another profile, or a sealed one and its key, is required"
+        case .authFailed: "AlienDBError.authFailed: ADME v1 AEAD authentication failed"
+        case .wrongKey: "AlienDBError.wrongKey: invalid or wrong ADME v1 encryption key"
+        case .busy: "AlienDBError.busy: operation busy or checkpoint cancelled"
+        case .unmapFailed: "AlienDBError.unmapFailed: memory-mapped segment unmap failed"
+        case .indexUnavailable: "AlienDBError.indexUnavailable: requested search or vector index is unavailable"
+        case let .integerOutOfRange(val): "AlienDBError.integerOutOfRange: \(val) outside signed 61-bit range"
+        case let .invalidBridgeStoreId(id): "AlienDBError.invalidBridgeStoreId: '\(id)' violates touch.bridge.db.v1 64-byte ASCII rules"
+        case .notOpen: "AlienDBError.notOpen: no database handle is currently open"
+        case .alreadyOpen: "AlienDBError.alreadyOpen: database handle is already open"
+        case let .requestTooLarge(size): "AlienDBError.requestTooLarge: \(size) bytes exceeds 16 MiB ADMQ limit"
+        case let .responseTooLarge(size): "AlienDBError.responseTooLarge: \(size) bytes exceeds 4 MiB ADMR limit"
+        case .invalidUtf8: "AlienDBError.invalidUtf8: string is not valid UTF-8"
+        case .nonFiniteDouble: "AlienDBError.nonFiniteDouble: ADMQ requires finite IEEE-754 f64 values"
+        case .nestingTooDeep: "AlienDBError.nestingTooDeep: ADMQ value nesting exceeds maximum depth 8"
+        case let .unknownStatus(code): "AlienDBError.unknownStatus(\(code))"
         }
     }
 }
