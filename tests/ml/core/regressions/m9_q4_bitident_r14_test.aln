@@ -398,50 +398,24 @@
     (assert-eq (cat "ptxas " arch " exit code: " txt) 0 (at res 0))
     (assert-true (cat "ptxas " arch " reports 0 spills: " txt) (strx/contains txt "0 bytes spill stores, 0 bytes spill loads"))))
 
-;; C unit test for rt_cuda_fill_u64_async with a stubbed cuLaunchKernel capturing the launch grid.
-(def- fill-clamp-c-src () -> str
-  (cat "#define main alien_rt_real_main\n"
-       "#include \"alien_ml_rt.c\"\n"
-       "#undef main\n"
-       "static unsigned int g_gx, g_bx;\n"
-       "static uint64_t g_n;\n"
-       "static int g_calls;\n"
-       "static RtState g_st;\n"
-       "static CUresult stub_launch(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,\n"
-       "                            unsigned int bx, unsigned int by, unsigned int bz, unsigned int smem,\n"
-       "                            CUstream s, void **params, void **extra) {\n"
-       "    (void)f; (void)gy; (void)gz; (void)by; (void)bz; (void)smem; (void)s; (void)extra;\n"
-       "    g_gx = gx; g_bx = bx; memcpy(&g_n, params[2], sizeof(g_n)); g_calls++;\n"
-       "    return CUDA_SUCCESS;\n"
-       "}\n"
-       "int main(void) {\n"
-       "    static const uint64_t ns[] = {1ULL, 2ULL, 255ULL, 256ULL, 257ULL, 512ULL, 513ULL, 514ULL,\n"
-       "                                  67108864ULL, 67108866ULL, 2147483648ULL, 549755813632ULL,\n"
-       "                                  549755813633ULL, 1099511627776ULL, 18446744073709551615ULL};\n"
-       "    char ec[64], eb[256];\n"
-       "    g_st.cu.recsys_mod = (CUmodule)(uintptr_t)1;\n"
-       "    g_st.cu.cuLaunchKernel = stub_launch;\n"
-       "    for (size_t i = 0; i < sizeof(ns) / sizeof(ns[0]); ++i) {\n"
-       "        uint64_t n = ns[i];\n"
-       "        uint64_t work = (n >> 1) > 0 ? (n >> 1) : 1ULL;\n"
-       "        uint64_t want = 1ULL + (work - 1ULL) / 256ULL;\n"
-       "        if (want > 131072ULL) want = 131072ULL;\n"
-       "        g_gx = 0; g_bx = 0; g_n = 0;\n"
-       "        if (!rt_cuda_fill_u64_async(&g_st, (CUdeviceptr)4096, 0x0123456789ABCDEFULL, n, ec, eb, sizeof(eb)) ||\n"
-       "            g_gx != (unsigned int)want || g_gx > (unsigned int)INT32_MAX || g_bx != 256u || g_n != n) {\n"
-       "            printf(\"FAIL n=%llu gx=%u want=%llu bx=%u\\n\", (unsigned long long)n, g_gx,\n"
-       "                   (unsigned long long)want, g_bx);\n"
-       "            return 1;\n"
-       "        }\n"
-       "    }\n"
-       "    g_calls = 0;\n"
-       "    if (!rt_cuda_fill_u64_async(&g_st, (CUdeviceptr)4096, 1ULL, 0ULL, ec, eb, sizeof(eb)) || g_calls != 0) {\n"
-       "        puts(\"FAIL zero-length fill launched a kernel\");\n"
-       "        return 1;\n"
-       "    }\n"
-       "    puts(\"FILL_U64_CLAMP_OK\");\n"
-       "    return 0;\n"
-       "}\n"))
+;; The object files of ws, or with objects nil the other words.
+(def- link-words ((ws (list str)) (objects bool)) -> (list str)
+  (cond
+    ((null ws) nil)
+    ((eq (strx/ends-with (car ws) ".o") objects) (cons (car ws) (link-words (cdr ws) objects)))
+    (t (link-words (cdr ws) objects))))
+
+;; Runs fill_grid_driver.aln, which calls rt_cuda_fill_u64_async in the unmodified runtime and checks each launch. mode is run,
+;; or memcheck for Valgrind.
+(def- run-fill-driver! ((gcc str) (tmpdir str) (w2f (list str)) (mode str)) -> bool !exec
+  (let ((res (sh/exec-cmd
+               (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+                             "--lib-dir" "tests/ml/w31_pure_drivers"
+                             "tests/ml/runtime_leaves/cuda_graph_drivers/run_driver.aln" tmpdir "fill_grid_driver" mode mode gcc
+                             "-std=c11" "-O0" "-Iext/ml" "-Dmain=alien_rt_real_main" "-include" "ext/ml/alien_ml_rt.c")
+                       (link-words w2f nil) (list "--link") (link-words w2f t)) "")))
+    (assert-eq (cat "fill grid driver (" mode ") exit code: " (at res 1) (at res 2)) 0 (at res 0))
+    (assert-true "fill grid driver marker" (strx/contains (at res 1) "PASS fill_grid_driver"))))
 
 ;; Locates ptxas via ALIEN_ML_PTXAS, PATH, or /usr/local/cuda/bin/ptxas; nil when absent.
 (def- find-ptxas () -> (? str) (!fs-ro !exec)
@@ -476,20 +450,10 @@
           (check-fill-ptxas! ptxas tmpdir (ptx-module entry) "sm_80")
           (check-fill-ptxas! ptxas tmpdir (ptx-module entry) "sm_90")
           (print "  [OK] ptxas accepts shipped alien_fill_u64 for sm_80 and sm_90 with 0 spills"))))
-    (let ((gcc (sh/which "gcc")))
-      (if (null gcc)
-        (print "  [SKIP] rt_cuda_fill_u64_async grid clamp unit test: gcc not found")
-        (let* ((src (sh/path-join tmpdir "fill_clamp.c"))
-               (bin (sh/path-join tmpdir "fill_clamp"))
-               (w2f (rb/w2-leaf-flags "." tmpdir))
-               (_w (write-file src (fill-clamp-c-src)))
-               (cc (sh/exec-cmd (append (list gcc "-std=c11" "-O0" "-Iext/ml" src)
-                                        w2f (list "-o" bin "-pthread" "-ldl" "-lm")) ""))
-               (_c (assert-eq (cat "compile fill clamp unit test: " (at cc 2)) 0 (at cc 0)))
-               (run (sh/exec-cmd (list bin) "")))
-          (assert-eq (cat "fill clamp unit test exit code: " (at run 1)) 0 (at run 0))
-          (assert-true "fill clamp unit test marker" (strx/contains (at run 1) "FILL_U64_CLAMP_OK"))
-          (print "  [OK] rt_cuda_fill_u64_async caps gridDim.x via rt_cuda_grid_1d_capped (n up to 2^64 - 1) and skips n = 0"))))
+    (let ((gcc (or (sh/which "gcc") (error "gcc not found"))) (mode (if (null (sh/which "valgrind")) "run" "memcheck")))
+      (run-fill-driver! gcc tmpdir (rb/w2-leaf-flags "." tmpdir) mode)
+      (print (cat "  [OK] rt_cuda_fill_u64_async caps gridDim.x via rt_cuda_grid_1d_capped (n up to 2^64 - 1) and skips n = 0"
+                  (if (equal mode "run") "; not run under Valgrind, which was not found" " (Valgrind: 0 errors, 0 leaks)"))))
     t))
 
 ;; ---------------------------------------------------------------------------

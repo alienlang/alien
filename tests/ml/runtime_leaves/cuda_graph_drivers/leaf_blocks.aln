@@ -1,0 +1,34 @@
+;;; What the drivers of the media and serving leaves share: calls that pass blocks as C slices, blocks of words, device
+;;; addresses with and without a tag, and buffers full of junk.
+
+(module cuda_graph_drivers.leaf_blocks
+  (import w18_pure_drivers.driver_kit :as k)
+  (export mode! tag device junk-byte junk text-in on words set-words! copy-of)
+
+  ;; Tally 3 is 1 when device addresses have the tag 0xb4 in their top byte, as on ARM64 hosts. Tally 4 is the byte that fills
+  ;; a buffer before the code under test writes there.
+  (def mode! ((tagged i64) (fill i64)) -> int !ffi (k/tally! 3 tagged) (k/tally! 4 fill))
+  (def tag () -> int !ffi (if (= (k/tally 3) 0) 0 12970366926827028480))
+  ;; Device address n, which is below 2^56.
+  (def device ((n int)) -> int !ffi (u64-or (tag) n))
+  (def junk-byte () -> i64 !ffi (k/low8 (k/tally 4)))
+  ;; A block of n junk bytes.
+  (def junk ((n i64)) -> int !ffi (k/dirty n (junk-byte)))
+  ;; What the n bytes at p, which started as junk, hold now: a C string, or nothing new.
+  (def text-in ((p int) (n i64)) -> str !ffi
+    (if (k/filled? p (junk-byte) 0 n) "untouched" (or (ffi-read-cstr p n) "a text without an end")))
+
+  ;; Each block, which is a variable, followed by its size. (address bytes) claims another size.
+  (def- slices ((bs (list any))) -> (list any)
+    (if (null bs) nil
+      (let ((b (car bs))) (append (if (pairp b) b (list b (list 'k/size b))) (slices (cdr bs))))))
+  ;; (on (f block ...) argument ...): calls f with every block as an address and a byte count, then with the arguments.
+  (defmacro on (call &rest args) (cons (car call) (append (slices (cdr call)) args)))
+
+  ;; Stores 64-bit words in the block at p, from word i on.
+  (def set-words! ((p int) (i i64) (vs (list int))) -> int !ffi
+    (if (null vs) p (progn (k/w! p i (car vs)) (set-words! p (fx+ i 1) (cdr vs)))))
+  ;; A block of n zeroed bytes that starts with the 64-bit words vs.
+  (def words ((n i64) (vs (list int))) -> int !ffi (set-words! (k/zbuf n) 0 vs))
+  ;; A block of its own with the first n bytes at p.
+  (def copy-of ((p int) (n i64)) -> int !ffi (k/copy! (k/buf n) p n)))

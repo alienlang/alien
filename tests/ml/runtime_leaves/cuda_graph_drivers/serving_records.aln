@@ -1,0 +1,56 @@
+;;; Requests and tensor slots for the planners of the sampling, ANN, Whisper, W8A8, Llama-3 and HSTU prefix leaves.
+
+(module cuda_graph_drivers.serving_records
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.leaf_blocks :only (junk device set-words!))
+  (export request! sampling! ann! whisper! w8a8! llama3! hstu! plan! expect-plan!)
+
+  ;; Clears block r and starts a request: the operation, 32 bits of flags, then 64-bit numbers.
+  (def request! ((r int) (op i64) (flags i64) (ps (list int))) -> int !ffi
+    (k/fill-byte! r 0 (k/low32 (k/size r)))
+    (k/w32! r 0 op)
+    (k/w32! r 1 flags)
+    (set-words! r 1 ps)
+    r)
+
+  ;; Fills tensor slots of a request. The first one is at offset from, and each takes stride bytes. A row is the slot's number
+  ;; and dtype, in wide slots its element size, then its elements, its address and what else the slot has.
+  (def- slots! ((r int) (from i64) (stride i64) (wide bool) (rows (list (list int)))) -> int !ffi
+    (if (null rows) r
+      (let* ((row (car rows)) (p (+ r (+ from (* stride (car row))))) (rest (if wide (cdr (cddr row)) (cddr row))))
+        (k/w32! p 0 1)
+        (k/w32! p 1 (k/low32 (nth 1 row)))
+        (if wide (progn (k/w32! p 2 (k/low32 (nth 2 row))) (k/w32! p 3 0)) nil)
+        (set-words! p (if wide 2 1) (cons (car rest) (cons (device (cadr rest)) (cddr rest))))
+        (slots! r from stride wide (cdr rows)))))
+
+  ;; Rows (slot dtype size elements address).
+  (def sampling! ((r int) (rows (list (list int)))) -> int !ffi (slots! r 64 32 t rows))
+  ;; Rows (slot dtype size elements address bytes offset id).
+  (def ann! ((r int) (rows (list (list int)))) -> int !ffi (slots! r 64 56 t rows))
+  ;; Rows (slot dtype elements address id).
+  (def whisper! ((r int) (rows (list (list int)))) -> int !ffi (slots! r 64 32 nil rows))
+  ;; Rows (slot dtype size elements address id).
+  (def w8a8! ((r int) (rows (list (list int)))) -> int !ffi (slots! r 64 40 t rows))
+  ;; Rows (slot dtype elements address bytes id).
+  (def llama3! ((r int) (rows (list (list int)))) -> int !ffi (slots! r 64 40 nil rows))
+  ;; Rows (slot dtype size elements address bytes id).
+  (def hstu! ((r int) (rows (list (list int)))) -> int !ffi (slots! r 80 48 t rows))
+
+  ;; Whether one field of the plan at o is as the row says. (w 4 7) wants 7 in the 32 bits at offset 4, q does so for 64 bits
+  ;; and at for a device address. (w> 4 7) and (q> 4 7) want more than 7.
+  (def- field? ((o int) (row (list any))) -> bool !ffi
+    (let* ((kind (nth 0 row)) (at (nth 1 row)) (v (nth 2 row))
+           (got (if (or (eq kind 'w) (eq kind 'w>)) (ffi-read-u32 o at) (ffi-read-u64 o at))))
+      (cond ((eq kind 'at) (= got (device v))) ((or (eq kind 'w>) (eq kind 'q>)) (> got v)) (t (= got v)))))
+
+  ;; Runs planner f on request r with room for a plan of n bytes. It must give status rc and all fields in rows.
+  (def expect-plan! ((what str) (f (fn (int int int int) int !ffi)) (r int) (n i64) (rc int) (rows (list (list any)))) -> bool
+      !ffi
+    (k/scope
+      (let* ((o (junk n)) (got (f r (k/size r) o n)))
+        (k/chk! (cat what " gave " (str got)) (= got rc))
+        (k/each (row rows) (k/chk! (cat what ": " (str row)) (field? o row))))))
+  ;; (plan! "what" leaf request plan-bytes status row ...): expect-plan! for a C function.
+  (defmacro plan! (what leaf r n rc &rest rows)
+    `(expect-plan! ,what (lambda ((r int) (rn int) (o int) (on int)) -> int (,leaf r rn o on)) ,r ,n ,rc ',rows)))

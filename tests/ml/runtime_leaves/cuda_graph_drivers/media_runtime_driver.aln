@@ -1,0 +1,252 @@
+;;; The TTS, FLUX, ViT and quantization code of the unmodified runtime, and the leaves behind it on the runtime's own records:
+;;; PCM16 samples against C's rounding, wire verbs, a PNG, caches under pressure and with damaged indexes, and hostile
+;;; lengths. tests/ml/ffi/host_leaves/m18_w2f_nvfp4_tts_flux_fs_test.aln builds and runs this driver, also with trapping UBSan.
+;;; C types: RtState RtSlot RtNvArgsDesc RtNvPlanDesc RtNvSlotDesc RtTtsArgsDesc RtTtsPlanDesc RtFlxArgsDesc RtFlxPlanDesc
+;;; C types: RtFlxSlotDesc RtFlxPlanKey RtFlxCacheIdx RtVitArgsDesc RtVitPlanDesc RtVitSlotDesc RtVitGemmKeyDesc
+;;; C types: RtVitCacheIdx RtQsArgsDesc RtQsSlotDesc RtQsQueue
+;;; C fields: RtState is_cuda cu.loaded cu.cuMemcpyHtoD_v2 slots[0]
+;;; C fields: RtSlot in_use gen is_cuda dtype numel nbytes alloc_bytes dev_ptr
+;;; C fields: RtFlxPlanDesc gx
+;;; C fields: RtFlxSlotDesc dev_ptr numel off dtype present slot_id
+;;; C fields: RtFlxCacheIdx tail free_head inited next hslot htab
+;;; C fields: RtVitSlotDesc ptr avail dt elem_sz present
+;;; C fields: RtVitCacheIdx tail free_head next hslot htab
+;;; C fields: RtQsSlotDesc dev_ptr numel nbytes alloc_bytes dtype present slot_id
+;;; C constants: DT_F32 DT_I32 DT_BF16 RT_TTS_V_SET_I32
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import cuda_graph_drivers.runtime_calls :as rc)
+(import cuda_graph_drivers.leaf_blocks :only (mode! device junk text-in on words))
+
+(extern-c c-lrintf "lrintf" ((x f32)) -> i64)
+(extern-c make-handle "c_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+(extern-c run-tts "c_rt_tts_run_verb" ((st c-ptr) (id i32) (a c-ptr) (n i32) (code c-ptr) (msg c-ptr) (cap u64)) -> i32)
+(extern-c run-mega "c_rt_tts_mega" ((st c-ptr) (a c-ptr) (code c-ptr) (msg c-ptr) (cap u64)) -> i32)
+(extern-c encode-png "c_rt_flx_png_encode" ((rgb c-ptr) (w u32) (h u32) (n c-ptr)) -> c-ptr)
+(extern-c round-bf16 "c_rt_flx_bf16_round" ((x f32)) -> f32)
+(extern-c tts-wav "tts_as_wav_encode" ((p c-ptr) (pn i64) (o c-ptr) (on i64) (n i64) (rate i64)) -> i64)
+(extern-c nv-rope "nv_as_rope_mirror_u16" ((b c-ptr) (bn i64) (positions i64) (dim i64)) -> i64)
+(extern-c nv-plan "nv_as_plan_op" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c tts-plan "tts_as_plan_op" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c flx-plan "flx_as_plan_op" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c vit-plan "vit_as_plan_op" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c qs-run "qs_as_run" ((a c-ptr) (an i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c vit-adamw "vit_as_adamw_validate" ((s c-ptr) (sn i64) (ns c-ptr) (nsn i64) (tmp c-ptr) (tn i64)) -> i64)
+(extern-c vit-find "vit_as_gemm_cache_lookup" ((ks c-ptr) (ksn i64) (ix c-ptr) (ixn i64) (k c-ptr) (kn i64)) -> i64)
+(extern-c vit-insert "vit_as_gemm_cache_insert" ((ks c-ptr) (ksn i64) (ix c-ptr) (ixn i64) (k c-ptr) (kn i64)) -> i64)
+(extern-c flx-find "flx_as_cache_lookup" ((ks c-ptr) (ksn i64) (ix c-ptr) (ixn i64) (k c-ptr) (kn i64)) -> i64)
+(extern-c flx-insert "flx_as_cache_insert" ((ks c-ptr) (ksn i64) (ix c-ptr) (ixn i64) (k c-ptr) (kn i64)) -> i64)
+
+;; ---- PCM16 ----
+
+;; Sample i of the test signal, where r is state i + 1 of a linear congruential generator: a NaN, both infinities, then
+;; values between -1.25 and 1.25, of which a fifth are out of range.
+(def- sample ((i i64) (r i64)) -> f64
+  (case i
+    ((0) (k/nan))
+    ((1) (k/inf))
+    ((2) (f64- 0.0 (k/inf)))
+    (else (x/single (f64* (f64/ (x/single (f64 (k/signed32 r))) 2147483648.0) 1.25)))))
+;; What C makes of a sample: 0 for a NaN, and else the clipped value times 32767, rounded to even, as
+;; 16 bits.
+(def- pcm16 ((v f64)) -> i64 !ffi
+  (let ((clipped (cond ((k/nan? v) 0.0) ((f64< v -1.0) -1.0) ((f64> v 1.0) 1.0) (t v)))) (fxand (c-lrintf (f64* clipped 32767.0)) 65535)))
+
+(def- check-pcm () -> bool !ffi
+  (let ((pcm (k/buf 16384)) (wav (junk 8236)))
+    (k/seed32! 305419896)
+    (k/times (i 0 4096) (k/f32! pcm i (sample i (k/next32 1664525 1013904223))))
+    (x/same! "WAV bytes" (on (tts-wav pcm wav) 4096 24000) 8236)
+    (k/times (i 0 4096)
+      (x/same! (cat "PCM sample " (str i)) (ffi-read-u16 wav (fx+ 44 (fx* 2 i))) (pcm16 (ffi-read-f32 pcm (fx* 4 i)))))))
+
+;; ---- Wire verbs ----
+
+;; Tally 5 has the address of a block of 72 bytes, for the target of the last upload and its data. Tally 6 counts uploads.
+(def- on-upload ((to int) (from int) (n int)) -> i64 !ffi
+  (k/hook-chk! "bytes of an upload" (= n 64))
+  (k/tally! 6 (+ 1 (k/tally 6)))
+  (ffi-write-u64 (k/tally 5) 0 to)
+  (ffi-memcpy (+ (k/tally 5) 8) from 64)
+  0)
+
+;; Calls f with room for an error code of 64 bytes and a message of 256. Returns its status and both texts.
+(def- outcome ((f (fn (int int) int !ffi))) -> (list any) !ffi
+  (let* ((code (junk 64)) (msg (junk 256)) (got (f code msg))) (list got (text-in code 64) (text-in msg 256))))
+
+;; TTS_SET_I32 with 16 values, the most it takes, from element 4 on. Then a TTS_MEGA request with 300,000,000 layers in both
+;; models.
+(def- check-verbs () -> bool !ffi
+  (let* ((st (c/new "RtState")) (seen (k/zbuf 72)) (h (str (make-handle 1 1)))
+         (values (k/listing (lambda ((i i64)) -> any (str (fx+ i 1))) 16)) (set-words (rc/argv (cons h (cons "4" values))))
+         (mega-words (rc/argv (list h "256" "256" "2" "300000000" "16" "256" "256" "2" "300000000" "16" "64" "4" "4" "42" "1.0" "1.0"
+                                    "1.0" "0" "0" "1" "0" "1e-5" "1.0"))))
+    (k/tally! 5 seen)
+    (k/tally! 6 0)
+    (c/fields! st "RtState" ("is_cuda" 1) ("cu.loaded" 1)
+               ("cu.cuMemcpyHtoD_v2" (ffi-callback on-upload ((to u64) (from c-ptr) (n u64)) -> i32)))
+    (c/fields! (c/item (c/elem st "RtState.slots" 0) "RtSlot" 1) "RtSlot" ("in_use" 1) ("gen" 1) ("is_cuda" 1)
+               ("dtype" (c/const "DT_I32")) ("numel" 32) ("nbytes" 128) ("alloc_bytes" 128) ("dev_ptr" (device 65536)))
+    (x/same! "TTS_SET_I32"
+      (outcome (lambda ((code int) (msg int)) -> int (run-tts st (c/const "RT_TTS_V_SET_I32") set-words 18 code msg 256)))
+      '(1 "untouched" "untouched"))
+    (x/want! ((k/tally 6) 1) ((ffi-read-u64 seen 0) (device 65552)))
+    (k/times (i 0 16) (x/same! (cat "uploaded value " (str i)) (k/i32-at seen (fx+ 2 i)) (fx+ i 1)))
+    (x/same! "TTS_MEGA" (outcome (lambda ((code int) (msg int)) -> int (run-mega st mega-words code msg 256)))
+             '(-1 "ERR_INVALID_ARG" "TTS_MEGA: bad table"))
+    (x/want! ((k/tally 6) 1))))
+
+;; A PNG of 2 x 2 pixels, which the caller frees, and a number that bf16 has.
+(def- check-png () -> bool !ffi
+  (let* ((rgb (k/buf 12)) (n (junk 8)) (_ (k/times (i 0 12) (ffi-write-u8 rgb i (fx+ i 1)))) (png (encode-png rgb 2 2 n)))
+    (k/chk! "PNG" (not (= png 0)))
+    (x/want! ((ffi-read-u64 n 0) 82) ((ffi-read-u64 png 0) 727905341920923785))
+    (k/take-back! png)
+    (x/want! ((round-bf16 1.0) 1.0))))
+
+;; ---- Caches ----
+
+;; Stores v in every element of the array member nm.
+(def- fill-links! ((ix int) (nm str) (v i64)) -> bool !ffi
+  (k/times (i 0 (fx/ (c/size nm) 4)) (k/w32! (c/addr ix nm) i v)))
+;; Stores v in element i of it.
+(def- link! ((ix int) (nm str) (i i64) (v i64)) -> i64 !ffi (k/w32! (c/addr ix nm) i v))
+
+;; A key for the product of i x i x 768 matrices: used, stamp, m, n, k, both transpositions, the epilogue, both dtypes and
+;; the workspace.
+(def- vit-key ((i i64)) -> int !ffi
+  (let ((bf16 (c/const "DT_BF16"))) (words (c/size "RtVitGemmKeyDesc") (list 1 i i 768 768 0 0 1 bf16 bf16 0))))
+
+;; The index of a full cache whose last entry sits in bucket 0. Removing it walks the buckets: when all are taken it must
+;; stop, and when the next one is damaged it must fail.
+(defmacro damaged-links (ix type insert)
+  (let ((m (lambda ((nm str)) -> str (cat type "." nm))))
+    `(progn
+       (c/put! ,ix ,(m "free_head") -1)
+       (c/put! ,ix ,(m "tail") 999999)
+       (x/same! ,(cat type " with a damaged tail") ,insert -1)
+       (c/put! ,ix ,(m "free_head") -1)
+       (c/put! ,ix ,(m "tail") 0)
+       (link! ,ix ,(m "hslot") 0 0)
+       (fill-links! ,ix ,(m "htab") 0)
+       (x/same! ,(cat type " with every bucket taken") ,insert 4294967296)
+       (c/put! ,ix ,(m "free_head") -1)
+       (c/put! ,ix ,(m "tail") 0)
+       (link! ,ix ,(m "hslot") 0 0)
+       (link! ,ix ,(m "htab") 0 0)
+       (link! ,ix ,(m "htab") 1 999999)
+       (x/same! ,(cat type " with a damaged bucket") ,insert -1))))
+
+;; 1,200 keys for the 512 entries of the ViT cache, then the same cache with a damaged index.
+(def- check-vit-cache () -> bool !ffi
+  (let* ((entries (fx/ (c/size "RtVitCacheIdx.next") 4)) (ks (k/zbuf (fx* entries (c/size "RtVitGemmKeyDesc"))))
+         (ix (c/new "RtVitCacheIdx")))
+    (x/want! (entries 512))
+    (k/times (i 1 1201)
+      (k/scope
+        (let* ((key (vit-key i)) (put (on (vit-insert ks ix key))))
+          (k/chk! (cat "ViT cache key " (str i))
+            (and (>= put 0) (= (on (vit-find ks ix key)) (mod put 4294967296)))))))
+    (let ((key (vit-key 9)))
+      (fill-links! ix "RtVitCacheIdx.htab" 999999)
+      (x/same! "RtVitCacheIdx with damaged buckets" (on (vit-find ks ix key)) -1)
+      (damaged-links ix "RtVitCacheIdx" (on (vit-insert ks ix key))))))
+
+;; An empty FLUX cache with a damaged index.
+(def- check-flux-cache () -> bool !ffi
+  (let* ((ks (k/zbuf (fx* (fx/ (c/size "RtFlxCacheIdx.next") 4) (c/size "RtFlxPlanKey")))) (ix (c/new "RtFlxCacheIdx"))
+         (key (words (c/size "RtFlxPlanKey") '(1))))
+    (x/want! ((k/size ks) 12800))
+    (c/put! ix "RtFlxCacheIdx.inited" 1)
+    (fill-links! ix "RtFlxCacheIdx.htab" 999999)
+    (x/same! "RtFlxCacheIdx with damaged buckets" (on (flx-find ks ix key)) -1)
+    (damaged-links ix "RtFlxCacheIdx" (on (flx-insert ks ix key)))))
+
+;; ---- Hostile lengths ----
+
+;; Planners told that they have no slots, a negative number of bytes for them, or too few.
+(def- check-slot-lengths () -> bool !ffi
+  (let ((b (k/zbuf 64)) (nv (words (c/size "RtNvArgsDesc") '(1))) (tts (words (c/size "RtTtsArgsDesc") '(3)))
+        (flx (words (c/size "RtFlxArgsDesc") '(1)))
+        (vit (words (c/size "RtVitArgsDesc") '(9 1073741824 1073741824 1073741824 0 0 1))) (slots (k/zbuf (fx* 6 (c/size "RtVitSlotDesc"))))
+        (nv-out (junk (c/size "RtNvPlanDesc")))
+        (tts-out (junk (c/size "RtTtsPlanDesc"))) (flx-out (junk (c/size "RtFlxPlanDesc")))
+        (vit-out (junk (c/size "RtVitPlanDesc"))))
+    (k/each (n '(0 -1))
+      (x/want! ((on (nv-plan nv (b n) nv-out)) -1) ((on (tts-plan tts (b n) tts-out)) -1) ((on (flx-plan flx (b n) flx-out)) -1)
+               ((on (vit-plan vit (b n) vit-out)) -1)))
+    (x/want! ((on (nv-plan nv (b (fx* 3 (c/size "RtNvSlotDesc"))) nv-out)) -1) ((on (nv-rope (b -1)) 4 4) -1)
+             ((on (tts-wav (b -1) b) 1 16000) -1))
+    ;; Dimensions whose product overflows, also with a large sixth slot.
+    (c/fields! (c/item slots "RtVitSlotDesc" 5) "RtVitSlotDesc" ("avail" 4611686018427387904) ("elem_sz" 8))
+    (x/want! ((on (vit-plan vit slots vit-out)) -1))))
+
+;; FX_UNPACK of an h x w image: exact source and output sizes at two offsets, then one element less of either (less 1 and 2).
+;; The largest image has 2^32 elements, which is too many.
+(def- check-unpack ((h i64) (w i64)) -> bool !ffi
+  (let ((n (fx* 64 (fx* (fx/ h 2) (fx/ w 2)))) (bf16 (c/const "DT_BF16")) (args (words (c/size "RtFlxArgsDesc") (list 8 h w 16)))
+        (s (k/zbuf (fx* 2 (c/size "RtFlxSlotDesc")))) (out (junk (c/size "RtFlxPlanDesc"))))
+    (k/each (off '(0 8))
+      (k/times (less 0 3)
+        (c/fields! s "RtFlxSlotDesc" ("dev_ptr" (device 65536)) ("numel" (fx- (fx+ n off) (if (fx= less 1) 1 0))) ("off" off)
+                   ("dtype" bf16) ("present" 1) ("slot_id" 1))
+        (c/fields! (c/item s "RtFlxSlotDesc" 1) "RtFlxSlotDesc" ("dev_ptr" (device 1099511627776))
+                   ("numel" (fx- (fx* 16 (fx* (fx+ h 2) (fx+ w 2))) (if (fx= less 2) 1 0))) ("dtype" bf16) ("present" 1)
+                   ("slot_id" 2))
+        (let ((rc (on (flx-plan args s out))) (what (cat "unpack " (str h) "x" (str w) " at " (str off) ", less " (str less))))
+          (x/same! what rc (if (or (fx> less 0) (fx>= n 4294967296)) -1 0))
+          (if (= rc 0) (x/same! (cat what ": blocks") (c/get out "RtFlxPlanDesc.gx") (fx/ (fx+ n 255) 256)) nil))))))
+
+;; Sums of squares over 2 x 16 activations: the exact slots, none, a negative number of bytes and a queue one byte short.
+(def- check-quant () -> bool !ffi
+  (let ((args (words (c/size "RtQsArgsDesc") '(1 2 16))) (s (k/zbuf (fx* 2 (c/size "RtQsSlotDesc")))) (q (junk (c/size "RtQsQueue"))))
+    (c/fields! s "RtQsSlotDesc" ("dev_ptr" (device 65536)) ("numel" 32) ("nbytes" 64) ("alloc_bytes" 64) ("dtype" (c/const "DT_BF16"))
+               ("present" 1) ("slot_id" 1))
+    (c/fields! (c/item s "RtQsSlotDesc" 1) "RtQsSlotDesc" ("dev_ptr" (device 131072)) ("numel" 16) ("nbytes" 64) ("alloc_bytes" 64)
+               ("dtype" (c/const "DT_F32")) ("present" 1) ("slot_id" 2))
+    (let* ((n (fx- (c/size "RtQsQueue") 1)) (short (junk n)))
+      (x/want! ((on (qs-run args s q)) 1) ((on (qs-run args (s 0) q)) -1) ((on (qs-run args (s -1) q)) -1)
+               ((on (qs-run args s short)) -1) ((on (qs-run args s (q n))) -1)))))
+
+;; Status of one optimizer list with these element sizes for tensors 1 and 5, and the second tensor at this address.
+(def- vit-slot ((s int) (i i64)) -> int !ffi (c/item s "RtVitSlotDesc" i))
+(def- adamw-status ((s int) (ns int) (tmp int) (size int) (second i64) (half i64)) -> int !ffi
+  (c/put! (vit-slot s 1) "RtVitSlotDesc.elem_sz" size)
+  (c/put! (vit-slot s 2) "RtVitSlotDesc.ptr" (device second))
+  (c/put! (vit-slot s 5) "RtVitSlotDesc.elem_sz" half)
+  (on (vit-adamw s ns tmp)))
+
+;; Element sizes must be those of the dtypes: 4 bytes for f32 and 2 for bf16. A size of 1 would hide that the first tensor
+;; runs into the second.
+(def- check-adamw () -> bool !ffi
+  (let ((s (k/zbuf (fx* 6 (c/size "RtVitSlotDesc")))) (ns (words 400 '(8))) (tmp (junk 2576)))
+    (k/w! ns 49 1)
+    (k/times (i 0 6)
+      (c/fields! (vit-slot s i) "RtVitSlotDesc" ("ptr" (device (nth i '(65536 131072 135168 139264 143360 151552))))
+                 ("avail" 8) ("dt" (c/const (if (fx= i 5) "DT_BF16" "DT_F32"))) ("elem_sz" 4) ("present" 1)))
+    (k/each (row '((4 135168 2 1) (0 135168 2 -1) (-1 135168 2 -1) (4611686018427387904 135168 2 -1) (1 131088 2 -1) (4 135168 4 -1)))
+      (x/same! (cat "optimizer list " (str row))
+        (adamw-status s ns tmp (nth 0 row) (k/low32 (nth 1 row)) (k/low32 (nth 2 row))) (nth 3 row)))))
+
+;; Every group with addresses of one kind.
+(def- check-all ((tagged i64) (fill i64)) -> bool !ffi
+  (mode! tagged fill)
+  (k/scope (check-verbs) (check-png))
+  (k/scope (check-vit-cache))
+  (k/scope (check-flux-cache) (check-slot-lengths) (check-quant) (check-adamw))
+  (k/each (hw '((2 2) (2 66) (34 18) (64 64) (130 50) (16384 2) (16382 16384) (16384 16384)))
+    (k/scope (check-unpack (car hw) (cadr hw)))))
+
+;; All groups with ordinary and with tagged device addresses, and a different junk byte each time.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (check-all 0 165)
+    (check-all 1 218)
+    (k/scope (check-pcm)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS media_runtime_driver")
+  0)

@@ -1,0 +1,117 @@
+;;; Kernel launches that w4b_smp_launches lays out for each kind of sampling request, with cells worked out by hand.
+
+(module cuda_graph_drivers.sampling_launches
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.leaf_blocks :only (junk device))
+  (import cuda_graph_drivers.serving_records :only (sampling!))
+  (export check-launches)
+
+  (extern-c smp-plan "w4b_smp_plan_op" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c smp-launch "w4b_smp_launches" ((r c-ptr) (rn i64) (p c-ptr) (pn i64) (o c-ptr) (on i64)) -> i64)
+
+  ;; Bits of the floats 0.9, which is top_p, and 1.4426950, which is log2(e) over a temperature of 1.
+  (def- top-p () -> i64 1063675494)
+  (def- scale () -> i64 1069066811)
+  ;; The scratch and the top-p state of the stream, at offset n.
+  (def- scratch ((n int)) -> int !ffi (device (+ 16777216 n)))
+  (def- state ((n int)) -> int !ffi (device (+ 33554432 n)))
+
+  ;; Plans request r and lays out its launches, which must give span: 16 times the first slot, plus how many there are.
+  ;; Returns the plan and the four launch slots. The runtime also hands over a plan with only its flags, at 8, cleared.
+  (def- lay-out! ((what str) (r int) (span i64)) -> (pair int int) !ffi
+    (let ((p (junk 128)) (o (junk 832)))
+      (k/w32! p 2 0)
+      (k/chk! (cat what " plan") (= (smp-plan r 224 p 128) 0))
+      (k/chk! what (= (smp-launch r 256 p 128 o 832) span))
+      (cons p o)))
+
+  ;; Launch i must be of kernel fn on a grid gx by gy with blocks of bx, and have exactly these parameters.
+  (def- launch! ((what str) (out (pair int int)) (i i64) (fn-id i64) (gx i64) (gy i64) (bx i64) (cells (list int))) -> bool !ffi
+    (let ((l (+ (cdr out) (fx* 208 i))))
+      (k/chk! (cat what " grid")
+        (and (fx= (k/w32 l 0) fn-id) (fx= (k/w32 l 1) gx) (fx= (k/w32 l 2) gy) (fx= (k/w32 l 3) bx) (fx= (k/w32 l 4) (len cells))))
+      (k/times (j 0 (len cells))
+        (k/chk! (cat what " parameter " (str j)) (= (ffi-read-u64 l (fx+ 24 (fx* 8 j))) (nth j cells))))))
+
+  ;; 64 rows of 32,000 logits, and buffers that are short or missing.
+  (def- check-argmax ((r int)) -> bool !ffi
+    (k/w! r 1 64)
+    (k/w! r 2 32000)
+    (sampling! r '((0 0 4 2048000 65536) (1 2 4 64 16777216)))
+    (let* ((out (lay-out! "launch argmax" r 1)) (p (car out)) (o (cdr out)))
+      (launch! "launch argmax" out 0 1 4 64 256
+        (list (device 65536) (device 16777216) (scratch 262144) (scratch 0) 32000 8192 4))
+      (k/chk! "launch short buffers"
+        (and (= (smp-launch r 255 p 128 o 832) -1) (= (smp-launch r 256 p 127 o 832) -1) (= (smp-launch r 256 p 128 o 831) -1)))
+      (k/chk! "launch null buffers"
+        (and (= (smp-launch 0 256 p 128 o 832) -1) (= (smp-launch r 256 0 128 o 832) -1) (= (smp-launch r 256 p 128 0 832) -1)))))
+
+  ;; 4 rows of bf16 logits: the best 32 by the kernel that filters first, and the best 200 by the general one, which has no
+  ;; flags and leaves the step alone.
+  (def- check-top-k ((r int)) -> bool !ffi
+    (k/w32! r 0 1)
+    (k/w32! r 1 4)
+    (k/w! r 1 4)
+    (k/w! r 3 32)
+    (k/w32! r 8 (top-p))
+    (sampling! r '((0 8 2 128000 65536) (1 2 4 4 1048576) (2 4 8 1 2097152)))
+    (let* ((out (lay-out! "launch topk0" r 33)) (p (car out)) (c (k/w32 p 4)) (l (k/w32 p 5)) (nk (k/w p 7)))
+      (launch! "launch topk0" out 2 8 c 4 256
+        (list (device 65536) (device 1048576) (device 2097152) (scratch 1572864) (scratch (+ 1572864 (* 4 nk)))
+              (scratch (+ 1572864 (* 8 nk))) (scratch 786432) (scratch 1048576) 0 0 0 32000 l c 32 0 (top-p) (scale) 7 9 1 4)))
+    (check-top-p r)
+    (k/w32! r 1 0)
+    (k/w! r 3 200)
+    (launch! "launch general" (lay-out! "launch general" r 49) 3 10 4 1 512
+      (list (device 65536) (device 1048576) (device 2097152) 0 (scratch 1048580) 32000 200 (top-p) (scale) 7 9 0 4 9)))
+
+  ;; Top-p alone: three passes, then the general kernel for the rows they flagged. The plan has the offsets of their arrays.
+  (def- check-top-p ((r int)) -> bool !ffi
+    (k/w! r 3 0)
+    (let* ((out (lay-out! "launch tp count" r 4)) (p (car out)) (c (k/w32 p 4)) (l (k/w32 p 5)) (c2 (k/w32 p 6))
+           (l2 (k/w32 p 7))
+           (part (lambda ((i i64)) -> int (scratch (+ 1572864 (k/w p i))))) (mass (part 9)) (kept (part 10)) (sums (part 11))
+           (counts (part 12)) (picks (part 13)) (ranks (part 14)) (flags (scratch 1048832)) (x (device 65536))
+           (ids (device 1048576))
+           (step (device 2097152)))
+      (launch! "launch tp1" out 0 12 c 4 256 (list x mass kept 32000 l c (scale)))
+      (launch! "launch tp2" out 1 14 c2 4 256
+        (list x kept mass (state 0) (state 4096) sums (scratch 786432) picks ranks counts 32000 l2 c2 c (top-p) (scale)))
+      (launch! "launch tp4" out 2 16 4 1 1024
+        (list x ids step mass (scratch 1048576) flags 0 0 32000 c 128 (top-p) (scale) 7 9 4 kept picks ranks counts sums l2 c2))
+      (launch! "launch flagged general" out 3 10 4 1 512
+        (list x ids step flags (scratch 1048580) 32000 0 (top-p) (scale) 7 9 1 4 9))))
+
+  ;; Repetition penalties over 2 tokens, then SwiGLU both ways: the vector kernels, and the scalar ones when the output is not
+  ;; aligned, which get the dtype too.
+  (def- check-elementwise ((r int)) -> bool !ffi
+    (k/w32! r 0 2)
+    (k/w! r 3 2)
+    (k/each (row '((8 1065353216) (9 5) (10 6))) (k/w32! r (car row) (cadr row)))
+    (sampling! r '((1 2 4 8 1048576)))
+    (launch! "launch rep" (lay-out! "launch rep" r 1) 0 4 4 4 256 (list (device 65536) (device 1048576) 32000 2 1065353216 5 6))
+    (k/w! r 1 2)
+    (k/w! r 2 8)
+    (k/w! r 3 1)
+    (sampling! r '((0 8 2 32 4096) (1 8 2 16 8192) (2 8 2 32 12288)))
+    (let ((x (device 4096)) (dout (device 8192)) (aligned (device 12288)) (askew (device 12290)))
+      (k/w32! r 0 3)
+      (launch! "launch swiglu fwd vec" (lay-out! "launch swiglu fwd vec" r 1) 0 18 1 2 256 (list x aligned 2 8 1))
+      (k/w32! r 0 4)
+      (launch! "launch swiglu bwd vec" (lay-out! "launch swiglu bwd vec" r 1) 0 20 1 2 256 (list x dout aligned 2 8 1))
+      (sampling! r '((2 8 2 32 12290)))
+      (launch! "launch swiglu bwd scalar" (lay-out! "launch swiglu bwd scalar" r 1) 0 22 1 2 256 (list x dout askew 2 8 1 1))
+      (k/w32! r 0 3)
+      (launch! "launch swiglu fwd scalar" (lay-out! "launch swiglu fwd scalar" r 1) 0 21 1 2 256 (list x askew 2 8 1 1))))
+
+  ;; One request block for all, with the scratch, the top-p state of 4 rows, the seed 9 * 2^32 + 7 and the scale.
+  (def check-launches () -> bool !ffi
+    (let ((r (k/zbuf 256)))
+      (k/w! r 28 (scratch 0))
+      (k/w! r 29 (state 0))
+      (k/w! r 30 (fx+ 7 (fxshl 9 32)))
+      (k/w32! r 62 4)
+      (k/w32! r 63 (scale))
+      (check-argmax r)
+      (check-top-k r)
+      (check-elementwise r))))

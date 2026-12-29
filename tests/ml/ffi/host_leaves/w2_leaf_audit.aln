@@ -11,7 +11,7 @@
   (import ml.cabi_harness :as ch)
   (export
     audit-fail-closed-hdr! audit-so-leaks! build-leaf! chk! darwin-p dedup-strs host-target layout-defs!
-    run-direct-cabi!)
+    run-direct-cabi! run-driver! runtime-words)
 
   ;; Deduplicates a list of paths by basename preserving first-occurrence order (fresh tmp .o beats cached .o).
   (def- dedup-loop ((xs (list str)) (seen any) (acc (list str))) -> (list str)
@@ -110,14 +110,11 @@
         (print (cat "[OK] " so " exports 0/" (str n) " defined globals from " label))
         n)))
 
-  ;; Verifies compiling a C snippet including hdr WITHOUT its ALIEN_ML_HAVE_W2* macro fails closed with #error.
-  (def audit-fail-closed-hdr! ((cc str) (tmp str) (hdr str) (want-macro str) (extra-defs (list str)))
-    -> bool (!fs !fs-ro !exec)
-    (let* ((cpath (sh/path-join tmp (cat "neg_" (sh/basename hdr) ".c")))
-           (src (cat "#include \"" hdr "\"\nint main(void) { return 0; }\n"))
-           (_w (write-file cpath src))
-           (argv (append (list cc "-std=c11" "-fsyntax-only" "-I." "-Iext/ml")
-                         (append extra-defs (list cpath))))
+  ;; Verifies that the header hdr does not compile WITHOUT its ALIEN_ML_HAVE_W2* macro but fails closed with #error.
+  (def audit-fail-closed-hdr! ((cc str) (tmp str) (hdr str) (want-macro str) (extra-defs (list str))) -> bool !exec
+    (let* ((obj (sh/path-join tmp (cat "neg_" (sh/basename hdr) ".o")))
+           (argv (append (list cc "-std=c11" "-I." "-Iext/ml")
+                         (append extra-defs (list "-include" hdr "-x" "c" "-c" "/dev/null" "-o" obj))))
            (r (sh/exec-cmd argv ""))
            (err (at r 2)))
       (chk! (cat hdr " compiled without " want-macro " (must fail closed with #error)")
@@ -164,4 +161,30 @@
       (chk! (cat stem " failed: " (at rn 1) (at rn 2))
             (and (fx= (at rn 0) 0) (s/contains (at rn 1) want-marker)))
       (print (s/trim (at rn 1)))
-      t)))
+      t))
+
+  ;; The object files of ws, or with objects nil the other words.
+  (def- objects-of ((ws (list str)) (objects bool)) -> (list str)
+    (cond
+      ((null ws) nil)
+      ((eq (s/ends-with (car ws) ".o") objects) (cons (car ws) (objects-of (cdr ws) objects)))
+      (t (objects-of (cdr ws) objects))))
+
+  ;; Builds and runs the pure Alien driver tests/ml/runtime_leaves/cuda_graph_drivers/NAME.aln, with memcheck under Valgrind if
+  ;; there is one. words are the leaf objects, and for a driver of C functions also the flags that compile the runtime. Returns
+  ;; how the driver ran.
+  (def run-driver! ((cc str) (tmp str) (name str) (tag str) (memcheck bool) (words (list str))) -> str (!fs-ro !exec)
+    (let* ((mode (if (and memcheck (stringp (sh/which "valgrind"))) "memcheck" "run"))
+           (r (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+                                         "--lib-dir" "tests/ml/w31_pure_drivers"
+                                         "tests/ml/runtime_leaves/cuda_graph_drivers/run_driver.aln" tmp name tag mode cc)
+                                   (objects-of words nil) (list "--link") (objects-of words t)) "")))
+      (chk! (cat name " failed: " (at r 1) (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "PASS " name))))
+      (cond ((equal mode "memcheck") "Valgrind Memcheck: 0 errors, 0 leaks") (memcheck "valgrind not found, so not under Memcheck")
+            (t "plain run"))))
+
+  ;; Words that compile the unmodified runtime for run-driver!: opts, strict flags, and the flags and leaf objects in leaves.
+  (def runtime-words ((opts (list str)) (leaves (list str))) -> (list str)
+    (append opts (list "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                       "-I." "-Iext/ml" "-Dmain=alien_ml_rt_main")
+            leaves (list "-include" "ext/ml/alien_ml_rt.c"))))
