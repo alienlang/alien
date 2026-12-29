@@ -1,0 +1,316 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;;; Distributed graph C oracle parity for ext/ml/rt_aln/dist_graph.
+;;; [C] rows: the expected value is what the shipped leaf returns for the same input, taken from a
+;;; -O2 harness that is not committed. cmn_as_dtype_size is in ext/ml/kernels/rt_common_leaves.aln;
+;;; dg_as_parse_redop, dg_as_hash63, dg_as_fnv1a, dg_as_pending_refuses, dg_as_req_optin,
+;;; dg_as_mark_stride, dg_as_timeout_ms, dg_as_needs_commit and dg_as_preflight (hash word only) are
+;;; in ext/ml/kernels/rt_core_mods/rt_dist_graph_leaves.aln.
+;;; [H] rows: behavior of ext/ml/rt_dist_graph.h around its leaves w8c_dg_parse_verb and
+;;; w11_dg_dispatch_plan, read from that header: pending state, DRAIN, MARKS, ENABLE and wire errors.
+;;; [A] rows: rules of the Alien runtime: handles, pointers, spans, u64, group bits, sticky errors,
+;;; invalid handles and argument counts, dispatch order, the abort path and the timeout watchdog.
+;;; Watchdog: a gap of 5090 ms between two clock reads expires at the default of 5000 ms, and the
+;;; exact list of driver calls fails for a default of 6000 or 0. Abort: a failed replay aborts the
+;;; verifier group 0 as well as the used group.
+;;; Known pre-existing difference: dg_wire number rejects "-0" on unsigned
+;;; fields where w8c_dg_parse_verb accepts "-0" as 0. This suite does not
+;;; assert parity on "-0" tokens.
+;;; Run: build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/dist_graph
+;;;   tests/ml/rt_aln/dist_graph_oracle/dist_graph_oracle_test.aln
+(import dg_model :as m)
+(import dg_collective :as c)
+(import dist_graph :as g)
+(import dg_wire :as w)
+(import dg_replay :as r)
+
+(def- ck ((label str) (ok bool)) -> i64 (if ok 1 (error (cat "oracle: " label))))
+(def- (need a) ((x (? a)) (name str)) -> a (if x x (error (cat "oracle fixture: " name))))
+
+(struct Row (domain sym) (op sym) (args vec) (reply m/Reply))
+(struct Tape (name str) (rows (vec Row)))
+(struct Run (state m/Session) (checks i64))
+
+(def- consume ((tape Tape) (i i64) (domain sym) (op sym) (xs vec)) -> (pair Tape m/Reply)
+  (let* ((rows (Tape-rows tape)) (name (Tape-name tape))
+         (where (cat name " call " (str i) " " (str domain) "/" (str op))))
+    (if (>= i (len rows)) (error (cat "oracle: " where " unexpected " (str xs)))
+      (let ((row (at rows i)))
+        (if (and (eq domain (Row-domain row)) (eq op (Row-op row)) (equal xs (Row-args row)))
+          (cons tape (Row-reply row))
+          (error (cat "oracle: " where " got " (str xs))))))))
+(impl (m/Driver Tape)
+  (def driver-op ((tape Tape) (i i64) (op sym) (args vec)) -> (pair Tape m/Reply)
+    (consume tape i 'cuda op args)))
+(impl (m/Comm Tape)
+  (def comm-op ((tape Tape) (i i64) (op sym) (args vec)) -> (pair Tape m/Reply)
+    (consume tape i 'nccl op args)))
+(def- dc ((op sym) (args vec) (rc int) (value int) (extra int) (data any)) -> Row
+  (make-Row 'cuda op args (m/make-Reply rc value extra data)))
+(def- cv ((op sym) (args vec) (value int)) -> Row (dc op args 0 value 0 nil))
+(def- row-vector ((rows (list Row)) (v (vec Row)) (i i64)) -> (vec Row)
+  (if (null rows) v (row-vector (cdr rows) (vec-set v i (car rows)) (+ i 1))))
+(def- tape-for ((name str) (rows (list Row))) -> Tape
+  (make-Tape name (if (null rows) (vec) (row-vector rows (vec-make (len rows) (car rows)) 0))))
+(def- start ((run Run) (name str) (rows (list Row))) -> (m/Outcome Tape Tape)
+  (m/request (Run-state run) (tape-for name rows) (tape-for name rows)))
+(def- rpc-rows ((run Run) (verb str) (args (vec str)) (name str) (rows (list Row)) (code str) (value int)
+             (raw int) (data any)) -> Run
+  (let* ((o (need (w/dispatch (start run name rows) verb args) name))
+         (tape (m/Outcome-driver o)) (calls (m/Outcome-calls o)))
+    (make-Run (m/Outcome-session o)
+      (+ (Run-checks run)
+         (ck (cat name " code " (m/Outcome-code o)) (equal (m/Outcome-code o) code))
+         (ck (cat name " value " (str (m/Outcome-value o))) (= (m/Outcome-value o) value))
+         (ck (cat name " raw " (str (m/Outcome-raw o))) (= (m/Outcome-raw o) raw))
+         (ck (cat name " data " (str (m/Outcome-data o))) (equal (m/Outcome-data o) data))
+         (ck (cat name " tape calls " (str calls)) (= calls (len (Tape-rows tape))))))))
+(def- check ((run Run) (name str) (pass bool)) -> Run
+  (Run-with-checks run (+ (Run-checks run) (ck name pass))))
+(def- nc ((op sym) (args vec) (rc int) (value int) (data any)) -> Row
+  (make-Row 'nccl op args (m/make-Reply rc value 0 data)))
+(def- pf ((comm int) (pg int) (op int) (seq int) (hash int) (n int)) -> Row
+  (nc 'preflight (vec comm pg op seq hash -1 n) 0 0 nil))
+(def- spins ((left i64) (acc (list Row))) -> (list Row)
+  (if (= left 0) acc (spins (- left 1) (cons (dc 'stream-query (vec 101) 600 0 0 nil) acc))))
+;; The reuse fence inserts idle capture queries before stream fences and preflight 20.
+(def- idle-rows ((ss (list int))) -> (list Row)
+  (if (null ss) nil (cons (cv 'capture-state (vec (car ss)) 0) (idle-rows (cdr ss)))))
+(def- sync-run ((rows (list Row))) -> (list int)
+  (if (or (null rows) (not (eq (Row-op (car rows)) 'stream-sync))) nil
+    (cons (at (Row-args (car rows)) 0) (sync-run (cdr rows)))))
+(def- fenced ((rows (list Row)) (s m/Session) (in-run bool)) -> (list Row)
+  (if (null rows) nil
+    (let* ((row (car rows)) (op (Row-op row)) (sync (eq op 'stream-sync))
+           (ss (cond ((eq op 'ctx-sync) (m/Session-streams s)) ((and sync (not in-run)) (sync-run rows))
+                     ((and (eq op 'preflight) (= (at (Row-args row) 2) 20)) (list (m/Session-stream s))) (t nil))))
+      (append (idle-rows ss) (list row) (fenced (cdr rows) s sync)))))
+(def- start-fenced ((run Run) (name str) (rows (list Row))) -> (m/Outcome Tape Tape)
+  (let ((rows (fenced rows (Run-state run) nil)))
+    (m/request (Run-state run) (tape-for name rows) (tape-for name rows))))
+(def- replay-rows ((run Run) (g m/Graph) (sync bool) (repeat int) (prof bool) (name str)
+                  (rows (list Row)) (code str) (value int) (raw int)) -> Run
+  (let* ((o (r/replay (start-fenced run name rows) g sync repeat prof))
+         (tape (m/Outcome-driver o)) (calls (m/Outcome-calls o)))
+    (make-Run (m/Outcome-session o)
+      (+ (Run-checks run)
+         (ck (cat name " code " (m/Outcome-code o)) (equal (m/Outcome-code o) code))
+         (ck (cat name " value " (str (m/Outcome-value o))) (or (< value 0) (= (m/Outcome-value o) value)))
+         (ck (cat name " raw " (str (m/Outcome-raw o))) (or (< raw 0) (= (m/Outcome-raw o) raw)))
+         (ck (cat name " tape calls " (str calls)) (= calls (len (Tape-rows tape))))))))
+
+(def- base () -> Run
+  (let* ((s (need (m/session-new (m/default-settings) 101) "session"))
+         (s (need (g/attach-group s 0 601 (map 0 t 1 t 2 t 3 t) t 50 0) "group 0")))
+    (make-Run s 0)))
+
+(def- dtype-checks () -> i64
+  (+ (ck "[C] dtype f32" (= (c/dtype-width 0) 4))
+     (ck "[C] dtype f64" (= (c/dtype-width 1) 8))
+     (ck "[C] dtype i32" (= (c/dtype-width 2) 4))
+     (ck "[C] dtype u32" (= (c/dtype-width 3) 4))
+     (ck "[C] dtype i64" (= (c/dtype-width 4) 8))
+     (ck "[C] dtype u64" (= (c/dtype-width 5) 8))
+     (ck "[C] dtype bool" (= (c/dtype-width 6) 1))
+     (ck "[C] dtype f16" (= (c/dtype-width 7) 2))
+     (ck "[C] dtype bf16" (= (c/dtype-width 8) 2))
+     (ck "[C] dtype u8" (= (c/dtype-width 9) 1))
+     (ck "[C] dtype bad" (= (c/dtype-width 10) 0))
+     (ck "[C] redop sum" (= (c/redop "sum") 0))
+     (ck "[C] redop mean" (= (c/redop "mean") 1))
+     (ck "[C] redop max" (= (c/redop "max") 2))
+     (ck "[C] redop bogus" (= (c/redop "bogus") -1))
+     (ck "[C] hash zero" (= (m/preflight-hash 0 0) 0))
+     (ck "[C] hash 123" (= (m/preflight-hash 123 0) 7097005988224998875))
+     (ck "[C] hash 0 5" (= (m/preflight-hash 0 5) 2661172842587762758))
+     (ck "[C] fold zero" (= (m/fold-word 1469598103934665603 0 8) 5187598658539770339))))
+
+(def- pending-checks ((run Run)) -> i64
+  (let* ((pend (m/Session-with-pending (Run-state run) (m/make-Pending 0 0)))
+         (o (m/request pend (tape-for "pend" nil) (tape-for "pend" nil)))
+         (cap (m/Outcome-session (m/set-capture o (m/blank-graph 1 101 0 0)))))
+    (+ (ck "[C] pend sync" (not (g/pending-refuses-p pend "NCCL_COMM_SYNC")))
+       (ck "[C] pend nccl x" (g/pending-refuses-p pend "NCCL_FOO"))
+       (ck "[C] pend llama init" (g/pending-refuses-p pend "LLAMA3_INIT"))
+       (ck "[C] pend llama run" (g/pending-refuses-p pend "LLAMA3_RUN"))
+       (ck "[C] pend llama x" (not (g/pending-refuses-p pend "LLAMA3_XYZ")))
+       (ck "[C] pend dist init" (not (g/pending-refuses-p pend "DIST_INIT")))
+       (ck "[C] pend dist fault" (not (g/pending-refuses-p pend "DIST_FAULT")))
+       (ck "[C] pend dist destroy" (not (g/pending-refuses-p pend "DIST_DESTROY")))
+       (ck "[C] pend dist pginfo" (not (g/pending-refuses-p pend "DIST_PG_INFO")))
+       (ck "[C] pend dist marks" (not (g/pending-refuses-p pend "DIST_GRAPH_MARKS")))
+       (ck "[C] pend dist drain" (not (g/pending-refuses-p pend "DIST_GRAPH_DRAIN")))
+       (ck "[C] pend dist enable" (not (g/pending-refuses-p pend "DIST_GRAPH_ENABLE")))
+       (ck "[C] pend dist x" (g/pending-refuses-p pend "DIST_FOO"))
+       (ck "[C] pend foo" (not (g/pending-refuses-p pend "FOO")))
+       (ck "[H] pend capture open" (not (g/pending-refuses-p cap "NCCL_FOO")))
+       (ck "[H] pend none" (not (g/pending-refuses-p (Run-state run) "NCCL_FOO"))))))
+
+(def- mark-checks ((run Run)) -> i64
+  (let* ((grp (need (m/group-at (Run-state run) 0) "group"))
+         (dflt (m/default-settings))
+         (lw1 (m/make-Settings t t nil 1 nil 1 0 nil nil t t nil t -1 0 0 nil))
+         (lw1e7 (m/make-Settings t t nil 1 nil 7 0 nil nil t t nil t -1 0 0 nil))
+         (lw1e9 (m/make-Settings t t nil 1 nil 9 0 nil nil t t nil t -1 0 0 nil))
+         (lw1e65536 (m/make-Settings t t nil 1 nil 65536 0 nil nil t t nil t -1 0 0 nil))
+         (lw1e65537 (m/make-Settings t t nil 1 nil 65537 0 nil nil t t nil t -1 0 0 nil))
+         (lw1os (m/make-Settings t t nil 1 t 1 0 nil nil t t nil t -1 0 0 nil))
+         (env-on (m/make-Settings t t t 0 nil 1 0 nil nil t t nil t -1 0 0 nil))
+         (ext-off (m/make-Settings nil t nil 0 nil 1 0 nil nil t t nil t -1 0 0 nil))
+         (grp7 (m/Group-with-stride grp 7)))
+    (+ (ck "[C] mark default" (= (m/mark-stride dflt grp) 1))
+       (ck "[C] mark stored lw0" (= (m/mark-stride dflt grp7) 1))
+       (ck "[C] mark stored lw1" (= (m/mark-stride lw1 grp7) 7))
+       (ck "[C] mark stored wins" (= (m/mark-stride lw1e9 grp7) 7))
+       (ck "[C] mark env7" (= (m/mark-stride lw1e7 grp) 7))
+       (ck "[C] mark env max" (= (m/mark-stride lw1e65536 grp) 65536))
+       (ck "[C] mark env over" (= (m/mark-stride lw1e65537 grp) 1))
+       (ck "[C] mark lw zero" (= (m/mark-stride (m/Settings-with-launch-wait dflt 0) grp7) 1))
+       (ck "[C] mark os marks" (= (m/mark-stride lw1os grp7) 1))
+       (ck "[C] optin req" (= (if (m/opt-in dflt (m/Group-with-graph-req grp 1)) 1 0) 1))
+       (ck "[C] optin env off" (= (if (m/opt-in dflt grp) 1 0) 0))
+       (ck "[C] optin env on" (= (if (m/opt-in env-on grp) 1 0) 1))
+       (ck "[C] optin comm zero"
+         (= (if (m/opt-in dflt (m/Group-with-graph-req (m/Group-with-comm grp 0) 1)) 1 0) 0))
+       (ck "[C] optin external off"
+         (= (if (m/opt-in ext-off (m/Group-with-graph-req grp 1)) 1 0) 0))
+       (ck "[C] optin optout beats env"
+         (= (if (m/opt-in env-on (m/Group-with-graph-req grp -1)) 1 0) 0))
+       (ck "[C] needs single"
+         (= (if (m/needs-commit (m/Graph-with-used (m/blank-graph 1 101 0 0) (map 0 0))) 1 0) 0))
+       (ck "[C] needs single other"
+         (= (if (m/needs-commit (m/Graph-with-used (m/blank-graph 1 101 0 0) (map 1 0))) 1 0) 1))
+       (ck "[C] needs multi" (= (if (m/needs-commit
+         (m/Graph-with-used (m/blank-graph 1 101 0 0) (map 0 0 1 0))) 1 0) 1)))))
+
+(def- timeout-checks ((run Run)) -> i64
+  (let* ((s0 (Run-state run))
+         (g50 (need (m/group-at s0 0) "group 50"))
+         (sD (need (m/session-new (m/default-settings) 101) "session default"))
+         (sDg (need (g/attach-group sD 0 601 (map 0 t 1 t 2 t 3 t) t 0 0) "group default"))
+         (gD (need (m/group-at sDg 0) "group default get"))
+         (s100 (need (m/session-new
+           (m/make-Settings t t nil 0 nil 1 0 nil nil t t nil t 100 0 0 nil) 101) "session 100"))
+         (s100g (need (g/attach-group s100 0 601 (map 0 t 1 t 2 t 3 t) t 50 0) "group 100"))
+         (g100 (need (m/group-at s100g 0) "group 100 get")))
+    (+ (ck "[C] timeout group 50" (= (r/close-budget s0 g50) 50))
+       (ck "[C] timeout default" (= (r/close-budget sDg gD) 5000))
+       (ck "[C] timeout override" (= (r/close-budget s100g g100) 100)))))
+
+(def- bounds-checks () -> i64
+  (+ (ck "[A] handle zero" (not (m/handle-p 0)))
+     (ck "[A] handle any" (m/handle-p -1))
+     (ck "[A] handle high" (m/handle-p 18446744073709551615))
+     (ck "[A] slot handle hi" (m/slot-handle-p 1152921504606846975))
+     (ck "[A] slot handle cap" (not (m/slot-handle-p 1152921504606846976)))
+     (ck "[A] slot handle zero" (not (m/slot-handle-p 0)))
+     (ck "[A] pointer null" (not (m/pointer-p 0)))
+     (ck "[A] pointer max" (m/pointer-p 18446744073709551615))
+     (ck "[A] pointer neg" (m/pointer-p -9223372036854775808))
+     (ck "[A] span top" (m/span-p 18446744073709551608 8))
+     (ck "[A] span over" (not (m/span-p 18446744073709551608 9)))
+     (ck "[A] span zero" (m/span-p 1 0))
+     (ck "[A] u64 neg" (= (m/u64 -1) 18446744073709551615))
+     (ck "[A] group bit 15" (= (m/group-bit 15) 32768))
+     (ck "[A] group bit 16" (= (m/group-bit 16) 0))
+     (ck "[A] mask has 0" (m/mask-has-p 3 0))
+     (ck "[A] mask has 2" (not (m/mask-has-p 3 2)))
+     (ck "[A] sticky 3" (m/cuda-fatal-p 3))
+     (ck "[A] sticky 999" (m/cuda-fatal-p 999))
+     (ck "[A] not sticky 600" (not (m/cuda-fatal-p 600)))
+     (ck "[A] valid pg 15" (m/valid-pg-p 15))
+     (ck "[A] valid pg 16" (not (m/valid-pg-p 16)))
+     (ck "[A] pg neg" (not (m/valid-pg-p -1)))))
+
+(def- wire-checks ((run Run)) -> Run
+  (let* ((drain (rpc-rows run "DIST_GRAPH_DRAIN" (vec) "[H] drain empty" nil "" 0 0 "draining=0"))
+         (drain2 (rpc-rows drain "DIST_GRAPH_DRAIN" (vec "100") "[H] drain idle 100" nil "" 0 0 "draining=0"))
+         (drain3 (rpc-rows drain2 "DIST_GRAPH_DRAIN" (vec "25000") "[H] drain idle 25k" nil "" 0 0 "draining=0"))
+         (drainrun (make-Run (m/Session-with-draining (Run-state drain3) t) 0))
+         (drain100 (rpc-rows drainrun "DIST_GRAPH_DRAIN" (vec "100") "[H] drain 100 pending"
+                   (list (cv 'drain-status (vec 100) 0)) "" 1 0 "draining=1"))
+         (drain4 (rpc-rows drain100 "DIST_GRAPH_DRAIN" (vec "30000") "[H] drain clamp"
+                   (list (cv 'drain-status (vec 25000) 1)) "" 0 0 "draining=0"))
+         (drain4c (check drain4 "[H] drain cleared" (not (m/Session-draining (Run-state drain4)))))
+         (bad (rpc-rows drain3 "DIST_GRAPH_DRAIN" (vec "30000" "1") "[H] drain arity" nil "ERR_PARSE" 0 0 nil))
+         (bad2 (rpc-rows bad "DIST_GRAPH_DRAIN" (vec "-1") "[H] drain neg" nil "ERR_PARSE" 0 0 nil))
+         (marks (rpc-rows bad2 "DIST_GRAPH_MARKS" (vec "0" "7") "[H] marks ok" nil "" 1 0 "mark_stride=1"))
+         (marks2 (rpc-rows marks "DIST_GRAPH_MARKS" (vec "0" "0") "[H] marks zero" nil "ERR_PARSE" 0 0 nil))
+         (marks3 (rpc-rows marks2 "DIST_GRAPH_MARKS" (vec "0" "65537") "[H] marks hi" nil "ERR_PARSE" 0 0 nil))
+         (marks4 (rpc-rows marks3 "DIST_GRAPH_MARKS" (vec "9" "1") "[H] marks nopg" nil "ERR_INVALID_ARG" 0 0 nil))
+         (en (rpc-rows marks4 "DIST_GRAPH_ENABLE" (vec "0" "1") "[H] enable on" nil "" 0 0 "graph_req=1 graph_ok=1"))
+         (en2 (rpc-rows en "DIST_GRAPH_ENABLE" (vec "0" "2") "[H] enable bad" nil "ERR_PARSE" 0 0 nil))
+         (gW (need (m/group-at (Run-state en2) 0) "group"))
+         (en3 (check en2 "[H] marks stored stride" (= (m/Group-stride gW) 7)))
+         (en4 (check en3 "[H] enable stored request" (= (m/Group-graph-req gW) 1)))
+         (wired (make-Run (Run-state en4) (+ (Run-checks en4) (Run-checks drain100) (Run-checks drain4c)))))
+    (check wired "[H] wire dispatch" (= (m/Session-poison (Run-state wired)) 0))))
+
+(def- timeout-default-checks ((run Run)) -> Run
+  (let* ((s (need (m/session-new (m/Settings-with-poll (m/default-settings) t) 101) "session poll"))
+         (s (need (g/attach-group s 0 601 (map 0 t 1 t 2 t 3 t) t 0 0) "group default timeout"))
+         (run (make-Run s 0))
+         (g0 (m/Graph-with-hash (m/Graph-with-used (m/Graph-with-records
+                (m/Graph-with-exec (m/blank-graph 1 101 0 0) 501)
+                (pvec-push (m/Graph-records (m/blank-graph 1 101 0 0)) (m/make-Mark 0 201 202 nil 0)))
+                (map 0 0)) 0))
+         (rows (append (list (pf 601 0 20 0 2955283251572180930 1) (cv 'graph-launch (vec 501 101) 0)
+                         (cv 'clock-ms (vec) 100))
+                       (spins 32 nil)
+                       (list (cv 'clock-ms (vec) 110) (dc 'event-query (vec 202) 600 0 0 nil)
+                             (cv 'event-query (vec 201) 0) (nc 'comm-async-error (vec 601) 0 0 nil))
+                       (spins 32 nil)
+                       (list (cv 'clock-ms (vec) 5200) (dc 'event-query (vec 202) 600 0 0 nil)
+                             (nc 'comm-async-error (vec 601) 0 0 nil) (nc 'comm-abort (vec 601) 0 0 nil)
+                             (cv 'clock-ms (vec) 5201) (cv 'stream-query (vec 101) 0))))
+         (out (replay-rows run g0 t 1 nil "[A] timeout default watchdog" rows "ERR_DIST_TIMEOUT" 0 0)))
+    (check out "[A] timeout default aborts verifier" (m/Group-aborted (need (m/group-at (Run-state out) 0) "group")))))
+(def- abort-set-checks ((run Run)) -> Run
+  (let* ((s (Run-state run))
+         (s (need (g/attach-group s 1 602 (map 0 t 1 t) t 50 0) "group 1"))
+         (run (make-Run s 0))
+         (g1 (m/Graph-with-hash (m/Graph-with-used (m/Graph-with-records
+                (m/Graph-with-exec (m/blank-graph 7 101 0 0) 501)
+                (pvec-push (m/Graph-records (m/blank-graph 7 101 0 0)) (m/make-Mark 0 0 0 nil 0)))
+                (map 1 0)) 0))
+         (rows (list (pf 601 0 20 0 2955283251572180930 1) (dc 'graph-launch (vec 501 101) 1 0 0 nil)
+                     (nc 'comm-abort (vec 601) 0 0 nil) (nc 'comm-abort (vec 602) 0 0 nil)
+                     (cv 'stream-sync (vec 101) 0)))
+         (out (replay-rows run g1 t 1 nil "[A] abort set keeps verifier" rows "ERR_CUDA" 0 1)))
+    (check out "[A] verifier aborted" (and (m/Group-aborted (need (m/group-at (Run-state out) 0) "group 0"))
+                                            (m/Group-aborted (need (m/group-at (Run-state out) 1) "group 1"))))))
+
+(def- precedence-checks ((run Run)) -> Run
+  (let* ((pend (m/Session-with-pending (Run-state run) (m/make-Pending 0 0)))
+         (rp (make-Run pend 0))
+         (refused (rpc-rows rp "NCCL_FOO" (vec) "[A] pend refused" nil "ERR_CAPTURE_ABORTED" 0 0 nil))
+         (poisoned (m/poison (Run-state refused) 999))
+         (pp (make-Run poisoned 0))
+         (poisoned-out (rpc-rows pp "DIST_GRAPH_DRAIN" (vec) "[A] poison drain" nil "ERR_SESSION_POISONED" 0 999 nil)))
+    (check poisoned-out "[A] poison precedence" (= (m/Session-poison (Run-state poisoned-out)) 999))))
+
+(def- lifecycle-checks ((run Run)) -> Run
+  (let* ((free-bad (rpc-rows run "CGRAPH_FREE" (vec "999") "[A] free bad" nil "ERR_INVALID_ARG" 0 0 nil))
+         (run-bad (rpc-rows free-bad "CGRAPH_RUN" (vec "999") "[A] run bad" nil "ERR_INVALID_ARG" 0 0 nil))
+         (destroy-bad (rpc-rows run-bad "DIST_DESTROY" (vec "999") "[A] destroy bad"
+           (list (cv 'capture-state (vec 101) 0)) "ERR_INVALID_ARG" 0 0 nil))
+         (begin-arity (rpc-rows destroy-bad "CGRAPH_BEGIN" (vec "0" "1") "[A] begin arity" nil "ERR_PARSE" 0 0 nil))
+         (end-arity (rpc-rows begin-arity "CGRAPH_END" (vec "1") "[A] end arity" nil "ERR_PARSE" 0 0 nil)))
+    (check end-arity "[A] lifecycle invalid handles" (= (m/Session-poison (Run-state end-arity)) 0))))
+
+(def main () -> i64 !try
+  (let* ((r0 (base))
+         (a (dtype-checks))
+         (b (pending-checks r0))
+         (c (mark-checks r0))
+         (d (bounds-checks))
+         (e (timeout-checks r0))
+         (w (wire-checks r0))
+         (u (timeout-default-checks r0))
+         (v (abort-set-checks r0))
+         (p (precedence-checks (base)))
+         (t (lifecycle-checks (base))))
+    (+ a b c d e (Run-checks w) (Run-checks u) (Run-checks v) (Run-checks p) (Run-checks t))))
+
+(def xa-cli-main () -> any (!io !try)
+  (print (cat "DIST_GRAPH_ORACLE_PASS checks=" (str (main)))))
