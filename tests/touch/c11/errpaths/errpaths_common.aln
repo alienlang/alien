@@ -13,12 +13,137 @@
 ;;; they were, byte for byte. The state in those tests is on the heap, in the nursery and the old generation, because
 ;;; an empty arena can't show that a refusal emptied it.
 
-(module errpaths_common
+(module errpaths.errpaths_common
   (import touch_ffi_core :as fc)
   (import touch_bc_builder :as bc)
   (import touch_abi :only (abi-field abi-off abi-set abi-size))
   (export eq! ok! exact filled filled? fresh-app compact-app app-ctx reset-ctx! set-work! ctx-used mk-str mk-vec-of
-          mk-struct err-of minimal-module box-module heap-desc heap-init! heap-module heap-held! slab-with step viewport! boot! committed changed committed-same! refused-step!)
+          mk-struct err-of minimal-module box-module heap-desc heap-init! heap-module heap-held! slab-with step viewport! boot! committed changed committed-same! refused-step!
+          spawn-case finish-case join-cases cleanup-cases run-cases)
+
+  ;; Native suites have !ffi but not !exec: fork bounded, independent cases rather than widening the runner's caps.
+  (extern-c case-fork "fork" () -> i32)
+  (extern-c case-wait "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+  (extern-c case-exit "exit" ((rc i32)) -> void)
+  (extern-c case-kill "kill" ((pid i32) (signal i32)) -> i32)
+  (extern-c case-errno "am_t_errno" () -> i32)
+  (extern-c case-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+  (extern-c case-fwrite "fwrite" ((p c-ptr) (size u64) (count u64) (file c-ptr)) -> u64)
+  (extern-c case-fread "fread" ((p c-ptr) (size u64) (count u64) (file c-ptr)) -> u64)
+  (extern-c case-fclose "fclose" ((file c-ptr)) -> i32)
+  (extern-c case-unlink "unlink" ((path c-str)) -> i32)
+  (extern-c case-alarm "alarm" ((seconds u32)) -> u32)
+  (extern-c case-mkdtemp "mkdtemp" ((path c-ptr)) -> c-ptr)
+  (extern-c case-chdir "chdir" ((path c-str)) -> i32)
+  (extern-c case-rmdir "rmdir" ((path c-str)) -> i32)
+
+  ;; A case owns a fresh working directory, private heap and globals, and a 120-second limit (including under Valgrind).
+  (def spawn-case ((name str)) -> (tuple str i64 str) (!io !ffi)
+    (let* ((template "/tmp/touch-case-XXXXXX") (p (fc/xalloc (fx+ (len template) 1))))
+      (unwind-protect
+        (progn
+          (ffi-write-bytes p (len template) template)
+          (ok! (not (= (case-mkdtemp p) 0)) (cat name " mkdtemp"))
+          (let* ((path (ffi-read-str p (len template))) (pid (case-fork)))
+            (if (fx= pid 0)
+              (progn (case-alarm 120) (eq! (case-chdir path) 0 (cat name " private directory")))
+              (progn
+                (if (fx< pid 0) (case-rmdir path) nil)
+                (ok! (fx> pid 0) (cat name " fork"))))
+            (vec name pid path)))
+        (fc/xfree p))))
+
+  ;; POSIX WIFEXITED with WEXITSTATUS == 42: the raw wait status is (shl 42 8), with no signal bits.
+  (def- ok-status () -> i64 10752)
+
+  ;; Signals must not turn a live child into a lost wait; retry only EINTR, preserving all other failures.
+  (def- wait-case ((pid i64) (st int) (options i64)) -> i64 !ffi
+    (let ((got (case-wait pid st options)))
+      (if (and (fx< got 0) (fx= (case-errno) 4)) (wait-case pid st options) got)))
+
+  ;; Keep the active index off stdout, in the worker's private directory, so even a signal names its case.
+  (def- track-case ((i i64)) -> i64 (!io !ffi)
+    (let ((p (fc/xalloc 4)) (file (case-fopen "active-case" "wb")))
+      (ok! (not (= file 0)) "worker case tracking open")
+      (ffi-write-i32 p 0 i)
+      (let ((wrote (case-fwrite p 4 1 file)) (closed (case-fclose file)))
+        (fc/xfree p)
+        (ok! (and (fx= wrote 1) (fx= closed 0)) "worker case tracking write"))
+      0))
+
+  ;; A failed worker may never have entered a case; -1 distinguishes setup failure from case zero.
+  (def- active-case ((path str)) -> i64 (!io !ffi)
+    (let ((file (case-fopen (cat path "/active-case") "rb")))
+      (if (= file 0) -1
+        (let* ((p (fc/xalloc 4)) (read (case-fread p 4 1 file)) (i (if (fx= read 1) (fc/rd-i32 p 0) -1)))
+          (case-fclose file) (fc/xfree p) i))))
+
+  ;; Remove the tracking file before its directory; cases otherwise leave no files behind.
+  (def- remove-case ((path str)) -> i64 !ffi
+    (progn (case-unlink (cat path "/active-case")) (case-rmdir path)))
+
+  ;; Only an owned, still-running child is killed. ECHILD also protects siblings in inherited child unwind scopes.
+  (def cleanup-cases ((jobs (list (tuple str i64 str)))) -> i64 (!io !ffi)
+    (if (null jobs)
+      0
+      (let* ((job (car jobs))
+             (pid (at job 1))
+             (st (fc/xalloc 4))
+             (ready (wait-case pid st 1))
+             (got (if (fx= ready 0) (progn (case-kill pid 9) (wait-case pid st 0)) ready))
+             (removed (if (fx= got pid) (remove-case (at job 2)) 0)))
+        (fc/xfree st)
+        (if (not (fx= removed 0)) (print-err (cat "[FAIL] " (at job 0) " abort cleanup=" (str removed))) nil)
+        (fx+ (if (fx= removed 0) 0 1) (cleanup-cases (cdr jobs))))))
+
+  ;; Reap every submitted child before failing, checking the full status so signals and nonzero exits cannot be PASS.
+  (def join-cases ((jobs (list (tuple str i64 str)))) -> i64 (!io !ffi)
+    (if (null jobs)
+      0
+      (let* ((job (car jobs)) (st (fc/xalloc 4)) (pid (at job 1)) (got (wait-case pid st 0))
+             (status (if (fx= got pid) (fc/rd-i32 st 0) -1))
+             (index (if (fx= status (ok-status)) -1 (active-case (at job 2))))
+             (_ (if (fx= got pid) 0 (cleanup-cases (list job))))
+             (removed (if (fx= got pid) (remove-case (at job 2)) 0))
+             (bad (or (not (fx= got pid)) (not (fx= status (ok-status))) (not (fx= removed 0)))))
+        (fc/xfree st)
+        (if bad (print-err (cat "[FAIL] " (at job 0) " case=" (str index) " wait=" (str got) " status=" (str status)
+                               " cleanup=" (str removed))) nil)
+        (fx+ (if bad 1 0) (join-cases (cdr jobs))))))
+
+  ;; Only completed cases earn exit 42. Libc exit runs LSan's atexit check; these workers have no buffered stdout.
+  (def finish-case ((rc i64)) -> i64 !ffi (progn (case-exit (if (fx= rc 0) 42 1)) 1))
+
+  ;; One persistent worker handles every fourth case, avoiding a Valgrind process startup for each tiny check.
+  (def- run-worker ((name str) (body (fn (i64) i64 (!io !ffi))) (i i64) (count i64)) -> i64 (!io !ffi)
+    (if (fx>= i count)
+      0
+      (progn
+        (track-case i)
+        (eq! (funcall body i) 0 (cat name " case " (str i)))
+        (run-worker name body (fx+ i 4) count))))
+
+  ;; A failed mkdtemp/fork must reap all prior submissions before the error propagates to the caller.
+  (def- spawn-next ((name str) (jobs (list (tuple str i64 str)))) -> (tuple str i64 str) (!io !ffi)
+    (let ((submitted (fc/xalloc 1)))
+      (unwind-protect
+        (let ((job (spawn-case name))) (ffi-write-u8 submitted 0 1) job)
+        (progn
+          (if (fx= (fc/rd-u8 submitted 0) 0) (cleanup-cases jobs) 0)
+          (fc/xfree submitted)))))
+
+  ;; Submit at most four indexed workers. The dispatcher is a direct typed argument, not a dynamic list lookup.
+  (def- start-batch ((name str) (body (fn (i64) i64 (!io !ffi))) (i i64) (count i64)
+                     (jobs (list (tuple str i64 str)))) -> (list (tuple str i64 str)) (!io !ffi)
+    (if (or (fx>= i count) (fx= i 4))
+      (reverse jobs)
+      (let ((job (spawn-next (cat name " worker " (str i)) jobs)))
+        (if (fx= (at job 1) 0) (finish-case (run-worker name body i count)) nil)
+        (start-batch name body (fx+ i 1) count (cons job jobs)))))
+
+  ;; At most four workers run at once, with private scratch, full exit-status checks and no skips.
+  (def run-cases ((name str) (count i64) (body (fn (i64) i64 (!io !ffi)))) -> i64 (!io !ffi)
+    (progn (eq! (join-cases (start-batch name body 0 count nil)) 0 "parallel cases all completed") 0))
 
   ;; Exact equality, aborting with both values so a planted fault names itself.
   (def eq! ((got int) (want int) (msg str)) -> bool (!io !ffi)

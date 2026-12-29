@@ -11,12 +11,11 @@
 (import touch.aot_c11 :as aot)
 (import touch.bc_emit :as bc)
 
-;; Compile src to bytecode at path, or fail with the compiler's message.
-(def- emit-bc! ((src str) (path str)) -> i64 (!io !fs)
-  (let ((r (bc/bc-compile-src src)))
-    (if (bc/bc-ok? r)
-      (progn (write-file path (bc/bc-ok-bytes r)) 0)
-      (error (cat path ": " (bc/bc-err-msg r))))))
+;; Write a pure compilation result to path, or fail with the compiler's message.
+(def- emit-bc! ((r bc/BcResult) (path str)) -> i64 (!io !fs)
+  (if (bc/bc-ok? r)
+    (progn (write-file path (bc/bc-ok-bytes r)) 0)
+    (error (cat path ": " (bc/bc-err-msg r)))))
 
 ;; src with every old replaced by new, or an error when there is none, so a changed app cannot turn a target into a copy.
 (def- swapped ((src str) (old str) (new str)) -> str
@@ -45,13 +44,19 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((dir (car (cdr (sys-argv)))) (src (read-file "tests/touch/allocfail/app.aln"))
          (wider (swapped (swapped src "(struct State (n i64)" "(struct State (extra str) (n i64)")
-                         "make-State " "make-State \"new\" "))
-         (c (aot/aot-compile-src src "app")))
-    (emit-bc! src (cat dir "/app.ambc"))
-    (emit-bc! (swapped src "\"Mix\"" "\"Go\"") (cat dir "/same.ambc"))
-    (emit-bc! wider (cat dir "/auto.ambc"))
-    (emit-bc! (cat wider (migrate-src)) (cat dir "/migrate.ambc"))
-    (emit-bc! (small-src) (cat dir "/small.ambc"))
-    (if (aot/aot-ok? c)
-      (progn (write-file (cat dir "/app.c") (aot/aot-ok-c c)) 0)
-      (error (aot/aot-err-msg c)))))
+                         "make-State " "make-State \"new\" ")))
+    ;; Compilation is pure and has no scratch files. Join before writing the same deterministic fixture paths.
+    (par-let ((app (bc/bc-compile-src src))
+              (same (bc/bc-compile-src (swapped src "\"Mix\"" "\"Go\"")))
+              (auto (bc/bc-compile-src wider))
+              (migrate (bc/bc-compile-src (cat wider (migrate-src))))
+              (small (bc/bc-compile-src (small-src)))
+              (c (aot/aot-compile-src src "app")))
+      (emit-bc! app (cat dir "/app.ambc"))
+      (emit-bc! same (cat dir "/same.ambc"))
+      (emit-bc! auto (cat dir "/auto.ambc"))
+      (emit-bc! migrate (cat dir "/migrate.ambc"))
+      (emit-bc! small (cat dir "/small.ambc"))
+      (if (aot/aot-ok? c)
+        (progn (write-file (cat dir "/app.c") (aot/aot-ok-c c)) 0)
+        (error (aot/aot-err-msg c))))))

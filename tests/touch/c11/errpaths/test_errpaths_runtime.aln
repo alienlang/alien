@@ -10,7 +10,7 @@
 (import touch_ffi_core :as fc)
 (import touch_bc_builder :as bc)
 (import touch_vnode_helper :as vh)
-(import errpaths_common :as ec)
+(import errpaths.errpaths_common :as ec)
 (import touch_abi :only (abi-field abi-set abi-size abi-off abi-get abi-put extern-abi))
 
 (extern-abi c-struct-pred "am_rt_struct_pred")
@@ -599,8 +599,8 @@
       "bc_max_strs" "code_str_arena_bytes" "bc_verify_scratch_bytes")
     0))
 
-;; Entrypoint: helpers first, then the apps that need whole turns.
-(def main () -> i64 (!io !ffi)
+;; Helpers share one private app; callback suites use their own process-local slots.
+(def- check-helpers () -> i64 (!io !ffi)
   (let* ((app (ec/fresh-app)) (ctx (ec/app-ctx app)))
     (check-fuel ctx)
     (check-rt-types ctx)
@@ -608,11 +608,16 @@
     (check-eq-freeze app ctx)
     (check-aot-helpers ctx)
     (fc/c-am-destroy app)
-    (check-vtable)
-    (check-update)
-    (check-measures)
-    (check-step-edges)
-    (check-snapshot)
-    (check-slab-config)
-    (print "[PASS] errpaths runtime")
     0))
+
+;; Seven independent groups; fork isolates the callback modes and their mutable ABI slots.
+(def- check-case ((k i64)) -> i64 (!io !ffi)
+  (cond ((fx= k 0) (check-helpers)) ((fx= k 1) (check-vtable)) ((fx= k 2) (check-update))
+        ((fx= k 3) (check-measures)) ((fx= k 4) (check-step-edges))
+        ((fx= k 5) (check-snapshot)) (t (check-slab-config))))
+
+;; Entrypoint runs independent whole-turn cases in private heaps and directories, preserving the final verdict.
+(def main () -> i64 (!io !ffi)
+  (ec/run-cases "runtime" 7 check-case)
+  (print "[PASS] errpaths runtime")
+  0)
