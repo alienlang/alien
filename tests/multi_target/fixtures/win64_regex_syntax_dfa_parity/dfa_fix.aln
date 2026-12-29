@@ -1,0 +1,286 @@
+;;; Regex DFA parity probe over forward and reversed programs.
+;;; Covers every exported symbol of regex_dfa reachable from outside the module.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(import regex_syntax :as sx)
+(import regex_dfa :as dfa)
+(import result :as r)
+(import str :as s)
+
+;; FNV-1a 32-bit step over one byte.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h (fxand b 255)) 16777619) 4294967295))
+
+;; FNV-1a 32 of a string's bytes.
+(def- fnv-str-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-str-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-str-from txt 0 2166136261))
+
+;; Fold one i32 as four little-endian bytes.
+(def- fnv-i32-1 ((h i64) (v i64)) -> i64
+  (fnv-step (fnv-step (fnv-step (fnv-step h (fxand v 255)) (fxand (fxshr v 8) 255)) (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255)))
+
+;; Fold an i32-vec slice from index i.
+(def- fnv32-from ((v &i32-vec) (i i64) (end i64) (h i64)) -> i64
+  (if (fx>= i end) h (fnv32-from v (fx+ i 1) end (fnv-i32-1 h (at v i)))))
+
+;; FNV-1a 32 over an i32-vec slice.
+(def- fnv32 ((v &i32-vec) (a i64) (b i64)) -> i64 (fnv32-from v a b 2166136261))
+
+;; Repeat byte b n times from acc as a string.
+(def- repb ((b i64) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repb b (fx- n 1) (cat acc (bytes-byte b)))))
+
+;; Closure-of-96 zero pre table.
+(def- pre0 () -> str (repb 0 256 ""))
+
+;; Setup refuses errors, never substitutes a default.
+(def- must ((x (r/Result sx/Compiled str))) -> sx/Compiled
+  (match x ((r/Ok v) v) ((r/Err e) (error (cat "setup: " e)))))
+
+;; DFA for a pattern that must compile.
+(def- dfa-of-prog ((p str)) -> dfa/Dfa
+  (dfa/dfa-of (must (sx/compile-pattern p))))
+
+;; One boolean as 1 or 0.
+(def- b01 ((b bool)) -> str (if b "1" "0"))
+
+;; Print one row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; Strbuf of repeat.
+(def- repstr ((body str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repstr body (fx- n 1) (cat acc body))))
+
+;; Sized DFA memory filled with sentinel, then set up.
+(def- setup-mem ((d dfa/Dfa)) -> !i32-vec
+  (dfa/dfa-setup d (i32-vec-make (fx+ (dfa/dfa-base) (dfa/dfa-words d)) 999) (dfa/dfa-base) t))
+
+;; Find result as end plus state plus row plus pos plus hash.
+(def- find-info ((d dfa/Dfa) (s str) (pos i64) (noempty bool)) -> str
+  (let* (((m0 !i32-vec) (setup-mem d))
+         ((m1 !i32-vec) (dfa/dfa-find d s m0 pos noempty)))
+    (cat (str (at m1 33)) ":" (str (at m1 30)) ":" (str (at m1 37)) ":" (str (at m1 38)) ":"
+         (str (at m1 39)) ":" (str (fnv32 m1 30 40)))))
+
+;; Match-start result as end plus state plus hash.
+(def- mstart-info ((d dfa/Dfa) (s str) (e i64) (lo i64)) -> str
+  (let* (((m0 !i32-vec) (setup-mem d))
+         ((m1 !i32-vec) (dfa/dfa-match-start d s m0 e lo)))
+    (cat (str (at m1 33)) ":" (str (at m1 30)) ":" (str (fnv32 m1 30 40)))))
+
+;; Fill case from sentinel memory.
+(def- fill-info ((n i64) (i i64) (end i64) (v i64)) -> str
+  (let* (((m0 !i32-vec) (i32-vec-make n 999))
+         ((m1 !i32-vec) (dfa/dfa-fill m0 i end v)))
+    (cat (str (fnv32 m1 0 n)) ":" (str (at m1 0)) ":" (str (fnv32 m1 1 5)))))
+
+;; Copy case from a distinct source into sentinel destination.
+(def- copy-info ((from i64) (to i64) (k i64)) -> str
+  (let* (((src !i32-vec) (put (put (put (put (i32-vec-make 8 0) 0 11) 1 20) 2 30) 3 40))
+         ((dst !i32-vec) (i32-vec-make 8 999))
+         ((d2 !i32-vec) (dfa/dfa-copy-from src dst from to k)))
+    (cat (str (fnv32 d2 0 8)) ":" (str (at d2 to)))))
+
+;; One-pass run in 20-word sentinel buffer as return plus slots 5..10 plus buffer hash.
+(def- onepass-run-full ((pat str) (m i64) (ng i64) (subj str) (best i64) (k i64) (st i64) (e i64)) -> str
+  (let* (((m0 !i32-vec) (i32-vec-make 20 777))
+         (op (dfa/onepass-compile (dfa-of-prog pat) m ng))
+         (m1 (if op (dfa/onepass-run op subj m0 best k st e) m0)))
+    (cat (str (at m1 2)) ":" (str (at m1 5)) ":" (str (at m1 6)) ":" (str (at m1 7)) ":" (str (at m1 8)) ":" (str (at m1 9)) ":" (str (at m1 10)) ":" (str (fnv32 m1 0 20)))))
+
+;; One-pass run in small sentinel buffer as return plus buffer hash.
+(def- onepass-run-small ((pat str) (m i64) (ng i64) (subj str) (best i64) (k i64) (st i64) (e i64) (memlen i64)) -> str
+  (let* (((m0 !i32-vec) (i32-vec-make memlen 777))
+         (op (dfa/onepass-compile (dfa-of-prog pat) m ng))
+         (m1 (if op (dfa/onepass-run op subj m0 best k st e) m0)))
+    (cat (str (at m1 2)) ":" (str (fnv32 m1 0 memlen)))))
+
+;; Constants and empty DFA plus setup headers.
+(def- emit-const () -> i64 !io
+  (progn
+    (emit "dfa.const.last" (str (dfa/dfa-last)))
+    (emit "dfa.const.stop" (str (dfa/dfa-stop)))
+    (emit "dfa.const.base" (str (dfa/dfa-base)))
+    (emit "dfa.empty.words" (str (dfa/dfa-words (dfa/dfa-empty))))
+    (emit "dfa.empty.len" (str (len (dfa/dfa-empty))))
+    (emit "dfa.words.ab+" (str (dfa/dfa-words (dfa-of-prog "ab+"))))
+    (emit "dfa.words.a" (str (dfa/dfa-words (dfa-of-prog "a"))))
+    (emit "dfa.words.digits" (str (dfa/dfa-words (dfa-of-prog "\\d+"))))
+    (emit "dfa.words.groups" (str (dfa/dfa-words (dfa-of-prog "(a)(b)"))))
+    (emit "dfa.words.anchor" (str (dfa/dfa-words (dfa-of-prog "^ab"))))
+    (emit "dfa.words.kind3" (str (dfa/dfa-words (dfa-of-prog "[a-c]+xyz"))))
+    (emit "dfa.words.literal" (str (dfa/dfa-words (dfa-of-prog "xyz123"))))
+    0))
+
+;; Setup guards break exactly one rule per row, read from a header word
+;; dfa-setup writes on accept (16 stays 999 on refuse).
+(def- emit-setup () -> i64 !io
+  (progn
+    (emit "dfa.setup.ok-header" (str (fnv32 (setup-mem (dfa-of-prog "ab+")) 16 40)))
+    (emit "dfa.setup.base-low" (str (at (dfa/dfa-setup (dfa-of-prog "ab+") (i32-vec-make (fx+ (dfa/dfa-base) (dfa/dfa-words (dfa-of-prog "ab+"))) 999) 95 t) 16)))
+    (emit "dfa.setup.base-high" (str (at (dfa/dfa-setup (dfa-of-prog "ab+") (i32-vec-make (fx- (fx+ (fx+ (dfa/dfa-base) 5000) (dfa/dfa-words (dfa-of-prog "ab+"))) 1) 999) (fx+ (dfa/dfa-base) 5000) t) 16)))
+    (emit "dfa.setup.small-mem" (str (at (dfa/dfa-setup (dfa-of-prog "ab+") (i32-vec-make 100 999) (dfa/dfa-base) t) 16)))
+    (emit "dfa.setup.need" (str (at (dfa/dfa-setup (dfa-of-prog "ab+") (i32-vec-make (fx+ (dfa/dfa-base) (dfa/dfa-words (dfa-of-prog "ab+"))) 999) (dfa/dfa-base) t) 16)))
+    (emit "dfa.setup.need-minus1" (str (at (dfa/dfa-setup (dfa-of-prog "ab+") (i32-vec-make (fx- (fx+ (dfa/dfa-base) (dfa/dfa-words (dfa-of-prog "ab+"))) 1) 999) (dfa/dfa-base) t) 16)))
+    (emit "dfa.fill.a" (fill-info 10 5 10 7))
+    (emit "dfa.fill.b" (fill-info 12 0 5 -3))
+    (emit "dfa.fill.empty" (fill-info 10 4 4 9))
+    (emit "dfa.fill.reversed" (fill-info 10 8 3 9))
+    0))
+
+;; Copy rows with distinct offsets and lengths.
+(def- emit-copy () -> i64 !io
+  (progn
+    (emit "dfa.copy.a" (copy-info 0 1 2))
+    (emit "dfa.copy.b" (copy-info 1 4 3))
+    (emit "dfa.copy.zero" (copy-info 0 1 0))
+    (emit "dfa.copy.neg" (copy-info 0 1 -1))
+    0))
+
+;; Find rows for distinct subjects and positions.
+(def- emit-find () -> i64 !io
+  (progn
+    (emit "dfa.find.ab-a" (find-info (dfa-of-prog "ab+") "xxabbxx" 0 nil))
+    (emit "dfa.find.ab-b" (find-info (dfa-of-prog "ab+") "ab" 0 nil))
+    (emit "dfa.find.ab-c" (find-info (dfa-of-prog "ab+") "zzz" 0 nil))
+    (emit "dfa.find.ab-d" (find-info (dfa-of-prog "ab+") "xxabbxx" 3 nil))
+    (emit "dfa.find.ab-e" (find-info (dfa-of-prog "ab+") "xxabbxx" 0 t))
+    (emit "dfa.find.anchor" (find-info (dfa-of-prog "^ab") "abxx" 0 nil))
+    (emit "dfa.find.anchor-off" (find-info (dfa-of-prog "^ab") "xxab" 0 nil))
+    (emit "dfa.find.digits" (find-info (dfa-of-prog "\\d+") "ab123cd" 0 nil))
+    (emit "dfa.find.pos-neg" (str (at (dfa/dfa-find (dfa-of-prog "ab+") "xxabb" (setup-mem (dfa-of-prog "ab+")) -1 nil) 33)))
+    (emit "dfa.find.pos-over" (str (at (dfa/dfa-find (dfa-of-prog "ab+") "xxabb" (setup-mem (dfa-of-prog "ab+")) 6 nil) 33)))
+    (emit "dfa.find.empty" (str (at (dfa/dfa-find (dfa/dfa-empty) "xxabb" (setup-mem (dfa/dfa-empty)) 0 nil) 33)))
+    (emit "dfa.find.smallmem" (str (at (dfa/dfa-find (dfa-of-prog "ab+") "xxabb" (i32-vec-make 100 999) 0 nil) 33)))
+    (emit "dfa.find.pos-len" (str (at (dfa/dfa-find (dfa-of-prog "ab+") "xxabb" (setup-mem (dfa-of-prog "ab+")) 5 nil) 33)))
+    (emit "dfa.find.mem-need" (str (at (let* (((m0 !i32-vec) (dfa/dfa-setup (dfa-of-prog "ab+") (i32-vec-make (fx+ (dfa/dfa-base) (dfa/dfa-words (dfa-of-prog "ab+"))) 999) (dfa/dfa-base) t)) ((r !i32-vec) (dfa/dfa-find (dfa-of-prog "ab+") "xxabb" m0 0 nil))) r) 33)))
+    (emit "dfa.find.mem-needminus1" (str (at (let* (((m0 !i32-vec) (dfa/dfa-setup (dfa-of-prog "ab+") (i32-vec-make (fx- (fx+ (dfa/dfa-base) (dfa/dfa-words (dfa-of-prog "ab+"))) 1) 999) (dfa/dfa-base) t)) ((r !i32-vec) (dfa/dfa-find (dfa-of-prog "ab+") "xxabb" m0 0 nil))) r) 33)))
+    0))
+
+;; Match-start rows and guards.
+(def- emit-mstart () -> i64 !io
+  (progn
+    (emit "dfa.mstart.a" (mstart-info (dfa-of-prog "ab+") "xxabbxx" 5 0))
+    (emit "dfa.mstart.b" (mstart-info (dfa-of-prog "\\d+") "ab123cd" 5 0))
+    (emit "dfa.mstart.c" (mstart-info (dfa-of-prog "ab+") "ab" 2 0))
+    (emit "dfa.mstart.lo-neg" (str (at (dfa/dfa-match-start (dfa-of-prog "ab+") "xxabb" (setup-mem (dfa-of-prog "ab+")) 5 -1) 33)))
+    (emit "dfa.mstart.e-lt-lo" (str (at (dfa/dfa-match-start (dfa-of-prog "ab+") "xxabb" (setup-mem (dfa-of-prog "ab+")) 3 5) 33)))
+    (emit "dfa.mstart.e-over" (str (at (dfa/dfa-match-start (dfa-of-prog "ab+") "xxabb" (setup-mem (dfa-of-prog "ab+")) 9 0) 33)))
+    (emit "dfa.mstart.empty" (str (at (dfa/dfa-match-start (dfa/dfa-empty) "xxabb" (setup-mem (dfa/dfa-empty)) 3 0) 33)))
+    (emit "dfa.mstart.e-len" (str (at (dfa/dfa-match-start (dfa-of-prog "ab+") "xxabb" (setup-mem (dfa-of-prog "ab+")) 5 0) 33)))
+    (emit "dfa.mstart.e-lenplus1" (str (at (dfa/dfa-match-start (dfa-of-prog "ab+") "xxabb" (setup-mem (dfa-of-prog "ab+")) 6 0) 33)))
+    (emit "dfa.mstart.mem-need" (str (at (let* (((m0 !i32-vec) (dfa/dfa-setup (dfa-of-prog "ab+") (i32-vec-make (fx+ (dfa/dfa-base) (dfa/dfa-words (dfa-of-prog "ab+"))) 999) (dfa/dfa-base) t)) ((r !i32-vec) (dfa/dfa-match-start (dfa-of-prog "ab+") "xxabb" m0 5 0))) r) 33)))
+    (emit "dfa.mstart.mem-needminus1" (str (at (let* (((m0 !i32-vec) (dfa/dfa-setup (dfa-of-prog "ab+") (i32-vec-make (fx- (fx+ (dfa/dfa-base) (dfa/dfa-words (dfa-of-prog "ab+"))) 1) 999) (dfa/dfa-base) t)) ((r !i32-vec) (dfa/dfa-match-start (dfa-of-prog "ab+") "xxabb" m0 5 0))) r) 33)))
+    0))
+
+;; Yes-no rows.
+(def- emit-yesno () -> i64 !io
+  (progn
+    (emit "dfa.yesno.find" (b01 (dfa/dfa-yes-no (dfa-of-prog "ab+") "xxabb" nil)))
+    (emit "dfa.yesno.miss" (b01 (dfa/dfa-yes-no (dfa-of-prog "ab+") "xxzzz" nil)))
+    (emit "dfa.yesno.full" (b01 (dfa/dfa-yes-no (dfa-of-prog "ab+") "abb" t)))
+    (emit "dfa.yesno.fullmiss" (b01 (dfa/dfa-yes-no (dfa-of-prog "ab+") "xxabb" t)))
+    (emit "dfa.yesno.from" (b01 (dfa/dfa-yes-no-from (dfa-of-prog "ab+") "xxab" 2 nil)))
+    (emit "dfa.yesno.frommiss" (b01 (dfa/dfa-yes-no-from (dfa-of-prog "ab+") "xxab" 3 nil)))
+    (emit "dfa.yesno.fromfull" (b01 (dfa/dfa-yes-no-from (dfa-of-prog "ab+") "xxab" 2 t)))
+    (emit "dfa.yesno.empty" (b01 (dfa/dfa-yes-no (dfa/dfa-empty) "xxab" nil)))
+    (emit "dfa.yesno.fromneg" (b01 (dfa/dfa-yes-no-from (dfa-of-prog "ab+") "xxab" -1 nil)))
+    (emit "dfa.yesno.fromover" (b01 (dfa/dfa-yes-no-from (dfa-of-prog "ab+") "xxab" 9 nil)))
+    (emit "dfa.yesno.fromfullpos" (b01 (dfa/dfa-yes-no-from (dfa-of-prog "ab+") "xxab" 1 t)))
+    (emit "dfa.yesno.from-len" (b01 (dfa/dfa-yes-no-from (dfa-of-prog "a*") "a" 1 nil)))
+    (emit "dfa.yesno.from-lenplus1" (b01 (dfa/dfa-yes-no-from (dfa-of-prog "a*") "a" 2 nil)))
+    0))
+
+;; Byte-pair rows and guards.
+(def- emit-bytepair () -> i64 !io
+  (progn
+    (emit "dfa.bytepair.hit" (str (dfa/dfa-find-byte-pair "xxabyyab" 0 8 97 98 1)))
+    (emit "dfa.bytepair.miss" (str (dfa/dfa-find-byte-pair "xxabyyab" 0 8 97 98 2)))
+    (emit "dfa.bytepair.miss-spaced" (str (dfa/dfa-find-byte-pair "za b z" 0 6 122 98 1)))
+    (emit "dfa.bytepair.fromneg" (str (dfa/dfa-find-byte-pair "xxabyyab" -1 8 97 98 1)))
+    (emit "dfa.bytepair.fromge" (str (dfa/dfa-find-byte-pair "xxabyyab" 8 8 97 98 1)))
+    (emit "dfa.bytepair.nover" (str (dfa/dfa-find-byte-pair "xxabyyab" 0 9 97 98 1)))
+    (emit "dfa.bytepair.delta-high" (str (dfa/dfa-find-byte-pair "xxabyyab" 0 8 97 98 8)))
+    (emit "dfa.bytepair.delta-low" (str (dfa/dfa-find-byte-pair "xxabyyab" 0 8 97 98 -8)))
+    (emit "dfa.bytepair.b1-over" (str (dfa/dfa-find-byte-pair "xxabyyab" 0 8 300 98 1)))
+    (emit "dfa.bytepair.b2-under" (str (dfa/dfa-find-byte-pair "xxabyyab" 0 8 97 -1 1)))
+    (emit "dfa.bytepair.b255" (str (dfa/dfa-find-byte-pair (cat "a" (bytes-byte 255) "b") 0 3 255 98 1)))
+    0))
+
+;; Kind3 and back-prefix rows and guards.
+(def- emit-kind () -> i64 !io
+  (progn
+    (emit "dfa.kind3.hit" (str (dfa/dfa-find-kind3 "xxabyyab" "ab" 97 (pre0) 0 8 0 -1 -1)))
+    (emit "dfa.kind3.miss" (str (dfa/dfa-find-kind3 "xxzzzzzzzz" "ab" 97 (pre0) 0 10 0 -1 -1)))
+    (emit "dfa.kind3.hit2" (str (dfa/dfa-find-kind3 "xxabyyab" "ab" 97 "" 0 8 0 -1 -1)))
+    (emit "dfa.kind3.fromneg" (str (dfa/dfa-find-kind3 "xxabyyab" "ab" 97 (pre0) -1 8 0 -1 -1)))
+    (emit "dfa.kind3.nneg" (str (dfa/dfa-find-kind3 "xxabyyab" "ab" 97 (pre0) 0 -1 0 -1 -1)))
+    (emit "dfa.kind3.nover" (str (dfa/dfa-find-kind3 "xxabyyab" "ab" 97 (pre0) 0 9 0 -1 -1)))
+    (emit "dfa.kind3.fromge" (str (dfa/dfa-find-kind3 "xxabyyab" "ab" 97 (pre0) 8 8 0 -1 -1)))
+    (emit "dfa.kind3.b1mix" (str (dfa/dfa-find-kind3 "xxabyyab" "ab" 300 (pre0) 0 8 0 -1 -1)))
+    (emit "dfa.kind3.mnneg" (str (dfa/dfa-find-kind3 "xxabyyab" "ab" 97 (pre0) 0 8 -1 -1 -1)))
+    (emit "dfa.kind3.preshort" (str (dfa/dfa-find-kind3 "xxabyyab" "ab" 97 (repstr "q" 100 "") 0 8 0 -1 -1)))
+    (emit "dfa.kind3.pre255" (str (dfa/dfa-find-kind3 "xxabyyab" "ab" 97 (repstr "q" 255 "") 0 8 0 -1 -1)))
+    (emit "dfa.backpre.a" (str (dfa/dfa-back-prefix "xxabyyab" (pre0) 5 0)))
+    (emit "dfa.backpre.b" (str (dfa/dfa-back-prefix "xxabyyab" (pre0) 2 0)))
+    (emit "dfa.backpre.neg" (str (dfa/dfa-back-prefix "xxabyyab" (pre0) 5 -1)))
+    (emit "dfa.backpre.klt" (str (dfa/dfa-back-prefix "xxabyyab" (pre0) 2 5)))
+    (emit "dfa.backpre.over" (str (dfa/dfa-back-prefix "xxabyyab" (pre0) 9 0)))
+    (emit "dfa.backpre.short" (str (dfa/dfa-back-prefix "xxabyyab" (repstr "q" 100 "") 5 0)))
+    (emit "dfa.backpre.pre255" (str (dfa/dfa-back-prefix "xxabyyab" (repstr "q" 255 "") 5 0)))
+    0))
+
+;; One-pass compile and run rows.
+(def- emit-onepass () -> i64 !io
+  (progn
+    (emit "dfa.onepass.ok" (b01 (not (null (dfa/onepass-compile (dfa-of-prog "(a)") 6 1)))))
+    (emit "dfa.onepass.ng0" (b01 (null (dfa/onepass-compile (dfa-of-prog "ab+") 10 0))))
+    (emit "dfa.onepass.ngbig" (b01 (null (dfa/onepass-compile (dfa-of-prog "ab+") 10 8))))
+    (emit "dfa.onepass.mbig" (b01 (null (dfa/onepass-compile (dfa-of-prog "ab+") 129 1))))
+    (emit "dfa.onepass.assert" (b01 (null (dfa/onepass-compile (dfa-of-prog "^ab+") 10 1))))
+    (emit "dfa.onepass.ok2" (b01 (not (null (dfa/onepass-compile (dfa-of-prog "(a)(b+)") 10 2)))))
+    (emit "dfa.onepass.ng7" (b01 (not (null (let* ((c (must (sx/compile-pattern "(a)(b)(c)(d)(e)(f)(g)"))) (d (dfa/dfa-of c)) (m (sx/prog-m (sx/compiled-fwd c)))) (dfa/onepass-compile d m 7))))))
+    0))
+
+;; One-pass run rows and guards.
+(def- emit-onepass-run () -> i64 !io
+  (progn
+    (emit "dfa.onepass-run.ok" (str (at (let* (((m0 !i32-vec) (i32-vec-make 20 0)) (op (dfa/onepass-compile (dfa-of-prog "(a)") 6 1))) (if op (dfa/onepass-run op "a" m0 5 4 0 1) m0)) 2)))
+    (emit "dfa.onepass-run.best0" (str (at (let* (((m0 !i32-vec) (i32-vec-make 20 0)) (op (dfa/onepass-compile (dfa-of-prog "(a)") 6 1))) (if op (dfa/onepass-run op "a" m0 0 4 0 1) m0)) 2)))
+    (emit "dfa.onepass-run.bestneg" (str (at (let* (((m0 !i32-vec) (i32-vec-make 20 0)) (op (dfa/onepass-compile (dfa-of-prog "(a)") 6 1))) (if op (dfa/onepass-run op "a" m0 -1 4 0 1) m0)) 2)))
+    (emit "dfa.onepass-run.k1" (str (at (let* (((m0 !i32-vec) (i32-vec-make 20 0)) (op (dfa/onepass-compile (dfa-of-prog "(a)") 6 1))) (if op (dfa/onepass-run op "a" m0 5 1 0 1) m0)) 2)))
+    (emit "dfa.onepass-run.stneg" (str (at (let* (((m0 !i32-vec) (i32-vec-make 20 0)) (op (dfa/onepass-compile (dfa-of-prog "(a)") 6 1))) (if op (dfa/onepass-run op "a" m0 5 4 -1 1) m0)) 2)))
+    (emit "dfa.onepass-run.elt" (str (at (let* (((m0 !i32-vec) (i32-vec-make 20 0)) (op (dfa/onepass-compile (dfa-of-prog "(a)") 6 1))) (if op (dfa/onepass-run op "a" m0 5 4 1 0) m0)) 2)))
+    (emit "dfa.onepass-run.eover" (str (at (let* (((m0 !i32-vec) (i32-vec-make 20 0)) (op (dfa/onepass-compile (dfa-of-prog "(a)") 6 1))) (if op (dfa/onepass-run op "a" m0 5 4 0 9) m0)) 2)))
+    (emit "dfa.onepass-run.full-a" (onepass-run-full "(a)" 6 1 "a" 5 4 0 1))
+    (emit "dfa.onepass-run.full-aabb" (onepass-run-full "(a+)(b+)" 11 2 "aabb" 5 6 0 4))
+    (emit "dfa.onepass-run.full-aacb" (onepass-run-full "(a+)(b+)" 11 2 "aacb" 5 6 0 4))
+    (emit "dfa.onepass-run.rej-bestneg" (onepass-run-full "(a)" 6 1 "a" -1 4 0 1))
+    (emit "dfa.onepass-run.rej-k1" (onepass-run-full "(a)" 6 1 "a" 5 1 0 1))
+    (emit "dfa.onepass-run.rej-k3" (onepass-run-full "(a)" 6 1 "a" 5 3 0 1))
+    (emit "dfa.onepass-run.rej-stneg" (onepass-run-full "(a)" 6 1 "a" 5 4 -1 1))
+    (emit "dfa.onepass-run.rej-elt" (onepass-run-full "(a)" 6 1 "a" 5 4 1 0))
+    (emit "dfa.onepass-run.e-lenplus1" (onepass-run-full "(a)" 6 1 "a" 5 4 0 2))
+    (emit "dfa.onepass-run.mem-exact" (onepass-run-small "(a)" 6 1 "a" 5 4 0 1 9))
+    (emit "dfa.onepass-run.mem-short" (onepass-run-small "(a)" 6 1 "a" 5 4 0 1 8))
+    (emit "dfa.onepass-run.rej-aabb-elt" (onepass-run-full "(a+)(b+)" 11 2 "aabb" 5 6 4 0))
+    0))
+
+;; Main probe.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit-const)
+    (emit-setup)
+    (emit-copy)
+    (emit-find)
+    (emit-mstart)
+    (emit-yesno)
+    (emit-bytepair)
+    (emit-kind)
+    (emit-onepass)
+    (emit-onepass-run)
+    (print "complete")
+    0))
