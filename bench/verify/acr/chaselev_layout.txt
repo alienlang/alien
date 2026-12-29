@@ -27,6 +27,8 @@ rt_acr_actor_finish calls rt_acr_old_free p=tc.old-start x1 unix
 rt_acr_all_trim_due calls rt_acr_nur_trim_due x1 unix
 rt_acr_all_trim_due calls rt_acr_old_trim_due x1 unix
 rt_acr_alloc_actor_region calls rt_acr_win_alloc_tc x1 windows
+rt_acr_alloc_actor_region frees &acr_slab_lock x9 unix
+rt_acr_alloc_actor_region takes &acr_slab_lock x5 unix
 rt_acr_ctrl_worker_entry calls rt_acr_node_drop_fd_locked with no lock seen x1 unix
 rt_acr_ctrl_worker_entry frees &acr_ctrl_q_lock x1 unix
 rt_acr_ctrl_worker_entry frees [[&acr_ctrl_q_head]+16] x1 unix
@@ -215,8 +217,8 @@ rt_acr_lib_drain_old_mags OldMag+8 store arg:tc [<6]x16 x1 unix
 rt_acr_lib_shutdown_poisoned frees &rt_lib_lifecycle_lock without holding it x1 android-a64,apple,object-a64,object-x64
 rt_acr_lib_shutdown_poisoned frees &rt_lib_lifecycle_lock x2 android-a64,apple,object-a64,object-x64
 rt_acr_lib_shutdown_poisoned takes &rt_lib_lifecycle_lock x1 android-a64,apple,object-a64,object-x64
-rt_acr_lib_stop_threads calls rt_acr_lib_drain_nur_mags tc=[[&acr_lib_thr_tab]+24]|[[&acr_lib_thr_tab]+40]|[[&acr_lib_thr_tab]+56]|[[&acr_lib_thr_tab]+72]|[[&acr_lib_thr_tab]+8]|[[&acr_lib_thr_tab][*]] x1 android-a64,darwin-a64,object-x64(lib lib+otel) ios-a64,ios-sim-a64
-rt_acr_lib_stop_threads calls rt_acr_lib_drain_old_mags tc=[[&acr_lib_thr_tab]+24]|[[&acr_lib_thr_tab]+40]|[[&acr_lib_thr_tab]+56]|[[&acr_lib_thr_tab]+72]|[[&acr_lib_thr_tab]+8]|[[&acr_lib_thr_tab][*]] x1 android-a64,darwin-a64,object-x64(lib lib+otel) ios-a64,ios-sim-a64
+rt_acr_lib_stop_threads calls rt_acr_lib_drain_nur_mags tc=[[&acr_lib_thr_tab]+24]|[[&acr_lib_thr_tab]+40]|[[&acr_lib_thr_tab]+56]|[[&acr_lib_thr_tab]+72]|[[&acr_lib_thr_tab]+8]|[[&acr_lib_thr_tab][*]] x1 android-a64,darwin-a64,object-x64(lib) ios-a64,ios-sim-a64
+rt_acr_lib_stop_threads calls rt_acr_lib_drain_old_mags tc=[[&acr_lib_thr_tab]+24]|[[&acr_lib_thr_tab]+40]|[[&acr_lib_thr_tab]+56]|[[&acr_lib_thr_tab]+72]|[[&acr_lib_thr_tab]+8]|[[&acr_lib_thr_tab][*]] x1 android-a64,darwin-a64,object-x64(lib) ios-a64,ios-sim-a64
 rt_acr_mlane_append_chain calls rt_acr_mbox_append_imm_locked with no lock seen x1 unix
 rt_acr_node_conn_loop calls rt_w2p_cpend_claim x1 unix
 rt_acr_node_connect calls rt_acr_ensure_sched x1 unix
@@ -334,12 +336,12 @@ rt_acr_par_spawn_green takes [&acr_workers_ptr][*]x256 x1 unix
 rt_acr_park_evac calls rt_acr_nursery_unspill x1 unix
 rt_acr_park_wait_io ClBot ge clCap x2 unix
 rt_acr_park_wait_io ClBot gt [..+128000] x3 linux(no-reactor)
-rt_acr_park_wait_io ClBot gt [..+128000] x4 android-a64,apple,object-a64,object-x64 linux(plain)
+rt_acr_park_wait_io ClBot gt [..+128000] x4 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_park_wait_io ClBot gt [..+130440] x2 unix
 rt_acr_park_wait_io ClBot le [..+127936] x1 unix
-rt_acr_park_wait_io ClBot le [..+130440] x1 android-a64,apple,object-a64,object-x64 linux(plain)
+rt_acr_park_wait_io ClBot le [..+130440] x1 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_park_wait_io ClBot load [[tc+122896]+48] x7 linux(no-reactor)
-rt_acr_park_wait_io ClBot load [[tc+122896]+48] x9 android-a64,apple,object-a64,object-x64 linux(plain)
+rt_acr_park_wait_io ClBot load [[tc+122896]+48] x9 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_park_wait_io ClBot load-acq [[tc+122896]+48] x1 unix
 rt_acr_park_wait_io ClBot lt clCap x2 unix
 rt_acr_park_wait_io ClBot store [[tc+122896]+48] x2 unix
@@ -348,11 +350,11 @@ rt_acr_park_wait_io ClBot sub [..+130440] x2 unix
 rt_acr_park_wait_io ClBuf load [[tc+122896]+48] [&clMask]x8 x1 unix
 rt_acr_park_wait_io ClBuf store [[tc+122896]+48] [&clMask]x8 x2 unix
 rt_acr_park_wait_io ClCtop load [[tc+122896]+48] x4 linux(no-reactor)
-rt_acr_park_wait_io ClCtop load [[tc+122896]+48] x5 android-a64,apple,object-a64,object-x64 linux(plain)
+rt_acr_park_wait_io ClCtop load [[tc+122896]+48] x5 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_park_wait_io ClCtop store [[tc+122896]+48] x4 unix
-rt_acr_park_wait_io ClSkipEp store [[tc+122896]+48] x1 android-a64,apple,object-a64,object-x64 linux(plain)
+rt_acr_park_wait_io ClSkipEp store [[tc+122896]+48] x1 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_park_wait_io ClSplit load [[tc+122896]+48] x6 linux(no-reactor)
-rt_acr_park_wait_io ClSplit load [[tc+122896]+48] x7 android-a64,apple,object-a64,object-x64 linux(plain)
+rt_acr_park_wait_io ClSplit load [[tc+122896]+48] x7 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_park_wait_io ClSplit lt [..+130432] x1 unix
 rt_acr_park_wait_io ClSplit store-rel [[tc+122896]+48] x3 unix
 rt_acr_park_wait_io ClTop cas sc [[tc+122896]+48] x1 unix
@@ -360,16 +362,16 @@ rt_acr_park_wait_io ClTop eq [..+130432] x1 unix
 rt_acr_park_wait_io ClTop ge [..+128000]|[..+128000]+1|[..+128000]+2|[..+128000]+3|[..+128000]+4|[..+128000][*] x1 unix
 rt_acr_park_wait_io ClTop load-acq [[tc+122896]+48] x4 unix
 rt_acr_park_wait_io InboxHead eq 0 x3 linux(no-reactor)
-rt_acr_park_wait_io InboxHead eq 0 x4 android-a64,apple,object-a64,object-x64 linux(plain)
+rt_acr_park_wait_io InboxHead eq 0 x4 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_park_wait_io InboxHead load-acq [[tc+122896]+48] x3 linux(no-reactor)
-rt_acr_park_wait_io InboxHead load-acq [[tc+122896]+48] x4 android-a64,apple,object-a64,object-x64 linux(plain)
+rt_acr_park_wait_io InboxHead load-acq [[tc+122896]+48] x4 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_park_wait_io calls rt_acr_show_private w=[tc+122896] holding [tc+122896] x2 linux(no-reactor)
-rt_acr_park_wait_io calls rt_acr_show_private w=[tc+122896] holding [tc+122896] x3 android-a64,apple,object-a64,object-x64 linux(plain)
+rt_acr_park_wait_io calls rt_acr_show_private w=[tc+122896] holding [tc+122896] x3 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_park_wait_io calls rt_acr_show_private w=[tc+122896] sometimes holding [tc+122896] x1 unix
 rt_acr_park_wait_io frees [tc+122896] x5 linux(no-reactor)
-rt_acr_park_wait_io frees [tc+122896] x7 android-a64,apple,object-a64,object-x64 linux(plain)
+rt_acr_park_wait_io frees [tc+122896] x7 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_park_wait_io frees arg:act+64 x2 windows
-rt_acr_park_wait_io takes [tc+122896] x10 android-a64,apple,object-a64,object-x64 linux(plain)
+rt_acr_park_wait_io takes [tc+122896] x10 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_park_wait_io takes [tc+122896] x6 linux(no-reactor)
 rt_acr_park_wait_io takes arg:act+64 x2 windows
 rt_acr_peer_runnext_locked ClSplit load-acq [[&acr_workers_ptr]+1072] x1 unix
@@ -917,10 +919,10 @@ rt_acr_worker_entry ClCtop load [arg:w+48] x15 unix
 rt_acr_worker_entry ClCtop load tc x2 unix
 rt_acr_worker_entry ClCtop store [arg:w+48] x21 unix
 rt_acr_worker_entry ClCtop store tc x3 unix
-rt_acr_worker_entry ClSkipEp eq 0 x1 android-a64,apple,object-a64,object-x64 linux(otel plain)
-rt_acr_worker_entry ClSkipEp load tc x1 android-a64,apple,object-a64,object-x64 linux(otel plain)
-rt_acr_worker_entry ClSkipEp ne 0 x1 android-a64,apple,object-a64,object-x64 linux(otel plain)
-rt_acr_worker_entry ClSkipEp store tc x1 android-a64,apple,object-a64,object-x64 linux(otel plain)
+rt_acr_worker_entry ClSkipEp eq 0 x1 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
+rt_acr_worker_entry ClSkipEp load tc x1 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
+rt_acr_worker_entry ClSkipEp ne 0 x1 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
+rt_acr_worker_entry ClSkipEp store tc x1 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_worker_entry ClSplit gt [[arg:w+48]+130440] x3 unix
 rt_acr_worker_entry ClSplit load [arg:w+48] x13 unix
 rt_acr_worker_entry ClSplit load tc x2 unix
@@ -945,17 +947,17 @@ rt_acr_worker_entry InboxHead load-acq tc x20 unix
 rt_acr_worker_entry InboxHead ne 0 x15 unix
 rt_acr_worker_entry calls rt_acr_free_actor_region x1 unix
 rt_acr_worker_entry calls rt_acr_inbox_drain tc=tc x5 unix
-rt_acr_worker_entry calls rt_acr_peer_runnext_locked sometimes holding arg:w+176 sometimes with no lock seen x1 linux(no-reactor otel+no-reactor)
-rt_acr_worker_entry calls rt_acr_peer_runnext_locked with no lock seen x1 linux(no-reactor otel+no-reactor)
-rt_acr_worker_entry calls rt_acr_peer_runnext_locked with no lock seen x2 android-a64,apple,object-a64,object-x64 linux(otel plain)
-rt_acr_worker_entry calls rt_acr_reap_actor act=0|[arg:w+8]|[l.alloca]|l.loadx|l.xchg|rt_acr_inbox_drain()|rt_acr_pop_ready()|rt_acr_try_steal() x1 android-a64,apple,object-a64,object-x64 linux(otel plain)
-rt_acr_worker_entry calls rt_acr_reap_actor act=0|[arg:w+8]|l.loadx|l.xchg|rt_acr_inbox_drain()|rt_acr_pop_ready()|rt_acr_try_steal() x1 linux(no-reactor otel+no-reactor)
+rt_acr_worker_entry calls rt_acr_peer_runnext_locked sometimes holding arg:w+176 sometimes with no lock seen x1 linux(no-reactor)
+rt_acr_worker_entry calls rt_acr_peer_runnext_locked with no lock seen x1 linux(no-reactor)
+rt_acr_worker_entry calls rt_acr_peer_runnext_locked with no lock seen x2 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
+rt_acr_worker_entry calls rt_acr_reap_actor act=0|[arg:w+8]|[l.alloca]|l.loadx|l.xchg|rt_acr_inbox_drain()|rt_acr_pop_ready()|rt_acr_try_steal() x1 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
+rt_acr_worker_entry calls rt_acr_reap_actor act=0|[arg:w+8]|l.loadx|l.xchg|rt_acr_inbox_drain()|rt_acr_pop_ready()|rt_acr_try_steal() x1 linux(no-reactor)
 rt_acr_worker_entry calls rt_acr_reap_actor act=[arg:w+88] x1 unix
 rt_acr_worker_entry calls rt_acr_runq_dec_locked w=arg:w holding arg:w x3 unix
 rt_acr_worker_entry calls rt_acr_show_private w=arg:w x2 unix
-rt_acr_worker_entry calls rt_acr_try_steal w=arg:w sometimes holding arg:w+176 x1 linux(no-reactor otel+no-reactor)
-rt_acr_worker_entry calls rt_acr_try_steal w=arg:w x2 linux(no-reactor otel+no-reactor)
-rt_acr_worker_entry calls rt_acr_try_steal w=arg:w x3 android-a64,apple,object-a64,object-x64 linux(otel plain)
+rt_acr_worker_entry calls rt_acr_try_steal w=arg:w sometimes holding arg:w+176 x1 linux(no-reactor)
+rt_acr_worker_entry calls rt_acr_try_steal w=arg:w x2 linux(no-reactor)
+rt_acr_worker_entry calls rt_acr_try_steal w=arg:w x3 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_worker_entry calls rt_acr_wake_sleeping_peer skip_w=arg:w x10 unix
 rt_acr_worker_entry calls rt_acr_win_dispatch act=rt_acr_win_idle()|rt_acr_win_pick() x1 windows
 rt_acr_worker_entry calls rt_acr_win_pick w=arg:w x1 windows
@@ -963,11 +965,12 @@ rt_acr_worker_entry fence sc x10 unix
 rt_acr_worker_entry frees [arg:w+88]+64 x1 unix
 rt_acr_worker_entry frees [arg:w+96]+64 x1 unix
 rt_acr_worker_entry frees arg:w x21 unix
-rt_acr_worker_entry frees arg:w+176 sometimes without holding it x3 linux(no-reactor otel+no-reactor)
-rt_acr_worker_entry frees arg:w+176 x3 linux(no-reactor otel+no-reactor)
+rt_acr_worker_entry frees arg:w+176 sometimes without holding it x3 linux(no-reactor)
+rt_acr_worker_entry frees arg:w+176 x3 linux(no-reactor)
 rt_acr_worker_entry takes [arg:w+88]+64 x2 unix
-rt_acr_worker_entry takes arg:w x17 unix
-rt_acr_worker_entry takes arg:w+176 x1 linux(no-reactor otel+no-reactor)
+rt_acr_worker_entry takes arg:w x17 unix(!cleanup)
+rt_acr_worker_entry takes arg:w x18 unix(cleanup)
+rt_acr_worker_entry takes arg:w+176 x1 linux(no-reactor)
 rt_fatal_str calls rt_win_bt_save x1 windows
 rt_w1s_rem_try_grow WinLedger eq tc x1 windows
 rt_w1s_rem_try_grow WinLedger load tc x1 windows
