@@ -13,6 +13,49 @@
   (import sync_test_responder :only (key-in-nib))
   (export g-malformed g-children g-batch-limit g-slices g-depth-16)
 
+  ;; A continuation page must start after its cursor. The row that set the cursor isn't a new row,
+  ;; while the next row completes the pull and makes the pass ask for fresh roots.
+  (def- g-cursor-replay () -> bool
+    (let* ((a (peer 3010)) (root (ft/prefix-root))
+           (ka (rg/unmix-pk (rg/make-mixedkey 0 5))) (kb (rg/unmix-pk (rg/make-mixedkey 0 10)))
+           (src (put1 (put1 (peer 3011) ka "a" 1.0 5000) kb "b" 2.0 5000))
+           (ra (cell src ka)) (rb (cell src kb))
+           (pull (reply a (start a 10) (roots (sum 2 9 9))))
+           (page (reply a pull (list (sy/AnsRows 1 root (list ra) t))))
+           (rep (match page ((sy/PassSendReq _ _ r _) r)
+                  (_ (error "FAIL: pull did not continue"))))
+           (next (lambda ((row sy/SyncRow)) -> sy/PassStep
+                   (reply rep page (list (sy/AnsRows 1 root (list row) nil))))))
+      (and (f/chk "first page sets the exact pull cursor"
+                  (equal (asks page)
+                         (list (sy/ReqRows 1 root t (rg/make-mixedkey 0 5)))))
+           (f/chk "row after the pull cursor completes the pull"
+                  (equal (asks (next rb)) (list (sy/ReqRoots))))
+           (f/want "row at the pull cursor is a protocol error" 8 (failed (next ra))))))
+
+  ;; An otherwise valid answer under another schema doesn't belong to the pass. The manager must
+  ;; leave the pass alive, so the same answer under the requested schema can still finish it.
+  (def- g-schema-answer-ignored ((h sy/SyncMsgHdr) (r sy/SyncReplica)) -> bool
+    (let* ((own (lambda ((tid i64)) -> (pair i64 ft/FpSummary)
+                  (cons tid (f/must "root" (sy/sync-replica-root-summary r tid)))))
+           (its (list (sy/AnsRoots (list (own 1) (own 2)))))
+           (other-fp (f/copies 65 32))
+           (foreign (sy/make-syncmsghdr (sy/syncmsghdr-version h) (sy/syncmsghdr-group-id h)
+                                        other-fp (sy/syncmsghdr-pass-id h)
+                                        (sy/syncmsghdr-req-seq h)))
+           (answer (lambda ((m sy/SyncManager) (hdr sy/SyncMsgHdr))
+                       -> (pair sy/SyncManager (? sy/PassStep))
+                     (sy/sync-mgr-on-resp m r "p" (sy/make-syncresp hdr (sy/RespOk) its) 5000)))
+           (wrong (answer (car (mgr-start (sy/sync-mgr-empty) r "p" 77 10)) foreign))
+           (right (answer (car wrong) h)))
+      (and (f/chk "foreign schema fingerprint really differs"
+                  (not (equal other-fp (sy/syncmsghdr-schema-fp h))))
+           (f/chk "an answer under another schema is ignored" (null (cdr wrong)))
+           (f/want "passes after another schema" 1 (sy/sync-mgr-count (car wrong)))
+           (f/chk "the requested schema then finishes the pass"
+                  (match (cdr right) ((sy/PassDone _ _ _) t) (_ nil)))
+           (f/want "passes after the requested schema" 0 (sy/sync-mgr-count (car right))))))
+
   ;; Group 3b: the requester refuses malformed root, key, slice and push answers, and descends when a leaf has too many keys.
   (def g-malformed () -> bool
     (let* ((r (put1 (peer 3002) 1 "c1" 1.0 5000)) (st0 (start r 20)) (root (ft/prefix-root))
@@ -20,7 +63,8 @@
            (slice (reply r keys (list (sy/AnsKeys 1 root nil (list e5)))))
            (pk (match (nth 1 (asks slice)) ((sy/ReqRowsFor _ ps) (car ps)) (_ (error "FAIL: no slice"))))
            (absent (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent pk)) t)))
-      (and (rejects "roots" r st0
+      (and (g-cursor-replay)
+           (rejects "roots" r st0
              (list (cons "digest without rows" (roots (sum 0 1 1)))
                    (cons "wrong order" (list (sy/AnsRoots (list (cons 2 (ft/fpsummary-empty))
                                                                      (cons 1 (sum 2 9 9))))))
@@ -29,8 +73,11 @@
            (f/want "capacity exceeded" 16 (failed (reply-status r st0 (sy/RespCapacityExceeded) nil)))
            (f/want "schema mismatch" 9
              (failed (reply-status r st0 (sy/RespSchemaMismatch "fp") nil)))
+           (f/want "two distinct ascending keys are accepted" 0
+                   (failed (reply r keys (list (sy/AnsKeys 1 root nil (list e5 e10))))))
            (rejects "keys" r keys
-             (list (cons "unsorted" (list (sy/AnsKeys 1 root nil (list e10 e5))))
+             (list (cons "duplicate key" (list (sy/AnsKeys 1 root nil (list e5 e5))))
+                   (cons "unsorted" (list (sy/AnsKeys 1 root nil (list e10 e5))))
                    (cons "65 entries" (list (sy/AnsKeys 1 root nil
                                                         (f/tabulate 1 65 (lambda ((i i64)) -> ft/LeafEntry (leaf i 1 i))))))
                    (cons "key not of mixed key" (list (sy/AnsKeys 1 root nil
@@ -65,6 +112,7 @@
                   (null (cdr (sy/sync-mgr-on-resp (car (mgr-start (sy/sync-mgr-empty) r "p" 77 10)) r "p"
                                                   (sy/make-syncresp foreign (sy/RespOk) (list (sy/AnsRoots nil))) 5000))))
            (version-ignored-p h0 r)
+           (g-schema-answer-ignored h0 r)
            (rejects "children" r st1 (list (cons "15 of 16" (list (sy/AnsChildren 1 root (empties 15))))
                                            (cons "retry of the first item" (list (sy/AnsRetry 2 1 root)))))
            (rejects "children" r two
