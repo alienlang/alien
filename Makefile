@@ -5626,10 +5626,12 @@ $(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_BUILD)/
 test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS) build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/aln/test_aln_tools.aln build/aln "$(ALN_TOOLS_RECSYS)" "$(abspath $(ML_RT_BUILD))" "$(ALN_TOOLS_COMPILER)"
 
-# Fast (<1s) check that compiler/web/multi_target tests and Lean proofs are wired with zero orphans or verify: duplicates.
+# Fast (about 5 s) check that compiler/web/multi_target tests and Lean proofs are wired with zero orphans or verify: duplicates,
+# and that the crypto coverage manifest lists every export and extracted root (about 3 s of it, no Lean).
 check-test-hygiene: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/acr tools/scripts/check-test-hygiene.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/tool_inputs_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/crypto/test-crypto-mutants.aln --coverage-only
 
 # Pure-Alien end-to-end verification of tools/repo-template/ (hook install, valid push, and all fail-closed checks).
 test-repo-template: build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-test

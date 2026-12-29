@@ -208,7 +208,7 @@ root-group|QuicKeyUpdateExtracted|probed|sku-can-initiate-phase-ok,sku-can-initi
 helper|P256Extracted|lib/secret_mods/crypto_p256.aln|borrow52|probed|borrow52|wave-a-sliced-borrow-helper-under-p256-extracted
 helper|TlsQuicKeyScheduleExtracted|lib/acr_tls_mods/acr_quic_wire.aln|ranges-has|probed|ranges-has|wave-a-sliced-interval-helper-under-tls-quic-extracted
 
-# --- Production (export ...) Inventory Across All 22 Source Files ---
+# --- Production (export ...) Inventory Across All 23 Source Files ---
 export-group|lib/acr_tls_mods/acr_quic_crypto.aln|probed|quic-aead-conf-limit|wave-e-live-semantic-mutant|quic-aead-conf-limit
 export-group|lib/acr_tls_mods/acr_quic_crypto.aln|probed|quic-aead-integ-limit|wave-f-live-semantic-mutant|quic-aead-integ-limit
 export-group|lib/acr_tls_mods/acr_quic_crypto.aln|probed|quic-key-len|wave-g-live-semantic-mutant|quic-key-len
@@ -364,6 +364,7 @@ export-group|lib/acr_tls_mods/acr_tls.aln|out-of-scope-non-extracted|tests/crypt
 export-group|lib/acr_tls_mods/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-tls-read-ahead,acr-tls-record-limit,acr-tls-accept,acr-tls-accept-opts,acr-tls-accept-fd
 export-group|lib/acr_tls_mods/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-tls-read,acr-tls-write,acr-tls-write-deadline,acr-tls-write-and-close-notify
 export-group|lib/acr_tls_mods/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-tls-close,acr-tls-close-notify,acr-tls-scrub,acr-tls-close-scrub,acr-tls-session-secrets
+export-group|lib/acr_tls_mods/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-tls-release-unspent,acr-tls-abort!,acr-tls-duplex-abort!
 export-group|lib/acr_tls_mods/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-tls-dir-slots,TLSServerCfg,acr-tls-server-cfg-opts,acr-tls-accept-fd-opts
 export-group|lib/acr_tls_mods/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-tls-key-update,acr-tls-update-owed,acr-tls-cipher,acr-tls-alpn,acr-tls-peer-cert
 export-group|lib/acr_tls_mods/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-tls-resumed,acr-tls-take-ticket,acr-https-start,acr-https-port,acr-https-stop
