@@ -446,6 +446,9 @@
 ;;;         depth and item budgets) and integer / byte-string emitters (same modes as ini_checked), again under
 ;;;         --check-contracts at -O1/-O2, plus allocation bounds over 10,000 passes with reused buffers and over
 ;;;         calls that build their own buffer, and 100 KB texts under wide budgets with a heap cap of 1 MiB.
+;;;   punycode_checked RFC 3492 Punycode / IDNA A-label strict validator and canonical UTF-8 codec,
+;;;         all native modes, --check-contracts at -O1/-O2, AArch64, compact Wasm32,
+;;;         zero-byte allocation delta at -O1/-O2/-Os across 10k success/refusal calls and 88 scratch-library mutants.
 ;;;   xml_checked xml_checked XML 1.0 well-formedness and resource-limit validator and canonical escaping
 ;;;         encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under
 ;;;         qemu-aarch64, and Wasm32 compact), plus the scaling of its duplicate-attribute check.
@@ -2118,6 +2121,7 @@
     ((equal name "parquet_checked") '(("13600" "gc-probe-small") ("1360000" "gc-probe-large")))
     ((equal name "pdf_checked") '(("329" "gc-probe-warm") ("3290329" "gc-probe-hot")))
     ((equal name "jpeg_checked") '(("146" "probe-zero-alloc-1") ("146000" "probe-zero-alloc-1000")))
+    ((equal name "punycode_checked") '(("0" "gc-probe" "--args" "(1)") ("0" "gc-probe" "--args" "(9999)")))
     ((equal name "bencode_checked") '(("\"BENCODE_GC_OK\"" "gc-probe-0") ("\"BENCODE_GC_OK\"" "gc-probe-10000")))
     ((equal name "dotenv_checked") '(("0" "gc-probe" "--args" "(1)") ("0" "gc-probe" "--args" "(9999)")))
     ((equal name "base58_checked") '(("93" "gc-probe" "--args" "(1)") ("929907" "gc-probe" "--args" "(9999)") ("0" "gc-probe-loop") ("0" "gc-probe-large-loop") ("0" "gc-probe-large")))
@@ -4498,6 +4502,192 @@
                     "logfmt_checked 0 vs 10k warm calls GC64K zero-alloc: alloc0=" (str a0)
                     ", alloc10k=" (str a10)))
         (if ok (cons (fx+ (car t1) 1) (cdr t1)) (cons (car t1) (fx+ (cdr t1) 1)))))))
+
+;; Exact production-source faults; each needle must occur once and compile successfully.
+(def- punycode-faults () -> (list (list str))
+  (list
+    (list "initial-n" "128 0 72 basic basic basic xn" "129 0 72 basic basic basic xn")
+    (list "initial-bias" "128 0 72 basic basic basic xn" "128 0 108 basic basic basic xn")
+    (list "tmin" "((fx<= k bias) 1)" "((fx<= k bias) 2)")
+    (list "tmax" "((fx>= (fx- k bias) 26) 26)" "((fx>= (fx- k bias) 25) 25)")
+    (list "skew" "(fx+ k (fx/ (fx* 36 d) (fx+ d 38)))" "(fx+ k (fx/ (fx* 36 d) (fx+ d 39)))")
+    (list "damp" "(if first 700 2)" "(if first 70 2)")
+    (list "adapt-divisor" "(adapt-loop (fx/ d 35)" "(adapt-loop (fx/ d 34)")
+    (list "adapt-456" "(fx> d 455)" "(fx> d 456)")
+    (list "decoder-position-zero" "(let ((nn (fx+ n (fx/ ni out))) (at (fxmod ni out)))"
+          "(let ((nn (fx+ n (fx/ ni out))) (at 0))")
+    (list "encoder-delimiter-zero" "(if (fx> basic 0) 1 0) f 0 end" "0 f 0 end")
+    (list "encoder-delimiter-one" "(if (fx> basic 0) 1 0) f 0 end" "1 f 0 end")
+    (list "overflow-i*w" "(fx> d (fx/ (fx- 1152921504606846975 i) w)) (fail m -5 p)"
+          "nil (fail m -5 p)")
+    (list "overflow-n" "(fx> (fx/ ni out) (fx- 1152921504606846975 n)) (fail m -5 p)"
+          "nil (fail m -5 p)")
+    (list "ldh-z" "(fx<= (lower b) 122)" "(fx< (lower b) 122)")
+    (list "ldh-brace" "(fx<= (lower b) 122)" "(fx<= (lower b) 123)")
+    (list "encoder-input-budget" "((fx> (fx- e s) ml) (fail m -2 (fx+ s ml)))"
+          "((fx> (fx- e s) ml) (fail m -2 e))")
+    (list "adapt-first" "(adapt (fx- ni old) out (fx= cnt basic)) out (fx+ bytes" "(adapt (fx- ni old) out nil) out (fx+ bytes")
+    (list "adapt-delta" "(adapt (fx- ni old) out (fx= cnt basic)) out (fx+ bytes" "(adapt ni out (fx= cnt basic)) out (fx+ bytes")
+    (list "scalar-limit" "(fx> nn 1114111)" "(fx> nn 1114110)")
+    (list "surrogate-low" "(fx>= nn 55296)" "(fx>= nn 55297)")
+    (list "surrogate-high" "(fx<= nn 57343)" "(fx<= nn 57342)")
+    (list "scalar-budget" "((fx>= cnt limit) (fail m -8 p))\n                         ((fx> (width nn)" "((fx> cnt limit) (fail m -8 p))\n                         ((fx> (width nn)")
+    (list "basic-budget" "((fx>= (fx- p s) limit)" "((fx> (fx- p s) limit)")
+    (list "width-two" "((fx< c 2048) 2)" "((fx<= c 2048) 2)")
+    (list "width-three" "((fx< c 65536) 3)" "((fx<= c 65536) 3)")
+    (list "prefix-x" "(fx= (lower (bget buf s)) 120)" "(fx= (lower (bget buf s)) 121)")
+    (list "prefix-n" "(fx= (lower (bget buf (fx+ s 1))) 110)" "(fx= (lower (bget buf (fx+ s 1))) 111)")
+    (list "prefix-dash" "(fx= (bget buf (fx+ s 3)) 45)" "(fx= (bget buf (fx+ s 3)) 46)")
+    (list "prefix-offset" "(s (if (and (fx= xn 1) (fx= (fxand f 1) 1)) (fx+ start 4) start))" "(s (if (and (fx= xn 1) (fx= (fxand f 1) 1)) (fx+ start 3) start))")
+    (list "dns-cap" "(fx> (fx- end start) 63)" "(fx> (fx- end start) 64)")
+    (list "max-len-exact" "(fx> (fx- end start) max-len)" "(fx>= (fx- end start) max-len)")
+    (list "room-exact" "(fx<= size (fx- n p))" "(fx< size (fx- n p))")
+    (list "start-zero" "(fx>= s 0) (fx<= e n)" "(fx> s 0) (fx<= e n)")
+    (list "basic-nonascii" "(or (fx>= b 128) (and (fx= (fxand f 2) 0)" "(or (fx> b 128) (and (fx= (fxand f 2) 0)")
+    (list "ascii-z" "(fx<= b 90)" "(fx< b 90)")
+    (list "digit-number" "(fx- b 22)" "(fx- b 23)")
+    (list "digit-canonical" "(if (fx< d 26) (fx+ d 97)" "(if (fx< d 26) (fx+ d 98)")
+    (list "utf8-c0" "((fx< b 194) 0)" "((fx< b 192) 0)")
+    (list "utf8-e0" "(if (fx= b 224) 160 128)" "(if (fx= b 224) 159 128)")
+    (list "utf8-ed" "(if (fx= b 237) 159 191)" "(if (fx= b 237) 160 191)")
+    (list "utf8-f0" "(if (fx= b 240) 144 128)" "(if (fx= b 240) 143 128)")
+    (list "utf8-f4" "(if (fx= b 244) 143 191)" "(if (fx= b 244) 144 191)")
+    (list "utf8-truncation" "(fx>= left 2)" "(fx>= left 3)")
+    (list "emit-utf8-two" "(fx+ 192 (fx/ c 64))" "(fx+ 193 (fx/ c 64))")
+    (list "emit-utf8-three" "(fx+ 224 (fx/ c 4096))" "(fx+ 225 (fx/ c 4096))")
+    (list "emit-utf8-four" "(fx+ 240 (fx/ c 262144))" "(fx+ 241 (fx/ c 262144))")
+    (list "meta-nonbasic" "3 (fx- cnt basic)" "3 cnt")
+    (list "meta-clear" "(reset-loop (cput m p -1)" "(reset-loop (cput m p 0)")
+    (list "byte-count" "out (fx+ bytes (width nn)) basic" "out (fx+ (fx+ bytes (width nn)) 1) basic")
+    (list "truncated-vli" "((not (fx= w 1)) (fail m -7 end))" "((fx= w 1) (fail m -7 end))")
+    (list "empty-payload" "((fx>= s end) (fail meta -3 end))" "((fx> s end) (fail meta -3 end))")
+    (list "leading-delimiter" "((fx= dash s) (fail meta -3 s))" "((fx= dash -2) (fail meta -3 s))")
+    (list "trailing-delimiter" "((fx= dash (fx- end 1)) (fail m -3 dash))" "((fx= dash (fx- end 2)) (fail m -3 dash))")
+    (list "encoder-vli-size" "(if (fx< q tt) (fx+ size 1)" "(if (fx< q tt) (fx+ size 2)")
+    (list "encoder-basic-delimiter" "(if (fx> basic 0) (bput dst wp 45) dst)" "(if (fx> basic 0) (bput dst wp 46) dst)")
+    (list "encoder-prefix" "(bput dst wp 120)" "(bput dst wp 121)")
+    (list "decoder-insert" "(cput cp (fx+ sp at) n)" "(cput cp (fx+ sp at) (fx+ n 1))")
+    (list "flag-prefix-value" "-> i64 1)" "-> i64 0)")
+    (list "flag-case-value" "-> i64 2)" "-> i64 0)")
+    (list "meta-short" "(fx< (i64-vec-len m) 10) -1" "(fx< (i64-vec-len m) 9) -1")
+    (list "meta-fixnum" "(if (fixnump rc) rc -1)" "(if (fixnump rc) rc 0)")
+    (list "meta-rc-slot" "(rc (i64-vec-ref m 8))" "(rc (i64-vec-ref m 9))")
+    (list "meta-bytes" "m 0 bytes)" "m 0 (fx+ bytes 1))")
+    (list "meta-count" "1 cnt) 2 basic)" "1 (fx+ cnt 1)) 2 basic)")
+    (list "meta-basic" "2 basic) 3 (fx- cnt basic))" "2 (fx+ basic 1)) 3 (fx- cnt basic))")
+    (list "meta-prefix" "4 xn) 5 delim)" "4 (fx- 1 xn)) 5 delim)")
+    (list "meta-delimiter" "5 delim) 6 flags)" "5 (fx- 1 delim)) 6 flags)")
+    (list "meta-flags" "6 flags) 7 wire)" "6 (fx+ flags 1)) 7 wire)")
+    (list "meta-wire" "7 wire) 8 0)" "7 (fx+ wire 1)) 8 0)")
+    (list "meta-success-offset" "8 0) 9 end))" "8 0) 9 (fx+ end 1)))")
+    (list "fail-offset" "(cput (cput z 8 rc) 9 off)" "(cput (cput z 8 rc) 9 (fx+ off 1))")
+    (list "reset-first" "(reset-loop m 0 n)" "(reset-loop m 1 n)")
+    (list "reset-last" "(if (fx>= p e) m (reset-loop" "(if (fx>= p (fx- e 1)) m (reset-loop")
+    (list "closed-flags" "(fx<= f 3)" "(fx<= f 4)")
+    (list "uppercase-low" "(fx>= b 65)" "(fx> b 65)")
+    (list "lowercase-fold" "(if (upper? b) (fx+ b 32) b)" "(if (upper? b) (fx+ b 31) b)")
+    (list "digit-a" "(fx- b 97)" "(fx- b 96)")
+    (list "digit-upper" "(fx- b 65)" "(fx- b 64)")
+    (list "digit-last" "(fx<= b 122)) (fx- b 97)" "(fx< b 122)) (fx- b 97)")
+    (list "utf8-ascii-width" "((fx< c 128) 1)" "((fx<= c 128) 1)")
+    (list "basic-error-code" "(or (fx>= b 128) (and (fx= (fxand f 2) 0) (upper? b))) (fail m -4 p)" "(or (fx>= b 128) (and (fx= (fxand f 2) 0) (upper? b))) (fail m -3 p)")
+    (list "prefix-error-offset" "-4 -3) po)" "-4 -3) (fx+ po 1))")
+    (list "delta-overflow-code" "(fail m -5 p))\n           (t" "(fail m -6 p))\n           (t")
+    (list "scalar-error-code" "(fx<= nn 57343))) (fail m -6 p)" "(fx<= nn 57343))) (fail m -5 p)")
+    (list "empty-error-code" "(fail meta -3 end)" "(fail meta -4 end)")
+    (list "truncated-error-offset" "(fail m -7 end)" "(fail m -7 (fx- end 1))")
+    (list "scalar-error-offset" "(fx<= nn 57343))) (fail m -6 p)" "(fx<= nn 57343))) (fail m -6 (fx+ p 1))")
+    (list "utf8-error-offset" "((fx= w 0) (fail m -9 p))" "((fx= w 0) (fail m -9 end))")
+    (list "utf8-error-code" "((fx= w 0) (fail m -9 p))" "((fx= w 0) (fail m -4 p))")
+    (list "encoder-fill" "(cput cp at c)" "(cput cp at (fx+ c 1))")
+    (list "encoder-size-slot" "(cput m 7 size)" "(cput m 7 (fx+ size 1))")
+    (list "encoder-initial-n" "cnt basic 128 0 72 basic 0 0 (fx+" "cnt basic 129 0 72 basic 0 0 (fx+")
+    (list "encoder-initial-bias" "cnt basic 128 0 72 basic 0 0 (fx+" "cnt basic 128 0 108 basic 0 0 (fx+")
+    (list "utf8-two-value" "(fx- b 192) 64)" "(fx- b 193) 64)")
+    (list "utf8-three-value" "(fx- b 224) 4096)" "(fx- b 225) 4096)")
+    (list "utf8-four-value" "(fx- b 240) 262144)" "(fx- b 241) 262144)")
+    (list "wire-budget-offset" "(fail meta -2 (fx+ start max-len))" "(fail meta -2 start)")))
+
+;; Build a shadow-library trial and execute the exact production test main.
+(def- punycode-trial ((alien str) (root str) (test str) (bin str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (let ((b (sh/exec-timeout 60 nil
+             (list alien "-O2" "--strict-types" "--check-contracts" "--caps" "none" "--lib-dir" root "--file" test "--bin" bin) "")))
+    (if (not (fx= (at b 0) 0)) (vec -2 (at b 1) (at b 2))
+      (sh/exec-timeout 30 nil (list bin "--call" "main") ""))))
+
+;; Run single-site semantic faults; compile failures never count as a mutation kill.
+(def- punycode-mutation-loop ((faults (list (list str))) (source str) (alien str) (root str)
+                              (test str) (bin str) (killed i64) (failed i64)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (if (null faults)
+    (cons killed failed)
+    (let* ((f (car faults))
+           (id (nth 0 f))
+           (old (nth 1 f))
+           (new (nth 2 f))
+           (hit (s/index-of source old))
+           (unique (and (fx>= hit 0) (fx< (string-find source old (fx+ hit 1)) 0))))
+      (if (not unique)
+        (progn (print (cat "[FAIL] punycode mutant " id ": needle must occur exactly once"))
+          (punycode-mutation-loop (cdr faults) source alien root test bin killed (fx+ failed 1)))
+        (let* ((_w (write-file (sh/path-join root "checked_net_mods/punycode_checked.aln") (s/replace-all source old new)))
+               (r (punycode-trial alien root test bin))
+               (kill (and (not (fx= (at r 0) -2))
+                          (or (not (fx= (at r 0) 0)) (not (s/contains (at r 1) "PUNYCODE_CHECKED_OK ALL_TESTS_PASSED"))))))
+          (print
+            (cat (if kill "[KILL] " "[FAIL] ")
+              "punycode mutant "
+              id
+              (cond
+                ((fx= (at r 0) -2) ": did not compile")
+                (kill "")
+                (t ": survived"))))
+          (punycode-mutation-loop (cdr faults) source alien root test bin
+            (if kill (fx+ killed 1) killed) (if kill failed (fx+ failed 1))))))))
+
+;; The scratch --lib-dir contains only the topic marker and mutated production module.
+(def- run-punycode-mutations ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((root (sh/path-join tmp "punycode-mutants")) (dir (sh/path-join root "checked_net_mods"))
+         (test (sh/path-join repo "tests/stdlib/checked/net/punycode_checked_test.aln"))
+         (bin (sh/path-join root "trial")) (source (read-file (sh/path-join repo "lib/checked_net_mods/punycode_checked.aln"))))
+    (if (not (sh/mkdir-p dir))
+      (progn (print "[FAIL] punycode mutation scratch creation") (cons (car tally) (fx+ (cdr tally) 1)))
+      (let* ((_topic (write-file (sh/path-join root "TOPIC-FOLDERS") (read-file (sh/path-join repo "lib/TOPIC-FOLDERS"))))
+             (_src (write-file (sh/path-join dir "punycode_checked.aln") source))
+             (base (punycode-trial alien root test bin)))
+        (if (or (not (fx= (at base 0) 0)) (not (s/contains (at base 1) "PUNYCODE_CHECKED_OK ALL_TESTS_PASSED")))
+          (progn (print (cat "[FAIL] punycode shadow-library baseline: " (at base 1) (at base 2)))
+            (cons (car tally) (fx+ (cdr tally) 1)))
+          (let* ((r (punycode-mutation-loop (punycode-faults) source alien root test bin 0 0))
+                 (ok (and (fx>= (car r) 80) (fx= (cdr r) 0))))
+            (print (cat (if ok "[PASS] " "[FAIL] ") "punycode scratch --lib-dir mutations: " (str (car r))
+                        " killed, " (str (cdr r)) " failed (minimum 80)"))
+            (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))))
+
+;; Build each optimization level once, then require exact zero bytes over 10k calls.
+(def- run-punycode-alloc-level ((repo str) (alien str) (tmp str) (level str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp (cat "punycode-alloc" level)))
+         (b (sh/exec-timeout 60 nil (list alien level "--strict-types" "--check-contracts" "--caps" "none" "--lib-dir"
+              (sh/path-join repo "lib") "--file" (sh/path-join repo "tests/stdlib/checked/net/punycode_checked_test.aln") "--bin" bin) "")))
+    (if (not (fx= (at b 0) 0))
+      (progn (print (cat "[FAIL] punycode allocation build " level ": " (at b 1) (at b 2))) (cons (car tally) (fx+ (cdr tally) 1)))
+      (let* ((r0 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" "(0)") ""))
+             (r1 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" "(10000)") ""))
+             (o0 (cat (at r0 1) (at r0 2))) (o1 (cat (at r1 1) (at r1 2)))
+             (a0 (stat-figure o0 "ALLOC_BYTES=")) (a1 (stat-figure o1 "ALLOC_BYTES="))
+             (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (equal (s/trim (at r0 1)) "0")
+                      (equal (s/trim (at r1 1)) "0") (fx>= a0 0) (fx= a0 a1)
+                      (fx= (stat-figure o0 "GC_COLLECTIONS=") 0) (fx= (stat-figure o1 "GC_COLLECTIONS=") 0))))
+        (print (cat (if ok "[PASS] " "[FAIL] ") "punycode " level " 10k encode/decode plus extreme-start/bad-wp refusals: baseline="
+                    (str a0) " B, hot=" (str a1) " B, delta=" (str (fx- a1 a0)) " B"))
+        (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+;; Allocation gates cover success, extreme starts and invalid wp at all three levels.
+(def- run-punycode-alloc ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs-ro !exec)
+  (run-punycode-alloc-level repo alien tmp "-Os"
+    (run-punycode-alloc-level repo alien tmp "-O2" (run-punycode-alloc-level repo alien tmp "-O1" tally))))
 
 ;; Section sqlite_checked: SQLite3 header and Page-1 B-tree anti-CVE checked codec across -O1/-O2/GC64K,
 ;; -O2 --fail-on-opt-fallback, AArch64 QEMU, and Wasm32 compact.
@@ -7434,6 +7624,13 @@
     (sec "json_checked" '((rat run-checked-codec "json_checked" "tests/stdlib/checked/json_checked_test.aln" "JSON_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section ini_checked: strict INI / .env conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "ini_checked" '((rat run-checked-codec "ini_checked" "tests/stdlib/checked/ini_checked_test.aln" "INI_CHECKED_OK ALL_TESTS_PASSED")))
+    ;; Section punycode_checked: RFC vectors, hostile bounds, contract checks, zero-GC and production mutations.
+    (sec "punycode_checked" '((rat run-checked-codec "punycode_checked" "tests/stdlib/checked/net/punycode_checked_test.aln" "PUNYCODE_CHECKED_OK ALL_TESTS_PASSED")
+      (ra run-opt-fallback-check "punycode_checked module zero fallbacks" "lib/checked_net_mods/punycode_checked.aln" ())
+      (ra run-modes "punycode_checked --check-contracts" "tests/stdlib/checked/net/punycode_checked_test.aln"
+        ("--strict-types" "--caps" "none" "--check-contracts") "PUNYCODE_CHECKED_OK ALL_TESTS_PASSED" (o1 o2))
+      (rat run-punycode-alloc)
+      (rat run-punycode-mutations)))
     ;; Section bencode_checked: BEP 3 conformance on x86-64, AArch64, and Wasm32 compact, contract-checked runs, and
     ;; total allocation under 4 KiB for 10,000 warm passes (one boxed word per pass would need at least 160,000 bytes).
     ;; Three cases hold a 100,001-byte text; one buffer for 100,000 levels would add 1.6 MB. The largest-buffer case
@@ -8097,7 +8294,7 @@
            (list "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "url_checked" "data_uri_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "peg"
+    "jwt" "url_checked" "data_uri_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "punycode_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "css_color_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
@@ -8192,7 +8389,7 @@
    (append (media-sections)
            (list "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "url_checked" "data_uri_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "punycode_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
@@ -8841,7 +9038,7 @@
     (cond
       ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|url_checked|data_uri_checked|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|hex_checked|uuid_checked|ulid_checked|json_pointer_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|sexp_checked|css_color_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked|accept_lang_checked|email_checked|urn_checked|netstring_checked|spdx_checked|logfmt_checked|base58_checked|dotenv_checked|bencode_checked] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|url_checked|data_uri_checked|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|hex_checked|uuid_checked|ulid_checked|json_pointer_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|sexp_checked|css_color_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked|accept_lang_checked|email_checked|urn_checked|netstring_checked|spdx_checked|logfmt_checked|base58_checked|dotenv_checked|bencode_checked|punycode_checked] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
