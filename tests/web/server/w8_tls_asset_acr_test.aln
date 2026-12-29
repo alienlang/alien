@@ -1,0 +1,75 @@
+;;; tests/web/server/w8_tls_asset_acr_test.aln -- The TLS 1.3 frontend and a manifest sidecar of web.static_bundle.
+
+(import result :as res)
+(import sh :as sh)
+(import acr_tls :as tls)
+(import web.types :as wt)
+(import web.tls_split :as tsplit)
+(import web.static_bundle :as sb)
+(import web.compress_core :as cc)
+(import web.compress_stream :as cs)
+(import web.compress_stream_io :as csio)
+
+;; Fail immediately with a descriptive label on any assertion failure.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; True when an HTTP/1.1 response has the status code.
+(def- status-p ((wire str) (code i64)) -> bool (string-eq-at wire 0 (cat "HTTP/1.1 " (str code) " ")))
+
+;; True when the handler of `b` answers the request below with the gzip sidecar: a response with another asset id than the plain
+;; file, which only a registered variant has. The TLS frontend answers 501 for the plain file as well, so its answer alone
+;; does not show that the bundle has a sidecar.
+(def- picks-sidecar-p ((b sb/StaticBundle)) -> bool
+  (let* ((path "/public/asset.js") (nul (bytes-byte 0))
+         (req (wt/make-webreq (wt/ProtoH1) "GET" path "" "localhost" (list (cons "accept-encoding" "gzip")) #() (wt/ReqEmpty) "" "" 0 ""))
+         (r (funcall (sb/static-bundle-handler b) req (wt/make-reqenv 0 0 "" nil "" ""))))
+    (and (fx= (wt/webresp-status r) 200) (not (null (member (cons "content-encoding" "gzip") (wt/webresp-headers r))))
+         (match (wt/webresp-body r)
+           ((wt/RespAssetId id) (and (string-eq-at id 0 (cat path nul)) (string-eq-at id (fx- (len id) 5) (cat nul "gzip"))))
+           (_ nil)))))
+
+;; Verify TLS 1.3 frontend answers 501 Not Implemented for RespAssetId manifest sidecars (§6.5).
+(def- test-tls-asset-501 ((b sb/StaticBundle)) -> bool (!io !fs-ro !actors !try)
+  (let* ((_sidecar (chk "the bundle answers this request with its gzip sidecar" (picks-sidecar-p b)))
+         (ck (tls/acr-tls-self-signed-cert))
+         (cert (car ck)) (key (cdr ck))
+         (pub0 (tls/acr-tls-cert-pubkey cert))
+         (pub (if (null pub0) "" pub0)))
+    (match (tsplit/tls-web-server-start 0 1 cert key (sb/static-bundle-handler b))
+      ((res/Err msg) (error (cat "FAIL: tls start: " msg)))
+      ((res/Ok ts)
+       (let* ((port (tsplit/tls-web-server-port ts))
+              (conn (tls/acr-tls-connect-pinned "127.0.0.1" port pub 5000))
+              (ok (if (null conn) nil
+                    (let ((c1 (tls/acr-tls-write conn
+                                "GET /public/asset.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")))
+                      (if (null c1) nil
+                        (let ((rd (tls/acr-tls-read c1 5000)))
+                          (if (null rd) nil
+                            (progn (tls/acr-tls-close (car rd))
+                                   (status-p (cdr rd) 501)))))))))
+         (tsplit/tls-web-server-stop ts)
+         (chk "TLS frontend answers 501 on RespAssetId manifest sidecar" ok))))))
+
+;; A bundle whose /public/asset.js has a registered gzip sidecar, like the one in w8_compress_acr_test.
+(def- sidecar-bundle ((root str)) -> sb/StaticBundle (!fs-ro !fs !try)
+  (let* ((body (string-join (map-text 64 nil) ""))
+         (_w (write-file (cat root "/public/asset.js") body))
+         (gen (match (csio/compress-stream-file root "/public/asset.js" (cs/StreamGzip) 6 1048576)
+                ((res/Ok info) info) ((res/Err m) (error m))))
+         (b0 (match (sb/static-bundle-add-manifest-asset (sb/static-bundle-empty) root "/public/asset.js" (len body) "\"txt-v1\"" nil)
+               ((res/Ok b) b) ((res/Err m) (error m)))))
+    (match (csio/compress-stream-register-sidecar b0 (csio/sidecar-policy-default (list "/public/")) (cc/CompressPublic "public-static")
+             "/public/asset.js" (csio/sidecarinfo-rel-path gen))
+      ((res/Ok b) b) ((res/Err m) (error m)))))
+
+;; n copies of the line of the asset.
+(def- map-text ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (map-text (fx- n 1) (cons "Manifest sendfile sidecar public text asset line for Wave 8!\n" acc))))
+
+;; Run the check in a temp directory of its own, which is removed also after a failure.
+(def main () -> str (!io !fs-ro !fs !exec !actors !try)
+  (sh/with-temp-dir "w8-tls-asset"
+    (lambda ((root str)) -> str
+      (let ((_m (sys-mkdir (cat root "/public"))))
+        (if (test-tls-asset-501 (sidecar-bundle root)) "PASS w8_tls_asset_acr_test" (error "FAIL: w8_tls_asset_acr_test"))))))
