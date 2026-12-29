@@ -1,0 +1,109 @@
+(import bencode_checked :as bc)
+(import observe :as obs)
+
+;; Validate an interior slice and record the status and each metadata slot.
+(def- bval ((tag str) (wire str) (cap-delta i64) (depth i64) (items i64) (flags i64) (slots i64))
+  -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire))) (cap (fx+ (len wire) cap-delta))
+         ((m !i64-vec) (bc/bencode-validate-into src sp ep cap depth items flags (i64-vec-make slots 703))))
+    (print (cat tag "=" (str (bc/bencode-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Isolate the byte, depth and item budgets with distinct bounds.
+(def- budgets () -> nil !io
+  (bval "bytes-extra" "i42e" 1 2 4 0 30)
+  (bval "bytes-limit" "i42e" 0 2 4 0 30)
+  (bval "bytes-over" "i42e" -1 2 4 0 30)
+  (bval "depth-extra" "llee" 2 3 8 0 30)
+  (bval "depth-limit" "llee" 2 2 8 0 30)
+  (bval "depth-over" "llee" 2 1 8 0 30)
+  (bval "items-extra" "li1ei2ee" 2 4 4 0 30)
+  (bval "items-limit" "li1ei2ee" 2 4 3 0 30)
+  (bval "items-over" "li1ei2ee" 2 4 2 0 30)
+  (bval "bad-flag-neighbour" "i42e" 2 2 4 3 30)
+  (bval "bad-flag" "i42e" 2 2 4 4 30)
+  (bval "many-exact" (cat "l" (obs/repeat-text "i1e" 20 (strbuf-new 0)) "e") 2 2 21 0 40)
+  (bval "many-over" (cat "l" (obs/repeat-text "i1e" 20 (strbuf-new 0)) "e") 2 2 20 0 40)
+  (bval "deep-exact" (cat (obs/repeat-text "l" 8 (strbuf-new 0)) (obs/repeat-text "e" 8 (strbuf-new 0))) 2 8 10 0 30)
+  (bval "deep-over" (cat (obs/repeat-text "l" 8 (strbuf-new 0)) (obs/repeat-text "e" 8 (strbuf-new 0))) 2 7 10 0 30)
+  (bval "dict-depth-limit" "d1:ad1:bd1:ci1eeee" 2 3 10 0 30)
+  (bval "dict-depth-over" "d1:ad1:bd1:ci1eeee" 2 2 10 0 30)
+  (bval "dict-items-limit" "d1:ai1e1:bi2ee" 2 2 5 0 30)
+  (bval "dict-items-over" "d1:ai1e1:bi2ee" 2 2 4 0 30)
+  (bval "dict-key-items-over" "d1:ai1e1:bi2ee" 2 2 3 0 30)
+  (bval "nested-list-items-over" "llee" 2 4 1 0 30)
+  (bval "nested-dict-items-over" "ldee" 2 4 1 0 30)
+  (bval "list-string-items-over" "l1:a1:be" 2 4 2 0 30))
+
+;; Distinguish canonical refusals at the same offset.
+(def- grammar () -> nil !io
+  (bval "int-ok" "i42e" 2 2 4 0 30)
+  (bval "int-zero" "i0e" 2 2 4 0 30)
+  (bval "int-neg" "i-42e" 2 2 4 0 30)
+  (bval "int-neighbour" "i30e" 2 2 4 0 30)
+  (bval "int-leading-zero" "i03e" 2 2 4 0 30)
+  (bval "int-empty" "ie" 2 2 4 0 30)
+  (bval "int-plus" "i+42e" 2 2 4 0 30)
+  (bval "int-neg-zero" "i-0e" 2 2 4 0 30)
+  (bval "int-max" "i9223372036854775807e" 2 2 4 0 30)
+  (bval "int-over" "i9223372036854775808e" 2 2 4 0 30)
+  (bval "str-ok" "3:abc" 2 2 4 0 30)
+  (bval "str-empty" "0:" 2 2 4 0 30)
+  (bval "str-neighbour" "2:ab" 2 2 4 0 30)
+  (bval "str-leading-zero" "02:ab" 2 2 4 0 30)
+  (bval "str-short" "3:ab" 2 2 4 0 30)
+  (bval "list-ok" "le" 2 2 4 0 30)
+  (bval "list-items" "l3:abci42ee" 2 3 5 0 30)
+  (bval "dict-ok" "d1:ai1e1:bi2ee" 2 2 6 0 30)
+  (bval "dict-order-neighbour" "d1:xi1e1:zi2ee" 2 2 6 0 30)
+  (bval "dict-order-refused" "d1:zi2e1:xi1ee" 2 2 6 0 30)
+  (bval "dict-dup" "d1:ai1e1:ai2ee" 2 2 6 0 30)
+  (bval "dict-unsorted-allowed" "d1:zi2e1:xi1ee" 2 2 6 1 30)
+  (bval "trail-neighbour" "i7e" 2 2 4 0 30)
+  (bval "trail-refused" "i7ex" 2 2 4 0 30)
+  (bval "trail-allowed" "i7ex" 2 2 4 2 30)
+  (bval "bad-start" "x42" 2 2 4 0 30)
+  (bval "empty-document" "" 2 2 4 0 30))
+
+;; Make the status slot distinguishable from its neighbours even on a short vector.
+(def- meta-status ((tag str) (n i64)) -> nil !io
+  (let (((m !i64-vec) (i64-vec-set (i64-vec-make n 631) 8 -7)))
+    (print (cat tag "=" (str (bc/bencode-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Emit an integer and include the full destination in the transcript.
+(def- emit-int ((tag str) (n int) (extra i64)) -> nil !io
+  (let* ((size (bc/bencode-int-wire-size n)) (cap (fx+ (fx+ 5 size) extra))
+         ((out !u8-vec) (bc/bencode-emit-int-into (u8-vec-make cap 165) 5 n)))
+    (print (cat tag "=" (str size) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Emit a byte string and include the full destination in the transcript.
+(def- emit-bstr ((tag str) (wire str) (n i64) (extra i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^"))) (sp (len lead))
+         (size (bc/bencode-bstr-wire-size n)) (cap (fx+ (fx+ 5 size) extra))
+         ((out !u8-vec) (bc/bencode-emit-bstr-into (u8-vec-make cap 165) 5 src sp n)))
+    (print (cat tag "=" (str size) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Exercise meta storage, work capacity and complete writer buffers.
+(def- access () -> nil !io
+  (meta-status "meta-short" 9)
+  (meta-status "meta-exact" 10)
+  (meta-status "meta-larger" 12)
+  (bval "storage-exact" "i42e" 2 0 2 0 10)
+  (bval "storage-short" "i42e" 2 0 2 0 9)
+  (emit-int "emit-int-zero" 0 2)
+  (emit-int "emit-int-zero-short" 0 -1)
+  (emit-int "emit-int-42" 42 2)
+  (emit-int "emit-int-42-short" 42 -1)
+  (emit-int "emit-int-neg" -42 2)
+  (emit-int "emit-int-neg-short" -42 -1)
+  (emit-bstr "emit-bstr-abc" "abc" 3 2)
+  (emit-bstr "emit-bstr-abc-short" "abc" 3 -1)
+  (emit-bstr "emit-bstr-empty" "" 0 2)
+  (emit-bstr "emit-bstr-empty-short" "" 0 -1))
+
+(def xa-cli-main () -> i64 !io
+  (budgets)
+  (grammar)
+  (access)
+  (print "complete")
+  0)
