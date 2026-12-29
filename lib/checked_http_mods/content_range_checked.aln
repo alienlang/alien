@@ -1,0 +1,299 @@
+;;; Pure zero-GC RFC 9110 Section 14.4 Content-Range RESPONSE field-value codec.
+;;; Content-Range response headers only; request Range belongs in a separate module.
+;;; Conditional HTTP logic is in lib/web/http_cond.aln. This module has zero imports.
+;;; Span is buf[start..end), exclusive end; units are ASCII case-insensitive.
+;;; Strict bytes grammar: first-last/total, first-last/*, or */total (including 0).
+;;; Decimals have no leading zeros except 0 and are bounded to 0..2^60-1.
+;;; RFC 9110 accepts bytes 00-9/10; this strict no-leading-zeros policy refuses it.
+;;; lib/web/http_cond.aln's content-range-parse accepts bytes 00-9/10 and refuses
+;;; bytes 0-9/*, the opposite of this checked module on those two inputs.
+;;; FLAG-ALLOW-OWS=1 trims outer SP/HTAB exactly once; LF/VT/CR are never blanks.
+;;; RFC 9110 Section 14.4 requires range-resp or unsatisfied-range for every unit.
+;;; FLAG-ALLOW-OTHER-UNIT=2 is an opt-in extension following RFC 7233 Section 4.2
+;;; other-range-resp: token SP opaque other-range-info, possibly empty (*CHAR).
+;;; The extension restricts info to safe ASCII field bytes SP/HTAB/VCHAR.
+;;; Unknown flags fail closed. Defaults accept bytes only. Work is O(N), space
+;;; O(1); all recursive loops are direct self-tail calls, never mutual recursion.
+;;;
+;;; Reuse unique !i64-vec metadata of >=10 slots: 0 count=1, 1 kind (0 satisfied,
+;;; 3 unsatisfied, 4 other), 2 first, 3 last, 4 unit-start, 5 unit-end, 6 total
+;;; (-1 unknown), 7 flags, 8 rc, 9 offset. Other uses slots 2/3 for info-start/end
+;;; and total=-1; unsatisfied has first=last=-1. Success rc=offset=original end.
+;;; Errors clear slots 0..7, then set rc/absolute offset; slots >=10 untouched.
+;;; Short metadata is untouched. Errors: -1 arguments/bounds/short metadata
+;;; (offset=start if fixnum, else -1), -2 max-len (offset=start, before syntax),
+;;; -3 grammar (first unexpected byte/end; leading zero at second digit),
+;;; -4 overflow (first overflowing digit), -5 first>last or last>=total
+;;; (offset=first digit of offending last/total). Raw accessors guard with u64<
+;;; before materializing i64 values, including INT64_MIN/MAX at -Os (0 B).
+;;;
+;;; Exact sizers return size or -1. Emitters return dst unchanged on ANY error;
+;;; validate numbers, 0<=wp<=dlen and room BEFORE storing. Canonical emission
+;;; accepts successful bytes metadata only, not custom units (no defined
+;;; canonicalization). crange-valid? alone allocates a 10-slot metadata vector.
+;;; crange-matches-body-len?(meta,status,body-len) accepts 206 only for satisfied
+;;; bytes and exactly last-first+1 bytes. For 416 require unsatisfied bytes and
+;;; a bounded nonnegative body-len: RFC 9110 permits an error body, unrelated to
+;;; complete-length, so neither zero nor complete-length is imposed on it.
+(module content_range_checked
+  (export FLAG-ALLOW-OWS FLAG-ALLOW-OTHER-UNIT crange-meta-rc crange-meta-kind
+          crange-meta-first crange-meta-last crange-meta-total crange-validate-into
+          crange-valid? crange-satisfied-size crange-unsatisfied-size
+          crange-emit-satisfied-into crange-emit-unsatisfied-into
+          crange-emit-canonical-into crange-matches-body-len?)
+
+  ;; Only outer RFC optional whitespace is enabled by this flag.
+  (def FLAG-ALLOW-OWS () -> i64 1)
+  ;; Opt in to opaque custom response units without weakening bytes grammar.
+  (def FLAG-ALLOW-OTHER-UNIT () -> i64 2)
+
+  ;; Reject boxed or negative integers before bounded fixnum arithmetic.
+  (def- small? ((n int)) -> bool
+    (and (fixnump n) (fx>= n 0) (fx<= n 1152921504606846975)))
+
+  ;; Raw i64-vector comparisons never box hostile slot values, even at -Os.
+  (def- field ((meta &i64-vec) (slot i64)) -> i64
+    (if (and (fx>= (i64-vec-len meta) 10)
+             (u64< (i64-vec-ref meta slot) 1152921504606846976))
+      (i64-vec-ref meta slot) -1))
+
+  ;; Return bounded success cursors or the five documented negative errors.
+  (def crange-meta-rc ((meta &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len meta) 10)
+             (or (u64< (i64-vec-ref meta 8) 1152921504606846976)
+                 (u64< -6 (i64-vec-ref meta 8))))
+      (i64-vec-ref meta 8) -1))
+  ;; Missing or hostile kind fields are not trusted.
+  (def crange-meta-kind ((meta &i64-vec)) -> i64 (field meta 1))
+  ;; Missing and unsatisfied first positions return -1.
+  (def crange-meta-first ((meta &i64-vec)) -> i64 (field meta 2))
+  ;; Missing and unsatisfied last positions return -1.
+  (def crange-meta-last ((meta &i64-vec)) -> i64 (field meta 3))
+  ;; Unknown, missing or hostile complete lengths return -1.
+  (def crange-meta-total ((meta &i64-vec)) -> i64 (field meta 6))
+
+  ;; Clear only the owned prefix, preserving oversized-vector canaries.
+  (def- clear ((meta !i64-vec) (i i64)) -> !i64-vec
+    (requires (and (fx>= i 0) (fx<= i 8)))
+    (decreases (fx- 8 i))
+    (if (fx= i 8) meta (clear (i64-vec-set meta i 0) (fx+ i 1))))
+  ;; Short buffers are untouched; other refusals reset all success metadata.
+  (def- fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 10) meta
+      (i64-vec-set (i64-vec-set (clear meta 0) 8 rc) 9 off)))
+  ;; Normalize argument errors without narrowing a boxed integer.
+  (def- arg-off ((start int)) -> i64 (if (fixnump start) start -1))
+  ;; Span-local lookahead never reads the sentinel at exclusive end.
+  (defmacro at-byte (buf p end)
+    `(let ((p# ,p)) (if (fx< p# ,end) (u8-vec-ref ,buf p#) -1)))
+  ;; Exactly SP and HTAB are optional whitespace.
+  (defmacro ws? (b)
+    `(let ((b# ,b)) (or (fx= b# 32) (fx= b# 9))))
+  ;; One monotone scan for leading OWS.
+  (def- skip-ws ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (requires (and (fx>= p 0) (fx<= p end)))
+    (decreases (fx- end p))
+    (if (and (fx< p end) (ws? (u8-vec-ref buf p)))
+      (skip-ws buf (fx+ p 1) end) p))
+  ;; One monotone scan for trailing OWS, never repeated per element.
+  (def- trim-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (requires (and (fx>= p 0) (fx<= p end)))
+    (decreases (fx- end p))
+    (if (and (fx> end p) (ws? (u8-vec-ref buf (fx- end 1))))
+      (trim-end buf p (fx- end 1)) end))
+  ;; ASCII decimal syntax has no signs, whitespace or non-ASCII digits.
+  (defmacro digit? (b)
+    `(let ((b# ,b)) (and (fx>= b# 48) (fx<= b# 57))))
+  ;; Decimal scanner uses slots 2/8 as scalar scratch and checks before multiply.
+  (def- number-loop ((buf &u8-vec) (p i64) (end i64) (n i64) (meta !i64-vec)) -> !i64-vec
+    (requires (and (fx>= p 0) (fx<= p end) (small? n)))
+    (decreases (fx- end p))
+    (let ((b (at-byte buf p end)))
+      (if (not (digit? b)) (i64-vec-set (i64-vec-set meta 2 n) 8 p)
+        (let ((d (fx- b 48)))
+          (if (or (fx> n 115292150460684697)
+                  (and (fx= n 115292150460684697) (fx> d 5)))
+            (fail meta -4 p)
+            (number-loop buf (fx+ p 1) end (fx+ (fx* n 10) d) meta))))))
+  ;; Reject leading zeros at their second digit, before any numeric scan.
+  (def- number ((buf &u8-vec) (p i64) (end i64) (meta !i64-vec)) -> !i64-vec
+    (cond ((not (digit? (at-byte buf p end))) (fail meta -3 p))
+          ((and (fx= (at-byte buf p end) 48) (digit? (at-byte buf (fx+ p 1) end)))
+           (fail meta -3 (fx+ p 1)))
+          (t (number-loop buf p end 0 meta))))
+  ;; Recognize an RFC token without allocating a lowercase string.
+  (def- token? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38)
+        (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
+        (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+  ;; Scan the unit once; its first non-token byte must be exactly SP.
+  (def- unit-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (requires (and (fx>= p 0) (fx<= p end)))
+    (decreases (fx- end p))
+    (if (and (fx< p end) (token? (u8-vec-ref buf p))) (unit-end buf (fx+ p 1) end) p))
+  ;; A fixed five-byte comparison distinguishes bytes from custom tokens.
+  (def- bytes-unit? ((buf &u8-vec) (p i64) (q i64)) -> bool
+    (and (fx= (fx- q p) 5)
+      (fx= (fxor (u8-vec-ref buf p) 32) 98)
+      (fx= (fxor (u8-vec-ref buf (fx+ p 1)) 32) 121)
+      (fx= (fxor (u8-vec-ref buf (fx+ p 2)) 32) 116)
+      (fx= (fxor (u8-vec-ref buf (fx+ p 3)) 32) 101)
+      (fx= (fxor (u8-vec-ref buf (fx+ p 4)) 32) 115)))
+  ;; Opaque info permits safe ASCII field bytes, never control injection.
+  (def- info-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (requires (and (fx>= p 0) (fx<= p end)))
+    (decreases (fx- end p))
+    (if (and (fx< p end)
+             (or (fx= (u8-vec-ref buf p) 9)
+                 (and (fx>= (u8-vec-ref buf p) 32) (fx<= (u8-vec-ref buf p) 126))))
+      (info-end buf (fx+ p 1) end) p))
+  ;; Commit only a completely parsed header and preserve original span end.
+  (def- done ((p i64) (end i64) (wire-end i64) (kind i64) (first i64)
+             (last i64) (total i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (if (not (fx= p end)) (fail meta -3 p)
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set meta 0 1) 1 kind)
+        2 first) 3 last) 6 total) 7 flags) 8 wire-end) 9 wire-end)))
+  ;; Unknown total is allowed only in the satisfied branch. Numeric scratch slots
+  ;; are freshly written by number, so these internal raw loads are bounded.
+  (def- total ((buf &u8-vec) (p i64) (end i64) (wire-end i64) (kind i64)
+              (first i64) (last i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (if (and (fx= kind 0) (fx= (at-byte buf p end) 42))
+      (done (fx+ p 1) end wire-end kind first last -1 flags meta)
+      (let* (((m !i64-vec) (number buf p end meta)) (q (i64-vec-ref m 8))
+             (n (i64-vec-ref m 2)))
+        (cond ((fx< q 0) m) ((and (fx= kind 0) (fx>= last n)) (fail m -5 p))
+              (t (done q end wire-end kind first last n flags m))))))
+  ;; Parse satisfied endpoints or the unsatisfied */total branch.
+  (def- body ((buf &u8-vec) (p i64) (end i64) (wire-end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx= (at-byte buf p end) 42)
+      (if (fx= (at-byte buf (fx+ p 1) end) 47)
+        (total buf (fx+ p 2) end wire-end 3 -1 -1 flags meta)
+        (fail meta -3 (fx+ p 1)))
+      (let* (((m !i64-vec) (number buf p end meta)) (q (i64-vec-ref m 8))
+             (first (i64-vec-ref m 2)))
+        (cond ((fx< q 0) m) ((not (fx= (at-byte buf q end) 45)) (fail m -3 q))
+          (t (let* ((lp (fx+ q 1)) ((z !i64-vec) (number buf lp end m))
+                    (r (i64-vec-ref z 8)) (last (i64-vec-ref z 2)))
+               (cond ((fx< r 0) z) ((fx> first last) (fail z -5 lp))
+                 ((not (fx= (at-byte buf r end) 47)) (fail z -3 r))
+                 (t (total buf (fx+ r 1) end wire-end 0 first last flags z)))))))))
+  ;; Preflight all arguments and the original wire budget before reading bytes.
+  (def- validate-core ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                           (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((or (fx< (i64-vec-len meta) 10) (not (small? start)) (not (small? end))
+           (not (small? max-len)) (not (small? flags)) (fx> flags 3)
+           (fx> start end) (fx> end (u8-vec-len buf))) (fail meta -1 (arg-off start)))
+      ((fx> (fx- end start) max-len) (fail meta -2 start))
+      (t (let* ((p (if (fx= (fxand flags 1) 0) start (skip-ws buf start end)))
+                (e (if (fx= (fxand flags 1) 0) end (trim-end buf p end)))
+                (q (unit-end buf p e))
+                (bytes? (bytes-unit? buf p q)))
+           (cond ((or (fx= p q) (not (fx= (at-byte buf q e) 32))) (fail meta -3 q))
+             ((and (not bytes?) (fx= (fxand flags 2) 0)) (fail meta -3 p))
+             (t (let* (((m !i64-vec) (i64-vec-set (i64-vec-set meta 4 p) 5 q)) (b (fx+ q 1)))
+                  (if bytes? (body buf b e end flags m)
+                    (done (info-end buf b e) e end 4 b e -1 flags m)))))))))
+  ;; Convenience predicate allocates metadata; prefer -into in hot paths.
+  (def crange-valid? ((buf &u8-vec) (start int) (end int) (max-len int) (flags int)) -> bool
+    (fx>= (crange-meta-rc (crange-validate-into buf start end max-len flags (i64-vec-make 10 0))) 0))
+  ;; Count canonical digits, including zero as one digit.
+  (def- digits ((n i64) (acc i64)) -> i64
+    (requires (small? n))
+    (decreases n)
+    (if (fx< n 10) (fx+ acc 1) (digits (fx/ n 10) (fx+ acc 1))))
+  ;; Valid satisfied intervals and the single unknown-total sentinel.
+  (def- satisfied? ((first i64) (last i64) (n i64)) -> bool
+    (and (small? first) (small? last) (fx<= first last) (fixnump n)
+         (or (fx= n -1) (and (small? n) (fx< last n)))))
+  ;; Exact satisfied size, rejecting invalid numbers before digit counting.
+  (def- satisfied-size-core ((first i64) (last i64) (n i64)) -> i64
+    (if (satisfied? first last n)
+      (fx+ 8 (fx+ (digits first 0) (fx+ (digits last 0) (if (fx= n -1) 1 (digits n 0))))) -1))
+  ;; Exact 416 size includes total=0 but never unknown total.
+  (def- unsatisfied-size-core ((n i64)) -> i64
+    (if (small? n) (fx+ 8 (digits n 0)) -1))
+  ;; Check room by subtraction only after proving 0<=wp<=dlen.
+  (def- room? ((dst &u8-vec) (wp i64) (size i64)) -> bool
+    (and (small? wp) (fx>= size 0) (fx<= wp (u8-vec-len dst))
+         (fx<= size (fx- (u8-vec-len dst) wp))))
+  ;; Literal lowercase bytes unit is stored only after all preflight checks.
+  (def- emit-unit ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst
+      wp 98) (fx+ wp 1) 121) (fx+ wp 2) 116) (fx+ wp 3) 101) (fx+ wp 4) 115) (fx+ wp 5) 32))
+  ;; Store decimal right to left without temporary strings or heap objects.
+  (def- emit-number ((dst !u8-vec) (end i64) (n i64)) -> !u8-vec
+    (requires (and (small? n) (fx> end 0)))
+    (decreases n)
+    (let (((z !u8-vec) (u8-vec-set dst (fx- end 1) (fx+ 48 (fxmod n 10)))))
+      (if (fx< n 10) z (emit-number z (fx- end 1) (fx/ n 10)))))
+  ;; Transactional satisfied writer supports known and unknown complete lengths.
+  (def- emit-satisfied-core ((dst !u8-vec) (wp i64) (first i64) (last i64) (n i64)) -> !u8-vec
+    (let ((size (crange-satisfied-size first last n)))
+      (if (not (room? dst wp size)) dst
+        (let* ((a (fx+ (fx+ wp 6) (digits first 0))) (b (fx+ (fx+ a 1) (digits last 0)))
+               ((z !u8-vec) (emit-number (emit-unit dst wp) a first))
+               ((y !u8-vec) (u8-vec-set (emit-number (u8-vec-set z a 45) b last) b 47)))
+          (if (fx= n -1) (u8-vec-set y (fx+ b 1) 42) (emit-number y (fx+ wp size) n))))))
+  ;; Transactional unsatisfied writer permits zero-length representations.
+  (def- emit-unsatisfied-core ((dst !u8-vec) (wp i64) (n i64)) -> !u8-vec
+    (let ((size (crange-unsatisfied-size n)))
+      (if (not (room? dst wp size)) dst
+        (emit-number (u8-vec-set (u8-vec-set (emit-unit dst wp) (fx+ wp 6) 42) (fx+ wp 7) 47)
+                     (fx+ wp size) n))))
+  ;; Metadata must describe a successful bytes response; custom info is opaque.
+  (def- bytes-meta? ((meta &i64-vec)) -> bool
+    (and (fx>= (i64-vec-len meta) 10) (fx= (field meta 0) 1)
+         (u64< (i64-vec-ref meta 8) 1152921504606846976)
+         (or (fx= (crange-meta-kind meta) 0) (fx= (crange-meta-kind meta) 3))
+         (or (u64< (i64-vec-ref meta 6) 1152921504606846976)
+             (u64= (i64-vec-ref meta 6) -1))))
+  ;; Canonicalize validated bytes metadata, rechecking invariants before writes.
+  (def crange-emit-canonical-into ((dst !u8-vec) (wp int) (meta &i64-vec)) -> !u8-vec
+    (cond
+      ((not (bytes-meta? meta)) dst)
+      ((fx= (crange-meta-kind meta) 0)
+       (crange-emit-satisfied-into dst wp (crange-meta-first meta) (crange-meta-last meta) (crange-meta-total meta)))
+      ((and (u64= (i64-vec-ref meta 2) -1)
+            (u64= (i64-vec-ref meta 3) -1))
+       (crange-emit-unsatisfied-into dst wp (crange-meta-total meta)))
+      (t dst)))
+  ;; Compare inclusive length by subtraction, avoiding MAX+1 fixnum overflow.
+  ;; A 416 may carry an independent error representation.
+  (def- matches-core ((meta &i64-vec) (status i64) (body-len i64)) -> bool
+    (and (bytes-meta? meta) (fixnump status) (small? body-len)
+      (let ((kind (crange-meta-kind meta)) (first (crange-meta-first meta))
+            (last (crange-meta-last meta)) (n (crange-meta-total meta)))
+        (cond ((fx= status 206)
+               (and (fx= kind 0) (satisfied? first last n)
+                    (fx> body-len 0) (fx= (fx- last first) (fx- body-len 1))))
+              ((fx= status 416)
+               (and (fx= kind 3) (small? n)
+                    (u64= (i64-vec-ref meta 2) -1)
+                    (u64= (i64-vec-ref meta 3) -1)))
+              (t nil)))))
+
+  ;; Wide integer arguments fail closed before narrowing to the bounded core.
+  (def crange-validate-into ((buf &u8-vec) (start int) (end int) (max-len int)
+                           (flags int) (meta !i64-vec)) -> !i64-vec
+    (if (and (fixnump start) (fixnump end) (fixnump max-len) (fixnump flags))
+      (validate-core buf start end max-len flags meta) (fail meta -1 (arg-off start))))
+  ;; Reject boxed sizes rather than confusing them with the unknown sentinel.
+  (def crange-satisfied-size ((first int) (last int) (n int)) -> i64
+    (if (and (fixnump first) (fixnump last) (fixnump n)) (satisfied-size-core first last n) -1))
+  ;; Reject boxed totals before digit arithmetic.
+  (def crange-unsatisfied-size ((n int)) -> i64
+    (if (fixnump n) (unsatisfied-size-core n) -1))
+  ;; Every invalid wide writer argument leaves the entire destination unchanged.
+  (def crange-emit-satisfied-into ((dst !u8-vec) (wp int) (first int) (last int) (n int)) -> !u8-vec
+    (if (and (fixnump wp) (fixnump first) (fixnump last) (fixnump n))
+      (emit-satisfied-core dst wp first last n) dst))
+  ;; The unsatisfied writer has the same fail-closed integer boundary.
+  (def crange-emit-unsatisfied-into ((dst !u8-vec) (wp int) (n int)) -> !u8-vec
+    (if (and (fixnump wp) (fixnump n)) (emit-unsatisfied-core dst wp n) dst))
+  ;; Body length and status must be bounded integer arguments, not boxed values.
+  (def crange-matches-body-len? ((meta &i64-vec) (status int) (body-len int)) -> bool
+    (if (and (fixnump status) (fixnump body-len)) (matches-core meta status body-len) nil)))
