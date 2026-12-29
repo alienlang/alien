@@ -3,10 +3,10 @@ const fonts='-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,
 export const fontCss=(q,w)=>`${w} ${q/16}px ${fonts}`,lineHQ4=(q)=>M.ceil(q*1.25);
 const fits=(p,w)=>p&&w>0&&w>=p.wQ4&&w>=p.lo&&!(p.maxWQ4>0&&w>p.maxWQ4);
 export class TextMeasurer{
-constructor({ctx,segmenter=G.Intl?.Segmenter?new Intl.Segmenter(void 0,{granularity:"grapheme"}):null}={}){
+constructor({ctx,segmenter}={}){
 OA(this,{ctx,seg:segmenter,recent:new Map(),pinned:new Map()});}
 wq4(s){return M.ceil(this.ctx.measureText(s).width*16);}
-graphemes(s){return this.seg?Array.from(this.seg.segment(s),(x)=>x.segment):Array.from(s);}
+graphemes(s){if(this.seg===void 0)this.seg=G.Intl?.Segmenter?new Intl.Segmenter(void 0,{granularity:"grapheme"}):null;return this.seg?Array.from(this.seg.segment(s),(x)=>x.segment):Array.from(s);}
 wrap(text,q,w,maxW,maxL=0){
 this.ctx.font=fontCss(q,w);const no=maxW<=0||maxW>=AM.AM_Q4_COORD_MAX,ls=[];
 let lo=0;const le=(s,x=this.wq4(s))=>x<=maxW&&(maxL>0&&ls.length>=maxL||(lo=M.max(lo,x)),1);
