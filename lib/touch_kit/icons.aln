@@ -107,7 +107,7 @@
 
   ;; Return all 27 canonical icon names in Tier A then Tier B order.
   (def icon-all-names () -> (list str)
-    (append (icon-tier-a-names) (icon-tier-b-names)))
+    (list "albums" "bookmark" "camera" "expand" "feed" "heart" "heart.fill" "moon" "pin" "refresh" "share" "sparkles" "studio" "sun" "verified" "worlds" "add" "albums.fill" "bell" "bookmark.fill" "comment" "home" "home.fill" "more" "search" "send" "worlds.fill"))
 
   ;; Check equal-width catalog entries without building or slicing a list of strings.
   (def- name-in-bucket? ((name str) (bucket str) (i i64) (end i64) (stride i64)) -> bool
