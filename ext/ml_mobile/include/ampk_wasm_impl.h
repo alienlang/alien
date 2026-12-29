@@ -68,7 +68,14 @@ AMPK_WASM_INLINE float w_f16_leaf(const uint8_t *p) {
     if (__builtin_expect(ax - 0x0400u < 0x7800u, 1)) return ampk_bits_f32(sign | (m + 0x38000000u));
     return ampk_bits_f32(sign | (ax < 0x0400u ? ampk_f32_bits(ampk_bits_f32(m) * 0x1p112f) : 0x7F800000u | m));
 }
-static inline void w_block_step(float acc[2], size_t b, int32_t isum, const uint8_t *wb, const uint8_t *ab) { acc[b & 1u] += (float)isum * (w_f16_leaf(wb) * w_f16_leaf(ab)); }
+/* SIMD128 has two callers, so -Os would share the step and call it for each block. Relaxed SIMD has one caller,
+ * which clang inlines by itself; forcing it there only makes the code larger. */
+#if defined(AMPK_WASM_RELAXED)
+static inline
+#else
+AMPK_WASM_INLINE
+#endif
+void w_block_step(float acc[2], size_t b, int32_t isum, const uint8_t *wb, const uint8_t *ab) { acc[b & 1u] += (float)isum * (w_f16_leaf(wb) * w_f16_leaf(ab)); }
 static inline v128_t w_f16x4_cold(const uint8_t *p) { return ampk_wasm_f16x4_from_u32x4(wasm_u32x4_extend_low_u16x8(wasm_v128_load64_zero(p))); }
 static inline v128_t w_u16x4_ptrs(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2, const uint8_t *p3) {
     return wasm_u32x4_make(ampk_load_u16(p0), ampk_load_u16(p1), ampk_load_u16(p2), ampk_load_u16(p3));
