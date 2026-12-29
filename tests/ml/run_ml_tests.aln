@@ -2988,14 +2988,14 @@
 ;; First index of each part of the two list-shaped sections; the last part runs to the end. Cut by measured 4-vCPU CI
 ;; time (runs 52338741275 & 52356146122): cpu_a..cpu_d hold the first 70 of the 76 workers. cpu_e and cpu_f share the last
 ;; six, which outgrew one part. With two workers on 4 CPUs both take about 20 min, cpu_f with ML_TEST_TAIL=1 included.
-;; pure_gpu splits the 85 jobs into 32 parts (a..z, aa..af), breaking the
+;; pure_gpu splits the 88 jobs into 32 parts (a..z, aa..af), breaking the
 ;; former pure_gpu_t (1166s -> 3 parts <= 498s) and pure_gpu_z (>1500s timeout -> 5 parts <= 472s) well below the 1500s
 ;; worker limit. The table is data rather than a cond, so check-part-cuts catches a merge keeping two entries.
 (def- part-cut-table () -> (list (pair str (list i64)))
   (list (cons "cpu" '(0 28 47 61 70 73))
         (cons "pure_gpu"
-              '(0 3 23 27 30 32 40 42 43 46 47 48 50 51 52 53 54 55 56
-                57 59 61 63 64 66 67 69 71 76 78 81 83))))
+              '(0 3 23 27 30 32 40 42 43 46 47 48 50 51 52 53 54 55 57
+                58 60 62 64 65 67 68 70 72 77 79 82 84))))
 
 ;; Sections split into parts named <base>_a.._z, <base>_aa.._zz: (base . parts). Together the parts run every check once.
 (def- section-parts () -> (list (pair str i64))
@@ -3303,6 +3303,7 @@
              ("Wave 8B CUDA Core freestanding Typed Alien-S leaves (m18_w8b_cuda_core_fs_test)" "runtime_leaves" "m18_w8b_cuda_core_fs_test" ok)
              ("Wave 8A freestanding Typed Alien-S cuBLAS/cuBLASLt/FP8/FP4 leaves (m18_w8a_cublas_fs_test)" "runtime_leaves" "m18_w8a_cublas_fs_test" ok)
              ("Leaf --seed-dir cache tests (m18_leaf_seed_cache_test)" "runtime_leaves" "m18_leaf_seed_cache_test" ok)
+             ("Objects and record layouts of C for the pure Alien drivers (m18_c_object_layout_fs_test)" "ffi/host_leaves" "m18_c_object_layout_fs_test" ok)
              ("CUDA Graph capture, PTX audit and strided-copy bounds (m9_cgraph_ptx_audit_test)" "gpu" "m9_cgraph_ptx_audit_test" ok)
              ("Wave 8C Distributed Suite freestanding Typed Alien-S leaves (m18_w8c_dist_suite_fs_test)" "runtime_leaves" "m18_w8c_dist_suite_fs_test" ok)
              ("SHM DMA driver-call and reducer programs: golden traces and planted faults (m18_bd2)" "runtime_leaves" "m18_bd2_dma_ops_fs_test" ok)
