@@ -100,47 +100,96 @@
   ;; Format a non-negative integer as a 16-character lowercase hex string (`0x` omitted).
   (def u64-hex ((v i64)) -> str (u64-hex-loop v 15 (strbuf-new 16)))
 
-  ;; Copy ordinary ASCII spans in one write; preserve every non-ASCII byte without UTF-8 normalization.
-  (def- json-esc ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (finish-str sb)
-      (let* ((j (bytes-find-json-special s i n))
-             ((out !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
-        (if (fx>= j n) (finish-str out)
-          (let ((b (byte s j)))
-            (json-esc s (fx+ j 1) n
-                  (cond
-                    ((fx= b 34) (strbuf-push-str! out "\\\""))
-                    ((fx= b 92) (strbuf-push-str! out "\\\\"))
-                    ((fx= b 8) (strbuf-push-str! out "\\b"))
-                    ((fx= b 12) (strbuf-push-str! out "\\f"))
-                    ((fx= b 10) (strbuf-push-str! out "\\n"))
-                    ((fx= b 13) (strbuf-push-str! out "\\r"))
-                    ((fx= b 9) (strbuf-push-str! out "\\t"))
-                    ((fx< b 32)
-                     (let* (((s1 !strbuf) (strbuf-push-str! out "\\u00"))
-                            ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-nib (fxshr b 4)))))
-                       (strbuf-push-byte! s2 (_cu/hex-nib (fxand b 15)))))
-                    (t (strbuf-push-byte! out b)))))))))
+  ;; Escape one byte b < 128 into sb as a single wide store, preserving every byte value.
+  ;; The two tight loops below inline this same table because the caller is not inlined.
+  (def- json-esc-special ((sb !strbuf) (b i64)) -> !strbuf
+    (cond
+      ((fx= b 34) (strbuf-push-u16! sb 8796))
+      ((fx= b 92) (strbuf-push-u16! sb 23644))
+      ((fx= b 10) (strbuf-push-u16! sb 28252))
+      ((fx= b 13) (strbuf-push-u16! sb 29276))
+      ((fx= b 9) (strbuf-push-u16! sb 29788))
+      ((fx= b 8) (strbuf-push-u16! sb 25180))
+      ((fx= b 12) (strbuf-push-u16! sb 26204))
+      ((fx< b 32)
+       (let* (((s1 !strbuf) (strbuf-push-u32! sb 808482140))
+              ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-nib (fxshr b 4)))))
+         (strbuf-push-byte! s2 (_cu/hex-nib (fxand b 15)))))
+      (t (strbuf-push-byte! sb b))))
 
-  ;; Count only escape expansion, skipping ordinary spans, so the builder never doubles its storage.
-  (def- json-escaped-size ((s str) (i i64) (n i64) (size i64)) -> i64
-    (if (fx>= i n) size
-      (let ((j (bytes-find-json-special s i n)))
-        (if (fx>= j n) size
-          (let* ((b (byte s j))
-                 (extra (cond ((or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 12)
-                                  (fx= b 10) (fx= b 13) (fx= b 9)) 1)
-                              ((fx< b 32) 5) (t 0))))
-            (json-escaped-size s (fx+ j 1) n (fx+ size extra)))))))
+  ;; End of the consecutive byte >= 128 run starting at i (0 <= i < n), so non-ASCII spans pass through in bulk.
+  (def- json-run-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((mask (u64* (u64 72340172838076673) (u64 128)))
+              (m (u64-and (u64-not (bytes-u64-at s i)) mask)))
+         (if (u64= m 0) (json-run-end s (fx+ i 8) n) (fx+ i (fxshr (i64-ctz m) 3)))))
+      ((and (fx< i n) (fx>= (byte s i) 128)) (json-run-end s (fx+ i 1) n))
+      (t i)))
+
+  ;; Consume consecutive specials from i directly, with no scan call per byte, then resume scanning.
+  (def- json-esc-dense ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (finish-str sb)
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 34) (fx= b 92))
+          (json-esc-dense s (fx+ i 1) n
+            (cond
+              ((fx= b 34) (strbuf-push-u16! sb 8796))
+              ((fx= b 92) (strbuf-push-u16! sb 23644))
+              ((fx= b 10) (strbuf-push-u16! sb 28252))
+              ((fx= b 13) (strbuf-push-u16! sb 29276))
+              ((fx= b 9) (strbuf-push-u16! sb 29788))
+              ((fx= b 8) (strbuf-push-u16! sb 25180))
+              ((fx= b 12) (strbuf-push-u16! sb 26204))
+              ((fx< b 32)
+               (let* (((s1 !strbuf) (strbuf-push-u32! sb 808482140))
+                      ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-nib (fxshr b 4)))))
+                 (strbuf-push-byte! s2 (_cu/hex-nib (fxand b 15)))))
+              (t (strbuf-push-byte! sb b))))
+          (json-esc s i i n sb)))))
+
+  ;; Byte loop for short spans, where a scan call costs more than the bytes it skips.
+  (def- json-esc-byte ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (finish-str sb)
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 34) (fx= b 92))
+          (json-esc-byte s (fx+ i 1) n
+            (cond
+              ((fx= b 34) (strbuf-push-u16! sb 8796))
+              ((fx= b 92) (strbuf-push-u16! sb 23644))
+              ((fx= b 10) (strbuf-push-u16! sb 28252))
+              ((fx= b 13) (strbuf-push-u16! sb 29276))
+              ((fx= b 9) (strbuf-push-u16! sb 29788))
+              ((fx= b 8) (strbuf-push-u16! sb 25180))
+              ((fx= b 12) (strbuf-push-u16! sb 26204))
+              ((fx< b 32)
+               (let* (((s1 !strbuf) (strbuf-push-u32! sb 808482140))
+                      ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-nib (fxshr b 4)))))
+                 (strbuf-push-byte! s2 (_cu/hex-nib (fxand b 15)))))
+              (t (strbuf-push-byte! sb b))))
+          (json-esc-byte s (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+  ;; Copy ordinary ASCII spans in one write; preserve every non-ASCII byte without UTF-8 normalization.
+  (def- json-esc ((s str) (anchor i64) (scan i64) (n i64) (sb !strbuf)) -> str
+    (if (fx< (fx- n anchor) 32) (json-esc-byte s anchor n sb)
+      (let ((j (bytes-find-json-special s scan n)))
+        (if (fx>= j n) (finish-str (strbuf-push-slice! sb s anchor n))
+          (let ((b (byte s j)))
+            (if (fx>= b 128)
+              (json-esc s anchor (json-run-end s j n) n sb)
+              (json-esc-dense s (fx+ j 1) n (json-esc-special (strbuf-push-slice! sb s anchor j) b))))))))
 
   ;; Escape a string according to RFC 8259 section 7 (without outer quotes).
   (def json-escape ((s str)) -> str
     (let* ((n (len s)) (j (bytes-find-json-special s 0 n)))
-      (if (fx>= j n) s
-        ;; Oversized outputs retain the original growth path and its refusal diagnostics.
-        (let ((size (json-escaped-size s j n n)))
-          (json-esc s j n (strbuf-push-slice! (strbuf-new (if (fx> size 67108864) n size)) s 0 j))))))
+      (cond
+        ((fx>= j n) s)
+        ((fx< n 32) (json-esc-byte s j n (strbuf-push-slice! (strbuf-new n) s 0 j)))
+        (t
+         (let ((b (byte s j)))
+           (if (fx>= b 128)
+             (json-esc s 0 (json-run-end s j n) n (strbuf-new n))
+             (json-esc-dense s (fx+ j 1) n (json-esc-special (strbuf-push-slice! (strbuf-new n) s 0 j) b))))))))
 
   ;; Render a JSON string literal with full RFC 8259 escaping.
   (def- json-str ((s str)) -> str (cat "\"" (json-escape s) "\""))

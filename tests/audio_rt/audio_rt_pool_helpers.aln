@@ -23,13 +23,16 @@
         (if (or (fx< d 0) (fx> d 9)) 0
           (decimal-width s (fx+ i 1) (imin 17 (fx+ (fx* n 10) d)))))))
 
-  ;; Honor an explicit width in 1..16. Otherwise cap solo suites at 4 workers and nested suites at 2.
+  ;; Honor an explicit width in 1..16, clamp larger positive values (17 and above) to 16.
+  ;; Otherwise cap solo suites at 4 workers and nested suites at 2.
   ;; Any decimal ALIEN_AUDIO_RT_JOBS above 1 means nested, regardless of digit count.
   (def- sub-jobs () -> i64 (!fs-ro !exec)
     (let ((n (decimal-width (or (sh/getenv "AUDIO_RT_SUB_JOBS") "") 0 0)))
-      (if (and (fx> n 0) (fx<= n 16)) n
-        (let ((outer (decimal-width (or (sh/getenv "ALIEN_AUDIO_RT_JOBS") "") 0 0)))
-          (imax 1 (imin (sh/nproc) (if (fx> outer 1) 2 4)))))))
+      (cond ((fx> n 16) 16)
+            ((fx> n 0) n)
+            (t
+             (let ((outer (decimal-width (or (sh/getenv "ALIEN_AUDIO_RT_JOBS") "") 0 0)))
+               (imax 1 (imin (sh/nproc) (if (fx> outer 1) 2 4))))))))
 
   ;; Job `id` that runs `argv` with `env` added. It has no time limit beyond one inside its own argv.
   (def job ((id str) (argv (list str)) (env (? EnvPairs))) -> SubJob (vec id argv env nil nil))
@@ -54,11 +57,29 @@
   (def pool-results ((jobs (list SubJob))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
     (let ((rs (collect jobs nil))) (if (same-ids jobs rs) rs nil)))
 
+  ;; First index `k` where result ids deviate from job ids; the expected job id at `k` comes second,
+  ;; the actual result id third (nil when one side has ended).
+  (def- first-mismatch ((jobs (list SubJob)) (rs (list SubRes)) (k i64)) -> (tuple i64 (? str) (? str))
+    (cond ((null jobs) (if (null rs) (vec k nil nil) (vec k nil (at (car rs) 0))))
+          ((null rs) (vec k (at (car jobs) 0) nil))
+          ((equal (at (car jobs) 0) (at (car rs) 0)) (first-mismatch (cdr jobs) (cdr rs) (fx+ k 1)))
+          (t (vec k (at (car jobs) 0) (at (car rs) 0)))))
+
+  ;; Command line of the job at index `k`, or a placeholder when `k` is past the end.
+  (def- job-cmd ((jobs (list SubJob)) (k i64)) -> str
+    (cond ((or (fx< k 0) (null jobs)) "<none>")
+          ((fx= k 0) (string-join (at (car jobs) 1) " "))
+          (t (job-cmd (cdr jobs) (fx- k 1)))))
+
   ;; Reject a missing or misordered result before any caller can inspect it.
   (def- require-results ((name str) (jobs (list SubJob)) (width (? i64))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
     (let ((rs (collect jobs width)))
       (if (same-ids jobs rs) rs
-        (error (cat "[FAIL] " name " pool: want one result for each of " (str (len jobs)) " jobs in order, got " (str (len rs)))))))
+        (let* ((mm (first-mismatch jobs rs 0)) (k (at mm 0)) (want (at mm 1)) (got (at mm 2)))
+          (error (cat "[FAIL] " name " pool: result missing or misordered at index " (str k)
+                      " (failed command " (or want "<none>") " [" (job-cmd jobs k)
+                      "], got " (or got "<ended>") "): want one result for each of " (str (len jobs))
+                      " jobs in order, got " (str (len rs))))))))
 
   ;; Run a bounded pool in submission order. The caller checks individual exit codes.
   (def pool-run ((jobs (list SubJob))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
