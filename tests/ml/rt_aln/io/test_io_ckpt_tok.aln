@@ -5,6 +5,7 @@
 (import io.checkpoint :as ck)
 (import io.tokenizer_io :as tok)
 (import sh :as sh)
+(import str :as s)
 
 ;; Fail the native executable rather than relying on main's return as an exit code.
 (def- check ((label str) (ok bool)) -> i64
@@ -280,7 +281,11 @@
     (let ((reply (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" paths))))
       (expect-err "ERR_TOKENIZER_FORMAT" reply)
       (check "truncated GPT-2 spelling in a merge row"
-             (equal (rt/rterr-msg (cdr reply)) "invalid GPT-2 byte spelling in merge row")))))
+             (equal (rt/rterr-msg (cdr reply)) "invalid GPT-2 byte spelling in merge row")))
+    (write-file vp (cat "{\"" (s/repeat "a" 4097) "\":0}"))
+    (let ((reply (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" paths))))
+      (expect-err "ERR_TOKENIZER_FORMAT" reply)
+      (check "oversized token byte length" (equal (rt/rterr-msg (cdr reply)) "invalid token byte length")))))
 
 ;; One packed key and two large-left-ID keys must stay distinct with the same right ID.
 ;; The first two left IDs differ by 2^30; the third is exactly at the fallback boundary.
