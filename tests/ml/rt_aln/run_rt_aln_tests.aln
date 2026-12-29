@@ -194,7 +194,7 @@
 ;; The ABI tests have fixed final markers. Other tests must match their own named pass banner.
 (def- passed? ((name str) (last str)) -> bool
   (cond
-    ((equal name "p1_ffi_cublaslt_test") (equal last "P1_FFI_CUBLASLT_PASS 50"))
+    ((equal name "p1_ffi_cublaslt_test") (equal last "P1_FFI_CUBLASLT_PASS 53"))
     ((equal name "p1_ffi_nccl_test") (equal last "P1_FFI_NCCL_TEST_PASSED"))
     ((equal name "p1_bridge_so_test") (equal last "P1_BRIDGE_SO_OK"))
     ((equal name "all_modules") (s/starts-with last "ALL_MODULES_PASSED modules="))
@@ -228,7 +228,7 @@
                (cons "[FAIL] a\nP1_X_TEST_PASSED\n" nil))
          0)
        (wrong-verdicts "p1_ffi_cublaslt_test"
-         (list (cons "P1_FFI_CUBLASLT_PASS 50\n" t) (cons "P1_FFI_CUBLASLT_PASS 49\n" nil))
+         (list (cons "P1_FFI_CUBLASLT_PASS 53\n" t) (cons "P1_FFI_CUBLASLT_PASS 52\n" nil))
          0)))
 
 ;; Tally each finished job. Build jobs have no pass marker; run jobs must print one unless they skip as a suite.

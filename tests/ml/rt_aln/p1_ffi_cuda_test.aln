@@ -486,6 +486,7 @@
   (let* ((c (chk c (equal (rc-trips api '(1 2 100 700 901 999)) '(1 2 100 700 901 999)) "cu-err-rc of driver errors"))
          (_0 (ffi-write-i32 (st) 4 1))
          (c (chk c (equal (rc-trips api '(2 906)) '(2 906)) "cu-err-rc of errors without a name"))
+         (c (chk c (fx= (cu/cu-err-rc (e/rt-err "ERR_CUDA" "cuX failed: 123456789")) 123456789) "cu-err-rc reads nine digits"))
          (_1 (st-set! 0 0))
          (old (cdr (mock-load (list "cuEventQuery"))))
          (c (chk c (equal (list (cu/cu-err-rc (cu/cu-init api 0)) (cu/cu-err-rc (cu/cu-init api -1))
