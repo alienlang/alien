@@ -149,6 +149,8 @@
   (def (desktop-host-set-quarantined s c) ((h (DesktopHost s c)) (flag bool)) -> (DesktopHost s c) (upd host h input-quarantined flag))
   ;; Replace committed tree directly (incremental patch test hook).
   (def (desktop-host-set-committed s c) ((h (DesktopHost s c)) (tree DesktopTree)) -> (DesktopHost s c) (upd host h committed tree))
+  ;; Share the runtime-only host rebuild across commit and recovery sites.
+  (def- (with-app s c) ((h (DesktopHost s c)) (rt (app/AppRuntime s))) -> (DesktopHost s c) (upd host h app rt))
   ;; Mark committed tree has-tree as false while keeping has-committed-frame intact.
   (def (desktop-host-clear-committed-tree s c) ((h (DesktopHost s c))) -> (DesktopHost s c)
     (let ((ct (desktophost-committed h)))
@@ -186,13 +188,14 @@
         ((res/Err _) (cons err-w err-h))
         ((res/Ok t3) (clamp-measure (at t3 1) (at t3 2) mw)))))
 
-  ;; Refresh AppRuntime's measure-fn with the host's current cb-ctx before stepping layout.
-  (def- (bind-live-measure s c) ((h (DesktopHost s c))) -> (DesktopHost s c)
-    (match (desktopcallbacks-measure-text (desktophost-cb h))
-      ((res/None) h)
-      ((res/Some mf)
-       (upd host h app (app/app-with-measure-fn (desktophost-app h)
-                                                (make-meas-fn mf (desktophost-cb-ctx h) -2147483648 -2147483648))))))
+  ;; Enter a turn and, when installed, bind layout measurement to the current callback context.
+  (def- (start-turn s c) ((h (DesktopHost s c))) -> (DesktopHost s c)
+    (let ((rt (match (desktopcallbacks-measure-text (desktophost-cb h))
+                ((res/None) (desktophost-app h))
+                ((res/Some mf)
+                 (app/app-with-measure-fn (desktophost-app h)
+                                         (make-meas-fn mf (desktophost-cb-ctx h) -2147483648 -2147483648))))))
+      (upd host h app rt in-turn t)))
 
   ;; Wrap AppSpec so disallowed capability bits fail before commit and live turns use cb.measure-text.
   (def- (adapt-spec s c) ((spec (app/AppSpec s)) (prof i64) (host-policy-mask i64)
@@ -251,100 +254,95 @@
     (if (null chs) ns
       (let* ((cid (car chs)) (ch (get ns cid)))
         (detach-children (if (null ch) ns (put ns cid (upd node ch parent-id 0))) (cdr chs)))))
-  ;; Rebuild DesktopTree with updated node map and root-id.
-  (def- tree-put ((t0 DesktopTree) (ns (map i64 DesktopNode)) (rid i64)) -> DesktopTree
-    (make-desktoptree ns rid (desktoptree-has-tree t0) (desktoptree-view-epoch t0) (desktoptree-frame-seq t0)))
 
-  ;; Apply BpSetPropStr to node n, enforcing UTF-8 truncation and NATIVE_KIND immutability.
-  (def- apply-prop-str ((n DesktopNode) (pid i64) (v str)) -> (res/Result DesktopNode i64)
-    (cond
-      ((= pid (p/AM-PROP-TEXT)) (res/Ok (upd node n text (truncate-utf8 v 127))))
-      ((= pid (p/AM-PROP-NATIVE-KIND))
-       (let ((cur (desktopnode-native-kind n)))
-         (if (or (not (= (desktopnode-kind n) (p/AM-VIEW-NATIVE)))
-                 (not (cod/ascii-id-valid? v 63))
-                 (and (> (len cur) 0) (not (equal cur v))))
-           (res/Err (p/AM-ERR-INVALID))
-           (res/Ok (upd node n native-kind v)))))
-      (t (res/Ok n))))
-
-  ;; Apply a single decoded BpOp onto shadow tree t0 under profile and view-epoch.
-  (def- apply-bp-op ((prof i64) (vep i64) (t0 DesktopTree) (op cod/BpOp)) -> (res/Result DesktopTree i64)
-    (let ((ns (desktoptree-nodes t0)) (rid (desktoptree-root-id t0)))
-      (match op
-        ((cod/BpCreate id kind)
+  ;; Apply one op to the node map and root. A nil map carries the error code instead of a root ID.
+  (def- apply-bp-op ((prof i64) (vep i64) (ns (map i64 DesktopNode)) (rid i64) (op cod/BpOp))
+       -> (pair (? (map i64 DesktopNode)) i64)
+    (match op
+      ((cod/BpCreate id kind)
+       (cond
+         ((not (p/am-profile-view-admitted-p prof kind)) (cons nil (p/AM-ERR-INVALID)))
+         ((or (<= id 0) (not (null (get ns id))) (>= (len ns) 256)) (cons nil (p/AM-ERR-OOM)))
+         (t (cons (put ns id (new-node id kind)) rid))))
+      ((cod/BpSetRoot id)
+       (if (= id 0) (cons ns 0)
+         (let ((rn (get ns id)))
+           (if (or (null rn) (not (= (desktopnode-parent-id rn) 0))) (cons nil (p/AM-ERR-INVALID))
+             (cons ns id)))))
+      ((cod/BpInsertChild pid cid idx)
+       (let ((par (get ns pid)) (ch (get ns cid)))
          (cond
-           ((not (p/am-profile-view-admitted-p prof kind)) (res/Err (p/AM-ERR-INVALID)))
-           ((or (<= id 0) (not (null (get ns id))) (>= (len ns) 256)) (res/Err (p/AM-ERR-OOM)))
-           (t (res/Ok (tree-put t0 (put ns id (new-node id kind)) rid)))))
-        ((cod/BpSetRoot id)
-         (if (= id 0) (res/Ok (tree-put t0 ns 0))
-           (let ((rn (get ns id)))
-             (if (or (null rn) (not (= (desktopnode-parent-id rn) 0))) (res/Err (p/AM-ERR-INVALID))
-               (res/Ok (tree-put t0 ns id))))))
-        ((cod/BpInsertChild pid cid idx)
-         (let ((par (get ns pid)) (ch (get ns cid)))
-           (cond
-             ((or (null par) (null ch) (= (desktopnode-kind par) (p/AM-VIEW-NATIVE))
-                  (= cid pid) (= cid rid) (not (= (desktopnode-parent-id ch) 0))
-                  (< idx 0) (> idx (len (desktopnode-children par))))
-              (res/Err (p/AM-ERR-INVALID)))
-             ((>= (len (desktopnode-children par)) 64) (res/Err (p/AM-ERR-OOM)))
-             (t (let ((par1 (upd node par children (list-insert-at (desktopnode-children par) idx cid))))
-                  (res/Ok (tree-put t0 (put (put ns pid par1) cid (upd node ch parent-id pid)) rid)))))))
-        ((cod/BpRemoveChild pid cid)
-         (let ((par (get ns pid)) (ch (get ns cid)))
-           (if (or (null par) (null ch)) (res/Err (p/AM-ERR-INVALID))
-             (let ((rm (list-remove-val (desktopnode-children par) cid)))
-               (if (not (car rm)) (res/Err (p/AM-ERR-INVALID))
-                 (res/Ok (tree-put t0 (put (put ns pid (upd node par children (cdr rm)))
-                                           cid (upd node ch parent-id 0)) rid)))))))
-        ((cod/BpMoveChild pid cid dst)
-         (let ((par (get ns pid)))
-           (if (or (null par) (< dst 0) (>= dst (len (desktopnode-children par)))) (res/Err (p/AM-ERR-INVALID))
-             (let ((rm (list-remove-val (desktopnode-children par) cid)))
-               (if (not (car rm)) (res/Err (p/AM-ERR-INVALID))
-                 (res/Ok (tree-put t0 (put ns pid (upd node par children (list-insert-at (cdr rm) dst cid))) rid)))))))
-        ((cod/BpDestroy id)
-         (let ((n (get ns id)))
-           (if (null n) (res/Err (p/AM-ERR-INVALID))
-             (let* ((pid (desktopnode-parent-id n))
-                    (ns1 (if (= pid 0) ns
-                           (let ((par (get ns pid)))
-                             (if (null par) ns
-                               (put ns pid (upd node par children (cdr (list-remove-val (desktopnode-children par) id))))))))
-                    (ns2 (del (detach-children ns1 (desktopnode-children n)) id)))
-               (res/Ok (tree-put t0 ns2 (if (= rid id) 0 rid)))))))
-        ((cod/BpSetPropI32 id pid v)
-         (let ((n (get ns id)))
-           (if (or (null n) (not (p/am-profile-prop-i32-p prof pid))) (res/Err (p/AM-ERR-INVALID))
-             (let ((sv (if (or (= pid (p/AM-PROP-BG-RGBA)) (= pid (p/AM-PROP-FG-RGBA)) (= pid (p/AM-PROP-BORDER-RGBA)))
-                         (cod/u32-bits v) v)))
-               (res/Ok (tree-put t0 (put ns id (upd node n props (put (desktopnode-props n) pid sv))) rid))))))
-        ((cod/BpSetPropStr id pid v)
-         (let ((n (get ns id)))
-           (if (or (null n) (not (p/am-profile-prop-str-p prof pid))) (res/Err (p/AM-ERR-INVALID))
-             (match (apply-prop-str n pid v)
-               ((res/Err e) (res/Err e)) ((res/Ok n1) (res/Ok (tree-put t0 (put ns id n1) rid)))))))
-        ((cod/BpUnsetProp id pid)
-         (let ((n (get ns id)))
-           (cond
-             ((or (null n) (= pid (p/AM-PROP-NATIVE-KIND))
-                  (and (not (p/am-profile-prop-i32-p prof pid)) (not (p/am-profile-prop-str-p prof pid))))
-              (res/Err (p/AM-ERR-INVALID)))
-             ((= pid (p/AM-PROP-TEXT)) (res/Ok (tree-put t0 (put ns id (upd node n text "")) rid)))
-             (t (res/Ok (tree-put t0 (put ns id (upd node n props (del (desktopnode-props n) pid))) rid))))))
-        ((cod/BpBindEvent id ev hid)
-         (let ((n (get ns id)))
-           (if (or (null n) (not (p/am-profile-event-bindable-p prof (desktopnode-kind n) ev)))
-             (res/Err (p/AM-ERR-INVALID))
-             (let ((n1 (if (= ev (p/AM-EV-TAP)) (upd node n tap-handler hid tap-epoch vep) n)))
-               (res/Ok (tree-put t0 (put ns id n1) rid))))))
-        ((cod/BpSetFrame id x y w h)
-         (let ((n (get ns id)))
-           (if (null n) (res/Err (p/AM-ERR-INVALID))
-             (res/Ok (tree-put t0 (put ns id (upd node n x-q4 x y-q4 y w-q4 w h-q4 h)) rid)))))
-        (_ (res/Ok t0)))))
+           ((or (null par) (null ch) (= (desktopnode-kind par) (p/AM-VIEW-NATIVE))
+                (= cid pid) (= cid rid) (not (= (desktopnode-parent-id ch) 0)) (< idx 0))
+            (cons nil (p/AM-ERR-INVALID)))
+           (t
+            (let* ((children (desktopnode-children par)) (n (len children)))
+              (cond
+                ((> idx n) (cons nil (p/AM-ERR-INVALID)))
+                ((>= n 64) (cons nil (p/AM-ERR-OOM)))
+                (t (let ((par1 (upd node par children (list-insert-at children idx cid))))
+                     (cons (put (put ns pid par1) cid (upd node ch parent-id pid)) rid)))))))))
+      ((cod/BpRemoveChild pid cid)
+       (let ((par (get ns pid)) (ch (get ns cid)))
+         (if (or (null par) (null ch)) (cons nil (p/AM-ERR-INVALID))
+           (let ((rm (list-remove-val (desktopnode-children par) cid)))
+             (if (not (car rm)) (cons nil (p/AM-ERR-INVALID))
+               (cons (put (put ns pid (upd node par children (cdr rm)))
+                          cid (upd node ch parent-id 0)) rid))))))
+      ((cod/BpMoveChild pid cid dst)
+       (let ((par (get ns pid)))
+         (if (or (null par) (< dst 0) (>= dst (len (desktopnode-children par)))) (cons nil (p/AM-ERR-INVALID))
+           (let ((rm (list-remove-val (desktopnode-children par) cid)))
+             (if (not (car rm)) (cons nil (p/AM-ERR-INVALID))
+               (cons (put ns pid (upd node par children (list-insert-at (cdr rm) dst cid))) rid))))))
+      ((cod/BpDestroy id)
+       (let ((n (get ns id)))
+         (if (null n) (cons nil (p/AM-ERR-INVALID))
+           (let* ((pid (desktopnode-parent-id n))
+                  (ns1 (if (= pid 0) ns
+                         (let ((par (get ns pid)))
+                           (if (null par) ns
+                             (put ns pid (upd node par children (cdr (list-remove-val (desktopnode-children par) id))))))))
+                  (ns2 (del (detach-children ns1 (desktopnode-children n)) id)))
+             (cons ns2 (if (= rid id) 0 rid))))))
+      ((cod/BpSetPropI32 id pid v)
+       (let ((n (get ns id)))
+         (if (or (null n) (not (p/am-profile-prop-i32-p prof pid))) (cons nil (p/AM-ERR-INVALID))
+           (let ((sv (if (or (= pid (p/AM-PROP-BG-RGBA)) (= pid (p/AM-PROP-FG-RGBA)) (= pid (p/AM-PROP-BORDER-RGBA)))
+                       (cod/u32-bits v) v)))
+             (cons (put ns id (upd node n props (put (desktopnode-props n) pid sv))) rid)))))
+      ((cod/BpSetPropStr id pid v)
+       (let ((n (get ns id)))
+         (cond
+           ((or (null n) (not (p/am-profile-prop-str-p prof pid))) (cons nil (p/AM-ERR-INVALID)))
+           ((= pid (p/AM-PROP-TEXT)) (cons (put ns id (upd node n text (truncate-utf8 v 127))) rid))
+           ((= pid (p/AM-PROP-NATIVE-KIND))
+            (let ((cur (desktopnode-native-kind n)))
+              (if (or (not (= (desktopnode-kind n) (p/AM-VIEW-NATIVE)))
+                      (not (cod/ascii-id-valid? v 63))
+                      (and (> (len cur) 0) (not (equal cur v))))
+                (cons nil (p/AM-ERR-INVALID))
+                (cons (put ns id (upd node n native-kind v)) rid))))
+           (t (cons (put ns id n) rid)))))
+      ((cod/BpUnsetProp id pid)
+       (let ((n (get ns id)))
+         (cond
+           ((or (null n) (= pid (p/AM-PROP-NATIVE-KIND))
+                (and (not (p/am-profile-prop-i32-p prof pid)) (not (p/am-profile-prop-str-p prof pid))))
+            (cons nil (p/AM-ERR-INVALID)))
+           ((= pid (p/AM-PROP-TEXT)) (cons (put ns id (upd node n text "")) rid))
+           (t (cons (put ns id (upd node n props (del (desktopnode-props n) pid))) rid)))))
+      ((cod/BpBindEvent id ev hid)
+       (let ((n (get ns id)))
+         (if (or (null n) (not (p/am-profile-event-bindable-p prof (desktopnode-kind n) ev)))
+           (cons nil (p/AM-ERR-INVALID))
+           (let ((n1 (if (= ev (p/AM-EV-TAP)) (upd node n tap-handler hid tap-epoch vep) n)))
+             (cons (put ns id n1) rid)))))
+      ((cod/BpSetFrame id x y w h)
+       (let ((n (get ns id)))
+         (if (null n) (cons nil (p/AM-ERR-INVALID))
+           (cons (put ns id (upd node n x-q4 x y-q4 y w-q4 w h-q4 h)) rid))))
+      (_ (cons ns rid))))
 
   ;; True iff BpOp can alter tree topology or AM_VIEW_NATIVE leaf/kind invariants.
   (def- op-struct-dirty? ((op cod/BpOp)) -> bool
@@ -354,33 +352,35 @@
       ((cod/BpSetPropStr _ pid _) (= pid (p/AM-PROP-NATIVE-KIND)))
       (_ nil)))
 
-  ;; Fold all decoded AMBP ops onto shadow tree t0, tracking whether tree structure changed.
-  (def- apply-bp-ops ((prof i64) (vep i64) (t0 DesktopTree) (ops (list cod/BpOp))
-                      (dirty bool)) -> (res/Result (pair DesktopTree bool) i64)
-    (if (null ops) (res/Ok (cons t0 dirty))
-      (let ((op (car ops)))
-        (let-result ((t1 (apply-bp-op prof vep t0 op)))
-          (apply-bp-ops prof vep t1 (cdr ops) (or dirty (op-struct-dirty? op)))))))
+  ;; Fold decoded ops before allocating the final shadow tree, skipping DFS only for non-structural patches.
+  (def- apply-bp-ops ((prof i64) (vep i64) (fseq i64) (ns (map i64 DesktopNode)) (rid i64)
+                     (ops (list cod/BpOp)) (dirty bool)) -> (res/Result DesktopTree i64)
+    (if (null ops)
+      (if (and dirty (not (= rid 0))
+               (null (check-acyclic-dfs ns rid 0 (map))))
+        (res/Err (p/AM-ERR-INVALID))
+        (res/Ok (make-desktoptree ns rid (not (= rid 0)) vep fseq)))
+      (let* ((op (car ops)) (next (apply-bp-op prof vep ns rid op)) (nodes (car next)))
+        (if (null nodes) (res/Err (cdr next))
+          (apply-bp-ops prof vep fseq nodes (cdr next) (cdr ops) (or dirty (op-struct-dirty? op)))))))
 
-  ;; DFS check verifying strict tree acyclicity, max depth, and AM_VIEW_NATIVE leaf invariants.
+  ;; Walk siblings, threading visited IDs or propagating the first invalid subtree as nil.
   (def- check-acyclic-children ((ns (map i64 DesktopNode)) (chs (list i64)) (depth i64)
-                                (marks (map i64 i64))) -> (res/Option (map i64 i64))
-    (if (null chs) (res/Some marks)
-      (match (check-acyclic-dfs ns (car chs) depth marks)
-        ((res/None) (res/None)) ((res/Some m1) (check-acyclic-children ns (cdr chs) depth m1)))))
+                                (marks (map i64 i64))) -> (? (map i64 i64))
+    (if (null chs) marks
+      (let ((next (check-acyclic-dfs ns (car chs) depth marks)))
+        (if (null next) nil (check-acyclic-children ns (cdr chs) depth next)))))
 
-  ;; Visit one node in the O(V+E) DFS acyclicity/depth validator.
+  ;; Visit one node in the O(V+E) validator; both cycles and shared children repeat a visited ID.
   (def- check-acyclic-dfs ((ns (map i64 DesktopNode)) (id i64) (depth i64)
-                           (marks (map i64 i64))) -> (res/Option (map i64 i64))
-    (if (> depth (p/AM-MAX-TREE-DEPTH)) (res/None)
+                           (marks (map i64 i64))) -> (? (map i64 i64))
+    (if (> depth (p/AM-MAX-TREE-DEPTH)) nil
       (let ((n (get ns id)))
         (cond
-          ((or (null n) (not (null (get marks id)))) (res/None))
+          ((or (null n) (not (null (get marks id)))) nil)
           ((and (= (desktopnode-kind n) (p/AM-VIEW-NATIVE))
-                (or (not (null (desktopnode-children n))) (= (len (desktopnode-native-kind n)) 0)))
-           (res/None))
-          (t (match (check-acyclic-children ns (desktopnode-children n) (fx+ depth 1) (put marks id 1))
-               ((res/None) (res/None)) ((res/Some m1) (res/Some (put m1 id 2)))))))))
+                (or (not (null (desktopnode-children n))) (= (len (desktopnode-native-kind n)) 0))) nil)
+          (t (check-acyclic-children ns (desktopnode-children n) (fx+ depth 1) (put marks id 1)))))))
 
   ;; Phase-1 shadow decode & validate an AMBP v1 wire patch BEFORE app-commit (skips O(V) DFS when non-structural).
   (def (desktop-validate-patch s c) ((h (DesktopHost s c)) (patch-bytes str))
@@ -390,13 +390,9 @@
              (fseq (cod/ambppacket-frame-seq pkt))
              (full-rst (not (= (fxand flags (p/AMBP-FLAG-FULL-RESET)) 0)))
              (base (if full-rst (empty-desktop-tree) (desktophost-committed h))))
-        (let-result ((opr (apply-bp-ops (desktophost-profile h) vep base (cod/ambppacket-ops pkt) full-rst)))
-          (let* ((sh0 (car opr)) (dirty (cdr opr)) (rid (desktoptree-root-id sh0)))
-            (if (and dirty (not (= rid 0))
-                     (match (check-acyclic-dfs (desktoptree-nodes sh0) rid 0 (map)) ((res/None) t) ((res/Some _) nil)))
-              (res/Err (p/AM-ERR-INVALID))
-              (res/Ok (cons (upd host h shadow (make-desktoptree (desktoptree-nodes sh0) rid (not (= rid 0)) vep fseq))
-                            flags))))))))
+        (let-result ((shadow (apply-bp-ops (desktophost-profile h) vep fseq (desktoptree-nodes base)
+                                           (desktoptree-root-id base) (cod/ambppacket-ops pkt) full-rst)))
+          (res/Ok (cons (upd host h shadow shadow) flags))))))
 
   ;; Clamp measured width/height to [0, min(max-w, AM-Q4-COORD-MAX)] x [0, AM-Q4-COORD-MAX].
   (def- clamp-measure ((w i64) (h i64) (max-w i64)) -> (pair i64 i64)
@@ -436,7 +432,7 @@
            (match (cod/encode-ammr (cod/make-ammrpacket (cod/ammqpacket-round pkt) pending-token
                                                         (desktophost-measure-env-gen h) (cdr pr)))
              ((res/Err e) (res/Err e))
-             ((res/Ok rbytes) (res/Ok (cons (upd host h cb-ctx (car pr)) rbytes)))))))))
+             ((res/Ok rbytes) (res/Ok (cons (desktop-host-set-cb-ctx h (car pr)) rbytes)))))))))
 
   ;; Stage committed AMEF effects into the pre-reserved FIFO, checking cap-mask before ACK.
   (def- (phase2-intake-effects s c) ((h (DesktopHost s c)) (is-recovery bool)) -> (res/Result (DesktopHost s c) i64)
@@ -592,7 +588,7 @@
          (let* ((sh (desktophost-shadow h)) (rid (desktoptree-root-id sh)))
            (if (= rid 0) (res/Ok h)
              (let-result ((ctx1 (live-measure-node sh rid (desktophost-cb-ctx h) mf 0 0)))
-               (res/Ok (upd host h cb-ctx ctx1)))))))))
+               (res/Ok (desktop-host-set-cb-ctx h ctx1)))))))))
 
   ;; Dispatch decoded AMEF records one by one via handle-effect while host stays healthy.
   (def- (dispatch-effect-recs s c) ((h (DesktopHost s c)) (recs (list cod/AmefRecord))) -> (DesktopHost s c)
@@ -641,7 +637,7 @@
   ;; Abort pending core turn when still uncommitted, preserving host state for bounded recovery.
   (def- (abort-and-recover s c) ((h (DesktopHost s c)) (tok i64) (reason i64) (depth i64)) -> (pair (DesktopHost s c) i64)
     (let ((h1 (match (app/app-abort (desktophost-app h) tok reason)
-                ((res/Ok rt1) (upd host h app rt1)) ((res/Err _) h))))
+                ((res/Ok rt1) (with-app h rt1)) ((res/Err _) h))))
       (run-recovery h1 depth)))
 
   ;; Full 4-phase transaction commit pipeline matching am_desktop_host.c semantics.
@@ -654,7 +650,7 @@
          (match (live-measure-shadow (car vpr) is-recovery)
            ((res/Err e)
             (match (app/app-abort (desktophost-app (car vpr)) tok (p/AM-ABORT-VALIDATION))
-              ((res/Ok rt1) (cons (upd host h app rt1) e))
+              ((res/Ok rt1) (cons (with-app h rt1) e))
               ((res/Err _) (cons (enter-faulted h) e))))
            ((res/Ok h1)
             (let ((fi (desktophost-fault-inject h1)))
@@ -667,7 +663,7 @@
                 ((and (not is-recovery) (= fi (AM-DESKTOP-INJECT-COMMIT-UNCERTAIN)))
                  (let* ((h2 (upd host h1 fault-inject (AM-DESKTOP-INJECT-NONE)))
                         (rt1 (match (app/app-commit (desktophost-app h2) tok) ((res/Ok r) r) ((res/Err _) (desktophost-app h2)))))
-                   (cons (enter-faulted (upd host h2 app rt1)) (p/AM-ERR-INVALID))))
+                   (cons (enter-faulted (with-app h2 rt1)) (p/AM-ERR-INVALID))))
                 (t
                  (match (app/app-commit (desktophost-app h1) tok)
                    ((res/Err e)
@@ -675,26 +671,23 @@
                       (abort-and-recover h1 tok (p/AM-ABORT-HOST-RESET) depth)
                       (cons (enter-faulted h1) e)))
                    ((res/Ok rt1)
-                    (match (phase2-intake-effects (upd host h1 app rt1) is-recovery)
-                      ((res/Err e) (cons (enter-faulted (upd host h1 app rt1)) e))
-                      ((res/Ok h3) (run-phase3-and-4 h3 depth))))))))))))))
+                    (let ((h2 (with-app h1 rt1)))
+                      (match (phase2-intake-effects h2 is-recovery)
+                        ((res/Err e) (cons (enter-faulted h2) e))
+                        ((res/Ok h3) (run-phase3-and-4 h3 depth)))))))))))))))
 
-  ;; Encode a single AMEV record and execute one guarded 4-phase desktop host turn.
+  ;; Encode an admitted AMEV record and execute one 4-phase desktop host turn.
   (def- (dispatch-single-event s c) ((h (DesktopHost s c)) (rec cod/AmevRecord) (epoch i64)) -> (pair (DesktopHost s c) i64)
-    (cond
-      ((not (= (desktophost-health h) (AM-DESKTOP-OK))) (cons h (p/AM-ERR-INVALID)))
-      ((or (desktophost-input-quarantined h) (desktophost-in-turn h)) (cons h (p/AM-ERR-BUSY)))
-      (t
-       (match (cod/encode-amev-profile (desktophost-profile h)
-                (cod/make-amevpacket 0 epoch (app/appruntime-committed-frame-seq (desktophost-app h)) (list rec)))
-         ((res/Err e) (cons h e))
-         ((res/Ok ev-bytes)
-          (let ((h1 (upd host (bind-live-measure h) in-turn t)))
-            (match (app/app-step (desktophost-app h1) ev-bytes)
-              ((res/Err e) (cons (upd host h1 in-turn nil) (recover-measure-err h1 rec ev-bytes e)))
-              ((res/Ok pr)
-               (let ((res (run-4phase-commit (upd host h1 app (car pr)) (cdr pr) nil 0)))
-                 (cons (upd host (car res) in-turn nil) (cdr res)))))))))))
+    (match (cod/encode-amev-profile (desktophost-profile h)
+             (cod/make-amevpacket 0 epoch (app/appruntime-committed-frame-seq (desktophost-app h)) (list rec)))
+      ((res/Err e) (cons h e))
+      ((res/Ok ev-bytes)
+       (let ((h1 (start-turn h)))
+         (match (app/app-step (desktophost-app h1) ev-bytes)
+           ((res/Err e) (cons (desktop-host-set-in-turn h1 nil) (recover-measure-err h1 rec ev-bytes e)))
+           ((res/Ok pr)
+            (let ((turn (run-4phase-commit (with-app h1 (car pr)) (cdr pr) nil 0)))
+              (cons (desktop-host-set-in-turn (car turn) nil) (cdr turn)))))))))
 
   ;; Send an AM_EV_VIEWPORT event to the desktop host (rejects non-positive or oversized geometry).
   (def (desktop-host-send-viewport s c) ((h (DesktopHost s c)) (w-q4 i64) (h-q4 i64) (scale-q4 i64))
@@ -702,6 +695,7 @@
     (cond
       ((not (= (desktophost-health h) (AM-DESKTOP-OK))) (cons h (p/AM-ERR-INVALID)))
       ((or (<= w-q4 0) (> w-q4 (p/AM-Q4-COORD-MAX)) (<= h-q4 0) (> h-q4 (p/AM-Q4-COORD-MAX))) (cons h (p/AM-ERR-INVALID)))
+      ((or (desktophost-input-quarantined h) (desktophost-in-turn h)) (cons h (p/AM-ERR-BUSY)))
       (t (dispatch-single-event h
            (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 0 (if (= scale-q4 0) 16 scale-q4)
                                 w-q4 h-q4 0 0 (desktophost-measure-env-gen h) "")
@@ -731,23 +725,31 @@
           (fxor (fxshl (fxand (fxshr rgba 16) 255) 8)
                 (fxor (fxshl (fxand (fxshr rgba 8) 255) 16) (fxshl (fxand rgba 255) 24)))))
 
-  ;; Fill horizontal span [off..end) in RGBA u8-vec with little-endian pixel word pix.
-  (def- fill-span-u32 ((buf !u8-vec) (off i64) (end i64) (pix i64)) -> !u8-vec
-    (if (fx>= off end) buf (fill-span-u32 (u8-vec-set-u32 buf off pix) (fx+ off 4) end pix)))
+  ;; Double the initialized pixel prefix until the span is filled, without touching neighboring pixels.
+  (def- fill-span ((buf !u8-vec) (off i64) (have i64) (size i64)) -> !u8-vec
+    (if (fx>= have size) buf
+      (let* ((left (fx- size have)) (n (if (fx< left have) left have)))
+        (fill-span (u8-vec-copy buf (fx+ off have) buf off n) off (fx+ have n) size))))
 
-  ;; Fill rectangle [x0..x1) x [y0..y1) inside RGBA u8-vec row by row.
-  (def- fill-rows ((buf !u8-vec) (w-px i64) (y i64) (y1 i64) (x0 i64) (x1 i64) (pix i64)) -> !u8-vec
-    (if (fx>= y y1) buf
-      (let* ((off (fx* (fx+ (fx* y w-px) x0) 4)) (end (fx* (fx+ (fx* y w-px) x1) 4))
-             ((b1 !u8-vec) (fill-span-u32 buf off end pix)))
-        (fill-rows b1 w-px (fx+ y 1) y1 x0 x1 pix))))
+  ;; Copy the first filled row to each following row without touching stride padding.
+  (def- repeat-rows ((buf !u8-vec) (src i64) (dst i64) (stride i64) (row i64) (left i64)) -> !u8-vec
+    (if (fx= left 0) buf
+      (repeat-rows (u8-vec-copy buf dst buf src row) src (fx+ dst stride) stride row (fx- left 1))))
+
+  ;; Fill one row, then replicate it at the framebuffer stride.
+  (def- fill-rows ((buf !u8-vec) (off i64) (stride i64) (row i64) (rh i64) (pix i64)) -> !u8-vec
+    (let (((seed !u8-vec) (u8-vec-set-u32 buf off pix)))
+      (if (fx= row stride) (fill-span seed off 4 (fx* row rh))
+        (repeat-rows (fill-span seed off 4 row) off (fx+ off stride) stride row (fx- rh 1)))))
 
   ;; Clip and fill a rectangle when alpha > 0; mirrors am_desktop_host.c fill_rect_rgba.
   (def- fill-rect-rgba ((buf !u8-vec) (w-px i64) (h-px i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64)) -> !u8-vec
     (if (= (fxand rgba 255) 0) buf
       (let ((cx0 (if (< x0 0) 0 x0)) (cy0 (if (< y0 0) 0 y0))
             (cx1 (if (> x1 w-px) w-px x1)) (cy1 (if (> y1 h-px) h-px y1)))
-        (if (or (>= cx0 cx1) (>= cy0 cy1)) buf (fill-rows buf w-px cy0 cy1 cx0 cx1 (rgba->le-u32 rgba))))))
+        (if (or (>= cx0 cx1) (>= cy0 cy1)) buf
+          (fill-rows buf (fxshl (fx+ (fx* cy0 w-px) cx0) 2) (fxshl w-px 2) (fxshl (fx- cx1 cx0) 2)
+                     (fx- cy1 cy0) (rgba->le-u32 rgba))))))
 
   ;; Rasterize a node list recursively onto RGBA u8-vec.
   (def- render-children-rgba ((t0 DesktopTree) (chs (list i64)) (ox i64) (oy i64)
@@ -789,7 +791,7 @@
       (t
        (let* ((nbytes (fx* (fx* w-px h-px) 4))
               ((b0 !u8-vec) (u8-vec-make nbytes 0))
-              ((b1 !u8-vec) (if (= clear-rgba 0) b0 (fill-span-u32 b0 0 nbytes (rgba->le-u32 clear-rgba))))
+              ((b1 !u8-vec) (if (= clear-rgba 0) b0 (fill-rows b0 0 nbytes nbytes 1 (rgba->le-u32 clear-rgba))))
               ((b2 !u8-vec) (if (and (desktoptree-has-tree tree) (not (= (desktoptree-root-id tree) 0)))
                               (render-node-rgba tree (desktoptree-root-id tree) 0 0 w-px h-px b1 0) b1)))
          (res/Ok (bytes-from-tvec b2 0 nbytes))))))
