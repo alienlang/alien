@@ -1,0 +1,62 @@
+;;; Spatial studio signals helpers.
+
+(module spatial_studio_mods.spatial_signals
+  (export block-in fb fnv-chans lcg negated samples st-ok)
+  (import ml.math_pure :as mp)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.f32_exact :as fe)
+  (import spatial_studio_mods.spatial_common :only (i2f))
+
+  ;; ---- Pinned output bits and scalar/vector equivalence (reference evaluator) ----
+
+  ;; Next state of a 31-bit linear congruential generator.
+  (def lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  ;; f32 value of a 32-bit pattern.
+  (def fb ((u i64)) -> f64 (fe/f32-of-bits u))
+
+  ;; Input sample `i` of a block for signal class `cls`: 0 noise, 1 impulses, 2 silence, 3 subnormals and values near the
+  ;; 2^-100 flush limit, 4 noise with NaN, +-Inf, +-FLT_MAX and -0.0 mixed in, 5 a loud square wave, 6 one click of -1,
+  ;; 7 two tones at bins 508 and 512 of a 1024-point spectrum, continuous across blocks of 256.
+  (def- sample ((cls i64) (i i64) (s i64)) -> f64
+    (let ((r (fxshr s 8)))
+      (case cls
+        (0 (fe/f32-round (f64- (f64/ (i2f (fxand r 65535)) 32768.0) 1.0)))
+        (1 (if (fx= (fxmod i 61) 7) (if (fx= (fxand r 1) 0) 1.0 -1.0) 0.0))
+        (2 0.0)
+        (3 (fb (fx+ (fxshl (fxand r 1) 31) (fx+ (fx* 226492416 (fxand (fxshr r 1) 1)) (fxand (fxshr r 2) 8388607)))))
+        (4 (case (fxand r 31)
+             (0 (fe/nan-c)) (1 (fb 2139095040)) (2 (fb 4286578688)) (3 (fb 2139095039)) (4 (fb 4286578687)) (5 (fb 2147483648))
+             (else (sample 0 i s))))
+        (5 (if (fx< (fxmod i 50) 25) 1.5 -1.5))
+        (6 (if (fx= i 0) -1.0 0.0))
+        (else (fe/f32-round (f64+ (if (fx= (fxand i 1) 0) 0.3 -0.3) (f64* 0.5 (mp/cos (f64* 3.117048960983623 (i2f i))))))))))
+
+  ;; `n` samples of class `cls`.
+  (def samples ((cls i64) (i i64) (n i64) (s i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc) (samples cls (fx+ i 1) n (lcg s) (cons (sample cls i s) acc))))
+
+  ;; Negate every sample.
+  (def negated ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (negated (cdr xs) (cons (f64* -1.0 (car xs)) acc))))
+
+  ;; `chans` input channels of `n` samples, or for `chans` = -2 an exact anti-phase stereo pair.
+  (def block-in ((chans i64) (cls i64) (n i64) (s i64) (acc (list (list f64)))) -> (list (list f64))
+    (cond
+      ((fx= chans -2) (let ((l (samples cls 0 n s nil))) (list l (negated l nil))))
+      ((fx<= chans 0) acc)
+      (t (block-in (fx- chans 1) cls n (fx+ s 7919) (cons (samples cls 0 n s nil) acc)))))
+
+  ;; Fold the f32 bits of `xs` into 64-bit FNV-1a hash `h`.
+  (def- fnv ((h int) (xs (list f64))) -> int
+    (if (null xs) h
+      (let ((lo (mod h 4294967296)) (u (fe/f32-bits (car xs))))
+        (fnv (mod (* (+ (- h lo) (if (fixnump lo) (fxxor lo (fxand u 4294967295)) 0)) 1099511628211) 18446744073709551616) (cdr xs)))))
+
+  ;; Fold every output channel into `h`.
+  (def fnv-chans ((h int) (chans (list (list f64)))) -> int
+    (if (null chans) h (fnv-chans (fnv h (car chans)) (cdr chans))))
+
+  ;; Unwrap a `(rc . state)` pair.
+  (def st-ok ((r (pair i64 sc/SchedState))) -> sc/SchedState
+    (if (fx= (car r) (sc/ADSP-OK)) (cdr r) (error (cat "spatial_studio_test: sched rc=" (str (car r)))))))

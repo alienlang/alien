@@ -1,0 +1,155 @@
+;; Run one planar f32 workload against the scheduler, emitted native objects, and a real Wasm engine.
+(module spatial_studio_mods.spatial_trace
+  (export Block make-Block block-frames block-inputs
+          trace-ref trace-native trace-wasm build-driver prebuild-kernels native-kernel trace-outputs)
+  (import audio_rt.emit_a64 :as ea)
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt.emit_x64 :as ex)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt_host_helpers :only (repo-root))
+  (import audio_rt_ref_helpers :only (setp))
+  (import dsp.spectral_oracle_test :as oracle)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import spatial_studio_mods.spatial_native_driver :only (native-driver))
+  (import spatial_studio_mods.spatial_wasm_driver :only (wasm-driver))
+
+  ;; Parameter writes immediately precede each block. Each trial starts with a fresh init and table upload.
+  (struct Block (frames i64) (params (list (pair i64 f64))) (inputs (list (list f64))))
+
+  ;; Append exact f32 samples, one complete channel at a time.
+  (def- push-samples ((b !strbuf) (xs (list f64))) -> !strbuf
+    (if (null xs) b (push-samples (strbuf-push-u32! b (fe/f32-bits (car xs))) (cdr xs))))
+
+  ;; Append the raw bits of every channel in order.
+  (def- push-channels ((b !strbuf) (xs (list (list f64)))) -> !strbuf
+    (if (null xs) b (push-channels (push-samples b (car xs)) (cdr xs))))
+
+  ;; Append parameter ID and value pairs for the native and Wasm drivers.
+  (def- push-params ((b !strbuf) (xs (list (pair i64 f64)))) -> !strbuf
+    (if (null xs) b
+      (push-params (strbuf-push-f64! (strbuf-push-u32! b (car (car xs))) (cdr (car xs))) (cdr xs))))
+
+  ;; Append block size, parameter writes, and planar input.
+  (def- push-blocks ((b !strbuf) (blocks (list Block))) -> !strbuf
+    (if (null blocks) b
+      (let* ((x (car blocks))
+             ((h !strbuf) (strbuf-push-u32! (strbuf-push-u32! b (block-frames x)) (len (block-params x))))
+             ((p !strbuf) (push-params h (block-params x))))
+        (push-blocks (push-channels p (block-inputs x)) (cdr blocks)))))
+
+  ;; Append a count and the blocks for each reset of the kernel.
+  (def- push-trials ((b !strbuf) (trials (list (list Block)))) -> str
+    (if (null trials) (strbuf-to-str b)
+      (push-trials (push-blocks (strbuf-push-u32! b (len (car trials))) (car trials)) (cdr trials))))
+
+  ;; Encode the shared trace format. Studio kernels use at most two channels and 256 frames.
+  (def- trace-input ((p sc/Program) (rate i64) (table (list f64)) (trials (list (list Block)))) -> str
+    (let* ((k (sc/program-kernel p))
+           ((b !strbuf) (strbuf-new 65536))
+           ((h !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! b rate) (ir/kernel-chans-in k))
+                                         (ir/kernel-chans-out k)))
+           ((tab !strbuf) (push-samples (strbuf-push-u32! h (len table)) table)))
+      (push-trials tab trials)))
+
+  ;; Require a successful scheduler call.
+  (def- state-ok ((r (pair i64 sc/SchedState))) -> sc/SchedState
+    (if (fx= (car r) (sc/ADSP-OK)) (cdr r) (error (cat "trace setup rc=" (str (car r))))))
+
+  ;; Replay a trial with the evaluator and append each block's exact f32 output.
+  (def- ref-blocks ((b !strbuf) (p sc/Program) (st sc/SchedState) (blocks (list Block))) -> !strbuf
+    (if (null blocks) b
+      (let* ((x (car blocks))
+             (r (sc/sched-process p (setp p st (block-params x)) (block-inputs x) (block-frames x))))
+        (if (fx= (sc/schedout-status r) (sc/ADSP-OK))
+          (ref-blocks (push-channels b (sc/schedout-outs r)) p (sc/schedout-state r) (cdr blocks))
+          (error (cat "trace process rc=" (str (sc/schedout-status r))))))))
+
+  ;; Compute the bit-exact reference for a list of blocks.
+  (def trace-ref ((p sc/Program) (rate i64) (table (list f64)) (blocks (list Block))) -> str
+    (let* ((init (state-ok (sc/sched-init p (sc/sched-empty p) rate)))
+           (st (if (null table) init (state-ok (sc/sched-table-set p init 0 table)))))
+      (strbuf-to-str (ref-blocks (strbuf-new 8192) p st blocks))))
+
+  ;; Commands must succeed before any emitted object or trace result is read.
+  (def- checked ((cmd (list str)) (input str)) -> str !exec
+    (let ((r (sh/exec-cmd cmd input)))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat (car cmd) " exit " (str (at r 0)) ": " (at r 1) (at r 2))))))
+
+  ;; Compile the Alien ABI driver once per architecture.
+  (def build-driver ((dir str) (target str)) -> str (!fs !fs-ro !exec)
+    (let* ((root (repo-root)) (src (sh/path-join dir "studio-driver.aln"))
+           (obj (sh/path-join dir (cat target "-driver.o"))))
+      (let ((forms (native-driver)))
+        (write-file src (sub forms 1 (fx- (len forms) 1))))
+      (checked (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file" src "--target" target "--out-obj" obj "-O2") "")
+      obj))
+
+  ;; Host C compiler for the studio kernels, or nil.
+  (def- host-cc () -> (? str) (!fs-ro !exec) (or (sh/which "clang") (sh/which "gcc")))
+
+  ;; Hosted C11 flags of the studio kernels, whose floating-point flags the suites observe.
+  (def- c11-flags () -> (list str)
+    (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-ftrapping-math"))
+
+  ;; Compile the C11 kernels of `ps` in one bounded pool before `native-kernel` links them.
+  (def prebuild-kernels ((dir str) (ps (list sc/Program))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (oracle/prebuild-c11 dir (host-cc) (c11-flags) ps))
+
+  ;; Build and link a real DSP kernel. The C11 backend compiles only the production emitter's output.
+  (def native-kernel ((dir str) (driver str) (backend str) (p sc/Program)) -> str (!fs !fs-ro !exec)
+    (let* ((k (sc/program-kernel p)) (name (ir/kernel-name k))
+           (bin (sh/path-join dir (cat name "-" backend))) (arm (equal backend "a64")) (c11 (not (or arm (equal backend "x64"))))
+           (host (or (host-cc) (error "studio: clang or gcc required")))
+           (obj (if c11 (oracle/c11-object dir host (c11-flags) p) (sh/path-join dir "kernel.o")))
+           (link (if arm (or (sh/which "aarch64-linux-gnu-gcc")
+                             (error "studio: AArch64 QEMU needs aarch64-linux-gnu-gcc and its static libc")) host))
+           (alias (lambda ((s str)) -> str (cat "-Wl,--defsym,studio_" s "=" name "_" s)))
+           (symbols (list (funcall alias "init") (funcall alias "table_set") (funcall alias "param_set") (funcall alias "process"))))
+      (cond
+        (arm (write-file obj (res/ok-val (ea/emit-a64-elf p))))
+        ((not c11) (write-file obj (res/ok-val (ex/emit-x64-elf p))))
+        (t nil))
+      (checked (append (list link driver obj "-lm" "-ldl" "-pthread" "-o" bin)
+                       (append (if arm (list "-static") nil) symbols)) "")
+      bin))
+
+  ;; Run the Alien ABI driver and return every sample produced by the native kernel.
+  (def trace-native ((dir str) (cmd (list str)) (mode str) (p sc/Program) (rate i64)
+                     (table (list f64)) (trials (list (list Block)))) -> str (!io !fs !fs-ro !exec)
+    (let ((input (sh/path-join dir "studio-input.bin")) (out (sh/path-join dir "studio-output.bin")))
+      (write-file input (trace-input p rate table trials))
+      (let ((msg (checked (append cmd (list input out mode)) "")))
+        (if (and (equal mode "traps") (not (equal (s/trim msg) "flags and traps")))
+          (print "  [SKIP] studio: host cannot enable floating-point traps") nil))
+      (read-file out)))
+
+  ;; Run real unshared Wasm and return the same planar output bytes as the native driver.
+  (def trace-wasm ((dir str) (engine str) (p sc/Program) (rate i64)
+                   (table (list f64)) (trials (list (list Block)))) -> str (!fs !fs-ro !exec)
+    (let ((input (sh/path-join dir "studio-input.bin")) (out (sh/path-join dir "studio-output.bin"))
+          (wasm (sh/path-join dir "studio.wasm")) (js (sh/path-join dir "studio.mjs")))
+      (write-file input (trace-input p rate table trials))
+      (write-file wasm (res/ok-val (ew/emit-wasm p nil)))
+      (write-file js (wasm-driver))
+      (checked (list engine js wasm input out) "")
+      (read-file out)))
+
+  ;; Read one channel from the byte trace into the DSP analysis representation.
+  (def- output-channel ((out str) (off i64) (i i64) (v f64-vec)) -> f64-vec
+    (if (fx< i 0) v
+      (output-channel out off (fx- i 1) (f64-vec-set v i (fe/f32-of-bits (bytes-u32-at out (fx+ off (fx* i 4))))))))
+
+  ;; Decode stereo blocks in trial order, requiring the result to contain exactly those frames.
+  (def trace-outputs ((out str) (blocks (list Block)) (off i64)) -> (list (pair f64-vec f64-vec))
+    (if (null blocks)
+      (if (fx= off (len out)) nil (error "surplus studio samples"))
+      (let* ((n (block-frames (car blocks))) (m (fx* n 4)) (end (fx+ off (fx* m 2))))
+        (if (fx> end (len out)) (error "short studio output")
+          (cons (cons (output-channel out off (fx- n 1) (f64-vec-make n 0.0))
+                      (output-channel out (fx+ off m) (fx- n 1) (f64-vec-make n 0.0)))
+                (trace-outputs out (cdr blocks) end)))))))

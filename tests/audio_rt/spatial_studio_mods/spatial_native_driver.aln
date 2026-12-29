@@ -1,0 +1,101 @@
+;;; Spatial studio native driver adapter.
+
+(module spatial_studio_mods.spatial_native_driver
+  (export native-driver)
+
+  ;; The Alien child calls the native kernel ABI and samples the host fenv directly around process.
+  (def native-driver () -> str
+    (format-sexp '((import macros :only (when unless))
+      (extern-c k-init "studio_init" ((slab c-ptr) (rate u32)) -> i32)
+      (extern-c k-table "studio_table_set" ((slab c-ptr) (id u32) (data c-ptr) (n u32)) -> i32)
+      (extern-c k-param "studio_param_set" ((slab c-ptr) (id u32) (value f64)) -> i32)
+      (extern-c k-process "studio_process" ((slab c-ptr) (ins c-ptr) (outs c-ptr) (n u32)) -> i32)
+      (extern-c c-align "aligned_alloc" ((align u64) (size u64)) -> c-ptr)
+      (extern-c c-clear "feclearexcept" ((mask i32)) -> i32)
+      (extern-c c-test "fetestexcept" ((mask i32)) -> i32)
+      (extern-c c-lookup "dlsym" ((handle c-ptr) (sym c-str)) -> c-ptr)
+
+      ;; Probe whether the libc can enable and disable the requested exceptions.
+      (def- traps-supported ((enable int) (disable int)) -> bool !ffi
+        (and (not (ffi-ptr-null? enable)) (not (ffi-ptr-null? disable))
+             (fx>= (call-c-fn (c-fn (i32) -> i32) enable 29) 0)
+             (fx>= (call-c-fn (c-fn (i32) -> i32) disable 29) 0)))
+
+      ;; Clear and test x86-64 FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW.
+      (def- process ((slab int) (ins int) (outs int) (n i64) (fp bool) (enable int) (disable int)) -> i64 !ffi
+        (when fp (c-clear 29))
+        (unless (ffi-ptr-null? enable) (call-c-fn (c-fn (i32) -> i32) enable 29))
+        (let ((rc (k-process slab ins outs n)))
+          (unless (ffi-ptr-null? disable) (call-c-fn (c-fn (i32) -> i32) disable 29))
+          (let ((flags (if fp (c-test 29) 0)))
+            (if (and (fx= rc 0) (fx= flags 0)) 0
+              (error (cat "process rc=" (str rc) " fenv flags=" (str flags)))))))
+
+      ;; Read and apply the parameter writes that precede a block.
+      (def- params ((slab int) (data str) (off i64) (n i64)) -> i64 !ffi
+        (if (fx= n 0) off
+          (let ((rc (k-param slab (bytes-u32-at data off) (bytes-f64-at data (fx+ off 4)))))
+            (if (fx= rc 0) (params slab data (fx+ off 12) (fx- n 1))
+              (error (cat "param_set rc=" (str rc)))))))
+
+      ;; Fill the input channel pointers and samples from the packed block.
+      (def- inputs ((data str) (off i64) (nbytes i64) (channels i64) (arr int) (buf int) (i i64)) -> i64 !ffi
+        (if (fx= i channels) off
+          (let* ((p (ffi-ptr-add buf (fx* i 1024))) (end (fx+ off nbytes)))
+            (ffi-write-ptr arr (fx* i 8) p)
+            (ffi-write-bytes p 1024 (sub data off end))
+            (inputs data end nbytes channels arr buf (fx+ i 1)))))
+
+      ;; Read output channel bytes directly so signed zeros and other bit patterns survive.
+      (def- outputs ((b !strbuf) (buf int) (nbytes i64) (channels i64) (i i64)) -> !strbuf !ffi
+        (if (fx= i channels) b
+          (outputs (strbuf-push-str! b (ffi-read-str (ffi-ptr-add buf (fx* i 1024)) nbytes))
+                   buf nbytes channels (fx+ i 1))))
+
+      ;; Kernel ABI storage, dimensions and optional FP trap functions.
+      (struct Driver (slab int) (buf int) (ins int) (outs int) (n-in i64) (n-out i64)
+                     (fp bool) (enable int) (disable int))
+
+      ;; Execute successive blocks on the same slab before advancing to the next trial.
+      (def- blocks ((d Driver) (data str) (off i64) (left i64) (rate i64) (table int)
+                    (nt i64) (b !strbuf)) -> str !ffi
+        (if (fx= left 0) (trials d data off rate table nt b)
+          (let* ((n (bytes-u32-at data off))
+                 (p (params (driver-slab d) data (fx+ off 8) (bytes-u32-at data (fx+ off 4))))
+                 (next (inputs data p (fx* n 4) (driver-n-in d) (driver-ins d) (driver-buf d) 0))
+                 (op (ffi-ptr-add (driver-buf d) 2048))
+                 (ip (if (fx= (driver-n-in d) 0) (ffi-null-ptr) (driver-ins d))))
+            (process (driver-slab d) ip (driver-outs d) n (driver-fp d) (driver-enable d) (driver-disable d))
+            (blocks d data next (fx- left 1) rate table nt (outputs b op (fx* n 4) (driver-n-out d) 0)))))
+
+      ;; Reinitialize the same slab and reinstall the table before each independent trial.
+      (def- trials ((d Driver) (data str) (off i64) (rate i64) (table int) (nt i64) (b !strbuf)) -> str !ffi
+        (if (fx= off (len data)) (strbuf-to-str b)
+          (let ((rc (k-init (driver-slab d) rate)))
+            (unless (fx= rc 0) (error (cat "init rc=" (str rc))))
+            (when (fx> nt 0)
+              (let ((r (k-table (driver-slab d) 0 table nt)))
+                (unless (fx= r 0) (error (cat "table_set rc=" (str r))))))
+            (blocks d data (fx+ off 4) (bytes-u32-at data off) rate table nt b))))
+
+      ;; Run one kernel's traces. Each process owns its aligned slab and all ABI pointers until exit.
+      (def xa-cli-main () -> i64 (!ffi !io !fs !fs-ro)
+        (let* ((args (cdr (sys-argv))) (data (read-file (car args))) (mode (nth 2 args))
+               (ni (bytes-u32-at data 4)) (no (bytes-u32-at data 8))
+               (nt (bytes-u32-at data 12)) (end (fx+ 16 (fx* nt 4)))
+               (slab (c-align 128 4194304)) (buf (c-align 128 4096))
+               (arr (c-align 128 128)) (atlas (c-align 128 (fx* (fx/ (fx+ end 127) 128) 128)))
+               (enable (if (equal mode "traps") (c-lookup (ffi-null-ptr) "feenableexcept") (ffi-null-ptr)))
+               (disable (if (ffi-ptr-null? enable) enable (c-lookup (ffi-null-ptr) "fedisableexcept")))
+               (traps (traps-supported enable disable))
+               (d (make-driver slab buf arr (ffi-ptr-add arr 16) ni no (not (equal mode "plain"))
+                               (if traps enable (ffi-null-ptr)) (if traps disable (ffi-null-ptr)))))
+          (when (or (ffi-ptr-null? slab) (ffi-ptr-null? buf) (ffi-ptr-null? arr) (ffi-ptr-null? atlas))
+            (error "studio driver allocation failed"))
+          (ffi-write-ptr (driver-outs d) 0 (ffi-ptr-add buf 2048))
+          (ffi-write-ptr (driver-outs d) 8 (ffi-ptr-add buf 3072))
+          (when (fx> nt 0) (ffi-write-bytes atlas (fx* nt 4) (sub data 16 end)))
+          (write-file (nth 1 args) (trials d data end (bytes-u32-at data 0) atlas nt (strbuf-new 8192)))
+          (when (equal mode "traps")
+            (print (if traps "flags and traps" "flags only")))
+          0))))))

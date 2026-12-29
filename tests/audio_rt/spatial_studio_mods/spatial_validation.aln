@@ -1,0 +1,130 @@
+;;; Spatial studio validation helpers.
+
+(module spatial_studio_mods.spatial_validation
+  (export test-freeverb-allpass-overflow-guard test-spatial-math-ir verify-program-all-backends)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.emit_c11 :as c11)
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt.wasm_audit :as wa)
+  (import audio_rt.emit_a64 :as ea)
+  (import audio_rt.a64_audit :as aa)
+  (import audio_rt.cert :as cert)
+  (import audio_rt.cert_emit :as ce)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.nodes_spatial :as nsp)
+  (import audio_rt.nodes_reverb :as nrv)
+  (import game.sfx_spatial :as gsp)
+  (import spatial_studio_mods.spatial_common :only (need))
+
+  ;; Verify program static validity + C11 + audited Wasm32 (unshared) + audited AArch64 ELF64.
+  (def verify-program-all-backends ((label str) (p-fused sc/Program) (p-unfused sc/Program)) -> i64 !io
+    (let* ((vf (sc/program-violations p-fused))
+           (vu (sc/program-violations p-unfused))
+           (_1 (need (null vf) (cat label " fused violations: " (if (null vf) "" (car vf)))))
+           (_2 (need (null vu) (cat label " unfused violations: " (if (null vu) "" (car vu)))))
+           (cf (c11/emit-c11 p-fused))
+           (_3 (need (res/ok-p cf) (cat label " emit-c11 failed")))
+           (wu (ew/emit-wasm p-unfused nil))
+           (_4 (need (res/ok-p wu) (cat label " emit-wasm failed")))
+           (wbytes (res/ok-val wu))
+           (wvs (wa/audit-wasm p-unfused nil wbytes))
+           (_5 (need (null wvs) (cat label " wasm_audit failed: " (if (null wvs) "" (car wvs)))))
+           (af (ea/emit-a64-elf p-fused))
+           (_6 (need (res/ok-p af) (cat label " emit-a64-elf failed")))
+           (abytes (res/ok-val af))
+           (avs (aa/audit-a64-elf p-fused abytes))
+           (_7 (need (null avs) (cat label " a64_audit failed: " (if (null avs) "" (car avs)))))
+           ;; Verify profile-qualified Lean 4 certificate sections (`_fused` and `_unfused`) emit clean
+           (cf-lean (ce/cert-for-program-profile p-fused))
+           (cu-lean (ce/cert-for-program-profile p-unfused))
+           (_8 (need (and (res/ok-p cf-lean) (res/ok-p cu-lean)) (cat label " cert-for-program-profile failed")))
+           (_9 (need (and (null (cert/cert-source-violations (res/ok-val cf-lean)))
+                          (null (cert/cert-source-violations (res/ok-val cu-lean))))
+                     (cat label " profile Lean cert source violation"))))
+      (print (cat "  [CERT] " label ": IR/C11/Wasm32(" (str (len wbytes)) " B)/AArch64(" (str (len abytes)) " B)/LeanCert OK"))
+      0))
+
+  ;; Evaluate a single pure IR f32 expression through `audio_rt.eval/eval-step`, returning its IEEE f32 bit pattern.
+  (def- eval-f32-expr-bits ((e ir/Expr)) -> i64
+    (let* ((st (ir/make-step "m" (ir/SKFrame) 0 1 (list (ir/SOut 0 e))))
+           (k (ir/make-kernel "adsp_math_chk" 1 0 1 (list 48000) 4 4 4 nil 1024 nil (list st)))
+           (r (res/ok-val (ev/eval-step k st (ev/slab-of k) (ev/make-prims nil nil (map))))))
+      (match (get (ev/run-outs r) 0)
+        ((ev/VF x) (fe/f32-bits x))
+        (_ (error "expected VF")))))
+
+  ;; Evaluate a single pure IR i32 expression (storing into an EI32 KState) via `eval-step`.
+  (def- eval-i32-expr ((e ir/Expr)) -> int
+    (let* ((reg (ir/make-region "o" (ir/EI32) 1 16 (ir/KState) "m"))
+           (st (ir/make-step "m" (ir/SKFrame) 0 0 (list (ir/SStore (ir/TI32) "o" (ir/IConst 0) e))))
+           (k (ir/make-kernel "adsp_math_chk_i" 1 0 0 (list 48000) 4 4 4 nil 1024 (list reg) (list st)))
+           (sl (ev/slab-of k))
+           (r (res/ok-val (ev/eval-step k st sl (ev/make-prims nil nil (map))))))
+      (if-some (v (ev/slab-get (ev/run-slab r) "o"))
+        (match (at v 0)
+          ((ev/VI n) n)
+          (_ (error "expected VI")))
+        (error "missing region o"))))
+
+  ;; Pure-IR verification of section 4.2 exact binary32 `wrap_pi`, signed `round_half_away_i32`, and `hypot_safe(0,0)==+0.0f`.
+  (def test-spatial-math-ir () -> i64 !io
+    (let* ((mk-u (lambda ((bits i64)) -> ir/Expr (ir/XF32 bits)))
+           ;; wrap_pi exact boundary checks: 0x40490FDA -> 0x40490FDA, 0x40490FDB -> 0xC0490FDB,
+           ;; 0xC0490FDB -> 0xC0490FDB, 0x40490FDC -> 0x40490FDA
+           (_1 (need (fx= (eval-f32-expr-bits (nsp/wrap-pi-expr (mk-u 1078530010))) 1078530010) "wrap_pi(0x40490FDA) mismatch"))
+           (_2 (need (fx= (eval-f32-expr-bits (nsp/wrap-pi-expr (mk-u 1078530011))) 3226013659) "wrap_pi(+pi_f32) must fold to -pi_f32"))
+           (_3 (need (fx= (eval-f32-expr-bits (nsp/wrap-pi-expr (mk-u 3226013659))) 3226013659) "wrap_pi(-pi_f32) must stay -pi_f32"))
+           (_4 (need (fx= (eval-f32-expr-bits (nsp/wrap-pi-expr (mk-u 1078530012))) 3226013658) "wrap_pi(0x40490FDC) mismatch"))
+           ;; round_half_away_i32 exact positive & negative tie checks:
+           ;; 0x3EFFFFFF -> 0, 0x3F000000 -> 1, 0xBEFFFFFF -> 0, 0xBF000000 -> -1
+           (_5 (need (equal (eval-i32-expr (nsp/round-half-away-i32-expr (mk-u 1056964607))) 0) "round_half_away(0x3EFFFFFF) != 0"))
+           (_6 (need (equal (eval-i32-expr (nsp/round-half-away-i32-expr (mk-u 1056964608))) 1) "round_half_away(0x3F000000) != 1"))
+           (_7 (need (equal (eval-i32-expr (nsp/round-half-away-i32-expr (mk-u 3204448255))) 0) "round_half_away(0xBEFFFFFF) != 0"))
+           (_8 (need (equal (eval-i32-expr (nsp/round-half-away-i32-expr (mk-u 3204448256))) -1) "round_half_away(0xBF000000) != -1"))
+           ;; hypot_safe(-0.0f, -0.0f) == +0.0f (bit pattern 0)
+           (_9 (need (fx= (eval-f32-expr-bits (nsp/hypot-safe-expr nil (mk-u 2147483648) (mk-u 2147483648))) 0)
+                     "hypot_safe(-0,-0) must be +0.0f"))
+           ;; NaN coordinate guard in game.sfx_spatial
+           (_10 (need (fx= (gsp/az-deg-to-ring-idx (f64/ 0.0 0.0) 24) 0) "az-deg-to-ring-idx(NaN) must return 0")))
+      (print "  [OK] spatial math IR: wrap_pi +/-pi cut, +/- half-away ties, hypot_safe(+0.0f), NaN az guard")
+      0))
+
+  ;; Adversarial check: comb-sum +Inf overflow in Freeverb must be contained at ap0 (never cascading into ap1..ap3 or wiping dry output).
+  (def test-freeverb-allpass-overflow-guard () -> i64 !io
+    (let* ((prog (nrv/w5-freeverb-program nil))
+           (kern (sc/program-kernel prog))
+           (st (car (ir/kernel-steps kern)))
+           (sl0 (ev/slab-of kern))
+           (sl1 (ev/slab-put sl0 "g_params"
+                  (vec (ev/VF 1.0) (ev/VF 0.0) (ev/VF 1.0) (ev/VF 0.5) (ev/VF 1.0) (ev/VF 0.0) (ev/VF 0.0) (ev/VF 0.0))))
+           (vbig (vec-make 8192 (ev/VF (fe/f32-round 1.0e38))))
+           (sl2 (ev/slab-put (ev/slab-put (ev/slab-put (ev/slab-put sl1 "fv_cl03" vbig)
+                                                       "fv_cl47" vbig)
+                                          "fv_cr03" vbig)
+                             "fv_cr47" vbig))
+           (v25 (vec-make 2048 (ev/VF 0.25)))
+           (sl3 (ev/slab-put (ev/slab-put (ev/slab-put sl2 "fv_ap1" v25) "fv_ap2" v25) "fv_ap3" v25))
+           (r (res/ok-val (ev/eval-step kern st sl3 (ev/make-prims (list (ev/VF 0.5) (ev/VF 0.5)) nil (map)))))
+           (val-f (lambda ((v ev/Val)) -> f64 (match v ((ev/VF x) x) (_ -1.0))))
+           (o0 (funcall val-f (get (ev/run-outs r) 0)))
+           (rsl (ev/run-slab r))
+           (ap1-0
+             (if-some (v (ev/slab-get rsl "fv_ap1"))
+               (funcall val-f (at v 0))
+               -1.0))
+           (ap2-0
+             (if-some (v (ev/slab-get rsl "fv_ap2"))
+               (funcall val-f (at v 0))
+               -1.0))
+           (ap3-0
+             (if-some (v (ev/slab-get rsl "fv_ap3"))
+               (funcall val-f (at v 0))
+               -1.0))
+           (_1 (need (and (f64= (f64- o0 o0) 0.0) (f64> o0 0.4)) "Freeverb comb-sum +Inf wiped dry/wet output"))
+           (_2 (need (and (f64> ap1-0 0.05) (f64> ap2-0 0.05) (f64> ap3-0 0.05))
+                     "Freeverb comb-sum +Inf cascaded and wiped ap1..ap3 buffers")))
+      (print "  [OK] freeverb allpass4-stereo +Inf containment guard")
+      0)))

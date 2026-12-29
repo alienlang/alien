@@ -1,0 +1,102 @@
+;;; Spatial studio quality common helpers.
+
+(module spatial_studio_mods.spatial_quality_common
+  (export StudioRun all-p bounded-stereo distance drop energy l2 make-StudioRun map-list noise noise-blocks omega play series stereo stereo-energy tone tone-f32)
+  (import spatial_studio_mods.spatial_trace :as trace)
+  (import ml.math_pure :as mp)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.f32_exact :as fe)
+  (import spatial_studio_mods.spatial_common :only (f64-le fabs64 i2f))
+  (import spatial_studio_mods.spatial_signals :only (negated))
+
+  ;; The program and ABI binary used by the studio quality checks.
+  (struct StudioRun (dir str) (bin str) (program sc/Program) (rate i64) (table (list f64)))
+
+  ;; Run one or more trials against the fused kernel.
+  (def play ((run StudioRun) (trials (list (list trace/Block)))) -> str (!io !fs !fs-ro !exec)
+    (trace/trace-native (studiorun-dir run) (list (studiorun-bin run)) "plain"
+      (studiorun-program run) (studiorun-rate run) (studiorun-table run) trials))
+
+  ;; Build n elements in order without retaining recursive frames.
+  (def (series a) ((n i64) (f (fn (i64) a !pure)) (acc (list a))) -> (list a)
+    (if (fx= n 0) acc
+      (let ((i (fx- n 1))) (series i f (cons (funcall f i) acc)))))
+
+  ;; Map small fixture tables in source order, including effectful checks.
+  (def (map-list a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
+    (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+  ;; True when every fixture entry passes its predicate.
+  (def (all-p a) ((f (fn (a) bool !pure)) (xs (list a))) -> bool
+    (or (null xs) (and (funcall f (car xs)) (all-p f (cdr xs)))))
+
+  ;; Drop the setup blocks before the steady portion of a trial.
+  (def (drop a) ((xs (list a)) (n i64)) -> (list a)
+    (if (or (fx= n 0) (null xs)) xs (drop (cdr xs) (fx- n 1))))
+
+  ;; Sum absolute stereo-response differences one ear at a time.
+  (def distance ((x f64-vec) (y f64-vec) (i i64) (acc f64)) -> f64
+    (if (fx= i (len x)) acc
+      (distance x y (fx+ i 1) (f64+ acc (fabs64 (f64- (at x i) (at y i)))))))
+
+  ;; A PCM frame with the same signal in both channels.
+  (def stereo ((xs (list f64))) -> (list (list f64)) (list xs xs))
+
+  ;; Sample a continuous tone at the given radian step.
+  (def tone ((b i64) (n i64) (amp f64) (w f64)) -> (list f64)
+    (series n (lambda ((i i64)) -> f64 (f64* amp (mp/sin (f64* w (i2f (fx+ (fx* b n) i)))))) nil))
+
+  ;; Round the angle and sine to f32 for the original single-precision stress inputs.
+  (def tone-f32 ((b i64) (n i64) (amp f64) (w f64)) -> (list f64)
+    (series n (lambda ((i i64)) -> f64
+      (f64* (fe/f32-round amp) (fe/f32-round (mp/sin (fe/f32-round (f64* (fe/f32-round w)
+                                                     (i2f (fx+ (fx* b n) i)))))))) nil))
+
+  ;; Rad/sample at 48 kHz.
+  (def omega ((hz f64)) -> f64 (f64* hz 0.0001308996938995747))
+
+  ;; Seeded xorshift32 and signed, rounded f32 samples shared with the cross-backend fixtures.
+  (def noise ((n i64) (s i64) (amp f64) (acc (list f64))) -> (pair (list f64) i64)
+    (if (fx= n 0) (cons (reverse acc) s)
+      (let* ((x (fxand (fxxor s (fxshl s 13)) 4294967295))
+             (y (fxxor x (fxshr x 17)))
+             (z (fxand (fxxor y (fxshl y 5)) 4294967295))
+             (v (fe/f32-round (f64* (i2f (fx- (fxand z 65535) 32768)) amp))))
+        (noise (fx- n 1) z amp (cons v acc)))))
+
+  ;; Keep the generator continuous across blocks and set each block's parameter schedule.
+  (def noise-blocks ((count i64) (n i64) (seed i64) (scale f64) (mono bool) (i i64) (acc (list trace/Block))) -> (pair (list trace/Block) i64)
+    (if (fx= i count)
+      (cons (reverse acc) seed)
+      (let* ((r (noise n seed scale nil))
+             (xs (car r))
+             (params
+               (cond
+                 (mono (list (cons 0 (i2f (fx* i 5)))))
+                 ((fx= i 0) (list (cons 0 1.5)))
+                 (t nil))))
+        (noise-blocks count n (cdr r) scale mono (fx+ i 1)
+          (cons (trace/make-Block n params (if mono (list xs) (list xs (negated xs nil)))) acc)))))
+
+  ;; Compare squared L2 error and energy of two response channels.
+  (def l2 ((a f64-vec) (b f64-vec) (i i64) (e f64) (r f64)) -> (pair f64 f64)
+    (if (fx= i (len a)) (cons e r)
+      (let* ((v (at b i)) (d (f64- (at a i) v)))
+        (l2 a b (fx+ i 1) (f64+ e (f64* d d)) (f64+ r (f64* v v))))))
+
+  ;; Require both channels to stay finite and inside the stated magnitude bound.
+  (def bounded-stereo ((lr (pair f64-vec f64-vec)) (bound f64)) -> bool
+    (all-p (lambda ((i i64)) -> bool (and (f64-le (fabs64 (at (car lr) i)) bound)
+                                      (f64-le (fabs64 (at (cdr lr) i)) bound)))
+         (series (len (car lr)) (lambda ((i i64)) -> i64 i) nil)))
+
+  ;; Sum squares, keeping the analysis in f64.
+  (def energy ((v f64-vec) (i i64) (acc f64)) -> f64
+    (if (fx= i (len v)) acc
+      (let ((x (at v i))) (energy v (fx+ i 1) (f64+ acc (f64* x x))))))
+
+  ;; Measure output energy from both channels.
+  (def stereo-energy ((os (list (pair f64-vec f64-vec))) (acc f64)) -> f64
+    (if (null os) acc
+      (let ((lr (car os)))
+        (stereo-energy (cdr os) (f64+ acc (f64+ (energy (car lr) 0 0.0) (energy (cdr lr) 0 0.0))))))))

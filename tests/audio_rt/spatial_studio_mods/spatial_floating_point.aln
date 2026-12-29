@@ -1,0 +1,57 @@
+;;; Spatial studio floating point helpers.
+
+(module spatial_studio_mods.spatial_floating_point
+  (export FpCase check-fp fp-table fpcase-a fpcase-b fpcase-id fpcase-pv make-FpCase)
+  (import spatial_studio_mods.spatial_trace :as trace)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import spatial_studio_mods.spatial_quality_common :only (map-list series tone tone-f32))
+  (import spatial_studio_mods.spatial_signals :only (negated))
+
+  ;; Generate startup silence, impulse, recovery and tone for one layout and parameter schedule.
+  (def- fp-trial ((n i64) (ni i64) (pid i64) (a f64) (b f64) (layout i64) (schedule i64)) -> (list trace/Block)
+    (series 36 (lambda ((i i64)) -> trace/Block
+      (let ((x (if (fx>= i 20) (tone-f32 i n 0.5 0.05)
+                 (series n (lambda ((j i64)) -> f64 (if (and (fx= i 5) (fx= j (fx/ n 3))) 1.0 0.0)) nil))))
+        (trace/make-Block n
+          (cond ((fx= i 0) (list (cons pid (if (fx= schedule 1) b a))))
+                ((and (fx= i 5) (fx= schedule 2)) (list (cons pid b))) (t nil))
+          (fp-layout n ni layout x)))) nil))
+
+  ;; Map a probe signal to mono, in-phase, left-only, or antiphase input.
+  (def- fp-layout ((n i64) (ni i64) (layout i64) (x (list f64))) -> (list (list f64))
+    (if (fx= ni 1) (list x)
+      (list x (case layout
+                (0 x)
+                (1 (series n (lambda ((i i64)) -> f64 0.0) nil))
+                (else (negated x nil))))))
+
+  ;; Three extreme unity-pitch fixtures expose spurious overflow or underflow in unused calculations.
+  (def- fp-pv-probes () -> (list (list trace/Block))
+    (map-list (lambda ((kind i64)) -> (list trace/Block)
+           (series (case kind (0 1) (1 9) (else 3))
+             (lambda ((b i64)) -> trace/Block
+               (let ((x (case kind
+                          (0 (series 256 (lambda ((i i64)) -> f64 (if (fx>= i 252) 1.2e38 0.0)) nil))
+                          (1 (series 256 (lambda ((i i64)) -> f64 0.1) nil))
+                          (else (tone b 256 1e-24 0.0713)))))
+                 (trace/make-Block 256 (if (fx= b 0) (list (cons 0 1.0)) nil)
+                   (fp-layout 256 2 (if (fx= kind 2) 2 1) x)))) nil))
+         (list 0 1 2)))
+
+  ;; Check real host flags with traps masked, then again with traps enabled when supported.
+  (def check-fp ((dir str) (bin str) (p sc/Program) (table (list f64))
+                  (pid i64) (a f64) (b f64) (pv bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((k (sc/program-kernel p)) (n (ir/kernel-max-frames k)) (ni (ir/kernel-chans-in k))
+           (plans (series 9 (lambda ((i i64)) -> (list trace/Block) (fp-trial n ni pid a b (fx/ i 3) (fxmod i 3))) nil))
+           (trials (if pv (append plans (fp-pv-probes)) plans)))
+      (trace/trace-native dir (list bin) "flags" p 48000 table trials)
+      (trace/trace-native dir (list bin) "traps" p 48000 table trials)
+      0))
+
+  ;; Parameter excursion used in the host floating-point check.
+  (struct FpCase (id i64) (a f64) (b f64) (pv bool))
+
+  ;; Hostile FP input uses the original dense synthetic atlas rather than the binaural fixture.
+  (def fp-table ((table (list f64))) -> (list f64)
+    (if (null table) nil (tone-f32 0 (len table) 0.3 1.7))))

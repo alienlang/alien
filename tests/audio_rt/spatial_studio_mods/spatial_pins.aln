@@ -1,0 +1,105 @@
+;;; Spatial studio pins helpers.
+
+(module spatial_studio_mods.spatial_pins
+  (export hash-of make-Run plan-128 test-pinned-bits)
+  (import dsp.spectral_oracle_test :as oracle)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_spatial :as nsp)
+  (import audio_rt.nodes_studio :as nst)
+  (import audio_rt.fft_common :as fc)
+  (import audio_rt_test_helpers :only (hex64))
+  (import spatial_studio_mods.spatial_common :only (need))
+  (import spatial_studio_mods.spatial_signals :only (block-in fb fnv-chans lcg samples st-ok))
+
+  ;; A run: block sizes with the signal class of each, and parameter events `(id . value)` cycled one per block at its middle.
+  (struct Run (blocks (list (pair i64 i64))) (events (list (pair i64 f64))))
+
+  ;; Run `p` over the blocks and return the hash of all output bits. Odd-length blocks and mid-block events split segments.
+  (def- run-hash ((p sc/Program) (chans i64) (r Run) (blocks (list (pair i64 i64))) (evs (list (pair i64 f64)))
+                  (st sc/SchedState) (s i64) (h int)) -> int
+    (cond
+      ((null blocks) h)
+      ((null evs) (run-hash p chans r blocks (Run-events r) st s h))
+      (t
+       (let* ((n (car (car blocks)))
+              (ev (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) (car (car evs)) (fx+ (cdr (sc/sched-position st)) (fx/ n 2)) 0 (cdr (car evs))))
+              (st1 (st-ok (sc/sched-ring-push-n p st (list ev))))
+              (o (sc/sched-process p st1 (block-in chans (cdr (car blocks)) n s nil) n))
+              (_ (need (fx= (sc/schedout-status o) (sc/ADSP-OK)) "run-hash: process failed")))
+         (run-hash p chans r (cdr blocks) (cdr evs) (sc/schedout-state o) (lcg s) (fnv-chans h (sc/schedout-outs o)))))))
+
+  ;; Hash of `p`'s output over run `r` from a fresh start (table 0, when present, holds seeded noise of length `tbl`).
+  (def hash-of ((p sc/Program) (chans i64) (tbl i64) (r Run)) -> int
+    (let* ((s0 (st-ok (sc/sched-init p (sc/sched-empty p) 48000)))
+           (s1 (if (fx= tbl 0) s0 (st-ok (sc/sched-table-set p s0 0 (samples 0 0 tbl 77 nil))))))
+      (run-hash p chans r (Run-blocks r) (Run-events r) s1 4242 14695981039346656037)))
+
+  ;; Block plan for kernels of up to 128 frames: every signal class, with sizes 1, 64, 127 and 128.
+  (def plan-128 () -> (list (pair i64 i64))
+    (list (cons 128 0) (cons 1 0) (cons 127 5) (cons 128 4) (cons 64 2) (cons 128 0) (cons 128 3) (cons 1 4) (cons 127 1) (cons 128 0)))
+
+  ;; Block plan of 17 hops for the 256-frame pitch shifter, whose first output needs 4 hops. The opening click reaches the
+  ;; window center one hop later, where every bin has phase exactly `pi`, and noise follows.
+  (def- plan-256 () -> (list (pair i64 i64))
+    (list (cons 256 6) (cons 256 2) (cons 256 0) (cons 256 0) (cons 256 0) (cons 1 0) (cons 255 0) (cons 256 1) (cons 128 1) (cons 128 0) (cons 256 5) (cons 256 0) (cons 256 4) (cons 256 0)
+          (cons 256 2) (cons 256 3) (cons 256 0) (cons 256 1)))
+
+  ;; One pinned node: its program per profile, the run that drives it, that run's cost in tenths of a second, and the wanted hashes.
+  (struct Pin (label str) (make (fn (bool) sc/Program !pure)) (chans i64) (tbl i64) (run Run) (cost i64) (want-f str) (want-u str))
+
+  ;; Output hash of one profile of a pin.
+  (def- pin-hash ((p Pin) (fused bool)) -> str
+    (hex64 (hash-of (funcall (pin-make p) fused) (pin-chans p) (pin-tbl p) (pin-run p))))
+
+  ;; Hash tasks of every pin, fused then unfused. Each task owns its scheduler state, so they may run in parallel.
+  (def- pin-tasks ((ps (list Pin))) -> (list (pair i64 (fn () str !pure)))
+    (if (null ps) nil
+      (let* ((p (car ps)) (cost (pin-cost p)))
+        (cons (cons cost (lambda () -> str (pin-hash p t)))
+              (cons (cons cost (lambda () -> str (pin-hash p nil))) (pin-tasks (cdr ps)))))))
+
+  ;; Fail unless the fused and unfused programs of every pin hash to the pinned values.
+  (def- check-pins ((ps (list Pin)) (hs (list str))) -> i64
+    (cond
+      ((and (null ps) (null hs)) 0)
+      ((or (null ps) (null hs) (null (cdr hs))) (error "spatial_studio_test: pins and hashes differ in number"))
+      (t (let ((p (car ps)) (hf (car hs)) (hu (cadr hs)))
+           (need (and (equal hf (pin-want-f p)) (equal hu (pin-want-u p)))
+                 (cat (pin-label p) " output bits changed: fused " hf " (want " (pin-want-f p) "), unfused " hu " (want " (pin-want-u p) ")"))
+           (check-pins (cdr ps) (cdr (cdr hs)))))))
+
+  ;; Frame kernel exposing `eval-sincos-approx` of its input.
+  (def- sincos-program ((fused bool)) -> sc/Program
+    (let ((body (append (nsp/eval-sincos-approx fused "sc" (fc/safe-f (ir/XIn 0)) "c" "s") (list (ir/SOut 0 (ir/XVar "c")) (ir/SOut 1 (ir/XVar "s"))))))
+      (sc/program-build
+        (ir/make-kernel "sincos_probe" 128 1 2 (list 48000) 6 16 8 fused 65536 (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) ""))
+                        (list (ir/make-step "sc" (ir/SKFrame) 1 2 body)))
+        0 (list (sc/make-paramspec 0 "u" "g_params" 0 0.0 1.0 0.0 t 0.0)) nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+
+  ;; Angles at the folds of the quarter-wave reduction: 0, -0, +-pi/2, +-pi, their f32 neighbors, and out-of-range values.
+  (def- edge-angles () -> (list f64)
+    (list 0.0 (fb 2147483648) (fb 1070141403) (fb 1070141402) (fb 1070141404) (fb 3217625051) (fb 3217625050) (fb 3217625052)
+          (fb 1078530011) (fb 1078530010) (fb 1078530012) (fb 3226013659) (fb 3226013658) (fb 3226013660) 7.0 -7.0 100.0 0.25 -2.5 3.0))
+
+  ;; Every spatial and studio node must reproduce the output bits recorded from its scalar form.
+  (def test-pinned-bits ((width i64)) -> i64 !io
+    (let* ((pitch (make-Run (plan-256) (list (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 0.61) (cons 0 0.61) (cons 0 1.0) (cons 0 2.0) (cons 0 0.5))))
+           (hrtf (make-Run (plan-128) (list (cons 0 0.0) (cons 0 2.0) (cons 0 2.0) (cons 0 1.0) (cons 0 3.0))))
+           ;; Long enough at ~10 Hz for the LFO phase to pass pi and wrap.
+           (md (make-Run (append (plan-128) (append (plan-128) (plan-128))) (list (cons 0 9.7) (cons 1 1.9) (cons 3 -0.8) (cons 2 7.3) (cons 4 0.7) (cons 2 0.4) (cons 3 0.9))))
+           (mb (make-Run (append (plan-128) (plan-128)) (list (cons 0 0.05) (cons 5 0.11) (cons 10 0.02) (cons 1 8.0) (cons 6 1.0) (cons 11 90.0) (cons 9 3.5) (cons 15 0.4) (cons 3 0.2))))
+           (sn (lambda ((f bool)) -> str (hex64 (fnv-chans 14695981039346656037 (sc/schedout-outs (sc/sched-process (sincos-program f)
+                   (st-ok (sc/sched-init (sincos-program f) (sc/sched-empty (sincos-program f)) 48000)) (list (edge-angles)) 20))))))
+           (pins (list
+             (make-pin "pitch_shift stereo" (lambda ((f bool)) -> sc/Program (nsp/pitch-shift-program 48000 2 f)) 2 0 pitch 17 "67415abb0c519606" "1a35d3f4288a181f")
+             (make-pin "pitch_shift anti-phase" (lambda ((f bool)) -> sc/Program (nsp/pitch-shift-program 48000 2 f)) -2 0 pitch 17 "3706a01b0e6bc1a3" "f69984c88a3df5cb")
+             (make-pin "pitch_shift mono" (lambda ((f bool)) -> sc/Program (nsp/pitch-shift-program 48000 1 f)) 1 0 pitch 13 "76266407e2057b70" "371959d39e9a750f")
+             (make-pin "binaural_hrtf" (lambda ((f bool)) -> sc/Program (nsp/binaural-hrtf-program 48000 4 2 f)) 1 4224 hrtf 1 "3e901050bf9a129c" "dfd1604804a71180")
+             (make-pin "chorus" (lambda ((f bool)) -> sc/Program (nst/chorus-program 48000 f)) 2 0 md 2 "241ad57ab4859262" "fcf509d9075d427b")
+             (make-pin "flanger" (lambda ((f bool)) -> sc/Program (nst/flanger-program 48000 f)) 2 0 md 2 "e9c65966b28a605e" "23d09d595fdbe678")
+             (make-pin "multiband_comp3" (lambda ((f bool)) -> sc/Program (nst/multiband-comp3-program 48000 f)) 2 0 mb 2 "66c8ca6102a9bf16" "812c40fdbb0b3e09"))))
+      (check-pins pins (oracle/run-tasks width (pin-tasks pins)))
+      (need (and (equal (sn t) "6b248977a6453635") (equal (sn nil) "50df241250792e3b")) (cat "eval-sincos-approx output bits changed: " (sn t) " " (sn nil)))
+      (print "  [OK] pinned output bits: pitch shift (mono, stereo), binaural HRTF, chorus, flanger, multiband comp3, sincos (fused + unfused)")
+      0)))

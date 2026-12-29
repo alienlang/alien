@@ -1,0 +1,90 @@
+;;; Spatial studio pitch quality helpers.
+
+(module spatial_studio_mods.spatial_pitch_quality
+  (export check-pv)
+  (import spatial_studio_mods.spatial_trace :as trace)
+  (import ml.math_pure :as mp)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt_ref_helpers :only (f64v))
+  (import spatial_studio_mods.spatial_common :only (dft-mag2-loop f64-ge f64-le fabs64 i2f need))
+  (import spatial_studio_mods.spatial_quality_common :only (StudioRun all-p bounded-stereo drop energy map-list noise noise-blocks omega play series stereo tone))
+  (import spatial_studio_mods.spatial_signals :only (negated))
+
+  ;; Pitch-shifter input is a continuous sine with a selectable right-channel fixture.
+  (def- pv-tone ((hz f64) (ratio f64) (right i64) (reversal bool)) -> (list trace/Block)
+    (series 32
+      (lambda ((b i64)) -> trace/Block
+        (let* ((w (omega hz)) (l (tone b 256 0.5 w))
+               (r (case right
+                    (0 (negated l nil))
+                    (1 (series 256 (lambda ((i i64)) -> f64 (f64* 0.5 (mp/cos (f64* w (i2f (fx+ (fx* b 256) i)))))) nil))
+                    (else (series 256 (lambda ((i i64)) -> f64 0.0) nil))))
+               (p (cond ((or (fx= b 0) (and reversal (fx= b 26))) (list (cons 0 ratio)))
+                        ((and reversal (fx= b 24)) (list (cons 0 1.0)))
+                        (t nil))))
+          (trace/make-Block 256 p (list l r)))) nil))
+
+  ;; Copy a steady, 4096-sample window from the left output (blocks 8 through 23).
+  (def- pv-window ((os (list (pair f64-vec f64-vec)))) -> f64-vec
+    (let ((blocks (apply vec (drop os 8))))
+      (f64v (series 4096 (lambda ((i i64)) -> f64 (at (car (at blocks (fx/ i 256))) (fxand i 255))) nil))))
+
+  ;; Find the strongest sampled frequency and its unscaled DFT energy.
+  (def- spectral-peak ((v f64-vec) (f f64) (end f64) (step f64) (best (pair f64 f64))) -> (pair f64 f64)
+    (if (f64> f end) best
+      (let ((e (dft-mag2-loop v 0 (len v) (omega f) 0.0 0.0)))
+        (spectral-peak v (f64+ f step) end step (if (f64> e (cdr best)) (cons f e) best)))))
+
+  ;; Compare the unity output to exact f32 input delayed by four hops, after the startup period.
+  (def- check-unity ((run StudioRun) (bs (list trace/Block))) -> bool (!io !fs !fs-ro !exec)
+    (let* ((o (apply vec (trace/trace-outputs (play run (list bs)) bs 0))) (ins (apply vec bs)))
+      (all-p (lambda ((b i64)) -> bool
+             (if (fx< b 6) t
+               (let ((want (f64v (car (trace/block-inputs (at ins (fx- b 4))))))
+                     (got (car (at o b))))
+                 (all-p (lambda ((i i64)) -> bool (f64-le (fabs64 (f64- (at got i) (fe/f32-round (at want i)))) 1e-4))
+                      (series 256 (lambda ((i i64)) -> i64 i) nil)))))
+           (series 16 (lambda ((i i64)) -> i64 i) nil))))
+
+  ;; Check reconstruction, ratio/purity, exact antiphase over the reversal, and reset determinism.
+  (def check-pv ((run StudioRun)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((unity (series 16 (lambda ((b i64)) -> trace/Block
+                     (let ((x (series 256 (lambda ((i i64)) -> f64
+                               (let ((k (i2f (fx+ (fx* b 256) i))))
+                                 (f64+ (f64+ (f64* 0.35 (mp/sin (f64* 0.07 k))) (f64* 0.2 (mp/cos (f64* 0.19 k)))) 0.1))) nil)))
+                       (trace/make-Block 256 nil (list x (negated x nil))))) nil))
+           (noise (car (noise-blocks 16 256 314159265 (f64/ (fe/f32-round 0.4) 32768.0) nil 0 nil)))
+           (broad (map-list (lambda ((b trace/Block)) -> trace/Block
+                         (trace/make-Block 256 (list (cons 0 1.0)) (stereo (car (trace/block-inputs b))))) noise))
+           (rev (pv-tone 440.0 1.5 0 t))
+           (os (trace/trace-outputs (play run (list rev)) rev 0))
+           (peak (spectral-peak (pv-window os) 600.0 720.0 1.0 (cons 0.0 -1.0)))
+           (f77 (series 12 (lambda ((b i64)) -> trace/Block
+                          (let ((x (series 256 (lambda ((i i64)) -> f64
+                                     (let ((w (f64* 0.006135923151542565 (i2f (fx+ (fx* b 256) i)))))
+                                       (f64* 0.25 (f64+ (mp/cos (f64* 20.0 w)) (mp/sin (f64* 22.0 w)))))) nil)))
+                            (trace/make-Block 256 (if (fx= b 0) (list (cons 0 0.5)) nil) (stereo x)))) nil))
+           (reset (play run (list f77 f77))) (half (fx/ (len reset) 2)))
+      (need (check-unity run unity) "PV tonal unity error exceeds 1e-4")
+      (need (check-unity run broad) "PV broadband unity error exceeds 1e-4")
+      (need (all-p (lambda ((lr (pair f64-vec f64-vec))) -> bool
+                   (all-p (lambda ((i i64)) -> bool (f64= (f64+ (at (car lr) i) (at (cdr lr) i)) 0.0))
+                        (series 256 (lambda ((i i64)) -> i64 i) nil))) os) "PV antiphase changed across four-hop reversal")
+      (need (f64-le (fabs64 (f64- (car peak) 660.0)) 3.3) "PV 440 Hz pitch error exceeds 0.5%")
+      (need (equal (sub reset 0 half) (sub reset half (len reset))) "PV F77 equal-energy reset changed output bits")
+      (need (all-p (lambda ((lr (pair f64-vec f64-vec))) -> bool (bounded-stereo lr 3.4028234663852886e38))
+                 (trace/trace-outputs reset (append f77 f77) 0)) "PV F77 produced non-finite output")
+      (map-list (lambda ((r (pair f64 i64))) -> bool (check-pv-ratio run (car r) (cdr r)))
+           (list (cons 0.5 0) (cons 0.75 1) (cons 1.5 2) (cons 2.0 0)))
+      0))
+
+  ;; Check pitch and 40 dB purity for one ratio, including quadrature and null right-channel fixtures.
+  (def- check-pv-ratio ((run StudioRun) (ratio f64) (right i64)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((bs (pv-tone 1500.0 ratio right nil))
+           (v (pv-window (trace/trace-outputs (play run (list bs)) bs 0)))
+           (want (f64* 1500.0 ratio))
+           (p (spectral-peak v (f64* want 0.96) (f64* want 1.04) 0.5 (cons 0.0 -1.0)))
+           (e (f64/ (cdr p) 2048.0)) (total (energy v 0 0.0)))
+      (and (need (f64-le (fabs64 (f64- (car p) want)) (f64* want 0.005)) (cat "PV pitch error at ratio " (str ratio)))
+           (need (f64-ge (f64+ e 1e-18) (f64* 1e4 (f64+ (fabs64 (f64- total e)) 1e-18)))
+                 (cat "PV purity below 40 dB at ratio " (str ratio)))))))
