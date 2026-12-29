@@ -627,7 +627,7 @@
 
 ;; Bytes allocated by a child that decodes one 4,096-lane vector, or -1 without a GC report.
 (def- f32-dec-alloc ((exe str)) -> i64 !exec
-  (let* ((r (sys-exec (list exe "--call" "f32-dec-probe" "--gc-stats") "")) ((txt str) (cat (at r 1) (at r 2)))
+  (let* ((r (sys-exec (list exe "--call" "main" "--gc-stats" "--" "--f32-dec-probe") "")) ((txt str) (cat (at r 1) (at r 2)))
          (p (string-find txt "ALLOC_BYTES=" 0)) (e (if (fx< p 0) -1 (string-find txt " " p))))
     (if (or (not (fx= (at r 0) 0)) (fx< e 0)) -1 (int (sub txt (fx+ p 12) e)))))
 
@@ -1131,4 +1131,5 @@
     (cond ((da/dist-alnr-child-p args) (daq/dist-aql-node-main (cdr args)))
           ((and (fx= (len args) 2) (equal (car args) "--tls-write")) (if (daq/dist-aql-tls-write (nth 1 args) (daq/dist-aql-tls-new)) 0 1))
           ((and (fx= (len args) 2) (equal (car args) "--tls-read")) (if (null (daq/dist-aql-tls-read (nth 1 args))) 1 0))
+          ((and (fx= (len args) 1) (equal (car args) "--f32-dec-probe")) (let ((_ (f32-dec-probe))) 0))
           (t (run-suite)))))
