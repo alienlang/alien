@@ -164,9 +164,8 @@
                    (dbl (cat half half)))
                (if (= n (fx* (fx/ n 2) 2)) dbl (cat s dbl))))))
 
-  ;; A checkpoint that fails -9 in place must poison the snapshot header so a
-  ;; later replay refuses the torn bytes instead of decoding a mix of the new
-  ;; count with the old note (D324-R2: put-scalar's failure store is load-bearing).
+  ;; A checkpoint that fails -9 in place leaves the tape without one, so a later replay refuses the torn bytes instead of
+  ;; decoding a mix of the new count with the old note.
   (def- check-torn-checkpoint-refused () -> i64 (!io !ffi)
     (let* ((desc (dm/desc-theme-ty))
            (small-note (repeat-str "a" 1023))
@@ -184,18 +183,61 @@
       (dm/check-struct-i59-str app2 7 t big-note nil)
       (c-tape-init tape)
       (fc/require! (fx= (c-tape-ckpt tape app1) 0) "s7 torn ckpt1")
-      (let ((len1 (c-tape-get tape 1)))
-        (fc/check! (> len1 0) "s7 torn len1")
-        (fc/check-eq! (c-tape-ckpt tape app2) -9 "s7 torn ckpt2 fails -9")
-        (fc/check-eq! (c-tape-get tape 0) 1 "s7 torn has_ckpt stays")
-        (fc/check-eq! (c-tape-get tape 1) len1 "s7 torn ckpt_len stays")
-        (let ((s (dm/snap-take app1)))
-          (fc/check-eq! (c-tape-replay app1 tape (car m1) (cdr m1) 1 pe me rep) -1 "s7 torn replay refuses")
-          (dm/snap-assert-unchanged app1 s) (dm/snap-free s))
-        (dm/check-struct-i59-str app1 3 t small-note nil))
+      (fc/check! (> (c-tape-get tape 1) 0) "s7 torn len1")
+      (fc/check-eq! (c-tape-ckpt tape app2) -9 "s7 torn ckpt2 fails -9")
+      (fc/check-eq! (c-tape-get tape 0) 0 "s7 torn has_ckpt cleared")
+      (let ((s (dm/snap-take app1)))
+        (fc/check-eq! (c-tape-replay app1 tape (car m1) (cdr m1) 1 pe me rep) -1 "s7 torn replay refuses")
+        (dm/snap-assert-unchanged app1 s) (dm/snap-free s))
+      (dm/check-struct-i59-str app1 3 t small-note nil)
       (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/xfree tape)
       (fc/c-am-destroy app2) (fc/c-am-destroy app1)
       (fc/xfree (car m2)) (fc/xfree (car m1))
+      0))
+
+  ;; A new app that runs m, with its view mounted.
+  (def- boot-app ((m (pair int i64)) (msg str)) -> int (!io !ffi)
+    (let ((app (fc/c-am-create 0)))
+      (fc/require! (and (not (= app 0)) (fx= (fc/c-am-load-bc app (car m) (cdr m)) 0)) (cat msg " boot"))
+      (dr/mount-viewport app)
+      app))
+
+  ;; app fills the tape's snapshot to its last byte with count 3. An app with count 7 is `short` bytes short of room for the
+  ;; last bytes of its field t, for each short down to 1: its checkpoint fails after it wrote the new count over the old one.
+  ;; The tape then has no checkpoint, a replay changes nothing, and the next checkpoint works.
+  (def- overflow-by ((tape int) (app int) (full (pair int i64)) (texpr (list i64)) (note i64) (short i64) (msg str)) -> i64 (!io !ffi)
+    (if (fx= short 0) 0
+      (let* ((big (dm/build-tail-mod texpr 7 (repeat-str "b" (fx+ note short)) 1)) (app2 (boot-app big msg))
+             (at-short (cat msg " short of " (str short))) (s (dm/snap-take app))
+             (pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 24)))
+        (fc/check-eq! (c-tape-ckpt tape app) 0 (cat at-short " full checkpoint"))
+        (fc/check-eq! (c-tape-get tape 1) (c-tape-get tape 4) (cat at-short " fills the snapshot"))
+        (fc/check-eq! (c-tape-ckpt tape app2) -9 (cat at-short " rc"))
+        (fc/check-eq! (c-tape-get tape 0) 0 (cat at-short " has_ckpt cleared"))
+        (fc/check-eq! (c-tape-replay app tape (car full) (cdr full) 1 pe me rep) -1 (cat at-short " replay refuses"))
+        (dm/snap-assert-unchanged app s) (dm/snap-free s)
+        (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/c-am-destroy app2) (fc/xfree (car big))
+        (overflow-by tape app full texpr note (fx- short 1) msg))))
+
+  ;; Overflow at each of the last `need` bytes of a State whose field t has type texpr and is `grow` bytes longer in the new
+  ;; State. A checkpoint that is refused before it writes keeps the old one, which still replays.
+  (def- check-overflow ((texpr (list i64)) (need i64) (grow i64) (msg str)) -> i64 (!io !ffi)
+    (let* ((tape (fc/c-calloc 1 (c-tape-sizeof))) (none (dm/build-tail-mod texpr 3 "" 0)) (app0 (boot-app none msg))
+           (pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 24)))
+      (fc/require! (fx= (c-tape-ckpt tape app0) 0) (cat msg " size"))
+      (let* ((room (fx- (abi-const "sizeof(((AmDevTape *)0)->ckpt_amst)") (abi-field "AmDevTape" "ckpt_len" tape)))
+             (note (repeat-str "a" room))
+             (full (dm/build-tail-mod texpr 3 note 0)) (app (boot-app full msg)))
+        (overflow-by tape app full texpr (fx- room grow) need msg)
+        (fc/check-eq! (c-tape-ckpt tape app) 0 (cat msg " new checkpoint"))
+        (abi-set "AmApp" "busy" app0 1)
+        (fc/check-eq! (c-tape-ckpt tape app0) -21 (cat msg " busy"))
+        (abi-set "AmApp" "busy" app0 0)
+        (fc/check-eq! (dr/drive-measures app0 (c-tape-replay app0 tape (car full) (cdr full) 1 pe me rep) pe me) 2 (cat msg " replays"))
+        (fc/require! (fx= (fc/c-am-commit app0 (fc/rd-u64 pe 0)) 0) (cat msg " commit"))
+        (dm/check-struct-i59-str app0 3 t note nil)
+        (fc/c-am-destroy app) (fc/xfree (car full)))
+      (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/c-am-destroy app0) (fc/xfree (car none)) (fc/xfree tape)
       0))
 
   (def test-suite-7 () -> i64 (!io !ffi)
@@ -273,6 +315,13 @@
           (fc/c-am-destroy at2))
         (fc/xfree tpw) (fc/xfree (car w3)) (fc/xfree (car w2)))
       (check-torn-checkpoint-refused)
+      ;; If the tape kept its checkpoint, a constructor that is 9 bytes too long would replay the new count with the old
+      ;; constructor. The old bytes of the other fields never decode in the room that is left, but must not count either.
+      (check-overflow (list 8 0 0) 14 9 "s7 constructor")
+      (check-overflow (list 2) 9 0 "s7 i59")
+      (check-overflow (list 1) 2 0 "s7 boolean")
+      (check-overflow (list 0) 1 0 "s7 nil")
+      (check-overflow (list 5 2) 5 0 "s7 count")
       (test-s7-rec-and-budget)
       (test-suite-7-entry)
       (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/ev-free ev)
