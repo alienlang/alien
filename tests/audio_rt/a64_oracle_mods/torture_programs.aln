@@ -1,0 +1,165 @@
+;;; tests/audio_rt/a64_oracle_mods/torture_programs.aln -- op torture, gain, feedback and step-order kernels for a64_oracle_test.aln.
+
+(module a64_oracle_mods.torture_programs
+  (export ops-fused-program gain-mix-program xf-fb-program ping-pong-program core-chain-program)
+  (import audio_rt_lower_helpers :only (must-lower))
+  (import x64_oracle_test_mods.expr :only (program-with-params))
+  (import x64_oracle_test_mods.op_matrix :only (fold-f32 fold-i32 fold-lanes matrix-consts matrix-regions matrix-stmts))
+  (import compiler.oracle_helpers :as oh)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import a64_oracle_mods.oracle_ir_dsl :only (f+ f* fsafe fk fv fld))
+
+  ;; ---- Synthetic torture and wave-2 kernels for the direct oracle ----
+
+  ;; `adsp_ops_f`: full-op fused-profile torture covering FMA midpoint `(1+2^-23)*1.5-2^-149`,
+  ;; `CvtS(2^62+2^38+1)->f32`, f32/f64/f32x4/f64x2, `pmin`/`pmax` NaN & `-0.0`, `canon`/`flush`/`guard`,
+  ;; `i32`/`i64`/`i32x4`/`i16x8` wrapping & saturating ops, signed-widening `XHadd(i16x8)`, `EI16` scalar load/store,
+  ;; `SLoopExit`, `SIf`, `XSplat`/`XExtract`/`XInsert`.
+  (def ops-fused-program () -> sc/Program
+    (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32)) (i64 (ir/TI64))
+           (f32x4 (ir/TF32x4)) (f64x2 (ir/TF64x2)) (i32x4 (ir/TI32x4)) (i16x8 (ir/TI16x8))
+           (regs (append (oh/regions16 (ir/KState) "n0" (list (vec "st_f32" (ir/EF32) 4) (vec "st_f64" (ir/EF64) 2) (vec "st_i32" (ir/EI32) 4)
+                                   (vec "st_i64" (ir/EI64) 1) (vec "st_i16" (ir/EI16) 8) (vec "st_i16_s" (ir/EI16) 4)))
+                         (append (oh/regions16 (ir/KConst) "" (list (vec "ct_f32" (ir/EF32) 4) (vec "ct_i32" (ir/EI32) 4) (vec "ct_i16" (ir/EI16) 8)))
+                                 (matrix-regions))))
+           ;; FMA midpoint test: `a = 1 + 2^-23` (0x3F800001), `b = 1.5` (0x3FC00000), `c = -2^-149` (0x80000001)
+           (body (append (list
+                   (ir/SLet "x" f32 (ir/XIn 0))
+                   (ir/SLet "xg" f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "x") (ir/XF32 0))))
+                   (ir/SLet "fm" f32 (ir/XFma f32 (ir/XF32 1065353217) (ir/XF32 1069547520) (ir/XF32 2147483649)))
+                   (ir/SLet "v4" f32x4 (ir/XLoad f32x4 "ct_f32" (ir/IConst 0)))
+                   (ir/SLet "v4_fma" f32x4 (ir/XFma f32x4 (ir/XVar "v4") (ir/XSplat f32x4 (ir/XVar "xg"))
+                                                    (ir/XSplat f32x4 (ir/XVar "fm"))))
+                   (ir/SLet "v4_pm" f32x4 (ir/XFBin (ir/FPmin) f32x4 (ir/XVar "v4_fma")
+                                                    (ir/XFBin (ir/FPmax) f32x4 (ir/XVar "v4") (ir/XSplat f32x4 (ir/XF32 2147483648)))))
+                   (ir/SLet "v4_s" f32x4 (ir/XFUn (ir/FFlush) f32x4 (ir/XGuard f32x4 (ir/XVar "v4_pm") (ir/XSplat f32x4 (ir/XF32 0)))))
+                   (ir/SStore f32x4 "st_f32" (ir/IConst 0) (ir/XVar "v4_s"))
+                   ;; f64 & f64x2 ops
+                   (ir/SLet "xd" f64 (ir/XCvt (ir/CvtF32F64) f32 f64 (ir/XVar "xg")))
+                   (ir/SLet "v2" f64x2 (ir/XFBin (ir/FAdd) f64x2 (ir/XSplat f64x2 (ir/XVar "xd"))
+                                                 (ir/XSplat f64x2 (ir/XF64 0.125))))
+                   (ir/SStore f64x2 "st_f64" (ir/IConst 0)
+                              (ir/XFUn (ir/FFlush) f64x2 (ir/XGuard f64x2 (ir/XVar "v2") (ir/XSplat f64x2 (ir/XF64 0.0)))))
+                   ;; Direct i64 -> f32 single rounding (`2^62 + 2^38 + 1 = 4611686293305294849`)
+                   (ir/SLet "big_f" f32 (ir/XCvt (ir/CvtS) i64 f32 (ir/XInt i64 4611686293305294849)))
+                   (ir/SLet "big_b" i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "big_f"))))
+                   ;; Scalar total div/rem, shifts, sat add/sub, clz, mulhi, mul64
+                   (ir/SLet "k0" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XFBin (ir/FMul) f32 (ir/XVar "xg") (ir/XF32 (fe/f32-bits 100.0)))))
+                   (ir/SLet "d0" i32 (ir/XIBin (ir/IDivS) i32 (ir/XInt i32 -2147483648) (ir/XInt i32 -1)))
+                   (ir/SLet "r0" i32 (ir/XIBin (ir/IRemS) i32 (ir/XVar "k0") (ir/XInt i32 0)))
+                   (ir/SLet "r1" i32 (ir/XIBin (ir/IRemS) i32 (ir/XInt i32 -17) (ir/XInt i32 5)))
+                   (ir/SLet "sat32" i32 (ir/XIBin (ir/ISubSatS) i32
+                                          (ir/XIBin (ir/IAddSatS) i32 (ir/XInt i32 2147483640) (ir/XInt i32 100))
+                                          (ir/XInt i32 -50)))
+                   (ir/SLet "mh" i32 (ir/XIBin (ir/IMulhiS) i32 (ir/XInt i32 1000000) (ir/XInt i32 -1000000)))
+                   (ir/SLet "cz" i32 (ir/XIBin (ir/IAddW) i32 (ir/XIUn (ir/IClz) i32 (ir/XVar "r0")) (ir/XVar "r1")))
+                   (ir/SLet "m64" i64 (ir/XIBin (ir/IAddW) i64
+                                        (ir/XIBin (ir/IMul64S) i32 (ir/XInt i32 -70000) (ir/XInt i32 70000))
+                                        (ir/XIBin (ir/IMul64U) i32 (ir/XInt i32 -1) (ir/XInt i32 3))))
+                   ;; i32x4 + i16x8 wrapping sub, signed sat sub, TMask8 insert/select, signed-widening XHadd, EI16 load/store
+                   (ir/SLet "vi4" i32x4 (ir/XIBin (ir/IAddSatS) i32x4 (ir/XLoad i32x4 "ct_i32" (ir/IConst 0))
+                                                  (ir/XSplat i32x4 (ir/XVar "k0"))))
+                   (ir/SStore i32 "st_i32" (ir/IConst 0) (ir/XIBin (ir/IAddW) i32 (ir/XVar "d0") (ir/XIBin (ir/IAddW) i32 (ir/XVar "mh") (ir/XVar "sat32"))))
+                   (ir/SStore i32 "st_i32" (ir/IConst 1) (ir/XVar "cz"))
+                   (ir/SStore i32 "st_i32" (ir/IConst 2) (ir/XVar "big_b"))
+                   (ir/SStore i32 "st_i32" (ir/IConst 3) (ir/XHadd i32x4 (ir/XVar "vi4")))
+                   (ir/SLet "v16_0" i16x8 (ir/XLoad i16x8 "ct_i16" (ir/IConst 0)))
+                   (ir/SLet "v16_w" i16x8 (ir/XIBin (ir/ISubW) i16x8 (ir/XVar "v16_0") (ir/XSplat i16x8 (ir/XInt i32 1))))
+                   (ir/SLet "v16_s" i16x8 (ir/XIBin (ir/ISubSatS) i16x8 (ir/XVar "v16_0") (ir/XSplat i16x8 (ir/XInt i32 100))))
+                   (ir/SLet "m8" (ir/TMask8) (ir/XInsert (ir/TMask8) 2 (ir/XSplat (ir/TMask8) (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 0) (ir/XVar "cz")))
+                                               (ir/XICmp (ir/IEqI) i32 (ir/XVar "r1") (ir/XInt i32 -2))))
+                   (ir/SLet "v16" i16x8 (ir/XSelect i16x8 (ir/XVar "m8") (ir/XVar "v16_w") (ir/XVar "v16_s")))
+                   (ir/SStore i16x8 "st_i16" (ir/IConst 0) (ir/XVar "v16"))
+                   (ir/SLet "h16" i32 (ir/XHadd i16x8 (ir/XVar "v16")))
+                   (ir/SStore i32 "st_i16_s" (ir/IClamp 0 3 (ir/IConst 1)) (ir/XIUn (ir/ISat16) i32 (ir/XVar "h16")))
+                   (ir/SLet "e16" i32 (ir/XLoad i32 "st_i16_s" (ir/IConst 1)))
+                   ;; SLoopExit + SIf + output
+                   (ir/SLet "acc" f32 (ir/XHadd f32x4 (ir/XVar "v4_s")))
+                   (ir/SLoopExit "lp" 4 (ir/XICmp (ir/ILeS) i32 (ir/XInt i32 2) (ir/XIdx (ir/IVar "lp")))
+                     (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XLoad f32 "ct_f32" (ir/IVar "lp"))))))
+                   (ir/SIf (ir/XExtract (ir/TMask8) 2 (ir/XVar "m8"))
+                     (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
+                                            (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "e16")) (ir/XF32 (fe/f32-bits 0.0001))))))
+                     nil)
+                   ;; "big_f" is about 2^62 and would round "acc" away, so it reaches the driver through "mx" instead.
+                   (ir/SOut 0 (ir/XVar "acc")))
+                   ;; The operand matrix starts from "m64" and takes in the locals and lanes that no printed word holds.
+                   (append (matrix-stmts (ir/XVar "m64"))
+                     (append (list (fold-f32 (ir/XVar "big_f")) (fold-i32 (ir/XVar "big_b")) (fold-i32 (ir/XVar "cz")) (fold-i32 (ir/XVar "h16")))
+                       (append (fold-lanes f32x4 "v4_s" 1)
+                         (append (fold-lanes f64x2 "v2" 1)
+                           (append (fold-lanes i32x4 "vi4" 0)
+                             (append (fold-lanes i16x8 "v16" 0) (list (ir/SStore i64 "st_i64" (ir/IConst 0) (ir/XVar "mx")))))))))))
+           (k (ir/make-kernel "adsp_ops_f" 16 1 1 (list 48000) 4 8 4 t 8388608 regs
+                (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))))
+           (cs (append (matrix-consts) (list (sc/make-constinit "ct_f32" (list (ev/VF 0.25) (ev/VF -0.5) (ev/VF 1.25) (ev/VF -0.75)))
+                     (sc/make-constinit "ct_i32" (list (ev/VI 2147483640) (ev/VI -2147483640) (ev/VI 17) (ev/VI -42)))
+                     (sc/make-constinit "ct_i16" (list (ev/VI -32768) (ev/VI 32767) (ev/VI 0) (ev/VI -1)
+                                                       (ev/VI 100) (ev/VI -100) (ev/VI 32000) (ev/VI -32000)))))))
+      (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil cs nil)))
+
+  ;; `adsp_w1_gain_mix` with narrower ranges. The driver's events set gain_a to 1.5 and gain_b to 0.25, so one is cut to
+  ;; the upper bound and the other is raised to the lower one.
+  (def gain-mix-program () -> sc/Program
+    (program-with-params (kw1/w1-gain-mix-graph t)
+                         (list (gr/make-gparam 0 "gain_a" 0.0 1.25 1.0 0.0) (gr/make-gparam 1 "gain_b" 0.3125 2.0 0.5 0.0))))
+
+  ;; `adsp_xf_fb`: crossfaded biquad inside delayed feedback cycle (`fused`).
+  (def xf-fb-program () -> sc/Program
+    (let* ((ps (list (gr/make-gparam 0 "d" 1.0 16.0 4.0 0.0) (gr/make-gparam 1 "fb" -0.9 0.9 0.25 1.0)))
+           (bk (gr/make-gbank 0 "bq" 1 t 8.0 0.001 (list 0.5 0.0 0.0 0.0 0.0) 4 4))
+           (g (gr/make-graph "adsp_xf_fb" 32 1 1 (list 48000) 5 16 8 t 65536 ps (list bk)
+                (list (gr/make-gnode 0 "dl" (gr/NDelayInt 1 16 0 1) (list (gr/GNodePort 2 0)))
+                      (gr/make-gnode 1 "mx" (gr/NMix 2 1) (list (gr/GIn 0) (gr/GNodePort 0 0)))
+                      (gr/make-gnode 2 "bq" (gr/NBiquad 1 1 0) (list (gr/GNodePort 1 0))))
+                (list (gr/GNodePort 2 0)))))
+      (must-lower g)))
+
+  ;; `adsp_ping_pong`: cross-coupled stereo fractional feedback delay (`fused`).
+  (def ping-pong-program () -> sc/Program
+    (let* ((ps (list (gr/make-gparam 0 "dL" 1.0 16.0 3.5 0.0) (gr/make-gparam 1 "fL" -0.9 0.9 0.0 1.0)
+                     (gr/make-gparam 2 "dR" 1.0 16.0 5.25 0.0) (gr/make-gparam 3 "fR" -0.9 0.9 0.0 1.0)
+                     (gr/make-gparam 4 "g" 0.0 0.9 0.5 1.0)))
+           (g (gr/make-graph "adsp_ping_pong" 32 2 2 (list 48000) 5 16 8 t 65536 ps nil
+                (list (gr/make-gnode 0 "dlL" (gr/NDelayFrac 1 16 0 1) (list (gr/GNodePort 2 0)))
+                      (gr/make-gnode 1 "dlR" (gr/NDelayFrac 1 16 2 3) (list (gr/GNodePort 3 0)))
+                      (gr/make-gnode 2 "mxL" (gr/NMix 2 1) (list (gr/GIn 0) (gr/GNodePort 4 0)))
+                      (gr/make-gnode 3 "mxR" (gr/NMix 2 1) (list (gr/GIn 1) (gr/GNodePort 5 0)))
+                      (gr/make-gnode 4 "gL" (gr/NGain 1 4) (list (gr/GNodePort 1 0)))
+                      (gr/make-gnode 5 "gR" (gr/NGain 1 4) (list (gr/GNodePort 0 0))))
+                (list (gr/GNodePort 2 0) (gr/GNodePort 3 0)))))
+      (must-lower g)))
+
+  ;; `adsp_core_chain`: exercises `SKFrame` + `SKControl(8)` BEFORE `SKBlock(4)` (verifying block-before-control
+  ;; `_adsp_sched` slot order!) + `table_set` with mirror tail + hostile FPCR `init` on 0.1 default!
+  (def core-chain-program () -> sc/Program
+    (let* ((f32 (ir/TF32)) (i0 (ir/IConst 0))
+           (regs (list (ir/make-region "tb" (ir/EF32) 10 16 (ir/KTable) "")
+                       (ir/make-region "tk" (ir/EF32) 6 16 (ir/KTable) "")
+                       (ir/make-region "st_blk" (ir/EF32) 1 16 (ir/KState) "blk")
+                       (ir/make-region "st_ctl" (ir/EF32) 1 16 (ir/KState) "ctl")
+                       (ir/make-region "p_acc" (ir/EF32) 1 16 (ir/KParam) "")))
+           (st-fr (ir/make-step "fr" (ir/SKFrame) 1 1
+                    (list (ir/SLet "x" f32 (ir/XIn 0))
+                          (ir/SLet "t0" f32 (f+ (fld "tb" (ir/IConst 8)) (f* (fk 0.375) (fld "tb" (ir/IConst 9))))) ;; reads mirror slots 8 and 9 (copies of slots 0 and 1)!
+                          (ir/SLet "t1" f32 (f+ (fld "tk" (ir/IConst 4)) (f* (fk 0.375) (fld "tk" (ir/IConst 5))))) ;; the same in "tk", which only init writes
+                          (ir/SLet "b0" f32 (fld "p_acc" i0))
+                          (ir/SOut 0 (f+ (f* (fv "x") (f+ (fv "t0") (fv "t1"))) (fv "b0"))))))
+           (st-ct (ir/make-step "ctl" (ir/SKControl 8) 0 0
+                    (list (ir/SLet "c" f32 (f+ (fld "st_ctl" i0) (fk 0.125)))
+                          (ir/SStore f32 "st_ctl" i0 (fsafe (fv "c"))))))
+           (st-bl (ir/make-step "blk" (ir/SKBlock 4) 1 0
+                    (list (ir/SLet "s" f32 (fld "st_blk" i0))
+                          (ir/SFor "j" 4 (list (ir/SSet "s" (f+ (fv "s") (ir/XBlockIn 0 (ir/IVar "j"))))))
+                          (ir/SStore f32 "st_blk" i0 (fsafe (fv "s"))))))
+           (k (ir/make-kernel "adsp_core_chain" 32 1 1 (list 48000) 4 8 4 t 32768 regs (list st-fr st-ct st-bl)))
+           (ps (list (sc/make-paramspec 0 "bias" "p_acc" 0 -2.0 2.0 0.1 t 0.0)))
+           (ts (list (sc/make-tablespec 0 "tb" "tb" 8 2 (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0))
+                     (sc/make-tablespec 1 "tk" "tk" 4 2 (list 0.75 -1.5 0.25 2.0)))))
+      (sc/program-build k 0 ps ts nil nil (list (list (sc/WireIn 0)) nil (list (sc/WireOut 0 0)))
+                        (list (sc/WireOut 0 0)) nil nil nil))))

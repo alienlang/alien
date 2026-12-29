@@ -1,0 +1,116 @@
+;;; tests/audio_rt/a64_oracle_mods/expected_sched.aln -- expected lines of the 12 fused scheduler scenarios for a64_oracle_test.aln.
+
+(module a64_oracle_mods.expected_sched
+  (export compute-expected)
+  (import audio_rt_host_helpers :only (fmt-f32-line))
+  (import audio_rt_test_helpers :only (hex32 hex64 take-n))
+  (import compiler.oracle_helpers :as oh)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import a64_oracle_mods.oracle_signals :only (clean-sig slice-list set-at boot push bank-group map-slice-ins))
+
+  ;; ---- Golden `audio_rt.sched` (`fused`) reference computation ----
+
+  ;; Read element `idx` from region `rn` of reference evaluator `slab`.
+  (def- slab-val ((sl ev/Slab) (rn str) (idx i64)) -> ev/Val
+    (if-some (v (ev/slab-get sl rn))
+      (at v idx)
+      (error (cat "missing slab region " rn))))
+
+  ;; Element `idx` of region `rn` as a 32-bit word: canonical `f32` bits, or the low half of an integer.
+  (def- slab-w32 ((sl ev/Slab) (rn str) (idx i64)) -> i64
+    (match (slab-val sl rn idx) ((ev/VF x) (fe/f32-bits (fe/canon32 x))) ((ev/VI n) (fxand (oh/to-fx n) 4294967295)) (_ 0)))
+
+  ;; Raw `f32` bits of `mx_fv` lane `i` (no canon: the reader compares stored bits).
+  (def- mfv ((sl ev/Slab) (i i64)) -> i64
+    (match (slab-val sl "mx_fv" i) ((ev/VF x) (fe/f32-bits x)) (_ 0)))
+
+  ;; Raw `f64` bits of `mx_dv` lane `i`.
+  (def- mdv ((sl ev/Slab) (i i64)) -> int
+    (match (slab-val sl "mx_dv" i) ((ev/VF x) (fe/f64-bits-u x)) (_ 0)))
+
+  ;; `" h.."` raw hex of `mx_fv` lanes `i` and up.
+  (def- fv-tail ((sl ev/Slab) (i i64)) -> str
+    (if (fx>= i 32) "" (cat " " (hex32 (mfv sl i)) (fv-tail sl (fx+ i 1)))))
+
+  ;; `" h.."` raw hex of `mx_dv` lanes `i` and up, skipping lane 1 (already printed).
+  (def- dv-tail ((sl ev/Slab) (i i64)) -> str
+    (cond ((fx>= i 16) "")
+          ((fx= i 1) (dv-tail sl (fx+ i 1)))
+          (t (cat " " (hex64 (mdv sl i)) (dv-tail sl (fx+ i 1))))))
+
+  ;; Run all 12 scenarios through `audio_rt.sched` (`fused`) and return expected stdout lines.
+  (def compute-expected ((p-gm sc/Program) (p-bq sc/Program) (p-sv sc/Program) (p-dl sc/Program)
+                          (p-op sc/Program) (p-w3 sc/Program) (p-w6 sc/Program) (p-xf sc/Program)
+                          (p-pp sc/Program) (p-cc sc/Program) (p-lh sc/Program) (p-ed sc/Program)) -> (list str)
+    (let* ((in0 (clean-sig 64 0 0 nil)) (in1 (clean-sig 64 5 0 nil))
+           (in2 (clean-sig 64 2 0 nil)) (in3 (clean-sig 64 7 0 nil))
+           ;; 1. gain_mix (4 in -> 2 out)
+           (gm1 (push p-gm (oh/ok-st (sc/sched-param-set p-gm (boot p-gm) 0 0.75) "gm ps")
+                  (list (sc/make-event 2 1 0 6 3 0.0) (sc/make-event 1 2 0 6 0 1.5) (sc/make-event 1 2 1 6 0 0.25))))
+           (gmr1 (sc/sched-process p-gm gm1 (map-slice-ins (list in0 in1 in2 in3) 0 16) 16))
+           (gmr2 (sc/sched-process p-gm (sc/schedout-state gmr1) (map-slice-ins (list in0 in1 in2 in3) 0 8) 8))
+           ;; 2. biquad8 (140-frame crossfade + pending coalescing)
+           (bq1 (push p-bq (boot p-bq) (bank-group 70 (list 0.5 0.0 0.0 0.0 0.0))))
+           (bq2 (push p-bq bq1 (bank-group 80 (list 0.25 0.0 0.0 0.0 0.0))))
+           (bqi (list (clean-sig 140 1 0 nil) (clean-sig 140 9 0 nil)))
+           (bqr1 (sc/sched-process p-bq bq2 (map-slice-ins bqi 0 70) 70))
+           (bqr2 (sc/sched-process p-bq (sc/schedout-state bqr1) (map-slice-ins bqi 70 70) 70))
+           ;; 3. svf16
+           (sv0 (push p-sv (boot p-sv) (list (sc/make-event 1 0 0 10 0 0.35))))
+           (svr (sc/sched-process p-sv sv0 (list (take-n in0 32 nil)) 32))
+           ;; 4. delay (stereo fractional feedback delay, delay = 5.5 samples)
+           (dl0 (oh/ok-st (sc/sched-param-set p-dl (boot p-dl) 0 5.5) "dl ps"))
+           (dlr (sc/sched-process p-dl dl0 (map-slice-ins (list in0 in1) 0 32) 32))
+           ;; 5. ops_f
+           (op-in0 (clean-sig 16 2 0 nil))
+           (op-in1 (set-at (set-at (set-at op-in0 3 (fe/f32-of-bits 2143363909)) 4 (fe/f32-of-bits 2139095040)) 5 (fe/f32-of-bits 1)))
+           (opr (sc/sched-process p-op (boot p-op) (list op-in1) 16))
+           (op-sl (sc/schedstate-slab (sc/schedout-state opr)))
+           (of64 (match (slab-val op-sl "st_f64" 0) ((ev/VF x) (fe/f64-bits-u (fe/canon64 x))) (_ 0)))
+           (oi64-0 (match (slab-val op-sl "st_i64" 0) ((ev/VI n) (mod n 18446744073709551616)) (_ 0)))
+           (oi16 (fxor (fxand (slab-w32 op-sl "st_i16_s" 0) 65535) (fxshl (fxand (slab-w32 op-sl "st_i16_s" 1) 65535) 16)))
+           (op-st-line (cat "OPS_ST " (hex32 (slab-w32 op-sl "st_f32" 0)) " " (hex64 of64) " " (hex32 (slab-w32 op-sl "st_i32" 0)) " "
+                            (hex32 (slab-w32 op-sl "st_i32" 3)) " " (hex64 oi64-0) " " (hex32 oi16) " " (hex32 (mfv op-sl 0)) " " (hex64 (mdv op-sl 1))
+                            (fv-tail op-sl 1) (dv-tail op-sl 0)))
+           ;; 6. W3 synth64
+           (w3r (sc/sched-process p-w3 (boot p-w3) nil 32))
+           ;; 7. W6 comp_lim (with FLT_MAX & +Inf fault injection)
+           (w6i0 (set-at (clean-sig 64 0 0 nil) 8 (fe/f32-of-bits 2139095039)))
+           (w6i1 (set-at (clean-sig 64 3 0 nil) 9 (fe/f32-of-bits 2139095040)))
+           (w6r (sc/sched-process p-w6 (boot p-w6) (list w6i0 w6i1) 64))
+           ;; 8. xf_fb
+           (xf0 (push p-xf (boot p-xf) (bank-group 6 (list 0.25 0.25 0.0 -0.3 0.1))))
+           (xfr (sc/sched-process p-xf xf0 (list (take-n in0 24 nil)) 24))
+           ;; 9. ping_pong
+           (ppr (sc/sched-process p-pp (boot p-pp) (map-slice-ins (list in0 in1) 0 24) 24))
+           ;; 10. core_chain (21 frames -> SKBlock ctr == 1, SKControl ctr == 5 -- distinct slot values!)
+           (cc0 (oh/ok-st (sc/sched-table-set p-cc (boot p-cc) 0 (list 0.25 0.5 0.75 1.0 1.25 1.5 1.75 2.0)) "cc tset"))
+           (ccr (sc/sched-process p-cc cc0 (list (take-n in0 21 nil)) 21))
+           (cc-w (lambda ((rn str) (i i64)) -> str (cat " " (hex32 (slab-w32 (sc/schedstate-slab (sc/schedout-state ccr)) rn i)))))
+           (cc-st-line (cat "CC_ST" (funcall cc-w "st_blk" 0) (funcall cc-w "st_ctl" 0)
+                            (funcall cc-w (sc/program-sched p-cc) 1) (funcall cc-w (sc/program-sched p-cc) 2)))
+           ;; 11. licm_hyg
+           (lh0 (push p-lh (boot p-lh) (list (sc/make-event 1 0 1 6 0 1.25))))
+           (lhr (sc/sched-process p-lh lh0 (list (take-n in0 16 nil)) 16))
+           ;; 12. edge_f
+           (ed0 (oh/ok-st (sc/sched-bank-set p-ed (boot p-ed) 0 (list 0.75 0.25)) "ed bset"))
+           (edr (sc/sched-process p-ed ed0 (list (take-n in0 16 nil)) 16))
+           (chan (lambda ((tag str) (r sc/SchedOut) (c i64)) -> str (fmt-f32-line tag (nth c (sc/schedout-outs r)))))
+           (tail32 (lambda ((tag str) (r sc/SchedOut) (c i64) (from i64)) -> str
+                     (fmt-f32-line tag (slice-list (nth c (sc/schedout-outs r)) from 32)))))
+      (append
+        (pair-lines "GM_L" "GM_R" gmr1)
+        (list (fmt-f32-line "GM_INT" (oh/interleave2 (nth 0 (sc/schedout-outs gmr2)) (nth 1 (sc/schedout-outs gmr2)) nil))
+              (funcall tail32 "BQ_L" bqr2 0 38) (funcall tail32 "BQ_R" bqr2 1 38) (funcall chan "SV_O" svr 0))
+        (pair-lines "DL_L" "DL_R" dlr) (list (funcall chan "OPS_O" opr 0) op-st-line)
+        (pair-lines "W3_L" "W3_R" w3r)
+        (list (funcall tail32 "W6_L" w6r 0 32) (funcall tail32 "W6_R" w6r 1 32) (funcall chan "XF_O" xfr 0))
+        (pair-lines "PP_L" "PP_R" ppr)
+        (list (funcall chan "CC_O" ccr 0) cc-st-line (funcall chan "LH_O" lhr 0) (funcall chan "ED_O" edr 0)))))
+
+  ;; Label both output channels independently, keeping all samples.
+  (def- pair-lines ((l str) (r str) (out sc/SchedOut)) -> (list str)
+    (let ((channels (sc/schedout-outs out)))
+      (list (fmt-f32-line l (nth 0 channels)) (fmt-f32-line r (nth 1 channels))))))

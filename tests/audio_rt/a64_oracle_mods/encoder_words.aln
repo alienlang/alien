@@ -1,0 +1,61 @@
+;;; tests/audio_rt/a64_oracle_mods/encoder_words.aln -- encoder words against golden values and Clang for a64_oracle_test.aln.
+
+(module a64_oracle_mods.encoder_words
+  (export a64-pure-ok check-a64-assembly)
+  (import result :as res)
+  (import audio_rt_test_helpers :only (hex32 u32-at))
+  (import compiler.check_helpers :only (fields=))
+  (import compiler.oracle_helpers :as oh)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.a64_obj_dec :as od)
+
+  ;; Scalar forms have four distinct operands, and the NEON forms cover high vector registers
+  ;; and operations that can otherwise appear only on specialized kernel paths.
+  (def- a64-assembly-cases () -> (list (pair str i64))
+    (list (cons "fmsub s21, s22, s23, s24" (enc/enc-fmsub-s 21 22 23 24))
+          (cons "fmsub d25, d26, d27, d28" (enc/enc-fmsub-d 25 26 27 28))
+          (cons "fabd v24.4s, v25.4s, v26.4s" (enc/enc-vfabd-4s 24 25 26))
+          (cons "fmls v27.2d, v28.2d, v29.2d" (enc/enc-vfmls-2d 27 28 29))
+          (cons "faddp v30.2d, v31.2d, v17.2d" (enc/enc-vfaddp-2d 30 31 17))
+          (cons "fsqrt v28.2d, v29.2d" (enc/enc-vfsqrt-2d 28 29))
+          (cons "fcmge v31.2d, v24.2d, v25.2d" (enc/enc-vfcmge-2d 31 24 25))
+          (cons "sqsub v29.8h, v28.8h, v27.8h" (enc/enc-vsqsub-8h 29 28 27))
+          (cons "uzp2 v26.8h, v25.8h, v24.8h" (enc/enc-vuzp2-8h 26 25 24))
+          (cons "cmeq v21.8h, v22.8h, v23.8h" (enc/enc-vcmeq-8h 21 22 23))
+          (cons "cmhi v18.4s, v20.4s, v19.4s" (enc/enc-vcmhi-4s 18 20 19))))
+
+  ;; Exact golden words for the same cases, so encoder faults fail even without Clang.
+  (def a64-pure-ok () -> bool
+    (fields= ((enc/enc-fmsub-s 21 22 23 24) 521659093) ((enc/enc-fmsub-d 25 26 27 28) 526119769)
+             ((enc/enc-vfabd-4s 24 25 26) 1857738552) ((enc/enc-vfmls-2d 27 28 29) 1325256603)
+             ((enc/enc-vfaddp-2d 30 31 17) 1852954622) ((enc/enc-vfsqrt-2d 28 29) 1860303804)
+             ((enc/enc-vfcmge-2d 31 24 25) 1853482783) ((enc/enc-vsqsub-8h 29 28 27) 1316695965)
+             ((enc/enc-vuzp2-8h 26 25 24) 1314413370) ((enc/enc-vcmeq-8h 21 22 23) 1853329109)
+             ((enc/enc-vcmhi-4s 18 20 19) 1857238674)))
+
+  ;; Report the first difference between the production encoder and Clang assembled words.
+  (def- compare-a64-words ((cases (list (pair str i64))) (text str) (off i64)) -> str
+    (if (null cases) ""
+      (let* ((row (car cases)) (encoded (cdr row)) (assembled (u32-at text off)))
+        (if (fx= encoded assembled) (compare-a64-words (cdr cases) text (fx+ off 4))
+          (cat (car row) ": encoder 0x" (hex32 encoded) ", clang 0x" (hex32 assembled))))))
+
+  ;; Assemble one ELF fixture and compare its entire .text section with the direct encoder.
+  (def check-a64-assembly ((dir str)) -> str (!io !fs !fs-ro !exec)
+    (if-some (clang (sh/which "clang"))
+      (let* ((cases (a64-assembly-cases))
+             (source (sh/path-join dir "encoder_ops.s"))
+             (object (sh/path-join dir "encoder_ops.o"))
+             (insns (oh/list-map (lambda ((row (pair str i64))) -> str (car row)) cases))
+             (_ (write-file source (cat ".text\n.globl encoder_ops\nencoder_ops:\n" (s/join-nonempty insns "\n") "\n")))
+             (r (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-c" source "-o" object) "")))
+        (if (not (fx= (at r 0) 0)) (cat "clang assemble failed: " (at r 2))
+          (match (od/decode-elf64-reloc (read-file object))
+            ((res/Err m) (cat "decode clang object: " m))
+            ((res/Ok o)
+             (let ((text (od/decobj-text o)))
+               (if (fx= (len text) (fx* (len cases) 4)) (compare-a64-words cases text 0)
+                 "Clang .text has the wrong size"))))))
+      (progn (print "[SKIP] a64_oracle encoder assembly: clang not found") ""))))

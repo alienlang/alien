@@ -1,0 +1,189 @@
+;;; tests/audio_rt/a64_oracle_mods/neon_run.aln -- emit, link and run the kernels under QEMU, then plant the ABI faults, for a64_oracle_test.aln.
+
+(module a64_oracle_mods.neon_run
+  (export run-in-tmp)
+  (import result :as res)
+  (import audio_rt_lower_helpers :only (must-lower))
+  (import audio_rt_oracle_programs :only (xf-safe-program))
+  (import bridges.a64_neon_entry :as entry)
+  (import compiler.oracle_helpers :as oh)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
+  (import audio_rt.opus_dsp_kernels :as ok)
+  (import audio_rt.emit_c11 :as c11)
+  (import audio_rt.obj_macho :as om)
+  (import audio_rt.emit_a64 :as ea)
+  (import a64_oracle_mods.torture_programs :only (ops-fused-program gain-mix-program xf-fb-program ping-pong-program core-chain-program))
+  (import a64_oracle_mods.edge_programs :only (edge-program licm-hyg-program r1-sound-neon-program))
+  (import a64_oracle_mods.expected_sched :only (compute-expected))
+  (import a64_oracle_mods.expected_opus :only (compute-opus-expected))
+
+  ;; Emit the direct AArch64 ELF64 object, its C API header and a macOS counterpart.
+  (def- emit-one-a64 ((tdir str) (p sc/Program)) -> str !fs
+    (let ((nm (ir/kernel-name (sc/program-kernel p))))
+      (match (c11/emit-c11-header p)
+        ((res/Err m) (error (cat "emit-c11-header(" nm "): " m)))
+        ((res/Ok hdr)
+         (match (ea/emit-a64-macho p (om/PLAT-MACOS))
+           ((res/Err m) (error (cat "emit-a64-macho(macos," nm "): " m)))
+           ((res/Ok _)
+            (match (ea/emit-a64-elf p)
+              ((res/Err m) (error (cat "emit-a64-elf(" nm "): " m)))
+              ((res/Ok elf-bs)
+               (progn (write-file (sh/path-join tdir (cat nm ".h")) hdr) elf-bs)))))))))
+
+  ;; Emit every kernel in `ps`, returning their AArch64 ELF64 objects in order.
+  (def- emit-all-a64 ((tdir str) (ps (list sc/Program))) -> (list str) !fs
+    (if (null ps) nil (let ((obj (emit-one-a64 tdir (car ps)))) (cons obj (emit-all-a64 tdir (cdr ps))))))
+
+  ;; Syntax-check the generated C API headers and verify the required kernel declarations.
+  (def- check-neon-headers ((root str) (tdir str)) -> str (!io !exec !fs-ro)
+    (if-some (cc (sh/which "clang"))
+      (let* ((prefixes (entry/kernel-prefixes))
+             (r (oh/clang-header-ast cc root tdir "aarch64-linux-gnu" prefixes nil))
+             (missing (oh/first-missing-fragment (at r 1)
+                        (oh/list-map (lambda ((name str)) -> str (cat " " name " '"))
+                                     (entry/kernel-symbols prefixes)))))
+        (cond ((not (fx= (at r 0) 0)) (cat "clang exited " (str (at r 0)) ": " (at r 2)))
+              ((not (equal missing "")) (cat "missing declaration for " missing))
+              (t "")))
+      (progn (print "[SKIP] a64_oracle_test C API headers: clang not found") "")))
+
+  ;; Compare actual `qemu-aarch64` output lines against expected `audio_rt.sched` golden lines (print all mismatches).
+  (def- compare-lines ((got (list str)) (want (list str)) (i i64) (errs i64)) -> i64 !io
+    (cond
+      ((and (null got) (null want)) (if (fx= errs 0) 0 1))
+      ((or (null got) (null want))
+       (progn (print-err (cat "[FAIL] a64_oracle line count mismatch at line " (str i))) 1))
+      ((equal (s/trim (car got)) (s/trim (car want)))
+       (compare-lines (cdr got) (cdr want) (fx+ i 1) errs))
+      (t
+       (progn
+         (print-err (cat "[FAIL] a64_oracle mismatch at line " (str i) ":\n  got : " (car got) "\n  want: " (car want)))
+         (compare-lines (cdr got) (cdr want) (fx+ i 1) (fx+ errs 1))))))
+
+  ;; Locate dynamic or static QEMU, with the legacy `$HOME/bin` fallback.
+  (def- find-qemu () -> (? str) (!fs-ro !exec)
+    (or (sh/find-qemu-aarch64)
+        (let* ((home (or (sh/getenv "HOME") ""))
+               (path (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
+          (if (and (not (equal path "")) (sh/file-p path)) path nil))))
+
+  ;; Compile the Typed Alien-S NEON oracle with one embedded offsets blob.
+  (def- compile-neon-s ((root str) (blob str) (obj str)) -> (tuple i64 str str) !exec
+    (oh/compile-a64-driver root "oracle_a64_neon_s.als" (cat "a64_neon_offs=" blob) obj))
+
+  ;; Link the trampoline, the Alien oracle and the exact kernel objects, then run them under qemu.
+  (def- link-run-neon ((qemu str) (tdir str) (tag str) (o-s str) (objs (list str)) (fault entry/Fault))
+      -> (tuple i64 str str) (!fs !fs-ro !exec)
+    (oh/run-a64-oracle qemu (sh/path-join tdir (cat "oracle_a64_neon_" tag)) "chmod" "link-a64-elf: "
+      (cons (read-file o-s) objs) (entry/entry-size)
+             (append '("a64_neon_step" "a64_neon_mmap" "a64_neon_exit") (entry/kernel-symbols (entry/kernel-prefixes)))
+             (lambda ((base i64) (symbols (map str i64))) -> (res/Result str str) (entry/emit-entry base symbols fault))))
+
+  ;; Require one planted fault to fail with `want` in its output, rather than passing or failing elsewhere.
+  (def- expect-neon-fault ((label str) (rr (tuple i64 str str)) (want str)) -> str
+    (if (and (not (fx= (at rr 0) 0)) (s/contains (at rr 1) want))
+      ""
+      (cat "planted fault " label " wasn't killed as " want " (exit " (str (at rr 0)) "): "
+           (at rr 1) (at rr 2))))
+
+  ;; Replace offset `idx` with `v`, which lets one fault use a layout that the kernels never had.
+  (def- offs-with ((xs (list i64)) (idx i64) (v i64)) -> (list i64)
+    (cond ((null xs) nil)
+          ((fx= idx 0) (cons v (cdr xs)))
+          (t (cons (car xs) (offs-with (cdr xs) (fx- idx 1) v)))))
+
+  ;; Each fault must trip its own check in the running executable.
+  (def- run-entry-faults ((qemu str) (tdir str) (objs (list str)) (o-s str)
+                          (faults (list (tuple str entry/Fault str)))) -> str (!fs !fs-ro !exec)
+    (if (null faults) ""
+      (let* ((case (car faults)) (tag (at case 0))
+             (err (expect-neon-fault tag (link-run-neon qemu tdir tag o-s objs (at case 1)) (at case 2))))
+        (if (equal err "") (run-entry-faults qemu tdir objs o-s (cdr faults)) err))))
+
+  ;; Reject real GPR/FP/SP clobbers, changed FPCR and FPSR observations and a wrong layout offset.
+  (def- neon-faults ((qemu str) (root str) (tdir str) (objs (list str)) (o-s str)
+                     (offs (list i64))) -> str (!fs !fs-ro !exec)
+    (let ((err (run-entry-faults qemu tdir objs o-s
+                 (list (vec "bad_gpr" (entry/SavedGpr) "A64_NEON_FAIL 0010")
+                       (vec "bad_fp" (entry/SavedFp) "A64_NEON_FAIL 0010")
+                       (vec "bad_sp" (entry/StackPointer) "A64_NEON_FAIL 0010")
+                       (vec "bad_fpcr" (entry/Fpcr) "A64_NEON_FAIL 1023")
+                       (vec "bad_fpsr" (entry/Fpsr) "A64_NEON_FAIL 2023")))))
+      (if (not (equal err "")) err
+        (let* ((blob (sh/path-join tdir "bad_offs.bin"))
+               (o-bad (sh/path-join tdir "bad_offs.o"))
+               (_w (write-file blob (oh/pack-offsets (offs-with offs 5 0))))
+               (crs (compile-neon-s root blob o-bad)))
+          (if (not (fx= (at crs 0) 0))
+            (cat "planted fault bad_offs didn't compile: " (at crs 1) (at crs 2))
+            (expect-neon-fault "bad_offs" (link-run-neon qemu tdir "bad_offs" o-bad objs (entry/Clean))
+                               "A64_NEON_FAIL 0154"))))))
+
+  ;; Run full 18-kernel direct AArch64 NEON live differential oracle under `qemu-aarch64`.
+  (def run-in-tmp ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((qemu (find-qemu)))
+      (cond
+        ((null qemu)
+         (progn (print "[SKIP] a64_oracle_test: qemu-aarch64 not found") 0))
+        (t
+         (let* ((p-gm (gain-mix-program))
+                (p-bq (kw1/w1-biquad8 t))
+                (p-sv (kw1/w2-svf16 t))
+                (p-dl (must-lower (kw1/w1-delay-graph t)))
+                (p-op (ops-fused-program))
+                (p-w3 (kw2/w3-synth64 t))
+                (p-w6 (kw2/w6-comp-lim t))
+                (p-xf (xf-fb-program))
+                (p-pp (ping-pong-program))
+                (p-cc (core-chain-program))
+                (p-lh (licm-hyg-program))
+                (p-ed (edge-program))
+                (p-oi (ok/adsp-opus-celt-imdct-960 t))
+                (p-om (ok/adsp-opus-celt-mdct-960 t))
+                (p-or (ok/adsp-opus-silk-resamp-16-to-48k t))
+                (p-opx (ok/adsp-opus-pitch-xcorr t))
+                (p-r1 (r1-sound-neon-program))
+                (p-xfs (xf-safe-program t))
+                (expected (append (compute-expected p-gm p-bq p-sv p-dl p-op p-w3 p-w6 p-xf p-pp p-cc p-lh p-ed)
+                                  (compute-opus-expected p-oi p-om p-or p-opx p-r1 p-xfs)))
+                (offs (append
+                        (oh/region-offsets p-op '("st_f32" "st_f64" "st_i32" "st_i64" "st_i16_s"))
+                        (list (oh/region-offset p-gm (sc/program-stats p-gm))
+                              (oh/region-offset p-bq (sc/program-stats p-bq))
+                              (oh/region-offset p-bq (sc/bankspec-stage (car (sc/program-banks p-bq)))))
+                        (oh/region-offsets p-cc (list "p_acc" "st_blk" "st_ctl" (sc/program-sched p-cc)))
+                        (oh/region-offsets p-ed (list "bs" (sc/program-sched p-ed)))
+                        (oh/region-offsets p-op '("mx_fv" "mx_dv"))))
+                (blob (sh/path-join tdir "a64_neon_offs.bin"))
+                (_ho (write-file blob (oh/pack-offsets offs)))
+                (objs (emit-all-a64 tdir (list p-gm p-bq p-sv p-dl p-op p-w3 p-w6 p-xf p-pp p-cc p-lh p-ed
+                                               p-oi p-om p-or p-opx p-r1 p-xfs)))
+                (o-st-s (sh/path-join tdir "oracle_a64_neon_s.o"))
+                (hdrs (check-neon-headers root tdir))
+                (crs (if (equal hdrs "") (compile-neon-s root blob o-st-s) (vec 0 "" ""))))
+           (cond
+             ((not (equal hdrs ""))
+              (progn (print-err (cat "[FAIL] generated NEON C API headers: " hdrs)) 1))
+             ((not (fx= (at crs 0) 0))
+              (progn (print-err (cat "[FAIL] compile oracle_a64_neon_s.als:\n" (at crs 1) (at crs 2))) 1))
+             (t (check-neon qemu root tdir o-st-s objs offs expected))))))))
+
+  ;; Check the full trace before running each planted ABI and layout fault.
+  (def- check-neon ((qemu str) (root str) (dir str) (driver str) (objs (list str)) (offs (list i64))
+                    (want (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((rr (link-run-neon qemu dir "bin" driver objs (entry/Clean)))
+           (out (s/trim (at rr 1)))
+           (rc (if (fx= (at rr 0) 0) (compare-lines (s/split-lines out) want 0 0)
+                 (progn (print-err (cat "[FAIL] qemu-aarch64 exited " (str (at rr 0)) ":\n" out "\n" (at rr 2))) 1)))
+           (fault-error (if (fx= rc 0) (neon-faults qemu root dir objs driver offs) "")))
+      (cond
+        ((not (fx= rc 0)) rc)
+        ((not (equal fault-error "")) (progn (print-err (cat "[FAIL] " fault-error)) 1))
+        (t (print "[OK] a64_oracle (qemu-aarch64): 18 direct AArch64 NEON kernels bit-exact (0 ULP) vs audio_rt.sched + persistent stats/sched/stage + AAPCS64 sentinels + hostile FPCR/FPSR + 6 planted faults killed")
+           0)))))

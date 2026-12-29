@@ -1,0 +1,172 @@
+;;; tests/audio_rt/a64_oracle_mods/edge_programs.aln -- edge, LICM and R1 soundness kernels for a64_oracle_test.aln.
+
+(module a64_oracle_mods.edge_programs
+  (export edge-program licm-hyg-program r1-sound-neon-program)
+  (import audio_rt_oracle_programs :only (r1-sound-program-with))
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import a64_oracle_mods.oracle_ir_dsl :only (f32-regions f+ f* fsafe fk fv fld fidx mla4 xs-splats xs-mlas lane-stores))
+
+  ;; Right-nested `FAdd` chain of depth `n` (for testing dynamic eval-stack sizing beyond 32 levels!).
+  (def- deep-add-expr ((n i64) (leaf ir/Expr)) -> ir/Expr
+    (if (fx<= n 0) leaf (f+ (fk 0.01) (deep-add-expr (fx- n 1) leaf))))
+
+  ;; M2 regression statements: `xcorr4x4` loop with compound `inv = 8*lg + 4*h` (must not clobber hoisted `x1/x4/x5/x6`!).
+  (def- xcorr4x4-regress-stmts () -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (f32x4 (ir/TF32x4))
+           (inv (ir/IAdd (ir/IMulc 8 (ir/IVar "lg")) (ir/IMulc 4 (ir/IVar "h"))))
+           (y-idx (lambda ((c i64)) -> ir/IExpr (ir/IAdd (ir/IAdd inv (ir/IMulc 4 (ir/IVar "k"))) (ir/IConst c)))))
+      (list
+        (ir/SFor "wi" 8 (list (ir/SStore f32 "xc_s" (ir/IVar "wi") (f+ (fv "x") (f* (fidx "wi") (fk 0.0625))))))
+        (ir/SFor "wj" 32
+          (cons (ir/SLet "fv" f32 (f* (fidx "wj") (fk 0.03125)))
+                (lane-stores "xc_y" (ir/IVar "wj")
+                             (list (f+ (fv "fv") (fk 0.1)) (f+ (fv "fv") (fk 0.2)) (f+ (fv "fv") (fk 0.3)) (f+ (fv "fv") (fk 0.4))) 0)))
+        (ir/SLet "ac0" f32x4 (ir/XSplat f32x4 (ir/XF32 0)))
+        (ir/SLet "ac1" f32x4 (ir/XSplat f32x4 (ir/XF32 0)))
+        (ir/SFor "lg" 2
+          (list (ir/SFor "h" 3
+                  (list (ir/SFor "k" 2 (append (xs-splats "xc_s" 0)
+                                               (xs-mlas "ac0" "xc_y" (funcall y-idx 0) 0)
+                                               (xs-mlas "ac1" "xc_y" (funcall y-idx 4) 0)))))))
+        (ir/SLet "xc_sum" f32 (ir/XHadd f32x4 (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "ac0") (ir/XVar "ac1")))))))
+
+  ;; Exercise IMask widths, out-of-range delays, a 36-level expression and odd EI16 reset state.
+  (def edge-program () -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (regs (append (list (ir/make-region "ct8" (ir/EF32) 8 16 (ir/KConst) "")
+                               (ir/make-region "dl" (ir/EF32) 8 16 (ir/KState) "n0"))
+                         (f32-regions (list "ba" "bt" "bp") 2 (ir/KBank) "")
+                         (list (ir/make-region "bs" (ir/EF32) 2 16 (ir/KStage) "")
+                               (ir/make-region "st_odd" (ir/EI16) 3 16 (ir/KState) "n0")
+                               (ir/make-region "xc_s" (ir/EF32) 8 16 (ir/KScratch) "n0"))
+                         (f32-regions (list "xc_y0" "xc_y1" "xc_y2" "xc_y3") 32 (ir/KScratch) "n0")))
+           (rd (lambda ((d i64)) -> ir/Expr (ir/XDelayRead "dl" (ir/XInt i32 d))))
+           (body (append
+                   (list
+                     (ir/SLet "x" f32 (ir/XIn 0))
+                     (ir/SLet "ix" i32 (ir/XInt i32 13))
+                     (ir/SLet "m0" f32 (fld "ct8" (ir/IMask 0 (ir/IVar "ix"))))
+                     (ir/SLet "m2" f32 (fld "ct8" (ir/IMask 2 (ir/IVar "ix"))))
+                     (ir/SLet "m3" f32 (fld "ct8" (ir/IMask 3 (ir/IVar "ix"))))
+                     (ir/SLet "dr_cap" f32 (funcall rd 8))
+                     (ir/SLet "dr_ov" f32 (funcall rd 13))
+                     (ir/SLet "dr_lo" f32 (funcall rd 0)) ;; before the write, the smallest delay is 1
+                     (ir/SLet "b0" f32 (fld "ba" (ir/IConst 0)))
+                     (ir/SLet "b1" f32 (fld "ba" (ir/IConst 1)))
+                     (ir/SDelayWrite "dl" (fsafe (f+ (fv "x") (fv "b1"))))
+                     (ir/SLet "dr_0" f32 (funcall rd 0))
+                     (ir/SLet "dr_neg" f32 (funcall rd -1))
+                     (ir/SLet "deep" f32 (deep-add-expr 36 (fv "x")))
+                     (ir/SStore i32 "st_odd" (ir/IConst 2) (ir/XInt i32 7))
+                     (ir/SLet "s1" f32 (f+ (f+ (fv "m0") (fv "m2")) (f+ (fv "m3") (fv "b0"))))
+                     (ir/SLet "s2" f32 (f+ (f+ (f+ (fv "dr_cap") (fv "dr_ov")) (f* (fk 0.75) (fv "dr_lo"))) (f+ (fv "dr_0") (fv "dr_neg")))))
+                   (xcorr4x4-regress-stmts)
+                   (list (ir/SOut 0 (f+ (f+ (fv "s1") (fv "s2")) (f+ (fv "deep") (fv "xc_sum")))))))
+           (k (ir/make-kernel "adsp_edge_f" 16 1 1 (list 48000) 4 8 4 t 32768 regs
+                (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))))
+           (bk (sc/make-bankspec 0 "bk" "ba" "bt" "bp" "bs" 2 2 nil 10.0 0.001 nil (list 0 1) (list 0.5 0.1) (list "st_odd") 0 0))
+           (cs (list (sc/make-constinit "ct8" (list (ev/VF 0.125) (ev/VF 0.25) (ev/VF 0.375) (ev/VF 0.5)
+                                                    (ev/VF 0.625) (ev/VF 0.75) (ev/VF 0.875) (ev/VF 1.0))))))
+      (sc/program-build k 0 nil nil (list bk) (list (sc/make-delayspec "dl" "n0"))
+                        (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil cs nil)))
+
+  ;; Build `k` sequential `SLet q_i = u0_0_x + (i+1)*0.0625` bindings keeping eval depth `<= 2` (fills NEON pool through `v3`).
+  (def- mk-q-lets ((i i64) (n i64)) -> (list ir/Stmt)
+    (if (fx>= i n) nil
+      (cons (ir/SLet (cat "q" (str i)) (ir/TF32) (f+ (fv "u0_0_x") (fk (f64* (f64 (fx+ i 1)) 0.0625)))) (mk-q-lets (fx+ i 1) n))))
+
+  ;; Build sequential `SSet q_acc = q_acc + q_i` additions keeping eval depth `<= 2`.
+  (def- mk-q-sums ((i i64) (n i64)) -> (list ir/Stmt)
+    (if (fx>= i n) nil (cons (ir/SSet "q_acc" (f+ (fv "q_acc") (fv (cat "q" (str i))))) (mk-q-sums (fx+ i 1) n))))
+
+  ;; Keep 25 NEON locals live across correlation, fmsub and an 11-element bulk copy.
+  (def- m64-a64-v3-stmts () -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (f32x4 (ir/TF32x4)))
+      (append
+        (list
+          (ir/SFor "wi" 8 (list (ir/SStore f32 "v3_s" (ir/IVar "wi") (fv "u0_0_x"))))
+          (ir/SFor "wj" 16 (lane-stores "v3_y" (ir/IVar "wj") (list (fk 0.125) (fk 0.25) (fk 0.375) (fk 0.5)) 0))
+          ;; Non-multiple-of-4 (`n=11`) bulk copy (`2x4` NEON + `3` scalar tail).
+          (ir/SFor "ci" 11 (list (ir/SStore f32 "v3_cp" (ir/IVar "ci") (fld "v3_y0" (ir/IAdd (ir/IVar "ci") (ir/IConst 2))))))
+          (ir/SLet "v3_ac" f32x4 (ir/XSplat f32x4 (ir/XF32 0))))
+        (mk-q-lets 0 24)
+        (list
+          (ir/SFor "k" 2 (append (xs-splats "v3_s" 0) (xs-mlas "v3_ac" "v3_y" (ir/IMulc 4 (ir/IVar "k")) 0)))
+          (ir/SLet "q_acc" f32 (ir/XHadd f32x4 (ir/XVar "v3_ac"))))
+        (mk-q-sums 0 24)
+        (list
+          (ir/SLet "fnm" f32 (ir/XFma f32 (ir/XFUn (ir/FNeg) f32 (fv "u0_0_x")) (fld "v3_cp" (ir/IConst 10)) (fv "q_acc")))))))
+
+  ;; `adsp_licm_hyg`: `%l_0` fresh-prefix collision + hoisted mid-block EV-PARAM + both SIf arms + IVar + M6-4 `v3` preservation (`fused`).
+  (def licm-hyg-program () -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (regs (append (list (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) "")
+                               (ir/make-region "v3_s" (ir/EF32) 8 16 (ir/KScratch) "n0"))
+                         (f32-regions (list "v3_y0" "v3_y1" "v3_y2" "v3_y3") 16 (ir/KScratch) "n0")
+                         (list (ir/make-region "v3_cp" (ir/EF32) 11 16 (ir/KScratch) "n0"))))
+           (body (append
+                   (list (ir/SLet "%l_0" f32 (ir/XLoad f32 "pr" (ir/IConst 1)))
+                         (ir/SLet "u0_0_x" f32 (ir/XIn 0))
+                         (ir/SLet "outv" f32 (ir/XF32 0))
+                         (ir/SFor "i" 2
+                           (list (ir/SLet "x" f32 (ir/XF32 (fe/f32-bits 1.0)))
+                                 (ir/SLet "t_a" f32 (ir/XIn 0))
+                                 (ir/SLet "j" i32 (ir/XInt i32 1))
+                                 (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "i")) (ir/XInt i32 1))
+                                   (list (ir/SLet "a" f32 (fk 9.0))
+                                         (ir/SSet "outv" (f+ (fv "t_a") (fld "pr" (ir/IMask 1 (ir/IVar "j"))))))
+                                   (list (ir/SLet "a" f32 (fk 2.0))
+                                         (ir/SSet "outv" (f+ (fv "outv") (f+ (fv "a") (fv "x")))))))))
+                   (m64-a64-v3-stmts)
+                   (list (ir/SLet "o_pre" f32 (f+ (fv "u0_0_x") (fv "%l_0")))
+                         (ir/SLet "o_mid" f32 (f+ (fv "o_pre") (fv "outv")))
+                         (ir/SOut 0 (f+ (fv "o_mid") (fv "fnm"))))))
+           (k (ir/make-kernel "adsp_licm_hyg" 16 1 1 (list 48000) 4 8 4 t 16384 regs
+                (list (ir/make-step "n0" (ir/SKFrame) 1 1 body)))))
+      (sc/program-build k 0
+        (list (sc/make-paramspec 0 "p0" "pr" 0 0.0 2.0 0.25 t 0.0)
+              (sc/make-paramspec 1 "p1" "pr" 1 0.0 2.0 0.5 t 0.0))
+        nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+
+  ;; The shared `adsp_r1_sound` torture kernel with 256-sample ramps `gx`, `gy` and `gz` in step `n1`, for
+  ;; `try-emit-dot4x4-for` (16-iter stride-16 NEON dot, cross & self) and `try-emit-xcorr4-pair-for`
+  ;; (16-iter paired stride-8 NEON xcorr). Every accumulator lane feeds output 0.
+  (def r1-sound-neon-program () -> sc/Program
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (fi (ir/IVar "fi"))
+           (at (lambda ((stride i64) (v str) (c i64)) -> ir/IExpr (ir/IAdd (ir/IMulc stride (ir/IVar v)) (ir/IConst c))))
+           (zero (lambda ((nm str)) -> ir/Stmt (ir/SLet nm v4 (ir/XSplat v4 (ir/XF32 0)))))
+           (dot (lambda ((acc str) (y str) (c i64)) -> ir/Stmt (mla4 acc (ir/XLoad v4 "gx" (funcall at 16 "dk" c)) y (funcall at 16 "dk" c))))
+           (dots (lambda ((y str)) -> ir/Stmt
+                   (ir/SFor "dk" 16 (list (funcall dot "g_d0" y 0) (funcall dot "g_d1" y 4) (funcall dot "g_d2" y 8) (funcall dot "g_d3" y 12)))))
+           (sum4 (lambda ((a str) (b str) (c str) (d str)) -> ir/Expr
+                   (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar a) (ir/XVar b)) (ir/XFBin (ir/FAdd) v4 (ir/XVar c) (ir/XVar d)))))
+           (lane (lambda ((i i64)) -> ir/Expr (ir/XExtract v4 i (ir/XVar "g_sum")))))
+      (r1-sound-program-with t 131072 (f32-regions (list "gx" "gy" "gz") 256 (ir/KState) "n1")
+        (list
+          (ir/SFor "fi" 256
+            (list (ir/SStore f32 "gx" fi (f+ (fsafe (ir/XIn 0)) (f* (fidx "fi") (fk 0.00390625))))
+                  (ir/SStore f32 "gy" fi (f+ (fsafe (ir/XIn 1)) (f* (fidx "fi") (fk 0.001953125))))
+                  (ir/SStore f32 "gz" fi (ir/XFBin (ir/FSub) f32 (fk 0.5) (f* (fidx "fi") (fk 0.0009765625))))))
+          (funcall zero "g_d0") (funcall zero "g_d1") (funcall zero "g_d2") (funcall zero "g_d3")
+          (funcall zero "g_a0") (funcall zero "g_a1") (funcall zero "g_b0") (funcall zero "g_b1")
+          (funcall dots "gy")
+          (funcall dots "gx")
+          ;; Dot loops of one accumulator: fused, and rounded twice with a separate multiply and add.
+          (funcall zero "g_f") (funcall zero "g_u")
+          (ir/SFor "uk" 16 (list (mla4 "g_f" (ir/XLoad v4 "gx" (funcall at 4 "uk" 4)) "gz" (funcall at 4 "uk" 8))))
+          (ir/SFor "uk" 16 (list (ir/SSet "g_u" (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "gx" (funcall at 4 "uk" 8))
+                                                                            (ir/XLoad v4 "gz" (funcall at 4 "uk" 4))) (ir/XVar "g_u")))))
+          (ir/SFor "xj" 16
+            (list (ir/SLet "x0" v4 (ir/XLoad v4 "gx" (funcall at 8 "xj" 0)))
+                  (ir/SLet "x1" v4 (ir/XLoad v4 "gx" (funcall at 8 "xj" 4)))
+                  (mla4 "g_a0" (ir/XVar "x0") "gy" (funcall at 8 "xj" 0))
+                  (mla4 "g_a1" (ir/XVar "x0") "gz" (funcall at 8 "xj" 0))
+                  (mla4 "g_b0" (ir/XVar "x1") "gy" (funcall at 8 "xj" 4))
+                  (mla4 "g_b1" (ir/XVar "x1") "gz" (funcall at 8 "xj" 4))))
+          (ir/SLet "g_sum" v4 (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 (funcall sum4 "g_d0" "g_d1" "g_d2" "g_d3") (funcall sum4 "g_a0" "g_a1" "g_b0" "g_b1"))
+                                      (ir/XFBin (ir/FAdd) v4 (ir/XVar "g_f") (ir/XVar "g_u"))))
+          (ir/SLet "g_s" f32 (f+ (f+ (funcall lane 0) (funcall lane 1)) (f+ (funcall lane 2) (funcall lane 3)))))
+        (fv "g_s")))))

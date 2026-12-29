@@ -1,0 +1,50 @@
+;;; tests/audio_rt/a64_oracle_mods/oracle_ir_dsl.aln -- short IR constructors for the synthetic kernels of a64_oracle_test.aln.
+
+(module a64_oracle_mods.oracle_ir_dsl
+  (export f32-regions f+ f* fsafe fk fv fld fidx mla4 xs-splats xs-mlas lane-stores)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+
+  ;; One `f32` region per name in `names`, all with `count` elements.
+  (def f32-regions ((names (list str)) (count i64) (kind ir/RKind) (owner str)) -> (list ir/Region)
+    (if (null names) nil
+      (cons (ir/make-region (car names) (ir/EF32) count 16 kind owner) (f32-regions (cdr names) count kind owner))))
+
+  ;; Scalar `f32` sum.
+  (def f+ ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) (ir/TF32) a b))
+
+  ;; Scalar `f32` product.
+  (def f* ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FMul) (ir/TF32) a b))
+
+  ;; `safe32`: replace a non-finite value with 0, then flush.
+  (def fsafe ((a ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) a (ir/XF32 0))))
+
+  ;; `f32` constant nearest to `v`.
+  (def fk ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v)))
+
+  ;; Local variable `nm`.
+  (def fv ((nm str)) -> ir/Expr (ir/XVar nm))
+
+  ;; Scalar `f32` load `rn[i]`.
+  (def fld ((rn str) (i ir/IExpr)) -> ir/Expr (ir/XLoad (ir/TF32) rn i))
+
+  ;; Loop variable `nm` converted to `f32`.
+  (def fidx ((nm str)) -> ir/Expr (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XIdx (ir/IVar nm))))
+
+  ;; `acc = fma(x, region[i], acc)` on `f32x4`.
+  (def mla4 ((acc str) (x ir/Expr) (rn str) (i ir/IExpr)) -> ir/Stmt
+    (ir/SSet acc (ir/XFma (ir/TF32x4) x (ir/XLoad (ir/TF32x4) rn i) (ir/XVar acc))))
+
+  ;; Four splat bindings `xs0..xs3` of `rn[4k + n]`, for lanes `n` and up.
+  (def xs-splats ((rn str) (n i64)) -> (list ir/Stmt)
+    (if (fx= n 4) nil
+      (cons (ir/SLet (cat "xs" (str n)) (ir/TF32x4) (ir/XSplat (ir/TF32x4) (fld rn (ir/IAdd (ir/IMulc 4 (ir/IVar "k")) (ir/IConst n)))))
+            (xs-splats rn (fx+ n 1)))))
+
+  ;; Four `mla4` steps `acc += xs<n> * <y><n>[i]`, for lanes `n` and up.
+  (def xs-mlas ((acc str) (y str) (i ir/IExpr) (n i64)) -> (list ir/Stmt)
+    (if (fx= n 4) nil (cons (mla4 acc (ir/XVar (cat "xs" (str n))) (cat y (str n)) i) (xs-mlas acc y i (fx+ n 1)))))
+
+  ;; Stores of `vals` into `<y>0[i]`, `<y>1[i]` and so on, from lane `n` up.
+  (def lane-stores ((y str) (i ir/IExpr) (vals (list ir/Expr)) (n i64)) -> (list ir/Stmt)
+    (if (null vals) nil (cons (ir/SStore (ir/TF32) (cat y (str n)) i (car vals)) (lane-stores y i (cdr vals) (fx+ n 1))))))

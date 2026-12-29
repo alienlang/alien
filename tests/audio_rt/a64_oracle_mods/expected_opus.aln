@@ -1,0 +1,64 @@
+;;; tests/audio_rt/a64_oracle_mods/expected_opus.aln -- expected lines of the Opus, R1 and safe crossfade kernels for a64_oracle_test.aln.
+
+(module a64_oracle_mods.expected_opus
+  (export compute-opus-expected)
+  (import audio_rt_host_helpers :only (fmt-f32-line))
+  (import audio_rt_test_helpers :only (take-n))
+  (import compiler.oracle_helpers :as oh)
+  (import audio_rt.sched :as sc)
+  (import a64_oracle_mods.oracle_signals :only (clean-sig drop-list boot push bank-group map-slice-ins))
+
+  ;; True when `xs` contains at least one non-zero float sample.
+  (def- any-nonzero-f32-p ((xs (list f64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((not (f64= (car xs) 0.0)) t)
+      (t (any-nonzero-f32-p (cdr xs)))))
+
+  ;; Run two periods with the second split at 7 frames, requiring nonzero output.
+  (def- run-opus-2per ((nm str) (p sc/Program) (ins (list (list f64))) (per i64)) -> (list f64)
+    (let* ((r1 (sc/sched-process p (boot p) ins per))
+           (ins-a (map-slice-ins ins 0 7))
+           (ins-b (map-slice-ins ins 7 (fx- per 7)))
+           (r2a (sc/sched-process p (sc/schedout-state r1) ins-a 7))
+           (r2b (sc/sched-process p (sc/schedout-state r2a) ins-b (fx- per 7)))
+           (out2 (append (nth 0 (sc/schedout-outs r2a)) (nth 0 (sc/schedout-outs r2b)))))
+      (if (any-nonzero-f32-p out2) out2 (error (cat "a64_oracle: " nm " 2nd-period output is all zero")))))
+
+  ;; Format 16-bit unsigned integer as 4-char lowercase hex.
+  (def- hex16 ((u i64)) -> str
+    (let* ((hx "0123456789abcdef")
+           (d (lambda ((sh i64)) -> str (let ((v (fxand (fxshr u sh) 15))) (sub hx v (fx+ v 1))))))
+      (cat (d 12) (d 8) (d 4) (d 0))))
+
+  ;; Emit 32-sample binary32 hex lines covering all samples of `xs` with `<tag><4-hex-off>`.
+  (def- fmt-f32-chunks ((tag str) (xs (list f64)) (off i64) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (fmt-f32-chunks tag (drop-list xs 32) (fx+ off 32)
+                      (cons (fmt-f32-line (cat tag (hex16 off)) (take-n xs 32 nil)) acc))))
+
+  ;; Compare both hostile six-frame inputs and the tiny-gain crossfade flush.
+  (def- compute-r1-expected ((p-r1 sc/Program) (p-xfs sc/Program)) -> (list str)
+    (let* ((inputs (oh/r1-inputs))
+           (r1a (sc/sched-process p-r1 (boot p-r1) (car inputs) 6))
+           (r1b (sc/sched-process p-r1 (sc/schedout-state r1a) (nth 1 inputs) 6))
+           (rx (sc/sched-process p-xfs (push p-xfs (boot p-xfs) (bank-group 2 (list 0.0))) (list (list 0.0 0.0 0.0 0.0 0.0 0.0)) 6)))
+      (append (oh/indexed-lines "R1A_" (sc/schedout-outs r1a) 0 16)
+              (oh/indexed-lines "R1B_" (sc/schedout-outs r1b) 0 16)
+              (list (fmt-f32-line "XF_SAFE" (car (sc/schedout-outs rx))) "A64_NEON_DONE"))))
+
+  ;; Run both periods with the scenario's input offsets, then cover all output samples.
+  (def- opus-lines ((name str) (tag str) (p sc/Program) (period i64) (offsets (list i64))) -> (list str)
+    (let ((ins (oh/list-map (lambda ((i i64)) -> (list f64) (clean-sig period i 0 nil)) offsets)))
+      (fmt-f32-chunks tag (run-opus-2per name p ins period) 0 nil)))
+
+  ;; Compare every second-period Opus sample, then the soundness, crossfade and completion lines.
+  (def compute-opus-expected ((p-oi sc/Program) (p-om sc/Program) (p-or sc/Program) (p-opx sc/Program)
+                               (p-r1 sc/Program) (p-xfs sc/Program)) -> (list str)
+    (append
+      (opus-lines "oi" "OP_I960_" p-oi 960 '(5))
+      (opus-lines "om" "OP_M960_" p-om 960 '(7))
+      (opus-lines "or" "OP_R16_" p-or 480 '(11))
+      (opus-lines "opx" "OP_PX_" p-opx 256 '(3 13))
+      (compute-r1-expected p-r1 p-xfs))))
