@@ -1,0 +1,610 @@
+;;; Tests for lib/checked_mods/uuid_checked.aln (--caps none --strict-types --fail-on-opt-fallback):
+;;; - RFC 9562 vectors for versions 1 to 8, NIL, MAX, all four variants and the version 7 timestamp range
+;;; - every error code with its exact absolute offset, at zero and nonzero `start`, over a dirty meta buffer
+;;; - every byte value at every column of all four forms (bytes that select another form are named cases instead),
+;;;   against a column template written here
+;;; - every truncated length, trailing bytes, bad caller arguments and short meta buffers
+;;; - emitters in all eight formats with canaries, exact fit, one byte short, and round trips
+;;; - parity with binfmt_wire/format-uuid (output) and the jsonschema_format `uuid` check (accept or refuse)
+(import uuid_checked :as u)
+(import binfmt_wire :as bw)
+(import jsonschema_format :as jf)
+
+;; ============================================================================
+;; Helpers
+;; ============================================================================
+
+;; Fail loudly unless `got` equals `want`.
+(def- eq! ((name str) (got int) (want int)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless `ok` holds.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail loudly unless the strings are equal.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy the bytes of `s` from index `i` to `out` at `at-pos + i`.
+(def- put-str ((out !u8-vec) (at-pos i64) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str (u8-vec-set out (fx+ at-pos i) (byte s i)) at-pos s (fx+ i 1))))
+
+;; Bytes of `s` as a fresh vector.
+(def- vec-of ((s str)) -> !u8-vec
+  (put-str (u8-vec-make (len s) 0) 0 s 0))
+
+;; `v[i..n)` as a string.
+(def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; The whole vector as a string.
+(def- str-of ((v &u8-vec)) -> str
+  (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; `n` copies of byte `b` as a string.
+(def- pad-loop ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (pad-loop (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; `n` canary bytes (170).
+(def- pad ((n i64)) -> str
+  (pad-loop n 170 (strbuf-new n)))
+
+;; `s` with byte `p` replaced by `b`.
+(def- with-byte ((s str) (p i64) (b i64)) -> str
+  (cat (sub s 0 p) (pad-loop 1 b (strbuf-new 1)) (sub s (fx+ p 1) (len s))))
+
+;; Value of a hex digit in a trusted test literal.
+(def- nib ((c i64)) -> i64
+  (cond ((fx< c 58) (fx- c 48)) ((fx< c 71) (fx- c 55)) (t (fx- c 87))))
+
+;; Decode the hex digits of `s`, skipping hyphens, into a raw byte string.
+(def- unhex-loop ((s str) (i i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i (len s)) (strbuf-to-str sb))
+    ((fx= (byte s i) 45) (unhex-loop s (fx+ i 1) sb))
+    (t (unhex-loop s (fx+ i 2) (strbuf-push-byte! sb (fx+ (fx* 16 (nib (byte s i))) (nib (byte s (fx+ i 1)))))))))
+
+;; Raw bytes of a hex or hyphenated UUID literal.
+(def- unhex ((s str)) -> str
+  (unhex-loop s 0 (strbuf-new 16)))
+
+;; Signed 64-bit value of the big-endian bytes `s[i..n)`, as an exact integer.
+(def- word-loop ((s str) (i i64) (n i64) (acc int)) -> int
+  (cond ((fx< i n) (word-loop s (fx+ i 1) n (+ (* acc 256) (byte s i))))
+        ((>= acc 9223372036854775808) (- acc 18446744073709551616))
+        (t acc)))
+
+;; A meta buffer full of junk, so a slot that is not rewritten shows up.
+(def- dirty () -> !i64-vec
+  (i64-vec-make 10 7777))
+
+;; Check slots 2..9 all hold -1.
+(def- cleared! ((name str) (m &i64-vec) (i i64)) -> i64
+  (if (fx>= i 10) 0 (progn (eq! (cat name " slot " (str i)) (i64-vec-ref m i) -1) (cleared! name m (fx+ i 1)))))
+
+;; Validate `text` surrounded by `pre` hex bytes and two trailing hex bytes, so reads outside the span show up.
+(def- run-text ((text str) (pre i64) (flags i64) (m !i64-vec)) -> !i64-vec
+  (let ((v (vec-of (cat (pad-loop pre 97 (strbuf-new pre)) text "0a"))))
+    (u/uuid-validate-into v pre (fx+ pre (len text)) flags m)))
+
+;; Expect error `rc` at text offset `off` through every entry point, at start 0 and 5, leaving buffers alone.
+(def- bad-at ((name str) (text str) (flags i64) (rc i64) (off i64) (pre i64)) -> i64
+  (let* (((m !i64-vec) (run-text text pre flags (dirty)))
+         (v (vec-of (cat (pad pre) text)))
+         (end (fx+ pre (len text))))
+    (progn
+      (eq! (cat name " rc") (i64-vec-ref m 0) rc)
+      (eq! (cat name " meta-rc") (u/uuid-meta-rc m) rc)
+      (eq! (cat name " off") (i64-vec-ref m 1) (fx+ pre off))
+      (cleared! name m 2)
+      (eq! (cat name " validate") (u/uuid-validate v pre end flags) rc)
+      (ok! (cat name " valid?") (not (u/uuid-valid? v pre end flags)))
+      (eq! (cat name " parse-check") (u/uuid-parse-bytes-check 20 2 v pre end flags) rc)
+      (str! (cat name " parse canary") (str-of (u/uuid-parse-bytes-into (vec-of (pad 20)) 2 v pre end flags)) (pad 20))
+      (str! (cat name " emit canary") (str-of (u/uuid-emit-into (vec-of (pad 50)) 2 v pre end flags 4)) (pad 50))
+      (str! (cat name " meta emit canary") (str-of (u/uuid-emit-from-meta-into (vec-of (pad 50)) 2 m 1)) (pad 50)))))
+
+;; `bad-at` at both start offsets.
+(def- bad! ((name str) (text str) (flags i64) (rc i64) (off i64)) -> i64
+  (progn (bad-at name text flags rc off 0) (bad-at (cat name " +5") text flags rc off 5)))
+
+;; Check all ten slots of a successful `m` for the value whose raw bytes are `raw`.
+(def- slots! ((name str) (m &i64-vec) (raw str) (end i64) (ver i64) (var i64) (kind i64) (fmt i64) (ms i64) (n i64)) -> i64
+  (progn
+    (eq! (cat name " rc") (i64-vec-ref m 0) 0)
+    (eq! (cat name " meta-rc") (u/uuid-meta-rc m) 0)
+    (eq! (cat name " end") (i64-vec-ref m 1) end)
+    (eq! (cat name " hi") (i64-vec-ref m 2) (word-loop raw 0 8 0))
+    (eq! (cat name " lo") (i64-vec-ref m 3) (word-loop raw 8 16 0))
+    (eq! (cat name " version") (i64-vec-ref m 4) ver)
+    (eq! (cat name " variant") (i64-vec-ref m 5) var)
+    (eq! (cat name " kind") (i64-vec-ref m 6) kind)
+    (eq! (cat name " form") (i64-vec-ref m 7) fmt)
+    (eq! (cat name " ms") (i64-vec-ref m 8) ms)
+    (eq! (cat name " length") (i64-vec-ref m 9) n)))
+
+;; Expect `text` to parse as `raw` through every entry point, starting at `pre`.
+(def- good-at ((name str) (text str) (raw str) (flags i64) (ver i64) (var i64) (kind i64) (fmt i64) (ms i64) (pre i64)) -> i64
+  (let* (((m !i64-vec) (run-text text pre flags (dirty)))
+         (v (vec-of (cat (pad pre) text)))
+         (end (fx+ pre (len text))))
+    (progn
+      (slots! name m raw end ver var kind fmt ms (len text))
+      (eq! (cat name " validate") (u/uuid-validate v pre end flags) 0)
+      (ok! (cat name " valid?") (u/uuid-valid? v pre end flags))
+      (eq! (cat name " parse-check") (u/uuid-parse-bytes-check 18 2 v pre end flags) 0)
+      (str! (cat name " parse") (str-of (u/uuid-parse-bytes-into (vec-of (pad 19)) 2 v pre end flags)) (cat (pad 2) raw (pad 1)))
+      (str! (cat name " parse exact fit") (str-of (u/uuid-parse-bytes-into (vec-of (pad 16)) 0 v pre end flags)) raw))))
+
+;; One value, given as a hyphenated literal, in every input form, as binary, and through the emitters.
+(def- good! ((name str) (s str) (flags i64) (ver i64) (var i64) (kind i64) (ms i64)) -> i64
+  (let* ((raw (unhex s))
+         (compact (cat (sub s 0 8) (sub s 9 13) (sub s 14 18) (sub s 19 23) (sub s 24 36)))
+         (f (fx+ flags 7))
+         ((m !i64-vec) (u/uuid-inspect-bytes-into (vec-of (cat (pad 3) raw (pad 1))) 3 19 flags (dirty))))
+    (progn
+      (good-at name s raw flags ver var kind 1 ms 0)
+      (good-at (cat name " +5") s raw flags ver var kind 1 ms 5)
+      (good-at (cat name " compact") compact raw f ver var kind 2 ms 3)
+      (good-at (cat name " braced") (cat "{" s "}") raw f ver var kind 3 ms 3)
+      (good-at (cat name " urn") (cat "urn:uuid:" s) raw f ver var kind 4 ms 3)
+      (slots! (cat name " binary") m raw 19 ver var kind 0 ms 16)
+      (eq! (cat name " v7-ms") (u/uuid-v7-unix-ms (vec-of (cat (pad 3) raw)) 3) ms))))
+
+;; ============================================================================
+;; Valid values
+;; ============================================================================
+
+;; RFC 9562 examples, NIL, MAX, the four variants and the version 7 timestamp range.
+(def test-values () -> i64
+  (progn
+    (good! "nil" "00000000-0000-0000-0000-000000000000" 8 0 0 1 -1)
+    (good! "max" "ffffffff-ffff-ffff-ffff-ffffffffffff" 8 15 3 2 -1)
+    (good! "max upper" "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF" 8 15 3 2 -1)
+    (good! "v1" "C232AB00-9414-11EC-B3C8-9F6BDECED846" 8 1 1 3 -1)
+    (good! "v2" "000003e8-cf47-21ee-8a00-325096b39f47" 8 2 1 3 -1)
+    (good! "v3" "5df41881-3aed-3515-88a7-2f4a814cf09e" 8 3 1 3 -1)
+    (good! "v4" "919108f7-52d1-4320-9bac-f847db4148a8" 8 4 1 3 -1)
+    (good! "v5" "2ed6657d-e927-568b-95e1-2665a8aea6a2" 8 5 1 3 -1)
+    (good! "v6" "1EC9414C-232A-6B00-B3C8-9F6BDECED846" 8 6 1 3 -1)
+    (good! "v7" "017F22E2-79B0-7CC3-98C4-DC0C0C07398F" 8 7 1 3 1645557742000)
+    (good! "v8" "2489E9AD-2EE2-8E00-8EC9-32D5F69181C0" 8 8 1 3 -1)
+    (good! "v7 ms 0" "00000000-0000-7000-8000-000000000000" 8 7 1 3 0)
+    (good! "v7 ms 1" "00000000-0001-7fff-bfff-ffffffffffff" 8 7 1 3 1)
+    (good! "v7 ms 2^16" "00000001-0000-7000-8000-000000000000" 8 7 1 3 65536)
+    (good! "v7 ms max" "ffffffff-ffff-7000-8000-000000000000" 8 7 1 3 281474976710655)
+    ;; Without STRICT-RFC9562 any version and variant is accepted and reported as OTHER.
+    (good! "ncs" "00000000-0000-1000-7fff-000000000000" 0 1 0 0 -1)
+    (good! "ncs v7" "017f22e2-79b0-7cc3-08c4-dc0c0c07398f" 0 7 0 0 -1)
+    ;; The largest variant word below each class threshold: 0x7fffffff, 0xbfffffff and 0xdfffffff.
+    (good! "ncs top" "017f22e2-79b0-7cc3-7fff-ffff0c07398f" 0 7 0 0 -1)
+    (good! "rfc top" "017f22e2-79b0-7cc3-bfff-ffff0c07398f" 8 7 1 3 1645557742000)
+    (good! "microsoft top" "017f22e2-79b0-7cc3-dfff-ffff0c07398f" 0 7 2 0 -1)
+    (good! "microsoft" "00000000-0000-4000-c000-000000000046" 0 4 2 0 -1)
+    (good! "microsoft hi" "00000000-0000-7000-dfff-000000000046" 0 7 2 0 -1)
+    (good! "future" "00000000-0000-4000-e000-000000000000" 0 4 3 0 -1)
+    (good! "rfc low" "00000000-0000-4000-8000-000000000000" 0 4 1 3 -1)
+    (good! "rfc high" "00000000-0000-4000-bfff-000000000000" 0 4 1 3 -1)
+    (good! "v0" "00000000-0000-0000-8000-000000000000" 0 0 1 0 -1)
+    (good! "v9" "00000000-0000-9000-8000-000000000000" 0 9 1 0 -1)
+    (good! "v15" "ffffffff-ffff-ffff-bfff-ffffffffffff" 0 15 1 0 -1)
+    (good! "near nil a" "00000001-0000-0000-0000-000000000000" 0 0 0 0 -1)
+    (good! "near nil b" "00000000-0001-0000-0000-000000000000" 0 0 0 0 -1)
+    (good! "near nil c" "00000000-0000-0000-0001-000000000000" 0 0 0 0 -1)
+    (good! "near nil d" "00000000-0000-0000-0000-000000000001" 0 0 0 0 -1)
+    (good! "near max a" "7fffffff-ffff-ffff-ffff-ffffffffffff" 0 15 3 0 -1)
+    (good! "near max b" "ffffffff-fffe-ffff-ffff-ffffffffffff" 0 15 3 0 -1)
+    (good! "near max c" "ffffffff-ffff-ffff-fffe-ffffffffffff" 0 15 3 0 -1)
+    (good! "near max d" "ffffffff-ffff-ffff-ffff-fffffffffffe" 0 15 3 0 -1)
+    (good! "lowercase" "2ed6657d-e927-568b-95e1-2665a8aea6a2" 24 5 1 3 -1)))
+
+;; ============================================================================
+;; Errors
+;; ============================================================================
+
+;; One or more cases per syntax code; the sweep below covers every byte and column.
+(def test-syntax-errors () -> i64
+  (let ((s "5df41881-3aed-3515-88a7-2f4a814cf09e") (c "5df418813aed351588a72f4a814cf09e"))
+    (progn
+      (bad! "empty" "" 7 -2 0)
+      (bad! "one digit" "5" 7 -2 1)
+      (bad! "eight digits" "5df41881" 7 -2 8)
+      (bad! "35 bytes" (sub s 0 35) 7 -2 35)
+      (bad! "31 bytes" (sub c 0 31) 7 -2 31)
+      (bad! "brace only" "{" 7 -2 1)
+      (bad! "no closing brace" (cat "{" s) 7 -2 37)
+      (bad! "urn prefix only" "urn:uuid:" 7 -2 9)
+      (bad! "urn cut" "ur" 7 -2 2)
+      (bad! "compact refused" c 6 -5 8)
+      (bad! "braces refused" (cat "{" s "}") 5 -3 0)
+      (bad! "urn refused" (cat "urn:uuid:" s) 3 -3 0)
+      (bad! "urn refused upper" (cat "URN:uuid:" s) 3 -3 0)
+      (bad! "compact in braces" (cat "{" c "}") 7 -5 9)
+      (bad! "compact in urn" (cat "urn:uuid:" c) 7 -5 17)
+      (bad! "urn oid" "urn:oid:1.2.3" 7 -4 4)
+      (bad! "urn no colon" (cat "urnuuid:" s) 7 -4 3)
+      (bad! "urn k" (cat "URK:uuid:" s) 7 -4 2)
+      (bad! "nested brace" (cat "{{" s "}}") 7 -6 1)
+      (bad! "urn in braces" (cat "{urn:uuid:" s "}") 7 -6 1)
+      (bad! "slash" (with-byte s 3 47) 7 -6 3)
+      (bad! "colon" (with-byte s 3 58) 7 -6 3)
+      (bad! "at sign" (with-byte s 3 64) 7 -6 3)
+      (bad! "big g" (with-byte s 3 71) 7 -6 3)
+      (bad! "backtick" (with-byte s 3 96) 7 -6 3)
+      (bad! "small g" (with-byte s 35 103) 7 -6 35)
+      (bad! "nul" (with-byte s 0 0) 7 -6 0)
+      (bad! "nul tail" (cat s (pad-loop 1 0 (strbuf-new 1))) 7 -9 36)
+      (bad! "space first" (cat " " s) 7 -6 0)
+      (bad! "newline tail" (cat s "\n") 7 -9 36)
+      (bad! "hyphen early" "5df4188-13aed-3515-88a7-2f4a814cf09e" 7 -6 7)
+      (bad! "hyphen late" "5df41881a-3aed-3515-88a7-2f4a814cf09" 6 -5 8)
+      (bad! "hyphen missing 13" (with-byte s 13 48) 7 -5 13)
+      (bad! "hyphen missing 18" (with-byte s 18 48) 7 -5 18)
+      (bad! "hyphen missing 23" (with-byte s 23 48) 7 -5 23)
+      (bad! "hyphen extra" (with-byte s 24 45) 7 -6 24)
+      (bad! "compact hyphen" (with-byte c 12 45) 7 -6 12)
+      (bad! "compact trailing" (cat c "0") 7 -9 32)
+      (bad! "compact 36" (cat c "0123") 7 -9 32)
+      (bad! "trailing brace" (cat s "}") 7 -9 36)
+      (bad! "wrong close" (cat "{" s ")") 7 -8 37)
+      (bad! "after brace" (cat "{" s "}}") 7 -9 38)
+      (bad! "after urn" (cat "urn:uuid:" s "#f") 7 -9 45)
+      (bad! "upper" (with-byte s 2 70) 23 -7 2)
+      (bad! "upper compact" (with-byte c 31 69) 23 -7 31)
+      (bad! "upper urn digit" (cat "urn:uuid:" (with-byte s 2 70)) 23 -7 11)
+      (bad! "upper urn prefix" (cat "uRn:uuid:" s) 23 -7 1)
+      (bad! "upper urn start" (cat "Urn:uuid:" s) 23 -7 0)
+      ;; The leftmost fault wins over later ones and over the length.
+      (bad! "g before short" "5dg" 7 -6 2)
+      (bad! "g before upper" "5dgA" 23 -6 2)
+      (bad! "upper before g" "5dAg" 23 -7 2)
+      (bad! "g before trailing" (cat (with-byte s 30 103) "zz") 7 -6 30)
+      (bad! "syntax before strict" (cat "00000000-0000-0000-8000-000000000001" "z") 15 -9 36)
+      (good-at "urn any case" (cat "UrN:uUiD:" s) (unhex s) 15 3 1 3 4 -1 2))))
+
+;; STRICT-RFC9562 refusals: the version is judged before the variant, and near misses of NIL and MAX fail.
+(def test-strict-errors () -> i64
+  (progn
+    (bad! "v0" "00000000-0000-0000-8000-000000000000" 8 -10 14)
+    (bad! "v9" "00000000-0000-9000-8000-000000000000" 8 -10 14)
+    (bad! "near nil" "00000000-0000-0000-0000-000000000001" 8 -10 14)
+    (bad! "near max" "ffffffff-ffff-ffff-ffff-fffffffffffe" 8 -10 14)
+    (bad! "ncs" "00000000-0000-1000-7000-000000000000" 8 -11 19)
+    (bad! "microsoft" "00000000-0000-8000-c000-000000000046" 8 -11 19)
+    (bad! "future" "00000000-0000-4000-e000-000000000000" 8 -11 19)
+    (bad! "both" "00000000-0000-9000-c000-000000000000" 8 -10 14)
+    (bad! "compact version" "00000000000090008000000000000000" 15 -10 12)
+    (bad! "compact variant" "00000000000040000000000000000000" 15 -11 16)
+    (bad! "braced version" "{00000000-0000-9000-8000-000000000000}" 15 -10 15)
+    (bad! "braced variant" "{00000000-0000-4000-0000-000000000000}" 15 -11 20)
+    (bad! "urn version" "urn:uuid:00000000-0000-9000-8000-000000000000" 15 -10 23)
+    (bad! "urn variant" "urn:uuid:00000000-0000-4000-0000-000000000000" 15 -11 28)))
+
+;; Expected code for byte `b` at column `p` of a form whose template is `tpl`: `x` is a digit, `u` marks a
+;; case-insensitive prefix letter followed literally, other bytes are literal. 0 means accepted.
+(def- column-code ((tpl str) (p i64) (b i64) (lower bool)) -> i64
+  (let ((want (byte tpl p)) (up (and (fx>= b 65) (fx<= b 90))))
+    (cond
+      ((fx= want 120)
+       (cond ((not (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70)))) -6)
+             ((and up lower) -7)
+             (t 0)))
+      ((fx= want 45) (if (fx= b 45) 0 -5))
+      ((fx= want 125) (if (fx= b 125) 0 -8))
+      ((fx= want 123) (if (fx= b 123) 0 1))
+      ((not (fx= (if up (fx+ b 32) b) want)) -4)
+      ((and up lower) -7)
+      (t 0))))
+
+;; Try every byte value at column `p` of `s`. Columns that select another form are left to the named cases.
+(def- sweep-byte ((s str) (tpl str) (p i64) (b i64) (flags i64) (m !i64-vec)) -> !i64-vec
+  (if (fx>= b 256) m
+    (let* ((want (column-code tpl p b (fx>= flags 16)))
+           (other-form (or (and (fx= p 0) (or (fx= b 123) (fx= b 117) (fx= b 85) (not (fx= (byte tpl 0) 120))))
+                           (and (fx= p 8) (fx= b 45) (fx= (len tpl) 32))))
+           ((m1 !i64-vec) (run-text (with-byte s p b) 1 flags m)))
+      (progn
+        (if other-form 0
+          (progn
+            (eq! (cat "sweep rc " tpl " " (str p) " " (str b)) (i64-vec-ref m1 0) want)
+            (eq! (cat "sweep off " tpl " " (str p) " " (str b)) (i64-vec-ref m1 1) (if (fx= want 0) (fx+ 1 (len s)) (fx+ 1 p)))))
+        (sweep-byte s tpl p (fx+ b 1) flags m1)))))
+
+;; Sweep every column of `s`, and check that every proper prefix is reported as truncated at its end.
+(def- sweep ((s str) (tpl str) (p i64) (flags i64) (m !i64-vec)) -> !i64-vec
+  (if (fx>= p (len s)) m
+    (let (((m1 !i64-vec) (run-text (sub s 0 p) 1 flags (sweep-byte s tpl p 0 flags m))))
+      (progn
+        (eq! (cat "prefix rc " tpl " " (str p)) (i64-vec-ref m1 0) -2)
+        (eq! (cat "prefix off " tpl " " (str p)) (i64-vec-ref m1 1) (fx+ 1 p))
+        (sweep s tpl (fx+ p 1) flags m1)))))
+
+;; All forms, with and without LOWERCASE-ONLY, over one reused meta buffer.
+(def test-sweeps () -> i64
+  (let* ((s "5df41881-3aed-3515-88a7-2f4a814cf09e")
+         (x "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+         (c "5df418813aed351588a72f4a814cf09e")
+         (cx "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+         ((m1 !i64-vec) (sweep c cx 0 23 (sweep c cx 0 7 (sweep s x 0 16 (sweep s x 0 6 (dirty))))))
+         ((m2 !i64-vec) (sweep (cat "{" s "}") (cat "{" x "}") 0 23 (sweep (cat "{" s "}") (cat "{" x "}") 0 7 m1)))
+         ((m3 !i64-vec) (sweep (cat "urn:uuid:" s) (cat "urn:uuid:" x) 0 23
+                               (sweep (cat "urn:uuid:" s) (cat "urn:uuid:" x) 0 7 m2))))
+    (eq! "sweep meta" (i64-vec-len m3) 10)))
+
+;; ============================================================================
+;; Caller arguments, binary input and metadata
+;; ============================================================================
+
+;; Expect -1 with offset -1 from both `meta` functions for one bad span or flag word, and no output anywhere.
+(def- args! ((name str) (start i64) (end i64) (flags i64)) -> i64
+  (let* ((v (vec-of "5df41881-3aed-3515-88a7-2f4a814cf09e"))
+         ((m !i64-vec) (u/uuid-validate-into v start end flags (dirty)))
+         ((b !i64-vec) (u/uuid-inspect-bytes-into v start end flags (dirty))))
+    (progn
+      (eq! (cat name " rc") (i64-vec-ref m 0) -1)
+      (eq! (cat name " off") (i64-vec-ref m 1) -1)
+      (cleared! name m 2)
+      (eq! (cat name " binary rc") (i64-vec-ref b 0) -1)
+      (eq! (cat name " binary off") (i64-vec-ref b 1) -1)
+      (cleared! (cat name " binary") b 2)
+      (eq! (cat name " validate") (u/uuid-validate v start end flags) -1)
+      (eq! (cat name " parse-check") (u/uuid-parse-bytes-check 16 0 v start end flags) -1)
+      (str! (cat name " parse") (str-of (u/uuid-parse-bytes-into (vec-of (pad 16)) 0 v start end flags)) (pad 16))
+      (str! (cat name " emit") (str-of (u/uuid-emit-into (vec-of (pad 45)) 0 v start end flags 1)) (pad 45)))))
+
+;; Check that slots `i..` of a short buffer are all -1.
+(def- short-slots ((m &i64-vec) (i i64)) -> i64
+  (if (fx>= i (i64-vec-len m)) 0 (progn (eq! "short slot" (i64-vec-ref m i) -1) (short-slots m (fx+ i 1)))))
+
+;; Meta buffers of 0..9 slots are refused and hold nothing but -1.
+(def- short-meta ((n i64)) -> i64
+  (if (fx>= n 10) 0
+    (let* ((v (vec-of "5df41881-3aed-3515-88a7-2f4a814cf09e"))
+           ((m !i64-vec) (u/uuid-validate-into v 0 36 0 (i64-vec-make n 0)))
+           ((b !i64-vec) (u/uuid-inspect-bytes-into v 0 16 0 (i64-vec-make n 0)))
+           (z (i64-vec-make n 0)))
+      (progn
+        (eq! "short rc" (u/uuid-meta-rc m) -1)
+        (eq! "short len" (i64-vec-len m) n)
+        (eq! "short zero rc" (u/uuid-meta-rc z) -1)
+        (str! "short emit" (str-of (u/uuid-emit-from-meta-into (vec-of (pad 36)) 0 z 1)) (pad 36))
+        (short-slots m 0)
+        (short-slots b 0)
+        (short-meta (fx+ n 1))))))
+
+;; Bad bounds, unknown flags, bad write positions and short meta buffers, including the i64 extremes.
+(def test-arguments () -> i64
+  (let ((hi 1152921504606846975) (lo -1152921504606846976) (v (vec-of "5df41881-3aed-3515-88a7-2f4a814cf09e"))
+        ((big !i64-vec) (u/uuid-validate-into (vec-of "5df41881-3aed-3515-88a7-2f4a814cf09e") 0 36 0 (i64-vec-make 12 7))))
+    (progn
+      (args! "start -1" -1 36 0)
+      (args! "start min" lo 36 0)
+      (args! "end 37" 0 37 0)
+      (args! "end max" 0 hi 0)
+      (args! "start > end" 20 19 0)
+      (args! "start past end" 37 37 0)
+      (args! "start max" hi hi 0)
+      (args! "both extremes" lo hi 0)
+      (args! "end negative" 0 -1 0)
+      (args! "flag 32" 0 36 32)
+      (args! "flag -1" 0 36 -1)
+      (args! "flag min" 0 36 lo)
+      (args! "flag max" 0 36 hi)
+      (eq! "flags" (+ (+ (u/FLAG-ALLOW-COMPACT) (* 10 (u/FLAG-ALLOW-BRACES))) (+ (* 100 (u/FLAG-ALLOW-URN))
+                      (+ (* 1000 (u/FLAG-STRICT-RFC9562)) (* 10000 (u/FLAG-LOWERCASE-ONLY))))) 168421)
+      (eq! "formats" (+ (+ (u/FMT-HYPHENATED) (* 10 (u/FMT-COMPACT))) (+ (* 100 (u/FMT-BRACED))
+                        (+ (* 1000 (u/FMT-URN)) (* 10000 (u/FMT-UPPERCASE))))) 84321)
+      (eq! "kinds" (+ (+ (u/KIND-OTHER) (* 10 (u/KIND-NIL))) (+ (* 100 (u/KIND-MAX)) (* 1000 (u/KIND-RFC)))) 3210)
+      (eq! "empty before brace" (u/uuid-validate (vec-of "{") 0 0 0) -2)
+      (eq! "empty before urn" (u/uuid-validate (vec-of "au") 1 1 0) -2)
+      (eq! "all flags" (u/uuid-validate v 0 36 31) 0)
+      (eq! "parse wp -1" (u/uuid-parse-bytes-check 16 -1 v 0 36 0) -1)
+      (eq! "parse wp min" (u/uuid-parse-bytes-check 16 lo v 0 36 0) -1)
+      (eq! "parse wp 1" (u/uuid-parse-bytes-check 16 1 v 0 36 0) -12)
+      (eq! "parse wp max" (u/uuid-parse-bytes-check 16 hi v 0 36 0) -12)
+      (eq! "parse room before text" (u/uuid-parse-bytes-check 15 0 v 0 35 0) -12)
+      (eq! "parse args before room" (u/uuid-parse-bytes-check 15 0 v 0 37 0) -1)
+      (str! "parse -1 canary" (str-of (u/uuid-parse-bytes-into (vec-of (pad 20)) -1 v 0 36 0)) (pad 20))
+      (str! "parse short canary" (str-of (u/uuid-parse-bytes-into (vec-of (pad 20)) 5 v 0 36 0)) (pad 20))
+      (str! "parse max canary" (str-of (u/uuid-parse-bytes-into (vec-of (pad 20)) hi v 0 36 0)) (pad 20))
+      (eq! "long meta rc" (u/uuid-meta-rc big) 0)
+      (eq! "long meta keeps slot 10" (i64-vec-ref big 10) 7)
+      (eq! "fresh meta" (u/uuid-meta-rc (u/uuid-meta-new)) -1)
+      (eq! "fresh meta slots" (i64-vec-len (u/uuid-meta-new)) 10)
+      (cleared! "fresh meta" (u/uuid-meta-new) 0)
+      (eq! "junk meta rc" (u/uuid-meta-rc (dirty)) -1)
+      (eq! "smallest positive rc" (u/uuid-meta-rc (i64-vec-make 10 1)) -1)
+      (eq! "junk negative rc" (u/uuid-meta-rc (i64-vec-make 10 -13)) -1)
+      (eq! "largest code" (u/uuid-meta-rc (i64-vec-make 10 -12)) -12)
+      (short-meta 0))))
+
+;; Expect error `rc` at `off` for the binary slice `[start..end)` of `raw`.
+(def- binary! ((name str) (raw str) (start i64) (end i64) (flags i64) (rc i64) (off i64)) -> i64
+  (let (((m !i64-vec) (u/uuid-inspect-bytes-into (vec-of raw) start end flags (dirty))))
+    (progn (eq! (cat name " rc") (i64-vec-ref m 0) rc) (eq! (cat name " off") (i64-vec-ref m 1) off) (cleared! name m 2))))
+
+;; Binary slices must be exactly 16 bytes; strict offsets name bytes 6 and 8.
+(def test-binary () -> i64
+  (let ((v9 (unhex "000000000000900080000000000000000000")) (ms (unhex "00000000000040000000000000000000"))
+        (v7 (unhex "017F22E2-79B0-7CC3-98C4-DC0C0C07398F")) (hi 1152921504606846975))
+    (progn
+      (binary! "empty" v9 0 0 0 -2 0)
+      (binary! "15 bytes" v9 1 16 0 -2 16)
+      (binary! "17 bytes" v9 1 18 0 -9 17)
+      (binary! "version" v9 0 16 8 -10 6)
+      (binary! "version +2" (cat "ab" v9) 2 18 31 -10 8)
+      (binary! "variant" ms 0 16 8 -11 8)
+      (binary! "variant +2" (cat "ab" ms) 2 18 8 -11 10)
+      (eq! "ms short" (u/uuid-v7-unix-ms (vec-of v7) 1) -1)
+      (eq! "ms negative" (u/uuid-v7-unix-ms (vec-of v7) -1) -1)
+      (eq! "ms cut" (u/uuid-v7-unix-ms (vec-of (sub v7 0 15)) 0) -1)
+      (eq! "ms far" (u/uuid-v7-unix-ms (vec-of v7) hi) -1)
+      (eq! "ms at 0" (u/uuid-v7-unix-ms (vec-of v7) 0) 1645557742000)
+      (eq! "ms wrong version" (u/uuid-v7-unix-ms (vec-of v9) 0) -1))))
+
+;; One buffer across success, late syntax refusal, success, strict refusal, binary and argument errors.
+(def test-reuse () -> i64
+  (let* ((s "017F22E2-79B0-7CC3-98C4-DC0C0C07398F") (raw (unhex s)) (v (vec-of s))
+         ((m1 !i64-vec) (u/uuid-validate-into v 0 36 8 (dirty)))
+         (_1 (slots! "reuse 1" m1 raw 36 7 1 3 1 1645557742000 36))
+         ((m2 !i64-vec) (u/uuid-validate-into (vec-of (with-byte s 35 103)) 0 36 8 m1))
+         (_2 (progn (eq! "reuse 2" (i64-vec-ref m2 0) -6) (eq! "reuse 2 off" (i64-vec-ref m2 1) 35) (cleared! "reuse 2" m2 2)))
+         ((m3 !i64-vec) (u/uuid-validate-into (vec-of "00000000-0000-0000-0000-000000000000") 0 36 8 m2))
+         (_3 (slots! "reuse 3" m3 (unhex "00000000000000000000000000000000") 36 0 0 1 1 -1 36))
+         ((m4 !i64-vec) (u/uuid-validate-into (vec-of "00000000-0000-1000-c000-000000000000") 0 36 8 m3))
+         (_4 (progn (eq! "reuse 4" (i64-vec-ref m4 0) -11) (eq! "reuse 4 off" (i64-vec-ref m4 1) 19) (cleared! "reuse 4" m4 2)))
+         ((m5 !i64-vec) (u/uuid-inspect-bytes-into (vec-of raw) 0 16 8 m4))
+         (_5 (slots! "reuse 5" m5 raw 16 7 1 3 0 1645557742000 16))
+         ((m6 !i64-vec) (u/uuid-validate-into v 0 99 8 m5)))
+    (progn (eq! "reuse 6" (i64-vec-ref m6 0) -1) (eq! "reuse 6 off" (i64-vec-ref m6 1) -1) (cleared! "reuse 6" m6 2))))
+
+;; ============================================================================
+;; Emitters
+;; ============================================================================
+
+;; Emit value `s` as `fmt` from bytes, text and meta at `wp`, with room to spare and as an exact fit.
+(def- emit! ((s str) (fmt i64) (want str) (wp i64)) -> i64
+  (let* ((n (len want)) (raw (vec-of (cat (pad 3) (unhex s)))) (text (vec-of (cat "z" s)))
+         ((m !i64-vec) (u/uuid-validate-into text 1 37 0 (dirty)))
+         (roomy (cat (pad wp) want (pad 3))) (exact (cat (pad wp) want)) (short (pad (fx+ wp (fx- n 1)))))
+    (progn
+      (eq! "wire size" (u/uuid-wire-size fmt) n)
+      (eq! "emit check" (u/uuid-emit-check (fx+ wp n) wp fmt) n)
+      (eq! "emit check short" (u/uuid-emit-check (fx+ wp (fx- n 1)) wp fmt) -12)
+      (str! "bytes roomy" (str-of (u/uuid-emit-from-bytes-into (vec-of (pad (len roomy))) wp raw 3 fmt)) roomy)
+      (str! "bytes exact" (str-of (u/uuid-emit-from-bytes-into (vec-of (pad (len exact))) wp raw 3 fmt)) exact)
+      (str! "bytes short" (str-of (u/uuid-emit-from-bytes-into (vec-of short) wp raw 3 fmt)) short)
+      (str! "text roomy" (str-of (u/uuid-emit-into (vec-of (pad (len roomy))) wp text 1 37 0 fmt)) roomy)
+      (str! "text exact" (str-of (u/uuid-emit-into (vec-of (pad (len exact))) wp text 1 37 0 fmt)) exact)
+      (str! "text short" (str-of (u/uuid-emit-into (vec-of short) wp text 1 37 0 fmt)) short)
+      (str! "meta roomy" (str-of (u/uuid-emit-from-meta-into (vec-of (pad (len roomy))) wp m fmt)) roomy)
+      (str! "meta exact" (str-of (u/uuid-emit-from-meta-into (vec-of (pad (len exact))) wp m fmt)) exact)
+      (str! "meta short" (str-of (u/uuid-emit-from-meta-into (vec-of short) wp m fmt)) short))))
+
+;; Refused emit arguments leave the buffer as it was.
+(def- emit-refused ((name str) (wp i64) (sp i64) (fmt i64) (rc i64)) -> i64
+  (let ((text (vec-of "5df41881-3aed-3515-88a7-2f4a814cf09e")))
+    (progn
+      (eq! (cat name " check") (u/uuid-emit-check 50 wp fmt) rc)
+      (str! (cat name " bytes") (str-of (u/uuid-emit-from-bytes-into (vec-of (pad 50)) wp text sp fmt)) (pad 50))
+      (if (fx= rc 36) 0
+        (str! (cat name " text") (str-of (u/uuid-emit-into (vec-of (pad 50)) wp text 0 36 0 fmt)) (pad 50))))))
+
+;; Every format from every source, then bad formats, positions and source spans.
+(def test-emitters () -> i64
+  (let ((s "5df41881-3aed-3515-88a7-2f4a814cf09e") (up "5DF41881-3AED-3515-88A7-2F4A814CF09E")
+        (hi 1152921504606846975) (lo -1152921504606846976))
+    (progn
+      (emit! s 1 s 0) (emit! up 1 s 4)
+      (emit! s 2 "5df418813aed351588a72f4a814cf09e" 2)
+      (emit! s 3 (cat "{" s "}") 0) (emit! s 3 (cat "{" s "}") 7)
+      (emit! s 4 (cat "urn:uuid:" s) 0) (emit! up 4 (cat "urn:uuid:" s) 3)
+      (emit! s 9 up 1)
+      (emit! s 10 "5DF418813AED351588A72F4A814CF09E" 0)
+      (emit! s 11 (cat "{" up "}") 2)
+      (emit! s 12 (cat "urn:uuid:" up) 5)
+      (emit! "ffffffff-ffff-ffff-ffff-ffffffffffff" 1 "ffffffff-ffff-ffff-ffff-ffffffffffff" 1)
+      (emit! "00000000-0000-0000-0000-000000000000" 4 "urn:uuid:00000000-0000-0000-0000-000000000000" 1)
+      (emit! "01234567-89ab-cdef-fedc-ba9876543210" 1 "01234567-89ab-cdef-fedc-ba9876543210" 0)
+      (emit-refused "format 0" 0 0 0 -1) (emit-refused "format 5" 0 0 5 -1) (emit-refused "format 8" 0 0 8 -1)
+      (emit-refused "format 13" 0 0 13 -1) (emit-refused "format 17" 0 0 17 -1) (emit-refused "format -1" 0 0 -1 -1)
+      (emit-refused "format max" 0 0 hi -1) (emit-refused "format min" 0 0 lo -1)
+      (emit-refused "wp -1" -1 0 1 -1) (emit-refused "wp min" lo 0 1 -1)
+      (emit-refused "wp 15" 15 0 1 -12) (emit-refused "wp 51" 51 0 1 -12) (emit-refused "wp max" hi 0 1 -12)
+      (emit-refused "sp -1" 0 -1 1 36) (emit-refused "sp 21" 0 21 1 36)
+      (emit-refused "sp max" 0 hi 1 36) (emit-refused "sp min" 0 lo 1 36)
+      ;; Input is judged under the caller's flags before anything is written.
+      (str! "emit strict" (str-of (u/uuid-emit-into (vec-of (pad 36)) 0 (vec-of "00000000-0000-9000-8000-000000000000") 0 36 8 1))
+            (pad 36))
+      (str! "emit from urn" (str-of (u/uuid-emit-into (vec-of (pad 34)) 1 (vec-of (cat "URN:UUID:" up)) 0 45 4 2))
+            (cat (pad 1) "5df418813aed351588a72f4a814cf09e" (pad 1)))
+      (str! "emit from braces" (str-of (u/uuid-emit-into (vec-of (pad 36)) 0 (vec-of (cat "{" up "}")) 0 38 2 1)) s))))
+
+;; ============================================================================
+;; Parity, round trips, messages and allocation
+;; ============================================================================
+
+;; Next state of a 31-bit linear congruential generator.
+(def- next ((x i64)) -> i64
+  (mod (+ (* x 1103515245) 12345) 2147483648))
+
+;; Sixteen pseudo-random bytes from `x`.
+(def- random-raw ((x i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (random-raw (next x) (fx- n 1) (strbuf-push-byte! sb (mod (/ x 8192) 256)))))
+
+;; Bytes to text to bytes in `fmt`, then text to text, for value `raw`.
+(def- round-trip ((raw str) (v &u8-vec) (fmt i64)) -> i64
+  (let* ((n (u/uuid-wire-size fmt))
+         (text (u/uuid-emit-from-bytes-into (u8-vec-make n 0) 0 v 0 fmt))
+         (back (u/uuid-parse-bytes-into (u8-vec-make 16 0) 0 text 0 n 7))
+         (again (u/uuid-emit-into (u8-vec-make n 0) 0 text 0 n 7 fmt)))
+    (progn (str! "round trip bytes" (str-of back) raw) (str! "round trip text" (str-of again) (str-of text)))))
+
+;; Random values: output parity with format-uuid, round trips, and verdict parity on a mutated byte.
+(def- parity-loop ((n i64) (x i64)) -> i64
+  (if (fx<= n 0) 0
+    (let* ((raw (random-raw x 16 (strbuf-new 16))) (v (vec-of raw)) (s (bw/format-uuid raw 0))
+           (x1 (next (+ x n))) (x2 (next x1)) (x3 (next x2))
+           (mut (with-byte s (mod (/ x1 65536) 36) (mod (/ x2 8192) 128)))
+           (moved (with-byte s (nth (mod (/ x3 65536) 4) (list 8 13 18 23)) (mod (/ x2 8192) 128)))
+           (out (str-of (u/uuid-emit-from-bytes-into (u8-vec-make 36 0) 0 v 0 1))))
+      (progn
+        (str! "format-uuid parity" out s)
+        (ok! (cat "schema accepts " s) (and (jf/format-check "uuid" s) (u/uuid-valid? (vec-of s) 0 36 0)))
+        (ok! (cat "schema parity " mut) (eq (jf/format-check "uuid" mut) (u/uuid-valid? (vec-of mut) 0 36 0)))
+        (ok! (cat "schema parity " moved) (eq (jf/format-check "uuid" moved) (u/uuid-valid? (vec-of moved) 0 36 0)))
+        (round-trip raw v 1) (round-trip raw v 2) (round-trip raw v 3) (round-trip raw v 4)
+        (round-trip raw v 9) (round-trip raw v 10) (round-trip raw v 11) (round-trip raw v 12)
+        (parity-loop (fx- n 1) x3)))))
+
+;; Every code has its own message and unknown codes share one.
+(def- messages ((rc i64) (seen str)) -> i64
+  (if (fx< rc -12) 0
+    (let ((msg (cat "|" (u/uuid-err-msg rc) "|")))
+      (progn (ok! (cat "message " msg) (and (fx> (len msg) 3) (fx< (string-find seen msg 0) 0)))
+             (messages (fx- rc 1) (cat seen msg))))))
+
+;; Parity over 1500 random values, plus the message table.
+(def test-parity () -> i64
+  (progn
+    (parity-loop 1500 20240507)
+    (str! "message ok" (u/uuid-err-msg 0) "ok")
+    (messages 0 (cat "|" (u/uuid-err-msg 1) "|"))
+    (str! "message unknown" (u/uuid-err-msg -13) (u/uuid-err-msg 1))))
+
+;; One pass over every entry point with caller-owned buffers, `n` times; returns the number of wrong results.
+(def- spin ((n i64) (good &u8-vec) (bad &u8-vec) (raw !u8-vec) (out !u8-vec) (m !i64-vec) (wrong i64)) -> i64
+  (if (fx<= n 0) wrong
+    (let* (((m1 !i64-vec) (u/uuid-validate-into bad 0 45 31 m))
+           (r1 (u/uuid-meta-rc m1))
+           ((raw1 !u8-vec) (u/uuid-parse-bytes-into raw 0 good 0 45 31))
+           ((out1 !u8-vec) (u/uuid-emit-from-bytes-into out 0 raw1 0 12))
+           ((m2 !i64-vec) (u/uuid-inspect-bytes-into raw1 0 16 8 m1))
+           (r2 (u/uuid-meta-rc m2))
+           ((m3 !i64-vec) (u/uuid-validate-into good 0 45 31 m2))
+           ((out2 !u8-vec) (u/uuid-emit-from-meta-into out1 0 m3 4))
+           ((out3 !u8-vec) (u/uuid-emit-into out2 0 good 0 45 31 3))
+           (ok (and (fx= r1 -10) (fx= r2 0) (fx= (u/uuid-validate good 0 45 31) 0)
+                    (fx= (u/uuid-v7-unix-ms raw1 0) 281474976710655) (fx= (u8-vec-ref out3 37) 125))))
+      (spin (fx- n 1) good bad raw1 out3 m3 (if ok wrong (fx+ wrong 1))))))
+
+;; Allocation probe: words with the top bit set would be boxed if any path left the unboxed representation.
+(def gc-probe ((n i64)) -> i64
+  (spin n (vec-of "urn:uuid:ffffffff-ffff-7fff-bfff-fffffffffffe") (vec-of "urn:uuid:ffffffff-ffff-ffff-bfff-fffffffffffe")
+        (u8-vec-make 16 0) (u8-vec-make 45 0) (u/uuid-meta-new) 0))
+
+;; Setup cost alone, the baseline for `gc-probe-10000`.
+(def gc-probe-0 () -> str
+  (if (fx= (gc-probe 0) 0) "UUID_GC_OK" "UUID_GC_BAD"))
+
+;; The same setup plus 10,000 passes; the runner bounds its total allocation far below one word per pass.
+(def gc-probe-10000 () -> str
+  (if (fx= (gc-probe 10000) 0) "UUID_GC_OK" "UUID_GC_BAD"))
+
+;; Run every suite.
+(def main () -> str
+  (progn
+    (test-values) (test-syntax-errors) (test-strict-errors) (test-sweeps) (test-arguments) (test-binary)
+    (test-reuse) (test-emitters) (test-parity) (eq! "reuse" (gc-probe 100) 0)
+    "UUID_CHECKED_OK ALL_TESTS_PASSED"))
