@@ -1,0 +1,90 @@
+;;; Independent sequential producer, consumer, and processing model for the media gate.
+(module studio.os_media_gate_parity_model
+  (export model-consume model-process model-produce slot)
+  (import studio.os_media_gate_parity_fixture :only (World World-audio World-ctx World-snap World-tables
+    World-trace World-validity fill-words kernel pcm-frames pcm-size run-hook))
+
+  ;; Find a slot by its wrapping ticket, using the public ring layout.
+  (def slot ((r int) (ticket int)) -> int (+ r 272 (* 3864 (mod ticket 4))))
+
+  ;; Publish slot metadata, scrubbing PCM for a denied block.
+  (def- commit ((r int) (dst int) (head int) (n i64) (now int) (gen int) (allowed bool)) -> i64 !ffi
+    (if (not allowed) (ffi-memset (+ dst 24) 0 (pcm-size)))
+    (ffi-write-u64 dst 0 (if allowed gen 0))
+    (ffi-write-u64 dst 8 now)
+    (ffi-write-i32 dst 16 n)
+    (ffi-write-i32 dst 20 (if allowed 1 0))
+    (ffi-write-u64 r 0 (mod (+ head 1) 18446744073709551616))
+    0)
+
+  ;; Independent sequential producer: reject or drop before copying, then revalidate after the hook.
+  (def model-produce ((r int) (e int) (src int) (n i64) (now int) (blk int) (action i64) (w World)) -> i64 !ffi
+    (if (or (= r 0) (= e 0) (= src 0) (= n 0) (> n (pcm-frames)) (= (ffi-read-ptr r 264) 0)) -1
+      (let* ((shm (ffi-read-ptr r 264)) (h (ffi-read-u64 r 0)) (tail (ffi-read-u64 r 128))
+             (dst (slot r h)) (snap (World-snap w)))
+        (cond ((>= (mod (- h tail) 18446744073709551616) 4)
+               (ffi-write-u64 r 256 (mod (+ (ffi-read-u64 r 256) 1) 18446744073709551616)) 3)
+              ((= (permit-valid shm e now blk snap) 0) (commit r dst h n now 0 nil) 1)
+              (t (let ((gen (ffi-read-u64 snap 64)))
+                   (ffi-memcpy (+ dst 24) src (* n 4))
+                   (ffi-memset (+ dst 24 (* n 4)) 0 (* (- (pcm-frames) n) 4))
+                   (if (>= action 0) (run-hook (World-ctx w)))
+                   (let ((allowed (and (= (permit-valid shm e now blk snap) 1) (= (ffi-read-u64 snap 64) gen))))
+                     (commit r dst h n now gen allowed)
+                     (if allowed 0 2))))))))
+
+  ;; Cap a nonnegative frame count at the caller's capacity.
+  (def- capped ((n i64) (cap i64)) -> i64 (if (< n cap) n cap))
+
+  ;; Independent sequential consumer: mask unauthorized PCM and scrub every consumed slot.
+  (def model-consume ((r int) (e int) (now int) (blk int) (out int) (nf int) (ov int) (snap int)) -> i64 !ffi
+    (cond
+      ((or (= r 0) (= e 0) (= out 0) (= nf 0) (= ov 0) (= (ffi-read-ptr r 264) 0)) -1)
+      ((= (ffi-read-u64 r 128) (ffi-read-u64 r 0)) (ffi-write-i32 nf 0 0) (ffi-write-i32 ov 0 0) 4)
+      (t (let* ((tail (ffi-read-u64 r 128)) (src (slot r tail)) (n (capped (ffi-read-u32 src 16) (pcm-frames)))
+                (ok (= (permit-valid (ffi-read-ptr r 264) e now blk snap) 1))
+                (auth (and (> n 0) (= (ffi-read-u32 src 20) 1) ok (= (ffi-read-u64 snap 64) (ffi-read-u64 src 0)))))
+           (if auth (ffi-memcpy out (+ src 24) (* n 4)) (ffi-memset out 0 (* n 4)))
+           (ffi-memset (+ src 24) 0 (pcm-size))
+           (ffi-write-u64 src 0 0) (ffi-write-i32 src 16 0) (ffi-write-i32 src 20 0)
+           (ffi-write-u64 r 128 (mod (+ tail 1) 18446744073709551616))
+           (ffi-write-i32 nf 0 n) (ffi-write-i32 ov 0 (if auth 1 0))
+           (if auth 0 1)))))
+
+  ;; Model the kernel's three inputs and two outputs without calling a production block or gate step.
+  (def model-process ((r int) (e int) (now int) (blk int) (far int) (cap i64) (spk int) (snd int) (nf int)
+                       (proc i64) (action i64) (w World)) -> i64 !ffi
+    (if (or (= r 0) (= e 0) (= far 0) (= spk 0) (= snd 0) (= nf 0) (= cap 0) (> cap (pcm-frames)) (= proc 3))
+      -1
+      (let* ((tables (World-tables w))
+             (cb (World-audio w))
+             (vb (World-validity w))
+             (rc (model-consume r e now blk cb (+ tables 40) (+ tables 44) (World-snap w))))
+        (cond
+          ((= rc 4) (ffi-write-i32 nf 0 0) 4)
+          ((< rc 0) rc)
+          (t
+           (let* ((n (capped (ffi-read-u32 tables 40) cap))
+                  (bytes (* n 4))
+                  (auth (and (= rc 0) (= (ffi-read-u32 tables 44) 1) (> n 0))))
+             (ffi-write-i32 nf 0 n)
+             (ffi-write-ptr tables 0 cb)
+             (ffi-write-ptr tables 8 far)
+             (ffi-write-ptr tables 16 vb)
+             (ffi-write-ptr tables 24 spk)
+             (ffi-write-ptr tables 32 snd)
+             (cond
+               (auth
+                (if (>= action 0) (run-hook (World-ctx w)))
+                (fill-words vb n 1065353216 0)
+                (cond
+                  ((= proc 0)
+                   (progn (ffi-memcpy spk far bytes) (ffi-memcpy snd cb bytes) 0))
+                  ((= (kernel (World-trace w) tables (+ tables 24) n) 0) 0)
+                  (t
+                   (progn (ffi-memset spk 0 bytes) (ffi-memset snd 0 bytes) -1))))
+               (t (ffi-memset cb 0 bytes) (ffi-memset vb 0 bytes)
+                  (if (and (not (= proc 0)) (> n 0))
+                    (kernel (World-trace w) tables (+ tables 24) n)
+                    (ffi-memcpy spk far bytes))
+                  (ffi-memset snd 0 bytes) 1)))))))))

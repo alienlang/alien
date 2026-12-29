@@ -1,0 +1,172 @@
+;;; Differential comparisons, fixture resets, and deterministic and randomized scenario runs.
+(module studio.os_media_gate_parity_execution
+  (export make-scenario explicit-cases frame-cases fuzz null-cases time-cases)
+  (import bridges.core_guard_words :only (broken-guard))
+  (import studio.os_media_gate_parity_fixture :only (Spec World World-base World-ctx World-expected World-far
+    World-meta World-ring World-send World-shm World-snap World-spk World-src World-trace buffer-size
+    check fill-words guards identity kernel lcg mask32 max-u64 pcm-frames permit-size ring-size run-hook samples))
+  (import studio.os_media_gate_parity_model :only (model-consume model-process model-produce slot))
+
+  (struct Scenario (actual World) (model World) (counters int))
+
+  ;; A requested null argument must win over the otherwise valid pointer.
+  (def- maybe-ptr ((mask i64) (bit i64) (p int)) -> int (if (= (fxand mask bit) 0) p 0))
+
+  ;; Select the ABI call or model after seeding both worlds with identical caller buffers.
+  (def- apply-case ((w World) (s Spec) (actual bool)) -> i64 !ffi
+    (let* ((mask (at s 3)) (r (maybe-ptr mask 1 (World-ring w))) (e (maybe-ptr mask 2 (World-expected w)))
+           (ctx (World-ctx w)) (tr (World-trace w)) (proc (at s 2)) (action (at s 1))
+           (now (at s 7)) (blk (at s 8)) (nf (World-meta w)) (ov (+ nf 40))
+           (spk (World-spk w)) (snd (World-send w))
+           (hook (if (< action 0) 0 (ffi-callback run-hook ((ctx c-ptr)) -> void))))
+      (identity (World-expected w) (at s 4) 0)
+      (ffi-write-i32 ctx 16 action)
+      (ffi-write-i32 tr 8 (if (= proc 2) -5 0))
+      (ffi-write-i32 nf 0 777777) (ffi-write-i32 ov 0 888888)
+      (fill-words spk 1024 3735928559 0) (fill-words snd 1024 3405691582 0)
+      (samples (World-src w) 1024 (at s 9) 11) (samples (World-far w) 1024 (at s 9) 77)
+      (case (at s 0)
+        (0 (let ((src (maybe-ptr mask 4 (World-src w))) (n (at s 5)))
+             (if actual (produce r e src n now blk hook ctx) (model-produce r e src n now blk action w))))
+        (1 (let ((out (maybe-ptr mask 4 spk)) (n (maybe-ptr mask 8 nf)) (v (maybe-ptr mask 16 ov)))
+             (if actual (consume r e now blk out n v) (model-consume r e now blk out n v (World-snap w)))))
+        (t (let ((far (maybe-ptr mask 4 (World-far w))) (a (maybe-ptr mask 8 spk))
+                 (b (maybe-ptr mask 16 snd)) (n (maybe-ptr mask 32 nf)) (cap (at s 6)))
+             (if actual
+               (process r e now blk far cap a b n (if (= proc 0) 0 (ffi-callback kernel ((slab c-ptr) (ins c-ptr) (outs c-ptr) (n u32)) -> i32))
+                        (if (= proc 3) 0 tr) hook ctx)
+               (model-process r e now blk far cap a b n proc action w)))))))
+
+  ;; Compare every byte except for the ring's world-local pointer, which is checked separately.
+  (def- run-case ((sc Scenario) (s Spec)) -> i64 !ffi
+    (let* ((a (Scenario-actual sc)) (b (Scenario-model sc)) (counter (Scenario-counters sc))
+           (i (+ (ffi-read-u32 counter 0) 1)) (ra (World-ring a)) (rb (World-ring b))
+           (actual (apply-case a s t)) (model (apply-case b s nil)))
+      (ffi-write-i32 counter 0 i)
+      (let ((bad (broken-guard (World-base a) (guards)))) (check (equal bad "") bad i))
+      (let ((bad (broken-guard (World-base b) (guards)))) (check (equal bad "") bad i))
+      (check (= actual model) (cat "return code " (str actual) " vs " (str model)) i)
+      (check (and (= (compare-bytes (World-meta a) (World-meta b) 4) 0)
+                  (= (compare-bytes (+ (World-meta a) 40) (+ (World-meta b) 40) 4) 0)) "output metadata" i)
+      (check (and (= (compare-bytes (World-spk a) (World-spk b) (buffer-size)) 0)
+                  (= (compare-bytes (World-send a) (World-send b) (buffer-size)) 0)) "output buffers" i)
+      (check (= (compare-bytes (World-shm a) (World-shm b) (permit-size)) 0) "permit" i)
+      (check (and (= (compare-bytes ra rb 264) 0) (= (compare-bytes (+ ra 272) (+ rb 272) (- (ring-size) 272)) 0)
+                  (= (ffi-read-ptr ra 264) (if (= (ffi-read-ptr rb 264) 0) 0 (World-shm a)))) "ring state" i)
+      (check (= (compare-bytes (World-trace a) (World-trace b) 11536) 0) "callback trace" i)))
+
+  ;; Insert a synthetic slot without involving the producer under test.
+  (def- poke-slot ((r int) (k i64) (gen i64) (n i64) (valid i64) (seed i64) (capture bool)) -> i64 !ffi
+    (let ((s (slot r k)))
+      (ffi-write-u64 s 0 gen)
+      (if capture (ffi-write-u64 s 8 900))
+      (ffi-write-i32 s 16 n) (ffi-write-i32 s 20 valid)
+      (samples (+ s 24) (pcm-frames) seed 5)))
+
+  ;; Start both the model and production with the same poisoned padding and optional ring fault.
+  (def- reset-world ((w World) (id i64)) -> i64 !ffi
+    (let ((r (World-ring w)) (shm (World-shm w)) (e (World-expected w)) (ctx (World-ctx w)))
+      (ffi-memset (World-base w) 165 27408)
+      (ffi-memset (World-trace w) 0 11536)
+      (ffi-write-ptr ctx 0 shm) (ffi-write-ptr ctx 8 (World-trace w)) (ffi-write-ptr ctx 72 (World-snap w))
+      (identity e 0 0)
+      (permit-init shm) (publish shm e 100000 5 1 1)
+      (check (= (ring-init r shm) 0) "ring init" id)
+      (cond ((= id 1) (publish shm e 0 6 0 0))
+            ((or (and (>= id 2) (<= id 6)) (= id 9))
+             (ffi-write-u64 r 0 1)
+             (poke-slot r 0 (if (= id 3) 4 5) (case id ((6 9) 0) (5 (mask32)) (t 10))
+                        (case id (2 2) (6 0) (t 1)) 9 t))
+            ((= id 7)
+             (ffi-write-u64 r 0 0) (ffi-write-u64 r 128 (- (max-u64) 1)) (ffi-write-u64 r 256 41)
+             (poke-slot r 0 5 3 1 0 nil) (poke-slot r 1 5 4 1 1 nil)
+             (poke-slot r 2 5 5 1 2 nil) (poke-slot r 3 5 6 1 3 nil))
+            ((= id 8) (ffi-write-ptr r 264 0)))
+      0))
+
+  ;; Apply the same initializer on each side before a sequence.
+  (def- reset ((sc Scenario) (id i64)) -> i64 !ffi
+    (reset-world (Scenario-actual sc) id) (reset-world (Scenario-model sc) id))
+
+  ;; Supply defaults before overriding the fields relevant to one case.
+  (defmacro op (kind &rest values)
+    `(vec ,kind ,@(case-values '(-1 0 0 0 960 960 1000 20 3) values)))
+
+  ;; A nil override keeps the original fixture value.
+  (def- case-values (base given)
+    (if (null given) base (cons (or (car given) (car base)) (case-values (cdr base) (cdr given)))))
+
+  ;; Run one reset and a fixed list of operations.
+  (defmacro scenario (sc id &rest cases)
+    `(progn (reset ,sc ,id) ,@(scenario-operations sc cases)))
+
+  ;; Translate rows into calls without repeating the scenario variable.
+  (def- scenario-operations (sc cases)
+    (if (null cases) nil (cons `(run-case ,sc (op ,@(car cases))) (scenario-operations sc (cdr cases)))))
+
+  ;; Preserve the original hook, malformed slot, wrap, denial and kernel corner cases.
+  (def explicit-cases ((sc Scenario)) -> i64 !ffi
+    (scenario sc 0 (0 1) (1))
+    (scenario sc 0 (0 2) (1))
+    (scenario sc 0 (0 0) (2 nil 1))
+    (scenario sc 2 (1)) (scenario sc 3 (1)) (scenario sc 4 (2 nil 1))
+    (scenario sc 5 (2 nil nil nil nil nil 17)) (scenario sc 6 (2 nil 1))
+    (scenario sc 9 (1)) (scenario sc 9 (2 nil 1))
+    (scenario sc 7 (1) (0) (1) (1)) (scenario sc 8 (0) (1) (2))
+    (scenario sc 1 (0) (2 nil 1))
+    (scenario sc 0 (0) (2 nil 1 nil nil nil 17))
+    (scenario sc 0 (0) (2 nil 2)) (scenario sc 0 (0) (2 nil 3) (1))
+    (scenario sc 0 (0) (2 0))
+    (scenario sc 0 (0) (0) (0) (0) (0) (0) (1) (1) (1) (1) (1)))
+
+  ;; Enumerate all null masks for each of the three entrypoints.
+  (def null-cases ((sc Scenario) (mask i64) (kind i64)) -> i64 !ffi
+    (cond ((= mask 64) 0) ((= kind 3) (null-cases sc (+ mask 1) 0))
+          (t (scenario sc 0 (0) (kind nil 1 mask)) (null-cases sc mask (+ kind 1)))))
+
+  ;; Enumerate the full producer-frame and process-capacity cross product.
+  (def frame-cases ((sc Scenario) (i i64) (j i64)) -> i64 !ffi
+    (cond ((= i 12) 0) ((= j 12) (frame-cases sc (+ i 1) 0))
+          (t (let ((fr (vec 0 1 2 3 4 15 16 17 959 960 961 (mask32))))
+               (scenario sc 0 (0 nil nil nil nil (at fr i)) (2 nil (mod (+ i j) 3) nil nil nil (at fr j))))
+             (frame-cases sc i (+ j 1)))))
+
+  ;; Enumerate the expiry and overflow cross product for both enqueue and dequeue.
+  (def time-cases ((sc Scenario) (i i64) (j i64)) -> i64 !ffi
+    (cond ((= i 6) 0) ((= j 5) (time-cases sc (+ i 1) 0))
+          (t (let ((now (at (vec 0 1000 99980 99981 100000 (- (max-u64) 10)) i))
+                   (blk (at (vec 0 1 20 100000 (max-u64)) j)))
+               (scenario sc 0 (0 nil nil nil nil nil nil now blk) (1 nil nil nil nil nil nil now blk)))
+             (time-cases sc i (+ j 1)))))
+
+  ;; Draw from the original LCG stream, preserving the order and number of draws.
+  (def- rnd ((sc Scenario) (n i64)) -> i64 !ffi
+    (let* ((p (Scenario-counters sc)) (next (lcg (ffi-read-u64 p 8))))
+      (ffi-write-u64 p 8 next)
+      (mod (u64-shr next 33) n)))
+
+  ;; Generate all 16 operations for a sequence, including malformed inputs and hook churn.
+  (def- fuzz-ops ((sc Scenario) (seq i64) (i i64)) -> i64 !ffi
+    (if (= i 16) 0
+      (let* ((fr (vec 0 1 2 3 4 15 16 17 128 959 960 961 (mask32)))
+             (kind (rnd sc 3)) (frames (at fr (rnd sc 13))) (cap (at fr (rnd sc 13)))
+             (now (at (vec 0 1000 2000 99980 99981 (- (max-u64) 10)) (rnd sc 6)))
+             (blk (at (vec 0 1 20 40 100000) (rnd sc 5)))
+             (hook (if (= (rnd sc 4) 0) (rnd sc 6) -1)) (proc (rnd sc 4))
+             (nulls (if (= (rnd sc 12) 0) (fxshl 1 (rnd sc 6)) 0))
+             (expv (if (= (rnd sc 8) 0) (+ (rnd sc 6) 1) 0)))
+        (run-case sc (vec kind hook proc nulls expv frames cap now blk (+ (* seq 31) i)))
+        (fuzz-ops sc seq (+ i 1)))))
+
+  ;; Force generation wrap even when the randomized reset revoked or detached the permit.
+  (def- max-generation ((w World)) -> i64 !ffi
+    (identity (World-expected w) 0 0)
+    (publish (World-shm w) (World-expected w) 100000 (max-u64) 1 1)
+    (ffi-write-ptr (World-ring w) 264 (World-shm w)) 0)
+
+  ;; Run 500 sequences after independently resetting the two worlds each time.
+  (def fuzz ((sc Scenario) (seq i64)) -> i64 !ffi
+    (if (= seq 500) 0
+      (progn (reset sc (rnd sc 9))
+             (if (= (mod seq 37) 0) (progn (max-generation (Scenario-actual sc)) (max-generation (Scenario-model sc))))
+             (fuzz-ops sc seq 0) (fuzz sc (+ seq 1))))))

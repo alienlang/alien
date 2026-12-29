@@ -1,0 +1,183 @@
+;;; Freestanding native DSP drivers, linking, and checked byte transport for spectral parity.
+(module dsp.spectral_oracle_native
+  (export bytes-ok run-blocks run-native-backend parity-flags c11-object prebuild-c11)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import crypto :as cr)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.emit_c11 :as c11)
+  (import audio_rt.emit_a64 :as ea)
+  (import audio_rt.a64_enc :as ac)
+  (import audio_rt.emit_x64 :as ex)
+  (import audio_rt.obj_elf :as oe)
+  (import audio_rt.obj_common :as oc)
+  (import audio_rt.x64_obj_elf :as xe)
+  (import audio_rt_host_helpers :only (repo-root))
+  (import dsp.spectral_oracle_tasks :only (suite-jobs))
+
+  ;; Map a pure formatter over the generated forms or linker symbols.
+  (def- (map-list a b) ((f (fn (a) b !pure)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+  ;; Build the freestanding Alien-S ABI adapter. Only byte transport and kernel calls run here.
+  (def- native-driver ((nm str) (arm bool) (sr i64) (n i64) (blocks i64) (cin i64) (cout i64)
+                       (param (? f64)) (slab-cap i64)) -> str
+    (let ((map-nr (if arm 222 9)) (read-nr (if arm 63 0))
+          (write-nr (if arm 64 1)) (exit-nr (if arm 93 60)))
+      (s/join-nonempty
+        (map-list (lambda (form) (format-sexp form))
+          `((extern-leaf slab_bytes ,(cat nm "_slab_bytes") () -> i64)
+            (extern-leaf init ,(cat nm "_init") ((slab i64) (rate i64)) -> i64)
+            (extern-leaf process ,(cat nm "_process") ((slab i64) (ins i64) (outs i64) (frames i64)) -> i64)
+            (extern-leaf param_set ,(cat nm "_param_set") ((slab i64) (id i64) (value f64)) -> i64)
+            (def- pointer ((addr i64)) -> (values (ptr u64 mut) i64)
+              (return (values addr 0)))
+            (def- exit_status ((status i64)) -> i64
+              (return (linux-syscall ,exit-nr status)))
+            (def- transfer ((nr i64) (fd i64) (base i64) (size i64)) -> i64
+              (let ((done i64 0))
+                (while (< done size)
+                  (let ((got i64 (linux-syscall nr fd (+ base done) (- size done))))
+                    (if (<= got 0) (return 1))
+                    (set! done (+ done got))))
+                (return 0)))
+            (def dsp_driver () -> i64
+              (let* ((need i64 (bit-and (call-leaf slab_bytes) 4294967295))
+                     (slab i64 (linux-syscall ,map-nr 0 ,(fx+ (fx+ slab-cap 64) (fx* (fx* 4 n) (fx+ cin cout))) 3 34 -1 0))
+                     (argv i64 (+ slab ,slab-cap))
+                     (ib i64 (+ argv 64))
+                     (ob i64 (+ ib ,(fx* (fx* 4 n) cin))))
+                (if (or (< slab 0) (<= need 0) (> need ,slab-cap)) (return (call-leaf exit_status 2)))
+                (let-mv ((words (ptr u64 mut)) (ignore i64)) (call-leaf pointer slab)
+                  (let ((j i64 0))
+                    (while (< j (/ ,slab-cap 8))
+                      (ptr-put-u64! words j -1)
+                      (set! j (+ j 1)))))
+                (if (!= (bit-and (call-leaf init slab ,sr) 4294967295) 0) (return (call-leaf exit_status 3)))
+                ,@(if (null param) nil
+                    (list `(if (!= (bit-and (call-leaf param_set slab 0 ,param) 4294967295) 0)
+                             (return (call-leaf exit_status 4)))))
+                (let-mv ((ptrs (ptr u64 mut)) (ignore i64)) (call-leaf pointer argv)
+                  (let ((ch i64 0))
+                    (while (< ch ,cin)
+                      (ptr-put-u64! ptrs ch (+ ib (* ch ,(fx* 4 n))))
+                      (set! ch (+ ch 1))))
+                  (let ((ch i64 0))
+                    (while (< ch ,cout)
+                      (ptr-put-u64! ptrs (+ 4 ch) (+ ob (* ch ,(fx* 4 n))))
+                      (set! ch (+ ch 1)))))
+                (let ((b i64 0))
+                  (while (< b ,blocks)
+                    (if (!= (call-leaf transfer ,read-nr 0 ib ,(fx* (fx* 4 n) cin)) 0)
+                      (return (call-leaf exit_status 5)))
+                    (if (!= (bit-and (call-leaf process slab ,(if (fx= cin 0) 0 'argv) (+ argv 32) ,n) 4294967295) 0)
+                      (return (call-leaf exit_status 6)))
+                    (if (!= (call-leaf transfer ,write-nr 1 ob ,(fx* (fx* 4 n) cout)) 0)
+                      (return (call-leaf exit_status 7)))
+                    (set! b (+ b 1))))
+                (return (call-leaf exit_status 0))))))
+        "\n")))
+  ;; Alien-S aliases use the integer ABI registers for C u32/i32, with explicit result masking.
+  (def- native-signatures ((name str) (param (? f64))) -> (list (pair str str))
+    (map-list (lambda (entry)
+           (let ((sym (cat name "_" (car entry))))
+             (cons (cat "xa_leafsig_" sym "_" (sub (cr/sha256-hex (cdr entry)) 0 16)) sym)))
+      (append (list (cons "slab_bytes" "()->i64") (cons "init" "(i64,i64)->i64")
+                    (cons "process" "(i64,i64,i64,i64)->i64"))
+              (if (null param) nil (list (cons "param_set" "(i64,i64,f64)->i64"))))))
+  ;; Fail on an emitter or linker diagnostic.
+  (def bytes-ok ((r (res/Result str str))) -> str
+    (match r ((res/Ok bs) bs) ((res/Err why) (error why))))
+  ;; Run a command with argv preserved through redirection, and check its complete binary output.
+  (def run-blocks ((dir str) (cmd (list str)) (input str) (size i64)) -> (pair str str) (!fs !fs-ro !exec)
+    (let* ((in (sh/path-join dir "input.bin")) (out (sh/path-join dir "output.bin"))
+           (_ (write-file in input))
+           (rr (checked-exec (append (list "sh" "-c" "in=$1; out=$2; shift 2; exec \"$@\" < \"$in\" > \"$out\""
+                                          "dsp-oracle" in out) cmd)))
+           (bs (read-file out)))
+      (if (fx= (len bs) size) (cons bs (at rr 2)) (error "DSP oracle output length mismatch"))))
+  ;; Report the exact failing tool and its diagnostics.
+  (def- checked-exec ((cmd (list str))) -> (vec any) !exec
+    (let ((rr (sh/exec-cmd cmd "")))
+      (if (fx= (at rr 0) 0) rr
+        (error (cat "DSP oracle " (car cmd) " exited " (str (at rr 0)) "\n" (at rr 1) (at rr 2))))))
+  ;; AArch64 signature companions are unreachable from the driver and certify the selected ABI aliases.
+  (def- a64-signatures ((sigs (list (pair str str))) (off i64) (sb !strbuf) (syms (list oe/ObjSym))) -> str
+    (if (null sigs) (bytes-ok (oe/emit-elf64-reloc (strbuf-to-str sb) "" 16 syms nil))
+      (a64-signatures (cdr sigs) (fx+ off 4) (oc/push-u32! sb (ac/enc-nop))
+                      (cons (oe/make-objsym (car (car sigs)) (oe/SEC-TEXT) off 4 t) syms))))
+  ;; At ELF entry the x86-64 stack is 16-byte aligned. CALL establishes the SysV callee stack.
+  (def- x64-entry () -> str
+    (let* (((sb !strbuf) (strbuf-push-byte! (strbuf-new 7) 232))
+           ((sb !strbuf) (oc/push-u32! sb 0))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 15) 11)))
+      (bytes-ok (xe/emit-x64-elf64-disp (strbuf-to-str sb) "" 16 0
+                  (list (xe/make-objsym "dsp_entry" (xe/SEC-TEXT) 0 7 t)) (list "dsp_driver")
+                  (list (xe/make-objreloc 1 "dsp_driver" (xe/R-X86-64-PLT32) -4))))))
+  ;; Flags of the C11 parity legs, whose objects link with the freestanding x86-64 driver like the ELF emitter's.
+  (def parity-flags () -> (list str)
+    (list "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-fast-math" "-ffp-contract=off" "-fno-math-errno"))
+  ;; Write the production C11 output of `p` into `dir` and return `(object . compile command)`. The object is named by the
+  ;; hash of the compiler, flags and source, so an object that exists was built from exactly these inputs.
+  (def- c11-build ((dir str) (cc str) (flags (list str)) (p sc/Program)) -> (pair str (list str)) !fs
+    (let* ((source (bytes-ok (c11/emit-c11 p)))
+           (cmd (append (list cc) flags (if (ir/kernel-fused (sc/program-kernel p)) (list "-mfma") nil)))
+           (stem (sh/path-join dir (cat "c11-" (cr/sha256-hex (cat (format-sexp cmd) source))))) (src (cat stem ".c")) (obj (cat stem ".o")))
+      (write-file src source)
+      (cons obj (append cmd (list "-x" "c" "-c" src "-o" obj)))))
+  ;; Fail with the compiler's diagnostics on a nonzero exit.
+  (def- c11-ok ((rc i64) (diag str)) -> i64
+    (if (fx= rc 0) 0 (error (cat "DSP oracle C11 compile failed:\n" diag))))
+  ;; Object of the emitted C11 of `p`, compiled unless this suite already built it in `dir`.
+  (def c11-object ((dir str) (cc str) (flags (list str)) (p sc/Program)) -> str (!fs !fs-ro !exec)
+    (let* ((job (c11-build dir cc flags p)) (obj (car job)))
+      (if (sh/file-p obj) nil
+        (let ((r (sh/exec-cmd (cdr job) ""))) (c11-ok (at r 0) (at r 2))))
+      obj))
+  ;; A pooled C11 compile and its outcome, as handed to sh/run-parallel.
+  (type C11Job (tuple str (list str) (? (list (pair str str))) (? str) (? i64)))
+  (type C11Result (tuple str i64 str str i64))
+  ;; Pool specs for the distinct C11 objects of `ps`.
+  (def- c11-specs ((dir str) (cc str) (flags (list str)) (ps (list sc/Program)) (seen (list str)) (acc (list C11Job))) -> (list C11Job) !fs
+    (if (null ps) (reverse acc)
+      (let ((job (c11-build dir cc flags (car ps))))
+        (if (null (member (car job) seen))
+          (c11-specs dir cc flags (cdr ps) (cons (car job) seen) (cons (vec (car job) (cdr job) nil nil nil) acc))
+          (c11-specs dir cc flags (cdr ps) seen acc)))))
+  ;; Check every pooled compile, stopping at the first failure in submission order.
+  (def- check-c11 ((rs (list C11Result))) -> i64
+    (if (null rs) 0 (progn (c11-ok (at (car rs) 1) (at (car rs) 3)) (check-c11 (cdr rs)))))
+  ;; Compile the C11 kernels of `ps` in one bounded pool, so `c11-object` finds them built. Without a compiler `cc` it does nothing.
+  (def prebuild-c11 ((dir str) (cc (? str)) (flags (list str)) (ps (list sc/Program))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (if (null cc) 0
+      (let* ((specs (c11-specs dir cc flags ps nil nil)) ((rs (list C11Result)) (sh/run-parallel (suite-jobs) specs)))
+        (if (fx= (len rs) (len specs)) (check-c11 rs) (error "DSP oracle C11 pool lost a result")))))
+  ;; Execute the emitted kernel through the checked block transport on either Linux ABI.
+  (def run-native-backend ((dir str) (qemu (? str)) (cc (? str)) (p sc/Program) (sr i64) (n i64)
+                           (blocks i64) (input str) (param (? f64)) (slab-cap i64)) -> str (!fs !fs-ro !exec)
+    (let* ((k (sc/program-kernel p)) (nm (ir/kernel-name k))
+           (cin (ir/kernel-chans-in k)) (cout (ir/kernel-chans-out k))
+           (arm (not (null qemu))) (target (if arm "aarch64-linux" "x86-64-linux"))
+           (src (sh/path-join dir "driver.als")) (obj (sh/path-join dir "driver.o"))
+           (bin (sh/path-join dir "dsp.elf"))
+           (_ (write-file src (native-driver nm arm sr n blocks cin cout param slab-cap)))
+           (_ (checked-exec (list (sh/path-join (repo-root) "build/alien")
+                                  "--alien-s" "--target" target "--allow-syscall" "--allow-fp-simd"
+                                  "-O2" "--file" src "--out-obj" obj)))
+           (sigs (native-signatures nm param)))
+      (if arm
+        (let ((elf (oe/link-elf64-exec
+                      (list (read-file obj) (bytes-ok (ea/emit-a64-elf p))
+                            (a64-signatures sigs 0 (strbuf-new 16) nil)) "dsp_driver")))
+          (write-file bin (bytes-ok elf))
+          (checked-exec (list "chmod" "+x" bin)))
+        (let ((kernel (if (null cc) (sh/path-join dir "kernel.o") (c11-object dir cc (parity-flags) p))) (entry (sh/path-join dir "entry.o")))
+          (if (null cc) (write-file kernel (bytes-ok (ex/emit-x64-elf p))) nil)
+          (write-file entry (x64-entry))
+          (checked-exec
+            (append (list (or (sh/which "ld") (error "DSP oracle ld not found")) "-static" "-e" "dsp_entry" "-o" bin)
+                    (append (map-list (lambda (sig) (cat "--defsym=" (car sig) "=" (cdr sig))) sigs)
+                            (list entry obj kernel))))))
+      (car (run-blocks dir (if (null qemu) (list bin) (list qemu bin)) input (fx* 4 (fx* n (fx* blocks cout)))))))
+)
