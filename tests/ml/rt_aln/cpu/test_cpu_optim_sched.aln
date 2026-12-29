@@ -411,6 +411,108 @@
     (near (elt g 0) 1e-300 1e-315 "gap tiny-coef rescale")
     t))
 
+;; Fail an exact-limit case under its own name.
+(def- limit-check ((pass bool) (label str)) -> bool
+  (if pass t (error (cat "FAIL: " label))))
+
+;; Run the accepted side of a limit, naming the case on refusal.
+(def- limit-call ((reg rt/VerbRegistry) (st rt/RtState) (label str) (verb str) (args (list str))) -> any (!ffi !dyn)
+  (let ((r (rt/verb-dispatch reg st verb args)))
+    (if (eq (car r) 'ok) (cdr r)
+      (error (cat "FAIL: " label ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r)))))))
+
+;; Refuse the far side of a limit with its exact code and diagnostic.
+(def- limit-fails ((reg rt/VerbRegistry) (st rt/RtState) (label str) (verb str) (args (list str))
+                   (code str) (msg str)) -> bool (!ffi !dyn)
+  (let ((r (rt/verb-dispatch reg st verb args)))
+    (if (eq (car r) 'err)
+      (limit-check (and (equal (rt/rterr-code (cdr r)) code) (equal (rt/rterr-msg (cdr r)) msg))
+                   (cat label ": expected " code ": " msg ", got "
+                        (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))
+      (error (cat "FAIL: " label ": expected " code ", got ok")))))
+
+;; Compare a limit result exactly, since these fixtures use dyadic values.
+(def- limit-near ((got f64) (want f64) (label str)) -> bool
+  (limit-check (f64= got want) (cat label ": got " (str got) ", want " (str want))))
+
+;; Exact optimizer, schedule and loss limits. Convergence runs and
+;; broad error cases don't reach these edges, so each pair below
+;; runs both sides of the limit.
+(def- exact-limits ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-F32)) (pool (fill! (tensor st dt (list 4)) 0 (list 1.0 2.0 0.5 -0.5)))
+         (base (rt/tensorslot-host-ptr pool))
+         (p (expect-ok (rt/rt-tensor-alloc-borrowed! st dt (list 2) base) "borrow parameter"))
+         (g (expect-ok (rt/rt-tensor-alloc-borrowed! st dt (list 2) (fx+ base 8)) "borrow gradient"))
+         (over (expect-ok (rt/rt-tensor-alloc-borrowed! st dt (list 2) (fx+ base 4)) "borrow overlap"))
+         (tail (list "0" "0.5" "0" "0" "0" "0" "1")))
+    ;; Buffers that only touch at an endpoint share no element. One
+    ;; element of overlap is a different story, and it must refuse.
+    (limit-fails reg st "optimizer buffers overlapping by one element" "OPTIM_SGD_STEP"
+                 (append (list (handle p) (handle over)) tail)
+                 "ERR_INVALID_ARG" "optimizer buffers must be distinct")
+    (limit-call reg st "adjacent optimizer buffers" "OPTIM_SGD_STEP"
+                (append (list (handle p) (handle g)) tail))
+    (limit-near (elt p 0) 0.75 "adjacent SGD first parameter")
+    (limit-near (elt p 1) 2.25 "adjacent SGD second parameter"))
+  (let* ((p (fill! (tensor st (rt/DT-F64) nil) 0 (list 2.0)))
+         (g (fill! (tensor st (rt/DT-F64) nil) 0 (list 0.5)))
+         (v (fill! (tensor st (rt/DT-F64) nil) 0 (list 7.0)))
+         (args (list (handle p) (handle g) (handle v) "0.5" "0.5")))
+    ;; Dampening 1 still has a clear meaning: later steps decay the
+    ;; momentum without adding any fresh gradient to it.
+    (limit-fails reg st "SGD dampening just above 1" "OPTIM_SGD_STEP"
+                 (append args (list "1.0000000001" "0" "0" "1"))
+                 "ERR_INVALID_ARG" "invalid SGD hyperparameters or missing momentum state")
+    (limit-call reg st "SGD dampening of 1, first step" "OPTIM_SGD_STEP"
+                (append args (list "1" "0" "0" "1")))
+    (limit-call reg st "SGD dampening of 1, second step" "OPTIM_SGD_STEP"
+                (append args (list "1" "0" "0" "2")))
+    (limit-near (elt v 0) 0.25 "full dampening only decays momentum")
+    (limit-near (elt p 0) 1.625 "full dampening parameter"))
+  (let* ((p (fill! (tensor st (rt/DT-F64) nil) 0 (list 2.0)))
+         (g (fill! (tensor st (rt/DT-F64) nil) 0 (list 0.5))) (v (tensor st (rt/DT-F64) nil))
+         (args (list (handle p) (handle g) (handle v) "0.5" "0.5")))
+    (limit-fails reg st "Nesterov with nonzero dampening" "OPTIM_SGD_STEP"
+                 (append args (list "0.0000000001" "0" "1" "1"))
+                 "ERR_INVALID_ARG" "invalid SGD hyperparameters or missing momentum state")
+    (limit-call reg st "Nesterov with no dampening" "OPTIM_SGD_STEP"
+                (append args (list "0" "0" "1" "1")))
+    (limit-near (elt p 0) 1.625 "Nesterov lookahead at the dampening limit"))
+  (let* ((p (fill! (tensor st (rt/DT-F64) nil) 0 (list 2.0)))
+         (g (fill! (tensor st (rt/DT-F64) nil) 0 (list 0.5))) (a (tensor st (rt/DT-F64) nil))
+         (args (list (handle p) (handle g) (handle a) "0.5")))
+    (limit-fails reg st "RMSprop alpha of 1" "OPTIM_RMSPROP_STEP"
+                 (append args (list "1" "1" "0"))
+                 "ERR_INVALID_ARG" "invalid RMSprop hyperparameters or missing momentum state")
+    (limit-call reg st "RMSprop alpha just below 1" "OPTIM_RMSPROP_STEP"
+                (append args (list "0.999999" "1" "0")))
+    (limit-check (and (f64< (elt p 0) 2.0) (f64> (elt a 0) 0.0))
+                 "RMSprop just below alpha 1 still learns"))
+  ;; A floor equal to the peak is a constant schedule after warmup.
+  (limit-near (limit-call reg st "schedule floor equal to its peak" "LR_WARMUP_LINEAR"
+                          (list "5" "2" "10" "1" "1"))
+              1.0 "constant schedule at the floor limit")
+  (limit-fails reg st "schedule floor just above its peak" "LR_WARMUP_LINEAR"
+               (list "5" "2" "10" "1" "1.0000000001")
+               "ERR_INVALID_ARG" "invalid schedule phases or rates")
+  (limit-near (limit-call reg st "WSD with one decay step" "LR_WSD"
+                          (list "1" "0" "0" "1" "1" "0.25"))
+              0.25 "single-step WSD reaches its floor")
+  (limit-fails reg st "WSD with no phases at all" "LR_WSD"
+               (list "0" "0" "0" "0" "1" "0.25")
+               "ERR_INVALID_ARG" "invalid schedule phases or rates")
+  (let* ((p (fill! (tensor st (rt/DT-F64) nil) 0 (list 2.0)))
+         (g (fill! (tensor st (rt/DT-F64) nil) 0 (list 0.5))) (a (tensor st (rt/DT-F64) nil))
+         (args (list (handle p) (handle g) (handle a) "0.5" "0.5" "0")))
+    ;; Step counting starts at 1. With no rate decay a zeroth step
+    ;; would run cleanly, so only the guard can tell it apart.
+    (limit-fails reg st "Adagrad step 0" "OPTIM_ADAGRAD_STEP"
+                 (append args (list "0" "0"))
+                 "ERR_INVALID_ARG" "invalid Adagrad hyperparameters")
+    (limit-call reg st "Adagrad step 1" "OPTIM_ADAGRAD_STEP" (append args (list "1" "0")))
+    (limit-near (elt a 0) 0.25 "Adagrad first squared history")
+    (limit-near (elt p 0) 1.75 "Adagrad first parameter")))
+
 ;; Exercise both dispatch and the numeric kernels at both supported widths.
 (def main () -> i64 (!ffi !dyn !io)
   (let* ((reg (ops/register-optim-sched-verbs! (rt/verb-registry-new))) (st (rt/rt-state-new 1))
@@ -452,6 +554,7 @@
     (print "[PASS] f32/f64 loss values and all four backward finite differences")
     (error-suite reg st)
     (gap-rows reg st)
+    (exact-limits reg st)
     (print "[PASS] structured errors with no partial writes or output allocations")
     (rt/rt-state-destroy! st))
   0)
