@@ -18,6 +18,7 @@
 (import wasm_protocol_test :as wpt)
 (import w7_wasm_audit :as wwa)
 (import wasm_bin :as wb)
+(import common.mlm_harness :as h)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -38,29 +39,48 @@
         (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
         (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))
 
-;; Read the requested worker limit, with the same maximum as sh/run-parallel.
-(def- job-limit ((args (list str))) -> i64 !exec
-  (let ((n (cond
-             ((null args) (or (s/parse-pos-int (sh/getenv "MLM_TEST_JOBS")) 4))
-             ((equal (car args) "--jobs")
-              (or (and (pairp (cdr args)) (s/parse-pos-int (cadr args)))
-                  (error "--jobs requires a positive integer")))
-             (t (job-limit (cdr args))))))
-    (if (> n 16) 16 n)))
+;; Feed synthetic results to the real harness in a child so expected failure diagnostics stay captured.
+(def- harness-case ((kind str) (dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((spec (h/worker-job (car (sys-argv)) dir "check" nil 1 1 nil))
+         (_ (h/finish-worker (cat dir "/check") (list (cons 0 0))))
+         (good (vec "check" 0 "" ""))
+         (result (cond
+                   ((equal kind "stdout-fail") (vec "check" 0 "[FAIL] injected stdout\n" ""))
+                   ((equal kind "stderr-fail") (vec "check" 0 "" "[FAIL] injected stderr\n"))
+                   ((equal kind "exit-mismatch") (vec "check" 1 "" ""))
+                   (t good)))
+         (specs (if (equal kind "missing")
+                  (list spec (h/worker-job (car (sys-argv)) dir "other" nil 1 1 nil)) (list spec)))
+         (results (if (equal kind "extra") (list good (vec "unexpected" 0 "" "")) (list result)))
+         (counts (h/tally-workers "wasm harness canary" dir specs results (cons 0 0))))
+    (if (fx> (car counts) 0) 1 0)))
 
-;; Make the worker outputs fresh even when the caller reuses a scratch directory.
-(def- jobs-directory ((dir str)) -> str !exec
-  (let* ((r (sh/exec-cmd (list "mktemp" "-d" (cat dir "/jobs.XXXXXX")) ""))
-         (path (s/trim (at r 1))))
-    (if (and (fx= (at r 0) 0) (not (equal path ""))) path
-      (error (cat "cannot create worker scratch directory: " (at r 2))))))
+;; A valid control must pass; each one-fault result must fail for its own rejection rule, not a crash.
+(def- check-harness-case ((dir str) (kind str) (rc i64) (reason str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((scratch (cat dir "/" kind))
+         (_ (sh/mkdir-p scratch))
+         (r (sh/exec-cmd (list (car (sys-argv)) "--harness-case" kind scratch) "")))
+    (if (and (fx= (at r 0) rc)
+             (if (fx= rc 0) (not (s/contains (cat (at r 1) (at r 2)) "[FAIL]"))
+               (s/contains (at r 2) reason)))
+      (progn (print (cat "[PASS] wasm harness rejection " kind ": exit " (str rc))) 0)
+      (progn (print-err (cat "[FAIL] wasm harness rejection " kind ": exit " (str (at r 0))
+                            ", expected " (str rc) " with " reason)) 1))))
 
-;; Leave the existing mode and scratch arguments for the suite parser.
-(def- suite-args ((args (list str))) -> (list str)
-  (cond
-    ((null args) nil)
-    ((equal (car args) "--jobs") (suite-args (cddr args)))
-    (t (cons (car args) (suite-args (cdr args))))))
+;; Run these committed regressions on every wasm suite invocation, even without a wasm toolchain.
+(def- check-harness-rejections ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((fails (fx+ (fx+ (check-harness-case dir "valid" 0 "no failure")
+                        (check-harness-case dir "stdout-fail" 1 "worker reported [FAIL] with zero failures"))
+                   (fx+ (fx+ (check-harness-case dir "stderr-fail" 1 "worker reported [FAIL] with zero failures")
+                             (check-harness-case dir "missing" 1 "missing worker result"))
+                        (fx+ (check-harness-case dir "extra" 1 "extra worker result")
+                             (check-harness-case dir "exit-mismatch" 1 "invalid worker completion"))))))
+    (if (fx= fails 0) (print "[PASS] wasm harness rejection rules: valid control and all four fault shapes") nil)
+    fails))
+
+;; Convert one original check group's packed tally to the canonical worker counters.
+(def- check-counts ((tally i64)) -> (pair i64 i64)
+  (cons (tc/fails-of tally) (tc/skips-of tally)))
 
 ;; Preserve the per-source ISA flags and link order of the shipping tiers.
 (def- compile-argv ((cl str) (src str) (opt str) (extra (list str)) (relaxed bool) (out str))
@@ -82,18 +102,29 @@
            (out-dir (cat dir "/" name ".build"))
            (_ (sh/mkdir-p out-dir))
            (out (cat out-dir "/" name)))
-      (cons (vec out (compile-argv cl src (cdr unit) flags relaxed out) nil nil 900)
+      (cons (vec out (compile-argv cl src (cdr unit) flags relaxed out) (list (cons "TMPDIR" out-dir)) nil 900)
             (compile-specs cl (cdr units) flags relaxed dir tag)))))
 
-;; Keep compiler diagnostics and fail if a compiler returns success without an object.
-(def- compiled-objects ((results (list (vec any))) (acc (list str))) -> (pair (list str) (? (vec any))) !fs-ro
-  (if (null results) (cons (reverse acc) nil)
-    (let* ((r (car results)) (out (at r 0)))
-      (cond
-        ((not (fx= (at r 1) 0)) (cons nil (vec (at r 1) (at r 2) (at r 3))))
-        ((or (not (sh/file-p out)) (not (fx> (sh/file-size out) 0)))
-         (cons nil (vec 1 "" (cat "missing compiler output " out))))
-        (t (compiled-objects (cdr results) (cons out acc)))))))
+;; Bind every compiler result to its submitted object, rejecting missing, extra or failed jobs.
+(def- compiled-objects ((specs (list (vec any))) (results (list (vec any))) (acc (list str)))
+  -> (pair (list str) (? (vec any))) !fs-ro
+  (cond
+    ((and (null specs) (null results)) (cons (reverse acc) nil))
+    ((or (null specs) (null results)) (cons nil (vec 1 "" "missing or extra compiler result")))
+    (t (let* ((r (car results)) (out (at (car specs) 0)))
+         (cond
+           ((or (not (equal out (at r 0))) (not (fx= (at r 1) 0))
+                (s/contains (at r 2) "[FAIL]") (s/contains (at r 3) "[FAIL]"))
+            (cons nil (vec 1 (at r 2) (cat "compiler job " out ": " (at r 3)))))
+           ((or (not (sh/file-p out)) (not (fx> (sh/file-size out) 0)))
+            (cons nil (vec 1 "" (cat "missing compiler output " out))))
+           (t (compiled-objects (cdr specs) (cdr results) (cons out acc))))))))
+
+;; Split the single compiler pool at the original tier boundaries without reordering objects.
+(def- split-results ((rs (list (vec any))) (n i64) (acc (list (vec any))))
+  -> (pair (list (vec any)) (list (vec any)))
+  (if (or (fx= n 0) (null rs)) (cons (reverse acc) rs)
+    (split-results (cdr rs) (fx- n 1) (cons (car rs) acc))))
 
 ;; Shipping browser/WASI wasm-ld exports.
 (def- wasm-exports () -> (list str)
@@ -450,44 +481,72 @@
   (if (fx= n 0) (cons (reverse acc) xs)
     (split-argv (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
-;; A worker acknowledges completion only after checking the protocol outcome.
-(def- open-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((header (split-argv args 8 nil))
-         (h (car header))
-         (base (split-argv (cdr header) (s/parse-uint (nth 6 h)) nil))
-         (objs (split-argv (cdr base) (s/parse-uint (nth 7 h)) nil))
-         (rc (check-open-case (nth 0 h) (s/parse-uint (nth 1 h)) (nth 2 h) (nth 3 h) (nth 4 h) (nth 5 h)
-                               (car base) (car objs) (cdr objs))))
-    (if (fx= rc 0) (print "wasm open check completed") nil)
-    rc))
+;; A worker records one completed case only after validating the exact protocol outcome.
+(def- open-worker ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((header (split-argv args 7 nil))
+         (hdr (car header))
+         (kind (nth 0 hdr)) (idx (s/parse-uint (nth 1 hdr)))
+         (base (split-argv (cdr header) (s/parse-uint (nth 5 hdr)) nil))
+         (objs (split-argv (cdr base) (s/parse-uint (nth 6 hdr)) nil)))
+    (if (not (equal id (cat kind "-" (str idx)))) 2
+      (h/finish-worker dir (list (check-counts
+        (check-open-case kind idx dir (nth 2 hdr) (nth 3 hdr) (nth 4 hdr)
+                         (car base) (car objs) (cdr objs))))))))
 
 ;; Stage independent copies of the mutated sources, objects, modules and JS shims.
 (def- open-specs ((kind str) (idx i64) (n i64) (dir str) (ws str) (cl str) (ld str)
                  (base (list str)) (objs (list str)) (args (list str))) -> (list (vec any)) (!io !fs !exec)
   (if (fx= idx n) nil
     (let* ((id (cat kind "-" (str idx)))
-           (scratch (cat dir "/" id))
-           (_ (sh/mkdir-p scratch))
-           (argv (append (list (car (sys-argv)) "--open-worker" kind (str idx) scratch ws cl ld
-                               (str (len base)) (str (len objs))) base objs args)))
-      (cons (vec id argv nil nil 900) (open-specs kind (fx+ idx 1) n dir ws cl ld base objs args)))))
+           (argv (append (list kind (str idx) ws cl ld (str (len base)) (str (len objs))) base objs args)))
+      (cons (h/worker-job (car (sys-argv)) dir id argv 1 1 nil)
+            (open-specs kind (fx+ idx 1) n dir ws cl ld base objs args)))))
 
-;; Report jobs in submission order and require the completion marker even after exit 0.
-(def- open-failures ((results (list (vec any)))) -> i64 !io
-  (if (null results) 0
-    (let* ((r (car results))
-           (failed (if (and (fx= (at r 1) 0) (equal (s/trim (at r 2)) "wasm open check completed"))
-                     0
-                     (progn (print-err (cat "[FAIL] wasm open job " (at r 0) ": " (at r 2) (at r 3))) 1))))
-      (fx+ failed (open-failures (cdr results))))))
+;; Every scheduled fault case is mandatory; a reported skip is a failure, not a substitute.
+(def- open-failures ((dir str) (specs (list (vec any))) (results (list (vec any)))) -> i64 (!io !fs-ro !try)
+  (let ((counts (h/tally-workers "wasm open" dir specs results (cons 0 0))))
+    (if (fx= (cdr counts) 0) (car counts)
+      (progn (print-err "[FAIL] wasm open: scheduled cases cannot skip") (fx+ (car counts) 1)))))
 
 ;; Require every case to pass before printing the original aggregate result.
 (def- run-open-jobs ((kind str) (jobs i64) (dir str) (ws str) (cl str) (ld str)
                      (base (list str)) (objs (list str)) (args (list str)) (n i64) (label str))
   -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((fails (open-failures (sh/run-parallel jobs (open-specs kind 0 n dir ws cl ld base objs args)))))
+  (let* ((specs (open-specs kind 0 n dir ws cl ld base objs args))
+         (fails (open-failures dir specs (h/run-workers jobs specs))))
     (if (fx= fails 0) (print (cat "[PASS] wasm open: " (str n) " " label)) nil)
     fails))
+
+;; Each engine owns its SIMD module copy because protocol growth guards write <module>.capped beside it.
+;; Other module inputs stay immutable; XXH64 builds already write only in their worker directory.
+(def- replay-worker ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((tally (cond
+                 ((and (equal id "xxh64") (fx= (len args) 2)) (xh/wasm dir (car args) (cadr args)))
+                 ((and (member id (list "node" "bun")) (fx= (len args) 7))
+                  (let ((ws (cat dir "/ampk_text_simd128.wasm")))
+                    (write-file ws (read-file (nth 0 args)))
+                    (run-js-engine id (sh/which id) ws (nth 1 args) (nth 2 args)
+                                   (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args))))
+                 (t (error "unknown wasm replay worker")))))
+    (h/finish-worker dir (list (check-counts tally)))))
+
+;; A parallel replay must never write the capped module next to the shared SIMD input, even with one engine.
+(def- check-replay-isolation ((ws str)) -> i64 (!io !fs-ro)
+  (if (sh/file-p (cat ws ".capped"))
+    (progn (print-err "[FAIL] wasm replay isolation: capped module written beside shared input") 1)
+    (progn (print "[PASS] wasm replay isolation: capped modules stay in private worker directories") 0)))
+
+;; Split ordered replay around the mutation gate, while still requiring one result per engine.
+(def- replay-count ((root str) (spec (vec any)) (result (? (vec any)))) -> i64 (!io !fs-ro !try)
+  (if (null result)
+    (progn (print-err (cat "[FAIL] wasm: missing worker result " (at (at spec 0) 0))) 1)
+    (let ((counts (h/worker-counts "wasm" root spec result)))
+      (fx+ (car counts) (fx* (cdr counts) (tc/skip-mark))))))
+
+;; XXH64 reports after mutations even when it ran earlier, and can explicitly skip without Node.
+(def- replay-tail ((root str) (specs (list (vec any))) (results (list (vec any)))) -> i64 (!io !fs-ro !try)
+  (let ((counts (h/tally-workers "wasm" root specs results (cons 0 0))))
+    (fx+ (car counts) (fx* (cdr counts) (tc/skip-mark)))))
 
 ;; Verify browser loader and timing page exist and contain required Wave 3 symbols.
 (def- check-artifacts () -> i64 (!io !fs-ro)
@@ -511,21 +570,27 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (cond
-      ((equal (car args) "--open-worker") (open-worker (cdr args)))
+      ((and (fx= (len args) 3) (equal (car args) "--harness-case"))
+       (harness-case (cadr args) (nth 2 args)))
+      ((and (fx= (len args) 2) (equal (car args) "--harness-self-test"))
+       (if (fx= (check-harness-rejections (cadr args)) 0) 0 1))
+      ((and (fx>= (len args) 3) (equal (car args) "--worker"))
+       (if (member (cadr args) (list "node" "bun" "xxh64"))
+         (replay-worker (cadr args) (nth 2 args) (cdr (cddr args)))
+         (open-worker (cadr args) (nth 2 args) (cdr (cddr args)))))
       ((and (fx= (len args) 9) (equal (car args) "--protocol"))
        (protocol-child (cdr args)))
-      ((abi/layouts-ok-p "") (suite args))
-      (t 1))))
+      (t (let* ((opts (h/parse-suite-args args 4)) (jobs (at opts 0)) (dir (at opts 1)))
+           (cond
+             ((null jobs) (print-err "usage: test_wasm.aln [--fast|--full] [--jobs N] [SCRATCH_DIR]") 2)
+             ((not (abi/layouts-ok-p "")) 1)
+             ((and dir (not (sh/mkdir-p dir))) (print-err (cat "[FAIL] wasm: cannot create " dir)) 1)
+             (t (sh/with-temp-dir-in (or dir "") "mlm-wasm"
+                  (lambda ((root str)) (suite root jobs))))))))))
 
 ;; Build the three tiers and check the unmodified protocol before running caller mutations.
-(def- suite ((argv (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((jobs (job-limit argv))
-         (args (suite-args argv))
-         (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
-         (dir0 (if (null rest) "/tmp/ampk-wasm" (car rest)))
-         (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
-         (_mk (sh/mkdir-p dir))
-         (f-art (fx+ (check-artifacts) (wwa/self-test-wasm-audit)))
+(def- suite ((dir str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((f-art (fx+ (check-harness-rejections dir) (fx+ (check-artifacts) (wwa/self-test-wasm-audit))))
          (cl (tc/find-wasm-clang dir))
          (ld (tc/find-wasm-ld)))
     (if (or (null cl) (null ld))
@@ -539,15 +604,18 @@
           (progn (print-err "[FAIL] wasm: artifact check failed") 1)
           (progn (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str (tc/skips-of tot))
               " skipped check(s) above are NOT verified"))) 0)))
-      (let* ((jobs-dir (jobs-directory dir))
+      (let* ((jobs-dir dir)
              (protocol (mwb/protocol-obj dir))
              (f-fl (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
              (simd (wasm-text-spec))
+             (s-specs (compile-specs cl simd f-fl nil jobs-dir "s"))
              ;; The relaxed tier is a second object of the SIMD128 tier's source, the only one with -mrelaxed-simd.
-             (relaxed (append (compile-specs cl (list (car simd)) (append f-fl (list "-mrelaxed-simd")) t jobs-dir "rt")
-                              (compile-specs cl simd f-fl t jobs-dir "r")))
-             (c-s (compiled-objects (sh/run-parallel jobs (compile-specs cl simd f-fl nil jobs-dir "s")) nil))
-             (c-r (compiled-objects (sh/run-parallel jobs relaxed) nil))
+             (r-specs (append (compile-specs cl (list (car simd)) (append f-fl (list "-mrelaxed-simd")) t jobs-dir "rt")
+                             (compile-specs cl simd f-fl t jobs-dir "r")))
+             (compiled (sh/run-parallel jobs (append s-specs r-specs)))
+             (s-results (split-results compiled (len s-specs) nil))
+             (c-s (compiled-objects s-specs (car s-results) nil))
+             (c-r (compiled-objects r-specs (cdr s-results) nil))
              (ws (cat dir "/ampk_text_simd128.wasm"))
              (wf (cat dir "/ampk_protocol_test.wasm"))
              (wr (cat dir "/ampk_text_relaxed.wasm"))
@@ -612,8 +680,17 @@
                                (if (fx= (at r 0) 0)
                                  (progn (print "[PASS] wasm loader _writeOpts getter evaluation order") 0)
                                  (progn (print-err (cat "[FAIL] wasm loader _writeOpts order: " (at r 2))) 1)))))
-                     (f-nd (run-js-engine "node" nd wf wr ww (cdr l-res) (cdr nh) vp ep))
-                     (f-bn (run-js-engine "bun" (sh/which "bun") wf wr ww (cdr l-res) (cdr nh) vp ep))
+                     (replay-args (list wf wr ww (cdr l-res) (cdr nh) vp ep))
+                     (specs (if (fx= jobs 1) nil
+                              (list (h/worker-job (car (sys-argv)) dir "node" replay-args 1 1 "wasm protocol + E2E under node:")
+                                    (h/worker-job (car (sys-argv)) dir "bun" replay-args 1 1 "wasm protocol + E2E under bun:")
+                                    (h/worker-job (car (sys-argv)) dir "xxh64" (list cl ld) 1 1 "XXH64 leaf"))))
+                     (ready (if (null specs) nil (h/run-workers jobs specs)))
+                     (f-private (if (null specs) 0 (check-replay-isolation wf)))
+                     (f-nd (if (null specs) (run-js-engine "node" nd wf wr ww (cdr l-res) (cdr nh) vp ep)
+                             (replay-count dir (car specs) (car ready))))
+                     (f-bn (if (null specs) (run-js-engine "bun" (sh/which "bun") wf wr ww (cdr l-res) (cdr nh) vp ep)
+                             (replay-count dir (cadr specs) (cadr ready))))
                      (mut (if (or (null nd) (not (fx= (tc/fails-of f-nd) 0)))
                             (tc/skip "wasm caller mutants: passing Node protocol required")
                             (let* ((base (append lbase (protocol-exports)))
@@ -624,7 +701,9 @@
                                 (run-open-jobs "mutant" jobs jobs-dir wf cl ld base s-objs margs
                                                (len (open-faults)) "caller mutants killed")
                                 gate))))
-                     (tot (fx+ (fx+ mut (xh/wasm dir cl ld)) (fx+ (fx+ f-art f-go) (fx+ f-mg (fx+ f-nd f-bn)))))
+                     (f-xh (if (null specs) (xh/wasm dir cl ld)
+                             (replay-tail dir (cddr specs) (cddr ready))))
+                     (tot (fx+ (fx+ mut f-xh) (fx+ (fx+ f-art (fx+ f-go f-private)) (fx+ f-mg (fx+ f-nd f-bn)))))
                      (fails (tc/fails-of tot))
                      (skips (tc/skips-of tot)))
                 (cond

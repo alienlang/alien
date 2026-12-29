@@ -37,12 +37,12 @@
   (def parse-suite-args ((args (list str)) (fallback i64)) -> (vec any) !exec
     (parse-suite-options args nil nil (env-job-limit fallback) nil))
 
-  ;; Keep the expected check count and optional verdict label in the parent, alongside the pool job.
+  ;; Keep check expectations in the parent and all worker scratch outputs in its own directory.
   (def worker-job ((exe str) (root str) (id str) (args (list str)) (min-checks i64) (max-checks i64)
                   (label (? str))) -> (vec any) !fs
     (let ((dir (sh/path-join root id)))
       (if (not (sh/mkdir-p dir)) (error (cat "cannot create worker directory " dir))
-        (vec (vec id (cons exe (cons "--worker" (cons id (cons dir args)))) nil nil 900)
+        (vec (vec id (cons exe (cons "--worker" (cons id (cons dir args)))) (list (cons "TMPDIR" dir)) nil 900)
              min-checks max-checks label))))
 
   ;; Strip the parent-only expectations before submitting jobs to the process pool.
@@ -76,10 +76,6 @@
   (def- worker-counter ((word str)) -> (? i64)
     (let ((n (if (fx<= (len word) 7) (s/parse-uint word) nil)))
       (if (and n (fx<= n 1048575)) n nil)))
-
-  ;; print and print-err contribute the final newline themselves.
-  (def- without-final-lf ((out str)) -> str
-    (if (s/ends-with out "\n") (sub out 0 (fx- (len out) 1)) out))
 
   ;; Recognize a verdict at the start of a line, including indented worker output.
   (def- has-verdict ((lines (list str)) (prefix str) (label str)) -> bool
@@ -119,24 +115,28 @@
                         (if (fx= min-checks max-checks) "" (cat "-" (str max-checks)))))
                   ((not (fx= skip-lines skips))
                    (cat "worker printed " (str skip-lines) " [SKIP] lines but reported " (str skips) " skips"))
-                  ((and (fx= fails 0) (has-verdict lines "[FAIL]" ""))
+                  ((and (fx= fails 0) (or (s/contains out "[FAIL]") (s/contains err "[FAIL]")))
                    "worker reported [FAIL] with zero failures")
                   ((and label (fx= fails 0)
                         (not (or (has-verdict lines "[PASS] " label) (has-verdict lines "[SKIP] " label))))
                    (cat "worker did not report " label))
                   (t nil))))
-      (if (not (equal out "")) (print (without-final-lf out)) nil)
-      (if (not (equal err "")) (print-err (without-final-lf err)) nil)
+      (if (equal out "") nil (write-stdout out))
+      (if (equal err "") nil (sys-fd-write-bytes 2 err 0 (len err)))
       (if why
         (progn (print-err (cat "[FAIL] " suite " " id ": " why " (exit " (str rc) ")")) (cons 1 0))
         (cons (or fails 0) (or skips 0)))))
 
-  ;; Report every result and accumulate both counters without overflow.
+  ;; Consume exactly one ordered result per submitted job, including empty or truncated pools.
   (def tally-workers ((suite str) (root str) (specs (list (vec any))) (results (list (vec any)))
                       (counts (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !try)
-    (if (null results) counts
-      (let ((next (worker-counts suite root (car specs) (car results))))
-        (tally-workers suite root (cdr specs) (cdr results) (add-counts counts next)))))
+    (cond
+      ((and (null specs) (null results)) counts)
+      ((or (null specs) (null results))
+       (print-err (cat "[FAIL] " suite ": " (if (null specs) "extra" "missing") " worker result"))
+       (add-counts counts (cons 1 0)))
+      (t (let ((next (worker-counts suite root (car specs) (car results))))
+           (tally-workers suite root (cdr specs) (cdr results) (add-counts counts next))))))
 
   ;; The files of input group g from a suite's suite-inputs table; an unknown group is an error.
   (def inputs-from ((g str) (t0 (list (pair str (list str))))) -> (list str)
