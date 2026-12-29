@@ -656,6 +656,276 @@
                        "shold\":0.1}],\"aggregationTemporality\":2}}],\"schemaUrl\":\"u\"}],\"schemaUrl\":\"u\"}]}"))))))
     c))
 
+;; Wave 15: an independent reference encoder (one short string per field, nothing measured or planned) checks every
+;; OTLP message and OTEL_RAW_V1 record against the production writers over generated boundary shapes.
+(def- w15-le ((n i64) (v i64)) -> str (if (fx= n 0) "" (cat (bytes-byte (fxand v 255)) (w15-le (fx- n 1) (fxshr v 8)))))
+(def- w15-u64 ((u pw/OtelU64)) -> str (cat (w15-le 4 (pw/otelu64-lo32 u)) (w15-le 4 (pw/otelu64-hi32 u))))
+;; Varint of the low 32 bits of both limbs, seven bits at a time.
+(def- w15-v64 ((hi i64) (lo i64)) -> str
+  (if (and (fx= hi 0) (fx< lo 128))
+    (bytes-byte lo)
+    (cat (bytes-byte (fx+ 128 (fxand lo 127)))
+         (w15-v64 (fxshr hi 7) (fxor (fxshr lo 7) (fxshl (fxand hi 127) 25))))))
+(def- w15-v ((n i64)) -> str (w15-v64 0 n))
+(def- w15-uv ((u pw/OtelU64)) -> str
+  (w15-v64 (fxand (pw/otelu64-hi32 u) 4294967295) (fxand (pw/otelu64-lo32 u) 4294967295)))
+(def- w15-msg ((f i64) (body str)) -> str (cat (w15-v (fx+ (fx* f 8) 2)) (w15-v (len body)) body))
+(def- w15-raw ((f i64) (s str)) -> str (if (fx= (len s) 0) "" (w15-msg f s)))
+(def- w15-str ((f i64) (s str)) -> str (w15-raw f (pw/otel-sanitize-utf8 s)))
+(def- w15-f64 ((f i64) (u pw/OtelU64)) -> str (cat (bytes-byte (fx+ (fx* f 8) 1)) (w15-u64 u)))
+(def- w15-u32 ((f i64) (v i64)) -> str (if (and (fx> v 0) (fx<= v 4294967295)) (cat (bytes-byte (fx* f 8)) (w15-v v)) ""))
+(def- w15-f32 ((f i64) (v i64)) -> str (if (fx= v 0) "" (cat (w15-v (fx+ (fx* f 8) 5)) (w15-le 4 v))))
+(def- w15-opt ((has bool) (f i64) (u pw/OtelU64)) -> str (if has (w15-f64 f u) ""))
+
+(def- w15-join ((xs (list str)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (w15-join (cdr xs) (strbuf-push-str! sb (car xs)))))
+(def- (w15-each a) ((f (fn (a) str !pure)) (xs (vec a)) (i i64) (acc (list str))) -> str
+  (if (fx>= i (vec-len xs)) (w15-join (reverse acc) (strbuf-new 64)) (w15-each f xs (fx+ i 1) (cons (funcall f (at xs i)) acc))))
+;; True iff no later attribute has the same key after sanitizing (the last duplicate wins, in place).
+(def- w15-last-p ((k str) (xs (vec pw/OtelAttr)) (j i64)) -> bool
+  (cond ((fx>= j (vec-len xs)) t)
+        ((equal k (pw/otel-sanitize-utf8 (pw/otelattr-key (at xs j)))) nil)
+        (t (w15-last-p k xs (fx+ j 1)))))
+(def- w15-kvs ((f i64) (xs (vec pw/OtelAttr)) (i i64) (acc (list str))) -> str
+  (if (fx>= i (vec-len xs))
+    (w15-join (reverse acc) (strbuf-new 64))
+    (let ((k (pw/otel-sanitize-utf8 (pw/otelattr-key (at xs i)))))
+      (w15-kvs f xs (fx+ i 1)
+        (if (w15-last-p k xs (fx+ i 1)) (cons (w15-msg f (cat (w15-raw 1 k) (w15-msg 2 (w15-any (pw/otelattr-val (at xs i)))))) acc) acc)))))
+(def- w15-any ((v pw/OtelVal)) -> str
+  (match v
+    ((pw/OVStr s) (w15-msg 1 (pw/otel-sanitize-utf8 s)))
+    ((pw/OVBool b) (cat (bytes-byte 16) (bytes-byte (if b 1 0))))
+    ((pw/OVInt64 u) (cat (bytes-byte 24) (w15-uv u)))
+    ((pw/OVDoubleBits u) (w15-f64 4 u))
+    ((pw/OVBytes b) (w15-msg 7 b))
+    ((pw/OVArray xs) (w15-msg 5 (w15-each (lambda ((x pw/OtelVal)) -> str (w15-msg 1 (w15-any x))) xs 0 nil)))
+    ((pw/OVKvList xs) (w15-msg 6 (w15-kvs 1 xs 0 nil)))))
+(def- w15-wrap ((r pw/OtelResource) (s pw/OtelScope) (items str) (ru str) (su str)) -> str
+  (let ((rm (cat (w15-kvs 1 (pw/otelresource-attrs r) 0 nil) (w15-u32 2 (pw/otelresource-dropped-attrs r))))
+        (sm (cat (w15-str 1 (pw/otelscope-name s)) (w15-str 2 (pw/otelscope-version s)) (w15-kvs 3 (pw/otelscope-attrs s) 0 nil)
+                 (w15-u32 4 (pw/otelscope-dropped-attrs s)))))
+    (w15-msg 1 (cat (w15-msg 1 rm) (w15-msg 2 (cat (w15-msg 1 sm) items (w15-str 3 su))) (w15-str 3 ru)))))
+(def- w15-log ((l pw/OtelWireLog)) -> str
+  (w15-msg 2 (cat (w15-f64 1 (pw/otelwirelog-time-ns l)) (w15-u32 2 (pw/otelwirelog-severity-num l)) (w15-str 3 (pw/otelwirelog-severity-text l))
+                  (w15-msg 5 (w15-any (pw/otelwirelog-body l))) (w15-kvs 6 (pw/otelwirelog-attrs l) 0 nil) (w15-u32 7 (pw/otelwirelog-dropped-attrs l))
+                  (w15-f32 8 (pw/otelwirelog-flags l)) (w15-raw 9 (pw/otelwirelog-trace-id l)) (w15-raw 10 (pw/otelwirelog-span-id l))
+                  (w15-f64 11 (pw/otelwirelog-observed-ns l)))))
+(def- w15-event ((e pw/OtelEvent)) -> str
+  (w15-msg 11 (cat (w15-f64 1 (pw/otelevent-time e)) (w15-str 2 (pw/otelevent-name e)) (w15-kvs 3 (pw/otelevent-attrs e) 0 nil) (w15-u32 4 (pw/otelevent-dropped-attrs e)))))
+(def- w15-link ((l pw/OtelLink)) -> str
+  (w15-msg 13 (cat (w15-raw 1 (pw/otellink-trace-id l)) (w15-raw 2 (pw/otellink-span-id l)) (w15-str 3 (pw/otellink-tracestate l)) (w15-kvs 4 (pw/otellink-attrs l) 0 nil)
+                   (w15-u32 5 (pw/otellink-dropped-attrs l)) (w15-f32 6 (fx+ (fxand (pw/otellink-trace-flags l) 255) (if (pw/otellink-remote l) 768 256))))))
+(def- w15-span ((s pw/OtelRawSpan)) -> str
+  (let ((code (pw/otelrawspan-status-code s)) (msg (pw/otelrawspan-status-msg s)) (pid (pw/otelrawspan-parent-span-id s)))
+    (w15-msg 2
+      (cat (w15-raw 1 (pw/otelrawspan-trace-id s)) (w15-raw 2 (pw/otelrawspan-span-id s)) (w15-str 3 (pw/otelrawspan-tracestate s))
+           (if (equal pid (w15-le 8 0)) "" (w15-raw 4 pid)) (w15-str 5 (pw/otelrawspan-name s)) (w15-u32 6 (pw/otelrawspan-span-kind s))
+           (w15-f64 7 (pw/otelrawspan-start-ns s)) (w15-f64 8 (pw/otelrawspan-end-ns s)) (w15-kvs 9 (pw/otelrawspan-attrs s) 0 nil)
+           (w15-u32 10 (pw/otelrawspan-dropped-attrs s)) (w15-each w15-event (pw/otelrawspan-events s) 0 nil) (w15-u32 12 (pw/otelrawspan-dropped-events s))
+           (w15-each w15-link (pw/otelrawspan-links s) 0 nil) (w15-u32 14 (pw/otelrawspan-dropped-links s))
+           (if (and (fx= code 0) (fx= (len msg) 0)) "" (w15-msg 15 (cat (w15-str 2 msg) (w15-u32 3 code))))
+           (w15-f32 16 (fx+ (fxand (pw/otelrawspan-trace-flags s) 255)
+                            (fx+ (if (pw/otelrawspan-has-is-remote s) 256 0) (if (pw/otelrawspan-is-remote s) 512 0))))))))
+(def- w15-head ((f i64) (attrs (vec pw/OtelAttr)) (s pw/OtelU64) (e pw/OtelU64)) -> str
+  (cat (w15-kvs f attrs 0 nil) (w15-f64 2 s) (w15-f64 3 e)))
+(def- w15-num ((p pw/OtelNumberPoint)) -> str
+  (w15-msg 1 (cat (w15-head 7 (pw/otelnumberpoint-attrs p) (pw/otelnumberpoint-start-ns p) (pw/otelnumberpoint-time-ns p))
+                  (w15-f64 (if (pw/otelnumberpoint-is-double p) 4 6) (pw/otelnumberpoint-val p)) (w15-u32 8 (pw/otelnumberpoint-flags p)))))
+(def- w15-hist ((p pw/OtelHistPoint)) -> str
+  (w15-msg 1 (cat (w15-head 9 (pw/otelhistpoint-attrs p) (pw/otelhistpoint-start-ns p) (pw/otelhistpoint-time-ns p)) (w15-f64 4 (pw/otelhistpoint-count p))
+                  (w15-opt (pw/otelhistpoint-has-sum p) 5 (pw/otelhistpoint-sum-bits p)) (w15-raw 6 (w15-each w15-u64 (pw/otelhistpoint-bucket-counts p) 0 nil))
+                  (w15-raw 7 (w15-each w15-u64 (pw/otelhistpoint-bounds-bits p) 0 nil)) (w15-opt (pw/otelhistpoint-has-min p) 11 (pw/otelhistpoint-min-bits p))
+                  (w15-opt (pw/otelhistpoint-has-max p) 12 (pw/otelhistpoint-max-bits p)))))
+(def- w15-zz ((f i64) (v i64)) -> str (w15-u32 f (if (fx< v 0) (fx- (fx* v -2) 1) (fx* v 2))))
+(def- w15-bk ((f i64) (b pw/OtelExpBuckets)) -> str
+  (w15-msg f (cat (w15-zz 1 (pw/otelexpbuckets-offset b)) (w15-raw 2 (w15-each w15-uv (pw/otelexpbuckets-counts b) 0 nil)))))
+(def- w15-exp ((p pw/OtelExpHistPoint)) -> str
+  (w15-msg 1 (cat (w15-head 1 (pw/otelexphistpoint-attrs p) (pw/otelexphistpoint-start-ns p) (pw/otelexphistpoint-time-ns p)) (w15-f64 4 (pw/otelexphistpoint-count p))
+                    (w15-opt (pw/otelexphistpoint-has-sum p) 5 (pw/otelexphistpoint-sum-bits p)) (w15-zz 6 (pw/otelexphistpoint-scale p)) (w15-f64 7 (pw/otelexphistpoint-zero-count p))
+                    (w15-bk 8 (pw/otelexphistpoint-positive p)) (w15-bk 9 (pw/otelexphistpoint-negative p)) (w15-opt (pw/otelexphistpoint-has-min p) 12 (pw/otelexphistpoint-min-bits p))
+                    (w15-opt (pw/otelexphistpoint-has-max p) 13 (pw/otelexphistpoint-max-bits p))
+                    (w15-opt (pw/otel-u64-nonzero-p (pw/otelexphistpoint-zero-threshold-bits p)) 14 (pw/otelexphistpoint-zero-threshold-bits p)))))
+(def- w15-metric ((m pw/OtelWireMetric)) -> str
+  (w15-msg 2 (cat (w15-str 1 (pw/otelwiremetric-name m)) (w15-str 2 (pw/otelwiremetric-description m)) (w15-str 3 (pw/otelwiremetric-unit m))
+    (match (pw/otelwiremetric-data m)
+      ((pw/OMGauge ps) (w15-msg 5 (w15-each w15-num ps 0 nil)))
+      ((pw/OMSum ps tp mono) (w15-msg 7 (cat (w15-each w15-num ps 0 nil) (w15-u32 2 tp) (if mono (w15-u32 3 1) ""))))
+      ((pw/OMHistogram ps tp) (w15-msg 9 (cat (w15-each w15-hist ps 0 nil) (w15-u32 2 tp))))
+      ((pw/OMExpHistogram ps tp) (w15-msg 10 (cat (w15-each w15-exp ps 0 nil) (w15-u32 2 tp))))))))
+
+;; Reference OTEL_RAW_V1 values, attributes, and TLVs.
+(def- w15-rv ((v pw/OtelVal)) -> str
+  (match v
+    ((pw/OVInt64 u) (cat (bytes-byte 1) (w15-u64 u)))
+    ((pw/OVBool b) (cat (bytes-byte 2) (bytes-byte (if b 1 0))))
+    ((pw/OVDoubleBits u) (cat (bytes-byte 3) (w15-u64 u)))
+    ((pw/OVStr s) (w15-tlv 4 s))
+    ((pw/OVBytes s) (w15-tlv 5 s))
+    ((pw/OVArray xs) (cat (bytes-byte 6) (w15-le 2 (vec-len xs)) (w15-each w15-rv xs 0 nil)))
+    ((pw/OVKvList xs) (cat (bytes-byte 7) (w15-ras xs)))))
+(def- w15-tlv ((tag i64) (body str)) -> str (cat (bytes-byte tag) (w15-le 4 (len body)) body))
+(def- w15-tlv-nz ((tag i64) (body str)) -> str (if (equal body "") "" (w15-tlv tag body)))
+(def- w15-ra ((a pw/OtelAttr)) -> str (cat (w15-le 2 (len (pw/otelattr-key a))) (pw/otelattr-key a) (w15-rv (pw/otelattr-val a))))
+(def- w15-ras ((xs (vec pw/OtelAttr))) -> str (cat (w15-le 2 (vec-len xs)) (w15-each w15-ra xs 0 nil)))
+;; Attribute TLVs xs[i..n).
+(def- w15-attlvs ((xs (vec pw/OtelAttr)) (i i64) (n i64)) -> str
+  (if (fx>= i n) "" (cat (w15-tlv 4 (w15-ra (at xs i))) (w15-attlvs xs (fx+ i 1) n))))
+;; Count of leading attributes that go inline: at most 4, in at most 2048 bytes.
+(def- w15-fit ((xs (vec pw/OtelAttr)) (i i64)) -> i64
+  (if (or (fx>= i 4) (fx>= i (vec-len xs)) (fx> (len (w15-attlvs xs 0 (fx+ i 1))) 2048)) i (w15-fit xs (fx+ i 1))))
+(def- w15-rawspan ((s pw/OtelRawSpan)) -> str
+  (let* ((as (pw/otelrawspan-attrs s)) (ic (w15-fit as 0)) (inl (w15-attlvs as 0 ic))
+         (evs (w15-each (lambda ((e pw/OtelEvent)) -> str
+                (w15-tlv 5 (cat (w15-u64 (pw/otelevent-time e)) (w15-le 2 (len (pw/otelevent-name e))) (pw/otelevent-name e) (w15-le 2 (pw/otelevent-dropped-attrs e))
+                                (w15-ras (pw/otelevent-attrs e))))) (pw/otelrawspan-events s) 0 nil))
+         (lks (w15-each (lambda ((l pw/OtelLink)) -> str
+                (w15-tlv 6 (cat (pw/otellink-trace-id l) (pw/otellink-span-id l) (bytes-byte (pw/otellink-trace-flags l)) (bytes-byte (if (pw/otellink-remote l) 1 0))
+                                (w15-le 2 (len (pw/otellink-tracestate l))) (pw/otellink-tracestate l) (w15-le 2 (pw/otellink-dropped-attrs l)) (w15-ras (pw/otellink-attrs l)))))
+                (pw/otelrawspan-links s) 0 nil))
+         (dyn (cat (w15-tlv-nz 2 (pw/otelrawspan-status-msg s)) (w15-tlv-nz 3 (pw/otelrawspan-tracestate s)) (w15-attlvs as ic (vec-len as)) evs lks))
+         (fl (fx+ (fx+ (pw/otelrawspan-trace-flags s) (fx+ (if (pw/otelrawspan-has-is-remote s) 256 0) (if (pw/otelrawspan-is-remote s) 512 0)))
+                  (fx+ (fx* (pw/otelrawspan-span-kind s) 65536) (fx+ (fx* (pw/otelrawspan-status-code s) 524288) (fx* ic 16777216))))))
+    (cat "OTR1" (w15-le 4 fl) (pw/otelrawspan-trace-id s) (pw/otelrawspan-span-id s) (pw/otelrawspan-parent-span-id s) (w15-u64 (pw/otelrawspan-start-ns s)) (w15-u64 (pw/otelrawspan-end-ns s))
+         (w15-le 2 (pw/otelrawspan-dropped-attrs s)) (w15-le 2 (pw/otelrawspan-dropped-events s)) (w15-le 2 (pw/otelrawspan-dropped-links s)) (w15-le 2 (vec-len (pw/otelrawspan-events s)))
+         (w15-le 4 (len (pw/otelrawspan-name s))) (w15-le 4 (len inl)) (w15-le 4 (len dyn)) (w15-le 4 0) (pw/otelrawspan-name s) inl dyn)))
+
+;; Deterministic generator: every choice is a pure hash of (seed, slot).
+(def- w15-h ((s i64) (k i64)) -> i64
+  (let ((x (fxand (fx* (fx+ (fx* s 31337) (fx+ k 1)) 1103515245) 1125899906842623)))
+    (fxand (fxxor x (fxshr x 17)) 1073741823)))
+(def- w15-n ((s i64) (k i64) (n i64)) -> i64 (mod (w15-h s k) n))
+(def- w15-lens () -> (vec i64) (vec 0 1 2 3 5 7 8 13 16 21 28 29 57 59 60 61 113 119 120 121 122 123 125 126 127 128 200 300))
+(def- w15-lims () -> (vec i64)
+  (vec 0 0 0 1 7 8 100 127 128 1023 1024 16383 16384 131071 131072 2097151 2097152 16777215 16777216 268435455 268435456 2147483647 2147483648 4294967295))
+(def- w15-fill ((s i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (w15-fill s (fx+ i 1) n (strbuf-push-byte! sb (fx+ 97 (w15-n s i 26))))))
+(def- w15-s ((s i64)) -> str
+  (let* ((b (w15-fill s 0 (at (w15-lens) (w15-n s 1 28)) (strbuf-new 304))))
+    (case (w15-n s 2 9) (0 (cat b (bytes-byte (fx+ 128 (w15-n s 3 128))))) (1 (cat b (bytes-byte 195) (bytes-byte 169))) (else b))))
+(def- w15-u ((s i64)) -> pw/OtelU64 (pw/make-otelu64 (at (w15-lims) (w15-n s 4 24)) (at (w15-lims) (w15-n s 5 24))))
+(def- (w15-tab a) ((f (fn (i64) a !pure)) (s i64) (i i64) (dst (!vec a))) -> (vec a)
+  (if (fx>= i (vec-len dst)) dst (w15-tab f s (fx+ i 1) (put dst i (funcall f (w15-h s (fx+ i 900)))))))
+(def- w15-val ((s i64) (d i64)) -> pw/OtelVal
+  (case (w15-n s 6 (if (fx> d 0) 11 8))
+    ((0 1) (pw/OVStr (w15-s s))) ((2 3) (pw/OVInt64 (w15-u s))) (4 (pw/OVInt64 (pw/make-otelu64 0 (w15-n s 7 300)))) (5 (pw/OVBool (fx= (w15-n s 7 2) 0)))
+    (6 (pw/OVDoubleBits (w15-u s))) (7 (pw/OVBytes (w15-s s)))
+    (8 (pw/OVArray (w15-tab (lambda ((x i64)) -> pw/OtelVal (w15-val x (fx- d 1))) s 0 (vec-make (w15-n s 8 5) (pw/OVBool nil)))))
+    (else (pw/OVKvList (w15-attrs s (w15-n s 8 6) (fx- d 1))))))
+;; Raw attribute keys hold at most 256 bytes.
+(def- w15-ks ((k str)) -> str (if (fx> (len k) 256) (sub k 0 256) k))
+(def- w15-attrs ((s i64) (n i64) (d i64)) -> (vec pw/OtelAttr)
+  (w15-tab (lambda ((x i64)) -> pw/OtelAttr
+             (pw/make-otelattr (case (w15-n x 9 9) (0 "") (1 (w15-ks (w15-s x))) ((2 3) (cat "dup" (str (w15-n x 10 3)))) (else (cat "key." (str (w15-n x 10 9999))))) (w15-val x d)))
+    s 0 (vec-make n (pw/make-otelattr "" (pw/OVBool nil)))))
+(def- w15-as ((s i64)) -> (vec pw/OtelAttr) (w15-attrs s (at (vec 0 0 1 2 3 4 5 8 9 12 17 18) (w15-n s 11 12)) 3))
+(def- w15-i ((s i64) (k i64)) -> i64 (at (vec 0 0 0 1 127 128 65535 4294967295 4294967296 -1) (w15-n s k 10)))
+(def- w15-us ((s i64)) -> (vec pw/OtelU64) (w15-tab w15-u s 0 (vec-make (at (vec 0 1 2 15 16 40) (w15-n s 12 6)) (pw/make-otelu64 0 0))))
+(def- w15-b ((s i64) (k i64)) -> bool (fx= (w15-n s k 2) 0))
+(def- w15-gev ((s i64)) -> pw/OtelEvent (pw/make-otelevent (w15-u s) (w15-s s) (w15-n s 13 65536) (w15-attrs s (w15-n s 14 4) 2)))
+(def- w15-glk ((s i64)) -> pw/OtelLink
+  (pw/make-otellink (cat (w15-le 8 (w15-h s 15)) "abcdefgh") (cat "x" (w15-le 7 (w15-h s 16))) (w15-n s 17 256) (w15-b s 18) (if (w15-b s 19) "" "rojo=00f067aa0ba902b7")
+    (w15-n s 20 65536) (w15-attrs s (w15-n s 21 4) 2)))
+(def- w15-gsp ((s i64)) -> pw/OtelRawSpan
+  (let ((rem (w15-b s 22)))
+    (pw/make-otelrawspan (cat (w15-le 8 (w15-h s 23)) "abcdefgh") (cat "x" (w15-le 7 (w15-h s 24))) (if (w15-b s 25) (w15-le 8 0) "parent-1") (w15-n s 26 256) rem (and rem (w15-b s 27))
+      (w15-n s 28 6) (w15-n s 29 3) (if (w15-b s 30) "" (w15-s (w15-h s 31))) (if (w15-b s 32) "" "congo=t61rcWkgMzE") (w15-s s) (w15-u s) (w15-u (w15-h s 33))
+      (w15-n s 34 65536) (w15-n s 35 65536) (w15-n s 36 65536) (w15-attrs s (w15-n s 37 8) 2)
+      (w15-tab w15-gev s 0 (vec-make (w15-n s 38 3) (pw/make-otelevent (wave8-u 0 0) "" 0 (vec))))
+      (w15-tab w15-glk s 0 (vec-make (w15-n s 39 3) (pw/make-otellink "" "" 0 nil "" 0 (vec)))))))
+(def- w15-glog ((s i64)) -> pw/OtelWireLog
+  (pw/make-otelwirelog (w15-u s) (w15-u (w15-h s 40)) (w15-i s 41) (if (w15-b s 42) "" (w15-s s)) (w15-val s 4) (w15-as (w15-h s 43)) (w15-i s 44) (w15-n s 45 3)
+    (if (w15-b s 46) "" "0123456789abcdef") (if (w15-b s 47) "" "01234567")))
+(def- w15-gnum ((s i64)) -> pw/OtelNumberPoint
+  (pw/make-otelnumberpoint (w15-as s) (w15-u s) (w15-u (w15-h s 48)) (w15-b s 49) (w15-u (w15-h s 50)) (w15-i s 51)))
+(def- w15-ghist ((s i64)) -> pw/OtelHistPoint
+  (pw/make-otelhistpoint (w15-as s) (w15-u s) (w15-u (w15-h s 52)) (w15-u (w15-h s 53)) (w15-b s 54) (w15-u (w15-h s 55)) (w15-us s) (w15-us (w15-h s 56)) (w15-b s 57) (w15-u (w15-h s 58))
+    (w15-b s 59) (w15-u (w15-h s 60))))
+(def- w15-gbk ((s i64)) -> pw/OtelExpBuckets (pw/make-otelexpbuckets (at (vec 0 1 -1 63 64 -64 -65 2147483647 -2147483648) (w15-n s 61 9)) (w15-us s)))
+(def- w15-gexp ((s i64)) -> pw/OtelExpHistPoint
+  (pw/make-otelexphistpoint (w15-as s) (w15-u s) (w15-u (w15-h s 62)) (w15-u (w15-h s 63)) (w15-b s 64) (w15-u (w15-h s 65)) (fx- (w15-n s 66 31) 10) (w15-u (w15-h s 67)) (w15-u (w15-h s 68))
+    (w15-gbk s) (w15-gbk (w15-h s 69)) (w15-b s 70) (w15-u (w15-h s 71)) (w15-b s 72) (w15-u (w15-h s 73))))
+(def- w15-gmet ((s i64)) -> pw/OtelWireMetric
+  (let ((n (w15-n s 74 4)))
+    (pw/make-otelwiremetric (w15-s s) (if (w15-b s 75) "" (w15-s (w15-h s 76))) (if (w15-b s 77) "" "ms")
+      (case (w15-n s 78 4)
+        (0 (pw/OMGauge (w15-tab w15-gnum s 0 (vec-make n (w15-gnum 0)))))
+        (1 (pw/OMSum (w15-tab w15-gnum s 0 (vec-make n (w15-gnum 0))) (w15-i s 79) (w15-b s 80)))
+        (2 (pw/OMHistogram (w15-tab w15-ghist s 0 (vec-make n (w15-ghist 0))) (w15-n s 79 3)))
+        (else (pw/OMExpHistogram (w15-tab w15-gexp s 0 (vec-make n (w15-gexp 0))) (w15-n s 79 3)))))))
+
+;; Compare production output with the reference for one seed: metrics, logs, both trace entry points, and raw records.
+(def- w15-one ((s i64)) -> i64
+  (let* ((r (pw/make-otelresource (w15-as (w15-h s 81)) (w15-i s 82))) (sc (pw/make-otelscope (w15-s s) (if (w15-b s 83) "" "1.2") (w15-as (w15-h s 84)) (w15-i s 85)))
+         (ru (if (w15-b s 86) "" (w15-s (w15-h s 87)))) (su (if (w15-b s 88) "" "https://opentelemetry.io/schemas/1.4.0")) (n (w15-n s 89 4)) (lb (str s))
+         (ms (w15-tab w15-gmet s 0 (vec-make n (w15-gmet 0)))) (ls (w15-tab w15-glog s 0 (vec-make n (w15-glog 0)))) (ss (w15-tab w15-gsp s 0 (vec-make n (w15-gsp 0))))
+         (sp (w15-gsp s)) (big (pw/make-otelrawspan "0123456789abcdef" "01234567" "" 0 nil nil 7 (w15-i s 90) (w15-s s) "" (w15-s s) (w15-u s) (w15-u s) 0 0 0 (w15-as s) (vec) (vec)))
+         (env (pw/otel-pb-trace-env-new r sc su)) (f (pw/otel-pb-encode-span-field sp))
+         (raw (match (pw/otel-raw-v1-encode sp) ((res/Ok x) x) ((res/Err e) e)))
+         (c (chk (cat "w15 metrics " lb) (equal (pw/otel-pb-encode-metrics-request-ex r sc ms ru su) (w15-wrap r sc (w15-each w15-metric ms 0 nil) ru su))))
+         (c (fx+ c (chk (cat "w15 logs " lb) (equal (pw/otel-pb-encode-logs-request-ex r sc ls ru su) (w15-wrap r sc (w15-each w15-log ls 0 nil) ru su)))))
+         (c (fx+ c (chk (cat "w15 trace " lb) (equal (pw/otel-pb-encode-trace-request-ex r sc ss ru su) (w15-wrap r sc (w15-each w15-span ss 0 nil) ru su)))))
+         (c (fx+ c (chk (cat "w15 span field " lb) (and (equal f (w15-span sp)) (equal (pw/otel-pb-encode-span-field big) (w15-span big))))))
+         (c (fx+ c (chk (cat "w15 trace env " lb) (and (equal (pw/otel-pb-trace-env-wrap env f) (w15-wrap r sc f su su))
+                                                       (fx= (pw/otel-pb-trace-env-size env (len f)) (len (w15-wrap r sc f su su)))))))
+         (c (fx+ c (chk (cat "w15 raw encode " lb) (equal raw (w15-rawspan sp))))))
+    (fx+ c (chk (cat "w15 raw decode " lb) (match (pw/otel-raw-v1-decode raw) ((res/Ok x) (equal x sp)) ((res/Err _) nil))))))
+(def- w15-loop ((i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (w15-loop (fx+ i 1) n (fx+ acc (w15-one i)))))
+
+(def- w15-nest ((n i64) (v pw/OtelVal)) -> pw/OtelVal
+  (if (fx= n 0) v (w15-nest (fx- n 1) (if (fx= (fxand n 1) 0) (pw/OVArray (vec v)) (pw/OVKvList (vec (pw/make-otelattr "k" v)))))))
+(def- w15-lg ((b pw/OtelVal)) -> (vec pw/OtelWireLog)
+  (vec (pw/make-otelwirelog (pw/make-otelu64 -1 -1) (pw/make-otelu64 4294967296 4294967297) 4294967296 "" b (vec) -1 -1 "" "")))
+(def- w15-raw-bad-p ((r str)) -> bool (err-eq-str (pw/otel-raw-v1-decode r) "malformed-otel-raw-v1"))
+;; True iff a span with one link encodes with these dropped counts, trace flags, start limbs, link flags, and link dropped count.
+(def- w15-enc-ok-p ((da i64) (de i64) (dl i64) (tf i64) (hi i64) (lo i64) (lf i64) (ld i64)) -> bool
+  (ok-p (pw/otel-raw-v1-encode
+          (pw/make-otelrawspan "0123456789abcdef" "01234567" "01234567" tf nil nil 1 0 "" "" "op" (wave8-u hi lo) (wave8-u 0 1) da de dl (vec) (vec)
+            (vec (pw/make-otellink "fedcba9876543210" "76543210" lf nil "" ld (vec)))))))
+;; Replace the n bytes of r at p with s.
+(def- w15-poke ((r str) (p i64) (s str)) -> str (cat (sub r 0 p) s (sub r (fx+ p (len s)) (len r))))
+;; True iff a record whose one attribute value loses its last c bytes, with every length field adjusted, fails closed.
+(def- w15-short-p ((v pw/OtelVal) (c i64)) -> bool
+  (match (pw/otel-raw-v1-encode
+           (pw/make-otelrawspan "0123456789abcdef" "01234567" "01234567" 1 nil nil 1 0 "" "" "op" (wave8-u 0 1) (wave8-u 0 1) 0 0 0 (vec (pw/make-otelattr "k" v)) (vec) (vec)))
+    ((res/Err e) (error e))
+    ((res/Ok r)
+     (let ((n (len r)))
+       (and (not (w15-raw-bad-p r)) (w15-raw-bad-p (w15-poke (w15-poke (sub r 0 (fx- n c)) 68 (w15-le 4 (fx- (fx- n 82) c))) 83 (w15-le 4 (fx- (fx- n 87) c)))))))))
+(def- w15-cuts ((r str) (n i64)) -> bool (cond ((fx< n 0) t) ((w15-raw-bad-p (sub r 0 n)) (w15-cuts r (fx- n 1))) (t nil)))
+
+;; Reference parity over generated shapes, dirty limbs, deep nesting, and fail-closed raw headers.
+(def- test-wave15 () -> i64
+  (let* ((c (w15-loop 0 220 0)) (r0 (pw/make-otelresource (vec) 0)) (s0 (pw/make-otelscope "" "" (vec) 0))
+         (dirty (vec (pw/make-otelu64 -1 -1) (pw/make-otelu64 4294967296 4294967297) (pw/make-otelu64 -4294967296 1152921504606846975) (pw/make-otelu64 1152921504606846975 -5)))
+         (dv (pw/OVArray (w15-tab (lambda ((x i64)) -> pw/OtelVal (if (w15-b x 1) (pw/OVInt64 (at dirty (w15-n x 2 4))) (pw/OVDoubleBits (at dirty (w15-n x 2 4))))) 5 0 (vec-make 24 (pw/OVBool t)))))
+         (c (fx+ c (chk "w15 dirty limbs" (equal (pw/otel-pb-encode-logs-request r0 s0 (w15-lg dv) "") (w15-wrap r0 s0 (w15-each w15-log (w15-lg dv) 0 nil) "" "")))))
+         (dp (pw/make-otelexphistpoint (vec) (at dirty 0) (at dirty 1) (at dirty 2) t (at dirty 3) 0 (at dirty 0) (at dirty 1) (pw/make-otelexpbuckets 0 dirty) (pw/make-otelexpbuckets 0 (vec)) t (at dirty 2) t (at dirty 3)))
+         (dm (vec (pw/make-otelwiremetric "" "" "" (pw/OMExpHistogram (vec dp) 0))))
+         (c (fx+ c (chk "w15 dirty metric" (equal (pw/otel-pb-encode-metrics-request r0 s0 dm "") (w15-wrap r0 s0 (w15-each w15-metric dm 0 nil) "" "")))))
+         (deep (w15-lg (w15-nest 60 (pw/OVStr "leaf"))))
+         (c (fx+ c (chk "w15 deep nesting" (equal (pw/otel-pb-encode-logs-request r0 s0 deep "") (w15-wrap r0 s0 (w15-each w15-log deep 0 nil) "" "")))))
+         (c (fx+ c (chk "w15 deep nesting 130" (fx= (len (pw/otel-pb-encode-logs-request r0 s0 (w15-lg (w15-nest 130 (pw/OVStr "leaf"))) "")) 1167))))
+         (c (fx+ c (chk "w15 raw encode bounds accepted"
+                     (and (w15-enc-ok-p 0 0 0 0 0 0 0 0) (w15-enc-ok-p 65535 65535 65535 255 4294967295 4294967295 255 65535)))))
+         (c (fx+ c (chk "w15 raw encode bounds rejected"
+                     (not (or (w15-enc-ok-p 65536 0 0 0 0 0 0 0) (w15-enc-ok-p 0 65536 0 0 0 0 0 0) (w15-enc-ok-p 0 0 65536 0 0 0 0 0) (w15-enc-ok-p -1 0 0 0 0 0 0 0)
+                              (w15-enc-ok-p 0 -1 0 0 0 0 0 0) (w15-enc-ok-p 0 0 -1 0 0 0 0 0) (w15-enc-ok-p 0 0 0 256 0 0 0 0) (w15-enc-ok-p 0 0 0 512 0 0 0 0) (w15-enc-ok-p 0 0 0 -1 0 0 0 0) (w15-enc-ok-p 131072 0 0 0 0 0 0 0)
+                              (w15-enc-ok-p 0 0 0 0 4294967296 0 0 0) (w15-enc-ok-p 0 0 0 0 0 4294967296 0 0) (w15-enc-ok-p 0 0 0 0 -1 0 0 0) (w15-enc-ok-p 0 0 0 0 0 -1 0 0)
+                              (w15-enc-ok-p 0 0 0 0 0 0 256 0) (w15-enc-ok-p 0 0 0 0 0 0 -1 0) (w15-enc-ok-p 0 0 0 0 0 0 0 65536) (w15-enc-ok-p 0 0 0 0 0 0 0 -1))))))
+         (iv (pw/OVInt64 (wave8-u 1 2))) (dv8 (pw/OVDoubleBits (wave8-u 1 2)))
+         (c (fx+ c (chk "w15 raw truncated values"
+                     (and (w15-short-p iv 1) (w15-short-p iv 8) (w15-short-p iv 9) (w15-short-p dv8 1) (w15-short-p (pw/OVBool t) 1) (w15-short-p (pw/OVStr "ab") 1)
+                          (w15-short-p (pw/OVStr "") 1) (w15-short-p (pw/OVBytes "ab") 2) (w15-short-p (pw/OVArray (vec iv)) 1) (w15-short-p (pw/OVArray (vec)) 1)
+                          (w15-short-p (pw/OVKvList (vec (pw/make-otelattr "n" dv8))) 1) (w15-short-p (pw/OVKvList (vec)) 1)))))
+         (good (match (pw/otel-raw-v1-encode (w15-gsp 8)) ((res/Ok x) x) ((res/Err e) e)))
+         (c (fx+ c (chk "w15 raw truncations" (and (not (w15-raw-bad-p good)) (w15-cuts good (fx- (len good) 1))))))
+         (c (fx+ c (chk "w15 raw magic" (and (w15-raw-bad-p (w15-poke good 0 "o")) (w15-raw-bad-p (w15-poke good 3 "2"))))))
+         (z8 (w15-le 8 0))
+         (c (fx+ c (chk "w15 raw zero ids" (and (w15-raw-bad-p (w15-poke (w15-poke good 8 z8) 16 z8)) (w15-raw-bad-p (w15-poke good 24 z8))))))
+         (c (fx+ c (chk "w15 raw half-zero trace id" (not (or (w15-raw-bad-p (w15-poke good 8 z8)) (w15-raw-bad-p (w15-poke good 16 z8))))))))
+    c))
+
 (def main () -> str
   (let* ((n1 (test-proto-json))
          (n2 (test-metrics))
@@ -663,5 +933,6 @@
          (n4 (test-context))
          (n5 (test-sdk-and-http))
          (n6 (fx+ (test-wave8-keys) (fx+ (test-wave8-collect) (test-wave8-goldens))))
-         (tot (fx+ (fx+ n1 n2) (fx+ (fx+ n3 n4) (fx+ n5 n6)))))
+         (n7 (test-wave15))
+         (tot (fx+ (fx+ n1 n2) (fx+ (fx+ n3 n4) (fx+ n5 (fx+ n6 n7))))))
     (cat "OTEL_SDK_PERF_REGRESS checks=" (str tot) " ALL_TESTS_PASSED")))

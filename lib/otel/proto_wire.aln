@@ -238,6 +238,9 @@
   (def- (raw-err a) () -> (res/Result a str)
     (res/Err "malformed-otel-raw-v1"))
 
+  ;; Placeholder attribute for failed decodes and for vectors about to be filled.
+  (def- no-attr () -> OtelAttr (cons "" (OVBool nil)))
+
   ;; True iff every byte in s[off..off+n) is zero.
   (def- all-zero-bytes-p ((s str) (off i64) (end i64)) -> bool
     (cond
@@ -251,7 +254,7 @@
 
   ;; Push a 64-bit OtelU64 in little-endian byte order into sb.
   (def- push-u64-le ((sb !strbuf) (u OtelU64)) -> !strbuf
-    (pw/put-u32 (pw/put-u32 sb (otelu64-lo32 u)) (otelu64-hi32 u)))
+    (strbuf-push-u32! (strbuf-push-u32! sb (otelu64-lo32 u)) (otelu64-hi32 u)))
 
   ;; Decode one recursive val_tag value in s[pos..lim) enforcing depth <= 8 and nodes <= 256.
   ;; Returns (values ok val next-pos next-nodes).
@@ -262,23 +265,21 @@
             (p1 (fx+ pos 1))
             (n1 (fx+ nodes 1)))
         (case tag
-          (1 (if (fx> (fx+ p1 8) lim) (values nil (OVBool nil) p1 n1)
-               (values t (OVInt64 (rd-u64-le s p1)) (fx+ p1 8) n1)))
+          ((1 3)
+           (if (fx> (fx+ p1 8) lim) (values nil (OVBool nil) p1 n1)
+             (let ((u (rd-u64-le s p1)))
+               (values t (if (fx= tag 1) (OVInt64 u) (OVDoubleBits u)) (fx+ p1 8) n1))))
           (2 (if (fx>= p1 lim) (values nil (OVBool nil) p1 n1)
                (let ((bv (byte s p1)))
                  (if (or (fx= bv 0) (fx= bv 1))
                    (values t (OVBool (fx= bv 1)) (fx+ p1 1) n1)
                    (values nil (OVBool nil) p1 n1)))))
-          (3 (if (fx> (fx+ p1 8) lim) (values nil (OVBool nil) p1 n1)
-               (values t (OVDoubleBits (rd-u64-le s p1)) (fx+ p1 8) n1)))
-          (4 (if (fx> (fx+ p1 4) lim) (values nil (OVBool nil) p1 n1)
-               (let* ((slen (bytes-u32-at s p1)) (p2 (fx+ p1 4)) (p3 (fx+ p2 slen)))
-                 (if (fx> p3 lim) (values nil (OVBool nil) p1 n1)
-                   (values t (OVStr (sub s p2 p3)) p3 n1)))))
-          (5 (if (fx> (fx+ p1 4) lim) (values nil (OVBool nil) p1 n1)
-               (let* ((blen (bytes-u32-at s p1)) (p2 (fx+ p1 4)) (p3 (fx+ p2 blen)))
-                 (if (fx> p3 lim) (values nil (OVBool nil) p1 n1)
-                   (values t (OVBytes (sub s p2 p3)) p3 n1)))))
+          ((4 5)
+           (if (fx> (fx+ p1 4) lim) (values nil (OVBool nil) p1 n1)
+             (let* ((slen (bytes-u32-at s p1)) (p2 (fx+ p1 4)) (p3 (fx+ p2 slen)))
+               (if (fx> p3 lim) (values nil (OVBool nil) p1 n1)
+                 (let ((x (sub s p2 p3)))
+                   (values t (if (fx= tag 4) (OVStr x) (OVBytes x)) p3 n1))))))
           (6 (if (or (fx>= depth 8) (fx> (fx+ p1 2) lim))
                (values nil (OVBool nil) p1 n1)
                (let ((cnt (bytes-u16-at s p1)))
@@ -291,7 +292,7 @@
                  (if (fx> (fx+ n1 cnt) 256)
                    (values nil (OVBool nil) p1 n1)
                    (dec-val-kvl s (fx+ p1 2) lim (fx+ depth 1) n1 0 cnt
-                     (vec-make cnt (make-otelattr "" (OVBool nil))))))))
+                     (vec-make cnt (no-attr)))))))
           (else (values nil (OVBool nil) pos nodes))))))
 
   ;; Decode cnt recursive array elements into acc.
@@ -320,24 +321,23 @@
              (bind ((ok bool) (v OtelVal) (p3 i64) (n2 i64)) (dec-val s p2 lim depth nodes)
                (if (not ok)
                  (values nil (OVBool nil) p3 n2)
-                 (dec-val-kvl s p3 lim depth n2 (fx+ i 1) cnt (put acc i (make-otelattr k v)))))))))))
+                 (dec-val-kvl s p3 lim depth n2 (fx+ i 1) cnt (put acc i (cons k v)))))))))))
 
   ;; Decode one bare attribute body (klen: u16-le, key, val_tag, val_payload) enforcing <= 4096 B per value.
   (def- dec-bare-attr ((s str) (pos i64) (end i64)) -> (values bool OtelAttr i64)
-    (let ((dummy (make-otelattr "" (OVBool nil))))
-      (if (fx> (fx+ pos 2) end)
-        (values nil dummy pos)
-        (let* ((klen (bytes-u16-at s pos))
-               (p1 (fx+ pos 2))
-               (p2 (fx+ p1 klen)))
-          (if (or (fx> klen 256) (fx> p2 end))
-            (values nil dummy pos)
-            (let* ((k (sub s p1 p2))
-                   (vlim (let ((cap (fx+ p2 4096))) (if (fx< cap end) cap end))))
-              (bind ((ok bool) (v OtelVal) (p3 i64) (_n i64)) (dec-val s p2 vlim 0 0)
-                (if (or (not ok) (fx> (fx- p3 p2) 4096))
-                  (values nil dummy p3)
-                  (values t (make-otelattr k v) p3)))))))))
+    (if (fx> (fx+ pos 2) end)
+      (values nil (no-attr) pos)
+      (let* ((klen (bytes-u16-at s pos))
+             (p1 (fx+ pos 2))
+             (p2 (fx+ p1 klen)))
+        (if (or (fx> klen 256) (fx> p2 end))
+          (values nil (no-attr) pos)
+          (let* ((k (sub s p1 p2))
+                 (vlim (let ((cap (fx+ p2 4096))) (if (fx< cap end) cap end))))
+            (bind ((ok bool) (v OtelVal) (p3 i64) (_n i64)) (dec-val s p2 vlim 0 0)
+              (if (or (not ok) (fx> (fx- p3 p2) 4096))
+                (values nil (no-attr) p3)
+                (values t (cons k v) p3))))))))
 
   ;; Decode cnt bare attributes in s[pos..end) into a vector, requiring exact end consumption.
   (def- dec-bare-attrs ((s str) (pos i64) (end i64) (i i64) (cnt i64) (acc (!vec OtelAttr)))
@@ -389,7 +389,7 @@
             (if (fx> ac 128)
               (raw-err)
               (bind ((ok bool) (attrs (vec OtelAttr)) (_p i64))
-                    (dec-bare-attrs s ap p2 0 ac (vec-make ac (make-otelattr "" (OVBool nil))))
+                    (dec-bare-attrs s ap p2 0 ac (vec-make ac (no-attr)))
                 (if ok (res/Ok (make-otelevent tm nm da attrs)) (raw-err)))))))))
 
   ;; Decode one 0x06 link TLV payload in s[p1..p2).
@@ -418,7 +418,7 @@
                ((fx> ac 128) (raw-err))
                (t
                 (bind ((ok bool) (attrs (vec OtelAttr)) (_p i64))
-                      (dec-bare-attrs s ap p2 0 ac (vec-make ac (make-otelattr "" (OVBool nil))))
+                      (dec-bare-attrs s ap p2 0 ac (vec-make ac (no-attr)))
                   (if ok (res/Ok (make-otellink tid sid fl (fx= rm 1) ts da attrs)) (raw-err)))))))))))
 
   ;; Accumulated dynamic TLV parse state.
@@ -493,7 +493,7 @@
   ;; Strictly decode an OTEL_RAW_V1 binary record, failing closed on any header, flag, ID, count, or TLV violation.
   (def otel-raw-v1-decode ((raw str)) -> (res/Result OtelRawSpan str)
     (let ((n (string-length raw)))
-      (if (or (fx< n 80) (not (equal (sub raw 0 4) "OTR1")))
+      (if (or (fx< n 80) (not (fx= (bytes-u32-at raw 0) 827479119)))
         (raw-err)
         (let* ((fl (bytes-u32-at raw 4))
                (tflags (fxand fl 255))
@@ -512,8 +512,7 @@
                (rsv (bytes-u32-at raw 76)))
           (cond
             ((not (rg/raw-hdr-ok-p fl rsv nlen ilen dlen n)) (raw-err))
-            ((all-zero-bytes-p raw 8 24) (raw-err))
-            ((all-zero-bytes-p raw 24 32) (raw-err))
+            ((or (u64= (u64-or (bytes-u64-at raw 8) (bytes-u64-at raw 16)) 0) (u64= (bytes-u64-at raw 24) 0)) (raw-err))
             (t
              (let* ((name-end (fx+ 80 nlen))
                     (inl-end (fx+ name-end ilen)))
@@ -538,11 +537,13 @@
                                 (rd-u64-le raw 40) (rd-u64-le raw 48)
                                 dattrs devs dlks
                                 (rev-list-to-vec (dynacc-attrs st) (fx- ac 1)
-                                  (vec-make ac (make-otelattr "" (OVBool nil))))
-                                (rev-list-to-vec (dynacc-events st) (fx- evc 1)
-                                  (vec-make evc (make-otelevent (otel-u64-zero) "" 0 (vec))))
-                                (rev-list-to-vec (dynacc-links st) (fx- lkc 1)
-                                  (vec-make lkc (make-otellink "" "" 0 nil "" 0 (vec))))))))))))))))))))
+                                  (vec-make ac (no-attr)))
+                                (if (fx= evc 0) (vec)
+                                  (rev-list-to-vec (dynacc-events st) (fx- evc 1)
+                                    (vec-make evc (make-otelevent (otel-u64-zero) "" 0 (vec)))))
+                                (if (fx= lkc 0) (vec)
+                                  (rev-list-to-vec (dynacc-links st) (fx- lkc 1)
+                                    (vec-make lkc (make-otellink "" "" 0 nil "" 0 (vec)))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. OTEL_RAW_V1 Pure Encoder (Round-Trip & Vector Construction)
@@ -591,12 +592,11 @@
             (if (not ok) (values nil n2 b2) (check-raw-kvl xs (fx+ i 1) n depth n2 b2)))))))
 
   ;; True iff v fits in an unsigned 16-bit integer [0, 65535].
-  (def- u16-ok-p ((v i64)) -> bool (and (fx>= v 0) (fx<= v 65535)))
+  (def- u16-ok-p ((v i64)) -> bool (fx= (fxand v -65536) 0))
 
   ;; True iff both limbs of OtelU64 lie in unsigned 32-bit range [0, 4294967295].
   (def- u64-limbs-ok-p ((u OtelU64)) -> bool
-    (let ((hi (otelu64-hi32 u)) (lo (otelu64-lo32 u)))
-      (and (fx>= hi 0) (fx<= hi 4294967295) (fx>= lo 0) (fx<= lo 4294967295))))
+    (fx= (fxand (fxor (otelu64-hi32 u) (otelu64-lo32 u)) -4294967296) 0))
 
   ;; Validate one attribute and return (values ok bare-encoded-byte-len).
   (def- measure-raw-attr ((a OtelAttr)) -> (values bool i64)
@@ -669,7 +669,7 @@
              (fixed (fx+ 37 (string-length ts))))
         (if (or (not (fx= (string-length tid) 16)) (not (fx= (string-length sid) 8))
                 (all-zero-bytes-p tid 0 16) (all-zero-bytes-p sid 0 8)
-                (fx< tfl 0) (fx> tfl 255) (not (u16-ok-p da))
+                (not (fx= (fxand tfl -256) 0)) (not (u16-ok-p da))
                 (fx> (string-length ts) 512) (and (fx> (string-length ts) 0) (not (ctx/otel-tracestate-valid-strict-p ts)))
                 (fx> (vec-len attrs) 128) (fx> fixed rem))
           (values nil acc)
@@ -679,80 +679,64 @@
               (let ((tlen (fx+ fixed ab)))
                 (measure-dyn-link-tlvs xs (fx+ i 1) n (fx- rem tlen) (fx+ acc tlen)))))))))
 
+  ;; Open a (tag: u8, len: u32-le) TLV envelope.
+  (def- push-tlv-hdr ((sb !strbuf) (tag i64) (n i64)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-byte! sb tag) n))
+
+  ;; Append a string in a TLV envelope.
+  (def- push-raw-tlv ((sb !strbuf) (tag i64) (body str)) -> !strbuf
+    (strbuf-push-str! (push-tlv-hdr sb tag (string-length body)) body))
+
   ;; Encode a pre-validated OtelVal in OTEL_RAW_V1 format directly into sb.
   (def- enc-raw-val ((sb !strbuf) (v OtelVal)) -> !strbuf
     (match v
-      ((OVInt64 u) (push-u64-le (strbuf-push-byte! sb 1) u))
-      ((OVBool b) (strbuf-push-byte! (strbuf-push-byte! sb 2) (if b 1 0)))
-      ((OVDoubleBits u) (push-u64-le (strbuf-push-byte! sb 3) u))
-      ((OVStr s) (strbuf-push-str! (pw/put-u32 (strbuf-push-byte! sb 4) (string-length s)) s))
-      ((OVBytes b) (strbuf-push-str! (pw/put-u32 (strbuf-push-byte! sb 5) (string-length b)) b))
+      ((OVInt64 u) (pb-fixed64 sb 1 u))
+      ((OVBool b) (strbuf-push-u16! sb (if b 258 2)))
+      ((OVDoubleBits u) (pb-fixed64 sb 3 u))
+      ((OVStr s) (push-raw-tlv sb 4 s))
+      ((OVBytes b) (push-raw-tlv sb 5 b))
       ((OVArray xs) (enc-raw-arr (strbuf-push-u16! (strbuf-push-byte! sb 6) (vec-len xs)) xs 0 (vec-len xs)))
-      ((OVKvList xs) (enc-raw-kvl (strbuf-push-u16! (strbuf-push-byte! sb 7) (vec-len xs)) xs 0 (vec-len xs)))))
+      ((OVKvList xs) (enc-raw-attrs (strbuf-push-u16! (strbuf-push-byte! sb 7) (vec-len xs)) xs 0 (vec-len xs) nil))))
 
   ;; Encode pre-validated array items into sb.
   (def- enc-raw-arr ((sb !strbuf) (xs (vec OtelVal)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) sb (enc-raw-arr (enc-raw-val sb (at xs i)) xs (fx+ i 1) n)))
 
-  ;; Encode pre-validated kvlist entries into sb.
-  (def- enc-raw-kvl ((sb !strbuf) (xs (vec OtelAttr)) (i i64) (n i64)) -> !strbuf
+  ;; Encode pre-validated attributes [i..n) into sb: bare inside a kvlist, event, or link, else as 0x04 TLVs.
+  ;; Only a container gets a buffer of its own to learn its length.
+  (def- enc-raw-attrs ((sb !strbuf) (xs (vec OtelAttr)) (i i64) (n i64) (tlv bool)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let* ((a (at xs i))
-             (k (otelattr-key a))
-             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u16! sb (string-length k)) k)))
-        (enc-raw-kvl (enc-raw-val s1 (otelattr-val a)) xs (fx+ i 1) n))))
-
-  ;; Encode one pre-validated bare attribute body into sb.
-  (def- enc-raw-bare-attr ((sb !strbuf) (a OtelAttr)) -> !strbuf
-    (let* ((k (otelattr-key a))
-           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u16! sb (string-length k)) k)))
-      (enc-raw-val s1 (otelattr-val a))))
-
-  ;; Wrap payload string body in a (tag: u8, len: u32-le, body) TLV envelope.
-  (def- push-raw-tlv ((sb !strbuf) (tag i64) (body str)) -> !strbuf
-    (strbuf-push-str! (pw/put-u32 (strbuf-push-byte! sb tag) (string-length body)) body))
-
-  ;; Encode a vector of pre-validated bare attributes into sb.
-  (def- enc-raw-bare-attrs ((sb !strbuf) (xs (vec OtelAttr)) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n) sb (enc-raw-bare-attrs (enc-raw-bare-attr sb (at xs i)) xs (fx+ i 1) n)))
-
-  ;; Encode pre-validated attributes [i..n) as 0x04 TLVs into sb.
-  (def- enc-raw-attr-tlvs ((sb !strbuf) (xs (vec OtelAttr)) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let ((body (strbuf-to-str (enc-raw-bare-attr (strbuf-new 32) (at xs i)))))
-        (enc-raw-attr-tlvs (push-raw-tlv sb 4 body) xs (fx+ i 1) n))))
+      (let* ((a (at xs i)) (k (otelattr-key a)) (v (otelattr-val a)))
+        (enc-raw-attrs
+          (if (and tlv (match v ((OVArray _) t) ((OVKvList _) t) (_ nil)))
+            (push-raw-tlv sb 4 (pb-freeze-sb (enc-raw-attrs (strbuf-new 128) xs i (fx+ i 1) nil)))
+            (let* (((s0 !strbuf) (if tlv (bind ((_ok bool) (ab i64)) (measure-raw-attr a) (push-tlv-hdr sb 4 ab)) sb))
+                   ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u16! s0 (string-length k)) k)))
+              (enc-raw-val s1 v)))
+          xs (fx+ i 1) n tlv))))
 
   ;; Encode pre-validated events [i..n) as 0x05 TLVs into sb.
   (def- enc-raw-event-tlvs ((sb !strbuf) (xs (vec OtelEvent)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let* ((ev (at xs i))
-             (nm (otelevent-name ev))
-             (attrs (otelevent-attrs ev))
-             ((eb0 !strbuf) (strbuf-new 64))
-             ((eb1 !strbuf) (push-u64-le eb0 (otelevent-time ev)))
-             ((eb2 !strbuf) (strbuf-push-str! (strbuf-push-u16! eb1 (string-length nm)) nm))
-             ((eb3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! eb2 (otelevent-dropped-attrs ev)) (vec-len attrs)))
-             ((eb4 !strbuf) (enc-raw-bare-attrs eb3 attrs 0 (vec-len attrs))))
-        (enc-raw-event-tlvs (push-raw-tlv sb 5 (strbuf-to-str eb4)) xs (fx+ i 1) n))))
+      (let* ((ev (at xs i)) (nm (otelevent-name ev)) (nn (string-length nm))
+             (attrs (otelevent-attrs ev)) (an (vec-len attrs))
+                          ((e1 !strbuf) (strbuf-push-str! (strbuf-push-u16! (push-u64-le (strbuf-new 128) (otelevent-time ev)) nn) nm))
+             ((e2 !strbuf) (strbuf-push-u16! (strbuf-push-u16! e1 (otelevent-dropped-attrs ev)) an)))
+        (enc-raw-event-tlvs (push-raw-tlv sb 5 (pb-freeze-sb (enc-raw-attrs e2 attrs 0 an nil))) xs (fx+ i 1) n))))
 
   ;; Encode pre-validated links [i..n) as 0x06 TLVs into sb.
   (def- enc-raw-link-tlvs ((sb !strbuf) (xs (vec OtelLink)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let* ((lk (at xs i))
-             (ts (otellink-tracestate lk))
-             (attrs (otellink-attrs lk))
-             ((lb0 !strbuf) (strbuf-new 64))
-             ((lb1 !strbuf) (strbuf-push-str! (strbuf-push-str! lb0 (otellink-trace-id lk)) (otellink-span-id lk)))
-             ((lb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! lb1 (fxand (otellink-trace-flags lk) 255))
-                              (if (otellink-remote lk) 1 0)))
-             ((lb3 !strbuf) (strbuf-push-str! (strbuf-push-u16! lb2 (string-length ts)) ts))
-             ((lb4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! lb3 (otellink-dropped-attrs lk)) (vec-len attrs)))
-             ((lb5 !strbuf) (enc-raw-bare-attrs lb4 attrs 0 (vec-len attrs))))
-        (enc-raw-link-tlvs (push-raw-tlv sb 6 (strbuf-to-str lb5)) xs (fx+ i 1) n))))
+      (let* ((lk (at xs i)) (ts (otellink-tracestate lk)) (tn (string-length ts))
+             (attrs (otellink-attrs lk)) (an (vec-len attrs))
+                          ((l1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new 128) (otellink-trace-id lk)) (otellink-span-id lk)))
+             ((l2 !strbuf) (strbuf-push-u16! l1 (fxor (otellink-trace-flags lk) (if (otellink-remote lk) 256 0))))
+             ((l3 !strbuf) (strbuf-push-str! (strbuf-push-u16! l2 tn) ts))
+             ((l4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! l3 (otellink-dropped-attrs lk)) an)))
+        (enc-raw-link-tlvs (push-raw-tlv sb 6 (pb-freeze-sb (enc-raw-attrs l4 attrs 0 an nil))) xs (fx+ i 1) n))))
 
   ;; Encode an OtelRawSpan into OTEL_RAW_V1 with incremental inline/dyn budget enforcement and spill-to-dyn.
   (def otel-raw-v1-encode ((sp OtelRawSpan)) -> (res/Result str str)
@@ -772,10 +756,10 @@
         ((or (not (fx= (string-length tid) 16)) (not (fx= (string-length sid) 8)) (not (fx= (string-length pid) 8))) (raw-err))
         ((or (all-zero-bytes-p tid 0 16) (all-zero-bytes-p sid 0 8)) (raw-err))
         ((and (otelrawspan-is-remote sp) (not (otelrawspan-has-is-remote sp))) (raw-err))
-        ((or (fx< tfl 0) (fx> tfl 255) (fx< skind 0) (fx> skind 5) (fx< scode 0) (fx> scode 2)) (raw-err))
+        ((or (not (fx= (fxand tfl -256) 0)) (fx< skind 0) (fx> skind 5) (fx< scode 0) (fx> scode 2)) (raw-err))
         ((not (and (u64-limbs-ok-p (otelrawspan-start-ns sp)) (u64-limbs-ok-p (otelrawspan-end-ns sp))
-                   (u16-ok-p (otelrawspan-dropped-attrs sp)) (u16-ok-p (otelrawspan-dropped-events sp))
-                   (u16-ok-p (otelrawspan-dropped-links sp)))) (raw-err))
+                   (u16-ok-p (fxor (otelrawspan-dropped-attrs sp)
+                               (fxor (otelrawspan-dropped-events sp) (otelrawspan-dropped-links sp)))))) (raw-err))
         ((or (fx> (string-length nm) 1024) (fx> (string-length smsg) 1024) (fx> (string-length ts) 512)) (raw-err))
         ((and (fx> (string-length ts) 0) (not (ctx/otel-tracestate-valid-strict-p ts))) (raw-err))
         ((or (fx> (vec-len attrs) 128) (fx> (vec-len evs) 128) (fx> (vec-len lks) 128)) (raw-err))
@@ -807,19 +791,19 @@
                                               (fxor (fxshl skind 16)
                                                 (fxor (fxshl scode 19) (fxshl icnt 24)))))))
                                       ((h0 !strbuf) (strbuf-new (fx+ 80 (fx+ (string-length nm) (fx+ ilen dlen)))))
-                                      ((h1 !strbuf) (pw/put-u32 (strbuf-push-str! h0 "OTR1") flags-u32))
+                                      ((h1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! h0 827479119) flags-u32))
                                       ((h2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! h1 tid) sid) pid))
                                       ((h3 !strbuf) (push-u64-le (push-u64-le h2 (otelrawspan-start-ns sp)) (otelrawspan-end-ns sp)))
-                                      ((h4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! h3 (otelrawspan-dropped-attrs sp))
-                                                      (otelrawspan-dropped-events sp)))
-                                      ((h5 !strbuf) (strbuf-push-u16! (strbuf-push-u16! h4 (otelrawspan-dropped-links sp)) (vec-len evs)))
-                                      ((h6 !strbuf) (pw/put-u32 (pw/put-u32 h5 (string-length nm)) ilen))
-                                      ((h7 !strbuf) (pw/put-u32 (pw/put-u32 h6 dlen) 0))
+                                      ((h4 !strbuf) (strbuf-push-u32! h3 (fxor (otelrawspan-dropped-attrs sp)
+                                                                           (fxshl (otelrawspan-dropped-events sp) 16))))
+                                      ((h5 !strbuf) (strbuf-push-u32! h4 (fxor (otelrawspan-dropped-links sp) (fxshl (vec-len evs) 16))))
+                                      ((h6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! h5 (string-length nm)) ilen))
+                                      ((h7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! h6 dlen) 0))
                                       ((h8 !strbuf) (strbuf-push-str! h7 nm))
-                                      ((h9 !strbuf) (enc-raw-attr-tlvs h8 attrs 0 icnt))
+                                      ((h9 !strbuf) (enc-raw-attrs h8 attrs 0 icnt t))
                                       ((h10 !strbuf) (if (fx> (string-length smsg) 0) (push-raw-tlv h9 2 smsg) h9))
                                       ((h11 !strbuf) (if (fx> (string-length ts) 0) (push-raw-tlv h10 3 ts) h10))
-                                      ((h12 !strbuf) (enc-raw-attr-tlvs h11 attrs icnt (vec-len attrs)))
+                                      ((h12 !strbuf) (enc-raw-attrs h11 attrs icnt (vec-len attrs) t))
                                       ((h13 !strbuf) (enc-raw-event-tlvs h12 evs 0 (vec-len evs)))
                                       ((h14 !strbuf) (enc-raw-link-tlvs h13 lks 0 (vec-len lks))))
                                  (res/Ok (strbuf-to-str h14))))))))))))))))))
@@ -834,29 +818,41 @@
   (def- pb-est-cap ((n i64)) -> i64
     (fx+ 256 (fxshl (if (fx< n 4096) n 4096) 8)))
 
-  ;; Append a length-delimited submessage field (tag + varint len + body).
-  (def- pb-submsg ((sb !strbuf) (fnum i64) (body str)) -> !strbuf
-    (pw/put-len-fast (pw/put-tag-fast sb fnum 2) body))
+  ;; Start a buffer that will hold n items.
+  (def- pb-new-buf ((n i64)) -> !strbuf (strbuf-new (pb-est-cap n)))
 
-  ;; Append a non-empty sanitized UTF-8 string field (omitted when empty per proto3 defaults).
-  (def- pb-str-nz ((sb !strbuf) (fnum i64) (s str)) -> !strbuf
-    (if (fx= (string-length s) 0) sb (pb-submsg sb fnum (otel-sanitize-utf8 s))))
+  ;; Append a one-byte tag and a varint v in [0, 4294967295]: a uint32 field, or a length prefix.
+  (def- pb-hdr ((sb !strbuf) (tag i64) (v i64)) -> !strbuf
+    (if (fx< v 128)
+      (strbuf-push-u16! sb (fxor tag (fxshl v 8)))
+      (pw/put-v32 (strbuf-push-byte! sb tag) v)))
+
+  ;; Append a length-delimited field (tag + varint len + body).
+  (def- pb-bytes ((sb !strbuf) (tag i64) (body str)) -> !strbuf
+    (strbuf-push-str! (pb-hdr sb tag (string-length body)) body))
+
+  ;; Append a uint64 varint from the low 32 bits of each limb.
+  (def- pb-varint64 ((sb !strbuf) (u OtelU64)) -> !strbuf
+    (let ((hi (fxand (otelu64-hi32 u) 4294967295)) (lo (fxand (otelu64-lo32 u) 4294967295)))
+      (if (fx= hi 0) (pw/put-v32 sb lo) (pw/put-v64 sb hi lo))))
 
   ;; Append a non-empty raw bytes field.
-  (def- pb-bytes-nz ((sb !strbuf) (fnum i64) (b str)) -> !strbuf
-    (if (fx= (string-length b) 0) sb (pb-submsg sb fnum b)))
+  (def- pb-bytes-nz ((sb !strbuf) (tag i64) (b str)) -> !strbuf
+    (if (fx= (string-length b) 0) sb (pb-bytes sb tag b)))
 
-  ;; Append a fixed64 field (wire type 1, 8 bytes LE) from OtelU64.
-  (def- pb-fixed64 ((sb !strbuf) (fnum i64) (u OtelU64)) -> !strbuf
-    (push-u64-le (pw/put-tag-fast sb fnum 1) u))
+  ;; Append a non-empty sanitized UTF-8 string field (omitted when empty per proto3 defaults).
+  (def- pb-str-nz ((sb !strbuf) (tag i64) (s str)) -> !strbuf
+    (if (fx= (string-length s) 0) sb (pb-bytes sb tag (otel-sanitize-utf8 s))))
 
-  ;; Append a fixed32 field (wire type 5, 4 bytes LE) when non-zero.
-  (def- pb-fixed32-nz ((sb !strbuf) (fnum i64) (v i64)) -> !strbuf
-    (if (fx= v 0) sb (pw/put-u32 (pw/put-tag-fast sb fnum 5) v)))
+  ;; Append a one-byte tag and 8 little-endian bytes: a fixed64 field, or a raw int64 or double value.
+  (def- pb-fixed64 ((sb !strbuf) (tag i64) (u OtelU64)) -> !strbuf
+    (let ((lo (fxand (otelu64-lo32 u) 4294967295)) (hi (otelu64-hi32 u)))
+      (strbuf-push-u16! (strbuf-push-u56! sb (fxor (fxor tag (fxshl lo 8)) (fxshl (fxand hi 65535) 40)))
+        (fxand (fxshr hi 16) 65535))))
 
-  ;; Append a uint32/enum varint field when strictly in [1, 4294967295] (never passes negative to put-v32).
-  (def- pb-u32-nz ((sb !strbuf) (fnum i64) (v i64)) -> !strbuf
-    (if (and (fx> v 0) (fx<= v 4294967295)) (pw/put-v32 (pw/put-tag-fast sb fnum 0) v) sb))
+  ;; Append a uint32/enum varint field when strictly in [1, 4294967295].
+  (def- pb-u32-nz ((sb !strbuf) (tag i64) (v i64)) -> !strbuf
+    (if (and (fx> v 0) (fx<= v 4294967295)) (pb-hdr sb tag v) sb))
 
   ;; ZigZag encode signed 32-bit integer v for protobuf sint32 fields. A 61-bit fixnum shifted
   ;; right by 60 is exactly -1 when negative and 0 otherwise, which is the sign mask we need.
@@ -888,196 +884,178 @@
   ;; Byte length of a length-delimited field with 1-byte tag (fnum 1..15) and body size n.
   (def- pb-ld-size ((n i64)) -> i64 (fx+ 1 (fx+ (pb-v32-size n) n)))
 
-  ;; Pre-measured, UTF-8-sanitized, deduplicated AnyValue tree enabling strictly O(n) single-buffer protobuf emission.
-  (data PbVal
-    (PVStr (s str))
-    (PVBool (b bool))
-    (PVInt64 (u OtelU64))
-    (PVDbl (u OtelU64))
-    (PVBytes (b str))
-    (PVArr (blen i64) (items (vec PbVal)))
-    (PVKv (blen i64) (items (vec PbKv))))
+  ;; Byte length of a length-delimited field that is omitted when its body is empty.
+  (def- pb-nz-size ((n i64)) -> i64 (if (fx= n 0) 0 (pb-ld-size n)))
 
-  ;; Pre-measured KeyValue node pairing a sanitized key with its pre-measured PbVal and exact encoded byte length.
-  (struct PbKv (key str) (val PbVal) (vlen i64) (klen i64))
+  ;; One write step of a planned AnyValue: a length header (tag + 256 * length) and then the payload, which is
+  ;; empty when it is a container. Values are planned last byte first, so each length is known when its header
+  ;; is planned, and any nesting depth is measured and written once, in O(n).
+  (type PbStep (pair i64 OtelVal))
 
-  ;; Measure an OtelVal bottom-up in strictly O(n), returning (values pb-val exact-byte-len).
-  (def- pb-prep-val ((v OtelVal)) -> (values PbVal i64)
+  ;; Plan v: return the payload of its step (v with sanitized strings, or the container itself), the steps that
+  ;; follow it before rest, and its encoded length. The caller adds the step, since only it knows the field tag.
+  (def- pb-plan ((v OtelVal) (rest (list PbStep))) -> (values OtelVal (list PbStep) i64)
     (match v
-      ((OVStr s)
-       (let ((ns (otel-sanitize-utf8 s)))
-         (values (PVStr ns) (pb-ld-size (string-length ns)))))
-      ((OVBool b) (values (PVBool b) 2))
-      ((OVInt64 u) (values (PVInt64 u) (fx+ 1 (pb-v64-size (otelu64-hi32 u) (otelu64-lo32 u)))))
-      ((OVDoubleBits u) (values (PVDbl u) 9))
-      ((OVBytes b) (values (PVBytes b) (pb-ld-size (string-length b))))
-      ((OVArray xs)
-       (let ((n (vec-len xs)))
-         (bind ((blen i64) (pvs (vec PbVal)))
-               (pb-prep-arr xs 0 n 0 (vec-make n (PVBool nil)))
-           (values (PVArr blen pvs) (pb-ld-size blen)))))
-      ((OVKvList xs)
-       (let* ((ded (otel-dedup-attrs xs))
-              (n (vec-len ded)))
-         (bind ((blen i64) (pks (vec PbKv)))
-               (pb-prep-kvs ded 0 n 0 (vec-make n (make-pbkv "" (PVBool nil) 0 0)))
-           (values (PVKv blen pks) (pb-ld-size blen)))))))
+      ((OVArray xs) (pb-plan-arr xs (fx- (vec-len xs) 1) v rest 0))
+      ((OVKvList xs) (let ((ded (otel-dedup-attrs xs))) (pb-plan-kvs ded (fx- (vec-len ded) 1) v rest 0)))
+      (_ (pb-plan-leaf v rest))))
 
-  ;; Bottom-up measurement worker for OVArray elements.
-  (def- pb-prep-arr ((xs (vec OtelVal)) (i i64) (n i64) (acc i64) (dst (!vec PbVal))) -> (values i64 (vec PbVal))
-    (if (fx>= i n)
-      (values acc dst)
-      (bind ((pv PbVal) (vl i64)) (pb-prep-val (at xs i))
-        (pb-prep-arr xs (fx+ i 1) n (fx+ acc (pb-ld-size vl)) (put dst i pv)))))
+  ;; Plan a value that holds no other values. Kept apart so that nested containers use little stack.
+  (def- pb-plan-leaf ((v OtelVal) (rest (list PbStep))) -> (values OtelVal (list PbStep) i64)
+    (match v
+      ((OVStr s0)
+       (let ((s (otel-sanitize-utf8 s0)))
+         (values (if (eq s s0) v (OVStr s)) rest (pb-ld-size (string-length s)))))
+      (_ (values v rest (pb-scalar-len v)))))
 
-  ;; Bottom-up measurement worker for deduplicated OtelAttr entries.
-  (def- pb-prep-kvs ((xs (vec OtelAttr)) (i i64) (n i64) (acc i64) (dst (!vec PbKv))) -> (values i64 (vec PbKv))
-    (if (fx>= i n)
-      (values acc dst)
-      (let* ((a (at xs i))
-             (k (otelattr-key a))
-             (kn (string-length k))
-             (kf (if (fx= kn 0) 0 (pb-ld-size kn))))
-        (bind ((pv PbVal) (vl i64)) (pb-prep-val (otelattr-val a))
-          (let ((kl (fx+ kf (pb-ld-size vl))))
-            (pb-prep-kvs xs (fx+ i 1) n (fx+ acc (pb-ld-size kl))
-              (put dst i (make-pbkv k pv vl kl))))))))
+  ;; Encoded AnyValue length of an integer, bool, double, or bytes value.
+  (def- pb-scalar-len ((v OtelVal)) -> i64
+    (match v
+      ((OVInt64 u) (fx+ 1 (pb-v64-size (otelu64-hi32 u) (otelu64-lo32 u))))
+      ((OVBool _b) 2)
+      ((OVBytes b) (pb-ld-size (string-length b)))
+      (_ 9)))
 
-  ;; Exact encoded byte length of a pre-measured PbVal.
-  (def- pb-pv-len ((pv PbVal)) -> i64
-    (match pv
-      ((PVStr s) (pb-ld-size (string-length s)))
-      ((PVBool _b) 2)
-      ((PVInt64 u) (fx+ 1 (pb-v64-size (otelu64-hi32 u) (otelu64-lo32 u))))
-      ((PVDbl _u) 9)
-      ((PVBytes b) (pb-ld-size (string-length b)))
-      ((PVArr blen _xs) (pb-ld-size blen))
-      ((PVKv blen _xs) (pb-ld-size blen))))
+  ;; Prepend the items xs[0..i] of the ArrayValue v, last first, and then its header. acc is their encoded
+  ;; length so far.
+  (def- pb-plan-arr ((xs (vec OtelVal)) (i i64) (v OtelVal) (rest (list PbStep)) (acc i64))
+    -> (values OtelVal (list PbStep) i64)
+    (if (fx< i 0)
+      (values v (cons (cons (fxor 42 (fxshl acc 8)) v) rest) (pb-ld-size acc))
+      (bind ((p OtelVal) (r1 (list PbStep)) (vl i64)) (pb-plan (at xs i) rest)
+        (pb-plan-arr xs (fx- i 1) v (cons (cons (fxor 10 (fxshl vl 8)) p) r1) (fx+ acc (pb-ld-size vl))))))
 
-  ;; Write a pre-measured PbVal directly into sb in strictly O(n) with zero intermediate copies.
-  (def- pb-write-pv ((sb !strbuf) (pv PbVal)) -> !strbuf
-    (match pv
-      ((PVStr s) (pb-submsg sb 1 s))
-      ((PVBool b) (pw/put-v32 (pw/put-tag-fast sb 2 0) (if b 1 0)))
-      ((PVInt64 u) (pw/put-v64 (pw/put-tag-fast sb 3 0)
-                     (fxand (otelu64-hi32 u) 4294967295)
-                     (fxand (otelu64-lo32 u) 4294967295)))
-      ((PVDbl u) (pb-fixed64 sb 4 u))
-      ((PVBytes b) (pb-submsg sb 7 b))
-      ((PVArr blen xs)
-       (pb-write-pv-arr (pw/put-v32 (pw/put-tag-fast sb 5 2) blen) xs 0 (vec-len xs)))
-      ((PVKv blen xs)
-       (pb-write-pks (pw/put-v32 (pw/put-tag-fast sb 6 2) blen) xs 0 (vec-len xs) 1))))
+  ;; Prepend the deduplicated entries xs[0..i] of the KeyValueList v the same way.
+  (def- pb-plan-kvs ((xs (vec OtelAttr)) (i i64) (v OtelVal) (rest (list PbStep)) (acc i64))
+    -> (values OtelVal (list PbStep) i64)
+    (if (fx< i 0)
+      (values v (cons (cons (fxor 50 (fxshl acc 8)) v) rest) (pb-ld-size acc))
+      (bind ((p OtelVal) (r1 (list PbStep)) (vl i64)) (pb-plan (otelattr-val (at xs i)) rest)
+        (let* ((k (otelattr-key (at xs i))) (kl (fx+ (pb-nz-size (string-length k)) (pb-ld-size vl))))
+          (pb-plan-kvs xs (fx- i 1) v
+            (cons (cons (fxor 10 (fxshl kl 8)) (if (fx= (string-length k) 0) v (OVStr k))) (cons (cons (fxor 18 (fxshl vl 8)) p) r1))
+            (fx+ acc (pb-ld-size kl)))))))
 
-  ;; Write repeated pre-measured ArrayValue items directly into sb.
-  (def- pb-write-pv-arr ((sb !strbuf) (xs (vec PbVal)) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
+  ;; Append one planned step: the field header, then the payload.
+  (def- pb-put-step ((sb0 !strbuf) (tag i64) (n i64) (p OtelVal)) -> !strbuf
+    (let (((sb !strbuf) (pb-hdr sb0 tag n)))
+      (match p
+        ((OVStr s) (pb-bytes sb 10 s))
+        ((OVInt64 u) (pb-varint64 (strbuf-push-byte! sb 24) u))
+        ((OVBool b) (strbuf-push-u16! sb (if b 272 16)))
+        ((OVDoubleBits u) (pb-fixed64 sb 33 u))
+        ((OVBytes b) (pb-bytes sb 58 b))
+        (_ sb))))
+
+  ;; Append planned steps.
+  (def- pb-run-steps ((sb !strbuf) (xs (list PbStep))) -> !strbuf
+    (if (null xs)
       sb
-      (let* ((pv (at xs i))
-             ((s1 !strbuf) (pw/put-v32 (pw/put-tag-fast sb 1 2) (pb-pv-len pv))))
-        (pb-write-pv-arr (pb-write-pv s1 pv) xs (fx+ i 1) n))))
+      (let* ((st (car xs)) (h (car st)))
+        (pb-run-steps (pb-put-step sb (fxand h 255) (fxshr h 8) (cdr st)) (cdr xs)))))
 
-  ;; Write repeated pre-measured KeyValue entries directly into sb under field number fnum.
-  (def- pb-write-pks ((sb !strbuf) (xs (vec PbKv)) (i i64) (n i64) (fnum i64)) -> !strbuf
-    (if (fx>= i n)
+  ;; Open a KeyValue with a valid key and an AnyValue of vl bytes, up to the value field. Entries under 128 bytes push the entry and key headers as one word.
+  (def- pb-open-kv ((sb !strbuf) (tag i64) (k str) (vl i64)) -> !strbuf
+    (let* ((kn (string-length k)) (kl (fx+ kn (fx+ vl 4))))
+      (if (and (fx< kl 128) (fx> kn 0))
+        (strbuf-push-str! (strbuf-push-u32! sb (fxor (fxor tag (fxshl kl 8)) (fxshl (fxor 10 (fxshl kn 8)) 16))) k)
+        (pb-bytes-nz (pb-hdr sb tag (fx+ (pb-nz-size kn) (pb-ld-size vl))) 10 k))))
+
+  ;; Append deduplicated attributes xs[i..] under tag. Strings and integers are written directly; a plan without
+  ;; nested steps allocates nothing.
+  (def- pb-push-attrs ((sb !strbuf) (tag i64) (xs (vec OtelAttr)) (i i64)) -> !strbuf
+    (if (fx>= i (vec-len xs))
       sb
-      (let* ((pk (at xs i))
-             (k (pbkv-key pk))
-             ((s1 !strbuf) (pw/put-v32 (pw/put-tag-fast sb fnum 2) (pbkv-klen pk)))
-             ((s2 !strbuf) (pb-bytes-nz s1 1 k))
-             ((s3 !strbuf) (pw/put-v32 (pw/put-tag-fast s2 2 2) (pbkv-vlen pk))))
-        (pb-write-pks (pb-write-pv s3 (pbkv-val pk)) xs (fx+ i 1) n fnum))))
+      (let* ((a (at xs i)) (k (otelattr-key a)) (v (otelattr-val a)))
+        (pb-push-attrs
+          (match v
+            ((OVStr s0)
+             (let* ((s (otel-sanitize-utf8 s0)) (vl (pb-ld-size (string-length s))))
+               (pb-bytes (pb-hdr (pb-open-kv sb tag k vl) 18 vl) 10 s)))
+            ((OVInt64 u)
+             (let ((vl (pb-scalar-len v)))
+               (pb-varint64 (strbuf-push-byte! (pb-hdr (pb-open-kv sb tag k vl) 18 vl) 24) u)))
+            (_ (bind ((p OtelVal) (steps (list PbStep)) (vl i64)) (pb-plan v nil)
+                 (pb-run-steps (pb-put-step (pb-open-kv sb tag k vl) 18 vl p) steps))))
+          tag xs (fx+ i 1)))))
 
-  ;; Deduplicate attributes (last-wins after UTF-8 normalization) and write directly into sb in strictly O(n).
-  (def- pb-push-attrs ((sb !strbuf) (xs (vec OtelAttr)) (fnum i64)) -> !strbuf
-    (let* ((ded (otel-dedup-attrs xs))
-           (n (vec-len ded)))
-      (if (fx= n 0)
-        sb
-        (bind ((_blen i64) (pks (vec PbKv)))
-              (pb-prep-kvs ded 0 n 0 (vec-make n (make-pbkv "" (PVBool nil) 0 0)))
-          (pb-write-pks sb pks 0 n fnum)))))
-
-  ;; Encode OTLP Resource message.
+  ;; Encode an OTLP Resource message.
   (def- pb-enc-resource ((r OtelResource)) -> str
-    (let* (((s0 !strbuf) (strbuf-new 64))
-           ((s1 !strbuf) (pb-push-attrs s0 (otelresource-attrs r) 1))
-           ((s2 !strbuf) (pb-u32-nz s1 2 (otelresource-dropped-attrs r))))
-      (strbuf-to-str s2)))
+    (let (((s0 !strbuf) (pb-push-attrs (strbuf-new 128) 10 (otel-dedup-attrs (otelresource-attrs r)) 0)))
+      (pb-freeze-sb (pb-u32-nz s0 16 (otelresource-dropped-attrs r)))))
 
-  ;; Encode OTLP InstrumentationScope message.
+  ;; Encode an OTLP InstrumentationScope message.
   (def- pb-enc-scope ((sc OtelScope)) -> str
-    (let* (((s0 !strbuf) (strbuf-new 64))
-           ((s1 !strbuf) (pb-str-nz s0 1 (otelscope-name sc)))
-           ((s2 !strbuf) (pb-str-nz s1 2 (otelscope-version sc)))
-           ((s3 !strbuf) (pb-push-attrs s2 (otelscope-attrs sc) 3))
-           ((s4 !strbuf) (pb-u32-nz s3 4 (otelscope-dropped-attrs sc))))
-      (strbuf-to-str s4)))
+    (let* (((s0 !strbuf) (pb-str-nz (pb-str-nz (strbuf-new 128) 10 (otelscope-name sc)) 18 (otelscope-version sc)))
+           ((s1 !strbuf) (pb-push-attrs s0 26 (otel-dedup-attrs (otelscope-attrs sc)) 0)))
+      (pb-freeze-sb (pb-u32-nz s1 32 (otelscope-dropped-attrs sc)))))
 
-  ;; Encode repeated Span.Event fields (field 11) into sb.
+  ;; Wrap a finished message body as length-delimited field 1.
+  (def- pb-field1 ((body str)) -> str
+    (pb-freeze-sb (pb-bytes (strbuf-new (fx+ (string-length body) 8)) 10 body)))
+
+  ;; Encode a schema URL as field 3, or "" when it is empty.
+  (def- pb-enc-url ((url str)) -> str
+    (if (fx= (string-length url) 0) "" (pb-freeze-sb (pb-str-nz (strbuf-new 64) 26 url))))
+
+  ;; Append repeated Span.Event fields evs[i..n) (field 11).
   (def- pb-push-events ((sb !strbuf) (evs (vec OtelEvent)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
       (let* ((ev (at evs i))
-             ((e0 !strbuf) (strbuf-new 48))
-             ((e1 !strbuf) (pb-fixed64 e0 1 (otelevent-time ev)))
-             ((e2 !strbuf) (pb-str-nz e1 2 (otelevent-name ev)))
-             ((e3 !strbuf) (pb-push-attrs e2 (otelevent-attrs ev) 3))
-             ((e4 !strbuf) (pb-u32-nz e3 4 (otelevent-dropped-attrs ev))))
-        (pb-push-events (pb-submsg sb 11 (strbuf-to-str e4)) evs (fx+ i 1) n))))
+             ((e0 !strbuf) (pb-str-nz (pb-fixed64 (strbuf-new 128) 9 (otelevent-time ev)) 18 (otelevent-name ev)))
+             ((e1 !strbuf) (pb-u32-nz (pb-push-attrs e0 26 (otel-dedup-attrs (otelevent-attrs ev)) 0) 32 (otelevent-dropped-attrs ev))))
+        (pb-push-events (pb-bytes sb 90 (pb-freeze-sb e1)) evs (fx+ i 1) n))))
 
-  ;; Encode repeated Span.Link fields (field 13) into sb.
+  ;; Append repeated Span.Link fields lks[i..n) (field 13).
   (def- pb-push-links ((sb !strbuf) (lks (vec OtelLink)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
       (let* ((lk (at lks i))
              (lflags (fxor (fxand (otellink-trace-flags lk) 255) (if (otellink-remote lk) 768 256)))
-             ((l0 !strbuf) (strbuf-new 64))
-             ((l1 !strbuf) (pb-bytes-nz l0 1 (otellink-trace-id lk)))
-             ((l2 !strbuf) (pb-bytes-nz l1 2 (otellink-span-id lk)))
-             ((l3 !strbuf) (pb-str-nz l2 3 (otellink-tracestate lk)))
-             ((l4 !strbuf) (pb-push-attrs l3 (otellink-attrs lk) 4))
-             ((l5 !strbuf) (pb-u32-nz l4 5 (otellink-dropped-attrs lk)))
-             ((l6 !strbuf) (pb-fixed32-nz l5 6 lflags)))
-        (pb-push-links (pb-submsg sb 13 (strbuf-to-str l6)) lks (fx+ i 1) n))))
+             ((l0 !strbuf) (pb-bytes-nz (pb-bytes-nz (strbuf-new 128) 10 (otellink-trace-id lk)) 18 (otellink-span-id lk)))
+             ((l1 !strbuf) (pb-push-attrs (pb-str-nz l0 26 (otellink-tracestate lk)) 34 (otel-dedup-attrs (otellink-attrs lk)) 0))
+             ((l2 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (pb-u32-nz l1 40 (otellink-dropped-attrs lk)) 53) lflags)))
+        (pb-push-links (pb-bytes sb 106 (pb-freeze-sb l2)) lks (fx+ i 1) n))))
+
+  ;; Append a Span.Status field unless it is the default. A message is sanitized once and measured first.
+  (def- pb-push-status ((sb !strbuf) (code i64) (msg0 str)) -> !strbuf
+    (if (and (fx= code 0) (fx= (string-length msg0) 0))
+      sb
+      (let* ((msg (otel-sanitize-utf8 msg0))
+             (cn (if (and (fx> code 0) (fx<= code 4294967295)) (fx+ 1 (pb-v32-size code)) 0)))
+        (pb-u32-nz (pb-bytes-nz (pb-hdr sb 122 (fx+ cn (pb-nz-size (string-length msg)))) 18 msg) 24 code))))
 
   ;; Encode one OTLP v1.3.2 Span message.
   (def- pb-enc-span ((sp OtelRawSpan)) -> str
-    (let* ((pid (otelrawspan-parent-span-id sp))
-           (has-pid (not (all-zero-bytes-p pid 0 (string-length pid))))
+    (let* ((pid (otelrawspan-parent-span-id sp)) (evs (otelrawspan-events sp)) (lks (otelrawspan-links sp))
            (sflags (fxor (fxand (otelrawspan-trace-flags sp) 255)
                      (fxor (if (otelrawspan-has-is-remote sp) 256 0)
                            (if (otelrawspan-is-remote sp) 512 0))))
-           ((s0 !strbuf) (strbuf-new 128))
-           ((s1 !strbuf) (pb-bytes-nz s0 1 (otelrawspan-trace-id sp)))
-           ((s2 !strbuf) (pb-bytes-nz s1 2 (otelrawspan-span-id sp)))
-           ((s3 !strbuf) (pb-str-nz s2 3 (otelrawspan-tracestate sp)))
-           ((s4 !strbuf) (if has-pid (pb-bytes-nz s3 4 pid) s3))
-           ((s5 !strbuf) (pb-str-nz s4 5 (otelrawspan-name sp)))
-           ((s6 !strbuf) (pb-u32-nz s5 6 (otelrawspan-span-kind sp)))
-           ((s7 !strbuf) (pb-fixed64 s6 7 (otelrawspan-start-ns sp)))
-           ((s8 !strbuf) (pb-fixed64 s7 8 (otelrawspan-end-ns sp)))
-           ((s9 !strbuf) (pb-push-attrs s8 (otelrawspan-attrs sp) 9))
-           ((s10 !strbuf) (pb-u32-nz s9 10 (otelrawspan-dropped-attrs sp)))
-           ((s11 !strbuf) (pb-push-events s10 (otelrawspan-events sp) 0 (vec-len (otelrawspan-events sp))))
-           ((s12 !strbuf) (pb-u32-nz s11 12 (otelrawspan-dropped-events sp)))
-           ((s13 !strbuf) (pb-push-links s12 (otelrawspan-links sp) 0 (vec-len (otelrawspan-links sp))))
-           ((s14 !strbuf) (pb-u32-nz s13 14 (otelrawspan-dropped-links sp)))
-           ((s15 !strbuf)
-             (if (and (fx= (otelrawspan-status-code sp) 0) (fx= (string-length (otelrawspan-status-msg sp)) 0))
-               s14
-               (let* (((st0 !strbuf) (strbuf-new 32))
-                      ((st1 !strbuf) (pb-str-nz st0 2 (otelrawspan-status-msg sp)))
-                      ((st2 !strbuf) (pb-u32-nz st1 3 (otelrawspan-status-code sp))))
-                 (pb-submsg s14 15 (strbuf-to-str st2)))))
-           ((s16 !strbuf) (pb-fixed32-nz s15 16 sflags)))
-      (strbuf-to-str s16)))
+           ((s1 !strbuf) (pb-bytes-nz (pb-bytes-nz (strbuf-new 256) 10 (otelrawspan-trace-id sp)) 18 (otelrawspan-span-id sp)))
+           ((s2 !strbuf) (pb-str-nz s1 26 (otelrawspan-tracestate sp)))
+           ((s3 !strbuf) (if (all-zero-bytes-p pid 0 (string-length pid)) s2 (pb-bytes s2 34 pid)))
+           ((s4 !strbuf) (pb-u32-nz (pb-str-nz s3 42 (otelrawspan-name sp)) 48 (otelrawspan-span-kind sp)))
+           ((s5 !strbuf) (pb-fixed64 (pb-fixed64 s4 57 (otelrawspan-start-ns sp)) 65 (otelrawspan-end-ns sp)))
+           ((s6 !strbuf) (pb-u32-nz (pb-push-attrs s5 74 (otel-dedup-attrs (otelrawspan-attrs sp)) 0) 80 (otelrawspan-dropped-attrs sp)))
+           ((s7 !strbuf) (pb-u32-nz (pb-push-events s6 evs 0 (vec-len evs)) 96 (otelrawspan-dropped-events sp)))
+           ((s8 !strbuf) (pb-u32-nz (pb-push-links s7 lks 0 (vec-len lks)) 112 (otelrawspan-dropped-links sp)))
+           ((s9 !strbuf) (pb-push-status s8 (otelrawspan-status-code sp) (otelrawspan-status-msg sp))))
+      (pb-freeze-sb (if (fx= sflags 0) s9 (strbuf-push-u32! (strbuf-push-u16! s9 389) sflags)))))
 
   ;; Append repeated Span submessages (field 2 of ScopeSpans).
   (def- pb-push-spans ((sb !strbuf) (spans (vec OtelRawSpan)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
-      (pb-push-spans (pb-submsg sb 2 (pb-enc-span (at spans i))) spans (fx+ i 1) n)))
+      (pb-push-spans (pb-bytes sb 18 (pb-enc-span (at spans i))) spans (fx+ i 1) n)))
+
+  ;; Finish a request from its scope container, encoded resource, and resource schema URL field: one exactly
+  ;; sized buffer, one copy.
+  (def- pb-wrap-scope ((b !strbuf) (res str) (rss str)) -> str
+    (let* ((ss (pb-freeze-sb b))
+           (n (fx+ (fx+ (pb-ld-size (string-length res)) (string-length rss)) (pb-ld-size (string-length ss))))
+           ((r !strbuf) (pb-bytes (pb-hdr (strbuf-new (pb-ld-size n)) 10 n) 10 res)))
+      (pb-freeze-sb (strbuf-push-str! (pb-bytes r 18 ss) rss))))
 
   ;; Zero-call frameless leaf SWAR ASCII check for strings <= 28 B (common 9..28 B OTel keys/names tested first; 4..8 B uses shiftless u32).
   (def- ascii-u56-ok-p ((s str) (n i64)) -> bool
@@ -1565,21 +1543,16 @@
               (pb-encode-spans-fresh spans (fx+ i 1) n npos b1 cache)))))))
 
   ;; General fallback encoder for ExportTraceServiceRequest when any span has events, links, >8 attrs, or invalid UTF-8.
-  (def- pb-encode-trace-request-slow ((spans (vec OtelRawSpan)) (res-f str) (sc-f str) (scu-f str) (rsu-f str)) -> str
+  (def- pb-encode-trace-request-slow ((spans (vec OtelRawSpan)) (res-b str) (sc-b str) (scu-f str) (rsu-f str)) -> str
     (let ((n (vec-len spans)))
-      (otel-pb-trace-env-wrap (make-otelpbtraceenv res-f sc-f scu-f rsu-f)
-        (pb-freeze-sb (pb-push-spans (strbuf-new (pb-est-cap n)) spans 0 n)))))
+      (pb-wrap-scope (strbuf-push-str! (pb-push-spans (pb-bytes (pb-new-buf n) 10 sc-b) spans 0 n) scu-f) res-b rsu-f)))
 
   ;; Encode an OTLP v1.3.2 ExportTraceServiceRequest into a single nursery !u8-vec with O(1) zero-copy freeze.
   (def otel-pb-encode-trace-request-ex ((res OtelResource) (sc OtelScope) (spans (vec OtelRawSpan))
                                         (res-schema-url str) (scope-schema-url str)) -> str
     (let* ((n (vec-len spans)) (cache (pb-init-batch-cache spans n))
-           (res-f (pb-freeze-sb (pb-submsg (strbuf-new 64) 1 (pb-enc-resource res))))
-           (sc-f (pb-freeze-sb (pb-submsg (strbuf-new 64) 1 (pb-enc-scope sc))))
-           (scu-f (if (fx= (string-length scope-schema-url) 0) "" (pb-freeze-sb (pb-submsg (strbuf-new 48) 3 (otel-sanitize-utf8 scope-schema-url)))))
-           (rsu-f (cond ((eq res-schema-url scope-schema-url) scu-f)
-                        ((fx= (string-length res-schema-url) 0) "")
-                        (t (pb-freeze-sb (pb-submsg (strbuf-new 48) 3 (otel-sanitize-utf8 res-schema-url))))))
+           (res-b (pb-enc-resource res)) (sc-b (pb-enc-scope sc)) (res-f (pb-field1 res-b)) (sc-f (pb-field1 sc-b)) (scu-f (pb-enc-url scope-schema-url))
+           (rsu-f (if (eq res-schema-url scope-schema-url) scu-f (pb-enc-url res-schema-url)))
            (res-fl (string-length res-f)) (sc-fl (string-length sc-f)) (scu-fl (string-length scu-f)) (rsu-fl (string-length rsu-f))
            (est-sp (if (fx= n 0) 0 (fx* n (if (pbbatchcache-ssii-ok cache) (pbbatchcache-hot-sp-total cache) 240))))
            (v-ss (pb-v32-size (fx+ sc-fl (fx+ est-sp scu-fl))))
@@ -1588,7 +1561,7 @@
            (slack (if (pbbatchcache-ssii-ok cache) 256 (let ((s (fxshr est-sp 4))) (if (fx> s 512) s 512))))
            (cap (fx+ spans-start (fx+ est-sp (fx+ slack (fx+ scu-fl (fx+ rsu-fl 128)))))))
       (if (or (fx> cap 62914560) (fx> n 250000))
-        (pb-encode-trace-request-slow spans res-f sc-f scu-f rsu-f)
+        (pb-encode-trace-request-slow spans res-b sc-b scu-f rsu-f)
         (let* (((b0 !u8-vec) (u8-vec-make cap 0))
                ((b1 !u8-vec)
                  (cond
@@ -1599,7 +1572,7 @@
                    (t (pb-encode-spans-gen spans 0 n spans-start cap b0))))
                (cap1 (u8-vec-len b1)) (end-pos (u8-vec-u32-at b1 (fx- cap1 4))))
           (if (fx= end-pos 0)
-            (pb-encode-trace-request-slow spans res-f sc-f scu-f rsu-f)
+            (pb-encode-trace-request-slow spans res-b sc-b scu-f rsu-f)
             (let* ((spans-bytes (fx- end-pos spans-start))
                    (ss-len (fx+ sc-fl (fx+ spans-bytes scu-fl)))
                    (rs-len (fx+ res-fl (fx+ (pb-ld-size ss-len) rsu-fl)))
@@ -1607,7 +1580,7 @@
                    (hdr-len (fx+ 1 (fx+ av-rs (fx+ res-fl (fx+ 1 (fx+ av-ss sc-fl))))))
                    (total-len (fx+ hdr-len (fx+ spans-bytes (fx+ scu-fl rsu-fl)))))
               (if (fx> (fx+ total-len 16) 62914560)
-                (pb-encode-trace-request-slow spans res-f sc-f scu-f rsu-f)
+                (pb-encode-trace-request-slow spans res-b sc-b scu-f rsu-f)
                 (let* (((b2 !u8-vec) (if (fx> (fx+ total-len 8) cap1) (pb-uv-grow b1 end-pos cap1 (fx+ total-len 16)) b1))
                        ((b3 !u8-vec) (if (or (fx= hdr-len spans-start) (fx= spans-bytes 0)) b2 (u8-vec-copy b2 hdr-len b2 spans-start spans-bytes)))
                        (o-rf (fx+ 1 av-rs)) (o-ss (fx+ o-rf res-fl)) (o-sf (fx+ o-ss (fx+ 1 av-ss))) (o-scu (fx+ hdr-len spans-bytes))
@@ -1639,14 +1612,12 @@
            (npos (u8-vec-u32-at b1 (fx- ncap 4))))
       (if (fx> npos 0)
         (pb-freeze-uv b1 npos)
-        (pb-freeze-sb (pb-submsg (strbuf-new 128) 2 (pb-enc-span sp))))))
+        (pb-freeze-sb (pb-push-spans (strbuf-new 512) (vec sp) 0 1)))))
 
   ;; Pre-encode Resource, Scope, and schema URL fields once per drained batch.
   (def otel-pb-trace-env-new ((res OtelResource) (sc OtelScope) (schema-url str)) -> OtelPbTraceEnv
-    (let ((resource (strbuf-to-str (pb-submsg (strbuf-new 64) 1 (pb-enc-resource res))))
-          (scope (strbuf-to-str (pb-submsg (strbuf-new 64) 1 (pb-enc-scope sc))))
-          (schema (strbuf-to-str (pb-str-nz (strbuf-new 32) 3 schema-url))))
-      (make-otelpbtraceenv resource scope schema schema)))
+    (let ((schema (pb-enc-url schema-url)))
+      (make-otelpbtraceenv (pb-field1 (pb-enc-resource res)) (pb-field1 (pb-enc-scope sc)) schema schema)))
 
   ;; Compute exact encoded ExportTraceServiceRequest byte size for spans-bytes-len pre-encoded span bytes in O(1).
   (def otel-pb-trace-env-size ((env OtelPbTraceEnv) (spans-bytes-len i64)) -> i64
@@ -1656,145 +1627,121 @@
 
   ;; Wrap concatenated field-2 span bytes into a valid ExportTraceServiceRequest byte-identical to otel-pb-encode-trace-request.
   (def otel-pb-trace-env-wrap ((env OtelPbTraceEnv) (spans-bytes str)) -> str
-    (let* ((scf (otelpbtraceenv-sc-field env))
-           (scs (otelpbtraceenv-sc-schema env))
-           (rsf (otelpbtraceenv-res-field env))
-           (rss (otelpbtraceenv-rs-schema env))
+    (let* ((scf (otelpbtraceenv-sc-field env)) (scs (otelpbtraceenv-sc-schema env))
+           (rsf (otelpbtraceenv-res-field env)) (rss (otelpbtraceenv-rs-schema env))
            (ss-len (fx+ (string-length scf) (fx+ (string-length spans-bytes) (string-length scs))))
            (rs-len (fx+ (string-length rsf) (fx+ (pb-ld-size ss-len) (string-length rss))))
-           ((sb0 !strbuf) (strbuf-new (pb-ld-size rs-len)))
-           ((sb1 !strbuf) (pw/put-v32 (pw/put-tag-fast sb0 1 2) rs-len))
-           ((sb2 !strbuf) (strbuf-push-str! sb1 rsf))
-           ((sb3 !strbuf) (pw/put-v32 (pw/put-tag-fast sb2 2 2) ss-len))
-           ((sb4 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb3 scf) spans-bytes) scs))
-           ((sb5 !strbuf) (strbuf-push-str! sb4 rss)))
-      (strbuf-to-str sb5)))
+           ((sb0 !strbuf) (strbuf-push-str! (pb-hdr (strbuf-new (pb-ld-size rs-len)) 10 rs-len) rsf))
+           ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! (pb-hdr sb0 18 ss-len) scf) spans-bytes)))
+      (pb-freeze-sb (strbuf-push-str! (strbuf-push-str! sb1 scs) rss))))
 
-  ;; Append a vector of OtelU64 values as packed little-endian fixed64 bytes directly into sb.
-  ;; The caller already wrote the tag and the exact 8*n length, so no intermediate string is copied.
-  (def- pb-pack-fixed64 ((xs (vec OtelU64)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  ;; Append OtelU64 values xs[i..n) as packed little-endian fixed64 bytes.
+  (def- pb-pack-fixed64 ((sb !strbuf) (xs (vec OtelU64)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
-      (pb-pack-fixed64 xs (fx+ i 1) n (push-u64-le sb (at xs i)))))
+      (pb-pack-fixed64 (push-u64-le sb (at xs i)) xs (fx+ i 1) n)))
 
-  ;; Pack a vector of OtelU64 values as packed protobuf uint64 varints (limbs masked to 32 bits).
-  (def- pb-pack-varint64 ((xs (vec OtelU64)) (i i64) (n i64) (sb !strbuf)) -> str
+  ;; Append OtelU64 values xs[i..n) as packed uint64 varints.
+  (def- pb-pack-varint64 ((sb !strbuf) (xs (vec OtelU64)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((u (at xs i)))
-        (pb-pack-varint64 xs (fx+ i 1) n
-          (pw/put-v64 sb (fxand (otelu64-hi32 u) 4294967295) (fxand (otelu64-lo32 u) 4294967295))))))
+      sb
+      (let* ((u (at xs i)) (hi (fxand (otelu64-hi32 u) 4294967295)) (lo (fxand (otelu64-lo32 u) 4294967295)))
+        (pb-pack-varint64 (if (fx= hi 0) (pw/put-v32 sb lo) (pw/put-v64 sb hi lo)) xs (fx+ i 1) n))))
 
-  ;; Encode the attributes, start, and time fields that every data point starts with.
-  (def- pb-point-head ((sb !strbuf) (attrs (vec OtelAttr)) (fnum i64) (start OtelU64) (time OtelU64)) -> !strbuf
-    (pb-fixed64 (pb-fixed64 (pb-push-attrs sb attrs fnum) 2 start) 3 time))
+  ;; Append a packed repeated fixed64 field unless xs is empty.
+  (def- pb-fixed64s ((sb !strbuf) (tag i64) (xs (vec OtelU64))) -> !strbuf
+    (let ((n (vec-len xs)))
+      (if (fx= n 0) sb (pb-pack-fixed64 (pb-hdr sb tag (fxshl n 3)) xs 0 n))))
+
+  ;; Append a fixed64 field when present.
+  (def- pb-opt64 ((sb !strbuf) (has bool) (tag i64) (u OtelU64)) -> !strbuf
+    (if has (pb-fixed64 sb tag u) sb))
+
+  ;; Open a data point with the attributes, start, and time fields that every kind starts with.
+  (def- pb-point-head ((cap i64) (tag i64) (attrs (vec OtelAttr)) (start OtelU64) (time OtelU64)) -> !strbuf
+    (pb-fixed64 (pb-fixed64 (pb-push-attrs (strbuf-new cap) tag (otel-dedup-attrs attrs) 0) 17 start) 25 time))
 
   ;; Encode repeated NumberDataPoint messages (field 1 of Gauge/Sum).
   (def- pb-push-num-points ((sb !strbuf) (pts (vec OtelNumberPoint)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
       (let* ((pt (at pts i))
-             ((p0 !strbuf) (strbuf-new 64))
-             ((p3 !strbuf) (pb-point-head p0 (otelnumberpoint-attrs pt) 7 (otelnumberpoint-start-ns pt) (otelnumberpoint-time-ns pt)))
-             ((p4 !strbuf) (pb-fixed64 p3 (if (otelnumberpoint-is-double pt) 4 6) (otelnumberpoint-val pt)))
-             ((p5 !strbuf) (pb-u32-nz p4 8 (otelnumberpoint-flags pt))))
-        (pb-push-num-points (pb-submsg sb 1 (strbuf-to-str p5)) pts (fx+ i 1) n))))
+             ((p0 !strbuf) (pb-point-head 128 58 (otelnumberpoint-attrs pt) (otelnumberpoint-start-ns pt) (otelnumberpoint-time-ns pt)))
+             ((p1 !strbuf) (pb-fixed64 p0 (if (otelnumberpoint-is-double pt) 33 49) (otelnumberpoint-val pt)))
+             ((p2 !strbuf) (pb-u32-nz p1 64 (otelnumberpoint-flags pt))))
+        (pb-push-num-points (pb-bytes sb 10 (pb-freeze-sb p2)) pts (fx+ i 1) n))))
 
   ;; Encode repeated HistogramDataPoint messages (field 1 of Histogram).
   (def- pb-push-hist-points ((sb !strbuf) (pts (vec OtelHistPoint)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let* ((pt (at pts i))
-             (bcs (otelhistpoint-bucket-counts pt))
-             (bds (otelhistpoint-bounds-bits pt))
-             ((p0 !strbuf) (strbuf-new 128))
-             ((p3 !strbuf) (pb-point-head p0 (otelhistpoint-attrs pt) 9 (otelhistpoint-start-ns pt) (otelhistpoint-time-ns pt)))
-             ((p4 !strbuf) (pb-fixed64 p3 4 (otelhistpoint-count pt)))
-             ((p5 !strbuf) (if (otelhistpoint-has-sum pt) (pb-fixed64 p4 5 (otelhistpoint-sum-bits pt)) p4))
-             (nb (vec-len bcs))
-             ((p6 !strbuf) (if (fx> nb 0) (pb-pack-fixed64 bcs 0 nb (pw/put-v32 (pw/put-tag-fast p5 6 2) (fxshl nb 3))) p5))
-             (nd (vec-len bds))
-             ((p7 !strbuf) (if (fx> nd 0) (pb-pack-fixed64 bds 0 nd (pw/put-v32 (pw/put-tag-fast p6 7 2) (fxshl nd 3))) p6))
-             ((p8 !strbuf) (if (otelhistpoint-has-min pt) (pb-fixed64 p7 11 (otelhistpoint-min-bits pt)) p7))
-             ((p9 !strbuf) (if (otelhistpoint-has-max pt) (pb-fixed64 p8 12 (otelhistpoint-max-bits pt)) p8)))
-        (pb-push-hist-points (pb-submsg sb 1 (strbuf-to-str p9)) pts (fx+ i 1) n))))
+      (let* ((pt (at pts i)) (bcs (otelhistpoint-bucket-counts pt))
+             ((p0 !strbuf) (pb-point-head (fx+ 192 (fxshl (vec-len bcs) 4)) 74 (otelhistpoint-attrs pt) (otelhistpoint-start-ns pt) (otelhistpoint-time-ns pt)))
+             ((p1 !strbuf) (pb-fixed64 p0 33 (otelhistpoint-count pt)))
+             ((p2 !strbuf) (pb-opt64 p1 (otelhistpoint-has-sum pt) 41 (otelhistpoint-sum-bits pt)))
+             ((p3 !strbuf) (pb-fixed64s (pb-fixed64s p2 50 bcs) 58 (otelhistpoint-bounds-bits pt)))
+             ((p4 !strbuf) (pb-opt64 p3 (otelhistpoint-has-min pt) 89 (otelhistpoint-min-bits pt)))
+             ((p5 !strbuf) (pb-opt64 p4 (otelhistpoint-has-max pt) 97 (otelhistpoint-max-bits pt))))
+        (pb-push-hist-points (pb-bytes sb 10 (pb-freeze-sb p5)) pts (fx+ i 1) n))))
 
-  ;; Encode ExponentialHistogramDataPoint.Buckets submessage.
-  (def- pb-enc-exp-buckets ((b OtelExpBuckets)) -> str
-    (let* ((cs (otelexpbuckets-counts b))
-           ((s0 !strbuf) (strbuf-new 32))
-           ((s1 !strbuf) (pb-u32-nz s0 1 (zigzag32 (otelexpbuckets-offset b))))
-           ((s2 !strbuf) (if (fx> (vec-len cs) 0)
-                           (pb-submsg s1 2 (pb-pack-varint64 cs 0 (vec-len cs) (strbuf-new (fx* (vec-len cs) 2))))
-                           s1)))
-      (strbuf-to-str s2)))
+  ;; Append an ExponentialHistogramDataPoint.Buckets field.
+  (def- pb-push-exp-buckets ((sb !strbuf) (tag i64) (b OtelExpBuckets)) -> !strbuf
+    (let* ((cs (otelexpbuckets-counts b)) (n (vec-len cs))
+           ((s0 !strbuf) (pb-u32-nz (strbuf-new 32) 8 (zigzag32 (otelexpbuckets-offset b))))
+           ((s1 !strbuf) (if (fx= n 0) s0
+                           (pb-bytes s0 18 (pb-freeze-sb (pb-pack-varint64 (strbuf-new (fxshl n 1)) cs 0 n))))))
+      (pb-bytes sb tag (pb-freeze-sb s1))))
 
   ;; Encode repeated ExponentialHistogramDataPoint messages (field 1 of ExponentialHistogram).
   (def- pb-push-exphist-points ((sb !strbuf) (pts (vec OtelExpHistPoint)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let* ((pt (at pts i))
-             ((p0 !strbuf) (strbuf-new 128))
-             ((p3 !strbuf) (pb-point-head p0 (otelexphistpoint-attrs pt) 1 (otelexphistpoint-start-ns pt) (otelexphistpoint-time-ns pt)))
-             ((p4 !strbuf) (pb-fixed64 p3 4 (otelexphistpoint-count pt)))
-             ((p5 !strbuf) (if (otelexphistpoint-has-sum pt) (pb-fixed64 p4 5 (otelexphistpoint-sum-bits pt)) p4))
-             ((p6 !strbuf) (pb-u32-nz p5 6 (zigzag32 (otelexphistpoint-scale pt))))
-             ((p7 !strbuf) (pb-fixed64 p6 7 (otelexphistpoint-zero-count pt)))
-             ((p8 !strbuf) (pb-submsg p7 8 (pb-enc-exp-buckets (otelexphistpoint-positive pt))))
-             ((p9 !strbuf) (pb-submsg p8 9 (pb-enc-exp-buckets (otelexphistpoint-negative pt))))
-             ((p10 !strbuf) (if (otelexphistpoint-has-min pt) (pb-fixed64 p9 12 (otelexphistpoint-min-bits pt)) p9))
-             ((p11 !strbuf) (if (otelexphistpoint-has-max pt) (pb-fixed64 p10 13 (otelexphistpoint-max-bits pt)) p10))
-             ((p12 !strbuf) (if (otel-u64-nonzero-p (otelexphistpoint-zero-threshold-bits pt))
-                              (pb-fixed64 p11 14 (otelexphistpoint-zero-threshold-bits pt)) p11)))
-        (pb-push-exphist-points (pb-submsg sb 1 (strbuf-to-str p12)) pts (fx+ i 1) n))))
+      (let* ((pt (at pts i)) (zt (otelexphistpoint-zero-threshold-bits pt))
+             ((p0 !strbuf) (pb-point-head 256 10 (otelexphistpoint-attrs pt) (otelexphistpoint-start-ns pt) (otelexphistpoint-time-ns pt)))
+             ((p1 !strbuf) (pb-fixed64 p0 33 (otelexphistpoint-count pt)))
+             ((p2 !strbuf) (pb-opt64 p1 (otelexphistpoint-has-sum pt) 41 (otelexphistpoint-sum-bits pt)))
+             ((p3 !strbuf) (pb-fixed64 (pb-u32-nz p2 48 (zigzag32 (otelexphistpoint-scale pt))) 57 (otelexphistpoint-zero-count pt)))
+             ((p4 !strbuf) (pb-push-exp-buckets (pb-push-exp-buckets p3 66 (otelexphistpoint-positive pt)) 74 (otelexphistpoint-negative pt)))
+             ((p5 !strbuf) (pb-opt64 p4 (otelexphistpoint-has-min pt) 97 (otelexphistpoint-min-bits pt)))
+             ((p6 !strbuf) (pb-opt64 p5 (otelexphistpoint-has-max pt) 105 (otelexphistpoint-max-bits pt)))
+             ((p7 !strbuf) (pb-opt64 p6 (otel-u64-nonzero-p zt) 113 zt)))
+        (pb-push-exphist-points (pb-bytes sb 10 (pb-freeze-sb p7)) pts (fx+ i 1) n))))
 
-  ;; Encode one OTLP v1.3.2 Metric message, with the data buffer sized from the point count
-  ;; instead of doubling up from 64 bytes and copying every point again on the way.
-  (def- pb-enc-metric ((m OtelWireMetric)) -> str
-    (bind ((fnum i64) (body str))
-          (match (otelwiremetric-data m)
-            ((OMGauge pts)
-             (let ((n (vec-len pts)))
-               (values 5 (pb-freeze-sb (pb-push-num-points (strbuf-new (pb-est-cap n)) pts 0 n)))))
-            ((OMSum pts temp mono)
-             (let* ((n (vec-len pts))
-                    ((u0 !strbuf) (pb-push-num-points (strbuf-new (pb-est-cap n)) pts 0 n))
-                    ((u1 !strbuf) (pb-u32-nz u0 2 temp))
-                    ((u2 !strbuf) (if mono (pb-u32-nz u1 3 1) u1)))
-               (values 7 (pb-freeze-sb u2))))
-            ((OMHistogram pts temp)
-             (let* ((n (vec-len pts))
-                    ((u0 !strbuf) (pb-push-hist-points (strbuf-new (pb-est-cap n)) pts 0 n))
-                    ((u1 !strbuf) (pb-u32-nz u0 2 temp)))
-               (values 9 (pb-freeze-sb u1))))
-            ((OMExpHistogram pts temp)
-             (let* ((n (vec-len pts))
-                    ((u0 !strbuf) (pb-push-exphist-points (strbuf-new (pb-est-cap n)) pts 0 n))
-                    ((u1 !strbuf) (pb-u32-nz u0 2 temp)))
-               (values 10 (pb-freeze-sb u1)))))
-      (let* (((s0 !strbuf) (strbuf-new 128))
-             ((s1 !strbuf) (pb-str-nz s0 1 (otelwiremetric-name m)))
-             ((s2 !strbuf) (pb-str-nz s1 2 (otelwiremetric-description m)))
-             ((s3 !strbuf) (pb-str-nz s2 3 (otelwiremetric-unit m))))
-        (pb-freeze-sb (pb-submsg s3 fnum body)))))
+  ;; Encode the data message of a Metric, returning its field tag and body.
+  (def- pb-enc-metric-data ((d OtelMetricData)) -> (values i64 str)
+    (match d
+      ((OMGauge pts)
+       (let ((n (vec-len pts)))
+         (values 42 (pb-freeze-sb (pb-push-num-points (pb-new-buf n) pts 0 n)))))
+      ((OMSum pts temp mono)
+       (let* ((n (vec-len pts))
+              ((u0 !strbuf) (pb-u32-nz (pb-push-num-points (pb-new-buf n) pts 0 n) 16 temp)))
+         (values 58 (pb-freeze-sb (pb-u32-nz u0 24 (if mono 1 0))))))
+      ((OMHistogram pts temp)
+       (let ((n (vec-len pts)))
+         (values 74 (pb-freeze-sb (pb-u32-nz (pb-push-hist-points (pb-new-buf n) pts 0 n) 16 temp)))))
+      ((OMExpHistogram pts temp)
+       (let ((n (vec-len pts)))
+         (values 82 (pb-freeze-sb (pb-u32-nz (pb-push-exphist-points (pb-new-buf n) pts 0 n) 16 temp)))))))
 
-  ;; Append repeated Metric submessages (field 2 of ScopeMetrics).
+  ;; Append repeated Metric submessages (field 2 of ScopeMetrics), copying each data body once.
   (def- pb-push-metrics ((sb !strbuf) (ms (vec OtelWireMetric)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
-      (pb-push-metrics (pb-submsg sb 2 (pb-enc-metric (at ms i))) ms (fx+ i 1) n)))
+      (let* ((m (at ms i))
+             ((s0 !strbuf) (pb-str-nz (pb-str-nz (strbuf-new 128) 10 (otelwiremetric-name m)) 18 (otelwiremetric-description m)))
+             (head (pb-freeze-sb (pb-str-nz s0 26 (otelwiremetric-unit m)))))
+        (bind ((tag i64) (body str)) (pb-enc-metric-data (otelwiremetric-data m))
+          (pb-push-metrics
+            (pb-bytes (strbuf-push-str! (pb-hdr sb 18 (fx+ (string-length head) (pb-ld-size (string-length body)))) head) tag body)
+            ms (fx+ i 1) n)))))
 
   ;; Encode an OTLP v1.3.2 ExportMetricsServiceRequest with independent Resource and Scope schema URLs.
   (def otel-pb-encode-metrics-request-ex ((res OtelResource) (sc OtelScope) (metrics (vec OtelWireMetric))
                                           (res-schema-url str) (scope-schema-url str)) -> str
-    (let* ((n (vec-len metrics))
-           ((sm1 !strbuf) (pb-submsg (strbuf-new (pb-est-cap n)) 1 (pb-enc-scope sc)))
-           ((sm3 !strbuf) (pb-str-nz (pb-push-metrics sm1 metrics 0 n) 3 scope-schema-url))
-           (sm (pb-freeze-sb sm3))
-           ((rm1 !strbuf) (pb-submsg (strbuf-new 256) 1 (pb-enc-resource res)))
-           ((rm3 !strbuf) (pb-str-nz (pb-submsg rm1 2 sm) 3 res-schema-url))
-           (rm (pb-freeze-sb rm3)))
-      (pb-freeze-sb (pb-submsg (strbuf-new 256) 1 rm))))
+    (let ((n (vec-len metrics)))
+      (pb-wrap-scope (pb-str-nz (pb-push-metrics (pb-bytes (pb-new-buf n) 10 (pb-enc-scope sc)) metrics 0 n) 26 scope-schema-url)
+        (pb-enc-resource res) (pb-enc-url res-schema-url))))
 
   ;; Encode an OTLP v1.3.2 ExportMetricsServiceRequest using a shared schema URL for resource and scope.
   (def otel-pb-encode-metrics-request ((res OtelResource) (sc OtelScope) (metrics (vec OtelWireMetric))
@@ -1803,37 +1750,28 @@
 
   ;; Encode one OTLP v1.3.2 LogRecord message.
   (def- pb-enc-log ((lg OtelWireLog)) -> str
-    (bind ((bpv PbVal) (blen i64)) (pb-prep-val (otelwirelog-body lg))
-      (let* (((s0 !strbuf) (strbuf-new 256))
-             ((s1 !strbuf) (pb-fixed64 s0 1 (otelwirelog-time-ns lg)))
-             ((s2 !strbuf) (pb-u32-nz s1 2 (otelwirelog-severity-num lg)))
-             ((s3 !strbuf) (pb-str-nz s2 3 (otelwirelog-severity-text lg)))
-             ((s4 !strbuf) (pb-write-pv (pw/put-v32 (pw/put-tag-fast s3 5 2) blen) bpv))
-             ((s5 !strbuf) (pb-push-attrs s4 (otelwirelog-attrs lg) 6))
-             ((s6 !strbuf) (pb-u32-nz s5 7 (otelwirelog-dropped-attrs lg)))
-             ((s7 !strbuf) (pb-fixed32-nz s6 8 (otelwirelog-flags lg)))
-             ((s8 !strbuf) (pb-bytes-nz s7 9 (otelwirelog-trace-id lg)))
-             ((s9 !strbuf) (pb-bytes-nz s8 10 (otelwirelog-span-id lg)))
-             ((s10 !strbuf) (pb-fixed64 s9 11 (otelwirelog-observed-ns lg))))
-        (strbuf-to-str s10))))
+    (bind ((p OtelVal) (r (list PbStep)) (vl i64)) (pb-plan (otelwirelog-body lg) nil)
+      (let* ((fl (otelwirelog-flags lg))
+             ((s0 !strbuf) (pb-u32-nz (pb-fixed64 (strbuf-new 256) 9 (otelwirelog-time-ns lg)) 16 (otelwirelog-severity-num lg)))
+             ((s1 !strbuf) (pb-run-steps (pb-put-step (pb-str-nz s0 26 (otelwirelog-severity-text lg)) 42 vl p) r))
+             ((s2 !strbuf) (pb-push-attrs s1 50 (otel-dedup-attrs (otelwirelog-attrs lg)) 0))
+             ((s3 !strbuf) (pb-u32-nz s2 56 (otelwirelog-dropped-attrs lg)))
+             ((s4 !strbuf) (if (fx= fl 0) s3 (strbuf-push-u32! (strbuf-push-byte! s3 69) fl)))
+             ((s5 !strbuf) (pb-bytes-nz (pb-bytes-nz s4 74 (otelwirelog-trace-id lg)) 82 (otelwirelog-span-id lg))))
+        (pb-freeze-sb (pb-fixed64 s5 89 (otelwirelog-observed-ns lg))))))
 
   ;; Append repeated LogRecord submessages (field 2 of ScopeLogs).
   (def- pb-push-logs ((sb !strbuf) (logs (vec OtelWireLog)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
-      (pb-push-logs (pb-submsg sb 2 (pb-enc-log (at logs i))) logs (fx+ i 1) n)))
+      (pb-push-logs (pb-bytes sb 18 (pb-enc-log (at logs i))) logs (fx+ i 1) n)))
 
   ;; Encode an OTLP v1.3.2 ExportLogsServiceRequest with independent Resource and Scope schema URLs.
   (def otel-pb-encode-logs-request-ex ((res OtelResource) (sc OtelScope) (logs (vec OtelWireLog))
                                        (res-schema-url str) (scope-schema-url str)) -> str
-    (let* ((n (vec-len logs))
-           ((sl1 !strbuf) (pb-submsg (strbuf-new (pb-est-cap n)) 1 (pb-enc-scope sc)))
-           ((sl3 !strbuf) (pb-str-nz (pb-push-logs sl1 logs 0 n) 3 scope-schema-url))
-           (sl (pb-freeze-sb sl3))
-           ((rl1 !strbuf) (pb-submsg (strbuf-new 256) 1 (pb-enc-resource res)))
-           ((rl3 !strbuf) (pb-str-nz (pb-submsg rl1 2 sl) 3 res-schema-url))
-           (rl (pb-freeze-sb rl3)))
-      (pb-freeze-sb (pb-submsg (strbuf-new 256) 1 rl))))
+    (let ((n (vec-len logs)))
+      (pb-wrap-scope (pb-str-nz (pb-push-logs (pb-bytes (pb-new-buf n) 10 (pb-enc-scope sc)) logs 0 n) 26 scope-schema-url)
+        (pb-enc-resource res) (pb-enc-url res-schema-url))))
 
   ;; Encode an OTLP v1.3.2 ExportLogsServiceRequest using a shared schema URL for resource and scope.
   (def otel-pb-encode-logs-request ((res OtelResource) (sc OtelScope) (logs (vec OtelWireLog))
