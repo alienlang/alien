@@ -268,7 +268,8 @@
     "win64_json_pointer_checked_mime_checked_parity_test.aln"
     "win64_bencode_checked_etag_checked_parity_test.aln"
     "win64_jpeg_idct_gif_quant_parity_test.aln"
-    "win64_brotli_xform_crypto_scalar25519_parity_test.aln"))
+    "win64_brotli_xform_crypto_scalar25519_parity_test.aln"
+    "win64_mime_checked_flatbuffers_checked_parity_test.aln"))
 
 ;; Ordered list of slowest known multi-target suites (longest first). It stands in three parts, because a function has at most
 ;; 150 lines.

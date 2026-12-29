@@ -1,0 +1,154 @@
+(import mime_checked :as m)
+(import parity_buffers :as b)
+(import str :as s)
+
+;; Exercise a nonzero source slice, full metadata, scalar checks and the predicate.
+(def- validate-span ((name str) (text str) (start i64) (end i64) (maxlen i64)
+                     (maxparams i64) (maxval i64) (slots i64)) -> any !io
+  (let* ((src (b/bytes (cat "#?!" text "f7")))
+         (meta (m/mime-validate-into src start end maxlen maxparams maxval (i64-vec-make slots 67)))
+         (rc (m/mime-meta-rc meta)))
+    (print (cat name "=" (b/meta-image meta) ":" (str rc)
+             ":" (str (m/mime-validate src start end maxlen maxparams maxval))
+             ":" (b/flag (m/mime-valid? src start end maxlen maxparams maxval))))))
+
+;; Check only the selected window, ending before two source canaries.
+(def- validate ((name str) (text str)) -> any !io
+  (let ((start (len "#?!")))
+    (validate-span name text start (fx+ start (len text)) 100 8 100 12)))
+
+;; Probe tchar interval edges in the type lead.
+(def- tchar-edges ((codes (list i64))) -> any !io
+  (if (null codes) nil
+    (let ((c (car codes)))
+      (validate (cat "tchar-" (str c)) (cat (bytes-byte c) "/plain"))
+      (tchar-edges (cdr codes)))))
+
+;; Hold the wire fixed while varying max-len across the exact budget edge.
+(def- maxlen-edges ((lens (list i64)) (text str)) -> any !io
+  (if (null lens) nil
+    (let* ((n (car lens)) (start (len "#?!"))
+           (end (fx+ start (len text))))
+      (validate-span (cat "maxlen-" (str n)) text start end n 8 100 12)
+      (maxlen-edges (cdr lens) text))))
+
+;; Distinguish spelling, slash placement, case and parameter grammar arms.
+(def- grammar-rows () -> any !io
+  (progn
+    (tchar-edges (list 0 32 33 39 42 47 48 57 58 64 65 90 91 96 97 122 123 126 127 128 255))
+    (validate "empty" "")
+    (validate "slash-only" "/")
+    (validate "no-slash" "text")
+    (validate "lead-slash" "/plain")
+    (validate "trail-slash" "text/")
+    (validate "plain" "text/plain")
+    (validate "upper" "TEXT/PLAIN")
+    (validate "mixed" "TeXt/PlAiN")
+    (validate "digit-type" "9/plain")
+    (validate "digit-sub" "text/9")
+    (validate "colon-type" ":/plain")
+    (validate "space-type" " /plain")
+    (validate "at-type" "@/plain")
+    (validate "bracket-type" "[/plain")
+    (validate "brace-sub" "text/{x}")
+    (validate "del-sub" (cat "text/pl" (bytes-byte 127)))
+    (validate "ctl-sub" "text/pl\ry")
+    (validate "one-param" "text/plain;charset=utf-8")
+    (validate "two-params" "text/plain;charset=utf-8;boundary=abc123")
+    (validate "ows-param" "text/plain ; charset=utf-8")
+    (validate "ows-around-eq" "text/plain;charset = utf-8")
+    (validate "quoted" "text/plain;title=\"hello world\"")
+    (validate "quoted-empty" "text/plain;title=\"\"")
+    (validate "escaped" "text/plain;title=\"a\\\"b\"")
+    (validate "unterminated" "text/plain;title=\"abc")
+    (validate "lone-backslash" "text/plain;title=\"ab\\")
+    (validate "bad-escape" (cat "text/plain;title=\"ab\\" (bytes-byte 1) "\""))
+    (validate "empty-value" "text/plain;x=")
+    (validate "dup-exact" "text/plain;x=1;x=2")
+    (validate "dup-case" "text/plain;x=1;X=2")
+    (validate "dup-charset-case" "text/plain;charset=a;CHARSET=b")
+    (validate "trail-semi" "text/plain;")
+    (validate "double-semi" "text/plain;;x=1")
+    (validate "no-name" "text/plain;=1")
+    (validate "no-equals" "text/plain;x")
+    (validate "ows-only-tail" "text/plain \t")
+    (validate "charset-span" "text/plain;charset=UTF-8;boundary=XYZ")
+    (validate "boundary-empty" "text/plain;boundary=")
+    (validate-span "quoted-100" (cat "text/plain;title=\"" (s/repeat "v" 100) "\"")
+      (len "#?!") (fx+ (len "#?!") 119) 200 8 100 12)
+    (validate-span "quoted-101" (cat "text/plain;title=\"" (s/repeat "v" 101) "\"")
+      (len "#?!") (fx+ (len "#?!") 120) 200 8 100 12)
+    (validate-span "type-127" (cat (s/repeat "a" 127) "/plain")
+      (len "#?!") (fx+ (len "#?!") 133) 200 8 100 12)
+    (validate-span "type-128" (cat (s/repeat "a" 128) "/plain")
+      (len "#?!") (fx+ (len "#?!") 134) 200 8 100 12)
+    (validate "many-params" "text/plain;a=1;b=2;c=3;d=4;e=5;f=6;g=7;h=8")
+    (validate "nine-params" "text/plain;a=1;b=2;c=3;d=4;e=5;f=6;g=7;h=8;i=9")))
+
+;; Make caller-bound, budget and slot edges observable without losing sentinels.
+(def- argument-rows () -> any !io
+  (let* ((text "text/plain;charset=utf-8") (src (b/bytes (cat "#?!" text "f7")))
+         (start (len "#?!")) (end (fx+ start (len text))))
+    (progn
+      (maxlen-edges (list (fx- (len text) 1) (len text) (fx+ (len text) 1)) text)
+      (validate-span "start-negative" text -1 end 100 8 100 12)
+      (validate-span "end-overflow" text start (fx+ (u8-vec-len src) 1) 100 8 100 12)
+      (validate-span "empty-span" text start start 100 8 100 12)
+      (validate-span "backward-span" text start (fx- start 1) 100 8 100 12)
+      (validate-span "meta-exact" text start end 100 8 100 12)
+      (validate-span "meta-short" text start end 100 8 100 11)
+      (validate-span "meta-roomy" text start end 100 8 100 14)
+      (validate-span "params-exact" "text/plain;a=1;b=2" start (fx+ start 18) 100 2 100 12)
+      (validate-span "params-short" "text/plain;a=1;b=2" start (fx+ start 18) 100 1 100 12)
+      (validate-span "val-exact" "text/plain;x=abc" start (fx+ start 16) 100 8 3 12)
+      (validate-span "val-short" "text/plain;x=abc" start (fx+ start 16) 100 8 2 12)
+      (validate-span "neg-maxlen" text start end -1 8 100 12)
+      (validate-span "many-maxparams" text start end 100 65 100 12))))
+
+;; Observe the exact type wire size next to the checked and affine emitters.
+(def- emit-type ((name str) (text str) (ts i64) (te i64) (ss i64) (se i64)
+                 (cap i64) (wp i64)) -> any !io
+  (let* ((src (b/bytes (cat "xx?" text "8!")))
+         (check (m/mime-emit-type-check src ts te ss se (u8-vec-make cap 0) wp))
+         (dst (m/mime-emit-type-into src ts te ss se (u8-vec-make cap 181) wp)))
+    (print (cat name "=" (str (m/mime-type-wire-size src ts te ss se))
+             ":" (str check) ":" (b/byte-image dst)))))
+
+;; Compare canonical lowercase, capacity edges and transactional refusals.
+(def- emit-type-rows () -> any !io
+  (let* ((text "TEXT/PLAIN") (ts (len "xx?")) (te (fx+ ts 4)) (ss (fx+ ts 5)) (se (fx+ ts 10))
+         (need 10) (fit (fx+ 5 need)))
+    (progn
+      (emit-type "type-lower" text ts te ss se (fx+ fit 2) 5)
+      (emit-type "type-exact" text ts te ss se fit 5)
+      (emit-type "type-short" text ts te ss se (fx- fit 1) 5)
+      (emit-type "type-empty" text ts ts ss se 12 5)
+      (emit-type "type-toolong" (cat (s/repeat "q" 128) "/b") ts (fx+ ts 128) (fx+ ts 129) (fx+ ts 130) 140 5)
+      (emit-type "type-wp-negative" text ts te ss se 20 -1)
+      (emit-type "type-wp-overflow" text ts te ss se 20 19))))
+
+;; Observe the exact parameter wire size next to the checked and affine emitters.
+(def- emit-param ((name str) (text str) (ns i64) (ne i64) (vs i64) (ve i64)
+                  (cap i64) (wp i64)) -> any !io
+  (let* ((src (b/bytes (cat "xx?" text "8!")))
+         (check (m/mime-emit-param-check src ns ne vs ve (u8-vec-make cap 0) wp))
+         (dst (m/mime-emit-param-into src ns ne vs ve (u8-vec-make cap 181) wp)))
+    (print (cat name "=" (str (m/mime-param-wire-size src ns ne vs ve))
+             ":" (str check) ":" (b/byte-image dst)))))
+
+;; Compare bare-token, quoted and escaped bodies with capacity edges.
+(def- emit-param-rows () -> any !io
+  (let* ((tok "charset=utf-8") (ns (len "xx?")) (ne (fx+ ns 7)) (vs (fx+ ns 8)) (ve (fx+ ns 13))
+         (need 15) (fit (fx+ 5 need)))
+    (progn
+      (emit-param "param-token" tok ns ne vs ve (fx+ fit 2) 5)
+      (emit-param "param-exact" tok ns ne vs ve fit 5)
+      (emit-param "param-short" tok ns ne vs ve (fx- fit 1) 5)
+      (emit-param "param-quoted" "title=hello world" ns (fx+ ns 5) (fx+ ns 6) (fx+ ns 17) 30 5)
+      (emit-param "param-escape" "title=a\"b" ns (fx+ ns 5) (fx+ ns 6) (fx+ ns 9) 30 5)
+      (emit-param "param-bad-name" " =v" ns (fx+ ns 1) (fx+ ns 2) (fx+ ns 3) 20 5)
+      (emit-param "param-wp-negative" tok ns ne vs ve 25 -1))))
+
+;; Emit an explicit marker after the last result.
+(def xa-cli-main () -> i64 !io
+  (progn (grammar-rows) (argument-rows) (emit-type-rows) (emit-param-rows) (print "complete") 0))
