@@ -7,7 +7,7 @@
   (import touch.bc_emit :as bc)
   (import result :as res)
   (import wave2a_mods.support)
-  (export test-sexpr-direct-pins test-fe-depth-hardening)
+  (export test-sexpr-direct-pins test-fe-depth-hardening test-fe-hand-built-case test-fe-thread-after-comment)
 
   ;; Repeat string s n times (used for exact fe_sexpr nesting depth=128/129 boundary pins).
   (def- rep-str ((s str) (n i64) (acc str)) -> str
@@ -147,4 +147,55 @@
                                ((fe/FeErr _ _) nil)))
                            (check "fe-parse-type-depth-100-o1-stack"
                              (match r-ty100 ((fe/FeOk m) (fx> (len (fem/fe-emit-native-alien m)) 100)) ((fe/FeErr _ _) nil))))))))))))
-)
+
+  ;; App whose first function g has an ADT and an Event to match on.
+  (def- src-case () -> str
+    (cat "(struct State (n i64))\n(data D (Foo (x i64)) (Bar))\n(def- g ((s State) (e Event) (d D)) -> i64 1)\n(def init () -> State (make-State 0))\n"
+         "(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) -> VNode (v-text 1 (default-style) \"x\"))\n"))
+
+  ;; Hand-built list of the symbol hd and the arguments xs.
+  (def- sym-list ((hd str) (xs (list sx/SExpr))) -> sx/SExpr (sx/SList (cons (sx/SSym hd) xs)))
+
+  ;; Hand-built symbols for the names ns.
+  (def- syms ((ns (list str)) (acc (list sx/SExpr))) -> (list sx/SExpr)
+    (if (null ns) (reverse acc) (syms (cdr ns) (cons (sx/SSym (car ns)) acc))))
+
+  ;; Body `(match s (pat 1) (_ 0))`.
+  (def- match-body ((pat sx/SExpr)) -> sx/SExpr
+    (sym-list "match" (list (sx/SSym "s") (sx/SList (list pat (sx/SInt 1))) (sx/SList (list (sx/SSym "_") (sx/SInt 0))))))
+
+  ;; Type index and constructor id of the first arm of a lowered match, or (-9 . -9).
+  (def- first-arm-ids ((f (? fe/MirFn))) -> (pair i64 i64)
+    (if (null f) (cons -9 -9)
+      (match (fe/mirfn-body f)
+        ((fe/MEMatch _ arms) (cons (fe/mirmatcharm-type-idx (car arms)) (fe/mirmatcharm-ctor-id (car arms))))
+        (_ (cons -9 -9)))))
+
+  ;; fe-lower-parsed-body takes hand-built symbols, so constructor names in them match in any letter case.
+  (def test-fe-hand-built-case () -> i64 !io
+    (match (fe/fe-compile-env (src-case))
+      ((res/Err _) (check "fe-hand-built-case-app" nil))
+      ((res/Ok em)
+       (let* ((env (car em)) (one (list (sx/SInt 1))) (ev-vars (syms (list "a" "b" "c" "h" "i" "j" "k" "l") nil))
+              (low (lambda ((e sx/SExpr)) -> (? fe/MirFn) (fe/fe-lower-parsed-body e "g" env 0)))
+              (ids (lambda ((pat sx/SExpr)) -> (pair i64 i64) (first-arm-ids (fe/fe-lower-parsed-body (match-body pat) "g" env 0)))))
+         (+ (check "fe-hand-built-ctor-calls"
+              (and (not (null (low (sym-list "MAKE-STATE" one)))) (equal (low (sym-list "MAKE-STATE" one)) (low (sym-list "make-state" one)))
+                   (not (null (low (sym-list "Foo" one)))) (equal (low (sym-list "Foo" one)) (low (sym-list "foo" one)))
+                   (not (null (low (sym-list "AmstNil" nil)))) (null (low (sym-list "EvTap" (syms (list "s" "s" "s" "s" "s" "s" "s" "s") nil))))))
+            (check "fe-hand-built-ctor-patterns"
+              (and (equal (ids (sym-list "Foo" (syms (list "x") nil))) (cons 1 0)) (equal (ids (sx/SSym "BAR")) (cons 1 1))
+                   (equal (ids (sym-list "State" (syms (list "n") nil))) (cons 0 0)) (equal (ids (sym-list "EvTap" ev-vars)) (cons 32000 2))
+                   (equal (ids (sx/SSym "AmstNil")) (cons 32512 0)) (equal (ids (sx/SSym "x")) (cons -1 -1)))))))))
+
+  ;; `->>` in body expands the same with no comment and after one so long that the frontend looks for it in the forms.
+  (def- thread-ok? ((body str)) -> bool
+    (let* ((src (cat "(def init () " body ")\n(def update (s e) s)\n(def view (s) (v-text 1 (default-style) \"hi\"))\n"))
+           (long (fe/fe-compile (cat ";" (rep-str "0123456789abcdef" 512 "") "\n" src))) (short (fe/fe-compile src)))
+      (and (fe/fe-ok? short) (equal long short))))
+
+  ;; Both ways to detect `->>` agree, also for one spelled `|->>|` and for one deep in a form.
+  (def test-fe-thread-after-comment () -> i64 !io
+    (check "fe-thread-after-long-comment"
+      (and (thread-ok? "(->> 1 (+ 2) (- 9))") (thread-ok? "(|->>| 1 (+ 2))") (thread-ok? "(|-\\>>| 1 (+ 2))")
+           (thread-ok? "(let* ((a 1)) (if (= a 1) (+ 1 (* 2 (->> a (- 5)))) 0))") (thread-ok? "(+ 1 2)")))))
