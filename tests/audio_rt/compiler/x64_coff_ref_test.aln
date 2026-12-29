@@ -128,7 +128,40 @@
 (def- verdict ((r (res/Result str str))) -> i64 (match r ((res/Ok _) 0) ((res/Err m) (if (fx>= (string-find m "emit_x64: stack frame" 0) 0) 1 2))))
 (def- frame ((n i64)) -> i64 (let* ((p (wide n)) (a (verdict (ex64/emit-x64-coff p))) (b (verdict (ex64/emit-x64-elf p)))) (if (fx= a b) a 2)))
 
+;; ---- 6. Frame boundary ----
+(def- t-frame-boundary () -> bool
+  (and (fx= (frame 240) 0) (fx= (frame 241) 2) (fx= (frame 251) 2) (fx= (frame 252) 1) (fx= (frame 60) 0) (fx= (frame 300) 1)))
+
+;; ---- 7. Sections, symbols, relocs, unwind, prologue heads ----
+(def- u16 ((v i64)) -> (list i64) (list (fxand v 255) (fxand (fxshr v 8) 255)))
+(def- patch-u32 ((bs str) (off i64) (v i64)) -> str (put-at bs off (bytes (w32 v) (strbuf-new 4))))
+(def- patch-u16 ((bs str) (off i64) (v i64)) -> str (put-at bs off (bytes (u16 v) (strbuf-new 2))))
+(def- patch-byte ((bs str) (off i64) (v i64)) -> str (put-at bs off (bytes (list v) (strbuf-new 1))))
+(def- sec-off ((idx i64)) -> i64 (fx+ 20 (fx* (fx- idx 1) 40)))
+(def- sym-off ((bs str) (i i64)) -> i64 (fx+ (u32-at bs 8) (fx* i 18)))
+(def- said ((p sc/Program) (bs str) (msg str)) -> bool (says (au/audit-x64-coff p bs) msg))
+(def- t-coff-headers ((p sc/Program)) -> bool
+  (let* ((bs (the-coff p)) (o (the-obj bs))
+         (rptr (cd/coffdecsec-raw-ptr (section (cd/coffdecobj-secs o) ".rdata")))
+         (tptr (cd/coffdecsec-raw-ptr (section (cd/coffdecobj-secs o) ".text")))
+         (xptr (cd/coffdecsec-raw-ptr (section (cd/coffdecobj-secs o) ".xdata")))
+         (relptr (cd/coffdecsec-rel-ptr (section (cd/coffdecobj-secs o) ".text")))
+         (s0 (sym-off bs 0)) (s4 (sym-off bs 4)) (s24 (sym-off bs 24)))
+    (and (said p (patch-u32 bs (fx+ (sec-off 2) 36) (fxor (u32-at bs (fx+ (sec-off 2) 36)) 2147483648)) "forbidden writable COFF section")
+         (said p (patch-u32 bs (fx+ (sec-off 1) 36) (fxand (u32-at bs (fx+ (sec-off 1) 36)) -15728641)) "invalid .text index, attributes, or alignment")
+         (said p (patch-byte bs (fx+ s0 16) 99) "unsupported storage class")
+         (said p (patch-u16 bs (fx+ s24 14) 0) "missing DTYPE_FUNCTION")
+         (said p (patch-u32 bs (fx+ s4 8) 16) "offset mismatch")
+         (said p (patch-u16 bs (fx+ relptr 8) 2) "forbidden .text reloc type 2")
+         (said p (patch-u32 bs relptr 297) "not on RIP")
+         (said p (patch-byte bs (fx+ tptr 296) 1) "non-zero COFF in-section disp")
+         (said p (patch-byte bs (fx+ xptr 0) 2) "version != 1")
+         (said p (patch-byte bs (fx+ xptr 0) 9) "flags !=")
+         (said p (patch-byte bs (fx+ xptr 3) 1) "FrameRegister")
+         (said p (patch-byte bs (fx+ xptr 1) (fx+ (byte bs (fx+ xptr 1)) 1)) "SizeOfProlog mismatch")
+         (said p (patch-byte bs (fx+ tptr 144) 86) "invalid Win64 prologue head"))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (let ((p (kw1/w1-gain-mix t)) (q (kw1/w1-biquad8 t)))
-    (first-fail (list (and (slab-of p "_ring_push_n") (slab-of p "_table_set")) (t-flags p) (t-idiv q) (and (t-pdata p) (t-prologue p)) (and (fx= (frame 60) 0) (fx= (frame 300) 1))) 1)))
+    (first-fail (list (and (slab-of p "_ring_push_n") (slab-of p "_table_set")) (t-flags p) (t-idiv q) (and (t-pdata p) (t-prologue p)) (and (fx= (frame 60) 0) (fx= (frame 300) 1)) (t-frame-boundary) (t-coff-headers p)) 1)))
