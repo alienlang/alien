@@ -3,6 +3,7 @@
 ;;; QEMU_AARCH64 can override emulator discovery with an absolute executable path.
 (import sh :as sh)
 (import str :as s)
+(import runtime_host_helpers :as rh)
 
 ;; The sample loops are the timed work: monotonic and realtime reads. Equal consecutive reads are valid, but a stuck
 ;; clock is not.
@@ -63,34 +64,59 @@
       (print (cat "[PASS] AArch64 monotonic clock via " qemu))))
   0)
 
-;; A libc-linked C host reaches the exported clock check without Alien's ELF entry point. Its runtime reads both clocks
-;; through libc clock_gettime, which uses the vDSO itself, so it needs no probe pipe at all.
-(def- clock-lib ((dir str) (cc str) (trace (? str))) -> i64 (!io !fs !exec)
+;; The Pure Alien host reaches the exported clock check without Alien's ELF entry point, calling it through the
+;; lh_call_n register probe and bracketing it with the full lifecycle (init/detach/shutdown), which is stronger
+;; than the retired C caller (it never initialized). Its runtime still reads both clocks through the vDSO.
+(def- clock-lib ((dir str) (cc (list str)) (trace (? str))) -> i64 (!io !fs !exec !try)
   (let* ((src (cat dir "/clock-lib.aln")) (obj (cat dir "/clock-lib.o"))
-         (host (cat dir "/host.c")) (exe (cat dir "/clock-host")))
+         (host-obj (cat dir "/clock-host.o")) (probe-obj (cat dir "/clock-probe.o"))
+         (exe (cat dir "/clock-host")))
     (write-file src (cat (clock-source) "(export-c \"alien_clock_check\" clock-check () -> i64)\n"))
-    (write-file host (cat "#include <stdint.h>\n#include <stdio.h>\n"
-                         "extern int64_t alien_clock_check(void);\n"
-                         "int main(void) {\n"
-                         "  if (alien_clock_check() != 42) return 1;\n"
-                         "  puts(\"42\");\n  return 0;\n}\n"))
-    (clock-run (list "./build/alien" "--lib" "--file" src "--out-obj" obj "-O2"))
-    (clock-run (list cc "-pthread" host obj "-lm" "-o" exe))
+    (clock-run (list "./build/alien" "--lib" "--file" src "--out-obj" obj "-O2" "--verify-ir"))
+    (clock-run (list "./build/alien" "--lib" "--lib-prefix" "h_" "--strict-types"
+                      "--file" "tests/multi_target/runtime/hosts/vdso_clock_host.aln"
+                      "--out-obj" host-obj "-O2" "--verify-ir"))
+    (clock-run (append cc (list "-g" "-c" "tests/multi_target/fixtures/leaf_cabi/cs_x64.S" "-o" probe-obj)))
+    (clock-run (append cc (list host-obj probe-obj obj "-Wl,--defsym=main=h_main"
+                                "-rdynamic" "-ldl" "-pthread" "-lm" "-o" exe)))
     (clock-check-output (list exe))
-    (print "[PASS] --lib C-host monotonic and wall clock")
+    (print "[PASS] --lib Pure Alien host monotonic and wall clock (canary-guarded + lifecycle)")
+    ;; The libc-vDSO syscall-trace assertions stay on the tiny C smoke below: its clock path uses no probe pipe
+    ;; at all, while the Alien host legitimately performs the runtime pipe2 probe at startup.
+    (clock-smoke dir cc trace)
+    0))
+
+;; 8-line C interop smoke (1 statement per line, 0 assertions in C): proves the real --lib object still links
+;; against a plain C translation unit whose clock path uses no probe pipe. The suite checks rc, output, and the
+;; strace log; the functional and lifecycle assertions live in the Pure Alien host driver instead.
+(def- clock-smoke-c () -> str
+  (cat "#include <stdint.h>\n#include <stdio.h>\n"
+       "extern int64_t alien_clock_check(void);\n"
+       "int main(void) {\n"
+       "if (alien_clock_check() != 42) return 1;\n"
+       "puts(\"42\");\n  return 0;\n}\n"))
+
+;; Build, run, and strace the C smoke.
+(def- clock-smoke ((dir str) (cc (list str)) (trace (? str))) -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/clock-lib.aln")) (obj (cat dir "/clock-lib.o"))
+         (host (cat dir "/smoke.c")) (exe (cat dir "/clock-smoke")))
+    (write-file host (clock-smoke-c))
+    (clock-run (append cc (list "-Wall" "-Wextra" "-Werror" "-pthread" host obj "-lm" "-o" exe)))
+    (clock-check-output (list exe))
+    (print "[PASS] --lib C-smoke monotonic and wall clock")
     (if (null trace)
-      (print "[SKIP] --lib C-host syscall check: strace not found")
+      (print "[SKIP] --lib C-smoke syscall check: strace not found")
       (clock-lib-trace dir cc trace exe))
     0))
 
 ;; Calibrate on plain libc first: a host whose kernel clocksource has no vDSO fast path traps either way.
-(def- clock-lib-trace ((dir str) (cc str) (trace str) (exe str)) -> i64 (!io !fs !exec)
+(def- clock-lib-trace ((dir str) (cc (list str)) (trace str) (exe str)) -> i64 (!io !fs !exec)
   (let ((cal (cat dir "/clock-cal.c")) (cal-exe (cat dir "/clock-cal")))
     (write-file cal (cat "#include <stdio.h>\n#include <time.h>\n"
                         "int main(void) {\n  struct timespec t;\n"
                         "  clock_gettime(CLOCK_MONOTONIC, &t);\n  clock_gettime(CLOCK_REALTIME, &t);\n"
                         "  puts(\"42\");\n  return 0;\n}\n"))
-    (clock-run (list cc cal "-o" cal-exe))
+    (clock-run (append cc (list cal "-o" cal-exe)))
     (let ((cal-log (at (clock-check-output (list trace "-f" "-qq" "-e" "trace=clock_gettime" cal-exe)) 2)))
       (if (s/contains cal-log "clock_gettime(")
         (print "[SKIP] --lib C-host syscall check: host libc clock_gettime traps (no vDSO clocksource)")
@@ -130,13 +156,19 @@
       (progn (print (cat "[SKIP] stock vDSO clock matrix requires x86-64 Linux, found " host)) 0)
       (sh/with-temp-dir "alien-stock-vdso"
         (lambda ((dir str))
-          (let ((src (cat dir "/clock.aln")) (cc (sh/which "cc")))
+          (let ((src (cat dir "/clock.aln")) (cc (rh/checked-cc)))
             (write-file src (cat (clock-source)
                                  "(def xa-cli-main () -> i64 !io\n"
                                  "  (let ((r (clock-check))) (print r) (if (= r 42) 0 1)))\n"))
+            (if (not (fx= (len cc) 0))
+              (print (rh/cc-line cc)))
             (clock-native dir src (sh/which "strace"))
             (clock-qemu dir src (clock-find-qemu))
-            (if (null cc) (error "C compiler (cc) required for --lib clock smoke") (clock-lib dir cc (sh/which "strace")))
+            ;; A missing compiler was an error before the host conversion, and it stays one
+            ;; in every mode: the --lib clock check is the point of this suite, not an extra.
+            (if (fx= (len cc) 0)
+              (error "C compiler (cc) required for --lib clock smoke")
+              (clock-lib dir cc (sh/which "strace")))
             (clock-sandbox dir)
             (clock-pal-objects dir src
               (list (list "aarch64-apple-darwin" "--acr") (list "aarch64-apple-ios" "--acr")

@@ -1,0 +1,207 @@
+;;; tests/multi_target/runtime/hosts/embedded_perf_host.aln -- Pure Alien host driver for
+;;; embedded_perf_lib_test.aln: exercises the real compiled arena library object under test with zero C driver code.
+;;;
+;;; Build: build/alien --lib --lib-prefix h_ --strict-types -O2 --verify-ir --target x86-64-linux
+;;;   --file tests/multi_target/runtime/hosts/embedded_perf_host.aln --out-obj host.o
+;;; Probe: cc -c tests/multi_target/fixtures/leaf_cabi/cs_x64.S -o probe.o
+;;; Link: cc host.o probe.o arena.o -Wl,--defsym=main=h_main -rdynamic -ldl -lm -pthread -o arena-host
+;;;
+;;; Every library call goes through the lh_call_n register probe, which loads patterns into the callee-saved
+;;; registers (rbx, rbp, r12-r15) and the caller stack, checks them when the library returns, and traps (ud2)
+;;; on any change. A SIGILL/SIGTRAP therefore exits nonzero instead of crashing silently; the trap handler
+;;; below exits 1 for a changed register and 2 for a trap inside a still-open library call.
+;;; The driver calls ALL library exports (perf_arena_repeat, perf_arena_fail) and the full lifecycle
+;;; (alien_lib_init, alien_lib_thread_detach, alien_lib_shutdown), preserving every assertion of the C harness
+;;; it replaces: 20 warmup arenas, 4 worker threads started together and running 12 arenas each, two of them detaching after every arena and two leaving cleanup to the pthread destructor,
+;;; VmRSS/VmSize growth bounds, the out-of-bounds error message, 1000 reuse arenas, and main-thread detach
+;;; and shutdown. Worker threads start at the h_thread_worker export below (a raw (i64)->i64 routine, matching
+;;; the pthread start signature), so detach runs on the worker thread itself, exactly like the original C worker.
+;;; The worker uses no Alien heap and no IO: only probe calls, one raw frame, and the detach call itself.
+;;; All FAIL paths return the original C harness exit code through h_main (flushing every printed line); only
+;;; the async trap handler exits directly.
+
+(extern-c c-call-n "lh_call_n" ((f c-ptr) (args c-ptr) (n i64)) -> i64)
+(extern-c c-open "lh_open" () -> i64)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+(extern-c c-last-err "alien_last_error" () -> c-ptr)
+
+;; Unused probe argument words hold junk (the probe's own lh_junk value): unmapped as an address, ruinous as a size.
+(def- junk () -> i64 1073741832)
+
+;; Fill the 8 probe argument words at b with v.
+(def- fill8 ((b int) (v int) (i i64)) -> i64 !ffi
+  (if (fx>= i 8) 0 (progn (ffi-write-u64 b (fx* 8 i) v) (fill8 b v (fx+ i 1)))))
+
+;; Fresh junk-filled 8-word probe argument frame.
+(def- new-frame () -> int !ffi
+  (let ((b (ffi-alloc-buf 64))) (fill8 b (junk) 0) b))
+
+;; Address of a linked symbol, or 0 when it is missing (dlsym needs -rdynamic at link time).
+(def- sym ((name str)) -> int !ffi (c-dlsym 0 name))
+
+;; Call a 0-argument library entry through the register probe.
+(def- pcall0 ((f int)) -> int !ffi
+  (let* ((b (new-frame))
+         (r (c-call-n f b 8)))
+    (ffi-free-buf b 64)
+    r))
+
+;; Call a 1-argument library entry through the register probe.
+(def- pcall1 ((f int) (a int)) -> int !ffi
+  (let ((b (new-frame)))
+    (ffi-write-u64 b 0 a)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+
+;; Twelve repeat arenas on this thread through frame b; 0 unless every one returns 1. A worker with
+;; detach set detaches after EACH arena, so its next arena has to re-attach a fresh thread context.
+;; Detaching only once at the end would let a per-detach leak of several MiB hide inside the growth
+;; bound below, because the round would then contain two detaches instead of twenty-four.
+(def- dozen ((f-repeat int) (f-detach int) (detach i64) (b int) (n i64)) -> i64 !ffi
+  (if (fx<= n 0)
+    0
+    (progn
+      (ffi-write-u64 b 0 1)
+      (cond
+        ((not (= (c-call-n f-repeat b 8) 1)) 1)
+        ((and (not (= detach 0)) (not (= (pcall0 f-detach) 0))) 1)
+        (t (dozen f-repeat f-detach detach b (fx- n 1)))))))
+
+;; Worker start routine (runs on a fresh pthread with no runtime state): 12 arenas, detaching after
+;; each one when arg is 1. The arg 0 workers never detach, so the pthread destructor cleans them up,
+;; exactly as the base harness split its workers with (void *)(uintptr_t)(i % 2). Returns 0 on
+;; success, and uses only raw calls and its own frame, never the Alien heap or IO.
+(def h-thread-worker ((arg i64)) -> i64 !ffi
+  (let ((b (new-frame))
+        (f-repeat (sym "perf_arena_repeat"))
+        (f-detach (sym "alien_lib_thread_detach")))
+    (cond
+      ((or (= f-repeat 0) (= f-detach 0)) (progn (ffi-free-buf b 64) 1))
+      ((not (= (dozen f-repeat f-detach arg b 12) 0)) (progn (ffi-free-buf b 64) 1))
+      (t (progn (ffi-free-buf b 64) 0)))))
+(export-c "h_thread_worker" h-thread-worker ((arg i64)) -> i64 :on-error 1)
+
+;; The probe traps here after a library call returns with changed callee-saved state (no call still open).
+;; A trap while a call is still open came from inside the library itself. Async context: exit directly.
+(def- on-trap ((_sig i64)) -> i64 !ffi
+  (if (= (c-open) 0) (c-exit 1) (c-exit 2))
+  0)
+
+;; Value of the "key:" line in /proc/self/status, or -1 when absent.
+(def- kb ((status str) (key str)) -> i64
+  (let ((p (string-find status key 0)))
+    (if (fx< p 0) -1 (kb-digits status (fx+ p (len key)) (len status) 0 0))))
+(def- kb-digits ((s str) (i i64) (n i64) (acc i64) (seen i64)) -> i64
+  (if (fx>= i n)
+    (if (fx= seen 0) -1 acc)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57)) (kb-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) 1))
+        ((fx= seen 0) (kb-digits s (fx+ i 1) n acc 0))
+        (t acc)))))
+
+;; True when the last-error string is present and names an out-of-bounds failure.
+(def- last-err-oob? () -> bool !ffi
+  (let ((p (c-last-err)))
+    (and (not (= p 0)) (fx>= (string-find (ffi-read-cstr p 512) "Index out of bounds" 0) 0))))
+
+;; True when no sticky error remains.
+(def- last-err-clear? () -> bool !ffi (= (c-last-err) 0))
+
+;; Preset the four return words to 1, so a join that never writes one can't look like success.
+(def- seed-rvs ((rvs int) (i i64)) -> i64 !ffi
+  (if (fx>= i 4) 0 (progn (ffi-write-u64 rvs (fx* 8 i) 1) (seed-rvs rvs (fx+ i 1)))))
+
+;; Start workers i..3 on h_thread_worker, recording each thread word in ths. The detach argument
+;; alternates with i, and the result is how many workers actually started.
+(def- start-workers ((worker int) (ths int) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= i 4) 4)
+    ((= (c-create (ffi-ptr-add ths (fx* 8 i)) 0 worker (fxmod i 2)) 0)
+     (start-workers worker ths (fx+ i 1)))
+    (t i)))
+
+;; Join the n workers recorded in ths; every return word in rvs must be 0. A worker that fails still
+;; leaves the rest joined, because an unjoined thread would race the memory readings that follow.
+(def- join-workers ((ths int) (rvs int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let ((ok (and (= (c-join (ffi-read-u64 ths (fx* 8 i)) (ffi-ptr-add rvs (fx* 8 i))) 0)
+                   (= (ffi-read-u64 rvs (fx* 8 i)) 0))))
+      (and (join-workers ths rvs (fx+ i 1) n) ok))))
+
+;; Four workers with alternating detach arguments, mirroring the original C worker matrix. All four
+;; start before the first join, so several threads really are inside the library at once; creating
+;; and joining one at a time would turn the shared-runtime check into four sequential runs.
+(def- run-workers ((worker int)) -> bool (!io !ffi)
+  (let ((ths (ffi-alloc-buf 32))
+        (rvs (ffi-alloc-buf 32)))
+    (seed-rvs rvs 0)
+    (let* ((n (start-workers worker ths 0))
+           (joined (join-workers ths rvs 0 n)))
+      (ffi-free-buf ths 32)
+      (ffi-free-buf rvs 32)
+      (and (fx= n 4) joined))))
+
+;; Full check sequence returning the original C harness exit code; every FAIL prints loudly.
+(def- drive () -> i64 (!io !ffi !fs-ro)
+  (let ((f-init (sym "alien_lib_init"))
+        (f-repeat (sym "perf_arena_repeat"))
+        (f-fail (sym "perf_arena_fail"))
+        (f-worker (sym "h_thread_worker"))
+        (f-detach (sym "alien_lib_thread_detach"))
+        (f-shutdown (sym "alien_lib_shutdown")))
+    (cond
+      ((or (= f-init 0) (= f-repeat 0) (= f-fail 0) (= f-worker 0) (= f-detach 0) (= f-shutdown 0))
+       (progn (print "FAIL embedded_perf_host: missing symbol") 1))
+      ((not (= (pcall0 f-init) 0))
+       (progn (print "FAIL embedded_perf_host: init") 1))
+      ((not (= (pcall1 f-repeat 20) 1))
+       (progn (print "FAIL embedded_perf_host: warmup") 1))
+      ((not (run-workers f-worker))
+       (progn (print "FAIL embedded_perf_host: workers") 1))
+      (t
+       (let ((st0 (read-file "/proc/self/status")))
+         (if (null st0)
+           (progn (print "FAIL embedded_perf_host: /proc/self/status") 1)
+           (let ((rss0 (kb st0 "VmRSS:"))
+                 (vm0 (kb st0 "VmSize:")))
+             (cond
+               ((or (not (= (pcall1 f-fail 4600000) 0)) (not (last-err-oob?)))
+                (progn (print "FAIL embedded_perf_host: oob error") 2))
+               ((or (not (= (pcall1 f-repeat 1000) 1))
+                    (not (last-err-clear?))
+                    (not (run-workers f-worker)))
+                (progn (print "FAIL embedded_perf_host: reuse") 2))
+               (t
+                (let ((st1 (read-file "/proc/self/status")))
+                  (if (null st1)
+                    (progn (print "FAIL embedded_perf_host: reread status") 3)
+                    (let ((rss1 (kb st1 "VmRSS:"))
+                          (vm1 (kb st1 "VmSize:")))
+                      (cond
+                        ((or (fx< rss0 0) (fx< rss1 0) (fx< vm0 0) (fx< vm1 0)
+                             (fx> (fx- rss1 rss0) 32768) (fx> (fx- vm1 vm0) 32768))
+                         (progn (print "FAIL embedded_perf_host: RSS growth") 3))
+                        ((or (not (= (pcall0 f-detach) 0)) (not (= (pcall0 f-shutdown) 0)))
+                         (progn (print "FAIL embedded_perf_host: teardown") 4))
+                        (t
+                         (progn
+                           (print (cat "arena RSS " (str rss0) " -> " (str rss1)
+                                       " KiB, VmSize " (str vm0) " -> " (str vm1) " KiB"))
+                           0)))))))))))))))
+
+;; Linked as main; signal handlers go up before init so a probe trap exits with non-zero status instead of dumping core.
+;; Errors are caught and printed here because the export :on-error path alone would stay silent.
+(def h-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((trap (ffi-callback on-trap ((sig i32)) -> i32)))
+    (c-signal 4 trap)
+    (c-signal 5 trap)
+    (let ((r (xa-try (lambda () -> i64 (drive)))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (progn (print (cat "FAIL embedded_perf_host: " (str (at r 1)))) 1)))))
+(export-c "h_main" h-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

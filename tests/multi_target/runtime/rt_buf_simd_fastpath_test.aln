@@ -11,7 +11,26 @@
 
 (import str :as s)
 (import sh :as sh)
+(import runtime_host_helpers :as rh)
 (import mt_test_helpers :only (run-log-out-err tally-check))
+
+;; 11-line C interop smoke (1 statement per line, 0 assertions in C): proves the real --lib object still links
+;; and runs one call against a plain C translation unit. Every check lives in this suite (rc == 0 and the
+;; OK_C_HOST marker); the guard-page and overlap assertions live in the Pure Alien host driver instead.
+(def- w128-smoke-c () -> str
+  (cat "#include <stdint.h>\n"
+       "extern int alien_lib_init(void);\n"
+       "extern int64_t rf_memset(void *ptr, int64_t byte, int64_t n);\n"
+       "extern int alien_lib_thread_detach(void);\n"
+       "extern int alien_lib_shutdown(void);\n"
+       "int main(void) {\n"
+       "static unsigned char b[64];\n"
+       "if (alien_lib_init() != 0) return 1;\n"
+       "if (rf_memset(b, 65, 64) != 64) return 1;\n"
+       "if (alien_lib_thread_detach() != 0) return 1;\n"
+       "if (alien_lib_shutdown() != 0) return 1;\n"
+       "return 0;\n"
+       "}\n"))
 
 ;; Part 1 of standalone parity suite: helpers, ffi-memset, u8-vec-fill, ffi-memcpy.
 (def- rf-suite-part1 () -> str
@@ -266,95 +285,6 @@
     "(export-c \"w_fill\" w-fill ((n i64) (b i64)) -> i64)\n"
     "(export-c \"w_find\" w-find ((s c-bytes) (b i64)) -> i64)\n"))
 
-;; C host testing real mmap/mprotect guard pages, NUL termination, and overlapping mut-bytes-copy-from!.
-(def- rf-c-host () -> str
-  (cat
-    "#define _GNU_SOURCE\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
-    "#include <string.h>\n#include <sys/mman.h>\n#include <unistd.h>\n"
-    "extern int64_t rf_memset(void*, int64_t, int64_t);\n"
-    "extern int64_t rf_memcpy(void*, const void*, int64_t);\n"
-    "extern int64_t rf_find(const void*, int64_t, int64_t, int64_t);\n"
-    "extern int64_t rf_read_str_crc(const void*, int64_t);\n"
-    "extern int64_t rf_read_bytes_crc(const void*, int64_t);\n"
-    "extern int64_t rf_cbytes_crc(const void*, int64_t);\n"
-    "extern int64_t rf_cbytes_eq(const void*, int64_t, const void*, int64_t);\n"
-    "extern int64_t rf_read_str_out(const void*, int64_t, void*);\n"
-    "extern int64_t rf_i32_sum(const void*, int64_t);\n"
-    "extern int64_t rf_mb_copy_self(void*, int64_t, int64_t, int64_t, int64_t);\n"
-    "extern int64_t rf_mb_copy_bytes(void*, int64_t, int64_t, const void*, int64_t);\n"
-    "extern int alien_lib_init(void);\nextern void alien_lib_shutdown(void);\n"
-    "static uint8_t* alloc_guarded(size_t pgsz) {\n"
-    "  uint8_t* m = mmap(NULL, 3 * pgsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
-    "  if (m == MAP_FAILED) return NULL;\n"
-    "  mprotect(m, pgsz, PROT_NONE);\n"
-    "  mprotect(m + 2 * pgsz, pgsz, PROT_NONE);\n"
-    "  return m + pgsz;\n"
-    "}\n"
-    "int main(void) {\n"
-    "  if (alien_lib_init() != 0) return 2;\n"
-    "  size_t pg = (size_t)sysconf(_SC_PAGESIZE);\n"
-    "  uint8_t* g1 = alloc_guarded(pg); uint8_t* g2 = alloc_guarded(pg);\n"
-    "  if (!g1 || !g2) return 3;\n"
-    "  int lens[] = {0,1,2,3,4,7,8,15,16,17,31,32,33,63,64,65,96,127,128,129,144,145,159,160,256,512,2047,2048,2049,4096};\n"
-    "  int nlens = (int)(sizeof(lens) / sizeof(lens[0]));\n"
-    "  for (int k = 0; k < nlens; k++) {\n"
-    "    int n = lens[k];\n"
-    "    if ((size_t)n > pg) continue;\n"
-    "    uint8_t* s = g1 + pg - n; uint8_t* d = g2 + pg - n;\n"
-    "    if (rf_memset(s, 0x41, n) != n) return 10;\n"
-    "    if (rf_memcpy(d, s, n) != n) return 11;\n"
-    "    for (int i = 0; i < n; i++) if (d[i] != 0x41) return 12;\n"
-    "    if (rf_find(s, 0, n, 0x5A) != -1) return 13;\n"
-    "    if (n > 0) {\n"
-    "      s[n - 1] = 0x5A;\n"
-    "      if (rf_find(s, 0, n, 0x5A) != n - 1) return 14;\n"
-    "      if (rf_find(s, n / 2, n, 0x5A) != n - 1) return 15;\n"
-    "      s[n - 1] = 0x41;\n"
-    "    }\n"
-    "    /* Also test start > 0 with unmapped guard page immediately before s = g1! */\n"
-    "    if (n > 0 && n <= 256) {\n"
-    "      uint8_t* base_lo = g1 - 16;\n"
-    "      memset(g1, 0x42, (size_t)n);\n"
-    "      if (rf_find(base_lo, 16, 16 + n, 0x5A) != -1) return 16;\n"
-    "      g1[n - 1] = 0x5A;\n"
-    "      if (rf_find(base_lo, 16, 16 + n, 0x5A) != 16 + n - 1) return 17;\n"
-    "    }\n"
-    "    for (int i = 0; i < n; i++) s[i] = (uint8_t)('a' + (i % 26));\n"
-    "    int64_t c1 = rf_read_str_crc(s, n), c2 = rf_read_bytes_crc(s, n), c3 = rf_cbytes_crc(s, n);\n"
-    "    if (c1 != c2 || c1 != c3) return 18;\n"
-    "    if (rf_cbytes_eq(s, n, s, n) != 1) return 19;\n"
-    "    if (rf_read_str_out(s, n, d) != n || (n > 0 && memcmp(d, s, (size_t)n) != 0)) return 21;\n"
-    "    if (n >= 4 && (n % 4) == 0) {\n"
-    "      int32_t* ip = (int32_t*)s; int m = n / 4; int64_t sum = 0;\n"
-    "      for (int i = 0; i < m; i++) { ip[i] = i * 31 - 500; sum += ip[i]; }\n"
-    "      if (rf_i32_sum(s, m) != sum) return 20;\n"
-    "    }\n"
-    "  }\n"
-    "  /* Overlap & disjoint mut-bytes-copy-from! parity against memmove */\n"
-    "  static uint8_t mb[4608], ref[4608], src[4096];\n"
-    "  int gaps[] = {1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 256};\n"
-    "  int cnts[] = {1, 7, 16, 33, 64, 65, 128, 192, 256, 512, 4096};\n"
-    "  for (int g = 0; g < 13; g++) {\n"
-    "    for (int c = 0; c < 11; c++) {\n"
-    "      int gap = gaps[g], cnt = cnts[c];\n"
-    "      for (int i = 0; i < 4608; i++) mb[i] = ref[i] = (uint8_t)((i * 29 + g * 7 + c) & 255);\n"
-    "      memmove(ref, ref + gap, (size_t)cnt);\n"
-    "      rf_mb_copy_self(mb, 4608, 0, gap, cnt);\n"
-    "      if (memcmp(mb, ref, 4608) != 0) return 30;\n"
-    "      for (int i = 0; i < 4608; i++) mb[i] = ref[i] = (uint8_t)((i * 31 + g * 11 + c) & 255);\n"
-    "      memmove(ref + gap, ref, (size_t)cnt);\n"
-    "      rf_mb_copy_self(mb, 4608, gap, 0, cnt);\n"
-    "      if (memcmp(mb, ref, 4608) != 0) return 31;\n"
-    "    }\n"
-    "  }\n"
-    "  for (int i = 0; i < 4096; i++) src[i] = (uint8_t)((i * 53 + 9) & 255);\n"
-    "  memset(mb, 0xCC, 4608); memset(ref, 0xCC, 4608);\n"
-    "  memcpy(ref + 17, src, 4096);\n"
-    "  rf_mb_copy_bytes(mb, 4608, 17, src, 4096);\n"
-    "  if (memcmp(mb, ref, 4608) != 0) return 32;\n"
-    "  printf(\"OK_C_HOST\\n\");\n"
-    "  alien_lib_shutdown();\n  return 0;\n}\n"))
-
 ;; Run all SIMD runtime buffer fast-path tests across x86-64, AArch64, Win64, and Wasm32.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien-rt-buf-simd"
@@ -366,12 +296,10 @@
              (sb-x64 (cat dir "/sb.x64"))
              (lib-aln (cat dir "/lib.aln"))
              (wasm-aln (cat dir "/wasm.aln"))
-             (host-c (cat dir "/host.c"))
              (_ (write-file suite-aln (cat (rf-suite-part1) (rf-suite-part2) (rf-suite-part3))))
              (_ (write-file sb-aln (rf-sandbox-src)))
              (_ (write-file lib-aln (rf-lib-src)))
              (_ (write-file wasm-aln (rf-wasm-src)))
-             (_ (write-file host-c (rf-c-host)))
              (st (cons 0 0))
              ;; 1. Standalone x86-64 parity + errors (default + tight 64 KiB GC)
              (b1 (run-log-out-err "build suite x64" (list "./build/alien" "-O2" "--file" suite-aln "--out-elf" suite-x64)))
@@ -387,32 +315,87 @@
              (rsb (if (fx= (nth 0 bsb) 0) (run-log-out-err "run sb x64" (list sb-x64 "--call" "main")) (list 1 "" "")))
              (st (tally-check st "Tier-1 sandbox rejects FFI SIMD buffer builtins"
                    (and (fx= (nth 0 rsb) 0) (equal (s/trim (nth 1 rsb)) "OK_SB\n0"))))
-             ;; 3. x86-64 --lib-tc=gs & --lib-tc=r15 live C host with guard pages + mut-bytes-copy-from!
+             ;; 3. x86-64 --lib-tc=gs & --lib-tc=r15 live Pure Alien host (canary-guarded) + C smoke.
              (ogs (cat dir "/lib_gs.o")) (or15 (cat dir "/lib_r15.o"))
              (bgs (run-log-out-err "lib gs" (list "./build/alien" "--lib" "-O2" "--lib-tc=gs" "--target" "x86-64-linux" "--file" lib-aln "--out-obj" ogs)))
              (br15 (run-log-out-err "lib r15" (list "./build/alien" "--lib" "-O2" "--lib-tc=r15" "--target" "x86-64-linux" "--file" lib-aln "--out-obj" or15)))
-             (cc (sh/which "cc"))
-             (st (if (and (fx= (nth 0 bgs) 0) (fx= (nth 0 br15) 0) (not (null cc)))
-                   (let* ((l1 (run-log-out-err "link gs" (list cc "-O2" "-pthread" host-c ogs "-o" (cat dir "/h_gs"))))
-                          (l2 (run-log-out-err "link r15" (list cc "-O2" "-pthread" host-c or15 "-o" (cat dir "/h_r15"))))
+             ;; Both library builds are a check in their own right, so a build failure fails the
+             ;; suite whether or not a C compiler is present. Only a genuinely absent compiler
+             ;; (CC unset and nothing on PATH, which is all rh/checked-cc returns empty for) may
+             ;; skip the host below, and strict mode turns even that into a failure.
+             (libs-ok (and (fx= (nth 0 bgs) 0) (fx= (nth 0 br15) 0)))
+             (st (tally-check st "x86-64 --lib-tc=gs and --lib-tc=r15 objects build" libs-ok))
+             (cc (rh/checked-cc))
+             (_ccid (if (fx= (len cc) 0) nil (print (rh/cc-line cc))))
+             (st (cond
+                   ((not libs-ok)
+                    (progn (print "[FAIL] rt_buf guard-page host: a library build failed above") st))
+                   ((not (fx= (len cc) 0))
+                   (let* ((host-o (cat dir "/rt_host.o")) (probe-o (cat dir "/rt_probe.o"))
+                          (smoke-c (cat dir "/rt_smoke.c")) (smoke-bin (cat dir "/rt_smoke"))
+                          (bh (run-log-out-err "build Pure Alien host"
+                                (list "./build/alien" "--lib" "--lib-prefix" "h_" "--strict-types" "-O2"
+                                      "--verify-ir" "--target" "x86-64-linux"
+                                      "--file" "tests/multi_target/runtime/hosts/rt_buf_host.aln"
+                                      "--out-obj" host-o)))
+                          (bp (if (fx= (nth 0 bh) 0)
+                                (run-log-out-err "build probe"
+                                  (append cc (list "-g" "-c"
+                                                     "tests/multi_target/fixtures/leaf_cabi/cs_x64.S"
+                                                     "-o" probe-o)))
+                                (list 1 "" "")))
+                          (_sm (write-file smoke-c (w128-smoke-c)))
+                          (l1 (if (fx= (nth 0 bp) 0)
+                                (run-log-out-err "link gs"
+                                  (append cc (list "-O2" "-pthread" host-o probe-o ogs
+                                                     "-Wl,--defsym=main=h_main" "-rdynamic" "-ldl"
+                                                     "-o" (cat dir "/h_gs"))))
+                                (list 1 "" "")))
+                          (l2 (if (fx= (nth 0 bp) 0)
+                                (run-log-out-err "link r15"
+                                  (append cc (list "-O2" "-pthread" host-o probe-o or15
+                                                     "-Wl,--defsym=main=h_main" "-rdynamic" "-ldl"
+                                                     "-o" (cat dir "/h_r15"))))
+                                (list 1 "" "")))
+                          (ls (if libs-ok
+                                (run-log-out-err "link C smoke"
+                                  (append cc (list "-O2" "-Wall" "-Wextra" "-Werror" "-pthread"
+                                                     smoke-c ogs "-o" smoke-bin)))
+                                (list 1 "" "")))
                           (e1 (if (fx= (nth 0 l1) 0) (run-log-out-err "run gs" (list (cat dir "/h_gs"))) (list 1 "" "")))
-                          (e2 (if (fx= (nth 0 l2) 0) (run-log-out-err "run r15" (list (cat dir "/h_r15"))) (list 1 "" ""))))
-                     (tally-check st "x86-64 --lib-tc=gs and --lib-tc=r15 live guard-page + overlap C host"
-                       (and (fx= (nth 0 e1) 0) (fx= (nth 0 e2) 0)
+                          (e2 (if (fx= (nth 0 l2) 0) (run-log-out-err "run r15" (list (cat dir "/h_r15"))) (list 1 "" "")))
+                          (es (if (fx= (nth 0 ls) 0)
+                                (run-log-out-err "run C smoke" (list smoke-bin))
+                                (list 1 "" ""))))
+                     (tally-check st "x86-64 --lib-tc=gs and --lib-tc=r15 live guard-page + overlap Pure Alien host + C smoke"
+                       (and (fx= (nth 0 e1) 0) (fx= (nth 0 e2) 0) (fx= (nth 0 es) 0)
                             (equal (s/trim (nth 1 e1)) "OK_C_HOST")
-                            (equal (s/trim (nth 1 e2)) "OK_C_HOST"))))
-                   (tally-check st "x86-64 --lib-tc=gs and --lib-tc=r15 objects build"
-                     (and (fx= (nth 0 bgs) 0) (fx= (nth 0 br15) 0)))))
+                            (equal (s/trim (nth 1 e2)) "OK_C_HOST")))))
+                   ((rh/strict?)
+                    (progn
+                      (print "[FAIL] rt_buf guard-page host: C compiler required under --no-skip / ALIEN_NO_SKIP=1")
+                      (tally-check st "x86-64 guard-page host (no-skip)" nil)))
+                   (t
+                    (progn
+                      (print "  [SKIP] x86-64 guard-page + overlap host: C compiler not found")
+                      st))))
              ;; 4. AArch64 Linux object + standalone ELF + live qemu-aarch64 execution
              (ba64o (run-log-out-err "a64 lib obj" (list "./build/alien" "--lib" "-O2" "--target" "aarch64-linux" "--file" lib-aln "--out-obj" (cat dir "/lib_a64.o"))))
              (ba64e (run-log-out-err "a64 suite elf" (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" suite-aln "--out-elf" suite-a64)))
              (st (tally-check st "aarch64-linux --lib obj + standalone ELF build" (and (fx= (nth 0 ba64o) 0) (fx= (nth 0 ba64e) 0))))
              (qemu (or (sh/find-qemu-aarch64) (sh/getenv "QEMU_AARCH64")))
-             (st (if (and (fx= (nth 0 ba64e) 0) (stringp qemu) (sh/exec-p qemu))
-                   (let ((rq (run-log-out-err "qemu a64 suite" (list qemu suite-a64 "--call" "main"))))
-                     (tally-check st "aarch64-linux live parity + errors under qemu-aarch64"
-                       (and (fx= (nth 0 rq) 0) (equal (s/trim (nth 1 rq)) "OK_SIMD_SUITE\n0"))))
-                   (progn (print "  [SKIP] aarch64-linux live run: qemu-aarch64 not found") st)))
+             (st (cond
+                   ;; The build check above already failed, so there is no ELF to run.
+                   ((not (fx= (nth 0 ba64e) 0)) st)
+                   ((and (stringp qemu) (sh/exec-p qemu))
+                    (let ((rq (run-log-out-err "qemu a64 suite" (list qemu suite-a64 "--call" "main"))))
+                      (tally-check st "aarch64-linux live parity + errors under qemu-aarch64"
+                        (and (fx= (nth 0 rq) 0) (equal (s/trim (nth 1 rq)) "OK_SIMD_SUITE\n0")))))
+                   ((rh/strict?)
+                    (progn
+                      (print "[FAIL] aarch64-linux live run: qemu-aarch64 required under --no-skip / ALIEN_NO_SKIP=1")
+                      (tally-check st "aarch64-linux live run (no-skip)" nil)))
+                   (t (progn (print "  [SKIP] aarch64-linux live run: qemu-aarch64 not found") st))))
              ;; 5. Win64 COFF object compilation
              (bwin (run-log-out-err "win64 lib obj" (list "./build/alien" "--lib" "-O2" "--target" "x86-64-pc-windows-msvc" "--file" lib-aln "--out-obj" (cat dir "/lib_win.obj"))))
              (st (tally-check st "x86-64-pc-windows-msvc --lib COFF object builds" (fx= (nth 0 bwin) 0)))

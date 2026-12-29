@@ -1,0 +1,104 @@
+;;; tests/multi_target/runtime/hosts/par_pool_host.aln -- Pure Alien host driver for the
+;;; par_pool_cold_boot_test.aln --lib-tc=r15 / --lib-shared-rt lifecycle check: exercises the real compiled
+;;; parallel library object with zero C code.
+;;;
+;;; Build: build/alien -O2 --lib --lib-tc=r15 --file <lib> --out-obj <lib.o> (twice: plain and --lib-shared-rt
+;;;   plus --emit-lib-rt), and build/alien --lib --lib-prefix h_ --strict-types -O2 --verify-ir --target
+;;;   x86-64-linux --file tests/multi_target/runtime/hosts/par_pool_host.aln --out-obj host.o
+;;; Probe: cc -g -c tests/multi_target/fixtures/leaf_cabi/cs_x64.S -o probe.o
+;;; Link (each lib flavor): cc host.o probe.o <lib.o> [<rt.o>] -Wl,--defsym=main=h_main -rdynamic -ldl -lm
+;;;   -pthread -o host_bin; run with 1 (one cycle) or 3 (three cycles) like the retired C driver.
+;;;
+;;; Every library call goes through the lh_call_n register probe (callee-saved rbx/rbp/r12-r15 patterns checked
+;;; on return, ud2 trap on any change). The driver calls the library export (par_cold_sum, checking the exact
+;;; 112+i+j values over 3 calls per cycle) bracketed by repeated init/detach/shutdown cycles, preserving every
+;;; assertion of the C harness it replaces. Only the async trap handler exits directly; every FAIL path returns
+;;; nonzero through h_main so all output flushes.
+
+(extern-c c-call-n "lh_call_n" ((f c-ptr) (args c-ptr) (n i64)) -> i64)
+(extern-c c-open "lh_open" () -> i64)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+;; Unused probe argument words hold junk: unmapped as an address, ruinous as a size.
+(def- junk () -> i64 1073741832)
+
+;; Fill the 8 probe argument words at b with v.
+(def- fill8 ((b int) (v int) (i i64)) -> i64 !ffi
+  (if (fx>= i 8) 0 (progn (ffi-write-u64 b (fx* 8 i) v) (fill8 b v (fx+ i 1)))))
+
+;; Address of a linked symbol, or a loud named error (dlsym needs -rdynamic at link time).
+(def- sym ((name str)) -> int (!io !ffi !try)
+  (let ((a (c-dlsym 0 name)))
+    (if (= a 0) (error (cat "FAIL par_pool_host: missing symbol " name)) a)))
+
+;; Call a 0-argument library entry through the register probe.
+(def- pcall0 ((f int)) -> int !ffi
+  (let ((b (ffi-alloc-buf 64)))
+    (fill8 b (junk) 0)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+
+;; Call a 1-argument library entry through the register probe.
+(def- pcall1 ((f int) (a int)) -> int !ffi
+  (let ((b (ffi-alloc-buf 64)))
+    (fill8 b (junk) 0)
+    (ffi-write-u64 b 0 a)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+
+;; The probe traps here when no call is still open (changed callee-saved state); otherwise the trap came from
+;; inside a library call. Async context: exit directly with distinct codes.
+(def- on-trap ((_sig i64)) -> i64 !ffi
+  (if (= (c-open) 0) (c-exit 1) (c-exit 2))
+  0)
+
+;; Three par_cold_sum calls of cycle i; 0 unless each returns exactly 112+i+j.
+(def- cycle-sums ((f-sum int) (i i64) (j i64)) -> i64 !ffi
+  (cond
+    ((fx>= j 3) 0)
+    ((= (pcall1 f-sum (fx+ (fx+ 5 i) j)) (fx+ (fx+ 112 i) j))
+     (cycle-sums f-sum i (fx+ j 1)))
+    (t 1)))
+
+;; Cycle i: init, sums, detach, shutdown; 0 on success.
+(def- cycle ((f-init int) (f-sum int) (f-detach int) (f-shut int) (i i64)) -> i64 (!io !ffi)
+  (cond
+    ((not (= (pcall0 f-init) 0))
+     (progn (print (cat "FAIL par_pool_host: init[" (str i) "]")) 1))
+    ((not (= (cycle-sums f-sum i 0) 0))
+     (progn (print (cat "FAIL par_pool_host: sum[" (str i) "]")) 1))
+    ((not (= (pcall0 f-detach) 0))
+     (progn (print (cat "FAIL par_pool_host: detach[" (str i) "]")) 1))
+    ((not (= (pcall0 f-shut) 0))
+     (progn (print (cat "FAIL par_pool_host: shutdown[" (str i) "]")) 1))
+    (t 0)))
+
+;; Cycles 0..n-1; 0 unless every one passes.
+(def- cycles ((f-init int) (f-sum int) (f-detach int) (f-shut int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= i n) 0)
+    ((= (cycle f-init f-sum f-detach f-shut i) 0)
+     (cycles f-init f-sum f-detach f-shut (fx+ i 1) n))
+    (t 1)))
+
+;; Full check sequence; argv[1][0] == '3' selects 3 cycles, else 1 (mirrors the retired C driver).
+(def- drive ((argc i64) (argv int)) -> i64 (!io !ffi !try)
+  (let ((f-init (sym "alien_lib_init"))
+        (f-sum (sym "par_cold_sum"))
+        (f-detach (sym "alien_lib_thread_detach"))
+        (f-shut (sym "alien_lib_shutdown"))
+        (n (if (and (fx> argc 1) (= (ffi-read-u8 (ffi-read-ptr argv 8) 0) 51)) 3 1)))
+    (if (= (cycles f-init f-sum f-detach f-shut 0 n) 0)
+      (progn (print "LIB_R15_OK") 0)
+      1)))
+
+;; Linked as main; signal handlers go up first so a probe trap exits with non-zero status instead of dumping core.
+(def h-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((trap (ffi-callback on-trap ((sig i32)) -> i32)))
+    (c-signal 4 trap)
+    (c-signal 5 trap)
+    (let ((r (xa-try (lambda () -> i64 (drive argc argv)))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (progn (print (cat "FAIL par_pool_host: " (str (at r 1)))) 1)))))
+(export-c "h_main" h-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

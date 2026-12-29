@@ -1,0 +1,344 @@
+;;; tests/multi_target/runtime/hosts/posix_carry_host.aln -- Pure Alien host driver for the
+;;; posix_fd_dir_test.aln seccomp-backed fstat-carry check: exercises the real compiled fstat library
+;;; object, trapping fstat/newfstatat on fd 777777 and synthesizing extreme (sec, nsec) stat buffers.
+;;;
+;;; Build: build/alien --target x86-64-linux --lib -O2 --verify-ir --file <lib> --out-obj lobj, plus
+;;;   the assembly the suite writes at run time (w128-carry-asm-src, holding the carry_state words
+;;;   and the carry_sigsys handler, since an Alien function may not run in a signal handler), and
+;;;   build/alien --lib --lib-prefix h_ --strict-types -O2 --verify-ir --target x86-64-linux
+;;;   --file tests/multi_target/runtime/hosts/posix_carry_host.aln --out-obj host.o
+;;; Probe: cc -g -c tests/multi_target/fixtures/leaf_cabi/cs_x64.S -o probe.o
+;;; Link: cc host.o probe.o carry.o lobj -Wl,--defsym=main=h_main -rdynamic -ldl -lm -pthread -o carry-host
+;;;
+;;; Every library call goes through the lh_call_n register probe (callee-saved rbx/rbp/r12-r15
+;;; patterns checked on return, ud2 trap on any change). The driver calls ALL library exports
+;;; (fstat_check_case, fstatat_check_case, fstat_arena_stress, fstatat_arena_stress, fstat_err_code,
+;;; fstatat_err_code, fstatat_swar_nul_code) bracketed by the full lifecycle, preserving every
+;;; assertion of the C harness it replaces: the 22 extreme (sec, nsec) pairs with exact decimal
+;;; wants, EINTR retry (3 hits), EIO (-5), fd/flag bounds (-9/-22, 0 hits), the swar NUL codes, the
+;;; 200-iteration arenas (200 hits), and teardown. This driver installs the targeted seccomp filter
+;;; and sets the shared state before each case, while the assembly handler fills the stat buffer,
+;;; injects EINTR/EIO, and counts hits. Seconds travel split (hi/lo) because Alien integers are
+;;; 61-bit. Only the async trap handler exits directly; every FAIL path returns the original C
+;;; harness exit code through h_main.
+
+(extern-c c-call-n "lh_call_n" ((f c-ptr) (args c-ptr) (n i64)) -> i64)
+(extern-c c-open "lh_open" () -> i64)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-syscall "syscall" ((nr i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+(extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+(extern-c c-last-err "alien_last_error" () -> c-ptr)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+
+;; Shared state words, by index: 0 sec-hi, 1 sec-lo, 2 nsec-hi, 3 nsec-lo, 4 forced rc, 5 EINTRs
+;; still to inject, 6 hits, 7 the flags the last newfstatat carried. The assembly handler reads the
+;; same layout at byte offsets, so the two have to move together.
+
+;; Unused probe argument words hold junk: unmapped as an address, ruinous as a size.
+(def- junk () -> i64 1073741832)
+
+;; Fill the 8 probe argument words at b with v.
+(def- fill8 ((b int) (v int) (i i64)) -> i64 !ffi
+  (if (fx>= i 8) 0 (progn (ffi-write-u64 b (fx* 8 i) v) (fill8 b v (fx+ i 1)))))
+
+;; Fresh junk-filled 8-word probe argument frame.
+(def- new-frame () -> int !ffi
+  (let ((b (ffi-alloc-buf 64))) (fill8 b (junk) 0) b))
+
+;; Address of a linked symbol, or a loud named error (dlsym needs -rdynamic at link time).
+(def- sym ((name str)) -> i64 (!io !ffi !try)
+  (let ((a (c-dlsym 0 name)))
+    (if (= a 0) (error (cat "FAIL carry_host: missing symbol " name)) a)))
+
+;; Shared state base (BSS in the generated assembly) plus indexed access.
+(def- st-base () -> int !ffi
+  (let ((a (c-dlsym 0 "carry_state")))
+    (if (= a 0) (error "FAIL carry_host: missing carry_state") a)))
+(def- st-get ((i i64)) -> i64 !ffi (ffi-read-i64 (st-base) (fx* 8 i)))
+(def- st-set ((i i64) (v i64)) -> i64 !ffi
+  (ffi-write-i64 (st-base) (fx* 8 i) v)
+  0)
+
+;; NUL-terminated C copy of s (freed by the caller).
+(def- cstr ((s str)) -> i64 !ffi
+  (let ((b (ffi-alloc-buf (fx+ (len s) 1))))
+    (ffi-write-bytes b (len s) s)
+    (ffi-write-u8 b (len s) 0)
+    b))
+
+;; The probe traps here when no call is still open (changed callee-saved state); otherwise the trap came from
+;; inside a library call. Async context: exit directly with distinct codes.
+(def- on-trap ((_sig i64)) -> i64 !ffi
+  (if (= (c-open) 0) (c-exit 1) (c-exit 2))
+  0)
+
+;; True when no sticky error remains.
+(def- last-err-clear? () -> bool !ffi (= (c-last-err) 0))
+
+;; Call entries with 0..4 words through the probe.
+(def- pcall0 ((f i64)) -> i64 !ffi
+  (let* ((b (new-frame))
+         (r (c-call-n f b 8)))
+    (ffi-free-buf b 64)
+    r))
+(def- pcall1 ((f i64) (a i64)) -> i64 !ffi
+  (let ((b (new-frame)))
+    (ffi-write-i64 b 0 a)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+(def- pcall2 ((f i64) (a i64) (bb i64)) -> i64 !ffi
+  (let ((b (new-frame)))
+    (ffi-write-i64 b 0 a)
+    (ffi-write-i64 b 8 bb)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+(def- pcall3 ((f i64) (a i64) (bb i64) (c i64)) -> i64 !ffi
+  (let ((b (new-frame)))
+    (ffi-write-i64 b 0 a)
+    (ffi-write-i64 b 8 bb)
+    (ffi-write-i64 b 16 c)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+(def- pcall4 ((f i64) (a i64) (bb i64) (c i64) (d i64)) -> i64 !ffi
+  (let ((b (new-frame)))
+    (ffi-write-i64 b 0 a)
+    (ffi-write-i64 b 8 bb)
+    (ffi-write-i64 b 16 c)
+    (ffi-write-i64 b 24 d)
+    (let ((r (c-call-n f b 8))) (ffi-free-buf b 64) r)))
+
+;; One BPF instruction (code16, jt, jf, k32) at p.
+(def- bpf-insn ((p int) (code i64) (jt i64) (jf i64) (k i64)) -> i64 !ffi
+  (progn
+    (ffi-write-u8 p 0 (fxand code 255))
+    (ffi-write-u8 p 1 (fxand (fxshr code 8) 255))
+    (ffi-write-u8 p 2 (fxand jt 255))
+    (ffi-write-u8 p 3 (fxand jf 255))
+    (ffi-write-u8 p 4 (fxand k 255))
+    (ffi-write-u8 p 5 (fxand (fxshr k 8) 255))
+    (ffi-write-u8 p 6 (fxand (fxshr k 16) 255))
+    (ffi-write-u8 p 7 (fxand (fxshr k 24) 255))
+    0))
+
+;; Install the SIGSYS handler and the targeted seccomp filter (fd 777777 fstat/newfstatat -> TRAP).
+;; Returns 0 or the original C harness code 2/3/4.
+(def- install-trap ((h-sigsys int)) -> i64 (!io !ffi)
+  (let ((act (ffi-alloc-buf 152)))
+    (zero152 act 0)
+    (ffi-write-u64 act 0 h-sigsys)
+    (ffi-write-i32 act 136 4)
+    (if (not (= (c-sigaction 31 act 0) 0))
+      (progn (print "FAIL carry_host: sigaction") (ffi-free-buf act 152) 2)
+      (progn
+        (ffi-free-buf act 152)
+        (if (not (= (c-syscall 157 38 1 0 0 0 0) 0))
+          (progn (print "FAIL carry_host: no_new_privs") 3)
+          (let ((flt (ffi-alloc-buf 88)) (prog (ffi-alloc-buf 16)))
+            (bpf-insn flt 32 0 0 4)
+            (bpf-insn (fx+ flt 8) 21 0 8 3221225534)
+            (bpf-insn (fx+ flt 16) 32 0 0 0)
+            (bpf-insn (fx+ flt 24) 21 1 0 5)
+            (bpf-insn (fx+ flt 32) 21 0 5 262)
+            (bpf-insn (fx+ flt 40) 32 0 0 20)
+            (bpf-insn (fx+ flt 48) 21 0 3 0)
+            (bpf-insn (fx+ flt 56) 32 0 0 16)
+            (bpf-insn (fx+ flt 64) 21 0 1 777777)
+            (bpf-insn (fx+ flt 72) 6 0 0 196608)
+            (bpf-insn (fx+ flt 80) 6 0 0 2147418112)
+            (zero16 prog 0)
+            (progn (ffi-write-u8 prog 0 11) (ffi-write-u8 prog 1 0))
+            (ffi-write-u64 prog 8 flt)
+            (if (not (= (c-syscall 317 1 0 prog 0 0 0) 0))
+              (progn
+                (print (cat "FAIL carry_host: seccomp errno=" (str (ffi-read-i32 (c-errno) 0))))
+                (ffi-free-buf flt 88)
+                (ffi-free-buf prog 16)
+                4)
+              (progn (ffi-free-buf flt 88) (ffi-free-buf prog 16) 0))))))))
+
+;; Zero 16 bytes at p.
+(def- zero16 ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 16) 0 (progn (ffi-write-u8 p i 0) (zero16 p (fx+ i 1)))))
+
+;; Zero 152 bytes at p.
+(def- zero152 ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 152) 0 (progn (ffi-write-u8 p i 0) (zero152 p (fx+ i 1)))))
+
+;; The 22 (sec-hi, sec-lo, nsec-hi, nsec-lo) cases in C-harness order.
+(def- case-nums () -> (list (list i64))
+  (list (list 0 0 0 0) (list 4294967295 4294967295 0 999999999)
+        (list 4294967295 4294967295 0 500000000) (list 0 0 4294967295 4294967295)
+        (list 4294967295 4294967295 4294967295 4294967295)
+        (list 2 633437444 0 854775807) (list 2 633437444 0 854775808)
+        (list 4294967293 3661529851 0 145224192) (list 4294967293 3661529851 0 145224191)
+        (list 4 1266874889 0 709551615) (list 4 1266874889 0 709551616)
+        (list 4 1266874889 0 709551617) (list 4294967291 3028092406 0 290448383)
+        (list 4294967291 3028092406 0 290448384) (list 4294967291 3028092406 0 290448385)
+        (list 4290261437 3318834067 0 511) (list 4290261437 3318834067 0 512)
+        (list 4290261437 3318834067 0 513) (list 2147483647 4294967295 0 0)
+        (list 2147483647 4294967295 0 999999999) (list 2147483648 0 0 0)
+        (list 2147483648 0 0 999999999)))
+
+;; The 22 exact decimal wants in C-harness order.
+(def- case-wants () -> (list str)
+  (list "0" "-1" "-500000000" "-1" "-1000000001" "9223372036854775807" "9223372036854775808"
+        "-9223372036854775808" "-9223372036854775809" "18446744073709551615" "18446744073709551616"
+        "18446744073709551617" "-18446744073709551617" "-18446744073709551616" "-18446744073709551615"
+        "-20211507185753196999999489" "-20211507185753196999999488" "-20211507185753196999999487"
+        "9223372036854775807000000000" "9223372036854775807999999999" "-9223372036854775808000000000"
+        "-9223372036854775807000000001"))
+
+;; Set shared seconds words; reset rc/eintr/hits.
+(def- set-case ((c (list i64))) -> i64 !ffi
+  (progn
+    (st-set 0 (nth 0 c))
+    (st-set 1 (nth 1 c))
+    (st-set 2 (nth 2 c))
+    (st-set 3 (nth 3 c))
+    (st-set 4 0)
+    (st-set 5 0)
+    (st-set 6 0)
+    0))
+
+;; All 22 cases; each needs check==1, clean error, exactly 1 hit, then the fstatat twin with flag check.
+(def- run-cases ((f-check i64) (f-checkat i64) (cs (list (list i64))) (ws (list str)) (i i64))
+    -> i64 (!io !ffi)
+  (if (null cs)
+    0
+    (let ((c (car cs)) (w (car ws)) (cw (cstr (car ws))))
+      (set-case c)
+      (if (or (not (= (pcall2 f-check 777777 cw) 1))
+              (not (last-err-clear?))
+              (not (= (st-get 6) 1)))
+        (progn
+          (print (cat "FAIL carry_host: fstat case " (str i) " hits=" (str (st-get 6))))
+          (ffi-free-buf cw (fx+ (len w) 1))
+          (fx+ 10 i))
+        (progn
+          (ffi-free-buf cw (fx+ (len w) 1))
+          (st-set 6 0)
+          (st-set 7 -1)
+          (let ((fl (if (= (fxand i 1) 1) 1 0)) (cw2 (cstr w)))
+            (if (or (not (= (pcall3 f-checkat 777777 fl cw2) 1))
+                    (not (= (st-get 6) 1))
+                    (not (= (st-get 7) (if (= fl 1) 256 0))))
+              (progn
+                (print (cat "FAIL carry_host: fstatat case " (str i)))
+                (ffi-free-buf cw2 (fx+ (len w) 1))
+                (fx+ 50 i))
+              (progn
+                (ffi-free-buf cw2 (fx+ (len w) 1))
+                (run-cases f-check f-checkat (cdr cs) (cdr ws) (fx+ i 1))))))))))
+
+;; EINTR (3 hits), EIO (-5), bounds (-9/-22, 0 hits), swar NUL (-22), arenas (200 hits), teardown.
+(def- run-tail ((f-check i64) (f-checkat i64) (f-stress i64) (f-stressat i64) (f-err i64) (f-errat i64)
+                (f-swar i64)) -> i64 (!io !ffi)
+  (let ((big "-20211507185753196999999488")
+        (cbig (cstr "-20211507185753196999999488")))
+    (st-set 0 4290261437)
+    (st-set 1 3318834067)
+    (st-set 2 0)
+    (st-set 3 512)
+    (st-set 4 0)
+    (st-set 5 2)
+    (st-set 6 0)
+    (if (or (not (= (pcall2 f-check 777777 cbig) 1)) (not (= (st-get 6) 3)))
+      (progn (print "FAIL carry_host: eintr") (ffi-free-buf cbig (fx+ (len big) 1)) 40)
+      (progn
+        (st-set 5 2)
+        (st-set 6 0)
+        (st-set 7 -1)
+        (if (or (not (= (pcall3 f-checkat 777777 1 cbig) 1))
+                (not (= (st-get 6) 3))
+                (not (= (st-get 7) 256)))
+          (progn (print "FAIL carry_host: eintr-at") (ffi-free-buf cbig (fx+ (len big) 1)) 45)
+          (progn
+            (st-set 4 -5)
+            (st-set 5 0)
+            (st-set 6 0)
+            (if (or (not (= (pcall1 f-err 777777) -5)) (not (= (st-get 6) 1)))
+              (progn (print "FAIL carry_host: eio") (ffi-free-buf cbig (fx+ (len big) 1)) 41)
+              (progn
+                (st-set 6 0)
+                (if (or (not (= (pcall2 f-errat 777777 0) -5)) (not (= (st-get 6) 1)))
+                  (progn (print "FAIL carry_host: eio-at") (ffi-free-buf cbig (fx+ (len big) 1)) 46)
+                  (progn
+                    (st-set 6 0)
+                    (cond
+                      ((or (not (= (pcall1 f-err -1) -9))
+                           (not (= (pcall1 f-err 2147483648) -9))
+                           (not (= (st-get 6) 0)))
+                       (progn (print "FAIL carry_host: bounds") (ffi-free-buf cbig (fx+ (len big) 1)) 42))
+                      ((or (not (= (pcall2 f-errat -1 0) -9))
+                           (not (= (pcall2 f-errat 2147483648 0) -9))
+                           (not (= (pcall2 f-errat 777777 2) -22))
+                           (not (= (pcall2 f-errat 777777 -1) -22))
+                           (not (= (st-get 6) 0)))
+                       (progn (print "FAIL carry_host: bounds-at") (ffi-free-buf cbig (fx+ (len big) 1)) 47))
+                      (t (run-swar f-stress f-stressat f-swar cbig big)))))))))))))
+
+;; swar NUL codes plus both arenas.
+(def- run-swar ((f-stress i64) (f-stressat i64) (f-swar i64) (cbig i64) (big str)) -> i64 (!io !ffi)
+  (if (= (swar-loop f-swar 0) 0)
+    (progn
+      (st-set 4 0)
+      (st-set 5 0)
+      (st-set 6 0)
+      (if (or (not (= (pcall4 f-stress 777777 cbig 200 0) 200)) (not (= (st-get 6) 200)))
+        (progn (print "FAIL carry_host: arena") (ffi-free-buf cbig (fx+ (len big) 1)) 43)
+        (progn
+          (st-set 6 0)
+          (if (or (not (= (pcall4 f-stressat 777777 cbig 200 0) 200)) (not (= (st-get 6) 200)))
+            (progn (print "FAIL carry_host: arena-at") (ffi-free-buf cbig (fx+ (len big) 1)) 48)
+            (progn (ffi-free-buf cbig (fx+ (len big) 1)) 0)))))
+    (progn (print "FAIL carry_host: swar") (ffi-free-buf cbig (fx+ (len big) 1)) 49)))
+
+;; swar NUL codes w=0..3 (each must be -22 with 0 hits).
+(def- swar-loop ((f-swar i64) (w i64)) -> i64 (!io !ffi)
+  (if (fx>= w 4)
+    0
+    (progn
+      (st-set 6 0)
+      (let ((r (pcall2 f-swar 777777 w)) (h (st-get 6)))
+        (if (or (not (= r -22)) (not (= h 0)))
+          1
+          (swar-loop f-swar (fx+ w 1)))))))
+
+;; Full check sequence returning the original C harness exit code.
+(def- drive () -> i64 (!io !ffi !try)
+  (let ((f-init (sym "alien_lib_init"))
+        (f-check (sym "fstat_check_case"))
+        (f-checkat (sym "fstatat_check_case"))
+        (f-stress (sym "fstat_arena_stress"))
+        (f-stressat (sym "fstatat_arena_stress"))
+        (f-err (sym "fstat_err_code"))
+        (f-errat (sym "fstatat_err_code"))
+        (f-swar (sym "fstatat_swar_nul_code"))
+        (f-det (sym "alien_lib_thread_detach"))
+        (f-shut (sym "alien_lib_shutdown"))
+        (h-sig (sym "carry_sigsys")))
+    (if (not (= (pcall0 f-init) 0))
+      (progn (print "FAIL carry_host: init") 1)
+      (progn
+        (let ((rc (install-trap h-sig)))
+          (if (not (= rc 0))
+            rc
+            (let ((cr (run-cases f-check f-checkat (case-nums) (case-wants) 0)))
+              (if (not (= cr 0))
+                cr
+                (let ((tr (run-tail f-check f-checkat f-stress f-stressat f-err f-errat f-swar)))
+                  (cond
+                    ((not (= tr 0)) tr)
+                    ((or (not (= (pcall0 f-det) 0)) (not (= (pcall0 f-shut) 0)))
+                     (progn (print "FAIL carry_host: teardown") 44))
+                    (t (progn (print "RT_FSTAT_CARRY_LIVE_OK") 0))))))))))))
+
+;; Linked as main; install-trap puts the SIGSYS handler up, and the probe trap handler goes up here.
+(def h-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((trap (ffi-callback on-trap ((sig i32)) -> i32)))
+    (c-signal 4 trap)
+    (c-signal 5 trap)
+    (let ((r (xa-try (lambda () -> i64 (drive)))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (progn (print (cat "FAIL carry_host: " (str (at r 1)))) 1)))))
+(export-c "h_main" h-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
