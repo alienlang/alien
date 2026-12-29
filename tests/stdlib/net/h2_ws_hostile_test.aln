@@ -128,6 +128,25 @@
   (let ((fl (flood-ns t 3000)) (ct (flood-ns nil 3000)))
     (or (fx<= fl (fx+ (fx* 4 ct) 5000000)) (and (fx> k 1) (flood-ok? (fx- k 1))))))
 
+;; Encodes values i .. j-1 under one custom name, 50 per block.
+(def- churn ((e hp/HpackEncoder) (i i64) (j i64)) -> hp/HpackEncoder
+  (if (fx>= i j) e
+    (bind ((e2 hp/HpackEncoder) (_blk str)) (hp/hpack-encode e (churn-fields i (fx+ i 50) nil)) (churn e2 (fx+ i 50) j))))
+
+;; Fields x-id: i .. j-1, in reverse.
+(def- churn-fields ((i i64) (j i64) (acc (list hp/HpackField))) -> (list hp/HpackField)
+  (if (fx>= i j) acc (churn-fields (fx+ i 1) j (cons (hp/hpack-field "x-id" (str i)) acc))))
+
+;; An encoder that renumbered its entries after 1,000,000 inserts must send the same blocks as one that saw only the last ones.
+(def- rebase-ok? ((cap i64)) -> bool
+  (let* ((new (lambda () -> hp/HpackEncoder (hp/hpack-encoder-set-max-table-size (hp/hpack-encoder-new-opts 0 cap 0) cap)))
+         (last (fx- 1000500 (fx/ cap 32)))
+         (a (churn (funcall new) 0 1000500)) (b (churn (funcall new) (fx- last (fxmod last 50)) 1000500))
+         (probe (cons (hp/hpack-field "x-new" "1") (churn-fields (fx- 1000500 (fx/ cap 16)) 1000600 nil))))
+    (bind ((a2 hp/HpackEncoder) (wa str)) (hp/hpack-encode a probe)
+      (bind ((b2 hp/HpackEncoder) (wb str)) (hp/hpack-encode b probe)
+        (and (equal wa wb) (fx= (hp/hpack-encoder-table-count a2) (hp/hpack-encoder-table-count b2)))))))
+
 ;; n copies of the octet b built in one buffer (strings built this way may exceed the 64 MiB that cat allows).
 (def- fill-octets ((b i64) (n i64)) -> str
   (fill-from (strbuf-new n) (rep (bytes-byte b) 65536) n))
@@ -731,7 +750,9 @@
          (seed (if (and (pairp args) (pairp (cdr args))) (int (car (cdr args))) 20261206))
          (f1 (t-hpack-attacks nil))
          (f2 (t-h2-attacks f1))
-         (f2b (t-feed-attacks (t-ws-attacks f2))))
+         (f2a (if (or (fx< n 100000) (and (rebase-ok? 4096) (rebase-ok? 16384))) f2
+                (cons "encoder: blocks differ after entries were renumbered at 1,000,000 inserts" f2)))
+         (f2b (t-feed-attacks (t-ws-attacks f2a))))
     (bind ((f3 (list str)) (orc str)) (t-oracles f2b)
       (main-finish n seed f3 orc))))
 

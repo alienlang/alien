@@ -573,6 +573,121 @@
       (and (model-run (hp/hpack-encoder-set-max-table-size (hp/hpack-encoder-new-opts (if (fx< cap 4096) cap 4096) cap 2) cap) (hp/hpack-decoder-new-limits (hp/hpack-limits cap 65536 256 65536)) nil cap 0 150)
            (model-caps (cdr caps))))))
 
+;; Static table entries i .. 61 as (name . value) pairs.
+(def- static-pairs ((i i64)) -> (list (pair str str))
+  (let ((f (hp/hpack-static-entry i)))
+    (if (null f) nil (cons (cons (hp/hpackfield-name f) (hp/hpackfield-value f)) (static-pairs (fx+ i 1))))))
+
+;; Index (counted from i) of the first pair in xs with name nm, and with value v too when exact is set, or 0.
+(def- ref-find ((xs (list (pair str str))) (nm str) (v str) (exact bool) (i i64)) -> i64
+  (cond ((null xs) 0)
+        ((and (equal (car (car xs)) nm) (or (not exact) (equal (cdr (car xs)) v))) i)
+        (t (ref-find (cdr xs) nm v exact (fx+ i 1)))))
+
+;; The block RFC 7541 Section 6 gives for one field without Huffman coding: an exact static or newest dynamic index, else a
+;; literal with the first static or newest dynamic name index, indexed when the entry fits cap. xs is the model, newest first.
+(def- ref-block ((st (list (pair str str))) (xs (list (pair str str))) (nm str) (v str) (cap i64)) -> str
+  (let* ((s (ref-find st nm v t 1)) (d (if (fx> s 0) s (ref-find xs nm v t 62)))
+         (sn (ref-find st nm v nil 1)) (n (if (fx> sn 0) sn (ref-find xs nm v nil 62)))
+         (lit (lambda ((x str)) -> str (cat (hp/hpack-int-encode 0 7 (len x)) x))))
+    (if (fx> d 0) (hp/hpack-int-encode 128 7 d)
+      (cat (if (fx> (hp/hpack-entry-size nm v) cap) (hp/hpack-int-encode 0 4 n) (hp/hpack-int-encode 64 6 n))
+           (if (fx> n 0) "" (funcall lit nm)) (funcall lit v)))))
+
+;; Name of field k: runs of one custom name, custom names that take turns (some built anew each time), and static names.
+(def- ref-name ((k i64)) -> str
+  (let ((m (fxmod k 9)))
+    (cond ((fx= (fxmod (fx/ k 60) 3) 0) (if (fx= (fxmod k 11) 0) (cat "x-" "id") "x-id"))
+          ((fx= m 0) ":path") ((fx= m 1) "x-a") ((fx= m 2) "x-b") ((fx= m 3) (cat "x-n" (str (fxmod k 40))))
+          ((fx= m 4) "etag") ((fx= m 5) (cat "x-" "a")) ((fx= m 6) ":status") ((fx= m 7) (th/rep "n" 66)) (t "server"))))
+
+;; Encodes fields k .. n one per block and checks every block and the table size against the model. pad lengthens values, so
+;; that entries pass 255 octets now and then. Every 13th step first encodes another field with the same encoder (which must
+;; not change it), and every 400th announces capacity small, then cap again.
+(def- ref-run ((e hp/HpackEncoder) (st (list (pair str str))) (xs (list (pair str str))) (cap i64) (small i64) (pad i64) (k i64) (n i64)) -> bool
+  (cond
+    ((fx>= k n) t)
+    ((fx= (fxmod k 400) 399)
+     (let ((e2 (hp/hpack-encoder-set-max-table-size (hp/hpack-encoder-set-max-table-size e small) cap)) (ys (model-evict xs small)))
+       (bind ((e3 hp/HpackEncoder) (blk str)) (hp/hpack-encode e2 nil)
+         (and (equal blk (cat (hp/hpack-int-encode 32 5 small) (hp/hpack-int-encode 32 5 cap)))
+              (ref-run e3 st ys cap small pad (fx+ k 1) n)))))
+    (t
+     (let* ((nm (ref-name k)) (h (fxmod (fx* k 37) 211))
+            (v (cond ((fx= (fxmod k 7) 0) "200") ((fx= (fxmod k 5) 0) (str h)) (t (cat (str k) (th/rep "v" (fx+ pad (if (fx= h 9) 300 (fxmod h 9))))))))
+            (blk (ref-block st xs nm v cap)) (lit (and (fx< (byte blk 0) 128) (fx>= (byte blk 0) 64))))
+       (bind ((_e hp/HpackEncoder) (_b str)) (hp/hpack-encode e (if (fx= (fxmod k 13) 0) (list (hp/hpack-field nm "other") (hp/hpack-field "x-z" v)) nil))
+         (bind ((e2 hp/HpackEncoder) (got str)) (hp/hpack-encode e (list (hp/hpack-field nm v)))
+           (let ((ys (if lit (cons (cons nm v) (model-evict xs (fx- cap (hp/hpack-entry-size nm v)))) xs)))
+             (and (equal got blk) (fx= (hp/hpack-encoder-table-count e2) (len ys))
+                  (ref-run e2 st ys cap small pad (fx+ k 1) n)))))))))
+
+;; ref-run on a fresh encoder of capacity cap, after its first size update.
+(def- ref-cap ((cap i64) (small i64) (pad i64) (n i64)) -> bool
+  (bind ((e hp/HpackEncoder) (_b str)) (hp/hpack-encode (hp/hpack-encoder-set-max-table-size (hp/hpack-encoder-new-opts 0 cap 0) cap) nil)
+    (ref-run e (static-pairs 1) nil cap small pad 0 n)))
+
+;; Never-indexed literals carry the first static index of name nm, and spell out nm with any one octet changed to "~".
+(def- ref-static-names ((e hp/HpackEncoder) (st (list (pair str str))) (xs (list (pair str str))) (p i64)) -> bool
+  (if (null xs) t
+    (let* ((nm (car (car xs))) (n (len nm)) (v (if (fx>= p n) nm (cat (sub nm 0 p) "~" (sub nm (fx+ p 1) n))))
+           (i (ref-find st v "" nil 1)))
+      (bind ((_e hp/HpackEncoder) (blk str)) (hp/hpack-encode e (list (hp/hpack-field-never v "z")))
+        (and (equal blk (cat (hp/hpack-int-encode 16 4 i) (if (fx> i 0) "" (cat (hp/hpack-int-encode 0 7 n) v)) (hp/hpack-int-encode 0 7 1) "z"))
+             (if (fx>= p n) (ref-static-names e st (cdr xs) 0) (ref-static-names e st xs (fx+ p 1))))))))
+
+;; n fields x-f with values of their own.
+(def- fill-fields ((n i64)) -> (list hp/HpackField)
+  (if (fx<= n 0) nil (cons (hp/hpack-field "x-f" (cat "fill-" (str n))) (fill-fields (fx- n 1)))))
+
+;; Two values whose 29-bit hashes are equal stay apart after both left the newest batch: the second is not taken for the first.
+(def- ref-hash-twins ((cap i64)) -> bool
+  (let* ((a "c013a7b7a371d9d769a1a60b35aafef5") (b "8daa569c673b1e56f43d68bc00d3759a")
+         (e0 (hp/hpack-encoder-new-opts 4096 cap 0)) (e1 (if (fx= cap 4096) e0 (hp/hpack-encoder-set-max-table-size e0 cap))))
+    (bind ((e2 hp/HpackEncoder) (_b str)) (hp/hpack-encode e1 (cons (hp/hpack-field "x-h" a) (fill-fields 20)))
+      (bind ((e3 hp/HpackEncoder) (b1 str)) (hp/hpack-encode e2 (list (hp/hpack-field "x-h" b)))
+        (bind ((_e hp/HpackEncoder) (b2 str)) (hp/hpack-encode e3 (list (hp/hpack-field "x-h" a) (hp/hpack-field "x-h" b)))
+          (and (equal b1 (cat (hp/hpack-int-encode 64 6 82) (hp/hpack-int-encode 0 7 32) b))
+               (equal b2 (cat (hp/hpack-int-encode 128 7 83) (hp/hpack-int-encode 128 7 62)))))))))
+
+;; Two custom names whose 29-bit hashes are equal stay apart while the first one is the cached name.
+(def- ref-name-twins ((cap i64)) -> bool
+  (let ((a "c013a7b7a371d9d769a1a60b35aafef5") (b "8daa569c673b1e56f43d68bc00d3759a")
+        (e0 (hp/hpack-encoder-set-max-table-size (hp/hpack-encoder-new-opts 0 cap 0) cap)))
+    (bind ((e1 hp/HpackEncoder) (_b str)) (hp/hpack-encode e0 (list (hp/hpack-field a "1") (hp/hpack-field a "2") (hp/hpack-field a "3")))
+      (bind ((e2 hp/HpackEncoder) (b1 str)) (hp/hpack-encode e1 (list (hp/hpack-field b "4")))
+        (bind ((_e hp/HpackEncoder) (b2 str)) (hp/hpack-encode e2 (list (hp/hpack-field a "5") (hp/hpack-field b "6")))
+          (let ((lit (lambda ((x str)) -> str (cat (hp/hpack-int-encode 0 7 (len x)) x))))
+            (and (equal b1 (cat (hp/hpack-int-encode 64 6 0) (funcall lit b) (funcall lit "4")))
+                 (equal b2 (cat (hp/hpack-int-encode 64 6 63) (funcall lit "5") (hp/hpack-int-encode 64 6 63) (funcall lit "6"))))))))))
+
+;; A never-indexed field stays a literal for every static name in xs although the same field was indexed, then sent by index.
+(def- ref-never-literal ((e hp/HpackEncoder) (st (list (pair str str))) (xs (list (pair str str)))) -> bool
+  (if (null xs) t
+    (let* ((nm (car (car xs))) (v "never-indexed-value") (f (hp/hpack-field nm v)) (lit (cat (hp/hpack-int-encode 0 7 (len v)) v)))
+      (bind ((e1 hp/HpackEncoder) (_b str)) (hp/hpack-encode e (list f f f))
+        (bind ((e2 hp/HpackEncoder) (got str)) (hp/hpack-encode e1 (list f (hp/hpack-field-never nm v)))
+          (and (equal got (cat (hp/hpack-int-encode 128 7 62) (hp/hpack-int-encode 16 4 (ref-find st nm "" nil 1)) lit))
+               (ref-never-literal e2 st (skip-name (cdr xs) nm))))))))
+
+;; xs without its leading pairs named nm.
+(def- skip-name ((xs (list (pair str str))) (nm str)) -> (list (pair str str))
+  (if (or (null xs) (not (equal (car (car xs)) nm))) xs (skip-name (cdr xs) nm)))
+
+;; Tests the encoder's choice of index and literal, on tables whose ring wraps, against the reference.
+(def- t-hpack-ref-encoder ((tl th/Tally)) -> th/Tally
+  (->> tl
+    (th/ck "encoder: every block at capacity 4096 matches a linear-search reference" (ref-cap 4096 700 0 900))
+    (th/ck "encoder: every block at capacity 8192 (ring of 256 slots, wrapped) matches the reference" (ref-cap 8192 1500 0 1200))
+    (th/ck "encoder: every block at capacity 65536 (ring of 2048 slots, wrapped) matches the reference" (ref-cap 65536 30000 150 3300))
+    (th/ck "encoder: every block at capacity 262144 (fewer hash buckets than slots) matches the reference" (ref-cap 262144 200 0 500))
+    (th/ck "encoder: every static name, and none with an octet changed, gets its static index"
+        (ref-static-names (hp/hpack-encoder-new-opts 4096 4096 0) (static-pairs 1) (static-pairs 1) 0))
+    (th/ck "encoder: a never-indexed field is a literal even when its value is in the table"
+        (ref-never-literal (hp/hpack-encoder-new-opts 4096 4096 0) (static-pairs 1) (static-pairs 1)))
+    (th/ck "encoder: two values with one hash stay two entries" (and (ref-hash-twins 4096) (ref-hash-twins 65536)))
+    (th/ck "encoder: two custom names with one hash stay two names" (and (ref-name-twins 4096) (ref-name-twins 65536)))))
+
 ;; Tests dynamic table contents, sizes and eviction order against a plain list model of RFC 7541 Section 4.
 (def- t-hpack-evict-model ((tl th/Tally)) -> th/Tally
   (->> tl
@@ -1080,6 +1195,7 @@
               (t-hpack-huff-inline-fastpaths)
               (t-hpack-huff-oneshot)
               (t-hpack-evict-model)
+              (t-hpack-ref-encoder)
               (t-ws-mask-fastpaths)
               (t-ws-mask-alignments-and-lengths)
               (t-ws-utf8-boundaries-and-splits)
