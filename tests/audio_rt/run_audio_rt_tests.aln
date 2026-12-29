@@ -57,14 +57,27 @@
         "dsp/vad_parity_test.aln" "dsp/ns_parity_test.aln" "dsp/voice2_parity_test.aln" "dsp/rnn_vad_parity_test.aln"
         "dsp/rnnoise_parity_test.aln" "compiler/fuzz_ir_test.aln"))
 
-;; The slowest suites first, longest processing time first within the measured head: linux_rt_test hit its 300s limit when
-;; it ran its steps one at a time. The rest lead with the CI figurehead suites (plugin/duplex shims, oracles, shims,
-;; opus, leaf, cert) and follow with the slowest wall times measured in a --jobs 4 run at this base (rnnoise 62s,
-;; bench_wasm 44s, then the parity and studio suites). They launch ahead of every other suite, so the `--jobs` pool
-;; fills with the long jobs first and the tail stays short. Scheduling never drops or repeats a suite (every entry here
-;; is one of the effect suites below); the manifest checks still require every *_test.aln to appear exactly here.
+;; Start the measured long suites first to keep the four-job pool busy through the tail. The Linux RT suite
+;; leads because it also has the largest native-tool and proof workload. Each name is still run exactly once
+;; by the same suite wrapper, with the same checks and time limit.
 (def- front-suites () -> (list str)
-  (list "linux_rt_test.aln" "plugin_shim_test.aln" "duplex_shim_test.aln" "compiler/c11_oracle_test.aln" "native_shim_test.aln" "opus_test.aln" "native_leaf_s_test.aln" "compiler/x64_oracle_test.aln" "platform_cert_test.aln" "dsp/rnnoise_test.aln" "bench_wasm_runner_test.aln" "dsp/voice2_parity_test.aln" "dsp/rnn_vad_parity_test.aln" "studio/spatial_studio_test.aln" "dsp/ns_parity_test.aln" "studio/synth_p3_test.aln" "apple/coreaudio_core_leaf_s_test.aln" "android/aaudio_core_leaf_s_test.aln" "apple/auv3_render_leaf_s_test.aln" "dsp/vad_parity_test.aln" "dsp/opus_parity_test.aln" "studio/studio_test.aln" "studio/cross_pillar_test.aln"))
+  (list "linux_rt_test.aln" "bench_wasm_runner_test.aln" "dsp/rnnoise_test.aln" "studio/spatial_studio_test.aln"
+        "dsp/rnn_vad_parity_test.aln" "dsp/voice2_parity_test.aln" "opus_test.aln" "compiler/x64_oracle_test.aln"
+        "dsp/opus_parity_test.aln" "dsp/spectral_oracle_test.aln" "dsp/ns_parity_test.aln" "studio/synth_p3_test.aln"
+        "dsp/vad_parity_test.aln" "compiler/manifest_test.aln" "studio/cross_pillar_test.aln" "android/aaudio_core_leaf_s_test.aln"
+        "dsp/spectral_test.aln" "rnn_vad_test.aln" "opt_p21_test.aln" "apple/coreaudio_core_leaf_s_test.aln"
+        "studio/studio_test.aln" "compiler/c11_oracle_test.aln" "dsp/rnnoise_ref_test.aln" "plugin_shim_test.aln"
+        "dsp/voice2_test.aln" "dsp/ns_test.aln" "compiler/fuzz_ir_test.aln" "compiler/gemv_ref_test.aln"
+        "compiler/a64_test.aln" "android/aaudio_duplex_leaf_s_test.aln" "studio/os_media_gate_leaf_s_test.aln"
+        "platform_cert_test.aln" "native_shim_test.aln" "duplex_shim_test.aln" "native_leaf_s_test.aln" "apple/auv3_render_leaf_s_test.aln"))
+
+;; The pool limit includes the calling thread. Divide available CPUs among active suites rather than giving
+;; every compiler the whole affinity mask. Respect an explicit user limit and leave serial runs unchanged.
+(def- compiler-pool-limit ((active i64)) -> (? str) (!fs-ro !exec)
+  (let ((v (sh/getenv "ALIEN_POOL_MAX_WORKERS")))
+    (if (or (not (null v)) (fx<= active 1)) nil
+      (let ((share (fx/ (sh/nproc) active)))
+        (str (if (fx< share 1) 1 share))))))
 
 ;; xs without any of the names in drop, preserving order.
 (def- without ((xs (list str)) (drop (list str))) -> (list str)
@@ -74,7 +87,7 @@
 
 ;; The suite manifest: every *_test.aln under tests/audio_rt/, longest-first front, then in run order.
 (def- suites () -> (list str)
-  (append (front-suites) (append (pure-suites) (without (effect-suites) (front-suites)))))
+  (append (front-suites) (without (append (pure-suites) (effect-suites)) (front-suites))))
 
 ;; Non-suite modules and host driver sources compiled by effectful suites.
 (def- support-files () -> (list str)
@@ -138,7 +151,8 @@
 ;; still running, so an ordinary grandchild still in the group holding stdout cannot keep the runner waiting. The
 ;; wrapper runs in the runner's process group and stops `timeout` with `TERM` on group `HUP`, `INT`, or `TERM`; a
 ;; grandchild that left that group survives, and a signal sent to the runner process alone never reaches the wrapper.
-(def- make-job ((root str) (tmp str) (path-env str) (home str) (jobs i64) (idx i64) (name str) (tbin str)) -> (? art-job) (!fs !fs-ro)
+(def- make-job ((root str) (tmp str) (path-env str) (home str) (jobs i64) (idx i64) (name str) (tbin str)
+                (pool-limit (? str)) (mod-cache (? str))) -> (? art-job) (!fs !fs-ro)
   (let* ((dir (sh/path-join tmp (str idx)))
          (eff (not (null (member name (effect-suites)))))
          (cli (not (null (member name (cli-suites)))))
@@ -152,16 +166,19 @@
          (tcmd (append (list "/bin/sh" "-c" (suite-wrapper) "_" tbin "300")
                        (if (or eff cli) base-cmd (append base-cmd (list "--caps" "none" "--strict-types")))))
          (env (list (cons "PATH" path-env) (cons "TMPDIR" dir) (cons "HOME" home)
-                    (cons "ALIEN_AUDIO_RT_ROOT" root) (cons "ALIEN_AUDIO_RT_JOBS" (str jobs)))))
+                    (cons "ALIEN_AUDIO_RT_ROOT" root) (cons "ALIEN_AUDIO_RT_JOBS" (str jobs))))
+         (env (if (null pool-limit) env (cons (cons "ALIEN_POOL_MAX_WORKERS" pool-limit) env)))
+         (env (if (null mod-cache) env (cons (cons "ALIEN_MOD_CACHE" mod-cache) env))))
     (if (not (sh/mkdir-p dir)) nil (vec name tcmd env dir nil))))
 
 ;; Build the jobs for the selected suites, or nil when a job directory cannot be made.
-(def- build-jobs ((root str) (tmp str) (path-env str) (home str) (jobs i64) (idx i64) (names (list str)) (tbin str) (acc (list art-job)))
+(def- build-jobs ((root str) (tmp str) (path-env str) (home str) (jobs i64) (idx i64) (names (list str)) (tbin str)
+                  (pool-limit (? str)) (mod-cache (? str)) (acc (list art-job)))
     -> (? (list art-job)) (!fs !fs-ro)
   (if (null names)
     (reverse acc)
-    (let ((job (make-job root tmp path-env home jobs idx (car names) tbin)))
-      (if (null job) nil (build-jobs root tmp path-env home jobs (fx+ idx 1) (cdr names) tbin (cons job acc))))))
+    (let ((job (make-job root tmp path-env home jobs idx (car names) tbin pool-limit mod-cache)))
+      (if (null job) nil (build-jobs root tmp path-env home jobs (fx+ idx 1) (cdr names) tbin pool-limit mod-cache (cons job acc))))))
 
 ;; Return the last non-empty trimmed line of the lines, or "".
 (def- last-nonempty-line ((lines (list str)) (last str)) -> str
@@ -238,7 +255,12 @@
              (home (or (sh/getenv "HOME") ""))
              (names (select (suites) filt fast-only nil))
              (tbin (sh/find-timeout))
-             (job-list (if (or (null names) (null tbin)) nil (build-jobs root tmp path-env home jobs 0 names tbin nil))))
+             (pool-limit (compiler-pool-limit (if (fx< (len names) jobs) (len names) jobs)))
+             ;; The compiler validates its content-addressed cache, including source and flags. Only share it
+             ;; within this run; each suite still owns its cwd and TMPDIR and invokes every compiler check.
+             (mod-cache (if (null (sh/getenv "ALIEN_MOD_CACHE")) tmp nil))
+             (job-list (if (or (null names) (null tbin)) nil
+                         (build-jobs root tmp path-env home jobs 0 names tbin pool-limit mod-cache nil))))
         (cond
           ((null names) (progn (print-err "[FAIL] audio_rt: no suite matches the filter (use --lean-only for the gate alone)") (vec 0 1 0)))
           ((null tbin) (progn (print-err "[FAIL] audio_rt: timeout not found (refusing to run without a time limit)") (vec 0 1 0)))
