@@ -62,6 +62,10 @@
 (def- str-err? ((r (res/Result str str))) -> bool
   (match r ((res/Ok _v) nil) ((res/Err _e) t)))
 
+;; True iff r is Err with the exact message msg.
+(def- (err-eq a) ((r (res/Result a str)) (msg str)) -> bool
+  (match r ((res/Ok _v) nil) ((res/Err e) (equal e msg))))
+
 ;; Unwrap Result str str or raise with label.
 (def- ok-str ((label str) (r (res/Result str str))) -> str
   (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
@@ -85,6 +89,14 @@
 ;; Unwrap Result HpkeSealOut str or raise.
 (def- ok-seal ((label str) (r (res/Result hpke/HpkeSealOut str))) -> hpke/HpkeSealOut
   (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
+
+;; Take exactly n slots; returns their handles. Raises when the table is full.
+(def- slot-take ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (slot-take (fx- n 1) (cons (secret-slot-from-bytes "x") acc))))
+
+;; Wipe every slot in hs.
+(def- slot-drop-all ((hs (list i64))) -> bool
+  (if (null hs) t (progn (secret-slot-wipe! (car hs)) (slot-drop-all (cdr hs)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. RFC 9180 HPKE Appendix A.1 & A.2 KATs + PSK, Auth, Multi-Message & PQC
@@ -209,20 +221,26 @@
          (bad-order (hpke/hpke-ctx-open cr0 "a1" (cdr s1)))
          (r0 (ok-step "seq open0" (hpke/hpke-ctx-open cr0 "a0" (cdr s0))))
          (r1 (ok-step "seq open1" (hpke/hpke-ctx-open (car r0) "a1" (cdr s1))))
-         (r2-res (hpke/hpke-ctx-open (car r1) "a2" (cdr s1)))
+         (s0u (ok-step "seq seal0 uncapped" (hpke/hpke-ctx-seal (hpke/hpkesetup-ctx setup) "a0" "m0")))
+         (s1u (ok-step "seq seal1 uncapped" (hpke/hpke-ctx-seal (car s0u) "a1" "m1")))
+         (s2u (ok-step "seq seal2 uncapped" (hpke/hpke-ctx-seal (car s1u) "a2" "m2")))
+         (r2-res (hpke/hpke-ctx-open (car r1) "a2" (cdr s2u)))
+         (tight1 (ok-ctx "seq tighten to 1" (hpke/hpke-ctx-with-max-seq (car s0) 1)))
          (exp-setup (ok-setup "exp setup" (hpke/hpke-setup-base-s s-exp (hpke/hpkekp-pk kpr) "exp-only" (pat 32 19))))
          (exp-r (ok-ctx "exp setupR" (hpke/hpke-setup-base-r s-exp (hpke/hpkesetup-enc exp-setup) (hpke/hpkekp-sk kpr) "exp-only"))))
     (->> tl
       (ckb "seq advances to 2" (fx= (hpke/hpkectx-seq (car s1)) 2))
       (ckb "max-seq may only be tightened" (match (hpke/hpke-ctx-with-max-seq cs0 3) ((res/Ok _v) nil) ((res/Err _e) t)))
       (ckb "max-seq allows further tightening" (match (hpke/hpke-ctx-with-max-seq cs0 1) ((res/Ok _v) t) ((res/Err _e) nil)))
-      (ckb "sender fail-closed on seq overflow" (match s2-res ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ckb "sender fail-closed on seq overflow" (err-eq s2-res "hpke: message limit reached (nonce sequence overflow)"))
+      (ckb "forged at limit still limit error" (err-eq (hpke/hpke-ctx-open (car r1) "a2" (cat (sub (cdr s2u) 0 5) (bytes-byte (fxxor (byte (cdr s2u) 5) 1)) (sub (cdr s2u) 6 (len (cdr s2u))))) "hpke: message limit reached (nonce sequence overflow)"))
+      (ckb "tightened to 1 refuses message 1" (err-eq (hpke/hpke-ctx-seal tight1 "a1" "m1") "hpke: message limit reached (nonce sequence overflow)"))
       (ckb "receiver rejects out-of-order" (match bad-order ((res/Ok _v) nil) ((res/Err _e) t)))
       (ck "receiver recovers seq 0" "m0" (cdr r0))
       (ck "receiver opens seq 1" "m1" (cdr r1))
-      (ckb "receiver fail-closed on seq overflow" (match r2-res ((res/Ok _v) nil) ((res/Err _e) t)))
-      (ckb "role confusion: Seal on receiver" (match (hpke/hpke-ctx-seal cr0 "" "x") ((res/Ok _v) nil) ((res/Err _e) t)))
-      (ckb "role confusion: Open on sender" (match (hpke/hpke-ctx-open cs0 "" (cdr s0)) ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ckb "receiver fail-closed on seq overflow" (err-eq r2-res "hpke: message limit reached (nonce sequence overflow)"))
+      (ckb "role confusion: Seal on receiver" (err-eq (hpke/hpke-ctx-seal cr0 "" "x") "hpke: Seal requires a sender context"))
+      (ckb "role confusion: Open on sender" (err-eq (hpke/hpke-ctx-open cs0 "" (cdr s0)) "hpke: Open requires a receiver context"))
       (ck "export-only parity"
           (ok-str "expS" (hpke/hpke-ctx-export (hpke/hpkesetup-ctx exp-setup) "label" 48))
           (ok-str "expR" (hpke/hpke-ctx-export exp-r "label" 48)))
@@ -231,6 +249,14 @@
 ;; Build sequential bytes [lo..hi) into sb.
 (def- seq-bytes-loop ((sb !strbuf) (cur i64) (hi i64)) -> !strbuf
   (if (fx>= cur hi) sb (seq-bytes-loop (strbuf-push-byte! sb (fxand cur 255)) (fx+ cur 1) hi)))
+
+;; Build n zero bytes.
+(def- zeros-loop ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (zeros-loop (strbuf-push-byte! sb 0) (fx- n 1))))
+
+;; Return n zero bytes.
+(def- zeros ((n i64)) -> str
+  (strbuf-to-str (zeros-loop (strbuf-new n) n)))
 
 ;; Return byte string containing lo, lo+1, ..., hi-1.
 (def- seq-bytes ((lo i64) (hi i64)) -> str
@@ -612,6 +638,93 @@
         "daf17ab8b1f327c96e41fdded6ab25bc54f5daf4b40b4e751cb41d3707160724"
         "crypto: aead output exceeds string limit" "crypto: aead output exceeds string limit" above))))
 
+;; Slot contexts have the same sequence limits as plain contexts. The plain path is covered by
+;; t-hpke-seq-and-roles; the slot path is tested here. Check the last allowed message,
+;; the first refused one, that a refusal changes neither the context nor the slots, limits 0 and out of
+;; range, for both seal and open.
+(def- t-hpke-slot-seq-and-roles ((tl Tally)) -> Tally
+  (let* ((s (hpke/hpke-suite 32 1 3))
+         (kpr (ok-kp "slot seq dkp" (hpke/hpke-derive-keypair 32 (pat 32 7))))
+         (ssu (match (hpke/hpke-setup-base-slot-s s (hpke/hpkekp-pk kpr) "seq-test" (pat 32 13))
+                ((res/Ok v) v) ((res/Err e) (error (cat "slot seq setupS: " e)))))
+         (enc (hpke/hpkeslotsetup-enc ssu))
+         (cs0 (match (hpke/hpke-slot-ctx-with-max-seq (hpke/hpkeslotsetup-ctx ssu) 2)
+                ((res/Ok v) v) ((res/Err e) (error (cat "slot seq capS: " e)))))
+         (cr0 (match (hpke/hpke-setup-base-slot-r s enc (hpke/hpkekp-sk kpr) "seq-test")
+                ((res/Ok v) v) ((res/Err e) (error (cat "slot seq setupR: " e)))))
+         (cr1 (match (hpke/hpke-slot-ctx-with-max-seq cr0 2)
+                ((res/Ok v) v) ((res/Err e) (error (cat "slot seq capR: " e)))))
+         (s0 (ok-slot-step "slot seq seal0" (hpke/hpke-slot-ctx-seal cs0 "a0" "m0")))
+         (s1 (ok-slot-step "slot seq seal1" (hpke/hpke-slot-ctx-seal (car s0) "a1" "m1")))
+         (s2 (hpke/hpke-slot-ctx-seal (car s1) "a2" "m2"))
+         (r0 (ok-slot-step "slot seq open0" (hpke/hpke-slot-ctx-open cr1 "a0" (cdr s0))))
+         (r1 (ok-slot-step "slot seq open1" (hpke/hpke-slot-ctx-open (car r0) "a1" (cdr s1))))
+         (u0 (ok-slot-step "slot seq seal0 uncapped" (hpke/hpke-slot-ctx-seal (hpke/hpkeslotsetup-ctx ssu) "a0" "m0")))
+         (u1 (ok-slot-step "slot seq seal1 uncapped" (hpke/hpke-slot-ctx-seal (car u0) "a1" "m1")))
+         (u2 (ok-slot-step "slot seq seal2 uncapped" (hpke/hpke-slot-ctx-seal (car u1) "a2" "m2")))
+         (r2 (hpke/hpke-slot-ctx-open (car r1) "a2" (cdr u2)))
+         (tight1 (match (hpke/hpke-slot-ctx-with-max-seq (car s0) 1) ((res/Ok v) v) ((res/Err e) (error e))))
+         (cap0-s (match (hpke/hpke-slot-ctx-with-max-seq cs0 0) ((res/Ok v) v) ((res/Err e) (error e))))
+         (cap0-r (match (hpke/hpke-slot-ctx-with-max-seq cr1 0) ((res/Ok v) v) ((res/Err e) (error e)))))
+  (->> tl
+    (ckb "slot seq advances to 2" (fx= (hpke/hpkeslotctx-seq (car s1)) 2))
+    (ckb "slot max-seq may only be tightened" (match (hpke/hpke-slot-ctx-with-max-seq cs0 3) ((res/Ok _v) nil) ((res/Err _e) t)))
+    (ckb "slot max-seq allows further tightening" (match (hpke/hpke-slot-ctx-with-max-seq cs0 1) ((res/Ok _v) t) ((res/Err _e) nil)))
+    (ckb "slot max-seq 0 refuses seal" (err-eq (hpke/hpke-slot-ctx-seal cap0-s "" "x") "hpke: message limit reached (nonce sequence overflow)"))
+    (ckb "slot max-seq 0 refuses open" (err-eq (hpke/hpke-slot-ctx-open cap0-r "" (cdr s0)) "hpke: message limit reached (nonce sequence overflow)"))
+    (ckb "slot max-seq negative refused" (match (hpke/hpke-slot-ctx-with-max-seq cs0 -1) ((res/Ok _v) nil) ((res/Err _e) t)))
+    (ckb "slot sender fail-closed on seq overflow" (err-eq s2 "hpke: message limit reached (nonce sequence overflow)"))
+    (ckb "slot forged at limit still limit error" (err-eq (hpke/hpke-slot-ctx-open (car r1) "a2" (cat (sub (cdr u2) 0 5) (bytes-byte (fxxor (byte (cdr u2) 5) 1)) (sub (cdr u2) 6 (len (cdr u2))))) "hpke: message limit reached (nonce sequence overflow)"))
+    (ckb "slot tightened to 1 refuses message 1" (err-eq (hpke/hpke-slot-ctx-seal tight1 "a1" "m1") "hpke: message limit reached (nonce sequence overflow)"))
+    (ckb "slot receiver fail-closed on seq overflow" (err-eq r2 "hpke: message limit reached (nonce sequence overflow)"))
+    (ckb "slot refused seal keeps seq and slots" (and (fx= (hpke/hpkeslotctx-seq (car s1)) 2) (hpke/hpke-slot-ctx-live? (car s1)) (err-eq (hpke/hpke-slot-ctx-seal (car s1) "a2" "m2") "hpke: message limit reached (nonce sequence overflow)")))
+    (ckb "slot refused open keeps seq and slots" (and (fx= (hpke/hpkeslotctx-seq (car r1)) 2) (hpke/hpke-slot-ctx-live? (car r1)) (err-eq (hpke/hpke-slot-ctx-open (car r1) "a2" (cdr u2)) "hpke: message limit reached (nonce sequence overflow)")))
+    (ckb "slot role confusion Seal on receiver" (err-eq (hpke/hpke-slot-ctx-seal cr1 "" "x") "hpke: Seal requires a sender context"))
+    (ckb "slot role confusion Open on sender" (err-eq (hpke/hpke-slot-ctx-open cs0 "" (cdr s0)) "hpke: Open requires a receiver context"))
+    (ck "slot receiver opens seq 1" "m1" (cdr r1))
+    (ckb "slot seq wipe" (and (hpke/hpkeslotctx-wiped (hpke/hpke-slot-ctx-wipe! (car s1)))
+                             (hpke/hpkeslotctx-wiped (hpke/hpke-slot-ctx-wipe! (car r1))))))))
+
+;; Decapsulate with an all-zero enc. RFC 9180 requires the X25519 low-order check after DH.
+;; The check lives in crypto/x25519, so cover plain and slot plus X-Wing (not in RFC 9180),
+;; and that a failed slot setup leaves no slot in use. X-Wing needs 1120 bytes
+;; (32 X25519 plus 1088 ML-KEM, which does not refuse zeros).
+(def- t-hpke-zero-enc ((tl Tally)) -> Tally
+  ;; Held and probe slots are dropped when the body errors; an error ends the run.
+  (let* ((held (slot-take 4093 nil)))
+    (unwind-protect
+      (let* ((s32 (hpke/hpke-suite (hpke/hpke-kem-x25519-sha256) (hpke/hpke-kdf-hkdf-sha256) (hpke/hpke-aead-aes-128-gcm)))
+             (sx (hpke/hpke-suite (hpke/hpke-kem-xwing) (hpke/hpke-kdf-hkdf-sha256) (hpke/hpke-aead-aes-128-gcm)))
+             (kp32 (ok-kp "zero dkp32" (hpke/hpke-derive-keypair 32 (pat 32 7))))
+             (kpx (ok-kp "zero dkpx" (hpke/hpke-derive-keypair 25722 (pat 32 71))))
+             (enc0-32 (hx "0000000000000000000000000000000000000000000000000000000000000000"))
+             ;; X-Wing needs 1120 bytes: 1088 ML-KEM bytes first, then 32 X25519 bytes. ML-KEM does not refuse zeros.
+             (enc0-x (cat (zeros 1088) (zeros 32)))
+             (plain32 (hpke/hpke-setup-base-r s32 enc0-32 (hpke/hpkekp-sk kp32) "zero"))
+             (plainx (hpke/hpke-setup-base-r sx enc0-x (hpke/hpkekp-sk kpx) "zero"))
+             (plain-open (hpke/hpke-open-base s32 enc0-32 (hpke/hpkekp-sk kp32) "zero" "" "x"))
+             (slot32 (hpke/hpke-setup-base-slot-r s32 enc0-32 (hpke/hpkekp-sk kp32) "zero"))
+             (slotx (hpke/hpke-setup-base-slot-r sx enc0-x (hpke/hpkekp-sk kpx) "zero"))
+             (_wipe32 (match slot32 ((res/Ok ctx) (hpke/hpke-slot-ctx-wipe! ctx)) ((res/Err _e) nil)))
+             (_wipext (match slotx ((res/Ok ctx) (hpke/hpke-slot-ctx-wipe! ctx)) ((res/Err _e) nil)))
+             (good-su (match (hpke/hpke-setup-base-slot-s s32 (hpke/hpkekp-pk kp32) "after-zero" (pat 32 77)) ((res/Ok su) su) ((res/Err _e) nil)))
+             (good (if (null good-su) nil (hpke/hpke-slot-ctx-live? (hpke/hpkeslotsetup-ctx good-su))))
+             (_good-wipe (if (null good-su) nil (hpke/hpke-slot-ctx-wipe! (hpke/hpkeslotsetup-ctx good-su))))
+             ;; Probe the free slots after the good setup: taking 3 plain slots proves 3 free,
+             ;; and raises otherwise, without asking what a setup needs. A lost slot stops the
+             ;; run with "table full". The checks run under unwind-protect that drops the probe.
+             (probe (slot-take 3 nil)))
+        (unwind-protect
+          (->> tl
+          (ckb "zero enc X25519 plain setup refused" (err-eq plain32 "crypto: low-order point"))
+          (ckb "zero enc X25519 plain open refused" (err-eq plain-open "crypto: low-order point"))
+          (ckb "zero enc XWing plain setup refused" (err-eq plainx "crypto: low-order point"))
+          (ckb "zero enc X25519 slot setup refused" (err-eq slot32 "crypto: low-order point"))
+          (ckb "zero enc XWing slot setup refused" (err-eq slotx "crypto: low-order point"))
+          (ckb "zero enc slot setup leaves 3 free" good))
+          (slot-drop-all probe)))
+      (slot-drop-all held))))
+
 ;; Run the full RFC 9180 HPKE + PQC hybrid + FIPS 203/204/205 ACVP test suite, returning ALL_TESTS_PASSED or FAIL.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -619,6 +732,8 @@
               (t-hpke-rfc-a2-base)
               (t-hpke-psk-auth)
               (t-hpke-seq-and-roles)
+              (t-hpke-slot-seq-and-roles)
+              (t-hpke-zero-enc)
               (t-hpke-pqc-hybrid)
               (t-aes-gcm-multiword-tag-forgery)
               (t-gcm-large-messages)

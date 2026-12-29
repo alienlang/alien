@@ -722,6 +722,85 @@
          (_c4 (ns/noise-slot-close! (ns/noiseslotstepresult-state sd-last))))
     tl2))
 
+;; Move a plain transport to an explicit 64-bit nonce without sending.
+(def- set-transport-nonce ((ts ns/TransportState) (hi i64) (lo i64)) -> ns/TransportState
+  (let* ((sc (match (ns/cipher-set-nonce (ns/transportstate-send-cs ts) hi lo) ((res/Ok v) v) ((res/Err e) (error e))))
+         (rc (match (ns/cipher-set-nonce (ns/transportstate-recv-cs ts) hi lo) ((res/Ok v) v) ((res/Err e) (error e)))))
+    (ns/make-transportstate sc rc (ns/transportstate-handshake-hash ts)
+      (ns/transportstate-remote-static ts) (ns/transportstate-initiator ts))))
+
+;; Slot rekey leaves the nonce where the plain rekey leaves it (Noise rev 34 Section 4.2).
+;; AESGCM case: send two messages on the plain transports (so both nonces reach 2), convert the
+;; advanced plain states to slot transports, rekey the slots and compare the next slot ciphertext
+;; byte for byte with the plain rekeyed ciphertext. A rekey that reset the nonce to 0 would still
+;; decrypt slot-to-slot, so only this differential catches it. The same case runs for ChaChaPoly.
+;; The nonce above 2^32 is reached with set-transport-nonce (never rewound),
+;; so a rekey that cleared only the upper half also diverges from the plain ciphertext.
+(def- t-rekey-nonce-differential ((tl Tally)) -> Tally
+  (let* ((name (proto-name "IK" 768 "AESGCM" "SHA256"))
+         (si (xkp 51)) (sr (xkp 52)) (sr-pq (pqkp 768 53))
+         (r (run-ik-nk name t si sr sr-pq "rekey-nonce" (pat-seq 32 54 3) (pat-seq 32 55 5)
+                       (pat-seq 64 56 7) (pat-seq 32 57 11) (pat-seq 32 58 13) "m0" "m1"))
+         (ti0 (car (car r))) (tr0 (cdr (car r)))
+         (e1 (ok-tstep (ns/noise-encrypt-transport ti0 "rk-n1") "rk e1"))
+         (d1 (ok-tstep (ns/noise-decrypt-transport tr0 (ns/transportstepresult-data e1)) "rk d1"))
+         (e1s (ns/transportstepresult-state e1)) (d1s (ns/transportstepresult-state d1))
+         (e2 (ok-tstep (ns/noise-encrypt-transport e1s "rk-n2") "rk e2"))
+         (d2 (ok-tstep (ns/noise-decrypt-transport d1s (ns/transportstepresult-data e2)) "rk d2"))
+         (e2s (ns/transportstepresult-state e2)) (d2s (ns/transportstepresult-state d2))
+         (si-slot (ok-slot (ns/noise-transport-into-slots e2s) "rk si"))
+         (sr-slot (ok-slot (ns/noise-transport-into-slots d2s) "rk sr"))
+         (si-slot-rk (ok-slot (ns/noise-slot-rekey-send! si-slot) "rk si rk"))
+         (sr-slot-rk (ok-slot (ns/noise-slot-rekey-recv! sr-slot) "rk sr rk"))
+         (ti-plain-rk (ok-ts (ns/noise-rekey-send e2s) "rk ti rk"))
+         (tr-plain-rk (ok-ts (ns/noise-rekey-recv d2s) "rk tr rk"))
+         (e-plain-rk (ok-tstep (ns/noise-encrypt-transport ti-plain-rk "rk-n3") "rk e plain"))
+         (e-slot-rk (ok-sstep (ns/noise-slot-encrypt si-slot-rk "rk-n3") "rk e slot"))
+         (d-slot-rk (ok-sstep (ns/noise-slot-decrypt sr-slot-rk (ns/noiseslotstepresult-data e-slot-rk)) "rk d slot"))
+         (d-plain-rk (ok-tstep (ns/noise-decrypt-transport tr-plain-rk (ns/transportstepresult-data e-plain-rk)) "rk d plain"))
+         (_c1 (ns/noise-slot-close! (ns/noiseslotstepresult-state e-slot-rk)))
+         (_c2 (ns/noise-slot-close! (ns/noiseslotstepresult-state d-slot-rk)))
+         (rc (run-ik-nk (proto-name "IK" 768 "ChaChaPoly" "SHA256") t si sr sr-pq "rekey-nonce" (pat-seq 32 54 3) (pat-seq 32 55 5)
+                       (pat-seq 64 56 7) (pat-seq 32 57 11) (pat-seq 32 58 13) "m0" "m1"))
+         (ci0 (car (car rc))) (cr0 (cdr (car rc)))
+         (ce1 (ok-tstep (ns/noise-encrypt-transport ci0 "rk-n1") "rk e1 c"))
+         (cd1 (ok-tstep (ns/noise-decrypt-transport cr0 (ns/transportstepresult-data ce1)) "rk d1 c"))
+         (ce1s (ns/transportstepresult-state ce1)) (cd1s (ns/transportstepresult-state cd1))
+         (ce2 (ok-tstep (ns/noise-encrypt-transport ce1s "rk-n2") "rk e2 c"))
+         (cd2 (ok-tstep (ns/noise-decrypt-transport cd1s (ns/transportstepresult-data ce2)) "rk d2 c"))
+         (ce2s (ns/transportstepresult-state ce2)) (cd2s (ns/transportstepresult-state cd2))
+         (ci-slot (ok-slot (ns/noise-transport-into-slots ce2s) "rk ci"))
+         (cr-slot (ok-slot (ns/noise-transport-into-slots cd2s) "rk cr"))
+         (ci-slot-rk (ok-slot (ns/noise-slot-rekey-send! ci-slot) "rk ci rk"))
+         (cr-slot-rk (ok-slot (ns/noise-slot-rekey-recv! cr-slot) "rk cr rk"))
+         (ci-plain-rk (ok-ts (ns/noise-rekey-send ce2s) "rk ci plain"))
+         (cr-plain-rk (ok-ts (ns/noise-rekey-recv cd2s) "rk cr plain"))
+         (ce-plain-rk (ok-tstep (ns/noise-encrypt-transport ci-plain-rk "rk-n3") "rk e plain c"))
+         (ce-slot-rk (ok-sstep (ns/noise-slot-encrypt ci-slot-rk "rk-n3") "rk e slot c"))
+         (cd-slot-rk (ok-sstep (ns/noise-slot-decrypt cr-slot-rk (ns/noiseslotstepresult-data ce-slot-rk)) "rk d slot c"))
+         (ci-hi-slot (ok-slot (ns/noise-transport-into-slots (set-transport-nonce e2s 1 2)) "rk hi ci"))
+         (cr-hi-slot (ok-slot (ns/noise-transport-into-slots (set-transport-nonce d2s 1 2)) "rk hi cr"))
+         (ci-hi-slot-rk (ok-slot (ns/noise-slot-rekey-send! ci-hi-slot) "rk hi ci rk"))
+         (ci-hi-plain-rk (ok-ts (ns/noise-rekey-send (set-transport-nonce e2s 1 2)) "rk hi plain"))
+         (ce-hi-plain-rk (ok-tstep (ns/noise-encrypt-transport ci-hi-plain-rk "rk-n3") "rk e hi plain"))
+         (ce-hi-slot-rk (ok-sstep (ns/noise-slot-encrypt ci-hi-slot-rk "rk-n3") "rk e hi slot"))
+         (cr-hi-slot-rk (ok-slot (ns/noise-slot-rekey-recv! cr-hi-slot) "rk hi cr rk"))
+         (cd-hi-slot-rk (ok-sstep (ns/noise-slot-decrypt cr-hi-slot-rk (ns/noiseslotstepresult-data ce-hi-slot-rk)) "rk d hi slot"))
+         (ce-hi-slot-rk-state (ns/noiseslotstepresult-state ce-hi-slot-rk))
+         (cd-hi-slot-rk-state (ns/noiseslotstepresult-state cd-hi-slot-rk))
+         (_c3 (ns/noise-slot-close! (ns/noiseslotstepresult-state ce-slot-rk)))
+         (_c4 (ns/noise-slot-close! (ns/noiseslotstepresult-state cd-slot-rk)))
+         (_c5 (ns/noise-slot-close! ce-hi-slot-rk-state))
+         (_c6 (ns/noise-slot-close! cd-hi-slot-rk-state)))
+    (->> tl
+      (ckb "rekey leaves nonce plain slot ct equal" (equal (ns/transportstepresult-data e-plain-rk) (ns/noiseslotstepresult-data e-slot-rk)))
+      (ckb "rekey slot decrypts" (equal (ns/noiseslotstepresult-data d-slot-rk) "rk-n3"))
+      (ckb "rekey plain decrypts" (equal (ns/transportstepresult-data d-plain-rk) "rk-n3"))
+      (ckb "rekey chachapoly leaves nonce ct equal" (equal (ns/transportstepresult-data ce-plain-rk) (ns/noiseslotstepresult-data ce-slot-rk)))
+      (ckb "rekey chachapoly slot decrypts" (equal (ns/noiseslotstepresult-data cd-slot-rk) "rk-n3"))
+      (ckb "rekey upper-half nonce ct equal" (equal (ns/transportstepresult-data ce-hi-plain-rk) (ns/noiseslotstepresult-data ce-hi-slot-rk)))
+      (ckb "rekey upper-half slot decrypts" (equal (ns/noiseslotstepresult-data cd-hi-slot-rk) "rk-n3")))))
+
 ;; Run post-split hostile transport checks for both AESGCM and ChaChaPoly.
 (def- t-neg-post-split ((tl Tally)) -> Tally
   (->> tl (t-neg-post-split-one "AESGCM") (t-neg-post-split-one "ChaChaPoly")))
@@ -850,7 +929,7 @@
 ;; Run all PQ Noise checks and return the summary marker.
 (def main () -> str
   (let ((tl (->> (make-tally 0 0) t-proto t-all-36 t-kats t-neg-init t-neg-turns-and-bounds
-                 t-neg-wire-and-downgrade t-neg-framing-and-empty t-neg-post-split)))
+                 t-neg-wire-and-downgrade t-neg-framing-and-empty t-neg-post-split t-rekey-nonce-differential)))
     (if (fx= (tally-fail tl) 0)
       (cat "ALL_TESTS_PASSED " (str (tally-pass tl)) " checks")
       (error (cat "FAILED " (str (tally-fail tl)))))))
