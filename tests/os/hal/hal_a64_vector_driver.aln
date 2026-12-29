@@ -1,0 +1,89 @@
+;;; tests/os/hal/hal_a64_vector_driver.aln -- Runs the unprivileged HW-HAL leaves as x86-64 code for
+;;; run_os_hal_capstone_a64_test.aln, with the protocol of the AArch64 runner (a64_hal_emitter.aln).
+;;; Standard input holds a header (magic and record count, 4 bytes each) and records of a 48-byte head and a payload: op, vid,
+;;; payload size and i4 as 32-bit words, then i0 to i3 as 64-bit words. For each record 48 bytes go to standard output: op,
+;;; vid, the 64-bit result, and up to five registers that the leaf wrote, or zeros. Exit 2 for input without a header.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c redist-wake "hal_a64_gic_redist_wake" ((r c-ptr) (n u64) (aff i64)) -> i64)
+(extern-c dist-enable "hal_a64_gic_dist_enable" ((r c-ptr) (n u64)) -> i64)
+(extern-c spi-enable "hal_a64_gic_spi_enable" ((r c-ptr) (n u64) (intid i64)) -> i64)
+(extern-c intid-allowed "hal_a64_gic_intid_allowed" ((r c-ptr) (n u64) (dom i64) (intid i64)) -> i64)
+(extern-c probe-slot "hal_a64_virtio_probe_slot" ((r c-ptr) (n u64)) -> i64)
+(extern-c role-classify "hal_a64_virtio_role_classify" ((magic i64)) -> i64)
+(extern-c reset-slot "hal_a64_virtio_reset_slot" ((r c-ptr) (n u64)) -> i64)
+(extern-c io-admit "hal_a64_virtio_io_admit" ((dom i64) (rights i64) (pa i64) (owner i64) (gen i64)) -> i64)
+
+;; Reads standard input to p, which has room for cap bytes of which n are filled. Returns the size.
+(def- read-input ((p int) (n i64) (cap i64)) -> i64 (!io !ffi)
+  (if (fx= n cap) n
+    (let ((k (sys-fd-read-ptr 0 (ffi-ptr-add p n) (fx- cap n))))
+      (if (fx<= k 0) n (read-input p (fx+ n k) cap)))))
+
+;; Result of op on the n payload bytes at p, with the words i0 to i4. An unknown op gives 999.
+(def- run-leaf ((op i64) (p int) (n i64) (i0 int) (i1 int) (i2 int) (i3 int) (i4 int)) -> int !ffi
+  (cond
+    ((fx= op 1) (redist-wake p n i0))
+    ((fx= op 2) (dist-enable p n))
+    ((fx= op 3) (spi-enable p n i0))
+    ((fx= op 4) (intid-allowed p n i0 i1))
+    ((fx= op 5) (probe-slot p n))
+    ((fx= op 6) (role-classify i0))
+    ((fx= op 7) (reset-slot p n))
+    ((fx= op 8) (io-admit i0 i1 i2 i3 i4))
+    (t 999)))
+
+;; Offsets of the registers to report after op: those of redistributor frame i1 when the payload holds it, and the enable,
+;; group or status words when it reaches them.
+(def- shown ((op i64) (n i64) (i1 int)) -> (list i64)
+  (cond
+    ((and (fx= op 1) (fixnump i1) (fx>= i1 0) (fx< i1 (fx/ n 131072)))
+     (let ((f (fx* i1 131072))) (list (fx+ f 20) (fx+ f 65664) (fx+ f 68864) (fx+ f 66560) (fx+ f 65792))))
+    ((and (fx= op 2) (fx>= n 4)) (list 0))
+    ((and (fx= op 3) (fx>= n 268)) (list 132 136 260 264))
+    ((and (fx= op 7) (fx>= n 116)) (list 112))
+    (t nil)))
+
+;; Copies the four bytes at each offset of p to out from byte at on.
+(def- copy-shown ((p int) (offs (list i64)) (out int) (at i64)) -> i64 !ffi
+  (if (null offs) 0
+    (progn (ffi-copy-at out at p (car offs) 4) (copy-shown p (cdr offs) out (fx+ at 4)))))
+
+;; Writes the 48-byte output of the record at head to out. The n-byte payload goes to a block of exactly its size, so that Memcheck
+;; sees a read or write beside it.
+(def- run-record ((head int) (n i64) (out int)) -> i64 !ffi
+  (let* ((i1 (ffi-read-i64 head 24))
+         (op (ffi-read-u32 head 0))
+         (p (block (if (fx= n 0) 1 n))))
+    (if (fx> n 0) (ffi-copy-at p 0 head 48 n) nil)
+    (ffi-memset out 0 48)
+    (ffi-copy-at out 0 head 0 8)
+    (ffi-write-i64 out 8 (run-leaf op p n (ffi-read-i64 head 16) i1 (ffi-read-i64 head 32) (ffi-read-i64 head 40)
+                                 (ffi-read-i32 head 12)))
+    (copy-shown p (shown op n i1) out 16)
+    (c-free p)
+    0))
+
+;; Runs the count records from byte at of the input, which ends at byte end, and writes their output from out on.
+(def- run-records ((in int) (at i64) (end i64) (count i64) (out int)) -> i64 !ffi
+  (if (fx= count 0) 0
+    (let ((n (if (fx<= (fx+ at 48) end) (ffi-read-u32 in (fx+ at 8)) -1)))
+      (if (or (fx< n 0) (fx> (fx+ at (fx+ 48 n)) end)) (error "truncated record")
+        (progn (run-record (ffi-ptr-add in at) n out)
+               (run-records in (fx+ at (fx+ 48 n)) end (fx- count 1) (ffi-ptr-add out 48)))))))
+
+;; A malloc block of n bytes.
+(def- block ((n i64)) -> int !ffi
+  (let ((p (c-malloc n))) (if (ffi-ptr-null? p) (error "malloc failed") p)))
+
+;; The input may have 2 MiB, as in the AArch64 runner.
+(def main () -> i64 (!io !ffi)
+  (let* ((in (block 2097152)) (n (read-input in 0 2097152)))
+    (if (fx< n 8) (progn (c-free in) 2)
+      (let* ((count (ffi-read-u32 in 4)) (size (fx* 48 count)) (out (block (if (fx= size 0) 1 size)))
+             (_ (run-records in 8 n count out))
+             (sent (sys-fd-write-ptr 1 out size)))
+        (c-free in)
+        (c-free out)
+        (if (= sent size) 0 1)))))

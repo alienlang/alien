@@ -8,6 +8,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import os.hal_gic :as gic)
 (import os_test_util :only (elf-find-symtab has-flag rd-cstr rd-i64 rd-u16 rd-u32 rep-byte to-hex))
 (import os_test_io :only (find-qemu-user))
@@ -61,19 +62,18 @@
   (list "hal_a64_gic_cpu_init" "hal_a64_gic_send_sgi0" "hal_a64_gic_ack" "hal_a64_gic_eoi"
         "hal_a64_gic_mpidr_aff"))
 
-;; Probes whether clang binary supports freestanding AArch64 <stdint.h> compilation.
-(def- clang-has-stdint-p ((cc str)) -> bool (!fs-ro !exec)
+;; Probes whether this clang can assemble for AArch64, which is all that the Tier-2 checks ask of it.
+(def- clang-has-a64-p ((cc str)) -> bool (!fs-ro !exec)
   (let ((r (sh/exec-timeout 15 nil
-             (list cc "--target=aarch64-unknown-none-elf" "-ffreestanding" "-x" "c" "-fsyntax-only" "-")
-             "#include <stdint.h>\nint f(void){return 0;}\n")))
+             (list cc "--target=aarch64-unknown-none-elf" "-x" "assembler" "-c" "-o" "/dev/null" "-") "ret\n")))
     (fx= (at r 0) 0)))
 
-;; Finds an AArch64-capable clang with freestanding headers (falling back to /usr/bin/clang if PATH clang is minimal).
+;; Finds an AArch64-capable clang (falling back to /usr/bin/clang if PATH clang lacks the target).
 (def- find-a64-clang () -> (list str) (!fs-ro !exec)
   (let ((c (sh/which "clang")))
     (cond
-      ((and (not (null c)) (clang-has-stdint-p c)) (list c))
-      ((and (sh/safe-exe-p "/usr/bin/clang") (clang-has-stdint-p "/usr/bin/clang")) (list "/usr/bin/clang"))
+      ((and (not (null c)) (clang-has-a64-p c)) (list c))
+      ((and (sh/safe-exe-p "/usr/bin/clang") (clang-has-a64-p "/usr/bin/clang")) (list "/usr/bin/clang"))
       ((not (null c)) (list c))
       (t nil))))
 
@@ -82,50 +82,6 @@
   (let ((r (sh/exec-timeout secs nil argv "")))
     (if (fx= (at r 0) 0) t
       (progn (print-err (cat "FAIL: " (str argv) "\n" (at r 1) (at r 2))) nil))))
-
-;; Emits the minimal x86-64 C wrapper executing the 8 unpriv HW-HAL leaves over stdin vectors.
-(def- x64-hal-c-wrapper () -> str
-  (cat "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
-       "extern int64_t hal_a64_gic_redist_wake(uint8_t*,uint64_t,int64_t);\n"
-       "extern int64_t hal_a64_gic_dist_enable(uint8_t*,uint64_t);\n"
-       "extern int64_t hal_a64_gic_spi_enable(uint8_t*,uint64_t,int64_t);\n"
-       "extern int64_t hal_a64_gic_intid_allowed(const uint8_t*,uint64_t,int64_t,int64_t);\n"
-       "extern int64_t hal_a64_virtio_probe_slot(const uint8_t*,uint64_t);\n"
-       "extern int64_t hal_a64_virtio_role_classify(int64_t);\n"
-       "extern int64_t hal_a64_virtio_reset_slot(uint8_t*,uint64_t);\n"
-       "extern int64_t hal_a64_virtio_io_admit(int64_t,int64_t,int64_t,int64_t,int64_t);\n"
-       "static uint8_t vb[2097152], ob[2097152], tmp[524288];\n"
-       "static uint32_t ru32(const uint8_t* p){uint32_t v;memcpy(&v,p,4);return v;}\n"
-       "static int64_t ri64(const uint8_t* p){int64_t v;memcpy(&v,p,8);return v;}\n"
-       "int main(void){\n"
-       "  size_t n=0,r; while(n<sizeof(vb)&&(r=fread(vb+n,1,sizeof(vb)-n,stdin))>0) n+=r;\n"
-       "  if(n<8) return 2;\n  uint32_t cnt=ru32(vb+4); size_t pos=8, opos=0;\n"
-       "  for(uint32_t i=0;i<cnt;i++){\n"
-       "    uint32_t op=ru32(vb+pos), vid=ru32(vb+pos+4), l0=ru32(vb+pos+8);\n"
-       "    int32_t i4=(int32_t)ru32(vb+pos+12);\n"
-       "    int64_t i0=ri64(vb+pos+16), i1=ri64(vb+pos+24), i2=ri64(vb+pos+32), i3=ri64(vb+pos+40);\n"
-       "    if(l0<=sizeof(tmp)) memcpy(tmp,vb+pos+48,l0);\n"
-       "    memset(ob+opos+16,0,32); int64_t rc=999;\n"
-       "    switch(op){\n"
-       "      case 1: rc=hal_a64_gic_redist_wake(tmp,l0,i0);\n"
-       "        if(i1>=0&&((uint64_t)(i1+1)*131072ULL)<=l0){\n"
-       "          uint8_t* f=tmp+((uint64_t)i1*131072ULL);\n"
-       "          memcpy(ob+opos+16,f+20,4); memcpy(ob+opos+20,f+65664,4);\n"
-       "          memcpy(ob+opos+24,f+68864,4); memcpy(ob+opos+28,f+66560,4);\n"
-       "          memcpy(ob+opos+32,f+65792,4);\n        } break;\n"
-       "      case 2: rc=hal_a64_gic_dist_enable(tmp,l0); if(l0>=4) memcpy(ob+opos+16,tmp,4); break;\n"
-       "      case 3: rc=hal_a64_gic_spi_enable(tmp,l0,i0); if(l0>=268){memcpy(ob+opos+16,tmp+132,4);"
-       "        memcpy(ob+opos+20,tmp+136,4);memcpy(ob+opos+24,tmp+260,4);memcpy(ob+opos+28,tmp+264,4);} break;\n"
-       "      case 4: rc=hal_a64_gic_intid_allowed(tmp,l0,i0,i1); break;\n"
-       "      case 5: rc=hal_a64_virtio_probe_slot(tmp,l0); break;\n"
-       "      case 6: rc=hal_a64_virtio_role_classify(i0); break;\n"
-       "      case 7: rc=hal_a64_virtio_reset_slot(tmp,l0); if(l0>=116) memcpy(ob+opos+16,tmp+112,4); break;\n"
-       "      case 8: rc=hal_a64_virtio_io_admit(i0,i1,i2,i3,(int64_t)i4); break;\n"
-       "    }\n"
-       "    memcpy(ob+opos,&op,4); memcpy(ob+opos+4,&vid,4); memcpy(ob+opos+8,&rc,8);\n"
-       "    pos+=48+l0; opos+=48;\n"
-       "  }\n"
-       "  fwrite(ob,1,opos,stdout); return 0;\n}\n"))
 
 ;; Builds a 384-byte INTID owner table initialized to A64_OWNER_NONE (-2) with slots 48=4, 49=5, 50=-1.
 (def- make-owner-table () -> str
@@ -1261,8 +1217,8 @@
             (print "PASS MIR gates: 8 unpriv --strict-unpriv (A64+x64), 5/5 priv D4a individual --strict-unpriv REJECT + PASS, 15 HAL and dispatch PASS")
             0))))))
 
-;; Builds x64_hal_runner on x86_64 hosts and executes all 52 vectors live on x86-64 and qemu-aarch64.
-(def- run-live-parity ((work str) (req-user bool)) -> (list i64) (!fs-ro !fs !io !exec)
+;; Builds x64_hal_runner on x86_64 hosts and executes all 54 vectors live on x86-64 and qemu-aarch64.
+(def- run-live-parity ((work str) (req-user bool)) -> (list i64) (!fs-ro !fs !io !exec !try)
   (let* ((arch-r (sh/exec-timeout 10 nil (list "uname" "-m") ""))
          (arch (s/trim (at arch-r 1))))
     (if (not (equal arch "x86_64"))
@@ -1270,21 +1226,22 @@
         (print (cat "[SKIP] x86-64/AArch64 live execution: host arch is " arch " (requires x86_64)"))
         (list 0 1))
       (let ((as-bin (sh/which "as"))
-            (cc-bin (sh/which "cc")))
-        (if (or (null as-bin) (null cc-bin))
+            (cc (ch/cc-command)))
+        (if (or (null as-bin) (null cc))
           (if req-user
             (progn (print-err "FAIL live execution: --require-a64-user set but as/cc not found") (list 1 0))
             (progn (print "[SKIP] x86-64/AArch64 live execution: as/cc not found") (list 0 1)))
-          (let* ((c-src (cat work "/x64_hal_main.c"))
+          (let* ((drv-obj (cat work "/x64_hal_driver.o"))
                  (x64-obj (cat work "/x64_hal_leaves.o"))
                  (x64-bin (cat work "/x64_hal_runner"))
                  (a64-bin (cat work "/a64_hal_runner"))
                  (vecs (build-hal-vectors))
                  (exp (expected-hal-rows)))
-            (write-file c-src (x64-hal-c-wrapper))
             (if (not (and (run-ok (list "chmod" "+x" a64-bin) 10)
                           (run-ok (list as-bin "-I" work (cat work "/x64_hal_leaves.S") "-o" x64-obj) 60)
-                          (run-ok (list cc-bin "-O2" "-Wall" "-Wextra" c-src x64-obj "-o" x64-bin) 60)))
+                          (run-ok (list "build/alien" "--target" "x86-64-linux" "-O2" "--verify-ir" "--file"
+                                        "tests/os/hal/hal_a64_vector_driver.aln" "--out-obj" drv-obj) 60)
+                          (run-ok (append cc (list drv-obj x64-obj "-lm" "-lpthread" "-o" x64-bin)) 60)))
               (list 1 0)
               (run-live-exec x64-bin a64-bin vecs exp req-user))))))))
 
@@ -1314,11 +1271,12 @@
                  (list 0 0))))))))))
 
 ;; Main gate orchestrator: runs all CAPSTONE-A64-V1 HW-HAL checks inside an isolated temp dir.
-(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((raw (cdr (sys-argv)))
          (args (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw))
          (req-user (has-flag args "--require-a64-user"))
          (req-link (has-flag args "--require-a64-link"))
+         (_ (ch/cc-command)) ; a bad CC ends the run before there is a directory to clean up
          (mk (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien_hal_cap_a64_XXXXXX") ""))
          (work (s/trim (at mk 1))))
     (if (or (not (fx= (at mk 0) 0)) (equal work ""))

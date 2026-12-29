@@ -1,0 +1,94 @@
+;;; tests/os/capstone/caps_offset_driver.aln -- Calls the capability-table leaf and the kernel's C wrapper for
+;;; test_capstone_caps_offset.aln. Compares the leaf with an independent full-table bound at every table edge, for invalid
+;;; arguments and on 4096 seeded cases, and the wrapper with plain pointer arithmetic. An invalid domain must stop the wrapper
+;;; with an illegal instruction, before it forms a pointer. Prints the number of cases. The first difference is printed and
+;;; ends the run with exit 42; exit 2 is a failed system call.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-signal "signal" ((sig i32) (handler u64)) -> u64)
+(extern-c c-prctl "prctl" ((option i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c leaf-offset "capstone_test_caps_offset" ((tables c-ptr) (n i64) (domain i64)) -> i64)
+(extern-c caps-base "caps_base" () -> c-ptr)
+(extern-c call-caps-of "call_caps_of" ((domain u32)) -> c-ptr)
+
+;; Bytes per domain table and of all sixteen tables. The compiled wrapper asserts the same two numbers against the ABI header.
+(def- STRIDE () -> i64 1024)
+(def- TABLES () -> i64 16384)
+
+;; One comparison that came out as ok: counts it, or reports it and ends the run.
+(def- check ((ok bool) (which str) (domain int) (n int)) -> i64 (!io !ffi)
+  (if ok 1
+    (progn (print (cat "CAPSTONE-CAPS ASSERT: " which " domain=" (str domain) " bytes=" (str n)))
+           (c-exit 42)
+           0)))
+
+;; The leaf against the bound: the offset of a whole table inside n bytes at base, or -1.
+(def- compare ((base int) (n int) (d int)) -> i64 (!io !ffi)
+  (let ((want (if (and (not (= base 0)) (>= d 0) (< d 16) (>= n 0) (< d (/ n (STRIDE)))) (* d (STRIDE)) -1)))
+    (check (= (leaf-offset base n d) want) "leaf" d n)))
+
+;; Each domain with its table missing, one byte short and just complete.
+(def- edges ((base int) (d i64)) -> i64 (!io !ffi)
+  (if (fx= d 16) 0
+    (let ((start (fx* d (STRIDE))))
+      (fx+ (compare base start d)
+           (fx+ (compare base (fx+ start (fx- (STRIDE) 1)) d)
+                (fx+ (compare base (fx+ start (STRIDE)) d) (edges base (fx+ d 1))))))))
+
+;; Invalid domains, base and length.
+(def- invalid-args ((base int) (n i64)) -> i64 (!io !ffi)
+  (fx+ (compare base n -1)
+       (fx+ (compare base n -9223372036854775808)
+            (fx+ (compare base n 9223372036854775807)
+                 (fx+ (compare base n 16) (fx+ (compare 0 n 0) (compare base -1 0)))))))
+
+;; Cases i to 4095 of an xorshift64 sequence: lengths up to n and domains from -4 to 19, every seventeenth without a base.
+(def- random-cases ((base int) (n i64) (i i64) (st int) (cases i64)) -> i64 (!io !ffi)
+  (if (fx= i 4096) cases
+    (let* ((a (u64-xor st (u64-shl st 13))) (b (u64-xor a (u64-shr a 7))) (r (u64-xor b (u64-shl b 17))))
+      (random-cases base n (fx+ i 1) r
+        (fx+ cases (compare (if (fx= (fxmod i 17) 0) 0 base) (u64-rem r (fx+ n 1))
+                            (- (u64-rem (u64-shr r 32) 24) 4)))))))
+
+;; The wrapper against pointer arithmetic for each domain.
+(def- wrapper-cases ((d i64)) -> i64 (!io !ffi)
+  (if (fx= d 16) 0
+    (fx+ (check (= (call-caps-of d) (ffi-ptr-add (caps-base) (fx* d (STRIDE)))) "wrapper parity" d (TABLES))
+         (wrapper-cases (fx+ d 1)))))
+
+;; Ends the run with exit 2 when a system call failed.
+(def- must ((ok bool) (what str)) -> bool (!io !ffi)
+  (if ok t (progn (print-err (cat what " failed")) (c-exit 2) nil)))
+
+;; Calls the wrapper in a child process, which must die from SIGILL (4). Without a core file, as PR_SET_DUMPABLE (4) is off.
+(def- rejects-p ((d i64)) -> bool (!io !ffi)
+  (let ((child (c-fork)))
+    (must (>= child 0) "fork")
+    (if (= child 0)
+      (progn (c-signal 4 0) (c-prctl 4 0 0 0 0) (call-caps-of d) (c-exit 0) nil)
+      (let ((st (ffi-alloc-buf 8)))
+        (must (= (c-waitpid child st 0) child) "waitpid")
+        (let ((status (ffi-read-i32 st 0)))
+          (ffi-free-buf st 8)
+          (= (fxand status 127) 4))))))
+
+;; Each invalid domain, up to the largest unsigned int.
+(def- rejected-cases ((ds (list i64))) -> i64 (!io !ffi)
+  (if (null ds) 0
+    (fx+ (check (rejects-p (car ds)) "wrapper must trap before forming a pointer" (car ds) (TABLES))
+         (rejected-cases (cdr ds)))))
+
+(def main () -> i64 (!io !ffi)
+  (let* ((n (fx* 2 (TABLES)))
+         (base (c-malloc n))
+         (_ (must (not (ffi-ptr-null? base)) "malloc"))
+         (leaf-cases (fx+ (edges base 0) (fx+ (invalid-args base n) (random-cases base n 0 15667050863981623975 0))))
+         (_ (c-free base))
+         (cases (fx+ leaf-cases
+                     (fx+ (wrapper-cases 0) (rejected-cases (list 16 17 63 1024 4194304 2147483648 4294967295))))))
+    (print (cat "CAPSTONE-CAPS-DIFF: cases=" (str cases) " failed=0"))
+    0))

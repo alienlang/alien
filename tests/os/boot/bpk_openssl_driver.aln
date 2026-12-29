@@ -1,0 +1,94 @@
+;;; tests/os/boot/bpk_openssl_driver.aln -- Reference values from libcrypto for run_os_bpk_fuzz_test.aln.
+;;; Usage: bpk_openssl_driver FILE blob4k|hkdf
+;;;   blob4k : content id of the one-chunk blob FILE (at most 4096 bytes): SHA-256 over "AOSB1", a NUL, the size as eight
+;;;            little-endian bytes, and the data
+;;;   hkdf   : 32 bytes of HKDF-SHA256 with the key in FILE and the salt and info of slot-a in crypto_safe
+;;; Prints lower-case hex. Exit 2 for bad arguments, 4 when blob4k fails, 5 when hkdf fails. Only libcrypto hashes here: the
+;;; Alien implementations are what the suite compares with these values.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c evp-sha256 "EVP_sha256" () -> c-ptr)
+(extern-c evp-digest "EVP_Digest"
+  ((data c-ptr) (n u64) (out c-ptr) (out-n c-ptr) (type c-ptr) (engine c-ptr)) -> i32)
+(extern-c kdf-fetch "EVP_KDF_fetch" ((lib c-ptr) (name c-str) (props c-ptr)) -> c-ptr)
+(extern-c kdf-free "EVP_KDF_free" ((kdf c-ptr)) -> void)
+(extern-c kdf-ctx-new "EVP_KDF_CTX_new" ((kdf c-ptr)) -> c-ptr)
+(extern-c kdf-ctx-free "EVP_KDF_CTX_free" ((ctx c-ptr)) -> void)
+(extern-c kdf-derive "EVP_KDF_derive" ((ctx c-ptr) (out c-ptr) (n u64) (params c-ptr)) -> i32)
+
+;; A malloc block of exactly n bytes that holds s followed by whatever malloc left there. Memcheck then sees any read past
+;; its end or of a byte that nobody wrote.
+(def- block ((n i64) (s str)) -> int !ffi
+  (let ((p (c-malloc n)))
+    (if (ffi-ptr-null? p) (error "malloc failed") nil)
+    (ffi-write-bytes p n s)
+    p))
+
+;; Lower-case hex of the n bytes at p.
+(def- hex-at ((p int) (n i64)) -> str !ffi
+  (hex-loop (ffi-read-str p n) 0 (strbuf-new (fx* 2 n))))
+(def- hex-loop ((b str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len b)) (strbuf-to-str sb)
+    (let ((d "0123456789abcdef") (v (byte b i)))
+      (hex-loop b (fx+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! sb (byte d (fxshr v 4))) (byte d (fxand v 15)))))))
+
+;; v as n little-endian bytes.
+(def- le-bytes ((v i64) (n i64)) -> str
+  (if (fx= n 0) "" (cat (bytes-byte (fxand v 255)) (le-bytes (fxshr v 8) (fx- n 1)))))
+
+;; Prints the hex of the 32 bytes at out when ok, frees the blocks and returns 0, or code when not ok.
+(def- finish ((ok bool) (out int) (blocks (list int)) (code i64)) -> i64 (!io !ffi)
+  (if ok (print (hex-at out 32)) nil)
+  (free-all (cons out blocks))
+  (if ok 0 code))
+(def- free-all ((ps (list int))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all (cdr ps)))))
+
+;; Content id of a blob that fits one chunk.
+(def- blob-id ((data str)) -> i64 (!io !ffi)
+  (if (fx> (len data) 4096) 4
+    (let* ((text (cat "AOSB1" (bytes-byte 0) (le-bytes (len data) 8) data))
+           (msg (block (len text) text)) (out (block 32 "")) (n (block 4 (le-bytes 0 4)))
+           (rc (evp-digest msg (len text) out n (evp-sha256) 0)))
+      (finish (and (= rc 1) (= (ffi-read-i32 n 0) 32)) out (list msg n) 4))))
+
+;; Writes the 40-byte OSSL_PARAM number i at ps: name, type (4 is UTF-8 text, 5 is bytes), data, size and return size, which
+;; starts as OSSL_PARAM_UNMODIFIED (all ones).
+(def- put-param ((ps int) (i i64) (name int) (type i64) (data int) (n i64)) -> int !ffi
+  (let ((at (fx* i 40)))
+    (ffi-write-ptr ps at name)
+    (ffi-write-i64 ps (fx+ at 8) type)
+    (ffi-write-ptr ps (fx+ at 16) data)
+    (ffi-write-i64 ps (fx+ at 24) n)
+    (ffi-write-i64 ps (fx+ at 32) -1)
+    ps))
+
+;; A malloc block with s and a terminating NUL.
+(def- c-text ((s str)) -> int !ffi
+  (block (fx+ (len s) 1) (cat s (bytes-byte 0))))
+
+;; HKDF of key with the fixed salt and info. The list of parameters ends with one whose name is null.
+(def- hkdf ((key str)) -> i64 (!io !ffi)
+  (let* ((salt "alien.crypto_safe.v1") (info (cat "gcm-siv256" (bytes-byte 0) "slot-a"))
+         (names (list (c-text "digest") (c-text "key") (c-text "salt") (c-text "info")))
+         (md (c-text "SHA256")) (k (block (len key) key)) (s (block (len salt) salt)) (i (block (len info) info))
+         (ps (block 200 "")) (out (block 32 ""))
+         (_ (progn (put-param ps 0 (nth 0 names) 4 md 6) (put-param ps 1 (nth 1 names) 5 k (len key))
+                   (put-param ps 2 (nth 2 names) 5 s (len salt)) (put-param ps 3 (nth 3 names) 5 i (len info))
+                   (ffi-memset (ffi-ptr-add ps 160) 0 40)))
+         (kdf (kdf-fetch 0 "HKDF" 0))
+         (ctx (if (ffi-ptr-null? kdf) 0 (kdf-ctx-new kdf)))
+         (ok (and (not (ffi-ptr-null? ctx)) (= (kdf-derive ctx out 32 ps) 1))))
+    (kdf-ctx-free ctx)
+    (kdf-free kdf)
+    (finish ok out (append names (list md k s i ps)) 5)))
+
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((not (fx= (length args) 2)) 2)
+      ((equal (nth 1 args) "blob4k") (blob-id (read-file (car args))))
+      ((equal (nth 1 args) "hkdf") (hkdf (read-file (car args))))
+      (t 2))))

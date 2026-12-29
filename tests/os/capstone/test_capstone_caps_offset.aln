@@ -1,8 +1,11 @@
 #!/usr/bin/env alien-run
 ;; Verifies the Capstone capability-table leaf and calls the kernel's actual C wrapper.
+;; caps_offset_driver.aln makes the calls. The only C besides the wrapper is a consumer of three lines, which defines the
+;; table that the ABI header declares and gives the inline wrapper an external name.
 ;; Run from the checkout root with --lib-dir lib --lib-dir examples/alien_os/unified_x64.
 
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import str :as s)
 (import kabi_spec :as abi)
 
@@ -48,82 +51,24 @@
          (hi (if (fx< lo 0) -1 (string-find kernel "\n}\n" lo))))
     (if (fx< hi 0) "" (sub kernel (fx+ lo 1) (fx+ hi 3)))))
 
-;; Generate a C ABI caller with an independent full-table bound and the original in-range C expression.
-(def- parity-source () -> str
-  (cat
-    "#include <limits.h>\n#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
-    "#include <sys/wait.h>\n#include <unistd.h>\n#include \"kernel_abi.h\"\n#include \"capstone-kt-caps-s.h\"\n"
-    "u8 caps_all[sizeof caps_all];\n"
-    "static u8 probe[2 * sizeof caps_all];\n"
-    "extern u8 *call_caps_of(unsigned d);\n"
-    "static unsigned cases;\n"
-    "static void check(int equal, const char *which, i64 d, i64 n) {\n"
-    "  ++cases;\n"
-    "  if (!equal) {\n"
-    "    printf(\"CAPSTONE-CAPS ASSERT: %s domain=%lld bytes=%lld\\n\", which, (long long)d, (long long)n);\n"
-    "    exit(42);\n"
-    "  }\n"
-    "}\n"
-    "static void compare(const u8 *base, i64 n, i64 d) {\n"
-    "  i64 ref = -1;\n"
-    "  if (base && d >= 0 && d < (i64)(sizeof caps_all / CAPS_DOM) && n >= 0 && d < n / CAPS_DOM)\n"
-    "    ref = d * CAPS_DOM;\n"
-    "  check(capstone_test_caps_offset(base, n, d) == ref, \"leaf\", d, n);\n"
-    "}\n"
-    "static void illegal_instruction(int sig) { (void)sig; _Exit(77); }\n"
-    "static void compare_rejected_wrapper(unsigned d) {\n"
-    "  pid_t child = fork();\n"
-    "  if (child < 0) { perror(\"fork\"); exit(2); }\n"
-    "  if (child == 0) {\n"
-    "    if (signal(SIGILL, illegal_instruction) == SIG_ERR) _Exit(2);\n"
-    "    (void)call_caps_of(d);\n"
-    "    _Exit(0);\n"
-    "  }\n"
-    "  int status;\n"
-    "  if (waitpid(child, &status, 0) != child) { perror(\"waitpid\"); exit(2); }\n"
-    "  if (!WIFEXITED(status) || WEXITSTATUS(status) == 2) exit(2);\n"
-    "  check(WEXITSTATUS(status) == 77, \"wrapper must trap before forming a pointer\", d, sizeof caps_all);\n"
-    "}\n"
-    "int main(void) {\n"
-    "  for (unsigned d = 0; d < sizeof caps_all / CAPS_DOM; ++d) {\n"
-    "    i64 start = (i64)d * CAPS_DOM;\n"
-    "    compare(probe, start, d);\n"
-    "    compare(probe, start + CAPS_DOM - 1, d);\n"
-    "    compare(probe, start + CAPS_DOM, d);\n"
-    "  }\n"
-    "  compare(probe, sizeof probe, -1);\n"
-    "  compare(probe, sizeof probe, INT64_MIN);\n"
-    "  compare(probe, sizeof probe, INT64_MAX);\n"
-    "  compare(probe, sizeof probe, sizeof caps_all / CAPS_DOM);\n"
-    "  compare(NULL, sizeof probe, 0);\n"
-    "  compare(probe, -1, 0);\n"
-    "  u64 random = UINT64_C(0xd96c8bc0d199faa7);\n"
-    "  for (unsigned i = 0; i < 4096; ++i) {\n"
-    "    random ^= random << 13; random ^= random >> 7; random ^= random << 17;\n"
-    "    i64 n = (i64)(random % (sizeof probe + 1));\n"
-    "    i64 d = (i64)((random >> 32) % 24) - 4;\n"
-    "    compare((i % 17 == 0) ? NULL : probe, n, d);\n"
-    "  }\n"
-    "  for (unsigned d = 0; d < sizeof caps_all / CAPS_DOM; ++d)\n"
-    "    check(call_caps_of(d) == caps_all + d * CAPS_DOM, \"wrapper parity\", d, sizeof caps_all);\n"
-    "  const unsigned invalid[] = {16u, 17u, 63u, 1024u, 1u << 22, 0x80000000u, UINT_MAX};\n"
-    "  for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; ++i)\n"
-    "    compare_rejected_wrapper(invalid[i]);\n"
-    "  printf(\"CAPSTONE-CAPS-DIFF: cases=%u failed=0\\n\", cases);\n"
-    "  return 0;\n"
-    "}\n"))
+;; Compile the driver, which stays the same for every wrapper and leaf.
+(def- build-driver ((work str)) -> bool (!fs-ro !exec !io)
+  (let ((r (run (list "build/alien" "--target" "x86-64-linux" "-O2" "--verify-ir" "--file"
+                      "tests/os/capstone/caps_offset_driver.aln" "--out-obj" (cat work "/driver.o")))))
+    (checked (fx= (at r 0) 0) "compile capability-table driver" r)))
 
-;; Compile the same wrapper as a freestanding C object and link the hosted assertion program.
-(def- link-test ((work str) (wrapper str) (obj str)) -> bool (!fs-ro !fs !exec !io)
+;; Compile the wrapper as a freestanding C object, as the kernel does, and link it and the leaf into the driver.
+(def- link-test ((work str) (cc (list str)) (wrapper str) (obj str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((c (cat work "/wrapper.c")) (w (cat work "/wrapper.o"))
          (_ (write-file c (cat "#include \"kernel_abi.h\"\n#include \"capstone-kt-caps-s.h\"\n" wrapper
+                              "u8 caps_all[sizeof caps_all];\n"
+                              "u8 *caps_base(void) { return caps_all; }\n"
                               "u8 *call_caps_of(unsigned d) { return caps_of(d); }\n")))
-         (b (run (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-fno-stack-protector"
-                       "-fvisibility=hidden" "-mno-red-zone" "-mgeneral-regs-only" "-DCAPSTONE_W1_TESTS"
-                       "-c" c "-o" w))))
+         (b (run (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-fno-stack-protector"
+                                  "-fvisibility=hidden" "-mno-red-zone" "-mgeneral-regs-only" "-DCAPSTONE_W1_TESTS"
+                                  "-c" c "-o" w)))))
     (and (checked (fx= (at b 0) 0) "compile kernel C wrapper" b)
-         (let ((l (run (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                             (cat work "/parity.c") w obj "-o" (cat work "/parity")))))
+         (let ((l (run (append cc (list (cat work "/driver.o") w obj "-lm" "-lpthread" "-o" (cat work "/parity"))))))
            (checked (fx= (at l 0) 0) "link wrapper and capability-table leaf" l)))))
 
 ;; Each substitution must survive compilation and fail an explicit runtime assertion.
@@ -142,7 +87,7 @@
     ("invalid slot redirected to slot zero" "if (off < 0) __builtin_trap();" "if (off < 0) return caps_all;")))
 
 ;; Run one fault in a copy. Treat missing substitution, tool errors and unrelated signals as failures.
-(def- kill-fault ((work str) (leaf str) (wrapper str) (fault (list str)) (in-leaf bool)) -> bool (!fs-ro !fs !io !exec)
+(def- kill-fault ((work str) (cc (list str)) (leaf str) (wrapper str) (fault (list str)) (in-leaf bool)) -> bool (!fs-ro !fs !io !exec)
   (let* ((src (if in-leaf leaf wrapper)) (before (nth 1 fault))
          (pos (string-find src before 0))
          (one (and (fx>= pos 0) (fx< (string-find src before (fx+ pos (len before))) 0)))
@@ -153,7 +98,7 @@
       ((not (and (if in-leaf
                    (progn (write-file sf mut) (build-leaf sf "x86-64-none" stem))
                    t)
-                 (link-test work (if in-leaf wrapper mut)
+                 (link-test work cc (if in-leaf wrapper mut)
                             (cat (if in-leaf stem (cat work "/capstone-kt-caps-s")) ".o"))))
        nil)
       (t (let* ((r (run (list (cat work "/parity"))))
@@ -162,14 +107,14 @@
              (checked nil (cat "fault survived or did not assert: " label) r)))))))
 
 ;; Run all substitutions, reporting how many changed programs reached a failed assertion.
-(def- count-kills ((work str) (leaf str) (wrapper str) (faults (list (list str))) (in-leaf bool) (kills i64))
+(def- count-kills ((work str) (cc (list str)) (leaf str) (wrapper str) (faults (list (list str))) (in-leaf bool) (kills i64))
   -> i64 (!fs-ro !fs !io !exec)
   (if (null faults) kills
-    (count-kills work leaf wrapper (cdr faults) in-leaf
-                 (if (kill-fault work leaf wrapper (car faults) in-leaf) (fx+ kills 1) kills))))
+    (count-kills work cc leaf wrapper (cdr faults) in-leaf
+                 (if (kill-fault work cc leaf wrapper (car faults) in-leaf) (fx+ kills 1) kills))))
 
-;; Verify both native objects, run the C caller, and require all leaf and wrapper faults to fail.
-(def- run-suite ((work str)) -> i64 (!fs-ro !fs !io !exec)
+;; Verify both native objects, run the driver, and require all leaf and wrapper faults to fail.
+(def- run-suite ((work str) (cc (list str))) -> i64 (!fs-ro !fs !io !exec)
   (let* ((leaf (ksrc "capstone_kernel/capstone_kt_caps_s.als"))
          (wrapper (wrapper-source (read-file (ksrc "kcapstone.c"))))
          (x64 (cat work "/capstone-kt-caps-s")) (a64 (cat work "/capstone-kt-caps-s.a64")))
@@ -179,12 +124,11 @@
                  (build-leaf leaf "aarch64-none" a64) (audit-leaf (cat a64 ".o")))) 1)
       (t
        (abi/emit-abi-headers work)
-       (write-file (cat work "/parity.c") (parity-source))
-       (if (not (link-test work wrapper (cat x64 ".o"))) 1
+       (if (not (and (build-driver work) (link-test work cc wrapper (cat x64 ".o")))) 1
          (let* ((r (run (list (cat work "/parity")))) (out (s/trim (at r 1))))
            (if (not (checked (and (fx= (at r 0) 0) (equal out "CAPSTONE-CAPS-DIFF: cases=4173 failed=0")) "C parity" r)) 1
-             (let* ((lk (count-kills work (read-file leaf) wrapper (leaf-faults) t 0))
-                    (wk (count-kills work "" wrapper (wrapper-faults) nil 0))
+             (let* ((lk (count-kills work cc (read-file leaf) wrapper (leaf-faults) t 0))
+                    (wk (count-kills work cc "" wrapper (wrapper-faults) nil 0))
                     (ok (and (fx= lk 6) (fx= wk 3))))
                (print out)
                (print (cat "CAPSTONE-CAPS: " (if ok "PASS" "FAIL") " x64+a64 MIR hidden zero-UND, leaf mutants="
@@ -193,6 +137,7 @@
 
 ;; Host tool absence is a skip, while all compile, link and runtime failures fail the suite.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
-  (if (and (sh/which "cc") (sh/which "nm") (sh/which "readelf"))
-    (sh/with-temp-dir "capstone-caps" run-suite)
-    (progn (print "[SKIP] test_capstone_caps_offset: requires cc, nm and readelf") 77)))
+  (let ((cc (ch/cc-command)))
+    (if (and (not (null cc)) (sh/which "nm") (sh/which "readelf"))
+      (sh/with-temp-dir "capstone-caps" (lambda ((work str)) -> i64 (run-suite work cc)))
+      (progn (print "[SKIP] test_capstone_caps_offset: requires cc, nm and readelf") 77))))
