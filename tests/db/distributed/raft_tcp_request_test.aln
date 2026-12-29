@@ -6,10 +6,10 @@
 (import result :as res)
 (import acr_net :as net)
 (import db.acr_raft_tcp :as rtcp)
-(import raft_tcp_disk_helpers :only (node-pid Ctx ctx-dir ctx-ports chk must-sh nap must-start kill9 call status seen
-                                     row-bytes put-rec recs ae doubled text-3m limit term-of long-wal made-log
-                                     leader-of puts all-rows others three seen3 dec peer acked run-case child-p
-                                     finish))
+(import raft_tcp_disk_helpers :only (node-pid Ctx ctx-dir ctx-ports chk must-sh nap start-with must-start kill9 call
+                                     status seen row-bytes put-rec recs ae doubled text-3m limit term-of long-wal
+                                     made-log leader-of puts all-rows others three seen3 dec peer peers acked
+                                     run-case child-p finish))
 
 ;; Rows lo..hi with text tx, written one after the other: how many are acknowledged.
 (def- big-puts ((c Ctx) (lo i64) (hi i64) (tx str)) -> i64 (!io !actors)
@@ -94,10 +94,79 @@
          (c2 (chk (cat "one request: the leader closes every connection (" (str f1) " open files, " (str f2) " four seconds later)") (and (fx> f1 0) (fx<= f2 (fx+ f1 3))))) (_k (kill9 n)))
     (and c1 c2)))
 
+;; Actor: a peer on port p that grants every vote and takes every entry. It tells `to` behind which entry each request with
+;; entries starts, plus tag. It ends 8 s later.
+(def- noting-peer ((p i64) (to (pid i64)) (tag i64)) -> bool (!io !actors)
+  (match (net/acr-tcp-listen-opt p) (l (if (null l) (error "tcp listen failed") (noting-loop (car l) to tag (fx+ (net/acr-monotonic-ns) 8000000000))))))
+(def- noting-loop ((l i64) (to (pid i64)) (tag i64) (end i64)) -> bool (!io !actors)
+  (if (fx> (net/acr-monotonic-ns) end) (net/acr-tcp-close l)
+    (let ((h (net/acr-tcp-accept-opt l 50)))
+      (progn
+        (if (null h) t
+          (let* ((_a (match (rtcp/raft-tcp-read-frame h 1000)
+                       ((res/Ok (rtcp/RVReq tm _ _ _)) (rtcp/raft-tcp-write-frame h (rtcp/RVResp tm t 1) 400))
+                       ((res/Ok (rtcp/AEReq tm _ prev _ _ rnd es)) (progn (if (null es) nil (send to (fx+ tag prev))) (rtcp/raft-tcp-write-frame h (rtcp/AEResp tm t (fx+ prev (length es)) 1 rnd) 400)))
+                       (_ nil))))
+            (net/acr-tcp-close h)))
+        (noting-loop l to tag end)))))
+
+;; Two of these peers, on the ports of nodes 1 and 2, with the tags 0 and 1000.
+(def- noting-peers ((c Ctx)) -> bool (!io !actors)
+  (progn (spawn noting-peer (list (at (ctx-ports c) 1) (self) 0)) (spawn noting-peer (list (at (ctx-ports c) 2) (self) 1000)) t))
+
+;; How many of the numbers that have arrived are n0 or n1. Waits ms for each.
+(def- got ((n0 i64) (n1 i64) (ms i64) (n i64)) -> i64 !actors
+  (let ((m (recv-timeout ms))) (if (null m) n (got n0 n1 ms (if (or (fx= (cdr m) n0) (fx= (cdr m) n1)) (fx+ n 1) n)))))
+
+;; A report that says no arrives after its successor has gone out: the leader sends nothing again that the peers have taken.
+(def- case-stale-report ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((_p (noting-peers c)) (n (start-with c 0 "" (list "--test-lose" "stale"))) (_l (leader-of c (list 0) 200))
+         (a (acked (at (ctx-ports c) 0) (rtcp/ClientPut 1 1 (row-bytes 1 "x")))) (b (acked (at (ctx-ports c) 0) (rtcp/ClientPut 1 2 (row-bytes 2 "x")))) (_z (got 0 1000 50 0)) (_w (sys-nap 1000)) (z (got 0 1000 50 0))
+         (c1 (chk (cat "stale report: the leader starts again from the first entry " (str z) " times") (and (eq a 'done) (eq b 'done) (fx= z 0)))) (_k (kill9 n)))
+    c1))
+
+;; The first request to each peer gets no sender. One peer is enough for a majority, so this looks at both: each of them gets
+;; the first entry all the same.
+(def- case-lost-to-each ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((_p (noting-peers c)) (n (start-with c 0 "" (list "--test-lose" "sender"))) (_w (sys-nap 2500)) (ms (numbers nil)) (a (has-num ms 0)) (b (has-num ms 1000))
+         (c1 (chk (cat "lost requests: peer 1 " (if a "gets" "never gets") " the first entry, and peer 2 " (if b "gets it" "never gets it")) (and a b))) (_k (kill9 n)))
+    c1))
+(def- numbers ((acc (list i64))) -> (list i64) !actors (let ((m (recv-timeout 50))) (if (null m) acc (numbers (cons (cdr m) acc)))))
+(def- has-num ((xs (list i64)) (x i64)) -> bool (and (not (null xs)) (or (fx= (car xs) x) (has-num (cdr xs) x))))
+
+;; Actor: a peer on port p that grants every vote, and takes requests without an answer. After 3 s it closes them and tells
+;; `to` how many came, or minus how many came while the sender still had the one before open.
+(def- holding-peer ((p i64) (to (pid i64))) -> bool (!io !actors)
+  (match (net/acr-tcp-listen-opt p) (l (if (null l) (error "tcp listen failed") (holding-loop (car l) to (fx+ (net/acr-monotonic-ns) 3000000000) nil 0)))))
+(def- holding-loop ((l i64) (to (pid i64)) (end i64) (hs (list i64)) (early i64)) -> bool (!io !actors)
+  (if (fx> (net/acr-monotonic-ns) end) (progn (net/acr-tcp-close l) (close-each hs) (send to (if (fx= early 0) (len hs) (fx- 0 early))) t)
+    (let ((h (net/acr-tcp-accept-opt l 50)))
+      (if (null h) (holding-loop l to end hs early)
+        (match (rtcp/raft-tcp-read-frame h 1000)
+          ((res/Ok q) (match q ((rtcp/RVReq tm _ _ _) (progn (rtcp/raft-tcp-write-frame h (rtcp/RVResp tm t 1) 400) (net/acr-tcp-close h) (holding-loop l to end hs early)))
+                               (_ (holding-loop l to end (cons h hs) (if (or (null hs) (hung-up-p (car hs))) early (fx+ early 1))))))
+          ((res/Err _) (progn (net/acr-tcp-close h) (holding-loop l to end hs early))))))))
+(def- close-each ((hs (list i64))) -> bool !io (if (null hs) t (progn (net/acr-tcp-close (car hs)) (close-each (cdr hs)))))
+
+;; True when the other side has closed h.
+(def- hung-up-p ((h i64)) -> bool !io (let ((s (net/acr-tcp-read-opt h 1 20))) (and (not (null s)) (fx= (len s) 0))))
+
+;; A peer that is slow has one request at a time: the leader closes one before it sends the next, also when a report of an
+;; earlier sender comes in between.
+(def- slow-peers ((c Ctx) (name str) (more (list str))) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((_p (progn (spawn holding-peer (list (at (ctx-ports c) 1) (self))) (spawn holding-peer (list (at (ctx-ports c) 2) (self))))) (n (start-with c 0 "" more)) (a (recv-timeout 9000)) (b (recv-timeout 9000)) (x (if (null a) 0 (cdr a))) (y (if (null b) 0 (cdr b)))
+         (c1 (chk (cat name ": one request at a time (" (str x) " and " (str y) " in 3 s)") (and (fx> x 1) (fx> y 1)))) (_k (kill9 n)))
+    c1))
+
+;; Sleep without a look at the mailbox.
+(def- sys-nap ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
 ;; Every case, in order.
 (def- cases ((base str)) -> (list bool) (!io !fs !fs-ro !exec !try !actors)
   (list (run-case base "far-behind" case-far-behind) (run-case base "largest-row" case-largest-row) (run-case base "old-entry" case-old-entry)
-        (run-case base "one-request" case-one-request)))
+        (run-case base "one-request" case-one-request) (run-case base "stale-report" case-stale-report) (run-case base "lost-to-each" case-lost-to-each)
+        (run-case base "slow-peer" (lambda ((c Ctx)) -> bool (slow-peers c "slow peers" nil)))
+        (run-case base "slow-stale" (lambda ((c Ctx)) -> bool (slow-peers c "slow peers and a stale report" (list "--test-lose" "stale"))))))
 
 ;; Entry point: a child node with --node-id, else the cases.
 (def main () -> i64 (!io !fs !fs-ro !exec !try !actors)

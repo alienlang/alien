@@ -168,6 +168,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   code in one module could slow down a loop in another: ten new helpers in the CSS selector cost the HTML5 parser its
   fast path. The search now covers every helper. The CI gate for the HTML5 hot loops passes again.
 - The database design points to the known problems of change streams and rejoins.
+- **A TCP Raft node that runs out of memory says so:** its ticker is an actor, and one that gets no memory ends before its first line. The
+  node of `db.acr_raft_tcp` then stayed alive without elections or heartbeats, and printed nothing. It now ends with a message. A
+  leader notices at its next heartbeat when a request to another node is lost this way; before, that cost an election. The
+  message itself can be lost for lack of memory, so a supervisor should also ask a node for its status.
 - **A TCP Raft follower that is far behind catches up:** `db.acr_raft_tcp` put up to 64 entries in one request, whatever their size, and
   requests over 4 MiB are never sent. A follower that had missed that much got nothing at all, not even a heartbeat, and its
   elections pushed the leader out again and again. Requests are now limited in bytes too, and the leader refuses a row that

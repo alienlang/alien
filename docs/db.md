@@ -695,6 +695,7 @@ The embedded database, its WAL and the single-node server don't use this replica
 
 - **A write that fails or is short, such as on a full disk:** the node cuts the log back to its last good length, syncs that and refuses the entry. It goes on. A leader answers `RAFT-ST-ERR` and steps down, and it waits 2 s longer than usual before it campaigns again, so a node with room is elected first.
 - **A failed `fdatasync`, rename or directory sync, a log that can't be cut back, or a failed write to the row WAL:** the node stops. Nothing says any more what is on disk, and a later `fdatasync` that succeeds proves nothing. The process ends with a nonzero status and `raft node stopped: ...` on standard error, before it answers anything.
+- **No more memory:** a node whose core, listener or ticker gets none ends with a message and a nonzero status, so that a supervisor can start it again. A leader sees at its next heartbeat that a request was lost for lack of memory, and sends another one; a candidate asks again in its next election. The notice that the listener or the ticker has ended needs memory as well. If that is lost too, the process stays and answers nothing, or never campaigns, so a supervisor should also ask a node for its status.
 - **The cluster:** three nodes go on with one stopped. With two stopped, no write is acknowledged.
 - **The client:** after an error, or no answer, it doesn't know whether its write survives. Both are possible. Read the row, or write it again.
 

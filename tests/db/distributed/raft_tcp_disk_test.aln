@@ -10,13 +10,13 @@
 (import db.storage :as stor)
 (import db.types :as dbt)
 (import db.acr_raft_tcp :as rtcp)
-(import raft_tcp_disk_helpers :only (Node node-handle node-pid Ctx ctx-ports chk sh1 must-sh nap node-dir slurp said
-                                     start-under start-limited start must-start kill9 call status seen row-bytes
-                                     put-rec recs ask ae ae-after fd-size-of doubled zeros end-of stopped-p refuses-p
-                                     ends-under-p limit replace-by replace-tmp put-back term-of rows-p read-row
-                                     long-wal frame meta-bytes leader-of put-once put-any puts all-rows others three
-                                     seen3 lin-read dec peer peers end-peers leads replace-damaged run-case child-p
-                                     finish))
+(import raft_tcp_disk_helpers :only (Node node-handle node-pid Ctx ctx-dir ctx-ports chk sh1 must-sh nap node-dir
+                                     slurp said start-under start-with start-limited start must-start kill9 call
+                                     status seen row-bytes put-rec recs ask ae ae-after fd-size-of doubled zeros
+                                     ended-p end-of stopped-p refuses-p ends-under-p limit replace-by replace-tmp
+                                     put-back term-of rows-p read-row long-wal frame meta-bytes leader-of put-once
+                                     put-any puts all-rows others three seen3 lin-read dec peer peers take-to
+                                     end-peers acked new-row leads replace-damaged run-case kill-left child-p finish))
 
 ;; Ask for a vote as candidate 2 in term tm whose log ends with entry lidx of term 100: `yes`, `no` or `silent`.
 (def- ask-vote ((p i64) (tm i64) (lidx i64)) -> sym !io
@@ -310,6 +310,53 @@
          (_t (must-sh "truncate -s -60 \"$1/wal.1.adbw\"" (node-dir c 0))) (n2 (must-start c 0)) (c1 (chk "a delete with bytes in it is done again when the row WAL has lost it" (and (eq a 'yes) (fx> w 0) (rows-p p 1) (fx= (car (read-row p 1)) (rtcp/RAFT-ST-NOT-FOUND))))) (_k2 (kill9 n2)))
     c1))
 
+;; The node gets no more memory, ms after its READY. 'stopped: it says that its ticker or its listener has ended. 'no-memory: its
+;; core actor got none, which says so. 'goes-on: it still campaigns. 'silent and 'ended aren't right.
+(def- short-of-memory ((c Ctx) (ms i64)) -> sym (!io !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (_w (if (fx= ms 0) t (nap ms))) (_l (must-sh "prlimit --pid \"$1\" --as=100000000:100000000" (node-pid n))) (_n (nap 1000))
+         (meta (cat (node-dir c 0) "/raft_meta.bin")) (a (slurp meta)) (rc (end-of n 60)) (has (lambda ((x str)) -> bool (fx>= (string-find (said c 0) x 0) 0))))
+    (cond ((fx> rc 0) (cond ((and (has "raft node stopped: the ") (has " has ended (error)")) 'stopped) ((has "Out of memory") 'no-memory) (t 'ended)))
+          ((equal (slurp meta) a) (let ((_ (kill9 n))) 'silent)) (t (let ((_ (kill9 n))) 'goes-on)))))
+
+;; A node that is alone campaigns two or three times in a second. Without memory for its ticker it did nothing more, and
+;; said nothing. The ticker needs its memory about 50 ms after READY, so the limit comes before that at least once.
+(def- case-no-memory ((c Ctx)) -> bool (!io !fs-ro !exec !try !actors)
+  (let ((rs (list (short-of-memory c 0) (short-of-memory c 0) (short-of-memory c 0) (short-of-memory c 20) (short-of-memory c 60) (short-of-memory c 150) (short-of-memory c 300))))
+    (chk (cat "a node that gets no more memory goes on, or ends with a message: " (str rs)) (and (not (has-sym rs 'silent)) (not (has-sym rs 'ended)) (has-sym rs 'stopped)))))
+
+;; Each helper of a node on its own: it ends, and the node names it and stops.
+(def- case-lost-helper ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let ((f (lambda ((what str)) -> bool
+             (let* ((n (start-with c 0 "" (list "--test-lose" what))) (ok (and (not (null n)) (stopped-p c 0 n (cat "the " what " has ended"))))) (chk (cat "the " what " ends: the node says so and stops") (or ok (let ((_ (kill9 n))) nil)))))))
+    (and (f "listener") (f "ticker"))))
+
+;; The first request of a leader to each peer is lost, before its sender could report. The peers don't campaign, so the
+;; leader has to notice by itself: it sends another one, and commits in its first term.
+(def- case-lost-sender ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((ps (peers c nil)) (n (start-with c 0 "" (list "--test-lose" "sender"))) (_t (take-to ps 1000000)) (_l (leads c)) (a (acked (at (ctx-ports c) 0) (new-row 1))) (tm (term-of (at (ctx-ports c) 0)))
+         (c1 (chk (cat "lost requests: the leader sends others and commits (" (str a) "), in term " (str tm)) (and (eq a 'done) (fx= tm 1)))) (_k (kill9 n)) (_e (end-peers ps)))
+    c1))
+
+;; A program runs a node in an actor that has a monitor of its own. The other actor ends as usual: the node goes on.
+(def- case-own-monitor ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (start-with c 0 "" (list "--own-monitor"))) (_w (nap 1000)) (s (status (at (ctx-ports c) 0))) (c1 (chk "a program with a monitor of its own: the node goes on when that actor ends" (and (not (null n)) (not (null s)) (not (ended-p n))))) (_k (kill9 n)))
+    c1))
+
+;; What run-case does when a case has failed: the node that is left ends, also when the name of the folder looks like a
+;; pattern, and nothing else does.
+(def- case-clean-up ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (_s (must-sh "setsid sleep 60 > /dev/null 2>&1 < /dev/null & echo $! > \"$1/other\"; cat \"$1/other\" >> \"$1/pids\"" (ctx-dir c))) (_k (kill-left (ctx-dir c)))
+         (c1 (chk "clean-up: the node that is left ends" (ended-p n))) (c2 (chk "clean-up: a process that isn't a node stays" (equal (must-sh "p=$(cat \"$1/other\"); kill $p && echo there" (ctx-dir c)) "there"))) (_w (kill9 n)))
+    (and c1 c2)))
+
+;; A word that --test-lose doesn't know, but that begins like one, is refused.
+(def- case-unknown-word ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((m (start-with c 0 "" (list "--test-lose" "senderbogus"))) (c1 (chk "an unknown word for --test-lose: the node doesn't start" (null m))) (_k (kill9 m)))
+    c1))
+
+;; True when x is in xs.
+(def- has-sym ((xs (list sym)) (x sym)) -> bool (cond ((null xs) nil) ((eq (car xs) x) t) (t (has-sym (cdr xs) x))))
+
 ;; Open n connections to port p and leave them open.
 (def- connects ((p i64) (n i64)) -> bool !io (if (fx= n 0) t (progn (net/acr-tcp-connect-opt "127.0.0.1" p 500) (connects p (fx- n 1)))))
 
@@ -533,11 +580,14 @@
                    (run-case base "snap-ckpt" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot whose rows get no checkpoint" "wal.2.adbw" "the rows of a snapshot can't be checkpointed")))
                    (run-case base "snap-fenced" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot with a checkpoint of unknown outcome" "MANIFEST" "the checkpoint of a snapshot failed")))
                    (run-case base "snap-meta" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot without its metadata" "raft_meta.bin.tmp" "raft_meta.bin can't be written after a snapshot")))
-                   (run-case base "snap-refused" case-snap-refused) (run-case base "snap-checks" case-snap-checks) (run-case base "snap-vote" case-snap-vote) (run-case base "snap-kill" case-snap-kill) (run-case base "snap-file" case-snap-file) (run-case base "listener" case-listener) (run-case base "wal-any" case-wal-any) (run-case base "junk-entry" case-junk-entry) (run-case base "odd-delete" case-odd-delete) (run-case base "stand-back" case-stand-back)
+                   (run-case base "snap-refused" case-snap-refused) (run-case base "snap-checks" case-snap-checks) (run-case base "snap-vote" case-snap-vote) (run-case base "snap-kill" case-snap-kill) (run-case base "snap-file" case-snap-file) (run-case base "listener" case-listener) (run-case base "no-memory" case-no-memory) (run-case base "lost-helper" case-lost-helper) (run-case base "lost-sender" case-lost-sender) (run-case base "own-monitor" case-own-monitor) (run-case base "unknown-word" case-unknown-word) (run-case base "clean-[up]" case-clean-up) (run-case base "wal-any" case-wal-any) (run-case base "junk-entry" case-junk-entry) (run-case base "odd-delete" case-odd-delete) (run-case base "stand-back" case-stand-back)
                    (if (strace-p) (run-case base "syncs" case-syncs) (progn (print "[SKIP] raft_tcp_disk_test, syncs that fail or are missing: strace not found or cannot trace") t)))))
+
+;; True when a child node wants a monitor of its own (case-own-monitor).
+(def- own-monitor-p ((xs (list str))) -> bool (cond ((null xs) nil) ((equal (car xs) "--own-monitor") t) (t (own-monitor-p (cdr xs)))))
 
 ;; Entry point: a child node with --node-id, else the cases.
 (def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
   (if (child-p)
-    (rtcp/raft-tcp-node-main (cli-args))
+    (let ((_ (if (own-monitor-p (cli-args)) (monitor (spawn (lambda () -> bool (let ((_ (recv-timeout 300))) t)) nil)) nil))) (rtcp/raft-tcp-node-main (cli-args)))
     (let ((base (must-sh "mktemp -d -t raft-disk.XXXXXXXX" ""))) (finish base (cases base) "ALL RAFT DISK CASES PASSED" "raft_tcp_disk_test: a case failed"))))
