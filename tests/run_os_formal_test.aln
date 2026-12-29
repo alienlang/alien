@@ -872,7 +872,7 @@
         (k3-guest "bench/alien_os/kvm_md/kvm_md_host_guest.aln")
         (k3-main "bench/alien_os/kvm_md/kvm_md_host_main.aln")
         (k4 "bench/alien_os/density/kvm_guest.S")
-        (k4-c "bench/alien_os/density/kvm_guest.c")
+        (k4-asm "bench/alien_os/density/kvm_guest_asm.aln")
         (k4-g "bench/alien_os/density/kvm_guest_main.aln")
         (k4-h "bench/alien_os/density/kvm_abi.aln")
         (boot "examples/alien_os/boot_x64/user_domain.als")
@@ -961,8 +961,8 @@
                          "0xc0000082 entry) (x64-wrmsr! 0xc0000083 0) (x64-wrmsr! 0xc0000084 0x57700) (x64-wrmsr! 0x174 0) "
                          "(x64-wrmsr! 0x175 0) (x64-wrmsr! 0x176 0) (return 0))"))
           (vec k4-g "(call-leaf k4_syscall_msrs (field-get K4Link syscall ram 0x10800))")
-          (vec k4-c (cat "\"k4_link:\\n\" \" .quad k4_bss_start, k4_bss_end, k4_user_page, k4_user_syscall, k4_unexpected_trap, "
-                         "k4_exception_vectors\\n\" \" .quad k4_idt, k4_tss, k4_trap_saved_rflags\\n\""))
+          (vec k4-asm (cat "(quads sx '(\"k4_bss_start\" \"k4_bss_end\" \"k4_user_page\" \"k4_user_syscall\" "
+                           "\"k4_unexpected_trap\" \"k4_exception_vectors\" \"k4_idt\" \"k4_tss\" \"k4_trap_saved_rflags\"))"))
           (vec k1 (cat "(const-table K1_MSRS (array u64 12) (0xc0000081 0x001b000800000000 0xc0000083 0 "
                        "0xc0000084 0x47700 0x174 0 0x175 0 0x176 0))"))
           (vec k1 (cat "(def- k1_msr ((io (slice u8 mut)) (ioa i64) (idx i64) (val i64) (set i64)) -> i64 (let ((vcpu i64 "
@@ -1368,7 +1368,7 @@
   (let ((policy "bench/alien_os/density/kvm_host_leaves.aln") (host "bench/alien_os/density/kvm_host_main.aln")
         (abi "bench/alien_os/density/kvm_abi.aln") (guest "bench/alien_os/density/kvm_guest_main.aln")
         (guest-abi "bench/alien_os/density/kvm_guest_abi.aln") (asm "bench/alien_os/density/kvm_guest.S")
-        (asm-c "bench/alien_os/density/kvm_guest.c"))
+        (asm-aln "bench/alien_os/density/kvm_guest_asm.aln"))
     (list (vec abi "(\"K4_PORT\" . \"0xe9\")")
           (vec host "(put! line p 41) (return (call-leaf k4h_die io (+ p 1) 1))")
           (vec policy (cat "(def k4h_io_policy ((port i64) (dir i64) (size i64) (count i64)) -> i64 (return (cond ((!= port "
@@ -1441,9 +1441,9 @@
                           "(or (= mode 0) (= mode 4)) (return (call-leaf k4_witness ram))) (return (call-leaf k4_launch ram "
                           "(if (= mode 2) 4 1000)))))"))
           (vec asm "popfq jmp k4_boot")
-          (vec asm-c "\"k4_boot: k4_step k4_main\\n jmp k4_run\\n\"")
-          (vec asm-c (cat "\"k4_link:\\n\" \" .quad k4_bss_start, k4_bss_end, k4_user_page, k4_user_syscall, k4_unexpected_trap, "
-                          "k4_exception_vectors\\n\" \" .quad k4_idt, k4_tss, k4_trap_saved_rflags\\n\""))
+          (vec asm-aln "(a/lbl \"k4_boot\")) (step sx \"k4_main\") (list (a/x-jmp-sym (get sx \"k4_run\")))")
+          (vec asm-aln (cat "(quads sx '(\"k4_bss_start\" \"k4_bss_end\" \"k4_user_page\" \"k4_user_syscall\" "
+                            "\"k4_unexpected_trap\" \"k4_exception_vectors\" \"k4_idt\" \"k4_tss\" \"k4_trap_saved_rflags\"))"))
           (vec "bench/alien_os/density/kvm_guest.ld" "ASSERT(k4_link == 0x10800, \"K4 link table must be at K4_LINK\")")
           (vec asm "mov %rax, k4_entry_rflags(%rip) /* raw CPL0 RFLAGS from IA32_FMASK before any cld/clac */")
           (vec asm "k4_isr_\\vector: cld clac")
@@ -1691,10 +1691,10 @@
            "(if (!= (call-leaf k4_gates_ok ram vectors) 1)" "(if (= 0 1)")
          (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_guest_main.aln"
            "(call-leaf k4_trap_setup ram)" "(call-leaf k4_trap_setup_x ram)")
-         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_guest.c"
-           "k4_step k4_main" "k4_step k4_resume")
-         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_guest.c"
-           "k4_user_page, k4_user_syscall, k4_unexpected_trap" "k4_user_page, k4_unexpected_trap, k4_user_syscall")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_guest_asm.aln"
+           "(step sx \"k4_main\")" "(step sx \"k4_resume\")")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_guest_asm.aln"
+           "\"k4_user_syscall\" \"k4_unexpected_trap\"" "\"k4_unexpected_trap\" \"k4_user_syscall\"")
          (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_guest_abi.aln"
            "(syscall u64) (unexpected u64)" "(unexpected u64) (syscall u64)")
          (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_leaves.aln"

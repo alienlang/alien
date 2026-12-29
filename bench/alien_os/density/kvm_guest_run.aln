@@ -4,7 +4,7 @@
 ;;; --allow-static-mut, MIR and object verified).
 ;;;
 ;;; Alien-S cannot call the assembly that enters Ring 3, so the supervisor runs in steps. k4_main and k4_resume return
-;;; the next action to the loop k4_run (kvm_guest.c): a page-aligned domain root to enter, or the number (1..6) of
+;;; the next action to the loop k4_run (kvm_guest_asm.aln): a page-aligned domain root to enter, or the number (1..6) of
 ;;; frames in k4_scrub to zero with rep stosq. The loop performs it and calls k4_resume with the vector and user address
 ;;; of the trap, or vector 0x100 after scrubbing. The phase in k4_state says what a step completes:
 ;;;   1 protection probe, 2 sweep, 3 storm fault, 4 its scrub, 5 healthy ping, 6 replacement ready, 7 replacement ping,

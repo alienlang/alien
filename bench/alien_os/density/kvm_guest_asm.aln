@@ -1,0 +1,165 @@
+#!/usr/bin/env alien-run
+;;; Machine code of the K4 guest that Typed Alien-S cannot express, written as an x86-64 object without an assembler: the
+;;; Ring-3 entry stub and probe instructions, the loop that runs supervisor steps, and the table of image addresses.
+;;; Everything else is in the guest's Typed Alien-S modules (kvm_guest_{user,run,mem,main}.aln) and in kvm_guest.S, which
+;;; holds the entry point, the SYSCALL path and the exception stubs. The constants come from kvm_abi.aln.
+;;; Usage: alien-run --lib-dir examples/alien_os/unified_x64 bench/alien_os/density/kvm_guest_asm.aln OUT.o
+(import kvm_abi :as abi)
+(import x64_asm_lib :as a)
+
+;; Value of constant name in kvm_abi.aln.
+(def- k ((name str)) -> i64
+  (let ((v (abi/k4-abi-ref (abi/k4-abi) name))) (if (fixnump v) v (error (cat name " is not a machine word")))))
+
+;; Ring-3 virtual address of byte off in page number page of the user alias: 0 code, 1 state, 2 stack.
+(def- user-va ((page i64) (off i64)) -> i64 (fx+ (fxshl (fx+ (k "K4_USER_BASE_PFN") page) 12) off))
+
+;; Symbols as (name . section), locals first. Section 0 is undefined, 1 .text, 2 .k4_user.start, 3 .k4_trap, 4 .k4_link.
+(def- local-syms () -> (list (pair str i64))
+  '(("k4_run" . 1) ("k4_user_after_syscall" . 2) ("k4_user_after_flag_syscall" . 2) ("k4_user_ud2" . 2)
+    ("k4_user_df_ud2" . 2) ("k4_user_load" . 2) ("k4_user_flag_load" . 2) ("k4_user_sgdt" . 2)))
+
+;; Global and undefined symbols, after the local ones.
+(def- global-syms () -> (list (pair str i64))
+  '(("k4_user_start" . 2) ("k4_boot" . 3) ("k4_die" . 3) ("k4_link" . 4)
+    ("k4_user_main" . 0) ("k4_enter_user" . 0) ("k4_main" . 0) ("k4_resume" . 0) ("k4_fatal" . 0) ("k4_scrub" . 0)
+    ("k4_bss_start" . 0) ("k4_bss_end" . 0) ("k4_user_page" . 0) ("k4_user_syscall" . 0) ("k4_unexpected_trap" . 0)
+    ("k4_exception_vectors" . 0) ("k4_idt" . 0) ("k4_tss" . 0) ("k4_trap_saved_rflags" . 0)))
+
+;; Index in the symbol table of each name. Index 0 is the null symbol.
+(def- sym-index ((rows (list (pair str i64))) (i i64) (m (map str i64))) -> (map str i64)
+  (if (null rows) m (sym-index (cdr rows) (fx+ i 1) (put m (car (car rows)) i))))
+
+;; Instructions without a constructor in x64_asm_lib.
+(def- i-cld () -> str (a/bs '(252)))
+(def- i-syscall () -> str (a/bs '(15 5)))
+(def- i-ud2 () -> str (a/bs '(15 11)))
+(def- i-test32 ((r i64)) -> str (a/bs (list 133 (fxor 192 (fx* r 9)))))
+(def- i-cmp-eax ((v i64)) -> str (a/bs (list 131 248 v)))
+
+;; Branches to a label of the same section, and JZ to another section.
+(def- j-e ((to str)) -> any (a/x-br 4 to))
+(def- j-ne ((to str)) -> any (a/x-br 5 to))
+(def- j-be ((to str)) -> any (a/x-br 6 to))
+(def- jmp ((to str)) -> any (a/x-br -1 to))
+(def- jz-sym ((sx (map str i64)) (to str)) -> any (a/sym-rel-bs '(15 132) (get sx to) 4 -4))
+
+;; Ring-3 code, mapped alone at K4_USER_BASE, so it must not refer to supervisor text or data. The entry stub hands the
+;; private pages to k4_user_main (kvm_guest_user.aln) and executes the probe instruction that it asks for.
+(def- user-code ((sx (map str i64))) -> (list any)
+  (let ((page (k "K4_PAGE")) (flags (a/u32le 263168)))           ;; AC|DF = 0x40400
+    (list
+      (a/lbl "k4_user_start")
+      (a/x-mov-imm64 (a/RDI) (user-va 1 0)) (a/x-mov-imm (a/RSI) page)
+      (a/x-lea (a/RDX) (a/RDI) page) (a/x-mov32-rr (a/RCX) (a/RSI))
+      (a/x-push (a/RAX))                    ;; align the stack; the frames stay above the visit counter at 4032
+      (a/x-call-sym (get sx "k4_user_main"))
+      (i-test32 (a/RAX)) (j-ne "probe")
+      (a/lbl "leave") (i-syscall)
+      (a/lbl "k4_user_after_syscall") (i-ud2)
+      (a/lbl "probe")
+      (a/x-mov-imm (a/RCX) (k "K4_GDT"))    ;; supervisor-only page of the shared identity map
+      (i-cmp-eax 3) (j-e "k4_user_ud2")
+      (i-cmp-eax 4) (j-e "k4_user_load")
+      (i-cmp-eax 12) (j-e "sgdt")
+      (i-cmp-eax 10) (j-ne "dirty")
+      ;; The incoming AC|DF, which SYSRETQ must have cleared, into the message value (K4User value).
+      (a/x-pushfq) (a/x-pop (a/RDX)) (a/bs '(129 226)) flags     ;; and $0x40400, %edx
+      (a/x-mov-imm64 (a/RDI) (user-va 1 0)) (a/x-st64 (a/RDI) 96 (a/RDX))
+      ;; Adversarial AC=1 and DF=1 before SYSCALL, #UD or #PF.
+      (a/lbl "dirty")
+      (a/x-pushfq) (a/bs '(72 129 12 36)) flags (a/x-popfq)      ;; orq $0x40400, (%rsp)
+      (i-cmp-eax 11) (j-e "k4_user_flag_load")
+      (i-cmp-eax 10) (j-ne "k4_user_df_ud2")
+      (i-syscall)
+      (a/lbl "k4_user_after_flag_syscall") (i-ud2)
+      (a/lbl "k4_user_ud2") (i-ud2)
+      (a/lbl "k4_user_df_ud2") (i-ud2)
+      (a/lbl "k4_user_load") (a/x-ld64 (a/RAX) (a/RCX) 0)
+      (a/lbl "k4_user_flag_load") (a/x-ld64 (a/RAX) (a/RCX) 0)
+      (a/lbl "sgdt") (a/x-mov-imm64 (a/RDI) (user-va 2 128))
+      (a/lbl "k4_user_sgdt") (a/bs '(15 1 7))   ;; sgdt (%rdi): #GP with CR4.UMIP; the destination is mapped writable
+      (jmp "leave"))))
+
+;; A step of the supervisor (kvm_guest_run.aln), given guest RAM as a slice from physical address 0.
+(def- step ((sx (map str i64)) (entry str)) -> (list any)
+  (list (a/x-zero (a/RDI)) (a/x-mov-imm (a/RSI) (k "K4_RAM")) (a/x-call-sym (get sx entry))))
+
+;; k4_run performs the action in RAX that a step returned (a domain root to enter, or a number of frames to scrub), then
+;; takes the next step.
+(def- run-code ((sx (map str i64))) -> (list any)
+  (a/x-concat
+    (list
+      (list
+        (a/lbl "k4_run")
+        (a/x-cmp-ri (a/RAX) (k "K4_DOMAIN_PAGES")) (j-be "scrub")
+        (a/x-mov-rr (a/RDI) (a/RAX)) (a/x-mov-imm64 (a/RSI) (user-va 0 0))
+        (a/x-mov-imm64 (a/RDX) (user-va 2 (fx- (k "K4_PAGE") 8)))
+        (a/x-call-sym (get sx "k4_enter_user"))
+        ;; User RIP of the trap, and its vector (0x80 for SYSCALL).
+        (a/x-mov-rr (a/RCX) (a/RDX)) (a/x-mov-rr (a/RDX) (a/RAX)))
+      (step sx "k4_resume")
+      (list
+        (jmp "k4_run")
+        (a/lbl "scrub")
+        (a/x-mov32-rr (a/RDX) (a/RAX)) (i-test32 (a/RDX)) (jz-sym sx "k4_unexpected_trap")
+        (a/x-lea-rip (a/RSI) (get sx "k4_scrub") 0) (a/x-zero (a/RAX)) (i-cld)
+        (a/lbl "frame")
+        (a/x-ld64 (a/RDI) (a/RSI) 0) (a/x-mov-imm (a/RCX) (/ (k "K4_PAGE") 8)) (a/x-rep-stosq)
+        (a/x-add-ri (a/RSI) 8) (a/bs '(255 202)) (j-ne "frame")    ;; dec %edx
+        (a/x-mov-imm (a/RDX) 256) (a/x-zero (a/RCX)))
+      (step sx "k4_resume")
+      (list (jmp "k4_run")))))
+
+;; k4_boot takes the first step. k4_die calls k4_fatal(RAM, error 0xff, detail 0).
+(def- trap-code ((sx (map str i64))) -> (list any)
+  (a/x-concat
+    (list (list (a/lbl "k4_boot")) (step sx "k4_main") (list (a/x-jmp-sym (get sx "k4_run")))
+          (list (a/lbl "k4_die") (a/x-mov-imm (a/RDX) 255) (a/x-zero (a/RCX))) (step sx "k4_fatal") (list (i-ud2)))))
+
+;; One .quad (R_X86_64_64) for the address of each name.
+(def- quads ((sx (map str i64)) (names (list str))) -> (list any)
+  (if (null names) nil
+    (cons (a/sym-rel "" (get sx (car names)) 1 0) (cons (a/u32le 0) (quads sx (cdr names))))))
+
+;; One .quad for the RIP in the user alias of each label in at.
+(def- user-rips ((at (map str i64)) (names (list str))) -> (list any)
+  (if (null names) nil (cons (a/u64le (user-va 0 (get at (car names)))) (user-rips at (cdr names)))))
+
+;; K4Link (kvm_guest_abi.aln), which kvm_guest.ld puts at the fixed address K4_LINK: what the supervisor must know about
+;; the image. User addresses are RIPs in the alias at K4_USER_BASE. The table of exception stubs in kvm_guest.S follows.
+(def- link-table ((sx (map str i64)) (user-at (map str i64))) -> (list any)
+  (a/x-concat
+    (list (list (a/lbl "k4_link"))
+          (quads sx '("k4_bss_start" "k4_bss_end" "k4_user_page" "k4_user_syscall" "k4_unexpected_trap"
+                      "k4_exception_vectors" "k4_idt" "k4_tss" "k4_trap_saved_rflags"))
+          (user-rips user-at '("k4_user_after_syscall" "k4_user_after_flag_syscall" "k4_user_ud2" "k4_user_df_ud2"
+                               "k4_user_load" "k4_user_flag_load" "k4_user_sgdt")))))
+
+;; Symbol table rows with binding bind for rows, given the linked sections. The two symbols that name a whole section are
+;; functions.
+(def- sym-rows ((rows (list (pair str i64))) (bind i64) (secs (vec (vec any)))) -> (list (vec any))
+  (if (null rows) nil
+    (let* ((name (car (car rows))) (sec (cdr (car rows))) (fn (member name '("k4_run" "k4_user_start"))))
+      (cons (vec name bind (if fn 2 0) sec (if (fx= sec 0) 0 (get (at (at secs sec) 2) name))
+                 (if fn (len (str (at (at secs sec) 0))) 0))
+            (sym-rows (cdr rows) bind secs)))))
+
+;; Write the object. Allocated sections are type 1 (PROGBITS) with flags 6 (executable) or 2.
+(def- write-obj ((path str)) -> bool !fs
+  (let* ((sx (sym-index (append (local-syms) (global-syms)) 1 (map)))
+         (text (a/asm-link (run-code sx))) (user (a/asm-link (user-code sx))) (trap (a/asm-link (trap-code sx)))
+         (link (a/asm-link (link-table sx (at user 2)))) (secs (vec (vec) text user trap link)))
+    (a/write-elf-secs path
+      (list (vec ".text" 1 6 64 (at text 0) (at text 1)) (vec ".k4_user.start" 1 6 1 (at user 0) (at user 1))
+            (vec ".k4_trap" 1 6 1 (at trap 0) (at trap 1)) (vec ".k4_link" 1 2 1 (at link 0) (at link 1)))
+      (cons (vec "" 0 0 0 0 0) (append (sym-rows (local-syms) 0 secs) (sym-rows (global-syms) 1 secs)))
+      (fx+ (length (local-syms)) 1))))
+
+;; Write the object to the path in the only argument.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((or (null args) (not (null (cdr args)))) (print-err "usage: kvm_guest_asm.aln OUT.o") 2)
+      ((write-obj (car args)) 0)
+      (t 1))))

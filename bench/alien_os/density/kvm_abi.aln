@@ -1,6 +1,6 @@
 ;;; Memory layout, port protocol and architectural constants shared by the K4 host and its guest: one table of values.
-;;; kvm_build.aln checks the table, then passes it to the assembler as definitions for kvm_guest.{S,c}, and
-;;; tests/os/run_os_density_test.aln pins the literals of the Typed Alien-S sources to it.
+;;; kvm_build.aln checks the table, then passes it to the assembler as definitions for kvm_guest.S. kvm_guest_asm.aln
+;;; reads it, and tests/os/run_os_density_test.aln pins the literals of the Typed Alien-S sources to it.
 (module kvm_abi
   (export k4-abi k4-abi-ref k4-abi-errors k4-abi-defines)
 
