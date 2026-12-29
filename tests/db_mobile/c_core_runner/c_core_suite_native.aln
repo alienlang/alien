@@ -117,7 +117,8 @@
   ;; Compile c_hostile_fuzz_suite.aln as --lib and its libFuzzer entry, link them to c_core_wb/wb_fuzz_smoke_suite.aln and run its cases.
   (def run-libfuzzer-smoke ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs-ro !exec)
     (let* ((core-dir (sh/path-join root "ext/db_mobile/core")) (tgt (native/host-alien-target))
-           (alien (list (sh/path-join root "build/alien") "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")))
+           (alien (list (sh/path-join root "build/alien") "--target" tgt "--strict-types" "-O2"
+                        "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/db_mobile")))
            (obj (sh/path-join wd "c_hostile_fuzz_lib.o")) (entry (sh/path-join wd "c_hostile_fuzz_entry.o"))
            (drv (wb/driver-objs root wd tgt "wb_fuzz_smoke_suite")) (exe (sh/path-join wd "c_hostile_fuzz_libfuzzer_smoke")))
       (run-steps

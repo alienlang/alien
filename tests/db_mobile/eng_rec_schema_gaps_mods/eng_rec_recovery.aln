@@ -1,0 +1,69 @@
+;;; Recovery genesis, lookup, sum, open-end, and zero-replay boundary checks for eng_rec_schema_gaps_test.
+(module eng_rec_schema_gaps_mods.eng_rec_recovery
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.engine :as en)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.log :as lg)
+  (import eng_rec_schema_gaps_mods.eng_rec_shared :only (ok= rec= with-ok create log1 logs1 manifest))
+  (export g-genesis g-find-kind g-active g-sums g-open-end g-zero-replay)
+
+  ;; Genesis encoding accepts both largest positive identity fields and rejects zero independently.
+  (def g-genesis () -> bool
+    (let ((gp (lambda ((hb i64) (rid i64)) -> rc/GenesisParams (rc/make-genesisparams 2 2 hb rid "s"))))
+      (and
+        (with-ok raw (rc/genesis-payload-encode (gp (dbt/DB-U60-MAX) 1))
+          (and (ok= (rc/genesis-payload-decode raw) (gp (dbt/DB-U60-MAX) 1))
+               (rec= (rc/genesis-payload-encode (gp 0 1)) 1)))
+        (with-ok raw (rc/genesis-payload-encode (gp 1 (dbt/DB-U60-MAX)))
+          (and (ok= (rc/genesis-payload-decode raw) (gp 1 (dbt/DB-U60-MAX)))
+               (rec= (rc/genesis-payload-encode (gp 1 0)) 1))))))
+
+  ;; A segment lookup must reach a later entry and refuse a kind absent from the same list.
+  (def g-find-kind () -> bool
+    (let* ((a (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 84 0 0 0 0))
+           (b (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" 84 0 0 1 1))
+           (xs (list a b)))
+      (and (equal (rc/find-seg-by-kind xs (sg/SEG-KIND-SEARCH)) b)
+           (null (rc/find-seg-by-kind xs (sg/SEG-KIND-ROWS)))
+           (equal (rc/find-seg-by-kind xs (sg/SEG-KIND-GENESIS)) a)
+           (null (rc/find-seg-by-kind nil (sg/SEG-KIND-GENESIS))))))
+
+  ;; A requested earlier sequence is not the active log, even when it exists in the chain.
+  (def g-active () -> bool
+    (let* ((xs (logs1 2 nil)))
+      (and (equal (rc/active-log xs 2) (log1 2 1))
+           (null (rc/active-log xs 1)))))
+
+  ;; Sum helpers preserve zero and the exact u60 endpoint, with independent overflow controls.
+  (def g-sums () -> bool
+    (let* ((max (dbt/DB-U60-MAX)) (gen (sg/make-segentry 1 "genesis.adms" 84 0 0 0 0))
+           (row (sg/make-segentry 2 "seg-1-0.adms" 0 0 0 0 0))
+           (bad (sg/make-segentry 2 "seg-1-0.adms" -1 0 0 0 0))
+           (logs (logs1 2 nil)) (sizes (put (put (map) 1 max) 2 36)))
+      (and (fx= (rc/sum-replaceable-segs (list gen row) 0) 0)
+           (fx= (rc/sum-replaceable-segs (list gen bad) 0) -1)
+           (fx= (rc/sum-closed-logs logs 2 sizes 0) max)
+           (fx= (rc/sum-closed-logs logs 2 sizes 1) -1))))
+
+  ;; The open-end builder accepts a zero directory maximum and refuses a negative one.
+  (def g-open-end () -> bool
+    (with-ok cr (create 1 8388608 7)
+      (let* ((e (en/createresult-engine cr))
+             (m (manifest cr 1 (logs1 1 nil) (en/engine-listed-segs e) 0 0))
+             (rep (rc/make-replayresult nil 0 nil nil)))
+        (with-ok plan (rc/build-open-end-manifest 0 m rep 0 2 "NEWSALT2")
+          (and (equal (rc/openendplan-new-log-name plan) "log-2.adml")
+               (fx= (rc/openendplan-target-slot plan) 1)
+               (rec= (rc/build-open-end-manifest 0 m rep -1 2 "NEWSALT2") 1))))))
+
+  ;; A zero replay budget suffices for a log containing only its intact header.
+  (def g-zero-replay () -> bool
+    (with-ok cr (create 1 8388608 7)
+      (let* ((e (en/createresult-engine cr)) (logs (list (log1 1 1)))
+             (m (manifest cr 1 logs (en/engine-listed-segs e) 0 0)))
+        (with-ok hdr (lg/adml-header-encode 1 (sg/logentry-salt (car logs)) 1)
+          (with-ok rep (rc/replay-log-chain m (put (map) "log-1.adml" hdr) 0)
+            (and (fx= (rc/replayresult-final-lsn rep) 0) (null (rc/replayresult-frames rep))
+                 (rec= (rc/replay-log-chain m (put (map) "log-1.adml" hdr) -1) 1))))))))

@@ -1,0 +1,78 @@
+;;; Bit-exact IEEE-754 BM25 and raw fallback helper checks for search_norm_test.
+(module search_norm_mods.search_norm_bm25
+  (import result :as res)
+  (import db_mobile.search_norm :as sn)
+  (import search_norm_mods.search_norm_shared :only (cases err-code f64-bits-eq-p))
+  (export g-bm25 raw-idf-p raw-score-p)
+
+  ;; Group 3: bit-exact IEEE-754 goldens for BM25 and rejection of out-of-range arguments.
+  (def g-bm25 () -> bool
+    (let* ((nan-val (f64/ 0.0 0.0))
+           (inf-val (f64/ 1.0 0.0))
+           (ninf-val (f64/ -1.0 0.0))
+           (neg-zero (f64* -1.0 0.0))
+           (sub-val (f64* 1.0e-300 1.0e-15))
+           (i100-10 (match (sn/bm25-idf 100 10) ((res/Ok v) v) ((res/Err _) 0.0))))
+      (and (cases :bits sn/bm25-ln 3
+             (1.0 0 0) (1.414 2407106115 1071000521) (1.45 2194723946 1071105970)
+             (2.0 4277811695 1072049730) (2.718281828459045 0 1072693248) (10.0 3149223190 1073900465)
+             (0.5 4277811695 3219533378) (1.0e100 3041613042 1080870981) (sub-val 2985841629 3230050947))
+           (cases :bad-arg sn/bm25-ln 1 (0.0) (-1.0) (nan-val) (inf-val))
+           (cases :bits sn/bm25-idf 4
+             (100 0 2264596847 1075133354) (100 10 2038846508 1073880102)
+             (100 100 2663250655 1064588252) (2147483647 2147483647 4293918720 1039138815))
+           (cases :bad-arg sn/bm25-idf 2 (0 0) (2147483648 1) (10 -1) (10 11))
+           (cases :bits sn/bm25-field-score 7
+             (2.5 i100-10 3 4 12.5 3026302454 1076154885)
+             (2.5 i100-10 3 30 12.5 296025545 1075535148)
+             ;; One-ULP differences pin numerator and denominator operation order.
+             (2.5 i100-10 1 7 12.5 1641423528 1075551053)
+             (1.0 i100-10 10 30 3.0 477015267 1074046139)
+             (1.0 i100-10 1 7 10.0 477015266 1074046139)
+             (2.5 i100-10 7 2 5.3 34043318 1076285693)
+             ;; Pin w*(idf*tf), (w*tf)*idf, and (b/avg)*dlf.
+             (2.5 1.1 7 7 12.5 4123256661 1075164401)
+             (2.5 1.1 7 2 5.3 3222551407 1075195010)
+             (0.3 1.7 3 7 12.5 3509137319 1072451777)
+             (1.0 1.1 1 9 10.0 814211810 1072847304)
+             (0.0 2.0 3 4 12.5 0 0)
+             (neg-zero 1.0 1 1 1.0 0 0)
+             (2.0 2.0 0 0 0.0 0 0))
+           ;; The largest supported field length scores normally. The next length is invalid.
+           (f64-bits-eq-p (sn/bm25-field-score 1.0 1.0 1 16777215 16777215.0) 0 1072693248)
+           (fx= (err-code (sn/bm25-field-score 1.0 1.0 1 16777216 16777215.0)) 2)
+           (res/ok-p (sn/bm25-field-score 1000.0 1.0 1 1 1.0))
+           (cases :bad-arg sn/bm25-field-score 5
+             ;; tf=0 still validates weight, idf, document length and average length.
+             (nan-val 1.0 0 0 0.0) (1.0 nan-val 0 0 0.0)
+             (1.0 inf-val 0 0 0.0) (1.0 1.0 0 -1 1.0)
+             (1.0 1.0 0 0 -1.0) (1.0 1.0 0 0 nan-val)
+             ;; Overflow or NaN in the numerator or denominator.
+             (1000.0 1.0e308 1 1 1.0) (1000.0 1.0e308 1 7864320 5.0e-324)
+             (1.0 1.0 1 1 5.0e-324) (1.0 1.0 1 100 1.0e-308)
+             ;; Invalid weights, IDF, frequencies and lengths.
+             (-0.1 1.0 1 5 5.0) (1000.1 1.0 1 5 5.0)
+             (nan-val 1.0 1 5 5.0) (1.0 nan-val 1 5 5.0)
+             (1.0 inf-val 1 5 5.0) (1.0 ninf-val 1 5 5.0)
+             (1.0 -0.1 1 5 5.0) (1.0 1.0 -1 5 5.0)
+             (1.0 1.0 1 0 5.0)
+             (1.0 1.0 1 5 0.0) (1.0 1.0 1 5 nan-val)
+             (1.0 1.0 1 5 inf-val)))))
+
+  ;; The raw IDF helper returns exact positive zero for invalid integer counts and preserves valid IDF bits.
+  (def raw-idf-p () -> bool
+    (cases :raw-bits sn/bm25-idf-or-0 4
+      (100 10 2038846508 1073880102)
+      (2147483647 2147483647 4293918720 1039138815)
+      (-1 0 0 0) (0 0 0 0) (2147483648 1 0 0) (10 -1 0 0) (10 11 0 0)))
+
+  ;; The raw score canonicalizes negative zero and returns positive zero on invalid inputs or overflow.
+  (def raw-score-p () -> bool
+    (let ((nan-val (f64/ 0.0 0.0)) (inf-val (f64/ 1.0 0.0)) (neg-zero (f64* -1.0 0.0)))
+      (cases :raw-bits sn/bm25-score-or-0 7
+        (1.0 1.0 1 10 10.0 0 1072693248)
+        (1000.0 1.0e308 1 10 10.0 0 0) (1.0 1.0 1 10 5.0e-324 0 0)
+        (neg-zero 1.0 1 10 10.0 0 0) (1.0 neg-zero 1 10 10.0 0 0)
+        (nan-val 1.0 1 10 10.0 0 0) (1.0 nan-val 1 10 10.0 0 0) (1.0 1.0 1 10 nan-val 0 0)
+        (1.0 inf-val 1 10 10.0 0 0) (1.0 1.0 0 0 0.0 0 0)
+        (1000.1 1.0 1 10 10.0 0 0) (1.0 1.0 -1 10 10.0 0 0) (1.0 1.0 1 16777216 10.0 0 0)))))

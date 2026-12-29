@@ -1,0 +1,51 @@
+;;; Shared refusal predicates, fixture builders, and with-ok macro for eng_rec_schema_gaps_test.
+(module eng_rec_schema_gaps_mods.eng_rec_shared
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.engine :as en)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.validate :as val)
+  (import db_mobile.segment :as sg)
+  (export ok= eng= rec= with-ok create log1 logs1 manifest)
+
+  ;; Require an actual success with the exact value, never a default on error.
+  (def (ok= a e) ((r (res/Result a e)) (want a)) -> bool
+    (match r ((res/Ok x) (equal x want)) (_ nil)))
+
+  ;; Preserve the exact engine refusal code.
+  (def (eng= a) ((r (res/Result a en/EngErr)) (want i64)) -> bool
+    (match r ((res/Err e) (fx= (en/eng-err-code e) want)) (_ nil)))
+
+  ;; Preserve the exact recovery refusal code.
+  (def (rec= a) ((r (res/Result a rc/RecErr)) (want i64)) -> bool
+    (match r ((res/Err e) (fx= (rc/rec-err-code e) want)) (_ nil)))
+
+  ;; A setup error fails the group instead of producing a replacement fixture.
+  (defmacro with-ok (name expr body)
+    `(match ,expr ((res/Ok ,name) ,body) (_ nil)))
+
+  ;; The minimal valid local table keeps all fixtures small.
+  (def- table1 () -> val/MobileTable
+    (val/make-mobiletable
+      (dbt/make-tableschema 1 "notes" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) nil 'local)
+      (vec 1) (vec (val/col-limit-none)) (val/SyncLocal) nil 0))
+
+  ;; Create with independently variable metadata.
+  (def create ((ver i64) (budget i64) (replica i64)) -> (res/Result en/CreateResult en/EngErr)
+    (en/eng-create (list (table1)) ver 2 2 budget 0 replica "SALT0001"))
+
+  ;; Canonical log names with distinct fixed-width salts, empty at LSN 1.
+  (def log1 ((seq i64) (first i64)) -> sg/LogEntry
+    (sg/make-logentry seq (cat "log-" (rc/u60-to-dec seq) ".adml")
+      (cat "S" (sub (rc/u60-to-dec (fx+ 10000000 seq)) 1 8)) first 0))
+
+  ;; Generate logs in sequence order, without allocating frames.
+  (def logs1 ((n i64) (acc (list sg/LogEntry))) -> (list sg/LogEntry)
+    (if (fx<= n 0) acc (logs1 (fx- n 1) (cons (log1 n 1) acc))))
+
+  ;; Manifest fields unrelated to this boundary come from the real creation.
+  (def manifest ((cr en/CreateResult) (gen i64) (logs (list sg/LogEntry)) (segs (list sg/SegEntry))
+                 (frontier i64) (flags i64)) -> sg/Manifest
+    (let* ((e (en/createresult-engine cr)) (s (en/engine-pub-snap e)))
+      (sg/make-manifest-feat gen 2 2 8388608 (en/dbsnap-schema-fp s) 1 0 frontier
+        (sg/logentry-seq (car (reverse logs))) nil segs logs flags))))

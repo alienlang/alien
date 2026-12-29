@@ -1,0 +1,103 @@
+;;; Hostile POSIX edition open mutation harness for c_hostile_fuzz_suite.
+(module c_hostile_fuzz_mods.c_hostile_fuzz_posix
+  (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-off abi-set! abi-size))
+  (import c_hostile_fuzz_mods.c_hostile_fuzz_rng :only (frees sm64-next sm64-u32 sm64-mod fill-rand-loop))
+  (export fuzz-hostile-posix-editions)
+
+  (extern-c c-admk-enc "adm_admk_encode" ((rec c-ptr) (out c-ptr) (cap u64) (olen c-ptr)) -> i32)
+  (extern-c c-admt-enc "adm_admt_encode" ((rec c-ptr) (out c-ptr) (cap u64) (olen c-ptr)) -> i32)
+  (extern-c c-admn-hdr "adm_admn_slot_header" ((slot c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c c-enc-name "adm_encode_name" ((raw c-ptr) (out c-ptr) (cap u64)) -> i32)
+  (extern-c c-st-init "adm_store_init" ((st c-ptr) (root c-str) (cont c-str)) -> i32)
+  (extern-c c-st-fini "adm_store_destroy" ((st c-ptr)) -> void)
+  (extern-c c-st-open "adm_store_open_edition" ((st c-ptr) (nm c-str) (opts c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-st-close "adm_store_handle_close" ((h c-ptr)) -> void)
+
+  ;; Make the AdmStoreOpenOpts at p ask for a read-only open.
+  (def- read-only-opts! ((p int)) -> i64 !ffi
+    (abi-set! "AdmStoreOpenOpts" "require_writable" p 0)
+    (abi-set! "AdmStoreOpenOpts" "read_only_requested" p 1)
+    0)
+
+  ;; Open the fuzz edition with the same read-only options and a cleared handle every time, so no state carries between mutations.
+  (def- open-fuzz-ed ((st int) (opts int) (h int) (h-sz i64)) -> i64 !ffi
+    (read-only-opts! opts)
+    (tf/mem-set h 0 h-sz)
+    (c-st-open st "fuzz_ed" opts h))
+
+  ;; Run 120 hostile mutated ADMN manifest slot iterations against live POSIX edition open. The bindings draw
+  ;; from the PRNG in exactly this order, which is what pins the mutations and the check count.
+  (def- fuzz-ed-iter ((chk int) (rng int) (st int) (slot int) (edir str) (sh int) (opts int) (h int) (h-sz i64) (cm4 int) (it i64)) -> i64
+        (!io !ffi)
+    (if (fx>= it 120)
+      0
+      (let* ((_z (tf/mem-set slot 0 65552)) (_m (ffi-write-bytes slot 4 "ADMN")) (_v (ffi-write-i32 slot 4 1))
+             (_g (ffi-write-i64 slot 8 (fx+ it 1))) (_dm (ffi-write-u8 slot 16 (sm64-mod rng 4)))
+             (_dc (ffi-write-u8 slot 17 (sm64-mod rng 5))) (_fl (ffi-write-u16 slot 18 (fxand (sm64-u32 rng) 65535)))
+             (_hb (ffi-write-u64 slot 20 (sm64-next rng))) (blen (sm64-mod rng 256))
+             (_bl (ffi-write-i32 slot 28 blen)) (_bf (fill-rand-loop rng (ffi-ptr-add slot 32) 0 blen))
+             (crc0 (tf/adm-crc32c slot 65532)) (crc (if (not (fx= (fxmod it 3) 0)) (fxxor crc0 1) crc0))
+             (_cr (ffi-write-i32 slot 65532 crc)) (m7 (fxmod it 7))
+             (wlen (cond ((fx= m7 0) 65537) ((fx= m7 1) (sm64-mod rng 128)) (t 65536))))
+        (if (fx= m7 2) (ffi-write-u8 slot 0 (fxxor (ffi-read-u8 slot 0) 255)) nil)
+        (tf/chk-ok chk (tf/write-file-exact (cat edir "/manifest.0") slot wlen) "write mutated manifest.0")
+        (tf/chk-ok chk (tf/write-file-exact (cat edir "/manifest.1") slot (if (fx= (fxmod it 2) 0) wlen 0)) "write mutated manifest.1")
+        (c-admn-hdr slot wlen sh)
+        (if (fx= (open-fuzz-ed st opts h h-sz) 0)
+          (progn
+            (tf/chk-ok chk (tf/handle-cached-m h cm4) "read header-derived cached manifest fields")
+            (tf/chk-ok chk (or (= (ffi-read-u64 cm4 0) 0) (= (ffi-read-u64 cm4 8) 65536)) "cached_m0 never exceeds exact 64 KiB slot size")
+            (tf/chk-ok chk (or (= (ffi-read-u64 cm4 16) 0) (= (ffi-read-u64 cm4 24) 65536)) "cached_m1 never exceeds exact 64 KiB slot size")
+            (c-st-close h))
+          nil)
+        (fuzz-ed-iter chk rng st slot edir sh opts h h-sz cm4 (fx+ it 1)))))
+
+  ;; Encode one valid marker record and write it into edir: .created when created? holds, otherwise .stable.
+  (def- write-marker ((chk int) (created? bool) (cr int) (mbuf int) (mlen int) (edir str)) -> bool (!io !ffi)
+    (let* ((rc (if created? (c-admk-enc cr mbuf 512 mlen) (c-admt-enc cr mbuf 512 mlen)))
+           (n (tf/read-size-bounded mlen 512)) (nm (if created? ".created" ".stable")))
+      (tf/chk-ok chk (and (fx= rc 0) (fx> n 0) (tf/write-file-exact (cat edir "/" nm) mbuf n))
+                 (cat "encode and write valid " nm " fixture"))))
+
+  ;; Synthesize valid .created/.stable markers, verify positive-control open, and run 120 hostile POSIX edition open mutations.
+  (def fuzz-hostile-posix-editions ((chk int) (rng int)) -> i64 (!io !fs-ro !ffi !try)
+    (let ((base (tf/mktemp-dir "adm_hfuzz_")))
+      (tf/chk-ok chk (not (equal base "")) "mkdtemp for hostile POSIX edition fuzz")
+      (if (equal base "")
+        0
+        (let* ((root (cat base "/AlienDB-Mobile-v1")) (st-sz (tf/sizeof-store)) (h-sz (tf/sizeof-store-handle))
+               (st (tf/xalloc st-sz)) (slot (tf/xalloc 65552)) (enc (tf/xalloc 256)) (raw-nm (tf/xalloc-cstr "fuzz_ed"))
+               (cr (tf/xalloc (abi-size "AdmCreationRec"))) (mbuf (tf/xalloc 512)) (mlen (tf/xalloc 8))
+               (sh (tf/xalloc (abi-size "AdmSlotHeader"))) (opts (tf/xalloc (abi-size "AdmStoreOpenOpts")))
+               (h (tf/xalloc h-sz)) (cm4 (tf/xalloc 32)))
+          (tf/chk-ok chk (and (fx> st-sz 0) (fx> h-sz 0)) "header-derived AdmStore/AdmStoreHandle sizes > 0")
+          (tf/chk-ok chk (fx= (c-st-init st root base) 0) "adm_store_init")
+          (tf/chk-ok chk (not (= slot 0)) "alloc slot scratch")
+          (tf/chk-ok chk (fx= (c-enc-name raw-nm enc 241) 0) "encode fuzz_ed")
+          (let* ((es (tf/read-cstr enc 241)) (ndir (cat root "/" es)) (edir (cat ndir "/ed-0123456789abcdef")))
+            (tf/chk-ok chk (and (fx> (len ndir) 0) (fx> (len edir) 0)) "path fits")
+            (tf/chk-ok chk (and (tf/mkdir-700 root) (tf/mkdir-700 ndir) (tf/mkdir-700 edir)) "mkdir fuzz edition dirs")
+            (abi-set! "AdmCreationRec" "mode" cr 2)
+            (abi-set! "AdmCreationRec" "cls" cr 1)
+            (abi-set! "AdmCreationRec" "heap_budget" cr 8388608)
+            (tf/write-cstr-at cr (abi-off "AdmCreationRec" "ed_id") "0123456789abcdef")
+            (tf/write-cstr-at cr (abi-off "AdmCreationRec" "enc_name") es)
+            (write-marker chk t cr mbuf mlen edir)
+            (write-marker chk nil cr mbuf mlen edir)
+            ;; Positive control: valid 64 KiB manifest.0 must open cleanly before hostile mutations.
+            (tf/make-valid-slot slot 1 2 1 8388608)
+            (tf/chk-ok chk (tf/write-file-exact (cat edir "/manifest.0") slot 65536) "positive control write valid manifest.0")
+            (let ((prc (open-fuzz-ed st opts h h-sz)))
+              (tf/chk-ok chk (fx= prc 0) "positive control valid POSIX edition opens cleanly")
+              (if (fx= prc 0)
+                (progn
+                  (tf/chk-ok chk (and (tf/handle-cached-m h cm4) (not (= (ffi-read-u64 cm4 0) 0)) (= (ffi-read-u64 cm4 8) 65536))
+                             "positive control cached_m0 == 65536")
+                  (c-st-close h))
+                nil))
+            (fuzz-ed-iter chk rng st slot edir sh opts h h-sz cm4 0))
+          (c-st-fini st)
+          (frees (list st slot enc raw-nm cr mbuf mlen sh opts h cm4))
+          (tf/chk-ok chk (tf/rm-rf-ok base) "cleanup hostile fuzz temp dir")
+          0)))))

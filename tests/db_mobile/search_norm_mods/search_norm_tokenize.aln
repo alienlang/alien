@@ -1,0 +1,162 @@
+;;; Fold-v1 conformance table and RFC 3629 tokenization checks for search_norm_test.
+(module search_norm_mods.search_norm_tokenize
+  (import result :as res)
+  (import internal_util :as iu)
+  (import db_mobile.search_norm :as sn)
+  (import search_norm_mods.search_norm_shared :only (all-cases-p cases err-code))
+  (export invalid-leads-p g-fold-tokenize)
+
+  ;; Check every code point listed as accepted and every one listed as rejected.
+  (def- cp-cases-p ((f (fn (i64) bool)) (yes (list i64)) (no (list i64))) -> bool
+    (and (all-cases-p f yes) (all-cases-p (lambda ((cp i64)) -> bool (not (f cp))) no)))
+
+  ;; Verify exact fold-v1 mapping for every code point in [cp..hi] ("-" denotes separator U+00D7/U+00F7).
+  (def- check-fold-table ((cp i64) (hi i64) (exp str) (pos i64) (elen i64)) -> bool
+    (if (fx> cp hi)
+      (fx>= pos elen)
+      (let* ((space (string-find exp " " pos))
+             (sp (if (fx< space 0) elen space))
+             (want (sub exp pos sp))
+             (nxt (if (fx< sp elen) (fx+ sp 1) elen)))
+        (and (if (equal want "-")
+               (not (sn/is-token-cp-p cp))
+               (bind (b1 b2) (sn/fold-v1-cp cp)
+                 (let ((got (cat (bytes-byte b1) (if (fx= b2 0) "" (bytes-byte b2)))))
+                   (and (sn/is-token-cp-p cp) (equal got want)))))
+             (check-fold-table (fx+ cp 1) hi exp nxt elen)))))
+
+  ;; Group 1a: exact 218-code-point fold-v1 conformance vectors & +/-1 separator boundaries.
+  (def- g-fold-table () -> bool
+    (let* ((exp-ascii "a b c d e f g h i j k l m n o p q r s t u v w x y z")
+           (exp-lat1 (cat "a a a a a a ae c e e e e i i i i d n o o o o o - o u u u u y th ss "
+                          "a a a a a a ae c e e e e i i i i d n o o o o o - o u u u u y th y"))
+           (exp-ea1 (cat "a a a a a a c c c c c c c c d d d d e e e e e e e e e e g g g g g g g g "
+                         "h h h h i i i i i i i i i i ij ij j j k k k l l l l l l l"))
+           (exp-ea2 (cat "l l l n n n n n n n n n o o o o o o oe oe r r r r r r s s s s s s s s "
+                         "t t t t t t u u u u u u u u u u u u w w y y y z z z z z z s")))
+      (and (fx= (sn/FOLD-VERSION) 1) (fx= (sn/norm-err-code (sn/NormBadUtf8)) 1)
+           (fx= (sn/norm-err-code (sn/NormBadArg)) 2) (fx> (len (sn/norm-err-msg (sn/NormBadUtf8))) 5)
+           (check-fold-table 65 90 exp-ascii 0 (len exp-ascii))
+           ;; The code points just outside A..Z and the Latin fold table (U+00C0..U+017F) do not fold.
+           (all-cases-p (lambda ((cp i64)) -> bool
+                          (bind (b1 b2) (sn/fold-v1-cp cp) (and (fx= b1 0) (fx= b2 0))))
+                        (list 64 91 191 384))
+           (single-token-p (iu/utf8-cp 383) "s" 1)
+           (single-token-p (iu/utf8-cp 384) (iu/utf8-cp 384) 1)
+           (check-fold-table 192 255 exp-lat1 0 (len exp-lat1))
+           (check-fold-table 256 319 exp-ea1 0 (len exp-ea1))
+           (check-fold-table 320 383 exp-ea2 0 (len exp-ea2))
+           (cp-cases-p sn/is-combining-mark-p (list 768 879) (list 767 880))
+           (cp-cases-p sn/is-token-cp-p
+             (list 48 57 97 122 192 214 216 246 248 8191 8304 12287 12352 65071 65104
+                   65279 65296 65305 65313 65338 65345 65370 65382 55295 57344 1114111)
+             (list 47 58 96 123 127 128 160 191 215 247 8192 8303 12288 12351 65072 65103
+                   65280 65295 65306 65312 65339 65344 65371 65381 55296 57343 1114112)))))
+
+  ;; Construct malformed input directly from the byte lanes.
+  (def- raw-bytes ((bs (list i64))) -> str
+    (if (null bs) "" (cat (bytes-byte (car bs)) (raw-bytes (cdr bs)))))
+
+  ;; Match the text and folded code-point count of every token, in order.
+  (def- exact-tokens-p ((xs (list sn/SearchToken)) (want (list (pair str i64)))) -> bool
+    (cond ((null want) (null xs))
+          ((null xs) nil)
+          (t (and (equal (sn/searchtoken-text (car xs)) (caar want))
+                  (fx= (sn/searchtoken-cp-len (car xs)) (cdar want))
+                  (exact-tokens-p (cdr xs) (cdr want))))))
+
+  ;; Tokenize text and compare each token and its folded code-point count.
+  (def- tokenize-exact-p ((text str) (want (list (pair str i64)))) -> bool
+    (match (sn/tokenize-text text) ((res/Ok xs) (exact-tokens-p xs want)) ((res/Err _) nil)))
+
+  ;; Check the folded spelling and length of one token.
+  (def- single-token-p ((text str) (want str) (cp-len i64)) -> bool
+    (tokenize-exact-p text (list (cons want cp-len))))
+
+  ;; Check the text and count of separator-delimited tokens without asserting their code-point lengths.
+  (def- token-texts-p ((xs (list sn/SearchToken)) (want (list str))) -> bool
+    (cond ((null want) (null xs))
+          ((null xs) nil)
+          (t (and (equal (sn/searchtoken-text (car xs)) (car want)) (token-texts-p (cdr xs) (cdr want))))))
+
+  ;; Valid UTF-8 boundary edges, including U+00A0 (separator) and the E0/ED/F0/F4 lead cases.
+  (def- valid-utf8-edges () -> str
+    (cat (iu/utf8-cp 255) (iu/utf8-cp 160) (iu/utf8-cp 2047) " " (iu/utf8-cp 2048) " " (iu/utf8-cp 4095) " " (iu/utf8-cp 53248)
+         " " (iu/utf8-cp 55295) " " (iu/utf8-cp 57344) " " (iu/utf8-cp 65313) " " (iu/utf8-cp 65535)
+         " " (iu/utf8-cp 262143) " " (iu/utf8-cp 1048576)))
+
+  ;; Check the query length and separator state, plus the token text when provided.
+  (def- query-shape-p ((text str) (n i64) (sep bool) (token (? str))) -> bool
+    (match (sn/tokenize-query text)
+      ((res/Ok q) (and (fx= (len (sn/tokenizedquery-tokens q)) n)
+                       (or (null token) (equal (sn/searchtoken-text (car (sn/tokenizedquery-tokens q))) token))
+                       (equal (sn/tokenizedquery-ends-with-sep q) sep)))
+      ((res/Err _) nil)))
+
+  ;; End-to-end valid tokenization, including supplementary-plane decoding and trailing combining marks.
+  (def- valid-tokenization-p () -> bool
+    (let* ((cjk (cat (iu/utf8-cp 26481) (iu/utf8-cp 20140)))
+           (tok-4b (cat (iu/utf8-cp 65536) (iu/utf8-cp 128512) (iu/utf8-cp 1114111)))
+           (ligs (cat (iu/utf8-cp 223) " " (iu/utf8-cp 198) " " (iu/utf8-cp 338) " " (iu/utf8-cp 254) " " (iu/utf8-cp 306)))
+           (seps (cat "ab09" (iu/utf8-cp 215) "cd" (iu/utf8-cp 8212) "EF" (iu/utf8-cp 12288) "g" (iu/utf8-cp 65281) "z")))
+      (and (cases :pass single-token-p 3
+             ((cat "Caf" (iu/utf8-cp 233)) "cafe" 4) ((cat "Cafe" (iu/utf8-cp 769)) "cafe" 4)
+             (tok-4b tok-4b 3) (cjk cjk 2) ((iu/utf8-cp 7680) (iu/utf8-cp 7680) 1)
+             ((iu/utf8-cp 53248) (iu/utf8-cp 53248) 1) ((iu/utf8-cp 262144) (iu/utf8-cp 262144) 1)
+             ((iu/utf8-cp 1048575) (iu/utf8-cp 1048575) 1) ((iu/utf8-cp 192) "a" 1)
+             ((cat "a" (bytes-byte 127)) "a" 1)
+             ;; U+1F640 kills a 4-byte b1 shift of 11 instead of 12.
+             ((iu/utf8-cp 128576) (iu/utf8-cp 128576) 1))
+           (tokenize-exact-p ligs (list (cons "ss" 2) (cons "ae" 2) (cons "oe" 2) (cons "th" 2) (cons "ij" 2)))
+           (match (sn/tokenize-text seps)
+             ((res/Ok xs) (token-texts-p xs (list "ab09" "cd" "ef" "g" "z")))
+             ((res/Err _) nil))
+           (match (sn/tokenize-text (valid-utf8-edges))
+             ((res/Ok xs) (and (fx= (len xs) 11) (equal (sn/searchtoken-text (car xs)) "y")
+                               (equal (sn/searchtoken-text (car (reverse xs))) (iu/utf8-cp 1048576))))
+             ((res/Err _) nil))
+           (match (sn/count-folded-cps (cat (iu/utf8-cp 223) cjk (iu/utf8-cp 769))) ((res/Ok n) (fx= n 4)) ((res/Err _) nil))
+           (match (sn/count-folded-cps (cat (iu/utf8-cp 338) (iu/utf8-cp 339))) ((res/Ok n) (fx= n 4)) ((res/Err _) nil))
+           (match (sn/count-folded-cps (cat (iu/utf8-cp 198) (iu/utf8-cp 222))) ((res/Ok n) (fx= n 4)) ((res/Err _) nil))
+           (query-shape-p (cat "foo " (iu/utf8-cp 879)) 1 t nil)
+           (query-shape-p (cat "foo" (iu/utf8-cp 879)) 1 nil "foo")
+           (query-shape-p "" 0 t nil))))
+
+  ;; Check short ASCII tokens and trailing separators, including fallback for a UTF-8 token.
+  (def- short-queries-p () -> bool
+    (and (cases :pass query-shape-p 4
+           ("A" 1 nil "a") ("iP" 1 nil "ip") ("Ab" 1 nil "ab") ("a" 1 nil "a")
+           (" " 0 t nil) (" iP " 1 t "ip") ("iP ab" 2 nil "ip") ("a  B " 2 t "a")
+           ("ABCDEFGH" 1 nil "abcdefgh") ("ABCDEFGHI" 1 nil "abcdefghi")
+           ((cat (iu/utf8-cp 233) " A") 2 nil "e"))
+         (tokenize-exact-p "iP ab" (list (cons "ip" 2) (cons "ab" 2)))
+         (tokenize-exact-p "a  B " (list (cons "a" 1) (cons "b" 1)))))
+
+  ;; RFC 3629 rejects malformed lead, continuation, range and EOF-truncated byte sequences.
+  (def- malformed-utf8-p () -> bool
+    (and (all-cases-p
+           (lambda ((row (list i64))) -> bool (fx= (err-code (sn/tokenize-query (raw-bytes row))) 1))
+           (list (list 128) (list 193 128) (list 194 65) (list 192 175)
+                 (list 224 128 175) (list 224 159 191) (list 237 160 128) (list 226 65 128) (list 226 130 65)
+                 (list 240 128 128 175) (list 240 143 191 191) (list 244 144 128 128) (list 241 65 128 128)
+                 (list 240 144 65 128) (list 240 144 128 65) (list 245 128 128 128)
+                 ;; Incomplete 2-, 3-, and 4-byte sequences following a valid "ab" prefix, and lone 3-byte lead.
+                 (list 97 98 194) (list 97 98 226 130) (list 97 98 240 144 128) (list 226)))
+         (fx= (err-code (sn/tokenize-query (cat (bytes-byte 237) (bytes-byte 191) (bytes-byte 191)))) 1)
+         (fx= (err-code (sn/tokenize-query (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 192)))) 1)
+         (fx= (err-code (sn/tokenize-query (cat (bytes-byte 240) (bytes-byte 144) (bytes-byte 128) (bytes-byte 192)))) 1)
+         (fx= (err-code (sn/tokenize-text (bytes-byte 128))) 1)
+         (fx= (err-code (sn/count-folded-cps (raw-bytes (list 237 160 128)))) 1)))
+
+  ;; Reject every lead above F4, including F9 80 80 80, which would alias valid F1 without the lead bound.
+  (def invalid-leads-p ((lead i64)) -> bool
+    (or (fx> lead 255)
+        (let* ((s (raw-bytes (list lead 128 128 128)))
+               (text (err-code (sn/tokenize-text s)))
+               (query (err-code (sn/tokenize-query s)))
+               (count (err-code (sn/count-folded-cps s))))
+          (and (fx= text 1) (fx= query 1) (fx= count 1) (invalid-leads-p (fx+ lead 1))))))
+
+  ;; Group 1: run the fold table, then the valid and malformed UTF-8 fixtures.
+  (def g-fold-tokenize () -> bool
+    (and (g-fold-table) (valid-tokenization-p) (short-queries-p) (malformed-utf8-p))))

@@ -1,0 +1,47 @@
+;;; Allocation cleanup, reference bitwise SW CRC32C, and SplitMix64 PRNG helpers for c_hostile_fuzz_suite.
+(module c_hostile_fuzz_mods.c_hostile_fuzz_rng
+  (import adm_test_ffi :as tf)
+  (export frees ref-crc32c-sw sm64-next sm64-u32 sm64-mod fill-rand-loop)
+
+  ;; Free each native allocation in xs.
+  (def frees ((xs (list int))) -> i64 !ffi (if (null xs) 0 (progn (tf/xfree (car xs)) (frees (cdr xs)))))
+
+  ;; One bit-step of Castagnoli CRC32C (polynomial 0x82F63B78) over 8 bits.
+  (def- crc-byte-loop ((c i64) (b i64)) -> i64
+    (if (fx>= b 8) c (crc-byte-loop (if (not (fx= (fxand c 1) 0)) (fxxor (fxshr c 1) 2197175160) (fxshr c 1)) (fx+ b 1))))
+
+  ;; Bitwise reference software Castagnoli CRC32C over native memory buf[0..n).
+  (def- ref-crc32c-loop ((c i64) (buf int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) (fxxor c 4294967295) (ref-crc32c-loop (crc-byte-loop (fxxor c (ffi-read-u8 buf i)) 0) buf (fx+ i 1) n)))
+
+  ;; Compute reference bitwise SW CRC32C matching adm_crc32c_update(seed, buf, n).
+  (def ref-crc32c-sw ((seed i64) (buf int) (n i64)) -> i64 !ffi
+    (ref-crc32c-loop (fxxor (fxand seed 4294967295) 4294967295) buf 0 n))
+
+  ;; Bitwise XOR of two 64-bit unsigned integers via 32-bit fixnum halves.
+  (def- u64-xor ((st int) (a int) (b int)) -> int !ffi
+    (ffi-write-u64 st 8 a)
+    (ffi-write-u64 st 16 b)
+    (let ((lo (fxxor (ffi-read-u32 st 8) (ffi-read-u32 st 16))) (hi (fxxor (ffi-read-u32 st 12) (ffi-read-u32 st 20))))
+      (ffi-write-i32 st 8 lo)
+      (ffi-write-i32 st 12 hi)
+      (ffi-read-u64 st 8)))
+
+  ;; Deterministic SplitMix64 PRNG step operating on a 3-slot u64 buffer [state, tmp1, tmp2], returning next u64 as int.
+  (def sm64-next ((st int)) -> int !ffi
+    (let* ((s1 (mod (+ (ffi-read-u64 st 0) 11400714819323198485) 18446744073709551616)) (_w (ffi-write-u64 st 0 s1))
+           (z1 (mod (* (u64-xor st s1 (/ s1 1073741824)) 13787848793156543929) 18446744073709551616))
+           (z2 (mod (* (u64-xor st z1 (/ z1 134217728)) 10723151780598845931) 18446744073709551616))
+           (res (u64-xor st z2 (/ z2 2147483648))))
+      (ffi-write-u64 st 8 res)
+      res))
+
+  ;; Return next SplitMix64 low 32 bits as i64 fixnum.
+  (def sm64-u32 ((st int)) -> i64 !ffi (sm64-next st) (ffi-read-u32 st 8))
+
+  ;; Return next SplitMix64 output modulo m (m > 0) as i64 fixnum.
+  (def sm64-mod ((st int) (m i64)) -> i64 !ffi (ffi-write-u64 st 8 (mod (sm64-next st) m)) (ffi-read-u32 st 8))
+
+  ;; Fill native buffer buf[0..n) with pseudo-random bytes from SplitMix64 state st.
+  (def fill-rand-loop ((st int) (buf int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-u8 buf i (fxand (sm64-u32 st) 255)) (fill-rand-loop st buf (fx+ i 1) n)))))

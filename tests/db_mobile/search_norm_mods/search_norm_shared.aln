@@ -1,0 +1,40 @@
+;;; Shared fixture runners, check macro, and IEEE-754 helpers for search_norm_test.
+(module search_norm_mods.search_norm_shared
+  (import result :as res)
+  (import db_mobile.search_norm :as sn)
+  (export all-cases-p cases err-code f64-bits-eq-p)
+
+  ;; Run each fixture row in order until a check fails.
+  (def (all-cases-p a) ((check (fn (a) bool)) (rows (list a))) -> bool
+    (or (null rows) (and (check (car rows)) (all-cases-p check (cdr rows)))))
+
+  ;; Check a nonempty table of calls with fixed arity and optional expected fields.
+  (defmacro cases (kind op arity &rest rows)
+    (if (null rows) (error "cases: empty table")
+      (let ((row (car rows)))
+        ;; A round trip through reverse rejects dotted rows even if len counts only their pair spine.
+        (if (not (and (pairp row) (fx= (len row) arity) (equal row (reverse (reverse row)))))
+          (error "cases: wrong row arity")
+          (let* ((rev (reverse row))
+                 (check (cond
+                          ((equal kind ':pass) `(,op ,@row))
+                          ((equal kind ':integer) `(fx= (,op ,@(reverse (cdr rev))) ,(car rev)))
+                          ((equal kind ':bits)
+                           `(f64-bits-eq-p (,op ,@(reverse (cddr rev))) ,(cadr rev) ,(car rev)))
+                          ((equal kind ':raw-bits)
+                           `(f64-bits-eq-p (res/Ok (,op ,@(reverse (cddr rev)))) ,(cadr rev) ,(car rev)))
+                          ((equal kind ':bad-arg) `(fx= (err-code (,op ,@row)) 2))
+                          (t (error "cases: unknown check")))))
+            (if (null (cdr rows)) check `(and ,check (cases ,kind ,op ,arity ,@(cdr rows)))))))))
+
+  ;; Extract NormErr code (0 when Ok).
+  (def (err-code a) ((r (res/Result a sn/NormErr))) -> i64
+    (match r ((res/Ok _) 0) ((res/Err e) (sn/norm-err-code e))))
+
+  ;; True iff f64 x has exact IEEE-754 little-endian u32 halves (lo, hi).
+  (def f64-bits-eq-p ((r (res/Result f64 sn/NormErr)) (lo i64) (hi i64)) -> bool
+    (match r
+      ((res/Err _) nil)
+      ((res/Ok x)
+       (let ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x))))
+         (and (fx= (bytes-u32-at b 0) lo) (fx= (bytes-u32-at b 4) hi)))))))
