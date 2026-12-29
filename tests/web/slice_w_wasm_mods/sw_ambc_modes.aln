@@ -62,15 +62,21 @@
       (s/sort-strings (cons "memory" (prefix-exports (if dev (append base devs) base) nil)))))
 
 
+  ;; Did build_wasm.aln, with this result, skip its work for want of Clang with wasm-ld or of gzip? Any other failure is one of ours.
+  (def- tool-missing? ((r any)) -> bool
+    (and (fx= (at r 0) 1)
+         (or (s/starts-with (at r 2) "[SKIP] Wasm build: clang with wasm-ld not found")
+             (s/starts-with (at r 2) "[SKIP] Wasm build: gzip not found"))))
+
+
   ;; Run all checks for one build mode (release or dev), returning first AMBP patch bytes or "" if toolchain skipped.
   (def run-mode ((node-bin str) (tmp str) (dev bool) (counter str) (dbl str) (trap-bc str)
                   (effects str) (edge str) (tree257 str) (vm257 str)) -> str (!io !fs !fs-ro !exec)
     (let* ((r-bld (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln"
                                      (if dev "--dev" "--release") "--out-dir" tmp) ""))
            (log (at r-bld 1))
-           (comb (cat log "\n" (at r-bld 2)))
            (wpath (cat tmp "/" (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))))
-      (if (and (fx= (at r-bld 0) 0) (or (s/contains comb "[SKIP]") (not (sh/file-p wpath))))
+      (if (tool-missing? r-bld)
         ""
         (let* ((_ (chk-eq-i (at r-bld 0) 0 (cat "build_wasm failed: " (at r-bld 2))))
                (bytes (read-file wpath))

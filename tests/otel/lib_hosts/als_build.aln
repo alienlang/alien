@@ -1,0 +1,82 @@
+;;; tests/otel/lib_hosts/als_build.aln -- Compiles the native hosts of the --lib --otel suites, which are Typed Alien-S leaves, and
+;;; makes the linker arguments that turn them into programs.
+
+(module lib_hosts.als_build
+  (import otel_test_kit :only (run-cmd trim-nl))
+  (import str :as s)
+  (export host-target host-program)
+
+  (def- dir () -> str "tests/otel/lib_hosts/")
+
+  ;; The Linux target of this machine.
+  (def host-target () -> str (!io !exec)
+    (if (equal (trim-nl (nth 1 (run-cmd (list "uname" "-m")))) "aarch64") "aarch64-linux" "x86-64-linux"))
+
+  ;; First position at or after i that isn't part of a C name.
+  (def- name-end ((o str) (i i64)) -> i64
+    (if (fx>= i (len o)) i
+      (let ((c (byte o i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95))
+          (name-end o (fx+ i 1))
+          i))))
+
+  ;; What the IR verifier may assume of the import that the line decl declares: SYMBOL:INTEGERS:RESULT. The symbol follows a quote, or
+  ;; the 13 bytes of "(extern-leaf " when the leaf has the same name. Every parameter has a parenthesis, and so has their list.
+  (def- contract ((decl str)) -> str
+    (let* ((q (string-find decl "\"" 0)) (e (string-find decl " -> " 0)) (i (if (fx< q 0) 13 (fx+ q 1))) (j (name-end decl i)))
+      (cat (sub decl i j) ":" (str (fx- (length (s/split-char (sub decl j e) "(")) 2))
+           (if (string-eq-at decl (fx+ e 4) "void") ":void" ":gpr"))))
+
+  ;; Contracts of the imports of a host. Each declaration takes one line.
+  (def- contracts ((lines (list str))) -> (list str)
+    (cond ((null lines) nil)
+          ((s/starts-with (car lines) "(extern-leaf ") (cons (contract (car lines)) (contracts (cdr lines))))
+          (t (contracts (cdr lines)))))
+
+  ;; Compiles host module name for target into out, with IR verification. Returns the result of the command. The verifier takes a
+  ;; module that turns an address from C into a typed pointer only with --allow-extern-c.
+  (def- compile ((name str) (target str) (out str)) -> (list any) (!io !fs-ro !exec)
+    (let* ((src (cat (dir) name ".als")) (text (read-file src)) (specs (contracts (s/split-lines text))))
+      (run-cmd (append (list "build/alien" "--file" src "--target" target "-O2" "--allow-static-mut" "--emit-leaf-sigs" "--verify-ir"
+                             "--out-obj" out)
+                       (append (if (s/contains text "(ptr-cast ") (list "--allow-extern-c") nil)
+                               (if (null specs) nil (list "--allow-extern-leaf" (string-join specs ","))))))))
+
+  ;; Compiles the named host modules into tmp. Returns the objects, or an error with the output of the compiler.
+  (def- host-objects ((tmp str) (names (list str)) (target str)) -> (pair bool any) (!io !fs-ro !exec)
+    (if (null names) (cons t nil)
+      (let* ((out (cat tmp "/" (car names) "." target ".o")) (r (compile (car names) target out)))
+        (if (not (fx= (nth 0 r) 0)) (cons nil (nth 3 r))
+          (let ((more (host-objects tmp (cdr names) target))) (if (car more) (cons t (cons out (cdr more))) more))))))
+
+  ;; Names of symbols that start with prefix, from the output of nm.
+  (def- symbols ((lines (list str)) (prefix str)) -> (list str)
+    (if (null lines) nil
+      (let ((k (string-find (car lines) (cat " " prefix) 0)))
+        (if (fx< k 0) (symbols (cdr lines) prefix)
+          (cons (s/trim (sub (car lines) (fx+ k 1) (len (car lines)))) (symbols (cdr lines) prefix))))))
+  (def- set-of ((names (list str)) (m (map str bool))) -> (map str bool)
+    (if (null names) m (set-of (cdr names) (put m (car names) t))))
+
+  ;; One linker assignment for each name that isn't in done. An import from Typed Alien-S also names a signature symbol, which only
+  ;; a Typed Alien-S definition has, so for functions of the library and of the C library it is 0 here. A leaf can't import a name
+  ;; that starts with alien_, so the hosts call such functions c_alien_...
+  (def- assignments ((names (list str)) (done (map str bool))) -> (list str)
+    (cond ((null names) nil)
+          ((has done (car names)) (assignments (cdr names) done))
+          (t (let ((n (car names)))
+               (cons (cat "-Wl,--defsym=" n "=" (if (s/starts-with n "c_") (sub n 2 (len n)) "0")) (assignments (cdr names) (put done n t)))))))
+
+  ;; Linker arguments for a program of these host objects. Its entry is the leaf host_main.
+  (def- host-link-args ((objs (list str))) -> (list str) (!io !exec)
+    (let* ((undef (s/split-lines (nth 1 (run-cmd (append (list "nm" "-u") objs)))))
+           (def (symbols (s/split-lines (nth 1 (run-cmd (append (list "nm" "--defined-only") objs)))) "xa_leafsig_")))
+      (append objs (cons "-Wl,--defsym=main=host_main"
+                         (assignments (append (symbols undef "c_alien_") (symbols undef "xa_leafsig_")) (set-of def (map)))))))
+
+  ;; Compiles the named host modules into tmp and links them with the objects libs into the program out. cc is the command of the C
+  ;; compiler, with extra flags. Returns the result of the command that failed, or that of the linker.
+  (def host-program ((cc (list str)) (tmp str) (names (list str)) (libs (list str)) (out str)) -> (list any) (!io !fs-ro !exec)
+    (let ((r (host-objects tmp names (host-target))))
+      (if (not (car r)) (list 1 "" "" (cdr r))
+        (run-cmd (append cc (append (host-link-args (cdr r)) (append libs (list "-lpthread" "-o" out)))))))))

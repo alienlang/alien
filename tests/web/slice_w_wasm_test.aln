@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/web/slice_w_wasm_test.aln -- Slice W Part 1 freestanding Wasm32 engine & wire ABI suite.
 ;;; Builds release + dev alien_touch_vm.wasm, runs all Wasm binary audit rejections, bundled toolchain
-;;; preference check, LP64 C11 counter AMBP parity, ABI state machine, profile events, effects, depth,
+;;; preference check, LP64 native counter AMBP parity, ABI state machine, profile events, effects, depth,
 ;;; memory lifecycle, poison boundary, dev tape, 120 Hz physics, AMBS v2, and VarList/gesture checks
 ;;; via the shared thin Node bridge tests/web/desktop_e2e_shim.mjs (tests/web/slice_w_wasm_ops.aln).
 
@@ -14,7 +14,7 @@
 (import slice_w_wasm_mods.sw_toolchain_parity :only (native-parity))
 
 
-;; CLI entry point: runs release + dev Wasm ABI, audit, toolchain, and LP64 C11 parity checks.
+;; CLI entry point: runs release + dev Wasm ABI, audit, toolchain, and LP64 native parity checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((node-bin (h/resolve-node-bin nil)))
     (if (null node-bin)

@@ -1,0 +1,150 @@
+;;; tests/web/native_parity/counter_host.aln -- First turn of an AlienTouch app in the native engine, driven from Alien.
+;;; Loads an AMBC file into an engine in a slab of its own, sends one VIEWPORT event, answers every measure batch with the
+;;; metric that the Node bridge uses for the Wasm engine, and writes the AMBP patch to stdout. slice_w_wasm_test.aln links
+;;; it with the engine and compares the patch with that of the Wasm engine.
+;;; Usage: counter_host FILE.ambc, or counter_host --metric-self-test. Exits with 0, or with the number of the step that failed.
+
+(import sh :as sh)
+
+;; The engine.
+(extern-c am-bytes "am_app_required_bytes_for" ((config c-ptr)) -> u64)
+(extern-c am-init "am_app_init_with_config" ((caps u32) (slab c-ptr) (n u64) (config c-ptr)) -> c-ptr)
+(extern-c am-load "am_app_load_bytecode" ((app c-ptr) (code c-ptr) (n u64)) -> i32)
+(extern-c am-step "am_app_step" ((app c-ptr) (events c-ptr) (n u64) (patch c-ptr) (measure c-ptr)) -> i32)
+(extern-c am-measures "am_app_provide_measures"
+  ((app c-ptr) (token u64) (reply c-ptr) (n u64) (patch c-ptr) (measure c-ptr)) -> i32)
+(extern-c am-destroy "am_app_destroy" ((app c-ptr)) -> void)
+(extern-c am-event-header "am_amev_write_header" ((buf c-ptr) (cap u64) (flags u32) (epoch u32) (seq u32) (count u32)) -> i32)
+(extern-c am-reply-header "am_ammr_write_header"
+  ((buf c-ptr) (cap u64) (round u32) (token u64) (gen u32) (count u32)) -> i32)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-aligned "aligned_alloc" ((align u64) (n u64)) -> c-ptr)
+(extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((scope c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((scope c-ptr)) -> i32)
+
+;; Engine statuses AM_STATUS_MEASURE_PENDING and AM_STATUS_PATCH_PENDING.
+(def- MEASURE-PENDING () -> i64 1)
+(def- PATCH-PENDING () -> i64 2)
+;; AM_MAX_MEASURE_BATCH, and the bytes of an AMMQ or AMMR header, an AMMQ row before its text and an AMMR row.
+(def- MAX-BATCH () -> i64 512)
+(def- HEADER () -> i64 24)
+(def- ASK-ROW () -> i64 20)
+(def- REPLY-ROW () -> i64 12)
+;; Bytes of an AMEV header and one record.
+(def- EVENT-BYTES () -> i64 64)
+;; Bytes of AmPatchEnvelope {u64 token @0, u8 *patch @16, u32 len @24} and AmMeasureEnvelope {u64 token @0, u32 env_gen @8,
+;; u16 round @12, u8 *ammq @16, u32 len @24}.
+(def- PATCH-BYTES () -> i64 72)
+(def- MEASURE-BYTES () -> i64 32)
+
+;; Address of the engine's smallest slab configuration, or 0. The program exports its symbols.
+(def- widget-config () -> int !ffi
+  (let* ((self (c-dlopen 0 2)) (p (if (= self 0) 0 (c-dlsym self "AM_SLAB_WIDGET"))))
+    (if (= self 0) nil (c-dlclose self))
+    p))
+
+;; Fills ev with one VIEWPORT event (kind 1): 1x scale, 5000 by 10000 units and measure environment 1.
+(def- viewport-event! ((ev int)) -> bool !ffi
+  (let ((n (am-event-header ev (EVENT-BYTES) 0 0 0 1)))
+    (ffi-write-u8 ev 20 1)
+    (ffi-write-i64 ev 36 16)
+    (ffi-write-i32 ev 44 5000)
+    (ffi-write-i32 ev 48 10000)
+    (ffi-write-i32 ev 60 1)
+    (fx= n 20)))
+
+;; Answers rows i..count-1 of the batch ask, the next of which is at pos: 160 units per byte of text, wrapped at the width asked for,
+;; and 320 units per line. Returns the position behind the last row.
+(def- answer-rows! ((ask int) (reply int) (i i64) (count i64) (pos i64)) -> i64 !ffi
+  (if (fx>= i count) pos
+    (let* ((n (ffi-read-u16 ask (fx+ pos 18))) (asked (ffi-read-i32 ask (fx+ pos 12))) (w (if (fx< asked 1) 1 asked))
+           (natural (fx* 160 n)) (lines (if (fx= natural 0) 1 (fx/ (fx- (fx+ natural w) 1) w)))
+           (row (fx+ (HEADER) (fx* (REPLY-ROW) i))))
+      (ffi-write-i32 reply row (ffi-read-i32 ask pos))
+      (ffi-write-i32 reply (fx+ row 4) (if (fx< natural w) natural w))
+      (ffi-write-i32 reply (fx+ row 8) (fx* 320 lines))
+      (answer-rows! ask reply (fx+ i 1) count (fx+ pos (fx+ (ASK-ROW) n))))))
+
+;; Answers measure batches from the engine status rc on, at most rounds of them. Returns the last status, or -207 for a batch that is
+;; too long, -208 for one whose rows don't end where it does, or -211 when the reply header was refused.
+(def- settle ((app int) (patch int) (measure int) (reply int) (rc i64) (rounds i64)) -> i64 !ffi
+  (if (or (not (fx= rc (MEASURE-PENDING))) (fx<= rounds 0)) rc
+    (let* ((ask (ffi-read-ptr measure 16)) (count (ffi-read-u32 ask 20)) (token (ffi-read-u64 measure 0))
+           (cap (fx+ (HEADER) (fx* (REPLY-ROW) (MAX-BATCH)))))
+      (cond
+        ((fx> count (MAX-BATCH)) -207)
+        ((not (fx= (am-reply-header reply cap (ffi-read-u16 measure 12) token (ffi-read-u32 measure 8) count) (HEADER))) -211)
+        ((not (fx= (answer-rows! ask reply 0 count (HEADER)) (ffi-read-u32 measure 24))) -208)
+        (t (settle app patch measure reply
+             (am-measures app token reply (fx+ (HEADER) (fx* (REPLY-ROW) count)) patch measure) (fx- rounds 1)))))))
+
+;; Runs the turn on app and writes its patch. The envelopes start out uninitialized, because the engine has to fill them.
+(def- turn ((app int)) -> i64 !ffi
+  (let ((ev (c-calloc 1 (EVENT-BYTES))) (patch (c-malloc (PATCH-BYTES))) (measure (c-malloc (MEASURE-BYTES)))
+        (reply (c-calloc 1 (fx+ (HEADER) (fx* (REPLY-ROW) (MAX-BATCH))))))
+    (let* ((rc (if (viewport-event! ev) (settle app patch measure reply (am-step app ev (EVENT-BYTES) patch measure) 32) -212))
+           (n (if (fx= rc (PATCH-PENDING)) (ffi-read-u32 patch 24) 0))
+           (out (cond ((fx< rc -200) (fx- -200 rc))
+                      ((not (fx= rc (PATCH-PENDING))) 9)
+                      ((fx= (c-write 1 (ffi-read-ptr patch 16) n) n) 0)
+                      (t 10))))
+      (c-free ev)
+      (c-free patch)
+      (c-free measure)
+      (c-free reply)
+      out)))
+
+;; Direct check of the text metric with a width-sensitive input: one row of 10 text bytes at asked width 1650.
+;; The correct metric (160 units per byte, 320 per line) gives natural width 1600, 1 line, reply width 1600 and
+;; height 320. A 161-per-byte fault gives reply width 1610; a 321-per-line fault gives height 321. Either fault
+;; also changes the end position check when it alters row strides. Prints METRIC_OK or METRIC_BAD to stdout.
+;; Returns 0 on OK, 5 on allocation failure, or 11 on a metric mismatch. The engine layout masks the width of short
+;; labels (the vstack stretches them), so the AMBP parity alone cannot see a wrong text width; this self-test
+;; reads the reply row directly and covers it.
+(def- metric-self-test () -> i64 !ffi
+  (let ((ask (c-calloc 1 54)) (reply (c-calloc 1 36)))
+    (if (or (= ask 0) (= reply 0))
+      (progn (if (not (= ask 0)) (c-free ask)) (if (not (= reply 0)) (c-free reply)) 5)
+      (progn
+        (ffi-write-u8 ask 20 1)
+        (ffi-write-i32 ask 24 7)
+        (ffi-write-i32 ask 36 1650)
+        (ffi-write-u8 ask 42 10)
+        (let* ((end (answer-rows! ask reply 0 1 24))
+               (w (ffi-read-i32 reply 28))
+               (h (ffi-read-i32 reply 32))
+               (ok (and (fx= end 54) (fx= w 1600) (fx= h 320)))
+               (msg (if ok "METRIC_OK\n" "METRIC_BAD\n"))
+               (n (len msg))
+               (buf (c-malloc n)))
+          (if (not (= buf 0)) (progn (ffi-write-bytes buf n msg) (c-write 1 buf n) (c-free buf)) nil)
+          (c-free ask)
+          (c-free reply)
+          (if ok 0 11))))))
+
+;; Runs the turn with the n bytes of code at p, in an engine whose uninitialized slab has exactly the size it asks for.
+(def- run-code ((p int) (n i64)) -> i64 !ffi
+  (let* ((config (widget-config)) (size (if (= config 0) 0 (am-bytes config))) (slab (if (= size 0) 0 (c-aligned 16 size))))
+    (if (= slab 0) 5
+      (let* ((app (am-init 0 slab size config)) (ready (and (not (= app 0)) (fx= (am-load app p n) 0)))
+             (rc (if ready (turn app) 6)))
+        (if (= app 0) nil (am-destroy app))
+        (c-free slab)
+        rc))))
+
+(def main () -> i64 (!io !fs-ro !ffi !exec)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (fx= (length args) 1) (equal (car args) "--metric-self-test")) (metric-self-test))
+      ((not (fx= (length args) 1)) 2)
+      ((not (sh/file-p (car args))) 3)
+      (t (let* ((code (read-file (car args))) (n (len code)))
+           (if (fx>= n 32768) 4
+             (let ((p (c-malloc n)))
+               (ffi-write-bytes p n code)
+               (let ((rc (run-code p n))) (c-free p) rc))))))))

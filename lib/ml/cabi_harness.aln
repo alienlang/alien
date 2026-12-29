@@ -120,6 +120,14 @@
   (def- find-default-cc ((names (list str))) -> CcRes (!fs-ro !exec !try)
     (find-default-cc-with names nil))
 
+  ;; Resolve a configured compiler name. cc stands for the C compiler of the host, so where no cc is installed, it is gcc or clang.
+  (def- resolve-compiler-exe ((name str)) -> (? str) (!fs-ro !exec !try)
+    (let ((p (resolve-exe-path name)))
+      (cond
+        ((not (null p)) p)
+        ((equal name "cc") (or (resolve-exe-path "gcc") (resolve-exe-path "clang")))
+        (t nil))))
+
   ;; Resolve a configured compiler as argv without interpreting shell expansions.
   (def- resolve-configured-compiler ((key str) (raw str)) -> CcRes (!fs-ro !exec !try)
     (match (split-shell-words raw)
@@ -127,7 +135,7 @@
       ((WordsOk ws)
        (if (or (null ws) (fx= (len (car ws)) 0))
          (CcErr (cat "invalid " key ": empty compiler command"))
-         (let ((exe (resolve-exe-path (car ws))))
+         (let ((exe (resolve-compiler-exe (car ws))))
            (if (null exe)
              (CcMissing (cat key " executable not found: " (car ws)))
              (CcOk (cons exe (cdr ws)))))))))

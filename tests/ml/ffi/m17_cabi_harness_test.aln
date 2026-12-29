@@ -67,6 +67,30 @@
   t)
 
 ;; Verifies symlink basename preservation, PATH precedence for CC=cc, and empty-command CcErr.
+;; Runs probe-src with PROBE_CC="cc -pipe" and PATH=only-dir inside a user+mount namespace where an
+;; empty file is bound over every system cc (/usr/bin, /bin, /usr/local/bin) and HOME is an empty
+;; dir, so no cc is visible on PATH, in the system directories, or under HOME. Returns the probe's
+;; ExecResult, or nil where user+mount namespaces or bind mounts are unavailable on this host.
+(def- hide-system-cc-probe! ((arun (? str)) (probe str) (only-dir str) (home str) (empty-file str))
+    -> (? (tuple i64 str str)) (!io !fs !fs-ro !exec)
+  (if (or (null (sh/which "unshare"))
+           (not (fx= (at (sh/exec-cmd (list "unshare" "-Umr" "true") "") 0) 0)))
+    nil
+    (let* ((lib-abs (sh/realpath "lib"))
+           (script (string-join
+                      (list
+                        "for d in /usr/bin /bin /usr/local/bin; do"
+                        "  if [ -e \"$d/cc\" ]; then mount --bind \"$1\" \"$d/cc\" 2>/dev/null || exit 99; fi;"
+                        "done;"
+                        "export HOME=\"$2\" PATH=\"$3\" PROBE_CC=\"cc -pipe\";"
+                        "exec \"$4\" --lib-dir \"$5\" \"$6\"")
+                      " "))
+           (r (sh/exec-env (list (cons "PATH" (or (sh/getenv "PATH") "/usr/bin:/bin")))
+                            (list "unshare" "-Umr" "sh" "-c" script "_"
+                                  empty-file home only-dir (or arun "./build/alien-run")
+                                  (or lib-abs "lib") probe) "")))
+      (if (fx= (at r 0) 99) nil r))))
+
 (def- test-compiler-resolution! ((td str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((bin-dir (sh/path-join td "bin"))
          (real-exe (sh/path-join td "multi_dispatch.sh"))
@@ -110,6 +134,22 @@
               (and (fx= (at r-empty 0) 3) (s/contains (at r-empty 1) "ERR:")))
       (check! (cat "missing CC returns CcMissing got=" (at r-miss 1))
               (and (fx= (at r-miss 0) 2) (s/contains (at r-miss 1) "MISSING:")))
+      ;; Where no cc is installed, neither on PATH nor in a system directory, CC=cc means gcc.
+      ;; A plain PATH cannot hide /usr/bin/cc from sh/which, so the probe runs in a namespace with
+      ;; every system cc bound over: the strict assertion below proves the cc -> gcc fallback ran.
+      (let* ((only-dir (sh/path-join td "gcc-only"))
+             (only-gcc (sh/path-join only-dir "gcc"))
+             (hide-home (sh/path-join td "hide-home"))
+             (empty-file (sh/path-join td "empty"))
+             (_mk3 (sh/mkdir-p only-dir))
+             (_mk4 (sh/mkdir-p hide-home))
+             (_wr0 (write-file empty-file ""))
+             (_ln3 (check! "symlink gcc" (fx= (at (sh/exec-cmd (list "ln" "-sf" real-exe only-gcc) "") 0) 0)))
+             (r-gcc (hide-system-cc-probe! arun probe-src only-dir hide-home empty-file)))
+        (if (null r-gcc)
+          (print "[SKIP] CC=cc fallback probe: namespaces unavailable, /usr/bin/cc cannot be hidden")
+          (check! (cat "CC=cc with system cc hidden falls back to " only-gcc " got=" (at r-gcc 1))
+                  (and (fx= (at r-gcc 0) 0) (equal (s/trim-right (at r-gcc 1)) (cat "OK:" only-gcc))))))
       ;; 3. Non-root permission checks: unreadable (000) PATH dir/parent AND owned non-executable (0001) file
       (let* ((uid-r (sh/exec-cmd (list "id" "-u") ""))
              (is-root (and (fx= (at uid-r 0) 0) (equal (s/trim-right (at uid-r 1)) "0"))))
