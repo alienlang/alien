@@ -351,6 +351,13 @@
     (vec "take a negative address of a field for an error" 9 "(or (= v -1) (= v -7))" "(< v 0)")
     (vec "take a negative address of the root for an error" 9 "(or (= root -1) (= root -7))" "(< root 0)")))
 
+;; Faults that only show on the 32-bit Wasm32 path (w = 4).
+(def- wasm-slab-faults () -> (list (tuple str i64 str str))
+  (list
+    (vec "narrow the Wasm32 source arena used load to u16" 13
+      "(set! used (if (= w 8) (load-u64 s used) (load-u32 s used)))"
+      "(set! used (if (= w 8) (load-u64 s used) (load-u16 s used)))")))
+
 ;; The leaf sources with their cases, their driver and what a failure is called.
 (def- core-suite () -> (vec str)
   (vec "lib/touch/am_core_leaf_s.aln" "runtime_leaf_cases.als" "runtime_leaf_driver" "11 turn and event leaves"))
@@ -560,7 +567,7 @@
          (host-target (native/dbm-host-alien-target)) (probe (probe-objs dir)) (layouts (check-layouts dir))
          (vm (check-build cc dir nil isolated probe)) (aot (check-build cc dir t isolated probe))
          (host (+ (check-host dir cc host-target (core-suite) (leaf-faults)) (check-host dir cc host-target (slab-suite) (append (slab-faults) (tagged-faults)))))
-         (cross (+ (check-cross dir (core-suite) (null-faults)) (check-cross dir (slab-suite) nil)))
+         (cross (+ (check-cross dir (core-suite) (null-faults)) (check-cross dir (slab-suite) (wasm-slab-faults))))
          (abi (check-abi dir)))
     (print (if (> (+ layouts vm aot host cross abi) 0) "[PASSED-WITH-SKIPS] test_runtime_leaf_s" "[PASS] test_runtime_leaf_s"))
     0))
