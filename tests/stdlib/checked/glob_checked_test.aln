@@ -1,0 +1,867 @@
+;;; Comprehensive boundary-value, error-code, canary, character-class, globstar,
+;;; escaper, brute-force oracle parity (12,000 cases), deterministic step-growth,
+;;; zero-GC probe, and stdlib parity tests for lib/checked_mods/glob_checked.aln
+;;; (`--strict-types --caps none`).
+(import glob_checked :as gc)
+(import text.glob :as tg)
+(import result :as res)
+
+;; Assert `got == want` for test `name`, raising on mismatch.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean condition `ok` holds for test `name`.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Copy raw bytes of string `s` into `!u8-vec` `out` from `i` down to `0`.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert byte string `s` into a fresh `!u8-vec`.
+(def- str->u8 ((s str)) -> !u8-vec
+  (let ((n (len s))) (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Copy `xs` byte list into `!u8-vec` `out` starting at index `i`.
+(def- bytes-loop ((xs (list i64)) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (null xs) out (bytes-loop (cdr xs) (fx+ i 1) (u8-vec-set out i (car xs)))))
+
+;; Build a `!u8-vec` holding exact byte sequence `xs`.
+(def- mk-bytes ((xs (list i64))) -> !u8-vec
+  (bytes-loop xs 0 (u8-vec-make (len xs) 0)))
+
+;; Fill `out[i..end)` with byte `b`.
+(def- fill-u8-loop ((out !u8-vec) (i i64) (end i64) (b i64)) -> !u8-vec
+  (if (fx>= i end) out (fill-u8-loop (u8-vec-set out i b) (fx+ i 1) end b)))
+
+;; Copy `n` copies of string `s` into `!strbuf`.
+(def- rep-str-loop ((sb !strbuf) (s str) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str-loop (strbuf-push-str! sb s) s (fx- n 1))))
+
+;; Repeat string `s` exactly `n` times.
+(def- rep-str ((s str) (n i64)) -> str
+  (rep-str-loop (strbuf-new (fx* (len s) n)) s n))
+
+;; Verify every byte in `buf[i..end)` equals `want`.
+(def- all-byte? ((buf &u8-vec) (i i64) (end i64) (want i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref buf i) want)) nil)
+    (t (all-byte? buf (fx+ i 1) end want))))
+
+;; Append `buf[i..end)` into `!strbuf` and return string.
+(def- u8->str-loop ((buf &u8-vec) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= i end) (strbuf-to-str sb) (u8->str-loop buf (fx+ i 1) end (strbuf-push-byte! sb (u8-vec-ref buf i)))))
+
+;; Convert slice `buf[off..off+n)` to byte string.
+(def- u8-slice->str ((buf &u8-vec) (off i64) (n i64)) -> str
+  (u8->str-loop buf off (fx+ off n) (strbuf-new n)))
+
+;; Seed all 10 slots of `meta` with distinct nonzero sentinels `100..109` for reset checks.
+(def- poison-meta ((m !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i 10) m (poison-meta (i64-vec-set m i (fx+ 100 i)) (fx+ i 1))))
+
+;; Build a freshly poisoned 10-slot unique meta buffer.
+(def- mk-poison () -> !i64-vec
+  (poison-meta (gc/glob-meta-new) 0))
+
+;; Verify error slots `[0..9]` after a validator/matcher failure: `rc == err`, `err-code == err`, `err-off == off`, all others `-1`.
+(def- check-err-meta ((name str) (m &i64-vec) (err i64) (off i64)) -> i64
+  (fx+
+    (fx+ (eq! (cat name ".rc") (i64-vec-ref m 0) err)
+         (fx+ (eq! (cat name ".meta-rc") (gc/glob-meta-rc m) err)
+              (eq! (cat name ".wc") (i64-vec-ref m 1) -1)))
+    (fx+
+      (fx+ (eq! (cat name ".cc") (i64-vec-ref m 2) -1)
+           (fx+ (eq! (cat name ".gs") (i64-vec-ref m 3) -1)
+                (eq! (cat name ".lit") (i64-vec-ref m 4) -1)))
+      (fx+ (eq! (cat name ".min") (i64-vec-ref m 5) -1)
+           (fx+ (eq! (cat name ".code") (i64-vec-ref m 6) err)
+                (fx+ (eq! (cat name ".off") (i64-vec-ref m 7) off)
+                     (fx+ (eq! (cat name ".mres") (i64-vec-ref m 8) -1)
+                          (eq! (cat name ".msteps") (i64-vec-ref m 9) -1))))))))
+
+;; Verify all 10 slots after a valid `glob-validate-into`.
+(def- check-ok-meta ((name str) (m &i64-vec) (plen i64) (wc i64) (cc i64)
+                     (gs i64) (lit i64) (minl i64)) -> i64
+  (fx+
+    (fx+ (eq! (cat name ".rc") (i64-vec-ref m 0) plen)
+         (fx+ (eq! (cat name ".wc") (i64-vec-ref m 1) wc)
+              (eq! (cat name ".cc") (i64-vec-ref m 2) cc)))
+    (fx+
+      (fx+ (eq! (cat name ".gs") (i64-vec-ref m 3) gs)
+           (fx+ (eq! (cat name ".lit") (i64-vec-ref m 4) lit)
+                (eq! (cat name ".min") (i64-vec-ref m 5) minl)))
+      (fx+ (eq! (cat name ".code") (i64-vec-ref m 6) 0)
+           (fx+ (eq! (cat name ".off") (i64-vec-ref m 7) -1)
+                (fx+ (eq! (cat name ".mres") (i64-vec-ref m 8) -1)
+                     (eq! (cat name ".msteps") (i64-vec-ref m 9) -1)))))))
+
+;; Validate string `pat` with given flags/caps and return `rc`.
+(def- val-str ((pat str) (flags i64) (ml i64) (mw i64) (mc i64)) -> i64
+  (let ((b (str->u8 pat)))
+    (gc/glob-validate b 0 (u8-vec-len b) flags ml mw mc)))
+
+;; Match `pat` against `text` with default large caps and given flags.
+(def- match-str? ((pat str) (text str) (flags i64)) -> bool
+  (let ((pb (str->u8 pat)) (tb (str->u8 text)))
+    (gc/glob-match? pb 0 (u8-vec-len pb) tb 0 (u8-vec-len tb) flags 65536 4096 4096)))
+
+;; Assert `match-str?` returns `want`.
+(def- m! ((name str) (pat str) (text str) (flags i64) (want bool)) -> i64
+  (let ((got (match-str? pat text flags)))
+    (if (eq got want)
+      0
+      (error (cat "FAIL " name ": pat=" pat " text=" text " flags=" (str flags)
+                  " got=" (if got "T" "F") " want=" (if want "T" "F"))))))
+
+;; Assert byte-vector `pb` matches `tb` with result `want`.
+(def- mb! ((name str) (pb &u8-vec) (tb &u8-vec) (flags i64) (want bool)) -> i64
+  (let ((got (gc/glob-match? pb 0 (u8-vec-len pb) tb 0 (u8-vec-len tb) flags 65536 4096 4096)))
+    (if (eq got want)
+      0
+      (error (cat "FAIL " name ": got=" (if got "T" "F") " want=" (if want "T" "F"))))))
+
+;; Test flags, bounds, short meta untouched, all 9 error codes, nonzero start, and reset/reuse.
+(def- test-validator-and-errors () -> i64
+  (let* ((max-lim 1152921504606846975)
+         (p-abc (str->u8 "abc"))
+         (p-star (str->u8 "a/**/b"))
+         (p-triple (str->u8 "a/***/b"))
+         (p-wrap (str->u8 "ZZZ[z-a]ZZ"))
+         (p-nul (mk-bytes (list 88 89 97 0 98 90)))
+         (p-nul-esc (mk-bytes (list 92 0)))
+         (p-nul-cls (mk-bytes (list 91 97 0 93)))
+         (p-nul-cls1 (mk-bytes (list 91 0 93)))
+         (p-nul-cls2 (mk-bytes (list 91 33 0 93)))
+         (p-nul-rng1 (mk-bytes (list 91 97 45 0 93)))
+         (p-nul-rng2 (mk-bytes (list 91 97 45 92 0 93)))
+         (p-rev-high (mk-bytes (list 91 255 45 128 93)))
+         (p-trail-esc (str->u8 "abc\\"))
+         (p-uncl (str->u8 "ab[cd"))
+         (p-uncl-bare (str->u8 "["))
+         (p-uncl-neg (str->u8 "[!"))
+         (p-uncl-caret (str->u8 "[^"))
+         (p-uncl-rb (str->u8 "[]a"))
+         (p-uncl-esc-rb (str->u8 "[\\]"))
+         (p-empty (str->u8 "[]"))
+         (p-empty-neg (str->u8 "[!]"))
+         (p-empty-caret (str->u8 "[^]"))
+         (p-rev (str->u8 "[z-a]"))
+         (p-rev-neg (str->u8 "[!z-a]"))
+         (p-rev-esc (str->u8 "[z-\\a]"))
+         (p-cls-esc-eof (str->u8 "[a\\"))
+         (p-cls-rng-eof (str->u8 "[a-\\"))
+         (p-first-1 (mk-bytes (list 0 91)))
+         (p-first-2 (mk-bytes (list 91 122 45 97 93 0)))
+         (p-wc (str->u8 "ZZa*b?cZZ"))
+         (p-cls-cap (str->u8 "ZZa[x][y]ZZ"))
+         (p-gs-two (str->u8 "a/**/**/"))
+         (p-sent-esc (str->u8 "X*a\\bZ"))
+         (p-sent-brk (str->u8 "X[a]Z"))
+         (p-sent-empty (str->u8 "X[!]Z"))
+         (p-gs-z-big (str->u8 (cat (rep-str "**/" 1000) "z")))
+         ((short-m !i64-vec) (i64-vec-make 9 77))
+         ((sm1 !i64-vec) (gc/glob-validate-into p-abc 0 3 3 100 10 10 short-m)))
+    ;; Flag constants and validity.
+    (eq! "flag-pathname" (gc/GLOB-FLAG-PATHNAME) 1)
+    (eq! "flag-globstar" (gc/GLOB-FLAG-GLOBSTAR) 2)
+    (ok! "flags-0" (gc/glob-flags-valid? 0))
+    (ok! "flags-1" (gc/glob-flags-valid? 1))
+    (ok! "flags-2" (gc/glob-flags-valid? 2))
+    (ok! "flags-3" (gc/glob-flags-valid? 3))
+    (ok! "flags-neg" (not (gc/glob-flags-valid? -1)))
+    (ok! "flags-4" (not (gc/glob-flags-valid? 4)))
+    ;; Short meta (< 10 slots) stays untouched and glob-meta-rc returns -1.
+    (eq! "short-meta-rc" (gc/glob-meta-rc sm1) -1)
+    (eq! "short-meta-untouched-0" (i64-vec-ref sm1 0) 77)
+    (eq! "short-meta-untouched-8" (i64-vec-ref sm1 8) 77)
+    ;; Out-of-range meta[0] < -9 returns -1 from glob-meta-rc.
+    (let (((bad-rc !i64-vec) (i64-vec-set (gc/glob-meta-new) 0 -10)))
+      (eq! "meta-rc-lo" (gc/glob-meta-rc bad-rc) -1))
+    ;; Error -1: bad flags, bounds, caps (poisoned meta must fully reset).
+    (check-err-meta "err-flag-neg" (gc/glob-validate-into p-abc 0 3 -1 10 10 10 (mk-poison)) -1 -1)
+    (check-err-meta "err-flag-4" (gc/glob-validate-into p-abc 0 3 4 10 10 10 (mk-poison)) -1 -1)
+    (check-err-meta "err-start-neg" (gc/glob-validate-into p-abc -1 3 3 10 10 10 (mk-poison)) -1 -1)
+    (check-err-meta "err-end-gt-len" (gc/glob-validate-into p-abc 0 4 3 10 10 10 (mk-poison)) -1 -1)
+    (check-err-meta "err-start-gt-end" (gc/glob-validate-into p-abc 2 1 3 10 10 10 (mk-poison)) -1 -1)
+    (check-err-meta "err-max-len-neg" (gc/glob-validate-into p-abc 0 3 3 -1 10 10 (mk-poison)) -1 -1)
+    (check-err-meta "err-max-wc-neg" (gc/glob-validate-into p-abc 0 3 3 10 -1 10 (mk-poison)) -1 -1)
+    (check-err-meta "err-max-cls-neg" (gc/glob-validate-into p-abc 0 3 3 10 10 -1 (mk-poison)) -1 -1)
+    (ok! "cap-max-fixnum-ok" (gc/glob-valid? p-abc 0 3 3 max-lim max-lim max-lim))
+    (check-err-meta "err-max-len-gt-fix" (gc/glob-validate-into p-abc 0 3 3 (fx+ max-lim 1) 10 10 (mk-poison)) -1 -1)
+    ;; Error -2: max-len exceeded (with exact boundary + nonzero start).
+    (eq! "max-len-exact-0" (val-str "" 3 0 0 0) 0)
+    (eq! "max-len-exact-3" (val-str "abc" 3 3 0 0) 3)
+    (check-err-meta "err-max-len" (gc/glob-validate-into p-abc 0 3 3 2 10 10 (mk-poison)) -2 2)
+    (check-err-meta "err-max-len-off" (gc/glob-validate-into p-wrap 3 8 3 3 10 10 (mk-poison)) -2 6)
+    ;; Error -3: NUL byte everywhere (plain, escaped, inside class, range endpoints, nonzero start).
+    (check-err-meta "err-nul-sub" (gc/glob-validate-into p-nul 2 5 3 10 10 10 (mk-poison)) -3 3)
+    (check-err-meta "err-nul-esc" (gc/glob-validate-into p-nul-esc 0 2 3 10 10 10 (mk-poison)) -3 1)
+    (check-err-meta "err-nul-cls" (gc/glob-validate-into p-nul-cls 0 4 3 10 10 10 (mk-poison)) -3 2)
+    (check-err-meta "err-nul-cls1" (gc/glob-validate-into p-nul-cls1 0 3 3 10 10 10 (mk-poison)) -3 1)
+    (check-err-meta "err-nul-cls2" (gc/glob-validate-into p-nul-cls2 0 4 3 10 10 10 (mk-poison)) -3 2)
+    (check-err-meta "err-nul-rng1" (gc/glob-validate-into p-nul-rng1 0 5 3 10 10 10 (mk-poison)) -3 3)
+    (check-err-meta "err-nul-rng2" (gc/glob-validate-into p-nul-rng2 0 6 3 10 10 10 (mk-poison)) -3 4)
+    ;; Error -4: trailing unescaped backslash (outside, inside class, inside class range, sentinel after pend).
+    (check-err-meta "err-trail-esc" (gc/glob-validate-into p-trail-esc 0 4 3 10 10 10 (mk-poison)) -4 3)
+    (check-err-meta "err-cls-esc-eof" (gc/glob-validate-into p-cls-esc-eof 0 3 3 10 10 10 (mk-poison)) -4 2)
+    (check-err-meta "err-cls-rng-eof" (gc/glob-validate-into p-cls-rng-eof 0 4 3 10 10 10 (mk-poison)) -4 3)
+    (check-err-meta "err-sent-esc" (gc/glob-validate-into p-sent-esc 1 4 3 10 10 10 (mk-poison)) -4 3)
+    ;; Error -5: unclosed character class (including sentinel `]` right after pend).
+    (check-err-meta "err-uncl" (gc/glob-validate-into p-uncl 0 5 3 10 10 10 (mk-poison)) -5 2)
+    (check-err-meta "err-uncl-bare" (gc/glob-validate-into p-uncl-bare 0 1 3 10 10 10 (mk-poison)) -5 0)
+    (check-err-meta "err-uncl-neg" (gc/glob-validate-into p-uncl-neg 0 2 3 10 10 10 (mk-poison)) -5 0)
+    (check-err-meta "err-uncl-caret" (gc/glob-validate-into p-uncl-caret 0 2 3 10 10 10 (mk-poison)) -5 0)
+    (check-err-meta "err-uncl-rb" (gc/glob-validate-into p-uncl-rb 0 3 3 10 10 10 (mk-poison)) -5 0)
+    (check-err-meta "err-uncl-esc-rb" (gc/glob-validate-into p-uncl-esc-rb 0 3 3 10 10 10 (mk-poison)) -5 0)
+    (check-err-meta "err-sent-brk" (gc/glob-validate-into p-sent-brk 1 2 3 10 10 10 (mk-poison)) -5 1)
+    ;; Error -6: empty character class (`[]`, `[!]`, `[^]` at EOF, nonzero start).
+    (check-err-meta "err-empty" (gc/glob-validate-into p-empty 0 2 3 10 10 10 (mk-poison)) -6 0)
+    (check-err-meta "err-empty-neg" (gc/glob-validate-into p-empty-neg 0 3 3 10 10 10 (mk-poison)) -6 0)
+    (check-err-meta "err-empty-caret" (gc/glob-validate-into p-empty-caret 0 3 3 10 10 10 (mk-poison)) -6 0)
+    (check-err-meta "err-sent-empty" (gc/glob-validate-into p-sent-empty 1 4 3 10 10 10 (mk-poison)) -6 1)
+    ;; Error -7: reversed character class range (nonzero start, escaped endpoint, bytes > 127).
+    (check-err-meta "err-rev" (gc/glob-validate-into p-rev 0 5 3 10 10 10 (mk-poison)) -7 2)
+    (check-err-meta "err-rev-neg" (gc/glob-validate-into p-rev-neg 0 6 3 10 10 10 (mk-poison)) -7 3)
+    (check-err-meta "err-rev-esc" (gc/glob-validate-into p-rev-esc 0 6 3 10 10 10 (mk-poison)) -7 2)
+    (check-err-meta "err-rev-sub" (gc/glob-validate-into p-wrap 3 8 3 10 10 10 (mk-poison)) -7 5)
+    (check-err-meta "err-rev-high" (gc/glob-validate-into p-rev-high 0 5 3 10 10 10 (mk-poison)) -7 2)
+    ;; Left-to-right first failure wins.
+    (check-err-meta "err-first-nul-vs-uncl" (gc/glob-validate-into p-first-1 0 2 3 10 10 10 (mk-poison)) -3 0)
+    (check-err-meta "err-first-rev-vs-nul" (gc/glob-validate-into p-first-2 0 6 3 10 10 10 (mk-poison)) -7 2)
+    ;; Error -8: max-wildcards exceeded (exact boundary, nonzero start, consecutive **/**/).
+    (eq! "max-wc-exact" (val-str "a*b?c" 3 10 2 0) 5)
+    (check-err-meta "err-max-wc" (gc/glob-validate-into p-wc 2 7 3 10 1 10 (mk-poison)) -8 5)
+    (check-err-meta "err-max-wc-gs" (gc/glob-validate-into p-gs-two 0 8 3 10 1 10 (mk-poison)) -8 5)
+    ;; Error -9: max-classes exceeded (with nonzero start).
+    (eq! "max-cls-exact" (val-str "a[x][y]" 3 10 0 2) 7)
+    (check-err-meta "err-max-cls" (gc/glob-validate-into p-cls-cap 2 9 3 10 10 1 (mk-poison)) -9 6)
+    ;; Valid metadata stats and min-match-len (including *** and single-pass long **/**/.../z).
+    (check-ok-meta "ok-empty" (gc/glob-validate-into (str->u8 "") 0 0 3 10 10 10 (mk-poison)) 0 0 0 0 1 0)
+    (check-ok-meta "ok-lit" (gc/glob-validate-into p-abc 0 3 3 10 10 10 (mk-poison)) 3 0 0 0 1 3)
+    (check-ok-meta "ok-esc-lit" (gc/glob-validate-into (str->u8 "\\*\\?") 0 4 3 10 10 10 (mk-poison)) 4 0 0 0 1 2)
+    (check-ok-meta "ok-gs-f3" (gc/glob-validate-into p-star 0 6 3 10 10 10 (mk-poison)) 6 1 0 1 0 3)
+    (check-ok-meta "ok-triple-f3" (gc/glob-validate-into p-triple 0 7 3 10 10 10 (mk-poison)) 7 1 0 1 0 3)
+    (check-ok-meta "ok-gs-f1" (gc/glob-validate-into p-star 0 6 1 10 10 10 (mk-poison)) 6 1 0 0 0 4)
+    (check-ok-meta "ok-gs-f2" (gc/glob-validate-into p-star 0 6 2 10 10 10 (mk-poison)) 6 1 0 1 0 4)
+    (check-ok-meta "ok-gs-trail" (gc/glob-validate-into (str->u8 "**/") 0 3 3 10 10 10 (mk-poison)) 3 1 0 1 0 1)
+    (check-ok-meta "ok-gs-dbl-trail" (gc/glob-validate-into (str->u8 "**/**/") 0 6 3 10 10 10 (mk-poison)) 6 2 0 1 0 1)
+    (check-ok-meta "ok-gs-after-a" (gc/glob-validate-into (str->u8 "a/**/") 0 5 3 10 10 10 (mk-poison)) 5 1 0 1 0 2)
+    (check-ok-meta "ok-gs-a-dbl" (gc/glob-validate-into p-gs-two 0 8 3 10 10 10 (mk-poison)) 8 2 0 1 0 2)
+    (check-ok-meta "ok-nonseg-gs-f3" (gc/glob-validate-into (str->u8 "a**b") 0 4 3 10 10 10 (mk-poison)) 4 1 0 0 0 2)
+    (check-ok-meta "ok-nonseg-gs-f2" (gc/glob-validate-into (str->u8 "a**b") 0 4 2 10 10 10 (mk-poison)) 4 1 0 1 0 2)
+    (check-ok-meta "ok-wc-cls" (gc/glob-validate-into (str->u8 "a?[b-d]*") 0 8 3 10 10 10 (mk-poison)) 8 2 1 0 0 3)
+    (check-ok-meta "ok-cls-only" (gc/glob-validate-into (str->u8 "[a]") 0 3 3 10 10 10 (mk-poison)) 3 0 1 0 0 1)
+    (check-ok-meta "ok-gs-z-big" (gc/glob-validate-into p-gs-z-big 0 3001 3 10000 2000 10 (mk-poison)) 3001 1000 0 1 0 1)
+    ;; Full 10-slot reuse across valid -> match -> error -> valid.
+    (let* (((m !i64-vec) (gc/glob-meta-new))
+           ((m1 !i64-vec) (gc/glob-match-into p-star 0 6 (str->u8 "a/x/y/b") 0 7 3 100 10 10 m)))
+      (eq! "reuse-match-res" (i64-vec-ref m1 8) 1)
+      (ok! "reuse-match-steps" (> (i64-vec-ref m1 9) 0))
+      (check-err-meta "reuse-err-reset" (gc/glob-validate-into p-rev 0 5 3 100 10 10 m1) -7 2))
+    0))
+
+;; Test matching semantics: character classes incl. bytes > 127, flags 0..3, H1 **/* combos,
+;; *** globstar, dotfiles/../double-slash, nonzero sentinel slices, and NUL at last byte.
+(def- test-matching () -> i64
+  ;; Character classes (ASCII + high bytes > 127).
+  (m! "cls-rb-first-r" "[]a]" "]" 3 t)
+  (m! "cls-rb-first-a" "[]a]" "a" 3 t)
+  (m! "cls-rb-first-b" "[]a]" "b" 3 nil)
+  (m! "cls-rb-only" "[]]" "]" 3 t)
+  (m! "cls-neg-rb-r" "[!]]" "]" 3 nil)
+  (m! "cls-neg-rb-a" "[!]]" "a" 3 t)
+  (m! "cls-neg-rb-sl-f3" "[!]]" "/" 3 nil)
+  (m! "cls-neg-rb-sl-f0" "[!]]" "/" 0 t)
+  (m! "cls-caret-rb-r" "[^]]" "]" 3 nil)
+  (m! "cls-caret-rb-a" "[^]]" "a" 3 t)
+  (m! "cls-single-rng-a" "[a-a]" "a" 3 t)
+  (m! "cls-single-rng-b" "[a-a]" "b" 3 nil)
+  (m! "cls-dash-lead-1" "[-a]" "-" 3 t)
+  (m! "cls-dash-lead-2" "[-a]" "a" 3 t)
+  (m! "cls-dash-trail-1" "[a-]" "-" 3 t)
+  (m! "cls-dash-trail-2" "[a-]" "a" 3 t)
+  (m! "cls-after-rng-dash" "[a-z-0]" "-" 3 t)
+  (m! "cls-after-rng-0" "[a-z-0]" "0" 3 t)
+  (m! "cls-after-rng-m" "[a-z-0]" "m" 3 t)
+  (m! "cls-after-rng-9" "[a-z-0]" "9" 3 nil)
+  (m! "cls-esc-dash-hit" "[a\\-z]" "-" 3 t)
+  (m! "cls-esc-dash-miss" "[a\\-z]" "b" 3 nil)
+  (m! "cls-esc-end-hit" "[a-\\z]" "m" 3 t)
+  (m! "cls-rb-range-1" "[]-a]" "]" 3 t)
+  (m! "cls-rb-range-2" "[]-a]" "^" 3 t)
+  (m! "cls-rb-range-3" "[]-a]" "a" 3 t)
+  (m! "cls-rb-range-4" "[]-a]" "b" 3 nil)
+  (let ((cls-hi (mk-bytes (list 91 128 45 255 93)))
+        (cls-mix (mk-bytes (list 91 97 45 255 93)))
+        (cls-neg-hi (mk-bytes (list 91 33 128 93)))
+        (cls-mid-hi (mk-bytes (list 91 192 45 254 93))))
+    (mb! "cls-hi-128" cls-hi (mk-bytes (list 128)) 3 t)
+    (mb! "cls-hi-192" cls-hi (mk-bytes (list 192)) 3 t)
+    (mb! "cls-hi-255" cls-hi (mk-bytes (list 255)) 3 t)
+    (mb! "cls-hi-127" cls-hi (mk-bytes (list 127)) 3 nil)
+    (mb! "cls-mix-97" cls-mix (mk-bytes (list 97)) 3 t)
+    (mb! "cls-mix-200" cls-mix (mk-bytes (list 200)) 3 t)
+    (mb! "cls-mix-96" cls-mix (mk-bytes (list 96)) 3 nil)
+    (mb! "cls-neg-hi-128" cls-neg-hi (mk-bytes (list 128)) 3 nil)
+    (mb! "cls-neg-hi-127" cls-neg-hi (mk-bytes (list 127)) 3 t)
+    (mb! "cls-neg-hi-255" cls-neg-hi (mk-bytes (list 255)) 3 t)
+    (mb! "cls-mid-hi-191" cls-mid-hi (mk-bytes (list 191)) 3 nil)
+    (mb! "cls-mid-hi-192" cls-mid-hi (mk-bytes (list 192)) 3 t)
+    (mb! "cls-mid-hi-254" cls-mid-hi (mk-bytes (list 254)) 3 t)
+    (mb! "cls-mid-hi-255" cls-mid-hi (mk-bytes (list 255)) 3 nil))
+  ;; H1 regression: `**/` combined with `*` in flags 3.
+  (m! "h1-gs-star-c-abx" "**/*.c" "a/b/x.c" 3 t)
+  (m! "h1-gs-star-c-x" "**/*.c" "x.c" 3 t)
+  (m! "h1-gs-star-c-ax" "**/*.c" "a/x.c" 3 t)
+  (m! "h1-gs-star-c-miss" "**/*.c" "a/b/x.h" 3 nil)
+  (m! "h1-gs-star-c-dot" "**/*.c" "a/b/.c" 3 t)
+  (m! "h1-gs-star-abc" "**/*" "a/b/c" 3 t)
+  (m! "h1-gs-star-ab-sl" "**/*" "a/b/" 3 t)
+  (m! "h1-gs-star-a" "**/*" "a" 3 t)
+  (m! "h1-gs-star-empty" "**/*" "" 3 t)
+  (m! "h1-gs-star-star" "**/*/*" "a/b/c/d" 3 t)
+  (m! "h1-gs-star-star-2" "**/*/*" "a/b" 3 t)
+  (m! "h1-gs-star-star-1" "**/*/*" "a" 3 nil)
+  (m! "h1-gs-mid-star" "**/a*b/*.c" "x/y/a1b/f.c" 3 t)
+  (m! "h1-gs-mid-star-no" "**/a*b/*.c" "x/a/b/f.c" 3 nil)
+  (m! "h1-gs-two-star" "**/a*/**/b*.c" "z/a1/y/b2.c" 3 t)
+  (m! "h1-gs-two-star-no" "**/a*/**/b*.c" "z/a1/y/b2/x.c" 3 nil)
+  ;; Flags 0..3 behavior on `/`, `*`, `?`, `**`, `***`.
+  (m! "f0-star-sl" "a*b" "a/b" 0 t)
+  (m! "f0-q-sl" "a?b" "a/b" 0 t)
+  (m! "f1-star-sl" "a*b" "a/b" 1 nil)
+  (m! "f1-q-sl" "a?b" "a/b" 1 nil)
+  (m! "f1-gs-0" "a/**/b" "a/b" 1 nil)
+  (m! "f1-gs-1" "a/**/b" "a/x/b" 1 t)
+  (m! "f1-gs-2" "a/**/b" "a/x/y/b" 1 nil)
+  (m! "f2-nonseg-gs" "a**b" "a/b" 2 t)
+  (m! "f3-nonseg-gs" "a**b" "a/b" 3 nil)
+  (m! "f3-nonseg-x" "a**b" "axb" 3 t)
+  (m! "f3-gs-esc-slash" "a/**\\/b" "a/x/y/b" 3 t)
+  (m! "f3-triple-star-0" "a/***/b" "a/b" 3 t)
+  (m! "f3-triple-star-1" "a/***/b" "a/x/b" 3 t)
+  (m! "f3-triple-star-2" "a/***/b" "a/x/y/b" 3 t)
+  (m! "f3-class-stars" "a/[**]/b" "a/*/b" 3 t)
+  (m! "f3-class-stars-no" "a/[**]/b" "a/x/b" 3 nil)
+  (m! "f3-esc-star-star" "a/\\**/b" "a/*x/b" 3 t)
+  (m! "f3-esc-star-star-no" "a/\\**/b" "a/x/y/b" 3 nil)
+  (m! "f3-esc-lbracket-gs" "a/\\[x/**/b" "a/[x/y/z/b" 3 t)
+  ;; Globstar edge cases (incl. **\/ combinations and L3 dotfiles/../double-slash/trailing-slash).
+  (m! "gs-trail-empty" "**/" "" 3 nil)
+  (m! "gs-trail-sl" "**/" "/" 3 t)
+  (m! "gs-trail-a" "**/" "a" 3 nil)
+  (m! "gs-trail-asl" "**/" "a/" 3 t)
+  (m! "gs-trail-absl" "**/" "a/b/" 3 t)
+  (m! "gs-trail-ab" "**/" "a/b" 3 nil)
+  (m! "gs-dbl-empty" "**/**/" "" 3 nil)
+  (m! "gs-dbl-sl" "**/**/" "/" 3 t)
+  (m! "gs-dbl-asl" "**/**/" "a/" 3 t)
+  (m! "gs-a-trail-a" "a/**/" "a" 3 nil)
+  (m! "gs-a-trail-asl" "a/**/" "a/" 3 t)
+  (m! "gs-a-trail-absl" "a/**/" "a/b/" 3 t)
+  (m! "gs-a-trail-ab" "a/**/" "a/b" 3 nil)
+  (m! "gs-a-trail-aslasl" "a/**/" "a//" 3 t)
+  (m! "gs-a-dbl-asl" "a/**/**/" "a/" 3 t)
+  (m! "gs-a-dbl-absl" "a/**/**/" "a/b/" 3 t)
+  (m! "gs-a-dbl-ab" "a/**/**/" "a/b" 3 nil)
+  (m! "gs-mid-0" "a/**/b" "a/b" 3 t)
+  (m! "gs-mid-1" "a/**/b" "a/x/b" 3 t)
+  (m! "gs-mid-2" "a/**/b" "a/x/y/b" 3 t)
+  (m! "gs-mid-dbl" "a/**/b" "a//b" 3 t)
+  (m! "gs-mid-miss" "a/**/b" "ab" 3 nil)
+  (m! "gs-end-a" "a/**" "a" 3 nil)
+  (m! "gs-end-asl" "a/**" "a/" 3 t)
+  (m! "gs-end-ab" "a/**" "a/b" 3 t)
+  (m! "gs-end-abc" "a/**" "a/b/c" 3 t)
+  (m! "gs-lead-foo" "**/foo" "foo" 3 t)
+  (m! "gs-lead-sfoo" "**/foo" "/foo" 3 t)
+  (m! "gs-lead-afoo" "**/foo" "a/foo" 3 t)
+  (m! "gs-two-mid" "a/**/b/**/c" "a/b/x/c" 3 t)
+  (m! "gs-mix-ns-1" "**/a*b/c" "a1/a2b/c" 3 t)
+  (m! "gs-mix-ns-2" "**/a*b/c" "a1ba2b/c" 3 t)
+  (m! "gs-mix-ns-miss" "**/a*b" "a/xb" 3 nil)
+  (m! "gs-backtrack-last" "a/**/b" "a/x/b/b" 3 t)
+  (m! "gs-a-trail-inner" "**/a/**/" "x/a/b/a/" 3 t)
+  (m! "gs-a-trail-inner-no" "**/a/**/" "x/a/b" 3 nil)
+  (m! "gs-esl-end-a" "a/**\\/" "a/" 3 nil)
+  (m! "gs-esl-end-aa" "a/**\\/" "a//" 3 t)
+  (m! "gs-esl-end-ax" "a/**\\/" "a/x/" 3 t)
+  (m! "gs-esl-end-axb" "a/**\\/" "a/x/b" 3 nil)
+  (m! "gs-esl-two-1" "a/**\\/**\\/b" "a/x/b" 3 nil)
+  (m! "gs-esl-two-2" "a/**\\/**\\/b" "a/x/y/b" 3 t)
+  (m! "gs-esl-two-3" "a/**\\/**\\/b" "a///b" 3 t)
+  (m! "gs-esl-gs-trail-1" "a/**\\/**/" "a/" 3 nil)
+  (m! "gs-esl-gs-trail-2" "a/**\\/**/" "a//" 3 t)
+  (m! "gs-esl-gs-trail-3" "a/**\\/**/" "a/x/" 3 t)
+  (m! "gs-esl-gs-trail-4" "a/**\\/**/" "a/x/y" 3 nil)
+  (m! "gs-esl-any-1" "a/**\\/**" "a/" 3 nil)
+  (m! "gs-esl-any-2" "a/**\\/**" "a//" 3 t)
+  (m! "gs-esl-any-3" "a/**\\/**" "a/x/y" 3 t)
+  (m! "gs-esl-any-4" "a/**\\/**" "a/x" 3 nil)
+  (m! "gs-gs-esl-trail-1" "a/**/**\\/" "a/" 3 nil)
+  (m! "gs-gs-esl-trail-2" "a/**/**\\/" "a//" 3 t)
+  (m! "gs-gs-esl-trail-3" "a/**/**\\/" "a/x/" 3 t)
+  (m! "gs-gs-esl-trail-4" "a/**/**\\/" "a/x/y" 3 nil)
+  (m! "gs-gs-esl-b-1" "a/**/**\\/b" "a/b" 3 nil)
+  (m! "gs-gs-esl-b-2" "a/**/**\\/b" "a//b" 3 t)
+  (m! "gs-gs-esl-b-3" "a/**/**\\/b" "a/x/b" 3 t)
+  (m! "gs-gs-any-1" "a/**/**" "a" 3 nil)
+  (m! "gs-gs-any-2" "a/**/**" "a/" 3 t)
+  (m! "gs-gs-any-3" "a/**/**" "a/x/y" 3 t)
+  (m! "dotfile-star" "*" ".env" 3 t)
+  (m! "dotfile-gs" "**/.*" "a/.git" 3 t)
+  (m! "dotdot-lit" "a/**/b" "a/../b" 3 t)
+  (m! "dotdot-no-norm" "a/../b" "a/b" 3 nil)
+  ;; Nonzero slices with non-NUL sentinel bytes right before start and right after end.
+  (let* ((pb (str->u8 "XXa*bYY"))
+         (tb (str->u8 "ZZaxxxbWW"))
+         (p-xgs (str->u8 "x**/foo/"))
+         (p-ags (str->u8 "a**/foo/"))
+         (p-asent (str->u8 "a/**/"))
+         (p-mid-gs (str->u8 "a**/"))
+         (t-sl-wrap (str->u8 "a/b/c/"))
+         (tnul-mid (mk-bytes (list 97 0 98)))
+         (tnul-last (mk-bytes (list 97 98 0)))
+         (tnul-first (mk-bytes (list 0 97 98)))
+         (tnul-wrap (mk-bytes (list 0 97 0)))
+         (tnul-slice-last (mk-bytes (list 0 97 98 0 0)))
+         ((short-m !i64-vec) (i64-vec-make 9 55)))
+    (ok! "slice-match" (gc/glob-match? pb 2 5 tb 2 7 3 100 10 10))
+    (ok! "slice-nomatch" (not (gc/glob-match? pb 2 5 tb 2 6 3 100 10 10)))
+    ;; Sentinel 'x' before pstart must NOT disable leading `**/`.
+    (ok! "sent-lead-gs-hit1" (gc/glob-match? p-xgs 1 7 (str->u8 "a/foo") 0 5 3 100 10 10))
+    (ok! "sent-lead-gs-hit2" (gc/glob-match? p-xgs 1 7 (str->u8 "foo") 0 3 3 100 10 10))
+    ;; Real 'a' inside slice before `**` MUST keep `**` as regular non-slash star.
+    (ok! "sent-in-a-miss" (not (gc/glob-match? p-ags 0 7 (str->u8 "a/y/foo") 0 7 3 100 10 10)))
+    (ok! "sent-in-a-hit" (gc/glob-match? p-ags 0 7 (str->u8 "ax/foo") 0 6 3 100 10 10))
+    ;; Sentinel '/' after pend must NOT turn `a/**` into `a/**/`.
+    (ok! "sent-trail-sl-match" (gc/glob-match? p-asent 0 4 (str->u8 "a/b") 0 3 3 100 10 10))
+    ;; Sentinel 'a' before pstart and '/' after pend on `**`.
+    (ok! "sent-both-gs" (gc/glob-match? p-mid-gs 1 3 (str->u8 "x/y") 0 3 3 100 10 10))
+    ;; Sentinel '/' right after tend must NOT make trailing `**/` match `"b/c"`.
+    (ok! "sent-text-sl-miss" (not (gc/glob-match? (str->u8 "**/") 0 3 t-sl-wrap 2 5 3 100 10 10)))
+    (ok! "sent-text-sl-hit" (gc/glob-match? (str->u8 "**/") 0 3 t-sl-wrap 2 4 3 100 10 10))
+    (ok! "sent-text-sl-a-miss" (not (gc/glob-match? (str->u8 "b/c/**/") 0 7 t-sl-wrap 2 5 3 100 10 10)))
+    ;; Bad text bounds and NUL in text (mid, FIRST byte, LAST byte, outside slice, last byte of slice).
+    (check-err-meta "match-bad-tstart" (gc/glob-match-into pb 2 5 tb -1 7 3 100 10 10 (mk-poison)) -1 -1)
+    (check-err-meta "match-bad-tend" (gc/glob-match-into pb 2 5 tb 0 10 3 100 10 10 (mk-poison)) -1 -1)
+    (check-err-meta "match-bad-torder" (gc/glob-match-into pb 2 5 tb 5 4 3 100 10 10 (mk-poison)) -1 -1)
+    (check-err-meta "match-text-nul-mid" (gc/glob-match-into pb 2 5 tnul-mid 0 3 3 100 10 10 (mk-poison)) -3 1)
+    (check-err-meta "match-text-nul-last" (gc/glob-match-into pb 2 5 tnul-last 0 3 3 100 10 10 (mk-poison)) -3 2)
+    (check-err-meta "match-text-nul-first" (gc/glob-match-into pb 2 5 tnul-first 0 3 3 100 10 10 (mk-poison)) -3 0)
+    (ok! "match-text-nul-outside-ok" (gc/glob-match? (str->u8 "a") 0 1 tnul-wrap 1 2 3 100 10 10))
+    (check-err-meta "match-text-nul-slice-last" (gc/glob-match-into (str->u8 "ab") 0 2 tnul-slice-last 1 4 3 100 10 10 (mk-poison)) -3 3)
+    (let (((sm !i64-vec) (gc/glob-match-into pb 2 5 tb 2 7 3 100 10 10 short-m)))
+      (eq! "match-short-meta-rc" (gc/glob-meta-rc sm) -1)
+      (eq! "match-short-meta-keep" (i64-vec-ref sm 0) 55))
+    ;; Escaped slash + wildcard escapes.
+    (m! "esc-star" "a\\*b" "a*b" 3 t)
+    (m! "esc-star-no" "a\\*b" "axb" 3 nil)
+    (m! "esc-q" "a\\?b" "a?b" 3 t)
+    (m! "esc-q-no" "a\\?b" "axb" 3 nil)
+    (m! "esc-brk" "\\[a\\]" "[a]" 3 t)
+    (m! "esc-brk-no" "\\[a\\]" "a" 3 nil)
+    (m! "esc-bs" "a\\\\b" "a\\b" 3 t)
+    (m! "esc-bs-no" "a\\\\b" "ab" 3 nil)
+    ;; Short-circuit min-match-len leaves msteps == 0.
+    (let (((ms !i64-vec) (gc/glob-match-into (str->u8 "abcd") 0 4 (str->u8 "ab") 0 2 3 100 10 10 (gc/glob-meta-new))))
+      (eq! "minlen-short-res" (i64-vec-ref ms 8) 0)
+      (eq! "minlen-short-steps" (i64-vec-ref ms 9) 0)))
+  0)
+
+;; True iff byte `b` is one of the 5 glob metacharacters escaped by `glob_checked` (`*`, `?`, `[`, `\`, `]`).
+(def- expect-esc-byte? ((b i64)) -> bool
+  (or (fx= b 42) (fx= b 63) (fx= b 91) (fx= b 92) (fx= b 93)))
+
+;; Verify exact escaped wire size and exact emitted bytes for every byte value `b` in `[lo..255]`.
+;; Explicitly checks `'/'` (47) and `'-'` (45) emit size 1 unescaped (never `\/` or `\-`),
+;; `{` (123), `}` (125), `,` (44) emit size 1 unescaped, and `*`, `?`, `[`, `\`, `]` emit exact `\X`.
+(def- check-esc-all-bytes ((b i64)) -> i64
+  (if (fx> b 255)
+    0
+    (let* ((src (mk-bytes (list b)))
+           (esc? (expect-esc-byte? b))
+           (want-sz (if esc? 2 1))
+           (got-sz (gc/glob-escape-wire-size src 0 1))
+           ((dst !u8-vec) (fill-u8-loop (u8-vec-make 4 0) 0 4 204))
+           ((out !u8-vec) (gc/glob-emit-escape-into src 0 1 dst 1))
+           (label (cat "esc-byte-" (str b))))
+      (eq! (cat label ".sz") got-sz want-sz)
+      (eq! (cat label ".pre") (u8-vec-ref out 0) 204)
+      (if esc?
+        (fx+ (eq! (cat label ".b0") (u8-vec-ref out 1) 92)
+             (fx+ (eq! (cat label ".b1") (u8-vec-ref out 2) b)
+                  (eq! (cat label ".post") (u8-vec-ref out 3) 204)))
+        (fx+ (eq! (cat label ".b0") (u8-vec-ref out 1) b)
+             (fx+ (eq! (cat label ".post1") (u8-vec-ref out 2) 204)
+                  (eq! (cat label ".post2") (u8-vec-ref out 3) 204))))
+      (check-esc-all-bytes (fx+ b 1)))))
+
+;; Test canonical zero-GC literal escaper with nonzero sp/wp, exact-fit, canaries, errors, and round-trip.
+(def- test-escaper () -> i64
+  (let* ((src (str->u8 "XXa*b?c[d]e\\fYY"))
+         (src-nul-wrap (mk-bytes (list 0 97 42 98 0)))
+         (nul-src (mk-bytes (list 97 0 98)))
+         (nul-last (mk-bytes (list 97 98 0)))
+         (sz (gc/glob-escape-wire-size src 2 11))
+         ((dst-fit !u8-vec) (fill-u8-loop (u8-vec-make 20 0) 0 20 204))
+         ((dst-pad !u8-vec) (fill-u8-loop (u8-vec-make 24 0) 0 24 204))
+         ((dst-short !u8-vec) (fill-u8-loop (u8-vec-make 20 0) 0 20 204))
+         ((dst-bad-wp !u8-vec) (fill-u8-loop (u8-vec-make 20 0) 0 20 204))
+         ((dst-bad-sp !u8-vec) (fill-u8-loop (u8-vec-make 20 0) 0 20 204))
+         ((dst-nul !u8-vec) (fill-u8-loop (u8-vec-make 20 0) 0 20 204))
+         ((dst-empty !u8-vec) (fill-u8-loop (u8-vec-make 4 0) 0 4 204))
+         ((dst-end-ok !u8-vec) (fill-u8-loop (u8-vec-make 4 0) 0 4 204))
+         ((dst-end-no !u8-vec) (fill-u8-loop (u8-vec-make 4 0) 0 4 204))
+         ((out-fit !u8-vec) (gc/glob-emit-escape-into src 2 11 dst-fit 4))
+         ((out-pad !u8-vec) (gc/glob-emit-escape-into src 2 11 dst-pad 4))
+         ((out-short !u8-vec) (gc/glob-emit-escape-into src 2 11 dst-short 5))
+         ((out-bad-wp !u8-vec) (gc/glob-emit-escape-into src 2 11 dst-bad-wp -1))
+         ((out-bad-wp2 !u8-vec) (gc/glob-emit-escape-into src 2 11 (fill-u8-loop (u8-vec-make 4 0) 0 4 204) 5))
+         ((out-bad-sp !u8-vec) (gc/glob-emit-escape-into src -1 2 dst-bad-sp 0))
+         ((out-nul !u8-vec) (gc/glob-emit-escape-into nul-src 0 3 dst-nul 0))
+         ((out-empty !u8-vec) (gc/glob-emit-escape-into src 2 0 dst-empty 2))
+         ((out-end-ok !u8-vec) (gc/glob-emit-escape-into src 2 0 dst-end-ok 4))
+         ((out-end-no !u8-vec) (gc/glob-emit-escape-into src 2 1 dst-end-no 4)))
+    (eq! "esc-size-exact" sz 16)
+    (eq! "esc-size-empty" (gc/glob-escape-wire-size src 2 0) 0)
+    (eq! "esc-size-bad-sp" (gc/glob-escape-wire-size src -1 2) -1)
+    (eq! "esc-size-bad-len" (gc/glob-escape-wire-size src 2 -1) -1)
+    (eq! "esc-size-oob" (gc/glob-escape-wire-size src 10 10) -1)
+    (eq! "esc-size-nul" (gc/glob-escape-wire-size nul-src 0 3) -3)
+    (eq! "esc-size-nul-last" (gc/glob-escape-wire-size nul-last 0 3) -3)
+    (eq! "esc-size-nul-wrap" (gc/glob-escape-wire-size src-nul-wrap 1 3) 4)
+    ;; Exact-fit output at wp=4 (dlen=20, need=16) with untouched leading and trailing canaries.
+    (ok! "esc-canary-pre" (all-byte? out-fit 0 4 204))
+    (ok! "esc-canary-post" (all-byte? out-pad 20 24 204))
+    (ok! "esc-bytes" (equal (u8-slice->str out-fit 4 16) "a\\*b\\?c\\[d\\]e\\\\f"))
+    ;; Round-trip: escaped pattern matches original literal and rejects wildcard expansions.
+    (ok! "esc-rt-hit" (gc/glob-match? out-fit 4 20 src 2 13 3 100 10 10))
+    (ok! "esc-rt-miss" (not (gc/glob-match? out-fit 4 20 (str->u8 "axb?c[d]e\\f") 0 11 3 100 10 10)))
+    ;; Untouched destination on every error path and empty emits.
+    (ok! "esc-short-untouched" (all-byte? out-short 0 20 204))
+    (ok! "esc-bad-wp-untouched" (all-byte? out-bad-wp 0 20 204))
+    (ok! "esc-bad-wp2-untouched" (all-byte? out-bad-wp2 0 4 204))
+    (ok! "esc-bad-sp-untouched" (all-byte? out-bad-sp 0 20 204))
+    (ok! "esc-nul-untouched" (all-byte? out-nul 0 20 204))
+    (ok! "esc-empty-untouched" (all-byte? out-empty 0 4 204))
+    (ok! "esc-end-ok-untouched" (all-byte? out-end-ok 0 4 204))
+    (ok! "esc-end-no-untouched" (all-byte? out-end-no 0 4 204))
+    ;; Exact escape size and exact escaped bytes for every byte value 1..255
+    ;; (incl. '/' -> 1 byte '/', '-' -> 1 byte '-', and '*', '?', '[', '\', ']' -> 2 bytes '\X').
+    (check-esc-all-bytes 1)
+    ;; Explicit spot checks for '/' and '-' (unescaped) and all 5 escaped metacharacters.
+    (eq! "esc-slash-sz" (gc/glob-escape-wire-size (str->u8 "/") 0 1) 1)
+    (eq! "esc-dash-sz" (gc/glob-escape-wire-size (str->u8 "-") 0 1) 1)
+    (eq! "esc-star-sz" (gc/glob-escape-wire-size (str->u8 "*") 0 1) 2)
+    (eq! "esc-q-sz" (gc/glob-escape-wire-size (str->u8 "?") 0 1) 2)
+    (eq! "esc-lbrk-sz" (gc/glob-escape-wire-size (str->u8 "[") 0 1) 2)
+    (eq! "esc-bs-sz" (gc/glob-escape-wire-size (str->u8 "\\") 0 1) 2)
+    (eq! "esc-rbrk-sz" (gc/glob-escape-wire-size (str->u8 "]") 0 1) 2)
+    0))
+
+;; Return step count recorded in `meta[9]` for matching `pat` against `text` (asserting expected `want`).
+(def- match-steps! ((name str) (pat str) (text str) (want i64)) -> i64
+  (let* ((pb (str->u8 pat))
+         (tb (str->u8 text))
+         ((m !i64-vec) (gc/glob-match-into pb 0 (u8-vec-len pb) tb 0 (u8-vec-len tb) 3 65536 4096 4096 (gc/glob-meta-new))))
+    (eq! (cat name ".res") (i64-vec-ref m 8) want)
+    (i64-vec-ref m 9)))
+
+;; Assert `s2 <= (s1 * 22) / 10` (<= 2.2x growth when input length doubles, proving linear/O(P*T) not quadratic).
+(def- check-linear! ((name str) (s1 i64) (s2 i64)) -> i64
+  (if (and (fx> s1 0) (fx<= s2 (fx/ (fx* s1 22) 10)))
+    0
+    (error (cat "FAIL " name ": non-linear growth s1=" (str s1) " s2=" (str s2)))))
+
+;; Assert exact match result AND exact `match-steps` count for `pat` vs `text` under `flags`.
+(def- match-steps-exact! ((name str) (pat str) (text str) (flags i64) (want-res i64) (want-steps i64)) -> i64
+  (let* ((pb (str->u8 pat))
+         (tb (str->u8 text))
+         ((m !i64-vec) (gc/glob-match-into pb 0 (u8-vec-len pb) tb 0 (u8-vec-len tb) flags 65536 4096 4096 (gc/glob-meta-new))))
+    (fx+ (eq! (cat name ".res") (i64-vec-ref m 8) want-res)
+         (eq! (cat name ".steps") (i64-vec-ref m 9) want-steps))))
+
+;; Verify exact `match-steps` counts across every scanning path (literal, single-star,
+;; star-run, `?`, escaped literal, char-class, `**/` globstar, `**\/` globstar, and flags=1).
+(def- test-exact-match-steps () -> i64
+  (fx+ (match-steps-exact! "exact-lit-f3" "abc" "abc" 3 1 7)
+       (fx+ (match-steps-exact! "exact-lit-f1" "abc" "abc" 1 1 4)
+            (fx+ (match-steps-exact! "exact-q-f3" "a?b" "axb" 3 1 7)
+                 (fx+ (match-steps-exact! "exact-esc-f3" "a\\*b" "a*b" 3 1 8)
+                      (fx+ (match-steps-exact! "exact-star-f3" "a*b" "axxb" 3 1 9)
+                           (fx+ (match-steps-exact! "exact-starrun-f3" "a****b" "axb" 3 1 11)
+                                (fx+ (match-steps-exact! "exact-cls-f3" "[a-c]z" "bz" 3 1 9)
+                                     (fx+ (match-steps-exact! "exact-gs-f3" "a/**/b" "a/x/y/b" 3 1 19)
+                                          (match-steps-exact! "exact-esl-f3" "a/**\\/b" "a/x/b" 3 1 13))))))))))
+
+;; Verify deterministic step bounds and linear doubling ratios on ReDoS / globstar bombs.
+(def- test-redos-step-bounds () -> i64
+  (let* ((a4k (rep-str "a" 4096))
+         (p100 (cat (rep-str "a*" 100) "b"))
+         (as4k (rep-str "a/" 2048))
+         (p50gs (cat (rep-str "a/**/" 50) "b"))
+         (s-100 (match-steps! "redos-100star" p100 a4k 0))
+         (s-50gs (match-steps! "redos-50gs" p50gs as4k 0))
+         ;; M2: `**/**/z` against repeated `a/` (T=1000 vs T=2000 must be <= 2.2x, not 4x).
+         (g1 (match-steps! "m2-gs-500" "**/**/z" (rep-str "a/" 500) 0))
+         (g2 (match-steps! "m2-gs-1000" "**/**/z" (rep-str "a/" 1000) 0))
+         ;; `**/a/a/a/a/a/z` against repeated `a/` (fixed P, doubled T must be <= 2.2x).
+         (p-lit5 "**/a/a/a/a/a/z")
+         (l1 (match-steps! "m2-lit5-500" p-lit5 (rep-str "a/" 500) 0))
+         (l2 (match-steps! "m2-lit5-1000" p-lit5 (rep-str "a/" 1000) 0))
+         ;; `a/**\/a*a*a*a*a*z` against `a/` + repeated `a` (fixed P, doubled T must be <= 2.2x).
+         (p-esl "a/**\\/a*a*a*a*a*z")
+         (e1 (match-steps! "m2-esl-500" p-esl (cat "a/" (rep-str "a" 500)) 0))
+         (e2 (match-steps! "m2-esl-1000" p-esl (cat "a/" (rep-str "a" 1000)) 0))
+         ;; 50x `**/` + `z` against repeated `a/` (must stay strictly linear).
+         (p-50c (cat (rep-str "**/" 50) "z"))
+         (c1 (match-steps! "m2-50c-500" p-50c (rep-str "a/" 500) 0))
+         (c2 (match-steps! "m2-50c-1000" p-50c (rep-str "a/" 1000) 0)))
+    (ok! "redos-100star-steps" (and (fx> s-100 0) (fx< s-100 20000)))
+    (ok! "redos-50gs-steps" (and (fx> s-50gs 0) (fx< s-50gs 20000)))
+    (check-linear! "m2-gs-double" g1 g2)
+    (check-linear! "m2-lit5-double" l1 l2)
+    (check-linear! "m2-esl-double" e1 e2)
+    (check-linear! "m2-50c-double" c1 c2)
+    0))
+
+;; ==========================================================================
+;; Independent Recursive Brute-Force Reference Oracle (12,000 cases)
+;; ==========================================================================
+
+;; Count consecutive `*` bytes starting at `i` inside `pat[..pend)`.
+(def- o-count-stars ((pat str) (i i64) (pend i64)) -> i64
+  (if (and (fx< i pend) (fx= (byte pat i) 42)) (o-count-stars pat (fx+ i 1) pend) i))
+
+;; Reference star-kind classifier matching module specification.
+(def- o-star-kind ((pat str) (i i64) (j i64) (pend i64) (pn? bool) (gs? bool)) -> i64
+  (cond
+    ((or (not gs?) (fx< (fx- j i) 2)) 0)
+    ((not pn?) 2)
+    ((not (or (fx= i 0) (fx= (byte pat (fx- i 1)) 47))) 0)
+    ((and (fx< j pend) (fx= (byte pat j) 47)) 1)
+    ((or (fx= j pend)
+         (and (fx< (fx+ j 1) pend) (fx= (byte pat j) 92) (fx= (byte pat (fx+ j 1)) 47)))
+     2)
+    (t 0)))
+
+;; Return offset of first `/` in `text[i..tend)`, or `-1`.
+(def- o-find-slash ((text str) (i i64) (tend i64)) -> i64
+  (cond
+    ((fx>= i tend) -1)
+    ((fx= (byte text i) 47) i)
+    (t (o-find-slash text (fx+ i 1) tend))))
+
+;; Reference single-byte matcher for `[...]` class (handles `!`, ranges, literal `]`).
+(def- o-class-match ((pat str) (ci i64) (pend i64) (ch i64)
+                     (first? bool) (has-prev? bool) (prev i64)
+                     (neg? bool) (hit? bool)) -> (pair bool i64)
+  (let ((b (byte pat ci)))
+    (cond
+      ((and (fx= b 93) (not first?))
+       (cons (if neg? (not hit?) hit?) (fx+ ci 1)))
+      ((and has-prev? (fx= b 45) (fx< (fx+ ci 1) pend) (not (fx= (byte pat (fx+ ci 1)) 93)))
+       (let ((hi (byte pat (fx+ ci 1))))
+         (o-class-match pat (fx+ ci 2) pend ch nil nil 0 neg? (or hit? (and (fx>= ch prev) (fx<= ch hi))))))
+      (t (o-class-match pat (fx+ ci 1) pend ch nil t b neg? (or hit? (fx= ch b)))))))
+
+;; Independent textbook recursive backtracking matcher across all 4 flag combos.
+(def- oracle-match? ((pat str) (pi i64) (pend i64) (text str) (ti i64) (tend i64)
+                     (pn? bool) (gs? bool)) -> bool
+  (cond
+    ((fx>= pi pend) (fx>= ti tend))
+    ((fx= (byte pat pi) 42)
+     (let* ((j (o-count-stars pat (fx+ pi 1) pend))
+            (sk (o-star-kind pat pi j pend pn? gs?)))
+       (cond
+         ((fx= sk 1)
+          (if (fx= (fx+ j 1) pend)
+            (and (fx> tend 0) (fx= (byte text (fx- tend 1)) 47))
+            (or (oracle-match? pat (fx+ j 1) pend text ti tend pn? gs?)
+                (let ((sl (o-find-slash text ti tend)))
+                  (and (fx>= sl 0) (oracle-match? pat pi pend text (fx+ sl 1) tend pn? gs?))))))
+         ((or (fx= sk 2) (not pn?))
+          (or (oracle-match? pat j pend text ti tend pn? gs?)
+              (and (fx< ti tend) (oracle-match? pat pi pend text (fx+ ti 1) tend pn? gs?))))
+         (t
+          (or (oracle-match? pat j pend text ti tend pn? gs?)
+              (and (fx< ti tend) (not (fx= (byte text ti) 47))
+                   (oracle-match? pat pi pend text (fx+ ti 1) tend pn? gs?)))))))
+    ((fx>= ti tend) nil)
+    (t
+     (let ((pc (byte pat pi))
+           (tc (byte text ti)))
+       (cond
+         ((fx= pc 63)
+          (and (or (not pn?) (not (fx= tc 47)))
+               (oracle-match? pat (fx+ pi 1) pend text (fx+ ti 1) tend pn? gs?)))
+         ((fx= pc 92)
+          (and (fx= (byte pat (fx+ pi 1)) tc)
+               (oracle-match? pat (fx+ pi 2) pend text (fx+ ti 1) tend pn? gs?)))
+         ((fx= pc 91)
+          (let* ((b1 (byte pat (fx+ pi 1)))
+                 (neg? (or (fx= b1 33) (fx= b1 94)))
+                 (p2 (if neg? (fx+ pi 2) (fx+ pi 1)))
+                 (r (o-class-match pat p2 pend tc t nil 0 neg? nil)))
+            (and (car r) (or (not pn?) (not (fx= tc 47)))
+                 (oracle-match? pat (cdr r) pend text (fx+ ti 1) tend pn? gs?))))
+         (t (and (fx= pc tc)
+                 (oracle-match? pat (fx+ pi 1) pend text (fx+ ti 1) tend pn? gs?))))))))
+
+;; Deterministic PRNG step (LCG mod 2^31-1 style via fixnum mix).
+(def- rng-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Pick one valid glob pattern token from index `k` in `0..13`.
+(def- pick-pat-tok ((k i64)) -> str
+  (case k
+    (0 "a") (1 "b") (2 "/") (3 "*") (4 "**") (5 "**/") (6 "/**/")
+    (7 "**\\/") (8 "?") (9 "[a-b]") (10 "[!a]") (11 "\\*") (12 "\\/") (else "***")))
+
+;; Build a random valid pattern of `rem` tokens into `!strbuf`.
+(def- gen-pat-loop ((sb !strbuf) (rem i64) (rng i64)) -> (pair str i64)
+  (if (fx<= rem 0)
+    (cons (strbuf-to-str sb) rng)
+    (let* ((r1 (rng-next rng))
+           (tok (pick-pat-tok (mod (fxshr r1 8) 14))))
+      (gen-pat-loop (strbuf-push-str! sb tok) (fx- rem 1) r1))))
+
+;; Build a random text over `{'a', 'b', '/'}` of `rem` bytes into `!strbuf`.
+(def- gen-txt-loop ((sb !strbuf) (rem i64) (rng i64)) -> (pair str i64)
+  (if (fx<= rem 0)
+    (cons (strbuf-to-str sb) rng)
+    (let* ((r1 (rng-next rng))
+           (k (mod (fxshr r1 8) 3))
+           (ch (cond ((fx= k 0) 97) ((fx= k 1) 98) (else 47))))
+      (gen-txt-loop (strbuf-push-byte! sb ch) (fx- rem 1) r1))))
+
+;; Check one (pat, text) pair across all 4 flag combos (0, 1, 2, 3) against `oracle-match?`.
+(def- check-oracle-4 ((pat str) (text str) (flags i64)) -> i64
+  (if (fx> flags 3)
+    0
+    (let* ((pn? (fx= (fxand flags 1) 1))
+           (gs? (fx= (fxand flags 2) 2))
+           (want (oracle-match? pat 0 (len pat) text 0 (len text) pn? gs?))
+           (got (match-str? pat text flags)))
+      (if (eq got want)
+        (check-oracle-4 pat text (fx+ flags 1))
+        (error (cat "FAIL oracle pat=" pat " text=" text " flags=" (str flags)
+                    " got=" (if got "T" "F") " want=" (if want "T" "F")))))))
+
+;; Run `rem` random (pat, text) pairs x 4 flags = `rem * 4` oracle checks.
+(def- brute-loop ((rem i64) (rng i64) (total i64)) -> i64
+  (if (fx<= rem 0)
+    total
+    (let* ((r1 (rng-next rng))
+           (ntoks (mod (fxshr r1 8) 5))
+           (rp (gen-pat-loop (strbuf-new 24) ntoks r1))
+           (pat (car rp))
+           (r2 (rng-next (cdr rp)))
+           (tlen (mod (fxshr r2 8) 8))
+           (rt (gen-txt-loop (strbuf-new 8) tlen r2))
+           (txt (car rt)))
+      (check-oracle-4 pat txt 0)
+      (brute-loop (fx- rem 1) (cdr rt) (fx+ total 4)))))
+
+;; Exhaustive 12,000-check brute-force differential test (3,000 random pairs x 4 flags).
+(def- test-brute-oracle () -> i64
+  (eq! "oracle-12000" (brute-loop 3000 424242 0) 12000))
+
+;; Check a single parity case against `lib/text/glob.aln`.
+(def- parity-one ((pat str) (text str)) -> i64
+  (let ((want (match (tg/glob-compile pat)
+                ((res/Ok gl) (tg/glob-matches? gl text))
+                ((res/Err _) (error (cat "FAIL parity compile: " pat)))))
+        (got (match-str? pat text 3)))
+    (if (eq got want)
+      0
+      (error (cat "FAIL parity pat=" pat " text=" text
+                  " got=" (if got "T" "F") " want=" (if want "T" "F"))))))
+
+;; Run a list of `(pat text)` parity pairs against `lib/text/glob.aln`.
+(def- parity-loop ((xs (list (list str)))) -> i64
+  (if (null xs)
+    0
+    (let ((c (car xs)))
+      (fx+ (parity-one (car c) (car (cdr c))) (parity-loop (cdr xs))))))
+
+;; Differential parity suite against `lib/text/glob.aln`.
+(def- test-parity () -> i64
+  (parity-loop
+    (list
+      (list "" "") (list "" "a") (list "abc" "abc") (list "abc" "abd")
+      (list "*" "") (list "*" "abc") (list "*" "a/b") (list "*" ".env")
+      (list "?" "a") (list "?" "/") (list "?" "")
+      (list "**" "") (list "**" "a/b/c")
+      (list "**/" "") (list "**/" "/") (list "**/" "a") (list "**/" "a/") (list "**/" "a/b/") (list "**/" "a/b")
+      (list "**/**" "") (list "**/**" "a") (list "**/**" "a/b")
+      (list "**/**/" "") (list "**/**/" "/") (list "**/**/" "a/") (list "**/**/" "a/b")
+      (list "a/**/" "a/") (list "a/**/" "a/b/") (list "a/**/" "a/b") (list "a/**/" "a") (list "a/**/" "a//")
+      (list "a/**/**/" "a/") (list "a/**/**/" "a/b/") (list "a/**/**/" "a/b") (list "a/**/**/" "a")
+      (list "a/**/b" "a/b") (list "a/**/b" "a/x/b") (list "a/**/b" "a/x/y/b") (list "a/**/b" "a//b") (list "a/**/b" "ab")
+      (list "a/**/b" "a/../b") (list "a/../b" "a/b")
+      (list "a/***/b" "a/b") (list "a/***/b" "a/x/y/b")
+      (list "a/**" "a") (list "a/**" "a/") (list "a/**" "a/b") (list "a/**" "a/b/c")
+      (list "a**b" "a/b") (list "a**b" "axb")
+      (list "**/foo" "foo") (list "**/foo" "/foo") (list "**/foo" "a/foo") (list "**/foo" "a/b/foo")
+      (list "**/*.c" "a/b/x.c") (list "**/*.c" "x.c") (list "**/*.c" "a/b/x.h")
+      (list "**/*" "a/") (list "**/*" "a/b") (list "**/*" "a/b/c") (list "**/*" "")
+      (list "a/**\\/b" "a/x/y/b") (list "a/**\\/b" "a/b") (list "a/**\\/b" "a/xb")
+      (list "a/**\\/" "a/") (list "a/**\\/" "a//") (list "a/**\\/" "a/x/") (list "a/**\\/" "a/x/b")
+      (list "a/**\\/**\\/b" "a/x/b") (list "a/**\\/**\\/b" "a/x/y/b") (list "a/**\\/**\\/b" "a///b")
+      (list "a/**\\/**" "a/") (list "a/**\\/**" "a//") (list "a/**\\/**" "a/x/y") (list "a/**\\/**" "a/x")
+      (list "a/**\\/**/" "a/") (list "a/**\\/**/" "a//") (list "a/**\\/**/" "a/x/") (list "a/**\\/**/" "a/x/y")
+      (list "a/**/**/" "a/") (list "a/**/**/" "a/b/") (list "a/**/**/" "a/b")
+      (list "a/**/**\\/b" "a/b") (list "a/**/**\\/b" "a//b") (list "a/**/**\\/b" "a/x/b")
+      (list "a/**/**" "a") (list "a/**/**" "a/") (list "a/**/**" "a/x/y")
+      (list "[]a]" "]") (list "[]a]" "a") (list "[]a]" "b")
+      (list "[]]" "]") (list "[]]" "a")
+      (list "[!]]" "]") (list "[!]]" "a") (list "[!]]" "/")
+      (list "[^a]" "a") (list "[^a]" "b") (list "[^a]" "/")
+      (list "[a-a]" "a") (list "[a-a]" "b")
+      (list "[-a]" "-") (list "[-a]" "a") (list "[a-]" "-") (list "[a-]" "a")
+      (list "[a-z-0]" "m") (list "[a-z-0]" "-") (list "[a-z-0]" "0") (list "[a-z-0]" "9")
+      (list "[]-a]" "]") (list "[]-a]" "^") (list "[]-a]" "a") (list "[]-a]" "b")
+      (list "[a\\-z]" "-") (list "[a\\-z]" "b")
+      (list "a\\*b" "a*b") (list "a\\*b" "axb")
+      (list "a\\?b" "a?b") (list "a\\?b" "axb")
+      (list "\\[a\\]" "[a]") (list "\\[a\\]" "a")
+      (list "a/**/b*c" "a/x/b123c") (list "a/**/b*c" "a/x/b1/c"))))
+
+;; Steady-state zero-alloc loop for `gc-probe` across `n` validate + match + escape iterations.
+(def- probe-loop ((pat &u8-vec) (plen i64) (txt &u8-vec) (tlen i64)
+                  (src &u8-vec) (slen i64) (n i64)
+                  (meta !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m1 !i64-vec) (gc/glob-match-into pat 0 plen txt 0 tlen 3 256 64 16 meta))
+           ((d1 !u8-vec) (gc/glob-emit-escape-into src 0 slen dst 0))
+           (hit (i64-vec-ref m1 8)))
+      (probe-loop pat plen txt tlen src slen (fx- n 1) m1 d1 (fx+ acc hit)))))
+
+;; Zero-alloc GC-stats probe: `n` calls reusing caller-owned 10-slot meta and dst buffers.
+(def gc-probe ((n i64)) -> i64
+  (let* ((pat (str->u8 "src/**/[a-z]*.aln"))
+         (txt (str->u8 "src/checked_mods/glob_checked.aln"))
+         (src (str->u8 "a*b?c[d]e\\f"))
+         (sz (gc/glob-escape-wire-size src 0 (u8-vec-len src)))
+         ((meta !i64-vec) (gc/glob-meta-new))
+         ((dst !u8-vec) (u8-vec-make sz 0)))
+    (probe-loop pat (u8-vec-len pat) txt (u8-vec-len txt) src (u8-vec-len src) n meta dst 0)))
+
+;; Run all `glob_checked` conformance, adversarial, brute-force oracle, step-growth, zero-alloc, and parity tests.
+(def main () -> str
+  (fx+ (test-validator-and-errors)
+       (fx+ (test-matching)
+            (fx+ (test-escaper)
+                 (fx+ (test-exact-match-steps)
+                      (fx+ (test-redos-step-bounds)
+                           (fx+ (test-brute-oracle)
+                                (test-parity)))))))
+  (eq! "gc-probe-10k" (gc-probe 10000) 10000)
+  "GLOB_CHECKED_OK ALL_TESTS_PASSED")

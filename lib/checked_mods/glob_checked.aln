@@ -1,0 +1,709 @@
+;;; Pure, zero-GC, zero-import POSIX / path-glob pattern validator, guaranteed
+;;; O(P * T) segment-by-segment matcher, and canonical literal escaper
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, Wasm32
+;;; `--wasm-no-tail-call` safe).
+;;; All loops are self-tail-recursive with explicit bounds guards, O(1) stack
+;;; depth, and overflow-free checks on unboxed `i64` fixnums.
+;;;
+;;; Flags (strictly 0..3):
+;;;   1 = GLOB-FLAG-PATHNAME  (*, ?, and [...] do not match `/`)
+;;;   2 = GLOB-FLAG-GLOBSTAR  (recognize `**`; with PATHNAME, segment-bounded `**`, `**/`, `/**`, `**\/`)
+;;;
+;;; Path edge-case semantics (matching `lib/text/glob.aln`, raw byte matching):
+;;;   - Dotfiles (`.` prefix, e.g. `.env`, `a/.git`): no FNM_PERIOD hiding;
+;;;     `*`, `?`, `[!x]`, and `**/` match leading `.` like any other byte.
+;;;   - Parent segments (`..`): matched literally as ordinary bytes; no path
+;;;     normalization or traversal collapse is performed.
+;;;   - Repeated slashes (`//`): matched literally; each `/` delimits a segment
+;;;     and `**/` may match zero or more empty segments (so `a/**/b` matches
+;;;     `a//b` and `a/**/` matches `a//`).
+;;;   - Trailing `/`: matched literally; standalone trailing `**/` / `**/**/`
+;;;     match any non-empty text ending in `/` (not `""`), `a/**/` matches `a/`
+;;;     and `a/b/` (not `a` or `a/b`), `a/**` matches `a/` and `a/b` (not `a`),
+;;;     and `a/**\/` requires at least one extra `/` and a trailing `/` (matches
+;;;     `a//` and `a/x/`, not `a/` or `a/x/b`).
+;;;   - Consecutive stars: runs of 2 or more `*` (including `***`) are treated
+;;;     as globstar candidates when GLOB-FLAG-GLOBSTAR is set, matching `text.glob`.
+;;;
+;;; Limits:
+;;;   max-len, max-wildcards, max-classes are inclusive caps in [0, 2^60-1].
+;;;
+;;; Error codes (-1..-9, left-to-right first failure wins):
+;;;   -1 invalid caller args (flags outside 0..3, bad [start, end) or [sp, sp+slen),
+;;;      negative/overflowing caps, meta-len < 10, wp < 0, short dst, or emitter overflow)
+;;;   -2 pattern length exceeds max-len (err-off = start + max-len)
+;;;   -3 NUL byte (0x00) in pattern, text, or escape input (err-off = byte index)
+;;;   -4 trailing unescaped backslash `\` at EOF (err-off = index of `\`)
+;;;   -5 unclosed character class `[` (err-off = index of opening `[`)
+;;;   -6 empty character class (`[]`, `[!]`, `[^]` at EOF; err-off = index of `[`)
+;;;   -7 reversed character class range (e.g. `[z-a]`; err-off = index of `-`)
+;;;   -8 max-wildcards exceeded (err-off = index of wildcard token)
+;;;   -9 max-classes exceeded (err-off = index of opening `[`)
+;;;
+;;; Meta `!i64-vec` layout (10 slots; fully reset on reuse and mid-refusal when len >= 10):
+;;;   [0]=rc (pattern len >= 0 on OK, -1..-9 on error)
+;;;   [1]=wildcard-count (`*`/`**` runs + `?`; -1 on error)
+;;;   [2]=class-count (`[...]` count; -1 on error)
+;;;   [3]=has-globstar (0 or 1; -1 on error)
+;;;   [4]=literal-only (1 if wildcard-count=0 and class-count=0, else 0; -1 on error)
+;;;   [5]=min-match-len (shortest matching text byte length; -1 on error)
+;;;   [6]=err-code (0 on OK, -1..-9 on error)
+;;;   [7]=err-off (-1 on OK or -1 bad args, else absolute error byte offset)
+;;;   [8]=match-result (-1 after validate; 1 match, 0 no-match, -1 error after match)
+;;;   [9]=match-steps (-1 after validate; matcher work count >= 0 after match, -1 error)
+;;;
+;;; What `match-steps` counts:
+;;;   The validator runs separately in a single O(P) pass. `match-steps` starts at 0
+;;;   (and stays 0 when short-circuited by `min-match-len`), then increments by 1 per
+;;;   `match-piece-loop` step and `gs-loop` state transition, plus the number of text
+;;;   bytes scanned by `skip-n-slashes` and `find-slash` during globstar advances,
+;;;   plus pattern bytes skipped by `find-piece-end` when splitting globstar pieces.
+;;;   A contiguous run of `*` bytes is collapsed by `count-stars` and counts as a
+;;;   single step, so `match-steps` is not a strict bound on pattern bytes read.
+;;;   All saturating counters cap at `max-fixnum` (2^60 - 1).
+;;;
+;;; When `meta-len < 10`, validator/matcher leave `meta` untouched and `glob-meta-rc`
+;;; returns `-1`. On any escaper error, `dst` is returned completely untouched.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module glob_checked
+  (export GLOB-FLAG-PATHNAME GLOB-FLAG-GLOBSTAR
+          glob-flags-valid?
+          glob-meta-new glob-meta-rc
+          glob-validate-into glob-validate glob-valid?
+          glob-match-into glob-match?
+          glob-escape-wire-size glob-emit-escape-into)
+
+  ;; ==========================================================================
+  ;; 1. Bounds, Flags & Reusable 10-Slot Meta Buffer
+  ;; ==========================================================================
+
+  ;; Maximum signed 61-bit Alien fixnum (2^60 - 1).
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; Flag bit 0 (`1`): `*`, `?`, and `[...]` do not match `/`.
+  (def GLOB-FLAG-PATHNAME () -> i64 1)
+
+  ;; Flag bit 1 (`2`): recognize `**` globstar (segment-bounded when PATHNAME is set).
+  (def GLOB-FLAG-GLOBSTAR () -> i64 2)
+
+  ;; True iff `flags` only sets known bits `0..1` (`0 <= flags <= 3`).
+  (def glob-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 3)))
+
+  ;; True when flag bit 0 (GLOB-FLAG-PATHNAME) is set.
+  (def- flag-pathname? ((flags i64)) -> bool
+    (fx= (fxand flags 1) 1))
+
+  ;; True when flag bit 1 (GLOB-FLAG-GLOBSTAR) is set.
+  (def- flag-globstar? ((flags i64)) -> bool
+    (fx= (fxand flags 2) 2))
+
+  ;; Check inclusive slice bounds `0 <= start <= end <= n` and `end < max-fixnum`.
+  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
+    (and (>= n 0) (>= start 0) (<= start end) (<= end n) (< end (max-fixnum))))
+
+  ;; Check overflow-safe span `pos..pos+k` inside `[0..n)`.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; True when DoS cap `c` lies inside `[0, max-fixnum]`.
+  (def- check-cap ((c i64)) -> bool
+    (and (>= c 0) (<= c (max-fixnum))))
+
+  ;; Safe single-byte load from `&u8-vec` preserving static bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe `i64` load from `&i64-vec` preserving static bounds.
+  (def- get-i64 ((v &i64-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (i64-vec-len v))) (i64-vec-ref v i) -1))
+
+  ;; Safe `i64` store into affine `!i64-vec` preserving static bounds.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer.
+  (def glob-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / validated pattern length from `meta[0]` (`-1` if `< 10` slots or out of range).
+  (def glob-meta-rc ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10)
+      -1
+      (let ((rc (get-i64 meta 0)))
+        (if (or (< rc -9) (> rc (max-fixnum))) -1 rc))))
+
+  ;; Write all 10 metadata slots atomically into caller-owned `!i64-vec` (no-op if len < 10).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64
+                    (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2)
+                    3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record negative error code `err` and absolute offset `off`, resetting all other slots to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 err off -1 -1))
+
+  ;; Overflow-free non-negative increment capped at `max-fixnum`.
+  (def- inc-sat ((x i64)) -> i64
+    (if (fx< x (max-fixnum)) (fx+ x 1) x))
+
+  ;; Overflow-free addition of non-negative `x` and `d` capped at `max-fixnum`.
+  (def- add-sat ((x i64) (d i64)) -> i64
+    (cond
+      ((fx<= d 0) x)
+      ((fx> d (fx- (max-fixnum) x)) (max-fixnum))
+      (t (fx+ x d))))
+
+  ;; ==========================================================================
+  ;; 2. Shared Star / Globstar Classification & Single-Pass O(P) Validator
+  ;; ==========================================================================
+
+  ;; Advance past consecutive `*` (42) bytes starting at `i` inside `pat[..pend)`.
+  (def- count-stars ((pat &u8-vec) (i i64) (pend i64)) -> i64
+    (requires (fx>= pend i))
+    (decreases (fx- pend i))
+    (if (and (fx< i pend) (fx= (get-u8 pat i) 42))
+      (count-stars pat (fx+ i 1) pend)
+      i))
+
+  ;; Classify a `*` run `pat[i..j)` (`j > i`):
+  ;;   0 = regular star (non-slash if PATHNAME, else any-byte)
+  ;;   1 = segment-bounded `**/` (next token starts at `j + 1`)
+  ;;   2 = any-byte globstar `**` (at EOF or before `\/`, or when PATHNAME is off)
+  (def- star-kind ((pat &u8-vec) (pstart i64) (i i64) (j i64) (pend i64)
+                   (pathname? bool) (globstar? bool)) -> i64
+    (cond
+      ((or (not globstar?) (fx< (fx- j i) 2)) 0)
+      ((not pathname?) 2)
+      ((not (or (fx= i pstart) (fx= (get-u8 pat (fx- i 1)) 47))) 0)
+      ((and (fx< j pend) (fx= (get-u8 pat j) 47)) 1)
+      ((or (fx= j pend)
+           (and (fx< 1 (fx- pend j)) (fx= (get-u8 pat j) 92) (fx= (get-u8 pat (fx+ j 1)) 47)))
+       2)
+      (t 0)))
+
+  ;; Validate the interior of a `[...]` class starting at `ci`, returning next index `>= 0` on OK or `-1` on error.
+  ;; Zero-GC unboxed fast path (no pair allocation).
+  (def- val-class-ok-loop ((pat &u8-vec) (ci i64) (pend i64)
+                           (first? bool) (has-prev? bool) (prev-ch i64)) -> i64
+    (requires (fx>= pend ci))
+    (decreases (fx- pend ci))
+    (if (fx>= ci pend)
+      -1
+      (let ((b (get-u8 pat ci)))
+        (cond
+          ((fx= b 0) -1)
+          ((and (fx= b 93) (not first?)) (fx+ ci 1))
+          ((and has-prev? (fx= b 45) (fx< (fx+ ci 1) pend) (not (fx= (get-u8 pat (fx+ ci 1)) 93)))
+           (let ((b1 (get-u8 pat (fx+ ci 1))))
+             (cond
+               ((fx= b1 0) -1)
+               ((fx= b1 92)
+                (if (fx>= (fx+ ci 2) pend)
+                  -1
+                  (let ((end-ch (get-u8 pat (fx+ ci 2))))
+                    (if (or (fx= end-ch 0) (fx< end-ch prev-ch))
+                      -1
+                      (val-class-ok-loop pat (fx+ ci 3) pend nil nil 0)))))
+               ((fx< b1 prev-ch) -1)
+               (t (val-class-ok-loop pat (fx+ ci 2) pend nil nil 0)))))
+          ((fx= b 92)
+           (if (fx>= (fx+ ci 1) pend)
+             -1
+             (let ((ch (get-u8 pat (fx+ ci 1))))
+               (if (fx= ch 0) -1 (val-class-ok-loop pat (fx+ ci 2) pend nil t ch)))))
+          (t (val-class-ok-loop pat (fx+ ci 1) pend nil t b))))))
+
+  ;; Cold error path: rescan failing `[...]` class interior and write exact error code and offset into `meta`.
+  (def- val-class-err-loop ((pat &u8-vec) (class-start i64) (ci i64) (pend i64)
+                            (first? bool) (has-prev? bool) (prev-ch i64)
+                            (meta !i64-vec)) -> !i64-vec
+    (requires (fx>= pend ci))
+    (decreases (fx- pend ci))
+    (if (fx>= ci pend)
+      (meta-fail meta -5 class-start)
+      (let ((b (get-u8 pat ci)))
+        (cond
+          ((fx= b 0) (meta-fail meta -3 ci))
+          ((and (fx= b 93) (not first?)) meta)
+          ((and has-prev? (fx= b 45) (fx< (fx+ ci 1) pend) (not (fx= (get-u8 pat (fx+ ci 1)) 93)))
+           (let ((b1 (get-u8 pat (fx+ ci 1))))
+             (cond
+               ((fx= b1 0) (meta-fail meta -3 (fx+ ci 1)))
+               ((fx= b1 92)
+                (if (fx>= (fx+ ci 2) pend)
+                  (meta-fail meta -4 (fx+ ci 1))
+                  (let ((end-ch (get-u8 pat (fx+ ci 2))))
+                    (cond
+                      ((fx= end-ch 0) (meta-fail meta -3 (fx+ ci 2)))
+                      ((fx< end-ch prev-ch) (meta-fail meta -7 ci))
+                      (t (val-class-err-loop pat class-start (fx+ ci 3) pend nil nil 0 meta))))))
+               ((fx< b1 prev-ch) (meta-fail meta -7 ci))
+               (t (val-class-err-loop pat class-start (fx+ ci 2) pend nil nil 0 meta)))))
+          ((fx= b 92)
+           (if (fx>= (fx+ ci 1) pend)
+             (meta-fail meta -4 ci)
+             (let ((ch (get-u8 pat (fx+ ci 1))))
+               (if (fx= ch 0)
+                 (meta-fail meta -3 (fx+ ci 1))
+                 (val-class-err-loop pat class-start (fx+ ci 2) pend nil t ch meta)))))
+          (t (val-class-err-loop pat class-start (fx+ ci 1) pend nil t b meta))))))
+
+  ;; Validate a `[...]` class starting at `pat[class-start] == '['`; returns next index `>= 0` or `-1`.
+  (def- val-class-ok ((pat &u8-vec) (class-start i64) (pend i64)) -> i64
+    (let ((p1 (fx+ class-start 1)))
+      (cond
+        ((fx>= p1 pend) -1)
+        ((fx= (get-u8 pat p1) 0) -1)
+        (t
+         (let* ((b1 (get-u8 pat p1))
+                (p2 (if (or (fx= b1 33) (fx= b1 94)) (fx+ p1 1) p1)))
+           (cond
+             ((fx>= p2 pend) -1)
+             ((fx= (get-u8 pat p2) 0) -1)
+             ((and (fx= (get-u8 pat p2) 93) (fx= (fx+ p2 1) pend)) -1)
+             (t (val-class-ok-loop pat p2 pend t nil 0))))))))
+
+  ;; Record exact error code and offset for an invalid `[...]` class starting at `class-start`.
+  (def- val-class-fail ((pat &u8-vec) (class-start i64) (pend i64) (meta !i64-vec)) -> !i64-vec
+    (let ((p1 (fx+ class-start 1)))
+      (cond
+        ((fx>= p1 pend) (meta-fail meta -5 class-start))
+        ((fx= (get-u8 pat p1) 0) (meta-fail meta -3 p1))
+        (t
+         (let* ((b1 (get-u8 pat p1))
+                (p2 (if (or (fx= b1 33) (fx= b1 94)) (fx+ p1 1) p1)))
+           (cond
+             ((fx>= p2 pend) (meta-fail meta -5 class-start))
+             ((fx= (get-u8 pat p2) 0) (meta-fail meta -3 p2))
+             ((and (fx= (get-u8 pat p2) 93) (fx= (fx+ p2 1) pend))
+              (meta-fail meta -6 class-start))
+             (t (val-class-err-loop pat class-start p2 pend t nil 0 meta))))))))
+
+  ;; Strictly single-pass O(P) scan and validator for `pat[i..pend)`, populating all 10 slots of `meta`.
+  ;; Tracks `only-gs-slash?` so standalone `**/` / `**/**/` compute `min-match-len = 1` without rescanning.
+  (def- val-loop ((pat &u8-vec) (pstart i64) (i i64) (pend i64)
+                  (pathname? bool) (globstar? bool)
+                  (max-wc i64) (max-cls i64)
+                  (wc i64) (cc i64) (has-gs i64) (min-l i64) (only-gs-slash? bool)
+                  (meta !i64-vec)) -> !i64-vec
+    (requires (fx>= pend i))
+    (decreases (fx- pend i))
+    (if (fx>= i pend)
+      (let ((final-min (if (and only-gs-slash? (fx= min-l 0) (fx> pend pstart)) 1 min-l)))
+        (meta-write meta (fx- pend pstart) wc cc has-gs
+          (if (and (fx= wc 0) (fx= cc 0)) 1 0) final-min 0 -1 -1 -1))
+      (let ((c (get-u8 pat i)))
+        (cond
+          ((fx= c 0) (meta-fail meta -3 i))
+          ((fx= c 92)
+           (cond
+             ((fx>= (fx+ i 1) pend) (meta-fail meta -4 i))
+             ((fx= (get-u8 pat (fx+ i 1)) 0) (meta-fail meta -3 (fx+ i 1)))
+             (t (val-loop pat pstart (fx+ i 2) pend pathname? globstar? max-wc max-cls
+                  wc cc has-gs (inc-sat min-l) nil meta))))
+          ((fx= c 63)
+           (if (fx>= wc max-wc)
+             (meta-fail meta -8 i)
+             (val-loop pat pstart (fx+ i 1) pend pathname? globstar? max-wc max-cls
+               (fx+ wc 1) cc has-gs (inc-sat min-l) nil meta)))
+          ((fx= c 42)
+           (if (fx>= wc max-wc)
+             (meta-fail meta -8 i)
+             (let* ((j (count-stars pat (fx+ i 1) pend))
+                    (sk (star-kind pat pstart i j pend pathname? globstar?))
+                    (nxt (if (fx= sk 1) (fx+ j 1) j))
+                    (gs2 (if (fx> sk 0) 1 has-gs))
+                    (og2 (and only-gs-slash? (fx= sk 1))))
+               (val-loop pat pstart nxt pend pathname? globstar? max-wc max-cls
+                 (fx+ wc 1) cc gs2 min-l og2 meta))))
+          ((fx= c 91)
+           (if (fx>= cc max-cls)
+             (meta-fail meta -9 i)
+             (let ((nxt (val-class-ok pat i pend)))
+               (if (fx< nxt 0)
+                 (val-class-fail pat i pend meta)
+                 (val-loop pat pstart nxt pend pathname? globstar? max-wc max-cls
+                   wc (fx+ cc 1) has-gs (inc-sat min-l) nil meta)))))
+          (t (val-loop pat pstart (fx+ i 1) pend pathname? globstar? max-wc max-cls
+               wc cc has-gs (inc-sat min-l) nil meta))))))
+
+  ;; Validate `pat[start..end)` into caller-owned 10-slot `!i64-vec` `meta` (zero-GC).
+  (def glob-validate-into ((pat &u8-vec) (start i64) (end i64) (flags i64)
+                           (max-len i64) (max-wildcards i64) (max-classes i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len meta) 10) meta)
+      ((or (not (glob-flags-valid? flags))
+           (not (check-bounds (u8-vec-len pat) start end))
+           (not (check-cap max-len))
+           (not (check-cap max-wildcards))
+           (not (check-cap max-classes)))
+       (meta-fail meta -1 -1))
+      ((fx> (fx- end start) max-len)
+       (meta-fail meta -2 (fx+ start max-len)))
+      (t
+       (val-loop pat start start end (flag-pathname? flags) (flag-globstar? flags)
+         max-wildcards max-classes 0 0 0 0 t meta))))
+
+  ;; Validate `pat[start..end)` and return `rc` (pattern len >= 0 on OK, -1..-9 on error).
+  (def glob-validate ((pat &u8-vec) (start i64) (end i64) (flags i64)
+                      (max-len i64) (max-wildcards i64) (max-classes i64)) -> i64
+    (glob-meta-rc
+      (glob-validate-into pat start end flags max-len max-wildcards max-classes (glob-meta-new))))
+
+  ;; True iff `pat[start..end)` is a valid glob pattern under `flags` and DoS caps.
+  (def glob-valid? ((pat &u8-vec) (start i64) (end i64) (flags i64)
+                    (max-len i64) (max-wildcards i64) (max-classes i64)) -> bool
+    (fx>= (glob-validate pat start end flags max-len max-wildcards max-classes) 0))
+
+  ;; ==========================================================================
+  ;; 3. Exact O(P * T) Zero-GC Segment-by-Segment Matcher
+  ;; ==========================================================================
+
+  ;; Return offset of the first NUL byte in `buf[i..end)`, or `-1` if none.
+  (def- find-nul ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx>= end i))
+    (decreases (fx- end i))
+    (cond
+      ((fx>= i end) -1)
+      ((fx= (get-u8 buf i) 0) i)
+      (t (find-nul buf (fx+ i 1) end))))
+
+  ;; Return offset of the first `/` (47) in `buf[i..end)`, or `-1` if none.
+  (def- find-slash ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx>= end i))
+    (decreases (fx- end i))
+    (cond
+      ((fx>= i end) -1)
+      ((fx= (get-u8 buf i) 47) i)
+      (t (find-slash buf (fx+ i 1) end))))
+
+  ;; Advance past exactly `n` `/` (47) bytes in `buf[i..end)`, returning offset after the last
+  ;; consumed `/`, or `-1` if fewer than `n` slashes remain.
+  (def- skip-n-slashes ((buf &u8-vec) (i i64) (end i64) (n i64)) -> i64
+    (if (fx<= n 0)
+      i
+      (let ((sl (find-slash buf i end)))
+        (if (fx< sl 0)
+          -1
+          (skip-n-slashes buf (fx+ sl 1) end (fx- n 1))))))
+
+  ;; Advance past a validated `[...]` class interior starting at `ci`, returning next pattern offset.
+  (def- skip-class-end ((pat &u8-vec) (ci i64) (pend i64) (first? bool)) -> i64
+    (requires (fx>= pend ci))
+    (decreases (fx- pend ci))
+    (if (fx>= ci pend)
+      pend
+      (let ((b (get-u8 pat ci)))
+        (cond
+          ((and (fx= b 93) (not first?)) (fx+ ci 1))
+          ((fx= b 92) (skip-class-end pat (if (fx< (fx+ ci 2) pend) (fx+ ci 2) pend) pend nil))
+          (t (skip-class-end pat (fx+ ci 1) pend nil))))))
+
+  ;; Return offset of the first unescaped globstar (`sk >= 1`) at or after `i` in `pat[..pend)`, or `pend`.
+  (def- find-piece-end ((pat &u8-vec) (pstart i64) (i i64) (pend i64)
+                        (pathname? bool) (globstar? bool)) -> i64
+    (requires (fx>= pend i))
+    (decreases (fx- pend i))
+    (if (fx>= i pend)
+      pend
+      (let ((c (get-u8 pat i)))
+        (cond
+          ((fx= c 92)
+           (find-piece-end pat pstart (if (fx< (fx+ i 2) pend) (fx+ i 2) pend) pend pathname? globstar?))
+          ((fx= c 91)
+           (let* ((p1 (fx+ i 1))
+                  (p2 (if (and (fx< p1 pend)
+                               (let ((b1 (get-u8 pat p1))) (or (fx= b1 33) (fx= b1 94))))
+                        (fx+ p1 1)
+                        p1))
+                  (nxt (skip-class-end pat p2 pend t)))
+             (find-piece-end pat pstart nxt pend pathname? globstar?)))
+          ((fx= c 42)
+           (let* ((j (count-stars pat (fx+ i 1) pend))
+                  (sk (star-kind pat pstart i j pend pathname? globstar?)))
+             (if (fx> sk 0)
+               i
+               (find-piece-end pat pstart j pend pathname? globstar?))))
+          (t (find-piece-end pat pstart (fx+ i 1) pend pathname? globstar?))))))
+
+  ;; Scan validated class interior starting at `ci` against byte `ch`;
+  ;; returns `next >= 0` on match, or `-(next + 1)` on no-match.
+  (def- match-class-loop ((pat &u8-vec) (ci i64) (pend i64) (ch i64)
+                          (first? bool) (has-prev? bool) (prev-ch i64)
+                          (neg? bool) (matched? bool)) -> i64
+    (requires (fx>= pend ci))
+    (decreases (fx- pend ci))
+    (if (fx>= ci pend)
+      -1
+      (let ((b (get-u8 pat ci)))
+        (cond
+          ((and (fx= b 93) (not first?))
+           (let ((nxt (fx+ ci 1))
+                 (hit? (if neg? (not matched?) matched?)))
+             (if hit? nxt (fx- 0 (fx+ nxt 1)))))
+          ((and has-prev? (fx= b 45) (fx< (fx+ ci 1) pend) (not (fx= (get-u8 pat (fx+ ci 1)) 93)))
+           (let* ((b1 (get-u8 pat (fx+ ci 1)))
+                  (esc? (fx= b1 92))
+                  (end-ch (if esc? (get-u8 pat (fx+ ci 2)) b1))
+                  (nxt (if esc? (fx+ ci 3) (fx+ ci 2)))
+                  (in? (and (fx>= ch prev-ch) (fx<= ch end-ch))))
+             (match-class-loop pat nxt pend ch nil nil 0 neg? (or matched? in?))))
+          ((fx= b 92)
+           (let ((lit (get-u8 pat (fx+ ci 1))))
+             (match-class-loop pat (fx+ ci 2) pend ch nil t lit neg? (or matched? (fx= ch lit)))))
+          (t
+           (match-class-loop pat (fx+ ci 1) pend ch nil t b neg? (or matched? (fx= ch b))))))))
+
+  ;; Match a validated `[...]` class at `pat[class-start]` against byte `ch`;
+  ;; returns `next >= 0` on match, or `-(next + 1)` on no-match.
+  (def- match-class ((pat &u8-vec) (class-start i64) (pend i64) (ch i64) (pathname? bool)) -> i64
+    (let* ((p1 (fx+ class-start 1))
+           (b1 (get-u8 pat p1))
+           (neg? (or (fx= b1 33) (fx= b1 94)))
+           (p2 (if neg? (fx+ p1 1) p1)))
+      (if (and pathname? (fx= ch 47))
+        (let ((nxt (skip-class-end pat p2 pend t)))
+          (fx- 0 (fx+ nxt 1)))
+        (match-class-loop pat p2 pend ch t nil 0 neg? nil))))
+
+  ;; Write final match result (1 match, 0 no-match) and step count into `meta[8..9]`.
+  (def- finish-match ((meta !i64-vec) (matched? bool) (steps i64)) -> !i64-vec
+    (put-i64 (put-i64 meta 8 (if matched? 1 0)) 9 steps))
+
+  ;; Write intermediate piece-match end offset (`>= 0` on hit, `-1` on miss) and step count into `meta[8..9]`.
+  (def- finish-piece ((meta !i64-vec) (end-ti i64) (steps i64)) -> !i64-vec
+    (put-i64 (put-i64 meta 8 end-ti) 9 steps))
+
+  ;; Match a single globstar-free piece `pat[p0..p1)` against `text[ti..tend)` using one active star.
+  ;; When `anchor-end?` is true, the piece must end at `tend`; otherwise it accepts the earliest end.
+  ;; Stores `end-ti >= 0` (or `-1` on miss) in `meta[8]` and updated `steps` in `meta[9]`.
+  (def- match-piece-loop ((pat &u8-vec) (p0 i64) (p1 i64)
+                          (text &u8-vec) (tend i64)
+                          (pathname? bool) (anchor-end? bool)
+                          (pi i64) (ti i64)
+                          (st-p i64) (st-t i64) (st-any? bool)
+                          (steps i64) (meta !i64-vec)) -> !i64-vec
+    (let* ((s (inc-sat steps))
+           (bt-st? (and (fx>= st-p 0) (fx< st-t tend) (or st-any? (not (fx= (get-u8 text st-t) 47))))))
+      (cond
+        ;; End of piece: accept if unanchored, or if also at end of text when anchored.
+        ((and (fx>= pi p1) (or (not anchor-end?) (fx>= ti tend)))
+         (finish-piece meta ti s))
+        ;; Regular star run inside this piece (any-byte when PATHNAME is off).
+        ((and (fx< pi p1) (fx= (get-u8 pat pi) 42))
+         (let ((j (count-stars pat (fx+ pi 1) p1)))
+           (match-piece-loop pat p0 p1 text tend pathname? anchor-end?
+             j ti j ti (not pathname?) s meta)))
+        ;; Token step when both piece and text have remaining bytes.
+        ((and (fx< pi p1) (fx< ti tend))
+         (let* ((pc (get-u8 pat pi))
+                (tc (get-u8 text ti))
+                (mr (if (fx= pc 91) (match-class pat pi p1 tc pathname?) -1))
+                (advance-pi
+                 (cond
+                   ((fx= pc 63) (if (and pathname? (fx= tc 47)) -1 (fx+ pi 1)))
+                   ((fx= pc 92) (if (fx= (get-u8 pat (fx+ pi 1)) tc) (fx+ pi 2) -1))
+                   ((fx= pc 91) (if (fx>= mr 0) mr -1))
+                   ((fx= pc tc) (fx+ pi 1))
+                   (t -1))))
+           (cond
+             ((fx>= advance-pi 0)
+              (match-piece-loop pat p0 p1 text tend pathname? anchor-end?
+                advance-pi (fx+ ti 1) st-p st-t st-any? s meta))
+             (bt-st?
+              (let ((nt (fx+ st-t 1)))
+                (match-piece-loop pat p0 p1 text tend pathname? anchor-end?
+                  st-p nt st-p nt st-any? s meta)))
+             (t (finish-piece meta -1 s)))))
+        ;; Mismatch (end of piece while anchored with text left, or end of text before end of piece).
+        (bt-st?
+         (let ((nt (fx+ st-t 1)))
+           (match-piece-loop pat p0 p1 text tend pathname? anchor-end?
+             st-p nt st-p nt st-any? s meta)))
+        (t (finish-piece meta -1 s)))))
+
+  ;; Single self-tail-recursive segment-by-segment globstar driver (flags == 3 only, O(1) stack).
+  ;;   mode 0: collapse consecutive `**/` and `**\/` runs at `p0`, accumulating `min-sl` required `/`.
+  ;;   mode 1: search earliest segment-boundary match for piece `pat[p0..p1)` starting at `pos`.
+  ;; Choosing the earliest valid end position of each non-final piece is exact because every
+  ;; non-final piece ends at a `/`, so any later boundary remains reachable by the next globstar.
+  (def- gs-loop ((pat &u8-vec) (pstart i64) (pend i64)
+                 (text &u8-vec) (tstart i64) (tend i64)
+                 (mode i64) (p0 i64) (p1 i64) (pos i64) (min-sl i64)
+                 (steps i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx= mode 0)
+      (let ((s (inc-sat steps)))
+        (cond
+          ((fx>= p0 pend)
+           (let* ((ti2 (skip-n-slashes text pos tend min-sl))
+                  (s2 (if (fx< ti2 0) (add-sat s (fx- tend pos)) (add-sat s (fx- ti2 pos))))
+                  (ok (and (fx>= ti2 0) (fx> tend tstart) (fx= (get-u8 text (fx- tend 1)) 47))))
+             (finish-match meta ok s2)))
+          ((fx= (get-u8 pat p0) 42)
+           (let* ((j (count-stars pat (fx+ p0 1) pend))
+                  (sk (star-kind pat pstart p0 j pend t t)))
+             (cond
+               ((fx= sk 1)
+                (gs-loop pat pstart pend text tstart tend 0 (fx+ j 1) p1 pos min-sl s meta))
+               ((fx= sk 2)
+                (if (fx>= j pend)
+                  (let* ((ti2 (skip-n-slashes text pos tend min-sl))
+                         (s2 (if (fx< ti2 0) (add-sat s (fx- tend pos)) (add-sat s (fx- ti2 pos)))))
+                    (finish-match meta (fx>= ti2 0) s2))
+                  (gs-loop pat pstart pend text tstart tend 0 (fx+ j 2) p1 pos (inc-sat min-sl) s meta)))
+               (t
+                (let* ((ti2 (skip-n-slashes text pos tend min-sl))
+                       (s2 (if (fx< ti2 0) (add-sat s (fx- tend pos)) (add-sat s (fx- ti2 pos)))))
+                  (if (fx< ti2 0)
+                    (finish-match meta nil s2)
+                    (let ((np1 (find-piece-end pat pstart p0 pend t t)))
+                      (gs-loop pat pstart pend text tstart tend 1 p0 np1 ti2 0
+                        (add-sat s2 (fx- np1 p0)) meta))))))))
+          (t
+           (let* ((ti2 (skip-n-slashes text pos tend min-sl))
+                  (s2 (if (fx< ti2 0) (add-sat s (fx- tend pos)) (add-sat s (fx- ti2 pos)))))
+             (if (fx< ti2 0)
+               (finish-match meta nil s2)
+               (let ((np1 (find-piece-end pat pstart p0 pend t t)))
+                 (gs-loop pat pstart pend text tstart tend 1 p0 np1 ti2 0
+                   (add-sat s2 (fx- np1 p0)) meta)))))))
+      (let* ((anchor-end? (fx>= p1 pend))
+             (s0 (inc-sat steps))
+             ((m1 !i64-vec) (match-piece-loop pat p0 p1 text tend t anchor-end? p0 pos -1 -1 nil s0 meta))
+             (end-ti (get-i64 m1 8))
+             (s1 (get-i64 m1 9)))
+        (cond
+          ((fx>= end-ti 0)
+           (if anchor-end?
+             (finish-match m1 t s1)
+             (gs-loop pat pstart pend text tstart tend 0 p1 p1 end-ti 0 s1 m1)))
+          (t
+           (let ((sl (find-slash text pos tend)))
+             (if (fx< sl 0)
+               (finish-match m1 nil (add-sat s1 (fx- tend pos)))
+               (gs-loop pat pstart pend text tstart tend 1 p0 p1 (fx+ sl 1) 0
+                 (add-sat s1 (fx+ (fx- sl pos) 1)) m1))))))))
+
+  ;; Dispatch validated pattern match: single piece for flags 0..2, segment-by-segment for flags 3.
+  (def- run-match ((pat &u8-vec) (pstart i64) (pend i64)
+                   (text &u8-vec) (tstart i64) (tend i64)
+                   (pathname? bool) (globstar? bool)
+                   (meta !i64-vec)) -> !i64-vec
+    (if (not (and pathname? globstar?))
+      (let* (((m1 !i64-vec) (match-piece-loop pat pstart pend text tend pathname? t pstart tstart -1 -1 nil 0 meta))
+             (end-ti (get-i64 m1 8))
+             (s1 (get-i64 m1 9)))
+        (finish-match m1 (fx>= end-ti 0) s1))
+      (let* ((p1 (find-piece-end pat pstart pstart pend t t))
+             (anchor-end? (fx>= p1 pend))
+             (s0 (fx- p1 pstart))
+             ((m1 !i64-vec) (match-piece-loop pat pstart p1 text tend t anchor-end? pstart tstart -1 -1 nil s0 meta))
+             (end-ti (get-i64 m1 8))
+             (s1 (get-i64 m1 9)))
+        (cond
+          ((fx< end-ti 0) (finish-match m1 nil s1))
+          (anchor-end? (finish-match m1 t s1))
+          (t (gs-loop pat pstart pend text tstart tend 0 p1 p1 end-ti 0 s1 m1))))))
+
+  ;; Validate pattern and text, then match zero-GC into caller-owned 10-slot `meta`.
+  (def glob-match-into ((pat &u8-vec) (pstart i64) (pend i64)
+                        (text &u8-vec) (tstart i64) (tend i64)
+                        (flags i64) (max-len i64) (max-wildcards i64) (max-classes i64)
+                        (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len meta) 10) meta)
+      ((not (check-bounds (u8-vec-len text) tstart tend))
+       (meta-fail meta -1 -1))
+      (t
+       (let (((m1 !i64-vec) (glob-validate-into pat pstart pend flags max-len max-wildcards max-classes meta)))
+         (if (fx< (get-i64 m1 0) 0)
+           m1
+           (let ((tnul (find-nul text tstart tend)))
+             (cond
+               ((fx>= tnul 0) (meta-fail m1 -3 tnul))
+               ((fx< (fx- tend tstart) (get-i64 m1 5)) (finish-match m1 nil 0))
+               (t
+                (run-match pat pstart pend text tstart tend
+                  (flag-pathname? flags) (flag-globstar? flags) m1)))))))))
+
+  ;; True iff `pat[pstart..pend)` is valid under limits and matches `text[tstart..tend)`.
+  (def glob-match? ((pat &u8-vec) (pstart i64) (pend i64)
+                    (text &u8-vec) (tstart i64) (tend i64)
+                    (flags i64) (max-len i64) (max-wildcards i64) (max-classes i64)) -> bool
+    (let (((m !i64-vec) (glob-match-into pat pstart pend text tstart tend flags max-len max-wildcards max-classes (glob-meta-new))))
+      (fx= (get-i64 m 8) 1)))
+
+  ;; ==========================================================================
+  ;; 4. Canonical Zero-GC Literal Escaper
+  ;; ==========================================================================
+
+  ;; True iff byte `b` is a glob metacharacter requiring backslash escaping (`*`, `?`, `[`, `]`, `\`).
+  (def- glob-meta-byte? ((b i64)) -> bool
+    (or (fx= b 42) (fx= b 63) (fx= b 91) (fx= b 92) (fx= b 93)))
+
+  ;; Compute exact escaped byte length of `src[sp..sp+slen)`, or `-1` (bad bounds/overflow) / `-3` (NUL).
+  (def- esc-size-loop ((src &u8-vec) (i i64) (end i64) (acc i64)) -> i64
+    (requires (fx>= end i))
+    (decreases (fx- end i))
+    (if (fx>= i end)
+      acc
+      (let ((b (get-u8 src i)))
+        (cond
+          ((fx= b 0) -3)
+          ((glob-meta-byte? b)
+           (if (fx> acc (fx- (max-fixnum) 2)) -1 (esc-size-loop src (fx+ i 1) end (fx+ acc 2))))
+          (t
+           (if (fx> acc (fx- (max-fixnum) 1)) -1 (esc-size-loop src (fx+ i 1) end (fx+ acc 1))))))))
+
+  ;; Return exact escaped wire size for `src[sp..sp+slen)`, `-1` on invalid bounds/overflow, `-3` on NUL.
+  (def glob-escape-wire-size ((src &u8-vec) (sp i64) (slen i64)) -> i64
+    (if (not (check-span (u8-vec-len src) sp slen))
+      -1
+      (esc-size-loop src sp (fx+ sp slen) 0)))
+
+  ;; Write backslash-escaped bytes of `src[i..end)` into affine `dst` starting at `wp`.
+  (def- esc-emit-loop ((src &u8-vec) (i i64) (end i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (requires (fx>= end i))
+    (decreases (fx- end i))
+    (if (fx>= i end)
+      dst
+      (let ((b (get-u8 src i)))
+        (if (glob-meta-byte? b)
+          (esc-emit-loop src (fx+ i 1) end (put-u8 (put-u8 dst wp 92) (fx+ wp 1) b) (fx+ wp 2))
+          (esc-emit-loop src (fx+ i 1) end (put-u8 dst wp b) (fx+ wp 1))))))
+
+  ;; Escape `src[sp..sp+slen)` canonically into `dst[wp..wp+need)`.
+  ;; Leaves `dst` completely untouched on bad bounds, NUL byte, overflow, `wp < 0`, or short `dst`.
+  (def glob-emit-escape-into ((src &u8-vec) (sp i64) (slen i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((dlen (u8-vec-len dst)))
+      (if (or (< wp 0) (> wp dlen) (not (check-span (u8-vec-len src) sp slen)))
+        dst
+        (let ((need (esc-size-loop src sp (fx+ sp slen) 0)))
+          (if (or (fx< need 0) (fx> need (fx- dlen wp)))
+            dst
+            (esc-emit-loop src sp (fx+ sp slen) dst wp)))))))
