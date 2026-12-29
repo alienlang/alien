@@ -720,9 +720,70 @@
                     (m3-cuda dir)
                     (m4-unsupported dir)
                     (m5-wide dir)
-                    (gap-checks dir))
+                    (gap-checks dir)
+                    (wave3-parquet-checks dir))
               0)))
     (progn
       (print (cat "[PASS] parquet edges (" (str n) " checks)"))
       (c-rmdir dir)
       0)))
+
+;; One wave-three fixture must refuse with the named code at open or read.
+(def- wave3-refused ((st rt/RtState) (path str) (data str) (code str) (at-open bool) (what str))
+  -> i64 (!io !ffi !fs !try)
+  (progn
+    (put! path data)
+    (if at-open
+      (must-err (verb st "PARQUET_OPEN" (list path)) code what)
+      (let* ((reader (open! st path))
+             (n (must-err (verb st "PARQUET_READ_COL" (list (str reader) "id")) code what)))
+        (progn (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) what) n)))))
+
+;; Wave-three fault gaps: each hand-built file is valid apart from the one
+;; guard it names, so weakening that guard lets the reader guess instead
+;; of refusing. The footer, schema, chunk walk, dictionary, level, RLE
+;; and codec checks below each own exactly one of these rows.
+(def- wave3-parquet-checks ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/wave3.parquet")) (v1 (tf-i32 1 1))
+         (vals (bytes32 (list 10 20 30) (list)))
+         (plain (page 0 5 (data-head 3 0) vals 12))
+         (levels (pq/parquet-rle-encode (list 1 1 1) 1))
+         (opt-body (bytes-concat (list (bytes-u32 (len levels)) levels vals)))
+         (defplain (page 0 5 (st-out (list (tf-i32 1 3) (tf-i32 2 0) (tf-i32 3 0) (tf-i32 4 3)))
+                         opt-body (len opt-body)))
+         (dict-rle (page 2 7 (st-out (list (tf-i32 1 2) (tf-i32 2 3)))
+                         (bytes32 (list 10 20) (list)) 8))
+         (ix (cat (bytes-byte 1) (pq/parquet-rle-encode (list 0 1 0) 1)))
+         (dict-data (page 0 5 (data-head 3 8) ix (len ix)))
+         (bool-dict (page 2 7 (st-out (list (tf-i32 1 2) (tf-i32 2 0)))
+                          (bytes8 (list 0 1) (list)) 2))
+         (snappy-body (pq/parquet-snappy-compress vals))
+         (bool-vals (pq/parquet-rle-encode (list 1 0 1) 1))
+         (bool-long (bytes-concat (list (bytes-u32 (fx+ (len bool-vals) 1)) bool-vals)))
+         (n (sum-checks
+              (list
+                (wave3-refused st path (file1 plain 0 4 0 3 1 0 (tf-i32 1 0) (list) (list))
+                               "ERR_UNSUPPORTED" t "wave3 format version zero refuses")
+                (wave3-refused st path (file1 plain 0 4 0 3 1 2 v1 (list) (list))
+                               "ERR_UNSUPPORTED" t "wave3 repeated leaf refuses")
+                (wave3-refused st path (file1 defplain 0 4 0 3 1 1 v1 (list) (list))
+                               "ERR_UNSUPPORTED" nil "wave3 plain definition levels refuse")
+                (wave3-refused st path
+                               (file1 (cat dict-rle dict-data) 0 (fx+ 4 (len dict-rle)) 4 3 1 0 v1
+                                      (list) (list))
+                               "ERR_UNSUPPORTED" nil "wave3 RLE dictionary page refuses")
+                (wave3-refused st path
+                               (file1 (cat bool-dict dict-data) 0 (fx+ 4 (len bool-dict)) 4 3 0 0 v1
+                                      (list) (list))
+                               "ERR_INVALID_ARG" nil "wave3 boolean dictionary refuses")
+                (wave3-refused st path (file1 (page 1 5 (data-head 3 0) vals 12)
+                                              0 4 0 3 1 0 v1 (list) (list))
+                               "ERR_INVALID_ARG" nil "wave3 index page inside chunk refuses")
+                (wave3-refused st path (file1 (page 0 5 (data-head 3 0) snappy-body 13)
+                                              1 4 0 3 1 0 v1 (list) (list))
+                               "ERR_INVALID_ARG" nil "wave3 snappy header size disagreement refuses")
+                (wave3-refused st path (file1 (page 0 5 (data-head 3 3) bool-long (len bool-long))
+                                              0 4 0 3 0 0 v1 (list) (list))
+                               "ERR_INVALID_ARG" nil "wave3 RLE boolean length past page refuses"))
+              0)))
+    (progn (sys-unlink path) (rt/rt-state-destroy! st) n)))

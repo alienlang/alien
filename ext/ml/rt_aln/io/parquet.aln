@@ -846,10 +846,12 @@
           (if (= buf 0) 0 (ffi-free-buf buf n))
           (if (eq (vec-ref r 0) 'err) (error (vec-ref r 1)) (vec-ref r 1))))))
 
-  ;; Ask the descriptor for the current file size.
+  ;; Ask the descriptor for the current file size. A size past the
+  ;; fixnum range arrives boxed, so it refuses here as ERR_IO before a
+  ;; fixnum comparison can trap on it.
   (def- pq-fd-size ((fd i64)) -> i64 (!ffi !try)
     (let ((n (pq-c-lseek fd 0 2)))
-      (if (or (fx< n 0) (fx> n (PQ-FILE-MAX)))
+      (if (or (not (fixnump n)) (fx< n 0) (fx> n (PQ-FILE-MAX)))
         (pq-bad "ERR_IO" "cannot size the Parquet file, or it is past 1 TiB")
         n)))
 
