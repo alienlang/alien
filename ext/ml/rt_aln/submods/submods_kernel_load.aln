@@ -1,0 +1,537 @@
+;;; KERNEL_LOAD engine. Effects are supplied by a driver, not stored closures.
+;;; CPU kernels are trusted in-process code, not a sandbox. The parsed declaration gate
+;;; enforces the launch ABI and excludes declaration-generating macros, not arbitrary effects.
+;;; Hosts must join launch workers and detach each worker before freeing a kernel.
+;;; Native callers must check alien_last_error after void exports. Always advance returned
+;;; table/driver states, including on errors; historical snapshots are not native ownership.
+(module submods_kernel_load
+  (import str :as s)
+  (export KernelLoadConfig make-kernelloadconfig kernel-load-config
+          kernelloadconfig-cache-dir kernelloadconfig-compiler kernelloadconfig-native-compiler
+          kernelloadconfig-compiler-fingerprint kernelloadconfig-host-isa
+          kernelloadconfig-opt-level kernelloadconfig-max-kernels kernelloadconfig-max-aln-bytes
+          kernelloadconfig-compile-seconds kernelloadconfig-with-cache-dir
+          kernelloadconfig-with-compiler kernelloadconfig-with-native-compiler
+          kernelloadconfig-with-compiler-fingerprint kernelloadconfig-with-host-isa
+          kernelloadconfig-with-opt-level kernelloadconfig-with-max-kernels
+          kernelloadconfig-with-max-aln-bytes kernelloadconfig-with-compile-seconds
+          KernelSession make-kernelsession KernelRequest make-kernelrequest
+          kernelrequest-kind kernelrequest-name kernelrequest-bx kernelrequest-by
+          kernelrequest-bz kernelrequest-smem kernelrequest-dyn-smem kernelrequest-aliases
+          kernelrequest-blob-id KernelBlob make-kernelblob kernelblob-status kernelblob-bytes
+          PtxModule make-ptxmodule ptxmodule-handle ptxmodule-entry ptxmodule-nparams ptxmodule-error
+          LoadedKernel loadedkernel-id loadedkernel-kind loadedkernel-name loadedkernel-handle
+          loadedkernel-entry loadedkernel-grid loadedkernel-nparams loadedkernel-dyn-smem
+          loadedkernel-bx loadedkernel-by loadedkernel-bz loadedkernel-smem loadedkernel-aliases
+          loadedkernel-code-sha loadedkernel-cache-key
+          KernelTable kerneltable-kernels kerneltable-next-id kerneltable-refs kerneltable-index
+          kernel-table-empty kernel-table-find KernelLoadError kernelloaderror-code
+          kernelloaderror-message KernelLoadOutcome kernelloadoutcome-ok kernelloadoutcome-kid
+          kernelloadoutcome-code kernelloadoutcome-message kernelloadoutcome-table
+          kernelloadoutcome-driver KernelLoadDriver
+          kld-blob kld-fingerprint kld-lock kld-unlock kld-cache-verified kld-temp-token
+          kld-path-exists kld-write-exclusive kld-run kld-file-sha kld-rename kld-unlink
+          kld-dlopen kld-dlsym kld-dlclose kld-call-arity kld-ptx-load
+          kld-ptx-prepare-smem kld-ptx-unload
+          parse-kernel-load kernel-load kernel-load-bytes kernel-free kernel-table-close
+          kernel-load-reply kernel-load-wire-reply kernel-cache-key kernel-source-error)
+
+  ;; Fingerprint includes the frontend, native compiler, linker driver and linker binary.
+  (struct KernelLoadConfig
+    (cache-dir str) (compiler str) (native-compiler str) (compiler-fingerprint str)
+    (host-isa str) (opt-level str) (max-kernels i64) (max-aln-bytes i64) (compile-seconds i64))
+  ;; Session policy facts only.
+  (struct KernelSession (handle int) (backend str) (poisoned bool) (capturing bool) (cuda-loaded bool))
+  ;; Parsed request; constructed requests are validated by the same wire parser.
+  (struct KernelRequest
+    (kind str) (name str) (bx i64) (by i64) (bz i64) (smem i64) (dyn-smem i64)
+    (aliases (list (pair i64 i64))) (blob-id int))
+  ;; Generation is the monotonically increasing id, independent of the live capacity.
+  (struct LoadedKernel
+    (id i64) (kind str) (name str) (handle int) (entry int) (grid int) (nparams i64)
+    (dyn-smem i64) (identity str) (bx i64) (by i64) (bz i64) (smem i64)
+    (aliases (list (pair i64 i64))) (code-sha str) (cache-key str))
+  ;; HAMT lookups/updates have bounded depth. There are no linear slot or dedup scans.
+  (struct KernelTable
+    (kernels (map i64 LoadedKernel)) (index (map str i64)) (refs (map i64 i64))
+    (next-id i64) (temp-seq i64))
+  ;; Blob status: 0 present, 1 absent, 2 read failure.
+  (struct KernelBlob (status i64) (bytes str))
+  ;; CUDA module result; zero never denotes a valid native handle.
+  (struct PtxModule (handle int) (entry int) (nparams i64) (error str))
+  ;; Stable wire diagnostic.
+  (struct KernelLoadError (code str) (message str))
+  ;; Updated engine and driver state on success and failure.
+  (struct (KernelLoadOutcome a)
+    (ok bool) (kid i64) (code str) (message str) (table KernelTable) (driver a))
+  ;; Cache verification: 1 verified and pinned, 0 absent/corrupt, -1 insecure.
+  ;; dlopen must load the verified bytes, never an attacker-swapped pathname.
+  ;; dlclose includes detach and shutdown, and must retain ownership if either is busy.
+  ;; run must enforce seconds and kill/reap the entire compiler process group on expiry.
+  (trait (KernelLoadDriver a !e)
+    (kld-blob ((d a) (id int)) -> (pair KernelBlob a) !e)
+    (kld-fingerprint ((d a) (cfg KernelLoadConfig)) -> (pair str a) !e)
+    (kld-lock ((d a) (path str)) -> (pair int a) !e)
+    (kld-unlock ((d a) (token int)) -> (pair bool a) !e)
+    (kld-cache-verified ((d a) (so str) (sha str)) -> (pair i64 a) !e)
+    (kld-temp-token ((d a)) -> (pair str a) !e)
+    (kld-path-exists ((d a) (path str)) -> (pair bool a) !e)
+    (kld-write-exclusive ((d a) (path str) (bytes str)) -> (pair bool a) !e)
+    (kld-run ((d a) (argv (list str)) (seconds i64)) -> (pair i64 a) !e)
+    (kld-file-sha ((d a) (path str)) -> (pair str a) !e)
+    (kld-rename ((d a) (old str) (new str)) -> (pair bool a) !e)
+    (kld-unlink ((d a) (path str)) -> (pair bool a) !e)
+    (kld-dlopen ((d a) (path str)) -> (pair int a) !e)
+    (kld-dlsym ((d a) (handle int) (symbol str)) -> (pair int a) !e)
+    (kld-dlclose ((d a) (handle int)) -> (pair bool a) !e)
+    (kld-call-arity ((d a) (entry int)) -> (pair i64 a) !e)
+    (kld-ptx-load ((d a) (name str) (bytes str) (dyn i64)) -> (pair PtxModule a) !e)
+    (kld-ptx-prepare-smem ((d a) (entry int) (dyn i64)) -> (pair bool a) !e)
+    (kld-ptx-unload ((d a) (handle int)) -> (pair bool a) !e))
+
+  ;; Safe defaults; the host refreshes the real fingerprint on every load, including hits.
+  (def kernel-load-config ((dir str) (compiler str) (fingerprint str) (isa str)) -> KernelLoadConfig
+    (make-kernelloadconfig dir compiler (cat (parent-path compiler) "/alien-compiler")
+                          fingerprint isa "-O2" 4096 4194304 30))
+  ;; Parent of an absolute file path, without consulting the filesystem.
+  (def- parent-path ((p str)) -> str (parent-loop p (fx- (len p) 1)))
+  ;; Backward scan costs one pass over the path.
+  (def- parent-loop ((p str) (i i64)) -> str
+    (cond ((fx<= i 0) "/") ((fx= (byte p i) 47) (sub p 0 i)) (t (parent-loop p (fx- i 1)))))
+  ;; Empty table reserves id zero forever.
+  (def kernel-table-empty () -> KernelTable (make-kerneltable (map) (map) (map) 1 0))
+  ;; Generation-exact live lookup.
+  (def kernel-table-find ((table KernelTable) (id i64)) -> (? LoadedKernel)
+    (if (fx<= id 0) nil
+      (let ((value (get (kerneltable-kernels table) id)))
+        (if (and (not (null value)) (fx= (loadedkernel-id value) id)) value nil))))
+  ;; Payload reply.
+  (def (kernel-load-reply a) ((o (KernelLoadOutcome a))) -> str
+    (if (kernelloadoutcome-ok o) (cat "OK " (str (kernelloadoutcome-kid o)))
+      (cat "ERR " (kernelloadoutcome-code o) " " (kernelloadoutcome-message o))))
+  ;; V1 framing.
+  (def (kernel-load-wire-reply a) ((o (KernelLoadOutcome a)) (id int)) -> str
+    (if (kernelloadoutcome-ok o) (cat "OK " (str id) " " (str (kernelloadoutcome-kid o)) "\n")
+      (cat "ERR " (str id) " 0 " (kernelloadoutcome-code o) " " (kernelloadoutcome-message o) "\n")))
+  ;; Diagnostic cleaning is linear and capped.
+  (def- clean-message ((s str) (i i64) (acc (list str))) -> str
+    (if (or (fx>= i (len s)) (fx>= i 220)) (string-join (reverse acc) "")
+      (let ((b (byte s i)))
+        (clean-message s (fx+ i 1) (cons (if (or (fx< b 32) (fx= b 127)) " " (sub s i (fx+ i 1))) acc)))))
+  ;; Failure preserves all legitimately acquired ownership.
+  (def- (failed a) ((code str) (message str) (table KernelTable) (d a)) -> (KernelLoadOutcome a)
+    (make-kernelloadoutcome nil 0 code (clean-message message 0 nil) table d))
+  ;; Success returns the updated ownership state.
+  (def- (succeeded a) ((id i64) (table KernelTable) (d a)) -> (KernelLoadOutcome a)
+    (make-kernelloadoutcome t id "" "" table d))
+  ;; String membership is value-based.
+  (def- str-in ((s str) (xs (list str))) -> bool
+    (and (not (null xs)) (or (equal s (car xs)) (str-in s (cdr xs)))))
+  ;; Decimal integer with a bounded wire spelling.
+  (def- decimal ((s str)) -> (? int)
+    (if (or (fx= (len s) 0) (fx> (len s) 20))
+      nil
+      (let* ((neg (fx= (byte s 0) 45))
+             (i (if neg 1 0))
+             (v (digits s i 0)))
+        (cond
+          ((or (fx= i (len s)) (null v)) nil)
+          (neg (- 0 v))
+          (t v)))))
+  ;; Exact accumulation avoids overflow before checking the target range.
+  (def- digits ((s str) (i i64) (v int)) -> (? int)
+    (if (fx>= i (len s)) v
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57)) nil (digits s (fx+ i 1) (+ (* v 10) (fx- b 48)))))))
+  ;; All callers already checked u32 bounds before narrowing an exact integer.
+  (def- small ((v int)) -> i64 (if (fixnump v) v 0))
+  ;; C admits any non-empty name below 128 bytes; character grammar is not validated.
+  (def- name-ok ((s str)) -> bool
+    (and (fx> (len s) 0) (fx< (len s) 128)))
+  ;; Initial ASCII identifier byte.
+  (def- letter ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
+  ;; Parser failure shorthand.
+  (def- parse-err ((code str) (msg str)) -> (pair sym any)
+    (cons 'err (make-kernelloaderror code msg)))
+  ;; One alias token, including the exact single-colon constraint.
+  (def- parse-alias ((s str)) -> (? (pair i64 i64))
+    (let ((at (string-find s ":" 0)))
+      (if (or (fx<= at 0) (fx>= (string-find s ":" (fx+ at 1)) 0)) nil
+        (let ((a (decimal (sub s 0 at))) (b (decimal (sub s (fx+ at 1) (len s)))))
+          (if (or (null a) (null b) (< a 0) (>= a 64) (< b 0) (>= b 64) (= a b)) nil
+            (cons (small a) (small b)))))))
+  ;; Alias count is capped at 32. C admits repeated pairs.
+  (def- aliases-loop ((xs (list str)) (n i64) (acc (list (pair i64 i64)))) -> (? (list (pair i64 i64)))
+    (if (fx= n 0) (reverse acc)
+      (let ((a (parse-alias (car xs))))
+        (if (null a) nil (aliases-loop (cdr xs) (fx- n 1) (cons a acc))))))
+  ;; Parses the common wire grammar, including DYN_SMEM=0 on non-PTX refusal.
+  (def parse-kernel-load ((args (list str))) -> (pair sym any)
+    (let ((n (len args)))
+      (if (fx< n 8) (parse-err "ERR_PARSE" "bad KERNEL_LOAD args")
+        (let ((kind (nth 0 args)) (bx (decimal (nth 2 args))) (by (decimal (nth 3 args)))
+              (bz (decimal (nth 4 args))) (smem (decimal (nth 5 args))) (na (decimal (nth 6 args))))
+          (cond
+            ((or (not (str-in kind (list "aln" "ptx" "c11"))) (null bx) (null by) (null bz)
+                 (null smem) (null na) (< na 0) (> na 32)) (parse-err "ERR_PARSE" "bad KERNEL_LOAD args"))
+            ((and (not (= n (+ 8 na))) (not (= n (+ 9 na)))) (parse-err "ERR_PARSE" "bad KERNEL_LOAD args"))
+            (t (parse-tail args kind bx by bz smem (small na))))))))
+  ;; Drops a bounded prefix after the parser checked the token count.
+  (def- drop-tokens ((xs (list str)) (n i64)) -> (list str)
+    (if (fx= n 0) xs (drop-tokens (cdr xs) (fx- n 1))))
+  ;; Parser tail keeps dynamic-tail presence distinct from its numerical value.
+  (def- parse-tail ((a (list str)) (kind str) (bx int) (by int) (bz int) (sm int) (na i64)) -> (pair sym any)
+    (let* ((al (aliases-loop (drop-tokens a 7) na nil)) (has-dyn (fx= (len a) (fx+ na 9)))
+           (tail (if has-dyn (nth (fx+ na 8) a) "DYN_SMEM=0"))
+           (dyn (if (s/starts-with tail "DYN_SMEM=") (decimal (sub tail 9 (len tail))) nil))
+           (blob (decimal (nth (fx+ na 7) a))))
+      (cond
+        ((or (> bx 9223372036854775807) (< bx (- 0 9223372036854775808))
+             (> by 9223372036854775807) (< by (- 0 9223372036854775808))
+             (> bz 9223372036854775807) (< bz (- 0 9223372036854775808))
+             (> sm 9223372036854775807) (< sm (- 0 9223372036854775808))
+             (null dyn) (< dyn 0)) (parse-err "ERR_PARSE" "bad KERNEL_LOAD args"))
+        ((> dyn 4294967295) (parse-err "ERR_INVALID_ARG" "KERNEL_LOAD DYN_SMEM out of u32 range"))
+        ((and has-dyn (not (equal kind "ptx"))) (parse-err "ERR_UNSUPPORTED" "KERNEL_LOAD DYN_SMEM requires a PTX kernel"))
+        ((and (fx> na 0) (null al)) (parse-err "ERR_PARSE" "bad KERNEL_LOAD args"))
+        ((or (< bx 1) (> bx 4294967295) (< by 1) (> by 4294967295) (< bz 1) (> bz 4294967295)
+             (< sm 0) (> sm 4294967295))
+         (parse-err "ERR_INVALID_ARG" "KERNEL_LOAD dims or DYN_SMEM out of u32 range"))
+        ((or (null blob) (< blob 0) (> blob 18446744073709551615)) (parse-err "ERR_PARSE" "bad code blob_id"))
+        (t (cons 'ok (make-kernelrequest kind (nth 1 a) (small bx) (small by) (small bz) (small sm) (small dyn) al blob))))))
+  ;; Fields reaching filesystem or argv must not contain controls or NUL.
+  (def- field-ok ((s str) (cap i64)) -> bool
+    (and (fx> (len s) 0) (fx<= (len s) cap) (field-tail s 0)))
+  ;; Single linear field scan.
+  (def- field-tail ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 32) (not (fx= (byte s i) 127)) (field-tail s (fx+ i 1)))))
+  ;; Absolute cache directory with no ambiguous parent or empty components.
+  (def- config-ok ((c KernelLoadConfig)) -> bool
+    (let ((dir (kernelloadconfig-cache-dir c)))
+      (and (field-ok dir 3500) (s/starts-with dir "/") (not (equal dir "/"))
+           (not (s/ends-with dir "/")) (fx< (string-find dir "/.." 0) 0)
+           (fx< (string-find dir "//" 0) 0) (fx< (string-find dir "/./" 0) 0)
+           (field-ok (kernelloadconfig-compiler c) 3500) (s/starts-with (kernelloadconfig-compiler c) "/")
+           (field-ok (kernelloadconfig-native-compiler c) 3500) (s/starts-with (kernelloadconfig-native-compiler c) "/")
+           (field-ok (kernelloadconfig-compiler-fingerprint c) 1024) (field-ok (kernelloadconfig-host-isa c) 1024)
+           (str-in (kernelloadconfig-opt-level c) (list "-O1" "-O2" "-Os"))
+           (fx>= (kernelloadconfig-max-kernels c) 2) (fx<= (kernelloadconfig-max-kernels c) 4096)
+           (fx> (kernelloadconfig-max-aln-bytes c) 0) (fx<= (kernelloadconfig-max-aln-bytes c) 16777216)
+           (fx> (kernelloadconfig-compile-seconds c) 0) (fx<= (kernelloadconfig-compile-seconds c) 300))))
+  ;; Length-prefixing keeps all identity tuples unambiguous.
+  (def- key-field ((s str)) -> str (cat (str (len s)) ":" s "\n"))
+  ;; v2 invalidates every earlier cache object with unvalidated ABI/lifecycle.
+  (def kernel-cache-key ((c KernelLoadConfig) (kind str) (source str)) -> str
+    (s/bytes-to-hex (sha256 (cat "alien-kernel-cache-v2\n"
+      (key-field (kernelloadconfig-compiler-fingerprint c)) (key-field (kernelloadconfig-host-isa c))
+      (key-field (kernelloadconfig-opt-level c)) (key-field kind)
+      (key-field "block=6u32,ptr,i32,ptr:void;grid=5u32,ptr,i32,ptr:void;nparams=:i32;shutdown-v1")
+      (key-field (s/bytes-to-hex (sha256 source)))))))
+  ;; ASCII case folding applies to parsed symbols, not strings, comments or source substrings.
+  (def- lower ((s str)) -> str (lower-loop s 0 nil))
+  ;; Case folding is linear in symbol length.
+  (def- lower-loop ((s str) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len s)) (string-join (reverse acc) "")
+      (let ((b (byte s i))) (lower-loop s (fx+ i 1)
+        (cons (if (and (fx>= b 65) (fx<= b 90)) (bytes-byte (fx+ b 32)) (sub s i (fx+ i 1))) acc)))))
+  ;; Parsed symbol comparison, never coerces strings into symbols.
+  (def- symbol-is ((x any) (name str)) -> bool (and (symbolp x) (equal (lower (str x)) name)))
+  ;; Proper-list check prevents malformed dotted declarations from trapping in len/nth.
+  (def- proper ((x any)) -> bool (or (null x) (and (pairp x) (proper (cdr x)))))
+  ;; Parameter names are irrelevant, types and counts are exact.
+  (def- parameter-types ((ps any) (types (list str))) -> bool
+    (if (null types) (null ps)
+      (and (pairp ps) (proper (car ps)) (fx= (len (car ps)) 2) (symbolp (car (car ps)))
+           (symbol-is (nth 1 (car ps)) (car types)) (parameter-types (cdr ps) (cdr types)))))
+  ;; A declaration must have exactly name, target, parameters, arrow and result.
+  (def- export-valid ((f any) (types (list str)) (ret str)) -> bool
+    (and (proper f) (fx= (len f) 6) (symbolp (nth 2 f))
+         (parameter-types (nth 3 f) types) (symbol-is (nth 4 f) "->") (symbol-is (nth 5 f) ret)))
+  ;; A declaration head is an actual declaration only when its form carries arguments.
+  (def- decl-head ((x any)) -> bool
+    (and (pairp x) (proper x) (fx>= (len x) 2)
+      (or (symbol-is (car x) "export-c") (symbol-is (car x) "extern-c")
+          (symbol-is (car x) "defmacro") (symbol-is (car x) "macro")
+          (symbol-is (car x) "import") (symbol-is (car x) "module")
+          (symbol-is (car x) "include"))))
+  ;; Definition bodies cannot hide declaration-generating forms. Literal quoted data is not code.
+  (def- nested-declaration ((x any) (depth i64)) -> bool
+    (cond ((not (pairp x)) nil)
+          ((symbol-is (car x) "quote") nil)
+          ((fx>= depth 64) t)
+          ((decl-head x) t)
+          (t (or (nested-declaration (car x) (fx+ depth 1))
+                 (nested-in-list (cdr x) (fx+ depth 1))))))
+  ;; Each list element is checked as its own form, never the tail as one form.
+  ;; Depth tracks actual nesting only: siblings share depth, children add one.
+  (def- nested-in-list ((xs any) (depth i64)) -> bool
+    (cond ((not (pairp xs)) nil)
+          ((fx>= depth 64) t)
+          (t (or (nested-declaration (car xs) depth)
+                 (nested-in-list (cdr xs) depth)))))
+  ;; Only direct definitions and exports are accepted. This is an ABI format, not a sandbox.
+  ;; Reject macro/module/import wrappers that could synthesize an unchecked export later.
+  (def- declarations ((forms any) (exports (map str bool))) -> (? str)
+    (cond
+      ((null forms) (if (and (has exports "alien_kernel_block") (has exports "alien_kernel_nparams")) nil
+                     "Alien kernel must export block and nparams exactly once"))
+      ((or (not (pairp forms)) (not (proper (car forms))) (null (car forms))) "invalid kernel declaration")
+      (t (let ((f (car forms)))
+        (cond
+          ((or (symbol-is (car f) "def") (symbol-is (car f) "def-"))
+           (if (nested-declaration (drop-tokens f 3) 0) "nested kernel declaration exceeds depth 64" (declarations (cdr forms) exports)))
+          ((symbol-is (car f) "export-c")
+           (let ((name (if (and (fx>= (len f) 2) (stringp (nth 1 f))) (nth 1 f) "")))
+             (cond
+               ((has exports name) "duplicate kernel export")
+               ((equal name "alien_kernel_block")
+                (if (export-valid f (list "u32" "u32" "u32" "u32" "u32" "u32" "c-ptr" "i32" "c-ptr") "void")
+                  (declarations (cdr forms) (put exports name t)) "invalid alien_kernel_block signature"))
+               ((equal name "alien_kernel_nparams")
+                (if (export-valid f nil "i32") (declarations (cdr forms) (put exports name t)) "invalid alien_kernel_nparams signature"))
+               ((equal name "alien_kernel_grid")
+                (if (export-valid f (list "u32" "u32" "u32" "u32" "u32" "c-ptr" "i32" "c-ptr") "void")
+                  (declarations (cdr forms) (put exports name t)) "invalid alien_kernel_grid signature"))
+               (t "kernel export outside the launch ABI"))))
+          (t "kernel source permits only direct def and export-c declarations"))))))
+  ;; Bounded source validation is identical for both entry points and precedes dedup/cache.
+  (def kernel-source-error ((c KernelLoadConfig) (source str)) -> (? str)
+    (cond
+      ((fx= (len source) 0) "empty Alien kernel source")
+      ((or (fx> (len source) 16777216) (fx> (len source) (kernelloadconfig-max-aln-bytes c))) "Alien kernel source is too large")
+      ((fx>= (bytes-find-byte source 0 0) 0) "Alien kernel source contains a NUL byte")
+      (t (let ((parsed (try-parse-lisp source)))
+        (if (eq (at parsed 0) 'ok) (declarations (at parsed 1) (map)) "invalid Alien kernel syntax")))))
+  ;; Source is already validated; the optional grid export must also resolve at runtime.
+  (def- declares-grid ((forms any)) -> bool
+    (and (not (null forms))
+      (or (and (symbol-is (car (car forms)) "export-c") (equal (nth 1 (car forms)) "alien_kernel_grid"))
+          (declares-grid (cdr forms)))))
+  ;; Identity contains every static launch property. Dynamic PTX opt-in is monotonically raised.
+  (def- identity ((r KernelRequest) (sha str) (key str)) -> str
+    (cat (key-field (kernelrequest-kind r)) (key-field (kernelrequest-name r))
+         (key-field (str (list (kernelrequest-bx r) (kernelrequest-by r) (kernelrequest-bz r)
+                               (kernelrequest-smem r) (kernelrequest-aliases r)))) (key-field sha) (key-field key)))
+  ;; Preserve launch, alias and source metadata, not just the raw loaded entry pointer.
+  (def- loaded ((id i64) (r KernelRequest) (h int) (entry int) (grid int) (np i64)
+                (ident str) (sha str) (key str)) -> LoadedKernel
+    (make-loadedkernel id (kernelrequest-kind r) (kernelrequest-name r) h entry grid np
+      (kernelrequest-dyn-smem r) ident (kernelrequest-bx r) (kernelrequest-by r)
+      (kernelrequest-bz r) (kernelrequest-smem r) (kernelrequest-aliases r) sha key))
+  ;; Commit all three maps atomically in the immutable snapshot.
+  (def- commit ((table KernelTable) (k LoadedKernel)) -> KernelTable
+    (make-kerneltable (put (kerneltable-kernels table) (loadedkernel-id k) k)
+      (put (kerneltable-index table) (loadedkernel-identity k) (loadedkernel-id k))
+      (put (kerneltable-refs table) (loadedkernel-id k) 1) (fx+ (loadedkernel-id k) 1) (kerneltable-temp-seq table)))
+  ;; Each dedup result owns a reference, so one free cannot invalidate another caller.
+  (def- retain ((table KernelTable) (id i64)) -> KernelTable
+    (kerneltable-with-refs table (put (kerneltable-refs table) id (fx+ (get-or (kerneltable-refs table) id 0) 1))))
+  ;; Cleanup is unconditional for owned temp names only, never a stale preexisting file.
+  (def- (cleanup a !e :where (KernelLoadDriver a !e)) ((d a) (paths (list str))) -> a !e
+    (if (null paths) d (cleanup (cdr (kld-unlink d (car paths))) (cdr paths))))
+  ;; Compiler result, retaining state across publication failures.
+  (struct (Cached a) (handle int) (message str) (table KernelTable) (driver a))
+  ;; Random token alphabet excludes path separators and limits filename length.
+  (def- token-ok ((s str) (i i64)) -> bool
+    (and (fx> (len s) 0) (fx<= (len s) 64)
+      (or (fx>= i (len s)) (let ((b (byte s i)))
+        (and (or (letter b) (and (fx>= b 48) (fx<= b 57)) (fx= b 45)) (token-ok s (fx+ i 1)))))))
+  ;; Exclusive source creation reserves the attempt. All attempt files are deleted afterward.
+  (def- (compile-miss a !e :where (KernelLoadDriver a !e))
+    ((d a) (c KernelLoadConfig) (table KernelTable) (source str) (so str) (sha str)) -> (Cached a) !e
+    (let* ((seq (fx+ (kerneltable-temp-seq table) 1)) (tb (kerneltable-with-temp-seq table seq)) (tok (kld-temp-token d)))
+      (if (not (token-ok (car tok) 0)) (make-cached 0 "invalid kernel temp token" tb (cdr tok))
+        (let* ((base (cat (kernelloadconfig-cache-dir c) "/.tmp_" (car tok) "_" (str seq)))
+               (src (cat base ".aln")) (out (cat base ".so")) (side (cat base ".sha"))
+               (w (kld-write-exclusive (cdr tok) src source)))
+          (if (not (car w)) (make-cached 0 "exclusive kernel source write failed" tb (cdr w))
+            (let* ((out-exists (kld-path-exists (cdr w) out)) (side-exists (kld-path-exists (cdr out-exists) side))
+                   (obj-exists (kld-path-exists (cdr side-exists) (cat out ".o"))))
+              (if (or (car out-exists) (car side-exists) (car obj-exists))
+                (make-cached 0 "stale temporary kernel output" tb (cleanup (cdr obj-exists) (list src)))
+                (compile-owned (cdr obj-exists) c tb src out side so sha))))))))
+  ;; Only this branch owns output names, so failures always remove all attempt files.
+  (def- (compile-owned a !e :where (KernelLoadDriver a !e))
+    ((d a) (c KernelLoadConfig) (tb KernelTable) (src str) (out str) (side str) (so str) (sha str)) -> (Cached a) !e
+    (let* ((run (kld-run d (list (kernelloadconfig-compiler c) (kernelloadconfig-opt-level c)
+                 "--compiler" (kernelloadconfig-native-compiler c) "--lib" "--caps" "ffi"
+                 "--strict-c-abi" "--no-macro-cache" "--file" src "--link-shared" out)
+                 (kernelloadconfig-compile-seconds c)))
+           ((fp (pair str a)) (if (fx= (car run) 0) (kld-fingerprint (cdr run) c) (cons "" (cdr run))))
+           (result (cond
+             ((not (fx= (car run) 0)) (make-cached 0 (if (fx= (car run) 124) "Alien kernel compile timed out" "Alien kernel compile failed") tb (cdr run)))
+             ((or (equal (car fp) "") (not (equal (car fp) (kernelloadconfig-compiler-fingerprint c))))
+              (make-cached 0 "kernel toolchain changed during compilation" tb (cdr fp)))
+             (t (publish (cdr fp) tb src out side so sha)))))
+      (make-cached (cached-handle result) (cached-message result) tb
+        (cleanup (cached-driver result) (list side out (cat out ".o") src)))))
+  ;; Revalidate the published object after rename, never trust just the compiler exit code.
+  (def- (publish a !e :where (KernelLoadDriver a !e))
+    ((d a) (table KernelTable) (src str) (out str) (side str) (so str) (sha str)) -> (Cached a) !e
+    (let ((hash (kld-file-sha d out)))
+      (if (not (fx= (len (car hash)) 64)) (make-cached 0 "compiled kernel digest failed" table (cdr hash))
+        (let ((w (kld-write-exclusive (cdr hash) side (cat (car hash) "\n"))))
+          (if (not (car w)) (make-cached 0 "kernel sidecar write failed" table (cdr w))
+            (let ((m (kld-rename (cdr w) out so)))
+              (if (not (car m)) (make-cached 0 "kernel object publication failed" table (cdr m))
+                (let ((s (kld-rename (cdr m) side sha)))
+                  (if (not (car s)) (make-cached 0 "kernel sidecar publication failed" table (cdr s))
+                    (let ((v (kld-cache-verified (cdr s) so sha)))
+                      (make-cached (if (fx= (car v) 1) -1 0) "published kernel verification failed" table (cdr v))))))))))))
+  ;; The cache lock spans verification, compilation and descriptor-based loading.
+  (def- (cached-load a !e :where (KernelLoadDriver a !e))
+    ((d a) (c KernelLoadConfig) (table KernelTable) (source str) (key str)) -> (Cached a) !e
+    (let* ((base (cat (kernelloadconfig-cache-dir c) "/k_" key)) (so (cat base ".so")) (sha (cat base ".sha"))
+           (lock (kld-lock d (cat (kernelloadconfig-cache-dir c) "/.compile.lock"))))
+      (if (= (car lock) 0) (make-cached 0 "failed to lock secure kernel cache" table (cdr lock))
+        (let* ((v (kld-cache-verified (cdr lock) so sha))
+               (ready (cond ((fx< (car v) 0) (make-cached 0 "insecure kernel cache object" table (cdr v)))
+                            ((fx= (car v) 1) (make-cached -1 "" table (cdr v)))
+                            (t (compile-miss (cdr v) c table source so sha))))
+               ((o (pair int a)) (if (= (cached-handle ready) -1) (kld-dlopen (cached-driver ready) so) (cons 0 (cached-driver ready))))
+               (u (kld-unlock (cdr o) (car lock))))
+          (make-cached (car o) (if (= (cached-handle ready) -1) "dlopen of verified kernel failed" (cached-message ready))
+                       (cached-table ready) (cdr u))))))
+  ;; Full ABI was parsed before compilation and cache lookup. Missing symbols are still refused.
+  (def- (finish a !e :where (KernelLoadDriver a !e))
+    ((d a) (table KernelTable) (r KernelRequest) (ident str) (h int) (grid-required bool) (sha str) (key str)) -> (KernelLoadOutcome a) !e
+    (let* ((b (kld-dlsym d h "alien_kernel_block")) (n (kld-dlsym (cdr b) h "alien_kernel_nparams"))
+           (g (kld-dlsym (cdr n) h "alien_kernel_grid"))
+           ((arity (pair i64 a)) (if (or (= (car b) 0) (= (car n) 0)) (cons -1 (cdr g)) (kld-call-arity (cdr g) (car n)))))
+      (if (or (= (car b) 0) (= (car n) 0) (and grid-required (= (car g) 0)) (fx< (car arity) 0) (fx> (car arity) 64))
+        (failed "ERR_COMPILE" "invalid Alien kernel exports or parameter count" table (cdr (kld-dlclose (cdr arity) h)))
+        (let ((id (kerneltable-next-id table)))
+          (succeeded id (commit table (loaded id r h (car b) (car g) (car arity) ident sha key)) (cdr arity))))))
+  ;; Applies PTX opt-in before returning either a new or deduplicated module.
+  (def- (ptx-hit a !e :where (KernelLoadDriver a !e))
+    ((d a) (table KernelTable) (r KernelRequest) (k LoadedKernel)) -> (KernelLoadOutcome a) !e
+    (let ((dyn (kernelrequest-dyn-smem r)))
+      (if (fx<= dyn (loadedkernel-dyn-smem k)) (succeeded (loadedkernel-id k) (retain table (loadedkernel-id k)) d)
+        (let ((p (kld-ptx-prepare-smem d (loadedkernel-entry k) dyn)))
+          (if (not (car p)) (failed "ERR_COMPILE" "PTX dynamic shared memory preparation failed" table (cdr p))
+            (succeeded (loadedkernel-id k) (retain (kerneltable-with-kernels table
+              (put (kerneltable-kernels table) (loadedkernel-id k) (loadedkernel-with-dyn-smem k dyn))) (loadedkernel-id k)) (cdr p)))))))
+  ;; Invalid PTX results return partial module ownership to the driver immediately.
+  (def- (ptx-load a !e :where (KernelLoadDriver a !e))
+    ((d a) (table KernelTable) (r KernelRequest) (bytes str) (ident str) (sha str)) -> (KernelLoadOutcome a) !e
+    (let* ((p (kld-ptx-load d (kernelrequest-name r) bytes (kernelrequest-dyn-smem r))) (m (car p)))
+      (if (or (= (ptxmodule-handle m) 0) (= (ptxmodule-entry m) 0) (fx< (ptxmodule-nparams m) 0) (fx> (ptxmodule-nparams m) 512))
+        (failed "ERR_COMPILE" (if (equal (ptxmodule-error m) "") "invalid PTX module" (ptxmodule-error m)) table
+                (if (= (ptxmodule-handle m) 0) (cdr p) (cdr (kld-ptx-unload (cdr p) (ptxmodule-handle m)))))
+        (let ((id (kerneltable-next-id table)))
+          (succeeded id (commit table (loaded id r (ptxmodule-handle m) (ptxmodule-entry m) 0 (ptxmodule-nparams m) ident sha "")) (cdr p))))))
+  ;; Session gates precede blob access. Capture applies only to PTX, matching C.
+  (def- gate ((c KernelLoadConfig) (s KernelSession) (r KernelRequest)) -> (? KernelLoadError)
+    (cond
+      ((kernelsession-poisoned s) (make-kernelloaderror "ERR_SESSION_POISONED" "session is poisoned"))
+      ((= (kernelsession-handle s) 0) (make-kernelloaderror "ERR_INVALID_ARG" "kernel load requires a live session handle"))
+      ((not (config-ok c)) (make-kernelloaderror "ERR_INTERNAL" "invalid kernel cache configuration"))
+      ((and (equal (kernelrequest-kind r) "ptx") (kernelsession-capturing s)) (make-kernelloaderror "ERR_CAPTURE" "cannot load PTX during capture"))
+      ((not (name-ok (kernelrequest-name r))) (make-kernelloaderror "ERR_INVALID" "invalid kernel_load args"))
+      ((equal (kernelrequest-kind r) "c11") (make-kernelloaderror "ERR_UNSUPPORTED" "KERNEL_LOAD c11 is not supported; send KERNEL_LOAD aln"))
+      ((and (equal (kernelrequest-kind r) "ptx") (not (and (equal (kernelsession-backend s) "cuda") (kernelsession-cuda-loaded s))))
+       (make-kernelloaderror "ERR_NO_CUDA" "PTX kernel requires CUDA"))
+      (t nil)))
+  ;; Direct requests round-trip through the exact parser, checking dimensions, aliases and ids.
+  (def- request-args ((r KernelRequest)) -> (list str)
+    (append (list (kernelrequest-kind r) (kernelrequest-name r) (str (kernelrequest-bx r)) (str (kernelrequest-by r))
+                  (str (kernelrequest-bz r)) (str (kernelrequest-smem r)) (str (len (kernelrequest-aliases r))))
+      (alias-strings (kernelrequest-aliases r)) (list (str (kernelrequest-blob-id r)))
+      (if (fx= (kernelrequest-dyn-smem r) 0) nil (list (cat "DYN_SMEM=" (str (kernelrequest-dyn-smem r)))))))
+  ;; Alias conversion preserves order and exact values.
+  (def- alias-strings ((xs (list (pair i64 i64)))) -> (list str)
+    (if (null xs) nil (cons (cat (str (car (car xs))) ":" (str (cdr (car xs)))) (alias-strings (cdr xs)))))
+  ;; Common validation dispatch used by both bytes and blob loads.
+  (def (kernel-load-bytes a !e :where (KernelLoadDriver a !e))
+    ((d a) (c KernelLoadConfig) (s KernelSession) (table KernelTable) (r KernelRequest) (bytes str)) -> (KernelLoadOutcome a) !e
+    (cond
+      ((kernelsession-poisoned s) (failed "ERR_SESSION_POISONED" "session is poisoned" table d))
+      ((= (kernelsession-handle s) 0) (failed "ERR_INVALID_ARG" "kernel load requires a live session handle" table d))
+      (t (let* ((args (request-args r)) (parsed (parse-kernel-load args)))
+        (if (eq (car parsed) 'err) (parse-failed d c s table args (cdr parsed))
+          (let ((g (gate c s r)))
+            (if (not (null g)) (failed (kernelloaderror-code g) (kernelloaderror-message g) table d)
+              (validated-load d c table r bytes))))))))
+  ;; Full size and ABI validation precedes fingerprinting and all cached/dedup returns.
+  (def- (validated-load a !e :where (KernelLoadDriver a !e)) ((d a) (c KernelLoadConfig) (table KernelTable) (r KernelRequest) (bytes str)) -> (KernelLoadOutcome a) !e
+    (let* ((aln (equal (kernelrequest-kind r) "aln"))
+           (err
+             (cond
+               (aln (kernel-source-error c bytes))
+               ((or (fx= (len bytes) 0) (fx> (len bytes) 16777216) (fx>= (bytes-find-byte bytes 0 0) 0))
+                "invalid PTX source")
+               (t nil))))
+      (if (not (null err)) (failed "ERR_COMPILE" err table d)
+        (let* (((fp (pair str a)) (if aln (kld-fingerprint d c) (cons "ptx" d)))
+               (c1 (kernelloadconfig-with-compiler-fingerprint c (car fp))))
+          (if (equal (car fp) "") (failed "ERR_COMPILE" "kernel toolchain fingerprint failed" table (cdr fp))
+            (dispatch (cdr fp) c1 table r bytes aln))))))
+  ;; O(1) bounded-depth map lookup, then capacity check before native work.
+  (def- (dispatch a !e :where (KernelLoadDriver a !e))
+    ((d a) (c KernelLoadConfig) (table KernelTable) (r KernelRequest) (bytes str) (aln bool)) -> (KernelLoadOutcome a) !e
+    (let* ((key (if aln (kernel-cache-key c "aln" bytes) ""))
+           (sha (s/bytes-to-hex (sha256 bytes))) (ident (identity r sha key)) (id (get (kerneltable-index table) ident))
+           (k (if (null id) nil (kernel-table-find table id))))
+      (cond
+        ((not (null k)) (if aln (succeeded (loadedkernel-id k) (retain table (loadedkernel-id k)) d) (ptx-hit d table r k)))
+        ((or (fx>= (len (kerneltable-kernels table)) (fx- (kernelloadconfig-max-kernels c) 1))
+             (fx>= (kerneltable-next-id table) 1152921504606846975)) (failed "ERR_LIMIT" "kernel table full or generation exhausted" table d))
+        (aln (let ((o (cached-load d c table bytes key)))
+          (if (= (cached-handle o) 0) (failed "ERR_COMPILE" (cached-message o) (cached-table o) (cached-driver o))
+            (finish (cached-driver o) (cached-table o) r ident (cached-handle o) (declares-grid (at (try-parse-lisp bytes) 1)) sha key))))
+        (t (ptx-load d table r bytes ident sha)))))
+  ;; C defers only malformed blob ids until after PTX session policy. All other parse errors stay first.
+  (def- replace-token ((xs (list str)) (i i64)) -> (list str)
+    (if (null xs) nil (cons (if (fx= i 0) "1" (car xs)) (replace-token (cdr xs) (fx- i 1)))))
+  ;; The substituted token is used only for policy, never for blob access or loading.
+  (def- blob-policy ((c KernelLoadConfig) (s KernelSession) (args (list str))) -> (? KernelLoadError)
+    (if (or (fx< (len args) 8) (not (equal (car args) "ptx"))) nil
+      (let ((na (decimal (nth 6 args))))
+        (if (or (null na) (< na 0) (> na 32) (fx>= (fx+ (small na) 7) (len args))) nil
+          (let ((p (parse-kernel-load (replace-token args (fx+ (small na) 7)))))
+            (if (eq (car p) 'ok) (gate c s (cdr p)) nil))))))
+  ;; Both entry points preserve C's malformed-blob/PTX error-code precedence.
+  (def- (parse-failed a) ((d a) (c KernelLoadConfig) (s KernelSession) (table KernelTable)
+                         (args (list str)) (err KernelLoadError)) -> (KernelLoadOutcome a)
+    (let ((g (blob-policy c s args)))
+      (failed (if (null g) (kernelloaderror-code err) (kernelloaderror-code g))
+        (if (null g) (kernelloaderror-message err) (kernelloaderror-message g)) table d)))
+  ;; Wire entry; poisoning and zero handle have established precedence.
+  (def (kernel-load a !e :where (KernelLoadDriver a !e))
+    ((d a) (c KernelLoadConfig) (s KernelSession) (table KernelTable) (args (list str))) -> (KernelLoadOutcome a) !e
+    (cond
+      ((kernelsession-poisoned s) (failed "ERR_SESSION_POISONED" "session is poisoned" table d))
+      ((= (kernelsession-handle s) 0) (failed "ERR_INVALID_ARG" "kernel load requires a live session handle" table d))
+      (t (let ((p (parse-kernel-load args)))
+        (if (eq (car p) 'err) (parse-failed d c s table args (cdr p))
+          (let* ((r (cdr p)) (g (gate c s r)))
+            (if (not (null g)) (failed (kernelloaderror-code g) (kernelloaderror-message g) table d)
+              (let* ((b (kld-blob d (kernelrequest-blob-id r))) (blob (car b)))
+                (cond ((fx= (kernelblob-status blob) 1) (failed "ERR_INVALID_ARG" "unknown code blob_id" table (cdr b)))
+                      ((not (fx= (kernelblob-status blob) 0)) (failed "ERR_IO" "failed to read code blob" table (cdr b)))
+                      (t (kernel-load-bytes (cdr b) c s table r (kernelblob-bytes blob))))))))))))
+  ;; Free decrements refcounts; only the final generation-exact owner may unload.
+  ;; A busy shutdown keeps the table/driver ownership intact for a later retry.
+  (def (kernel-free a !e :where (KernelLoadDriver a !e))
+    ((d a) (table KernelTable) (id i64)) -> (KernelLoadOutcome a) !e
+    (let ((k (kernel-table-find table id)) (refs (get-or (kerneltable-refs table) id 0)))
+      (cond
+        ((or (null k) (fx<= refs 0)) (failed "ERR_INVALID_ARG" "unknown or stale kernel id" table d))
+        ((fx> refs 1) (succeeded id (kerneltable-with-refs table (put (kerneltable-refs table) id (fx- refs 1))) d))
+        (t (let ((closed (if (equal (loadedkernel-kind k) "ptx") (kld-ptx-unload d (loadedkernel-handle k)) (kld-dlclose d (loadedkernel-handle k)))))
+          (if (not (car closed)) (failed "ERR_BUSY" "kernel workers must detach before shutdown" table (cdr closed))
+            (succeeded id (make-kerneltable (del (kerneltable-kernels table) id) (del (kerneltable-index table) (loadedkernel-identity k))
+              (del (kerneltable-refs table) id) (kerneltable-next-id table) (kerneltable-temp-seq table)) (cdr closed))))))))
+  ;; Close owns every reference, but cannot discard a handle whose shutdown is still busy.
+  (def (kernel-table-close a !e :where (KernelLoadDriver a !e))
+    ((d a) (table KernelTable)) -> (pair KernelTable a) !e
+    (close-ids d table (map-keys (kerneltable-kernels table))))
+  ;; Session teardown is linear in live entries, each unloaded exactly once.
+  (def- (close-ids a !e :where (KernelLoadDriver a !e))
+    ((d a) (table KernelTable) (ids (list i64))) -> (pair KernelTable a) !e
+    (if (null ids) (cons table d)
+      (let* ((id (car ids)) (one (kerneltable-with-refs table (put (kerneltable-refs table) id 1)))
+             (f (kernel-free d one id)))
+        (close-ids (kernelloadoutcome-driver f)
+          (if (kernelloadoutcome-ok f) (kernelloadoutcome-table f) table) (cdr ids))))))

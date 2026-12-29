@@ -1,0 +1,53 @@
+;;; Pure-Alien pthread entry for the real host loader stress. Each thread has its own
+;;; cache inode and driver, and uses production lock/verify/open/close operations.
+(import submods_kernel_load :as k)
+(import submods_kernel_load_host :as h)
+;; Executes one block with a live argument record and frees all scratch buffers.
+(def- execute ((entry int)) -> bool !ffi
+  (let* ((record (ffi-alloc-buf 64)) (data (ffi-alloc-buf 64)) (err (ffi-alloc-buf 8)))
+    (ffi-write-ptr record 8 data)
+    (call-c-fn (c-fn (u32 u32 u32 u32 u32 u32 c-ptr i32 c-ptr) -> void) entry 1 0 0 1 1 1 record 1 err)
+    (let ((ok (= (ffi-read-i64 data 0) 42)))
+      (ffi-free-buf err 8) (ffi-free-buf data 64) (ffi-free-buf record 64) ok)))
+;; A full native lifetime, with descriptor and pthread-key cleanup on every iteration.
+(def- cycles ((d h/HostKernelDriver) (dir str) (i i64)) -> i64 (!fs !fs-ro !exec !ffi !try)
+  (if (fx= i 100) i
+    (let* ((lock (k/kld-lock d (cat dir "/.compile.lock")))
+           (v (k/kld-cache-verified (cdr lock) (cat dir "/kernel.so") (cat dir "/kernel.sha")))
+           (o (k/kld-dlopen (cdr v) (cat dir "/kernel.so"))) (u (k/kld-unlock (cdr o) (car lock)))
+           (sym (k/kld-dlsym (cdr u) (car o) "alien_kernel_block"))
+           (ok (and (> (car lock) 0) (fx= (car v) 1) (> (car o) 0) (> (car sym) 0) (execute (car sym))))
+           (closed (k/kld-dlclose (cdr sym) (car o))))
+      (if (and ok (car closed)) (cycles (cdr closed) dir (fx+ i 1)) -1))))
+;; Callback result is stored before returning, so the caller checks more than pthread_join.
+(def worker ((p int)) -> int (!fs !fs-ro !exec !ffi !try)
+  (let* ((name (ffi-read-cstr (ffi-read-ptr p 0) 4096))
+         (dir (if (null name) (error "missing thread directory") name))
+         (n (cycles (h/host-kernel-driver) dir 0)))
+    (ffi-write-i64 p 8 n) 0))
+(export-c "kernel_worker" worker ((p c-ptr)) -> c-ptr)
+(extern-c pause "usleep" ((n u32)) -> i32)
+;; Holds a real kernel TLS attachment until the owning thread is told to detach.
+(def- wait-release ((p int) (left i64)) -> bool !ffi
+  (cond ((= (ffi-read-i64 p 24) 1) t) ((fx= left 0) nil)
+    (t (progn (pause 1000) (wait-release p (fx- left 1))))))
+;; Separate callback makes the real shutdown-busy contract observable after a launch.
+(def held-worker ((p int)) -> int !ffi
+  (if (execute (ffi-read-ptr p 0)) (ffi-write-i64 p 16 1) (ffi-write-i64 p 16 -1))
+  (if (wait-release p 10000)
+    (ffi-write-i64 p 32 (if (fx= (call-c-fn (c-fn () -> i32) (ffi-read-ptr p 8)) 0) 1 -1))
+    (ffi-write-i64 p 32 -1))
+  0)
+(export-c "kernel_attacher" held-worker ((p c-ptr)) -> c-ptr)
+;; Holds the per-key cache lock briefly so a concurrent loader must block, then releases it.
+(def lock-holder ((p int)) -> int (!fs !fs-ro !exec !ffi !try)
+  (let* ((name (ffi-read-cstr (ffi-read-ptr p 0) 4096))
+         (dir (if (null name) (error "missing lock holder directory") name))
+         (lock (k/kld-lock (h/host-kernel-driver) (cat dir "/.compile.lock"))))
+    (ffi-write-i64 p 16 (car lock))
+    (ffi-write-i64 p 24 (if (> (car lock) 0) 1 -1))
+    (pause 200000)
+    (let ((u (k/kld-unlock (cdr lock) (car lock))))
+      (ffi-write-i64 p 32 (if (car u) 1 -1)))
+    0))
+(export-c "kernel_lock_holder" lock-holder ((p c-ptr)) -> c-ptr)
