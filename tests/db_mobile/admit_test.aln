@@ -1121,9 +1121,77 @@
             (ad/make-normaldecision nil (stage 2 110 3 111)))
        (err= (ad/admit-normal-frame (stage 1 100 2 99) 10) 5)))
 
+;; Group 15: the largest frame of 3.5 MiB is admitted everywhere and one byte more nowhere. Negative
+;; sizes and counts are bad input (5): they never enter a ledger or pass for another error.
+(def- g-exact-limits () -> bool
+  (let* ((mx (dbt/DB-U60-MAX)) (rot (ad/ADMIT-ROTATION-OVERHEAD)) (free 100000000) (top 3670016)
+         (sl (ad/storage-ledger-empty 1000)) (left (fx- free (fx+ (fx+ top 1000) rot)))
+         (hl (ad/make-heapledger 1000 0 0 0 0 0 0 0)) (st0 (stage 0 0 0 0)))
+    (and
+      (ok= (ad/admit-frame-storage sl free top 1000) left)
+      (ok= (ad/admit-rebuild-migration hl sl free 1000 top 1000) left)
+      (res/ok-p (ad/ledger-stage-frame sl top 0)) (res/ok-p (ad/admit-stage-txn st0 top))
+      (res/ok-p (ad/admit-normal-frame st0 top))
+      ;; Bad input comes before the heap error (4) that a heap delta of 1001 bytes gives.
+      (err= (ad/admit-rebuild-migration hl sl free 1001 top 1000) 4)
+      (all-of (list (fx+ top 1) -1)
+        (lambda ((n i64)) -> bool
+          (and (err= (ad/admit-frame-storage sl free n 1000) 5)
+               (err= (ad/admit-rebuild-migration hl sl free 1001 n 1000) 5)
+               (err= (ad/ledger-stage-frame sl n 0) 5) (err= (ad/admit-stage-txn st0 n) 5)
+               (err= (ad/admit-normal-frame st0 n) 5))))
+      (limit-ledgers-ok) (limit-sizes-ok sl) (limit-stage-ok st0)
+      ;; Batch and delta sizes: exactly the threshold plus a batch fits an empty delta, a counter
+      ;; that overflows asks for a flush, and a negative number isn't taken for too large a batch.
+      (all-of (list (vec 0 0 4096 4194304 0 0 0) (vec 0 0 4097 0 1 0 0) (vec 0 0 0 4194305 0 1 0)
+                    (vec mx 0 1 0 0 0 2) (vec 0 mx 0 1 0 0 2)
+                    (vec -1 0 0 0 0 0 5) (vec 0 -1 0 0 0 0 5) (vec 0 0 -1 0 0 0 5)
+                    (vec 0 0 0 -1 0 0 5) (vec 0 0 1 0 -1 0 5) (vec 0 0 0 1 0 -1 5))
+        (lambda (row)
+          (let ((r (ad/admit-search-delta (at row 0) (at row 1) (at row 2) (at row 3) (at row 4)
+                                          (at row 5))))
+            (if (fx= (at row 6) 0) (ok= r (at row 2)) (err= r (at row 6)))))))))
+
+;; A valid ledger lists 1 to 16 logs and 1 to 448 segments, and no field of it is negative.
+(def- limit-ledgers-ok () -> bool
+  (all-of (list (vec 1 1 0 1) (vec 16 448 0 1) (vec 16 449 0 0) (vec 17 448 0 0) (vec 0 1 0 0)
+                (vec 1 0 0 0) (vec 1 1 -1 0))
+    (lambda (row)
+      (let ((sl (ad/make-storageledger 0 0 0 0 nil 0 0 1000 36 (at row 0) (at row 1) 0 nil 0
+                                       (at row 2))))
+        (fx= (ad/storage-reserve sl 0)
+             (if (fx= (at row 3) 1) (fx+ 1000 (ad/ADMIT-ROTATION-OVERHEAD)) -1))))))
+
+;; Zero is a legal size for each transition of ledger sl, and -1 is refused as bad input.
+(def- limit-sizes-ok ((sl ad/StorageLedger)) -> bool
+  (let-ok ((ck (ad/admit-start-ckpt sl 100000 0 1)))
+    (let ((both (lambda ((f (fn (i64) (res/Result ad/StorageLedger ad/AdmitErr)))) -> bool
+                  (and (res/ok-p (f 0)) (err= (f -1) 5)))))
+      (and (both (lambda ((n i64)) (ad/admit-start-ckpt sl 100000 n 1)))
+           (both (lambda ((n i64)) (ad/admit-start-ckpt sl 100000 0 (fx+ n 1))))
+           (both (lambda ((n i64)) (ad/ledger-stage-frame sl 0 n)))
+           (both (lambda ((n i64)) (ad/ledger-frame-appended sl n)))
+           (both (lambda ((n i64)) (ad/ledger-advance-durable-frontier sl n)))
+           (both (lambda ((n i64)) (ad/ledger-delete-obsolete sl n nil)))
+           (both (lambda ((n i64)) (ad/ledger-complete-ckpt ck 1 1 0 n 0)))
+           (both (lambda ((n i64)) (ad/ledger-complete-ckpt ck 1 1 0 0 n)))
+           (both (lambda ((n i64)) (ad/ledger-complete-ckpt-with-log ck 1 1 0 0 0 n)))
+           (fx= (ad/storage-reserve sl -1) -1) (err= (ad/admit-frame-storage sl 100000 0 -1) 5)
+           (ok= (ad/admit-open-mandatory-peak sl 100000 0 0) 29368)
+           (err= (ad/admit-open-mandatory-peak sl 100000 0 -1) 5)))))
+
+;; Every staged frame is also unflushed, and a queue without frames holds no bytes.
+(def- limit-stage-ok ((st0 ad/StageState)) -> bool
+  (and (res/ok-p (ad/admit-normal-frame (stage 2 100 2 100) 1))
+       (err= (ad/admit-normal-frame (stage 2 100 1 100) 1) 5)
+       (err= (ad/admit-stage-txn (stage 0 0 0 100) 1) 5)
+       (err= (ad/admit-stage-txn (stage 0 100 1 100) 1) 5)
+       (res/ok-p (ad/stage-published st0 0 0)) (err= (ad/stage-published st0 -1 0) 5)))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors g-storage-ledger g-ckpt-rotate g-heap-rebuild g-stage-normal-misc
                     g-frame-error-order g-stage-ledger-fields g-ledger-overflow
                     g-sync-heap-monotonic g-ledger-frame-limit g-search-add-limit
-                    g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes) 1))
+                    g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes
+                    g-exact-limits) 1))

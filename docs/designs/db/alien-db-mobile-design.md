@@ -81,7 +81,7 @@ App code (Swift/Kotlin/TS) calls an async typed API -> platform shell (`ext/db_m
 - **Data model & queries:**
   - `db.types` schemas (`i64`/`f64`/`bool`/`str`/`bytes`, nullable/limits, UTF-8 check, canonical `-0.0 -> +0.0`, `<= 2^31-1` rows/table, 61-bit PKs with `new-id`).
   - Single-table `db.aql` pipelines (`aql-pk`, `aql-pk-range`, `aql-idx-eq`, `aql-idx-range`, `aql-scan`, `filter`, `order-by`, `top-k`, `project`, finite aggregates) with pre-materialization byte-weighted work/heap budgets (`work-limit`), PK cursor pagination, and direct operator calls (avoiding `aql-run`).
-- **In-memory state & commit protocol:** Persistent `DbSnap` (visible rows), synced register store, immutable segments + deltas. Each transaction is exactly one `ADML` frame: stage (next LSN; beyond one transaction, staging is capped at 64 transactions or 4 MiB of frames, else `persist-backlog`) -> persist (append + mode-required flush) -> publish (`persisted(lsn)`). `flushed(f)` reports a contiguous durable frontier in boundary order; the engine holds `flushed(f)` until `f` is published.
+- **In-memory state & commit protocol:** Persistent `DbSnap` (visible rows), synced register store, immutable segments + deltas. Each transaction is exactly one `ADML` frame: stage (next LSN; beyond one transaction, staging is capped at 64 transactions or 4 MiB of frames, else `persist-backlog`) -> persist (append + mode-required flush) -> publish (`persisted(lsn)`). `flushed(f)` reports a contiguous durable frontier in boundary order; the engine holds `flushed(f)` until the append of `f` is acknowledged.
   Append/flush errors poison the handle (`unknown-outcome`); reopen recovers a legal prefix, then the app reads back before writing again.
 - **Durability modes (fixed at creation):**
   - `full`: `persisted` and `flushed` arrive as one report after the group-commit flush covering the frame, so publication and durability advance atomically.
@@ -130,6 +130,30 @@ App code (Swift/Kotlin/TS) calls an async typed API -> platform shell (`ext/db_m
   - This costs nothing per message or per sync. Flushing before every message that can carry a new version was the alternative: one flush per sync after new writes, a duty for every host, and no help for a version that a peer had already got from an older build. A clock jump at open would have to exceed the allowed skew of `24` hours.
   - Formats are unchanged and older builds accept such versions, since they use the id only to break ties. A version that an older build lost is safe too: its writer id was the replica id, which this build no longer uses for writes after an open. Every device of a group needs this build, though: one that still runs an older build can reuse a version after a crash of its own. Going back to an older build brings the defect back. The update repairs nothing: writes from before it that already share a version stay so, also when they have not met in a sync yet. Writing the whole row again repairs it when the writing device has seen the merged row.
 - **Row model & merge:** `cell` granularity (liveness register + per-column registers, `delete` writes `deleted` + `ERASED`) or `row` granularity (whole tuple). Total order `(version, rank, canonical_value)` makes deletes win ties; visible rows are complete and valid; v1 retains tombstones permanently.
+  - `canonical_value` breaks a tie only when version and rank are equal. Its bytes are part of the
+    format: every build must encode them the same way, or two devices keep different winners for one
+    tie, and their row digests, which hash the same bytes, never match. The encoder is
+    `push-canon-val!` in [`registers.aln`](../../../lib/db_mobile/registers.aln).
+  - Each value is a one-byte type tag and a payload. All multi-byte fields are **little-endian**:
+    - `null`: tag `0x00`, no payload.
+    - `int`: tag `0x01`, then 8 bytes, the signed 61-bit integer as a two's complement 64-bit word.
+    - `real`: tag `0x02`, then 8 bytes, the IEEE-754 binary64 bits, with `-0.0` written as `+0.0`.
+      Infinities and NaN are not valid in a row.
+    - `bool`: tag `0x03`, then `0x00` for false or `0x01` for true.
+    - `text`: tag `0x04`, a `u32` byte length, then the UTF-8 bytes.
+    - `bytes`: tag `0x05`, a `u32` byte length, then the bytes.
+  - Two encodings are compared as unsigned bytes from the first byte on, and the larger one wins.
+    So the tag decides first: `null < int < real < bool < text < bytes`. `ERASED` has no canonical
+    value; its rank is above that of every value.
+  - This is a fixed order, not a numeric or alphabetical one, because the low byte comes first.
+    Among integers `0 < 256 < 1 < -1`, among reals `0.0 < 2.0 < -2.0 < 1.0`, and among texts
+    `"b" < "aa"`, while a text of 256 bytes loses to one of 1 byte.
+  - A `row` table compares the whole tuple: a `u32` count of the non-key values without trailing
+    nulls, then the encoding of each in column order. The low byte of the count therefore decides
+    before any value does.
+  - A tag, a width, the byte order or the comparison can't change in place, since devices of one
+    group run different builds. `tests/db_mobile/registers_test.aln` pins the bytes, the digests and
+    the order.
 - **Reconciliation (`ADMC` v1):**
   - 120-bit SHA-256 row digests ordered by bijective `mix(pk)` inside a persistent radix fingerprint tree (leaf cap `64`). Stateless responder answers `roots`, `children`, `keys`, `rows`, `rows-for`, `push` (staging accepted rows via `sync-merge` and returning `again` until publication).
   - The receiver stores a row page as one log frame (registers plus visible rows) and returns that frame with its next message in one step response. It takes a whole page whenever its frame, step response and heap admission allow it.

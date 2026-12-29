@@ -1,6 +1,6 @@
 ;;; Cell row joins, validation, signed zero, and highest clock selection.
 (module step.registers_cells
-  (export g-bool-cell-tie g-byte-cell-tie g-cell-read-pk-limit g-cell-join-val g-join-one-sided-zero g-highest-hlc g-sparse-wide-rows g-bounds-and-errors)
+  (export g-bool-cell-tie g-byte-cell-tie g-cell-read-pk-limit g-cell-join-val g-join-one-sided-zero g-highest-hlc g-sparse-wide-rows g-bounds-and-errors wide-row-code)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
   (import db_mobile.registers :as rg)
@@ -166,7 +166,7 @@
     (if (null ids) (map) (put (same-cols cr (cdr ids)) (car ids) cr)))
 
   ;; Validate row pk of the wide table, whose keys run from 0 to 7, with the register cr for each id.
-  (def- wide-row-code ((pki i64) (req i64) (down bool) (alive bool) (pk i64) (cr rg/CellReg) (ids (list i64))) -> i64
+  (def wide-row-code ((pki i64) (req i64) (down bool) (alive bool) (pk i64) (cr rg/CellReg) (ids (list i64))) -> i64
     (let* ((v (rg/make-regver 100 1))
            (sc (dbt/make-tableschema 1 "wide" 1 (cat "c" (str pki)) (wide-cols 0 pki req) nil 'cell))
            (lims (vec-set (vec-make 12 (val/col-limit-bytes 8)) pki (val/col-limit-int-range 0 7)))

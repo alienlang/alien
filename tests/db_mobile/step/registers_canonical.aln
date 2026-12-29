@@ -1,0 +1,162 @@
+;;; Canonical value bytes, equal-version tie order, and exact version, key and cell limits.
+(module step.registers_canonical
+  (export g-canonical-bytes g-canonical-order g-exact-limits)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.registers :as rg)
+  (import step.registers_fixtures :only (all-of err= cell-of text-cell col-map alive-cells mk-tbl4))
+  (import step.registers_cells :only (wide-row-code))
+  (import step.registers_rows :only (alive-row rowgran-eq-p))
+
+  ;; A byte string from its byte values.
+  (def- bytes-of ((bs (list i64))) -> str
+    (if (null bs) "" (cat (bytes-byte (car bs)) (bytes-of (cdr bs)))))
+
+  ;; Row 5 of table 7 in the encoding under test: alive at (100, 1), with column 3 at that version.
+  (def- canon-row ((val rg/CellVal)) -> rg/CellRow
+    (let ((v (rg/make-regver 100 1)))
+      (alive-cells 5 v (col-map (list (cons 3 (rg/make-cellreg v val)))))))
+
+  ;; The digest input of canon-row before its value, byte by byte, with every integer little-endian.
+  (def- canon-row-head () -> str
+    (cat "RDGC"
+         (bytes-of (list 7 0 0 0 5 0 0 0 0 0 0 0 1 100 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0
+                         3 0 0 0 100 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0))))
+
+  ;; The first 120 bits of SHA-256 of msg as a digest, computed apart from the module under test.
+  (def- digest-of ((msg str)) -> rg/RowDigest
+    (let* ((h (sha256 msg)) (w1 (bytes-u32be-at h 4)))
+      (rg/make-rowdigest (fxor (fxshl (bytes-u32be-at h 0) 28) (fxshr w1 4))
+                         (fxor (fxshl (fxand w1 15) 56)
+                               (fxor (fxshl (bytes-u32be-at h 8) 24)
+                                     (fxshr (bytes-u32be-at h 12) 8))))))
+
+  ;; Group 14: the exact canonical bytes of each value type, as the design lists them, and the digest
+  ;; of a row that holds the value. The digests come from an independent SHA-256.
+  (def g-canonical-bytes () -> bool
+    (let* ((same (lambda ((d rg/RowDigest) (hi i64) (lo i64)) -> bool
+                   (rg/digest-eq d (rg/make-rowdigest hi lo))))
+           (ver (rg/make-regver 100 1))
+           (tuple (vec-set (vec (dbt/DbNull) (dbt/DbNull) (dbt/DbNull)) 1 (dbt/DbBool t))))
+      (and
+        (all-of
+          (list
+            (cons (dbt/DbNull) (cons (list 0) (cons 517443750654698853 570011483068160672)))
+            (cons (dbt/DbInt 1)
+                  (cons (list 1 1 0 0 0 0 0 0 0) (cons 985252396067840808 171747462960087169)))
+            (cons (dbt/DbInt 256)
+                  (cons (list 1 0 1 0 0 0 0 0 0) (cons 960773274562336701 450866995233163081)))
+            (cons (dbt/DbInt (dbt/DB-I61-MIN))
+                  (cons (list 1 0 0 0 0 0 0 0 240) (cons 766914057732469765 709679547924324739)))
+            (cons (dbt/DbReal 1.0)
+                  (cons (list 2 0 0 0 0 0 0 240 63) (cons 983049394519577538 1112708274928805345)))
+            (cons (dbt/DbReal (f64* -1.0 0.0))
+                  (cons (list 2 0 0 0 0 0 0 0 0) (cons 404615065078857103 150985462306815884)))
+            (cons (dbt/DbBool nil) (cons (list 3 0) (cons 438149567883336158 514999364244174179)))
+            (cons (dbt/DbBool t) (cons (list 3 1) (cons 399545592443022054 329469098354188458)))
+            (cons (dbt/DbText "hi")
+                  (cons (list 4 2 0 0 0 104 105) (cons 886371703297174241 719511246680608680)))
+            (cons (dbt/DbBytes (bytes-of (list 255 0)))
+                  (cons (list 5 2 0 0 0 255 0) (cons 814151770449684668 72468361364545362))))
+          (lambda (row)
+            (let ((d (rg/cell-row-digest 7 (canon-row (rg/CellValVal (car row)))))
+                  (canon (bytes-of (car (cdr row)))) (gold (cdr (cdr row))))
+              (and (same d (car gold) (cdr gold))
+                   (rg/digest-eq d (digest-of (cat (canon-row-head) (cat (bytes-byte 1) canon))))))))
+        ;; An erased cell is the single byte 0xFF where a value has 0x01 and its canonical bytes.
+        (same (rg/cell-row-digest 7 (canon-row (rg/CellValErased)))
+              882831308122482012 694315721814709928)
+        ;; A whole row counts its values without trailing nulls, and keeps the null before a value.
+        (same (rg/row-gran-digest 7 (alive-row 5 ver tuple)) 242321745454422275 577320654486102190))))
+
+  ;; True iff every value beats all values before it at an equal version, from either side of a join.
+  (def- ascending-p ((below (list dbt/DbVal)) (above (list dbt/DbVal))) -> bool
+    (or (null above)
+        (let* ((v (rg/make-regver 100 1)) (top (cell-of v (car above)))
+               (wins (lambda ((r rg/CellReg)) -> bool
+                       (rg/digest-eq (rg/cell-row-digest 7 (canon-row (rg/cellreg-val r)))
+                                     (rg/cell-row-digest 7 (canon-row (rg/cellreg-val top)))))))
+          (and (all-of below
+                 (lambda ((x dbt/DbVal)) -> bool
+                   (let ((low (cell-of v x)))
+                     (and (wins (rg/cell-reg-join low top)) (wins (rg/cell-reg-join top low))
+                          (not (wins low))))))
+               (ascending-p (cons (car above) below) (cdr above))))))
+
+  ;; Group 15: the winner of an equal-version tie. The type tag decides first, then unsigned bytes
+  ;; from the low end of a number or a length up, so 1 beats 256 and a text of 1 byte one of 256.
+  (def g-canonical-order () -> bool
+    (let* ((v (rg/make-regver 100 1)) (erased (rg/make-cellreg v (rg/CellValErased)))
+           (last (cell-of v (dbt/DbBytes (bytes-of (list 128)))))
+           (erased-p (lambda ((r rg/CellReg)) -> bool
+                       (match (rg/cellreg-val r) ((rg/CellValErased) t) (_ nil))))
+           (int-row (lambda ((n i64)) -> rg/RowGranRow (alive-row 5 v (vec (dbt/DbInt n)))))
+           (long (alive-row 5 v (vec-set (vec (dbt/DbText "a") (dbt/DbNull)) 1 (dbt/DbBool nil))))
+           (short (alive-row 5 v (vec (dbt/DbText "z")))))
+      (and (ascending-p nil
+             (list (dbt/DbNull)
+                   (dbt/DbInt 0) (dbt/DbInt (dbt/DB-I61-MIN))
+                   (dbt/DbInt 256) (dbt/DbInt 1) (dbt/DbInt -1)
+                   (dbt/DbReal 0.0) (dbt/DbReal 2.0) (dbt/DbReal -2.0) (dbt/DbReal 1.0)
+                   (dbt/DbBool nil) (dbt/DbBool t)
+                   (dbt/DbText "") (dbt/DbText (strbuf-to-str (push-xs (strbuf-new 256) 256)))
+                   (dbt/DbText "b") (dbt/DbText "c") (dbt/DbText "aa")
+                   (dbt/DbBytes "") (dbt/DbBytes (bytes-of (list 127)))
+                   (dbt/DbBytes (bytes-of (list 128)))))
+           (erased-p (rg/cell-reg-join erased last)) (erased-p (rg/cell-reg-join last erased))
+           ;; Whole rows: more values win before any value counts, then the values in column order.
+           (all-of (list (cons (int-row 256) (int-row 1)) (cons short long))
+             (lambda (row)
+               (and (rowgran-eq-p (rg/row-gran-join (car row) (cdr row)) (cdr row))
+                    (rowgran-eq-p (rg/row-gran-join (cdr row) (car row)) (cdr row))))))))
+
+  ;; Append n times the letter x.
+  (def- push-xs ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx= n 0) sb (push-xs (strbuf-push-byte! sb 120) (fx- n 1))))
+
+  ;; A cell-synced table (id in -9..9, flag: bool, score: f64, blob: at most 4 bytes), all nullable
+  ;; but the key.
+  (def- typed-table () -> val/MobileTable
+    (let* ((col (lambda ((nm str) (ty sym)) -> dbt/ColDef (dbt/make-coldef nm ty t "")))
+           (cols (list (dbt/make-coldef "id" 'i64 nil "") (col "flag" 'bool) (col "score" 'f64)
+                       (col "blob" 'bytes)))
+           (sc (dbt/make-tableschema 1 "typed" 1 "id" cols nil 'cell))
+           (lims (vec-set (vec-set (vec-make 4 (val/col-limit-none)) 0 (val/col-limit-int-range -9 9))
+                          3 (val/col-limit-bytes 4))))
+      (val/make-mobiletable sc (vec-set (vec-set (vec-set (vec 1 0 0 0) 1 2) 2 3) 3 4) lims
+                            (val/SyncCell) nil 0)))
+
+  ;; Group 16: exact limits of versions, key positions and typed cells, each beside its last legal
+  ;; value.
+  (def g-exact-limits () -> bool
+    (let* ((h (rg/make-hlc 1000 5)) (v (rg/make-regver 100 1)) (mx (dbt/DB-U60-MAX))
+           (ceil (fxshl (rg/HLC-CEILING-MS) 16)) (typed (typed-table))
+           (rows (mk-tbl4 (val/SyncRow) 'row))
+           (hi (alive-row 5 v (vec (dbt/DbText "hi")))))
+      (and
+        ;; Received versions, as a row's own, as a cell's in a deleted row and as a whole row's.
+        (all-of (list (vec 100 mx 0) (vec 100 1 0) (vec 100 0 5) (vec 100 -1 5) (vec 0 1 0)
+                      (vec -1 1 5) (vec (fx- ceil 1) 1 0) (vec ceil 1 5) (vec mx 1 5))
+          (lambda (row)
+            (let ((ver (rg/make-regver (at row 0) (at row 1))) (code (at row 2)))
+              (and (err= (rg/cell-row-validate typed (alive-cells 5 ver (map))) code)
+                   (fx= (wide-row-code 0 -1 nil nil 7 (text-cell ver "x") (list 60)) code)
+                   (err= (rg/row-gran-validate rows (rg/make-rowgranrow 5 ver (rg/RowRegDeleted)))
+                         code)))))
+        ;; A write needs a replica id from 1 on.
+        (all-of (list (cons 1 0) (cons 0 1) (cons -1 1) (cons (dbt/DB-I61-MIN) 1))
+          (lambda (row) (err= (rg/hlc-write-version h 1000 h nil (car row)) (cdr row))))
+        ;; The key is one of the 4 columns, so its index is at most 3.
+        (not (null (rg/row-gran-read-pk rows 3 hi))) (null (rg/row-gran-read-pk rows 4 hi))
+        (all-of (list (cons -9 0) (cons -10 5) (cons 9 0) (cons 10 5))
+          (lambda (row)
+            (err= (rg/cell-row-validate typed (alive-cells (car row) v (map))) (cdr row))))
+        ;; Column, value and result: finite reals, the column's own type and at most 4 bytes.
+        (all-of
+          (list (cons 2 (cons (dbt/DbBool t) 0)) (cons 3 (cons (dbt/DbBool t) 5))
+                (cons 3 (cons (dbt/DbReal 1.0) 0)) (cons 3 (cons (dbt/DbReal (f64/ 1.0 0.0)) 5))
+                (cons 3 (cons (dbt/DbReal (f64/ -1.0 0.0)) 5)) (cons 4 (cons (dbt/DbBytes "1234") 0))
+                (cons 4 (cons (dbt/DbBytes "12345") 5)) (cons 3 (cons (dbt/DbBytes "1234") 5)))
+          (lambda (row)
+            (let ((cols (col-map (list (cons (car row) (cell-of v (car (cdr row))))))))
+              (err= (rg/cell-row-validate typed (alive-cells 5 v cols)) (cdr (cdr row))))))))))
