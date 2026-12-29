@@ -46,7 +46,10 @@
           (t (join-lanes (cdr futs) (force (car futs)) out))))
   ;; The results at positions i..n-1.
   (def- (in-order a) ((out (map i64 a)) (i i64) (n i64)) -> (list a)
-    (if (fx>= i n) nil (cons (get out i) (in-order out (fx+ i 1) n))))
+    (cond
+      ((fx>= i n) nil)
+      ((has out i) (cons (get out i) (in-order out (fx+ i 1) n)))
+      (t (error (cat "DSP oracle missing result at index " (str i))))))
   ;; Evaluate `(relative-cost . thunk)` tasks on at most `width` threads and return every value in submission order.
   ;; The calling thread takes the costliest lane, as its larger nursery collects less often than a pool worker's. The
   ;; thunks are pure, so the values are those of a serial run, and an error still stops the suite.

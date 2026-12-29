@@ -124,7 +124,7 @@
     (let* ((source (bytes-ok (c11/emit-c11 p)))
            (cmd (append (list cc) flags (if (ir/kernel-fused (sc/program-kernel p)) (list "-mfma") nil)))
            (stem (sh/path-join dir (cat "c11-" (cr/sha256-hex (cat (format-sexp cmd) source))))) (src (cat stem ".c")) (obj (cat stem ".o")))
-      (write-file src source)
+      (if (and (sh/file-p obj) (fx> (or (sh/file-size obj) 0) 0)) nil (write-file src source))
       (cons obj (append cmd (list "-x" "c" "-c" src "-o" obj)))))
   ;; Fail with the compiler's diagnostics on a nonzero exit.
   (def- c11-ok ((rc i64) (diag str)) -> i64
@@ -132,7 +132,7 @@
   ;; Object of the emitted C11 of `p`, compiled unless this suite already built it in `dir`.
   (def c11-object ((dir str) (cc str) (flags (list str)) (p sc/Program)) -> str (!fs !fs-ro !exec)
     (let* ((job (c11-build dir cc flags p)) (obj (car job)))
-      (if (sh/file-p obj) nil
+      (if (and (sh/file-p obj) (fx> (or (sh/file-size obj) 0) 0)) nil
         (let ((r (sh/exec-cmd (cdr job) ""))) (c11-ok (at r 0) (at r 2))))
       obj))
   ;; A pooled C11 compile and its outcome, as handed to sh/run-parallel.

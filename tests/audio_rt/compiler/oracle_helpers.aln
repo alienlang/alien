@@ -180,21 +180,21 @@
   (def- vals-str ((xs (list i64)) (acc str)) -> str
     (if (null xs) acc (vals-str (cdr xs) (cat acc " " (str (car xs))))))
 
-  ;; Compile the shared x86-64 driver with the caller's generated offsets module.
+  ;; Build the argv list that compiles the shared x86-64 driver with the caller's generated offsets module.
   (def x64-driver-argv ((root str) (libdir str) (obj str)) -> (list str)
     (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
           "--lib-dir" libdir "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
           "--target" "x86-64-linux" "--file" (sh/path-join root "tests/audio_rt/oracle_x64_driver.aln")
           "--out-obj" obj))
 
-  ;; Materialize the actual header wrapper out of line with any caller-specific preinclude or sanitizer flags.
+  ;; Build the argv list that materializes the actual header wrapper out of line with any caller-specific preinclude or sanitizer flags.
   (def x64-wrapper-argv ((cc str) (root str) (obj str) (extra (list str))) -> (list str)
     (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
                   "-fno-fast-math" "-fno-math-errno" "-Dstatic=" "-Dinline="
                   (cat "-I" (sh/path-join root "ext/audio_rt")))
             (append extra (list "-include" "adsp_oracle_x64.h" "-x" "c" "-c" "/dev/null" "-o" obj))))
 
-  ;; Compile a freestanding AArch64 driver with its layout blob embedded.
+  ;; Build the argv list that compiles a freestanding AArch64 driver with its layout blob embedded.
   (def a64-driver-argv ((root str) (source str) (blob str) (obj str)) -> (list str)
     (list (sh/path-join root "build/alien") "--target" "aarch64-linux" "--alien-s"
           "--hidden" "-O2" "--verify-ir" "--allow-syscall" "--embed-blob" blob
