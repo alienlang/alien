@@ -3,643 +3,24 @@
 ;;; Differential test of the jagged attention dispatchers (ext/ml/rt_cuda_jagged_attn.h and the JBA_* verbs over
 ;;; ext/ml/rt_cuda_jagged_bmm_attn.h) and of the leaves behind them (jag_as_{plan,build_steps,ws_step}).
 ;;;
-;;; Every case drives a real dispatcher over a recording CUDA driver: module loads, launches with grid, block, shared
-;;; memory and parameter bytes (sized by the kernel's own PTX declaration), clears, copies, allocations and frees, then
-;;; the reply, error code and text, counters, poison, workspaces and slot epochs. Each case runs 400 times with seeded
-;;; token, tensor and verb mutations, warm and cold modules, capture, determinism and failing driver calls, then once per
-;;; argument and integer range bound. A long session over many streams and captured graphs, and direct calls of the Tensor
-;;; Core launchers follow. Then every case runs with one fault at a time: each allocation with each driver call, and the type,
-;;; size, place and identity of each tensor and pair of tensors. Requests on both sides of each limit end the run. The digests come from the C that these leaves replaced. A mismatch prints the case number: rerun
-;;; the binary as `jagged-frames 400 <case>` in both trees and compare the traces.
+;;; w48_pure_drivers/jagged_driver.aln drives the real dispatchers over a recording CUDA driver: module loads,
+;;; launches with grid, block, shared memory and parameter bytes (sized by the kernel's own PTX declaration), clears,
+;;; copies, allocations and frees, then the reply, error code and text, counters, poison, workspaces and slot epochs.
+;;; Each case runs 400 times with seeded token, tensor and verb mutations, warm and cold modules, capture, determinism
+;;; and failing driver calls, then once per argument and integer range bound. A long session over many streams and
+;;; captured graphs, and direct calls of the Tensor Core launchers follow. Then every case runs with one fault at a
+;;; time: each allocation with each driver call, and the type, size, place and identity of each tensor and pair of
+;;; tensors. Requests on both sides of each limit end the run. The digests come from the C that these leaves replaced.
+;;; All of it runs again with the tag 0xb4 in the top byte of every device address and stream, as on ARM64 hosts with
+;;; tagged pointers. A mismatch prints the case number: run the driver with that number as its last argument in both
+;;; trees and compare the traces.
 
+(import crypto :only (sha256-hex))
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
-(import ml_ffi_test_helpers :only (check!))
-
-;; Recording CUDA driver.
-(def- driver-src () -> str
-  (string-join
-    (list
-      "/* Differential trace of the jagged attention dispatchers on a recording CUDA driver. */"
-      "#define _GNU_SOURCE"
-      "#include <errno.h>"
-      "#include <stdlib.h>"
-      "/* Every zeroed allocation of the runtime is numbered; g_oom makes one of them fail. */"
-      "static int g_allocs, g_oom;"
-      "static void *t_calloc(size_t n, size_t m) { if (++g_allocs == g_oom) { errno = ENOMEM; return NULL; } return calloc(n, m); }"
-      "#define calloc t_calloc"
-      "#define main rt_daemon_main"
-      "#include \"alien_ml_rt.c\""
-      "#undef main"
-      "#include <assert.h>"
-      "typedef struct { char name[80]; int n, mod; unsigned size[24]; bool used; } FkFn;"
-      "static uint64_t g_h, g_fh, g_ptr; static int g_quiet, g_print, g_calls, g_fail, g_nfn, g_optin, g_sms, g_cc; static bool g_plain; /* the request is unmodified */"
-      "static RtState *g_st; static FkFn *g_fns[160]; static const char *g_text[12];"
-      "static void lg(const char *f, ...) {"
-      "  if (g_quiet) return;"
-      "  char b[1024]; va_list ap; va_start(ap, f); int n = vsnprintf(b, sizeof b, f, ap); va_end(ap);"
-      "  if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;"
-      "  for (int i = 0; i < n; ++i) g_h = (g_h ^ (uint8_t)b[i]) * UINT64_C(1099511628211);"
-      "  if (g_print) fwrite(b, 1, (size_t)n, stdout);"
-      "}"
-      "static uint64_t hb(const void *p, size_t n) { uint64_t h = UINT64_C(14695981039346656037); for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t *)p)[i]) * UINT64_C(1099511628211); return h; }"
-      "/* Every driver call is numbered; g_fail makes one of them fail, or all from g_fail - 100 on. */"
-      "static CUresult step(void) { ++g_calls; return g_calls == g_fail || (g_fail > 100 && g_calls >= g_fail - 100) ? (CUresult)700 : CUDA_SUCCESS; }"
-      "/* A module handle names its PTX text. Parameter sizes come from the kernel declarations in it. */"
-      "static CUresult f_load(CUmodule *m, const void *p, unsigned n, CUjit_option *o, void **v) {"
-      "  int i = 0; while (g_text[i] && g_text[i] != p) ++i;"
-      "  assert(i < 11); g_text[i] = p; lg(\" load(%d,%u)\", i, n); *m = (CUmodule)(uintptr_t)(0x70 + i);"
-      "  if (n == 2) { assert(o[0] == 5 && o[1] == 6 && (uintptr_t)v[1] == 2048); strcpy(v[0], \"jit \\\"log\\\"\"); }"
-      "  return step();"
-      "}"
-      "static CUresult f_unload(CUmodule m) { lg(\" unload(%d)\", (int)(uintptr_t)m - 0x70); return CUDA_SUCCESS; }"
-      "static CUresult f_getfn(CUfunction *f, CUmodule m, const char *name) {"
-      "  const int mi = (int)(uintptr_t)m - 0x70; int i = 0; while (i < g_nfn && (g_fns[i]->mod != mi || strcmp(g_fns[i]->name, name))) ++i;"
-      "  lg(\" fn(%d,%s)\", mi, name);"
-      "  if (i == g_nfn) {"
-      "    char key[96]; snprintf(key, sizeof key, \".entry %s(\", name); const char *p = strstr(g_text[mi], key), *e = p ? strchr(p + strlen(key), ')') : NULL;"
-      "    FkFn *k = calloc(1, sizeof *k); assert(k && e && g_nfn < 160); snprintf(k->name, sizeof k->name, \"%s\", name); k->mod = mi;"
-      "    for (const char *q = p; (q = strstr(q, \".param \")) && q < e; ++q) {"
-      "      unsigned al = 0, by = 0; assert(k->n < 24);"
-      "      k->size[k->n++] = sscanf(q, \".param .align %u .b8 %*[^[][%u]\", &al, &by) == 2 ? by : strstr(q, \"64 \") == q + 9 ? 8u : 4u;"
-      "    }"
-      "    g_fns[g_nfn++] = k;"
-      "  }"
-      "  *f = (CUfunction)g_fns[i]; return step();"
-      "}"
-      "/* The time-bucket thresholds come from the log() of the host, so they are compared with a fresh computation, not logged. */"
-      "static bool thr_ok(const uint64_t *t, int nb, double div) {"
-      "  static uint64_t want[RT_JAG_TS_MAX + 2]; static int w_nb = -1; static double w_div; fenv_t fe;"
-      "  if (w_nb != nb || w_div != div) {"
-      "    feholdexcept(&fe); rt_jag_ts_thresholds(nb, div, want);"
-      "    /* thr[k] is a first time in bucket k, unless no 64-bit time or already 2 is */"
-      "    for (int k = 1; k <= nb; ++k) { const uint64_t v = want[k]; if (floor(log((double)UINT64_MAX) / div) < k) assert(v == UINT64_MAX);"
-      "      else assert(v >= 2 && floor(log((double)v) / div) >= k && (v == 2 || floor(log((double)(v - 1)) / div) < k)); }"
-      "    assert(want[0] == 0 && want[nb + 1] == UINT64_MAX); fesetenv(&fe); w_nb = nb; w_div = div;"
-      "  }"
-      "  return !memcmp(t, want, sizeof want);"
-      "}"
-      "static uint64_t param_hash(const uint8_t *p, unsigned n) {"
-      "  static const uint64_t none[RT_JAG_TS_MAX + 2]; if (n != 2280) return hb(p, n); /* the attention block ends with the thresholds */"
-      "  const RtJagState *js = g_st->cu.jagged; int32_t nb; memcpy(&nb, p + 180, 4); uint64_t ts_w; memcpy(&ts_w, p + 112, 8);"
-      "  uint64_t t[RT_JAG_TS_MAX + 2]; memcpy(t, p + 224, sizeof t); const bool zero = !memcmp(t, none, sizeof t);"
-      "  assert(ts_w ? thr_ok(t, nb, js->ts_div) : zero || thr_ok(t, js->ts_nb, js->ts_div)); return hb(p, 224) + (zero ? 0 : 1);"
-      "}"
-      "static CUresult f_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **p, void **e) {"
-      "  FkFn *k = (FkFn *)f; assert(k && !e); if (g_plain) k->used = true;"
-      "  lg(\" %s(%u,%u,%u/%u,%u,%u sm=%u s=%p\", k->name, gx, gy, gz, bx, by, bz, sm, (void *)s);"
-      "  for (int i = 0; i < k->n; ++i) {"
-      "    uint64_t v = 0; if (k->size[i] > 8) v = param_hash(p[i], k->size[i]); else memcpy(&v, p[i], k->size[i]);"
-      "    lg(\" %\" PRIx64, v);"
-      "    if (g_print && k->size[i] > 8) { uint32_t w; for (unsigned o = 0; o < k->size[i]; o += 4) { memcpy(&w, (char *)p[i] + o, 4); if (w) printf(\" [%u]=%x\", o, w); } }"
-      "  }"
-      "  lg(\")\"); return step();"
-      "}"
-      "static CUresult f_set32(CUdeviceptr d, unsigned v, size_t n, CUstream s) { lg(\" m32(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
-      "static CUresult f_alloc(CUdeviceptr *p, size_t n) { lg(\" alloc(%zu)\", n); *p = 0; const CUresult r = step(); if (!r) *p = g_ptr += UINT64_C(0x10000000); return r; }"
-      "static CUresult f_free(CUdeviceptr p) { lg(\" free(%\" PRIx64 \")\", (uint64_t)p); return CUDA_SUCCESS; }"
-      "static CUresult f_sync(CUstream s) { lg(\" sync(%p)\", (void *)s); return step(); }"
-      "static CUresult f_d2d(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream q) { lg(\" d2d(%\" PRIx64 \",%\" PRIx64 \",%zu,%p)\", (uint64_t)d, (uint64_t)s, n, (void *)q); return step(); }"
-      "static int32_t g_off[2][4]; /* offsets of the first and second jagged side */"
-      "static CUresult f_d2h(void *d, CUdeviceptr s, size_t n) { lg(\" d2h(%\" PRIx64 \",%zu)\", (uint64_t)s, n); memset(d, 0, n); memcpy(d, g_off[(s & 0xfffffff) ? 1 : 0], n < 16 ? n : 16); return step(); }"
-      "static CUresult f_attr(int *v, int a, CUdevice d) {"
-      "  (void)d; lg(\" devattr(%d)\", a); *v = a == 97 ? g_optin : a == 16 ? g_sms : a == 75 ? g_cc / 10 : g_cc % 10; return step();"
-      "}"
-      "CUresult cuFuncSetAttribute(CUfunction f, int a, int v); /* found by dlsym in the module loader */"
-      "CUresult cuFuncSetAttribute(CUfunction f, int a, int v) { lg(\" attr(%s,%d,%d)\", ((FkFn *)f)->name, a, v); return step(); }")
-    "\n"))
-
-;; Fresh session, tensor and token construction.
-(def- runner-src-a () -> str
-  (string-join
-    (list
-      "static RtCudaStreamsState *g_ss; static uint32_t g_rng;"
-      "static uint32_t rnd(uint32_t n) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng % n; }"
-      "static void fresh(void) {"
-      "  RtState *st = g_st; CudaApi *c = &st->cu;"
-      "  memset(&st->cu, 0, sizeof st->cu); memset(&st->cgraphs[1], 0, 3 * sizeof st->cgraphs[1]); memset(g_ss, 0, sizeof *g_ss);"
-      "  st->is_cuda = c->loaded = true; st->poisoned = false; st->cuda_launches = 0; g_ptr = UINT64_C(0x500000000000); strcpy(st->sm_arch, \"sm_80\");"
-      "  g_ss->default_stream = c->stream = (CUstream)(uintptr_t)0x30; st->streams_state = NULL; c->ctx = (CUcontext)(uintptr_t)0x20; g_optin = 166912; g_sms = 108; g_cc = 90;"
-      "  c->dl_handle = dlopen(NULL, RTLD_NOW); c->cuModuleLoadDataEx = f_load; c->cuModuleUnload = f_unload; c->cuModuleGetFunction = f_getfn; c->cuLaunchKernel = f_launch;"
-      "  c->cuMemsetD32Async = f_set32; c->cuMemAlloc_v2 = f_alloc; c->cuMemFree_v2 = f_free; c->cuStreamSynchronize = f_sync; c->cuDeviceGetAttribute = f_attr;"
-      "  c->cuMemcpyDtoDAsync_v2 = f_d2d; c->cuMemcpyDtoH_v2 = f_d2h;"
-      "}"
-      "static void done(void) {"
-      "  g_quiet = 1; g_st->cu.is_capturing = g_st->poisoned = false; if (g_st->cu.jagged_teardown) g_st->cu.jagged_teardown(g_st);"
-      "  rt_jba_shutdown(g_st); g_st->streams_state = NULL; g_quiet = 0;"
-      "}"
-      "static char g_tok[64][48] __attribute__((aligned(4096))); static char *g_toks[64]; static int g_nt, g_ns;"
-      "/* $f640 allocates an f32 tensor of 640 elements, @2 names the second tensor again. Either may follow key=. */"
-      "static void build(const char *c) {"
-      "  char b[1024]; snprintf(b, sizeof b, \"%s\", c); g_nt = 2; g_ns = 0; strcpy(g_tok[0], \"V1\"); strcpy(g_tok[1], \"1\");"
-      "  for (char *sv = NULL, *t = strtok_r(b, \" \", &sv); t; t = strtok_r(NULL, \" \", &sv)) {"
-      "    char *d = strpbrk(t, \"$@\");"
-      "    if (!d) { snprintf(g_tok[g_nt++], 48, \"%s\", t); continue; }"
-      "    int k = *d == '@' ? atoi(d + 1) : ++g_ns;"
-      "    if (*d == '$') {"
-      "      RtSlot *s = &g_st->slots[k]; memset(s, 0, sizeof *s); s->in_use = s->is_cuda = true; s->gen = 1; s->numel = atoll(d + 2);"
-      "      s->dtype = d[1] == 'f' ? DT_F32 : d[1] == 'b' ? DT_BF16 : d[1] == 'i' ? DT_I32 : d[1] == 'l' ? DT_I64 : d[1] == 'd' ? DT_F64 : DT_U8;"
-      "      s->nbytes = s->alloc_bytes = (size_t)s->numel * rt_dtype_size(s->dtype); s->dev_ptr = (UINT64_C(1) << 46) * (unsigned)k;"
-      "    }"
-      "    *d = 0; snprintf(g_tok[g_nt++], 48, \"%s%\" PRIu64, t, rt_make_handle(k, 1));"
-      "  }"
-      "  for (int i = 0; i < 64; ++i) g_toks[i] = g_tok[i];"
-      "}")
-    "\n"))
-
-;; Mutations of a request.
-(def- runner-src-b () -> str
-  (string-join
-    (list
-      "static const char *const k_edge[] = {\"0\", \"1\", \"-1\", \"2\", \"3\", \"2147483647\", \"2147483648\", \"-2147483649\", \"9223372036854775807\", \"9223372036854775808\", \"abc\", \"\", \"1e39\", \"1e300\", \"nan\", \"inf\", \"-inf\", \"-0.0\", \"1e30\", \"9.9e29\", \"-1e30\","
-      "  \"1e-46\", \"1e-310\", \"0.5\", \"64\", \"128\", \"65535\", \"65536\", \"1.5x\", \" 1\", \"+1\", \"0x10\", \"32\", \"255\", \"256\", \"eps=1e-3\", \"eps=0\", \"eps=1\", \"eps=1e-5\", \"P=4\", \"P=0\", \"P=2.5\", \"P=-7\", \"P=1e300\", \"P=nan\", \"NB=3\", \"NB=0\", \"NB=255\", \"NB=256\", \"NB=1e10\","
-      "  \"ts_div=0\", \"ts_div=0.01\", \"ts_div=100\", \"ts_div=101\", \"ts_div=0.7\", \"=5\", \"noeq\", \"zz=1\", \"zz=1e-310\", \"pos_w=0\", \"ts=0\", \"u=0\", \"y=x\", \"dgamma=0\", \"attn=-1\", \"pad=1.5\", \"pad=0\", \"pad=-1\", \"pad=3e9\", \"pad=2147483647\", \"pad=nan\", \"pad=\", \"padd=1\","
-      "  \"pad=1e39\", \"pad=1e-310\", \"pad=65535.5\", \"f32\", \"bf16\", \"f16\", \"e4m3\", \"e5m2\"};"
-      "static const int64_t k_bound[] = {-1, 0, 1, 2, 3, 4, 7, 8, 16, 32, 63, 64, 65, 127, 128, 129, 255, 256, 1024, 2048, 16384, 16385, 65535, 65536, 1 << 28, (1 << 28) + 1, 2147479551, 2147479552, INT32_MAX, INT64_C(1) << 31, INT64_MAX / 4, INT64_MAX};"
-      "enum { N_BOUND = sizeof k_bound / sizeof *k_bound };"
-      "static void mutate(void) {"
-      "  const uint32_t k = rnd(12);"
-      "  if (k < 7 && g_nt > 3) {"
-      "    char *t = g_tok[3 + rnd((uint32_t)g_nt - 3)], *q = strchr(t, '='); const uint32_t e = rnd(sizeof k_edge / sizeof *k_edge), i = rnd((uint32_t)g_ns + 1u), stale = rnd(8);"
-      "    if (q && rnd(3)) t = q + 1; /* keep the key */"
-      "    if (k < 5 || !i) snprintf(t, 24, \"%s\", k_edge[e]); else snprintf(t, 24, \"%\" PRIu64, rt_make_handle((int)i, stale ? 1 : 2));"
-      "  } else if (k < 11 && g_ns) {"
-      "    RtSlot *s = &g_st->slots[1 + rnd((uint32_t)g_ns)];"
-      "    switch (rnd(9)) {"
-      "      case 0: s->dtype = (RtDtype)(int[]){DT_F32, DT_BF16, DT_I32, DT_I64, DT_U8}[rnd(5)]; break;"
-      "      case 1: s->numel += rnd(2) ? 1 : -1; break;"
-      "      case 2: s->numel /= 2; break;"
-      "      case 3: s->numel = (int64_t)((uint64_t)s->numel * 2u); s->nbytes *= 2; break;"
-      "      case 4: s->nbytes -= s->nbytes ? 1 : 0; break;"
-      "      case 5: s->dev_ptr += 1u << rnd(5); break;"
-      "      case 6: s->dev_ptr = rnd(3) ? g_st->slots[1 + rnd((uint32_t)g_ns)].dev_ptr : 0; break;"
-      "      case 7: s->is_cuda = false; break;"
-      "      default: s->numel = (int64_t)((uint64_t)s->numel * 1024u); s->nbytes *= 1024; break;"
-      "    }"
-      "  } else if (rnd(3) == 0) { /* corrupt, truncate or extend the verb */"
-      "    char *v = g_tok[2]; const size_t n = strlen(v), at = rnd((uint32_t)n + 1u);"
-      "    if (at >= n) { v[n] = \"XD_\"[rnd(3)]; v[n + 1] = '\\0'; } else v[at] = rnd(2) ? '\\0' : \"_XFBD32\"[rnd(7)];"
-      "  } else if (rnd(2) && g_nt > 5) { /* swap two arguments, or repeat one */"
-      "    char t[48]; const uint32_t a = 3 + rnd((uint32_t)g_nt - 3), b = 3 + rnd((uint32_t)g_nt - 3); strcpy(t, g_tok[a]); if (rnd(2)) memmove(g_tok[a], g_tok[b], 48); else strcpy(g_tok[g_nt++], g_tok[a]); strcpy(g_tok[b], t);"
-      "  } else g_nt += rnd(2) ? 1 : g_nt > 3 ? -1 : 0;"
-      "}")
-    "\n"))
-
-;; Case runner and state log.
-(def- runner-src-c () -> str
-  (string-join
-    (list
-      "static int dispatch(char *pay, size_t pn, char *ec, char *eb, size_t en) {"
-      "  int r = rt_jba_try_dispatch(g_st, g_tok[2], g_toks, g_nt, pay, pn, ec, eb, en);"
-      "  return r ? r : rt_cuda_jagged_try_dispatch(g_st, g_tok[2], g_toks, g_nt, pay, pn, ec, eb, en);"
-      "}"
-      "/* FP exception flags as the same bits on every host. */"
-      "static int fp_flags(void) {"
-      "  const int e = fetestexcept(FE_ALL_EXCEPT);"
-      "  return (e & FE_INVALID ? 1 : 0) | (e & FE_DIVBYZERO ? 2 : 0) | (e & FE_OVERFLOW ? 4 : 0) | (e & FE_UNDERFLOW ? 8 : 0) | (e & FE_INEXACT ? 16 : 0);"
-      "}"
-      "static void log_state(void) {"
-      "  const RtJagState *js = g_st->cu.jagged; const RtJbaState *b = g_st->jba_state;"
-      "  lg(\" n=%\" PRIu64 \" p%d F%d\", (uint64_t)g_st->cuda_launches, g_st->poisoned, g_st->cgraphs[1].failed_capture);"
-      "  if (js) {"
-      "    assert(!js->ts_valid || thr_ok(js->ts_thr, js->ts_nb, js->ts_div)); int fn = 0; unsigned mods = 0; for (int i = 0; i < 48; ++i) fn += js->fn[i] != NULL;"
-      "    for (int i = 0; i < 9; ++i) mods |= (unsigned)(js->mod[i] != NULL) << i;"
-      "    lg(\" J%x,%d,%d,%d,%d T%d,%d,%a R%d W%d\", mods, fn, js->optin_smem, js->num_sms, js->norm_bwd_smem, js->ts_valid, js->ts_nb, js->ts_div, js->n_retired, js->n_ws);"
-      "    for (int i = 0; i < js->n_retired; ++i) lg(\" %\" PRIx64 \":%\" PRIu64 \"-%\" PRIu64, (uint64_t)js->retired[i], js->retired_uses[i].first, js->retired_uses[i].last);"
-      "    for (int i = 0; i < js->n_ws; ++i) lg(\" %p=%\" PRIx64 \"+%zu:%\" PRIu64 \"-%\" PRIu64, (void *)js->ws[i].stream, (uint64_t)js->ws[i].ptr, js->ws[i].bytes, js->ws[i].uses.first, js->ws[i].uses.last);"
-      "  }"
-      "  if (b) lg(\" B%d%d,%d.%d,%\" PRIx64 \",%zu\", b->engine.initialized, b->engine.has_sm89, b->engine.cc_major, b->engine.cc_minor, (uint64_t)b->offsets, b->offsets_bytes);"
-      "  for (int k = 1; k <= g_ns; ++k) lg(\" %d\", (int)g_st->slots[k].last_use_epoch);"
-      "}"
-      "static int g_sweep; /* first run number of the boundary sweep */"
-      "/* Sends the request and logs what it did. */"
-      "static int traced(const char *tag) {"
-      "  char pay[2048] = \"P\", ec[64] = \"\", eb[256] = \"KEEP\";"
-      "  lg(\"%s\", g_tok[2]); for (int t = 3; t < g_nt; ++t) lg(\" %s\", g_tok[t]);"
-      "  lg(\" [%s f%d a%d d%d] ->\", tag, g_fail, g_oom, g_st->deterministic); g_calls = g_allocs = 0; errno = 0; feclearexcept(FE_ALL_EXCEPT);"
-      "  const int r = dispatch(pay, sizeof pay, ec, eb, sizeof eb), en = errno, fx = fp_flags();"
-      "  g_fh = (g_fh ^ (uint64_t)(unsigned)(en * 32 + fx)) * UINT64_C(1099511628211); if (g_print) printf(\" e%d x%d\", en, fx);"
-      "  lg(\" => %d %s|%s|%s a%d\", r, ec, eb, pay, g_allocs); log_state(); lg(\"\\n\"); g_fail = g_oom = 0; return r;"
-      "}"
-      "/* One case: optional warm module load, mutations, capture, determinism and one injected driver failure. The first two runs keep"
-      " * the request as it is, cold in the normal mode, then in the deterministic one. */"
-      "static void run_case(const char *c, int i) {"
-      "  RtState *st = g_st; fresh(); build(c); const bool cold = i < 2 || (i < g_sweep && rnd(6) == 0); bool cap = false; g_fail = 0;"
-      "  const uint32_t o = i < g_sweep && i > 1 ? rnd(16) : 0; memcpy(g_off, (int32_t[2][4]){{0, 30, 70, 70}, {0, 40, 100, 100}}, sizeof g_off);"
-      "  if (o == 1) g_off[0][3] = 69; else if (o == 2) g_off[1][1] = 101; else if (o == 3) g_off[0][0] = 1; else if (o == 4) g_off[1][2] = 39;"
-      "  st->deterministic = i < 2 ? i == 1 : rnd(3) == 0; st->comp_epoch = 7;"
-      "  if (i == 1) g_cc = 80; /* the FP8 kernels of the sm_80 module */"
-      "  if (i > 1) {"
-      "    g_optin = (int[]){166912, 101376, 65536, 40000, 1 << 20}[rnd(5)]; g_sms = (int[]){108, 108, 1, 0, 5000}[rnd(5)]; g_cc = (int[]){90, 80, 89, 120}[rnd(4)];"
-      "    if (rnd(40) == 0) strcpy(st->sm_arch, \"sm_75\"); else if (rnd(80) == 0) st->is_cuda = false; else if (rnd(80) == 0) st->cu.is_mock = true;"
-      "    if (rnd(30) == 0) st->cu.dl_handle = NULL;"
-      "  }"
-      "  if (!cold) { g_quiet = 1; const int cc = g_st->deterministic; traced(\"warm\"); g_st->deterministic = cc; g_quiet = 0; build(c); st->poisoned = false; st->cuda_launches = 0; cap = i < g_sweep && rnd(4) == 0; }"
-      "  if (i >= g_sweep) {"
-      "    char *t = g_tok[3 + (i - g_sweep) / N_BOUND], *q = strchr(t, '='); if (atoll(q ? q + 1 : t) > 32768 && (q || g_ns)) { done(); return; } /* a handle */"
-      "    snprintf(q ? q + 1 : t, 24, \"%\" PRId64, k_bound[(i - g_sweep) % N_BOUND]);"
-      "  }"
-      "  else if (i > 1) for (uint32_t m = rnd(3); m--;) mutate();"
-      "  st->cu.is_capturing = cap; st->cu.capturing_gid = 1; st->cgraphs[1].in_use = cap; st->cgraphs[1].cap_seq = 5;"
-      "  g_fail = i > 1 && i < g_sweep && rnd(4) == 0 ? 1 + (int)rnd(16) + (rnd(3) ? 0 : 100) : 0; g_plain = i < 2; g_ptr = UINT64_C(0x600000000000);"
-      "  traced(cap ? \"capture\" : cold ? \"cold\" : \"eager\"); g_plain = false;"
-      "  if (i < 2) traced(\"again\");"
-      "  done();"
-      "}"
-      "/* A long session: workspaces of growing size over many streams, captured graphs that keep them alive, freed graphs and failing calls. */"
-      "static void run_session(const char *const *cs, int ncs, int n) {"
-      "  static const char *const k_grow = \"FLASH_ATTN_VARLEN_BWD $f%d $f%d $f%d $f%d $f%d $f%d $i2 $i2 $f%d $f%d $f%d 1 1 64 0.125 0\";"
-      "  fresh(); g_st->streams_state = g_ss; g_st->comp_epoch = 7; uint64_t seq = 10; const int live = (int)rnd(3); /* 0: graphs are freed often */"
-      "  for (int i = 0; i < n; ++i) {"
-      "    char c[256]; const int q = 4096 << rnd(rnd(2) ? 16 : 8), k = q / 64; snprintf(c, sizeof c, k_grow, q, q, q, q, q, k, q, q, q);"
-      "    build(rnd(3) ? c : cs[rnd((uint32_t)ncs)]); g_st->poisoned = false; g_st->deterministic = rnd(2); g_st->cu.stream = (CUstream)(uintptr_t)(rnd(live == 2 ? 1 : 3) ? 0x30 + 8 * rnd(4) : 0x100 + 8 * rnd(60));"
-      "    for (int j = 1; j < 16; ++j) if (rnd(4) == 0) { g_ss->stream_used[j] = rnd(2); g_ss->streams[j] = (CUstream)(uintptr_t)(rnd(2) ? 0x30 + 8 * rnd(4) : 0x100 + 8 * rnd(60)); }"
-      "    g_ss->comm_stream = rnd(3) ? NULL : (CUstream)(uintptr_t)(0x100 + 8 * rnd(60));"
-      "    const int g = 1 + (int)rnd(2); g_st->cu.capturing_gid = g; if (rnd(live ? 400 : 12) == 0) g_st->cgraphs[1 + rnd(2)].in_use = false;"
-      "    g_fail = rnd(5) == 0 ? 1 + (int)rnd(8) + (rnd(3) ? 0 : 100) : 0; traced(\"session\");"
-      "    if (rnd(2)) continue;"
-      "    g_st->cu.is_capturing = g_st->cgraphs[g].in_use = true; g_st->poisoned = false; if (!g_st->cgraphs[g].cap_seq || rnd(8) == 0) g_st->cgraphs[g].cap_seq = live ? 11 : ++seq;"
-      "    traced(\"capture\"); g_st->cu.is_capturing = false;"
-      "  }"
-      "  done();"
-      "}")
-    "\n"))
-
-;; One fault at a time: allocations, driver calls, and the metadata of each tensor and pair of tensors.
-(def- runner-src-e () -> str
-  (string-join
-    (list
-      "/* Starts case c again on a loaded session. */"
-      "static void again(const char *c, int det) { build(c); g_st->deterministic = det; g_st->poisoned = false; g_st->cuda_launches = 0; g_ptr = UINT64_C(0x600000000000); }"
-      "static void run_faults(const char *c, int det) {"
-      "  static const RtDtype k_dt[] = {DT_F32, DT_BF16, DT_I32, DT_I64, DT_U8, DT_F64};"
-      "  /* Each allocation fails, alone and together with an earlier or later driver call, on a new session and on a warm one. */"
-      "  for (int w = 0; w < 2; ++w) for (int a = 0; a < 3; ++a) for (int f = 0; f < 9; ++f) {"
-      "    fresh(); if (w) { g_quiet = 1; again(\"JAGGED_ATTN_PREPARE\", det); (void)traced(\"warm\"); g_quiet = 0; }"
-      "    again(c, det); g_oom = a; g_fail = f; (void)traced(\"fault\"); done();"
-      "  }"
-      "  fresh(); g_quiet = 1; again(c, det); (void)traced(\"warm\"); g_quiet = 0; const int ns = g_ns;"
-      "#define EACH(...) do { again(c, det); RtSlot *s = &g_st->slots[i]; (void)s; __VA_ARGS__; (void)traced(\"each\"); } while (0)"
-      "  for (int i = 1; i <= ns; ++i) {"
-      "    for (size_t d = 0; d < sizeof k_dt / sizeof *k_dt; ++d) {"
-      "      EACH(s->dtype = k_dt[d]); /* this tensor, or every one of its type */"
-      "      EACH(const RtDtype o = s->dtype; for (int k = 1; k <= ns; ++k) if (g_st->slots[k].dtype == o) g_st->slots[k].dtype = k_dt[d]);"
-      "    }"
-      "    for (int k = -2; k < 3; ++k) EACH(s->numel += k);"
-      "    EACH(s->numel = 0); EACH(s->numel *= 2); EACH(s->numel /= 2); EACH(s->is_cuda = false); EACH(s->gen = 2); EACH(s->dev_ptr = 0); EACH(s->nbytes = 0);"
-      "    for (int k = -1; k < 2; ++k) EACH(const int64_t o = s->numel; for (int j = 1; j <= ns; ++j) if (g_st->slots[j].numel == o) g_st->slots[j].numel = k ? o + k : 2 * o);"
-      "    for (int j = 1; j <= ns; ++j) if (j != i) { /* the same tensor twice, equal and touching ranges, ranges one byte into each other, both resized */"
-      "      EACH(for (int t = 3; t < g_nt; ++t) { char h[32], *q = strchr(g_tok[t], '='); snprintf(h, sizeof h, \"%\" PRIu64, rt_make_handle(i, 1)); q = q ? q + 1 : g_tok[t];"
-      "        if (!strcmp(q, h)) snprintf(q, 24, \"%\" PRIu64, rt_make_handle(j, 1)); });"
-      "      EACH(s->dev_ptr = g_st->slots[j].dev_ptr); EACH(s->dev_ptr = g_st->slots[j].dev_ptr + g_st->slots[j].nbytes);"
-      "      EACH(s->dev_ptr = g_st->slots[j].dev_ptr + g_st->slots[j].nbytes - 1); EACH(s->dev_ptr = UINT64_MAX - 7; g_st->slots[j].dev_ptr = UINT64_MAX - 3);"
-      "      if (j < i) { EACH(s->numel += 1; g_st->slots[j].numel += 1); EACH(s->numel *= 2; g_st->slots[j].numel *= 2); }"
-      "    }"
-      "  }"
-      "  again(c, det); const int nt = g_nt; const int i = 1; /* leaves out each argument, or gives it as 0 */"
-      "  for (int t = 3; t < nt; ++t) {"
-      "    EACH(memmove(g_tok[t], g_tok[t + 1], sizeof *g_tok * (size_t)(nt - t)); --g_nt);"
-      "    EACH(char *q = strchr(g_tok[t], '='); strcpy(q ? q + 1 : g_tok[t], \"0\"));"
-      "  }"
-      "#undef EACH"
-      "  done();"
-      "}"
-      "/* Requests at a limit, sent to a new session and to a loaded one. */"
-      "typedef struct { bool ok; const char *req; int optin; } Limit;"
-      "static void run_limit(const Limit *l) {"
-      "  for (int det = 0; det < 2; ++det) {"
-      "    fresh(); if (l->optin) g_optin = l->optin;"
-      "    for (int w = 0; w < 2; ++w) { again(l->req, det); if ((traced(\"limit\") == 1) != l->ok) { fprintf(stderr, \"limit not %s: %s\\n\", l->ok ? \"accepted\" : \"rejected\", l->req); abort(); } }"
-      "    done();"
-      "  }"
-      "}")
-    "\n"))
-
-;; Direct calls of the Tensor Core launchers with unchecked shapes.
-(def- runner-src-d () -> str
-  (string-join
-    (list
-      "static int64_t odd64(void) {"
-      "  static const int64_t k[] = {-1, 0, 1, 2, 7, 8, 63, 64, 65, 96, 128, 1 << 20, 65535 * 64, 65535 * 64 + 1, INT32_MAX, INT64_C(1) << 31, INT64_MAX / 8, INT64_MAX, INT64_MIN};"
-      "  return rnd(3) ? k[1 + rnd(8)] : k[rnd(sizeof k / sizeof *k)];"
-      "}"
-      "static void run_launchers(int n) {"
-      "  char eb[128]; fresh(); static RtJagBmmAttnState js, zero; js = zero; g_quiet = 1;"
-      "  for (int i = 0; i < n; ++i) {"
-      "    if (i % 512 == 0) { g_fail = 0; g_quiet = 1; rt_cuda_jag_bmm_attn_free(g_st, &js); g_cc = i & 512 ? 80 : 90; assert(rt_cuda_jag_bmm_attn_init(g_st, &js, eb, sizeof eb)); g_quiet = 0; }"
-      "    int64_t d[8]; float f[6]; for (int k = 0; k < 8; ++k) d[k] = odd64();"
-      "    for (int k = 0; k < 6; ++k) f[k] = (float)rnd(1000) * 0.37f;"
-      "    const int dim = (int[]){32, 64, 128, 0, 96}[rnd(9) % 5], mode = rnd(9) ? (int)rnd(4) : (int)rnd(9) - 4, in = (int)rnd(4), out = (int)rnd(4); const uint32_t w = rnd(3);"
-      "    RtState *st = rnd(60) ? g_st : NULL; const RtJagBmmAttnState *j = rnd(60) ? &js : rnd(2) ? &zero : NULL; g_calls = 0; g_fail = rnd(6) ? 0 : 1 + (int)rnd(3); CUresult r;"
-      "    lg(\"api %u\", w); for (int k = 0; k < 8; ++k) lg(\" %\" PRId64, d[k]);"
-      "    lg(\" dim %d mode %d fmt %d %d f%d ->\", dim, mode, in, out, g_fail);"
-      "    if (w == 0) r = rt_cuda_jag_attn_fwd(st, j, (RtJagDtype)in, (RtJagDtype)out, dim, 1, 2, 3, 4, 5, 6, 7, d[0], d[1], d[2], d[3], d[4], d[5], f[0], f[1], (RtJagAttnMode)mode);"
-      "    else if (w == 1) r = rt_cuda_jag_attn_bwd(st, j, in & 1, dim, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, d[0], d[1], d[2], d[3], d[4], d[5], d[6], f[0], f[1], f[2], f[3], f[4], f[5], (RtJagAttnMode)mode);"
-      "    else r = rt_cuda_jag_dense_bmm(st, j, (RtJagDtype)in, (RtJagDtype)out, mode & 1, mode & 2, 1, 2, 3, 4, d[0], d[1], d[2], d[3], d[4], f[0], f[1]);"
-      "    lg(\" => %d\\n\", (int)r);"
-      "  }"
-      "  g_quiet = 1; g_fail = 0; rt_cuda_jag_bmm_attn_free(g_st, &js); g_quiet = 0; done();"
-      "}")
-    "\n"))
-
-;; Requests at each limit of the planners, and whether they are accepted.
-(def- limits-src () -> str
-  (string-join
-    (list
-      "static const Limit k_limits[] = {"
-      "  {true, \"FLASH_ATTN_VARLEN_FWD $f8795824586752 $f64 $f64 $i2 $i2 $f8795824586752 0 32768 1 64 0.125 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f8795958804480 $f64 $f64 $i2 $i2 $f8795958804480 0 32768 1 64 0.125 0\", 0},"
-      "  {true, \"FLASH_ATTN_VARLEN_FWD $f2097152 $f8795824586752 $f8795824586752 $i2 $i2 $f2097152 0 32768 32768 64 0.125 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f2097152 $f8795958804480 $f8795958804480 $i2 $i2 $f2097152 0 32768 32768 64 0.125 0\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f16448 $f16448 $f16448 $i2 $f16448 $f16448 $f16448 $f16448 257 64 1 1 0 attn=$f16448 dy=$f16448 mean=$f1 rstd=$f1 dgamma=$f16448\", 0},"
-      "  {true, \"HSTU_ATTN_BWD $f16448 $f16448 $f16448 $i2 $f16448 $f16448 $f16448 $f16448 257 64 1 1 0 attn=$f16448 dy=$f16448 mean=$f1 rstd=$f1\", 0},"
-      "  {true, \"FLASH_ATTN_VARLEN_FWD $f4194240 $f64 $f64 $i2 $i2 $f4194240 0 65535 1 64 0.125 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f4194304 $f64 $f64 $i2 $i2 $f4194304 0 65536 1 64 0.125 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f192 $f128 $f128 $i2 $i2 $f192 0 3 2 64 0.125 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f64 $f128 $f128 $i2 $i2 $f64 0 1 2 64 0.125 0\", 0},"
-      "  {true, \"FLASH_ATTN_VARLEN_FWD $f137438691264 $f64 $f64 $i2 $i2 $f137438691264 0 1 1 64 0.125 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f137438691328 $f64 $f64 $i2 $i2 $f137438691328 0 1 1 64 0.125 0\", 0},"
-      "  {true, \"FLASH_ATTN_VARLEN_FWD $f64 $f137438691264 $f137438691264 $i2 $i2 $f64 0 1 1 64 0.125 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f64 $f137438691328 $f137438691328 $i2 $i2 $f64 0 1 1 64 0.125 0\", 0},"
-      "  {true, \"FLASH_ATTN_VARLEN_FWD $f64 $f64 $f64 $i536870912 $i536870912 $f64 0 1 1 64 0.125 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f64 $f64 $f64 $i536870913 $i536870913 $f64 0 1 1 64 0.125 0\", 0},"
-      "  {true, \"FLASH_ATTN_VARLEN_FWD $f8795690373120 $f64 $f64 $i2 $i2 $f8795690373120 0 65535 1 64 0.125 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f8795694567360 $f64 $f64 $i2 $i2 $f8795694567360 0 65535 1 64 0.125 0\", 0},"
-      "  {true, \"FLASH_ATTN_VARLEN_FWD $f4194240 $f8795690373120 $f8795690373120 $i2 $i2 $f4194240 0 65535 65535 64 0.125 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f4194240 $f8795694567360 $f8795694567360 $i2 $i2 $f4194240 0 65535 65535 64 0.125 0\", 0},"
-      "  {true, \"FLASH_ATTN_VARLEN_FWD $f64 $f64 $f64 $i2 $i2 $f64 0 1 1 64 6.9e29 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f64 $f64 $f64 $i2 $i2 $f64 0 1 1 64 7e29 0\", 0},"
-      "  {false, \"FLASH_ATTN_VARLEN_FWD $f64 $f64 $f64 $i2 $i2 $f64 0 1 1 64 0 0\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 9.9e29 -9.9e29 0\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1e30 1 0\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 -1e30 0\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 P=1 pos_w=$f1\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 P=0 pos_w=$f-1\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 P=268435456 pos_w=$f536870911\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 P=268435457 pos_w=$f536870913\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts=$l1 ts_w=$f256 NB=255 ts_div=0.5\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts=$l1 ts_w=$f257 NB=256 ts_div=0.5\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts=$l1 ts_w=$f1 NB=0 ts_div=0.5\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts=$l1 ts_w=$f0 NB=-1 ts_div=0.5\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts=$l1 ts_w=$f2 NB=1 ts_div=0.01\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts=$l1 ts_w=$f2 NB=1 ts_div=0.0099\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts=$l1 ts_w=$f2 NB=1 ts_div=100\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts=$l1 ts_w=$f2 NB=1 ts_div=100.001\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts=$l1\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts_q=$l1\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts_w=$f2 NB=1 ts_q=$l1\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 ts_w=$f2 ts=$l1\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 pos_w=$f1\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f128 $f128 $f128 $i2 $f128 2 64 1 1 0 P=2 pos_w=$f6 NB=1 ts_w=$f4 ts=$l1\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f128 $f128 $f128 $i2 $f128 2 64 1 1 0 P=2 pos_w=$f3 NB=1 ts_w=$f2 ts=$l1\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f128 $f128 $f128 $i2 $f128 2 64 1 1 0 P=2 pos_w=$f6 NB=1 ts_w=$f2 ts=$l1\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f128 $f128 $f128 $i2 $f128 2 64 1 1 0 P=2 pos_w=$f3 NB=1 ts_w=$f4 ts=$l1\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 u=$f64\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 y=$f64 u=$f64\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 mean=$f1\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 y=$f64 mean=$f1\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 rstd=$f1\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 y=$f64 rstd=$f1\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 gamma=$f64\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 y=$f64 gamma=$f64\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 beta=$f64\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 y=$f64 beta=$f64\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 eps=0.5\", 0},"
-      "  {true, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 y=$f64 eps=0.5\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 y=$f64 eps=0\", 0},"
-      "  {false, \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0 y=$f64 eps=1\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1e30 1 0\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1e30 0\", 0},"
-      "  {true, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 attn=$f64 dy=$f64 mean=$f1 rstd=$f1\", 0},"
-      "  {true, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 attn=$f64 dy=$f64 mean=$f1 rstd=$f1 dgamma=$f64 dbeta=$f64 u=$f64 du=$f64 gamma=$f64 beta=$f64\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 attn=$f64 dy=$f64 mean=$f1 rstd=$f1 du=$f64\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 dy=$f64 mean=$f1 rstd=$f1\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 attn=$f64 dy=$f64 rstd=$f1\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 attn=$f64 dy=$f64 mean=$f1\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 attn=$f64 mean=$f1 rstd=$f1\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 u=$f64\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 du=$f64\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 dgamma=$f64\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 dbeta=$f64\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 mean=$f1\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 rstd=$f1\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 gamma=$f64\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 beta=$f64\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 attn=$f64\", 0},"
-      "  {true, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 P=1 pos_w=$f1 dpos_w=$f1\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 P=1 dpos_w=$f1\", 0},"
-      "  {true, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 ts=$l1 ts_w=$f2 NB=1 ts_div=1 dts_w=$f2\", 0},"
-      "  {false, \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0 dts_w=$f2\", 0},"
-      "  {true, \"JAGGED_LAYERNORM_FWD $f2147479551 $f2147479551 2147479551 1e-5\", 0},"
-      "  {true, \"JAGGED_LAYERNORM_BWD $f2147479551 $f2147479551 $f2147479551 2147479551 $f1 $f1\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_FWD $f2147479552 $f2147479552 2147479552 1e-5\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_BWD $f2147479552 $f2147479552 $f2147479552 2147479552 $f1 $f1\", 0},"
-      "  {true, \"JAGGED_LAYERNORM_FWD $b17179869176 $b17179869176 1 1e-5\", 0},"
-      "  {true, \"JAGGED_LAYERNORM_BWD $b17179869176 $b17179869176 $b17179869176 1 $f17179869176 $f17179869176\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_FWD $b17179869177 $b17179869177 1 1e-5\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_BWD $b17179869177 $b17179869177 $b17179869177 1 $f17179869177 $f17179869177\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_FWD $f0 $f0 0 1e-5\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_BWD $f0 $f0 $f0 0 $f0 $f0\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_FWD $f64 $f64 -64 1e-5\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_FWD $f64 $f64 64 0\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_FWD $f64 $f64 64 1\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_FWD $f64 $f64 64 1e-5 eps=1e-5\", 0},"
-      "  {true, \"JAGGED_LAYERNORM_BWD $f16384 $f16384 $f16384 16384 $f1 $f1 dgamma=$f16384\", 0},"
-      "  {true, \"JAGGED_LAYERNORM_BWD $f16384 $f16384 $f16384 16384 $f1 $f1 dbeta=$f16384\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_BWD $f16385 $f16385 $f16385 16385 $f1 $f1 dgamma=$f16385\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_BWD $f16385 $f16385 $f16385 16385 $f1 $f1 dbeta=$f16385\", 0},"
-      "  {true, \"JAGGED_LAYERNORM_BWD $f8192 $f8192 $f8192 8192 $f1 $f1 dgamma=$f8192\", 65536},"
-      "  {true, \"JAGGED_LAYERNORM_BWD $f8192 $f8192 $f8192 8192 $f1 $f1 dbeta=$f8192\", 65536},"
-      "  {false, \"JAGGED_LAYERNORM_BWD $f8193 $f8193 $f8193 8193 $f1 $f1 dgamma=$f8193\", 65536},"
-      "  {false, \"JAGGED_LAYERNORM_BWD $f8193 $f8193 $f8193 8193 $f1 $f1 dbeta=$f8193\", 65536},"
-      "  {true, \"JAGGED_LAYERNORM_BWD $f16385 $f16385 $f16385 16385 $f1 $f1\", 0},"
-      "  {false, \"JAGGED_LAYERNORM_BWD $f64 $f64 $f64 64 $f1 $f1 du=$f64\", 0},"
-      "  {true, \"PADDED_TO_JAGGED $f1 $i2 $f2147483647 1 1\", 0},"
-      "  {false, \"PADDED_TO_JAGGED $f1 $i2 $f2147483648 1 1\", 0},"
-      "  {true, \"PADDED_TO_JAGGED $f2147483647 $i2147483648 $f1 1 1\", 0},"
-      "  {false, \"PADDED_TO_JAGGED $f2147483648 $i2147483649 $f1 1 1\", 0},"
-      "  {true, \"JAGGED_TO_PADDED $f16 $i2 $f16 1 16\", 0},"
-      "  {false, \"JAGGED_TO_PADDED $f16 $i1073741825 $f0 1073741824 16\", 0},"
-      "  {true, \"JAGGED_TO_PADDED $f16 $i2 $f0 0 16\", 0},"
-      "  {false, \"JAGGED_TO_PADDED $f16 $i2 $f-16 -1 16\", 0},"
-      "  {false, \"JAGGED_TO_PADDED $f0 $i2 $f0 1 0\", 0},"
-      "  {false, \"JAGGED_TO_PADDED $f16 $i2 $f-16 1 -16\", 0},"
-      "  {false, \"JAGGED_TO_PADDED $f16 $i0 $f-16 1 16\", 0},"
-      "  {false, \"JAGGED_TO_PADDED $l3 $i2147483648 $l9019431317400000000 1400000000 3\", 0},"
-      "  {true, \"JAGGED_TO_PADDED $l3 $i2147483648 $l4509715658700000000 700000000 3\", 0},"
-      "  {true, \"JAGGED_TO_PADDED $i2 $i2 $i2 1 2 pad=2147483647\", 0},"
-      "  {false, \"JAGGED_TO_PADDED $i2 $i2 $i2 1 2 pad=2147483648\", 0},"
-      "  {true, \"JAGGED_TO_PADDED $i2 $i2 $i2 1 2 pad=-2147483648\", 0},"
-      "  {false, \"JAGGED_TO_PADDED $i2 $i2 $i2 1 2 pad=-2147483649\", 0},"
-      "  {false, \"JAGGED_TO_PADDED $l2 $i2 $l2 1 2 pad=1\", 0},"
-      "  {true, \"JAGGED_TO_PADDED $l2 $i2 $l2 1 2 pad=0\", 0},"
-      "  {false, \"JAGGED_TO_PADDED $d2 $i2 $d2 1 2 pad=1\", 0},"
-      "  {true, \"JAGGED_TO_PADDED $d2 $i2 $d2 1 2 pad=0\", 0},"
-      "  {false, \"JAGGED_TO_PADDED $u2 $i2 $u2 1 2 pad=0\", 0},"
-      "  {true, \"JAGGED_TO_PADDED $b2 $i2 $b2 1 2 pad=1e39\", 0},"
-      "};")
-    "\n"))
-
-;; Leaf inputs that end at an unreadable page, cut lengths, and FP traps.
-(def- checks-src () -> str
-  (string-join
-    (list
-      "/* The host page size, read once: 64 KiB pages make fixed 4096-byte guards land inside a page. */"
-      "static size_t guard_page(void) { static size_t p; if (!p) { const long n = sysconf(_SC_PAGESIZE); assert(n > 0); p = (size_t)n; } return p; }"
-      "/* Copies n bytes so that they end at an unreadable page. */"
-      "static uint8_t *at_guard(uint8_t *map, const void *p, size_t n) { assert(n <= 2 * guard_page()); uint8_t *q = map + 2 * guard_page() - n; memcpy(q, p, n); return q; }"
-      "static uint8_t *guard_map(void) { const size_t p = guard_page(); uint8_t *m = mmap(NULL, 3 * p, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); assert(m != MAP_FAILED && mprotect(m + 2 * p, p, PROT_NONE) == 0); return m; }"
-      "/* Fills the frame of a request with the dispatcher's own code. Returns its verb, or 0 if it is rejected or not one of 1..8. */"
-      "static int fill_frame(const char *c, RtJagFrame *f) {"
-      "  char ec[64], eb[256]; fresh(); build(c); const int na = g_nt - 3, v = (int)jag_as_classify_verb((const uint8_t *)g_tok[2], (int64_t)strlen(g_tok[2]), na);"
-      "  if (v < 1 || v > 8) return 0;"
-      "  memset(f, 0, sizeof *f); f->verb = v; for (int i = 0; i < 25; ++i) f->slots[i].dtype = -1;"
-      "  f->f[2] = 0.301; f->f[3] = 1e-5; f->num_sms = 108; f->norm_bwd_smem = 131072;"
-      "  if (!rt_jag_args(g_st, v, g_toks + 3, na, f, ec, eb, sizeof eb)) return 0;"
-      "  rt_jag_check_floats(v, f); if (v < 7) rt_jag_narrow(f); return v;"
-      "}"
-      "/* Requests that the C parser never sends, and the arguments of the other leaves: each guard has its own case. */"
-      "extern int64_t jag_as_align256(int64_t x), jag_as_ws_alloc_size(int64_t need, int64_t cur);"
-      "static int64_t plan_of(RtJagFrame *f) { return jag_as_plan((uint8_t *)f, offsetof(RtJagFrame, po), (uint8_t *)&f->po, sizeof f->po); }"
-      "static void test_guards(void) {"
-      "  static RtJagFrame f; static RtJagParams p; RtJagStep q[RT_JAG_MAX_STEPS]; RtJagSlotDesc *const s = f.slots;"
-      "  static const char *const k_ff = \"FLASH_ATTN_VARLEN_FWD $f64 $f64 $f64 $i2 $i2 $f64 0 1 1 64 0.125 0\", *const k_fb = \"FLASH_ATTN_VARLEN_BWD $f64 $f64 $f64 $f64 $f64 $f1 $i2 $i2 $f64 $f64 $f64 1 1 64 0.125 0\","
-      "    *const k_hf = \"HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0\", *const k_hb = \"HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0\", *const k_lf = \"JAGGED_LAYERNORM_FWD $f64 $f64 64 1e-5\","
-      "    *const k_lb = \"JAGGED_LAYERNORM_BWD $f64 $f64 $f64 64 $f1 $f1 dgamma=$f64\", *const k_tp = \"JAGGED_TO_PADDED $l16 $i2 $l16 1 16\", *const k_tj = \"PADDED_TO_JAGGED $l16 $i2 $l16 1 16\";"
-      "#define BAD(req, rc, ...) do { assert(fill_frame(req, &f) && plan_of(&f) == 0); __VA_ARGS__; assert(plan_of(&f) == (rc)); } while (0)"
-      "  BAD(k_ff, -1, f.d[3] = 2); BAD(k_fb, -1, f.d[3] = 2); BAD(k_hf, -1, f.d[2] = 2); BAD(k_hb, -1, f.d[2] = -1);"
-      "  BAD(k_ff, -6, s[0].numel = s[5].numel = -64); BAD(k_ff, -6, s[1].numel = s[2].numel = -64);"
-      "  BAD(k_hb, -36, s[12] = (RtJagSlotDesc){99, UINT64_C(1) << 60, 0, 0, DT_F32}); BAD(k_hb, -37, s[13] = (RtJagSlotDesc){99, UINT64_C(1) << 60, 0, 0, DT_F32});"
-      "  BAD(k_lf, -41, s[0].numel = s[1].numel = -64); BAD(k_lb, -41, s[0].numel = s[1].numel = s[2].numel = -64);"
-      "  BAD(k_lf, -41, f.d[0] = 1; s[0].numel = s[1].numel = -1); BAD(k_lb, -41, f.d[0] = 1; s[0].numel = s[1].numel = s[2].numel = -1); BAD(k_tp, -53, f.d[1] = 1; s[0].numel = -1);"
-      "  BAD(k_lb, -46, f.norm_bwd_smem = -1; f.d[0] = 16385; s[0].numel = s[1].numel = s[2].numel = s[9].numel = 16385);"
-      "  BAD(k_lb, 0, f.norm_bwd_smem = -1; f.d[0] = 16384; s[0].numel = s[1].numel = s[2].numel = s[9].numel = 16384);"
-      "  BAD(k_tp, -53, s[0].numel = -16); BAD(k_tj, -53, f.d[0] = INT64_C(1) << 32; s[0].numel = INT64_C(1) << 36); BAD(k_tj, -53, f.d[0] = INT64_C(1) << 31; s[0].numel = INT64_C(1) << 35);"
-      "  BAD(k_tj, 0, f.d[0] = INT32_MAX; s[0].numel = INT64_C(16) * INT32_MAX); BAD(k_tp, -54, s[1].numel = (INT64_C(1) << 62) + 1; f.d[0] = 4; s[2].numel = 0);"
-      "  BAD(k_tp, -54, f.d[1] = s[2].numel = INT64_C(1) << 61; s[0].numel = 0); BAD(k_tp, -54, f.d[1] = s[2].numel = INT64_C(1) << 60; s[0].numel = 0);"
-      "#undef BAD"
-      "  assert(jag_as_align256(-256) == -256 && jag_as_align256(-255) == -1 && jag_as_align256(-1) == -1 && jag_as_align256(1) == 256 && jag_as_align256(0) == 0);"
-      "  assert(jag_as_ws_alloc_size(-1048576, 0) == -1048576 && jag_as_ws_alloc_size(-1048575, 0) == -1 && jag_as_ws_alloc_size(-1, 0) == -1);"
-      "  char nm[48]; int64_t sp[2]; uint8_t *const n8 = (uint8_t *)nm, *const s8 = (uint8_t *)sp;"
-      "  assert(jag_as_kernel_spec(0, 0, 0, n8, 48, s8, 16) == 1 && jag_as_kernel_spec(8, 0, 0, n8, 48, s8, 16) == 1 && jag_as_kernel_spec(-1, 0, 0, n8, 48, s8, 16) == -1 && jag_as_kernel_spec(9, 0, 0, n8, 48, s8, 16) == -1);"
-      "  assert(jag_as_kernel_spec(0, -1, 0, n8, 48, s8, 16) == -1 && jag_as_kernel_spec(0, 0, 0, n8, 47, s8, 16) == -1 && jag_as_kernel_spec(0, 0, 0, n8, 48, s8, 15) == -1);"
-      "  assert(jag_as_kernel_spec(0, 0, 0, NULL, 48, s8, 16) == -1 && jag_as_kernel_spec(0, 0, 0, n8, 48, NULL, 16) == -1);"
-      "  static RtJagWs w[32]; static uint64_t r[32]; static RtGraphUses u[32]; int64_t io[40] = {64, 5, 0, 0, 0}; uint8_t *const w8 = (uint8_t *)w, *const r8 = (uint8_t *)r, *const u8 = (uint8_t *)u, *const i8 = (uint8_t *)io;"
-      "#define WS(W, WN, R, RN, U, UN, I, IN) jag_as_ws_step(W, WN, R, RN, U, UN, I, IN)"
-      "  assert(WS(NULL, 1280, r8, 256, u8, 512, i8, 320) == -4 && WS(w8, 1280, NULL, 256, u8, 512, i8, 320) == -4 && WS(w8, 1280, r8, 256, NULL, 512, i8, 320) == -4 && WS(w8, 1280, r8, 256, u8, 512, NULL, 320) == -4);"
-      "  assert(WS(w8, 1279, r8, 256, u8, 512, i8, 320) == -4 && WS(w8, 1280, r8, 255, u8, 512, i8, 320) == -4 && WS(w8, 1280, r8, 256, u8, 511, i8, 320) == -4 && WS(w8, 1280, r8, 256, u8, 512, i8, 319) == -4);"
-      "  io[3] = -1; assert(WS(w8, 1280, r8, 256, u8, 512, i8, 320) == -4); io[3] = 0; io[4] = -1; assert(WS(w8, 1280, r8, 256, u8, 512, i8, 320) == -4); io[4] = 0;"
-      "  io[0] = -5; assert(WS(w8, 1280, r8, 256, u8, 512, i8, 320) == -4); /* too large for a new stream, then for one that has a buffer */"
-      "  w[0] = (RtJagWs){(CUstream)(uintptr_t)5, 0x1000, 256, {0, 0}}; io[3] = 1; assert(WS(w8, 1280, r8, 256, u8, 512, i8, 320) == -4);"
-      "#undef WS"
-      "  assert(jag_as_match_opt_key(NULL, 1, 3) == -1 && jag_as_parse_prepare(NULL, 3, 64) == -1 && jag_as_parse_prepare((const uint8_t *)\"f16\", 3, 64) == -1 && jag_as_plan(NULL, 1160, (uint8_t *)&f.po, sizeof f.po) == -1);"
-      "  assert(jag_as_plan((uint8_t *)&f, 1160, NULL, sizeof f.po) == -1); const int64_t fl = offsetof(RtJagFrame, f); assert(fill_frame(k_ff, &f) && plan_of(&f) == 0);"
-      "  assert(jag_as_build_steps(NULL, fl, 0, (uint8_t *)&p, sizeof p, (uint8_t *)q, sizeof q) == -1 && jag_as_build_steps((uint8_t *)&f, fl, 0, NULL, sizeof p, (uint8_t *)q, sizeof q) == -1);"
-      "  assert(jag_as_build_steps((uint8_t *)&f, fl, 0, (uint8_t *)&p, sizeof p, NULL, sizeof q) == -1); f.verb = 0; assert(jag_as_build_steps((uint8_t *)&f, fl, 0, (uint8_t *)&p, sizeof p, (uint8_t *)q, sizeof q) == -1);"
-      "}"
-      "/* No leaf touches a byte past its inputs, and a cut buffer is rejected before anything is queued. */"
-      "static void test_frames(void) {"
-      "  uint8_t *m[4]; for (int i = 0; i < 4; ++i) m[i] = guard_map();"
-      "  static RtJagFrame f; static RtJagParams p, zero; RtJagStep q[RT_JAG_MAX_STEPS]; unsigned seen = 0; int64_t most = 0; const int64_t req = offsetof(RtJagFrame, po), len = offsetof(RtJagFrame, f);"
-      "  for (size_t c = 0; c < sizeof k_cases / sizeof *k_cases; ++c) for (int det = 0; det < 2; ++det) {"
-      "    const int v = fill_frame(k_cases[c], &f); if (!v) continue;"
-      "    f.d[13] = det; uint8_t *r = at_guard(m[0], &f, (size_t)req), *o = at_guard(m[1], &f.po, sizeof f.po);"
-      "    assert(jag_as_plan(r, req - 1, o, sizeof f.po) == -1 && jag_as_plan(r, req, o, sizeof f.po - 1) == -1 && jag_as_plan(r, req, o, sizeof f.po) == 0); memcpy(&f.po, o, sizeof f.po);"
-      "    seen |= 1u << v;"
-      "    const size_t pn = sizeof p; p = zero; const int64_t n = jag_as_build_steps((uint8_t *)&f, len, 0x700000, (uint8_t *)&p, (int64_t)pn, (uint8_t *)q, sizeof q);"
-      "    if (v >= 7) assert(n == -1 && f.po.pad_blocks > 0); else assert(n >= 0 && n <= RT_JAG_MAX_STEPS);"
-      "    most = n > most ? n : most;"
-      "    uint8_t *g = at_guard(m[0], &f, (size_t)len), *gp = at_guard(m[1], &zero, pn), *gq = at_guard(m[2], &zero, sizeof q);"
-      "    assert(jag_as_build_steps(g, len, 0x700000, gp, (int64_t)pn, gq, sizeof q) == n && !memcmp(gp, &p, pn) && (n <= 0 || !memcmp(gq, q, (size_t)n * sizeof *q)));"
-      "    assert(jag_as_build_steps(g, len - 1, 0, gp, (int64_t)pn, gq, sizeof q) == -1 && jag_as_build_steps(g, len, 0, gp, (int64_t)pn - 1, gq, sizeof q) == -1 && jag_as_build_steps(g, len, 0, gp, (int64_t)pn, gq, sizeof q - 1) == -1);"
-      "    for (int64_t i = 0; i < n; ++i) for (int k = 0; k < 4; ++k) assert(q[i].off[k] % 8 == 0 && q[i].off[k] + 8u <= pn && q[i].prm < pn && q[i].fn < RT_JAG_NFN && (q[i].kind == RT_JAG_LEASE || q[i].label - 1u < 20u) && q[i].poison < 2);"
-      "    /* Random operands and plans stay in bounds. */"
-      "    for (int i = 0; i < 400; ++i) {"
-      "      f.verb = v; for (size_t k = 1; k < (size_t)len / 8; ++k) if (rnd(8) == 0) { const uint64_t w = rnd(3) ? rnd(200) : (uint64_t)rnd(1u << 30) << rnd(35); memcpy((char *)&f + 8 * k, &w, 8); }"
-      "      (void)jag_as_plan(at_guard(m[0], &f, (size_t)req), req, at_guard(m[1], &f.po, sizeof f.po), sizeof f.po);"
-      "      const int64_t k = jag_as_build_steps(at_guard(m[0], &f, (size_t)len), len, 0x700000, at_guard(m[1], &zero, pn), (int64_t)pn, gq, sizeof q); assert(v < 7 ? k >= 0 && k <= RT_JAG_MAX_STEPS : k == -1);"
-      "    }"
-      "  }"
-      "  assert(seen == 0x1fe && most == 14);"
-      "  static const char *const k_keys[] = {\"pos_w\", \"ts_w\", \"ts\", \"ts_q\", \"dpos_w\", \"dts_w\", \"u\", \"y\", \"mean\", \"rstd\", \"gamma\", \"beta\", \"attn\", \"dy\", \"du\", \"dgamma\", \"dbeta\", \"P\", \"NB\", \"ts_div\", \"eps\", \"zz\", \"pad\", \"epsilon\"};"
-      "  static const char *const k_slot[4] = { /* slot of each key as a letter, or a number option 0..3 */"
-      "    \"fghi__lmnopq_____0123___\", \"ijklmno_qrstuvwxy0123___\", \"______c_fgde________3___\", \"______f___hi__gjk___3___\"};"
-      "  for (int v = 2; v < 8; ++v) for (size_t k = 0; k < sizeof k_keys / sizeof *k_keys; ++k) for (size_t n = strlen(k_keys[k]) + 1; n--;) {"
-      "    const int64_t s = jag_as_match_opt_key(at_guard(m[0], k_keys[k], n), (int64_t)n, v); if (n != strlen(k_keys[k])) { assert(s >= -1 && s < 36); continue; }"
-      "    const char w = v == 2 || v == 7 ? '_' : k_slot[v - 3][k]; assert(s == (w == '_' ? -1 : w >= 'a' ? w - 'a' : w - '0' + 32));"
-      "    /* A key with one other letter is unknown, unless that makes another key. */"
-      "    char t[16]; for (size_t c = 0; c < n; ++c) { strcpy(t, k_keys[k]); t[c] = '#'; assert(jag_as_match_opt_key((const uint8_t *)t, (int64_t)n, v) == -1); }"
-      "  }"
-      "  for (int i = 0; i < 20000; ++i) {"
-      "    int64_t io[40] = {(int64_t)((uint64_t)rnd(1u << 24) << rnd(41)), rnd(40), rnd(9) == 0, rnd(34), rnd(34), rnd(1u << 31), rnd(1u << 31)}; RtJagWs ws[32]; uint64_t r[32] = {0}; RtGraphUses u[32]; memset(u, 0, sizeof u);"
-      "    for (int k = 0; k < 32; ++k) ws[k] = (RtJagWs){(CUstream)(uintptr_t)k, rnd(3) ? 0x1000u * (unsigned)(k + 1) : 0, (size_t)rnd(1u << 24), {rnd(9), 9}};"
-      "    uint8_t *gw = at_guard(m[0], ws, sizeof ws), *gr = at_guard(m[1], r, sizeof r), *gu = at_guard(m[2], u, sizeof u), *gi = at_guard(m[3], io, sizeof io); const int64_t act = jag_as_ws_step(gw, sizeof ws, gr, sizeof r, gu, sizeof u, gi, sizeof io); int64_t e; memcpy(&e, gi, 8);"
-      "    if (act != 2) assert(act >= -4 && act && !memcmp(gw, ws, sizeof ws) && !memcmp(gr, r, sizeof r) && !memcmp(gu, u, sizeof u)); else { int64_t t[8]; memcpy(t, gi, 64); assert(t[0] >= 0 && t[0] < t[3] && t[3] <= 32 && t[4] >= io[4] && t[4] <= 32 && t[2] <= 32); }"
-      "    assert(jag_as_ws_step(gw, sizeof ws - 1, gr, sizeof r, gu, sizeof u, gi, sizeof io) == -4 && jag_as_ws_step(gw, sizeof ws, gr, sizeof r, gu, sizeof u, gi, sizeof io - 1) == -4);"
-      "  }"
-      "  for (int i = 0; i < 4; ++i) munmap(m[i], 3 * guard_page());"
-      "}"
-      "/* A request that is rejected, or fails at its tile map, must not trap: no float is narrowed or divided before that. */"
-      "static void test_fp_traps(void) {"
-      "#ifdef __GLIBC__"
-      "  static const char *const k_rej[] = {\"HSTU_ATTN_FWD $f8960 $f8960 $f8960 $i3 $f8960 2 64 1e39 1e-46 1\", \"HSTU_ATTN_FWD $f8960 $f8960 $f8960 $i3 $f8959 2 64 1e-46 1e-300 1\", \"JAGGED_LAYERNORM_FWD $f1280 $f1279 128 1e-46\","
-      "    \"HSTU_ATTN_FWD $f8960 $f8960 $f8960 $i3 $f8960 2 64 1.0 0.5 1 NB=7 ts_w=$f8 ts=$l70 ts_div=0\", \"HSTU_ATTN_BWD $f8960 $f8960 $f8960 $i3 $f8960 $f8960 $f8960 $f8960 2 64 1e-46 1e-46 0 dgamma=$f128\", \"FLASH_ATTN_VARLEN_FWD $f0 $f0 $f0 $i2 $i3 $f0 0 1 1 64 1e-46 0\"};"
-      "  static const char *const k_ok = \"HSTU_ATTN_FWD $f8960 $f8960 $f8960 $i3 $f8960 2 64 1e-46 1e-300 1 NB=7 ts_w=$f8 ts=$l70 ts_div=0.5\";"
-      "  char pay[2048], ec[64], eb[256]; g_quiet = 1;"
-      "  for (size_t k = 0; k <= sizeof k_rej / sizeof *k_rej; ++k) {"
-      "    fresh(); g_calls = g_fail = 0; build(\"JAGGED_ATTN_PREPARE\"); assert(dispatch(pay, sizeof pay, ec, eb, sizeof eb) == 1); const bool map = k == sizeof k_rej / sizeof *k_rej;"
-      "    build(map ? k_ok : k_rej[k]); g_calls = 0; g_fail = map ? 2 : 0; feclearexcept(FE_ALL_EXCEPT); (void)feenableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW);"
-      "    const int r = dispatch(pay, sizeof pay, ec, eb, sizeof eb); (void)fedisableexcept(FE_ALL_EXCEPT);"
-      "    if (r != -1 || g_st->poisoned || (map && strcmp(eb, \"JAGGED tile map launch failed: 700\"))) { fprintf(stderr, \"case %zu: %d %s\\n\", k, r, eb); abort(); }"
-      "    g_fail = 0; done();"
-      "  }"
-      "  g_quiet = 0;"
-      "#endif"
-      "}")
-    "\n"))
-
-;; Harness main.
-(def- main-src () -> str
-  (string-join
-    (list
-      "/* Every kernel of the loaded modules ran for some valid request, except the ones that no verb reaches. */"
-      "static void test_launched(void) {"
-      "  int bad = 0;"
-      "  for (int i = 0; i < g_nfn; ++i) {"
-      "    const char *n = g_fns[i]->name; const bool other = strstr(n, \"quant\") || strstr(n, \"jag_jagged_bmm\");"
-      "    if (g_fns[i]->used == other) { fprintf(stderr, \"kernel %s: launched %d\\n\", n, g_fns[i]->used); bad = 1; }"
-      "  }"
-      "  assert(!bad);"
-      "}"
-      "static void begin(uint32_t seed) { g_h = g_fh = UINT64_C(14695981039346656037); g_rng = seed; }"
-      "static void end(void) {"
-      "#if defined(__GLIBC__) && !defined(__clang__) /* clang does not preserve FP exception flags */"
-      "  printf(\"%016\" PRIx64 \" %016\" PRIx64 \"\\n\", g_h, g_fh);"
-      "#else"
-      "  printf(\"%016\" PRIx64 \"\\n\", g_h);"
-      "#endif"
-      "}"
-      "int main(int argc, char **argv) {"
-      "  enum { NC = sizeof k_cases / sizeof *k_cases };"
-      "  g_st = calloc(1, sizeof *g_st); g_ss = calloc(1, sizeof *g_ss); assert(g_st && g_ss);"
-      "  const int n = argc > 1 ? atoi(argv[1]) : 1, only = argc > 2 ? atoi(argv[2]) : -1;"
-      "  g_print = only >= 0;"
-      "  for (int c = 0; c < NC; ++c) if (only < 0 || only == c) {"
-      "    begin(0x9e3779b9u + (uint32_t)c * 7919u); build(k_cases[c]); g_sweep = n; const int nt = g_nt;"
-      "    for (int i = 0, e = n + (n > 1 ? (nt - 3) * N_BOUND : 0); i < e; ++i) run_case(k_cases[c], i);"
-      "    end();"
-      "  }"
-      "  if (only < 0 || only == NC) { begin(0x1234567u); for (int i = 0; i < 1 + n / 16; ++i) run_session(k_cases, N_SESSION, 200); end(); }"
-      "  if (only < 0 || only == NC + 1) { begin(0x7654321u); run_launchers(n * 10); end(); }"
-      "  for (int c = 0; c < NC; ++c) if (only < 0 || only == NC + 2 + c) { begin(1); for (int det = 0; det < 2; ++det) run_faults(k_cases[c], det); end(); }"
-      "  if (only < 0 || only == 2 * NC + 2) { begin(1); for (size_t i = 0; i < sizeof k_limits / sizeof *k_limits; ++i) run_limit(&k_limits[i]); end(); }"
-      "  if (only < 0) { test_launched(); test_guards(); test_frames(); test_fp_traps(); }"
-      "  for (int i = 0; i < g_nfn; ++i) free(g_fns[i]);"
-      "  free(g_ss); free(g_st); return 0;"
-      "}")
-    "\n"))
+(import ml_ffi_test_helpers :only (check! find-alien-run keep-non-flags))
 
 ;; Digest and request of each attention, LayerNorm and padding verb. $f16 is an f32 tensor of 16 elements, b bf16, i
 ;; i32, l i64, u u8, and @4 the fourth tensor again.
@@ -841,62 +222,105 @@
     (cons "068e486eae84d6de 34082d2c516bffb5" "session")
     (cons "24f5963b933e52c4 cbf29ce484222325" "launchers")))
 
-;; Quotes each case as one C array element.
-(def- case-lines ((cs (list (pair str str))) (acc (list str))) -> (list str)
-  (if (null cs) (reverse acc) (case-lines (cdr cs) (cons (cat "  \"" (cdr (car cs)) "\",") acc))))
+;; Hash of the trace digests of all of these, in order and with a space between them, for tagged addresses.
+(def- tagged-hash () -> str "a3f45e50545e874d843192f338703e57d4f8e7f326ecb6bd3e56bc229f4092b1")
 
-;; Renders the case table as a C array.
-(def- case-array ((cs (list (pair str str)))) -> str
-  (cat "static const char *const k_cases[] = {\n" (string-join (case-lines cs nil) "\n")
-       "\n};\nenum { N_SESSION = " (str (len (cases-a))) " }; /* the session runs the attention verbs */\n"))
-
-;; Compares digests in case order and names every mismatch. A case has a digest of the trace and one of errno and the FP
-;; exception flags, which the harness prints only where the compiler preserves them. Returns the number of mismatches.
-(def- compare! ((cs (list (pair str str))) (got (list str)) (i i64) (bad i64)) -> i64 !io
+;; Compares digests in case order and names every mismatch. A case has a digest of the trace and one of errno and the
+;; FP exception flags, which counts only with flags. Returns the number of mismatches.
+(def- compare! ((cs (list (pair str str))) (got (list str)) (flags bool) (i i64) (bad i64)) -> i64 !io
   (cond
     ((null cs) (if (null got) bad (fx+ bad 1)))
     ((null got) (print (cat "missing digest for case " (str i))) (fx+ bad 1))
-    ((or (equal (car (car cs)) (s/trim (car got)))
-         (and (fx= (len (s/trim (car got))) 16) (s/starts-with (car (car cs)) (s/trim (car got)))))
-     (compare! (cdr cs) (cdr got) (fx+ i 1) bad))
+    ((if flags (equal (car (car cs)) (car got)) (equal (sub (car (car cs)) 0 16) (first-digest (car got))))
+     (compare! (cdr cs) (cdr got) flags (fx+ i 1) bad))
     (t (print (cat "trace differs, case " (str i) ": " (cdr (car cs)) " got " (car got) " want " (car (car cs))))
-       (compare! (cdr cs) (cdr got) (fx+ i 1) (fx+ bad 1)))))
+       (compare! (cdr cs) (cdr got) flags (fx+ i 1) (fx+ bad 1)))))
 
-;; Builds the harness with cc and flags, and returns the binary path.
-(def- build! ((cc str) (dir str) (name str) (src str) (flags (list str)) (ov (list str))) -> str (!io !exec)
-  (let* ((bin (sh/path-join dir name))
-         (r (sh/exec-cmd (append (append (list cc "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror") flags)
-                                 (append (list "-I." "-Iext/ml" src) (append ov (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" bin)))) "")))
-    (check! (cat "build " name ": " (at r 2)) (fx= (at r 0) 0))
+(def- first-digest ((line str)) -> str (let ((w (s/split-ws line))) (if (null w) "" (car w))))
+(def- first-digests ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (first-digest (car lines)) (first-digests (cdr lines)))))
+
+;; The requests of cs, one per line.
+(def- requests ((cs (list (pair str str)))) -> str (if (null cs) "" (cat (cdr (car cs)) "\n" (requests (cdr cs)))))
+
+;; The flags in xs.
+(def- keep-flags ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((s/starts-with (car xs) "-") (cons (car xs) (keep-flags (cdr xs)))) (t (keep-flags (cdr xs)))))
+
+;; ---- Builds ----
+
+(def- driver () -> str "tests/ml/ffi/cuda_leaves/w48_pure_drivers/jagged_driver.aln")
+
+;; Runs build_driver.aln, which both suites with drivers in w48_pure_drivers share.
+(def- run-build ((args (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-cmd (append (list (find-alien-run) "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir" "tests/ml/w31_pure_drivers"
+                             "tests/ml/runtime_leaves/w48_pure_drivers/build_driver.aln") args) ""))
+
+;; Flags of the C runtime. It is compiled unmodified, with a numbered calloc that can fail and without its main.
+(def- runtime-flags ((ov (list str))) -> (list str)
+  (append (list "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "-D_GNU_SOURCE="
+                "-Dcalloc=t_calloc" "-Dmain=rt_daemon_main" "-include" "ext/ml/alien_ml_rt.c")
+          (keep-flags ov)))
+
+;; Compiles the runtime with cc and links it with the driver objects objs. Returns the path of the program.
+(def- build! ((cc str) (dir str) (name str) (extra (list str)) (objs (list str)) (ov (list str))) -> str (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join dir name)) (obj (cat bin ".o"))
+         (r (run-build (append (list "runtime" obj cc "/dev/null" (driver) "--") (runtime-flags ov) extra)))
+         (_r (check! (cat "build " name ": " (at r 1) (at r 2)) (fx= (at r 0) 0)))
+         (l (sh/exec-cmd (append (cons cc extra) (cons obj objs) (keep-non-flags ov nil)
+                                 (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" bin)) "")))
+    (check! (cat "link " name ": " (at l 2)) (fx= (at l 0) 0))
     bin))
 
-;; Runs a harness binary over every case and checks the digests.
-(def- check-digests! ((bin str) (label str) (cs (list (pair str str)))) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd (list bin "400") "")))
-    (check! (cat label " run failed: " (at r 2)) (fx= (at r 0) 0))
-    (check! (cat label " trace digests differ") (fx= (compare! cs (s/split-lines (s/trim (at r 1))) 0 0) 0))
-    (print (cat "[OK] " label ": " (str (len cs)) " traces match the C reference traces"))))
+;; ---- Runs ----
 
-;; Checks the traces under the host compiler, Clang trapping UBSan and Valgrind.
+;; Arguments of the driver: the requests, how many of them the long session uses, the seeded runs of each case and the
+;; address tag.
+(def- driver-args ((dir str) (runs i64) (tag i64)) -> (list str)
+  (list (sh/path-join dir "requests.txt") (str (len (cases-a))) (str runs) (str tag)))
+
+(def- run-driver! ((bin str) (label str) (dir str) (tag i64)) -> (list str) (!io !exec)
+  (let ((r (sh/exec-cmd (cons bin (driver-args dir 400 tag)) "")))
+    (check! (cat label " run failed: " (at r 2)) (fx= (at r 0) 0))
+    (if (equal (at r 2) "") nil (print (s/trim (at r 2))))
+    (s/split-lines (s/trim (at r 1)))))
+
+;; Runs a driver over every case with plain and with tagged addresses, and checks the digests. Clang and other C
+;; libraries than glibc don't preserve the FP exception flags.
+(def- check-digests! ((bin str) (label str) (dir str) (cs (list (pair str str))) (flags bool)) -> bool (!io !exec)
+  (check! (cat label " trace digests differ") (fx= (compare! cs (run-driver! bin label dir 0) flags 0 0) 0))
+  (print (cat "[OK] " label ": " (str (len cs)) " traces match the C reference traces"))
+  (check! (cat label " traces with tagged addresses differ")
+    (equal (sha256-hex (string-join (first-digests (run-driver! bin label dir 180)) " ")) (tagged-hash)))
+  (print (cat "[OK] " label ": " (str (len cs)) " traces with 0xb4-tagged device addresses match the C reference traces")))
+
+(def- output-of ((argv (list str))) -> str !exec (at (sh/exec-cmd argv "") 1))
+
+;; Checks the traces under the host compiler, Clang trapping UBSan and Valgrind. UBSan instruments the runtime: neither
+;; the leaves nor the driver are C.
 (def- run-all! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((pdir (sh/realpath dir))
          (cs (append (cases-a) (cases-b)))
          (want (append cs (append (runs) (fault-runs))))
          (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
          (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
-         (src (sh/path-join pdir "jagged-frames.c"))
-         (_w (write-file src (string-join (list (driver-src) (runner-src-a) (runner-src-b) (runner-src-c) (runner-src-e) (case-array cs) (runner-src-d) (limits-src) (checks-src) (main-src)) "\n")))
-         (bin (build! cc pdir "jagged-frames" src (list "-O2") (cdr ov)))
+         (_w (write-file (sh/path-join pdir "requests.txt") (requests cs)))
+         (d (run-build (append (list "driver" pdir "exe" cc (driver) "--") (runtime-flags (cdr ov)) (keep-non-flags (cdr ov) nil))))
+         (_d (check! (cat "build of the driver: " (at d 1) (at d 2)) (fx= (at d 0) 0)))
+         (objs (s/split-lines (s/trim (at d 1))))
+         (bin (build! cc pdir "jagged-frames" (list "-O2") objs (cdr ov)))
          (clang (sh/which "clang"))
-         (vg (sh/which "valgrind")))
-    (check-digests! bin "host compiler" want)
+         (vg (sh/which "valgrind"))
+         (flags (and (s/contains (output-of (list "uname" "-s")) "Linux") (not (s/contains (output-of (list cc "--version")) "clang")))))
+    (check-digests! bin "host compiler" pdir want flags)
     (if (stringp clang)
-      (check-digests! (build! clang pdir "jagged-frames-ubsan" src (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") (cdr ov))
-                      "Clang trapping UBSan" want)
+      (check-digests! (build! clang pdir "jagged-frames-ubsan" (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") objs (cdr ov))
+                      "Clang trapping UBSan" pdir want nil)
       (print "[SKIP] Clang trapping UBSan jagged frames: clang not found"))
     (if (stringp vg)
       (let ((r (sh/exec-cmd (vgs/valgrind-argv vg dir
-                              (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" bin "4")) "")))
+                              (append (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" bin)
+                                      (driver-args pdir 4 180))) "")))
         (check! (cat "Valgrind: " (at r 2)) (fx= (at r 0) 0))
         (print "[OK] Valgrind Memcheck: 0 errors, 0 leaks"))
       (print "[SKIP] Valgrind jagged frames: valgrind not found"))
@@ -911,6 +335,4 @@
              (_d (check! "mktemp-dir failed" (stringp dir)))
              (r (xa-try (lambda () -> bool (run-all! (str dir) (str cc))))))
         (sh/rm-rf (str dir))
-        (if (eq (at r 0) 'ok)
-          (progn (print "M18_JAGGED_FRAMES_FS_OK") 0)
-          (progn (print-err (str (at r 1))) 1))))))
+        (if (eq (at r 0) 'ok) (progn (print "M18_JAGGED_FRAMES_FS_OK") 0) (progn (print-err (str (at r 1))) 1))))))

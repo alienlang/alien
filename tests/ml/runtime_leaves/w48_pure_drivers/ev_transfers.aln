@@ -1,0 +1,247 @@
+;;; Transfers of KV blocks between sessions of a Llama-3 model, on their own stream. Closing a group waits for its
+;;; transfers there and for nothing that another group put behind them.
+;;; C types: RtKvXferState RtKvXferHdr RtLlama3Model RtLlama3Layer g_kvx
+
+(module w48_pure_drivers.ev_transfers
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w48_pure_drivers.c_fields :as c)
+  (import w48_pure_drivers.ev_kit)
+  (import w48_pure_drivers.ev_fences :only (call-range))
+  (import w48_pure_drivers.ev_lanes :only (p2p-functions!))
+  (export check-transfers)
+
+  (extern-c event-record! "ev_ev_record" ((e u64) (s u64)) -> i32)
+  (extern-c event-query "ev_ev_query" ((e u64)) -> i32)
+  (extern-c query "ev_query" ((s u64)) -> i32)
+  (extern-c try-transfer "c_rt_kvx_try_dispatch"
+    ((st c-ptr) (verb c-str) (toks c-ptr) (n i32) (reply c-ptr) (rn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+  (extern-c migrate! "c_rt_mig_nccl_xfer"
+    ((pg c-ptr) (receive bool) (p u64) (n u64) (peer i32) (what c-str) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c transfer! "c_rt_kvx_p2p"
+    ((pg c-ptr) (p u64) (n u64) (peer i32) (s u64) (receive bool) (layer i32) (code c-ptr) (msg c-ptr) (mn u64)
+     (what c-str)) -> bool)
+  (extern-c wait-stream! "c_rt_kvx_wait_stream"
+    ((st c-ptr) (pg c-ptr) (s u64) (what c-str) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c kvx-cleanup "c_rt_kvx_cleanup" ((st c-ptr)) -> void)
+  (extern-c mig-cleanup "c_rt_mig_cleanup" ((st c-ptr)) -> void)
+  (extern-c make-header "kv_as_kvx_make_hdr"
+    ((layers i64) (blocks i64) (tokens i64) (first i64) (wire i64) (heads i64) (dim i64) (out c-ptr) (n i64)) -> i64)
+
+  (def- KV () -> i64 11)
+  (def- kvx () -> int !ffi (c/global "g_kvx"))
+  ;; (engine "member"): a member of the state of the transfer engine.
+  (defmacro engine (member) `(c/get (kvx) ,(cat "RtKvXferState." member)))
+  (def- tail-event ((pg i64)) -> int !ffi (c/elem (kvx) "RtKvXferState.tail" pg))
+  ;; A receive of group pg that a later request completes.
+  (def- receiving! ((pg i64)) -> int !ffi (c/fields! (kvx) "RtKvXferState" "async_pending" 1 "async_pg" pg))
+  (def- receives? () -> bool !ffi (= (engine "async_pending") 1))
+
+  ;; ---- LLAMA3_CLOSE ----
+
+  ;; Closing the model waits for a late receive of 12 s, which is longer than the drain after an abort but within the
+  ;; 15 s of the group. A peer that never sends must not make it free the buffers early: the group is aborted, and the
+  ;; next close works.
+  (def- check-close ((missing bool)) -> i64 !ffi
+    (with-session (st (if missing 100 15000) 2)
+      (c/fill! (kvx) "RtKvXferState" "ready" 1 "owner" st "kv_stream" (KV) "pending_pg_mask" 1 "async_pending" 1)
+      (event-create! (tail-event 1) 2)
+      (event-record! (ffi-read-u64 (tail-event 1) 0) (KV))
+      (enq! (KV) 12000 (if missing (STUCK) (RUNS)) 1 0)
+      (let* ((c (if missing "close without the peer" "close after a late receive")) (start (now)) (code (k/zbuf 64))
+             (msg (k/zbuf 256))
+             (close (lambda () -> i64 (try-transfer st "LLAMA3_CLOSE" 0 3 (c/get st "RtState.shm_base") 1024 code msg
+                                                    256)))
+             (rc (close)))
+        (must c (not (poisoned? st)) (not (busy?)) (= (engine "pending_pg_mask") 0)
+          (= (ffi-read-u64 (tail-event 1) 0) 0))
+        (if missing
+          (must c (fx= rc -1) (equal (k/cstr-at code 64) "ERR_DIST_TIMEOUT") (fx= (c/counter "abort_mask") 1)
+            (<= (- (now) start) 170)
+                (fx= (close) 0))
+          (must c (fx= rc 0) (fx= (c/counter "abort_mask") 0) (= (- (now) start) 12000)))
+        (must c (not (receives?)) (clean?)))
+      (kvx-cleanup st)))
+
+  ;; ---- A transfer that fails, and one of another group behind it ----
+
+  (def- on-upload ((_to int) (_from int) (_n int)) -> i64 0)
+  ;; What a peer sent: the header of two layers with one block of 16 tokens and the first token 5.
+  (def- on-header ((to int) (_from int) (n int)) -> i64 !ffi
+    (must "received header" (= n (c/size "RtKvXferHdr")) (= (make-header 2 1 16 5 0 2 16 to n) 0))
+    0)
+  ;; A model of two small layers on group 1, and an engine with its buffers.
+  (def- small-model! ((st int)) -> i64 !ffi
+    (let ((m (c/fields! (c/new "RtLlama3Model") "RtLlama3Model" "pg_id" 1 "world" 1 "batch" 2 "capacity" 64 "blocks" 4
+                        "shape.layers" 2 "shape.dim" 32 "shape.heads" 2 "shape.kv" 2 "shape.ffn" 64 "shape.vocab" 100
+                        "shape.dh" 16
+                        "tokens.dev_ptr" (c/tag 12288))))
+      (k/times (l 0 2)
+        (let ((keys (c/tag (fx* 1048576 (fx+ l 1)))))
+          (c/fields! (c/elem m "RtLlama3Model.layer" l) "RtLlama3Layer" "keys.nbytes" 65536 "values.nbytes" 65536
+                     "keys.dev_ptr" keys "values.dev_ptr" (+ keys 524288))))
+      (c/fields! st "RtState" "llama3_model" m
+        "cu.cuMemcpyHtoD_v2" (ffi-callback on-upload ((to u64) (from c-ptr) (n u64)) -> i32)
+        "cu.cuMemcpyDtoH_v2" (ffi-callback on-header ((to c-ptr) (from u64) (n u64)) -> i32))
+      (c/fill! (kvx) "RtKvXferState" "ready" 1 "owner" st "kv_stream" (KV) "cuStreamWaitEvent" (c/symbol "ev_wait")
+               "dev_hdr" (c/tag 8192) "dev_ptrs" (c/tag 16384) "dev_offs" (c/tag 20480) "dev_lens" (c/tag 24576))
+      (event-create! (c/elem (kvx) "RtKvXferState.layer_ev" 0) 2)
+      (event-create! (+ (kvx) (c/offset "RtKvXferState.async_done_ev")) 2)
+      0))
+
+  ;; A transfer of group 0 fails after 25 ms of work were enqueued. When the end of the NCCL group fails (idle and
+  ;; draining), the communicator is aborted. When the packing kernel can't launch (pack and stuck), it lives on with a
+  ;; queued header. Then group 1 receives behind it. Closing group 0 waits for its own prefix alone, which half of its
+  ;; 100 ms are reserved for, and group 1 completes.
+  (def- check-handoff ((mig bool) (why sym)) -> i64 !ffi
+    (with-session (st 100 2)
+      (let ((c (cat (if mig "migration, " "transfer, ") (str why))) (pack (member why '(pack stuck)))
+            (hangs (eq why 'stuck)))
+        (small-model! st)
+        (c/put! (c/global "g_nccl_p2p") "RtNcclP2pApi.p2p_ok" 1)
+        (p2p-functions! (not (null pack)))
+        (if pack (hook! st "cuLaunchKernel" "c_mr_fail_launch") nil)
+        (ev! op-ms 25)
+        (ev! op-mode (if hangs (STUCK) (RUNS)))
+        (wire! st (cond (mig "LLAMA3_MIG_SEND 0 1 0 16 5 bulk 0") (pack "LLAMA3_KV_SEND 0 1 0 16 5 bulk")
+                        (t "LLAMA3_KV_RECV_ASYNC 0 1 16 0")))
+        (must c (answered? st (if pack "ERR_CUDA" "ERR_DIST_NCCL")) (or (null pack) (answered? st "launch failed"))
+              (= (c/get (group 0) "RtDistGroup.aborted") (if pack 0 1)) (busy?) (not (receives?)))
+        (if (eq why 'idle) (advance! 25) nil)
+        (must c (eq (fx= (query (KV)) 0) (eq why 'idle)))
+        (p2p-functions! t)
+        (hook! st "cuLaunchKernel" "ev_kernel")
+        (ev! op-ms 200)
+        (ev! op-mode (RUNS))
+        (ev! op-comm 2)
+        (let ((events (ev n)) (records (ev rec-cnt)) (start (now)))
+          (expect! st "LLAMA3_KV_RECV_ASYNC 1 1 16 0" "4128 1")
+          ;; One record for the receive, and at most one more event for the change of the group.
+          (must c (= (now) start) (fx<= (ev n) (fx+ events 1)) (fx<= (ev rec-cnt) (fx+ records 2)) (receives?)
+            (= (engine "async_pg") 1)
+                (fx= (event-query (engine "async_done_ev")) 600))
+          (check-handoff-close c st start (if hangs 52 (if (eq why 'idle) 0 25)) hangs))
+        (complete! c st mig)
+        (kvx-cleanup st)
+        (mig-cleanup st))))
+  (def- check-handoff-close ((c str) (st int) (start int) (want i64) (hangs bool)) -> bool !ffi
+    (let ((saved (peer-copy)))
+      (wire! st "DIST_DESTROY 0")
+      (must c (answered? st (if hangs "ERR_DIST_TIMEOUT" "OK 81")) (= (- (now) start) want) (not (poisoned? st))
+            (= (c/get (group 0) "RtDistGroup.active") 0) (not (busy?)) (same-peer? saved)
+            (fx= (c/counter "abort_mask") 1)
+            (fx= (c/counter "g_r6_abort_cnt") 1) (fx= (c/counter "g_r6_destroy_cnt") 0) (fx= (c/counter "releases") 1)
+            (clean?)
+            (or (not hangs) (= (aborted-at 1 0) (+ start 50))) (receives?) (= (engine "async_pg") 1)
+            (not (= (engine "stage_buf") 0))
+            (fx= (query (KV)) 600) (fx= (c/counter "stream_destroys") 0))))
+  ;; The receive of group 1 needs 200 ms for its header and 200 ms for the payload.
+  (def- complete! ((c str) (st int) (mig bool)) -> bool !ffi
+    (expect! st "LLAMA3_KV_RECV_POLL" " 0\n")
+    (advance! 400)
+    (expect! st "LLAMA3_KV_RECV_POLL" " 1\n")
+    (expect! st (if mig "LLAMA3_MIG_RECV_COMMIT 0 1" "LLAMA3_KV_RECV_COMMIT 0 1") "4128 16 5 0")
+    (must c (not (receives?)) (not (poisoned? st)) (= (engine "xfer_count") 1) (= (engine "total_bytes") 4128)))
+
+  ;; ---- Single transfers ----
+
+  ;; Sends or receives 64 bytes of group pg on stream s.
+  (def- moves? ((pg i64) (s i64) (receive bool) (layer i64) (mig bool)) -> bool !ffi
+    (car (call-range (lambda ((code int) (msg int)) -> bool
+                       (if mig (migrate! (group pg) receive (c/tag 196608) 64 1 "m" code msg 256)
+                         (transfer! (group pg) (c/tag 196608) 64 1 s receive layer code msg 256 "k"))))))
+  (def- engine! ((st int) (stream i64)) -> int !ffi (c/fill! (kvx) "RtKvXferState" "kv_stream" stream "owner" st))
+
+  ;; A transfer of either group, which works or fails after its launch, and ends or gets stuck (for good after a
+  ;; failure). It is pending without an event of its own. Closing group 0 waits for it only if it is its own, and an
+  ;; abort ends the wait in half of the 100 ms.
+  (def- check-transfer ((mig bool) (receive bool) (fails i64) (peer i64) (hangs i64)) -> i64 !ffi
+    (with-session (st 100 2)
+      (engine! st (KV))
+      (p2p-functions! (fx= fails 0))
+      (let* ((c (cat "single transfer " (str (list mig receive fails peer hangs)))) (events (ev n))
+             (records (ev rec-cnt))
+             (own (fx= peer 0)) (own-stuck (and own (fx= hangs 1))) (lost (and own-stuck (fx= fails 1)))
+             (async (and receive (fx= fails 0))) (bit (fx+ peer 1)))
+        (ev! op-ms (cond ((fx= hangs 1) 0) (own 25) (t 200)))
+        (ev! op-mode (cond ((fx= hangs 0) (RUNS)) ((fx= fails 1) (DEAD)) (t (STUCK))))
+        (must c (eq (moves? peer (KV) receive -1 mig) (fx= fails 0)) (fx= (ev n) events) (fx= (ev rec-cnt) records)
+              (= (engine "pending_pg_mask") bit))
+        (if async (receiving! peer) 0)
+        (let ((saved (peer-copy)))
+          (must c (= (timed! st "DIST_DESTROY 0") (cond ((not own) 0) ((not own-stuck) 25) (lost 100) (t 52)))
+                (answered? st (cond (lost "ERR_SESSION_POISONED") (own-stuck "ERR_DIST_TIMEOUT") (t "OK 81")))
+                (eq (poisoned? st) lost)
+                (fx= (c/counter "abort_mask") (fx+ (if (or own-stuck (not own) (fx= fails 1)) 1 0)
+                                                   (if (and (not own) (fx= fails 1)) 2 0)))
+                (fx= (c/counter "g_r6_destroy_cnt") (if (and own (fx= fails 0) (fx= hangs 0)) 1 0)) (clean?)
+                (= (engine "pending_pg_mask") (if own 0 2)) (eq (receives?) (and async (not own)))
+                (or own (same-peer? saved)))
+          (if (fx= fails 0) (check-peer! c st saved) 0))
+        (c/fill! (kvx) "RtKvXferState"))))
+
+  ;; (with-engine (st c label stream) body ...): a session of two groups whose transfers all work, on that stream.
+  (defmacro with-engine (bind &rest body)
+    `(with-session (,(car bind) 100 2)
+       (let ((,(nth 1 bind) ,(nth 2 bind)))
+         (engine! ,(car bind) ,(nth 3 bind))
+         (p2p-functions! t)
+         ,@body
+         (must ,(nth 1 bind) (clean?))
+         (c/fill! (kvx) "RtKvXferState"))))
+  ;; Group 0 closes at once.
+  (def- closes-now! ((c str) (st int) (aborts i64)) -> bool !ffi
+    (let ((t0 (now)))
+      (expect! st "DIST_DESTROY 0" "")
+      (must c (= (now) t0) (fx= (c/counter "abort_mask") aborts) (fx= (c/counter "g_r6_destroy_cnt") (fx- 1 aborts)))))
+
+  (def- check-engine-states () -> i64 !ffi
+    (with-engine (st c "stuck receive" (KV))
+      (receiving! 0)
+      (enq! (KV) 0 (STUCK) 1 0)
+      (must c (= (timed! st "DIST_DESTROY 0") 52) (answered? st "ERR_DIST_TIMEOUT") (fx= (c/counter "abort_mask") 1)
+            (fx= (c/counter "g_r6_destroy_cnt") 0) (not (receives?)) (not (poisoned? st))))
+    (with-engine (st c "arena freed during a receive" (KV))
+      (arena!)
+      (ev! op-ms 20)
+      (must c (moves? 0 (KV) t -1 nil))
+      (receiving! 0)
+      (expect! st "DIST_P2P_AR_FREE 0" "")
+      (must c (= (c/get (group 0) "RtDistGroup.active") 1) (receives?) (= (engine "async_pg") 0)
+        (fx= (c/counter "abort_mask") 0))
+      (expect! st "DIST_DESTROY 0" "")
+      (must c (= (c/get (group 0) "RtDistGroup.active") 0) (not (receives?)) (fx= (c/counter "g_r6_destroy_cnt") 1)))
+    ;; The engine of another session is left alone, whether it has work or not.
+    (k/times (pending 0 2)
+      (with-engine (st c (cat "engine of another session " (str pending)) (CALLER))
+        (c/fields! (kvx) "RtKvXferState" "owner" (streams st) "pending_pg_mask" pending "async_pending" pending)
+        (ev! dead-s (CALLER))
+        (closes-now! c st pending)
+        (must c (= (engine "async_pending") pending) (= (engine "pending_pg_mask") pending))))
+    (with-engine (st c "sixteen layers" (KV))
+      (let ((events (ev n)) (records (ev rec-cnt)))
+        (ev! op-ms 0)
+        (k/times (l 0 16) (must c (moves? 0 (KV) nil l nil)))
+        (must c (fx= (ev n) events) (fx= (ev rec-cnt) records) (= (engine "pending_pg_mask") 1)
+              (car (call-range (lambda ((code int) (msg int)) -> bool
+                                 (wait-stream! st (group 0) (KV) "sync" code msg 256))))
+              (= (engine "pending_pg_mask") 0))
+        (closes-now! c st 0)))
+    (with-engine (st c "engine closed first" (CALLER))
+      (ev! op-ms 10)
+      (must c (moves? 0 (CALLER) t -1 nil))
+      (kvx-cleanup st)
+      (ev! dead-s (CALLER))
+      (closes-now! c st 0)))
+
+  (def check-transfers () -> bool !ffi
+    (check-close nil)
+    (check-close t)
+    (let ((p2p-ok (c/get (c/global "g_nccl_p2p") "RtNcclP2pApi.p2p_ok")))
+      (k/each (mig '(nil t)) (k/each (why '(idle draining pack stuck)) (check-handoff mig why)))
+      (c/put! (c/global "g_nccl_p2p") "RtNcclP2pApi.p2p_ok" p2p-ok))
+    (k/each (mig '(nil t))
+      (k/each (receive '(nil t))
+        (k/times (i 0 8) (check-transfer mig receive (fxand (fxshr i 2) 1) (fxand (fxshr i 1) 1) (fxand i 1)))))
+    (check-engine-states)
+    t))

@@ -1,0 +1,198 @@
+#!/usr/bin/env alien-run
+;;; Builds the parts of a pure Alien driver that is linked with the C runtime. Two suites use it: the teardown probes
+;;; of tests/ml/runtime_leaves/ and the jagged attention frames of tests/ml/ffi/cuda_leaves/.
+;;;
+;;;   build_driver.aln driver DIR KIND CC MAIN.aln -- FLAG...
+;;;   build_driver.aln runtime OBJECT CC SOURCE.c MAIN.aln -- FLAG...
+;;;
+;;; The first form compiles MAIN.aln to DIR for the host, as a program or with KIND lib as a library, and prints the
+;;; objects to link, one per line. FLAGs are those of the C runtime and its object files, whose struct layouts it reads
+;;; from the debug information that CC writes. The second form compiles SOURCE.c, or with /dev/null only the files that FLAGs include. Every static
+;;; function or variable that the driver names is a global symbol of the object too.
+;;;
+;;; The header of a driver or of a module lists what it needs: ";;; C types:", ";;; C constants:" (enumerators),
+;;; ";;; C macros:" and ";;; Leaves:" (Alien-S files next to it). Anything that fails or that the host lacks is an error.
+;;; Needs --lib-dir tests/ml/w31_pure_drivers.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+(import w48_pure_drivers.c_layout :as cl)
+
+(def- shared-root () -> str "tests/ml/runtime_leaves")
+
+;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+(def- must-run! ((what str) (argv (list str)) (stdin str)) -> str !exec
+  (let ((r (sh/exec-cmd argv stdin)))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; The compiler under test: $ALIEN_BIN, then the one of this tree, then the installed one.
+(def- alien () -> str (!io !fs-ro !exec !try)
+  (or (ch/find-tool "ALIEN_BIN" "build/alien" "alien") (error "no Alien compiler")))
+(def- darwin? () -> bool !exec (s/ends-with (ch/host-target) "-darwin"))
+
+;; The elements of xs that keep? accepts.
+(def- kept ((keep? (fn (str) bool)) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((keep? (car xs)) (cons (car xs) (kept keep? (cdr xs)))) (t (kept keep? (cdr xs)))))
+
+;; f of each element of xs, joined.
+(def- joined ((f (fn (str) str)) (xs (list str))) -> str (if (null xs) "" (cat (f (car xs)) (joined f (cdr xs)))))
+
+;; ---- What the sources of a driver name ----
+
+;; Path of module name: next to the driver in root, or in the shared directory.
+(def- module-path ((root str) (name str)) -> str !fs-ro
+  (let ((own (cat root "/w48_pure_drivers/" name ".aln")))
+    (if (sh/file-p own) own (cat (shared-root) "/w48_pure_drivers/" name ".aln"))))
+
+;; Names after "(import w48_pure_drivers." in lines.
+(def- imported ((lines (list str))) -> (list str)
+  (cond ((null lines) nil)
+        ((s/starts-with (s/trim (car lines)) "(import w48_pure_drivers.")
+         (let ((w (nth 1 (s/split-ws (s/replace-all (car lines) ")" " ")))))
+           (cons (sub w 17 (len w)) (imported (cdr lines)))))
+        (t (imported (cdr lines)))))
+
+;; Texts of the modules that wait and of all modules they import, each once.
+(def- module-texts ((root str) (wait (list str)) (seen (list str))) -> str !fs-ro
+  (cond ((null wait) "")
+        ((member (car wait) seen) (module-texts root (cdr wait) seen))
+        (t (let ((txt (read-file (module-path root (car wait)))))
+             (cat txt "\n" (module-texts root (append (cdr wait) (imported (s/split-lines txt)))
+                                         (cons (car wait) seen)))))))
+
+;; Text of the driver at path main with its modules.
+(def- driver-text ((main str)) -> str !fs-ro
+  (let ((txt (read-file main))) (cat txt "\n" (module-texts (sh/dirname (sh/dirname main))
+                                                            (imported (s/split-lines txt)) nil))))
+
+;; Words of all header lines ";;; KEY: ..." of a text, each once.
+(def- header-words ((lines (list str)) (key str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (header-words (cdr lines) key
+      (if (s/starts-with (car lines) (cat ";;; " key ": "))
+        (add-new (s/split-ws (sub (car lines) (fx+ (len key) 6) (len (car lines)))) acc)
+        acc))))
+(def- add-new ((ws (list str)) (acc (list str))) -> (list str)
+  (cond ((null ws) acc) ((member (car ws) acc) (add-new (cdr ws) acc)) (t (add-new (cdr ws) (cons (car ws) acc)))))
+
+;; C names in txt between mark and the next quote.
+(def- names-after ((txt str) (mark str) (from i64) (acc (list str))) -> (list str)
+  (let ((p (string-find txt mark from)))
+    (if (fx< p 0) acc
+      (let* ((a (fx+ p (len mark))) (b (string-find txt "\"" a)))
+        (names-after txt mark b (add-new (list (sub txt a b)) acc))))))
+;; Text without its comment lines.
+(def- code-of ((txt str)) -> str
+  (string-join (kept (lambda ((ln str)) -> bool (not (s/starts-with (s/trim ln) ";"))) (s/split-lines txt)) "\n"))
+;; Those that the driver main or a leaf uses. Messages may start with "c_" too.
+(def- c-names ((main str)) -> (list str) !fs-ro
+  (let* ((own (driver-text main))
+         (txt (code-of (cat own (leaf-texts (sh/dirname main) (header-words (s/split-lines own) "Leaves" nil))))))
+    (kept (lambda ((n str)) -> bool (and (fx> (len n) 0) (fx= (len (s/split-ws n)) 1) (not (s/contains n ":"))))
+      (names-after txt "\"c_" 0 (names-after txt "global \"" 0 (names-after txt "counter \"" 0 nil))))))
+(def- leaf-texts ((root str) (leaves (list str))) -> str !fs-ro
+  (if (null leaves) "" (cat (read-file (sh/path-join root (car leaves))) (leaf-texts root (cdr leaves)))))
+
+;; ---- The driver ----
+
+;; "symbol:WORDS" for each line (extern-leaf local "symbol" ((name i64) ...) -> i64) of an Alien-S file.
+(def- leaf-imports ((lines (list str))) -> (list str)
+  (cond ((null lines) nil)
+        ((s/starts-with (car lines) "(extern-leaf ")
+         (let* ((ln (car lines)) (a (fx+ (string-find ln "\"" 0) 1)) (b (string-find ln "\"" a)))
+           (cons (cat (sub ln a b) ":" (str (fx- (len (s/split-str (sub ln b (string-find ln " -> " b)) " i64)")) 1)))
+                 (leaf-imports (cdr lines)))))
+        (t (leaf-imports (cdr lines)))))
+(def- leaf-object! ((dir str) (src str)) -> str (!io !fs-ro !exec !try)
+  (let ((obj (sh/path-join dir (cat (sh/basename src) ".o"))) (cs (leaf-imports (s/split-lines (read-file src)))))
+    (must-run! (cat "compile " src)
+      (append (list (alien) "--target" (ch/host-target) "-O2" "--verify-ir" "--allow-static-mut" "--file" src "--out-obj"
+                    obj)
+              (if (null cs) nil (list "--allow-extern-leaf" (string-join cs ",")))) "")
+    obj))
+
+;; Undefined symbols of objects, and the object of each of the Alien-S files next to the driver.
+(def- wanted-symbols! ((objs (list str))) -> (list str) !exec
+  (if (null objs) nil (append (s/split-ws (must-run! "nm" (list "nm" "-u" (car objs)) ""))
+                              (wanted-symbols! (cdr objs)))))
+(def- leaf-objects! ((dir str) (root str) (leaves (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (if (null leaves) nil (cons (leaf-object! dir (sh/path-join root (car leaves)))
+                              (leaf-objects! dir root (cdr leaves)))))
+
+;; Alien-S objects refer to a signature symbol for each C function they import. Only another Alien-S object could
+;; define it, so an assembler file does. Nothing reads these symbols.
+(def- signature-labels! ((objs (list str)) (path str)) -> str (!fs !fs-ro !exec)
+  (let ((syms (kept (lambda ((w str)) -> bool (s/contains w "xa_leafsig_")) (wanted-symbols! objs))) (mac (darwin?)))
+    (write-file path
+      (cat ".text\n"
+           (joined (lambda ((y str)) -> str (cat (if mac ".globl " ".weak ") y "\n"
+                                                 (if mac (cat ".weak_definition " y "\n") "") y ":\n"))
+                   (add-new syms nil))
+           (if mac "" ".section .note.GNU-stack,\"\",%progbits\n")))
+    path))
+
+;; False for an object file.
+(def- source-flag? ((f str)) -> bool (not (s/ends-with f ".o")))
+;; Reads the layouts, compiles the driver and its leaves, and prints the objects. ELF debug information has its final
+;; offsets only after a link, so the runtime and the object files among flags become a program there. It never runs, so it
+;; may miss the functions of the driver.
+(def- build-driver! ((dir str) (kind str) (cc str) (main str) (flags (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((txt (driver-text main)) (lines (s/split-lines txt))
+         (words (lambda ((key str)) -> (list str) (header-words lines key nil)))
+         (info (sh/path-join dir "layout.image")) (obj (sh/path-join dir "driver.o")) (root (sh/dirname (sh/dirname main)))
+         (none (list "-x" "c" "/dev/null")))
+    (must-run! "compile the runtime for its layouts"
+      (cons cc (append flags (if (darwin?) (list "-c") (list "-nostdlib" "-Wl,--unresolved-symbols=ignore-all"))
+                       (list "-w" "-O0" "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-o" info) none)) "")
+    (write-file (sh/path-join dir "w48_layout.aln")
+      (cl/layout-module info (cl/macros! (cons cc (append (kept source-flag? flags) none)))
+                        (funcall words "C types") (funcall words "C constants") (funcall words "C macros")))
+    (sh/rm-rf info)
+    (must-run! (cat "compile " main)
+      (append (list (alien) "--target" (ch/host-target) "-O2" "--verify-ir" "--lib-dir" "lib" "--lib-dir" root
+                    "--lib-dir" (shared-root)
+                    "--lib-dir" dir "--file" main "--out-obj" obj)
+              (if (equal kind "lib") (list "--lib") nil)) "")
+    (let ((leaves (leaf-objects! dir (sh/dirname main) (funcall words "Leaves")))
+          (kit (leaf-object! dir (cat (shared-root) "/w18_pure_drivers/driver_state.als"))))
+      (print (string-join (cons obj (cons kit (cons (signature-labels! (cons kit leaves)
+                                                                       (sh/path-join dir "signatures.s")) leaves))) "\n")))
+    0))
+
+;; ---- The runtime ----
+
+;; Those of flags that also matter when the input is LLVM IR.
+(def- code-flags ((flags (list str))) -> (list str)
+  (kept (lambda ((f str)) -> bool (or (s/starts-with f "-O") (s/starts-with f "-f"))) flags))
+
+;; Compiles C source src to obj, where each static function or variable of names is also a global symbol c_NAME. GCC
+;; keeps static functions on request, and the assembler can name them again. Clang drops them from optimized code, so
+;; the names go into its IR, before it optimizes.
+(def- build-runtime! ((obj str) (cc str) (src str) (names (list str)) (flags (list str))) -> i64 (!fs !exec)
+  (let* ((clang (s/contains (must-run! "compiler version" (list cc "--version") "") "clang")) (us (if (darwin?) "_" ""))
+         (mid (cat obj (if clang ".ll" ".s")))
+         (keep (if clang (list "-femit-all-decls" "-fkeep-static-consts" "-Xclang" "-disable-llvm-passes" "-emit-llvm")
+                 (list "-fkeep-static-functions" "-fkeep-inline-functions")))
+         (again (if clang (lambda ((n str)) -> str (cat "@c_" n " = alias i8, ptr @" n "\n"))
+                  (lambda ((n str)) -> str (cat "\t.globl " us "c_" n "\n\t.set " us "c_" n ", " us n "\n")))))
+    (must-run! "compile the runtime" (cons cc (append flags keep (list "-S" "-x" "c" src "-o" mid))) "")
+    (must-run! "name static functions" (list "/bin/sh" "-c" "cat >> \"$1\"" "sh" mid) (joined again names))
+    (must-run! "assemble the runtime"
+      (cons cc (append (if clang (append (code-flags flags) (list "-x" "ir")) nil) (list "-c" mid "-o" obj))) "")
+    (sh/rm-rf mid)
+    0))
+
+;; The words of xs after "--".
+(def- after-dashes ((xs (list str))) -> (list str)
+  (cond ((null xs) (error "build_driver: no --")) ((equal (car xs) "--") (cdr xs)) (t (after-dashes (cdr xs)))))
+
+;; Either form of the command line.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv))) (word (lambda ((i i64)) -> str (nth i av))) (flags (after-dashes av)))
+    (cond
+      ((equal (funcall word 0) "driver") (build-driver! (funcall word 1) (funcall word 2) (funcall word 3)
+                                                        (funcall word 4) flags))
+      ((equal (funcall word 0) "runtime")
+       (build-runtime! (funcall word 1) (funcall word 2) (funcall word 3) (c-names (funcall word 4)) flags))
+      (t (error "usage: build_driver.aln driver|runtime ...")))))

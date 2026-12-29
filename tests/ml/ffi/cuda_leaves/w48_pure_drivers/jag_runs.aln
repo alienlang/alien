@@ -1,0 +1,351 @@
+;;; Runs of the jagged attention traces: seeded changes of a request, one case many times, long sessions, single
+;;; faults, and direct calls of the Tensor Core launchers.
+;;; C types: RtJagBmmAttnState
+
+(module w48_pure_drivers.jag_runs
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w48_pure_drivers.c_fields :as c)
+  (import w48_pure_drivers.jag_state)
+  (import w48_pure_drivers.jag_trace :only (traced!))
+  (export run-case! run-session! run-faults! run-launchers! bounds)
+
+  ;; ---- Changes of a request ----
+
+  (def- edges () -> (list str)
+    '("0" "1" "-1" "2" "3" "2147483647" "2147483648" "-2147483649" "9223372036854775807" "9223372036854775808" "abc"
+      "" "1e39"
+      "1e300" "nan" "inf" "-inf" "-0.0" "1e30" "9.9e29" "-1e30" "1e-46" "1e-310" "0.5" "64" "128" "65535" "65536"
+      "1.5x" " 1" "+1"
+      "0x10" "32" "255" "256" "eps=1e-3" "eps=0" "eps=1" "eps=1e-5" "P=4" "P=0" "P=2.5" "P=-7" "P=1e300" "P=nan"
+      "NB=3" "NB=0"
+      "NB=255" "NB=256" "NB=1e10" "ts_div=0" "ts_div=0.01" "ts_div=100" "ts_div=101" "ts_div=0.7" "=5" "noeq" "zz=1"
+      "zz=1e-310"
+      "pos_w=0" "ts=0" "u=0" "y=x" "dgamma=0" "attn=-1" "pad=1.5" "pad=0" "pad=-1" "pad=3e9" "pad=2147483647"
+      "pad=nan" "pad="
+      "padd=1" "pad=1e39" "pad=1e-310" "pad=65535.5" "f32" "bf16" "f16" "e4m3" "e5m2"))
+
+  ;; Address of argument i, or of what follows its "=".
+  (def- value-at ((i i64)) -> int !ffi (+ (tok i) (fx+ (find-char (text (tok i)) "=") 1)))
+  (def- random-argument () -> i64 !ffi (fx+ 3 (rnd (fx- (num n-tokens) 3))))
+
+  ;; Puts an edge value, a handle or a stale handle in an argument, and mostly keeps its key.
+  (def- change-argument! ((kind i64)) -> bool !ffi
+    (let* ((i (random-argument)) (edge (rnd (length (edges)))) (h (rnd (fx+ (num n-slots) 1))) (stale (rnd 8))
+           (keep (and (fx>= (find-char (text (tok i)) "=") 0) (fx> (rnd 3) 0))))
+      (put-text! (if keep (value-at i) (tok i))
+                 (if (or (fx< kind 5) (fx= h 0)) (nth edge (edges)) (handle h (if (fx> stale 0) 1 2))) 24)))
+
+  (def- numel ((s int)) -> int !ffi (s64 (c/get s "RtSlot.numel")))
+  (def- scale! ((s int) (by i64)) -> int !ffi
+    (c/fields! s "RtSlot" "numel" (wrap (* by (numel s))) "nbytes" (wrap (* by (c/get s "RtSlot.nbytes")))))
+  (def- half ((n int)) -> int (if (< n 0) (- 0 (/ (- 0 n) 2)) (/ n 2)))
+  ;; Changes the type, size, address or place of a tensor.
+  (def- change-tensor! () -> any !ffi
+    (let ((s (slot (fx+ 1 (rnd (num n-slots))))) (dev (lambda ((p int)) -> int (c/get p "RtSlot.dev_ptr"))))
+      (case (rnd 9)
+        ((0) (c/put! s "RtSlot.dtype" (nth (rnd 5) (types))))
+        ((1) (c/put! s "RtSlot.numel" (wrap (+ (numel s) (if (fx> (rnd 2) 0) 1 -1)))))
+        ((2) (c/put! s "RtSlot.numel" (wrap (half (numel s)))))
+        ((3) (scale! s 2))
+        ((4) (let ((n (c/get s "RtSlot.nbytes"))) (c/put! s "RtSlot.nbytes" (if (= n 0) 0 (- n 1)))))
+        ((5) (c/put! s "RtSlot.dev_ptr" (+ (dev s) (fxshl 1 (rnd 5)))))
+        ((6) (c/put! s "RtSlot.dev_ptr" (if (fx> (rnd 3) 0) (dev (slot (fx+ 1 (rnd (num n-slots))))) 0)))
+        ((7) (c/put! s "RtSlot.is_cuda" 0))
+        (else (scale! s 1024)))))
+
+  (def- letter ((s str)) -> str !ffi (let ((i (rnd (len s)))) (sub s i (fx+ i 1))))
+  ;; Corrupts, cuts or extends the verb.
+  (def- change-verb! () -> bool !ffi
+    (let* ((v (text (tok 2))) (n (len v)) (i (rnd (fx+ n 1))))
+      (put-text! (tok 2)
+        (cond ((fx>= i n) (cat v (letter "XD_"))) ((fx> (rnd 2) 0) (sub v 0 i))
+              (t (cat (sub v 0 i) (letter "_XFBD32") (sub v (fx+ i 1) n))))
+        48)))
+  ;; Swaps two arguments, or repeats one at the end.
+  (def- change-order! () -> bool !ffi
+    (let* ((a (random-argument)) (b (random-argument)) (w (text (tok a))) (n (num n-tokens)))
+      (if (fx> (rnd 2) 0) (k/copy! (tok a) (tok b) 48)
+        (progn (num! n-tokens (fx+ n 1)) (put-text! (tok n) w 48) (tok n)))
+      (put-text! (tok b) w 48)))
+  ;; One change. The last kind sends a word more, left from an earlier request, or one less.
+  (def- mutate! () -> any !ffi
+    (let ((kind (rnd 12)) (n (num n-tokens)))
+      (cond
+        ((and (fx< kind 7) (fx> n 3)) (change-argument! kind))
+        ((and (fx< kind 11) (fx> (num n-slots) 0)) (change-tensor!))
+        ((fx= (rnd 3) 0) (change-verb!))
+        ((and (fx> (rnd 2) 0) (fx> n 5)) (change-order!))
+        (t (num! n-tokens (cond ((fx> (rnd 2) 0) (fx+ n 1)) ((fx> n 3) (fx- n 1)) (t n)))))))
+
+  ;; ---- One case ----
+
+  ;; Integers on both sides of the limits, which each argument of a case takes after the seeded runs.
+  (def- limits () -> (list int)
+    '(-1 0 1 2 3 4 7 8 16 32 63 64 65 127 128 129 255 256 1024 2048 16384 16385 65535 65536 268435456 268435457
+      2147479551 2147479552
+      2147483647 2147483648 2305843009213693951 9223372036854775807))
+  (def bounds () -> i64 (length (limits)))
+
+  (def- fail-at ((n i64)) -> i64 !ffi (let ((call (fx+ 1 (rnd n)))) (fx+ call (if (fx> (rnd 3) 0) 0 100))))
+  ;; Offsets of the two jagged sides in the order of the tensors, where some runs break one of them.
+  (def- set-offsets! ((broken i64)) -> i64 !ffi
+    (k/times (i 0 8) (set-offset! i (nth i '(0 30 70 70 0 40 100 100))))
+    (case broken ((1) (set-offset! 3 69)) ((2) (set-offset! 5 101)) ((3) (set-offset! 0 1)) ((4) (set-offset! 6 39))
+          (else 0)))
+  ;; Another device, or another kind of session.
+  (def- change-session! () -> i64 !ffi
+    (num! optin (pick '(166912 101376 65536 40000 1048576)))
+    (num! sms (pick '(108 108 1 0 5000)))
+    (num! cc (pick '(90 80 89 120)))
+    (cond ((fx= (rnd 40) 0) (put-text! (+ (st) (c/offset "RtState.sm_arch")) "sm_75" 16))
+          ((fx= (rnd 80) 0) (c/put! (st) "RtState.is_cuda" 0))
+          ((fx= (rnd 80) 0) (c/put! (st) "RtState.cu.is_mock" 1))
+          (t 0))
+    (if (fx= (rnd 30) 0) (c/put! (st) "RtState.cu.dl_handle" 0) 0))
+  ;; Loads the modules with the untraced request and builds it again.
+  (def- warm! ((request str)) -> bool !ffi
+    (let ((det (c/get (st) "RtState.deterministic")))
+      (num! quiet 1)
+      (traced! "warm")
+      (num! quiet 0)
+      (build! request)
+      (c/fields! (st) "RtState" "deterministic" det "poisoned" 0 "cuda_launches" 0)
+      t))
+  ;; Gives argument i the value v. False when it is a handle.
+  (def- bound-argument! ((i i64) (v int)) -> bool !ffi
+    (let* ((w (text (tok i))) (q (find-char w "=")))
+      (if (and (> (number-in w (fx+ q 1)) 32768) (or (fx>= q 0) (fx> (num n-slots) 0))) nil
+        (progn (put-text! (value-at i) (str v) 24) t))))
+
+  ;; Run i of a case. The first two send the request as it is to a new session, in the normal mode and in the
+  ;; deterministic one, and then again. Up to seeded they have seeded changes, a warm or cold session, an open capture
+  ;; and a failing driver call. After that each argument takes each limit.
+  (def run-case! ((request str) (i i64) (seeded i64)) -> i64 !ffi
+    (fresh!)
+    (build! request)
+    (let* ((plain (fx< i 2)) (random (and (not plain) (fx< i seeded))) (cold (or plain (and random (fx= (rnd 6) 0))))
+           (st (st))
+           (graph (c/elem st "RtState.cgraphs" 1)))
+      (num! fail 0)
+      (set-offsets! (if random (rnd 16) 0))
+      (c/fields! st "RtState" "deterministic" (if plain i (if (fx= (rnd 3) 0) 1 0)) "comp_epoch" 7)
+      (if (fx= i 1) (num! cc 80) 0)     ; the FP8 kernels of the sm_80 module
+      (if plain 0 (change-session!))
+      (let ((capture (if cold nil (progn (warm! request) (and random (fx= (rnd 4) 0))))))
+        (if (and (fx>= i seeded) (not plain)
+                 (not (bound-argument! (fx+ 3 (fx/ (fx- i seeded) (bounds)))
+                                       (nth (fxmod (fx- i seeded) (bounds)) (limits)))))
+          0
+          (progn
+            (if random (k/times (_m 0 (rnd 3)) (mutate!)) nil)
+            (c/fields! st "RtState" "cu.is_capturing" (if capture 1 0) "cu.capturing_gid" 1)
+            (c/fields! graph "RtCudaGraph" "in_use" (if capture 1 0) "cap_seq" 5)
+            (num! fail (if (and random (fx= (rnd 4) 0)) (fail-at 16) 0))
+            (num! plain (if plain 1 0))
+            (num! next (device 105553116266496))
+            (traced! (cond (capture "capture") (cold "cold") (t "eager")))
+            (num! plain 0)
+            (if plain (traced! "again") 0))))
+      (done!)))
+
+  ;; ---- A long session ----
+
+  (def- random-stream ((common bool)) -> int !ffi
+    (let ((n (if common (fx+ 48 (fx* 8 (rnd 4))) (fx+ 256 (fx* 8 (rnd 60)))))) (stream n)))
+  ;; A gradient whose workspace grows with q.
+  (def- growing ((q i64)) -> str
+    (let ((f (cat " $f" (str q))))
+      (cat "FLASH_ATTN_VARLEN_BWD" f f f f f " $f" (str (fx/ q 64)) " $i2 $i2" f f f " 1 1 64 0.125 0")))
+  (def- change-streams! () -> i64 !ffi
+    (let ((ss (ref streams)))
+      (k/times (j 1 16)
+        (if (fx= (rnd 4) 0)
+          (progn
+            (ffi-write-u8 (c/elem ss "RtCudaStreamsState.stream_used" j) 0 (rnd 2))
+            (ffi-write-ptr (c/elem ss "RtCudaStreamsState.streams" j) 0 (random-stream (fx> (rnd 2) 0))))
+          nil))
+      (c/put! ss "RtCudaStreamsState.comm_stream" (if (fx> (rnd 3) 0) 0 (random-stream nil)))))
+  ;; Request i of n: workspaces of growing size over many streams, captured graphs that keep them alive, freed graphs
+  ;; (often when live is 0) and failing calls. seq numbers the captures.
+  (def- session-step! ((requests (list str)) (live i64) (i i64) (n i64) (seq i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let ((q (fxshl 4096 (rnd (if (fx> (rnd 2) 0) 16 8)))) (st (st)))
+        (build! (if (fx> (rnd 3) 0) (growing q) (str (pick requests))))
+        (c/fields! st "RtState" "poisoned" 0 "deterministic" (rnd 2)
+                   "cu.stream" (random-stream (fx> (rnd (if (fx= live 2) 1 3)) 0)))
+        (change-streams!)
+        (let* ((g (fx+ 1 (rnd 2))) (graph (c/elem st "RtState.cgraphs" g)))
+          (c/put! st "RtState.cu.capturing_gid" g)
+          (if (fx= (rnd (if (fx> live 0) 400 12)) 0)
+            (c/put! (c/elem st "RtState.cgraphs" (fx+ 1 (rnd 2))) "RtCudaGraph.in_use" 0) 0)
+          (num! fail (if (fx= (rnd 5) 0) (fail-at 8) 0))
+          (traced! "session")
+          (if (fx> (rnd 2) 0) (session-step! requests live (fx+ i 1) n seq)
+            (let* ((new (or (= (c/get graph "RtCudaGraph.cap_seq") 0) (fx= (rnd 8) 0)))
+                   (seq (if (and new (fx= live 0)) (fx+ seq 1) seq)))
+              (c/fields! st "RtState" "cu.is_capturing" 1 "poisoned" 0)
+              (c/put! graph "RtCudaGraph.in_use" 1)
+              (if new (c/put! graph "RtCudaGraph.cap_seq" (if (fx> live 0) 11 seq)) 0)
+              (traced! "capture")
+              (c/put! st "RtState.cu.is_capturing" 0)
+              (session-step! requests live (fx+ i 1) n seq)))))))
+  (def run-session! ((requests (list str)) (n i64)) -> i64 !ffi
+    (fresh!)
+    (c/fields! (st) "RtState" "streams_state" (ref streams) "comp_epoch" 7)
+    (session-step! requests (rnd 3) 0 n 10)
+    (done!))
+
+  ;; ---- One fault at a time ----
+
+  (def- untraced! ((request str) (det i64)) -> i64 !ffi (num! quiet 1) (again! request det) (traced! "warm")
+    (num! quiet 0))
+  ;; Each allocation fails alone and with an earlier or later driver call, on a new session and on a loaded one.
+  (def- fail-calls! ((request str) (det i64)) -> bool !ffi
+    (k/times (loaded 0 2)
+      (k/times (oom 0 3)
+        (k/times (call 0 9)
+          (fresh!)
+          (if (fx= loaded 1) (untraced! "JAGGED_ATTN_PREPARE" det) 0)
+          (again! request det)
+          (num! oom oom)
+          (num! fail call)
+          (traced! "fault")
+          (done!)))))
+
+  ;; (each! change ...): sends the request with one change at a time.
+  (defmacro each! (request det &rest changes)
+    (if (null changes) 0 `(progn (again! ,request ,det) ,(car changes) (traced! "each")
+                            (each! ,request ,det ,@(cdr changes)))))
+  ;; (each-with (p member of s) change): changes every tensor p with the same member as s.
+  (defmacro each-with (bind change)
+    (let ((q (cat "RtSlot." (nth 1 bind))))
+      `(let ((old# (c/get ,(nth 3 bind) ,q)))
+         (k/times (j# 1 (fx+ (num n-slots) 1)) (let ((,(car bind) (slot j#)))
+                                                 (if (= (c/get ,(car bind) ,q) old#) ,change 0))))))
+  (def- add-elements! ((s int) (n i64)) -> i64 !ffi (c/put! s "RtSlot.numel" (wrap (+ (numel s) n))))
+  (def- times-elements! ((s int) (n i64)) -> i64 !ffi (c/put! s "RtSlot.numel" (wrap (* n (numel s)))))
+  (def- move! ((s int) (p int)) -> i64 !ffi (c/put! s "RtSlot.dev_ptr" (wrap p)))
+  (def- end-of ((s int)) -> int !ffi (+ (c/get s "RtSlot.dev_ptr") (c/get s "RtSlot.nbytes")))
+
+  ;; This tensor alone, and all tensors of its type or size, get another one.
+  (def- change-each! ((r str) (det i64) (i i64)) -> bool !ffi
+    (let ((s (slot i)))
+      (k/each (type (types))
+        (each! r det (c/put! s "RtSlot.dtype" type) (each-with (p "dtype" of s) (c/put! p "RtSlot.dtype" type))))
+      (k/times (n -2 3) (each! r det (add-elements! s n)))
+      (each! r det (c/put! s "RtSlot.numel" 0) (times-elements! s 2) (c/put! s "RtSlot.numel" (wrap (half (numel s))))
+        (c/put! s "RtSlot.is_cuda" 0) (c/put! s "RtSlot.gen" 2) (move! s 0) (c/put! s "RtSlot.nbytes" 0))
+      (k/times (n -1 2)
+        (each! r det (each-with (p "numel" of s) (if (fx= n 0) (times-elements! p 2) (add-elements! p n)))))))
+  ;; Tensor i in place of tensor j or next to it: the same handle, the same range, touching ranges, ranges one byte
+  ;; into each other or at the end of the address space, and both resized.
+  (def- change-pair! ((r str) (det i64) (i i64) (j i64)) -> i64 !ffi
+    (let ((a (slot i)) (b (slot j)))
+      (each! r det
+        (k/times (i-arg 3 (num n-tokens))
+          (let ((p (value-at i-arg))) (if (equal (text p) (handle i 1)) (put-text! p (handle j 1) 24) nil)))
+        (move! a (c/get b "RtSlot.dev_ptr")) (move! a (end-of b)) (move! a (- (end-of b) 1))
+        (progn (move! a -8) (move! b -4)))
+      (if (fx< j i)
+        (each! r det (progn (add-elements! a 1) (add-elements! b 1))
+               (progn (times-elements! a 2) (times-elements! b 2)))
+        0)))
+  ;; Leaves out argument i, or gives it as 0.
+  (def- change-word! ((r str) (det i64) (i i64)) -> i64 !ffi
+    (each! r det
+      (let ((n (num n-tokens))) (ffi-memmove (tok i) (tok (fx+ i 1)) (fx* 48 (fx- n i))) (num! n-tokens (fx- n 1)))
+      (put-text! (value-at i) "0" 24)))
+  (def run-faults! ((request str) (det i64)) -> i64 !ffi
+    (fail-calls! request det)
+    (fresh!)
+    (untraced! request det)
+    (let ((n (fx+ (num n-slots) 1)))
+      (k/times (i 1 n)
+        (change-each! request det i)
+        (k/times (j 1 n) (if (fx= i j) 0 (change-pair! request det i j)))))
+    (again! request det)
+    (k/times (i 3 (num n-tokens)) (change-word! request det i))
+    (done!))
+
+  ;; ---- Launchers ----
+
+  (extern-c bmm-init "c_rt_cuda_jag_bmm_attn_init" ((st c-ptr) (js c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c bmm-free "c_rt_cuda_jag_bmm_attn_free" ((st c-ptr) (js c-ptr)) -> void)
+  (extern-c launch-forward "c_rt_cuda_jag_attn_fwd"
+    ((st c-ptr) (js c-ptr) (in i32) (out i32) (dim i32) (q u64) (k u64) (v u64) (cu-q u64) (cu-k u64) (o u64)
+     (lse u64) (b i64)
+     (total-q i64) (total-k i64) (max-q i64) (h i64) (h-kv i64) (scale f32) (out-scale f32) (mode i32)) -> i32)
+  (extern-c launch-backward "c_rt_cuda_jag_attn_bwd"
+    ((st c-ptr) (js c-ptr) (fp8 bool) (dim i32) (q u64) (k u64) (v u64) (o u64) (dout u64) (lse u64) (delta u64)
+     (cu-q u64) (cu-k u64)
+     (dq u64) (dk u64) (dv u64) (b i64) (total-q i64) (total-k i64) (max-q i64) (max-k i64) (h i64) (h-kv i64)
+     (qk f32) (dp f32)
+     (sq f32) (sk f32) (sv f32) (so f32) (mode i32)) -> i32)
+  (extern-c launch-dense "c_rt_cuda_jag_dense_bmm"
+    ((st c-ptr) (js c-ptr) (in i32) (out i32) (trans bool) (silu bool) (x u64) (y u64) (offsets u64) (o u64) (b i64)
+     (total i64)
+     (longest i64) (k i64) (n i64) (scale f32) (inverse f32)) -> i32)
+
+  ;; A length: mostly a plausible one, else one at a limit.
+  (def- odd-length () -> int !ffi
+    (let ((xs '(-1 0 1 2 7 8 63 64 65 96 128 1048576 4194240 4194241 2147483647 2147483648 1152921504606846975
+                9223372036854775807
+                -9223372036854775808)))
+      (if (fx> (rnd 3) 0) (nth (fx+ 1 (rnd 8)) xs) (pick xs))))
+  (def- single ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; Calls one of the launchers with unchecked shapes, and sometimes without a session or without kernels.
+  (def- call-launcher! ((js int) (empty int)) -> i64 !ffi
+    (let* ((ds (k/listing (lambda ((_i i64)) -> any (odd-length)) 8))
+           (fs (k/listing (lambda ((_i i64)) -> any (single (f64* (f64 (rnd 1000)) (single 0.37)))) 6))
+           (d (lambda ((i i64)) -> int (nth i ds)))
+           (f (lambda ((i i64)) -> f64 (nth i fs)))
+           (dim (nth (fxmod (rnd 9) 5) '(32 64 128 0 96)))
+           (mode (if (fx> (rnd 9) 0) (rnd 4) (fx- (rnd 9) 4)))
+           (in (rnd 4))
+           (out (rnd 4))
+           (which (rnd 3))
+           (st (if (fx> (rnd 60) 0) (st) 0))
+           (j
+             (cond
+               ((fx> (rnd 60) 0) js)
+               ((fx> (rnd 2) 0) empty)
+               (t 0)))
+           (p (lambda ((v i64)) -> int (device v))))
+      (num! calls 0)
+      (num! fail (if (fx> (rnd 6) 0) 0 (fx+ 1 (rnd 3))))
+      (note! (cat "api " (str which)))
+      (k/each (x ds) (note! (cat " " (str x))))
+      (note! (cat " dim " (str dim) " mode " (str mode) " fmt " (str in) " " (str out) " f" (str (num fail)) " ->"))
+      (let ((r (case which
+                 ((0) (launch-forward st j in out dim (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) (p 7) (d 0) (d 1) (d 2)
+                                      (d 3) (d 4) (d 5)
+                                      (f 0) (f 1) mode))
+                 ((1) (launch-backward st j (fx= (fxand in 1) 1) dim (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) (p 7) (p 8)
+                                       (p 9) (p 10) (p 11)
+                                       (p 12) (d 0) (d 1) (d 2) (d 3) (d 4) (d 5) (d 6) (f 0) (f 1) (f 2) (f 3) (f 4)
+                                       (f 5) mode))
+                 (else (launch-dense st j in out (fx= (fxand mode 1) 1) (fx= (fxand mode 2) 2) (p 1) (p 2) (p 3) (p 4)
+                                     (d 0) (d 1) (d 2)
+                                     (d 3) (d 4) (f 0) (f 1))))))
+        (note! (cat " => " (str r) "\n")))))
+  (def run-launchers! ((n i64)) -> i64 !ffi
+    (k/scope
+      (let ((js (c/new "RtJagBmmAttnState")) (empty (c/new "RtJagBmmAttnState")) (msg (k/zbuf 128)))
+        (fresh!)
+        (k/times (i 0 n)
+          (if (fx= (fxmod i 512) 0)
+            (progn
+              (num! fail 0)
+              (num! quiet 1)
+              (bmm-free (st) js)
+              (num! cc (if (fx= (fxand i 512) 0) 90 80))
+              (k/chk! "launchers ready" (bmm-init (st) js msg 128))
+              (num! quiet 0))
+            0)
+          (call-launcher! js empty))
+        (num! quiet 1)
+        (num! fail 0)
+        (bmm-free (st) js)
+        (done!)))))

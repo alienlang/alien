@@ -1,0 +1,352 @@
+;;; Direct checks of the leaves behind the jagged attention dispatchers: arguments that the C parser never sends,
+;;; inputs that end at an unreadable page, buffers that are cut by a byte, and rejected requests under floating-point
+;;; traps.
+;;; C types: RtJagFrame RtJagSlotDesc RtJagParams RtJagStep RtJagWs RtJagState RtGraphUses
+;;; C constants: RT_JAG_LEASE
+;;; C macros: RT_JAG_MAX_STEPS RT_JAG_MAX_WS RT_JAG_MAX_RETIRED FE_INVALID FE_DIVBYZERO FE_OVERFLOW FE_UNDERFLOW
+;;; C macros: PROT_NONE PROT_READ PROT_WRITE MAP_PRIVATE MAP_ANONYMOUS
+
+(module w48_pure_drivers.jag_checks
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w48_pure_drivers.c_fields :as c)
+  (import w48_pure_drivers.jag_state)
+  (import w48_pure_drivers.jag_trace :only (dispatch reply-message clear-flags!))
+  (export check-guards check-frames check-traps)
+
+  (extern-c c-sysconf-page "getpagesize" () -> i32)
+  (extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+  (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c parse-args "c_rt_jag_args"
+    ((st c-ptr) (verb i32) (toks c-ptr) (n i32) (f c-ptr) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c check-floats "c_rt_jag_check_floats" ((verb i32) (f c-ptr)) -> void)
+  (extern-c narrow-floats "c_rt_jag_narrow" ((f c-ptr)) -> void)
+  (extern-c classify "jag_as_classify_verb" ((p c-ptr) (n i64) (args i64)) -> i64)
+  (extern-c leaf-plan "jag_as_plan" ((req c-ptr) (n i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c leaf-steps "jag_as_build_steps" ((f c-ptr) (n i64) (ws u64) (prm c-ptr) (pn i64) (steps c-ptr) (sn i64))
+            -> i64)
+  (extern-c leaf-ws "jag_as_ws_step"
+    ((ws c-ptr) (wn i64) (freed c-ptr) (rn i64) (uses c-ptr) (un i64) (io c-ptr) (in i64)) -> i64)
+  (extern-c kernel-spec "jag_as_kernel_spec"
+            ((group i64) (i i64) (optin i64) (name c-ptr) (n i64) (io c-ptr) (in i64)) -> i64)
+  (extern-c option-key "jag_as_match_opt_key" ((key c-ptr) (n i64) (verb i64)) -> i64)
+  (extern-c parse-prepare "jag_as_parse_prepare" ((dtype c-ptr) (n i64) (dim i64)) -> i64)
+  (extern-c align-256 "jag_as_align256" ((x i64)) -> i64)
+  (extern-c ws-size "jag_as_ws_alloc_size" ((need i64) (have i64)) -> i64)
+
+  ;; ---- Call frames ----
+
+  ;; Bytes of a frame that the planner reads, and that the step builder reads.
+  (def- request-bytes () -> i64 (c/offset "RtJagFrame.po"))
+  (def- frame-bytes () -> i64 (c/offset "RtJagFrame.f"))
+  (def- plan ((f int)) -> i64 !ffi (leaf-plan f (request-bytes) (+ f (request-bytes)) (c/size "RtJagFrame.po")))
+
+  ;; Fills the frame f of a request with the code of the dispatcher. Gives its verb, or 0 if it is rejected or not one
+  ;; of 1 to 8.
+  (def- fill-frame! ((request str) (f int)) -> i64 !ffi
+    (fresh!)
+    (build! request)
+    (let* ((n (fx- (num n-tokens) 3)) (verb (classify (tok 2) (len (text (tok 2))) n)) (code (ref buffers)))
+      (if (or (fx< verb 1) (fx> verb 8)) 0
+        (progn
+          (c/fill! f "RtJagFrame" "verb" verb "num_sms" 108 "norm_bwd_smem" 131072)
+          (k/times (i 0 (c/count "RtJagFrame.slots")) (c/put! (c/elem f "RtJagFrame.slots" i) "RtJagSlotDesc.dtype" -1))
+          (ffi-write-f64 (c/elem f "RtJagFrame.f" 2) 0 0.301)
+          (ffi-write-f64 (c/elem f "RtJagFrame.f" 3) 0 1e-5)
+          (if (not (parse-args (st) verb (ffi-ptr-add (ref token-at) 24) n f code (+ code 64) 256)) 0
+            (progn
+              (check-floats verb f)
+              (if (fx< verb 7) (narrow-floats f) nil)
+              verb))))))
+
+  ;; ---- Refused frames ----
+
+  ;; (bad f request want change ...): the plan of the request works, and gives want after the changes.
+  (defmacro bad (f request want &rest changes)
+    `(progn
+       (k/chk! ,request (and (fx> (fill-frame! ,request ,f) 0) (fx= (plan ,f) 0)))
+       ,@changes
+       (k/chk! (cat ,(str changes) " for " ,request) (fx= (plan ,f) ,want))))
+  ;; Integer i of a frame, and the element counts of the listed tensors.
+  (def- arg! ((f int) (i i64) (v int)) -> i64 !ffi (ffi-write-u64 (c/elem f "RtJagFrame.d" i) 0 (wrap v)) 0)
+  (def- counts! ((f int) (slots (list i64)) (n int)) -> bool !ffi
+    (k/each (i slots) (c/put! (c/elem f "RtJagFrame.slots" i) "RtJagSlotDesc.numel" n)))
+  (def- empty-slot! ((f int) (i i64)) -> int !ffi
+    (c/fill! (c/elem f "RtJagFrame.slots" i) "RtJagSlotDesc" "slot_id" 99 "dev_ptr" 1152921504606846976 "dtype"
+             (c/const "DT_F32")))
+
+  ;; Counts and sizes that are negative or overflow, although the parser never sends them. Each guard has its own
+  ;; case.
+  (def- check-plans ((f int)) -> any !ffi
+    (let ((fa "FLASH_ATTN_VARLEN_FWD $f64 $f64 $f64 $i2 $i2 $f64 0 1 1 64 0.125 0")
+          (fb "FLASH_ATTN_VARLEN_BWD $f64 $f64 $f64 $f64 $f64 $f1 $i2 $i2 $f64 $f64 $f64 1 1 64 0.125 0")
+          (ha "HSTU_ATTN_FWD $f64 $f64 $f64 $i2 $f64 1 64 1 1 0")
+          (hb "HSTU_ATTN_BWD $f64 $f64 $f64 $i2 $f64 $f64 $f64 $f64 1 64 1 1 0")
+          (la "JAGGED_LAYERNORM_FWD $f64 $f64 64 1e-5")
+          (lb "JAGGED_LAYERNORM_BWD $f64 $f64 $f64 64 $f1 $f1 dgamma=$f64")
+          (tp "JAGGED_TO_PADDED $l16 $i2 $l16 1 16") (tj "PADDED_TO_JAGGED $l16 $i2 $l16 1 16"))
+      (bad f fa -1 (arg! f 3 2))
+      (bad f fb -1 (arg! f 3 2))
+      (bad f ha -1 (arg! f 2 2))
+      (bad f hb -1 (arg! f 2 -1))
+      (bad f fa -6 (counts! f '(0 5) -64))
+      (bad f fa -6 (counts! f '(1 2) -64))
+      (bad f hb -36 (empty-slot! f 12))
+      (bad f hb -37 (empty-slot! f 13))
+      (bad f la -41 (counts! f '(0 1) -64))
+      (bad f lb -41 (counts! f '(0 1 2) -64))
+      (bad f la -41 (arg! f 0 1) (counts! f '(0 1) -1))
+      (bad f lb -41 (arg! f 0 1) (counts! f '(0 1 2) -1))
+      (bad f tp -53 (arg! f 1 1) (counts! f '(0) -1))
+      (bad f lb -46 (c/put! f "RtJagFrame.norm_bwd_smem" -1) (arg! f 0 16385) (counts! f '(0 1 2 9) 16385))
+      (bad f lb 0 (c/put! f "RtJagFrame.norm_bwd_smem" -1) (arg! f 0 16384) (counts! f '(0 1 2 9) 16384))
+      (bad f tp -53 (counts! f '(0) -16))
+      (bad f tj -53 (arg! f 0 4294967296) (counts! f '(0) 68719476736))
+      (bad f tj -53 (arg! f 0 2147483648) (counts! f '(0) 34359738368))
+      (bad f tj 0 (arg! f 0 2147483647) (counts! f '(0) 34359738352))
+      (bad f tp -54 (counts! f '(1) 4611686018427387905) (arg! f 0 4) (counts! f '(2) 0))
+      (bad f tp -54 (arg! f 1 2305843009213693952) (counts! f '(2) 2305843009213693952) (counts! f '(0) 0))
+      (bad f tp -54 (arg! f 1 1152921504606846976) (counts! f '(2) 1152921504606846976) (counts! f '(0) 0))))
+
+  ;; (all want call ...): each call gives want.
+  (defmacro all (want &rest calls)
+    (if (null calls) t `(progn (k/chk! ,(str (car calls)) (fx= ,(car calls) ,want)) (all ,want ,@(cdr calls)))))
+
+  (def- check-sizes () -> bool !ffi
+    (all -256 (align-256 -256))
+    (all -1 (align-256 -255) (align-256 -1) (ws-size -1048575 0) (ws-size -1 0))
+    (all 256 (align-256 1))
+    (all 0 (align-256 0))
+    (all -1048576 (ws-size -1048576 0))
+    (let ((name (k/buf 48)) (io (k/buf 16)))
+      (all 1 (kernel-spec 0 0 0 name 48 io 16) (kernel-spec 8 0 0 name 48 io 16))
+      (all -1 (kernel-spec -1 0 0 name 48 io 16) (kernel-spec 9 0 0 name 48 io 16) (kernel-spec 0 -1 0 name 48 io 16)
+        (kernel-spec 0 0 0 name 47 io 16) (kernel-spec 0 0 0 name 48 io 15) (kernel-spec 0 0 0 0 48 io 16)
+        (kernel-spec 0 0 0 name 48 0 16))))
+
+  ;; The workspace table with its sizes, without one of the four blocks or with one byte less.
+  (def- check-workspace-guards () -> bool !ffi
+    (let ((w (k/zbuf 1280)) (r (k/zbuf 256)) (u (k/zbuf 512))
+          (io (k/i64s (cons 64 (cons 5 (k/listing (lambda ((_i i64)) -> any 0) 38))))))
+      (all -4 (leaf-ws 0 1280 r 256 u 512 io 320) (leaf-ws w 1280 0 256 u 512 io 320)
+           (leaf-ws w 1280 r 256 0 512 io 320)
+        (leaf-ws w 1280 r 256 u 512 0 320) (leaf-ws w 1279 r 256 u 512 io 320) (leaf-ws w 1280 r 255 u 512 io 320)
+        (leaf-ws w 1280 r 256 u 511 io 320) (leaf-ws w 1280 r 256 u 512 io 319))
+      (k/w! io 3 -1)
+      (all -4 (leaf-ws w 1280 r 256 u 512 io 320))
+      (k/w! io 3 0)
+      (k/w! io 4 -1)
+      (all -4 (leaf-ws w 1280 r 256 u 512 io 320))
+      (k/w! io 4 0)
+      ;; A size that is too large for a new stream, and then for one that has a buffer.
+      (k/w! io 0 -5)
+      (all -4 (leaf-ws w 1280 r 256 u 512 io 320))
+      (c/fields! w "RtJagWs" "stream" 5 "ptr" (device 4096) "bytes" 256)
+      (k/w! io 3 1)
+      (all -4 (leaf-ws w 1280 r 256 u 512 io 320))))
+
+  (def- step-bytes () -> i64 (fx* (c/const "RT_JAG_MAX_STEPS") (c/size "RtJagStep")))
+  (def check-guards () -> bool !ffi
+    (k/scope
+      (let* ((f (c/new "RtJagFrame")) (p (c/new "RtJagParams")) (pn (c/size "RtJagParams")) (q (k/buf (step-bytes)))
+             (n (frame-bytes))
+             (po (+ f (request-bytes))) (on (c/size "RtJagFrame.po")))
+        (check-plans f)
+        (check-sizes)
+        (check-workspace-guards)
+        (all -1 (option-key 0 1 3) (parse-prepare 0 3 64) (parse-prepare (k/bytes-of "f16") 3 64)
+             (leaf-plan 0 (request-bytes) po on)
+          (leaf-plan f (request-bytes) 0 on))
+        (bad f "FLASH_ATTN_VARLEN_FWD $f64 $f64 $f64 $i2 $i2 $f64 0 1 1 64 0.125 0" 0)
+        (all -1 (leaf-steps 0 n 0 p pn q (step-bytes)) (leaf-steps f n 0 0 pn q (step-bytes))
+             (leaf-steps f n 0 p pn 0 (step-bytes)))
+        (c/put! f "RtJagFrame.verb" 0)
+        (all -1 (leaf-steps f n 0 p pn q (step-bytes))))))
+
+  ;; ---- Inputs at an unreadable page ----
+
+  (def- page () -> i64 !ffi (c-sysconf-page))
+  ;; Two pages with an unreadable one behind them.
+  (def- guard-map () -> int !ffi
+    (let* ((n (page)) (m (c-mmap 0 (fx* 3 n) (fx+ (c/const "PROT_READ") (c/const "PROT_WRITE"))
+                                 (fx+ (c/const "MAP_PRIVATE") (c/const "MAP_ANONYMOUS")) -1 0)))
+      (k/chk! "guard page" (and (> m 0) (< m 9223372036854775807)
+                                (fx= (c-mprotect (+ m (fx* 2 n)) n (c/const "PROT_NONE")) 0)))
+      m))
+  ;; Copies n bytes so that they end at the unreadable page of m.
+  (def- at-guard ((m int) (p int) (n i64)) -> int !ffi
+    (k/chk! "room before the guard page" (fx<= n (fx* 2 (page))))
+    (k/copy! (+ m (fx- (fx* 2 (page)) n)) p n))
+
+  ;; Checks the steps of a plan: aligned operands inside the parameters, known kernels and labels.
+  (def- check-steps ((q int) (n i64)) -> bool !ffi
+    (let ((pn (c/size "RtJagParams")))
+      (k/times (i 0 n)
+        (let ((s (+ q (fx* i (c/size "RtJagStep")))))
+          (k/chk! "step"
+            (and (< (c/get s "RtJagStep.prm") pn) (< (c/get s "RtJagStep.fn") (c/count "RtJagState.fn"))
+                 (or (= (c/get s "RtJagStep.kind") (c/const "RT_JAG_LEASE"))
+                     (and (> (c/get s "RtJagStep.label") 0) (< (c/get s "RtJagStep.label") 21)))
+                 (< (c/get s "RtJagStep.poison") 2)))
+          (k/times (j 0 4)
+            (let ((off (ffi-read-u16 (c/elem s "RtJagStep.off" j) 0)))
+              (k/chk! "operand" (and (fx= (fxmod off 8) 0) (fx<= (fx+ off 8) pn)))))))))
+
+  ;; Changes words of the frame f after its verb, one of eight, to small or large numbers.
+  (def- scramble! ((f int)) -> bool !ffi
+    (k/times (i 1 (fx/ (frame-bytes) 8))
+      (if (fx= (rnd 8) 0)
+        (ffi-write-u64 f (fx* 8 i) (if (fx> (rnd 3) 0) (rnd 200)
+                                     (let ((v (rnd 1073741824))) (wrap (* v (fxshl 1 (rnd 35)))))))
+        nil)))
+
+  ;; The frame f of a request: with cut buffers nothing is planned or queued, and no leaf touches a byte past its
+  ;; inputs. Then 400 random frames stay in bounds. m are three guard maps. Gives the number of steps.
+  ;; A byte that no step writes shows, because the two buffers for steps differ before.
+  (def- check-frame ((m (vec int)) (f int) (verb i64)) -> i64 !ffi
+    (let* ((req (request-bytes)) (n (frame-bytes)) (on (c/size "RtJagFrame.po")) (pn (c/size "RtJagParams"))
+           (sn (step-bytes))
+           (zero (k/zbuf pn)) (p (k/zbuf pn)) (q (k/dirty sn 90)) (r (at-guard (at m 0) f req))
+           (o (at-guard (at m 1) (+ f req) on)))
+      (all -1 (leaf-plan r (fx- req 1) o on) (leaf-plan r req o (fx- on 1)))
+      (all 0 (leaf-plan r req o on))
+      (k/copy! (+ f req) o on)
+      (let* ((steps (leaf-steps f n 7340032 p pn q sn)) (g (at-guard (at m 0) f n)) (gp (at-guard (at m 1) zero pn))
+             (gq (at-guard (at m 2) (k/zbuf sn) sn)))
+        (k/chk! "number of steps"
+          (if (fx>= verb 7) (and (fx= steps -1) (> (s64 (c/get f "RtJagFrame.po.pad_blocks")) 0))
+            (and (fx>= steps 0) (fx<= steps (c/const "RT_JAG_MAX_STEPS")))))
+        (k/chk! "the same steps at guard pages"
+          (and (fx= (leaf-steps g n 7340032 gp pn gq sn) steps) (k/same-bytes? gp p pn)
+               (k/same-bytes? gq q (fx* steps (c/size "RtJagStep")))))
+        (all -1 (leaf-steps g (fx- n 1) 0 gp pn gq sn) (leaf-steps g n 0 gp (fx- pn 1) gq sn)
+             (leaf-steps g n 0 gp pn gq (fx- sn 1)))
+        (check-steps q steps)
+        (k/times (_i 0 400)
+          (scramble! f)
+          (leaf-plan (at-guard (at m 0) f req) req (at-guard (at m 1) (+ f req) on) on)
+          (let ((s (leaf-steps (at-guard (at m 0) f n) n 7340032 (at-guard (at m 1) zero pn) pn gq sn)))
+            (k/chk! "steps of a random frame" (if (fx< verb 7) (and (fx>= s 0) (fx<= s (c/const "RT_JAG_MAX_STEPS")))
+                                                (fx= s -1)))))
+        steps)))
+  ;; All requests, normal (det 0) and deterministic. Gives the mask of verbs and the most steps.
+  (def- check-requests ((m (vec int)) (requests (list str)) (det i64) (seen i64) (most i64)) -> (pair i64 i64) !ffi
+    (cond
+      ((null requests) (cons seen most))
+      ((fx= det 2) (check-requests m (cdr requests) 0 seen most))
+      (t
+       (k/scope
+         (let* ((f (c/new "RtJagFrame")) (verb (fill-frame! (car requests) f)))
+           (arg! f 13 det)
+           (let ((steps (if (fx= verb 0) 0 (check-frame m f verb))))
+             (check-requests m requests (fx+ det 1) (fxor seen (fxshl (if (fx= verb 0) 0 1) verb))
+                             (if (fx> steps most) steps most))))))))
+
+  ;; ---- Option keys ----
+
+  ;; Place of each key for the verbs 3 to 6: a slot as a letter, or a number option 0 to 3. The other verbs have no
+  ;; options.
+  (def- keys () -> (list str)
+    '("pos_w" "ts_w" "ts" "ts_q" "dpos_w" "dts_w" "u" "y" "mean" "rstd" "gamma" "beta" "attn" "dy" "du" "dgamma"
+      "dbeta" "P" "NB"
+      "ts_div" "eps" "zz" "pad" "epsilon"))
+  (def- key-place ((verb i64) (i i64)) -> i64
+    (if (or (fx< verb 3) (fx> verb 6)) -1
+      (let ((ch (byte (str (nth (fx- verb 3) '("fghi__lmnopq_____0123___" "ijklmno_qrstuvwxy0123___"
+                                               "______c_fgde________3___"
+                                                "______f___hi__gjk___3___"))) i)))
+        (cond ((fx= ch 95) -1) ((fx>= ch 97) (fx- ch 97)) (t (fx- ch 16))))))
+  ;; Every key at a guard page, every cut or longer length of it, and the key with any one letter changed.
+  (def- check-keys ((m int)) -> bool !ffi
+    (k/times (verb 2 8)
+      (k/times (i 0 (length (keys)))
+        (let* ((key (str (nth i (keys)))) (n (len key)) (z (k/cstr key)))
+          (k/times (cut 0 (fx+ n 1))
+            (let ((r (option-key (at-guard m z cut) cut verb)))
+              (k/chk! (cat "option " key) (if (fx= cut n) (fx= r (key-place verb i)) (and (fx>= r -1) (fx< r 36))))))
+          (let ((r (option-key (at-guard m z (fx+ n 1)) (fx+ n 1) verb)))
+            (k/chk! (cat "long option " key) (and (fx>= r -1) (fx< r 36))))
+          (k/times (j 0 n)
+            (k/chk! "changed option"
+              (fx= (option-key (k/bytes-of (cat (sub key 0 j) "#" (sub key (fx+ j 1) n))) n verb) -1)))))))
+
+  ;; ---- Workspaces ----
+
+  (def- word-at ((p int) (i i64)) -> int !ffi (s64 (ffi-read-u64 p (fx* 8 i))))
+  ;; Random states of the workspace table. A step changes the table only when it reuses or adds a place, which must
+  ;; exist, and it rejects cut buffers.
+  (def- check-workspaces ((m (vec int)) (rounds i64)) -> bool !ffi
+    (k/times (_i 0 rounds)
+      (k/scope
+        (let* ((ws (k/zbuf 1280)) (r (k/zbuf 256)) (u (k/zbuf 512)) (io (k/zbuf 320)))
+          (k/each (x (list (cons 0 (let ((v (rnd 16777216))) (* v (fxshl 1 (rnd 41))))) (cons 1 (rnd 40))
+                           (cons 2 (if (fx= (rnd 9) 0) 1 0))
+                           (cons 3 (rnd 34)) (cons 4 (rnd 34)) (cons 5 (rnd 2147483648)) (cons 6 (rnd 2147483648))))
+            (ffi-write-u64 io (fx* 8 (car x)) (wrap (cdr x))))
+          (k/times (j 0 32)
+            (c/fields! (+ ws (fx* j (c/size "RtJagWs"))) "RtJagWs" "stream" j "ptr"
+                       (if (fx> (rnd 3) 0) (device (fx* 4096 (fx+ j 1))) 0)
+                       "bytes" (rnd 16777216) "uses.first" (rnd 9) "uses.last" 9))
+          (let* ((gw (at-guard (at m 0) ws 1280)) (gr (at-guard (at m 1) r 256)) (gu (at-guard (at m 2) u 512))
+                 (gi (at-guard (at m 3) io 320))
+                 (act (leaf-ws gw 1280 gr 256 gu 512 gi 320)))
+            (k/chk! "workspace step"
+              (if (fx= act 2)
+                (and (>= (word-at gi 0) 0) (< (word-at gi 0) (word-at gi 3)) (<= (word-at gi 3) 32)
+                     (>= (word-at gi 4) (word-at io 4)) (<= (word-at gi 4) 32) (<= (word-at gi 2) 32))
+                (and (fx>= act -4) (not (fx= act 0)) (k/same-bytes? gw ws 1280) (k/same-bytes? gr r 256)
+                     (k/same-bytes? gu u 512))))
+            (all -4 (leaf-ws gw 1279 gr 256 gu 512 gi 320) (leaf-ws gw 1280 gr 256 gu 512 gi 319)))))))
+
+  (def- unmap-all! ((m (vec int)) (i i64)) -> bool !ffi
+    (if (fx= i 4) t (progn (c-munmap (at m i) (fx* 3 (page))) (unmap-all! m (fx+ i 1)))))
+  (def check-frames ((requests (list str))) -> bool !ffi
+    (let* ((m (vec (guard-map) (guard-map) (guard-map) (guard-map))) (r (check-requests m requests 0 0 0)))
+      (k/chk! "every verb and the longest program" (and (fx= (car r) 510) (fx= (cdr r) 14)))
+      (k/scope (check-keys (at m 0)))
+      (check-workspaces m 20000)
+      (unmap-all! m 0)))
+
+  ;; ---- Floating-point traps ----
+
+  (def- rejected () -> (list str)
+    '("HSTU_ATTN_FWD $f8960 $f8960 $f8960 $i3 $f8960 2 64 1e39 1e-46 1"
+      "HSTU_ATTN_FWD $f8960 $f8960 $f8960 $i3 $f8959 2 64 1e-46 1e-300 1"
+      "JAGGED_LAYERNORM_FWD $f1280 $f1279 128 1e-46"
+      "HSTU_ATTN_FWD $f8960 $f8960 $f8960 $i3 $f8960 2 64 1.0 0.5 1 NB=7 ts_w=$f8 ts=$l70 ts_div=0"
+      "HSTU_ATTN_BWD $f8960 $f8960 $f8960 $i3 $f8960 $f8960 $f8960 $f8960 2 64 1e-46 1e-46 0 dgamma=$f128"
+      "FLASH_ATTN_VARLEN_FWD $f0 $f0 $f0 $i2 $i3 $f0 0 1 1 64 1e-46 0"))
+  ;; Sends a request with traps on, which call on and off by their address, and lets driver call fail fail.
+  (def- check-trapped ((on int) (off int) (request str) (fail i64)) -> i64 !ffi
+    (fresh!)
+    (num! calls 0)
+    (num! fail 0)
+    (build! "JAGGED_ATTN_PREPARE")
+    (k/chk! "modules loaded" (fx= (dispatch) 1))
+    (build! request)
+    (num! calls 0)
+    (num! fail fail)
+    (clear-flags!)
+    (call-c-fn (c-fn (i32) -> i32) on (fx+ (fx+ (c/const "FE_INVALID") (c/const "FE_DIVBYZERO"))
+                                           (fx+ (c/const "FE_OVERFLOW") (c/const "FE_UNDERFLOW"))))
+    (let ((r (dispatch)))
+      (call-c-fn (c-fn (i32) -> i32) off (fx+ (fx+ (c/const "FE_INVALID") (c/const "FE_DIVBYZERO"))
+                                              (fx+ (c/const "FE_OVERFLOW") (c/const "FE_UNDERFLOW"))))
+      (k/chk! (cat "under traps: " request ": " (reply-message))
+        (and (fx= r -1) (= (c/get (st) "RtState.poisoned") 0)
+             (or (fx= fail 0) (equal (reply-message) "JAGGED tile map launch failed: 700"))))
+      (num! fail 0)
+      (done!)))
+  ;; A request that is rejected, or fails at its tile map, must not trap: no float is narrowed or divided before that.
+  ;; Only glibc can turn traps on. Gives whether it did.
+  (def check-traps () -> bool !ffi
+    (let* ((self (c-dlopen 0 2)) (on (c-dlsym self "feenableexcept")) (off (c-dlsym self "fedisableexcept")))
+      (if (= on 0) nil
+        (progn
+          (num! quiet 1)
+          (k/each (request (rejected)) (check-trapped on off request 0))
+          (check-trapped on off "HSTU_ATTN_FWD $f8960 $f8960 $f8960 $i3 $f8960 2 64 1e-46 1e-300 1 NB=7 ts_w=$f8 ts=$l70 ts_div=0.5" 2)
+          (num! quiet 0)
+          t)))))

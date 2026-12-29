@@ -1,0 +1,260 @@
+;;; Order of peer-to-peer collectives across streams. Two of them on one communicator may never overlap, although the
+;;; caller reuses stream handles, brings more streams than the runtime tracks, or replays captured graphs in between.
+
+(module w48_pure_drivers.ev_order
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w48_pure_drivers.c_fields :as c)
+  (import w48_pure_drivers.ev_kit)
+  (export check-order accept-graphs! empty-graph! run-graph! free-graph!)
+
+  (extern-c op-kernel "ev_op_kernel" ((s i64) (n i64)) -> i64)
+  (extern-c last-kernel "ev_last_kernel" ((s i64) (comm i64)) -> i64)
+  (extern-c p2p-overlaps "ev_p2p_overlaps" ((comm i64)) -> i64)
+  (extern-c start-of "ev_start_of" ((s i64) (n i64)) -> i64)
+  (extern-c cap-finish "c_cap_finish" ((st c-ptr)) -> i32)
+  (extern-c model-kernel "ev_kernel"
+    ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32) (s c-ptr) (args c-ptr)
+     (extra c-ptr)) -> i32)
+
+  ;; ---- Captured graphs ----
+
+  ;; Captures a graph with whatever body launches, and gives its number.
+  (def- capture! ((st int) (body (fn () any !ffi))) -> i64 !ffi (expect! st "CGRAPH_BEGIN" "") (body) (cap-finish st))
+  ;; Prepares the session for graphs on functions that accept everything. A replay takes op-ms.
+  (def accept-graphs! ((st int)) -> int !ffi
+    (hook! st "cuStreamBeginCapture_v2" "c_co_begin" "cuStreamEndCapture" "c_co_end" "cuGraphInstantiateWithFlags"
+           "c_co_inst"
+           "cuGraphLaunch" "ev_graph_launch" "cuGraphDestroy" "c_co_g_free" "cuGraphExecDestroy" "c_co_e_free")
+    (c/fields! st "RtState" "active_handles" 2 "last_new_slot" 2))
+  ;; The number of a graph without work.
+  (def empty-graph! ((st int)) -> i64 !ffi (accept-graphs! st) (capture! st (lambda () -> any nil)))
+  (def run-graph! ((st int) (gid i64) (ms i64)) -> i64 !ffi
+    (ev! op-ms ms)
+    (expect! st (cat "CGRAPH_RUN " (str gid) " 0") "")
+    (ev! op-ms 5))
+  (def free-graph! ((st int) (gid i64)) -> bool !ffi
+    (if (fx> gid 0) (expect! st (cat "CGRAPH_FREE " (str gid)) "") nil))
+
+  ;; A kernel in a capture only marks the graph as a peer-to-peer one.
+  (def- on-kernel ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (s int) (args int)
+                   (extra int))
+      -> i64 !ffi
+    (if (= (c/get (ffi-read-ptr (c/global "g_wire_st") 0) "RtState.cu.is_capturing") 1) (progn (ev! cap-p2p 1) 0)
+      (model-kernel f gx gy gz bx by bz shared s args extra)))
+  ;; Prepares the session for graphs that remember whether they have such a kernel, with slots tensors.
+  (def- graph-hooks! ((st int) (slots i64)) -> i64 !ffi
+    (hook! st "cuStreamBeginCapture_v2" "ev_cap_begin" "cuStreamEndCapture" "c_co_end" "cuGraphInstantiateWithFlags"
+           "ev_cap_inst"
+           "cuGraphLaunch" "ev_cap_glaunch" "cuGraphDestroy" "c_co_g_free" "cuGraphExecDestroy" "c_co_e_free")
+    (c/put! st "RtState.cu.cuLaunchKernel"
+      (ffi-callback on-kernel ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32) (s c-ptr)
+                               (args c-ptr)
+                               (extra c-ptr)) -> i32))
+    (c/fields! st "RtState" "active_handles" slots "last_new_slot" slots)
+    0)
+
+  ;; ---- Checks of the last kernel of a stream ----
+
+  ;; Its start and end when it is the n-th kernel of communicator 1 there.
+  (def- kernel-span ((label str) (s i64)) -> (pair int int) !ffi
+    (let ((place (last-kernel s 1)))
+      (must label (fx> place 0))
+      (cons (start-of s place) (end-of s place))))
+  (def- no-overlap! ((label str) (st int)) -> bool !ffi
+    (must label (fx= (p2p-overlaps 1) 0) (not (poisoned? st)) (fx= (ev dangling) 0) (fx= (ev hang) 0)))
+
+  ;; ---- Scenarios ----
+
+  ;; A caller destroys its stream, and a new stream has the same handle: another one of the caller (k 0 to 2) or one
+  ;; of the pool (3 and 4). SYNC (0) or an empty graph with sync=1 (1 and 2) on the new stream says nothing about the
+  ;; old one, so the next collective still waits. Cases 2 and 4 replay a graph instead of launching the collective.
+  (def- check-reused-handle ((k i64)) -> i64 !ffi
+    (with-session (st 200 2)
+      (c/put! st "RtState.is_inproc" 1)
+      (arena!)
+      (ev! gn 0)
+      (let* ((c (cat "reused handle " (str k))) (pool (fx>= k 3)) (graph (or (fx= k 2) (fx= k 4)))
+             (empty (if (fx= k 0) 0 (progn (graph-hooks! st 2) (capture! st (lambda () -> any nil)))))
+             (p2p (if graph (capture! st (lambda () -> any (allreduce! st 0 60 (RUNS)))) 0)) (start (now))
+             (launch! (lambda ((ms i64)) -> i64
+                        (ev! op-comm 1)
+                        (if graph (run-graph! st p2p ms) (allreduce! st 0 ms (RUNS))))))
+        (caller! st (CALLER))
+        (launch! 60)
+        (caller! st -1)
+        (reuse-handle! (CALLER))
+        (if pool
+          (progn
+            (ev! next-s (CALLER))
+            (expect! st "STREAM_CREATE 0" "4")
+            (select! st 4)
+            (must c (= (c/get st "RtState.cu.stream") (CALLER))))
+          (progn
+            (caller! st (CALLER))
+            (expect! st (if (fx= k 0) "SYNC" (cat "CGRAPH_RUN " (str empty) " 1")) "")
+            (caller! st -1)
+            (select! st 1)))
+        (launch! 20)
+        (no-overlap! c st)
+        (let* ((span (kernel-span c (if pool (CALLER) (USER1)))) (saved (peer-copy)))
+          (must c (>= (car span) (+ start 60)) (= (cdr span) (+ (car span) 20)))
+          (let ((t0 (now)))
+            (expect! st "DIST_DESTROY 0" "")
+            (must c (not (poisoned? st)) (fx= (c/counter "abort_mask") 0) (fx= (c/counter "g_r6_destroy_cnt") 1)
+                  (>= (now) (+ start 85)) (<= (- (now) t0) 200)))
+          (free-graph! st empty)
+          (free-graph! st p2p)
+          (must c (fx= (c/counter "releases") 3) (clean?)
+                (fx= (ev freed) (fx- (fx- (ev n) 1) (if (= (c/get st "RtState.cu.cap_rejoin_ev") 0) 0 1))))
+          (free-graph-buffers! st)
+          (check-peer! c st saved)))))
+
+  ;; Sixteen caller streams with pending work are all that a group tracks. The 17th is refused before anything is
+  ;; enqueued, and the work before it stays safe. The 16 use the arena (k 0) or a tensor too large for it (1 and 2),
+  ;; and the 17th launches a collective or replays a graph (2).
+  (def- check-stream-overflow ((k i64)) -> i64 !ffi
+    (with-session (st 600 2)
+      (c/put! st "RtState.is_inproc" 1)
+      (arena!)
+      (device-slot! st 3 (c/const "DT_F32") 2048 8192)
+      (device-slot! st 4 (c/const "DT_F32") 2048 8192)
+      (c/fields! st "RtState" "active_handles" 4 "last_new_slot" 4)
+      (ev! gn 0)
+      (let* ((c (cat "stream overflow " (str k))) (pg (group 0)) (fits (fx= k 0))
+             (gid (if (fx= k 2) (progn (graph-hooks! st 4)
+                                  (capture! st (lambda () -> any (allreduce! st 0 20 (RUNS))))) 0))
+             (last (fill-streams! c st fits 0 (now))) (saved (peer-copy))
+             (request (if (fx= k 2) (cat "CGRAPH_RUN " (str gid) " 0") (sum-request 0 1 2)))
+             (tracked? (lambda () -> bool (< (load-unsigned pg) 2147483648))))
+        (no-overlap! c st)
+        (must c (tracked?))
+        (caller! st 36)
+        (ev! op-ms 20)
+        (ev! op-comm 1)
+        (wire! st request)
+        (must c (answered? st "ERR_CUDA") (fx= (p2p-kernels 36 1) 0))
+        (caller! st -1)
+        (no-overlap! c st)
+        (must c (tracked?))
+        (select! st 1)
+        (ev! op-ms 20)
+        (ev! op-comm 1)
+        (expect! st request "")
+        (let ((span (kernel-span c (USER1))))
+          (must c (fx= (p2p-kernels (USER1) 1) 1) (>= (car span) last) (= (cdr span) (+ (car span) 20)))
+          (ev! op-ms 5)
+          (no-overlap! c st)
+          (must c (tracked?))
+          (expect! st "DIST_DESTROY 0" "")
+          (must c (not (poisoned? st)) (= (c/get pg "RtDistGroup.active") 0) (fx= (c/counter "abort_mask") 0)
+                (fx= (c/counter "g_r6_destroy_cnt") 1) (>= (now) (cdr span)) (clean?)))
+        (free-graph! st gid)
+        (free-graph-buffers! st)
+        (check-peer! c st saved))))
+  (def- load-unsigned ((pg int)) -> int !ffi (ffi-read-u32 (c/elem pg "RtDistGroup.fallback_streams" 0) 0))
+
+  ;; Launches a collective on each of the caller streams 20 + j to 35. Through the arena each one follows the one
+  ;; before. Gives the end of the last one.
+  (def- fill-streams! ((c str) (st int) (fits bool) (j i64) (last int)) -> int !ffi
+    (if (fx= j 16) last
+      (let ((s (fx+ 20 j)))
+        (caller! st s)
+        (ev! op-ms 20)
+        (ev! op-comm 1)
+        (expect! st (if fits (sum-request 0 1 2) (sum-request 0 3 4)) (if fits "p2p" "nccl"))
+        (let ((span (if fits (kernel-span c s) (cons last (+ last 20)))))
+          (if fits
+            (must c (fx= (p2p-kernels s 1) 1) (>= (car span) last) (= (cdr span) (+ (car span) 20)))
+            nil)
+          (caller! st -1)
+          (fill-streams! c st fits (fx+ j 1) (if fits (cdr span) last))))))
+
+  ;; A stuck collective on the default stream behind a stuck one of USER2. DIST_P2P_AR_FREE keeps time for the abort,
+  ;; whether the group may wait for 100 ms or 30 s.
+  (def- check-free-grace ((cap i64) (want i64)) -> i64 !ffi
+    (with-session (st cap 2)
+      (let ((c (cat "free grace " (str cap))) (pg (group 0)) (saved (peer-copy)))
+        (arena!)
+        (select! st 2)
+        (allreduce! st 0 0 (STUCK))
+        (select! st 0)
+        (allreduce! st 0 0 (STUCK))
+        (advance! 30)
+        (must c (= (timed! st "DIST_P2P_AR_FREE 0") want) (answered? st "ERR_DIST_TIMEOUT") (not (poisoned? st))
+              (= (c/get pg "RtDistGroup.active") 1) (= (c/get pg "RtDistGroup.p2p_ar_ready") 0)
+              (= (c/get pg "RtDistGroup.fallback_streams") 0) (= (c/get pg "RtDistGroup.p2p_has_last_stream") 0)
+              (fx= (c/counter "abort_mask") 1) (fx= (c/counter "g_r6_destroy_cnt") 0) (fx= (ctrl-word 0) 0)
+              (fx= (c/counter "releases") 0) (fx= (p2p-overlaps 1) 0) (clean?))
+        (check-peer! c st saved))))
+  (extern-c ctrl-word "ev_ctrl_word" ((group i64)) -> i64)
+
+  ;; A replay that is refused (k 1) or has nothing to do with the group (2) doesn't break the order of the collectives
+  ;; around it.
+  (def- check-graph-between ((k i64)) -> i64 !ffi
+    (with-session (st 100 1)
+      (arena!)
+      (let* ((c (cat "graph between " (str k))) (pg (group 0)) (gid (empty-graph! st)) (start (now)))
+        (select! st 1)
+        (allreduce! st 0 40 (RUNS))
+        (let* ((first (c/get st "RtState.cu.stream"))
+               (follows? (lambda () -> bool (and (= (c/get pg "RtDistGroup.p2p_has_last_stream") 1)
+                                                 (= (c/get pg "RtDistGroup.p2p_last_stream") first)))))
+          (must c (follows?))
+          (select! st 2)
+          (if (fx= k 1) (progn (wire! st "CGRAPH_RUN 999 0") (must c (answered? st "ERR_INVALID_ARG"))) nil)
+          (if (fx= k 2) (run-graph! st gid 1) nil)
+          (must c (follows?)))
+        (select! st 3)
+        (allreduce! st 0 5 (RUNS))
+        (let ((s (stream-id st)))
+          (must c (fx>= (depth s) 2) (fx= (op-kernel s (depth s)) 1) (= (now) start) (= (tail-end s) (+ start 45))
+                (not (poisoned? st))))
+        (advance! 45)
+        (free-graph! st gid)
+        (expect! st "DIST_DESTROY 0" "")
+        (must c (clean?)))))
+  (def- stream-id ((st int)) -> i64 !ffi (k/low32 (c/get st "RtState.cu.stream")))
+
+  ;; A finished collective of either group says nothing about a graph that runs behind it on a stream of the caller.
+  ;; The runtime takes a snapshot when it leaves that stream, by restore, by a switch to another caller stream, by
+  ;; both, or by STREAM_SET, and never looks at the stream again. While the graph runs, group 0 is aborted.
+  (def- check-caller-tail ((pg i64) (leave sym) (busy i64)) -> i64 !ffi
+    (with-session (st 60 2)
+      (c/put! st "RtState.is_inproc" 1)
+      (let* ((c (cat "caller tail " (str pg) " " (str leave) " " (str busy))) (gid (empty-graph! st)) (start (now))
+             (other (fx+ (CALLER) 1)))
+        (caller! st (CALLER))
+        (allreduce! st pg 10 (RUNS))
+        (run-graph! st gid 200)
+        (let ((end (tail-end (CALLER))) (events (ev n)))
+          (must c (= end (+ start 210)))
+          (case leave
+            ((set-0) (select! st 0))
+            ((set-1) (select! st 1))
+            ((switch) (caller! st other))
+            (else (caller! st -1)))
+          (ev! dead-s (CALLER))         ; the caller may destroy the stream as soon as it is detached
+          (if (eq leave 'adopt) (caller! st other) nil)
+          (if (eq leave 'restore) nil (caller! st -1))
+          (must c (fx= (stream-id st) (SESSION)) (= (now) start) (fx= (ev n) (fx+ events 2)))
+          (advance! (if (fx= busy 1) 15 210))
+          (let ((saved (peer-copy)) (t0 (now)))
+            (expect! st "DIST_DESTROY 0" "")
+            (must c (= (now) t0) (fx= (c/counter "abort_mask") busy) (fx= (c/counter "g_r6_destroy_cnt") (fx- 1 busy))
+                  (= (c/get (group 0) "RtDistGroup.active") 0) (fx= (c/counter "releases") 1) (same-peer? saved)))
+          (advance! (k/low32 (- end (now))))
+          (expect! st "DIST_DESTROY 1" "")
+          (must c (= (now) end) (fx= (c/counter "abort_mask") busy) (fx= (c/counter "g_r6_destroy_cnt") (fx- 2 busy))
+                (fx= (c/counter "releases") 2)))
+        (free-graph! st gid)
+        (must c (not (poisoned? st)) (clean?))
+        (free-graph-buffers! st))))
+
+  (def check-order () -> bool !ffi
+    (k/times (k 0 5) (check-reused-handle k))
+    (k/times (k 0 3) (check-stream-overflow k))
+    (check-free-grace 100 54)
+    (check-free-grace 30000 4004)
+    (k/times (k 0 3) (check-graph-between k))
+    (k/times (pg 0 2)
+      (k/each (leave '(restore switch adopt set-0 set-1)) (k/times (busy 0 2) (check-caller-tail pg leave busy))))))

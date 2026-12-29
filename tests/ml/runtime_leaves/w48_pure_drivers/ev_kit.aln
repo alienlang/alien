@@ -1,0 +1,234 @@
+;;; Sessions, requests and checks for the shared-tail probes. A session runs on the streams, events and communicators
+;;; of event_model.als, whose clock only moves when the runtime waits or a probe calls advance!.
+;;; C types: RtState RtCudaStreamsState RtDistGroup RtWork RtSlot RtCudaGraph g_dist_groups g_fallback g_detached g_dma_cap
+;;; C types: RtNcclApi RtNcclP2pApi
+;;; C constants: DT_F32
+
+(module w48_pure_drivers.ev_kit
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w48_pure_drivers.c_fields :as c)
+  (export must die ev ev! var-get var-set! hook! nccl! p2p! stream-hook!
+          SESSION SHARED USER1 USER2 USER3 CALLER RUNS STUCK DEAD
+          raw-session with-session tag-session! group streams cleanup! free-graph-buffers! arena! device-slot!
+          now advance! wire! expect! reply answered? timed! handle allreduce! sum-request bucket! select! caller!
+          poisoned?
+          clean? peer-copy same-peer? check-peer! destroys-beside-peer! destroys-with-peer!
+          enq! depth end-of tail-end busy? event-end p2p-kernels aborted-at reuse-handle! event-create! fallback)
+
+  (extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
+  (extern-c c-abort "abort" () -> void)
+  (extern-c c-wire "c_wire" ((st c-ptr) (cmd c-str)) -> c-ptr)
+  (extern-c c-expect "c_expect_wire" ((st c-ptr) (cmd c-str) (want c-str)) -> void)
+  (extern-c c-session "c_rpc_session" ((ss c-ptr) (reply c-ptr) (groups i32) (cap i32)) -> c-ptr)
+  (extern-c caller-stream "c_caller_stream" ((st c-ptr) (id i32)) -> void)
+  (extern-c probe-free "c_probe_free" ((p c-ptr)) -> void)
+  (extern-c scratch-free "c_rt_session_scratch_free" ((st c-ptr)) -> void)
+  (extern-c make-handle "c_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+  (extern-c c-fallback "c_rt_fallback_bits" ((pg c-ptr) (stream c-ptr)) -> c-ptr)
+  (extern-c model-reset "ev_reset" () -> i64)
+  (extern-c model-bind "ev_bind" ((clock c-ptr) (releases c-ptr) (destroys c-ptr) (ctrl c-ptr)) -> i64)
+  (extern-c ctrl-addr "ev_ctrl_addr" ((group i64)) -> u64)
+  (extern-c c-var-get "ev_get" ((i i64)) -> i64)
+  (extern-c c-var-set "ev_set" ((i i64) (v i64)) -> i64)
+  (extern-c c-enq "ev_enq" ((s u64) (ms i64) (mode i64) (comm i64) (kernel i64)) -> i64)
+  (extern-c c-depth "ev_depth" ((s i64)) -> i64)
+  (extern-c c-end-of "ev_end_of" ((s i64) (n i64)) -> i64)
+  (extern-c group0-busy "ev_group0_busy" () -> i64)
+  (extern-c c-event-end "ev_ev_end" ((e u64)) -> i64)
+  (extern-c c-p2p-kernels "ev_p2p_kernels" ((s i64) (comm i64)) -> i64)
+  (extern-c c-aborted-at "ev_aborted_at" ((comm i64) (kernel i64)) -> i64)
+  (extern-c c-reuse-handle "ev_reuse_handle" ((s i64)) -> i64)
+  (extern-c c-event-create "ev_ev_create" ((out c-ptr) (flags u32)) -> i32)
+
+  ;; Leaves of the model for all modules, and the record that the runtime keeps of the work of a group on a stream.
+  (def fallback ((pg int) (stream int)) -> int !ffi (c-fallback pg stream))
+  (def var-get ((i i64)) -> i64 !ffi (c-var-get i))
+  (def var-set! ((i i64) (v i64)) -> i64 !ffi (c-var-set i v))
+  (def enq! ((s int) (ms i64) (mode i64) (comm i64) (kernel i64)) -> i64 !ffi (c-enq s ms mode comm kernel))
+  (def depth ((s i64)) -> i64 !ffi (c-depth s))
+  (def end-of ((s i64) (n i64)) -> i64 !ffi (c-end-of s n))
+  (def event-end ((e int)) -> i64 !ffi (c-event-end e))
+  (def p2p-kernels ((s i64) (comm i64)) -> i64 !ffi (c-p2p-kernels s comm))
+  (def aborted-at ((comm i64) (kernel i64)) -> i64 !ffi (c-aborted-at comm kernel))
+  (def reuse-handle! ((s i64)) -> i64 !ffi (c-reuse-handle s))
+  (def event-create! ((out int) (flags i64)) -> i64 !ffi (c-event-create out flags))
+
+  ;; Prints a failure and ends the program. An error would only become the result of a callback.
+  (def die ((msg str)) -> bool !ffi
+    (c-write 2 (cat "shared tail: " msg "\n") (fx+ (len msg) 14))
+    (c-abort)
+    nil)
+  ;; (must case condition ...): ends the program at the first condition that doesn't hold, and names it.
+  (defmacro must (label &rest conds)
+    (if (null conds) t
+      `(progn (if ,(car conds) nil (die (cat ,label ": " ,(str (car conds))))) (must ,label ,@(cdr conds)))))
+
+  ;; (ev name) and (ev! name v): a variable of the model. The list has the order of Vars in event_model.als.
+  (def- var-index ((nm any) (i i64) (names (list any))) -> i64
+    (cond ((null names) (error (cat "no variable " (str nm)))) ((eq (car names) nm) i)
+          (t (var-index nm (fx+ i 1) (cdr names)))))
+  (def- vars () -> (list any)
+    '(op-ms gn early-free early-stream hang dangling op-mode op-comm dead-s n freed next-s rec-fail rec-cnt cap-p2p
+      tagged))
+  (defmacro ev (nm) `(var-get ,(var-index nm 0 (vars))))
+  (defmacro ev! (nm v) `(var-set! ,(var-index nm 0 (vars)) ,v))
+
+  ;; Streams of the C probes and the one that the caller brings, and how an operation runs.
+  (def SESSION () -> i64 1)
+  (def SHARED () -> i64 4)
+  (def USER1 () -> i64 9)
+  (def USER2 () -> i64 10)
+  (def USER3 () -> i64 11)
+  (def CALLER () -> i64 12)
+  (def RUNS () -> i64 0)
+  (def STUCK () -> i64 1)
+  (def DEAD () -> i64 2)
+
+  (def group ((i i64)) -> int !ffi (c/elem (c/global "g_dist_groups") "g_dist_groups" i))
+  (def streams ((st int)) -> int !ffi (c/get st "RtState.streams_state"))
+
+  ;; (hook! st "cuName" "symbol" ...) puts functions of the program into the CUDA table of the session. nccl!, p2p!
+  ;; and stream-hook! do so for the NCCL tables and the stream table. A nil removes a function.
+  (def- address ((f any)) -> any (if (null f) 0 `(c/symbol ,f)))
+  (def- table-stores ((p any) (path str) (xs (list any))) -> (list any)
+    (if (null xs) nil
+      (cons `(c/put! ,p ,(cat path (car xs)) ,(address (car (cdr xs)))) (table-stores p path (cdr (cdr xs))))))
+  (defmacro hook! (st &rest xs) `(let ((hook-table ,st)) ,@(table-stores 'hook-table "RtState.cu." xs) t))
+  (defmacro stream-hook! (st &rest xs) `(let ((hook-table (streams ,st)))
+                                          ,@(table-stores 'hook-table "RtCudaStreamsState." xs) t))
+  (defmacro nccl! (&rest xs) `(let ((hook-table (c/global "g_nccl"))) ,@(table-stores 'hook-table "RtNcclApi." xs) t))
+  (defmacro p2p! (&rest xs) `(let ((hook-table (c/global "g_nccl_p2p")))
+                               ,@(table-stores 'hook-table "RtNcclP2pApi." xs) t))
+
+  ;; ---- Sessions ----
+
+  ;; A session of rpc_session in the C probes, with this model behind it. Each group may wait cap ms, or 30 s for the
+  ;; peers.
+  (def raw-session ((ss int) (reply int) (cap i64) (groups i64)) -> int !ffi
+    (model-bind (c/global "rpc_ms") (c/global "releases") (c/global "stream_destroys")
+                (c/elem (c/global "g_nccl_p2p") "RtNcclP2pApi.ctrl_host" 0))
+    (model-reset)
+    (ffi-memset (c/global "g_fallback") 0 (fx* (c/size "g_fallback") (c/count "g_fallback")))
+    (ffi-memset (c/global "g_detached") 0 (fx* (c/size "g_detached") (c/count "g_detached")))
+    (ffi-memset (c/global "g_dma_cap") 0 (fx* (c/size "g_dma_cap") (c/count "g_dma_cap")))
+    (let ((st (c-session ss reply groups cap)))
+      (ffi-write-u8 (c/elem ss "RtCudaStreamsState.stream_used" 4) 0 0)
+      (ffi-write-u64 (c/elem ss "RtCudaStreamsState.streams" 4) 0 0)
+      (c/fields! ss "RtCudaStreamsState" "has_comm_stream" 1 "comm_stream" (SHARED))
+      (hook! st "cuStreamSynchronize" "ev_sync" "cuMemFree_v2" "ev_mem_free" "cuStreamDestroy_v2" "ev_st_free"
+             "cuStreamCreate" "ev_st_create" "cuLaunchKernel" "ev_kernel" "cuEventCreate" "ev_ev_create"
+             "cuEventRecord" "ev_ev_record" "cuEventSynchronize" "ev_ev_sync" "cuEventDestroy_v2" "ev_ev_free"
+             "cuStreamWaitEvent" "ev_wait")
+      (stream-hook! st "cuStreamWaitEvent" "ev_wait")
+      (nccl! "ncclCommDestroy" "ev_destroy" "ncclAllReduce" "ev_nccl_ar" "ncclAllGather" "ev_nccl_ag")
+      (p2p! "ncclCommAbort" "ev_abort" "cuStreamQuery" "ev_query" "cuEventQuery" "ev_ev_query")
+      (k/times (i 0 2) (ffi-write-u64 (c/elem (c/global "g_nccl_p2p") "RtNcclP2pApi.ctrl_host" i) 0 (ctrl-addr i)))
+      (k/times (i 0 groups) (c/put! (group i) "RtDistGroup.nccl_comm_stream" 0))
+      (k/times (i 1 groups) (c/put! (group i) "RtDistGroup.timeout_ms" 30000))
+      (ffi-write-i32 (c/global "g_nccl_comm_stream_active") 0 0)
+      st))
+
+  ;; Gives the tensors 1 and 2 and the buffers of the groups tagged addresses. From now on the model refuses all
+  ;; others.
+  (def tag-session! ((st int) (groups i64)) -> int !ffi
+    (k/times (i 1 3) (c/put! (c/elem st "RtState.slots" i) "RtSlot.dev_ptr" (c/tag (fx* 65536 i))))
+    (k/times (i 0 groups) (c/put! (group i) "RtDistGroup.bf16_send_buf" (c/tag (fx+ 4096 (fx* 256 i)))))
+    (hook! st "cuMemAlloc_v2" "ev_alloc")
+    (ev! tagged 1)
+    st)
+
+  ;; (with-session (st cap groups) body ...): runs the body on a fresh session whose buffers it frees. The body cleans
+  ;; up.
+  (defmacro with-session (bind &rest body)
+    `(k/scope
+       (let ((,(car bind) (tag-session! (raw-session (c/new "RtCudaStreamsState") (k/dirty 1024 90) ,@(cdr bind))
+                                        ,(nth 2 bind))))
+         ,@body
+         (cleanup! ,(car bind)))))
+
+  (def cleanup! ((st int)) -> i64 !ffi
+    (scratch-free st)
+    (probe-free st)
+    (k/times (i 0 2) (ffi-write-u64 (c/elem (c/global "g_nccl_p2p") "RtNcclP2pApi.ctrl_host" i) 0 0))
+    (ffi-memset (c/global "g_fallback") 0 (fx* (c/size "g_fallback") (c/count "g_fallback")))
+    0)
+  ;; Buffers that captured graphs keep after CGRAPH_FREE.
+  (def free-graph-buffers! ((st int)) -> i64 !ffi
+    (k/times (i 1 (c/count "RtState.cgraphs"))
+      (let ((g (c/elem st "RtState.cgraphs" i)))
+        (probe-free (c/get g "RtCudaGraph.ref_handles"))
+        (probe-free (c/get g "RtCudaGraph.pinned_pool"))
+        (c/fields! g "RtCudaGraph" "ref_handles" 0 "pinned_pool" 0)))
+    0)
+
+  ;; Gives group 0 a peer-to-peer arena.
+  (def arena! () -> i64 !ffi
+    (let ((pg (c/fields! (group 0) "RtDistGroup" "p2p_ar_ready" 1 "p2p_max_bytes" 4096 "p2p_cta_stride" 4096
+                         "p2p_self_ptr" (c/tag 8192))))
+      (event-create! (+ pg (c/offset "RtDistGroup.p2p_order_ev")) 2)))
+  ;; Tensor i of numel elements in nbytes bytes on the device.
+  (def device-slot! ((st int) (i i64) (dtype i64) (numel i64) (nbytes i64)) -> int !ffi
+    (c/fill! (c/elem st "RtState.slots" i) "RtSlot" "in_use" 1 "gen" 1 "is_cuda" 1 "dtype" dtype "numel" numel
+             "nbytes" nbytes "alloc_bytes" nbytes "dev_ptr" (c/tag (fx* 65536 i))))
+
+  ;; ---- Requests ----
+
+  (def now () -> int !ffi (ffi-read-u64 (c/global "rpc_ms") 0))
+  (def advance! ((ms i64)) -> bool !ffi (ffi-write-u64 (c/global "rpc_ms") 0 (+ (now) ms)))
+  ;; Sends a request. The reply is in the buffer of the session until the next one.
+  (def wire! ((st int) (cmd str)) -> bool !ffi (c-wire st cmd) t)
+  ;; Sends a request whose reply must be OK and have these words.
+  (def expect! ((st int) (cmd str) (words str)) -> bool !ffi (c-expect st cmd words))
+  (def reply ((st int)) -> str !ffi (k/cstr-at (c/get st "RtState.shm_base") 1024))
+  (def answered? ((st int) (words str)) -> bool !ffi (s/contains (reply st) words))
+  ;; Sends a request and gives the time it took.
+  (def timed! ((st int) (cmd str)) -> int !ffi (let ((t0 (now))) (c-wire st cmd) (- (now) t0)))
+
+  ;; Handle of tensor i as text.
+  (def handle ((i i64)) -> str !ffi (str (make-handle i 1)))
+  (def sum-request ((pg i64) (from i64) (to i64)) -> str !ffi
+    (cat "DIST_P2P_ALLREDUCE " (str pg) " " (handle from) " " (handle to) " sum"))
+  ;; An all-reduce of group pg on the current stream, which takes ms or ends as mode says.
+  (def allreduce! ((st int) (pg i64) (ms i64) (mode i64)) -> i64 !ffi
+    (ev! op-ms ms)
+    (ev! op-mode mode)
+    (ev! op-comm (fx+ pg 1))
+    (expect! st (sum-request pg 1 2) "")
+    (ev! op-ms 5)
+    (ev! op-mode (RUNS)))
+  ;; An all-reduce of the peer group on the shared stream, which takes ms.
+  (def bucket! ((st int) (ms i64)) -> bool !ffi
+    (ev! op-ms ms)
+    (expect! st (cat "NCCL_BUCKET_ALLREDUCE_ASYNC 1 sum 0 0 1 " (handle 1)) ""))
+  (def select! ((st int) (stream i64)) -> bool !ffi (expect! st (cat "STREAM_SET " (str stream)) ""))
+  ;; Switches to a stream of the caller, or back with -1.
+  (def caller! ((st int) (s i64)) -> bool !ffi (caller-stream st s))
+
+  ;; ---- Checks ----
+
+  (def tail-end ((s i64)) -> i64 !ffi (end-of s (depth s)))
+  (def busy? () -> bool !ffi (fx= (group0-busy) 1))
+  (def poisoned? ((st int)) -> bool !ffi (= (c/get st "RtState.poisoned") 1))
+  ;; Nothing was freed under running work, waited forever or used a destroyed stream, and no deadline is left.
+  (def clean? () -> bool !ffi
+    (and (fx= (ev early-free) 0) (fx= (ev early-stream) 0) (fx= (ev hang) 0) (fx= (ev dangling) 0)
+         (= (ffi-read-u64 (c/global "g_rt_teardown_deadline_ms") 0) 0)))
+
+  ;; A copy of the peer group, whether the peer still equals it, and whether the peer can go on after group 0 closed.
+  (def peer-copy () -> int !ffi (k/copy! (k/buf (c/size "RtDistGroup")) (group 1) (c/size "RtDistGroup")))
+  (def same-peer? ((saved int)) -> bool !ffi (k/same-bytes? saved (group 1) (c/size "RtDistGroup")))
+  (def check-peer! ((label str) (st int) (saved int)) -> i64 !ffi
+    (must label (same-peer? saved) (fx= (fxand (c/counter "abort_mask") 2) 0))
+    (select! st 2)
+    (allreduce! st 1 5 (RUNS)))
+
+  ;; Group 0 closes in dt ms while a peer uses its device. The abort leaves the communicator alone.
+  (def destroys-beside-peer! ((label str) (st int) (dt i64)) -> i64 !ffi
+    (destroys-with-peer! label st dt 1 0))
+  ;; The same with these results: mask of aborted communicators and number of destroyed ones.
+  (def destroys-with-peer! ((label str) (st int) (dt i64) (aborts i64) (destroys i64)) -> i64 !ffi
+    (let ((saved (peer-copy)))
+      (must label (= (timed! st "DIST_DESTROY 0") dt) (answered? st "OK 81") (not (poisoned? st)) (clean?)
+            (fx= (c/counter "abort_mask") aborts) (fx= (c/counter "g_r6_destroy_cnt") destroys))
+      (check-peer! label st saved))))

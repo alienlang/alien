@@ -1,0 +1,207 @@
+;;; How long closing a group takes: up to the last tick before the abort needs its share of the time, for streams of
+;;; the runtime, for streams that a caller brought and destroyed, when recording an event fails, and for the kernel
+;;; that normalizes after an all-reduce.
+;;; C types: RtCommLane
+;;; C constants: DT_BF16
+;;; C macros: RT_DIST_CAP_FB_RMSNORM
+
+(module w48_pure_drivers.ev_drains
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w48_pure_drivers.c_fields :as c)
+  (import w48_pure_drivers.ev_kit)
+  (export check-drains)
+
+  (extern-c model-kernel "ev_kernel"
+    ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32) (s c-ptr) (args c-ptr)
+     (extra c-ptr)) -> i32)
+  (extern-c ctrl-word "ev_ctrl_word" ((group i64)) -> i64)
+
+  ;; ---- All-reduce with normalization ----
+
+  ;; Tallies 1 to 3: how long the normalizing kernel takes, whether its launch fails, and how many there were.
+  (def- norm-kernel () -> int (c/tag 85))
+  (def- arg ((args int) (i i64)) -> int !ffi (ffi-read-ptr args (fx* 8 i)))
+  ;; Its arguments 7 and 8 hold the address of the control word and the generation of the group.
+  (def- on-kernel ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (s int) (args int)
+                   (extra int))
+      -> i64 !ffi
+    (if (not (= f (norm-kernel))) (model-kernel f gx gy gz bx by bz shared s args extra)
+      (progn
+        (must "arguments of the normalizing kernel" (not (= args 0))
+              (= (ffi-read-u64 (arg args 7) 0)
+                 (ffi-read-u64 (c/elem (c/global "g_nccl_p2p") "RtNcclP2pApi.ctrl_dev" 0) 0))
+              (= (ffi-read-u32 (arg args 8) 0) (c/get (group 0) "RtDistGroup.p2p_gen")))
+        (k/tally! 3 (+ (k/tally 3) 1))
+        (enq! s (k/low32 (k/tally 1)) (RUNS) 1 1)
+        (if (= (k/tally 2) 1) 999 0))))
+
+  ;; An all-reduce of 5 ms and its normalizing kernel of 60 ms on stream sid (-1 for one of the caller, which destroys
+  ;; it), then peer ms of the peer on that stream. Both kernels are fenced together, although the second launch may
+  ;; fail, before the arena is freed or the group closed.
+  (def- check-norm ((sid i64) (fails i64) (peer i64) (closes i64)) -> i64 !ffi
+    (with-session (st 150 2)
+      (let ((c (cat "normalized all-reduce " (str (list sid fails peer closes)))) (pg (group 0)) (start (now)))
+        (arena!)
+        (c/fields! pg "RtDistGroup" "p2p_gen" 1
+                   "ptx_group_caps" (fxor (k/low32 (c/get pg "RtDistGroup.ptx_group_caps"))
+                                          (c/const "RT_DIST_CAP_FB_RMSNORM")))
+        (ffi-write-u64 (c/elem (c/global "g_nccl_p2p") "RtNcclP2pApi.ctrl_dev" 0) 0 (c/tag 1911))
+        (c/fields! st "RtState" "cu.dma_rmsnorm_fn" (norm-kernel) "active_handles" 5 "last_new_slot" 5
+          "cu.cuLaunchKernel"
+          (ffi-callback on-kernel ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32)
+                                   (s c-ptr) (args c-ptr)
+                                   (extra c-ptr)) -> i32))
+        (k/times (i 3 6) (device-slot! st i (c/const "DT_BF16") 128 256))
+        (cond ((fx< sid 0) (c/put! st "RtState.is_inproc" 1) (caller! st (CALLER))) ((fx> sid 0) (select! st sid))
+              (t nil))
+        (k/tally! 1 60)
+        (k/tally! 2 fails)
+        (k/tally! 3 0)
+        (wire! st (cat "NCCL_ALLREDUCE_RMSNORM_CAPTURE 0 " (handle 3) " 0 " (handle 4) " " (handle 5) " 1 128 1e-5"))
+        (must c (answered? st (if (fx= fails 1) "ERR_CUDA" "OK 81"))
+              (answered? st (if (fx= fails 1) "fallback RMSNorm launch failed" "fallback_p2p")) (= (k/tally 3) 1))
+        (let* ((stream (k/low32 (c/get st "RtState.cu.stream"))) (w (fallback pg stream)))
+          (must c (fx= (p2p-kernels stream 1) 2) (not (poisoned? st)) (not (= w 0)) (not (= (c/get w "RtWork.done") 0))
+                (= (event-end (c/get w "RtWork.done")) (+ start 65)))
+          (k/tally! 2 0)
+          (if (fx> peer 0) (allreduce! st 1 peer (RUNS)) 0)
+          (cond ((fx< sid 0) (caller! st -1) (ev! dead-s (CALLER))) ((fx> sid 0) (select! st 0)) (t nil))
+          (let ((saved (peer-copy)) (shared (fxand closes (if (fx> peer 0) 1 0))))
+            (must c (= (timed! st (if (fx= closes 1) "DIST_DESTROY 0" "DIST_P2P_AR_FREE 0")) 70) (answered? st "OK 81")
+                  (not (poisoned? st)) (= (c/get pg "RtDistGroup.active") (fx- 1 closes))
+                  (= (c/get pg "RtDistGroup.p2p_ar_ready") 0)
+                  (fx= (ctrl-word 0) 0) (>= (aborted-at 1 1) (+ start 65)) (fx= (c/counter "abort_mask") shared)
+                  (fx= (c/counter "g_r6_destroy_cnt") (fx- closes shared)) (fx= (c/counter "releases") (fx+ 2 closes))
+                  (clean?)
+                  (= (tail-end stream) (+ start (fx+ 65 peer)))
+                  (or (fx= closes 0) (fx= (ev freed) (fx- (ev n) (if (fx> peer 0) 2 0)))))
+            (ffi-write-u64 (c/elem (c/global "g_nccl_p2p") "RtNcclP2pApi.ctrl_dev" 0) 0 0)
+            (check-peer! c st saved))))))
+
+  ;; ---- Streams of the runtime ----
+
+  (def- reduce-async () -> str !ffi (cat "NCCL_ALLREDUCE_ASYNC 0 " (handle 1) " " (handle 2) " sum 0 0"))
+
+  ;; Work of ms on a stream of the group's own is waited for, up to the last tick before the abort.
+  (def- check-own-stream ((cap i64) (ms i64)) -> i64 !ffi
+    (with-session (st cap 2)
+      (let ((c (cat "own stream " (str cap) " " (str ms))))
+        (ev! op-ms ms)
+        (expect! st (reduce-async) "")
+        (ev! op-ms 5)
+        (let ((lane (ffi-read-u64 (c/elem (streams st) "RtCudaStreamsState.lanes" 0) 0)))
+          (must c (not (= lane 0)) (not (= lane (SHARED)))))
+        (destroys-with-peer! c st ms 0 1)
+        (must c (fx= (c/counter "g_r6_abort_cnt") 0) (fx= (c/counter "releases") 1)))))
+
+  ;; Stuck work that has only 8 ms left, on its own stream or behind 52 ms of the peer, ends in time after the abort.
+  (def- check-late-abort ((behind bool) (cap i64) (want i64)) -> i64 !ffi
+    (with-session (st cap 2)
+      (let ((c (cat "late abort " (str cap))))
+        (if behind
+          (progn (allreduce! st 1 52 (RUNS)) (allreduce! st 0 0 (STUCK)))
+          (progn (ev! op-mode (STUCK)) (expect! st (reduce-async) "") (ev! op-mode (RUNS))))
+        (must c (= (timed! st "DIST_DESTROY 0") want) (answered? st "ERR_DIST_TIMEOUT") (fx= (c/counter "abort_mask") 1)
+              (not (poisoned? st)) (clean?)))))
+
+  ;; ---- Streams of the caller ----
+
+  ;; Work of ms on a caller stream that is detached at once. Then adv ms pass and the caller destroys the stream
+  ;; (gone), or it does so before the group launches 5 ms on the session stream (more), or the handle names a new
+  ;; stream that gets 5 ms (reused) or a SYNC (synced) before the adv ms. The group waits only for its snapshots and
+  ;; closes, or frees only its arena.
+  (def- check-caller-stream ((next sym) (arena bool) (ms i64) (adv i64) (closes i64) (want i64)) -> i64 !ffi
+    (with-session (st 100 2)
+      (let ((c (cat "caller stream " (str (list next arena ms adv closes)))))
+        (c/put! st "RtState.is_inproc" 1)
+        (if arena (arena!) 0)
+        (caller! st (CALLER))
+        (allreduce! st 0 ms (RUNS))
+        (caller! st -1)
+        (if (member next '(gone more)) (ev! dead-s (CALLER))
+          (progn
+            (reuse-handle! (CALLER))
+            (caller! st (CALLER))
+            (if (eq next 'reused) (allreduce! st 0 5 (RUNS)) (expect! st "SYNC" ""))
+            (caller! st -1)))
+        (if (eq next 'more) (allreduce! st 0 5 (RUNS)) 0)
+        (advance! adv)
+        (let ((saved (peer-copy)))
+          (must c (= (timed! st (if (fx= closes 1) "DIST_DESTROY 0" "DIST_P2P_AR_FREE 0")) want) (answered? st "OK 81")
+                (not (poisoned? st)) (fx= (c/counter "abort_mask") 0) (fx= (c/counter "g_r6_destroy_cnt") closes)
+                (clean?)
+                (fx= (c/counter "releases") (if arena (fx+ 2 closes) 1))
+                ;; Only snapshots for the detached tail of the peer are left.
+                (or (fx= closes 0) (fx= (ev freed) (fx- (ev n) (if (eq next 'reused) 2 1)))))
+          (check-peer! c st saved)))))
+
+  ;; Recording an event fails before the launch (1) or after it (2). The work can't be fenced, so nothing is freed,
+  ;; the stream isn't touched again and the session is poisoned.
+  (def- check-record-failure ((nth-record i64)) -> i64 !ffi
+    (with-session (st 100 2)
+      (let ((c (cat "record failure " (str nth-record))))
+        (arena!)
+        (c/put! st "RtState.is_inproc" 1)
+        (caller! st (CALLER))
+        (ev! rec-fail nth-record)
+        (allreduce! st 0 200 (RUNS))
+        (caller! st -1)
+        (ev! dead-s (CALLER))
+        (must c (= (timed! st "DIST_DESTROY 0") 0) (answered? st "ERR_SESSION_POISONED") (poisoned? st)
+          (fx= (c/counter "abort_mask") 1)
+              (fx= (c/counter "g_r6_destroy_cnt") 0) (fx= (c/counter "releases") 0) (clean?)
+              (not (= (ffi-read-u64 (c/elem (c/elem (c/global "g_detached") "g_detached" 1) "g_detached.tail" 0) 0) 0))
+              (fx= (ev freed) (fx- (ev n) 2))))))
+
+  ;; ---- Rest ----
+
+  ;; Closes group 0 in want ms and checks who was freed: everything, or nothing in a poisoned session.
+  (def- closes! ((c str) (st int) (want i64) (lost bool) (freed i64)) -> bool !ffi
+    (must c (= (timed! st "DIST_DESTROY 0") want) (answered? st (if lost "ERR_SESSION_POISONED" "OK 81"))
+      (eq (poisoned? st) lost)
+          (fx= (c/counter "abort_mask") (if lost 1 0)) (fx= (c/counter "g_r6_destroy_cnt") (if lost 0 1))
+          (fx= (c/counter "releases") freed) (clean?) (or lost (fx= (ev freed) (ev n)))))
+
+  ;; A user stream is waited for before its memory is freed. Own work behind 200 ms of the peer that nothing can stop
+  ;; poisons the session. Twenty collectives in a row reuse two events.
+  (def- check-other-drains () -> i64 !ffi
+    (with-session (st 100 2)
+      (let ((saved (peer-copy)))
+        (arena!)
+        (select! st 1)
+        (allreduce! st 0 40 (RUNS))
+        (select! st 0)
+        (closes! "user stream" st 45 nil 3)
+        (check-peer! "user stream" st saved)))
+    (with-session (st 60 2)
+      (arena!)
+      (enq! (SESSION) 200 (RUNS) 2 0)
+      (allreduce! st 0 10 (RUNS))
+      (closes! "behind foreign work" st 60 t 0))
+    (with-session (st 100 1)
+      (k/times (i 0 20)
+        (allreduce! st 0 1 (RUNS))
+        (if (fx= (fxmod i 3) 0) nil (advance! 2)))
+      (advance! 40)
+      (must "reused events" (fx<= (ev n) 2))
+      (closes! "reused events" st 0 nil 1)))
+
+  (def check-drains () -> bool !ffi
+    (k/each (x '((0 0 0 0) (0 0 200 0) (0 1 200 0) (0 1 0 0) (-1 0 0 0) (-1 1 0 0) (0 0 0 1) (1 0 200 1) (1 1 0 1)
+                 (1 1 200 1)))
+      (apply check-norm x))
+    (k/each (x '((60 40) (5000 4500) (30000 4500) (60 54) (60 55) (61 55) (30000 4901) (30000 4950) (8 4)))
+      (apply check-own-stream x))
+    (check-late-abort nil 8 6)
+    (check-late-abort t 60 58)
+    (check-caller-stream 'gone nil 10 20 1 0)
+    (check-caller-stream 'gone t 10 20 1 5)
+    (check-caller-stream 'gone t 60 30 1 35)
+    (check-caller-stream 'more t 40 0 1 50)
+    (check-caller-stream 'reused t 60 30 1 40)
+    (check-caller-stream 'synced t 60 30 1 35)
+    (check-caller-stream 'gone t 10 20 0 5)
+    (check-record-failure 1)
+    (check-record-failure 2)
+    (check-other-drains)
+    t))

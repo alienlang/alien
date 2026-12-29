@@ -1,0 +1,43 @@
+;;; Shared-tail probes of the teardown suite as a library for the C harness: closing a group waits for the work of
+;;; that group and no other, on streams that several groups, graphs and callers share. The C code of the gap and slice
+;;; probes uses the same sessions.
+;;; Leaves: event_model.als
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w48_pure_drivers.c_fields :as c)
+(import w48_pure_drivers.ev_kit)
+(import w48_pure_drivers.ev_order :only (check-order))
+(import w48_pure_drivers.ev_fences :only (check-fences))
+(import w48_pure_drivers.ev_lanes :only (check-lanes))
+(import w48_pure_drivers.ev_drains :only (check-drains))
+(import w48_pure_drivers.ev_transfers :only (check-transfers))
+
+;; Leaves the driver tables and groups as the other probes expect them.
+(def- reset-runtime! () -> i64 !ffi
+  (ffi-write-u64 (c/global "rpc_ms") 0 0)
+  (ffi-write-u64 (c/global "g_wire_st") 0 0)
+  (ffi-write-u64 (c/global "g_rt_reg_owner") 0 0)
+  (ffi-write-i32 (c/global "g_nccl_comm_stream_active") 0 0)
+  (c/put! (c/global "g_nccl") "RtNcclApi.loaded" 0)
+  (nccl! "ncclAllReduce" nil "ncclAllGather" nil "ncclCommDestroy" nil)
+  (p2p! "cuStreamQuery" nil "cuEventQuery" nil "p2p_mod" nil "ncclGroupStart" nil "ncclGroupEnd" nil "ncclSend" nil
+        "ncclRecv" nil)
+  (ffi-memset (group 0) 0 (fx* 2 (c/size "RtDistGroup")))
+  0)
+
+;; Runs every probe. A check that fails ends the program, and so does an error, which C would only see as another
+;; result.
+(def- run-probes () -> i64 (!ffi !try)
+  (let ((r (xa-try (lambda () -> bool
+                     (k/scope (check-order) (check-fences) (check-drains) (check-lanes) (check-transfers))
+                     (reset-runtime!)
+                     (must "end" (fx= (k/live-blocks) 0))))))
+    (if (eq (at r 0) 'ok) nil (die (str (at r 1))))
+    1))
+(export-c "w48_shared_tail" run-probes () -> i32)
+
+;; Fixtures for the C probes.
+(export-c "ev_session" raw-session ((ss c-ptr) (reply c-ptr) (cap i32) (groups i32)) -> c-ptr)
+(export-c "ev_allreduce" allreduce! ((st c-ptr) (pg i32) (ms i32) (mode i32)) -> i64)
+(export-c "ev_cleanup" cleanup! ((st c-ptr)) -> i64)
+(export-c "ev_free_cgraph_bufs" free-graph-buffers! ((st c-ptr)) -> i64)

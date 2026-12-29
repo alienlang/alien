@@ -1,0 +1,188 @@
+;;; Session, tensors and words of a request for the jagged attention traces. The variables of cuda_trace.als hold
+;;; them, where the fake driver sees them too.
+;;; C types: RtState RtCudaStreamsState RtSlot RtCudaGraph
+;;; C constants: DT_F32 DT_BF16 DT_I32 DT_I64 DT_F64 DT_U8
+
+(module w48_pure_drivers.jag_state
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w48_pure_drivers.c_fields :as c)
+  (export var-get var-set! ref num num! rnd pick note! request! note-flags! digest set-offset! open-program!
+          st tok text put-text! cut find-char number-in slot handle device stream wrap s64 fresh! done! build! again!
+          types)
+
+  (extern-c c-block-size "jag_block_size" () -> i64)
+  (extern-c c-bind "jag_bind" ((p c-ptr)) -> i64)
+  (extern-c c-get "jag_get" ((i i64)) -> u64)
+  (extern-c c-set "jag_set" ((i i64) (v u64)) -> i64)
+  (extern-c c-rnd "jag_rnd" ((n i64)) -> i64)
+  (extern-c c-note "jag_note" ((s c-str)) -> i64)
+  (extern-c c-request "jag_request" () -> i64)
+  (extern-c c-note-flags "jag_note_flags" ((v i64)) -> i64)
+  (extern-c c-digest "jag_digest" ((p c-ptr) (n i64)) -> u64)
+  (extern-c c-set-offset "jag_set_offset" ((i i64) (v i64)) -> i64)
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c make-handle "c_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+  (extern-c dtype-size "c_rt_dtype_size" ((dtype i32)) -> u64)
+  (extern-c jba-shutdown "c_rt_jba_shutdown" ((st c-ptr)) -> void)
+
+  ;; ---- Variables ----
+
+  (def- var-index ((nm any) (i i64) (names (list any))) -> i64
+    (cond ((null names) (error (cat "no variable " (str nm)))) ((eq (car names) nm) i)
+          (t (var-index nm (fx+ i 1) (cdr names)))))
+  (def- vars () -> (list any)
+    '(trace flags quiet print plain calls fail allocs oom optin sms cc next rng errno-at out-at n-fns session streams
+      tokens
+      token-at buffers tag n-slots n-tokens thresholds zero-digest))
+  (def var-get ((i i64)) -> int !ffi (c-get i))
+  (def var-set! ((i i64) (v int)) -> i64 !ffi (c-set i v))
+  ;; (ref name): an address, handle or digest. (num name): a small number. (num! name v) stores either.
+  (defmacro ref (nm) `(var-get ,(var-index nm 0 (vars))))
+  (defmacro num (nm) `(k/low32 (var-get ,(var-index nm 0 (vars)))))
+  (defmacro num! (nm v) `(var-set! ,(var-index nm 0 (vars)) ,v))
+
+  ;; Next random number below n, and the element of xs that it picks.
+  (def rnd ((n i64)) -> i64 !ffi (c-rnd n))
+  (def pick ((xs (list any))) -> any !ffi (nth (c-rnd (length xs)) xs))
+
+  ;; Adds a text, or the words of the request, to the trace. Notes errno and the floating-point flags in their own
+  ;; digest.
+  (def note! ((s str)) -> i64 !ffi (c-note s))
+  (def request! () -> i64 !ffi (c-request))
+  (def note-flags! ((v i64)) -> i64 !ffi (c-note-flags v))
+  (def digest ((p int) (n i64)) -> int !ffi (c-digest p n))
+  ;; Offset i mod 4 of the first (i < 4) or second side in the tensor that a download reads.
+  (def set-offset! ((i i64) (v i64)) -> i64 !ffi (c-set-offset i v))
+
+  ;; ---- Memory of the program ----
+
+  ;; The words of a request are 64 blocks of 48 bytes that start at a page, so that no address in it depends on the
+  ;; program.
+  (def- word-size () -> i64 48)
+  (def- page-start ((p int)) -> int (* 4096 (/ (+ p 4095) 4096)))
+  ;; Address of errno. The C libraries name its accessor differently.
+  (def- errno-address () -> int !ffi
+    (let* ((self (c-dlopen 0 2)) (glibc (c-dlsym self "__errno_location"))
+           (f (if (= glibc 0) (c-dlsym self "__error") glibc)))
+      (call-c-fn (c-fn () -> c-ptr) f)))
+  ;; Allocates the session and the rest. tag is what the addresses and handles of the fake device have in their top
+  ;; byte.
+  (def open-program! ((tag int)) -> i64 !ffi
+    (c-bind (k/zbuf (c-block-size)))
+    (num! tag tag)
+    (num! session (c/new "RtState"))
+    (num! streams (c/new "RtCudaStreamsState"))
+    (num! tokens (page-start (k/zbuf 8192)))
+    (num! token-at (k/zbuf 512))
+    (num! buffers (k/zbuf 2368))
+    (num! out-at (k/zbuf 1))
+    (num! thresholds (k/zbuf 2056))
+    (num! zero-digest (digest (ref thresholds) 2056))
+    (num! errno-at (errno-address))
+    (k/times (i 0 64) (ffi-write-ptr (ref token-at) (fx* 8 i) (tok i)))
+    0)
+
+  ;; ---- Numbers and text ----
+
+  ;; v modulo 2^64, and such a word as C's int64_t.
+  (def wrap ((v int)) -> int (let ((r (mod v 18446744073709551616))) (if (< r 0) (+ r 18446744073709551616) r)))
+  (def s64 ((v int)) -> int (if (< v 9223372036854775808) v (- v 18446744073709551616)))
+  ;; An address or a handle of the fake device.
+  (def device ((v int)) -> int !ffi (+ (ref tag) v))
+  (def stream ((v i64)) -> int !ffi (device v))
+
+  (def st () -> int !ffi (ref session))
+  (def tok ((i i64)) -> int !ffi (+ (ref tokens) (fx* (word-size) i)))
+  (def text ((p int)) -> str !ffi (k/cstr-at p (word-size)))
+  ;; The first n - 1 bytes of s, and their store at p with a NUL.
+  (def cut ((s str) (n i64)) -> str (if (fx< (len s) n) s (sub s 0 (fx- n 1))))
+  (def put-text! ((p int) (s str) (n i64)) -> bool !ffi
+    (let ((v (cut s n)))
+      (if (fx> (len v) 0) (ffi-write-bytes p (len v) v) nil)
+      (ffi-write-u8 p (len v) 0)))
+  (def find-char ((s str) (ch str)) -> i64 (string-find s ch 0))
+  ;; The number at byte i of s, as atoll reads it.
+  (def number-in ((s str) (i i64)) -> int
+    (if (and (fx< i (len s)) (fx= (byte s i) 45)) (- 0 (digits-in s (fx+ i 1) 0)) (digits-in s i 0)))
+  (def- digits-in ((s str) (i i64) (acc int)) -> int
+    (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57)) acc
+      (digits-in s (fx+ i 1) (+ (* 10 acc) (fx- (byte s i) 48)))))
+
+  ;; ---- Session ----
+
+  ;; A cleared session with the fake driver, streams and captured graphs.
+  (def fresh! () -> i64 !ffi
+    (let ((st (st)))
+      (ffi-memset (+ st (c/offset "RtState.cu")) 0 (c/size "RtState.cu"))
+      (ffi-memset (c/elem st "RtState.cgraphs" 1) 0 (fx* 3 (c/size "RtCudaGraph")))
+      (c/fill! (ref streams) "RtCudaStreamsState" "default_stream" (stream 48))
+      (put-text! (+ st (c/offset "RtState.sm_arch")) "sm_80" 16)
+      (c/fields! st "RtState" "is_cuda" 1 "poisoned" 0 "cuda_launches" 0 "streams_state" 0 "cu.loaded" 1 "cu.stream"
+                 (stream 48)
+        "cu.ctx" (device 32) "cu.dl_handle" (c-dlopen 0 2)
+        "cu.cuModuleLoadDataEx" (c/symbol "jag_load") "cu.cuModuleUnload" (c/symbol "jag_unload")
+        "cu.cuModuleGetFunction" (c/symbol "jag_getfn") "cu.cuLaunchKernel" (c/symbol "jag_launch")
+        "cu.cuMemsetD32Async" (c/symbol "jag_set32") "cu.cuMemAlloc_v2" (c/symbol "jag_alloc")
+        "cu.cuMemFree_v2" (c/symbol "jag_free") "cu.cuStreamSynchronize" (c/symbol "jag_sync")
+        "cu.cuDeviceGetAttribute" (c/symbol "jag_attribute") "cu.cuMemcpyDtoDAsync_v2" (c/symbol "jag_copy")
+        "cu.cuMemcpyDtoH_v2" (c/symbol "jag_download"))
+      (num! next (device 87960930222080))
+      (num! optin 166912)
+      (num! sms 108)
+      (num! cc 90)))
+  ;; Frees what the runtime made in it.
+  (def done! () -> i64 !ffi
+    (let* ((st (st)) (_s (num! quiet 1)) (_f (c/fields! st "RtState" "cu.is_capturing" 0 "poisoned" 0))
+           (teardown (c/get st "RtState.cu.jagged_teardown")))
+      (if (= teardown 0) nil (call-c-fn (c-fn (c-ptr) -> void) teardown st))
+      (jba-shutdown st)
+      (c/put! st "RtState.streams_state" 0)
+      (num! quiet 0)))
+
+  ;; ---- Requests ----
+
+  (def types () -> (list i64)
+    (list (c/const "DT_F32") (c/const "DT_BF16") (c/const "DT_I32") (c/const "DT_I64") (c/const "DT_U8")
+          (c/const "DT_F64")))
+  (def- type-of ((ch i64)) -> i64
+    (case ch
+      ((102) (c/const "DT_F32"))
+      ((98) (c/const "DT_BF16"))
+      ((105) (c/const "DT_I32"))
+      ((108) (c/const "DT_I64"))
+      ((100) (c/const "DT_F64"))
+      (else (c/const "DT_U8"))))
+  (def slot ((i i64)) -> int !ffi (c/elem (st) "RtState.slots" i))
+  (def handle ((i i64) (gen i64)) -> str !ffi (str (make-handle i gen)))
+  ;; Fills the next slot with a tensor of n elements and gives its number. Each has its own 2^46 bytes of the device.
+  (def- new-tensor! ((type i64) (n int)) -> i64 !ffi
+    (let ((i (fx+ (num n-slots) 1)) (bytes (wrap (* n (dtype-size type)))))
+      (num! n-slots i)
+      (c/fill! (slot i) "RtSlot" "in_use" 1 "is_cuda" 1 "gen" 1 "numel" n "dtype" type "nbytes" bytes "alloc_bytes"
+               bytes
+               "dev_ptr" (device (* 70368744177664 i)))
+      i))
+  ;; Appends a word. $f640 is a new f32 tensor of 640 elements, and @2 the second tensor again. Either may follow
+  ;; key=.
+  (def- add-word! ((w str)) -> i64 !ffi
+    (let* ((at (tok (num n-tokens))) (new (find-char w "$")) (d (if (fx< new 0) (find-char w "@") new)))
+      (put-text! at
+        (if (fx< d 0) w
+          (cat (sub w 0 d) (handle (if (fx< new 0) (k/low32 (number-in w (fx+ d 1)))
+                                     (new-tensor! (type-of (byte w (fx+ d 1))) (number-in w (fx+ d 2)))) 1)))
+        (word-size))
+      (num! n-tokens (fx+ (num n-tokens) 1))))
+  ;; The request c, from its verb on.
+  (def build! ((c str)) -> bool !ffi
+    (num! n-tokens 2)
+    (num! n-slots 0)
+    (put-text! (tok 0) "V1" (word-size))
+    (put-text! (tok 1) "1" (word-size))
+    (k/each (w (s/split-ws c)) (add-word! w)))
+  ;; The same on a session that is in use.
+  (def again! ((c str) (det i64)) -> i64 !ffi
+    (build! c)
+    (c/fields! (st) "RtState" "deterministic" det "poisoned" 0 "cuda_launches" 0)
+    (num! next (device 105553116266496))))

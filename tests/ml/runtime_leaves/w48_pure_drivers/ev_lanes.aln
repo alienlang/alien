@@ -1,0 +1,277 @@
+;;; The stream that all groups share for asynchronous collectives, when no group can get one of its own. A request
+;;; that fails while it prepares leaves no trace there, one that fails later stays tracked, and one that moves no
+;;; bytes claims nothing.
+;;; C types: RtCommLane RtFxState RtFxVerdict
+
+(module w48_pure_drivers.ev_lanes
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w48_pure_drivers.c_fields :as c)
+  (import w48_pure_drivers.ev_kit)
+  (import w48_pure_drivers.ev_fences :only (reduce-range call-range))
+  (export check-lanes p2p-functions!)
+
+  (extern-c op-comm "ev_op_comm" ((s i64) (n i64)) -> i64)
+  (extern-c copy-engine-reduce! "c_rt_dma_ar_async"
+    ((st c-ptr) (pg i32) (in u64) (out u64) (op c-str) (slice bool) (off i64) (n i64) (wait i32) (done i32)
+     (code c-ptr) (msg c-ptr)
+     (mn u64)) -> bool)
+  (extern-c all-to-all! "c_rt_ep8t_alltoallv"
+    ((st c-ptr) (pg c-ptr) (send u64) (send-n c-ptr) (send-at c-ptr) (recv u64) (recv-n c-ptr) (recv-at c-ptr) (dim i32)
+     (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c make-handle "c_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+
+  ;; Sends, receives and groups of them. The end of a group can fail.
+  (def p2p-functions! ((end-ok bool)) -> bool !ffi
+    (p2p! "ncclGroupStart" "ev_group_ok" "ncclSend" "ev_p2p_xfer" "ncclRecv" "ev_p2p_xfer")
+    (if end-ok (p2p! "ncclGroupEnd" "ev_group_ok") (p2p! "ncclGroupEnd" "ev_group_fail")))
+
+  ;; Lane 0, and whether group 0 got the shared stream.
+  (def- lane ((st int)) -> int !ffi (c/elem (streams st) "RtCudaStreamsState.lanes" 0))
+  (def- shares? ((st int)) -> bool !ffi (= (c/get (lane st) "RtCommLane.stream") (SHARED)))
+  ;; Makes event 1 and records it on stream 0, so that requests can wait for it.
+  (def- first-event! ((st int)) -> bool !ffi (expect! st "EVENT_CREATE 0" " 1") (expect! st "EVENT_RECORD 1 0" ""))
+
+  ;; A request of group 0 that must fail with this code.
+  (def- refused! ((c str) (st int) (request str) (code str)) -> bool !ffi
+    (wire! st request)
+    (must c (answered? st code)))
+  (def- reduce-request ((wait i64)) -> str !ffi
+    (cat "NCCL_ALLREDUCE_ASYNC 0 " (handle 1) " " (handle 2) " sum " (str wait) " 0"))
+  ;; An all-reduce of n floats at offset 0 by the copy engine. Gives (result . code).
+  (def- reduce-slice ((st int) (n i64) (wait i64)) -> (pair bool str) !ffi
+    (call-range (lambda ((code int) (msg int)) -> bool
+                  (copy-engine-reduce! st 0 (make-handle 1 1) (make-handle 2 1) "sum" (fx= n 8) 0 n wait 0 code msg
+                                       256))))
+
+  ;; ---- Failures before anything is launched ----
+
+  ;; The driver refuses to wait for an event, or can't wait, make events or get memory. Group 0 was idle, so it owes
+  ;; nothing to the 200 ms of the peer.
+  (def- check-idle-failure ((why sym)) -> i64 !ffi
+    (with-session (st 60 2)
+      (let ((c (cat "idle lane, " (str why))))
+        (p2p-functions! t)
+        (first-event! st)
+        (hook! st "cuStreamCreate" nil)
+        (if (member why '(no-memory no-elements))
+          (progn
+            (bucket! st 200)
+            (if (eq why 'no-memory)
+              (progn
+                (hook! st "cuMemAlloc_v2" "ev_out_of_memory")
+                (refused! c st (cat "NCCL_BUCKET_ALLREDUCE_ASYNC 0 sum 0 0 2 " (handle 1) " " (handle 2)) "ERR_OOM")
+                (hook! st "cuMemAlloc_v2" "ev_alloc"))
+              (must c (car (reduce-range st 0 0 nil)) (shares? st))))
+          (progn
+            (case why
+              ((no-wait) (stream-hook! st "cuStreamWaitEvent" nil))
+              ((range-no-events) (hook! st "cuEventCreate" nil))
+              (else (stream-hook! st "cuStreamWaitEvent" "ev_wait_fail")))
+            (case why
+              ((wait) (refused! c st (reduce-request 1) "ERR_CUDA"))
+              ((no-wait) (refused! c st (reduce-request 1) "ERR_UNSUPPORTED"))
+              ((range-wait) (must c (equal (reduce-range st 16 1 nil) (cons nil "ERR_CUDA"))))
+              ((range-no-events range-join) (must c (equal (reduce-range st 16 0 t) (cons nil "ERR_CUDA_OP"))))
+              ((slice-wait) (must c (equal (reduce-slice st 8 1) (cons nil "ERR_CUDA"))))
+              ((copy-wait) (must c (equal (reduce-slice st 16 1) (cons nil "ERR_CUDA"))))
+              (else (refused! c st (cat "NCCL_P2P_ASYNC 0 1 0 1 s 1 " (handle 1)) "ERR_CUDA")))
+            (must c (shares? st) (fx= (depth (SHARED)) 0))
+            (stream-hook! st "cuStreamWaitEvent" "ev_wait")
+            (hook! st "cuEventCreate" "ev_ev_create")
+            (bucket! st 200)))
+        (must c (fx= (depth (SHARED)) 1))
+        (destroys-beside-peer! c st 0))))
+
+  ;; The same when group 0 already has work of 10 ms on the lane, which it must still wait for.
+  (def- check-busy-failure ((why sym)) -> i64 !ffi
+    (with-session (st 60 2)
+      (let ((c (cat "busy lane, " (str why))))
+        (first-event! st)
+        (hook! st "cuStreamCreate" nil)
+        (ev! op-ms 10)
+        (expect! st (reduce-request 0) "")
+        (must c (shares? st) (fx= (depth (SHARED)) 1))
+        (case why
+          ((wait) (stream-hook! st "cuStreamWaitEvent" "ev_wait_fail") (refused! c st (reduce-request 1) "ERR_CUDA"))
+          ((no-events) (hook! st "cuEventCreate" nil) (must c
+                                                        (equal (reduce-range st 16 0 t) (cons nil "ERR_CUDA_OP"))))
+          (else (stream-hook! st "cuStreamWaitEvent" nil)
+                (must c (equal (reduce-slice st 8 1) (cons nil "ERR_UNSUPPORTED")))))
+        (stream-hook! st "cuStreamWaitEvent" "ev_wait")
+        (hook! st "cuEventCreate" "ev_ev_create")
+        (bucket! st 200)
+        (must c (fx= (depth (SHARED)) 2))
+        (destroys-beside-peer! c st 10))))
+
+  ;; A slice by the copy engine, or a send, that works or fails after its launch. Both are tracked, but only success
+  ;; counts in the sequence of the lane.
+  (def- check-tracked-launch ((send bool) (fails bool)) -> i64 !ffi
+    (with-session (st 60 2)
+      (let ((c (cat "tracked launch, send " (str send) ", fails " (str fails)))
+            (request (cat "NCCL_P2P_ASYNC 0 0 0 1 s 1 " (handle 1)))
+            (seq (if fails 0 1)))
+        (p2p-functions! (not fails))
+        (hook! st "cuStreamCreate" nil)
+        (ev! op-ms 10)
+        (cond
+          ((and send fails) (refused! c st request "ERR_DIST_NCCL"))
+          (send (expect! st request ""))
+          (t
+           (if fails (nccl! "ncclAllReduce" "ev_nccl_ar_fail") nil)
+           (let ((r (reduce-slice st 8 0)))
+             (must c (eq (car r) (not fails)) (or (not fails) (equal (cdr r) "ERR_DIST_NCCL"))
+                   (= (c/get (streams st) "RtCudaStreamsState.comm_seq") seq)
+                   (= (c/get (lane st) "RtCommLane.seq") seq)))
+           (nccl! "ncclAllReduce" "ev_nccl_ar")))
+        (must c (shares? st) (fx= (depth (SHARED)) 1))
+        (bucket! st 200)
+        (must c (fx= (depth (SHARED)) 2))
+        (destroys-beside-peer! c st 10))))
+
+  ;; ---- Exchanges that copy to their own rank ----
+
+  ;; An exchange of eight experts, with events and without. Closing the group waits for its two operations of 15 ms.
+  (def- check-exchange ((events bool)) -> i64 !ffi
+    (with-session (st 100 2)
+      (let ((c (cat "expert exchange, events " (str events))) (n (k/i32s '(4 4))) (at (k/i32s '(0 4))) (start (now)))
+        (if events nil (p2p! "cuEventQuery" nil))
+        (c/put! (c/global "g_nccl_p2p") "RtNcclP2pApi.p2p_ok" 1)
+        (p2p-functions! t)
+        (hook! st "cuMemcpyDtoDAsync_v2" "c_h4_d2d")
+        (ev! op-ms 15)
+        (must c (car (call-range (lambda ((code int) (msg int)) -> bool
+                                   (all-to-all! st (group 0) (c/tag 65536) n at (c/tag 131072) n at 16 code msg 256))))
+              (busy?))
+        (expect! st "DIST_DESTROY 0" "")
+        (must c (= (now) (+ start 30)) (not (busy?)) (fx= (c/counter "abort_mask") 0)
+          (fx= (c/counter "g_r6_destroy_cnt") 1)
+              (not (poisoned? st)) (clean?) (fx= (ev n) (ev freed))))))
+
+  ;; A copy from tensor 1 to tensor 2 on the shared stream that is enqueued for 10 ms and then fails.
+  (def- on-late-copy ((to int) (from int) (n int) (s int)) -> i64 !ffi
+    (must "late copy" (= s (SHARED)) (= to (c/tag 131072)) (= from (c/tag 65536)) (or (= n 32) (= n 64)))
+    (enq! s 10 (RUNS) 1 0)
+    999)
+  (def- late-copies! ((st int)) -> i64 !ffi
+    (c/put! st "RtState.cu.cuMemcpyDtoDAsync_v2" (ffi-callback on-late-copy ((to u64) (from u64) (n u64) (s c-ptr)) ->
+                                                               i32)))
+
+  (def- check-late-copy ((request str)) -> i64 !ffi
+    (with-session (st 60 2)
+      (p2p-functions! t)
+      (hook! st "cuStreamCreate" "ev_out_of_memory")
+      (late-copies! st)
+      (refused! request st request "ERR_CUDA")
+      (must request (answered? st "self-copy failed") (shares? st) (fx= (depth (SHARED)) 1) (busy?))
+      (bucket! st 200)
+      (must request (fx= (depth (SHARED)) 2) (fx= (op-comm (SHARED) 2) 2) (= (end-of (SHARED) 2) (+ (now) 210)))
+      (destroys-beside-peer! request st 10)
+      (must request (fx= (c/counter "releases") 1))))
+
+  ;; ---- Requests without bytes ----
+
+  ;; The four requests on the empty tensors 3 and 4 that wait for event w and record event d.
+  (def- empty-request ((site i64) (w i64) (d i64)) -> str !ffi
+    (let ((a (handle 3)) (b (handle 4)) (wd (cat (str w) " " (str d))))
+      (case site
+        ((0) (cat "NCCL_P2P_ASYNC 0 " wd " 1 s 1 " a))
+        ((1) (cat "ETBE_ALLTOALLV 0 " a " " b " " wd " 2 0,0 0,0 0,0 0,0"))
+        ((2) (cat "NCCL_ALLTOALL_ASYNC 0 " a " " b " " wd))
+        (else (cat "NCCL_RING_EXCHANGE_ASYNC 0 1 1 " wd " 1 " a " " b)))))
+  (def- empty-tensors! ((st int)) -> int !ffi
+    (device-slot! st 3 (c/const "DT_F32") 0 0)
+    (device-slot! st 4 (c/const "DT_F32") 0 0))
+
+  ;; Without bytes a request launches nothing and isn't tracked. In a chain it still waits for event 1, behind 250 ms
+  ;; of USER1, and records event 2, and the work of group 0 before it still counts.
+  (def- check-empty-request ((chained bool) (site i64)) -> i64 !ffi
+    (with-session (st 60 2)
+      (let ((c (cat "empty request " (str site) ", chained " (str chained))) (ss (streams st)) (own (if chained 1 0)))
+        (empty-tensors! st)
+        (p2p-functions! t)
+        (hook! st "cuStreamCreate" "ev_out_of_memory")
+        (if chained
+          (progn
+            (expect! st "EVENT_CREATE 0" " 1")
+            (expect! st "EVENT_CREATE 0" " 2")
+            (ev! op-ms 10)
+            (expect! st (reduce-request 0) "")
+            (enq! (USER1) 250 (RUNS) 0 0)
+            (expect! st "EVENT_RECORD 1 1" ""))
+          nil)
+        (bucket! st 200)
+        (expect! st (empty-request site own (fx* 2 own)) "")
+        (must c (shares? st) (= (c/get ss "RtCudaStreamsState.comm_seq") (fx+ own 1))
+          (= (c/get (lane st) "RtCommLane.seq") (fx+ own 1))
+              (fx= (depth (SHARED)) (fx+ 1 (fx* 2 own))) (= (c/get (group 0) "RtDistGroup.fallback_streams") own)
+              (or (not chained)
+                  (and (= (ffi-read-u8 (c/elem ss "RtCudaStreamsState.event_recorded" 2) 0) 1)
+                       (= (event-end (ffi-read-u64 (c/elem ss "RtCudaStreamsState.events" 2) 0)) (+ (now) 250)))))
+        (destroys-beside-peer! c st (fx* 10 own)))))
+
+  ;; The audit of collectives on the lane, for the last two of these requests. It only takes a note, launches its own
+  ;; collective, or fails after that launch.
+  (def- check-empty-audit ((site i64) (audit sym)) -> i64 !ffi
+    (with-session (st 60 2)
+      (let* ((c (cat "empty request " (str site) ", audit " (str audit))) (fx (c/global "g_fx")) (g (group 0))
+             (idle (eq audit 'note))
+             (saved (k/copy! (k/buf (c/size "RtFxState")) fx (c/size "RtFxState"))) (runs (if idle 0 1)))
+        (empty-tensors! st)
+        (hook! st "cuStreamCreate" "ev_out_of_memory" "cuMemcpyDtoHAsync_v2" "ev_download_ok" "cuMemcpyDtoDAsync_v2"
+               "ev_copy_ok")
+        (p2p-functions! t)
+        (c/fields! fx "RtFxState" "enabled" 1 "adbuf" (c/tag 524288) "vd_host" (c/new "RtFxVerdict") "vd_dev"
+                   (c/tag 589824)
+                   "fn_stage" 1 "fn_audit" 2)
+        (c/fields! g "RtDistGroup" "fx_negotiated" 1 "fx_lane_every" 2 "fx_lane_cnt" runs)
+        (if idle (bucket! st 200) nil)
+        (ev! op-ms 5)
+        (ev! op-comm 1)
+        (if (eq audit 'fails)
+          (progn
+            (nccl! "ncclAllGather" "ev_nccl_ag_fail")
+            (refused! c st (empty-request site 0 0) "ERR_DIST_NCCL")
+            (nccl! "ncclAllGather" "ev_nccl_ag"))
+          (expect! st (empty-request site 0 0) ""))
+        (must c (= (c/get g "RtDistGroup.fx_audit_n") 1) (= (c/get g "RtDistGroup.fx_lane_k") (if (eq audit 'runs) 1 0))
+              (= (c/get g "RtDistGroup.fallback_streams") runs))
+        (if idle nil
+          (let ((w (fallback g (SHARED))))
+            (must c (not (= w 0)) (not (= (c/get w "RtWork.done") 0)))
+            (bucket! st 200)))
+        (destroys-beside-peer! c st (case audit ((note) 0) ((runs) 15) (else 10)))
+        (k/copy! fx saved (c/size "RtFxState")))))
+
+  ;; ---- Exchanges that fail half way ----
+
+  ;; The copy to the own rank fails, or the end of the group of sends does. What was launched stays tracked.
+  (def- check-half-exchange ((request str) (own-copy bool) (dt i64)) -> i64 !ffi
+    (with-session (st 60 2)
+      (p2p-functions! nil)
+      (hook! st "cuStreamCreate" "ev_out_of_memory" "cuMemcpyDtoDAsync_v2" "ev_copy_ok")
+      (if own-copy (late-copies! st) 0)
+      (ev! op-ms 5)
+      (ev! op-comm 1)
+      (refused! request st request (if own-copy "ERR_CUDA" "ERR_DIST_NCCL"))
+      (must request (shares? st) (= (c/get (group 0) "RtDistGroup.fallback_streams") 1) (busy?))
+      (bucket! st 200)
+      (destroys-beside-peer! request st dt)))
+
+  (def check-lanes () -> bool !ffi
+    (k/each (why '(wait no-wait range-wait range-no-events range-join slice-wait copy-wait send-wait no-memory
+                   no-elements))
+      (check-idle-failure why))
+    (k/each (why '(wait no-events slice-no-wait)) (check-busy-failure why))
+    (k/each (send '(nil t)) (check-tracked-launch send nil) (check-tracked-launch send t))
+    (check-exchange nil)
+    (check-exchange t)
+    (let ((pair (cat (handle 1) " " (handle 2))))
+      (check-late-copy (cat "NCCL_ALLTOALL_ASYNC 0 " pair " 0 0"))
+      (check-late-copy (cat "NCCL_RING_EXCHANGE_ASYNC 0 0 0 0 0 1 " pair))
+      (k/times (site 0 4) (check-empty-request nil site) (check-empty-request t site))
+      (k/each (audit '(note runs fails)) (check-empty-audit 2 audit) (check-empty-audit 3 audit))
+      (check-half-exchange (cat "ETBE_ALLTOALLV 0 " pair " 0 0 2 8,0 0,0 8,0 0,0") t 10)
+      (check-half-exchange (cat "ETBE_ALLTOALLV 0 " pair " 0 0 2 0,8 0,0 0,8 0,0") nil 10)
+      (check-half-exchange (cat "NCCL_ALLTOALL_ASYNC 0 " pair " 0 0") nil 15)
+      (check-half-exchange (cat "NCCL_RING_EXCHANGE_ASYNC 0 1 1 0 0 1 " pair) nil 10))
+    t))
