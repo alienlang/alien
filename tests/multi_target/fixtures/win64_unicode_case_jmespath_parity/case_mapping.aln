@@ -1,0 +1,90 @@
+;;; Exercise scalar properties and full, simple, contextual and Turkic mappings.
+(import unicode_case :as uc)
+(import result :as res)
+(import str :as s)
+
+;; Build raw UTF-8, including input for decoder refusals.
+(def- utf ((hex str)) -> str (or (s/hex-to-bytes hex) (error "bad hex fixture")))
+
+;; Emit the complete output bytes or the complete diagnostic.
+(def- row ((name str) (r (res/Result str str))) -> any !io
+  (print (cat name "=" (match r
+                        ((res/Ok out) (cat "ok:" (s/bytes-to-hex out)))
+                        ((res/Err msg) (cat "err:" msg))))))
+
+;; Serialize a flag without relying on the default printed boolean spelling.
+(def- flag ((b bool)) -> str (if b "1" "0"))
+
+;; Print the four properties and four one-scalar mappings in fixed order.
+(def- scalar ((name str) (cp i64)) -> any !io
+  (print (cat name "=" (flag (uc/cased? cp)) (flag (uc/case-ignorable? cp))
+           (flag (uc/lowercase? cp)) (flag (uc/uppercase? cp)) ":"
+           (str (uc/simple-map cp 0)) "," (str (uc/simple-map cp 1)) ","
+           (str (uc/simple-map cp 2)) "," (str (uc/simple-map cp 4)))))
+
+;; Probe adjacent ASCII endpoints and non-ASCII property combinations.
+(def- scalars () -> any !io
+  (progn
+    (scalar "ascii-at" 64) (scalar "ascii-A" 65) (scalar "ascii-B" 66)
+    (scalar "ascii-Y" 89) (scalar "ascii-Z" 90) (scalar "ascii-open" 91)
+    (scalar "ascii-grave" 96) (scalar "ascii-a" 97) (scalar "ascii-b" 98)
+    (scalar "ascii-y" 121) (scalar "ascii-z" 122) (scalar "ascii-brace" 123)
+    (scalar "ascii-del" 127) (scalar "c1-control" 128)
+    (scalar "apostrophe" 39) (scalar "combining-mark" 769)
+    (scalar "dotted-I" 304) (scalar "capital-sharp-s" 7838)
+    (scalar "small-sharp-s" 223) (scalar "title-digraph" 453)
+    (scalar "final-sigma" 962) (scalar "deseret-capital" 66560)
+    (scalar "lowercase-modifier" 688)))
+
+;; Probe fast ASCII and mixed sequences, including expansion and width changes.
+(def- default-maps () -> any !io
+  (progn
+    (row "ascii-upper" (uc/map-case (s/repeat "@Az[az`{!" 11) 1 nil))
+    (row "ascii-lower" (uc/map-case "ABZ@[az09_" 0 nil))
+    (row "full-fold" (uc/map-case (utf "53747261c39f65e1ba9ec4b0efac83cea3cf82e284aaf0909080") 3 nil))
+    (row "simple-fold" (uc/map-case (utf "53747261c39f65e1ba9ec4b0efac83cea3cf82e284aaf0909080") 4 nil))
+    (row "mixed-upper" (uc/map-case (cat "unchanged->" (utf "d0b0d0bfd180d18fc39fefac83c4b1f09090a8") "<-z") 1 nil))
+    (row "mixed-lower" (uc/map-case (cat "unchanged->" (utf "c4b0c389e284aaf0909080") "<-Z") 0 nil))
+    (row "unchanged-fold" (uc/map-case (cat (s/repeat " abc012_" 4) (utf "c3a9e0a485f09f9880") "!?") 3 nil))
+    (row "sigma-alone" (uc/map-case (cat "1" (utf "cea3")) 0 nil))
+    (row "sigma-final" (uc/map-case (utf "41cc81cea3cc81") 0 nil))
+    (row "sigma-medial" (uc/map-case (utf "41cc81cea3cc8142") 0 nil))
+    (row "sigma-break" (uc/map-case (utf "41cea32d42") 0 nil))
+    (row "sigma-before-break" (uc/map-case (utf "412dcea3") 0 t))
+    (row "sigma-before-mark" (uc/map-case (utf "41cc81cea3") 0 t))
+    (row "sigma-fold" (uc/map-case (utf "41cea3") 3 nil))))
+
+;; Probe SpecialCasing context and the first cased scalar in a word.
+(def- contextual-maps () -> any !io
+  (progn
+    (row "turkic-lower" (uc/map-case (utf "4920c4b0206920c4b1") 0 t))
+    (row "turkic-upper" (uc/map-case (utf "4920c4b0206920c4b1") 1 t))
+    (row "turkic-fold" (uc/map-case (utf "4920c4b0206920c4b1") 3 t))
+    (row "turkic-dot" (uc/map-case (utf "49cc874a") 0 t))
+    (row "turkic-dot-through-220" (uc/map-case (utf "49cca3cc874b") 0 t))
+    (row "turkic-dot-blocked-230" (uc/map-case (utf "49cc81cc874c") 0 t))
+    (row "turkic-dot-blocked-zero" (uc/map-case (utf "4958cc874d") 0 t))
+    (row "title-ascii" (uc/title-case "42aLPHA o'NEILL foo-bar BLUE_GREEN" nil))
+    (row "title-unicode" (uc/title-case (utf "c786454c20c39f455320efac83584544") nil))
+    (row "title-turkic" (uc/title-case (utf "697354414e42554c20495a4d495220c4b1c4b049") t))))
+
+;; Each malformed string contains one ill-formed sequence after a cased prefix.
+(def- utf-boundaries () -> any !io
+  (progn
+    (row "utf-07ff" (uc/map-case (cat "aB:" (utf "dfbf")) 1 nil))
+    (row "utf-0800-overlong" (uc/map-case (cat "aB:" (utf "e09fbf")) 1 nil))
+    (row "utf-0800" (uc/map-case (cat "aB:" (utf "e0a080")) 1 nil))
+    (row "utf-0801" (uc/map-case (cat "aB:" (utf "e0a081")) 1 nil))
+    (row "utf-d7fe" (uc/map-case (cat "Hi?" (utf "ed9fbe")) 3 nil))
+    (row "utf-d7ff" (uc/map-case (cat "Hi?" (utf "ed9fbf")) 3 nil))
+    (row "utf-d800" (uc/map-case (cat "Hi?" (utf "eda080")) 3 nil))
+    (row "utf-10fffe" (uc/map-case (cat "I!" (utf "f48fbfbe")) 0 t))
+    (row "utf-10ffff" (uc/map-case (cat "I!" (utf "f48fbfbf")) 0 t))
+    (row "utf-110000" (uc/map-case (cat "I!" (utf "f4908080")) 0 t))
+    (row "utf-short-3" (uc/title-case (cat "aBc!" (utf "f09090")) nil))
+    (row "utf-exact-4" (uc/title-case (cat "aBc!" (utf "f09090a8")) nil))
+    (row "utf-extra-5" (uc/title-case (cat "aBc!" (utf "f09090a8") "Z") nil))))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (progn (scalars) (default-maps) (contextual-maps) (utf-boundaries) (print "complete") 0))

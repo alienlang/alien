@@ -1,0 +1,167 @@
+;;; Emit complete parsed trees and diagnostics for JMESPath expressions.
+(import query.jmespath_parse :as p)
+(import jtools.jsonpath :as jp)
+(import result :as res)
+(import str :as s)
+
+;; Frame the node tag and its ordered fields without ambiguous separators.
+(def- node ((tag str) (fields (list str))) -> str
+  (cat tag "(" (string-join fields ",") ")"))
+
+;; Preserve the complete JSON payload, including the type and escaped bytes.
+(def- literal ((v jp/JVal)) -> str
+  (match (jp/jval-stringify v)
+    ((res/Ok x) (node "lit" (list (s/bytes-to-hex x))))
+    ((res/Err e) (error e))))
+
+;; Serialize each child of an ordered vector.
+(def- children ((xs (vec p/Jm)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len xs)) (reverse acc) (children xs (fx+ i 1) (cons (tree (at xs i)) acc))))
+
+;; Preserve each hash key and its matching child in source order.
+(def- members ((ks (vec str)) (vs (vec p/Jm)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len ks)) (reverse acc)
+    (members ks vs (fx+ i 1)
+      (cons (node "key" (list (s/bytes-to-hex (at ks i)) (tree (at vs i)))) acc))))
+
+;; Use the same ordered layout for two-child nodes.
+(def- binary ((tag str) (a p/Jm) (b p/Jm)) -> str
+  (node tag (list (tree a) (tree b))))
+
+;; Render each node kind with its complete payload.
+(def- tree ((x p/Jm)) -> str
+  (match x
+    ((p/JmField k) (node "field" (list (s/bytes-to-hex k))))
+    ((p/JmCurrent) (node "current" nil))
+    ((p/JmLit v) (literal v))
+    ((p/JmSub l r) (binary "sub" l r))
+    ((p/JmIndex i) (node "index" (list (str i))))
+    ((p/JmSlice a b c) (node "slice" (list (str a) (str b) (str c))))
+    ((p/JmProj l r) (binary "proj" l r))
+    ((p/JmVProj l r) (binary "vproj" l r))
+    ((p/JmFilter l r c) (node "filter" (list (tree l) (tree r) (tree c))))
+    ((p/JmFlatten c) (node "flatten" (list (tree c))))
+    ((p/JmCmp op l r) (node "cmp" (list (str op) (tree l) (tree r))))
+    ((p/JmOr l r) (binary "or" l r))
+    ((p/JmAnd l r) (binary "and" l r))
+    ((p/JmNot c) (node "not" (list (tree c))))
+    ((p/JmPipe l r) (binary "pipe" l r))
+    ((p/JmMList xs) (node "list" (children xs 0 nil)))
+    ((p/JmMHash ks vs) (node "hash" (members ks vs 0 nil)))
+    ((p/JmCall id args) (node "call" (cons (str id) (cons (p/fn-name id) (children args 0 nil)))))
+    ((p/JmRef c) (node "ref" (list (tree c))))))
+
+;; Print the exact result under the supplied resource limits.
+(def- bounded-row ((name str) (src str) (cap i64) (depth i64)) -> any !io
+  (print (cat name "=" (match (p/jm-parse src cap depth nil)
+                        ((res/Err msg) (cat "err:" msg))
+                        ((res/Ok ast) (cat "ok:" (tree ast) ";deep=" (if (p/ast-deep? ast) "1" "0")))))))
+
+;; Give ordinary grammar rows room for their source and tree.
+(def- row ((name str) (src str)) -> any !io (bounded-row name src 8192 256))
+
+;; Exercise binding powers, projection shapes, collection order and function IDs.
+(def- grammar () -> any !io
+  (progn
+    (row "bare" "_Abc0123_END")
+    (row "index" "rack.bin[-17]")
+    (row "comparisons" "[a == b, a != b, a < b, a <= b, a > b, a >= b]")
+    (row "precedence" "a || b && !c == d | e")
+    (row "and-associates" "left && mid && right")
+    (row "paren" "!(left || mid) && right")
+    (row "filter-pipe" "people[?age>=`21`].name | sort(@)")
+    (row "filter-flatten" "groups[?size > `3`][].name")
+    (row "slice-forward" "rows[1:9:2].x")
+    (row "slice-reverse" "rows[::-1]")
+    (row "slice-positive-one" "rows[-7:5:1]")
+    (row "array-projection" "rows[*].name")
+    (row "value-projection" "groups.*.name")
+    (row "root-array" "[*]")
+    (row "root-value" "*")
+    (row "flatten" "rows[][].x")
+    (row "list" "[name, @, `17`]")
+    (row "hash" "{z: alpha, \"a-key\": @, m: `true`}")
+    (row "dot-list" "item.[foo,bar]")
+    (row "dot-hash" "bag.{z: alpha,a: beta}")
+    (row "call-ref" "sort_by(people, &age)")
+    (row "call-two" "contains(items, 'x')")
+    (row "call-variadic-one" "merge(first)")
+    (row "call-variadic-two" "merge(first, second)")
+    (row "call-first-last" "[abs(amount), values(record)]")))
+
+;; Exercise delimited strings with full escape decoding and literal payloads.
+(def- strings () -> any !io
+  (progn
+    (row "quoted-escape" "root.\"abcdefgh\\\"\\t\\u00DF\\uD801\\uDC00\"")
+    (row "raw-escape" "'abcdefgh\\'ij\\nkl'")
+    (row "json-str-escape" "`\"abcdefgh\\`ij\\n\\u00DF\\uD801\\uDC00\"`")
+    (row "json-compound" "`{\"z\":[-23,true,null,[]],\"a\":\"hi\"}`")
+    (row "json-int-15" "`123456789012345`")
+    (row "json-int-16" "`1234567890123456`")
+    (row "json-int-17" "`-12345678901234567`")
+    (row "json-big" "`12345678901234567890123456789`")))
+
+;; Generate distinct leaves so page shifts cannot silently repeat an earlier entry.
+(def- items ((i i64) (n i64) (prefix str) (suffix str) (acc (list str))) -> str
+  (if (fx> i n) (cat "[" (string-join (reverse acc) ",") "]")
+    (items (fx+ i 1) n prefix suffix (cons (cat prefix (str i) suffix) acc))))
+
+;; Sample byte and token scanner edges and the independent string/value pools.
+(def- scanner-edges () -> any !io
+  (progn
+    (row "ident-swar-minus" "_abc123.name")
+    (row "ident-swar-at" "_abc1234.name")
+    (row "ident-swar-plus" "_abc12345.name")
+    (row "ws-511" (cat (s/repeat " " 511) "@"))
+    (row "ws-512" (cat (s/repeat "\t" 512) "@"))
+    (row "ws-513" (cat (s/repeat " " 512) "\r@"))
+    (row "tokens-125" (cat (s/repeat "!" 124) "ready"))
+    (row "tokens-126" (cat (s/repeat "!" 125) "ready"))
+    (row "tokens-127" (cat (s/repeat "!" 126) "ready"))
+    (row "tokens-128" (cat (s/repeat "!" 127) "ready"))
+    (row "tokens-129" (cat (s/repeat "!" 128) "ready"))
+    (row "strings-127" (items 1 127 "entry" "" nil))
+    (row "strings-128" (items 1 128 "entry" "" nil))
+    (row "strings-129" (items 1 129 "entry" "" nil))
+    (row "values-127" (items 1 127 "`" "`" nil))
+    (row "values-128" (items 1 128 "`" "`" nil))
+    (row "values-129" (items 1 129 "`" "`" nil))))
+
+;; Exercise adjacent resource limits and the reported AST depth threshold.
+(def- limit-edges () -> any !io
+  (progn
+    (bounded-row "bytes-7" "field07" 8 256)
+    (bounded-row "bytes-8" "field008" 8 256)
+    (bounded-row "bytes-9" "field0009" 8 256)
+    (bounded-row "depth-2" "((jack))" 8192 3)
+    (bounded-row "depth-3" "(((kate)))" 8192 3)
+    (bounded-row "depth-4" "((((luke))))" 8192 3)
+    (row "ast-depth-11" (cat (s/repeat "!" 11) "flag"))
+    (row "ast-depth-12" (cat (s/repeat "!" 12) "flag"))
+    (row "ast-depth-13" (cat (s/repeat "!" 13) "flag"))))
+
+;; Each expression breaks one lexical, grammatical or arity rule.
+(def- refusals () -> any !io
+  (progn
+    (row "bytes-at-utf8" (cat "\"" (or (s/hex-to-bytes "c3a9") (error "bad hex fixture")) "\" $"))
+    (row "single-equals" "alpha = beta")
+    (row "unterminated-quote" "root.\"abcdefgh")
+    (row "unterminated-raw" "foo | 'abcdefgh")
+    (row "unterminated-literal" "bar | `12345678")
+    (row "quoted-function" "\"length\"(@)")
+    (row "unknown-function" "mystery(@)")
+    (row "fixed-too-few" "contains(alpha)")
+    (row "fixed-too-many" "contains(alpha, beta, gamma)")
+    (row "variadic-too-few" "merge()")
+    (row "zero-step" "rack[-7:5:0]")
+    (row "four-slice-parts" "x[1:2:3:4]")
+    (row "unclosed-index" "node[23")
+    (row "missing-rhs" "entry |")
+    (row "trailing-token" "left right")
+    (row "bad-hash-separator" "{first: foo second: bar}")
+    (row "bad-list-separator" "[alpha beta]")
+    (row "bad-arg-separator" "contains(foo bar)")))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (progn (grammar) (strings) (scanner-edges) (limit-edges) (refusals) (print "complete") 0))
