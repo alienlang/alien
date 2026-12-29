@@ -6,6 +6,7 @@
   (import db.types :as dbt)
   (import db_mobile.registers :as rg)
   (import db_mobile.sync :as sy)
+  (import db_mobile.sync_codec :as syc)
   (import db_mobile.sync_persist :as sp)
   (import sync_fixtures :as f)
   (import sync_test_replicas :only (peer table-of hdr ask status tombs TBLS))
@@ -124,6 +125,9 @@
                   (pair-rows-eq-p (sp/syncmergeframe-rows (f/must "ADSM mixed d" (sp/adsm-decode mixed-enc))) mixed))
            (f/chk "golden 2-chunk exact bytes" (equal tiny-enc (golden-adsm-v2-2chunk)))
            (f/chk "golden 2-chunk exact order" (pair-rows-eq-p (sp/syncmergeframe-rows tiny-dec) tiny-want))
+           (f/chk "golden 2-chunk trailing byte is SpBadPayload"
+                  (equal (sp/adsm-decode (cat (golden-adsm-v2-2chunk) (bytes-byte 0)))
+                         adsm-bad-ref))
            (f/chk "ADSM v2 version 0 rejected as SpBadPayload"
                   (let ((r (sp/adsm-decode (put-u32-at adsm4200 4 0)))) (and (res/err-p r) (equal r adsm-bad-ref))))
            (f/chk "ADSM v2 version 3 rejected as SpBadPayload"
@@ -153,6 +157,14 @@
            (pad10 (cat (sub srg 0 10) (bytes-byte 255) (sub srg 11 (len srg))))
            (pad11 (cat (sub srg 0 11) (bytes-byte 255) (sub srg 12 (len srg))))
            (ptbad (cat (sub smd 0 15) (bytes-byte 255) (sub smd 16 (len smd))))
+           (gid0 (cat (sub srg 0 16) (f/copies 0 8) (sub srg 24 (len srg))))
+           (one-row (f/must "ADSM one row" (sp/adsm-encode 5000 "" (list (gran-pair 20)) fp)))
+           (query (f/must "ADMC query chunk"
+                    (syc/admc-encode-req
+                      (sy/make-syncreq
+                        (sy/make-syncmsghdr (sy/SYNC-PROTO-VERSION) 1 fp 1 1)
+                        (list (sy/ReqRoots))))))
+           (query-frame (cat (put-u32-at smd 20 (len query)) query))
            (hlc (f/must "hlc" (rg/hlc-pack (rg/make-hlc 5000 7))))
            (pend (sp/make-regckptpayload 1 777 hlc nil))
            (conf (sp/make-regckptpayload 2 777 hlc nil))
@@ -180,6 +192,17 @@
            (f/chk "ADSM length 33 is SpBadArg"
                   (equal (sp/adsm-encode 5000 "" nil (f/copies 65 33)) bad-arg))
            (f/chk "ADRG clean decodes" (res/ok-p (sp/adrg-decode srg)))
+           (f/chk "ADRG clean checkpoint keeps its confirmed group"
+                  (equal (f/must "ADRG clean" (sp/adrg-decode srg))
+                         (sp/make-regckptpayload 2 555 0 nil)))
+           (f/chk "ADRG confirmed without a group is SpBadPayload"
+                  (equal (sp/adrg-decode gid0) bad-pay))
+           (f/chk "ADSM one push row decodes exactly"
+                  (pair-rows-eq-p (sp/syncmergeframe-rows
+                                    (f/must "ADSM one row decode" (sp/adsm-decode one-row)))
+                                  (list (gran-pair 20))))
+           (f/chk "ADSM query chunk is SpBadPayload"
+                  (equal (sp/adsm-decode query-frame) bad-pay))
            (f/chk "ADRG padding byte 10 matches bad-pay" (equal (sp/adrg-decode pad10) bad-pay))
            (f/chk "ADRG padding byte 11 matches bad-pay" (equal (sp/adrg-decode pad11) bad-pay))
            (f/chk "ADSM clean decodes" (res/ok-p (sp/adsm-decode smd)))
