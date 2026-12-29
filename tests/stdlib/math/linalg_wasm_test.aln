@@ -1,0 +1,59 @@
+;;; tests/stdlib/math/linalg_wasm_test.aln -- Stack depth of the Jacobi SVD sweeps in compact Wasm32 without tail calls
+;;; Usage: build/alien -O2 --target wasm32-wasip1 --wasm-compact --wasm-no-tail-call --strict-types --caps io --lib-dir lib \
+;;;          --file tests/stdlib/math/linalg_wasm_test.aln --out-obj /tmp/linalg_wasm.wasm (then run it under Node WASI)
+;;;
+;;; A sweep visits n * (n - 1) / 2 column pairs. Sweep code that calls another function in tail position keeps one frame per
+;;; pair on the host stack in this mode, so dense rank, condition number and SVD overflow it from order 16 on.
+
+(import num.linalg :as la)
+(import result :as r)
+
+;; Fails the suite with msg when ok is nil.
+(def- check ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "linalg_wasm_test FAIL: " msg))))
+
+;; Unwraps an Ok value or fails with its error text.
+(def- (ok-of a) ((res (r/Result a str))) -> a
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "linalg_wasm_test FAIL: " e)))))
+
+;; Fills d[i..n) with uniform values from (-1, 1).
+(def- fill ((d !f64-vec) (i i64) (n i64) (s i64)) -> f64-vec
+  (if (fx>= i n) d
+    (let ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647)))
+      (fill (f64-vec-set d i (f64- (f64/ (f64 (fxmod s1 20011)) 10000.0) 1.0)) (fx+ i 1) n s1))))
+
+;; Dense m x n matrix.
+(def- dense ((m i64) (n i64)) -> la/Matrix
+  (ok-of (la/mat-new m n (fill (f64-vec-make (fx* m n) 0.0) 0 (fx* m n) (fx+ (fx* 97 m) n)))))
+
+;; Scales row i of d (n lanes each) by s[i].
+(def- scale-rows ((d !f64-vec) (s f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i (f64-vec-len d)) d
+    (scale-rows (f64-vec-set d i (f64* (f64-vec-ref d i) (f64-vec-ref s (fx/ i n)))) s (fx+ i 1) n)))
+
+;; Requires U * diag(s) * Vt = a to 1e-13 relative to the norm of a.
+(def- check-svd ((a la/Matrix)) -> bool
+  (let* ((sv (ok-of (la/svd a))) (vt (la/svdresult-vt sv)) (n (la/matrix-cols vt))
+         (svt (ok-of (la/mat-new (la/matrix-rows vt) n
+                (scale-rows (f64-vec-scale (la/matrix-data vt) 1.0) (la/svdresult-s sv) 0 n))))
+         (d (ok-of (la/mat-sub (ok-of (la/mat-mul (la/svdresult-u sv) svt)) a))))
+    (check (f64< (ok-of (la/mat-norm-fro d)) (f64* 1.0e-13 (ok-of (la/mat-norm-fro a)))) "svd reconstructs its input")))
+
+;; Checks rank n and the exact largest singular value and condition number of dense order n.
+(def- check-order ((n i64) (s0 f64) (c f64)) -> bool
+  (let ((a (dense n n)))
+    (check (fx= (ok-of (la/mat-rank a)) n) (cat "rank of order " (str n)))
+    (check (f64= (f64-vec-ref (la/svdresult-s (ok-of (la/svd a))) 0) s0) (cat "largest singular value of order " (str n)))
+    (check (f64= (ok-of (la/mat-cond a)) c) (cat "condition number of order " (str n)))))
+
+;; Prints LINALG_WASM_OK when every check passes.
+(def main () -> i64 !io
+  (progn
+    (check-order 16 3.9945664567506363 65.79491578687805)
+    (check-order 32 6.431694677978281 382.07816751578287)
+    (check-order 64 9.112675125791114 239.98117916662002)
+    (check-svd (dense 32 32))
+    (check-svd (dense 24 40))
+    (check-svd (dense 70 20))
+    (print "LINALG_WASM_OK")
+    0))
