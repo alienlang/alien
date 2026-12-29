@@ -523,7 +523,8 @@
     (let* ((bwd (= (mod kind 2) 1)) (ns (if bwd 10 6)) (n (length args)) (opt (if (= n (+ ns 9)) (nth (+ ns 8) args) ""))
            (layouts (c/member-int kind (list 2 6 7)))
            (accum (if (and (= kind 7) (or (equal opt "accum") (equal opt "bshd_accum"))) 1 0))
-           (bshd (if (and layouts (or (equal opt "bshd") (and (= kind 7) (equal opt "bshd_accum")))) 1 0)))
+           (bshd (if (and layouts (or (equal opt "bshd") (equal opt "layout=bshd")
+                             (and (= kind 7) (equal opt "bshd_accum")))) 1 0)))
       (c/fail-if (and (not (= n (+ ns 8))) (= bshd 0) (= accum 0))
                  (c/errf "ERR_PARSE"
                          (list verb " expects " ns " slot handles and 8 shape/scale arguments"
@@ -581,8 +582,14 @@
   (def- (fp8! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (args (list any))) -> any !e
     (let* ((tail (c/at-or args 14 "0")) (bshd (equal tail "bshd")) (hs5 (fp8-handles args 5 nil))
            (h5 (if bshd 0 (c/parse-u64 tail))) (v (c/parse-ints args (list 5 6 7 8 9 10 13)))
-           (qk (c/parse-f64 (nth 11 args))) (vs (c/parse-f64 (nth 12 args))))
-      (c/fail-if (or (null hs5) (null h5) (null v) (null qk) (null vs) (not (c/f64-finite-p qk)) (not (c/f64-finite-p vs))
+           (qk-tok (nth 11 args)) (vs-tok (nth 12 args))
+           (qk-ws (c/leading-ws? qk-tok)) (vs-ws (c/leading-ws? vs-tok)))
+      (c/fail-if (or qk-ws vs-ws)
+                 (c/err "ERR_INVALID_ARG"
+                        "FLASH_ATTN_FP8_FWD: bad args/shape (requires D=128, Sk%16==0, positive finite f32 qk_scale, finite f32 v_scale)"))
+      (let* ((qk (c/parse-f64 qk-tok)) (vs (c/parse-f64 vs-tok)))
+      (c/fail-if (or (null hs5) (null h5) (null v) (null qk) (null vs)
+                     (not (c/f64-finite-p qk)) (not (c/f64-finite-p vs))
                      (not (log2-scale-ok? (c/f32-of qk))) (not (c/f32-finite-p vs)))
                  (c/err "ERR_INVALID_ARG"
                         "FLASH_ATTN_FP8_FWD: bad args/shape (requires D=128, Sk%16==0, positive finite f32 qk_scale, finite f32 v_scale)"))
@@ -604,7 +611,7 @@
                          (fp8-shares? lse (list (role s 0) (role s 1) (role s 2) vt)))
                      (c/err "ERR_INVALID_ARG" "FLASH_ATTN_FP8_FWD: bad slot dtype, size, alignment or alias"))
           (let ((call (list (addr s 0) (addr s 1) (addr s 2) (addr s 3) (addr s 4) b hq hkv sq sk (c/f32-of qk) (c/f32-of vs) ca)))
-            (if bshd (fp8-bshd! st s call) (fp8-bhsd! st s call kn)))))))
+            (if bshd (fp8-bshd! st s call) (fp8-bhsd! st s call kn))))))))
   ;; BSHD forward, which only the Hopper kernels of another subsystem run.
   (def- (fp8-bshd! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (s (list any)) (call (list any))) -> any !e
     (let ((sq (nth 8 call)) (sk (nth 9 call)))

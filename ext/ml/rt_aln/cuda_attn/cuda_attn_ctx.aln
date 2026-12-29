@@ -64,7 +64,7 @@
     ptr-spec i32-spec u32-spec i64-spec u64-spec f32-spec f64-spec ptr-specs i32-specs u32-specs
     at-or list-set list-pad drop-n ceil-div round-up imin imax fits-i64? ranges-overlap-p align-up256 name-index member-int
     parse-u64 parse-i64 parse-int parse-ints parse-f64 parse-f32 f32-of f32-finite-p f64-finite-p f64-underflow-p f64-floor sm-num find-char
-    trunc-str)
+    leading-ws? trunc-str)
 
   ;; ------------------------------------------------------------------ records
 
@@ -287,6 +287,11 @@
 
   ;; True for an ASCII digit.
   (def- digit-p ((b i64)) -> bool (and (>= b 48) (<= b 57)))
+  ;; True for a C whitespace byte.
+  (def- ws-p ((b i64)) -> bool (or (= b 32) (and (>= b 9) (<= b 13))))
+  ;; Index of the first non-whitespace byte from i on.
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (< i n) (ws-p (byte s i))) (skip-ws s (+ i 1) n) i))
   ;; Decimal digits s[i..n) added to v, or nil for another byte or a value above lim.
   (def- digits ((s str) (i i64) (n i64) (v any) (lim any)) -> any
     (cond ((>= i n) v)
@@ -331,7 +336,8 @@
   ;; Parts of a float token of C: (negative hexadecimal first-digit point end-of-digits), or nil when it is malformed. point is
   ;; the index of the point, or of the end of the digits without one.
   (def- float-parts ((s str)) -> any
-    (let* ((n (len s)) (neg (and (> n 0) (= (byte s 0) 45))) (j (if (or neg (and (> n 0) (= (byte s 0) 43))) 1 0))
+    (let* ((n (len s)) (j0 (skip-ws s 0 n)) (neg (and (< j0 n) (= (byte s j0) 45)))
+           (j (if (and (< j0 n) (or (= (byte s j0) 45) (= (byte s j0) 43))) (+ j0 1) j0))
            (hex (and (> n (+ j 2)) (= (byte s j) 48) (= (u64-or (byte s (+ j 1)) 32) 120))) (i0 (if hex (+ j 2) j))
            (i1 (skip-digits s i0 n hex)) (dot (and (< i1 n) (= (byte s i1) 46))) (i2 (if dot (skip-digits s (+ i1 1) n hex) i1)))
       (if (and (or (> i1 i0) (> i2 (+ i1 1))) (exponent-p s i2 n hex)) (list neg hex i0 i1 i2) nil)))
@@ -398,8 +404,11 @@
             (t (let ((v (car (rounded-token s ps p emin top)))) (if (car ps) (f64* -1.0 v) v))))))
   ;; Infinity or NaN for one of its C spellings in any case, or nil. nan may carry a payload of word characters in parentheses.
   (def- special-float ((s str)) -> any
-    (let* ((n (len s)) (j (if (and (> n 0) (or (= (byte s 0) 43) (= (byte s 0) 45))) 1 0)) (low (lower s j (imin n (+ j 9)) "")))
-      (cond ((or (equal low "inf") (equal low "infinity")) (if (= (byte s 0) 45) (f64 "-inf") (f64 "inf")))
+    (let* ((n (len s)) (j0 (skip-ws s 0 n))
+           (j (if (and (< j0 n) (or (= (byte s j0) 43) (= (byte s j0) 45))) (+ j0 1) j0))
+           (low (lower s j (imin n (+ j 9)) "")))
+      (cond ((or (equal low "inf") (equal low "infinity"))
+             (if (and (< j0 n) (= (byte s j0) 45)) (f64 "-inf") (f64 "inf")))
             ((or (equal low "nan") (and (> n (+ j 4)) (equal (sub low 0 4) "nan(") (= (byte s (- n 1)) 41) (word-p s (+ j 4) (- n 1)))) (f64 "nan"))
             (t nil))))
   ;; Lowercase copy of s[i..end), for the short spellings above.
@@ -446,5 +455,8 @@
   ;; Index of a byte from i on, or -1.
   (def- find-from ((s str) (b i64) (i i64)) -> i64
     (cond ((>= i (len s)) -1) ((= (byte s i) b) i) (t (find-from s b (+ i 1)))))
+  ;; True when a token starts with a C whitespace byte.
+  (def leading-ws? ((s any)) -> bool
+    (and (not (null s)) (> (len s) 0) (ws-p (byte s 0))))
   ;; First n bytes of a token, for an error message.
   (def trunc-str ((s str) (n i64)) -> str (if (> (len s) n) (sub s 0 n) s)))
