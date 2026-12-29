@@ -39,10 +39,21 @@
       (if (not ok) (print-err (cat "[FAIL] external definitions: " path "\n" (at r 1) (at r 2))))
       ok))
 
-  ;; Verify zero undefined symbols via llvm-nm -u.
-  (def- zero-und ((nm str) (path str)) -> bool (!io !exec)
-    (let* ((r (sh/exec-cmd (list nm "-u" path) ""))
-           (ok (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) ""))))
+  ;; Only the CPU adapter imports data, and exactly the tier objects for its architecture.
+  (def- cpu-imports ((kind str)) -> (list str)
+    (cond ((equal kind "elf-x64") (list "ampk_tier_scalar"))
+          ((equal kind "elf-a64") (list "ampk_tier_dotprod" "ampk_tier_i8mm" "ampk_tier_neon" "ampk_tier_scalar"))
+          ((equal kind "macho") (list "_ampk_tier_dotprod" "_ampk_tier_i8mm" "_ampk_tier_neon" "_ampk_tier_scalar"))
+          (t nil)))
+
+  ;; Compare the entire symbol set, rejecting missing, extra and duplicate names.
+  (def- import-set-ok ((text str) (imports (list str))) -> bool
+    (equal (if (equal (s/trim text) "") nil (s/sort-strings (s/split-lines (s/trim text)))) imports))
+
+  ;; Verify the complete undefined-symbol set, retaining zero UND for every other leaf.
+  (def- zero-und ((nm str) (path str) (imports (list str))) -> bool (!io !exec)
+    (let* ((r (sh/exec-cmd (list nm "-uj" path) ""))
+           (ok (and (fx= (at r 0) 0) (import-set-ok (at r 1) imports))))
       (if (not ok) (print-err (cat "[FAIL] undefined symbols in FP leaf: " path "\n" (at r 1) (at r 2))))
       ok))
 
@@ -73,9 +84,24 @@
                         (equal ty "R_WASM_MEMORY_ADDR_LEB")))
                    (t nil)))))))))
 
+  ;; CPU references must be PIC GOT loads of the exact tier symbols, never calls or absolute pointers.
+  (def- cpu-reloc-ok ((line str) (kind str) (imports (list str))) -> bool
+    (let* ((ws (s/split-ws (s/trim line))) (ty (cadr ws)) (val (nth 2 ws)))
+      (or (reloc-line-ok line kind)
+          (and (fx= (len ws) 3) (pairp imports)
+               (cond ((equal kind "elf-x64")
+                      (and (equal ty "R_X86_64_GOTPCREL") (equal val "ampk_tier_scalar-0x4")))
+                     ((equal kind "elf-a64")
+                      (and (member ty (list "R_AARCH64_ADR_GOT_PAGE" "R_AARCH64_LD64_GOT_LO12_NC"))
+                           (member val imports)))
+                     ((equal kind "macho")
+                      (and (member ty (list "ARM64_RELOC_GOT_LOAD_PAGE21" "ARM64_RELOC_GOT_LOAD_PAGEOFF12"))
+                           (member val imports)))
+                     (t nil))))))
+
   ;; Verify every relocation line in llvm-objdump -r output matches the allowlist.
-  (def- relocs-ok-loop ((lines (list str)) (kind str)) -> bool
-    (or (null lines) (and (reloc-line-ok (car lines) kind) (relocs-ok-loop (cdr lines) kind))))
+  (def- relocs-ok-loop ((lines (list str)) (kind str) (imports (list str))) -> bool
+    (or (null lines) (and (cpu-reloc-ok (car lines) kind imports) (relocs-ok-loop (cdr lines) kind imports))))
 
   ;; The scalar dispatch table occupies 22 eight-byte slots, including four null entries.
   (def- scalar-table-slots () -> (list str)
@@ -101,35 +127,37 @@
                   (scalar-table-relocs-ok (cdr lines) kind (cdr slots) in-table))))))))
 
   ;; Audit relocations of one FP leaf object for target kind ("elf-x64", "elf-a64", "macho", "wasm").
-  (def- check-relocs ((od str) (path str) (kind str)) -> bool (!io !exec)
+  (def- check-relocs ((od str) (path str) (kind str) (imports (list str))) -> bool (!io !exec)
     (let* ((r (sh/exec-cmd (list od "-r" path) ""))
            (lines (s/split-lines (at r 1)))
            (scalar-elf (and (s/starts-with kind "elf-") (s/ends-with path "ampk_scalar_s.o")))
            (ok (and (fx= (at r 0) 0)
                     (if scalar-elf (scalar-table-relocs-ok lines kind (scalar-table-slots) nil)
-                        (relocs-ok-loop lines kind)))))
+                        (relocs-ok-loop lines kind imports)))))
       (if (not ok) (print-err (cat "[FAIL] disallowed relocation in FP leaf (" kind "): " path "\n" (at r 1) (at r 2))))
       ok))
 
   ;; Verify every global symbol in llvm-objdump -t is .hidden with ampk_/_ampk_ prefix (ELF/Mach-O).
-  (def- symtab-hidden-loop ((lines (list str)) (pfx str) (seen bool)) -> bool
+  (def- symtab-hidden-loop ((lines (list str)) (pfx str) (imports (list str)) (seen bool)) -> bool
     (if (null lines) seen
       (let* ((t0 (s/trim (car lines))) (ws (s/split-ws t0)))
         (cond
           ((or (equal t0 "") (s/contains t0 "file format ") (equal t0 "SYMBOL TABLE:"))
-           (symtab-hidden-loop (cdr lines) pfx seen))
+           (symtab-hidden-loop (cdr lines) pfx imports seen))
           ((and (fx>= (len ws) 2) (equal (cadr ws) "g"))
            (let ((n (len ws)))
              (if (and (fx>= n 4) (equal (nth (fx- n 2) ws) ".hidden") (s/starts-with (nth (fx- n 1) ws) pfx))
-               (symtab-hidden-loop (cdr lines) pfx t)
+               (symtab-hidden-loop (cdr lines) pfx imports t)
                nil)))
-          ((s/contains t0 "*UND*") nil)
-          (t (symtab-hidden-loop (cdr lines) pfx seen))))))
+          ((s/contains t0 "*UND*")
+           (and (member (nth (fx- (len ws) 1) ws) imports)
+                (symtab-hidden-loop (cdr lines) pfx imports seen)))
+          (t (symtab-hidden-loop (cdr lines) pfx imports seen))))))
 
   ;; Verify hidden visibility of all global definitions in ELF64 / Mach-O 64 / Wasm32 object path.
-  (def- check-hidden ((od str) (path str) (apple bool)) -> bool (!io !exec)
+  (def- check-hidden ((od str) (path str) (apple bool) (imports (list str))) -> bool (!io !exec)
     (let* ((r (sh/exec-cmd (list od "-t" path) ""))
-           (ok (and (fx= (at r 0) 0) (symtab-hidden-loop (s/split-lines (at r 1)) (if apple "_ampk_" "ampk_") nil))))
+           (ok (and (fx= (at r 0) 0) (symtab-hidden-loop (s/split-lines (at r 1)) (if apple "_ampk_" "ampk_") imports nil))))
       (if (not ok) (print-err (cat "[FAIL] non-hidden or non-ampk_ global in FP leaf: " path "\n" (at r 1) (at r 2))))
       ok))
 
@@ -183,11 +211,12 @@
   (def- audit-fp-objs ((nm str) (od str) (objs (list str)) (kind str)) -> bool (!io !fs-ro !exec)
     (if (null objs) t
       (let* ((p (car objs)) (apple (equal kind "macho")) (wasm (equal kind "wasm"))
+             (imports (if (s/ends-with p "cpu-tiers.o") (cpu-imports kind) nil))
              (ok (and (arch-ok p kind)
-                      (zero-und nm p)
+                      (zero-und nm p imports)
                       (globals nm p apple nil)
-                      (check-relocs od p kind)
-                      (check-hidden od p apple)
+                      (check-relocs od p kind imports)
+                      (check-hidden od p apple imports)
                       (or (not wasm) (fx= (tc/wasm-mem-grow-count (read-file p)) 0)))))
         (and ok (audit-fp-objs nm od (cdr objs) kind)))))
 
@@ -222,6 +251,28 @@
         (if (not ok) (print-err (cat "[FAIL] FP header canary: " (at c 0) " rc=" (str (at r 0)) "\n" (at r 2))))
         (and ok (header-cases-loop (cdr cases) dir bin tool)))))
 
+  ;; Every undefined symbol in bare AArch64 ampk_cpu.o must be an internal ampk_* kernel leaf (zero OS imports).
+  (def- all-ampk-p ((xs (list str))) -> bool
+    (or (null xs) (and (s/starts-with (car xs) "ampk_") (all-ampk-p (cdr xs)))))
+
+  ;; Bare AArch64 retains the old zero-feature C entry point without importing any OS service.
+  (def- bare-cpu-symbol ((dir str)) -> i64 (!io !fs-ro !exec)
+    (let* ((cc (tc/find-clang)) (nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (obj (cat dir "/bare-cpu.o")))
+      (if (or (null cc) (null nm))
+        (progn (print "[SKIP] bare AArch64 CPU symbol: clang or llvm-nm not found") 0)
+        (let* ((r (sh/exec-cmd (list cc "--target=aarch64-none-elf" "-ffreestanding" "-Iext/ml_mobile/include"
+                                    "-c" "ext/ml_mobile/ampk_cpu.c" "-o" obj) ""))
+               (syms (if (fx= (at r 0) 0) (sh/exec-cmd (list nm "-gj" "--defined-only" obj) "") r))
+               (und (if (fx= (at syms 0) 0) (sh/exec-cmd (list nm "-uj" obj) "") syms))
+               (def-lines (if (fx= (at syms 0) 0) (s/split-lines (s/trim (at syms 1))) nil))
+               (und-lines (if (and (fx= (at und 0) 0) (not (equal (s/trim (at und 1)) "")))
+                            (s/split-lines (s/trim (at und 1))) nil))
+               (no-os-und (all-ampk-p und-lines)))
+          (if (and (fx= (at syms 0) 0) (member "ampk_cpu_detect" def-lines)
+                   (fx= (at und 0) 0) no-os-und)
+            (progn (print "[PASS] bare AArch64 CPU detect fallback: defined, no OS imports") 0)
+            (progn (print-err (cat "[FAIL] bare AArch64 CPU detect fallback\n" (at r 2) (at syms 2) (at und 2))) 1))))))
+
   ;; Use one compiled driver and a deliberately architecture-blind nm/objdump test double.
   ;; Every fixture is regenerated under a private cleaned-up tree, independent of shipped objects.
   (def- header-canaries-in ((dir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -230,18 +281,66 @@
                   "(def xa-cli-main () -> i64 (!io !fs-ro !exec)\n"
                   "  (let ((a (cdr (sys-argv)))) (fp/header-worker (car a) (cadr a) (nth 2 a))))\n")))
            (_ (write-file tool (cat "#!/bin/sh\ncase \"$*\" in *macho*) p=_ampk_;; *) p=ampk_;; esac\n"
-                  "case \"$1\" in -u|-r) exit 0;; -gj) printf '%scanary\\n' \"$p\";;"
+                  "case \"$1\" in -uj|-r) exit 0;; -gj) printf '%scanary\\n' \"$p\";;"
                   " -t) printf '0000000000000000 g F .text 00000001 .hidden %scanary\\n' \"$p\";; *) exit 1;; esac\n")))
            (_ (sh/chmod "700" tool))
            (built (sh/exec-cmd (append (list "build/alien-run" "--build-only") (cdr (runner-argv driver))) ""))
            (bin (s/trim (at built 1))))
       (if (and (fx= (at built 0) 0) (not (equal bin "")) (header-cases-loop (header-cases) dir bin tool))
-        (progn (print "[PASS] FP header canaries: 4 valid controls, 5 malformed objects refused") 0)
+        (progn (print "[PASS] FP header canaries: 4 valid controls, 5 malformed objects refused") (bare-cpu-symbol dir))
         (progn (print-err (cat "[FAIL] FP header canaries\n" (at built 2))) 1))))
 
-  ;; The build suite exercises header refusals before doing any expensive kernel builds.
+  ;; Import-set and symbol-table canaries complement the relocation checks, including the zero-import default.
+  (def- cpu-import-canaries () -> i64 !io
+    (let* ((imports (cpu-imports "elf-x64"))
+           (good (list "00000000 g F .text 00000001 .hidden ampk_cpu_from_hwcap"
+                       "00000000 *UND* 00000000 ampk_tier_scalar"))
+           (bad (list "00000000 g F .text 00000001 .hidden ampk_cpu_from_hwcap"
+                      "00000000 *UND* 00000000 malloc")))
+      (if (and (import-set-ok "ampk_tier_scalar\n" imports)
+               (import-set-ok "" nil)
+               (not (import-set-ok "" imports))
+               (not (import-set-ok "ampk_tier_scalar\nmalloc\n" imports))
+               (not (import-set-ok "ampk_tier_scalar\nampk_tier_scalar\n" imports))
+               (not (import-set-ok "ampk_tier_neon\n" imports))
+               (not (import-set-ok "ampk_tier_scalar\n" nil))
+               (symtab-hidden-loop good "ampk_" imports nil)
+               (not (symtab-hidden-loop good "ampk_" nil nil))
+               (not (symtab-hidden-loop bad "ampk_" imports nil)))
+        (progn (print "[PASS] CPU import-set/symtab canaries: 3 controls, 7 missing/extra/duplicate/unauthorized cases") 0)
+        (progn (print-err "[FAIL] CPU import-set/symtab canaries") 1))))
+
+  ;; Every control is authorized only for its CPU object; all other leaves retain the zero-import rule.
+  (def- cpu-got-cases-ok ((cases (list (vec any)))) -> bool
+    (or (null cases)
+        (let* ((c (car cases)) (line (cat "00000000 " (at c 1))))
+          (and (equal (if (cpu-reloc-ok line (at c 0) (cpu-imports (at c 0))) t nil) (at c 2))
+               (not (cpu-reloc-ok line (at c 0) nil))
+               (cpu-got-cases-ok (cdr cases))))))
+
+  ;; The data-import exception is narrow: wrong targets, symbols, absolute pointers and call relocations still fail.
+  (def- cpu-got-canaries () -> i64 !io
+    (let ((cases (list (vec "elf-x64" "R_X86_64_GOTPCREL ampk_tier_scalar-0x4" t)
+                       (vec "elf-x64" "R_X86_64_GOTPCREL ampk_tier_neon-0x4" nil)
+                       (vec "elf-x64" "R_X86_64_PC32 ampk_tier_scalar-0x4" nil)
+                       (vec "elf-x64" "R_X86_64_64 ampk_tier_scalar" nil)
+                       (vec "elf-a64" "R_AARCH64_ADR_GOT_PAGE ampk_tier_i8mm" t)
+                       (vec "elf-a64" "R_AARCH64_LD64_GOT_LO12_NC ampk_tier_scalar" t)
+                       (vec "elf-a64" "R_AARCH64_CALL26 ampk_tier_scalar" nil)
+                       (vec "elf-a64" "R_AARCH64_ABS64 ampk_tier_scalar" nil)
+                       (vec "elf-a64" "R_AARCH64_ADR_GOT_PAGE malloc" nil)
+                       (vec "macho" "ARM64_RELOC_GOT_LOAD_PAGE21 _ampk_tier_neon" t)
+                       (vec "macho" "ARM64_RELOC_GOT_LOAD_PAGEOFF12 _ampk_tier_dotprod" t)
+                       (vec "macho" "ARM64_RELOC_GOT_LOAD_PAGE21 _malloc" nil)
+                       (vec "wasm" "R_AARCH64_ADR_GOT_PAGE ampk_tier_scalar" nil))))
+      (if (cpu-got-cases-ok cases)
+        (progn (print "[PASS] CPU GOT canaries: exact tier data imports only, 13 target/symbol/relocation cases") 0)
+        (progn (print-err "[FAIL] CPU GOT import exception canaries") 1))))
+
+  ;; The build suite exercises header and import refusals before doing any expensive kernel builds.
   (def header-canaries () -> i64 (!io !fs !fs-ro !exec !try)
-    (sh/with-temp-dir "fp-header-canaries" (lambda ((dir str)) -> i64 (header-canaries-in dir))))
+    (fx+ (fx+ (cpu-got-canaries) (cpu-import-canaries))
+         (sh/with-temp-dir "fp-header-canaries" (lambda ((dir str)) -> i64 (header-canaries-in dir)))))
 
   ;; Build and audit the full set of FP leaves for one non-Apple target (ELF x86-64, ELF AArch64, Wasm32).
   (def- target-check ((dir str) (nm str) (od str) (tgt str) (pfx str) (kind str)) -> bool (!io !fs-ro !exec)

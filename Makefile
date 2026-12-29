@@ -2929,7 +2929,8 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(MLM_BUILD)/ampk_validate_plan_s.o $(MLM_DIR)/runtime/ampk_run_s.als $(MLM_BUILD)/ampk_scalar_s.o \
 	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als $(wildcard $(MLM_DIR)/text/*) \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
-	$(MLM_DIR)/runtime/ampk_cpu_tiers_s.als $(MLM_DIR)/ampk_pool_s.als $(MLM_DIR)/runtime/build_pool.aln \
+	$(MLM_DIR)/runtime/ampk_cpu_tiers_s.als $(MLM_DIR)/runtime/ampk_cpu_s.als $(MLM_DIR)/runtime/build_cpu.aln \
+	$(MLM_DIR)/ampk_pool_s.als $(MLM_DIR)/runtime/build_pool.aln \
 	$(MLM_DIR)/runtime/ampk_pool_host_s.als $(MLM_DIR)/runtime/build_pool_host.aln \
 	$(MLM_DIR)/ampk_math_e10_s.als $(MLM_DIR)/ampk_metal_meta_s.als $(MLM_ATTN_SRC) $(MLM_WT_SRCS) $(MLM_DIR)/ampk_whisper_s.als \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
@@ -2961,9 +2962,8 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_ffi_state.aln $(MLM_WT_TARGET) $(MLM_BUILD)/ampk_ffi_state_s.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
-	build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
-		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/runtime/ampk_cpu_tiers_s.als \
-		--quoted-def xa-mlm-cpu-tiers-src --out-obj $(MLM_BUILD)/cpu-tiers.o
+	build/alien-run --lib-dir lib $(MLM_DIR)/runtime/build_cpu.aln $(MLM_WT_TARGET) $(MLM_BUILD)/cpu-tiers.o \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien-run --lib-dir lib $(MLM_DIR)/runtime/build_pool.aln $(MLM_WT_TARGET) $(MLM_BUILD)/pool.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien-run --lib-dir lib $(MLM_DIR)/runtime/build_pool_host.aln $(MLM_WT_TARGET) $(MLM_BUILD)/pool_host.o \
