@@ -1,0 +1,408 @@
+;;; RFC 8866 SDP checked codec. Pure, zero imports, reusable affine buffers.
+;;; Strict CRLF by default; FLAG-ALLOW-LF admits LF (not bare CR). Unknown line
+;;; letters are rejected by the full grammar, not by the lexical line iterator.
+;;; Network/address extension tokens are accepted; addresses are opaque non-space
+;;; strings, not resolved or checked against IP address semantics. Attribute values,
+;;; URI, email, phone and deprecated keys are opaque RFC text/non-space strings.
+;;; Decimal IDs and times are checked lexically without narrowing to machine integers.
+;;; The syntax profile accepts z=0 0 and a leading-zero port count such as 9/01.
+;;; Each time description permits r= lines followed by one z=; z= requires r=.
+;;; Session or per-media connection information is required for each media section.
+;;; Caps are inclusive: max-len covers the message/value, max-lines the whole
+;;; message, max-line-len the type, equals and value (excluding line terminator).
+;;; Metadata (10 slots): rc, error/end offset, lines, media, attributes, session c,
+;;; observed LF bit, time descriptions, message bytes, reserved zero. On error all
+;;; counts are zero. Short vectors are cleared to -1; extra slots stay untouched.
+;;; rc: 0 success, 1 iterator exhausted; -1 args, -2 message/value cap, -3 framing,
+;;; -4 line-length cap, -5 ordering/mandatory fields, -6 value grammar,
+;;; -7 missing connection, -8 line-count cap, -9 destination capacity.
+;;; Validator offset is -1 for -1 arguments and -2 message-cap admission failures.
+;;; Line item (7 slots): rc, type byte, value offset, value length, section index,
+;;; next cursor, observed LF bit. Pass the previous section index, initially zero.
+;;; Media item (13 slots): rc, media offset/length, port, port count, proto offset/
+;;; length, format-list offset/length, body start/end, next cursor, section index.
+;;; Iterator exhaustion uses end as next cursor, -1 spans, zero lengths/counts.
+;;; Iterator argument errors use cursor -1. A line scan error keeps input cursor p.
+;;; Media seek errors keep p; header/body errors keep the located media header start.
+;;; Iterators check framing and media grammar; validate the message first when
+;;; section ordering and session/media semantic guarantees are required.
+(module sdp_checked
+  (export FLAG-ALLOW-LF sdp-meta-new sdp-line-new sdp-media-new
+          sdp-meta-rc sdp-meta-offset sdp-meta-line-count sdp-meta-media-count
+          sdp-meta-attr-count sdp-meta-session-connection sdp-meta-flags-seen
+          sdp-meta-time-count sdp-meta-byte-count sdp-line-slot sdp-media-slot
+          sdp-validate-into sdp-valid? sdp-next-line-into sdp-next-media-into
+          sdp-emit-line-check sdp-emit-line-into)
+
+  ;; Allow LF-only terminators in addition to canonical CRLF.
+  (def FLAG-ALLOW-LF () -> i64 1)
+  ;; Allocate reusable validator metadata; allocation is only in this constructor.
+  (def sdp-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Allocate reusable line-iterator metadata.
+  (def sdp-line-new () -> !i64-vec (i64-vec-make 7 -1))
+  ;; Allocate reusable media-iterator metadata.
+  (def sdp-media-new () -> !i64-vec (i64-vec-make 13 -1))
+  ;; Raw admission rejects negative, boxed-width and out-of-fixnum arguments.
+  (def- size? ((x i64)) -> bool (u64< x 1152921504606846976))
+  ;; Check both endpoints before subtraction or any byte access.
+  (def- window? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (size? s) (size? e) (fx<= s e) (fx<= e (u8-vec-len b))))
+  ;; Read a raw optional fixnum without boxing foreign i64 slots.
+  (def- slot ((m &i64-vec) (n i64) (i i64)) -> i64
+    (if (and (size? i) (fx< i n) (fx>= (i64-vec-len m) n)
+             (u64< (u64+ (i64-vec-ref m i) 1) 1152921504606846977))
+      (i64-vec-ref m i) -1))
+  ;; Read only the documented status range, without signed boxing.
+  (def sdp-meta-rc ((m &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len m) 10)
+             (or (u64< (i64-vec-ref m 0) 1) (u64< -10 (i64-vec-ref m 0))))
+      (i64-vec-ref m 0) -1))
+  ;; Absolute error offset, or end on success; -1 for argument or message-cap errors.
+  (def sdp-meta-offset ((m &i64-vec)) -> i64 (slot m 10 1))
+  ;; Total line count.
+  (def sdp-meta-line-count ((m &i64-vec)) -> i64 (slot m 10 2))
+  ;; Total media-section count.
+  (def sdp-meta-media-count ((m &i64-vec)) -> i64 (slot m 10 3))
+  ;; Total attribute count across session and media sections.
+  (def sdp-meta-attr-count ((m &i64-vec)) -> i64 (slot m 10 4))
+  ;; One when the session has a connection field.
+  (def sdp-meta-session-connection ((m &i64-vec)) -> i64 (slot m 10 5))
+  ;; Observed LF-only terminators, bit zero.
+  (def sdp-meta-flags-seen ((m &i64-vec)) -> i64 (slot m 10 6))
+  ;; Total time-description count.
+  (def sdp-meta-time-count ((m &i64-vec)) -> i64 (slot m 10 7))
+  ;; Validated message length.
+  (def sdp-meta-byte-count ((m &i64-vec)) -> i64 (slot m 10 8))
+  ;; Bounds-checked raw line-item accessor, including status -9..1.
+  (def sdp-line-slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (size? i) (fx= i 0))
+      (if (and (fx>= (i64-vec-len m) 7)
+               (or (u64< (i64-vec-ref m 0) 2) (u64< -10 (i64-vec-ref m 0))))
+        (i64-vec-ref m 0) -1) (slot m 7 i)))
+  ;; Bounds-checked raw media-item accessor, including status -9..1.
+  (def sdp-media-slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (size? i) (fx= i 0))
+      (if (and (fx>= (i64-vec-len m) 13)
+               (or (u64< (i64-vec-ref m 0) 2) (u64< -10 (i64-vec-ref m 0))))
+        (i64-vec-ref m 0) -1) (slot m 13 i)))
+  ;; Clear short vectors without resizing or allocating.
+  (def- clear ((m !i64-vec) (n i64)) -> !i64-vec
+    (if (fx= n 0) m (clear (i64-vec-set m (fx- n 1) -1) (fx- n 1))))
+  ;; Write all validator slots, preserving any tail slots.
+  (def- meta ((m !i64-vec) (rc i64) (off i64) (ln i64) (md i64) (at i64)
+              (cn i64) (fl i64) (tm i64) (sz i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        m 0 rc) 1 off) 2 ln) 3 md) 4 at) 5 cn) 6 fl) 7 tm) 8 sz) 9 0))
+  ;; Deterministic metadata failure with no partially committed counts.
+  (def- fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta m rc off 0 0 0 0 0 0 0))
+  ;; RFC 8866 token character (not HTTP separators or arbitrary visible ASCII).
+  (def- token-byte? ((x i64)) -> bool
+    (or (fx= x 33) (and (fx>= x 35) (fx<= x 39))
+        (and (fx>= x 42) (fx<= x 43)) (and (fx>= x 45) (fx<= x 46))
+        (and (fx>= x 48) (fx<= x 57)) (and (fx>= x 65) (fx<= x 90))
+        (and (fx>= x 94) (fx<= x 126))))
+  ;; ASCII decimal digit.
+  (def- digit? ((x i64)) -> bool (and (fx>= x 48) (fx<= x 57)))
+  ;; Scan a nonempty token, decimal or non-space field up to separator/end.
+  (def- field-end ((b &u8-vec) (p i64) (e i64) (sep i64) (kind i64)) -> i64
+    (cond ((fx= p e) p)
+      ((fx= (u8-vec-ref b p) sep) p)
+      ((not (case kind
+              (0 (token-byte? (u8-vec-ref b p)))
+              (1 (digit? (u8-vec-ref b p)))
+              (else (and (fx> (u8-vec-ref b p) 32) (not (fx= (u8-vec-ref b p) 127)))))) -1)
+      (t (field-end b (fx+ p 1) e sep kind))))
+  ;; Check a whole nonempty field.
+  (def- whole? ((b &u8-vec) (p i64) (e i64) (kind i64)) -> bool
+    (and (fx< p e) (fx= (field-end b p e 32 kind) e)))
+  ;; Scan line value; stop at the supplied end, never at the physical buffer end.
+  (def- value-end ((b &u8-vec) (p i64) (e i64) (base i64) (f i64) (cap i64)) -> i64
+    (cond ((fx= p e) -3)
+      ((fx= (u8-vec-ref b p) 13)
+       (if (and (fx< (fx+ p 1) e) (fx= (u8-vec-ref b (fx+ p 1)) 10)) p -3))
+      ((fx= (u8-vec-ref b p) 10) (if (fx= f 1) p -3))
+      ((fx>= (fx- p base) cap) -4)
+      ((fx= (u8-vec-ref b p) 0) -3)
+      (t (value-end b (fx+ p 1) e base f cap))))
+  ;; Lexical line check, including lowercase one-letter type and line cap.
+  (def- line-end ((b &u8-vec) (p i64) (e i64) (f i64) (cap i64)) -> i64
+    (cond ((fx< cap 2) -4)
+      ((fx< (fx- e p) 2) -3)
+      ((or (fx< (u8-vec-ref b p) 97) (fx> (u8-vec-ref b p) 122)
+           (not (fx= (u8-vec-ref b (fx+ p 1)) 61))) -3)
+      (t (value-end b (fx+ p 2) e p f cap))))
+  ;; Cursor immediately after a previously checked CRLF or LF terminator.
+  (def- after-line ((b &u8-vec) (q i64)) -> i64
+    (fx+ q (if (fx= (u8-vec-ref b q) 13) 2 1)))
+  ;; Check exactly n space-separated fields, origin ID/version are decimal.
+  (def- fields? ((b &u8-vec) (p i64) (e i64) (i i64) (n i64) (origin bool)) -> bool
+    (let* ((kind (if origin (cond ((or (fx= i 1) (fx= i 2)) 1)
+                                  ((or (fx= i 3) (fx= i 4)) 0) (t 2)) 0))
+           (q (field-end b p e 32 kind)))
+      (and (fx> q p)
+        (if (fx= (fx+ i 1) n) (fx= q e)
+          (and (fx< q e) (fields? b (fx+ q 1) e (fx+ i 1) n origin))))))
+  ;; Connection: two token fields and one non-space address field.
+  (def- connection? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (let ((q (field-end b p e 32 0)))
+      (and (fx> q p) (fx< q e)
+        (let* ((s (fx+ q 1)) (r (field-end b s e 32 0)))
+          (and (fx> r s) (fx< r e) (whole? b (fx+ r 1) e 2))))))
+  ;; RFC time is exactly zero, or a nonzero digit followed by at least nine digits.
+  (def- timestamp? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (and (whole? b p e 1)
+      (or (and (fx= (fx- e p) 1) (fx= (u8-vec-ref b p) 48))
+          (and (fx>= (fx- e p) 10) (fx> (u8-vec-ref b p) 48)))))
+  ;; Timestamp pair without integer conversion or overflow.
+  (def- times? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (let ((q (field-end b p e 32 1)))
+      (and (fx> q p) (fx< q e) (timestamp? b p q) (timestamp? b (fx+ q 1) e))))
+  ;; Typed-time is decimal with optional d/h/m/s suffix; zone offsets may be signed.
+  (def- typed? ((b &u8-vec) (p i64) (e i64) (signed bool)) -> bool
+    (let* ((s (if (and signed (fx< p e) (fx= (u8-vec-ref b p) 45)) (fx+ p 1) p))
+           (z (if (and (fx< s e) (let ((c (u8-vec-ref b (fx- e 1))))
+                  (or (fx= c 100) (fx= c 104) (fx= c 109) (fx= c 115)))) (fx- e 1) e)))
+      (whole? b s z 1)))
+  ;; Repeat interval, duration and one or more offsets; zone is timestamp/offset pairs.
+  (def- time-list? ((b &u8-vec) (p i64) (e i64) (n i64) (zone bool)) -> bool
+    (let ((q (field-end b p e 32 2)))
+      (and (fx> q p)
+        (if (and zone (fx= (fxand n 1) 0)) (timestamp? b p q)
+          (and (typed? b p q zone)
+            (or zone (fx> n 0) (fx> (u8-vec-ref b p) 48))))
+        (if (fx= q e) (if zone (fx= (fxand n 1) 1) (fx>= n 2))
+          (time-list? b (fx+ q 1) e (fx+ n 1) zone)))))
+  ;; Bandwidth token, colon, nonempty unsigned decimal.
+  (def- bandwidth? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (let ((q (field-end b p e 58 0)))
+      (and (fx> q p) (fx< q e) (whole? b (fx+ q 1) e 1))))
+  ;; Attribute field is a token; optional colon must carry a nonempty value.
+  (def- attribute? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (let ((q (field-end b p e 58 0)))
+      (and (fx> q p) (or (fx= q e) (fx< (fx+ q 1) e)))))
+  ;; Parse bounded decimals, rejecting overflow before multiplication.
+  (def- number ((b &u8-vec) (p i64) (e i64) (v i64) (limit i64)) -> i64
+    (if (fx= p e) v
+      (let ((d (fx- (u8-vec-ref b p) 48)))
+        (if (or (not (digit? (u8-vec-ref b p))) (fx> v (fx/ (fx- limit d) 10))) -1
+          (number b (fx+ p 1) e (fx+ (fx* v 10) d) limit)))))
+  ;; Locate a byte delimiter without reading past the line value.
+  (def- find-byte ((b &u8-vec) (p i64) (e i64) (c i64)) -> i64
+    (if (or (fx= p e) (fx= (u8-vec-ref b p) c)) p (find-byte b (fx+ p 1) e c)))
+  ;; Port is 0..65535, optional port count is decimal >=1 and fixnum-bounded.
+  (def- port? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (let ((q (find-byte b p e 47)))
+      (and (fx> q p) (fx>= (number b p q 0 65535) 0)
+        (or (fx= q e) (and (fx< (fx+ q 1) e)
+          (fx>= (number b (fx+ q 1) e 0 1152921504606846975) 1))))))
+  ;; Protocol is one or more slash-separated tokens; no empty slash components.
+  (def- proto? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (let ((q (field-end b p e 47 0)))
+      (and (fx> q p) (or (fx= q e) (proto? b (fx+ q 1) e)))))
+  ;; One or more space-separated format tokens, without trailing/doubled spaces.
+  (def- formats? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (let ((q (field-end b p e 32 0)))
+      (and (fx> q p) (or (fx= q e) (formats? b (fx+ q 1) e)))))
+  ;; Media header: token, bounded port/count, slash-token protocol, format list.
+  (def- media? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (let ((q (field-end b p e 32 0)))
+      (and (fx> q p) (fx< q e)
+        (let* ((s (fx+ q 1)) (r (find-byte b s e 32)))
+          (and (fx< r e) (port? b s r)
+            (let* ((u (fx+ r 1)) (v (find-byte b u e 32)))
+              (and (fx< v e) (proto? b u v) (formats? b (fx+ v 1) e))))))))
+  ;; Shared production value grammar for validation and media iteration.
+  (def- value? ((b &u8-vec) (ty i64) (p i64) (e i64)) -> bool
+    (case ty
+      (118 (and (fx= (fx- e p) 1) (fx= (u8-vec-ref b p) 48)))
+      (111 (fields? b p e 0 6 t))
+      (99 (connection? b p e))
+      (98 (bandwidth? b p e))
+      (116 (times? b p e))
+      (114 (time-list? b p e 0 nil))
+      (122 (time-list? b p e 0 t))
+      (97 (attribute? b p e))
+      (109 (media? b p e))
+      (117 (whole? b p e 2))
+      (else (fx< p e))))
+  ;; RFC 8866 time-description is t= [1*r= [z=]]; z= closes only that repeat
+  ;; description. e/p/b/a can repeat. Mandatory v/o/s are enforced by rank.
+  (def- session-rank ((ty i64) (rank i64)) -> i64
+    (let ((r (case ty (118 1) (111 2) (115 3) (105 4) (117 5) (101 6)
+                       (112 7) (99 8) (98 9) (116 10) (114 11) (122 12)
+                       (107 13) (97 14) (else -1))))
+      (cond ((fx< rank 3) (if (fx= r (fx+ rank 1)) r -1))
+        ((fx< r 4) -1)
+        ((fx= ty 114) (if (or (fx= rank 10) (fx= rank 11)) 11 -1))
+        ((fx= ty 122) (if (fx= rank 11) 12 -1))
+        ((and (fx= ty 116) (or (fx= rank 11) (fx= rank 12))) 10)
+        ((fx< r rank) -1)
+        ((and (fx= r rank) (not (or (fx= r 6) (fx= r 7) (fx= r 9)
+                                       (fx= r 10) (fx= r 14)))) -1)
+        (t r))))
+  ;; Media ordering rank; media connections and bandwidths may repeat.
+  (def- media-rank ((ty i64) (rank i64)) -> i64
+    (let ((r (case ty (105 1) (99 2) (98 3) (107 4) (97 5) (else -1))))
+      (if (or (fx< r rank) (fx< r 1)
+              (and (fx= r rank) (or (fx= r 1) (fx= r 4)))) -1 r)))
+  ;; Select rc or absolute error position using the same grammar traversal.
+  (def- result ((rc i64) (off i64) (offset bool)) -> i64 (if offset off rc))
+  ;; Constant-stack validation state machine. Only this loop recurs to itself;
+  ;; all lexical/value helpers are acyclic aside from their own tail loops.
+  (def- validate-loop ((b &u8-vec) (p i64) (e i64) (f i64) (lc i64) (ll i64)
+                       (rank i64) (md i64) (sc bool) (mc bool) (tm bool)
+                       (ln i64) (offset bool)) -> i64
+    (cond
+      ((fx= p e) (cond ((or (and (fx= md 0) (fx< rank 3)) (not tm)) (result -5 p offset))
+                       ((and (fx> md 0) (not sc) (not mc)) (result -7 p offset))
+                       (t (result 0 p offset))))
+      ((fx>= ln lc) (result -8 p offset))
+      (t
+       (let ((q (line-end b p e f ll)))
+         (if (fx< q 0)
+           (result q p offset)
+           (let* ((ty (u8-vec-ref b p))
+                  (is-m (fx= ty 109))
+                  (r
+                    (cond
+                      (is-m 0)
+                      ((fx= md 0) (session-rank ty rank))
+                      (t (media-rank ty rank)))))
+             (cond
+               ((or (fx< r 0) (and is-m (or (not tm) (and (fx= md 0) (fx< rank 3))))
+                    (and (fx= md 0) (fx>= r 11) (not tm))) (result -5 p offset))
+               ((and is-m (fx> md 0) (not sc) (not mc)) (result -7 p offset))
+               ((not (value? b ty (fx+ p 2) q)) (result -6 p offset))
+               (t (validate-loop b (after-line b q) e f lc ll r (if is-m (fx+ md 1) md)
+                    (or sc (and (fx= md 0) (fx= ty 99)))
+                    (if is-m nil (or mc (and (fx> md 0) (fx= ty 99))))
+                    (or tm (fx= ty 116)) (fx+ ln 1) offset)))))))))
+  ;; All argument and cap admission happens before span subtraction/scanning.
+  (def- admission ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lc i64) (ll i64)) -> i64
+    (cond ((or (not (window? b s e)) (not (u64< f 2)) (not (size? ml))
+               (not (size? lc)) (not (size? ll))) -1)
+      ((fx> (fx- e s) ml) -2) (t 0)))
+  ;; Scalar full-message predicate; no temporary vectors or GC allocations.
+  (def sdp-valid? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lc i64) (ll i64)) -> bool
+    (and (fx= (admission b s e f ml lc ll) 0)
+         (fx= (validate-loop b s e f lc ll 0 0 nil nil nil 0 nil) 0)))
+  ;; Collect metadata only after grammar acceptance, using the shared line scanner.
+  (def- count-loop ((b &u8-vec) (p i64) (e i64) (s i64) (f i64) (ll i64)
+                    (ln i64) (md i64) (at i64) (sc i64) (seen i64) (tm i64)
+                    (m !i64-vec)) -> !i64-vec
+    (if (fx= p e) (meta m 0 e ln md at sc seen tm (fx- e s))
+      (let* ((q (line-end b p e f ll)) (ty (u8-vec-ref b p)))
+        (count-loop b (after-line b q) e s f ll (fx+ ln 1)
+          (fx+ md (if (fx= ty 109) 1 0)) (fx+ at (if (fx= ty 97) 1 0))
+          (if (and (fx= md 0) (fx= ty 99)) 1 sc)
+          (fxor seen (if (fx= (u8-vec-ref b q) 10) 1 0))
+          (fx+ tm (if (fx= ty 116) 1 0)) m))))
+  ;; Validate [s,e), then populate reusable metadata. Offset is -1 for -1/-2;
+  ;; otherwise the offending line start, or end for missing fields/connections.
+  (def sdp-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lc i64) (ll i64)
+                         (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 10) (let ((n (i64-vec-len m))) (clear m n))
+      (let ((a (admission b s e f ml lc ll)))
+        (if (not (fx= a 0)) (fail m a -1)
+          (let ((rc (validate-loop b s e f lc ll 0 0 nil nil nil 0 nil)))
+            (if (not (fx= rc 0))
+              (fail m rc (validate-loop b s e f lc ll 0 0 nil nil nil 0 t))
+              (count-loop b s e s f ll 0 0 0 0 0 0 m)))))))
+  ;; Write line item slots without touching its tail.
+  (def- line-item ((m !i64-vec) (rc i64) (ty i64) (p i64) (n i64) (sec i64)
+                   (next i64) (seen i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 ty) 2 p) 3 n) 4 sec) 5 next) 6 seen))
+  ;; Streaming lexical line iterator; cursor=end returns stable exhaustion.
+  ;; Error cursor is -1 for bad arguments, otherwise the unchanged input cursor p.
+  (def sdp-next-line-into ((b &u8-vec) (p i64) (e i64) (f i64) (ll i64) (sec i64)
+                          (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 7) (let ((n (i64-vec-len m))) (clear m n)))
+      ((or (not (window? b p e)) (not (u64< f 2)) (not (size? ll)) (not (u64< sec 1152921504606846975)))
+       (line-item m -1 -1 -1 0 0 -1 0))
+      ((fx= p e) (line-item m 1 -1 -1 0 sec e 0))
+      (t (let ((q (line-end b p e f ll)))
+        (if (fx< q 0) (line-item m q -1 -1 0 sec p 0)
+          (line-item m 0 (u8-vec-ref b p) (fx+ p 2) (fx- q (fx+ p 2))
+            (fx+ sec (if (fx= (u8-vec-ref b p) 109) 1 0)) (after-line b q)
+            (if (fx= (u8-vec-ref b q) 10) 1 0)))))))
+  ;; Write complete media item, preserving extra slots.
+  (def- media-item ((m !i64-vec) (rc i64) (mo i64) (mn i64) (port i64) (num i64)
+                    (po i64) (pn i64) (fo i64) (fn i64) (bs i64) (be i64)
+                    (next i64) (sec i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 mo) 2 mn) 3 port) 4 num)
+        5 po) 6 pn) 7 fo) 8 fn) 9 bs) 10 be) 11 next) 12 sec))
+  ;; Media exhaustion/error item has no stale spans or counts.
+  (def- media-none ((m !i64-vec) (rc i64) (next i64) (sec i64)) -> !i64-vec
+    (media-item m rc -1 0 0 0 -1 0 -1 0 -1 -1 next sec))
+  ;; Find the next media header while checking every traversed line's framing.
+  (def- seek-media ((b &u8-vec) (p i64) (e i64) (f i64) (ll i64)) -> i64
+    (if (fx= p e) e
+      (let ((q (line-end b p e f ll)))
+        (cond ((fx< q 0) q) ((fx= (u8-vec-ref b p) 109) p)
+          (t (seek-media b (after-line b q) e f ll))))))
+  ;; Populate a media header after its independent grammar check.
+  (def- media-spans ((b &u8-vec) (s i64) (q i64) (be i64) (sec i64)
+                     (m !i64-vec)) -> !i64-vec
+    (let* ((p (fx+ s 2)) (me (find-byte b p q 32)) (ps (fx+ me 1))
+           (pe (find-byte b ps q 32)) (slash (find-byte b ps pe 47))
+           (pr (fx+ pe 1)) (pre (find-byte b pr q 32)) (fmt (fx+ pre 1)))
+      (media-item m 0 p (fx- me p) (number b ps slash 0 65535)
+        (if (fx= slash pe) 1 (number b (fx+ slash 1) pe 0 1152921504606846975))
+        pr (fx- pre pr) fmt (fx- q fmt) (after-line b q) be be (fx+ sec 1))))
+  ;; Streaming media iterator, with no prefix rescans or temporary objects.
+  ;; Error cursor: -1 for arguments, p for seek, header start for header/body errors.
+  (def sdp-next-media-into ((b &u8-vec) (p i64) (e i64) (f i64) (ll i64) (sec i64)
+                           (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 13) (let ((n (i64-vec-len m))) (clear m n)))
+      ((or (not (window? b p e)) (not (u64< f 2)) (not (size? ll)) (not (u64< sec 1152921504606846975)))
+       (media-none m -1 -1 0))
+      (t (let ((s (seek-media b p e f ll)))
+        (cond ((fx< s 0) (media-none m s p sec))
+          ((fx= s e) (media-none m 1 e sec))
+          (t (let ((q (line-end b s e f ll)))
+            (if (not (media? b (fx+ s 2) q)) (media-none m -6 s sec)
+              (let ((be (seek-media b (after-line b q) e f ll)))
+                (if (fx< be 0) (media-none m be s sec)
+                  (media-spans b s q be sec m)))))))))))
+  ;; Reject NUL/CR/LF in an emitter value before any destination write.
+  (def- emit-value? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (if (fx= p e) t
+      (and (not (fx= (u8-vec-ref b p) 0)) (not (fx= (u8-vec-ref b p) 13))
+           (not (fx= (u8-vec-ref b p) 10)) (emit-value? b (fx+ p 1) e))))
+  ;; Check canonical line emission; returns next write pointer or negative rc.
+  ;; Capacity and all argument checks precede value scanning and subtraction.
+  (def sdp-emit-line-check ((b &u8-vec) (s i64) (e i64) (ty i64) (ml i64)
+                           (wp i64) (dlen i64)) -> i64
+    (cond ((or (not (window? b s e)) (not (size? ml)) (not (size? wp))
+               (not (size? dlen)) (not (size? ty)) (fx< ty 97) (fx> ty 122)
+               (fx> wp dlen)) -1)
+      ((fx> (fx- e s) ml) -2)
+      ((or (fx< (fx- dlen wp) 4) (fx> (fx- e s) (fx- (fx- dlen wp) 4))) -9)
+      ((not (emit-value? b s e)) -3)
+      (t (fx+ wp (fx+ (fx- e s) 4)))))
+  ;; Copy after successful preflight; overlap uses memmove semantics.
+  (def- copy-forward ((b &u8-vec) (p i64) (e i64) (d !u8-vec) (w i64)) -> !u8-vec
+    (if (fx= p e) d (copy-forward b (fx+ p 1) e (u8-vec-set d w (u8-vec-ref b p)) (fx+ w 1))))
+  ;; Copy backwards so overlapping source values are not overwritten.
+  (def- copy-backward ((b &u8-vec) (s i64) (e i64) (d !u8-vec) (w i64)) -> !u8-vec
+    (if (fx= s e) d
+      (copy-backward b s (fx- e 1) (u8-vec-set d (fx- w 1) (u8-vec-ref b (fx- e 1))) (fx- w 1))))
+  ;; Canonical CRLF emitter checks framing and lowercase letter range only,
+  ;; not full SDP value grammar or semantic order. Matching -check MUST run first
+  ;; with identical wp and dlen <= (u8-vec-len dst); dst is untouched on error.
+  (def sdp-emit-line-into ((b &u8-vec) (s i64) (e i64) (ty i64) (ml i64)
+                          (wp i64) (dlen i64) (dst !u8-vec)) -> !u8-vec
+    (if (or (not (size? dlen)) (fx> dlen (u8-vec-len dst))) dst
+      (let ((r (sdp-emit-line-check b s e ty ml wp dlen)))
+        (if (fx< r 0) dst
+          (let (((d !u8-vec)
+                  (if (fx> (fx+ wp 2) s)
+                    (copy-backward b s e dst (fx- r 2))
+                    (copy-forward b s e dst (fx+ wp 2)))))
+            (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set d wp ty)
+              (fx+ wp 1) 61) (fx- r 2) 13) (fx- r 1) 10)))))))
