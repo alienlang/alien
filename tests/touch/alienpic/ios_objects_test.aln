@@ -1,0 +1,147 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/alienpic/ios_objects_test.aln -- Runs build_ios_bundle.aln of the AlienPic iOS app and compares the objects that
+;;; it writes with those that project.yml links, for bytecode and for ALIEN_TOUCH_EMBED_AOT=1. Both lists must be the same, and
+;;; each file an arm64 object for a phone or for the simulator, as its place in project.yml says. Without this, a wrong list
+;;; would first show as a failed link on a Mac. The script works in the checkout that it lies in, so it runs in scratch folders
+;;; that look like one, without the caller's environment. It needs no Mac.
+;;; run_alienpic_tests.aln runs this. Alone: build/alien-run --lib-dir lib tests/touch/alienpic/ios_objects_test.aln
+
+(import macho :as macho)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; An object that project.yml links: its name in the build folder, the platform of its place (2 a phone, 7 the simulator), and
+;; whether only $(ALIENPIC_AOT_OBJECT) names it, which is empty in a bytecode build.
+(defstruct Obj (name str) (plat i64) (aot bool))
+
+;; The folder of the app.
+(def- app () -> str "examples/alienpic/ios")
+
+;; Print a failure and return 1, or 0 when ok holds.
+(def- need ((ok bool) (what str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] ios_objects_test: " what)) 1)))
+
+;; Copy each path of the checkout to the same place in root. Links would not do: alien-run refuses a library folder behind one.
+(def- copy-all ((root str) (paths (list str))) -> i64 (!fs !fs-ro !exec)
+  (if (null paths) 0
+    (let ((to (cat root "/" (car paths))))
+      (sh/mkdir-p (sh/dirname to))
+      (let ((r (sh/exec-cmd (list "cp" "-R" (car paths) to) "")))
+        (if (= (at r 0) 0) (copy-all root (cdr paths)) (error (cat "ios_objects_test: " (at r 2))))))))
+
+;; A checkout in root with what the build of the app reads. Its own output folders stay behind.
+(def- checkout ((root str)) -> i64 (!fs !fs-ro !exec)
+  (copy-all root
+    (list "lib" "ext/touch" "build/alien" "build/alien-run" "build/alien-compiler" "build/alien-ir-verify" "examples/touch"
+          "examples/alienpic/assets" "examples/alienpic/alienpic.aln" "examples/alienpic/gen_icons.aln" (cat (app) "/AlienPicApp")
+          (cat (app) "/build_ios_bundle.aln") (cat (app) "/ios_cli_common.aln") (cat (app) "/project.yml"))))
+
+;; The module that README.md tells the user to put into ALIENPIC_AOT_OBJECT. It is linked for AOT only, and empty otherwise.
+(def- aot-object ((plat i64)) -> str (if (= plat 2) "alienpic_module_ios_arm64.o" "alienpic_module_sim_arm64.o"))
+
+;; A line without its comment and the spaces at its end.
+(def- code ((line str)) -> str
+  (let ((note (s/index-of (cat " " line) " #")))
+    (cut (if (< note 0) line (sub line 0 note)))))
+(def- cut ((x str)) -> str (if (and (> (len x) 0) (= (byte x (- (len x) 1)) 32)) (cut (sub x 0 (- (len x) 1))) x))
+
+;; The lines below the key of this level. It must be there once: a list of another target or of one configuration is no answer.
+(def- below ((lines (list str)) (key str)) -> (list str)
+  (let ((n (keys lines key 0)))
+    (if (= n 1) (inside (cdr (from-key lines key)) (indent key 0) nil)
+      (error (cat "ios_objects_test: project.yml has " (str n) " times " (s/trim key) " where it belongs")))))
+(def- keys ((ls (list str)) (key str) (n i64)) -> i64 (if (null ls) n (keys (cdr ls) key (if (equal (code (car ls)) key) (+ n 1) n))))
+(def- indent ((l str) (i i64)) -> i64 (if (and (< i (len l)) (= (byte l i) 32)) (indent l (+ i 1)) i))
+(def- from-key ((ls (list str)) (key str)) -> (list str) (if (equal (code (car ls)) key) ls (from-key (cdr ls) key)))
+(def- inside ((ls (list str)) (deep i64) (acc (list str))) -> (list str)
+  (cond ((null ls) (reverse acc))
+        ((or (equal (code (car ls)) "") (> (indent (car ls) 0) deep)) (inside (cdr ls) deep (cons (car ls) acc)))
+        (t (reverse acc))))
+
+;; The objects of the list below key.
+(def- listed ((base (list str)) (key str) (plat i64)) -> (list Obj)
+  (objects (below base (cat "        \"OTHER_LDFLAGS[sdk=" key "*]\":")) plat nil))
+(def- objects ((lines (list str)) (plat i64) (acc (list Obj))) -> (list Obj)
+  (if (null lines) (reverse acc)
+    (let ((line (s/trim (code (car lines)))) (key "- \"$(SRCROOT)/build/"))
+      (objects (cdr lines) plat
+        (cond ((equal line "- \"$(ALIENPIC_AOT_OBJECT)\"") (cons (make-obj (aot-object plat) plat t) acc))
+              ((and (s/starts-with line key) (s/ends-with line ".o\"")) (cons (make-obj (sub line (len key) (- (len line) 1)) plat nil) acc))
+              (t acc))))))
+
+;; The lines that name the build folder or the module. Each one has to be an object of the two lists.
+(def- named ((lines (list str)) (n i64)) -> i64
+  (if (null lines) n
+    (let ((l (code (car lines))))
+      (named (cdr lines) (if (or (s/contains l "/build/") (s/contains l "ALIENPIC_AOT_OBJECT") (s/contains l ".o\"")) (+ n 1) n)))))
+
+;; All objects that the app links, in either configuration.
+(def- linked ((text str)) -> (list Obj)
+  (let* ((all (s/split-lines text)) (target (below (below all "targets:") "  AlienPic:")) (base (below (below target "    settings:") "      base:"))
+         (objs (append (listed base "iphoneos" 2) (listed base "iphonesimulator" 7))) (n (- (named all 0) 1)))
+    ;; One more line is no object: the resources leave out "*.o".
+    (if (not (= n (len objs)))
+      (error (cat "ios_objects_test: project.yml names " (str n) " build paths, but " (str (len objs)) " are objects of the two lists in a form that this test knows"))
+      objs)))
+
+;; What is wrong with an object for this platform, or "".
+(def- wrong ((path str) (plat i64)) -> str !fs-ro
+  (if (not (sh/file-p path)) "is linked by project.yml, but build_ios_bundle.aln does not write it"
+    (match (macho/macho-parse (read-file path))
+      ((res/Err e) (cat "is no object: " e))
+      ((res/Ok m)
+       (let ((h (macho/machofile-header m)))
+         (if (or (macho/machoheader-be h) (not (= (macho/machoheader-cputype h) 16777228)) (not (= (macho/machoheader-filetype h) 1))
+                 (= (len (macho/machofile-syms m)) 0))
+           "is not an arm64 object with symbols"
+           (match (macho/machofile-build-version m)
+             ((res/None) "does not name its platform")
+             ((res/Some v) (let ((is (macho/machobuildversion-platform v)))
+                             (if (= is plat) "" (cat "is for " (macho/macho-platform-name is) ", but linked for " (macho/macho-platform-name plat))))))))))))
+
+;; Check each linked object in the build folder. Returns the number of failures.
+(def- check-linked ((dir str) (objs (list Obj)) (bad i64)) -> i64 (!io !fs-ro)
+  (if (null objs) bad
+    (let* ((name (obj-name (car objs))) (w (wrong (cat dir "/" name) (obj-plat (car objs)))))
+      (check-linked dir (cdr objs) (+ bad (need (equal w "") (cat "build/" name " " w)))))))
+
+;; Check that each file of the build folder is linked. Returns the number of failures.
+(def- check-written ((files (list str)) (objs (list Obj)) (bad i64)) -> i64 !io
+  (if (null files) bad
+    (check-written (cdr files) objs
+      (+ bad (need (= (times (car files) objs 0) 1) (cat "build/" (car files) " is written, but project.yml links it " (str (times (car files) objs 0)) " times"))))))
+(def- times ((name str) (objs (list Obj)) (n i64)) -> i64
+  (if (null objs) n (times name (cdr objs) (if (equal (obj-name (car objs)) name) (+ n 1) n))))
+
+;; The objects of a bytecode build, where $(ALIENPIC_AOT_OBJECT) is empty.
+(def- without-aot ((objs (list Obj))) -> (list Obj)
+  (cond ((null objs) nil) ((obj-aot (car objs)) (without-aot (cdr objs))) (t (cons (car objs) (without-aot (cdr objs))))))
+
+;; Compare one finished build in root with the objects that it needs. Returns the number of failures.
+(def- check ((root str) (what str) (r (tuple str i64 str str i64)) (objs (list Obj)) (count i64)) -> i64 (!io !fs-ro)
+  (let ((dir (cat root "/" (app) "/build")) (n (len objs)))
+    (if (not (= (at r 1) 0)) (need nil (cat what ": build_ios_bundle.aln failed (rc=" (str (at r 1)) "):\n" (at r 2) (at r 3)))
+      (let ((bad (+ (need (= n count) (cat what ": project.yml links " (str n) " objects, and this test expects " (str count)))
+                    (check-linked dir objs 0) (check-written (sys-readdir dir) objs 0))))
+        (if (= bad 0) (print (cat "[PASS] ios_objects_test: " what ": the " (str n) " objects that are built and linked are the same")) nil)
+        bad))))
+
+;; The build in root as a job. The script and the tools below it read several variables: they get none from the caller.
+(def- job ((root str) (aot str)) -> (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)) !exec
+  (vec aot (list "env" "-i" (cat "PATH=" (sh/getenv-or "PATH" "")) (cat "HOME=" (sh/getenv-or "HOME" root)) (cat "TMPDIR=" root)
+                 (cat "ALIEN_TOUCH_EMBED_AOT=" aot) (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                 (cat root "/" (app) "/build_ios_bundle.aln")) nil root nil))
+
+;; Build both ways side by side and compare. Returns the number of failures.
+(def- run ((tmp str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((objs (linked (read-file (cat (app) "/project.yml")))) (readme (read-file (cat (app) "/README.md")))
+         (one (cat tmp "/bytecode")) (two (cat tmp "/aot")) (_ (+ (checkout one) (checkout two)))
+         (rs (sh/run-parallel 2 (list (job one "0") (job two "1")))))
+    (+ (check one "bytecode" (nth 0 rs) (without-aot objs) 38) (check two "AOT" (nth 1 rs) objs 40)
+       (need (and (s/contains readme (cat "`build/" (aot-object 2) "`")) (s/contains readme (cat "`build/" (aot-object 7) "`")))
+             "README.md does not name both modules for ALIENPIC_AOT_OBJECT"))))
+
+;; Entry point, from the root of the checkout.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (= (sh/with-temp-dir "alienpic-ios" run) 0) 0 1))

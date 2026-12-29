@@ -38,7 +38,7 @@
           (layout-build/args root (append (if fp-simd (append base (list "--allow-fp-simd")) base) tail)))))))
 
 ;; Emit the iOS host, which implements am_ios_reconciler.h. The app is built with ALIEN_TOUCH_RELEASE, so it has no dev half.
-(def- emit-ios-host ((alien-bin str) (root str) (leaf-dir str) (out-name str) (target str)) -> i64 (!io !exec !fs-ro)
+(def- emit-ios-reconciler ((alien-bin str) (root str) (leaf-dir str) (out-name str) (target str)) -> i64 (!io !exec !fs-ro)
   (let ((out (sh/path-join leaf-dir out-name)))
     (if (or (sh/symlink-p leaf-dir) (sh/symlink-p out) (sh/dir-p out))
       (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
@@ -247,8 +247,8 @@
                     (vec "value runtime (iphonesimulator)" "ext/touch/core/am_rt_leaf_s.als"
                          "am_rt_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)))
                 (rc1h (cond ((not (fx= rc1 0)) rc1)
-                            ((not (fx= (emit-ios-host alien-bin root leaf-dir "am_ios_host_ios_arm64.o" "aarch64-apple-ios") 0)) 1)
-                            (t (emit-ios-host alien-bin root leaf-dir "am_ios_host_sim_arm64.o" "aarch64-apple-ios-sim"))))
+                            ((not (fx= (emit-ios-reconciler alien-bin root leaf-dir "am_ios_host_ios_arm64.o" "aarch64-apple-ios") 0)) 1)
+                            (t (emit-ios-reconciler alien-bin root leaf-dir "am_ios_host_sim_arm64.o" "aarch64-apple-ios-sim"))))
                 (rc1k (if (not (fx= rc1h 0)) rc1h (emit-ios-leaves alien-bin root leaf-dir leaf-specs)))
                 (rc1s (if (not (fx= rc1k 0)) rc1k
                         (let ((r (emit-ios-symbols alien-bin root leaf-dir "am_sdk_symbols_ios_arm64.o" "aarch64-apple-ios")))

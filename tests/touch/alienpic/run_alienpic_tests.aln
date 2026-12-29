@@ -1,9 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/alienpic/run_alienpic_tests.aln -- Tests of the AlienPic phone apps. alienpic_store_test.aln compares the store of the
-;;; iOS app with the reference. Then AlienPicActivity runs with its bytecode on the real engine, with the dev and the release
-;;; JNI library, before and after Android 13: Back, each kind of write from the tap to the store and back to the page after a
-;;; restart, comments with quotes, escapes and line breaks, writes of other devices, an update from an older version, refused
-;;; requests, a file that can't be written, and Share. It runs on a JVM against the classes of tests/touch/android_stubs.aln.
+;;; iOS app with the reference, and ios_objects_test.aln the objects that its build writes with those that its Xcode project links.
+;;; Then AlienPicActivity runs with its bytecode on the real engine, with the dev and the release JNI library, before and after
+;;; Android 13: Back, each kind of write from the tap to the store and back to the page after a restart, comments with quotes,
+;;; escapes and line breaks, writes of other devices, an update from an older version, refused requests, a file that can't be
+;;; written, and Share. It runs on a JVM against the classes of tests/touch/android_stubs.aln.
 ;;; Part of `make test-touch`, or alone:
 ;;;   build/alien-run --lib-dir lib --lib-dir tests/touch tests/touch/alienpic/run_alienpic_tests.aln
 ;;; Android needs clang and a JDK, and iOS swiftc 6. A missing one is a [SKIP], and the result then
@@ -141,6 +142,13 @@
           ((= skips 0) (print "[PASS] AlienPic store: the reference and iOS") (cons 0 0))
           (t (cons 0 skips)))))
 
+;; Run the check of the iOS objects and return its failures. It takes about 30 s and may take 300. It needs no compiler of the
+;; host, so it can't be skipped.
+(def- ios-objects () -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/alienpic/ios_objects_test.aln") "")))
+    (print (s/trim (at r 1)))
+    (if (= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] AlienPic iOS objects (rc=" (str (at r 0)) "):\n" (at r 2))) 1))))
+
 ;; Run the Android part and return its failures and skips. Without its tools it is a [SKIP], or a failure where they are
 ;; required.
 (def- android-or-skip () -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
@@ -154,7 +162,7 @@
 
 ;; Entry point, from the root of the checkout. Exits with 1 on any failure. A run that skipped a part says so, and is no [PASS].
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((st (store)) (an (android-or-skip)) (bad (+ (car st) (car an))) (skips (+ (cdr st) (cdr an))))
+  (let* ((st (store)) (ob (ios-objects)) (an (android-or-skip)) (bad (+ (car st) ob (car an))) (skips (+ (cdr st) (cdr an))))
     (cond ((not (= bad 0)) (print-err (cat "[FAIL] run_alienpic_tests: " (str bad) " failed")) 1)
           ((= skips 0) (print "[PASS] run_alienpic_tests") 0)
-          (t (print (cat "[PASSED-WITH-SKIPS] run_alienpic_tests: " (str skips) " of 2 parts skipped, which are NOT verified")) 0))))
+          (t (print (cat "[PASSED-WITH-SKIPS] run_alienpic_tests: " (str skips) " of 3 parts skipped, which are NOT verified")) 0))))
