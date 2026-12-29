@@ -45,6 +45,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   as unsigned pointers, and distinguish missing external toolchains from failed library builds. DB fixture discovery
   runs all suites. Native game drivers honor compiler argument lists and release their buffers; the Android tagged
   allocator enters only after its shared runtime has initialized.
+- The ACR guide has a [known problem](acr.md) of persistent Raft clusters (`raft-start-persistent`): two processes on one data
+  directory, damage in `wal.bin`, or large writes can lose acknowledged writes or stop the cluster for good. The guide names
+  the limits and says what to do until this is repaired.
 - **`make compiler-fast` links again:** `alien-link` wrote every ELF file from one string, so it stopped with `String length
   limit exceeded` when the per-module compiler grew past 64 MiB. It now writes a larger image in blocks of 32 MiB. The
   compiler also expands all of its own macros on the host again. The packed runtime tables had sent its whole macro wave
