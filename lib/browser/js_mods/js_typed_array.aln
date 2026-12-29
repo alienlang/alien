@@ -1,0 +1,1140 @@
+;;; lib/browser/js_mods/js_typed_array.aln -- Pure TypedArrays & DataView for AlienBrowser
+;;; Implements ArrayBuffer, Uint8Array, Int32Array, Float32Array, Float64Array, and DataView.
+;;; 100% pure (--caps none --strict-types), zero !dyn, zero js_vm import (leaf DAG node).
+;;; Immutable value semantics by default (copy-on-write on shared backing buffers), plus affine
+;;; !u8-vec in-place setters (u8-set!/i32-set!/f32-set!/f64-set!/dv-set-*!) for O(1) writes when
+;;; the caller owns the buffer; a bad index raises (ask ta-can-set?/dv-can-set? first). Enforces 16 MiB cap, actual u8-vec storage length, alignment,
+;;; explicit endianness (little-endian bool), overflow-free bounds checks, and ECMA-262 TypeError
+;;; on detached buffers via Result.
+
+(module browser.js_typed_array
+  (export
+    TYPED-ARRAY-MAX-BYTES
+    TaKind TaUint8 TaInt32 TaFloat32 TaFloat64
+    ArrayBuffer arraybuffer-p arraybuffer-byte-length arraybuffer-detached?
+    TypedArray typedarray-p ta-kind ta-buffer ta-byte-offset ta-byte-length ta-length ta-bytes-per-element
+    DataView dataview-p dv-buffer dv-byte-offset dv-byte-length
+    ta-kind-bytes
+    array-buffer-make array-buffer-from-u8-vec array-buffer-from-bytes array-buffer-to-bytes
+    array-buffer-detach array-buffer-slice
+    typed-array-make typed-array-from-buffer typed-array-from-buffer-rest
+    uint8-array-make int32-array-make float32-array-make float64-array-make
+    uint8-array-from-buffer int32-array-from-buffer float32-array-from-buffer float64-array-from-buffer
+    uint8-array-from-u8-vec int32-array-from-list float32-array-from-list float64-array-from-list
+    u8-get u8-set i32-get i32-set f32-get f32-set f64-get f64-set
+    u8-set! i32-set! f32-set! f64-set! ta-can-set? dv-can-set?
+    ta-subarray ta-slice ta-to-u8-vec
+    ta-fill-u8 ta-fill-i32 ta-fill-f32 ta-fill-f64
+    ta-copy-within ta-set-from
+    u8-sum i32-sum f32-sum f64-sum
+    js-f64-to-i32 js-f64-to-u8
+    data-view-make data-view-make-rest
+    dv-get-uint8 dv-get-int8 dv-get-uint16 dv-get-int16 dv-get-uint32 dv-get-int32
+    dv-get-float32 dv-get-float64 dv-get-big-uint64 dv-get-big-int64
+    dv-set-uint8 dv-set-int8 dv-set-uint16 dv-set-int16 dv-set-uint32 dv-set-int32
+    dv-set-float32 dv-set-float64 dv-set-big-uint64 dv-set-big-int64
+    dv-set-uint8! dv-set-int8! dv-set-uint16! dv-set-int16! dv-set-uint32! dv-set-int32!
+    dv-set-float32! dv-set-float64! dv-set-big-uint64! dv-set-big-int64!
+    js-typed-array-storage-selftest)
+
+  (import result :as res)
+  (import common_util :as _cu)
+
+  ;; Hard ceiling of 16 MiB (16,777,216 bytes) for any ArrayBuffer allocation or view.
+  (def TYPED-ARRAY-MAX-BYTES () -> i64 16777216)
+
+  ;; Closed element kind tag for supported TypedArray views.
+  (data TaKind
+    (TaUint8)
+    (TaInt32)
+    (TaFloat32)
+    (TaFloat64))
+
+  ;; Backing byte buffer with immutable/CoW u8-vec storage, tracked byte length, and detach flag.
+  (struct ArrayBuffer
+    (data u8-vec)
+    (byte-len (i64 n (and (>= n 0) (<= n 16777216))))
+    (detached bool))
+
+  ;; Typed view referencing a slice of an ArrayBuffer without copying its backing bytes.
+  (struct TypedArray
+    (kind TaKind)
+    (buffer ArrayBuffer)
+    (byte-offset (i64 o (and (>= o 0) (<= o 16777216))))
+    (byte-len (i64 bl (and (>= bl 0) (<= bl 16777216))))
+    (length (i64 ln (and (>= ln 0) (<= ln 16777216)))))
+
+  ;; Unaligned endian-explicit binary view over a subrange of an ArrayBuffer.
+  (struct DataView
+    (buffer ArrayBuffer)
+    (byte-offset (i64 o (and (>= o 0) (<= o 16777216))))
+    (byte-len (i64 bl (and (>= bl 0) (<= bl 16777216)))))
+
+  ;; ---- Scalar conversion, wrap, endian, and bounds helpers ----
+
+  ;; Element width in bytes for a TypedArray kind (1, 4, or 8).
+  (def ta-kind-bytes ((kind TaKind)) -> i64
+    (ensures (or (= result 1) (= result 4) (= result 8)))
+    (match kind
+      ((TaUint8) 1)
+      ((TaInt32) 4)
+      ((TaFloat32) 4)
+      ((TaFloat64) 8)))
+
+  ;; True when two TaKind values denote the same element type.
+  (def- ta-kind-eq? ((a TaKind) (b TaKind)) -> bool
+    (fx= (match a ((TaUint8) 0) ((TaInt32) 1) ((TaFloat32) 2) ((TaFloat64) 3))
+         (match b ((TaUint8) 0) ((TaInt32) 1) ((TaFloat32) 2) ((TaFloat64) 3))))
+
+  ;; Wrap a 61-bit fixnum modulo 256 into [0, 255].
+  (def- wrap-u8 ((x i64)) -> i64
+    (ensures (and (>= result 0) (<= result 255)))
+    (fxand x 255))
+
+  ;; Wrap a 61-bit fixnum modulo 256 into signed [-128, 127].
+  (def- wrap-i8 ((x i64)) -> i64
+    (ensures (and (>= result -128) (<= result 127)))
+    (let ((u (fxand x 255)))
+      (if (fx>= u 128) (fx- u 256) u)))
+
+  ;; Wrap a 61-bit fixnum modulo 65536 into [0, 65535].
+  (def- wrap-u16 ((x i64)) -> i64
+    (ensures (and (>= result 0) (<= result 65535)))
+    (fxand x 65535))
+
+  ;; Wrap a 61-bit fixnum modulo 65536 into signed [-32768, 32767].
+  (def- wrap-i16 ((x i64)) -> i64
+    (ensures (and (>= result -32768) (<= result 32767)))
+    (let ((u (fxand x 65535)))
+      (if (fx>= u 32768) (fx- u 65536) u)))
+
+  ;; Wrap a 61-bit fixnum modulo 2^32 into [0, 4294967295] without intermediate overflow.
+  (def- wrap-u32 ((x i64)) -> i64
+    (ensures (and (>= result 0) (<= result 4294967295)))
+    (fxand x 4294967295))
+
+  ;; Wrap a 61-bit fixnum modulo 2^32 into signed [-2147483648, 2147483647] without overflow.
+  (def- wrap-i32 ((x i64)) -> i64
+    (ensures (and (>= result -2147483648) (<= result 2147483647)))
+    (let ((u (fxand x 4294967295)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Convert f64 to signed 32-bit int per ECMA-262 ToInt32 (NaN/Inf/-0 map to 0).
+  (def js-f64-to-i32 ((x f64)) -> i64
+    (ensures (and (>= result -2147483648) (<= result 2147483647)))
+    (if (not (f64= (f64- x x) 0.0))
+      0
+      (let ((tr (f64-trunc x)))
+        (if (f64= tr 0.0)
+          0
+          (let ((m (f64- tr (f64* (f64-floor (f64/ tr 4294967296.0)) 4294967296.0))))
+            (if (or (f64< m 0.0) (not (f64< m 4294967296.0)))
+              0
+              (wrap-i32 (int (f64->int m)))))))))
+
+  ;; Convert f64 to unsigned 8-bit int per ECMA-262 ToUint8 (wraps ToInt32 mod 256).
+  (def js-f64-to-u8 ((x f64)) -> i64
+    (ensures (and (>= result 0) (<= result 255)))
+    (wrap-u8 (js-f64-to-i32 x)))
+
+  ;; Swap byte order of a 16-bit unsigned integer.
+  (def- bswap-u16 ((v i64)) -> i64
+    (let ((u (fxand v 65535)))
+      (fxor (fxshl (fxand u 255) 8) (fxshr u 8))))
+
+  ;; Swap byte order of a 32-bit unsigned integer.
+  (def- bswap-u32 ((v i64)) -> i64
+    (let ((u (fxand v 4294967295)))
+      (fxor (fxshl (fxand u 255) 24)
+            (fxor (fxshl (fxand u 65280) 8)
+                  (fxor (fxshr (fxand u 16711680) 8)
+                        (fxshr u 24))))))
+
+  ;; Clamp a possibly negative JS relative index into [0, n] without integer overflow.
+  (def- clamp-rel-idx ((idx i64) (n i64)) -> i64
+    (requires (>= n 0))
+    (ensures (and (>= result 0) (<= result n)))
+    (cond
+      ((fx< idx 0) (if (fx< idx (fx- 0 n)) 0 (fx+ n idx)))
+      ((fx> idx n) n)
+      (t idx)))
+
+  ;; Read unsigned 16-bit integer at byte offset off with explicit endianness.
+  (def- read-u16-end ((data u8-vec) (off i64) (le bool)) -> i64
+    (let ((v (u8-vec-u16-at data off)))
+      (if le v (bswap-u16 v))))
+
+  ;; Read unsigned 32-bit integer at byte offset off with explicit endianness.
+  (def- read-u32-end ((data u8-vec) (off i64) (le bool)) -> i64
+    (let ((v (u8-vec-u32-at data off)))
+      (if le v (bswap-u32 v))))
+
+  ;; Read unsigned 64-bit integer at byte offset off with explicit endianness.
+  (def- read-u64-end ((data u8-vec) (off i64) (le bool)) -> int
+    (let ((v (u8-vec-u64-at data off)))
+      (if le v (u64-bswap v))))
+
+  ;; Write low 16 bits of val at byte offset off with explicit endianness.
+  (def- write-u16-end ((data u8-vec) (off i64) (val i64) (le bool)) -> u8-vec
+    (let ((u (fxand val 65535)))
+      (u8-vec-set-u16 data off (if le u (bswap-u16 u)))))
+
+  ;; Write low 32 bits of val at byte offset off with explicit endianness.
+  (def- write-u32-end ((data u8-vec) (off i64) (val i64) (le bool)) -> u8-vec
+    (let ((u (fxand val 4294967295)))
+      (u8-vec-set-u32 data off (if le u (bswap-u32 u)))))
+
+  ;; Write low 64 bits of exact integer val at byte offset off with explicit endianness.
+  (def- write-u64-end ((data u8-vec) (off i64) (val int) (le bool)) -> u8-vec
+    (let ((u (u64 val)))
+      (u8-vec-set-u64 data off (if le u (u64-bswap u)))))
+
+  ;; Write low 16 bits of val in place into owned affine !u8-vec with explicit endianness.
+  (def- write-u16-end! ((data !u8-vec) (off i64) (val i64) (le bool)) -> !u8-vec
+    (let ((u (fxand val 65535)))
+      (u8-vec-set-u16 data off (if le u (bswap-u16 u)))))
+
+  ;; Write low 32 bits of val in place into owned affine !u8-vec with explicit endianness.
+  (def- write-u32-end! ((data !u8-vec) (off i64) (val i64) (le bool)) -> !u8-vec
+    (let ((u (fxand val 4294967295)))
+      (u8-vec-set-u32 data off (if le u (bswap-u32 u)))))
+
+  ;; Write low 64 bits of exact integer val in place into owned affine !u8-vec with explicit endianness.
+  (def- write-u64-end! ((data !u8-vec) (off i64) (val int) (le bool)) -> !u8-vec
+    (let ((u (u64 val)))
+      (u8-vec-set-u64 data off (if le u (u64-bswap u)))))
+
+  ;; Check alignment of non-negative offset against power-of-2 element size.
+  (def- aligned? ((off i64) (elem-sz i64)) -> bool
+    (requires (or (= elem-sz 1) (= elem-sz 4) (= elem-sz 8)))
+    (fx= (fxand off (fx- elem-sz 1)) 0))
+
+  ;; Check overflow-free subrange [off, off + span) against total length.
+  (def- range-fits? ((off i64) (span i64) (total i64)) -> bool
+    (and (fx>= off 0) (fx>= span 0) (fx>= total 0)
+         (fx<= off total) (fx<= span (fx- total off))))
+
+  ;; Validate buffer is not detached and backing u8-vec covers recorded byteLength; returns byteLength on Ok.
+  (def- buf-check-valid ((buf ArrayBuffer)) -> (res/Result i64 str)
+    (let ((bl (arraybuffer-byte-len buf))
+          (sl (u8-vec-len (arraybuffer-data buf))))
+      (cond
+        ((arraybuffer-detached buf) (res/Err "TypeError: buffer is detached"))
+        ((or (fx< bl 0) (fx> bl sl))
+         (res/Err "RangeError: ArrayBuffer backing storage is shorter than byteLength"))
+        (t (res/Ok bl)))))
+
+  ;; Validate backing buffer, storage-backed view bounds, alignment, and element count consistency; returns buffer byteLength.
+  (def- ta-check-view ((ta TypedArray)) -> (res/Result i64 str)
+    (match (buf-check-valid (typedarray-buffer ta))
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (let ((off (typedarray-byte-offset ta))
+             (bl (typedarray-byte-len ta))
+             (ln (typedarray-length ta))
+             (esz (ta-kind-bytes (typedarray-kind ta))))
+         (cond
+           ((not (range-fits? off bl total))
+            (res/Err "RangeError: typed array range exceeds ArrayBuffer byteLength"))
+           ((not (aligned? off esz)) (res/Err "RangeError: byteOffset is not aligned to element size"))
+           ((or (fx< ln 0) (fx> ln (fx/ bl esz)) (not (fx= (fx* ln esz) bl)))
+            (res/Err "RangeError: typed array length does not match byteLength"))
+           (t (res/Ok total)))))))
+
+  ;; True when an in-place write to element idx (of esz bytes) stays inside the view [boff, boff+blen) of slen bytes.
+  (def- elem-fits? ((esz i64) (slen i64) (boff i64) (blen i64) (idx i64)) -> bool
+    (requires (or (= esz 1) (= esz 4) (= esz 8)))
+    (and (fx<= slen 16777216) (range-fits? boff blen slen) (aligned? boff esz) (aligned? blen esz)
+         (fx>= idx 0) (fx< idx (fx/ blen esz))))
+
+  ;; True when an in-place DataView write of w bytes at off stays inside the view [boff, boff+blen) of slen bytes.
+  (def- span-fits? ((slen i64) (boff i64) (blen i64) (off i64) (w i64)) -> bool
+    (and (fx<= slen 16777216) (range-fits? boff blen slen) (fx>= w 1) (range-fits? off w blen)))
+
+  ;; True when the in-place setter for kind accepts element idx of the view [boff, boff+blen) of a !u8-vec of slen bytes.
+  ;; Ask this first where idx is not known to be valid: a refused write raises an error, and the buffer is lost.
+  (def ta-can-set? ((kind TaKind) (slen i64) (boff i64) (blen i64) (idx i64)) -> bool
+    (elem-fits? (ta-kind-bytes kind) slen boff blen idx))
+
+  ;; True when an in-place DataView setter for w bytes accepts offset off. See ta-can-set?.
+  (def dv-can-set? ((slen i64) (boff i64) (blen i64) (off i64) (w i64)) -> bool
+    (span-fits? slen boff blen off w))
+
+  ;; Raise the reason why elem-fits? is false.
+  (def- elem-refused ((esz i64) (slen i64) (boff i64) (blen i64)) -> i64
+    (cond
+      ((fx> slen (TYPED-ARRAY-MAX-BYTES)) (error "RangeError: byteLength exceeds 16 MiB limit"))
+      ((not (range-fits? boff blen slen)) (error "RangeError: typed array range exceeds backing storage"))
+      ((not (aligned? boff esz)) (error "RangeError: byteOffset is not aligned to element size"))
+      ((not (aligned? blen esz)) (error "RangeError: byteLength is not a multiple of element size"))
+      (t (error "RangeError: index out of bounds"))))
+
+  ;; Raise the reason why span-fits? is false.
+  (def- span-refused ((slen i64) (boff i64) (blen i64) (off i64)) -> i64
+    (cond
+      ((fx> slen (TYPED-ARRAY-MAX-BYTES)) (error "RangeError: byteLength exceeds 16 MiB limit"))
+      ((not (range-fits? boff blen slen)) (error "RangeError: DataView range exceeds backing storage"))
+      ((fx< off 0) (error "RangeError: offset must be non-negative"))
+      (t (error "RangeError: offset is outside the bounds of the DataView"))))
+
+  ;; Absolute byte offset of element idx for an in-place write. Raises where ta-can-set? is false.
+  (def- ta-check-elem! ((slen i64) (boff i64) (blen i64) (esz i64) (idx i64)) -> i64
+    (if (elem-fits? esz slen boff blen idx) (fx+ boff (fx* idx esz)) (elem-refused esz slen boff blen)))
+
+  ;; Absolute byte offset for an in-place DataView write of w bytes. Raises where dv-can-set? is false.
+  (def- dv-check-span! ((slen i64) (boff i64) (blen i64) (off i64) (w i64)) -> i64
+    (if (span-fits? slen boff blen off w) (fx+ boff off) (span-refused slen boff blen off)))
+
+  ;; ---- ArrayBuffer API ----
+
+  ;; Return byteLength of an ArrayBuffer (0 when detached).
+  (def arraybuffer-byte-length ((buf ArrayBuffer)) -> i64
+    (arraybuffer-byte-len buf))
+
+  ;; True when an ArrayBuffer has been detached.
+  (def arraybuffer-detached? ((buf ArrayBuffer)) -> bool
+    (arraybuffer-detached buf))
+
+  ;; Allocate a zero-initialized ArrayBuffer up to TYPED-ARRAY-MAX-BYTES (16 MiB).
+  (def array-buffer-make ((byte-len i64)) -> (res/Result ArrayBuffer str)
+    (cond
+      ((fx< byte-len 0) (res/Err "RangeError: byteLength must be non-negative"))
+      ((fx> byte-len (TYPED-ARRAY-MAX-BYTES)) (res/Err "RangeError: byteLength exceeds 16 MiB limit"))
+      (t (res/Ok (make-arraybuffer (u8-vec-make byte-len 0) byte-len nil)))))
+
+  ;; Wrap an existing immutable/CoW u8-vec zero-copy after checking the 16 MiB cap.
+  (def array-buffer-from-u8-vec ((data u8-vec)) -> (res/Result ArrayBuffer str)
+    (let ((n (u8-vec-len data)))
+      (if (fx> n (TYPED-ARRAY-MAX-BYTES))
+        (res/Err "RangeError: byteLength exceeds 16 MiB limit")
+        (res/Ok (make-arraybuffer data n nil)))))
+
+  ;; Copy a byte string into a fresh ArrayBuffer after checking the 16 MiB cap.
+  (def array-buffer-from-bytes ((raw str)) -> (res/Result ArrayBuffer str)
+    (let ((n (len raw)))
+      (if (fx> n (TYPED-ARRAY-MAX-BYTES))
+        (res/Err "RangeError: byteLength exceeds 16 MiB limit")
+        (res/Ok (make-arraybuffer (u8-vec-copy-str (u8-vec-make n 0) 0 raw) n nil)))))
+
+  ;; Materialize an ArrayBuffer's bytes as a string (Err when detached or storage truncated).
+  (def array-buffer-to-bytes ((buf ArrayBuffer)) -> (res/Result str str)
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok n) (res/Ok (bytes-from-tvec (arraybuffer-data buf) 0 n)))))
+
+  ;; Return a detached empty ArrayBuffer marker without mutating the original value.
+  (def array-buffer-detach ((_buf ArrayBuffer)) -> ArrayBuffer
+    (make-arraybuffer (u8-vec-make 0 0) 0 t))
+
+  ;; Copy bytes [begin, end) with JS relative/clamped indices into a fresh ArrayBuffer.
+  (def array-buffer-slice ((buf ArrayBuffer) (begin i64) (end i64)) -> (res/Result ArrayBuffer str)
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok n)
+       (let* ((lo (clamp-rel-idx begin n))
+              (hi (clamp-rel-idx end n))
+              (cnt (if (fx> hi lo) (fx- hi lo) 0)))
+         (if (fx= cnt 0)
+           (res/Ok (make-arraybuffer (u8-vec-make 0 0) 0 nil))
+           (res/Ok (make-arraybuffer (u8-vec-copy (u8-vec-make cnt 0) 0 (arraybuffer-data buf) lo cnt) cnt nil)))))))
+
+  ;; ---- TypedArray construction & metadata ----
+
+  ;; Return byteOffset of a TypedArray view.
+  (def ta-byte-offset ((ta TypedArray)) -> i64
+    (typedarray-byte-offset ta))
+
+  ;; Return byteLength of a TypedArray view.
+  (def ta-byte-length ((ta TypedArray)) -> i64
+    (typedarray-byte-len ta))
+
+  ;; Return element count of a TypedArray view.
+  (def ta-length ((ta TypedArray)) -> i64
+    (typedarray-length ta))
+
+  ;; Return backing ArrayBuffer shared by a TypedArray view.
+  (def ta-buffer ((ta TypedArray)) -> ArrayBuffer
+    (typedarray-buffer ta))
+
+  ;; Return TaKind tag of a TypedArray view.
+  (def ta-kind ((ta TypedArray)) -> TaKind
+    (typedarray-kind ta))
+
+  ;; Return BYTES_PER_ELEMENT for a TypedArray view.
+  (def ta-bytes-per-element ((ta TypedArray)) -> i64
+    (ta-kind-bytes (typedarray-kind ta)))
+
+  ;; Allocate a zero-initialized TypedArray of length elements within the 16 MiB cap.
+  (def typed-array-make ((kind TaKind) (length i64)) -> (res/Result TypedArray str)
+    (let* ((esz (ta-kind-bytes kind))
+           (max-len (fx/ (TYPED-ARRAY-MAX-BYTES) esz)))
+      (cond
+        ((fx< length 0) (res/Err "RangeError: length must be non-negative"))
+        ((fx> length max-len) (res/Err "RangeError: byteLength exceeds 16 MiB limit"))
+        (t (let ((bl (fx* length esz)))
+             (res/Ok (make-typedarray kind (make-arraybuffer (u8-vec-make bl 0) bl nil) 0 bl length)))))))
+
+  ;; Construct a zero-copy TypedArray view over buf[byte-offset, byte-offset + length * esz).
+  (def typed-array-from-buffer ((kind TaKind) (buf ArrayBuffer) (byte-offset i64) (length i64))
+      -> (res/Result TypedArray str)
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (let ((esz (ta-kind-bytes kind)))
+         (cond
+           ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
+           ((fx< length 0) (res/Err "RangeError: length must be non-negative"))
+           ((not (aligned? byte-offset esz)) (res/Err "RangeError: byteOffset is not aligned to element size"))
+           ((fx> byte-offset total) (res/Err "RangeError: byteOffset is outside the bounds of ArrayBuffer"))
+           ((fx> length (fx/ (fx- total byte-offset) esz))
+            (res/Err "RangeError: typed array range exceeds ArrayBuffer byteLength"))
+           (t (let ((bl (fx* length esz)))
+                (res/Ok (make-typedarray kind buf byte-offset bl length)))))))))
+
+  ;; Construct a zero-copy TypedArray view covering buf[byte-offset, buf.byteLength).
+  (def typed-array-from-buffer-rest ((kind TaKind) (buf ArrayBuffer) (byte-offset i64))
+      -> (res/Result TypedArray str)
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (let ((esz (ta-kind-bytes kind)))
+         (cond
+           ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
+           ((not (aligned? byte-offset esz)) (res/Err "RangeError: byteOffset is not aligned to element size"))
+           ((fx> byte-offset total) (res/Err "RangeError: byteOffset is outside the bounds of ArrayBuffer"))
+           ((not (aligned? (fx- total byte-offset) esz))
+            (res/Err "RangeError: remaining byteLength is not a multiple of element size"))
+           (t (let* ((bl (fx- total byte-offset))
+                     (ln (fx/ bl esz)))
+                (res/Ok (make-typedarray kind buf byte-offset bl ln)))))))))
+
+  ;; Convenience constructor for a zero-initialized Uint8Array.
+  (def uint8-array-make ((length i64)) -> (res/Result TypedArray str)
+    (typed-array-make (TaUint8) length))
+
+  ;; Convenience constructor for a zero-initialized Int32Array.
+  (def int32-array-make ((length i64)) -> (res/Result TypedArray str)
+    (typed-array-make (TaInt32) length))
+
+  ;; Convenience constructor for a zero-initialized Float32Array.
+  (def float32-array-make ((length i64)) -> (res/Result TypedArray str)
+    (typed-array-make (TaFloat32) length))
+
+  ;; Convenience constructor for a zero-initialized Float64Array.
+  (def float64-array-make ((length i64)) -> (res/Result TypedArray str)
+    (typed-array-make (TaFloat64) length))
+
+  ;; Convenience zero-copy Uint8Array view constructor over an ArrayBuffer.
+  (def uint8-array-from-buffer ((buf ArrayBuffer) (byte-offset i64) (length i64)) -> (res/Result TypedArray str)
+    (typed-array-from-buffer (TaUint8) buf byte-offset length))
+
+  ;; Convenience zero-copy Int32Array view constructor over an ArrayBuffer.
+  (def int32-array-from-buffer ((buf ArrayBuffer) (byte-offset i64) (length i64)) -> (res/Result TypedArray str)
+    (typed-array-from-buffer (TaInt32) buf byte-offset length))
+
+  ;; Convenience zero-copy Float32Array view constructor over an ArrayBuffer.
+  (def float32-array-from-buffer ((buf ArrayBuffer) (byte-offset i64) (length i64)) -> (res/Result TypedArray str)
+    (typed-array-from-buffer (TaFloat32) buf byte-offset length))
+
+  ;; Convenience zero-copy Float64Array view constructor over an ArrayBuffer.
+  (def float64-array-from-buffer ((buf ArrayBuffer) (byte-offset i64) (length i64)) -> (res/Result TypedArray str)
+    (typed-array-from-buffer (TaFloat64) buf byte-offset length))
+
+  ;; Wrap an existing u8-vec zero-copy as a Uint8Array (enforces 16 MiB cap).
+  (def uint8-array-from-u8-vec ((data u8-vec)) -> (res/Result TypedArray str)
+    (match (array-buffer-from-u8-vec data)
+      ((res/Err e) (res/Err e))
+      ((res/Ok buf) (let ((n (arraybuffer-byte-len buf)))
+                      (res/Ok (make-typedarray (TaUint8) buf 0 n n))))))
+
+  ;; Write i64 list elements wrapped as little-endian i32 into affine !u8-vec.
+  (def- fill-i32-list ((dst !u8-vec) (off i64) (xs (list i64))) -> !u8-vec
+    (if (null xs)
+      dst
+      (fill-i32-list (u8-vec-set-u32 dst off (wrap-u32 (car xs))) (fx+ off 4) (cdr xs))))
+
+  ;; Write f64 list elements rounded to little-endian IEEE-754 f32 into affine !u8-vec.
+  (def- fill-f32-list ((dst !u8-vec) (off i64) (xs (list f64))) -> !u8-vec
+    (if (null xs)
+      dst
+      (fill-f32-list (u8-vec-set-u32 dst off (f64->f32-bits (car xs))) (fx+ off 4) (cdr xs))))
+
+  ;; Write f64 list elements as little-endian IEEE-754 f64 into affine !u8-vec.
+  (def- fill-f64-list ((dst !u8-vec) (off i64) (xs (list f64))) -> !u8-vec
+    (if (null xs)
+      dst
+      (fill-f64-list (u8-vec-set-u64 dst off (f64->bits (car xs))) (fx+ off 8) (cdr xs))))
+
+  ;; Build an Int32Array from a list with one exact buffer allocation.
+  (def int32-array-from-list ((xs (list i64))) -> (res/Result TypedArray str)
+    (let ((n (len xs)))
+      (if (fx> n (fx/ (TYPED-ARRAY-MAX-BYTES) 4))
+        (res/Err "RangeError: byteLength exceeds 16 MiB limit")
+        (let* ((bl (fx* n 4))
+               (buf (make-arraybuffer (fill-i32-list (u8-vec-make bl 0) 0 xs) bl nil)))
+          (res/Ok (make-typedarray (TaInt32) buf 0 bl n))))))
+
+  ;; Build a Float32Array from a list with one exact buffer allocation.
+  (def float32-array-from-list ((xs (list f64))) -> (res/Result TypedArray str)
+    (let ((n (len xs)))
+      (if (fx> n (fx/ (TYPED-ARRAY-MAX-BYTES) 4))
+        (res/Err "RangeError: byteLength exceeds 16 MiB limit")
+        (let* ((bl (fx* n 4))
+               (buf (make-arraybuffer (fill-f32-list (u8-vec-make bl 0) 0 xs) bl nil)))
+          (res/Ok (make-typedarray (TaFloat32) buf 0 bl n))))))
+
+  ;; Build a Float64Array from a list with one exact buffer allocation.
+  (def float64-array-from-list ((xs (list f64))) -> (res/Result TypedArray str)
+    (let ((n (len xs)))
+      (if (fx> n (fx/ (TYPED-ARRAY-MAX-BYTES) 8))
+        (res/Err "RangeError: byteLength exceeds 16 MiB limit")
+        (let* ((bl (fx* n 8))
+               (buf (make-arraybuffer (fill-f64-list (u8-vec-make bl 0) 0 xs) bl nil)))
+          (res/Ok (make-typedarray (TaFloat64) buf 0 bl n))))))
+
+  ;; ---- Element get/set with strict kind, detach, and bounds checks ----
+  ;; A get is O(1). A set or DataView write without ! copies the backing buffer, because the source view keeps its value.
+
+  ;; Validate kind, backing buffer/storage, alignment, and element index; returns absolute byte offset on Ok.
+  (def- ta-check-elem ((ta TypedArray) (want TaKind) (idx i64)) -> (res/Result i64 str)
+    (if (not (ta-kind-eq? (typedarray-kind ta) want))
+      (res/Err "TypeError: unexpected TypedArray kind")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((off (typedarray-byte-offset ta))
+               (esz (ta-kind-bytes want)))
+           (cond
+             ((not (aligned? off esz)) (res/Err "RangeError: byteOffset is not aligned to element size"))
+             ((or (fx< idx 0) (fx>= idx (typedarray-length ta))) (res/Err "RangeError: index out of bounds"))
+             (t (res/Ok (fx+ off (fx* idx esz))))))))))
+
+  ;; Rebuild a TypedArray sharing view metadata with an updated backing u8-vec.
+  (def- ta-with-data ((ta TypedArray) (new-data u8-vec)) -> TypedArray
+    (let* ((old (typedarray-buffer ta))
+           (new-buf (make-arraybuffer new-data (arraybuffer-byte-len old) nil)))
+      (make-typedarray (typedarray-kind ta) new-buf (typedarray-byte-offset ta)
+                       (typedarray-byte-len ta) (typedarray-length ta))))
+
+  ;; Read byte at idx from a Uint8Array in O(1).
+  (def u8-get ((ta TypedArray) (idx i64)) -> (res/Result i64 str)
+    (match (ta-check-elem ta (TaUint8) idx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (u8-vec-ref (arraybuffer-data (typedarray-buffer ta)) abs)))))
+
+  ;; Return an updated Uint8Array with idx set to val wrapped mod 256 (original stays immutable if shared).
+  (def u8-set ((ta TypedArray) (idx i64) (val i64)) -> (res/Result TypedArray str)
+    (match (ta-check-elem ta (TaUint8) idx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (ta-with-data ta (u8-vec-set (arraybuffer-data (typedarray-buffer ta)) abs (wrap-u8 val)))))))
+
+  ;; Read little-endian signed 32-bit integer at idx from an Int32Array in O(1).
+  (def i32-get ((ta TypedArray) (idx i64)) -> (res/Result i64 str)
+    (match (ta-check-elem ta (TaInt32) idx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (wrap-i32 (u8-vec-u32-at (arraybuffer-data (typedarray-buffer ta)) abs))))))
+
+  ;; Return an updated Int32Array with idx set to val wrapped mod 2^32 (original stays immutable if shared).
+  (def i32-set ((ta TypedArray) (idx i64) (val i64)) -> (res/Result TypedArray str)
+    (match (ta-check-elem ta (TaInt32) idx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (ta-with-data ta (u8-vec-set-u32 (arraybuffer-data (typedarray-buffer ta)) abs (wrap-u32 val)))))))
+
+  ;; Read little-endian IEEE-754 float32 at idx widened to f64 in O(1).
+  (def f32-get ((ta TypedArray) (idx i64)) -> (res/Result f64 str)
+    (match (ta-check-elem ta (TaFloat32) idx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (f32-bits->f64 (u8-vec-u32-at (arraybuffer-data (typedarray-buffer ta)) abs))))))
+
+  ;; Return an updated Float32Array with idx set to val rounded to IEEE-754 float32.
+  (def f32-set ((ta TypedArray) (idx i64) (val f64)) -> (res/Result TypedArray str)
+    (match (ta-check-elem ta (TaFloat32) idx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (ta-with-data ta (u8-vec-set-u32 (arraybuffer-data (typedarray-buffer ta)) abs (f64->f32-bits val)))))))
+
+  ;; Read little-endian IEEE-754 float64 at idx in O(1).
+  (def f64-get ((ta TypedArray) (idx i64)) -> (res/Result f64 str)
+    (match (ta-check-elem ta (TaFloat64) idx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (bits->f64 (u8-vec-u64-at (arraybuffer-data (typedarray-buffer ta)) abs))))))
+
+  ;; Return an updated Float64Array with idx set to val preserving IEEE-754 bits (NaN/Inf/-0).
+  (def f64-set ((ta TypedArray) (idx i64) (val f64)) -> (res/Result TypedArray str)
+    (match (ta-check-elem ta (TaFloat64) idx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (ta-with-data ta (u8-vec-set-u64 (arraybuffer-data (typedarray-buffer ta)) abs (f64->bits val)))))))
+
+  ;; Write byte val (wrapped mod 256) in place into owned !u8-vec Uint8Array slice [boff, boff+blen).
+  (def u8-set! ((data !u8-vec) (boff i64) (blen i64) (idx i64) (val i64)) -> !u8-vec
+    (let ((abs (ta-check-elem! (u8-vec-len data) boff blen 1 idx)))
+      (u8-vec-set data abs (wrap-u8 val))))
+
+  ;; Write little-endian i32 (wrapped mod 2^32) in place into owned !u8-vec Int32Array slice [boff, boff+blen).
+  (def i32-set! ((data !u8-vec) (boff i64) (blen i64) (idx i64) (val i64)) -> !u8-vec
+    (let ((abs (ta-check-elem! (u8-vec-len data) boff blen 4 idx)))
+      (u8-vec-set-u32 data abs (wrap-u32 val))))
+
+  ;; Write little-endian IEEE-754 f32 in place into owned !u8-vec Float32Array slice [boff, boff+blen).
+  (def f32-set! ((data !u8-vec) (boff i64) (blen i64) (idx i64) (val f64)) -> !u8-vec
+    (let ((abs (ta-check-elem! (u8-vec-len data) boff blen 4 idx)))
+      (u8-vec-set-u32 data abs (f64->f32-bits val))))
+
+  ;; Write little-endian IEEE-754 f64 in place into owned !u8-vec Float64Array slice [boff, boff+blen).
+  (def f64-set! ((data !u8-vec) (boff i64) (blen i64) (idx i64) (val f64)) -> !u8-vec
+    (let ((abs (ta-check-elem! (u8-vec-len data) boff blen 8 idx)))
+      (u8-vec-set-u64 data abs (f64->bits val))))
+
+  ;; ---- Zero-copy subarray, O(N) slice, fill, copyWithin, and cross-kind set ----
+
+  ;; Zero-copy O(1) sub-view sharing ta's backing ArrayBuffer with JS relative/clamped indices.
+  (def ta-subarray ((ta TypedArray) (begin i64) (end i64)) -> (res/Result TypedArray str)
+    (match (ta-check-view ta)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let* ((buf (typedarray-buffer ta))
+              (n (typedarray-length ta))
+              (esz (ta-kind-bytes (typedarray-kind ta)))
+              (lo (clamp-rel-idx begin n))
+              (hi (clamp-rel-idx end n))
+              (cnt (if (fx> hi lo) (fx- hi lo) 0)))
+         (res/Ok (make-typedarray (typedarray-kind ta) buf
+                                  (fx+ (typedarray-byte-offset ta) (fx* lo esz))
+                                  (fx* cnt esz) cnt))))))
+
+  ;; O(N) copy of elements [begin, end) into a fresh independent ArrayBuffer and TypedArray.
+  (def ta-slice ((ta TypedArray) (begin i64) (end i64)) -> (res/Result TypedArray str)
+    (match (ta-check-view ta)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let* ((buf (typedarray-buffer ta))
+              (n (typedarray-length ta))
+              (esz (ta-kind-bytes (typedarray-kind ta)))
+              (lo (clamp-rel-idx begin n))
+              (hi (clamp-rel-idx end n))
+              (cnt (if (fx> hi lo) (fx- hi lo) 0))
+              (bl (fx* cnt esz)))
+         (if (fx= cnt 0)
+           (res/Ok (make-typedarray (typedarray-kind ta) (make-arraybuffer (u8-vec-make 0 0) 0 nil) 0 0 0))
+           (let* ((src-off (fx+ (typedarray-byte-offset ta) (fx* lo esz)))
+                  (fresh (u8-vec-copy (u8-vec-make bl 0) 0 (arraybuffer-data buf) src-off bl)))
+             (res/Ok (make-typedarray (typedarray-kind ta) (make-arraybuffer fresh bl nil) 0 bl cnt))))))))
+
+  ;; Export view bytes as a u8-vec (zero-copy when view covers the entire backing u8-vec).
+  (def ta-to-u8-vec ((ta TypedArray)) -> (res/Result u8-vec str)
+    (match (ta-check-view ta)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let ((data (arraybuffer-data (typedarray-buffer ta)))
+             (off (typedarray-byte-offset ta))
+             (bl (typedarray-byte-len ta)))
+         (if (and (fx= off 0) (fx= bl (u8-vec-len data)))
+           (res/Ok data)
+           (res/Ok (u8-vec-copy (u8-vec-make bl 0) 0 data off bl)))))))
+
+  ;; Fill [off, end) in steps of 4 bytes with precomputed 32-bit pattern in affine !u8-vec.
+  (def- fill-u32-range ((dst !u8-vec) (off i64) (end i64) (u32 i64)) -> !u8-vec
+    (if (fx>= off end)
+      dst
+      (fill-u32-range (u8-vec-set-u32 dst off u32) (fx+ off 4) end u32)))
+
+  ;; Fill [off, end) in steps of 8 bytes with precomputed 64-bit pattern in affine !u8-vec.
+  (def- fill-u64-range ((dst !u8-vec) (off i64) (end i64) (u64v int)) -> !u8-vec
+    (if (fx>= off end)
+      dst
+      (fill-u64-range (u8-vec-set-u64 dst off u64v) (fx+ off 8) end u64v)))
+
+  ;; Shared preflight for typed fill ops returning [abs-lo, abs-hi) byte range.
+  (def- ta-fill-span ((ta TypedArray) (want TaKind) (start i64) (end i64))
+      -> (res/Result (pair i64 i64) str)
+    (if (not (ta-kind-eq? (typedarray-kind ta) want))
+      (res/Err "TypeError: unexpected TypedArray kind")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let* ((n (typedarray-length ta))
+                (esz (ta-kind-bytes want))
+                (lo (clamp-rel-idx start n))
+                (hi (clamp-rel-idx end n))
+                (base (typedarray-byte-offset ta)))
+           (cond
+             ((not (aligned? base esz)) (res/Err "RangeError: byteOffset is not aligned to element size"))
+             ((fx>= lo hi) (res/Ok (cons base base)))
+             (t (res/Ok (cons (fx+ base (fx* lo esz)) (fx+ base (fx* hi esz)))))))))))
+
+  ;; Fill Uint8Array range [start, end) with val wrapped mod 256 using memset-speed u8-vec-fill.
+  (def ta-fill-u8 ((ta TypedArray) (val i64) (start i64) (end i64)) -> (res/Result TypedArray str)
+    (match (ta-fill-span ta (TaUint8) start end)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp)
+       (let ((lo (car sp))
+             (hi (cdr sp))
+             (b (wrap-u8 val))
+             (buf (typedarray-buffer ta)))
+         (cond
+           ((fx>= lo hi) (res/Ok ta))
+           ((and (fx= lo 0) (fx= hi (arraybuffer-byte-len buf)))
+            (res/Ok (ta-with-data ta (u8-vec-make hi b))))
+           (t (res/Ok (ta-with-data ta (u8-vec-fill (arraybuffer-data buf) lo (fx- hi lo) b)))))))))
+
+  ;; Allocate a fresh buffer of length tlen, skipping the copy when [lo, hi) overwrites the entire buffer.
+  (def- buf-clone-for-fill ((src u8-vec) (tlen i64) (lo i64) (hi i64)) -> !u8-vec
+    (if (and (fx= lo 0) (fx= hi tlen))
+      (u8-vec-make tlen 0)
+      (u8-vec-copy (u8-vec-make tlen 0) 0 src 0 tlen)))
+
+  ;; Fill Int32Array range [start, end) with val wrapped mod 2^32.
+  (def ta-fill-i32 ((ta TypedArray) (val i64) (start i64) (end i64)) -> (res/Result TypedArray str)
+    (match (ta-fill-span ta (TaInt32) start end)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp)
+       (let ((lo (car sp)) (hi (cdr sp)))
+         (if (fx>= lo hi)
+           (res/Ok ta)
+           (let ((src (arraybuffer-data (typedarray-buffer ta)))
+                 (tlen (arraybuffer-byte-len (typedarray-buffer ta))))
+             (res/Ok (ta-with-data ta (fill-u32-range (buf-clone-for-fill src tlen lo hi) lo hi (wrap-u32 val))))))))))
+
+  ;; Fill Float32Array range [start, end) with val rounded to IEEE-754 float32.
+  (def ta-fill-f32 ((ta TypedArray) (val f64) (start i64) (end i64)) -> (res/Result TypedArray str)
+    (match (ta-fill-span ta (TaFloat32) start end)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp)
+       (let ((lo (car sp)) (hi (cdr sp)))
+         (if (fx>= lo hi)
+           (res/Ok ta)
+           (let ((src (arraybuffer-data (typedarray-buffer ta)))
+                 (tlen (arraybuffer-byte-len (typedarray-buffer ta))))
+             (res/Ok (ta-with-data ta (fill-u32-range (buf-clone-for-fill src tlen lo hi) lo hi (f64->f32-bits val))))))))))
+
+  ;; Fill Float64Array range [start, end) with IEEE-754 float64 val.
+  (def ta-fill-f64 ((ta TypedArray) (val f64) (start i64) (end i64)) -> (res/Result TypedArray str)
+    (match (ta-fill-span ta (TaFloat64) start end)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp)
+       (let ((lo (car sp)) (hi (cdr sp)))
+         (if (fx>= lo hi)
+           (res/Ok ta)
+           (let ((src (arraybuffer-data (typedarray-buffer ta)))
+                 (tlen (arraybuffer-byte-len (typedarray-buffer ta))))
+             (res/Ok (ta-with-data ta (fill-u64-range (buf-clone-for-fill src tlen lo hi) lo hi (f64->bits val))))))))))
+
+  ;; Overlap-safe memmove within ta (ECMA-262 copyWithin) preserving immutable original when shared.
+  (def ta-copy-within ((ta TypedArray) (target i64) (start i64) (end i64)) -> (res/Result TypedArray str)
+    (match (ta-check-view ta)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let* ((buf (typedarray-buffer ta))
+              (n (typedarray-length ta))
+              (esz (ta-kind-bytes (typedarray-kind ta)))
+              (to (clamp-rel-idx target n))
+              (from (clamp-rel-idx start n))
+              (fin (clamp-rel-idx end n))
+              (avail (if (fx> fin from) (fx- fin from) 0))
+              (cnt (_cu/imin avail (fx- n to))))
+         (if (fx<= cnt 0)
+           (res/Ok ta)
+           (let* ((base (typedarray-byte-offset ta))
+                  (data (arraybuffer-data buf))
+                  (moved (u8-vec-copy data (fx+ base (fx* to esz)) data (fx+ base (fx* from esz)) (fx* cnt esz))))
+             (res/Ok (ta-with-data ta moved))))))))
+
+  ;; Read element idx of any TypedArray kind as f64 for cross-kind conversions.
+  (def- ta-read-as-f64 ((data u8-vec) (kind TaKind) (abs i64)) -> f64
+    (match kind
+      ((TaUint8) (f64 (u8-vec-ref data abs)))
+      ((TaInt32) (f64 (wrap-i32 (u8-vec-u32-at data abs))))
+      ((TaFloat32) (f32-bits->f64 (u8-vec-u32-at data abs)))
+      ((TaFloat64) (bits->f64 (u8-vec-u64-at data abs)))))
+
+  ;; Write an f64 value converted per JS element rules into dst affine !u8-vec at abs.
+  (def- ta-write-from-f64 ((dst !u8-vec) (kind TaKind) (abs i64) (v f64)) -> !u8-vec
+    (match kind
+      ((TaUint8) (u8-vec-set dst abs (js-f64-to-u8 v)))
+      ((TaInt32) (u8-vec-set-u32 dst abs (wrap-u32 (js-f64-to-i32 v))))
+      ((TaFloat32) (u8-vec-set-u32 dst abs (f64->f32-bits v)))
+      ((TaFloat64) (u8-vec-set-u64 dst abs (f64->bits v)))))
+
+  ;; Copy cnt elements from immutable src into fresh dst copy with element-wise conversion.
+  (def- ta-set-xkind-loop ((dst !u8-vec) (dk TaKind) (doff i64) (desz i64)
+                           (src u8-vec) (sk TaKind) (soff i64) (sesz i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (fx<= rem 0)
+      dst
+      (let* ((v (ta-read-as-f64 src sk soff))
+             ((d1 !u8-vec) (ta-write-from-f64 dst dk doff v)))
+        (ta-set-xkind-loop d1 dk (fx+ doff desz) desz src sk (fx+ soff sesz) sesz (fx- rem 1)))))
+
+  ;; Copy src into dst at dst-offset (memmove fast path for same kind, snapshot-safe loop across kinds).
+  (def ta-set-from ((dst TypedArray) (src TypedArray) (dst-offset i64)) -> (res/Result TypedArray str)
+    (match (ta-check-view dst)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (ta-check-view src)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (let ((dbuf (typedarray-buffer dst))
+                (sbuf (typedarray-buffer src)))
+            (cond
+              ((fx< dst-offset 0) (res/Err "RangeError: offset must be non-negative"))
+              ((fx> dst-offset (typedarray-length dst)) (res/Err "RangeError: offset is out of bounds"))
+              ((fx> (typedarray-length src) (fx- (typedarray-length dst) dst-offset))
+               (res/Err "RangeError: source is too large"))
+              ((fx= (typedarray-length src) 0) (res/Ok dst))
+              ((ta-kind-eq? (typedarray-kind dst) (typedarray-kind src))
+               (let* ((esz (ta-kind-bytes (typedarray-kind dst)))
+                      (doff (fx+ (typedarray-byte-offset dst) (fx* dst-offset esz)))
+                      (soff (typedarray-byte-offset src))
+                      (cnt (typedarray-byte-len src)))
+                 (res/Ok (ta-with-data dst (u8-vec-copy (arraybuffer-data dbuf) doff (arraybuffer-data sbuf) soff cnt)))))
+              (t (let* ((dk (typedarray-kind dst))
+                        (sk (typedarray-kind src))
+                        (desz (ta-kind-bytes dk))
+                        (sesz (ta-kind-bytes sk))
+                        (dlen (arraybuffer-byte-len dbuf))
+                        ((fresh !u8-vec) (u8-vec-copy (u8-vec-make dlen 0) 0 (arraybuffer-data dbuf) 0 dlen))
+                        (doff (fx+ (typedarray-byte-offset dst) (fx* dst-offset desz))))
+                   (res/Ok (ta-with-data dst (ta-set-xkind-loop fresh dk doff desz
+                                                                (arraybuffer-data sbuf) sk (typedarray-byte-offset src)
+                                                                sesz (typedarray-length src)))))))))))))
+
+  ;; ---- Reductions ----
+
+  ;; Tight tail loop summing bytes in [off, end).
+  (def- u8-sum-loop ((data u8-vec) (off i64) (end i64) (acc i64)) -> i64
+    (if (fx>= off end) acc (u8-sum-loop data (fx+ off 1) end (fx+ acc (u8-vec-ref data off)))))
+
+  ;; Tight tail loop summing signed i32 elements in [off, end) using exact int accumulator.
+  (def- i32-sum-loop ((data u8-vec) (off i64) (end i64) (acc int)) -> int
+    (if (fx>= off end) acc (i32-sum-loop data (fx+ off 4) end (+ acc (wrap-i32 (u8-vec-u32-at data off))))))
+
+  ;; Tight tail loop summing IEEE-754 f32 elements in [off, end) into an f64 accumulator.
+  (def- f32-sum-loop ((data u8-vec) (off i64) (end i64) (acc f64)) -> f64
+    (if (fx>= off end) acc (f32-sum-loop data (fx+ off 4) end (f64+ acc (f32-bits->f64 (u8-vec-u32-at data off))))))
+
+  ;; Tight tail loop summing IEEE-754 f64 elements in [off, end) into an f64 accumulator.
+  (def- f64-sum-loop ((data u8-vec) (off i64) (end i64) (acc f64)) -> f64
+    (if (fx>= off end) acc (f64-sum-loop data (fx+ off 8) end (f64+ acc (bits->f64 (u8-vec-u64-at data off))))))
+
+  ;; Sum all bytes of a Uint8Array (uses native u8-vec-sum when view covers the full backing u8-vec).
+  (def u8-sum ((ta TypedArray)) -> (res/Result i64 str)
+    (if (not (ta-kind-eq? (typedarray-kind ta) (TaUint8)))
+      (res/Err "TypeError: expected Uint8Array")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((data (arraybuffer-data (typedarray-buffer ta)))
+               (off (typedarray-byte-offset ta))
+               (bl (typedarray-byte-len ta)))
+           (if (and (fx= off 0) (fx= bl (u8-vec-len data)))
+             (res/Ok (int (u8-vec-sum data)))
+             (res/Ok (u8-sum-loop data off (fx+ off bl) 0))))))))
+
+  ;; Sum all signed 32-bit elements of an Int32Array into an exact integer.
+  (def i32-sum ((ta TypedArray)) -> (res/Result int str)
+    (if (not (ta-kind-eq? (typedarray-kind ta) (TaInt32)))
+      (res/Err "TypeError: expected Int32Array")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((off (typedarray-byte-offset ta)))
+           (if (not (aligned? off 4))
+             (res/Err "RangeError: byteOffset is not aligned to element size")
+             (res/Ok (i32-sum-loop (arraybuffer-data (typedarray-buffer ta)) off (fx+ off (typedarray-byte-len ta)) 0))))))))
+
+  ;; Sum all float32 elements of a Float32Array into an f64 accumulator.
+  (def f32-sum ((ta TypedArray)) -> (res/Result f64 str)
+    (if (not (ta-kind-eq? (typedarray-kind ta) (TaFloat32)))
+      (res/Err "TypeError: expected Float32Array")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((off (typedarray-byte-offset ta)))
+           (if (not (aligned? off 4))
+             (res/Err "RangeError: byteOffset is not aligned to element size")
+             (res/Ok (f32-sum-loop (arraybuffer-data (typedarray-buffer ta)) off (fx+ off (typedarray-byte-len ta)) 0.0))))))))
+
+  ;; Sum all float64 elements of a Float64Array into an f64 accumulator.
+  (def f64-sum ((ta TypedArray)) -> (res/Result f64 str)
+    (if (not (ta-kind-eq? (typedarray-kind ta) (TaFloat64)))
+      (res/Err "TypeError: expected Float64Array")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((off (typedarray-byte-offset ta)))
+           (if (not (aligned? off 8))
+             (res/Err "RangeError: byteOffset is not aligned to element size")
+             (res/Ok (f64-sum-loop (arraybuffer-data (typedarray-buffer ta)) off (fx+ off (typedarray-byte-len ta)) 0.0))))))))
+
+  ;; ---- DataView API (unaligned, explicit little-endian bool) ----
+
+  ;; Return backing ArrayBuffer of a DataView.
+  (def dv-buffer ((dv DataView)) -> ArrayBuffer
+    (dataview-buffer dv))
+
+  ;; Return byteOffset of a DataView.
+  (def dv-byte-offset ((dv DataView)) -> i64
+    (dataview-byte-offset dv))
+
+  ;; Return byteLength of a DataView.
+  (def dv-byte-length ((dv DataView)) -> i64
+    (dataview-byte-len dv))
+
+  ;; Construct an unaligned DataView over buf[byte-offset, byte-offset + byte-len).
+  (def data-view-make ((buf ArrayBuffer) (byte-offset i64) (byte-len i64)) -> (res/Result DataView str)
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (cond
+         ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
+         ((fx< byte-len 0) (res/Err "RangeError: byteLength must be non-negative"))
+         ((not (range-fits? byte-offset byte-len total))
+          (res/Err "RangeError: DataView range exceeds ArrayBuffer byteLength"))
+         (t (res/Ok (make-dataview buf byte-offset byte-len)))))))
+
+  ;; Construct an unaligned DataView covering buf[byte-offset, buf.byteLength).
+  (def data-view-make-rest ((buf ArrayBuffer) (byte-offset i64)) -> (res/Result DataView str)
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (cond
+         ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
+         ((fx> byte-offset total) (res/Err "RangeError: byteOffset is outside the bounds of ArrayBuffer"))
+         (t (res/Ok (make-dataview buf byte-offset (fx- total byte-offset))))))))
+
+  ;; Overflow-free DataView span check against actual backing storage, returning absolute offset for width w.
+  (def- dv-check-span ((dv DataView) (off i64) (w i64)) -> (res/Result i64 str)
+    (requires (and (> w 0) (<= w 8)))
+    (match (buf-check-valid (dataview-buffer dv))
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (let ((boff (dataview-byte-offset dv))
+             (bl (dataview-byte-len dv)))
+         (cond
+           ((not (range-fits? boff bl total))
+            (res/Err "RangeError: DataView range exceeds ArrayBuffer byteLength"))
+           ((fx< off 0) (res/Err "RangeError: offset must be non-negative"))
+           ((or (fx> w bl) (fx> off (fx- bl w)))
+            (res/Err "RangeError: offset is outside the bounds of the DataView"))
+           (t (res/Ok (fx+ boff off))))))))
+
+  ;; Rebuild a DataView with updated backing u8-vec while preserving view bounds.
+  (def- dv-with-data ((dv DataView) (new-data u8-vec)) -> DataView
+    (let* ((old (dataview-buffer dv))
+           (new-buf (make-arraybuffer new-data (arraybuffer-byte-len old) nil)))
+      (make-dataview new-buf (dataview-byte-offset dv) (dataview-byte-len dv))))
+
+  ;; Read unsigned 8-bit integer from DataView at off.
+  (def dv-get-uint8 ((dv DataView) (off i64)) -> (res/Result i64 str)
+    (match (dv-check-span dv off 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (u8-vec-ref (arraybuffer-data (dataview-buffer dv)) abs)))))
+
+  ;; Read signed 8-bit integer from DataView at off.
+  (def dv-get-int8 ((dv DataView) (off i64)) -> (res/Result i64 str)
+    (match (dv-check-span dv off 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (wrap-i8 (u8-vec-ref (arraybuffer-data (dataview-buffer dv)) abs))))))
+
+  ;; Read unsigned 16-bit integer from DataView at off (little-endian when t, big-endian when nil).
+  (def dv-get-uint16 ((dv DataView) (off i64) (little-endian bool)) -> (res/Result i64 str)
+    (match (dv-check-span dv off 2)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (read-u16-end (arraybuffer-data (dataview-buffer dv)) abs little-endian)))))
+
+  ;; Read signed 16-bit integer from DataView at off (little-endian when t, big-endian when nil).
+  (def dv-get-int16 ((dv DataView) (off i64) (little-endian bool)) -> (res/Result i64 str)
+    (match (dv-check-span dv off 2)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (wrap-i16 (read-u16-end (arraybuffer-data (dataview-buffer dv)) abs little-endian))))))
+
+  ;; Read unsigned 32-bit integer from DataView at off (little-endian when t, big-endian when nil).
+  (def dv-get-uint32 ((dv DataView) (off i64) (little-endian bool)) -> (res/Result i64 str)
+    (match (dv-check-span dv off 4)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (read-u32-end (arraybuffer-data (dataview-buffer dv)) abs little-endian)))))
+
+  ;; Read signed 32-bit integer from DataView at off (little-endian when t, big-endian when nil).
+  (def dv-get-int32 ((dv DataView) (off i64) (little-endian bool)) -> (res/Result i64 str)
+    (match (dv-check-span dv off 4)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (wrap-i32 (read-u32-end (arraybuffer-data (dataview-buffer dv)) abs little-endian))))))
+
+  ;; Read IEEE-754 float32 (widened to f64) from DataView at off with explicit endianness.
+  (def dv-get-float32 ((dv DataView) (off i64) (little-endian bool)) -> (res/Result f64 str)
+    (match (dv-check-span dv off 4)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (f32-bits->f64 (read-u32-end (arraybuffer-data (dataview-buffer dv)) abs little-endian))))))
+
+  ;; Read IEEE-754 float64 from DataView at off with explicit endianness.
+  (def dv-get-float64 ((dv DataView) (off i64) (little-endian bool)) -> (res/Result f64 str)
+    (match (dv-check-span dv off 8)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (bits->f64 (read-u64-end (arraybuffer-data (dataview-buffer dv)) abs little-endian))))))
+
+  ;; Read unsigned 64-bit integer from DataView at off with explicit endianness.
+  (def dv-get-big-uint64 ((dv DataView) (off i64) (little-endian bool)) -> (res/Result int str)
+    (match (dv-check-span dv off 8)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (read-u64-end (arraybuffer-data (dataview-buffer dv)) abs little-endian)))))
+
+  ;; Read signed 64-bit integer from DataView at off with explicit endianness.
+  (def dv-get-big-int64 ((dv DataView) (off i64) (little-endian bool)) -> (res/Result int str)
+    (match (dv-check-span dv off 8)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (u64->i64 (read-u64-end (arraybuffer-data (dataview-buffer dv)) abs little-endian))))))
+
+  ;; Write unsigned 8-bit integer (wrapped mod 256) to DataView at off.
+  (def dv-set-uint8 ((dv DataView) (off i64) (val i64)) -> (res/Result DataView str)
+    (match (dv-check-span dv off 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (dv-with-data dv (u8-vec-set (arraybuffer-data (dataview-buffer dv)) abs (wrap-u8 val)))))))
+
+  ;; Write signed 8-bit integer (wrapped mod 256) to DataView at off.
+  (def dv-set-int8 ((dv DataView) (off i64) (val i64)) -> (res/Result DataView str)
+    (match (dv-check-span dv off 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (dv-with-data dv (u8-vec-set (arraybuffer-data (dataview-buffer dv)) abs (wrap-u8 val)))))))
+
+  ;; Write unsigned 16-bit integer to DataView at off with explicit endianness.
+  (def dv-set-uint16 ((dv DataView) (off i64) (val i64) (little-endian bool)) -> (res/Result DataView str)
+    (match (dv-check-span dv off 2)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (dv-with-data dv (write-u16-end (arraybuffer-data (dataview-buffer dv)) abs val little-endian))))))
+
+  ;; Write signed 16-bit integer to DataView at off with explicit endianness.
+  (def dv-set-int16 ((dv DataView) (off i64) (val i64) (little-endian bool)) -> (res/Result DataView str)
+    (match (dv-check-span dv off 2)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (dv-with-data dv (write-u16-end (arraybuffer-data (dataview-buffer dv)) abs val little-endian))))))
+
+  ;; Write unsigned 32-bit integer to DataView at off with explicit endianness.
+  (def dv-set-uint32 ((dv DataView) (off i64) (val i64) (little-endian bool)) -> (res/Result DataView str)
+    (match (dv-check-span dv off 4)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (dv-with-data dv (write-u32-end (arraybuffer-data (dataview-buffer dv)) abs val little-endian))))))
+
+  ;; Write signed 32-bit integer to DataView at off with explicit endianness.
+  (def dv-set-int32 ((dv DataView) (off i64) (val i64) (little-endian bool)) -> (res/Result DataView str)
+    (match (dv-check-span dv off 4)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (dv-with-data dv (write-u32-end (arraybuffer-data (dataview-buffer dv)) abs val little-endian))))))
+
+  ;; Write IEEE-754 float32 (rounded from f64) to DataView at off with explicit endianness.
+  (def dv-set-float32 ((dv DataView) (off i64) (val f64) (little-endian bool)) -> (res/Result DataView str)
+    (match (dv-check-span dv off 4)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs)
+       (res/Ok (dv-with-data dv (write-u32-end (arraybuffer-data (dataview-buffer dv)) abs (f64->f32-bits val) little-endian))))))
+
+  ;; Write IEEE-754 float64 preserving bit pattern (NaN/Inf/-0) to DataView at off with explicit endianness.
+  (def dv-set-float64 ((dv DataView) (off i64) (val f64) (little-endian bool)) -> (res/Result DataView str)
+    (match (dv-check-span dv off 8)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs)
+       (res/Ok (dv-with-data dv (write-u64-end (arraybuffer-data (dataview-buffer dv)) abs (f64->bits val) little-endian))))))
+
+  ;; Write unsigned 64-bit integer (wrapped mod 2^64) to DataView at off with explicit endianness.
+  (def dv-set-big-uint64 ((dv DataView) (off i64) (val int) (little-endian bool)) -> (res/Result DataView str)
+    (match (dv-check-span dv off 8)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (dv-with-data dv (write-u64-end (arraybuffer-data (dataview-buffer dv)) abs val little-endian))))))
+
+  ;; Write signed 64-bit integer (wrapped mod 2^64) to DataView at off with explicit endianness.
+  (def dv-set-big-int64 ((dv DataView) (off i64) (val int) (little-endian bool)) -> (res/Result DataView str)
+    (match (dv-check-span dv off 8)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abs) (res/Ok (dv-with-data dv (write-u64-end (arraybuffer-data (dataview-buffer dv)) abs val little-endian))))))
+
+  ;; Write unsigned 8-bit integer (wrapped mod 256) in place into owned !u8-vec DataView slice [boff, boff+blen).
+  (def dv-set-uint8! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 1)))
+      (u8-vec-set data abs (wrap-u8 val))))
+
+  ;; Write signed 8-bit integer (wrapped mod 256) in place into owned !u8-vec DataView slice [boff, boff+blen).
+  (def dv-set-int8! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 1)))
+      (u8-vec-set data abs (wrap-u8 val))))
+
+  ;; Write unsigned 16-bit integer in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-uint16! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 2)))
+      (write-u16-end! data abs val little-endian)))
+
+  ;; Write signed 16-bit integer in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-int16! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 2)))
+      (write-u16-end! data abs val little-endian)))
+
+  ;; Write unsigned 32-bit integer in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-uint32! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 4)))
+      (write-u32-end! data abs val little-endian)))
+
+  ;; Write signed 32-bit integer in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-int32! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 4)))
+      (write-u32-end! data abs val little-endian)))
+
+  ;; Write IEEE-754 float32 in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-float32! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val f64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 4)))
+      (write-u32-end! data abs (f64->f32-bits val) little-endian)))
+
+  ;; Write IEEE-754 float64 in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-float64! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val f64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 8)))
+      (write-u64-end! data abs (f64->bits val) little-endian)))
+
+  ;; Write unsigned 64-bit integer (wrapped mod 2^64) in place into owned !u8-vec DataView slice.
+  (def dv-set-big-uint64! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val int) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 8)))
+      (write-u64-end! data abs val little-endian)))
+
+  ;; Write signed 64-bit integer (wrapped mod 2^64) in place into owned !u8-vec DataView slice.
+  (def dv-set-big-int64! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val int) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 8)))
+      (write-u64-end! data abs val little-endian)))
+
+  ;; Pure self-test of views that the constructors never build: short or oversized storage and an unaligned offset.
+  ;; It lives here because make-* is not exported.
+  (def js-typed-array-storage-selftest () -> bool
+    (let* ((short (make-arraybuffer (u8-vec-make 1 0) 8 nil))
+           (forged-dv (make-dataview short 0 8))
+           (forged-ta (make-typedarray (TaUint8) short 0 8 8))
+           (over (make-arraybuffer (u8-vec-make 8 7) 4 nil))
+           (over-ta (make-typedarray (TaUint8) over 0 4 4))
+           (ok-ta (make-typedarray (TaUint8) (make-arraybuffer (u8-vec-make 8 1) 8 nil) 0 8 8))
+           (odd (make-typedarray (TaInt32) (make-arraybuffer (u8-vec-make 16 1) 16 nil) 1 8 2))
+           (even (make-typedarray (TaInt32) (make-arraybuffer (u8-vec-make 16 1) 16 nil) 4 8 2)))
+      (and (res/err-p (data-view-make short 0 8))
+           (res/err-p (data-view-make-rest short 0))
+           (res/err-p (dv-get-uint32 forged-dv 0 t))
+           (res/err-p (dv-set-uint8 forged-dv 0 9))
+           (res/err-p (typed-array-from-buffer (TaUint8) short 0 8))
+           (res/err-p (typed-array-from-buffer-rest (TaUint8) short 0))
+           (res/err-p (u8-get forged-ta 0))
+           (res/err-p (u8-set forged-ta 0 5))
+           (res/err-p (array-buffer-to-bytes short))
+           (res/err-p (array-buffer-slice short 0 4))
+           (res/err-p (ta-subarray forged-ta 0 4))
+           (res/err-p (ta-slice forged-ta 0 4))
+           (res/err-p (ta-to-u8-vec forged-ta))
+           (res/err-p (ta-fill-u8 forged-ta 1 0 4))
+           (res/err-p (ta-copy-within forged-ta 0 1 4))
+           (res/err-p (ta-set-from forged-ta ok-ta 0))
+           (res/err-p (ta-set-from ok-ta forged-ta 0))
+           (res/err-p (u8-sum forged-ta))
+           (res/err-p (i32-get odd 0))
+           (res/err-p (i32-set odd 0 5))
+           (res/err-p (ta-subarray odd 0 1))
+           (res/err-p (ta-slice odd 0 1))
+           (res/err-p (ta-to-u8-vec odd))
+           (res/err-p (ta-fill-i32 odd 1 0 1))
+           (res/err-p (ta-copy-within odd 0 1 2))
+           (res/err-p (ta-set-from odd even 0))
+           (res/err-p (ta-set-from even odd 0))
+           (res/err-p (i32-sum odd))
+           (res/ok-p (ta-slice even 0 1))
+           (match (u8-sum over-ta) ((res/Ok s) (fx= s 28)) ((res/Err _) nil))
+           (match (ta-to-u8-vec over-ta) ((res/Ok v) (fx= (u8-vec-len v) 4)) ((res/Err _) nil))))))
