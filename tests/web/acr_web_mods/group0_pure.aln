@@ -1,0 +1,97 @@
+;;; tests/web/acr_web_mods/group0_pure.aln -- Huffman, HTTP/1.1 live and keep-alive timeout topics for tests/web/server/acr_web_test.aln.
+(module acr_web_mods.group0_pure
+  (export test-qpack-huff test-http1-live test-http1-ka-timeout)
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_huff :as huff)
+  (import web.types :as wt)
+  (import web.proto :as wp)
+  (import web.router :as wr)
+  (import web.server :as srv)
+  (import acr_web_mods.common :only (chk raw-http-probe))
+
+  ;; 1. Shared RFC 7541 Appendix B Huffman codec + ACR session protocol safety checks.
+  (def test-qpack-huff () -> bool
+    (let* ((hn (huff/acr-huff-encode "x-custom-hdr"))
+           (hv (huff/acr-huff-encode "www.example.com"))
+           (dn (huff/acr-huff-decode hn))
+           (dv (huff/acr-huff-decode hv))
+           (bad (huff/acr-huff-decode-limit (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)) 16)))
+      (and (chk "huff-name-val" (and (equal dn "x-custom-hdr") (equal dv "www.example.com")))
+           (chk "huff-eos-reject" (match bad ((res/Err _) t) (_ nil)))
+           (chk "acr-session-protocols-safe" (wp/web-protocols-self-check 2)))))
+
+  ;; 2. Live HTTP/1.1 smuggling rejections, TRACE -> 405, keep-alive, and HTML sink safety.
+  (def test-http1-live () -> bool (!io !fs-ro !actors)
+    (let* ((r (match (wr/router-build (list (wr/make-routespec "GET" "/hi/:name" 1))) ((res/Ok rt) rt) (_ (error "r"))))
+           (ws-r (srv/web-server-start 0
+                   (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                     (match (wr/router-match-with-head r (wt/webreq-method req) (wt/webreq-path req))
+                       ((wr/RouteHit m) (wt/resp-text 200 (cat "hi " (cdr (at (wr/routematch-params m) 0)))))
+                       ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+                       ((wr/RouteNotFound) (wt/resp-text 404 "Not Found")))))))
+      (match ws-r
+        ((res/Err _) (chk "h1-start" nil))
+        ((res/Ok ws)
+         (let* ((p (srv/web-server-port ws))
+                (r-ok (raw-http-probe p "GET /hi/alien HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                (r-head (raw-http-probe p "HEAD /hi/alien HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                (r-trace (raw-http-probe p "TRACE /hi/alien HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                (r-dup-cl (raw-http-probe p "POST /hi/a HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"))
+                (r-te-cl (raw-http-probe p "POST /hi/a HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"))
+                (r-ws-col (raw-http-probe p "GET /hi/a HTTP/1.1\r\nHost : localhost\r\n\r\n"))
+                (r-obs (raw-http-probe p "GET /hi/a HTTP/1.1\r\nHost: localhost\r\n fold: x\r\n\r\n"))
+                (r-nohost (raw-http-probe p "GET /hi/a HTTP/1.1\r\n\r\n")))
+           (srv/web-server-stop ws)
+           (and (chk "h1-get-ok" (fx>= (string-find r-ok "hi alien" 0) 0))
+                (chk "h1-head-no-body" (and (fx>= (string-find r-head "200 OK" 0) 0) (fx< (string-find r-head "hi alien" 0) 0)))
+                (chk "h1-trace-405" (fx>= (string-find r-trace "405" 0) 0))
+                (chk "h1-dup-cl-400" (fx>= (string-find r-dup-cl "400" 0) 0))
+                (chk "h1-te-cl-400" (fx>= (string-find r-te-cl "400" 0) 0))
+                (chk "h1-ws-before-colon-400" (fx>= (string-find r-ws-col "400" 0) 0))
+                (chk "h1-obs-fold-400" (fx>= (string-find r-obs "400" 0) 0))
+                (chk "h1-missing-host-400" (fx>= (string-find r-nohost "400" 0) 0))))))))
+
+  ;; Keep-alive split-header deadline regression: Request 2 arriving near end of idle window gets full header-timeout-ms,
+  ;; while a keep-alive slowloris sending a partial Request 2 is capped at header-timeout-ms rather than idle-timeout-ms.
+  (def test-http1-ka-timeout () -> bool (!io !fs-ro !actors)
+    (let* ((opts (srv/make-webserveropts 1 100 350 1400 2000 (wt/WEB-DEFAULT-BODY-BYTES) (wt/default-socket-budget) (map)))
+           (ws-r (srv/web-server-start-opts 0 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ka-ok")) opts)))
+      (match ws-r
+        ((res/Err _) (chk "ka-tmo-start" nil))
+        ((res/Ok ws)
+         (let* ((p (srv/web-server-port ws))
+                (req1 "GET /1 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+                ;; Case 1: pause 1100 ms (near 1400 ms idle-tmo, well past 350 ms hdr-tmo), then send Request 2 in 2 packets 120 ms apart.
+                (fd1 (net/acr-tcp-connect-opt "127.0.0.1" p 2000))
+                (split-ok (if (null fd1)
+                            nil
+                            (let* ((_w1 (net/acr-tcp-write-opt fd1 req1 1000))
+                                   (r1 (net/acr-tcp-read-opt fd1 4096 1000))
+                                   (_sl1 (recv-match ((:after 1100) t)))
+                                   (_w2a (net/acr-tcp-write-opt fd1 "GET /2 HTTP/1.1\r\nHost: lo" 1000))
+                                   (_sl2 (recv-match ((:after 120) t)))
+                                   (_w2b (net/acr-tcp-write-opt fd1 "calhost\r\nConnection: close\r\n\r\n" 1000))
+                                   (r2 (net/acr-tcp-read-opt fd1 4096 1000))
+                                   (_c1 (net/acr-tcp-close fd1)))
+                              (and (stringp r1) (fx>= (string-find r1 "ka-ok" 0) 0)
+                                   (stringp r2) (fx>= (string-find r2 "ka-ok" 0) 0)))))
+                ;; Case 2: keep-alive slowloris sends 1 partial packet of Request 2 immediately and stalls -> must close around 350 ms, NOT 1400 ms.
+                (fd2 (net/acr-tcp-connect-opt "127.0.0.1" p 2000))
+                (slow-ok (if (null fd2)
+                           nil
+                           (let* ((_w1 (net/acr-tcp-write-opt fd2 req1 1000))
+                                  (r1 (net/acr-tcp-read-opt fd2 4096 1000))
+                                  (t0 (net/acr-monotonic-ns))
+                                  (_w2 (net/acr-tcp-write-opt fd2 "GET /slow HTTP/1.1\r\nHost: lo" 1000))
+                                  (r2 (net/acr-tcp-read-opt fd2 4096 2000))
+                                  (el-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+                                  (_c2 (net/acr-tcp-close fd2)))
+                             (and (stringp r1) (fx>= (string-find r1 "ka-ok" 0) 0)
+                                  (fx>= el-ms 200) (fx< el-ms 1000)
+                                  (or (null r2) (equal r2 "") (fx>= (string-find r2 "408" 0) 0)))))))
+           (srv/web-server-stop ws)
+           (and (chk "h1-ka-late-split-header-ok" split-ok)
+                (chk "h1-ka-slowloris-uses-hdr-tmo" slow-ok)))))))
+
+)

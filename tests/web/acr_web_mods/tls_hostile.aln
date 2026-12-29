@@ -1,0 +1,74 @@
+;;; tests/web/acr_web_mods/tls_hostile.aln -- TLS split hostile-input topics for tests/web/server/acr_web_test.aln.
+(module acr_web_mods.tls_hostile
+  (export test-tls-split-hostile)
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import web.types :as wt)
+  (import web.tls_split :as tsplit)
+  (import acr_web_mods.common :only (chk rep-str-tls port-closed-p))
+
+  ;; Wave 18 hostile-input hardening for web.tls_split: tls-head-scan-chunk invalid tail/tot & 61-bit saturation,
+  ;; out-of-range port validation, H2 dispatch header parity, CSP nonce validation, and expired stop-deadline
+  ;; listener closure (both I61-MIN and now - 1 ms).
+  (def test-tls-split-hostile () -> bool (!io !fs-ro !actors !try)
+    (let* ((i61-max 1152921504606846975)
+           (i61-min -1152921504606846976)
+           (s-neg (tsplit/tls-head-scan-chunk "" "GET / HTTP/1.1\r\n\r\n" -1))
+           (s-tl4 (tsplit/tls-head-scan-chunk "abcd" "\r\n\r\n" 10))
+           (s-tot-lt-tl (tsplit/tls-head-scan-chunk "ab" "\r\n\r\n" 1))
+           (s-sat (tsplit/tls-head-scan-chunk "" "0123456789\r\n\r\n" (fx- i61-max 5)))
+           (s-ok (tsplit/tls-head-scan-chunk "\r\n\r" "\n" 17))
+           (zeros16 (rep-str-tls (bytes-byte 0) 16 nil))
+           (short15 (rep-str-tls "A" 15 nil))
+           (nz-end0 (cat short15 (bytes-byte 0)))
+           (rep41 (rep-str-tls "A" 16 nil))
+           (ck (tls/acr-tls-self-signed-cert))
+           (cert (car ck))
+           (key (cdr ck))
+           (h (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+           (bad-hi (tsplit/tls-web-server-start 65536 1 cert key h))
+           (bad-lo (tsplit/tls-web-server-start -65536 1 cert key h))
+           (live-r1 (tsplit/tls-web-server-start 0 1 cert key h))
+           (live-r2 (tsplit/tls-web-server-start 0 1 cert key h)))
+      (and (chk "w18 scan-chunk rejects negative tot" (fx= (car s-neg) -1))
+           (chk "w18 scan-chunk rejects len(tail) > 3" (fx= (car s-tl4) -1))
+           (chk "w18 scan-chunk rejects tot < len(tail)" (fx= (car s-tot-lt-tl) -1))
+           (chk "w18 scan-chunk saturates near I61-MAX instead of wrapping negative" (fx= (car s-sat) i61-max))
+           (chk "w18 scan-chunk positive control bridge match" (fx= (car s-ok) 14))
+           (chk "w18 h2 dispatch headers accepts case-folded matching auth/host"
+             (tsplit/tls-h2-dispatch-headers-ok-p "GET" "Example.COM" "example.com"))
+           (chk "w18 h2 dispatch headers rejects empty method"
+             (not (tsplit/tls-h2-dispatch-headers-ok-p "" "example.com" "example.com")))
+           (chk "w18 h2 dispatch headers rejects mismatched auth vs host"
+             (not (tsplit/tls-h2-dispatch-headers-ok-p "GET" "a.example" "b.example")))
+           (chk "w18 h2 dispatch headers accepts empty host"
+             (tsplit/tls-h2-dispatch-headers-ok-p "GET" "example.com" ""))
+           (chk "w18 h2 dispatch headers accepts empty auth"
+             (tsplit/tls-h2-dispatch-headers-ok-p "GET" "" "example.com"))
+           (chk "w18 csp nonce rejects 16-byte all-zero" (not (tsplit/tls-csp-nonce-ok-p zeros16)))
+           (chk "w18 csp nonce rejects 15-byte short" (not (tsplit/tls-csp-nonce-ok-p short15)))
+           (chk "w18 csp nonce accepts 16-byte nonzero ending in zero byte" (tsplit/tls-csp-nonce-ok-p nz-end0))
+           (chk "w18 csp nonce accepts 16-byte repeated 0x41" (tsplit/tls-csp-nonce-ok-p rep41))
+           (chk "w18 start rejects port > 65535" (match bad-hi ((res/Err e) (equal e "tls-web-server: invalid port")) (_ nil)))
+           (chk "w18 start rejects port < -65535" (match bad-lo ((res/Err e) (equal e "tls-web-server: invalid port")) (_ nil)))
+           (match live-r1
+             ((res/Err _) (chk "w18 live start for I61-MIN deadline test" nil))
+             ((res/Ok ts)
+              (let* ((p (tsplit/tls-web-server-port ts))
+                     (t0 (net/acr-monotonic-ns))
+                     (_st (tsplit/tls-web-server-stop-deadline ts i61-min))
+                     (elapsed-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+                (and (chk "w18 stop-deadline with I61-MIN returns promptly without 36y wraparound" (fx< elapsed-ms 2000))
+                     (chk "w18 stop-deadline with I61-MIN closes listener FD (port refused)" (port-closed-p p))))))
+           (match live-r2
+             ((res/Err _) (chk "w18 live start for now-1ms deadline test" nil))
+             ((res/Ok ts2)
+              (let* ((p2 (tsplit/tls-web-server-port ts2))
+                     (t0 (net/acr-monotonic-ns))
+                     (_st (tsplit/tls-web-server-stop-deadline ts2 (fx- t0 1000000)))
+                     (elapsed-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+                (and (chk "w18 stop-deadline with now-1ms returns promptly" (fx< elapsed-ms 2000))
+                     (chk "w18 stop-deadline with now-1ms closes listener FD (port refused)" (port-closed-p p2)))))))))
+
+)

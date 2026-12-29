@@ -110,7 +110,7 @@ Or run individual suites from the repository root. Pure suites build under `--ca
   - **Command:** `./build/alien --strict-types --caps none -O2 --lib-dir lib --file tests/web/fuzz/fuzz_ws_autobahn_test.aln --run main`
 - **[`acr_web_test`](../../tests/web/server/acr_web_test.aln)**
   - **Covers:** Live server, smuggling, TLS 1.3 ALPN, ALNR, CDC, leases
-  - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/acr_web_test.aln --run main`
+  - **Command:** `./build/alien --acr --strict-types --lib-dir lib --lib-dir tests/web --file tests/web/server/acr_web_test.aln --run main`
 - **[`h3_server_test`](../../tests/web/server/h3_server_test.aln)**
   - **Covers:** HTTP/3 admission and finalization units, live QUIC loopback, 24 multiplexed streams, `503` bound, clean stop
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --lib-dir tests/web --file tests/web/server/h3_server_test.aln --run xa-cli-main`

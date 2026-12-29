@@ -1,0 +1,183 @@
+;;; tests/web/acr_web_mods/tls_hostile_live.aln -- TLS split hostile live-regression topics for tests/web/server/acr_web_test.aln.
+(module acr_web_mods.tls_hostile_live
+  (export test-tls-split-hostile-live)
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import acr_h2 :as h2)
+  (import acr_grpc_tls :as gt)
+  (import web.types :as wt)
+  (import web.tls_split :as tsplit)
+  (import acr_web_mods.common :only (chk port-closed-p kill-and-wait-pids wait-pids-normal mon-acc-pids))
+
+  ;; Look up header value name in a decoded HPACK header pair list.
+  (def- h2-hdr-val ((hs (list (pair str str))) (name str)) -> str
+    (cond ((null hs) "") ((equal (car (car hs)) name) (cdr (car hs))) (t (h2-hdr-val (cdr hs) name))))
+
+  ;; Read H2 frames over TLS until stream 1 HEADERS or RST_STREAM arrives, returning decoded :status or "RST_STREAM".
+  (def- raw-h2-read-status ((conn tls/TLSConnection) (buf str) (dl i64)) -> str !io
+    (match (h2/acr-h2-decode-frame buf 16384)
+      ((h2/H2FrameOk f rest)
+       (let* ((ack (and (fx= (h2/h2frame-ftype f) 4) (fx= (fxand (h2/h2frame-flags f) 1) 0)))
+              (c1 (if ack (or (tls/acr-tls-write conn (h2/acr-h2-frame-settings-ack)) conn) conn)))
+         (cond
+           ((and (fx= (h2/h2frame-stream-id f) 1) (fx= (h2/h2frame-ftype f) 3))
+            (progn (tls/acr-tls-close c1) "RST_STREAM"))
+           ((and (fx= (h2/h2frame-stream-id f) 1) (fx= (h2/h2frame-ftype f) 1))
+            (let ((st (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) (h2/h2frame-payload f))
+                        ((h2/HpackOk hs _) (h2-hdr-val hs ":status"))
+                        (_ ""))))
+              (tls/acr-tls-close c1)
+              st))
+           (t (raw-h2-read-status c1 rest dl)))))
+      ((h2/H2FrameErr _ _) (progn (tls/acr-tls-close conn) ""))
+      ((h2/H2FrameNeedMore)
+       (let ((left (fx/ (fx- dl (net/acr-monotonic-ns)) 1000000)))
+         (if (fx<= left 0) (progn (tls/acr-tls-close conn) "")
+           (let ((rd (tls/acr-tls-read conn left)))
+             (if (or (null rd) (not (stringp (cdr rd)))) ""
+               (raw-h2-read-status (car rd) (cat buf (cdr rd)) dl))))))))
+
+  ;; Send one raw H2 GET on stream 1 with explicit :authority and optional Host header over ALPN h2, returning :status or "RST_STREAM".
+  (def- raw-h2-status ((port i64) (pin str) (auth str) (host str)) -> str (!io !fs-ro)
+    (let ((c (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "h2"))))
+      (if (null c) ""
+        (let* ((base (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":authority" auth) (cons ":path" "/ok")))
+               (hs (if (fx> (len host) 0) (append base (list (cons "host" host))) base))
+               (blk (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) hs nil)))
+               (c1 (tls/acr-tls-write c (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil)
+                                             (h2/acr-h2-encode-frame 1 5 1 blk)))))
+          (if (null c1) "" (raw-h2-read-status c1 "" (fx+ (net/acr-monotonic-ns) 5000000000)))))))
+
+  ;; Seat 3 M1 regression: after legacy tls-web-server-stop exits acceptors 'normal while an H2 client stays active,
+  ;; tls-web-server-stop-deadline MUST fail closed (nil), never falsely returning t while H2 still serves 200.
+  (def- test-tls-legacy-stop-active-h2 ((cert str) (key str) (pub str)) -> bool (!io !fs-ro !actors !try)
+    (match (tsplit/tls-web-server-start 0 1 cert key
+             (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "h2-alive")))
+      ((res/Err _) (chk "w18-r4 start active-h2 server" nil))
+      ((res/Ok ts)
+       (let* ((p (tsplit/tls-web-server-port ts))
+              (c (tls/acr-tls-connect-opts "127.0.0.1" p "localhost" (map 'pin pub 'alpn "h2")))
+              (sp (if (null c) nil (gt/tls-split c)))
+              (cl (if (null sp) nil (h2/acr-h2-connect-transport (car sp) "localhost" "https"))))
+         (if (null cl)
+           (progn (tsplit/tls-web-server-stop ts) (chk "w18-r4 connect active H2 client" nil))
+           (let* ((st1 (match (h2/acr-h2-request cl "GET" "/ok" (map) "") ((h2/H2Ok st _ _ _ _) st) (_ 0)))
+                  (ps (tsplit/tlswebserver-stop-pids ts))
+                  (_m (mon-acc-pids ps))
+                  (_leg (tsplit/tls-web-server-stop ts))
+                  (acc-exited (wait-pids-normal ps))
+                  (dl-res (tsplit/tls-web-server-stop-deadline ts (fx+ (net/acr-monotonic-ns) 1000000000)))
+                  (st2 (match (h2/acr-h2-request cl "GET" "/ok" (map) "") ((h2/H2Ok st _ _ _ _) st) (_ 0)))
+                  (_close (h2/acr-h2-close cl)))
+             (and (chk "w18-r4 active H2 GET #1 returns 200" (fx= st1 200))
+                  (chk "w18-r4 legacy stop acceptors exited normal" acc-exited)
+                  (chk "w18-r4 stop-deadline after legacy stop with active H2 fails closed (nil)" (not dl-res))
+                  (chk "w18-r4 active H2 GET #2 still returns 200 after legacy stop" (fx= st2 200)))))))))
+
+  ;; Seat 3 M1 regression: expired stop-deadline (now - 1 ms) MUST close listeners AND tear down established
+  ;; H2 connections via mode-2 grace so a subsequent GET on the active H2 client fails (never returns 200).
+  (def- test-tls-expired-dl-active-h2 ((cert str) (key str) (pub str)) -> bool (!io !fs-ro !actors !try)
+    (match (tsplit/tls-web-server-start 0 1 cert key
+             (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "h2-exp")))
+      ((res/Err _) (chk "w18-r5 start expired-h2 server" nil))
+      ((res/Ok ts)
+       (let* ((p (tsplit/tls-web-server-port ts))
+              (c (tls/acr-tls-connect-opts "127.0.0.1" p "localhost" (map 'pin pub 'alpn "h2")))
+              (sp (if (null c) nil (gt/tls-split c)))
+              (cl (if (null sp) nil (h2/acr-h2-connect-transport (car sp) "localhost" "https"))))
+         (if (null cl)
+           (progn (tsplit/tls-web-server-stop ts) (chk "w18-r5 connect expired-h2 client" nil))
+           (let* ((st1 (match (h2/acr-h2-request cl "GET" "/ok" (map) "") ((h2/H2Ok st _ _ _ _) st) (_ 0)))
+                  (dl-res (tsplit/tls-web-server-stop-deadline ts (fx- (net/acr-monotonic-ns) 1000000)))
+                  (closed (port-closed-p p))
+                  (st2-ok (match (h2/acr-h2-request-timeout cl "GET" "/ok" (map) "" 1000) ((h2/H2Ok _ _ _ _ _) t) (_ nil)))
+                  (_close (h2/acr-h2-close cl)))
+             (and (chk "w18-r5 expired-dl H2 GET #1 returns 200" (fx= st1 200))
+                  (chk "w18-r5 expired-dl (now-1ms) stop-deadline returns nil" (not dl-res))
+                  (chk "w18-r5 expired-dl (now-1ms) closes listener FD" closed)
+                  (chk "w18-r5 expired-dl (now-1ms) tears down active H2 connection (GET #2 fails)" (not st2-ok)))))))))
+
+  ;; Seat 2 L1 regression: when legacy tls-web-server-stop is draining an 'hs socket in mode 1 and exits 'normal
+  ;; WITHOUT sending TlsStopAck while a concurrent tls-web-server-stop-deadline is waiting, stop-deadline MUST return nil.
+  (def- test-tls-race-normal-no-ack ((cert str) (key str)) -> bool (!io !fs-ro !actors !try)
+    (match (tsplit/tls-web-server-start 0 1 cert key
+             (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+      ((res/Err _) (chk "w18-r5 start race-normal server" nil))
+      ((res/Ok ts)
+       (let* ((p (tsplit/tls-web-server-port ts))
+              (fd (net/acr-tcp-connect-opt "127.0.0.1" p 2000)))
+         (if (null fd)
+           (progn (tsplit/tls-web-server-stop ts) (chk "w18-r5 connect raw hs socket" nil))
+           (let* ((_prime (net/acr-tcp-write-opt fd (bytes-byte 22) 2000))
+                  (_w1 (recv-match ((:after 60) t)))
+                  (_leg (tsplit/tls-web-server-stop ts))
+                  (_w2 (recv-match ((:after 320) t)))
+                  (in-mode1 (port-closed-p p))
+                  (_closer (spawn (lambda () (recv-match ((:after 120) (net/acr-tcp-close fd)))) nil))
+                  (dl-res (tsplit/tls-web-server-stop-deadline ts (fx+ (net/acr-monotonic-ns) 2000000000)))
+                  (closed (port-closed-p p)))
+             (and (chk "w18-r5 mode-1 entered drain (listener closed) before stop-deadline" in-mode1)
+                  (chk "w18-r5 racing mode-1 normal exit without TlsStopAck returns nil" (not dl-res))
+                  (chk "w18-r5 racing mode-1 port closed" closed))))))))
+
+  ;; Wave 18 R3/R4/R5 live regressions for web.tls_split: pre-killed acceptor 'noproc listener closure + false return,
+  ;; fail-closed repeat stop, active-H2 legacy-stop & expired-deadline teardown, mode-1 normal-without-ack race,
+  ;; and live H2 wire + dispatch-h2-req parity checks.
+  (def test-tls-split-hostile-live () -> bool (!io !fs-ro !actors !try)
+    (let* ((ck (tls/acr-tls-self-signed-cert))
+           (cert (car ck))
+           (key (cdr ck))
+           (pub0 (tls/acr-tls-cert-pubkey cert))
+           (pub (if (null pub0) "" pub0))
+           (h (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+           (r-dead1 (tsplit/tls-web-server-start 0 1 cert key h))
+           (r-dead2 (tsplit/tls-web-server-start 0 1 cert key h))
+           (r-h2 (tsplit/tls-web-server-start 0 1 cert key h)))
+      (and (test-tls-legacy-stop-active-h2 cert key pub)
+           (test-tls-expired-dl-active-h2 cert key pub)
+           (test-tls-race-normal-no-ack cert key)
+           (match r-dead1
+             ((res/Err _) (chk "w18-r3 start dead1" nil))
+             ((res/Ok ts)
+              (let* ((p (tsplit/tls-web-server-port ts))
+                     (killed (kill-and-wait-pids (tsplit/tlswebserver-stop-pids ts)))
+                     (ok (tsplit/tls-web-server-stop-deadline ts (fx+ (net/acr-monotonic-ns) 1000000000))))
+                (and (chk "w18-r3 pre-killed acceptor died" killed)
+                     (chk "w18-r3 stop-deadline (1s) on pre-killed acceptor returns nil" (not ok))
+                     (chk "w18-r3 stop-deadline (1s) on pre-killed acceptor closes listener FD" (port-closed-p p))))))
+           (match r-dead2
+             ((res/Err _) (chk "w18-r3 start dead2" nil))
+             ((res/Ok ts)
+              (let* ((p (tsplit/tls-web-server-port ts))
+                     (killed (kill-and-wait-pids (tsplit/tlswebserver-stop-pids ts)))
+                     (ok (tsplit/tls-web-server-stop-deadline ts (fx- (net/acr-monotonic-ns) 1000000))))
+                (and (chk "w18-r3 pre-killed acceptor2 died" killed)
+                     (chk "w18-r3 stop-deadline (expired) on pre-killed acceptor returns nil" (not ok))
+                     (chk "w18-r3 stop-deadline (expired) on pre-killed acceptor closes listener FD" (port-closed-p p))))))
+           (match r-h2
+             ((res/Err _) (chk "w18-r3 start h2" nil))
+             ((res/Ok ts)
+              ;; acr_h2_conn rejects mismatched :authority/Host with RST_STREAM before dispatch;
+              ;; dispatch-h2-req -> tls-h2-dispatch-headers-ok-p enforces defense-in-depth and is exercised live
+              ;; by the invalid-authority 400 check below + directly by tls-h2-dispatch-headers-ok-p unit tests.
+              (let* ((p (tsplit/tls-web-server-port ts))
+                     (st-mismatch (raw-h2-status p pub "a.example" "b.example"))
+                     (st-bad-auth (raw-h2-status p pub "[fe80::1%25eth0]" ""))
+                     (st-ok (raw-h2-status p pub "Example.COM" "example.com"))
+                     (stop1 (tsplit/tls-web-server-stop-deadline ts (fx+ (net/acr-monotonic-ns) 2000000000)))
+                     (closed1 (port-closed-p p))
+                     (t-rep (net/acr-monotonic-ns))
+                     (stop2 (tsplit/tls-web-server-stop-deadline ts (fx+ t-rep 1000000000)))
+                     (rep-ms (fx/ (fx- (net/acr-monotonic-ns) t-rep) 1000000))
+                     (closed2 (port-closed-p p)))
+                (and (chk "w18-r3 live H2 mismatched :authority vs Host rejected (RST_STREAM or 400)"
+                       (or (equal st-mismatch "RST_STREAM") (equal st-mismatch "400")))
+                     (chk "w18-r3 live H2 dispatch-h2-req rejects invalid authority with 400"
+                       (equal st-bad-auth "400"))
+                     (chk "w18-r3 live H2 matching case-folded :authority vs Host returns 200" (equal st-ok "200"))
+                     (chk "w18-r3 normal stop returns t and closes port" (and stop1 closed1))
+                     (chk "w18-r4 repeated stop after normal stop fails closed (nil) promptly with port closed"
+                       (and (not stop2) (fx< rep-ms 500) closed2)))))))))
+
+)

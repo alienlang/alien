@@ -1,0 +1,55 @@
+;;; tests/web/acr_web_mods/common.aln -- Shared fixtures and helpers for tests/web/server/acr_web_test.aln.
+(module acr_web_mods.common
+  (export chk raw-http-probe port-closed-p rep-str-tls kill-and-wait-pids wait-pids-normal mon-acc-pids wait-acc-down)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+  (import web.tls_split :as tsplit)
+
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Send raw bytes on a fresh TCP connection to 127.0.0.1:port and read response prefix.
+  (def raw-http-probe ((port i64) (wire str)) -> str !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+      (if (null fd)
+        ""
+        (let* ((_w (net/acr-tcp-write-opt fd wire 2000))
+               (r (net/acr-tcp-read-opt fd 4096 2000))
+               (_c (net/acr-tcp-close fd)))
+          (if (null r) "" r)))))
+
+  ;; Wait briefly for acceptor pid DOWN notice, returning t if exited with 'normal within timeout-ms.
+  (def wait-acc-down ((ap (pid tsplit/TlsAccMsg)) (timeout-ms i64)) -> bool !actors
+    (recv-match
+      ((list 'down p reason) :when (equal p ap) (eq reason 'normal))
+      ((:after timeout-ms) nil)))
+
+  ;; Repeat string s n times via reversed list + bytes-concat.
+  (def rep-str-tls ((s str) (n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (rep-str-tls s (fx- n 1) (cons s acc))))
+
+  ;; True iff 127.0.0.1:port refuses a fresh TCP connection (confirming listener FD is closed, not leaked).
+  (def port-closed-p ((port i64)) -> bool !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 500)))
+      (if (null fd) t (progn (net/acr-tcp-close fd) nil))))
+
+  ;; Kill every acceptor PID and wait for its DOWN notice so subsequent stop-deadline hits the 'noproc path.
+  (def kill-and-wait-pids ((ps (list (pid tsplit/TlsAccMsg)))) -> bool !actors
+    (if (null ps) t
+      (let ((p (car ps)))
+        (monitor p)
+        (sup/exit-actor p 'kill)
+        (let ((down (recv-match ((list 'down q _) :when (equal q p) t) ((:after 1000) nil))))
+          (and down (kill-and-wait-pids (cdr ps)))))))
+
+  ;; Wait for every acceptor PID to exit with 'normal (used after legacy tls-web-server-stop).
+  (def wait-pids-normal ((ps (list (pid tsplit/TlsAccMsg)))) -> bool !actors
+    (if (null ps) t
+      (let ((p (car ps)))
+        (and (wait-acc-down p 2000) (wait-pids-normal (cdr ps))))))
+
+  ;; Monitor every acceptor PID in ps.
+  (def mon-acc-pids ((ps (list (pid tsplit/TlsAccMsg)))) -> bool !actors
+    (if (null ps) t (progn (monitor (car ps)) (mon-acc-pids (cdr ps)))))
+
+)

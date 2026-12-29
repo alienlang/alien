@@ -1,0 +1,83 @@
+;;; tests/web/acr_web_mods/tls_alpn.aln -- Live TLS 1.3 ALPN topics for tests/web/server/acr_web_test.aln.
+(module acr_web_mods.tls_alpn
+  (export test-tls-alpn-live)
+  (import result :as res)
+  (import acr_tls :as tls)
+  (import web.tls_split :as tsplit)
+  (import web.types :as wt)
+  (import acr_web_mods.common :only (chk))
+
+  ;; 3. Live TLS 1.3 ALPN server: POST body framing (C1 anti-smuggling!), error close_notify nonce safety, & wall-clock now-unix!
+  (def test-tls-alpn-live () -> bool (!io !fs-ro !actors !try)
+    (let* ((ck (tls/acr-tls-self-signed-cert))
+           (cert (car ck))
+           (key (cdr ck))
+           (pub0 (tls/acr-tls-cert-pubkey cert))
+           (pub (if (null pub0) "" pub0))
+           (ts-r (tsplit/tls-web-server-start 0 1 cert key
+                   (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                     (let ((body (match (wt/webreq-body req) ((wt/ReqBytes b) b) ((wt/ReqEmpty) ""))))
+                       (wt/resp-text 200 (cat "tls-ok:" (wt/webreq-path req) ":b=" body ":t=" (str (wt/reqenv-now-unix env)))))))))
+      (match ts-r
+        ((res/Err _) (chk "tls-start" nil))
+        ((res/Ok ts)
+         (let* ((p (tsplit/tls-web-server-port ts))
+                ;; C1 regression: POST carrying a fake smuggled GET inside Content-Length body MUST return it as body, NOT dispatch /admin!
+                (smuggle-body "GET /admin HTTP/1.1\r\nHost: x\r\n\r\n")
+                (post-wire (cat "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
+                                (str (len smuggle-body)) "\r\nConnection: close\r\n\r\n" smuggle-body))
+                (conn (tls/acr-tls-connect-pinned "127.0.0.1" p pub 5000))
+                (ok-post (if (null conn)
+                           nil
+                           (let ((c1 (tls/acr-tls-write conn post-wire)))
+                             (if (null c1)
+                               nil
+                               (let ((rd (tls/acr-tls-read c1 5000)))
+                                 (if (null rd)
+                                   nil
+                                   (let* ((body (cdr rd)) (rd2 (tls/acr-tls-read (car rd) 5000)))
+                                     (tls/acr-tls-close (car (if (null rd2) rd rd2)))
+                                     ;; The close after an answer has the next record number too.
+                                     (and (stringp body)
+                                          (fx>= (string-find body "tls-ok:/echo:b=GET /admin" 0) 0)
+                                          (fx< (string-find body "tls-ok:/admin" 0) 0)
+                                          (fx< (string-find body ":t=0" 0) 0)
+                                          (not (null rd2)) (eq (cdr rd2) 'eof)))))))))
+                ;; C1 nonce-reuse regression on error path (405 TRACE followed by clean close_notify)
+                (conn2 (tls/acr-tls-connect-pinned "127.0.0.1" p pub 5000))
+                (ok-err (if (null conn2)
+                          nil
+                          (let ((c1 (tls/acr-tls-write conn2 "TRACE /x HTTP/1.1\r\nHost: localhost\r\n\r\n")))
+                            (if (null c1)
+                              nil
+                              (let ((rd (tls/acr-tls-read c1 5000)))
+                                (if (null rd)
+                                  nil
+                                  (let* ((body (cdr rd)) (rd2 (tls/acr-tls-read (car rd) 5000)))
+                                    (tls/acr-tls-close (car (if (null rd2) rd rd2)))
+                                    ;; The close must authenticate under the next record number: a close
+                                    ;; sealed with the state from before the error never reads as 'eof.
+                                    (and (stringp body) (fx>= (string-find body "405" 0) 0)
+                                         (not (null rd2)) (eq (cdr rd2) 'eof)))))))))
+                ;; A chunked request gets 411 over HTTPS too, and its handler never runs.
+                (conn3 (tls/acr-tls-connect-pinned "127.0.0.1" p pub 5000))
+                (ok-chunked (if (null conn3)
+                              nil
+                              (let ((c1 (tls/acr-tls-write conn3
+                                          "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")))
+                                (if (null c1)
+                                  nil
+                                  (let ((rd (tls/acr-tls-read c1 5000)))
+                                    (if (null rd)
+                                      nil
+                                      (let* ((body (cdr rd)) (rd2 (tls/acr-tls-read (car rd) 5000)))
+                                        (tls/acr-tls-close (car (if (null rd2) rd rd2)))
+                                        (and (stringp body) (fx>= (string-find body "411" 0) 0)
+                                             (fx< (string-find body "tls-ok" 0) 0)
+                                             (not (null rd2)) (eq (cdr rd2) 'eof))))))))))
+           (tsplit/tls-web-server-stop ts)
+           (and (chk "tls-post-body-no-smuggle-and-wall-clock" ok-post)
+                (chk "tls-error-response-nonce-safe" ok-err)
+                (chk "tls-chunked-411" ok-chunked)))))))
+
+)
